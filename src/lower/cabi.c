@@ -65,6 +65,7 @@ static bool build_plan(const PirModule *mod, const PirTargetSpec *target,
     } else if ((target->arch == PIR_ARCH_RV32 || target->arch == PIR_ARCH_PPC32 ||
                 target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430 ||
                 target->arch == PIR_ARCH_M68K || target->arch == PIR_ARCH_SPARC32 ||
+                target->arch == PIR_ARCH_MIPS32 ||
                 target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) &&
                ((ret_type.kind == PIR_TYPE_SCALAR && ret_type.u.scalar == PIR_SCALAR_I128) ||
                 ret_type.kind == PIR_TYPE_VECTOR)) {
@@ -807,7 +808,8 @@ static void populate_cabi_ret(const PirModule *mod, const PirTargetSpec *target,
         out->kind      = PIR_CABI_RET_SRET_X8; /* SPARC32: [%sp+64] + unimp <size> + jmp %i7+12 */
         out->agg_size  = ly.size;
         out->agg_align = ly.align;
-    } else if (target->arch == PIR_ARCH_X86_64 || target->arch == PIR_ARCH_I386) {
+    } else if (target->arch == PIR_ARCH_X86_64 || target->arch == PIR_ARCH_I386 ||
+               target->arch == PIR_ARCH_MIPS32) {
         out->kind = PIR_CABI_RET_SRET_RAX;
     }
 }

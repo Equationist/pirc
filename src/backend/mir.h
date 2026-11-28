@@ -321,6 +321,54 @@ static inline uint32_t avr_hi_reg(MPReg p) {
 #define SPARC_SCRATCH_FP1 SPARC_F(28u)
 #define SPARC_SCRATCH_FP2 SPARC_F(30u)
 
+/* MIPS 32-bit / 64-bit (MIPS32r2 O32 & MIPS64r2 N64) physical register numbering:
+ *   0..31  : $0($zero), $1($at=asm tmp), $2..$3($v0..$v1), $4..$7($a0..$a3),
+ *            $8..$11($t0..$t3 / N64 $a4..$a7), $12..$13($t4..$t5),
+ *            $14..$15($t6..$t7 = GP0/GP1 scratches),
+ *            $16..$22($s0..$s6 callee-saved alloc), $23($s7 = GP2 scratch),
+ *            $24..$25($t8..$t9 = asm tmps / indirect call), $26..$27($k0..$k1),
+ *            $28($gp), $29($sp), $30($fp), $31($ra)
+ *   32..63 : $f0..$f31 (O32 uses even pairs; N64 uses all 32 64-bit FPRs)
+ */
+#define MIPS_GP(n)        ((MPReg)(n))
+#define MIPS_FP(n)        ((MPReg)(32u + (n)))
+#define MIPS_ZERO         MIPS_GP(0u)
+#define MIPS_AT           MIPS_GP(1u)
+#define MIPS_V0           MIPS_GP(2u)
+#define MIPS_V1           MIPS_GP(3u)
+#define MIPS_A0           MIPS_GP(4u)
+#define MIPS_A1           MIPS_GP(5u)
+#define MIPS_A2           MIPS_GP(6u)
+#define MIPS_A3           MIPS_GP(7u)
+#define MIPS_T0           MIPS_GP(8u)
+#define MIPS_T1           MIPS_GP(9u)
+#define MIPS_T2           MIPS_GP(10u)
+#define MIPS_T3           MIPS_GP(11u)
+#define MIPS_T4           MIPS_GP(12u)
+#define MIPS_T5           MIPS_GP(13u)
+#define MIPS_S0           MIPS_GP(16u)
+#define MIPS_S7           MIPS_GP(23u)
+#define MIPS_T8           MIPS_GP(24u)
+#define MIPS_T9           MIPS_GP(25u)
+#define MIPS_GP_REG       MIPS_GP(28u)
+#define MIPS_SP           MIPS_GP(29u)
+#define MIPS_FP_REG       MIPS_GP(30u)
+#define MIPS_RA           MIPS_GP(31u)
+#define MIPS_SCRATCH_GP0  MIPS_GP(14u)
+#define MIPS_SCRATCH_GP1  MIPS_GP(15u)
+#define MIPS_SCRATCH_GP2  MIPS_GP(23u)
+#define MIPS_SCRATCH_FP0  MIPS_FP(10u)
+#define MIPS_SCRATCH_FP1  MIPS_FP(16u)
+#define MIPS_SCRATCH_FP2  MIPS_FP(18u)
+
+static inline bool mips_is_fp_preg(MPReg r) {
+    return r >= 32u && r < 64u;
+}
+
+static inline uint32_t mips_reg_num(MPReg r) {
+    return (r >= 32u) ? (uint32_t)(r - 32u) : (uint32_t)r;
+}
+
 /* ARM Thumb-2 (ARMv7E-M, Cortex-M7 FPv5-D16) physical register numbering:
  *   0..15  : GP r0..r15
  *            r0..r3   caller-saved args/rets

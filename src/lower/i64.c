@@ -516,7 +516,7 @@ static bool legalize_i64_func(PirModule *mod, const PirTargetSpec *target, PirFu
                             first.call_force_stack  = copy.operands[k].call_force_stack;
                             second.call_force_stack = copy.operands[k].call_force_stack;
                             if ((target->arch == PIR_ARCH_PPC32 || target->arch == PIR_ARCH_THUMB2 ||
-                                 target->arch == PIR_ARCH_ARM32) &&
+                                 target->arch == PIR_ARCH_ARM32 || target->arch == PIR_ARCH_MIPS32) &&
                                 call_is_c && first.call_stack_align < 8u) {
                                 first.call_stack_align = 8u;
                             }
@@ -528,7 +528,8 @@ static bool legalize_i64_func(PirModule *mod, const PirTargetSpec *target, PirFu
                                 first.has_explicit_type  = true;
                                 second.has_explicit_type = true;
                                 if ((target->arch == PIR_ARCH_RV32 || target->arch == PIR_ARCH_PPC32 ||
-                                     target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) &&
+                                     target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32 ||
+                                     target->arch == PIR_ARCH_MIPS32) &&
                                     first.call_stack_align < 8u) {
                                     first.call_stack_align = 8u;
                                 }
@@ -1475,7 +1476,7 @@ static void split_i64_decl(PirModule *mod, const PirTargetSpec *target, PirCalli
             PirParamDecl p1 = old_p[i];
             p0.type = t32; p1.type = t32;
             if ((target->arch == PIR_ARCH_PPC32 || target->arch == PIR_ARCH_THUMB2 ||
-                 target->arch == PIR_ARCH_ARM32) &&
+                 target->arch == PIR_ARCH_ARM32 || target->arch == PIR_ARCH_MIPS32) &&
                 cc == PIR_CC_C && p0.abi_stack_align < 8u) {
                 p0.abi_stack_align = 8u;
             }

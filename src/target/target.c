@@ -233,6 +233,33 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
         out->caps.has_hw_div    = true;  /* SPARCv9 sdivx/udivx */
         return true;
     }
+    if (strcmp(triple, "mips-unknown-elf") == 0 ||
+        strcmp(triple, "mips-none-elf") == 0 ||
+        strcmp(triple, "mipsel-unknown-elf") == 0 ||
+        strcmp(triple, "mipsel-none-elf") == 0 ||
+        strcmp(triple, "mips-unknown-linux-gnu") == 0 ||
+        strcmp(triple, "mips-linux-gnu") == 0 ||
+        strcmp(triple, "mipsel-unknown-linux-gnu") == 0 ||
+        strcmp(triple, "mipsel-linux-gnu") == 0 ||
+        strcmp(triple, "mips") == 0 ||
+        strcmp(triple, "mipsel") == 0) {
+        out->arch               = PIR_ARCH_MIPS32;
+        out->os                 = strstr(triple, "linux") ? PIR_OS_LINUX : PIR_OS_BAREMETAL;
+        out->ptr_bytes          = 4u;
+        out->is_big_endian      = (strstr(triple, "mipsel") == NULL);
+        out->va_list_size       = 4u;
+        out->va_list_align      = 4u;
+        out->caps.max_simd_bits = 0u;
+        out->caps.max_int_bits  = 32u;
+        out->caps.has_mul_wide  = true;  /* MIPS32r2 mult/multu + mfhi/mflo (32x32->64) */
+        out->caps.has_add_carry = false;
+        out->caps.has_ovf_ops   = false;
+        out->caps.has_bitops    = false;
+        out->caps.has_switch    = true;
+        out->caps.has_hw_fp     = true;  /* MIPS32r2 CP1 IEEE-754 FPU ($f0..$f30 even pairs) */
+        out->caps.has_hw_div    = true;  /* MIPS32r2 div/divu */
+        return true;
+    }
     if (strcmp(triple, "thumbv7em-none-eabihf") == 0 ||
         strcmp(triple, "thumbv7em-unknown-eabihf") == 0 ||
         strcmp(triple, "armv7em-none-eabihf") == 0 ||
@@ -647,6 +674,9 @@ bool pir_abi_classify_param(const PirModule *mod, const PirTargetSpec *target,
     if (target->arch == PIR_ARCH_SPARC64) {
         return pir_abi_sparc64_param(mod, target, pd, st, out);
     }
+    if (target->arch == PIR_ARCH_MIPS32) {
+        return pir_abi_mips32_param(mod, target, pd, st, out);
+    }
     if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) {
         return pir_abi_arm32_param(mod, target, pd, st, out);
     }
@@ -691,6 +721,9 @@ bool pir_abi_classify_retbuf(const PirModule *mod, const PirTargetSpec *target,
     }
     if (target->arch == PIR_ARCH_SPARC64) {
         return pir_abi_sparc64_retbuf(mod, target, agg_ty, out);
+    }
+    if (target->arch == PIR_ARCH_MIPS32) {
+        return pir_abi_mips32_retbuf(mod, target, agg_ty, out);
     }
     if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) {
         return pir_abi_arm32_retbuf(mod, target, agg_ty, out);
@@ -795,8 +828,9 @@ void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
     } else if (is_darwin_a64 && !out->is_indirect) {
         if (out->align > 8u) out->mem_align = (out->align > 16u) ? 16u : out->align;
     } else if ((target->arch == PIR_ARCH_RV32 || target->arch == PIR_ARCH_PPC32 ||
-                target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) && !out->is_indirect) {
-        /* 32-bit RISC-V ILP32D, SysV PPC32 & AAPCS32: 8B aligned variadic args align cursor to 8 bytes. */
+                target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32 ||
+                target->arch == PIR_ARCH_MIPS32) && !out->is_indirect) {
+        /* 32-bit RISC-V ILP32D, SysV PPC32, AAPCS32 & MIPS32 O32: 8B aligned variadic args align cursor to 8 bytes. */
         if (out->align >= 8u) out->mem_align = 8u;
     } else if (target->arch == PIR_ARCH_RV64 && !out->is_indirect) {
         /* 64-bit RISC-V LP64D: 16B aligned variadic args (i128) align cursor to 16 bytes. */

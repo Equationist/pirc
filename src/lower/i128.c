@@ -317,7 +317,7 @@ static bool legalize_i128_func(PirModule *mod, const PirTargetSpec *target, PirF
                            target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32 ||
                            target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430 ||
                            target->arch == PIR_ARCH_M68K || target->arch == PIR_ARCH_SPARC32 ||
-                           target->arch == PIR_ARCH_I386) {
+                           target->arch == PIR_ARCH_MIPS32 || target->arch == PIR_ARCH_I386) {
                     /* 16/32-bit targets: 16B i128 returned via hidden sret pointer (normal param 0). */
                     fn->cabi_ret.kind      = PIR_CABI_RET_NONE;
                     fn->cabi_ret.reg_count = 0u;
@@ -1262,7 +1262,7 @@ static void split_i128_decl(PirModule *mod, const PirTargetSpec *target, PirCall
                        target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32 ||
                        target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430 ||
                        target->arch == PIR_ARCH_M68K || target->arch == PIR_ARCH_SPARC32 ||
-                       target->arch == PIR_ARCH_I386) {
+                       target->arch == PIR_ARCH_MIPS32 || target->arch == PIR_ARCH_I386) {
                 cabi_ret_io->kind      = PIR_CABI_RET_NONE;
                 cabi_ret_io->reg_count = 0u;
                 cabi_ret_io->agg_size  = 0u;
