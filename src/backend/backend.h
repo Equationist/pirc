@@ -87,6 +87,12 @@ bool pir_m68k_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
 bool pir_m68k_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_m68k_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
 
+/* SPARC 32-bit Big-Endian (SPARCv8, register windows + FPU %f0..%f31) backend passes */
+bool pir_sparc32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
+                           const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
+bool pir_sparc32_frame_lower(MFunc *mf, PirDiag *diag);
+void pir_sparc32_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+
 /* ARM Thumb-2 (ARMv7E-M, Cortex-M7 FPv5-D16) & ARM32 (ARMv7-A VFPv3-D16) backend passes */
 bool pir_thumb2_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                           const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);

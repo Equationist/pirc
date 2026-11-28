@@ -186,6 +186,29 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
         out->caps.has_hw_div    = true;  /* M68020+ divsl.l / divul.l (32/32->32q+32r) */
         return true;
     }
+    if (strcmp(triple, "sparc-unknown-elf") == 0 ||
+        strcmp(triple, "sparc-none-elf") == 0 ||
+        strcmp(triple, "sparcv8-unknown-elf") == 0 ||
+        strcmp(triple, "sparc-unknown-linux-gnu") == 0 ||
+        strcmp(triple, "sparc-linux-gnu") == 0 ||
+        strcmp(triple, "sparc") == 0) {
+        out->arch               = PIR_ARCH_SPARC32;
+        out->os                 = strstr(triple, "linux") ? PIR_OS_LINUX : PIR_OS_BAREMETAL;
+        out->ptr_bytes          = 4u;
+        out->is_big_endian      = true;
+        out->va_list_size       = 4u;
+        out->va_list_align      = 4u;
+        out->caps.max_simd_bits = 0u;
+        out->caps.max_int_bits  = 32u;
+        out->caps.has_mul_wide  = true;  /* SPARCv8 smul/umul + rd %y (32x32->64) */
+        out->caps.has_add_carry = false;
+        out->caps.has_ovf_ops   = false;
+        out->caps.has_bitops    = false;
+        out->caps.has_switch    = true;
+        out->caps.has_hw_fp     = true;  /* SPARCv8 IEEE-754 FPU (%f0..%f31) */
+        out->caps.has_hw_div    = true;  /* SPARCv8 sdiv/udiv */
+        return true;
+    }
     if (strcmp(triple, "thumbv7em-none-eabihf") == 0 ||
         strcmp(triple, "thumbv7em-unknown-eabihf") == 0 ||
         strcmp(triple, "armv7em-none-eabihf") == 0 ||
@@ -594,6 +617,9 @@ bool pir_abi_classify_param(const PirModule *mod, const PirTargetSpec *target,
     if (target->arch == PIR_ARCH_M68K) {
         return pir_abi_m68k_param(mod, target, pd, st, out);
     }
+    if (target->arch == PIR_ARCH_SPARC32) {
+        return pir_abi_sparc32_param(mod, target, pd, st, out);
+    }
     if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) {
         return pir_abi_arm32_param(mod, target, pd, st, out);
     }
@@ -632,6 +658,9 @@ bool pir_abi_classify_retbuf(const PirModule *mod, const PirTargetSpec *target,
     }
     if (target->arch == PIR_ARCH_M68K) {
         return pir_abi_m68k_retbuf(mod, target, agg_ty, out);
+    }
+    if (target->arch == PIR_ARCH_SPARC32) {
+        return pir_abi_sparc32_retbuf(mod, target, agg_ty, out);
     }
     if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) {
         return pir_abi_arm32_retbuf(mod, target, agg_ty, out);

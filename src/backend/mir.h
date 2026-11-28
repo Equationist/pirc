@@ -289,6 +289,38 @@ static inline uint32_t avr_hi_reg(MPReg p) {
 #define M68K_SCRATCH_FP1 M68K_FP(6u)
 #define M68K_SCRATCH_FP2 M68K_FP(7u)
 
+/* SPARC 32-bit / 64-bit (SPARCv8 / SPARCv9) physical register numbering:
+ *   0..7   : %g0..%g7 (%g0=zero, %g1..%g4=asm temps, %g5..%g7=reserved/TLS)
+ *   8..15  : %o0..%o7 (%o0..%o5=caller-saved args/rets, %o6=%sp, %o7=call RA)
+ *   16..23 : %l0..%l7 (%l0..%l4=window-saved allocatable, %l5..%l7=window-saved scratches)
+ *   24..31 : %i0..%i7 (%i0..%i5=window-saved incoming args/allocatable, %i6=%fp, %i7=ret RA)
+ *   32..63 : %f0..%f31 (even pairs %f0,%f2..%f24 allocatable; %f26,%f28,%f30 scratches)
+ */
+#define SPARC_G(n)        ((MPReg)(n))
+#define SPARC_O(n)        ((MPReg)(8u + (n)))
+#define SPARC_L(n)        ((MPReg)(16u + (n)))
+#define SPARC_I(n)        ((MPReg)(24u + (n)))
+#define SPARC_F(n)        ((MPReg)(32u + (n)))
+#define SPARC_G0          SPARC_G(0u)
+#define SPARC_G1          SPARC_G(1u)
+#define SPARC_G2          SPARC_G(2u)
+#define SPARC_G3          SPARC_G(3u)
+#define SPARC_G4          SPARC_G(4u)
+#define SPARC_O0          SPARC_O(0u)
+#define SPARC_O1          SPARC_O(1u)
+#define SPARC_SP          SPARC_O(6u)
+#define SPARC_O7          SPARC_O(7u)
+#define SPARC_I0          SPARC_I(0u)
+#define SPARC_I1          SPARC_I(1u)
+#define SPARC_FP_REG      SPARC_I(6u)
+#define SPARC_I7          SPARC_I(7u)
+#define SPARC_SCRATCH_GP0 SPARC_L(5u)
+#define SPARC_SCRATCH_GP1 SPARC_L(6u)
+#define SPARC_SCRATCH_GP2 SPARC_L(7u)
+#define SPARC_SCRATCH_FP0 SPARC_F(26u)
+#define SPARC_SCRATCH_FP1 SPARC_F(28u)
+#define SPARC_SCRATCH_FP2 SPARC_F(30u)
+
 /* ARM Thumb-2 (ARMv7E-M, Cortex-M7 FPv5-D16) physical register numbering:
  *   0..15  : GP r0..r15
  *            r0..r3   caller-saved args/rets

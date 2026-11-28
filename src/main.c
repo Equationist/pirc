@@ -260,6 +260,20 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
                 if (!m68k_cc || !m68k_cc[0]) m68k_cc = "m68k-elf-as";
                 execlp(m68k_cc, m68k_cc, "-m68040", "-o", obj_path, asm_path, (char *)NULL);
             }
+        } else if (target && target->arch == PIR_ARCH_SPARC32) {
+            const char *sp_cc = getenv("PIRC_SPARC32_CC");
+            if (!sp_cc || !sp_cc[0]) {
+                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
+                    sp_cc = "/opt/homebrew/opt/llvm/bin/clang";
+                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
+                    sp_cc = "/usr/local/opt/llvm/bin/clang";
+                else
+                    sp_cc = "clang";
+            }
+            char target_flag[128];
+            snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
+            execlp(sp_cc, sp_cc, target_flag, "-mcpu=v8",
+                   "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
         } else if (target && target->triple) {
             char target_flag[128];
             snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);

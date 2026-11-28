@@ -375,8 +375,9 @@ static void verify_params_and_ret(Verifier *v, const char *owner, uint32_t line,
             pir_diag_error(v->diag, line, 0u, "'%s': sret/multi_ret requires cc \"c\"", owner);
         }
         if (v->target) {
-            if (cabi_ret->kind == PIR_CABI_RET_SRET_X8 && v->target->arch != PIR_ARCH_ARM64) {
-                pir_diag_error(v->diag, line, 0u, "'%s': sret_x8 is only valid on ARM64 targets", owner);
+            if (cabi_ret->kind == PIR_CABI_RET_SRET_X8 &&
+                v->target->arch != PIR_ARCH_ARM64 && v->target->arch != PIR_ARCH_SPARC32) {
+                pir_diag_error(v->diag, line, 0u, "'%s': sret_x8 is only valid on ARM64/SPARC32 targets", owner);
             }
             if (cabi_ret->kind == PIR_CABI_RET_SRET_RAX &&
                 v->target->arch != PIR_ARCH_X86_64 && v->target->arch != PIR_ARCH_I386) {
