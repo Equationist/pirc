@@ -209,6 +209,30 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
         out->caps.has_hw_div    = true;  /* SPARCv8 sdiv/udiv */
         return true;
     }
+    if (strcmp(triple, "sparc64-unknown-elf") == 0 ||
+        strcmp(triple, "sparc64-none-elf") == 0 ||
+        strcmp(triple, "sparcv9-unknown-elf") == 0 ||
+        strcmp(triple, "sparc64-unknown-linux-gnu") == 0 ||
+        strcmp(triple, "sparc64-linux-gnu") == 0 ||
+        strcmp(triple, "sparc64") == 0 ||
+        strcmp(triple, "sparcv9") == 0) {
+        out->arch               = PIR_ARCH_SPARC64;
+        out->os                 = strstr(triple, "linux") ? PIR_OS_LINUX : PIR_OS_BAREMETAL;
+        out->ptr_bytes          = 8u;
+        out->is_big_endian      = true;
+        out->va_list_size       = 8u;
+        out->va_list_align      = 8u;
+        out->caps.max_simd_bits = 0u;
+        out->caps.max_int_bits  = 64u;
+        out->caps.has_mul_wide  = false; /* 64-bit mulx; 128-bit mul lowered via 32-bit halves */
+        out->caps.has_add_carry = false;
+        out->caps.has_ovf_ops   = false;
+        out->caps.has_bitops    = false;
+        out->caps.has_switch    = true;
+        out->caps.has_hw_fp     = true;  /* SPARCv9 IEEE-754 FPU (%f0..%f31) */
+        out->caps.has_hw_div    = true;  /* SPARCv9 sdivx/udivx */
+        return true;
+    }
     if (strcmp(triple, "thumbv7em-none-eabihf") == 0 ||
         strcmp(triple, "thumbv7em-unknown-eabihf") == 0 ||
         strcmp(triple, "armv7em-none-eabihf") == 0 ||
@@ -620,6 +644,9 @@ bool pir_abi_classify_param(const PirModule *mod, const PirTargetSpec *target,
     if (target->arch == PIR_ARCH_SPARC32) {
         return pir_abi_sparc32_param(mod, target, pd, st, out);
     }
+    if (target->arch == PIR_ARCH_SPARC64) {
+        return pir_abi_sparc64_param(mod, target, pd, st, out);
+    }
     if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) {
         return pir_abi_arm32_param(mod, target, pd, st, out);
     }
@@ -661,6 +688,9 @@ bool pir_abi_classify_retbuf(const PirModule *mod, const PirTargetSpec *target,
     }
     if (target->arch == PIR_ARCH_SPARC32) {
         return pir_abi_sparc32_retbuf(mod, target, agg_ty, out);
+    }
+    if (target->arch == PIR_ARCH_SPARC64) {
+        return pir_abi_sparc64_retbuf(mod, target, agg_ty, out);
     }
     if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) {
         return pir_abi_arm32_retbuf(mod, target, agg_ty, out);
@@ -711,7 +741,8 @@ void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
     if (target->arch == PIR_ARCH_RV32 && is_buf && !out->is_empty && out->size > 8u) {
         out->is_indirect = true;
     }
-    if (target->arch == PIR_ARCH_RV64 && is_buf && !out->is_empty && out->size > 16u) {
+    if ((target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_SPARC64) &&
+        is_buf && !out->is_empty && out->size > 16u) {
         out->is_indirect = true;
     }
 

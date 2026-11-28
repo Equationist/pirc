@@ -260,8 +260,8 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
                 if (!m68k_cc || !m68k_cc[0]) m68k_cc = "m68k-elf-as";
                 execlp(m68k_cc, m68k_cc, "-m68040", "-o", obj_path, asm_path, (char *)NULL);
             }
-        } else if (target && target->arch == PIR_ARCH_SPARC32) {
-            const char *sp_cc = getenv("PIRC_SPARC32_CC");
+        } else if (target && (target->arch == PIR_ARCH_SPARC32 || target->arch == PIR_ARCH_SPARC64)) {
+            const char *sp_cc = getenv(target->arch == PIR_ARCH_SPARC64 ? "PIRC_SPARC64_CC" : "PIRC_SPARC32_CC");
             if (!sp_cc || !sp_cc[0]) {
                 if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
                     sp_cc = "/opt/homebrew/opt/llvm/bin/clang";
@@ -272,7 +272,8 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
             }
             char target_flag[128];
             snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
-            execlp(sp_cc, sp_cc, target_flag, "-mcpu=v8",
+            const char *cpu_flag = (target->arch == PIR_ARCH_SPARC64) ? "-mcpu=v9" : "-mcpu=v8";
+            execlp(sp_cc, sp_cc, target_flag, cpu_flag,
                    "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
         } else if (target && target->triple) {
             char target_flag[128];
