@@ -599,6 +599,7 @@ typedef enum {
     PIR_ARCH_PPC32,
     PIR_ARCH_AVR,
     PIR_ARCH_THUMB2,
+    PIR_ARCH_ARM32,
     PIR_ARCH_I386,
     PIR_ARCH_CUSTOM
 } PirArch;

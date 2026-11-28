@@ -382,11 +382,23 @@ static void emit_inst(T2AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             } else if (ins->aux_id == 3u) {
                 fprintf(out, "\trbit %s, %s\n", gp_name(d), gp_name(s));
             } else {
-                /* SWAR 32-bit popcount using r12 and r11 scratches (d != s via early-clobber) */
-                MPReg t0 = pick_tmp(d, s);
-                MPReg t1 = (t0 == T2_R12) ? ((T2_R11 != d && T2_R11 != s) ? T2_R11 : T2_R10) : T2_R12;
+                /* SWAR 32-bit popcount using two temps distinct from d and s. */
+                static const MPReg CANDS[4] = { T2_R12, T2_R11, T2_R10, T2_R0 };
+                MPReg t0 = MREG_NONE, t1 = MREG_NONE;
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    if (CANDS[k] != d && CANDS[k] != s) {
+                        if (t0 == MREG_NONE) t0 = CANDS[k];
+                        else { t1 = CANDS[k]; break; }
+                    }
+                }
+                uint32_t save_mask = 0u;
+                if (t0 != T2_R12) save_mask |= (1u << t2_reg_num(t0));
+                if (t1 != T2_R12) save_mask |= (1u << t2_reg_num(t1));
+                if (save_mask != 0u) {
+                    fputs("\tpush.w ", out); emit_reg_list(out, save_mask); fputc('\n', out);
+                }
                 const char *dn = gp_name(d), *sn = gp_name(s), *a = gp_name(t0), *b = gp_name(t1);
-                fprintf(out, "\tmov %s, %s\n", dn, sn);
+                if (d != s) fprintf(out, "\tmov %s, %s\n", dn, sn);
                 emit_li32(out, t0, 0x55555555u);
                 fprintf(out, "\tand.w %s, %s, %s, lsr #1\n", b, a, dn);
                 fprintf(out, "\tsub.w %s, %s, %s\n", dn, dn, b);
@@ -400,6 +412,9 @@ static void emit_inst(T2AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                 emit_li32(out, t0, 0x01010101u);
                 fprintf(out, "\tmul %s, %s, %s\n", dn, dn, a);
                 fprintf(out, "\tlsr.w %s, %s, #24\n", dn, dn);
+                if (save_mask != 0u) {
+                    fputs("\tpop.w ", out); emit_reg_list(out, save_mask); fputc('\n', out);
+                }
             }
             return;
         }

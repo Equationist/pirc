@@ -75,11 +75,12 @@ bool pir_avr_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_
 bool pir_avr_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_avr_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
 
-/* ARM Thumb-2 (ARMv7E-M, Cortex-M7 FPv5-D16) backend passes */
+/* ARM Thumb-2 (ARMv7E-M, Cortex-M7 FPv5-D16) & ARM32 (ARMv7-A VFPv3-D16) backend passes */
 bool pir_thumb2_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                           const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
 bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_thumb2_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_arm32_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
 
 /* x86 32-bit (i386 / SysV cdecl + SSE2 scalar FP) backend passes */
 bool pir_i386_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,

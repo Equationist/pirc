@@ -37,6 +37,7 @@ BACKEND_SRCS  := src/backend/mir.c src/backend/regalloc.c src/backend/asm_common
                  src/backend/avr/avr_asm.c \
                  src/backend/thumb2/thumb2_isel.c src/backend/thumb2/thumb2_frame.c \
                  src/backend/thumb2/thumb2_asm.c \
+                 src/backend/arm32/arm32_asm.c \
                  src/backend/i386/i386_isel.c src/backend/i386/i386_frame.c \
                  src/backend/i386/i386_asm.c
 CORE_SRCS     := $(COMMON_SRCS) $(TARGET_SRCS) $(ANALYSIS_SRCS) $(IR_SRCS) $(LOWER_SRCS) $(OPT_SRCS) $(INTERP_SRCS) $(BACKEND_SRCS)
@@ -55,7 +56,7 @@ TEST_M0_SAN := $(BUILD_DIR)/test_m0_ir_san
 TEST_M1     := $(BUILD_DIR)/test_m1_cfg_dom
 TEST_M1_SAN := $(BUILD_DIR)/test_m1_cfg_dom_san
 
-.PHONY: all clean test test-m0 test-m1 test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-avr test-thumb2 test-i386 test-san test-roundtrip test-verifier-neg bench slimcc-pir bootstrap ada83-pir test-ada83 bench-ada83
+.PHONY: all clean test test-m0 test-m1 test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-avr test-thumb2 test-arm32 test-i386 test-san test-roundtrip test-verifier-neg bench slimcc-pir bootstrap ada83-pir test-ada83 bench-ada83
 
 all: $(BIN)
 
@@ -152,10 +153,13 @@ test-avr: $(BIN_SAN)
 test-thumb2: $(BIN_SAN)
 	sh tests/run_thumb2_tests.sh ./$(BIN_SAN)
 
+test-arm32: $(BIN_SAN)
+	sh tests/run_arm32_tests.sh ./$(BIN_SAN)
+
 test-i386: $(BIN_SAN)
 	sh tests/run_i386_tests.sh ./$(BIN_SAN)
 
-test-san: $(BIN_SAN) $(TEST_M0_SAN) $(TEST_M1_SAN) test-roundtrip test-verifier-neg test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-avr test-thumb2 test-i386
+test-san: $(BIN_SAN) $(TEST_M0_SAN) $(TEST_M1_SAN) test-roundtrip test-verifier-neg test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-avr test-thumb2 test-arm32 test-i386
 	./$(TEST_M0_SAN)
 	./$(TEST_M1_SAN)
 	./$(BIN_SAN) --version
@@ -191,8 +195,9 @@ test: $(BIN) test-m0 test-m1
 	sh tests/run_ppc32_tests.sh ./$(BIN)
 	sh tests/run_avr_tests.sh ./$(BIN)
 	sh tests/run_thumb2_tests.sh ./$(BIN)
+	sh tests/run_arm32_tests.sh ./$(BIN)
 	sh tests/run_i386_tests.sh ./$(BIN)
-	@echo "ALL M0-M8 + RV32 + RV64 + PPC32 + AVR + THUMB2 + I386 TESTS PASSED"
+	@echo "ALL M0-M8 + RV32 + RV64 + PPC32 + AVR + THUMB2 + ARM32 + I386 TESTS PASSED"
 
 bench: $(BIN)
 	PIRC=./$(BIN) bash tests/benchmarks/run_benchmarks.sh

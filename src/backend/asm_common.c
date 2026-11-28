@@ -207,7 +207,7 @@ static void emit_elf_section_directive(FILE *out, const PirModule *mod,
                                        const PirTargetSpec *target,
                                        const char *custom_sec, PirGlobalSeg seg,
                                        bool has_reloc, bool is_zero, bool is_func) {
-    bool is_arm = (target && target->arch == PIR_ARCH_THUMB2);
+    bool is_arm = (target && (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32));
     const char *tp = is_arm ? "%" : "@";
     bool no_elf_tls = (target && (target->arch == PIR_ARCH_AVR ||
                                   (target->arch == PIR_ARCH_THUMB2 && target->os == PIR_OS_BAREMETAL)));
@@ -769,7 +769,7 @@ bool pir_asm_emit_module_footer(FILE *out, const PirModule *mod, const PirTarget
 
     if (pir_asm_is_macho(target)) {
         fprintf(out, ".subsections_via_symbols\n");
-    } else if (target->arch == PIR_ARCH_THUMB2) {
+    } else if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) {
         fprintf(out, "\t.section .note.GNU-stack,\"\",%%progbits\n");
     } else {
         fprintf(out, "\t.section .note.GNU-stack,\"\",@progbits\n");

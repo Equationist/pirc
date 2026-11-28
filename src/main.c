@@ -206,6 +206,25 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
                 execlp(t2_cc, t2_cc, target_flag, "-mcpu=cortex-m3", "-mfloat-abi=soft",
                        "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
             }
+        } else if (target && target->arch == PIR_ARCH_ARM32) {
+            const char *arm_cc = getenv("PIRC_ARM32_CC");
+            if (!arm_cc || !arm_cc[0]) {
+                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
+                    arm_cc = "/opt/homebrew/opt/llvm/bin/clang";
+                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
+                    arm_cc = "/usr/local/opt/llvm/bin/clang";
+                else
+                    arm_cc = "clang";
+            }
+            char target_flag[128];
+            snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
+            if (target->caps.has_hw_fp) {
+                execlp(arm_cc, arm_cc, target_flag, "-march=armv7-a", "-mfpu=vfpv3-d16",
+                       "-mfloat-abi=hard", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
+            } else {
+                execlp(arm_cc, arm_cc, target_flag, "-march=armv7-a", "-mfloat-abi=soft",
+                       "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
+            }
         } else if (target && target->arch == PIR_ARCH_I386) {
             const char *i386_cc = getenv("PIRC_I386_CC");
             if (!i386_cc || !i386_cc[0]) {

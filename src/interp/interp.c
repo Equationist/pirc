@@ -1812,7 +1812,8 @@ static bool exec_function(PirInterp *it, PirFuncId func_id,
                                     off = (off + al - 1u) & ~(al - 1u);
                                 }
                             } else if (it->target && (it->target->arch == PIR_ARCH_RV32 ||
-                                                      it->target->arch == PIR_ARCH_THUMB2)) {
+                                                      it->target->arch == PIR_ARCH_THUMB2 ||
+                                                      it->target->arch == PIR_ARCH_ARM32)) {
                                 size_t al = (vsz >= 8u) ? 8u : 4u;
                                 if (mt && mt->stack_align > al) al = mt->stack_align;
                                 if (al > 4u) {

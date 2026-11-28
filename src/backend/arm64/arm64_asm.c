@@ -1136,7 +1136,8 @@ bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
     if ((target->arch != PIR_ARCH_ARM64 && target->arch != PIR_ARCH_X86_64 &&
          target->arch != PIR_ARCH_RV32 && target->arch != PIR_ARCH_RV64 &&
          target->arch != PIR_ARCH_PPC32 && target->arch != PIR_ARCH_AVR &&
-         target->arch != PIR_ARCH_THUMB2 && target->arch != PIR_ARCH_I386) ||
+         target->arch != PIR_ARCH_THUMB2 && target->arch != PIR_ARCH_ARM32 &&
+         target->arch != PIR_ARCH_I386) ||
         target->os == PIR_OS_WINDOWS) {
         pir_diag_error(diag, 0u, 0u,
                        "native assembly emission for target '%s' is not supported",
@@ -1159,6 +1160,8 @@ bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
         pir_avr_asm_emitter_init(&em, out, target);
     } else if (target->arch == PIR_ARCH_THUMB2) {
         pir_thumb2_asm_emitter_init(&em, out, target);
+    } else if (target->arch == PIR_ARCH_ARM32) {
+        pir_arm32_asm_emitter_init(&em, out, target);
     } else {
         pir_arm64_asm_emitter_init(&em, out, target);
     }
@@ -1230,7 +1233,7 @@ bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
             if (ok) ok = pir_mir_verify_post_ra(&mf, diag);
 #endif
             if (ok) ok = pir_avr_frame_lower(&mf, diag);
-        } else if (target->arch == PIR_ARCH_THUMB2) {
+        } else if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) {
             ok = pir_thumb2_isel_func(mod, fn, fi, target, &mf, diag);
 #ifdef PIR_VERIFY_ALL
             if (ok) ok = pir_mir_verify_pre_ra(&mf, diag);
