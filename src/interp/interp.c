@@ -1821,13 +1821,30 @@ static bool exec_function(PirInterp *it, PirFuncId func_id,
                                 }
                             }
                             PirPtr dst = { va_aid, (int64_t)off };
+                            bool be_tgt = (it->target && it->target->is_big_endian);
                             if (is_f32) {
                                 float fv = 0.0f;
                                 memcpy(&fv, va->bytes, 4u);
                                 double dv = (double)fv;
-                                pir_interp_mem_write(it, dst, &dv, 8u, 1u);
+                                uint8_t tmp[8];
+                                memcpy(tmp, &dv, 8u);
+                                if (be_tgt) bswap_inplace(tmp, 8u);
+                                pir_interp_mem_write(it, dst, tmp, 8u, 1u);
                             } else if (va->ty.kind == PIR_TYPE_SCALAR && va->ty.u.scalar == PIR_SCALAR_PTR) {
                                 pir_interp_mem_write_ptr(it, dst, va->ptr, 1u);
+                            } else if (be_tgt && vsz <= 16u) {
+                                if (vsz < slot_sz && slot_sz <= 8u) {
+                                    uint64_t wv = pir_val_get_u64(va);
+                                    uint8_t tmp[8];
+                                    memcpy(tmp, &wv, slot_sz);
+                                    bswap_inplace(tmp, slot_sz);
+                                    pir_interp_mem_write(it, dst, tmp, slot_sz, 1u);
+                                } else {
+                                    uint8_t tmp[16];
+                                    memcpy(tmp, va->bytes, vsz);
+                                    bswap_inplace(tmp, vsz);
+                                    pir_interp_mem_write(it, dst, tmp, vsz, 1u);
+                                }
                             } else {
                                 pir_interp_mem_write(it, dst, va->bytes, vsz, 1u);
                             }

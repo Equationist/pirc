@@ -81,6 +81,12 @@ bool pir_msp430_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t 
 bool pir_msp430_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_msp430_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
 
+/* Motorola 68000 / 68040 (big-endian, FPU %fp0..%fp7) backend passes */
+bool pir_m68k_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
+                        const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
+bool pir_m68k_frame_lower(MFunc *mf, PirDiag *diag);
+void pir_m68k_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+
 /* ARM Thumb-2 (ARMv7E-M, Cortex-M7 FPv5-D16) & ARM32 (ARMv7-A VFPv3-D16) backend passes */
 bool pir_thumb2_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                           const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);

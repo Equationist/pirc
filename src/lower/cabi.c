@@ -64,6 +64,7 @@ static bool build_plan(const PirModule *mod, const PirTargetSpec *target,
         }
     } else if ((target->arch == PIR_ARCH_RV32 || target->arch == PIR_ARCH_PPC32 ||
                 target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430 ||
+                target->arch == PIR_ARCH_M68K ||
                 target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) &&
                ((ret_type.kind == PIR_TYPE_SCALAR && ret_type.u.scalar == PIR_SCALAR_I128) ||
                 ret_type.kind == PIR_TYPE_VECTOR)) {

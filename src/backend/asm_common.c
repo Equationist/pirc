@@ -211,6 +211,7 @@ static void emit_elf_section_directive(FILE *out, const PirModule *mod,
     const char *tp = is_arm ? "%" : "@";
     bool no_elf_tls = (target && (target->arch == PIR_ARCH_AVR ||
                                   target->arch == PIR_ARCH_MSP430 ||
+                                  (target->arch == PIR_ARCH_M68K && target->os == PIR_OS_BAREMETAL) ||
                                   (target->arch == PIR_ARCH_THUMB2 && target->os == PIR_OS_BAREMETAL)));
     if (!custom_sec || custom_sec[0] == '\0') {
         if (is_func) {
@@ -312,7 +313,12 @@ static void emit_macho_section_directive(FILE *out, const char *custom_sec, PirG
             return;
         }
         /* Map ELF-style custom section names to valid Mach-O SEGMENT,section syntax. */
-        if (strncmp(custom_sec, ".rodata", 7u) == 0) {
+        if (strncmp(custom_sec, ".init_array", 11u) == 0 ||
+            strncmp(custom_sec, ".preinit_array", 14u) == 0) {
+            fputs("\t.section __DATA,__mod_init_func,mod_init_funcs\n", out);
+        } else if (strncmp(custom_sec, ".fini_array", 11u) == 0) {
+            fputs("\t.section __DATA,__mod_term_func,mod_term_funcs\n", out);
+        } else if (strncmp(custom_sec, ".rodata", 7u) == 0) {
             fprintf(out, "\t.section %s\n", has_reloc ? "__DATA_CONST,__const" : "__TEXT,__const");
         } else if (strncmp(custom_sec, ".text", 5u) == 0) {
             fputs("\t.section __TEXT,__text,regular,pure_instructions\n", out);

@@ -260,6 +260,35 @@ static inline uint32_t avr_hi_reg(MPReg p) {
 #define MSP_SCRATCH_GP1 MSP_R10
 #define MSP_SCRATCH_GP2 MSP_R9
 
+/* Motorola 68000 / 68040 (big-endian, split data/address banks + FPU %fp0..%fp7):
+ *   0..7   : %d0..%d7 (d0..d1 caller-saved, d2..d4 callee-saved allocatable,
+ *            d5..d7 callee-saved scratches GP2/GP1/GP0)
+ *   8..15  : %a0..%a7 (a0..a1 caller-saved addr temps, a6=FP, a7=SP)
+ *   32..39 : %fp0..%fp7 (fp0..fp1 caller-saved, fp2..fp4 callee-saved allocatable,
+ *            fp5..fp7 callee-saved scratches FP0/FP1/FP2)
+ */
+#define M68K_D(n)        ((MPReg)(n))
+#define M68K_A(n)        ((MPReg)(8u + (n)))
+#define M68K_FP(n)       ((MPReg)(32u + (n)))
+#define M68K_D0          M68K_D(0u)
+#define M68K_D1          M68K_D(1u)
+#define M68K_D2          M68K_D(2u)
+#define M68K_D3          M68K_D(3u)
+#define M68K_D4          M68K_D(4u)
+#define M68K_D5          M68K_D(5u)
+#define M68K_D6          M68K_D(6u)
+#define M68K_D7          M68K_D(7u)
+#define M68K_A0          M68K_A(0u)
+#define M68K_A1          M68K_A(1u)
+#define M68K_FP_REG      M68K_A(6u)
+#define M68K_SP          M68K_A(7u)
+#define M68K_SCRATCH_GP0 M68K_D7
+#define M68K_SCRATCH_GP1 M68K_D6
+#define M68K_SCRATCH_GP2 M68K_D5
+#define M68K_SCRATCH_FP0 M68K_FP(5u)
+#define M68K_SCRATCH_FP1 M68K_FP(6u)
+#define M68K_SCRATCH_FP2 M68K_FP(7u)
+
 /* ARM Thumb-2 (ARMv7E-M, Cortex-M7 FPv5-D16) physical register numbering:
  *   0..15  : GP r0..r15
  *            r0..r3   caller-saved args/rets

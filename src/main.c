@@ -251,6 +251,15 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
             snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
             execlp(i386_cc, i386_cc, target_flag, "-march=pentium4",
                    "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
+        } else if (target && target->arch == PIR_ARCH_M68K) {
+            const char *m68k_as = getenv("PIRC_M68K_AS");
+            if (m68k_as && m68k_as[0]) {
+                execlp(m68k_as, m68k_as, "-m68040", "-o", obj_path, asm_path, (char *)NULL);
+            } else {
+                const char *m68k_cc = getenv("PIRC_M68K_CC");
+                if (!m68k_cc || !m68k_cc[0]) m68k_cc = "m68k-elf-as";
+                execlp(m68k_cc, m68k_cc, "-m68040", "-o", obj_path, asm_path, (char *)NULL);
+            }
         } else if (target && target->triple) {
             char target_flag[128];
             snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);

@@ -247,9 +247,10 @@ static void verify_lowered_cabi_meta(Verifier *v, uint32_t line, const char *ctx
         if (v->target &&
             v->target->arch != PIR_ARCH_I386 &&
             v->target->arch != PIR_ARCH_MSP430 &&
+            v->target->arch != PIR_ARCH_M68K &&
             (v->target->arch != PIR_ARCH_X86_64 || v->target->os == PIR_OS_WINDOWS)) {
             pir_diag_error(v->diag, line, 0u,
-                           "%s'%s': byval_size is only valid on SysV x86-64, i386, or MSP430 targets",
+                           "%s'%s': byval_size is only valid on SysV x86-64, i386, MSP430, or M68k targets",
                            ctx_prefix, name);
         }
         if (!is_valid_byval_ptr) {
