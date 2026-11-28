@@ -1136,6 +1136,7 @@ bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
     if ((target->arch != PIR_ARCH_ARM64 && target->arch != PIR_ARCH_X86_64 &&
          target->arch != PIR_ARCH_RV32 && target->arch != PIR_ARCH_RV64 &&
          target->arch != PIR_ARCH_PPC32 && target->arch != PIR_ARCH_AVR &&
+         target->arch != PIR_ARCH_MSP430 &&
          target->arch != PIR_ARCH_THUMB2 && target->arch != PIR_ARCH_ARM32 &&
          target->arch != PIR_ARCH_I386) ||
         target->os == PIR_OS_WINDOWS) {
@@ -1158,6 +1159,8 @@ bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
         pir_ppc32_asm_emitter_init(&em, out, target);
     } else if (target->arch == PIR_ARCH_AVR) {
         pir_avr_asm_emitter_init(&em, out, target);
+    } else if (target->arch == PIR_ARCH_MSP430) {
+        pir_msp430_asm_emitter_init(&em, out, target);
     } else if (target->arch == PIR_ARCH_THUMB2) {
         pir_thumb2_asm_emitter_init(&em, out, target);
     } else if (target->arch == PIR_ARCH_ARM32) {
@@ -1233,6 +1236,16 @@ bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
             if (ok) ok = pir_mir_verify_post_ra(&mf, diag);
 #endif
             if (ok) ok = pir_avr_frame_lower(&mf, diag);
+        } else if (target->arch == PIR_ARCH_MSP430) {
+            ok = pir_msp430_isel_func(mod, fn, fi, target, &mf, diag);
+#ifdef PIR_VERIFY_ALL
+            if (ok) ok = pir_mir_verify_pre_ra(&mf, diag);
+#endif
+            if (ok) ok = pir_regalloc_run(&mf, diag);
+#ifdef PIR_VERIFY_ALL
+            if (ok) ok = pir_mir_verify_post_ra(&mf, diag);
+#endif
+            if (ok) ok = pir_msp430_frame_lower(&mf, diag);
         } else if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) {
             ok = pir_thumb2_isel_func(mod, fn, fi, target, &mf, diag);
 #ifdef PIR_VERIFY_ALL

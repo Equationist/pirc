@@ -144,6 +144,26 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
         out->caps.has_hw_div    = false; /* Software 16-bit division helpers */
         return true;
     }
+    if (strcmp(triple, "msp430-unknown-elf") == 0 ||
+        strcmp(triple, "msp430-none-elf") == 0 ||
+        strcmp(triple, "msp430") == 0) {
+        out->arch               = PIR_ARCH_MSP430;
+        out->os                 = PIR_OS_BAREMETAL;
+        out->ptr_bytes          = 2u;
+        out->is_big_endian      = false;
+        out->va_list_size       = 2u;
+        out->va_list_align      = 2u;
+        out->caps.max_simd_bits = 0u;
+        out->caps.max_int_bits  = 16u;
+        out->caps.has_mul_wide  = false; /* Baseline MSP430 has no HW MPY; i32.c decomposes mul */
+        out->caps.has_add_carry = false;
+        out->caps.has_ovf_ops   = false;
+        out->caps.has_bitops    = false;
+        out->caps.has_switch    = true;
+        out->caps.has_hw_fp     = false; /* Soft-float legalization (f32->i32, f64->i64) */
+        out->caps.has_hw_div    = false; /* Software 16-bit division helpers */
+        return true;
+    }
     if (strcmp(triple, "thumbv7em-none-eabihf") == 0 ||
         strcmp(triple, "thumbv7em-unknown-eabihf") == 0 ||
         strcmp(triple, "armv7em-none-eabihf") == 0 ||
@@ -546,6 +566,9 @@ bool pir_abi_classify_param(const PirModule *mod, const PirTargetSpec *target,
     if (target->arch == PIR_ARCH_AVR) {
         return pir_abi_avr_param(mod, target, pd, st, out);
     }
+    if (target->arch == PIR_ARCH_MSP430) {
+        return pir_abi_msp430_param(mod, target, pd, st, out);
+    }
     if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) {
         return pir_abi_arm32_param(mod, target, pd, st, out);
     }
@@ -578,6 +601,9 @@ bool pir_abi_classify_retbuf(const PirModule *mod, const PirTargetSpec *target,
     }
     if (target->arch == PIR_ARCH_AVR) {
         return pir_abi_avr_retbuf(mod, target, agg_ty, out);
+    }
+    if (target->arch == PIR_ARCH_MSP430) {
+        return pir_abi_msp430_retbuf(mod, target, agg_ty, out);
     }
     if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) {
         return pir_abi_arm32_retbuf(mod, target, agg_ty, out);

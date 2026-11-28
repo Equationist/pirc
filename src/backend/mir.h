@@ -233,6 +233,33 @@ static inline uint32_t avr_hi_reg(MPReg p) {
     return (uint32_t)p * 2u + 1u;
 }
 
+/* TI MSP430 (16-bit Von Neumann, msp430-unknown-elf) physical register numbering:
+ *   0..15 : r0(PC), r1(SP), r2(SR/CG1), r3(CG2),
+ *           r4(FP), r5..r8(callee-saved allocatable),
+ *           r9(callee-saved scratch2), r10(callee-saved scratch1),
+ *           r11(caller-saved scratch0), r12..r15(caller-saved args/rets)
+ */
+#define MSP_GP(n)       ((MPReg)(n))
+#define MSP_PC          MSP_GP(0u)
+#define MSP_SP          MSP_GP(1u)
+#define MSP_SR          MSP_GP(2u)
+#define MSP_CG          MSP_GP(3u)
+#define MSP_FP          MSP_GP(4u)
+#define MSP_R5          MSP_GP(5u)
+#define MSP_R6          MSP_GP(6u)
+#define MSP_R7          MSP_GP(7u)
+#define MSP_R8          MSP_GP(8u)
+#define MSP_R9          MSP_GP(9u)
+#define MSP_R10         MSP_GP(10u)
+#define MSP_R11         MSP_GP(11u)
+#define MSP_R12         MSP_GP(12u)
+#define MSP_R13         MSP_GP(13u)
+#define MSP_R14         MSP_GP(14u)
+#define MSP_R15         MSP_GP(15u)
+#define MSP_SCRATCH_GP0 MSP_R11
+#define MSP_SCRATCH_GP1 MSP_R10
+#define MSP_SCRATCH_GP2 MSP_R9
+
 /* ARM Thumb-2 (ARMv7E-M, Cortex-M7 FPv5-D16) physical register numbering:
  *   0..15  : GP r0..r15
  *            r0..r3   caller-saved args/rets

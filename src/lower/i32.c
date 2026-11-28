@@ -1468,7 +1468,7 @@ bool pir_legalize_i32(PirModule *mod, const PirTargetSpec *target, PirDiag *diag
     for (uint32_t gi = 0u; gi < mod->globals.len; ++gi) {
         PirGlobal *g = &mod->globals.data[gi];
         if (!g->has_type || !is_i32(g->type)) continue;
-        if (target->arch != PIR_ARCH_AVR && g->align < 4u) g->align = 4u;
+        if (target->arch != PIR_ARCH_AVR && target->arch != PIR_ARCH_MSP430 && g->align < 4u) g->align = 4u;
         if (g->align == 0u) g->align = 1u;
         if (g->linkage == PIR_LINK_EXTERN) {
             g->has_type    = true;

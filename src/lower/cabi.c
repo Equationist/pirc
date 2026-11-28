@@ -63,8 +63,8 @@ static bool build_plan(const PirModule *mod, const PirTargetSpec *target,
             st.gp_used += 1u;
         }
     } else if ((target->arch == PIR_ARCH_RV32 || target->arch == PIR_ARCH_PPC32 ||
-                target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_THUMB2 ||
-                target->arch == PIR_ARCH_ARM32) &&
+                target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430 ||
+                target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) &&
                ((ret_type.kind == PIR_TYPE_SCALAR && ret_type.u.scalar == PIR_SCALAR_I128) ||
                 ret_type.kind == PIR_TYPE_VECTOR)) {
         /* Match i128.c & simd.c: 32-bit/16-bit targets prepend a hidden sret ptr for i128/vectors. */

@@ -377,7 +377,8 @@ static bool pir_legalize_overaligned_allocas(PirModule *mod, const PirTargetSpec
                 if (copy.op == PIR_OP_ALLOCA_PTR && copy.align > 16u &&
                     copy.results[0] != PIR_INVALID_ID) {
                     uint64_t al = (uint64_t)copy.align;
-                    uint64_t base_al = (target->arch == PIR_ARCH_AVR) ? 1u : 16u;
+                    uint64_t base_al = (target->arch == PIR_ARCH_AVR) ? 1u
+                                     : (target->arch == PIR_ARCH_MSP430) ? 2u : 16u;
                     uint64_t max_sz = pir_max_alloc_bytes(target->ptr_bytes);
                     if (al - base_al > max_sz || copy.imm_u64 > max_sz - (al - base_al)) {
                         pir_diag_error(diag, copy.src_line, 0u,

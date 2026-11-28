@@ -187,6 +187,18 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
             }
             execlp(avr_cc, avr_cc, "--target=avr", "-mmcu=atmega1280",
                    "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
+        } else if (target && target->arch == PIR_ARCH_MSP430) {
+            const char *msp_cc = getenv("PIRC_MSP430_CC");
+            if (!msp_cc || !msp_cc[0]) {
+                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
+                    msp_cc = "/opt/homebrew/opt/llvm/bin/clang";
+                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
+                    msp_cc = "/usr/local/opt/llvm/bin/clang";
+                else
+                    msp_cc = "clang";
+            }
+            execlp(msp_cc, msp_cc, "--target=msp430-unknown-elf",
+                   "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
         } else if (target && target->arch == PIR_ARCH_THUMB2) {
             const char *t2_cc = getenv("PIRC_THUMB2_CC");
             if (!t2_cc || !t2_cc[0]) {

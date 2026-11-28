@@ -60,6 +60,8 @@ static PirTypeLayout pir_type_layout_rec(const PirModule *mod, const PirTargetSp
             }
             if (target->arch == PIR_ARCH_AVR) {
                 res.align = 1u;
+            } else if (target->arch == PIR_ARCH_MSP430) {
+                if (res.align > 2u) res.align = 2u;
             } else if (target->arch == PIR_ARCH_I386 &&
                        (ty.u.scalar == PIR_SCALAR_I64 || ty.u.scalar == PIR_SCALAR_F64)) {
                 /* System V i386 ABI: 64-bit scalars (i64/f64) have 4-byte natural alignment. */

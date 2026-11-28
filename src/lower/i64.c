@@ -402,7 +402,7 @@ static bool legalize_i64_func(PirModule *mod, const PirTargetSpec *target, PirFu
                     fn->cc == PIR_CC_C && p0.abi_stack_align < 8u) {
                     p0.abi_stack_align = 8u;
                 }
-                if (target->arch == PIR_ARCH_AVR && fn->cc == PIR_CC_C) {
+                if ((target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430) && fn->cc == PIR_CC_C) {
                     p0.abi_group_words = 2u;
                     p1.abi_group_words = 0u;
                 }
@@ -520,7 +520,7 @@ static bool legalize_i64_func(PirModule *mod, const PirTargetSpec *target, PirFu
                                 call_is_c && first.call_stack_align < 8u) {
                                 first.call_stack_align = 8u;
                             }
-                            if (target->arch == PIR_ARCH_AVR && call_is_c) {
+                            if ((target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430) && call_is_c) {
                                 first.call_group_words  = 2u;
                                 second.call_group_words = 0u;
                             }
@@ -996,7 +996,7 @@ static bool legalize_i64_func(PirModule *mod, const PirTargetSpec *target, PirFu
                 hc.operands[3] = target->is_big_endian ? alo : ahi;
                 hc.operands[4] = target->is_big_endian ? call_bhi : call_blo;
                 hc.operands[5] = target->is_big_endian ? call_blo : call_bhi;
-                if (target->arch == PIR_ARCH_AVR) {
+                if (target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430) {
                     hc.operands[2].call_group_words = 2u;
                     hc.operands[4].call_group_words = 2u;
                 }
@@ -1479,7 +1479,7 @@ static void split_i64_decl(PirModule *mod, const PirTargetSpec *target, PirCalli
                 cc == PIR_CC_C && p0.abi_stack_align < 8u) {
                 p0.abi_stack_align = 8u;
             }
-            if (target->arch == PIR_ARCH_AVR && cc == PIR_CC_C) {
+            if ((target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430) && cc == PIR_CC_C) {
                 p0.abi_group_words = 2u;
                 p1.abi_group_words = 0u;
             }
