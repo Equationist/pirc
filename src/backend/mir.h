@@ -90,6 +90,15 @@ static inline uint32_t a64_reg_num(MPReg r) {
 #define X64_SCRATCH_FP1 X64_XMM(14u)
 #define X64_SCRATCH_FP2 X64_XMM(15u)
 
+/* Dedicated i386 (32-bit x86) scratch registers (never allocated by regalloc).
+ * Allocatable GP pool is {eax, ecx, edx, ebx} (all 4 have 8-bit subregs al/cl/dl/bl);
+ * esi and edi are callee-saved scratch regs (saved whenever touched). */
+#define I386_SCRATCH_GP0 X64_RSI
+#define I386_SCRATCH_GP1 X64_RDI
+#define I386_SCRATCH_FP0 X64_XMM(5u)
+#define I386_SCRATCH_FP1 X64_XMM(6u)
+#define I386_SCRATCH_FP2 X64_XMM(7u)
+
 static inline bool x64_is_fp_preg(MPReg r) {
     return r >= 32u && r < 48u;
 }

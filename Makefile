@@ -14,7 +14,7 @@ LDFLAGS   :=
 SAN_FLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g -DPIR_VERIFY_ALL=1
 
 COMMON_SRCS   := src/common/arena.c src/common/diag.c
-TARGET_SRCS   := src/target/target.c src/target/abi_sysv_x64.c src/target/abi_aapcs64.c src/target/abi_win64.c src/target/abi_rv32.c src/target/abi_rv64.c src/target/abi_ppc32.c src/target/abi_avr.c src/target/abi_arm32.c
+TARGET_SRCS   := src/target/target.c src/target/abi_sysv_x64.c src/target/abi_aapcs64.c src/target/abi_win64.c src/target/abi_rv32.c src/target/abi_rv64.c src/target/abi_ppc32.c src/target/abi_avr.c src/target/abi_arm32.c src/target/abi_i386.c
 ANALYSIS_SRCS := src/analysis/cfg.c src/analysis/dom.c src/analysis/loops.c src/analysis/alias.c
 IR_SRCS       := src/ir/lexer.c src/ir/parser.c src/ir/printer.c src/ir/verify.c
 LOWER_SRCS    := src/lower/lower.c src/lower/exceptions.c src/lower/varargs.c src/lower/cabi.c \
@@ -36,7 +36,9 @@ BACKEND_SRCS  := src/backend/mir.c src/backend/regalloc.c src/backend/asm_common
                  src/backend/avr/avr_isel.c src/backend/avr/avr_frame.c \
                  src/backend/avr/avr_asm.c \
                  src/backend/thumb2/thumb2_isel.c src/backend/thumb2/thumb2_frame.c \
-                 src/backend/thumb2/thumb2_asm.c
+                 src/backend/thumb2/thumb2_asm.c \
+                 src/backend/i386/i386_isel.c src/backend/i386/i386_frame.c \
+                 src/backend/i386/i386_asm.c
 CORE_SRCS     := $(COMMON_SRCS) $(TARGET_SRCS) $(ANALYSIS_SRCS) $(IR_SRCS) $(LOWER_SRCS) $(OPT_SRCS) $(INTERP_SRCS) $(BACKEND_SRCS)
 HEADERS       := src/common/arena.h src/common/vec.h src/common/diag.h src/common/symset.h \
                  src/target/target.h src/target/abi.h \
@@ -53,7 +55,7 @@ TEST_M0_SAN := $(BUILD_DIR)/test_m0_ir_san
 TEST_M1     := $(BUILD_DIR)/test_m1_cfg_dom
 TEST_M1_SAN := $(BUILD_DIR)/test_m1_cfg_dom_san
 
-.PHONY: all clean test test-m0 test-m1 test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-avr test-thumb2 test-san test-roundtrip test-verifier-neg bench slimcc-pir bootstrap ada83-pir test-ada83 bench-ada83
+.PHONY: all clean test test-m0 test-m1 test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-avr test-thumb2 test-i386 test-san test-roundtrip test-verifier-neg bench slimcc-pir bootstrap ada83-pir test-ada83 bench-ada83
 
 all: $(BIN)
 
@@ -150,7 +152,10 @@ test-avr: $(BIN_SAN)
 test-thumb2: $(BIN_SAN)
 	sh tests/run_thumb2_tests.sh ./$(BIN_SAN)
 
-test-san: $(BIN_SAN) $(TEST_M0_SAN) $(TEST_M1_SAN) test-roundtrip test-verifier-neg test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-avr test-thumb2
+test-i386: $(BIN_SAN)
+	sh tests/run_i386_tests.sh ./$(BIN_SAN)
+
+test-san: $(BIN_SAN) $(TEST_M0_SAN) $(TEST_M1_SAN) test-roundtrip test-verifier-neg test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-avr test-thumb2 test-i386
 	./$(TEST_M0_SAN)
 	./$(TEST_M1_SAN)
 	./$(BIN_SAN) --version
@@ -186,7 +191,8 @@ test: $(BIN) test-m0 test-m1
 	sh tests/run_ppc32_tests.sh ./$(BIN)
 	sh tests/run_avr_tests.sh ./$(BIN)
 	sh tests/run_thumb2_tests.sh ./$(BIN)
-	@echo "ALL M0-M8 + RV32 + RV64 + PPC32 + AVR + THUMB2 TESTS PASSED"
+	sh tests/run_i386_tests.sh ./$(BIN)
+	@echo "ALL M0-M8 + RV32 + RV64 + PPC32 + AVR + THUMB2 + I386 TESTS PASSED"
 
 bench: $(BIN)
 	PIRC=./$(BIN) bash tests/benchmarks/run_benchmarks.sh

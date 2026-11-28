@@ -244,9 +244,11 @@ static void verify_lowered_cabi_meta(Verifier *v, uint32_t line, const char *ctx
                                      uint64_t byval_size, uint32_t byval_align,
                                      uint32_t stack_align, uint64_t max_sz) {
     if (byval_size > 0u) {
-        if (v->target && (v->target->arch != PIR_ARCH_X86_64 || v->target->os == PIR_OS_WINDOWS)) {
+        if (v->target &&
+            v->target->arch != PIR_ARCH_I386 &&
+            (v->target->arch != PIR_ARCH_X86_64 || v->target->os == PIR_OS_WINDOWS)) {
             pir_diag_error(v->diag, line, 0u,
-                           "%s'%s': byval_size is only valid on SysV x86-64 targets",
+                           "%s'%s': byval_size is only valid on SysV x86-64 or i386 targets",
                            ctx_prefix, name);
         }
         if (!is_valid_byval_ptr) {
@@ -374,12 +376,14 @@ static void verify_params_and_ret(Verifier *v, const char *owner, uint32_t line,
             if (cabi_ret->kind == PIR_CABI_RET_SRET_X8 && v->target->arch != PIR_ARCH_ARM64) {
                 pir_diag_error(v->diag, line, 0u, "'%s': sret_x8 is only valid on ARM64 targets", owner);
             }
-            if (cabi_ret->kind == PIR_CABI_RET_SRET_RAX && v->target->arch != PIR_ARCH_X86_64) {
-                pir_diag_error(v->diag, line, 0u, "'%s': sret_rax is only valid on x86-64 targets", owner);
+            if (cabi_ret->kind == PIR_CABI_RET_SRET_RAX &&
+                v->target->arch != PIR_ARCH_X86_64 && v->target->arch != PIR_ARCH_I386) {
+                pir_diag_error(v->diag, line, 0u, "'%s': sret_rax is only valid on x86-64/i386 targets", owner);
             }
             if (cabi_ret->kind == PIR_CABI_RET_MULTI_REG &&
-                (v->target->arch == PIR_ARCH_X86_64 || v->target->arch == PIR_ARCH_RV32 ||
-                 v->target->arch == PIR_ARCH_RV64 || v->target->arch == PIR_ARCH_PPC32) &&
+                (v->target->arch == PIR_ARCH_X86_64 || v->target->arch == PIR_ARCH_I386 ||
+                 v->target->arch == PIR_ARCH_RV32 || v->target->arch == PIR_ARCH_RV64 ||
+                 v->target->arch == PIR_ARCH_PPC32) &&
                 cabi_ret->reg_count > 2u) {
                 pir_diag_error(v->diag, line, 0u, "'%s': multi_ret supports at most 2 registers on this target", owner);
             }

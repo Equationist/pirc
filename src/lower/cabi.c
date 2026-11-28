@@ -796,7 +796,7 @@ static void populate_cabi_ret(const PirModule *mod, const PirTargetSpec *target,
      * on x86-64 (SysV and Win64), hidden sret pointer is returned in rax. */
     if (target->arch == PIR_ARCH_ARM64) {
         out->kind = PIR_CABI_RET_SRET_X8;
-    } else if (target->arch == PIR_ARCH_X86_64) {
+    } else if (target->arch == PIR_ARCH_X86_64 || target->arch == PIR_ARCH_I386) {
         out->kind = PIR_CABI_RET_SRET_RAX;
     }
 }

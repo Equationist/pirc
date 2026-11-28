@@ -1780,6 +1780,10 @@ static bool exec_function(PirInterp *it, PirFuncId func_id,
                     } else {
                         size_t slot_sz = (it->ptr_bytes == 2u) ? 2u : (it->ptr_bytes == 4u) ? 4u : 8u;
                         size_t cap = (it->ptr_bytes == 2u ? 8u : 32u) + (size_t)fr.vararg_count * (it->ptr_bytes == 2u ? 16u : 64u);
+                        for (uint32_t k = 0u; k < fr.vararg_count; ++k) {
+                            const PirCallArgMeta *mt = fr.vararg_meta ? &fr.vararg_meta[k] : NULL;
+                            if (mt && mt->byval_size > 0u) cap += (size_t)mt->byval_size + 16u;
+                        }
                         uint32_t va_aid = pir_interp_alloc_new(it, cap, it->ptr_bytes == 2u ? 2u : 16u, false, false, false, true);
                         if (va_aid == 0u) break;
                         PIR_VEC_PUSH(&fr.stack_allocs, va_aid);
@@ -1787,6 +1791,16 @@ static bool exec_function(PirInterp *it, PirFuncId func_id,
                         for (uint32_t k = 0u; k < fr.vararg_count; ++k) {
                             const PirVal *va = &fr.varargs[k];
                             const PirCallArgMeta *mt = fr.vararg_meta ? &fr.vararg_meta[k] : NULL;
+                            if (mt && mt->byval_size > 0u) {
+                                size_t al = (mt->byval_align > slot_sz) ? (size_t)mt->byval_align : slot_sz;
+                                if (al > slot_sz) {
+                                    off = (off + al - 1u) & ~(al - 1u);
+                                }
+                                PirPtr dst = { va_aid, (int64_t)off };
+                                pir_interp_mem_copy(it, dst, va->ptr, (size_t)mt->byval_size, false);
+                                off += ((size_t)mt->byval_size + slot_sz - 1u) & ~(slot_sz - 1u);
+                                continue;
+                            }
                             bool is_f32 = (va->ty.kind == PIR_TYPE_SCALAR && va->ty.u.scalar == PIR_SCALAR_F32 &&
                                            !(mt && mt->no_f32_promote));
                             size_t vsz = is_f32 ? 8u : type_byte_size(va->ty, it->ptr_bytes);

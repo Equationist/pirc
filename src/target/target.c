@@ -168,9 +168,30 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
         out->caps.has_hw_div    = true;  /* Thumb-2 sdiv / udiv */
         return true;
     }
-    if (strcmp(triple, "wasm32-unknown-unknown") == 0 ||
+    if (strcmp(triple, "i386-unknown-elf") == 0 ||
+        strcmp(triple, "i686-unknown-elf") == 0 ||
         strcmp(triple, "i386-unknown-linux-gnu") == 0 ||
-        strcmp(triple, "i686-unknown-linux-gnu") == 0) {
+        strcmp(triple, "i686-unknown-linux-gnu") == 0 ||
+        strcmp(triple, "i386-linux-gnu") == 0 ||
+        strcmp(triple, "i686-linux-gnu") == 0) {
+        out->arch               = PIR_ARCH_I386;
+        out->os                 = strstr(triple, "linux") ? PIR_OS_LINUX : PIR_OS_BAREMETAL;
+        out->ptr_bytes          = 4u;
+        out->is_big_endian      = false;
+        out->va_list_size       = 4u;
+        out->va_list_align      = 4u;
+        out->caps.max_simd_bits = 0u;    /* Scalarized SIMD; SSE2 used for scalar f32/f64 */
+        out->caps.max_int_bits  = 32u;
+        out->caps.has_mul_wide  = true;  /* x86 32-bit mul / imul -> eax:edx */
+        out->caps.has_add_carry = true;  /* x86 add/adc/sub/sbb */
+        out->caps.has_ovf_ops   = true;  /* x86 jo/jc overflow flags */
+        out->caps.has_bitops    = true;  /* x86 bsr/bsf/bswap */
+        out->caps.has_switch    = true;
+        out->caps.has_hw_fp     = true;  /* SSE2 scalar FP + x87 st(0) C returns */
+        out->caps.has_hw_div    = true;  /* x86 32-bit div / idiv */
+        return true;
+    }
+    if (strcmp(triple, "wasm32-unknown-unknown") == 0) {
         out->arch           = PIR_ARCH_CUSTOM;
         out->os             = PIR_OS_BAREMETAL;
         out->ptr_bytes      = 4u;
@@ -500,6 +521,9 @@ bool pir_abi_classify_param(const PirModule *mod, const PirTargetSpec *target,
     if (target->arch == PIR_ARCH_THUMB2) {
         return pir_abi_arm32_param(mod, target, pd, st, out);
     }
+    if (target->arch == PIR_ARCH_I386) {
+        return pir_abi_i386_param(mod, target, pd, st, out);
+    }
     return false;
 }
 
@@ -529,6 +553,9 @@ bool pir_abi_classify_retbuf(const PirModule *mod, const PirTargetSpec *target,
     }
     if (target->arch == PIR_ARCH_THUMB2) {
         return pir_abi_arm32_retbuf(mod, target, agg_ty, out);
+    }
+    if (target->arch == PIR_ARCH_I386) {
+        return pir_abi_i386_retbuf(mod, target, agg_ty, out);
     }
     return false;
 }

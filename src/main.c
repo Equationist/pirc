@@ -206,6 +206,20 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
                 execlp(t2_cc, t2_cc, target_flag, "-mcpu=cortex-m3", "-mfloat-abi=soft",
                        "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
             }
+        } else if (target && target->arch == PIR_ARCH_I386) {
+            const char *i386_cc = getenv("PIRC_I386_CC");
+            if (!i386_cc || !i386_cc[0]) {
+                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
+                    i386_cc = "/opt/homebrew/opt/llvm/bin/clang";
+                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
+                    i386_cc = "/usr/local/opt/llvm/bin/clang";
+                else
+                    i386_cc = "clang";
+            }
+            char target_flag[128];
+            snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
+            execlp(i386_cc, i386_cc, target_flag, "-march=pentium4",
+                   "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
         } else if (target && target->triple) {
             char target_flag[128];
             snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
