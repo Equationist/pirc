@@ -260,6 +260,33 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
         out->caps.has_hw_div    = true;  /* MIPS32r2 div/divu */
         return true;
     }
+    if (strcmp(triple, "mips64-unknown-elf") == 0 ||
+        strcmp(triple, "mips64-none-elf") == 0 ||
+        strcmp(triple, "mips64el-unknown-elf") == 0 ||
+        strcmp(triple, "mips64el-none-elf") == 0 ||
+        strcmp(triple, "mips64-unknown-linux-gnu") == 0 ||
+        strcmp(triple, "mips64-linux-gnu") == 0 ||
+        strcmp(triple, "mips64el-unknown-linux-gnu") == 0 ||
+        strcmp(triple, "mips64el-linux-gnu") == 0 ||
+        strcmp(triple, "mips64") == 0 ||
+        strcmp(triple, "mips64el") == 0) {
+        out->arch               = PIR_ARCH_MIPS64;
+        out->os                 = strstr(triple, "linux") ? PIR_OS_LINUX : PIR_OS_BAREMETAL;
+        out->ptr_bytes          = 8u;
+        out->is_big_endian      = (strstr(triple, "mips64el") == NULL);
+        out->va_list_size       = 8u;
+        out->va_list_align      = 8u;
+        out->caps.max_simd_bits = 0u;
+        out->caps.max_int_bits  = 64u;
+        out->caps.has_mul_wide  = true;  /* MIPS64r2 dmult/dmultu + mfhi/mflo (64x64->128) */
+        out->caps.has_add_carry = false;
+        out->caps.has_ovf_ops   = false;
+        out->caps.has_bitops    = false;
+        out->caps.has_switch    = true;
+        out->caps.has_hw_fp     = true;  /* MIPS64r2 CP1 64-bit FPU ($f0..$f31, FR=1) */
+        out->caps.has_hw_div    = true;  /* MIPS64r2 ddiv/ddivu */
+        return true;
+    }
     if (strcmp(triple, "thumbv7em-none-eabihf") == 0 ||
         strcmp(triple, "thumbv7em-unknown-eabihf") == 0 ||
         strcmp(triple, "armv7em-none-eabihf") == 0 ||
@@ -677,6 +704,9 @@ bool pir_abi_classify_param(const PirModule *mod, const PirTargetSpec *target,
     if (target->arch == PIR_ARCH_MIPS32) {
         return pir_abi_mips32_param(mod, target, pd, st, out);
     }
+    if (target->arch == PIR_ARCH_MIPS64) {
+        return pir_abi_mips64_param(mod, target, pd, st, out);
+    }
     if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) {
         return pir_abi_arm32_param(mod, target, pd, st, out);
     }
@@ -724,6 +754,9 @@ bool pir_abi_classify_retbuf(const PirModule *mod, const PirTargetSpec *target,
     }
     if (target->arch == PIR_ARCH_MIPS32) {
         return pir_abi_mips32_retbuf(mod, target, agg_ty, out);
+    }
+    if (target->arch == PIR_ARCH_MIPS64) {
+        return pir_abi_mips64_retbuf(mod, target, agg_ty, out);
     }
     if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) {
         return pir_abi_arm32_retbuf(mod, target, agg_ty, out);

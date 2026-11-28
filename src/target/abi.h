@@ -135,6 +135,10 @@ bool pir_abi_mips32_param(const PirModule *mod, const PirTargetSpec *target,
                           const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out);
 bool pir_abi_mips32_retbuf(const PirModule *mod, const PirTargetSpec *target,
                            PirType agg_ty, PirAbiArgInfo *out);
+bool pir_abi_mips64_param(const PirModule *mod, const PirTargetSpec *target,
+                          const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out);
+bool pir_abi_mips64_retbuf(const PirModule *mod, const PirTargetSpec *target,
+                           PirType agg_ty, PirAbiArgInfo *out);
 
 bool pir_abi_arm32_param(const PirModule *mod, const PirTargetSpec *target,
                          const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out);

@@ -360,6 +360,10 @@ static inline uint32_t avr_hi_reg(MPReg p) {
 #define MIPS_SCRATCH_FP0  MIPS_FP(10u)
 #define MIPS_SCRATCH_FP1  MIPS_FP(16u)
 #define MIPS_SCRATCH_FP2  MIPS_FP(18u)
+/* MIPS64 N64 uses $f12..$f19 as arg registers, so use caller-saved $f20..$f22 as scratches ($f23 = asm tmp). */
+#define MIPS64_SCRATCH_FP0 MIPS_FP(20u)
+#define MIPS64_SCRATCH_FP1 MIPS_FP(21u)
+#define MIPS64_SCRATCH_FP2 MIPS_FP(22u)
 
 static inline bool mips_is_fp_preg(MPReg r) {
     return r >= 32u && r < 64u;

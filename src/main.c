@@ -289,6 +289,20 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
             snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
             execlp(mips_cc, mips_cc, target_flag, "-mcpu=mips32r2", "-mabi=32",
                    "-mno-abicalls", "-fno-pic", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
+        } else if (target && target->arch == PIR_ARCH_MIPS64) {
+            const char *mips_cc = getenv("PIRC_MIPS64_CC");
+            if (!mips_cc || !mips_cc[0]) {
+                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
+                    mips_cc = "/opt/homebrew/opt/llvm/bin/clang";
+                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
+                    mips_cc = "/usr/local/opt/llvm/bin/clang";
+                else
+                    mips_cc = "clang";
+            }
+            char target_flag[128];
+            snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
+            execlp(mips_cc, mips_cc, target_flag, "-mcpu=mips64r2", "-mabi=64",
+                   "-mno-abicalls", "-fno-pic", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
         } else if (target && target->triple) {
             char target_flag[128];
             snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);

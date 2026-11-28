@@ -14,7 +14,7 @@ LDFLAGS   :=
 SAN_FLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g -DPIR_VERIFY_ALL=1
 
 COMMON_SRCS   := src/common/arena.c src/common/diag.c
-TARGET_SRCS   := src/target/target.c src/target/abi_sysv_x64.c src/target/abi_aapcs64.c src/target/abi_win64.c src/target/abi_rv32.c src/target/abi_rv64.c src/target/abi_ppc32.c src/target/abi_avr.c src/target/abi_msp430.c src/target/abi_m68k.c src/target/abi_sparc32.c src/target/abi_sparc64.c src/target/abi_mips32.c src/target/abi_arm32.c src/target/abi_i386.c
+TARGET_SRCS   := src/target/target.c src/target/abi_sysv_x64.c src/target/abi_aapcs64.c src/target/abi_win64.c src/target/abi_rv32.c src/target/abi_rv64.c src/target/abi_ppc32.c src/target/abi_avr.c src/target/abi_msp430.c src/target/abi_m68k.c src/target/abi_sparc32.c src/target/abi_sparc64.c src/target/abi_mips32.c src/target/abi_mips64.c src/target/abi_arm32.c src/target/abi_i386.c
 ANALYSIS_SRCS := src/analysis/cfg.c src/analysis/dom.c src/analysis/loops.c src/analysis/alias.c
 IR_SRCS       := src/ir/lexer.c src/ir/parser.c src/ir/printer.c src/ir/verify.c
 LOWER_SRCS    := src/lower/lower.c src/lower/exceptions.c src/lower/varargs.c src/lower/cabi.c \
@@ -45,6 +45,8 @@ BACKEND_SRCS  := src/backend/mir.c src/backend/regalloc.c src/backend/asm_common
                  src/backend/sparc64/sparc64_asm.c \
                  src/backend/mips32/mips32_isel.c src/backend/mips32/mips32_frame.c \
                  src/backend/mips32/mips32_asm.c \
+                 src/backend/mips64/mips64_isel.c src/backend/mips64/mips64_frame.c \
+                 src/backend/mips64/mips64_asm.c \
                  src/backend/thumb2/thumb2_isel.c src/backend/thumb2/thumb2_frame.c \
                  src/backend/thumb2/thumb2_asm.c \
                  src/backend/arm32/arm32_asm.c \
@@ -66,7 +68,7 @@ TEST_M0_SAN := $(BUILD_DIR)/test_m0_ir_san
 TEST_M1     := $(BUILD_DIR)/test_m1_cfg_dom
 TEST_M1_SAN := $(BUILD_DIR)/test_m1_cfg_dom_san
 
-.PHONY: all clean test test-m0 test-m1 test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-thumb2 test-arm32 test-i386 test-san test-roundtrip test-verifier-neg bench slimcc-pir bootstrap ada83-pir test-ada83 bench-ada83
+.PHONY: all clean test test-m0 test-m1 test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-thumb2 test-arm32 test-i386 test-san test-roundtrip test-verifier-neg bench slimcc-pir bootstrap ada83-pir test-ada83 bench-ada83
 
 all: $(BIN)
 
@@ -178,13 +180,16 @@ test-sparc64: $(BIN_SAN)
 test-mips32: $(BIN_SAN)
 	sh tests/run_mips32_tests.sh ./$(BIN_SAN)
 
+test-mips64: $(BIN_SAN)
+	sh tests/run_mips64_tests.sh ./$(BIN_SAN)
+
 test-arm32: $(BIN_SAN)
 	sh tests/run_arm32_tests.sh ./$(BIN_SAN)
 
 test-i386: $(BIN_SAN)
 	sh tests/run_i386_tests.sh ./$(BIN_SAN)
 
-test-san: $(BIN_SAN) $(TEST_M0_SAN) $(TEST_M1_SAN) test-roundtrip test-verifier-neg test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-thumb2 test-arm32 test-i386
+test-san: $(BIN_SAN) $(TEST_M0_SAN) $(TEST_M1_SAN) test-roundtrip test-verifier-neg test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-thumb2 test-arm32 test-i386
 	./$(TEST_M0_SAN)
 	./$(TEST_M1_SAN)
 	./$(BIN_SAN) --version
@@ -224,10 +229,11 @@ test: $(BIN) test-m0 test-m1
 	sh tests/run_sparc32_tests.sh ./$(BIN)
 	sh tests/run_sparc64_tests.sh ./$(BIN)
 	sh tests/run_mips32_tests.sh ./$(BIN)
+	sh tests/run_mips64_tests.sh ./$(BIN)
 	sh tests/run_thumb2_tests.sh ./$(BIN)
 	sh tests/run_arm32_tests.sh ./$(BIN)
 	sh tests/run_i386_tests.sh ./$(BIN)
-	@echo "ALL M0-M8 + RV32 + RV64 + PPC32 + AVR + MSP430 + M68K + SPARC32 + SPARC64 + MIPS32 + THUMB2 + ARM32 + I386 TESTS PASSED"
+	@echo "ALL M0-M8 + RV32 + RV64 + PPC32 + AVR + MSP430 + M68K + SPARC32 + SPARC64 + MIPS32 + MIPS64 + THUMB2 + ARM32 + I386 TESTS PASSED"
 
 bench: $(BIN)
 	PIRC=./$(BIN) bash tests/benchmarks/run_benchmarks.sh

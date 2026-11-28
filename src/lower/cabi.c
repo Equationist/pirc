@@ -71,7 +71,8 @@ static bool build_plan(const PirModule *mod, const PirTargetSpec *target,
                 ret_type.kind == PIR_TYPE_VECTOR)) {
         /* Match i128.c & simd.c: 32-bit/16-bit targets prepend a hidden sret ptr for i128/vectors. */
         st.gp_used += 1u;
-    } else if ((target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_SPARC64) &&
+    } else if ((target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_SPARC64 ||
+                target->arch == PIR_ARCH_MIPS64) &&
                ret_type.kind == PIR_TYPE_VECTOR) {
         /* Match simd.c: 64-bit targets with max_simd_bits==0 prepend hidden sret ptr for vector returns. */
         st.gp_used += 1u;
@@ -637,7 +638,8 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                     va_st.gp_used += nw;
                     if (va_st.gp_used > max_gp) va_st.gp_used = max_gp;
                 }
-            } else if ((target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_SPARC64) &&
+            } else if ((target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_SPARC64 ||
+                        target->arch == PIR_ARCH_MIPS64) &&
                        vinfo.kind == PIR_ABI_DIRECT && vinfo.reg_count > 0u) {
                 /* RV64 LP64D variadic byval: always passed in GP registers/stack (never FP regs). */
                 va_st = saved_va_st;
@@ -758,6 +760,7 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                  * a smaller integer-register return is right-justified in the register, so its
                  * bytes occupy the trailing bytes of stg_v at offset (rl.size - copy_sz). */
                 uint64_t src_off = (target->is_big_endian && target->arch != PIR_ARCH_SPARC64 &&
+                                    target->arch != PIR_ARCH_MIPS64 &&
                                     roff == 0u && copy_sz < rl.size &&
                                     rty.kind == PIR_TYPE_SCALAR && pir_scalar_is_int(rty.u.scalar))
                                    ? (rl.size - copy_sz) : 0u;
@@ -809,7 +812,7 @@ static void populate_cabi_ret(const PirModule *mod, const PirTargetSpec *target,
         out->agg_size  = ly.size;
         out->agg_align = ly.align;
     } else if (target->arch == PIR_ARCH_X86_64 || target->arch == PIR_ARCH_I386 ||
-               target->arch == PIR_ARCH_MIPS32) {
+               target->arch == PIR_ARCH_MIPS32 || target->arch == PIR_ARCH_MIPS64) {
         out->kind = PIR_CABI_RET_SRET_RAX;
     }
 }
@@ -1045,6 +1048,7 @@ static void rewrite_defined_callee(PirModule *mod, const PirTargetSpec *target,
         PirTypeLayout rl = pir_type_layout(mod, target, rty);
         uint32_t ret_al = ly.align > rl.align ? ly.align : rl.align;
         bool be_rjust = target->is_big_endian && target->arch != PIR_ARCH_SPARC64 &&
+                        target->arch != PIR_ARCH_MIPS64 &&
                         roff == 0u && ly.size > 0u && ly.size < rl.size &&
                         rty.kind == PIR_TYPE_SCALAR && pir_scalar_is_int(rty.u.scalar);
         for (uint32_t b = 0u; b < fn->blocks.len; ++b) {

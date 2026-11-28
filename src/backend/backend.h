@@ -105,6 +105,12 @@ bool pir_mips32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t 
 bool pir_mips32_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_mips32_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
 
+/* MIPS 64-bit (MIPS64r2 BE/LE, N64 ABI, 64-bit CP1 FPU) backend passes */
+bool pir_mips64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
+                          const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
+bool pir_mips64_frame_lower(MFunc *mf, PirDiag *diag);
+void pir_mips64_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+
 /* ARM Thumb-2 (ARMv7E-M, Cortex-M7 FPv5-D16) & ARM32 (ARMv7-A VFPv3-D16) backend passes */
 bool pir_thumb2_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                           const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);

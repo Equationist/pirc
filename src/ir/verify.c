@@ -249,9 +249,10 @@ static void verify_lowered_cabi_meta(Verifier *v, uint32_t line, const char *ctx
             v->target->arch != PIR_ARCH_MSP430 &&
             v->target->arch != PIR_ARCH_M68K &&
             v->target->arch != PIR_ARCH_MIPS32 &&
+            v->target->arch != PIR_ARCH_MIPS64 &&
             (v->target->arch != PIR_ARCH_X86_64 || v->target->os == PIR_OS_WINDOWS)) {
             pir_diag_error(v->diag, line, 0u,
-                           "%s'%s': byval_size is only valid on SysV x86-64, i386, MSP430, M68k, or MIPS32 targets",
+                           "%s'%s': byval_size is only valid on SysV x86-64, i386, MSP430, M68k, MIPS32, or MIPS64 targets",
                            ctx_prefix, name);
         }
         if (!is_valid_byval_ptr) {
@@ -382,8 +383,8 @@ static void verify_params_and_ret(Verifier *v, const char *owner, uint32_t line,
             }
             if (cabi_ret->kind == PIR_CABI_RET_SRET_RAX &&
                 v->target->arch != PIR_ARCH_X86_64 && v->target->arch != PIR_ARCH_I386 &&
-                v->target->arch != PIR_ARCH_MIPS32) {
-                pir_diag_error(v->diag, line, 0u, "'%s': sret_rax is only valid on x86-64/i386/MIPS32 targets", owner);
+                v->target->arch != PIR_ARCH_MIPS32 && v->target->arch != PIR_ARCH_MIPS64) {
+                pir_diag_error(v->diag, line, 0u, "'%s': sret_rax is only valid on x86-64/i386/MIPS targets", owner);
             }
             if (cabi_ret->kind == PIR_CABI_RET_MULTI_REG &&
                 (v->target->arch == PIR_ARCH_X86_64 || v->target->arch == PIR_ARCH_I386 ||
