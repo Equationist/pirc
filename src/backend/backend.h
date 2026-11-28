@@ -57,6 +57,12 @@ bool pir_rv32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
 bool pir_rv32_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_rv32_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
 
+/* RISC-V 64-bit (RV64IMAFD) backend passes */
+bool pir_rv64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
+                        const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
+bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag);
+void pir_rv64_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+
 /* PowerPC 32-bit Big-Endian (SysV SVR4) backend passes */
 bool pir_ppc32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                          const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);

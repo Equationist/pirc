@@ -68,6 +68,9 @@ static bool build_plan(const PirModule *mod, const PirTargetSpec *target,
                 ret_type.kind == PIR_TYPE_VECTOR)) {
         /* Match i128.c & simd.c: 32-bit/16-bit targets prepend a hidden sret ptr for i128/vectors. */
         st.gp_used += 1u;
+    } else if (target->arch == PIR_ARCH_RV64 && ret_type.kind == PIR_TYPE_VECTOR) {
+        /* Match simd.c: RV64 (max_simd_bits==0) prepends a hidden sret ptr for vector returns. */
+        st.gp_used += 1u;
     }
 
     if (param_count > 0u) {
@@ -627,6 +630,35 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                     }
                     va_st.gp_used += nw;
                     if (va_st.gp_used > max_gp) va_st.gp_used = max_gp;
+                }
+            } else if (target->arch == PIR_ARCH_RV64 &&
+                       vinfo.kind == PIR_ABI_DIRECT && vinfo.reg_count > 0u) {
+                /* RV64 LP64D variadic byval: always passed in GP registers/stack (never FP regs). */
+                va_st = saved_va_st;
+                PirTypeLayout vly = pir_type_layout(mod, target, vpd.abi_type);
+                if (vly.size > 16u) {
+                    memset(&vinfo, 0, sizeof(vinfo));
+                    vinfo.kind    = PIR_ABI_INDIRECT;
+                    vinfo.gp_used = 1u;
+                    if (va_st.gp_used < 8u) va_st.gp_used++;
+                } else {
+                    uint32_t nw = (vly.size <= 8u) ? 1u : 2u;
+                    vinfo.reg_count       = nw;
+                    vinfo.fp_used         = 0u;
+                    vinfo.gp_used         = nw;
+                    vinfo.force_stack     = false;
+                    vinfo.has_reg_offsets = false;
+                    for (uint32_t w = 0u; w < nw; ++w) {
+                        vinfo.regs[w] = ti64;
+                    }
+                    if (vly.align >= 16u) {
+                        if (va_st.gp_used < 8u && (va_st.gp_used & 1u) != 0u) {
+                            va_st.gp_used++;
+                        }
+                        vinfo.stack_align = 16u;
+                    }
+                    va_st.gp_used += nw;
+                    if (va_st.gp_used > 8u) va_st.gp_used = 8u;
                 }
             } else if (target->arch == PIR_ARCH_ARM64 && target->os != PIR_OS_MACOS) {
                 emit_va_reg_pads(&new_ops, &vinfo, ti64);

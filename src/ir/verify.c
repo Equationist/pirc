@@ -379,7 +379,7 @@ static void verify_params_and_ret(Verifier *v, const char *owner, uint32_t line,
             }
             if (cabi_ret->kind == PIR_CABI_RET_MULTI_REG &&
                 (v->target->arch == PIR_ARCH_X86_64 || v->target->arch == PIR_ARCH_RV32 ||
-                 v->target->arch == PIR_ARCH_PPC32) &&
+                 v->target->arch == PIR_ARCH_RV64 || v->target->arch == PIR_ARCH_PPC32) &&
                 cabi_ret->reg_count > 2u) {
                 pir_diag_error(v->diag, line, 0u, "'%s': multi_ret supports at most 2 registers on this target", owner);
             }
@@ -400,7 +400,8 @@ static void verify_params_and_ret(Verifier *v, const char *owner, uint32_t line,
             if (cabi_ret->reg_count < 2u || cabi_ret->reg_count > 4u) {
                 pir_diag_error(v->diag, line, 0u, "'%s': multi_ret requires 2..4 registers", owner);
             } else {
-                bool pad_regs = (v->target && v->target->arch == PIR_ARCH_RV32);
+                bool pad_regs = (v->target &&
+                                 (v->target->arch == PIR_ARCH_RV32 || v->target->arch == PIR_ARCH_RV64));
                 for (uint32_t r = 0u; r < cabi_ret->reg_count; ++r) {
                     PirType rt = cabi_ret->regs[r];
                     check_ssa_type(v, rt, line, "multi_ret register");
