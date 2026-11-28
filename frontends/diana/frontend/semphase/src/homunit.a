@@ -93,46 +93,11 @@ package body HOMUNIT is
 			    if P1_T /= SEMGLOB.PREDEFINED_STRING or else RET_T /= PFX_T then
 				ERROR(D(LX_SRCPOS, UNIT_NAME), "Attribute renaming profile mismatch");
 			    end if;
+			    -- LRM 8.5(7) / 4.3.2(6) (b85013d): 'VALUE has unconstrained STRING formal -> OTHERS illegal in default
+			    AGGRESO.CHECK_ARRAY_AGG_OTHERS(D(SM_INIT_EXP, P1_ID), SEMGLOB.PREDEFINED_STRING);
 			when others =>
 			    null;
 			end case;
-		    end if;
-		end;
-	    end if;
-	    -- LRM 8.5(7) / 4.3.2(6) (b85013d): 'VALUE has unconstrained STRING formal -> OTHERS illegal in default
-	    if KIND(NEW_NAME) = DN_ATTRIBUTE
-	    and then D(AS_USED_NAME_ID, NEW_NAME) /= CONST_VOID
-	    and then D(SM_DEFN, D(AS_USED_NAME_ID, NEW_NAME)) /= CONST_VOID
-	    and then KIND(D(SM_DEFN, D(AS_USED_NAME_ID, NEW_NAME))) = DN_ATTRIBUTE_ID
-	    and then DI(XD_POS, D(SM_DEFN, D(AS_USED_NAME_ID, NEW_NAME))) = PRENAME.DEFINED_ATTRIBUTES'POS(PRENAME.VALUE)
-	    and then HEADER /= CONST_VOID and then D(AS_PARAM_S, HEADER) /= CONST_VOID then
-		declare
-		    PC1: PARAM_CURSOR_TYPE;
-		    DEF_E: TREE;
-		    AL: SEQ_TYPE;
-		    IT, CH: TREE;
-		    CS: SEQ_TYPE;
-		begin
-		    INIT_PARAM_CURSOR(PC1, LIST(D(AS_PARAM_S, HEADER)));
-		    ADVANCE_PARAM_CURSOR(PC1);
-		    if PC1.ID /= CONST_VOID then
-			DEF_E := D(SM_INIT_EXP, PC1.ID);
-			if DEF_E /= CONST_VOID and then KIND(DEF_E) = DN_AGGREGATE then
-			    AL := LIST(D(AS_GENERAL_ASSOC_S, DEF_E));
-			    while not IS_EMPTY(AL) loop
-				POP(AL, IT);
-				if KIND(IT) = DN_NAMED then
-				    CS := LIST(D(AS_CHOICE_S, IT));
-				    while not IS_EMPTY(CS) loop
-					POP(CS, CH);
-					if KIND(CH) = DN_CHOICE_OTHERS then
-					    ERROR(D(LX_SRCPOS, DEF_E), "OTHERS not allowed in unconstrained array aggregate");
-					    exit;
-					end if;
-				    end loop;
-				end if;
-			    end loop;
-			end if;
 		    end if;
 		end;
 	    end if;

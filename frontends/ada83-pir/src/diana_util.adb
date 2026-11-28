@@ -1723,4 +1723,88 @@ package body Diana_Util is
       return To_String (Res);
    end Decode_Ada_String_Lit;
 
+   function Type_Contains_Task_Generic (Raw_T : TREE; Depth : Natural := 0) return Boolean is
+      R : constant TREE := Resolve_T (Raw_T);
+   begin
+      if Is_Void_Tree (R) or else Depth > 32 then
+         return False;
+      end if;
+      if Is_Task_Type (R) then
+         return True;
+      elsif Is_Constrained_Array (R) or else KIND (R) = DN_ARRAY then
+         declare
+            BT : constant TREE := Base_T (R);
+         begin
+            return not Is_Void_Tree (BT) and then KIND (BT) = DN_ARRAY
+              and then Type_Contains_Task_Generic (D (SM_COMP_TYPE, BT), Depth + 1);
+         end;
+      elsif Is_Record_Type (R) then
+         declare
+            BT : constant TREE := Base_T (R);
+
+            function Comp_List_Has_Task (CL : TREE; Dp : Natural) return Boolean is
+            begin
+               if Is_Void_Tree (CL) or else Dp > 32 then
+                  return False;
+               end if;
+               if not Is_Void_Tree (D (AS_DECL_S, CL)) then
+                  declare
+                     DL : SEQ_TYPE := LIST (D (AS_DECL_S, CL));
+                     It : TREE;
+                  begin
+                     while not IS_EMPTY (DL) loop
+                        POP (DL, It);
+                        if KIND (It) = DN_VARIABLE_DECL then
+                           declare
+                              CID : constant TREE := HEAD (LIST (D (AS_SOURCE_NAME_S, It)));
+                           begin
+                              if Type_Contains_Task_Generic (D (SM_OBJ_TYPE, CID), Dp + 1) then
+                                 return True;
+                              end if;
+                           end;
+                        end if;
+                     end loop;
+                  end;
+               end if;
+               declare
+                  VP : constant TREE := D (AS_VARIANT_PART, CL);
+               begin
+                  if not Is_Void_Tree (VP) and then KIND (VP) = DN_VARIANT_PART
+                    and then not Is_Void_Tree (D (AS_VARIANT_S, VP))
+                  then
+                     declare
+                        VL : SEQ_TYPE := LIST (D (AS_VARIANT_S, VP));
+                        VN : TREE;
+                     begin
+                        while not IS_EMPTY (VL) loop
+                           POP (VL, VN);
+                           if KIND (VN) = DN_VARIANT
+                             and then Comp_List_Has_Task (D (AS_COMP_LIST, VN), Dp + 1)
+                           then
+                              return True;
+                           end if;
+                        end loop;
+                     end;
+                  end if;
+               end;
+               return False;
+            end Comp_List_Has_Task;
+         begin
+            if not Is_Void_Tree (BT) and then KIND (BT) = DN_RECORD then
+               return Comp_List_Has_Task (D (SM_COMP_LIST, BT), Depth);
+            end if;
+         end;
+      end if;
+      return False;
+   end Type_Contains_Task_Generic;
+
+   function Type_Contains_Task_AST_Inst is new Type_Contains_Task_Generic
+     (Resolve_T => Resolve_Type_Spec,
+      Base_T    => Base_Type_Spec);
+
+   function Type_Contains_Task_AST (Raw_T : TREE; Depth : Natural := 0) return Boolean is
+   begin
+      return Type_Contains_Task_AST_Inst (Raw_T, Depth);
+   end Type_Contains_Task_AST;
+
 end Diana_Util;

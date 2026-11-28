@@ -113,7 +113,7 @@ package body Cg_Expr.Call is
                  (if Is_Void_Tree (Pfx_Def) then CONST_VOID
                   elsif KIND (Pfx_Def) in CLASS_TYPE_NAME
                   then Subst_Resolve_Type (Ctx, D (SM_TYPE_SPEC, Pfx_Def))
-                  else Resolve_Type_Spec (Pfx_Def));
+                  else Subst_Resolve_Type (Ctx, Pfx_Def));
                Arg_N    : TREE := CONST_VOID;
                PL       : SEQ_TYPE := Param_L;
             begin
@@ -324,7 +324,7 @@ package body Cg_Expr.Call is
                is
                begin
                   if not Is_Void_Tree (Tgt_T)
-                    and then KIND (Resolve_Type_Spec (Tgt_T)) = DN_CONSTRAINED_RECORD
+                    and then KIND (Subst_Resolve_Type (Ctx, Tgt_T)) = DN_CONSTRAINED_RECORD
                   then
                      if Needs_Record_Rep_Conv (Ctx, Src_T, Tgt_T) then
                         declare
@@ -487,7 +487,7 @@ package body Cg_Expr.Call is
                                                   Dst_Ptr        => In_LV.Reg,
                                                   Src_T          => FT,
                                                   Dst_T          => In_T,
-                                                  Check_Dst_Disc => (not Is_Void_Tree (In_T) and then KIND (Resolve_Type_Spec (In_T)) = DN_CONSTRAINED_RECORD)));
+                                                  Check_Dst_Disc => (not Is_Void_Tree (In_T) and then KIND (Subst_Resolve_Type (Ctx, In_T)) = DN_CONSTRAINED_RECORD)));
                                              end;
                                           elsif Has_Interm_Rep then
                                              -- Intermediate rep-change conversion whose outer & inner reps match:
@@ -523,7 +523,7 @@ package body Cg_Expr.Call is
                                                       Conv_RT : constant TREE := Subst_Tree (Ctx, D (SM_EXP_TYPE, Walk_A));
                                                    begin
                                                       if not Is_Void_Tree (Conv_RT)
-                                                        and then KIND (Resolve_Type_Spec (Conv_RT)) = DN_CONSTRAINED_RECORD
+                                                        and then KIND (Subst_Resolve_Type (Ctx, Conv_RT)) = DN_CONSTRAINED_RECORD
                                                       then
                                                          Post_Checks.Append ((Act_Ptr => AV.Reg, Act_Type => Conv_RT, Src_Type => FT, Is_Record => True));
                                                       end if;
@@ -536,7 +536,7 @@ package body Cg_Expr.Call is
                                                    In_T : constant TREE := Subst_Tree (Ctx, D (SM_EXP_TYPE, Walk_A));
                                                 begin
                                                    if not Is_Void_Tree (In_T)
-                                                     and then KIND (Resolve_Type_Spec (In_T)) = DN_CONSTRAINED_RECORD
+                                                     and then KIND (Subst_Resolve_Type (Ctx, In_T)) = DN_CONSTRAINED_RECORD
                                                    then
                                                       Post_Checks.Append ((Act_Ptr => AV.Reg, Act_Type => In_T, Src_Type => FT, Is_Record => True));
                                                    end if;

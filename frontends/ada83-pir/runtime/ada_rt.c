@@ -992,6 +992,17 @@ static uint64_t ada_gcd_u64(uint64_t a, uint64_t b) {
     return a;
 }
 
+static int fixed_pow2_ratio(double sub_small, double base_small, int *k_out) {
+    if (!(sub_small >= base_small)) return 0;
+    int exp = 0;
+    double m = frexp(sub_small / base_small, &exp);
+    if (m == 0.5 && exp >= 1 && exp <= 63) {
+        *k_out = exp - 1;
+        return 1;
+    }
+    return 0;
+}
+
 int32_t __ada_fixed_mantissa(int64_t lo_ticks, int64_t hi_ticks, double base_small, double sub_small) {
     if (hi_ticks < lo_ticks) return 0;
     uint64_t alo = ada_abs_i64(lo_ticks);
@@ -999,18 +1010,13 @@ int32_t __ada_fixed_mantissa(int64_t lo_ticks, int64_t hi_ticks, double base_sma
     uint64_t mt = (alo > ahi) ? alo : ahi;
     if (mt == 0ULL) return 0;
     if (!(base_small > 0.0) || !(sub_small > 0.0)) return 1;
-    if (sub_small >= base_small) {
-        double div = sub_small / base_small;
-        int exp = 0;
-        double m = frexp(div, &exp);
-        if (m == 0.5 && exp >= 1 && exp <= 63) {
-            int k = exp - 1; /* div == 2^k */
-            int p = (mt <= 1ULL) ? 0 : (64 - __builtin_clzll(mt - 1ULL));
-            int b = p - k;
-            if (b < 1) b = 1;
-            if (b > 63) b = 63;
-            return (int32_t)b;
-        }
+    int k = 0;
+    if (fixed_pow2_ratio(sub_small, base_small, &k)) {
+        int p = (mt <= 1ULL) ? 0 : (64 - __builtin_clzll(mt - 1ULL));
+        int b = p - k;
+        if (b < 1) b = 1;
+        if (b > 63) b = 63;
+        return (int32_t)b;
     }
     double r = (double)mt * (base_small / sub_small);
     if (!(r > 0.0)) return 1;
@@ -1028,17 +1034,12 @@ int64_t __ada_fixed_large_ticks(int64_t lo_ticks, int64_t hi_ticks, double base_
     if (b <= 0) return 0;
     uint64_t mag = (b >= 63) ? 0x7FFFFFFFFFFFFFFFULL : ((1ULL << b) - 1ULL);
     if (!(base_small > 0.0) || !(sub_small > 0.0)) return (int64_t)mag;
-    if (sub_small >= base_small) {
-        double div = sub_small / base_small;
-        int exp = 0;
-        double m = frexp(div, &exp);
-        if (m == 0.5 && exp >= 1 && exp <= 63) {
-            int k = exp - 1;
-            if (k >= 63 || mag > (0x7FFFFFFFFFFFFFFFULL >> k)) {
-                return INT64_MAX;
-            }
-            return (int64_t)(mag << k);
+    int k = 0;
+    if (fixed_pow2_ratio(sub_small, base_small, &k)) {
+        if (k >= 63 || mag > (0x7FFFFFFFFFFFFFFFULL >> k)) {
+            return INT64_MAX;
         }
+        return (int64_t)(mag << k);
     }
     double v = (double)mag * (sub_small / base_small);
     if (!(v >= 0.0)) return 0;

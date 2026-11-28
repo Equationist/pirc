@@ -348,36 +348,109 @@ package body AGGRESO is
     end RESOLVE_RECORD_ASSOC_S;
 
 
-    function IS_STATIC_CONSTRAINED_ARRAY(TS: TREE) return BOOLEAN is
-	U_TS: constant TREE := UNWRAP_FULL_TYPE_SPEC(TS);
+    function ARRAY_NDIMS(ARRAY_BASE: TREE) return NATURAL is
+	CNT: NATURAL := 0;
 	IL: SEQ_TYPE;
-	IDX: TREE;
+	IT: TREE;
     begin
-	if U_TS = CONST_VOID or else KIND(U_TS) /= DN_CONSTRAINED_ARRAY
-	or else D(SM_INDEX_SUBTYPE_S, U_TS) = CONST_VOID then
+	if ARRAY_BASE /= CONST_VOID and then KIND(ARRAY_BASE) = DN_ARRAY
+	and then D(SM_INDEX_S, ARRAY_BASE) /= CONST_VOID then
+	    IL := LIST(D(SM_INDEX_S, ARRAY_BASE));
+	    while not IS_EMPTY(IL) loop
+		POP(IL, IT);
+		CNT := CNT + 1;
+	    end loop;
+	end if;
+	if CNT = 0 then
+	    return 1;
+	end if;
+	return CNT;
+    end ARRAY_NDIMS;
+
+    function AGGREGATE_HAS_OTHERS
+		( EXP:			TREE
+		; NDIMS:		NATURAL )
+	    return BOOLEAN
+    is
+	AL: SEQ_TYPE;
+	IT: TREE;
+	CS: SEQ_TYPE;
+	CH: TREE;
+    begin
+	if EXP = CONST_VOID or else KIND(EXP) /= DN_AGGREGATE or else NDIMS = 0 then
 	    return FALSE;
 	end if;
-	IL := LIST(D(SM_INDEX_SUBTYPE_S, U_TS));
-	while not IS_EMPTY(IL) loop
-	    POP(IL, IDX);
-	    if not CHKSTAT.IS_STATIC_SUBTYPE(IDX) then
-		return FALSE;
+	AL := LIST(D(AS_GENERAL_ASSOC_S, EXP));
+	while not IS_EMPTY(AL) loop
+	    POP(AL, IT);
+	    if KIND(IT) = DN_ASSOC or else KIND(IT) = DN_NAMED then
+		CS := LIST(D(AS_CHOICE_S, IT));
+		while not IS_EMPTY(CS) loop
+		    POP(CS, CH);
+		    if KIND(CH) = DN_CHOICE_OTHERS then
+			return TRUE;
+		    end if;
+		end loop;
+		if NDIMS > 1 and then AGGREGATE_HAS_OTHERS(D(AS_EXP, IT), NDIMS - 1) then
+		    return TRUE;
+		end if;
+	    elsif NDIMS > 1 and then AGGREGATE_HAS_OTHERS(IT, NDIMS - 1) then
+		return TRUE;
 	    end if;
 	end loop;
-	return TRUE;
-    end IS_STATIC_CONSTRAINED_ARRAY;
+	return FALSE;
+    end AGGREGATE_HAS_OTHERS;
 
     procedure CHECK_ARRAY_AGG_OTHERS
 		( EXP:			TREE
 		; SUBTYPE_SPEC:		TREE )
     is
 	U_TS: constant TREE := UNWRAP_FULL_TYPE_SPEC(SUBTYPE_SPEC);
-	HAS_OTH: BOOLEAN := FALSE;
-	HAS_OTHER_CH: BOOLEAN := FALSE;
-	AL: SEQ_TYPE;
-	IT: TREE;
-	CS: SEQ_TYPE;
-	CH: TREE;
+	BS: TREE;
+	NDIMS: NATURAL;
+
+	procedure CHECK_DIM_OTHERS(E: TREE; IDX_L: SEQ_TYPE) is
+	    HAS_OTH: BOOLEAN := FALSE;
+	    HAS_OTHER_CH: BOOLEAN := FALSE;
+	    AL: SEQ_TYPE;
+	    IT: TREE;
+	    CS: SEQ_TYPE;
+	    CH: TREE;
+	    CUR_IDX: TREE;
+	    REM_IDX: SEQ_TYPE;
+	begin
+	    if E = CONST_VOID or else KIND(E) /= DN_AGGREGATE or else IS_EMPTY(IDX_L) then
+		return;
+	    end if;
+	    CUR_IDX := HEAD(IDX_L);
+	    REM_IDX := TAIL(IDX_L);
+	    AL := LIST(D(AS_GENERAL_ASSOC_S, E));
+	    while not IS_EMPTY(AL) loop
+		POP(AL, IT);
+		if KIND(IT) = DN_NAMED then
+		    CS := LIST(D(AS_CHOICE_S, IT));
+		    while not IS_EMPTY(CS) loop
+			POP(CS, CH);
+			if KIND(CH) = DN_CHOICE_OTHERS then
+			    HAS_OTH := TRUE;
+			else
+			    HAS_OTHER_CH := TRUE;
+			end if;
+		    end loop;
+		    if not IS_EMPTY(REM_IDX) then
+			CHECK_DIM_OTHERS(D(AS_EXP, IT), REM_IDX);
+		    end if;
+		else
+		    HAS_OTHER_CH := TRUE;
+		    if not IS_EMPTY(REM_IDX) then
+			CHECK_DIM_OTHERS(IT, REM_IDX);
+		    end if;
+		end if;
+	    end loop;
+	    if HAS_OTH and then HAS_OTHER_CH and then not CHKSTAT.IS_STATIC_SUBTYPE(CUR_IDX) then
+		ERROR(D(LX_SRCPOS, E), "OTHERS with other choices requires static array subtype");
+	    end if;
+	end CHECK_DIM_OTHERS;
     begin
 	if EXP = CONST_VOID or else KIND(EXP) /= DN_AGGREGATE or else U_TS = CONST_VOID then
 	    return;
@@ -385,32 +458,63 @@ package body AGGRESO is
 	if KIND(U_TS) /= DN_ARRAY and then KIND(U_TS) /= DN_CONSTRAINED_ARRAY then
 	    return;
 	end if;
-	AL := LIST(D(AS_GENERAL_ASSOC_S, EXP));
-	while not IS_EMPTY(AL) loop
-	    POP(AL, IT);
-	    if KIND(IT) = DN_NAMED then
-		CS := LIST(D(AS_CHOICE_S, IT));
-		while not IS_EMPTY(CS) loop
-		    POP(CS, CH);
-		    if KIND(CH) = DN_CHOICE_OTHERS then
-			HAS_OTH := TRUE;
-		    else
-			HAS_OTHER_CH := TRUE;
-		    end if;
-		end loop;
-	    else
-		HAS_OTHER_CH := TRUE;
-	    end if;
-	end loop;
-	if HAS_OTH then
-	    if KIND(U_TS) = DN_ARRAY then
+	BS := GET_BASE_STRUCT(U_TS);
+	NDIMS := ARRAY_NDIMS(BS);
+	if KIND(U_TS) = DN_ARRAY then
+	    if AGGREGATE_HAS_OTHERS(EXP, NDIMS) then
 		ERROR(D(LX_SRCPOS, EXP), "OTHERS not allowed in unconstrained array aggregate");
-	    elsif HAS_OTHER_CH and then KIND(U_TS) = DN_CONSTRAINED_ARRAY
-	    and then not IS_STATIC_CONSTRAINED_ARRAY(U_TS) then
-		ERROR(D(LX_SRCPOS, EXP), "OTHERS with other choices requires static array subtype");
 	    end if;
+	    return;
+	end if;
+	if D(SM_INDEX_SUBTYPE_S, U_TS) /= CONST_VOID then
+	    CHECK_DIM_OTHERS(EXP, LIST(D(SM_INDEX_SUBTYPE_S, U_TS)));
 	end if;
     end CHECK_ARRAY_AGG_OTHERS;
+
+    function RESOLVE_TARGET_EXP
+		( EXP:			TREE
+		; SUBTYPE_SPEC:		TREE
+		; TYPESET:		TYPESET_TYPE
+		; CHECK_OTHERS:		BOOLEAN := TRUE )
+	    return TREE
+    is
+	U_TS: constant TREE := UNWRAP_FULL_TYPE_SPEC(SUBTYPE_SPEC);
+	RES: TREE;
+    begin
+	if EXP /= CONST_VOID and then KIND(EXP) = DN_AGGREGATE
+	and then not IS_EMPTY(TYPESET)
+	and then U_TS /= CONST_VOID and then KIND(U_TS) = DN_CONSTRAINED_ARRAY then
+	    RES := RESOLVE_EXP(EXP, U_TS);
+	else
+	    RES := RESOLVE_EXP(EXP, TYPESET);
+	end if;
+	if CHECK_OTHERS then
+	    CHECK_ARRAY_AGG_OTHERS(RES, SUBTYPE_SPEC);
+	end if;
+	return RES;
+    end RESOLVE_TARGET_EXP;
+
+    procedure RESOLVE_ARRAY_AGG_FOR_SUBTYPE
+		( EXP:			TREE
+		; SUB_TS:		TREE
+		; NAMED_OTHERS_OK:	BOOLEAN )
+    is
+	SCALAR_LIST: SEQ_TYPE := MAKE;
+	IDX_L: SEQ_TYPE;
+    begin
+	if KIND(SUB_TS) = DN_CONSTRAINED_ARRAY
+	and then D(SM_INDEX_SUBTYPE_S, SUB_TS) /= CONST_VOID then
+	    IDX_L := LIST(D(SM_INDEX_SUBTYPE_S, SUB_TS));
+	else
+	    IDX_L := LIST(D(SM_INDEX_S, GET_BASE_STRUCT(SUB_TS)));
+	end if;
+	RESOLVE_ARRAY_SUBAGGREGATE
+	    ( EXP
+	    , D(SM_COMP_TYPE, GET_BASE_STRUCT(SUB_TS))
+	    , IDX_L
+	    , SCALAR_LIST
+	    , NAMED_OTHERS_OK => NAMED_OTHERS_OK );
+    end RESOLVE_ARRAY_AGG_FOR_SUBTYPE;
 
     function RESOLVE_EXP_OR_AGGREGATE
 		( EXP:			TREE
@@ -423,23 +527,10 @@ package body AGGRESO is
     begin
 	if U_TS /= CONST_VOID and then KIND(U_TS) = DN_CONSTRAINED_ARRAY then
 	    if KIND(EXP) = DN_AGGREGATE then
-		declare
-		    IDX_L: SEQ_TYPE;
-		    EFF_OK: constant BOOLEAN :=
-			NAMED_OTHERS_OK and then IS_STATIC_CONSTRAINED_ARRAY(U_TS);
-		begin
-		    if D(SM_INDEX_SUBTYPE_S, U_TS) /= CONST_VOID then
-			IDX_L := LIST(D(SM_INDEX_SUBTYPE_S, U_TS));
-		    else
-			IDX_L := LIST(D(SM_INDEX_S, GET_BASE_STRUCT(U_TS)));
-		    end if;
-		    RESOLVE_ARRAY_SUBAGGREGATE
-			( EXP
-			, D(SM_COMP_TYPE, GET_BASE_STRUCT(U_TS))
-			, IDX_L
-			, SCALAR_LIST
-			, EFF_OK );
-		end;
+		RESOLVE_ARRAY_AGG_FOR_SUBTYPE
+		    ( EXP
+		    , U_TS
+		    , NAMED_OTHERS_OK => NAMED_OTHERS_OK );
 		D(SM_EXP_TYPE, EXP, SUBTYPE_SPEC);
 	    elsif KIND(EXP) = DN_STRING_LITERAL then
 		RESOLVE_STRING_SUBAGGREGATE
@@ -464,29 +555,16 @@ package body AGGRESO is
 		; TYPE_SPEC:		TREE )
     is
 	TYPE_STRUCT: TREE := GET_BASE_STRUCT(TYPE_SPEC);
-	SCALAR_LIST: SEQ_TYPE := MAKE;
     begin
 	if KIND(TYPE_STRUCT) = DN_RECORD then
 	    RESOLVE_RECORD_AGGREGATE(EXP, TYPE_STRUCT);
 	    D(SM_EXP_TYPE, EXP, TYPE_SPEC);
 	elsif KIND(TYPE_STRUCT) = DN_ARRAY then
-	    declare
-		NAMED_OK: constant BOOLEAN := IS_STATIC_CONSTRAINED_ARRAY(TYPE_SPEC);
-		IDX_L: SEQ_TYPE;
-	    begin
-		if KIND(TYPE_SPEC) = DN_CONSTRAINED_ARRAY
-		and then D(SM_INDEX_SUBTYPE_S, TYPE_SPEC) /= CONST_VOID then
-		    IDX_L := LIST(D(SM_INDEX_SUBTYPE_S, TYPE_SPEC));
-		else
-		    IDX_L := LIST(D(SM_INDEX_S, GET_BASE_STRUCT(TYPE_SPEC)));
-		end if;
-		RESOLVE_ARRAY_SUBAGGREGATE
-		    ( EXP
-		    , D(SM_COMP_TYPE, GET_BASE_STRUCT(TYPE_SPEC))
-		    , IDX_L
-		    , SCALAR_LIST
-		    , NAMED_OTHERS_OK => NAMED_OK );
-	    end;
+	    RESOLVE_ARRAY_AGG_FOR_SUBTYPE
+		( EXP
+		, TYPE_SPEC
+		, NAMED_OTHERS_OK => (UNWRAP_FULL_TYPE_SPEC(TYPE_SPEC) /= CONST_VOID
+				      and then KIND(UNWRAP_FULL_TYPE_SPEC(TYPE_SPEC)) = DN_CONSTRAINED_ARRAY) );
 	    D(SM_EXP_TYPE, EXP, TYPE_SPEC);
 	else
 	    RESOLVE_ERRONEOUS_AGGREGATE(EXP);
@@ -1035,22 +1113,26 @@ package body AGGRESO is
 		AGGREGATE_ARRAY(II).EXP := CONST_VOID;
 		RANGE_NODE := D(AS_DISCRETE_RANGE, CHOICE);
 		if KIND(RANGE_NODE) = DN_DISCRETE_SUBTYPE then
-		    -- (range given as discrete subtype -- find range)
-		    RANGE_NODE := CHKSTAT.GET_DISCRETE_RANGE_NODE(RANGE_NODE);
-		    if KIND(RANGE_NODE) = DN_RANGE
-		    and then GET_STATIC_VALUE(D(AS_EXP1, RANGE_NODE))
-				/= CONST_VOID
-		    and then GET_STATIC_VALUE(D(AS_EXP2, RANGE_NODE))
-				/= CONST_VOID
-		    then
-			-- (discrete subtype has static range)
-			-- replace with range
-			CHOICE := COPY_NODE(CHOICE);
-			D(AS_CHOICE_S
-				, AGGREGATE_ARRAY(II).ASSOC
-				, MAKE_CHOICE_S (SINGLETON(CHOICE)) );
-			D(AS_DISCRETE_RANGE, CHOICE, RANGE_NODE);
-			AGGREGATE_ARRAY(II).CHOICE := CHOICE;
+		    -- (range given as discrete subtype -- require static discrete range)
+		    if CHKSTAT.IS_STATIC_DISCRETE_RANGE(RANGE_NODE) then
+			RANGE_NODE := CHKSTAT.GET_DISCRETE_RANGE_NODE(RANGE_NODE);
+			if KIND(RANGE_NODE) = DN_RANGE
+			and then GET_STATIC_VALUE(D(AS_EXP1, RANGE_NODE))
+				    /= CONST_VOID
+			and then GET_STATIC_VALUE(D(AS_EXP2, RANGE_NODE))
+				    /= CONST_VOID
+			then
+			    -- (discrete subtype has static range)
+			    -- replace with range
+			    CHOICE := COPY_NODE(CHOICE);
+			    D(AS_CHOICE_S
+				    , AGGREGATE_ARRAY(II).ASSOC
+				    , MAKE_CHOICE_S (SINGLETON(CHOICE)) );
+			    D(AS_DISCRETE_RANGE, CHOICE, RANGE_NODE);
+			    AGGREGATE_ARRAY(II).CHOICE := CHOICE;
+			end if;
+		    else
+			RANGE_NODE := CONST_VOID;
 		    end if;
 		end if;
 		-- get static value for first element of range (both bounds must be static!)
@@ -1088,7 +1170,8 @@ package body AGGRESO is
 		when AGGREGATE_ARRAY(II).EXP = CONST_VOID; -- others
             for JJ in reverse AGGREGATE_ARRAY'FIRST .. II - 1 loop
 		exit
-                    when UARITH."<="
+                    when AGGREGATE_ARRAY(JJ).EXP = CONST_VOID
+                    or else UARITH."<="
 			    ( AGGREGATE_ARRAY(JJ).EXP
 			    , AGGREGATE_ARRAY(JJ + 1).EXP );
 		AGGREGATE_ITEM := AGGREGATE_ARRAY (JJ);

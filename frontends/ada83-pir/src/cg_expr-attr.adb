@@ -141,7 +141,7 @@ package body Cg_Expr.Attr is
       declare
          TI : constant Type_Info := Get_Type_Info (Ctx, ET);
          PT_Str : constant String := (if To_String (TI.Pir_Type) = "void" then "i32" else To_String (TI.Pir_Type));
-         Pfx_TS_Check : constant TREE := Resolve_Type_Spec (Resolve_Prefix_Type (Pfx));
+         Pfx_TS_Check : constant TREE := Subst_Resolve_Type (Ctx, Resolve_Prefix_Type (Pfx));
          Skip_Static_Fold : constant Boolean :=
            ((AName = "LARGE" or else AName = "SAFE_LARGE" or else AName = "SMALL"
              or else AName = "SAFE_SMALL" or else AName = "EPSILON")
@@ -645,7 +645,7 @@ package body Cg_Expr.Attr is
                                        end;
                                     end if;
                                  end;
-                                 Cur_E := Resolve_Type_Spec (D (SM_DERIVED, Cur_E));
+                                 Cur_E := Subst_Resolve_Type (Ctx, D (SM_DERIVED, Cur_E));
                               end loop;
                            end;
                         end if;
@@ -653,7 +653,7 @@ package body Cg_Expr.Attr is
                            First_Named : constant TREE :=
                              (if not Is_Void_Tree (BT) and then not Is_Void_Tree (D (XD_SOURCE_NAME, BT))
                                 and then KIND (D (XD_SOURCE_NAME, BT)) in CLASS_TYPE_NAME
-                              then Resolve_Type_Spec (D (SM_TYPE_SPEC, D (XD_SOURCE_NAME, BT)))
+                              then Subst_Resolve_Type (Ctx, D (SM_TYPE_SPEC, D (XD_SOURCE_NAME, BT)))
                               else CONST_VOID);
                            FN_St : Boolean := False;
                            FN_Lo, FN_Hi : Integer_64 := 0;
@@ -1356,7 +1356,7 @@ package body Cg_Expr.Attr is
             declare
                Is_Con : Boolean := True;
                PD     : constant TREE := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (Pfx)));
-               TS     : constant TREE := Resolve_Type_Spec (Resolve_Prefix_Type (Pfx));
+               TS     : constant TREE := Subst_Resolve_Type (Ctx, Resolve_Prefix_Type (Pfx));
             begin
                if not Is_Void_Tree (PD) and then KIND (PD) in CLASS_TYPE_NAME then
                   -- Type'CONSTRAINED (LRM 3.7.4(3)): False for unconstrained private/formal type

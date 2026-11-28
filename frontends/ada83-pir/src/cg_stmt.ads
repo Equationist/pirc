@@ -29,11 +29,12 @@ private
 
    -- Internal cross-domain entry points shared with Cg_Stmt child packages
    procedure Pre_Register_Subp
-     (Ctx         : in out Context;
-      Subp_Id     : TREE;
-      Spec_Node   : TREE;
-      Parent_Subp : Unsigned_32;
-      Is_Subunit  : Boolean := False);
+     (Ctx            : in out Context;
+      Subp_Id        : TREE;
+      Spec_Node      : TREE;
+      Parent_Subp    : Unsigned_32;
+      Is_Subunit     : Boolean := False;
+      Force_Remangle : Boolean := False);
 
    procedure Emit_Subprogram_Body
      (Ctx           : in out Context;
@@ -96,7 +97,8 @@ private
    procedure Emit_Generic_Instantiation
      (Ctx        : in out Context;
       Inst_Decl  : TREE;
-      Export_All : Boolean);
+      Export_All : Boolean;
+      Has_Dyn    : in out Boolean);
 
    procedure Maybe_Spill_To_Frame (Ctx : in out Context; Slot : Integer; Ptr_Reg : String);
    function Contains_Ext_Stub (Ctx : Context; Node : TREE) return Boolean;
@@ -120,6 +122,5 @@ private
      (Ctx             : in out Context;
       Leave_Masters   : Boolean := False;
       Release_Subp_SS : Boolean := True);
-   function Is_Non_Component_Object_Name (Ctx : Context; Node : TREE) return Boolean;
 
 end Cg_Stmt;

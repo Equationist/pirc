@@ -790,6 +790,12 @@ package body ATTWALK is
     end WALK_ATTRIBUTE_PREFIX;
 
 
+    function IS_SINGLE_PRECISION_FLOAT(BS: TREE) return BOOLEAN is
+    begin
+        return (D(CD_IMPL_SIZE, BS) /= CONST_VOID and then D(CD_IMPL_SIZE, BS) <= U_VAL(32))
+            or else (D(SM_ACCURACY, BS) /= CONST_VOID and then D(SM_ACCURACY, BS) <= U_VAL(6));
+    end IS_SINGLE_PRECISION_FLOAT;
+
     procedure CHECK_PREFIX_AND_ATTRIBUTE
                 ( ATTRIBUTE_NODE        : TREE
                 ; PREFIX_ID             : TREE
@@ -1041,31 +1047,25 @@ package body ATTWALK is
                         ATTRIBUTE_VALUE := U_VAL(4)
                                 * GET_FLOAT_MANTISSA(PREFIX_SUBSTRUCT);
                     when SAFE_EMAX =>
-                        if (D(CD_IMPL_SIZE, GET_BASE_STRUCT(PREFIX_TYPE)) /= CONST_VOID
-                            and then D(CD_IMPL_SIZE, GET_BASE_STRUCT(PREFIX_TYPE)) <= U_VAL(32))
-                        or else (D(SM_ACCURACY, GET_BASE_STRUCT(PREFIX_TYPE)) /= CONST_VOID
-                                 and then D(SM_ACCURACY, GET_BASE_STRUCT(PREFIX_TYPE)) <= U_VAL(6)) then
+                        if IS_SINGLE_PRECISION_FLOAT(GET_BASE_STRUCT(PREFIX_TYPE)) then
                             ATTRIBUTE_VALUE := U_VAL(125);
                         else
                             ATTRIBUTE_VALUE := U_VAL(1021);
                         end if;
                     when MACHINE_EMAX =>
-                        if D(CD_IMPL_SIZE, GET_BASE_STRUCT(PREFIX_TYPE)) /= CONST_VOID
-                        and then D(CD_IMPL_SIZE, GET_BASE_STRUCT(PREFIX_TYPE)) <= U_VAL(32) then
+                        if IS_SINGLE_PRECISION_FLOAT(GET_BASE_STRUCT(PREFIX_TYPE)) then
                             ATTRIBUTE_VALUE := U_VAL(128);
                         else
                             ATTRIBUTE_VALUE := U_VAL(1024);
                         end if;
                     when MACHINE_EMIN =>
-                        if D(CD_IMPL_SIZE, GET_BASE_STRUCT(PREFIX_TYPE)) /= CONST_VOID
-                        and then D(CD_IMPL_SIZE, GET_BASE_STRUCT(PREFIX_TYPE)) <= U_VAL(32) then
+                        if IS_SINGLE_PRECISION_FLOAT(GET_BASE_STRUCT(PREFIX_TYPE)) then
                             ATTRIBUTE_VALUE := U_VAL(-125);
                         else
                             ATTRIBUTE_VALUE := U_VAL(-1021);
                         end if;
                     when MACHINE_MANTISSA =>
-                        if D(CD_IMPL_SIZE, GET_BASE_STRUCT(PREFIX_TYPE)) /= CONST_VOID
-                        and then D(CD_IMPL_SIZE, GET_BASE_STRUCT(PREFIX_TYPE)) <= U_VAL(32) then
+                        if IS_SINGLE_PRECISION_FLOAT(GET_BASE_STRUCT(PREFIX_TYPE)) then
                             ATTRIBUTE_VALUE := U_VAL(24);
                         else
                             ATTRIBUTE_VALUE := U_VAL(53);
@@ -1125,10 +1125,7 @@ package body ATTWALK is
                                 * U_VAL(16) ** GET_FLOAT_MANTISSA
                                           (PREFIX_SUBSTRUCT);
                     when SAFE_LARGE =>
-                        if (D(CD_IMPL_SIZE, GET_BASE_STRUCT(PREFIX_TYPE)) /= CONST_VOID
-                            and then D(CD_IMPL_SIZE, GET_BASE_STRUCT(PREFIX_TYPE)) <= U_VAL(32))
-                        or else (D(SM_ACCURACY, GET_BASE_STRUCT(PREFIX_TYPE)) /= CONST_VOID
-                                 and then D(SM_ACCURACY, GET_BASE_STRUCT(PREFIX_TYPE)) <= U_VAL(6)) then
+                        if IS_SINGLE_PRECISION_FLOAT(GET_BASE_STRUCT(PREFIX_TYPE)) then
                             ATTRIBUTE_VALUE :=
                                     ( U_REAL(1)
                                          - U_REAL(1)/U_VAL(2)**GET_FLOAT_MANTISSA(GET_BASE_STRUCT(PREFIX_TYPE)) )
@@ -1140,10 +1137,7 @@ package body ATTWALK is
                                     * U_VAL(2) ** U_VAL(1021);
                         end if;
                     when SAFE_SMALL =>
-                        if (D(CD_IMPL_SIZE, GET_BASE_STRUCT(PREFIX_TYPE)) /= CONST_VOID
-                            and then D(CD_IMPL_SIZE, GET_BASE_STRUCT(PREFIX_TYPE)) <= U_VAL(32))
-                        or else (D(SM_ACCURACY, GET_BASE_STRUCT(PREFIX_TYPE)) /= CONST_VOID
-                                 and then D(SM_ACCURACY, GET_BASE_STRUCT(PREFIX_TYPE)) <= U_VAL(6)) then
+                        if IS_SINGLE_PRECISION_FLOAT(GET_BASE_STRUCT(PREFIX_TYPE)) then
                             ATTRIBUTE_VALUE :=
                                     ( U_REAL(1, 2) )
                                     / U_VAL(2) ** U_VAL(125);
@@ -1327,67 +1321,22 @@ package body ATTWALK is
                 REQUIRE_TYPE(PREFIX_BASE, PARAMETER, PARAM_TYPESET);
                 PARAMETER := RESOLVE_EXP(PARAMETER, PARAM_TYPESET);
                 if IS_STATIC_SUBTYPE(PREFIX_SUBSTRUCT) then
-                    declare
-                        VAL_TMP: TREE := GET_STATIC_VALUE(PARAMETER) - U_VAL(1);
-                        BS: constant TREE := GET_BASE_STRUCT(PREFIX_TYPE);
-                        RNG: TREE := CONST_VOID;
-                    begin
-                        if VAL_TMP /= CONST_VOID and then BS /= CONST_VOID
-                        and then KIND(BS) in DN_ENUMERATION .. DN_INTEGER then
-                            RNG := D(SM_RANGE, BS);
-                            if RNG /= CONST_VOID and then KIND(RNG) = DN_RANGE then
-                                if not (GET_STATIC_VALUE(D(AS_EXP1, RNG)) <= VAL_TMP
-                                        and then VAL_TMP <= GET_STATIC_VALUE(D(AS_EXP2, RNG))) then
-                                    VAL_TMP := CONST_VOID;
-                                end if;
-                            end if;
-                        end if;
-                        ATTRIBUTE_VALUE := VAL_TMP;
-                    end;
+                    ATTRIBUTE_VALUE := CLAMP_STATIC_TO_SCALAR_RANGE
+                        (GET_STATIC_VALUE(PARAMETER) - U_VAL(1), GET_BASE_STRUCT(PREFIX_TYPE));
                 end if;
             when SUCC =>
                 REQUIRE_TYPE(PREFIX_BASE, PARAMETER, PARAM_TYPESET);
                 PARAMETER := RESOLVE_EXP(PARAMETER, PARAM_TYPESET);
                 if IS_STATIC_SUBTYPE(PREFIX_SUBSTRUCT) then
-                    declare
-                        VAL_TMP: TREE := GET_STATIC_VALUE(PARAMETER) + U_VAL(1);
-                        BS: constant TREE := GET_BASE_STRUCT(PREFIX_TYPE);
-                        RNG: TREE := CONST_VOID;
-                    begin
-                        if VAL_TMP /= CONST_VOID and then BS /= CONST_VOID
-                        and then KIND(BS) in DN_ENUMERATION .. DN_INTEGER then
-                            RNG := D(SM_RANGE, BS);
-                            if RNG /= CONST_VOID and then KIND(RNG) = DN_RANGE then
-                                if not (GET_STATIC_VALUE(D(AS_EXP1, RNG)) <= VAL_TMP
-                                        and then VAL_TMP <= GET_STATIC_VALUE(D(AS_EXP2, RNG))) then
-                                    VAL_TMP := CONST_VOID;
-                                end if;
-                            end if;
-                        end if;
-                        ATTRIBUTE_VALUE := VAL_TMP;
-                    end;
+                    ATTRIBUTE_VALUE := CLAMP_STATIC_TO_SCALAR_RANGE
+                        (GET_STATIC_VALUE(PARAMETER) + U_VAL(1), GET_BASE_STRUCT(PREFIX_TYPE));
                 end if;
             when VAL =>
                 REQUIRE_INTEGER_TYPE(PARAMETER, PARAM_TYPESET);
                 PARAMETER := RESOLVE_EXP(PARAMETER, PARAM_TYPESET);
                 if IS_STATIC_SUBTYPE(PREFIX_SUBSTRUCT) then
-                    declare
-                        VAL_TMP: TREE := GET_STATIC_VALUE(PARAMETER);
-                        BS: constant TREE := GET_BASE_STRUCT(PREFIX_TYPE);
-                        RNG: TREE := CONST_VOID;
-                    begin
-                        if VAL_TMP /= CONST_VOID and then BS /= CONST_VOID
-                        and then KIND(BS) in DN_ENUMERATION .. DN_INTEGER then
-                            RNG := D(SM_RANGE, BS);
-                            if RNG /= CONST_VOID and then KIND(RNG) = DN_RANGE then
-                                if not (GET_STATIC_VALUE(D(AS_EXP1, RNG)) <= VAL_TMP
-                                        and then VAL_TMP <= GET_STATIC_VALUE(D(AS_EXP2, RNG))) then
-                                    VAL_TMP := CONST_VOID;
-                                end if;
-                            end if;
-                        end if;
-                        ATTRIBUTE_VALUE := VAL_TMP;
-                    end;
+                    ATTRIBUTE_VALUE := CLAMP_STATIC_TO_SCALAR_RANGE
+                        (GET_STATIC_VALUE(PARAMETER), GET_BASE_STRUCT(PREFIX_TYPE));
                 end if;
             when VALUE =>
                 REQUIRE_TYPE(PREDEFINED_STRING, PARAMETER, PARAM_TYPESET);

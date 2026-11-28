@@ -53,6 +53,14 @@ package Diana_Util is
    function Is_Array_Type (T : TREE) return Boolean;
    function Is_String_Type (T : TREE) return Boolean;
 
+   -- Generic recursive check whether a type directly or transitively contains a task component
+   generic
+      with function Resolve_T (T : TREE) return TREE;
+      with function Base_T (T : TREE) return TREE;
+   function Type_Contains_Task_Generic (Raw_T : TREE; Depth : Natural := 0) return Boolean;
+
+   function Type_Contains_Task_AST (Raw_T : TREE; Depth : Natural := 0) return Boolean;
+
    -- Scalar bit-width & PIR scalar type name
    function Scalar_Bits (T : TREE) return Natural;
    function Pir_Scalar_Type (T : TREE) return String;

@@ -4,10 +4,23 @@ with DEFUTIL; use DEFUTIL;
 
 package body REQUTIL is
 
+    function IS_IN_ENCLOSING_PKG(TYPE_ID: TREE) return BOOLEAN is
+	BASE_REGION: constant TREE := D(XD_REGION, TYPE_ID);
+    begin
+	if ( KIND(BASE_REGION) /= DN_PACKAGE_ID
+		and then ( KIND(BASE_REGION) /= DN_GENERIC_ID
+			or else KIND(D(SM_SPEC, BASE_REGION)) /= DN_PACKAGE_SPEC ) )
+	or else KIND(D(LX_SYMREP, BASE_REGION)) /= DN_SYMBOL_REP
+	or else DI(XD_LEX_LEVEL, GET_DEF_FOR_ID(BASE_REGION)) <= 0
+	then
+	    return FALSE;
+	end if;
+	return TRUE;
+    end IS_IN_ENCLOSING_PKG;
+
     function GET_BASE_STRUCT(TYPE_SPEC: TREE) return TREE is
 	BASE_STRUCT:	TREE;
 	BASE_ID:	TREE;
-	BASE_REGION:	TREE;
     begin
 
 	-- Special case (b74105c): private type completed by constrained record/array subtype
@@ -17,17 +30,9 @@ package body REQUTIL is
 	    begin
 		if SUB_ID /= CONST_VOID
 		and then KIND(SUB_ID) in DN_PRIVATE_TYPE_ID .. DN_L_PRIVATE_TYPE_ID
-		and then D(SM_TYPE_SPEC, SUB_ID) /= TYPE_SPEC then
-		    BASE_REGION := D(XD_REGION, SUB_ID);
-		    if ( KIND(BASE_REGION) /= DN_PACKAGE_ID
-			    and then ( KIND(BASE_REGION) /= DN_GENERIC_ID
-				    or else KIND(D(SM_SPEC, BASE_REGION))
-					    /= DN_PACKAGE_SPEC ) )
-		    or else KIND(D(LX_SYMREP, BASE_REGION)) /= DN_SYMBOL_REP
-		    or else DI(XD_LEX_LEVEL, GET_DEF_FOR_ID(BASE_REGION)) <= 0
-		    then
-			return D(SM_TYPE_SPEC, SUB_ID);
-		    end if;
+		and then D(SM_TYPE_SPEC, SUB_ID) /= TYPE_SPEC
+		and then not IS_IN_ENCLOSING_PKG(SUB_ID) then
+		    return D(SM_TYPE_SPEC, SUB_ID);
 		end if;
 	    end;
 	end if;
@@ -46,22 +51,11 @@ package body REQUTIL is
             -- and we're not already looking at the private spec
             -- (Note: full type spec could be a different private)
 	    if KIND(BASE_ID) in DN_PRIVATE_TYPE_ID .. DN_L_PRIVATE_TYPE_ID
-            and then D(SM_TYPE_SPEC, BASE_ID) /= BASE_STRUCT then
+            and then D(SM_TYPE_SPEC, BASE_ID) /= BASE_STRUCT
+            and then not IS_IN_ENCLOSING_PKG(BASE_ID) then
 
-		-- if it was not defined in an enclosing package
-		-- (Note: lx_symrep(base_region) --> not enclosing)
-		BASE_REGION := D(XD_REGION, BASE_ID);
-		if ( KIND(BASE_REGION) /= DN_PACKAGE_ID
-			and then ( KIND(BASE_REGION) /= DN_GENERIC_ID
-				or else KIND(D(SM_SPEC,BASE_REGION))
-					/= DN_PACKAGE_SPEC ) )
-		or else KIND(D(LX_SYMREP, BASE_REGION)) /= DN_SYMBOL_REP
-	        or else DI(XD_LEX_LEVEL, GET_DEF_FOR_ID(BASE_REGION)) <= 0
-		then
-
-		    -- the structure is the private node
-		    BASE_STRUCT := D(SM_TYPE_SPEC, BASE_ID);
-		end if;
+		-- the structure is the private node
+		BASE_STRUCT := D(SM_TYPE_SPEC, BASE_ID);
 	    end if;
 	end if;
 

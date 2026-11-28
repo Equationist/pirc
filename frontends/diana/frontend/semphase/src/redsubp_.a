@@ -44,4 +44,9 @@ package REDSUBP is
 
     function COMP_IS_VARIANT_OR_DISCR_DEP(REC_TS, COMP_ID: TREE) return BOOLEAN;
 
+    procedure CHECK_DISCR_DEP_OBJECT_NAME
+		( NAME:			TREE
+		; FOR_GENERIC_IN_OUT:	BOOLEAN
+		; ERR_POS:		TREE );
+
 end REDSUBP;

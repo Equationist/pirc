@@ -41,9 +41,23 @@ package AGGRESO is
 		( EXP:			TREE
 		; TYPE_SPEC:		TREE );
 
+    function AGGREGATE_HAS_OTHERS
+		( EXP:			TREE
+		; NDIMS:		NATURAL )
+	    return BOOLEAN;
+
+    function ARRAY_NDIMS(ARRAY_BASE: TREE) return NATURAL;
+
     procedure CHECK_ARRAY_AGG_OTHERS
 		( EXP:			TREE
 		; SUBTYPE_SPEC:		TREE );
+
+    function RESOLVE_TARGET_EXP
+		( EXP:			TREE
+		; SUBTYPE_SPEC:		TREE
+		; TYPESET:		TYPESET_TYPE
+		; CHECK_OTHERS:		BOOLEAN := TRUE )
+	    return TREE;
 
 private
 

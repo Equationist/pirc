@@ -26,6 +26,7 @@ private package Cg_Stmt.Generics is
    procedure Emit_Generic_Instantiation
      (Ctx        : in out Context;
       Inst_Decl  : TREE;
-      Export_All : Boolean);
+      Export_All : Boolean;
+      Has_Dyn    : in out Boolean);
 
 end Cg_Stmt.Generics;

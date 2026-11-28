@@ -576,94 +576,96 @@ package body Cg_Stmt.Decls is
               and then not Is_Access_Type (Ada_T)
             then
                declare
-                  Can_Fast : Boolean := True;
-                  St       : Boolean := False;
-                  Lo, Hi   : Integer_64 := 0;
+                  Raised_CE : Boolean := False;
                begin
-                  if Is_Discrete_Type (Ada_T) then
-                     Get_Discrete_Bounds (Ada_T, St, Lo, Hi);
-                     if not St then
-                        Can_Fast := False;
-                     else
-                        declare
-                           Val_C : Integer_64;
-                           Ovf_C : Boolean;
-                        begin
-                           Eval_Int64_Checked (Safe_SM_Value (Init_Exp), Val_C, Ovf_C);
-                           if Ovf_C or else Val_C < Lo or else Val_C > Hi then
-                              if Ctx.Enable_Checks then
-                                 Emit_Raise_Tag (Ctx, Constraint_Error_Tag (Ctx));
-                                 declare
-                                    Unr : constant String := Next_Label (Ctx.E, "sc_u");
-                                 begin
-                                    Emit_Label (Ctx.E, Unr);
-                                 end;
+                  declare
+                     Can_Fast : Boolean := True;
+                     St       : Boolean := False;
+                     Lo, Hi   : Integer_64 := 0;
+                  begin
+                     if Is_Discrete_Type (Ada_T) then
+                        Get_Discrete_Bounds (Ada_T, St, Lo, Hi);
+                        if not St then
+                           Can_Fast := False;
+                        else
+                           declare
+                              Val_C : Integer_64;
+                              Ovf_C : Boolean;
+                           begin
+                              Eval_Int64_Checked (Safe_SM_Value (Init_Exp), Val_C, Ovf_C);
+                              if Ovf_C or else Val_C < Lo or else Val_C > Hi then
+                                 if Ctx.Enable_Checks then
+                                    Emit_Always_Raise (Ctx, Prefix => "sc_u");
+                                    Raised_CE := True;
+                                 end if;
                               end if;
-                           end if;
+                           end;
+                        end if;
+                     else
+                        Can_Fast := False;
+                     end if;
+                     if not Can_Fast and then Ctx.Enable_Checks then
+                        declare
+                           V  : constant Expr_Val := Emit_Expr (Ctx, Init_Exp, Ada_T);
+                           VR : constant String :=
+                             Emit_Typed_Scalar_Convert (Ctx, To_String (V.Reg), V.Ada_Type, To_String (V.Pir_Type),
+                               Ada_T, To_String (TI.Pir_Type), Check_Range => True);
+                           pragma Unreferenced (VR);
+                        begin
+                           null;
                         end;
                      end if;
-                  else
-                     Can_Fast := False;
-                  end if;
-                  if not Can_Fast and then Ctx.Enable_Checks then
+                  end;
+                  VInfo.Ada_Type   := Ada_T;
+                  VInfo.Pir_Type   := TI.Pir_Type;
+                  VInfo.Align      := TI.Align;
+                  VInfo.Owner_Subp := 0;
+                  if Is_Float_Type (Ada_T) then
+                     VInfo.Kind      := VK_Const_Float;
+                     VInfo.Const_F64 := Eval_Float64 (Safe_SM_Value (Init_Exp));
+                  elsif Is_Fixed_Type (Ada_T) then
+                     VInfo.Kind := VK_Const_Int;
                      declare
-                        V  : constant Expr_Val := Emit_Expr (Ctx, Init_Exp, Ada_T);
-                        VR : constant String :=
-                          Emit_Typed_Scalar_Convert (Ctx, To_String (V.Reg), V.Ada_Type, To_String (V.Pir_Type),
-                            Ada_T, To_String (TI.Pir_Type), Check_Range => True);
-                        pragma Unreferenced (VR);
+                        Tick_V : Integer_64;
+                        Tick_O : Boolean;
                      begin
-                        null;
+                        Eval_Fixed_Ticks_Exact_Checked (Safe_SM_Value (Init_Exp), Ada_T, Tick_V, Tick_O);
+                        if Tick_O and then Ctx.Enable_Checks then
+                           Emit_Always_Raise (Ctx, Prefix => "scx_u");
+                           Raised_CE := True;
+                        end if;
+                        VInfo.Const_I64 := Tick_V;
+                     end;
+                  else
+                     VInfo.Kind      := VK_Const_Int;
+                     VInfo.Const_I64 := Eval_Int64 (Safe_SM_Value (Init_Exp));
+                  end if;
+                  Ctx.Vars.Include (Key, VInfo);
+                  -- LRM 7.4.3 / P6-W6.7: for exported library-level OR subunit-visible scalar constants
+                  -- (including full deferred constants & lib generic inst specs), also define & initialize the exported global!
+                  if Should_Export_Global (Ctx, Is_Global, Export_All, Can_Id) then
+                     declare
+                        GSym : constant String := "@ada_g__" & Qualified_Ada_Name (Can_Id);
+                        PT_S : constant String := To_String (TI.Pir_Type);
+                     begin
+                        Add_Global_Decl (Ctx.E, GSym,
+                          "export " & GSym & " = global " & PT_S & " = zeroinit, align " & Img (TI.Align));
+                        if not Raised_CE then
+                           declare
+                              GA : constant String := Next_Reg (Ctx.E, "scga");
+                              CV : constant String :=
+                                (if VInfo.Kind = VK_Const_Float then
+                                    Emit_Float_Const_Safe (Ctx, VInfo.Const_F64, PT_S, "scv", Raise_On_Overflow => False)
+                                 else
+                                    Emit_Int_Const (Ctx, VInfo.Const_I64, PT_S, "scv"));
+                           begin
+                              Emit_Inst (Ctx.E, GA & " = addr " & GSym);
+                              Emit_Inst (Ctx.E, "store." & PT_S & " " & CV & ", " & GA & ", align " & Img (TI.Align));
+                           end;
+                        end if;
                      end;
                   end if;
                end;
-               VInfo.Ada_Type := Ada_T;
-               VInfo.Pir_Type := TI.Pir_Type;
-               VInfo.Align    := TI.Align;
-               VInfo.Owner_Subp := 0;
-               if Is_Float_Type (Ada_T) then
-                  VInfo.Kind      := VK_Const_Float;
-                  VInfo.Const_F64 := Eval_Float64 (Safe_SM_Value (Init_Exp));
-               elsif Is_Fixed_Type (Ada_T) then
-                  VInfo.Kind := VK_Const_Int;
-                  declare
-                     Tick_V : Integer_64;
-                     Tick_O : Boolean;
-                  begin
-                     Eval_Fixed_Ticks_Exact_Checked (Safe_SM_Value (Init_Exp), Ada_T, Tick_V, Tick_O);
-                     if Tick_O and then Ctx.Enable_Checks then
-                        Emit_Raise_Tag (Ctx, Constraint_Error_Tag (Ctx));
-                        declare
-                           Unr : constant String := Next_Label (Ctx.E, "scx_u");
-                        begin
-                           Emit_Label (Ctx.E, Unr);
-                        end;
-                     end if;
-                     VInfo.Const_I64 := Tick_V;
-                  end;
-               else
-                  VInfo.Kind      := VK_Const_Int;
-                  VInfo.Const_I64 := Eval_Int64 (Safe_SM_Value (Init_Exp));
-               end if;
-               Ctx.Vars.Include (Key, VInfo);
-               -- LRM 7.4.3 / P6-W6.7: for exported library-level OR subunit-visible scalar constants
-               -- (including full deferred constants & lib generic inst specs), also define & initialize the exported global!
-               if Should_Export_Global (Ctx, Is_Global, Export_All, Can_Id) then
-                  declare
-                     GSym : constant String := "@ada_g__" & Qualified_Ada_Name (Can_Id);
-                     GA   : constant String := Next_Reg (Ctx.E, "scga");
-                     ValS : constant String :=
-                       (if VInfo.Kind = VK_Const_Float then Format_Float64 (VInfo.Const_F64)
-                        else Img (Long_Long_Integer (VInfo.Const_I64)));
-                     CV   : constant String := Next_Reg (Ctx.E, "scv");
-                  begin
-                     Add_Global_Decl (Ctx.E, GSym,
-                       "export " & GSym & " = global " & To_String (TI.Pir_Type) & " = zeroinit, align " & Img (TI.Align));
-                     Emit_Inst (Ctx.E, GA & " = addr " & GSym);
-                     Emit_Inst (Ctx.E, CV & " = const." & To_String (TI.Pir_Type) & " " & ValS);
-                     Emit_Inst (Ctx.E, "store." & To_String (TI.Pir_Type) & " " & CV & ", " & GA & ", align " & Img (TI.Align));
-                  end;
-               end if;
 
             elsif Is_Global and then (TI.Kind = TK_Unconstrained_Array or else (TI.Kind = TK_Constrained_Array and then TI.Is_Dynamic)) then
                declare
@@ -916,11 +918,12 @@ package body Cg_Stmt.Decls is
    -- =========================================================================
 
    procedure Pre_Register_Subp
-     (Ctx         : in out Context;
-      Subp_Id     : TREE;
-      Spec_Node   : TREE;
-      Parent_Subp : Unsigned_32;
-      Is_Subunit  : Boolean := False)
+     (Ctx            : in out Context;
+      Subp_Id        : TREE;
+      Spec_Node      : TREE;
+      Parent_Subp    : Unsigned_32;
+      Is_Subunit     : Boolean := False;
+      Force_Remangle : Boolean := False)
    is
       Can : constant TREE := Canonical_Def (Subp_Id);
       Key : constant Unsigned_32 := Tree_Key (Can);
@@ -929,7 +932,9 @@ package body Cg_Stmt.Decls is
       if Ctx.Subps.Contains (Key) then
          SI := Ctx.Subps.Element (Key);
       end if;
-      if Length (SI.Pir_Name) = 0
+      if Force_Remangle then
+         SI.Pir_Name := To_Unbounded_String (Mangle_Subp_Name (Ctx, Can, Spec_Node, Is_Subunit => Is_Subunit));
+      elsif Length (SI.Pir_Name) = 0
         or else (Length (Ctx.Gen_Inst_Tag) > 0
                  and then Ada.Strings.Fixed.Index (To_String (SI.Pir_Name), To_String (Ctx.Gen_Inst_Tag)) = 0
                  and then To_String (Ctx.Gen_Inst_Tag) /= "_gi" & Tree_Key_Str (Can)
@@ -978,6 +983,81 @@ package body Cg_Stmt.Decls is
       L        : SEQ_TYPE := MAKE;
       Item     : TREE;
       Done_One : Boolean;
+
+      -- Unified recursive pre-registration for nested package specs (both Pass 1 and DN_STUB subunit rebinding)
+      procedure Pre_Reg_Nested_Items (DS : TREE; Force_Subunit_Extern : Boolean := False) is
+         PL : SEQ_TYPE;
+         PI : TREE;
+      begin
+         if Is_Void_Tree (DS) then
+            return;
+         end if;
+         PL := LIST (DS);
+         while not IS_EMPTY (PL) loop
+            POP (PL, PI);
+            if KIND (PI) = DN_SUBPROG_ENTRY_DECL then
+               declare
+                  SID : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, PI));
+                  PUK : constant TREE := D (AS_UNIT_KIND, PI);
+               begin
+                  if Force_Subunit_Extern then
+                     if Is_Void_Tree (PUK) and then KIND (SID) /= DN_GENERIC_ID then
+                        Pre_Register_Subp (Ctx, SID, D (AS_HEADER, PI), Ctx.Cur_Subp_Key,
+                          Is_Subunit => True, Force_Remangle => True);
+                        declare
+                           K_S : constant Unsigned_32 := Tree_Key (SID);
+                           SI  : Subp_Info := Ctx.Subps.Element (K_S);
+                        begin
+                           SI.Is_External := True;
+                           SI.Needs_SL    := False;
+                           Ctx.Subps.Replace (K_S, SI);
+                           Ensure_Extern_Subp (Ctx, SID, SI);
+                        end;
+                     end if;
+                  elsif not Is_Void_Tree (PUK) and then KIND (PUK) = DN_RENAMES_UNIT then
+                     Ctx.Subp_Renames.Include (Tree_Key (SID), PUK);
+                  elsif not Is_Void_Tree (PUK) and then KIND (PUK) = DN_INSTANTIATION then
+                     Pre_Register_Subp (Ctx, SID, D (SM_SPEC, SID), Ctx.Cur_Subp_Key);
+                  elsif KIND (SID) /= DN_GENERIC_ID then
+                     Pre_Register_Subp (Ctx, SID, D (AS_HEADER, PI), Ctx.Cur_Subp_Key,
+                       Is_Subunit => (Ctx.In_Subunit or else Ctx.Has_Stubs));
+                  end if;
+               end;
+            elsif not Force_Subunit_Extern and then KIND (PI) = DN_TASK_DECL then
+               declare
+                  Src : constant TREE := D (AS_SOURCE_NAME, PI);
+                  TS  : TREE := CONST_VOID;
+               begin
+                  if not Is_Void_Tree (Src) then
+                     if KIND (Src) in CLASS_TYPE_NAME then
+                        TS := D (SM_TYPE_SPEC, Src);
+                     elsif KIND (Src) = DN_VARIABLE_ID then
+                        TS := D (SM_OBJ_TYPE, Src);
+                     end if;
+                     if not Is_Void_Tree (TS) then
+                        Register_Task_Spec (Ctx, TS, Ctx.Cur_Subp_Key, Force_Rebind => True);
+                     end if;
+                  end if;
+               end;
+            elsif KIND (PI) = DN_PACKAGE_DECL then
+               declare
+                  PUK : constant TREE := D (AS_UNIT_KIND, PI);
+                  PH  : constant TREE :=
+                    (if Is_Void_Tree (PUK) then D (AS_HEADER, PI)
+                     elsif KIND (PUK) = DN_INSTANTIATION then D (SM_SPEC, Canonical_Def (D (AS_SOURCE_NAME, PI)))
+                     else CONST_VOID);
+               begin
+                  if not Force_Subunit_Extern and then not Is_Void_Tree (PUK) and then KIND (PUK) = DN_INSTANTIATION then
+                     Pre_Reg_Nested_Items (D (SM_DECL_S, PUK), Force_Subunit_Extern => False);
+                  end if;
+                  if not Is_Void_Tree (PH) and then KIND (PH) = DN_PACKAGE_SPEC then
+                     Pre_Reg_Nested_Items (D (AS_DECL_S1, PH), Force_Subunit_Extern => Force_Subunit_Extern);
+                     Pre_Reg_Nested_Items (D (AS_DECL_S2, PH), Force_Subunit_Extern => Force_Subunit_Extern);
+                  end if;
+               end;
+            end if;
+         end loop;
+      end Pre_Reg_Nested_Items;
    begin
       Has_Dyn := False;
       if Is_Void_Tree (Item_S) and then Is_Void_Tree (Only_Item) then
@@ -1122,61 +1202,6 @@ package body Cg_Stmt.Decls is
                declare
                   PID : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, Item));
                   UK  : constant TREE := D (AS_UNIT_KIND, Item);
-
-                  procedure Pre_Reg_Nested_Items (DS : TREE) is
-                     PL : SEQ_TYPE;
-                     PI : TREE;
-                  begin
-                     if Is_Void_Tree (DS) then return; end if;
-                     PL := LIST (DS);
-                     while not IS_EMPTY (PL) loop
-                        POP (PL, PI);
-                        if KIND (PI) = DN_SUBPROG_ENTRY_DECL then
-                           declare
-                              SID : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, PI));
-                              PUK : constant TREE := D (AS_UNIT_KIND, PI);
-                           begin
-                              if not Is_Void_Tree (PUK) and then KIND (PUK) = DN_RENAMES_UNIT then
-                                 Ctx.Subp_Renames.Include (Tree_Key (SID), PUK);
-                              elsif not Is_Void_Tree (PUK) and then KIND (PUK) = DN_INSTANTIATION then
-                                 Pre_Register_Subp (Ctx, SID, D (SM_SPEC, SID), Ctx.Cur_Subp_Key);
-                              elsif KIND (SID) /= DN_GENERIC_ID then
-                                 Pre_Register_Subp (Ctx, SID, D (AS_HEADER, PI), Ctx.Cur_Subp_Key);
-                              end if;
-                           end;
-                        elsif KIND (PI) = DN_TASK_DECL then
-                           declare
-                              Src : constant TREE := D (AS_SOURCE_NAME, PI);
-                              TS  : TREE := CONST_VOID;
-                           begin
-                              if not Is_Void_Tree (Src) then
-                                 if KIND (Src) = DN_TYPE_ID then TS := D (SM_TYPE_SPEC, Src);
-                                 elsif KIND (Src) = DN_VARIABLE_ID then TS := D (SM_OBJ_TYPE, Src);
-                                 end if;
-                                 if not Is_Void_Tree (TS) then
-                                    Register_Task_Spec (Ctx, TS, Ctx.Cur_Subp_Key);
-                                 end if;
-                              end if;
-                           end;
-                        elsif KIND (PI) = DN_PACKAGE_DECL then
-                           declare
-                              PUK : constant TREE := D (AS_UNIT_KIND, PI);
-                              PH  : constant TREE :=
-                                (if Is_Void_Tree (PUK) then D (AS_HEADER, PI)
-                                 elsif KIND (PUK) = DN_INSTANTIATION then D (SM_SPEC, Canonical_Def (D (AS_SOURCE_NAME, PI)))
-                                 else CONST_VOID);
-                           begin
-                              if not Is_Void_Tree (PUK) and then KIND (PUK) = DN_INSTANTIATION then
-                                 Pre_Reg_Nested_Items (D (SM_DECL_S, PUK));
-                              end if;
-                              if not Is_Void_Tree (PH) and then KIND (PH) = DN_PACKAGE_SPEC then
-                                 Pre_Reg_Nested_Items (D (AS_DECL_S1, PH));
-                                 Pre_Reg_Nested_Items (D (AS_DECL_S2, PH));
-                              end if;
-                           end;
-                        end if;
-                     end loop;
-                  end Pre_Reg_Nested_Items;
                begin
                   if Is_Void_Tree (UK) then
                      declare
@@ -1421,10 +1446,12 @@ package body Cg_Stmt.Decls is
                   RK     : constant Unsigned_32 := Tree_Key (RID);
                   Init_N : constant TREE := (if not Is_Void_Tree (Src_N) then D (SM_INIT_EXP, Src_N) else CONST_VOID);
                   Expr_N : constant TREE := (if not Is_Void_Tree (Init_N) then Init_N else D (AS_NAME, Item));
-                  Is_BF_Ren : Boolean := False;
-                  BF_FE_R   : Field_Entry;
-                  BF_Rec_P  : Unbounded_String;
-                  BF_Comp_T : TREE := CONST_VOID;
+                  Is_BF_Ren  : Boolean := False;
+                  BF_FE_R    : Field_Entry;
+                  BF_Rec_P   : Unbounded_String;
+                  BF_Comp_T  : TREE := CONST_VOID;
+                  BF_Base_D  : TREE := CONST_VOID;
+                  pragma Warnings (Off, BF_Base_D);
                   LV     : Expr_Val;
                   V      : Var_Info;
                begin
@@ -1432,99 +1459,24 @@ package body Cg_Stmt.Decls is
                      V.Captured_Slot     := Ctx.Vars.Element (RK).Captured_Slot;
                      V.Con_Captured_Slot := Ctx.Vars.Element (RK).Con_Captured_Slot;
                   end if;
-                  -- P3-3.16: Detect renaming of a bitfield record component (or chaining a bitfield renaming)!
-                  if not Is_Void_Tree (Expr_N) and then KIND (Expr_N) = DN_USED_OBJECT_ID then
+                  -- P3-3.16 / P6-W6.9: Preserve pragma Shared & per-object frozen range across simple or selected object renamings
+                  if Is_Non_Component_Object_Name (Ctx, Expr_N) then
                      declare
                         ED : constant TREE := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (Expr_N)));
                      begin
-                        if not Is_Void_Tree (ED) and then Ctx.Vars.Contains (Tree_Key (ED)) then
-                           declare
-                              EV : constant Var_Info := Ctx.Vars.Element (Tree_Key (ED));
-                           begin
-                              if EV.Is_Shared or else (KIND (ED) = DN_VARIABLE_ID and then DB (SM_IS_SHARED, ED)) then
-                                 V.Is_Shared := True;
-                              end if;
-                              if EV.Is_Bitfield then
-                                 Is_BF_Ren := True;
-                                 BF_FE_R   := EV.BF_FE;
-                                 BF_Rec_P  := To_Unbounded_String (Emit_Var_Addr (Ctx, EV));
-                                 BF_Comp_T := EV.Ada_Type;
-                              end if;
-                           end;
-                        elsif not Is_Void_Tree (ED) and then KIND (ED) = DN_VARIABLE_ID and then DB (SM_IS_SHARED, ED) then
-                           V.Is_Shared := True;
-                        end if;
-                        -- P6-W6.9: Preserve per-object frozen range across object renamings!
-                        if not Is_Void_Tree (ED) and then Ctx.Saved_Var_Ranges.Contains (Tree_Key (ED)) then
-                           Ctx.Saved_Var_Ranges.Include (RK, Ctx.Saved_Var_Ranges.Element (Tree_Key (ED)));
-                        end if;
-                     end;
-                  elsif not Is_Void_Tree (Expr_N) and then KIND (Expr_N) = DN_SELECTED then
-                     declare
-                        Des_R : TREE := D (AS_DESIGNATOR, Expr_N);
-                        Def_R : TREE;
-                     begin
-                        while not Is_Void_Tree (Des_R) and then KIND (Des_R) = DN_SELECTED loop
-                           Des_R := D (AS_DESIGNATOR, Des_R);
-                        end loop;
-                        Def_R := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (Des_R)));
-                        if not Is_Void_Tree (Def_R) and then KIND (Def_R) in DN_COMPONENT_ID | DN_DISCRIMINANT_ID then
-                           declare
-                              Pfx_E  : constant TREE := D (AS_NAME, Expr_N);
-                              Pfx_Ts : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, Pfx_E));
-                              Rec_Ts : constant TREE :=
-                                (if Is_Access_Type (Pfx_Ts) then Subst_Resolve_Type (Ctx, D (SM_DESIG_TYPE, Pfx_Ts))
-                                 else Pfx_Ts);
-                              Dummy_RTI : constant Type_Info := Get_Type_Info (Ctx, Rec_Ts);
-                              pragma Unreferenced (Dummy_RTI);
-                              CK        : constant Unsigned_32 := Lookup_Record_Field_Key (Ctx, Rec_Ts, Def_R);
-                              Comp_T_R  : constant TREE := Subst_Tree (Ctx, D (SM_OBJ_TYPE, Def_R));
-                           begin
-                              if Ctx.Fields.Contains (CK)
-                                and then Uses_Bitfield_Access (Ctx, Ctx.Fields.Element (CK), Comp_T_R)
-                                and then Get_Type_Info (Ctx, Comp_T_R).Kind = TK_Scalar
-                              then
-                                 declare
-                                    PLV  : Expr_Val := Emit_LValue (Ctx, Pfx_E);
-                                    PT_P : constant TREE := Subst_Resolve_Type (Ctx, PLV.Ada_Type);
-                                 begin
-                                    Is_BF_Ren := True;
-                                    BF_FE_R   := Ctx.Fields.Element (CK);
-                                    BF_Comp_T := Comp_T_R;
-                                    if Is_Access_Type (PT_P) then
-                                       Emit_Deref_Access_Val (Ctx, PLV, Pfx_E, Unpack_Uncon_Arr => False);
-                                    end if;
-                                    BF_Rec_P := PLV.Reg;
-                                    if BF_FE_R.In_Union then
-                                       Emit_Variant_Check_For_Field (Ctx, To_String (BF_Rec_P), Rec_Ts, Def_R, CK);
-                                    end if;
-                                 end;
-                              end if;
-                           end;
-                        elsif not Is_Void_Tree (Def_R) and then KIND (Def_R) = DN_VARIABLE_ID then
-                           if Ctx.Vars.Contains (Tree_Key (Def_R)) then
-                              declare
-                                 EV : constant Var_Info := Ctx.Vars.Element (Tree_Key (Def_R));
-                              begin
-                                 if EV.Is_Shared or else DB (SM_IS_SHARED, Def_R) then
-                                    V.Is_Shared := True;
-                                 end if;
-                                 if EV.Is_Bitfield then
-                                    Is_BF_Ren := True;
-                                    BF_FE_R   := EV.BF_FE;
-                                    BF_Rec_P  := To_Unbounded_String (Emit_Var_Addr (Ctx, EV));
-                                    BF_Comp_T := EV.Ada_Type;
-                                 end if;
-                              end;
-                           elsif DB (SM_IS_SHARED, Def_R) then
+                        if not Is_Void_Tree (ED) then
+                           if (Ctx.Vars.Contains (Tree_Key (ED)) and then Ctx.Vars.Element (Tree_Key (ED)).Is_Shared)
+                             or else (KIND (ED) = DN_VARIABLE_ID and then DB (SM_IS_SHARED, ED))
+                           then
                               V.Is_Shared := True;
                            end if;
-                           if Ctx.Saved_Var_Ranges.Contains (Tree_Key (Def_R)) then
-                              Ctx.Saved_Var_Ranges.Include (RK, Ctx.Saved_Var_Ranges.Element (Tree_Key (Def_R)));
+                           if Ctx.Saved_Var_Ranges.Contains (Tree_Key (ED)) then
+                              Ctx.Saved_Var_Ranges.Include (RK, Ctx.Saved_Var_Ranges.Element (Tree_Key (ED)));
                            end if;
                         end if;
                      end;
                   end if;
+                  Try_Resolve_Bitfield_Target (Ctx, Expr_N, Is_BF_Ren, BF_Rec_P, BF_FE_R, BF_Comp_T, BF_Base_D);
                   if Is_BF_Ren then
                      declare
                         BTI : constant Type_Info := Get_Type_Info (Ctx, BF_Comp_T);
@@ -1824,13 +1776,18 @@ package body Cg_Stmt.Decls is
                         else "@ada_gelab_" & Tree_Key_Str (GID) & To_String (Ctx.Gen_Inst_Tag));
                      GA       : constant String := Next_Reg (Ctx.E, "gea");
                   begin
-                     -- P6-W6.9: Use stack-local elab flag for local generics (with global mirror for nested scopes)
+                     -- P6-W6.9: Use stack-local elab flag for local generics (with static-link capture + global mirror)
                      if not Is_Global and then Ctx.Cur_Subp_Key /= 0 then
                         declare
-                           GLoc : constant String := Next_Reg (Ctx.E, "gel");
+                           GLoc   : constant String := Next_Reg (Ctx.E, "gel");
+                           Cap_Sl : Natural := 0;
                         begin
                            Emit_Entry_Alloca (Ctx.E, GLoc & " = alloca i8, align 1");
                            Emit_Inst (Ctx.E, "store.i8 0, " & GLoc & ", align 1");
+                           if Ctx.Vars.Contains (GK) and then Ctx.Vars.Element (GK).Owner_Subp = Ctx.Cur_Subp_Key then
+                              Cap_Sl := Ctx.Vars.Element (GK).Captured_Slot;
+                           end if;
+                           Maybe_Spill_To_Frame (Ctx, Cap_Sl, GLoc);
                            Ctx.Gen_Elab_Locals.Include (GK, To_Unbounded_String (GLoc));
                            Ctx.Gen_Elab_Owners.Include (GK, Ctx.Cur_Subp_Key);
                         end;
@@ -1851,7 +1808,7 @@ package body Cg_Stmt.Decls is
                   UK  : constant TREE := D (AS_UNIT_KIND, Item);
                begin
                   if not Is_Void_Tree (UK) and then KIND (UK) = DN_INSTANTIATION then
-                     Emit_Generic_Instantiation (Ctx, Item, Export_All);
+                     Emit_Generic_Instantiation (Ctx, Item, Export_All, Has_Dyn);
                   elsif not Is_Void_Tree (UK) and then KIND (UK) = DN_RENAMES_UNIT then
                      -- Check if this procedure renames a task entry (LRM 8.5(9): evaluate prefix & family index ONCE!)
                      declare
@@ -1976,9 +1933,7 @@ package body Cg_Stmt.Decls is
                                           Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (TV.Reg) & ", align 8");
                                           Task_Ptr := To_Unbounded_String (LP);
                                        end;
-                                       if KIND (TT) = DN_ACCESS then
-                                          Register_Task_Spec (Ctx, D (SM_DESIG_TYPE, TT), Ctx.Cur_Subp_Key);
-                                       end if;
+                                       Register_Task_Spec (Ctx, D (SM_DESIG_TYPE, TT), Ctx.Cur_Subp_Key);
                                     else
                                        Task_Ptr := TV.Reg;
                                        Register_Task_Spec (Ctx, TT, Ctx.Cur_Subp_Key);
@@ -2106,7 +2061,7 @@ package body Cg_Stmt.Decls is
                         Gen_Id : constant TREE := Canonical_Def (Get_Name_Defn (D (AS_NAME, UK)));
                      begin
                         if not Is_RTL_Generic (Gen_Id) or else not Is_Global then
-                           Emit_Generic_Instantiation (Ctx, Item, Export_All);
+                           Emit_Generic_Instantiation (Ctx, Item, Export_All, Has_Dyn);
                         end if;
                      end;
                   else
@@ -2238,63 +2193,14 @@ package body Cg_Stmt.Decls is
                      -- Local or library package body stub (PACKAGE BODY P IS SEPARATE;):
                      -- Re-register spec subprograms with Is_Subunit => True + extern, and call @ada__<pname>__elab_body!
                      declare
-                        PSpec : constant TREE := D (SM_SPEC, PID);
-                        PName : constant String := Qualified_Ada_Name (PID);
+                        PSpec  : constant TREE := D (SM_SPEC, PID);
+                        PName  : constant String := Qualified_Ada_Name (PID);
                         Elab_S : constant String := "@ada__" & PName & "__elab_body";
-                        Dummy : Unbounded_String;
-
-                        procedure Mark_Subunit_Subps (DS : TREE) is
-                           PL : SEQ_TYPE;
-                           PI : TREE;
-                        begin
-                           if Is_Void_Tree (DS) then return; end if;
-                           PL := LIST (DS);
-                           while not IS_EMPTY (PL) loop
-                              POP (PL, PI);
-                              if KIND (PI) = DN_SUBPROG_ENTRY_DECL then
-                                 declare
-                                    SID : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, PI));
-                                    PUK : constant TREE := D (AS_UNIT_KIND, PI);
-                                 begin
-                                    if Is_Void_Tree (PUK) and then KIND (SID) /= DN_GENERIC_ID then
-                                       declare
-                                          K_S : constant Unsigned_32 := Tree_Key (SID);
-                                          SI  : Subp_Info;
-                                       begin
-                                          if Ctx.Subps.Contains (K_S) then
-                                             SI := Ctx.Subps.Element (K_S);
-                                          end if;
-                                          SI.Spec_Node   := D (AS_HEADER, PI);
-                                          SI.Pir_Name    := To_Unbounded_String (Mangle_Subp_Name (Ctx, SID, SI.Spec_Node, Is_Subunit => True));
-                                          SI.Is_External := True;
-                                          SI.Needs_SL    := False;
-                                          SI.Is_Function := KIND (SI.Spec_Node) = DN_FUNCTION_SPEC;
-                                          if SI.Is_Function then
-                                             declare
-                                                RDef : constant TREE := Get_Name_Defn (D (AS_NAME, SI.Spec_Node));
-                                             begin
-                                                SI.Ret_Type := (if not Is_Void_Tree (RDef) then Subst_Tree (Ctx, D (SM_TYPE_SPEC, RDef)) else CONST_VOID);
-                                             end;
-                                             declare
-                                                RTI : constant Type_Info := Get_Type_Info (Ctx, SI.Ret_Type);
-                                             begin
-                                                SI.Ret_Composite := RTI.Kind /= TK_Scalar;
-                                                SI.Ret_Uncon_Arr := RTI.Kind = TK_Unconstrained_Array
-                                                  or else (RTI.Kind = TK_Constrained_Array and then RTI.Is_Dynamic);
-                                             end;
-                                          end if;
-                                          Ctx.Subps.Include (K_S, SI);
-                                          Ensure_Extern_Subp (Ctx, SID, SI);
-                                       end;
-                                    end if;
-                                 end;
-                              end if;
-                           end loop;
-                        end Mark_Subunit_Subps;
+                        Dummy  : Unbounded_String;
                      begin
                         if not Is_Void_Tree (PSpec) and then KIND (PSpec) = DN_PACKAGE_SPEC then
-                           Mark_Subunit_Subps (D (AS_DECL_S1, PSpec));
-                           Mark_Subunit_Subps (D (AS_DECL_S2, PSpec));
+                           Pre_Reg_Nested_Items (D (AS_DECL_S1, PSpec), Force_Subunit_Extern => True);
+                           Pre_Reg_Nested_Items (D (AS_DECL_S2, PSpec), Force_Subunit_Extern => True);
                         end if;
                         Add_Extern_Func (Ctx.E, Elab_S, "extern func " & Elab_S & "() -> void cc ""internal""");
                         -- P3-4.9: Propagate enclosing local master to separate package body subunit via TLS active master
@@ -2382,6 +2288,9 @@ package body Cg_Stmt.Decls is
                            Emit_Inst (Ctx.E, "store.i8 0, " & GA & ", align 1");
                            TI.Elab_Flag     := To_Unbounded_String (GSym);
                            TI.Elab_Is_Local := False;
+                           TI.Elab_Owner    := 0;
+                           TI.Elab_Cap_Slot := 0;
+                           TI.Elab_Fallback := Null_Unbounded_String;
                            Ctx.Tasks.Replace (TK, TI);
                         end if;
                      end;

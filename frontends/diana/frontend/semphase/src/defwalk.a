@@ -32,6 +32,35 @@ package body DEFWALK is
     end PRINT_REAL;
 
 
+    procedure EVAL_ARRAY_COMP_SUBTYPE
+            ( SUB_IND: in out TREE
+            ; COMP_T:  out TREE )
+    is
+        RES: TREE;
+    begin
+        if IN_GENERIC_FORMALS
+        and then D(AS_CONSTRAINT, SUB_IND) /= CONST_VOID then
+            ERROR(D(LX_SRCPOS, SUB_IND),
+                  "Constraint not allowed on generic formal array component subtype");
+        end if;
+        RES := EVAL_SUBTYPE_INDICATION(SUB_IND);
+        RESOLVE_SUBTYPE_INDICATION(SUB_IND, RES);
+        if RES /= CONST_VOID then
+            if IN_GENERIC_FORMALS then
+                if CONTAINS_UNCOMPLETED_PRIVATE(RES) then
+                    ERROR(D(LX_SRCPOS, SUB_IND),
+                          "Premature use of uncompleted private type in generic formal");
+                end if;
+                FREEZE_TYPE(RES);
+            end if;
+            if IS_UNCONSTRAINED_WITHOUT_DEFAULTS(RES) then
+                ERROR(D(LX_SRCPOS, SUB_IND),
+                      "Array component subtype must be constrained");
+            end if;
+        end if;
+        COMP_T := RES;
+    end EVAL_ARRAY_COMP_SUBTYPE;
+
     function EVAL_TYPE_DEF
                 ( TYPE_DEF: TREE
                 ; ID: TREE
@@ -493,9 +522,6 @@ package body DEFWALK is
                 FIX_BITS:       INTEGER := 32;
                 FIX_PWR:        TREE := POWER_31;
                 IMPL_SMALL:     TREE;
-                REAL_ONE:       TREE;
-                P2_16:          constant TREE := U_VAL(2**16);
-                P2_1:           constant TREE := U_VAL(2);
             begin
 
                 -- evaluate the accuracy expression
@@ -575,36 +601,13 @@ package body DEFWALK is
                 end if;
 
 
-                -- Compute Ada 83 default 'SMALL: largest power of 2 <= ACCURACY (bounded loop)
-                REAL_ONE := MAKE(DN_REAL_VAL);
-                D(XD_NUMER, REAL_ONE, U_VAL(1));
-                D(XD_DENOM, REAL_ONE, U_VAL(1));
-                IMPL_SMALL := REAL_ONE;
+                -- Compute Ada 83 default 'SMALL: largest power of 2 <= ACCURACY
                 if KIND(ACCURACY) /= DN_REAL_VAL
                 or else KIND(LOWER_BOUND) /= DN_REAL_VAL
                 or else KIND(UPPER_BOUND) /= DN_REAL_VAL then
                     return CONST_VOID;
                 end if;
-                if ACCURACY >= REAL_ONE then
-                    for STEP in 1 .. 64 loop
-                        exit when not (IMPL_SMALL * P2_16 <= ACCURACY);
-                        IMPL_SMALL := IMPL_SMALL * P2_16;
-                        exit when IMPL_SMALL = CONST_VOID;
-                    end loop;
-                    for STEP in 1 .. 20 loop
-                        exit when IMPL_SMALL = CONST_VOID or else not (IMPL_SMALL * P2_1 <= ACCURACY);
-                        IMPL_SMALL := IMPL_SMALL * P2_1;
-                    end loop;
-                else
-                    for STEP in 1 .. 64 loop
-                        exit when IMPL_SMALL = CONST_VOID or else (IMPL_SMALL / P2_16 <= ACCURACY);
-                        IMPL_SMALL := IMPL_SMALL / P2_16;
-                    end loop;
-                    for STEP in 1 .. 20 loop
-                        exit when IMPL_SMALL = CONST_VOID or else (IMPL_SMALL <= ACCURACY);
-                        IMPL_SMALL := IMPL_SMALL / P2_1;
-                    end loop;
-                end if;
+                IMPL_SMALL := COMPUTE_POWER2_SMALL(ACCURACY);
                 if IMPL_SMALL = CONST_VOID or else not (IMPL_SMALL <= ACCURACY) then
                     ERROR(D(LX_SRCPOS, EXP), "Fixed point delta out of implementation range");
                     return CONST_VOID;
@@ -697,26 +700,7 @@ package body DEFWALK is
                 INDEX_LIST: SEQ_TYPE := MAKE;
                 SCALAR_LIST: SEQ_TYPE := MAKE;
             begin
-                if IN_GENERIC_FORMALS
-                and then D(AS_CONSTRAINT, SUBTYPE_INDICATION) /= CONST_VOID then
-                    ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
-                          "Constraint not allowed on generic formal array component subtype");
-                end if;
-                COMP_TYPE := EVAL_SUBTYPE_INDICATION(SUBTYPE_INDICATION);
-                RESOLVE_SUBTYPE_INDICATION(SUBTYPE_INDICATION, COMP_TYPE);
-                if COMP_TYPE /= CONST_VOID then
-                    if IN_GENERIC_FORMALS then
-                        if CONTAINS_UNCOMPLETED_PRIVATE(COMP_TYPE) then
-                            ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
-                                  "Premature use of uncompleted private type in generic formal");
-                        end if;
-                        FREEZE_TYPE(COMP_TYPE);
-                    end if;
-                    if IS_UNCONSTRAINED_WITHOUT_DEFAULTS(COMP_TYPE) then
-                        ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
-                              "Array component subtype must be constrained");
-                    end if;
-                end if;
+                EVAL_ARRAY_COMP_SUBTYPE(SUBTYPE_INDICATION, COMP_TYPE);
 
                 while not IS_EMPTY(INDEX_EXP_LIST) loop
                     POP(INDEX_EXP_LIST, INDEX_EXP);
@@ -785,29 +769,7 @@ package body DEFWALK is
 
                 ERROR_SEEN: BOOLEAN := FALSE;
             begin
-
-                if IN_GENERIC_FORMALS
-                and then D(AS_CONSTRAINT, SUBTYPE_INDICATION) /= CONST_VOID then
-                    ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
-                          "Constraint not allowed on generic formal array component subtype");
-                end if;
-
-                -- evaluate component type
-                COMP_TYPE := EVAL_SUBTYPE_INDICATION(SUBTYPE_INDICATION);
-                RESOLVE_SUBTYPE_INDICATION(SUBTYPE_INDICATION, COMP_TYPE);
-                if COMP_TYPE /= CONST_VOID then
-                    if IN_GENERIC_FORMALS then
-                        if CONTAINS_UNCOMPLETED_PRIVATE(COMP_TYPE) then
-                            ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
-                                  "Premature use of uncompleted private type in generic formal");
-                        end if;
-                        FREEZE_TYPE(COMP_TYPE);
-                    end if;
-                    if IS_UNCONSTRAINED_WITHOUT_DEFAULTS(COMP_TYPE) then
-                        ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
-                              "Array component subtype must be constrained");
-                    end if;
-                end if;
+                EVAL_ARRAY_COMP_SUBTYPE(SUBTYPE_INDICATION, COMP_TYPE);
 
                 -- remember if in error
                 if COMP_TYPE = CONST_VOID then

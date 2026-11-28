@@ -1010,12 +1010,13 @@ package body Cg_State is
    end Register_Task_Spec;
 
    procedure Walk_Static_Link
-     (Ctx          : in out Context;
-      Target_Owner : Unsigned_32;
-      Hoist_Entry  : Boolean;
-      Found        : out Boolean;
-      Frame_Ptr    : out Unbounded_String;
-      Frame_Type   : out Unbounded_String);
+     (Ctx           : in out Context;
+      Target_Owner  : Unsigned_32;
+      Hoist_Entry   : Boolean;
+      Found         : out Boolean;
+      Frame_Ptr     : out Unbounded_String;
+      Frame_Type    : out Unbounded_String;
+      Require_Frame : Boolean := True);
 
    function Emit_Enclosing_Task_Self_By_Key
      (Ctx       : in out Context;
@@ -2440,12 +2441,13 @@ package body Cg_State is
 
    -- Centralized static-link chain walker: returns the frame pointer & Frame_Type of Target_Owner
    procedure Walk_Static_Link
-     (Ctx          : in out Context;
-      Target_Owner : Unsigned_32;
-      Hoist_Entry  : Boolean;
-      Found        : out Boolean;
-      Frame_Ptr    : out Unbounded_String;
-      Frame_Type   : out Unbounded_String)
+     (Ctx           : in out Context;
+      Target_Owner  : Unsigned_32;
+      Hoist_Entry   : Boolean;
+      Found         : out Boolean;
+      Frame_Ptr     : out Unbounded_String;
+      Frame_Type    : out Unbounded_String;
+      Require_Frame : Boolean := True)
    is
       Cur_K : Unsigned_32 := Ctx.Cur_Subp_Key;
       SL    : Unbounded_String := Ctx.Cur_SL_Reg;
@@ -2462,34 +2464,45 @@ package body Cg_State is
             SI       : constant Subp_Info := Ctx.Subps.Element (Cur_K);
             Parent_K : constant Unsigned_32 := SI.Parent_Subp;
          begin
+            if Parent_K = Target_Owner then
+               if not Require_Frame then
+                  Found := True;
+                  Frame_Ptr := SL;
+                  return;
+               elsif Ctx.Subps.Contains (Parent_K) then
+                  declare
+                     PI : constant Subp_Info := Ctx.Subps.Element (Parent_K);
+                  begin
+                     if PI.Has_Frame and then Length (PI.Frame_Type) > 0 then
+                        Found := True;
+                        Frame_Ptr := SL;
+                        Frame_Type := PI.Frame_Type;
+                     end if;
+                  end;
+               end if;
+               return;
+            end if;
             exit when Parent_K = 0 or else not Ctx.Subps.Contains (Parent_K);
             declare
                PI : constant Subp_Info := Ctx.Subps.Element (Parent_K);
             begin
-               exit when not PI.Has_Frame or else Length (PI.Frame_Type) = 0;
-               if Parent_K = Target_Owner then
-                  Found := True;
-                  Frame_Ptr := SL;
-                  Frame_Type := PI.Frame_Type;
-                  return;
-               else
-                  declare
-                     FP  : constant String := Next_Reg (Ctx.E, "slp");
-                     NSL : constant String := Next_Reg (Ctx.E, "sl");
-                     I1  : constant String := FP & " = field_ptr " & To_String (PI.Frame_Type) & ", " & To_String (SL) & ", 0";
-                     I2  : constant String := NSL & " = load.ptr " & FP & ", align 8";
-                  begin
-                     if Hoist_Entry then
-                        Emit_Entry_Alloca (Ctx.E, I1);
-                        Emit_Entry_Alloca (Ctx.E, I2);
-                     else
-                        Emit_Inst (Ctx.E, I1);
-                        Emit_Inst (Ctx.E, I2);
-                     end if;
-                     SL := To_Unbounded_String (NSL);
-                     Cur_K := Parent_K;
-                  end;
-               end if;
+               exit when Length (PI.Frame_Type) = 0 or else (Require_Frame and then not PI.Has_Frame);
+               declare
+                  FP  : constant String := Next_Reg (Ctx.E, "slp");
+                  NSL : constant String := Next_Reg (Ctx.E, "sl");
+                  I1  : constant String := FP & " = field_ptr " & To_String (PI.Frame_Type) & ", " & To_String (SL) & ", 0";
+                  I2  : constant String := NSL & " = load.ptr " & FP & ", align 8";
+               begin
+                  if Hoist_Entry then
+                     Emit_Entry_Alloca (Ctx.E, I1);
+                     Emit_Entry_Alloca (Ctx.E, I2);
+                  else
+                     Emit_Inst (Ctx.E, I1);
+                     Emit_Inst (Ctx.E, I2);
+                  end if;
+                  SL := To_Unbounded_String (NSL);
+                  Cur_K := Parent_K;
+               end;
             end;
          end;
       end loop;
@@ -2611,6 +2624,8 @@ package body Cg_State is
      (Ctx          : in out Context;
       Target_Owner : Unsigned_32) return String
    is
+      Found       : Boolean;
+      F_Ptr, F_Ty : Unbounded_String;
    begin
       if Target_Owner = 0 then
          return "0";
@@ -2618,45 +2633,10 @@ package body Cg_State is
       if Target_Owner = Ctx.Cur_Subp_Key then
          return (if Length (Ctx.Cur_Frame_Reg) > 0 then To_String (Ctx.Cur_Frame_Reg) else "0");
       end if;
-      if Length (Ctx.Cur_SL_Reg) = 0 then
-         return "0";
-      end if;
-      declare
-         Cur_K : Unsigned_32 := Ctx.Cur_Subp_Key;
-         SL    : Unbounded_String := Ctx.Cur_SL_Reg;
-      begin
-         for Hop in 1 .. 32 loop
-            exit when not Ctx.Subps.Contains (Cur_K);
-            declare
-               SI       : constant Subp_Info := Ctx.Subps.Element (Cur_K);
-               Parent_K : constant Unsigned_32 := SI.Parent_Subp;
-            begin
-               if Parent_K = Target_Owner then
-                  return To_String (SL);
-               elsif Parent_K = 0 or else not Ctx.Subps.Contains (Parent_K) then
-                  return "0";
-               else
-                  declare
-                     PI : constant Subp_Info := Ctx.Subps.Element (Parent_K);
-                  begin
-                     if Length (PI.Frame_Type) = 0 then
-                        return "0";
-                     end if;
-                     declare
-                        FP  : constant String := Next_Reg (Ctx.E, "cslp");
-                        NSL : constant String := Next_Reg (Ctx.E, "csl");
-                     begin
-                        Emit_Inst (Ctx.E, FP & " = field_ptr " & To_String (PI.Frame_Type) & ", " & To_String (SL) & ", 0");
-                        Emit_Inst (Ctx.E, NSL & " = load.ptr " & FP & ", align 8");
-                        SL := To_Unbounded_String (NSL);
-                        Cur_K := Parent_K;
-                     end;
-                  end;
-               end if;
-            end;
-         end loop;
-      end;
-      return "0";
+      Walk_Static_Link (Ctx, Target_Owner, Hoist_Entry => False,
+        Found => Found, Frame_Ptr => F_Ptr, Frame_Type => F_Ty, Require_Frame => False);
+      pragma Unreferenced (F_Ty);
+      return (if Found then To_String (F_Ptr) else "0");
    end Emit_Parent_Frame_Ptr;
 
    procedure Unwrap_Subp_Def

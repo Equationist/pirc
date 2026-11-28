@@ -255,31 +255,32 @@ package body CHKSTAT is
 			    and then not IS_STATIC_DISCRETE_RANGE(DR) then
 				NON_STATIC := TRUE;
 				ERROR(D(LX_SRCPOS, CH), LABEL & " subtype choice must be static");
-			    end if;
-			    R_NODE := GET_DISCRETE_RANGE_NODE(DR);
-			    if R_NODE /= CONST_VOID and then KIND(R_NODE) = DN_RANGE then
-				C_LO := GET_STATIC_VALUE(D(AS_EXP1, R_NODE));
-				C_HI := GET_STATIC_VALUE(D(AS_EXP2, R_NODE));
-				if C_LO = CONST_VOID or else C_HI = CONST_VOID then
+			    else
+				R_NODE := GET_DISCRETE_RANGE_NODE(DR);
+				if R_NODE /= CONST_VOID and then KIND(R_NODE) = DN_RANGE then
+				    C_LO := GET_STATIC_VALUE(D(AS_EXP1, R_NODE));
+				    C_HI := GET_STATIC_VALUE(D(AS_EXP2, R_NODE));
+				    if C_LO = CONST_VOID or else C_HI = CONST_VOID then
+					NON_STATIC := TRUE;
+					ERROR(D(LX_SRCPOS, CH), LABEL & " range must be static");
+				    elsif UARITH."<="(C_LO, C_HI) then
+					for K in 1 .. N_INTV loop
+					    if UARITH."<="(LO_ARR(K), C_HI)
+					    and then UARITH."<="(C_LO, HI_ARR(K)) then
+						ERROR(D(LX_SRCPOS, CH), "Overlapping " & LABEL & " choice");
+						exit;
+					    end if;
+					end loop;
+					if N_INTV < MAX_INTV then
+					    N_INTV := N_INTV + 1;
+					    LO_ARR(N_INTV) := C_LO;
+					    HI_ARR(N_INTV) := C_HI;
+					end if;
+				    end if;
+				elsif not NON_STATIC then
 				    NON_STATIC := TRUE;
 				    ERROR(D(LX_SRCPOS, CH), LABEL & " range must be static");
-				elsif UARITH."<="(C_LO, C_HI) then
-				    for K in 1 .. N_INTV loop
-					if UARITH."<="(LO_ARR(K), C_HI)
-					and then UARITH."<="(C_LO, HI_ARR(K)) then
-					    ERROR(D(LX_SRCPOS, CH), "Overlapping " & LABEL & " choice");
-					    exit;
-					end if;
-				    end loop;
-				    if N_INTV < MAX_INTV then
-					N_INTV := N_INTV + 1;
-					LO_ARR(N_INTV) := C_LO;
-					HI_ARR(N_INTV) := C_HI;
-				    end if;
 				end if;
-			    elsif not NON_STATIC then
-				NON_STATIC := TRUE;
-				ERROR(D(LX_SRCPOS, CH), LABEL & " range must be static");
 			    end if;
 			end;
 		    end if;

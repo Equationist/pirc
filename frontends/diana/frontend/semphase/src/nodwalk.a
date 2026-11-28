@@ -361,16 +361,9 @@ package body NODWALK is
 		EVAL_EXP_TYPES(EXP, TYPESET);
 		REQUIRE_TYPE(GET_BASE_TYPE(TYPE_SPEC), EXP, TYPESET);
 		REQUIRE_NONLIMITED_TYPE(EXP, TYPESET);
-		if EXP /= CONST_VOID and then KIND(EXP) = DN_AGGREGATE
-		and then not IS_EMPTY(TYPESET)
-		and then TYPE_SPEC /= CONST_VOID and then KIND(TYPE_SPEC) = DN_CONSTRAINED_ARRAY then
-		    EXP := RESOLVE_EXP(EXP, TYPE_SPEC);
-		else
-		    EXP := RESOLVE_EXP(EXP, TYPESET);
-		end if;
+		EXP := AGGRESO.RESOLVE_TARGET_EXP(EXP, TYPE_SPEC, TYPESET);
 		D(AS_EXP, NODE, EXP);
 		CHECK_NO_OUT_READ(EXP);
-		AGGRESO.CHECK_ARRAY_AGG_OTHERS(EXP, TYPE_SPEC);
 		if H.REGION_DEF = CONST_VOID or else KIND(D(XD_SOURCE_NAME, H.REGION_DEF)) not in CLASS_TYPE_NAME then
 		    FREEZE_TYPE(TYPE_SPEC);
 		end if;
@@ -448,13 +441,7 @@ package body NODWALK is
 			EVAL_EXP_TYPES(EXP, TYPESET);
 			REQUIRE_TYPE(GET_BASE_TYPE(TYPE_SPEC), EXP, TYPESET);
 			REQUIRE_NONLIMITED_TYPE(EXP, TYPESET);
-			if EXP /= CONST_VOID and then KIND(EXP) = DN_AGGREGATE
-			and then not IS_EMPTY(TYPESET)
-			and then TYPE_SPEC /= CONST_VOID and then KIND(TYPE_SPEC) = DN_CONSTRAINED_ARRAY then
-			    EXP := RESOLVE_EXP(EXP, TYPE_SPEC);
-			else
-			    EXP := RESOLVE_EXP(EXP, TYPESET);
-			end if;
+			EXP := AGGRESO.RESOLVE_TARGET_EXP(EXP, TYPE_SPEC, TYPESET);
 			D(AS_EXP, NODE, EXP);
 			IN_DEFAULT_EXP := PREV_DEF_E;
 			ALLOW_DEFERRED_CONST := PREV_ALLOW_DC;
@@ -462,7 +449,6 @@ package body NODWALK is
 			    CHECK_NO_OUT_READ(EXP);
 			end if;
 		    end;
-		    AGGRESO.CHECK_ARRAY_AGG_OTHERS(EXP, TYPE_SPEC);
 		end if;
 		if H.REGION_DEF = CONST_VOID
 		or else D(XD_SOURCE_NAME, H.REGION_DEF) = CONST_VOID
@@ -1112,120 +1098,31 @@ package body NODWALK is
 		    or else KIND(NAME) = DN_PARENTHESIZED then
 			ERROR(D(LX_SRCPOS, NAME), "Object name required in object renaming");
 		    else
+			-- Reject renaming of named numbers and enumeration literals
 			declare
-			    CUR: TREE := NAME;
-			    DEP_DISCR: BOOLEAN := FALSE;
-			    UNCON_DEP: BOOLEAN := FALSE;
+			    HEAD_DEFN: TREE := CONST_VOID;
+			    HEAD_NODE: TREE := NAME;
 			begin
-			    -- Reject renaming of named numbers and enumeration literals
-			    declare
-				HEAD_DEFN: TREE := CONST_VOID;
-				HEAD_NODE: TREE := NAME;
-			    begin
-				if KIND(HEAD_NODE) = DN_SELECTED then
-				    HEAD_NODE := D(AS_DESIGNATOR, HEAD_NODE);
-				end if;
-				if HEAD_NODE /= CONST_VOID
-				and then (KIND(HEAD_NODE) = DN_USED_OBJECT_ID
-					  or else KIND(HEAD_NODE) in CLASS_USED_NAME) then
-				    HEAD_DEFN := D(SM_DEFN, HEAD_NODE);
-				end if;
-				if HEAD_DEFN /= CONST_VOID
-				and then (KIND(HEAD_DEFN) = DN_NUMBER_ID
-					  or else KIND(HEAD_DEFN) = DN_ENUMERATION_ID
-					  or else KIND(HEAD_DEFN) = DN_CHARACTER_ID) then
-				    ERROR(D(LX_SRCPOS, NAME), "Cannot rename a literal or named number");
-				end if;
-			    end;
-			    CHECK_OUT_TARGET_SUBEXPRS(NAME);
-			    while CUR /= CONST_VOID loop
-				case KIND(CUR) is
-				when DN_SELECTED =>
-				    declare
-					PFX: constant TREE := D(AS_NAME, CUR);
-					DES: constant TREE := D(AS_DESIGNATOR, CUR);
-					DF: TREE := CONST_VOID;
-				    begin
-					if DES /= CONST_VOID and then (KIND(DES) in CLASS_USED_NAME or else KIND(DES) in CLASS_USED_OBJECT) then
-					    DF := D(SM_DEFN, DES);
-					end if;
-					if DF /= CONST_VOID and then KIND(DF) = DN_COMPONENT_ID then
-					    declare
-						PT: constant TREE := EXPR_TYPE_OR_VOID(PFX);
-					    begin
-						if PT /= CONST_VOID then
-						    declare
-							PB: constant TREE := GET_BASE_STRUCT(PT);
-						    begin
-							if KIND(PB) = DN_ACCESS then
-							    UNCON_DEP := FALSE;
-							    DEP_DISCR := FALSE;
-							    exit;
-							end if;
-							if COMP_IS_VARIANT_OR_DISCR_DEP(PT, DF) then
-							    DEP_DISCR := TRUE;
-							end if;
-							if DEP_DISCR then
-							    if KIND(PT) /= DN_CONSTRAINED_RECORD
-							    and then PB /= CONST_VOID and then KIND(PB) = DN_RECORD
-							    and then HAS_DEFAULT_DISCRIMINANTS(PT) then
-								UNCON_DEP := TRUE;
-							    end if;
-							end if;
-						    end;
-						end if;
-					    end;
-					    CUR := PFX;
-					else
-					    CUR := DES;
-					end if;
-				    end;
-				when DN_INDEXED | DN_SLICE =>
-				    declare
-					PFX: constant TREE := D(AS_NAME, CUR);
-					PT: constant TREE := EXPR_TYPE_OR_VOID(PFX);
-				    begin
-					if PT /= CONST_VOID
-					and then KIND(GET_BASE_STRUCT(PT)) = DN_ACCESS then
-					    UNCON_DEP := FALSE;
-					    DEP_DISCR := FALSE;
-					    exit;
-					end if;
-					CUR := PFX;
-				    end;
-				when DN_CONVERSION =>
-				    ERROR(D(LX_SRCPOS, NAME), "Cannot rename a type conversion");
-				    exit;
-				when DN_FUNCTION_CALL | DN_NULLARY_CALL =>
-				    ERROR(D(LX_SRCPOS, NAME), "Cannot rename a subcomponent of a function call value");
-				    exit;
-				when DN_ALL =>
-				    UNCON_DEP := FALSE;
-				    DEP_DISCR := FALSE;
-				    exit;
-				when DN_USED_OBJECT_ID =>
-				    if DEP_DISCR then
-					declare
-					    DF: constant TREE := D(SM_DEFN, CUR);
-					begin
-					    if DF /= CONST_VOID
-					    and then (KIND(DF) = DN_VARIABLE_ID or else KIND(DF) = DN_IN_OUT_ID or else KIND(DF) = DN_OUT_ID) then
-						if UNCON_DEP
-						or else (KIND(DF) = DN_IN_OUT_ID
-							 and then D(XD_REGION, DF) /= CONST_VOID
-							 and then KIND(D(XD_REGION, DF)) = DN_GENERIC_ID) then
-						    ERROR(D(LX_SRCPOS, NAME),
-							  "Cannot rename discriminant-dependent component of unconstrained variable");
-						end if;
-					    end if;
-					end;
-				    end if;
-				    exit;
-				when others =>
-				    exit;
-				end case;
-			    end loop;
+			    if KIND(HEAD_NODE) = DN_SELECTED then
+				HEAD_NODE := D(AS_DESIGNATOR, HEAD_NODE);
+			    end if;
+			    if HEAD_NODE /= CONST_VOID
+			    and then (KIND(HEAD_NODE) = DN_USED_OBJECT_ID
+				      or else KIND(HEAD_NODE) in CLASS_USED_NAME) then
+				HEAD_DEFN := D(SM_DEFN, HEAD_NODE);
+			    end if;
+			    if HEAD_DEFN /= CONST_VOID
+			    and then (KIND(HEAD_DEFN) = DN_NUMBER_ID
+				      or else KIND(HEAD_DEFN) = DN_ENUMERATION_ID
+				      or else KIND(HEAD_DEFN) = DN_CHARACTER_ID) then
+				ERROR(D(LX_SRCPOS, NAME), "Cannot rename a literal or named number");
+			    end if;
 			end;
+			CHECK_OUT_TARGET_SUBEXPRS(NAME);
+			CHECK_DISCR_DEP_OBJECT_NAME
+			    ( NAME => NAME
+			    , FOR_GENERIC_IN_OUT => FALSE
+			    , ERR_POS => D(LX_SRCPOS, NAME) );
 		    end if;
 		end if;
 
@@ -1572,53 +1469,7 @@ package body NODWALK is
 		end;
 		if KIND(FIRST_NAME) = DN_GENERIC_ID then
 		    MAKE_DEF_VISIBLE(SOURCE_DEF);
-		    if GEN_BODY_CNT < 256 then
-			GEN_BODY_CNT := GEN_BODY_CNT + 1;
-			GEN_BODY_ID(GEN_BODY_CNT) := FIRST_NAME;
-			GEN_BODY_NODE(GEN_BODY_CNT) := NODE;
-		    end if;
-		    for PI in 1 .. PEND_UNCON_CNT loop
-			if PEND_UNCON_GEN(PI) = FIRST_NAME then
-			    INSTANT.CHECK_GEN_BODY_UNCON(FIRST_NAME, PEND_UNCON_FRM(PI), NODE, PEND_UNCON_POS(PI));
-			end if;
-		    end loop;
-		    -- Cross-unit pending unconstrained checks persisted by instant.a (bc3204c, bc3205d)
-		    declare
-			F: TEXT_IO.FILE_TYPE;
-			BUF: STRING(1 .. 160);
-			BLEN: NATURAL;
-			GNAME: constant STRING := PRINTNAME(D(LX_SYMREP, FIRST_NAME));
-			GLEN: constant NATURAL := GNAME'LENGTH;
-			GPS: constant TREE := D(SM_GENERIC_PARAM_S, FIRST_NAME);
-			GPL: SEQ_TYPE;
-			GP: TREE;
-			FID: TREE;
-		    begin
-			if GPS /= CONST_VOID then
-			    begin
-				TEXT_IO.OPEN(F, TEXT_IO.IN_FILE, "ADA__LIB/GEN_UNCON.TXT");
-				while not TEXT_IO.END_OF_FILE(F) loop
-				    TEXT_IO.GET_LINE(F, BUF, BLEN);
-				    if BLEN > GLEN + 1 and then BUF(1 .. GLEN) = GNAME and then BUF(GLEN + 1) = ' ' then
-					GPL := LIST(GPS);
-					while not IS_EMPTY(GPL) loop
-					    POP(GPL, GP);
-					    if KIND(GP) = DN_TYPE_DECL then
-						FID := D(AS_SOURCE_NAME, GP);
-						if FID /= CONST_VOID and then PRINTNAME(D(LX_SYMREP, FID)) = BUF(GLEN + 2 .. BLEN) then
-						    INSTANT.CHECK_GEN_BODY_UNCON(FIRST_NAME, FID, NODE, D(LX_SRCPOS, NODE));
-						end if;
-					    end if;
-					end loop;
-				    end if;
-				end loop;
-				TEXT_IO.CLOSE(F);
-			    exception
-				when others =>
-				    if TEXT_IO.IS_OPEN(F) then TEXT_IO.CLOSE(F); end if;
-			    end;
-			end if;
-		    end;
+		    INSTANT.REGISTER_AND_CHECK_GENERIC_BODY(FIRST_NAME, NODE);
 		end if;
 		LEAVE_BODY(SOURCE_DEF, S);
 	    end;
@@ -1728,53 +1579,7 @@ package body NODWALK is
 		    end;
 		    LEAVE_BODY(SOURCE_DEF, S);
 		    if KIND(FIRST_NAME) = DN_GENERIC_ID then
-			if GEN_BODY_CNT < 256 then
-			    GEN_BODY_CNT := GEN_BODY_CNT + 1;
-			    GEN_BODY_ID(GEN_BODY_CNT) := FIRST_NAME;
-			    GEN_BODY_NODE(GEN_BODY_CNT) := NODE;
-			end if;
-			for PI in 1 .. PEND_UNCON_CNT loop
-			    if PEND_UNCON_GEN(PI) = FIRST_NAME then
-				INSTANT.CHECK_GEN_BODY_UNCON(FIRST_NAME, PEND_UNCON_FRM(PI), NODE, PEND_UNCON_POS(PI));
-			    end if;
-			end loop;
-			-- Cross-unit pending unconstrained checks persisted by instant.a (bc3204c, bc3205d)
-			declare
-			    F: TEXT_IO.FILE_TYPE;
-			    BUF: STRING(1 .. 160);
-			    BLEN: NATURAL;
-			    GNAME: constant STRING := PRINTNAME(D(LX_SYMREP, FIRST_NAME));
-			    GLEN: constant NATURAL := GNAME'LENGTH;
-			    GPS: constant TREE := D(SM_GENERIC_PARAM_S, FIRST_NAME);
-			    GPL: SEQ_TYPE;
-			    GP: TREE;
-			    FID: TREE;
-			begin
-			    if GPS /= CONST_VOID then
-				begin
-				    TEXT_IO.OPEN(F, TEXT_IO.IN_FILE, "ADA__LIB/GEN_UNCON.TXT");
-				    while not TEXT_IO.END_OF_FILE(F) loop
-					TEXT_IO.GET_LINE(F, BUF, BLEN);
-					if BLEN > GLEN + 1 and then BUF(1 .. GLEN) = GNAME and then BUF(GLEN + 1) = ' ' then
-					    GPL := LIST(GPS);
-					    while not IS_EMPTY(GPL) loop
-						POP(GPL, GP);
-						if KIND(GP) = DN_TYPE_DECL then
-						    FID := D(AS_SOURCE_NAME, GP);
-						    if FID /= CONST_VOID and then PRINTNAME(D(LX_SYMREP, FID)) = BUF(GLEN + 2 .. BLEN) then
-							INSTANT.CHECK_GEN_BODY_UNCON(FIRST_NAME, FID, NODE, D(LX_SRCPOS, NODE));
-						    end if;
-						end if;
-					    end loop;
-					end if;
-				    end loop;
-				    TEXT_IO.CLOSE(F);
-				exception
-				    when others =>
-					if TEXT_IO.IS_OPEN(F) then TEXT_IO.CLOSE(F); end if;
-				end;
-			    end if;
-			end;
+			INSTANT.REGISTER_AND_CHECK_GENERIC_BODY(FIRST_NAME, NODE);
 		    end if;
 		end if;
 	    end;
@@ -2342,13 +2147,7 @@ package body NODWALK is
 			if SUB_T /= CONST_VOID and then NAME /= CONST_VOID and then GET_NAME_DEFN(NAME) /= CONST_VOID then
 			    SUB_T := D(SM_TYPE_SPEC, GET_NAME_DEFN(NAME));
 			end if;
-			if EXP /= CONST_VOID and then KIND(EXP) = DN_AGGREGATE
-			and then not IS_EMPTY(TYPESET)
-			and then SUB_T /= CONST_VOID and then KIND(SUB_T) = DN_CONSTRAINED_ARRAY then
-			    EXP := RESOLVE_EXP(EXP, SUB_T);
-			else
-			    EXP := RESOLVE_EXP(EXP, TYPESET);
-			end if;
+			EXP := AGGRESO.RESOLVE_TARGET_EXP(EXP, SUB_T, TYPESET);
 		    end;
 		    IN_DEFAULT_EXP := PREV_DEF_E;
 		    ALLOW_DEFERRED_CONST := PREV_ALLOW_DC;
@@ -2462,13 +2261,7 @@ package body NODWALK is
 
 	    EVAL_EXP_TYPES(EXP, TYPESET);
 	    REQUIRE_TYPE(GET_BASE_TYPE(TYPE_SPEC), EXP, TYPESET);
-	    if EXP /= CONST_VOID and then KIND(EXP) = DN_AGGREGATE
-	    and then not IS_EMPTY(TYPESET)
-	    and then TYPE_SPEC /= CONST_VOID and then KIND(TYPE_SPEC) = DN_CONSTRAINED_ARRAY then
-		EXP := RESOLVE_EXP(EXP, TYPE_SPEC);
-	    else
-		EXP := RESOLVE_EXP(EXP, TYPESET);
-	    end if;
+	    EXP := AGGRESO.RESOLVE_TARGET_EXP(EXP, TYPE_SPEC, TYPESET);
 	end if;
 
 	INSERT_OBJ_TYPE_AND_INIT_EXP_IN_S(SOURCE_NAME_S

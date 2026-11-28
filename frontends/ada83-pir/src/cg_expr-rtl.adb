@@ -1105,16 +1105,7 @@ package body Cg_Expr.RTL is
                   end;
                end if;
                if Have_B then
-                  declare
-                     LoC : constant String := Next_Reg (Ctx.E, "fd1");
-                     HiC : constant String := Next_Reg (Ctx.E, "fd2");
-                     Bad : constant String := Next_Reg (Ctx.E, "fdb");
-                  begin
-                     Emit_Inst (Ctx.E, LoC & " = fcmp_ult.f64 " & V64 & ", " & To_String (L_R));
-                     Emit_Inst (Ctx.E, HiC & " = fcmp_ugt.f64 " & V64 & ", " & To_String (H_R));
-                     Emit_Inst (Ctx.E, Bad & " = or.i8 " & LoC & ", " & HiC);
-                     Emit_Check_Fail_If (Ctx, Bad, Tag => "@__ada_exc_data_error");
-                  end;
+                  Emit_Float_Bounds_Check (Ctx, V64, "f64", To_String (L_R), To_String (H_R), Tag => "@__ada_exc_data_error");
                end if;
             end;
             return;
@@ -1298,7 +1289,7 @@ package body Cg_Expr.RTL is
                                     declare
                                        EV   : constant Expr_Val := Emit_Expr (Ctx, Args (2));
                                        SetV : constant Expr_Val := Emit_Expr (Ctx, Args (3));
-                                       BT   : constant TREE := Base_Type_Spec (EV.Ada_Type);
+                                       BT   : constant TREE := Subst_Base_Type (Ctx, EV.Ada_Type);
                                        PS   : Unbounded_String;
                                        Cnt  : Natural;
                                        Idx64 : constant String := Emit_Int_Convert (Ctx, To_String (EV.Reg), To_String (EV.Pir_Type), "i64", Is_Unsigned => True);
@@ -1377,7 +1368,7 @@ package body Cg_Expr.RTL is
                                        EV   : constant Expr_Val := Emit_Expr (Ctx, Args (1 + Off));
                                        WV   : constant Expr_Val := Emit_Expr (Ctx, Args (2 + Off));
                                        SetV : constant Expr_Val := Emit_Expr (Ctx, Args (3 + Off));
-                                       BT   : constant TREE := Base_Type_Spec (EV.Ada_Type);
+                                       BT   : constant TREE := Subst_Base_Type (Ctx, EV.Ada_Type);
                                        PS   : Unbounded_String;
                                        Cnt  : Natural;
                                        Idx64 : constant String := Emit_Int_Convert (Ctx, To_String (EV.Reg), To_String (EV.Pir_Type), "i64", Is_Unsigned => True);
@@ -1439,17 +1430,10 @@ package body Cg_Expr.RTL is
                                        if GP_N = "FIXED_IO" then
                                           Emit_Inst_Range_Data_Check_RTL (To_String (RV), "f64", Inst_T);
                                           declare
-                                             Dv  : constant String := Next_Reg (Ctx.E, "fxd");
-                                             Ge  : constant String := Next_Reg (Ctx.E, "fxge");
-                                             Hlf : constant String := Next_Reg (Ctx.E, "fxhl");
-                                             Rnd : constant String := Next_Reg (Ctx.E, "fxrn");
-                                             Cv  : constant String := Next_Reg (Ctx.E, "fxc");
+                                             Cv : constant String :=
+                                               Emit_F64_To_Fixed_Ticks (Ctx, To_String (RV), "f64", Inst_T,
+                                                 To_String (Inst_TI.Pir_Type), Tag => "@__ada_exc_data_error");
                                           begin
-                                             Emit_Inst (Ctx.E, Dv & " = fdiv.f64 " & To_String (RV) & ", " & Format_Float64 (Fixed_Small (Inst_T)));
-                                             Emit_Inst (Ctx.E, Ge & " = fcmp_oge.f64 " & Dv & ", 0.0");
-                                             Emit_Inst (Ctx.E, Hlf & " = select.f64 " & Ge & ", 0.5, -0.5");
-                                             Emit_Inst (Ctx.E, Rnd & " = fadd.f64 " & Dv & ", " & Hlf);
-                                             Emit_Inst (Ctx.E, Cv & " = fptosi." & To_String (Inst_TI.Pir_Type) & " " & Rnd & " [sat]");
                                              Emit_Inst (Ctx.E, LaVal & " = load.i32 " & LaTmp & ", align 4");
                                              Emit_Store_Scalar_Target (Ctx, LaTgt, LaVal, "i32", CONST_VOID);
                                              Emit_Store_Scalar_Target (Ctx, ItTgt, Cv, To_String (Inst_TI.Pir_Type), Inst_T);
@@ -1474,7 +1458,7 @@ package body Cg_Expr.RTL is
                                     end;
                                  else
                                     declare
-                                       BT  : constant TREE := Base_Type_Spec (Inst_T);
+                                       BT  : constant TREE := Subst_Base_Type (Ctx, Inst_T);
                                        PS  : Unbounded_String;
                                        Cnt : Natural;
                                        TA  : constant String := Next_Reg (Ctx.E, "eta");
@@ -1524,17 +1508,10 @@ package body Cg_Expr.RTL is
                                        if GP_N = "FIXED_IO" then
                                           Emit_Inst_Range_Data_Check_RTL (To_String (RV), "f64", Inst_T);
                                           declare
-                                             Dv  : constant String := Next_Reg (Ctx.E, "fxd");
-                                             Ge  : constant String := Next_Reg (Ctx.E, "fxge");
-                                             Hlf : constant String := Next_Reg (Ctx.E, "fxhl");
-                                             Rnd : constant String := Next_Reg (Ctx.E, "fxrn");
-                                             Cv  : constant String := Next_Reg (Ctx.E, "fxc");
+                                             Cv : constant String :=
+                                               Emit_F64_To_Fixed_Ticks (Ctx, To_String (RV), "f64", Inst_T,
+                                                 To_String (Inst_TI.Pir_Type), Tag => "@__ada_exc_data_error");
                                           begin
-                                             Emit_Inst (Ctx.E, Dv & " = fdiv.f64 " & To_String (RV) & ", " & Format_Float64 (Fixed_Small (Inst_T)));
-                                             Emit_Inst (Ctx.E, Ge & " = fcmp_oge.f64 " & Dv & ", 0.0");
-                                             Emit_Inst (Ctx.E, Hlf & " = select.f64 " & Ge & ", 0.5, -0.5");
-                                             Emit_Inst (Ctx.E, Rnd & " = fadd.f64 " & Dv & ", " & Hlf);
-                                             Emit_Inst (Ctx.E, Cv & " = fptosi." & To_String (Inst_TI.Pir_Type) & " " & Rnd & " [sat]");
                                              Emit_Store_Scalar_Target (Ctx, ItTgt, Cv, To_String (Inst_TI.Pir_Type), Inst_T);
                                           end;
                                        else
@@ -1553,7 +1530,7 @@ package body Cg_Expr.RTL is
                                     end;
                                  else
                                     declare
-                                       BT  : constant TREE := Base_Type_Spec (Inst_T);
+                                       BT  : constant TREE := Subst_Base_Type (Ctx, Inst_T);
                                        PS  : Unbounded_String;
                                        Cnt : Natural;
                                        TA   : constant String := Next_Reg (Ctx.E, "eta");
@@ -1630,7 +1607,7 @@ package body Cg_Expr.RTL is
                                  if KIND (D1) = DN_SUBTYPE_DECL then
                                     declare
                                        ET : constant TREE := Subst_Tree (Ctx, D (SM_TYPE_SPEC, D (AS_SOURCE_NAME, D1)));
-                                       RT : constant TREE := Resolve_Type_Spec (ET);
+                                       RT : constant TREE := Subst_Resolve_Type (Ctx, ET);
                                        ETI : constant Type_Info := Get_Type_Info (Ctx, ET);
                                     begin
                                        Elem_Sz := Natural'Max (1, ETI.Byte_Size);
@@ -1879,19 +1856,14 @@ package body Cg_Expr.RTL is
                                  ItP  : Unbounded_String := ItV.Reg;
                                  Dummy : Unbounded_String;
                               begin
-                                 -- P3-6.12: Enforce Bio_Elem_T subtype/length/discriminant checks & scalar coercion on WRITE!
+                                 -- P3-6.12: Enforce Bio_Elem_T subtype/length/discriminant checks & full scalar conversion on WRITE!
                                  if ItV.Kind = EK_Scalar and then BTI.Kind = TK_Scalar then
                                     declare
-                                       VR  : constant String := Emit_Scalar_Coerce (Ctx, To_String (ItV.Reg), To_String (ItV.Pir_Type), To_String (BTI.Pir_Type),
-                                         Is_Unsigned => Is_Unsigned_Scalar (ItV.Ada_Type, To_String (ItV.Pir_Type)));
+                                       VR  : constant String :=
+                                         Emit_Typed_Scalar_Convert (Ctx, To_String (ItV.Reg), ItV.Ada_Type, To_String (ItV.Pir_Type),
+                                           Bio_Elem_T, To_String (BTI.Pir_Type), Check_Range => True);
                                        Tmp : constant String := Next_Reg (Ctx.E, "biow");
                                     begin
-                                       if Int_Bits_Of_Pir (To_String (ItV.Pir_Type)) > Int_Bits_Of_Pir (To_String (BTI.Pir_Type))
-                                         and then Is_Discrete_Type (Bio_Elem_T)
-                                       then
-                                          Emit_Range_Check (Ctx, To_String (ItV.Reg), To_String (ItV.Pir_Type), Bio_Elem_T);
-                                       end if;
-                                       Emit_Range_Check (Ctx, VR, To_String (BTI.Pir_Type), Bio_Elem_T);
                                        Emit_Discriminant_Check (Ctx, VR, Bio_Elem_T, Is_Access => True);
                                        Emit_Entry_Alloca (Ctx.E, Tmp & " = alloca " & To_String (BTI.Pir_Type) & ", align " & Img (Natural'Max (1, BTI.Align)));
                                        Emit_Inst (Ctx.E, "store." & To_String (BTI.Pir_Type) & " " & VR & ", " & Tmp & ", align " & Img (Natural'Max (1, BTI.Align)));
@@ -2182,7 +2154,7 @@ package body Cg_Expr.RTL is
                      RV    : Unbounded_String;
                   begin
                      Emit_Call_Or_Invoke (Ctx, "@__ada_tio_get_char", FP, "i8", RV);
-                     Emit_Store_Scalar_Target (Ctx, ChTgt, To_String (RV), "i8", Base_Type_Spec (Arg_T));
+                     Emit_Store_Scalar_Target (Ctx, ChTgt, To_String (RV), "i8", Subst_Base_Type (Ctx, Arg_T));
                   end;
                else
                   declare
@@ -2266,53 +2238,26 @@ package body Cg_Expr.RTL is
          elsif Name = "TIME_OF" then
             Handled := True;
             declare
-               YV : constant Expr_Val := Emit_Expr (Ctx, Args (1));
-               MV : constant Expr_Val := Emit_Expr (Ctx, Args (2));
-               DV : constant Expr_Val := Emit_Expr (Ctx, Args (3));
-               SV : constant Expr_Val := Emit_Expr (Ctx, Args (4));
-               Y32 : constant String := Emit_Int_Convert (Ctx, To_String (YV.Reg), To_String (YV.Pir_Type), "i32");
-               M32 : constant String := Emit_Int_Convert (Ctx, To_String (MV.Reg), To_String (MV.Pir_Type), "i32");
-               D32 : constant String := Emit_Int_Convert (Ctx, To_String (DV.Reg), To_String (DV.Pir_Type), "i32");
+               YV  : constant Expr_Val := Emit_Expr (Ctx, Args (1));
+               MV  : constant Expr_Val := Emit_Expr (Ctx, Args (2));
+               DV  : constant Expr_Val := Emit_Expr (Ctx, Args (3));
+               SV  : constant Expr_Val := Emit_Expr (Ctx, Args (4));
+               Y64 : constant String := Emit_Widen_To_I64 (Ctx, To_String (YV.Reg), To_String (YV.Pir_Type), YV.Ada_Type);
+               M64 : constant String := Emit_Widen_To_I64 (Ctx, To_String (MV.Reg), To_String (MV.Pir_Type), MV.Ada_Type);
+               D64 : constant String := Emit_Widen_To_I64 (Ctx, To_String (DV.Reg), To_String (DV.Pir_Type), DV.Ada_Type);
                S64 : constant String := Emit_Int_Convert (Ctx, To_String (SV.Reg), To_String (SV.Pir_Type), "i64");
+               Y32 : constant String := Emit_Int_Convert (Ctx, Y64, "i64", "i32");
+               M32 : constant String := Emit_Int_Convert (Ctx, M64, "i64", "i32");
+               D32 : constant String := Emit_Int_Convert (Ctx, D64, "i64", "i32");
                RV  : Unbounded_String;
             begin
                -- Subtype range checks for YEAR_NUMBER (1901..2099), MONTH_NUMBER (1..12),
-               -- DAY_NUMBER (1..31), DAY_DURATION (0.0..86400.0) raise CONSTRAINT_ERROR (LRM 9.6)
+               -- DAY_NUMBER (1..31), DAY_DURATION (0.0..86400.0) in canonical i64 before narrowing (LRM 9.6)
                if Ctx.Enable_Checks then
-                  declare
-                     YLo : constant String := Next_Reg (Ctx.E, "cy1");
-                     YHi : constant String := Next_Reg (Ctx.E, "cy2");
-                     YB  : constant String := Next_Reg (Ctx.E, "cyb");
-                     MLo : constant String := Next_Reg (Ctx.E, "cm1");
-                     MHi : constant String := Next_Reg (Ctx.E, "cm2");
-                     MB  : constant String := Next_Reg (Ctx.E, "cmb");
-                     DLo : constant String := Next_Reg (Ctx.E, "cd1");
-                     DHi : constant String := Next_Reg (Ctx.E, "cd2");
-                     DB  : constant String := Next_Reg (Ctx.E, "cdb");
-                     SLo : constant String := Next_Reg (Ctx.E, "cs1");
-                     SHi : constant String := Next_Reg (Ctx.E, "cs2");
-                     SB  : constant String := Next_Reg (Ctx.E, "csb");
-                     B1  : constant String := Next_Reg (Ctx.E, "cb1");
-                     B2  : constant String := Next_Reg (Ctx.E, "cb2");
-                     Bad : constant String := Next_Reg (Ctx.E, "cbad");
-                  begin
-                     Emit_Inst (Ctx.E, YLo & " = cmp_lt_s.i32 " & Y32 & ", 1901");
-                     Emit_Inst (Ctx.E, YHi & " = cmp_gt_s.i32 " & Y32 & ", 2099");
-                     Emit_Inst (Ctx.E, YB  & " = or.i8 " & YLo & ", " & YHi);
-                     Emit_Inst (Ctx.E, MLo & " = cmp_lt_s.i32 " & M32 & ", 1");
-                     Emit_Inst (Ctx.E, MHi & " = cmp_gt_s.i32 " & M32 & ", 12");
-                     Emit_Inst (Ctx.E, MB  & " = or.i8 " & MLo & ", " & MHi);
-                     Emit_Inst (Ctx.E, DLo & " = cmp_lt_s.i32 " & D32 & ", 1");
-                     Emit_Inst (Ctx.E, DHi & " = cmp_gt_s.i32 " & D32 & ", 31");
-                     Emit_Inst (Ctx.E, DB  & " = or.i8 " & DLo & ", " & DHi);
-                     Emit_Inst (Ctx.E, SLo & " = cmp_lt_s.i64 " & S64 & ", 0");
-                     Emit_Inst (Ctx.E, SHi & " = cmp_gt_s.i64 " & S64 & ", 86400000000000");
-                     Emit_Inst (Ctx.E, SB  & " = or.i8 " & SLo & ", " & SHi);
-                     Emit_Inst (Ctx.E, B1  & " = or.i8 " & YB & ", " & MB);
-                     Emit_Inst (Ctx.E, B2  & " = or.i8 " & DB & ", " & SB);
-                     Emit_Inst (Ctx.E, Bad & " = or.i8 " & B1 & ", " & B2);
-                     Emit_Check_Fail_If (Ctx, Bad);
-                  end;
+                  Emit_I64_Bounds_Check (Ctx, Y64, "1901", "2099");
+                  Emit_I64_Bounds_Check (Ctx, M64, "1", "12");
+                  Emit_I64_Bounds_Check (Ctx, D64, "1", "31");
+                  Emit_I64_Bounds_Check (Ctx, S64, "0", "86400000000000");
                end if;
                Emit_Call_Or_Invoke (Ctx, "@__ada_cal_time_of", Y32 & ", " & M32 & ", " & D32 & ", " & S64, "i64", RV);
                Res.Kind := EK_Scalar; Res.Reg := RV;

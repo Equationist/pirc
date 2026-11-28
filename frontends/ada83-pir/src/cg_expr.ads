@@ -42,6 +42,24 @@ package Cg_Expr is
       Pir_Ty : String;
       Prefix : String := "c") return String;
 
+   -- Emit a float constant safely without overflowing f32 PIR immediates
+   function Emit_Float_Const_Safe
+     (Ctx               : in out Context;
+      FV                : IEEE_Float_64;
+      Pir_Ty            : String;
+      Reg_Pfx           : String;
+      Raise_On_Overflow : Boolean := True) return String;
+
+   function Emit_Load_Field_Scalar
+     (Ctx       : in out Context;
+      Rec_Ptr   : String;
+      Rec_Pir   : String;
+      FE        : Field_Entry;
+      Comp_Type : TREE;
+      Comp_TI   : Type_Info;
+      Prefix    : String := "fv";
+      Max_Align : Natural := 8) return String;
+
    -- Widen any discrete scalar register to canonical signed i64 using its own Ada_Type signedness
    function Emit_Widen_To_I64
      (Ctx      : in out Context;
@@ -65,6 +83,23 @@ package Cg_Expr is
 
    -- Emit runtime checks (Constraint_Error by default, or explicit exception tag)
    procedure Emit_Check_Fail_If (Ctx : in out Context; Cond_Reg : String; Tag : String := "");
+   procedure Emit_Always_Raise
+     (Ctx    : in out Context;
+      Tag    : String := "";
+      Prefix : String := "unr");
+   procedure Emit_I64_Bounds_Check
+     (Ctx   : in out Context;
+      V64   : String;
+      Lo_64 : String;
+      Hi_64 : String;
+      Tag   : String := "");
+   procedure Emit_Float_Bounds_Check
+     (Ctx    : in out Context;
+      Val_R  : String;
+      Pir_Ty : String;
+      Lo_R   : String;
+      Hi_R   : String;
+      Tag    : String := "");
    procedure Emit_Null_Check (Ctx : in out Context; Ptr_Reg : String);
    procedure Emit_Discriminant_Check
      (Ctx        : in out Context;
@@ -72,6 +107,12 @@ package Cg_Expr is
       Target_Rec : TREE;
       Is_Access  : Boolean := False;
       Tag        : String := "");
+   procedure Emit_Subtypes_Match_Check
+     (Ctx         : in out Context;
+      Src_T       : TREE;
+      Dst_T       : TREE;
+      Depth       : Natural := 0;
+      For_Generic : Boolean := False);
 
    -- Emit runtime subtype range check on a scalar register against Ada_Type's bounds
    procedure Emit_Range_Check
@@ -204,6 +245,20 @@ package Cg_Expr is
      (Ctx   : Context;
       Rec_T : TREE;
       Def   : TREE) return Unsigned_32;
+
+   -- True if Node names a non-component object (simple name or Pkg.Obj, not Rec.Comp)
+   function Is_Non_Component_Object_Name (Ctx : Context; Node : TREE) return Boolean;
+
+   -- Resolve a bitfield target (simple/selected bitfield renaming OR selected bitfield record component)
+   -- Evaluates prefix LValue ONCE, derefs access prefix, and emits variant check when FE.In_Union.
+   procedure Try_Resolve_Bitfield_Target
+     (Ctx          : in out Context;
+      Node         : TREE;
+      Found        : out Boolean;
+      Rec_Ptr      : out Unbounded_String;
+      FE           : out Field_Entry;
+      Comp_T       : out TREE;
+      Base_Var_Def : out TREE);
 
    -- Unified scalar writable target (DN_CONVERSION chains, bitfields, SM_REP enums, variant checks, pragma Shared)
    type Tree_Arr_8 is array (1 .. 8) of TREE;
@@ -451,24 +506,21 @@ private
       F_Reg   : String;
       F_Pir   : String;
       Fixed_T : TREE;
-      Dst_Pir : String) return String;
+      Dst_Pir : String;
+      Tag     : String := "") return String;
 
    function Is_Access_To_Uncon_Array (Ctx : Context; T : TREE) return Boolean;
    function Expr_Has_Unbound_Discr (Ctx : Context; Node : TREE; Depth : Natural := 0) return Boolean;
 
-   procedure Emit_Subtypes_Match_Check
-     (Ctx   : in out Context;
-      Src_T : TREE;
-      Dst_T : TREE;
-      Depth : Natural := 0);
-
-   -- Emit a float constant safely without overflowing f32 PIR immediates
-   function Emit_Float_Const_Safe
-     (Ctx               : in out Context;
-      FV                : IEEE_Float_64;
-      Pir_Ty            : String;
-      Reg_Pfx           : String;
-      Raise_On_Overflow : Boolean := True) return String;
+   -- Generic variant-part dispatcher (eliminates duplicated loops & dead blocks after `others`)
+   generic
+      with procedure On_Variant (Ctx : in out Context; Comp_List : TREE);
+   procedure Emit_Dispatch_Variant_Part
+     (Ctx       : in out Context;
+      VP        : TREE;
+      DV64      : String;
+      Disc_Type : TREE;
+      Prefix    : String);
 
    -- Emit a static scalar value (numeric literal, named number, or static constant)
    function Emit_Static_Scalar_Value
@@ -536,16 +588,6 @@ private
       Rec_Pir : String;
       FE      : Field_Entry;
       Prefix  : String := "fp") return String;
-
-   function Emit_Load_Field_Scalar
-     (Ctx       : in out Context;
-      Rec_Ptr   : String;
-      Rec_Pir   : String;
-      FE        : Field_Entry;
-      Comp_Type : TREE;
-      Comp_TI   : Type_Info;
-      Prefix    : String := "fv";
-      Max_Align : Natural := 8) return String;
 
    procedure Emit_Store_Field_Scalar
      (Ctx       : in out Context;

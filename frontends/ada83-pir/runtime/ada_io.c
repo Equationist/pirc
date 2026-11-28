@@ -1390,17 +1390,19 @@ static int lex_skip_leading(LexSrc *s) {
  * when allow_hex != 0, consumes any hex digit and returns -1 if digit >= base. */
 static int lex_digits_ex(LexSrc *s, int base, int allow_hex,
                          char *out, int max_out, int strip_lz,
-                         int *overflow_out, int *lz_out) {
+                         int *overflow_out, int *lz_out, int *max_dv_out) {
     int n = 0;
     int seen_any = 0;
     int seen_nz = 0;
     int extra = 0;
     int lz = 0;
+    int max_dv = -1;
     int c = lex_peek(s);
     int dv = allow_hex ? ada_digit_val(c) : ((c >= '0' && c <= '9') ? (c - '0') : -1);
     if (dv < 0) {
         if (overflow_out) *overflow_out = 0;
         if (lz_out) *lz_out = 0;
+        if (max_dv_out) *max_dv_out = -1;
         return 0;
     }
     for (;;) {
@@ -1409,6 +1411,7 @@ static int lex_digits_ex(LexSrc *s, int base, int allow_hex,
         if (dv >= 0) {
             lex_get(s);
             if (dv >= base) return -1;
+            if (dv > max_dv) max_dv = dv;
             seen_any = 1;
             if (strip_lz && !seen_nz) {
                 if (dv == 0) {
@@ -1434,6 +1437,7 @@ static int lex_digits_ex(LexSrc *s, int base, int allow_hex,
     out[n] = '\0';
     if (overflow_out) *overflow_out = extra;
     if (lz_out) *lz_out = lz;
+    if (max_dv_out) *max_dv_out = max_dv;
     return n;
 }
 
@@ -1463,7 +1467,7 @@ static int lex_parse_exponent(LexSrc *s, int allow_neg, int64_t cap, int64_t *ou
     }
     char ed[64];
     int ovfe = 0;
-    int ne = lex_digits_ex(s, 10, 0, ed, (int)sizeof(ed), 1, &ovfe, NULL);
+    int ne = lex_digits_ex(s, 10, 0, ed, (int)sizeof(ed), 1, &ovfe, NULL, NULL);
     if ((!allow_neg && eneg) || ne <= 0) return 0;
     int64_t expv = lex_decode_clamped_u(ed, ne, ovfe, cap);
     *out_exp = eneg ? -expv : expv;
@@ -1491,7 +1495,7 @@ static int lex_parse_i64_core(LexSrc *s, int require_all, void *out_ptr) {
     }
     char d1[128];
     int ovf1 = 0;
-    int n1 = lex_digits_ex(s, 10, 0, d1, (int)sizeof(d1), 1, &ovf1, NULL);
+    int n1 = lex_digits_ex(s, 10, 0, d1, (int)sizeof(d1), 1, &ovf1, NULL, NULL);
     if (n1 <= 0) return 0;
 
     uint64_t mag = 0;
@@ -1502,15 +1506,15 @@ static int lex_parse_i64_core(LexSrc *s, int require_all, void *out_ptr) {
         lex_get(s);
         int b = (int)lex_decode_clamped_u(d1, n1, ovf1, 100);
         char bd[128];
-        int ovfb = 0;
+        int ovfb = 0, max_bd = -1;
         /* Consume full based-literal extended digits + closing delimiter before validating base (LRM 14.3.7(7), CE3704N) */
-        int nb = lex_digits_ex(s, 16, 1, bd, (int)sizeof(bd), 1, &ovfb, NULL);
+        int nb = lex_digits_ex(s, 16, 1, bd, (int)sizeof(bd), 1, &ovfb, NULL, &max_bd);
         int had_delim = 0;
         if (lex_peek(s) == delim) {
             lex_get(s);
             had_delim = 1;
         }
-        if (b < 2 || b > 16 || nb <= 0 || !had_delim || ovfb > 0) return 0;
+        if (b < 2 || b > 16 || nb <= 0 || !had_delim || ovfb > 0 || max_bd >= b) return 0;
         base = b;
         for (int i = 0; i < nb; ++i) {
             int dval = ada_digit_val((unsigned char)bd[i]);
@@ -1599,7 +1603,7 @@ static int lex_parse_f64_core(LexSrc *s, int require_all, void *out_ptr) {
     }
     char d1[256];
     int ovf1 = 0;
-    int n1 = lex_digits_ex(s, 10, 0, d1, (int)sizeof(d1), 1, &ovf1, NULL);
+    int n1 = lex_digits_ex(s, 10, 0, d1, (int)sizeof(d1), 1, &ovf1, NULL, NULL);
     if (n1 <= 0) return 0;
 
     double val = 0.0;
@@ -1609,19 +1613,18 @@ static int lex_parse_f64_core(LexSrc *s, int require_all, void *out_ptr) {
         int delim = c;
         lex_get(s);
         int b = (int)lex_decode_clamped_u(d1, n1, ovf1, 100);
-        int scan_base = (b >= 2 && b <= 16) ? b : 16;
         char bi[256], bf[256];
-        int ovf_bi = 0, lz_bf = 0;
-        /* Consume based-literal digits, point, and closing delimiter before rejecting invalid base (LRM 14.3.8(7)) */
-        int nbi = lex_digits_ex(s, scan_base, 1, bi, (int)sizeof(bi), 1, &ovf_bi, NULL);
+        int ovf_bi = 0, lz_bf = 0, max_bi = -1, max_bf = -1;
+        /* Consume full based-literal extended digits, point, and closing delimiter before validating base/digits (LRM 14.3.8(7)) */
+        int nbi = lex_digits_ex(s, 16, 1, bi, (int)sizeof(bi), 1, &ovf_bi, NULL, &max_bi);
         if (nbi <= 0) return 0;
         if (lex_peek(s) != '.') return 0;
         lex_get(s);
-        int nbf = lex_digits_ex(s, scan_base, 1, bf, (int)sizeof(bf), 1, NULL, &lz_bf);
+        int nbf = lex_digits_ex(s, 16, 1, bf, (int)sizeof(bf), 1, NULL, &lz_bf, &max_bf);
         if (nbf <= 0) return 0;
         if (lex_peek(s) != delim) return 0;
         lex_get(s);
-        if (b < 2 || b > 16) return 0;
+        if (b < 2 || b > 16 || max_bi >= b || max_bf >= b) return 0;
         base = b;
         int int_zero = (nbi == 1 && bi[0] == '0' && ovf_bi == 0);
         int64_t exp_adj = 0;
@@ -1654,7 +1657,7 @@ static int lex_parse_f64_core(LexSrc *s, int require_all, void *out_ptr) {
         char d2[256];
         int lz2 = 0;
         int int_is_zero = (n1 == 1 && d1[0] == '0' && ovf1 == 0);
-        int n2 = lex_digits_ex(s, 10, 0, d2, (int)sizeof(d2), int_is_zero ? 1 : 0, NULL, &lz2);
+        int n2 = lex_digits_ex(s, 10, 0, d2, (int)sizeof(d2), int_is_zero ? 1 : 0, NULL, &lz2, NULL);
         if (n2 <= 0) return 0;
 
         int64_t exp_adj = (int64_t)ovf1 - (int_is_zero ? (int64_t)lz2 : 0);
@@ -1688,6 +1691,24 @@ static int lex_parse_f64_core(LexSrc *s, int require_all, void *out_ptr) {
     return 1;
 }
 
+static void io_buf_grow(char **buf_io, size_t *cap_io, char *sbuf, size_t n) {
+    size_t cap = *cap_io;
+    if (n + 1u < cap) return;
+    size_t ncap = (cap <= SIZE_MAX / 2u) ? (cap * 2u) : SIZE_MAX;
+    if (ncap <= cap) {
+        if (*buf_io != sbuf) free(*buf_io);
+        __ada_raise(__ada_exc_storage_error);
+    }
+    char *nb = (*buf_io == sbuf) ? (char *)malloc(ncap) : (char *)realloc(*buf_io, ncap);
+    if (!nb) {
+        if (*buf_io != sbuf) free(*buf_io);
+        __ada_raise(__ada_exc_storage_error);
+    }
+    if (*buf_io == sbuf) memcpy(nb, sbuf, n);
+    *buf_io = nb;
+    *cap_io = ncap;
+}
+
 /* Grow dynamically up to width (stops at EOL/EOF) so Width => FIELD'LAST never overflows or OOMs on short lines */
 static int32_t lex_read_fixed_width_alloc(AdaFile *af, int32_t width,
                                           char *sbuf, size_t sbuf_cap, char **out_buf) {
@@ -1710,21 +1731,7 @@ static int32_t lex_read_fixed_width_alloc(AdaFile *af, int32_t width,
             tio_ungetc(af, c);
             break;
         }
-        if (n + 1u >= cap) {
-            size_t ncap = (cap <= SIZE_MAX / 2u) ? (cap * 2u) : SIZE_MAX;
-            if (ncap <= cap) {
-                if (buf != sbuf) free(buf);
-                __ada_raise(__ada_exc_storage_error);
-            }
-            char *nb = (buf == sbuf) ? (char *)malloc(ncap) : (char *)realloc(buf, ncap);
-            if (!nb) {
-                if (buf != sbuf) free(buf);
-                __ada_raise(__ada_exc_storage_error);
-            }
-            if (buf == sbuf) memcpy(nb, sbuf, n);
-            buf = nb;
-            cap = ncap;
-        }
+        io_buf_grow(&buf, &cap, sbuf, n);
         buf[n++] = (char)c;
         af->col++;
         rem--;
@@ -1933,17 +1940,7 @@ static int32_t lex_parse_enum_core(LexSrc *s, const char *const *table, int32_t 
             c = lex_peek(s);
             if (ada_is_alnum(c) || c == '_') {
                 lex_get(s);
-                if (n + 1u >= tok_cap) {
-                    size_t ncap = tok_cap * 2u;
-                    char *nb = (tok == sbuf) ? (char *)malloc(ncap) : (char *)realloc(tok, ncap);
-                    if (!nb) {
-                        if (tok != sbuf) free(tok);
-                        __ada_raise(__ada_exc_storage_error);
-                    }
-                    if (tok == sbuf) memcpy(nb, sbuf, n);
-                    tok = nb;
-                    tok_cap = ncap;
-                }
+                io_buf_grow(&tok, &tok_cap, sbuf, n);
                 if (c == '_') {
                     tok[n++] = '_';
                     int nx = lex_peek(s);

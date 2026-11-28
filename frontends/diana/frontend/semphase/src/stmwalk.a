@@ -12,6 +12,7 @@ with REDSUBP; use REDSUBP;
 with DEFWALK; use DEFWALK;
 with UARITH;
 with CHKSTAT;
+with AGGRESO;
 
 package body STMWALK is
 
@@ -33,6 +34,16 @@ package body STMWALK is
     MAX_ACTIVE_ACCEPTS: constant NATURAL := 64;
     ACTIVE_ACCEPTS: array (1 .. MAX_ACTIVE_ACCEPTS) of TREE;
     ACCEPT_SP: NATURAL := 0;
+
+    procedure RESOLVE_BOOL_CONDITION(EXP: in out TREE) is
+	TYPESET: TYPESET_TYPE;
+    begin
+	EVAL_EXP_TYPES(EXP, TYPESET);
+	REQUIRE_BOOLEAN_TYPE(EXP, TYPESET);
+	REQUIRE_UNIQUE_TYPE(EXP, TYPESET);
+	EXP := RESOLVE_EXP(EXP, GET_THE_TYPE(TYPESET));
+	CHECK_NO_OUT_READ(EXP);
+    end RESOLVE_BOOL_CONDITION;
 
     ------------------------------------------------------------------------
     --		Declare_Label_Block_Loop_Ids				  --
@@ -479,6 +490,7 @@ package body STMWALK is
 		    REQUIRE_TASK_TYPE(NAME, TYPESET);
 		    REQUIRE_UNIQUE_TYPE(NAME, TYPESET);
 		    NAME := RESOLVE_EXP(NAME, TYPESET);
+		    CHECK_NO_OUT_READ(NAME);
 
 		    -- add to new name list
 		    NEW_NAME_LIST := APPEND(NEW_NAME_LIST, NAME);
@@ -510,29 +522,31 @@ package body STMWALK is
 			-- resolve the expression
 			EVAL_EXP_TYPES(EXP, TYPESET);
 			REQUIRE_TYPE(H.RETURN_TYPE, EXP, TYPESET);
-			if EXP /= CONST_VOID and then KIND(EXP) = DN_AGGREGATE
-			and then not IS_EMPTY(TYPESET)
-			and then H.REGION_DEF /= CONST_VOID
-			and then D(XD_SOURCE_NAME, H.REGION_DEF) /= CONST_VOID
-			and then D(SM_SPEC, D(XD_SOURCE_NAME, H.REGION_DEF)) /= CONST_VOID
-			and then KIND(D(SM_SPEC, D(XD_SOURCE_NAME, H.REGION_DEF))) = DN_FUNCTION_SPEC then
-			    declare
-				RET_M: constant TREE := D(AS_NAME, D(SM_SPEC, D(XD_SOURCE_NAME, H.REGION_DEF)));
-				RET_S: TREE := CONST_VOID;
-			    begin
-				if RET_M /= CONST_VOID and then GET_NAME_DEFN(RET_M) /= CONST_VOID
-				and then KIND(GET_NAME_DEFN(RET_M)) in CLASS_TYPE_NAME then
-				    RET_S := D(SM_TYPE_SPEC, GET_NAME_DEFN(RET_M));
+			declare
+			    RET_S: TREE := CONST_VOID;
+			    RDEF: TREE := H.REGION_DEF;
+			    SN: TREE;
+			begin
+			    while RDEF /= CONST_VOID loop
+				SN := D(XD_SOURCE_NAME, RDEF);
+				if SN /= CONST_VOID and then KIND(SN) in CLASS_SUBPROG_NAME then
+				    if D(SM_SPEC, SN) /= CONST_VOID
+				    and then KIND(D(SM_SPEC, SN)) = DN_FUNCTION_SPEC then
+					declare
+					    RET_M: constant TREE := D(AS_NAME, D(SM_SPEC, SN));
+					begin
+					    if RET_M /= CONST_VOID and then GET_NAME_DEFN(RET_M) /= CONST_VOID
+					    and then KIND(GET_NAME_DEFN(RET_M)) in CLASS_TYPE_NAME then
+						RET_S := D(SM_TYPE_SPEC, GET_NAME_DEFN(RET_M));
+					    end if;
+					end;
+				    end if;
+				    exit;
 				end if;
-				if RET_S /= CONST_VOID and then KIND(RET_S) = DN_CONSTRAINED_ARRAY then
-				    EXP := RESOLVE_EXP(EXP, RET_S);
-				else
-				    EXP := RESOLVE_EXP(EXP, TYPESET);
-				end if;
-			    end;
-			else
-			    EXP := RESOLVE_EXP(EXP, TYPESET);
-			end if;
+				RDEF := D(XD_REGION_DEF, RDEF);
+			    end loop;
+			    EXP := AGGRESO.RESOLVE_TARGET_EXP(EXP, RET_S, TYPESET);
+			end;
 			D(AS_EXP, STM, EXP);
 			CHECK_NO_OUT_READ(EXP);
 		    end if;
@@ -587,16 +601,19 @@ package body STMWALK is
 		NAME := RESOLVE_EXP(NAME, TYPESET);
 		D(AS_NAME, STM, NAME);
 
-		-- resolve exp
-		if EXP /= CONST_VOID and then KIND(EXP) = DN_AGGREGATE
-		and then not IS_EMPTY(TYPESET)
-		and then NAME /= CONST_VOID
-		and then D(SM_EXP_TYPE, NAME) /= CONST_VOID
-		and then KIND(D(SM_EXP_TYPE, NAME)) = DN_CONSTRAINED_ARRAY then
-		    EXP := RESOLVE_EXP(EXP, D(SM_EXP_TYPE, NAME));
-		else
-		    EXP := RESOLVE_EXP(EXP, TYPESET);
-		end if;
+		-- resolve exp (LRM 4.3.2(6): OTHERS is allowed on assignment to unconstrained array/slice object)
+		declare
+		    TGT_SUB: TREE := CONST_VOID;
+		    U_TGT: TREE := CONST_VOID;
+		begin
+		    if NAME /= CONST_VOID then
+			TGT_SUB := D(SM_EXP_TYPE, NAME);
+			U_TGT := UNWRAP_FULL_TYPE_SPEC(TGT_SUB);
+		    end if;
+		    EXP := AGGRESO.RESOLVE_TARGET_EXP
+			( EXP, TGT_SUB, TYPESET
+			, CHECK_OTHERS => (U_TGT /= CONST_VOID and then KIND(U_TGT) = DN_CONSTRAINED_ARRAY) );
+		end;
 		D(AS_EXP, STM, EXP);
 
 		-- LRM 6.2(5): RHS of assignment cannot read an OUT parameter (b62006b/e, b85007b, b95074a)
@@ -616,19 +633,12 @@ package body STMWALK is
 	    declare
 		EXP: TREE := D(AS_EXP, STM);
 		NAME: TREE := D(AS_NAME, STM);
-
-		TYPESET: TYPESET_TYPE;
 		LOOP_ID: TREE;
 	    begin
 		-- if an expression is given
 		if EXP /= CONST_VOID then
-
-		    -- require some boolean type
-		    EVAL_EXP_TYPES(EXP, TYPESET);
-		    REQUIRE_BOOLEAN_TYPE(EXP, TYPESET);
-		    EXP := RESOLVE_EXP(EXP, TYPESET);
+		    RESOLVE_BOOL_CONDITION(EXP);
 		    D(AS_EXP, STM, EXP);
-		    CHECK_NO_OUT_READ(EXP);
 		end if;
 
 		-- if a loop name is given
@@ -957,6 +967,7 @@ package body STMWALK is
 			INDEX  := RESOLVE_EXP
 				    ( INDEX
 				    , GET_BASE_TYPE(DISCRETE_RANGE) );
+			CHECK_NO_OUT_READ(INDEX);
 		    end if;
 		end if;
 
@@ -992,6 +1003,7 @@ package body STMWALK is
 			end loop;
 			REQUIRE_UNIQUE_TYPE(PREFIX, NEW_TYPESET);
 			PREFIX :=  RESOLVE_EXP (PREFIX, NEW_TYPESET);
+			CHECK_NO_OUT_READ(PREFIX);
 			D(AS_NAME, NAME, PREFIX);
 			DESIGNATOR := RESOLVE_NAME(DESIGNATOR, NAME_ID);
 			D(AS_DESIGNATOR, NAME, DESIGNATOR);
@@ -1116,6 +1128,7 @@ package body STMWALK is
 				REQUIRE_TYPE(GET_BASE_TYPE(DISCRETE_RANGE)
 					, INDEX, INDEX_TYPESET );
 				INDEX := RESOLVE_EXP(INDEX, INDEX_TYPESET);
+				CHECK_NO_OUT_READ(INDEX);
 			    else
 				ERROR(D(LX_SRCPOS,INDEX),
                                         "Entry must be an entry family");
@@ -1234,14 +1247,9 @@ package body STMWALK is
 		elsif KIND(ITERATION) = DN_WHILE then
 		    declare
 			EXP: TREE := D(AS_EXP, ITERATION);
-			EXP_TYPESET: TYPESET_TYPE;
 		    begin
-			EVAL_EXP_TYPES(EXP, EXP_TYPESET);
-			REQUIRE_BOOLEAN_TYPE(EXP, EXP_TYPESET);
-			REQUIRE_UNIQUE_TYPE(EXP, EXP_TYPESET);
-			EXP := RESOLVE_EXP(EXP, GET_THE_TYPE(EXP_TYPESET));
+			RESOLVE_BOOL_CONDITION(EXP);
 			D(AS_EXP, ITERATION, EXP);
-			CHECK_NO_OUT_READ(EXP);
 		    end;
 		end if;
 
@@ -1261,7 +1269,7 @@ package body STMWALK is
 			    SL := LIST(S_NODE);
 			    while not IS_EMPTY(SL) loop
 				POP(SL, ST);
-				if KIND(ST) = DN_LABELED then
+				while ST /= CONST_VOID and then KIND(ST) = DN_LABELED loop
 				    L_L := LIST(D(AS_SOURCE_NAME_S, ST));
 				    while not IS_EMPTY(L_L) loop
 					POP(L_L, L_ID);
@@ -1270,49 +1278,56 @@ package body STMWALK is
 					end if;
 				    end loop;
 				    ST := D(AS_STM, ST);
-				end if;
-				case KIND(ST) is
-				when DN_LOOP =>
-				    if D(AS_SOURCE_NAME, ST) /= CONST_VOID
-				    and then D(LX_SYMREP, D(AS_SOURCE_NAME, ST)) = IT_SYM then
-					ERROR(D(LX_SRCPOS, D(AS_SOURCE_NAME, ST)), "Loop name clashes with enclosing loop parameter");
-				    end if;
-				    CHECK_LBL_CLASH(D(AS_STM_S, ST));
-				when DN_BLOCK =>
-				    if D(AS_SOURCE_NAME, ST) /= CONST_VOID
-				    and then D(LX_SYMREP, D(AS_SOURCE_NAME, ST)) = IT_SYM then
-					ERROR(D(LX_SRCPOS, D(AS_SOURCE_NAME, ST)), "Block name clashes with enclosing loop parameter");
-				    end if;
-				when DN_ACCEPT =>
-				    CHECK_LBL_CLASH(D(AS_STM_S, ST));
-				when DN_IF | DN_SELECTIVE_WAIT =>
-				    declare
-					TL: SEQ_TYPE := LIST(D(AS_TEST_CLAUSE_ELEM_S, ST));
-					TC: TREE;
-				    begin
-					while not IS_EMPTY(TL) loop
-					    POP(TL, TC);
-					    if KIND(TC) in CLASS_TEST_CLAUSE then
-						CHECK_LBL_CLASH(D(AS_STM_S, TC));
-					    end if;
-					end loop;
-				    end;
-				    CHECK_LBL_CLASH(D(AS_STM_S, ST));
-				when DN_CASE =>
-				    declare
-					AL: SEQ_TYPE := LIST(D(AS_ALTERNATIVE_S, ST));
-					A_IT: TREE;
-				    begin
-					while not IS_EMPTY(AL) loop
-					    POP(AL, A_IT);
-					    if KIND(A_IT) = DN_ALTERNATIVE then
-						CHECK_LBL_CLASH(D(AS_STM_S, A_IT));
-					    end if;
-					end loop;
-				    end;
-				when others =>
+				end loop;
+				if ST = CONST_VOID then
 				    null;
-				end case;
+				else
+				    case KIND(ST) is
+				    when DN_LOOP =>
+					if D(AS_SOURCE_NAME, ST) /= CONST_VOID
+					and then D(LX_SYMREP, D(AS_SOURCE_NAME, ST)) = IT_SYM then
+					    ERROR(D(LX_SRCPOS, D(AS_SOURCE_NAME, ST)), "Loop name clashes with enclosing loop parameter");
+					end if;
+					CHECK_LBL_CLASH(D(AS_STM_S, ST));
+				    when DN_BLOCK =>
+					if D(AS_SOURCE_NAME, ST) /= CONST_VOID
+					and then D(LX_SYMREP, D(AS_SOURCE_NAME, ST)) = IT_SYM then
+					    ERROR(D(LX_SRCPOS, D(AS_SOURCE_NAME, ST)), "Block name clashes with enclosing loop parameter");
+					end if;
+				    when DN_ACCEPT =>
+					CHECK_LBL_CLASH(D(AS_STM_S, ST));
+				    when DN_COND_ENTRY | DN_TIMED_ENTRY =>
+					CHECK_LBL_CLASH(D(AS_STM_S1, ST));
+					CHECK_LBL_CLASH(D(AS_STM_S2, ST));
+				    when DN_IF | DN_SELECTIVE_WAIT =>
+					declare
+					    TL: SEQ_TYPE := LIST(D(AS_TEST_CLAUSE_ELEM_S, ST));
+					    TC: TREE;
+					begin
+					    while not IS_EMPTY(TL) loop
+						POP(TL, TC);
+						if KIND(TC) in CLASS_TEST_CLAUSE then
+						    CHECK_LBL_CLASH(D(AS_STM_S, TC));
+						end if;
+					    end loop;
+					end;
+					CHECK_LBL_CLASH(D(AS_STM_S, ST));
+				    when DN_CASE =>
+					declare
+					    AL: SEQ_TYPE := LIST(D(AS_ALTERNATIVE_S, ST));
+					    A_IT: TREE;
+					begin
+					    while not IS_EMPTY(AL) loop
+						POP(AL, A_IT);
+						if KIND(A_IT) = DN_ALTERNATIVE then
+						    CHECK_LBL_CLASH(D(AS_STM_S, A_IT));
+						end if;
+					    end loop;
+					end;
+				    when others =>
+					null;
+				    end case;
+				end if;
 			    end loop;
 			end CHECK_LBL_CLASH;
 		    begin
@@ -1402,7 +1417,6 @@ package body STMWALK is
 		COND_CLAUSE_LIST: SEQ_TYPE := LIST(TEST_CLAUSE_ELEM_S);
 		COND_CLAUSE: TREE;
 		EXP: TREE;
-		TYPESET: TYPESET_TYPE;
 	    begin
 		-- for each cond_clause
 		while not IS_EMPTY(COND_CLAUSE_LIST) loop
@@ -1410,12 +1424,8 @@ package body STMWALK is
 
 		    -- resolve the conditional expression
 		    EXP := D(AS_EXP, COND_CLAUSE);
-		    EVAL_EXP_TYPES(EXP, TYPESET);
-		    REQUIRE_BOOLEAN_TYPE(EXP, TYPESET);
-		    REQUIRE_UNIQUE_TYPE(EXP, TYPESET);
-		    EXP := RESOLVE_EXP(EXP, GET_THE_TYPE(TYPESET));
+		    RESOLVE_BOOL_CONDITION(EXP);
 		    D(AS_EXP, COND_CLAUSE, EXP);
-		    CHECK_NO_OUT_READ(EXP);
 
 		    -- walk the sequence of statements
 		    WALK_STM_S(D(AS_STM_S,COND_CLAUSE), H);
@@ -1437,7 +1447,6 @@ package body STMWALK is
 		TEST_CLAUSE: TREE;
 		NEW_TEST_CLAUSE_LIST: SEQ_TYPE := MAKE;
 		EXP: TREE;
-		TYPESET: TYPESET_TYPE;
 		SELECT_ALT_PRAGMA : TREE;
 	    begin
 		-- for each test_clause
@@ -1450,12 +1459,7 @@ package body STMWALK is
 			-- if there is a when clause
 			EXP := D(AS_EXP, TEST_CLAUSE);
 			if EXP /= CONST_VOID then
-
-			    -- resolve the conditional expression
-			    EVAL_EXP_TYPES(EXP, TYPESET);
-			    REQUIRE_BOOLEAN_TYPE(EXP, TYPESET);
-			    REQUIRE_UNIQUE_TYPE(EXP, TYPESET);
-			    EXP := RESOLVE_EXP(EXP, GET_THE_TYPE(TYPESET));
+			    RESOLVE_BOOL_CONDITION(EXP);
 			    D(AS_EXP, TEST_CLAUSE, EXP);
 			end if;
 

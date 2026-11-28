@@ -491,6 +491,7 @@ run_case "29_p5_stm"  "$TDIR/29_p5_stmt_task_rt.ada"
 run_case "30_p6_sc"   "$TDIR/30_p6_scalar_call_rtl.ada"
 run_case "31_p6_cmp"  "$TDIR/31_p6_comp_stmt_gen.ada"
 run_case "32_p6_rt"   "$TDIR/32_p6_task_io_rt.ada"
+run_case "33_p2_ref"  "$TDIR/33_refactor_pass2_regressions.ada"
 run_multi_sep_case
 run_c_iface_case
 run_p4_driver_case

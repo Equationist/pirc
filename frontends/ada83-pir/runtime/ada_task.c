@@ -325,6 +325,21 @@ static void terminate_unactivated_task_locked(AdaMaster *m, AdaTask *t) {
     if (m && m->active_count > 0) m->active_count--;
 }
 
+static void *ptr_buf_grow(void *buf, void *stack_buf, int count, size_t elem_sz, int *cap_io) {
+    if (count < *cap_io) return buf;
+    if (*cap_io > INT_MAX / 2) return NULL;
+    int ncap = *cap_io * 2;
+    void *nb = (buf == stack_buf)
+        ? malloc((size_t)ncap * elem_sz)
+        : realloc(buf, (size_t)ncap * elem_sz);
+    if (!nb) return NULL;
+    if (buf == stack_buf) {
+        memcpy(nb, stack_buf, (size_t)count * elem_sz);
+    }
+    *cap_io = ncap;
+    return nb;
+}
+
 /* Snapshot & retain all tasks in cm (other than exclude) into *deps_io. Caller must NOT hold cm->mtx. */
 static void snapshot_master_tasks(AdaMaster *cm, AdaTask *exclude,
                                   AdaTask ***deps_io, int *n_io, int *cap_io,
@@ -335,20 +350,9 @@ static void snapshot_master_tasks(AdaMaster *cm, AdaTask *exclude,
     pthread_mutex_lock(&cm->mtx);
     for (AdaTask *dt = cm->tasks; dt != NULL; dt = dt->next_in_master) {
         if (dt != exclude) {
-            if (n_deps >= cap_deps) {
-                int ncap = cap_deps * 2;
-                AdaTask **nd = (deps == stack_buf)
-                    ? (AdaTask **)malloc((size_t)ncap * sizeof(AdaTask *))
-                    : (AdaTask **)realloc(deps, (size_t)ncap * sizeof(AdaTask *));
-                if (nd) {
-                    if (deps == stack_buf) {
-                        memcpy(nd, stack_buf, (size_t)n_deps * sizeof(AdaTask *));
-                    }
-                    deps = nd;
-                    cap_deps = ncap;
-                }
-            }
-            if (n_deps < cap_deps) {
+            AdaTask **nd = (AdaTask **)ptr_buf_grow(deps, stack_buf, n_deps, sizeof(AdaTask *), &cap_deps);
+            if (nd) {
+                deps = nd;
                 task_retain(dt);
                 deps[n_deps++] = dt;
             }
@@ -556,18 +560,9 @@ static void check_quiescence_tree_under_qmtx(AdaMaster *start) {
     int cap = 64;
     AdaMaster *cur = start;
     while (cur) {
-        if (depth >= cap) {
-            int ncap = cap * 2;
-            AdaMaster **nc = (chain == chain_stack)
-                ? (AdaMaster **)malloc((size_t)ncap * sizeof(AdaMaster *))
-                : (AdaMaster **)realloc(chain, (size_t)ncap * sizeof(AdaMaster *));
-            if (!nc) break;
-            if (chain == chain_stack) {
-                memcpy(nc, chain_stack, (size_t)depth * sizeof(AdaMaster *));
-            }
-            chain = nc;
-            cap = ncap;
-        }
+        AdaMaster **nc = (AdaMaster **)ptr_buf_grow(chain, chain_stack, depth, sizeof(AdaMaster *), &cap);
+        if (!nc) break;
+        chain = nc;
         chain[depth++] = cur;
         AdaTask *own = cur->owner_task;
         cur = (own != NULL) ? own->master : NULL;
@@ -828,6 +823,10 @@ static void wait_activation_group_and_finish(AdaMaster *m, AdaActGroup *grp, int
     }
 }
 
+static int task_matches_group(const AdaTask *t, int match_gid, int64_t gid) {
+    return match_gid ? (t->group_id == gid) : (!t->is_alloc_task);
+}
+
 static void master_activate_impl(AdaMaster *m, int match_gid, int64_t gid) {
     __ada_check_abort();
     if (!m) return;
@@ -838,8 +837,8 @@ static void master_activate_impl(AdaMaster *m, int match_gid, int64_t gid) {
     int unelab = 0;
     for (AdaTask *t = m->tasks; t != NULL; t = t->next_in_master) {
         pthread_mutex_lock(&t->mtx);
-        int matches = match_gid ? (t->group_id == gid) : (!t->is_alloc_task);
-        if (matches && t->state == TS_CREATED && t->body_elab_flag != NULL && *(t->body_elab_flag) == 0) {
+        if (task_matches_group(t, match_gid, gid) && t->state == TS_CREATED
+            && t->body_elab_flag != NULL && *(t->body_elab_flag) == 0) {
             unelab = 1;
         }
         pthread_mutex_unlock(&t->mtx);
@@ -848,8 +847,7 @@ static void master_activate_impl(AdaMaster *m, int match_gid, int64_t gid) {
         int terminated_any = 0;
         for (AdaTask *t = m->tasks; t != NULL; t = t->next_in_master) {
             pthread_mutex_lock(&t->mtx);
-            int matches = match_gid ? (t->group_id == gid) : (!t->is_alloc_task);
-            if (matches && t->state == TS_CREATED) {
+            if (task_matches_group(t, match_gid, gid) && t->state == TS_CREATED) {
                 terminate_unactivated_task_locked(m, t);
                 terminated_any = 1;
             }
@@ -872,8 +870,8 @@ static void master_activate_impl(AdaMaster *m, int match_gid, int64_t gid) {
                          && __atomic_load_n(&m->owner_task->aborted, __ATOMIC_ACQUIRE));
     for (AdaTask *t = m->tasks; t != NULL; t = t->next_in_master) {
         pthread_mutex_lock(&t->mtx);
-        int matches = match_gid ? (t->group_id == gid) : (!t->is_alloc_task);
-        if (matches && start_task_activation_locked(m, t, &grp, owner_aborted)) {
+        if (task_matches_group(t, match_gid, gid)
+            && start_task_activation_locked(m, t, &grp, owner_aborted)) {
             terminated_any = 1;
         }
         pthread_mutex_unlock(&t->mtx);
@@ -1014,10 +1012,11 @@ void __ada_master_abort_since(void *master_ptr, void *mark) {
  * Task Creation, Activation, Completion, Abort, Attributes
  * ========================================================================= */
 
-void *__ada_task_create(void *master_ptr,
-                        void (*body_fn)(void *, void *),
-                        void *env,
-                        int32_t num_entries) {
+static AdaTask *task_create_impl(void *master_ptr,
+                                 void (*body_fn)(void *, void *),
+                                 void *env,
+                                 int32_t num_entries,
+                                 int force_alloc_task) {
     AdaMaster *m = (AdaMaster *)master_ptr;
     if (!m) m = (AdaMaster *)__ada_global_master();
 
@@ -1044,7 +1043,10 @@ void *__ada_task_create(void *master_ptr,
     t->entries = entries;
     t->open_accept = open_accept;
     t->master = m;
-    if (g_alloc_sp > 0 && g_alloc_stack[g_alloc_sp - 1].master == m) {
+    /* Set is_alloc_task BEFORE linking into m->tasks so a concurrent master_activate cannot steal t. */
+    if (force_alloc_task) {
+        t->is_alloc_task = 1;
+    } else if (g_alloc_sp > 0 && g_alloc_stack[g_alloc_sp - 1].master == m) {
         t->group_id = g_alloc_stack[g_alloc_sp - 1].gid;
         t->is_alloc_task = 1;
     }
@@ -1058,18 +1060,24 @@ void *__ada_task_create(void *master_ptr,
     return t;
 }
 
+void *__ada_task_create(void *master_ptr,
+                        void (*body_fn)(void *, void *),
+                        void *env,
+                        int32_t num_entries) {
+    return task_create_impl(master_ptr, body_fn, env, num_entries, 0);
+}
+
 /* Create and immediately activate a single task (used for `new Task_Type` allocators, LRM 9.3(4)) */
 void *__ada_task_create_and_activate(void *master_ptr,
                                      void (*body_fn)(void *, void *),
                                      void *env,
                                      int32_t num_entries) {
     __ada_check_abort();
-    AdaTask *t = (AdaTask *)__ada_task_create(master_ptr, body_fn, env, num_entries);
+    AdaTask *t = task_create_impl(master_ptr, body_fn, env, num_entries, 1);
     AdaMaster *m = t->master;
     AdaActGroup grp = { 0, 0 };
     pthread_mutex_lock(&m->mtx);
     pthread_mutex_lock(&t->mtx);
-    t->is_alloc_task = 1;
     int owner_aborted = (m->owner_task != NULL
                          && __atomic_load_n(&m->owner_task->aborted, __ATOMIC_ACQUIRE));
     int terminated_any = start_task_activation_locked(m, t, &grp, owner_aborted);
@@ -1163,6 +1171,30 @@ static void unlink_waiting_callee_call(AdaTask *callee, int32_t c_entry, AdaEntr
     pthread_mutex_unlock(&g_quiesce_mtx);
 }
 
+static void unlink_and_release_waiting_callee(AdaTask *self, AdaTask **callee_io,
+                                              int32_t c_entry, AdaEntryCall **c_call_io) {
+    AdaTask *callee = *callee_io;
+    AdaEntryCall *c_call = *c_call_io;
+    if (callee && callee != self && c_call) {
+        unlink_waiting_callee_call(callee, c_entry, c_call);
+    }
+    if (callee) {
+        task_release(callee);
+        *callee_io = NULL;
+    }
+    if (c_call) {
+        entry_call_release(c_call);
+        *c_call_io = NULL;
+    }
+}
+
+static void abort_exit_if_self_aborted(int self_aborted) {
+    if ((self_aborted || (g_current_task && __atomic_load_n(&g_current_task->aborted, __ATOMIC_ACQUIRE)))
+        && g_current_task) {
+        abort_exit_self(g_current_task);
+    }
+}
+
 static void ada_task_abort_impl(AdaTask *t, int *self_aborted) {
     if (!t) return;
     AdaTask *callee = NULL;
@@ -1187,17 +1219,7 @@ static void ada_task_abort_impl(AdaTask *t, int *self_aborted) {
 
     /* Unlink t from any entry queue BEFORE marking is_callable=0 so observers
        seeing T'CALLABLE=FALSE or TASKING_ERROR already see E'COUNT decremented (c9a007a)! */
-    if (callee && callee != t && c_call) {
-        unlink_waiting_callee_call(callee, c_entry, c_call);
-    }
-    if (callee) {
-        task_release(callee);
-        callee = NULL;
-    }
-    if (c_call) {
-        entry_call_release(c_call);
-        c_call = NULL;
-    }
+    unlink_and_release_waiting_callee(t, &callee, c_entry, &c_call);
 
     pthread_mutex_lock(&t->mtx);
     if (!t->is_terminated) {
@@ -1227,11 +1249,7 @@ static void ada_task_abort_impl(AdaTask *t, int *self_aborted) {
     pthread_mutex_unlock(&t->mtx);
 
     /* Unlink t from any entry queue BEFORE aborting dependents (a dependent may be g_current_task: c9a007a) */
-    if (callee && callee != t && c_call) {
-        unlink_waiting_callee_call(callee, c_entry, c_call);
-    }
-    if (callee) task_release(callee);
-    if (c_call) entry_call_release(c_call);
+    unlink_and_release_waiting_callee(t, &callee, c_entry, &c_call);
 
     if (was_created && t->master) {
         /* P3-4.5: Hold g_quiesce_mtx across active_count decrement & quiescence check to prevent UAF! */
@@ -1259,10 +1277,7 @@ void __ada_task_abort(void *task_ptr) {
     int self_aborted = 0;
     ada_task_abort_impl(t, &self_aborted);
     /* If the calling task aborted itself (directly or via an enclosing master), terminate now (LRM 9.10(6)) */
-    if ((self_aborted || (g_current_task && __atomic_load_n(&g_current_task->aborted, __ATOMIC_ACQUIRE)))
-        && g_current_task) {
-        abort_exit_self(g_current_task);
-    }
+    abort_exit_if_self_aborted(self_aborted);
 }
 
 void __ada_task_abort_list(void **tasks, int32_t count) {
@@ -1274,10 +1289,7 @@ void __ada_task_abort_list(void **tasks, int32_t count) {
             ada_task_abort_impl((AdaTask *)tasks[i], &self_aborted);
         }
     }
-    if ((self_aborted || (g_current_task && __atomic_load_n(&g_current_task->aborted, __ATOMIC_ACQUIRE)))
-        && g_current_task) {
-        abort_exit_self(g_current_task);
-    }
+    abort_exit_if_self_aborted(self_aborted);
 }
 
 int8_t __ada_task_callable(void *task_ptr) {
@@ -1311,13 +1323,20 @@ int32_t __ada_entry_count(void *task_ptr, int32_t entry_idx) {
  * Delay Statement (LRM 9.6)
  * ========================================================================= */
 
+/* Guard against both early nanosleep/cond_timedwait wakeups and small
+ * CLOCK_REALTIME vs CLOCK_MONOTONIC NTP slew (LRM 9.6(4), c95013a):
+ * ensure both monotonic elapsed >= duration_ns and (when wall clock has
+ * not jumped backwards by > 250ms) realtime elapsed >= duration_ns. */
+static int64_t delay_remaining_ns(int64_t end_mono, int64_t start_real, int64_t duration_ns) {
+    const int64_t MAX_REALTIME_SLEW_NS = 250000000LL;
+    int64_t rem_ns = end_mono - get_monotonic_ns();
+    if (rem_ns > 0) return rem_ns;
+    int64_t rem_real = duration_ns - (get_realtime_ns() - start_real);
+    return (rem_real > 0 && rem_real <= MAX_REALTIME_SLEW_NS) ? rem_real : 0;
+}
+
 void __ada_delay(int64_t duration_ns) {
     duration_ns = clamp_delay_ns(duration_ns);
-    /* Guard against both early nanosleep/cond_timedwait wakeups and small
-     * CLOCK_REALTIME vs CLOCK_MONOTONIC NTP slew (LRM 9.6(4), c95013a):
-     * ensure both monotonic elapsed >= duration_ns and (when wall clock has
-     * not jumped backwards by > 250ms) realtime elapsed >= duration_ns. */
-    const int64_t MAX_REALTIME_SLEW_NS = 250000000LL;
     AdaTask *self = g_current_task;
     if (self) {
         pthread_mutex_lock(&self->mtx);
@@ -1329,15 +1348,8 @@ void __ada_delay(int64_t duration_ns) {
             int64_t end_mono = get_monotonic_ns() + duration_ns;
             int64_t start_real = get_realtime_ns();
             while (!__atomic_load_n(&self->aborted, __ATOMIC_ACQUIRE)) {
-                int64_t rem_ns = end_mono - get_monotonic_ns();
-                if (rem_ns <= 0) {
-                    int64_t rem_real = duration_ns - (get_realtime_ns() - start_real);
-                    if (rem_real > 0 && rem_real <= MAX_REALTIME_SLEW_NS) {
-                        rem_ns = rem_real;
-                    } else {
-                        break;
-                    }
-                }
+                int64_t rem_ns = delay_remaining_ns(end_mono, start_real, duration_ns);
+                if (rem_ns <= 0) break;
                 struct timespec deadline;
                 get_realtime_deadline(&deadline, rem_ns);
                 int rc = pthread_cond_timedwait(&self->cv, &self->mtx, &deadline);
@@ -1355,15 +1367,8 @@ void __ada_delay(int64_t duration_ns) {
     int64_t end_mono = get_monotonic_ns() + duration_ns;
     int64_t start_real = get_realtime_ns();
     for (;;) {
-        int64_t rem_ns = end_mono - get_monotonic_ns();
-        if (rem_ns <= 0) {
-            int64_t rem_real = duration_ns - (get_realtime_ns() - start_real);
-            if (rem_real > 0 && rem_real <= MAX_REALTIME_SLEW_NS) {
-                rem_ns = rem_real;
-            } else {
-                break;
-            }
-        }
+        int64_t rem_ns = delay_remaining_ns(end_mono, start_real, duration_ns);
+        if (rem_ns <= 0) break;
         struct timespec req;
         req.tv_sec = (time_t)(rem_ns / 1000000000LL);
         req.tv_nsec = (long)(rem_ns % 1000000000LL);
@@ -1523,17 +1528,14 @@ static int8_t entry_call_common(void *target_ptr, int32_t entry_idx,
     if (mode == EC_MODE_TIMED) {
         while (call->state == EC_WAITING) {
             int64_t rem_ns = end_mono - get_monotonic_ns();
-            if (rem_ns <= 0) {
-                if (cancel_timed_call_locked(t, entry_idx, call)) {
-                    entry_call_finish_waiter(self, call, 1);
-                    return 0;
-                }
-                break;
+            int cancel_now = (rem_ns <= 0);
+            if (!cancel_now) {
+                struct timespec deadline;
+                get_realtime_deadline(&deadline, rem_ns);
+                int rc = pthread_cond_timedwait(&t->cv, &t->mtx, &deadline);
+                cancel_now = (rc != 0 && rc != ETIMEDOUT && rc != EINTR);
             }
-            struct timespec deadline;
-            get_realtime_deadline(&deadline, rem_ns);
-            int rc = pthread_cond_timedwait(&t->cv, &t->mtx, &deadline);
-            if (rc != 0 && rc != ETIMEDOUT && rc != EINTR) {
+            if (cancel_now) {
                 if (cancel_timed_call_locked(t, entry_idx, call)) {
                     entry_call_finish_waiter(self, call, 1);
                     return 0;

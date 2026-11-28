@@ -57,6 +57,66 @@ package body INSTANT is
     procedure FIX_DECLS_AND_SUBSTITUTE
                 (DECL_S: TREE; NODE_HASH: in out NODE_HASH_TYPE; H: H_TYPE);
 
+    function TS_USES_FORMAL(TS, FORMAL_ID: TREE) return BOOLEAN;
+    function EXP_USES_UNCON_FORMAL(E, FORMAL_ID: TREE; DEPTH: NATURAL := 0) return BOOLEAN;
+    function COMP_LIST_USES_UNCON_FORMAL(CL, FORMAL_ID: TREE) return BOOLEAN;
+    function DECL_S_USES_UNCON_FORMAL(DS, FORMAL_ID: TREE; DEPTH: NATURAL := 0) return BOOLEAN;
+    function STM_S_USES_UNCON_FORMAL(SS, FORMAL_ID: TREE; DEPTH: NATURAL := 0) return BOOLEAN;
+
+    procedure VALIDATE_ACTUAL_TYPE_MARK
+		( ACTUAL_EXP:	in out TREE
+		; ACT_ID:	out TREE
+		; SRC_POS:	out TREE )
+    is
+	DES: TREE;
+	AID: TREE := CONST_VOID;
+	POS: TREE := CONST_VOID;
+    begin
+	ACTUAL_EXP := WALK_TYPE_MARK(ACTUAL_EXP);
+	if ACTUAL_EXP /= CONST_VOID then
+	    POS := D(LX_SRCPOS, ACTUAL_EXP);
+	end if;
+	DES := ACTUAL_EXP;
+	if DES /= CONST_VOID and then KIND(DES) = DN_SELECTED then
+	    DES := D(AS_DESIGNATOR, DES);
+	end if;
+	if DES /= CONST_VOID and then KIND(DES) = DN_USED_NAME_ID then
+	    AID := D(SM_DEFN, DES);
+	    if AID /= CONST_VOID and then KIND(AID) in CLASS_TYPE_NAME then
+		if CONTAINS_UNCOMPLETED_PRIVATE(D(SM_TYPE_SPEC, AID)) then
+		    ERROR(POS, "Premature use of uncompleted private type as generic actual");
+		elsif D(SM_TYPE_SPEC, AID) /= CONST_VOID
+		and then KIND(GET_BASE_STRUCT(D(SM_TYPE_SPEC, AID))) = DN_INCOMPLETE
+		and then D(XD_FULL_TYPE_SPEC, GET_BASE_STRUCT(D(SM_TYPE_SPEC, AID))) = CONST_VOID then
+		    ERROR(POS, "Premature use of incomplete type as generic actual");
+		end if;
+		FREEZE_TYPE(D(SM_TYPE_SPEC, AID));
+	    end if;
+	end if;
+	ACT_ID := AID;
+	SRC_POS := POS;
+    end VALIDATE_ACTUAL_TYPE_MARK;
+
+    procedure NEXT_DSCRMT_ID
+		( DL: in out SEQ_TYPE
+		; NL: in out SEQ_TYPE
+		; ID: out TREE )
+    is
+	DD: TREE;
+    begin
+	while IS_EMPTY(NL) and then not IS_EMPTY(DL) loop
+	    POP(DL, DD);
+	    if KIND(DD) = DN_DSCRMT_DECL then
+		NL := LIST(D(AS_SOURCE_NAME_S, DD));
+	    end if;
+	end loop;
+	if IS_EMPTY(NL) then
+	    ID := CONST_VOID;
+	else
+	    POP(NL, ID);
+	end if;
+    end NEXT_DSCRMT_ID;
+
     -- $$$$ shouldn't be here
     function LENGTH(L: SEQ_TYPE) return NATURAL is
 	TEMP: SEQ_TYPE := L;
@@ -565,126 +625,20 @@ package body INSTANT is
 	    ACTUAL_EXP := RESOLVE_EXP(ACTUAL_EXP, TYPESET);
 	    if ACTUAL_EXP /= CONST_VOID then
 		FREEZE_TYPE(EXPR_TYPE_OR_VOID(ACTUAL_EXP));
-	    end if;
-	    if KIND(FORMAL_ID) = DN_IN_OUT_ID and then ACTUAL_EXP /= CONST_VOID then
-		-- LRM 12.3.1(2): generic formal IN OUT actual must be a variable, not parenthesized,
-		-- not an OUT parameter, and not a discriminant-dependent subcomponent of an unconstrained record
-		declare
-		    CUR: TREE := ACTUAL_EXP;
-		    BAD_IO: BOOLEAN := FALSE;
-		    HAS_SUBCOMP: BOOLEAN := FALSE;
-		    SUBCOMP_DEPENDS_DISCR: BOOLEAN := FALSE;
-		    UNCON_DEP: BOOLEAN := FALSE;
-		begin
-		    while CUR /= CONST_VOID loop
-			case KIND(CUR) is
-			when DN_PARENTHESIZED | DN_FUNCTION_CALL | DN_NULLARY_CALL | DN_CONVERSION
-			   | DN_QUALIFIED | DN_ATTRIBUTE | DN_AGGREGATE | DN_NUMERIC_LITERAL
-			   | DN_STRING_LITERAL | DN_NULL_ACCESS | DN_USED_CHAR
-			   | DN_SHORT_CIRCUIT | DN_RANGE_MEMBERSHIP | DN_TYPE_MEMBERSHIP
-			   | DN_QUALIFIED_ALLOCATOR | DN_SUBTYPE_ALLOCATOR =>
-			    BAD_IO := TRUE;
-			    exit;
-			when DN_INDEXED | DN_SLICE =>
-			    declare
-				PFX: constant TREE := D(AS_NAME, CUR);
-				PT: constant TREE := EXPR_TYPE_OR_VOID(PFX);
-			    begin
-				if PT /= CONST_VOID and then KIND(GET_BASE_STRUCT(PT)) = DN_ACCESS then
-				    exit; -- designated object is always constrained
-				end if;
-				HAS_SUBCOMP := TRUE;
-				CUR := PFX;
-			    end;
-			when DN_SELECTED =>
-			    declare
-				PFX: constant TREE := D(AS_NAME, CUR);
-				DES: constant TREE := D(AS_DESIGNATOR, CUR);
-				DF: TREE := CONST_VOID;
-			    begin
-				if DES /= CONST_VOID and then (KIND(DES) in CLASS_USED_NAME or else KIND(DES) in CLASS_USED_OBJECT) then
-				    DF := D(SM_DEFN, DES);
-				end if;
-				if DF /= CONST_VOID and then KIND(DF) = DN_DISCRIMINANT_ID then
-				    BAD_IO := TRUE;
-				    exit;
-				elsif DF /= CONST_VOID and then KIND(DF) = DN_COMPONENT_ID then
-				    declare
-					PT: constant TREE := EXPR_TYPE_OR_VOID(PFX);
-				    begin
-					if PT /= CONST_VOID then
-					    declare
-						PB: constant TREE := GET_BASE_STRUCT(PT);
-					    begin
-						if KIND(PB) = DN_ACCESS then
-						    exit; -- designated object is always constrained
-						end if;
-						if COMP_IS_VARIANT_OR_DISCR_DEP(PT, DF) then
-						    SUBCOMP_DEPENDS_DISCR := TRUE;
-						    if KIND(PT) /= DN_CONSTRAINED_RECORD
-						    and then PB /= CONST_VOID and then KIND(PB) = DN_RECORD
-						    and then D(SM_DISCRIMINANT_S, PB) /= CONST_VOID
-						    and then not IS_EMPTY(LIST(D(SM_DISCRIMINANT_S, PB)))
-						    and then D(AS_EXP, HEAD(LIST(D(SM_DISCRIMINANT_S, PB)))) /= CONST_VOID then
-							UNCON_DEP := TRUE;
-						    end if;
-						end if;
-					    end;
-					end if;
-				    end;
-				    HAS_SUBCOMP := TRUE;
-				    CUR := PFX;
-				else
-				    CUR := DES;
-				end if;
-			    end;
-			when DN_ALL =>
-			    exit;
-			when DN_USED_OBJECT_ID =>
-			    declare
-				DF: constant TREE := D(SM_DEFN, CUR);
-			    begin
-				if DF /= CONST_VOID then
-				    if KIND(DF) = DN_CONSTANT_ID
-				    or else KIND(DF) = DN_IN_ID
-				    or else KIND(DF) = DN_OUT_ID
-				    or else KIND(DF) = DN_ITERATION_ID
-				    or else KIND(DF) = DN_NUMBER_ID
-				    or else KIND(DF) = DN_ENUMERATION_ID
-				    or else KIND(DF) = DN_CHARACTER_ID then
-					BAD_IO := TRUE;
-				    elsif KIND(DF) = DN_VARIABLE_ID
-				    and then DB(SM_RENAMES_OBJ, DF)
-				    and then D(SM_INIT_EXP, DF) /= CONST_VOID then
-					CUR := D(SM_INIT_EXP, DF);
-				    elsif SUBCOMP_DEPENDS_DISCR then
-					if UNCON_DEP
-					or else (KIND(DF) = DN_IN_OUT_ID
-						 and then D(XD_REGION, DF) /= CONST_VOID
-						 and then KIND(D(XD_REGION, DF)) = DN_GENERIC_ID) then
-					    BAD_IO := TRUE;
-					end if;
-					exit;
-				    else
-					exit;
-				    end if;
-				else
-				    exit;
-				end if;
-				if BAD_IO then exit; end if;
-			    end;
-			when others =>
-			    exit;
-			end case;
-		    end loop;
-		    if BAD_IO then
-			ERROR(D(LX_SRCPOS, ACTUAL_EXP), "Illegal actual for generic formal IN OUT object");
-		    end if;
-		end;
+		if KIND(FORMAL_ID) = DN_IN_ID then
+		    CHECK_NO_OUT_READ(ACTUAL_EXP);
+		else
+		    CHECK_OUT_TARGET_SUBEXPRS(ACTUAL_EXP);
+		    -- LRM 12.3.1(2): generic formal IN OUT actual must be a variable, not parenthesized,
+		    -- not an OUT parameter, and not a discriminant-dependent subcomponent of an unconstrained record
+		    CHECK_DISCR_DEP_OBJECT_NAME
+			( NAME => ACTUAL_EXP
+			, FOR_GENERIC_IN_OUT => TRUE
+			, ERR_POS => D(LX_SRCPOS, ACTUAL_EXP) );
+		end if;
 	    end if;
 
 	when DN_TYPE_ID =>
-	    ACTUAL_EXP := WALK_TYPE_MARK(ACTUAL_EXP);
 	    declare
 		ACT_ID: TREE := CONST_VOID;
 		ACT_SUB: TREE := CONST_VOID;
@@ -692,27 +646,8 @@ package body INSTANT is
 		FRM_TS: constant TREE := D(SM_TYPE_SPEC, FORMAL_ID);
 		FRM_BASE: TREE := CONST_VOID;
 		SRC_POS: TREE := CONST_VOID;
-		DES: TREE := ACTUAL_EXP;
 	    begin
-		if ACTUAL_EXP /= CONST_VOID then
-		    SRC_POS := D(LX_SRCPOS, ACTUAL_EXP);
-		end if;
-		if DES /= CONST_VOID and then KIND(DES) = DN_SELECTED then
-		    DES := D(AS_DESIGNATOR, DES);
-		end if;
-		if DES /= CONST_VOID and then KIND(DES) = DN_USED_NAME_ID then
-		    ACT_ID := D(SM_DEFN, DES);
-		    if ACT_ID /= CONST_VOID and then KIND(ACT_ID) in CLASS_TYPE_NAME then
-			if CONTAINS_UNCOMPLETED_PRIVATE(D(SM_TYPE_SPEC, ACT_ID)) then
-			    ERROR(SRC_POS, "Premature use of uncompleted private type as generic actual");
-			elsif D(SM_TYPE_SPEC, ACT_ID) /= CONST_VOID
-			and then KIND(GET_BASE_STRUCT(D(SM_TYPE_SPEC, ACT_ID))) = DN_INCOMPLETE
-			and then D(XD_FULL_TYPE_SPEC, GET_BASE_STRUCT(D(SM_TYPE_SPEC, ACT_ID))) = CONST_VOID then
-			    ERROR(SRC_POS, "Premature use of incomplete type as generic actual");
-			end if;
-			FREEZE_TYPE(D(SM_TYPE_SPEC, ACT_ID));
-		    end if;
-		end if;
+		VALIDATE_ACTUAL_TYPE_MARK(ACTUAL_EXP, ACT_ID, SRC_POS);
 		if ACT_ID /= CONST_VOID and then KIND(ACT_ID) in CLASS_TYPE_NAME
 		and then FRM_TS /= CONST_VOID then
 		    ACT_SUB  := GET_VISIBLE_SUBSTRUCT(D(SM_TYPE_SPEC, ACT_ID));
@@ -826,32 +761,12 @@ package body INSTANT is
 	    end;
 
 	when DN_PRIVATE_TYPE_ID | DN_L_PRIVATE_TYPE_ID =>
-	    ACTUAL_EXP := WALK_TYPE_MARK(ACTUAL_EXP);
 	    declare
 		ACT_ID: TREE := CONST_VOID;
 		ACT_SUB: TREE := CONST_VOID;
 		SRC_POS: TREE := CONST_VOID;
-		DES: TREE := ACTUAL_EXP;
 	    begin
-		if ACTUAL_EXP /= CONST_VOID then
-		    SRC_POS := D(LX_SRCPOS, ACTUAL_EXP);
-		end if;
-		if DES /= CONST_VOID and then KIND(DES) = DN_SELECTED then
-		    DES := D(AS_DESIGNATOR, DES);
-		end if;
-		if DES /= CONST_VOID and then KIND(DES) = DN_USED_NAME_ID then
-		    ACT_ID := D(SM_DEFN, DES);
-		    if ACT_ID /= CONST_VOID and then KIND(ACT_ID) in CLASS_TYPE_NAME then
-			if CONTAINS_UNCOMPLETED_PRIVATE(D(SM_TYPE_SPEC, ACT_ID)) then
-			    ERROR(SRC_POS, "Premature use of uncompleted private type as generic actual");
-			elsif D(SM_TYPE_SPEC, ACT_ID) /= CONST_VOID
-			and then KIND(GET_BASE_STRUCT(D(SM_TYPE_SPEC, ACT_ID))) = DN_INCOMPLETE
-			and then D(XD_FULL_TYPE_SPEC, GET_BASE_STRUCT(D(SM_TYPE_SPEC, ACT_ID))) = CONST_VOID then
-			    ERROR(SRC_POS, "Premature use of incomplete type as generic actual");
-			end if;
-			FREEZE_TYPE(D(SM_TYPE_SPEC, ACT_ID));
-		    end if;
-		end if;
+		VALIDATE_ACTUAL_TYPE_MARK(ACTUAL_EXP, ACT_ID, SRC_POS);
 		if ACT_ID /= CONST_VOID and then KIND(ACT_ID) in CLASS_TYPE_NAME then
 		    ACT_SUB := D(SM_TYPE_SPEC, ACT_ID);
 		    if KIND(FORMAL_ID) = DN_PRIVATE_TYPE_ID
@@ -883,33 +798,20 @@ package body INSTANT is
 				    declare
 					FL: SEQ_TYPE := LIST(FRM_DS);
 					AL: SEQ_TYPE := LIST(ACT_DS);
-					FD, AD: TREE;
 					FNS, ANS: SEQ_TYPE := MAKE;
 					FID, AID: TREE;
 					FT, ATY: TREE;
 					MISMATCH: BOOLEAN := FALSE;
 				    begin
 					loop
-					    if IS_EMPTY(FNS) then
-						if IS_EMPTY(FL) then
-						    if not IS_EMPTY(ANS) or else not IS_EMPTY(AL) then
-							MISMATCH := TRUE;
-						    end if;
-						    exit;
-						end if;
-						POP(FL, FD);
-						FNS := LIST(D(AS_SOURCE_NAME_S, FD));
+					    NEXT_DSCRMT_ID(FL, FNS, FID);
+					    NEXT_DSCRMT_ID(AL, ANS, AID);
+					    if FID = CONST_VOID and then AID = CONST_VOID then
+						exit;
+					    elsif FID = CONST_VOID or else AID = CONST_VOID then
+						MISMATCH := TRUE;
+						exit;
 					    end if;
-					    if IS_EMPTY(ANS) then
-						if IS_EMPTY(AL) then
-						    MISMATCH := TRUE;
-						    exit;
-						end if;
-						POP(AL, AD);
-						ANS := LIST(D(AS_SOURCE_NAME_S, AD));
-					    end if;
-					    POP(FNS, FID);
-					    POP(ANS, AID);
 					    FT := GET_BASE_TYPE(D(SM_OBJ_TYPE, FID));
 					    SUBSTITUTE(FT, NODE_HASH, H);
 					    ATY := GET_BASE_TYPE(D(SM_OBJ_TYPE, AID));
@@ -927,193 +829,17 @@ package body INSTANT is
 			else
 			    -- Formal private type has NO discriminants (LRM 12.3.2(4), bc3204a..e, bc3205a..e):
 			    -- If actual is unconstrained array or unconstrained discriminated record/private without defaults,
-			    -- reject if the generic unit spec uses FORMAL_ID in a context requiring a constrained subtype!
+			    -- reject if the generic unit spec or body uses FORMAL_ID in a context requiring a constrained subtype!
 			    declare
-				IS_UNCON_NO_DEF: BOOLEAN := FALSE;
+				IS_UNCON_NO_DEF: constant BOOLEAN := IS_UNCONSTRAINED_WITHOUT_DEFAULTS(ACT_SUB);
 				GEN_ID: constant TREE := D(XD_REGION, FORMAL_ID);
 				G_SPEC: TREE := CONST_VOID;
-
-				function TS_USES_FORMAL(TS: TREE) return BOOLEAN is
-				    CUR: TREE := TS;
-				begin
-				    for STEP in 1 .. 16 loop
-					exit when CUR = CONST_VOID;
-					CUR := GET_BASE_STRUCT(CUR);
-					exit when CUR = CONST_VOID;
-					if KIND(CUR) in CLASS_PRIVATE_SPEC and then D(XD_SOURCE_NAME, CUR) = FORMAL_ID then
-					    return TRUE;
-					end if;
-					if KIND(CUR) in CLASS_DERIVABLE_SPEC and then D(SM_DERIVED, CUR) /= CONST_VOID then
-					    CUR := D(SM_DERIVED, CUR);
-					else
-					    exit;
-					end if;
-				    end loop;
-				    return FALSE;
-				end TS_USES_FORMAL;
-
-				function EXP_HAS_BAD_ALLOC(E: TREE) return BOOLEAN is
-				begin
-				    if E = CONST_VOID then return FALSE; end if;
-				    case KIND(E) is
-				    when DN_SUBTYPE_ALLOCATOR =>
-					declare
-					    DT: constant TREE := D(SM_DESIG_TYPE, E);
-					begin
-					    if TS_USES_FORMAL(DT) then
-						return TRUE;
-					    end if;
-					end;
-				    when DN_PARENTHESIZED =>
-					return EXP_HAS_BAD_ALLOC(D(AS_EXP, E));
-				    when others =>
-					null;
-				    end case;
-				    return FALSE;
-				end EXP_HAS_BAD_ALLOC;
-
-				function COMP_LIST_USES_BAD(CL: TREE) return BOOLEAN is
-				    DL: SEQ_TYPE;
-				    IT: TREE;
-				    VP: TREE;
-				    VL: SEQ_TYPE;
-				    V: TREE;
-				begin
-				    if CL = CONST_VOID or else KIND(CL) /= DN_COMP_LIST then return FALSE; end if;
-				    if D(AS_DECL_S, CL) /= CONST_VOID then
-					DL := LIST(D(AS_DECL_S, CL));
-					while not IS_EMPTY(DL) loop
-					    POP(DL, IT);
-					    if KIND(IT) = DN_VARIABLE_DECL then
-						declare
-						    NS: constant SEQ_TYPE := LIST(D(AS_SOURCE_NAME_S, IT));
-						begin
-						    if not IS_EMPTY(NS) and then TS_USES_FORMAL(D(SM_OBJ_TYPE, HEAD(NS))) then
-							return TRUE;
-						    end if;
-						end;
-						if EXP_HAS_BAD_ALLOC(D(AS_EXP, IT)) then
-						    return TRUE;
-						end if;
-					    end if;
-					end loop;
-				    end if;
-				    VP := D(AS_VARIANT_PART, CL);
-				    if VP /= CONST_VOID and then KIND(VP) = DN_VARIANT_PART then
-					VL := LIST(D(AS_VARIANT_S, VP));
-					while not IS_EMPTY(VL) loop
-					    POP(VL, V);
-					    if KIND(V) = DN_VARIANT and then COMP_LIST_USES_BAD(D(AS_COMP_LIST, V)) then
-						return TRUE;
-					    end if;
-					end loop;
-				    end if;
-				    return FALSE;
-				end COMP_LIST_USES_BAD;
-
-				function DECL_S_USES_BAD(DS: TREE) return BOOLEAN is
-				    DL: SEQ_TYPE;
-				    IT: TREE;
-				begin
-				    if DS = CONST_VOID then return FALSE; end if;
-				    DL := LIST(DS);
-				    while not IS_EMPTY(DL) loop
-					POP(DL, IT);
-					case KIND(IT) is
-					when DN_VARIABLE_DECL =>
-					    declare
-						NS: constant SEQ_TYPE := LIST(D(AS_SOURCE_NAME_S, IT));
-					    begin
-						if not IS_EMPTY(NS) and then TS_USES_FORMAL(D(SM_OBJ_TYPE, HEAD(NS))) then
-						    return TRUE;
-						end if;
-					    end;
-					    if EXP_HAS_BAD_ALLOC(D(AS_EXP, IT)) then
-						return TRUE;
-					    end if;
-					when DN_CONSTANT_DECL =>
-					    if EXP_HAS_BAD_ALLOC(D(AS_EXP, IT)) then
-						return TRUE;
-					    end if;
-					when DN_TYPE_DECL =>
-					    declare
-						SN: constant TREE := D(AS_SOURCE_NAME, IT);
-						TS: TREE := CONST_VOID;
-						TD: constant TREE := D(AS_TYPE_DEF, IT);
-					    begin
-						if SN /= CONST_VOID and then KIND(SN) in CLASS_TYPE_NAME then
-						    TS := D(SM_TYPE_SPEC, SN);
-						end if;
-						if TS /= CONST_VOID then
-						    if KIND(TS) = DN_ARRAY or else KIND(TS) = DN_CONSTRAINED_ARRAY then
-							if TS_USES_FORMAL(D(SM_COMP_TYPE, GET_BASE_TYPE(TS))) then
-							    return TRUE;
-							end if;
-						    elsif KIND(TS) = DN_RECORD then
-							if COMP_LIST_USES_BAD(D(SM_COMP_LIST, TS)) then
-							    return TRUE;
-							end if;
-						    elsif KIND(TD) = DN_DERIVED_DEF
-						    and then KIND(SN) = DN_TYPE_ID
-						    and then D(SM_FIRST, SN) /= CONST_VOID
-						    and then KIND(D(SM_FIRST, SN)) in DN_PRIVATE_TYPE_ID .. DN_L_PRIVATE_TYPE_ID then
-							-- Full decl of a private type without discriminants derived from FORMAL_ID
-							declare
-							    PS: constant TREE := D(SM_TYPE_SPEC, D(SM_FIRST, SN));
-							begin
-							    if PS /= CONST_VOID
-							    and then (D(SM_DISCRIMINANT_S, PS) = CONST_VOID
-								      or else IS_EMPTY(LIST(D(SM_DISCRIMINANT_S, PS))))
-							    and then TS_USES_FORMAL(D(SM_DERIVED, GET_BASE_TYPE(TS))) then
-								return TRUE;
-							    end if;
-							end;
-						    end if;
-						end if;
-					    end;
-					when DN_PACKAGE_DECL =>
-					    declare
-						HDR: constant TREE := D(AS_HEADER, IT);
-					    begin
-						if HDR /= CONST_VOID and then KIND(HDR) = DN_PACKAGE_SPEC then
-						    if DECL_S_USES_BAD(D(AS_DECL_S1, HDR))
-						    or else DECL_S_USES_BAD(D(AS_DECL_S2, HDR)) then
-							return TRUE;
-						    end if;
-						end if;
-					    end;
-					when DN_SUBPROG_ENTRY_DECL =>
-					    declare
-						HDR: constant TREE := D(AS_HEADER, IT);
-					    begin
-						if HDR /= CONST_VOID and then KIND(HDR) in CLASS_SUBP_ENTRY_HEADER
-						and then D(AS_PARAM_S, HDR) /= CONST_VOID then
-						    declare
-							PL: SEQ_TYPE := LIST(D(AS_PARAM_S, HDR));
-							P: TREE;
-						    begin
-							while not IS_EMPTY(PL) loop
-							    POP(PL, P);
-							    if EXP_HAS_BAD_ALLOC(D(AS_EXP, P)) then
-								return TRUE;
-							    end if;
-							end loop;
-						    end;
-						end if;
-					    end;
-					when others =>
-					    null;
-					end case;
-				    end loop;
-				    return FALSE;
-				end DECL_S_USES_BAD;
 			    begin
-				IS_UNCON_NO_DEF := IS_UNCONSTRAINED_WITHOUT_DEFAULTS(ACT_SUB);
 				if IS_UNCON_NO_DEF and then GEN_ID /= CONST_VOID and then KIND(GEN_ID) = DN_GENERIC_ID then
 				    G_SPEC := D(SM_SPEC, GEN_ID);
 				    if G_SPEC /= CONST_VOID and then KIND(G_SPEC) = DN_PACKAGE_SPEC then
-					if DECL_S_USES_BAD(D(AS_DECL_S1, G_SPEC))
-					or else DECL_S_USES_BAD(D(AS_DECL_S2, G_SPEC)) then
+					if DECL_S_USES_UNCON_FORMAL(D(AS_DECL_S1, G_SPEC), FORMAL_ID)
+					or else DECL_S_USES_UNCON_FORMAL(D(AS_DECL_S2, G_SPEC), FORMAL_ID) then
 					    ERROR(SRC_POS, "Unconstrained actual without defaults not allowed for generic formal");
 					end if;
 				    elsif G_SPEC /= CONST_VOID and then KIND(G_SPEC) in CLASS_SUBP_ENTRY_HEADER
@@ -1124,7 +850,7 @@ package body INSTANT is
 					begin
 					    while not IS_EMPTY(PL) loop
 						POP(PL, P);
-						if EXP_HAS_BAD_ALLOC(D(AS_EXP, P)) then
+						if EXP_USES_UNCON_FORMAL(D(AS_EXP, P), FORMAL_ID) then
 						    ERROR(SRC_POS, "Unconstrained actual without defaults not allowed for generic formal");
 						    exit;
 						end if;
@@ -1291,7 +1017,7 @@ package body INSTANT is
 			F_DS: TREE := CONST_VOID;
 			A_DS: TREE := CONST_VOID;
 			FL, AL, FNL, ANL: SEQ_TYPE;
-			FD, AD, FID, AID: TREE;
+			FID, AID: TREE;
 		    begin
 			if KIND(F_BS) = DN_PRIVATE or else KIND(F_BS) = DN_L_PRIVATE or else KIND(F_BS) = DN_RECORD then
 			    F_DS := D(SM_DISCRIMINANT_S, F_BS);
@@ -1305,21 +1031,9 @@ package body INSTANT is
 			    FNL := MAKE;
 			    ANL := MAKE;
 			    loop
-				while IS_EMPTY(FNL) and then not IS_EMPTY(FL) loop
-				    POP(FL, FD);
-				    if KIND(FD) = DN_DSCRMT_DECL then
-					FNL := LIST(D(AS_SOURCE_NAME_S, FD));
-				    end if;
-				end loop;
-				while IS_EMPTY(ANL) and then not IS_EMPTY(AL) loop
-				    POP(AL, AD);
-				    if KIND(AD) = DN_DSCRMT_DECL then
-					ANL := LIST(D(AS_SOURCE_NAME_S, AD));
-				    end if;
-				end loop;
-				exit when IS_EMPTY(FNL) or else IS_EMPTY(ANL);
-				POP(FNL, FID);
-				POP(ANL, AID);
+				NEXT_DSCRMT_ID(FL, FNL, FID);
+				NEXT_DSCRMT_ID(AL, ANL, AID);
+				exit when FID = CONST_VOID or else AID = CONST_VOID;
 				INSERT_NODE_HASH(NODE_HASH, AID, FID);
 			    end loop;
 			end if;
@@ -1515,207 +1229,221 @@ package body INSTANT is
         end loop;
     end;
 
-    procedure CHECK_GEN_BODY_UNCON
-	    ( GEN_ID: TREE
-	    ; FORMAL_ID: TREE
-	    ; BODY_NODE: TREE
-	    ; SRC_POS: TREE )
-    is
-	BB: TREE := CONST_VOID;
-	function TS_USES_F(TS: TREE) return BOOLEAN is
-	    CUR: TREE := TS;
-	begin
-	    for STEP in 1 .. 16 loop
-		exit when CUR = CONST_VOID;
-		CUR := GET_BASE_STRUCT(CUR);
-		exit when CUR = CONST_VOID;
-		if KIND(CUR) in CLASS_PRIVATE_SPEC and then D(XD_SOURCE_NAME, CUR) = FORMAL_ID then
-		    return TRUE;
-		end if;
-		if KIND(CUR) in CLASS_DERIVABLE_SPEC and then D(SM_DERIVED, CUR) /= CONST_VOID then
-		    CUR := D(SM_DERIVED, CUR);
-		else
-		    exit;
-		end if;
-	    end loop;
-	    return FALSE;
-	end TS_USES_F;
-
-	function EXP_BAD(E: TREE; DEPTH: NATURAL := 0) return BOOLEAN is
-	begin
-	    if E = CONST_VOID or else DEPTH > 12 then return FALSE; end if;
-	    case KIND(E) is
-	    when DN_SUBTYPE_ALLOCATOR =>
-		return TS_USES_F(D(SM_DESIG_TYPE, E));
-	    when DN_PARENTHESIZED | DN_CONVERSION | DN_QUALIFIED =>
-		return EXP_BAD(D(AS_EXP, E), DEPTH + 1);
-	    when DN_QUALIFIED_ALLOCATOR =>
-		return EXP_BAD(D(AS_QUALIFIED, E), DEPTH + 1);
-	    when DN_FUNCTION_CALL =>
-		if D(SM_NORMALIZED_PARAM_S, E) /= CONST_VOID then
-		    declare
-			PL: SEQ_TYPE := LIST(D(SM_NORMALIZED_PARAM_S, E));
-			IT: TREE;
-		    begin
-			while not IS_EMPTY(PL) loop
-			    POP(PL, IT);
-			    if EXP_BAD(IT, DEPTH + 1) then return TRUE; end if;
-			end loop;
-		    end;
-		end if;
-		return FALSE;
-	    when DN_AGGREGATE =>
-		if D(AS_GENERAL_ASSOC_S, E) /= CONST_VOID then
-		    declare
-			AL: SEQ_TYPE := LIST(D(AS_GENERAL_ASSOC_S, E));
-			IT: TREE;
-		    begin
-			while not IS_EMPTY(AL) loop
-			    POP(AL, IT);
-			    if KIND(IT) = DN_ASSOC or else KIND(IT) = DN_NAMED then
-				if EXP_BAD(D(AS_EXP, IT), DEPTH + 1) then return TRUE; end if;
-			    elsif EXP_BAD(IT, DEPTH + 1) then
-				return TRUE;
-			    end if;
-			end loop;
-		    end;
-		end if;
-		return FALSE;
-	    when others =>
-		return FALSE;
-	    end case;
-	end EXP_BAD;
-
-	function CL_BAD(CL: TREE) return BOOLEAN is
-	    DL: SEQ_TYPE;
-	    IT: TREE;
-	    VP: TREE;
-	    VL: SEQ_TYPE;
-	    VN: TREE;
-	begin
-	    if CL = CONST_VOID or else KIND(CL) /= DN_COMP_LIST then return FALSE; end if;
-	    if D(AS_DECL_S, CL) /= CONST_VOID then
-		DL := LIST(D(AS_DECL_S, CL));
-		while not IS_EMPTY(DL) loop
-		    POP(DL, IT);
-		    if KIND(IT) = DN_VARIABLE_DECL then
-			declare
-			    NS: constant SEQ_TYPE := LIST(D(AS_SOURCE_NAME_S, IT));
-			begin
-			    if not IS_EMPTY(NS) and then TS_USES_F(D(SM_OBJ_TYPE, HEAD(NS))) then
-				return TRUE;
-			    end if;
-			end;
-			if EXP_BAD(D(AS_EXP, IT)) then return TRUE; end if;
-		    end if;
-		end loop;
+    function TS_USES_FORMAL(TS, FORMAL_ID: TREE) return BOOLEAN is
+	CUR: TREE := TS;
+    begin
+	for STEP in 1 .. 16 loop
+	    exit when CUR = CONST_VOID;
+	    CUR := GET_BASE_STRUCT(CUR);
+	    exit when CUR = CONST_VOID;
+	    if KIND(CUR) in CLASS_PRIVATE_SPEC and then D(XD_SOURCE_NAME, CUR) = FORMAL_ID then
+		return TRUE;
 	    end if;
-	    VP := D(AS_VARIANT_PART, CL);
-	    if VP /= CONST_VOID and then KIND(VP) = DN_VARIANT_PART and then D(AS_VARIANT_S, VP) /= CONST_VOID then
-		VL := LIST(D(AS_VARIANT_S, VP));
-		while not IS_EMPTY(VL) loop
-		    POP(VL, VN);
-		    if KIND(VN) = DN_VARIANT and then CL_BAD(D(AS_COMP_LIST, VN)) then return TRUE; end if;
-		end loop;
+	    if KIND(CUR) in CLASS_DERIVABLE_SPEC and then D(SM_DERIVED, CUR) /= CONST_VOID then
+		CUR := D(SM_DERIVED, CUR);
+	    else
+		exit;
+	    end if;
+	end loop;
+	return FALSE;
+    end TS_USES_FORMAL;
+
+    function EXP_USES_UNCON_FORMAL(E, FORMAL_ID: TREE; DEPTH: NATURAL := 0) return BOOLEAN is
+    begin
+	if E = CONST_VOID or else DEPTH > 12 then return FALSE; end if;
+	case KIND(E) is
+	when DN_SUBTYPE_ALLOCATOR =>
+	    return TS_USES_FORMAL(D(SM_DESIG_TYPE, E), FORMAL_ID);
+	when DN_PARENTHESIZED | DN_CONVERSION | DN_QUALIFIED =>
+	    return EXP_USES_UNCON_FORMAL(D(AS_EXP, E), FORMAL_ID, DEPTH + 1);
+	when DN_QUALIFIED_ALLOCATOR =>
+	    return EXP_USES_UNCON_FORMAL(D(AS_QUALIFIED, E), FORMAL_ID, DEPTH + 1);
+	when DN_FUNCTION_CALL =>
+	    if D(SM_NORMALIZED_PARAM_S, E) /= CONST_VOID then
+		declare
+		    PL: SEQ_TYPE := LIST(D(SM_NORMALIZED_PARAM_S, E));
+		    IT: TREE;
+		begin
+		    while not IS_EMPTY(PL) loop
+			POP(PL, IT);
+			if EXP_USES_UNCON_FORMAL(IT, FORMAL_ID, DEPTH + 1) then return TRUE; end if;
+		    end loop;
+		end;
 	    end if;
 	    return FALSE;
-	end CL_BAD;
+	when DN_AGGREGATE =>
+	    if D(AS_GENERAL_ASSOC_S, E) /= CONST_VOID then
+		declare
+		    AL: SEQ_TYPE := LIST(D(AS_GENERAL_ASSOC_S, E));
+		    IT: TREE;
+		begin
+		    while not IS_EMPTY(AL) loop
+			POP(AL, IT);
+			if KIND(IT) = DN_ASSOC or else KIND(IT) = DN_NAMED then
+			    if EXP_USES_UNCON_FORMAL(D(AS_EXP, IT), FORMAL_ID, DEPTH + 1) then return TRUE; end if;
+			elsif EXP_USES_UNCON_FORMAL(IT, FORMAL_ID, DEPTH + 1) then
+			    return TRUE;
+			end if;
+		    end loop;
+		end;
+	    end if;
+	    return FALSE;
+	when others =>
+	    return FALSE;
+	end case;
+    end EXP_USES_UNCON_FORMAL;
 
-	function STM_S_BAD(SS: TREE; DEPTH: NATURAL) return BOOLEAN;
-
-	function ITEM_S_BAD(IS_N: TREE; DEPTH: NATURAL) return BOOLEAN is
-	    DL: SEQ_TYPE;
-	    IT: TREE;
-	begin
-	    if IS_N = CONST_VOID or else DEPTH > 10 then return FALSE; end if;
-	    DL := LIST(IS_N);
+    function COMP_LIST_USES_UNCON_FORMAL(CL, FORMAL_ID: TREE) return BOOLEAN is
+	DL: SEQ_TYPE;
+	IT: TREE;
+	VP: TREE;
+	VL: SEQ_TYPE;
+	VN: TREE;
+    begin
+	if CL = CONST_VOID or else KIND(CL) /= DN_COMP_LIST then return FALSE; end if;
+	if D(AS_DECL_S, CL) /= CONST_VOID then
+	    DL := LIST(D(AS_DECL_S, CL));
 	    while not IS_EMPTY(DL) loop
 		POP(DL, IT);
-		case KIND(IT) is
-		when DN_VARIABLE_DECL =>
+		if KIND(IT) = DN_VARIABLE_DECL then
 		    declare
 			NS: constant SEQ_TYPE := LIST(D(AS_SOURCE_NAME_S, IT));
 		    begin
-			if not IS_EMPTY(NS) then
+			if not IS_EMPTY(NS) and then TS_USES_FORMAL(D(SM_OBJ_TYPE, HEAD(NS)), FORMAL_ID) then
+			    return TRUE;
+			end if;
+		    end;
+		    if EXP_USES_UNCON_FORMAL(D(AS_EXP, IT), FORMAL_ID) then return TRUE; end if;
+		end if;
+	    end loop;
+	end if;
+	VP := D(AS_VARIANT_PART, CL);
+	if VP /= CONST_VOID and then KIND(VP) = DN_VARIANT_PART and then D(AS_VARIANT_S, VP) /= CONST_VOID then
+	    VL := LIST(D(AS_VARIANT_S, VP));
+	    while not IS_EMPTY(VL) loop
+		POP(VL, VN);
+		if KIND(VN) = DN_VARIANT and then COMP_LIST_USES_UNCON_FORMAL(D(AS_COMP_LIST, VN), FORMAL_ID) then
+		    return TRUE;
+		end if;
+	    end loop;
+	end if;
+	return FALSE;
+    end COMP_LIST_USES_UNCON_FORMAL;
+
+    function DECL_S_USES_UNCON_FORMAL(DS, FORMAL_ID: TREE; DEPTH: NATURAL := 0) return BOOLEAN is
+	DL: SEQ_TYPE;
+	IT: TREE;
+    begin
+	if DS = CONST_VOID or else DEPTH > 10 then return FALSE; end if;
+	DL := LIST(DS);
+	while not IS_EMPTY(DL) loop
+	    POP(DL, IT);
+	    case KIND(IT) is
+	    when DN_VARIABLE_DECL =>
+		declare
+		    NS: constant SEQ_TYPE := LIST(D(AS_SOURCE_NAME_S, IT));
+		begin
+		    if not IS_EMPTY(NS) then
+			declare
+			    OT: constant TREE := D(SM_OBJ_TYPE, HEAD(NS));
+			begin
+			    if TS_USES_FORMAL(OT, FORMAL_ID) then
+				return TRUE;
+			    elsif OT /= CONST_VOID
+			    and then (KIND(OT) = DN_ARRAY or else KIND(OT) = DN_CONSTRAINED_ARRAY)
+			    and then TS_USES_FORMAL(D(SM_COMP_TYPE, GET_BASE_TYPE(OT)), FORMAL_ID) then
+				return TRUE;
+			    end if;
+			end;
+		    end if;
+		end;
+		if EXP_USES_UNCON_FORMAL(D(AS_EXP, IT), FORMAL_ID) then return TRUE; end if;
+	    when DN_CONSTANT_DECL =>
+		if EXP_USES_UNCON_FORMAL(D(AS_EXP, IT), FORMAL_ID) then return TRUE; end if;
+	    when DN_TYPE_DECL =>
+		declare
+		    SN: constant TREE := D(AS_SOURCE_NAME, IT);
+		    TD: constant TREE := D(AS_TYPE_DEF, IT);
+		    TS: TREE := CONST_VOID;
+		begin
+		    if SN /= CONST_VOID and then KIND(SN) in CLASS_TYPE_NAME then
+			TS := D(SM_TYPE_SPEC, SN);
+		    end if;
+		    if TS /= CONST_VOID then
+			if KIND(TS) = DN_ARRAY or else KIND(TS) = DN_CONSTRAINED_ARRAY then
+			    if TS_USES_FORMAL(D(SM_COMP_TYPE, GET_BASE_TYPE(TS)), FORMAL_ID) then return TRUE; end if;
+			elsif KIND(TS) = DN_RECORD then
+			    if COMP_LIST_USES_UNCON_FORMAL(D(SM_COMP_LIST, TS), FORMAL_ID) then return TRUE; end if;
+			elsif KIND(TD) = DN_DERIVED_DEF
+			and then KIND(SN) = DN_TYPE_ID
+			and then D(SM_FIRST, SN) /= CONST_VOID
+			and then KIND(D(SM_FIRST, SN)) in DN_PRIVATE_TYPE_ID .. DN_L_PRIVATE_TYPE_ID then
 			    declare
-				OT: constant TREE := D(SM_OBJ_TYPE, HEAD(NS));
+				PS: constant TREE := D(SM_TYPE_SPEC, D(SM_FIRST, SN));
 			    begin
-				if TS_USES_F(OT) then
-				    return TRUE;
-				elsif OT /= CONST_VOID
-				and then (KIND(OT) = DN_ARRAY or else KIND(OT) = DN_CONSTRAINED_ARRAY)
-				and then TS_USES_F(D(SM_COMP_TYPE, GET_BASE_TYPE(OT))) then
+				if PS /= CONST_VOID
+				and then (D(SM_DISCRIMINANT_S, PS) = CONST_VOID
+					  or else IS_EMPTY(LIST(D(SM_DISCRIMINANT_S, PS))))
+				and then TS_USES_FORMAL(D(SM_DERIVED, GET_BASE_TYPE(TS)), FORMAL_ID) then
 				    return TRUE;
 				end if;
 			    end;
 			end if;
-		    end;
-		    if EXP_BAD(D(AS_EXP, IT)) then return TRUE; end if;
-		when DN_CONSTANT_DECL =>
-		    if EXP_BAD(D(AS_EXP, IT)) then return TRUE; end if;
-		when DN_TYPE_DECL =>
-		    declare
-			SN: constant TREE := D(AS_SOURCE_NAME, IT);
-			TD: constant TREE := D(AS_TYPE_DEF, IT);
-			TS: TREE := CONST_VOID;
-		    begin
-			if SN /= CONST_VOID and then KIND(SN) in CLASS_TYPE_NAME then
-			    TS := D(SM_TYPE_SPEC, SN);
-			end if;
-			if TS /= CONST_VOID then
-			    if KIND(TS) = DN_ARRAY or else KIND(TS) = DN_CONSTRAINED_ARRAY then
-				if TS_USES_F(D(SM_COMP_TYPE, GET_BASE_TYPE(TS))) then return TRUE; end if;
-			    elsif KIND(TS) = DN_RECORD then
-				if CL_BAD(D(SM_COMP_LIST, TS)) then return TRUE; end if;
-			    elsif KIND(TD) = DN_DERIVED_DEF
-			    and then KIND(SN) = DN_TYPE_ID
-			    and then D(SM_FIRST, SN) /= CONST_VOID
-			    and then KIND(D(SM_FIRST, SN)) in DN_PRIVATE_TYPE_ID .. DN_L_PRIVATE_TYPE_ID then
-				declare
-				    PS: constant TREE := D(SM_TYPE_SPEC, D(SM_FIRST, SN));
-				begin
-				    if PS /= CONST_VOID
-				    and then (D(SM_DISCRIMINANT_S, PS) = CONST_VOID
-					      or else IS_EMPTY(LIST(D(SM_DISCRIMINANT_S, PS))))
-				    and then TS_USES_F(D(SM_DERIVED, GET_BASE_TYPE(TS))) then
-					return TRUE;
-				    end if;
-				end;
-			    end if;
-			end if;
-		    end;
-		when DN_PACKAGE_DECL =>
-		    if D(AS_HEADER, IT) /= CONST_VOID and then KIND(D(AS_HEADER, IT)) = DN_PACKAGE_SPEC then
-			if ITEM_S_BAD(D(AS_DECL_S1, D(AS_HEADER, IT)), DEPTH + 1)
-			or else ITEM_S_BAD(D(AS_DECL_S2, D(AS_HEADER, IT)), DEPTH + 1) then
-			    return TRUE;
-			end if;
 		    end if;
-		when DN_PACKAGE_BODY | DN_SUBPROGRAM_BODY | DN_TASK_BODY =>
-		    if D(AS_BODY, IT) /= CONST_VOID and then KIND(D(AS_BODY, IT)) = DN_BLOCK_BODY then
-			if ITEM_S_BAD(D(AS_ITEM_S, D(AS_BODY, IT)), DEPTH + 1)
-			or else STM_S_BAD(D(AS_STM_S, D(AS_BODY, IT)), DEPTH + 1) then
-			    return TRUE;
-			end if;
+		end;
+	    when DN_SUBPROG_ENTRY_DECL =>
+		declare
+		    HDR: constant TREE := D(AS_HEADER, IT);
+		begin
+		    if HDR /= CONST_VOID and then KIND(HDR) in CLASS_SUBP_ENTRY_HEADER
+		    and then D(AS_PARAM_S, HDR) /= CONST_VOID then
+			declare
+			    PL: SEQ_TYPE := LIST(D(AS_PARAM_S, HDR));
+			    P: TREE;
+			begin
+			    while not IS_EMPTY(PL) loop
+				POP(PL, P);
+				if EXP_USES_UNCON_FORMAL(D(AS_EXP, P), FORMAL_ID) then return TRUE; end if;
+			    end loop;
+			end;
 		    end if;
-		when others =>
-		    null;
-		end case;
-	    end loop;
-	    return FALSE;
-	end ITEM_S_BAD;
+		end;
+	    when DN_PACKAGE_DECL =>
+		if D(AS_HEADER, IT) /= CONST_VOID and then KIND(D(AS_HEADER, IT)) = DN_PACKAGE_SPEC then
+		    if DECL_S_USES_UNCON_FORMAL(D(AS_DECL_S1, D(AS_HEADER, IT)), FORMAL_ID, DEPTH + 1)
+		    or else DECL_S_USES_UNCON_FORMAL(D(AS_DECL_S2, D(AS_HEADER, IT)), FORMAL_ID, DEPTH + 1) then
+			return TRUE;
+		    end if;
+		end if;
+	    when DN_PACKAGE_BODY | DN_SUBPROGRAM_BODY | DN_TASK_BODY =>
+		if D(AS_BODY, IT) /= CONST_VOID and then KIND(D(AS_BODY, IT)) = DN_BLOCK_BODY then
+		    if DECL_S_USES_UNCON_FORMAL(D(AS_ITEM_S, D(AS_BODY, IT)), FORMAL_ID, DEPTH + 1)
+		    or else STM_S_USES_UNCON_FORMAL(D(AS_STM_S, D(AS_BODY, IT)), FORMAL_ID, DEPTH + 1) then
+			return TRUE;
+		    end if;
+		end if;
+	    when others =>
+		null;
+	    end case;
+	end loop;
+	return FALSE;
+    end DECL_S_USES_UNCON_FORMAL;
 
-	function STM_S_BAD(SS: TREE; DEPTH: NATURAL) return BOOLEAN is
-	    SL: SEQ_TYPE;
-	    S: TREE;
-	begin
-	    if SS = CONST_VOID or else DEPTH > 10 then return FALSE; end if;
-	    SL := LIST(SS);
-	    while not IS_EMPTY(SL) loop
-		POP(SL, S);
+    function STM_S_USES_UNCON_FORMAL(SS, FORMAL_ID: TREE; DEPTH: NATURAL := 0) return BOOLEAN is
+	SL: SEQ_TYPE;
+	S: TREE;
+    begin
+	if SS = CONST_VOID or else DEPTH > 10 then return FALSE; end if;
+	SL := LIST(SS);
+	while not IS_EMPTY(SL) loop
+	    POP(SL, S);
+	    while S /= CONST_VOID and then KIND(S) = DN_LABELED loop
+		S := D(AS_STM, S);
+	    end loop;
+	    if S /= CONST_VOID then
 		case KIND(S) is
-		when DN_ASSIGN =>
-		    if EXP_BAD(D(AS_EXP, S)) then return TRUE; end if;
+		when DN_ASSIGN | DN_RETURN =>
+		    if EXP_USES_UNCON_FORMAL(D(AS_EXP, S), FORMAL_ID) then return TRUE; end if;
 		when DN_PROCEDURE_CALL | DN_ENTRY_CALL =>
 		    if D(SM_NORMALIZED_PARAM_S, S) /= CONST_VOID then
 			declare
@@ -1724,26 +1452,43 @@ package body INSTANT is
 			begin
 			    while not IS_EMPTY(PL) loop
 				POP(PL, IT);
-				if EXP_BAD(IT) then return TRUE; end if;
+				if EXP_USES_UNCON_FORMAL(IT, FORMAL_ID) then return TRUE; end if;
 			    end loop;
 			end;
 		    end if;
-		when DN_RETURN =>
-		    if EXP_BAD(D(AS_EXP, S)) then return TRUE; end if;
 		when DN_BLOCK =>
 		    declare
 			BB_INNER: constant TREE := D(AS_BLOCK_BODY, S);
 		    begin
 			if BB_INNER /= CONST_VOID and then KIND(BB_INNER) = DN_BLOCK_BODY then
-			    if ITEM_S_BAD(D(AS_ITEM_S, BB_INNER), DEPTH + 1)
-			    or else STM_S_BAD(D(AS_STM_S, BB_INNER), DEPTH + 1) then
+			    if DECL_S_USES_UNCON_FORMAL(D(AS_ITEM_S, BB_INNER), FORMAL_ID, DEPTH + 1)
+			    or else STM_S_USES_UNCON_FORMAL(D(AS_STM_S, BB_INNER), FORMAL_ID, DEPTH + 1) then
 				return TRUE;
+			    end if;
+			    if D(AS_ALTERNATIVE_S, BB_INNER) /= CONST_VOID then
+				declare
+				    HL: SEQ_TYPE := LIST(D(AS_ALTERNATIVE_S, BB_INNER));
+				    H_IT: TREE;
+				begin
+				    while not IS_EMPTY(HL) loop
+					POP(HL, H_IT);
+					if KIND(H_IT) = DN_ALTERNATIVE
+					and then STM_S_USES_UNCON_FORMAL(D(AS_STM_S, H_IT), FORMAL_ID, DEPTH + 1) then
+					    return TRUE;
+					end if;
+				    end loop;
+				end;
 			    end if;
 			end if;
 		    end;
-		when DN_LOOP =>
-		    if STM_S_BAD(D(AS_STM_S, S), DEPTH + 1) then return TRUE; end if;
-		when DN_IF =>
+		when DN_LOOP | DN_ACCEPT =>
+		    if STM_S_USES_UNCON_FORMAL(D(AS_STM_S, S), FORMAL_ID, DEPTH + 1) then return TRUE; end if;
+		when DN_COND_ENTRY | DN_TIMED_ENTRY =>
+		    if STM_S_USES_UNCON_FORMAL(D(AS_STM_S1, S), FORMAL_ID, DEPTH + 1)
+		    or else STM_S_USES_UNCON_FORMAL(D(AS_STM_S2, S), FORMAL_ID, DEPTH + 1) then
+			return TRUE;
+		    end if;
+		when DN_IF | DN_SELECTIVE_WAIT =>
 		    if D(AS_TEST_CLAUSE_ELEM_S, S) /= CONST_VOID then
 			declare
 			    TL: SEQ_TYPE := LIST(D(AS_TEST_CLAUSE_ELEM_S, S));
@@ -1751,16 +1496,16 @@ package body INSTANT is
 			begin
 			    while not IS_EMPTY(TL) loop
 				POP(TL, TC);
-				if KIND(TC) = DN_COND_CLAUSE then
-				    if EXP_BAD(D(AS_EXP, TC))
-				    or else STM_S_BAD(D(AS_STM_S, TC), DEPTH + 1) then
+				if KIND(TC) in CLASS_TEST_CLAUSE then
+				    if EXP_USES_UNCON_FORMAL(D(AS_EXP, TC), FORMAL_ID)
+				    or else STM_S_USES_UNCON_FORMAL(D(AS_STM_S, TC), FORMAL_ID, DEPTH + 1) then
 					return TRUE;
 				    end if;
 				end if;
 			    end loop;
 			end;
 		    end if;
-		    if STM_S_BAD(D(AS_STM_S, S), DEPTH + 1) then return TRUE; end if;
+		    if STM_S_USES_UNCON_FORMAL(D(AS_STM_S, S), FORMAL_ID, DEPTH + 1) then return TRUE; end if;
 		when DN_CASE =>
 		    if D(AS_ALTERNATIVE_S, S) /= CONST_VOID then
 			declare
@@ -1770,55 +1515,89 @@ package body INSTANT is
 			    while not IS_EMPTY(AL) loop
 				POP(AL, A_IT);
 				if KIND(A_IT) = DN_ALTERNATIVE
-				and then STM_S_BAD(D(AS_STM_S, A_IT), DEPTH + 1) then
+				and then STM_S_USES_UNCON_FORMAL(D(AS_STM_S, A_IT), FORMAL_ID, DEPTH + 1) then
 				    return TRUE;
 				end if;
 			    end loop;
 			end;
 		    end if;
-		when DN_ACCEPT =>
-		    if STM_S_BAD(D(AS_STM_S, S), DEPTH + 1) then return TRUE; end if;
-		when DN_LABELED =>
-		    declare
-			INNER_S: constant TREE := D(AS_STM, S);
-		    begin
-			if INNER_S /= CONST_VOID then
-			    if KIND(INNER_S) = DN_BLOCK then
-				declare
-				    BB_L: constant TREE := D(AS_BLOCK_BODY, INNER_S);
-				begin
-				    if BB_L /= CONST_VOID and then KIND(BB_L) = DN_BLOCK_BODY
-				    and then (ITEM_S_BAD(D(AS_ITEM_S, BB_L), DEPTH + 1)
-					      or else STM_S_BAD(D(AS_STM_S, BB_L), DEPTH + 1)) then
-					return TRUE;
-				    end if;
-				end;
-			    elsif KIND(INNER_S) = DN_ASSIGN then
-				if EXP_BAD(D(AS_EXP, INNER_S)) then return TRUE; end if;
-			    elsif KIND(INNER_S) = DN_RETURN then
-				if EXP_BAD(D(AS_EXP, INNER_S)) then return TRUE; end if;
-			    elsif KIND(INNER_S) = DN_LOOP or else KIND(INNER_S) = DN_ACCEPT then
-				if STM_S_BAD(D(AS_STM_S, INNER_S), DEPTH + 1) then return TRUE; end if;
-			    end if;
-			end if;
-		    end;
 		when others =>
 		    null;
 		end case;
-	    end loop;
-	    return FALSE;
-	end STM_S_BAD;
+	    end if;
+	end loop;
+	return FALSE;
+    end STM_S_USES_UNCON_FORMAL;
 
+    procedure CHECK_GEN_BODY_UNCON
+	    ( GEN_ID: TREE
+	    ; FORMAL_ID: TREE
+	    ; BODY_NODE: TREE
+	    ; SRC_POS: TREE )
+    is
+	BB: TREE := CONST_VOID;
     begin
 	if GEN_ID = CONST_VOID or else FORMAL_ID = CONST_VOID or else BODY_NODE = CONST_VOID then
 	    return;
 	end if;
 	BB := D(AS_BODY, BODY_NODE);
 	if BB /= CONST_VOID and then KIND(BB) = DN_BLOCK_BODY then
-	    if ITEM_S_BAD(D(AS_ITEM_S, BB), 0) or else STM_S_BAD(D(AS_STM_S, BB), 0) then
+	    if DECL_S_USES_UNCON_FORMAL(D(AS_ITEM_S, BB), FORMAL_ID, 0)
+	    or else STM_S_USES_UNCON_FORMAL(D(AS_STM_S, BB), FORMAL_ID, 0) then
 		ERROR(SRC_POS, "Unconstrained actual without defaults not allowed for generic formal");
 	    end if;
 	end if;
     end CHECK_GEN_BODY_UNCON;
+
+    procedure REGISTER_AND_CHECK_GENERIC_BODY
+	    ( GEN_ID: TREE
+	    ; BODY_NODE: TREE )
+    is
+	F: TEXT_IO.FILE_TYPE;
+	BUF: STRING(1 .. 160);
+	BLEN: NATURAL;
+	GNAME: constant STRING := PRINTNAME(D(LX_SYMREP, GEN_ID));
+	GLEN: constant NATURAL := GNAME'LENGTH;
+	GPS: constant TREE := D(SM_GENERIC_PARAM_S, GEN_ID);
+	GPL: SEQ_TYPE;
+	GP: TREE;
+	FID: TREE;
+    begin
+	if GEN_BODY_CNT < 256 then
+	    GEN_BODY_CNT := GEN_BODY_CNT + 1;
+	    GEN_BODY_ID(GEN_BODY_CNT) := GEN_ID;
+	    GEN_BODY_NODE(GEN_BODY_CNT) := BODY_NODE;
+	end if;
+	for PI in 1 .. PEND_UNCON_CNT loop
+	    if PEND_UNCON_GEN(PI) = GEN_ID then
+		CHECK_GEN_BODY_UNCON(GEN_ID, PEND_UNCON_FRM(PI), BODY_NODE, PEND_UNCON_POS(PI));
+	    end if;
+	end loop;
+	-- Cross-unit pending unconstrained checks persisted by WALK_GENERIC_ACTUAL (bc3204c, bc3205d)
+	if GPS /= CONST_VOID then
+	    begin
+		TEXT_IO.OPEN(F, TEXT_IO.IN_FILE, "ADA__LIB/GEN_UNCON.TXT");
+		while not TEXT_IO.END_OF_FILE(F) loop
+		    TEXT_IO.GET_LINE(F, BUF, BLEN);
+		    if BLEN > GLEN + 1 and then BUF(1 .. GLEN) = GNAME and then BUF(GLEN + 1) = ' ' then
+			GPL := LIST(GPS);
+			while not IS_EMPTY(GPL) loop
+			    POP(GPL, GP);
+			    if KIND(GP) = DN_TYPE_DECL then
+				FID := D(AS_SOURCE_NAME, GP);
+				if FID /= CONST_VOID and then PRINTNAME(D(LX_SYMREP, FID)) = BUF(GLEN + 2 .. BLEN) then
+				    CHECK_GEN_BODY_UNCON(GEN_ID, FID, BODY_NODE, D(LX_SRCPOS, BODY_NODE));
+				end if;
+			    end if;
+			end loop;
+		    end if;
+		end loop;
+		TEXT_IO.CLOSE(F);
+	    exception
+		when others =>
+		    if TEXT_IO.IS_OPEN(F) then TEXT_IO.CLOSE(F); end if;
+	    end;
+	end if;
+    end REGISTER_AND_CHECK_GENERIC_BODY;
 
 end INSTANT;

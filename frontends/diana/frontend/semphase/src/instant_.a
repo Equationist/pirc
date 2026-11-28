@@ -13,4 +13,8 @@ package INSTANT is
 	    ; FORMAL_ID: TREE
 	    ; BODY_NODE: TREE
 	    ; SRC_POS: TREE );
+
+    procedure REGISTER_AND_CHECK_GENERIC_BODY
+	    ( GEN_ID: TREE
+	    ; BODY_NODE: TREE );
 end INSTANT;

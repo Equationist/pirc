@@ -886,4 +886,76 @@ package body DEFUTIL is
 	return FALSE;
     end CONTAINS_UNCOMPLETED_PRIVATE;
 
+    function COMPUTE_POWER2_SMALL(ACCURACY: TREE; BASE_SMALL: TREE := CONST_VOID) return TREE is
+	use UARITH;
+	P2_16: constant TREE := U_VAL(2**16);
+	P2_1:  constant TREE := U_VAL(2);
+	REAL_ONE: TREE;
+	RES: TREE;
+    begin
+	if ACCURACY = CONST_VOID or else KIND(ACCURACY) /= DN_REAL_VAL then
+	    return CONST_VOID;
+	end if;
+	if BASE_SMALL /= CONST_VOID and then KIND(BASE_SMALL) = DN_REAL_VAL
+	and then not (D(XD_NUMER, BASE_SMALL) <= U_VAL(0)) then
+	    RES := BASE_SMALL;
+	    if RES <= ACCURACY then
+		for STEP in 1 .. 64 loop
+		    exit when RES = CONST_VOID or else not (RES * P2_16 <= ACCURACY);
+		    RES := RES * P2_16;
+		end loop;
+		for STEP in 1 .. 20 loop
+		    exit when RES = CONST_VOID or else not (RES * P2_1 <= ACCURACY);
+		    RES := RES * P2_1;
+		end loop;
+	    end if;
+	    return RES;
+	end if;
+	REAL_ONE := MAKE(DN_REAL_VAL);
+	D(XD_NUMER, REAL_ONE, U_VAL(1));
+	D(XD_DENOM, REAL_ONE, U_VAL(1));
+	RES := REAL_ONE;
+	if ACCURACY >= REAL_ONE then
+	    for STEP in 1 .. 64 loop
+		exit when RES = CONST_VOID or else not (RES * P2_16 <= ACCURACY);
+		RES := RES * P2_16;
+	    end loop;
+	    for STEP in 1 .. 20 loop
+		exit when RES = CONST_VOID or else not (RES * P2_1 <= ACCURACY);
+		RES := RES * P2_1;
+	    end loop;
+	else
+	    for STEP in 1 .. 64 loop
+		exit when RES = CONST_VOID or else (RES / P2_16 <= ACCURACY);
+		RES := RES / P2_16;
+	    end loop;
+	    for STEP in 1 .. 20 loop
+		exit when RES = CONST_VOID or else (RES <= ACCURACY);
+		RES := RES / P2_1;
+	    end loop;
+	end if;
+	return RES;
+    end COMPUTE_POWER2_SMALL;
+
+    function CLAMP_STATIC_TO_SCALAR_RANGE(VAL: TREE; SCALAR_TS: TREE) return TREE is
+	RNG: TREE;
+	LO_V, HI_V: TREE;
+    begin
+	if VAL = CONST_VOID or else SCALAR_TS = CONST_VOID
+	or else KIND(SCALAR_TS) not in CLASS_SCALAR then
+	    return VAL;
+	end if;
+	RNG := D(SM_RANGE, SCALAR_TS);
+	if RNG /= CONST_VOID and then KIND(RNG) = DN_RANGE then
+	    LO_V := GET_STATIC_VALUE(D(AS_EXP1, RNG));
+	    HI_V := GET_STATIC_VALUE(D(AS_EXP2, RNG));
+	    if LO_V /= CONST_VOID and then HI_V /= CONST_VOID then
+		if not (UARITH."<="(LO_V, VAL) and then UARITH."<="(VAL, HI_V)) then
+		    return CONST_VOID;
+		end if;
+	    end if;
+	end if;
+	return VAL;
+    end CLAMP_STATIC_TO_SCALAR_RANGE;
+
 end DEFUTIL;

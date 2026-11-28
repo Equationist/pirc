@@ -1654,308 +1654,270 @@ package body REDSUBP is
 	end case;
     end GET_TYPE_OF_DISCRETE_RANGE;
 
-    procedure CHECK_NO_OUT_READ(EXP: TREE) is
-	procedure WALK_E(E: TREE; DEPTH: NATURAL);
-
-	procedure WALK_DR(DR: TREE; DEPTH: NATURAL) is
-	begin
-	    if DR = CONST_VOID or else DR = CONST_VIRGIN or else DEPTH > 256 then return; end if;
-	    case KIND(DR) is
-	    when DN_RANGE =>
-		WALK_E(D(AS_EXP1, DR), DEPTH + 1);
-		WALK_E(D(AS_EXP2, DR), DEPTH + 1);
-	    when DN_DISCRETE_SUBTYPE =>
-		declare
-		    SI: constant TREE := D(AS_SUBTYPE_INDICATION, DR);
-		begin
-		    if SI /= CONST_VOID and then KIND(SI) = DN_SUBTYPE_INDICATION
-		    and then D(AS_CONSTRAINT, SI) /= CONST_VOID then
-			WALK_DR(D(AS_CONSTRAINT, SI), DEPTH + 1);
-		    end if;
-		end;
-	    when DN_RANGE_ATTRIBUTE =>
-		declare
-		    PFX: constant TREE := D(AS_NAME, DR);
-		    PT: constant TREE := EXPR_TYPE_OR_VOID(PFX);
-		begin
-		    if PFX /= CONST_VOID and then PFX /= CONST_VIRGIN then
-			CHECK_OUT_TARGET_SUBEXPRS(PFX);
-			if KIND(PFX) = DN_ALL
-			or else (PT /= CONST_VOID and then KIND(GET_BASE_STRUCT(PT)) = DN_ACCESS) then
-			    WALK_E(PFX, DEPTH + 1);
-			end if;
-		    end if;
-		    if D(AS_EXP, DR) /= CONST_VOID and then D(AS_EXP, DR) /= CONST_VIRGIN then
-			WALK_E(D(AS_EXP, DR), DEPTH + 1);
-		    end if;
-		end;
-	    when others =>
-		null;
-	    end case;
-	end WALK_DR;
-
-	procedure WALK_E(E: TREE; DEPTH: NATURAL) is
-	begin
-	    if E = CONST_VOID or else E = CONST_VIRGIN or else DEPTH > 256 then return; end if;
-	    case KIND(E) is
-	    when DN_USED_OBJECT_ID =>
-		declare
-		    DF: constant TREE := D(SM_DEFN, E);
-		begin
-		    if DF /= CONST_VOID and then DF /= CONST_VIRGIN then
-			if KIND(DF) = DN_OUT_ID then
-			    ERROR(D(LX_SRCPOS, E), "Cannot read OUT parameter");
-			elsif KIND(DF) = DN_VARIABLE_ID
-			and then DB(SM_RENAMES_OBJ, DF)
-			and then D(SM_INIT_EXP, DF) /= CONST_VOID
-			and then D(SM_INIT_EXP, DF) /= CONST_VIRGIN then
-			    WALK_E(D(SM_INIT_EXP, DF), DEPTH + 1);
-			end if;
-		    end if;
-		end;
-	    when DN_SELECTED =>
-		declare
-		    PFX: constant TREE := D(AS_NAME, E);
-		    DES: constant TREE := D(AS_DESIGNATOR, E);
-		    DF: TREE := CONST_VOID;
-		begin
-		    if DES /= CONST_VOID and then DES /= CONST_VIRGIN
-		    and then (KIND(DES) in CLASS_USED_NAME or else KIND(DES) in CLASS_USED_OBJECT) then
-			DF := D(SM_DEFN, DES);
-		    end if;
-		    if DF /= CONST_VOID and then DF /= CONST_VIRGIN and then KIND(DF) = DN_DISCRIMINANT_ID then
-			-- LRM 6.2(5): reading discriminant of OUT record allowed ONLY if no access deref along chain!
-			declare
-			    C: TREE := PFX;
-			    HAS_ACC: BOOLEAN := FALSE;
-			    CT: TREE;
-			begin
-			    while C /= CONST_VOID and then C /= CONST_VIRGIN loop
-				CT := EXPR_TYPE_OR_VOID(C);
-				if CT /= CONST_VOID
-				and then KIND(GET_BASE_STRUCT(CT)) = DN_ACCESS then
-				    HAS_ACC := TRUE;
-				    exit;
-				end if;
-				if KIND(C) = DN_SELECTED then
-				    C := D(AS_NAME, C);
-				elsif KIND(C) = DN_INDEXED or else KIND(C) = DN_SLICE or else KIND(C) = DN_ALL then
-				    if KIND(C) = DN_ALL then HAS_ACC := TRUE; exit; end if;
-				    C := D(AS_NAME, C);
-				else
-				    exit;
-				end if;
-			    end loop;
-			    if HAS_ACC then
-				WALK_E(PFX, DEPTH + 1);
-			    else
-				CHECK_OUT_TARGET_SUBEXPRS(PFX);
-			    end if;
-			end;
-		    elsif DF /= CONST_VOID and then DF /= CONST_VIRGIN and then KIND(DF) = DN_COMPONENT_ID then
-			WALK_E(PFX, DEPTH + 1);
-		    else
-			WALK_E(DES, DEPTH + 1);
-		    end if;
-		end;
-	    when DN_INDEXED =>
-		WALK_E(D(AS_NAME, E), DEPTH + 1);
-		if D(AS_EXP_S, E) /= CONST_VOID and then D(AS_EXP_S, E) /= CONST_VIRGIN then
-		    declare
-			EL: SEQ_TYPE := LIST(D(AS_EXP_S, E));
-			IT: TREE;
-		    begin
-			while not IS_EMPTY(EL) loop
-			    POP(EL, IT);
-			    WALK_E(IT, DEPTH + 1);
-			end loop;
-		    end;
-		end if;
-	    when DN_SLICE =>
-		WALK_E(D(AS_NAME, E), DEPTH + 1);
-		WALK_DR(D(AS_DISCRETE_RANGE, E), DEPTH + 1);
-	    when DN_ALL =>
-		WALK_E(D(AS_NAME, E), DEPTH + 1);
-	    when DN_ATTRIBUTE =>
-		declare
-		    PFX: constant TREE := D(AS_NAME, E);
-		    AID: constant TREE := D(AS_USED_NAME_ID, E);
-		    EXEMPT_ATTR: BOOLEAN := FALSE;
-		begin
-		    if AID /= CONST_VOID and then D(LX_SYMREP, AID) /= CONST_VOID then
-			declare
-			    ANM: constant STRING := PRINTNAME(D(LX_SYMREP, AID));
-			begin
-			    if ANM = "SIZE" or else ANM = "ADDRESS" then
-				EXEMPT_ATTR := TRUE;
-			    end if;
-			end;
-		    end if;
-		    if PFX /= CONST_VOID and then PFX /= CONST_VIRGIN then
-			-- Always check prefix index/slice/deref subexpressions (even for 'Size/'Address: Out_Ptr.all'Size, A(Out_K)'Size!)
-			CHECK_OUT_TARGET_SUBEXPRS(PFX);
-			declare
-			    PT: constant TREE := EXPR_TYPE_OR_VOID(PFX);
-			begin
-			    if not EXEMPT_ATTR
-			    and then (KIND(PFX) = DN_ALL
-				      or else (PT /= CONST_VOID
-					       and then KIND(GET_BASE_STRUCT(PT)) = DN_ACCESS)) then
-				WALK_E(PFX, DEPTH + 1);
-			    end if;
-			end;
-		    end if;
-		    if D(AS_EXP, E) /= CONST_VOID and then D(AS_EXP, E) /= CONST_VIRGIN then
-			WALK_E(D(AS_EXP, E), DEPTH + 1);
-		    end if;
-		end;
-	    when DN_FUNCTION_CALL =>
-		if D(SM_NORMALIZED_PARAM_S, E) /= CONST_VOID and then D(SM_NORMALIZED_PARAM_S, E) /= CONST_VIRGIN then
-		    declare
-			PL: SEQ_TYPE := LIST(D(SM_NORMALIZED_PARAM_S, E));
-			IT: TREE;
-		    begin
-			while not IS_EMPTY(PL) loop
-			    POP(PL, IT);
-			    WALK_E(IT, DEPTH + 1);
-			end loop;
-		    end;
-		end if;
-	    when DN_PARENTHESIZED | DN_CONVERSION | DN_QUALIFIED =>
-		WALK_E(D(AS_EXP, E), DEPTH + 1);
-	    when DN_QUALIFIED_ALLOCATOR =>
-		WALK_E(D(AS_QUALIFIED, E), DEPTH + 1);
-	    when DN_SUBTYPE_ALLOCATOR =>
-		declare
-		    SI: constant TREE := D(AS_SUBTYPE_INDICATION, E);
-		    CN: TREE;
-		begin
-		    if SI /= CONST_VOID and then KIND(SI) = DN_SUBTYPE_INDICATION then
-			CN := D(AS_CONSTRAINT, SI);
-			if CN /= CONST_VOID and then CN /= CONST_VIRGIN then
-			    case KIND(CN) is
-			    when DN_RANGE =>
-				WALK_DR(CN, DEPTH + 1);
-			    when DN_INDEX_CONSTRAINT =>
-				if D(AS_DISCRETE_RANGE_S, CN) /= CONST_VOID then
-				    declare
-					RL: SEQ_TYPE := LIST(D(AS_DISCRETE_RANGE_S, CN));
-					RI: TREE;
-				    begin
-					while not IS_EMPTY(RL) loop
-					    POP(RL, RI);
-					    WALK_DR(RI, DEPTH + 1);
-					end loop;
-				    end;
-				end if;
-			    when DN_DSCRMT_CONSTRAINT =>
-				if D(AS_GENERAL_ASSOC_S, CN) /= CONST_VOID then
-				    declare
-					AL: SEQ_TYPE := LIST(D(AS_GENERAL_ASSOC_S, CN));
-					AI: TREE;
-				    begin
-					while not IS_EMPTY(AL) loop
-					    POP(AL, AI);
-					    if KIND(AI) = DN_ASSOC then
-						WALK_E(D(AS_EXP, AI), DEPTH + 1);
-					    else
-						WALK_E(AI, DEPTH + 1);
-					    end if;
-					end loop;
-				    end;
-				end if;
-			    when others =>
-				null;
-			    end case;
-			end if;
-		    end if;
-		end;
-	    when DN_AGGREGATE =>
-		if D(AS_GENERAL_ASSOC_S, E) /= CONST_VOID and then D(AS_GENERAL_ASSOC_S, E) /= CONST_VIRGIN then
-		    declare
-			AL: SEQ_TYPE := LIST(D(AS_GENERAL_ASSOC_S, E));
-			IT: TREE;
-		    begin
-			while not IS_EMPTY(AL) loop
-			    POP(AL, IT);
-			    if KIND(IT) = DN_NAMED then
-				if D(AS_CHOICE_S, IT) /= CONST_VOID then
-				    declare
-					CS: SEQ_TYPE := LIST(D(AS_CHOICE_S, IT));
-					CH: TREE;
-				    begin
-					while not IS_EMPTY(CS) loop
-					    POP(CS, CH);
-					    if KIND(CH) = DN_CHOICE_EXP then
-						WALK_E(D(AS_EXP, CH), DEPTH + 1);
-					    elsif KIND(CH) = DN_CHOICE_RANGE then
-						WALK_DR(D(AS_DISCRETE_RANGE, CH), DEPTH + 1);
-					    end if;
-					end loop;
-				    end;
-				end if;
-				WALK_E(D(AS_EXP, IT), DEPTH + 1);
-			    elsif KIND(IT) = DN_ASSOC then
-				WALK_E(D(AS_EXP, IT), DEPTH + 1);
-			    else
-				WALK_E(IT, DEPTH + 1);
-			    end if;
-			end loop;
-		    end;
-		end if;
-	    when DN_SHORT_CIRCUIT =>
-		WALK_E(D(AS_EXP1, E), DEPTH + 1);
-		WALK_E(D(AS_EXP2, E), DEPTH + 1);
-	    when CLASS_MEMBERSHIP =>
-		WALK_E(D(AS_EXP, E), DEPTH + 1);
-		if KIND(E) = DN_RANGE_MEMBERSHIP then
-		    WALK_DR(D(AS_RANGE, E), DEPTH + 1);
-		end if;
-	    when others =>
-		null;
-	    end case;
-	end WALK_E;
+    function IS_ACCESS_EXPR(PFX: TREE) return BOOLEAN is
+	PT: constant TREE := EXPR_TYPE_OR_VOID(PFX);
     begin
-	WALK_E(EXP, 0);
-    end CHECK_NO_OUT_READ;
+	return PT /= CONST_VOID and then KIND(GET_BASE_STRUCT(PT)) = DN_ACCESS;
+    end IS_ACCESS_EXPR;
 
-    procedure WALK_DISCRETE_RANGE_FOR_OUT(DR: TREE) is
+    procedure WALK_E_FOR_OUT(E: TREE; DEPTH: NATURAL);
+
+    procedure WALK_DR_FOR_OUT(DR: TREE; DEPTH: NATURAL) is
     begin
-	if DR = CONST_VOID or else DR = CONST_VIRGIN then
-	    return;
-	end if;
+	if DR = CONST_VOID or else DR = CONST_VIRGIN or else DEPTH > 256 then return; end if;
 	case KIND(DR) is
 	when DN_RANGE =>
-	    CHECK_NO_OUT_READ(D(AS_EXP1, DR));
-	    CHECK_NO_OUT_READ(D(AS_EXP2, DR));
+	    WALK_E_FOR_OUT(D(AS_EXP1, DR), DEPTH + 1);
+	    WALK_E_FOR_OUT(D(AS_EXP2, DR), DEPTH + 1);
 	when DN_DISCRETE_SUBTYPE =>
 	    declare
 		SI: constant TREE := D(AS_SUBTYPE_INDICATION, DR);
 	    begin
 		if SI /= CONST_VOID and then KIND(SI) = DN_SUBTYPE_INDICATION
 		and then D(AS_CONSTRAINT, SI) /= CONST_VOID then
-		    WALK_DISCRETE_RANGE_FOR_OUT(D(AS_CONSTRAINT, SI));
+		    WALK_DR_FOR_OUT(D(AS_CONSTRAINT, SI), DEPTH + 1);
 		end if;
 	    end;
 	when DN_RANGE_ATTRIBUTE =>
 	    declare
 		PFX: constant TREE := D(AS_NAME, DR);
-		PT: constant TREE := EXPR_TYPE_OR_VOID(PFX);
 	    begin
 		if PFX /= CONST_VOID and then PFX /= CONST_VIRGIN then
 		    CHECK_OUT_TARGET_SUBEXPRS(PFX);
-		    if KIND(PFX) = DN_ALL
-		    or else (PT /= CONST_VOID and then KIND(GET_BASE_STRUCT(PT)) = DN_ACCESS) then
-			CHECK_NO_OUT_READ(PFX);
+		    if KIND(PFX) = DN_ALL or else IS_ACCESS_EXPR(PFX) then
+			WALK_E_FOR_OUT(PFX, DEPTH + 1);
 		    end if;
 		end if;
 		if D(AS_EXP, DR) /= CONST_VOID and then D(AS_EXP, DR) /= CONST_VIRGIN then
-		    CHECK_NO_OUT_READ(D(AS_EXP, DR));
+		    WALK_E_FOR_OUT(D(AS_EXP, DR), DEPTH + 1);
 		end if;
 	    end;
 	when others =>
 	    null;
 	end case;
+    end WALK_DR_FOR_OUT;
+
+    procedure WALK_E_FOR_OUT(E: TREE; DEPTH: NATURAL) is
+    begin
+	if E = CONST_VOID or else E = CONST_VIRGIN or else DEPTH > 256 then return; end if;
+	case KIND(E) is
+	when DN_USED_OBJECT_ID =>
+	    declare
+		DF: constant TREE := D(SM_DEFN, E);
+	    begin
+		if DF /= CONST_VOID and then DF /= CONST_VIRGIN then
+		    if KIND(DF) = DN_OUT_ID then
+			ERROR(D(LX_SRCPOS, E), "Cannot read OUT parameter");
+		    elsif KIND(DF) = DN_VARIABLE_ID
+		    and then DB(SM_RENAMES_OBJ, DF)
+		    and then D(SM_INIT_EXP, DF) /= CONST_VOID
+		    and then D(SM_INIT_EXP, DF) /= CONST_VIRGIN then
+			WALK_E_FOR_OUT(D(SM_INIT_EXP, DF), DEPTH + 1);
+		    end if;
+		end if;
+	    end;
+	when DN_SELECTED =>
+	    declare
+		PFX: constant TREE := D(AS_NAME, E);
+		DES: constant TREE := D(AS_DESIGNATOR, E);
+		DF: TREE := CONST_VOID;
+	    begin
+		if DES /= CONST_VOID and then DES /= CONST_VIRGIN
+		and then (KIND(DES) in CLASS_USED_NAME or else KIND(DES) in CLASS_USED_OBJECT) then
+		    DF := D(SM_DEFN, DES);
+		end if;
+		if DF /= CONST_VOID and then DF /= CONST_VIRGIN and then KIND(DF) = DN_DISCRIMINANT_ID then
+		    -- LRM 6.2(5): reading discriminant of OUT record allowed ONLY if no access deref along chain!
+		    declare
+			C: TREE := PFX;
+			HAS_ACC: BOOLEAN := FALSE;
+		    begin
+			while C /= CONST_VOID and then C /= CONST_VIRGIN loop
+			    if IS_ACCESS_EXPR(C) then
+				HAS_ACC := TRUE;
+				exit;
+			    end if;
+			    if KIND(C) = DN_SELECTED then
+				C := D(AS_NAME, C);
+			    elsif KIND(C) = DN_INDEXED or else KIND(C) = DN_SLICE or else KIND(C) = DN_ALL then
+				if KIND(C) = DN_ALL then HAS_ACC := TRUE; exit; end if;
+				C := D(AS_NAME, C);
+			    else
+				exit;
+			    end if;
+			end loop;
+			if HAS_ACC then
+			    WALK_E_FOR_OUT(PFX, DEPTH + 1);
+			else
+			    CHECK_OUT_TARGET_SUBEXPRS(PFX);
+			end if;
+		    end;
+		elsif DF /= CONST_VOID and then DF /= CONST_VIRGIN and then KIND(DF) = DN_COMPONENT_ID then
+		    WALK_E_FOR_OUT(PFX, DEPTH + 1);
+		else
+		    WALK_E_FOR_OUT(DES, DEPTH + 1);
+		end if;
+	    end;
+	when DN_INDEXED =>
+	    WALK_E_FOR_OUT(D(AS_NAME, E), DEPTH + 1);
+	    if D(AS_EXP_S, E) /= CONST_VOID and then D(AS_EXP_S, E) /= CONST_VIRGIN then
+		declare
+		    EL: SEQ_TYPE := LIST(D(AS_EXP_S, E));
+		    IT: TREE;
+		begin
+		    while not IS_EMPTY(EL) loop
+			POP(EL, IT);
+			WALK_E_FOR_OUT(IT, DEPTH + 1);
+		    end loop;
+		end;
+	    end if;
+	when DN_SLICE =>
+	    WALK_E_FOR_OUT(D(AS_NAME, E), DEPTH + 1);
+	    WALK_DR_FOR_OUT(D(AS_DISCRETE_RANGE, E), DEPTH + 1);
+	when DN_ALL =>
+	    WALK_E_FOR_OUT(D(AS_NAME, E), DEPTH + 1);
+	when DN_ATTRIBUTE =>
+	    declare
+		PFX: constant TREE := D(AS_NAME, E);
+		AID: constant TREE := D(AS_USED_NAME_ID, E);
+		EXEMPT_ATTR: BOOLEAN := FALSE;
+	    begin
+		if AID /= CONST_VOID and then D(LX_SYMREP, AID) /= CONST_VOID then
+		    declare
+			ANM: constant STRING := PRINTNAME(D(LX_SYMREP, AID));
+		    begin
+			if ANM = "SIZE" or else ANM = "ADDRESS" then
+			    EXEMPT_ATTR := TRUE;
+			end if;
+		    end;
+		end if;
+		if PFX /= CONST_VOID and then PFX /= CONST_VIRGIN then
+		    -- Always check prefix index/slice/deref subexpressions (even for 'Size/'Address: Out_Ptr.all'Size, A(Out_K)'Size!)
+		    CHECK_OUT_TARGET_SUBEXPRS(PFX);
+		    if not EXEMPT_ATTR
+		    and then (KIND(PFX) = DN_ALL or else IS_ACCESS_EXPR(PFX)) then
+			WALK_E_FOR_OUT(PFX, DEPTH + 1);
+		    end if;
+		end if;
+		if D(AS_EXP, E) /= CONST_VOID and then D(AS_EXP, E) /= CONST_VIRGIN then
+		    WALK_E_FOR_OUT(D(AS_EXP, E), DEPTH + 1);
+		end if;
+	    end;
+	when DN_FUNCTION_CALL =>
+	    if D(SM_NORMALIZED_PARAM_S, E) /= CONST_VOID and then D(SM_NORMALIZED_PARAM_S, E) /= CONST_VIRGIN then
+		declare
+		    PL: SEQ_TYPE := LIST(D(SM_NORMALIZED_PARAM_S, E));
+		    IT: TREE;
+		begin
+		    while not IS_EMPTY(PL) loop
+			POP(PL, IT);
+			WALK_E_FOR_OUT(IT, DEPTH + 1);
+		    end loop;
+		end;
+	    end if;
+	when DN_PARENTHESIZED | DN_CONVERSION | DN_QUALIFIED =>
+	    WALK_E_FOR_OUT(D(AS_EXP, E), DEPTH + 1);
+	when DN_QUALIFIED_ALLOCATOR =>
+	    WALK_E_FOR_OUT(D(AS_QUALIFIED, E), DEPTH + 1);
+	when DN_SUBTYPE_ALLOCATOR =>
+	    declare
+		SI: constant TREE := D(AS_SUBTYPE_INDICATION, E);
+		CN: TREE;
+	    begin
+		if SI /= CONST_VOID and then KIND(SI) = DN_SUBTYPE_INDICATION then
+		    CN := D(AS_CONSTRAINT, SI);
+		    if CN /= CONST_VOID and then CN /= CONST_VIRGIN then
+			case KIND(CN) is
+			when DN_RANGE =>
+			    WALK_DR_FOR_OUT(CN, DEPTH + 1);
+			when DN_INDEX_CONSTRAINT =>
+			    if D(AS_DISCRETE_RANGE_S, CN) /= CONST_VOID then
+				declare
+				    RL: SEQ_TYPE := LIST(D(AS_DISCRETE_RANGE_S, CN));
+				    RI: TREE;
+				begin
+				    while not IS_EMPTY(RL) loop
+					POP(RL, RI);
+					WALK_DR_FOR_OUT(RI, DEPTH + 1);
+				    end loop;
+				end;
+			    end if;
+			when DN_DSCRMT_CONSTRAINT =>
+			    if D(AS_GENERAL_ASSOC_S, CN) /= CONST_VOID then
+				declare
+				    AL: SEQ_TYPE := LIST(D(AS_GENERAL_ASSOC_S, CN));
+				    AI: TREE;
+				begin
+				    while not IS_EMPTY(AL) loop
+					POP(AL, AI);
+					if KIND(AI) = DN_ASSOC or else KIND(AI) = DN_NAMED then
+					    WALK_E_FOR_OUT(D(AS_EXP, AI), DEPTH + 1);
+					else
+					    WALK_E_FOR_OUT(AI, DEPTH + 1);
+					end if;
+				    end loop;
+				end;
+			    end if;
+			when others =>
+			    null;
+			end case;
+		    end if;
+		end if;
+	    end;
+	when DN_AGGREGATE =>
+	    if D(AS_GENERAL_ASSOC_S, E) /= CONST_VOID and then D(AS_GENERAL_ASSOC_S, E) /= CONST_VIRGIN then
+		declare
+		    AL: SEQ_TYPE := LIST(D(AS_GENERAL_ASSOC_S, E));
+		    IT: TREE;
+		begin
+		    while not IS_EMPTY(AL) loop
+			POP(AL, IT);
+			if KIND(IT) = DN_NAMED then
+			    if D(AS_CHOICE_S, IT) /= CONST_VOID then
+				declare
+				    CS: SEQ_TYPE := LIST(D(AS_CHOICE_S, IT));
+				    CH: TREE;
+				begin
+				    while not IS_EMPTY(CS) loop
+					POP(CS, CH);
+					if KIND(CH) = DN_CHOICE_EXP then
+					    WALK_E_FOR_OUT(D(AS_EXP, CH), DEPTH + 1);
+					elsif KIND(CH) = DN_CHOICE_RANGE then
+					    WALK_DR_FOR_OUT(D(AS_DISCRETE_RANGE, CH), DEPTH + 1);
+					end if;
+				    end loop;
+				end;
+			    end if;
+			    WALK_E_FOR_OUT(D(AS_EXP, IT), DEPTH + 1);
+			elsif KIND(IT) = DN_ASSOC then
+			    WALK_E_FOR_OUT(D(AS_EXP, IT), DEPTH + 1);
+			else
+			    WALK_E_FOR_OUT(IT, DEPTH + 1);
+			end if;
+		    end loop;
+		end;
+	    end if;
+	when DN_SHORT_CIRCUIT =>
+	    WALK_E_FOR_OUT(D(AS_EXP1, E), DEPTH + 1);
+	    WALK_E_FOR_OUT(D(AS_EXP2, E), DEPTH + 1);
+	when CLASS_MEMBERSHIP =>
+	    WALK_E_FOR_OUT(D(AS_EXP, E), DEPTH + 1);
+	    if KIND(E) = DN_RANGE_MEMBERSHIP then
+		WALK_DR_FOR_OUT(D(AS_RANGE, E), DEPTH + 1);
+	    end if;
+	when others =>
+	    null;
+	end case;
+    end WALK_E_FOR_OUT;
+
+    procedure CHECK_NO_OUT_READ(EXP: TREE) is
+    begin
+	WALK_E_FOR_OUT(EXP, 0);
+    end CHECK_NO_OUT_READ;
+
+    procedure WALK_DISCRETE_RANGE_FOR_OUT(DR: TREE) is
+    begin
+	WALK_DR_FOR_OUT(DR, 0);
     end WALK_DISCRETE_RANGE_FOR_OUT;
 
     function EXPR_TYPE_OR_VOID(N: TREE) return TREE is
@@ -1983,8 +1945,8 @@ package body REDSUBP is
 	    case KIND(SUB_N) is
 	    when DN_CONVERSION =>
 		SUB_N := D(AS_EXP, SUB_N);
-	    when DN_INDEXED =>
-		if D(AS_EXP_S, SUB_N) /= CONST_VOID then
+	    when DN_INDEXED | DN_SLICE | DN_SELECTED =>
+		if KIND(SUB_N) = DN_INDEXED and then D(AS_EXP_S, SUB_N) /= CONST_VOID then
 		    declare
 			EL: SEQ_TYPE := LIST(D(AS_EXP_S, SUB_N));
 			EI: TREE;
@@ -1994,35 +1956,13 @@ package body REDSUBP is
 			    CHECK_NO_OUT_READ(EI);
 			end loop;
 		    end;
+		elsif KIND(SUB_N) = DN_SLICE then
+		    WALK_DISCRETE_RANGE_FOR_OUT(D(AS_DISCRETE_RANGE, SUB_N));
 		end if;
 		declare
 		    PFX: constant TREE := D(AS_NAME, SUB_N);
-		    PT: constant TREE := EXPR_TYPE_OR_VOID(PFX);
 		begin
-		    if PT /= CONST_VOID and then KIND(GET_BASE_STRUCT(PT)) = DN_ACCESS then
-			CHECK_NO_OUT_READ(PFX);
-			exit;
-		    end if;
-		    SUB_N := PFX;
-		end;
-	    when DN_SLICE =>
-		WALK_DISCRETE_RANGE_FOR_OUT(D(AS_DISCRETE_RANGE, SUB_N));
-		declare
-		    PFX: constant TREE := D(AS_NAME, SUB_N);
-		    PT: constant TREE := EXPR_TYPE_OR_VOID(PFX);
-		begin
-		    if PT /= CONST_VOID and then KIND(GET_BASE_STRUCT(PT)) = DN_ACCESS then
-			CHECK_NO_OUT_READ(PFX);
-			exit;
-		    end if;
-		    SUB_N := PFX;
-		end;
-	    when DN_SELECTED =>
-		declare
-		    PFX: constant TREE := D(AS_NAME, SUB_N);
-		    PT: constant TREE := EXPR_TYPE_OR_VOID(PFX);
-		begin
-		    if PT /= CONST_VOID and then KIND(GET_BASE_STRUCT(PT)) = DN_ACCESS then
+		    if IS_ACCESS_EXPR(PFX) then
 			CHECK_NO_OUT_READ(PFX);
 			exit;
 		    end if;
@@ -2222,5 +2162,174 @@ package body REDSUBP is
 	end if;
 	return FALSE;
     end COMP_IS_VARIANT_OR_DISCR_DEP;
+
+    procedure CHECK_DISCR_DEP_OBJECT_NAME
+		( NAME:			TREE
+		; FOR_GENERIC_IN_OUT:	BOOLEAN
+		; ERR_POS:		TREE )
+    is
+	CUR: TREE := NAME;
+	DEP_ON_CUR: BOOLEAN := FALSE;
+	UNCON_DEP: BOOLEAN := FALSE;
+	STEPS: NATURAL := 0;
+
+	procedure CHECK_UNCON_TYPE(T_IN: TREE) is
+	    UT: constant TREE := UNWRAP_FULL_TYPE_SPEC(T_IN);
+	    BT: TREE;
+	begin
+	    if UT /= CONST_VOID and then KIND(UT) /= DN_CONSTRAINED_RECORD then
+		BT := GET_BASE_STRUCT(UT);
+		if BT /= CONST_VOID and then KIND(BT) = DN_RECORD
+		and then HAS_DEFAULT_DISCRIMINANTS(UT) then
+		    UNCON_DEP := TRUE;
+		end if;
+	    end if;
+	end CHECK_UNCON_TYPE;
+
+	procedure REPORT_IF_UNCON is
+	begin
+	    if UNCON_DEP then
+		if FOR_GENERIC_IN_OUT then
+		    ERROR(ERR_POS, "Illegal actual for generic formal IN OUT object");
+		else
+		    ERROR(ERR_POS,
+			  "Cannot rename discriminant-dependent component of unconstrained variable");
+		end if;
+	    end if;
+	end REPORT_IF_UNCON;
+    begin
+	while CUR /= CONST_VOID and then STEPS < 64 loop
+	    STEPS := STEPS + 1;
+	    case KIND(CUR) is
+	    when DN_CONVERSION =>
+		if FOR_GENERIC_IN_OUT then
+		    ERROR(ERR_POS, "Illegal actual for generic formal IN OUT object");
+		else
+		    ERROR(ERR_POS, "Cannot rename a type conversion");
+		end if;
+		return;
+	    when DN_FUNCTION_CALL | DN_NULLARY_CALL =>
+		if FOR_GENERIC_IN_OUT then
+		    ERROR(ERR_POS, "Illegal actual for generic formal IN OUT object");
+		else
+		    ERROR(ERR_POS, "Cannot rename a subcomponent of a function call value");
+		end if;
+		return;
+	    when DN_PARENTHESIZED | DN_QUALIFIED | DN_ATTRIBUTE | DN_AGGREGATE
+	       | DN_NUMERIC_LITERAL | DN_STRING_LITERAL | DN_NULL_ACCESS | DN_USED_CHAR
+	       | DN_SHORT_CIRCUIT | DN_RANGE_MEMBERSHIP | DN_TYPE_MEMBERSHIP
+	       | DN_QUALIFIED_ALLOCATOR | DN_SUBTYPE_ALLOCATOR =>
+		if FOR_GENERIC_IN_OUT then
+		    ERROR(ERR_POS, "Illegal actual for generic formal IN OUT object");
+		end if;
+		return;
+	    when DN_INDEXED | DN_SLICE =>
+		if DEP_ON_CUR then
+		    CHECK_UNCON_TYPE(EXPR_TYPE_OR_VOID(CUR));
+		    DEP_ON_CUR := FALSE;
+		end if;
+		declare
+		    PFX: constant TREE := D(AS_NAME, CUR);
+		begin
+		    if IS_ACCESS_EXPR(PFX) then
+			REPORT_IF_UNCON;
+			return; -- designated object is always constrained
+		    end if;
+		    CUR := PFX;
+		end;
+	    when DN_SELECTED =>
+		declare
+		    PFX: constant TREE := D(AS_NAME, CUR);
+		    DES: constant TREE := D(AS_DESIGNATOR, CUR);
+		    DF: TREE := CONST_VOID;
+		begin
+		    if DES /= CONST_VOID
+		    and then (KIND(DES) in CLASS_USED_NAME or else KIND(DES) in CLASS_USED_OBJECT) then
+			DF := D(SM_DEFN, DES);
+		    end if;
+		    if DF /= CONST_VOID and then KIND(DF) = DN_DISCRIMINANT_ID then
+			if FOR_GENERIC_IN_OUT then
+			    ERROR(ERR_POS, "Illegal actual for generic formal IN OUT object");
+			end if;
+			return;
+		    elsif DF /= CONST_VOID and then KIND(DF) = DN_COMPONENT_ID then
+			if DEP_ON_CUR then
+			    CHECK_UNCON_TYPE(EXPR_TYPE_OR_VOID(CUR));
+			    DEP_ON_CUR := FALSE;
+			end if;
+			declare
+			    PT: constant TREE := EXPR_TYPE_OR_VOID(PFX);
+			begin
+			    if PT /= CONST_VOID then
+				declare
+				    PB: constant TREE := GET_BASE_STRUCT(PT);
+				begin
+				    if KIND(PB) = DN_ACCESS then
+					REPORT_IF_UNCON;
+					return; -- designated object is always constrained
+				    end if;
+				    if COMP_IS_VARIANT_OR_DISCR_DEP(PT, DF) then
+					DEP_ON_CUR := TRUE;
+				    end if;
+				end;
+			    end if;
+			end;
+			CUR := PFX;
+		    else
+			CUR := DES;
+		    end if;
+		end;
+	    when DN_ALL =>
+		REPORT_IF_UNCON;
+		return;
+	    when DN_USED_OBJECT_ID =>
+		declare
+		    DF: constant TREE := D(SM_DEFN, CUR);
+		begin
+		    if DF = CONST_VOID then
+			REPORT_IF_UNCON;
+			return;
+		    end if;
+		    if FOR_GENERIC_IN_OUT
+		    and then (KIND(DF) = DN_CONSTANT_ID
+			      or else KIND(DF) = DN_IN_ID
+			      or else KIND(DF) = DN_OUT_ID
+			      or else KIND(DF) = DN_ITERATION_ID
+			      or else KIND(DF) = DN_NUMBER_ID
+			      or else KIND(DF) = DN_ENUMERATION_ID
+			      or else KIND(DF) = DN_CHARACTER_ID) then
+			ERROR(ERR_POS, "Illegal actual for generic formal IN OUT object");
+			return;
+		    elsif KIND(DF) = DN_VARIABLE_ID
+		    and then DB(SM_RENAMES_OBJ, DF)
+		    and then D(SM_INIT_EXP, DF) /= CONST_VOID then
+			CUR := D(SM_INIT_EXP, DF);
+		    else
+			if DEP_ON_CUR
+			and then (KIND(DF) = DN_VARIABLE_ID or else KIND(DF) = DN_IN_OUT_ID or else KIND(DF) = DN_OUT_ID) then
+			    declare
+				DF_T: constant TREE := UNWRAP_FULL_TYPE_SPEC(D(SM_OBJ_TYPE, DF));
+			    begin
+				CHECK_UNCON_TYPE(DF_T);
+				if KIND(DF) = DN_IN_OUT_ID
+				and then D(XD_REGION, DF) /= CONST_VOID
+				and then KIND(D(XD_REGION, DF)) = DN_GENERIC_ID
+				and then DF_T /= CONST_VOID
+				and then KIND(DF_T) /= DN_CONSTRAINED_RECORD then
+				    UNCON_DEP := TRUE;
+				end if;
+			    end;
+			end if;
+			REPORT_IF_UNCON;
+			return;
+		    end if;
+		end;
+	    when others =>
+		REPORT_IF_UNCON;
+		return;
+	    end case;
+	end loop;
+	REPORT_IF_UNCON;
+    end CHECK_DISCR_DEP_OBJECT_NAME;
 
 end REDSUBP;

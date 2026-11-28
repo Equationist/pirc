@@ -224,6 +224,9 @@ TX_PREV_SEQ=0
 TX_CUR_SEQ=0
 
 rollback_lib() {
+    if [ "$USE_SINGLE_DIRECT" -eq 1 ]; then
+        rm -f "$WORK/single_direct_$$.pir" "$WORK/single_direct_$$.o"
+    fi
     if [ "$TX_ACTIVE" -eq 0 ]; then
         return 0
     fi
@@ -258,12 +261,17 @@ fi
 SINGLE_OBJ=""
 for idx in "${!SRCS[@]}"; do
     src_abs="$(cd -- "$(dirname -- "${SRCS[$idx]}")" && pwd)/$(basename -- "${SRCS[$idx]}")"
-    TX_PREV_SEQ="$OBJ_SEQ"
-    OBJ_SEQ=$((OBJ_SEQ + 1))
-    TX_CUR_SEQ="$OBJ_SEQ"
-    echo "$OBJ_SEQ" > "$SEQ_FILE"
-    pir_out="$WORK/objs/unit_${OBJ_SEQ}.pir"
-    obj_out="$WORK/objs/unit_${OBJ_SEQ}.o"
+    if [ "$USE_SINGLE_DIRECT" -eq 1 ]; then
+        pir_out="$WORK/single_direct_$$.pir"
+        obj_out="$WORK/single_direct_$$.o"
+    else
+        TX_PREV_SEQ="$OBJ_SEQ"
+        OBJ_SEQ=$((OBJ_SEQ + 1))
+        TX_CUR_SEQ="$OBJ_SEQ"
+        echo "$OBJ_SEQ" > "$SEQ_FILE"
+        pir_out="$WORK/objs/unit_${OBJ_SEQ}.pir"
+        obj_out="$WORK/objs/unit_${OBJ_SEQ}.o"
+    fi
 
     # Snapshot persistent library metadata before mutating so failures or signals leave -L consistent
     TX_HAD_IDX=0

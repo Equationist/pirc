@@ -4,11 +4,12 @@
 private package Cg_Stmt.Decls is
 
    procedure Pre_Register_Subp
-     (Ctx         : in out Context;
-      Subp_Id     : TREE;
-      Spec_Node   : TREE;
-      Parent_Subp : Unsigned_32;
-      Is_Subunit  : Boolean := False);
+     (Ctx            : in out Context;
+      Subp_Id        : TREE;
+      Spec_Node      : TREE;
+      Parent_Subp    : Unsigned_32;
+      Is_Subunit     : Boolean := False;
+      Force_Remangle : Boolean := False);
 
    procedure Emit_Decl_Items
      (Ctx        : in out Context;

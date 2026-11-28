@@ -441,55 +441,10 @@ package body EXPRESO is
 		if not IS_EMPTY(EXP_TYPESET) then
 		    -- LRM 4.3.2(6) (b48003d): OTHERS not allowed in qualified aggregate of unconstrained array
 		    if SUBTYPE_SPEC /= CONST_VOID
-		    and then KIND(GET_BASE_STRUCT(SUBTYPE_SPEC)) = DN_ARRAY
-		    and then KIND(SUBTYPE_SPEC) /= DN_CONSTRAINED_ARRAY
-		    and then not (KIND(SUBTYPE_SPEC) in DN_PRIVATE .. DN_L_PRIVATE
-				  and then D(SM_TYPE_SPEC, SUBTYPE_SPEC) /= CONST_VOID
-				  and then KIND(D(SM_TYPE_SPEC, SUBTYPE_SPEC)) = DN_CONSTRAINED_ARRAY)
-		    and then KIND(EXP_NODE) = DN_AGGREGATE then
-			declare
-			    NDIMS: NATURAL := 1;
-			    function HAS_OTH(AN: TREE; DIMS_REM: NATURAL) return BOOLEAN is
-				AL: SEQ_TYPE;
-				IT: TREE;
-				CS: SEQ_TYPE;
-				CH: TREE;
-			    begin
-				if AN = CONST_VOID or else KIND(AN) /= DN_AGGREGATE or else DIMS_REM = 0 then return FALSE; end if;
-				AL := LIST(D(AS_GENERAL_ASSOC_S, AN));
-				while not IS_EMPTY(AL) loop
-				    POP(AL, IT);
-				    if KIND(IT) = DN_ASSOC or else KIND(IT) = DN_NAMED then
-					CS := LIST(D(AS_CHOICE_S, IT));
-					while not IS_EMPTY(CS) loop
-					    POP(CS, CH);
-					    if KIND(CH) = DN_CHOICE_OTHERS then return TRUE; end if;
-					end loop;
-					if DIMS_REM > 1 and then HAS_OTH(D(AS_EXP, IT), DIMS_REM - 1) then return TRUE; end if;
-				    elsif DIMS_REM > 1 and then HAS_OTH(IT, DIMS_REM - 1) then
-					return TRUE;
-				    end if;
-				end loop;
-				return FALSE;
-			    end HAS_OTH;
-			begin
-			    if D(SM_INDEX_S, GET_BASE_STRUCT(SUBTYPE_SPEC)) /= CONST_VOID then
-				declare
-				    IL: SEQ_TYPE := LIST(D(SM_INDEX_S, GET_BASE_STRUCT(SUBTYPE_SPEC)));
-				    IT_I: TREE;
-				    CNT: NATURAL := 0;
-				begin
-				    while not IS_EMPTY(IL) loop
-					POP(IL, IT_I);
-					CNT := CNT + 1;
-				    end loop;
-				    if CNT > 0 then NDIMS := CNT; end if;
-				end;
-			    end if;
-			    if HAS_OTH(EXP_NODE, NDIMS) then
-				ERROR(D(LX_SRCPOS, EXP_NODE), "OTHERS not allowed in unconstrained array aggregate");
-			    end if;
-			end;
+		    and then KIND(EXP_NODE) = DN_AGGREGATE
+		    and then KIND(UNWRAP_FULL_TYPE_SPEC(SUBTYPE_SPEC)) = DN_ARRAY
+		    and then AGGREGATE_HAS_OTHERS(EXP_NODE, ARRAY_NDIMS(GET_BASE_STRUCT(SUBTYPE_SPEC))) then
+			ERROR(D(LX_SRCPOS, EXP_NODE), "OTHERS not allowed in unconstrained array aggregate");
 		    end if;
 		    EXP_NODE := RESOLVE_EXP_OR_AGGREGATE
 				( EXP_NODE
@@ -506,25 +461,7 @@ package body EXPRESO is
 		FREEZE_TYPE(SUBTYPE_SPEC);
 		if SUBTYPE_SPEC /= CONST_VOID
 		and then CHKSTAT.IS_STATIC_SUBTYPE(SUBTYPE_SPEC) then
-		    declare
-			SV: TREE := GET_STATIC_VALUE(EXP_NODE);
-			RNG: TREE;
-			LO_V, HI_V: TREE;
-		    begin
-			if SV /= CONST_VOID and then KIND(SUBTYPE_SPEC) in CLASS_SCALAR then
-			    RNG := D(SM_RANGE, SUBTYPE_SPEC);
-			    if RNG /= CONST_VOID and then KIND(RNG) = DN_RANGE then
-				LO_V := GET_STATIC_VALUE(D(AS_EXP1, RNG));
-				HI_V := GET_STATIC_VALUE(D(AS_EXP2, RNG));
-				if LO_V /= CONST_VOID and then HI_V /= CONST_VOID then
-				    if not (UARITH."<="(LO_V, SV) and then UARITH."<="(SV, HI_V)) then
-					SV := CONST_VOID;
-				    end if;
-				end if;
-			    end if;
-			end if;
-			D(SM_VALUE, EXP, SV);
-		    end;
+		    D(SM_VALUE, EXP, CLAMP_STATIC_TO_SCALAR_RANGE(GET_STATIC_VALUE(EXP_NODE), SUBTYPE_SPEC));
 		else
 		    D(SM_VALUE, EXP, CONST_VOID);
 		end if;
@@ -534,53 +471,11 @@ package body EXPRESO is
 	when DN_PARENTHESIZED =>
 	    declare
 		EXP_NODE: TREE := D(AS_EXP, EXP);
-		function PAR_HAS_OTH(AN: TREE; DIMS_REM: NATURAL) return BOOLEAN is
-		    AL: SEQ_TYPE;
-		    IT: TREE;
-		    CS: SEQ_TYPE;
-		    CH: TREE;
-		begin
-		    if AN = CONST_VOID or else KIND(AN) /= DN_AGGREGATE or else DIMS_REM = 0 then return FALSE; end if;
-		    AL := LIST(D(AS_GENERAL_ASSOC_S, AN));
-		    while not IS_EMPTY(AL) loop
-			POP(AL, IT);
-			if KIND(IT) = DN_ASSOC or else KIND(IT) = DN_NAMED then
-			    CS := LIST(D(AS_CHOICE_S, IT));
-			    while not IS_EMPTY(CS) loop
-				POP(CS, CH);
-				if KIND(CH) = DN_CHOICE_OTHERS then return TRUE; end if;
-			    end loop;
-			    if DIMS_REM > 1 and then PAR_HAS_OTH(D(AS_EXP, IT), DIMS_REM - 1) then return TRUE; end if;
-			elsif DIMS_REM > 1 and then PAR_HAS_OTH(IT, DIMS_REM - 1) then
-			    return TRUE;
-			end if;
-		    end loop;
-		    return FALSE;
-		end PAR_HAS_OTH;
 	    begin
 		if EXP_NODE /= CONST_VOID and then KIND(EXP_NODE) = DN_AGGREGATE
-		and then TYPE_SPEC /= CONST_VOID and then KIND(GET_BASE_STRUCT(TYPE_SPEC)) = DN_ARRAY then
-		    declare
-			NDIMS: NATURAL := 1;
-			BSTR: constant TREE := GET_BASE_STRUCT(TYPE_SPEC);
-		    begin
-			if D(SM_INDEX_S, BSTR) /= CONST_VOID then
-			    declare
-				IL: SEQ_TYPE := LIST(D(SM_INDEX_S, BSTR));
-				IT_I: TREE;
-				CNT: NATURAL := 0;
-			    begin
-				while not IS_EMPTY(IL) loop
-				    POP(IL, IT_I);
-				    CNT := CNT + 1;
-				end loop;
-				if CNT > 0 then NDIMS := CNT; end if;
-			    end;
-			end if;
-			if PAR_HAS_OTH(EXP_NODE, NDIMS) then
-			    ERROR(D(LX_SRCPOS, EXP_NODE), "OTHERS not allowed in parenthesized array aggregate");
-			end if;
-		    end;
+		and then TYPE_SPEC /= CONST_VOID and then KIND(GET_BASE_STRUCT(TYPE_SPEC)) = DN_ARRAY
+		and then AGGREGATE_HAS_OTHERS(EXP_NODE, ARRAY_NDIMS(GET_BASE_STRUCT(TYPE_SPEC))) then
+		    ERROR(D(LX_SRCPOS, EXP_NODE), "OTHERS not allowed in parenthesized array aggregate");
 		end if;
 		if TYPE_SPEC /= CONST_VOID and then KIND(TYPE_SPEC) = DN_CONSTRAINED_ARRAY then
 		    EXP_NODE := RESOLVE_EXP(EXP_NODE, GET_BASE_TYPE(TYPE_SPEC));
@@ -888,60 +783,16 @@ package body EXPRESO is
                         ERROR(D(LX_SRCPOS,EXP), "Static delta required");
 		    else
 			D(SM_ACCURACY, NEW_TYPE_SPEC, ACCURACY);
-			-- Ada 83 LRM 3.5.9/3.5.10: subtype 'SMALL is largest power of 2 <= delta
+			-- Ada 83 LRM 3.5.9/3.5.10, AI83-00099: subtype 'SMALL is largest power-of-2 multiple of base 'SMALL <= delta
 			declare
 			    use UARITH;
-			    REAL_ONE: TREE := MAKE(DN_REAL_VAL);
 			    SUB_SMALL: TREE;
-			    P2_16: constant TREE := U_VAL(2**16);
-			    P2_1: constant TREE := U_VAL(2);
 			begin
-			    D(XD_NUMER, REAL_ONE, U_VAL(1));
-			    D(XD_DENOM, REAL_ONE, U_VAL(1));
-			    if D(XD_NUMER, ACCURACY) <= U_VAL(0) then
+			    if KIND(ACCURACY) /= DN_REAL_VAL or else D(XD_NUMER, ACCURACY) <= U_VAL(0) then
 				ERROR(D(LX_SRCPOS, EXP), "Delta must be positive");
 			    else
-				-- Ada 83 LRM 3.5.9(8,10), AI83-00099: subtype 'SMALL must be a power-of-2 multiple
-				-- of the base type's 'SMALL (so S'SMALL >= S'SAFE_SMALL even for custom 'SMALL like DURATION).
-				declare
-				    BASE_SM: constant TREE := D(CD_IMPL_SMALL, GET_BASE_TYPE(NEW_TYPE_SPEC));
-				begin
-				    if BASE_SM /= CONST_VOID and then KIND(BASE_SM) = DN_REAL_VAL
-				    and then not (D(XD_NUMER, BASE_SM) <= U_VAL(0)) then
-					SUB_SMALL := BASE_SM;
-					if SUB_SMALL <= ACCURACY then
-					    for STEP in 1 .. 64 loop
-						exit when SUB_SMALL = CONST_VOID or else not (SUB_SMALL * P2_16 <= ACCURACY);
-						SUB_SMALL := SUB_SMALL * P2_16;
-					    end loop;
-					    for STEP in 1 .. 20 loop
-						exit when SUB_SMALL = CONST_VOID or else not (SUB_SMALL * P2_1 <= ACCURACY);
-						SUB_SMALL := SUB_SMALL * P2_1;
-					    end loop;
-					end if;
-				    else
-					SUB_SMALL := REAL_ONE;
-					if ACCURACY >= REAL_ONE then
-					    for STEP in 1 .. 64 loop
-						exit when SUB_SMALL = CONST_VOID or else not (SUB_SMALL * P2_16 <= ACCURACY);
-						SUB_SMALL := SUB_SMALL * P2_16;
-					    end loop;
-					    for STEP in 1 .. 20 loop
-						exit when SUB_SMALL = CONST_VOID or else not (SUB_SMALL * P2_1 <= ACCURACY);
-						SUB_SMALL := SUB_SMALL * P2_1;
-					    end loop;
-					else
-					    for STEP in 1 .. 64 loop
-						exit when SUB_SMALL = CONST_VOID or else (SUB_SMALL / P2_16 <= ACCURACY);
-						SUB_SMALL := SUB_SMALL / P2_16;
-					    end loop;
-					    for STEP in 1 .. 20 loop
-						exit when SUB_SMALL = CONST_VOID or else (SUB_SMALL <= ACCURACY);
-						SUB_SMALL := SUB_SMALL / P2_1;
-					    end loop;
-					end if;
-				    end if;
-				end;
+				SUB_SMALL := COMPUTE_POWER2_SMALL
+				    (ACCURACY, D(CD_IMPL_SMALL, GET_BASE_TYPE(NEW_TYPE_SPEC)));
 				if SUB_SMALL /= CONST_VOID then
 				    D(CD_IMPL_SMALL, NEW_TYPE_SPEC, SUB_SMALL);
 				end if;

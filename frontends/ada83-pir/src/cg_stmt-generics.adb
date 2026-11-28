@@ -15,6 +15,8 @@ with Lib_Binder;
 
 package body Cg_Stmt.Generics is
 
+   Tree_Uses_SS_Gen_Depth : Natural := 0;
+
    -- P3-5.3: True when Item is a DN_STUB whose body is inlined from Ctx.Gen_Subunits
    function Find_Gen_Subunit_Body (Ctx : Context; Item : TREE) return TREE is
    begin
@@ -691,6 +693,46 @@ package body Cg_Stmt.Generics is
          if Tree_Uses_SS (Ctx, D (SM_DECL_S, Node)) then
             return True;
          end if;
+      elsif K = DN_PACKAGE_DECL then
+         declare
+            UK : constant TREE := D (AS_UNIT_KIND, Node);
+         begin
+            if not Is_Void_Tree (UK) and then KIND (UK) = DN_INSTANTIATION then
+               if Tree_Uses_SS (Ctx, D (SM_DECL_S, UK)) then
+                  return True;
+               end if;
+               declare
+                  PID    : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, Node));
+                  ISpec  : constant TREE := (if not Is_Void_Tree (PID) then D (SM_SPEC, PID) else CONST_VOID);
+                  Gen_Id : constant TREE := Canonical_Def (Get_Name_Defn (D (AS_NAME, UK)));
+                  GB     : constant TREE := (if Tree_Uses_SS_Gen_Depth < 8 then Resolve_Generic_Body (Ctx, Gen_Id) else CONST_VOID);
+                  Hit    : Boolean := False;
+               begin
+                  if not Is_Void_Tree (ISpec) and then KIND (ISpec) = DN_PACKAGE_SPEC then
+                     if Tree_Uses_SS (Ctx, D (AS_DECL_S1, ISpec))
+                       or else Tree_Uses_SS (Ctx, D (AS_DECL_S2, ISpec))
+                     then
+                        return True;
+                     end if;
+                  end if;
+                  if not Is_Void_Tree (GB) then
+                     declare
+                        BB : constant TREE := (if KIND (GB) = DN_PACKAGE_BODY then D (AS_BODY, GB) else GB);
+                     begin
+                        if not Is_Void_Tree (BB) and then KIND (BB) = DN_BLOCK_BODY then
+                           Tree_Uses_SS_Gen_Depth := Tree_Uses_SS_Gen_Depth + 1;
+                           Hit := Tree_Uses_SS (Ctx, BB);
+                           Tree_Uses_SS_Gen_Depth := Tree_Uses_SS_Gen_Depth - 1;
+                           if Hit then
+                              return True;
+                           end if;
+                        end if;
+                     end;
+                  end if;
+               end;
+               return False;
+            end if;
+         end;
       elsif K = DN_PACKAGE_BODY then
          declare
             SN_P  : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, Node));
@@ -790,15 +832,25 @@ package body Cg_Stmt.Generics is
    is
       GL, IL : SEQ_TYPE;
       GD, ID : TREE;
+
+      function Pop_Next_Decl (L : in out SEQ_TYPE; Item : out TREE) return Boolean is
+      begin
+         while not IS_EMPTY (L) loop
+            POP (L, Item);
+            if not Is_Void_Tree (Item) and then KIND (Item) not in DN_PRAGMA | DN_USE then
+               return True;
+            end if;
+         end loop;
+         Item := CONST_VOID;
+         return False;
+      end Pop_Next_Decl;
    begin
       if Is_Void_Tree (Gen_DS) or else Is_Void_Tree (Inst_DS) then
          return;
       end if;
       GL := LIST (Gen_DS);
       IL := LIST (Inst_DS);
-      while not IS_EMPTY (GL) and then not IS_EMPTY (IL) loop
-         POP (GL, GD);
-         POP (IL, ID);
+      while Pop_Next_Decl (GL, GD) and then Pop_Next_Decl (IL, ID) loop
          case KIND (GD) is
             when DN_RENAMES_EXC_DECL | DN_RENAMES_OBJ_DECL =>
                if KIND (ID) = KIND (GD) then
@@ -916,21 +968,27 @@ package body Cg_Stmt.Generics is
             when DN_SUBPROG_ENTRY_DECL =>
                if KIND (ID) = DN_SUBPROG_ENTRY_DECL then
                   declare
-                     GN : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, GD));
-                     IN_N : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, ID));
+                     Raw_GN : constant TREE := D (AS_SOURCE_NAME, GD);
+                     GN     : constant TREE := Canonical_Def (Raw_GN);
+                     IN_N   : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, ID));
                   begin
-                     Ctx.Generic_Subst.Include (Tree_Key (GN), IN_N);
+                     if not Is_Void_Tree (GN) and then not Is_Void_Tree (IN_N) then
+                        Ctx.Generic_Subst.Include (Tree_Key (GN), IN_N);
+                        Ctx.Generic_Subst.Include (Tree_Key (Raw_GN), IN_N);
+                     end if;
                   end;
                end if;
             when DN_PACKAGE_DECL =>
                if KIND (ID) = DN_PACKAGE_DECL then
                   declare
-                     GN : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, GD));
-                     IN_N : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, ID));
-                     GSpec : constant TREE := D (SM_SPEC, GN);
-                     ISpec : constant TREE := D (SM_SPEC, IN_N);
+                     Raw_GN : constant TREE := D (AS_SOURCE_NAME, GD);
+                     GN     : constant TREE := Canonical_Def (Raw_GN);
+                     IN_N   : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, ID));
+                     GSpec  : constant TREE := D (SM_SPEC, GN);
+                     ISpec  : constant TREE := D (SM_SPEC, IN_N);
                   begin
                      Ctx.Generic_Subst.Include (Tree_Key (GN), IN_N);
+                     Ctx.Generic_Subst.Include (Tree_Key (Raw_GN), IN_N);
                      if not Is_Void_Tree (GSpec) and then KIND (GSpec) = DN_PACKAGE_SPEC
                        and then not Is_Void_Tree (ISpec) and then KIND (ISpec) = DN_PACKAGE_SPEC
                      then
@@ -1052,7 +1110,8 @@ package body Cg_Stmt.Generics is
    procedure Emit_Generic_Instantiation
      (Ctx        : in out Context;
       Inst_Decl  : TREE;
-      Export_All : Boolean)
+      Export_All : Boolean;
+      Has_Dyn    : in out Boolean)
    is
       Inst_Id  : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, Inst_Decl));
       Unit_K   : constant TREE := D (AS_UNIT_KIND, Inst_Decl);
@@ -1068,13 +1127,15 @@ package body Cg_Stmt.Generics is
          -- using local vs global storage matching the enclosing scope!
          if KIND (Inst_Decl) = DN_PACKAGE_DECL then
             declare
-               ISpec     : constant TREE := D (SM_SPEC, Inst_Id);
-               RTL_Glob  : constant Boolean := (Ctx.Cur_Subp_Key = 0) or else Ctx.Has_Stubs;
-               Dummy_Dyn : Boolean;
+               ISpec    : constant TREE := D (SM_SPEC, Inst_Id);
+               RTL_Glob : constant Boolean := (Ctx.Cur_Subp_Key = 0) or else Ctx.Has_Stubs;
+               Sub_Dyn  : Boolean;
             begin
                if not Is_Void_Tree (ISpec) and then KIND (ISpec) = DN_PACKAGE_SPEC then
-                  Emit_Decl_Items (Ctx, D (AS_DECL_S1, ISpec), Is_Global => RTL_Glob, Export_All => (Export_All and then RTL_Glob), Has_Dyn => Dummy_Dyn);
-                  Emit_Decl_Items (Ctx, D (AS_DECL_S2, ISpec), Is_Global => RTL_Glob, Export_All => False, Has_Dyn => Dummy_Dyn);
+                  Emit_Decl_Items (Ctx, D (AS_DECL_S1, ISpec), Is_Global => RTL_Glob, Export_All => (Export_All and then RTL_Glob), Has_Dyn => Sub_Dyn);
+                  if Sub_Dyn then Has_Dyn := True; end if;
+                  Emit_Decl_Items (Ctx, D (AS_DECL_S2, ISpec), Is_Global => RTL_Glob, Export_All => False, Has_Dyn => Sub_Dyn);
+                  if Sub_Dyn then Has_Dyn := True; end if;
                end if;
             end;
          end if;
@@ -1118,13 +1179,36 @@ package body Cg_Stmt.Generics is
                                      or else Lib_Binder.Decl_List_Requires_Body (D (AS_DECL_S2, D (SM_SPEC, Gen_Id)), Is_Private_Part => True))))
       then
          declare
-            GSym_U : Unbounded_String;
+            GSym_U   : Unbounded_String;
+            Flag_Ptr : Unbounded_String;
          begin
-            if Ctx.Gen_Elab_Owners.Contains (Gen_Key)
-              and then Ctx.Gen_Elab_Owners.Element (Gen_Key) = Ctx.Cur_Subp_Key
-              and then Ctx.Gen_Elab_Locals.Contains (Gen_Key)
-            then
-               Emit_Check_Elab_Flag_Ptr (Ctx, To_String (Ctx.Gen_Elab_Locals.Element (Gen_Key)), "gpe");
+            if Ctx.Gen_Elab_Owners.Contains (Gen_Key) then
+               declare
+                  GOwner : constant Unsigned_32 := Ctx.Gen_Elab_Owners.Element (Gen_Key);
+               begin
+                  if GOwner = Ctx.Cur_Subp_Key and then Ctx.Gen_Elab_Locals.Contains (Gen_Key) then
+                     Flag_Ptr := Ctx.Gen_Elab_Locals.Element (Gen_Key);
+                  elsif Ctx.Vars.Contains (Gen_Key)
+                    and then Ctx.Vars.Element (Gen_Key).Owner_Subp = GOwner
+                    and then Ctx.Vars.Element (Gen_Key).Captured_Slot > 0
+                  then
+                     declare
+                        FP : constant String := Emit_Captured_Slot_Ptr (Ctx, GOwner, Ctx.Vars.Element (Gen_Key).Captured_Slot);
+                     begin
+                        if FP /= "0" then
+                           declare
+                              LP : constant String := Next_Reg (Ctx.E, "gfp");
+                           begin
+                              Emit_Inst (Ctx.E, LP & " = load.ptr " & FP & ", align 8");
+                              Flag_Ptr := To_Unbounded_String (LP);
+                           end;
+                        end if;
+                     end;
+                  end if;
+               end;
+            end if;
+            if Length (Flag_Ptr) > 0 then
+               Emit_Check_Elab_Flag_Ptr (Ctx, To_String (Flag_Ptr), "gpe");
             else
                if Ctx.Gen_Elab_Flags.Contains (Gen_Key) then
                   GSym_U := Ctx.Gen_Elab_Flags.Element (Gen_Key);
@@ -1195,282 +1279,7 @@ package body Cg_Stmt.Generics is
          ADecls_N  : constant TREE := D (SM_DECL_S, Unit_K);
          ADecls    : SEQ_TYPE := (if Is_Void_Tree (ADecls_N) then MAKE else LIST (ADecls_N));
          FItem, ADecl : TREE;
-         Dummy_Dyn : Boolean;
-         -- Helper: LRM 12.3.1/12.3.4/12.3.5 runtime subtype constraint matching for generic formal vs actual
-         procedure Emit_Check_Subtypes_Match
-           (T1_In, T2_In : TREE;
-            Depth        : Natural := 0;
-            Is_Formal_Obj : Boolean := False)
-         is
-            T1 : constant TREE := Subst_Resolve_Type (Ctx, T1_In);
-            T2 : constant TREE := Subst_Resolve_Type (Ctx, T2_In);
-         begin
-            if not Ctx.Enable_Checks or else Is_Void_Tree (T1) or else Is_Void_Tree (T2) or else Depth > 4 then
-               return;
-            end if;
-            if T1 = T2 then
-               return;
-            end if;
-            -- LRM 12.3.1(4): an unconstrained formal IN OUT object accepts any actual subtype (constrained or unconstrained)
-            if Is_Formal_Obj and then KIND (T1) in DN_RECORD | DN_ARRAY | DN_ACCESS then
-               return;
-            end if;
-            if KIND (T1) in DN_INTEGER | DN_ENUMERATION and then KIND (T2) in DN_INTEGER | DN_ENUMERATION then
-               declare
-                  F1, L1, F2, L2 : Unbounded_String;
-                  C1  : constant String := Next_Reg (Ctx.E, "gm1");
-                  C2  : constant String := Next_Reg (Ctx.E, "gm2");
-                  Bad : constant String := Next_Reg (Ctx.E, "gmb");
-               begin
-                  Emit_Index_Bounds (Ctx, T1, F1, L1);
-                  Emit_Index_Bounds (Ctx, T2, F2, L2);
-                  Emit_Inst (Ctx.E, C1 & " = cmp_ne.i64 " & To_String (F1) & ", " & To_String (F2));
-                  Emit_Inst (Ctx.E, C2 & " = cmp_ne.i64 " & To_String (L1) & ", " & To_String (L2));
-                  Emit_Inst (Ctx.E, Bad & " = or.i8 " & C1 & ", " & C2);
-                  Emit_Check_Fail_If (Ctx, Bad);
-               end;
-            elsif KIND (T1) = DN_CONSTRAINED_ARRAY and then KIND (T2) = DN_CONSTRAINED_ARRAY then
-               declare
-                  TI1 : constant Type_Info := Get_Type_Info (Ctx, T1);
-                  TI2 : constant Type_Info := Get_Type_Info (Ctx, T2);
-                  ND  : constant Natural := Natural'Min (TI1.NDims, TI2.NDims);
-               begin
-                  for D_I in 1 .. ND loop
-                     declare
-                        F1, L1, F2, L2 : Unbounded_String;
-                        C1  : constant String := Next_Reg (Ctx.E, "ga1");
-                        C2  : constant String := Next_Reg (Ctx.E, "ga2");
-                        Bad : constant String := Next_Reg (Ctx.E, "gab");
-                     begin
-                        Emit_Index_Bounds (Ctx, TI1.Dims (D_I).Idx_Type, F1, L1);
-                        Emit_Index_Bounds (Ctx, TI2.Dims (D_I).Idx_Type, F2, L2);
-                        Emit_Inst (Ctx.E, C1 & " = cmp_ne.i64 " & To_String (F1) & ", " & To_String (F2));
-                        Emit_Inst (Ctx.E, C2 & " = cmp_ne.i64 " & To_String (L1) & ", " & To_String (L2));
-                        Emit_Inst (Ctx.E, Bad & " = or.i8 " & C1 & ", " & C2);
-                        Emit_Check_Fail_If (Ctx, Bad);
-                     end;
-                  end loop;
-                  Emit_Check_Subtypes_Match (TI1.Elem_Type, TI2.Elem_Type, Depth + 1);
-               end;
-            elsif KIND (T1) = DN_ARRAY and then KIND (T2) = DN_ARRAY then
-               declare
-                  IS1 : constant TREE := D (SM_INDEX_S, T1);
-                  IS2 : constant TREE := D (SM_INDEX_S, T2);
-               begin
-                  if not Is_Void_Tree (IS1) and then not Is_Void_Tree (IS2) then
-                     declare
-                        L1 : SEQ_TYPE := LIST (IS1);
-                        L2 : SEQ_TYPE := LIST (IS2);
-                        I1, I2 : TREE;
-                     begin
-                        while not IS_EMPTY (L1) and then not IS_EMPTY (L2) loop
-                           POP (L1, I1);
-                           POP (L2, I2);
-                           Emit_Check_Subtypes_Match (D (SM_TYPE_SPEC, I1), D (SM_TYPE_SPEC, I2), Depth + 1);
-                        end loop;
-                     end;
-                  end if;
-               end;
-               Emit_Check_Subtypes_Match (D (SM_COMP_TYPE, T1), D (SM_COMP_TYPE, T2), Depth + 1);
-            elsif KIND (T1) = DN_FLOAT and then KIND (T2) = DN_FLOAT then
-               declare
-                  A1 : constant TREE := D (SM_ACCURACY, T1);
-                  A2 : constant TREE := D (SM_ACCURACY, T2);
-                  R1 : constant TREE := D (SM_RANGE, T1);
-                  R2 : constant TREE := D (SM_RANGE, T2);
-               begin
-                  if not Is_Void_Tree (A1) and then not Is_Void_Tree (A2)
-                    and then Has_Static_Val (A1)
-                    and then Has_Static_Val (A2)
-                    and then Eval_Int64 (A1) /= Eval_Int64 (A2)
-                  then
-                     Emit_Raise_Tag (Ctx, Constraint_Error_Tag (Ctx));
-                     declare
-                        Unr : constant String := Next_Label (Ctx.E, "gf_u");
-                     begin
-                        Emit_Label (Ctx.E, Unr);
-                     end;
-                     return;
-                  end if;
-                  if not Is_Void_Tree (R1) and then KIND (R1) = DN_RANGE
-                    and then not Is_Void_Tree (R2) and then KIND (R2) = DN_RANGE
-                  then
-                     declare
-                        SR_PT, SR_Lo, SR_Hi : Unbounded_String;
-                        L1, H1, L2, H2      : Unbounded_String;
-                        N1  : constant String := Next_Reg (Ctx.E, "gfn1");
-                        N2  : constant String := Next_Reg (Ctx.E, "gfn2");
-                        BN  : constant String := Next_Reg (Ctx.E, "gfbn");
-                        NB  : constant String := Next_Reg (Ctx.E, "gfnb");
-                        C1  : constant String := Next_Reg (Ctx.E, "gf1");
-                        C2  : constant String := Next_Reg (Ctx.E, "gf2");
-                        Mis : constant String := Next_Reg (Ctx.E, "gfm");
-                        Bad : constant String := Next_Reg (Ctx.E, "gfb");
-                     begin
-                        -- P6-W7.9: Prefer Saved_Type_Ranges so dynamic float subtype bounds aren't re-evaluated!
-                        if Try_Load_Saved_Range (Ctx, T1, SR_PT, SR_Lo, SR_Hi) then
-                           L1 := To_Unbounded_String (Emit_Scalar_Coerce (Ctx, To_String (SR_Lo), To_String (SR_PT), "f64"));
-                           H1 := To_Unbounded_String (Emit_Scalar_Coerce (Ctx, To_String (SR_Hi), To_String (SR_PT), "f64"));
-                        else
-                           declare
-                              L1V : constant Expr_Val := Emit_Expr (Ctx, D (AS_EXP1, R1), T1);
-                              H1V : constant Expr_Val := Emit_Expr (Ctx, D (AS_EXP2, R1), T1);
-                           begin
-                              L1 := To_Unbounded_String (Emit_Scalar_Coerce (Ctx, To_String (L1V.Reg), To_String (L1V.Pir_Type), "f64"));
-                              H1 := To_Unbounded_String (Emit_Scalar_Coerce (Ctx, To_String (H1V.Reg), To_String (H1V.Pir_Type), "f64"));
-                           end;
-                        end if;
-                        if Try_Load_Saved_Range (Ctx, T2, SR_PT, SR_Lo, SR_Hi) then
-                           L2 := To_Unbounded_String (Emit_Scalar_Coerce (Ctx, To_String (SR_Lo), To_String (SR_PT), "f64"));
-                           H2 := To_Unbounded_String (Emit_Scalar_Coerce (Ctx, To_String (SR_Hi), To_String (SR_PT), "f64"));
-                        else
-                           declare
-                              L2V : constant Expr_Val := Emit_Expr (Ctx, D (AS_EXP1, R2), T2);
-                              H2V : constant Expr_Val := Emit_Expr (Ctx, D (AS_EXP2, R2), T2);
-                           begin
-                              L2 := To_Unbounded_String (Emit_Scalar_Coerce (Ctx, To_String (L2V.Reg), To_String (L2V.Pir_Type), "f64"));
-                              H2 := To_Unbounded_String (Emit_Scalar_Coerce (Ctx, To_String (H2V.Reg), To_String (H2V.Pir_Type), "f64"));
-                           end;
-                        end if;
-                        Emit_Inst (Ctx.E, N1 & " = fcmp_ogt.f64 " & To_String (L1) & ", " & To_String (H1));
-                        Emit_Inst (Ctx.E, N2 & " = fcmp_ogt.f64 " & To_String (L2) & ", " & To_String (H2));
-                        Emit_Inst (Ctx.E, BN & " = and.i8 " & N1 & ", " & N2);
-                        Emit_Inst (Ctx.E, NB & " = xor.i8 " & BN & ", 1");
-                        Emit_Inst (Ctx.E, C1 & " = fcmp_one.f64 " & To_String (L1) & ", " & To_String (L2));
-                        Emit_Inst (Ctx.E, C2 & " = fcmp_one.f64 " & To_String (H1) & ", " & To_String (H2));
-                        Emit_Inst (Ctx.E, Mis & " = or.i8 " & C1 & ", " & C2);
-                        Emit_Inst (Ctx.E, Bad & " = and.i8 " & Mis & ", " & NB);
-                        Emit_Check_Fail_If (Ctx, Bad);
-                     end;
-                  end if;
-               end;
-            elsif KIND (T1) = DN_FIXED and then KIND (T2) = DN_FIXED then
-               declare
-                  D1 : constant IEEE_Float_64 := Fixed_Delta (T1);
-                  D2 : constant IEEE_Float_64 := Fixed_Delta (T2);
-                  Sm1 : constant IEEE_Float_64 := Fixed_Small (T1);
-                  Sm2 : constant IEEE_Float_64 := Fixed_Small (T2);
-                  R1 : constant TREE := D (SM_RANGE, T1);
-                  R2 : constant TREE := D (SM_RANGE, T2);
-               begin
-                  if D1 /= D2 or else Sm1 /= Sm2 then
-                     Emit_Raise_Tag (Ctx, Constraint_Error_Tag (Ctx));
-                     declare
-                        Unr : constant String := Next_Label (Ctx.E, "gx_u");
-                     begin
-                        Emit_Label (Ctx.E, Unr);
-                     end;
-                     return;
-                  end if;
-                  if not Is_Void_Tree (R1) and then KIND (R1) = DN_RANGE
-                    and then not Is_Void_Tree (R2) and then KIND (R2) = DN_RANGE
-                  then
-                     declare
-                        SR_PT, SR_Lo, SR_Hi : Unbounded_String;
-                        L1, H1, L2, H2      : Unbounded_String;
-                        N1  : constant String := Next_Reg (Ctx.E, "gxn1");
-                        N2  : constant String := Next_Reg (Ctx.E, "gxn2");
-                        BN  : constant String := Next_Reg (Ctx.E, "gxbn");
-                        NB  : constant String := Next_Reg (Ctx.E, "gxnb");
-                        C1  : constant String := Next_Reg (Ctx.E, "gx1");
-                        C2  : constant String := Next_Reg (Ctx.E, "gx2");
-                        Mis : constant String := Next_Reg (Ctx.E, "gxm");
-                        Bad : constant String := Next_Reg (Ctx.E, "gxb");
-                     begin
-                        if Try_Load_Saved_Range (Ctx, T1, SR_PT, SR_Lo, SR_Hi) then
-                           L1 := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (SR_Lo), To_String (SR_PT), "i64"));
-                           H1 := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (SR_Hi), To_String (SR_PT), "i64"));
-                        else
-                           declare
-                              L1V : constant Expr_Val := Emit_Expr (Ctx, D (AS_EXP1, R1), T1);
-                              H1V : constant Expr_Val := Emit_Expr (Ctx, D (AS_EXP2, R1), T1);
-                           begin
-                              L1 := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (L1V.Reg), To_String (L1V.Pir_Type), "i64"));
-                              H1 := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (H1V.Reg), To_String (H1V.Pir_Type), "i64"));
-                           end;
-                        end if;
-                        if Try_Load_Saved_Range (Ctx, T2, SR_PT, SR_Lo, SR_Hi) then
-                           L2 := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (SR_Lo), To_String (SR_PT), "i64"));
-                           H2 := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (SR_Hi), To_String (SR_PT), "i64"));
-                        else
-                           declare
-                              L2V : constant Expr_Val := Emit_Expr (Ctx, D (AS_EXP1, R2), T2);
-                              H2V : constant Expr_Val := Emit_Expr (Ctx, D (AS_EXP2, R2), T2);
-                           begin
-                              L2 := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (L2V.Reg), To_String (L2V.Pir_Type), "i64"));
-                              H2 := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (H2V.Reg), To_String (H2V.Pir_Type), "i64"));
-                           end;
-                        end if;
-                        Emit_Inst (Ctx.E, N1 & " = cmp_gt_s.i64 " & To_String (L1) & ", " & To_String (H1));
-                        Emit_Inst (Ctx.E, N2 & " = cmp_gt_s.i64 " & To_String (L2) & ", " & To_String (H2));
-                        Emit_Inst (Ctx.E, BN & " = and.i8 " & N1 & ", " & N2);
-                        Emit_Inst (Ctx.E, NB & " = xor.i8 " & BN & ", 1");
-                        Emit_Inst (Ctx.E, C1 & " = cmp_ne.i64 " & To_String (L1) & ", " & To_String (L2));
-                        Emit_Inst (Ctx.E, C2 & " = cmp_ne.i64 " & To_String (H1) & ", " & To_String (H2));
-                        Emit_Inst (Ctx.E, Mis & " = or.i8 " & C1 & ", " & C2);
-                        Emit_Inst (Ctx.E, Bad & " = and.i8 " & Mis & ", " & NB);
-                        Emit_Check_Fail_If (Ctx, Bad);
-                     end;
-                  end if;
-               end;
-            elsif KIND (T1) = DN_CONSTRAINED_RECORD and then KIND (T2) = DN_CONSTRAINED_RECORD then
-               declare
-                  S1 : constant TREE := D (SM_NORMALIZED_DSCRMT_S, T1);
-                  S2 : constant TREE := D (SM_NORMALIZED_DSCRMT_S, T2);
-               begin
-                  if not Is_Void_Tree (S1) and then not Is_Void_Tree (S2) then
-                     declare
-                        L1 : SEQ_TYPE := LIST (S1);
-                        L2 : SEQ_TYPE := LIST (S2);
-                        E1, E2 : TREE;
-                        D_Idx  : Natural := 0;
-                     begin
-                        while not IS_EMPTY (L1) and then not IS_EMPTY (L2) loop
-                           POP (L1, E1);
-                           POP (L2, E2);
-                           D_Idx := D_Idx + 1;
-                           declare
-                              I1, I2 : Unbounded_String;
-                              Bad    : constant String := Next_Reg (Ctx.E, "grb");
-                           begin
-                              if not Try_Load_Saved_Disc_I64 (Ctx, T1, D_Idx, Subst_Tree (Ctx, D (SM_EXP_TYPE, E1)), I1) then
-                                 declare
-                                    V1 : constant Expr_Val := Emit_Expr (Ctx, E1);
-                                 begin
-                                    I1 := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (V1.Reg), To_String (V1.Pir_Type), V1.Ada_Type));
-                                 end;
-                              end if;
-                              if not Try_Load_Saved_Disc_I64 (Ctx, T2, D_Idx, Subst_Tree (Ctx, D (SM_EXP_TYPE, E2)), I2) then
-                                 declare
-                                    V2 : constant Expr_Val := Emit_Expr (Ctx, E2);
-                                 begin
-                                    I2 := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (V2.Reg), To_String (V2.Pir_Type), V2.Ada_Type));
-                                 end;
-                              end if;
-                              Emit_Inst (Ctx.E, Bad & " = cmp_ne.i64 " & To_String (I1) & ", " & To_String (I2));
-                              Emit_Check_Fail_If (Ctx, Bad);
-                           end;
-                        end loop;
-                     end;
-                  end if;
-               end;
-            elsif KIND (T1) in DN_ACCESS | DN_CONSTRAINED_ACCESS
-              and then KIND (T2) in DN_ACCESS | DN_CONSTRAINED_ACCESS
-            then
-               Emit_Check_Subtypes_Match (D (SM_DESIG_TYPE, T1), D (SM_DESIG_TYPE, T2), Depth + 1);
-            elsif (KIND (T1) = DN_CONSTRAINED_ARRAY and then KIND (T2) = DN_ARRAY)
-              or else (KIND (T1) = DN_ARRAY and then KIND (T2) = DN_CONSTRAINED_ARRAY)
-              or else (KIND (T1) = DN_CONSTRAINED_RECORD and then KIND (T2) = DN_RECORD)
-              or else (KIND (T1) = DN_RECORD and then KIND (T2) = DN_CONSTRAINED_RECORD)
-            then
-               Emit_Raise_Tag (Ctx, Constraint_Error_Tag (Ctx));
-               declare
-                  Unr : constant String := Next_Label (Ctx.E, "gm_u");
-               begin
-                  Emit_Label (Ctx.E, Unr);
-               end;
-            end if;
-         end Emit_Check_Subtypes_Match;
+         Sub_Dyn   : Boolean;
       begin
          Ctx.Gen_Inst_Tag := Saved_Tag & "_gi" & Tree_Key_Str (Inst_Id);
          Ctx.Gen_Body_Nested_Gens.Clear;
@@ -1558,8 +1367,7 @@ package body Cg_Stmt.Generics is
             Exp_Glob : constant Boolean := (Export_All and then Ctx.Cur_Subp_Key = 0);
             Assoc_S  : constant TREE := D (AS_GENERAL_ASSOC_S, Unit_K);
             Pos_Cnt  : Natural := 0;
-            Named_Arr : array (1 .. 64) of Unbounded_String;
-            Named_Cnt : Natural := 0;
+            Named_Vec : Str_Vecs.Vector;
 
             function Is_Formal_Explicit (F_Id : TREE; Param_Idx : Natural) return Boolean is
                FN : constant String := Sym_Name (F_Id);
@@ -1567,8 +1375,8 @@ package body Cg_Stmt.Generics is
                if Param_Idx <= Pos_Cnt then
                   return True;
                end if;
-               for NI in 1 .. Named_Cnt loop
-                  if To_String (Named_Arr (NI)) = FN then
+               for NS of Named_Vec loop
+                  if To_String (NS) = FN then
                      return True;
                   end if;
                end loop;
@@ -1579,8 +1387,8 @@ package body Cg_Stmt.Generics is
                F_Id  : TREE;
                ADecl : TREE;
             end record;
-            Def_Ins  : array (1 .. 64) of Def_In_Item;
-            Def_Cnt  : Natural := 0;
+            package Def_In_Vecs is new Ada.Containers.Vectors (Natural, Def_In_Item);
+            Def_Ins : Def_In_Vecs.Vector;
             type Deferred_Match_Pair is record
                T1    : TREE;
                T2    : TREE;
@@ -1603,9 +1411,8 @@ package body Cg_Stmt.Generics is
                         declare
                            Ch : constant TREE := D (AS_USED_NAME, AI);
                         begin
-                           if not Is_Void_Tree (Ch) and then Named_Cnt < Named_Arr'Last then
-                              Named_Cnt := Named_Cnt + 1;
-                              Named_Arr (Named_Cnt) := To_Unbounded_String (Sym_Name (Ch));
+                           if not Is_Void_Tree (Ch) then
+                              Named_Vec.Append (To_Unbounded_String (Sym_Name (Ch)));
                            end if;
                         end;
                      elsif not Saw_Named then
@@ -1633,12 +1440,12 @@ package body Cg_Stmt.Generics is
                            declare
                               A_Id : constant TREE := HEAD (LIST (D (AS_SOURCE_NAME_S, ADecl)));
                            begin
-                              if Is_Formal_Explicit (F_Id, P_Idx) or else Def_Cnt >= Def_Ins'Last then
-                                 Emit_Decl_Items (Ctx, CONST_VOID, Is_Global => Gen_Is_Global, Export_All => Exp_Glob, Has_Dyn => Dummy_Dyn, Only_Item => ADecl);
+                              if Is_Formal_Explicit (F_Id, P_Idx) then
+                                 Emit_Decl_Items (Ctx, CONST_VOID, Is_Global => Gen_Is_Global, Export_All => Exp_Glob, Has_Dyn => Sub_Dyn, Only_Item => ADecl);
+                                 if Sub_Dyn then Has_Dyn := True; end if;
                                  Ctx.Generic_Subst.Include (Tree_Key (Canonical_Def (F_Id)), Canonical_Def (A_Id));
                               else
-                                 Def_Cnt := Def_Cnt + 1;
-                                 Def_Ins (Def_Cnt) := (F_Id => F_Id, ADecl => ADecl);
+                                 Def_Ins.Append ((F_Id => F_Id, ADecl => ADecl));
                               end if;
                            end;
                         end if;
@@ -1654,7 +1461,8 @@ package body Cg_Stmt.Generics is
                         POP (ADecls, ADecl);
                         P_Idx := P_Idx + 1;
                         if KIND (ADecl) = DN_RENAMES_OBJ_DECL then
-                           Emit_Decl_Items (Ctx, CONST_VOID, Is_Global => Gen_Is_Global, Export_All => Exp_Glob, Has_Dyn => Dummy_Dyn, Only_Item => ADecl);
+                           Emit_Decl_Items (Ctx, CONST_VOID, Is_Global => Gen_Is_Global, Export_All => Exp_Glob, Has_Dyn => Sub_Dyn, Only_Item => ADecl);
+                           if Sub_Dyn then Has_Dyn := True; end if;
                            declare
                               A_Id : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, ADecl));
                            begin
@@ -1667,7 +1475,8 @@ package body Cg_Stmt.Generics is
                else
                   POP (ADecls, ADecl);
                   P_Idx := P_Idx + 1;
-                  Emit_Decl_Items (Ctx, CONST_VOID, Is_Global => Gen_Is_Global, Export_All => Exp_Glob, Has_Dyn => Dummy_Dyn, Only_Item => ADecl);
+                  Emit_Decl_Items (Ctx, CONST_VOID, Is_Global => Gen_Is_Global, Export_All => Exp_Glob, Has_Dyn => Sub_Dyn, Only_Item => ADecl);
+                  if Sub_Dyn then Has_Dyn := True; end if;
                   if KIND (FItem) = DN_TYPE_DECL and then KIND (ADecl) = DN_SUBTYPE_DECL then
                      declare
                         F_Tid : constant TREE := D (AS_SOURCE_NAME, FItem);
@@ -1678,15 +1487,15 @@ package body Cg_Stmt.Generics is
                         -- Defer subtype match checks until Pass B binds any defaulted IN formals used in formal type constraints!
                         if not Is_Void_Tree (F_Ts) and then not Is_Void_Tree (A_Ts) then
                            if KIND (F_Ts) in DN_ARRAY | DN_CONSTRAINED_ARRAY | DN_ACCESS | DN_CONSTRAINED_ACCESS then
-                              if Def_Cnt > 0 then
+                              if not Def_Ins.Is_Empty then
                                  Def_Matches.Append ((T1 => F_Ts, T2 => A_Ts, Sub => Ctx.Generic_Subst));
                               else
-                                 Emit_Check_Subtypes_Match (F_Ts, A_Ts);
+                                 Emit_Subtypes_Match_Check (Ctx, F_Ts, A_Ts, For_Generic => True);
                               end if;
                            elsif KIND (F_Ts) in DN_PRIVATE | DN_L_PRIVATE then
                               declare
                                  F_DS : constant TREE := D (SM_DISCRIMINANT_S, F_Ts);
-                                 A_BT : constant TREE := Base_Type_Spec (Resolve_Type_Spec (A_Ts));
+                                 A_BT : constant TREE := Subst_Base_Type (Ctx, A_Ts);
                                  A_DS : constant TREE :=
                                    (if not Is_Void_Tree (A_BT) and then KIND (A_BT) in DN_RECORD | DN_PRIVATE | DN_L_PRIVATE
                                     then D (SM_DISCRIMINANT_S, A_BT) else CONST_VOID);
@@ -1714,10 +1523,10 @@ package body Cg_Stmt.Generics is
                                           end if;
                                           POP (FNS, FID);
                                           POP (ANS, AID);
-                                          if Def_Cnt > 0 then
+                                          if not Def_Ins.Is_Empty then
                                              Def_Matches.Append ((T1 => D (SM_OBJ_TYPE, FID), T2 => D (SM_OBJ_TYPE, AID), Sub => Ctx.Generic_Subst));
                                           else
-                                             Emit_Check_Subtypes_Match (D (SM_OBJ_TYPE, FID), D (SM_OBJ_TYPE, AID));
+                                             Emit_Subtypes_Match_Check (Ctx, D (SM_OBJ_TYPE, FID), D (SM_OBJ_TYPE, AID), For_Generic => True);
                                           end if;
                                           Ctx.Generic_Subst.Include (Tree_Key (Canonical_Def (FID)), Canonical_Def (AID));
                                           Ctx.Generic_Subst.Include (Tree_Key (FID), Canonical_Def (AID));
@@ -1776,16 +1585,18 @@ package body Cg_Stmt.Generics is
             -- Emit remaining trailing ADecls (if any)
             while not IS_EMPTY (ADecls) loop
                POP (ADecls, ADecl);
-               Emit_Decl_Items (Ctx, CONST_VOID, Is_Global => Gen_Is_Global, Export_All => Exp_Glob, Has_Dyn => Dummy_Dyn, Only_Item => ADecl);
+               Emit_Decl_Items (Ctx, CONST_VOID, Is_Global => Gen_Is_Global, Export_All => Exp_Glob, Has_Dyn => Sub_Dyn, Only_Item => ADecl);
+               if Sub_Dyn then Has_Dyn := True; end if;
             end loop;
 
             -- Pass B: emit defaulted generic IN formal parameters in declaration order!
-            for DI in 1 .. Def_Cnt loop
-               Emit_Decl_Items (Ctx, CONST_VOID, Is_Global => Gen_Is_Global, Export_All => Exp_Glob, Has_Dyn => Dummy_Dyn, Only_Item => Def_Ins (DI).ADecl);
+            for Def_Item of Def_Ins loop
+               Emit_Decl_Items (Ctx, CONST_VOID, Is_Global => Gen_Is_Global, Export_All => Exp_Glob, Has_Dyn => Sub_Dyn, Only_Item => Def_Item.ADecl);
+               if Sub_Dyn then Has_Dyn := True; end if;
                declare
-                  A_Id : constant TREE := HEAD (LIST (D (AS_SOURCE_NAME_S, Def_Ins (DI).ADecl)));
+                  A_Id : constant TREE := HEAD (LIST (D (AS_SOURCE_NAME_S, Def_Item.ADecl)));
                begin
-                  Ctx.Generic_Subst.Include (Tree_Key (Canonical_Def (Def_Ins (DI).F_Id)), Canonical_Def (A_Id));
+                  Ctx.Generic_Subst.Include (Tree_Key (Canonical_Def (Def_Item.F_Id)), Canonical_Def (A_Id));
                end;
             end loop;
 
@@ -1796,14 +1607,14 @@ package body Cg_Stmt.Generics is
                begin
                   for DM of Def_Matches loop
                      Ctx.Generic_Subst := DM.Sub;
-                     for DI in 1 .. Def_Cnt loop
+                     for Def_Item of Def_Ins loop
                         declare
-                           A_Id : constant TREE := HEAD (LIST (D (AS_SOURCE_NAME_S, Def_Ins (DI).ADecl)));
+                           A_Id : constant TREE := HEAD (LIST (D (AS_SOURCE_NAME_S, Def_Item.ADecl)));
                         begin
-                           Ctx.Generic_Subst.Include (Tree_Key (Canonical_Def (Def_Ins (DI).F_Id)), Canonical_Def (A_Id));
+                           Ctx.Generic_Subst.Include (Tree_Key (Canonical_Def (Def_Item.F_Id)), Canonical_Def (A_Id));
                         end;
                      end loop;
-                     Emit_Check_Subtypes_Match (DM.T1, DM.T2);
+                     Emit_Subtypes_Match_Check (Ctx, DM.T1, DM.T2, For_Generic => True);
                   end loop;
                   Ctx.Generic_Subst := Full_Sub;
                end;
@@ -1836,8 +1647,10 @@ package body Cg_Stmt.Generics is
                   Ctx.Cur_Task_Group_Id := Pkg_Gid;
                end if;
                if not Is_Void_Tree (ISpec) and then KIND (ISpec) = DN_PACKAGE_SPEC then
-                  Emit_Decl_Items (Ctx, D (AS_DECL_S1, ISpec), Is_Global => Gen_Is_Global, Export_All => Export_All, Has_Dyn => Dummy_Dyn);
-                  Emit_Decl_Items (Ctx, D (AS_DECL_S2, ISpec), Is_Global => Gen_Is_Global, Export_All => Export_All, Has_Dyn => Dummy_Dyn);
+                  Emit_Decl_Items (Ctx, D (AS_DECL_S1, ISpec), Is_Global => Gen_Is_Global, Export_All => Export_All, Has_Dyn => Sub_Dyn);
+                  if Sub_Dyn then Has_Dyn := True; end if;
+                  Emit_Decl_Items (Ctx, D (AS_DECL_S2, ISpec), Is_Global => Gen_Is_Global, Export_All => Export_All, Has_Dyn => Sub_Dyn);
+                  if Sub_Dyn then Has_Dyn := True; end if;
                   -- P3-5.9: Preserve any spec-level exception tags declared inside ISpec for the enclosing generic body!
                   if Saved_In_GB then
                      for C in Ctx.Gen_Local_Exc_Tags.Iterate loop
@@ -2011,6 +1824,7 @@ package body Cg_Stmt.Generics is
                        Is_Global  => Gen_Is_Global,
                        Export_All => Export_All,
                        Has_Dyn    => Sub_Dyn);
+                     if Sub_Dyn then Has_Dyn := True; end if;
                      -- Snapshot outer generic body Exc_Tags, Vars, and Subps for any nested generics declared/bodied inside this generic
                      if not Ctx.Gen_Body_Nested_Gens.Is_Empty then
                         declare

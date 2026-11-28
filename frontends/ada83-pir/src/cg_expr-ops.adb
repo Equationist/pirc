@@ -44,6 +44,99 @@ package body Cg_Expr.Ops is
    end Widen_Int_Arith_Type;
 
    -- Emit a built-in operator call (from DN_BLTN_OPERATOR_ID)
+   function Emit_Bool_Array_Logic_Op
+     (Ctx      : in out Context;
+      Op_Pos   : Integer;
+      L        : Expr_Val;
+      R_V      : Expr_Val;
+      Is_Unary : Boolean;
+      Res_Type : TREE) return Expr_Val
+   is
+      Res            : Expr_Val;
+      F1, L1, F2, L2 : Unbounded_String;
+      Buf            : Unbounded_String;
+      L_H            : constant String := Next_Label (Ctx.E, "al_h");
+      L_B            : constant String := Next_Label (Ctx.E, "al_b");
+      L_E            : constant String := Next_Label (Ctx.E, "al_e");
+      IR             : constant String := Next_Reg (Ctx.E, "ali");
+      Cnd            : constant String := Next_Reg (Ctx.E, "alc");
+      Q1             : constant String := Next_Reg (Ctx.E, "aq1");
+      QD             : constant String := Next_Reg (Ctx.E, "aqd");
+      B1             : constant String := Next_Reg (Ctx.E, "ab1");
+      BO             : constant String := Next_Reg (Ctx.E, "abo");
+      Nx             : constant String := Next_Reg (Ctx.E, "anx");
+      BT             : constant TREE := Subst_Base_Type (Ctx, L.Ada_Type);
+      CompT          : constant TREE :=
+        (if not Is_Void_Tree (BT) and then KIND (BT) in DN_ARRAY | DN_CONSTRAINED_ARRAY
+         then Subst_Tree (Ctx, D (SM_COMP_TYPE, BT)) else CONST_VOID);
+      ETI            : constant Type_Info := Get_Type_Info (Ctx, CompT);
+      EP             : constant String := (if not Is_Void_Tree (CompT) then To_String (ETI.Pir_Type) else "i8");
+      EAl            : constant Natural := (if not Is_Void_Tree (CompT) then Natural'Max (1, ETI.Align) else 1);
+      ESz            : constant Natural := (if not Is_Void_Tree (CompT) then Natural'Max (1, ETI.Byte_Size) else 1);
+      Byt64          : constant String := Next_Reg (Ctx.E, "aby");
+      Off64          : constant String := Next_Reg (Ctx.E, "aof");
+   begin
+      Get_Array_Dim_Bounds (Ctx, L, 1, F1, L1);
+      declare
+         Len1 : constant String := Emit_Dim_Len_I64 (Ctx, To_String (F1), To_String (L1));
+      begin
+         if not Is_Unary then
+            Get_Array_Dim_Bounds (Ctx, R_V, 1, F2, L2);
+            declare
+               Len2 : constant String := Emit_Dim_Len_I64 (Ctx, To_String (F2), To_String (L2));
+               Lne  : constant String := Next_Reg (Ctx.E, "alne");
+            begin
+               if Ctx.Enable_Checks then
+                  Emit_Inst (Ctx.E, Lne & " = cmp_ne.i64 " & Len1 & ", " & Len2);
+                  Emit_Check_Fail_If (Ctx, Lne);
+               end if;
+            end;
+         end if;
+         Emit_Inst (Ctx.E, Byt64 & " = mul.i64 " & Len1 & ", " & Img (ESz));
+         Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", Byt64 & ", " & Img (EAl), "ptr", Buf);
+         Emit_Term (Ctx.E, "jmp " & L_H & "(0)");
+         Emit_Label (Ctx.E, L_H, IR & ": i64");
+         Emit_Inst (Ctx.E, Cnd & " = cmp_lt_s.i64 " & IR & ", " & Len1);
+         Emit_Term (Ctx.E, "br " & Cnd & ", " & L_B & ", " & L_E);
+         Emit_Label (Ctx.E, L_B);
+         Emit_Inst (Ctx.E, Off64 & " = mul.i64 " & IR & ", " & Img (ESz));
+         Emit_Inst (Ctx.E, Q1 & " = ptr_add.i64 " & To_String (L.Reg) & ", " & Off64 & " [inbounds]");
+         Emit_Inst (Ctx.E, QD & " = ptr_add.i64 " & To_String (Buf) & ", " & Off64 & " [inbounds]");
+         Emit_Inst (Ctx.E, B1 & " = load." & EP & " " & Q1 & ", align " &
+           Img (Natural'Max (1, Natural'Min (EAl, (if L.Align > 0 then L.Align else EAl)))));
+         if Is_Unary then
+            Emit_Inst (Ctx.E, BO & " = xor." & EP & " " & B1 & ", 1");
+         else
+            declare
+               Q2   : constant String := Next_Reg (Ctx.E, "aq2");
+               B2   : constant String := Next_Reg (Ctx.E, "ab2");
+               BOpc : constant String := (if Op_Pos = 0 then "and." & EP elsif Op_Pos = 1 then "or." & EP else "xor." & EP);
+            begin
+               Emit_Inst (Ctx.E, Q2 & " = ptr_add.i64 " & To_String (R_V.Reg) & ", " & Off64 & " [inbounds]");
+               Emit_Inst (Ctx.E, B2 & " = load." & EP & " " & Q2 & ", align " &
+                 Img (Natural'Max (1, Natural'Min (EAl, (if R_V.Align > 0 then R_V.Align else EAl)))));
+               Emit_Inst (Ctx.E, BO & " = " & BOpc & " " & B1 & ", " & B2);
+            end;
+         end if;
+         if not Is_Void_Tree (CompT) then
+            Emit_Range_Check (Ctx, BO, EP, CompT);
+         end if;
+         Emit_Inst (Ctx.E, "store." & EP & " " & BO & ", " & QD & ", align " & Img (EAl));
+         Emit_Inst (Ctx.E, Nx & " = add.i64 " & IR & ", 1 [unsafe_s]");
+         Emit_Term (Ctx.E, "jmp " & L_H & "(" & Nx & ")");
+         Emit_Label (Ctx.E, L_E);
+         Res.Kind           := EK_Slice;
+         Res.Reg            := Buf;
+         Res.Pir_Type       := To_Unbounded_String ("ptr");
+         Res.Ada_Type       := Res_Type;
+         Res.Align          := EAl;
+         Res.NDims          := 1;
+         Res.First_Regs (1) := F1;
+         Res.Last_Regs (1)  := L1;
+         return Res;
+      end;
+   end Emit_Bool_Array_Logic_Op;
+
    function Emit_Builtin_Op
      (Ctx        : in out Context;
       Op_Id      : TREE;
@@ -83,65 +176,7 @@ package body Cg_Expr.Ops is
             Res.Pir_Type := V.Pir_Type;
             if Op_Pos = 3 then -- NOT
                if Is_Array_Type (V.Ada_Type) then
-                  -- 1D Boolean array NOT (element-wise on Secondary Stack)
-                  declare
-                     F1, L1 : Unbounded_String;
-                     Buf_U  : Unbounded_String;
-                     L_Hdr  : constant String := Next_Label (Ctx.E, "not_h");
-                     L_Bdy  : constant String := Next_Label (Ctx.E, "not_b");
-                     L_End  : constant String := Next_Label (Ctx.E, "not_e");
-                     IR     : constant String := Next_Reg (Ctx.E, "ni");
-                     Cnd    : constant String := Next_Reg (Ctx.E, "nc");
-                     SP     : constant String := Next_Reg (Ctx.E, "nsp");
-                     DP     : constant String := Next_Reg (Ctx.E, "ndp");
-                     BV     : constant String := Next_Reg (Ctx.E, "nbv");
-                     NV     : constant String := Next_Reg (Ctx.E, "nnv");
-                     Nx     : constant String := Next_Reg (Ctx.E, "nnx");
-                  begin
-                     Get_Array_Dim_Bounds (Ctx, V, 1, F1, L1);
-                     declare
-                        BT    : constant TREE := Base_Type_Spec (V.Ada_Type);
-                        CompT : constant TREE := (if not Is_Void_Tree (BT) and then KIND (BT) in DN_ARRAY | DN_CONSTRAINED_ARRAY
-                                                  then Subst_Tree (Ctx, D (SM_COMP_TYPE, BT)) else CONST_VOID);
-                        ETI   : constant Type_Info := Get_Type_Info (Ctx, CompT);
-                        EP    : constant String := (if not Is_Void_Tree (CompT) then To_String (ETI.Pir_Type) else "i8");
-                        EAl   : constant Natural := (if not Is_Void_Tree (CompT) then Natural'Max (1, ETI.Align) else 1);
-                        ESz   : constant Natural := (if not Is_Void_Tree (CompT) then Natural'Max (1, ETI.Byte_Size) else 1);
-                        Len64 : constant String := Emit_Dim_Len_I64 (Ctx, To_String (F1), To_String (L1));
-                        Byt64 : constant String := Next_Reg (Ctx.E, "nb64");
-                        Off64 : constant String := Next_Reg (Ctx.E, "nof");
-                     begin
-                        Emit_Inst (Ctx.E, Byt64 & " = mul.i64 " & Len64 & ", " & Img (ESz));
-                        Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", Byt64 & ", " & Img (EAl), "ptr", Buf_U);
-                        Emit_Term (Ctx.E, "jmp " & L_Hdr & "(0)");
-                        Emit_Label (Ctx.E, L_Hdr, IR & ": i64");
-                        Emit_Inst (Ctx.E, Cnd & " = cmp_lt_s.i64 " & IR & ", " & Len64);
-                        Emit_Term (Ctx.E, "br " & Cnd & ", " & L_Bdy & ", " & L_End);
-                        Emit_Label (Ctx.E, L_Bdy);
-                        Emit_Inst (Ctx.E, Off64 & " = mul.i64 " & IR & ", " & Img (ESz));
-                        Emit_Inst (Ctx.E, SP & " = ptr_add.i64 " & To_String (V.Reg) & ", " & Off64 & " [inbounds]");
-                        Emit_Inst (Ctx.E, DP & " = ptr_add.i64 " & To_String (Buf_U) & ", " & Off64 & " [inbounds]");
-                        Emit_Inst (Ctx.E, BV & " = load." & EP & " " & SP & ", align " &
-                          Img (Natural'Max (1, Natural'Min (EAl, (if V.Align > 0 then V.Align else EAl)))));
-                        Emit_Inst (Ctx.E, NV & " = xor." & EP & " " & BV & ", 1");
-                        if not Is_Void_Tree (CompT) then
-                           Emit_Range_Check (Ctx, NV, EP, CompT);
-                        end if;
-                        Emit_Inst (Ctx.E, "store." & EP & " " & NV & ", " & DP & ", align " & Img (EAl));
-                        Emit_Inst (Ctx.E, Nx & " = add.i64 " & IR & ", 1 [unsafe_s]");
-                        Emit_Term (Ctx.E, "jmp " & L_Hdr & "(" & Nx & ")");
-                        Emit_Label (Ctx.E, L_End);
-                        Res.Kind           := EK_Slice;
-                        Res.Reg            := Buf_U;
-                        Res.Pir_Type       := To_Unbounded_String ("ptr");
-                        Res.Ada_Type       := Res_Type;
-                        Res.Align          := EAl;
-                        Res.NDims          := 1;
-                        Res.First_Regs (1) := F1;
-                        Res.Last_Regs (1)  := L1;
-                        return Res;
-                     end;
-                  end;
+                  return Emit_Bool_Array_Logic_Op (Ctx, Op_Pos, V, V, Is_Unary => True, Res_Type => Res_Type);
                end if;
                Emit_Inst (Ctx.E, R & " = xor." & PT & " " & To_String (V.Reg) & ", 1");
                Res.Reg := To_Unbounded_String (R);
@@ -831,36 +866,13 @@ package body Cg_Expr.Ops is
                                        DTI  : constant Type_Info := Get_Type_Info (Ctx, DT_A);
                                        DAl  : constant Natural := (if Align_Override > 0 then Align_Override else 8);
                                        DV64 : constant String := Emit_Load_Field_I64 (Ctx, P1_Reg, To_String (VTI.Pir_Type), DFE, DT_A, DTI, Max_Align => DAl);
-                                       VL   : SEQ_TYPE := LIST (D (AS_VARIANT_S, VP));
-                                       VN   : TREE;
-                                       L_VEnd : constant String := Next_Label (Ctx.E, "vpe");
+                                       procedure Handle_Var (C : in out Context; VCL : TREE) is
+                                       begin
+                                          Check_Comp_List (VCL);
+                                       end Handle_Var;
+                                       procedure Dispatch_V is new Emit_Dispatch_Variant_Part (On_Variant => Handle_Var);
                                     begin
-                                       while not IS_EMPTY (VL) loop
-                                          POP (VL, VN);
-                                          if KIND (VN) = DN_VARIANT then
-                                             declare
-                                                Has_Others : Boolean := False;
-                                                Hit        : constant String :=
-                                                  Emit_Variant_Choice_Match (Ctx, DV64, DT_A, D (AS_CHOICE_S, VN), Has_Others);
-                                                L_Hit      : constant String := Next_Label (Ctx.E, "vh");
-                                                L_Nxt      : constant String := Next_Label (Ctx.E, "vn");
-                                             begin
-                                                if Has_Others then
-                                                   Check_Comp_List (D (AS_COMP_LIST, VN));
-                                                   Emit_Term (Ctx.E, "jmp " & L_VEnd);
-                                                   Emit_Label (Ctx.E, L_Nxt);
-                                                elsif Hit'Length > 0 then
-                                                   Emit_Term (Ctx.E, "br " & Hit & ", " & L_Hit & ", " & L_Nxt);
-                                                   Emit_Label (Ctx.E, L_Hit);
-                                                   Check_Comp_List (D (AS_COMP_LIST, VN));
-                                                   Emit_Term (Ctx.E, "jmp " & L_VEnd);
-                                                   Emit_Label (Ctx.E, L_Nxt);
-                                                end if;
-                                             end;
-                                          end if;
-                                       end loop;
-                                       Emit_Term (Ctx.E, "jmp " & L_VEnd);
-                                       Emit_Label (Ctx.E, L_VEnd);
+                                       Dispatch_V (Ctx, VP, DV64, DT_A, "vp");
                                     end;
                                  end if;
                               end;
@@ -960,83 +972,13 @@ package body Cg_Expr.Ops is
 
          -- 1D Boolean array logical ops (AND=0, OR=1, XOR=2)
          if Op_Pos in 0 .. 2 and then (Is_Array_Type (LT) or else Is_Array_Type (Res_Type)) then
-            declare
-               F1, L1, F2, L2 : Unbounded_String;
-               Lne  : constant String := Next_Reg (Ctx.E, "alne");
-               Buf  : Unbounded_String;
-               L_H  : constant String := Next_Label (Ctx.E, "al_h");
-               L_B  : constant String := Next_Label (Ctx.E, "al_b");
-               L_E  : constant String := Next_Label (Ctx.E, "al_e");
-               IR   : constant String := Next_Reg (Ctx.E, "ali");
-               Cnd  : constant String := Next_Reg (Ctx.E, "alc");
-               Q1   : constant String := Next_Reg (Ctx.E, "aq1");
-               Q2   : constant String := Next_Reg (Ctx.E, "aq2");
-               QD   : constant String := Next_Reg (Ctx.E, "aqd");
-               B1   : constant String := Next_Reg (Ctx.E, "ab1");
-               B2   : constant String := Next_Reg (Ctx.E, "ab2");
-               BO   : constant String := Next_Reg (Ctx.E, "abo");
-               Nx   : constant String := Next_Reg (Ctx.E, "anx");
-            begin
-               Get_Array_Dim_Bounds (Ctx, L, 1, F1, L1);
-               Get_Array_Dim_Bounds (Ctx, R_V, 1, F2, L2);
-               declare
-                  BT    : constant TREE := Base_Type_Spec (LT);
-                  CompT : constant TREE := (if not Is_Void_Tree (BT) and then KIND (BT) in DN_ARRAY | DN_CONSTRAINED_ARRAY
-                                            then Subst_Tree (Ctx, D (SM_COMP_TYPE, BT)) else CONST_VOID);
-                  ETI   : constant Type_Info := Get_Type_Info (Ctx, CompT);
-                  EP    : constant String := (if not Is_Void_Tree (CompT) then To_String (ETI.Pir_Type) else "i8");
-                  EAl   : constant Natural := (if not Is_Void_Tree (CompT) then Natural'Max (1, ETI.Align) else 1);
-                  ESz   : constant Natural := (if not Is_Void_Tree (CompT) then Natural'Max (1, ETI.Byte_Size) else 1);
-                  BOpc  : constant String := (if Op_Pos = 0 then "and." & EP elsif Op_Pos = 1 then "or." & EP else "xor." & EP);
-                  Len1  : constant String := Emit_Dim_Len_I64 (Ctx, To_String (F1), To_String (L1));
-                  Len2  : constant String := Emit_Dim_Len_I64 (Ctx, To_String (F2), To_String (L2));
-                  Byt64 : constant String := Next_Reg (Ctx.E, "aby");
-                  Off64 : constant String := Next_Reg (Ctx.E, "aof");
-               begin
-                  if Ctx.Enable_Checks then
-                     Emit_Inst (Ctx.E, Lne & " = cmp_ne.i64 " & Len1 & ", " & Len2);
-                     Emit_Check_Fail_If (Ctx, Lne);
-                  end if;
-                  Emit_Inst (Ctx.E, Byt64 & " = mul.i64 " & Len1 & ", " & Img (ESz));
-                  Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", Byt64 & ", " & Img (EAl), "ptr", Buf);
-                  Emit_Term (Ctx.E, "jmp " & L_H & "(0)");
-                  Emit_Label (Ctx.E, L_H, IR & ": i64");
-                  Emit_Inst (Ctx.E, Cnd & " = cmp_lt_s.i64 " & IR & ", " & Len1);
-                  Emit_Term (Ctx.E, "br " & Cnd & ", " & L_B & ", " & L_E);
-                  Emit_Label (Ctx.E, L_B);
-                  Emit_Inst (Ctx.E, Off64 & " = mul.i64 " & IR & ", " & Img (ESz));
-                  Emit_Inst (Ctx.E, Q1 & " = ptr_add.i64 " & To_String (L.Reg) & ", " & Off64 & " [inbounds]");
-                  Emit_Inst (Ctx.E, Q2 & " = ptr_add.i64 " & To_String (R_V.Reg) & ", " & Off64 & " [inbounds]");
-                  Emit_Inst (Ctx.E, QD & " = ptr_add.i64 " & To_String (Buf) & ", " & Off64 & " [inbounds]");
-                  Emit_Inst (Ctx.E, B1 & " = load." & EP & " " & Q1 & ", align " &
-                    Img (Natural'Max (1, Natural'Min (EAl, (if L.Align > 0 then L.Align else EAl)))));
-                  Emit_Inst (Ctx.E, B2 & " = load." & EP & " " & Q2 & ", align " &
-                    Img (Natural'Max (1, Natural'Min (EAl, (if R_V.Align > 0 then R_V.Align else EAl)))));
-                  Emit_Inst (Ctx.E, BO & " = " & BOpc & " " & B1 & ", " & B2);
-                  if not Is_Void_Tree (CompT) then
-                     Emit_Range_Check (Ctx, BO, EP, CompT);
-                  end if;
-                  Emit_Inst (Ctx.E, "store." & EP & " " & BO & ", " & QD & ", align " & Img (EAl));
-                  Emit_Inst (Ctx.E, Nx & " = add.i64 " & IR & ", 1 [unsafe_s]");
-                  Emit_Term (Ctx.E, "jmp " & L_H & "(" & Nx & ")");
-                  Emit_Label (Ctx.E, L_E);
-                  Res.Kind           := EK_Slice;
-                  Res.Reg            := Buf;
-                  Res.Pir_Type       := To_Unbounded_String ("ptr");
-                  Res.Ada_Type       := Res_Type;
-                  Res.Align          := EAl;
-                  Res.NDims          := 1;
-                  Res.First_Regs (1) := F1;
-                  Res.Last_Regs (1)  := L1;
-                  return Res;
-               end;
-            end;
+            return Emit_Bool_Array_Logic_Op (Ctx, Op_Pos, L, R_V, Is_Unary => False, Res_Type => Res_Type);
          end if;
 
          -- 1D discrete array lexicographical ordering (<, <=, >, >=)
          if Op_Pos in 9 .. 12 and then Is_Array_Type (LT) then
             declare
-               BT    : constant TREE := Base_Type_Spec (LT);
+               BT    : constant TREE := Subst_Base_Type (Ctx, LT);
                ET    : constant TREE := Subst_Tree (Ctx, D (SM_COMP_TYPE, BT));
                ETI   : constant Type_Info := Get_Type_Info (Ctx, ET);
                EP    : constant String := To_String (ETI.Pir_Type);

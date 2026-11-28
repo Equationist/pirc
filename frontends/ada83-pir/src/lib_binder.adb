@@ -240,83 +240,6 @@ package body Lib_Binder is
    end Decl_List_Requires_Body;
 
    function Decl_List_Has_Tasks_AST (Decl_S : TREE) return Boolean is
-      function Type_Has_Task (Raw_T : TREE; Depth : Natural := 0) return Boolean is
-         R : constant TREE := Resolve_Type_Spec (Raw_T);
-      begin
-         if Is_Void_Tree (R) or else Depth > 32 then
-            return False;
-         end if;
-         if Is_Task_Type (R) then
-            return True;
-         elsif Is_Constrained_Array (R) or else KIND (R) = DN_ARRAY then
-            declare
-               BT : constant TREE := Base_Type_Spec (R);
-            begin
-               return not Is_Void_Tree (BT) and then KIND (BT) = DN_ARRAY
-                 and then Type_Has_Task (D (SM_COMP_TYPE, BT), Depth + 1);
-            end;
-         elsif Is_Record_Type (R) then
-            declare
-               BT : constant TREE := Base_Type_Spec (R);
-
-               function Comp_List_Has_Task (CL : TREE; Dp : Natural) return Boolean is
-               begin
-                  if Is_Void_Tree (CL) or else Dp > 32 then
-                     return False;
-                  end if;
-                  if not Is_Void_Tree (D (AS_DECL_S, CL)) then
-                     declare
-                        DL : SEQ_TYPE := LIST (D (AS_DECL_S, CL));
-                        It : TREE;
-                     begin
-                        while not IS_EMPTY (DL) loop
-                           POP (DL, It);
-                           if KIND (It) = DN_VARIABLE_DECL then
-                              declare
-                                 CID : constant TREE := HEAD (LIST (D (AS_SOURCE_NAME_S, It)));
-                              begin
-                                 if Type_Has_Task (D (SM_OBJ_TYPE, CID), Dp + 1) then
-                                    return True;
-                                 end if;
-                              end;
-                           end if;
-                        end loop;
-                     end;
-                  end if;
-                  declare
-                     VP : constant TREE := D (AS_VARIANT_PART, CL);
-                  begin
-                     if not Is_Void_Tree (VP) and then KIND (VP) = DN_VARIANT_PART
-                       and then not Is_Void_Tree (D (AS_VARIANT_S, VP))
-                     then
-                        declare
-                           VL : SEQ_TYPE := LIST (D (AS_VARIANT_S, VP));
-                           VN : TREE;
-                        begin
-                           while not IS_EMPTY (VL) loop
-                              POP (VL, VN);
-                              if KIND (VN) = DN_VARIANT
-                                and then Comp_List_Has_Task (D (AS_COMP_LIST, VN), Dp + 1)
-                              then
-                                 return True;
-                              end if;
-                           end loop;
-                        end;
-                     end if;
-                  end;
-                  return False;
-               end Comp_List_Has_Task;
-            begin
-               if not Is_Void_Tree (BT) and then KIND (BT) = DN_RECORD then
-                  if Comp_List_Has_Task (D (SM_COMP_LIST, BT), Depth) then
-                     return True;
-                  end if;
-               end if;
-            end;
-         end if;
-         return False;
-      end Type_Has_Task;
-
       L  : SEQ_TYPE;
       It : TREE;
    begin
@@ -333,7 +256,7 @@ package body Lib_Binder is
                declare
                   VID : constant TREE := HEAD (LIST (D (AS_SOURCE_NAME_S, It)));
                begin
-                  if Type_Has_Task (D (SM_OBJ_TYPE, VID)) then
+                  if Type_Contains_Task_AST (D (SM_OBJ_TYPE, VID)) then
                      return True;
                   end if;
                end;
@@ -1260,6 +1183,18 @@ package body Lib_Binder is
          for SK of Sub_Drop loop
             Subunits.Delete (SK);
          end loop;
+         -- Rebuild Gen_Sub_Time from live subunits only so orphaned subunits never cause false obsolescence
+         Gen_Sub_Time.Clear;
+         for C in Subunits.Iterate loop
+            declare
+               SU : constant Unit_Rec := Unit_Maps.Element (C);
+               PR : constant Unbounded_String := To_Unbounded_String (Root_Of_Parent (To_String (SU.Parent)));
+            begin
+               if not Gen_Sub_Time.Contains (PR) or else SU.Seq > Gen_Sub_Time.Element (PR) then
+                  Gen_Sub_Time.Include (PR, SU.Seq);
+               end if;
+            end;
+         end loop;
       end;
 
       -- Auto-select main procedure if not specified: prefer active candidate from Main_Obj, else latest active candidate
@@ -1554,12 +1489,7 @@ package body Lib_Binder is
                      begin
                         if not Edge_Set.Contains (EK) then
                            Edge_Set.Include (EK);
-                           declare
-                              S : Nat_Vecs.Vector := Succ.Element (VI);
-                           begin
-                              S.Append (UI);
-                              Succ.Replace_Element (VI, S);
-                           end;
+                           Succ.Reference (VI).Append (UI);
                            In_Deg.Replace_Element (UI, In_Deg.Element (UI) + 1);
                         end if;
                      end;

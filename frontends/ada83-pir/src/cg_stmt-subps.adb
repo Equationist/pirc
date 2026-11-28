@@ -189,6 +189,17 @@ package body Cg_Stmt.Subps is
          if not Include_Accept_Args then
             return;
          end if;
+      elsif K = DN_GENERIC_DECL then
+         if not In_Gen_Bdy then
+            declare
+               GID : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, Node));
+            begin
+               if not Is_Void_Tree (GID) then
+                  Local_Meta.Append (Tree_Key (GID));
+               end if;
+            end;
+         end if;
+         return;
       elsif K = DN_SUBPROG_ENTRY_DECL then
          declare
             UK : constant TREE := D (AS_UNIT_KIND, Node);
@@ -768,10 +779,13 @@ package body Cg_Stmt.Subps is
                         if TI.Kind = TK_Unconstrained_Array
                           or else (TI.Kind = TK_Constrained_Array and then TI.Is_Dynamic)
                         then
+                           declare
+                              ND : constant Natural := Natural'Min (TI.NDims, Max_Array_Dims);
+                           begin
                            VInfo.Kind     := VK_Uncon_Array_Param;
                            VInfo.Pir_Name := To_Unbounded_String (PN & "_ptr");
-                           VInfo.NDims    := TI.NDims;
-                           for D_Idx in 1 .. TI.NDims loop
+                           VInfo.NDims    := ND;
+                           for D_Idx in 1 .. ND loop
                               VInfo.First_Regs (D_Idx) := To_Unbounded_String (PN & "_f" & Img (D_Idx));
                               VInfo.Last_Regs (D_Idx)  := To_Unbounded_String (PN & "_l" & Img (D_Idx));
                            end loop;
@@ -787,7 +801,7 @@ package body Cg_Stmt.Subps is
                                  Emit_Entry_Alloca (Ctx.E, Sav & " = alloca @__ada_arr_desc, align 8");
                                  Emit_Inst (Ctx.E, GA & " = addr " & GSym);
                                  Emit_Inst (Ctx.E, "memcpy " & Sav & ", " & GA & ", " & Img (Arr_Desc_Size) & ", align 8");
-                                 Emit_Store_Arr_Desc (Ctx, GA, PN & "_ptr", VInfo.First_Regs, VInfo.Last_Regs, TI.NDims);
+                                 Emit_Store_Arr_Desc (Ctx, GA, PN & "_ptr", VInfo.First_Regs, VInfo.Last_Regs, ND);
                                  VInfo.Has_Desc    := True;
                                  VInfo.Desc_Global := To_Unbounded_String (GSym);
                                  Ctx.Stub_Restores.Append ((Ptr_Reg  => To_Unbounded_String (GA),
@@ -802,11 +816,12 @@ package body Cg_Stmt.Subps is
                                  DR : constant String := Next_Reg (Ctx.E, "pdesc");
                               begin
                                  Emit_Entry_Alloca (Ctx.E, DR & " = alloca @__ada_arr_desc, align 8");
-                                 Emit_Store_Arr_Desc (Ctx, DR, PN & "_ptr", VInfo.First_Regs, VInfo.Last_Regs, TI.NDims);
+                                 Emit_Store_Arr_Desc (Ctx, DR, PN & "_ptr", VInfo.First_Regs, VInfo.Last_Regs, ND);
                                  Maybe_Spill_To_Frame (Ctx, VInfo.Captured_Slot, DR);
                                  VInfo.Has_Desc := True;
                               end;
                            end if;
+                           end;
                         elsif TI.Kind = TK_Record or else TI.Kind = TK_Constrained_Array then
                            VInfo.Kind     := VK_Param_Ptr;
                            VInfo.Pir_Name := To_Unbounded_String (PN);
@@ -1068,9 +1083,9 @@ package body Cg_Stmt.Subps is
          return False;
       end Has_Edge;
 
-      procedure Add_Edge (U, V : Positive) is
+      procedure Add_Edge (U, V : Positive; Allow_Self : Boolean := False) is
       begin
-         if U /= V and then not Has_Edge (U, V) then
+         if (Allow_Self or else U /= V) and then not Has_Edge (U, V) then
             Edges.Append ((U => U, V => V));
          end if;
       end Add_Edge;
@@ -1286,8 +1301,8 @@ package body Cg_Stmt.Subps is
                                  VS  : constant Natural := Find_Node (EN, False);
                                  VB  : constant Natural := Find_Node (EN, True);
                               begin
-                                 if VS > 0 and then VS /= U_Idx then Add_Edge (U_Idx, VS); end if;
-                                 if VB > 0 and then VB /= U_Idx then Add_Edge (U_Idx, VB); end if;
+                                 if VS > 0 then Add_Edge (U_Idx, VS, Allow_Self => True); end if;
+                                 if VB > 0 then Add_Edge (U_Idx, VB, Allow_Self => True); end if;
                               end;
                            end loop;
                         end;
@@ -2011,17 +2026,18 @@ package body Cg_Stmt.Subps is
 
             elsif K = DN_SUBPROG_ENTRY_DECL then
                declare
-                  SID   : constant TREE := D (AS_SOURCE_NAME, All_Decl);
-                  PName : constant String := Ada_Sym_Util.Sanitize_Ada_Ident (Sym_Name (SID));
-                  UK    : constant TREE := D (AS_UNIT_KIND, All_Decl);
-                  Saved : Pir_Emit.Func_Buffer;
+                  SID      : constant TREE := D (AS_SOURCE_NAME, All_Decl);
+                  PName    : constant String := Ada_Sym_Util.Sanitize_Ada_Ident (Sym_Name (SID));
+                  UK       : constant TREE := D (AS_UNIT_KIND, All_Decl);
+                  Saved    : Pir_Emit.Func_Buffer;
+                  Sub_Dyn  : Boolean := False;
                begin
                   if not Is_Void_Tree (UK) and then KIND (UK) = DN_INSTANTIATION
                     and then (Is_Subu or else Get_Latest ("SB:" & Ada.Strings.Fixed.Translate (Sym_Name (SID), Ada.Strings.Maps.Constants.Upper_Case_Map)) = CU_Idx)
                   then
                      Begin_Func (Ctx.E, Saved,
                        "export func @ada__" & PName & "__elab_spec() -> void cc ""internal""");
-                     Emit_Generic_Instantiation (Ctx, All_Decl, Export_All => True);
+                     Emit_Generic_Instantiation (Ctx, All_Decl, Export_All => True, Has_Dyn => Sub_Dyn);
                      if not Is_Terminated (Ctx.E) then
                         Emit_Term (Ctx.E, "ret");
                      end if;
@@ -2040,7 +2056,7 @@ package body Cg_Stmt.Subps is
                   UK    : constant TREE := D (AS_UNIT_KIND, All_Decl);
                   Hdr   : constant TREE := D (AS_HEADER, All_Decl);
                   Saved : Pir_Emit.Func_Buffer;
-                  Dyn1, Dyn2 : Boolean;
+                  Dyn1, Dyn2 : Boolean := False;
                begin
                   if Is_Subu or else Get_Latest ("PS:" & UPN) = CU_Idx then
                      Begin_Func (Ctx.E, Saved,
@@ -2054,7 +2070,7 @@ package body Cg_Stmt.Subps is
                            GM_R, Dummy : Unbounded_String;
                         begin
                            Ctx.Cur_Task_Group_Id := Pkg_Gid;
-                           Emit_Generic_Instantiation (Ctx, All_Decl, Export_All => True);
+                           Emit_Generic_Instantiation (Ctx, All_Decl, Export_All => True, Has_Dyn => Dyn1);
                            Ctx.Cur_Task_Group_Id := Saved_G;
                            if Ctx.Emit_Main then
                               Emit_Call_Or_Invoke (Ctx, "@__ada_global_master", "", "ptr", GM_R, Nounwind => True);
