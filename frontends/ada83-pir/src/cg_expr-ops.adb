@@ -8,6 +8,41 @@ with Pir_Emit; use Pir_Emit;
 
 package body Cg_Expr.Ops is
 
+   -- Shared helper: widen 'Size-packed integer operands (i8/i16/i32) to T'Base's signed arithmetic width
+   function Widen_Int_Arith_Type
+     (Ctx    : Context;
+      Cur_PT : String;
+      T1     : TREE;
+      T2     : TREE := CONST_VOID) return String
+   is
+      Base_T : constant TREE :=
+        (if Is_Integer_Type (T1) then Subst_Base_Type (Ctx, T1)
+         else Subst_Base_Type (Ctx, T2));
+      W_PT   : Unbounded_String := To_Unbounded_String (Cur_PT);
+      St_B   : Boolean;
+      BLo, BHi : Integer_64;
+   begin
+      if Cur_PT not in "i8" | "i16" | "i32" then
+         return Cur_PT;
+      end if;
+      Get_Discrete_Bounds (Base_T, St_B, BLo, BHi);
+      if not St_B or else BLo < -2147483648 or else BHi > 2147483647 then
+         W_PT := To_Unbounded_String ("i64");
+      elsif BLo < -32768 or else BHi > 32767 then
+         W_PT := To_Unbounded_String ("i32");
+      elsif Cur_PT = "i8" then
+         W_PT := To_Unbounded_String ("i16");
+      end if;
+      if (Is_Unsigned_Scalar (T1, Cur_PT)
+          or else (not Is_Void_Tree (T2) and then Is_Unsigned_Scalar (T2, Cur_PT)))
+        and then To_String (W_PT) = Cur_PT
+      then
+         W_PT := To_Unbounded_String
+           (if Cur_PT = "i8" then "i16" elsif Cur_PT = "i16" then "i32" else "i64");
+      end if;
+      return To_String (W_PT);
+   end Widen_Int_Arith_Type;
+
    -- Emit a built-in operator call (from DN_BLTN_OPERATOR_ID)
    function Emit_Builtin_Op
      (Ctx        : in out Context;
@@ -51,11 +86,6 @@ package body Cg_Expr.Ops is
                   -- 1D Boolean array NOT (element-wise on Secondary Stack)
                   declare
                      F1, L1 : Unbounded_String;
-                     Df     : constant String := Next_Reg (Ctx.E, "nd");
-                     Ln     : constant String := Next_Reg (Ctx.E, "nl");
-                     Ps     : constant String := Next_Reg (Ctx.E, "np");
-                     Cl     : constant String := Next_Reg (Ctx.E, "ncl");
-                     C6     : constant String := Next_Reg (Ctx.E, "nc6");
                      Buf_U  : Unbounded_String;
                      L_Hdr  : constant String := Next_Label (Ctx.E, "not_h");
                      L_Bdy  : constant String := Next_Label (Ctx.E, "not_b");
@@ -91,7 +121,8 @@ package body Cg_Expr.Ops is
                         Emit_Inst (Ctx.E, Off64 & " = mul.i64 " & IR & ", " & Img (ESz));
                         Emit_Inst (Ctx.E, SP & " = ptr_add.i64 " & To_String (V.Reg) & ", " & Off64 & " [inbounds]");
                         Emit_Inst (Ctx.E, DP & " = ptr_add.i64 " & To_String (Buf_U) & ", " & Off64 & " [inbounds]");
-                        Emit_Inst (Ctx.E, BV & " = load." & EP & " " & SP & ", align " & Img (EAl));
+                        Emit_Inst (Ctx.E, BV & " = load." & EP & " " & SP & ", align " &
+                          Img (Natural'Max (1, Natural'Min (EAl, (if V.Align > 0 then V.Align else EAl)))));
                         Emit_Inst (Ctx.E, NV & " = xor." & EP & " " & BV & ", 1");
                         if not Is_Void_Tree (CompT) then
                            Emit_Range_Check (Ctx, NV, EP, CompT);
@@ -121,46 +152,28 @@ package body Cg_Expr.Ops is
                   Emit_Inst (Ctx.E, R & " = fneg." & PT & " " & To_String (V.Reg));
                   Res.Reg := To_Unbounded_String (R);
                else
-                  -- P3-1.3 / P5-R1: perform integer unary minus in T'Base signed width (i8/i16/i32 -> i16/i32/i64)
+                   -- P3-1.3 / P5-R1: perform integer unary minus in T'Base signed width (i8/i16/i32 -> i16/i32/i64)
                   declare
-                     W_PT : Unbounded_String := To_Unbounded_String (PT);
+                     W_PT_Str : constant String :=
+                       (if Is_Integer_Type (V.Ada_Type) then Widen_Int_Arith_Type (Ctx, PT, V.Ada_Type) else PT);
                      VR_W : Unbounded_String := V.Reg;
                      UnsV : constant Boolean := Is_Unsigned_Scalar (V.Ada_Type, PT);
                   begin
-                     if Is_Integer_Type (V.Ada_Type) and then PT in "i8" | "i16" | "i32" then
-                        declare
-                           St_B : Boolean;
-                           BLo, BHi : Integer_64;
-                        begin
-                           Get_Discrete_Bounds (Subst_Base_Type (Ctx, V.Ada_Type), St_B, BLo, BHi);
-                           if not St_B or else BLo < -2147483648 or else BHi > 2147483647 then
-                              W_PT := To_Unbounded_String ("i64");
-                           elsif BLo < -32768 or else BHi > 32767 then
-                              W_PT := To_Unbounded_String ("i32");
-                           elsif PT = "i8" then
-                              W_PT := To_Unbounded_String ("i16");
-                           end if;
-                           if UnsV and then To_String (W_PT) = PT then
-                              W_PT := To_Unbounded_String
-                                (if PT = "i8" then "i16" elsif PT = "i16" then "i32" else "i64");
-                           end if;
-                        end;
-                        if To_String (W_PT) /= PT then
-                           VR_W := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (V.Reg), PT, To_String (W_PT), Is_Unsigned => UnsV));
-                        end if;
+                     if W_PT_Str /= PT then
+                        VR_W := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (V.Reg), PT, W_PT_Str, Is_Unsigned => UnsV));
                      end if;
                      if Ctx.Enable_Checks then
                         declare
                            Ovf : constant String := Next_Reg (Ctx.E, "ov");
                         begin
-                           Emit_Inst (Ctx.E, R & ", " & Ovf & " = sub_ovf_s." & To_String (W_PT) & " 0, " & To_String (VR_W));
+                           Emit_Inst (Ctx.E, R & ", " & Ovf & " = sub_ovf_s." & W_PT_Str & " 0, " & To_String (VR_W));
                            Emit_Check_Fail_If (Ctx, Ovf);
                         end;
                      else
-                        Emit_Inst (Ctx.E, R & " = sub." & To_String (W_PT) & " 0, " & To_String (VR_W) & " [unsafe_s]");
+                        Emit_Inst (Ctx.E, R & " = sub." & W_PT_Str & " 0, " & To_String (VR_W) & " [unsafe_s]");
                      end if;
                      Res.Reg      := To_Unbounded_String (R);
-                     Res.Pir_Type := W_PT;
+                     Res.Pir_Type := To_Unbounded_String (W_PT_Str);
                   end;
                end if;
             elsif Op_Pos = 6 then -- ABS
@@ -176,38 +189,20 @@ package body Cg_Expr.Ops is
                   end;
                else
                   declare
-                     W_PT : Unbounded_String := To_Unbounded_String (PT);
+                     W_PT_Str : constant String :=
+                       (if Is_Integer_Type (V.Ada_Type) then Widen_Int_Arith_Type (Ctx, PT, V.Ada_Type) else PT);
                      VR_W : Unbounded_String := V.Reg;
                      UnsV : constant Boolean := Is_Unsigned_Scalar (V.Ada_Type, PT);
                   begin
-                     if Is_Integer_Type (V.Ada_Type) and then PT in "i8" | "i16" | "i32" then
-                        declare
-                           St_B : Boolean;
-                           BLo, BHi : Integer_64;
-                        begin
-                           Get_Discrete_Bounds (Subst_Base_Type (Ctx, V.Ada_Type), St_B, BLo, BHi);
-                           if not St_B or else BLo < -2147483648 or else BHi > 2147483647 then
-                              W_PT := To_Unbounded_String ("i64");
-                           elsif BLo < -32768 or else BHi > 32767 then
-                              W_PT := To_Unbounded_String ("i32");
-                           elsif PT = "i8" then
-                              W_PT := To_Unbounded_String ("i16");
-                           end if;
-                           if UnsV and then To_String (W_PT) = PT then
-                              W_PT := To_Unbounded_String
-                                (if PT = "i8" then "i16" elsif PT = "i16" then "i32" else "i64");
-                           end if;
-                        end;
-                        if To_String (W_PT) /= PT then
-                           VR_W := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (V.Reg), PT, To_String (W_PT), Is_Unsigned => UnsV));
-                        end if;
+                     if W_PT_Str /= PT then
+                        VR_W := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (V.Reg), PT, W_PT_Str, Is_Unsigned => UnsV));
                      end if;
                      if Ctx.Enable_Checks then
                         declare
                            Is_Min : constant String := Next_Reg (Ctx.E, "amin");
                         begin
-                           Emit_Inst (Ctx.E, Is_Min & " = cmp_eq." & To_String (W_PT) & " " & To_String (VR_W) & ", " &
-                             Img (Min_Signed_For_Pir (To_String (W_PT))));
+                           Emit_Inst (Ctx.E, Is_Min & " = cmp_eq." & W_PT_Str & " " & To_String (VR_W) & ", " &
+                             Img (Min_Signed_For_Pir (W_PT_Str)));
                            Emit_Check_Fail_If (Ctx, Is_Min);
                         end;
                      end if;
@@ -215,11 +210,11 @@ package body Cg_Expr.Ops is
                         Neg : constant String := Next_Reg (Ctx.E, "an");
                         Cnd : constant String := Next_Reg (Ctx.E, "ac");
                      begin
-                        Emit_Inst (Ctx.E, Neg & " = sub." & To_String (W_PT) & " 0, " & To_String (VR_W));
-                        Emit_Inst (Ctx.E, Cnd & " = cmp_lt_s." & To_String (W_PT) & " " & To_String (VR_W) & ", 0");
-                        Emit_Inst (Ctx.E, R & " = select." & To_String (W_PT) & " " & Cnd & ", " & Neg & ", " & To_String (VR_W));
+                        Emit_Inst (Ctx.E, Neg & " = sub." & W_PT_Str & " 0, " & To_String (VR_W));
+                        Emit_Inst (Ctx.E, Cnd & " = cmp_lt_s." & W_PT_Str & " " & To_String (VR_W) & ", 0");
+                        Emit_Inst (Ctx.E, R & " = select." & W_PT_Str & " " & Cnd & ", " & Neg & ", " & To_String (VR_W));
                         Res.Reg      := To_Unbounded_String (R);
-                        Res.Pir_Type := W_PT;
+                        Res.Pir_Type := To_Unbounded_String (W_PT_Str);
                      end;
                   end;
                end if;
@@ -248,108 +243,35 @@ package body Cg_Expr.Ops is
             ESz : constant Natural := Elem_Storage_Size (ETI);
             L_Len, R_Len : Unbounded_String;
             L_Ptr, R_Ptr : Unbounded_String;
-         begin
-            if L_Is_Elem then
-               declare
-                  One : constant String := Next_Reg (Ctx.E, "c1");
-               begin
-                  Emit_Inst (Ctx.E, One & " = const.i64 1");
-                  L_Len := To_Unbounded_String (One);
-                  if L.Kind = EK_Scalar then
-                     declare
-                        Tmp : constant String := Next_Reg (Ctx.E, "ce");
-                        LV  : constant String :=
-                          Emit_Typed_Scalar_Convert (Ctx, To_String (L.Reg), L.Ada_Type, To_String (L.Pir_Type),
-                            Comp_T, To_String (ETI.Pir_Type), Check_Range => True);
-                     begin
-                        Emit_Discriminant_Check (Ctx, LV, Comp_T, Is_Access => True);
-                        Emit_Entry_Alloca (Ctx.E, Tmp & " = alloca " & To_String (ETI.Pir_Type) & ", align " & Img (EAl));
-                        Emit_Inst (Ctx.E, "store." & To_String (ETI.Pir_Type) & " " & LV & ", " & Tmp & ", align " & Img (EAl));
-                        L_Ptr := To_Unbounded_String (Tmp);
-                     end;
-                  elsif Is_DE then
-                     declare
-                        TmpD : constant String := Next_Reg (Ctx.E, "ced");
-                        Tgt  : Expr_Val;
-                        ND_E : constant Natural := Natural'Max (1, Natural'Min (ETI.NDims, Max_Array_Dims));
-                     begin
-                        Tgt.Kind := EK_Slice; Tgt.Ada_Type := Comp_T; Tgt.NDims := ND_E;
-                        for D_I in 1 .. ND_E loop
-                           Emit_Index_Bounds (Ctx, ETI.Dims (D_I).Idx_Type, Tgt.First_Regs (D_I), Tgt.Last_Regs (D_I));
-                        end loop;
-                        Emit_Array_Length_Check (Ctx, Tgt, L, ND_E);
-                        Emit_Entry_Alloca (Ctx.E, TmpD & " = alloca @__ada_arr_desc, align 8");
-                        Emit_Store_Arr_Desc (Ctx, TmpD, To_String (L.Reg), Tgt.First_Regs, Tgt.Last_Regs, ND_E);
-                        L_Ptr := To_Unbounded_String (TmpD);
-                     end;
-                  else
-                     if ETI.Kind = TK_Record then
-                        Emit_Discriminant_Check (Ctx, To_String (L.Reg), Comp_T, Is_Access => False);
-                     elsif ETI.Kind = TK_Constrained_Array then
-                        declare
-                           Tgt  : Expr_Val;
-                           ND_E : constant Natural := Natural'Max (1, Natural'Min (ETI.NDims, Max_Array_Dims));
-                        begin
-                           Tgt.Kind := EK_Slice; Tgt.Ada_Type := Comp_T; Tgt.NDims := ND_E;
-                           for D_I in 1 .. ND_E loop
-                              Emit_Index_Bounds (Ctx, ETI.Dims (D_I).Idx_Type, Tgt.First_Regs (D_I), Tgt.Last_Regs (D_I));
-                           end loop;
-                           Emit_Array_Length_Check (Ctx, Tgt, L, ND_E);
-                        end;
-                     end if;
-                     L_Ptr := L.Reg;
-                  end if;
-               end;
-            else
-               declare
-                  F, Hi : Unbounded_String;
-                  Cl64  : Unbounded_String;
-               begin
-                  Get_Array_Dim_Bounds (Ctx, L, 1, F, Hi);
-                  Cl64 := To_Unbounded_String (Emit_Dim_Len_I64 (Ctx, To_String (F), To_String (Hi)));
-                  L_Ptr := L.Reg;
-                  L_Len := Cl64;
-               end;
-            end if;
 
-            if R_Is_Elem then
-               declare
-                  One : constant String := Next_Reg (Ctx.E, "c1");
-               begin
-                  Emit_Inst (Ctx.E, One & " = const.i64 1");
-                  R_Len := To_Unbounded_String (One);
-                  if R_V.Kind = EK_Scalar then
-                     declare
-                        Tmp : constant String := Next_Reg (Ctx.E, "ce");
-                        RV  : constant String :=
-                          Emit_Typed_Scalar_Convert (Ctx, To_String (R_V.Reg), R_V.Ada_Type, To_String (R_V.Pir_Type),
-                            Comp_T, To_String (ETI.Pir_Type), Check_Range => True);
-                     begin
-                        Emit_Discriminant_Check (Ctx, RV, Comp_T, Is_Access => True);
-                        Emit_Entry_Alloca (Ctx.E, Tmp & " = alloca " & To_String (ETI.Pir_Type) & ", align " & Img (EAl));
-                        Emit_Inst (Ctx.E, "store." & To_String (ETI.Pir_Type) & " " & RV & ", " & Tmp & ", align " & Img (EAl));
-                        R_Ptr := To_Unbounded_String (Tmp);
-                     end;
-                  elsif Is_DE then
-                     declare
-                        TmpD : constant String := Next_Reg (Ctx.E, "ced");
-                        Tgt  : Expr_Val;
-                        ND_E : constant Natural := Natural'Max (1, Natural'Min (ETI.NDims, Max_Array_Dims));
-                     begin
-                        Tgt.Kind := EK_Slice; Tgt.Ada_Type := Comp_T; Tgt.NDims := ND_E;
-                        for D_I in 1 .. ND_E loop
-                           Emit_Index_Bounds (Ctx, ETI.Dims (D_I).Idx_Type, Tgt.First_Regs (D_I), Tgt.Last_Regs (D_I));
-                        end loop;
-                        Emit_Array_Length_Check (Ctx, Tgt, R_V, ND_E);
-                        Emit_Entry_Alloca (Ctx.E, TmpD & " = alloca @__ada_arr_desc, align 8");
-                        Emit_Store_Arr_Desc (Ctx, TmpD, To_String (R_V.Reg), Tgt.First_Regs, Tgt.Last_Regs, ND_E);
-                        R_Ptr := To_Unbounded_String (TmpD);
-                     end;
-                  else
-                     if ETI.Kind = TK_Record then
-                        Emit_Discriminant_Check (Ctx, To_String (R_V.Reg), Comp_T, Is_Access => False);
-                     elsif ETI.Kind = TK_Constrained_Array then
+            procedure Stage_Concat_Operand
+              (Op_Val  : Expr_Val;
+               Is_Elem : Boolean;
+               Out_Ptr : out Unbounded_String;
+               Out_Len : out Unbounded_String)
+            is
+            begin
+               if Is_Elem then
+                  declare
+                     One : constant String := Next_Reg (Ctx.E, "c1");
+                  begin
+                     Emit_Inst (Ctx.E, One & " = const.i64 1");
+                     Out_Len := To_Unbounded_String (One);
+                     if Op_Val.Kind = EK_Scalar then
                         declare
+                           Tmp : constant String := Next_Reg (Ctx.E, "ce");
+                           SV  : constant String :=
+                             Emit_Typed_Scalar_Convert (Ctx, To_String (Op_Val.Reg), Op_Val.Ada_Type, To_String (Op_Val.Pir_Type),
+                               Comp_T, To_String (ETI.Pir_Type), Check_Range => True);
+                        begin
+                           Emit_Discriminant_Check (Ctx, SV, Comp_T, Is_Access => True);
+                           Emit_Entry_Alloca (Ctx.E, Tmp & " = alloca " & To_String (ETI.Pir_Type) & ", align " & Img (EAl));
+                           Emit_Inst (Ctx.E, "store." & To_String (ETI.Pir_Type) & " " & SV & ", " & Tmp & ", align " & Img (EAl));
+                           Out_Ptr := To_Unbounded_String (Tmp);
+                        end;
+                     elsif Is_DE then
+                        declare
+                           TmpD : constant String := Next_Reg (Ctx.E, "ced");
                            Tgt  : Expr_Val;
                            ND_E : constant Natural := Natural'Max (1, Natural'Min (ETI.NDims, Max_Array_Dims));
                         begin
@@ -357,23 +279,42 @@ package body Cg_Expr.Ops is
                            for D_I in 1 .. ND_E loop
                               Emit_Index_Bounds (Ctx, ETI.Dims (D_I).Idx_Type, Tgt.First_Regs (D_I), Tgt.Last_Regs (D_I));
                            end loop;
-                           Emit_Array_Length_Check (Ctx, Tgt, R_V, ND_E);
+                           Emit_Array_Length_Check (Ctx, Tgt, Op_Val, ND_E);
+                           Emit_Entry_Alloca (Ctx.E, TmpD & " = alloca @__ada_arr_desc, align 8");
+                           Emit_Store_Arr_Desc (Ctx, TmpD, To_String (Op_Val.Reg), Tgt.First_Regs, Tgt.Last_Regs, ND_E);
+                           Out_Ptr := To_Unbounded_String (TmpD);
                         end;
+                     else
+                        if ETI.Kind = TK_Record then
+                           Emit_Discriminant_Check (Ctx, To_String (Op_Val.Reg), Comp_T, Is_Access => False);
+                        elsif ETI.Kind = TK_Constrained_Array then
+                           declare
+                              Tgt  : Expr_Val;
+                              ND_E : constant Natural := Natural'Max (1, Natural'Min (ETI.NDims, Max_Array_Dims));
+                           begin
+                              Tgt.Kind := EK_Slice; Tgt.Ada_Type := Comp_T; Tgt.NDims := ND_E;
+                              for D_I in 1 .. ND_E loop
+                                 Emit_Index_Bounds (Ctx, ETI.Dims (D_I).Idx_Type, Tgt.First_Regs (D_I), Tgt.Last_Regs (D_I));
+                              end loop;
+                              Emit_Array_Length_Check (Ctx, Tgt, Op_Val, ND_E);
+                           end;
+                        end if;
+                        Out_Ptr := Op_Val.Reg;
                      end if;
-                     R_Ptr := R_V.Reg;
-                  end if;
-               end;
-            else
-               declare
-                  F, Hi : Unbounded_String;
-                  Cl64  : Unbounded_String;
-               begin
-                  Get_Array_Dim_Bounds (Ctx, R_V, 1, F, Hi);
-                  Cl64 := To_Unbounded_String (Emit_Dim_Len_I64 (Ctx, To_String (F), To_String (Hi)));
-                  R_Ptr := R_V.Reg;
-                  R_Len := Cl64;
-               end;
-            end if;
+                  end;
+               else
+                  declare
+                     F, Hi : Unbounded_String;
+                  begin
+                     Get_Array_Dim_Bounds (Ctx, Op_Val, 1, F, Hi);
+                     Out_Ptr := Op_Val.Reg;
+                     Out_Len := To_Unbounded_String (Emit_Dim_Len_I64 (Ctx, To_String (F), To_String (Hi)));
+                  end;
+               end if;
+            end Stage_Concat_Operand;
+         begin
+            Stage_Concat_Operand (L, L_Is_Elem, L_Ptr, L_Len);
+            Stage_Concat_Operand (R_V, R_Is_Elem, R_Ptr, R_Len);
 
             declare
                Tot64   : constant String := Next_Reg (Ctx.E, "ctot64");
@@ -460,10 +401,37 @@ package body Cg_Expr.Ops is
                end if;
                Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", Bytes & ", " & Img (EAl), "ptr", Buf_U);
                Emit_Inst (Ctx.E, LBy & " = mul.i64 " & To_String (L_Len) & ", " & Img (ESz));
-               Emit_Inst (Ctx.E, "memcpy " & To_String (Buf_U) & ", " & To_String (L_Ptr) & ", " & LBy & ", align " & Img (EAl));
+               Emit_Inst (Ctx.E, "memcpy " & To_String (Buf_U) & ", " & To_String (L_Ptr) & ", " & LBy & ", align " &
+                 Img (Natural'Max (1, Natural'Min (EAl, (if not L_Is_Elem and then L.Align > 0 then L.Align else EAl)))));
                Emit_Inst (Ctx.E, Dst2 & " = ptr_add.i64 " & To_String (Buf_U) & ", " & LBy & " [inbounds]");
                Emit_Inst (Ctx.E, RBy & " = mul.i64 " & To_String (R_Len) & ", " & Img (ESz));
-               Emit_Inst (Ctx.E, "memcpy " & Dst2 & ", " & To_String (R_Ptr) & ", " & RBy & ", align " & Img (EAl));
+               Emit_Inst (Ctx.E, "memcpy " & Dst2 & ", " & To_String (R_Ptr) & ", " & RBy & ", align " &
+                 Img (Natural'Max (1, Natural'Min (EAl, (if not R_Is_Elem and then R_V.Align > 0 then R_V.Align else EAl)))));
+               -- P6-W5.8: Deep-copy any embedded dynamic array descriptors so result never aliases operands!
+               if Is_DE or else Type_Has_Dyn_Arr (Ctx, Comp_T) then
+                  declare
+                     L_CH : constant String := Next_Label (Ctx.E, "ccdh");
+                     L_CB : constant String := Next_Label (Ctx.E, "ccdb");
+                     L_CE : constant String := Next_Label (Ctx.E, "ccde");
+                     CI_R : constant String := Next_Reg (Ctx.E, "ccdi");
+                     CC_R : constant String := Next_Reg (Ctx.E, "ccdc");
+                     CO_R : constant String := Next_Reg (Ctx.E, "ccdo");
+                     CP_R : constant String := Next_Reg (Ctx.E, "ccdp");
+                     CN_R : constant String := Next_Reg (Ctx.E, "ccdn");
+                  begin
+                     Emit_Term (Ctx.E, "jmp " & L_CH & "(0)");
+                     Emit_Label (Ctx.E, L_CH, CI_R & ": i64");
+                     Emit_Inst (Ctx.E, CC_R & " = cmp_lt_s.i64 " & CI_R & ", " & Tot64);
+                     Emit_Term (Ctx.E, "br " & CC_R & ", " & L_CB & ", " & L_CE);
+                     Emit_Label (Ctx.E, L_CB);
+                     Emit_Inst (Ctx.E, CO_R & " = mul.i64 " & CI_R & ", " & Img (ESz));
+                     Emit_Inst (Ctx.E, CP_R & " = ptr_add.i64 " & To_String (Buf_U) & ", " & CO_R & " [inbounds]");
+                     Emit_Deep_Copy_Elem_At (Ctx, CP_R, Comp_T, Max_Align => EAl);
+                     Emit_Inst (Ctx.E, CN_R & " = add.i64 " & CI_R & ", 1 [unsafe_s]");
+                     Emit_Term (Ctx.E, "jmp " & L_CH & "(" & CN_R & ")");
+                     Emit_Label (Ctx.E, L_CE);
+                  end;
+               end if;
                declare
                   Final_L64 : Unbounded_String := To_Unbounded_String (Last64);
                begin
@@ -513,6 +481,12 @@ package body Cg_Expr.Ops is
             if Is_Discrete_Type (E1_T) and then not Is_Void_Tree (E2_T) and then KIND (Resolve_Type_Spec (E2_T)) = DN_UNIVERSAL_INTEGER then
                T_A2 := Subst_Base_Type (Ctx, E1_T);
             end if;
+            if Is_Float_Type (E2_T) and then not Is_Void_Tree (E1_T) and then KIND (Resolve_Type_Spec (E1_T)) = DN_UNIVERSAL_REAL then
+               T_A1 := Subst_Base_Type (Ctx, E2_T);
+            end if;
+            if Is_Float_Type (E1_T) and then not Is_Void_Tree (E2_T) and then KIND (Resolve_Type_Spec (E2_T)) = DN_UNIVERSAL_REAL then
+               T_A2 := Subst_Base_Type (Ctx, E1_T);
+            end if;
          elsif Op_Pos in 13 .. 18 and then Is_Integer_Type (Res_Type) then
             if not Is_Void_Tree (E1_T) and then KIND (Resolve_Type_Spec (E1_T)) = DN_UNIVERSAL_INTEGER then
                T_A1 := Subst_Base_Type (Ctx, Res_Type);
@@ -520,11 +494,28 @@ package body Cg_Expr.Ops is
             if not Is_Void_Tree (E2_T) and then KIND (Resolve_Type_Spec (E2_T)) = DN_UNIVERSAL_INTEGER then
                T_A2 := Subst_Base_Type (Ctx, Res_Type);
             end if;
+         elsif Op_Pos in 13 .. 16 and then Is_Float_Type (Res_Type) then
+            if not Is_Void_Tree (E1_T) and then KIND (Resolve_Type_Spec (E1_T)) = DN_UNIVERSAL_REAL then
+               T_A1 := Subst_Base_Type (Ctx, Res_Type);
+            end if;
+            if not Is_Void_Tree (E2_T) and then KIND (Resolve_Type_Spec (E2_T)) = DN_UNIVERSAL_REAL then
+               T_A2 := Subst_Base_Type (Ctx, Res_Type);
+            end if;
+         elsif Op_Pos = 20 then
+            if Is_Integer_Type (Res_Type) and then not Is_Void_Tree (E1_T)
+              and then KIND (Resolve_Type_Spec (E1_T)) = DN_UNIVERSAL_INTEGER
+            then
+               T_A1 := Subst_Base_Type (Ctx, Res_Type);
+            elsif Is_Float_Type (Res_Type) and then not Is_Void_Tree (E1_T)
+              and then KIND (Resolve_Type_Spec (E1_T)) = DN_UNIVERSAL_REAL
+            then
+               T_A1 := Subst_Base_Type (Ctx, Res_Type);
+            end if;
          end if;
       declare
          L   : constant Expr_Val := Emit_Expr (Ctx, A1_N, T_A1);
          R_V : constant Expr_Val := Emit_Expr (Ctx, A2_N, T_A2);
-         LT  : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, L.Ada_Type));
+         LT  : constant TREE := Subst_Resolve_Type (Ctx, L.Ada_Type);
          PT  : constant String := To_String (L.Pir_Type);
       begin
          -- Structural equality / inequality on records or arrays (Op_Pos 7:=, 8:/=)
@@ -532,6 +523,122 @@ package body Cg_Expr.Ops is
             declare
                LTI : constant Type_Info := Get_Type_Info (Ctx, LT);
                Eq_Res : Unbounded_String;
+
+               function Emit_Val_Equal
+                 (P1_Reg, P2_Reg : String;
+                  Val_T          : TREE;
+                  Is_Dyn_Desc    : Boolean := False;
+                  Depth          : Natural := 0;
+                  Align_Override : Natural := 0) return String;
+
+               function Emit_Array_Slice_Equal
+                 (A1, A2    : Expr_Val;
+                  Elem_Type : TREE;
+                  ND        : Natural;
+                  Next_Dep  : Natural) return String
+               is
+                  ETI    : constant Type_Info := Get_Type_Info (Ctx, Elem_Type);
+                  Is_DE  : constant Boolean := ETI.Kind = TK_Constrained_Array and then ETI.Is_Dynamic;
+                  ESz    : constant Natural := Elem_Storage_Size (ETI);
+                  All_Eq : Unbounded_String;
+                  Tot64  : Unbounded_String;
+                  Tot2   : Unbounded_String;
+                  L_Chk  : constant String := Next_Label (Ctx.E, "aeq_c");
+                  L_Hdr  : constant String := Next_Label (Ctx.E, "aeq_h");
+                  L_Bdy  : constant String := Next_Label (Ctx.E, "aeq_b");
+                  L_End  : constant String := Next_Label (Ctx.E, "aeq_e");
+                  I_Reg  : constant String := Next_Reg (Ctx.E, "ai");
+                  Done   : constant String := Next_Reg (Ctx.E, "ad");
+                  Nx     : constant String := Next_Reg (Ctx.E, "anx");
+                  OutR   : constant String := Next_Reg (Ctx.E, "ar");
+               begin
+                  for D_I in 1 .. ND loop
+                     declare
+                        F1, L1, F2, L2 : Unbounded_String;
+                        C1, C2         : Unbounded_String;
+                        Eq             : constant String := Next_Reg (Ctx.E, "deq");
+                     begin
+                        Get_Array_Dim_Bounds (Ctx, A1, D_I, F1, L1);
+                        Get_Array_Dim_Bounds (Ctx, A2, D_I, F2, L2);
+                        C1 := To_Unbounded_String (Emit_Dim_Len_I64 (Ctx, To_String (F1), To_String (L1)));
+                        C2 := To_Unbounded_String (Emit_Dim_Len_I64 (Ctx, To_String (F2), To_String (L2)));
+                        Emit_Inst (Ctx.E, Eq & " = cmp_eq.i64 " & To_String (C1) & ", " & To_String (C2));
+                        if D_I = 1 then
+                           All_Eq := To_Unbounded_String (Eq);
+                           Tot64  := C1;
+                           Tot2   := C2;
+                        else
+                           declare
+                              A2_R : constant String := Next_Reg (Ctx.E, "ae2");
+                              M2_R : constant String := Next_Reg (Ctx.E, "am2");
+                              N2_R : constant String := Next_Reg (Ctx.E, "an2");
+                           begin
+                              Emit_Inst (Ctx.E, A2_R & " = and.i8 " & To_String (All_Eq) & ", " & Eq);
+                              Emit_Inst (Ctx.E, M2_R & " = mul.i64 " & To_String (Tot64) & ", " & To_String (C1));
+                              Emit_Inst (Ctx.E, N2_R & " = mul.i64 " & To_String (Tot2) & ", " & To_String (C2));
+                              All_Eq := To_Unbounded_String (A2_R);
+                              Tot64  := To_Unbounded_String (M2_R);
+                              Tot2   := To_Unbounded_String (N2_R);
+                           end;
+                        end if;
+                     end;
+                  end loop;
+                  -- LRM 4.5.2(7) (c45264a/b): two null arrays of the same type are always equal even if dim lengths differ!
+                  declare
+                     Z1 : constant String := Next_Reg (Ctx.E, "az1");
+                     Z2 : constant String := Next_Reg (Ctx.E, "az2");
+                     BN : constant String := Next_Reg (Ctx.E, "abn");
+                  begin
+                     Emit_Inst (Ctx.E, Z1 & " = cmp_eq.i64 " & To_String (Tot64) & ", 0");
+                     Emit_Inst (Ctx.E, Z2 & " = cmp_eq.i64 " & To_String (Tot2) & ", 0");
+                     Emit_Inst (Ctx.E, BN & " = and.i8 " & Z1 & ", " & Z2);
+                     Emit_Term (Ctx.E, "br " & BN & ", " & L_End & "(1), " & L_Chk);
+                     Emit_Label (Ctx.E, L_Chk);
+                  end;
+                  if ETI.Kind in TK_Record | TK_Constrained_Array
+                    or else Is_Float_Type (Subst_Resolve_Type (Ctx, Elem_Type))
+                  then
+                     Emit_Term (Ctx.E, "br " & To_String (All_Eq) & ", " & L_Hdr & "(0), " & L_End & "(0)");
+                     Emit_Label (Ctx.E, L_Hdr, I_Reg & ": i64");
+                     Emit_Inst (Ctx.E, Done & " = cmp_ge_s.i64 " & I_Reg & ", " & To_String (Tot64));
+                     Emit_Term (Ctx.E, "br " & Done & ", " & L_End & "(1), " & L_Bdy);
+                     Emit_Label (Ctx.E, L_Bdy);
+                     declare
+                        EP1 : constant String := Emit_Elem_Ptr (Ctx, ETI, To_String (A1.Reg), I_Reg);
+                        EP2 : constant String := Emit_Elem_Ptr (Ctx, ETI, To_String (A2.Reg), I_Reg);
+                        EEq : constant String := Emit_Val_Equal (EP1, EP2, Elem_Type, Is_Dyn_Desc => Is_DE, Depth => Next_Dep);
+                     begin
+                        Emit_Inst (Ctx.E, Nx & " = add.i64 " & I_Reg & ", 1 [unsafe_s]");
+                        Emit_Term (Ctx.E, "br " & EEq & ", " & L_Hdr & "(" & Nx & "), " & L_End & "(0)");
+                     end;
+                     Emit_Label (Ctx.E, L_End, OutR & ": i8");
+                  else
+                     declare
+                        Byt : constant String := Next_Reg (Ctx.E, "byt");
+                        Q1  : constant String := Next_Reg (Ctx.E, "ap1");
+                        Q2  : constant String := Next_Reg (Ctx.E, "ap2");
+                        B1  : constant String := Next_Reg (Ctx.E, "ab1");
+                        B2  : constant String := Next_Reg (Ctx.E, "ab2");
+                        Neq : constant String := Next_Reg (Ctx.E, "an");
+                     begin
+                        Emit_Inst (Ctx.E, Byt & " = mul.i64 " & To_String (Tot64) & ", " & Img (ESz));
+                        Emit_Term (Ctx.E, "br " & To_String (All_Eq) & ", " & L_Hdr & "(0), " & L_End & "(0)");
+                        Emit_Label (Ctx.E, L_Hdr, I_Reg & ": i64");
+                        Emit_Inst (Ctx.E, Done & " = cmp_ge_s.i64 " & I_Reg & ", " & Byt);
+                        Emit_Term (Ctx.E, "br " & Done & ", " & L_End & "(1), " & L_Bdy);
+                        Emit_Label (Ctx.E, L_Bdy);
+                        Emit_Inst (Ctx.E, Q1 & " = ptr_add.i64 " & To_String (A1.Reg) & ", " & I_Reg & " [inbounds]");
+                        Emit_Inst (Ctx.E, Q2 & " = ptr_add.i64 " & To_String (A2.Reg) & ", " & I_Reg & " [inbounds]");
+                        Emit_Inst (Ctx.E, B1 & " = load.i8 " & Q1 & ", align 1");
+                        Emit_Inst (Ctx.E, B2 & " = load.i8 " & Q2 & ", align 1");
+                        Emit_Inst (Ctx.E, Neq & " = cmp_ne.i8 " & B1 & ", " & B2);
+                        Emit_Inst (Ctx.E, Nx & " = add.i64 " & I_Reg & ", 1 [unsafe_s]");
+                        Emit_Term (Ctx.E, "br " & Neq & ", " & L_End & "(0), " & L_Hdr & "(" & Nx & ")");
+                        Emit_Label (Ctx.E, L_End, OutR & ": i8");
+                     end;
+                  end if;
+                  return OutR;
+               end Emit_Array_Slice_Equal;
 
                function Emit_Val_Equal
                  (P1_Reg, P2_Reg : String;
@@ -556,79 +663,12 @@ package body Cg_Expr.Ops is
                      -- Both P1_Reg and P2_Reg point to @__ada_arr_desc structs
                      declare
                         UV1, UV2 : Expr_Val;
-                        ETI : constant Type_Info := Get_Type_Info (Ctx, VTI.Elem_Type);
-                        ND  : constant Natural := Natural'Max (1, Natural'Min (VTI.NDims, Max_Array_Dims));
-                        All_Eq : Unbounded_String;
-                        Tot64  : Unbounded_String;
-                        Tot2   : Unbounded_String;
-                        L_C : constant String := Next_Label (Ctx.E, "deq_c");
-                        L_H : constant String := Next_Label (Ctx.E, "deq_h");
-                        L_B : constant String := Next_Label (Ctx.E, "deq_b");
-                        L_E : constant String := Next_Label (Ctx.E, "deq_e");
-                        IR  : constant String := Next_Reg (Ctx.E, "dei");
-                        Dn  : constant String := Next_Reg (Ctx.E, "ded");
-                        EEq : Unbounded_String;
-                        Nx  : constant String := Next_Reg (Ctx.E, "denx");
-                        OutR : constant String := Next_Reg (Ctx.E, "der");
+                        ND       : constant Natural := Natural'Max (1, Natural'Min (VTI.NDims, Max_Array_Dims));
+                        DAl      : constant Natural := (if Align_Override > 0 then Natural'Min (8, Align_Override) else 8);
                      begin
-                        Emit_Unpack_Arr_Desc (Ctx, P1_Reg, RT, UV1, Align => (if Align_Override > 0 then Natural'Min (8, Align_Override) else 8));
-                        Emit_Unpack_Arr_Desc (Ctx, P2_Reg, RT, UV2, Align => (if Align_Override > 0 then Natural'Min (8, Align_Override) else 8));
-                        for D_I in 1 .. ND loop
-                           declare
-                              C1 : constant String := Emit_Dim_Len_I64 (Ctx, To_String (UV1.First_Regs (D_I)), To_String (UV1.Last_Regs (D_I)));
-                              C2 : constant String := Emit_Dim_Len_I64 (Ctx, To_String (UV2.First_Regs (D_I)), To_String (UV2.Last_Regs (D_I)));
-                              Eq : constant String := Next_Reg (Ctx.E, "ddeq");
-                           begin
-                              Emit_Inst (Ctx.E, Eq & " = cmp_eq.i64 " & C1 & ", " & C2);
-                              if D_I = 1 then
-                                 All_Eq := To_Unbounded_String (Eq);
-                                 Tot64  := To_Unbounded_String (C1);
-                                 Tot2   := To_Unbounded_String (C2);
-                              else
-                                 declare
-                                    A2 : constant String := Next_Reg (Ctx.E, "dda");
-                                    M2 : constant String := Next_Reg (Ctx.E, "ddm");
-                                    N2 : constant String := Next_Reg (Ctx.E, "ddn");
-                                 begin
-                                    Emit_Inst (Ctx.E, A2 & " = and.i8 " & To_String (All_Eq) & ", " & Eq);
-                                    Emit_Inst (Ctx.E, M2 & " = mul.i64 " & To_String (Tot64) & ", " & C1);
-                                    Emit_Inst (Ctx.E, N2 & " = mul.i64 " & To_String (Tot2) & ", " & C2);
-                                    All_Eq := To_Unbounded_String (A2);
-                                    Tot64  := To_Unbounded_String (M2);
-                                    Tot2   := To_Unbounded_String (N2);
-                                 end;
-                              end if;
-                           end;
-                        end loop;
-                        -- LRM 4.5.2(7) (c45264b): two null arrays of the same type are always equal!
-                        declare
-                           Z1 : constant String := Next_Reg (Ctx.E, "dz1");
-                           Z2 : constant String := Next_Reg (Ctx.E, "dz2");
-                           BN : constant String := Next_Reg (Ctx.E, "dbn");
-                        begin
-                           Emit_Inst (Ctx.E, Z1 & " = cmp_eq.i64 " & To_String (Tot64) & ", 0");
-                           Emit_Inst (Ctx.E, Z2 & " = cmp_eq.i64 " & To_String (Tot2) & ", 0");
-                           Emit_Inst (Ctx.E, BN & " = and.i8 " & Z1 & ", " & Z2);
-                           Emit_Term (Ctx.E, "br " & BN & ", " & L_E & "(1), " & L_C);
-                           Emit_Label (Ctx.E, L_C);
-                        end;
-                        Emit_Term (Ctx.E, "br " & To_String (All_Eq) & ", " & L_H & "(0), " & L_E & "(0)");
-                        Emit_Label (Ctx.E, L_H, IR & ": i64");
-                        Emit_Inst (Ctx.E, Dn & " = cmp_ge_s.i64 " & IR & ", " & To_String (Tot64));
-                        Emit_Term (Ctx.E, "br " & Dn & ", " & L_E & "(1), " & L_B);
-                        Emit_Label (Ctx.E, L_B);
-                        declare
-                           EP1 : constant String := Emit_Elem_Ptr (Ctx, ETI, To_String (UV1.Reg), IR);
-                           EP2 : constant String := Emit_Elem_Ptr (Ctx, ETI, To_String (UV2.Reg), IR);
-                        begin
-                           EEq := To_Unbounded_String (Emit_Val_Equal (EP1, EP2, VTI.Elem_Type,
-                             Is_Dyn_Desc => (ETI.Kind = TK_Constrained_Array and then ETI.Is_Dynamic),
-                             Depth       => Depth + 1));
-                        end;
-                        Emit_Inst (Ctx.E, Nx & " = add.i64 " & IR & ", 1 [unsafe_s]");
-                        Emit_Term (Ctx.E, "br " & To_String (EEq) & ", " & L_H & "(" & Nx & "), " & L_E & "(0)");
-                        Emit_Label (Ctx.E, L_E, OutR & ": i8");
-                        return OutR;
+                        Emit_Unpack_Arr_Desc (Ctx, P1_Reg, RT, UV1, Align => DAl);
+                        Emit_Unpack_Arr_Desc (Ctx, P2_Reg, RT, UV2, Align => DAl);
+                        return Emit_Array_Slice_Equal (UV1, UV2, VTI.Elem_Type, ND, Depth + 1);
                      end;
                   elsif VTI.Kind = TK_Scalar then
                      declare
@@ -708,26 +748,6 @@ package body Cg_Expr.Ops is
                         L_Done : constant String := Next_Label (Ctx.E, "req_d");
                         OutR   : constant String := Next_Reg (Ctx.E, "reqr");
 
-                        procedure Emit_Rec_FP
-                          (Rec_P : String;
-                           FE    : Field_Entry;
-                           Out_R : String)
-                        is
-                        begin
-                           if not FE.In_Union and then not FE.Has_Explicit_Offset then
-                              Emit_Inst (Ctx.E,
-                                Out_R & " = field_ptr " & To_String (VTI.Pir_Type) & ", " &
-                                Rec_P & ", " & Img (FE.Field_Idx));
-                           else
-                              declare
-                                 Off_R : constant String := Next_Reg (Ctx.E, "rfo");
-                              begin
-                                 Emit_Inst (Ctx.E, Off_R & " = const.i64 " & Img (FE.Byte_Offset));
-                                 Emit_Inst (Ctx.E, Out_R & " = ptr_add.i64 " & Rec_P & ", " & Off_R & " [inbounds]");
-                              end;
-                           end if;
-                        end Emit_Rec_FP;
-
                         procedure Check_Field (CID : TREE) is
                            Can_C : constant TREE := Canonical_Def (CID);
                            CK    : constant Unsigned_32 := Tree_Key (Can_C);
@@ -737,8 +757,6 @@ package body Cg_Expr.Ops is
                               FE   : constant Field_Entry := Ctx.Fields.Element (CK);
                               CT   : constant TREE := Subst_Tree (Ctx, D (SM_OBJ_TYPE, Can_C));
                               CTI  : constant Type_Info := Get_Type_Info (Ctx, CT);
-                              FP1  : constant String := Next_Reg (Ctx.E, "rf1");
-                              FP2  : constant String := Next_Reg (Ctx.E, "rf2");
                               FEq  : Unbounded_String;
                               L_Nx : constant String := Next_Label (Ctx.E, "req_n");
                            begin
@@ -757,11 +775,11 @@ package body Cg_Expr.Ops is
                                     FEq := To_Unbounded_String (Eq);
                                  end;
                               else
-                                 Emit_Rec_FP (P1_Reg, FE, FP1);
-                                 Emit_Rec_FP (P2_Reg, FE, FP2);
                                  declare
-                                    FA : constant Natural := Explicit_Field_Align (FE, CTI.Align);
-                                    Al : constant Natural := (if Align_Override > 0 then Natural'Min (Align_Override, FA) else FA);
+                                    FP1 : constant String := Emit_Field_Addr (Ctx, P1_Reg, To_String (VTI.Pir_Type), FE, "rf1");
+                                    FP2 : constant String := Emit_Field_Addr (Ctx, P2_Reg, To_String (VTI.Pir_Type), FE, "rf2");
+                                    FA  : constant Natural := Explicit_Field_Align (FE, CTI.Align);
+                                    Al  : constant Natural := (if Align_Override > 0 then Natural'Min (Align_Override, FA) else FA);
                                  begin
                                     FEq := To_Unbounded_String (Emit_Val_Equal (FP1, FP2, CT,
                                       Is_Dyn_Desc    => (CTI.Kind = TK_Constrained_Array and then CTI.Is_Dynamic),
@@ -804,14 +822,15 @@ package body Cg_Expr.Ops is
                               declare
                                  D_Name : constant TREE := D (AS_NAME, VP);
                                  D_Def  : constant TREE := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (D_Name)));
-                                 DK     : constant Unsigned_32 := Tree_Key (D_Def);
+                                 DK     : constant Unsigned_32 := Lookup_Record_Field_Key (Ctx, BR, D_Def);
                               begin
                                  if Ctx.Fields.Contains (DK) and then not Is_Void_Tree (D (AS_VARIANT_S, VP)) then
                                     declare
                                        DFE  : constant Field_Entry := Ctx.Fields.Element (DK);
                                        DT_A : constant TREE := Subst_Tree (Ctx, D (SM_OBJ_TYPE, D_Def));
                                        DTI  : constant Type_Info := Get_Type_Info (Ctx, DT_A);
-                                       DV64 : constant String := Emit_Load_Field_I64 (Ctx, P1_Reg, To_String (VTI.Pir_Type), DFE, DT_A, DTI);
+                                       DAl  : constant Natural := (if Align_Override > 0 then Align_Override else 8);
+                                       DV64 : constant String := Emit_Load_Field_I64 (Ctx, P1_Reg, To_String (VTI.Pir_Type), DFE, DT_A, DTI, Max_Align => DAl);
                                        VL   : SEQ_TYPE := LIST (D (AS_VARIANT_S, VP));
                                        VN   : TREE;
                                        L_VEnd : constant String := Next_Label (Ctx.E, "vpe");
@@ -918,108 +937,9 @@ package body Cg_Expr.Ops is
                else
                   -- All 1D..4D arrays (constrained or unconstrained): check all dim lengths match first (c45264c), then compare!
                   declare
-                     ETI : constant Type_Info := Get_Type_Info (Ctx, LTI.Elem_Type);
-                     Is_DE : constant Boolean := ETI.Kind = TK_Constrained_Array and then ETI.Is_Dynamic;
-                     EAl : constant Natural := (if Is_DE then 8 else Natural'Max (1, ETI.Align));
-                     ESz : constant Natural := Elem_Storage_Size (ETI);
-                     ND  : constant Natural := Natural'Max (1, Natural'Min (LTI.NDims, Max_Array_Dims));
-                     All_Eq : Unbounded_String;
-                     Tot64  : Unbounded_String;
-                     Tot2   : Unbounded_String;
-                     Byt : constant String := Next_Reg (Ctx.E, "byt");
-                     L_Chk : constant String := Next_Label (Ctx.E, "aeq_c");
-                     L_Hdr : constant String := Next_Label (Ctx.E, "aeq_h");
-                     L_Bdy : constant String := Next_Label (Ctx.E, "aeq_b");
-                     L_End : constant String := Next_Label (Ctx.E, "aeq_e");
-                     I_Reg : constant String := Next_Reg (Ctx.E, "ai");
-                     Done  : constant String := Next_Reg (Ctx.E, "ad");
-                     Q1    : constant String := Next_Reg (Ctx.E, "ap1");
-                     Q2    : constant String := Next_Reg (Ctx.E, "ap2");
-                     B1    : constant String := Next_Reg (Ctx.E, "ab1");
-                     B2    : constant String := Next_Reg (Ctx.E, "ab2");
-                     Neq   : constant String := Next_Reg (Ctx.E, "an");
-                     Nx    : constant String := Next_Reg (Ctx.E, "anx");
-                     OutR  : constant String := Next_Reg (Ctx.E, "ar");
+                     ND : constant Natural := Natural'Max (1, Natural'Min (LTI.NDims, Max_Array_Dims));
                   begin
-                     for D_I in 1 .. ND loop
-                        declare
-                           F1, L1, F2, L2 : Unbounded_String;
-                           C1 : Unbounded_String;
-                           C2 : Unbounded_String;
-                           Eq : constant String := Next_Reg (Ctx.E, "deq");
-                        begin
-                           Get_Array_Dim_Bounds (Ctx, L, D_I, F1, L1);
-                           Get_Array_Dim_Bounds (Ctx, R_V, D_I, F2, L2);
-                           C1 := To_Unbounded_String (Emit_Dim_Len_I64 (Ctx, To_String (F1), To_String (L1)));
-                           C2 := To_Unbounded_String (Emit_Dim_Len_I64 (Ctx, To_String (F2), To_String (L2)));
-                           Emit_Inst (Ctx.E, Eq & " = cmp_eq.i64 " & To_String (C1) & ", " & To_String (C2));
-                           if D_I = 1 then
-                              All_Eq := To_Unbounded_String (Eq);
-                              Tot64  := C1;
-                              Tot2   := C2;
-                           else
-                              declare
-                                 A2 : constant String := Next_Reg (Ctx.E, "ae2");
-                                 M2 : constant String := Next_Reg (Ctx.E, "am2");
-                                 N2 : constant String := Next_Reg (Ctx.E, "an2");
-                              begin
-                                 Emit_Inst (Ctx.E, A2 & " = and.i8 " & To_String (All_Eq) & ", " & Eq);
-                                 Emit_Inst (Ctx.E, M2 & " = mul.i64 " & To_String (Tot64) & ", " & To_String (C1));
-                                 Emit_Inst (Ctx.E, N2 & " = mul.i64 " & To_String (Tot2) & ", " & To_String (C2));
-                                 All_Eq := To_Unbounded_String (A2);
-                                 Tot64  := To_Unbounded_String (M2);
-                                 Tot2   := To_Unbounded_String (N2);
-                              end;
-                           end if;
-                        end;
-                     end loop;
-                     -- LRM 4.5.2(7) (c45264a): two null arrays of the same type are always equal even if dim lengths differ!
-                     declare
-                        Z1 : constant String := Next_Reg (Ctx.E, "az1");
-                        Z2 : constant String := Next_Reg (Ctx.E, "az2");
-                        BN : constant String := Next_Reg (Ctx.E, "abn");
-                     begin
-                        Emit_Inst (Ctx.E, Z1 & " = cmp_eq.i64 " & To_String (Tot64) & ", 0");
-                        Emit_Inst (Ctx.E, Z2 & " = cmp_eq.i64 " & To_String (Tot2) & ", 0");
-                        Emit_Inst (Ctx.E, BN & " = and.i8 " & Z1 & ", " & Z2);
-                        Emit_Term (Ctx.E, "br " & BN & ", " & L_End & "(1), " & L_Chk);
-                        Emit_Label (Ctx.E, L_Chk);
-                     end;
-                     if ETI.Kind in TK_Record | TK_Constrained_Array
-                       or else Is_Float_Type (Subst_Resolve_Type (Ctx, LTI.Elem_Type))
-                     then
-                        Emit_Term (Ctx.E, "br " & To_String (All_Eq) & ", " & L_Hdr & "(0), " & L_End & "(0)");
-                        Emit_Label (Ctx.E, L_Hdr, I_Reg & ": i64");
-                        Emit_Inst (Ctx.E, Done & " = cmp_ge_s.i64 " & I_Reg & ", " & To_String (Tot64));
-                        Emit_Term (Ctx.E, "br " & Done & ", " & L_End & "(1), " & L_Bdy);
-                        Emit_Label (Ctx.E, L_Bdy);
-                        declare
-                           EP1 : constant String := Emit_Elem_Ptr (Ctx, ETI, To_String (L.Reg), I_Reg);
-                           EP2 : constant String := Emit_Elem_Ptr (Ctx, ETI, To_String (R_V.Reg), I_Reg);
-                           EEq : constant String := Emit_Val_Equal (EP1, EP2, LTI.Elem_Type, Is_Dyn_Desc => Is_DE, Depth => 1);
-                        begin
-                           Emit_Inst (Ctx.E, Nx & " = add.i64 " & I_Reg & ", 1 [unsafe_s]");
-                           Emit_Term (Ctx.E, "br " & EEq & ", " & L_Hdr & "(" & Nx & "), " & L_End & "(0)");
-                        end;
-                        Emit_Label (Ctx.E, L_End, OutR & ": i8");
-                        Eq_Res := To_Unbounded_String (OutR);
-                     else
-                        Emit_Inst (Ctx.E, Byt & " = mul.i64 " & To_String (Tot64) & ", " & Img (ESz));
-                        Emit_Term (Ctx.E, "br " & To_String (All_Eq) & ", " & L_Hdr & "(0), " & L_End & "(0)");
-                        Emit_Label (Ctx.E, L_Hdr, I_Reg & ": i64");
-                        Emit_Inst (Ctx.E, Done & " = cmp_ge_s.i64 " & I_Reg & ", " & Byt);
-                        Emit_Term (Ctx.E, "br " & Done & ", " & L_End & "(1), " & L_Bdy);
-                        Emit_Label (Ctx.E, L_Bdy);
-                        Emit_Inst (Ctx.E, Q1 & " = ptr_add.i64 " & To_String (L.Reg) & ", " & I_Reg & " [inbounds]");
-                        Emit_Inst (Ctx.E, Q2 & " = ptr_add.i64 " & To_String (R_V.Reg) & ", " & I_Reg & " [inbounds]");
-                        Emit_Inst (Ctx.E, B1 & " = load.i8 " & Q1 & ", align 1");
-                        Emit_Inst (Ctx.E, B2 & " = load.i8 " & Q2 & ", align 1");
-                        Emit_Inst (Ctx.E, Neq & " = cmp_ne.i8 " & B1 & ", " & B2);
-                        Emit_Inst (Ctx.E, Nx & " = add.i64 " & I_Reg & ", 1 [unsafe_s]");
-                        Emit_Term (Ctx.E, "br " & Neq & ", " & L_End & "(0), " & L_Hdr & "(" & Nx & ")");
-                        Emit_Label (Ctx.E, L_End, OutR & ": i8");
-                        Eq_Res := To_Unbounded_String (OutR);
-                     end if;
+                     Eq_Res := To_Unbounded_String (Emit_Array_Slice_Equal (L, R_V, LTI.Elem_Type, ND, Next_Dep => 1));
                   end;
                end if;
 
@@ -1042,16 +962,7 @@ package body Cg_Expr.Ops is
          if Op_Pos in 0 .. 2 and then (Is_Array_Type (LT) or else Is_Array_Type (Res_Type)) then
             declare
                F1, L1, F2, L2 : Unbounded_String;
-               D1   : constant String := Next_Reg (Ctx.E, "ad1");
-               N1   : constant String := Next_Reg (Ctx.E, "an1");
-               P1   : constant String := Next_Reg (Ctx.E, "ap1");
-               C1   : constant String := Next_Reg (Ctx.E, "ac1");
-               D2   : constant String := Next_Reg (Ctx.E, "ad2");
-               N2   : constant String := Next_Reg (Ctx.E, "an2");
-               P2   : constant String := Next_Reg (Ctx.E, "ap2");
-               C2   : constant String := Next_Reg (Ctx.E, "ac2");
                Lne  : constant String := Next_Reg (Ctx.E, "alne");
-               N64  : constant String := Next_Reg (Ctx.E, "an64");
                Buf  : Unbounded_String;
                L_H  : constant String := Next_Label (Ctx.E, "al_h");
                L_B  : constant String := Next_Label (Ctx.E, "al_b");
@@ -1065,7 +976,6 @@ package body Cg_Expr.Ops is
                B2   : constant String := Next_Reg (Ctx.E, "ab2");
                BO   : constant String := Next_Reg (Ctx.E, "abo");
                Nx   : constant String := Next_Reg (Ctx.E, "anx");
-               Opc  : constant String := (if Op_Pos = 0 then "and.i8" elsif Op_Pos = 1 then "or.i8" else "xor.i8");
             begin
                Get_Array_Dim_Bounds (Ctx, L, 1, F1, L1);
                Get_Array_Dim_Bounds (Ctx, R_V, 1, F2, L2);
@@ -1098,8 +1008,10 @@ package body Cg_Expr.Ops is
                   Emit_Inst (Ctx.E, Q1 & " = ptr_add.i64 " & To_String (L.Reg) & ", " & Off64 & " [inbounds]");
                   Emit_Inst (Ctx.E, Q2 & " = ptr_add.i64 " & To_String (R_V.Reg) & ", " & Off64 & " [inbounds]");
                   Emit_Inst (Ctx.E, QD & " = ptr_add.i64 " & To_String (Buf) & ", " & Off64 & " [inbounds]");
-                  Emit_Inst (Ctx.E, B1 & " = load." & EP & " " & Q1 & ", align " & Img (EAl));
-                  Emit_Inst (Ctx.E, B2 & " = load." & EP & " " & Q2 & ", align " & Img (EAl));
+                  Emit_Inst (Ctx.E, B1 & " = load." & EP & " " & Q1 & ", align " &
+                    Img (Natural'Max (1, Natural'Min (EAl, (if L.Align > 0 then L.Align else EAl)))));
+                  Emit_Inst (Ctx.E, B2 & " = load." & EP & " " & Q2 & ", align " &
+                    Img (Natural'Max (1, Natural'Min (EAl, (if R_V.Align > 0 then R_V.Align else EAl)))));
                   Emit_Inst (Ctx.E, BO & " = " & BOpc & " " & B1 & ", " & B2);
                   if not Is_Void_Tree (CompT) then
                      Emit_Range_Check (Ctx, BO, EP, CompT);
@@ -1129,16 +1041,7 @@ package body Cg_Expr.Ops is
                ETI   : constant Type_Info := Get_Type_Info (Ctx, ET);
                EP    : constant String := To_String (ETI.Pir_Type);
                F1, L1, F2, L2 : Unbounded_String;
-               D1    : constant String := Next_Reg (Ctx.E, "rd1");
-               N1    : constant String := Next_Reg (Ctx.E, "rn1");
-               P1    : constant String := Next_Reg (Ctx.E, "rp1");
-               C1    : constant String := Next_Reg (Ctx.E, "rc1");
-               D2    : constant String := Next_Reg (Ctx.E, "rd2");
-               N2    : constant String := Next_Reg (Ctx.E, "rn2");
-               P2    : constant String := Next_Reg (Ctx.E, "rp2");
-               C2    : constant String := Next_Reg (Ctx.E, "rc2");
                Mlt   : constant String := Next_Reg (Ctx.E, "rmlt");
-               MinL  : constant String := Next_Reg (Ctx.E, "rmin");
                Min64 : constant String := Next_Reg (Ctx.E, "rm64");
                L_H   : constant String := Next_Label (Ctx.E, "ar_lh");
                L_B   : constant String := Next_Label (Ctx.E, "ar_lb");
@@ -1186,8 +1089,10 @@ package body Cg_Expr.Ops is
                Emit_Label (Ctx.E, L_B);
                Emit_Inst (Ctx.E, Q1 & " = elem_ptr " & EP & ", " & To_String (L.Reg) & ", " & IR);
                Emit_Inst (Ctx.E, Q2 & " = elem_ptr " & EP & ", " & To_String (R_V.Reg) & ", " & IR);
-               Emit_Inst (Ctx.E, V1 & " = load." & EP & " " & Q1 & ", align " & Img (ETI.Align));
-               Emit_Inst (Ctx.E, V2 & " = load." & EP & " " & Q2 & ", align " & Img (ETI.Align));
+               Emit_Inst (Ctx.E, V1 & " = load." & EP & " " & Q1 & ", align " &
+                 Img (Natural'Max (1, Natural'Min (Natural'Max (1, ETI.Align), (if L.Align > 0 then L.Align else Natural'Max (1, ETI.Align))))));
+               Emit_Inst (Ctx.E, V2 & " = load." & EP & " " & Q2 & ", align " &
+                 Img (Natural'Max (1, Natural'Min (Natural'Max (1, ETI.Align), (if R_V.Align > 0 then R_V.Align else Natural'Max (1, ETI.Align))))));
                Emit_Inst (Ctx.E, Neq & " = cmp_ne." & EP & " " & V1 & ", " & V2);
                Emit_Inst (Ctx.E, Nx & " = add.i64 " & IR & ", 1 [unsafe_s]");
                Emit_Term (Ctx.E, "br " & Neq & ", " & L_D & ", " & L_H & "(" & Nx & ")");
@@ -1206,19 +1111,14 @@ package body Cg_Expr.Ops is
 
          -- Fixed-point * Fixed-point and Fixed-point / Fixed-point -> universal_fixed (f64)
          if (Op_Pos = 15 or else Op_Pos = 16)
-           and then Is_Fixed_Type (LT) and then Is_Fixed_Type (R_V.Ada_Type)
+           and then Is_Fixed_Type (LT) and then Is_Fixed_Type (Subst_Resolve_Type (Ctx, R_V.Ada_Type))
          then
             declare
-               LF   : constant String := Next_Reg (Ctx.E, "fl");
-               LS   : constant String := Next_Reg (Ctx.E, "fls");
-               RF   : constant String := Next_Reg (Ctx.E, "fr");
-               RS   : constant String := Next_Reg (Ctx.E, "frs");
-               OReg : constant String := Next_Reg (Ctx.E, "uf");
+               RT_Op : constant TREE := Subst_Resolve_Type (Ctx, R_V.Ada_Type);
+               LS    : constant String := Emit_Fixed_Ticks_To_F64 (Ctx, To_String (L.Reg), LT, "fl");
+               RS    : constant String := Emit_Fixed_Ticks_To_F64 (Ctx, To_String (R_V.Reg), RT_Op, "fr");
+               OReg  : constant String := Next_Reg (Ctx.E, "uf");
             begin
-               Emit_Inst (Ctx.E, LF & " = sitofp.f64 " & To_String (L.Reg));
-               Emit_Inst (Ctx.E, LS & " = fmul.f64 " & LF & ", " & Format_Float64 (Fixed_Small (LT)));
-               Emit_Inst (Ctx.E, RF & " = sitofp.f64 " & To_String (R_V.Reg));
-               Emit_Inst (Ctx.E, RS & " = fmul.f64 " & RF & ", " & Format_Float64 (Fixed_Small (R_V.Ada_Type)));
                if Op_Pos = 15 then
                   Emit_Inst (Ctx.E, OReg & " = fmul.f64 " & LS & ", " & RS);
                else
@@ -1285,35 +1185,16 @@ package body Cg_Expr.Ops is
             then
                declare
                   Cur_PT : constant String := To_String (Op_PT);
-                  W_PT   : Unbounded_String := Op_PT;
-                  Base_T : constant TREE :=
-                    (if Is_Integer_Type (LT) then Subst_Base_Type (Ctx, LT)
-                     else Subst_Base_Type (Ctx, R_V.Ada_Type));
-                  St_B   : Boolean;
-                  BLo, BHi : Integer_64;
+                  W_PT_S : constant String := Widen_Int_Arith_Type (Ctx, Cur_PT, LT, R_V.Ada_Type);
                begin
-                  Get_Discrete_Bounds (Base_T, St_B, BLo, BHi);
-                  if not St_B or else BLo < -2147483648 or else BHi > 2147483647 then
-                     W_PT := To_Unbounded_String ("i64");
-                  elsif BLo < -32768 or else BHi > 32767 then
-                     W_PT := To_Unbounded_String ("i32");
-                  elsif Cur_PT = "i8" then
-                     W_PT := To_Unbounded_String ("i16");
-                  end if;
-                  if (Is_Unsigned_Scalar (LT, Cur_PT) or else Is_Unsigned_Scalar (R_V.Ada_Type, Cur_PT))
-                    and then To_String (W_PT) = Cur_PT
-                  then
-                     W_PT := To_Unbounded_String
-                       (if Cur_PT = "i8" then "i16" elsif Cur_PT = "i16" then "i32" else "i64");
-                  end if;
-                  if To_String (W_PT) /= Cur_PT then
-                     L_Reg := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (L_Reg), Cur_PT, To_String (W_PT),
+                  if W_PT_S /= Cur_PT then
+                     L_Reg := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (L_Reg), Cur_PT, W_PT_S,
                                 Is_Unsigned => Is_Unsigned_Scalar (LT, Cur_PT)));
                      if Op_Pos /= 20 then
-                        R_Reg := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (R_Reg), Cur_PT, To_String (W_PT),
+                        R_Reg := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (R_Reg), Cur_PT, W_PT_S,
                                    Is_Unsigned => Is_Unsigned_Scalar (R_V.Ada_Type, Cur_PT)));
                      end if;
-                     Op_PT := W_PT;
+                     Op_PT := To_Unbounded_String (W_PT_S);
                   end if;
                end;
             end if;

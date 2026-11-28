@@ -476,7 +476,8 @@ package body EXPTYPE is
 	    return EVAL_TYPE_MARK(EXP);
 
 	else
-            QUIT("$$$$ node should be subtype indication");
+            ERROR(D(LX_SRCPOS, EXP), "Subtype indication required");
+	    return CONST_VOID;
 	end if;
     end EVAL_SUBTYPE_INDICATION;
 

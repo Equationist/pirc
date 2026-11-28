@@ -37,6 +37,7 @@ procedure PARPHASE is
   WW: SS_TYPE;
   TT: SS_TYPE;
   NODE_CREATED: 	BOOLEAN;  -- Node was created by this reduction
+  SEM_STACK_OVERFLOW:	BOOLEAN := FALSE;
 
   procedure MAIN;
   procedure OPEN_IFILE;
@@ -239,6 +240,7 @@ procedure PARPHASE is
 	    WW.I.H := STORESYM(TTEXT);
 	  end if;
 	  PUSH_NODE;
+	  exit PARSE_LOOP when SEM_STACK_OVERFLOW;
 	end if;
 
 	if TTYPE = LT_END_MARK then
@@ -304,6 +306,7 @@ procedure PARPHASE is
 	      exit
 		when ACTION <= 0;
 	      BUILD_TREE(ACTION, AP); -- increments AP internally
+	      exit PARSE_LOOP when SEM_STACK_OVERFLOW;
 	    end loop;
 	  end if;
 	  if ACTION > -30000 and ACTION <= -10000 then
@@ -832,6 +835,7 @@ procedure PARPHASE is
   begin
     if SS_SUB >= SS'LAST then
       ERROR(SOURCEPOS, "Parser semantic stack overflow");
+      SEM_STACK_OVERFLOW := TRUE;
       return;
     end if;
     SS_SUB := SS_SUB + 1;

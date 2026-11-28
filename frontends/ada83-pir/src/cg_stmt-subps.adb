@@ -18,6 +18,441 @@ with Lib_Binder;
 package body Cg_Stmt.Subps is
 
    -- =========================================================================
+   -- P6-W7.3 / Dedupe: Unified Static-Link Owner Collector & Frame Builder
+   -- =========================================================================
+
+   procedure Collect_Scope_Owners
+     (Ctx                 : in out Context;
+      Node                : TREE;
+      Owner_Key           : Unsigned_32;
+      Temp_Owners         : in out Var_Maps.Map;
+      Local_Meta          : in out U32_Vecs.Vector;
+      In_Gen_Bdy          : Boolean := False;
+      Include_Accept_Args : Boolean := False)
+   is
+      K : NODE_NAME;
+   begin
+      if Is_Void_Tree (Node) or else Node.TPG <= 0 or else Node.TLN = 0 then
+         return;
+      end if;
+      K := KIND (Node);
+      if K = DN_SUBPROGRAM_BODY or else K = DN_PACKAGE_BODY then
+         declare
+            SN : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, Node));
+         begin
+            if not Is_Void_Tree (SN) and then KIND (SN) = DN_GENERIC_ID then
+               Register_Generic_Body_Node (Ctx, SN, Node);
+               -- P6-W7.3: Never fall through uninstantiated nested generic package/subp bodies!
+               return;
+            end if;
+         end;
+         if K = DN_SUBPROGRAM_BODY then
+            return;
+         end if;
+         if K = DN_PACKAGE_BODY then
+            declare
+               Sub_P : constant TREE := Find_Gen_Subunit_Body (Ctx, Node);
+            begin
+               if not Is_Void_Tree (Sub_P) then
+                  Collect_Scope_Owners (Ctx, D (AS_BODY, Sub_P), Owner_Key, Temp_Owners, Local_Meta, In_Gen_Bdy, Include_Accept_Args);
+                  return;
+               end if;
+            end;
+         end if;
+      end if;
+      if K not in CLASS_ALL_SOURCE or else K = DN_SUBPROGRAM_BODY or else K = DN_TASK_BODY then
+         return;
+      end if;
+      if K = DN_TYPE_DECL or else K = DN_SUBTYPE_DECL then
+         declare
+            TID : constant TREE := D (AS_SOURCE_NAME, Node);
+            TS  : constant TREE :=
+              (if not Is_Void_Tree (TID) and then KIND (TID) in CLASS_TYPE_NAME
+               then Subst_Resolve_Type (Ctx, D (SM_TYPE_SPEC, TID)) else CONST_VOID);
+         begin
+            if not Is_Void_Tree (TS) then
+               if not In_Gen_Bdy then
+                  if KIND (TS) in DN_INTEGER | DN_ENUMERATION | DN_FLOAT | DN_FIXED | DN_CONSTRAINED_RECORD then
+                     Local_Meta.Append (Tree_Key (TS));
+                  elsif KIND (TS) = DN_CONSTRAINED_ARRAY and then not Is_Void_Tree (D (SM_INDEX_SUBTYPE_S, TS)) then
+                     declare
+                        IL : SEQ_TYPE := LIST (D (SM_INDEX_SUBTYPE_S, TS));
+                        IT : TREE;
+                     begin
+                        while not IS_EMPTY (IL) loop
+                           POP (IL, IT);
+                           declare
+                              IT_R : constant TREE := Subst_Resolve_Type (Ctx, IT);
+                           begin
+                              if not Is_Void_Tree (IT_R) then
+                                 Local_Meta.Append (Tree_Key (IT_R));
+                              end if;
+                           end;
+                        end loop;
+                     end;
+                  elsif KIND (TS) in DN_ACCESS | DN_CONSTRAINED_ACCESS then
+                     declare
+                        DT_A : constant TREE := Subst_Resolve_Type (Ctx, D (SM_DESIG_TYPE, TS));
+                     begin
+                        if not Is_Void_Tree (DT_A) and then KIND (DT_A) = DN_CONSTRAINED_RECORD then
+                           Local_Meta.Append (Tree_Key (DT_A));
+                        end if;
+                     end;
+                  end if;
+               end if;
+               if KIND (TS) in DN_ACCESS | DN_CONSTRAINED_ACCESS
+                 and then Type_Contains_Task (Ctx, D (SM_DESIG_TYPE, TS))
+               then
+                  declare
+                     BS : constant TREE := Base_Type_Spec (TS);
+                  begin
+                     if not Is_Void_Tree (BS) and then KIND (BS) = DN_ACCESS and then Is_Void_Tree (D (SM_DERIVED, BS)) then
+                        Local_Meta.Append (Tree_Key (BS));
+                     end if;
+                  end;
+               end if;
+            end if;
+         end;
+         return;
+      elsif K = DN_VARIABLE_DECL or else K = DN_CONSTANT_DECL then
+         declare
+            NS : SEQ_TYPE := LIST (D (AS_SOURCE_NAME_S, Node));
+            ID : TREE;
+         begin
+            while not IS_EMPTY (NS) loop
+               POP (NS, ID);
+               declare
+                  V : Var_Info;
+               begin
+                  V.Owner_Subp    := Owner_Key;
+                  V.Captured_Slot := (if In_Gen_Bdy then 1 else 0);
+                  Temp_Owners.Include (Tree_Key (Canonical_Def (ID)), V);
+               end;
+            end loop;
+         end;
+         return;
+      elsif K = DN_TASK_DECL then
+         declare
+            Src  : constant TREE := D (AS_SOURCE_NAME, Node);
+            TS_M : TREE := CONST_VOID;
+         begin
+            if not Is_Void_Tree (Src) and then KIND (Src) = DN_VARIABLE_ID then
+               declare
+                  V : Var_Info;
+               begin
+                  V.Owner_Subp    := Owner_Key;
+                  V.Captured_Slot := (if In_Gen_Bdy then 1 else 0);
+                  Temp_Owners.Include (Tree_Key (Canonical_Def (Src)), V);
+               end;
+               TS_M := Subst_Resolve_Type (Ctx, D (SM_OBJ_TYPE, Src));
+            elsif not Is_Void_Tree (Src) and then KIND (Src) in CLASS_TYPE_NAME then
+               TS_M := Subst_Resolve_Type (Ctx, D (SM_TYPE_SPEC, Src));
+            end if;
+            if not Is_Void_Tree (TS_M) and then KIND (TS_M) = DN_TASK_SPEC then
+               Local_Meta.Append (Tree_Key (TS_M));
+            end if;
+         end;
+         return;
+      elsif K = DN_LENGTH_ENUM_REP then
+         -- P3-6.6: Capture local dynamic 'STORAGE_SIZE slots in parent static-link frame
+         declare
+            AN : constant TREE := D (AS_NAME, Node);
+            EN : constant TREE := D (AS_EXP, Node);
+         begin
+            if not Is_Void_Tree (AN) and then KIND (AN) = DN_ATTRIBUTE and then not Is_Void_Tree (EN)
+              and then not Is_Void_Tree (D (AS_USED_NAME_ID, AN))
+              and then Sym_Name (D (AS_USED_NAME_ID, AN)) = "STORAGE_SIZE"
+            then
+               Local_Meta.Append (Tree_Key (EN));
+            end if;
+         end;
+         return;
+      elsif K = DN_RENAMES_OBJ_DECL then
+         declare
+            ID : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, Node));
+            V  : Var_Info;
+         begin
+            V.Owner_Subp    := Owner_Key;
+            V.Captured_Slot := (if In_Gen_Bdy then 1 else 0);
+            Temp_Owners.Include (Tree_Key (ID), V);
+         end;
+         return;
+      elsif K = DN_FOR or else K = DN_REVERSE then
+         declare
+            ID : constant TREE := D (AS_SOURCE_NAME, Node);
+            V  : Var_Info;
+         begin
+            V.Owner_Subp    := Owner_Key;
+            V.Captured_Slot := (if In_Gen_Bdy then 1 else 0);
+            Temp_Owners.Include (Tree_Key (ID), V);
+         end;
+         if not Include_Accept_Args then
+            return;
+         end if;
+      elsif K = DN_SUBPROG_ENTRY_DECL then
+         declare
+            UK : constant TREE := D (AS_UNIT_KIND, Node);
+         begin
+            if not Is_Void_Tree (UK) and then KIND (UK) = DN_INSTANTIATION then
+               Collect_Scope_Owners (Ctx, D (SM_DECL_S, UK), Owner_Key, Temp_Owners, Local_Meta, In_Gen_Bdy, Include_Accept_Args);
+               return;
+            elsif not Is_Void_Tree (UK) and then KIND (UK) = DN_RENAMES_UNIT then
+               declare
+                  SID : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, Node));
+                  V   : Var_Info;
+               begin
+                  V.Owner_Subp    := Owner_Key;
+                  V.Captured_Slot := (if In_Gen_Bdy then 1 else 0);
+                  Temp_Owners.Include (Tree_Key (SID), V);
+               end;
+               return;
+            elsif Is_Void_Tree (UK) and then not In_Gen_Bdy then
+               -- P6-W6.9: Capture local forward-declared subprogram elab flag slot in parent frame
+               declare
+                  SID : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, Node));
+               begin
+                  if not Is_Void_Tree (SID) and then KIND (SID) /= DN_GENERIC_ID then
+                     Local_Meta.Append (Tree_Key (SID));
+                  end if;
+               end;
+               return;
+            end if;
+         end;
+      elsif K = DN_PACKAGE_DECL then
+         declare
+            UK : constant TREE := D (AS_UNIT_KIND, Node);
+         begin
+            if not Is_Void_Tree (UK) and then KIND (UK) = DN_INSTANTIATION then
+               declare
+                  PID    : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, Node));
+                  Gen_Id : constant TREE := Canonical_Def (Get_Name_Defn (D (AS_NAME, UK)));
+                  GB     : TREE := CONST_VOID;
+               begin
+                  Collect_Scope_Owners (Ctx, D (SM_DECL_S, UK), Owner_Key, Temp_Owners, Local_Meta, In_Gen_Bdy, Include_Accept_Args);
+                  Collect_Scope_Owners (Ctx, D (SM_SPEC, PID), Owner_Key, Temp_Owners, Local_Meta, In_Gen_Bdy, Include_Accept_Args);
+                  -- P3-5.1: Propagate nested generic bodies in instantiated package spec
+                  declare
+                     GSp : constant TREE := (if not Is_Void_Tree (Gen_Id) and then KIND (Gen_Id) = DN_GENERIC_ID then D (SM_SPEC, Gen_Id) else CONST_VOID);
+                     ISp : constant TREE := D (SM_SPEC, PID);
+                     Saved_Sub : constant Tree_Maps.Map := Ctx.Generic_Subst;
+                  begin
+                     if not Is_Void_Tree (GSp) and then KIND (GSp) = DN_PACKAGE_SPEC
+                       and then not Is_Void_Tree (ISp) and then KIND (ISp) = DN_PACKAGE_SPEC
+                     then
+                        Map_Decl_List_Ids (Ctx, D (AS_DECL_S1, GSp), D (AS_DECL_S1, ISp));
+                        Map_Decl_List_Ids (Ctx, D (AS_DECL_S2, GSp), D (AS_DECL_S2, ISp));
+                     end if;
+                     Ctx.Generic_Subst := Saved_Sub;
+                  end;
+                  GB := Resolve_Generic_Body (Ctx, Gen_Id);
+                  if not Is_Void_Tree (GB) then
+                     if KIND (GB) = DN_PACKAGE_BODY then
+                        Collect_Scope_Owners (Ctx, D (AS_BODY, GB), Owner_Key, Temp_Owners, Local_Meta, True, Include_Accept_Args);
+                     else
+                        Collect_Scope_Owners (Ctx, GB, Owner_Key, Temp_Owners, Local_Meta, True, Include_Accept_Args);
+                     end if;
+                  end if;
+                  return;
+               end;
+            end if;
+         end;
+      elsif Include_Accept_Args and then K = DN_ACCEPT then
+         declare
+            APS : constant TREE := D (AS_PARAM_S, Node);
+         begin
+            if not Is_Void_Tree (APS) then
+               declare
+                  PL : SEQ_TYPE := LIST (APS);
+                  P  : TREE;
+               begin
+                  while not IS_EMPTY (PL) loop
+                     POP (PL, P);
+                     declare
+                        NS : SEQ_TYPE := LIST (D (AS_SOURCE_NAME_S, P));
+                        ID : TREE;
+                     begin
+                        while not IS_EMPTY (NS) loop
+                           POP (NS, ID);
+                           declare
+                              V : Var_Info;
+                           begin
+                              V.Owner_Subp    := Owner_Key;
+                              V.Captured_Slot := (if In_Gen_Bdy then 1 else 0);
+                              Temp_Owners.Include (Tree_Key (Canonical_Def (ID)), V);
+                              Temp_Owners.Include (Tree_Key (ID), V);
+                           end;
+                        end loop;
+                     end;
+                  end loop;
+               end;
+            end if;
+         end;
+      end if;
+      if ARITY (Node) = ARBITRARY then
+         declare
+            L  : SEQ_TYPE := LIST (Node);
+            It : TREE;
+         begin
+            while not IS_EMPTY (L) loop
+               POP (L, It);
+               Collect_Scope_Owners (Ctx, It, Owner_Key, Temp_Owners, Local_Meta, In_Gen_Bdy, Include_Accept_Args);
+            end loop;
+         end;
+      else
+         for I in 1 .. ARITIES'Pos (ARITY (Node)) loop
+            Collect_Scope_Owners (Ctx, DABS (I, Node), Owner_Key, Temp_Owners, Local_Meta, In_Gen_Bdy, Include_Accept_Args);
+         end loop;
+      end if;
+   end Collect_Scope_Owners;
+
+   procedure Append_Local_Meta_Captures
+     (Local_Meta    : U32_Vecs.Vector;
+      Captured_Vars : in out Cap_Vecs.Vector)
+   is
+   begin
+      for MK of Local_Meta loop
+         declare
+            Found_M : Boolean := False;
+         begin
+            for CP of Captured_Vars loop
+               if CP.Path_Hash = 0 and then CP.Var_Key = MK then
+                  Found_M := True;
+                  exit;
+               end if;
+            end loop;
+            if not Found_M then
+               Captured_Vars.Append ((Var_Key => MK, Path_Hash => 0, Cap_Key => 0));
+            end if;
+         end;
+      end loop;
+   end Append_Local_Meta_Captures;
+
+   procedure Build_Capture_Frame
+     (Ctx           : in out Context;
+      Owner_Key     : Unsigned_32;
+      Frame_Type    : String;
+      Captured_Vars : Cap_Vecs.Vector;
+      Has_Self_Slot : Boolean)
+   is
+      N_Cap    : constant Natural := Natural (Captured_Vars.Length);
+      Slot_Off : constant Natural := (if Has_Self_Slot then 1 else 0);
+      FT_Decl  : Unbounded_String :=
+        To_Unbounded_String ("type " & Frame_Type & (if Has_Self_Slot then " = { ptr, ptr" else " = { ptr"));
+   begin
+      for Slot in 1 .. N_Cap loop
+         Append (FT_Decl, ", ptr");
+      end loop;
+      for Slot in 1 .. N_Cap loop
+         Append (FT_Decl, ", ptr");
+         declare
+            CP : constant Cap_Pair := Captured_Vars.Element (Slot - 1);
+            CK : constant Unsigned_32 := CP.Var_Key;
+         begin
+            if CP.Cap_Key /= 0 then
+               Ctx.Gen_Cap_Slots.Include
+                 (CP.Cap_Key,
+                  (Cap_Slot     => Slot + Slot_Off,
+                   Con_Cap_Slot => N_Cap + Slot + Slot_Off,
+                   Var_Key      => CK,
+                   Path_Hash    => CP.Path_Hash));
+            else
+               declare
+                  V : Var_Info;
+               begin
+                  if Ctx.Vars.Contains (CK) then
+                     V := Ctx.Vars.Element (CK);
+                  end if;
+                  V.Captured_Slot     := Slot + Slot_Off;
+                  V.Con_Captured_Slot := N_Cap + Slot + Slot_Off;
+                  V.Owner_Subp        := Owner_Key;
+                  Ctx.Vars.Include (CK, V);
+               end;
+            end if;
+         end;
+      end loop;
+      Append (FT_Decl, " }");
+      Add_Type_Decl (Ctx.E, To_String (FT_Decl));
+   end Build_Capture_Frame;
+
+   procedure Analyze_And_Build_Capture_Frame
+     (Ctx                 : in out Context;
+      Owner_Key           : Unsigned_32;
+      Frame_Key_Node      : TREE;
+      Block_B             : TREE;
+      Temp_Owners         : in out Var_Maps.Map;
+      Include_Accept_Args : Boolean;
+      Has_Self_Slot       : Boolean)
+   is
+      Local_Meta    : U32_Vecs.Vector;
+      Captured_Vars : Cap_Vecs.Vector;
+      Nested_Subps  : U32_Vecs.Vector;
+      Has_T         : Boolean;
+      SI            : Subp_Info;
+   begin
+      Collect_Scope_Owners (Ctx, Block_B, Owner_Key, Temp_Owners, Local_Meta, Include_Accept_Args => Include_Accept_Args);
+      Scan_Tree_For_Captures (Ctx, Block_B, Owner_Key, Temp_Owners, Ctx.Subps, Captured_Vars, Nested_Subps, Owner_Key);
+      Has_T := Item_List_Has_Tasks (Ctx, D (AS_ITEM_S, Block_B));
+      -- P3-4.3: Capture local access-master, task/subp-elab, and frozen subtype slots whenever nested subps/tasks exist
+      if not Local_Meta.Is_Empty and then (not Nested_Subps.Is_Empty or else Has_T) then
+         Append_Local_Meta_Captures (Local_Meta, Captured_Vars);
+      end if;
+
+      -- Reload SI (Needs_SL might have been set by outer scan!)
+      SI := Ctx.Subps.Element (Owner_Key);
+      if Has_Self_Slot or else not Captured_Vars.Is_Empty or else SI.Needs_SL then
+         -- Propagate Needs_SL to all nested subprograms so sibling/grandchild calls always have a valid SL!
+         for NK of Nested_Subps loop
+            if Ctx.Subps.Contains (NK) then
+               declare
+                  NSI : Subp_Info := Ctx.Subps.Element (NK);
+               begin
+                  NSI.Needs_SL := True;
+                  Ctx.Subps.Replace (NK, NSI);
+               end;
+            end if;
+         end loop;
+      end if;
+      if not Captured_Vars.Is_Empty
+        or else (SI.Needs_SL and then not Nested_Subps.Is_Empty)
+        or else (Has_Self_Slot and then (not Nested_Subps.Is_Empty or else Has_T))
+      then
+         SI.Has_Frame := True;
+         SI.Frame_Type := To_Unbounded_String ("@__frame_" & Tree_Key_Str (Frame_Key_Node) & To_String (Ctx.Gen_Inst_Tag));
+         Build_Capture_Frame (Ctx, Owner_Key, To_String (SI.Frame_Type), Captured_Vars, Has_Self_Slot => Has_Self_Slot);
+         Ctx.Subps.Replace (Owner_Key, SI);
+      end if;
+   end Analyze_And_Build_Capture_Frame;
+
+   -- Export & save a Dijkstra-display global for a formal parameter visible to separate subunits
+   procedure Emit_Stub_Display_Global
+     (Ctx      : in out Context;
+      Can_P    : TREE;
+      Pir_Type : String;
+      Align    : Natural;
+      GSym_Out : out Unbounded_String;
+      GA_Out   : out Unbounded_String)
+   is
+      GSym : constant String := "@ada_g__" & Qualified_Ada_Name (Can_P);
+      GA   : constant String := Next_Reg (Ctx.E, "spga");
+      OldV : constant String := Next_Reg (Ctx.E, "spov");
+      Sav  : constant String := Next_Reg (Ctx.E, "spsv");
+   begin
+      Add_Global_Decl (Ctx.E, GSym,
+        "export " & GSym & " = global " & Pir_Type & " = zeroinit, align " & Img (Align));
+      Emit_Entry_Alloca (Ctx.E, Sav & " = alloca " & Pir_Type & ", align " & Img (Align));
+      Emit_Inst (Ctx.E, GA & " = addr " & GSym);
+      Emit_Inst (Ctx.E, OldV & " = load." & Pir_Type & " " & GA & ", align " & Img (Align));
+      Emit_Inst (Ctx.E, "store." & Pir_Type & " " & OldV & ", " & Sav & ", align " & Img (Align));
+      Ctx.Stub_Restores.Append ((Ptr_Reg  => To_Unbounded_String (GA),
+                                 Loc_Reg  => To_Unbounded_String (Sav),
+                                 Pir_Type => To_Unbounded_String (Pir_Type),
+                                 Align    => Align,
+                                 Ada_Type => CONST_VOID));
+      GSym_Out := To_Unbounded_String (GSym);
+      GA_Out   := To_Unbounded_String (GA);
+   end Emit_Stub_Display_Global;
+
+   -- =========================================================================
    -- Subprogram Body Emission (with Static-Link Frame Setup)
    -- =========================================================================
 
@@ -46,9 +481,8 @@ package body Cg_Stmt.Subps is
       Saved_Buf      : Pir_Emit.Func_Buffer;
       Saved_State    : constant Subp_State_Snapshot := Save_Subp_State (Ctx);
       Saved_Key      : constant Unsigned_32 := Saved_State.Cur_Subp_Key;
-
-      Captured_Vars  : Cap_Vecs.Vector;
-      Nested_Subps   : U32_Vecs.Vector;
+      -- P6-W7.10: Save & restore Ctx.Generic_Subst and never insert self-cycles so Ctx.Types caching stays active!
+      Saved_Subst    : constant Tree_Maps.Map := Ctx.Generic_Subst;
    begin
       declare
          Bdy_Hdr : constant TREE := D (AS_HEADER, Body_Node);
@@ -73,8 +507,17 @@ package body Cg_Stmt.Subps is
                         begin
                            while not IS_EMPTY (BNS) and then not IS_EMPTY (SNS) loop
                               POP (BNS, BID); POP (SNS, SID_N);
-                              Ctx.Generic_Subst.Include (Tree_Key (Canonical_Def (BID)), Canonical_Def (SID_N));
-                              Ctx.Generic_Subst.Include (Tree_Key (BID), Canonical_Def (SID_N));
+                              declare
+                                 Can_B : constant TREE := Canonical_Def (BID);
+                                 Can_S : constant TREE := Canonical_Def (SID_N);
+                              begin
+                                 if Can_B /= Can_S then
+                                    Ctx.Generic_Subst.Include (Tree_Key (Can_B), Can_S);
+                                 end if;
+                                 if BID /= Can_S then
+                                    Ctx.Generic_Subst.Include (Tree_Key (BID), Can_S);
+                                 end if;
+                              end;
                            end loop;
                         end;
                      end loop;
@@ -98,6 +541,7 @@ package body Cg_Stmt.Subps is
                  Override_Spec => Spec_Node,
                  Is_Exported   => Is_Exported,
                  Is_Subunit    => Is_Subunit);
+               Ctx.Generic_Subst := Saved_Subst;
                return;
             end if;
          end;
@@ -122,227 +566,14 @@ package body Cg_Stmt.Subps is
       -- Handle external separate subunit stub: declare extern and skip
       if Is_Void_Tree (Block_B) or else KIND (Block_B) = DN_STUB then
          Ensure_Extern_Subp (Ctx, Subp_Id, SI);
+         Ctx.Generic_Subst := Saved_Subst;
          return;
       end if;
 
       -- Pre-register local variables, block variables, loop variables, & parameters for static-link capture scan
       declare
          Temp_Owners : Var_Maps.Map;
-         Local_Meta  : U32_Vecs.Vector;
-         PS : constant TREE := D (AS_PARAM_S, Spec_Node);
-
-         procedure Collect_Local_Owners (Node : TREE; In_Gen_Bdy : Boolean := False) is
-            K : NODE_NAME;
-         begin
-            if Is_Void_Tree (Node) or else Node.TPG <= 0 or else Node.TLN = 0 then
-               return;
-            end if;
-            K := KIND (Node);
-            if K = DN_SUBPROGRAM_BODY or else K = DN_PACKAGE_BODY then
-               declare
-                  SN : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, Node));
-               begin
-                  if not Is_Void_Tree (SN) and then KIND (SN) = DN_GENERIC_ID then
-                     if not Ctx.Generic_Body.Contains (Tree_Key (SN))
-                       or else Is_Void_Tree (D (AS_BODY, Node))
-                       or else KIND (D (AS_BODY, Node)) /= DN_STUB
-                     then
-                        Ctx.Generic_Body.Include (Tree_Key (SN), Node);
-                     end if;
-                  end if;
-               end;
-                  if K = DN_SUBPROGRAM_BODY then
-                     return;
-                  end if;
-                  if K = DN_PACKAGE_BODY then
-                     declare
-                        Sub_P : constant TREE := Find_Gen_Subunit_Body (Ctx, Node);
-                     begin
-                        if not Is_Void_Tree (Sub_P) then
-                           Collect_Local_Owners (D (AS_BODY, Sub_P), In_Gen_Bdy);
-                           return;
-                        end if;
-                     end;
-                  end if;
-            end if;
-            if K not in CLASS_ALL_SOURCE or else K = DN_SUBPROGRAM_BODY or else K = DN_TASK_BODY then
-               return;
-            end if;
-            if K = DN_TYPE_DECL then
-               declare
-                  TID : constant TREE := D (AS_SOURCE_NAME, Node);
-                  TS  : constant TREE :=
-                    (if not Is_Void_Tree (TID) and then KIND (TID) in CLASS_TYPE_NAME
-                     then Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_TYPE_SPEC, TID))) else CONST_VOID);
-               begin
-                  if not Is_Void_Tree (TS) and then KIND (TS) in DN_ACCESS | DN_CONSTRAINED_ACCESS
-                    and then Type_Contains_Task (Ctx, D (SM_DESIG_TYPE, TS))
-                  then
-                     declare
-                        BS : constant TREE := Base_Type_Spec (TS);
-                     begin
-                        if not Is_Void_Tree (BS) and then KIND (BS) = DN_ACCESS and then Is_Void_Tree (D (SM_DERIVED, BS)) then
-                           Local_Meta.Append (Tree_Key (BS));
-                        end if;
-                     end;
-                  end if;
-               end;
-               return;
-            elsif K = DN_VARIABLE_DECL or else K = DN_CONSTANT_DECL then
-               declare
-                  NS : SEQ_TYPE := LIST (D (AS_SOURCE_NAME_S, Node));
-                  ID : TREE;
-               begin
-                  while not IS_EMPTY (NS) loop
-                     POP (NS, ID);
-                     declare
-                        V : Var_Info;
-                     begin
-                        V.Owner_Subp    := Subp_Key;
-                        V.Captured_Slot := (if In_Gen_Bdy then 1 else 0);
-                        Temp_Owners.Include (Tree_Key (Canonical_Def (ID)), V);
-                     end;
-                  end loop;
-               end;
-               return;
-            elsif K = DN_TASK_DECL then
-               declare
-                  Src : constant TREE := D (AS_SOURCE_NAME, Node);
-                  TS_M : TREE := CONST_VOID;
-               begin
-                  if not Is_Void_Tree (Src) and then KIND (Src) = DN_VARIABLE_ID then
-                     declare
-                        V : Var_Info;
-                     begin
-                        V.Owner_Subp    := Subp_Key;
-                        V.Captured_Slot := (if In_Gen_Bdy then 1 else 0);
-                        Temp_Owners.Include (Tree_Key (Canonical_Def (Src)), V);
-                     end;
-                     TS_M := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_OBJ_TYPE, Src)));
-                  elsif not Is_Void_Tree (Src) and then KIND (Src) in CLASS_TYPE_NAME then
-                     TS_M := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_TYPE_SPEC, Src)));
-                  end if;
-                  if not Is_Void_Tree (TS_M) and then KIND (TS_M) = DN_TASK_SPEC then
-                     Local_Meta.Append (Tree_Key (TS_M));
-                  end if;
-               end;
-               return;
-            elsif K = DN_LENGTH_ENUM_REP then
-               -- P3-6.6: Capture local dynamic 'STORAGE_SIZE slots in parent static-link frame
-               declare
-                  AN : constant TREE := D (AS_NAME, Node);
-                  EN : constant TREE := D (AS_EXP, Node);
-               begin
-                  if not Is_Void_Tree (AN) and then KIND (AN) = DN_ATTRIBUTE and then not Is_Void_Tree (EN)
-                    and then not Is_Void_Tree (D (AS_USED_NAME_ID, AN))
-                    and then Sym_Name (D (AS_USED_NAME_ID, AN)) = "STORAGE_SIZE"
-                  then
-                     Local_Meta.Append (Tree_Key (EN));
-                  end if;
-               end;
-               return;
-            elsif K = DN_RENAMES_OBJ_DECL then
-               declare
-                  ID : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, Node));
-                  V  : Var_Info;
-               begin
-                  V.Owner_Subp    := Subp_Key;
-                  V.Captured_Slot := (if In_Gen_Bdy then 1 else 0);
-                  Temp_Owners.Include (Tree_Key (ID), V);
-               end;
-               return;
-            elsif K = DN_FOR or else K = DN_REVERSE then
-               declare
-                  ID : constant TREE := D (AS_SOURCE_NAME, Node);
-                  V  : Var_Info;
-               begin
-                  V.Owner_Subp    := Subp_Key;
-                  V.Captured_Slot := (if In_Gen_Bdy then 1 else 0);
-                  Temp_Owners.Include (Tree_Key (ID), V);
-               end;
-               return;
-            elsif K = DN_SUBPROG_ENTRY_DECL then
-               declare
-                  UK : constant TREE := D (AS_UNIT_KIND, Node);
-               begin
-                  if not Is_Void_Tree (UK) and then KIND (UK) = DN_INSTANTIATION then
-                     Collect_Local_Owners (D (SM_DECL_S, UK), In_Gen_Bdy);
-                     return;
-                  elsif not Is_Void_Tree (UK) and then KIND (UK) = DN_RENAMES_UNIT then
-                     declare
-                        SID : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, Node));
-                        V   : Var_Info;
-                     begin
-                        V.Owner_Subp    := Subp_Key;
-                        V.Captured_Slot := (if In_Gen_Bdy then 1 else 0);
-                        Temp_Owners.Include (Tree_Key (SID), V);
-                     end;
-                     return;
-                  end if;
-               end;
-            elsif K = DN_PACKAGE_DECL then
-               declare
-                  UK : constant TREE := D (AS_UNIT_KIND, Node);
-               begin
-                  if not Is_Void_Tree (UK) and then KIND (UK) = DN_INSTANTIATION then
-                     declare
-                        PID    : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, Node));
-                        Gen_Id : constant TREE := Canonical_Def (Get_Name_Defn (D (AS_NAME, UK)));
-                        GK     : constant Unsigned_32 := Tree_Key (Gen_Id);
-                        GB     : TREE := CONST_VOID;
-                     begin
-                        Collect_Local_Owners (D (SM_DECL_S, UK), In_Gen_Bdy);
-                        Collect_Local_Owners (D (SM_SPEC, PID), In_Gen_Bdy);
-                        -- P3-5.1: Propagate nested generic bodies in instantiated package spec
-                        declare
-                           GSp : constant TREE := (if not Is_Void_Tree (Gen_Id) and then KIND (Gen_Id) = DN_GENERIC_ID then D (SM_SPEC, Gen_Id) else CONST_VOID);
-                           ISp : constant TREE := D (SM_SPEC, PID);
-                           Saved_Sub : constant Tree_Maps.Map := Ctx.Generic_Subst;
-                        begin
-                           if not Is_Void_Tree (GSp) and then KIND (GSp) = DN_PACKAGE_SPEC
-                             and then not Is_Void_Tree (ISp) and then KIND (ISp) = DN_PACKAGE_SPEC
-                           then
-                              Map_Decl_List_Ids (Ctx, D (AS_DECL_S1, GSp), D (AS_DECL_S1, ISp));
-                              Map_Decl_List_Ids (Ctx, D (AS_DECL_S2, GSp), D (AS_DECL_S2, ISp));
-                           end if;
-                           Ctx.Generic_Subst := Saved_Sub;
-                        end;
-                        if Ctx.Generic_Body.Contains (GK) then
-                           GB := Ctx.Generic_Body.Element (GK);
-                        elsif not Is_Void_Tree (Gen_Id) and then KIND (Gen_Id) = DN_GENERIC_ID then
-                           GB := D (SM_BODY, Gen_Id);
-                           if Is_Void_Tree (GB) then
-                              GB := D (XD_BODY, Gen_Id);
-                           end if;
-                        end if;
-                        if not Is_Void_Tree (GB) then
-                           if KIND (GB) = DN_PACKAGE_BODY then
-                              Collect_Local_Owners (D (AS_BODY, GB), True);
-                           else
-                              Collect_Local_Owners (GB, True);
-                           end if;
-                        end if;
-                        return;
-                     end;
-                  end if;
-               end;
-            end if;
-            if ARITY (Node) = ARBITRARY then
-               declare
-                  L    : SEQ_TYPE := LIST (Node);
-                  Item : TREE;
-               begin
-                  while not IS_EMPTY (L) loop
-                     POP (L, Item);
-                     Collect_Local_Owners (Item, In_Gen_Bdy);
-                  end loop;
-               end;
-            else
-               for I in 1 .. ARITIES'Pos (ARITY (Node)) loop
-                  Collect_Local_Owners (DABS (I, Node), In_Gen_Bdy);
-               end loop;
-            end if;
-         end Collect_Local_Owners;
+         PS          : constant TREE := D (AS_PARAM_S, Spec_Node);
       begin
          if not Is_Void_Tree (PS) then
             declare
@@ -368,84 +599,11 @@ package body Cg_Stmt.Subps is
                end loop;
             end;
          end if;
-         Collect_Local_Owners (Block_B);
-         Scan_Tree_For_Captures (Ctx, Block_B, Subp_Key, Temp_Owners, Ctx.Subps, Captured_Vars, Nested_Subps, Subp_Key);
-         -- P3-4.3: Capture local access-master & task-elab slots in frame whenever nested subprograms/tasks exist
-         if not Local_Meta.Is_Empty and then (not Nested_Subps.Is_Empty or else Item_List_Has_Tasks (Ctx, D (AS_ITEM_S, Block_B))) then
-            for MK of Local_Meta loop
-               declare
-                  Found_M : Boolean := False;
-               begin
-                  for CP of Captured_Vars loop
-                     if CP.Inst_Key = 0 and then CP.Var_Key = MK then
-                        Found_M := True;
-                        exit;
-                     end if;
-                  end loop;
-                  if not Found_M then
-                     Captured_Vars.Append ((Inst_Key => 0, Var_Key => MK));
-                  end if;
-               end;
-            end loop;
-         end if;
+         Analyze_And_Build_Capture_Frame
+           (Ctx, Subp_Key, Subp_Id, Block_B, Temp_Owners,
+            Include_Accept_Args => False, Has_Self_Slot => False);
       end;
-
-      -- Reload SI (Needs_SL might have been set by outer scan!)
       SI := Ctx.Subps.Element (Subp_Key);
-      if not Captured_Vars.Is_Empty or else SI.Needs_SL then
-         -- Propagate Needs_SL to all nested subprograms inside this subprogram so sibling/grandchild calls always have a valid SL!
-         for NK of Nested_Subps loop
-            if Ctx.Subps.Contains (NK) then
-               declare
-                  NSI : Subp_Info := Ctx.Subps.Element (NK);
-               begin
-                  NSI.Needs_SL := True;
-                  Ctx.Subps.Replace (NK, NSI);
-               end;
-            end if;
-         end loop;
-      end if;
-      if not Captured_Vars.Is_Empty or else (SI.Needs_SL and then not Nested_Subps.Is_Empty) then
-         SI.Has_Frame := True;
-         SI.Frame_Type := To_Unbounded_String ("@__frame_" & Tree_Key_Str (Subp_Id) & To_String (Ctx.Gen_Inst_Tag));
-         -- Emit frame struct: { ptr parent_sl, ptr cap1..capN, ptr con1..conN }
-         declare
-            N_Cap     : constant Natural := Natural (Captured_Vars.Length);
-            FT_Decl   : Unbounded_String := To_Unbounded_String ("type " & To_String (SI.Frame_Type) & " = { ptr");
-         begin
-            for Slot in 1 .. N_Cap loop
-               Append (FT_Decl, ", ptr");
-            end loop;
-            for Slot in 1 .. N_Cap loop
-               Append (FT_Decl, ", ptr");
-               declare
-                  CP : constant Cap_Pair := Captured_Vars.Element (Slot - 1);
-                  CK : constant Unsigned_32 := CP.Var_Key;
-               begin
-                  if CP.Inst_Key /= 0 then
-                     Ctx.Gen_Cap_Slots.Include
-                       (Shift_Left (Unsigned_64 (CP.Inst_Key), 32) or Unsigned_64 (CK),
-                        (Cap_Slot => Slot, Con_Cap_Slot => N_Cap + Slot));
-                  else
-                     declare
-                        V : Var_Info;
-                     begin
-                        if Ctx.Vars.Contains (CK) then
-                           V := Ctx.Vars.Element (CK);
-                        end if;
-                        V.Captured_Slot     := Slot;
-                        V.Con_Captured_Slot := N_Cap + Slot;
-                        V.Owner_Subp        := Subp_Key;
-                        Ctx.Vars.Include (CK, V);
-                     end;
-                  end if;
-               end;
-            end loop;
-            Append (FT_Decl, " }");
-            Add_Type_Decl (Ctx.E, To_String (FT_Decl));
-         end;
-         Ctx.Subps.Replace (Subp_Key, SI);
-      end if;
 
       -- Build function header
       declare
@@ -526,19 +684,25 @@ package body Cg_Stmt.Subps is
       -- LRM 3.9: check subprogram body has been elaborated before call (c39006*, ca5006a)
       if Ctx.Enable_Checks and then Length (SI.Elab_Flag) > 0 then
          declare
-            FA    : constant String := Next_Reg (Ctx.E, "sfa");
-            FV    : constant String := Next_Reg (Ctx.E, "sfv");
-            NE    : constant String := Next_Reg (Ctx.E, "sne");
-            L_Bad : constant String := Next_Label (Ctx.E, "spe_b");
-            L_Ok  : constant String := Next_Label (Ctx.E, "spe_o");
+            FA : Unbounded_String;
          begin
-            Emit_Inst (Ctx.E, FA & " = addr " & To_String (SI.Elab_Flag));
-            Emit_Inst (Ctx.E, FV & " = load.i8 " & FA & ", align 1");
-            Emit_Inst (Ctx.E, NE & " = cmp_eq.i8 " & FV & ", 0");
-            Emit_Term (Ctx.E, "br " & NE & ", " & L_Bad & ", " & L_Ok);
-            Emit_Label (Ctx.E, L_Bad);
-            Emit_Raise_Tag (Ctx, Program_Error_Tag (Ctx));
-            Emit_Label (Ctx.E, L_Ok);
+            if SI.Elab_Is_Local and then SI.Elab_Cap_Slot > 0 and then SI.Needs_SL then
+               declare
+                  SlotP : constant String := Emit_Captured_Slot_Ptr (Ctx, SI.Elab_Owner, SI.Elab_Cap_Slot);
+                  PtrR  : constant String := Next_Reg (Ctx.E, "sfp");
+               begin
+                  Emit_Inst (Ctx.E, PtrR & " = load.ptr " & SlotP & ", align 8");
+                  FA := To_Unbounded_String (PtrR);
+               end;
+            else
+               declare
+                  GA : constant String := Next_Reg (Ctx.E, "sfa");
+               begin
+                  Emit_Inst (Ctx.E, GA & " = addr " & To_String (SI.Elab_Flag));
+                  FA := To_Unbounded_String (GA);
+               end;
+            end if;
+            Emit_Check_Elab_Flag_Ptr (Ctx, To_String (FA), "spe");
          end;
       end if;
 
@@ -563,32 +727,10 @@ package body Cg_Stmt.Subps is
       -- formal parameters via Dijkstra-display globals (saved on entry, restored on exit)
       -- so child subunits can access both non-recursive and recursive frames!
       declare
-         Subp_Has_Stubs : Boolean := False;
+         Subp_Has_Stubs : constant Boolean :=
+           not Is_Void_Tree (Block_B) and then KIND (Block_B) /= DN_STUB
+           and then Contains_Ext_Stub (Ctx, D (AS_ITEM_S, Block_B));
       begin
-         if not Is_Void_Tree (Block_B) and then KIND (Block_B) /= DN_STUB then
-            declare
-               IS_N : constant TREE := D (AS_ITEM_S, Block_B);
-            begin
-               if not Is_Void_Tree (IS_N) then
-                  declare
-                     SL : SEQ_TYPE := LIST (IS_N);
-                     IT : TREE;
-                  begin
-                     while not IS_EMPTY (SL) loop
-                        POP (SL, IT);
-                        if (KIND (IT) = DN_SUBPROGRAM_BODY or else KIND (IT) = DN_PACKAGE_BODY or else KIND (IT) = DN_TASK_BODY)
-                          and then not Is_Void_Tree (D (AS_BODY, IT))
-                          and then KIND (D (AS_BODY, IT)) = DN_STUB
-                          and then not Is_Gen_Subunit_Stub (Ctx, IT)
-                        then
-                           Subp_Has_Stubs := True;
-                           exit;
-                        end if;
-                     end loop;
-                  end;
-               end if;
-            end;
-         end if;
 
       if not Is_Void_Tree (Spec_Node) then
          declare
@@ -653,28 +795,15 @@ package body Cg_Stmt.Subps is
                                                             Pir_Type => To_Unbounded_String ("@__ada_arr_desc"),
                                                             Align    => 8,
                                                             Ada_Type => CONST_VOID));
-                                 if VInfo.Captured_Slot > 0 and then SI.Has_Frame then
-                                    declare
-                                       FP : constant String := Next_Reg (Ctx.E, "pfp");
-                                    begin
-                                       Emit_Inst (Ctx.E,
-                                         FP & " = field_ptr " & To_String (SI.Frame_Type) & ", " &
-                                         To_String (Ctx.Cur_Frame_Reg) & ", " & Img (VInfo.Captured_Slot));
-                                       Emit_Inst (Ctx.E, "store.ptr " & GA & ", " & FP & ", align 8");
-                                    end;
-                                 end if;
+                                 Maybe_Spill_To_Frame (Ctx, VInfo.Captured_Slot, GA);
                               end;
                            elsif VInfo.Captured_Slot > 0 and then SI.Has_Frame then
                               declare
                                  DR : constant String := Next_Reg (Ctx.E, "pdesc");
-                                 FP : constant String := Next_Reg (Ctx.E, "pfp");
                               begin
                                  Emit_Entry_Alloca (Ctx.E, DR & " = alloca @__ada_arr_desc, align 8");
                                  Emit_Store_Arr_Desc (Ctx, DR, PN & "_ptr", VInfo.First_Regs, VInfo.Last_Regs, TI.NDims);
-                                 Emit_Inst (Ctx.E,
-                                   FP & " = field_ptr " & To_String (SI.Frame_Type) & ", " &
-                                   To_String (Ctx.Cur_Frame_Reg) & ", " & Img (VInfo.Captured_Slot));
-                                 Emit_Inst (Ctx.E, "store.ptr " & DR & ", " & FP & ", align 8");
+                                 Maybe_Spill_To_Frame (Ctx, VInfo.Captured_Slot, DR);
                                  VInfo.Has_Desc := True;
                               end;
                            end if;
@@ -687,45 +816,21 @@ package body Cg_Stmt.Subps is
                            if Subp_Has_Stubs then
                               -- Export pointer display so separate subunits can access parent composite formal params
                               declare
-                                 GSym : constant String := "@ada_g__" & Qualified_Ada_Name (Can_P);
-                                 GA   : constant String := Next_Reg (Ctx.E, "sppa");
-                                 OldV : constant String := Next_Reg (Ctx.E, "sppo");
-                                 Sav  : constant String := Next_Reg (Ctx.E, "spps");
+                                 GSym_U, GA_U : Unbounded_String;
                               begin
-                                 Add_Global_Decl (Ctx.E, GSym,
-                                   "export " & GSym & " = global ptr = zeroinit, align 8");
-                                 Emit_Entry_Alloca (Ctx.E, Sav & " = alloca ptr, align 8");
-                                 Emit_Inst (Ctx.E, GA & " = addr " & GSym);
-                                 Emit_Inst (Ctx.E, OldV & " = load.ptr " & GA & ", align 8");
-                                 Emit_Inst (Ctx.E, "store.ptr " & OldV & ", " & Sav & ", align 8");
-                                 Emit_Inst (Ctx.E, "store.ptr " & PN & ", " & GA & ", align 8");
-                                 Ctx.Stub_Restores.Append ((Ptr_Reg  => To_Unbounded_String (GA),
-                                                            Loc_Reg  => To_Unbounded_String (Sav),
-                                                            Pir_Type => To_Unbounded_String ("ptr"),
-                                                            Align    => 8,
-                                                            Ada_Type => CONST_VOID));
+                                 Emit_Stub_Display_Global (Ctx, Can_P, "ptr", 8, GSym_U, GA_U);
+                                 Emit_Inst (Ctx.E, "store.ptr " & PN & ", " & To_String (GA_U) & ", align 8");
                               end;
                            end if;
                            if VInfo.Captured_Slot > 0 and then SI.Has_Frame then
-                              declare
-                                 FP : constant String := Next_Reg (Ctx.E, "pfp");
-                              begin
-                                 Emit_Inst (Ctx.E,
-                                   FP & " = field_ptr " & To_String (SI.Frame_Type) & ", " &
-                                   To_String (Ctx.Cur_Frame_Reg) & ", " & Img (VInfo.Captured_Slot));
-                                 Emit_Inst (Ctx.E, "store.ptr " & PN & ", " & FP & ", align 8");
-                              end;
+                              Maybe_Spill_To_Frame (Ctx, VInfo.Captured_Slot, PN);
                               if VInfo.Con_Captured_Slot > 0 and then Length (VInfo.Constrained_Reg) > 0 then
                                  declare
                                     CSp : constant String := Next_Reg (Ctx.E, "pcs");
-                                    CFP : constant String := Next_Reg (Ctx.E, "pcf");
                                  begin
                                     Emit_Entry_Alloca (Ctx.E, CSp & " = alloca i8, align 1");
                                     Emit_Inst (Ctx.E, "store.i8 " & To_String (VInfo.Constrained_Reg) & ", " & CSp & ", align 1");
-                                    Emit_Inst (Ctx.E,
-                                      CFP & " = field_ptr " & To_String (SI.Frame_Type) & ", " &
-                                      To_String (Ctx.Cur_Frame_Reg) & ", " & Img (VInfo.Con_Captured_Slot));
-                                    Emit_Inst (Ctx.E, "store.ptr " & CSp & ", " & CFP & ", align 8");
+                                    Maybe_Spill_To_Frame (Ctx, VInfo.Con_Captured_Slot, CSp);
                                  end;
                               end if;
                            end if;
@@ -733,47 +838,25 @@ package body Cg_Stmt.Subps is
                            -- Scalar OUT / IN OUT: Ada 83 LRM 6.2(7) copy-in / copy-out semantics!
                            if Subp_Has_Stubs then
                               declare
-                                 GSym : constant String := "@ada_g__" & Qualified_Ada_Name (Can_P);
-                                 GA   : constant String := Next_Reg (Ctx.E, "spga");
-                                 OldV : constant String := Next_Reg (Ctx.E, "spov");
-                                 Sav  : constant String := Next_Reg (Ctx.E, "spsv");
+                                 GSym_U, GA_U : Unbounded_String;
                               begin
-                                 Add_Global_Decl (Ctx.E, GSym,
-                                   "export " & GSym & " = global " & To_String (TI.Pir_Type) & " = zeroinit, align " & Img (TI.Align));
-                                 Emit_Entry_Alloca (Ctx.E, Sav & " = alloca " & To_String (TI.Pir_Type) & ", align " & Img (TI.Align));
-                                 Emit_Inst (Ctx.E, GA & " = addr " & GSym);
-                                 Emit_Inst (Ctx.E, OldV & " = load." & To_String (TI.Pir_Type) & " " & GA & ", align " & Img (TI.Align));
-                                 Emit_Inst (Ctx.E, "store." & To_String (TI.Pir_Type) & " " & OldV & ", " & Sav & ", align " & Img (TI.Align));
+                                 Emit_Stub_Display_Global (Ctx, Can_P, To_String (TI.Pir_Type), TI.Align, GSym_U, GA_U);
                                  if Mode = DN_IN_OUT then
                                     declare
                                        CI : constant String := Next_Reg (Ctx.E, "ci");
                                     begin
                                        Emit_Inst (Ctx.E, CI & " = load." & To_String (TI.Pir_Type) & " " & PN & ", align " & Img (TI.Align));
-                                       Emit_Inst (Ctx.E, "store." & To_String (TI.Pir_Type) & " " & CI & ", " & GA & ", align " & Img (TI.Align));
+                                       Emit_Inst (Ctx.E, "store." & To_String (TI.Pir_Type) & " " & CI & ", " & To_String (GA_U) & ", align " & Img (TI.Align));
                                     end;
                                  end if;
-                                 if VInfo.Captured_Slot > 0 and then SI.Has_Frame then
-                                    declare
-                                       FP : constant String := Next_Reg (Ctx.E, "pfp");
-                                    begin
-                                       Emit_Inst (Ctx.E,
-                                         FP & " = field_ptr " & To_String (SI.Frame_Type) & ", " &
-                                         To_String (Ctx.Cur_Frame_Reg) & ", " & Img (VInfo.Captured_Slot));
-                                       Emit_Inst (Ctx.E, "store.ptr " & GA & ", " & FP & ", align 8");
-                                    end;
-                                 end if;
+                                 Maybe_Spill_To_Frame (Ctx, VInfo.Captured_Slot, To_String (GA_U));
                                  VInfo.Kind     := VK_Global;
-                                 VInfo.Pir_Name := To_Unbounded_String (GSym);
+                                 VInfo.Pir_Name := GSym_U;
                                  Ctx.Copy_Outs.Append ((Ptr_Reg  => To_Unbounded_String (PN),
-                                                        Loc_Reg  => To_Unbounded_String (GA),
+                                                        Loc_Reg  => GA_U,
                                                         Pir_Type => TI.Pir_Type,
                                                         Align    => TI.Align,
                                                         Ada_Type => PT));
-                                 Ctx.Stub_Restores.Append ((Ptr_Reg  => To_Unbounded_String (GA),
-                                                            Loc_Reg  => To_Unbounded_String (Sav),
-                                                            Pir_Type => TI.Pir_Type,
-                                                            Align    => TI.Align,
-                                                            Ada_Type => CONST_VOID));
                               end;
                            else
                               declare
@@ -788,16 +871,7 @@ package body Cg_Stmt.Subps is
                                        Emit_Inst (Ctx.E, "store." & To_String (TI.Pir_Type) & " " & CI & ", " & Loc & ", align " & Img (TI.Align));
                                     end;
                                  end if;
-                                 if VInfo.Captured_Slot > 0 and then SI.Has_Frame then
-                                    declare
-                                       FP : constant String := Next_Reg (Ctx.E, "pfp");
-                                    begin
-                                       Emit_Inst (Ctx.E,
-                                         FP & " = field_ptr " & To_String (SI.Frame_Type) & ", " &
-                                         To_String (Ctx.Cur_Frame_Reg) & ", " & Img (VInfo.Captured_Slot));
-                                       Emit_Inst (Ctx.E, "store.ptr " & Loc & ", " & FP & ", align 8");
-                                    end;
-                                 end if;
+                                 Maybe_Spill_To_Frame (Ctx, VInfo.Captured_Slot, Loc);
                                  VInfo.Kind     := VK_Local_Alloca;
                                  VInfo.Pir_Name := To_Unbounded_String (Loc);
                                  Ctx.Copy_Outs.Append ((Ptr_Reg  => To_Unbounded_String (PN),
@@ -811,48 +885,22 @@ package body Cg_Stmt.Subps is
                            -- Scalar IN parameter
                            if Subp_Has_Stubs then
                               declare
-                                 GSym : constant String := "@ada_g__" & Qualified_Ada_Name (Can_P);
-                                 GA   : constant String := Next_Reg (Ctx.E, "spga");
-                                 OldV : constant String := Next_Reg (Ctx.E, "spov");
-                                 Sav  : constant String := Next_Reg (Ctx.E, "spsv");
+                                 GSym_U, GA_U : Unbounded_String;
                               begin
-                                 Add_Global_Decl (Ctx.E, GSym,
-                                   "export " & GSym & " = global " & To_String (TI.Pir_Type) & " = zeroinit, align " & Img (TI.Align));
-                                 Emit_Entry_Alloca (Ctx.E, Sav & " = alloca " & To_String (TI.Pir_Type) & ", align " & Img (TI.Align));
-                                 Emit_Inst (Ctx.E, GA & " = addr " & GSym);
-                                 Emit_Inst (Ctx.E, OldV & " = load." & To_String (TI.Pir_Type) & " " & GA & ", align " & Img (TI.Align));
-                                 Emit_Inst (Ctx.E, "store." & To_String (TI.Pir_Type) & " " & OldV & ", " & Sav & ", align " & Img (TI.Align));
-                                 Emit_Inst (Ctx.E, "store." & To_String (TI.Pir_Type) & " " & PN & ", " & GA & ", align " & Img (TI.Align));
-                                 if VInfo.Captured_Slot > 0 and then SI.Has_Frame then
-                                    declare
-                                       FP : constant String := Next_Reg (Ctx.E, "pfp");
-                                    begin
-                                       Emit_Inst (Ctx.E,
-                                         FP & " = field_ptr " & To_String (SI.Frame_Type) & ", " &
-                                         To_String (Ctx.Cur_Frame_Reg) & ", " & Img (VInfo.Captured_Slot));
-                                       Emit_Inst (Ctx.E, "store.ptr " & GA & ", " & FP & ", align 8");
-                                    end;
-                                 end if;
+                                 Emit_Stub_Display_Global (Ctx, Can_P, To_String (TI.Pir_Type), TI.Align, GSym_U, GA_U);
+                                 Emit_Inst (Ctx.E, "store." & To_String (TI.Pir_Type) & " " & PN & ", " & To_String (GA_U) & ", align " & Img (TI.Align));
+                                 Maybe_Spill_To_Frame (Ctx, VInfo.Captured_Slot, To_String (GA_U));
                                  VInfo.Kind     := VK_Global;
-                                 VInfo.Pir_Name := To_Unbounded_String (GSym);
-                                 Ctx.Stub_Restores.Append ((Ptr_Reg  => To_Unbounded_String (GA),
-                                                            Loc_Reg  => To_Unbounded_String (Sav),
-                                                            Pir_Type => TI.Pir_Type,
-                                                            Align    => TI.Align,
-                                                            Ada_Type => CONST_VOID));
+                                 VInfo.Pir_Name := GSym_U;
                               end;
                            elsif VInfo.Captured_Slot > 0 and then SI.Has_Frame then
                               -- Spill to local alloca so nested subprogram can read via pointer
                               declare
                                  Sp : constant String := Next_Reg (Ctx.E, "pspl");
-                                 FP : constant String := Next_Reg (Ctx.E, "pfp");
                               begin
                                  Emit_Entry_Alloca (Ctx.E, Sp & " = alloca " & To_String (TI.Pir_Type) & ", align " & Img (TI.Align));
                                  Emit_Inst (Ctx.E, "store." & To_String (TI.Pir_Type) & " " & PN & ", " & Sp & ", align " & Img (TI.Align));
-                                 Emit_Inst (Ctx.E,
-                                   FP & " = field_ptr " & To_String (SI.Frame_Type) & ", " &
-                                   To_String (Ctx.Cur_Frame_Reg) & ", " & Img (VInfo.Captured_Slot));
-                                 Emit_Inst (Ctx.E, "store.ptr " & Sp & ", " & FP & ", align 8");
+                                 Maybe_Spill_To_Frame (Ctx, VInfo.Captured_Slot, Sp);
                                  VInfo.Kind     := VK_Local_Alloca;
                                  VInfo.Pir_Name := To_Unbounded_String (Sp);
                               end;
@@ -874,15 +922,17 @@ package body Cg_Stmt.Subps is
 
       -- Mark Secondary Stack at subprogram entry if it uses SS and does not return on SS
       declare
-         Subp_SS_Mark : Unbounded_String;
-         Need_Stub_Unwind : constant Boolean := not Ctx.Stub_Restores.Is_Empty;
-         Stub_Exc_Lbl : Unbounded_String;
+         Subp_SS_Mark     : Unbounded_String;
+         Need_Stub_Unwind : Boolean := False;
+         Stub_Exc_Lbl     : Unbounded_String;
       begin
          if not SI.Ret_Uncon_Arr and then Tree_Uses_SS (Ctx, Block_B) then
             Emit_Call_Or_Invoke (Ctx, "@__ada_ss_mark", "", "i64", Subp_SS_Mark, Nounwind => True);
             Push_Cleanup (Ctx, CK_SS_Mark, To_String (Subp_SS_Mark));
          end if;
 
+         -- P6-W7.5: Also install unwind landing pad when Subp_SS_Mark is active so unhandled exceptions release SS!
+         Need_Stub_Unwind := not Ctx.Stub_Restores.Is_Empty or else Length (Subp_SS_Mark) > 0;
          if Need_Stub_Unwind then
             Stub_Exc_Lbl := To_Unbounded_String (Next_Label (Ctx.E, "subp_sexc"));
             Ctx.Handlers.Append ((Handler_Label => Stub_Exc_Lbl,
@@ -906,35 +956,8 @@ package body Cg_Stmt.Subps is
                Emit_Unwind_To (Ctx, 0, Leave_Masters => False, Release_SS => True, Restore_SP => False);
                Emit_Raise_Tag (Ctx, Program_Error_Tag (Ctx));
             else
-               declare
-                  N_CO    : constant Natural := Natural (Ctx.Copy_Outs.Length);
-                  CO_Vals : array (0 .. Natural'Max (0, N_CO - 1)) of Unbounded_String;
-               begin
-                  for I in 0 .. N_CO - 1 loop
-                     declare
-                        CO : constant Copy_Out_Entry := Ctx.Copy_Outs.Element (I);
-                        V  : constant String := Next_Reg (Ctx.E, "co");
-                     begin
-                        Emit_Inst (Ctx.E,
-                          V & " = load." & To_String (CO.Pir_Type) & " " &
-                          To_String (CO.Loc_Reg) & ", align " & Img (CO.Align));
-                        CO_Vals (I) := To_Unbounded_String (V);
-                     end;
-                  end loop;
-                  Emit_Stub_Restores (Ctx);
-                  Emit_Unwind_To (Ctx, 0, Leave_Masters => False, Release_SS => True, Restore_SP => False);
-                  for I in 0 .. N_CO - 1 loop
-                     declare
-                        CO : constant Copy_Out_Entry := Ctx.Copy_Outs.Element (I);
-                     begin
-                        Emit_Range_Check (Ctx, To_String (CO_Vals (I)), To_String (CO.Pir_Type), CO.Ada_Type);
-                        Emit_Inst (Ctx.E,
-                          "store." & To_String (CO.Pir_Type) & " " & To_String (CO_Vals (I)) &
-                          ", " & To_String (CO.Ptr_Reg) & ", align " & Img (CO.Align));
-                     end;
-                  end loop;
-                  Emit_Term (Ctx.E, "ret");
-               end;
+               Emit_Subp_Copy_Outs (Ctx, Leave_Masters => False, Release_Subp_SS => True);
+               Emit_Term (Ctx.E, "ret");
             end if;
          end if;
 
@@ -952,8 +975,9 @@ package body Cg_Stmt.Subps is
 
       End_Func (Ctx.E, Saved_Buf);
 
-      -- Restore outer subprogram state
+      -- Restore outer subprogram state & Generic_Subst (P6-W7.10)
       Restore_Subp_State (Ctx, Saved_State);
+      Ctx.Generic_Subst := Saved_Subst;
    end Emit_Subprogram_Body;
 
    -- =========================================================================
@@ -1078,10 +1102,8 @@ package body Cg_Stmt.Subps is
 
       function Is_RTL_Pkg (PN : String) return Boolean is
       begin
-         return PN = "_STANDRD" or else PN = "STANDARD" or else PN = "SYSTEM"
-           or else PN = "TEXT_IO" or else PN = "IO_EXCEPTIONS" or else PN = "CALENDAR"
-           or else PN = "SEQUENTIAL_IO" or else PN = "DIRECT_IO" or else PN = "LOW_LEVEL_IO"
-           or else PN = "UNCHECKED_CONVERSION" or else PN = "UNCHECKED_DEALLOCATION";
+         return Lib_Binder.Is_Predefined_Unit
+           (Ada.Strings.Fixed.Translate (PN, Ada.Strings.Maps.Constants.Lower_Case_Map));
       end Is_RTL_Pkg;
 
       function Is_Support_Pkg (PN : String) return Boolean is
@@ -1133,23 +1155,67 @@ package body Cg_Stmt.Subps is
       end Root_Parent_Name;
 
       procedure Register_Pkg (PN : String; Emit_Call : Boolean := True; Has_Body_Node : Boolean := False) is
-         SI, BI : Natural;
+         SI, BI  : Natural;
+         Has_Bdy : Boolean;
       begin
          if PN'Length = 0 or else Is_RTL_Pkg (PN) then
             return;
          end if;
          SI := Find_Or_Add (PN, False, Emit_Call => Emit_Call);
-         if (Emit_Call and then Package_Has_Compiled_Body (PN, In_Unit_Bodies, Lib_D))
-           or else Has_Body_Node
-         then
-            BI := Find_Or_Add (PN, True, Emit_Call => Emit_Call and then Package_Has_Compiled_Body (PN, In_Unit_Bodies, Lib_D));
+         Has_Bdy := Emit_Call and then Package_Has_Compiled_Body (PN, In_Unit_Bodies, Lib_D);
+         if Has_Bdy or else Has_Body_Node then
+            BI := Find_Or_Add (PN, True, Emit_Call => Has_Bdy);
             if SI > 0 and then BI > 0 then
                Add_Edge (BI, SI);
             end if;
          end if;
       end Register_Pkg;
 
+      procedure Register_Decl_Unit (AD : TREE) is
+      begin
+         if Is_Void_Tree (AD) then
+            return;
+         end if;
+         if KIND (AD) in DN_PACKAGE_DECL | DN_GENERIC_DECL then
+            Register_Pkg (Ada.Strings.Fixed.Translate (Sym_Name (D (AS_SOURCE_NAME, AD)), Ada.Strings.Maps.Constants.Upper_Case_Map), Emit_Call => True);
+         elsif KIND (AD) = DN_SUBPROG_ENTRY_DECL then
+            declare
+               Is_Inst : constant Boolean :=
+                 not Is_Void_Tree (D (AS_UNIT_KIND, AD)) and then KIND (D (AS_UNIT_KIND, AD)) = DN_INSTANTIATION;
+            begin
+               Register_Pkg (Ada.Strings.Fixed.Translate (Sym_Name (D (AS_SOURCE_NAME, AD)), Ada.Strings.Maps.Constants.Upper_Case_Map), Emit_Call => Is_Inst);
+            end;
+         elsif KIND (AD) = DN_SUBPROGRAM_BODY then
+            declare
+               SID : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, AD));
+            begin
+               Register_Pkg (Ada.Strings.Fixed.Translate (Sym_Name (SID), Ada.Strings.Maps.Constants.Upper_Case_Map),
+                 Emit_Call => (KIND (SID) = DN_GENERIC_ID), Has_Body_Node => True);
+            end;
+         end if;
+      end Register_Decl_Unit;
+
       procedure Add_Context_Edges (CU : TREE; U_Idx : Natural);
+
+      procedure Add_Decl_Context_Edges (CU, AD : TREE; Allow_Subunit : Boolean := False) is
+      begin
+         if Is_Void_Tree (AD) then
+            return;
+         end if;
+         if KIND (AD) in DN_PACKAGE_DECL | DN_GENERIC_DECL | DN_SUBPROG_ENTRY_DECL then
+            Add_Context_Edges (CU, Find_Node (Ada.Strings.Fixed.Translate (Sym_Name (D (AS_SOURCE_NAME, AD)), Ada.Strings.Maps.Constants.Upper_Case_Map), False));
+         elsif KIND (AD) in DN_PACKAGE_BODY | DN_SUBPROGRAM_BODY then
+            Add_Context_Edges (CU, Find_Node (Ada.Strings.Fixed.Translate (Sym_Name (Canonical_Def (D (AS_SOURCE_NAME, AD))), Ada.Strings.Maps.Constants.Upper_Case_Map), True));
+         elsif Allow_Subunit and then KIND (AD) = DN_SUBUNIT then
+            declare
+               BI : constant Natural := Find_Node (Root_Parent_Name (D (AS_NAME, AD)), True);
+            begin
+               if BI > 0 then
+                  Add_Context_Edges (CU, BI);
+               end if;
+            end;
+         end if;
+      end Add_Decl_Context_Edges;
 
       procedure Collect_Withs_From_CU (CU : TREE) is
          WL : SEQ_TYPE := LIST (CU);
@@ -1159,34 +1225,9 @@ package body Cg_Stmt.Subps is
             POP (WL, TW);
             declare
                WCU : constant TREE := D (TW_COMP_UNIT, TW);
-               WAD : constant TREE := (if not Is_Void_Tree (WCU) then D (AS_ALL_DECL, WCU) else CONST_VOID);
             begin
-               if not Is_Void_Tree (WAD) then
-                  if KIND (WAD) in DN_PACKAGE_DECL | DN_GENERIC_DECL then
-                     declare
-                        WPN : constant String :=
-                          Ada.Strings.Fixed.Translate (Sym_Name (D (AS_SOURCE_NAME, WAD)), Ada.Strings.Maps.Constants.Upper_Case_Map);
-                     begin
-                        Register_Pkg (WPN, Emit_Call => True);
-                     end;
-                  elsif KIND (WAD) = DN_SUBPROG_ENTRY_DECL then
-                     declare
-                        WPN : constant String :=
-                          Ada.Strings.Fixed.Translate (Sym_Name (D (AS_SOURCE_NAME, WAD)), Ada.Strings.Maps.Constants.Upper_Case_Map);
-                        Is_Inst : constant Boolean :=
-                          not Is_Void_Tree (D (AS_UNIT_KIND, WAD)) and then KIND (D (AS_UNIT_KIND, WAD)) = DN_INSTANTIATION;
-                     begin
-                        Register_Pkg (WPN, Emit_Call => Is_Inst);
-                     end;
-                  elsif KIND (WAD) = DN_SUBPROGRAM_BODY then
-                     declare
-                        SID : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, WAD));
-                        WPN : constant String :=
-                          Ada.Strings.Fixed.Translate (Sym_Name (SID), Ada.Strings.Maps.Constants.Upper_Case_Map);
-                     begin
-                        Register_Pkg (WPN, Emit_Call => (KIND (SID) = DN_GENERIC_ID), Has_Body_Node => True);
-                     end;
-                  end if;
+               if not Is_Void_Tree (WCU) then
+                  Register_Decl_Unit (D (AS_ALL_DECL, WCU));
                end if;
             end;
          end loop;
@@ -1276,11 +1317,7 @@ package body Cg_Stmt.Subps is
                  and then not Visited_CUs.Contains (Tree_Key (WCU))
                then
                   Visited_CUs.Include (Tree_Key (WCU));
-                  if KIND (WAD) in DN_PACKAGE_DECL | DN_GENERIC_DECL | DN_SUBPROG_ENTRY_DECL then
-                     Add_Context_Edges (WCU, Find_Node (Ada.Strings.Fixed.Translate (Sym_Name (D (AS_SOURCE_NAME, WAD)), Ada.Strings.Maps.Constants.Upper_Case_Map), False));
-                  elsif KIND (WAD) in DN_PACKAGE_BODY | DN_SUBPROGRAM_BODY then
-                     Add_Context_Edges (WCU, Find_Node (Ada.Strings.Fixed.Translate (Sym_Name (Canonical_Def (D (AS_SOURCE_NAME, WAD))), Ada.Strings.Maps.Constants.Upper_Case_Map), True));
-                  end if;
+                  Add_Decl_Context_Edges (WCU, WAD, Allow_Subunit => False);
                end if;
             end;
          end loop;
@@ -1295,29 +1332,7 @@ package body Cg_Stmt.Subps is
       while not IS_EMPTY (L1) loop
          POP (L1, CU);
          Collect_Withs_From_CU (CU);
-         declare
-            AD : constant TREE := D (AS_ALL_DECL, CU);
-         begin
-            if not Is_Void_Tree (AD) then
-               if KIND (AD) = DN_PACKAGE_DECL or else KIND (AD) = DN_GENERIC_DECL then
-                  Register_Pkg (Ada.Strings.Fixed.Translate (Sym_Name (D (AS_SOURCE_NAME, AD)), Ada.Strings.Maps.Constants.Upper_Case_Map), Emit_Call => True);
-               elsif KIND (AD) = DN_SUBPROG_ENTRY_DECL then
-                  declare
-                     Is_Inst : constant Boolean :=
-                       not Is_Void_Tree (D (AS_UNIT_KIND, AD)) and then KIND (D (AS_UNIT_KIND, AD)) = DN_INSTANTIATION;
-                  begin
-                     Register_Pkg (Ada.Strings.Fixed.Translate (Sym_Name (D (AS_SOURCE_NAME, AD)), Ada.Strings.Maps.Constants.Upper_Case_Map), Emit_Call => Is_Inst);
-                  end;
-               elsif KIND (AD) = DN_SUBPROGRAM_BODY then
-                  declare
-                     SID : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, AD));
-                  begin
-                     Register_Pkg (Ada.Strings.Fixed.Translate (Sym_Name (SID), Ada.Strings.Maps.Constants.Upper_Case_Map),
-                       Emit_Call => (KIND (SID) = DN_GENERIC_ID), Has_Body_Node => True);
-                  end;
-               end if;
-            end if;
-         end;
+         Register_Decl_Unit (D (AS_ALL_DECL, CU));
       end loop;
 
       -- Pass 2: add WITH and PRAGMA ELABORATE edges from every CU (in-file and external WITHed CUs)
@@ -1325,26 +1340,7 @@ package body Cg_Stmt.Subps is
       while not IS_EMPTY (L1) loop
          POP (L1, CU);
          Add_Ext_With_Edges (CU);
-         declare
-            AD : constant TREE := D (AS_ALL_DECL, CU);
-         begin
-            if not Is_Void_Tree (AD) then
-               if KIND (AD) in DN_PACKAGE_DECL | DN_GENERIC_DECL | DN_SUBPROG_ENTRY_DECL then
-                  Add_Context_Edges (CU, Find_Node (Ada.Strings.Fixed.Translate (Sym_Name (D (AS_SOURCE_NAME, AD)), Ada.Strings.Maps.Constants.Upper_Case_Map), False));
-               elsif KIND (AD) in DN_PACKAGE_BODY | DN_SUBPROGRAM_BODY then
-                  Add_Context_Edges (CU, Find_Node (Ada.Strings.Fixed.Translate (Sym_Name (Canonical_Def (D (AS_SOURCE_NAME, AD))), Ada.Strings.Maps.Constants.Upper_Case_Map), True));
-               elsif KIND (AD) = DN_SUBUNIT then
-                  declare
-                     Root_N : constant String := Root_Parent_Name (D (AS_NAME, AD));
-                     BI     : constant Natural := Find_Node (Root_N, True);
-                  begin
-                     if BI > 0 then
-                        Add_Context_Edges (CU, BI);
-                     end if;
-                  end;
-               end if;
-            end if;
-         end;
+         Add_Decl_Context_Edges (CU, D (AS_ALL_DECL, CU), Allow_Subunit => True);
       end loop;
 
       -- Support packages (REPORT, FCNDECL, SPPRT13) elaborate before user packages when unconstrained (transitively!)
@@ -1443,7 +1439,7 @@ package body Cg_Stmt.Subps is
       Body_Node : TREE)
    is
       TB_Id   : constant TREE := D (AS_SOURCE_NAME, Body_Node);
-      TS      : constant TREE := (if not Is_Void_Tree (TB_Id) then Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_TYPE_SPEC, TB_Id))) else CONST_VOID);
+      TS      : constant TREE := (if not Is_Void_Tree (TB_Id) then Subst_Resolve_Type (Ctx, D (SM_TYPE_SPEC, TB_Id)) else CONST_VOID);
       Block_B : TREE := D (AS_BODY, Body_Node);
       TK      : Unsigned_32;
       TI      : Task_Info;
@@ -1451,9 +1447,6 @@ package body Cg_Stmt.Subps is
       Saved_Buf      : Pir_Emit.Func_Buffer;
       Saved_State    : constant Subp_State_Snapshot := Save_Subp_State (Ctx);
       Saved_Key      : constant Unsigned_32 := Saved_State.Cur_Subp_Key;
-
-      Captured_Vars  : Cap_Vecs.Vector;
-      Nested_Subps   : U32_Vecs.Vector;
    begin
       if Is_Void_Tree (TS) or else KIND (TS) /= DN_TASK_SPEC then
          return;
@@ -1499,315 +1492,17 @@ package body Cg_Stmt.Subps is
 
       declare
          Temp_Owners : Var_Maps.Map;
-         Local_Meta  : U32_Vecs.Vector;
-         procedure Collect_Task_Owners (Node : TREE; In_Gen_Bdy : Boolean := False) is
-            K : NODE_NAME;
-         begin
-            if Is_Void_Tree (Node) or else Node.TPG <= 0 or else Node.TLN = 0 then return; end if;
-            K := KIND (Node);
-            if K = DN_SUBPROGRAM_BODY or else K = DN_PACKAGE_BODY then
-               declare
-                  SN : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, Node));
-               begin
-                  if not Is_Void_Tree (SN) and then KIND (SN) = DN_GENERIC_ID then
-                     if not Ctx.Generic_Body.Contains (Tree_Key (SN))
-                       or else Is_Void_Tree (D (AS_BODY, Node))
-                       or else KIND (D (AS_BODY, Node)) /= DN_STUB
-                     then
-                        Ctx.Generic_Body.Include (Tree_Key (SN), Node);
-                     end if;
-                  end if;
-               end;
-               if K = DN_SUBPROGRAM_BODY then return; end if;
-               if K = DN_PACKAGE_BODY then
-                  declare
-                     Sub_P : constant TREE := Find_Gen_Subunit_Body (Ctx, Node);
-                  begin
-                     if not Is_Void_Tree (Sub_P) then
-                        Collect_Task_Owners (D (AS_BODY, Sub_P), In_Gen_Bdy);
-                        return;
-                     end if;
-                  end;
-               end if;
-            end if;
-            if K not in CLASS_ALL_SOURCE or else K = DN_SUBPROGRAM_BODY or else K = DN_TASK_BODY then return; end if;
-            if K = DN_TYPE_DECL then
-               declare
-                  TID : constant TREE := D (AS_SOURCE_NAME, Node);
-                  TS_A : constant TREE :=
-                    (if not Is_Void_Tree (TID) and then KIND (TID) in CLASS_TYPE_NAME
-                     then Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_TYPE_SPEC, TID))) else CONST_VOID);
-               begin
-                  if not Is_Void_Tree (TS_A) and then KIND (TS_A) in DN_ACCESS | DN_CONSTRAINED_ACCESS
-                    and then Type_Contains_Task (Ctx, D (SM_DESIG_TYPE, TS_A))
-                  then
-                     declare
-                        BS : constant TREE := Base_Type_Spec (TS_A);
-                     begin
-                        if not Is_Void_Tree (BS) and then KIND (BS) = DN_ACCESS and then Is_Void_Tree (D (SM_DERIVED, BS)) then
-                           Local_Meta.Append (Tree_Key (BS));
-                        end if;
-                     end;
-                  end if;
-               end;
-               return;
-            elsif K = DN_VARIABLE_DECL or else K = DN_CONSTANT_DECL then
-               declare
-                  NS : SEQ_TYPE := LIST (D (AS_SOURCE_NAME_S, Node));
-                  ID : TREE;
-               begin
-                  while not IS_EMPTY (NS) loop
-                     POP (NS, ID);
-                     declare
-                        V : Var_Info;
-                     begin
-                        V.Owner_Subp    := TK;
-                        V.Captured_Slot := (if In_Gen_Bdy then 1 else 0);
-                        Temp_Owners.Include (Tree_Key (Canonical_Def (ID)), V);
-                     end;
-                  end loop;
-               end;
-               return;
-            elsif K = DN_TASK_DECL then
-               declare
-                  Src : constant TREE := D (AS_SOURCE_NAME, Node);
-                  TS_M : TREE := CONST_VOID;
-               begin
-                  if not Is_Void_Tree (Src) and then KIND (Src) = DN_VARIABLE_ID then
-                     declare
-                        V : Var_Info;
-                     begin
-                        V.Owner_Subp    := TK;
-                        V.Captured_Slot := (if In_Gen_Bdy then 1 else 0);
-                        Temp_Owners.Include (Tree_Key (Canonical_Def (Src)), V);
-                     end;
-                     TS_M := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_OBJ_TYPE, Src)));
-                  elsif not Is_Void_Tree (Src) and then KIND (Src) in CLASS_TYPE_NAME then
-                     TS_M := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_TYPE_SPEC, Src)));
-                  end if;
-                  if not Is_Void_Tree (TS_M) and then KIND (TS_M) = DN_TASK_SPEC then
-                     Local_Meta.Append (Tree_Key (TS_M));
-                  end if;
-               end;
-               return;
-            elsif K = DN_LENGTH_ENUM_REP then
-               -- P3-6.6: Capture local dynamic 'STORAGE_SIZE slots in parent static-link frame
-               declare
-                  AN : constant TREE := D (AS_NAME, Node);
-                  EN : constant TREE := D (AS_EXP, Node);
-               begin
-                  if not Is_Void_Tree (AN) and then KIND (AN) = DN_ATTRIBUTE and then not Is_Void_Tree (EN)
-                    and then not Is_Void_Tree (D (AS_USED_NAME_ID, AN))
-                    and then Sym_Name (D (AS_USED_NAME_ID, AN)) = "STORAGE_SIZE"
-                  then
-                     Local_Meta.Append (Tree_Key (EN));
-                  end if;
-               end;
-               return;
-            elsif K = DN_RENAMES_OBJ_DECL then
-               declare
-                  ID : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, Node));
-                  V  : Var_Info;
-               begin
-                  V.Owner_Subp    := TK;
-                  V.Captured_Slot := (if In_Gen_Bdy then 1 else 0);
-                  Temp_Owners.Include (Tree_Key (ID), V);
-               end;
-               return;
-            elsif K = DN_FOR or else K = DN_REVERSE then
-               declare
-                  ID : constant TREE := D (AS_SOURCE_NAME, Node);
-                  V  : Var_Info;
-               begin
-                  V.Owner_Subp    := TK;
-                  V.Captured_Slot := (if In_Gen_Bdy then 1 else 0);
-                  Temp_Owners.Include (Tree_Key (ID), V);
-               end;
-            elsif K = DN_SUBPROG_ENTRY_DECL then
-               declare
-                  UK : constant TREE := D (AS_UNIT_KIND, Node);
-               begin
-                  if not Is_Void_Tree (UK) and then KIND (UK) = DN_INSTANTIATION then
-                     Collect_Task_Owners (D (SM_DECL_S, UK), In_Gen_Bdy);
-                     return;
-                  elsif not Is_Void_Tree (UK) and then KIND (UK) = DN_RENAMES_UNIT then
-                     declare
-                        SID : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, Node));
-                        V   : Var_Info;
-                     begin
-                        V.Owner_Subp    := TK;
-                        V.Captured_Slot := (if In_Gen_Bdy then 1 else 0);
-                        Temp_Owners.Include (Tree_Key (SID), V);
-                     end;
-                     return;
-                  end if;
-               end;
-            elsif K = DN_PACKAGE_DECL then
-               declare
-                  UK : constant TREE := D (AS_UNIT_KIND, Node);
-               begin
-                  if not Is_Void_Tree (UK) and then KIND (UK) = DN_INSTANTIATION then
-                     declare
-                        PID    : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, Node));
-                        Gen_Id : constant TREE := Canonical_Def (Get_Name_Defn (D (AS_NAME, UK)));
-                        GK     : constant Unsigned_32 := Tree_Key (Gen_Id);
-                        GB     : TREE := CONST_VOID;
-                     begin
-                        Collect_Task_Owners (D (SM_DECL_S, UK), In_Gen_Bdy);
-                        Collect_Task_Owners (D (SM_SPEC, PID), In_Gen_Bdy);
-                        -- P3-5.1: Propagate nested generic bodies in instantiated package spec
-                        declare
-                           GSp : constant TREE := (if not Is_Void_Tree (Gen_Id) and then KIND (Gen_Id) = DN_GENERIC_ID then D (SM_SPEC, Gen_Id) else CONST_VOID);
-                           ISp : constant TREE := D (SM_SPEC, PID);
-                           Saved_Sub : constant Tree_Maps.Map := Ctx.Generic_Subst;
-                        begin
-                           if not Is_Void_Tree (GSp) and then KIND (GSp) = DN_PACKAGE_SPEC
-                             and then not Is_Void_Tree (ISp) and then KIND (ISp) = DN_PACKAGE_SPEC
-                           then
-                              Map_Decl_List_Ids (Ctx, D (AS_DECL_S1, GSp), D (AS_DECL_S1, ISp));
-                              Map_Decl_List_Ids (Ctx, D (AS_DECL_S2, GSp), D (AS_DECL_S2, ISp));
-                           end if;
-                           Ctx.Generic_Subst := Saved_Sub;
-                        end;
-                        if Ctx.Generic_Body.Contains (GK) then
-                           GB := Ctx.Generic_Body.Element (GK);
-                        elsif not Is_Void_Tree (Gen_Id) and then KIND (Gen_Id) = DN_GENERIC_ID then
-                           GB := D (SM_BODY, Gen_Id);
-                           if Is_Void_Tree (GB) then
-                              GB := D (XD_BODY, Gen_Id);
-                           end if;
-                        end if;
-                        if not Is_Void_Tree (GB) then
-                           if KIND (GB) = DN_PACKAGE_BODY then
-                              Collect_Task_Owners (D (AS_BODY, GB), True);
-                           else
-                              Collect_Task_Owners (GB, True);
-                           end if;
-                        end if;
-                        return;
-                     end;
-                  end if;
-               end;
-            elsif K = DN_ACCEPT then
-               declare
-                  APS : constant TREE := D (AS_PARAM_S, Node);
-               begin
-                  if not Is_Void_Tree (APS) then
-                     declare
-                        PL : SEQ_TYPE := LIST (APS);
-                        P  : TREE;
-                     begin
-                        while not IS_EMPTY (PL) loop
-                           POP (PL, P);
-                           declare
-                              NS : SEQ_TYPE := LIST (D (AS_SOURCE_NAME_S, P));
-                              ID : TREE;
-                           begin
-                              while not IS_EMPTY (NS) loop
-                                 POP (NS, ID);
-                                 declare
-                                    V : Var_Info;
-                                 begin
-                                    V.Owner_Subp    := TK;
-                                    V.Captured_Slot := (if In_Gen_Bdy then 1 else 0);
-                                    Temp_Owners.Include (Tree_Key (Canonical_Def (ID)), V);
-                                    Temp_Owners.Include (Tree_Key (ID), V);
-                                 end;
-                              end loop;
-                           end;
-                        end loop;
-                     end;
-                  end if;
-               end;
-            end if;
-            if ARITY (Node) = ARBITRARY then
-               declare
-                  L : SEQ_TYPE := LIST (Node);
-                  It : TREE;
-               begin
-                  while not IS_EMPTY (L) loop POP (L, It); Collect_Task_Owners (It, In_Gen_Bdy); end loop;
-               end;
-            else
-               for I in 1 .. ARITIES'Pos (ARITY (Node)) loop Collect_Task_Owners (DABS (I, Node), In_Gen_Bdy); end loop;
-            end if;
-         end Collect_Task_Owners;
       begin
-         Collect_Task_Owners (Block_B);
-         Scan_Tree_For_Captures (Ctx, Block_B, TK, Temp_Owners, Ctx.Subps, Captured_Vars, Nested_Subps, TK);
-         if not Local_Meta.Is_Empty and then (not Nested_Subps.Is_Empty or else Item_List_Has_Tasks (Ctx, D (AS_ITEM_S, Block_B))) then
-            for MK of Local_Meta loop
-               declare
-                  Found_M : Boolean := False;
-               begin
-                  for CP of Captured_Vars loop
-                     if CP.Inst_Key = 0 and then CP.Var_Key = MK then
-                        Found_M := True;
-                        exit;
-                     end if;
-                  end loop;
-                  if not Found_M then
-                     Captured_Vars.Append ((Inst_Key => 0, Var_Key => MK));
-                  end if;
-               end;
-            end loop;
-         end if;
+         -- Slot 0 = parent static link (%__sl), Slot 1 = this task's %__self,
+         -- Slots 2..N_Cap+1 = captured vars, Slots N_Cap+2..2*N_Cap+1 = captured 'CONSTRAINED flags
+         Analyze_And_Build_Capture_Frame
+           (Ctx, TK, TS, Block_B, Temp_Owners,
+            Include_Accept_Args => True, Has_Self_Slot => True);
       end;
 
       declare
-         TSI : Subp_Info := Ctx.Subps.Element (TK);
+         TSI : constant Subp_Info := Ctx.Subps.Element (TK);
       begin
-         for NK of Nested_Subps loop
-            if Ctx.Subps.Contains (NK) then
-               declare
-                  NSI : Subp_Info := Ctx.Subps.Element (NK);
-               begin
-                  NSI.Needs_SL := True;
-                  Ctx.Subps.Replace (NK, NSI);
-               end;
-            end if;
-         end loop;
-         if not Captured_Vars.Is_Empty or else not Nested_Subps.Is_Empty
-           or else Item_List_Has_Tasks (Ctx, D (AS_ITEM_S, Block_B))
-         then
-            TSI.Has_Frame := True;
-            TSI.Frame_Type := To_Unbounded_String ("@__frame_" & Tree_Key_Str (TS) & To_String (Ctx.Gen_Inst_Tag));
-            declare
-               -- Slot 0 = parent static link (%__sl), Slot 1 = this task's %__self,
-               -- Slots 2..N_Cap+1 = captured vars, Slots N_Cap+2..2*N_Cap+1 = captured 'CONSTRAINED flags
-               N_Cap   : constant Natural := Natural (Captured_Vars.Length);
-               FT_Decl : Unbounded_String := To_Unbounded_String ("type " & To_String (TSI.Frame_Type) & " = { ptr, ptr");
-            begin
-               for Slot in 1 .. N_Cap loop
-                  Append (FT_Decl, ", ptr");
-               end loop;
-               for Slot in 1 .. N_Cap loop
-                  Append (FT_Decl, ", ptr");
-                  declare
-                     CP : constant Cap_Pair := Captured_Vars.Element (Slot - 1);
-                     CK : constant Unsigned_32 := CP.Var_Key;
-                  begin
-                     if CP.Inst_Key /= 0 then
-                        Ctx.Gen_Cap_Slots.Include
-                          (Shift_Left (Unsigned_64 (CP.Inst_Key), 32) or Unsigned_64 (CK),
-                           (Cap_Slot => Slot + 1, Con_Cap_Slot => N_Cap + Slot + 1));
-                     else
-                        declare
-                           V : Var_Info;
-                        begin
-                           if Ctx.Vars.Contains (CK) then V := Ctx.Vars.Element (CK); end if;
-                           V.Captured_Slot     := Slot + 1;
-                           V.Con_Captured_Slot := N_Cap + Slot + 1;
-                           V.Owner_Subp        := TK;
-                           Ctx.Vars.Include (CK, V);
-                        end;
-                     end if;
-                  end;
-               end loop;
-               Append (FT_Decl, " }");
-               Add_Type_Decl (Ctx.E, To_String (FT_Decl));
-            end;
-            Ctx.Subps.Replace (TK, TSI);
-         end if;
 
          declare
             TS_Src : constant TREE := D (XD_SOURCE_NAME, TS);
@@ -1815,6 +1510,8 @@ package body Cg_Stmt.Subps is
               (if Is_Library_Level (TB_Id)
                  or else (not Is_Void_Tree (TS_Src) and then Is_Library_Level (TS_Src))
                  or else Ctx.In_Subunit
+                 or else Ctx.Has_Stubs
+                 or else not Is_Void_Tree (D (XD_STUB, TS))
                then "export " else "");
             Hdr  : constant String := Link & "func " & To_String (TI.Body_Fn) & "(%__sl: ptr, %__self: ptr) -> void cc ""c""";
          begin
@@ -1891,29 +1588,11 @@ package body Cg_Stmt.Subps is
                Scan_Label_Cleanup_Depths (Ctx, Stm_S, 0);
                Scan_Label_Cleanup_Depths (Ctx, Alt_S, 0);
             end if;
-            -- P3-5.10 & P3-5.17: Export task-body declarations & exceptions when task body contains separate subunits!
+            -- P3-5.10 & P3-5.17 / P6-W7.6: Recursively detect external subunits inside task body!
             declare
-               Task_Has_Stubs  : Boolean := False;
+               Task_Has_Stubs  : constant Boolean := Contains_Ext_Stub (Ctx, Item_S);
                Saved_Has_Stubs : constant Boolean := Ctx.Has_Stubs;
             begin
-               if not Is_Void_Tree (Item_S) then
-                  declare
-                     SL_T : SEQ_TYPE := LIST (Item_S);
-                     IT_T : TREE;
-                  begin
-                     while not IS_EMPTY (SL_T) loop
-                        POP (SL_T, IT_T);
-                        if (KIND (IT_T) = DN_SUBPROGRAM_BODY or else KIND (IT_T) = DN_PACKAGE_BODY or else KIND (IT_T) = DN_TASK_BODY)
-                          and then not Is_Void_Tree (D (AS_BODY, IT_T))
-                          and then KIND (D (AS_BODY, IT_T)) = DN_STUB
-                          and then not Is_Gen_Subunit_Stub (Ctx, IT_T)
-                        then
-                           Task_Has_Stubs := True;
-                           exit;
-                        end if;
-                     end loop;
-                  end;
-               end if;
                if Task_Has_Stubs then
                   Ctx.Has_Stubs := True;
                end if;
@@ -2095,12 +1774,7 @@ package body Cg_Stmt.Subps is
                      NBdy : constant TREE := D (AS_BODY, It);
                   begin
                      if not Is_Void_Tree (NPID) and then KIND (NPID) = DN_GENERIC_ID then
-                        if not Ctx.Generic_Body.Contains (Tree_Key (NPID))
-                          or else Is_Void_Tree (NBdy)
-                          or else KIND (NBdy) /= DN_STUB
-                        then
-                           Ctx.Generic_Body.Include (Tree_Key (NPID), It);
-                        end if;
+                        Register_Generic_Body_Node (Ctx, NPID, It);
                      end if;
                      if not Is_Void_Tree (NBdy) and then KIND (NBdy) = DN_BLOCK_BODY then
                         Scan_Nested_Generics (D (AS_ITEM_S, NBdy));
@@ -2109,15 +1783,9 @@ package body Cg_Stmt.Subps is
                elsif KIND (It) = DN_SUBPROGRAM_BODY then
                   declare
                      NSID : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, It));
-                     NBdy : constant TREE := D (AS_BODY, It);
                   begin
                      if not Is_Void_Tree (NSID) and then KIND (NSID) = DN_GENERIC_ID then
-                        if not Ctx.Generic_Body.Contains (Tree_Key (NSID))
-                          or else Is_Void_Tree (NBdy)
-                          or else KIND (NBdy) /= DN_STUB
-                        then
-                           Ctx.Generic_Body.Include (Tree_Key (NSID), It);
-                        end if;
+                        Register_Generic_Body_Node (Ctx, NSID, It);
                      end if;
                   end;
                end if;
@@ -2166,39 +1834,22 @@ package body Cg_Stmt.Subps is
                   end if;
                elsif KIND (AD) = DN_PACKAGE_BODY then
                   declare
-                     PID : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, AD));
+                     PID  : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, AD));
                      PBdy : constant TREE := D (AS_BODY, AD);
                   begin
                      if KIND (PID) = DN_GENERIC_ID then
-                        if not Ctx.Generic_Body.Contains (Tree_Key (PID))
-                          or else Is_Void_Tree (PBdy)
-                          or else KIND (PBdy) /= DN_STUB
-                        then
-                           Ctx.Generic_Body.Include (Tree_Key (PID), AD);
-                        end if;
-                        if not Is_Void_Tree (PBdy) and then KIND (PBdy) = DN_BLOCK_BODY then
-                           Scan_Nested_Generics (D (AS_ITEM_S, PBdy));
-                        end if;
-                        if not Was_Subu then
-                           declare
-                              UPN : constant String := Ada.Strings.Fixed.Translate (Sym_Name (PID), Ada.Strings.Maps.Constants.Upper_Case_Map);
-                           begin
-                              Set_Latest ("PB:" & UPN, CU_Idx);
-                              Append (In_Unit_Bodies, UPN & "|");
-                           end;
-                        end if;
-                     else
-                        if not Is_Void_Tree (PBdy) and then KIND (PBdy) = DN_BLOCK_BODY then
-                           Scan_Nested_Generics (D (AS_ITEM_S, PBdy));
-                        end if;
-                        if not Was_Subu then
-                           declare
-                              UPN : constant String := Ada.Strings.Fixed.Translate (Sym_Name (PID), Ada.Strings.Maps.Constants.Upper_Case_Map);
-                           begin
-                              Set_Latest ("PB:" & UPN, CU_Idx);
-                              Append (In_Unit_Bodies, UPN & "|");
-                           end;
-                        end if;
+                        Register_Generic_Body_Node (Ctx, PID, AD);
+                     end if;
+                     if not Is_Void_Tree (PBdy) and then KIND (PBdy) = DN_BLOCK_BODY then
+                        Scan_Nested_Generics (D (AS_ITEM_S, PBdy));
+                     end if;
+                     if not Was_Subu then
+                        declare
+                           UPN : constant String := Ada.Strings.Fixed.Translate (Sym_Name (PID), Ada.Strings.Maps.Constants.Upper_Case_Map);
+                        begin
+                           Set_Latest ("PB:" & UPN, CU_Idx);
+                           Append (In_Unit_Bodies, UPN & "|");
+                        end;
                      end if;
                   end;
                elsif KIND (AD) = DN_GENERIC_DECL then
@@ -2221,12 +1872,7 @@ package body Cg_Stmt.Subps is
                      Hdr : constant TREE := D (AS_HEADER, AD);
                   begin
                      if KIND (SID) = DN_GENERIC_ID then
-                        if not Ctx.Generic_Body.Contains (Tree_Key (SID))
-                          or else Is_Void_Tree (D (AS_BODY, AD))
-                          or else KIND (D (AS_BODY, AD)) /= DN_STUB
-                        then
-                           Ctx.Generic_Body.Include (Tree_Key (SID), AD);
-                        end if;
+                        Register_Generic_Body_Node (Ctx, SID, AD);
                         if not Was_Subu then
                            declare
                               UPN : constant String := Ada.Strings.Fixed.Translate (Sym_Name (SID), Ada.Strings.Maps.Constants.Upper_Case_Map);
@@ -2282,6 +1928,22 @@ package body Cg_Stmt.Subps is
                   return Sanitize_Ident (Sym_Name (N));
                end if;
             end Subunit_Parent_Prefix;
+
+            procedure Emit_Lib_Generic_Elab_Body (GID : TREE; PName : String) is
+               GSym  : constant String := "@ada_gelab__" & Qualified_Ada_Name (GID);
+               Saved : Pir_Emit.Func_Buffer;
+               GA    : constant String := Next_Reg (Ctx.E, "lge1");
+            begin
+               if not Ctx.Gen_Elab_Flags.Contains (Tree_Key (GID)) then
+                  Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global i8, align 1");
+               end if;
+               Begin_Func (Ctx.E, Saved,
+                 "export func @ada__" & PName & "__elab_body() -> void cc ""internal""");
+               Emit_Inst (Ctx.E, GA & " = addr " & GSym);
+               Emit_Inst (Ctx.E, "store.i8 1, " & GA & ", align 1");
+               Emit_Term (Ctx.E, "ret");
+               End_Func (Ctx.E, Saved);
+            end Emit_Lib_Generic_Elab_Body;
          begin
             Ctx.In_Subunit := Is_Subu;
             if K = DN_SUBUNIT then
@@ -2299,7 +1961,7 @@ package body Cg_Stmt.Subps is
                declare
                   GID   : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, All_Decl));
                   UPN   : constant String := Ada.Strings.Fixed.Translate (Sym_Name (GID), Ada.Strings.Maps.Constants.Upper_Case_Map);
-                  PName : constant String := Lower_Name (Sym_Name (GID));
+                  PName : constant String := Ada_Sym_Util.Sanitize_Ada_Ident (Sym_Name (GID));
                   GSym  : constant String := "@ada_gelab__" & Qualified_Ada_Name (GID);
                   Saved : Pir_Emit.Func_Buffer;
                begin
@@ -2327,24 +1989,10 @@ package body Cg_Stmt.Subps is
                   if KIND (SID) = DN_GENERIC_ID then
                      declare
                         UPN   : constant String := Ada.Strings.Fixed.Translate (Sym_Name (SID), Ada.Strings.Maps.Constants.Upper_Case_Map);
-                        PName : constant String := Lower_Name (Sym_Name (SID));
-                        GSym  : constant String := "@ada_gelab__" & Qualified_Ada_Name (SID);
-                        Saved : Pir_Emit.Func_Buffer;
+                        PName : constant String := Ada_Sym_Util.Sanitize_Ada_Ident (Sym_Name (SID));
                      begin
                         if not Is_Subunit and then Get_Latest ("PB:" & UPN) = CU_Idx then
-                           if not Ctx.Gen_Elab_Flags.Contains (Tree_Key (SID)) then
-                              Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global i8, align 1");
-                           end if;
-                           Begin_Func (Ctx.E, Saved,
-                             "export func @ada__" & PName & "__elab_body() -> void cc ""internal""");
-                           declare
-                              GA : constant String := Next_Reg (Ctx.E, "lge1");
-                           begin
-                              Emit_Inst (Ctx.E, GA & " = addr " & GSym);
-                              Emit_Inst (Ctx.E, "store.i8 1, " & GA & ", align 1");
-                           end;
-                           Emit_Term (Ctx.E, "ret");
-                           End_Func (Ctx.E, Saved);
+                           Emit_Lib_Generic_Elab_Body (SID, PName);
                         end if;
                      end;
                   else
@@ -2388,7 +2036,7 @@ package body Cg_Stmt.Subps is
                declare
                   PID   : constant TREE := D (AS_SOURCE_NAME, All_Decl);
                   UPN   : constant String := Ada.Strings.Fixed.Translate (Sym_Name (PID), Ada.Strings.Maps.Constants.Upper_Case_Map);
-                  PName : constant String := Lower_Name (Sym_Name (PID));
+                  PName : constant String := Ada_Sym_Util.Sanitize_Ada_Ident (Sym_Name (PID));
                   UK    : constant TREE := D (AS_UNIT_KIND, All_Decl);
                   Hdr   : constant TREE := D (AS_HEADER, All_Decl);
                   Saved : Pir_Emit.Func_Buffer;
@@ -2398,7 +2046,22 @@ package body Cg_Stmt.Subps is
                      Begin_Func (Ctx.E, Saved,
                        "export func @ada__" & PName & "__elab_spec() -> void cc ""internal""");
                      if not Is_Void_Tree (UK) and then KIND (UK) = DN_INSTANTIATION then
-                        Emit_Generic_Instantiation (Ctx, All_Decl, Export_All => True);
+                        -- P6-W8.4: Tag tasks in bodyless library package_inst with Lib_Pkg_Task_Group_Id(UPN)
+                        -- so binder's __ada_master_activate_group activates them during elaboration!
+                        declare
+                           Saved_G : constant Integer_64 := Ctx.Cur_Task_Group_Id;
+                           Pkg_Gid : constant Integer_64 := Integer_64 (Lib_Binder.Lib_Pkg_Task_Group_Id (UPN));
+                           GM_R, Dummy : Unbounded_String;
+                        begin
+                           Ctx.Cur_Task_Group_Id := Pkg_Gid;
+                           Emit_Generic_Instantiation (Ctx, All_Decl, Export_All => True);
+                           Ctx.Cur_Task_Group_Id := Saved_G;
+                           if Ctx.Emit_Main then
+                              Emit_Call_Or_Invoke (Ctx, "@__ada_global_master", "", "ptr", GM_R, Nounwind => True);
+                              Emit_Call_Or_Invoke (Ctx, "@__ada_master_activate_group",
+                                To_String (GM_R) & ", " & Img (Long_Long_Integer (Pkg_Gid)), "", Dummy);
+                           end if;
+                        end;
                      elsif not Is_Void_Tree (Hdr) and then KIND (Hdr) = DN_PACKAGE_SPEC then
                         declare
                            Has_Body   : constant Boolean := Package_Has_Compiled_Body (UPN, To_String (In_Unit_Bodies), To_String (Ctx.Lib_Dir));
@@ -2439,7 +2102,7 @@ package body Cg_Stmt.Subps is
                   Sub_P : constant String := (if Is_Subu then Subunit_Parent_Prefix (D (AS_NAME, Raw_All)) else "");
                   Q_PN  : constant String := Qualified_Ada_Name (PID);
                   PName : constant String :=
-                    (if not Is_Subu then Lower_Name (Sym_Name (PID))
+                    (if not Is_Subu then Ada_Sym_Util.Sanitize_Ada_Ident (Sym_Name (PID))
                      elsif Ada.Strings.Fixed.Index (Q_PN, "__") > 0 then Q_PN
                      elsif Sub_P'Length > 0 then Sub_P & "__" & Sanitize_Ident (Sym_Name (PID))
                      else Q_PN);
@@ -2451,23 +2114,7 @@ package body Cg_Stmt.Subps is
                begin
                   if KIND (PID) = DN_GENERIC_ID then
                      if not Is_Subu and then Get_Latest ("PB:" & UPN) = CU_Idx then
-                        declare
-                           GSym : constant String := "@ada_gelab__" & Qualified_Ada_Name (PID);
-                        begin
-                           if not Ctx.Gen_Elab_Flags.Contains (Tree_Key (PID)) then
-                              Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global i8, align 1");
-                           end if;
-                           Begin_Func (Ctx.E, Saved,
-                             "export func @ada__" & PName & "__elab_body() -> void cc ""internal""");
-                           declare
-                              GA : constant String := Next_Reg (Ctx.E, "lge1");
-                           begin
-                              Emit_Inst (Ctx.E, GA & " = addr " & GSym);
-                              Emit_Inst (Ctx.E, "store.i8 1, " & GA & ", align 1");
-                           end;
-                           Emit_Term (Ctx.E, "ret");
-                           End_Func (Ctx.E, Saved);
-                        end;
+                        Emit_Lib_Generic_Elab_Body (PID, PName);
                      end if;
                   elsif Is_Subu or else Get_Latest ("PB:" & UPN) = CU_Idx then
                      Begin_Func (Ctx.E, Saved,
@@ -2487,13 +2134,9 @@ package body Cg_Stmt.Subps is
                              (if Is_Subu then Ada.Strings.Fixed.Translate (PName, Ada.Strings.Maps.Constants.Upper_Case_Map)
                               else UPN);
                            Pkg_Gid    : constant Integer_64 := Integer_64 (Lib_Binder.Lib_Pkg_Task_Group_Id (Gid_Name));
-                           GM_R, Dummy : Unbounded_String;
-                           Saved_Mst   : constant Unbounded_String := Ctx.Cur_Master_Reg;
-                           Subu_Mst    : Unbounded_String;
-                           Prev_LPB : constant Boolean := Ctx.In_Lib_Pkg_Body;
-                           Alt_S    : constant TREE := D (AS_ALTERNATIVE_S, Bdy);
-                           Has_Hdl  : constant Boolean := not Is_Void_Tree (Alt_S) and then not IS_EMPTY (LIST (Alt_S));
-                           Hdl_Lbl, After_Lbl : Unbounded_String;
+                           Saved_Mst  : constant Unbounded_String := Ctx.Cur_Master_Reg;
+                           Subu_Mst   : Unbounded_String;
+                           Prev_LPB   : constant Boolean := Ctx.In_Lib_Pkg_Body;
                         begin
                            -- P3-4.9: Separate local package body subunit attaches & activates tasks on enclosing active master!
                            if Is_Subu then
@@ -2520,35 +2163,11 @@ package body Cg_Stmt.Subps is
                            if Any_Has_T then
                               Ctx.Cur_Task_Group_Id := Saved_G;
                            end if;
-                           if Has_Hdl then
-                              Hdl_Lbl   := To_Unbounded_String (Next_Label (Ctx.E, "lpexc_h"));
-                              After_Lbl := To_Unbounded_String (Next_Label (Ctx.E, "lpexc_end"));
-                              Ctx.Handlers.Append ((Handler_Label => Hdl_Lbl,
-                                                    Current_Exn   => Null_Unbounded_String,
-                                                    In_Handler    => False,
-                                                    SS_Mark       => Null_Unbounded_String,
-                                                    SP_Mark       => Null_Unbounded_String));
-                           end if;
-                           if Any_Has_T then
-                              if Is_Subu and then Length (Subu_Mst) > 0 then
-                                 GM_R := Subu_Mst;
-                              else
-                                 Emit_Call_Or_Invoke (Ctx, "@__ada_global_master", "", "ptr", GM_R, Nounwind => True);
-                              end if;
-                              Emit_Call_Or_Invoke (Ctx, "@__ada_master_activate_group",
-                                To_String (GM_R) & ", " & Img (Long_Long_Integer (Pkg_Gid)), "", Dummy);
-                           end if;
-                           Scan_Label_Cleanup_Depths (Ctx, D (AS_STM_S, Bdy), Cleanup_Depth (Ctx));
-                           Scan_Label_Cleanup_Depths (Ctx, Alt_S, Cleanup_Depth (Ctx));
-                           Emit_Stm_List (Ctx, D (AS_STM_S, Bdy));
-                           if Has_Hdl then
-                              if not Is_Terminated (Ctx.E) then
-                                 Emit_Term (Ctx.E, "jmp " & To_String (After_Lbl));
-                              end if;
-                              Emit_Exception_Handlers (Ctx, Alt_S, To_String (Hdl_Lbl), To_String (After_Lbl));
-                              Ctx.Handlers.Delete_Last;
-                              Emit_Label (Ctx.E, To_String (After_Lbl));
-                           end if;
+                           Emit_Pkg_Body_Stms_And_Activate
+                             (Ctx, Bdy, (if Any_Has_T then Pkg_Gid else 0),
+                              Master_Reg => (if Is_Subu then Subu_Mst else Null_Unbounded_String),
+                              Label_Pfx  => "lpexc",
+                              Save_Marks => False);
                            Ctx.Cur_Master_Reg := Saved_Mst;
                         end;
                      end if;

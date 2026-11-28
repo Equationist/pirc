@@ -175,15 +175,18 @@ procedure P5_Stmt_Task_RT is
          -- Chained local task-entry renaming called from nested task
          procedure Ren1 (V : in out Integer) renames PT.Pong;
          procedure Ren2 (V : in out Integer) renames Ren1;
-         task Helper;
-         task body Helper is
-         begin
-            delay 0.01;
-            Ren2 (X2);
-         end Helper;
       begin
-         PT.Ping (1) (X1);
-         PT.Ping (2) (X3);
+         declare
+            task Helper;
+            task body Helper is
+            begin
+               delay 0.01;
+               Ren2 (X2);
+            end Helper;
+         begin
+            PT.Ping (1) (X1);
+            PT.Ping (2) (X3);
+         end;
          if SS > 0 and then X1 = 6 and then X2 = 107 and then X3 = 209 then
             return 1;
          else

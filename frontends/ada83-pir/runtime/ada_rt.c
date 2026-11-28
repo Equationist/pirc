@@ -454,28 +454,45 @@ int32_t __ada_ipow_i32(int32_t base, int32_t exp, int32_t checked) {
     return (int32_t)r;
 }
 
-double __ada_fpow_f64(double base, int32_t exp) {
+static double fpow_pos_f64(double base, uint64_t e) {
     double res = 1.0;
     double b = base;
-    int64_t e = (int64_t)exp;
-    int neg = 0;
-    if (e < 0) {
+    while (e > 0u) {
+        if (e & 1u) res *= b;
+        e >>= 1;
+        if (e > 0u) b *= b;
+    }
+    return res;
+}
+
+double __ada_fpow_f64(double base, int32_t exp) {
+    if (exp == 0) return 1.0;
+    if (exp < 0) {
         if (base == 0.0) {
             __ada_raise(__ada_exc_constraint_error);
         }
-        neg = 1;
-        e = -e;
+        uint64_t ue = (uint64_t)(-(int64_t)exp);
+        double pos = fpow_pos_f64(base, ue);
+        double out = isfinite(pos) ? (1.0 / pos) : fpow_pos_f64(1.0 / base, ue);
+        if (!isfinite(out)) {
+            __ada_raise(__ada_exc_constraint_error);
+        }
+        return out;
     }
-    while (e > 0) {
-        if (e & 1) res *= b;
-        e >>= 1;
-        if (e > 0) b *= b;
+    double out = fpow_pos_f64(base, (uint64_t)exp);
+    if (!isfinite(out)) {
+        __ada_raise(__ada_exc_constraint_error);
     }
-    return neg ? (1.0 / res) : res;
+    return out;
 }
 
 float __ada_fpow_f32(float base, int32_t exp) {
-    return (float)__ada_fpow_f64((double)base, exp);
+    double r = __ada_fpow_f64((double)base, exp);
+    float f = (float)r;
+    if (!isfinite(f)) {
+        __ada_raise(__ada_exc_constraint_error);
+    }
+    return f;
 }
 
 int64_t __ada_f64_to_i64_round(double x, int64_t lo, int64_t hi, int32_t chk) {
@@ -892,7 +909,9 @@ void *__ada_ss_alloc(int64_t bytes, int64_t align) {
     g_ada_ss_cur->next = NULL;
 
     size_t need = sz + al;
-    size_t next_cap = (g_ada_ss_cur->cap <= SIZE_MAX / 2u) ? (g_ada_ss_cur->cap * 2u) : SIZE_MAX;
+    size_t doubled = (g_ada_ss_cur->cap <= SIZE_MAX / 2u) ? (g_ada_ss_cur->cap * 2u) : SIZE_MAX;
+    const size_t max_grow = (size_t)4u * 1024u * 1024u;
+    size_t next_cap = (doubled > max_grow) ? max_grow : doubled;
     if (next_cap < need) next_cap = need;
     uint64_t next_base = g_ada_ss_cur->base_offset + (uint64_t)g_ada_ss_cur->cap;
     AdaSSChunk *nc = ada_ss_new_chunk(next_cap, next_base);

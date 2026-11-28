@@ -18,6 +18,9 @@ package Lib_Binder is
    -- True if a package declarative list requires a package body (LRM 7.1(4))
    function Decl_List_Requires_Body (Decl_S : TREE; Is_Private_Part : Boolean := False) return Boolean;
 
+   -- True if Name_Low (lowercase) is a predefined Ada 83 library unit (STANDARD, SYSTEM, TEXT_IO, etc.)
+   function Is_Predefined_Unit (Name_Low : String; User_Has_Standard : Boolean := False) return Boolean;
+
    -- Record all compilation units from an attributed DIANA Comp_Node into
    -- <Lib_Dir>/UNITS.IDX, associating them with Obj_Path (or per-CU Obj_Path when Per_CU_Obj = True).
    procedure Record_Compilation_Units

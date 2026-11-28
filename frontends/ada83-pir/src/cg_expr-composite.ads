@@ -75,7 +75,8 @@ private package Cg_Expr.Composite is
       FE        : Field_Entry;
       Comp_Type : TREE;
       Comp_TI   : Type_Info;
-      Prefix    : String := "fv") return String;
+      Prefix    : String := "fv";
+      Max_Align : Natural := 8) return String;
 
    procedure Emit_Store_Field_Scalar
      (Ctx       : in out Context;
@@ -84,7 +85,8 @@ private package Cg_Expr.Composite is
       FE        : Field_Entry;
       Val_Reg   : String;
       Comp_Type : TREE;
-      Comp_TI   : Type_Info);
+      Comp_TI   : Type_Info;
+      Max_Align : Natural := 8);
 
    function Emit_Load_Field_I64
      (Ctx       : in out Context;
@@ -92,7 +94,19 @@ private package Cg_Expr.Composite is
       Rec_Pir   : String;
       FE        : Field_Entry;
       Comp_Type : TREE;
-      Comp_TI   : Type_Info) return String;
+      Comp_TI   : Type_Info;
+      Max_Align : Natural := 8) return String;
+
+   function Type_Has_Dyn_Arr
+     (Ctx   : in out Context;
+      T     : TREE;
+      Depth : Natural := 0) return Boolean;
+
+   procedure Emit_Deep_Copy_Elem_At
+     (Ctx       : in out Context;
+      Elem_Ptr  : String;
+      Elem_Type : TREE;
+      Max_Align : Natural := 8);
 
    function Emit_Variant_Choice_Match
      (Ctx       : in out Context;

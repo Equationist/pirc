@@ -43,21 +43,6 @@ package body AGGRESO is
 		( AGGREGATE_ARRAY: in out AGGREGATE_ARRAY_TYPE
 		; NORMALIZED_LIST: out SEQ_TYPE );
 
-    -- $$$$ shouldn't be here
-    function GET_SUBTYPE_OF_ID (ID: TREE) return TREE is
-	-- gets subtype corresponding to component id
-	RESULT: TREE := D(SM_OBJ_TYPE, ID);
-    begin
-	if KIND(RESULT) in DN_PRIVATE .. DN_L_PRIVATE then
-	    RESULT := D(SM_TYPE_SPEC, RESULT);
-	elsif KIND(RESULT) = DN_INCOMPLETE
-	and then D(XD_FULL_TYPE_SPEC, RESULT) /= CONST_VOID then
-	    RESULT := D(XD_FULL_TYPE_SPEC, RESULT);
-	end if;
-	return RESULT;
-    end;
-
-
     procedure INIT_ASSOC_CURSOR
 		( ASSOC_CURSOR: 	out ASSOC_CURSOR_TYPE
 		; ASSOC_LIST:		SEQ_TYPE )
@@ -213,7 +198,7 @@ package body AGGRESO is
 			, AGGREGATE_ARRAY(LAST_POSITIONAL).TYPESET );
 		AGGREGATE_ARRAY(LAST_POSITIONAL).EXP := RESOLVE_EXP_OR_AGGREGATE
 			( AGGREGATE_ARRAY(LAST_POSITIONAL).EXP
-			, GET_SUBTYPE_OF_ID(PARAM_CURSOR.ID)
+			, UNWRAP_FULL_TYPE_SPEC(D(SM_OBJ_TYPE, PARAM_CURSOR.ID))
 			, NAMED_OTHERS_OK => TRUE );
 
 		-- add expression to normalized list
@@ -272,7 +257,7 @@ package body AGGRESO is
 			AGGREGATE_ARRAY(NAMED_SUB).EXP
 				:= RESOLVE_EXP_OR_AGGREGATE
 					( AGGREGATE_ARRAY(NAMED_SUB).EXP
-					, GET_SUBTYPE_OF_ID(PARAM_CURSOR.ID)
+					, UNWRAP_FULL_TYPE_SPEC(D(SM_OBJ_TYPE, PARAM_CURSOR.ID))
 					, NAMED_OTHERS_OK => TRUE );
 			AGGREGATE_ARRAY(NAMED_SUB).RESOLVED := TRUE;
 		    end if;
@@ -363,6 +348,70 @@ package body AGGRESO is
     end RESOLVE_RECORD_ASSOC_S;
 
 
+    function IS_STATIC_CONSTRAINED_ARRAY(TS: TREE) return BOOLEAN is
+	U_TS: constant TREE := UNWRAP_FULL_TYPE_SPEC(TS);
+	IL: SEQ_TYPE;
+	IDX: TREE;
+    begin
+	if U_TS = CONST_VOID or else KIND(U_TS) /= DN_CONSTRAINED_ARRAY
+	or else D(SM_INDEX_SUBTYPE_S, U_TS) = CONST_VOID then
+	    return FALSE;
+	end if;
+	IL := LIST(D(SM_INDEX_SUBTYPE_S, U_TS));
+	while not IS_EMPTY(IL) loop
+	    POP(IL, IDX);
+	    if not CHKSTAT.IS_STATIC_SUBTYPE(IDX) then
+		return FALSE;
+	    end if;
+	end loop;
+	return TRUE;
+    end IS_STATIC_CONSTRAINED_ARRAY;
+
+    procedure CHECK_ARRAY_AGG_OTHERS
+		( EXP:			TREE
+		; SUBTYPE_SPEC:		TREE )
+    is
+	U_TS: constant TREE := UNWRAP_FULL_TYPE_SPEC(SUBTYPE_SPEC);
+	HAS_OTH: BOOLEAN := FALSE;
+	HAS_OTHER_CH: BOOLEAN := FALSE;
+	AL: SEQ_TYPE;
+	IT: TREE;
+	CS: SEQ_TYPE;
+	CH: TREE;
+    begin
+	if EXP = CONST_VOID or else KIND(EXP) /= DN_AGGREGATE or else U_TS = CONST_VOID then
+	    return;
+	end if;
+	if KIND(U_TS) /= DN_ARRAY and then KIND(U_TS) /= DN_CONSTRAINED_ARRAY then
+	    return;
+	end if;
+	AL := LIST(D(AS_GENERAL_ASSOC_S, EXP));
+	while not IS_EMPTY(AL) loop
+	    POP(AL, IT);
+	    if KIND(IT) = DN_NAMED then
+		CS := LIST(D(AS_CHOICE_S, IT));
+		while not IS_EMPTY(CS) loop
+		    POP(CS, CH);
+		    if KIND(CH) = DN_CHOICE_OTHERS then
+			HAS_OTH := TRUE;
+		    else
+			HAS_OTHER_CH := TRUE;
+		    end if;
+		end loop;
+	    else
+		HAS_OTHER_CH := TRUE;
+	    end if;
+	end loop;
+	if HAS_OTH then
+	    if KIND(U_TS) = DN_ARRAY then
+		ERROR(D(LX_SRCPOS, EXP), "OTHERS not allowed in unconstrained array aggregate");
+	    elsif HAS_OTHER_CH and then KIND(U_TS) = DN_CONSTRAINED_ARRAY
+	    and then not IS_STATIC_CONSTRAINED_ARRAY(U_TS) then
+		ERROR(D(LX_SRCPOS, EXP), "OTHERS with other choices requires static array subtype");
+	    end if;
+	end if;
+    end CHECK_ARRAY_AGG_OTHERS;
+
     function RESOLVE_EXP_OR_AGGREGATE
 		( EXP:			TREE
 		; SUBTYPE_SPEC: 	TREE
@@ -370,23 +419,34 @@ package body AGGRESO is
 	    return TREE
     is
 	SCALAR_LIST: SEQ_TYPE := MAKE;
+	U_TS: constant TREE := UNWRAP_FULL_TYPE_SPEC(SUBTYPE_SPEC);
     begin
-	if KIND(SUBTYPE_SPEC) = DN_CONSTRAINED_ARRAY then
-	    -- $$$$ need to pass subtypes of indexes
+	if U_TS /= CONST_VOID and then KIND(U_TS) = DN_CONSTRAINED_ARRAY then
 	    if KIND(EXP) = DN_AGGREGATE then
-		RESOLVE_ARRAY_SUBAGGREGATE
-		    ( EXP
-		    , D(SM_COMP_TYPE, GET_BASE_STRUCT(SUBTYPE_SPEC))
-		    , LIST(D(SM_INDEX_S, GET_BASE_STRUCT(SUBTYPE_SPEC)))
-		    , SCALAR_LIST
-		    , NAMED_OTHERS_OK );
+		declare
+		    IDX_L: SEQ_TYPE;
+		    EFF_OK: constant BOOLEAN :=
+			NAMED_OTHERS_OK and then IS_STATIC_CONSTRAINED_ARRAY(U_TS);
+		begin
+		    if D(SM_INDEX_SUBTYPE_S, U_TS) /= CONST_VOID then
+			IDX_L := LIST(D(SM_INDEX_SUBTYPE_S, U_TS));
+		    else
+			IDX_L := LIST(D(SM_INDEX_S, GET_BASE_STRUCT(U_TS)));
+		    end if;
+		    RESOLVE_ARRAY_SUBAGGREGATE
+			( EXP
+			, D(SM_COMP_TYPE, GET_BASE_STRUCT(U_TS))
+			, IDX_L
+			, SCALAR_LIST
+			, EFF_OK );
+		end;
 		D(SM_EXP_TYPE, EXP, SUBTYPE_SPEC);
 	    elsif KIND(EXP) = DN_STRING_LITERAL then
 		RESOLVE_STRING_SUBAGGREGATE
 		    ( EXP
-		    , D(SM_COMP_TYPE, GET_BASE_STRUCT(SUBTYPE_SPEC))
+		    , D(SM_COMP_TYPE, GET_BASE_STRUCT(U_TS))
 		    , HEAD(LIST(D(SM_INDEX_S
-			    , GET_BASE_STRUCT(SUBTYPE_SPEC))))
+			    , GET_BASE_STRUCT(U_TS))))
 		    , SCALAR_LIST );
 		D(SM_EXP_TYPE, EXP, SUBTYPE_SPEC);
 	    else
@@ -411,28 +471,19 @@ package body AGGRESO is
 	    D(SM_EXP_TYPE, EXP, TYPE_SPEC);
 	elsif KIND(TYPE_STRUCT) = DN_ARRAY then
 	    declare
-		NAMED_OK: BOOLEAN := FALSE;
+		NAMED_OK: constant BOOLEAN := IS_STATIC_CONSTRAINED_ARRAY(TYPE_SPEC);
+		IDX_L: SEQ_TYPE;
 	    begin
 		if KIND(TYPE_SPEC) = DN_CONSTRAINED_ARRAY
 		and then D(SM_INDEX_SUBTYPE_S, TYPE_SPEC) /= CONST_VOID then
-		    declare
-			IL: SEQ_TYPE := LIST(D(SM_INDEX_SUBTYPE_S, TYPE_SPEC));
-			IDX: TREE;
-		    begin
-			NAMED_OK := TRUE;
-			while not IS_EMPTY(IL) loop
-			    POP(IL, IDX);
-			    if not CHKSTAT.IS_STATIC_SUBTYPE(IDX) then
-				NAMED_OK := FALSE;
-				exit;
-			    end if;
-			end loop;
-		    end;
+		    IDX_L := LIST(D(SM_INDEX_SUBTYPE_S, TYPE_SPEC));
+		else
+		    IDX_L := LIST(D(SM_INDEX_S, GET_BASE_STRUCT(TYPE_SPEC)));
 		end if;
 		RESOLVE_ARRAY_SUBAGGREGATE
 		    ( EXP
 		    , D(SM_COMP_TYPE, GET_BASE_STRUCT(TYPE_SPEC))
-		    , LIST(D(SM_INDEX_S, GET_BASE_STRUCT(TYPE_SPEC)))
+		    , IDX_L
 		    , SCALAR_LIST
 		    , NAMED_OTHERS_OK => NAMED_OK );
 	    end;
@@ -985,29 +1036,7 @@ package body AGGRESO is
 		RANGE_NODE := D(AS_DISCRETE_RANGE, CHOICE);
 		if KIND(RANGE_NODE) = DN_DISCRETE_SUBTYPE then
 		    -- (range given as discrete subtype -- find range)
-		    RANGE_NODE := D(AS_SUBTYPE_INDICATION, RANGE_NODE);
-		    if D(AS_CONSTRAINT, RANGE_NODE) /= CONST_VOID then
-			RANGE_NODE := D(AS_CONSTRAINT, RANGE_NODE);
-		    else
-			RANGE_NODE := D(AS_NAME, RANGE_NODE);
-			if KIND(RANGE_NODE) = DN_SELECTED then
-			    RANGE_NODE := D(AS_DESIGNATOR, RANGE_NODE);
-			end if;
-			RANGE_NODE := D(SM_DEFN, RANGE_NODE);
-			if KIND(RANGE_NODE) in CLASS_TYPE_NAME then
-			    RANGE_NODE := D(SM_TYPE_SPEC, RANGE_NODE);
-			end if;
-			if RANGE_NODE /= CONST_VOID and then KIND(RANGE_NODE) in CLASS_PRIVATE_SPEC
-			and then D(SM_TYPE_SPEC, RANGE_NODE) /= CONST_VOID then
-			    RANGE_NODE := D(SM_TYPE_SPEC, RANGE_NODE);
-			elsif RANGE_NODE /= CONST_VOID and then KIND(RANGE_NODE) = DN_INCOMPLETE
-			and then D(XD_FULL_TYPE_SPEC, RANGE_NODE) /= CONST_VOID then
-			    RANGE_NODE := D(XD_FULL_TYPE_SPEC, RANGE_NODE);
-			end if;
-			if KIND(RANGE_NODE) in CLASS_SCALAR then
-			    RANGE_NODE := D(SM_RANGE, RANGE_NODE);
-			end if;
-		    end if;
+		    RANGE_NODE := CHKSTAT.GET_DISCRETE_RANGE_NODE(RANGE_NODE);
 		    if KIND(RANGE_NODE) = DN_RANGE
 		    and then GET_STATIC_VALUE(D(AS_EXP1, RANGE_NODE))
 				/= CONST_VOID
@@ -1098,12 +1127,17 @@ package body AGGRESO is
 			if CUR_MAX /= CONST_VOID then
 			    if UARITH."<="(LO_VAL, CUR_MAX) then
 				ERROR(D(LX_SRCPOS, CH), "Duplicate or overlapping choice in array aggregate");
-			    elsif NO_OTHERS
-			    and then UARITH.U_POS(UARITH."<"(UARITH."+"(CUR_MAX, UARITH.U_VAL(1)), LO_VAL)) /= 0 then
-				ERROR(D(LX_SRCPOS, CH), "Non-contiguous choices in array aggregate");
+			    elsif NO_OTHERS then
+				declare
+				    NEXT_V: constant TREE := UARITH."+"(CUR_MAX, UARITH.U_VAL(1));
+				begin
+				    if NEXT_V /= CONST_VOID and then not UARITH."<="(LO_VAL, NEXT_V) then
+					ERROR(D(LX_SRCPOS, CH), "Non-contiguous choices in array aggregate");
+				    end if;
+				end;
 			    end if;
 			end if;
-			if CUR_MAX = CONST_VOID or else UARITH.U_POS(UARITH."<"(CUR_MAX, HI_VAL)) /= 0 then
+			if CUR_MAX = CONST_VOID or else not UARITH."<="(HI_VAL, CUR_MAX) then
 			    CUR_MAX := HI_VAL;
 			end if;
 		    end if;

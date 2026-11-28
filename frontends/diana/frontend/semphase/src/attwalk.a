@@ -73,21 +73,6 @@ package body ATTWALK is
     end ">";
 
     -- $$$$ should not be here
-    function GET_SUBSTRUCT(TYPE_SPEC: TREE) return TREE is
-    begin
-        if KIND(TYPE_SPEC) in CLASS_PRIVATE_SPEC
-        and then KIND(GET_BASE_STRUCT(TYPE_SPEC)) in CLASS_FULL_TYPE_SPEC then
-            return D(SM_TYPE_SPEC, TYPE_SPEC);
-        elsif KIND(TYPE_SPEC) = DN_INCOMPLETE
-        and then KIND(GET_BASE_STRUCT(TYPE_SPEC)) in CLASS_FULL_TYPE_SPEC then
-            return D(XD_FULL_TYPE_SPEC, TYPE_SPEC);
-        else
-            return TYPE_SPEC;
-        end if;
-    end GET_SUBSTRUCT;
-
-
-    -- $$$$ should not be here
     function GET_APPROPRIATE_BASE(TYPE_SPEC: TREE) return TREE is
         BASE_TYPE: TREE := GET_BASE_TYPE(TYPE_SPEC);
     begin
@@ -905,7 +890,7 @@ package body ATTWALK is
         when AFT | FORE =>
             if KIND(PREFIX_ID) in CLASS_TYPE_NAME
             and then KIND(GET_BASE_STRUCT(PREFIX_TYPE)) = DN_FIXED then
-                PREFIX_SUBSTRUCT := GET_SUBSTRUCT(PREFIX_TYPE);
+                PREFIX_SUBSTRUCT := GET_VISIBLE_SUBSTRUCT(PREFIX_TYPE);
                 if IS_STATIC_SUBTYPE(PREFIX_SUBSTRUCT) then
                     if WHICH_ATTRIBUTE = AFT then
                         declare
@@ -952,13 +937,7 @@ package body ATTWALK is
         when CONSTRAINED =>
             ATTRIBUTE_SUBTYPE := PREDEFINED_BOOLEAN;
             if ( PREFIX_ID = CONST_VOID
-                    and then ( KIND(GET_BASE_STRUCT(PREFIX_TYPE))
-                                = DN_RECORD
-                            or else KIND(GET_BASE_STRUCT(PREFIX_TYPE))
-                                in CLASS_PRIVATE_SPEC )
-                    and then D(SM_DISCRIMINANT_S, GET_BASE_STRUCT(PREFIX_TYPE)) /= CONST_VOID
-                    and then not IS_EMPTY(LIST(D(SM_DISCRIMINANT_S
-                                , GET_BASE_STRUCT(PREFIX_TYPE) ))) )
+                    and then HAS_DISCRIMINANTS(PREFIX_TYPE) )
             or else ( KIND(PREFIX_ID) in CLASS_TYPE_NAME
                     --and then IS_NONLIMITED_TYPE(D(SM_TYPE_SPEC,PREFIX_ID))
                     and then IS_PRIVATE_TYPE(D(SM_TYPE_SPEC,PREFIX_ID)) )
@@ -1042,7 +1021,7 @@ package body ATTWALK is
             ATTRIBUTE_SUBTYPE := MAKE(DN_ANY_REAL);
             if KIND(PREFIX_ID) in CLASS_TYPE_NAME
             and then KIND(GET_BASE_STRUCT(PREFIX_TYPE)) = DN_FIXED then
-                PREFIX_SUBSTRUCT := GET_SUBSTRUCT(PREFIX_TYPE);
+                PREFIX_SUBSTRUCT := GET_VISIBLE_SUBSTRUCT(PREFIX_TYPE);
                 if IS_STATIC_SUBTYPE(PREFIX_SUBSTRUCT) then
                     ATTRIBUTE_VALUE := D(SM_ACCURACY,PREFIX_SUBSTRUCT);
                 end if;
@@ -1053,7 +1032,7 @@ package body ATTWALK is
                         | MACHINE_RADIX | SAFE_EMAX =>
             if KIND(PREFIX_ID) in CLASS_TYPE_NAME
             and then KIND(GET_BASE_STRUCT(PREFIX_TYPE)) = DN_FLOAT then
-                PREFIX_SUBSTRUCT := GET_SUBSTRUCT(PREFIX_TYPE);
+                PREFIX_SUBSTRUCT := GET_VISIBLE_SUBSTRUCT(PREFIX_TYPE);
                 if IS_STATIC_SUBTYPE(PREFIX_SUBSTRUCT) then
                     case WHICH_ATTRIBUTE is
                     when DIGITS_X =>
@@ -1104,7 +1083,7 @@ package body ATTWALK is
         when MANTISSA =>
             if KIND(PREFIX_ID) in CLASS_TYPE_NAME
             and then KIND(GET_BASE_STRUCT(PREFIX_TYPE)) in CLASS_REAL then
-                PREFIX_SUBSTRUCT := GET_SUBSTRUCT(PREFIX_TYPE);
+                PREFIX_SUBSTRUCT := GET_VISIBLE_SUBSTRUCT(PREFIX_TYPE);
                 if IS_STATIC_SUBTYPE(PREFIX_SUBSTRUCT) then
                     if KIND(PREFIX_SUBSTRUCT) = DN_FLOAT then
                         ATTRIBUTE_VALUE := GET_FLOAT_MANTISSA
@@ -1120,7 +1099,7 @@ package body ATTWALK is
             ATTRIBUTE_SUBTYPE := MAKE(DN_ANY_REAL);
             if KIND(PREFIX_ID) in CLASS_TYPE_NAME
             and then KIND(GET_BASE_STRUCT(PREFIX_TYPE)) = DN_FLOAT then
-                PREFIX_SUBSTRUCT := GET_SUBSTRUCT(PREFIX_TYPE);
+                PREFIX_SUBSTRUCT := GET_VISIBLE_SUBSTRUCT(PREFIX_TYPE);
                 if IS_STATIC_SUBTYPE(PREFIX_SUBSTRUCT) then
                     ATTRIBUTE_VALUE := U_REAL(1) / (U_VAL(2)
                             ** (GET_FLOAT_MANTISSA(PREFIX_SUBSTRUCT) - U_VAL(1)) );
@@ -1132,7 +1111,7 @@ package body ATTWALK is
             ATTRIBUTE_SUBTYPE := MAKE(DN_ANY_REAL);
             if KIND(PREFIX_ID) in CLASS_TYPE_NAME
             and then KIND(GET_BASE_STRUCT(PREFIX_TYPE)) in CLASS_REAL then
-                PREFIX_SUBSTRUCT := GET_SUBSTRUCT(PREFIX_TYPE);
+                PREFIX_SUBSTRUCT := GET_VISIBLE_SUBSTRUCT(PREFIX_TYPE);
                 if not IS_STATIC_SUBTYPE(PREFIX_SUBSTRUCT) then
                     null;
                 elsif KIND(PREFIX_SUBSTRUCT) = DN_FLOAT then
@@ -1236,7 +1215,7 @@ package body ATTWALK is
             ATTRIBUTE_SUBTYPE := PREDEFINED_BOOLEAN;
             if KIND(PREFIX_ID) in CLASS_TYPE_NAME
             and then KIND(GET_BASE_STRUCT(PREFIX_TYPE)) in CLASS_REAL then
-                if IS_STATIC_SUBTYPE(GET_SUBSTRUCT(PREFIX_TYPE)) then
+                if IS_STATIC_SUBTYPE(GET_VISIBLE_SUBSTRUCT(PREFIX_TYPE)) then
                     if WHICH_ATTRIBUTE = MACHINE_OVERFLOWS then
                         ATTRIBUTE_VALUE := U_VAL(0);
                     elsif KIND(GET_BASE_STRUCT(PREFIX_TYPE)) = DN_FIXED then
@@ -1268,7 +1247,7 @@ package body ATTWALK is
             end if;
         when RANGE_X =>
             if ( KIND(PREFIX_ID) in CLASS_TYPE_NAME
-                    and then KIND(GET_SUBSTRUCT(D(SM_TYPE_SPEC,PREFIX_ID))) = DN_CONSTRAINED_ARRAY )
+                    and then KIND(GET_VISIBLE_SUBSTRUCT(D(SM_TYPE_SPEC,PREFIX_ID))) = DN_CONSTRAINED_ARRAY )
             or else ( PREFIX_ID = CONST_VOID
                     and then KIND(GET_APPROPRIATE_BASE(PREFIX_TYPE))
                                 = DN_ARRAY )
@@ -1279,7 +1258,7 @@ package body ATTWALK is
             end if;
         when SIZE =>
             if KIND(PREFIX_ID) in CLASS_TYPE_NAME then
-                PREFIX_SUBSTRUCT := GET_SUBSTRUCT(PREFIX_TYPE);
+                PREFIX_SUBSTRUCT := GET_VISIBLE_SUBSTRUCT(PREFIX_TYPE);
                 if IS_STATIC_SUBTYPE(PREFIX_SUBSTRUCT) then
                     ATTRIBUTE_VALUE := D(CD_IMPL_SIZE, PREFIX_SUBSTRUCT);
                 end if;
@@ -1311,7 +1290,7 @@ package body ATTWALK is
         when WIDTH =>
             if KIND(PREFIX_ID) in CLASS_TYPE_NAME
             and then IS_DISCRETE_TYPE(GET_BASE_TYPE(PREFIX_ID)) then
-                PREFIX_SUBSTRUCT := GET_SUBSTRUCT(PREFIX_TYPE);
+                PREFIX_SUBSTRUCT := GET_VISIBLE_SUBSTRUCT(PREFIX_TYPE);
                 if IS_STATIC_SUBTYPE(PREFIX_SUBSTRUCT) then
                     ATTRIBUTE_VALUE := U_VAL(GET_WIDTH(PREFIX_SUBSTRUCT));
                 end if;
@@ -1329,7 +1308,7 @@ package body ATTWALK is
         if PARAMETER /= CONST_VOID then
 
             if KIND(PREFIX_ID) in CLASS_TYPE_NAME then
-                PREFIX_SUBSTRUCT := GET_SUBSTRUCT(PREFIX_TYPE);
+                PREFIX_SUBSTRUCT := GET_VISIBLE_SUBSTRUCT(PREFIX_TYPE);
             else
                 PREFIX_SUBSTRUCT := CONST_VOID;
             end if;
@@ -1474,7 +1453,7 @@ package body ATTWALK is
                 INDEX_LIST: SEQ_TYPE;
                 PREFIX_SUBSTRUCT: TREE := PREFIX_TYPE;
             begin
-                PREFIX_SUBSTRUCT := GET_SUBSTRUCT(PREFIX_SUBSTRUCT);
+                PREFIX_SUBSTRUCT := GET_VISIBLE_SUBSTRUCT(PREFIX_SUBSTRUCT);
                 if KIND(PREFIX_ID) in CLASS_TYPE_NAME then
                     if KIND(PREFIX_SUBSTRUCT) = DN_ACCESS
                     or else KIND(PREFIX_SUBSTRUCT) = DN_CONSTRAINED_ACCESS then
@@ -1490,11 +1469,12 @@ package body ATTWALK is
                         end if;
                         return;
                     end if;
-                elsif KIND(PREFIX_SUBSTRUCT) = DN_ACCESS
-                or else KIND(PREFIX_SUBSTRUCT) = DN_CONSTRAINED_ACCESS then
+                elsif (KIND(PREFIX_SUBSTRUCT) = DN_ACCESS
+                       or else KIND(PREFIX_SUBSTRUCT) = DN_CONSTRAINED_ACCESS)
+                and then not IS_ACC_DEREF_BLOCKED(GET_BASE_STRUCT(PREFIX_SUBSTRUCT)) then
                     PREFIX_SUBSTRUCT := D(SM_DESIG_TYPE,PREFIX_SUBSTRUCT);
                 end if;
-                PREFIX_SUBSTRUCT := GET_SUBSTRUCT(PREFIX_SUBSTRUCT);
+                PREFIX_SUBSTRUCT := GET_VISIBLE_SUBSTRUCT(PREFIX_SUBSTRUCT);
 
                 if KIND(PREFIX_SUBSTRUCT)
                         in CLASS_SCALAR

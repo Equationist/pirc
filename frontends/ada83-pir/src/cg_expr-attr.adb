@@ -37,52 +37,6 @@ package body Cg_Expr.Attr is
          return False;
       end Is_Type_Prefix;
 
-      function Eval_Fixed_Ticks_Exact (SV : TREE; Sm : IEEE_Float_64) return Integer_64 is
-         FVal : constant IEEE_Float_64 := Eval_Float64 (SV);
-         Rat  : constant IEEE_Float_64 := FVal / Sm;
-      begin
-         if KIND (SV) = DN_REAL_VAL then
-            declare
-               N64 : constant Integer_64 := Eval_Int64 (D (XD_NUMER, SV));
-               D64 : constant Integer_64 := Eval_Int64 (D (XD_DENOM, SV));
-            begin
-               if D64 > 0
-                 and then abs (IEEE_Float_64 (N64) / IEEE_Float_64 (D64) - FVal)
-                          <= abs (FVal) * 1.0E-12 + 1.0E-30
-               then
-                  declare
-                     DS : constant IEEE_Float_64 := IEEE_Float_64 (D64) * Sm;
-                  begin
-                     if DS = 1.0 then
-                        return N64;
-                     elsif DS > 1.0 and then DS < 1.0E15
-                       and then IEEE_Float_64 (Integer_64 (DS)) = DS
-                       and then N64 mod Integer_64 (DS) = 0
-                     then
-                        return N64 / Integer_64 (DS);
-                     elsif DS > 0.0 and then 1.0 / DS < 1.0E15
-                       and then IEEE_Float_64 (Integer_64 (1.0 / DS)) = 1.0 / DS
-                     then
-                        declare
-                           K : constant Integer_64 := Integer_64 (1.0 / DS);
-                        begin
-                           if K > 0 and then N64 /= Integer_64'First
-                             and then abs (N64) <= Integer_64'Last / K
-                           then
-                              return N64 * K;
-                           end if;
-                        end;
-                     end if;
-                  end;
-               end if;
-            end;
-         end if;
-         if Rat >= IEEE_Float_64 (Integer_64'Last) then return Integer_64'Last;
-         elsif Rat <= IEEE_Float_64 (Integer_64'First) then return Integer_64'First;
-         else return Integer_64 (IEEE_Float_64'Rounding (Rat));
-         end if;
-      end Eval_Fixed_Ticks_Exact;
-
       function Emit_Fixed_Bound_I64 (Expr_Node : TREE; Base_T : TREE) return String is
          SV : constant TREE := Safe_SM_Value (Expr_Node);
          Sm : constant IEEE_Float_64 := Fixed_Small (Base_T);
@@ -93,7 +47,7 @@ package body Cg_Expr.Attr is
                Ovf : Boolean;
                R   : constant String := Next_Reg (Ctx.E, "fxb");
             begin
-               Eval_Fixed_Ticks_Exact_Checked (SV, Base_T, Sc, Ovf);
+               Eval_Fixed_Ticks_Exact_Checked (SV, Base_T, Sc, Ovf, Force_64 => True);
                pragma Unreferenced (Ovf);
                Emit_Inst (Ctx.E, R & " = const.i64 " & Img (Long_Long_Integer (Sc)));
                return R;
@@ -110,6 +64,30 @@ package body Cg_Expr.Attr is
             end if;
          end;
       end Emit_Fixed_Bound_I64;
+
+      procedure Emit_Fixed_Range_Bounds_I64
+        (Use_T      : TREE;
+         BT         : TREE;
+         Lo64       : out Unbounded_String;
+         Hi64       : out Unbounded_String;
+         Has_Bounds : out Boolean)
+      is
+         Rng : constant TREE := (if not Is_Void_Tree (Use_T) then D (SM_RANGE, Use_T) else CONST_VOID);
+         SR_PT, L0, H0 : Unbounded_String;
+      begin
+         Lo64 := Null_Unbounded_String;
+         Hi64 := Null_Unbounded_String;
+         Has_Bounds := False;
+         if Try_Load_Saved_Range (Ctx, Use_T, SR_PT, L0, H0) then
+            Lo64 := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (L0), To_String (SR_PT), "i64"));
+            Hi64 := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (H0), To_String (SR_PT), "i64"));
+            Has_Bounds := True;
+         elsif not Is_Void_Tree (Rng) and then KIND (Rng) = DN_RANGE then
+            Lo64 := To_Unbounded_String (Emit_Fixed_Bound_I64 (D (AS_EXP1, Rng), BT));
+            Hi64 := To_Unbounded_String (Emit_Fixed_Bound_I64 (D (AS_EXP2, Rng), BT));
+            Has_Bounds := True;
+         end if;
+      end Emit_Fixed_Range_Bounds_I64;
 
       function Resolve_Prefix_Type (P : TREE) return TREE is
       begin
@@ -175,6 +153,53 @@ package body Cg_Expr.Attr is
            or else (not Is_Type_Prefix (Pfx)
                     and then (AName = "FIRST" or else AName = "LAST" or else AName = "LENGTH"
                               or else AName = "SIZE" or else AName = "ADDRESS"));
+
+          -- Emit an integer attribute constant with PIR width bounds checking (prevents invalid const.i8/i16/i32)
+          function Emit_Checked_Int_Attr_Const
+            (Val   : Integer_64;
+             Ovf   : Boolean;
+             Reg_P : String) return String
+          is
+             MinB, MaxB : Long_Long_Integer;
+             R          : constant String := Next_Reg (Ctx.E, Reg_P);
+          begin
+             Get_Pir_Int_Bounds (PT_Str, Is_Unsigned_Scalar (ET, PT_Str), MinB, MaxB);
+             if Ovf or else Val < Integer_64 (MinB) or else Val > Integer_64 (MaxB) then
+                if Ctx.Enable_Checks then
+                   declare
+                      Bd : constant String := Next_Reg (Ctx.E, "aov");
+                   begin
+                      Emit_Inst (Ctx.E, Bd & " = const.i8 1");
+                      Emit_Check_Fail_If (Ctx, Bd);
+                   end;
+                end if;
+                Emit_Inst (Ctx.E, R & " = const." & PT_Str & " 0");
+             else
+                Emit_Inst (Ctx.E, R & " = const." & PT_Str & " " & Format_Int_Imm_For_Pir (Val, PT_Str));
+             end if;
+             return R;
+          end Emit_Checked_Int_Attr_Const;
+
+          -- Narrow a signed i64 runtime attribute value to PT_Str with base-type overflow checks
+          function Emit_Checked_I64_Attr_Narrow (V64_Reg : String) return String is
+          begin
+             if Ctx.Enable_Checks and then Int_Bits_Of_Pir (PT_Str) < 64 then
+                Emit_Range_Check (Ctx, V64_Reg, "i64", Subst_Base_Type (Ctx, ET));
+                declare
+                   MinB, MaxB : Long_Long_Integer;
+                   Lt  : constant String := Next_Reg (Ctx.E, "alt");
+                   Gt  : constant String := Next_Reg (Ctx.E, "agt");
+                   Bad : constant String := Next_Reg (Ctx.E, "abd");
+                begin
+                   Get_Pir_Int_Bounds (PT_Str, Is_Unsigned_Scalar (ET, PT_Str), MinB, MaxB);
+                   Emit_Inst (Ctx.E, Lt & " = cmp_lt_s.i64 " & V64_Reg & ", " & Img (MinB));
+                   Emit_Inst (Ctx.E, Gt & " = cmp_gt_s.i64 " & V64_Reg & ", " & Img (MaxB));
+                   Emit_Inst (Ctx.E, Bad & " = or.i8 " & Lt & ", " & Gt);
+                   Emit_Check_Fail_If (Ctx, Bad);
+                end;
+             end if;
+             return Emit_Int_Convert (Ctx, V64_Reg, "i64", PT_Str);
+          end Emit_Checked_I64_Attr_Narrow;
       begin
          -- Static value already folded by semphase!
          -- Skip direct f64 decimal decoding for float binary attrs (LARGE/SMALL/SAFE_*/EPSILON)
@@ -182,52 +207,23 @@ package body Cg_Expr.Attr is
          if Has_Static_Val (Safe_SM_Value (Node)) and then not Skip_Static_Fold then
             declare
                SV : constant TREE := Safe_SM_Value (Node);
-               R  : constant String := Next_Reg (Ctx.E, "ac");
             begin
-               Res.Kind     := EK_Scalar;
-               Res.Ada_Type := ET;
-               Res.Pir_Type := To_Unbounded_String (PT_Str);
-               Res.Align    := TI.Align;
-               if Is_Float_Type (ET) then
-                  Res.Reg := To_Unbounded_String (Emit_Float_Const_Safe (Ctx, Eval_Float64 (SV), PT_Str, "ac"));
-                  return Res;
-               elsif Is_Fixed_Type (ET) then
-                  declare
-                     Sc : constant Integer_64 := Eval_Fixed_Ticks_Exact (SV, Fixed_Small (ET));
-                  begin
-                     Emit_Inst (Ctx.E, R & " = const." & PT_Str & " " & Img (Long_Long_Integer (Sc)));
-                  end;
+               if Is_Float_Type (ET) or else Is_Fixed_Type (ET) then
+                  return Emit_Static_Scalar_Value (Ctx, SV, ET, ET, "ac");
                else
                   declare
                      V_I : Integer_64;
                      Ovf : Boolean;
-                     Is_U : constant Boolean := Is_Unsigned_Scalar (ET, PT_Str);
-                     MinB : constant Integer_64 := (if Is_U then 0 else Integer_64 (Min_Signed_For_Pir (PT_Str)));
-                     MaxB : constant Integer_64 :=
-                       (if Is_U and then PT_Str = "i8" then 255
-                        elsif Is_U and then PT_Str = "i16" then 65535
-                        elsif Is_U and then PT_Str = "i32" then 4294967295
-                        elsif PT_Str = "i8" then 127 elsif PT_Str = "i16" then 32767
-                        elsif PT_Str = "i32" then 2147483647 else Integer_64'Last);
                   begin
                      Eval_Int64_Checked (SV, V_I, Ovf);
-                     if Ovf or else V_I < MinB or else V_I > MaxB then
-                        if Ctx.Enable_Checks then
-                           declare
-                              Bd : constant String := Next_Reg (Ctx.E, "aov");
-                           begin
-                              Emit_Inst (Ctx.E, Bd & " = const.i8 1");
-                              Emit_Check_Fail_If (Ctx, Bd);
-                           end;
-                        end if;
-                        Emit_Inst (Ctx.E, R & " = const." & PT_Str & " 0");
-                     else
-                        Emit_Inst (Ctx.E, R & " = const." & PT_Str & " " & Format_Int_Imm_For_Pir (V_I, PT_Str));
-                     end if;
+                     Res.Kind     := EK_Scalar;
+                     Res.Ada_Type := ET;
+                     Res.Pir_Type := To_Unbounded_String (PT_Str);
+                     Res.Align    := TI.Align;
+                     Res.Reg      := To_Unbounded_String (Emit_Checked_Int_Attr_Const (V_I, Ovf, "ac"));
                   end;
+                  return Res;
                end if;
-               Res.Reg := To_Unbounded_String (R);
-               return Res;
             end;
          end if;
 
@@ -251,10 +247,9 @@ package body Cg_Expr.Attr is
                         if St then
                            declare
                               Val : constant Integer_64 := (if AName = "FIRST" then Lo else Hi);
-                              R   : constant String := Next_Reg (Ctx.E, "tb");
                            begin
-                              Emit_Inst (Ctx.E, R & " = const." & PT_Str & " " & Img (Long_Long_Integer (Val)));
-                              Res.Kind := EK_Scalar; Res.Reg := To_Unbounded_String (R);
+                              Res.Kind := EK_Scalar;
+                              Res.Reg  := To_Unbounded_String (Emit_Checked_Int_Attr_Const (Val, False, "tb"));
                               Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
                               return Res;
                            end;
@@ -265,17 +260,16 @@ package body Cg_Expr.Attr is
                               Rng : constant TREE := D (SM_RANGE, RTS);
                            begin
                               declare
-                                 SR : Saved_Range_Info;
+                                 SR_PT, L0, H0 : Unbounded_String;
                               begin
-                                 if Try_Lookup_Saved_Range (Ctx, RTS, SR) then
+                                 if Try_Load_Saved_Range (Ctx, RTS, SR_PT, L0, H0) then
                                     declare
-                                       SlotP : constant String := (if AName = "FIRST" then To_String (SR.Lo_Ptr) else To_String (SR.Hi_Ptr));
-                                       RV0   : constant String := Load_Saved_Slot (Ctx, SlotP, To_String (SR.Pir_Type), SR.Align, SR.Is_Global);
+                                       RV0 : constant String := (if AName = "FIRST" then To_String (L0) else To_String (H0));
                                     begin
                                        Res.Kind := EK_Scalar;
                                        Res.Reg  := To_Unbounded_String
-                                         (Emit_Scalar_Coerce (Ctx, RV0, To_String (SR.Pir_Type), PT_Str,
-                                            Is_Unsigned => Is_Unsigned_Scalar (TS, To_String (SR.Pir_Type))));
+                                         (Emit_Scalar_Coerce (Ctx, RV0, To_String (SR_PT), PT_Str,
+                                            Is_Unsigned => Is_Unsigned_Scalar (TS, To_String (SR_PT))));
                                        Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
                                        return Res;
                                     end;
@@ -329,15 +323,14 @@ package body Cg_Expr.Attr is
                         begin
                            -- P3-2.11: load saved dynamic real subtype bounds without re-evaluating side effects!
                            declare
-                              SR : Saved_Range_Info;
+                              SR_PT, L0, H0 : Unbounded_String;
                            begin
-                              if Try_Lookup_Saved_Range (Ctx, RTS, SR) then
+                              if Try_Load_Saved_Range (Ctx, RTS, SR_PT, L0, H0) then
                                  declare
-                                    Ptr_S : constant String := To_String (if AName = "FIRST" then SR.Lo_Ptr else SR.Hi_Ptr);
-                                    SV_R  : constant String := Load_Saved_Slot (Ctx, Ptr_S, To_String (SR.Pir_Type), SR.Align, SR.Is_Global);
+                                    SV_R : constant String := (if AName = "FIRST" then To_String (L0) else To_String (H0));
                                  begin
                                     Res.Kind := EK_Scalar;
-                                    Res.Reg  := To_Unbounded_String (Emit_Scalar_Coerce (Ctx, SV_R, To_String (SR.Pir_Type), PT_Str));
+                                    Res.Reg  := To_Unbounded_String (Emit_Scalar_Coerce (Ctx, SV_R, To_String (SR_PT), PT_Str));
                                     Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
                                     return Res;
                                  end;
@@ -352,7 +345,7 @@ package body Cg_Expr.Attr is
                                        B64 : constant String := Emit_Fixed_Bound_I64 (E_B, Subst_Base_Type (Ctx, RTS));
                                     begin
                                        Res.Kind := EK_Scalar;
-                                       Res.Reg  := To_Unbounded_String (Emit_Int_Convert (Ctx, B64, "i64", PT_Str));
+                                       Res.Reg  := To_Unbounded_String (Emit_Checked_I64_Attr_Narrow (B64));
                                        Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
                                        return Res;
                                     end;
@@ -375,10 +368,37 @@ package body Cg_Expr.Attr is
                                  end if;
                               end;
                            end if;
-                           Emit_Inst (Ctx.E, R & " = const." & PT_Str & (if PT_Str = "f32" or else PT_Str = "f64" then " 0.0" else " 0"));
-                           Res.Kind := EK_Scalar; Res.Reg := To_Unbounded_String (R);
-                           Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
-                           return Res;
+                           -- Void SM_RANGE (e.g. Float'Base'First / Fix'Base'Last): emit base machine bounds
+                           declare
+                              RBT  : constant TREE := Subst_Base_Type (Ctx, RTS);
+                              Is32 : constant Boolean := Scalar_Bits (RBT) <= 32;
+                           begin
+                              Res.Kind := EK_Scalar;
+                              Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
+                              if Is_Float_Type (RTS) and then (PT_Str = "f32" or else PT_Str = "f64") then
+                                 declare
+                                    Lim : constant IEEE_Float_64 :=
+                                      (if Is32 then 3.4028234663852886E+38 else 1.7976931348623157E+308);
+                                    FV  : constant IEEE_Float_64 := (if AName = "FIRST" then -Lim else Lim);
+                                 begin
+                                    Res.Reg := To_Unbounded_String (Emit_Float_Const_Safe (Ctx, FV, PT_Str, "rfb"));
+                                    return Res;
+                                 end;
+                              elsif Is_Fixed_Type (RTS) then
+                                 declare
+                                    Val : constant Integer_64 :=
+                                      (if AName = "FIRST"
+                                       then (if Is32 then -2147483648 else Integer_64'First)
+                                       else (if Is32 then 2147483647 else Integer_64'Last));
+                                 begin
+                                    Res.Reg := To_Unbounded_String (Emit_Checked_Int_Attr_Const (Val, False, "rfb"));
+                                    return Res;
+                                 end;
+                              end if;
+                              Emit_Inst (Ctx.E, R & " = const." & PT_Str & (if PT_Str = "f32" or else PT_Str = "f64" then " 0.0" else " 0"));
+                              Res.Reg := To_Unbounded_String (R);
+                              return Res;
+                           end;
                         end;
                      elsif Is_Constrained_Array (TS) then
                         declare
@@ -390,15 +410,6 @@ package body Cg_Expr.Attr is
                                  HiV  : constant Integer_64 := ATI.Dims (Dim).Last;
                                  Val  : Integer_64 := 0;
                                  Ovf  : Boolean := False;
-                                 Is_U : constant Boolean := Is_Unsigned_Scalar (ET, PT_Str);
-                                 MinB : constant Integer_64 := (if Is_U then 0 else Integer_64 (Min_Signed_For_Pir (PT_Str)));
-                                 MaxB : constant Integer_64 :=
-                                   (if Is_U and then PT_Str = "i8" then 255
-                                    elsif Is_U and then PT_Str = "i16" then 65535
-                                    elsif Is_U and then PT_Str = "i32" then 4294967295
-                                    elsif PT_Str = "i8" then 127 elsif PT_Str = "i16" then 32767
-                                    elsif PT_Str = "i32" then 2147483647 else Integer_64'Last);
-                                 R    : constant String := Next_Reg (Ctx.E, "ab");
                               begin
                                  if AName = "FIRST" then
                                     Val := LoV;
@@ -417,20 +428,8 @@ package body Cg_Expr.Attr is
                                  else
                                     Val := 0;
                                  end if;
-                                 if Ovf or else Val < MinB or else Val > MaxB then
-                                    if Ctx.Enable_Checks then
-                                       declare
-                                          Bd : constant String := Next_Reg (Ctx.E, "abov");
-                                       begin
-                                          Emit_Inst (Ctx.E, Bd & " = const.i8 1");
-                                          Emit_Check_Fail_If (Ctx, Bd);
-                                       end;
-                                    end if;
-                                    Emit_Inst (Ctx.E, R & " = const." & PT_Str & " 0");
-                                 else
-                                    Emit_Inst (Ctx.E, R & " = const." & PT_Str & " " & Format_Int_Imm_For_Pir (Val, PT_Str));
-                                 end if;
-                                 Res.Kind := EK_Scalar; Res.Reg := To_Unbounded_String (R);
+                                 Res.Kind := EK_Scalar;
+                                 Res.Reg  := To_Unbounded_String (Emit_Checked_Int_Attr_Const (Val, Ovf, "ab"));
                                  Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
                                  return Res;
                               end;
@@ -449,23 +448,7 @@ package body Cg_Expr.Attr is
                                     declare
                                        L64 : constant String := Emit_Dim_Len_Checked_I64 (Ctx, To_String (F_R), To_String (L_R));
                                     begin
-                                       if Ctx.Enable_Checks and then Int_Bits_Of_Pir (PT_Str) < 64 then
-                                          Emit_Range_Check (Ctx, L64, "i64", ET);
-                                          declare
-                                             Is_U : constant Boolean := Is_Unsigned_Scalar (ET, PT_Str);
-                                             MaxB : constant Long_Long_Integer :=
-                                               (if Is_U and then PT_Str = "i8" then 255
-                                                elsif Is_U and then PT_Str = "i16" then 65535
-                                                elsif Is_U and then PT_Str = "i32" then 4294967295
-                                                elsif PT_Str = "i8" then 127 elsif PT_Str = "i16" then 32767
-                                                else 2147483647);
-                                             Gt : constant String := Next_Reg (Ctx.E, "lgt");
-                                          begin
-                                             Emit_Inst (Ctx.E, Gt & " = cmp_gt_s.i64 " & L64 & ", " & Img (MaxB));
-                                             Emit_Check_Fail_If (Ctx, Gt);
-                                          end;
-                                       end if;
-                                       Res.Reg := To_Unbounded_String (Emit_Int_Convert (Ctx, L64, "i64", PT_Str));
+                                       Res.Reg := To_Unbounded_String (Emit_Checked_I64_Attr_Narrow (L64));
                                     end;
                                  end if;
                                  return Res;
@@ -481,28 +464,7 @@ package body Cg_Expr.Attr is
                   AV : Expr_Val := Emit_LValue (Ctx, Pfx);
                   F_R, L_R : Unbounded_String;
                begin
-                  if Is_Access_Type (AV.Ada_Type) then
-                     declare
-                        Acc_T : constant TREE := Resolve_Type_Spec (AV.Ada_Type);
-                        Des_T : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_DESIG_TYPE, Acc_T)));
-                        Ptr_R : Unbounded_String := AV.Reg;
-                     begin
-                        if AV.Kind = EK_Addr then
-                           declare
-                              LP : constant String := Next_Reg (Ctx.E, "afp");
-                           begin
-                              Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (Ptr_R) & ", align 8");
-                              Ptr_R := To_Unbounded_String (LP);
-                           end;
-                        end if;
-                        Emit_Null_Check (Ctx, To_String (Ptr_R));
-                        if Is_Access_To_Uncon_Array (Acc_T) then
-                           Emit_Unpack_Arr_Desc (Ctx, To_String (Ptr_R), Des_T, AV);
-                        else
-                           AV.Ada_Type := Des_T;
-                        end if;
-                     end;
-                  end if;
+                  Emit_Deref_Access_Val (Ctx, AV, Pfx, Unpack_Uncon_Arr => True);
                   Get_Array_Dim_Bounds (Ctx, AV, Dim, F_R, L_R);
                   Res.Kind     := EK_Scalar;
                   Res.Ada_Type := ET;
@@ -516,23 +478,7 @@ package body Cg_Expr.Attr is
                      declare
                         L64 : constant String := Emit_Dim_Len_Checked_I64 (Ctx, To_String (F_R), To_String (L_R));
                      begin
-                        if Ctx.Enable_Checks and then Int_Bits_Of_Pir (PT_Str) < 64 then
-                           Emit_Range_Check (Ctx, L64, "i64", ET);
-                           declare
-                              Is_U : constant Boolean := Is_Unsigned_Scalar (ET, PT_Str);
-                              MaxB : constant Long_Long_Integer :=
-                                (if Is_U and then PT_Str = "i8" then 255
-                                 elsif Is_U and then PT_Str = "i16" then 65535
-                                 elsif Is_U and then PT_Str = "i32" then 4294967295
-                                 elsif PT_Str = "i8" then 127 elsif PT_Str = "i16" then 32767
-                                 else 2147483647);
-                              Gt : constant String := Next_Reg (Ctx.E, "lgt");
-                           begin
-                              Emit_Inst (Ctx.E, Gt & " = cmp_gt_s.i64 " & L64 & ", " & Img (MaxB));
-                              Emit_Check_Fail_If (Ctx, Gt);
-                           end;
-                        end if;
-                        Res.Reg := To_Unbounded_String (Emit_Int_Convert (Ctx, L64, "i64", PT_Str));
+                        Res.Reg := To_Unbounded_String (Emit_Checked_I64_Attr_Narrow (L64));
                      end;
                   end if;
                   return Res;
@@ -647,9 +593,62 @@ package body Cg_Expr.Attr is
                         Lo, Hi, BLo, BHi : Integer_64;
                         TS_Sz : constant Natural := Extract_Size_Attr (TS);
                         BT_Sz : constant Natural := Extract_Size_Attr (BT);
+                        Rep_Lo, Rep_Hi : Integer_64;
                      begin
                         Get_Discrete_Bounds (TS, St, Lo, Hi);
                         Get_Discrete_Bounds (BT, BSt, BLo, BHi);
+                        Rep_Lo := Lo;
+                        Rep_Hi := Hi;
+                        -- Honor custom enumeration SM_REP codes when computing minimal bits for enum 'Size
+                        if St and then KIND (TS) = DN_ENUMERATION then
+                           declare
+                              Cur_E : TREE := BT;
+                           begin
+                              for Step in 1 .. 16 loop
+                                 exit when Is_Void_Tree (Cur_E) or else KIND (Cur_E) /= DN_ENUMERATION;
+                                 declare
+                                    LS : constant TREE := D (SM_LITERAL_S, Cur_E);
+                                 begin
+                                    if not Is_Void_Tree (LS) and then not IS_EMPTY (LIST (LS)) then
+                                       declare
+                                          LL  : SEQ_TYPE := LIST (LS);
+                                          Lit : TREE;
+                                          Has_Any_Rep : Boolean := False;
+                                          Min_R : Integer_64 := Integer_64'Last;
+                                          Max_R : Integer_64 := Integer_64'First;
+                                       begin
+                                          while not IS_EMPTY (LL) loop
+                                             POP (LL, Lit);
+                                             declare
+                                                Pos : constant Integer_64 := Integer_64 (DI (SM_POS, Lit));
+                                             begin
+                                                if Pos >= Lo and then Pos <= Hi then
+                                                   declare
+                                                      RV : constant TREE := D (SM_REP, Lit);
+                                                      V  : constant Integer_64 :=
+                                                        (if Has_Static_Val (RV) then Eval_Int64 (RV) else Pos);
+                                                   begin
+                                                      if Has_Static_Val (RV) and then V /= Pos then
+                                                         Has_Any_Rep := True;
+                                                      end if;
+                                                      if V < Min_R then Min_R := V; end if;
+                                                      if V > Max_R then Max_R := V; end if;
+                                                   end;
+                                                end if;
+                                             end;
+                                          end loop;
+                                          if Has_Any_Rep and then Min_R <= Max_R then
+                                             Rep_Lo := Min_R;
+                                             Rep_Hi := Max_R;
+                                             exit;
+                                          end if;
+                                       end;
+                                    end if;
+                                 end;
+                                 Cur_E := Resolve_Type_Spec (D (SM_DERIVED, Cur_E));
+                              end loop;
+                           end;
+                        end if;
                         declare
                            First_Named : constant TREE :=
                              (if not Is_Void_Tree (BT) and then not Is_Void_Tree (D (XD_SOURCE_NAME, BT))
@@ -671,21 +670,45 @@ package body Cg_Expr.Attr is
                               end if;
                            end if;
                            if Is_Narrower_Sub and then (TS_Sz = 0 or else TS_Sz = BT_Sz) then
-                              Bits := Min_Discrete_Bits (Lo, Hi);
+                              Bits := Min_Discrete_Bits (Rep_Lo, Rep_Hi);
                            elsif TS_Sz > 0 then
                               Bits := TS_Sz;
                            elsif BT_Sz > 0 then
                               Bits := BT_Sz;
                            elsif St then
-                              Bits := Min_Discrete_Bits (Lo, Hi);
+                              Bits := Min_Discrete_Bits (Rep_Lo, Rep_Hi);
                            end if;
                         end;
                      end;
                   elsif Explicit_Sz > 0 then
                      Bits := Explicit_Sz;
-                  elsif PTI.Kind = TK_Unconstrained_Array
-                    or else (PTI.Kind = TK_Constrained_Array and then PTI.Is_Dynamic)
-                  then
+                  elsif PTI.Kind = TK_Constrained_Array and then PTI.Is_Dynamic then
+                     -- Dynamic constrained array subtype T'Size: compute runtime length * elem_size * 8!
+                     declare
+                        ETI    : constant Type_Info := Get_Type_Info (Ctx, PTI.Elem_Type);
+                        ESz    : constant Natural := Elem_Storage_Size (ETI);
+                        ND     : constant Natural := Natural'Max (1, Natural'Min (PTI.NDims, Max_Array_Dims));
+                        Fs, Ls : Str_Array_4;
+                        Tot64, Byt64 : Unbounded_String;
+                        Bits64 : constant String := Next_Reg (Ctx.E, "tszb");
+                        OvfB   : constant String := Next_Reg (Ctx.E, "tszo");
+                     begin
+                        for D_I in 1 .. ND loop
+                           Emit_Index_Bounds (Ctx, PTI.Dims (D_I).Idx_Type, Fs (D_I), Ls (D_I));
+                        end loop;
+                        Emit_Array_Byte_Size_I64 (Ctx, Fs, Ls, ND, ESz, Tot64, Byt64);
+                        if Ctx.Enable_Checks then
+                           Emit_Inst (Ctx.E, Bits64 & ", " & OvfB & " = mul_ovf_s.i64 " & To_String (Byt64) & ", 8");
+                           Emit_Check_Fail_If (Ctx, OvfB);
+                        else
+                           Emit_Inst (Ctx.E, Bits64 & " = mul.i64 " & To_String (Byt64) & ", 8");
+                        end if;
+                        Res.Kind := EK_Scalar;
+                        Res.Reg  := To_Unbounded_String (Emit_Checked_I64_Attr_Narrow (Bits64));
+                        Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
+                        return Res;
+                     end;
+                  elsif PTI.Kind = TK_Unconstrained_Array then
                      Bits := 16_777_216;
                   end if;
                else
@@ -705,7 +728,6 @@ package body Cg_Expr.Attr is
                         Tot64, Byt64 : Unbounded_String;
                         Bits64 : constant String := Next_Reg (Ctx.E, "dszb");
                         OvfB   : constant String := Next_Reg (Ctx.E, "dszo");
-                        Conv_R : Unbounded_String;
                      begin
                         for D_I in 1 .. ND loop
                            Get_Array_Dim_Bounds (Ctx, AV, D_I, Fs (D_I), Ls (D_I));
@@ -714,27 +736,11 @@ package body Cg_Expr.Attr is
                         if Ctx.Enable_Checks then
                            Emit_Inst (Ctx.E, Bits64 & ", " & OvfB & " = mul_ovf_s.i64 " & To_String (Byt64) & ", 8");
                            Emit_Check_Fail_If (Ctx, OvfB);
-                           if Int_Bits_Of_Pir (PT_Str) < 64 then
-                              Emit_Range_Check (Ctx, Bits64, "i64", ET);
-                              declare
-                                 Is_U : constant Boolean := Is_Unsigned_Scalar (ET, PT_Str);
-                                 MaxB : constant Long_Long_Integer :=
-                                   (if Is_U and then PT_Str = "i8" then 255
-                                    elsif Is_U and then PT_Str = "i16" then 65535
-                                    elsif Is_U and then PT_Str = "i32" then 4294967295
-                                    elsif PT_Str = "i8" then 127 elsif PT_Str = "i16" then 32767
-                                    else 2147483647);
-                                 Gt : constant String := Next_Reg (Ctx.E, "sgt");
-                              begin
-                                 Emit_Inst (Ctx.E, Gt & " = cmp_gt_s.i64 " & Bits64 & ", " & Img (MaxB));
-                                 Emit_Check_Fail_If (Ctx, Gt);
-                              end;
-                           end if;
                         else
                            Emit_Inst (Ctx.E, Bits64 & " = mul.i64 " & To_String (Byt64) & ", 8");
                         end if;
-                        Conv_R := To_Unbounded_String (Emit_Int_Convert (Ctx, Bits64, "i64", PT_Str));
-                        Res.Kind := EK_Scalar; Res.Reg := Conv_R;
+                        Res.Kind := EK_Scalar;
+                        Res.Reg  := To_Unbounded_String (Emit_Checked_I64_Attr_Narrow (Bits64));
                         Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
                         return Res;
                      end;
@@ -750,18 +756,19 @@ package body Cg_Expr.Attr is
                   begin
                      if not Is_Void_Tree (Def_S) and then KIND (Def_S) in DN_COMPONENT_ID | DN_DISCRIMINANT_ID then
                         declare
-                           PR_T : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_EXP_TYPE, D (AS_NAME, Pfx))));
+                           PR_T : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, D (AS_NAME, Pfx)));
                            Rec_T : constant TREE :=
-                             (if Is_Access_Type (PR_T) then Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_DESIG_TYPE, PR_T))) else PR_T);
+                             (if Is_Access_Type (PR_T) then Subst_Resolve_Type (Ctx, D (SM_DESIG_TYPE, PR_T)) else PR_T);
                            Dummy_RT : constant Type_Info := Get_Type_Info (Ctx, Rec_T);
                            pragma Unreferenced (Dummy_RT);
+                           FK : constant Unsigned_32 := Lookup_Record_Field_Key (Ctx, Rec_T, Def_S);
                         begin
                            -- P3-6.5: Honor explicit component clause bit width even for wide components (>= natural size)
-                           if Ctx.Fields.Contains (Tree_Key (Def_S))
-                             and then Ctx.Fields.Element (Tree_Key (Def_S)).Has_Explicit_Offset
-                             and then Ctx.Fields.Element (Tree_Key (Def_S)).Bit_Size > 0
+                           if Ctx.Fields.Contains (FK)
+                             and then Ctx.Fields.Element (FK).Has_Explicit_Offset
+                             and then Ctx.Fields.Element (FK).Bit_Size > 0
                            then
-                              Bits := Ctx.Fields.Element (Tree_Key (Def_S)).Bit_Size;
+                              Bits := Ctx.Fields.Element (FK).Bit_Size;
                            end if;
                         end;
                      end if;
@@ -770,8 +777,8 @@ package body Cg_Expr.Attr is
                end if;
                end;
                if Bits = 0 then Bits := 8; end if;
-               Emit_Inst (Ctx.E, R & " = const." & PT_Str & " " & Img (Bits));
-               Res.Kind := EK_Scalar; Res.Reg := To_Unbounded_String (R);
+               Res.Kind := EK_Scalar;
+               Res.Reg  := To_Unbounded_String (Emit_Checked_Int_Attr_Const (Integer_64 (Bits), False, "sz"));
                Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
                return Res;
             end;
@@ -781,69 +788,19 @@ package body Cg_Expr.Attr is
                PDef : TREE := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (Pfx)));
             begin
                -- P3-3.16: Unwrap renamed/derived subprogram chains before taking Subprogram'Address!
-               for UStep in 1 .. 16 loop
-                  exit when Is_Void_Tree (PDef) or else KIND (PDef) not in CLASS_SUBPROG_NAME;
-                  declare
-                     UD : TREE := D (SM_UNIT_DESC, PDef);
-                  begin
-                     if Is_Void_Tree (UD) and then Ctx.Subp_Renames.Contains (Tree_Key (PDef)) then
-                        UD := Ctx.Subp_Renames.Element (Tree_Key (PDef));
-                     end if;
-                     exit when Is_Void_Tree (UD);
-                     if KIND (UD) = DN_DERIVED_SUBPROG then
-                        PDef := Canonical_Def (Subst_Tree (Ctx, D (SM_DERIVABLE, UD)));
-                     elsif KIND (UD) = DN_RENAMES_UNIT then
-                        declare
-                           RN : constant TREE := D (AS_NAME, UD);
-                        begin
-                           exit when Is_Void_Tree (RN) or else KIND (RN) = DN_ATTRIBUTE;
-                           PDef := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (RN)));
-                        end;
-                     else
-                        exit;
-                     end if;
-                  end;
-               end loop;
+               declare
+                  Dummy_Attr : TREE := CONST_VOID;
+               begin
+                  Unwrap_Subp_Def (Ctx, PDef, Dummy_Attr);
+                  pragma Unreferenced (Dummy_Attr);
+               end;
                if not Is_Void_Tree (PDef) and then KIND (PDef) in CLASS_SUBPROG_NAME then
                   -- LRM 13.7.2: Subprogram'Address
                   declare
-                     Key : constant Unsigned_32 := Tree_Key (PDef);
-                     SI  : Subp_Info;
-                     FA  : constant String := Next_Reg (Ctx.E, "fa");
-                     R   : constant String := Next_Reg (Ctx.E, "ad");
+                     SI : constant Subp_Info := Resolve_Or_Register_Subp (Ctx, PDef);
+                     FA : constant String := Next_Reg (Ctx.E, "fa");
+                     R  : constant String := Next_Reg (Ctx.E, "ad");
                   begin
-                     if Ctx.Subps.Contains (Key) then
-                        SI := Ctx.Subps.Element (Key);
-                        if not Is_Void_Tree (D (SM_INTERFACE, PDef)) then
-                           Ensure_Extern_Subp (Ctx, PDef, SI);
-                        end if;
-                     else
-                        declare
-                           Spec : constant TREE := D (SM_SPEC, PDef);
-                        begin
-                           SI.Spec_Node      := Spec;
-                           SI.Pir_Name       := To_Unbounded_String (Mangle_Subp_Name (Ctx, PDef, Spec, Is_Subunit => Ctx.In_Subunit));
-                           SI.Is_Function    := KIND (Spec) = DN_FUNCTION_SPEC;
-                           SI.Is_External    := True;
-                           SI.Is_C_Interface := Is_C_Interfaced (PDef);
-                           if SI.Is_Function then
-                              declare
-                                 RDef : constant TREE := Get_Name_Defn (D (AS_NAME, Spec));
-                              begin
-                                 SI.Ret_Type := (if not Is_Void_Tree (RDef) then Subst_Tree (Ctx, D (SM_TYPE_SPEC, RDef)) else CONST_VOID);
-                              end;
-                              declare
-                                 RTI : constant Type_Info := Get_Type_Info (Ctx, SI.Ret_Type);
-                              begin
-                                 SI.Ret_Composite := RTI.Kind /= TK_Scalar;
-                                 SI.Ret_Uncon_Arr := RTI.Kind = TK_Unconstrained_Array
-                                   or else (RTI.Kind = TK_Constrained_Array and then RTI.Is_Dynamic);
-                              end;
-                           end if;
-                           Ctx.Subps.Insert (Key, SI);
-                           Ensure_Extern_Subp (Ctx, PDef, SI);
-                        end;
-                     end if;
                      Emit_Inst (Ctx.E, FA & " = addr " & To_String (SI.Pir_Name));
                      Emit_Inst (Ctx.E, R & " = ptrtoint.i64 " & FA);
                      Res.Kind := EK_Scalar; Res.Reg := To_Unbounded_String (R);
@@ -997,16 +954,14 @@ package body Cg_Expr.Attr is
                   declare
                      Has_Dyn_W : Boolean := False;
                      Lo64, Hi64 : Unbounded_String;
-                     SR_W : Saved_Range_Info;
+                     SR_PT, LR0, HR0 : Unbounded_String;
                   begin
-                     if Try_Lookup_Saved_Range (Ctx, TS, SR_W) then
+                     if Try_Load_Saved_Range (Ctx, TS, SR_PT, LR0, HR0) then
                         declare
-                           LR0 : constant String := Load_Saved_Slot (Ctx, To_String (SR_W.Lo_Ptr), To_String (SR_W.Pir_Type), SR_W.Align, SR_W.Is_Global);
-                           HR0 : constant String := Load_Saved_Slot (Ctx, To_String (SR_W.Hi_Ptr), To_String (SR_W.Pir_Type), SR_W.Align, SR_W.Is_Global);
-                           SU  : constant Boolean := Is_Unsigned_Scalar (TS, To_String (SR_W.Pir_Type));
+                           SU : constant Boolean := Is_Unsigned_Scalar (TS, To_String (SR_PT));
                         begin
-                           Lo64 := To_Unbounded_String (Emit_Int_Convert (Ctx, LR0, To_String (SR_W.Pir_Type), "i64", Is_Unsigned => SU));
-                           Hi64 := To_Unbounded_String (Emit_Int_Convert (Ctx, HR0, To_String (SR_W.Pir_Type), "i64", Is_Unsigned => SU));
+                           Lo64 := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (LR0), To_String (SR_PT), "i64", Is_Unsigned => SU));
+                           Hi64 := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (HR0), To_String (SR_PT), "i64", Is_Unsigned => SU));
                            Has_Dyn_W := True;
                         end;
                      elsif not Is_Void_Tree (D (SM_RANGE, TS))
@@ -1089,14 +1044,10 @@ package body Cg_Expr.Attr is
                else
                   W := 11;
                end if;
-               declare
-                  R : constant String := Next_Reg (Ctx.E, "wd");
-               begin
-                  Emit_Inst (Ctx.E, R & " = const." & PT_Str & " " & Img (W));
-                  Res.Kind := EK_Scalar; Res.Reg := To_Unbounded_String (R);
-                  Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
-                  return Res;
-               end;
+               Res.Kind := EK_Scalar;
+               Res.Reg  := To_Unbounded_String (Emit_Checked_Int_Attr_Const (Integer_64 (W), False, "wd"));
+               Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
+               return Res;
             end;
 
          elsif AName = "DIGITS" or else AName = "MANTISSA" or else AName = "EMAX"
@@ -1105,40 +1056,28 @@ package body Cg_Expr.Attr is
            or else AName = "MACHINE_EMIN"
          then
             declare
-               TS   : constant TREE := Resolve_Type_Spec (Resolve_Prefix_Type (Pfx));
-               BT   : constant TREE := Base_Type_Spec (TS);
+               TS   : constant TREE := Subst_Resolve_Type (Ctx, Resolve_Prefix_Type (Pfx));
+               BT   : constant TREE := Subst_Base_Type (Ctx, TS);
             begin
                -- Fixed-point 'MANTISSA (supports static, dynamic, and generic formal fixed types)
                if AName = "MANTISSA" and then Is_Fixed_Type (TS) then
                   declare
-                     Rng  : constant TREE := D (SM_RANGE, TS);
-                     BSm  : constant IEEE_Float_64 := Fixed_Small (BT);
-                     SSm  : constant IEEE_Float_64 := Fixed_Attr_Small (TS);
-                     Lo64 : Unbounded_String;
-                     Hi64 : Unbounded_String;
-                     BSR  : constant String := Next_Reg (Ctx.E, "fbs");
-                     SSR  : constant String := Next_Reg (Ctx.E, "fss");
-                     RV   : Unbounded_String;
-                     SR_M : Saved_Range_Info;
+                     BSm   : constant IEEE_Float_64 := Fixed_Small (BT);
+                     SSm   : constant IEEE_Float_64 := Fixed_Attr_Small (TS);
+                     Lo64  : Unbounded_String;
+                     Hi64  : Unbounded_String;
+                     Has_B : Boolean;
+                     BSR   : constant String := Next_Reg (Ctx.E, "fbs");
+                     SSR   : constant String := Next_Reg (Ctx.E, "fss");
+                     RV    : Unbounded_String;
                   begin
-                     if Try_Lookup_Saved_Range (Ctx, TS, SR_M) then
-                        declare
-                           L0 : constant String := Load_Saved_Slot (Ctx, To_String (SR_M.Lo_Ptr), To_String (SR_M.Pir_Type), SR_M.Align, SR_M.Is_Global);
-                           H0 : constant String := Load_Saved_Slot (Ctx, To_String (SR_M.Hi_Ptr), To_String (SR_M.Pir_Type), SR_M.Align, SR_M.Is_Global);
-                        begin
-                           Lo64 := To_Unbounded_String (Emit_Int_Convert (Ctx, L0, To_String (SR_M.Pir_Type), "i64"));
-                           Hi64 := To_Unbounded_String (Emit_Int_Convert (Ctx, H0, To_String (SR_M.Pir_Type), "i64"));
-                        end;
-                     elsif not Is_Void_Tree (Rng) and then KIND (Rng) = DN_RANGE then
-                        Lo64 := To_Unbounded_String (Emit_Fixed_Bound_I64 (D (AS_EXP1, Rng), BT));
-                        Hi64 := To_Unbounded_String (Emit_Fixed_Bound_I64 (D (AS_EXP2, Rng), BT));
-                     else
+                     Emit_Fixed_Range_Bounds_I64 (TS, BT, Lo64, Hi64, Has_B);
+                     if not Has_B then
                         declare
                            Max_B : constant Integer := (if Scalar_Bits (BT) <= 32 then 31 else 63);
-                           R     : constant String := Next_Reg (Ctx.E, "fm");
                         begin
-                           Emit_Inst (Ctx.E, R & " = const." & PT_Str & " " & Img (Max_B));
-                           Res.Kind := EK_Scalar; Res.Reg := To_Unbounded_String (R);
+                           Res.Kind := EK_Scalar;
+                           Res.Reg  := To_Unbounded_String (Emit_Checked_Int_Attr_Const (Integer_64 (Max_B), False, "fm"));
                            Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
                            return Res;
                         end;
@@ -1147,33 +1086,28 @@ package body Cg_Expr.Attr is
                      Emit_Inst (Ctx.E, SSR & " = const.f64 " & Format_Float64 (SSm));
                      Emit_Call_Or_Invoke (Ctx, "@__ada_fixed_mantissa",
                        To_String (Lo64) & ", " & To_String (Hi64) & ", " & BSR & ", " & SSR, "i32", RV, Nounwind => True);
-                     Res.Kind := EK_Scalar;
-                     Res.Reg  := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (RV), "i32", PT_Str));
-                     Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
-                     return Res;
+                     declare
+                        RV64 : constant String := Emit_Int_Convert (Ctx, To_String (RV), "i32", "i64");
+                     begin
+                        Res.Kind := EK_Scalar;
+                        Res.Reg  := To_Unbounded_String (Emit_Checked_I64_Attr_Narrow (RV64));
+                        Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
+                        return Res;
+                     end;
                   end;
                end if;
-               declare
-                  Is32 : constant Boolean := Scalar_Bits (TS) <= 32;
-                  Digs : Integer := (if Is32 then 6 else 15);
-                  BDig : Integer := (if Is32 then 6 else 15);
-                  Mant : Integer;
-                  BMnt : Integer;
-                  Val  : Integer := 0;
-                  R    : constant String := Next_Reg (Ctx.E, "fa");
-               begin
-                  if not Is_Void_Tree (TS) and then KIND (TS) = DN_FLOAT
-                    and then Has_Static_Val (D (SM_ACCURACY, TS))
-                  then
-                     Digs := Integer (Eval_Int64 (D (SM_ACCURACY, TS)));
-                  end if;
-                  if not Is_Void_Tree (BT) and then KIND (BT) = DN_FLOAT
-                    and then Has_Static_Val (D (SM_ACCURACY, BT))
-                  then
-                     BDig := Integer (Eval_Int64 (D (SM_ACCURACY, BT)));
-                  end if;
-                  Mant := Integer (IEEE_Float_64'Ceiling (IEEE_Float_64 (Digs) * 3.32192809488736234787)) + 1;
-                  BMnt := Integer (IEEE_Float_64'Ceiling (IEEE_Float_64 (BDig) * 3.32192809488736234787)) + 1;
+                declare
+                   Is32 : constant Boolean := Scalar_Bits (BT) <= 32;
+                   Digs : Integer := (if Is32 then 6 else 15);
+                   Mant : Integer;
+                   Val  : Integer := 0;
+                begin
+                   if not Is_Void_Tree (TS) and then KIND (TS) = DN_FLOAT
+                     and then Has_Static_Val (D (SM_ACCURACY, TS))
+                   then
+                      Digs := Integer (Eval_Int64 (D (SM_ACCURACY, TS)));
+                   end if;
+                   Mant := Integer (IEEE_Float_64'Ceiling (IEEE_Float_64 (Digs) * 3.32192809488736234787)) + 1;
                   if AName = "DIGITS" then
                      Val := Digs;
                   elsif AName = "MANTISSA" then
@@ -1191,8 +1125,8 @@ package body Cg_Expr.Attr is
                   elsif AName = "MACHINE_EMIN" then
                      Val := (if Is32 then -125 else -1021);
                   end if;
-                  Emit_Inst (Ctx.E, R & " = const." & PT_Str & " " & Img (Val));
-                  Res.Kind := EK_Scalar; Res.Reg := To_Unbounded_String (R);
+                  Res.Kind := EK_Scalar;
+                  Res.Reg  := To_Unbounded_String (Emit_Checked_Int_Attr_Const (Integer_64 (Val), False, "fa"));
                   Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
                   return Res;
                end;
@@ -1202,36 +1136,25 @@ package body Cg_Expr.Attr is
            or else AName = "SAFE_SMALL" or else AName = "SAFE_LARGE" or else AName = "DELTA"
          then
             declare
-               TS   : constant TREE := Resolve_Type_Spec (Resolve_Prefix_Type (Pfx));
-               BT   : constant TREE := Base_Type_Spec (TS);
+               TS   : constant TREE := Subst_Resolve_Type (Ctx, Resolve_Prefix_Type (Pfx));
+               BT   : constant TREE := Subst_Base_Type (Ctx, TS);
             begin
                -- Fixed-point real attributes: DELTA, SMALL, SAFE_SMALL, LARGE, SAFE_LARGE
                if Is_Fixed_Type (TS) then
                   if AName = "LARGE" or else AName = "SAFE_LARGE" then
                      declare
                         Use_T : constant TREE := (if AName = "SAFE_LARGE" then BT else TS);
-                        Rng   : constant TREE := D (SM_RANGE, Use_T);
                         BSm   : constant IEEE_Float_64 := Fixed_Small (BT);
                         SSm   : constant IEEE_Float_64 := (if AName = "SAFE_LARGE" then BSm else Fixed_Attr_Small (TS));
                         Lo64  : Unbounded_String;
                         Hi64  : Unbounded_String;
+                        Has_B : Boolean;
                         BSR   : constant String := Next_Reg (Ctx.E, "flbs");
                         SSR   : constant String := Next_Reg (Ctx.E, "flss");
                         Ticks : Unbounded_String;
-                        SR_L  : Saved_Range_Info;
                      begin
-                        if Try_Lookup_Saved_Range (Ctx, Use_T, SR_L) then
-                           declare
-                              L0 : constant String := Load_Saved_Slot (Ctx, To_String (SR_L.Lo_Ptr), To_String (SR_L.Pir_Type), SR_L.Align, SR_L.Is_Global);
-                              H0 : constant String := Load_Saved_Slot (Ctx, To_String (SR_L.Hi_Ptr), To_String (SR_L.Pir_Type), SR_L.Align, SR_L.Is_Global);
-                           begin
-                              Lo64 := To_Unbounded_String (Emit_Int_Convert (Ctx, L0, To_String (SR_L.Pir_Type), "i64"));
-                              Hi64 := To_Unbounded_String (Emit_Int_Convert (Ctx, H0, To_String (SR_L.Pir_Type), "i64"));
-                           end;
-                        elsif not Is_Void_Tree (Rng) and then KIND (Rng) = DN_RANGE then
-                           Lo64 := To_Unbounded_String (Emit_Fixed_Bound_I64 (D (AS_EXP1, Rng), BT));
-                           Hi64 := To_Unbounded_String (Emit_Fixed_Bound_I64 (D (AS_EXP2, Rng), BT));
-                        else
+                        Emit_Fixed_Range_Bounds_I64 (Use_T, BT, Lo64, Hi64, Has_B);
+                        if not Has_B then
                            declare
                               Max_T : constant Integer_64 := (if Scalar_Bits (BT) <= 32 then 2147483647 else Integer_64'Last);
                               LR    : constant String := Next_Reg (Ctx.E, "fll");
@@ -1251,7 +1174,7 @@ package body Cg_Expr.Attr is
                            begin
                               if ET_Sm = BSm then
                                  Res.Kind := EK_Scalar;
-                                 Res.Reg  := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (Ticks), "i64", PT_Str));
+                                 Res.Reg  := To_Unbounded_String (Emit_Checked_I64_Attr_Narrow (To_String (Ticks)));
                               else
                                  declare
                                     Fl : constant String := Next_Reg (Ctx.E, "flf");
@@ -1276,7 +1199,7 @@ package body Cg_Expr.Attr is
                            end;
                         else
                            Res.Kind := EK_Scalar;
-                           Res.Reg  := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (Ticks), "i64", PT_Str));
+                           Res.Reg  := To_Unbounded_String (Emit_Checked_I64_Attr_Narrow (To_String (Ticks)));
                         end if;
                         Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
                         return Res;
@@ -1300,14 +1223,47 @@ package body Cg_Expr.Attr is
                            return Res;
                         elsif Is_Fixed_Type (ET) then
                            declare
-                              FVal : constant IEEE_Float_64 := FV / Fixed_Small (ET);
-                              Sc   : Integer_64;
+                              ET_Sm : constant IEEE_Float_64 := Fixed_Small (ET);
+                              ET_B  : constant Natural := Int_Bits_Of_Pir (PT_Str);
+                              Min_I : constant Integer_64 :=
+                                (if ET_B >= 64 then Integer_64'First
+                                 else -(Integer_64 (Shift_Left (Unsigned_64 (1), ET_B - 1))));
+                              Max_I : constant Integer_64 :=
+                                (if ET_B >= 64 then Integer_64'Last
+                                 else Integer_64 (Shift_Left (Unsigned_64 (1), ET_B - 1) - 1));
+                              FVal  : constant IEEE_Float_64 := (if ET_Sm > 0.0 then FV / ET_Sm else 0.0);
+                              Sc    : Integer_64 := 0;
+                              Ovf   : Boolean := False;
                            begin
-                              if FVal >= IEEE_Float_64 (Integer_64'Last) then Sc := Integer_64'Last;
-                              elsif FVal <= IEEE_Float_64 (Integer_64'First) then Sc := Integer_64'First;
-                              else Sc := Integer_64 (IEEE_Float_64'Rounding (FVal));
+                              if FV = ET_Sm then
+                                 Sc := 1;
+                              elsif not FVal'Valid then
+                                 Ovf := True;
+                              else
+                                 declare
+                                    Rnd : constant IEEE_Float_64 := IEEE_Float_64'Rounding (FVal);
+                                 begin
+                                    if Rnd < IEEE_Float_64 (Min_I)
+                                      or else (ET_B >= 64 and then Rnd >= 9223372036854775808.0)
+                                      or else (ET_B < 64 and then Rnd > IEEE_Float_64 (Max_I))
+                                    then
+                                       Ovf := True;
+                                    else
+                                       Sc := Integer_64 (Rnd);
+                                       if Sc < Min_I or else Sc > Max_I then
+                                          Ovf := True;
+                                       end if;
+                                    end if;
+                                 end;
                               end if;
-                              Emit_Inst (Ctx.E, R & " = const." & PT_Str & " " & Img (Long_Long_Integer (Sc)));
+                              if Ovf then
+                                 if Ctx.Enable_Checks then
+                                    Emit_Raise_Tag (Ctx, Constraint_Error_Tag (Ctx));
+                                    Emit_Label (Ctx.E, Next_Label (Ctx.E, "fxao_u"));
+                                 end if;
+                                 Sc := 0;
+                              end if;
+                              Emit_Inst (Ctx.E, R & " = const." & PT_Str & " " & Format_Int_Imm_For_Pir (Sc, PT_Str));
                            end;
                         else
                            Emit_Inst (Ctx.E, R & " = const." & PT_Str & (if PT_Str = "f32" or else PT_Str = "f64" then " 0.0" else " 0"));
@@ -1320,7 +1276,7 @@ package body Cg_Expr.Attr is
                end if;
 
                declare
-                  Is32 : constant Boolean := Scalar_Bits (TS) <= 32;
+                  Is32 : constant Boolean := Scalar_Bits (BT) <= 32;
                   Digs : Integer := (if Is32 then 6 else 15);
                   BDig : Integer := (if Is32 then 6 else 15);
                   Mant : Integer;
@@ -1476,18 +1432,19 @@ package body Cg_Expr.Attr is
             declare
                Dummy_Pfx : constant Expr_Val := Emit_LValue (Ctx, Pfx);
                pragma Unreferenced (Dummy_Pfx);
-               Des  : TREE := Pfx;
+               Des  : constant TREE := Pfx;
                Def  : TREE := CONST_VOID;
                Val  : Integer_64 := 0;
-               R    : constant String := Next_Reg (Ctx.E, "rcp");
             begin
                if KIND (Des) = DN_SELECTED then
                   declare
                      P_Node : constant TREE := D (AS_NAME, Des);
                      D_Node : constant TREE := D (AS_DESIGNATOR, Des);
-                     PT     : constant TREE := Resolve_Type_Spec (Resolve_Prefix_Type (P_Node));
-                     P_Rec  : constant TREE := Resolve_Type_Spec (Base_Type_Spec (if Is_Access_Type (PT) then D (SM_DESIG_TYPE, PT) else PT));
+                     PT     : constant TREE := Subst_Resolve_Type (Ctx, Resolve_Prefix_Type (P_Node));
+                     P_Rec  : constant TREE :=
+                       Subst_Base_Type (Ctx, (if Is_Access_Type (PT) then Subst_Tree (Ctx, D (SM_DESIG_TYPE, PT)) else PT));
                      Dummy  : Type_Info;
+                     pragma Unreferenced (Dummy);
                   begin
                      if not Is_Void_Tree (P_Rec) then
                         Dummy := Get_Type_Info (Ctx, P_Rec);
@@ -1496,7 +1453,7 @@ package body Cg_Expr.Attr is
                      -- Check for explicit record representation clause (SM_COMP_REP_S / CD_COMP_UNIT_OFFSET)
                      if not Is_Void_Tree (Def) and then KIND (Def) in DN_COMPONENT_ID | DN_DISCRIMINANT_ID then
                         declare
-                           CK : constant Unsigned_32 := Tree_Key (Def);
+                           CK      : constant Unsigned_32 := Lookup_Record_Field_Key (Ctx, P_Rec, Def);
                            Got_Rep : Boolean := False;
                         begin
                            if not Is_Void_Tree (P_Rec) and then KIND (P_Rec) = DN_RECORD then
@@ -1515,7 +1472,7 @@ package body Cg_Expr.Attr is
                                              declare
                                                 CN : constant TREE := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (D (AS_NAME, CR))));
                                              begin
-                                                if CN = Def then
+                                                if CN = Def or else Sym_Name (CN) = Sym_Name (Def) then
                                                    declare
                                                       Pos_E : constant TREE := D (AS_EXP, CR);
                                                       Rng   : constant TREE := D (AS_RANGE, CR);
@@ -1557,8 +1514,8 @@ package body Cg_Expr.Attr is
                      end if;
                   end;
                end if;
-               Emit_Inst (Ctx.E, R & " = const." & PT_Str & " " & Img (Long_Long_Integer (Val)));
-               Res.Kind := EK_Scalar; Res.Reg := To_Unbounded_String (R);
+               Res.Kind := EK_Scalar;
+               Res.Reg  := To_Unbounded_String (Emit_Checked_Int_Attr_Const (Val, False, "rcp"));
                Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
                return Res;
             end;
@@ -1630,10 +1587,14 @@ package body Cg_Expr.Attr is
                   Self_R := To_Unbounded_String (Emit_Enclosing_Task_Self_By_Key (Ctx, Target_TK));
                   Emit_Call_Or_Invoke (Ctx, "@__ada_entry_count", To_String (Self_R) & ", " & To_String (E_Idx), "i32", RV, Nounwind => True);
                end;
-               Res.Kind := EK_Scalar;
-               Res.Reg := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (RV), "i32", PT_Str));
-               Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
-               return Res;
+               declare
+                  RV64 : constant String := Emit_Int_Convert (Ctx, To_String (RV), "i32", "i64");
+               begin
+                  Res.Kind := EK_Scalar;
+                  Res.Reg  := To_Unbounded_String (Emit_Checked_I64_Attr_Narrow (RV64));
+                  Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
+                  return Res;
+               end;
             end;
 
          elsif AName = "FORE" or else AName = "AFT" then
@@ -1646,7 +1607,6 @@ package body Cg_Expr.Attr is
                      Del_T : constant TREE := (if not Is_Void_Tree (TS) and then KIND (TS) = DN_FIXED then D (SM_ACCURACY, TS) else CONST_VOID);
                      Del   : constant IEEE_Float_64 := Fixed_Delta (TS);
                      N     : Integer := 1;
-                     R     : constant String := Next_Reg (Ctx.E, "fa");
                      Exact : Boolean := False;
                   begin
                      if not Is_Void_Tree (Del_T) and then KIND (Del_T) = DN_REAL_VAL then
@@ -1686,41 +1646,34 @@ package body Cg_Expr.Attr is
                            end loop;
                         end;
                      end if;
-                     Emit_Inst (Ctx.E, R & " = const." & PT_Str & " " & Img (N));
-                     Res.Kind := EK_Scalar; Res.Reg := To_Unbounded_String (R);
+                     Res.Kind := EK_Scalar;
+                     Res.Reg  := To_Unbounded_String (Emit_Checked_Int_Attr_Const (Integer_64 (N), False, "fa"));
                      Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
                      return Res;
                   end;
                else
                   declare
-                     Rng   : constant TREE := (if not Is_Void_Tree (TS) then D (SM_RANGE, TS) else CONST_VOID);
                      BSm   : constant IEEE_Float_64 := Fixed_Small (BT);
                      Sm_Ok : Boolean;
                      Sm_N, Sm_D : Integer_64;
                      Lo64, Hi64 : Unbounded_String;
+                     Has_B : Boolean;
                      RV    : Unbounded_String;
-                     SR_F  : Saved_Range_Info;
                   begin
                      Fixed_Small_Rational (BT, Sm_Ok, Sm_N, Sm_D);
-                     if Try_Lookup_Saved_Range (Ctx, TS, SR_F) then
+                     Emit_Fixed_Range_Bounds_I64 (TS, BT, Lo64, Hi64, Has_B);
+                     if not Has_B then
                         declare
-                           L0 : constant String := Load_Saved_Slot (Ctx, To_String (SR_F.Lo_Ptr), To_String (SR_F.Pir_Type), SR_F.Align, SR_F.Is_Global);
-                           H0 : constant String := Load_Saved_Slot (Ctx, To_String (SR_F.Hi_Ptr), To_String (SR_F.Pir_Type), SR_F.Align, SR_F.Is_Global);
+                           Is32  : constant Boolean := Scalar_Bits (BT) <= 32;
+                           Min_T : constant Integer_64 := (if Is32 then -2147483648 else Integer_64'First);
+                           Max_T : constant Integer_64 := (if Is32 then 2147483647 else Integer_64'Last);
+                           LR    : constant String := Next_Reg (Ctx.E, "ffl");
+                           HR    : constant String := Next_Reg (Ctx.E, "ffh");
                         begin
-                           Lo64 := To_Unbounded_String (Emit_Int_Convert (Ctx, L0, To_String (SR_F.Pir_Type), "i64"));
-                           Hi64 := To_Unbounded_String (Emit_Int_Convert (Ctx, H0, To_String (SR_F.Pir_Type), "i64"));
-                        end;
-                     elsif not Is_Void_Tree (Rng) and then KIND (Rng) = DN_RANGE then
-                        Lo64 := To_Unbounded_String (Emit_Fixed_Bound_I64 (D (AS_EXP1, Rng), BT));
-                        Hi64 := To_Unbounded_String (Emit_Fixed_Bound_I64 (D (AS_EXP2, Rng), BT));
-                     else
-                        declare
-                           R : constant String := Next_Reg (Ctx.E, "ff");
-                        begin
-                           Emit_Inst (Ctx.E, R & " = const." & PT_Str & " 2");
-                           Res.Kind := EK_Scalar; Res.Reg := To_Unbounded_String (R);
-                           Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
-                           return Res;
+                           Emit_Inst (Ctx.E, LR & " = const.i64 " & Img (Long_Long_Integer (Min_T)));
+                           Emit_Inst (Ctx.E, HR & " = const.i64 " & Img (Long_Long_Integer (Max_T)));
+                           Lo64 := To_Unbounded_String (LR);
+                           Hi64 := To_Unbounded_String (HR);
                         end;
                      end if;
                      if Sm_Ok then
@@ -1736,10 +1689,14 @@ package body Cg_Expr.Attr is
                              To_String (Lo64) & ", " & To_String (Hi64) & ", " & BSR, "i32", RV, Nounwind => True);
                         end;
                      end if;
-                     Res.Kind := EK_Scalar;
-                     Res.Reg  := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (RV), "i32", PT_Str));
-                     Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
-                     return Res;
+                     declare
+                        RV64 : constant String := Emit_Int_Convert (Ctx, To_String (RV), "i32", "i64");
+                     begin
+                        Res.Kind := EK_Scalar;
+                        Res.Reg  := To_Unbounded_String (Emit_Checked_I64_Attr_Narrow (RV64));
+                        Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
+                        return Res;
+                     end;
                   end;
                end if;
             end;
@@ -1760,76 +1717,21 @@ package body Cg_Expr.Attr is
                end if;
             end;
             declare
-               TS   : constant TREE := Resolve_Type_Spec (Resolve_Prefix_Type (Pfx));
-               BT   : constant TREE := Base_Type_Spec (TS);
-               SS_E : TREE := CONST_VOID;
-               R    : constant String := Next_Reg (Ctx.E, "ssz");
+               PI : constant Storage_Pool_Info :=
+                 Resolve_Storage_Pool_Info (Ctx, Resolve_Prefix_Type (Pfx), Include_Task => True);
             begin
-               if not Is_Void_Tree (TS) and then (KIND (TS) = DN_ACCESS or else KIND (TS) = DN_TASK_SPEC) then
-                  SS_E := D (SM_STORAGE_SIZE, TS);
-               end if;
-               if Is_Void_Tree (SS_E) and then not Is_Void_Tree (BT)
-                 and then (KIND (BT) = DN_ACCESS or else KIND (BT) = DN_TASK_SPEC)
-               then
+               if PI.Found then
                   declare
-                     Cur : TREE := BT;
+                     S64 : constant String := Emit_Load_Storage_Size_I64 (Ctx, PI, ET);
                   begin
-                     for Step in 1 .. 16 loop
-                        exit when Is_Void_Tree (Cur) or else KIND (Cur) not in DN_ACCESS | DN_TASK_SPEC;
-                        SS_E := D (SM_STORAGE_SIZE, Cur);
-                        exit when not Is_Void_Tree (SS_E);
-                        Cur := Resolve_Type_Spec (D (SM_DERIVED, Cur));
-                     end loop;
-                  end;
-               end if;
-               if not Is_Void_Tree (SS_E) then
-                  -- P3-6.6: Load cross-unit library-level 'STORAGE_SIZE global when not pre-saved in current unit
-                  declare
-                     Owning_T : TREE := (if not Is_Void_Tree (TS) and then not Is_Void_Tree (D (SM_STORAGE_SIZE, TS)) then TS else BT);
-                  begin
-                     if not Is_Void_Tree (Owning_T) and then KIND (Owning_T) in DN_ACCESS | DN_TASK_SPEC then
-                        declare
-                           Cur_O : TREE := Owning_T;
-                        begin
-                           for Step in 1 .. 16 loop
-                              exit when Is_Void_Tree (Cur_O) or else KIND (Cur_O) not in DN_ACCESS | DN_TASK_SPEC;
-                              exit when not Is_Void_Tree (D (SM_STORAGE_SIZE, Cur_O));
-                              Cur_O := Resolve_Type_Spec (D (SM_DERIVED, Cur_O));
-                           end loop;
-                           if not Is_Void_Tree (Cur_O) and then not Ctx.Saved_Expr_Vals.Contains (Tree_Key (SS_E))
-                             and then not Has_Static_Val (Safe_SM_Value (SS_E))
-                             and then not Is_Void_Tree (D (XD_SOURCE_NAME, Cur_O))
-                             and then Is_Library_Level (D (XD_SOURCE_NAME, Cur_O))
-                           then
-                              declare
-                                 SSym : constant String := "@ada_ssz__" & Qualified_Ada_Name (D (XD_SOURCE_NAME, Cur_O));
-                                 GA   : constant String := Next_Reg (Ctx.E, "ssga");
-                                 GV   : constant String := Next_Reg (Ctx.E, "ssgv");
-                                 CR   : Unbounded_String;
-                              begin
-                                 Add_Global_Decl (Ctx.E, SSym, "extern " & SSym & " = global i64, align 8");
-                                 Emit_Inst (Ctx.E, GA & " = addr " & SSym);
-                                 Emit_Inst (Ctx.E, GV & " = load.i64 " & GA & ", align 8");
-                                 CR := To_Unbounded_String (Emit_Scalar_Coerce (Ctx, GV, "i64", PT_Str));
-                                 Res.Kind := EK_Scalar; Res.Reg := CR;
-                                 Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
-                                 return Res;
-                              end;
-                           end if;
-                        end;
-                     end if;
-                  end;
-                  declare
-                     SV : constant Expr_Val := Emit_Expr (Ctx, SS_E, ET);
-                     CR : constant String := Emit_Scalar_Coerce (Ctx, To_String (SV.Reg), To_String (SV.Pir_Type), PT_Str);
-                  begin
-                     Res.Kind := EK_Scalar; Res.Reg := To_Unbounded_String (CR);
+                     Res.Kind := EK_Scalar;
+                     Res.Reg  := To_Unbounded_String (Emit_Checked_I64_Attr_Narrow (S64));
                      Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
                      return Res;
                   end;
                end if;
-               Emit_Inst (Ctx.E, R & " = const." & PT_Str & " 65536");
-               Res.Kind := EK_Scalar; Res.Reg := To_Unbounded_String (R);
+               Res.Kind := EK_Scalar;
+               Res.Reg  := To_Unbounded_String (Emit_Checked_Int_Attr_Const (65536, False, "ssz"));
                Res.Pir_Type := To_Unbounded_String (PT_Str); Res.Ada_Type := ET; Res.Align := TI.Align;
                return Res;
             end;

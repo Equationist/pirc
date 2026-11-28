@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 
 with Ada.Containers.Vectors;
+with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
 with Interfaces; use Interfaces;
 with USERPK; use USERPK;
 with DIANAMAN; use DIANAMAN;
@@ -17,8 +18,9 @@ package Cg_Stmt is
 private
 
    type Cap_Pair is record
-      Var_Key  : Unsigned_32 := 0;
-      Inst_Key : Unsigned_32 := 0;
+      Var_Key   : Unsigned_32 := 0;
+      Path_Hash : Unsigned_64 := 0;
+      Cap_Key   : Unsigned_64 := 0;
    end record;
 
    package Cap_Vecs is new Ada.Containers.Vectors
@@ -96,6 +98,28 @@ private
       Inst_Decl  : TREE;
       Export_All : Boolean);
 
-   function Is_Named_No_Others_Agg (AN : TREE; Rem_D : Natural) return Boolean;
+   procedure Maybe_Spill_To_Frame (Ctx : in out Context; Slot : Integer; Ptr_Reg : String);
+   function Contains_Ext_Stub (Ctx : Context; Node : TREE) return Boolean;
+   function Resolve_Generic_Body (Ctx : Context; Gen_Id : TREE) return TREE;
+   function Get_Generic_Param_List (Ctx : Context; Gen_Id : TREE) return TREE;
+   procedure Bind_Generic_Formals_Subst
+     (Ctx        : in out Context;
+      Gen_Id     : TREE;
+      UK         : TREE;
+      Types_Only : Boolean := False);
+   procedure Register_Generic_Body_Node (Ctx : in out Context; Gen_Id : TREE; Body_Node : TREE);
+   procedure Emit_Check_Elab_Flag_Ptr (Ctx : in out Context; Flag_Ptr : String; Pfx : String);
+   procedure Emit_Pkg_Body_Stms_And_Activate
+     (Ctx        : in out Context;
+      Bdy_Block  : TREE;
+      Task_Gid   : Integer_64;
+      Master_Reg : Unbounded_String := Null_Unbounded_String;
+      Label_Pfx  : String := "pexc";
+      Save_Marks : Boolean := True);
+   procedure Emit_Subp_Copy_Outs
+     (Ctx             : in out Context;
+      Leave_Masters   : Boolean := False;
+      Release_Subp_SS : Boolean := True);
+   function Is_Non_Component_Object_Name (Ctx : Context; Node : TREE) return Boolean;
 
 end Cg_Stmt;

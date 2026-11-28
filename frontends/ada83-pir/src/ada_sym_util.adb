@@ -30,20 +30,44 @@ package body Ada_Sym_Util is
       end;
    end Cap_Pir_Sym;
 
+   -- P6-W8.1: Single canonical Ada identifier/operator sanitizer shared across codegen & binder.
+   -- Uses triple-underscore `___op_*` for all 19 Ada operator symbols (impossible in any legal Ada
+   -- identifier per LRM 2.3(3)) so operators never collide with user identifiers like `Op_Plus`!
    function Sanitize_Ada_Ident (S : String) return String is
+      L : constant String := Ada.Characters.Handling.To_Lower (S);
       R : Unbounded_String;
    begin
-      for C of S loop
-         if C in 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' then
-            Append (R, Ada.Characters.Handling.To_Lower (C));
-         elsif C = '+' then Append (R, "op_plus");
-         elsif C = '-' then Append (R, "op_minus");
-         elsif C = '*' then Append (R, "op_mul");
-         elsif C = '/' then Append (R, "op_div");
-         elsif C = '=' then Append (R, "op_eq");
-         elsif C = '<' then Append (R, "op_lt");
-         elsif C = '>' then Append (R, "op_gt");
-         elsif C = '&' then Append (R, "op_amp");
+      if L = """+""" then return "___op_plus";
+      elsif L = """-""" then return "___op_minus";
+      elsif L = """*""" then return "___op_mul";
+      elsif L = """/""" then return "___op_div";
+      elsif L = """mod""" then return "___op_mod";
+      elsif L = """rem""" then return "___op_rem";
+      elsif L = """**""" then return "___op_exp";
+      elsif L = """=""" then return "___op_eq";
+      elsif L = """/=""" then return "___op_ne";
+      elsif L = """<""" then return "___op_lt";
+      elsif L = """<=""" then return "___op_le";
+      elsif L = """>""" then return "___op_gt";
+      elsif L = """>=""" then return "___op_ge";
+      elsif L = """&""" then return "___op_cat";
+      elsif L = """and""" then return "___op_and";
+      elsif L = """or""" then return "___op_or";
+      elsif L = """xor""" then return "___op_xor";
+      elsif L = """not""" then return "___op_not";
+      elsif L = """abs""" then return "___op_abs";
+      end if;
+      for C of L loop
+         if C in 'a' .. 'z' | '0' .. '9' | '_' then
+            Append (R, C);
+         elsif C = '+' then Append (R, "___op_plus");
+         elsif C = '-' then Append (R, "___op_minus");
+         elsif C = '*' then Append (R, "___op_mul");
+         elsif C = '/' then Append (R, "___op_div");
+         elsif C = '=' then Append (R, "___op_eq");
+         elsif C = '<' then Append (R, "___op_lt");
+         elsif C = '>' then Append (R, "___op_gt");
+         elsif C = '&' then Append (R, "___op_cat");
          elsif C /= '"' then
             Append (R, '_');
          end if;

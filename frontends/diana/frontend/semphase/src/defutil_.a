@@ -33,6 +33,7 @@ package DEFUTIL is
     procedure REMOVE_DEF_FROM_ENVIRONMENT(DEF: TREE);
 
     function GET_DEF_EXP_TYPE(DEF: TREE) return TREE;
+    function UNWRAP_FULL_TYPE_SPEC(TS: TREE) return TREE;
     function GET_BASE_TYPE(TYPE_SPEC_OR_EXP_OR_ID: TREE) return TREE;
     function GET_BASE_PACKAGE(PACKAGE_ID: TREE) return TREE;
 

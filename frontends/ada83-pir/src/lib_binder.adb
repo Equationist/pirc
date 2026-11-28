@@ -932,21 +932,6 @@ package body Lib_Binder is
       return Parent;
    end Root_Of_Parent;
 
-   function Ends_With_Unit (Parent : String; UName : String) return Boolean is
-   begin
-      if Parent = UName then
-         return True;
-      end if;
-      if Parent'Length > UName'Length then
-         declare
-            Sfx : constant String := "." & UName;
-         begin
-            return Parent (Parent'Last - Sfx'Length + 1 .. Parent'Last) = Sfx;
-         end;
-      end if;
-      return False;
-   end Ends_With_Unit;
-
    procedure Bind_Library
      (Lib_Dir       : String;
       Main_Unit     : String;
@@ -1024,12 +1009,19 @@ package body Lib_Binder is
                Line : constant String := Ada.Text_IO.Get_Line (F);
                Last : constant Natural := Line'Last;
             begin
-               if Line'Length >= 3 and then Line (Line'First .. Line'First + 1) = "U|" then
+               if Line'Length = 0 then
+                  null;
+               elsif Line'Length < 3 or else Line (Line'First .. Line'First + 1) /= "U|" then
+                  Ada.Text_IO.Close (F);
+                  Fail ("binder error: malformed library index line in " & Idx_Path);
+                  return;
+               else
                   declare
-                     Fields : array (1 .. 14) of Unbounded_String;
-                     FIdx   : Natural := 1;
-                     Pos    : Positive := Line'First;
-                     U      : Unit_Rec;
+                     Fields   : array (1 .. 14) of Unbounded_String;
+                     FIdx     : Natural := 1;
+                     Pipe_Cnt : Natural := 0;
+                     Pos      : Positive := Line'First;
+                     U        : Unit_Rec;
                   begin
                      while Pos <= Last and then FIdx <= 14 loop
                         declare
@@ -1040,9 +1032,23 @@ package body Lib_Binder is
                            Fields (FIdx) := To_Unbounded_String (Line (Pos .. End_P));
                            FIdx := FIdx + 1;
                            exit when Sep = 0;
+                           Pipe_Cnt := Pipe_Cnt + 1;
                            Pos := Sep + 1;
                         end;
                      end loop;
+                     declare
+                        K_Check : constant String := To_String (Fields (3));
+                     begin
+                        if Pipe_Cnt < 13
+                          or else Length (Fields (2)) = 0
+                          or else Length (Fields (4)) = 0
+                          or else not (K_Check = "subunit" or else Is_Spec_Kind (K_Check) or else Is_Body_Kind (K_Check))
+                        then
+                           Ada.Text_IO.Close (F);
+                           Fail ("binder error: malformed or truncated library index record in " & Idx_Path);
+                           return;
+                        end if;
+                     end;
                      U.Seq          := Natural'Value (To_String (Fields (2)));
                      U.Kind         := Fields (3);
                      U.Name         := Fields (4);
@@ -1096,6 +1102,7 @@ package body Lib_Binder is
                                  SK     : constant String := To_String (ES.Kind);
                                  Compat : constant Boolean :=
                                    (U.Is_Gen = ES.Is_Gen)
+                                   and then ES.Req_Body
                                    and then ((K = "procedure_body" and then SK = "procedure_spec")
                                              or else (K = "function_body" and then SK = "function_spec"));
                               begin
@@ -1136,7 +1143,8 @@ package body Lib_Binder is
             return;
       end;
 
-      User_Has_Std := Specs.Contains (To_Unbounded_String ("standard"));
+      User_Has_Std := Specs.Contains (To_Unbounded_String ("standard"))
+        or else Bodies.Contains (To_Unbounded_String ("standard"));
 
       -- Build Spec_Time map (LRM 10.3(5)) before pruning obsolete optional bodies
       for C in Specs.Iterate loop
@@ -1359,117 +1367,86 @@ package body Lib_Binder is
          end loop;
 
          -- 2b. LRM 10.3(5): obsolete specs, required/subp bodies, and subunits due to recompiled withed spec or generic body
-         for C in Specs.Iterate loop
-            declare
-               UN : constant String := To_String (Unit_Maps.Key (C));
-               SP : constant Unit_Rec := Unit_Maps.Element (C);
-               SK : constant String := To_String (SP.Kind);
-               Is_Inst_Unit : constant Boolean :=
-                 SK = "package_inst" or else SK = "procedure_inst" or else SK = "function_inst";
+         declare
+            function Check_Unit_Obsolescence
+              (U            : Unit_Rec;
+               Label        : String;
+               Self_Unit    : String;
+               Is_Inst_Unit : Boolean) return Boolean
+            is
             begin
-               if Is_Reachable (Unit_Maps.Key (C)) and then not Is_Std (UN) then
-                  for W of SP.Withs loop
-                     if Spec_Time.Contains (W) and then Spec_Time.Element (W) > SP.Seq then
-                        Fail ("binder error: unit '" & UN & "' is obsolete (withed unit '" & To_String (W) & "' was recompiled)");
+               for W of U.Withs loop
+                  if Spec_Time.Contains (W) and then Spec_Time.Element (W) > U.Seq then
+                     Fail ("binder error: " & Label & " is obsolete (withed unit '" & To_String (W) & "' was recompiled)");
+                     return False;
+                  end if;
+                  if Specs.Contains (W) and then Specs.Element (W).Is_Gen
+                    and then Gen_Body_Time.Contains (W) and then Gen_Body_Time.Element (W) > U.Seq
+                    and then (Is_Inst_Unit or else (Gen_Body_Count.Contains (W) and then Gen_Body_Count.Element (W) > 1))
+                  then
+                     Fail ("binder error: " & Label & " is obsolete (generic body '" & To_String (W) & "' was recompiled)");
+                     return False;
+                  end if;
+               end loop;
+               for G of U.Insts loop
+                  if To_String (G) /= Self_Unit then
+                     if Gen_Body_Time.Contains (G) and then Gen_Body_Time.Element (G) > U.Seq then
+                        Fail ("binder error: " & Label & " is obsolete (instantiated generic body '" & To_String (G) & "' was compiled/recompiled)");
+                        return False;
+                     end if;
+                     if Gen_Sub_Time.Contains (G) and then Gen_Sub_Time.Element (G) > U.Seq then
+                        Fail ("binder error: " & Label & " is obsolete (subunit of instantiated generic '" & To_String (G) & "' was compiled/recompiled)");
+                        return False;
+                     end if;
+                  end if;
+               end loop;
+               return True;
+            end Check_Unit_Obsolescence;
+         begin
+            for C in Specs.Iterate loop
+               declare
+                  UN : constant String := To_String (Unit_Maps.Key (C));
+                  SP : constant Unit_Rec := Unit_Maps.Element (C);
+                  SK : constant String := To_String (SP.Kind);
+                  Is_Inst_Unit : constant Boolean :=
+                    SK = "package_inst" or else SK = "procedure_inst" or else SK = "function_inst";
+               begin
+                  if Is_Reachable (Unit_Maps.Key (C)) and then not Is_Std (UN) then
+                     if not Check_Unit_Obsolescence (SP, "unit '" & UN & "'", UN, Is_Inst_Unit) then
                         return;
                      end if;
-                     if Specs.Contains (W) and then Specs.Element (W).Is_Gen
-                       and then Gen_Body_Time.Contains (W) and then Gen_Body_Time.Element (W) > SP.Seq
-                       and then (Is_Inst_Unit or else (Gen_Body_Count.Contains (W) and then Gen_Body_Count.Element (W) > 1))
-                     then
-                        Fail ("binder error: unit '" & UN & "' is obsolete (generic body '" & To_String (W) & "' was recompiled)");
-                        return;
-                     end if;
-                  end loop;
-                  for G of SP.Insts loop
-                     if To_String (G) /= UN then
-                        if Gen_Body_Time.Contains (G) and then Gen_Body_Time.Element (G) > SP.Seq then
-                           Fail ("binder error: unit '" & UN & "' is obsolete (instantiated generic body '" & To_String (G) & "' was compiled/recompiled)");
-                           return;
-                        end if;
-                        if Gen_Sub_Time.Contains (G) and then Gen_Sub_Time.Element (G) > SP.Seq then
-                           Fail ("binder error: unit '" & UN & "' is obsolete (subunit of instantiated generic '" & To_String (G) & "' was compiled/recompiled)");
-                           return;
-                        end if;
-                     end if;
-                  end loop;
-               end if;
-            end;
-         end loop;
+                  end if;
+               end;
+            end loop;
 
-         for C in Bodies.Iterate loop
-            declare
-               UN : constant String := To_String (Unit_Maps.Key (C));
-               BD : constant Unit_Rec := Unit_Maps.Element (C);
-            begin
-               if Is_Reachable (Unit_Maps.Key (C)) and then not Is_Std (UN) then
-                  for W of BD.Withs loop
-                     if Spec_Time.Contains (W) and then Spec_Time.Element (W) > BD.Seq then
-                        Fail ("binder error: unit '" & UN & "' is obsolete (withed unit '" & To_String (W) & "' was recompiled)");
+            for C in Bodies.Iterate loop
+               declare
+                  UN : constant String := To_String (Unit_Maps.Key (C));
+                  BD : constant Unit_Rec := Unit_Maps.Element (C);
+               begin
+                  if Is_Reachable (Unit_Maps.Key (C)) and then not Is_Std (UN) then
+                     if not Check_Unit_Obsolescence (BD, "unit '" & UN & "'", UN, False) then
                         return;
                      end if;
-                     if Specs.Contains (W) and then Specs.Element (W).Is_Gen
-                       and then Gen_Body_Time.Contains (W) and then Gen_Body_Time.Element (W) > BD.Seq
-                       and then Gen_Body_Count.Contains (W) and then Gen_Body_Count.Element (W) > 1
-                     then
-                        Fail ("binder error: unit '" & UN & "' is obsolete (generic body '" & To_String (W) & "' was recompiled)");
-                        return;
-                     end if;
-                  end loop;
-                  for G of BD.Insts loop
-                     if To_String (G) /= UN then
-                        if Gen_Body_Time.Contains (G) and then Gen_Body_Time.Element (G) > BD.Seq then
-                           Fail ("binder error: unit '" & UN & "' is obsolete (instantiated generic body '" & To_String (G) & "' was compiled/recompiled)");
-                           return;
-                        end if;
-                        if Gen_Sub_Time.Contains (G) and then Gen_Sub_Time.Element (G) > BD.Seq then
-                           Fail ("binder error: unit '" & UN & "' is obsolete (subunit of instantiated generic '" & To_String (G) & "' was compiled/recompiled)");
-                           return;
-                        end if;
-                     end if;
-                  end loop;
-               end if;
-            end;
-         end loop;
+                  end if;
+               end;
+            end loop;
 
-         for C in Subunits.Iterate loop
-            declare
-               SUB   : constant Unit_Rec := Unit_Maps.Element (C);
-               PRoot : constant Unbounded_String := To_Unbounded_String (Root_Of_Parent (To_String (SUB.Parent)));
-            begin
-               if Is_Reachable (PRoot) then
-                  for W of SUB.Withs loop
-                     if Spec_Time.Contains (W) and then Spec_Time.Element (W) > SUB.Seq then
-                        Fail ("binder error: subunit '" & To_String (SUB.Parent) & "." & To_String (SUB.Name) &
-                              "' is obsolete (withed unit '" & To_String (W) & "' was recompiled)");
-                        return;
-                     end if;
-                     if Specs.Contains (W) and then Specs.Element (W).Is_Gen
-                       and then Gen_Body_Time.Contains (W) and then Gen_Body_Time.Element (W) > SUB.Seq
-                       and then Gen_Body_Count.Contains (W) and then Gen_Body_Count.Element (W) > 1
+            for C in Subunits.Iterate loop
+               declare
+                  SUB   : constant Unit_Rec := Unit_Maps.Element (C);
+                  PRoot : constant String := Root_Of_Parent (To_String (SUB.Parent));
+               begin
+                  if Is_Reachable (To_Unbounded_String (PRoot)) then
+                     if not Check_Unit_Obsolescence
+                       (SUB, "subunit '" & To_String (SUB.Parent) & "." & To_String (SUB.Name) & "'", PRoot, False)
                      then
-                        Fail ("binder error: subunit '" & To_String (SUB.Parent) & "." & To_String (SUB.Name) &
-                              "' is obsolete (generic body '" & To_String (W) & "' was recompiled)");
                         return;
                      end if;
-                  end loop;
-                  for G of SUB.Insts loop
-                     if G /= PRoot then
-                        if Gen_Body_Time.Contains (G) and then Gen_Body_Time.Element (G) > SUB.Seq then
-                           Fail ("binder error: subunit '" & To_String (SUB.Parent) & "." & To_String (SUB.Name) &
-                                 "' is obsolete (instantiated generic body '" & To_String (G) & "' was compiled/recompiled)");
-                           return;
-                        end if;
-                        if Gen_Sub_Time.Contains (G) and then Gen_Sub_Time.Element (G) > SUB.Seq then
-                           Fail ("binder error: subunit '" & To_String (SUB.Parent) & "." & To_String (SUB.Name) &
-                                 "' is obsolete (subunit of instantiated generic '" & To_String (G) & "' was compiled/recompiled)");
-                           return;
-                        end if;
-                     end if;
-                  end loop;
-               end if;
-            end;
-         end loop;
+                  end if;
+               end;
+            end loop;
+         end;
 
          -- 2c. Missing / obsolete separate subunits
          declare
@@ -1523,241 +1500,91 @@ package body Lib_Binder is
                return;
             end if;
          end;
+      end if;
 
-         -- 2d. LRM 10.5 circular elaboration dependency check (DFS 3-color over ("S",u) and ("B",u))
-         declare
-            type Node_Rec is record
-               Key   : Unbounded_String; -- "S:<name>" or "B:<name>"
-               UName : Unbounded_String;
-            end record;
-            package Node_Vecs is new Ada.Containers.Vectors (Natural, Node_Rec);
-            package Idx_Maps is new Ada.Containers.Hashed_Maps
-              (Key_Type => Unbounded_String, Element_Type => Natural, Hash => UHash, Equivalent_Keys => "=");
-            package Nat_Vecs is new Ada.Containers.Vectors (Natural, Natural);
-            package Adj_Vecs is new Ada.Containers.Vectors (Natural, Nat_Vecs.Vector, "=" => Nat_Vecs."=");
+      -- Unified LRM 10.5 elaboration dependency graph (shared by cycle check 2d and topo ordering 4)
+      declare
+         Pkg_Specs    : USet.Set;
+         Pkg_Bodies   : USet.Set;
+         Graph_Units  : USet.Set;
+         Graph_Bodies : USet.Set;
+         Gen_Units    : USet.Set;
+         All_Withs    : USet.Set;
 
-            Nodes : Node_Vecs.Vector;
-            NIdx  : Idx_Maps.Map;
-            Adj   : Adj_Vecs.Vector;
+         type ENode is record
+            Is_Body   : Boolean := False;
+            Emit_Call : Boolean := False;
+            Is_Gen    : Boolean := False;
+            Name      : Unbounded_String;
+         end record;
+         package ENode_Vecs is new Ada.Containers.Vectors (Natural, ENode);
+         package Nat_Vecs is new Ada.Containers.Vectors (Natural, Natural);
+         package Adj_Vecs is new Ada.Containers.Vectors (Natural, Nat_Vecs.Vector, "=" => Nat_Vecs."=");
+         package Bool_Vecs is new Ada.Containers.Vectors (Natural, Boolean);
 
-            function Get_Node (Prefix : String; UN : String) return Natural is
-               K : constant Unbounded_String := To_Unbounded_String (Prefix & ":" & UN);
-               Empty_V : Nat_Vecs.Vector;
-            begin
-               if NIdx.Contains (K) then
-                  return NIdx.Element (K);
-               end if;
-               Nodes.Append ((Key => K, UName => To_Unbounded_String (UN)));
-               Adj.Append (Empty_V);
-               NIdx.Insert (K, Natural (Nodes.Length) - 1);
-               return Natural (Nodes.Length) - 1;
-            end Get_Node;
+         ENodes          : ENode_Vecs.Vector;
+         EN_Idx          : Seq_Maps.Map;
+         Succ            : Adj_Vecs.Vector;
+         In_Deg          : Nat_Vecs.Vector;
+         Edge_Set        : USet.Set;
+         Has_Self_Cycle  : Boolean := False;
+         Self_Cycle_Node : Natural := 0;
 
-            procedure Add_Edge (From_I, To_I : Natural) is
-               V : Nat_Vecs.Vector := Adj.Element (From_I);
-            begin
-               -- P3-5.15: Include self-edges (From_I = To_I) so self-ELABORATE cycles are caught!
-               V.Append (To_I);
-               Adj.Replace_Element (From_I, V);
-            end Add_Edge;
+         function EKey (Is_B : Boolean; N : String) return Unbounded_String is
          begin
-            for C in Specs.Iterate loop
-               declare
-                  UN : constant String := To_String (Unit_Maps.Key (C));
-                  SP : constant Unit_Rec := Unit_Maps.Element (C);
-                  UI : Natural;
-               begin
-                  if Is_Reachable (Unit_Maps.Key (C)) and then not Is_Std (UN) then
-                     UI := Get_Node ("S", UN);
-                     for W of SP.Withs loop
-                        if not Is_Std (To_String (W)) then
-                           Add_Edge (UI, Get_Node ("S", To_String (W)));
-                        end if;
-                     end loop;
-                     for E of SP.Elabs loop
-                        if not Is_Std (To_String (E)) and then Bodies.Contains (E) then
-                           Add_Edge (UI, Get_Node ("B", To_String (E)));
-                        end if;
-                     end loop;
-                  end if;
-               end;
-            end loop;
+            return To_Unbounded_String ((if Is_B then "B:" else "S:") & N);
+         end EKey;
 
-            for C in Bodies.Iterate loop
-               declare
-                  UN : constant String := To_String (Unit_Maps.Key (C));
-                  BD : constant Unit_Rec := Unit_Maps.Element (C);
-                  UI : Natural;
-               begin
-                  if Is_Reachable (Unit_Maps.Key (C)) and then not Is_Std (UN) then
-                     UI := Get_Node ("B", UN);
-                     if Specs.Contains (Unit_Maps.Key (C)) then
-                        Add_Edge (UI, Get_Node ("S", UN));
-                     else
-                        -- Standalone subprogram body IS its own library declaration (LRM 10.5(2))
-                        Add_Edge (Get_Node ("S", UN), UI);
-                     end if;
-                     for W of BD.Withs loop
-                        if not Is_Std (To_String (W)) then
-                           Add_Edge (UI, Get_Node ("S", To_String (W)));
-                        end if;
-                     end loop;
-                     for E of BD.Elabs loop
-                        if not Is_Std (To_String (E)) and then Bodies.Contains (E) then
-                           Add_Edge (UI, Get_Node ("B", To_String (E)));
-                        end if;
-                     end loop;
-                  end if;
-               end;
-            end loop;
-
-            for C in Subunits.Iterate loop
-               declare
-                  SU    : constant Unit_Rec := Unit_Maps.Element (C);
-                  PRoot : constant String := Root_Of_Parent (To_String (SU.Parent));
-                  UI    : Natural;
-               begin
-                  if Is_Reachable (To_Unbounded_String (PRoot))
-                    and then not Is_Std (PRoot)
-                    and then Bodies.Contains (To_Unbounded_String (PRoot))
-                  then
-                     UI := Get_Node ("B", PRoot);
-                     for W of SU.Withs loop
-                        if not Is_Std (To_String (W)) then
-                           Add_Edge (UI, Get_Node ("S", To_String (W)));
-                        end if;
-                     end loop;
-                     for E of SU.Elabs loop
-                        if not Is_Std (To_String (E)) and then Bodies.Contains (E) then
-                           Add_Edge (UI, Get_Node ("B", To_String (E)));
-                        end if;
-                     end loop;
-                  end if;
-               end;
-            end loop;
-
-            declare
-               N_Cnt      : constant Natural := Natural (Nodes.Length);
-               State      : array (0 .. Natural'Max (0, N_Cnt)) of Natural := (others => 0);
-               Cycle_Node : Natural := 0;
-
-               function Has_Cycle (U : Natural) return Boolean is
-                  Nbrs : constant Nat_Vecs.Vector := Adj.Element (U);
-               begin
-                  State (U) := 1;
-                  for V of Nbrs loop
-                     if State (V) = 1 then
-                        Cycle_Node := V;
-                        return True;
-                     elsif State (V) = 0 and then Has_Cycle (V) then
-                        return True;
-                     end if;
-                  end loop;
-                  State (U) := 2;
-                  return False;
-               end Has_Cycle;
-            begin
-               for I in 0 .. N_Cnt - 1 loop
-                  if State (I) = 0 and then Has_Cycle (I) then
-                     Fail ("binder error: circular elaboration dependency involving '" &
-                           To_String (Nodes.Element (Cycle_Node).UName) & "'");
-                     return;
-                  end if;
-               end loop;
-            end;
-         end;
-      end if;
-
-      if Check_Only then
-         Success := True;
-         return;
-      end if;
-
-      -- 3. Select Live .o Files directly from canonical active Specs/Bodies/Subunits
-      if Objs_Out_Path'Length > 0 then
-         declare
-            Obj_Order : Str_Vecs.Vector;
-            Obj_Seen  : USet.Set;
-            F_Out     : Ada.Text_IO.File_Type;
+         procedure Add_Prereq (U_Key, V_Key : Unbounded_String) is
          begin
-            for U of All_Units loop
-               if Length (U.Obj_Path) > 0 and then not Obj_Seen.Contains (U.Obj_Path) then
-                  Obj_Seen.Include (U.Obj_Path);
-                  Obj_Order.Append (U.Obj_Path);
-               end if;
-            end loop;
-
-            Ada.Text_IO.Create (F_Out, Ada.Text_IO.Out_File, Objs_Out_Path);
-            for ObjP of Obj_Order loop
+            -- V_Key must run BEFORE U_Key (edge V -> U)
+            if EN_Idx.Contains (U_Key) and then EN_Idx.Contains (V_Key) then
                declare
-                  Has_Live_NonGen : Boolean := False;
+                  UI : constant Natural := EN_Idx.Element (U_Key);
+                  VI : constant Natural := EN_Idx.Element (V_Key);
                begin
-                  for U of All_Units loop
-                     if U.Obj_Path = ObjP and then Is_Active_Unit (U) and then not U.Is_Gen then
-                        declare
-                           K         : constant String := To_String (U.Kind);
-                           Reach_Key : constant Unbounded_String :=
-                             (if K = "subunit"
-                              then To_Unbounded_String (Root_Of_Parent (To_String (U.Parent)))
-                              else U.Name);
-                           UN_S : constant String := To_String (U.Name);
-                        begin
-                           if Is_Reachable (Reach_Key) then
-                              Has_Live_NonGen := True;
-                              exit;
-                           end if;
-                        end;
-                     end if;
-                  end loop;
-                  if Has_Live_NonGen then
-                     Ada.Text_IO.Put_Line (F_Out, To_String (ObjP));
+                  if UI = VI then
+                     -- P3-5.15: Record self-edges so self-ELABORATE cycles are caught!
+                     Has_Self_Cycle  := True;
+                     Self_Cycle_Node := UI;
+                  else
+                     declare
+                        EK : constant Unbounded_String :=
+                          To_Unbounded_String (Trim_Img (VI) & ">" & Trim_Img (UI));
+                     begin
+                        if not Edge_Set.Contains (EK) then
+                           Edge_Set.Include (EK);
+                           declare
+                              S : Nat_Vecs.Vector := Succ.Element (VI);
+                           begin
+                              S.Append (UI);
+                              Succ.Replace_Element (VI, S);
+                           end;
+                           In_Deg.Replace_Element (UI, In_Deg.Element (UI) + 1);
+                        end if;
+                     end;
                   end if;
                end;
+            end if;
+         end Add_Prereq;
+
+         procedure Add_Hard_Unit_Deps (U_Key : Unbounded_String; U : Unit_Rec) is
+         begin
+            for W of U.Withs loop
+               Add_Prereq (U_Key, EKey (False, To_String (W)));
             end loop;
-            Ada.Text_IO.Close (F_Out);
-         exception
-            when others =>
-               if Ada.Text_IO.Is_Open (F_Out) then
-                  Ada.Text_IO.Close (F_Out);
-               end if;
-               Fail ("binder error: failed to write object list: " & Objs_Out_Path);
-               return;
-         end;
-      end if;
+            for E of U.Elabs loop
+               Add_Prereq (U_Key, EKey (False, To_String (E)));
+               Add_Prereq (U_Key, EKey (True, To_String (E)));
+            end loop;
+         end Add_Hard_Unit_Deps;
 
-      -- 4. Emit binder_main.pir with LRM 10.5 topological elaboration order
-      if Pir_Out_Path'Length > 0 then
-         if Length (Chosen_Main) = 0 then
-            Fail ("binder error: no parameterless main procedure found in library");
-            return;
-         end if;
-         declare
-            User_Has_Standard : constant Boolean := User_Has_Std;
-            Pkg_Specs         : USet.Set;
-            Pkg_Bodies        : USet.Set;
-            Graph_Units       : USet.Set;
-            Graph_Bodies      : USet.Set;
-            Gen_Units         : USet.Set;
-            All_Withs         : USet.Set;
-
-            type ENode is record
-               Is_Body   : Boolean := False;
-               Emit_Call : Boolean := False;
-               Is_Gen    : Boolean := False;
-               Name      : Unbounded_String;
-            end record;
-            package ENode_Vecs is new Ada.Containers.Vectors (Natural, ENode);
-            package Nat_Vecs is new Ada.Containers.Vectors (Natural, Natural);
-            package Adj_Vecs is new Ada.Containers.Vectors (Natural, Nat_Vecs.Vector, "=" => Nat_Vecs."=");
-            package Bool_Vecs is new Ada.Containers.Vectors (Natural, Boolean);
-
-            ENodes : ENode_Vecs.Vector;
-            EN_Idx : Seq_Maps.Map;
-
-            function EKey (Is_B : Boolean; N : String) return Unbounded_String is
-            begin
-               return To_Unbounded_String ((if Is_B then "B:" else "S:") & N);
-            end EKey;
+         procedure Build_Hard_Elab_Graph is
+            Sorted_Pkgs : Str_Vecs.Vector;
+            Sup_Arr     : constant array (1 .. 3) of Unbounded_String :=
+              (To_Unbounded_String ("report"),
+               To_Unbounded_String ("fcndecl"),
+               To_Unbounded_String ("spprt13"));
          begin
             for C in Specs.Iterate loop
                declare
@@ -1766,7 +1593,7 @@ package body Lib_Binder is
                   K  : constant String := To_String (SP.Kind);
                begin
                   if Is_Reachable (Unit_Maps.Key (C)) then
-                     if not Is_RTL_Unit (UN, User_Has_Standard, User_Has_Unit => Specs.Contains (Unit_Maps.Key (C)) or else Bodies.Contains (Unit_Maps.Key (C))) then
+                     if not Is_RTL_Unit (UN, User_Has_Std, User_Has_Unit => Specs.Contains (Unit_Maps.Key (C)) or else Bodies.Contains (Unit_Maps.Key (C))) then
                         Graph_Units.Include (Unit_Maps.Key (C));
                         if SP.Is_Gen and then UN /= "length_check" and then UN /= "enum_check" then
                            Gen_Units.Include (Unit_Maps.Key (C));
@@ -1791,7 +1618,7 @@ package body Lib_Binder is
                   BD : constant Unit_Rec := Unit_Maps.Element (C);
                begin
                   if Is_Reachable (Unit_Maps.Key (C)) then
-                     if not Is_RTL_Unit (UN, User_Has_Standard, User_Has_Unit => Specs.Contains (Unit_Maps.Key (C)) or else Bodies.Contains (Unit_Maps.Key (C))) then
+                     if not Is_RTL_Unit (UN, User_Has_Std, User_Has_Unit => Specs.Contains (Unit_Maps.Key (C)) or else Bodies.Contains (Unit_Maps.Key (C))) then
                         Graph_Units.Include (Unit_Maps.Key (C));
                         Graph_Bodies.Include (Unit_Maps.Key (C));
                         if BD.Is_Gen and then UN /= "length_check" and then UN /= "enum_check" then
@@ -1828,97 +1655,248 @@ package body Lib_Binder is
             end loop;
 
             -- Include external ACVC support packages (REPORT, FCNDECL, SPPRT13) if withed and not user-defined
-            declare
-               Sup_Arr : constant array (1 .. 3) of Unbounded_String :=
-                 (To_Unbounded_String ("report"),
-                  To_Unbounded_String ("fcndecl"),
-                  To_Unbounded_String ("spprt13"));
-            begin
-               for Sup of Sup_Arr loop
-                  if All_Withs.Contains (Sup) and then not Specs.Contains (Sup) and then not Bodies.Contains (Sup) then
-                     Graph_Units.Include (Sup);
-                     Pkg_Specs.Include (Sup);
-                     if Support_Pkg_Has_Body (To_String (Sup)) then
-                        Graph_Bodies.Include (Sup);
-                        Pkg_Bodies.Include (Sup);
-                     end if;
+            for Sup of Sup_Arr loop
+               if All_Withs.Contains (Sup) and then not Specs.Contains (Sup) and then not Bodies.Contains (Sup) then
+                  Graph_Units.Include (Sup);
+                  Pkg_Specs.Include (Sup);
+                  if Support_Pkg_Has_Body (To_String (Sup)) then
+                     Graph_Bodies.Include (Sup);
+                     Pkg_Bodies.Include (Sup);
                   end if;
-               end loop;
-            end;
+               end if;
+            end loop;
 
-            -- Collect sorted node list (includes subprograms & generics so transitive WITH/ELABORATE deps are preserved)
-            declare
-               Sorted_Pkgs : Str_Vecs.Vector;
-            begin
-               for P of Graph_Units loop
-                  Sorted_Pkgs.Append (P);
-               end loop;
-               for I in 1 .. Natural (Sorted_Pkgs.Length) - 1 loop
-                  declare
-                     KeyV : constant Unbounded_String := Sorted_Pkgs.Element (I);
-                     J    : Integer := I - 1;
-                  begin
-                     while J >= 0 and then To_String (Sorted_Pkgs.Element (J)) > To_String (KeyV) loop
-                        Sorted_Pkgs.Replace_Element (J + 1, Sorted_Pkgs.Element (J));
-                        J := J - 1;
-                     end loop;
-                     Sorted_Pkgs.Replace_Element (J + 1, KeyV);
-                  end;
-               end loop;
+            for P of Graph_Units loop
+               Sorted_Pkgs.Append (P);
+            end loop;
+            for I in 1 .. Natural (Sorted_Pkgs.Length) - 1 loop
+               declare
+                  KeyV : constant Unbounded_String := Sorted_Pkgs.Element (I);
+                  J    : Integer := I - 1;
+               begin
+                  while J >= 0 and then To_String (Sorted_Pkgs.Element (J)) > To_String (KeyV) loop
+                     Sorted_Pkgs.Replace_Element (J + 1, Sorted_Pkgs.Element (J));
+                     J := J - 1;
+                  end loop;
+                  Sorted_Pkgs.Replace_Element (J + 1, KeyV);
+               end;
+            end loop;
 
-               for P of Sorted_Pkgs loop
-                  EN_Idx.Insert (EKey (False, To_String (P)), Natural (ENodes.Length));
-                  ENodes.Append ((Is_Body   => False,
-                                  Emit_Call => Pkg_Specs.Contains (P),
+            for P of Sorted_Pkgs loop
+               EN_Idx.Insert (EKey (False, To_String (P)), Natural (ENodes.Length));
+               ENodes.Append ((Is_Body   => False,
+                               Emit_Call => Pkg_Specs.Contains (P),
+                               Is_Gen    => Gen_Units.Contains (P),
+                               Name      => P));
+               if Graph_Bodies.Contains (P) then
+                  EN_Idx.Insert (EKey (True, To_String (P)), Natural (ENodes.Length));
+                  ENodes.Append ((Is_Body   => True,
+                                  Emit_Call => Pkg_Bodies.Contains (P),
                                   Is_Gen    => Gen_Units.Contains (P),
                                   Name      => P));
-                  if Graph_Bodies.Contains (P) then
-                     EN_Idx.Insert (EKey (True, To_String (P)), Natural (ENodes.Length));
-                     ENodes.Append ((Is_Body   => True,
-                                     Emit_Call => Pkg_Bodies.Contains (P),
-                                     Is_Gen    => Gen_Units.Contains (P),
-                                     Name      => P));
+               end if;
+            end loop;
+
+            for I in 0 .. Natural (ENodes.Length) - 1 loop
+               declare
+                  Empty_V : Nat_Vecs.Vector;
+               begin
+                  Succ.Append (Empty_V);
+                  In_Deg.Append (0);
+               end;
+            end loop;
+
+            for P of Graph_Bodies loop
+               if Specs.Contains (P) or else (Is_Support_Pkg (To_String (P)) and then not Bodies.Contains (P)) then
+                  Add_Prereq (EKey (True, To_String (P)), EKey (False, To_String (P)));
+               else
+                  -- Standalone subprogram body IS its own library declaration (LRM 10.5(2))
+                  Add_Prereq (EKey (False, To_String (P)), EKey (True, To_String (P)));
+               end if;
+            end loop;
+
+            for C in Specs.Iterate loop
+               if Is_Reachable (Unit_Maps.Key (C)) then
+                  Add_Hard_Unit_Deps (EKey (False, To_String (Unit_Maps.Key (C))), Unit_Maps.Element (C));
+               end if;
+            end loop;
+
+            for C in Bodies.Iterate loop
+               if Is_Reachable (Unit_Maps.Key (C)) then
+                  Add_Hard_Unit_Deps (EKey (True, To_String (Unit_Maps.Key (C))), Unit_Maps.Element (C));
+               end if;
+            end loop;
+
+            for C in Subunits.Iterate loop
+               declare
+                  SU    : constant Unit_Rec := Unit_Maps.Element (C);
+                  PRoot : constant String := Root_Of_Parent (To_String (SU.Parent));
+               begin
+                  if Is_Reachable (To_Unbounded_String (PRoot)) then
+                     Add_Hard_Unit_Deps (EKey (True, PRoot), SU);
+                  end if;
+               end;
+            end loop;
+         end Build_Hard_Elab_Graph;
+      begin
+         if not Skip_Checks or else (not Check_Only and then Pir_Out_Path'Length > 0) then
+            Build_Hard_Elab_Graph;
+         end if;
+
+         -- 2d. LRM 10.5 circular elaboration dependency check (3-color DFS + self-ELABORATE guard)
+         if not Skip_Checks then
+            if Has_Self_Cycle then
+               Fail ("binder error: circular elaboration dependency involving '" &
+                     To_String (ENodes.Element (Self_Cycle_Node).Name) & "'");
+               return;
+            end if;
+            declare
+               N_Cnt      : constant Natural := Natural (ENodes.Length);
+               State      : array (0 .. Natural'Max (0, N_Cnt)) of Natural := (others => 0);
+               Cycle_Node : Natural := 0;
+
+               function Has_Cycle (U : Natural) return Boolean is
+                  Nbrs : constant Nat_Vecs.Vector := Succ.Element (U);
+               begin
+                  State (U) := 1;
+                  for V of Nbrs loop
+                     if State (V) = 1 then
+                        Cycle_Node := V;
+                        return True;
+                     elsif State (V) = 0 and then Has_Cycle (V) then
+                        return True;
+                     end if;
+                  end loop;
+                  State (U) := 2;
+                  return False;
+               end Has_Cycle;
+            begin
+               for I in 0 .. N_Cnt - 1 loop
+                  if State (I) = 0 and then Has_Cycle (I) then
+                     Fail ("binder error: circular elaboration dependency involving '" &
+                           To_String (ENodes.Element (Cycle_Node).Name) & "'");
+                     return;
                   end if;
                end loop;
             end;
+         end if;
 
-            -- Heap-allocated adjacency list + in-degree topological sort (no O(N^2) stack matrix!)
+         if Check_Only then
+            Success := True;
+            return;
+         end if;
+
+         -- 3. Select Live .o Files directly from canonical active Specs/Bodies/Subunits
+         if Objs_Out_Path'Length > 0 then
             declare
-               N      : constant Natural := Natural (ENodes.Length);
-               Succ   : Adj_Vecs.Vector;
-               In_Deg : Nat_Vecs.Vector;
-               Done   : Bool_Vecs.Vector;
-               Order  : Nat_Vecs.Vector;
-               Edge_Set : USet.Set;
+               Obj_Order : Str_Vecs.Vector;
+               Obj_Seen  : USet.Set;
+               F_Out     : Ada.Text_IO.File_Type;
+            begin
+               for U of All_Units loop
+                  if Length (U.Obj_Path) > 0 and then not Obj_Seen.Contains (U.Obj_Path) then
+                     Obj_Seen.Include (U.Obj_Path);
+                     Obj_Order.Append (U.Obj_Path);
+                  end if;
+               end loop;
 
-               procedure Add_Prereq (U_Key, V_Key : Unbounded_String) is
-               begin
-                  -- V_Key must run BEFORE U_Key (edge V -> U)
-                  if EN_Idx.Contains (U_Key) and then EN_Idx.Contains (V_Key) then
-                     declare
-                        UI : constant Natural := EN_Idx.Element (U_Key);
-                        VI : constant Natural := EN_Idx.Element (V_Key);
-                     begin
-                        if UI /= VI then
+               Ada.Text_IO.Create (F_Out, Ada.Text_IO.Out_File, Objs_Out_Path);
+               for ObjP of Obj_Order loop
+                  declare
+                     Has_Live_NonGen : Boolean := False;
+                  begin
+                     for U of All_Units loop
+                        if U.Obj_Path = ObjP and then Is_Active_Unit (U) and then not U.Is_Gen then
                            declare
-                              EK : constant Unbounded_String :=
-                                To_Unbounded_String (Trim_Img (VI) & ">" & Trim_Img (UI));
+                              K         : constant String := To_String (U.Kind);
+                              Reach_Key : constant Unbounded_String :=
+                                (if K = "subunit"
+                                 then To_Unbounded_String (Root_Of_Parent (To_String (U.Parent)))
+                                 else U.Name);
                            begin
-                              if not Edge_Set.Contains (EK) then
-                                 Edge_Set.Include (EK);
-                                 declare
-                                    S : Nat_Vecs.Vector := Succ.Element (VI);
-                                 begin
-                                    S.Append (UI);
-                                    Succ.Replace_Element (VI, S);
-                                 end;
-                                 In_Deg.Replace_Element (UI, In_Deg.Element (UI) + 1);
+                              if Is_Reachable (Reach_Key) then
+                                 Has_Live_NonGen := True;
+                                 exit;
                               end if;
                            end;
                         end if;
-                     end;
+                     end loop;
+                     if Has_Live_NonGen then
+                        Ada.Text_IO.Put_Line (F_Out, To_String (ObjP));
+                     end if;
+                  end;
+               end loop;
+               Ada.Text_IO.Close (F_Out);
+            exception
+               when others =>
+                  if Ada.Text_IO.Is_Open (F_Out) then
+                     Ada.Text_IO.Close (F_Out);
                   end if;
-               end Add_Prereq;
+                  Fail ("binder error: failed to write object list: " & Objs_Out_Path);
+                  return;
+            end;
+         end if;
+
+         -- 4. Emit binder_main.pir with LRM 10.5 topological elaboration order
+         if Pir_Out_Path'Length > 0 then
+            if Length (Chosen_Main) = 0 then
+               Fail ("binder error: no parameterless main procedure found in library");
+               return;
+            end if;
+            declare
+               N     : constant Natural := Natural (ENodes.Length);
+               Done  : Bool_Vecs.Vector;
+               Order : Nat_Vecs.Vector;
+
+               function Can_Reach (Src_I, Dst_I : Natural) return Boolean is
+                  Visited : array (0 .. Natural'Max (0, N)) of Boolean := (others => False);
+                  Queue   : Nat_Vecs.Vector;
+                  Head    : Natural := 0;
+               begin
+                  if Src_I = Dst_I then
+                     return True;
+                  end if;
+                  Visited (Src_I) := True;
+                  Queue.Append (Src_I);
+                  while Head < Natural (Queue.Length) loop
+                     declare
+                        Cur : constant Natural := Queue.Element (Head);
+                     begin
+                        Head := Head + 1;
+                        for Nbr of Succ.Element (Cur) loop
+                           if Nbr = Dst_I then
+                              return True;
+                           elsif not Visited (Nbr) then
+                              Visited (Nbr) := True;
+                              Queue.Append (Nbr);
+                           end if;
+                        end loop;
+                     end;
+                  end loop;
+                  return False;
+               end Can_Reach;
+
+               procedure Add_Soft_Inst_Deps (U_Key : Unbounded_String; Owner_Name : String; Insts : Str_Vecs.Vector) is
+               begin
+                  for G of Insts loop
+                     if To_String (G) /= Owner_Name then
+                        declare
+                           V_Key : constant Unbounded_String := EKey (True, To_String (G));
+                        begin
+                           if EN_Idx.Contains (U_Key) and then EN_Idx.Contains (V_Key) then
+                              declare
+                                 UI : constant Natural := EN_Idx.Element (U_Key);
+                                 VI : constant Natural := EN_Idx.Element (V_Key);
+                              begin
+                                 if UI /= VI and then not Can_Reach (UI, VI) then
+                                    Add_Prereq (U_Key, V_Key);
+                                 end if;
+                              end;
+                           end if;
+                        end;
+                     end if;
+                  end loop;
+               end Add_Soft_Inst_Deps;
 
                function Prio_Less (A, B : Natural) return Boolean is
                   NA : constant ENode := ENodes.Element (A);
@@ -1936,73 +1914,37 @@ package body Lib_Binder is
                end Prio_Less;
             begin
                for I in 0 .. N - 1 loop
-                  declare
-                     Empty_V : Nat_Vecs.Vector;
-                  begin
-                     Succ.Append (Empty_V);
-                     In_Deg.Append (0);
-                     Done.Append (False);
-                  end;
+                  Done.Append (False);
                end loop;
 
-               for P of Graph_Bodies loop
-                  if Specs.Contains (P) or else Is_Support_Pkg (To_String (P)) then
-                     Add_Prereq (EKey (True, To_String (P)), EKey (False, To_String (P)));
-                  else
-                     Add_Prereq (EKey (False, To_String (P)), EKey (True, To_String (P)));
+               -- W8.3: Soft elaboration edges for generic instantiations (elaborate generic body before instantiating unit if acyclic)
+               for C in Specs.Iterate loop
+                  if Is_Reachable (Unit_Maps.Key (C)) then
+                     declare
+                        UN : constant String := To_String (Unit_Maps.Key (C));
+                     begin
+                        Add_Soft_Inst_Deps (EKey (False, UN), UN, Unit_Maps.Element (C).Insts);
+                     end;
                   end if;
                end loop;
 
-               for C in Specs.Iterate loop
-                  declare
-                     UN : constant String := To_String (Unit_Maps.Key (C));
-                     SP : constant Unit_Rec := Unit_Maps.Element (C);
-                     UK : constant Unbounded_String := EKey (False, UN);
-                  begin
-                     if Is_Reachable (Unit_Maps.Key (C)) then
-                        for W of SP.Withs loop
-                           Add_Prereq (UK, EKey (False, To_String (W)));
-                        end loop;
-                        for E of SP.Elabs loop
-                           Add_Prereq (UK, EKey (False, To_String (E)));
-                           Add_Prereq (UK, EKey (True, To_String (E)));
-                        end loop;
-                     end if;
-                  end;
-               end loop;
-
                for C in Bodies.Iterate loop
-                  declare
-                     UN : constant String := To_String (Unit_Maps.Key (C));
-                     BD : constant Unit_Rec := Unit_Maps.Element (C);
-                     UK : constant Unbounded_String := EKey (True, UN);
-                  begin
-                     if Is_Reachable (Unit_Maps.Key (C)) then
-                        for W of BD.Withs loop
-                           Add_Prereq (UK, EKey (False, To_String (W)));
-                        end loop;
-                        for E of BD.Elabs loop
-                           Add_Prereq (UK, EKey (False, To_String (E)));
-                           Add_Prereq (UK, EKey (True, To_String (E)));
-                        end loop;
-                     end if;
-                  end;
+                  if Is_Reachable (Unit_Maps.Key (C)) then
+                     declare
+                        UN : constant String := To_String (Unit_Maps.Key (C));
+                     begin
+                        Add_Soft_Inst_Deps (EKey (True, UN), UN, Unit_Maps.Element (C).Insts);
+                     end;
+                  end if;
                end loop;
 
                for C in Subunits.Iterate loop
                   declare
                      SU    : constant Unit_Rec := Unit_Maps.Element (C);
                      PRoot : constant String := Root_Of_Parent (To_String (SU.Parent));
-                     UK    : constant Unbounded_String := EKey (True, PRoot);
                   begin
                      if Is_Reachable (To_Unbounded_String (PRoot)) then
-                        for W of SU.Withs loop
-                           Add_Prereq (UK, EKey (False, To_String (W)));
-                        end loop;
-                        for E of SU.Elabs loop
-                           Add_Prereq (UK, EKey (False, To_String (E)));
-                           Add_Prereq (UK, EKey (True, To_String (E)));
-                        end loop;
+                        Add_Soft_Inst_Deps (EKey (True, PRoot), PRoot, SU.Insts);
                      end if;
                   end;
                end loop;
@@ -2135,8 +2077,8 @@ package body Lib_Binder is
                      return;
                end;
             end;
-         end;
-      end if;
+         end if;
+      end;
 
       Success := True;
    end Bind_Library;

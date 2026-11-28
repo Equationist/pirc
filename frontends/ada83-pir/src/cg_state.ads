@@ -56,10 +56,7 @@ package Cg_State is
    type Field_Entry is record
       Field_Idx           : Natural := 0;
       In_Union            : Boolean := False;
-      Union_Idx           : Natural := 0;
       Var_Idx             : Natural := 0;
-      Var_Type            : Unbounded_String;
-      Var_Field           : Natural := 0;
       Byte_Offset         : Natural := 0;
       Field_Size          : Natural := 0;
       Has_Explicit_Offset : Boolean := False;
@@ -142,6 +139,10 @@ package Cg_State is
       Is_Emitted     : Boolean := False;
       Is_C_Interface : Boolean := False;
       Elab_Flag      : Unbounded_String;
+      Elab_Is_Local  : Boolean := False;
+      Elab_Owner     : Unsigned_32 := 0;
+      Elab_Cap_Slot  : Natural := 0;
+      Elab_Local_Ptr : Unbounded_String;
    end record;
 
    package Subp_Maps is new Ada.Containers.Hashed_Maps
@@ -204,6 +205,12 @@ package Cg_State is
       Hash            => Hash_U32,
       Equivalent_Keys => "=");
 
+   package U32_U32_Maps is new Ada.Containers.Hashed_Maps
+     (Key_Type        => Unsigned_32,
+      Element_Type    => Unsigned_32,
+      Hash            => Hash_U32,
+      Equivalent_Keys => "=");
+
    package U64_Str_Maps is new Ada.Containers.Hashed_Maps
      (Key_Type        => Unsigned_64,
       Element_Type    => Unbounded_String,
@@ -211,9 +218,9 @@ package Cg_State is
       Equivalent_Keys => "=");
 
    package Str_Map_Maps is new Ada.Containers.Hashed_Maps
-     (Key_Type        => Unsigned_32,
+     (Key_Type        => Unsigned_64,
       Element_Type    => U32_Str_Maps.Map,
-      Hash            => Hash_U32,
+      Hash            => Hash_U64,
       Equivalent_Keys => "=",
       "="             => U32_Str_Maps."=");
 
@@ -317,37 +324,46 @@ package Cg_State is
       Equivalent_Keys => "=");
 
    package Tree_Map_Maps is new Ada.Containers.Hashed_Maps
-     (Key_Type        => Unsigned_32,
+     (Key_Type        => Unsigned_64,
       Element_Type    => Tree_Maps.Map,
-      Hash            => Hash_U32,
+      Hash            => Hash_U64,
       Equivalent_Keys => "=",
       "="             => Tree_Maps."=");
 
    package Var_Map_Maps is new Ada.Containers.Hashed_Maps
-     (Key_Type        => Unsigned_32,
+     (Key_Type        => Unsigned_64,
       Element_Type    => Var_Maps.Map,
-      Hash            => Hash_U32,
+      Hash            => Hash_U64,
       Equivalent_Keys => "=",
       "="             => Var_Maps."=");
 
    package Subp_Map_Maps is new Ada.Containers.Hashed_Maps
-     (Key_Type        => Unsigned_32,
+     (Key_Type        => Unsigned_64,
       Element_Type    => Subp_Maps.Map,
-      Hash            => Hash_U32,
+      Hash            => Hash_U64,
       Equivalent_Keys => "=",
       "="             => Subp_Maps."=");
 
    package Task_Map_Maps is new Ada.Containers.Hashed_Maps
-     (Key_Type        => Unsigned_32,
+     (Key_Type        => Unsigned_64,
       Element_Type    => Task_Maps.Map,
-      Hash            => Hash_U32,
+      Hash            => Hash_U64,
       Equivalent_Keys => "=",
       "="             => Task_Maps."=");
 
    type Cap_Slot_Pair is record
       Cap_Slot     : Natural := 0;
       Con_Cap_Slot : Natural := 0;
+      Var_Key      : Unsigned_32 := 0;
+      Path_Hash    : Unsigned_64 := 0;
    end record;
+
+   type Nested_Gen_Entry is record
+      Gen_Key : Unsigned_32 := 0;
+      Is_Spec : Boolean := False;
+   end record;
+
+   package Nested_Gen_Vecs is new Ada.Containers.Vectors (Natural, Nested_Gen_Entry);
 
    package U64_Cap_Maps is new Ada.Containers.Hashed_Maps
      (Key_Type        => Unsigned_64,
@@ -363,6 +379,7 @@ package Cg_State is
       Align      : Natural := 4;
       Is_Global  : Boolean := False;
       Owner_Subp : Unsigned_32 := 0;
+      Cap_Slot   : Natural := 0;
    end record;
 
    package Saved_Range_Maps is new Ada.Containers.Hashed_Maps
@@ -382,6 +399,7 @@ package Cg_State is
       Aligns     : Saved_Disc_Aligns := (others => 4);
       Is_Global  : Boolean := False;
       Owner_Subp : Unsigned_32 := 0;
+      Cap_Slot   : Natural := 0;
    end record;
 
    package Saved_Disc_Maps is new Ada.Containers.Hashed_Maps
@@ -434,9 +452,11 @@ package Cg_State is
       Gen_Env_Vars     : Var_Map_Maps.Map;  -- captured outer generic body Vars for nested generics
       Gen_Env_Subps    : Subp_Map_Maps.Map; -- captured outer generic body Subps for nested generics
       Gen_Env_Tasks    : Task_Map_Maps.Map; -- captured outer generic body Tasks for nested generics
-      Gen_Cap_Slots    : U64_Cap_Maps.Map;  -- (Inst_Key << 32 | Var_Key) -> parent frame slots for multi-inst local generics
-      Gen_Body_Nested_Gens : U32_Vecs.Vector; -- nested generic keys registered during active outer generic body
+      Gen_Cap_Slots    : U64_Cap_Maps.Map;  -- Gen_Env_Key(Path_Tag, Var_Key) -> parent frame slots for multi-inst local generics
+      Gen_Body_Nested_Gens : Nested_Gen_Vecs.Vector; -- nested generics registered during active outer generic body
       Gen_Elab_Flags   : U32_Str_Maps.Map; -- generic key -> @ada_gelab_... global
+      Gen_Elab_Locals  : U32_Str_Maps.Map; -- generic key -> local alloca i8 ptr in owning subp
+      Gen_Elab_Owners  : U32_U32_Maps.Map; -- generic key -> owning subp key for Gen_Elab_Locals
       Generic_Subst    : Tree_Maps.Map; -- active formal -> actual during generic emission
       Subp_Renames     : Tree_Maps.Map; -- SID -> DN_RENAMES_UNIT (when instant.a leaves SM_UNIT_DESC void)
       Gen_Inst_Tag     : Unbounded_String; -- per-instantiation disambiguator for local subps
@@ -471,6 +491,7 @@ package Cg_State is
       Saved_Type_Discs  : Saved_Disc_Maps.Map;  -- constrained record key -> pre-evaluated disc allocas/globals
       Saved_Expr_Vals   : Saved_Expr_Maps.Map;  -- record comp constraint expr key -> pre-evaluated alloca/global
       Gen_Local_Exc_Tags : U32_Str_Maps.Map;    -- generic-local exception key -> tagged @__ada_exc_... sym
+      Pool_Used_Syms     : U32_Str_Maps.Map;    -- access base type key -> declaring @ada_pool_used... sym
 
       Loops                : Loop_Vecs.Vector;
       Handlers             : Handler_Vecs.Vector;
@@ -635,6 +656,16 @@ package Cg_State is
    -- Helper to get uplevel variable address via static link chain
    function Emit_Var_Addr (Ctx : in out Context; V : Var_Info) return String;
    function Emit_Captured_Slot_Ptr (Ctx : in out Context; Owner_Subp : Unsigned_32; Slot : Integer) return String;
+   function Emit_Parent_Frame_Ptr (Ctx : in out Context; Target_Owner : Unsigned_32) return String;
+
+   -- Unwrap derived/renamed subprogram chains (if a renaming targets an attribute, Attr_Rename is set)
+   procedure Unwrap_Subp_Def
+     (Ctx         : Context;
+      Def         : in out TREE;
+      Attr_Rename : out TREE);
+
+   -- Look up or lazily register an external subprogram (handling pragma INTERFACE(C, ...))
+   function Resolve_Or_Register_Subp (Ctx : in out Context; Def : TREE) return Subp_Info;
 
    -- Get (and register) PIR descriptor struct type for N-dim returned unconstrained array
    function Get_Arr_Desc_Type (Ctx : in out Context; NDims : Natural) return String;
@@ -661,5 +692,8 @@ package Cg_State is
    -- (dynamic constrained arrays are stored inline as Arr_Desc_Size-byte @__ada_arr_desc structs).
    function Elem_Storage_Size (ETI : Type_Info) return Natural;
    function Elem_Storage_Align (ETI : Type_Info) return Natural;
+
+   -- P6-W7.1/W7.2: Collision-free 64-bit key combining active instantiation path tag and AST Tree_Key
+   function Gen_Env_Key (Tag : String; Key : Unsigned_32) return Unsigned_64;
 
 end Cg_State;

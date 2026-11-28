@@ -94,8 +94,6 @@ static __thread pthread_mutex_t *g_io_held_mtx = NULL;
 static __thread int g_io_held_depth = 0;
 static int32_t g_cur_input = 1;
 static int32_t g_cur_output = 2;
-static int32_t *g_cur_input_var = NULL;
-static int32_t *g_cur_output_var = NULL;
 
 static pthread_mutex_t *af_mutex(const AdaFile *af) {
     return &g_file_mtx[(size_t)(af - g_files)];
@@ -221,14 +219,24 @@ static int32_t alloc_slot_locked(void) {
     return 0;
 }
 
+static int32_t lookup_open_slot_locked(int32_t h) {
+    /* Caller holds g_io_table_mtx */
+    if (h <= 0) return 0;
+    int32_t slot = handle_slot(h);
+    uint32_t gen = handle_gen(h);
+    if (slot <= 0 || slot >= ADA_MAX_FILES
+        || !g_files[slot].is_open || !g_files[slot].fp
+        || g_files[slot].gen != gen) {
+        return 0;
+    }
+    return slot;
+}
+
 static AdaFile *acquire_open_file(int32_t h) {
     io_init();
     pthread_mutex_lock(&g_io_table_mtx);
-    int32_t slot = handle_slot(h);
-    uint32_t gen = handle_gen(h);
-    if (h <= 0 || slot <= 0 || slot >= ADA_MAX_FILES
-        || !g_files[slot].is_open || !g_files[slot].fp
-        || g_files[slot].gen != gen) {
+    int32_t slot = lookup_open_slot_locked(h);
+    if (slot == 0) {
         pthread_mutex_unlock(&g_io_table_mtx);
         __ada_raise(__ada_exc_status_error);
     }
@@ -245,7 +253,7 @@ static AdaFile *acquire_target_file(const int32_t *f_ptr, int is_output) {
     io_init();
     int32_t h;
     if (f_ptr) {
-        h = *f_ptr;
+        h = __atomic_load_n(f_ptr, __ATOMIC_ACQUIRE);
     } else {
         pthread_mutex_lock(&g_io_table_mtx);
         h = is_output
@@ -266,7 +274,7 @@ static void release_open_file(AdaFile *af) {
 static int32_t read_handle(const int32_t *f_ptr) {
     io_init();
     if (!f_ptr) return 0;
-    return *f_ptr;
+    return __atomic_load_n(f_ptr, __ATOMIC_ACQUIRE);
 }
 
 static void copy_ada_str(char *dst, size_t dst_cap, const char *src, int32_t len) {
@@ -413,55 +421,100 @@ static int store_full_name(char *dst, size_t cap, const char *cname) {
 }
 
 /* =========================================================================
- * Text_IO: File Management
+ * Text_IO / Binary I/O: Common File Open & Create
  * ========================================================================= */
 
-void __ada_tio_create(int32_t *f_ptr, int32_t mode,
-                      const char *name_p, int32_t name_len,
-                      const char *form_p, int32_t form_len) {
+static void io_open_or_create_common(int32_t *f_ptr, int32_t kind, int32_t mode,
+                                     int is_create,
+                                     const char *name_p, int32_t name_len,
+                                     const char *form_p, int32_t form_len,
+                                     int64_t elem_sz) {
     io_init();
     pthread_mutex_lock(&g_io_table_mtx);
-    int already_open = (f_ptr && *f_ptr != 0);
-    int bad_mode = ((f_ptr == g_cur_input_var && mode != 0) || (f_ptr == g_cur_output_var && mode != 1));
+    int32_t old_h = f_ptr ? __atomic_load_n(f_ptr, __ATOMIC_ACQUIRE) : 0;
+    int already_open = (old_h > 0);
+    int bad_mode = 0;
+    if (kind == ADA_FK_TEXT && old_h < 0) {
+        int32_t prev_h = -old_h;
+        int32_t cur_in = __atomic_load_n(&g_cur_input, __ATOMIC_ACQUIRE);
+        int32_t cur_out = __atomic_load_n(&g_cur_output, __ATOMIC_ACQUIRE);
+        bad_mode = ((prev_h == cur_in && mode != 0) || (prev_h == cur_out && mode != 1));
+    }
     pthread_mutex_unlock(&g_io_table_mtx);
     if (already_open) __ada_raise(__ada_exc_status_error);
     if (bad_mode) __ada_raise(__ada_exc_mode_error);
 
     char cname[ADA_PATH_CAP], full_name[ADA_PATH_CAP], cform[256];
     copy_ada_name(cname, sizeof(cname), name_p, name_len);
+    if (kind != ADA_FK_TEXT && form_len > 0) __ada_raise(__ada_exc_use_error);
     copy_ada_str(cform, sizeof(cform), form_p, form_len);
-    if (cname[0] != '\0' && !store_full_name(full_name, sizeof(full_name), cname)) {
-        __ada_raise(__ada_exc_name_error);
+    if (is_create) {
+        if (cname[0] != '\0' && !store_full_name(full_name, sizeof(full_name), cname)) {
+            __ada_raise(__ada_exc_name_error);
+        }
+    } else {
+        if (cname[0] == '\0' || !store_full_name(full_name, sizeof(full_name), cname)) {
+            __ada_raise(__ada_exc_name_error);
+        }
+        flush_all_open_files();
     }
 
     ensure_free_slot();
     FILE *fp = NULL;
     int is_temp = 0;
-    if (cname[0] == '\0') {
-        fp = open_temp_file(cname, sizeof(cname));
-        is_temp = 1;
-        if (!fp) __ada_raise(__ada_exc_use_error);
-        if (!store_full_name(full_name, sizeof(full_name), cname)) {
-            fclose(fp);
-            unlink(cname);
-            __ada_raise(__ada_exc_use_error);
+    off_t sz = 0;
+    if (is_create) {
+        if (cname[0] == '\0') {
+            fp = open_temp_file(cname, sizeof(cname));
+            is_temp = 1;
+            if (!fp) __ada_raise(__ada_exc_use_error);
+            if (!store_full_name(full_name, sizeof(full_name), cname)) {
+                fclose(fp);
+                unlink(cname);
+                __ada_raise(__ada_exc_use_error);
+            }
+        } else {
+            fp = fopen(cname, "w+b");
+            if (!fp) {
+                if (errno == ENOENT || errno == ENOTDIR || errno == EINVAL || errno == ENAMETOOLONG) {
+                    __ada_raise(__ada_exc_name_error);
+                }
+                __ada_raise(__ada_exc_use_error);
+            }
         }
     } else {
-        fp = fopen(cname, "w+b");
-        if (!fp) {
-            if (errno == ENOENT || errno == ENOTDIR || errno == EINVAL || errno == ENAMETOOLONG) {
-                __ada_raise(__ada_exc_name_error);
+        /* Ada 83 LRM 14.2.1(9): Open requires the external file to already exist! */
+        fp = open_existing_file_safe(cname, mode, kind);
+        if (kind != ADA_FK_TEXT) {
+            if (fseeko(fp, 0, SEEK_END) == 0) {
+                sz = ftello(fp);
+                rewind(fp);
+            } else if (kind == ADA_FK_DIR) {
+                fclose(fp);
+                __ada_raise(__ada_exc_use_error);
             }
-            __ada_raise(__ada_exc_use_error);
         }
     }
 
     pthread_mutex_lock(&g_io_table_mtx);
-    if (f_ptr && *f_ptr != 0) {
+    old_h = f_ptr ? __atomic_load_n(f_ptr, __ATOMIC_ACQUIRE) : 0;
+    if (old_h > 0) {
         pthread_mutex_unlock(&g_io_table_mtx);
         fclose(fp);
         if (is_temp && cname[0] != '\0') unlink(cname);
         __ada_raise(__ada_exc_status_error);
+    }
+    int is_cur_in = 0, is_cur_out = 0;
+    if (kind == ADA_FK_TEXT && old_h < 0) {
+        int32_t prev_h = -old_h;
+        is_cur_in = (prev_h == __atomic_load_n(&g_cur_input, __ATOMIC_ACQUIRE));
+        is_cur_out = (prev_h == __atomic_load_n(&g_cur_output, __ATOMIC_ACQUIRE));
+        if ((is_cur_in && mode != 0) || (is_cur_out && mode != 1)) {
+            pthread_mutex_unlock(&g_io_table_mtx);
+            fclose(fp);
+            if (is_temp && cname[0] != '\0') unlink(cname);
+            __ada_raise(__ada_exc_mode_error);
+        }
     }
     int32_t slot = alloc_slot_locked();
     if (slot == 0) {
@@ -471,7 +524,7 @@ void __ada_tio_create(int32_t *f_ptr, int32_t mode,
         __ada_raise(__ada_exc_use_error);
     }
     AdaFile *af = &g_files[slot];
-    af->kind = ADA_FK_TEXT;
+    af->kind = kind;
     af->is_open = 1;
     af->is_temp = is_temp;
     af->mode = mode;
@@ -479,66 +532,32 @@ void __ada_tio_create(int32_t *f_ptr, int32_t mode,
     af->pb_len = 0;
     strcpy(af->name, full_name);
     strcpy(af->form, cform);
-    af->col = 1;
-    af->line = 1;
-    af->page = 1;
+    if (kind == ADA_FK_TEXT) {
+        af->col = 1;
+        af->line = 1;
+        af->page = 1;
+    } else {
+        af->dir_index = 1;
+        af->elem_sz = elem_sz;
+        af->dir_size = (!is_create && elem_sz > 0 && sz > 0) ? ((int64_t)sz / elem_sz) : 0;
+    }
     int32_t h = make_handle(slot, af->gen);
-    *f_ptr = h;
-    if (f_ptr == g_cur_input_var) __atomic_store_n(&g_cur_input, h, __ATOMIC_RELEASE);
-    if (f_ptr == g_cur_output_var) __atomic_store_n(&g_cur_output, h, __ATOMIC_RELEASE);
+    __atomic_store_n(f_ptr, h, __ATOMIC_RELEASE);
+    if (is_cur_in) __atomic_store_n(&g_cur_input, h, __ATOMIC_RELEASE);
+    if (is_cur_out) __atomic_store_n(&g_cur_output, h, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_io_table_mtx);
+}
+
+void __ada_tio_create(int32_t *f_ptr, int32_t mode,
+                      const char *name_p, int32_t name_len,
+                      const char *form_p, int32_t form_len) {
+    io_open_or_create_common(f_ptr, ADA_FK_TEXT, mode, 1, name_p, name_len, form_p, form_len, 0);
 }
 
 void __ada_tio_open(int32_t *f_ptr, int32_t mode,
                     const char *name_p, int32_t name_len,
                     const char *form_p, int32_t form_len) {
-    io_init();
-    pthread_mutex_lock(&g_io_table_mtx);
-    int already_open = (f_ptr && *f_ptr != 0);
-    int bad_mode = ((f_ptr == g_cur_input_var && mode != 0) || (f_ptr == g_cur_output_var && mode != 1));
-    pthread_mutex_unlock(&g_io_table_mtx);
-    if (already_open) __ada_raise(__ada_exc_status_error);
-    if (bad_mode) __ada_raise(__ada_exc_mode_error);
-
-    char cname[ADA_PATH_CAP], full_name[ADA_PATH_CAP], cform[256];
-    copy_ada_name(cname, sizeof(cname), name_p, name_len);
-    copy_ada_str(cform, sizeof(cform), form_p, form_len);
-    if (cname[0] == '\0' || !store_full_name(full_name, sizeof(full_name), cname)) {
-        __ada_raise(__ada_exc_name_error);
-    }
-    /* Ada 83 LRM 14.2.1(9): Open requires the external file to already exist! */
-    flush_all_open_files();
-    ensure_free_slot();
-    FILE *fp = open_existing_file_safe(cname, mode, ADA_FK_TEXT);
-
-    pthread_mutex_lock(&g_io_table_mtx);
-    if (f_ptr && *f_ptr != 0) {
-        pthread_mutex_unlock(&g_io_table_mtx);
-        fclose(fp);
-        __ada_raise(__ada_exc_status_error);
-    }
-    int32_t slot = alloc_slot_locked();
-    if (slot == 0) {
-        pthread_mutex_unlock(&g_io_table_mtx);
-        fclose(fp);
-        __ada_raise(__ada_exc_use_error);
-    }
-    AdaFile *af = &g_files[slot];
-    af->kind = ADA_FK_TEXT;
-    af->is_open = 1;
-    af->mode = mode;
-    af->fp = fp;
-    af->pb_len = 0;
-    strcpy(af->name, full_name);
-    strcpy(af->form, cform);
-    af->col = 1;
-    af->line = 1;
-    af->page = 1;
-    int32_t h = make_handle(slot, af->gen);
-    *f_ptr = h;
-    if (f_ptr == g_cur_input_var) __atomic_store_n(&g_cur_input, h, __ATOMIC_RELEASE);
-    if (f_ptr == g_cur_output_var) __atomic_store_n(&g_cur_output, h, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&g_io_table_mtx);
+    io_open_or_create_common(f_ptr, ADA_FK_TEXT, mode, 0, name_p, name_len, form_p, form_len, 0);
 }
 
 static void tio_finalize_page(AdaFile *af) {
@@ -566,15 +585,12 @@ static void tio_finalize_page(AdaFile *af) {
     }
 }
 
-void __ada_tio_close(int32_t *f_ptr) {
+static void tio_close_or_delete(int32_t *f_ptr, int is_delete) {
     int32_t h = read_handle(f_ptr);
     io_init();
     pthread_mutex_lock(&g_io_table_mtx);
-    int32_t slot = handle_slot(h);
-    uint32_t gen = handle_gen(h);
-    if (h <= 0 || slot <= 0 || slot >= ADA_MAX_FILES
-        || !g_files[slot].is_open || !g_files[slot].fp
-        || g_files[slot].gen != gen) {
+    int32_t slot = lookup_open_slot_locked(h);
+    if (slot == 0) {
         pthread_mutex_unlock(&g_io_table_mtx);
         __ada_raise(__ada_exc_status_error);
     }
@@ -586,68 +602,51 @@ void __ada_tio_close(int32_t *f_ptr) {
         pthread_mutex_unlock(&g_io_table_mtx);
         __ada_raise(__ada_exc_use_error);
     }
-    char temp_path[ADA_PATH_CAP];
-    temp_path[0] = '\0';
-    if (af->kind == ADA_FK_TEXT) {
+    char unlink_path[ADA_PATH_CAP];
+    unlink_path[0] = '\0';
+    if (!is_delete && af->kind == ADA_FK_TEXT) {
         tio_finalize_page(af);
     }
-    if (af->fp) {
-        fclose(af->fp);
-        af->fp = NULL;
+    if (is_delete || (af->is_temp && af->name[0] != '\0')) {
+        strcpy(unlink_path, af->name);
     }
-    if (af->is_temp && af->name[0] != '\0') {
-        strcpy(temp_path, af->name);
-    }
-    af->is_open = 0;
-    *f_ptr = 0;
-    pthread_mutex_unlock(mtx);
-    pthread_mutex_unlock(&g_io_table_mtx);
-    if (temp_path[0] != '\0') {
-        unlink(temp_path);
-    }
-}
-
-void __ada_tio_delete(int32_t *f_ptr) {
-    int32_t h = read_handle(f_ptr);
-    io_init();
-    pthread_mutex_lock(&g_io_table_mtx);
-    int32_t slot = handle_slot(h);
-    uint32_t gen = handle_gen(h);
-    if (h <= 0 || slot <= 0 || slot >= ADA_MAX_FILES
-        || !g_files[slot].is_open || !g_files[slot].fp
-        || g_files[slot].gen != gen) {
-        pthread_mutex_unlock(&g_io_table_mtx);
-        __ada_raise(__ada_exc_status_error);
-    }
-    AdaFile *af = &g_files[slot];
-    pthread_mutex_t *mtx = &g_file_mtx[slot];
-    pthread_mutex_lock(mtx);
-    if (af->is_std) {
-        pthread_mutex_unlock(mtx);
-        pthread_mutex_unlock(&g_io_table_mtx);
-        __ada_raise(__ada_exc_use_error);
-    }
-    char path[ADA_PATH_CAP];
-    strcpy(path, af->name);
     if (af->fp) {
         fclose(af->fp);
         af->fp = NULL;
     }
     af->is_open = 0;
-    af->pb_len = 0;
-    *f_ptr = 0;
+    if (is_delete) {
+        af->pb_len = 0;
+    }
+    int32_t cur_in = __atomic_load_n(&g_cur_input, __ATOMIC_ACQUIRE);
+    int32_t cur_out = __atomic_load_n(&g_cur_output, __ATOMIC_ACQUIRE);
+    __atomic_store_n(f_ptr, (h == cur_in || h == cur_out) ? -h : 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(mtx);
     pthread_mutex_unlock(&g_io_table_mtx);
-    if (path[0] != '\0') {
-        if (unlink(path) != 0 && errno != ENOENT) {
+    if (unlink_path[0] != '\0') {
+        if (unlink(unlink_path) != 0 && is_delete && errno != ENOENT) {
             __ada_raise(__ada_exc_use_error);
         }
     }
 }
 
+void __ada_tio_close(int32_t *f_ptr) {
+    tio_close_or_delete(f_ptr, 0);
+}
+
+void __ada_tio_delete(int32_t *f_ptr) {
+    tio_close_or_delete(f_ptr, 1);
+}
+
 static void tio_reset_mode_locked(AdaFile *af, int32_t h, int32_t new_mode) {
     if (af->is_std) {
         if (new_mode != af->mode) __ada_raise(__ada_exc_mode_error);
+        af->pb_len = 0;
+        af->line_len = 0;
+        af->page_len = 0;
+        af->col = 1;
+        af->line = 1;
+        af->page = 1;
         return;
     }
     /* Read default handles safely without violating lock order (atomic load) */
@@ -750,10 +749,7 @@ int8_t __ada_tio_is_open(const int32_t *f_ptr) {
     io_init();
     int32_t h = read_handle(f_ptr);
     pthread_mutex_lock(&g_io_table_mtx);
-    int32_t slot = handle_slot(h);
-    uint32_t gen = handle_gen(h);
-    int8_t r = (h > 0 && slot > 0 && slot < ADA_MAX_FILES
-                && g_files[slot].is_open && g_files[slot].gen == gen) ? 1 : 0;
+    int8_t r = (lookup_open_slot_locked(h) > 0) ? 1 : 0;
     pthread_mutex_unlock(&g_io_table_mtx);
     return r;
 }
@@ -765,12 +761,14 @@ int8_t __ada_tio_mode(const int32_t *f_ptr) {
     return m;
 }
 
-const char *__ada_tio_name(const int32_t *f_ptr, int32_t *len_out) {
+static const char *tio_copy_field_to_ss(const int32_t *f_ptr, int is_form, int32_t *len_out) {
     AdaFile *af = acquire_open_file(read_handle(f_ptr));
     char tmp[ADA_PATH_CAP];
-    int32_t n = (int32_t)strlen(af->name);
-    if (n >= ADA_PATH_CAP) n = ADA_PATH_CAP - 1;
-    if (n > 0) memcpy(tmp, af->name, (size_t)n);
+    const char *src = is_form ? af->form : af->name;
+    int32_t cap = is_form ? (int32_t)sizeof(af->form) : ADA_PATH_CAP;
+    int32_t n = (int32_t)strlen(src);
+    if (n >= cap) n = cap - 1;
+    if (n > 0) memcpy(tmp, src, (size_t)n);
     release_open_file(af);
     /* Allocate on secondary stack AFTER releasing af mutex so STORAGE_ERROR never leaks lock! */
     char *p = (char *)__ada_ss_alloc((int64_t)(n > 0 ? n : 1), 1);
@@ -779,17 +777,12 @@ const char *__ada_tio_name(const int32_t *f_ptr, int32_t *len_out) {
     return p;
 }
 
+const char *__ada_tio_name(const int32_t *f_ptr, int32_t *len_out) {
+    return tio_copy_field_to_ss(f_ptr, 0, len_out);
+}
+
 const char *__ada_tio_form(const int32_t *f_ptr, int32_t *len_out) {
-    AdaFile *af = acquire_open_file(read_handle(f_ptr));
-    char tmp[256];
-    int32_t n = (int32_t)strlen(af->form);
-    if (n >= (int32_t)sizeof(tmp)) n = (int32_t)sizeof(tmp) - 1;
-    if (n > 0) memcpy(tmp, af->form, (size_t)n);
-    release_open_file(af);
-    char *p = (char *)__ada_ss_alloc((int64_t)(n > 0 ? n : 1), 1);
-    if (n > 0) memcpy(p, tmp, (size_t)n);
-    *len_out = n;
-    return p;
+    return tio_copy_field_to_ss(f_ptr, 1, len_out);
 }
 
 /* Default input/output file control */
@@ -802,11 +795,8 @@ static void tio_set_default_file(const int32_t *f_ptr, int is_output) {
     io_init();
     int32_t h = read_handle(f_ptr);
     pthread_mutex_lock(&g_io_table_mtx);
-    int32_t slot = handle_slot(h);
-    uint32_t gen = handle_gen(h);
-    if (h <= 0 || slot <= 0 || slot >= ADA_MAX_FILES
-        || !g_files[slot].is_open || !g_files[slot].fp
-        || g_files[slot].gen != gen) {
+    int32_t slot = lookup_open_slot_locked(h);
+    if (slot == 0) {
         pthread_mutex_unlock(&g_io_table_mtx);
         __ada_raise(__ada_exc_status_error);
     }
@@ -817,17 +807,10 @@ static void tio_set_default_file(const int32_t *f_ptr, int is_output) {
         pthread_mutex_unlock(&g_io_table_mtx);
         __ada_raise(__ada_exc_mode_error);
     }
-    int is_std = af->is_std;
     if (is_output) {
-        if (h != __atomic_load_n(&g_cur_output, __ATOMIC_ACQUIRE)) {
-            __atomic_store_n(&g_cur_output, h, __ATOMIC_RELEASE);
-            g_cur_output_var = is_std ? NULL : (int32_t *)f_ptr;
-        }
+        __atomic_store_n(&g_cur_output, h, __ATOMIC_RELEASE);
     } else {
-        if (h != __atomic_load_n(&g_cur_input, __ATOMIC_ACQUIRE)) {
-            __atomic_store_n(&g_cur_input, h, __ATOMIC_RELEASE);
-            g_cur_input_var = is_std ? NULL : (int32_t *)f_ptr;
-        }
+        __atomic_store_n(&g_cur_input, h, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_file_mtx[slot]);
     pthread_mutex_unlock(&g_io_table_mtx);
@@ -1289,6 +1272,32 @@ static int format_int_ada(char *buf, size_t cap, int64_t val, int32_t base) {
     return pos;
 }
 
+static void tio_put_field_locked(AdaFile *af, const char *s, int len,
+                                 int64_t pad, int left_justify,
+                                 int lower_ident, char *heap_to_free) {
+    int64_t tot = pad + (int64_t)len;
+    if (af->line_len > 0 && tot > (int64_t)af->line_len) {
+        free(heap_to_free);
+        __ada_raise(__ada_exc_layout_error);
+    }
+    if (af->line_len > 0 && af->col > 1 && af->col - 1 + tot > (int64_t)af->line_len) {
+        tio_write_nl(af);
+    }
+    if (!left_justify) {
+        for (int64_t i = 0; i < pad; ++i) tio_put_one(af, ' ');
+    }
+    for (int i = 0; i < len; ++i) {
+        char c = s[i];
+        if (lower_ident && c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        tio_put_one(af, c);
+    }
+    if (left_justify) {
+        for (int64_t i = 0; i < pad; ++i) tio_put_one(af, ' ');
+    }
+    free(heap_to_free);
+    tio_flush_out(af);
+}
+
 void __ada_tio_put_i64(const int32_t *f_ptr, int64_t val, int32_t width, int32_t base) {
     if (width < 0) __ada_raise(__ada_exc_constraint_error);
     AdaFile *af = acquire_target_file(f_ptr, 1);
@@ -1296,16 +1305,7 @@ void __ada_tio_put_i64(const int32_t *f_ptr, int64_t val, int32_t width, int32_t
     char num[128];
     int nlen = format_int_ada(num, sizeof(num), val, base);
     int64_t pad = ((int64_t)width > (int64_t)nlen) ? ((int64_t)width - (int64_t)nlen) : 0;
-    int64_t tot = pad + (int64_t)nlen;
-    if (af->line_len > 0 && tot > (int64_t)af->line_len) {
-        __ada_raise(__ada_exc_layout_error);
-    }
-    if (af->line_len > 0 && af->col > 1 && af->col - 1 + tot > (int64_t)af->line_len) {
-        tio_write_nl(af);
-    }
-    for (int64_t i = 0; i < pad; ++i) tio_put_one(af, ' ');
-    for (int i = 0; i < nlen; ++i) tio_put_one(af, num[i]);
-    tio_flush_out(af);
+    tio_put_field_locked(af, num, nlen, pad, 0, 0, NULL);
     release_open_file(af);
 }
 
@@ -1385,64 +1385,19 @@ static int lex_skip_leading(LexSrc *s) {
     }
 }
 
-/* P3-6.15: Read Ada decimal digits (with single internal '_') into out[] (without '_').
- * When strip_lz != 0, strips leading '0's (keeping one '0' if all zeros).
- * Sets *overflow_out = extra significant digits dropped beyond max_out - 1.
- * Sets *lz_out = number of leading zeros skipped (useful for fractional parts).
- * Returns stored digit count >= 0 (at least 1 if any digit read), or -1 on bad underscore. */
-static int lex_dec_digits_ex(LexSrc *s, char *out, int max_out, int strip_lz, int *overflow_out, int *lz_out) {
+/* Unified Ada decimal/based digit scanner (single internal '_', optional leading-zero stripping).
+ * When allow_hex == 0, stops before 'A'..'F' (so 'E' starts exponent);
+ * when allow_hex != 0, consumes any hex digit and returns -1 if digit >= base. */
+static int lex_digits_ex(LexSrc *s, int base, int allow_hex,
+                         char *out, int max_out, int strip_lz,
+                         int *overflow_out, int *lz_out) {
     int n = 0;
     int seen_any = 0;
     int seen_nz = 0;
     int extra = 0;
     int lz = 0;
     int c = lex_peek(s);
-    if (c < '0' || c > '9') {
-        if (overflow_out) *overflow_out = 0;
-        if (lz_out) *lz_out = 0;
-        return 0;
-    }
-    for (;;) {
-        c = lex_peek(s);
-        if (c >= '0' && c <= '9') {
-            lex_get(s);
-            seen_any = 1;
-            if (strip_lz && !seen_nz) {
-                if (c == '0') {
-                    lz++;
-                    continue;
-                }
-                seen_nz = 1;
-            }
-            if (n < max_out - 1) out[n++] = (char)c;
-            else extra++;
-        } else if (c == '_') {
-            lex_get(s);
-            int nx = lex_peek(s);
-            if (nx < '0' || nx > '9') return -1;
-        } else {
-            break;
-        }
-    }
-    if (seen_any && n == 0 && max_out > 1) {
-        out[n++] = '0';
-    }
-    out[n] = '\0';
-    if (overflow_out) *overflow_out = extra;
-    if (lz_out) *lz_out = lz;
-    return n;
-}
-
-/* P3-6.15: Read Ada based digits (0..base-1, single internal '_') into out[] (without '_').
- * Strips leading zeros when strip_lz != 0; records dropped digits & skipped leading zeros. */
-static int lex_based_digits_ex(LexSrc *s, int base, char *out, int max_out, int strip_lz, int *overflow_out, int *lz_out) {
-    int n = 0;
-    int seen_any = 0;
-    int seen_nz = 0;
-    int extra = 0;
-    int lz = 0;
-    int c = lex_peek(s);
-    int dv = ada_digit_val(c);
+    int dv = allow_hex ? ada_digit_val(c) : ((c >= '0' && c <= '9') ? (c - '0') : -1);
     if (dv < 0) {
         if (overflow_out) *overflow_out = 0;
         if (lz_out) *lz_out = 0;
@@ -1450,7 +1405,7 @@ static int lex_based_digits_ex(LexSrc *s, int base, char *out, int max_out, int 
     }
     for (;;) {
         c = lex_peek(s);
-        dv = ada_digit_val(c);
+        dv = allow_hex ? ada_digit_val(c) : ((c >= '0' && c <= '9') ? (c - '0') : -1);
         if (dv >= 0) {
             lex_get(s);
             if (dv >= base) return -1;
@@ -1467,7 +1422,8 @@ static int lex_based_digits_ex(LexSrc *s, int base, char *out, int max_out, int 
         } else if (c == '_') {
             lex_get(s);
             int nx = lex_peek(s);
-            if (ada_digit_val(nx) < 0) return -1;
+            int ndv = allow_hex ? ada_digit_val(nx) : ((nx >= '0' && nx <= '9') ? (nx - '0') : -1);
+            if (ndv < 0) return -1;
         } else {
             break;
         }
@@ -1481,7 +1437,52 @@ static int lex_based_digits_ex(LexSrc *s, int base, char *out, int max_out, int 
     return n;
 }
 
-static int lex_parse_i64_core(LexSrc *s, int require_all, int64_t *out_val) {
+static int64_t lex_decode_clamped_u(const char *digits, int n, int ovf, int64_t cap) {
+    if (ovf > 0) return cap;
+    int64_t v = 0;
+    for (int i = 0; i < n && v < cap; ++i) {
+        v = v * 10 + (digits[i] - '0');
+        if (v > cap) v = cap;
+    }
+    return v;
+}
+
+/* Parse optional Ada exponent `E [+|-] digits`. Returns 1 on success (or absent), 0 on syntax error. */
+static int lex_parse_exponent(LexSrc *s, int allow_neg, int64_t cap, int64_t *out_exp) {
+    *out_exp = 0;
+    int c = lex_peek(s);
+    if (c != 'E' && c != 'e') return 1;
+    lex_get(s);
+    int eneg = 0;
+    c = lex_peek(s);
+    if (c == '+') {
+        lex_get(s);
+    } else if (c == '-') {
+        lex_get(s);
+        eneg = 1;
+    }
+    char ed[64];
+    int ovfe = 0;
+    int ne = lex_digits_ex(s, 10, 0, ed, (int)sizeof(ed), 1, &ovfe, NULL);
+    if ((!allow_neg && eneg) || ne <= 0) return 0;
+    int64_t expv = lex_decode_clamped_u(ed, ne, ovfe, cap);
+    *out_exp = eneg ? -expv : expv;
+    return 1;
+}
+
+static double accumulate_based_frac(const char *bf, int nbf, int base) {
+    double frac = 0.0;
+    double scale = 1.0 / (double)base;
+    int fkeep = (nbf > 64) ? 64 : nbf;
+    for (int i = 0; i < fkeep; ++i) {
+        frac += (double)ada_digit_val((unsigned char)bf[i]) * scale;
+        scale /= (double)base;
+    }
+    return frac;
+}
+
+static int lex_parse_i64_core(LexSrc *s, int require_all, void *out_ptr) {
+    int64_t *out_val = (int64_t *)out_ptr;
     int neg = 0;
     int c = lex_peek(s);
     if (c == '+' || c == '-') {
@@ -1490,7 +1491,7 @@ static int lex_parse_i64_core(LexSrc *s, int require_all, int64_t *out_val) {
     }
     char d1[128];
     int ovf1 = 0;
-    int n1 = lex_dec_digits_ex(s, d1, (int)sizeof(d1), 1, &ovf1, NULL);
+    int n1 = lex_digits_ex(s, 10, 0, d1, (int)sizeof(d1), 1, &ovf1, NULL);
     if (n1 <= 0) return 0;
 
     uint64_t mag = 0;
@@ -1499,19 +1500,11 @@ static int lex_parse_i64_core(LexSrc *s, int require_all, int64_t *out_val) {
     if (c == '#' || c == ':') {
         int delim = c;
         lex_get(s);
-        /* Compute base */
-        int b = 0;
-        if (ovf1 > 0) b = 100;
-        else {
-            for (int i = 0; i < n1; ++i) {
-                b = b * 10 + (d1[i] - '0');
-                if (b > 100) b = 100;
-            }
-        }
+        int b = (int)lex_decode_clamped_u(d1, n1, ovf1, 100);
         char bd[128];
         int ovfb = 0;
         /* Consume full based-literal extended digits + closing delimiter before validating base (LRM 14.3.7(7), CE3704N) */
-        int nb = lex_based_digits_ex(s, 16, bd, (int)sizeof(bd), 1, &ovfb, NULL);
+        int nb = lex_digits_ex(s, 16, 1, bd, (int)sizeof(bd), 1, &ovfb, NULL);
         int had_delim = 0;
         if (lex_peek(s) == delim) {
             lex_get(s);
@@ -1535,32 +1528,12 @@ static int lex_parse_i64_core(LexSrc *s, int require_all, int64_t *out_val) {
         }
     }
 
-    /* Optional exponent: E [+] digits (negative exponent illegal for integer literal) */
-    c = lex_peek(s);
-    if (c == 'E' || c == 'e') {
-        lex_get(s);
-        int neg_exp = 0;
-        c = lex_peek(s);
-        if (c == '+') {
-            lex_get(s);
-        } else if (c == '-') {
-            lex_get(s);
-            neg_exp = 1;
-        }
-        char ed[64];
-        int ovfe = 0;
-        int ne = lex_dec_digits_ex(s, ed, (int)sizeof(ed), 1, &ovfe, NULL);
-        if (neg_exp || ne <= 0) return 0;
-        int64_t expv = ovfe > 0 ? 1000 : 0;
-        for (int i = 0; i < ne && expv < 1000; ++i) {
-            expv = expv * 10 + (ed[i] - '0');
-            if (expv > 1000) expv = 1000;
-        }
-        if (mag > 0) {
-            for (int64_t k = 0; k < expv; ++k) {
-                if (mag > UINT64_MAX / (uint64_t)base) return 0;
-                mag *= (uint64_t)base;
-            }
+    int64_t expv = 0;
+    if (!lex_parse_exponent(s, 0, 1000, &expv)) return 0;
+    if (mag > 0) {
+        for (int64_t k = 0; k < expv; ++k) {
+            if (mag > UINT64_MAX / (uint64_t)base) return 0;
+            mag *= (uint64_t)base;
         }
     }
 
@@ -1616,7 +1589,8 @@ static double ada_scale_base(double val, int base, int64_t expv) {
     return val;
 }
 
-static int lex_parse_f64_core(LexSrc *s, int require_all, double *out_val) {
+static int lex_parse_f64_core(LexSrc *s, int require_all, void *out_ptr) {
+    double *out_val = (double *)out_ptr;
     int neg = 0;
     int c = lex_peek(s);
     if (c == '+' || c == '-') {
@@ -1625,7 +1599,7 @@ static int lex_parse_f64_core(LexSrc *s, int require_all, double *out_val) {
     }
     char d1[256];
     int ovf1 = 0;
-    int n1 = lex_dec_digits_ex(s, d1, (int)sizeof(d1), 1, &ovf1, NULL);
+    int n1 = lex_digits_ex(s, 10, 0, d1, (int)sizeof(d1), 1, &ovf1, NULL);
     if (n1 <= 0) return 0;
 
     double val = 0.0;
@@ -1634,91 +1608,43 @@ static int lex_parse_f64_core(LexSrc *s, int require_all, double *out_val) {
     if (c == '#' || c == ':') {
         int delim = c;
         lex_get(s);
-        int b = 0;
-        if (ovf1 > 0) b = 100;
-        else {
-            for (int i = 0; i < n1; ++i) {
-                b = b * 10 + (d1[i] - '0');
-                if (b > 100) b = 100;
-            }
-        }
-        if (b < 2 || b > 16) return 0;
-        base = b;
+        int b = (int)lex_decode_clamped_u(d1, n1, ovf1, 100);
+        int scan_base = (b >= 2 && b <= 16) ? b : 16;
         char bi[256], bf[256];
         int ovf_bi = 0, lz_bf = 0;
-        int nbi = lex_based_digits_ex(s, base, bi, (int)sizeof(bi), 1, &ovf_bi, NULL);
+        /* Consume based-literal digits, point, and closing delimiter before rejecting invalid base (LRM 14.3.8(7)) */
+        int nbi = lex_digits_ex(s, scan_base, 1, bi, (int)sizeof(bi), 1, &ovf_bi, NULL);
         if (nbi <= 0) return 0;
         if (lex_peek(s) != '.') return 0;
         lex_get(s);
-        int nbf = lex_based_digits_ex(s, base, bf, (int)sizeof(bf), 1, NULL, &lz_bf);
+        int nbf = lex_digits_ex(s, scan_base, 1, bf, (int)sizeof(bf), 1, NULL, &lz_bf);
         if (nbf <= 0) return 0;
         if (lex_peek(s) != delim) return 0;
         lex_get(s);
+        if (b < 2 || b > 16) return 0;
+        base = b;
         int int_zero = (nbi == 1 && bi[0] == '0' && ovf_bi == 0);
         int64_t exp_adj = 0;
         if (!int_zero) {
-            /* Keep significant digits without intermediate overflow: accumulate normalized mantissa */
             int keep = (nbi > 64) ? 64 : nbi;
             for (int i = 0; i < keep; ++i) {
                 val = val * (double)base + (double)ada_digit_val((unsigned char)bi[i]);
             }
             exp_adj = (int64_t)(nbi - keep) + (int64_t)ovf_bi;
-            if (exp_adj == 0) {
-                double frac = 0.0, scale = 1.0 / (double)base;
-                if (lz_bf == 0) {
-                    int fkeep = (nbf > 64) ? 64 : nbf;
-                    for (int i = 0; i < fkeep; ++i) {
-                        frac += (double)ada_digit_val((unsigned char)bf[i]) * scale;
-                        scale /= (double)base;
-                    }
-                    val += frac;
-                } else if (lz_bf < 64) {
-                    double frac2 = 0.0;
-                    int fkeep = (nbf > 64) ? 64 : nbf;
-                    for (int i = 0; i < fkeep; ++i) {
-                        frac2 += (double)ada_digit_val((unsigned char)bf[i]) * scale;
-                        scale /= (double)base;
-                    }
-                    val += ada_scale_base(frac2, base, -(int64_t)lz_bf);
-                }
+            if (exp_adj == 0 && lz_bf < 64) {
+                double frac = accumulate_based_frac(bf, nbf, base);
+                val += (lz_bf == 0) ? frac : ada_scale_base(frac, base, -(int64_t)lz_bf);
             }
         } else {
-            /* Integer part is zero: accumulate significant fractional digits, deferring -lz_bf */
-            int fkeep = (nbf > 64) ? 64 : nbf;
-            double scale = 1.0 / (double)base;
-            for (int i = 0; i < fkeep; ++i) {
-                val += (double)ada_digit_val((unsigned char)bf[i]) * scale;
-                scale /= (double)base;
-            }
+            val = accumulate_based_frac(bf, nbf, base);
             if (val != 0.0) {
                 exp_adj = -(int64_t)lz_bf;
             }
         }
-        /* Optional exponent */
         int64_t expv = 0;
-        c = lex_peek(s);
-        if (c == 'E' || c == 'e') {
-            lex_get(s);
-            int eneg = 0;
-            c = lex_peek(s);
-            if (c == '+' || c == '-') {
-                eneg = (c == '-');
-                lex_get(s);
-            }
-            char ed[64];
-            int ovfe = 0;
-            int ne = lex_dec_digits_ex(s, ed, (int)sizeof(ed), 1, &ovfe, NULL);
-            if (ne <= 0) return 0;
-            expv = ovfe > 0 ? 50000 : 0;
-            for (int i = 0; i < ne && expv < 50000; ++i) {
-                expv = expv * 10 + (ed[i] - '0');
-                if (expv > 50000) expv = 50000;
-            }
-            if (eneg) expv = -expv;
-        }
+        if (!lex_parse_exponent(s, 1, 50000, &expv)) return 0;
         if (val != 0.0) {
-            int64_t net_exp = expv + exp_adj;
-            val = ada_scale_base(val, base, net_exp);
+            val = ada_scale_base(val, base, expv + exp_adj);
         }
         if (neg) val = -val;
     } else {
@@ -1728,40 +1654,17 @@ static int lex_parse_f64_core(LexSrc *s, int require_all, double *out_val) {
         char d2[256];
         int lz2 = 0;
         int int_is_zero = (n1 == 1 && d1[0] == '0' && ovf1 == 0);
-        int n2 = lex_dec_digits_ex(s, d2, (int)sizeof(d2), int_is_zero ? 1 : 0, NULL, &lz2);
+        int n2 = lex_digits_ex(s, 10, 0, d2, (int)sizeof(d2), int_is_zero ? 1 : 0, NULL, &lz2);
         if (n2 <= 0) return 0;
 
-        int64_t exp_adj = (int64_t)ovf1;
-        if (int_is_zero) {
-            exp_adj -= (int64_t)lz2;
-        }
+        int64_t exp_adj = (int64_t)ovf1 - (int_is_zero ? (int64_t)lz2 : 0);
         int64_t expv = 0;
-        c = lex_peek(s);
-        if (c == 'E' || c == 'e') {
-            lex_get(s);
-            int eneg = 0;
-            c = lex_peek(s);
-            if (c == '+' || c == '-') {
-                eneg = (c == '-');
-                lex_get(s);
-            }
-            char ed[64];
-            int ovfe = 0;
-            int ne = lex_dec_digits_ex(s, ed, (int)sizeof(ed), 1, &ovfe, NULL);
-            if (ne <= 0) return 0;
-            expv = ovfe > 0 ? 100000 : 0;
-            for (int i = 0; i < ne && expv < 100000; ++i) {
-                expv = expv * 10 + (ed[i] - '0');
-                if (expv > 100000) expv = 100000;
-            }
-            if (eneg) expv = -expv;
-        }
+        if (!lex_parse_exponent(s, 1, 100000, &expv)) return 0;
         int64_t tot_exp = expv + exp_adj;
         if (tot_exp > 100000) tot_exp = 100000;
         if (tot_exp < -100000) tot_exp = -100000;
         char numbuf[640];
         if (ovf1 > 0) {
-            /* Significant integer digits overflowed buffer: scale by 10^tot_exp directly */
             snprintf(numbuf, sizeof(numbuf), "%s%sE%" PRId64, neg ? "-" : "", d1, tot_exp);
         } else if (int_is_zero) {
             snprintf(numbuf, sizeof(numbuf), "%s0.%sE%" PRId64, neg ? "-" : "", d2, tot_exp);
@@ -1780,7 +1683,6 @@ static int lex_parse_f64_core(LexSrc *s, int require_all, double *out_val) {
         if (lex_peek(s) != EOF) return 0;
     }
 
-    /* Reject NaN / Inf */
     if (!(val == val) || (val - val != 0.0)) return 0;
     *out_val = val;
     return 1;
@@ -1832,11 +1734,13 @@ static int32_t lex_read_fixed_width_alloc(AdaFile *af, int32_t width,
     return (int32_t)n;
 }
 
-int64_t __ada_tio_get_i64(const int32_t *f_ptr, int32_t width) {
+typedef int (*AdaLexParseFn)(LexSrc *s, int require_all, void *out_val);
+
+static void tio_get_lexed(const int32_t *f_ptr, int32_t width,
+                          AdaLexParseFn parse_fn, void *out_val) {
     if (width < 0) __ada_raise(__ada_exc_constraint_error);
     AdaFile *af = acquire_target_file(f_ptr, 0);
     if (af->mode != 0) __ada_raise(__ada_exc_mode_error);
-    int64_t val = 0;
     if (width > 0) {
         char sbuf[256];
         char *buf = sbuf;
@@ -1846,18 +1750,23 @@ int64_t __ada_tio_get_i64(const int32_t *f_ptr, int32_t width) {
             __ada_raise(__ada_exc_end_error);
         }
         LexSrc s = { NULL, buf, 0, n };
-        int ok = lex_skip_leading(&s) && lex_parse_i64_core(&s, 1, &val);
+        int ok = lex_skip_leading(&s) && parse_fn(&s, 1, out_val);
         if (buf != sbuf) free(buf);
         if (!ok) __ada_raise(__ada_exc_data_error);
         release_open_file(af);
-        return val;
+        return;
     }
     LexSrc s = { af, NULL, 0, 0 };
     if (!lex_skip_leading(&s)) __ada_raise(__ada_exc_end_error);
-    if (!lex_parse_i64_core(&s, 0, &val)) {
+    if (!parse_fn(&s, 0, out_val)) {
         __ada_raise(__ada_exc_data_error);
     }
     release_open_file(af);
+}
+
+int64_t __ada_tio_get_i64(const int32_t *f_ptr, int32_t width) {
+    int64_t val = 0;
+    tio_get_lexed(f_ptr, width, lex_parse_i64_core, &val);
     return val;
 }
 
@@ -1914,29 +1823,37 @@ static char *format_f64_raw_alloc(double val, int32_t aft, int32_t exp_digits, i
     return raw;
 }
 
+static int64_t format_f64_min_len(double val, int32_t fore, int32_t aft, int32_t exp_digits) {
+    int64_t min_before = (val < 0.0) ? 2 : 1;
+    if ((int64_t)fore > min_before) min_before = (int64_t)fore;
+    int64_t eff_aft = (aft < 1) ? 1 : (int64_t)aft;
+    int64_t min_exp = 0;
+    if (exp_digits > 0) {
+        int64_t min_w = (exp_digits > 1) ? ((int64_t)exp_digits - 1) : 1;
+        min_exp = 2 + min_w;
+    }
+    return min_before + 1 + eff_aft + min_exp;
+}
+
 void __ada_tio_put_f64(const int32_t *f_ptr, double val, int32_t fore, int32_t aft, int32_t exp_digits) {
     if (fore < 0 || aft < 0 || exp_digits < 0) __ada_raise(__ada_exc_constraint_error);
     AdaFile *af = acquire_target_file(f_ptr, 1);
     if (af->mode != 1) __ada_raise(__ada_exc_mode_error);
+    if (af->line_len > 0 && format_f64_min_len(val, fore, aft, exp_digits) > (int64_t)af->line_len) {
+        __ada_raise(__ada_exc_layout_error);
+    }
     int rlen = 0, before_dot = 0;
     char *raw = format_f64_raw_alloc(val, aft, exp_digits, &rlen, &before_dot);
     int64_t pad = ((int64_t)fore > (int64_t)before_dot) ? ((int64_t)fore - (int64_t)before_dot) : 0;
-    int64_t tot = pad + (int64_t)rlen;
-    if (af->line_len > 0 && tot > (int64_t)af->line_len) {
-        free(raw);
-        __ada_raise(__ada_exc_layout_error);
-    }
-    if (af->line_len > 0 && af->col > 1 && af->col - 1 + tot > (int64_t)af->line_len) {
-        tio_write_nl(af);
-    }
-    for (int64_t i = 0; i < pad; ++i) tio_put_one(af, ' ');
-    for (int i = 0; i < rlen; ++i) tio_put_one(af, raw[i]);
-    free(raw);
-    tio_flush_out(af);
+    tio_put_field_locked(af, raw, rlen, pad, 0, 0, raw);
     release_open_file(af);
 }
 
 void __ada_tio_put_f64_str(char *dst, int32_t dst_len, double val, int32_t aft, int32_t exp_digits) {
+    if (aft < 0 || exp_digits < 0) __ada_raise(__ada_exc_constraint_error);
+    if (format_f64_min_len(val, 0, aft, exp_digits) > (int64_t)dst_len) {
+        __ada_raise(__ada_exc_layout_error);
+    }
     int rlen = 0, before_dot = 0;
     char *raw = format_f64_raw_alloc(val, aft, exp_digits, &rlen, &before_dot);
     if (rlen > dst_len) {
@@ -1950,31 +1867,8 @@ void __ada_tio_put_f64_str(char *dst, int32_t dst_len, double val, int32_t aft, 
 }
 
 double __ada_tio_get_f64(const int32_t *f_ptr, int32_t width) {
-    if (width < 0) __ada_raise(__ada_exc_constraint_error);
-    AdaFile *af = acquire_target_file(f_ptr, 0);
-    if (af->mode != 0) __ada_raise(__ada_exc_mode_error);
     double val = 0.0;
-    if (width > 0) {
-        char sbuf[256];
-        char *buf = sbuf;
-        int32_t n = lex_read_fixed_width_alloc(af, width, sbuf, sizeof(sbuf), &buf);
-        if (n < 0) {
-            if (buf != sbuf) free(buf);
-            __ada_raise(__ada_exc_end_error);
-        }
-        LexSrc s = { NULL, buf, 0, n };
-        int ok = lex_skip_leading(&s) && lex_parse_f64_core(&s, 1, &val);
-        if (buf != sbuf) free(buf);
-        if (!ok) __ada_raise(__ada_exc_data_error);
-        release_open_file(af);
-        return val;
-    }
-    LexSrc s = { af, NULL, 0, 0 };
-    if (!lex_skip_leading(&s)) __ada_raise(__ada_exc_end_error);
-    if (!lex_parse_f64_core(&s, 0, &val)) {
-        __ada_raise(__ada_exc_data_error);
-    }
-    release_open_file(af);
+    tio_get_lexed(f_ptr, width, lex_parse_f64_core, &val);
     return val;
 }
 
@@ -1996,20 +1890,7 @@ void __ada_tio_put_enum(const int32_t *f_ptr, const char *lit, int32_t width, in
     int nlen = lit ? (int)strlen(lit) : 0;
     int is_char = (nlen == 3 && lit[0] == '\'' && lit[2] == '\'');
     int64_t pad = ((int64_t)width > (int64_t)nlen) ? ((int64_t)width - (int64_t)nlen) : 0;
-    int64_t tot = (int64_t)nlen + pad;
-    if (af->line_len > 0 && tot > (int64_t)af->line_len) {
-        __ada_raise(__ada_exc_layout_error);
-    }
-    if (af->line_len > 0 && af->col > 1 && af->col - 1 + tot > (int64_t)af->line_len) {
-        tio_write_nl(af);
-    }
-    for (int i = 0; i < nlen; ++i) {
-        char c = lit[i];
-        if (!is_char && lower_case && c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-        tio_put_one(af, c);
-    }
-    for (int64_t i = 0; i < pad; ++i) tio_put_one(af, ' ');
-    tio_flush_out(af);
+    tio_put_field_locked(af, lit ? lit : "", nlen, pad, 1, (!is_char && lower_case), NULL);
     release_open_file(af);
 }
 
@@ -2140,114 +2021,13 @@ int32_t __ada_tio_get_enum_str(const char *src, int32_t first, int32_t len,
 void __ada_bio_create(int32_t *f_ptr, int32_t kind, int32_t mode,
                       const char *name_p, int32_t name_len,
                       const char *form_p, int32_t form_len, int64_t elem_sz) {
-    io_init();
-    if (read_handle(f_ptr) != 0) __ada_raise(__ada_exc_status_error);
-    char cname[ADA_PATH_CAP], full_name[ADA_PATH_CAP], cform[256];
-    copy_ada_name(cname, sizeof(cname), name_p, name_len);
-    if (form_len > 0) __ada_raise(__ada_exc_use_error);
-    copy_ada_str(cform, sizeof(cform), form_p, form_len);
-    if (cname[0] != '\0' && !store_full_name(full_name, sizeof(full_name), cname)) {
-        __ada_raise(__ada_exc_name_error);
-    }
-    ensure_free_slot();
-    FILE *fp = NULL;
-    int is_temp = 0;
-    if (cname[0] == '\0') {
-        fp = open_temp_file(cname, sizeof(cname));
-        is_temp = 1;
-        if (!fp) __ada_raise(__ada_exc_use_error);
-        if (!store_full_name(full_name, sizeof(full_name), cname)) {
-            fclose(fp);
-            unlink(cname);
-            __ada_raise(__ada_exc_use_error);
-        }
-    } else {
-        fp = fopen(cname, "w+b");
-        if (!fp) {
-            if (errno == ENOENT || errno == ENOTDIR || errno == EINVAL || errno == ENAMETOOLONG) __ada_raise(__ada_exc_name_error);
-            __ada_raise(__ada_exc_use_error);
-        }
-    }
-    pthread_mutex_lock(&g_io_table_mtx);
-    if (f_ptr && *f_ptr != 0) {
-        pthread_mutex_unlock(&g_io_table_mtx);
-        fclose(fp);
-        if (is_temp && cname[0] != '\0') unlink(cname);
-        __ada_raise(__ada_exc_status_error);
-    }
-    int32_t slot = alloc_slot_locked();
-    if (slot == 0) {
-        pthread_mutex_unlock(&g_io_table_mtx);
-        fclose(fp);
-        if (is_temp && cname[0] != '\0') unlink(cname);
-        __ada_raise(__ada_exc_use_error);
-    }
-    AdaFile *af = &g_files[slot];
-    af->kind = kind;
-    af->is_open = 1;
-    af->is_temp = is_temp;
-    af->mode = mode;
-    af->fp = fp;
-    af->pb_len = 0;
-    strcpy(af->name, full_name);
-    strcpy(af->form, cform);
-    af->dir_index = 1;
-    af->dir_size = 0;
-    af->elem_sz = elem_sz;
-    *f_ptr = make_handle(slot, af->gen);
-    pthread_mutex_unlock(&g_io_table_mtx);
+    io_open_or_create_common(f_ptr, kind, mode, 1, name_p, name_len, form_p, form_len, elem_sz);
 }
 
 void __ada_bio_open(int32_t *f_ptr, int32_t kind, int32_t mode,
                     const char *name_p, int32_t name_len,
                     const char *form_p, int32_t form_len, int64_t elem_sz) {
-    io_init();
-    if (read_handle(f_ptr) != 0) __ada_raise(__ada_exc_status_error);
-    char cname[ADA_PATH_CAP], full_name[ADA_PATH_CAP], cform[256];
-    copy_ada_name(cname, sizeof(cname), name_p, name_len);
-    if (form_len > 0) __ada_raise(__ada_exc_use_error);
-    copy_ada_str(cform, sizeof(cform), form_p, form_len);
-    if (cname[0] == '\0' || !store_full_name(full_name, sizeof(full_name), cname)) {
-        __ada_raise(__ada_exc_name_error);
-    }
-    flush_all_open_files();
-    ensure_free_slot();
-    FILE *fp = open_existing_file_safe(cname, mode, kind);
-
-    off_t sz = 0;
-    if (fseeko(fp, 0, SEEK_END) == 0) {
-        sz = ftello(fp);
-        rewind(fp);
-    } else if (kind == ADA_FK_DIR) {
-        fclose(fp);
-        __ada_raise(__ada_exc_use_error);
-    }
-
-    pthread_mutex_lock(&g_io_table_mtx);
-    if (f_ptr && *f_ptr != 0) {
-        pthread_mutex_unlock(&g_io_table_mtx);
-        fclose(fp);
-        __ada_raise(__ada_exc_status_error);
-    }
-    int32_t slot = alloc_slot_locked();
-    if (slot == 0) {
-        pthread_mutex_unlock(&g_io_table_mtx);
-        fclose(fp);
-        __ada_raise(__ada_exc_use_error);
-    }
-    AdaFile *af = &g_files[slot];
-    af->kind = kind;
-    af->is_open = 1;
-    af->mode = mode;
-    af->fp = fp;
-    af->pb_len = 0;
-    strcpy(af->name, full_name);
-    strcpy(af->form, cform);
-    af->dir_index = 1;
-    af->elem_sz = elem_sz;
-    af->dir_size = (elem_sz > 0 && sz > 0) ? ((int64_t)sz / elem_sz) : 0;
-    *f_ptr = make_handle(slot, af->gen);
-    pthread_mutex_unlock(&g_io_table_mtx);
+    io_open_or_create_common(f_ptr, kind, mode, 0, name_p, name_len, form_p, form_len, elem_sz);
 }
 
 /* P3-6.18: Safe temp-buffered fread so END_ERROR/DEVICE_ERROR never partially corrupts OUT item */
@@ -2389,18 +2169,22 @@ int8_t __ada_seq_eof(const int32_t *f_ptr) {
     return res;
 }
 
-void __ada_dir_read(const int32_t *f_ptr, void *item, int64_t elem_sz, int64_t from, int32_t has_pos) {
-    if (has_pos && from < 1) __ada_raise(__ada_exc_constraint_error);
-    flush_all_open_files();
-    AdaFile *af = acquire_open_file(read_handle(f_ptr));
-    if (af->mode == 2) __ada_raise(__ada_exc_mode_error); /* OUT_FILE */
-    refresh_dir_size(af, elem_sz);
+static int64_t dir_seek_elem_locked(AdaFile *af, int64_t elem_sz,
+                                    int64_t pos, int32_t has_pos, int is_write) {
+    if (!is_write) {
+        refresh_dir_size(af, elem_sz);
+    }
     int64_t idx = af->dir_index;
     if (has_pos) {
-        af->dir_index = from;
-        idx = from;
+        af->dir_index = pos;
+        idx = pos;
     }
-    if (idx < 1 || idx > af->dir_size) __ada_raise(__ada_exc_end_error);
+    if (is_write) {
+        if (idx < 1) __ada_raise(__ada_exc_constraint_error);
+        if (idx > (int64_t)INT32_MAX) __ada_raise(__ada_exc_use_error);
+    } else {
+        if (idx < 1 || idx > af->dir_size) __ada_raise(__ada_exc_end_error);
+    }
     if (elem_sz > 0 && (uint64_t)(idx - 1) > (uint64_t)INT64_MAX / (uint64_t)elem_sz) {
         __ada_raise(__ada_exc_use_error);
     }
@@ -2408,6 +2192,15 @@ void __ada_dir_read(const int32_t *f_ptr, void *item, int64_t elem_sz, int64_t f
     if (fseeko(af->fp, (off_t)((idx - 1) * elem_sz), SEEK_SET) != 0) {
         __ada_raise(__ada_exc_device_error);
     }
+    return idx;
+}
+
+void __ada_dir_read(const int32_t *f_ptr, void *item, int64_t elem_sz, int64_t from, int32_t has_pos) {
+    if (has_pos && from < 1) __ada_raise(__ada_exc_constraint_error);
+    flush_all_open_files();
+    AdaFile *af = acquire_open_file(read_handle(f_ptr));
+    if (af->mode == 2) __ada_raise(__ada_exc_mode_error); /* OUT_FILE */
+    int64_t idx = dir_seek_elem_locked(af, elem_sz, from, has_pos, 0);
     bio_read_into_safe(af->fp, item, elem_sz);
     if (idx < INT64_MAX) af->dir_index = idx + 1;
     release_open_file(af);
@@ -2417,20 +2210,8 @@ void __ada_dir_write(const int32_t *f_ptr, const void *item, int64_t elem_sz, in
     if (has_pos && to < 1) __ada_raise(__ada_exc_constraint_error);
     AdaFile *af = acquire_open_file(read_handle(f_ptr));
     if (af->mode == 0) __ada_raise(__ada_exc_mode_error); /* IN_FILE */
-    int64_t idx = af->dir_index;
-    if (has_pos) {
-        af->dir_index = to;
-        idx = to;
-    }
-    if (idx < 1) __ada_raise(__ada_exc_constraint_error);
-    if (idx > (int64_t)INT32_MAX) __ada_raise(__ada_exc_use_error);
-    if (elem_sz > 0 && (uint64_t)(idx - 1) > (uint64_t)INT64_MAX / (uint64_t)elem_sz) {
-        __ada_raise(__ada_exc_use_error);
-    }
+    int64_t idx = dir_seek_elem_locked(af, elem_sz, to, has_pos, 1);
     af->elem_sz = elem_sz;
-    if (fseeko(af->fp, (off_t)((idx - 1) * elem_sz), SEEK_SET) != 0) {
-        __ada_raise(__ada_exc_device_error);
-    }
     if (elem_sz > 0 && fwrite(item, (size_t)elem_sz, 1u, af->fp) != 1u) {
         __ada_raise(__ada_exc_device_error);
     }

@@ -7,6 +7,7 @@ with exptype, expreso; use exptype, expreso;
 with attwalk; use attwalk;
 with makenod; use makenod;
 with CHKSTAT;
+with AGGRESO;
 with PRENAME;
 with SEMGLOB; use SEMGLOB;
 
@@ -55,13 +56,18 @@ package body HOMUNIT is
 		declare
 		    ATTR_K: constant PRENAME.DEFINED_ATTRIBUTES :=
 			PRENAME.DEFINED_ATTRIBUTES'VAL(DI(XD_POS, D(SM_DEFN, D(AS_USED_NAME_ID, NEW_NAME))));
-		    PFX_T: constant TREE := GET_BASE_TYPE(D(AS_NAME, NEW_NAME));
+		    PFX_N: TREE := D(AS_NAME, NEW_NAME);
+		    PFX_T: TREE;
 		    RET_T: constant TREE := GET_BASE_TYPE(D(AS_NAME, HEADER));
 		    PC1: PARAM_CURSOR_TYPE;
 		    P1_ID: TREE := CONST_VOID;
 		    P2_ID: TREE := CONST_VOID;
 		    P1_T: TREE := CONST_VOID;
 		begin
+		    if PFX_N /= CONST_VOID and then KIND(PFX_N) = DN_ATTRIBUTE then
+			PFX_N := D(AS_NAME, PFX_N);
+		    end if;
+		    PFX_T := GET_BASE_TYPE(PFX_N);
 		    INIT_PARAM_CURSOR(PC1, LIST(D(AS_PARAM_S, HEADER)));
 		    ADVANCE_PARAM_CURSOR(PC1);
 		    P1_ID := PC1.ID;
@@ -220,9 +226,6 @@ package body HOMUNIT is
 			    declare
 				PC1, PC2: PARAM_CURSOR_TYPE;
 				DEF_E, REN_TS: TREE;
-				HAS_OTH, HAS_OTHER_CH, ALL_STATIC: BOOLEAN;
-				AL, CS, IL: SEQ_TYPE;
-				IT, CH, IDX_T: TREE;
 			    begin
 				INIT_PARAM_CURSOR(PC1, LIST(D(AS_PARAM_S, HEADER)));
 				INIT_PARAM_CURSOR(PC2, LIST(D(AS_PARAM_S, U_HDR)));
@@ -232,46 +235,7 @@ package body HOMUNIT is
 				    exit when PC1.ID = CONST_VOID or else PC2.ID = CONST_VOID;
 				    DEF_E := D(SM_INIT_EXP, PC1.ID);
 				    REN_TS := D(SM_OBJ_TYPE, PC2.ID);
-				    if DEF_E /= CONST_VOID and then KIND(DEF_E) = DN_AGGREGATE and then REN_TS /= CONST_VOID then
-					HAS_OTH := FALSE;
-					HAS_OTHER_CH := FALSE;
-					AL := LIST(D(AS_GENERAL_ASSOC_S, DEF_E));
-					while not IS_EMPTY(AL) loop
-					    POP(AL, IT);
-					    if KIND(IT) = DN_NAMED then
-						CS := LIST(D(AS_CHOICE_S, IT));
-						while not IS_EMPTY(CS) loop
-						    POP(CS, CH);
-						    if KIND(CH) = DN_CHOICE_OTHERS then
-							HAS_OTH := TRUE;
-						    else
-							HAS_OTHER_CH := TRUE;
-						    end if;
-						end loop;
-					    else
-						HAS_OTHER_CH := TRUE;
-					    end if;
-					end loop;
-					if HAS_OTH then
-					    if KIND(REN_TS) = DN_ARRAY then
-						ERROR(D(LX_SRCPOS, DEF_E), "OTHERS not allowed in unconstrained array aggregate");
-					    elsif KIND(REN_TS) = DN_CONSTRAINED_ARRAY and then HAS_OTHER_CH then
-						ALL_STATIC := TRUE;
-						if D(SM_INDEX_SUBTYPE_S, REN_TS) /= CONST_VOID then
-						    IL := LIST(D(SM_INDEX_SUBTYPE_S, REN_TS));
-						    while not IS_EMPTY(IL) loop
-							POP(IL, IDX_T);
-							if not CHKSTAT.IS_STATIC_SUBTYPE(IDX_T) then
-							    ALL_STATIC := FALSE;
-							end if;
-						    end loop;
-						end if;
-						if not ALL_STATIC then
-						    ERROR(D(LX_SRCPOS, DEF_E), "OTHERS with other choices requires static array subtype");
-						end if;
-					    end if;
-					end if;
-				    end if;
+				    AGGRESO.CHECK_ARRAY_AGG_OTHERS(DEF_E, REN_TS);
 				end loop;
 			    end;
 			end if;

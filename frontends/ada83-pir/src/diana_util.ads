@@ -88,9 +88,10 @@ package Diana_Util is
 
    -- Exact rational fixed-point tick evaluation with asymmetric [-2^(Bits-1) .. 2^(Bits-1)-1] overflow check
    procedure Eval_Fixed_Ticks_Exact_Checked
-     (SV      : TREE;
-      Fixed_T : TREE;
-      Val     : out Integer_64;
-      Ovf     : out Boolean);
+     (SV       : TREE;
+      Fixed_T  : TREE;
+      Val      : out Integer_64;
+      Ovf      : out Boolean;
+      Force_64 : Boolean := False);
 
 end Diana_Util;

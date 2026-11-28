@@ -41,6 +41,10 @@ package AGGRESO is
 		( EXP:			TREE
 		; TYPE_SPEC:		TREE );
 
+    procedure CHECK_ARRAY_AGG_OTHERS
+		( EXP:			TREE
+		; SUBTYPE_SPEC:		TREE );
+
 private
 
     type AGGREGATE_ITEM_TYPE is

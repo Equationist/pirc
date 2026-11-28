@@ -19,6 +19,7 @@ with HOMUNIT; use HOMUNIT;
 with INSTANT;
 with DERIVED; use DERIVED; -- Remember_Derived_Decl
 with REPCLAU;
+with AGGRESO;
 with CHKSTAT;
 
 package body NODWALK is
@@ -369,53 +370,7 @@ package body NODWALK is
 		end if;
 		D(AS_EXP, NODE, EXP);
 		CHECK_NO_OUT_READ(EXP);
-		-- LRM 4.3.2(6) (bc3220b): check OTHERS context in array aggregate init of constant
-		if EXP /= CONST_VOID and then KIND(EXP) = DN_AGGREGATE and then TYPE_SPEC /= CONST_VOID then
-		    declare
-			HAS_OTH: BOOLEAN := FALSE;
-			HAS_OTHER_CH: BOOLEAN := FALSE;
-			AL: SEQ_TYPE := LIST(D(AS_GENERAL_ASSOC_S, EXP));
-			IT: TREE;
-		    begin
-			while not IS_EMPTY(AL) loop
-			    POP(AL, IT);
-			    if KIND(IT) = DN_ASSOC or else KIND(IT) = DN_NAMED then
-				declare
-				    CS: SEQ_TYPE := LIST(D(AS_CHOICE_S, IT));
-				    CH: TREE;
-				begin
-				    while not IS_EMPTY(CS) loop
-					POP(CS, CH);
-					if KIND(CH) = DN_CHOICE_OTHERS then HAS_OTH := TRUE;
-					else HAS_OTHER_CH := TRUE;
-					end if;
-				    end loop;
-				end;
-			    else
-				HAS_OTHER_CH := TRUE;
-			    end if;
-			end loop;
-			if HAS_OTH then
-			    if KIND(TYPE_SPEC) = DN_ARRAY then
-				ERROR(D(LX_SRCPOS, EXP), "OTHERS not allowed in unconstrained array aggregate");
-			    elsif HAS_OTHER_CH and then KIND(TYPE_SPEC) = DN_CONSTRAINED_ARRAY
-			    and then D(SM_INDEX_SUBTYPE_S, TYPE_SPEC) /= CONST_VOID then
-				declare
-				    IL: SEQ_TYPE := LIST(D(SM_INDEX_SUBTYPE_S, TYPE_SPEC));
-				    IDX: TREE;
-				begin
-				    while not IS_EMPTY(IL) loop
-					POP(IL, IDX);
-					if not CHKSTAT.IS_STATIC_SUBTYPE(IDX) then
-					    ERROR(D(LX_SRCPOS, EXP), "OTHERS with other choices requires static array bounds");
-					    exit;
-					end if;
-				    end loop;
-				end;
-			    end if;
-			end if;
-		    end;
-		end if;
+		AGGRESO.CHECK_ARRAY_AGG_OTHERS(EXP, TYPE_SPEC);
 		if H.REGION_DEF = CONST_VOID or else KIND(D(XD_SOURCE_NAME, H.REGION_DEF)) not in CLASS_TYPE_NAME then
 		    FREEZE_TYPE(TYPE_SPEC);
 		end if;
@@ -464,25 +419,14 @@ package body NODWALK is
 		    D(AS_TYPE_DEF, NODE, TYPE_DEF);
 		    -- LRM 3.6.1 / 3.7.2 / 7.4.1: variable subtype must be constrained and not premature uncompleted private
 		    if TYPE_SPEC /= CONST_VOID then
-			declare
-			    TBS: constant TREE := GET_BASE_STRUCT(TYPE_SPEC);
-			begin
-			    if KIND(TYPE_SPEC) = DN_ARRAY then
-				ERROR(D(LX_SRCPOS, TYPE_DEF), "Variable subtype must be constrained");
-			    elsif KIND(TYPE_SPEC) not in CLASS_CONSTRAINED
-			    and then TBS /= CONST_VOID
-			    and then (KIND(TBS) = DN_RECORD or else KIND(TBS) in CLASS_PRIVATE_SPEC)
-			    and then D(SM_DISCRIMINANT_S, TBS) /= CONST_VOID
-			    and then not IS_EMPTY(LIST(D(SM_DISCRIMINANT_S, TBS)))
-			    and then D(AS_EXP, HEAD(LIST(D(SM_DISCRIMINANT_S, TBS)))) = CONST_VOID then
-				ERROR(D(LX_SRCPOS, TYPE_DEF), "Variable subtype must be constrained");
-			    elsif (H.REGION_DEF = CONST_VOID
-				   or else D(XD_SOURCE_NAME, H.REGION_DEF) = CONST_VOID
-				   or else KIND(D(XD_SOURCE_NAME, H.REGION_DEF)) not in CLASS_TYPE_NAME)
-			    and then CONTAINS_UNCOMPLETED_PRIVATE(TYPE_SPEC) then
-				ERROR(D(LX_SRCPOS, TYPE_DEF), "Premature use of uncompleted private type");
-			    end if;
-			end;
+			if IS_UNCONSTRAINED_WITHOUT_DEFAULTS(TYPE_SPEC) then
+			    ERROR(D(LX_SRCPOS, TYPE_DEF), "Variable subtype must be constrained");
+			elsif (H.REGION_DEF = CONST_VOID
+			       or else D(XD_SOURCE_NAME, H.REGION_DEF) = CONST_VOID
+			       or else KIND(D(XD_SOURCE_NAME, H.REGION_DEF)) not in CLASS_TYPE_NAME)
+			and then CONTAINS_UNCOMPLETED_PRIVATE(TYPE_SPEC) then
+			    ERROR(D(LX_SRCPOS, TYPE_DEF), "Premature use of uncompleted private type");
+			end if;
 		    end if;
 		end if;
 
@@ -518,49 +462,7 @@ package body NODWALK is
 			    CHECK_NO_OUT_READ(EXP);
 			end if;
 		    end;
-		    -- LRM 4.3.2(6) (bc3220b): check OTHERS context in array aggregate init of variable/component
-		    if EXP /= CONST_VOID and then KIND(EXP) = DN_AGGREGATE and then TYPE_SPEC /= CONST_VOID then
-			declare
-			    HAS_OTH: BOOLEAN := FALSE;
-			    HAS_OTHER_CH: BOOLEAN := FALSE;
-			    AL: SEQ_TYPE := LIST(D(AS_GENERAL_ASSOC_S, EXP));
-			    IT: TREE;
-			begin
-			    while not IS_EMPTY(AL) loop
-				POP(AL, IT);
-				if KIND(IT) = DN_ASSOC or else KIND(IT) = DN_NAMED then
-				    declare
-					CS: SEQ_TYPE := LIST(D(AS_CHOICE_S, IT));
-					CH: TREE;
-				    begin
-					while not IS_EMPTY(CS) loop
-					    POP(CS, CH);
-					    if KIND(CH) = DN_CHOICE_OTHERS then HAS_OTH := TRUE;
-					    else HAS_OTHER_CH := TRUE;
-					    end if;
-					end loop;
-				    end;
-				else
-				    HAS_OTHER_CH := TRUE;
-				end if;
-			    end loop;
-			    if HAS_OTH and then HAS_OTHER_CH and then KIND(TYPE_SPEC) = DN_CONSTRAINED_ARRAY
-			    and then D(SM_INDEX_SUBTYPE_S, TYPE_SPEC) /= CONST_VOID then
-				declare
-				    IL: SEQ_TYPE := LIST(D(SM_INDEX_SUBTYPE_S, TYPE_SPEC));
-				    IDX: TREE;
-				begin
-				    while not IS_EMPTY(IL) loop
-					POP(IL, IDX);
-					if not CHKSTAT.IS_STATIC_SUBTYPE(IDX) then
-					    ERROR(D(LX_SRCPOS, EXP), "OTHERS with other choices requires static array bounds");
-					    exit;
-					end if;
-				    end loop;
-				end;
-			    end if;
-			end;
-		    end if;
+		    AGGRESO.CHECK_ARRAY_AGG_OTHERS(EXP, TYPE_SPEC);
 		end if;
 		if H.REGION_DEF = CONST_VOID
 		or else D(XD_SOURCE_NAME, H.REGION_DEF) = CONST_VOID
@@ -1214,118 +1116,6 @@ package body NODWALK is
 			    CUR: TREE := NAME;
 			    DEP_DISCR: BOOLEAN := FALSE;
 			    UNCON_DEP: BOOLEAN := FALSE;
-			    function EXPR_USES_DISCR(E: TREE) return BOOLEAN is
-			    begin
-				if E = CONST_VOID then return FALSE; end if;
-				case KIND(E) is
-				when DN_USED_OBJECT_ID =>
-				    return D(SM_DEFN, E) /= CONST_VOID
-					   and then KIND(D(SM_DEFN, E)) = DN_DISCRIMINANT_ID;
-				when DN_PARENTHESIZED =>
-				    return EXPR_USES_DISCR(D(AS_EXP, E));
-				when DN_CONVERSION =>
-				    return EXPR_USES_DISCR(D(AS_EXP, E));
-				when DN_QUALIFIED =>
-				    return EXPR_USES_DISCR(D(AS_EXP, E));
-				when DN_FUNCTION_CALL =>
-				    declare
-					AL: SEQ_TYPE := LIST(D(AS_GENERAL_ASSOC_S, E));
-					A: TREE;
-				    begin
-					while not IS_EMPTY(AL) loop
-					    POP(AL, A);
-					    if KIND(A) = DN_ASSOC then
-						if EXPR_USES_DISCR(D(AS_EXP, A)) then return TRUE; end if;
-					    else
-						if EXPR_USES_DISCR(A) then return TRUE; end if;
-					    end if;
-					end loop;
-				    end;
-				    return FALSE;
-				when others =>
-				    return FALSE;
-				end case;
-			    end EXPR_USES_DISCR;
-
-			    function TYPE_DEP_ON_DISCR(CT: TREE) return BOOLEAN is
-			    begin
-				if CT = CONST_VOID then return FALSE; end if;
-				if KIND(CT) = DN_CONSTRAINED_RECORD then
-				    declare
-					DS_N: constant TREE := D(SM_NORMALIZED_DSCRMT_S, CT);
-					EL: SEQ_TYPE := MAKE;
-					E: TREE;
-				    begin
-					if DS_N /= CONST_VOID then EL := LIST(DS_N); end if;
-					while not IS_EMPTY(EL) loop
-					    POP(EL, E);
-					    if EXPR_USES_DISCR(E) then
-						return TRUE;
-					    end if;
-					end loop;
-				    end;
-				elsif KIND(CT) = DN_CONSTRAINED_ARRAY then
-				    declare
-					IS_N: constant TREE := D(SM_INDEX_SUBTYPE_S, CT);
-					IL: SEQ_TYPE := MAKE;
-					IT: TREE;
-				    begin
-					if IS_N /= CONST_VOID then IL := LIST(IS_N); end if;
-					while not IS_EMPTY(IL) loop
-					    POP(IL, IT);
-					    if IT /= CONST_VOID and then D(SM_RANGE, IT) /= CONST_VOID
-					    and then KIND(D(SM_RANGE, IT)) = DN_RANGE then
-						if EXPR_USES_DISCR(D(AS_EXP1, D(SM_RANGE, IT)))
-						or else EXPR_USES_DISCR(D(AS_EXP2, D(SM_RANGE, IT))) then
-						    return TRUE;
-						end if;
-					    end if;
-					end loop;
-				    end;
-				elsif KIND(CT) = DN_CONSTRAINED_ACCESS then
-				    return TYPE_DEP_ON_DISCR(D(SM_DESIG_TYPE, CT));
-				end if;
-				return FALSE;
-			    end TYPE_DEP_ON_DISCR;
-
-			    function COMP_VAR_OR_DEP(REC_TS, COMP_ID: TREE) return BOOLEAN is
-				BT: constant TREE := GET_BASE_STRUCT(REC_TS);
-				CL: TREE;
-				CT: TREE;
-			    begin
-				if BT = CONST_VOID or else KIND(BT) /= DN_RECORD then return FALSE; end if;
-				CL := D(SM_COMP_LIST, BT);
-				if CL /= CONST_VOID and then D(AS_VARIANT_PART, CL) /= CONST_VOID then
-				    declare
-					DL: SEQ_TYPE := LIST(D(AS_DECL_S, CL));
-					IT: TREE;
-					IN_F: BOOLEAN := FALSE;
-				    begin
-					while not IS_EMPTY(DL) loop
-					    POP(DL, IT);
-					    if KIND(IT) = DN_VARIABLE_DECL then
-						declare
-						    NS: SEQ_TYPE := LIST(D(AS_SOURCE_NAME_S, IT));
-						    SN: TREE;
-						begin
-						    while not IS_EMPTY(NS) loop
-							POP(NS, SN);
-							if SN = COMP_ID then IN_F := TRUE; exit; end if;
-						    end loop;
-						end;
-					    end if;
-					    exit when IN_F;
-					end loop;
-					if not IN_F then return TRUE; end if;
-				    end;
-				end if;
-				CT := D(SM_OBJ_TYPE, COMP_ID);
-				if CT /= CONST_VOID and then D(SM_DISCRIMINANT_S, BT) /= CONST_VOID
-				and then not IS_EMPTY(LIST(D(SM_DISCRIMINANT_S, BT))) then
-				    return TYPE_DEP_ON_DISCR(CT);
-				end if;
-				return FALSE;
-			    end COMP_VAR_OR_DEP;
 			begin
 			    -- Reject renaming of named numbers and enumeration literals
 			    declare
@@ -1372,15 +1162,13 @@ package body NODWALK is
 							    DEP_DISCR := FALSE;
 							    exit;
 							end if;
-							if COMP_VAR_OR_DEP(PT, DF) then
+							if COMP_IS_VARIANT_OR_DISCR_DEP(PT, DF) then
 							    DEP_DISCR := TRUE;
 							end if;
 							if DEP_DISCR then
 							    if KIND(PT) /= DN_CONSTRAINED_RECORD
 							    and then PB /= CONST_VOID and then KIND(PB) = DN_RECORD
-							    and then D(SM_DISCRIMINANT_S, PB) /= CONST_VOID
-							    and then not IS_EMPTY(LIST(D(SM_DISCRIMINANT_S, PB)))
-							    and then D(AS_EXP, HEAD(LIST(D(SM_DISCRIMINANT_S, PB)))) /= CONST_VOID then
+							    and then HAS_DEFAULT_DISCRIMINANTS(PT) then
 								UNCON_DEP := TRUE;
 							    end if;
 							end if;
@@ -1481,10 +1269,7 @@ package body NODWALK is
 		-- $$$$ what about when name is a renamed exception ?
 
 		-- insert redefined name in source name
-		if KIND(NAME) = DN_SELECTED then
-		    NAME := D(AS_DESIGNATOR, NAME);
-		end if;
-		D(SM_RENAMES_EXC, SOURCE_NAME, D(SM_DEFN,NAME));
+		D(SM_RENAMES_EXC, SOURCE_NAME, GET_NAME_DEFN(NAME));
 
                 -- added 6/29/90 (omitted.  why wasn't it found by acvc?)
 		-- check for unique names and make visible
@@ -1568,12 +1353,10 @@ package body NODWALK is
 
 		    -- get the package id of the original (unrenamed) package
 		    loop
-			if KIND(NAME) = DN_SELECTED then
-			    NAME := D(AS_DESIGNATOR, NAME);
-			end if;
-			NAME_DEFN := D(SM_DEFN, NAME);
+			NAME_DEFN := GET_NAME_DEFN(NAME);
 			exit
-			    when KIND(NAME_DEFN) /= DN_PACKAGE_ID
+			    when NAME_DEFN = CONST_VOID
+			    or else KIND(NAME_DEFN) /= DN_PACKAGE_ID
 			    or else KIND(D(SM_UNIT_DESC, NAME_DEFN))
 					/= DN_RENAMES_UNIT;
 			NAME := D(AS_NAME, D(SM_UNIT_DESC, NAME_DEFN));
@@ -2667,21 +2450,8 @@ package body NODWALK is
 	D(AS_TYPE_DEF, NODE, TYPE_DEF);
 
 	-- LRM 3.6.1 / 3.7.2: record component subtype must be constrained (no unconstrained array or record without default discriminants)
-	if TYPE_SPEC /= CONST_VOID then
-	    declare
-		TBS: constant TREE := GET_BASE_STRUCT(TYPE_SPEC);
-	    begin
-		if KIND(TYPE_SPEC) = DN_ARRAY then
-		    ERROR(D(LX_SRCPOS, TYPE_DEF), "Component subtype must be constrained");
-		elsif KIND(TYPE_SPEC) not in CLASS_CONSTRAINED
-		and then TBS /= CONST_VOID
-		and then (KIND(TBS) = DN_RECORD or else KIND(TBS) in CLASS_PRIVATE_SPEC)
-		and then D(SM_DISCRIMINANT_S, TBS) /= CONST_VOID
-		and then not IS_EMPTY(LIST(D(SM_DISCRIMINANT_S, TBS)))
-		and then D(AS_EXP, HEAD(LIST(D(SM_DISCRIMINANT_S, TBS)))) = CONST_VOID then
-		    ERROR(D(LX_SRCPOS, TYPE_DEF), "Component subtype must be constrained");
-		end if;
-	    end;
+	if IS_UNCONSTRAINED_WITHOUT_DEFAULTS(TYPE_SPEC) then
+	    ERROR(D(LX_SRCPOS, TYPE_DEF), "Component subtype must be constrained");
 	end if;
 
 	if EXP /= CONST_VOID then
@@ -2866,10 +2636,14 @@ package body NODWALK is
 		if DF /= CONST_VOID and then KIND(DF) = DN_DISCRIMINANT_ID then
 		    return TRUE;
 		elsif DF /= CONST_VOID and then KIND(DF) = DN_COMPONENT_ID then
-		    if PFX /= CONST_VOID and then D(SM_EXP_TYPE, PFX) /= CONST_VOID
-		    and then KIND(GET_BASE_STRUCT(D(SM_EXP_TYPE, PFX))) = DN_ACCESS then
-			return FALSE;
-		    end if;
+		    declare
+			PT: constant TREE := EXPR_TYPE_OR_VOID(PFX);
+		    begin
+			if PT /= CONST_VOID
+			and then KIND(GET_BASE_STRUCT(PT)) = DN_ACCESS then
+			    return FALSE;
+			end if;
+		    end;
 		    return IS_CONSTANT_EXP(PFX);
 		else
 		    return IS_CONSTANT_EXP(DES);
@@ -2878,9 +2652,10 @@ package body NODWALK is
 	when DN_INDEXED | DN_SLICE =>
 	    declare
 		PFX: constant TREE := D(AS_NAME, EXP);
+		PT: constant TREE := EXPR_TYPE_OR_VOID(PFX);
 	    begin
-		if PFX /= CONST_VOID and then D(SM_EXP_TYPE, PFX) /= CONST_VOID
-		and then KIND(GET_BASE_STRUCT(D(SM_EXP_TYPE, PFX))) = DN_ACCESS then
+		if PT /= CONST_VOID
+		and then KIND(GET_BASE_STRUCT(PT)) = DN_ACCESS then
 		    return FALSE;
 		end if;
 		return IS_CONSTANT_EXP(PFX);

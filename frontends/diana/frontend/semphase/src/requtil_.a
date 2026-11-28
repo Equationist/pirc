@@ -8,6 +8,15 @@ package REQUTIL is
 
     function GET_BASE_STRUCT(TYPE_SPEC: TREE) return TREE;
 
+    function GET_VISIBLE_SUBSTRUCT(TS: TREE) return TREE;
+
+    function HAS_DISCRIMINANTS(TS: TREE) return BOOLEAN;
+    function HAS_DEFAULT_DISCRIMINANTS(TS: TREE) return BOOLEAN;
+    function IS_UNCONSTRAINED_WITHOUT_DEFAULTS(TS: TREE) return BOOLEAN;
+    function NEEDS_CONSTRAINT_MATCH(TS: TREE) return BOOLEAN;
+
+    function DEREF_IF_ALLOWED(TYPE_STRUCT: TREE) return TREE;
+
     function GET_ANCESTOR_TYPE(TYPE_SPEC: TREE) return TREE;
 
     procedure REQUIRE_SAME_TYPES

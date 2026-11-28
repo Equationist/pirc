@@ -1,4 +1,5 @@
 with USERPK; use USERPK;
+with DIANA; use DIANA;
 package CHKSTAT is
 
     function IS_STATIC_RANGE(A: TREE) return BOOLEAN;
@@ -6,5 +7,16 @@ package CHKSTAT is
     function IS_STATIC_DISCRETE_RANGE(A: TREE) return BOOLEAN;
     function IS_STATIC_INDEX_CONSTRAINT(ARRAY_TYPE, INDEX_CONSTRAINT: TREE)
 	    return BOOLEAN;
+    function GET_DISCRETE_RANGE_NODE(DR: TREE) return TREE;
+    procedure CHECK_DISCRETE_CHOICES
+		( ITEM_S:	TREE
+		; ITEM_KIND:	NODE_NAME
+		; PARENT_NODE:	TREE
+		; S_LO:		TREE
+		; S_HI:		TREE
+		; CHECK_BOUNDS:	BOOLEAN
+		; IS_UNIV:	BOOLEAN
+		; HAS_RANGE:	BOOLEAN
+		; LABEL:	STRING );
     -- function is_static_discriminant_constraint ... (not used)
 end CHKSTAT;

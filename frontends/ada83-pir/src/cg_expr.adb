@@ -86,6 +86,185 @@ package body Cg_Expr is
       end if;
    end Min_Signed_For_Pir;
 
+   procedure Get_Pir_Int_Bounds
+     (Pir_Ty      : String;
+      Is_Unsigned : Boolean;
+      Min_Val     : out Long_Long_Integer;
+      Max_Val     : out Long_Long_Integer)
+   is
+   begin
+      if Is_Unsigned then
+         Min_Val := 0;
+         if Pir_Ty = "i8" then
+            Max_Val := 255;
+         elsif Pir_Ty = "i16" then
+            Max_Val := 65535;
+         elsif Pir_Ty = "i32" then
+            Max_Val := 4294967295;
+         else
+            Max_Val := Long_Long_Integer'Last;
+         end if;
+      else
+         Min_Val := Min_Signed_For_Pir (Pir_Ty);
+         if Pir_Ty = "i8" then
+            Max_Val := 127;
+         elsif Pir_Ty = "i16" then
+            Max_Val := 32767;
+         elsif Pir_Ty = "i32" then
+            Max_Val := 2147483647;
+         else
+            Max_Val := Long_Long_Integer'Last;
+         end if;
+      end if;
+   end Get_Pir_Int_Bounds;
+
+   function Emit_Fixed_Ticks_To_F64
+     (Ctx     : in out Context;
+      Val_Reg : String;
+      Fixed_T : TREE;
+      Prefix  : String := "fx") return String
+   is
+      RT : constant TREE := Subst_Resolve_Type (Ctx, Fixed_T);
+      Fl : constant String := Next_Reg (Ctx.E, Prefix & "f");
+      Sc : constant String := Next_Reg (Ctx.E, Prefix & "s");
+   begin
+      Emit_Inst (Ctx.E, Fl & " = sitofp.f64 " & Val_Reg);
+      Emit_Inst (Ctx.E, Sc & " = fmul.f64 " & Fl & ", " & Format_Float64 (Fixed_Small (RT)));
+      return Sc;
+   end Emit_Fixed_Ticks_To_F64;
+
+   function Emit_Clamp_Alloc_Size_I64
+     (Ctx       : in out Context;
+      Bytes_Reg : String;
+      Min_Align : Natural := 1;
+      Prefix    : String := "al") return String
+   is
+      Nz  : constant String := Next_Reg (Ctx.E, Prefix & "nz");
+      AlB : constant String := Next_Reg (Ctx.E, Prefix & "sz");
+   begin
+      Emit_Inst (Ctx.E, Nz & " = cmp_gt_s.i64 " & Bytes_Reg & ", 0");
+      Emit_Inst (Ctx.E, AlB & " = select.i64 " & Nz & ", " & Bytes_Reg & ", " & Img (Natural'Max (1, Min_Align)));
+      return AlB;
+   end Emit_Clamp_Alloc_Size_I64;
+
+   function Is_Named_No_Others_Agg (AN : TREE; Rem_D : Natural) return Boolean is
+      Has_Named  : Boolean := False;
+      Has_Others : Boolean := False;
+
+      procedure Scan (N : TREE; Rem_Dim : Natural) is
+         U : TREE := N;
+      begin
+         if Rem_Dim = 0 or else Has_Others then
+            return;
+         end if;
+         while not Is_Void_Tree (U) and then KIND (U) = DN_PARENTHESIZED loop
+            U := D (AS_EXP, U);
+         end loop;
+         if Is_Void_Tree (U) or else KIND (U) /= DN_AGGREGATE then
+            return;
+         end if;
+         declare
+            AL : SEQ_TYPE := LIST (D (AS_GENERAL_ASSOC_S, U));
+            IT : TREE;
+         begin
+            while not IS_EMPTY (AL) and then not Has_Others loop
+               POP (AL, IT);
+               if KIND (IT) in DN_ASSOC | DN_NAMED then
+                  declare
+                     CS : SEQ_TYPE := LIST (D (AS_CHOICE_S, IT));
+                     Ch : TREE;
+                  begin
+                     while not IS_EMPTY (CS) loop
+                        POP (CS, Ch);
+                        if KIND (Ch) = DN_CHOICE_OTHERS then
+                           Has_Others := True;
+                           return;
+                        else
+                           Has_Named := True;
+                        end if;
+                     end loop;
+                  end;
+                  if Rem_Dim > 1 then
+                     Scan (D (AS_EXP, IT), Rem_Dim - 1);
+                  end if;
+               else
+                  if Rem_Dim > 1 then
+                     Scan (IT, Rem_Dim - 1);
+                  end if;
+               end if;
+            end loop;
+         end;
+      end Scan;
+   begin
+      if Is_Void_Tree (AN) or else KIND (AN) /= DN_AGGREGATE then
+         return False;
+      end if;
+      Scan (AN, Rem_D);
+      return Has_Named and then not Has_Others;
+   end Is_Named_No_Others_Agg;
+
+   function Emit_Alloc_Record_Rep_Copy
+     (Ctx        : in out Context;
+      Dst_T      : TREE;
+      Src_Ptr    : String;
+      Src_T      : TREE;
+      Discs_Only : Boolean := False;
+      Reg_Pfx    : String := "rc") return String
+   is
+      DTI : constant Type_Info := Get_Type_Info (Ctx, Subst_Base_Type (Ctx, Dst_T));
+      Sz  : constant Natural := Natural'Max (1, DTI.Byte_Size);
+      Al  : constant Natural := Natural'Max (1, DTI.Align);
+      Buf : constant String := Next_Reg (Ctx.E, Reg_Pfx);
+   begin
+      Emit_Entry_Alloca (Ctx.E, Buf & " = alloca [" & Img (Sz) & " x i8], align " & Img (Al));
+      Emit_Record_Rep_Copy_Into (Ctx, Buf, Dst_T, Src_Ptr, Src_T, Discs_Only => Discs_Only);
+      return Buf;
+   end Emit_Alloc_Record_Rep_Copy;
+
+   function Elem_Needs_Default_Init
+     (Ctx    : Context;
+      Elem_T : TREE;
+      ETI    : Type_Info) return Boolean
+   is
+      RT : constant TREE := Subst_Resolve_Type (Ctx, Elem_T);
+   begin
+      return Is_Access_Type (RT)
+        or else Is_Record_Type (RT)
+        or else Is_Task_Type (RT)
+        or else ETI.Kind in TK_Record | TK_Constrained_Array;
+   end Elem_Needs_Default_Init;
+
+   procedure Emit_Default_Init_Array_Loop
+     (Ctx            : in out Context;
+      Base_Ptr       : String;
+      Count_I64      : String;
+      Elem_T         : TREE;
+      ETI            : Type_Info;
+      Activate_Tasks : Boolean := False;
+      Max_Align      : Natural := 8)
+   is
+      L_H : constant String := Next_Label (Ctx.E, "adi_h");
+      L_B : constant String := Next_Label (Ctx.E, "adi_b");
+      L_E : constant String := Next_Label (Ctx.E, "adi_e");
+      IR  : constant String := Next_Reg (Ctx.E, "adi");
+      Cnd : constant String := Next_Reg (Ctx.E, "adc");
+      Nx  : constant String := Next_Reg (Ctx.E, "adn");
+   begin
+      Emit_Term (Ctx.E, "jmp " & L_H & "(0)");
+      Emit_Label (Ctx.E, L_H, IR & ": i64");
+      Emit_Inst (Ctx.E, Cnd & " = cmp_lt_s.i64 " & IR & ", " & Count_I64);
+      Emit_Term (Ctx.E, "br " & Cnd & ", " & L_B & ", " & L_E);
+      Emit_Label (Ctx.E, L_B);
+      declare
+         EP2 : constant String := Emit_Elem_Ptr (Ctx, ETI, Base_Ptr, IR);
+      begin
+         Emit_Default_Init (Ctx, EP2, Elem_T, Activate_Tasks => Activate_Tasks, Max_Align => Max_Align);
+      end;
+      Emit_Inst (Ctx.E, Nx & " = add.i64 " & IR & ", 1 [unsafe_s]");
+      Emit_Term (Ctx.E, "jmp " & L_H & "(" & Nx & ")");
+      Emit_Label (Ctx.E, L_E);
+   end Emit_Default_Init_Array_Loop;
+
    function Emit_Widen_To_I64
      (Ctx      : in out Context;
       Val_Reg  : String;
@@ -175,17 +354,12 @@ package body Cg_Expr is
          end;
       elsif (From_Ty = "f64" or else From_Ty = "f32") and then To_Ty /= "ptr" then
          declare
-            F64  : Unbounded_String := To_Unbounded_String (Val_Reg);
-            V64  : Unbounded_String;
-            Chk  : constant String := (if Ctx.Enable_Checks then "1" else "0");
-            MinB : constant Long_Long_Integer := (if Is_Unsigned then 0 else Min_Signed_For_Pir (To_Ty));
-            MaxB : constant Long_Long_Integer :=
-              (if Is_Unsigned and then To_Ty = "i8" then 255
-               elsif Is_Unsigned and then To_Ty = "i16" then 65535
-               elsif Is_Unsigned and then To_Ty = "i32" then 4294967295
-               elsif To_Ty = "i8" then 127 elsif To_Ty = "i16" then 32767
-               elsif To_Ty = "i32" then 2147483647 else Long_Long_Integer'Last);
+            F64        : Unbounded_String := To_Unbounded_String (Val_Reg);
+            V64        : Unbounded_String;
+            Chk        : constant String := (if Ctx.Enable_Checks then "1" else "0");
+            MinB, MaxB : Long_Long_Integer;
          begin
+            Get_Pir_Int_Bounds (To_Ty, Is_Unsigned, MinB, MaxB);
             if From_Ty = "f32" then
                declare
                   Ex : constant String := Next_Reg (Ctx.E, "f2ie");
@@ -210,16 +384,14 @@ package body Cg_Expr is
       Fixed_T : TREE;
       Dst_Pir : String) return String
    is
-      F64  : Unbounded_String := To_Unbounded_String (F_Reg);
-      Div  : constant String := Next_Reg (Ctx.E, "f2xd");
-      V64  : Unbounded_String;
-      Sm   : constant IEEE_Float_64 := Fixed_Small (Fixed_T);
-      Chk  : constant String := (if Ctx.Enable_Checks then "1" else "0");
-      MinB : constant Long_Long_Integer := Min_Signed_For_Pir (Dst_Pir);
-      MaxB : constant Long_Long_Integer :=
-        (if Dst_Pir = "i8" then 127 elsif Dst_Pir = "i16" then 32767
-         elsif Dst_Pir = "i32" then 2147483647 else Long_Long_Integer'Last);
+      F64        : Unbounded_String := To_Unbounded_String (F_Reg);
+      Div        : constant String := Next_Reg (Ctx.E, "f2xd");
+      V64        : Unbounded_String;
+      Sm         : constant IEEE_Float_64 := Fixed_Small (Subst_Resolve_Type (Ctx, Fixed_T));
+      Chk        : constant String := (if Ctx.Enable_Checks then "1" else "0");
+      MinB, MaxB : Long_Long_Integer;
    begin
+      Get_Pir_Int_Bounds (Dst_Pir, Is_Unsigned => False, Min_Val => MinB, Max_Val => MaxB);
       if F_Pir = "f32" then
          declare
             Ex : constant String := Next_Reg (Ctx.E, "f2xe");
@@ -304,6 +476,69 @@ package body Cg_Expr is
       end if;
    end Save_Scalar_Slot;
 
+   procedure Save_Type_Range_Entry
+     (Ctx      : in out Context;
+      Type_Key : Unsigned_32;
+      Lo_Reg   : String;
+      Hi_Reg   : String;
+      Pir_Ty   : String;
+      Align    : Natural)
+   is
+      Al : constant Natural := Natural'Max (1, Align);
+      SR : Saved_Range_Info;
+   begin
+      Save_Scalar_Slot (Ctx, Lo_Reg, Pir_Ty, Al, SR.Lo_Ptr, SR.Is_Global);
+      Save_Scalar_Slot (Ctx, Hi_Reg, Pir_Ty, Al, SR.Hi_Ptr, SR.Is_Global);
+      SR.Pir_Type   := To_Unbounded_String (Pir_Ty);
+      SR.Align      := Al;
+      SR.Owner_Subp := Ctx.Cur_Subp_Key;
+      -- Capture local subtype bounds into enclosing subprogram's static-link frame (recursion-safe;
+      -- skip inside generic instantiations where multiple instantiations share the same template Type_Key)
+      if not SR.Is_Global and then Length (Ctx.Gen_Inst_Tag) = 0
+        and then Ctx.Cur_Subp_Key /= 0 and then Length (Ctx.Cur_Frame_Reg) > 0
+        and then Ctx.Subps.Contains (Ctx.Cur_Subp_Key)
+        and then Ctx.Vars.Contains (Type_Key)
+        and then Ctx.Vars.Element (Type_Key).Owner_Subp = Ctx.Cur_Subp_Key
+        and then Ctx.Vars.Element (Type_Key).Captured_Slot > 0
+      then
+         declare
+            SI_F : constant Subp_Info := Ctx.Subps.Element (Ctx.Cur_Subp_Key);
+            CS   : constant Natural := Ctx.Vars.Element (Type_Key).Captured_Slot;
+            Pair : constant String := Next_Reg (Ctx.E, "srpr");
+            P0   : constant String := Next_Reg (Ctx.E, "srp0");
+            P1   : constant String := Next_Reg (Ctx.E, "srp1");
+            FP_S : constant String := Next_Reg (Ctx.E, "srcf");
+         begin
+            Emit_Entry_Alloca (Ctx.E, Pair & " = alloca [2 x " & Pir_Ty & "], align " & Img (Al));
+            Emit_Inst (Ctx.E, P0 & " = elem_ptr " & Pir_Ty & ", " & Pair & ", 0");
+            Emit_Inst (Ctx.E, "store." & Pir_Ty & " " & Lo_Reg & ", " & P0 & ", align " & Img (Al));
+            Emit_Inst (Ctx.E, P1 & " = elem_ptr " & Pir_Ty & ", " & Pair & ", 1");
+            Emit_Inst (Ctx.E, "store." & Pir_Ty & " " & Hi_Reg & ", " & P1 & ", align " & Img (Al));
+            Emit_Inst (Ctx.E, FP_S & " = field_ptr " & To_String (SI_F.Frame_Type) & ", " & To_String (Ctx.Cur_Frame_Reg) & ", " & Img (CS));
+            Emit_Inst (Ctx.E, "store.ptr " & Pair & ", " & FP_S & ", align 8");
+            SR.Cap_Slot := CS;
+         end;
+      end if;
+      Ctx.Saved_Type_Ranges.Include (Type_Key, SR);
+   end Save_Type_Range_Entry;
+
+   function Fits_In_Pir_Ty
+     (Val  : Integer_64;
+      PT   : String;
+      Is_U : Boolean) return Boolean
+   is
+   begin
+      if PT = "i8" then
+         return (if Is_U then Val >= 0 and then Val <= 255 else Val >= -128 and then Val <= 127);
+      elsif PT = "i16" then
+         return (if Is_U then Val >= 0 and then Val <= 65535 else Val >= -32768 and then Val <= 32767);
+      elsif PT = "i32" then
+         return (if Is_U then Val >= 0 and then Val <= 4294967295 else Val >= -2147483648 and then Val <= 2147483647);
+      else
+         return True;
+      end if;
+   end Fits_In_Pir_Ty;
+
    function Try_Lookup_Saved_Range
      (Ctx : Context;
       T   : TREE;
@@ -340,13 +575,137 @@ package body Cg_Expr is
       return False;
    end Try_Lookup_Saved_Range;
 
+   function Try_Load_Saved_Range
+     (Ctx    : in out Context;
+      T      : TREE;
+      Pir_Ty : out Unbounded_String;
+      Lo_Reg : out Unbounded_String;
+      Hi_Reg : out Unbounded_String) return Boolean
+   is
+      function Check_Key (K : Unsigned_32) return Boolean is
+      begin
+         if Ctx.Saved_Type_Ranges.Contains (K) then
+            declare
+               Cand : constant Saved_Range_Info := Ctx.Saved_Type_Ranges.Element (K);
+               PT   : constant String := To_String (Cand.Pir_Type);
+               Al   : constant Natural := Natural'Max (1, Cand.Align);
+            begin
+               if Cand.Is_Global or else Cand.Owner_Subp = Ctx.Cur_Subp_Key then
+                  Pir_Ty := Cand.Pir_Type;
+                  Lo_Reg := To_Unbounded_String (Load_Saved_Slot (Ctx, To_String (Cand.Lo_Ptr), PT, Al, Cand.Is_Global));
+                  Hi_Reg := To_Unbounded_String (Load_Saved_Slot (Ctx, To_String (Cand.Hi_Ptr), PT, Al, Cand.Is_Global));
+                  return True;
+               elsif Cand.Cap_Slot > 0 and then Cand.Owner_Subp /= 0 then
+                  declare
+                     FP : constant String := Emit_Captured_Slot_Ptr (Ctx, Cand.Owner_Subp, Cand.Cap_Slot);
+                  begin
+                     if FP /= "0" then
+                        declare
+                           Pair : constant String := Next_Reg (Ctx.E, "srlp");
+                           P0   : constant String := Next_Reg (Ctx.E, "srl0");
+                           P1   : constant String := Next_Reg (Ctx.E, "srl1");
+                           V0   : constant String := Next_Reg (Ctx.E, "srlo");
+                           V1   : constant String := Next_Reg (Ctx.E, "srhi");
+                        begin
+                           Emit_Inst (Ctx.E, Pair & " = load.ptr " & FP & ", align 8");
+                           Emit_Inst (Ctx.E, P0 & " = elem_ptr " & PT & ", " & Pair & ", 0");
+                           Emit_Inst (Ctx.E, V0 & " = load." & PT & " " & P0 & ", align " & Img (Al));
+                           Emit_Inst (Ctx.E, P1 & " = elem_ptr " & PT & ", " & Pair & ", 1");
+                           Emit_Inst (Ctx.E, V1 & " = load." & PT & " " & P1 & ", align " & Img (Al));
+                           Pir_Ty := Cand.Pir_Type;
+                           Lo_Reg := To_Unbounded_String (V0);
+                           Hi_Reg := To_Unbounded_String (V1);
+                           return True;
+                        end;
+                     end if;
+                  end;
+               end if;
+            end;
+         end if;
+         return False;
+      end Check_Key;
+   begin
+      Pir_Ty := Null_Unbounded_String;
+      Lo_Reg := Null_Unbounded_String;
+      Hi_Reg := Null_Unbounded_String;
+      if Is_Void_Tree (T) then
+         return False;
+      end if;
+      if Check_Key (Tree_Key (T)) then
+         return True;
+      end if;
+      declare
+         RT : constant TREE := Subst_Resolve_Type (Ctx, T);
+      begin
+         if not Is_Void_Tree (RT) and then RT /= T then
+            return Check_Key (Tree_Key (RT));
+         end if;
+      end;
+      return False;
+   end Try_Load_Saved_Range;
+
+   function Try_Load_Saved_Disc_I64
+     (Ctx       : in out Context;
+      Rec_Type  : TREE;
+      Disc_Idx  : Positive;
+      Disc_Type : TREE;
+      Out_Reg   : out Unbounded_String) return Boolean
+   is
+      K : Unsigned_32;
+   begin
+      Out_Reg := Null_Unbounded_String;
+      if Is_Void_Tree (Rec_Type) or else Disc_Idx > 8 then
+         return False;
+      end if;
+      K := Tree_Key (Rec_Type);
+      if not Ctx.Saved_Type_Discs.Contains (K) then
+         return False;
+      end if;
+      declare
+         SD : constant Saved_Disc_Info := Ctx.Saved_Type_Discs.Element (K);
+         PT : constant String := To_String (SD.Pir_Types (Disc_Idx));
+      begin
+         if Disc_Idx > SD.Count then
+            return False;
+         end if;
+         if SD.Is_Global or else SD.Owner_Subp = Ctx.Cur_Subp_Key then
+            declare
+               LV : constant String := Load_Saved_Slot (Ctx, To_String (SD.Ptrs (Disc_Idx)), PT, SD.Aligns (Disc_Idx), SD.Is_Global);
+            begin
+               Out_Reg := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, LV, PT, Disc_Type));
+               return True;
+            end;
+         elsif SD.Cap_Slot > 0 and then SD.Owner_Subp /= 0 then
+            declare
+               FP : constant String := Emit_Captured_Slot_Ptr (Ctx, SD.Owner_Subp, SD.Cap_Slot);
+            begin
+               if FP /= "0" then
+                  declare
+                     Arr : constant String := Next_Reg (Ctx.E, "sdlp");
+                     EP  : constant String := Next_Reg (Ctx.E, "sdle");
+                     LV  : constant String := Next_Reg (Ctx.E, "sdlv");
+                  begin
+                     Emit_Inst (Ctx.E, Arr & " = load.ptr " & FP & ", align 8");
+                     Emit_Inst (Ctx.E, EP & " = elem_ptr i64, " & Arr & ", " & Img (Disc_Idx - 1));
+                     Emit_Inst (Ctx.E, LV & " = load.i64 " & EP & ", align 8");
+                     Out_Reg := To_Unbounded_String (LV);
+                     return True;
+                  end;
+               end if;
+            end;
+         end if;
+      end;
+      return False;
+   end Try_Load_Saved_Disc_I64;
+
    procedure Emit_Range_Check
      (Ctx        : in out Context;
       Val_Reg    : String;
       Val_Pir_Ty : String;
-      Sub_Type   : TREE)
+      Sub_Type   : TREE;
+      Tag        : String := "")
    is
-      R  : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, Sub_Type));
+      R  : constant TREE := Subst_Resolve_Type (Ctx, Sub_Type);
       St : Boolean;
       Lo, Hi : Integer_64;
    begin
@@ -355,21 +714,19 @@ package body Cg_Expr is
       end if;
       -- Reuse pre-evaluated dynamic scalar bounds saved at subtype/object elaboration (c32001a, c32107a)
       declare
-         SR : Saved_Range_Info;
+         SR_PT, LR0, HR0 : Unbounded_String;
       begin
-         if Try_Lookup_Saved_Range (Ctx, R, SR) then
+         if Try_Load_Saved_Range (Ctx, R, SR_PT, LR0, HR0) then
             declare
-               LR0 : constant String := Load_Saved_Slot (Ctx, To_String (SR.Lo_Ptr), To_String (SR.Pir_Type), SR.Align, SR.Is_Global);
-               HR0 : constant String := Load_Saved_Slot (Ctx, To_String (SR.Hi_Ptr), To_String (SR.Pir_Type), SR.Align, SR.Is_Global);
-               SR_U : constant Boolean := Is_Unsigned_Scalar (R, To_String (SR.Pir_Type));
-               C1  : constant String := Next_Reg (Ctx.E, "srlo");
-               C2  : constant String := Next_Reg (Ctx.E, "srhi");
-               Bad : constant String := Next_Reg (Ctx.E, "srbad");
+               SR_U : constant Boolean := Is_Unsigned_Scalar (R, To_String (SR_PT));
+               C1   : constant String := Next_Reg (Ctx.E, "srlo");
+               C2   : constant String := Next_Reg (Ctx.E, "srhi");
+               Bad  : constant String := Next_Reg (Ctx.E, "srbad");
             begin
                if Val_Pir_Ty = "f32" or else Val_Pir_Ty = "f64" then
                   declare
-                     L_R : constant String := Emit_Scalar_Coerce (Ctx, LR0, To_String (SR.Pir_Type), Val_Pir_Ty);
-                     H_R : constant String := Emit_Scalar_Coerce (Ctx, HR0, To_String (SR.Pir_Type), Val_Pir_Ty);
+                     L_R : constant String := Emit_Scalar_Coerce (Ctx, To_String (LR0), To_String (SR_PT), Val_Pir_Ty);
+                     H_R : constant String := Emit_Scalar_Coerce (Ctx, To_String (HR0), To_String (SR_PT), Val_Pir_Ty);
                      InR : constant String := Next_Reg (Ctx.E, "srin");
                   begin
                      Emit_Inst (Ctx.E, C1 & " = fcmp_oge." & Val_Pir_Ty & " " & Val_Reg & ", " & L_R);
@@ -378,13 +735,13 @@ package body Cg_Expr is
                      Emit_Inst (Ctx.E, Bad & " = xor.i8 " & InR & ", 1");
                   end;
                else
-                  -- Compare discrete saved bounds in canonical signed i64 so wider bounds never truncate
+                  -- Compare discrete/fixed saved bounds in canonical signed i64 so wider bounds never truncate
                   declare
                      V64 : constant String := Emit_Int_Convert (Ctx, Val_Reg, Val_Pir_Ty, "i64",
                                               Is_Unsigned => Is_Unsigned_Scalar (R, Val_Pir_Ty));
-                     L64 : constant String := Emit_Int_Convert (Ctx, LR0, To_String (SR.Pir_Type), "i64",
+                     L64 : constant String := Emit_Int_Convert (Ctx, To_String (LR0), To_String (SR_PT), "i64",
                                               Is_Unsigned => SR_U);
-                     H64 : constant String := Emit_Int_Convert (Ctx, HR0, To_String (SR.Pir_Type), "i64",
+                     H64 : constant String := Emit_Int_Convert (Ctx, To_String (HR0), To_String (SR_PT), "i64",
                                               Is_Unsigned => SR_U);
                   begin
                      Emit_Inst (Ctx.E, C1 & " = cmp_lt_s.i64 " & V64 & ", " & L64);
@@ -392,7 +749,7 @@ package body Cg_Expr is
                      Emit_Inst (Ctx.E, Bad & " = or.i8 " & C1 & ", " & C2);
                   end;
                end if;
-               Emit_Check_Fail_If (Ctx, Bad);
+               Emit_Check_Fail_If (Ctx, Bad, Tag => Tag);
                return;
             end;
          end if;
@@ -408,7 +765,7 @@ package body Cg_Expr is
                   E2 : constant TREE := D (AS_EXP2, Rng);
                   V1 : constant TREE := Safe_SM_Value (E1);
                   V2 : constant TREE := Safe_SM_Value (E2);
-                  Lo_S, Hi_S : Unbounded_String;
+                  V64 : constant String := Emit_Int_Convert (Ctx, Val_Reg, Val_Pir_Ty, "i64");
                   C1  : constant String := Next_Reg (Ctx.E, "fxlo");
                   C2  : constant String := Next_Reg (Ctx.E, "fxhi");
                   Bad : constant String := Next_Reg (Ctx.E, "fxbad");
@@ -418,15 +775,16 @@ package body Cg_Expr is
                         I1, I2 : Integer_64;
                         O1, O2 : Boolean;
                      begin
-                        Eval_Fixed_Ticks_Exact_Checked (V1, R, I1, O1);
-                        Eval_Fixed_Ticks_Exact_Checked (V2, R, I2, O2);
-                        if I1 > Integer_64'First or else I2 < Integer_64'Last then
-                           Lo_S := To_Unbounded_String (Img (Long_Long_Integer (I1)));
-                           Hi_S := To_Unbounded_String (Img (Long_Long_Integer (I2)));
-                           Emit_Inst (Ctx.E, C1 & " = cmp_lt_s." & Val_Pir_Ty & " " & Val_Reg & ", " & To_String (Lo_S));
-                           Emit_Inst (Ctx.E, C2 & " = cmp_gt_s." & Val_Pir_Ty & " " & Val_Reg & ", " & To_String (Hi_S));
+                        Eval_Fixed_Ticks_Exact_Checked (V1, R, I1, O1, Force_64 => True);
+                        Eval_Fixed_Ticks_Exact_Checked (V2, R, I2, O2, Force_64 => True);
+                        if (O1 and then I1 = Integer_64'Last) or else (O2 and then I2 = Integer_64'First) then
+                           Emit_Inst (Ctx.E, Bad & " = const.i8 1");
+                           Emit_Check_Fail_If (Ctx, Bad, Tag => Tag);
+                        elsif I1 > Integer_64'First or else I2 < Integer_64'Last then
+                           Emit_Inst (Ctx.E, C1 & " = cmp_lt_s.i64 " & V64 & ", " & Img (Long_Long_Integer (I1)));
+                           Emit_Inst (Ctx.E, C2 & " = cmp_gt_s.i64 " & V64 & ", " & Img (Long_Long_Integer (I2)));
                            Emit_Inst (Ctx.E, Bad & " = or.i8 " & C1 & ", " & C2);
-                           Emit_Check_Fail_If (Ctx, Bad);
+                           Emit_Check_Fail_If (Ctx, Bad, Tag => Tag);
                         end if;
                      end;
                   else
@@ -436,19 +794,19 @@ package body Cg_Expr is
                         L_R, H_R : Unbounded_String;
                      begin
                         if To_String (EV1.Pir_Type) = "f32" or else To_String (EV1.Pir_Type) = "f64" then
-                           L_R := To_Unbounded_String (Emit_F64_To_Fixed_Ticks (Ctx, To_String (EV1.Reg), To_String (EV1.Pir_Type), R, Val_Pir_Ty));
+                           L_R := To_Unbounded_String (Emit_F64_To_Fixed_Ticks (Ctx, To_String (EV1.Reg), To_String (EV1.Pir_Type), R, "i64"));
                         else
-                           L_R := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (EV1.Reg), To_String (EV1.Pir_Type), Val_Pir_Ty));
+                           L_R := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (EV1.Reg), To_String (EV1.Pir_Type), "i64"));
                         end if;
                         if To_String (EV2.Pir_Type) = "f32" or else To_String (EV2.Pir_Type) = "f64" then
-                           H_R := To_Unbounded_String (Emit_F64_To_Fixed_Ticks (Ctx, To_String (EV2.Reg), To_String (EV2.Pir_Type), R, Val_Pir_Ty));
+                           H_R := To_Unbounded_String (Emit_F64_To_Fixed_Ticks (Ctx, To_String (EV2.Reg), To_String (EV2.Pir_Type), R, "i64"));
                         else
-                           H_R := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (EV2.Reg), To_String (EV2.Pir_Type), Val_Pir_Ty));
+                           H_R := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (EV2.Reg), To_String (EV2.Pir_Type), "i64"));
                         end if;
-                        Emit_Inst (Ctx.E, C1 & " = cmp_lt_s." & Val_Pir_Ty & " " & Val_Reg & ", " & To_String (L_R));
-                        Emit_Inst (Ctx.E, C2 & " = cmp_gt_s." & Val_Pir_Ty & " " & Val_Reg & ", " & To_String (H_R));
+                        Emit_Inst (Ctx.E, C1 & " = cmp_lt_s.i64 " & V64 & ", " & To_String (L_R));
+                        Emit_Inst (Ctx.E, C2 & " = cmp_gt_s.i64 " & V64 & ", " & To_String (H_R));
                         Emit_Inst (Ctx.E, Bad & " = or.i8 " & C1 & ", " & C2);
-                        Emit_Check_Fail_If (Ctx, Bad);
+                        Emit_Check_Fail_If (Ctx, Bad, Tag => Tag);
                      end;
                   end if;
                end;
@@ -471,15 +829,18 @@ package body Cg_Expr is
                begin
                   if Has_Static_Val (V1) and then Has_Static_Val (V2) then
                      declare
-                        F1_Raw : constant IEEE_Float_64 := Eval_Float64 (V1);
-                        F2_Raw : constant IEEE_Float_64 := Eval_Float64 (V2);
+                        F32_Max : constant IEEE_Float_64 := 3.4028234663852886E+38;
+                        F1_Raw  : constant IEEE_Float_64 := Eval_Float64 (V1);
+                        F2_Raw  : constant IEEE_Float_64 := Eval_Float64 (V2);
                         -- P3-2.7: when checking f64 value against an f32 subtype, round static bounds to f32 first
                         -- so S(Long_Float(S'Last)) does not fail against f64(0.1) != f64(f32(0.1))!
                         F1  : constant IEEE_Float_64 :=
                           (if Scalar_Bits (R) <= 32 and then Val_Pir_Ty = "f64"
+                             and then F1_Raw'Valid and then abs F1_Raw <= F32_Max
                            then IEEE_Float_64 (IEEE_Float_32 (F1_Raw)) else F1_Raw);
                         F2  : constant IEEE_Float_64 :=
                           (if Scalar_Bits (R) <= 32 and then Val_Pir_Ty = "f64"
+                             and then F2_Raw'Valid and then abs F2_Raw <= F32_Max
                            then IEEE_Float_64 (IEEE_Float_32 (F2_Raw)) else F2_Raw);
                         L_C : constant String := Emit_Float_Const_Safe (Ctx, F1, Val_Pir_Ty, "fllc", Raise_On_Overflow => False);
                         H_C : constant String := Emit_Float_Const_Safe (Ctx, F2, Val_Pir_Ty, "flhc", Raise_On_Overflow => False);
@@ -489,7 +850,7 @@ package body Cg_Expr is
                         Emit_Inst (Ctx.E, C2 & " = fcmp_ole." & Val_Pir_Ty & " " & Val_Reg & ", " & H_C);
                         Emit_Inst (Ctx.E, InR & " = and.i8 " & C1 & ", " & C2);
                         Emit_Inst (Ctx.E, Bad & " = xor.i8 " & InR & ", 1");
-                        Emit_Check_Fail_If (Ctx, Bad);
+                        Emit_Check_Fail_If (Ctx, Bad, Tag => Tag);
                      end;
                   else
                      declare
@@ -503,7 +864,7 @@ package body Cg_Expr is
                         Emit_Inst (Ctx.E, C2 & " = fcmp_ole." & Val_Pir_Ty & " " & Val_Reg & ", " & H_R);
                         Emit_Inst (Ctx.E, InR & " = and.i8 " & C1 & ", " & C2);
                         Emit_Inst (Ctx.E, Bad & " = xor.i8 " & InR & ", 1");
-                        Emit_Check_Fail_If (Ctx, Bad);
+                        Emit_Check_Fail_If (Ctx, Bad, Tag => Tag);
                      end;
                   end if;
                end;
@@ -535,7 +896,7 @@ package body Cg_Expr is
                      Emit_Inst (Ctx.E, C1 & " = cmp_lt_s.i64 " & V64 & ", " & L64);
                      Emit_Inst (Ctx.E, C2 & " = cmp_gt_s.i64 " & V64 & ", " & H64);
                      Emit_Inst (Ctx.E, Bad & " = or.i8 " & C1 & ", " & C2);
-                     Emit_Check_Fail_If (Ctx, Bad);
+                     Emit_Check_Fail_If (Ctx, Bad, Tag => Tag);
                   end;
                elsif not Is_Void_Tree (Rng) and then KIND (Rng) = DN_RANGE_ATTRIBUTE then
                   declare
@@ -555,7 +916,7 @@ package body Cg_Expr is
                         Emit_Inst (Ctx.E, C1 & " = cmp_lt_s.i64 " & V64 & ", " & L64);
                         Emit_Inst (Ctx.E, C2 & " = cmp_gt_s.i64 " & V64 & ", " & H64);
                         Emit_Inst (Ctx.E, Bad & " = or.i8 " & C1 & ", " & C2);
-                        Emit_Check_Fail_If (Ctx, Bad);
+                        Emit_Check_Fail_If (Ctx, Bad, Tag => Tag);
                      end;
                   end;
                end if;
@@ -595,7 +956,7 @@ package body Cg_Expr is
                Always_Bad : constant String := Next_Reg (Ctx.E, "rfail");
             begin
                Emit_Inst (Ctx.E, Always_Bad & " = const.i8 1");
-               Emit_Check_Fail_If (Ctx, Always_Bad);
+               Emit_Check_Fail_If (Ctx, Always_Bad, Tag => Tag);
             end;
             return;
          end if;
@@ -616,17 +977,17 @@ package body Cg_Expr is
                Emit_Inst (Ctx.E, To_String (C2) & " = " & Gt_Op & Val_Pir_Ty & " " &
                  Val_Reg & ", " & Img (Long_Long_Integer (Hi)));
                Emit_Inst (Ctx.E, To_String (Bad) & " = or.i8 " & To_String (C1) & ", " & To_String (C2));
-               Emit_Check_Fail_If (Ctx, To_String (Bad));
+               Emit_Check_Fail_If (Ctx, To_String (Bad), Tag => Tag);
             elsif Need_Lo then
                C1 := To_Unbounded_String (Next_Reg (Ctx.E, "rlo"));
                Emit_Inst (Ctx.E, To_String (C1) & " = " & Lt_Op & Val_Pir_Ty & " " &
                  Val_Reg & ", " & Img (Long_Long_Integer (Lo)));
-               Emit_Check_Fail_If (Ctx, To_String (C1));
+               Emit_Check_Fail_If (Ctx, To_String (C1), Tag => Tag);
             elsif Need_Hi then
                C2 := To_Unbounded_String (Next_Reg (Ctx.E, "rhi"));
                Emit_Inst (Ctx.E, To_String (C2) & " = " & Gt_Op & Val_Pir_Ty & " " &
                  Val_Reg & ", " & Img (Long_Long_Integer (Hi)));
-               Emit_Check_Fail_If (Ctx, To_String (C2));
+               Emit_Check_Fail_If (Ctx, To_String (C2), Tag => Tag);
             end if;
          end;
       end;
@@ -737,27 +1098,76 @@ package body Cg_Expr is
                end if;
             end if;
             declare
-               E1 : constant Expr_Val := Emit_Expr (Ctx, D (AS_EXP1, Rng_Node), T);
-               E2 : constant Expr_Val := Emit_Expr (Ctx, D (AS_EXP2, Rng_Node), T);
+               E1   : constant Expr_Val := Emit_Expr (Ctx, D (AS_EXP1, Rng_Node), T);
+               E2   : constant Expr_Val := Emit_Expr (Ctx, D (AS_EXP2, Rng_Node), T);
+               P1   : constant String := To_String (E1.Pir_Type);
+               P2   : constant String := To_String (E2.Pir_Type);
+               T_PT : constant String := To_String (TI.Pir_Type);
             begin
                Pir_Ty := TI.Pir_Type;
-               if Is_Fixed_Type (T) and then (To_String (E1.Pir_Type) = "f32" or else To_String (E1.Pir_Type) = "f64") then
-                  Low_Reg := To_Unbounded_String (Emit_F64_To_Fixed_Ticks (Ctx, To_String (E1.Reg), To_String (E1.Pir_Type), T, To_String (Pir_Ty)));
+               if Is_Fixed_Type (T) and then (P1 = "f32" or else P1 = "f64") then
+                  Low_Reg := To_Unbounded_String (Emit_F64_To_Fixed_Ticks (Ctx, To_String (E1.Reg), P1, T, T_PT));
+               elsif Is_Fixed_Type (T) or else T_PT = "f32" or else T_PT = "f64" then
+                  Low_Reg := To_Unbounded_String (Emit_Scalar_Coerce (Ctx, To_String (E1.Reg), P1, T_PT,
+                               Is_Unsigned => Is_Unsigned_Scalar (E1.Ada_Type, P1)));
                else
-                  Low_Reg := To_Unbounded_String (Emit_Scalar_Coerce (Ctx, To_String (E1.Reg), To_String (E1.Pir_Type), To_String (Pir_Ty),
-                               Is_Unsigned => Is_Unsigned_Scalar (E1.Ada_Type, To_String (E1.Pir_Type))));
+                  -- P6-W4.5: Preserve widened signed endpoints (e.g. U8 range -1 .. 5) instead of truncating to i8!
+                  if Int_Bits_Of_Pir (P1) > Int_Bits_Of_Pir (T_PT)
+                    or else Int_Bits_Of_Pir (P2) > Int_Bits_Of_Pir (T_PT)
+                    or else (Is_Unsigned_Scalar (T, T_PT)
+                             and then (not Is_Unsigned_Scalar (E1.Ada_Type, P1)
+                                       or else not Is_Unsigned_Scalar (E2.Ada_Type, P2)))
+                  then
+                     Pir_Ty := To_Unbounded_String ("i64");
+                  end if;
+                  Low_Reg := To_Unbounded_String (Emit_Scalar_Coerce (Ctx, To_String (E1.Reg), P1, To_String (Pir_Ty),
+                               Is_Unsigned => Is_Unsigned_Scalar (E1.Ada_Type, P1)));
                end if;
-               if Is_Fixed_Type (T) and then (To_String (E2.Pir_Type) = "f32" or else To_String (E2.Pir_Type) = "f64") then
-                  High_Reg := To_Unbounded_String (Emit_F64_To_Fixed_Ticks (Ctx, To_String (E2.Reg), To_String (E2.Pir_Type), T, To_String (Pir_Ty)));
+               if Is_Fixed_Type (T) and then (P2 = "f32" or else P2 = "f64") then
+                  High_Reg := To_Unbounded_String (Emit_F64_To_Fixed_Ticks (Ctx, To_String (E2.Reg), P2, T, To_String (Pir_Ty)));
                else
-                  High_Reg := To_Unbounded_String (Emit_Scalar_Coerce (Ctx, To_String (E2.Reg), To_String (E2.Pir_Type), To_String (Pir_Ty),
-                                Is_Unsigned => Is_Unsigned_Scalar (E2.Ada_Type, To_String (E2.Pir_Type))));
+                  High_Reg := To_Unbounded_String (Emit_Scalar_Coerce (Ctx, To_String (E2.Reg), P2, To_String (Pir_Ty),
+                                Is_Unsigned => Is_Unsigned_Scalar (E2.Ada_Type, P2)));
                end if;
             end;
          end;
       elsif K = DN_DISCRETE_SUBTYPE then
          declare
             SI : constant TREE := D (AS_SUBTYPE_INDICATION, Rng_Node);
+
+            procedure Emit_Discrete_Subtype_Bounds (Name_Node : TREE) is
+               Def : constant TREE := Get_Name_Defn (Name_Node);
+               TS  : constant TREE := Subst_Tree (Ctx, D (SM_TYPE_SPEC, Def));
+               RTS : constant TREE := Resolve_Type_Spec (TS);
+               TI  : constant Type_Info := Get_Type_Info (Ctx, TS);
+               St  : Boolean;
+               Lo, Hi : Integer_64;
+               SR_PT, SR_Lo, SR_Hi : Unbounded_String;
+            begin
+               Pir_Ty := TI.Pir_Type;
+               if Try_Load_Saved_Range (Ctx, RTS, SR_PT, SR_Lo, SR_Hi) then
+                  Pir_Ty   := SR_PT;
+                  Low_Reg  := SR_Lo;
+                  High_Reg := SR_Hi;
+                  return;
+               end if;
+               Get_Discrete_Bounds (TS, St, Lo, Hi);
+               if St then
+                  declare
+                     Is_U : constant Boolean := Is_Unsigned_Scalar (TS, To_String (Pir_Ty));
+                  begin
+                     if not Fits_In_Pir_Ty (Lo, To_String (Pir_Ty), Is_U)
+                       or else not Fits_In_Pir_Ty (Hi, To_String (Pir_Ty), Is_U)
+                     then
+                        Pir_Ty := To_Unbounded_String ("i64");
+                     end if;
+                     Low_Reg  := To_Unbounded_String (Emit_Int_Const (Ctx, Lo, To_String (Pir_Ty), "lo"));
+                     High_Reg := To_Unbounded_String (Emit_Int_Const (Ctx, Hi, To_String (Pir_Ty), "hi"));
+                  end;
+               else
+                  Emit_Discrete_Range (Ctx, D (SM_RANGE, RTS), Pir_Ty, Low_Reg, High_Reg);
+               end if;
+            end Emit_Discrete_Subtype_Bounds;
          begin
             if KIND (SI) = DN_SUBTYPE_INDICATION then
                declare
@@ -794,89 +1204,9 @@ package body Cg_Expr is
                      return;
                   end if;
                end;
-               declare
-                  Def : constant TREE := Get_Name_Defn (D (AS_NAME, SI));
-                  TS  : constant TREE := Subst_Tree (Ctx, D (SM_TYPE_SPEC, Def));
-                  RTS : constant TREE := Resolve_Type_Spec (TS);
-                  TI  : constant Type_Info := Get_Type_Info (Ctx, TS);
-                  St  : Boolean;
-                  Lo, Hi : Integer_64;
-               begin
-                  Pir_Ty := TI.Pir_Type;
-                  declare
-                     SR : Saved_Range_Info;
-                  begin
-                     if Try_Lookup_Saved_Range (Ctx, RTS, SR) then
-                        declare
-                           SR_U : constant Boolean := Is_Unsigned_Scalar (TS, To_String (SR.Pir_Type));
-                        begin
-                           Low_Reg  := To_Unbounded_String
-                             (Emit_Scalar_Coerce (Ctx, Load_Saved_Slot (Ctx, To_String (SR.Lo_Ptr), To_String (SR.Pir_Type), SR.Align, SR.Is_Global),
-                                                  To_String (SR.Pir_Type), To_String (Pir_Ty), Is_Unsigned => SR_U));
-                           High_Reg := To_Unbounded_String
-                             (Emit_Scalar_Coerce (Ctx, Load_Saved_Slot (Ctx, To_String (SR.Hi_Ptr), To_String (SR.Pir_Type), SR.Align, SR.Is_Global),
-                                                  To_String (SR.Pir_Type), To_String (Pir_Ty), Is_Unsigned => SR_U));
-                        end;
-                        return;
-                     end if;
-                  end;
-                  Get_Discrete_Bounds (TS, St, Lo, Hi);
-                  if St then
-                     declare
-                        RL : constant String := Next_Reg (Ctx.E, "lo");
-                        RH : constant String := Next_Reg (Ctx.E, "hi");
-                     begin
-                        Emit_Inst (Ctx.E, RL & " = const." & To_String (Pir_Ty) & " " & Img (Long_Long_Integer (Lo)));
-                        Emit_Inst (Ctx.E, RH & " = const." & To_String (Pir_Ty) & " " & Img (Long_Long_Integer (Hi)));
-                        Low_Reg  := To_Unbounded_String (RL);
-                        High_Reg := To_Unbounded_String (RH);
-                     end;
-                  else
-                     Emit_Discrete_Range (Ctx, D (SM_RANGE, RTS), Pir_Ty, Low_Reg, High_Reg);
-                  end if;
-               end;
+               Emit_Discrete_Subtype_Bounds (D (AS_NAME, SI));
             else
-               declare
-                  Def : constant TREE := Get_Name_Defn (SI);
-                  TS  : constant TREE := Subst_Tree (Ctx, D (SM_TYPE_SPEC, Def));
-                  RTS : constant TREE := Resolve_Type_Spec (TS);
-                  TI  : constant Type_Info := Get_Type_Info (Ctx, TS);
-                  St  : Boolean;
-                  Lo, Hi : Integer_64;
-               begin
-                  Pir_Ty := TI.Pir_Type;
-                  declare
-                     SR : Saved_Range_Info;
-                  begin
-                     if Try_Lookup_Saved_Range (Ctx, RTS, SR) then
-                        declare
-                           SR_U : constant Boolean := Is_Unsigned_Scalar (TS, To_String (SR.Pir_Type));
-                        begin
-                           Low_Reg  := To_Unbounded_String
-                             (Emit_Scalar_Coerce (Ctx, Load_Saved_Slot (Ctx, To_String (SR.Lo_Ptr), To_String (SR.Pir_Type), SR.Align, SR.Is_Global),
-                                                  To_String (SR.Pir_Type), To_String (Pir_Ty), Is_Unsigned => SR_U));
-                           High_Reg := To_Unbounded_String
-                             (Emit_Scalar_Coerce (Ctx, Load_Saved_Slot (Ctx, To_String (SR.Hi_Ptr), To_String (SR.Pir_Type), SR.Align, SR.Is_Global),
-                                                  To_String (SR.Pir_Type), To_String (Pir_Ty), Is_Unsigned => SR_U));
-                        end;
-                        return;
-                     end if;
-                  end;
-                  Get_Discrete_Bounds (TS, St, Lo, Hi);
-                  if St then
-                     declare
-                        RL : constant String := Next_Reg (Ctx.E, "lo");
-                        RH : constant String := Next_Reg (Ctx.E, "hi");
-                     begin
-                        Emit_Inst (Ctx.E, RL & " = const." & To_String (Pir_Ty) & " " & Img (Long_Long_Integer (Lo)));
-                        Emit_Inst (Ctx.E, RH & " = const." & To_String (Pir_Ty) & " " & Img (Long_Long_Integer (Hi)));
-                        Low_Reg  := To_Unbounded_String (RL);
-                        High_Reg := To_Unbounded_String (RH);
-                     end;
-                  else
-                     Emit_Discrete_Range (Ctx, D (SM_RANGE, RTS), Pir_Ty, Low_Reg, High_Reg);
-                  end if;
-               end;
+               Emit_Discrete_Subtype_Bounds (SI);
             end if;
          end;
       elsif K = DN_RANGE_ATTRIBUTE then
@@ -895,19 +1225,29 @@ package body Cg_Expr is
             begin
             if not Is_Void_Tree (Pfx_Def) and then KIND (Pfx_Def) in CLASS_TYPE_NAME then
                declare
-                  TS : constant TREE := Subst_Tree (Ctx, D (SM_TYPE_SPEC, Pfx_Def));
-                  TI : constant Type_Info := Get_Type_Info (Ctx, TS);
-                  IT : constant TREE := TI.Dims (Dim).Idx_Type;
+                  TS  : constant TREE := Subst_Tree (Ctx, D (SM_TYPE_SPEC, Pfx_Def));
+                  TI  : constant Type_Info := Get_Type_Info (Ctx, TS);
+                  IT  : constant TREE := TI.Dims (Dim).Idx_Type;
                   ITI : constant Type_Info := Get_Type_Info (Ctx, IT);
-                  RL : constant String := Next_Reg (Ctx.E, "lo");
-                  RH : constant String := Next_Reg (Ctx.E, "hi");
+                  SR_PT, SR_Lo, SR_Hi : Unbounded_String;
                begin
                   Pir_Ty := ITI.Pir_Type;
                   if TI.Dims (Dim).Is_Static then
-                     Emit_Inst (Ctx.E, RL & " = const." & To_String (Pir_Ty) & " " & Img (Long_Long_Integer (TI.Dims (Dim).First)));
-                     Emit_Inst (Ctx.E, RH & " = const." & To_String (Pir_Ty) & " " & Img (Long_Long_Integer (TI.Dims (Dim).Last)));
-                     Low_Reg  := To_Unbounded_String (RL);
-                     High_Reg := To_Unbounded_String (RH);
+                     declare
+                        Is_U : constant Boolean := Is_Unsigned_Scalar (IT, To_String (Pir_Ty));
+                     begin
+                        if not Fits_In_Pir_Ty (TI.Dims (Dim).First, To_String (Pir_Ty), Is_U)
+                          or else not Fits_In_Pir_Ty (TI.Dims (Dim).Last, To_String (Pir_Ty), Is_U)
+                        then
+                           Pir_Ty := To_Unbounded_String ("i64");
+                        end if;
+                        Low_Reg  := To_Unbounded_String (Emit_Int_Const (Ctx, TI.Dims (Dim).First, To_String (Pir_Ty), "lo"));
+                        High_Reg := To_Unbounded_String (Emit_Int_Const (Ctx, TI.Dims (Dim).Last, To_String (Pir_Ty), "hi"));
+                     end;
+                  elsif Try_Load_Saved_Range (Ctx, IT, SR_PT, SR_Lo, SR_Hi) then
+                     Pir_Ty   := SR_PT;
+                     Low_Reg  := SR_Lo;
+                     High_Reg := SR_Hi;
                   else
                      Emit_Discrete_Range (Ctx, D (SM_RANGE, Resolve_Type_Spec (IT)), Pir_Ty, Low_Reg, High_Reg);
                   end if;
@@ -915,7 +1255,7 @@ package body Cg_Expr is
             else
                declare
                   Pfx_T : constant TREE := (if KIND (Pfx) in CLASS_EXP
-                                            then Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_EXP_TYPE, Pfx)))
+                                            then Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, Pfx))
                                             else CONST_VOID);
                   Arr   : Expr_Val;
                   F32, L32 : Unbounded_String;
@@ -923,10 +1263,10 @@ package body Cg_Expr is
                   if not Is_Void_Tree (Pfx_T) and then Is_Access_Type (Pfx_T) then
                      declare
                         PV    : constant Expr_Val := Emit_Expr (Ctx, Pfx);
-                        Des_T : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_DESIG_TYPE, Pfx_T)));
+                        Des_T : constant TREE := Subst_Resolve_Type (Ctx, D (SM_DESIG_TYPE, Pfx_T));
                      begin
                         Emit_Null_Check (Ctx, To_String (PV.Reg));
-                        if Is_Access_To_Uncon_Array (Pfx_T) then
+                        if Is_Access_To_Uncon_Array (Ctx, Pfx_T) then
                            Emit_Unpack_Arr_Desc (Ctx, To_String (PV.Reg), Des_T, Arr);
                         else
                            Arr.Kind := EK_Addr; Arr.Reg := PV.Reg; Arr.Ada_Type := Des_T;
@@ -962,21 +1302,19 @@ package body Cg_Expr is
       First_R  : out Unbounded_String;
       Last_R   : out Unbounded_String)
    is
-      IT     : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, Idx_Type));
+      IT     : constant TREE := Subst_Resolve_Type (Ctx, Idx_Type);
       St     : Boolean := False;
       Lo, Hi : Integer_64 := 1;
    begin
       declare
-         SR : Saved_Range_Info;
+         SR_PT, LR0, HR0 : Unbounded_String;
       begin
-         if Try_Lookup_Saved_Range (Ctx, IT, SR) then
+         if Try_Load_Saved_Range (Ctx, IT, SR_PT, LR0, HR0) then
             declare
-               LR0  : constant String := Load_Saved_Slot (Ctx, To_String (SR.Lo_Ptr), To_String (SR.Pir_Type), SR.Align, SR.Is_Global);
-               HR0  : constant String := Load_Saved_Slot (Ctx, To_String (SR.Hi_Ptr), To_String (SR.Pir_Type), SR.Align, SR.Is_Global);
-               Is_U : constant Boolean := Is_Unsigned_Scalar (IT, To_String (SR.Pir_Type));
+               Is_U : constant Boolean := Is_Unsigned_Scalar (IT, To_String (SR_PT));
             begin
-               First_R := To_Unbounded_String (Emit_Int_Convert (Ctx, LR0, To_String (SR.Pir_Type), "i64", Is_Unsigned => Is_U));
-               Last_R  := To_Unbounded_String (Emit_Int_Convert (Ctx, HR0, To_String (SR.Pir_Type), "i64", Is_Unsigned => Is_U));
+               First_R := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (LR0), To_String (SR_PT), "i64", Is_Unsigned => Is_U));
+               Last_R  := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (HR0), To_String (SR_PT), "i64", Is_Unsigned => Is_U));
                return;
             end;
          end if;
@@ -1107,19 +1445,43 @@ package body Cg_Expr is
    end Emit_Range_End_Checked_I64;
 
    procedure Emit_Agg_Pass1_Bounds
-     (Ctx      : in out Context;
-      Agg_Node : TREE;
-      Tgt_TI   : Type_Info;
-      Base_TI  : Type_Info;
-      ND       : Natural;
-      Firsts   : out Str_Array_4;
-      Lasts    : out Str_Array_4;
-      Rng_Keys : in out U32_Vecs.Vector;
-      Exp_Keys : in out U32_Vecs.Vector)
+     (Ctx          : in out Context;
+      Agg_Node     : TREE;
+      Tgt_TI       : Type_Info;
+      Base_TI      : Type_Info;
+      ND           : Natural;
+      Firsts       : out Str_Array_4;
+      Lasts        : out Str_Array_4;
+      Rng_Keys     : in out U32_Vecs.Vector;
+      Exp_Keys     : in out U32_Vecs.Vector;
+      Others_Dims  : Bool_Array_4 := (others => False))
    is
       Cur_Agg : TREE := Agg_Node;
    begin
       for Dim_I in 1 .. ND loop
+         if Others_Dims (Dim_I) and then Tgt_TI.Kind = TK_Constrained_Array and then Dim_I <= Tgt_TI.NDims then
+            Emit_Index_Bounds (Ctx, Tgt_TI.Dims (Dim_I).Idx_Type, Firsts (Dim_I), Lasts (Dim_I));
+            -- Advance Cur_Agg to first inner subaggregate so inner dimensions still compute bounds!
+            if not Is_Void_Tree (Cur_Agg) and then KIND (Cur_Agg) = DN_AGGREGATE then
+               declare
+                  AL : SEQ_TYPE := LIST (D (AS_GENERAL_ASSOC_S, Cur_Agg));
+                  It : TREE;
+               begin
+                  Cur_Agg := CONST_VOID;
+                  if not IS_EMPTY (AL) then
+                     POP (AL, It);
+                     Cur_Agg := (if KIND (It) in DN_ASSOC | DN_NAMED then D (AS_EXP, It) else It);
+                  end if;
+               end;
+               while not Is_Void_Tree (Cur_Agg)
+                 and then KIND (Cur_Agg) in DN_PARENTHESIZED | DN_QUALIFIED
+               loop
+                  Cur_Agg := D (AS_EXP, Cur_Agg);
+               end loop;
+            else
+               Cur_Agg := CONST_VOID;
+            end if;
+         else
          declare
             Assocs  : SEQ_TYPE :=
               (if not Is_Void_Tree (Cur_Agg) and then KIND (Cur_Agg) = DN_AGGREGATE
@@ -1286,6 +1648,7 @@ package body Cg_Expr is
                Cur_Agg := D (AS_EXP, Cur_Agg);
             end loop;
          end;
+         end if;
       end loop;
    end Emit_Agg_Pass1_Bounds;
 
@@ -1459,13 +1822,13 @@ package body Cg_Expr is
    end Emit_Array_Length_Check;
 
    -- Helper: true if T is an access type whose base designated type is an unconstrained array
-   function Is_Access_To_Uncon_Array (T : TREE) return Boolean is
-      R : constant TREE := Resolve_Type_Spec (T);
-      B : constant TREE := Resolve_Type_Spec (Base_Type_Spec (T));
+   function Is_Access_To_Uncon_Array (Ctx : Context; T : TREE) return Boolean is
+      R : constant TREE := Subst_Resolve_Type (Ctx, T);
+      B : constant TREE := Subst_Base_Type (Ctx, T);
    begin
       if not Is_Void_Tree (B) and then (KIND (B) = DN_ACCESS or else KIND (B) = DN_CONSTRAINED_ACCESS) then
          declare
-            DT : constant TREE := Resolve_Type_Spec (D (SM_DESIG_TYPE, B));
+            DT : constant TREE := Subst_Resolve_Type (Ctx, D (SM_DESIG_TYPE, B));
          begin
             if not Is_Void_Tree (DT) and then KIND (DT) = DN_ARRAY then
                return True;
@@ -1474,7 +1837,7 @@ package body Cg_Expr is
       end if;
       if not Is_Void_Tree (R) and then (KIND (R) = DN_ACCESS or else KIND (R) = DN_CONSTRAINED_ACCESS) then
          declare
-            DT : constant TREE := Resolve_Type_Spec (D (SM_DESIG_TYPE, R));
+            DT : constant TREE := Subst_Resolve_Type (Ctx, D (SM_DESIG_TYPE, R));
          begin
             if not Is_Void_Tree (DT) and then KIND (DT) = DN_ARRAY then
                return True;
@@ -1665,7 +2028,7 @@ package body Cg_Expr is
       Is_Access  : Boolean := False;
       Tag        : String := "")
    is
-      RT : TREE := Resolve_Type_Spec (Subst_Tree (Ctx, Target_Rec));
+      RT : TREE := Subst_Resolve_Type (Ctx, Target_Rec);
       RT_Orig : constant TREE := RT;
    begin
       if not Ctx.Enable_Checks or else Is_Void_Tree (RT) then
@@ -1675,13 +2038,13 @@ package body Cg_Expr is
          if KIND (RT) /= DN_ACCESS and then KIND (RT) /= DN_CONSTRAINED_ACCESS then
             return;
          end if;
-         RT := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_DESIG_TYPE, RT)));
+         RT := Subst_Resolve_Type (Ctx, D (SM_DESIG_TYPE, RT));
       end if;
       if Is_Void_Tree (RT) then
          return;
       end if;
       if Is_Access and then KIND (RT) = DN_CONSTRAINED_ARRAY
-        and then Is_Access_To_Uncon_Array (RT_Orig)
+        and then Is_Access_To_Uncon_Array (Ctx, RT_Orig)
       then
          -- LRM 3.8(4) / 4.6(11): constrained access-to-array exact bound check (skip if null)
          declare
@@ -1778,18 +2141,7 @@ package body Cg_Expr is
                            ER  : Unbounded_String;
                            Neq : constant String := Next_Reg (Ctx.E, "dcne");
                         begin
-                           if Ctx.Saved_Type_Discs.Contains (Tree_Key (RT))
-                             and then (Ctx.Saved_Type_Discs.Element (Tree_Key (RT)).Is_Global
-                                       or else Ctx.Saved_Type_Discs.Element (Tree_Key (RT)).Owner_Subp = Ctx.Cur_Subp_Key)
-                             and then FIdx + 1 <= Ctx.Saved_Type_Discs.Element (Tree_Key (RT)).Count
-                           then
-                              declare
-                                 SD : constant Saved_Disc_Info := Ctx.Saved_Type_Discs.Element (Tree_Key (RT));
-                                 LV : constant String := Load_Saved_Slot (Ctx, To_String (SD.Ptrs (FIdx + 1)), To_String (SD.Pir_Types (FIdx + 1)), SD.Aligns (FIdx + 1), SD.Is_Global);
-                              begin
-                                 ER := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, LV, To_String (SD.Pir_Types (FIdx + 1)), CT));
-                              end;
-                           else
+                           if not Try_Load_Saved_Disc_I64 (Ctx, RT, FIdx + 1, CT, ER) then
                               declare
                                  EV : constant Expr_Val := Emit_Expr (Ctx, Exp, CT);
                               begin
@@ -1837,6 +2189,32 @@ package body Cg_Expr is
    is
       ST : constant TREE := Subst_Resolve_Type (Ctx, Src_T);
       DT : constant TREE := Subst_Resolve_Type (Ctx, Dst_T);
+
+      procedure Emit_Check_Range_Equiv
+        (A1, B1, A2, B2 : String;
+         Is_Float       : Boolean := False)
+      is
+         Gt_Op : constant String := (if Is_Float then "fcmp_ogt.f64 " else "cmp_gt_s.i64 ");
+         Eq_Op : constant String := (if Is_Float then "fcmp_oeq.f64 " else "cmp_eq.i64 ");
+         N1 : constant String := Next_Reg (Ctx.E, "smn1");
+         N2 : constant String := Next_Reg (Ctx.E, "smn2");
+         BN : constant String := Next_Reg (Ctx.E, "smbn");
+         E1 : constant String := Next_Reg (Ctx.E, "sme1");
+         E2 : constant String := Next_Reg (Ctx.E, "sme2");
+         BE : constant String := Next_Reg (Ctx.E, "smbe");
+         Ok : constant String := Next_Reg (Ctx.E, "smok");
+         Bd : constant String := Next_Reg (Ctx.E, "smbd");
+      begin
+         Emit_Inst (Ctx.E, N1 & " = " & Gt_Op & A1 & ", " & B1);
+         Emit_Inst (Ctx.E, N2 & " = " & Gt_Op & A2 & ", " & B2);
+         Emit_Inst (Ctx.E, BN & " = and.i8 " & N1 & ", " & N2);
+         Emit_Inst (Ctx.E, E1 & " = " & Eq_Op & A1 & ", " & A2);
+         Emit_Inst (Ctx.E, E2 & " = " & Eq_Op & B1 & ", " & B2);
+         Emit_Inst (Ctx.E, BE & " = and.i8 " & E1 & ", " & E2);
+         Emit_Inst (Ctx.E, Ok & " = or.i8 " & BN & ", " & BE);
+         Emit_Inst (Ctx.E, Bd & " = xor.i8 " & Ok & ", 1");
+         Emit_Check_Fail_If (Ctx, Bd);
+      end Emit_Check_Range_Equiv;
    begin
       if not Ctx.Enable_Checks or else Depth > 6
         or else Is_Void_Tree (ST) or else Is_Void_Tree (DT) or else ST = DT
@@ -1857,22 +2235,24 @@ package body Cg_Expr is
                Get_Discrete_Bounds (T, St, LoI, HiI);
                if St then
                   declare
-                     RL : constant String := Next_Reg (Ctx.E, "sml");
-                     RH : constant String := Next_Reg (Ctx.E, "smh");
+                     Is_U : constant Boolean := Is_Unsigned_Scalar (T, To_String (PT));
                   begin
-                     Emit_Inst (Ctx.E, RL & " = const." & To_String (PT) & " " & Img (Long_Long_Integer (LoI)));
-                     Emit_Inst (Ctx.E, RH & " = const." & To_String (PT) & " " & Img (Long_Long_Integer (HiI)));
-                     Lo := To_Unbounded_String (RL);
-                     Hi := To_Unbounded_String (RH);
+                     if not Fits_In_Pir_Ty (LoI, To_String (PT), Is_U)
+                       or else not Fits_In_Pir_Ty (HiI, To_String (PT), Is_U)
+                     then
+                        PT := To_Unbounded_String ("i64");
+                     end if;
+                     Lo := To_Unbounded_String (Emit_Int_Const (Ctx, LoI, To_String (PT), "sml"));
+                     Hi := To_Unbounded_String (Emit_Int_Const (Ctx, HiI, To_String (PT), "smh"));
                   end;
                else
                   declare
-                     SR : Saved_Range_Info;
+                     SR_PT, SR_Lo, SR_Hi : Unbounded_String;
                   begin
-                     if Try_Lookup_Saved_Range (Ctx, T, SR) then
-                        PT := SR.Pir_Type;
-                        Lo := To_Unbounded_String (Load_Saved_Slot (Ctx, To_String (SR.Lo_Ptr), To_String (SR.Pir_Type), SR.Align, SR.Is_Global));
-                        Hi := To_Unbounded_String (Load_Saved_Slot (Ctx, To_String (SR.Hi_Ptr), To_String (SR.Pir_Type), SR.Align, SR.Is_Global));
+                     if Try_Load_Saved_Range (Ctx, T, SR_PT, SR_Lo, SR_Hi) then
+                        PT := SR_PT;
+                        Lo := SR_Lo;
+                        Hi := SR_Hi;
                      else
                         Emit_Discrete_Range (Ctx, D (SM_RANGE, T), PT, Lo, Hi);
                      end if;
@@ -1889,24 +2269,8 @@ package body Cg_Expr is
                B1 : constant String := Emit_Int_Convert (Ctx, To_String (H1), To_String (T1), "i64", Is_Unsigned => U1);
                A2 : constant String := Emit_Int_Convert (Ctx, To_String (L2), To_String (T2), "i64", Is_Unsigned => U2);
                B2 : constant String := Emit_Int_Convert (Ctx, To_String (H2), To_String (T2), "i64", Is_Unsigned => U2);
-               N1 : constant String := Next_Reg (Ctx.E, "smn1");
-               N2 : constant String := Next_Reg (Ctx.E, "smn2");
-               BN : constant String := Next_Reg (Ctx.E, "smbn");
-               E1 : constant String := Next_Reg (Ctx.E, "sme1");
-               E2 : constant String := Next_Reg (Ctx.E, "sme2");
-               BE : constant String := Next_Reg (Ctx.E, "smbe");
-               Ok : constant String := Next_Reg (Ctx.E, "smok");
-               Bd : constant String := Next_Reg (Ctx.E, "smbd");
             begin
-               Emit_Inst (Ctx.E, N1 & " = cmp_gt_s.i64 " & A1 & ", " & B1);
-               Emit_Inst (Ctx.E, N2 & " = cmp_gt_s.i64 " & A2 & ", " & B2);
-               Emit_Inst (Ctx.E, BN & " = and.i8 " & N1 & ", " & N2);
-               Emit_Inst (Ctx.E, E1 & " = cmp_eq.i64 " & A1 & ", " & A2);
-               Emit_Inst (Ctx.E, E2 & " = cmp_eq.i64 " & B1 & ", " & B2);
-               Emit_Inst (Ctx.E, BE & " = and.i8 " & E1 & ", " & E2);
-               Emit_Inst (Ctx.E, Ok & " = or.i8 " & BN & ", " & BE);
-               Emit_Inst (Ctx.E, Bd & " = xor.i8 " & Ok & ", 1");
-               Emit_Check_Fail_If (Ctx, Bd);
+               Emit_Check_Range_Equiv (A1, B1, A2, B2);
             end;
          end;
 
@@ -1919,26 +2283,10 @@ package body Cg_Expr is
             for D_I in 1 .. ND loop
                declare
                   F1, L1, F2, L2 : Unbounded_String;
-                  N1 : constant String := Next_Reg (Ctx.E, "san1");
-                  N2 : constant String := Next_Reg (Ctx.E, "san2");
-                  BN : constant String := Next_Reg (Ctx.E, "sabn");
-                  E1 : constant String := Next_Reg (Ctx.E, "sae1");
-                  E2 : constant String := Next_Reg (Ctx.E, "sae2");
-                  BE : constant String := Next_Reg (Ctx.E, "sabe");
-                  Ok : constant String := Next_Reg (Ctx.E, "saok");
-                  Bd : constant String := Next_Reg (Ctx.E, "sabd");
                begin
                   Emit_Index_Bounds (Ctx, STI.Dims (D_I).Idx_Type, F1, L1);
                   Emit_Index_Bounds (Ctx, DTI.Dims (D_I).Idx_Type, F2, L2);
-                  Emit_Inst (Ctx.E, N1 & " = cmp_gt_s.i64 " & To_String (F1) & ", " & To_String (L1));
-                  Emit_Inst (Ctx.E, N2 & " = cmp_gt_s.i64 " & To_String (F2) & ", " & To_String (L2));
-                  Emit_Inst (Ctx.E, BN & " = and.i8 " & N1 & ", " & N2);
-                  Emit_Inst (Ctx.E, E1 & " = cmp_eq.i64 " & To_String (F1) & ", " & To_String (F2));
-                  Emit_Inst (Ctx.E, E2 & " = cmp_eq.i64 " & To_String (L1) & ", " & To_String (L2));
-                  Emit_Inst (Ctx.E, BE & " = and.i8 " & E1 & ", " & E2);
-                  Emit_Inst (Ctx.E, Ok & " = or.i8 " & BN & ", " & BE);
-                  Emit_Inst (Ctx.E, Bd & " = xor.i8 " & Ok & ", 1");
-                  Emit_Check_Fail_If (Ctx, Bd);
+                  Emit_Check_Range_Equiv (To_String (F1), To_String (L1), To_String (F2), To_String (L2));
                end;
             end loop;
             Emit_Subtypes_Match_Check (Ctx, STI.Elem_Type, DTI.Elem_Type, Depth + 1);
@@ -1961,54 +2309,25 @@ package body Cg_Expr is
                      POP (L2, E2);
                      D_I := D_I + 1;
                      declare
-                        V1, V2 : Unbounded_String;
-                        T1, T2 : Unbounded_String;
+                        AT1 : constant TREE := (if not Is_Void_Tree (E1) and then KIND (E1) in CLASS_EXP then Subst_Tree (Ctx, D (SM_EXP_TYPE, E1)) else CONST_VOID);
+                        AT2 : constant TREE := (if not Is_Void_Tree (E2) and then KIND (E2) in CLASS_EXP then Subst_Tree (Ctx, D (SM_EXP_TYPE, E2)) else CONST_VOID);
                         A1, A2 : Unbounded_String;
                         Ne     : constant String := Next_Reg (Ctx.E, "sdne");
                      begin
-                        if Ctx.Saved_Type_Discs.Contains (Tree_Key (ST))
-                          and then D_I <= Ctx.Saved_Type_Discs.Element (Tree_Key (ST)).Count
-                          and then (Ctx.Saved_Type_Discs.Element (Tree_Key (ST)).Is_Global
-                                    or else Ctx.Saved_Type_Discs.Element (Tree_Key (ST)).Owner_Subp = Ctx.Cur_Subp_Key)
-                        then
-                           declare
-                              SD : constant Saved_Disc_Info := Ctx.Saved_Type_Discs.Element (Tree_Key (ST));
-                           begin
-                              T1 := SD.Pir_Types (D_I);
-                              V1 := To_Unbounded_String (Load_Saved_Slot (Ctx, To_String (SD.Ptrs (D_I)), To_String (T1), SD.Aligns (D_I), SD.Is_Global));
-                           end;
-                        else
+                        if not Try_Load_Saved_Disc_I64 (Ctx, ST, D_I, AT1, A1) then
                            declare
                               EV : constant Expr_Val := Emit_Expr (Ctx, E1);
                            begin
-                              T1 := EV.Pir_Type; V1 := EV.Reg;
+                              A1 := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (EV.Reg), To_String (EV.Pir_Type), EV.Ada_Type));
                            end;
                         end if;
-                        if Ctx.Saved_Type_Discs.Contains (Tree_Key (DT))
-                          and then D_I <= Ctx.Saved_Type_Discs.Element (Tree_Key (DT)).Count
-                          and then (Ctx.Saved_Type_Discs.Element (Tree_Key (DT)).Is_Global
-                                    or else Ctx.Saved_Type_Discs.Element (Tree_Key (DT)).Owner_Subp = Ctx.Cur_Subp_Key)
-                        then
-                           declare
-                              SD : constant Saved_Disc_Info := Ctx.Saved_Type_Discs.Element (Tree_Key (DT));
-                           begin
-                              T2 := SD.Pir_Types (D_I);
-                              V2 := To_Unbounded_String (Load_Saved_Slot (Ctx, To_String (SD.Ptrs (D_I)), To_String (T2), SD.Aligns (D_I), SD.Is_Global));
-                           end;
-                        else
+                        if not Try_Load_Saved_Disc_I64 (Ctx, DT, D_I, AT2, A2) then
                            declare
                               EV : constant Expr_Val := Emit_Expr (Ctx, E2);
                            begin
-                              T2 := EV.Pir_Type; V2 := EV.Reg;
+                              A2 := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (EV.Reg), To_String (EV.Pir_Type), EV.Ada_Type));
                            end;
                         end if;
-                        declare
-                           AT1 : constant TREE := (if not Is_Void_Tree (E1) and then KIND (E1) in CLASS_EXP then Subst_Tree (Ctx, D (SM_EXP_TYPE, E1)) else CONST_VOID);
-                           AT2 : constant TREE := (if not Is_Void_Tree (E2) and then KIND (E2) in CLASS_EXP then Subst_Tree (Ctx, D (SM_EXP_TYPE, E2)) else CONST_VOID);
-                        begin
-                           A1 := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (V1), To_String (T1), AT1));
-                           A2 := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (V2), To_String (T2), AT2));
-                        end;
                         Emit_Inst (Ctx.E, Ne & " = cmp_ne.i64 " & To_String (A1) & ", " & To_String (A2));
                         Emit_Check_Fail_If (Ctx, Ne);
                      end;
@@ -2068,13 +2387,13 @@ package body Cg_Expr is
             then
                declare
                   procedure Get_Real_Bounds (T_Node : TREE; R_Node : TREE; VL, VH : out Expr_Val) is
-                     SR : Saved_Range_Info;
+                     SR_PT, L0, H0 : Unbounded_String;
                   begin
-                     if Try_Lookup_Saved_Range (Ctx, T_Node, SR) then
-                        VL.Kind := EK_Scalar; VL.Pir_Type := SR.Pir_Type; VL.Ada_Type := T_Node; VL.Align := SR.Align;
-                        VL.Reg  := To_Unbounded_String (Load_Saved_Slot (Ctx, To_String (SR.Lo_Ptr), To_String (SR.Pir_Type), SR.Align, SR.Is_Global));
-                        VH.Kind := EK_Scalar; VH.Pir_Type := SR.Pir_Type; VH.Ada_Type := T_Node; VH.Align := SR.Align;
-                        VH.Reg  := To_Unbounded_String (Load_Saved_Slot (Ctx, To_String (SR.Hi_Ptr), To_String (SR.Pir_Type), SR.Align, SR.Is_Global));
+                     if Try_Load_Saved_Range (Ctx, T_Node, SR_PT, L0, H0) then
+                        VL.Kind := EK_Scalar; VL.Pir_Type := SR_PT; VL.Ada_Type := T_Node; VL.Align := (if To_String (SR_PT) = "f32" then 4 else 8);
+                        VL.Reg  := L0;
+                        VH.Kind := EK_Scalar; VH.Pir_Type := SR_PT; VH.Ada_Type := T_Node; VH.Align := VL.Align;
+                        VH.Reg  := H0;
                         return;
                      end if;
                      VL := Emit_Expr (Ctx, D (AS_EXP1, R_Node), T_Node);
@@ -2090,24 +2409,8 @@ package body Cg_Expr is
                         B1 : constant String := Emit_Scalar_Coerce (Ctx, To_String (V1H.Reg), To_String (V1H.Pir_Type), "f64");
                         A2 : constant String := Emit_Scalar_Coerce (Ctx, To_String (V2L.Reg), To_String (V2L.Pir_Type), "f64");
                         B2 : constant String := Emit_Scalar_Coerce (Ctx, To_String (V2H.Reg), To_String (V2H.Pir_Type), "f64");
-                        N1 : constant String := Next_Reg (Ctx.E, "sfn1");
-                        N2 : constant String := Next_Reg (Ctx.E, "sfn2");
-                        BN : constant String := Next_Reg (Ctx.E, "sfbn");
-                        E1 : constant String := Next_Reg (Ctx.E, "sfe1");
-                        E2 : constant String := Next_Reg (Ctx.E, "sfe2");
-                        BE : constant String := Next_Reg (Ctx.E, "sfbe");
-                        Ok : constant String := Next_Reg (Ctx.E, "sfok");
-                        Bd : constant String := Next_Reg (Ctx.E, "sfbd");
                      begin
-                        Emit_Inst (Ctx.E, N1 & " = fcmp_ogt.f64 " & A1 & ", " & B1);
-                        Emit_Inst (Ctx.E, N2 & " = fcmp_ogt.f64 " & A2 & ", " & B2);
-                        Emit_Inst (Ctx.E, BN & " = and.i8 " & N1 & ", " & N2);
-                        Emit_Inst (Ctx.E, E1 & " = fcmp_oeq.f64 " & A1 & ", " & A2);
-                        Emit_Inst (Ctx.E, E2 & " = fcmp_oeq.f64 " & B1 & ", " & B2);
-                        Emit_Inst (Ctx.E, BE & " = and.i8 " & E1 & ", " & E2);
-                        Emit_Inst (Ctx.E, Ok & " = or.i8 " & BN & ", " & BE);
-                        Emit_Inst (Ctx.E, Bd & " = xor.i8 " & Ok & ", 1");
-                        Emit_Check_Fail_If (Ctx, Bd);
+                        Emit_Check_Range_Equiv (A1, B1, A2, B2, Is_Float => True);
                      end;
                   else
                      declare
@@ -2125,24 +2428,8 @@ package body Cg_Expr is
                         B1 : constant String := To_Fixed_I64 (V1H, ST);
                         A2 : constant String := To_Fixed_I64 (V2L, DT);
                         B2 : constant String := To_Fixed_I64 (V2H, DT);
-                        N1 : constant String := Next_Reg (Ctx.E, "sxn1");
-                        N2 : constant String := Next_Reg (Ctx.E, "sxn2");
-                        BN : constant String := Next_Reg (Ctx.E, "sxbn");
-                        E1 : constant String := Next_Reg (Ctx.E, "sxe1");
-                        E2 : constant String := Next_Reg (Ctx.E, "sxe2");
-                        BE : constant String := Next_Reg (Ctx.E, "sxbe");
-                        Ok : constant String := Next_Reg (Ctx.E, "sxok");
-                        Bd : constant String := Next_Reg (Ctx.E, "sxbd");
                      begin
-                        Emit_Inst (Ctx.E, N1 & " = cmp_gt_s.i64 " & A1 & ", " & B1);
-                        Emit_Inst (Ctx.E, N2 & " = cmp_gt_s.i64 " & A2 & ", " & B2);
-                        Emit_Inst (Ctx.E, BN & " = and.i8 " & N1 & ", " & N2);
-                        Emit_Inst (Ctx.E, E1 & " = cmp_eq.i64 " & A1 & ", " & A2);
-                        Emit_Inst (Ctx.E, E2 & " = cmp_eq.i64 " & B1 & ", " & B2);
-                        Emit_Inst (Ctx.E, BE & " = and.i8 " & E1 & ", " & E2);
-                        Emit_Inst (Ctx.E, Ok & " = or.i8 " & BN & ", " & BE);
-                        Emit_Inst (Ctx.E, Bd & " = xor.i8 " & Ok & ", 1");
-                        Emit_Check_Fail_If (Ctx, Bd);
+                        Emit_Check_Range_Equiv (A1, B1, A2, B2);
                      end;
                   end if;
                end;
@@ -2151,7 +2438,7 @@ package body Cg_Expr is
       end if;
    end Emit_Subtypes_Match_Check;
 
-   -- Shared helper: emit a float constant safely without overflowing f32 PIR immediates
+   -- Shared helper: emit a float constant safely without overflowing f32/f64 PIR immediates
    function Emit_Float_Const_Safe
      (Ctx               : in out Context;
       FV                : IEEE_Float_64;
@@ -2161,19 +2448,23 @@ package body Cg_Expr is
    is
       R       : constant String := Next_Reg (Ctx.E, Reg_Pfx);
       F32_Max : constant IEEE_Float_64 := 3.4028234663852886E+38;
+      Ovf_F32 : constant Boolean := Pir_Ty = "f32" and then (not FV'Valid or else abs FV > F32_Max);
+      Ovf_F64 : constant Boolean := Pir_Ty = "f64" and then not FV'Valid;
    begin
-      if Pir_Ty = "f32" and then (not FV'Valid or else abs FV > F32_Max) then
+      if Ovf_F32 or else Ovf_F64 then
          if Raise_On_Overflow and then Ctx.Enable_Checks then
-            Emit_Raise_Tag (Ctx, "@__ada_exc_numeric_error");
+            Emit_Raise_Tag (Ctx, Constraint_Error_Tag (Ctx));
             Emit_Label (Ctx.E, Next_Label (Ctx.E, "flo_u"));
-            Emit_Inst (Ctx.E, R & " = const.f32 0.0");
-         else
+            Emit_Inst (Ctx.E, R & " = const." & Pir_Ty & " 0.0");
+         elsif Pir_Ty = "f32" then
             declare
                F64R : constant String := Next_Reg (Ctx.E, Reg_Pfx & "64");
             begin
                Emit_Inst (Ctx.E, F64R & " = const.f64 " & Format_Float64 (FV));
                Emit_Inst (Ctx.E, R & " = fptrunc.f32 " & F64R);
             end;
+         else
+            Emit_Inst (Ctx.E, R & " = const.f64 " & Format_Float64 (FV));
          end if;
       else
          Emit_Inst (Ctx.E, R & " = const." & Pir_Ty & " " & Format_Float64 (FV));
@@ -2211,11 +2502,14 @@ package body Cg_Expr is
                Reg : constant String := Next_Reg (Ctx.E, Reg_Pfx);
             begin
                Eval_Fixed_Ticks_Exact_Checked (SV, ET, Sc, Ovf);
-               if Ctx.Enable_Checks and then Ovf then
-                  Emit_Raise_Tag (Ctx, Constraint_Error_Tag (Ctx));
-                  Emit_Label (Ctx.E, Next_Label (Ctx.E, "fxo_u"));
+               if Ovf then
+                  if Ctx.Enable_Checks then
+                     Emit_Raise_Tag (Ctx, Constraint_Error_Tag (Ctx));
+                     Emit_Label (Ctx.E, Next_Label (Ctx.E, "fxo_u"));
+                  end if;
+                  Sc := 0;
                end if;
-               Emit_Inst (Ctx.E, Reg & " = const." & To_String (TI.Pir_Type) & " " & Img (Long_Long_Integer (Sc)));
+               Emit_Inst (Ctx.E, Reg & " = const." & To_String (TI.Pir_Type) & " " & Format_Int_Imm_For_Pir (Sc, To_String (TI.Pir_Type)));
                R := To_Unbounded_String (Reg);
             end;
          else
@@ -2277,6 +2571,454 @@ package body Cg_Expr is
          return Res;
       end;
    end Emit_Static_Scalar_Value;
+
+   function Resolve_Storage_Pool_Info
+     (Ctx          : Context;
+      Raw_Type     : TREE;
+      Include_Task : Boolean := False) return Storage_Pool_Info
+   is
+      PI  : Storage_Pool_Info;
+      TS  : constant TREE := Subst_Resolve_Type (Ctx, Raw_Type);
+      Cur : TREE := Base_Of_Type (Ctx, Raw_Type);
+
+      function Kind_Allowed (T : TREE) return Boolean is
+      begin
+         return not Is_Void_Tree (T)
+           and then (KIND (T) = DN_ACCESS or else (Include_Task and then KIND (T) = DN_TASK_SPEC));
+      end Kind_Allowed;
+   begin
+      if Kind_Allowed (TS) and then not Is_Void_Tree (D (SM_STORAGE_SIZE, TS)) then
+         PI.Found      := True;
+         PI.Owner_Type := TS;
+         PI.SS_Expr    := D (SM_STORAGE_SIZE, TS);
+      else
+         for Step in 1 .. 16 loop
+            exit when not Kind_Allowed (Cur);
+            if not Is_Void_Tree (D (SM_STORAGE_SIZE, Cur)) then
+               PI.Found      := True;
+               PI.Owner_Type := Cur;
+               PI.SS_Expr    := D (SM_STORAGE_SIZE, Cur);
+               exit;
+            end if;
+            Cur := Subst_Resolve_Type (Ctx, D (SM_DERIVED, Cur));
+         end loop;
+      end if;
+      if PI.Found then
+         declare
+            Cur_N : constant TREE := D (XD_SOURCE_NAME, PI.Owner_Type);
+         begin
+            PI.Is_Lib_Pool := not Is_Void_Tree (Cur_N) and then Is_Library_Level (Cur_N);
+            if Ctx.Pool_Used_Syms.Contains (Tree_Key (PI.Owner_Type)) then
+               PI.Used_Sym := Ctx.Pool_Used_Syms.Element (Tree_Key (PI.Owner_Type));
+            elsif PI.Is_Lib_Pool then
+               PI.Used_Sym := To_Unbounded_String ("@ada_pool_used__" & Qualified_Ada_Name (Cur_N));
+            else
+               PI.Used_Sym := To_Unbounded_String ("@ada_pool_used_" & Tree_Key_Str (PI.Owner_Type) & To_String (Ctx.Gen_Inst_Tag));
+            end if;
+            if PI.Is_Lib_Pool then
+               PI.SS_Sym := To_Unbounded_String ("@ada_ssz__" & Qualified_Ada_Name (Cur_N));
+            end if;
+         end;
+      end if;
+      return PI;
+   end Resolve_Storage_Pool_Info;
+
+   function Emit_Pool_Used_Ptr
+     (Ctx : in out Context;
+      PI  : Storage_Pool_Info) return String
+   is
+      PSym : constant String := To_String (PI.Used_Sym);
+      UP   : constant String := Next_Reg (Ctx.E, "pup");
+   begin
+      if PI.Is_Lib_Pool then
+         Add_Global_Decl (Ctx.E, PSym, "extern " & PSym & " = global i64, align 8");
+      else
+         Add_Global_Decl (Ctx.E, PSym, PSym & " = global i64 = 0, align 8");
+      end if;
+      Emit_Inst (Ctx.E, UP & " = addr " & PSym);
+      return UP;
+   end Emit_Pool_Used_Ptr;
+
+   function Emit_Load_Storage_Size_I64
+     (Ctx         : in out Context;
+      PI          : Storage_Pool_Info;
+      Target_Type : TREE := CONST_VOID) return String
+   is
+   begin
+      if PI.Is_Lib_Pool and then Length (PI.SS_Sym) > 0
+        and then not Ctx.Saved_Expr_Vals.Contains (Tree_Key (PI.SS_Expr))
+        and then not Has_Static_Val (Safe_SM_Value (PI.SS_Expr))
+      then
+         declare
+            SSym : constant String := To_String (PI.SS_Sym);
+            SGA  : constant String := Next_Reg (Ctx.E, "sspa");
+            SGV  : constant String := Next_Reg (Ctx.E, "sspv");
+         begin
+            Add_Global_Decl (Ctx.E, SSym, "extern " & SSym & " = global i64, align 8");
+            Emit_Inst (Ctx.E, SGA & " = addr " & SSym);
+            Emit_Inst (Ctx.E, SGV & " = load.i64 " & SGA & ", align 8");
+            return SGV;
+         end;
+      else
+         declare
+            LV : constant Expr_Val := Emit_Expr (Ctx, PI.SS_Expr, Target_Type);
+         begin
+            return Emit_Widen_To_I64 (Ctx, To_String (LV.Reg), To_String (LV.Pir_Type), LV.Ada_Type);
+         end;
+      end if;
+   end Emit_Load_Storage_Size_I64;
+
+   function Is_Shared_Def (Ctx : Context; Def_In : TREE) return Boolean is
+      Def : TREE := Canonical_Def (Subst_Tree (Ctx, Def_In));
+   begin
+      for Step in 1 .. 16 loop
+         exit when Is_Void_Tree (Def);
+         if Ctx.Vars.Contains (Tree_Key (Def)) and then Ctx.Vars.Element (Tree_Key (Def)).Is_Shared then
+            return True;
+         end if;
+         if KIND (Def) = DN_VARIABLE_ID and then DB (SM_IS_SHARED, Def) then
+            return True;
+         end if;
+         if KIND (Def) in DN_VARIABLE_ID | DN_CONSTANT_ID
+           and then DB (SM_RENAMES_OBJ, Def)
+           and then not Is_Void_Tree (D (SM_INIT_EXP, Def))
+         then
+            return Is_Shared_Object (Ctx, D (SM_INIT_EXP, Def));
+         end if;
+         return False;
+      end loop;
+      return False;
+   end Is_Shared_Def;
+
+   function Is_Shared_Object (Ctx : Context; Node : TREE) return Boolean is
+      Cur : TREE := Node;
+   begin
+      for Step in 1 .. 16 loop
+         exit when Is_Void_Tree (Cur);
+         if KIND (Cur) = DN_PARENTHESIZED or else KIND (Cur) = DN_CONVERSION then
+            Cur := D (AS_EXP, Cur);
+         elsif KIND (Cur) = DN_SELECTED then
+            declare
+               Des : TREE := D (AS_DESIGNATOR, Cur);
+               Def : TREE;
+            begin
+               while not Is_Void_Tree (Des) and then KIND (Des) = DN_SELECTED loop
+                  Des := D (AS_DESIGNATOR, Des);
+               end loop;
+               Def := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (Des)));
+               if not Is_Void_Tree (Def) and then KIND (Def) /= DN_COMPONENT_ID and then KIND (Def) /= DN_DISCRIMINANT_ID then
+                  Cur := Des;
+               else
+                  return False;
+               end if;
+            end;
+         elsif KIND (Cur) = DN_USED_OBJECT_ID or else KIND (Cur) = DN_USED_NAME_ID then
+            return Is_Shared_Def (Ctx, Get_Name_Defn (Cur));
+         else
+            return False;
+         end if;
+      end loop;
+      return False;
+   end Is_Shared_Object;
+
+   function Is_Slice_Renaming_Expr
+     (Ctx   : in out Context;
+      Ren_E : TREE;
+      ATy   : TREE) return Boolean
+   is
+      TI : constant Type_Info := Get_Type_Info (Ctx, ATy);
+      Cur : TREE := Ren_E;
+   begin
+      if TI.Kind = TK_Unconstrained_Array
+        or else (TI.Kind = TK_Constrained_Array and then TI.Is_Dynamic)
+      then
+         return True;
+      end if;
+      for Step in 1 .. 16 loop
+         exit when Is_Void_Tree (Cur);
+         case KIND (Cur) is
+            when DN_PARENTHESIZED =>
+               Cur := D (AS_EXP, Cur);
+            when DN_SLICE | DN_STRING_LITERAL =>
+               return True;
+            when DN_CONVERSION =>
+               declare
+                  CTI : constant Type_Info := Get_Type_Info (Ctx, Subst_Tree (Ctx, D (SM_EXP_TYPE, Cur)));
+               begin
+                  return CTI.Kind in TK_Constrained_Array | TK_Unconstrained_Array;
+               end;
+            when DN_ALL =>
+               declare
+                  Pfx_E : constant TREE := D (AS_NAME, Cur);
+                  Pfx_T : constant TREE :=
+                    (if not Is_Void_Tree (Pfx_E) and then KIND (Pfx_E) in CLASS_EXP
+                     then Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, Pfx_E))
+                     else CONST_VOID);
+               begin
+                  return not Is_Void_Tree (Pfx_T) and then Is_Access_To_Uncon_Array (Ctx, Pfx_T);
+               end;
+            when DN_FUNCTION_CALL | DN_NULLARY_CALL | DN_AGGREGATE =>
+               declare
+                  CTI : constant Type_Info := Get_Type_Info (Ctx, Subst_Tree (Ctx, D (SM_EXP_TYPE, Cur)));
+               begin
+                  return CTI.Kind = TK_Unconstrained_Array
+                    or else (CTI.Kind = TK_Constrained_Array and then CTI.Is_Dynamic);
+               end;
+            when DN_SELECTED =>
+               declare
+                  Des : TREE := D (AS_DESIGNATOR, Cur);
+                  Def : TREE;
+               begin
+                  while not Is_Void_Tree (Des) and then KIND (Des) = DN_SELECTED loop
+                     Des := D (AS_DESIGNATOR, Des);
+                  end loop;
+                  Def := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (Des)));
+                  if Is_Void_Tree (Def) then
+                     return False;
+                  elsif KIND (Def) in DN_COMPONENT_ID | DN_DISCRIMINANT_ID then
+                     declare
+                        CTI : constant Type_Info := Get_Type_Info (Ctx, Subst_Tree (Ctx, D (SM_OBJ_TYPE, Def)));
+                     begin
+                        return CTI.Kind = TK_Constrained_Array and then CTI.Is_Dynamic;
+                     end;
+                  else
+                     Cur := Des;
+                  end if;
+               end;
+            when DN_INDEXED =>
+               declare
+                  CTI : constant Type_Info := Get_Type_Info (Ctx, Subst_Tree (Ctx, D (SM_EXP_TYPE, Cur)));
+               begin
+                  return CTI.Kind = TK_Constrained_Array and then CTI.Is_Dynamic;
+               end;
+            when DN_USED_OBJECT_ID | DN_USED_NAME_ID =>
+               declare
+                  Def : constant TREE := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (Cur)));
+               begin
+                  if Is_Void_Tree (Def) then
+                     return False;
+                  end if;
+                  if KIND (Def) in DN_VARIABLE_ID | DN_CONSTANT_ID
+                    and then DB (SM_RENAMES_OBJ, Def)
+                    and then not Is_Void_Tree (D (SM_INIT_EXP, Def))
+                  then
+                     Cur := D (SM_INIT_EXP, Def);
+                  elsif KIND (Def) in CLASS_OBJECT_NAME then
+                     declare
+                        OTI : constant Type_Info := Get_Type_Info (Ctx, Subst_Tree (Ctx, D (SM_OBJ_TYPE, Def)));
+                     begin
+                        return OTI.Kind = TK_Unconstrained_Array
+                          or else (OTI.Kind = TK_Constrained_Array and then OTI.Is_Dynamic);
+                     end;
+                  else
+                     return False;
+                  end if;
+               end;
+            when others =>
+               return False;
+         end case;
+      end loop;
+      return False;
+   end Is_Slice_Renaming_Expr;
+
+   procedure Emit_Deref_Access_Val
+     (Ctx              : in out Context;
+      Val              : in out Expr_Val;
+      Pfx_Node         : TREE;
+      Unpack_Uncon_Arr : Boolean := True)
+   is
+      Pfx_T : constant TREE := Subst_Resolve_Type (Ctx, Val.Ada_Type);
+   begin
+      if not Is_Access_Type (Pfx_T) then
+         return;
+      end if;
+      if Val.Kind = EK_Addr then
+         declare
+            LP : constant String := Next_Reg (Ctx.E, "ap");
+         begin
+            if Is_Shared_Object (Ctx, Pfx_Node) then
+               Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (Val.Reg) & ", align 8 [volatile]");
+               Emit_Inst (Ctx.E, "fence [seq_cst]");
+            else
+               Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (Val.Reg) & ", align 8");
+            end if;
+            Val.Reg := To_Unbounded_String (LP);
+         end;
+      end if;
+      Emit_Null_Check (Ctx, To_String (Val.Reg));
+      declare
+         Des_T : constant TREE := Subst_Resolve_Type (Ctx, D (SM_DESIG_TYPE, Pfx_T));
+      begin
+         if Unpack_Uncon_Arr and then Is_Access_To_Uncon_Array (Ctx, Pfx_T) then
+            Emit_Unpack_Arr_Desc (Ctx, To_String (Val.Reg), Des_T, Val);
+         else
+            Val.Ada_Type := Des_T;
+         end if;
+      end;
+   end Emit_Deref_Access_Val;
+
+   function Emit_Composite_Conversion
+     (Ctx : in out Context;
+      Src : Expr_Val;
+      ET  : TREE) return Expr_Val
+   is
+      ETI : constant Type_Info := Get_Type_Info (Ctx, ET);
+      Res : Expr_Val;
+   begin
+      if ETI.Kind = TK_Constrained_Array or else ETI.Kind = TK_Unconstrained_Array then
+         declare
+            STI_C  : constant Type_Info := Get_Type_Info (Ctx, Src.Ada_Type);
+            ND     : constant Natural := Natural'Max (1, Natural'Min (ETI.NDims, Max_Array_Dims));
+            SF, SL : Str_Array_4;
+         begin
+            Emit_Subtypes_Match_Check (Ctx, STI_C.Elem_Type, ETI.Elem_Type);
+            for D_I in 1 .. ND loop
+               Get_Array_Dim_Bounds (Ctx, Src, D_I, SF (D_I), SL (D_I));
+            end loop;
+            Res          := Src;
+            Res.Kind     := EK_Slice;
+            Res.Ada_Type := ET;
+            Res.NDims    := ND;
+            if ETI.Kind = TK_Constrained_Array then
+               declare
+                  Tgt : Expr_Val;
+               begin
+                  Tgt.Kind := EK_Slice; Tgt.Ada_Type := ET; Tgt.NDims := ND;
+                  for D_I in 1 .. ND loop
+                     Emit_Index_Bounds (Ctx, ETI.Dims (D_I).Idx_Type, Tgt.First_Regs (D_I), Tgt.Last_Regs (D_I));
+                  end loop;
+                  Emit_Array_Length_Check (Ctx, Tgt, Src, ND);
+                  Res.First_Regs := Tgt.First_Regs;
+                  Res.Last_Regs  := Tgt.Last_Regs;
+               end;
+            else
+               if Ctx.Enable_Checks then
+                  -- LRM 4.6(10) / AI-00313 (c46043b, c64103c): check each dimension independently;
+                  -- bounds always belong to target index base type, and for every non-null dimension
+                  -- (SF <= SL) bounds must belong to target index subtype!
+                  for D_I in 1 .. ND loop
+                     declare
+                        IT  : constant TREE := ETI.Dims (D_I).Idx_Type;
+                        BIT : constant TREE := Base_Type_Spec (Subst_Tree (Ctx, IT));
+                     begin
+                        if not Is_Void_Tree (BIT) then
+                           Emit_Range_Check (Ctx, To_String (SF (D_I)), "i64", BIT);
+                           Emit_Range_Check (Ctx, To_String (SL (D_I)), "i64", BIT);
+                        end if;
+                        Emit_Non_Null_Index_Check (Ctx, To_String (SF (D_I)), To_String (SL (D_I)), IT);
+                     end;
+                  end loop;
+               end if;
+               Res.First_Regs := SF;
+               Res.Last_Regs  := SL;
+            end if;
+            return Res;
+         end;
+      elsif ETI.Kind = TK_Record then
+         -- LRM 13.6 / P3-6.7 / P5-R4: derived record change of representation materializes converted buffer!
+         if Needs_Record_Rep_Conv (Ctx, Src.Ada_Type, ET) then
+            declare
+               DTI_R : constant Type_Info := Get_Type_Info (Ctx, Subst_Base_Type (Ctx, ET));
+               Buf   : constant String := Emit_Alloc_Record_Rep_Copy (Ctx, ET, To_String (Src.Reg), Src.Ada_Type, Reg_Pfx => "rconv");
+            begin
+               Emit_Discriminant_Check (Ctx, Buf, ET, Is_Access => False);
+               Res.Kind     := EK_Addr;
+               Res.Reg      := To_Unbounded_String (Buf);
+               Res.Pir_Type := DTI_R.Pir_Type;
+               Res.Ada_Type := ET;
+               Res.Align    := Natural'Max (1, DTI_R.Align);
+               return Res;
+            end;
+         end if;
+         Emit_Discriminant_Check (Ctx, To_String (Src.Reg), ET, Is_Access => False);
+         Res          := Src;
+         Res.Ada_Type := ET;
+         return Res;
+      else
+         Res          := Src;
+         Res.Ada_Type := ET;
+         return Res;
+      end if;
+   end Emit_Composite_Conversion;
+
+   function Emit_Record_Disc_Matches
+     (Ctx       : in out Context;
+      Rec_Ptr   : String;
+      Con_Rec_T : TREE) return Unbounded_String
+   is
+      BT   : constant TREE := Subst_Base_Type (Ctx, Con_Rec_T);
+      RTI  : constant Type_Info := Get_Type_Info (Ctx, BT);
+      DS   : constant TREE := (if not Is_Void_Tree (BT) and then KIND (BT) = DN_RECORD then D (SM_DISCRIMINANT_S, BT) else CONST_VOID);
+      ND   : constant TREE := D (SM_NORMALIZED_DSCRMT_S, Con_Rec_T);
+      Acc  : Unbounded_String;
+      FIdx : Natural := 0;
+   begin
+      if not Is_Void_Tree (DS) and then not Is_Void_Tree (ND) then
+         declare
+            DL  : SEQ_TYPE := LIST (DS);
+            NDL : SEQ_TYPE := LIST (ND);
+            DD  : TREE;
+         begin
+            while not IS_EMPTY (DL) and then not IS_EMPTY (NDL) loop
+               POP (DL, DD);
+               if KIND (DD) = DN_DSCRMT_DECL then
+                  declare
+                     NS  : SEQ_TYPE := LIST (D (AS_SOURCE_NAME_S, DD));
+                     DID : TREE;
+                     CE  : TREE;
+                  begin
+                     while not IS_EMPTY (NS) and then not IS_EMPTY (NDL) loop
+                        POP (NS, DID);
+                        POP (NDL, CE);
+                        declare
+                           DT    : constant TREE := Subst_Tree (Ctx, D (SM_OBJ_TYPE, DID));
+                           DTI   : constant Type_Info := Get_Type_Info (Ctx, DT);
+                           Can_D : constant TREE := Canonical_Def (DID);
+                           DK    : constant Unsigned_32 := Tree_Key (Can_D);
+                           FP    : constant String := Next_Reg (Ctx.E, "rmp");
+                           AV    : constant String := Next_Reg (Ctx.E, "rmv");
+                           ER    : Unbounded_String;
+                           Eq    : constant String := Next_Reg (Ctx.E, "rmq");
+                        begin
+                           if not Try_Load_Saved_Disc_I64 (Ctx, Con_Rec_T, FIdx + 1, DT, ER) then
+                              declare
+                                 EV : constant Expr_Val := Emit_Expr (Ctx, CE, DT);
+                              begin
+                                 ER := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (EV.Reg), To_String (EV.Pir_Type), EV.Ada_Type));
+                              end;
+                           end if;
+                           if Ctx.Fields.Contains (DK) then
+                              declare
+                                 FE  : constant Field_Entry := Ctx.Fields.Element (DK);
+                                 FV6 : constant String := Emit_Load_Field_I64 (Ctx, Rec_Ptr, To_String (RTI.Pir_Type), FE, DT, DTI);
+                              begin
+                                 Emit_Inst (Ctx.E, Eq & " = cmp_eq.i64 " & FV6 & ", " & To_String (ER));
+                              end;
+                           else
+                              Emit_Inst (Ctx.E, FP & " = field_ptr " & To_String (RTI.Pir_Type) & ", " & Rec_Ptr & ", " & Img (FIdx));
+                              Emit_Inst (Ctx.E, AV & " = load." & To_String (DTI.Pir_Type) & " " & FP & ", align " & Img (DTI.Align));
+                              Emit_Inst (Ctx.E, Eq & " = cmp_eq.i64 " & Emit_Widen_To_I64 (Ctx, AV, To_String (DTI.Pir_Type), DT) & ", " & To_String (ER));
+                           end if;
+                           if FIdx = 0 then
+                              Acc := To_Unbounded_String (Eq);
+                           else
+                              declare
+                                 A2 : constant String := Next_Reg (Ctx.E, "rma");
+                              begin
+                                 Emit_Inst (Ctx.E, A2 & " = and.i8 " & To_String (Acc) & ", " & Eq);
+                                 Acc := To_Unbounded_String (A2);
+                              end;
+                           end if;
+                        end;
+                        FIdx := FIdx + 1;
+                     end loop;
+                  end;
+               end if;
+            end loop;
+         end;
+      end if;
+      return Acc;
+   end Emit_Record_Disc_Matches;
 
    -- Shared helper: resolve a bound Var_Info as either an lvalue (Load_Scalar=False)
    -- or rvalue (Load_Scalar=True), always preserving the slot's true PIR width & alignment.
@@ -2358,8 +3100,7 @@ package body Cg_Expr is
             Tgt.BF_FE     := V.BF_FE;
             Tgt.Inner_Pir := (if V.Is_Bitfield then TI.Pir_Type else Eff_PT);
             Tgt.Inner_Al  := (if V.Is_Bitfield then TI.Align else Eff_Al);
-            Tgt.Is_Shared :=
-              V.Is_Shared or else (not Is_Void_Tree (Def) and then KIND (Def) = DN_VARIABLE_ID and then DB (SM_IS_SHARED, Def));
+            Tgt.Is_Shared := V.Is_Shared or else Is_Shared_Def (Ctx, Def);
             Res.Kind     := EK_Scalar;
             Res.Reg      := To_Unbounded_String (Emit_Load_Scalar_Target (Ctx, Tgt));
             Res.Pir_Type := Tgt.Inner_Pir;
@@ -2390,7 +3131,7 @@ package body Cg_Expr is
                   -- External package variable from a with'd unit (never treat unbound discriminant as external global!)
                   if KIND (Def) in CLASS_TYPE_NAME | DN_TASK_BODY_ID then
                      declare
-                        TTS : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_TYPE_SPEC, Def)));
+                        TTS : constant TREE := Subst_Resolve_Type (Ctx, D (SM_TYPE_SPEC, Def));
                      begin
                         if Is_Task_Type (TTS) then
                            Res.Kind := EK_Scalar;
@@ -2434,8 +3175,7 @@ package body Cg_Expr is
                      if Is_Ren then
                         declare
                            Ren_E    : constant TREE := D (SM_INIT_EXP, Def);
-                           Is_Slice : constant Boolean :=
-                             Is_DynA or else (not Is_Void_Tree (Ren_E) and then KIND (Ren_E) = DN_SLICE);
+                           Is_Slice : constant Boolean := Is_Slice_Renaming_Expr (Ctx, Ren_E, ATy);
                         begin
                            if Is_Slice then
                               declare
@@ -2545,32 +3285,17 @@ package body Cg_Expr is
                -- Record component access (with implicit access dereference if Pfx is access type!)
                declare
                   Base_LV : Expr_Val := Emit_LValue (Ctx, Pfx);
-                  Pfx_T   : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, Base_LV.Ada_Type));
-                  Rec_Ptr : Unbounded_String := Base_LV.Reg;
-                  Rec_T   : TREE := Pfx_T;
+                  Rec_Ptr : Unbounded_String;
+                  Rec_T   : TREE;
                begin
-                  if Is_Access_Type (Pfx_T) then
-                     if Base_LV.Kind = EK_Addr then
-                        declare
-                           LP : constant String := Next_Reg (Ctx.E, "ap");
-                        begin
-                           if Is_Shared_Object (Ctx, Pfx) then
-                              Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (Rec_Ptr) & ", align 8 [volatile]");
-                              Emit_Inst (Ctx.E, "fence [seq_cst]");
-                           else
-                              Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (Rec_Ptr) & ", align 8");
-                           end if;
-                           Rec_Ptr := To_Unbounded_String (LP);
-                        end;
-                     end if;
-                     Emit_Null_Check (Ctx, To_String (Rec_Ptr));
-                     Rec_T := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_DESIG_TYPE, Pfx_T)));
-                  end if;
+                  Emit_Deref_Access_Val (Ctx, Base_LV, Pfx, Unpack_Uncon_Arr => False);
+                  Rec_Ptr := Base_LV.Reg;
+                  Rec_T   := Subst_Resolve_Type (Ctx, Base_LV.Ada_Type);
                   declare
                      RTI : constant Type_Info := Get_Type_Info (Ctx, Rec_T);
                      CT  : constant TREE := Subst_Tree (Ctx, D (SM_OBJ_TYPE, Def));
                      CTI : constant Type_Info := Get_Type_Info (Ctx, CT);
-                     FP  : constant String := Next_Reg (Ctx.E, "fp");
+                     FP  : Unbounded_String;
                   begin
                      declare
                         Use_CK : constant Unsigned_32 := Lookup_Record_Field_Key (Ctx, Rec_T, Def);
@@ -2583,16 +3308,17 @@ package body Cg_Expr is
                            if FE.In_Union and then Ctx.Enable_Checks then
                               Emit_Variant_Check_For_Field (Ctx, To_String (Rec_Ptr), Rec_T, Def, Use_CK);
                            end if;
-                           declare
-                              Addr_R : constant String := Emit_Field_Addr (Ctx, To_String (Rec_Ptr), To_String (RTI.Pir_Type), FE, "fp");
-                           begin
-                              Emit_Inst (Ctx.E, FP & " = ptr_add.i64 " & Addr_R & ", 0");
-                           end;
+                           FP := To_Unbounded_String (Emit_Field_Addr (Ctx, To_String (Rec_Ptr), To_String (RTI.Pir_Type), FE, "fp"));
                         end;
                      else
-                        Emit_Inst (Ctx.E,
-                          FP & " = field_ptr " & To_String (RTI.Pir_Type) & ", " &
-                          To_String (Rec_Ptr) & ", 0");
+                        declare
+                           FP_R : constant String := Next_Reg (Ctx.E, "fp");
+                        begin
+                           Emit_Inst (Ctx.E,
+                             FP_R & " = field_ptr " & To_String (RTI.Pir_Type) & ", " &
+                             To_String (Rec_Ptr) & ", 0");
+                           FP := To_Unbounded_String (FP_R);
+                        end;
                      end if;
                      if CTI.Kind = TK_Constrained_Array and then CTI.Is_Dynamic then
                         -- Embedded @__ada_arr_desc inside record: unpack into EK_Slice!
@@ -2601,7 +3327,7 @@ package body Cg_Expr is
                              (if Ctx.Fields.Contains (Use_CK) and then Ctx.Fields.Element (Use_CK).Has_Explicit_Offset
                               then 1 else 8);
                         begin
-                           Emit_Unpack_Arr_Desc (Ctx, FP, CT, Res, Align => Desc_Al);
+                           Emit_Unpack_Arr_Desc (Ctx, To_String (FP), CT, Res, Align => Desc_Al);
                         end;
                         return Res;
                      end if;
@@ -2612,7 +3338,7 @@ package body Cg_Expr is
                            Out_Align := Explicit_Field_Align (Ctx.Fields.Element (Use_CK), CTI.Align);
                         end if;
                         Res.Kind     := EK_Addr;
-                        Res.Reg      := To_Unbounded_String (FP);
+                        Res.Reg      := FP;
                         Res.Pir_Type := CTI.Pir_Type;
                         Res.Ada_Type := CT;
                         Res.Align    := Out_Align;
@@ -2626,15 +3352,15 @@ package body Cg_Expr is
          when DN_ALL =>
             declare
                Pfx   : constant Expr_Val := Emit_Expr (Ctx, D (AS_NAME, Node));
-               Pfx_T : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, Pfx.Ada_Type));
+               Pfx_T : constant TREE := Subst_Resolve_Type (Ctx, Pfx.Ada_Type);
                Des_T : constant TREE :=
                  (if not Is_Void_Tree (Pfx_T) and then (KIND (Pfx_T) = DN_ACCESS or else KIND (Pfx_T) = DN_CONSTRAINED_ACCESS)
-                  then Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_DESIG_TYPE, Pfx_T)))
+                  then Subst_Resolve_Type (Ctx, D (SM_DESIG_TYPE, Pfx_T))
                   else CONST_VOID);
                DTI   : constant Type_Info := Get_Type_Info (Ctx, Des_T);
             begin
                Emit_Null_Check (Ctx, To_String (Pfx.Reg));
-               if Is_Access_To_Uncon_Array (Pfx_T) then
+               if Is_Access_To_Uncon_Array (Ctx, Pfx_T) then
                   Emit_Unpack_Arr_Desc (Ctx, To_String (Pfx.Reg), Des_T, Res);
                   return Res;
                end if;
@@ -2661,35 +3387,9 @@ package body Cg_Expr is
                else
                   Arr_Val := Emit_LValue (Ctx, Pfx_Node);
                end if;
+               Emit_Deref_Access_Val (Ctx, Arr_Val, Pfx_Node, Unpack_Uncon_Arr => True);
                Arr_Ptr := Arr_Val.Reg;
-               Arr_T   := Resolve_Type_Spec (Subst_Tree (Ctx, Arr_Val.Ada_Type));
-               if Is_Access_Type (Arr_T) then
-                  declare
-                     Orig_Acc_T : constant TREE := Arr_T;
-                  begin
-                     if Arr_Val.Kind = EK_Addr then
-                        declare
-                           LP : constant String := Next_Reg (Ctx.E, "ap");
-                        begin
-                           if Is_Shared_Object (Ctx, Pfx_Node) then
-                              Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (Arr_Ptr) & ", align 8 [volatile]");
-                              Emit_Inst (Ctx.E, "fence [seq_cst]");
-                           else
-                              Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (Arr_Ptr) & ", align 8");
-                           end if;
-                           Arr_Ptr := To_Unbounded_String (LP);
-                        end;
-                     end if;
-                     Emit_Null_Check (Ctx, To_String (Arr_Ptr));
-                     Arr_T := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_DESIG_TYPE, Orig_Acc_T)));
-                     if Is_Access_To_Uncon_Array (Orig_Acc_T) then
-                        Emit_Unpack_Arr_Desc (Ctx, To_String (Arr_Ptr), Arr_T, Arr_Val);
-                        Arr_Ptr := Arr_Val.Reg;
-                     else
-                        Arr_Val.Ada_Type := Arr_T;
-                     end if;
-                  end;
-               end if;
+               Arr_T   := Subst_Resolve_Type (Ctx, Arr_Val.Ada_Type);
 
                declare
                   ATI     : constant Type_Info := Get_Type_Info (Ctx, Arr_T);
@@ -2860,36 +3560,9 @@ package body Cg_Expr is
                else
                   Pfx_Val := Emit_LValue (Ctx, Pfx_Node);
                end if;
+               Emit_Deref_Access_Val (Ctx, Pfx_Val, Pfx_Node, Unpack_Uncon_Arr => True);
                Arr_Ptr := Pfx_Val.Reg;
-               Arr_T   := Resolve_Type_Spec (Subst_Tree (Ctx, Pfx_Val.Ada_Type));
-               if Is_Access_Type (Arr_T) then
-                  declare
-                     Orig_Acc_T : constant TREE := Arr_T;
-                  begin
-                     if Pfx_Val.Kind = EK_Addr then
-                        declare
-                           LP : constant String := Next_Reg (Ctx.E, "sap");
-                        begin
-                           if Is_Shared_Object (Ctx, D (AS_NAME, Node)) then
-                              Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (Arr_Ptr) & ", align 8 [volatile]");
-                              Emit_Inst (Ctx.E, "fence [seq_cst]");
-                           else
-                              Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (Arr_Ptr) & ", align 8");
-                           end if;
-                           Arr_Ptr := To_Unbounded_String (LP);
-                        end;
-                     end if;
-                     Emit_Null_Check (Ctx, To_String (Arr_Ptr));
-                     Arr_T := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_DESIG_TYPE, Orig_Acc_T)));
-                     if Is_Access_To_Uncon_Array (Orig_Acc_T) then
-                        Emit_Unpack_Arr_Desc (Ctx, To_String (Arr_Ptr), Arr_T, Pfx_Val);
-                        Arr_Ptr := Pfx_Val.Reg;
-                     else
-                        Pfx_Val.Reg      := Arr_Ptr;
-                        Pfx_Val.Ada_Type := Arr_T;
-                     end if;
-                  end;
-               end if;
+               Arr_T   := Subst_Resolve_Type (Ctx, Pfx_Val.Ada_Type);
                declare
                   ATI : constant Type_Info := Get_Type_Info (Ctx, Arr_T);
                   ETI : constant Type_Info := Get_Type_Info (Ctx, ATI.Elem_Type);
@@ -2977,78 +3650,7 @@ package body Cg_Expr is
                declare
                   Inner : constant Expr_Val := Emit_LValue (Ctx, D (AS_EXP, Node));
                begin
-               if ETI.Kind = TK_Constrained_Array or else ETI.Kind = TK_Unconstrained_Array then
-                  declare
-                     STI_C : constant Type_Info := Get_Type_Info (Ctx, Inner.Ada_Type);
-                     ND : constant Natural := Natural'Max (1, Natural'Min (ETI.NDims, Max_Array_Dims));
-                     SF, SL : Str_Array_4;
-                  begin
-                     Emit_Subtypes_Match_Check (Ctx, STI_C.Elem_Type, ETI.Elem_Type);
-                     for D_I in 1 .. ND loop
-                        Get_Array_Dim_Bounds (Ctx, Inner, D_I, SF (D_I), SL (D_I));
-                     end loop;
-                     Res := Inner;
-                     Res.Kind     := EK_Slice;
-                     Res.Ada_Type := ET;
-                     Res.NDims    := ND;
-                     if ETI.Kind = TK_Constrained_Array then
-                        declare
-                           Tgt : Expr_Val;
-                        begin
-                           Tgt.Kind := EK_Slice; Tgt.Ada_Type := ET; Tgt.NDims := ND;
-                           for D_I in 1 .. ND loop
-                              Emit_Index_Bounds (Ctx, ETI.Dims (D_I).Idx_Type, Tgt.First_Regs (D_I), Tgt.Last_Regs (D_I));
-                           end loop;
-                           Emit_Array_Length_Check (Ctx, Tgt, Inner, ND);
-                           Res.First_Regs := Tgt.First_Regs;
-                           Res.Last_Regs  := Tgt.Last_Regs;
-                        end;
-                     else
-                        if Ctx.Enable_Checks then
-                           -- LRM 4.6(10) / AI-00313 (c64103c): check each dimension independently;
-                           -- bounds always belong to target index base type, and for every non-null dimension
-                           -- (SF <= SL) bounds must belong to target index subtype!
-                           for D_I in 1 .. ND loop
-                              declare
-                                 IT  : constant TREE := ETI.Dims (D_I).Idx_Type;
-                                 BIT : constant TREE := Base_Type_Spec (Subst_Tree (Ctx, IT));
-                              begin
-                                 if not Is_Void_Tree (BIT) then
-                                    Emit_Range_Check (Ctx, To_String (SF (D_I)), "i64", BIT);
-                                    Emit_Range_Check (Ctx, To_String (SL (D_I)), "i64", BIT);
-                                 end if;
-                                 Emit_Non_Null_Index_Check (Ctx, To_String (SF (D_I)), To_String (SL (D_I)), IT);
-                              end;
-                           end loop;
-                        end if;
-                        Res.First_Regs := SF;
-                        Res.Last_Regs  := SL;
-                     end if;
-                     return Res;
-                  end;
-               else
-                  -- P3-6.7 / P5-R4: Change of representation across derived record types must materialize converted buffer!
-                  if Needs_Record_Rep_Conv (Ctx, Inner.Ada_Type, ET) then
-                     declare
-                        DTI_R : constant Type_Info := Get_Type_Info (Ctx, Subst_Base_Type (Ctx, ET));
-                        Buf   : constant String := Next_Reg (Ctx.E, "rconv");
-                        Sz    : constant Natural := Natural'Max (1, DTI_R.Byte_Size);
-                        Al    : constant Natural := Natural'Max (1, DTI_R.Align);
-                     begin
-                        Emit_Entry_Alloca (Ctx.E, Buf & " = alloca [" & Img (Sz) & " x i8], align " & Img (Al));
-                        Emit_Inst (Ctx.E, "memset " & Buf & ", 0, " & Img (Sz) & ", align " & Img (Al));
-                        Emit_Record_Rep_Copy_Into (Ctx, Buf, ET, To_String (Inner.Reg), Inner.Ada_Type);
-                        Emit_Discriminant_Check (Ctx, Buf, ET, Is_Access => False);
-                        Res.Kind := EK_Addr; Res.Reg := To_Unbounded_String (Buf);
-                        Res.Pir_Type := DTI_R.Pir_Type; Res.Ada_Type := ET; Res.Align := Al;
-                        return Res;
-                     end;
-                  end if;
-                  Emit_Discriminant_Check (Ctx, To_String (Inner.Reg), ET, Is_Access => False);
-                  Res := Inner;
-                  Res.Ada_Type := ET;
-                  return Res;
-               end if;
+                  return Emit_Composite_Conversion (Ctx, Inner, ET);
                end;
             end;
 
@@ -3228,9 +3830,9 @@ package body Cg_Expr is
             if not Is_Void_Tree (Def_F) and then KIND (Def_F) in DN_COMPONENT_ID | DN_DISCRIMINANT_ID then
                declare
                   Pfx_E     : constant TREE := D (AS_NAME, Cur);
-                  Pfx_Ts    : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_EXP_TYPE, Pfx_E)));
+                  Pfx_Ts    : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, Pfx_E));
                   Rec_Ts    : constant TREE :=
-                    (if Is_Access_Type (Pfx_Ts) then Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_DESIG_TYPE, Pfx_Ts)))
+                    (if Is_Access_Type (Pfx_Ts) then Subst_Resolve_Type (Ctx, D (SM_DESIG_TYPE, Pfx_Ts))
                      else Pfx_Ts);
                   Dummy_RTI : constant Type_Info := Get_Type_Info (Ctx, Rec_Ts);
                   pragma Unreferenced (Dummy_RTI);
@@ -3243,26 +3845,11 @@ package body Cg_Expr is
                     and then CTI.Kind = TK_Scalar
                   then
                      declare
-                        PLV  : constant Expr_Val := Emit_LValue (Ctx, Pfx_E);
-                        PT_P : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, PLV.Ada_Type));
-                        RP   : Unbounded_String := PLV.Reg;
+                        PLV : Expr_Val := Emit_LValue (Ctx, Pfx_E);
+                        RP  : Unbounded_String;
                      begin
-                        if Is_Access_Type (PT_P) then
-                           if PLV.Kind = EK_Addr then
-                              declare
-                                 LP : constant String := Next_Reg (Ctx.E, "rbfp");
-                              begin
-                                 if Is_Shared_Object (Ctx, Pfx_E) then
-                                    Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (RP) & ", align 8 [volatile]");
-                                    Emit_Inst (Ctx.E, "fence [seq_cst]");
-                                 else
-                                    Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (RP) & ", align 8");
-                                 end if;
-                                 RP := To_Unbounded_String (LP);
-                              end;
-                           end if;
-                           Emit_Null_Check (Ctx, To_String (RP));
-                        end if;
+                        Emit_Deref_Access_Val (Ctx, PLV, Pfx_E, Unpack_Uncon_Arr => False);
+                        RP := PLV.Reg;
                         if Ctx.Fields.Element (CK).In_Union then
                            Emit_Variant_Check_For_Field (Ctx, To_String (RP), Rec_Ts, Def_F, CK);
                         end if;
@@ -3396,7 +3983,7 @@ package body Cg_Expr is
       Task_Spec    : TREE;
       Activate_Now : Boolean := False) return String
    is
-      TS : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, Task_Spec));
+      TS : constant TREE := Subst_Resolve_Type (Ctx, Task_Spec);
       TK : constant Unsigned_32 := Tree_Key (TS);
       TI : Task_Info;
       M_Reg  : Unbounded_String := Ctx.Cur_Master_Reg;
@@ -3418,43 +4005,7 @@ package body Cg_Expr is
          Emit_Call_Or_Invoke (Ctx, "@__ada_global_master", "", "ptr", M_Reg, Nounwind => True);
       end if;
       if TI.Parent_Subp /= 0 then
-         if TI.Parent_Subp = Ctx.Cur_Subp_Key then
-            if Length (Ctx.Cur_Frame_Reg) > 0 then
-               Env_R := Ctx.Cur_Frame_Reg;
-            end if;
-         elsif Length (Ctx.Cur_SL_Reg) > 0 then
-            declare
-               Cur_K : Unsigned_32 := Ctx.Cur_Subp_Key;
-               SL    : Unbounded_String := Ctx.Cur_SL_Reg;
-            begin
-               for Hop in 1 .. 16 loop
-                  exit when not Ctx.Subps.Contains (Cur_K);
-                  declare
-                     SI : constant Subp_Info := Ctx.Subps.Element (Cur_K);
-                     PK : constant Unsigned_32 := SI.Parent_Subp;
-                  begin
-                     if PK = TI.Parent_Subp then
-                        Env_R := SL;
-                        exit;
-                     elsif PK = 0 or else not Ctx.Subps.Contains (PK) then
-                        exit;
-                     else
-                        declare
-                           PI  : constant Subp_Info := Ctx.Subps.Element (PK);
-                           FP  : constant String := Next_Reg (Ctx.E, "tslp");
-                           NSL : constant String := Next_Reg (Ctx.E, "tsl");
-                        begin
-                           exit when Length (PI.Frame_Type) = 0;
-                           Emit_Inst (Ctx.E, FP & " = field_ptr " & To_String (PI.Frame_Type) & ", " & To_String (SL) & ", 0");
-                           Emit_Inst (Ctx.E, NSL & " = load.ptr " & FP & ", align 8");
-                           SL := To_Unbounded_String (NSL);
-                           Cur_K := PK;
-                        end;
-                     end if;
-                  end;
-               end loop;
-            end;
-         end if;
+         Env_R := To_Unbounded_String (Emit_Parent_Frame_Ptr (Ctx, TI.Parent_Subp));
       end if;
       Add_Extern_Func (Ctx.E, To_String (TI.Body_Fn),
         "extern func " & To_String (TI.Body_Fn) & "(%__sl: ptr, %__self: ptr) -> void cc ""c""");
@@ -3546,7 +4097,13 @@ package body Cg_Expr is
                         SP := To_Unbounded_String (GA);
                      end;
                   elsif SE.Owner_Subp /= Ctx.Cur_Subp_Key and then SE.Cap_Slot > 0 then
-                     SP := To_Unbounded_String (Emit_Captured_Slot_Ptr (Ctx, SE.Owner_Subp, SE.Cap_Slot));
+                     declare
+                        FP : constant String := Emit_Captured_Slot_Ptr (Ctx, SE.Owner_Subp, SE.Cap_Slot);
+                        LP : constant String := Next_Reg (Ctx.E, "tssp");
+                     begin
+                        Emit_Inst (Ctx.E, LP & " = load.ptr " & FP & ", align 8");
+                        SP := To_Unbounded_String (LP);
+                     end;
                   end if;
                   Emit_Inst (Ctx.E, SV_R & " = load." & To_String (SE.Pir_Type) & " " & To_String (SP) & ", align " & Img (SE.Align));
                   S64 := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, SV_R, To_String (SE.Pir_Type), SE.Ada_Type));
@@ -3565,15 +4122,10 @@ package body Cg_Expr is
                   declare
                      FV : constant String := Next_Reg (Ctx.E, "tfv");
                      NE : constant String := Next_Reg (Ctx.E, "tne");
-                     L_Bad : constant String := Next_Label (Ctx.E, "tpe_b");
-                     L_Ok  : constant String := Next_Label (Ctx.E, "tpe_o");
                   begin
                      Emit_Inst (Ctx.E, FV & " = load.i8 " & FA & ", align 1");
                      Emit_Inst (Ctx.E, NE & " = cmp_eq.i8 " & FV & ", 0");
-                     Emit_Term (Ctx.E, "br " & NE & ", " & L_Bad & ", " & L_Ok);
-                     Emit_Label (Ctx.E, L_Bad);
-                     Emit_Raise_Tag (Ctx, Program_Error_Tag (Ctx));
-                     Emit_Label (Ctx.E, L_Ok);
+                     Emit_Check_Fail_If (Ctx, NE, Program_Error_Tag (Ctx));
                   end;
                end if;
             end;
@@ -3637,57 +4189,6 @@ package body Cg_Expr is
       end;
       return To_String (TH_Reg);
    end Emit_Create_Task_Handle;
-
-   function Is_Shared_Object (Ctx : Context; Node : TREE) return Boolean is
-      Cur : TREE := Node;
-   begin
-      for Step in 1 .. 16 loop
-         exit when Is_Void_Tree (Cur);
-         if KIND (Cur) = DN_PARENTHESIZED or else KIND (Cur) = DN_CONVERSION then
-            Cur := D (AS_EXP, Cur);
-         elsif KIND (Cur) = DN_SELECTED then
-            declare
-               Des : TREE := D (AS_DESIGNATOR, Cur);
-               Def : TREE;
-            begin
-               while not Is_Void_Tree (Des) and then KIND (Des) = DN_SELECTED loop
-                  Des := D (AS_DESIGNATOR, Des);
-               end loop;
-               Def := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (Des)));
-               if not Is_Void_Tree (Def) and then KIND (Def) /= DN_COMPONENT_ID and then KIND (Def) /= DN_DISCRIMINANT_ID then
-                  Cur := Des;
-               else
-                  return False;
-               end if;
-            end;
-         elsif KIND (Cur) = DN_USED_OBJECT_ID or else KIND (Cur) = DN_USED_NAME_ID then
-            declare
-               Def : constant TREE := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (Cur)));
-            begin
-               if Is_Void_Tree (Def) then
-                  return False;
-               end if;
-               if Ctx.Vars.Contains (Tree_Key (Def)) and then Ctx.Vars.Element (Tree_Key (Def)).Is_Shared then
-                  return True;
-               end if;
-               if KIND (Def) = DN_VARIABLE_ID and then DB (SM_IS_SHARED, Def) then
-                  return True;
-               end if;
-               if KIND (Def) in DN_VARIABLE_ID | DN_CONSTANT_ID
-                 and then DB (SM_RENAMES_OBJ, Def)
-                 and then not Is_Void_Tree (D (SM_INIT_EXP, Def))
-               then
-                  Cur := D (SM_INIT_EXP, Def);
-               else
-                  return False;
-               end if;
-            end;
-         else
-            return False;
-         end if;
-      end loop;
-      return False;
-   end Is_Shared_Object;
 
    function Emit_Entry_Index_Reg
      (Ctx     : in out Context;
@@ -3823,10 +4324,10 @@ package body Cg_Expr is
          Emit_Inst (Ctx.E, Sc & " = fmul.f64 " & To_String (F64) & ", 1.0E+9");
          Emit_Inst (Ctx.E, Ns & " = fptosi.i64 " & Sc & " [sat]");
          return Ns;
-      elsif Is_Fixed_Type (V.Ada_Type) then
+      elsif Is_Fixed_Type (Subst_Resolve_Type (Ctx, V.Ada_Type)) then
          declare
             Fl : constant String := Next_Reg (Ctx.E, "dfl");
-            Sm : constant IEEE_Float_64 := Fixed_Small (V.Ada_Type) * 1.0E9;
+            Sm : constant IEEE_Float_64 := Fixed_Small (Subst_Resolve_Type (Ctx, V.Ada_Type)) * 1.0E9;
          begin
             Emit_Inst (Ctx.E, Fl & " = sitofp.f64 " & To_String (V.Reg));
             Emit_Inst (Ctx.E, Sc & " = fmul.f64 " & Fl & ", " & Format_Float64 (Sm));
@@ -3863,10 +4364,9 @@ package body Cg_Expr is
                      LoC : constant String := Next_Reg (Ctx.E, "plo");
                      HiC : constant String := Next_Reg (Ctx.E, "phi");
                      Bad : constant String := Next_Reg (Ctx.E, "pbd");
-                     MinB : constant Long_Long_Integer := Min_Signed_For_Pir (Out_PT);
-                     MaxB : constant Long_Long_Integer :=
-                       (if Out_PT = "i8" then 127 elsif Out_PT = "i16" then 32767 else 2147483647);
+                     MinB, MaxB : Long_Long_Integer;
                   begin
+                     Get_Pir_Int_Bounds (Out_PT, Is_Unsigned_Scalar (Res_Type, Out_PT), MinB, MaxB);
                      Emit_Inst (Ctx.E, LoC & " = cmp_lt_s.i64 " & V64 & ", " & Img (MinB));
                      Emit_Inst (Ctx.E, HiC & " = cmp_gt_s.i64 " & V64 & ", " & Img (MaxB));
                      Emit_Inst (Ctx.E, Bad & " = or.i8 " & LoC & ", " & HiC);
@@ -4280,10 +4780,11 @@ package body Cg_Expr is
       FE        : Field_Entry;
       Comp_Type : TREE;
       Comp_TI   : Type_Info;
-      Prefix    : String := "fv") return String
+      Prefix    : String := "fv";
+      Max_Align : Natural := 8) return String
    is
    begin
-      return Cg_Expr.Composite.Emit_Load_Field_Scalar (Ctx, Rec_Ptr, Rec_Pir, FE, Comp_Type, Comp_TI, Prefix);
+      return Cg_Expr.Composite.Emit_Load_Field_Scalar (Ctx, Rec_Ptr, Rec_Pir, FE, Comp_Type, Comp_TI, Prefix, Max_Align);
    end Emit_Load_Field_Scalar;
 
    procedure Emit_Store_Field_Scalar
@@ -4293,10 +4794,11 @@ package body Cg_Expr is
       FE        : Field_Entry;
       Val_Reg   : String;
       Comp_Type : TREE;
-      Comp_TI   : Type_Info)
+      Comp_TI   : Type_Info;
+      Max_Align : Natural := 8)
    is
    begin
-      Cg_Expr.Composite.Emit_Store_Field_Scalar (Ctx, Rec_Ptr, Rec_Pir, FE, Val_Reg, Comp_Type, Comp_TI);
+      Cg_Expr.Composite.Emit_Store_Field_Scalar (Ctx, Rec_Ptr, Rec_Pir, FE, Val_Reg, Comp_Type, Comp_TI, Max_Align);
    end Emit_Store_Field_Scalar;
 
    function Emit_Load_Field_I64
@@ -4305,11 +4807,31 @@ package body Cg_Expr is
       Rec_Pir   : String;
       FE        : Field_Entry;
       Comp_Type : TREE;
-      Comp_TI   : Type_Info) return String
+      Comp_TI   : Type_Info;
+      Max_Align : Natural := 8) return String
    is
    begin
-      return Cg_Expr.Composite.Emit_Load_Field_I64 (Ctx, Rec_Ptr, Rec_Pir, FE, Comp_Type, Comp_TI);
+      return Cg_Expr.Composite.Emit_Load_Field_I64 (Ctx, Rec_Ptr, Rec_Pir, FE, Comp_Type, Comp_TI, Max_Align);
    end Emit_Load_Field_I64;
+
+   function Type_Has_Dyn_Arr
+     (Ctx   : in out Context;
+      T     : TREE;
+      Depth : Natural := 0) return Boolean
+   is
+   begin
+      return Cg_Expr.Composite.Type_Has_Dyn_Arr (Ctx, T, Depth);
+   end Type_Has_Dyn_Arr;
+
+   procedure Emit_Deep_Copy_Elem_At
+     (Ctx       : in out Context;
+      Elem_Ptr  : String;
+      Elem_Type : TREE;
+      Max_Align : Natural := 8)
+   is
+   begin
+      Cg_Expr.Composite.Emit_Deep_Copy_Elem_At (Ctx, Elem_Ptr, Elem_Type, Max_Align);
+   end Emit_Deep_Copy_Elem_At;
 
    function Emit_Variant_Choice_Match
      (Ctx       : in out Context;
@@ -4406,20 +4928,47 @@ package body Cg_Expr is
                AR   : constant String := Next_Reg (Ctx.E, "sp");
                ET   : TREE := Subst_Tree (Ctx, D (SM_EXP_TYPE, Node));
             begin
-               if Is_Void_Tree (ET) and then not Is_Void_Tree (Target_Type) then
-                  ET := Subst_Tree (Ctx, Target_Type);
+               if not Is_Void_Tree (Target_Type) then
+                  declare
+                     TT : constant TREE := Subst_Resolve_Type (Ctx, Target_Type);
+                  begin
+                     if Is_Void_Tree (ET)
+                       or else (not Is_Void_Tree (TT) and then KIND (TT) = DN_CONSTRAINED_ARRAY
+                                and then KIND (Resolve_Type_Spec (ET)) /= DN_CONSTRAINED_ARRAY)
+                     then
+                        ET := TT;
+                     end if;
+                  end;
                end if;
                declare
-                  ATI  : constant Type_Info := (if not Is_Void_Tree (ET) then Get_Type_Info (Ctx, ET) else (others => <>));
-                  Comp_T : constant TREE := (if ATI.Kind in TK_Constrained_Array | TK_Unconstrained_Array then ATI.Elem_Type else CONST_VOID);
-                  Comp_BT : constant TREE := Resolve_Type_Spec (Base_Type_Spec (Comp_T));
-                  Comp_TI : constant Type_Info := (if not Is_Void_Tree (Comp_T) then Get_Type_Info (Ctx, Comp_T) else (others => <>));
-                  Is_16Bit : constant Boolean := not Is_Void_Tree (Comp_T) and then Comp_TI.Byte_Size = 2;
-                  Mapped  : String (1 .. Len) := Text;
-                  Mapped16 : String (1 .. Len * 2) := (others => Character'Val (0));
+                  ATI        : constant Type_Info := (if not Is_Void_Tree (ET) then Get_Type_Info (Ctx, ET) else (others => <>));
+                  Comp_T     : constant TREE := (if ATI.Kind in TK_Constrained_Array | TK_Unconstrained_Array then ATI.Elem_Type else CONST_VOID);
+                  Comp_BT    : constant TREE := Resolve_Type_Spec (Base_Type_Spec (Comp_T));
+                  Comp_TI    : constant Type_Info := (if not Is_Void_Tree (Comp_T) then Get_Type_Info (Ctx, Comp_T) else (others => <>));
+                  Elem_Bytes : constant Natural :=
+                    (if not Is_Void_Tree (Comp_T) and then Comp_TI.Byte_Size in 1 | 2 | 4 | 8
+                     then Comp_TI.Byte_Size else 1);
+                  Mapped     : String (1 .. Len * Elem_Bytes) := (others => Character'Val (0));
                   Out_Of_Range : Boolean := False;
+
+                  procedure Put_Elem_Bytes (Idx : Positive; Val : Integer_64) is
+                     U : Unsigned_64 := Unsigned_64 (Val);
+                     Base : constant Natural := (Idx - 1) * Elem_Bytes;
+                  begin
+                     for B in 1 .. Elem_Bytes loop
+                        Mapped (Base + B) := Character'Val (Natural (U and 16#FF#));
+                        U := Shift_Right (U, 8);
+                     end loop;
+                  end Put_Elem_Bytes;
                begin
-                  -- Check user-defined character enum mapping & component subtype bounds (c42006a, P3-3.17)
+                  if Elem_Bytes = 1 then
+                     Mapped := Text;
+                  else
+                     for I in 1 .. Len loop
+                        Put_Elem_Bytes (I, Integer_64 (Character'Pos (Text (I))));
+                     end loop;
+                  end if;
+                  -- Check user-defined character enum mapping & component subtype bounds (c42006a, P3-3.17, P6-W4.8)
                   if not Is_Void_Tree (Comp_BT) and then KIND (Comp_BT) = DN_ENUMERATION then
                      declare
                         Is_Std_Char : constant Boolean := Is_Character_Type (Comp_BT) and then Sym_Name (D (XD_SOURCE_NAME, Comp_BT)) = "CHARACTER";
@@ -4448,21 +4997,15 @@ package body Cg_Expr is
                                        end if;
                                     end loop;
                                     if Found then
-                                       if Is_16Bit then
-                                          Mapped16 (2 * I - 1) := Character'Val (Natural (Pos mod 256));
-                                          Mapped16 (2 * I)     := Character'Val (Natural ((Pos / 256) mod 256));
-                                       elsif Pos >= 0 and then Pos <= 255 then
-                                          Mapped (I) := Character'Val (Natural (Pos));
-                                       else
+                                       if Elem_Bytes = 1 and then (Pos < 0 or else Pos > 255) then
                                           Out_Of_Range := True;
+                                       else
+                                          Put_Elem_Bytes (I, Pos);
                                        end if;
                                     else
                                        Out_Of_Range := True;
                                     end if;
                                  end;
-                              elsif Is_16Bit then
-                                 Mapped16 (2 * I - 1) := Character'Val (Natural (Pos mod 256));
-                                 Mapped16 (2 * I)     := Character'Val (Natural ((Pos / 256) mod 256));
                               end if;
                               if C_St then
                                  if Pos < C_Lo or else Pos > C_Hi then
@@ -4472,9 +5015,8 @@ package body Cg_Expr is
                                  -- P3-3.17: Dynamic character component subtype bounds check!
                                  declare
                                     CPT : constant String := To_String (Comp_TI.Pir_Type);
-                                    CR  : constant String := Next_Reg (Ctx.E, "slc");
+                                    CR  : constant String := Emit_Int_Const (Ctx, Pos, CPT, "slc");
                                  begin
-                                    Emit_Inst (Ctx.E, CR & " = const." & CPT & " " & Img (Long_Long_Integer (Pos)));
                                     Emit_Range_Check (Ctx, CR, CPT, Comp_T);
                                  end;
                               end if;
@@ -4491,13 +5033,16 @@ package body Cg_Expr is
                      end;
                   end if;
 
-                  if Is_16Bit then
+                  declare
+                     Pad_Buf : Unbounded_String;
+                  begin
+                     for B in 1 .. Elem_Bytes loop
+                        Append (Pad_Buf, "\0");
+                     end loop;
                      Add_Data_Decl (Ctx.E, Sym,
-                       Sym & " = data align 2 { """ & Escape_Pir_String (Mapped16) & "\0\0"" }");
-                  else
-                     Add_Data_Decl (Ctx.E, Sym,
-                       Sym & " = data align 1 { """ & Escape_Pir_String (Mapped) & "\0"" }");
-                  end if;
+                       Sym & " = data align " & Img (Elem_Bytes) & " { """ &
+                       Escape_Pir_String (Mapped) & To_String (Pad_Buf) & """ }");
+                  end;
                   Emit_Inst (Ctx.E, AR & " = addr " & Sym);
 
                   declare
@@ -4540,7 +5085,7 @@ package body Cg_Expr is
                      Res.Reg            := To_Unbounded_String (AR);
                      Res.Pir_Type       := To_Unbounded_String ("ptr");
                      Res.Ada_Type       := ET;
-                     Res.Align          := (if Is_16Bit then 2 else 1);
+                     Res.Align          := Elem_Bytes;
                      Res.NDims          := 1;
                      Res.First_Regs (1) := F_R;
                      Res.Last_Regs (1)  := L_R;
@@ -4630,9 +5175,9 @@ package body Cg_Expr is
                -- Check for packed bitfield component from DN_RECORD_REP (LRM 13.4)
                declare
                   Pfx_E : constant TREE := D (AS_NAME, Node);
-                  Pfx_T_Static : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_EXP_TYPE, Pfx_E)));
+                  Pfx_T_Static : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, Pfx_E));
                   Rec_T_Static : constant TREE :=
-                    (if Is_Access_Type (Pfx_T_Static) then Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_DESIG_TYPE, Pfx_T_Static)))
+                    (if Is_Access_Type (Pfx_T_Static) then Subst_Resolve_Type (Ctx, D (SM_DESIG_TYPE, Pfx_T_Static))
                      else Pfx_T_Static);
                   Dummy_RT : constant Type_Info := Get_Type_Info (Ctx, Rec_T_Static);
                   pragma Unreferenced (Dummy_RT);
@@ -4642,27 +5187,13 @@ package body Cg_Expr is
                   if Ctx.Fields.Contains (CK_BF) and then Uses_Bitfield_Access (Ctx, Ctx.Fields.Element (CK_BF), CT_BF) then
                      declare
                         FE      : constant Field_Entry := Ctx.Fields.Element (CK_BF);
-                        Base_LV : constant Expr_Val := Emit_LValue (Ctx, Pfx_E);
-                        Rec_Ptr : Unbounded_String := Base_LV.Reg;
+                        Base_LV : Expr_Val := Emit_LValue (Ctx, Pfx_E);
+                        Rec_Ptr : Unbounded_String;
                         CT      : constant TREE := CT_BF;
                         CTI     : constant Type_Info := Get_Type_Info (Ctx, CT);
                      begin
-                        if Is_Access_Type (Resolve_Type_Spec (Subst_Tree (Ctx, Base_LV.Ada_Type))) then
-                           if Base_LV.Kind = EK_Addr then
-                              declare
-                                 LP : constant String := Next_Reg (Ctx.E, "bfap");
-                              begin
-                                 if Is_Shared_Object (Ctx, Pfx_E) then
-                                    Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (Rec_Ptr) & ", align 8 [volatile]");
-                                    Emit_Inst (Ctx.E, "fence [seq_cst]");
-                                 else
-                                    Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (Rec_Ptr) & ", align 8");
-                                 end if;
-                                 Rec_Ptr := To_Unbounded_String (LP);
-                              end;
-                           end if;
-                           Emit_Null_Check (Ctx, To_String (Rec_Ptr));
-                        end if;
+                        Emit_Deref_Access_Val (Ctx, Base_LV, Pfx_E, Unpack_Uncon_Arr => False);
+                        Rec_Ptr := Base_LV.Reg;
                         if CTI.Kind = TK_Scalar then
                            -- P3-6.3: Run variant discriminant check before bitfield load (LRM 4.1.3(16))
                            if FE.In_Union then
@@ -4722,8 +5253,8 @@ package body Cg_Expr is
             declare
                Inner_P : constant TREE := D (AS_EXP, Node);
             begin
-               -- P3-3.8: Parenthesized array aggregate loses applicable index constraint (LRM 4.3.2(5))
-               if not Is_Void_Tree (Inner_P) and then KIND (Inner_P) = DN_AGGREGATE
+               -- P3-3.8 / P6-W4.3: Parenthesized array aggregate or string literal loses applicable index constraint (LRM 4.2(4), 4.3.2(5))
+               if not Is_Void_Tree (Inner_P) and then KIND (Inner_P) in DN_AGGREGATE | DN_STRING_LITERAL
                  and then not Is_Void_Tree (Target_Type)
                  and then Get_Type_Info (Ctx, Target_Type).Kind in TK_Constrained_Array | TK_Unconstrained_Array
                then
@@ -4734,7 +5265,7 @@ package body Cg_Expr is
 
          when DN_QUALIFIED =>
             declare
-               ET    : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_EXP_TYPE, Node)));
+               ET    : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, Node));
                Exp_N : constant TREE := D (AS_EXP, Node);
                E     : Expr_Val := Emit_Expr (Ctx, Exp_N, ET);
                ETI   : constant Type_Info := Get_Type_Info (Ctx, ET);
@@ -4855,13 +5386,12 @@ package body Cg_Expr is
                                                    B64  : constant String := Emit_Int_Convert (Ctx, To_String (V2.Reg), To_String (V2.Pir_Type), "i64");
                                                    DPT  : constant String := To_String (ETI.Pir_Type);
                                                    Chk  : constant String := (if Ctx.Enable_Checks then "1" else "0");
-                                                   MinB : constant Long_Long_Integer := Min_Signed_For_Pir (DPT);
-                                                   MaxB : constant Long_Long_Integer :=
-                                                     (if DPT = "i32" then 2147483647 else Long_Long_Integer'Last);
+                                                   MinB, MaxB : Long_Long_Integer;
                                                    Fn_S : constant String := (if Is_Mul then "@__ada_fixed_mul_i64" else "@__ada_fixed_div_i64");
                                                    V64  : Unbounded_String;
                                                    R_F  : Unbounded_String;
                                                 begin
+                                                   Get_Pir_Int_Bounds (DPT, Is_Unsigned => False, Min_Val => MinB, Max_Val => MaxB);
                                                    Emit_Call_Or_Invoke (Ctx, Fn_S,
                                                      A64 & ", " & B64 & ", " &
                                                      Img (Long_Long_Integer (SNum)) & ", " & Img (Long_Long_Integer (SDen)) & ", " &
@@ -4888,88 +5418,10 @@ package body Cg_Expr is
                end if;
                declare
                   Src : constant Expr_Val := Emit_Expr (Ctx, Inner_E);
-                  ST  : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, Src.Ada_Type));
+                  ST  : constant TREE := Subst_Resolve_Type (Ctx, Src.Ada_Type);
                begin
                if ETI.Kind /= TK_Scalar then
-                  if ETI.Kind = TK_Constrained_Array or else ETI.Kind = TK_Unconstrained_Array then
-                     declare
-                        STI_C : constant Type_Info := Get_Type_Info (Ctx, Src.Ada_Type);
-                        ND : constant Natural := Natural'Max (1, Natural'Min (ETI.NDims, Max_Array_Dims));
-                        SF, SL : Str_Array_4;
-                     begin
-                        Emit_Subtypes_Match_Check (Ctx, STI_C.Elem_Type, ETI.Elem_Type);
-                        for D_I in 1 .. ND loop
-                           Get_Array_Dim_Bounds (Ctx, Src, D_I, SF (D_I), SL (D_I));
-                        end loop;
-                        Res := Src;
-                        Res.Kind     := EK_Slice;
-                        Res.Ada_Type := ET;
-                        Res.NDims    := ND;
-                        if ETI.Kind = TK_Constrained_Array then
-                           declare
-                              Tgt : Expr_Val;
-                           begin
-                              Tgt.Kind := EK_Slice; Tgt.Ada_Type := ET; Tgt.NDims := ND;
-                              for D_I in 1 .. ND loop
-                                 Emit_Index_Bounds (Ctx, ETI.Dims (D_I).Idx_Type, Tgt.First_Regs (D_I), Tgt.Last_Regs (D_I));
-                              end loop;
-                              Emit_Array_Length_Check (Ctx, Tgt, Src, ND);
-                              Res.First_Regs := Tgt.First_Regs;
-                              Res.Last_Regs  := Tgt.Last_Regs;
-                           end;
-                        else
-                           if Ctx.Enable_Checks then
-                              -- LRM 4.6(10) (c46043b): for each dimension independently, bounds ALWAYS belong to
-                              -- target index base type, and for every NON-NULL dimension (SF <= SL) bounds must
-                              -- belong to the target index subtype!
-                              for D_I in 1 .. ND loop
-                                 declare
-                                    IT  : constant TREE := ETI.Dims (D_I).Idx_Type;
-                                    BIT : constant TREE := Base_Type_Spec (Subst_Tree (Ctx, IT));
-                                 begin
-                                    if not Is_Void_Tree (BIT) then
-                                       Emit_Range_Check (Ctx, To_String (SF (D_I)), "i64", BIT);
-                                       Emit_Range_Check (Ctx, To_String (SL (D_I)), "i64", BIT);
-                                    end if;
-                                    Emit_Non_Null_Index_Check (Ctx, To_String (SF (D_I)), To_String (SL (D_I)), IT);
-                                 end;
-                              end loop;
-                           end if;
-                           Res.First_Regs := SF;
-                           Res.Last_Regs  := SL;
-                        end if;
-                        return Res;
-                     end;
-                  elsif ETI.Kind = TK_Record then
-                     -- LRM 13.6 / P5-R4: derived record change of representation via canonical Needs_Record_Rep_Conv
-                     if Needs_Record_Rep_Conv (Ctx, Src.Ada_Type, ET) then
-                        declare
-                           DTI_R : constant Type_Info := Get_Type_Info (Ctx, Subst_Base_Type (Ctx, ET));
-                           Buf   : constant String := Next_Reg (Ctx.E, "crb");
-                           Sz    : constant Natural := Natural'Max (1, DTI_R.Byte_Size);
-                           Al    : constant Natural := Natural'Max (1, DTI_R.Align);
-                        begin
-                           Emit_Entry_Alloca (Ctx.E, Buf & " = alloca [" & Img (Sz) & " x i8], align " & Img (Al));
-                           Emit_Inst (Ctx.E, "memset " & Buf & ", 0, " & Img (Sz) & ", align " & Img (Al));
-                           Emit_Record_Rep_Copy_Into (Ctx, Buf, ET, To_String (Src.Reg), Src.Ada_Type);
-                           Emit_Discriminant_Check (Ctx, Buf, ET, Is_Access => False);
-                           Res.Kind     := EK_Addr;
-                           Res.Reg      := To_Unbounded_String (Buf);
-                           Res.Pir_Type := DTI_R.Pir_Type;
-                           Res.Ada_Type := ET;
-                           Res.Align    := Al;
-                           return Res;
-                        end;
-                     end if;
-                     Emit_Discriminant_Check (Ctx, To_String (Src.Reg), ET, Is_Access => False);
-                     Res := Src;
-                     Res.Ada_Type := ET;
-                     return Res;
-                  else
-                     Res := Src;
-                     Res.Ada_Type := ET;
-                     return Res;
-                  end if;
+                  return Emit_Composite_Conversion (Ctx, Src, ET);
                end if;
                if Is_Access_Type (ET) then
                   Emit_Discriminant_Check (Ctx, To_String (Src.Reg), ET, Is_Access => True);
@@ -5094,27 +5546,25 @@ package body Cg_Expr is
             declare
                Is_Not : constant Boolean := KIND (D (AS_MEMBERSHIP_OP, Node)) = DN_NOT_IN;
                V      : constant Expr_Val := Emit_Expr (Ctx, D (AS_EXP, Node));
-               TS     : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_TYPE_SPEC, Get_Name_Defn (D (AS_NAME, Node)))));
+               TS     : constant TREE := Subst_Resolve_Type (Ctx, D (SM_TYPE_SPEC, Get_Name_Defn (D (AS_NAME, Node))));
                St     : Boolean;
                Lo, Hi : Integer_64;
                InR    : constant String := Next_Reg (Ctx.E, "tmin");
-               SR     : Saved_Range_Info;
+               SR_PT, LR0, HR0 : Unbounded_String;
             begin
                Get_Discrete_Bounds (TS, St, Lo, Hi);
                if not Is_Void_Tree (TS) and then To_String (V.Pir_Type) /= "ptr"
-                 and then not Is_Access_Type (TS) and then Try_Lookup_Saved_Range (Ctx, TS, SR)
+                 and then not Is_Access_Type (TS) and then Try_Load_Saved_Range (Ctx, TS, SR_PT, LR0, HR0)
                then
                      declare
                         PT  : constant String := To_String (V.Pir_Type);
-                        LR0 : constant String := Load_Saved_Slot (Ctx, To_String (SR.Lo_Ptr), To_String (SR.Pir_Type), SR.Align, SR.Is_Global);
-                        HR0 : constant String := Load_Saved_Slot (Ctx, To_String (SR.Hi_Ptr), To_String (SR.Pir_Type), SR.Align, SR.Is_Global);
                         C1  : constant String := Next_Reg (Ctx.E, "tm1");
                         C2  : constant String := Next_Reg (Ctx.E, "tm2");
                      begin
                         if PT = "f32" or else PT = "f64" then
                            declare
-                              L_R : constant String := Emit_Scalar_Coerce (Ctx, LR0, To_String (SR.Pir_Type), PT);
-                              H_R : constant String := Emit_Scalar_Coerce (Ctx, HR0, To_String (SR.Pir_Type), PT);
+                              L_R : constant String := Emit_Scalar_Coerce (Ctx, To_String (LR0), To_String (SR_PT), PT);
+                              H_R : constant String := Emit_Scalar_Coerce (Ctx, To_String (HR0), To_String (SR_PT), PT);
                            begin
                               Emit_Inst (Ctx.E, C1 & " = fcmp_oge." & PT & " " & To_String (V.Reg) & ", " & L_R);
                               Emit_Inst (Ctx.E, C2 & " = fcmp_ole." & PT & " " & To_String (V.Reg) & ", " & H_R);
@@ -5122,8 +5572,8 @@ package body Cg_Expr is
                         else
                            declare
                               V64 : constant String := Emit_Widen_To_I64 (Ctx, To_String (V.Reg), PT, V.Ada_Type);
-                              L64 : constant String := Emit_Widen_To_I64 (Ctx, LR0, To_String (SR.Pir_Type), TS);
-                              H64 : constant String := Emit_Widen_To_I64 (Ctx, HR0, To_String (SR.Pir_Type), TS);
+                              L64 : constant String := Emit_Widen_To_I64 (Ctx, To_String (LR0), To_String (SR_PT), TS);
+                              H64 : constant String := Emit_Widen_To_I64 (Ctx, To_String (HR0), To_String (SR_PT), TS);
                            begin
                               Emit_Inst (Ctx.E, C1 & " = cmp_ge_s.i64 " & V64 & ", " & L64);
                               Emit_Inst (Ctx.E, C2 & " = cmp_le_s.i64 " & V64 & ", " & H64);
@@ -5244,88 +5694,8 @@ package body Cg_Expr is
                elsif not Is_Void_Tree (TS) and then KIND (TS) = DN_CONSTRAINED_RECORD then
                   -- LRM 4.5.2(3): record membership compares each discriminant field against TS's constraints
                   declare
-                     BT  : constant TREE := Subst_Base_Type (Ctx, TS);
-                     RTI : constant Type_Info := Get_Type_Info (Ctx, BT);
-                     DS  : constant TREE := (if not Is_Void_Tree (BT) and then KIND (BT) = DN_RECORD then D (SM_DISCRIMINANT_S, BT) else CONST_VOID);
-                     ND  : constant TREE := D (SM_NORMALIZED_DSCRMT_S, TS);
-                     Acc : Unbounded_String;
-                     FIdx : Natural := 0;
+                     Acc : constant Unbounded_String := Emit_Record_Disc_Matches (Ctx, To_String (V.Reg), TS);
                   begin
-                     if not Is_Void_Tree (DS) and then not Is_Void_Tree (ND) then
-                        declare
-                           DL  : SEQ_TYPE := LIST (DS);
-                           NDL : SEQ_TYPE := LIST (ND);
-                           DD  : TREE;
-                        begin
-                           while not IS_EMPTY (DL) and then not IS_EMPTY (NDL) loop
-                              POP (DL, DD);
-                              if KIND (DD) = DN_DSCRMT_DECL then
-                                 declare
-                                    NS  : SEQ_TYPE := LIST (D (AS_SOURCE_NAME_S, DD));
-                                    DID : TREE;
-                                    CE  : TREE;
-                                 begin
-                                    while not IS_EMPTY (NS) and then not IS_EMPTY (NDL) loop
-                                       POP (NS, DID);
-                                       POP (NDL, CE);
-                                       declare
-                                          DT    : constant TREE := Subst_Tree (Ctx, D (SM_OBJ_TYPE, DID));
-                                          DTI   : constant Type_Info := Get_Type_Info (Ctx, DT);
-                                          Can_D : constant TREE := Canonical_Def (DID);
-                                          DK    : constant Unsigned_32 := Tree_Key (Can_D);
-                                          FP    : constant String := Next_Reg (Ctx.E, "rmp");
-                                          AV    : constant String := Next_Reg (Ctx.E, "rmv");
-                                          ER    : Unbounded_String;
-                                          Eq    : constant String := Next_Reg (Ctx.E, "rmq");
-                                       begin
-                                          if Ctx.Saved_Type_Discs.Contains (Tree_Key (TS))
-                                            and then (Ctx.Saved_Type_Discs.Element (Tree_Key (TS)).Is_Global
-                                                      or else Ctx.Saved_Type_Discs.Element (Tree_Key (TS)).Owner_Subp = Ctx.Cur_Subp_Key)
-                                            and then FIdx + 1 <= Ctx.Saved_Type_Discs.Element (Tree_Key (TS)).Count
-                                          then
-                                             declare
-                                                SD : constant Saved_Disc_Info := Ctx.Saved_Type_Discs.Element (Tree_Key (TS));
-                                                LV : constant String := Load_Saved_Slot (Ctx, To_String (SD.Ptrs (FIdx + 1)), To_String (SD.Pir_Types (FIdx + 1)), SD.Aligns (FIdx + 1), SD.Is_Global);
-                                             begin
-                                                ER := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, LV, To_String (SD.Pir_Types (FIdx + 1)), DT));
-                                             end;
-                                          else
-                                             declare
-                                                EV : constant Expr_Val := Emit_Expr (Ctx, CE, DT);
-                                             begin
-                                                ER := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (EV.Reg), To_String (EV.Pir_Type), EV.Ada_Type));
-                                             end;
-                                          end if;
-                                          if Ctx.Fields.Contains (DK) then
-                                             declare
-                                                FE  : constant Field_Entry := Ctx.Fields.Element (DK);
-                                                FV6 : constant String := Emit_Load_Field_I64 (Ctx, To_String (V.Reg), To_String (RTI.Pir_Type), FE, DT, DTI);
-                                             begin
-                                                Emit_Inst (Ctx.E, Eq & " = cmp_eq.i64 " & FV6 & ", " & To_String (ER));
-                                             end;
-                                          else
-                                             Emit_Inst (Ctx.E, FP & " = field_ptr " & To_String (RTI.Pir_Type) & ", " & To_String (V.Reg) & ", " & Img (FIdx));
-                                             Emit_Inst (Ctx.E, AV & " = load." & To_String (DTI.Pir_Type) & " " & FP & ", align " & Img (DTI.Align));
-                                             Emit_Inst (Ctx.E, Eq & " = cmp_eq.i64 " & Emit_Widen_To_I64 (Ctx, AV, To_String (DTI.Pir_Type), DT) & ", " & To_String (ER));
-                                          end if;
-                                          if FIdx = 0 then
-                                             Acc := To_Unbounded_String (Eq);
-                                          else
-                                             declare
-                                                A2 : constant String := Next_Reg (Ctx.E, "rma");
-                                             begin
-                                                Emit_Inst (Ctx.E, A2 & " = and.i8 " & To_String (Acc) & ", " & Eq);
-                                                Acc := To_Unbounded_String (A2);
-                                             end;
-                                          end if;
-                                       end;
-                                       FIdx := FIdx + 1;
-                                    end loop;
-                                 end;
-                              end if;
-                           end loop;
-                        end;
-                     end if;
                      if Length (Acc) > 0 then
                         Emit_Inst (Ctx.E, InR & " = and.i8 " & To_String (Acc) & ", 1");
                      else
@@ -5335,7 +5705,7 @@ package body Cg_Expr is
                elsif not Is_Void_Tree (TS) and then KIND (TS) = DN_CONSTRAINED_ACCESS then
                   -- LRM 4.5.2(3): null satisfies any access subtype; non-null checks designated bounds/discriminants
                   declare
-                     DesT : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_DESIG_TYPE, TS)));
+                     DesT : constant TREE := Subst_Resolve_Type (Ctx, D (SM_DESIG_TYPE, TS));
                      IsN  : constant String := Next_Reg (Ctx.E, "amn");
                      L_Do : constant String := Next_Label (Ctx.E, "amd");
                      L_En : constant String := Next_Label (Ctx.E, "ame");
@@ -5345,7 +5715,7 @@ package body Cg_Expr is
                      Emit_Term (Ctx.E, "br " & IsN & ", " & L_En & "(1), " & L_Do);
                      Emit_Label (Ctx.E, L_Do);
                      if not Is_Void_Tree (DesT) and then KIND (DesT) = DN_CONSTRAINED_ARRAY
-                       and then Is_Access_To_Uncon_Array (TS)
+                       and then Is_Access_To_Uncon_Array (Ctx, TS)
                      then
                         declare
                            ATI : constant Type_Info := Get_Type_Info (Ctx, DesT);
@@ -5377,88 +5747,7 @@ package body Cg_Expr is
                            end loop;
                         end;
                      elsif not Is_Void_Tree (DesT) and then KIND (DesT) = DN_CONSTRAINED_RECORD then
-                        declare
-                           BT  : constant TREE := Subst_Base_Type (Ctx, DesT);
-                           RTI : constant Type_Info := Get_Type_Info (Ctx, BT);
-                           DS  : constant TREE := (if not Is_Void_Tree (BT) and then KIND (BT) = DN_RECORD then D (SM_DISCRIMINANT_S, BT) else CONST_VOID);
-                           ND  : constant TREE := D (SM_NORMALIZED_DSCRMT_S, DesT);
-                           FIdx : Natural := 0;
-                        begin
-                           if not Is_Void_Tree (DS) and then not Is_Void_Tree (ND) then
-                              declare
-                                 DL  : SEQ_TYPE := LIST (DS);
-                                 NDL : SEQ_TYPE := LIST (ND);
-                                 DD  : TREE;
-                              begin
-                                 while not IS_EMPTY (DL) and then not IS_EMPTY (NDL) loop
-                                    POP (DL, DD);
-                                    if KIND (DD) = DN_DSCRMT_DECL then
-                                       declare
-                                          NS  : SEQ_TYPE := LIST (D (AS_SOURCE_NAME_S, DD));
-                                          DID : TREE;
-                                          CE  : TREE;
-                                       begin
-                                          while not IS_EMPTY (NS) and then not IS_EMPTY (NDL) loop
-                                             POP (NS, DID);
-                                             POP (NDL, CE);
-                                             declare
-                                                DT  : constant TREE := Subst_Tree (Ctx, D (SM_OBJ_TYPE, DID));
-                                                DTI : constant Type_Info := Get_Type_Info (Ctx, DT);
-                                                Can_D : constant TREE := Canonical_Def (DID);
-                                                DK  : constant Unsigned_32 := Tree_Key (Can_D);
-                                                FP  : constant String := Next_Reg (Ctx.E, "arp");
-                                                AV  : constant String := Next_Reg (Ctx.E, "arv");
-                                                ER  : Unbounded_String;
-                                                Eq  : constant String := Next_Reg (Ctx.E, "arq");
-                                             begin
-                                                if Ctx.Saved_Type_Discs.Contains (Tree_Key (DesT))
-                                                  and then (Ctx.Saved_Type_Discs.Element (Tree_Key (DesT)).Is_Global
-                                                            or else Ctx.Saved_Type_Discs.Element (Tree_Key (DesT)).Owner_Subp = Ctx.Cur_Subp_Key)
-                                                  and then FIdx + 1 <= Ctx.Saved_Type_Discs.Element (Tree_Key (DesT)).Count
-                                                then
-                                                   declare
-                                                      SD : constant Saved_Disc_Info := Ctx.Saved_Type_Discs.Element (Tree_Key (DesT));
-                                                      LV : constant String := Load_Saved_Slot (Ctx, To_String (SD.Ptrs (FIdx + 1)), To_String (SD.Pir_Types (FIdx + 1)), SD.Aligns (FIdx + 1), SD.Is_Global);
-                                                   begin
-                                                      ER := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, LV, To_String (SD.Pir_Types (FIdx + 1)), DT));
-                                                   end;
-                                                else
-                                                   declare
-                                                      EV : constant Expr_Val := Emit_Expr (Ctx, CE, DT);
-                                                   begin
-                                                      ER := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (EV.Reg), To_String (EV.Pir_Type), EV.Ada_Type));
-                                                   end;
-                                                end if;
-                                                if Ctx.Fields.Contains (DK) then
-                                                   declare
-                                                      FE  : constant Field_Entry := Ctx.Fields.Element (DK);
-                                                      FV6 : constant String := Emit_Load_Field_I64 (Ctx, To_String (V.Reg), To_String (RTI.Pir_Type), FE, DT, DTI);
-                                                   begin
-                                                      Emit_Inst (Ctx.E, Eq & " = cmp_eq.i64 " & FV6 & ", " & To_String (ER));
-                                                   end;
-                                                else
-                                                   Emit_Inst (Ctx.E, FP & " = field_ptr " & To_String (RTI.Pir_Type) & ", " & To_String (V.Reg) & ", " & Img (FIdx));
-                                                   Emit_Inst (Ctx.E, AV & " = load." & To_String (DTI.Pir_Type) & " " & FP & ", align " & Img (DTI.Align));
-                                                   Emit_Inst (Ctx.E, Eq & " = cmp_eq.i64 " & Emit_Widen_To_I64 (Ctx, AV, To_String (DTI.Pir_Type), DT) & ", " & To_String (ER));
-                                                end if;
-                                                if FIdx = 0 then Acc := To_Unbounded_String (Eq);
-                                                else
-                                                   declare
-                                                      A2 : constant String := Next_Reg (Ctx.E, "ara");
-                                                   begin
-                                                      Emit_Inst (Ctx.E, A2 & " = and.i8 " & To_String (Acc) & ", " & Eq);
-                                                      Acc := To_Unbounded_String (A2);
-                                                   end;
-                                                end if;
-                                             end;
-                                             FIdx := FIdx + 1;
-                                          end loop;
-                                       end;
-                                    end if;
-                                 end loop;
-                              end;
-                           end if;
-                        end;
+                        Acc := Emit_Record_Disc_Matches (Ctx, To_String (V.Reg), DesT);
                      end if;
                      if Length (Acc) = 0 then
                         Acc := To_Unbounded_String ("1");
@@ -5522,12 +5811,15 @@ package body Cg_Expr is
                         Temp_Exp_Keys : U32_Vecs.Vector;
                         Base_TI       : constant Type_Info := Get_Type_Info (Ctx, Resolve_Type_Spec (Base_Type_Spec (ET)));
                      begin
-                        -- Check if aggregate (or any nested array subaggregate up to ND dims) uses OTHERS
+                        -- P6-W4.4: Track OTHERS per dimension so outer non-OTHERS dimensions still run Pass-1 bounds!
                         declare
-                           function Rec_Has_Others (AN : TREE; Rem_D : Natural) return Boolean is
+                           Dim_Has_Others : Bool_Array_4 := (others => False);
+                           All_Dims_Others : Boolean := True;
+
+                           procedure Scan_Dim_Others (AN : TREE; Cur_D : Natural) is
                            begin
-                              if Rem_D = 0 or else Is_Void_Tree (AN) or else KIND (AN) /= DN_AGGREGATE then
-                                 return False;
+                              if Cur_D > ND or else Is_Void_Tree (AN) or else KIND (AN) /= DN_AGGREGATE then
+                                 return;
                               end if;
                               declare
                                  AL : SEQ_TYPE := LIST (D (AS_GENERAL_ASSOC_S, AN));
@@ -5543,33 +5835,38 @@ package body Cg_Expr is
                                           while not IS_EMPTY (CS) loop
                                              POP (CS, Ch);
                                              if KIND (Ch) = DN_CHOICE_OTHERS then
-                                                return True;
+                                                Dim_Has_Others (Cur_D) := True;
                                              end if;
                                           end loop;
                                        end;
-                                       if Rem_D > 1 and then Rec_Has_Others (D (AS_EXP, IT), Rem_D - 1) then
-                                          return True;
+                                       if Cur_D < ND then
+                                          Scan_Dim_Others (D (AS_EXP, IT), Cur_D + 1);
                                        end if;
                                     else
-                                       if Rem_D > 1 and then Rec_Has_Others (IT, Rem_D - 1) then
-                                          return True;
+                                       if Cur_D < ND then
+                                          Scan_Dim_Others (IT, Cur_D + 1);
                                        end if;
                                     end if;
                                  end loop;
                               end;
-                              return False;
-                           end Rec_Has_Others;
+                           end Scan_Dim_Others;
                         begin
-                           Has_Others := Rec_Has_Others (Node, ND);
-                        end;
-
-                        if TI.Kind = TK_Constrained_Array and then Has_Others then
+                           Scan_Dim_Others (Node, 1);
                            for D_I in 1 .. ND loop
-                              Emit_Index_Bounds (Ctx, TI.Dims (D_I).Idx_Type, Firsts (D_I), Lasts (D_I));
+                              if not Dim_Has_Others (D_I) then
+                                 All_Dims_Others := False;
+                              end if;
                            end loop;
-                        else
-                           Emit_Agg_Pass1_Bounds (Ctx, Node, TI, Base_TI, ND, Firsts, Lasts, Temp_Rng_Keys, Temp_Exp_Keys);
-                        end if;
+                           Has_Others := All_Dims_Others;
+                           if TI.Kind = TK_Constrained_Array and then Has_Others then
+                              for D_I in 1 .. ND loop
+                                 Emit_Index_Bounds (Ctx, TI.Dims (D_I).Idx_Type, Firsts (D_I), Lasts (D_I));
+                              end loop;
+                           else
+                              Emit_Agg_Pass1_Bounds (Ctx, Node, TI, Base_TI, ND, Firsts, Lasts, Temp_Rng_Keys, Temp_Exp_Keys,
+                                Others_Dims => Dim_Has_Others);
+                           end if;
+                        end;
 
                         declare
                            Byt_U : Unbounded_String;
@@ -5578,7 +5875,7 @@ package body Cg_Expr is
                            Emit_Array_Byte_Size_I64 (Ctx, Firsts, Lasts, ND, ESz, Tot64, Byt_U);
                            Emit_Inst (Ctx.E, Byt & " = add.i64 " & To_String (Byt_U) & ", 0");
                            Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", Byt & ", " & Img (EAl), "ptr", Buf_U);
-                           Emit_Init_Composite (Ctx, To_String (Buf_U), ET, Node, Firsts, Lasts);
+                           Emit_Init_Composite (Ctx, To_String (Buf_U), ET, Node, Firsts, Lasts, Exact_Bounds => True);
                            Release_Agg_Pass1_Cache (Ctx, Temp_Rng_Keys, Temp_Exp_Keys);
                            Res.Kind       := EK_Slice;
                            Res.Reg        := Buf_U;
@@ -5619,8 +5916,8 @@ package body Cg_Expr is
 
          when DN_QUALIFIED_ALLOCATOR | DN_SUBTYPE_ALLOCATOR =>
             declare
-               ET     : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_EXP_TYPE, Node)));
-               Des_T  : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_DESIG_TYPE, ET)));
+               ET     : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, Node));
+               Des_T  : constant TREE := Subst_Resolve_Type (Ctx, D (SM_DESIG_TYPE, ET));
                Alloc_T : TREE := Des_T;
                Ptr_R  : Unbounded_String;
 
@@ -5713,57 +6010,57 @@ package body Cg_Expr is
                end Resolve_Alloc_Master;
 
                procedure Emit_Acc_Alloc (Sz_I64 : String; Out_Ptr : out Unbounded_String) is
-                  Cur  : TREE := Base_Type_Spec (ET);
-                  SS_E : TREE := CONST_VOID;
+                  PI : constant Storage_Pool_Info := Resolve_Storage_Pool_Info (Ctx, ET);
                begin
-                  for Step in 1 .. 16 loop
-                     exit when Is_Void_Tree (Cur) or else KIND (Cur) /= DN_ACCESS;
-                     SS_E := D (SM_STORAGE_SIZE, Cur);
-                     exit when not Is_Void_Tree (SS_E);
-                     Cur := Resolve_Type_Spec (D (SM_DERIVED, Cur));
-                  end loop;
-                  if not Is_Void_Tree (SS_E) then
+                  if PI.Found then
                      declare
-                        Cur_N : constant TREE := D (XD_SOURCE_NAME, Cur);
-                        Is_Lib_Pool : constant Boolean := not Is_Void_Tree (Cur_N) and then Is_Library_Level (Cur_N);
-                        PSym : constant String :=
-                          (if Is_Lib_Pool then "@ada_pool_used__" & Qualified_Ada_Name (Cur_N)
-                           else "@ada_pool_used_" & Tree_Key_Str (Cur) & To_String (Ctx.Gen_Inst_Tag));
-                        UP   : constant String := Next_Reg (Ctx.E, "pup");
-                        L64  : Unbounded_String;
+                        L64 : constant String := Emit_Load_Storage_Size_I64 (Ctx, PI);
+                        UP  : constant String := Emit_Pool_Used_Ptr (Ctx, PI);
                      begin
-                        if Is_Lib_Pool and then not Ctx.Saved_Expr_Vals.Contains (Tree_Key (SS_E))
-                          and then not Has_Static_Val (Safe_SM_Value (SS_E))
-                        then
-                           declare
-                              SSym : constant String := "@ada_ssz__" & Qualified_Ada_Name (Cur_N);
-                              SGA  : constant String := Next_Reg (Ctx.E, "sspa");
-                              SGV  : constant String := Next_Reg (Ctx.E, "sspv");
-                           begin
-                              Add_Global_Decl (Ctx.E, SSym, "extern " & SSym & " = global i64, align 8");
-                              Emit_Inst (Ctx.E, SGA & " = addr " & SSym);
-                              Emit_Inst (Ctx.E, SGV & " = load.i64 " & SGA & ", align 8");
-                              L64 := To_Unbounded_String (SGV);
-                           end;
-                        else
-                           declare
-                              LV : constant Expr_Val := Emit_Expr (Ctx, SS_E);
-                           begin
-                              L64 := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (LV.Reg), To_String (LV.Pir_Type), "i64"));
-                           end;
-                        end if;
-                        if Is_Lib_Pool then
-                           Add_Global_Decl (Ctx.E, PSym, "extern " & PSym & " = global i64, align 8");
-                        else
-                           Add_Global_Decl (Ctx.E, PSym, PSym & " = global i64 = 0, align 8");
-                        end if;
-                        Emit_Inst (Ctx.E, UP & " = addr " & PSym);
-                        Emit_Call_Or_Invoke (Ctx, "@__ada_pool_alloc", UP & ", " & To_String (L64) & ", " & Sz_I64, "ptr", Out_Ptr);
+                        Emit_Call_Or_Invoke (Ctx, "@__ada_pool_alloc", UP & ", " & L64 & ", " & Sz_I64, "ptr", Out_Ptr);
                         return;
                      end;
                   end if;
                   Emit_Call_Or_Invoke (Ctx, "@__ada_alloc", Sz_I64, "ptr", Out_Ptr);
                end Emit_Acc_Alloc;
+
+               type Alloc_Master_Guard is record
+                  Saved_M : Unbounded_String;
+                  Mst_R   : Unbounded_String;
+                  Mk_R    : Unbounded_String;
+                  L_Fail  : Unbounded_String;
+               end record;
+
+               procedure Begin_Alloc_Master_Guard (G : out Alloc_Master_Guard) is
+               begin
+                  G.Saved_M := Ctx.Cur_Master_Reg;
+                  G.Mst_R   := Resolve_Alloc_Master;
+                  G.L_Fail  := To_Unbounded_String (Next_Label (Ctx.E, "alcf"));
+                  Ctx.Cur_Master_Reg := G.Mst_R;
+                  Emit_Call_Or_Invoke (Ctx, "@__ada_master_mark", To_String (G.Mst_R), "ptr", G.Mk_R);
+                  Ctx.Handlers.Append ((Handler_Label => G.L_Fail,
+                                        Current_Exn   => Null_Unbounded_String,
+                                        In_Handler    => False,
+                                        SS_Mark       => Null_Unbounded_String,
+                                        SP_Mark       => Null_Unbounded_String));
+               end Begin_Alloc_Master_Guard;
+
+               procedure End_Alloc_Master_Guard (G : Alloc_Master_Guard) is
+                  L_Done : constant String := Next_Label (Ctx.E, "alcd");
+                  Ex_R   : constant String := Next_Reg (Ctx.E, "alce");
+                  Dummy  : Unbounded_String;
+               begin
+                  Ctx.Handlers.Delete_Last;
+                  Ctx.Cur_Master_Reg := G.Saved_M;
+                  Emit_Call_Or_Invoke (Ctx, "@__ada_master_activate_since",
+                    To_String (G.Mst_R) & ", " & To_String (G.Mk_R), "", Dummy);
+                  Emit_Term (Ctx.E, "jmp " & L_Done);
+                  Emit_Label (Ctx.E, To_String (G.L_Fail), Ex_R & ": ptr");
+                  Emit_Call_Or_Invoke (Ctx, "@__ada_master_abort_since",
+                    To_String (G.Mst_R) & ", " & To_String (G.Mk_R), "", Dummy, Nounwind => True);
+                  Emit_Raise_Reg (Ctx, Ex_R);
+                  Emit_Label (Ctx.E, L_Done);
+               end End_Alloc_Master_Guard;
             begin
                if K = DN_SUBTYPE_ALLOCATOR then
                   declare
@@ -5771,7 +6068,7 @@ package body Cg_Expr is
                      Has_Inline_Con : constant Boolean :=
                        not Is_Void_Tree (SI_A) and then KIND (SI_A) = DN_SUBTYPE_INDICATION
                        and then not Is_Void_Tree (D (AS_CONSTRAINT, SI_A));
-                     ST             : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_DESIG_TYPE, Node)));
+                     ST             : constant TREE := Subst_Resolve_Type (Ctx, D (SM_DESIG_TYPE, Node));
                   begin
                      if not Is_Void_Tree (ST) then
                         Alloc_T := ST;
@@ -5785,7 +6082,7 @@ package body Cg_Expr is
                elsif K = DN_QUALIFIED_ALLOCATOR then
                   declare
                      Q  : constant TREE := D (AS_QUALIFIED, Node);
-                     QT : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_EXP_TYPE, Q)));
+                     QT : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, Q));
                   begin
                      if not Is_Void_Tree (QT) then
                         Alloc_T := QT;
@@ -5794,7 +6091,7 @@ package body Cg_Expr is
                end if;
 
                -- Access-to-unconstrained-array allocator: heap-allocate data + @__ada_arr_desc!
-               if Is_Access_To_Uncon_Array (ET) then
+               if Is_Access_To_Uncon_Array (Ctx, ET) then
                   declare
                      Base_Arr : constant TREE := Resolve_Type_Spec (Base_Type_Spec (Des_T));
                      BTI      : constant Type_Info := Get_Type_Info (Ctx, Base_Arr);
@@ -5814,8 +6111,6 @@ package body Cg_Expr is
                            Src    : constant Expr_Val := Emit_Expr (Ctx, Q, Alloc_T);
                            Tot64  : Unbounded_String;
                            Byt    : Unbounded_String;
-                           Nz     : constant String := Next_Reg (Ctx.E, "qanz");
-                           AlB    : constant String := Next_Reg (Ctx.E, "qaal");
                         begin
                            ND := Natural'Max (1, Natural'Min ((if Src.NDims > 0 then Src.NDims else Natural'Max (1, BTI.NDims)), Max_Array_Dims));
                            for D_Idx in 1 .. ND loop
@@ -5842,9 +6137,7 @@ package body Cg_Expr is
                               end if;
                            end if;
                            Emit_Array_Byte_Size_I64 (Ctx, Firsts, Lasts, ND, ESz, Tot64, Byt);
-                           Emit_Inst (Ctx.E, Nz & " = cmp_gt_s.i64 " & To_String (Byt) & ", 0");
-                           Emit_Inst (Ctx.E, AlB & " = select.i64 " & Nz & ", " & To_String (Byt) & ", " & Img (EAl));
-                           Emit_Acc_Alloc (AlB, Data_Ptr);
+                           Emit_Acc_Alloc (Emit_Clamp_Alloc_Size_I64 (Ctx, To_String (Byt), EAl, "qa"), Data_Ptr);
                            Emit_Copy_Composite (Ctx, To_String (Data_Ptr), Src, Base_Arr);
                         end;
                      else
@@ -5855,8 +6148,6 @@ package body Cg_Expr is
                               then D (SM_INDEX_SUBTYPE_S, Alloc_T) else CONST_VOID);
                            Tot64 : Unbounded_String;
                            Byt   : Unbounded_String;
-                           Nz    : constant String := Next_Reg (Ctx.E, "sanz");
-                           AlB   : constant String := Next_Reg (Ctx.E, "saal");
                         begin
                            if not Is_Void_Tree (Sub_S) then
                               declare
@@ -5899,59 +6190,15 @@ package body Cg_Expr is
                               end;
                            end if;
                            Emit_Array_Byte_Size_I64 (Ctx, Firsts, Lasts, ND, ESz, Tot64, Byt);
-                           Emit_Inst (Ctx.E, Nz & " = cmp_gt_s.i64 " & To_String (Byt) & ", 0");
-                           Emit_Inst (Ctx.E, AlB & " = select.i64 " & Nz & ", " & To_String (Byt) & ", " & Img (EAl));
-                           Emit_Acc_Alloc (AlB, Data_Ptr);
+                           Emit_Acc_Alloc (Emit_Clamp_Alloc_Size_I64 (Ctx, To_String (Byt), EAl, "sa"), Data_Ptr);
                            -- Default-initialize & activate elements for unconstrained array of tasks/records/access/arrays (c85006e!)
-                           if Is_Task_Type (BTI.Elem_Type) or else Is_Record_Type (BTI.Elem_Type)
-                             or else Is_Access_Type (BTI.Elem_Type)
-                             or else ETI.Kind = TK_Constrained_Array
-                           then
+                           if Elem_Needs_Default_Init (Ctx, BTI.Elem_Type, ETI) then
                               declare
-                                 Saved_M : constant Unbounded_String := Ctx.Cur_Master_Reg;
-                                 Mst_R   : constant Unbounded_String := Resolve_Alloc_Master;
-                                 Mk_R    : Unbounded_String;
-                                 L_Fail  : constant String := Next_Label (Ctx.E, "ualcf");
-                                 L_Done  : constant String := Next_Label (Ctx.E, "ualcd");
-                                 Ex_R    : constant String := Next_Reg (Ctx.E, "ualce");
-                                 L_H     : constant String := Next_Label (Ctx.E, "uai_h");
-                                 L_B     : constant String := Next_Label (Ctx.E, "uai_b");
-                                 L_E     : constant String := Next_Label (Ctx.E, "uai_e");
-                                 IR      : constant String := Next_Reg (Ctx.E, "uai");
-                                 Cnd     : constant String := Next_Reg (Ctx.E, "uac");
-                                 Nx      : constant String := Next_Reg (Ctx.E, "uanx");
-                                 Dummy   : Unbounded_String;
+                                 G : Alloc_Master_Guard;
                               begin
-                                 Ctx.Cur_Master_Reg := Mst_R;
-                                 Emit_Call_Or_Invoke (Ctx, "@__ada_master_mark", To_String (Mst_R), "ptr", Mk_R);
-                                 Ctx.Handlers.Append ((Handler_Label => To_Unbounded_String (L_Fail),
-                                                       Current_Exn   => Null_Unbounded_String,
-                                                       In_Handler    => False,
-                                                       SS_Mark       => Null_Unbounded_String,
-                                                       SP_Mark       => Null_Unbounded_String));
-                                 Emit_Term (Ctx.E, "jmp " & L_H & "(0)");
-                                 Emit_Label (Ctx.E, L_H, IR & ": i64");
-                                 Emit_Inst (Ctx.E, Cnd & " = cmp_lt_s.i64 " & IR & ", " & To_String (Tot64));
-                                 Emit_Term (Ctx.E, "br " & Cnd & ", " & L_B & ", " & L_E);
-                                 Emit_Label (Ctx.E, L_B);
-                                 declare
-                                    EP2 : constant String := Emit_Elem_Ptr (Ctx, ETI, To_String (Data_Ptr), IR);
-                                 begin
-                                    Emit_Default_Init (Ctx, EP2, BTI.Elem_Type, Activate_Tasks => False);
-                                 end;
-                                 Emit_Inst (Ctx.E, Nx & " = add.i64 " & IR & ", 1 [unsafe_s]");
-                                 Emit_Term (Ctx.E, "jmp " & L_H & "(" & Nx & ")");
-                                 Emit_Label (Ctx.E, L_E);
-                                 Ctx.Handlers.Delete_Last;
-                                 Ctx.Cur_Master_Reg := Saved_M;
-                                 Emit_Call_Or_Invoke (Ctx, "@__ada_master_activate_since",
-                                   To_String (Mst_R) & ", " & To_String (Mk_R), "", Dummy);
-                                 Emit_Term (Ctx.E, "jmp " & L_Done);
-                                 Emit_Label (Ctx.E, L_Fail, Ex_R & ": ptr");
-                                 Emit_Call_Or_Invoke (Ctx, "@__ada_master_abort_since",
-                                   To_String (Mst_R) & ", " & To_String (Mk_R), "", Dummy, Nounwind => True);
-                                 Emit_Raise_Reg (Ctx, Ex_R);
-                                 Emit_Label (Ctx.E, L_Done);
+                                 Begin_Alloc_Master_Guard (G);
+                                 Emit_Default_Init_Array_Loop (Ctx, To_String (Data_Ptr), To_String (Tot64), BTI.Elem_Type, ETI);
+                                 End_Alloc_Master_Guard (G);
                               end;
                            end if;
                         end;
@@ -6003,23 +6250,14 @@ package body Cg_Expr is
                         Lasts  : Str_Array_4;
                         Tot64  : Unbounded_String;
                         Byt    : Unbounded_String;
-                        Nz     : constant String := Next_Reg (Ctx.E, "danz");
-                        AlB    : constant String := Next_Reg (Ctx.E, "daal");
-                        Saved_M : constant Unbounded_String := Ctx.Cur_Master_Reg;
-                        Mst_R  : constant Unbounded_String := Resolve_Alloc_Master;
-                        Mk_R   : Unbounded_String;
-                        L_Fail : constant String := Next_Label (Ctx.E, "dalcf");
-                        L_Done : constant String := Next_Label (Ctx.E, "dalcd");
-                        Ex_R   : constant String := Next_Reg (Ctx.E, "dalce");
-                        Dummy  : Unbounded_String;
+                        AlB    : Unbounded_String;
                      begin
                         for D_I in 1 .. ND loop
                            Emit_Index_Bounds (Ctx, DTI.Dims (D_I).Idx_Type, Firsts (D_I), Lasts (D_I));
                         end loop;
                         Check_Alloc_Arr_Des_Bounds (Firsts, Lasts, ND);
                         Emit_Array_Byte_Size_I64 (Ctx, Firsts, Lasts, ND, ESz, Tot64, Byt);
-                        Emit_Inst (Ctx.E, Nz & " = cmp_gt_s.i64 " & To_String (Byt) & ", 0");
-                        Emit_Inst (Ctx.E, AlB & " = select.i64 " & Nz & ", " & To_String (Byt) & ", " & Img (EAl));
+                        AlB := To_Unbounded_String (Emit_Clamp_Alloc_Size_I64 (Ctx, To_String (Byt), EAl, "da"));
                         if K = DN_QUALIFIED_ALLOCATOR then
                            -- P3-3.15: Initialize & check qualified expr into temp SS buffer BEFORE charging pool via Emit_Acc_Alloc!
                            declare
@@ -6027,57 +6265,23 @@ package body Cg_Expr is
                               Init_E : constant TREE := D (AS_EXP, Q);
                               Tmp_B  : Unbounded_String;
                            begin
-                              Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", AlB & ", " & Img (EAl), "ptr", Tmp_B);
+                              Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", To_String (AlB) & ", " & Img (EAl), "ptr", Tmp_B);
                               Emit_Init_Composite (Ctx, To_String (Tmp_B), Alloc_T, Init_E,
                                 Dst_Firsts => Firsts, Dst_Lasts => Lasts, Exact_Bounds => True);
-                              Emit_Acc_Alloc (AlB, Ptr_R);
-                              Emit_Inst (Ctx.E, "memcpy " & To_String (Ptr_R) & ", " & To_String (Tmp_B) & ", " & AlB & ", align " & Img (EAl));
+                              Emit_Acc_Alloc (To_String (AlB), Ptr_R);
+                              Emit_Inst (Ctx.E, "memcpy " & To_String (Ptr_R) & ", " & To_String (Tmp_B) & ", " & To_String (AlB) & ", align " & Img (EAl));
                            end;
-                        elsif Is_Task_Type (DTI.Elem_Type) or else Is_Record_Type (DTI.Elem_Type)
-                          or else Is_Access_Type (DTI.Elem_Type) or else ETI.Kind = TK_Constrained_Array
-                        then
-                           Emit_Acc_Alloc (AlB, Ptr_R);
-                           Ctx.Cur_Master_Reg := Mst_R;
-                           Emit_Call_Or_Invoke (Ctx, "@__ada_master_mark", To_String (Mst_R), "ptr", Mk_R);
-                           Ctx.Handlers.Append ((Handler_Label => To_Unbounded_String (L_Fail),
-                                                 Current_Exn   => Null_Unbounded_String,
-                                                 In_Handler    => False,
-                                                 SS_Mark       => Null_Unbounded_String,
-                                                 SP_Mark       => Null_Unbounded_String));
+                        elsif Elem_Needs_Default_Init (Ctx, DTI.Elem_Type, ETI) then
                            declare
-                              L_H : constant String := Next_Label (Ctx.E, "dai_h");
-                              L_B : constant String := Next_Label (Ctx.E, "dai_b");
-                              L_E : constant String := Next_Label (Ctx.E, "dai_e");
-                              IR  : constant String := Next_Reg (Ctx.E, "dai");
-                              Cnd : constant String := Next_Reg (Ctx.E, "dac");
-                              Nx  : constant String := Next_Reg (Ctx.E, "danx");
+                              G : Alloc_Master_Guard;
                            begin
-                              Emit_Term (Ctx.E, "jmp " & L_H & "(0)");
-                              Emit_Label (Ctx.E, L_H, IR & ": i64");
-                              Emit_Inst (Ctx.E, Cnd & " = cmp_lt_s.i64 " & IR & ", " & To_String (Tot64));
-                              Emit_Term (Ctx.E, "br " & Cnd & ", " & L_B & ", " & L_E);
-                              Emit_Label (Ctx.E, L_B);
-                              declare
-                                 EP2 : constant String := Emit_Elem_Ptr (Ctx, ETI, To_String (Ptr_R), IR);
-                              begin
-                                 Emit_Default_Init (Ctx, EP2, DTI.Elem_Type, Activate_Tasks => False);
-                              end;
-                              Emit_Inst (Ctx.E, Nx & " = add.i64 " & IR & ", 1 [unsafe_s]");
-                              Emit_Term (Ctx.E, "jmp " & L_H & "(" & Nx & ")");
-                              Emit_Label (Ctx.E, L_E);
+                              Emit_Acc_Alloc (To_String (AlB), Ptr_R);
+                              Begin_Alloc_Master_Guard (G);
+                              Emit_Default_Init_Array_Loop (Ctx, To_String (Ptr_R), To_String (Tot64), DTI.Elem_Type, ETI);
+                              End_Alloc_Master_Guard (G);
                            end;
-                           Ctx.Handlers.Delete_Last;
-                           Ctx.Cur_Master_Reg := Saved_M;
-                           Emit_Call_Or_Invoke (Ctx, "@__ada_master_activate_since",
-                             To_String (Mst_R) & ", " & To_String (Mk_R), "", Dummy);
-                           Emit_Term (Ctx.E, "jmp " & L_Done);
-                           Emit_Label (Ctx.E, L_Fail, Ex_R & ": ptr");
-                           Emit_Call_Or_Invoke (Ctx, "@__ada_master_abort_since",
-                             To_String (Mst_R) & ", " & To_String (Mk_R), "", Dummy, Nounwind => True);
-                           Emit_Raise_Reg (Ctx, Ex_R);
-                           Emit_Label (Ctx.E, L_Done);
                         else
-                           Emit_Acc_Alloc (AlB, Ptr_R);
+                           Emit_Acc_Alloc (To_String (AlB), Ptr_R);
                         end if;
                      end;
                   else
@@ -6111,13 +6315,9 @@ package body Cg_Expr is
                               EAl_D : constant Natural := Elem_Storage_Align (ETI_D);
                               ESz_D : constant Natural := Elem_Storage_Size (ETI_D);
                               Tot_D, Byt_D : Unbounded_String;
-                              Nz_D  : constant String := Next_Reg (Ctx.E, "qan2");
-                              AlB_D : constant String := Next_Reg (Ctx.E, "qaa2");
                            begin
                               Emit_Array_Byte_Size_I64 (Ctx, AF, AL, ND_U, ESz_D, Tot_D, Byt_D);
-                              Emit_Inst (Ctx.E, Nz_D & " = cmp_gt_s.i64 " & To_String (Byt_D) & ", 0");
-                              Emit_Inst (Ctx.E, AlB_D & " = select.i64 " & Nz_D & ", " & To_String (Byt_D) & ", " & Img (EAl_D));
-                              Emit_Acc_Alloc (AlB_D, Ptr_R);
+                              Emit_Acc_Alloc (Emit_Clamp_Alloc_Size_I64 (Ctx, To_String (Byt_D), EAl_D, "qa2"), Ptr_R);
                            end;
                         else
                            Emit_Acc_Alloc (Img (Natural'Max (1, DesTI.Byte_Size)), Ptr_R);
@@ -6169,50 +6369,23 @@ package body Cg_Expr is
                      -- then activate newly created tasks; if init/alloc raises, abort unactivated tasks (LRM 9.3(4-5))!
                      if Is_Task_Type (Alloc_T) then
                         declare
-                           Saved_M : constant Unbounded_String := Ctx.Cur_Master_Reg;
-                           Mst_R   : constant Unbounded_String := Resolve_Alloc_Master;
-                           Mk_R    : Unbounded_String;
-                           TH      : Unbounded_String;
-                           L_Fail  : constant String := Next_Label (Ctx.E, "talcf");
-                           L_Done  : constant String := Next_Label (Ctx.E, "talcd");
-                           Ex_R    : constant String := Next_Reg (Ctx.E, "talce");
-                           Dummy   : Unbounded_String;
+                           G  : Alloc_Master_Guard;
+                           TH : Unbounded_String;
                         begin
-                           Ctx.Cur_Master_Reg := Mst_R;
-                           Emit_Call_Or_Invoke (Ctx, "@__ada_master_mark", To_String (Mst_R), "ptr", Mk_R);
-                           Ctx.Handlers.Append ((Handler_Label => To_Unbounded_String (L_Fail),
-                                                 Current_Exn   => Null_Unbounded_String,
-                                                 In_Handler    => False,
-                                                 SS_Mark       => Null_Unbounded_String,
-                                                 SP_Mark       => Null_Unbounded_String));
+                           Begin_Alloc_Master_Guard (G);
                            TH := To_Unbounded_String (Emit_Create_Task_Handle (Ctx, Alloc_T, Activate_Now => False));
                            Emit_Acc_Alloc (Img (Natural'Max (1, DTI.Byte_Size)), Ptr_R);
                            Emit_Inst (Ctx.E, "store.ptr " & To_String (TH) & ", " & To_String (Ptr_R) & ", align 8");
-                           Ctx.Handlers.Delete_Last;
-                           Ctx.Cur_Master_Reg := Saved_M;
-                           Emit_Call_Or_Invoke (Ctx, "@__ada_master_activate_since",
-                             To_String (Mst_R) & ", " & To_String (Mk_R), "", Dummy);
-                           Emit_Term (Ctx.E, "jmp " & L_Done);
-                           Emit_Label (Ctx.E, L_Fail, Ex_R & ": ptr");
-                           Emit_Call_Or_Invoke (Ctx, "@__ada_master_abort_since",
-                             To_String (Mst_R) & ", " & To_String (Mk_R), "", Dummy, Nounwind => True);
-                           Emit_Raise_Reg (Ctx, Ex_R);
-                           Emit_Label (Ctx.E, L_Done);
+                           End_Alloc_Master_Guard (G);
                         end;
                      else
                         declare
-                           Saved_M : constant Unbounded_String := Ctx.Cur_Master_Reg;
-                           Mst_R   : constant Unbounded_String := Resolve_Alloc_Master;
-                           Mk_R    : Unbounded_String;
+                           G       : Alloc_Master_Guard;
                            Sz_S    : constant Natural := Natural'Max (1, DTI.Byte_Size);
                            Al_S    : constant Natural := Natural'Max (1, DTI.Align);
                            Use_Tmp : constant Boolean := DTI.Kind = TK_Record and then Sz_S <= 65_536;
                            Tmp_S   : constant String := Next_Reg (Ctx.E, "salct");
                            Init_P  : Unbounded_String;
-                           L_Fail  : constant String := Next_Label (Ctx.E, "alcf");
-                           L_Done  : constant String := Next_Label (Ctx.E, "alcd");
-                           Ex_R    : constant String := Next_Reg (Ctx.E, "alce");
-                           Dummy   : Unbounded_String;
                         begin
                            if Use_Tmp then
                               Emit_Entry_Alloca (Ctx.E, Tmp_S & " = alloca [" & Img (Sz_S) & " x i8], align " & Img (Al_S));
@@ -6221,29 +6394,14 @@ package body Cg_Expr is
                               Emit_Acc_Alloc (Img (Sz_S), Ptr_R);
                               Init_P := Ptr_R;
                            end if;
-                           Ctx.Cur_Master_Reg := Mst_R;
-                           Emit_Call_Or_Invoke (Ctx, "@__ada_master_mark", To_String (Mst_R), "ptr", Mk_R);
-                           Ctx.Handlers.Append ((Handler_Label => To_Unbounded_String (L_Fail),
-                                                 Current_Exn   => Null_Unbounded_String,
-                                                 In_Handler    => False,
-                                                 SS_Mark       => Null_Unbounded_String,
-                                                 SP_Mark       => Null_Unbounded_String));
+                           Begin_Alloc_Master_Guard (G);
                            Emit_Default_Init (Ctx, To_String (Init_P), Alloc_T, Activate_Tasks => False);
                            Emit_Discriminant_Check (Ctx, To_String (Init_P), ET, Is_Access => True);
                            if Use_Tmp then
                               Emit_Acc_Alloc (Img (Sz_S), Ptr_R);
                               Emit_Inst (Ctx.E, "memcpy " & To_String (Ptr_R) & ", " & Tmp_S & ", " & Img (Sz_S) & ", align " & Img (Al_S));
                            end if;
-                           Ctx.Handlers.Delete_Last;
-                           Ctx.Cur_Master_Reg := Saved_M;
-                           Emit_Call_Or_Invoke (Ctx, "@__ada_master_activate_since",
-                             To_String (Mst_R) & ", " & To_String (Mk_R), "", Dummy);
-                           Emit_Term (Ctx.E, "jmp " & L_Done);
-                           Emit_Label (Ctx.E, L_Fail, Ex_R & ": ptr");
-                           Emit_Call_Or_Invoke (Ctx, "@__ada_master_abort_since",
-                             To_String (Mst_R) & ", " & To_String (Mk_R), "", Dummy, Nounwind => True);
-                           Emit_Raise_Reg (Ctx, Ex_R);
-                           Emit_Label (Ctx.E, L_Done);
+                           End_Alloc_Master_Guard (G);
                         end;
                      end if;
                   end if;
@@ -6266,9 +6424,9 @@ package body Cg_Expr is
             begin
                if not Is_Void_Tree (Def) then
                   if KIND (Def) in CLASS_TYPE_NAME | DN_TASK_BODY_ID then
-                     TS := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_TYPE_SPEC, Def)));
+                     TS := Subst_Resolve_Type (Ctx, D (SM_TYPE_SPEC, Def));
                   elsif KIND (Def) = DN_VARIABLE_ID then
-                     TS := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_OBJ_TYPE, Def)));
+                     TS := Subst_Resolve_Type (Ctx, D (SM_OBJ_TYPE, Def));
                   end if;
                end if;
                if Is_Task_Type (TS) then
@@ -6315,22 +6473,17 @@ package body Cg_Expr is
       Dst_Pir     : String;
       Check_Range : Boolean := False) return String
    is
-      ST : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, Src_Type));
-      DT : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, Dst_Type));
+      ST : constant TREE := Subst_Resolve_Type (Ctx, Src_Type);
+      DT : constant TREE := Subst_Resolve_Type (Ctx, Dst_Type);
       Src_Is_FP : constant Boolean := Src_Pir = "f64" or else Src_Pir = "f32";
    begin
       if not Is_Void_Tree (DT) then
          declare
-            Chk  : constant String := (if Ctx.Enable_Checks then "1" else "0");
-            UnsD : constant Boolean := Is_Unsigned_Scalar (DT, Dst_Pir);
-            MinB : constant Long_Long_Integer := (if UnsD then 0 else Min_Signed_For_Pir (Dst_Pir));
-            MaxB : constant Long_Long_Integer :=
-              (if UnsD and then Dst_Pir = "i8" then 255
-               elsif UnsD and then Dst_Pir = "i16" then 65535
-               elsif UnsD and then Dst_Pir = "i32" then 4294967295
-               elsif Dst_Pir = "i8" then 127 elsif Dst_Pir = "i16" then 32767
-               elsif Dst_Pir = "i32" then 2147483647 else Long_Long_Integer'Last);
+            Chk        : constant String := (if Ctx.Enable_Checks then "1" else "0");
+            UnsD       : constant Boolean := Is_Unsigned_Scalar (DT, Dst_Pir);
+            MinB, MaxB : Long_Long_Integer;
          begin
+            Get_Pir_Int_Bounds (Dst_Pir, UnsD, MinB, MaxB);
             if Is_Float_Type (DT) and then (Src_Is_FP or else (not Is_Void_Tree (ST) and then Is_Float_Type (ST))) then
                if Src_Pir = Dst_Pir then
                   if Check_Range then
@@ -6354,11 +6507,8 @@ package body Cg_Expr is
                end if;
             elsif Is_Float_Type (DT) and then not Src_Is_FP and then not Is_Void_Tree (ST) and then Is_Fixed_Type (ST) then
                declare
-                  Fl : constant String := Next_Reg (Ctx.E, "x2f");
-                  Sc : constant String := Next_Reg (Ctx.E, "x2s");
+                  Sc : constant String := Emit_Fixed_Ticks_To_F64 (Ctx, Val_Reg, ST, "x2");
                begin
-                  Emit_Inst (Ctx.E, Fl & " = sitofp.f64 " & Val_Reg);
-                  Emit_Inst (Ctx.E, Sc & " = fmul.f64 " & Fl & ", " & Format_Float64 (Fixed_Small (ST)));
                   if Dst_Pir = "f32" then
                      if Ctx.Enable_Checks then
                         Emit_Range_Check (Ctx, Sc, "f64", DT);
@@ -6430,13 +6580,10 @@ package body Cg_Expr is
                end;
             elsif Is_Discrete_Type (DT) and then not Src_Is_FP and then not Is_Void_Tree (ST) and then Is_Fixed_Type (ST) then
                declare
-                  Fl  : constant String := Next_Reg (Ctx.E, "x2if");
-                  Sc  : constant String := Next_Reg (Ctx.E, "x2is");
+                  Sc  : constant String := Emit_Fixed_Ticks_To_F64 (Ctx, Val_Reg, ST, "x2i");
                   V64 : Unbounded_String;
                   R   : Unbounded_String;
                begin
-                  Emit_Inst (Ctx.E, Fl & " = sitofp.f64 " & Val_Reg);
-                  Emit_Inst (Ctx.E, Sc & " = fmul.f64 " & Fl & ", " & Format_Float64 (Fixed_Small (ST)));
                   Emit_Call_Or_Invoke (Ctx, "@__ada_f64_to_i64_round",
                     Sc & ", " & Img (MinB) & ", " & Img (MaxB) & ", " & Chk, "i64", V64);
                   R := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (V64), "i64", Dst_Pir));
@@ -6592,6 +6739,37 @@ package body Cg_Expr is
                      end loop;
                   end;
                   if SD.Count > 0 and then Save_Allowed then
+                     -- Capture local constrained-record discriminants into enclosing static-link frame (recursion-safe!)
+                     if not SD.Is_Global and then Length (Ctx.Gen_Inst_Tag) = 0
+                       and then Ctx.Cur_Subp_Key /= 0 and then Length (Ctx.Cur_Frame_Reg) > 0
+                       and then Ctx.Subps.Contains (Ctx.Cur_Subp_Key)
+                       and then Ctx.Vars.Contains (Tree_Key (R))
+                       and then Ctx.Vars.Element (Tree_Key (R)).Owner_Subp = Ctx.Cur_Subp_Key
+                       and then Ctx.Vars.Element (Tree_Key (R)).Captured_Slot > 0
+                     then
+                        declare
+                           SI_F : constant Subp_Info := Ctx.Subps.Element (Ctx.Cur_Subp_Key);
+                           CS   : constant Natural := Ctx.Vars.Element (Tree_Key (R)).Captured_Slot;
+                           Arr  : constant String := Next_Reg (Ctx.E, "sdar");
+                           FP_S : constant String := Next_Reg (Ctx.E, "sdcf");
+                        begin
+                           Emit_Entry_Alloca (Ctx.E, Arr & " = alloca [8 x i64], align 8");
+                           for DI_K in 1 .. SD.Count loop
+                              declare
+                                 PT_K : constant String := To_String (SD.Pir_Types (DI_K));
+                                 LV_K : constant String := Load_Saved_Slot (Ctx, To_String (SD.Ptrs (DI_K)), PT_K, SD.Aligns (DI_K), False);
+                                 W64  : constant String := Emit_Int_Convert (Ctx, LV_K, PT_K, "i64");
+                                 EP_K : constant String := Next_Reg (Ctx.E, "sdep");
+                              begin
+                                 Emit_Inst (Ctx.E, EP_K & " = elem_ptr i64, " & Arr & ", " & Img (DI_K - 1));
+                                 Emit_Inst (Ctx.E, "store.i64 " & W64 & ", " & EP_K & ", align 8");
+                              end;
+                           end loop;
+                           Emit_Inst (Ctx.E, FP_S & " = field_ptr " & To_String (SI_F.Frame_Type) & ", " & To_String (Ctx.Cur_Frame_Reg) & ", " & Img (CS));
+                           Emit_Inst (Ctx.E, "store.ptr " & Arr & ", " & FP_S & ", align 8");
+                           SD.Cap_Slot := CS;
+                        end;
+                     end if;
                      Ctx.Saved_Type_Discs.Include (Tree_Key (R), SD);
                   end if;
                   -- LRM 3.7.2(7) (c37215*, c37216a, c37217*): validate fixed & active variant component constraints!
@@ -6643,69 +6821,18 @@ package body Cg_Expr is
                                           POP (VL, VN);
                                           if KIND (VN) = DN_VARIANT then
                                              declare
-                                                CS2 : SEQ_TYPE := LIST (D (AS_CHOICE_S, VN));
-                                                Ch  : TREE;
-                                                Hit : Unbounded_String;
                                                 Has_Oth : Boolean := False;
-                                                L_Hit : constant String := Next_Label (Ctx.E, "tvh");
-                                                L_Nxt : constant String := Next_Label (Ctx.E, "tvn");
+                                                Hit     : constant String :=
+                                                  Emit_Variant_Choice_Match (Ctx, DV64, DV_Info.Ada_Type, D (AS_CHOICE_S, VN), Has_Oth);
+                                                L_Hit   : constant String := Next_Label (Ctx.E, "tvh");
+                                                L_Nxt   : constant String := Next_Label (Ctx.E, "tvn");
                                              begin
-                                                while not IS_EMPTY (CS2) loop
-                                                   POP (CS2, Ch);
-                                                   if KIND (Ch) = DN_CHOICE_OTHERS then
-                                                      Has_Oth := True;
-                                                   elsif KIND (Ch) = DN_CHOICE_EXP then
-                                                      declare
-                                                         CV  : constant Expr_Val := Emit_Expr (Ctx, D (AS_EXP, Ch), DV_Info.Ada_Type);
-                                                         C64 : constant String := Emit_Int_Convert (Ctx, To_String (CV.Reg), To_String (CV.Pir_Type), "i64",
-                                                           Is_Unsigned => Is_Unsigned_Scalar (DV_Info.Ada_Type, To_String (CV.Pir_Type)));
-                                                         Eq  : constant String := Next_Reg (Ctx.E, "tvce");
-                                                      begin
-                                                         Emit_Inst (Ctx.E, Eq & " = cmp_eq.i64 " & DV64 & ", " & C64);
-                                                         if Length (Hit) = 0 then Hit := To_Unbounded_String (Eq);
-                                                         else
-                                                            declare
-                                                               O : constant String := Next_Reg (Ctx.E, "tvco");
-                                                            begin
-                                                               Emit_Inst (Ctx.E, O & " = or.i8 " & To_String (Hit) & ", " & Eq);
-                                                               Hit := To_Unbounded_String (O);
-                                                            end;
-                                                         end if;
-                                                      end;
-                                                   elsif KIND (Ch) = DN_CHOICE_RANGE then
-                                                      declare
-                                                         RT2, LoR, HiR : Unbounded_String;
-                                                         Lo64, Hi64    : Unbounded_String;
-                                                         Ge  : constant String := Next_Reg (Ctx.E, "tvge");
-                                                         Le  : constant String := Next_Reg (Ctx.E, "tvle");
-                                                         InR : constant String := Next_Reg (Ctx.E, "tvin");
-                                                      begin
-                                                         Emit_Discrete_Range (Ctx, D (AS_DISCRETE_RANGE, Ch), RT2, LoR, HiR);
-                                                         Lo64 := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (LoR), To_String (RT2), "i64",
-                                                           Is_Unsigned => Is_Unsigned_Scalar (DV_Info.Ada_Type, To_String (RT2))));
-                                                         Hi64 := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (HiR), To_String (RT2), "i64",
-                                                           Is_Unsigned => Is_Unsigned_Scalar (DV_Info.Ada_Type, To_String (RT2))));
-                                                         Emit_Inst (Ctx.E, Ge & " = cmp_ge_s.i64 " & DV64 & ", " & To_String (Lo64));
-                                                         Emit_Inst (Ctx.E, Le & " = cmp_le_s.i64 " & DV64 & ", " & To_String (Hi64));
-                                                         Emit_Inst (Ctx.E, InR & " = and.i8 " & Ge & ", " & Le);
-                                                         if Length (Hit) = 0 then Hit := To_Unbounded_String (InR);
-                                                         else
-                                                            declare
-                                                               O : constant String := Next_Reg (Ctx.E, "tvco");
-                                                            begin
-                                                               Emit_Inst (Ctx.E, O & " = or.i8 " & To_String (Hit) & ", " & InR);
-                                                               Hit := To_Unbounded_String (O);
-                                                            end;
-                                                         end if;
-                                                      end;
-                                                   end if;
-                                                end loop;
                                                 if Has_Oth then
                                                    Check_Active_CL (D (AS_COMP_LIST, VN));
                                                    Emit_Term (Ctx.E, "jmp " & L_VEnd);
                                                    Emit_Label (Ctx.E, L_Nxt);
-                                                elsif Length (Hit) > 0 then
-                                                   Emit_Term (Ctx.E, "br " & To_String (Hit) & ", " & L_Hit & ", " & L_Nxt);
+                                                elsif Hit'Length > 0 then
+                                                   Emit_Term (Ctx.E, "br " & Hit & ", " & L_Hit & ", " & L_Nxt);
                                                    Emit_Label (Ctx.E, L_Hit);
                                                    Check_Active_CL (D (AS_COMP_LIST, VN));
                                                    Emit_Term (Ctx.E, "jmp " & L_VEnd);
@@ -6747,15 +6874,21 @@ package body Cg_Expr is
                               Emit_Index_Bounds (Ctx, RTI.Dims (D_I).Idx_Type, F64, L64);
                               if Save_Allowed and then not RTI.Dims (D_I).Is_Static then
                                  declare
-                                    IT_K : constant Unsigned_32 := Tree_Key (Resolve_Type_Spec (Subst_Tree (Ctx, RTI.Dims (D_I).Idx_Type)));
-                                    SR   : Saved_Range_Info;
+                                    IT_R : constant TREE := Subst_Resolve_Type (Ctx, RTI.Dims (D_I).Idx_Type);
+                                    IT_K : constant Unsigned_32 := Tree_Key (IT_R);
                                  begin
-                                    Save_Scalar_Slot (Ctx, To_String (F64), "i64", 8, SR.Lo_Ptr, SR.Is_Global);
-                                    Save_Scalar_Slot (Ctx, To_String (L64), "i64", 8, SR.Hi_Ptr, SR.Is_Global);
-                                    SR.Pir_Type   := To_Unbounded_String ("i64");
-                                    SR.Align      := 8;
-                                    SR.Owner_Subp := Ctx.Cur_Subp_Key;
-                                    Ctx.Saved_Type_Ranges.Include (IT_K, SR);
+                                    -- P6-W4.6: Never clobber an outer/global named index subtype's frozen Saved_Type_Ranges entry!
+                                    -- Anonymous index subtypes inherit parent's XD_SOURCE_NAME (whose SM_TYPE_SPEC /= IT_R).
+                                    declare
+                                       SN_I : constant TREE := D (XD_SOURCE_NAME, IT_R);
+                                       Is_Named_Sub : constant Boolean :=
+                                         not Is_Void_Tree (SN_I) and then KIND (SN_I) in CLASS_TYPE_NAME
+                                         and then Subst_Resolve_Type (Ctx, D (SM_TYPE_SPEC, SN_I)) = IT_R;
+                                    begin
+                                       if not Is_Named_Sub or else not Ctx.Saved_Type_Ranges.Contains (IT_K) then
+                                          Save_Type_Range_Entry (Ctx, IT_K, To_String (F64), To_String (L64), "i64", 8);
+                                       end if;
+                                    end;
                                  end;
                               end if;
                               Emit_Non_Null_Index_Check (Ctx, To_String (F64), To_String (L64), BIT);
@@ -6872,16 +7005,7 @@ package body Cg_Expr is
                         Emit_Term (Ctx.E, "jmp " & L_O);
                         Emit_Label (Ctx.E, L_O);
                         if Save_Allowed then
-                           declare
-                              SR : Saved_Range_Info;
-                           begin
-                              Save_Scalar_Slot (Ctx, L64, "i64", 8, SR.Lo_Ptr, SR.Is_Global);
-                              Save_Scalar_Slot (Ctx, H64, "i64", 8, SR.Hi_Ptr, SR.Is_Global);
-                              SR.Pir_Type   := To_Unbounded_String ("i64");
-                              SR.Align      := 8;
-                              SR.Owner_Subp := Ctx.Cur_Subp_Key;
-                              Ctx.Saved_Type_Ranges.Include (Tree_Key (R), SR);
-                           end;
+                           Save_Type_Range_Entry (Ctx, Tree_Key (R), L64, H64, "i64", 8);
                         end if;
                      end;
                   end;
@@ -6983,16 +7107,7 @@ package body Cg_Expr is
                         Emit_Label (Ctx.E, L_O);
                         -- Save pre-evaluated bounds so subsequent range checks do NOT re-evaluate side effects (c32001a, c32107a)
                         if Save_Allowed then
-                           declare
-                              SR : Saved_Range_Info;
-                           begin
-                              Save_Scalar_Slot (Ctx, To_String (R1), Cmp_PT, Save_Al, SR.Lo_Ptr, SR.Is_Global);
-                              Save_Scalar_Slot (Ctx, To_String (R2), Cmp_PT, Save_Al, SR.Hi_Ptr, SR.Is_Global);
-                              SR.Pir_Type   := Save_PT;
-                              SR.Align      := Save_Al;
-                              SR.Owner_Subp := Ctx.Cur_Subp_Key;
-                              Ctx.Saved_Type_Ranges.Include (Tree_Key (R), SR);
-                           end;
+                           Save_Type_Range_Entry (Ctx, Tree_Key (R), To_String (R1), To_String (R2), Cmp_PT, Save_Al);
                         end if;
                      end;
                   end;
@@ -7032,7 +7147,7 @@ package body Cg_Expr is
                end Pre_Eval_Expr;
 
                procedure Pre_Eval_Comp_Type (CT_Raw : TREE; Comp_Mark : TREE := CONST_VOID) is
-                  CT : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, CT_Raw));
+                  CT : constant TREE := Subst_Resolve_Type (Ctx, CT_Raw);
                begin
                   if Is_Void_Tree (CT) then return; end if;
                   if KIND (CT) = DN_CONSTRAINED_RECORD then
@@ -7083,7 +7198,7 @@ package body Cg_Expr is
                                  while not IS_EMPTY (IL) loop
                                     POP (IL, IT);
                                     declare
-                                       RI  : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, IT));
+                                       RI  : constant TREE := Subst_Resolve_Type (Ctx, IT);
                                        Rng : constant TREE := (if not Is_Void_Tree (RI) and then KIND (RI) in DN_INTEGER | DN_ENUMERATION then D (SM_RANGE, RI) else CONST_VOID);
                                     begin
                                        if not Is_Void_Tree (Rng) and then KIND (Rng) = DN_RANGE then
@@ -7130,10 +7245,10 @@ package body Cg_Expr is
                                  while not IS_EMPTY (NS) loop
                                     POP (NS, CID);
                                     declare
-                                       CT_W  : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_OBJ_TYPE, CID)));
+                                       CT_W  : constant TREE := Subst_Resolve_Type (Ctx, D (SM_OBJ_TYPE, CID));
                                        CID_K : constant Unsigned_32 := Tree_Key (Canonical_Def (CID));
                                     begin
-                                       if not Is_Void_Tree (CT_W) and then CT_W /= Resolve_Type_Spec (Subst_Tree (Ctx, CMark)) then
+                                       if not Is_Void_Tree (CT_W) and then CT_W /= Subst_Resolve_Type (Ctx, CMark) then
                                           Ctx.Saved_Type_Ranges.Exclude (Tree_Key (CT_W));
                                           Ctx.Saved_Type_Discs.Exclude (Tree_Key (CT_W));
                                           if KIND (CT_W) = DN_CONSTRAINED_ARRAY then
@@ -7142,7 +7257,17 @@ package body Cg_Expr is
                                              begin
                                                 for D_I in 1 .. TI_W.NDims loop
                                                    if not Is_Void_Tree (TI_W.Dims (D_I).Idx_Type) then
-                                                      Ctx.Saved_Type_Ranges.Exclude (Tree_Key (Resolve_Type_Spec (Subst_Tree (Ctx, TI_W.Dims (D_I).Idx_Type))));
+                                                      declare
+                                                         IT_W : constant TREE := Subst_Resolve_Type (Ctx, TI_W.Dims (D_I).Idx_Type);
+                                                         SN_W : constant TREE := D (XD_SOURCE_NAME, IT_W);
+                                                         Is_Named_W : constant Boolean :=
+                                                           not Is_Void_Tree (SN_W) and then KIND (SN_W) in CLASS_TYPE_NAME
+                                                           and then Subst_Resolve_Type (Ctx, D (SM_TYPE_SPEC, SN_W)) = IT_W;
+                                                      begin
+                                                         if not Is_Named_W then
+                                                            Ctx.Saved_Type_Ranges.Exclude (Tree_Key (IT_W));
+                                                         end if;
+                                                      end;
                                                    end if;
                                                 end loop;
                                              end;
@@ -7161,7 +7286,7 @@ package body Cg_Expr is
                                              begin
                                                 if TI_W.NDims >= 1 and then not Is_Void_Tree (TI_W.Dims (1).Idx_Type) then
                                                    declare
-                                                      IK : constant Unsigned_32 := Tree_Key (Resolve_Type_Spec (Subst_Tree (Ctx, TI_W.Dims (1).Idx_Type)));
+                                                      IK : constant Unsigned_32 := Tree_Key (Subst_Resolve_Type (Ctx, TI_W.Dims (1).Idx_Type));
                                                    begin
                                                       if Ctx.Saved_Type_Ranges.Contains (IK) then
                                                          Ctx.Saved_Type_Ranges.Include (CID_K, Ctx.Saved_Type_Ranges.Element (IK));
@@ -7219,7 +7344,7 @@ package body Cg_Expr is
                   Cur := D (AS_EXP, Cur);
                when DN_CONVERSION =>
                   declare
-                     CT : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_EXP_TYPE, Cur)));
+                     CT : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, Cur));
                   begin
                      if not Is_Void_Tree (CT) and then KIND (CT) = DN_CONSTRAINED_RECORD then
                         return True;
@@ -7245,7 +7370,7 @@ package body Cg_Expr is
                         -- Record component: implicit access deref does NOT constrain a subcomponent (LRM 3.7.4(3))
                         declare
                            Pfx_E : constant TREE := D (AS_NAME, Cur);
-                           Pfx_T : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_EXP_TYPE, Pfx_E)));
+                           Pfx_T : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, Pfx_E));
                         begin
                            if Is_Access_Type (Pfx_T) then
                               return False;
@@ -7257,7 +7382,7 @@ package body Cg_Expr is
                when DN_INDEXED | DN_SLICE =>
                   declare
                      Pfx_E : constant TREE := D (AS_NAME, Cur);
-                     Pfx_T : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_EXP_TYPE, Pfx_E)));
+                     Pfx_T : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, Pfx_E));
                   begin
                      if Is_Access_Type (Pfx_T) then
                         return False;
@@ -7271,9 +7396,10 @@ package body Cg_Expr is
                      if not Is_Void_Tree (Def) and then KIND (Def) in DN_CONSTANT_ID | DN_IN_ID then
                         return True;
                      elsif not Is_Void_Tree (Def) and then KIND (Def) = DN_VARIABLE_ID
-                       and then not Is_Void_Tree (D (SM_RENAMES_OBJ, Def))
+                       and then DB (SM_RENAMES_OBJ, Def)
+                       and then not Is_Void_Tree (D (SM_INIT_EXP, Def))
                      then
-                        Cur := D (SM_RENAMES_OBJ, Def);
+                        Cur := D (SM_INIT_EXP, Def);
                      else
                         return False;
                      end if;
@@ -7289,7 +7415,7 @@ package body Cg_Expr is
          -- P3-3.4: View conversion to a constrained record subtype IS constrained!
          if KIND (N) = DN_CONVERSION then
             declare
-               CT : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_EXP_TYPE, N)));
+               CT : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, N));
             begin
                if not Is_Void_Tree (CT) and then KIND (CT) = DN_CONSTRAINED_RECORD then
                   declare
@@ -7346,11 +7472,11 @@ package body Cg_Expr is
                      end if;
                   end;
                elsif not Is_Void_Tree (Def) and then KIND (Def) = DN_VARIABLE_ID
-                 and then not Is_Void_Tree (D (SM_RENAMES_OBJ, Def))
+                 and then DB (SM_RENAMES_OBJ, Def)
                  and then Is_Library_Level (Def)
                then
                   declare
-                     TS_R : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_OBJ_TYPE, Def)));
+                     TS_R : constant TREE := Subst_Resolve_Type (Ctx, D (SM_OBJ_TYPE, Def));
                   begin
                      if Get_Type_Info (Ctx, TS_R).Kind = TK_Record then
                         declare
@@ -7371,10 +7497,10 @@ package body Cg_Expr is
                      Con := True;
                   else
                      declare
-                        TS  : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_OBJ_TYPE, Def)));
+                        TS  : constant TREE := Subst_Resolve_Type (Ctx, D (SM_OBJ_TYPE, Def));
                         VTS : constant TREE :=
                           (if Ctx.Vars.Contains (Tree_Key (Def))
-                           then Resolve_Type_Spec (Subst_Tree (Ctx, Ctx.Vars.Element (Tree_Key (Def)).Ada_Type))
+                           then Subst_Resolve_Type (Ctx, Ctx.Vars.Element (Tree_Key (Def)).Ada_Type)
                            else CONST_VOID);
                      begin
                         if (not Is_Void_Tree (VTS) and then KIND (VTS) = DN_CONSTRAINED_RECORD)
@@ -7394,7 +7520,7 @@ package body Cg_Expr is
             Con := True;
          elsif KIND (N) in DN_SELECTED | DN_INDEXED | DN_SLICE then
             declare
-               TS : constant TREE := Resolve_Type_Spec (Subst_Tree (Ctx, D (SM_EXP_TYPE, N)));
+               TS : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, N));
             begin
                if Root_Is_Always_Constrained (N) then
                   Con := True;

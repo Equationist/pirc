@@ -78,7 +78,8 @@ package Cg_Expr is
      (Ctx        : in out Context;
       Val_Reg    : String;
       Val_Pir_Ty : String;
-      Sub_Type   : TREE);
+      Sub_Type   : TREE;
+      Tag        : String := "");
 
    -- Emit initialization of a composite aggregate or expression into Dst_Ptr
    procedure Emit_Init_Composite
@@ -128,6 +129,28 @@ package Cg_Expr is
       Align       : Natural;
       Ptr_Out     : out Unbounded_String;
       Is_Glob_Out : out Boolean);
+
+   -- Load saved scalar subtype bounds (current subprogram, global, or static-link captured enclosing frame)
+   function Try_Load_Saved_Range
+     (Ctx    : in out Context;
+      T      : TREE;
+      Pir_Ty : out Unbounded_String;
+      Lo_Reg : out Unbounded_String;
+      Hi_Reg : out Unbounded_String) return Boolean;
+
+   -- Load a saved constrained-record discriminant value (widened to i64) if available in current or enclosing scope
+   function Try_Load_Saved_Disc_I64
+     (Ctx       : in out Context;
+      Rec_Type  : TREE;
+      Disc_Idx  : Positive;
+      Disc_Type : TREE;
+      Out_Reg   : out Unbounded_String) return Boolean;
+
+   -- True if an object renaming expression evaluates to an EK_Slice descriptor (@ada_rnd__ vs @ada_rnp__)
+   function Is_Slice_Renaming_Expr
+     (Ctx   : in out Context;
+      Ren_E : TREE;
+      ATy   : TREE) return Boolean;
 
    -- Emit default initialization (discriminants, default record components, null access, tasks) into Dst_Ptr
    procedure Emit_Default_Init
@@ -324,17 +347,20 @@ package Cg_Expr is
       Hi_64      : String;
       Base_Idx_T : TREE) return String;
 
+   type Bool_Array_4 is array (1 .. Max_Array_Dims) of Boolean;
+
    -- Unified Pass-1 array aggregate bounds resolver & choice validator (shared by DN_AGGREGATE and DN_RETURN)
    procedure Emit_Agg_Pass1_Bounds
-     (Ctx      : in out Context;
-      Agg_Node : TREE;
-      Tgt_TI   : Type_Info;
-      Base_TI  : Type_Info;
-      ND       : Natural;
-      Firsts   : out Str_Array_4;
-      Lasts    : out Str_Array_4;
-      Rng_Keys : in out U32_Vecs.Vector;
-      Exp_Keys : in out U32_Vecs.Vector);
+     (Ctx         : in out Context;
+      Agg_Node    : TREE;
+      Tgt_TI      : Type_Info;
+      Base_TI     : Type_Info;
+      ND          : Natural;
+      Firsts      : out Str_Array_4;
+      Lasts       : out Str_Array_4;
+      Rng_Keys    : in out U32_Vecs.Vector;
+      Exp_Keys    : in out U32_Vecs.Vector;
+      Others_Dims : Bool_Array_4 := (others => False));
 
    procedure Release_Agg_Pass1_Cache
      (Ctx      : in out Context;
@@ -366,6 +392,10 @@ package Cg_Expr is
       Low_Reg  : out Unbounded_String;
       High_Reg : out Unbounded_String);
 
+   -- True if AN (up to Rem_D dims) has NO `others` at any dimension AND at least one
+   -- dimension uses named associations (including mixed named/positional/string multi-D aggregates).
+   function Is_Named_No_Others_Agg (AN : TREE; Rem_D : Natural) return Boolean;
+
    -- Look up pre-evaluated dynamic subtype bounds in Saved_Type_Ranges (checking both raw T
    -- and Subst_Resolve_Type (Ctx, T) and verifying scope ownership).
    function Try_Lookup_Saved_Range
@@ -373,11 +403,48 @@ package Cg_Expr is
       T   : TREE;
       SR  : out Saved_Range_Info) return Boolean;
 
+   function Emit_Clamp_Alloc_Size_I64
+     (Ctx       : in out Context;
+      Bytes_Reg : String;
+      Min_Align : Natural := 1;
+      Prefix    : String := "al") return String;
+
+   procedure Emit_Deref_Access_Val
+     (Ctx              : in out Context;
+      Val              : in out Expr_Val;
+      Pfx_Node         : TREE;
+      Unpack_Uncon_Arr : Boolean := True);
+
+   function Elem_Needs_Default_Init
+     (Ctx    : Context;
+      Elem_T : TREE;
+      ETI    : Type_Info) return Boolean;
+
+   procedure Emit_Default_Init_Array_Loop
+     (Ctx            : in out Context;
+      Base_Ptr       : String;
+      Count_I64      : String;
+      Elem_T         : TREE;
+      ETI            : Type_Info;
+      Activate_Tasks : Boolean := False;
+      Max_Align      : Natural := 8);
+
 private
 
    -- Internal helpers shared with Cg_Expr child packages
    function Format_Int_Imm_For_Pir (Val : Integer_64; Pir_Ty : String) return String;
    function Min_Signed_For_Pir (Pir_Ty : String) return Long_Long_Integer;
+   procedure Get_Pir_Int_Bounds
+     (Pir_Ty      : String;
+      Is_Unsigned : Boolean;
+      Min_Val     : out Long_Long_Integer;
+      Max_Val     : out Long_Long_Integer);
+
+   function Emit_Fixed_Ticks_To_F64
+     (Ctx     : in out Context;
+      Val_Reg : String;
+      Fixed_T : TREE;
+      Prefix  : String := "fx") return String;
 
    function Emit_F64_To_Fixed_Ticks
      (Ctx     : in out Context;
@@ -386,7 +453,7 @@ private
       Fixed_T : TREE;
       Dst_Pir : String) return String;
 
-   function Is_Access_To_Uncon_Array (T : TREE) return Boolean;
+   function Is_Access_To_Uncon_Array (Ctx : Context; T : TREE) return Boolean;
    function Expr_Has_Unbound_Discr (Ctx : Context; Node : TREE; Depth : Natural := 0) return Boolean;
 
    procedure Emit_Subtypes_Match_Check
@@ -402,6 +469,38 @@ private
       Pir_Ty            : String;
       Reg_Pfx           : String;
       Raise_On_Overflow : Boolean := True) return String;
+
+   -- Emit a static scalar value (numeric literal, named number, or static constant)
+   function Emit_Static_Scalar_Value
+     (Ctx         : in out Context;
+      SV          : TREE;
+      Raw_ET      : TREE;
+      Target_Type : TREE;
+      Reg_Pfx     : String) return Expr_Val;
+
+   -- Unified storage pool ('STORAGE_SIZE) lookup & global symbol emission (shared by allocators, Unchecked_Deallocation, 'STORAGE_SIZE)
+   type Storage_Pool_Info is record
+      Found       : Boolean := False;
+      Owner_Type  : TREE := CONST_VOID;
+      SS_Expr     : TREE := CONST_VOID;
+      Is_Lib_Pool : Boolean := False;
+      Used_Sym    : Unbounded_String;
+      SS_Sym      : Unbounded_String;
+   end record;
+
+   function Resolve_Storage_Pool_Info
+     (Ctx          : Context;
+      Raw_Type     : TREE;
+      Include_Task : Boolean := False) return Storage_Pool_Info;
+
+   function Emit_Pool_Used_Ptr
+     (Ctx : in out Context;
+      PI  : Storage_Pool_Info) return String;
+
+   function Emit_Load_Storage_Size_I64
+     (Ctx         : in out Context;
+      PI          : Storage_Pool_Info;
+      Target_Type : TREE := CONST_VOID) return String;
 
    -- Canonical discrete attribute function emitter ('POS, 'VAL, 'SUCC, 'PRED, 'IMAGE, 'VALUE)
    -- shared by Cg_Expr.Attr and Cg_Expr.Call (both direct and renamed attribute functions)
@@ -445,7 +544,8 @@ private
       FE        : Field_Entry;
       Comp_Type : TREE;
       Comp_TI   : Type_Info;
-      Prefix    : String := "fv") return String;
+      Prefix    : String := "fv";
+      Max_Align : Natural := 8) return String;
 
    procedure Emit_Store_Field_Scalar
      (Ctx       : in out Context;
@@ -454,7 +554,8 @@ private
       FE        : Field_Entry;
       Val_Reg   : String;
       Comp_Type : TREE;
-      Comp_TI   : Type_Info);
+      Comp_TI   : Type_Info;
+      Max_Align : Natural := 8);
 
    function Emit_Load_Field_I64
      (Ctx       : in out Context;
@@ -462,7 +563,19 @@ private
       Rec_Pir   : String;
       FE        : Field_Entry;
       Comp_Type : TREE;
-      Comp_TI   : Type_Info) return String;
+      Comp_TI   : Type_Info;
+      Max_Align : Natural := 8) return String;
+
+   function Type_Has_Dyn_Arr
+     (Ctx   : in out Context;
+      T     : TREE;
+      Depth : Natural := 0) return Boolean;
+
+   procedure Emit_Deep_Copy_Elem_At
+     (Ctx       : in out Context;
+      Elem_Ptr  : String;
+      Elem_Type : TREE;
+      Max_Align : Natural := 8);
 
    function Emit_Variant_Choice_Match
      (Ctx       : in out Context;
@@ -479,5 +592,13 @@ private
       Src_T      : TREE;
       Discs_Only : Boolean := False;
       Max_Align  : Natural := 8);
+
+   function Emit_Alloc_Record_Rep_Copy
+     (Ctx        : in out Context;
+      Dst_T      : TREE;
+      Src_Ptr    : String;
+      Src_T      : TREE;
+      Discs_Only : Boolean := False;
+      Reg_Pfx    : String := "rc") return String;
 
 end Cg_Expr;

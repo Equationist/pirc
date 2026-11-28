@@ -3,8 +3,6 @@
 
 private package Cg_Expr.Call is
 
-   function Compute_Call_SL (Ctx : in out Context; Callee_SI : Subp_Info) return String;
-
    function Emit_Subp_Call
      (Ctx       : in out Context;
       Call_Node : TREE;

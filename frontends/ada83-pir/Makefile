@@ -21,24 +21,29 @@ TK_X64    := build/ada_task_x64.o
 PIR_ARM64 := build/pir_rt_arm64.o
 PIR_X64   := build/pir_rt_x64.o
 
+.DELETE_ON_ERROR:
+
 .PHONY: all clean diana2pir rtl runtime
 
-all: $(BIN) $(BIND_BIN) $(RTL_IMG)/PARSE.VM $(RT_ARM64) $(IO_ARM64) $(TK_ARM64) $(PIR_ARM64) $(RT_X64) $(IO_X64) $(TK_X64) $(PIR_X64)
+all: $(BIN) $(BIND_BIN) $(RTL_IMG)/.ready $(RT_ARM64) $(IO_ARM64) $(TK_ARM64) $(PIR_ARM64) $(RT_X64) $(IO_X64) $(TK_X64) $(PIR_X64)
 
 diana2pir: $(BIN) $(BIND_BIN)
 
-$(BIN): ada83_pir.gpr src/*.ads src/*.adb $(DIANA_DIR)/lib/libdiana.a
+$(BIN) $(BIND_BIN): obj/.bins_ready
+	@test -x $@ || gprbuild -p -P ada83_pir.gpr -largs $(LINKER_FL)
+
+obj/.bins_ready: ada83_pir.gpr src/*.ads src/*.adb $(DIANA_DIR)/lib/libdiana.a
 	gprbuild -p -P ada83_pir.gpr -largs $(LINKER_FL)
+	@touch $@
 
-$(BIND_BIN): $(BIN)
-	@test -x $(BIND_BIN)
+rtl: $(RTL_IMG)/.ready
 
-rtl: $(RTL_IMG)/PARSE.VM
-
-$(RTL_IMG)/PARSE.VM: rtl/_standrd.aa rtl/system.aa rtl/calendar.aa rtl/text_io.aa rtl/seq__io.aa rtl/dir__io.aa rtl/low__io.aa $(DIANA_DIR)/bin/loadgrmr $(DIANA_DIR)/bin/fixpre
-	@rm -rf $(RTL_IMG)
-	@mkdir -p $(RTL_IMG)/ADA__LIB
-	@cd $(RTL_IMG) && \
+$(RTL_IMG)/.ready: rtl/_standrd.aa rtl/system.aa rtl/calendar.aa rtl/text_io.aa rtl/seq__io.aa rtl/dir__io.aa rtl/low__io.aa \
+                   $(DIANA_DIR)/share/diana/rtl/io__exc.aa $(DIANA_DIR)/share/diana/rtl/unc__dea.aa $(DIANA_DIR)/share/diana/rtl/unc__con.aa \
+                   $(DIANA_DIR)/bin/loadgrmr $(DIANA_DIR)/bin/fixpre $(DIANA_DIR)/bin/parphase $(DIANA_DIR)/bin/libphase $(DIANA_DIR)/bin/semphase $(DIANA_DIR)/bin/errphase $(DIANA_DIR)/bin/writelib
+	@rm -rf $(RTL_IMG).tmp $(RTL_IMG)
+	@mkdir -p $(RTL_IMG).tmp/ADA__LIB
+	@cd $(RTL_IMG).tmp && \
 		ln -sf $(DIANA_DIR)/bin exe && \
 		cp $(DIANA_DIR)/share/diana/data/PARSE.TBL . && \
 		cp $(DIANA_DIR)/share/diana/data/DIANA.TBL . && \
@@ -59,7 +64,9 @@ $(RTL_IMG)/PARSE.VM: rtl/_standrd.aa rtl/system.aa rtl/calendar.aa rtl/text_io.a
 		         $(DIANA_DIR)/share/diana/rtl/unc__con.aa; do \
 			sh $(DIANA_DIR)/share/diana/scripts/front "$$f" >/dev/null || exit 1; \
 		done && \
-		rm -f *.TMP _standrd.aa
+		rm -f *.TMP _standrd.aa && \
+		touch .ready
+	@mv $(RTL_IMG).tmp $(RTL_IMG)
 	@echo "[ada83-pir] Built 64-bit Ada 83 RTL library image in $(RTL_IMG)"
 
 runtime: $(RT_ARM64) $(IO_ARM64) $(TK_ARM64) $(PIR_ARM64) $(RT_X64) $(IO_X64) $(TK_X64) $(PIR_X64)

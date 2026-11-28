@@ -71,6 +71,71 @@ package body REQUTIL is
     end GET_BASE_STRUCT;
 
 
+    function GET_VISIBLE_SUBSTRUCT(TS: TREE) return TREE is
+    begin
+	if TS = CONST_VOID then
+	    return CONST_VOID;
+	end if;
+	if KIND(TS) in CLASS_PRIVATE_SPEC
+	and then KIND(GET_BASE_STRUCT(TS)) in CLASS_FULL_TYPE_SPEC
+	and then D(SM_TYPE_SPEC, TS) /= CONST_VOID then
+	    return D(SM_TYPE_SPEC, TS);
+	elsif KIND(TS) = DN_INCOMPLETE
+	and then KIND(GET_BASE_STRUCT(TS)) in CLASS_FULL_TYPE_SPEC
+	and then D(XD_FULL_TYPE_SPEC, TS) /= CONST_VOID then
+	    return D(XD_FULL_TYPE_SPEC, TS);
+	end if;
+	return TS;
+    end GET_VISIBLE_SUBSTRUCT;
+
+
+    function HAS_DISCRIMINANTS(TS: TREE) return BOOLEAN is
+	BS: constant TREE := GET_BASE_STRUCT(TS);
+    begin
+	return BS /= CONST_VOID
+	    and then (KIND(BS) = DN_RECORD or else KIND(BS) in CLASS_PRIVATE_SPEC)
+	    and then D(SM_DISCRIMINANT_S, BS) /= CONST_VOID
+	    and then not IS_EMPTY(LIST(D(SM_DISCRIMINANT_S, BS)));
+    end HAS_DISCRIMINANTS;
+
+
+    function HAS_DEFAULT_DISCRIMINANTS(TS: TREE) return BOOLEAN is
+	BS: constant TREE := GET_BASE_STRUCT(TS);
+    begin
+	return BS /= CONST_VOID
+	    and then (KIND(BS) = DN_RECORD or else KIND(BS) in CLASS_PRIVATE_SPEC)
+	    and then D(SM_DISCRIMINANT_S, BS) /= CONST_VOID
+	    and then not IS_EMPTY(LIST(D(SM_DISCRIMINANT_S, BS)))
+	    and then D(AS_EXP, HEAD(LIST(D(SM_DISCRIMINANT_S, BS)))) /= CONST_VOID;
+    end HAS_DEFAULT_DISCRIMINANTS;
+
+
+    function IS_UNCONSTRAINED_WITHOUT_DEFAULTS(TS: TREE) return BOOLEAN is
+    begin
+	if TS = CONST_VOID then
+	    return FALSE;
+	end if;
+	if KIND(TS) = DN_ARRAY then
+	    return TRUE;
+	end if;
+	return KIND(TS) not in CLASS_CONSTRAINED
+	    and then HAS_DISCRIMINANTS(TS)
+	    and then not HAS_DEFAULT_DISCRIMINANTS(TS);
+    end IS_UNCONSTRAINED_WITHOUT_DEFAULTS;
+
+
+    function NEEDS_CONSTRAINT_MATCH(TS: TREE) return BOOLEAN is
+	BS: constant TREE := GET_BASE_STRUCT(TS);
+    begin
+	if BS = CONST_VOID then
+	    return FALSE;
+	end if;
+	return KIND(BS) = DN_ARRAY
+	    or else KIND(BS) = DN_ACCESS
+	    or else HAS_DISCRIMINANTS(BS);
+    end NEEDS_CONSTRAINT_MATCH;
+
+
     function GET_ANCESTOR_TYPE(TYPE_SPEC: TREE) return TREE is
 	TYPE_STRUCT: TREE := GET_BASE_STRUCT(TYPE_SPEC);
     begin
@@ -565,6 +630,17 @@ package body REQUTIL is
     end IS_PROC_OR_ENTRY_DEF;
 
 
+    function DEREF_IF_ALLOWED(TYPE_STRUCT: TREE) return TREE is
+    begin
+	if TYPE_STRUCT /= CONST_VOID
+	and then KIND(TYPE_STRUCT) = DN_ACCESS
+	and then not IS_ACC_DEREF_BLOCKED(TYPE_STRUCT) then
+	    return GET_BASE_STRUCT(D(SM_DESIG_TYPE, TYPE_STRUCT));
+	end if;
+	return TYPE_STRUCT;
+    end DEREF_IF_ALLOWED;
+
+
     function IS_FUNCTION_OR_ARRAY_DEF(ITEM: TREE) return BOOLEAN is
 	ITEM_KIND: NODE_NAME := KIND(D(XD_SOURCE_NAME,ITEM));
 	ITEM_STRUCT: TREE;
@@ -577,10 +653,7 @@ package body REQUTIL is
 	and then KIND(D(XD_HEADER, ITEM)) = DN_FUNCTION_SPEC then
 	    return TRUE;
 	elsif ITEM_KIND in CLASS_OBJECT_NAME then
-	    ITEM_STRUCT := GET_BASE_STRUCT(D(XD_SOURCE_NAME,ITEM));
-	    if KIND(ITEM_STRUCT) = DN_ACCESS then
-		ITEM_STRUCT := GET_BASE_STRUCT(D(SM_DESIG_TYPE, ITEM_STRUCT));
-	    end if;
+	    ITEM_STRUCT := DEREF_IF_ALLOWED(GET_BASE_STRUCT(D(XD_SOURCE_NAME,ITEM)));
 	    return KIND(ITEM_STRUCT) = DN_ARRAY;
 	else
 	    return FALSE;

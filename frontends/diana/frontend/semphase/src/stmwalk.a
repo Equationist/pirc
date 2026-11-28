@@ -601,155 +601,13 @@ package body STMWALK is
 
 		-- LRM 6.2(5): RHS of assignment cannot read an OUT parameter (b62006b/e, b85007b, b95074a)
 		CHECK_NO_OUT_READ(EXP);
-		-- Also cannot implicitly/explicitly dereference an OUT access param or read OUT param in LHS indices
-		declare
-		    L_CUR: TREE := NAME;
-		begin
-		    while L_CUR /= CONST_VOID loop
-			case KIND(L_CUR) is
-			when DN_SELECTED =>
-			    declare
-				PFX: constant TREE := D(AS_NAME, L_CUR);
-			    begin
-				if PFX /= CONST_VOID and then KIND(PFX) in CLASS_EXP
-				and then KIND(PFX) /= DN_USED_NAME_ID
-				and then KIND(PFX) /= DN_USED_OP
-				and then KIND(PFX) /= DN_USED_CHAR
-				and then D(SM_EXP_TYPE, PFX) /= CONST_VOID
-				and then KIND(GET_BASE_STRUCT(D(SM_EXP_TYPE, PFX))) = DN_ACCESS then
-				    CHECK_NO_OUT_READ(PFX);
-				    exit;
-				end if;
-				L_CUR := PFX;
-			    end;
-			when DN_INDEXED =>
-			    if D(AS_EXP_S, L_CUR) /= CONST_VOID then
-				declare
-				    IL: SEQ_TYPE := LIST(D(AS_EXP_S, L_CUR));
-				    IT: TREE;
-				begin
-				    while not IS_EMPTY(IL) loop
-					POP(IL, IT);
-					CHECK_NO_OUT_READ(IT);
-				    end loop;
-				end;
-			    end if;
-			    declare
-				PFX: constant TREE := D(AS_NAME, L_CUR);
-			    begin
-				if PFX /= CONST_VOID and then KIND(PFX) in CLASS_EXP
-				and then KIND(PFX) /= DN_USED_NAME_ID
-				and then KIND(PFX) /= DN_USED_OP
-				and then KIND(PFX) /= DN_USED_CHAR
-				and then D(SM_EXP_TYPE, PFX) /= CONST_VOID
-				and then KIND(GET_BASE_STRUCT(D(SM_EXP_TYPE, PFX))) = DN_ACCESS then
-				    CHECK_NO_OUT_READ(PFX);
-				    exit;
-				end if;
-				L_CUR := PFX;
-			    end;
-			when DN_SLICE =>
-			    if D(AS_DISCRETE_RANGE, L_CUR) /= CONST_VOID
-			    and then KIND(D(AS_DISCRETE_RANGE, L_CUR)) = DN_RANGE then
-				CHECK_NO_OUT_READ(D(AS_EXP1, D(AS_DISCRETE_RANGE, L_CUR)));
-				CHECK_NO_OUT_READ(D(AS_EXP2, D(AS_DISCRETE_RANGE, L_CUR)));
-			    end if;
-			    declare
-				PFX: constant TREE := D(AS_NAME, L_CUR);
-			    begin
-				if PFX /= CONST_VOID and then KIND(PFX) in CLASS_EXP
-				and then KIND(PFX) /= DN_USED_NAME_ID
-				and then KIND(PFX) /= DN_USED_OP
-				and then KIND(PFX) /= DN_USED_CHAR
-				and then D(SM_EXP_TYPE, PFX) /= CONST_VOID
-				and then KIND(GET_BASE_STRUCT(D(SM_EXP_TYPE, PFX))) = DN_ACCESS then
-				    CHECK_NO_OUT_READ(PFX);
-				    exit;
-				end if;
-				L_CUR := PFX;
-			    end;
-			when DN_ALL =>
-			    CHECK_NO_OUT_READ(D(AS_NAME, L_CUR));
-			    exit;
-			when others =>
-			    exit;
-			end case;
-		    end loop;
-		end;
+		-- Also cannot implicitly/explicitly dereference an OUT access param or read OUT param in LHS indices/slices
+		CHECK_OUT_TARGET_SUBEXPRS(NAME);
 
 		-- Check that target name is a variable (not constant, in param, loop var, function call, etc.)
-		declare
-		    BASE_N: TREE := NAME;
-		    BAD_LHS: Boolean := False;
-		begin
-		    while BASE_N /= CONST_VOID loop
-			case KIND(BASE_N) is
-			when DN_INDEXED | DN_SLICE =>
-			    declare
-				PFX: constant TREE := D(AS_NAME, BASE_N);
-				PT: TREE := CONST_VOID;
-			    begin
-				if PFX /= CONST_VOID and then KIND(PFX) in CLASS_EXP then
-				    PT := D(SM_EXP_TYPE, PFX);
-				end if;
-				if PT /= CONST_VOID and then KIND(GET_BASE_STRUCT(PT)) = DN_ACCESS then
-				    exit; -- Implicit .all dereference is always an assignable variable
-				end if;
-				BASE_N := PFX;
-			    end;
-			when DN_SELECTED =>
-			    declare
-				PFX: constant TREE := D(AS_NAME, BASE_N);
-				DES: constant TREE := D(AS_DESIGNATOR, BASE_N);
-				DF: TREE := CONST_VOID;
-			    begin
-				if DES /= CONST_VOID and then (KIND(DES) in CLASS_USED_NAME or else KIND(DES) in CLASS_USED_OBJECT) then
-				    DF := D(SM_DEFN, DES);
-				end if;
-				if DF /= CONST_VOID and then KIND(DF) = DN_DISCRIMINANT_ID then
-				    BAD_LHS := True;
-				    exit;
-				elsif DF /= CONST_VOID and then KIND(DF) = DN_COMPONENT_ID then
-				    if PFX /= CONST_VOID and then KIND(PFX) in CLASS_EXP
-				    and then D(SM_EXP_TYPE, PFX) /= CONST_VOID
-				    and then KIND(GET_BASE_STRUCT(D(SM_EXP_TYPE, PFX))) = DN_ACCESS then
-					exit; -- Implicit .all dereference of access-to-record is assignable
-				    end if;
-				    BASE_N := PFX;
-				else
-				    BASE_N := DES;
-				end if;
-			    end;
-			when DN_ALL =>
-			    -- Dereferenced access value is always assignable
-			    exit;
-			when DN_USED_OBJECT_ID =>
-			    declare
-				DF: constant TREE := D(SM_DEFN, BASE_N);
-			    begin
-				if DF /= CONST_VOID and then (
-				    KIND(DF) = DN_CONSTANT_ID
-				    or else KIND(DF) = DN_IN_ID
-				    or else KIND(DF) = DN_ITERATION_ID
-				    or else KIND(DF) = DN_NUMBER_ID
-				    or else KIND(DF) = DN_ENUMERATION_ID
-				    or else KIND(DF) = DN_CHARACTER_ID)
-				then
-				    BAD_LHS := True;
-				end if;
-			    end;
-			    exit;
-			when DN_PARENTHESIZED | DN_FUNCTION_CALL | DN_NULLARY_CALL | DN_CONVERSION | DN_QUALIFIED | DN_ATTRIBUTE | DN_AGGREGATE | DN_NUMERIC_LITERAL | DN_STRING_LITERAL | DN_NULL_ACCESS =>
-			    BAD_LHS := True;
-			    exit;
-			when others =>
-			    exit;
-			end case;
-		    end loop;
-		    if BAD_LHS then
-			ERROR(D(LX_SRCPOS, NAME), "Target of assignment must be a variable");
-		    end if;
-		end;
+		if not IS_VARIABLE_TARGET(NAME, ALLOW_CONVERSION => FALSE) then
+		    ERROR(D(LX_SRCPOS, NAME), "Target of assignment must be a variable");
+		end if;
 	    end;
 
 
@@ -889,259 +747,56 @@ package body STMWALK is
 		-- LRM 5.4: check case choices are static, non-overlapping, others is last/only, and complete
 		if REQUIRED_TYPE /= CONST_VOID then
 		    declare
-			MAX_INTV: constant INTEGER := 4096;
-			LO_ARR: array (1 .. MAX_INTV) of TREE;
-			HI_ARR: array (1 .. MAX_INTV) of TREE;
-			N_INTV: INTEGER := 0;
-			HAS_OTHERS: BOOLEAN := FALSE;
-			NON_STATIC: BOOLEAN := FALSE;
-			ALT_L: SEQ_TYPE := LIST(ALTERNATIVE_S);
-			ALT: TREE;
-			CH_L: SEQ_TYPE;
-			CH: TREE;
-			CH_COUNT: INTEGER;
-			OTHERS_HERE: BOOLEAN;
-			IS_LAST_ALT: BOOLEAN;
-			C_LO, C_HI: TREE;
+			EXP_T: constant TREE := D(SM_EXP_TYPE, EXP);
+			APP_T: TREE := CONST_VOID;
+			IS_UNIV: BOOLEAN := FALSE;
+			RNG: TREE := CONST_VOID;
+			S_LO, S_HI: TREE := CONST_VOID;
 		    begin
-			while not IS_EMPTY(ALT_L) loop
-			    POP(ALT_L, ALT);
-			    if KIND(ALT) /= DN_ALTERNATIVE_PRAGMA then
-				-- Check if any remaining non-pragma alternatives follow
-				declare
-				    REM_L: SEQ_TYPE := ALT_L;
-				    REM_A: TREE;
-				begin
-				    IS_LAST_ALT := TRUE;
-				    while not IS_EMPTY(REM_L) loop
-					POP(REM_L, REM_A);
-					if KIND(REM_A) /= DN_ALTERNATIVE_PRAGMA then
-					    IS_LAST_ALT := FALSE;
-					    exit;
-					end if;
-				    end loop;
-				end;
-				CH_L := LIST(D(AS_CHOICE_S, ALT));
-				CH_COUNT := 0;
-				OTHERS_HERE := FALSE;
-				while not IS_EMPTY(CH_L) loop
-				    POP(CH_L, CH);
-				    CH_COUNT := CH_COUNT + 1;
-				    if KIND(CH) = DN_CHOICE_OTHERS then
-					OTHERS_HERE := TRUE;
-					HAS_OTHERS := TRUE;
-					if not IS_LAST_ALT then
-					    ERROR(D(LX_SRCPOS, CH), "OTHERS must be last alternative");
-					end if;
-				    elsif KIND(CH) = DN_CHOICE_EXP then
-					C_LO := GET_STATIC_VALUE(D(AS_EXP, CH));
-					if C_LO = CONST_VOID then
-					    NON_STATIC := TRUE;
-					    ERROR(D(LX_SRCPOS, CH), "Case choice must be static");
-					else
-					    C_HI := C_LO;
-					    for K in 1 .. N_INTV loop
-						if UARITH."<="(LO_ARR(K), C_HI)
-						and then UARITH."<="(C_LO, HI_ARR(K)) then
-						    ERROR(D(LX_SRCPOS, CH), "Duplicate case choice");
-						    exit;
-						end if;
-					    end loop;
-					    if N_INTV < MAX_INTV then
-						N_INTV := N_INTV + 1;
-						LO_ARR(N_INTV) := C_LO;
-						HI_ARR(N_INTV) := C_HI;
-					    end if;
-					end if;
-				    elsif KIND(CH) = DN_CHOICE_RANGE then
-					declare
-					    DR: constant TREE := D(AS_DISCRETE_RANGE, CH);
-					    R_NODE: TREE := CONST_VOID;
-					begin
-					    if KIND(DR) = DN_RANGE then
-						R_NODE := DR;
-					    elsif KIND(DR) = DN_RANGE_ATTRIBUTE then
-						NON_STATIC := TRUE;
-						ERROR(D(LX_SRCPOS, CH), "Range attribute not allowed as case choice");
-					    elsif KIND(DR) = DN_DISCRETE_SUBTYPE then
-						if not CHKSTAT.IS_STATIC_DISCRETE_RANGE(DR) then
-						    NON_STATIC := TRUE;
-						    ERROR(D(LX_SRCPOS, CH), "Case subtype choice must be static");
-						end if;
-						declare
-						    SI_N: constant TREE := D(AS_SUBTYPE_INDICATION, DR);
-						    C_N: TREE := CONST_VOID;
-						    NM: TREE := CONST_VOID;
-						begin
-						    if SI_N /= CONST_VOID and then KIND(SI_N) = DN_SUBTYPE_INDICATION then
-							C_N := D(AS_CONSTRAINT, SI_N);
-							if C_N /= CONST_VOID and then KIND(C_N) = DN_RANGE then
-							    R_NODE := C_N;
-							else
-							    NM := D(AS_NAME, SI_N);
-							    if NM /= CONST_VOID and then KIND(NM) = DN_SELECTED then
-								NM := D(AS_DESIGNATOR, NM);
-							    end if;
-							    if NM /= CONST_VOID and then KIND(NM) = DN_USED_NAME_ID
-							    and then D(SM_DEFN, NM) /= CONST_VOID
-							    and then KIND(D(SM_DEFN, NM)) in CLASS_TYPE_NAME then
-								declare
-								    TS_N: TREE := D(SM_TYPE_SPEC, D(SM_DEFN, NM));
-								begin
-								    if TS_N /= CONST_VOID and then KIND(TS_N) in CLASS_PRIVATE_SPEC
-								    and then D(SM_TYPE_SPEC, TS_N) /= CONST_VOID then
-									TS_N := D(SM_TYPE_SPEC, TS_N);
-								    elsif TS_N /= CONST_VOID and then KIND(TS_N) = DN_INCOMPLETE
-								    and then D(XD_FULL_TYPE_SPEC, TS_N) /= CONST_VOID then
-									TS_N := D(XD_FULL_TYPE_SPEC, TS_N);
-								    end if;
-								    if TS_N /= CONST_VOID and then KIND(TS_N) in DN_ENUMERATION .. DN_INTEGER then
-									R_NODE := D(SM_RANGE, TS_N);
-								    end if;
-								end;
-							    end if;
-							end if;
-						    end if;
-						end;
-					    end if;
-					    if R_NODE /= CONST_VOID and then KIND(R_NODE) = DN_RANGE then
-						C_LO := GET_STATIC_VALUE(D(AS_EXP1, R_NODE));
-						C_HI := GET_STATIC_VALUE(D(AS_EXP2, R_NODE));
-						if C_LO = CONST_VOID or else C_HI = CONST_VOID then
-						    NON_STATIC := TRUE;
-						    ERROR(D(LX_SRCPOS, CH), "Case range must be static");
-						elsif UARITH."<="(C_LO, C_HI) then
-						    for K in 1 .. N_INTV loop
-							if UARITH."<="(LO_ARR(K), C_HI)
-							and then UARITH."<="(C_LO, HI_ARR(K)) then
-							    ERROR(D(LX_SRCPOS, CH), "Overlapping case choice");
-							    exit;
-							end if;
-						    end loop;
-						    if N_INTV < MAX_INTV then
-							N_INTV := N_INTV + 1;
-							LO_ARR(N_INTV) := C_LO;
-							HI_ARR(N_INTV) := C_HI;
-						    end if;
-						end if;
-					    elsif not NON_STATIC then
-						NON_STATIC := TRUE;
-						ERROR(D(LX_SRCPOS, CH), "Case range must be static");
-					    end if;
-					end;
-				    end if;
-				end loop;
-				if OTHERS_HERE and then CH_COUNT > 1 then
-				    ERROR(D(LX_SRCPOS, ALT), "OTHERS must appear alone");
-				end if;
-			    end if;
-			end loop;
+			if KIND(EXP) = DN_NUMERIC_LITERAL
+			or else (EXP_T /= CONST_VOID and then KIND(EXP_T) = DN_UNIVERSAL_INTEGER) then
+			    IS_UNIV := TRUE;
+			end if;
 
-			-- LRM 5.4(5): determine applicable subtype and check range & completeness
-			declare
-			    EXP_T: constant TREE := D(SM_EXP_TYPE, EXP);
-			    APP_T: TREE := CONST_VOID;
-			    IS_UNIV: BOOLEAN := FALSE;
-			    IS_STAT_SUB: BOOLEAN := FALSE;
-			    RNG: TREE := CONST_VOID;
-			    S_LO, S_HI: TREE := CONST_VOID;
-			    TMP: TREE;
-			    CUR_MAX: TREE;
-			    COVERED: BOOLEAN := FALSE;
-			begin
-			    if KIND(EXP) = DN_NUMERIC_LITERAL
-			    or else (EXP_T /= CONST_VOID and then KIND(EXP_T) = DN_UNIVERSAL_INTEGER) then
-				IS_UNIV := TRUE;
+			-- LRM 5.4(5): applicable subtype is object/qualified/conversion subtype
+			-- if static, otherwise base type.
+			if not IS_UNIV then
+			    if KIND(EXP) = DN_USED_OBJECT_ID
+			    or else KIND(EXP) = DN_SELECTED
+			    or else KIND(EXP) = DN_INDEXED
+			    or else KIND(EXP) = DN_ALL
+			    or else KIND(EXP) = DN_QUALIFIED
+			    or else KIND(EXP) = DN_CONVERSION then
+				APP_T := EXP_T;
+			    else
+				APP_T := REQUIRED_TYPE;
 			    end if;
+			    if APP_T /= CONST_VOID and then CHKSTAT.IS_STATIC_SUBTYPE(APP_T) then
+				if KIND(APP_T) in DN_ENUMERATION .. DN_INTEGER then
+				    RNG := D(SM_RANGE, APP_T);
+				end if;
+			    else
+				APP_T := REQUIRED_TYPE;
+				if APP_T /= CONST_VOID and then KIND(APP_T) in DN_ENUMERATION .. DN_INTEGER then
+				    RNG := D(SM_RANGE, APP_T);
+				end if;
+			    end if;
+			    if RNG /= CONST_VOID and then KIND(RNG) = DN_RANGE then
+				S_LO := GET_STATIC_VALUE(D(AS_EXP1, RNG));
+				S_HI := GET_STATIC_VALUE(D(AS_EXP2, RNG));
+			    end if;
+			end if;
 
-			    -- LRM 5.4(5): applicable subtype is object/qualified/conversion subtype
-			    -- if static, otherwise base type.
-			    if not IS_UNIV then
-				if KIND(EXP) = DN_USED_OBJECT_ID
-				or else KIND(EXP) = DN_SELECTED
-				or else KIND(EXP) = DN_INDEXED
-				or else KIND(EXP) = DN_ALL
-				or else KIND(EXP) = DN_QUALIFIED
-				or else KIND(EXP) = DN_CONVERSION then
-				    APP_T := EXP_T;
-				else
-				    APP_T := REQUIRED_TYPE;
-				end if;
-				if APP_T /= CONST_VOID and then CHKSTAT.IS_STATIC_SUBTYPE(APP_T) then
-				    IS_STAT_SUB := TRUE;
-				    if KIND(APP_T) in DN_ENUMERATION .. DN_INTEGER then
-					RNG := D(SM_RANGE, APP_T);
-				    end if;
-				else
-				    APP_T := REQUIRED_TYPE;
-				    if APP_T /= CONST_VOID and then KIND(APP_T) in DN_ENUMERATION .. DN_INTEGER then
-					RNG := D(SM_RANGE, APP_T);
-				    end if;
-				end if;
-				if RNG /= CONST_VOID and then KIND(RNG) = DN_RANGE then
-				    S_LO := GET_STATIC_VALUE(D(AS_EXP1, RNG));
-				    S_HI := GET_STATIC_VALUE(D(AS_EXP2, RNG));
-				end if;
-			    end if;
-
-			    -- LRM 5.4(4): every non-null choice must lie in applicable subtype (or base type) range [S_LO, S_HI]
-			    if not IS_UNIV and then S_LO /= CONST_VOID and then S_HI /= CONST_VOID then
-				for K in 1 .. N_INTV loop
-				    if UARITH."<="(LO_ARR(K), HI_ARR(K)) then
-					if not UARITH."<="(S_LO, LO_ARR(K))
-					or else not UARITH."<="(HI_ARR(K), S_HI) then
-					    ERROR(D(LX_SRCPOS, STM), "Case choice outside static subtype range");
-					    exit;
-					end if;
-				    end if;
-				end loop;
-			    end if;
-
-			    -- Check completeness if no OTHERS and all choices were static
-			    if not HAS_OTHERS and then not NON_STATIC and then N_INTV < MAX_INTV then
-				if IS_UNIV then
-				    ERROR(D(LX_SRCPOS, STM), "OTHERS required for universal integer case expression");
-				elsif RNG = CONST_VOID or else KIND(RNG) /= DN_RANGE then
-				    null;
-				elsif S_LO = CONST_VOID or else S_HI = CONST_VOID then
-				    ERROR(D(LX_SRCPOS, STM), "OTHERS required for non-static case subtype");
-				elsif not UARITH."<="(S_LO, S_HI) then
-				    -- Null subtype range: vacuously covered
-				    null;
-				elsif N_INTV = 0 then
-				    ERROR(D(LX_SRCPOS, STM), "Missing case choices");
-				else
-				    -- Sort intervals by LO_ARR (insertion sort)
-				    for I in 2 .. N_INTV loop
-					for J in reverse 2 .. I loop
-					    if UARITH.U_POS(UARITH."<"(LO_ARR(J), LO_ARR(J - 1))) /= 0 then
-						TMP := LO_ARR(J); LO_ARR(J) := LO_ARR(J - 1); LO_ARR(J - 1) := TMP;
-						TMP := HI_ARR(J); HI_ARR(J) := HI_ARR(J - 1); HI_ARR(J - 1) := TMP;
-					    end if;
-					end loop;
-				    end loop;
-				    -- Merge intervals to check coverage of [S_LO, S_HI]
-				    if UARITH."<="(LO_ARR(1), S_LO) then
-					CUR_MAX := HI_ARR(1);
-					for I in 2 .. N_INTV loop
-					    if UARITH."<="(LO_ARR(I), UARITH."+"(CUR_MAX, UARITH.U_VAL(1))) then
-						if UARITH.U_POS(UARITH."<"(CUR_MAX, HI_ARR(I))) /= 0 then
-						    CUR_MAX := HI_ARR(I);
-						end if;
-					    else
-						exit;
-					    end if;
-					end loop;
-					if UARITH."<="(S_HI, CUR_MAX) then
-					    COVERED := TRUE;
-					end if;
-				    end if;
-				    if not COVERED then
-					ERROR(D(LX_SRCPOS, STM), "Case choices do not cover all values");
-				    end if;
-				end if;
-			    end if;
-			end;
+			CHKSTAT.CHECK_DISCRETE_CHOICES
+			    ( ITEM_S       => ALTERNATIVE_S
+			    , ITEM_KIND    => DN_ALTERNATIVE
+			    , PARENT_NODE  => STM
+			    , S_LO         => S_LO
+			    , S_HI         => S_HI
+			    , CHECK_BOUNDS => not IS_UNIV
+			    , IS_UNIV      => IS_UNIV
+			    , HAS_RANGE    => RNG /= CONST_VOID and then KIND(RNG) = DN_RANGE
+			    , LABEL        => "Case" );
 		    end;
 		end if;
 	    end;
@@ -1564,10 +1219,7 @@ package body STMWALK is
 					( DISCRETE_RANGE
 					, GET_THE_TYPE(RANGE_TYPESET) );
 			D(AS_DISCRETE_RANGE, ITERATION, DISCRETE_RANGE);
-			if DISCRETE_RANGE /= CONST_VOID and then KIND(DISCRETE_RANGE) = DN_RANGE then
-			    CHECK_NO_OUT_READ(D(AS_EXP1, DISCRETE_RANGE));
-			    CHECK_NO_OUT_READ(D(AS_EXP2, DISCRETE_RANGE));
-			end if;
+			WALK_DISCRETE_RANGE_FOR_OUT(DISCRETE_RANGE);
 
 			if not IS_EMPTY(RANGE_TYPESET) then
 			    MAKE_DEF_VISIBLE(ITERATION_ID_DEF);

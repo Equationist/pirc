@@ -6,6 +6,7 @@ with Ada.Long_Float_Text_IO;
 with Ada.Strings.Fixed;
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
 with Ada.Unchecked_Conversion;
+with Ada_Sym_Util;
 
 package body Diana_Util is
 
@@ -188,6 +189,176 @@ package body Diana_Util is
       end loop;
    end Sub_Big;
 
+   procedure Div2_Big (A : in out Big_Limb_Arr; AL : in out Natural) is
+      Rem_V : Natural := 0;
+   begin
+      for I in reverse 1 .. AL loop
+         declare
+            Cur : constant Natural := Rem_V * 10000 + A (I);
+         begin
+            A (I) := Cur / 2;
+            Rem_V := Cur mod 2;
+         end;
+      end loop;
+      while AL > 1 and then A (AL) = 0 loop
+         AL := AL - 1;
+      end loop;
+   end Div2_Big;
+
+   procedure Mul_Big
+     (A       : Big_Limb_Arr;
+      AL      : Natural;
+      B       : Big_Limb_Arr;
+      BL      : Natural;
+      Out_Arr : out Big_Limb_Arr;
+      Out_Len : out Natural;
+      Trunc   : out Boolean)
+   is
+   begin
+      Out_Arr := (others => 0);
+      Out_Len := 1;
+      Trunc   := False;
+      if (AL = 1 and then A (1) = 0) or else (BL = 1 and then B (1) = 0) then
+         return;
+      end if;
+      if AL + BL > Max_Big_Limbs - 4 then
+         Trunc := True;
+         return;
+      end if;
+      for I in 1 .. AL loop
+         declare
+            Carry : Unsigned_64 := 0;
+            AI    : constant Unsigned_64 := Unsigned_64 (A (I));
+         begin
+            for J in 1 .. BL loop
+               declare
+                  K : constant Natural := I + J - 1;
+                  S : constant Unsigned_64 := Unsigned_64 (Out_Arr (K)) + AI * Unsigned_64 (B (J)) + Carry;
+               begin
+                  Out_Arr (K) := Natural (S mod 10000);
+                  Carry := S / 10000;
+               end;
+            end loop;
+            if Carry > 0 then
+               declare
+                  K : Natural := I + BL;
+               begin
+                  while Carry > 0 and then K <= Max_Big_Limbs loop
+                     declare
+                        S : constant Unsigned_64 := Unsigned_64 (Out_Arr (K)) + Carry;
+                     begin
+                        Out_Arr (K) := Natural (S mod 10000);
+                        Carry := S / 10000;
+                        K := K + 1;
+                     end;
+                  end loop;
+                  if Carry > 0 then
+                     Trunc := True;
+                     return;
+                  end if;
+               end;
+            end if;
+         end;
+      end loop;
+      Out_Len := AL + BL;
+      while Out_Len > 1 and then Out_Arr (Out_Len) = 0 loop
+         Out_Len := Out_Len - 1;
+      end loop;
+   end Mul_Big;
+
+   -- Exact arbitrary-precision rational (N / D, with sign Neg) rounded half-away-from-zero
+   -- into signed [Min_I .. Max_I], with optional 64-bit positive 2^63 clamp for Ada 'Last ticks.
+   procedure Eval_Big_Rational_To_I64_Checked
+     (N_Init              : Big_Limb_Arr;
+      N_Len0              : Natural;
+      D_Init              : Big_Limb_Arr;
+      D_Len0              : Natural;
+      Neg                 : Boolean;
+      Min_I               : Integer_64;
+      Max_I               : Integer_64;
+      Allow_Pos_2_63_Clamp : Boolean;
+      Val                 : out Integer_64;
+      Overflowed          : out Boolean)
+   is
+      N_Cur  : Big_Limb_Arr := N_Init;
+      N_Len  : Natural := N_Len0;
+      D_Sh   : Big_Limb_Arr := D_Init;
+      D_ShL  : Natural := D_Len0;
+      Shift  : Natural := 0;
+      Q      : Unsigned_64 := 0;
+      Q_Ovf  : Boolean := False;
+   begin
+      Val := 0;
+      Overflowed := False;
+      if D_Len0 = 1 and then D_Init (1) = 0 then
+         Overflowed := True;
+         return;
+      end if;
+      if N_Len = 1 and then N_Cur (1) = 0 then
+         return;
+      end if;
+      -- Shift D left until D_Sh > N_Cur (or Shift hits 64 -> quotient >= 2^64)
+      while Cmp_Big (N_Cur, N_Len, D_Sh, D_ShL) >= 0 loop
+         if Shift = 64 or else D_ShL >= Max_Big_Limbs - 2 then
+            Val := (if Neg then Min_I else Max_I);
+            Overflowed := True;
+            return;
+         end if;
+         Mul2_Big (D_Sh, D_ShL);
+         Shift := Shift + 1;
+      end loop;
+      for Step in 1 .. Shift loop
+         Div2_Big (D_Sh, D_ShL);
+         Q := Shift_Left (Q, 1);
+         if Cmp_Big (N_Cur, N_Len, D_Sh, D_ShL) >= 0 then
+            Sub_Big (N_Cur, N_Len, D_Sh, D_ShL);
+            Q := Q or 1;
+         end if;
+      end loop;
+      -- Round half away from zero: 2 * Remainder >= D
+      Mul2_Big (N_Cur, N_Len);
+      if Cmp_Big (N_Cur, N_Len, D_Init, D_Len0) >= 0 then
+         if Q = Unsigned_64'Last then
+            Q_Ovf := True;
+         else
+            Q := Q + 1;
+         end if;
+      end if;
+      if Q_Ovf then
+         Val := (if Neg then Min_I else Max_I);
+         Overflowed := True;
+         return;
+      end if;
+      if not Neg then
+         if Allow_Pos_2_63_Clamp and then Max_I = Integer_64'Last
+           and then Q = Unsigned_64 (Integer_64'Last) + 1
+         then
+            Val := Max_I;
+         elsif Max_I < 0 or else Q > Unsigned_64 (Max_I) then
+            Val := Max_I;
+            Overflowed := True;
+         else
+            Val := Integer_64 (Q);
+         end if;
+      else
+         declare
+            Max_Neg : constant Unsigned_64 :=
+              (if Min_I = Integer_64'First then Unsigned_64 (Integer_64'Last) + 1
+               elsif Min_I < 0 then Unsigned_64 (-Min_I)
+               else 0);
+         begin
+            if Q > Max_Neg then
+               Val := Min_I;
+               Overflowed := True;
+            elsif Q = Unsigned_64 (Integer_64'Last) + 1 then
+               Val := Integer_64'First;
+            else
+               Val := -Integer_64 (Q);
+            end if;
+         end;
+      end if;
+   end Eval_Big_Rational_To_I64_Checked;
+
    function Eval_Rational_To_F64
      (N_Init : Big_Limb_Arr;
       N_Len0 : Natural;
@@ -335,43 +506,8 @@ package body Diana_Util is
    end Lower_Name;
 
    function Sanitize_Ident (S : String) return String is
-      L : constant String := Lower_Name (S);
-      R : Unbounded_String;
    begin
-      if L = """+""" then return "op_plus";
-      elsif L = """-""" then return "op_minus";
-      elsif L = """*""" then return "op_mul";
-      elsif L = """/""" then return "op_div";
-      elsif L = """mod""" then return "op_mod";
-      elsif L = """rem""" then return "op_rem";
-      elsif L = """**""" then return "op_exp";
-      elsif L = """=""" then return "op_eq";
-      elsif L = """/=""" then return "op_ne";
-      elsif L = """<""" then return "op_lt";
-      elsif L = """<=""" then return "op_le";
-      elsif L = """>""" then return "op_gt";
-      elsif L = """>=""" then return "op_ge";
-      elsif L = """&""" then return "op_cat";
-      elsif L = """and""" then return "op_and";
-      elsif L = """or""" then return "op_or";
-      elsif L = """xor""" then return "op_xor";
-      elsif L = """not""" then return "op_not";
-      elsif L = """abs""" then return "op_abs";
-      end if;
-      for C of L loop
-         if (C >= 'a' and then C <= 'z')
-           or else (C >= '0' and then C <= '9')
-           or else C = '_'
-         then
-            Append (R, C);
-         else
-            Append (R, '_');
-         end if;
-      end loop;
-      if Length (R) = 0 then
-         return "anon";
-      end if;
-      return To_String (R);
+      return Ada_Sym_Util.Sanitize_Ada_Ident (S);
    end Sanitize_Ident;
 
    function Get_Name_Defn (Name_Node : TREE) return TREE is
@@ -580,7 +716,7 @@ package body Diana_Util is
          return;
       end if;
       if KIND (Val_Node) = DN_REAL_VAL then
-         -- Exact rational evaluation when denominator is 1 or both fit in Unsigned_64, falling back to f64
+         -- Exact arbitrary-precision rational evaluation (falling back to f64 only if >2000-digit truncated)
          declare
             NNode : constant TREE := D (XD_NUMER, Val_Node);
             DNode : constant TREE := D (XD_DENOM, Val_Node);
@@ -596,73 +732,14 @@ package body Diana_Util is
                N_Len, D_Len   : Natural;
                N_Neg, D_Neg   : Boolean;
                N_Tr, D_Tr     : Boolean;
-               NU, DU         : Unsigned_64 := 0;
-               N_Fits, D_Fits : Boolean := True;
             begin
                Decode_Num_Val_Limbs (NNode, N_Digs, N_Len, N_Neg, N_Tr);
                Decode_Num_Val_Limbs (DNode, D_Digs, D_Len, D_Neg, D_Tr);
-               if N_Tr then N_Fits := False; end if;
-               if D_Tr then D_Fits := False; end if;
-               if N_Fits then
-                  for I in reverse 1 .. N_Len loop
-                     declare
-                        D_U : constant Unsigned_64 := Unsigned_64 (N_Digs (I));
-                     begin
-                        if NU > (Unsigned_64'Last - D_U) / 10000 then
-                           N_Fits := False;
-                           exit;
-                        end if;
-                        NU := NU * 10000 + D_U;
-                     end;
-                  end loop;
-               end if;
-               if D_Fits then
-                  for I in reverse 1 .. D_Len loop
-                     declare
-                        D_U : constant Unsigned_64 := Unsigned_64 (D_Digs (I));
-                     begin
-                        if DU > (Unsigned_64'Last - D_U) / 10000 then
-                           D_Fits := False;
-                           exit;
-                        end if;
-                        DU := DU * 10000 + D_U;
-                     end;
-                  end loop;
-               end if;
-               if N_Fits and then D_Fits and then DU > 0 then
-                  declare
-                     Neg : constant Boolean := N_Neg xor D_Neg;
-                     Q   : Unsigned_64 := NU / DU;
-                     Rem_U : constant Unsigned_64 := NU mod DU;
-                     Half  : constant Unsigned_64 := DU / 2 + (DU mod 2);
-                  begin
-                     if Rem_U >= Half then
-                        if Q = Unsigned_64'Last then
-                           Val := (if Neg then Integer_64'First else Integer_64'Last);
-                           Overflowed := True;
-                           return;
-                        end if;
-                        Q := Q + 1;
-                     end if;
-                     if Neg then
-                        if Q > 16#8000_0000_0000_0000# then
-                           Val := Integer_64'First;
-                           Overflowed := True;
-                        elsif Q = 16#8000_0000_0000_0000# then
-                           Val := Integer_64'First;
-                        else
-                           Val := -Integer_64 (Q);
-                        end if;
-                     else
-                        if Q >= 16#8000_0000_0000_0000# then
-                           Val := Integer_64'Last;
-                           Overflowed := True;
-                        else
-                           Val := Integer_64 (Q);
-                        end if;
-                     end if;
-                     return;
-                  end;
+               if not N_Tr and then not D_Tr then
+                  Eval_Big_Rational_To_I64_Checked
+                    (N_Digs, N_Len, D_Digs, D_Len, N_Neg xor D_Neg,
+                     Integer_64'First, Integer_64'Last, False, Val, Overflowed);
+                  return;
                end if;
             end;
             declare
@@ -999,6 +1076,56 @@ package body Diana_Util is
       return 0;
    end Safe_Impl_Size;
 
+   -- Effective static bounds for integer representation sizing:
+   -- Dynamic or null subtypes of a named type inherit its first-named subtype's bounds
+   -- so Dyn_U8 / Null_U8 match U8's storage width, while U8'Base (R = B) keeps base bounds!
+   procedure Get_Effective_Integer_Bounds
+     (R, B   : TREE;
+      Static : out Boolean;
+      Lo, Hi : out Integer_64)
+   is
+   begin
+      Get_Discrete_Bounds (R, Static, Lo, Hi);
+      if (not Static or else Lo > Hi) and then not Is_Void_Tree (B) and then R /= B then
+         if KIND (B) in CLASS_NON_TASK then
+            declare
+               SN : constant TREE := D (XD_SOURCE_NAME, B);
+            begin
+               if not Is_Void_Tree (SN) and then KIND (SN) in CLASS_TYPE_NAME then
+                  declare
+                     FN : constant TREE := Resolve_Type_Spec (D (SM_TYPE_SPEC, SN));
+                     FSt : Boolean := False;
+                     FLo, FHi : Integer_64 := 0;
+                  begin
+                     if not Is_Void_Tree (FN) and then FN /= R then
+                        Get_Discrete_Bounds (FN, FSt, FLo, FHi);
+                        if FSt and then FLo <= FHi then
+                           Static := True;
+                           Lo := FLo;
+                           Hi := FHi;
+                           return;
+                        end if;
+                     end if;
+                  end;
+               end if;
+            end;
+         end if;
+      end if;
+      if (not Static or else Lo > Hi) and then not Is_Void_Tree (B) then
+         declare
+            BSt : Boolean := False;
+            BLo, BHi : Integer_64 := 0;
+         begin
+            Get_Discrete_Bounds (B, BSt, BLo, BHi);
+            if BSt then
+               Static := True;
+               Lo := BLo;
+               Hi := BHi;
+            end if;
+         end;
+      end if;
+   end Get_Effective_Integer_Bounds;
+
    function Scalar_Bits (T : TREE) return Natural is
       R : constant TREE := Resolve_Type_Spec (T);
       B : constant TREE := Base_Type_Spec (T);
@@ -1031,29 +1158,36 @@ package body Diana_Util is
                Sz : Integer_64 := Safe_Impl_Size (R);
                St : Boolean;
                Lo, Hi : Integer_64;
+               Min_V, Max_V : Integer_64;
                Fits_Sz : Boolean := True;
             begin
                if Sz = 0 and then not Is_Void_Tree (B) and then KIND (B) = DN_INTEGER then
                   Sz := Safe_Impl_Size (B);
                end if;
-               Get_Discrete_Bounds (R, St, Lo, Hi);
-               if not St and then not Is_Void_Tree (B) then
-                  Get_Discrete_Bounds (B, St, Lo, Hi);
+               Get_Effective_Integer_Bounds (R, B, St, Lo, Hi);
+               if St then
+                  Min_V := Integer_64'Min (Lo, Hi);
+                  Max_V := Integer_64'Max (Lo, Hi);
+               else
+                  Min_V := 0;
+                  Max_V := 0;
                end if;
                if Sz > 0 and then St then
                   if Sz <= 8 then
-                     Fits_Sz := (Lo >= -128 and then Hi <= 127) or else (Lo >= 0 and then Hi <= 255);
+                     Fits_Sz := (Min_V >= -128 and then Max_V <= 127)
+                       or else (Min_V >= 0 and then Max_V <= 255);
                   elsif Sz <= 16 then
-                     Fits_Sz := (Lo >= -32768 and then Hi <= 32767) or else (Lo >= 0 and then Hi <= 65535);
+                     Fits_Sz := (Min_V >= -32768 and then Max_V <= 32767)
+                       or else (Min_V >= 0 and then Max_V <= 65535);
                   elsif Sz <= 32 then
-                     Fits_Sz := (Lo >= -2147483648 and then Hi <= 2147483647)
-                       or else (Lo >= 0 and then Hi <= 4294967295);
+                     Fits_Sz := (Min_V >= -2147483648 and then Max_V <= 2147483647)
+                       or else (Min_V >= 0 and then Max_V <= 4294967295);
                   end if;
                end if;
                if Sz <= 0 or else not Fits_Sz then
                   if St then
-                     if Lo >= -32768 and then Hi <= 32767 then return 16;
-                     elsif Lo >= -2147483648 and then Hi <= 2147483647 then return 32;
+                     if Min_V >= -32768 and then Max_V <= 32767 then return 16;
+                     elsif Min_V >= -2147483648 and then Max_V <= 2147483647 then return 32;
                      else return 64;
                      end if;
                   end if;
@@ -1249,100 +1383,69 @@ package body Diana_Util is
    end Fixed_Small_Rational;
 
    procedure Eval_Fixed_Ticks_Exact_Checked
-     (SV      : TREE;
-      Fixed_T : TREE;
-      Val     : out Integer_64;
-      Ovf     : out Boolean)
+     (SV       : TREE;
+      Fixed_T  : TREE;
+      Val      : out Integer_64;
+      Ovf      : out Boolean;
+      Force_64 : Boolean := False)
    is
+      R    : constant TREE := Resolve_Type_Spec (Fixed_T);
       BT   : constant TREE := Base_Type_Spec (Fixed_T);
-      Bits : constant Natural := Scalar_Bits (if not Is_Void_Tree (BT) then BT else Fixed_T);
+      Bits : constant Natural :=
+        (if Force_64 then 64
+         else Scalar_Bits (if not Is_Void_Tree (BT) then BT else Fixed_T));
       Min_I : constant Integer_64 :=
         (if Bits >= 64 then Integer_64'First
          else -(Integer_64 (Shift_Left (Unsigned_64 (1), Bits - 1))));
       Max_I : constant Integer_64 :=
         (if Bits >= 64 then Integer_64'Last
          else Integer_64 (Shift_Left (Unsigned_64 (1), Bits - 1) - 1));
-      Sm_Ok : Boolean;
-      Sm_N, Sm_D : Integer_64;
+      Sm_Node    : TREE := CONST_VOID;
       Used_Exact : Boolean := False;
    begin
       Val := 0;
       Ovf := False;
-      Fixed_Small_Rational (Fixed_T, Sm_Ok, Sm_N, Sm_D);
-      if Sm_Ok and then not Is_Void_Tree (SV) and then (KIND (SV) = DN_REAL_VAL or else KIND (SV) = DN_NUM_VAL) then
+      if not Is_Void_Tree (BT) and then KIND (BT) = DN_FIXED then
+         Sm_Node := D (CD_IMPL_SMALL, BT);
+      end if;
+      if (Is_Void_Tree (Sm_Node) or else KIND (Sm_Node) /= DN_REAL_VAL)
+        and then not Is_Void_Tree (R) and then KIND (R) = DN_FIXED
+      then
+         Sm_Node := D (CD_IMPL_SMALL, R);
+      end if;
+      if not Is_Void_Tree (Sm_Node) and then KIND (Sm_Node) = DN_REAL_VAL
+        and then not Is_Void_Tree (SV)
+        and then (KIND (SV) = DN_REAL_VAL or else KIND (SV) = DN_NUM_VAL)
+      then
          declare
-            VN, VD : Integer_64 := 1;
-            ON, OD : Boolean := False;
+            VN_D, VD_D, SN_D, SD_D, Num_P, Den_P : Big_Limb_Arr;
+            VN_L, VD_L, SN_L, SD_L, NP_L, DP_L   : Natural;
+            VN_Neg, VD_Neg, SN_Neg, SD_Neg       : Boolean := False;
+            VN_Tr, VD_Tr, SN_Tr, SD_Tr           : Boolean := False;
+            NP_Tr, DP_Tr                         : Boolean := False;
          begin
             if KIND (SV) = DN_NUM_VAL then
-               Eval_Int64_Checked (SV, VN, ON);
-               VD := 1;
-               OD := False;
+               Decode_Num_Val_Limbs (SV, VN_D, VN_L, VN_Neg, VN_Tr);
+               VD_D := (1 => 1, others => 0);
+               VD_L := 1;
             else
-               Eval_Int64_Checked (D (XD_NUMER, SV), VN, ON);
-               Eval_Int64_Checked (D (XD_DENOM, SV), VD, OD);
+               Decode_Num_Val_Limbs (D (XD_NUMER, SV), VN_D, VN_L, VN_Neg, VN_Tr);
+               Decode_Num_Val_Limbs (D (XD_DENOM, SV), VD_D, VD_L, VD_Neg, VD_Tr);
             end if;
-            if not ON and then not OD and then VD > 0 then
-               declare
-                  Neg : constant Boolean := VN < 0;
-                  UN  : Unsigned_64 := (if VN = Integer_64'First then Unsigned_64 (Integer_64'Last) + 1
-                                        elsif VN < 0 then Unsigned_64 (-VN)
-                                        else Unsigned_64 (VN));
-                  UD  : Unsigned_64 := Unsigned_64 (VD);
-                  USN : Unsigned_64 := Unsigned_64 (Sm_N);
-                  USD : Unsigned_64 := Unsigned_64 (Sm_D);
-                  G1, G2 : Unsigned_64;
-               begin
-                  -- Reduce (UN / UD) / (USN / USD) = (UN * USD) / (UD * USN)
-                  G1 := Gcd_U64 (UN, USN); UN := UN / G1; USN := USN / G1;
-                  G2 := Gcd_U64 (USD, UD); USD := USD / G2; UD := UD / G2;
-                  if (USD = 0 or else UN <= Unsigned_64'Last / USD)
-                    and then (USN = 0 or else UD <= Unsigned_64'Last / USN)
-                  then
-                     declare
-                        Num_P : constant Unsigned_64 := UN * USD;
-                        Den_P : constant Unsigned_64 := UD * USN;
-                        Q     : Unsigned_64;
-                        Rem_V : Unsigned_64;
-                     begin
-                        if Den_P > 0 then
-                           Q := Num_P / Den_P;
-                           Rem_V := Num_P mod Den_P;
-                           if Rem_V >= Den_P - Rem_V then
-                              if Q < Unsigned_64'Last then Q := Q + 1; else Ovf := True; end if;
-                           end if;
-                           Used_Exact := True;
-                           if Ovf then
-                              Val := (if Neg then Min_I else Max_I);
-                           else
-                              if not Neg then
-                                 if Bits >= 64 and then Q = Unsigned_64 (Integer_64'Last) + 1 then
-                                    Val := Max_I;
-                                 elsif Q > Unsigned_64 (Max_I) then
-                                    Ovf := True; Val := Max_I;
-                                 else
-                                    Val := Integer_64 (Q);
-                                 end if;
-                              else
-                                 declare
-                                    Max_Neg : constant Unsigned_64 :=
-                                      (if Min_I = Integer_64'First then Unsigned_64 (Integer_64'Last) + 1
-                                       else Unsigned_64 (-Min_I));
-                                 begin
-                                    if Q > Max_Neg then
-                                       Ovf := True; Val := Min_I;
-                                    elsif Q = Unsigned_64 (Integer_64'Last) + 1 then
-                                       Val := Integer_64'First;
-                                    else
-                                       Val := -Integer_64 (Q);
-                                    end if;
-                                 end;
-                              end if;
-                           end if;
-                        end if;
-                     end;
-                  end if;
-               end;
+            Decode_Num_Val_Limbs (D (XD_NUMER, Sm_Node), SN_D, SN_L, SN_Neg, SN_Tr);
+            Decode_Num_Val_Limbs (D (XD_DENOM, Sm_Node), SD_D, SD_L, SD_Neg, SD_Tr);
+            if not VN_Tr and then not VD_Tr and then not SN_Tr and then not SD_Tr
+              and then not SN_Neg and then not SD_Neg
+            then
+               -- (VN / VD) / (SN / SD) = (VN * SD) / (VD * SN) in exact arbitrary-precision base-10000
+               Mul_Big (VN_D, VN_L, SD_D, SD_L, Num_P, NP_L, NP_Tr);
+               Mul_Big (VD_D, VD_L, SN_D, SN_L, Den_P, DP_L, DP_Tr);
+               if not NP_Tr and then not DP_Tr and then not (DP_L = 1 and then Den_P (1) = 0) then
+                  Eval_Big_Rational_To_I64_Checked
+                    (Num_P, NP_L, Den_P, DP_L, VN_Neg xor VD_Neg,
+                     Min_I, Max_I, Bits >= 64, Val, Ovf);
+                  Used_Exact := True;
+               end if;
             end if;
          end;
       end if;

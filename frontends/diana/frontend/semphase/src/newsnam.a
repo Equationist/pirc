@@ -177,6 +177,7 @@ package body NEWSNAM is
 			    TN := D(XD_SOURCE_NAME, OT);
 			end if;
 			if TN /= CONST_VOID then
+			    SUBSTITUTE(TN, NODE_HASH, H);
 			    HEADER := MAKE_FUNCTION_SPEC
 				    ( AS_NAME => MAKE_USED_NAME_ID
 					    ( LX_SYMREP => CONST_VOID

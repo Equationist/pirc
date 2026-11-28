@@ -7,6 +7,7 @@ with MAKENOD; use MAKENOD;
 with NODWALK; use NODWALK;
 with EXPTYPE, EXPRESO; use EXPTYPE, EXPRESO;
 with REQUTIL; use REQUTIL;
+with REDSUBP; use REDSUBP;
 with SETUTIL; use SETUTIL;
 with DERIVED;
 with gensubs; use gensubs;
@@ -30,24 +31,6 @@ package body DEFWALK is
         end if;
     end PRINT_REAL;
 
-
-    -- $$$$ shouldn't be here
-    function GET_SUBSTRUCT(TYPE_SPEC: TREE) return TREE is
-        SUBTYPE_SPEC: TREE;
-    begin
-        if KIND(TYPE_SPEC) in CLASS_PRIVATE_SPEC then
-            SUBTYPE_SPEC := D(SM_TYPE_SPEC, TYPE_SPEC);
-            if SUBTYPE_SPEC /= CONST_VOID then
-                return SUBTYPE_SPEC;
-            end if;
-        elsif KIND(TYPE_SPEC) = DN_INCOMPLETE then
-            SUBTYPE_SPEC := D(XD_FULL_TYPE_SPEC, TYPE_SPEC);
-            if SUBTYPE_SPEC /= CONST_VOID then
-                return SUBTYPE_SPEC;
-            end if;
-        end if;
-        return TYPE_SPEC;
-    end GET_SUBSTRUCT;
 
     function EVAL_TYPE_DEF
                 ( TYPE_DEF: TREE
@@ -729,22 +712,10 @@ package body DEFWALK is
                         end if;
                         FREEZE_TYPE(COMP_TYPE);
                     end if;
-                    declare
-                        CBS: constant TREE := GET_BASE_STRUCT(COMP_TYPE);
-                    begin
-                        if KIND(COMP_TYPE) = DN_ARRAY then
-                            ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
-                                  "Array component subtype must be constrained");
-                        elsif KIND(COMP_TYPE) not in CLASS_CONSTRAINED
-                        and then CBS /= CONST_VOID
-                        and then (KIND(CBS) = DN_RECORD or else KIND(CBS) in CLASS_PRIVATE_SPEC)
-                        and then D(SM_DISCRIMINANT_S, CBS) /= CONST_VOID
-                        and then not IS_EMPTY(LIST(D(SM_DISCRIMINANT_S, CBS)))
-                        and then D(AS_EXP, HEAD(LIST(D(SM_DISCRIMINANT_S, CBS)))) = CONST_VOID then
-                            ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
-                                  "Array component subtype must be constrained");
-                        end if;
-                    end;
+                    if IS_UNCONSTRAINED_WITHOUT_DEFAULTS(COMP_TYPE) then
+                        ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
+                              "Array component subtype must be constrained");
+                    end if;
                 end if;
 
                 while not IS_EMPTY(INDEX_EXP_LIST) loop
@@ -832,22 +803,10 @@ package body DEFWALK is
                         end if;
                         FREEZE_TYPE(COMP_TYPE);
                     end if;
-                    declare
-                        CBS: constant TREE := GET_BASE_STRUCT(COMP_TYPE);
-                    begin
-                        if KIND(COMP_TYPE) = DN_ARRAY then
-                            ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
-                                  "Array component subtype must be constrained");
-                        elsif KIND(COMP_TYPE) not in CLASS_CONSTRAINED
-                        and then CBS /= CONST_VOID
-                        and then (KIND(CBS) = DN_RECORD or else KIND(CBS) in CLASS_PRIVATE_SPEC)
-                        and then D(SM_DISCRIMINANT_S, CBS) /= CONST_VOID
-                        and then not IS_EMPTY(LIST(D(SM_DISCRIMINANT_S, CBS)))
-                        and then D(AS_EXP, HEAD(LIST(D(SM_DISCRIMINANT_S, CBS)))) = CONST_VOID then
-                            ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
-                                  "Array component subtype must be constrained");
-                        end if;
-                    end;
+                    if IS_UNCONSTRAINED_WITHOUT_DEFAULTS(COMP_TYPE) then
+                        ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
+                              "Array component subtype must be constrained");
+                    end if;
                 end if;
 
                 -- remember if in error
@@ -1380,28 +1339,44 @@ package body DEFWALK is
                 INDEX: TREE;
             begin
                 if D(AS_EXP, DISCRETE_RANGE) /= CONST_VOID then
-                    if GET_STATIC_VALUE(D(AS_EXP,DISCRETE_RANGE)) /= CONST_VOID
-                    then
-                        WHICH_SUBSCRIPT
-                                := DI(SM_VALUE,D(AS_EXP,DISCRETE_RANGE));
-                    else
-                        WHICH_SUBSCRIPT := -1;
-                    end if;
+                    declare
+                        SV_DIM: constant TREE := GET_STATIC_VALUE(D(AS_EXP, DISCRETE_RANGE));
+                    begin
+                        if SV_DIM /= CONST_VOID then
+                            begin
+                                WHICH_SUBSCRIPT := UARITH.U_POS(SV_DIM);
+                            exception
+                                when others =>
+                                    WHICH_SUBSCRIPT := -1;
+                            end;
+                        else
+                            WHICH_SUBSCRIPT := -1;
+                        end if;
+                    end;
                 end if;
                 if KIND(PREFIX) = DN_SELECTED then
                     PREFIX := D(AS_DESIGNATOR,PREFIX);
                 end if;
                 if KIND(PREFIX) = DN_USED_NAME_ID then
-                    -- it's a type mark
-                    PREFIX_SUBTYPE := D(SM_TYPE_SPEC,D(SM_DEFN,PREFIX));
+                    -- it's a type mark (guard non-type names like Pkg'Range)
+                    declare
+                        PDEF: constant TREE := D(SM_DEFN, PREFIX);
+                    begin
+                        if PDEF /= CONST_VOID and then KIND(PDEF) in CLASS_TYPE_NAME then
+                            PREFIX_SUBTYPE := D(SM_TYPE_SPEC, PDEF);
+                        else
+                            PREFIX_SUBTYPE := CONST_VOID;
+                        end if;
+                    end;
                 else
-                    PREFIX_SUBTYPE := D(SM_EXP_TYPE,PREFIX);
-                    if KIND(GET_BASE_STRUCT(PREFIX_SUBTYPE)) = DN_ACCESS then
+                    PREFIX_SUBTYPE := EXPR_TYPE_OR_VOID(PREFIX);
+                    if PREFIX_SUBTYPE /= CONST_VOID
+                    and then KIND(GET_BASE_STRUCT(PREFIX_SUBTYPE)) = DN_ACCESS then
                         PREFIX_SUBTYPE := D(SM_DESIG_TYPE
-                                , GET_SUBSTRUCT(PREFIX_SUBTYPE) );
+                                , UNWRAP_FULL_TYPE_SPEC(PREFIX_SUBTYPE) );
                     end if;
                 end if;
-                PREFIX_SUBTYPE := GET_SUBSTRUCT(PREFIX_SUBTYPE);
+                PREFIX_SUBTYPE := UNWRAP_FULL_TYPE_SPEC(PREFIX_SUBTYPE);
                 if KIND(PREFIX_SUBTYPE) = DN_CONSTRAINED_ARRAY then
                     INDEX_LIST := LIST(D(SM_INDEX_SUBTYPE_S, PREFIX_SUBTYPE));
                 elsif KIND(PREFIX_SUBTYPE) = DN_ARRAY then
@@ -1529,26 +1504,10 @@ package body DEFWALK is
                 and then KIND(NAME_TYPE) in DN_ENUMERATION .. DN_INTEGER
                 and then D(SM_RANGE, NAME_TYPE) /= CONST_VOID then
                     declare
-                        MAX_INTV: constant INTEGER := 512;
-                        LO_ARR: array (1 .. MAX_INTV) of TREE;
-                        HI_ARR: array (1 .. MAX_INTV) of TREE;
-                        N_INTV: INTEGER := 0;
-                        HAS_OTHERS: BOOLEAN := FALSE;
-                        NON_STATIC: BOOLEAN := FALSE;
-                        V_L: SEQ_TYPE := LIST(VARIANT_S);
-                        V_NODE: TREE;
-                        CH_L: SEQ_TYPE;
-                        CH: TREE;
-                        CH_COUNT: INTEGER;
-                        OTHERS_HERE: BOOLEAN;
-                        IS_LAST_V: BOOLEAN;
-                        C_LO, C_HI: TREE;
                         DISCR_T: TREE := CONST_VOID;
                         IS_STAT_SUB: BOOLEAN := FALSE;
                         RNG: TREE := CONST_VOID;
                         S_LO, S_HI: TREE := CONST_VOID;
-                        TMP, CUR_MAX: TREE;
-                        COVERED: BOOLEAN := FALSE;
                     begin
                         if (KIND(NAME) in CLASS_USED_NAME or else KIND(NAME) = DN_USED_OBJECT_ID)
                         and then D(SM_DEFN, NAME) /= CONST_VOID then
@@ -1566,180 +1525,16 @@ package body DEFWALK is
                             S_LO := GET_STATIC_VALUE(D(AS_EXP1, RNG));
                             S_HI := GET_STATIC_VALUE(D(AS_EXP2, RNG));
                         end if;
-
-                        while not IS_EMPTY(V_L) loop
-                            POP(V_L, V_NODE);
-                            if KIND(V_NODE) = DN_VARIANT then
-                                declare
-                                    REM_L: SEQ_TYPE := V_L;
-                                    REM_V: TREE;
-                                begin
-                                    IS_LAST_V := TRUE;
-                                    while not IS_EMPTY(REM_L) loop
-                                        POP(REM_L, REM_V);
-                                        if KIND(REM_V) = DN_VARIANT then
-                                            IS_LAST_V := FALSE;
-                                            exit;
-                                        end if;
-                                    end loop;
-                                end;
-                                CH_L := LIST(D(AS_CHOICE_S, V_NODE));
-                                CH_COUNT := 0;
-                                OTHERS_HERE := FALSE;
-                                while not IS_EMPTY(CH_L) loop
-                                    POP(CH_L, CH);
-                                    CH_COUNT := CH_COUNT + 1;
-                                    if KIND(CH) = DN_CHOICE_OTHERS then
-                                        OTHERS_HERE := TRUE;
-                                        HAS_OTHERS := TRUE;
-                                        if not IS_LAST_V then
-                                            ERROR(D(LX_SRCPOS, CH), "OTHERS must be last variant");
-                                        end if;
-                                    elsif KIND(CH) = DN_CHOICE_EXP then
-                                        C_LO := GET_STATIC_VALUE(D(AS_EXP, CH));
-                                        if C_LO = CONST_VOID then
-                                            NON_STATIC := TRUE;
-                                            ERROR(D(LX_SRCPOS, CH), "Variant choice must be static");
-                                        else
-                                            C_HI := C_LO;
-                                            for K in 1 .. N_INTV loop
-                                                if UARITH."<="(LO_ARR(K), C_HI)
-                                                and then UARITH."<="(C_LO, HI_ARR(K)) then
-                                                    ERROR(D(LX_SRCPOS, CH), "Duplicate variant choice");
-                                                    exit;
-                                                end if;
-                                            end loop;
-                                            if N_INTV < MAX_INTV then
-                                                N_INTV := N_INTV + 1;
-                                                LO_ARR(N_INTV) := C_LO;
-                                                HI_ARR(N_INTV) := C_HI;
-                                            end if;
-                                        end if;
-                                    elsif KIND(CH) = DN_CHOICE_RANGE then
-                                        declare
-                                            DR: constant TREE := D(AS_DISCRETE_RANGE, CH);
-                                            R_NODE: TREE := CONST_VOID;
-                                        begin
-                                            if KIND(DR) = DN_RANGE then
-                                                R_NODE := DR;
-                                            elsif KIND(DR) = DN_DISCRETE_SUBTYPE then
-                                                declare
-                                                    SI_N: constant TREE := D(AS_SUBTYPE_INDICATION, DR);
-                                                    C_N: TREE := CONST_VOID;
-                                                    NM: TREE := CONST_VOID;
-                                                begin
-                                                    if SI_N /= CONST_VOID and then KIND(SI_N) = DN_SUBTYPE_INDICATION then
-                                                        C_N := D(AS_CONSTRAINT, SI_N);
-                                                        if C_N /= CONST_VOID and then KIND(C_N) = DN_RANGE then
-                                                            R_NODE := C_N;
-                                                        else
-                                                            NM := D(AS_NAME, SI_N);
-                                                            if NM /= CONST_VOID and then KIND(NM) = DN_SELECTED then
-                                                                NM := D(AS_DESIGNATOR, NM);
-                                                            end if;
-                                                            if NM /= CONST_VOID and then KIND(NM) = DN_USED_NAME_ID
-                                                            and then D(SM_DEFN, NM) /= CONST_VOID
-                                                            and then KIND(D(SM_DEFN, NM)) in CLASS_TYPE_NAME then
-                                                                declare
-                                                                    TS_N: TREE := D(SM_TYPE_SPEC, D(SM_DEFN, NM));
-                                                                begin
-                                                                    if TS_N /= CONST_VOID and then KIND(TS_N) in CLASS_PRIVATE_SPEC
-                                                                    and then D(SM_TYPE_SPEC, TS_N) /= CONST_VOID then
-                                                                        TS_N := D(SM_TYPE_SPEC, TS_N);
-                                                                    elsif TS_N /= CONST_VOID and then KIND(TS_N) = DN_INCOMPLETE
-                                                                    and then D(XD_FULL_TYPE_SPEC, TS_N) /= CONST_VOID then
-                                                                        TS_N := D(XD_FULL_TYPE_SPEC, TS_N);
-                                                                    end if;
-                                                                    if TS_N /= CONST_VOID and then KIND(TS_N) in DN_ENUMERATION .. DN_INTEGER then
-                                                                        R_NODE := D(SM_RANGE, TS_N);
-                                                                    end if;
-                                                                end;
-                                                            end if;
-                                                        end if;
-                                                    end if;
-                                                end;
-                                            end if;
-                                            if R_NODE /= CONST_VOID and then KIND(R_NODE) = DN_RANGE then
-                                                C_LO := GET_STATIC_VALUE(D(AS_EXP1, R_NODE));
-                                                C_HI := GET_STATIC_VALUE(D(AS_EXP2, R_NODE));
-                                                if C_LO = CONST_VOID or else C_HI = CONST_VOID then
-                                                    NON_STATIC := TRUE;
-                                                    ERROR(D(LX_SRCPOS, CH), "Variant range must be static");
-                                                elsif UARITH."<="(C_LO, C_HI) then
-                                                    for K in 1 .. N_INTV loop
-                                                        if UARITH."<="(LO_ARR(K), C_HI)
-                                                        and then UARITH."<="(C_LO, HI_ARR(K)) then
-                                                            ERROR(D(LX_SRCPOS, CH), "Overlapping variant choice");
-                                                            exit;
-                                                        end if;
-                                                    end loop;
-                                                    if N_INTV < MAX_INTV then
-                                                        N_INTV := N_INTV + 1;
-                                                        LO_ARR(N_INTV) := C_LO;
-                                                        HI_ARR(N_INTV) := C_HI;
-                                                    end if;
-                                                end if;
-                                            else
-                                                NON_STATIC := TRUE;
-                                                ERROR(D(LX_SRCPOS, CH), "Variant range must be static");
-                                            end if;
-                                        end;
-                                    end if;
-                                end loop;
-                                if OTHERS_HERE and then CH_COUNT > 1 then
-                                    ERROR(D(LX_SRCPOS, V_NODE), "OTHERS must appear alone in variant");
-                                end if;
-                            end if;
-                        end loop;
-
-                        if IS_STAT_SUB and then S_LO /= CONST_VOID and then S_HI /= CONST_VOID then
-                            for K in 1 .. N_INTV loop
-                                if UARITH."<="(LO_ARR(K), HI_ARR(K)) then
-                                    if not UARITH."<="(S_LO, LO_ARR(K))
-                                    or else not UARITH."<="(HI_ARR(K), S_HI) then
-                                        ERROR(D(LX_SRCPOS, VARIANT_PART), "Variant choice outside static discriminant subtype");
-                                        exit;
-                                    end if;
-                                end if;
-                            end loop;
-                        end if;
-
-                        if not HAS_OTHERS and then not NON_STATIC and then N_INTV < MAX_INTV then
-                            if S_LO = CONST_VOID or else S_HI = CONST_VOID then
-                                ERROR(D(LX_SRCPOS, VARIANT_PART), "OTHERS required for non-static discriminant subtype");
-                            elsif not UARITH."<="(S_LO, S_HI) then
-                                null;
-                            elsif N_INTV = 0 then
-                                ERROR(D(LX_SRCPOS, VARIANT_PART), "Missing variant choices");
-                            else
-                                for I in 2 .. N_INTV loop
-                                    for J in reverse 2 .. I loop
-                                        if UARITH.U_POS(UARITH."<"(LO_ARR(J), LO_ARR(J - 1))) /= 0 then
-                                            TMP := LO_ARR(J); LO_ARR(J) := LO_ARR(J - 1); LO_ARR(J - 1) := TMP;
-                                            TMP := HI_ARR(J); HI_ARR(J) := HI_ARR(J - 1); HI_ARR(J - 1) := TMP;
-                                        end if;
-                                    end loop;
-                                end loop;
-                                if UARITH."<="(LO_ARR(1), S_LO) then
-                                    CUR_MAX := HI_ARR(1);
-                                    for I in 2 .. N_INTV loop
-                                        if UARITH."<="(LO_ARR(I), UARITH."+"(CUR_MAX, UARITH.U_VAL(1))) then
-                                            if UARITH.U_POS(UARITH."<"(CUR_MAX, HI_ARR(I))) /= 0 then
-                                                CUR_MAX := HI_ARR(I);
-                                            end if;
-                                        else
-                                            exit;
-                                        end if;
-                                    end loop;
-                                    if UARITH."<="(S_HI, CUR_MAX) then
-                                        COVERED := TRUE;
-                                    end if;
-                                end if;
-                                if not COVERED then
-                                    ERROR(D(LX_SRCPOS, VARIANT_PART), "Variant choices do not cover all values");
-                                end if;
-                            end if;
-                        end if;
+                        CHKSTAT.CHECK_DISCRETE_CHOICES
+                            ( ITEM_S       => VARIANT_S
+                            , ITEM_KIND    => DN_VARIANT
+                            , PARENT_NODE  => VARIANT_PART
+                            , S_LO         => S_LO
+                            , S_HI         => S_HI
+                            , CHECK_BOUNDS => IS_STAT_SUB
+                            , IS_UNIV      => FALSE
+                            , HAS_RANGE    => TRUE
+                            , LABEL        => "Variant" );
                     end;
                 end if;
             end;

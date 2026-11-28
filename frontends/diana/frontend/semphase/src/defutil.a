@@ -699,6 +699,26 @@ package body DEFUTIL is
 	end if;
     end GET_DEF_EXP_TYPE;
 
+    function UNWRAP_FULL_TYPE_SPEC(TS: TREE) return TREE is
+	FULL_TS: TREE;
+    begin
+	if TS = CONST_VOID then
+	    return CONST_VOID;
+	end if;
+	if KIND(TS) in CLASS_PRIVATE_SPEC then
+	    FULL_TS := D(SM_TYPE_SPEC, TS);
+	    if FULL_TS /= CONST_VOID then
+		return FULL_TS;
+	    end if;
+	elsif KIND(TS) = DN_INCOMPLETE then
+	    FULL_TS := D(XD_FULL_TYPE_SPEC, TS);
+	    if FULL_TS /= CONST_VOID then
+		return FULL_TS;
+	    end if;
+	end if;
+	return TS;
+    end UNWRAP_FULL_TYPE_SPEC;
+
     function GET_BASE_TYPE(TYPE_SPEC_OR_EXP_OR_ID: TREE) return TREE is
 	TYPE_SPEC: TREE := TYPE_SPEC_OR_EXP_OR_ID;
 	TYPE_ID:   TREE;
@@ -710,8 +730,10 @@ package body DEFUTIL is
 	    null;
 	when DN_USED_NAME_ID =>
 	    TYPE_SPEC := D(SM_DEFN, TYPE_SPEC);
-	    if TYPE_SPEC /= CONST_VOID then
+	    if TYPE_SPEC /= CONST_VOID and then KIND(TYPE_SPEC) in CLASS_TYPE_NAME then
 		TYPE_SPEC := D(SM_TYPE_SPEC, TYPE_SPEC);
+	    else
+		TYPE_SPEC := CONST_VOID;
 	    end if;
 	when CLASS_OBJECT_NAME =>
 	    TYPE_SPEC := D(SM_OBJ_TYPE, TYPE_SPEC);
@@ -757,15 +779,7 @@ package body DEFUTIL is
 	end if;
 
 	-- get full type spec for private or incomplete
-	if KIND(TYPE_SPEC) in CLASS_PRIVATE_SPEC then
-	    if D(SM_TYPE_SPEC, TYPE_SPEC) /= CONST_VOID then
-		TYPE_SPEC := D(SM_TYPE_SPEC, TYPE_SPEC);
-	    end if;
-	elsif KIND(TYPE_SPEC) = DN_INCOMPLETE then
-	    if D(XD_FULL_TYPE_SPEC, TYPE_SPEC) /= CONST_VOID then
-		TYPE_SPEC := D(XD_FULL_TYPE_SPEC, TYPE_SPEC);
-	    end if;
-	end if;
+	TYPE_SPEC := UNWRAP_FULL_TYPE_SPEC(TYPE_SPEC);
 
 	-- loop to get base type
 	-- $$$$ ok? non-task --> private ?

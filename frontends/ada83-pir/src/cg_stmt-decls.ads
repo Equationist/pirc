@@ -3,8 +3,6 @@
 
 private package Cg_Stmt.Decls is
 
-   function Is_Named_No_Others_Agg (AN : TREE; Rem_D : Natural) return Boolean;
-
    procedure Pre_Register_Subp
      (Ctx         : in out Context;
       Subp_Id     : TREE;

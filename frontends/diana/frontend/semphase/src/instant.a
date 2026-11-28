@@ -8,10 +8,12 @@ with GENSUBS; use GENSUBS;
 with HOMUNIT; use HOMUNIT;
 with EXPTYPE, EXPRESO; use EXPTYPE, EXPRESO;
 with REQUTIL; use REQUTIL;
+with REDSUBP; use REDSUBP;
 with SETUTIL; use SETUTIL;
 with NODWALK; use NODWALK;
 with NEWSNAM;
 with DERIVED;
+with PREFCNS;
 
 package body INSTANT is
 
@@ -562,7 +564,7 @@ package body INSTANT is
 	    REQUIRE_TYPE(GET_BASE_TYPE(BASE_TYPE), ACTUAL_EXP, TYPESET);
 	    ACTUAL_EXP := RESOLVE_EXP(ACTUAL_EXP, TYPESET);
 	    if ACTUAL_EXP /= CONST_VOID then
-		FREEZE_TYPE(D(SM_EXP_TYPE, ACTUAL_EXP));
+		FREEZE_TYPE(EXPR_TYPE_OR_VOID(ACTUAL_EXP));
 	    end if;
 	    if KIND(FORMAL_ID) = DN_IN_OUT_ID and then ACTUAL_EXP /= CONST_VOID then
 		-- LRM 12.3.1(2): generic formal IN OUT actual must be a variable, not parenthesized,
@@ -573,125 +575,6 @@ package body INSTANT is
 		    HAS_SUBCOMP: BOOLEAN := FALSE;
 		    SUBCOMP_DEPENDS_DISCR: BOOLEAN := FALSE;
 		    UNCON_DEP: BOOLEAN := FALSE;
-		    function COMP_IS_VARIANT_OR_DISCR_DEP (REC_TS, COMP_ID: TREE) return BOOLEAN is
-			BT: constant TREE := GET_BASE_STRUCT(REC_TS);
-			CL: TREE;
-			CT: TREE;
-		    begin
-			if BT = CONST_VOID or else KIND(BT) /= DN_RECORD then
-			    return FALSE;
-			end if;
-			CL := D(SM_COMP_LIST, BT);
-			if CL /= CONST_VOID and then D(AS_VARIANT_PART, CL) /= CONST_VOID then
-			    -- Check if COMP_ID is in fixed part; if not, it's in a variant part!
-			    declare
-				DL: SEQ_TYPE := LIST(D(AS_DECL_S, CL));
-				DL_IT: TREE;
-				IN_FIXED: BOOLEAN := FALSE;
-			    begin
-				while not IS_EMPTY(DL) loop
-				    POP(DL, DL_IT);
-				    if KIND(DL_IT) = DN_VARIABLE_DECL then
-					declare
-					    NS: SEQ_TYPE := LIST(D(AS_SOURCE_NAME_S, DL_IT));
-					    SN: TREE;
-					begin
-					    while not IS_EMPTY(NS) loop
-						POP(NS, SN);
-						if SN = COMP_ID then
-						    IN_FIXED := TRUE;
-						    exit;
-						end if;
-					    end loop;
-					end;
-				    end if;
-				    exit when IN_FIXED;
-				end loop;
-				if not IN_FIXED then
-				    return TRUE;
-				end if;
-			    end;
-			end if;
-			CT := D(SM_OBJ_TYPE, COMP_ID);
-			if CT /= CONST_VOID
-			and then D(SM_DISCRIMINANT_S, BT) /= CONST_VOID
-			and then not IS_EMPTY(LIST(D(SM_DISCRIMINANT_S, BT))) then
-			    declare
-				function EXPR_USES_DISCR_G(E: TREE) return BOOLEAN is
-				begin
-				    if E = CONST_VOID then return FALSE; end if;
-				    case KIND(E) is
-				    when DN_USED_OBJECT_ID =>
-					return D(SM_DEFN, E) /= CONST_VOID
-					       and then KIND(D(SM_DEFN, E)) = DN_DISCRIMINANT_ID;
-				    when DN_PARENTHESIZED | DN_CONVERSION | DN_QUALIFIED =>
-					return EXPR_USES_DISCR_G(D(AS_EXP, E));
-				    when DN_FUNCTION_CALL =>
-					declare
-					    AL: SEQ_TYPE := LIST(D(AS_GENERAL_ASSOC_S, E));
-					    A: TREE;
-					begin
-					    while not IS_EMPTY(AL) loop
-						POP(AL, A);
-						if KIND(A) = DN_ASSOC then
-						    if EXPR_USES_DISCR_G(D(AS_EXP, A)) then return TRUE; end if;
-						elsif EXPR_USES_DISCR_G(A) then
-						    return TRUE;
-						end if;
-					    end loop;
-					end;
-					return FALSE;
-				    when others =>
-					return FALSE;
-				    end case;
-				end EXPR_USES_DISCR_G;
-
-				function CT_DEP(T_IN: TREE) return BOOLEAN is
-				begin
-				    if T_IN = CONST_VOID then return FALSE; end if;
-				    if KIND(T_IN) = DN_CONSTRAINED_RECORD then
-					declare
-					    DS_N: constant TREE := D(SM_NORMALIZED_DSCRMT_S, T_IN);
-					    EL: SEQ_TYPE := MAKE;
-					    E: TREE;
-					begin
-					    if DS_N /= CONST_VOID then EL := LIST(DS_N); end if;
-					    while not IS_EMPTY(EL) loop
-						POP(EL, E);
-						if EXPR_USES_DISCR_G(E) then
-						    return TRUE;
-						end if;
-					    end loop;
-					end;
-				    elsif KIND(T_IN) = DN_CONSTRAINED_ARRAY then
-					declare
-					    IS_N: constant TREE := D(SM_INDEX_SUBTYPE_S, T_IN);
-					    IL: SEQ_TYPE := MAKE;
-					    IT: TREE;
-					begin
-					    if IS_N /= CONST_VOID then IL := LIST(IS_N); end if;
-					    while not IS_EMPTY(IL) loop
-						POP(IL, IT);
-						if IT /= CONST_VOID and then D(SM_RANGE, IT) /= CONST_VOID
-						and then KIND(D(SM_RANGE, IT)) = DN_RANGE then
-						    if EXPR_USES_DISCR_G(D(AS_EXP1, D(SM_RANGE, IT)))
-						    or else EXPR_USES_DISCR_G(D(AS_EXP2, D(SM_RANGE, IT))) then
-							return TRUE;
-						    end if;
-						end if;
-					    end loop;
-					end;
-				    elsif KIND(T_IN) = DN_CONSTRAINED_ACCESS then
-					return CT_DEP(D(SM_DESIG_TYPE, T_IN));
-				    end if;
-				    return FALSE;
-				end CT_DEP;
-			    begin
-				return CT_DEP(CT);
-			    end;
-			end if;
-			return FALSE;
-		    end COMP_IS_VARIANT_OR_DISCR_DEP;
 		begin
 		    while CUR /= CONST_VOID loop
 			case KIND(CUR) is
@@ -705,9 +588,8 @@ package body INSTANT is
 			when DN_INDEXED | DN_SLICE =>
 			    declare
 				PFX: constant TREE := D(AS_NAME, CUR);
-				PT: TREE := CONST_VOID;
+				PT: constant TREE := EXPR_TYPE_OR_VOID(PFX);
 			    begin
-				if PFX /= CONST_VOID then PT := D(SM_EXP_TYPE, PFX); end if;
 				if PT /= CONST_VOID and then KIND(GET_BASE_STRUCT(PT)) = DN_ACCESS then
 				    exit; -- designated object is always constrained
 				end if;
@@ -727,26 +609,29 @@ package body INSTANT is
 				    BAD_IO := TRUE;
 				    exit;
 				elsif DF /= CONST_VOID and then KIND(DF) = DN_COMPONENT_ID then
-				    if PFX /= CONST_VOID and then D(SM_EXP_TYPE, PFX) /= CONST_VOID then
-					declare
-					    PT: constant TREE := D(SM_EXP_TYPE, PFX);
-					    PB: constant TREE := GET_BASE_STRUCT(PT);
-					begin
-					    if KIND(PB) = DN_ACCESS then
-						exit; -- designated object is always constrained
-					    end if;
-					    if COMP_IS_VARIANT_OR_DISCR_DEP(PT, DF) then
-						SUBCOMP_DEPENDS_DISCR := TRUE;
-						if KIND(PT) /= DN_CONSTRAINED_RECORD
-						and then PB /= CONST_VOID and then KIND(PB) = DN_RECORD
-						and then D(SM_DISCRIMINANT_S, PB) /= CONST_VOID
-						and then not IS_EMPTY(LIST(D(SM_DISCRIMINANT_S, PB)))
-						and then D(AS_EXP, HEAD(LIST(D(SM_DISCRIMINANT_S, PB)))) /= CONST_VOID then
-						    UNCON_DEP := TRUE;
+				    declare
+					PT: constant TREE := EXPR_TYPE_OR_VOID(PFX);
+				    begin
+					if PT /= CONST_VOID then
+					    declare
+						PB: constant TREE := GET_BASE_STRUCT(PT);
+					    begin
+						if KIND(PB) = DN_ACCESS then
+						    exit; -- designated object is always constrained
 						end if;
-					    end if;
-					end;
-				    end if;
+						if COMP_IS_VARIANT_OR_DISCR_DEP(PT, DF) then
+						    SUBCOMP_DEPENDS_DISCR := TRUE;
+						    if KIND(PT) /= DN_CONSTRAINED_RECORD
+						    and then PB /= CONST_VOID and then KIND(PB) = DN_RECORD
+						    and then D(SM_DISCRIMINANT_S, PB) /= CONST_VOID
+						    and then not IS_EMPTY(LIST(D(SM_DISCRIMINANT_S, PB)))
+						    and then D(AS_EXP, HEAD(LIST(D(SM_DISCRIMINANT_S, PB)))) /= CONST_VOID then
+							UNCON_DEP := TRUE;
+						    end if;
+						end if;
+					    end;
+					end if;
+				    end;
 				    HAS_SUBCOMP := TRUE;
 				    CUR := PFX;
 				else
@@ -830,13 +715,8 @@ package body INSTANT is
 		end if;
 		if ACT_ID /= CONST_VOID and then KIND(ACT_ID) in CLASS_TYPE_NAME
 		and then FRM_TS /= CONST_VOID then
-		    ACT_SUB  := D(SM_TYPE_SPEC, ACT_ID);
+		    ACT_SUB  := GET_VISIBLE_SUBSTRUCT(D(SM_TYPE_SPEC, ACT_ID));
 		    ACT_BASE := GET_BASE_STRUCT(ACT_SUB);
-		    if KIND(ACT_SUB) in DN_PRIVATE .. DN_L_PRIVATE
-		    and then ACT_BASE /= ACT_SUB
-		    and then D(SM_TYPE_SPEC, ACT_SUB) /= CONST_VOID then
-			ACT_SUB := D(SM_TYPE_SPEC, ACT_SUB);
-		    end if;
 		    FRM_BASE := GET_BASE_STRUCT(FRM_TS);
 		    case KIND(FRM_BASE) is
 		    when DN_ENUMERATION =>
@@ -877,25 +757,12 @@ package body INSTANT is
 				F_IDXS: SEQ_TYPE := LIST(D(SM_INDEX_S, FRM_BASE));
 				A_IDXS: SEQ_TYPE := LIST(D(SM_INDEX_S, ACT_BASE));
 				FI, AI: TREE;
-				function NEEDS_CONSTR_MATCH (TS: TREE) return BOOLEAN is
-				    BS: constant TREE := GET_BASE_STRUCT(TS);
-				begin
-				    if BS = CONST_VOID then return FALSE; end if;
-				    if KIND(BS) = DN_ARRAY or else KIND(BS) = DN_ACCESS then
-					return TRUE;
-				    elsif (KIND(BS) = DN_RECORD or else KIND(BS) in CLASS_PRIVATE_SPEC)
-				    and then D(SM_DISCRIMINANT_S, BS) /= CONST_VOID
-				    and then not IS_EMPTY(LIST(D(SM_DISCRIMINANT_S, BS))) then
-					return TRUE;
-				    end if;
-				    return FALSE;
-				end NEEDS_CONSTR_MATCH;
 			    begin
 				SUBSTITUTE(F_CSUB, NODE_HASH, H);
 				SUBSTITUTE(F_COMP, NODE_HASH, H);
 				if GET_BASE_TYPE(F_COMP) /= A_COMP then
 				    ERROR(SRC_POS, "Array component type mismatch in generic actual");
-				elsif NEEDS_CONSTR_MATCH(A_CSUB)
+				elsif NEEDS_CONSTRAINT_MATCH(A_CSUB)
 				and then (KIND(F_CSUB) in CLASS_CONSTRAINED) /= (KIND(A_CSUB) in CLASS_CONSTRAINED) then
 				    ERROR(SRC_POS, "Array component constraint mismatch in generic actual");
 				elsif LENGTH(F_IDXS) /= LENGTH(A_IDXS) then
@@ -943,13 +810,7 @@ package body INSTANT is
 				SUBSTITUTE(F_DB, NODE_HASH, H);
 				if GET_BASE_TYPE(F_DB) /= A_DB then
 				    ERROR(SRC_POS, "Access designated type mismatch in generic actual");
-				elsif KIND(GET_BASE_STRUCT(A_DB)) = DN_ARRAY
-				   or else KIND(GET_BASE_STRUCT(A_DB)) = DN_ACCESS
-				   or else ((KIND(GET_BASE_STRUCT(A_DB)) = DN_RECORD
-					     or else KIND(GET_BASE_STRUCT(A_DB)) in CLASS_PRIVATE_SPEC)
-					    and then D(SM_DISCRIMINANT_S, GET_BASE_STRUCT(A_DB)) /= CONST_VOID
-					    and then not IS_EMPTY(LIST(D(SM_DISCRIMINANT_S, GET_BASE_STRUCT(A_DB)))))
-				then
+				elsif NEEDS_CONSTRAINT_MATCH(A_DB) then
 				    F_CON := KIND(F_DES) in CLASS_CONSTRAINED;
 				    A_CON := KIND(A_DES) in CLASS_CONSTRAINED;
 				    if F_CON /= A_CON then
@@ -1247,16 +1108,7 @@ package body INSTANT is
 				    return FALSE;
 				end DECL_S_USES_BAD;
 			    begin
-				if KIND(ACT_SUB) = DN_ARRAY then
-				    IS_UNCON_NO_DEF := TRUE;
-				elsif KIND(ACT_SUB) not in CLASS_CONSTRAINED
-				and then ACT_BS /= CONST_VOID
-				and then (KIND(ACT_BS) = DN_RECORD or else KIND(ACT_BS) in CLASS_PRIVATE_SPEC)
-				and then D(SM_DISCRIMINANT_S, ACT_BS) /= CONST_VOID
-				and then not IS_EMPTY(LIST(D(SM_DISCRIMINANT_S, ACT_BS)))
-				and then D(AS_EXP, HEAD(LIST(D(SM_DISCRIMINANT_S, ACT_BS)))) = CONST_VOID then
-				    IS_UNCON_NO_DEF := TRUE;
-				end if;
+				IS_UNCON_NO_DEF := IS_UNCONSTRAINED_WITHOUT_DEFAULTS(ACT_SUB);
 				if IS_UNCON_NO_DEF and then GEN_ID /= CONST_VOID and then KIND(GEN_ID) = DN_GENERIC_ID then
 				    G_SPEC := D(SM_SPEC, GEN_ID);
 				    if G_SPEC /= CONST_VOID and then KIND(G_SPEC) = DN_PACKAGE_SPEC then
@@ -1566,51 +1418,100 @@ package body INSTANT is
     begin
         while not IS_EMPTY(DECL_LIST) loop
             POP(DECL_LIST, DECL);
-            SUBSTITUTE(DECL, NODE_HASH, H);
-            if KIND(DECL) = DN_TYPE_DECL then
-                DERIVED.REMEMBER_DERIVED_DECL(DECL);
-                TYPE_ID := D(AS_SOURCE_NAME, DECL);
-                TYPE_SPEC := D(SM_TYPE_SPEC, TYPE_ID);
-                if KIND(TYPE_SPEC) = DN_ENUMERATION
-                and then D(SM_RANGE, TYPE_SPEC) = CONST_VOID then
-                    BASE_TYPE := GET_BASE_TYPE(TYPE_SPEC);
-                    if D(SM_RANGE, BASE_TYPE) = CONST_VOID
-                    and then D(SM_DERIVED, BASE_TYPE) /= CONST_VOID
-                    and then D(SM_RANGE, D(SM_DERIVED, BASE_TYPE))
-                                /= CONST_VOID
-                    then
-                        declare
-                            THE_RANGE: TREE
-                                    := D(SM_RANGE, D(SM_DERIVED, BASE_TYPE));
-                            ENUM_S: TREE
-                                    := D(SM_LITERAL_S
-                                        , D(SM_DERIVED,BASE_TYPE) );
-                            ENUM_LIST: SEQ_TYPE := LIST(ENUM_S);
-                            ENUM: TREE;
-                            NEW_LIST: SEQ_TYPE := MAKE;
-                        begin
-                            while not IS_EMPTY(ENUM_LIST) loop
-                                POP(ENUM_LIST, ENUM);
-                                NEWSNAM.REPLACE_SOURCE_NAME
-                                        (ENUM, NODE_HASH, H);
-                                NEW_LIST := INSERT(NEW_LIST, ENUM);
-                            end loop;
-                            SUBSTITUTE(ENUM_S, NODE_HASH, H);
-                            SUBSTITUTE(THE_RANGE, NODE_HASH, H);
-                            D(SM_LITERAL_S, BASE_TYPE, ENUM_S);
-                            D(SM_RANGE, BASE_TYPE, THE_RANGE);
-                            DI(CD_IMPL_SIZE, BASE_TYPE
-                                 , DI(CD_IMPL_SIZE, D(SM_DERIVED,BASE_TYPE)));
-                        end;
-                    end if;
-                    if TYPE_SPEC /= BASE_TYPE then
-                        D(SM_RANGE, TYPE_SPEC, D(SM_RANGE, BASE_TYPE));
-                        D(SM_LITERAL_S, TYPE_SPEC
-                                , D(SM_LITERAL_S, BASE_TYPE) );
-                        DI(CD_IMPL_SIZE, TYPE_SPEC, DI(CD_IMPL_SIZE, BASE_TYPE));
+            declare
+                OLD_TS: TREE := CONST_VOID;
+                OLD_BT: TREE := CONST_VOID;
+            begin
+                if KIND(DECL) = DN_TYPE_DECL then
+                    OLD_TS := D(SM_TYPE_SPEC, D(AS_SOURCE_NAME, DECL));
+                    if OLD_TS /= CONST_VOID and then KIND(OLD_TS) = DN_ENUMERATION then
+                        OLD_BT := GET_BASE_TYPE(OLD_TS);
                     end if;
                 end if;
-            end if;
+                SUBSTITUTE(DECL, NODE_HASH, H);
+                if KIND(DECL) = DN_TYPE_DECL then
+                    TYPE_ID := D(AS_SOURCE_NAME, DECL);
+                    TYPE_SPEC := D(SM_TYPE_SPEC, TYPE_ID);
+                    if KIND(TYPE_SPEC) = DN_ENUMERATION
+                    and then D(SM_RANGE, TYPE_SPEC) = CONST_VOID then
+                        BASE_TYPE := GET_BASE_TYPE(TYPE_SPEC);
+                        if D(SM_RANGE, BASE_TYPE) = CONST_VOID
+                        and then D(SM_DERIVED, BASE_TYPE) /= CONST_VOID then
+                            declare
+                                DER_T: constant TREE := D(SM_DERIVED, BASE_TYPE);
+                            begin
+                                if KIND(DER_T) = DN_ENUMERATION
+                                and then D(SM_RANGE, DER_T) /= CONST_VOID then
+                                    declare
+                                        THE_RANGE: TREE := D(SM_RANGE, DER_T);
+                                        ENUM_S: TREE := D(SM_LITERAL_S, DER_T);
+                                        ENUM_LIST: SEQ_TYPE := LIST(ENUM_S);
+                                        ENUM: TREE;
+                                        NEW_LIST: SEQ_TYPE := MAKE;
+                                    begin
+                                        while not IS_EMPTY(ENUM_LIST) loop
+                                            POP(ENUM_LIST, ENUM);
+                                            NEWSNAM.REPLACE_SOURCE_NAME(ENUM, NODE_HASH, H);
+                                            NEW_LIST := INSERT(NEW_LIST, ENUM);
+                                        end loop;
+                                        SUBSTITUTE(ENUM_S, NODE_HASH, H);
+                                        SUBSTITUTE(THE_RANGE, NODE_HASH, H);
+                                        D(SM_LITERAL_S, BASE_TYPE, ENUM_S);
+                                        D(SM_RANGE, BASE_TYPE, THE_RANGE);
+                                        D(CD_IMPL_SIZE, BASE_TYPE, D(CD_IMPL_SIZE, DER_T));
+                                    end;
+                                elsif KIND(DER_T) = DN_INTEGER
+                                and then D(SM_RANGE, DER_T) /= CONST_VOID then
+                                    declare
+                                        THE_RANGE: TREE := D(SM_RANGE, DER_T);
+                                        NEW_BT: TREE := MAKE_INTEGER;
+                                        NEW_ST: TREE;
+                                    begin
+                                        SUBSTITUTE(THE_RANGE, NODE_HASH, H);
+                                        D(SM_BASE_TYPE, NEW_BT, NEW_BT);
+                                        D(SM_RANGE, NEW_BT, THE_RANGE);
+                                        D(SM_DERIVED, NEW_BT, DER_T);
+                                        D(XD_SOURCE_NAME, NEW_BT, D(XD_SOURCE_NAME, BASE_TYPE));
+                                        D(CD_IMPL_SIZE, NEW_BT, D(CD_IMPL_SIZE, DER_T));
+                                        if OLD_BT /= CONST_VOID then
+                                            INSERT_NODE_HASH(NODE_HASH, NEW_BT, OLD_BT);
+                                        end if;
+                                        INSERT_NODE_HASH(NODE_HASH, NEW_BT, BASE_TYPE);
+                                        if TYPE_SPEC = BASE_TYPE then
+                                            D(SM_TYPE_SPEC, TYPE_ID, NEW_BT);
+                                            TYPE_SPEC := NEW_BT;
+                                        else
+                                            NEW_ST := MAKE_INTEGER;
+                                            D(SM_BASE_TYPE, NEW_ST, NEW_BT);
+                                            D(SM_RANGE, NEW_ST, THE_RANGE);
+                                            D(SM_DERIVED, NEW_ST, D(SM_DERIVED, TYPE_SPEC));
+                                            D(XD_SOURCE_NAME, NEW_ST, D(XD_SOURCE_NAME, TYPE_SPEC));
+                                            D(CD_IMPL_SIZE, NEW_ST, D(CD_IMPL_SIZE, DER_T));
+                                            DB(SM_IS_ANONYMOUS, NEW_ST, DB(SM_IS_ANONYMOUS, TYPE_SPEC));
+                                            if OLD_TS /= CONST_VOID then
+                                                INSERT_NODE_HASH(NODE_HASH, NEW_ST, OLD_TS);
+                                            end if;
+                                            INSERT_NODE_HASH(NODE_HASH, NEW_ST, TYPE_SPEC);
+                                            D(SM_TYPE_SPEC, TYPE_ID, NEW_ST);
+                                            TYPE_SPEC := NEW_ST;
+                                        end if;
+                                        BASE_TYPE := NEW_BT;
+                                        PREFCNS.GEN_PREDEFINED_OPERATORS(NEW_BT, H);
+                                    end;
+                                end if;
+                            end;
+                        end if;
+                        if TYPE_SPEC /= BASE_TYPE
+                        and then KIND(TYPE_SPEC) = DN_ENUMERATION
+                        and then KIND(BASE_TYPE) = DN_ENUMERATION then
+                            D(SM_RANGE, TYPE_SPEC, D(SM_RANGE, BASE_TYPE));
+                            D(SM_LITERAL_S, TYPE_SPEC, D(SM_LITERAL_S, BASE_TYPE));
+                            D(CD_IMPL_SIZE, TYPE_SPEC, D(CD_IMPL_SIZE, BASE_TYPE));
+                        end if;
+                    end if;
+                    DERIVED.REMEMBER_DERIVED_DECL(DECL);
+                end if;
+            end;
         end loop;
     end;
 

@@ -61,12 +61,15 @@ package body Cg_State is
       return Cur;
    end Subst_Tree;
 
-   function Subst_Resolve_Type (Ctx : Context; T : TREE) return TREE is
+   function Subst_Resolve_Type_Rec (Ctx : Context; T : TREE; Depth : Natural) return TREE is
       Cur : TREE := T;
       Nxt : TREE;
    begin
       if Is_Void_Tree (Cur) then
          return CONST_VOID;
+      end if;
+      if Depth > 16 then
+         return Resolve_Type_Spec (Cur);
       end if;
       for Step in 1 .. 16 loop
          Nxt := Resolve_Type_Spec (Subst_Tree (Ctx, Cur));
@@ -80,9 +83,10 @@ package body Cg_State is
                begin
                   if not Is_Void_Tree (Der) then
                      declare
-                        SDer : constant TREE := Subst_Tree (Ctx, Der);
+                        RDer : constant TREE := Resolve_Type_Spec (Der);
+                        SDer : constant TREE := Subst_Resolve_Type_Rec (Ctx, Der, Depth + 1);
                      begin
-                        if SDer /= Der and then not Is_Void_Tree (SDer) then
+                        if SDer /= RDer and then not Is_Void_Tree (SDer) then
                            if KIND (Cur) = DN_ENUMERATION
                              and then (Is_Void_Tree (D (SM_LITERAL_S, Cur)) or else IS_EMPTY (LIST (D (SM_LITERAL_S, Cur))))
                            then
@@ -116,6 +120,11 @@ package body Cg_State is
          <<Continue_Loop>>
       end loop;
       return Cur;
+   end Subst_Resolve_Type_Rec;
+
+   function Subst_Resolve_Type (Ctx : Context; T : TREE) return TREE is
+   begin
+      return Subst_Resolve_Type_Rec (Ctx, T, 0);
    end Subst_Resolve_Type;
 
    function Base_Of_Type (Ctx : Context; T : TREE) return TREE is
@@ -708,9 +717,30 @@ package body Cg_State is
             declare
                Src : constant TREE := D (XD_SOURCE_NAME, TS);
                Nm  : constant String := (if not Is_Void_Tree (Src) then Qualified_Ada_Name (Src) else "task");
+               -- P6-W7.7: Tasks inside `declare` blocks (DN_BLOCK_MASTER / DN_BLOCK_LOOP_ID) can never be
+               -- separate subunits (LRM 10.2(2)) and share Qualified_Ada_Name across sibling blocks!
+               function Has_Block_Ancestor (N : TREE) return Boolean is
+                  Cur : TREE := N;
+               begin
+                  for Step in 1 .. 16 loop
+                     exit when Is_Void_Tree (Cur) or else KIND (Cur) not in CLASS_SOURCE_NAME;
+                     declare
+                        Reg : constant TREE := D (XD_REGION, Cur);
+                     begin
+                        exit when Is_Void_Tree (Reg);
+                        if KIND (Reg) in DN_BLOCK_MASTER | DN_BLOCK_LOOP_ID then
+                           return True;
+                        end if;
+                        Cur := Reg;
+                     end;
+                  end loop;
+                  return False;
+               end Has_Block_Ancestor;
                Is_Sep_Task : constant Boolean :=
                  Length (Ctx.Gen_Inst_Tag) = 0 and then not Ctx.In_Gen_Body
-                 and then (Ctx.Has_Stubs or else Ctx.In_Subunit or else not Is_Void_Tree (D (XD_STUB, TS)));
+                 and then not Has_Block_Ancestor (Src)
+                 and then (not Is_Void_Tree (D (XD_STUB, TS))
+                           or else Ctx.Has_Stubs or else Ctx.In_Subunit);
             begin
                if not Is_Void_Tree (Src) and then (Is_Library_Level (Src) or else Is_Sep_Task) then
                   TI.Body_Fn := To_Unbounded_String ("@ada_task__" & Nm);
@@ -1110,16 +1140,21 @@ package body Cg_State is
             Ensure_Std_Exc_Extern (Ctx, "@__ada_exc_tasking_error");
             return "@__ada_exc_tasking_error";
          end if;
-      elsif Pkg = "IO_EXCEPTIONS" and then Is_Library_Level (Can) then
+      elsif (Pkg = "IO_EXCEPTIONS" or else (Pkg = "CALENDAR" and then Name = "TIME_ERROR"))
+        and then Is_Library_Level (Can)
+        and then KIND (Can) in CLASS_SOURCE_NAME
+        and then not Is_Void_Tree (D (XD_REGION, Can))
+        and then KIND (D (XD_REGION, Can)) in CLASS_SOURCE_NAME
+        and then (Is_Void_Tree (D (XD_REGION, D (XD_REGION, Can)))
+                  or else Is_Predefined_Standard_Pkg (D (XD_REGION, D (XD_REGION, Can))))
+      then
+         -- P6-W7.8: Only top-level predefined IO_EXCEPTIONS / CALENDAR alias to runtime exception tags!
          declare
             S : constant String := "@__ada_exc_" & Lower_Name (Name);
          begin
             Ensure_Std_Exc_Extern (Ctx, S);
             return S;
          end;
-      elsif Pkg = "CALENDAR" and then Name = "TIME_ERROR" and then Is_Library_Level (Can) then
-         Ensure_Std_Exc_Extern (Ctx, "@__ada_exc_time_error");
-         return "@__ada_exc_time_error";
       end if;
 
       if Ctx.Exc_Tags.Contains (Key) then
@@ -1306,10 +1341,7 @@ package body Cg_State is
                                                 if F_Al > V_Al then V_Al := F_Al; end if;
                                                 FE.Field_Idx   := Union_Pos;
                                                 FE.In_Union    := True;
-                                                FE.Union_Idx   := Union_Pos;
                                                 FE.Var_Idx     := VCount;
-                                                FE.Var_Type    := To_Unbounded_String (VSym);
-                                                FE.Var_Field   := VF_Idx;
                                                 FE.Byte_Offset := V_Off_A;
                                                 FE.Field_Size  := F_Sz;
                                                 Ctx.Fields.Include (VCK, FE);
@@ -1802,32 +1834,20 @@ package body Cg_State is
             Eff_R : TREE := R;
             Bits  : Natural;
          begin
-            -- If R is an anonymous scalar subtype inside a generic whose SM_BASE_TYPE
-            -- is a generic formal (e.g. a for-loop subtype over GPARM), resolve its
-            -- PIR width through the instantiated base type when R lacks explicit size/bounds.
+            -- If R is a scalar subtype inside a generic whose SM_BASE_TYPE resolves to a
+            -- different instantiated base type (e.g. subtype Small is T range 1..10, or
+            -- subtype Low_F is T digits 5), always inherit the instantiated base's PIR width
+            -- unless R itself has an explicit CD_IMPL_SIZE > 0 (prevents in-out width mismatch!).
             if not Ctx.Generic_Subst.Is_Empty
               and then KIND (R) in DN_INTEGER | DN_FLOAT | DN_FIXED | DN_ENUMERATION
             then
                declare
                   SB : constant TREE := Subst_Base_Type (Ctx, R);
-                  St : Boolean := False;
-                  Lo, Hi : Integer_64 := 0;
                begin
                   if not Is_Void_Tree (SB) and then SB /= R
                     and then (not Has_Static_Val (D (CD_IMPL_SIZE, R)) or else Eval_Int64 (D (CD_IMPL_SIZE, R)) <= 0)
                   then
-                     if KIND (R) in DN_INTEGER | DN_ENUMERATION then
-                        Get_Discrete_Bounds (R, St, Lo, Hi);
-                        if not St then
-                           Eff_R := SB;
-                        end if;
-                     elsif KIND (R) = DN_FLOAT then
-                        if not Has_Static_Val (D (SM_ACCURACY, R)) then
-                           Eff_R := SB;
-                        end if;
-                     elsif KIND (R) = DN_FIXED then
-                        Eff_R := SB;
-                     end if;
+                     Eff_R := SB;
                   end if;
                end;
             end if;
@@ -2029,13 +2049,14 @@ package body Cg_State is
             return "arr";
          end if;
       end Ada_Type_Tag;
-   begin
-      if Is_C_Interfaced (Can) then
-         return "@" & Sanitize_Ident (Sym_Name (Can));
-      end if;
-      if not Is_Void_Tree (Spec_Node) then
+      function Build_Sig_Suffix (SNode : TREE) return String is
+         Buf : Unbounded_String;
+      begin
+         if Is_Void_Tree (SNode) then
+            return "";
+         end if;
          declare
-            PS : constant TREE := D (AS_PARAM_S, Spec_Node);
+            PS : constant TREE := D (AS_PARAM_S, SNode);
             PL : SEQ_TYPE;
             P  : TREE;
          begin
@@ -2052,22 +2073,88 @@ package body Cg_State is
                         declare
                            PT : constant TREE := Subst_Tree (Ctx, D (SM_OBJ_TYPE, PID));
                         begin
-                           Append (Sig, "__p_" & Ada_Type_Tag (PT));
+                           Append (Buf, "__p_" & Ada_Type_Tag (PT));
                         end;
                      end loop;
                   end;
                end loop;
             end if;
          end;
-         if KIND (Spec_Node) = DN_FUNCTION_SPEC then
+         if KIND (SNode) = DN_FUNCTION_SPEC then
             declare
-               RDef : constant TREE := Get_Name_Defn (D (AS_NAME, Spec_Node));
+               RDef : constant TREE := Get_Name_Defn (D (AS_NAME, SNode));
                RT   : constant TREE := (if not Is_Void_Tree (RDef) then Subst_Tree (Ctx, D (SM_TYPE_SPEC, RDef)) else CONST_VOID);
             begin
-               Append (Sig, "__ret_" & Ada_Type_Tag (RT));
+               Append (Buf, "__ret_" & Ada_Type_Tag (RT));
             end;
          end if;
+         return To_String (Buf);
+      end Build_Sig_Suffix;
+   begin
+      if Is_C_Interfaced (Can) then
+         return "@" & Sanitize_Ident (Sym_Name (Can));
       end if;
+      declare
+         My_Sfx : constant String := Build_Sig_Suffix (Spec_Node);
+      begin
+         Append (Sig, My_Sfx);
+         -- P6-W7.7: Disambiguate colliding overloads in library generic instantiations
+         -- (e.g. `Foo (A : T)` and `Foo (B : Integer)` instantiated with `T => Integer`) deterministically!
+         if Is_Library_Level (Can) and then not Is_Subunit and then KIND (Can) in CLASS_SOURCE_NAME then
+            declare
+               Reg : constant TREE := D (XD_REGION, Can);
+            begin
+               if not Is_Void_Tree (Reg) and then KIND (Reg) = DN_PACKAGE_ID
+                 and then not Is_Void_Tree (D (SM_SPEC, Reg))
+                 and then KIND (D (SM_SPEC, Reg)) = DN_PACKAGE_SPEC
+               then
+                  declare
+                     My_Sym  : constant String := Sym_Name (Can);
+                     Ord     : Natural := 0;
+                     Reached : Boolean := False;
+
+                     procedure Count_In_List (DS : TREE) is
+                        DL : SEQ_TYPE;
+                        It : TREE;
+                     begin
+                        if Reached or else Is_Void_Tree (DS) then return; end if;
+                        DL := LIST (DS);
+                        while not IS_EMPTY (DL) and then not Reached loop
+                           POP (DL, It);
+                           if KIND (It) = DN_SUBPROG_ENTRY_DECL then
+                              declare
+                                 CID : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, It));
+                              begin
+                                 if CID = Can then
+                                    Reached := True;
+                                 elsif not Is_Void_Tree (CID) and then KIND (CID) /= DN_GENERIC_ID
+                                   and then Sym_Name (CID) = My_Sym
+                                 then
+                                    declare
+                                       CSpec : constant TREE :=
+                                         (if not Is_Void_Tree (D (AS_HEADER, It)) then D (AS_HEADER, It)
+                                          else D (SM_SPEC, CID));
+                                    begin
+                                       if Build_Sig_Suffix (CSpec) = My_Sfx then
+                                          Ord := Ord + 1;
+                                       end if;
+                                    end;
+                                 end if;
+                              end;
+                           end if;
+                        end loop;
+                     end Count_In_List;
+                  begin
+                     Count_In_List (D (AS_DECL_S1, D (SM_SPEC, Reg)));
+                     Count_In_List (D (AS_DECL_S2, D (SM_SPEC, Reg)));
+                     if Reached and then Ord > 0 then
+                        Append (Sig, "__ov" & Img (Ord));
+                     end if;
+                  end;
+               end if;
+            end;
+         end if;
+      end;
       -- Disambiguate any non-library-level subprogram (except separate subunits, which link across .o files!)
       if not Is_Library_Level (Can) and then not Is_Subunit then
          Append (Sig, "_" & Tree_Key_Str (Can));
@@ -2520,6 +2607,140 @@ package body Cg_State is
       return "0";
    end Emit_Captured_Slot_Ptr;
 
+   function Emit_Parent_Frame_Ptr
+     (Ctx          : in out Context;
+      Target_Owner : Unsigned_32) return String
+   is
+   begin
+      if Target_Owner = 0 then
+         return "0";
+      end if;
+      if Target_Owner = Ctx.Cur_Subp_Key then
+         return (if Length (Ctx.Cur_Frame_Reg) > 0 then To_String (Ctx.Cur_Frame_Reg) else "0");
+      end if;
+      if Length (Ctx.Cur_SL_Reg) = 0 then
+         return "0";
+      end if;
+      declare
+         Cur_K : Unsigned_32 := Ctx.Cur_Subp_Key;
+         SL    : Unbounded_String := Ctx.Cur_SL_Reg;
+      begin
+         for Hop in 1 .. 32 loop
+            exit when not Ctx.Subps.Contains (Cur_K);
+            declare
+               SI       : constant Subp_Info := Ctx.Subps.Element (Cur_K);
+               Parent_K : constant Unsigned_32 := SI.Parent_Subp;
+            begin
+               if Parent_K = Target_Owner then
+                  return To_String (SL);
+               elsif Parent_K = 0 or else not Ctx.Subps.Contains (Parent_K) then
+                  return "0";
+               else
+                  declare
+                     PI : constant Subp_Info := Ctx.Subps.Element (Parent_K);
+                  begin
+                     if Length (PI.Frame_Type) = 0 then
+                        return "0";
+                     end if;
+                     declare
+                        FP  : constant String := Next_Reg (Ctx.E, "cslp");
+                        NSL : constant String := Next_Reg (Ctx.E, "csl");
+                     begin
+                        Emit_Inst (Ctx.E, FP & " = field_ptr " & To_String (PI.Frame_Type) & ", " & To_String (SL) & ", 0");
+                        Emit_Inst (Ctx.E, NSL & " = load.ptr " & FP & ", align 8");
+                        SL := To_Unbounded_String (NSL);
+                        Cur_K := Parent_K;
+                     end;
+                  end;
+               end if;
+            end;
+         end loop;
+      end;
+      return "0";
+   end Emit_Parent_Frame_Ptr;
+
+   procedure Unwrap_Subp_Def
+     (Ctx         : Context;
+      Def         : in out TREE;
+      Attr_Rename : out TREE)
+   is
+   begin
+      Attr_Rename := CONST_VOID;
+      for Unwrap_Step in 1 .. 16 loop
+         exit when Is_Void_Tree (Def) or else KIND (Def) not in CLASS_SUBPROG_NAME;
+         declare
+            UD : TREE := D (SM_UNIT_DESC, Def);
+         begin
+            if Is_Void_Tree (UD) and then Ctx.Subp_Renames.Contains (Tree_Key (Def)) then
+               UD := Ctx.Subp_Renames.Element (Tree_Key (Def));
+            end if;
+            exit when Is_Void_Tree (UD);
+            if KIND (UD) = DN_DERIVED_SUBPROG then
+               Def := Canonical_Def (Subst_Tree (Ctx, D (SM_DERIVABLE, UD)));
+            elsif KIND (UD) = DN_RENAMES_UNIT then
+               declare
+                  RN : constant TREE := D (AS_NAME, UD);
+               begin
+                  exit when Is_Void_Tree (RN);
+                  if KIND (RN) = DN_ATTRIBUTE then
+                     Attr_Rename := RN;
+                     exit;
+                  end if;
+                  Def := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (RN)));
+               end;
+            else
+               exit;
+            end if;
+         end;
+      end loop;
+   end Unwrap_Subp_Def;
+
+   function Resolve_Or_Register_Subp (Ctx : in out Context; Def : TREE) return Subp_Info is
+      Key : constant Unsigned_32 := Tree_Key (Def);
+      SI  : Subp_Info;
+   begin
+      if Ctx.Subps.Contains (Key) then
+         SI := Ctx.Subps.Element (Key);
+         if not Is_Void_Tree (D (SM_INTERFACE, Def)) then
+            SI.Is_C_Interface := Is_C_Interfaced (Def);
+            if SI.Is_C_Interface then
+               SI.Needs_SL := False;
+            end if;
+            Ensure_Extern_Subp (Ctx, Def, SI);
+         end if;
+      else
+         declare
+            Spec : constant TREE := D (SM_SPEC, Def);
+         begin
+            SI.Spec_Node      := Spec;
+            SI.Pir_Name       := To_Unbounded_String (Mangle_Subp_Name (Ctx, Def, Spec, Is_Subunit => Ctx.In_Subunit));
+            SI.Is_Function    := KIND (Spec) = DN_FUNCTION_SPEC;
+            SI.Is_External    := True;
+            SI.Is_C_Interface := Is_C_Interfaced (Def);
+            if SI.Is_C_Interface then
+               SI.Needs_SL := False;
+            end if;
+            if SI.Is_Function then
+               declare
+                  RDef : constant TREE := Get_Name_Defn (D (AS_NAME, Spec));
+               begin
+                  SI.Ret_Type := (if not Is_Void_Tree (RDef) then Subst_Tree (Ctx, D (SM_TYPE_SPEC, RDef)) else CONST_VOID);
+               end;
+               declare
+                  RTI : constant Type_Info := Get_Type_Info (Ctx, SI.Ret_Type);
+               begin
+                  SI.Ret_Composite := RTI.Kind /= TK_Scalar;
+                  SI.Ret_Uncon_Arr := RTI.Kind = TK_Unconstrained_Array
+                    or else (RTI.Kind = TK_Constrained_Array and then RTI.Is_Dynamic);
+               end;
+            end if;
+            Ctx.Subps.Insert (Key, SI);
+            Ensure_Extern_Subp (Ctx, Def, SI);
+         end;
+      end if;
+      return SI;
+   end Resolve_Or_Register_Subp;
+
    function Cleanup_Depth (Ctx : Context) return Natural is
    begin
       return Natural (Ctx.Cleanups.Length);
@@ -2610,5 +2831,19 @@ package body Cg_State is
          Emit_Inst (Ctx.E, "stackrestore " & To_String (SP_Reg));
       end if;
    end Emit_Unwind_To;
+
+   function Gen_Env_Key (Tag : String; Key : Unsigned_32) return Unsigned_64 is
+      H : Unsigned_64 := 16#CBF2_9CE4_8422_2325#;
+   begin
+      for C of Tag loop
+         H := (H xor Unsigned_64 (Character'Pos (C))) * 16#0000_0100_0000_01B3#;
+      end loop;
+      H := (H xor 16#3A#) * 16#0000_0100_0000_01B3#;
+      H := (H xor Unsigned_64 (Key)) * 16#0000_0100_0000_01B3#;
+      if H = 0 then
+         H := 1;
+      end if;
+      return H;
+   end Gen_Env_Key;
 
 end Cg_State;

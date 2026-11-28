@@ -32,7 +32,7 @@ package body EXPRESO is
 	when CLASS_DESIGNATOR =>
 	    return D(SM_DEFN, NAME);
 	when others =>
-            QUIT("Get_Name_Defn: invalid parameter");
+	    return CONST_VOID;
 	end case;
     end GET_NAME_DEFN;
 
@@ -642,15 +642,11 @@ package body EXPRESO is
 		    declare
 			SBS: constant TREE := GET_BASE_STRUCT(SUBTYPE_SPEC);
 		    begin
-			if KIND(SUBTYPE_SPEC) = DN_ARRAY then
+			if SBS /= CONST_VOID and then KIND(SBS) = DN_INCOMPLETE
+			and then D(XD_FULL_TYPE_SPEC, SBS) = CONST_VOID then
 			    ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
-				  "Allocator subtype must be constrained");
-			elsif KIND(SUBTYPE_SPEC) not in CLASS_CONSTRAINED
-			and then SBS /= CONST_VOID
-			and then (KIND(SBS) = DN_RECORD or else KIND(SBS) in CLASS_PRIVATE_SPEC)
-			and then D(SM_DISCRIMINANT_S, SBS) /= CONST_VOID
-			and then not IS_EMPTY(LIST(D(SM_DISCRIMINANT_S, SBS)))
-			and then D(AS_EXP, HEAD(LIST(D(SM_DISCRIMINANT_S, SBS)))) = CONST_VOID then
+				  "Premature use of incomplete type in allocator");
+			elsif IS_UNCONSTRAINED_WITHOUT_DEFAULTS(SUBTYPE_SPEC) then
 			    ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
 				  "Allocator subtype must be constrained");
 			end if;
@@ -690,7 +686,8 @@ package body EXPRESO is
 	    return RESOLVE_ATTRIBUTE(EXP);
 
 	else
-            QUIT("Resolve_Range: Not a range");
+	    -- Error already reported during range evaluation
+	    return EXP;
 	end if;
     end RESOLVE_RANGE;
 
@@ -861,11 +858,7 @@ package body EXPRESO is
 		    ERROR(D(LX_SRCPOS, CONSTRAINT), "Range attribute type does not match subtype");
 		end if;
 		-- $$$$ is this right for a range attribute?
-		if KIND(NEW_TYPE_SPEC) in CLASS_PRIVATE_SPEC then
-		    NEW_TYPE_SPEC := D(SM_TYPE_SPEC, NEW_TYPE_SPEC);
-		elsif KIND(NEW_TYPE_SPEC) = DN_INCOMPLETE then
-		    NEW_TYPE_SPEC := D(XD_FULL_TYPE_SPEC, NEW_TYPE_SPEC);
-		end if;
+		NEW_TYPE_SPEC := UNWRAP_FULL_TYPE_SPEC(NEW_TYPE_SPEC);
 		D(SM_TYPE_SPEC, CONSTRAINT, NEW_TYPE_SPEC);
 
 		NEW_TYPE_SPEC := COPY_NODE(NEW_TYPE_SPEC);

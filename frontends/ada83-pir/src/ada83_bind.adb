@@ -32,7 +32,11 @@ procedure Ada83_Bind is
          "[--target=<triple>] [--emit-pir=<pir>] [--objs-out=<txt>] [--check-only] [--skip-checks]");
    end Print_Usage;
 
-   function Take_Opt_Arg (Opt_Name : String; Out_Val : out Unbounded_String) return Boolean is
+   function Take_Opt_Arg
+     (Opt_Name       : String;
+      Out_Val        : out Unbounded_String;
+      Allow_Empty    : Boolean := True) return Boolean
+   is
    begin
       if I + 1 > Ada.Command_Line.Argument_Count then
          Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada83_bind: missing value for " & Opt_Name);
@@ -41,7 +45,17 @@ procedure Ada83_Bind is
          return False;
       end if;
       I := I + 1;
-      Out_Val := To_Unbounded_String (Ada.Command_Line.Argument (I));
+      declare
+         Val : constant String := Ada.Command_Line.Argument (I);
+      begin
+         if not Allow_Empty and then Val'Length = 0 then
+            Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada83_bind: empty value for " & Opt_Name);
+            Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
+            Out_Val := Null_Unbounded_String;
+            return False;
+         end if;
+         Out_Val := To_Unbounded_String (Val);
+      end;
       return True;
    end Take_Opt_Arg;
 begin
@@ -58,7 +72,7 @@ begin
          elsif Arg = "--skip-checks" then
             Skip_Checks := True;
          elsif Arg = "--lib" then
-            if not Take_Opt_Arg ("--lib", Lib_Dir) then return; end if;
+            if not Take_Opt_Arg ("--lib", Lib_Dir, Allow_Empty => False) then return; end if;
          elsif Arg'Length >= 6 and then Arg (Arg'First .. Arg'First + 5) = "--lib=" then
             if Arg'Length = 6 then
                Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada83_bind: empty value for --lib=");
@@ -75,7 +89,7 @@ begin
          elsif Arg'Length >= 11 and then Arg (Arg'First .. Arg'First + 10) = "--main-obj=" then
             Main_Obj := To_Unbounded_String (Arg (Arg'First + 11 .. Arg'Last));
          elsif Arg = "--target" then
-            if not Take_Opt_Arg ("--target", Target_Triple) then return; end if;
+            if not Take_Opt_Arg ("--target", Target_Triple, Allow_Empty => False) then return; end if;
          elsif Arg'Length >= 9 and then Arg (Arg'First .. Arg'First + 8) = "--target=" then
             if Arg'Length = 9 then
                Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada83_bind: empty value for --target=");

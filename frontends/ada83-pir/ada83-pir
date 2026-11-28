@@ -6,6 +6,7 @@
 # Supports single-file, multi-file, persistent program libraries (-L),
 # separate compilation (-c), and pure-Ada LRM Chapter 10 binding (ada83_bind).
 set -euo pipefail
+unset CDPATH
 
 # Resolve symlinks on $0 so SCRIPT_DIR works even when invoked via a symlink
 SCRIPT_PATH="$0"
@@ -192,11 +193,9 @@ fi
 USE_SINGLE_DIRECT=0
 if [ "$EMIT_PIR" -eq 1 ] || [ "$EMIT_ASM" -eq 1 ] || [ "$DO_INTERP" -eq 1 ]; then
     USE_SINGLE_DIRECT=1
-elif [ -z "$LIB_DIR" ] && [ "$COMPILE_ONLY" -eq 0 ] && [ "$BIND_ONLY" -eq 0 ] && [ ${#SRCS[@]} -eq 1 ] && [ -z "$MAIN_UNIT" ]; then
-    USE_SINGLE_DIRECT=1
 fi
 
-# Run errphase safely under `set -euo pipefail` (no piped SIGPIPE, anchored to errphase output)
+# Run errphase safely under set -euo pipefail (no piped SIGPIPE, anchored to errphase output)
 check_diana_errors() {
     local err_log="$1"
     local rc=0
@@ -233,14 +232,15 @@ rollback_lib() {
         if [ -f "$WORK/ADA__LIB.CTL.bak" ]; then
             mv -f "$WORK/ADA__LIB.CTL.bak" "$WORK/ADA__LIB.CTL"
         fi
+        # P6-W8.2: Restore ADA__LIB.bak BEFORE UNITS.IDX.bak so ADA__LIB.bak never overwrites UNITS.IDX!
+        if [ -d "$WORK/ADA__LIB.bak" ]; then
+            rm -rf "$WORK/ADA__LIB"
+            mv -f "$WORK/ADA__LIB.bak" "$WORK/ADA__LIB"
+        fi
         if [ "$TX_HAD_IDX" -eq 1 ] && [ -f "$WORK/UNITS.IDX.bak" ]; then
             mv -f "$WORK/UNITS.IDX.bak" "$WORK/ADA__LIB/UNITS.IDX"
         elif [ "$TX_HAD_IDX" -eq 0 ]; then
             rm -f "$WORK/ADA__LIB/UNITS.IDX" "$WORK/UNITS.IDX.bak"
-        fi
-        if [ -d "$WORK/ADA__LIB.bak" ]; then
-            rm -rf "$WORK/ADA__LIB"
-            mv -f "$WORK/ADA__LIB.bak" "$WORK/ADA__LIB"
         fi
         echo "$TX_PREV_SEQ" > "$SEQ_FILE"
         rm -f "$WORK/objs/unit_${TX_CUR_SEQ}.pir" "$WORK/objs/unit_${TX_CUR_SEQ}.o" \
@@ -250,6 +250,7 @@ rollback_lib() {
 }
 
 if [ -n "$LIB_DIR" ]; then
+    trap 'rollback_lib' EXIT
     trap 'rollback_lib; exit 130' INT
     trap 'rollback_lib; exit 143' TERM
 fi
