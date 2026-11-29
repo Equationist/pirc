@@ -209,7 +209,10 @@ test-windows: $(BIN_SAN)
 test-freebsd: $(BIN_SAN)
 	bash tests/run_freebsd_tests.sh ./$(BIN_SAN)
 
-test-san: $(BIN_SAN) $(TEST_M0_SAN) $(TEST_M1_SAN) test-roundtrip test-verifier-neg test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-arm32 test-i386 test-windows test-freebsd
+test-openbsd: $(BIN_SAN)
+	bash tests/run_openbsd_tests.sh ./$(BIN_SAN)
+
+test-san: $(BIN_SAN) $(TEST_M0_SAN) $(TEST_M1_SAN) test-roundtrip test-verifier-neg test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-arm32 test-i386 test-windows test-freebsd test-openbsd
 	./$(TEST_M0_SAN)
 	./$(TEST_M1_SAN)
 	./$(BIN_SAN) --version
@@ -258,7 +261,8 @@ test: $(BIN) test-m0 test-m1
 	sh tests/run_i386_tests.sh ./$(BIN)
 	bash tests/run_windows_tests.sh ./$(BIN)
 	bash tests/run_freebsd_tests.sh ./$(BIN)
-	@echo "ALL M0-M8 + RV32 + RV64 + PPC32 + PPC64 + AVR + MSP430 + M68K + SPARC32 + SPARC64 + MIPS32 + MIPS64 + S390X + LOONGARCH64 + THUMB2 + ARM32 + I386 + WINDOWS + FREEBSD TESTS PASSED"
+	bash tests/run_openbsd_tests.sh ./$(BIN)
+	@echo "ALL M0-M8 + RV32 + RV64 + PPC32 + PPC64 + AVR + MSP430 + M68K + SPARC32 + SPARC64 + MIPS32 + MIPS64 + S390X + LOONGARCH64 + THUMB2 + ARM32 + I386 + WINDOWS + FREEBSD + OPENBSD TESTS PASSED"
 
 bench: $(BIN)
 	PIRC=./$(BIN) bash tests/benchmarks/run_benchmarks.sh

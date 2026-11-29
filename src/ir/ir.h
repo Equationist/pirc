@@ -619,11 +619,12 @@ typedef enum {
     PIR_OS_MACOS,
     PIR_OS_WINDOWS,
     PIR_OS_FREEBSD,
+    PIR_OS_OPENBSD,
     PIR_OS_BAREMETAL
 } PirOs;
 
 static inline bool pir_os_is_elf_unix(PirOs os) {
-    return os == PIR_OS_LINUX || os == PIR_OS_FREEBSD;
+    return os == PIR_OS_LINUX || os == PIR_OS_FREEBSD || os == PIR_OS_OPENBSD;
 }
 
 typedef struct {

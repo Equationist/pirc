@@ -12,6 +12,7 @@
 
 static PirOs elf_os_from_triple(const char *triple) {
     if (strstr(triple, "freebsd") != NULL) return PIR_OS_FREEBSD;
+    if (strstr(triple, "openbsd") != NULL) return PIR_OS_OPENBSD;
     if (strstr(triple, "linux") != NULL)   return PIR_OS_LINUX;
     return PIR_OS_BAREMETAL;
 }
@@ -36,6 +37,9 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
         strcmp(triple, "x86_64-unknown-freebsd") == 0 ||
         strcmp(triple, "amd64-unknown-freebsd") == 0 ||
         strcmp(triple, "x86_64-freebsd") == 0 ||
+        strcmp(triple, "x86_64-unknown-openbsd") == 0 ||
+        strcmp(triple, "amd64-unknown-openbsd") == 0 ||
+        strcmp(triple, "x86_64-openbsd") == 0 ||
         strcmp(triple, "x86_64-apple-darwin") == 0) {
         out->arch           = PIR_ARCH_X86_64;
         out->os             = strstr(triple, "darwin") ? PIR_OS_MACOS : elf_os_from_triple(triple);
@@ -79,7 +83,10 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
         strcmp(triple, "aarch64-linux-gnu") == 0 ||
         strcmp(triple, "aarch64-unknown-freebsd") == 0 ||
         strcmp(triple, "arm64-unknown-freebsd") == 0 ||
-        strcmp(triple, "aarch64-freebsd") == 0) {
+        strcmp(triple, "aarch64-freebsd") == 0 ||
+        strcmp(triple, "aarch64-unknown-openbsd") == 0 ||
+        strcmp(triple, "arm64-unknown-openbsd") == 0 ||
+        strcmp(triple, "aarch64-openbsd") == 0) {
         out->arch           = PIR_ARCH_ARM64;
         out->os             = elf_os_from_triple(triple);
         out->ptr_bytes      = 8u;
@@ -122,7 +129,9 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
         strcmp(triple, "riscv64-unknown-linux-gnu") == 0 ||
         strcmp(triple, "riscv64-linux-gnu") == 0 ||
         strcmp(triple, "riscv64-unknown-freebsd") == 0 ||
-        strcmp(triple, "riscv64-freebsd") == 0) {
+        strcmp(triple, "riscv64-freebsd") == 0 ||
+        strcmp(triple, "riscv64-unknown-openbsd") == 0 ||
+        strcmp(triple, "riscv64-openbsd") == 0) {
         out->arch               = PIR_ARCH_RV64;
         out->os                 = elf_os_from_triple(triple);
         out->ptr_bytes          = 8u;
@@ -161,6 +170,8 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
         strcmp(triple, "powerpc64le-linux-gnu") == 0 ||
         strcmp(triple, "powerpc64le-unknown-freebsd") == 0 ||
         strcmp(triple, "ppc64le-unknown-freebsd") == 0 ||
+        strcmp(triple, "powerpc64le-unknown-openbsd") == 0 ||
+        strcmp(triple, "ppc64le-unknown-openbsd") == 0 ||
         strcmp(triple, "powerpc64le-unknown-elf") == 0 ||
         strcmp(triple, "powerpc64le-none-elf") == 0 ||
         strcmp(triple, "ppc64le-unknown-linux-gnu") == 0 ||
@@ -297,6 +308,7 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
         strcmp(triple, "sparc64-unknown-linux-gnu") == 0 ||
         strcmp(triple, "sparc64-linux-gnu") == 0 ||
         strcmp(triple, "sparc64-unknown-freebsd") == 0 ||
+        strcmp(triple, "sparc64-unknown-openbsd") == 0 ||
         strcmp(triple, "sparc64") == 0 ||
         strcmp(triple, "sparcv9") == 0) {
         out->arch               = PIR_ARCH_SPARC64;
@@ -426,12 +438,16 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
         strcmp(triple, "armv7-unknown-freebsd") == 0 ||
         strcmp(triple, "armv7-unknown-freebsd-eabihf") == 0 ||
         strcmp(triple, "arm-unknown-freebsd") == 0 ||
+        strcmp(triple, "armv7-unknown-openbsd") == 0 ||
+        strcmp(triple, "arm-unknown-openbsd") == 0 ||
         strcmp(triple, "armv7-unknown-eabi") == 0 ||
         strcmp(triple, "armv7-none-eabi") == 0 ||
         strcmp(triple, "arm-unknown-eabi") == 0 ||
         strcmp(triple, "arm-none-eabi") == 0 ||
         strcmp(triple, "armv7-unknown-linux-gnueabi") == 0) {
-        bool is_hf = (strstr(triple, "eabihf") != NULL || strstr(triple, "freebsd") != NULL);
+        bool is_hf = (strstr(triple, "eabihf") != NULL ||
+                      strstr(triple, "freebsd") != NULL ||
+                      strstr(triple, "openbsd") != NULL);
         out->arch               = PIR_ARCH_ARM32;
         out->os                 = elf_os_from_triple(triple);
         out->ptr_bytes          = 4u;
@@ -456,7 +472,9 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
         strcmp(triple, "i386-linux-gnu") == 0 ||
         strcmp(triple, "i686-linux-gnu") == 0 ||
         strcmp(triple, "i386-unknown-freebsd") == 0 ||
-        strcmp(triple, "i686-unknown-freebsd") == 0) {
+        strcmp(triple, "i686-unknown-freebsd") == 0 ||
+        strcmp(triple, "i386-unknown-openbsd") == 0 ||
+        strcmp(triple, "i686-unknown-openbsd") == 0) {
         out->arch               = PIR_ARCH_I386;
         out->os                 = elf_os_from_triple(triple);
         out->ptr_bytes          = 4u;

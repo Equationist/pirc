@@ -187,7 +187,8 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
             }
             char target_flag[128];
             snprintf(target_flag, sizeof(target_flag), "--target=%s",
-                     (target->os == PIR_OS_FREEBSD) ? target->triple : "powerpc64le-unknown-linux-gnu");
+                     (target->os == PIR_OS_FREEBSD || target->os == PIR_OS_OPENBSD)
+                     ? target->triple : "powerpc64le-unknown-linux-gnu");
             execlp(ppc_cc, ppc_cc, target_flag, "-mcpu=pwr8",
                    "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
         } else if (target && target->arch == PIR_ARCH_AVR) {
@@ -246,7 +247,7 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
             char target_flag[128];
             snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
             if (target->caps.has_hw_fp) {
-                if (target->os == PIR_OS_FREEBSD) {
+                if (target->os == PIR_OS_FREEBSD || target->os == PIR_OS_OPENBSD) {
                     execlp(arm_cc, arm_cc, target_flag, "-march=armv7-a", "-mfpu=vfpv3-d16",
                            "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
                 } else {
@@ -349,7 +350,8 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
             snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
             execlp(la_cc, la_cc, target_flag, "-mabi=lp64d", "-fno-pic",
                    "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-        } else if (target && (target->os == PIR_OS_WINDOWS || target->os == PIR_OS_FREEBSD)) {
+        } else if (target && (target->os == PIR_OS_WINDOWS || target->os == PIR_OS_FREEBSD ||
+                              target->os == PIR_OS_OPENBSD)) {
             const char *cross_cc = getenv(target->os == PIR_OS_WINDOWS ? "PIRC_WIN_CC" : "PIRC_BSD_CC");
             if (!cross_cc || !cross_cc[0]) {
                 if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
