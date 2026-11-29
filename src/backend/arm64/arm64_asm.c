@@ -485,7 +485,7 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                     fprintf(out, "\tadd %s, %s, ", r0, r0); a64_emit_sym(out, target, name); fputs("@PAGEOFF\n", out);
                 }
             } else {
-                if (use_got) {
+                if (use_got && pir_asm_obj_format(target) != PIR_OBJ_COFF) {
                     fprintf(out, "\tadrp %s, :got:", r0); a64_emit_sym(out, target, name); fputc('\n', out);
                     fprintf(out, "\tldr %s, [%s, :got_lo12:", r0, r0); a64_emit_sym(out, target, name); fputs("]\n", out);
                 } else {
@@ -504,6 +504,15 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                 fputs("\tldr x0, [x0, ", out); a64_emit_sym(out, target, name); fputs("@TLVPPAGEOFF]\n", out);
                 fprintf(out, "\tldr x8, [x0]\n");
                 fprintf(out, "\tblr x8\n");
+            } else if (pir_asm_obj_format(target) == PIR_OBJ_COFF) {
+                /* Windows ARM64 implicit TLS via TEB [x18, #0x58] + _tls_index + SECREL12 */
+                fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, 8u);
+                fputs("\tadrp x16, _tls_index\n", out);
+                fputs("\tldr w16, [x16, :lo12:_tls_index]\n", out);
+                fputs("\tldr x17, [x18, #88]\n", out);
+                fputs("\tldr x16, [x17, x16, lsl #3]\n", out);
+                fputs("\tadd x16, x16, :secrel_hi12:", out); a64_emit_sym(out, target, name); fputc('\n', out);
+                fprintf(out, "\tadd %s, x16, :secrel_lo12:", r0); a64_emit_sym(out, target, name); fputc('\n', out);
             } else if (ins->ops[1].u.sym.use_got) {
                 /* Linux ELF initial-exec TLS for extern/weak symbols */
                 fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, 8u);
@@ -1133,17 +1142,16 @@ void pir_arm64_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSp
 
 bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
                           FILE *out, PirDiag *diag) {
-    if ((target->arch != PIR_ARCH_ARM64 && target->arch != PIR_ARCH_X86_64 &&
-         target->arch != PIR_ARCH_RV32 && target->arch != PIR_ARCH_RV64 &&
-         target->arch != PIR_ARCH_PPC32 && target->arch != PIR_ARCH_PPC64 &&
-         target->arch != PIR_ARCH_AVR &&
-         target->arch != PIR_ARCH_MSP430 && target->arch != PIR_ARCH_M68K &&
-         target->arch != PIR_ARCH_SPARC32 && target->arch != PIR_ARCH_SPARC64 &&
-         target->arch != PIR_ARCH_MIPS32 && target->arch != PIR_ARCH_MIPS64 &&
-         target->arch != PIR_ARCH_S390X && target->arch != PIR_ARCH_LOONGARCH64 &&
-         target->arch != PIR_ARCH_THUMB2 && target->arch != PIR_ARCH_ARM32 &&
-         target->arch != PIR_ARCH_I386) ||
-        target->os == PIR_OS_WINDOWS) {
+    if (target->arch != PIR_ARCH_ARM64 && target->arch != PIR_ARCH_X86_64 &&
+        target->arch != PIR_ARCH_RV32 && target->arch != PIR_ARCH_RV64 &&
+        target->arch != PIR_ARCH_PPC32 && target->arch != PIR_ARCH_PPC64 &&
+        target->arch != PIR_ARCH_AVR &&
+        target->arch != PIR_ARCH_MSP430 && target->arch != PIR_ARCH_M68K &&
+        target->arch != PIR_ARCH_SPARC32 && target->arch != PIR_ARCH_SPARC64 &&
+        target->arch != PIR_ARCH_MIPS32 && target->arch != PIR_ARCH_MIPS64 &&
+        target->arch != PIR_ARCH_S390X && target->arch != PIR_ARCH_LOONGARCH64 &&
+        target->arch != PIR_ARCH_THUMB2 && target->arch != PIR_ARCH_ARM32 &&
+        target->arch != PIR_ARCH_I386) {
         pir_diag_error(diag, 0u, 0u,
                        "native assembly emission for target '%s' is not supported",
                        target->triple);

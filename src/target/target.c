@@ -37,8 +37,27 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
         out->caps.max_simd_bits = 128u;
         return true;
     }
-    if (strcmp(triple, "x86_64-pc-windows-msvc") == 0) {
+    if (strcmp(triple, "x86_64-pc-windows-msvc") == 0 ||
+        strcmp(triple, "x86_64-w64-mingw32") == 0 ||
+        strcmp(triple, "x86_64-pc-windows-gnu") == 0 ||
+        strcmp(triple, "x86_64-windows-msvc") == 0 ||
+        strcmp(triple, "x86_64-windows-gnu") == 0) {
         out->arch           = PIR_ARCH_X86_64;
+        out->os             = PIR_OS_WINDOWS;
+        out->ptr_bytes      = 8u;
+        out->is_big_endian  = false;
+        out->va_list_size   = 8u;
+        out->va_list_align  = 8u;
+        out->caps.max_simd_bits = 128u;
+        return true;
+    }
+    if (strcmp(triple, "aarch64-pc-windows-msvc") == 0 ||
+        strcmp(triple, "aarch64-w64-mingw32") == 0 ||
+        strcmp(triple, "aarch64-pc-windows-gnu") == 0 ||
+        strcmp(triple, "arm64-pc-windows-msvc") == 0 ||
+        strcmp(triple, "aarch64-windows-msvc") == 0 ||
+        strcmp(triple, "aarch64-windows-gnu") == 0) {
+        out->arch           = PIR_ARCH_ARM64;
         out->os             = PIR_OS_WINDOWS;
         out->ptr_bytes      = 8u;
         out->is_big_endian  = false;
@@ -603,7 +622,7 @@ bool pir_target_section_is_nobits(const PirTargetSpec *target, const char *sec) 
         }
         return false;
     }
-    if (target->os == PIR_OS_WINDOWS) return false;
+    if (target->os == PIR_OS_WINDOWS) return strcmp(sec, ".bss") == 0;
     return strcmp(sec, ".bss") == 0 || strcmp(sec, ".tbss") == 0;
 }
 
@@ -889,13 +908,14 @@ void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
         out->is_indirect = true;
     }
     if ((target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_LOONGARCH64 ||
-         target->arch == PIR_ARCH_SPARC64) &&
+         target->arch == PIR_ARCH_SPARC64 || target->arch == PIR_ARCH_THUMB2 ||
+         target->arch == PIR_ARCH_ARM32) &&
         is_buf && !out->is_empty && out->size > 16u) {
         out->is_indirect = true;
     }
 
     bool is_sysv_x64    = (target->arch == PIR_ARCH_X86_64 && target->os != PIR_OS_WINDOWS);
-    bool is_aapcs64_lin = (target->arch == PIR_ARCH_ARM64  && target->os != PIR_OS_MACOS);
+    bool is_aapcs64_lin = (target->arch == PIR_ARCH_ARM64  && target->os != PIR_OS_MACOS && target->os != PIR_OS_WINDOWS);
     bool is_darwin_a64  = (target->arch == PIR_ARCH_ARM64  && target->os == PIR_OS_MACOS);
 
     if (is_sysv_x64) {

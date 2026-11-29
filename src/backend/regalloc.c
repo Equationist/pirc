@@ -55,6 +55,14 @@ static const MPReg X64_GP_REGS[] = {
 };
 #define NUM_X64_GP_REGS ((uint32_t)(sizeof(X64_GP_REGS) / sizeof(X64_GP_REGS[0])))
 
+static const MPReg X64_WIN_GP_REGS[] = {
+    /* Win64 caller-saved first (r10, r11 reserved scratch) */
+    X64_RAX, X64_RCX, X64_RDX, X64_R8, X64_R9,
+    /* Win64 callee-saved (rdi, rsi are callee-saved; r15 reserved as 3rd spill scratch) */
+    X64_RBX, X64_RSI, X64_RDI, X64_R12, X64_R13, X64_R14
+};
+#define NUM_X64_WIN_GP_REGS ((uint32_t)(sizeof(X64_WIN_GP_REGS) / sizeof(X64_WIN_GP_REGS[0])))
+
 static const MPReg X64_FP_REGS[] = {
     /* All xmm0..xmm12 are caller-saved on SysV AMD64 (xmm13..xmm15 reserved scratch) */
     X64_XMM(0), X64_XMM(1), X64_XMM(2),  X64_XMM(3),  X64_XMM(4),
@@ -264,7 +272,8 @@ static const MPReg S390_FP_REGS[] = {
 };
 #define NUM_S390_FP_REGS ((uint32_t)(sizeof(S390_FP_REGS) / sizeof(S390_FP_REGS[0])))
 
-static bool is_callee_saved_gp(PirArch arch, MPReg p) {
+static bool is_callee_saved_gp(const PirTargetSpec *target, MPReg p) {
+    PirArch arch = target->arch;
     if (arch == PIR_ARCH_SPARC32 || arch == PIR_ARCH_SPARC64) {
         return false; /* Register windows save %l* and %i* automatically via save/restore */
     }
@@ -275,6 +284,10 @@ static bool is_callee_saved_gp(PirArch arch, MPReg p) {
         return p >= S390_GP(6u) && p <= S390_GP(13u);
     }
     if (arch == PIR_ARCH_X86_64) {
+        if (target->os == PIR_OS_WINDOWS) {
+            return p == X64_RBX || p == X64_RSI || p == X64_RDI ||
+                   p == X64_R12 || p == X64_R13 || p == X64_R14 || p == X64_R15;
+        }
         return p == X64_RBX || p == X64_R12 || p == X64_R13 || p == X64_R14 || p == X64_R15;
     }
     if (arch == PIR_ARCH_I386) {
@@ -301,8 +314,15 @@ static bool is_callee_saved_gp(PirArch arch, MPReg p) {
     return p >= A64_GP(19) && p <= A64_GP(28);
 }
 
-static bool is_callee_saved_fp(PirArch arch, MPReg p) {
-    if (arch == PIR_ARCH_X86_64 || arch == PIR_ARCH_I386 ||
+static bool is_callee_saved_fp(const PirTargetSpec *target, MPReg p) {
+    PirArch arch = target->arch;
+    if (arch == PIR_ARCH_X86_64) {
+        if (target->os == PIR_OS_WINDOWS) {
+            return p >= X64_XMM(6) && p <= X64_XMM(15);
+        }
+        return false;
+    }
+    if (arch == PIR_ARCH_I386 ||
         arch == PIR_ARCH_AVR || arch == PIR_ARCH_MSP430 ||
         arch == PIR_ARCH_SPARC32 || arch == PIR_ARCH_SPARC64) {
         return false;
@@ -332,10 +352,16 @@ static bool is_callee_saved_fp(PirArch arch, MPReg p) {
     return p >= A64_FP(8) && p <= A64_FP(15);
 }
 
-static void get_reg_pool(PirArch arch, MRegClass rc, const MPReg **out_pool, uint32_t *out_len) {
+static void get_reg_pool(const PirTargetSpec *target, MRegClass rc, const MPReg **out_pool, uint32_t *out_len) {
+    PirArch arch = target->arch;
     if (arch == PIR_ARCH_X86_64) {
-        *out_pool = (rc == MREG_CLASS_GP) ? X64_GP_REGS : X64_FP_REGS;
-        *out_len  = (rc == MREG_CLASS_GP) ? NUM_X64_GP_REGS : NUM_X64_FP_REGS;
+        if (target->os == PIR_OS_WINDOWS) {
+            *out_pool = (rc == MREG_CLASS_GP) ? X64_WIN_GP_REGS : X64_FP_REGS;
+            *out_len  = (rc == MREG_CLASS_GP) ? NUM_X64_WIN_GP_REGS : NUM_X64_FP_REGS;
+        } else {
+            *out_pool = (rc == MREG_CLASS_GP) ? X64_GP_REGS : X64_FP_REGS;
+            *out_len  = (rc == MREG_CLASS_GP) ? NUM_X64_GP_REGS : NUM_X64_FP_REGS;
+        }
     } else if (arch == PIR_ARCH_I386) {
         *out_pool = (rc == MREG_CLASS_GP) ? I386_GP_REGS : I386_FP_REGS;
         *out_len  = (rc == MREG_CLASS_GP) ? NUM_I386_GP_REGS : NUM_I386_FP_REGS;
@@ -381,10 +407,10 @@ static void get_reg_pool(PirArch arch, MRegClass rc, const MPReg **out_pool, uin
     }
 }
 
-static bool is_allocatable_preg(PirArch arch, MRegClass rc, MPReg p) {
+static bool is_allocatable_preg(const PirTargetSpec *target, MRegClass rc, MPReg p) {
     const MPReg *pool = NULL;
     uint32_t len = 0u;
-    get_reg_pool(arch, rc, &pool, &len);
+    get_reg_pool(target, rc, &pool, &len);
     for (uint32_t i = 0u; i < len; ++i) {
         if (pool[i] == p) return true;
     }
@@ -642,12 +668,19 @@ static void compute_intervals(const MFunc *mf, LiveInterval *v_ivs,
             if (ins->is_call) {
                 iv_add_range(call_iv, pos, pos + 1u);
                 if (mf->target->arch == PIR_ARCH_X86_64) {
-                    static const MPReg X64_CALL_CLOB_GP[] = {
+                    static const MPReg X64_SYSV_CLOB_GP[] = {
                         X64_RAX, X64_RCX, X64_RDX, X64_RSI, X64_RDI,
                         X64_R8,  X64_R9,  X64_R10, X64_R11
                     };
-                    for (uint32_t ci = 0u; ci < sizeof(X64_CALL_CLOB_GP) / sizeof(X64_CALL_CLOB_GP[0]); ++ci) {
-                        MPReg p = X64_CALL_CLOB_GP[ci];
+                    static const MPReg X64_WIN_CLOB_GP[] = {
+                        X64_RAX, X64_RCX, X64_RDX,
+                        X64_R8,  X64_R9,  X64_R10, X64_R11
+                    };
+                    bool is_win = (mf->target->os == PIR_OS_WINDOWS);
+                    const MPReg *clob_gp = is_win ? X64_WIN_CLOB_GP : X64_SYSV_CLOB_GP;
+                    uint32_t clob_gp_n   = is_win ? 7u : 9u;
+                    for (uint32_t ci = 0u; ci < clob_gp_n; ++ci) {
+                        MPReg p = clob_gp[ci];
                         if ((preg_live & (UINT64_C(1) << p)) != 0u) {
                             uint32_t end_p = preg_use_end[p] > pos ? preg_use_end[p] : (pos + 1u);
                             iv_add_range(&fixed_ivs[p], pos, end_p);
@@ -656,7 +689,8 @@ static void compute_intervals(const MFunc *mf, LiveInterval *v_ivs,
                             iv_add_range(&fixed_ivs[p], pos, pos + 1u);
                         }
                     }
-                    for (uint32_t r = 0u; r < 16u; ++r) {
+                    uint32_t clob_xmm_n = is_win ? 6u : 16u;
+                    for (uint32_t r = 0u; r < clob_xmm_n; ++r) {
                         MPReg p = X64_XMM(r);
                         if ((preg_live & (UINT64_C(1) << p)) != 0u) {
                             uint32_t end_p = preg_use_end[p] > pos ? preg_use_end[p] : (pos + 1u);
@@ -1050,7 +1084,7 @@ static void run_linear_scan_class(MFunc *mf, MRegClass rc, LiveInterval *v_ivs,
     PirArch arch = mf->target->arch;
     const MPReg *pool = NULL;
     uint32_t pool_len = 0u;
-    get_reg_pool(arch, rc, &pool, &pool_len);
+    get_reg_pool(mf->target, rc, &pool, &pool_len);
     if (pool_len == 0u) return;
     uint32_t nv = mf->vregs.len;
 
@@ -1137,7 +1171,7 @@ static void run_linear_scan_class(MFunc *mf, MRegClass rc, LiveInterval *v_ivs,
             if (inter < free_until[p]) free_until[p] = inter;
             /* On AAPCS64, d8..d15 only preserve low 64 bits across calls!
              * 128-bit NEON vectors CANNOT survive calls in v8..v15. */
-            if (is_128_vec && is_callee_saved_fp(arch, p) && call_inter < free_until[p]) {
+            if (is_128_vec && arch == PIR_ARCH_ARM64 && is_callee_saved_fp(mf->target, p) && call_inter < free_until[p]) {
                 free_until[p] = call_inter;
             }
         }
@@ -1145,7 +1179,7 @@ static void run_linear_scan_class(MFunc *mf, MRegClass rc, LiveInterval *v_ivs,
         /* 4. Try hint register first, then first free register in pool order (caller-saved first). */
         MPReg chosen = MREG_NONE;
         MPReg hint = mf->vregs.data[cur_v].hint_preg;
-        if (hint != MREG_NONE && is_allocatable_preg(arch, rc, hint) && free_until[hint] >= cur_e) {
+        if (hint != MREG_NONE && is_allocatable_preg(mf->target, rc, hint) && free_until[hint] >= cur_e) {
             chosen = hint;
         }
         if (chosen == MREG_NONE) {
@@ -1176,7 +1210,7 @@ static void run_linear_scan_class(MFunc *mf, MRegClass rc, LiveInterval *v_ivs,
             if (av_end <= max_end) continue;
             /* Verify p has no fixed/inactive conflict with cur */
             if (iv_next_intersect(cur, &fixed_ivs[p]) < cur_e) continue;
-            if (is_128_vec && is_callee_saved_fp(arch, p) && call_inter < cur_e) continue;
+            if (is_128_vec && arch == PIR_ARCH_ARM64 && is_callee_saved_fp(mf->target, p) && call_inter < cur_e) continue;
             bool clash = false;
             for (uint32_t k = 0u; k < ninactive; ++k) {
                 if (v_ivs[inactive[k]].assigned == p &&
@@ -1441,7 +1475,7 @@ static void lower_pcopy_bundle(const MFunc *mf, const MPCopyBundle *pc,
                   : (arch == PIR_ARCH_PPC32 || arch == PIR_ARCH_PPC64) ? PPC_SCRATCH_GP1
                   : (arch == PIR_ARCH_AVR)    ? AVR_SCRATCH_GP1
                   : (arch == PIR_ARCH_MSP430) ? MSP_SCRATCH_GP1
-                  : (arch == PIR_ARCH_THUMB2 || arch == PIR_ARCH_ARM32) ? T2_SCRATCH_GP1 : A64_SCRATCH_GP2;
+                  : (arch == PIR_ARCH_THUMB2 || arch == PIR_ARCH_ARM32) ? T2_SCRATCH_GP2 : A64_SCRATCH_GP2;
     MPReg cyc_fp  = (arch == PIR_ARCH_X86_64) ? X64_SCRATCH_FP2
                   : (arch == PIR_ARCH_I386)   ? I386_SCRATCH_FP2
                   : (arch == PIR_ARCH_M68K)   ? M68K_SCRATCH_FP2
@@ -1740,7 +1774,7 @@ static bool rewrite_blocks(MFunc *mf, PirDiag *diag) {
                         ((is_i386 || is_s390x) && is_gp)) {
                         mf->used_callee_gp_mask |= (1u << mreg_num(mapped_p[m]));
                     }
-                    if ((is_ppc64 || is_s390x) && !is_gp) {
+                    if ((is_ppc64 || is_s390x || (is_x64 && mf->target->os == PIR_OS_WINDOWS)) && !is_gp) {
                         mf->used_callee_fp_mask |= (1u << mreg_num(mapped_p[m]));
                     }
                 }
@@ -2010,9 +2044,9 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
         } else {
             vi->assigned_preg = v_ivs[v].assigned;
             vi->spill_slot    = -1;
-            if (is_callee_saved_gp(mf->target->arch, vi->assigned_preg)) {
+            if (is_callee_saved_gp(mf->target, vi->assigned_preg)) {
                 mf->used_callee_gp_mask |= (1u << mreg_num(vi->assigned_preg));
-            } else if (is_callee_saved_fp(mf->target->arch, vi->assigned_preg)) {
+            } else if (is_callee_saved_fp(mf->target, vi->assigned_preg)) {
                 mf->used_callee_fp_mask |= (1u << mreg_num(vi->assigned_preg));
             }
         }
@@ -2021,11 +2055,12 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
     bool ok = rewrite_blocks(mf, diag);
 
     /* Ensure any explicit callee-saved physical register defs (AVR call args in r8..r17,
-     * Thumb-2 callee-saved scratch regs r10/r11/d13..d15) are recorded so the frame pass saves them. */
+     * Thumb-2/M68k/s390x/Win64 callee-saved scratch regs) are recorded so the frame pass saves them. */
     bool is_t2_arch = (mf->target && (mf->target->arch == PIR_ARCH_THUMB2 ||
                                       mf->target->arch == PIR_ARCH_ARM32 ||
                                       mf->target->arch == PIR_ARCH_M68K ||
-                                      mf->target->arch == PIR_ARCH_S390X));
+                                      mf->target->arch == PIR_ARCH_S390X ||
+                                      (mf->target->arch == PIR_ARCH_X86_64 && mf->target->os == PIR_OS_WINDOWS)));
     if (ok && (is_avr_arch || is_t2_arch)) {
         for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
             const MBlock *blk = &mf->blocks.data[b];
@@ -2034,9 +2069,9 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
                 for (uint8_t k = 0u; k < ins->op_count; ++k) {
                     if (ins->ops[k].kind == MOP_PREG && ins->ops[k].is_def) {
                         MPReg p = ins->ops[k].u.preg;
-                        if (is_callee_saved_gp(mf->target->arch, p)) {
+                        if (is_callee_saved_gp(mf->target, p)) {
                             mf->used_callee_gp_mask |= (1u << mreg_num(p));
-                        } else if (is_callee_saved_fp(mf->target->arch, p)) {
+                        } else if (is_callee_saved_fp(mf->target, p)) {
                             mf->used_callee_fp_mask |= (1u << mreg_num(p));
                         }
                     }

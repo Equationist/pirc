@@ -1233,27 +1233,35 @@ static const MPReg SYSV_GP_ARGS[6] = {
     X64_RDI, X64_RSI, X64_RDX, X64_RCX, X64_R8, X64_R9
 };
 
+static const MPReg WIN64_GP_ARGS[4] = {
+    X64_RCX, X64_RDX, X64_R8, X64_R9
+};
+
 typedef struct {
     bool     is_reg;
     bool     is_stack_byval;
     MPReg    preg;
+    MPReg    win64_va_gp_mirror;
     int64_t  stack_off;
     uint8_t  mem_bytes;
     uint64_t byval_size;
     bool     promote_f32_to_f64;
 } X64ArgLoc;
 
-static void plan_call_args_x64(const PirType *arg_tys, const uint32_t *arg_aligns,
+static void plan_call_args_x64(const PirTargetSpec *target,
+                               const PirType *arg_tys, const uint32_t *arg_aligns,
                                const uint64_t *byval_sizes, const uint32_t *byval_aligns,
                                const bool *force_stack,
                                uint32_t arg_count, bool is_variadic, uint32_t fixed_count,
                                X64ArgLoc *locs, uint64_t *out_stack_bytes,
                                uint32_t *out_gp_used, uint32_t *out_fp_used) {
+    bool is_win64 = (target && target->os == PIR_OS_WINDOWS);
     uint32_t gp = 0u, fp = 0u;
-    uint64_t st_off = 0u;
+    uint64_t st_off = is_win64 ? 32u : 0u;
 
     for (uint32_t i = 0u; i < arg_count; ++i) {
         memset(&locs[i], 0, sizeof(locs[i]));
+        locs[i].win64_va_gp_mirror = MREG_NONE;
         PirType ty = arg_tys[i];
         bool is_va_arg = is_variadic && (i >= fixed_count);
 
@@ -1277,6 +1285,34 @@ static void plan_call_args_x64(const PirType *arg_tys, const uint32_t *arg_align
             locs[i].promote_f32_to_f64 = true;
             locs[i].mem_bytes = 8u;
             mb = 8u;
+        }
+
+        if (is_win64) {
+            /* Win64: unified 4-slot register file (rcx/xmm0, rdx/xmm1, r8/xmm2, r9/xmm3)
+             * + 32-byte home/shadow space at [rsp+0..31]; overflow args start at [rsp+32]. */
+            if (gp < 4u) {
+                locs[i].is_reg = true;
+                if (is_fp) {
+                    locs[i].preg = X64_XMM(gp);
+                    if (is_variadic) {
+                        /* Win64 variadic rule: FP args in slots 0..3 must be mirrored in GP reg too. */
+                        locs[i].win64_va_gp_mirror = WIN64_GP_ARGS[gp];
+                    }
+                    fp++;
+                } else {
+                    locs[i].preg = WIN64_GP_ARGS[gp];
+                }
+                gp++;
+            } else {
+                uint64_t al = (mb > 8u) ? (uint64_t)mb : 8u;
+                if (arg_aligns && arg_aligns[i] > al) al = arg_aligns[i];
+                uint64_t sz = (mb > 8u) ? (uint64_t)mb : 8u;
+                st_off = align_up_u64(st_off, al);
+                locs[i].is_reg    = false;
+                locs[i].stack_off = (int64_t)st_off;
+                st_off += sz;
+            }
+            continue;
         }
 
         bool forced = (force_stack && force_stack[i]);
@@ -1365,8 +1401,9 @@ static void emit_call_inst(X64ISelCtx *c, const PirInst *inst, uint32_t loc) {
     c->mf->has_calls = true;
 
     /* Native compiler-rt adapter for __divti3 / __udivti3 / __modti3 / __umodti3:
-     * SysV AMD64 passes (alo, ahi, blo, bhi) in (rdi, rsi, rdx, rcx) and returns (lo=rax, hi=rdx). */
-    if (!is_ind && inst->operands[0].kind == PIR_OPER_SYM &&
+     * SysV AMD64 passes (alo, ahi, blo, bhi) in (rdi, rsi, rdx, rcx) and returns (lo=rax, hi=rdx).
+     * On Windows x64, use the standard 5-arg PIR libcall (out_ptr, alo, ahi, blo, bhi). */
+    if (c->target->os != PIR_OS_WINDOWS && !is_ind && inst->operands[0].kind == PIR_OPER_SYM &&
         is_ti3_libcall(inst->operands[0].u.sym.name) && nargs == 5u &&
         inst->results[0] == PIR_INVALID_ID) {
         MVReg out_ptr = mat_op(c, &inst->operands[1], loc);
@@ -1468,7 +1505,7 @@ static void emit_call_inst(X64ISelCtx *c, const PirInst *inst, uint32_t loc) {
 
     uint64_t stack_bytes = 0u;
     uint32_t fp_used = 0u;
-    plan_call_args_x64(arg_tys, arg_aligns, byval_sizes, byval_als, force_stk,
+    plan_call_args_x64(c->target, arg_tys, arg_aligns, byval_sizes, byval_als, force_stk,
                        pass_nargs, is_variadic, pass_fixed,
                        alocs, &stack_bytes, NULL, &fp_used);
 
@@ -1555,7 +1592,7 @@ static void emit_call_inst(X64ISelCtx *c, const PirInst *inst, uint32_t loc) {
         }
     }
 
-    /* 2. Move register arguments into SysV GP (rdi..r9) / XMM (xmm0..xmm7). */
+    /* 2. Move register arguments into SysV/Win64 GP & XMM registers. */
     for (uint32_t i = 0u; i < pass_nargs; ++i) {
         if (alocs[i].is_reg) {
             uint8_t w = alocs[i].promote_f32_to_f64 ? 8u : pir_type_vreg_bytes(arg_tys[i]);
@@ -1572,11 +1609,18 @@ static void emit_call_inst(X64ISelCtx *c, const PirInst *inst, uint32_t loc) {
             mv.ops[0]   = mop_preg_def(alocs[i].preg);
             mv.ops[1]   = mop_vreg_use(avregs[i]);
             emit(c, mv);
+            if (alocs[i].win64_va_gp_mirror != MREG_NONE) {
+                MInst mr = minst_make(MI_X64_MOV_X2G, (w <= 4u) ? 4u : 8u, loc);
+                mr.op_count = 2u;
+                mr.ops[0]   = mop_preg_def(alocs[i].win64_va_gp_mirror);
+                mr.ops[1]   = mop_vreg_use(avregs[i]);
+                emit(c, mr);
+            }
         }
     }
 
     /* 3. SysV AMD64 variadic rule: set al = count of XMM argument registers (0..8). */
-    if (is_variadic) {
+    if (is_variadic && c->target->os != PIR_OS_WINDOWS) {
         MInst al = minst_make(MI_X64_MOV_RI, 4u, loc);
         al.op_count = 2u; al.ops[0] = mop_preg_def(X64_RAX); al.ops[1] = mop_imm((int64_t)fp_used);
         emit(c, al);
@@ -3879,7 +3923,7 @@ bool pir_x64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_
             }
             uint64_t in_stack = 0u;
             uint32_t gp_used = 0u, fp_used = 0u;
-            plan_call_args_x64(ptys, paligns, pbyval_s, pbyval_a, pforce,
+            plan_call_args_x64(target, ptys, paligns, pbyval_s, pbyval_a, pforce,
                                n_in, false, n_in, plocs, &in_stack, &gp_used, &fp_used);
             out_mf->va_fixed_gp          = gp_used;
             out_mf->va_fixed_fp          = fp_used;

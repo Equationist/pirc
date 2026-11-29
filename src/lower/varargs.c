@@ -1149,7 +1149,7 @@ static void lower_va_arg_s390x(PirModule *mod, const PirTargetSpec *target,
 bool pir_lower_varargs(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) {
     (void)diag;
     bool is_sysv_x64     = (target->arch == PIR_ARCH_X86_64 && target->os != PIR_OS_WINDOWS);
-    bool is_aapcs64_lin  = (target->arch == PIR_ARCH_ARM64  && target->os != PIR_OS_MACOS);
+    bool is_aapcs64_lin  = (target->arch == PIR_ARCH_ARM64  && target->os != PIR_OS_MACOS && target->os != PIR_OS_WINDOWS);
     bool is_sysv_ppc32   = (target->arch == PIR_ARCH_PPC32);
     bool is_s390x        = (target->arch == PIR_ARCH_S390X);
     bool is_ptr_cursor   = !is_sysv_x64 && !is_aapcs64_lin && !is_sysv_ppc32 && !is_s390x;

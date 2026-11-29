@@ -642,9 +642,10 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                 }
             } else if ((target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_LOONGARCH64 ||
                         target->arch == PIR_ARCH_SPARC64 ||
-                        target->arch == PIR_ARCH_MIPS64 || target->arch == PIR_ARCH_PPC64) &&
+                        target->arch == PIR_ARCH_MIPS64 || target->arch == PIR_ARCH_PPC64 ||
+                        (target->arch == PIR_ARCH_ARM64 && target->os == PIR_OS_WINDOWS)) &&
                        vinfo.kind == PIR_ABI_DIRECT && vinfo.reg_count > 0u) {
-                /* 64-bit LP64 variadic byval: always passed in GP registers/stack (never FP regs). */
+                /* 64-bit LP64 / Win64 ARM64 variadic byval: always passed in GP registers/stack (never FP regs). */
                 va_st = saved_va_st;
                 PirTypeLayout vly = pir_type_layout(mod, target, vpd.abi_type);
                 if (vly.size > 16u) {
@@ -672,7 +673,8 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                     for (uint32_t w = 0u; w < nw; ++w) {
                         vinfo.regs[w] = ti64;
                     }
-                    if (vly.align >= 16u && target->arch != PIR_ARCH_PPC64) {
+                    if (vly.align >= 16u && target->arch != PIR_ARCH_PPC64 &&
+                        !(target->arch == PIR_ARCH_ARM64 && target->os == PIR_OS_WINDOWS)) {
                         if (va_st.gp_used < 8u && (va_st.gp_used & 1u) != 0u) {
                             va_st.gp_used++;
                         }
@@ -681,7 +683,7 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                     va_st.gp_used += nw;
                     if (va_st.gp_used > 8u) va_st.gp_used = 8u;
                 }
-            } else if (target->arch == PIR_ARCH_ARM64 && target->os != PIR_OS_MACOS) {
+            } else if (target->arch == PIR_ARCH_ARM64 && target->os != PIR_OS_MACOS && target->os != PIR_OS_WINDOWS) {
                 emit_va_reg_pads(&new_ops, &vinfo, ti64);
             }
             arg.call_abi          = PIR_PARAM_NORMAL;
@@ -707,6 +709,46 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                     classified = true;
                 } else {
                     classified = pir_abi_classify_param(mod, target, &vpd, &va_st, &vinfo);
+                }
+                if (target->arch == PIR_ARCH_ARM64 && target->os == PIR_OS_WINDOWS &&
+                    arg.type.kind == PIR_TYPE_VECTOR && pir_vec_bits(arg.type.u.vec) == 128u) {
+                    /* Win64 ARM64 passes variadic 128-bit vectors across two consecutive 64-bit GP/stack slots. */
+                    PirInst al = pir_make_inst(PIR_OP_ALLOCA_PTR, tptr, ln, lc);
+                    al.imm_u64 = 16u;
+                    al.align = 16u;
+                    al.results[0] = pir_fn_new_val(mod, fn, "w64va_v", tptr, 0u, PIR_INVALID_ID, 0u);
+                    pir_fn_append_inst(fn, entry_allocas, al);
+
+                    PirInst stv = pir_make_inst(PIR_OP_STORE, arg.type, ln, lc);
+                    stv.align = 16u;
+                    stv.operand_count = 2u;
+                    stv.operands = pir_alloc_ops(mod, 2u);
+                    stv.operands[0] = arg;
+                    stv.operands[1] = pir_op_val(al.results[0], tptr);
+                    pir_fn_append_inst(fn, out, stv);
+
+                    for (uint32_t w = 0u; w < 2u; ++w) {
+                        PirValueId lptr = al.results[0];
+                        if (w > 0u) {
+                            PirInst pa = pir_make_inst(PIR_OP_PTR_ADD, ti64, ln, lc);
+                            pa.operand_count = 2u;
+                            pa.operands = pir_alloc_ops(mod, 2u);
+                            pa.operands[0] = pir_op_val(al.results[0], tptr);
+                            pa.operands[1] = pir_op_imm_i(8u, false, ti64);
+                            pa.results[0] = pir_fn_new_val(mod, fn, "w64va_vp", tptr, blk, PIR_INVALID_ID, 0u);
+                            pir_fn_append_inst(fn, out, pa);
+                            lptr = pa.results[0];
+                        }
+                        PirInst ld = pir_make_inst(PIR_OP_LOAD, ti64, ln, lc);
+                        ld.align = 8u;
+                        ld.operand_count = 1u;
+                        ld.operands = pir_alloc_ops(mod, 1u);
+                        ld.operands[0] = pir_op_val(lptr, tptr);
+                        ld.results[0] = pir_fn_new_val(mod, fn, "w64va_vw", ti64, blk, PIR_INVALID_ID, 0u);
+                        pir_fn_append_inst(fn, out, ld);
+                        PIR_VEC_PUSH(&new_ops, pir_op_val(ld.results[0], ti64));
+                    }
+                    continue;
                 }
                 if (classified) {
                     if (vinfo.kind == PIR_ABI_INDIRECT) {

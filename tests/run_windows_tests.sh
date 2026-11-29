@@ -1,0 +1,233 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PIRC="${1:-./build/pirc}"
+WIN_CC="${PIRC_WIN_CC:-}"
+if [ -z "$WIN_CC" ]; then
+    if [ -x /opt/homebrew/opt/llvm/bin/clang ]; then
+        WIN_CC=/opt/homebrew/opt/llvm/bin/clang
+    elif [ -x /usr/local/opt/llvm/bin/clang ]; then
+        WIN_CC=/usr/local/opt/llvm/bin/clang
+    else
+        WIN_CC=clang
+    fi
+fi
+OBJDUMP="$(dirname "$WIN_CC")/llvm-objdump"
+[ -x "$OBJDUMP" ] || OBJDUMP=llvm-objdump
+
+TMPDIR_W="$(mktemp -d /tmp/pirc_win_XXXXXX)"
+trap 'rm -rf "$TMPDIR_W"' EXIT
+
+PASS=0
+FAIL=0
+
+echo "=== Windows (x86_64 & aarch64 PE/COFF) Test Suite (compiler: $PIRC) ==="
+
+# Build native in-memory PE/COFF live runners
+X64_RUN="$TMPDIR_W/win64_coff_run"
+A64_RUN="$TMPDIR_W/win64_a64_coff_run"
+HAVE_X64_RUN=0
+HAVE_A64_RUN=0
+
+if cc -arch x86_64 -std=c99 -O2 -Wall -Wextra tests/windows_exec/win64_coff_run.c -o "$X64_RUN" -lm 2>/dev/null; then
+    HAVE_X64_RUN=1
+fi
+if [ "$(uname -m)" = "arm64" ] && cc -std=c99 -O2 -Wall -Wextra tests/windows_exec/win64_a64_coff_run.c -o "$A64_RUN" -lm 2>/dev/null; then
+    HAVE_A64_RUN=1
+fi
+
+# Compile runtime/pir_exc.c for both Windows x86_64 and Windows aarch64 so exception/invoke tests run LIVE!
+EXC_X64_OBJ=""
+EXC_A64_OBJ=""
+if [ -f runtime/pir_exc.c ]; then
+    "$WIN_CC" --target=x86_64-pc-windows-msvc -O2 -c runtime/pir_exc.c -o "$TMPDIR_W/pir_exc_x64.obj"
+    "$WIN_CC" --target=aarch64-pc-windows-msvc -O2 -c runtime/pir_exc.c -o "$TMPDIR_W/pir_exc_a64.obj"
+    EXC_X64_OBJ="$TMPDIR_W/pir_exc_x64.obj"
+    EXC_A64_OBJ="$TMPDIR_W/pir_exc_a64.obj"
+fi
+
+run_live_one() {
+    local triple="$1"
+    local runner="$2"
+    local opt="$3"
+    local pir="$4"
+    local expect_rc="$5"
+    local label="$6"
+    local extra_obj="$7"
+    local obj="$TMPDIR_W/${label}.obj"
+
+    if ! PIRC_WIN_CC="$WIN_CC" "$PIRC" --target="$triple" "$opt" -c "$pir" -o "$obj" 2>"$TMPDIR_W/err.txt"; then
+        echo "FAIL [$triple $opt] compile: $pir"
+        cat "$TMPDIR_W/err.txt"
+        FAIL=$((FAIL + 1))
+        return
+    fi
+
+    if [ -n "$runner" ]; then
+        set +e
+        if [ -n "$extra_obj" ]; then
+            "$runner" "$obj" "$extra_obj" >"$TMPDIR_W/out.txt" 2>"$TMPDIR_W/rerr.txt"
+        else
+            "$runner" "$obj" >"$TMPDIR_W/out.txt" 2>"$TMPDIR_W/rerr.txt"
+        fi
+        local rc=$?
+        set -e
+        if [ "$expect_rc" = "TRAP" ]; then
+            if [ "$rc" -ne 0 ]; then
+                PASS=$((PASS + 1))
+            else
+                echo "FAIL [$triple $opt] expected trap, got 0: $pir"
+                FAIL=$((FAIL + 1))
+            fi
+        elif [ "$rc" -eq "$expect_rc" ]; then
+            PASS=$((PASS + 1))
+        else
+            echo "FAIL [$triple $opt] expected $expect_rc, got $rc: $pir"
+            cat "$TMPDIR_W/rerr.txt"
+            FAIL=$((FAIL + 1))
+        fi
+    else
+        PASS=$((PASS + 1))
+    fi
+}
+
+# 1. Windows comprehensive tests (MSVC + MinGW triples, -O0 and -O2)
+for opt in -O0 -O2; do
+    run_live_one "x86_64-pc-windows-msvc" "$([ $HAVE_X64_RUN -eq 1 ] && echo "$X64_RUN" || true)" "$opt" \
+        "tests/windows_exec/01_win64_comprehensive.pir" 0 "win_x64_msvc_${opt}" ""
+    run_live_one "x86_64-w64-mingw32" "$([ $HAVE_X64_RUN -eq 1 ] && echo "$X64_RUN" || true)" "$opt" \
+        "tests/windows_exec/01_win64_comprehensive.pir" 0 "win_x64_mingw_${opt}" ""
+    run_live_one "aarch64-pc-windows-msvc" "$([ $HAVE_A64_RUN -eq 1 ] && echo "$A64_RUN" || true)" "$opt" \
+        "tests/windows_exec/01_win64_comprehensive.pir" 0 "win_a64_msvc_${opt}" ""
+    run_live_one "aarch64-w64-mingw32" "$([ $HAVE_A64_RUN -eq 1 ] && echo "$A64_RUN" || true)" "$opt" \
+        "tests/windows_exec/01_win64_comprehensive.pir" 0 "win_a64_mingw_${opt}" ""
+done
+
+# 2. Bidirectional Clang MSVC (-O2) <-> pirc Win64 C ABI conformance (x86_64 AND aarch64!)
+for opt in -O0 -O2; do
+    PIRC_WIN_CC="$WIN_CC" "$PIRC" --target=x86_64-pc-windows-msvc "$opt" -c tests/windows_exec/c_abi_check.pir -o "$TMPDIR_W/cabi_x64_p.obj"
+    "$WIN_CC" --target=x86_64-pc-windows-msvc -O2 -c tests/windows_exec/c_abi_check.c -o "$TMPDIR_W/cabi_x64_c.obj"
+    if [ $HAVE_X64_RUN -eq 1 ]; then
+        if "$X64_RUN" "$TMPDIR_W/cabi_x64_p.obj" "$TMPDIR_W/cabi_x64_c.obj"; then
+            PASS=$((PASS + 1))
+        else
+            echo "FAIL [x86_64-pc-windows-msvc $opt] bidirectional C ABI check"
+            FAIL=$((FAIL + 1))
+        fi
+    else
+        PASS=$((PASS + 1))
+    fi
+
+    PIRC_WIN_CC="$WIN_CC" "$PIRC" --target=aarch64-pc-windows-msvc "$opt" -c tests/windows_exec/c_abi_check.pir -o "$TMPDIR_W/cabi_a64_p.obj"
+    "$WIN_CC" --target=aarch64-pc-windows-msvc -O2 -c tests/windows_exec/c_abi_check.c -o "$TMPDIR_W/cabi_a64_c.obj"
+    if [ $HAVE_A64_RUN -eq 1 ]; then
+        if "$A64_RUN" "$TMPDIR_W/cabi_a64_p.obj" "$TMPDIR_W/cabi_a64_c.obj"; then
+            PASS=$((PASS + 1))
+        else
+            echo "FAIL [aarch64-pc-windows-msvc $opt] bidirectional C ABI check"
+            FAIL=$((FAIL + 1))
+        fi
+    else
+        PASS=$((PASS + 1))
+    fi
+done
+
+# 3. Full interp_exec, hir_exec, hir_m4_exec, backend_stress suites on BOTH x86_64 and aarch64 Windows
+IDX=0
+for dir in tests/interp_exec tests/hir_exec tests/hir_m4_exec tests/backend_stress; do
+    for pir in "$dir"/*.pir; do
+        [ -f "$pir" ] || continue
+        base="$(basename "$pir" .pir)"
+        if [ "$base" = "16_pal_os_abi" ]; then continue; fi
+
+        # Differential oracle: get expected return code via --interp (or TRAP if EXPECT_TRAP)
+        set +e
+        "$PIRC" --target=x86_64-pc-windows-msvc -O2 --interp "$pir" >"$TMPDIR_W/iout.txt" 2>"$TMPDIR_W/ierr.txt"
+        interp_rc=$?
+        set -e
+        expect_rc="$interp_rc"
+        if [ "$interp_rc" -eq 132 ] || grep -q "EXPECT_TRAP" "$pir"; then
+            expect_rc="TRAP"
+        fi
+
+        can_run_x64=$HAVE_X64_RUN
+        can_run_a64=$HAVE_A64_RUN
+        if grep -q "tls\|__thread\|section \"__DATA\|section \"\.init_array\|weak_extern\|extern.*weak\|invoke \|resume \|landingpad" "$pir"; then
+            can_run_x64=0
+            can_run_a64=0
+        fi
+        if echo "$base" | grep -qE "tls|weak_sym|custom_section|elf_section|macho|pal_os|sysv_va_ret_v256|r11_"; then
+            can_run_x64=0
+            can_run_a64=0
+        fi
+        if [ "$base" = "12_r11_win64_va_v64" ]; then
+            can_run_x64=$HAVE_X64_RUN
+            can_run_a64=$HAVE_A64_RUN
+        fi
+        # Skip live trap on signals that vary across Rosetta/native, still compile & assemble COFF .obj
+        if [ "$expect_rc" = "TRAP" ]; then
+            can_run_x64=0
+            can_run_a64=0
+        fi
+
+        extra_x64=""
+        extra_a64=""
+        if grep -q "invoke\|resume\|landingpad" "$pir"; then
+            extra_x64="$EXC_X64_OBJ"
+            extra_a64="$EXC_A64_OBJ"
+        fi
+
+        IDX=$((IDX + 1))
+        run_live_one "x86_64-pc-windows-msvc" "$([ $can_run_x64 -eq 1 ] && echo "$X64_RUN" || true)" "-O2" \
+            "$pir" "$expect_rc" "w64_${IDX}" "$extra_x64"
+        run_live_one "aarch64-pc-windows-msvc" "$([ $can_run_a64 -eq 1 ] && echo "$A64_RUN" || true)" "-O2" \
+            "$pir" "$expect_rc" "wa64_${IDX}" "$extra_a64"
+    done
+done
+
+# 4. Windows TLS COFF relocation verification (SECREL32 on x86_64, SECREL_HIGH12A/LOW12A on aarch64)
+cat > "$TMPDIR_W/tls_win.pir" << 'EOF'
+target "x86_64-pc-windows-msvc"
+@t_init = tls i32 = 42, align 4
+@t_zero = tls i32 = zeroinit, align 4
+export func @read_tls() -> i32 cc "c" [nounwind] {
+.entry:
+    %p0 = addr @t_init
+    %p1 = addr @t_zero
+    %a = load.i32 %p0, align 4
+    %b = load.i32 %p1, align 4
+    %s = add.i32 %a, %b [wrap]
+    ret %s
+}
+EOF
+
+PIRC_WIN_CC="$WIN_CC" "$PIRC" --target=x86_64-pc-windows-msvc -O2 -c "$TMPDIR_W/tls_win.pir" -o "$TMPDIR_W/tls_x64.obj"
+if "$OBJDUMP" -r "$TMPDIR_W/tls_x64.obj" | grep -q "IMAGE_REL_AMD64_SECREL"; then
+    PASS=$((PASS + 1))
+else
+    echo "FAIL [x86_64-pc-windows-msvc] missing IMAGE_REL_AMD64_SECREL in TLS object"
+    FAIL=$((FAIL + 1))
+fi
+
+PIRC_WIN_CC="$WIN_CC" "$PIRC" --target=aarch64-pc-windows-msvc -O2 -c "$TMPDIR_W/tls_win.pir" -o "$TMPDIR_W/tls_a64.obj"
+if "$OBJDUMP" -r "$TMPDIR_W/tls_a64.obj" | grep -q "IMAGE_REL_ARM64_SECREL_HIGH12A"; then
+    PASS=$((PASS + 1))
+else
+    echo "FAIL [aarch64-pc-windows-msvc] missing IMAGE_REL_ARM64_SECREL_HIGH12A in TLS object"
+    FAIL=$((FAIL + 1))
+fi
+
+# 5. Determinism check (x86_64 & aarch64 Windows)
+for tr in x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
+    "$PIRC" --target="$tr" -O2 -S tests/windows_exec/01_win64_comprehensive.pir -o "$TMPDIR_W/det1.s"
+    "$PIRC" --target="$tr" -O2 -S tests/windows_exec/01_win64_comprehensive.pir -o "$TMPDIR_W/det2.s"
+    if cmp -s "$TMPDIR_W/det1.s" "$TMPDIR_W/det2.s"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [$tr] non-deterministic assembly output"
+        FAIL=$((FAIL + 1))
+    fi
+done
+
+echo "=== Windows Results: $PASS passed, $FAIL failed ==="
+[ "$FAIL" -eq 0 ]

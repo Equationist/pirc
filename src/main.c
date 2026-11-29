@@ -341,6 +341,20 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
             snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
             execlp(la_cc, la_cc, target_flag, "-mabi=lp64d", "-fno-pic",
                    "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
+        } else if (target && target->os == PIR_OS_WINDOWS) {
+            const char *win_cc = getenv("PIRC_WIN_CC");
+            if (!win_cc || !win_cc[0]) {
+                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
+                    win_cc = "/opt/homebrew/opt/llvm/bin/clang";
+                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
+                    win_cc = "/usr/local/opt/llvm/bin/clang";
+                else
+                    win_cc = "clang";
+            }
+            char target_flag[128];
+            snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
+            execlp(win_cc, win_cc, target_flag,
+                   "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
         } else if (target && target->triple) {
             char target_flag[128];
             snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
@@ -578,11 +592,6 @@ int main(int argc, char **argv) {
     }
 
     if (do_emit_lir || do_interp || do_emit_asm || do_emit_obj) {
-        if ((do_emit_asm || do_emit_obj) && target_ptr && tspec.os == PIR_OS_WINDOWS) {
-            fprintf(stderr, "pirc: x86_64-pc-windows-msvc native codegen is not yet supported\n");
-            rc = 1;
-            goto cleanup;
-        }
         if (!target_ptr || !pir_lower_module(&mod, target_ptr, &diag)) {
             rc = 1;
             goto cleanup;

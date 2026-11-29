@@ -120,6 +120,22 @@ static void emit_sp_adjust(MInstVec *out, bool is_sub, uint64_t bytes,
         PIR_VEC_PUSH(out, sub);
         return;
     }
+    if (is_sub && probe_mode == 3) {
+        /* Windows ARM64 stack probe: x15 = bytes/16, bl __chkstk, then sub sp, sp, bytes. */
+        emit_mov_u64(out, A64_GP(15u), bytes / 16u, loc);
+        MInst bl = minst_make(MI_A64_BL, 8u, loc);
+        bl.op_count = 1u;
+        bl.ops[0]   = mop_sym("__chkstk", 0, true, false, false);
+        PIR_VEC_PUSH(out, bl);
+        emit_mov_u64(out, A64_SCRATCH_GP1, bytes, loc);
+        MInst sub = minst_make(MI_A64_SUB_RR, 8u, loc);
+        sub.op_count = 3u;
+        sub.ops[0] = mop_preg_def(A64_SP);
+        sub.ops[1] = mop_preg_use(A64_SP);
+        sub.ops[2] = mop_preg_use(A64_SCRATCH_GP1);
+        PIR_VEC_PUSH(out, sub);
+        return;
+    }
     if (is_sub && probe_mode == 2) {
         /* Linux/generic static frame inline 4KB stack probe. */
         MInst pr = minst_make(MI_A64_MOV_SP, 8u, loc);
@@ -257,8 +273,15 @@ static void emit_arm64_prologue(MInstVec *out, const MFunc *mf,
                                 const int64_t *cs_gp_off, uint32_t n_gp_pairs,
                                 const MPReg *cs_fp, uint32_t n_cs_fp,
                                 const int64_t *cs_fp_off, uint32_t n_fp_pairs,
-                                int probe_mode, bool is_linux_va, uint32_t ploc) {
-    /* Always maintain Darwin/AAPCS64 x29/x30 frame pointer chain:
+                                int probe_mode, bool is_linux_va, bool is_win64_va,
+                                uint32_t ploc) {
+    /* Win64 ARM64 variadic: reserve 64B GP home area directly below caller's stack args
+     * so homed x0..x7 at [x29+16..79] are contiguous with caller stack args at [x29+80..]. */
+    if (is_win64_va) {
+        emit_sp_adjust(out, true, 64u, 0, ploc);
+    }
+
+    /* Always maintain Darwin/AAPCS64/Win64 x29/x30 frame pointer chain:
      *   stp x29, x30, [sp, #-16]!
      *   mov x29, sp
      */
@@ -277,7 +300,7 @@ static void emit_arm64_prologue(MInstVec *out, const MFunc *mf,
     set_fp.ops[0]   = mop_preg_def(A64_FP_REG);
     PIR_VEC_PUSH(out, set_fp);
 
-    /* Allocate local frame (with stack probing on macOS/Linux). */
+    /* Allocate local frame (with stack probing on macOS/Windows/Linux). */
     emit_sp_adjust(out, true, mf->local_frame_size, probe_mode, ploc);
 
     /* Save callee-saved GP pairs right below x29 (always within stp range!). */
@@ -314,6 +337,15 @@ static void emit_arm64_prologue(MInstVec *out, const MFunc *mf,
             PIR_VEC_PUSH(out, stp);
         } else {
             emit_mem_at_base_off(out, false, r0, A64_FP_REG, cs_fp_off[i],
+                                 8u, false, A64_SCRATCH_GP1, ploc);
+        }
+    }
+
+    /* Win64 ARM64 variadic prologue: home remaining GP arg regs x[va_fixed_gp..7] into [x29+16..79]. */
+    if (is_win64_va) {
+        for (uint32_t r = mf->va_fixed_gp; r < 8u; ++r) {
+            int64_t off = 16 + (int64_t)(r * 8u);
+            emit_mem_at_base_off(out, false, A64_GP(r), A64_FP_REG, off,
                                  8u, false, A64_SCRATCH_GP1, ploc);
         }
     }
@@ -521,7 +553,7 @@ static bool try_arm64_shrink_wrap(MFunc *mf,
         /* Prepend prologue + deferred copies directly to slow_target (zero extra branch!). */
         MInstVec pvec = {0};
         emit_arm64_prologue(&pvec, mf, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
-                            cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs, probe_mode, is_linux_va, ploc);
+                            cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs, probe_mode, is_linux_va, false, ploc);
         for (uint32_t i = 0u; i < n_deferred; ++i) {
             PIR_VEC_PUSH(&pvec, deferred[i]);
         }
@@ -539,7 +571,7 @@ static bool try_arm64_shrink_wrap(MFunc *mf,
         memset(&prol_blk, 0, sizeof(prol_blk));
         prol_blk.id = prol_bid;
         emit_arm64_prologue(&prol_blk.insts, mf, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
-                            cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs, probe_mode, is_linux_va, ploc);
+                            cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs, probe_mode, is_linux_va, false, ploc);
         for (uint32_t i = 0u; i < n_deferred; ++i) {
             PIR_VEC_PUSH(&prol_blk.insts, deferred[i]);
         }
@@ -580,8 +612,10 @@ static bool try_arm64_shrink_wrap(MFunc *mf,
 
 bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
     (void)diag;
-    bool is_darwin = (mf->target->os == PIR_OS_MACOS);
-    bool is_linux_va = (mf->is_variadic && !is_darwin);
+    bool is_darwin   = (mf->target->os == PIR_OS_MACOS);
+    bool is_win64    = (mf->target->os == PIR_OS_WINDOWS);
+    bool is_linux_va = (mf->is_variadic && !is_darwin && !is_win64);
+    bool is_win64_va = (mf->is_variadic && is_win64);
 
     /* 1. Collect used callee-saved GP (x19..x28) and FP (d8..d15) registers. */
     MPReg cs_gp[16];
@@ -652,7 +686,8 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
 
     mf->local_frame_size = align_up_u64(cur, 16u);
     int probe_mode = is_darwin ? ((mf->local_frame_size >= 16384u) ? 1 : 0)
-                               : ((mf->local_frame_size >= 4096u) ? 2 : 0);
+                   : is_win64  ? ((mf->local_frame_size >= 4096u)  ? 3 : 0)
+                               : ((mf->local_frame_size >= 4096u)  ? 2 : 0);
 
     /* Attempt shrink-wrapping so base-case / fast-path returns skip the frame prologue & epilogue. */
     uint32_t sw_prol_bid = MBLOCK_NONE;
@@ -672,7 +707,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
             uint32_t ploc = (blk->insts.len > 0u) ? blk->insts.data[0].loc_idx : 0u;
             emit_arm64_prologue(&out, mf, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
                                 cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs,
-                                probe_mode, is_linux_va, ploc);
+                                probe_mode, is_linux_va, is_win64_va, ploc);
         }
 
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
@@ -721,7 +756,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
             }
             if (ins.op == MI_LOAD_INARG) {
                 MPReg dst = ins.ops[0].u.preg;
-                int64_t off = 16 + ins.ops[1].u.imm; /* Above saved (x29, x30) */
+                int64_t off = (is_win64_va ? 80 : 16) + ins.ops[1].u.imm; /* Above saved (x29, x30) [+ 64B Win64 va home] */
                 MPReg scratch = a64_is_fp_preg(dst) ? A64_SCRATCH_GP1 : dst;
                 emit_mem_at_base_off(&out, true, dst, A64_FP_REG, off, ins.width,
                                      ins.is_signed, scratch, loc);
@@ -756,6 +791,14 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                 if (is_darwin) {
                     /* Darwin ARM64 va_list is a flat 8B char* cursor pointing at caller_sp + va_off */
                     emit_add_signed_off(&out, tmp, A64_FP_REG, 16 + (int64_t)va_off, tmp, loc);
+                    emit_mem_at_base_off(&out, false, tmp, ap_ptr, 0, 8u, false, tmp, loc);
+                } else if (is_win64) {
+                    /* Win64 ARM64 va_list is a flat 8B char* cursor: homed x[va_fixed_gp..7] at
+                     * [x29+16..79], seamlessly followed by caller stack args at [x29+80..]. */
+                    int64_t start_off = (mf->va_fixed_gp < 8u)
+                                        ? (16 + (int64_t)(mf->va_fixed_gp * 8u))
+                                        : (80 + (int64_t)va_off);
+                    emit_add_signed_off(&out, tmp, A64_FP_REG, start_off, tmp, loc);
                     emit_mem_at_base_off(&out, false, tmp, ap_ptr, 0, 8u, false, tmp, loc);
                 } else {
                     /* Linux AAPCS64 va_list:
@@ -835,6 +878,9 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                 ldp_fp.ops[2] = mop_preg_defuse(A64_SP);
                 ldp_fp.ops[3] = mop_imm(16);
                 PIR_VEC_PUSH(&out, ldp_fp);
+                if (is_win64_va) {
+                    emit_sp_adjust(&out, false, 64u, 0, loc);
+                }
 
                 PIR_VEC_PUSH(&out, ins);
                 continue;

@@ -1237,6 +1237,7 @@ static void plan_call_args(const PirTargetSpec *target,
                            ArgLoc *locs, uint64_t *out_stack_bytes,
                            uint32_t *out_gp_used, uint32_t *out_fp_used) {
     bool is_darwin = (target->os == PIR_OS_MACOS);
+    bool is_win64  = (target->os == PIR_OS_WINDOWS);
     uint32_t gp = 0u, fp = 0u;
     uint64_t st_off = 0u;
 
@@ -1262,6 +1263,27 @@ static void plan_call_args(const PirTargetSpec *target,
                 st_off += 8u;
             } else {
                 st_off += (mb > 8u) ? align_up_u64(mb, 8u) : 8u;
+            }
+            continue;
+        }
+
+        if (is_win64 && is_va_arg) {
+            /* Windows ARM64: ALL variadic arguments (including floats) pass in GP x0..x7 then 8B stack slots. */
+            if (!no_f32_prom && ty.kind == PIR_TYPE_SCALAR && ty.u.scalar == PIR_SCALAR_F32) {
+                locs[i].promote_f32_to_f64 = true;
+                locs[i].mem_bytes = 8u;
+                mb = 8u;
+            }
+            if (gp < 8u && mb <= 8u) {
+                locs[i].is_reg = true;
+                locs[i].preg   = A64_GP(gp++);
+            } else {
+                uint64_t al = 8u;
+                uint64_t sz = (mb > 8u) ? align_up_u64(mb, 8u) : 8u;
+                st_off = align_up_u64(st_off, al);
+                locs[i].is_reg    = false;
+                locs[i].stack_off = (int64_t)st_off;
+                st_off += sz;
             }
             continue;
         }
@@ -1507,7 +1529,9 @@ static void emit_call_inst(ISelCtx *c, const PirInst *inst, uint32_t loc) {
     for (uint32_t i = 0u; i < pass_nargs; ++i) {
         if (alocs[i].is_reg) {
             uint8_t w = alocs[i].promote_f32_to_f64 ? 8u : pir_type_vreg_bytes(arg_tys[i]);
-            MInst mv = minst_make(MI_COPY, w, loc);
+            bool src_is_fp = (pir_type_rclass(arg_tys[i]) == MREG_CLASS_FP);
+            bool dst_is_fp = a64_is_fp_preg(alocs[i].preg);
+            MInst mv = minst_make((src_is_fp && !dst_is_fp) ? MI_A64_FMOV_F2G : MI_COPY, w, loc);
             mv.op_count = 2u;
             mv.ops[0]   = mop_preg_def(alocs[i].preg);
             mv.ops[1]   = mop_vreg_use(avregs[i]);

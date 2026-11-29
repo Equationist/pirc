@@ -375,7 +375,7 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             const char *dst = gp_name(ins->ops[0].u.preg, 8u);
             const char *name = ins->ops[1].u.sym.name;
             bool use_got     = ins->ops[1].u.sym.use_got;
-            if (use_got) {
+            if (use_got && pir_asm_obj_format(target) != PIR_OBJ_COFF) {
                 fprintf(out, "\tmov %s, qword ptr [rip + ", dst);
                 x64_emit_sym(out, target, name);
                 fputs("@GOTPCREL]\n", out);
@@ -394,6 +394,14 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                 x64_emit_sym(out, target, name);
                 fputs("@TLVP]\n", out);
                 fprintf(out, "\tcall qword ptr [rdi]\n");
+            } else if (pir_asm_obj_format(target) == PIR_OBJ_COFF) {
+                const char *dst = gp_name(ins->ops[0].u.preg, 8u);
+                fputs("\tmov r11d, dword ptr [rip + _tls_index]\n", out);
+                fputs("\tmov r10, qword ptr gs:[88]\n", out);
+                fputs("\tmov r10, qword ptr [r10 + r11*8]\n", out);
+                fprintf(out, "\tlea %s, [r10 + ", dst);
+                x64_emit_sym(out, target, name);
+                fputs("@SECREL32]\n", out);
             } else {
                 const char *dst = gp_name(ins->ops[0].u.preg, 8u);
                 fprintf(out, "\tmov %s, qword ptr fs:[0]\n", dst);

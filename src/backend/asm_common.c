@@ -350,6 +350,50 @@ static void emit_macho_section_directive(FILE *out, const char *custom_sec, PirG
     }
 }
 
+static void emit_coff_section_directive(FILE *out, const char *custom_sec, PirGlobalSeg seg,
+                                        bool has_reloc, bool is_zero, bool is_func) {
+    if (custom_sec && custom_sec[0] != '\0') {
+        if (strcmp(custom_sec, ".text") == 0) {
+            fputs("\t.text\n", out);
+            return;
+        }
+        if (strcmp(custom_sec, ".data") == 0) {
+            fputs("\t.data\n", out);
+            return;
+        }
+        if (strcmp(custom_sec, ".bss") == 0 && is_zero) {
+            fputs("\t.bss\n", out);
+            return;
+        }
+        if (strncmp(custom_sec, ".rodata", 7u) == 0 || strcmp(custom_sec, ".rdata") == 0) {
+            fputs(has_reloc ? "\t.section .rdata,\"dr\"\n" : "\t.section .rdata,\"dr\"\n", out);
+            return;
+        }
+        const char *flags = is_func ? "xr"
+                          : (seg == PIR_GSEG_RODATA && !has_reloc) ? "dr"
+                          : "dw";
+        fputs("\t.section ", out);
+        emit_elf_section_name(out, custom_sec);
+        fprintf(out, ",\"%s\"\n", flags);
+        return;
+    }
+    if (is_func) {
+        fputs("\t.text\n", out);
+        return;
+    }
+    switch (seg) {
+        case PIR_GSEG_RODATA:
+            fputs("\t.section .rdata,\"dr\"\n", out);
+            break;
+        case PIR_GSEG_DATA:
+            fputs(is_zero ? "\t.bss\n" : "\t.data\n", out);
+            break;
+        case PIR_GSEG_TLS:
+            fputs("\t.section .tls$,\"dw\"\n", out);
+            break;
+    }
+}
+
 void pir_asm_emit_section_directive(FILE *out, const PirModule *mod, const PirTargetSpec *target,
                                     const char *custom_sec, PirGlobalSeg seg,
                                     bool has_reloc, bool is_zero, bool is_func) {
@@ -357,8 +401,10 @@ void pir_asm_emit_section_directive(FILE *out, const PirModule *mod, const PirTa
         case PIR_OBJ_MACHO:
             emit_macho_section_directive(out, custom_sec, seg, has_reloc, is_zero, is_func);
             break;
-        case PIR_OBJ_ELF:
         case PIR_OBJ_COFF:
+            emit_coff_section_directive(out, custom_sec, seg, has_reloc, is_zero, is_func);
+            break;
+        case PIR_OBJ_ELF:
             emit_elf_section_directive(out, mod, target, custom_sec, seg, has_reloc, is_zero, is_func);
             break;
     }
@@ -400,10 +446,17 @@ void pir_asm_emit_func_prologue(FILE *out, const PirModule *mod, const PirTarget
                                 PirAsmNeedsQuoteFn arch_needs_quote) {
     const PirFunction *fn = mf->pir_fn;
     const char *lp = pir_asm_lbl_pfx(target);
+    PirObjFormat fmt = pir_asm_obj_format(target);
 
     pir_asm_emit_section_directive(out, mod, target, fn->section, PIR_GSEG_RODATA, false, false, true);
+    if (fmt == PIR_OBJ_COFF) {
+        int scl = (fn->linkage == PIR_LINK_INTERNAL) ? 3 : 2;
+        fputs("\t.def ", out);
+        pir_asm_emit_sym(out, target, fn->name, NULL, arch_needs_quote);
+        fprintf(out, "; .scl %d; .type 32; .endef\n", scl);
+    }
     pir_asm_emit_linkage(out, target, fn->linkage, fn->name, arch_needs_quote);
-    if (!pir_asm_is_macho(target)) {
+    if (fmt == PIR_OBJ_ELF) {
         fputs("\t.type ", out);
         pir_asm_emit_sym(out, target, fn->name, NULL, arch_needs_quote);
         fprintf(out, ", %sfunction\n", elf_type_pfx);
@@ -411,22 +464,27 @@ void pir_asm_emit_func_prologue(FILE *out, const PirModule *mod, const PirTarget
     fprintf(out, "\t.p2align %u\n", p2align);
     pir_asm_emit_sym(out, target, fn->name, NULL, arch_needs_quote);
     fputs(":\n", out);
-    if (mod->files.len > 0u && pir_asm_is_macho(target)) {
+    if (mod->files.len > 0u && fmt == PIR_OBJ_MACHO) {
         fprintf(out, "%sfunc_begin%u:\n", lp, mf->fn_index);
     }
-    fputs("\t.cfi_startproc\n", out);
+    if (fmt != PIR_OBJ_COFF) {
+        fputs("\t.cfi_startproc\n", out);
+    }
 }
 
 void pir_asm_emit_func_epilogue(FILE *out, const PirModule *mod, const PirTargetSpec *target,
                                 const MFunc *mf, PirAsmNeedsQuoteFn arch_needs_quote) {
     const PirFunction *fn = mf->pir_fn;
     const char *lp = pir_asm_lbl_pfx(target);
+    PirObjFormat fmt = pir_asm_obj_format(target);
 
-    if (mod->files.len > 0u && pir_asm_is_macho(target)) {
+    if (mod->files.len > 0u && fmt == PIR_OBJ_MACHO) {
         fprintf(out, "%sfunc_end%u:\n", lp, mf->fn_index);
     }
-    fputs("\t.cfi_endproc\n", out);
-    if (!pir_asm_is_macho(target)) {
+    if (fmt != PIR_OBJ_COFF) {
+        fputs("\t.cfi_endproc\n", out);
+    }
+    if (fmt == PIR_OBJ_ELF) {
         fputs("\t.size ", out);
         pir_asm_emit_sym(out, target, fn->name, NULL, arch_needs_quote);
         fputs(", .-", out);
@@ -780,6 +838,8 @@ bool pir_asm_emit_module_footer(FILE *out, const PirModule *mod, const PirTarget
 
     if (pir_asm_is_macho(target)) {
         fprintf(out, ".subsections_via_symbols\n");
+    } else if (pir_asm_obj_format(target) == PIR_OBJ_COFF) {
+        /* PE/COFF requires no .note.GNU-stack section. */
     } else if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) {
         fprintf(out, "\t.section .note.GNU-stack,\"\",%%progbits\n");
     } else {

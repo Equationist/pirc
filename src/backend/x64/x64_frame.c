@@ -70,17 +70,18 @@ static void emit_x64_mem(MInstVec *out, bool is_load, MPReg reg, MPReg base, int
 }
 
 static void emit_x64_sp_adjust(MInstVec *out, bool is_sub, uint64_t bytes,
-                               int probe_mode, uint32_t loc) {
+                               int probe_mode, const char *win_chkstk_sym, uint32_t loc) {
     if (bytes == 0u) return;
-    if (is_sub && probe_mode == 1) {
-        /* Darwin x86-64 stack probe: size in rax, call ____chkstk_darwin, then sub rsp, rax.
-         * ____chkstk_darwin preserves rax and all SysV argument registers (rdi..r9, xmm0..xmm7). */
+    if (is_sub && (probe_mode == 1 || probe_mode == 3)) {
+        /* Darwin / Win64 x86-64 stack probe: size in rax, call ___chkstk_darwin / __chkstk, then sub rsp, rax.
+         * Both helpers preserve rax and all argument registers. */
         MInst mi = minst_make(MI_X64_MOV_RI, 8u, loc);
         mi.op_count = 2u; mi.ops[0] = mop_preg_def(X64_RAX); mi.ops[1] = mop_imm((int64_t)bytes);
         PIR_VEC_PUSH(out, mi);
         MInst call = minst_make(MI_X64_CALL, 8u, loc);
         call.op_count = 1u;
-        call.ops[0]   = mop_sym("___chkstk_darwin", 0, true, false, false);
+        call.ops[0]   = mop_sym(probe_mode == 1 ? "___chkstk_darwin" : win_chkstk_sym,
+                                0, true, false, false);
         PIR_VEC_PUSH(out, call);
         MInst sub = minst_make(MI_X64_SUB_RR, 8u, loc);
         sub.op_count = 2u; sub.ops[0] = mop_preg_defuse(X64_RSP); sub.ops[1] = mop_preg_use(X64_RAX);
@@ -116,30 +117,59 @@ static void emit_x64_sp_adjust(MInstVec *out, bool is_sub, uint64_t bytes,
 
 bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
     (void)diag;
-    bool is_darwin = (mf->target->os == PIR_OS_MACOS);
-    bool is_sysv_va = (mf->is_variadic && mf->target->os != PIR_OS_WINDOWS);
+    bool is_darwin   = (mf->target->os == PIR_OS_MACOS);
+    bool is_win64    = (mf->target->os == PIR_OS_WINDOWS);
+    bool is_sysv_va  = (mf->is_variadic && !is_win64);
+    bool is_win64_va = (mf->is_variadic && is_win64);
+    bool is_mingw    = (is_win64 && mf->target->triple &&
+                        (strstr(mf->target->triple, "mingw") != NULL ||
+                         strstr(mf->target->triple, "gnu") != NULL));
+    const char *win_chkstk_sym = is_mingw ? "___chkstk_ms" : "__chkstk";
 
-    /* 1. Collect used callee-saved GP registers (rbx, r12, r13, r14, r15). */
-    static const MPReg CS_CAND[5] = { X64_RBX, X64_R12, X64_R13, X64_R14, X64_R15 };
+    /* 1. Collect used callee-saved GP registers (SysV: rbx,r12..r15; Win64: +rsi,rdi)
+     *    and Win64 callee-saved 128-bit XMM registers (xmm6..xmm15). */
+    static const MPReg CS_SYSV[5]  = { X64_RBX, X64_R12, X64_R13, X64_R14, X64_R15 };
+    static const MPReg CS_WIN64[7] = { X64_RBX, X64_RSI, X64_RDI, X64_R12, X64_R13, X64_R14, X64_R15 };
+    const MPReg *cs_cand = is_win64 ? CS_WIN64 : CS_SYSV;
+    uint32_t     n_cand  = is_win64 ? 7u : 5u;
     MPReg cs_gp[8];
     uint32_t n_cs_gp = 0u;
-    for (uint32_t i = 0u; i < 5u; ++i) {
-        if ((mf->used_callee_gp_mask & (1u << x64_reg_num(CS_CAND[i]))) != 0u) {
-            cs_gp[n_cs_gp++] = CS_CAND[i];
+    for (uint32_t i = 0u; i < n_cand; ++i) {
+        if ((mf->used_callee_gp_mask & (1u << x64_reg_num(cs_cand[i]))) != 0u) {
+            cs_gp[n_cs_gp++] = cs_cand[i];
+        }
+    }
+    MPReg cs_fp[16];
+    uint32_t n_cs_fp = 0u;
+    if (is_win64) {
+        for (uint32_t r = 6u; r <= 15u; ++r) {
+            if ((mf->used_callee_fp_mask & (1u << r)) != 0u) {
+                cs_fp[n_cs_fp++] = X64_XMM(r);
+            }
         }
     }
 
     /* 2. Lay out fixed negative offsets below rbp (rbp is 16-byte aligned after `push rbp; mov rbp, rsp`):
      *    - Callee-saved GP regs (8B each)
+     *    - [Win64 only: callee-saved 128-bit XMM6..XMM15 (16B each, 16B aligned)]
      *    - [SysV variadic only: 176B register save area (6*8B GP + 8*16B XMM), 16B aligned]
      *    - Local stack slots (alloca.ptr and spill slots), each naturally aligned
-     *    - Fixed outgoing stack argument area (when !has_alloca_dyn)
+     *    - Fixed outgoing stack argument area (when !has_alloca_dyn; min 32B shadow space on Win64)
      */
     uint64_t cur = 0u;
     int64_t cs_gp_off[8];
     for (uint32_t i = 0u; i < n_cs_gp; ++i) {
         cur += 8u;
         cs_gp_off[i] = -(int64_t)cur;
+    }
+
+    int64_t cs_fp_off[16];
+    if (n_cs_fp > 0u) {
+        cur = align_up_u64(cur, 16u);
+        for (uint32_t i = 0u; i < n_cs_fp; ++i) {
+            cur += 16u;
+            cs_fp_off[i] = -(int64_t)cur;
+        }
     }
 
     if (is_sysv_va) {
@@ -169,6 +199,10 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
         vla_out_sp_off = -(int64_t)cur;
     }
 
+    if (is_win64 && mf->has_calls && mf->max_out_args_bytes < 32u) {
+        mf->max_out_args_bytes = 32u;
+    }
+
     uint32_t out_al = (mf->max_out_args_align > 16u) ? mf->max_out_args_align : 16u;
     if (!mf->has_alloca_dyn && mf->max_out_args_bytes > 0u) {
         cur = align_up_u64(cur, 16u);
@@ -177,6 +211,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
 
     mf->local_frame_size = align_up_u64(cur, 16u);
     int probe_mode = is_darwin ? ((mf->local_frame_size >= 4096u) ? 1 : 0)
+                   : is_win64  ? ((mf->local_frame_size >= 4096u) ? 3 : 0)
                                : ((mf->local_frame_size >= 4096u) ? 2 : 0);
 
     /* 3. Rewrite every block: prepend prologue in block 0, expand pseudo-ops, expand epilogue before RET. */
@@ -197,8 +232,8 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
             set_fp.op_count = 1u; set_fp.ops[0] = mop_preg_def(X64_RBP);
             PIR_VEC_PUSH(&out, set_fp);
 
-            /* Allocate local frame (with stack probing on macOS/Linux) */
-            emit_x64_sp_adjust(&out, true, mf->local_frame_size, probe_mode, ploc);
+            /* Allocate local frame (with stack probing on macOS/Windows/Linux) */
+            emit_x64_sp_adjust(&out, true, mf->local_frame_size, probe_mode, win_chkstk_sym, ploc);
             if (!mf->has_alloca_dyn && mf->max_out_args_align > 16u) {
                 /* Realign RSP down for >16B-aligned outgoing SysV stack arguments (e.g. _Alignas(32)). */
                 MInst al_sp = minst_make(MI_X64_AND_RI, 8u, ploc);
@@ -212,6 +247,21 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
             for (uint32_t i = 0u; i < n_cs_gp; ++i) {
                 emit_x64_mem(&out, false, cs_gp[i], X64_RBP, cs_gp_off[i],
                              8u, false, X64_SCRATCH_GP0, ploc);
+            }
+
+            /* Save Win64 callee-saved 128-bit XMM registers (xmm6..xmm15). */
+            for (uint32_t i = 0u; i < n_cs_fp; ++i) {
+                emit_x64_mem(&out, false, cs_fp[i], X64_RBP, cs_fp_off[i],
+                             16u, false, X64_SCRATCH_GP0, ploc);
+            }
+
+            /* Win64 variadic prologue: home rcx, rdx, r8, r9 into caller's 32B shadow space [rbp+16..40]. */
+            if (is_win64_va) {
+                static const MPReg WIN64_GP[4] = { X64_RCX, X64_RDX, X64_R8, X64_R9 };
+                for (uint32_t r = mf->va_fixed_gp; r < 4u; ++r) {
+                    emit_x64_mem(&out, false, WIN64_GP[r], X64_RBP, 16 + (int64_t)(r * 8u),
+                                 8u, false, X64_SCRATCH_GP0, ploc);
+                }
             }
 
             /* SysV AMD64 variadic prologue: save GP arg regs + XMM0..XMM7 into register save area. */
@@ -322,7 +372,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                         PIR_VEC_PUSH(&out, gsp);
                         emit_x64_mem(&out, false, X64_SCRATCH_GP0, X64_RBP, vla_out_sp_off,
                                      8u, false, X64_SCRATCH_GP1, loc);
-                        emit_x64_sp_adjust(&out, true, bytes, 0, loc);
+                        emit_x64_sp_adjust(&out, true, bytes, 0, win_chkstk_sym, loc);
                         MInst al_sp = minst_make(MI_X64_AND_RI, 8u, loc);
                         al_sp.op_count = 2u;
                         al_sp.ops[0]   = mop_preg_defuse(X64_RSP);
@@ -330,7 +380,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                         PIR_VEC_PUSH(&out, al_sp);
                     } else {
                         uint64_t bytes = align_up_u64((uint64_t)ins.ops[0].u.imm, 16u);
-                        emit_x64_sp_adjust(&out, true, bytes, 0, loc);
+                        emit_x64_sp_adjust(&out, true, bytes, 0, win_chkstk_sym, loc);
                     }
                 }
                 continue;
@@ -345,7 +395,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                         PIR_VEC_PUSH(&out, ssp);
                     } else {
                         uint64_t bytes = align_up_u64((uint64_t)ins.ops[0].u.imm, 16u);
-                        emit_x64_sp_adjust(&out, false, bytes, 0, loc);
+                        emit_x64_sp_adjust(&out, false, bytes, 0, win_chkstk_sym, loc);
                     }
                 }
                 continue;
@@ -353,6 +403,16 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
             if (ins.op == MI_VA_START) {
                 MPReg ap_ptr = ins.ops[0].u.preg;
                 MPReg tmp = (ap_ptr == X64_SCRATCH_GP0) ? X64_SCRATCH_GP1 : X64_SCRATCH_GP0;
+                if (is_win64) {
+                    /* Win64 va_list is a flat 8B char* cursor pointing into [rbp + 16 + va_off]:
+                     * slots 0..3 are homed at [rbp+16..40], overflow stack args follow at [rbp+48..]. */
+                    uint64_t va_off = (mf->va_fixed_gp < 4u)
+                                      ? ((uint64_t)mf->va_fixed_gp * 8u)
+                                      : align_up_u64(mf->va_fixed_stack_bytes, 8u);
+                    emit_x64_lea_off(&out, tmp, X64_RBP, 16 + (int64_t)va_off, loc);
+                    emit_x64_mem(&out, false, tmp, ap_ptr, 0, 8u, false, tmp, loc);
+                    continue;
+                }
                 /* SysV AMD64 va_list:
                  *   @0:  gp_offset (i32) = min(va_fixed_gp, 6) * 8
                  *   @4:  fp_offset (i32) = 48 + min(va_fixed_fp, 8) * 16
@@ -381,6 +441,11 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                 continue;
             }
             if (ins.op == MI_X64_RET) {
+                /* Restore Win64 callee-saved XMM registers */
+                for (uint32_t i = n_cs_fp; i-- > 0u; ) {
+                    emit_x64_mem(&out, true, cs_fp[i], X64_RBP, cs_fp_off[i],
+                                 16u, false, X64_SCRATCH_GP0, loc);
+                }
                 /* Restore callee-saved GP registers */
                 for (uint32_t i = n_cs_gp; i-- > 0u; ) {
                     emit_x64_mem(&out, true, cs_gp[i], X64_RBP, cs_gp_off[i],
