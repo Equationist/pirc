@@ -81,14 +81,7 @@ bool pir_xtensa_frame_lower(MFunc *mf, PirDiag *diag) {
     }
 
     /* 2. Assign negative FP offsets to all local allocas & spill slots. */
-    for (uint32_t i = 0u; i < mf->slots.len; ++i) {
-        MStackSlot *sl = &mf->slots.data[i];
-        uint64_t al = sl->align > 0u ? (uint64_t)sl->align : 4u;
-        if (al > 16u) al = 16u;
-        uint64_t sz = sl->size > 0u ? sl->size : 1u;
-        cur = pir_frame_align_up_u64(cur + sz, al);
-        sl->fp_offset = -(int64_t)cur;
-    }
+    pir_frame_layout_slots_neg(mf, &cur, 0, 4u, 16u, 0u);
 
     uint64_t outarg_sz  = mf->has_alloca_dyn ? 0u : mf->max_out_args_bytes;
     uint64_t frame_size = pir_frame_align_up_u64(cur + outarg_sz, 16u);

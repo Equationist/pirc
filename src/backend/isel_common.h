@@ -64,10 +64,12 @@ typedef struct {
     uint32_t              nargs;
     bool                  is_variadic;
     uint32_t              fixed_count;
+    PirType               ret_type;
     const PirParamDecl   *params;
     uint32_t              param_count;
-    const PirCabiRetInfo *cabi_ret;
+    PirCabiRetInfo        cabi_ret;
     const PirFunction    *callee_fn;
+    const PirSigDef      *callee_sig;
 } PirCallSigInfo;
 
 void     pir_isel_collect_call_sig(const PirModule *mod, const PirInst *inst,
@@ -75,6 +77,70 @@ void     pir_isel_collect_call_sig(const PirModule *mod, const PirInst *inst,
 uint64_t pir_isel_compute_multi_ret_offsets(const PirCabiRetInfo *cr,
                                             uint8_t ptr_bytes,
                                             uint64_t out_offs[8]);
+
+/* =========================================================================
+ * Per-Function Map Initialization (val_vreg, blk_map, RPO order, allocas)
+ * ========================================================================= */
+
+typedef enum {
+    PIR_ISEL_ALLOCA_NONE = 0,
+    PIR_ISEL_ALLOCA_BY_VAL,
+    PIR_ISEL_ALLOCA_BY_INST
+} PirIselAllocaMode;
+
+/* Callback describing the MIR register class and byte width for a PIR value type.
+ * Set *out_bytes = 0 to leave val_vreg[v] = MVREG_NONE (e.g., PIR_SCALAR_VOID). */
+typedef void (*PirIselVregSpecFn)(PirType ty, MRegClass *out_rc, uint8_t *out_bytes);
+
+typedef struct {
+    MVReg    *val_vreg;
+    uint32_t *alloca_slot;
+    uint32_t *blk_map;
+    uint32_t *blk_order;
+    uint32_t  blk_order_len;
+    uint32_t  rpo_len;
+} PirIselFuncMaps;
+
+void pir_isel_init_func_maps(MFunc *mf, const PirFunction *fn,
+                             PirIselVregSpecFn vreg_spec, bool use_rpo,
+                             PirIselAllocaMode alloca_mode, uint32_t default_alloca_align,
+                             PirIselFuncMaps *out);
+void pir_isel_free_func_maps(PirIselFuncMaps *maps);
+
+/* =========================================================================
+ * Symbol Metadata Lookup (Single Source of Truth across all 17 ISels)
+ * ========================================================================= */
+
+typedef struct {
+    bool is_func;
+    bool is_tls;
+    bool use_got;   /* EXTERN, WEAK, or unknown symbol */
+    bool is_local;  /* PIR_LINK_INTERNAL */
+} PirSymMeta;
+
+PirSymMeta pir_isel_lookup_sym(const PirModule *mod, const char *name);
+
+/* =========================================================================
+ * Switch Case Decoding & Overflow-Safe Jump-Table Planning
+ * ========================================================================= */
+
+uint64_t pir_isel_switch_case_u64(const PirSwitchCase *sc, PirType ty);
+int64_t  pir_isel_switch_case_s64(const PirSwitchCase *sc, PirType ty);
+
+typedef struct {
+    bool     use_jtable;
+    bool     use_signed; /* true => sign-extend val & s64 keys; false => zero-extend & u64 keys */
+    int64_t  min_val;    /* Base key subtracted from switch value */
+    uint32_t span;       /* Entry count (max - min + 1) */
+} PirSwitchPlan;
+
+PirSwitchPlan pir_isel_plan_switch(const PirInst *inst, bool allow_unsigned,
+                                   uint32_t max_span, uint32_t max_density_mul,
+                                   uint32_t density_add);
+
+/* Allocate, populate, and register an MJTable in mf from pre-resolved case_mblks. */
+uint32_t pir_isel_build_jtable(MFunc *mf, const PirInst *inst, const PirSwitchPlan *plan,
+                               uint32_t def_mblk, const uint32_t *case_mblks);
 
 /* =========================================================================
  * Parallel-Copy Branch Argument Lowering
@@ -110,6 +176,8 @@ static inline uint32_t pir_frame_popcount_u32(uint32_t x) {
     return c;
 }
 
-void pir_frame_layout_slots_neg(MFunc *mf, uint64_t *cur_depth);
+void pir_frame_layout_slots_neg(MFunc *mf, uint64_t *cur_depth, int64_t fp_bias,
+                                uint32_t default_align, uint32_t max_align,
+                                uint64_t small_first_bytes);
 
 #endif /* PIR_BACKEND_ISEL_COMMON_H */

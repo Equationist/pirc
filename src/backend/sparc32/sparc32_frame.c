@@ -69,14 +69,7 @@ bool pir_sparc32_frame_lower(MFunc *mf, PirDiag *diag) {
     /* 1. Reserve [%fp - 8] for the 8-byte GP<->FP conversion scratch slot;
      *    assign negative %fp offsets to all local allocas & spill slots below it. */
     uint64_t cur = 8u;
-    for (uint32_t i = 0u; i < mf->slots.len; ++i) {
-        MStackSlot *sl = &mf->slots.data[i];
-        uint64_t al = sl->align > 0u ? (uint64_t)sl->align : 4u;
-        if (al > 8u) al = 8u; /* SPARCv8 guarantees 8-byte SP/FP alignment; >16B padded in lower.c */
-        uint64_t sz = sl->size > 0u ? sl->size : 1u;
-        cur = pir_frame_align_up_u64(cur + sz, al);
-        sl->fp_offset = -(int64_t)cur;
-    }
+    pir_frame_layout_slots_neg(mf, &cur, 0, 4u, 8u, 0u);
     uint64_t local_sz = pir_frame_align_up_u64(cur, 16u);
     uint64_t out_area = pir_frame_align_up_u64(92u + mf->max_out_args_bytes, 16u);
     if (out_area < 96u) out_area = 96u;

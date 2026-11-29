@@ -17,11 +17,10 @@
  * ========================================================================= */
 
 typedef struct {
-    FILE                *out;
-    const PirTargetSpec *target;
-    uint32_t             local_seq; /* Unique counter for LL/SC loop labels */
-    const uint32_t      *blk_redir; /* Empty jump-only trampoline redirection */
-    bool                 need_branch_relax; /* Relax 19-bit b.cond/cbz/cbnz when fn > 512 KiB */
+    PirAsmBaseCtx   base;
+    uint32_t        local_seq; /* Unique counter for LL/SC loop labels */
+    const uint32_t *blk_redir; /* Empty jump-only trampoline redirection */
+    bool            need_branch_relax; /* Relax 19-bit b.cond/cbz/cbnz when fn > 512 KiB */
 } A64AsmCtx;
 
 static uint32_t redir_blk(const A64AsmCtx *ctx, uint32_t bid) {
@@ -74,25 +73,13 @@ static void a64_emit_sym(FILE *out, const PirTargetSpec *target, const char *nam
 }
 
 static const char *cond_str(MCond c) {
-    switch (c) {
-        case MCOND_EQ: return "eq";
-        case MCOND_NE: return "ne";
-        case MCOND_CS: return "cs";
-        case MCOND_CC: return "cc";
-        case MCOND_MI: return "mi";
-        case MCOND_PL: return "pl";
-        case MCOND_VS: return "vs";
-        case MCOND_VC: return "vc";
-        case MCOND_HI: return "hi";
-        case MCOND_LS: return "ls";
-        case MCOND_GE: return "ge";
-        case MCOND_LT: return "lt";
-        case MCOND_GT: return "gt";
-        case MCOND_LE: return "le";
-        case MCOND_P:  return "vs";
-        case MCOND_NP: return "vc";
-    }
-    return "eq";
+    static const char *const CC[16] = {
+        [MCOND_EQ] = "eq", [MCOND_NE] = "ne", [MCOND_CS] = "cs", [MCOND_CC] = "cc",
+        [MCOND_MI] = "mi", [MCOND_PL] = "pl", [MCOND_VS] = "vs", [MCOND_VC] = "vc",
+        [MCOND_HI] = "hi", [MCOND_LS] = "ls", [MCOND_GE] = "ge", [MCOND_LT] = "lt",
+        [MCOND_GT] = "gt", [MCOND_LE] = "le", [MCOND_P]  = "vs", [MCOND_NP] = "vc"
+    };
+    return ((unsigned)c < 16u) ? CC[(unsigned)c] : "eq";
 }
 
 static const char *arr_str(MVecArr a) {
@@ -137,17 +124,6 @@ static void fmt_v(char *buf, size_t cap, MPReg p) {
     snprintf(buf, cap, "v%u", a64_reg_num(p));
 }
 
-static bool a64_emit_header(PirCodeEmitter *em, const PirModule *mod,
-                            const PirTargetSpec *target) {
-    A64AsmCtx *ctx = (A64AsmCtx *)em->ctx;
-    FILE *out = ctx->out;
-
-    pir_asm_emit_section_directive(out, mod, target, NULL, PIR_GSEG_RODATA, false, false, true);
-    /* Emit DWARF .file directives (1-based IDs for universal Apple as + GNU as compatibility). */
-    pir_asm_emit_dwarf_files(out, mod);
-    return true;
-}
-
 static void emit_ldr_str(FILE *out, bool is_load, MPReg reg, MPReg base, int64_t off,
                          uint8_t width, bool is_signed) {
     char rbuf[16], bbuf[16];
@@ -187,8 +163,8 @@ static void emit_ldr_str(FILE *out, bool is_load, MPReg reg, MPReg base, int64_t
 }
 
 static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
-    FILE *out = ctx->out;
-    const PirTargetSpec *target = ctx->target;
+    FILE *out = ctx->base.out;
+    const PirTargetSpec *target = ctx->base.target;
     const char *lp = pir_asm_lbl_pfx(target);
     char r0[16], r1[16], r2[16], r3[16];
 
@@ -894,8 +870,8 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
 
 static bool a64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     A64AsmCtx *ctx = (A64AsmCtx *)em->ctx;
-    FILE *out = ctx->out;
-    const PirTargetSpec *target = ctx->target;
+    FILE *out = ctx->base.out;
+    const PirTargetSpec *target = ctx->base.target;
     const PirFunction *fn = mf->pir_fn;
     const char *lp = pir_asm_lbl_pfx(target);
 
@@ -995,27 +971,9 @@ static bool a64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
     return true;
 }
 
-static bool a64_emit_globals(PirCodeEmitter *em, const PirModule *mod,
-                             const PirTargetSpec *target) {
-    A64AsmCtx *ctx = (A64AsmCtx *)em->ctx;
-    return pir_asm_emit_globals(ctx->out, mod, target, a64_needs_sym_quote);
-}
-
-static bool a64_emit_footer(PirCodeEmitter *em, const PirModule *mod,
-                            const PirTargetSpec *target) {
-    A64AsmCtx *ctx = (A64AsmCtx *)em->ctx;
-    return pir_asm_emit_module_footer(ctx->out, mod, target);
-}
-
 void pir_arm64_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target) {
     A64AsmCtx *ctx = (A64AsmCtx *)calloc(1u, sizeof(A64AsmCtx));
     if (!ctx) abort();
-    ctx->out    = out;
-    ctx->target = target;
-
-    em->ctx                = ctx;
-    em->emit_module_header = a64_emit_header;
-    em->emit_function      = a64_emit_function;
-    em->emit_globals       = a64_emit_globals;
-    em->emit_module_footer = a64_emit_footer;
+    pir_asm_std_emitter_setup(em, &ctx->base, out, target, a64_needs_sym_quote, a64_emit_function);
+    ctx->base.header_emit_text_sec = true;
 }

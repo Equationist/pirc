@@ -663,17 +663,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
 
     /* Assign small slots (scalars & spills, <= 64B) closest to x29 first so they stay
      * within 1-instruction ldur/stur [-256, 255] range even alongside large local arrays. */
-    for (uint32_t pass = 0u; pass < 2u; ++pass) {
-        for (uint32_t s = 0u; s < mf->slots.len; ++s) {
-            uint64_t sz = mf->slots.data[s].size;
-            if ((pass == 0u) != (sz <= 64u)) continue;
-            uint32_t al = mf->slots.data[s].align;
-            if (al < 1u) al = 1u;
-            cur += sz;
-            cur = pir_frame_align_up_u64(cur, (uint64_t)al);
-            mf->slots.data[s].fp_offset = -(int64_t)cur;
-        }
-    }
+    pir_frame_layout_slots_neg(mf, &cur, 0, 1u, 0u, 64u);
 
     /* Reserve fixed outgoing call arg space below locals if no dynamic alloca. */
     if (!mf->has_alloca_dyn && mf->max_out_args_bytes > 0u) {

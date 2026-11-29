@@ -860,10 +860,28 @@ void pir_asm_unexpected_op(const char *arch_name, MOpcode op) {
     abort();
 }
 
+void pir_asm_std_emitter_setup(PirCodeEmitter *em, PirAsmBaseCtx *base,
+                               FILE *out, const PirTargetSpec *target,
+                               PirAsmNeedsQuoteFn needs_quote,
+                               bool (*emit_func)(PirCodeEmitter *, const PirModule *, const MFunc *)) {
+    base->out         = out;
+    base->target      = target;
+    base->needs_quote = needs_quote;
+    em->ctx                = base;
+    em->emit_module_header = pir_asm_std_emit_header;
+    em->emit_function      = emit_func;
+    em->emit_globals       = pir_asm_std_emit_globals;
+    em->emit_module_footer = pir_asm_std_emit_footer;
+}
+
 bool pir_asm_std_emit_header(PirCodeEmitter *em, const PirModule *mod,
                              const PirTargetSpec *target) {
     PirAsmBaseCtx *ctx = (PirAsmBaseCtx *)em->ctx;
-    (void)target;
+    if (ctx->header_prefix) fputs(ctx->header_prefix, ctx->out);
+    if (ctx->header_emit_text_sec) {
+        pir_asm_emit_section_directive(ctx->out, mod, target, NULL, PIR_GSEG_RODATA, false, false, true);
+    }
+    if (ctx->header_suffix) fputs(ctx->header_suffix, ctx->out);
     pir_asm_emit_dwarf_files(ctx->out, mod);
     return true;
 }
@@ -878,6 +896,39 @@ bool pir_asm_std_emit_footer(PirCodeEmitter *em, const PirModule *mod,
                              const PirTargetSpec *target) {
     PirAsmBaseCtx *ctx = (PirAsmBaseCtx *)em->ctx;
     return pir_asm_emit_module_footer(ctx->out, mod, target);
+}
+
+void pir_asm_emit_blocks(FILE *out, const PirModule *mod, const PirTargetSpec *target,
+                         const MFunc *mf, const uint32_t *blk_redir, const bool *blk_skip,
+                         MOpcode jmp_op, bool use_bb_label,
+                         PirAsmEmitInstFn emit_inst, void *ctx) {
+    const char *lp = pir_asm_lbl_pfx(target);
+    uint32_t nb = mf->blocks.len;
+    PirDwarfLocState loc_st = { 0u, false };
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (b > 0u && blk_skip && blk_skip[b]) continue;
+        const MBlock *blk = &mf->blocks.data[b];
+        if (b > 0u) {
+            if (use_bb_label) {
+                fprintf(out, "%sBB%u_%u:\n", lp, mf->fn_index, b);
+            } else {
+                fprintf(out, "%sF%u_B%u:\n", lp, mf->fn_index, b);
+            }
+        }
+        uint32_t next_live = b + 1u;
+        while (next_live < nb && blk_skip && blk_skip[next_live]) next_live++;
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const MInst *ins = &blk->insts.data[j];
+            if (jmp_op != MI_NOP && ins->op == jmp_op && j + 1u == blk->insts.len &&
+                ins->op_count >= 1u && ins->ops[0].kind == MOP_BLOCK) {
+                uint32_t bid = ins->ops[0].u.block_id;
+                uint32_t tgt = blk_redir ? blk_redir[bid] : bid;
+                if (tgt == next_live) continue;
+            }
+            pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, ins->loc_idx);
+            emit_inst(ctx, mf, ins);
+        }
+    }
 }
 
 uint32_t pir_const_pool_add(PirConstPool *pool, uint64_t bits, uint8_t width) {
@@ -904,6 +955,28 @@ void pir_const_pool_free(PirConstPool *pool) {
     pool->data = NULL;
     pool->len  = 0u;
     pool->cap  = 0u;
+}
+
+void pir_asm_emit_const_pool(FILE *out, const PirTargetSpec *target, uint32_t fn_index,
+                             const PirConstPool *pool, const char *lbl_tag, const char *dir64) {
+    if (pool->len == 0u) return;
+    const char *lp = pir_asm_lbl_pfx(target);
+    fputs("\t.section .rodata\n", out);
+    for (uint32_t i = 0u; i < pool->len; ++i) {
+        const PirConstEntry *e = &pool->data[i];
+        if (e->width == 4u) {
+            fprintf(out, "\t.p2align 2\n%s%s%u_%u:\n\t.long 0x%08" PRIx32 "\n",
+                    lp, lbl_tag, fn_index, i, (uint32_t)(e->bits & 0xFFFFFFFFu));
+        } else if (!dir64) {
+            fprintf(out, "\t.p2align 3\n%s%s%u_%u:\n\t.long 0x%08" PRIx32 ", 0x%08" PRIx32 "\n",
+                    lp, lbl_tag, fn_index, i,
+                    (uint32_t)(e->bits & 0xFFFFFFFFu), (uint32_t)(e->bits >> 32u));
+        } else {
+            fprintf(out, "\t.p2align 3\n%s%s%u_%u:\n\t%s 0x%" PRIx64 "\n",
+                    lp, lbl_tag, fn_index, i, dir64, e->bits);
+        }
+    }
+    fputc('\n', out);
 }
 
 /* =========================================================================

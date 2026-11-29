@@ -113,51 +113,27 @@ static void emit_mem_op(FILE *out, const char *mnem, const char *reg,
 }
 
 static const char *sp64_int_br(MCond c) {
-    switch (c) {
-        case MCOND_EQ: return "be";
-        case MCOND_NE: return "bne";
-        case MCOND_LT: return "bl";
-        case MCOND_LE: return "ble";
-        case MCOND_GT: return "bg";
-        case MCOND_GE: return "bge";
-        case MCOND_CC: return "blu";
-        case MCOND_LS: return "bleu";
-        case MCOND_HI: return "bgu";
-        case MCOND_CS: return "bgeu";
-        case MCOND_MI: case MCOND_PL: case MCOND_VS: case MCOND_VC:
-        case MCOND_P:  case MCOND_NP: return "be";
-    }
-    return "be";
+    static const char *const BR[16] = {
+        [MCOND_EQ] = "be",  [MCOND_NE] = "bne", [MCOND_LT] = "bl",   [MCOND_LE] = "ble",
+        [MCOND_GT] = "bg",  [MCOND_GE] = "bge", [MCOND_CC] = "blu",  [MCOND_LS] = "bleu",
+        [MCOND_HI] = "bgu", [MCOND_CS] = "bgeu"
+    };
+    return ((unsigned)c < 16u && BR[(unsigned)c]) ? BR[(unsigned)c] : "be";
 }
 
 static const char *sp64_fp_br(MCond c, uint32_t unord) {
+    static const char *const ORD[16] = {
+        [MCOND_EQ] = "fbe", [MCOND_NE] = "fblg", [MCOND_LT] = "fbl",
+        [MCOND_LE] = "fble", [MCOND_GT] = "fbg", [MCOND_GE] = "fbge"
+    };
+    static const char *const UNORD[16] = {
+        [MCOND_EQ] = "fbue", [MCOND_NE] = "fbne", [MCOND_LT] = "fbul",
+        [MCOND_LE] = "fbule", [MCOND_GT] = "fbug", [MCOND_GE] = "fbuge"
+    };
     if (c == MCOND_VC) return "fbo";
     if (c == MCOND_VS) return "fbu";
-    if (unord != 0u) {
-        switch (c) {
-            case MCOND_EQ: return "fbue";
-            case MCOND_NE: return "fbne";
-            case MCOND_LT: return "fbul";
-            case MCOND_LE: return "fbule";
-            case MCOND_GT: return "fbug";
-            case MCOND_GE: return "fbuge";
-            case MCOND_CS: case MCOND_CC: case MCOND_MI: case MCOND_PL:
-            case MCOND_VS: case MCOND_VC: case MCOND_HI: case MCOND_LS:
-            case MCOND_P:  case MCOND_NP: return "fbue";
-        }
-    }
-    switch (c) {
-        case MCOND_EQ: return "fbe";
-        case MCOND_NE: return "fblg";
-        case MCOND_LT: return "fbl";
-        case MCOND_LE: return "fble";
-        case MCOND_GT: return "fbg";
-        case MCOND_GE: return "fbge";
-        case MCOND_CS: case MCOND_CC: case MCOND_MI: case MCOND_PL:
-        case MCOND_VS: case MCOND_VC: case MCOND_HI: case MCOND_LS:
-        case MCOND_P:  case MCOND_NP: return "fbe";
-    }
-    return "fbe";
+    const char *const *tbl = (unord != 0u) ? UNORD : ORD;
+    return ((unsigned)c < 16u && tbl[(unsigned)c]) ? tbl[(unsigned)c] : (unord ? "fbue" : "fbe");
 }
 
 static void emit_inst_sparc64(FILE *out, const PirTargetSpec *target, uint32_t func_id,

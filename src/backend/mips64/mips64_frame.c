@@ -146,12 +146,7 @@ bool pir_mips64_frame_lower(MFunc *mf, PirDiag *diag) {
             cur_neg += 8u;
             cs_fp_off[i] = -(int64_t)cur_neg;
         }
-        for (uint32_t s = 0u; s < mf->slots.len; ++s) {
-            uint64_t al = mf->slots.data[s].align > 0u ? mf->slots.data[s].align : 1u;
-            if (al > 16u) al = 16u;
-            cur_neg = pir_frame_align_up_u64(cur_neg + mf->slots.data[s].size, al);
-            mf->slots.data[s].fp_offset = -(int64_t)cur_neg;
-        }
+        pir_frame_layout_slots_neg(mf, &cur_neg, 0, 1u, 16u, 0u);
     }
 
     uint64_t static_out = mf->has_alloca_dyn ? 0u : mf->max_out_args_bytes;

@@ -130,25 +130,8 @@ static void emit_ext32(I386ISelCtx *c, MVReg dst, MVReg src, uint8_t from_w, boo
 
 static void lookup_symbol_meta(const PirModule *mod, const char *name,
                                bool *out_is_tls, bool *out_is_local, bool *out_is_func) {
-    *out_is_tls   = false;
-    *out_is_local = false;
-    *out_is_func  = false;
-    for (uint32_t i = 0u; i < mod->globals.len; ++i) {
-        const PirGlobal *g = &mod->globals.data[i];
-        if (strcmp(g->name, name) == 0) {
-            *out_is_tls   = (g->seg == PIR_GSEG_TLS);
-            *out_is_local = (g->linkage == PIR_LINK_INTERNAL);
-            return;
-        }
-    }
-    for (uint32_t i = 0u; i < mod->funcs.len; ++i) {
-        const PirFunction *f = &mod->funcs.data[i];
-        if (strcmp(f->name, name) == 0) {
-            *out_is_func  = true;
-            *out_is_local = (f->linkage == PIR_LINK_INTERNAL);
-            return;
-        }
-    }
+    PirSymMeta sm = pir_isel_lookup_sym(mod, name);
+    *out_is_tls = sm.is_tls; *out_is_local = sm.is_local; *out_is_func = sm.is_func;
 }
 
 static void emit_sym_addr(I386ISelCtx *c, MVReg dst, const char *name, int64_t off, uint32_t loc) {
@@ -342,32 +325,14 @@ static void emit_call_inst(I386ISelCtx *c, const PirInst *inst) {
     uint32_t loc = inst->loc_idx;
     bool is_ind  = (inst->op == PIR_OP_CALL_INDIRECT);
 
-    PirCabiRetInfo cabi_ret;
-    memset(&cabi_ret, 0, sizeof(cabi_ret));
-    uint32_t fixed_n = inst->operand_count - 1u;
-    bool is_variadic = false;
-    PirType ret_ty   = inst->ty;
-
-    const PirParamDecl *cal_params = NULL;
-    uint32_t cal_param_cnt = 0u;
-    if (!is_ind && inst->operands[0].u.sym.is_func &&
-        inst->operands[0].u.sym.id < c->mod->funcs.len) {
-        const PirFunction *cal = &c->mod->funcs.data[inst->operands[0].u.sym.id];
-        cabi_ret      = cal->cabi_ret;
-        fixed_n       = cal->param_count;
-        is_variadic   = cal->is_variadic;
-        ret_ty        = cal->ret_type;
-        cal_params    = cal->params;
-        cal_param_cnt = cal->param_count;
-    } else if (is_ind && inst->sig_id < c->mod->sigs.len) {
-        const PirSigDef *sig = &c->mod->sigs.data[inst->sig_id];
-        cabi_ret      = sig->cabi_ret;
-        fixed_n       = sig->param_count;
-        is_variadic   = sig->is_variadic;
-        ret_ty        = sig->ret_type;
-        cal_params    = sig->params;
-        cal_param_cnt = sig->param_count;
-    }
+    PirCallSigInfo csig;
+    pir_isel_collect_call_sig(c->mod, inst, &csig);
+    PirCabiRetInfo cabi_ret        = csig.cabi_ret;
+    uint32_t fixed_n               = csig.fixed_count;
+    bool is_variadic               = csig.is_variadic;
+    PirType ret_ty                 = csig.ret_type;
+    const PirParamDecl *cal_params = csig.params;
+    uint32_t cal_param_cnt         = csig.param_count;
 
     bool is_multi_ret = (cabi_ret.kind == PIR_CABI_RET_MULTI_REG);
     bool is_sret_pop4 = (cabi_ret.kind == PIR_CABI_RET_SRET_RAX);
@@ -1829,19 +1794,9 @@ static void select_inst(I386ISelCtx *c, const PirInst *inst) {
         case PIR_OP_SWITCH: {
             uint8_t w = i386_val_width(inst->ty);
             MVReg val = mat_ext(c, &inst->operands[0], w, true, loc);
-            uint32_t def_mb = c->blk_map[inst->targets[0].target];
-            if (inst->targets[0].arg_count > 0u) {
-                uint32_t tr = mfunc_new_block(c->mf, NULL);
-                uint32_t saved = c->cur_mblk;
-                c->cur_mblk = tr;
-                emit_branch_pcopy(c, &inst->targets[0], loc);
-                MInst jd = minst_make(MI_X64_JMP, 4u, loc); jd.op_count = 1u; jd.ops[0] = mop_block(def_mb);
-                emit(c, jd);
-                mfunc_add_edge(c->mf, tr, def_mb);
-                c->cur_mblk = saved;
-                def_mb = tr;
-            }
-
+            uint32_t def_mb = pir_isel_resolve_edge_target(c->mf, c->fn, c->blk_map, &c->cur_mblk,
+                                                           c->val_vreg, &inst->targets[0], MI_X64_JMP,
+                                                           loc, mat_op_cb, c);
             uint32_t ncases = inst->switch_case_count;
             if (ncases == 0u) {
                 MInst jd = minst_make(MI_X64_JMP, 4u, loc); jd.op_count = 1u; jd.ops[0] = mop_block(def_mb);
@@ -1850,75 +1805,43 @@ static void select_inst(I386ISelCtx *c, const PirInst *inst) {
                 return;
             }
 
-            int64_t min_v = INT64_MAX, max_v = INT64_MIN;
-            for (uint32_t k = 0u; k < ncases; ++k) {
-                int64_t cv = inst->switch_cases[k].is_negative
-                             ? -(int64_t)inst->switch_cases[k].case_lo
-                             : (int64_t)(int32_t)inst->switch_cases[k].case_lo;
-                if (cv < min_v) min_v = cv;
-                if (cv > max_v) max_v = cv;
-            }
-            uint64_t span = (uint64_t)(max_v - min_v) + 1u;
-            if (ncases >= 4u && span <= 256u && span <= (uint64_t)ncases * 4u) {
-                uint32_t *tgts = (uint32_t *)malloc((size_t)span * sizeof(uint32_t));
-                if (!tgts) abort();
-                for (uint64_t s = 0u; s < span; ++s) tgts[s] = def_mb;
+            PirSwitchPlan plan = pir_isel_plan_switch(inst, false, 256u, 4u, 0u);
+            if (plan.use_jtable) {
+                uint32_t *cmblks = (uint32_t *)malloc((size_t)ncases * sizeof(uint32_t));
+                if (!cmblks) abort();
                 for (uint32_t k = 0u; k < ncases; ++k) {
-                    int64_t cv = inst->switch_cases[k].is_negative
-                                 ? -(int64_t)inst->switch_cases[k].case_lo
-                                 : (int64_t)(int32_t)inst->switch_cases[k].case_lo;
-                    uint32_t cb = c->blk_map[inst->switch_cases[k].target.target];
-                    if (inst->switch_cases[k].target.arg_count > 0u) {
-                        uint32_t tr = mfunc_new_block(c->mf, NULL);
-                        uint32_t saved = c->cur_mblk;
-                        c->cur_mblk = tr;
-                        emit_branch_pcopy(c, &inst->switch_cases[k].target, loc);
-                        MInst jc = minst_make(MI_X64_JMP, 4u, loc); jc.op_count = 1u; jc.ops[0] = mop_block(cb);
-                        emit(c, jc);
-                        mfunc_add_edge(c->mf, tr, cb);
-                        c->cur_mblk = saved;
-                        cb = tr;
-                    }
-                    tgts[(uint64_t)(cv - min_v)] = cb;
+                    cmblks[k] = pir_isel_resolve_edge_target(c->mf, c->fn, c->blk_map, &c->cur_mblk,
+                                                             c->val_vreg, &inst->switch_cases[k].target,
+                                                             MI_X64_JMP, loc, mat_op_cb, c);
                 }
+                uint32_t jtid = pir_isel_build_jtable(c->mf, inst, &plan, def_mb, cmblks);
+                free(cmblks);
 
                 MVReg idx = new_gp(c);
                 emit_copy(c, idx, val, 4u, loc);
-                if (min_v != 0) {
+                if (plan.min_val != 0) {
                     MInst sb = minst_make(MI_X64_SUB_RI, 4u, loc);
-                    sb.op_count = 2u; sb.ops[0] = mop_vreg_defuse(idx); sb.ops[1] = mop_imm(min_v);
+                    sb.op_count = 2u; sb.ops[0] = mop_vreg_defuse(idx); sb.ops[1] = mop_imm(plan.min_val);
                     emit(c, sb);
                 }
-                uint32_t jtid = mfunc_add_jtable(c->mf, min_v, (uint32_t)span, tgts, def_mb);
                 MInst sw = minst_make(MI_X64_SWITCH_TBL, 4u, loc);
                 sw.op_count = 2u; sw.ops[0] = mop_vreg_use(idx); sw.ops[1] = mop_jtable(jtid);
                 emit(c, sw);
 
                 mfunc_add_edge(c->mf, c->cur_mblk, def_mb);
-                for (uint64_t s = 0u; s < span; ++s) {
-                    if (tgts[s] != def_mb) mfunc_add_edge(c->mf, c->cur_mblk, tgts[s]);
+                const MJTable *jt = &c->mf->jtables.data[jtid];
+                for (uint32_t s = 0u; s < jt->num_entries; ++s) {
+                    if (jt->targets[s] != def_mb) mfunc_add_edge(c->mf, c->cur_mblk, jt->targets[s]);
                 }
-                free(tgts);
                 return;
             }
 
             /* Sparse compare-and-branch chain. */
             for (uint32_t k = 0u; k < ncases; ++k) {
-                int64_t cv = inst->switch_cases[k].is_negative
-                             ? -(int64_t)inst->switch_cases[k].case_lo
-                             : (int64_t)(int32_t)inst->switch_cases[k].case_lo;
-                uint32_t cb = c->blk_map[inst->switch_cases[k].target.target];
-                if (inst->switch_cases[k].target.arg_count > 0u) {
-                    uint32_t tr = mfunc_new_block(c->mf, NULL);
-                    uint32_t saved = c->cur_mblk;
-                    c->cur_mblk = tr;
-                    emit_branch_pcopy(c, &inst->switch_cases[k].target, loc);
-                    MInst jc = minst_make(MI_X64_JMP, 4u, loc); jc.op_count = 1u; jc.ops[0] = mop_block(cb);
-                    emit(c, jc);
-                    mfunc_add_edge(c->mf, tr, cb);
-                    c->cur_mblk = saved;
-                    cb = tr;
-                }
+                int64_t cv = pir_isel_switch_case_s64(&inst->switch_cases[k], inst->ty);
+                uint32_t cb = pir_isel_resolve_edge_target(c->mf, c->fn, c->blk_map, &c->cur_mblk,
+                                                           c->val_vreg, &inst->switch_cases[k].target,
+                                                           MI_X64_JMP, loc, mat_op_cb, c);
                 uint32_t next_b = (k + 1u < ncases) ? mfunc_new_block(c->mf, NULL) : def_mb;
                 MInst cm = minst_make(MI_X64_CMP_RI, 4u, loc);
                 cm.op_count = 2u; cm.ops[0] = mop_vreg_use(val); cm.ops[1] = mop_imm(cv);
@@ -2024,6 +1947,14 @@ static void select_inst(I386ISelCtx *c, const PirInst *inst) {
  * Entry Point: pir_i386_isel_func
  * ========================================================================= */
 
+static void i386_vreg_spec(PirType ty, MRegClass *out_rc, uint8_t *out_bytes) {
+    if (i386_is_fp_type(ty)) {
+        *out_rc = MREG_CLASS_FP; *out_bytes = i386_val_width(ty);
+    } else {
+        *out_rc = MREG_CLASS_GP; *out_bytes = 4u;
+    }
+}
+
 bool pir_i386_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                         const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag) {
     mfunc_init(out_mf, fn, fn_index, target);
@@ -2040,40 +1971,12 @@ bool pir_i386_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
     ctx.multi_ret_vreg = MVREG_NONE;
     ctx.sret_ptr_vreg  = MVREG_NONE;
 
-    uint32_t nvals = fn->values.len;
     uint32_t nblks = fn->blocks.len;
-    ctx.val_vreg    = nvals ? (MVReg *)malloc(nvals * sizeof(MVReg)) : NULL;
-    ctx.alloca_slot = nvals ? (uint32_t *)malloc(nvals * sizeof(uint32_t)) : NULL;
-    ctx.blk_map     = nblks ? (uint32_t *)malloc(nblks * sizeof(uint32_t)) : NULL;
-    if ((nvals && (!ctx.val_vreg || !ctx.alloca_slot)) || (nblks && !ctx.blk_map)) abort();
-
-    for (uint32_t v = 0u; v < nvals; ++v) {
-        PirType vt = fn->values.data[v].type;
-        if (i386_is_fp_type(vt)) {
-            ctx.val_vreg[v] = new_fp(&ctx, i386_val_width(vt));
-        } else {
-            ctx.val_vreg[v] = new_gp(&ctx);
-        }
-        ctx.alloca_slot[v] = UINT32_MAX;
-    }
-
-    /* Pre-create MBlocks in RPO order matching PIR blocks. */
-    for (uint32_t b = 0u; b < nblks; ++b) {
-        ctx.blk_map[b] = mfunc_new_block(out_mf, fn->blocks.data[b].label);
-    }
-
-    /* Pre-allocate stack slots for all fixed ALLOCA_PTR instructions. */
-    for (uint32_t b = 0u; b < nblks; ++b) {
-        const PirBlock *pb = &fn->blocks.data[b];
-        for (uint32_t j = 0u; j < pb->insts.len; ++j) {
-            const PirInst *ins = &fn->insts.data[pb->insts.data[j]];
-            if (ins->op == PIR_OP_ALLOCA_PTR) {
-                uint64_t sz = ins->imm_u64 > 0u ? ins->imm_u64 : 1u;
-                uint32_t al = ins->align > 0u ? ins->align : 4u;
-                ctx.alloca_slot[ins->results[0]] = mfunc_add_slot(out_mf, sz, al, false);
-            }
-        }
-    }
+    PirIselFuncMaps maps;
+    pir_isel_init_func_maps(out_mf, fn, i386_vreg_spec, false, PIR_ISEL_ALLOCA_BY_VAL, 4u, &maps);
+    ctx.val_vreg    = maps.val_vreg;
+    ctx.alloca_slot = maps.alloca_slot;
+    ctx.blk_map     = maps.blk_map;
 
     /* Lower incoming parameters in entry block (all on stack starting at [ebp + 8]). */
     ctx.cur_mblk = ctx.blk_map[0];
@@ -2145,8 +2048,6 @@ bool pir_i386_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
         }
     }
 
-    free(ctx.val_vreg);
-    free(ctx.alloca_slot);
-    free(ctx.blk_map);
+    pir_isel_free_func_maps(&maps);
     return ctx.ok;
 }

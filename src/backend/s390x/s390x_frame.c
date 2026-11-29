@@ -91,14 +91,7 @@ bool pir_s390x_frame_lower(MFunc *mf, PirDiag *diag) {
     }
 
     /* 3. Assign local allocas & spill slots below FPR save area. */
-    for (uint32_t i = 0u; i < mf->slots.len; ++i) {
-        MStackSlot *sl = &mf->slots.data[i];
-        uint64_t al = sl->align > 0u ? (uint64_t)sl->align : 8u;
-        if (al > 16u) al = 16u; /* >16B over-aligned allocas are dynamically aligned in lower.c */
-        uint64_t sz = sl->size > 0u ? sl->size : 1u;
-        cur = pir_frame_align_up_u64(cur + sz, al);
-        sl->fp_offset = -(int64_t)cur;
-    }
+    pir_frame_layout_slots_neg(mf, &cur, 0, 8u, 16u, 0u);
 
     uint64_t local_sz = pir_frame_align_up_u64(cur, 16u);
     uint64_t out_area = pir_frame_align_up_u64(160u + mf->max_out_args_bytes, 16u);

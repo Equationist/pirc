@@ -108,33 +108,21 @@ static bool s390_cond_is_unsigned(MCond c) {
 
 static uint32_t s390_int_mask(MCond c) {
     /* SystemZ CC masks: EQ=8, LT=4, GT=2, UN/OVF=1 */
-    switch (c) {
-        case MCOND_EQ: return 8u;
-        case MCOND_NE: return 7u;
-        case MCOND_LT: case MCOND_CC: return 4u;
-        case MCOND_LE: case MCOND_LS: return 12u;
-        case MCOND_GT: case MCOND_HI: return 2u;
-        case MCOND_GE: case MCOND_CS: return 10u;
-        case MCOND_MI: case MCOND_PL: case MCOND_VS: case MCOND_VC:
-        case MCOND_P:  case MCOND_NP: return 8u;
-    }
-    return 8u;
+    static const uint8_t M[16] = {
+        [MCOND_EQ] = 8u,  [MCOND_NE] = 7u,  [MCOND_LT] = 4u,  [MCOND_CC] = 4u,
+        [MCOND_LE] = 12u, [MCOND_LS] = 12u, [MCOND_GT] = 2u,  [MCOND_HI] = 2u,
+        [MCOND_GE] = 10u, [MCOND_CS] = 10u
+    };
+    return ((unsigned)c < 16u && M[(unsigned)c]) ? (uint32_t)M[(unsigned)c] : 8u;
 }
 
 static uint32_t s390_fp_mask(MCond c, uint32_t unord) {
     /* SystemZ BFP compare CC masks: EQ=8, LT=4, GT=2, UN=1 */
-    uint32_t m = 0u;
-    switch (c) {
-        case MCOND_EQ: m = 8u; break;
-        case MCOND_NE: m = 6u; break; /* LT | GT */
-        case MCOND_LT: m = 4u; break;
-        case MCOND_LE: m = 12u; break;
-        case MCOND_GT: m = 2u; break;
-        case MCOND_GE: m = 10u; break;
-        case MCOND_CS: case MCOND_CC: case MCOND_MI: case MCOND_PL:
-        case MCOND_VS: case MCOND_VC: case MCOND_HI: case MCOND_LS:
-        case MCOND_P:  case MCOND_NP: m = 8u; break;
-    }
+    static const uint8_t M[16] = {
+        [MCOND_EQ] = 8u, [MCOND_NE] = 6u, [MCOND_LT] = 4u,
+        [MCOND_LE] = 12u, [MCOND_GT] = 2u, [MCOND_GE] = 10u
+    };
+    uint32_t m = ((unsigned)c < 16u && M[(unsigned)c]) ? (uint32_t)M[(unsigned)c] : 8u;
     if (unord != 0u) m |= 1u;
     return m;
 }

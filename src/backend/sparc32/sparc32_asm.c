@@ -61,25 +61,13 @@ static bool fits_simm13(int64_t v) {
 }
 
 static const char *sparc_cond_cc(MCond cc) {
-    switch (cc) {
-        case MCOND_EQ: return "e";
-        case MCOND_NE: return "ne";
-        case MCOND_LT: return "l";
-        case MCOND_LE: return "le";
-        case MCOND_GT: return "g";
-        case MCOND_GE: return "ge";
-        case MCOND_CC: return "lu";   /* unsigned < (carry set on SPARC subcc) */
-        case MCOND_LS: return "leu";  /* unsigned <= */
-        case MCOND_HI: return "gu";   /* unsigned > */
-        case MCOND_CS: return "geu";  /* unsigned >= */
-        case MCOND_MI: return "neg";
-        case MCOND_PL: return "pos";
-        case MCOND_VS: return "vs";
-        case MCOND_VC: return "vc";
-        case MCOND_P:  return "a";
-        case MCOND_NP: return "n";
-    }
-    return "e";
+    static const char *const CC[16] = {
+        [MCOND_EQ] = "e",   [MCOND_NE] = "ne",  [MCOND_LT] = "l",   [MCOND_LE] = "le",
+        [MCOND_GT] = "g",   [MCOND_GE] = "ge",  [MCOND_CC] = "lu",  [MCOND_LS] = "leu",
+        [MCOND_HI] = "gu",  [MCOND_CS] = "geu", [MCOND_MI] = "neg", [MCOND_PL] = "pos",
+        [MCOND_VS] = "vs",  [MCOND_VC] = "vc",  [MCOND_P]  = "a",   [MCOND_NP] = "n"
+    };
+    return ((unsigned)cc < 16u) ? CC[(unsigned)cc] : "e";
 }
 
 static inline uint32_t pool_add(PirConstPool *pool, uint8_t width, uint64_t bits) {

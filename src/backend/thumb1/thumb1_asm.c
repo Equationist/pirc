@@ -20,13 +20,12 @@
 #include <string.h>
 
 typedef struct {
-    FILE                *out;
-    const PirTargetSpec *target;
-    const uint32_t      *blk_redir;
-    uint32_t             local_lbl_seq;
-    uint32_t             lit_count;
-    uint32_t             lit_est_bytes;
-    bool                 use_far_br;
+    PirAsmBaseCtx   base;
+    const uint32_t *blk_redir;
+    uint32_t        local_lbl_seq;
+    uint32_t        lit_count;
+    uint32_t        lit_est_bytes;
+    bool            use_far_br;
 } T1AsmCtx;
 
 static bool t1_needs_sym_quote(const char *name) {
@@ -73,25 +72,13 @@ static MPReg pick_lo(uint32_t avoid_mask) {
 }
 
 static const char *cond_str(MCond c) {
-    switch (c) {
-        case MCOND_EQ: return "eq";
-        case MCOND_NE: return "ne";
-        case MCOND_CS: return "hs";
-        case MCOND_CC: return "lo";
-        case MCOND_MI: return "mi";
-        case MCOND_PL: return "pl";
-        case MCOND_VS: return "vs";
-        case MCOND_VC: return "vc";
-        case MCOND_HI: return "hi";
-        case MCOND_LS: return "ls";
-        case MCOND_GE: return "ge";
-        case MCOND_LT: return "lt";
-        case MCOND_GT: return "gt";
-        case MCOND_LE: return "le";
-        case MCOND_P:  return "vs";
-        case MCOND_NP: return "vc";
-    }
-    return "eq";
+    static const char *const CC[16] = {
+        [MCOND_EQ] = "eq", [MCOND_NE] = "ne", [MCOND_CS] = "hs", [MCOND_CC] = "lo",
+        [MCOND_MI] = "mi", [MCOND_PL] = "pl", [MCOND_VS] = "vs", [MCOND_VC] = "vc",
+        [MCOND_HI] = "hi", [MCOND_LS] = "ls", [MCOND_GE] = "ge", [MCOND_LT] = "lt",
+        [MCOND_GT] = "gt", [MCOND_LE] = "le", [MCOND_P]  = "vs", [MCOND_NP] = "vc"
+    };
+    return ((unsigned)c < 16u) ? CC[(unsigned)c] : "eq";
 }
 
 static uint32_t redir_blk(const T1AsmCtx *ctx, uint32_t b) {
@@ -122,23 +109,23 @@ static void emit_reg_list(FILE *out, uint32_t mask) {
 
 static void emit_push_mask(T1AsmCtx *ctx, uint32_t lo_mask) {
     if (lo_mask == 0u) return;
-    fputs("\tpush ", ctx->out);
-    emit_reg_list(ctx->out, lo_mask);
-    fputc('\n', ctx->out);
+    fputs("\tpush ", ctx->base.out);
+    emit_reg_list(ctx->base.out, lo_mask);
+    fputc('\n', ctx->base.out);
     note_bytes(ctx, 2u);
 }
 
 static void emit_pop_mask(T1AsmCtx *ctx, uint32_t lo_mask) {
     if (lo_mask == 0u) return;
-    fputs("\tpop ", ctx->out);
-    emit_reg_list(ctx->out, lo_mask);
-    fputc('\n', ctx->out);
+    fputs("\tpop ", ctx->base.out);
+    emit_reg_list(ctx->base.out, lo_mask);
+    fputc('\n', ctx->base.out);
     note_bytes(ctx, 2u);
 }
 
 /* Load arbitrary 32-bit immediate into a LOW register (r0..r7). */
 static void emit_li32_lo(T1AsmCtx *ctx, MPReg lo, uint32_t val) {
-    FILE *out = ctx->out;
+    FILE *out = ctx->base.out;
     const char *d = gp_name(lo);
     if (val <= 255u) {
         fprintf(out, "\tmovs %s, #%u\n", d, (unsigned)val);
@@ -162,7 +149,7 @@ static void emit_li32(T1AsmCtx *ctx, MPReg dst, uint32_t val) {
     MPReg t = T2_R0;
     emit_push_mask(ctx, reg_bit(t));
     emit_li32_lo(ctx, t, val);
-    fprintf(ctx->out, "\tmov %s, %s\n", gp_name(dst), gp_name(t));
+    fprintf(ctx->base.out, "\tmov %s, %s\n", gp_name(dst), gp_name(t));
     note_bytes(ctx, 2u);
     emit_pop_mask(ctx, reg_bit(t));
 }
@@ -170,8 +157,8 @@ static void emit_li32(T1AsmCtx *ctx, MPReg dst, uint32_t val) {
 /* Flush pending literal pool before the 1020-byte PC-relative LDR limit is approached. */
 static void maybe_flush_ltorg(T1AsmCtx *ctx, bool after_uncond) {
     if (ctx->lit_count == 0u || ctx->lit_est_bytes < 420u) return;
-    FILE *out = ctx->out;
-    const char *lp = pir_asm_lbl_pfx(ctx->target);
+    FILE *out = ctx->base.out;
+    const char *lp = pir_asm_lbl_pfx(ctx->base.target);
     if (after_uncond) {
         fprintf(out, "\t.p2align 2\n\t.ltorg\n");
     } else {
@@ -184,7 +171,7 @@ static void maybe_flush_ltorg(T1AsmCtx *ctx, bool after_uncond) {
 
 /* Adjust SP by arbitrary signed 32-bit immediate without clobbering any allocatable reg. */
 static void emit_adj_sp(T1AsmCtx *ctx, int64_t imm) {
-    FILE *out = ctx->out;
+    FILE *out = ctx->base.out;
     int32_t s32 = (int32_t)imm;
     if (s32 == 0) return;
 
@@ -221,7 +208,7 @@ static void emit_adj_sp(T1AsmCtx *ctx, int64_t imm) {
 
 /* Emit dst = src + imm for ANY dst, src in r0..r13 and ANY 32-bit imm. */
 static void emit_add_imm32(T1AsmCtx *ctx, MPReg dst, MPReg src, int64_t imm) {
-    FILE *out = ctx->out;
+    FILE *out = ctx->base.out;
     int32_t s32 = (int32_t)imm;
     if (s32 == 0) {
         if (dst != src) {
@@ -296,7 +283,7 @@ static void emit_add_imm32(T1AsmCtx *ctx, MPReg dst, MPReg src, int64_t imm) {
 /* Emit a low-reg load [addr_lo] (with optional #imm) + sign-extension if needed. */
 static void emit_ld_lo(T1AsmCtx *ctx, MPReg dst_lo, MPReg base_lo, int64_t disp,
                        uint8_t width, bool is_signed) {
-    FILE *out = ctx->out;
+    FILE *out = ctx->base.out;
     const char *d = gp_name(dst_lo);
     const char *b = gp_name(base_lo);
     const char *mn = (width == 1u) ? "ldrb" : (width == 2u) ? "ldrh" : "ldr";
@@ -318,7 +305,7 @@ static void emit_ld_lo(T1AsmCtx *ctx, MPReg dst_lo, MPReg base_lo, int64_t disp,
 /* Emit dst = *(width*)[base + disp] for ANY dst, base in r0..r13 and ANY disp. */
 static void emit_load(T1AsmCtx *ctx, MPReg dst, MPReg base, int64_t disp,
                       uint8_t width, bool is_signed) {
-    FILE *out = ctx->out;
+    FILE *out = ctx->base.out;
     if (base == T2_SP && is_lo(dst) && width == 4u &&
         disp >= 0 && disp <= 1020 && (disp & 3) == 0) {
         fprintf(out, "\tldr %s, [sp, #%" PRId64 "]\n", gp_name(dst), disp);
@@ -365,7 +352,7 @@ static void emit_load(T1AsmCtx *ctx, MPReg dst, MPReg base, int64_t disp,
 
 /* Emit *(width*)[base + disp] = src for ANY src, base in r0..r13 and ANY disp. */
 static void emit_store(T1AsmCtx *ctx, MPReg src, MPReg base, int64_t disp, uint8_t width) {
-    FILE *out = ctx->out;
+    FILE *out = ctx->base.out;
     const char *mn = (width == 1u) ? "strb" : (width == 2u) ? "strh" : "str";
     if (base == T2_SP && is_lo(src) && width == 4u &&
         disp >= 0 && disp <= 1020 && (disp & 3) == 0) {
@@ -415,7 +402,7 @@ static void emit_store(T1AsmCtx *ctx, MPReg src, MPReg base, int64_t disp, uint8
 /* Emit a destructive 2-operand low-reg ALU op: d_lo = a_lo OP b_lo. */
 static void emit_alu2_lo(T1AsmCtx *ctx, const char *mn, bool commutative,
                          MPReg d, MPReg a, MPReg b) {
-    FILE *out = ctx->out;
+    FILE *out = ctx->base.out;
     if (d == a) {
         if (strcmp(mn, "muls") == 0) {
             fprintf(out, "\tmuls %s, %s, %s\n", gp_name(d), gp_name(b), gp_name(d));
@@ -452,7 +439,7 @@ static void emit_alu2_lo(T1AsmCtx *ctx, const char *mn, bool commutative,
 /* Marshal arbitrary (possibly high) regs into low regs for 3-op ALU (adds/subs or 2-op destructive). */
 static void emit_binop_rr(T1AsmCtx *ctx, const char *mn, bool is_3op, bool commutative,
                           MPReg d, MPReg a, MPReg b) {
-    FILE *out = ctx->out;
+    FILE *out = ctx->base.out;
     uint32_t avoid = reg_bit(d) | reg_bit(a) | reg_bit(b);
     uint32_t save_mask = 0u;
     MPReg ld = d, la = a, lb = b;
@@ -509,8 +496,8 @@ static void emit_binop_rr(T1AsmCtx *ctx, const char *mn, bool is_3op, bool commu
 
 /* Emit unconditional branch to block label (near b or far bx r12). */
 static void emit_branch_blk(T1AsmCtx *ctx, const MFunc *mf, uint32_t blk_id) {
-    FILE *out = ctx->out;
-    const char *lp = pir_asm_lbl_pfx(ctx->target);
+    FILE *out = ctx->base.out;
+    const char *lp = pir_asm_lbl_pfx(ctx->base.target);
     uint32_t tb = redir_blk(ctx, blk_id);
     if (!ctx->use_far_br) {
         fprintf(out, "\tb %sF%u_B%u\n", lp, mf->fn_index, tb);
@@ -529,8 +516,8 @@ static void emit_branch_blk(T1AsmCtx *ctx, const MFunc *mf, uint32_t blk_id) {
 
 /* Emit conditional branch to block label using inverted short skip + near/far branch. */
 static void emit_cond_branch_blk(T1AsmCtx *ctx, const MFunc *mf, MCond cc, uint32_t blk_id) {
-    FILE *out = ctx->out;
-    const char *lp = pir_asm_lbl_pfx(ctx->target);
+    FILE *out = ctx->base.out;
+    const char *lp = pir_asm_lbl_pfx(ctx->base.target);
     MCond inv = pir_asm_invert_cond(cc);
     uint32_t seq = ctx->local_lbl_seq++;
     fprintf(out, "\tb%s %sbrsk_%u\n", cond_str(inv), lp, seq);
@@ -539,21 +526,9 @@ static void emit_cond_branch_blk(T1AsmCtx *ctx, const MFunc *mf, MCond cc, uint3
     fprintf(out, "%sbrsk_%u:\n", lp, seq);
 }
 
-static bool t1_emit_header(PirCodeEmitter *em, const PirModule *mod,
-                           const PirTargetSpec *target) {
-    (void)target;
-    T1AsmCtx *ctx = (T1AsmCtx *)em->ctx;
-    fprintf(ctx->out, "@ Generated by pirc (ARM Cortex-M0 / ARMv6-M Thumb-1 soft-float)\n");
-    fprintf(ctx->out, "\t.syntax unified\n");
-    fprintf(ctx->out, "\t.arch armv6-m\n");
-    fprintf(ctx->out, "\t.thumb\n");
-    pir_asm_emit_dwarf_files(ctx->out, mod);
-    return true;
-}
-
 static void emit_inst(T1AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
-    FILE *out = ctx->out;
-    const PirTargetSpec *target = ctx->target;
+    FILE *out = ctx->base.out;
+    const PirTargetSpec *target = ctx->base.target;
     const char *lp = pir_asm_lbl_pfx(target);
 
     switch ((unsigned)ins->op) {
@@ -1049,8 +1024,8 @@ static void emit_inst(T1AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
 
 static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     T1AsmCtx *ctx = (T1AsmCtx *)em->ctx;
-    FILE *out = ctx->out;
-    const PirTargetSpec *target = ctx->target;
+    FILE *out = ctx->base.out;
+    const PirTargetSpec *target = ctx->base.target;
     const char *lp = pir_asm_lbl_pfx(target);
 
     uint32_t nb = mf->blocks.len;
@@ -1103,11 +1078,7 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
         ctx->lit_est_bytes = 0u;
     }
 
-    fputs("\t.cfi_endproc\n\t.size ", out);
-    pir_asm_emit_sym(out, target, mf->pir_fn->name, NULL, t1_needs_sym_quote);
-    fputs(", .-", out);
-    pir_asm_emit_sym(out, target, mf->pir_fn->name, NULL, t1_needs_sym_quote);
-    fputs("\n\n", out);
+    pir_asm_emit_func_epilogue(out, mod, target, mf, t1_needs_sym_quote);
 
     ctx->blk_redir = NULL;
     free(blk_redir);
@@ -1115,27 +1086,9 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
     return true;
 }
 
-static bool t1_emit_globals(PirCodeEmitter *em, const PirModule *mod,
-                            const PirTargetSpec *target) {
-    T1AsmCtx *ctx = (T1AsmCtx *)em->ctx;
-    return pir_asm_emit_globals(ctx->out, mod, target, t1_needs_sym_quote);
-}
-
-static bool t1_emit_footer(PirCodeEmitter *em, const PirModule *mod,
-                           const PirTargetSpec *target) {
-    T1AsmCtx *ctx = (T1AsmCtx *)em->ctx;
-    return pir_asm_emit_module_footer(ctx->out, mod, target);
-}
-
 void pir_thumb1_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target) {
     T1AsmCtx *ctx = (T1AsmCtx *)calloc(1u, sizeof(T1AsmCtx));
     if (!ctx) abort();
-    ctx->out    = out;
-    ctx->target = target;
-
-    em->ctx                = ctx;
-    em->emit_module_header = t1_emit_header;
-    em->emit_function      = t1_emit_function;
-    em->emit_globals       = t1_emit_globals;
-    em->emit_module_footer = t1_emit_footer;
+    pir_asm_std_emitter_setup(em, &ctx->base, out, target, t1_needs_sym_quote, t1_emit_function);
+    ctx->base.header_prefix = "@ Generated by pirc (ARM Cortex-M0 / ARMv6-M Thumb-1 soft-float)\n\t.syntax unified\n\t.arch armv6-m\n\t.thumb\n";
 }

@@ -200,27 +200,8 @@ static void emit_imm_gp(ISelCtx *c, MVReg dst, uint64_t val, uint8_t width, uint
 
 static void lookup_symbol_meta(const PirModule *mod, const char *name,
                                bool *out_is_func, bool *out_is_tls, bool *out_use_got) {
-    *out_is_func = false;
-    *out_is_tls  = false;
-    *out_use_got = false;
-    for (uint32_t i = 0u; i < mod->globals.len; ++i) {
-        const PirGlobal *g = &mod->globals.data[i];
-        if (strcmp(g->name, name) == 0) {
-            *out_is_tls  = (g->seg == PIR_GSEG_TLS);
-            *out_use_got = (g->linkage == PIR_LINK_EXTERN || g->linkage == PIR_LINK_WEAK);
-            return;
-        }
-    }
-    for (uint32_t i = 0u; i < mod->funcs.len; ++i) {
-        const PirFunction *f = &mod->funcs.data[i];
-        if (strcmp(f->name, name) == 0) {
-            *out_is_func = true;
-            *out_use_got = (f->linkage == PIR_LINK_EXTERN || f->linkage == PIR_LINK_WEAK);
-            return;
-        }
-    }
-    /* Unknown symbol: assume extern GOT */
-    *out_use_got = true;
+    PirSymMeta sm = pir_isel_lookup_sym(mod, name);
+    *out_is_func = sm.is_func; *out_is_tls = sm.is_tls; *out_use_got = sm.use_got;
 }
 
 static void emit_sym_addr(ISelCtx *c, MVReg dst, const char *name, int64_t offset, uint32_t loc) {
@@ -1404,30 +1385,14 @@ static void emit_call_inst(ISelCtx *c, const PirInst *inst, uint32_t loc) {
         return;
     }
 
-    bool is_variadic = false;
-    uint32_t fixed_count = nargs;
-    PirType ret_ty = inst->ty;
-    PirCabiRetInfo cabi_ret;
-    memset(&cabi_ret, 0, sizeof(cabi_ret));
-    const PirParamDecl *cal_params = NULL;
-    uint32_t cal_param_count = 0u;
-    if (is_ind) {
-        const PirSigDef *sig = &c->mod->sigs.data[inst->sig_id];
-        is_variadic     = sig->is_variadic;
-        fixed_count     = sig->param_count;
-        ret_ty          = sig->ret_type;
-        cabi_ret        = sig->cabi_ret;
-        cal_params      = sig->params;
-        cal_param_count = sig->param_count;
-    } else if (inst->operands[0].u.sym.is_func && inst->operands[0].u.sym.id < c->mod->funcs.len) {
-        const PirFunction *cal = &c->mod->funcs.data[inst->operands[0].u.sym.id];
-        is_variadic     = cal->is_variadic;
-        fixed_count     = cal->param_count;
-        ret_ty          = cal->ret_type;
-        cabi_ret        = cal->cabi_ret;
-        cal_params      = cal->params;
-        cal_param_count = cal->param_count;
-    }
+    PirCallSigInfo csig;
+    pir_isel_collect_call_sig(c->mod, inst, &csig);
+    bool is_variadic              = csig.is_variadic;
+    uint32_t fixed_count          = csig.fixed_count;
+    PirType ret_ty                = csig.ret_type;
+    PirCabiRetInfo cabi_ret       = csig.cabi_ret;
+    const PirParamDecl *cal_params = csig.params;
+    uint32_t cal_param_count      = csig.param_count;
 
     bool has_hidden_out = (cabi_ret.kind == PIR_CABI_RET_SRET_X8 ||
                            cabi_ret.kind == PIR_CABI_RET_MULTI_REG) && nargs > 0u;
@@ -3112,10 +3077,6 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
 
         case PIR_OP_SWITCH: {
             uint8_t w = pir_type_vreg_bytes(inst->ty);
-            uint64_t type_mask = (inst->ty.u.scalar == PIR_SCALAR_I8)  ? UINT64_C(0xFF)
-                               : (inst->ty.u.scalar == PIR_SCALAR_I16) ? UINT64_C(0xFFFF)
-                               : (inst->ty.u.scalar == PIR_SCALAR_I32) ? UINT64_C(0xFFFFFFFF)
-                                                                       : ~UINT64_C(0);
             uint32_t def_mblk = prepare_branch_edge(c, &inst->targets[0], loc);
             uint32_t nc = inst->switch_case_count;
 
@@ -3126,67 +3087,15 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
             }
 
             /* Decide whether to emit a PC-relative jump table (dense >= 4 cases). */
-            bool use_jtable = false;
-            bool jt_signed  = false;
-            int64_t min_v = 0;
-            uint64_t jt_span = 0u;
-            if (nc >= 4u) {
-                uint64_t u_min = 0u, u_max = 0u;
-                int64_t  s_min = 0,  s_max = 0;
-                uint32_t bits = pir_scalar_bits(inst->ty.u.scalar, 8u);
-                for (uint32_t i = 0u; i < nc; ++i) {
-                    uint64_t uv = (inst->switch_cases[i].is_negative
-                                   ? (UINT64_C(0) - inst->switch_cases[i].case_lo)
-                                   : inst->switch_cases[i].case_lo) & type_mask;
-                    int64_t sv = (bits == 8u)  ? (int64_t)(int8_t)uv
-                               : (bits == 16u) ? (int64_t)(int16_t)uv
-                               : (bits == 32u) ? (int64_t)(int32_t)uv
-                                               : (int64_t)uv;
-                    if (i == 0u || uv < u_min) u_min = uv;
-                    if (i == 0u || uv > u_max) u_max = uv;
-                    if (i == 0u || sv < s_min) s_min = sv;
-                    if (i == 0u || sv > s_max) s_max = sv;
-                }
-                uint64_t u_span = u_max - u_min;
-                uint64_t s_span = (uint64_t)s_max - (uint64_t)s_min;
-                bool u_ok = (u_span <= 255u && (u_span + 1u) <= (uint64_t)nc * 4u);
-                bool s_ok = (s_span <= 255u && (s_span + 1u) <= (uint64_t)nc * 4u);
-                if (u_ok && (!s_ok || u_span <= s_span)) {
-                    use_jtable = true;
-                    jt_signed  = false;
-                    min_v      = (int64_t)u_min;
-                    jt_span    = u_span;
-                } else if (s_ok) {
-                    use_jtable = true;
-                    jt_signed  = true;
-                    min_v      = s_min;
-                    jt_span    = s_span;
-                }
-            }
+            PirSwitchPlan plan = pir_isel_plan_switch(inst, true, 256u, 4u, 0u);
+            bool use_jtable = plan.use_jtable;
+            bool jt_signed  = plan.use_signed;
 
             MVReg val = normalize_int(c, mat_op(c, &inst->operands[0], loc),
                                       inst->ty, use_jtable && jt_signed, loc);
 
             if (use_jtable) {
-                uint32_t nent = (uint32_t)(jt_span + 1u);
-                uint32_t bits = pir_scalar_bits(inst->ty.u.scalar, 8u);
-                uint32_t *tbl = (uint32_t *)malloc((size_t)nent * sizeof(uint32_t));
-                if (!tbl) abort();
-                for (uint32_t k = 0u; k < nent; ++k) tbl[k] = def_mblk;
-                for (uint32_t i = 0u; i < nc; ++i) {
-                    uint64_t uv = (inst->switch_cases[i].is_negative
-                                   ? (UINT64_C(0) - inst->switch_cases[i].case_lo)
-                                   : inst->switch_cases[i].case_lo) & type_mask;
-                    uint64_t cv_u = jt_signed
-                                    ? (uint64_t)((bits == 8u)  ? (int64_t)(int8_t)uv
-                                               : (bits == 16u) ? (int64_t)(int16_t)uv
-                                               : (bits == 32u) ? (int64_t)(int32_t)uv
-                                                               : (int64_t)uv)
-                                    : uv;
-                    tbl[(uint32_t)(cv_u - (uint64_t)min_v)] = case_mblks[i];
-                }
-                uint32_t jt_id = mfunc_add_jtable(c->mf, min_v, nent, tbl, def_mblk);
-                free(tbl);
+                uint32_t jt_id = pir_isel_build_jtable(c->mf, inst, &plan, def_mblk, case_mblks);
 
                 /* Ensure value is sign/zero-extended to 64-bit if i8/i16/i32 switch */
                 MVReg val64 = val;
@@ -3210,9 +3119,7 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
             } else {
                 /* Linear compare-and-branch chain (mask case values to switch type width) */
                 for (uint32_t i = 0u; i < nc; ++i) {
-                    uint64_t cv = (inst->switch_cases[i].is_negative
-                                   ? (UINT64_C(0) - inst->switch_cases[i].case_lo)
-                                   : inst->switch_cases[i].case_lo) & type_mask;
+                    uint64_t cv = pir_isel_switch_case_u64(&inst->switch_cases[i], inst->ty);
                     if (cv <= 4095u) {
                         MInst cmp = minst_make(MI_A64_CMP_RI, w, loc);
                         cmp.op_count = 2u; cmp.ops[0] = mop_vreg_use(val); cmp.ops[1] = mop_imm((int64_t)cv);

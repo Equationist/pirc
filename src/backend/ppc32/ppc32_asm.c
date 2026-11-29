@@ -17,13 +17,11 @@
 #include "backend/asm_common.h"
 
 typedef struct {
-    FILE                *out;
-    const PirTargetSpec *target;
-    uint32_t             local_seq;
-    const uint32_t      *blk_redir;
-    bool                 need_branch_relax;
-    PIR_VEC(uint32_t)    f32_pool;
-    PIR_VEC(uint64_t)    f64_pool;
+    PirAsmBaseCtx   base;
+    uint32_t        local_seq;
+    const uint32_t *blk_redir;
+    bool            need_branch_relax;
+    PirConstPool    cpool;
 } PpcAsmCtx;
 
 static uint32_t redir_blk(const PpcAsmCtx *ctx, uint32_t bid) {
@@ -74,29 +72,11 @@ static void ppc32_prepare_op_sym(PpcAsmCtx *ctx, const char *name, char *alias_b
         return;
     }
     uint32_t seq = ctx->local_seq++;
-    const char *lp = pir_asm_lbl_pfx(ctx->target);
+    const char *lp = pir_asm_lbl_pfx(ctx->base.target);
     snprintf(alias_buf, alias_sz, "%sPS%u", lp, seq);
-    fprintf(ctx->out, "\t.set %s, ", alias_buf);
-    ppc32_emit_sym(ctx->out, ctx->target, name);
-    fputc('\n', ctx->out);
-}
-
-static uint32_t add_f32_const(PpcAsmCtx *ctx, uint32_t bits) {
-    for (uint32_t i = 0u; i < ctx->f32_pool.len; ++i) {
-        if (ctx->f32_pool.data[i] == bits) return i;
-    }
-    uint32_t id = ctx->f32_pool.len;
-    PIR_VEC_PUSH(&ctx->f32_pool, bits);
-    return id;
-}
-
-static uint32_t add_f64_const(PpcAsmCtx *ctx, uint64_t bits) {
-    for (uint32_t i = 0u; i < ctx->f64_pool.len; ++i) {
-        if (ctx->f64_pool.data[i] == bits) return i;
-    }
-    uint32_t id = ctx->f64_pool.len;
-    PIR_VEC_PUSH(&ctx->f64_pool, bits);
-    return id;
+    fprintf(ctx->base.out, "\t.set %s, ", alias_buf);
+    ppc32_emit_sym(ctx->base.out, ctx->base.target, name);
+    fputc('\n', ctx->base.out);
 }
 
 static void emit_li_imm(FILE *out, unsigned rd, int32_t v) {
@@ -114,21 +94,20 @@ static void emit_li_imm(FILE *out, unsigned rd, int32_t v) {
 }
 
 static void emit_bc(PpcAsmCtx *ctx, const MFunc *mf, MCond c, uint32_t dst_blk) {
-    FILE *out = ctx->out;
-    const char *lp = pir_asm_lbl_pfx(ctx->target);
-    const char *mn = "beq";
-    const char *inv = "bne";
-
-    switch (c) {
-        case MCOND_EQ: mn = "beq"; inv = "bne"; break;
-        case MCOND_NE: mn = "bne"; inv = "beq"; break;
-        case MCOND_LT: case MCOND_CC: case MCOND_MI: mn = "blt"; inv = "bge"; break;
-        case MCOND_GE: case MCOND_CS: case MCOND_PL: mn = "bge"; inv = "blt"; break;
-        case MCOND_GT: case MCOND_HI: mn = "bgt"; inv = "ble"; break;
-        case MCOND_LE: case MCOND_LS: mn = "ble"; inv = "bgt"; break;
-        case MCOND_VS: case MCOND_P:  mn = "bun"; inv = "bnu"; break;
-        case MCOND_VC: case MCOND_NP: mn = "bnu"; inv = "bun"; break;
-    }
+    static const struct { const char *mn; const char *inv; } TBL[16] = {
+        [MCOND_EQ] = { "beq", "bne" }, [MCOND_NE] = { "bne", "beq" },
+        [MCOND_LT] = { "blt", "bge" }, [MCOND_CC] = { "blt", "bge" }, [MCOND_MI] = { "blt", "bge" },
+        [MCOND_GE] = { "bge", "blt" }, [MCOND_CS] = { "bge", "blt" }, [MCOND_PL] = { "bge", "blt" },
+        [MCOND_GT] = { "bgt", "ble" }, [MCOND_HI] = { "bgt", "ble" },
+        [MCOND_LE] = { "ble", "bgt" }, [MCOND_LS] = { "ble", "bgt" },
+        [MCOND_VS] = { "bun", "bnu" }, [MCOND_P]  = { "bun", "bnu" },
+        [MCOND_VC] = { "bnu", "bun" }, [MCOND_NP] = { "bnu", "bun" }
+    };
+    FILE *out = ctx->base.out;
+    const char *lp = pir_asm_lbl_pfx(ctx->base.target);
+    unsigned idx = (unsigned)c;
+    const char *mn  = (idx < 16u && TBL[idx].mn) ? TBL[idx].mn  : "beq";
+    const char *inv = (idx < 16u && TBL[idx].mn) ? TBL[idx].inv : "bne";
     if (ctx->need_branch_relax) {
         uint32_t seq = ctx->local_seq++;
         fprintf(out, "\t%s %sBRX%u\n", inv, lp, seq);
@@ -139,17 +118,10 @@ static void emit_bc(PpcAsmCtx *ctx, const MFunc *mf, MCond c, uint32_t dst_blk) 
     }
 }
 
-static bool ppc32_emit_header(PirCodeEmitter *em, const PirModule *mod,
-                              const PirTargetSpec *target) {
-    PpcAsmCtx *ctx = (PpcAsmCtx *)em->ctx;
-    pir_asm_emit_section_directive(ctx->out, mod, target, NULL, PIR_GSEG_RODATA, false, false, true);
-    pir_asm_emit_dwarf_files(ctx->out, mod);
-    return true;
-}
-
-static void emit_inst(PpcAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
-    FILE *out = ctx->out;
-    const PirTargetSpec *target = ctx->target;
+static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
+    PpcAsmCtx *ctx = (PpcAsmCtx *)vctx;
+    FILE *out = ctx->base.out;
+    const PirTargetSpec *target = ctx->base.target;
     const char *lp = pir_asm_lbl_pfx(target);
 
     switch ((unsigned)ins->op) {
@@ -472,13 +444,13 @@ static void emit_inst(PpcAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             unsigned fd = fp_num(ins->ops[0].u.preg);
             uint64_t bits = (uint64_t)ins->ops[1].u.imm;
             if (ins->width == 4u) {
-                uint32_t cid = add_f32_const(ctx, (uint32_t)bits);
-                fprintf(out, "\tlis 12, %sFS%u_%u@ha\n", lp, mf->fn_index, cid);
-                fprintf(out, "\tlfs %u, %sFS%u_%u@l(12)\n", fd, lp, mf->fn_index, cid);
+                uint32_t cid = pir_const_pool_add(&ctx->cpool, (uint32_t)bits, 4u);
+                fprintf(out, "\tlis 12, %sFC%u_%u@ha\n", lp, mf->fn_index, cid);
+                fprintf(out, "\tlfs %u, %sFC%u_%u@l(12)\n", fd, lp, mf->fn_index, cid);
             } else {
-                uint32_t cid = add_f64_const(ctx, bits);
-                fprintf(out, "\tlis 12, %sFD%u_%u@ha\n", lp, mf->fn_index, cid);
-                fprintf(out, "\tlfd %u, %sFD%u_%u@l(12)\n", fd, lp, mf->fn_index, cid);
+                uint32_t cid = pir_const_pool_add(&ctx->cpool, bits, 8u);
+                fprintf(out, "\tlis 12, %sFC%u_%u@ha\n", lp, mf->fn_index, cid);
+                fprintf(out, "\tlfd %u, %sFC%u_%u@l(12)\n", fd, lp, mf->fn_index, cid);
             }
             return;
         }
@@ -603,12 +575,10 @@ static uint32_t ppc32_max_inst_words(const MInst *ins) {
 
 static bool ppc32_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     PpcAsmCtx *ctx = (PpcAsmCtx *)em->ctx;
-    FILE *out = ctx->out;
-    const PirTargetSpec *target = ctx->target;
-    const char *lp = pir_asm_lbl_pfx(target);
+    FILE *out = ctx->base.out;
+    const PirTargetSpec *target = ctx->base.target;
 
-    ctx->f32_pool.len = 0u;
-    ctx->f64_pool.len = 0u;
+    ctx->cpool.len = 0u;
 
     uint32_t total_words = 0u;
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
@@ -626,49 +596,11 @@ static bool ppc32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
     ctx->blk_redir = blk_redir;
 
     pir_asm_emit_func_prologue(out, mod, target, mf, 2u, "@", ppc32_needs_sym_quote);
-
-    PirDwarfLocState loc_st = { 0u, false };
-    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
-        if (b > 0u && blk_skip && blk_skip[b]) continue;
-        const MBlock *blk = &mf->blocks.data[b];
-        if (b > 0u) {
-            fprintf(out, "%sBB%u_%u:\n", lp, mf->fn_index, b);
-        }
-        uint32_t next_live = b + 1u;
-        while (next_live < mf->blocks.len && blk_skip && blk_skip[next_live]) next_live++;
-
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            const MInst *ins = &blk->insts.data[j];
-            if (ins->op == MI_PPC_B && j + 1u == blk->insts.len &&
-                redir_blk(ctx, ins->ops[0].u.block_id) == next_live) {
-                continue;
-            }
-            pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, ins->loc_idx);
-            emit_inst(ctx, mf, ins);
-        }
-    }
-
+    pir_asm_emit_blocks(out, mod, target, mf, blk_redir, blk_skip, MI_PPC_B, true, emit_inst, ctx);
     pir_asm_emit_jtables(out, target, mf, blk_redir);
     pir_asm_emit_func_epilogue(out, mod, target, mf, ppc32_needs_sym_quote);
-
-    if (ctx->f32_pool.len > 0u) {
-        fputs("\t.section .rodata\n", out);
-        fputs("\t.p2align 2\n", out);
-        for (uint32_t i = 0u; i < ctx->f32_pool.len; ++i) {
-            fprintf(out, "%sFS%u_%u:\n", lp, mf->fn_index, i);
-            fprintf(out, "\t.long 0x%" PRIx32 "\n", ctx->f32_pool.data[i]);
-        }
-        fputc('\n', out);
-    }
-    if (ctx->f64_pool.len > 0u) {
-        fputs("\t.section .rodata\n", out);
-        fputs("\t.p2align 3\n", out);
-        for (uint32_t i = 0u; i < ctx->f64_pool.len; ++i) {
-            fprintf(out, "%sFD%u_%u:\n", lp, mf->fn_index, i);
-            fprintf(out, "\t.quad 0x%" PRIx64 "\n", ctx->f64_pool.data[i]);
-        }
-        fputc('\n', out);
-    }
+    pir_asm_emit_const_pool(out, target, mf->fn_index, &ctx->cpool, "FC", ".quad");
+    pir_const_pool_free(&ctx->cpool);
 
     ctx->blk_redir = NULL;
     free(blk_redir);
@@ -676,28 +608,9 @@ static bool ppc32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
     return true;
 }
 
-static bool ppc32_emit_globals(PirCodeEmitter *em, const PirModule *mod,
-                               const PirTargetSpec *target) {
-    PpcAsmCtx *ctx = (PpcAsmCtx *)em->ctx;
-    return pir_asm_emit_globals(ctx->out, mod, target, ppc32_needs_sym_quote);
-}
-
-static bool ppc32_emit_footer(PirCodeEmitter *em, const PirModule *mod,
-                              const PirTargetSpec *target) {
-    PpcAsmCtx *ctx = (PpcAsmCtx *)em->ctx;
-    PIR_VEC_FREE(&ctx->f32_pool);
-    PIR_VEC_FREE(&ctx->f64_pool);
-    return pir_asm_emit_module_footer(ctx->out, mod, target);
-}
-
 void pir_ppc32_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target) {
     PpcAsmCtx *ctx = (PpcAsmCtx *)calloc(1u, sizeof(PpcAsmCtx));
     if (!ctx) abort();
-    ctx->out    = out;
-    ctx->target = target;
-    em->ctx                = ctx;
-    em->emit_module_header = ppc32_emit_header;
-    em->emit_function      = ppc32_emit_function;
-    em->emit_globals       = ppc32_emit_globals;
-    em->emit_module_footer = ppc32_emit_footer;
+    pir_asm_std_emitter_setup(em, &ctx->base, out, target, ppc32_needs_sym_quote, ppc32_emit_function);
+    ctx->base.header_emit_text_sec = true;
 }

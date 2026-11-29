@@ -89,11 +89,28 @@ typedef struct {
     FILE                *out;
     const PirTargetSpec *target;
     PirAsmNeedsQuoteFn   needs_quote;
+    const char          *header_prefix;
+    const char          *header_suffix;
+    bool                 header_emit_text_sec;
 } PirAsmBaseCtx;
 
+void pir_asm_std_emitter_setup(PirCodeEmitter *em, PirAsmBaseCtx *base,
+                               FILE *out, const PirTargetSpec *target,
+                               PirAsmNeedsQuoteFn needs_quote,
+                               bool (*emit_func)(PirCodeEmitter *, const PirModule *, const MFunc *));
 bool pir_asm_std_emit_header(PirCodeEmitter *em, const PirModule *mod, const PirTargetSpec *target);
 bool pir_asm_std_emit_globals(PirCodeEmitter *em, const PirModule *mod, const PirTargetSpec *target);
 bool pir_asm_std_emit_footer(PirCodeEmitter *em, const PirModule *mod, const PirTargetSpec *target);
+
+/* Emit all non-skipped MIR blocks with labels, DWARF .loc, and fallthrough jump elision.
+ * use_bb_label: true => "<lp>BB<fn>_<b>:", false => "<lp>F<fn>_B<b>:".
+ * Pass jmp_op == MI_NOP to disable fallthrough jump elision. */
+typedef void (*PirAsmEmitInstFn)(void *ctx, const MFunc *mf, const MInst *ins);
+
+void pir_asm_emit_blocks(FILE *out, const PirModule *mod, const PirTargetSpec *target,
+                         const MFunc *mf, const uint32_t *blk_redir, const bool *blk_skip,
+                         MOpcode jmp_op, bool use_bb_label,
+                         PirAsmEmitInstFn emit_inst, void *ctx);
 
 /* Reusable deduplicating literal pool for FP/integer constants. */
 typedef struct {
@@ -109,5 +126,9 @@ typedef struct {
 
 uint32_t pir_const_pool_add(PirConstPool *pool, uint64_t bits, uint8_t width);
 void     pir_const_pool_free(PirConstPool *pool);
+/* Emit .section .rodata entries labeled <lp><tag><fn_index>_<i>.
+ * If dir64 == NULL, 8-byte entries emit two LE .long directives; else "\t<dir64> 0x...". */
+void     pir_asm_emit_const_pool(FILE *out, const PirTargetSpec *target, uint32_t fn_index,
+                                 const PirConstPool *pool, const char *lbl_tag, const char *dir64);
 
 #endif /* PIR_BACKEND_ASM_COMMON_H */

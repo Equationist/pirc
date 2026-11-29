@@ -46,25 +46,13 @@ static bool m68k_is_a_reg(MPReg r) {
 }
 
 static const char *m68k_cond_cc(MCond cc) {
-    switch (cc) {
-        case MCOND_EQ: return "eq";
-        case MCOND_NE: return "ne";
-        case MCOND_LT: return "lt";
-        case MCOND_LE: return "le";
-        case MCOND_GT: return "gt";
-        case MCOND_GE: return "ge";
-        case MCOND_CC: return "cs"; /* unsigned < (M68k borrow -> C=1) */
-        case MCOND_LS: return "ls"; /* unsigned <= */
-        case MCOND_HI: return "hi"; /* unsigned > */
-        case MCOND_CS: return "cc"; /* unsigned >= (M68k no borrow -> C=0) */
-        case MCOND_MI: return "mi";
-        case MCOND_PL: return "pl";
-        case MCOND_VS: return "vs";
-        case MCOND_VC: return "vc";
-        case MCOND_P:  return "t";
-        case MCOND_NP: return "f";
-    }
-    return "eq";
+    static const char *const CC[16] = {
+        [MCOND_EQ] = "eq", [MCOND_NE] = "ne", [MCOND_LT] = "lt", [MCOND_LE] = "le",
+        [MCOND_GT] = "gt", [MCOND_GE] = "ge", [MCOND_CC] = "cs", [MCOND_LS] = "ls",
+        [MCOND_HI] = "hi", [MCOND_CS] = "cc", [MCOND_MI] = "mi", [MCOND_PL] = "pl",
+        [MCOND_VS] = "vs", [MCOND_VC] = "vc", [MCOND_P]  = "t",  [MCOND_NP] = "f"
+    };
+    return ((unsigned)cc < 16u) ? CC[(unsigned)cc] : "eq";
 }
 
 static const char *m68k_size_sfx(uint8_t w) {

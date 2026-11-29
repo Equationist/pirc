@@ -77,14 +77,7 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
 
     /* 1. Assign negative r7 (FP) offsets to all local allocas & spill slots. */
     uint64_t cur = 0u;
-    for (uint32_t i = 0u; i < mf->slots.len; ++i) {
-        MStackSlot *sl = &mf->slots.data[i];
-        uint64_t al = sl->align > 0u ? (uint64_t)sl->align : 4u;
-        if (al > 8u) al = 8u; /* Over-aligned (>8B) allocas are already dynamically aligned in lower.c */
-        uint64_t sz = sl->size > 0u ? sl->size : 1u;
-        cur = pir_frame_align_up_u64(cur + sz, al);
-        sl->fp_offset = -(int64_t)cur;
-    }
+    pir_frame_layout_slots_neg(mf, &cur, 0, 4u, 8u, 0u);
     uint64_t local_sz = pir_frame_align_up_u64(cur, 8u);
     mf->local_frame_size = local_sz;
 
