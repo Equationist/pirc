@@ -47,11 +47,18 @@ static void emit_va_arg_materialize(PirModule *mod, const PirTargetSpec *target,
     }
 
     if (plan->is_buf) {
+        PirValueId buf_src = src_ptr;
+        if (target->arch == PIR_ARCH_S390X && !plan->is_indirect && !plan->is_fp &&
+            plan->size > 0u && plan->size < 8u) {
+            /* SystemZ s390x right-justifies direct 1/2/4B structs in 8-byte GP slots. */
+            buf_src = va_padd(mod, fn, dst_blk, out, pir_op_val(src_ptr, tptr),
+                              8u - plan->size, idx_ty, ln, lc);
+        }
         PirInst mc = pir_make_inst(PIR_OP_MEMCPY, tvoid, ln, lc);
         mc.align = plan->align < ptr_al ? plan->align : ptr_al;
         mc.operand_count = 3u; mc.operands = pir_alloc_ops(mod, 3u);
         mc.operands[0] = orig->operands[0];
-        mc.operands[1] = pir_op_val(src_ptr, tptr);
+        mc.operands[1] = pir_op_val(buf_src, tptr);
         mc.operands[2] = pir_op_imm_i(plan->size, false, idx_ty);
         pir_fn_append_inst(fn, out, mc);
     } else if (plan->promote_f32) {
@@ -990,12 +997,162 @@ static void lower_va_arg_ppc32(PirModule *mod, const PirTargetSpec *target,
     cb->insts = mat;
 }
 
+/* IBM s390x ELF va_list (32B): { long __gpr @0 (0..5), long __fpr @8 (0..4),
+ *   void *__overflow_arg_area @16, void *__reg_save_area @24 }.
+ * reg_save_area = caller_sp: %r2..%r6 at +16..+48 (8B each), %f0,%f2,%f4,%f6 at +128..+152 (8B each). */
+static void lower_va_arg_s390x(PirModule *mod, const PirTargetSpec *target,
+                               PirFunction *fn, PirBlockId b, uint32_t j,
+                               PirInstIdVec *head, const PirInst *inst) {
+    PirType tptr  = pir_type_scalar(PIR_SCALAR_PTR);
+    PirType ti8   = pir_type_scalar(PIR_SCALAR_I8);
+    PirType ti64  = pir_type_scalar(PIR_SCALAR_I64);
+    PirType tvoid = pir_type_scalar(PIR_SCALAR_VOID);
+    uint32_t ln = inst->src_line, lc = inst->loc_idx;
+
+    bool is_buf = (inst->op == PIR_OP_VA_ARG_BUF);
+    PirOperand ap = is_buf ? inst->operands[1] : inst->operands[0];
+    PirType arg_ty = is_buf ? inst->aux_type : inst->ty;
+
+    PirVaArgPlan plan;
+    pir_abi_plan_va_arg(mod, target, arg_ty, is_buf, &plan);
+
+    if (plan.is_empty) {
+        PirBlockId cont_blk = split_block_tail(mod, fn, b, j, head, ln, NULL);
+        PirInst jc = pir_make_inst(PIR_OP_JMP, tvoid, ln, lc);
+        jc.targets[0].target = cont_blk;
+        pir_fn_append_inst(fn, &fn->blocks.data[b].insts, jc);
+        return;
+    }
+
+    PirBlockId reg_blk = pir_fn_new_block(mod, fn, "va_reg", ln);
+    PirBlockId mem_blk = pir_fn_new_block(mod, fn, "va_mem", ln);
+    PirValueId arg_ptr_param = PIR_INVALID_ID;
+    PirBlockId cont_blk = split_block_tail(mod, fn, b, j, head, ln, &arg_ptr_param);
+
+    bool use_fpr     = plan.is_fp;
+    uint64_t idx_off = use_fpr ? 8u : 0u;
+    uint64_t reg_max = use_fpr ? 4u : 5u;
+    uint64_t rsa_base = use_fpr ? 128u : 16u;
+
+    PirInstIdVec *cur = &fn->blocks.data[b].insts;
+    PirValueId idx_p = va_padd(mod, fn, b, cur, ap, idx_off, ti64, ln, lc);
+    PirInst lidx = pir_make_inst(PIR_OP_LOAD, ti64, ln, lc);
+    lidx.align = 8u; lidx.operand_count = 1u; lidx.operands = pir_alloc_ops(mod, 1u);
+    lidx.operands[0] = pir_op_val(idx_p, tptr);
+    lidx.results[0]  = pir_fn_new_val(mod, fn, "vaidx", ti64, b, PIR_INVALID_ID, 0u);
+    pir_fn_append_inst(fn, cur, lidx);
+
+    PirInst cmp = pir_make_inst(PIR_OP_CMP_LT_U, ti64, ln, lc);
+    cmp.operand_count = 2u; cmp.operands = pir_alloc_ops(mod, 2u);
+    cmp.operands[0] = pir_op_val(lidx.results[0], ti64);
+    cmp.operands[1] = pir_op_imm_i(reg_max, false, ti64);
+    cmp.results[0]  = pir_fn_new_val(mod, fn, "vainr", ti8, b, PIR_INVALID_ID, 0u);
+    pir_fn_append_inst(fn, cur, cmp);
+
+    PirInst br = pir_make_inst(PIR_OP_BR, tvoid, ln, lc);
+    br.operand_count = 1u; br.operands = pir_alloc_ops(mod, 1u);
+    br.operands[0] = pir_op_val(cmp.results[0], ti8);
+    br.targets[0].target = reg_blk;
+    br.targets[1].target = mem_blk;
+    pir_fn_append_inst(fn, cur, br);
+
+    /* reg_blk: slot = reg_save_area + rsa_base + idx*8; idx++ */
+    PirInstIdVec *rb = &fn->blocks.data[reg_blk].insts;
+    PirValueId rsa_p = va_padd(mod, fn, reg_blk, rb, ap, 24u, ti64, ln, lc);
+    PirInst lrsa = pir_make_inst(PIR_OP_LOAD, tptr, ln, lc);
+    lrsa.align = 8u; lrsa.operand_count = 1u; lrsa.operands = pir_alloc_ops(mod, 1u);
+    lrsa.operands[0] = pir_op_val(rsa_p, tptr);
+    lrsa.results[0]  = pir_fn_new_val(mod, fn, "varsa", tptr, reg_blk, PIR_INVALID_ID, 0u);
+    pir_fn_append_inst(fn, rb, lrsa);
+
+    PirInst sh = pir_make_inst(PIR_OP_SHL, ti64, ln, lc);
+    sh.flags = PIR_FLAG_MASK; sh.operand_count = 2u; sh.operands = pir_alloc_ops(mod, 2u);
+    sh.operands[0] = pir_op_val(lidx.results[0], ti64);
+    sh.operands[1] = pir_op_imm_i(3u, false, ti64);
+    sh.results[0]  = pir_fn_new_val(mod, fn, "vaboff", ti64, reg_blk, PIR_INVALID_ID, 0u);
+    pir_fn_append_inst(fn, rb, sh);
+
+    PirInst ab = pir_make_inst(PIR_OP_ADD, ti64, ln, lc);
+    ab.operand_count = 2u; ab.operands = pir_alloc_ops(mod, 2u);
+    ab.operands[0] = pir_op_val(sh.results[0], ti64);
+    ab.operands[1] = pir_op_imm_i(rsa_base, false, ti64);
+    ab.results[0]  = pir_fn_new_val(mod, fn, "vaoff", ti64, reg_blk, PIR_INVALID_ID, 0u);
+    pir_fn_append_inst(fn, rb, ab);
+
+    PirInst rslot = pir_make_inst(PIR_OP_PTR_ADD, ti64, ln, lc);
+    rslot.operand_count = 2u; rslot.operands = pir_alloc_ops(mod, 2u);
+    rslot.operands[0] = pir_op_val(lrsa.results[0], tptr);
+    rslot.operands[1] = pir_op_val(ab.results[0], ti64);
+    rslot.results[0]  = pir_fn_new_val(mod, fn, "varsl", tptr, reg_blk, PIR_INVALID_ID, 0u);
+    pir_fn_append_inst(fn, rb, rslot);
+
+    PirInst ni = pir_make_inst(PIR_OP_ADD, ti64, ln, lc);
+    ni.operand_count = 2u; ni.operands = pir_alloc_ops(mod, 2u);
+    ni.operands[0] = pir_op_val(lidx.results[0], ti64);
+    ni.operands[1] = pir_op_imm_i(1u, false, ti64);
+    ni.results[0]  = pir_fn_new_val(mod, fn, "vani", ti64, reg_blk, PIR_INVALID_ID, 0u);
+    pir_fn_append_inst(fn, rb, ni);
+
+    PirInst si = pir_make_inst(PIR_OP_STORE, ti64, ln, lc);
+    si.align = 8u; si.operand_count = 2u; si.operands = pir_alloc_ops(mod, 2u);
+    si.operands[0] = pir_op_val(ni.results[0], ti64);
+    si.operands[1] = pir_op_val(idx_p, tptr);
+    pir_fn_append_inst(fn, rb, si);
+
+    PirInst jr = pir_make_inst(PIR_OP_JMP, tvoid, ln, lc);
+    jr.targets[0].target    = cont_blk;
+    jr.targets[0].arg_count = 1u;
+    jr.targets[0].args      = pir_alloc_ops(mod, 1u);
+    jr.targets[0].args[0]   = pir_op_val(rslot.results[0], tptr);
+    pir_fn_append_inst(fn, rb, jr);
+
+    /* mem_blk: consume 8B slot from overflow_arg_area (@16) */
+    PirInstIdVec *mb = &fn->blocks.data[mem_blk].insts;
+    PirValueId oaa_p = va_padd(mod, fn, mem_blk, mb, ap, 16u, ti64, ln, lc);
+    PirInst loaa = pir_make_inst(PIR_OP_LOAD, tptr, ln, lc);
+    loaa.align = 8u; loaa.operand_count = 1u; loaa.operands = pir_alloc_ops(mod, 1u);
+    loaa.operands[0] = pir_op_val(oaa_p, tptr);
+    loaa.results[0]  = pir_fn_new_val(mod, fn, "vaoaa", tptr, mem_blk, PIR_INVALID_ID, 0u);
+    pir_fn_append_inst(fn, mb, loaa);
+
+    PirInst noaa = pir_make_inst(PIR_OP_PTR_ADD, ti64, ln, lc);
+    noaa.operand_count = 2u; noaa.operands = pir_alloc_ops(mod, 2u);
+    noaa.operands[0] = pir_op_val(loaa.results[0], tptr);
+    noaa.operands[1] = pir_op_imm_i(plan.mem_step, false, ti64);
+    noaa.results[0]  = pir_fn_new_val(mod, fn, "vanoaa", tptr, mem_blk, PIR_INVALID_ID, 0u);
+    pir_fn_append_inst(fn, mb, noaa);
+
+    PirInst soaa = pir_make_inst(PIR_OP_STORE, tptr, ln, lc);
+    soaa.align = 8u; soaa.operand_count = 2u; soaa.operands = pir_alloc_ops(mod, 2u);
+    soaa.operands[0] = pir_op_val(noaa.results[0], tptr);
+    soaa.operands[1] = pir_op_val(oaa_p, tptr);
+    pir_fn_append_inst(fn, mb, soaa);
+
+    PirInst jm = pir_make_inst(PIR_OP_JMP, tvoid, ln, lc);
+    jm.targets[0].target    = cont_blk;
+    jm.targets[0].arg_count = 1u;
+    jm.targets[0].args      = pir_alloc_ops(mod, 1u);
+    jm.targets[0].args[0]   = pir_op_val(loaa.results[0], tptr);
+    pir_fn_append_inst(fn, mb, jm);
+
+    /* Prepend materialization in cont_blk. */
+    PirInstIdVec mat = {0};
+    emit_va_arg_materialize(mod, target, fn, cont_blk, &mat, inst, &plan, arg_ptr_param);
+    PirBlock *cb = &fn->blocks.data[cont_blk];
+    for (uint32_t k = 0u; k < cb->insts.len; ++k) {
+        PIR_VEC_PUSH(&mat, cb->insts.data[k]);
+    }
+    PIR_VEC_FREE(&cb->insts);
+    cb->insts = mat;
+}
+
 bool pir_lower_varargs(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) {
     (void)diag;
     bool is_sysv_x64     = (target->arch == PIR_ARCH_X86_64 && target->os != PIR_OS_WINDOWS);
     bool is_aapcs64_lin  = (target->arch == PIR_ARCH_ARM64  && target->os != PIR_OS_MACOS);
     bool is_sysv_ppc32   = (target->arch == PIR_ARCH_PPC32);
-    bool is_ptr_cursor   = !is_sysv_x64 && !is_aapcs64_lin && !is_sysv_ppc32; /* Darwin ARM64, Win64, RV32 */
+    bool is_s390x        = (target->arch == PIR_ARCH_S390X);
+    bool is_ptr_cursor   = !is_sysv_x64 && !is_aapcs64_lin && !is_sysv_ppc32 && !is_s390x;
     PirType tptr   = pir_type_scalar(PIR_SCALAR_PTR);
     PirType idx_ty = pir_type_scalar(pir_ptr_int_scalar(target->ptr_bytes));
     PirType tvoid  = pir_type_scalar(PIR_SCALAR_VOID);
@@ -1272,6 +1429,10 @@ bool pir_lower_varargs(PirModule *mod, const PirTargetSpec *target, PirDiag *dia
                         break;
                     } else if (is_sysv_ppc32) {
                         lower_va_arg_ppc32(mod, target, fn, b, j, &out, &copy);
+                        split = true;
+                        break;
+                    } else if (is_s390x) {
+                        lower_va_arg_s390x(mod, target, fn, b, j, &out, &copy);
                         split = true;
                         break;
                     } else {

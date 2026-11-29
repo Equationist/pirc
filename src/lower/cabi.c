@@ -72,7 +72,8 @@ static bool build_plan(const PirModule *mod, const PirTargetSpec *target,
         /* Match i128.c & simd.c: 32-bit/16-bit targets prepend a hidden sret ptr for i128/vectors. */
         st.gp_used += 1u;
     } else if ((target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_SPARC64 ||
-                target->arch == PIR_ARCH_MIPS64 || target->arch == PIR_ARCH_PPC64) &&
+                target->arch == PIR_ARCH_MIPS64 || target->arch == PIR_ARCH_PPC64 ||
+                target->arch == PIR_ARCH_S390X) &&
                ret_type.kind == PIR_TYPE_VECTOR) {
         /* Match simd.c: 64-bit targets with max_simd_bits==0 prepend hidden sret ptr for vector returns. */
         st.gp_used += 1u;

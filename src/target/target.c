@@ -149,6 +149,28 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
         out->caps.has_hw_div    = true;  /* POWER8 hardware divd/divdu/divw/divwu */
         return true;
     }
+    if (strcmp(triple, "s390x-unknown-linux-gnu") == 0 ||
+        strcmp(triple, "s390x-linux-gnu") == 0 ||
+        strcmp(triple, "s390x-unknown-elf") == 0 ||
+        strcmp(triple, "s390x-none-elf") == 0 ||
+        strcmp(triple, "s390x") == 0) {
+        out->arch               = PIR_ARCH_S390X;
+        out->os                 = strstr(triple, "linux") ? PIR_OS_LINUX : PIR_OS_BAREMETAL;
+        out->ptr_bytes          = 8u;
+        out->is_big_endian      = true;
+        out->va_list_size       = 32u;
+        out->va_list_align      = 8u;
+        out->caps.max_simd_bits = 0u;
+        out->caps.max_int_bits  = 64u;
+        out->caps.has_mul_wide  = true;  /* z13 mlgr (64x64->128) */
+        out->caps.has_add_carry = false;
+        out->caps.has_ovf_ops   = false;
+        out->caps.has_bitops    = false;
+        out->caps.has_switch    = true;
+        out->caps.has_hw_fp     = true;  /* z13 IEEE-754 binary FP (%f0..%f15) */
+        out->caps.has_hw_div    = true;  /* z13 dsgr/dlgr 64-bit hardware div/rem */
+        return true;
+    }
     if (strcmp(triple, "avr-unknown-elf") == 0 ||
         strcmp(triple, "avr-none-elf") == 0 ||
         strcmp(triple, "avr") == 0) {
@@ -735,6 +757,9 @@ bool pir_abi_classify_param(const PirModule *mod, const PirTargetSpec *target,
     if (target->arch == PIR_ARCH_MIPS64) {
         return pir_abi_mips64_param(mod, target, pd, st, out);
     }
+    if (target->arch == PIR_ARCH_S390X) {
+        return pir_abi_s390x_param(mod, target, pd, st, out);
+    }
     if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) {
         return pir_abi_arm32_param(mod, target, pd, st, out);
     }
@@ -788,6 +813,9 @@ bool pir_abi_classify_retbuf(const PirModule *mod, const PirTargetSpec *target,
     }
     if (target->arch == PIR_ARCH_MIPS64) {
         return pir_abi_mips64_retbuf(mod, target, agg_ty, out);
+    }
+    if (target->arch == PIR_ARCH_S390X) {
+        return pir_abi_s390x_retbuf(mod, target, agg_ty, out);
     }
     if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) {
         return pir_abi_arm32_retbuf(mod, target, agg_ty, out);
@@ -861,6 +889,8 @@ void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
     out->is_hfa = (is_aapcs64_lin && is_buf && !out->is_indirect &&
                    out->abi_valid && out->abi.kind == PIR_ABI_DIRECT && out->abi.fp_used > 0u);
     out->is_fp  = out->is_hfa ||
+                  (target->arch == PIR_ARCH_S390X && is_buf && !out->is_indirect &&
+                   out->abi_valid && out->abi.kind == PIR_ABI_DIRECT && out->abi.fp_used > 0u) ||
                   (!is_buf && !out->is_indirect &&
                    (pir_type_is_float(out->load_ty) || out->load_ty.kind == PIR_TYPE_VECTOR));
 

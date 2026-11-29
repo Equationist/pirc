@@ -117,6 +117,12 @@ bool pir_mips64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t 
 bool pir_mips64_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_mips64_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
 
+/* IBM s390x (SystemZ z13, 64-bit Big-Endian, ELF ABI) backend passes */
+bool pir_s390x_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
+                         const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
+bool pir_s390x_frame_lower(MFunc *mf, PirDiag *diag);
+void pir_s390x_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+
 /* ARM Thumb-2 (ARMv7E-M, Cortex-M7 FPv5-D16) & ARM32 (ARMv7-A VFPv3-D16) backend passes */
 bool pir_thumb2_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                           const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);

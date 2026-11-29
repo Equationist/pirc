@@ -377,6 +377,43 @@ static inline uint32_t mips_reg_num(MPReg r) {
     return (r >= 32u) ? (uint32_t)(r - 32u) : (uint32_t)r;
 }
 
+/* IBM s390x (SystemZ z13, 64-bit Big-Endian) physical register numbering:
+ *   0..15  : %r0..%r15 (%r0=non-base tmp, %r1=asm tmp, %r2..%r5=caller-saved args/rets,
+ *            %r6..%r9=callee-saved alloc (%r6=arg #5), %r10=GP2 scratch, %r11=FP,
+ *            %r12=GP1 scratch, %r13=GP0 scratch, %r14=RA, %r15=SP)
+ *   32..47 : %f0..%f15 (%f0..%f7=caller-saved (%f0,%f2,%f4,%f6 args), %f8..%f12=callee-saved alloc,
+ *            %f13..%f15=callee-saved scratches FP0/FP1/FP2)
+ */
+#define S390_GP(n)       ((MPReg)(n))
+#define S390_FP(n)       ((MPReg)(32u + (n)))
+#define S390_R0          S390_GP(0u)
+#define S390_R1          S390_GP(1u)
+#define S390_R2          S390_GP(2u)
+#define S390_R3          S390_GP(3u)
+#define S390_R4          S390_GP(4u)
+#define S390_R5          S390_GP(5u)
+#define S390_R6          S390_GP(6u)
+#define S390_R10         S390_GP(10u)
+#define S390_FP_REG      S390_GP(11u)
+#define S390_R12         S390_GP(12u)
+#define S390_R13         S390_GP(13u)
+#define S390_LR          S390_GP(14u)
+#define S390_SP          S390_GP(15u)
+#define S390_SCRATCH_GP0 S390_R13
+#define S390_SCRATCH_GP1 S390_R12
+#define S390_SCRATCH_GP2 S390_R10
+#define S390_SCRATCH_FP0 S390_FP(13u)
+#define S390_SCRATCH_FP1 S390_FP(14u)
+#define S390_SCRATCH_FP2 S390_FP(15u)
+
+static inline bool s390_is_fp_preg(MPReg r) {
+    return r >= 32u && r < 48u;
+}
+
+static inline uint32_t s390_reg_num(MPReg r) {
+    return (r >= 32u) ? (uint32_t)(r - 32u) : (uint32_t)r;
+}
+
 /* ARM Thumb-2 (ARMv7E-M, Cortex-M7 FPv5-D16) physical register numbering:
  *   0..15  : GP r0..r15
  *            r0..r3   caller-saved args/rets
