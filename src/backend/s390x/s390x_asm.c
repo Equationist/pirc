@@ -182,7 +182,7 @@ static void emit_inst_s390x(FILE *out, const PirTargetSpec *target, uint32_t fun
             const char *dn  = s390_reg_name(ins->ops[0].u.preg);
             const char *sym = ins->ops[1].u.sym.name;
             int64_t off     = ins->ops[1].u.sym.offset;
-            bool is_tls     = ins->ops[1].u.sym.is_tls && (target->os == PIR_OS_LINUX);
+            bool is_tls     = ins->ops[1].u.sym.is_tls && pir_os_is_elf_unix(target->os);
             if (is_tls) {
                 uint32_t sid = s390_sym_add(spool, sym, 0, true);
                 fprintf(out, "\tear %%r0, %%a0\n");

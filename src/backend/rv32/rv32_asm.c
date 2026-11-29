@@ -190,7 +190,7 @@ static void emit_inst(Rv32AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_RV32_SYM_ADDR: {
             const char *rd = gp_name(ins->ops[0].u.preg);
-            const char *op = (ins->ops[1].u.sym.use_got && target->os == PIR_OS_LINUX) ? "la" : "lla";
+            const char *op = (ins->ops[1].u.sym.use_got && pir_os_is_elf_unix(target->os)) ? "la" : "lla";
             fprintf(out, "\t%s %s, ", op, rd);
             rv32_emit_sym(out, target, ins->ops[1].u.sym.name);
             fputc('\n', out);

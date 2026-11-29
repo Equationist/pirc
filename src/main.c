@@ -185,7 +185,10 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
                 else
                     ppc_cc = "clang";
             }
-            execlp(ppc_cc, ppc_cc, "--target=powerpc64le-unknown-linux-gnu", "-mcpu=pwr8",
+            char target_flag[128];
+            snprintf(target_flag, sizeof(target_flag), "--target=%s",
+                     (target->os == PIR_OS_FREEBSD) ? target->triple : "powerpc64le-unknown-linux-gnu");
+            execlp(ppc_cc, ppc_cc, target_flag, "-mcpu=pwr8",
                    "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
         } else if (target && target->arch == PIR_ARCH_AVR) {
             const char *avr_cc = getenv("PIRC_AVR_CC");
@@ -243,8 +246,13 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
             char target_flag[128];
             snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
             if (target->caps.has_hw_fp) {
-                execlp(arm_cc, arm_cc, target_flag, "-march=armv7-a", "-mfpu=vfpv3-d16",
-                       "-mfloat-abi=hard", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
+                if (target->os == PIR_OS_FREEBSD) {
+                    execlp(arm_cc, arm_cc, target_flag, "-march=armv7-a", "-mfpu=vfpv3-d16",
+                           "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
+                } else {
+                    execlp(arm_cc, arm_cc, target_flag, "-march=armv7-a", "-mfpu=vfpv3-d16",
+                           "-mfloat-abi=hard", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
+                }
             } else {
                 execlp(arm_cc, arm_cc, target_flag, "-march=armv7-a", "-mfloat-abi=soft",
                        "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
@@ -313,7 +321,7 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
             }
             char target_flag[128];
             snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
-            execlp(mips_cc, mips_cc, target_flag, "-mcpu=mips64r2", "-mabi=64",
+            execlp(mips_cc, mips_cc, target_flag, "-mcpu=mips64r2", "-mabi=64", "-mhard-float",
                    "-mno-abicalls", "-fno-pic", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
         } else if (target && target->arch == PIR_ARCH_S390X) {
             const char *s390_cc = getenv("PIRC_S390X_CC");
@@ -341,19 +349,19 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
             snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
             execlp(la_cc, la_cc, target_flag, "-mabi=lp64d", "-fno-pic",
                    "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-        } else if (target && target->os == PIR_OS_WINDOWS) {
-            const char *win_cc = getenv("PIRC_WIN_CC");
-            if (!win_cc || !win_cc[0]) {
+        } else if (target && (target->os == PIR_OS_WINDOWS || target->os == PIR_OS_FREEBSD)) {
+            const char *cross_cc = getenv(target->os == PIR_OS_WINDOWS ? "PIRC_WIN_CC" : "PIRC_BSD_CC");
+            if (!cross_cc || !cross_cc[0]) {
                 if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
-                    win_cc = "/opt/homebrew/opt/llvm/bin/clang";
+                    cross_cc = "/opt/homebrew/opt/llvm/bin/clang";
                 else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
-                    win_cc = "/usr/local/opt/llvm/bin/clang";
+                    cross_cc = "/usr/local/opt/llvm/bin/clang";
                 else
-                    win_cc = "clang";
+                    cross_cc = "clang";
             }
             char target_flag[128];
             snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
-            execlp(win_cc, win_cc, target_flag,
+            execlp(cross_cc, cross_cc, target_flag,
                    "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
         } else if (target && target->triple) {
             char target_flag[128];

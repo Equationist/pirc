@@ -10,6 +10,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+static PirOs elf_os_from_triple(const char *triple) {
+    if (strstr(triple, "freebsd") != NULL) return PIR_OS_FREEBSD;
+    if (strstr(triple, "linux") != NULL)   return PIR_OS_LINUX;
+    return PIR_OS_BAREMETAL;
+}
+
 bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
     if (!triple || !out) {
         return false;
@@ -27,9 +33,12 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
 
     if (strcmp(triple, "x86_64-unknown-linux-gnu") == 0 ||
         strcmp(triple, "x86_64-linux-gnu") == 0 ||
+        strcmp(triple, "x86_64-unknown-freebsd") == 0 ||
+        strcmp(triple, "amd64-unknown-freebsd") == 0 ||
+        strcmp(triple, "x86_64-freebsd") == 0 ||
         strcmp(triple, "x86_64-apple-darwin") == 0) {
         out->arch           = PIR_ARCH_X86_64;
-        out->os             = strstr(triple, "darwin") ? PIR_OS_MACOS : PIR_OS_LINUX;
+        out->os             = strstr(triple, "darwin") ? PIR_OS_MACOS : elf_os_from_triple(triple);
         out->ptr_bytes      = 8u;
         out->is_big_endian  = false;
         out->va_list_size   = 24u;
@@ -67,9 +76,12 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
         return true;
     }
     if (strcmp(triple, "aarch64-unknown-linux-gnu") == 0 ||
-        strcmp(triple, "aarch64-linux-gnu") == 0) {
+        strcmp(triple, "aarch64-linux-gnu") == 0 ||
+        strcmp(triple, "aarch64-unknown-freebsd") == 0 ||
+        strcmp(triple, "arm64-unknown-freebsd") == 0 ||
+        strcmp(triple, "aarch64-freebsd") == 0) {
         out->arch           = PIR_ARCH_ARM64;
-        out->os             = PIR_OS_LINUX;
+        out->os             = elf_os_from_triple(triple);
         out->ptr_bytes      = 8u;
         out->is_big_endian  = false;
         out->va_list_size   = 32u;
@@ -108,9 +120,11 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
     }
     if (strcmp(triple, "riscv64-unknown-elf") == 0 ||
         strcmp(triple, "riscv64-unknown-linux-gnu") == 0 ||
-        strcmp(triple, "riscv64-linux-gnu") == 0) {
+        strcmp(triple, "riscv64-linux-gnu") == 0 ||
+        strcmp(triple, "riscv64-unknown-freebsd") == 0 ||
+        strcmp(triple, "riscv64-freebsd") == 0) {
         out->arch               = PIR_ARCH_RV64;
-        out->os                 = strstr(triple, "linux") ? PIR_OS_LINUX : PIR_OS_BAREMETAL;
+        out->os                 = elf_os_from_triple(triple);
         out->ptr_bytes          = 8u;
         out->is_big_endian      = false;
         out->va_list_size       = 8u;
@@ -145,6 +159,8 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
     }
     if (strcmp(triple, "powerpc64le-unknown-linux-gnu") == 0 ||
         strcmp(triple, "powerpc64le-linux-gnu") == 0 ||
+        strcmp(triple, "powerpc64le-unknown-freebsd") == 0 ||
+        strcmp(triple, "ppc64le-unknown-freebsd") == 0 ||
         strcmp(triple, "powerpc64le-unknown-elf") == 0 ||
         strcmp(triple, "powerpc64le-none-elf") == 0 ||
         strcmp(triple, "ppc64le-unknown-linux-gnu") == 0 ||
@@ -152,7 +168,7 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
         strcmp(triple, "powerpc64le") == 0 ||
         strcmp(triple, "ppc64le") == 0) {
         out->arch               = PIR_ARCH_PPC64;
-        out->os                 = strstr(triple, "linux") ? PIR_OS_LINUX : PIR_OS_BAREMETAL;
+        out->os                 = elf_os_from_triple(triple);
         out->ptr_bytes          = 8u;
         out->is_big_endian      = false;
         out->va_list_size       = 8u;
@@ -280,10 +296,11 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
         strcmp(triple, "sparcv9-unknown-elf") == 0 ||
         strcmp(triple, "sparc64-unknown-linux-gnu") == 0 ||
         strcmp(triple, "sparc64-linux-gnu") == 0 ||
+        strcmp(triple, "sparc64-unknown-freebsd") == 0 ||
         strcmp(triple, "sparc64") == 0 ||
         strcmp(triple, "sparcv9") == 0) {
         out->arch               = PIR_ARCH_SPARC64;
-        out->os                 = strstr(triple, "linux") ? PIR_OS_LINUX : PIR_OS_BAREMETAL;
+        out->os                 = elf_os_from_triple(triple);
         out->ptr_bytes          = 8u;
         out->is_big_endian      = true;
         out->va_list_size       = 8u;
@@ -334,10 +351,12 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
         strcmp(triple, "mips64-linux-gnu") == 0 ||
         strcmp(triple, "mips64el-unknown-linux-gnu") == 0 ||
         strcmp(triple, "mips64el-linux-gnu") == 0 ||
+        strcmp(triple, "mips64-unknown-freebsd") == 0 ||
+        strcmp(triple, "mips64el-unknown-freebsd") == 0 ||
         strcmp(triple, "mips64") == 0 ||
         strcmp(triple, "mips64el") == 0) {
         out->arch               = PIR_ARCH_MIPS64;
-        out->os                 = strstr(triple, "linux") ? PIR_OS_LINUX : PIR_OS_BAREMETAL;
+        out->os                 = elf_os_from_triple(triple);
         out->ptr_bytes          = 8u;
         out->is_big_endian      = (strstr(triple, "mips64el") == NULL);
         out->va_list_size       = 8u;
@@ -404,14 +423,17 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
         strcmp(triple, "armv7-unknown-linux-gnueabihf") == 0 ||
         strcmp(triple, "armv7a-unknown-linux-gnueabihf") == 0 ||
         strcmp(triple, "arm-unknown-linux-gnueabihf") == 0 ||
+        strcmp(triple, "armv7-unknown-freebsd") == 0 ||
+        strcmp(triple, "armv7-unknown-freebsd-eabihf") == 0 ||
+        strcmp(triple, "arm-unknown-freebsd") == 0 ||
         strcmp(triple, "armv7-unknown-eabi") == 0 ||
         strcmp(triple, "armv7-none-eabi") == 0 ||
         strcmp(triple, "arm-unknown-eabi") == 0 ||
         strcmp(triple, "arm-none-eabi") == 0 ||
         strcmp(triple, "armv7-unknown-linux-gnueabi") == 0) {
-        bool is_hf = (strstr(triple, "eabihf") != NULL);
+        bool is_hf = (strstr(triple, "eabihf") != NULL || strstr(triple, "freebsd") != NULL);
         out->arch               = PIR_ARCH_ARM32;
-        out->os                 = strstr(triple, "linux") ? PIR_OS_LINUX : PIR_OS_BAREMETAL;
+        out->os                 = elf_os_from_triple(triple);
         out->ptr_bytes          = 4u;
         out->is_big_endian      = false;
         out->va_list_size       = 4u;
@@ -432,9 +454,11 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
         strcmp(triple, "i386-unknown-linux-gnu") == 0 ||
         strcmp(triple, "i686-unknown-linux-gnu") == 0 ||
         strcmp(triple, "i386-linux-gnu") == 0 ||
-        strcmp(triple, "i686-linux-gnu") == 0) {
+        strcmp(triple, "i686-linux-gnu") == 0 ||
+        strcmp(triple, "i386-unknown-freebsd") == 0 ||
+        strcmp(triple, "i686-unknown-freebsd") == 0) {
         out->arch               = PIR_ARCH_I386;
-        out->os                 = strstr(triple, "linux") ? PIR_OS_LINUX : PIR_OS_BAREMETAL;
+        out->os                 = elf_os_from_triple(triple);
         out->ptr_bytes          = 4u;
         out->is_big_endian      = false;
         out->va_list_size       = 4u;

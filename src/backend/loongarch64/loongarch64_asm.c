@@ -129,7 +129,7 @@ static void emit_inst(La64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_RV32_TLS_ADDR: {
             const char *d = gp_name(ins->ops[0].u.preg);
-            if (target->os == PIR_OS_LINUX) {
+            if (pir_os_is_elf_unix(target->os)) {
                 fputs("\tlu12i.w ", out); fputs(d, out); fputs(", %le_hi20_r(", out);
                 pir_asm_emit_sym(out, target, ins->ops[1].u.sym.name, NULL, la64_needs_sym_quote);
                 fputs(")\n\tadd.d ", out); fputs(d, out); fputs(", ", out); fputs(d, out);

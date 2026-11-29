@@ -118,13 +118,29 @@ static void emit_inst(Rv64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_RV32_SYM_ADDR: {
-            const char *d = gp_name(ins->ops[0].u.preg);
-            fputs("\tlla ", out); fputs(d, out); fputs(", ", out);
-            pir_asm_emit_sym(out, target, ins->ops[1].u.sym.name, NULL, rv64_needs_sym_quote);
+            MPReg dr = ins->ops[0].u.preg;
+            const char *d = gp_name(dr);
             int64_t off = ins->ops[1].u.sym.offset;
-            if (off > 0) fprintf(out, "+%" PRId64, off);
-            else if (off < 0) fprintf(out, "%" PRId64, off);
-            fputc('\n', out);
+            if (pir_os_is_elf_unix(target->os)) {
+                fputs("\tla ", out); fputs(d, out); fputs(", ", out);
+                pir_asm_emit_sym(out, target, ins->ops[1].u.sym.name, NULL, rv64_needs_sym_quote);
+                fputc('\n', out);
+                if (off != 0) {
+                    if (off >= -2048 && off <= 2047) {
+                        fprintf(out, "\taddi %s, %s, %" PRId64 "\n", d, d, off);
+                    } else {
+                        const char *sc = gp_name((dr == RV32_SCRATCH_GP1) ? RV32_SCRATCH_GP2 : RV32_SCRATCH_GP1);
+                        fprintf(out, "\tli %s, %" PRId64 "\n", sc, off);
+                        fprintf(out, "\tadd %s, %s, %s\n", d, d, sc);
+                    }
+                }
+            } else {
+                fputs("\tlla ", out); fputs(d, out); fputs(", ", out);
+                pir_asm_emit_sym(out, target, ins->ops[1].u.sym.name, NULL, rv64_needs_sym_quote);
+                if (off > 0) fprintf(out, "+%" PRId64, off);
+                else if (off < 0) fprintf(out, "%" PRId64, off);
+                fputc('\n', out);
+            }
             return;
         }
 

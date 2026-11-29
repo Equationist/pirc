@@ -177,7 +177,7 @@ static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t f
             const char *dn = sparc_reg_name(ins->ops[0].u.preg);
             const char *sym = ins->ops[1].u.sym.name;
             int64_t off = ins->ops[1].u.sym.offset;
-            if (ins->ops[1].u.sym.is_tls && target->os == PIR_OS_LINUX) {
+            if (ins->ops[1].u.sym.is_tls && pir_os_is_elf_unix(target->os)) {
                 fprintf(out, "\tsethi %%tle_hix22(%s), %s\n", sym, dn);
                 fprintf(out, "\txor %s, %%tle_lox10(%s), %s\n", dn, sym, dn);
                 fprintf(out, "\tadd %%g7, %s, %s\n", dn, dn);

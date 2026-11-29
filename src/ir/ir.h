@@ -618,8 +618,13 @@ typedef enum {
     PIR_OS_LINUX,
     PIR_OS_MACOS,
     PIR_OS_WINDOWS,
+    PIR_OS_FREEBSD,
     PIR_OS_BAREMETAL
 } PirOs;
+
+static inline bool pir_os_is_elf_unix(PirOs os) {
+    return os == PIR_OS_LINUX || os == PIR_OS_FREEBSD;
+}
 
 typedef struct {
     uint16_t max_simd_bits;   /* 0, 128, or 256 */
