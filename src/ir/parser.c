@@ -1925,7 +1925,7 @@ static bool parse_fn_cc_and_attrs(Parser *p, PirCallingConv *cc_out,
             cabi_ret_out->has_reg_offsets = false;
             uint32_t n_explicit_offs = 0u;
             for (;;) {
-                if (cabi_ret_out->reg_count >= 4u) {
+                if (cabi_ret_out->reg_count >= 8u) {
                     pir_diag_error(p->diag, p->cur.line, p->cur.col, "too many registers in multi_ret");
                     return false;
                 }

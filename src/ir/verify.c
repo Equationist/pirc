@@ -250,9 +250,10 @@ static void verify_lowered_cabi_meta(Verifier *v, uint32_t line, const char *ctx
             v->target->arch != PIR_ARCH_M68K &&
             v->target->arch != PIR_ARCH_MIPS32 &&
             v->target->arch != PIR_ARCH_MIPS64 &&
+            v->target->arch != PIR_ARCH_PPC64 &&
             (v->target->arch != PIR_ARCH_X86_64 || v->target->os == PIR_OS_WINDOWS)) {
             pir_diag_error(v->diag, line, 0u,
-                           "%s'%s': byval_size is only valid on SysV x86-64, i386, MSP430, M68k, MIPS32, or MIPS64 targets",
+                           "%s'%s': byval_size is only valid on SysV x86-64, i386, MSP430, M68k, MIPS32, MIPS64, or PPC64 targets",
                            ctx_prefix, name);
         }
         if (!is_valid_byval_ptr) {
@@ -407,8 +408,9 @@ static void verify_params_and_ret(Verifier *v, const char *owner, uint32_t line,
             uint64_t total_sz = 0u;
             uint64_t prev_sz  = 0u;
             uint8_t  ptr_b    = v->target ? v->target->ptr_bytes : 8u;
-            if (cabi_ret->reg_count < 2u || cabi_ret->reg_count > 4u) {
-                pir_diag_error(v->diag, line, 0u, "'%s': multi_ret requires 2..4 registers", owner);
+            uint32_t max_mr = (v->target && v->target->arch == PIR_ARCH_PPC64) ? 8u : 4u;
+            if (cabi_ret->reg_count < 2u || cabi_ret->reg_count > max_mr) {
+                pir_diag_error(v->diag, line, 0u, "'%s': multi_ret requires 2..%u registers", owner, max_mr);
             } else {
                 bool pad_regs = (v->target &&
                                  (v->target->arch == PIR_ARCH_RV32 || v->target->arch == PIR_ARCH_RV64));

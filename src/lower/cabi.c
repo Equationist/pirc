@@ -72,7 +72,7 @@ static bool build_plan(const PirModule *mod, const PirTargetSpec *target,
         /* Match i128.c & simd.c: 32-bit/16-bit targets prepend a hidden sret ptr for i128/vectors. */
         st.gp_used += 1u;
     } else if ((target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_SPARC64 ||
-                target->arch == PIR_ARCH_MIPS64) &&
+                target->arch == PIR_ARCH_MIPS64 || target->arch == PIR_ARCH_PPC64) &&
                ret_type.kind == PIR_TYPE_VECTOR) {
         /* Match simd.c: 64-bit targets with max_simd_bits==0 prepend hidden sret ptr for vector returns. */
         st.gp_used += 1u;
@@ -639,16 +639,26 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                     if (va_st.gp_used > max_gp) va_st.gp_used = max_gp;
                 }
             } else if ((target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_SPARC64 ||
-                        target->arch == PIR_ARCH_MIPS64) &&
+                        target->arch == PIR_ARCH_MIPS64 || target->arch == PIR_ARCH_PPC64) &&
                        vinfo.kind == PIR_ABI_DIRECT && vinfo.reg_count > 0u) {
-                /* RV64 LP64D variadic byval: always passed in GP registers/stack (never FP regs). */
+                /* 64-bit LP64 variadic byval: always passed in GP registers/stack (never FP regs). */
                 va_st = saved_va_st;
                 PirTypeLayout vly = pir_type_layout(mod, target, vpd.abi_type);
                 if (vly.size > 16u) {
                     memset(&vinfo, 0, sizeof(vinfo));
-                    vinfo.kind    = PIR_ABI_INDIRECT;
-                    vinfo.gp_used = 1u;
-                    if (va_st.gp_used < 8u) va_st.gp_used++;
+                    vinfo.kind = PIR_ABI_INDIRECT;
+                    if (target->arch == PIR_ARCH_PPC64) {
+                        uint32_t nslots = (uint32_t)((vly.size + 7u) / 8u);
+                        uint32_t rem    = (va_st.gp_used < 8u) ? (8u - va_st.gp_used) : 0u;
+                        uint32_t used   = (nslots < rem) ? nslots : rem;
+                        vinfo.stack_byval_size  = vly.size;
+                        vinfo.stack_byval_align = (vly.align >= 16u) ? 16u : 8u;
+                        vinfo.gp_used           = used;
+                        va_st.gp_used          += used;
+                    } else {
+                        vinfo.gp_used = 1u;
+                        if (va_st.gp_used < 8u) va_st.gp_used++;
+                    }
                 } else {
                     uint32_t nw = (vly.size <= 8u) ? 1u : 2u;
                     vinfo.reg_count       = nw;
@@ -659,7 +669,7 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                     for (uint32_t w = 0u; w < nw; ++w) {
                         vinfo.regs[w] = ti64;
                     }
-                    if (vly.align >= 16u) {
+                    if (vly.align >= 16u && target->arch != PIR_ARCH_PPC64) {
                         if (va_st.gp_used < 8u && (va_st.gp_used & 1u) != 0u) {
                             va_st.gp_used++;
                         }

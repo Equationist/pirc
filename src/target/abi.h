@@ -11,7 +11,7 @@
 
 #include "ir/ir.h"
 
-#define PIR_ABI_MAX_REGS 4u
+#define PIR_ABI_MAX_REGS 8u
 
 typedef enum {
     PIR_ABI_DIRECT = 0,     /* Passed/returned in 1..4 machine scalar/vec regs */
@@ -109,6 +109,10 @@ bool pir_abi_rv64_retbuf(const PirModule *mod, const PirTargetSpec *target,
 bool pir_abi_ppc32_param(const PirModule *mod, const PirTargetSpec *target,
                          const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out);
 bool pir_abi_ppc32_retbuf(const PirModule *mod, const PirTargetSpec *target,
+                          PirType agg_ty, PirAbiArgInfo *out);
+bool pir_abi_ppc64_param(const PirModule *mod, const PirTargetSpec *target,
+                         const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out);
+bool pir_abi_ppc64_retbuf(const PirModule *mod, const PirTargetSpec *target,
                           PirType agg_ty, PirAbiArgInfo *out);
 
 bool pir_abi_avr_param(const PirModule *mod, const PirTargetSpec *target,

@@ -175,6 +175,18 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
             snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
             execlp(ppc_cc, ppc_cc, target_flag,
                    "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
+        } else if (target && target->arch == PIR_ARCH_PPC64) {
+            const char *ppc_cc = getenv("PIRC_PPC64_CC");
+            if (!ppc_cc || !ppc_cc[0]) {
+                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
+                    ppc_cc = "/opt/homebrew/opt/llvm/bin/clang";
+                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
+                    ppc_cc = "/usr/local/opt/llvm/bin/clang";
+                else
+                    ppc_cc = "clang";
+            }
+            execlp(ppc_cc, ppc_cc, "--target=powerpc64le-unknown-linux-gnu", "-mcpu=pwr8",
+                   "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
         } else if (target && target->arch == PIR_ARCH_AVR) {
             const char *avr_cc = getenv("PIRC_AVR_CC");
             if (!avr_cc || !avr_cc[0]) {

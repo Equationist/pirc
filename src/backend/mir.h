@@ -187,6 +187,10 @@ static inline uint32_t rv32_reg_num(MPReg r) {
 #define PPC_SCRATCH_FP0 PPC_FP(11u)
 #define PPC_SCRATCH_FP1 PPC_FP(12u)
 #define PPC_SCRATCH_FP2 PPC_FP(13u)
+/* PowerPC 64-bit ELFv2 uses f1..f13 for up to 13 FP args, so use callee-saved f29..f31 as scratches. */
+#define PPC64_SCRATCH_FP0 PPC_FP(29u)
+#define PPC64_SCRATCH_FP1 PPC_FP(30u)
+#define PPC64_SCRATCH_FP2 PPC_FP(31u)
 
 static inline bool ppc_is_fp_preg(MPReg r) {
     return r >= 32u && r < 64u;

@@ -194,10 +194,10 @@ typedef enum {
 
 typedef struct {
     PirCabiRetKind kind;
-    uint32_t       reg_count;   /* 2..4 for MULTI_REG */
-    PirType        regs[4];     /* Machine register types for MULTI_REG */
+    uint32_t       reg_count;   /* 2..4 (up to 8 for PPC64 ELFv2 HFA) for MULTI_REG */
+    PirType        regs[8];     /* Machine register types for MULTI_REG */
     bool           has_reg_offsets;
-    uint64_t       reg_offsets[4]; /* Exact byte offsets for MULTI_REG (when has_reg_offsets) */
+    uint64_t       reg_offsets[8]; /* Exact byte offsets for MULTI_REG (when has_reg_offsets) */
     uint64_t       agg_size;    /* Exact byte size of aggregate */
     uint32_t       agg_align;   /* Natural alignment of aggregate */
 } PirCabiRetInfo;
@@ -597,6 +597,7 @@ typedef enum {
     PIR_ARCH_RV32,
     PIR_ARCH_RV64,
     PIR_ARCH_PPC32,
+    PIR_ARCH_PPC64,
     PIR_ARCH_AVR,
     PIR_ARCH_MSP430,
     PIR_ARCH_M68K,

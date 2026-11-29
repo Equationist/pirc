@@ -1135,7 +1135,8 @@ bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
                           FILE *out, PirDiag *diag) {
     if ((target->arch != PIR_ARCH_ARM64 && target->arch != PIR_ARCH_X86_64 &&
          target->arch != PIR_ARCH_RV32 && target->arch != PIR_ARCH_RV64 &&
-         target->arch != PIR_ARCH_PPC32 && target->arch != PIR_ARCH_AVR &&
+         target->arch != PIR_ARCH_PPC32 && target->arch != PIR_ARCH_PPC64 &&
+         target->arch != PIR_ARCH_AVR &&
          target->arch != PIR_ARCH_MSP430 && target->arch != PIR_ARCH_M68K &&
          target->arch != PIR_ARCH_SPARC32 && target->arch != PIR_ARCH_SPARC64 &&
          target->arch != PIR_ARCH_MIPS32 && target->arch != PIR_ARCH_MIPS64 &&
@@ -1159,6 +1160,8 @@ bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
         pir_rv64_asm_emitter_init(&em, out, target);
     } else if (target->arch == PIR_ARCH_PPC32) {
         pir_ppc32_asm_emitter_init(&em, out, target);
+    } else if (target->arch == PIR_ARCH_PPC64) {
+        pir_ppc64_asm_emitter_init(&em, out, target);
     } else if (target->arch == PIR_ARCH_AVR) {
         pir_avr_asm_emitter_init(&em, out, target);
     } else if (target->arch == PIR_ARCH_MSP430) {
@@ -1238,6 +1241,16 @@ bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
             if (ok) ok = pir_mir_verify_post_ra(&mf, diag);
 #endif
             if (ok) ok = pir_ppc32_frame_lower(&mf, diag);
+        } else if (target->arch == PIR_ARCH_PPC64) {
+            ok = pir_ppc64_isel_func(mod, fn, fi, target, &mf, diag);
+#ifdef PIR_VERIFY_ALL
+            if (ok) ok = pir_mir_verify_pre_ra(&mf, diag);
+#endif
+            if (ok) ok = pir_regalloc_run(&mf, diag);
+#ifdef PIR_VERIFY_ALL
+            if (ok) ok = pir_mir_verify_post_ra(&mf, diag);
+#endif
+            if (ok) ok = pir_ppc64_frame_lower(&mf, diag);
         } else if (target->arch == PIR_ARCH_AVR) {
             ok = pir_avr_isel_func(mod, fn, fi, target, &mf, diag);
 #ifdef PIR_VERIFY_ALL

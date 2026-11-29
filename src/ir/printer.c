@@ -498,7 +498,7 @@ static void print_fn_cc_attrs(const PirModule *mod, PirCallingConv cc, uint32_t 
                 break;
             case PIR_CABI_RET_MULTI_REG:
                 fputs(" multi_ret(", out);
-                for (uint32_t r = 0u; r < cabi_ret->reg_count && r < 4u; ++r) {
+                for (uint32_t r = 0u; r < cabi_ret->reg_count && r < 8u; ++r) {
                     if (r > 0u) fputs(", ", out);
                     pir_print_type(mod, cabi_ret->regs[r], out);
                     if (cabi_ret->has_reg_offsets) {

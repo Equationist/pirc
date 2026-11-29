@@ -124,6 +124,31 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
         out->caps.has_switch    = true;
         return true;
     }
+    if (strcmp(triple, "powerpc64le-unknown-linux-gnu") == 0 ||
+        strcmp(triple, "powerpc64le-linux-gnu") == 0 ||
+        strcmp(triple, "powerpc64le-unknown-elf") == 0 ||
+        strcmp(triple, "powerpc64le-none-elf") == 0 ||
+        strcmp(triple, "ppc64le-unknown-linux-gnu") == 0 ||
+        strcmp(triple, "ppc64le-unknown-elf") == 0 ||
+        strcmp(triple, "powerpc64le") == 0 ||
+        strcmp(triple, "ppc64le") == 0) {
+        out->arch               = PIR_ARCH_PPC64;
+        out->os                 = strstr(triple, "linux") ? PIR_OS_LINUX : PIR_OS_BAREMETAL;
+        out->ptr_bytes          = 8u;
+        out->is_big_endian      = false;
+        out->va_list_size       = 8u;
+        out->va_list_align      = 8u;
+        out->caps.max_simd_bits = 0u;
+        out->caps.max_int_bits  = 64u;
+        out->caps.has_mul_wide  = true;  /* PPC64 mulld + mulhd/mulhdu (64x64->128) */
+        out->caps.has_add_carry = false;
+        out->caps.has_ovf_ops   = false;
+        out->caps.has_bitops    = false;
+        out->caps.has_switch    = true;
+        out->caps.has_hw_fp     = true;  /* POWER8 IEEE-754 hardware FPU (f0..f31) */
+        out->caps.has_hw_div    = true;  /* POWER8 hardware divd/divdu/divw/divwu */
+        return true;
+    }
     if (strcmp(triple, "avr-unknown-elf") == 0 ||
         strcmp(triple, "avr-none-elf") == 0 ||
         strcmp(triple, "avr") == 0) {
@@ -686,6 +711,9 @@ bool pir_abi_classify_param(const PirModule *mod, const PirTargetSpec *target,
     if (target->arch == PIR_ARCH_PPC32) {
         return pir_abi_ppc32_param(mod, target, pd, st, out);
     }
+    if (target->arch == PIR_ARCH_PPC64) {
+        return pir_abi_ppc64_param(mod, target, pd, st, out);
+    }
     if (target->arch == PIR_ARCH_AVR) {
         return pir_abi_avr_param(mod, target, pd, st, out);
     }
@@ -736,6 +764,9 @@ bool pir_abi_classify_retbuf(const PirModule *mod, const PirTargetSpec *target,
     }
     if (target->arch == PIR_ARCH_PPC32) {
         return pir_abi_ppc32_retbuf(mod, target, agg_ty, out);
+    }
+    if (target->arch == PIR_ARCH_PPC64) {
+        return pir_abi_ppc64_retbuf(mod, target, agg_ty, out);
     }
     if (target->arch == PIR_ARCH_AVR) {
         return pir_abi_avr_retbuf(mod, target, agg_ty, out);
