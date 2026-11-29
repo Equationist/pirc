@@ -1150,7 +1150,8 @@ bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
         target->arch != PIR_ARCH_SPARC32 && target->arch != PIR_ARCH_SPARC64 &&
         target->arch != PIR_ARCH_MIPS32 && target->arch != PIR_ARCH_MIPS64 &&
         target->arch != PIR_ARCH_S390X && target->arch != PIR_ARCH_LOONGARCH64 &&
-        target->arch != PIR_ARCH_THUMB2 && target->arch != PIR_ARCH_ARM32 &&
+        target->arch != PIR_ARCH_THUMB2 && target->arch != PIR_ARCH_THUMB1 &&
+        target->arch != PIR_ARCH_ARM32 &&
         target->arch != PIR_ARCH_I386) {
         pir_diag_error(diag, 0u, 0u,
                        "native assembly emission for target '%s' is not supported",
@@ -1191,6 +1192,8 @@ bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
         pir_loongarch64_asm_emitter_init(&em, out, target);
     } else if (target->arch == PIR_ARCH_THUMB2) {
         pir_thumb2_asm_emitter_init(&em, out, target);
+    } else if (target->arch == PIR_ARCH_THUMB1) {
+        pir_thumb1_asm_emitter_init(&em, out, target);
     } else if (target->arch == PIR_ARCH_ARM32) {
         pir_arm32_asm_emitter_init(&em, out, target);
     } else {
@@ -1344,7 +1347,8 @@ bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
             if (ok) ok = pir_mir_verify_post_ra(&mf, diag);
 #endif
             if (ok) ok = pir_s390x_frame_lower(&mf, diag);
-        } else if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) {
+        } else if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1 ||
+                   target->arch == PIR_ARCH_ARM32) {
             ok = pir_thumb2_isel_func(mod, fn, fi, target, &mf, diag);
 #ifdef PIR_VERIFY_ALL
             if (ok) ok = pir_mir_verify_pre_ra(&mf, diag);

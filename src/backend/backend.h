@@ -131,6 +131,9 @@ bool pir_thumb2_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t 
                           const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
 bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_thumb2_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+
+/* ARM Cortex-M0 / M0+ (ARMv6-M Thumb-1, soft-float, 16-bit ISA) emitter */
+void pir_thumb1_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
 void pir_arm32_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
 
 /* x86 32-bit (i386 / SysV cdecl + SSE2 scalar FP) backend passes */

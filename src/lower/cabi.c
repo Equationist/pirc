@@ -57,7 +57,8 @@ static bool build_plan(const PirModule *mod, const PirTargetSpec *target,
         plan->has_retbuf    = true;
         plan->retbuf_agg_ty = params[0].abi_type;
         plan->needs_rewrite = true;
-        if (is_variadic && (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32)) {
+        if (is_variadic && (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1 ||
+                            target->arch == PIR_ARCH_ARM32)) {
             /* AAPCS32 §6.5: variadic functions always use the Base Standard (never VFP HFA return). */
             PirTypeLayout rly = pir_type_layout(mod, target, params[0].abi_type);
             memset(&plan->ret_info, 0, sizeof(plan->ret_info));
@@ -94,7 +95,8 @@ static bool build_plan(const PirModule *mod, const PirTargetSpec *target,
                 target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430 ||
                 target->arch == PIR_ARCH_M68K || target->arch == PIR_ARCH_SPARC32 ||
                 target->arch == PIR_ARCH_MIPS32 ||
-                target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) &&
+                target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1 ||
+                target->arch == PIR_ARCH_ARM32) &&
                ((ret_type.kind == PIR_TYPE_SCALAR && ret_type.u.scalar == PIR_SCALAR_I128) ||
                 ret_type.kind == PIR_TYPE_VECTOR)) {
         /* Match i128.c & simd.c: 32-bit/16-bit targets prepend a hidden sret ptr for i128/vectors. */
@@ -324,7 +326,8 @@ static void emit_zero_implicit_gaps(PirModule *mod, const PirTargetSpec *target,
 static bool target_uses_group_words(const PirTargetSpec *target) {
     if (!target) return false;
     return target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430 ||
-           target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32 ||
+           target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1 ||
+           target->arch == PIR_ARCH_ARM32 ||
            target->arch == PIR_ARCH_SPARC64 || target->arch == PIR_ARCH_PPC64;
 }
 
@@ -647,13 +650,14 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                     }
                 }
             } else if ((target->arch == PIR_ARCH_RV32 || target->arch == PIR_ARCH_THUMB2 ||
-                        target->arch == PIR_ARCH_ARM32) &&
+                        target->arch == PIR_ARCH_THUMB1 || target->arch == PIR_ARCH_ARM32) &&
                        vinfo.kind == PIR_ABI_DIRECT && vinfo.reg_count > 0u) {
                 /* RV32 / AAPCS32 variadic byval: always passed in GP registers/stack (never FP regs).
                  * Restore va_st first so FP regs are not falsely consumed. */
                 va_st = saved_va_st;
                 PirTypeLayout vly = pir_type_layout(mod, target, vpd.abi_type);
-                bool is_arm32 = (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32);
+                bool is_arm32 = (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1 ||
+                                 target->arch == PIR_ARCH_ARM32);
                 uint64_t max_direct = is_arm32 ? 16u : 8u;
                 uint32_t max_gp     = is_arm32 ? 4u : 8u;
                 if (vly.size > max_direct) {

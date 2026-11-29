@@ -101,7 +101,9 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
     uint64_t local_sz = align_up_u64(cur, 8u);
     mf->local_frame_size = local_sz;
 
-    /* 2. Scan instructions to record any implicit assembler scratch usage (r11, d15). */
+    /* 2. Scan instructions to record any implicit assembler scratch usage (r11, d15).
+     *    Note: Thumb-1 (ARMv6-M) marshals temps via pushed low regs and does not clobber r11. */
+    if (mf->target->arch != PIR_ARCH_THUMB1) {
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
@@ -137,6 +139,7 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
                 }
             }
         }
+    }
     }
 
     /* 3. Compute saved VFP range (d8..d15) and saved GP mask (always includes r7 & lr). */

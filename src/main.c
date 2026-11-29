@@ -215,6 +215,18 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
             }
             execlp(msp_cc, msp_cc, "--target=msp430-unknown-elf",
                    "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
+        } else if (target && target->arch == PIR_ARCH_THUMB1) {
+            const char *t1_cc = getenv("PIRC_THUMB1_CC");
+            if (!t1_cc || !t1_cc[0]) {
+                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
+                    t1_cc = "/opt/homebrew/opt/llvm/bin/clang";
+                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
+                    t1_cc = "/usr/local/opt/llvm/bin/clang";
+                else
+                    t1_cc = "clang";
+            }
+            execlp(t1_cc, t1_cc, "--target=thumbv6m-none-eabi", "-mcpu=cortex-m0", "-mthumb",
+                   "-mfloat-abi=soft", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
         } else if (target && target->arch == PIR_ARCH_THUMB2) {
             const char *t2_cc = getenv("PIRC_THUMB2_CC");
             if (!t2_cc || !t2_cc[0]) {

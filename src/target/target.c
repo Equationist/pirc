@@ -430,6 +430,28 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
         out->caps.has_hw_div    = true;  /* Thumb-2 sdiv / udiv */
         return true;
     }
+    if (strcmp(triple, "thumbv6m-none-eabi") == 0 ||
+        strcmp(triple, "thumbv6m-unknown-eabi") == 0 ||
+        strcmp(triple, "armv6m-none-eabi") == 0 ||
+        strcmp(triple, "armv6m-unknown-eabi") == 0 ||
+        strcmp(triple, "cortex-m0") == 0) {
+        out->arch               = PIR_ARCH_THUMB1;
+        out->os                 = PIR_OS_BAREMETAL;
+        out->ptr_bytes          = 4u;
+        out->is_big_endian      = false;
+        out->va_list_size       = 4u;
+        out->va_list_align      = 4u;
+        out->caps.max_simd_bits = 0u;
+        out->caps.max_int_bits  = 32u;
+        out->caps.has_mul_wide  = false; /* ARMv6-M has 32x32->32 muls only */
+        out->caps.has_add_carry = false;
+        out->caps.has_ovf_ops   = false;
+        out->caps.has_bitops    = false; /* ARMv6-M lacks clz / rbit */
+        out->caps.has_switch    = true;
+        out->caps.has_hw_fp     = false; /* Cortex-M0 / M0+ is soft-float */
+        out->caps.has_hw_div    = false; /* ARMv6-M lacks sdiv / udiv */
+        return true;
+    }
     if (strcmp(triple, "armv7-unknown-eabihf") == 0 ||
         strcmp(triple, "armv7-none-eabihf") == 0 ||
         strcmp(triple, "armv7-unknown-linux-gnueabihf") == 0 ||
@@ -843,7 +865,8 @@ bool pir_abi_classify_param(const PirModule *mod, const PirTargetSpec *target,
     if (target->arch == PIR_ARCH_S390X) {
         return pir_abi_s390x_param(mod, target, pd, st, out);
     }
-    if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) {
+    if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1 ||
+        target->arch == PIR_ARCH_ARM32) {
         return pir_abi_arm32_param(mod, target, pd, st, out);
     }
     if (target->arch == PIR_ARCH_I386) {
@@ -900,7 +923,8 @@ bool pir_abi_classify_retbuf(const PirModule *mod, const PirTargetSpec *target,
     if (target->arch == PIR_ARCH_S390X) {
         return pir_abi_s390x_retbuf(mod, target, agg_ty, out);
     }
-    if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) {
+    if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1 ||
+        target->arch == PIR_ARCH_ARM32) {
         return pir_abi_arm32_retbuf(mod, target, agg_ty, out);
     }
     if (target->arch == PIR_ARCH_I386) {
@@ -916,6 +940,7 @@ uint32_t pir_target_max_native_alloca_align(const PirTargetSpec *target) {
         case PIR_ARCH_MSP430:   return 2u;
         case PIR_ARCH_M68K:     return 4u;
         case PIR_ARCH_THUMB2:
+        case PIR_ARCH_THUMB1:
         case PIR_ARCH_ARM32:
         case PIR_ARCH_SPARC32:  return 8u;
         case PIR_ARCH_X86_64:
@@ -979,7 +1004,7 @@ void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
     }
     if ((target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_LOONGARCH64 ||
          target->arch == PIR_ARCH_SPARC64 || target->arch == PIR_ARCH_THUMB2 ||
-         target->arch == PIR_ARCH_ARM32) &&
+         target->arch == PIR_ARCH_THUMB1 || target->arch == PIR_ARCH_ARM32) &&
         is_buf && !out->is_empty && out->size > 16u) {
         out->is_indirect = true;
     }
@@ -1039,7 +1064,8 @@ void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
         if (stk_al > 8u) out->mem_align = (stk_al > 16u) ? 16u : stk_al;
     } else if (is_darwin_a64 && !out->is_indirect) {
         if (out->align > 8u) out->mem_align = (out->align > 16u) ? 16u : out->align;
-    } else if ((target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) && !out->is_indirect) {
+    } else if ((target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1 ||
+                target->arch == PIR_ARCH_ARM32) && !out->is_indirect) {
         /* AAPCS32 §5.5: variadic arg alignment uses natural (not over-aligned _Alignas) alignment. */
         if (out->nat_align >= 8u) out->mem_align = 8u;
     } else if ((target->arch == PIR_ARCH_RV32 || target->arch == PIR_ARCH_PPC32 ||

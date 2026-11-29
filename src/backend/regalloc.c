@@ -175,6 +175,14 @@ static const MPReg T2_GP_REGS[] = {
 };
 #define NUM_T2_GP_REGS ((uint32_t)(sizeof(T2_GP_REGS) / sizeof(T2_GP_REGS[0])))
 
+static const MPReg T1_GP_REGS[] = {
+    /* ARMv6-M Thumb-1 low registers only: caller-saved r0..r3, callee-saved r4..r6
+     * (r7=FP, r10..r12 reserved high-reg spill scratches marshaled in thumb1_asm.c) */
+    T2_R0, T2_R1, T2_R2, T2_R3,
+    T2_R4, T2_R5, T2_R6
+};
+#define NUM_T1_GP_REGS ((uint32_t)(sizeof(T1_GP_REGS) / sizeof(T1_GP_REGS[0])))
+
 static const MPReg T2_FP_REGS[] = {
     /* Caller-saved first: d0..d7 (overlay s0..s15) */
     T2_D(0), T2_D(1), T2_D(2), T2_D(3), T2_D(4), T2_D(5), T2_D(6), T2_D(7),
@@ -308,7 +316,7 @@ static bool is_callee_saved_gp(const PirTargetSpec *target, MPReg p) {
     if (arch == PIR_ARCH_MSP430) {
         return p >= MSP_R5 && p <= MSP_R10;
     }
-    if (arch == PIR_ARCH_THUMB2 || arch == PIR_ARCH_ARM32) {
+    if (arch == PIR_ARCH_THUMB2 || arch == PIR_ARCH_THUMB1 || arch == PIR_ARCH_ARM32) {
         return (p >= T2_R4 && p <= T2_R6) || (p >= T2_R8 && p <= T2_R11);
     }
     return p >= A64_GP(19) && p <= A64_GP(28);
@@ -324,6 +332,7 @@ static bool is_callee_saved_fp(const PirTargetSpec *target, MPReg p) {
     }
     if (arch == PIR_ARCH_I386 ||
         arch == PIR_ARCH_AVR || arch == PIR_ARCH_MSP430 ||
+        arch == PIR_ARCH_THUMB1 ||
         arch == PIR_ARCH_SPARC32 || arch == PIR_ARCH_SPARC64) {
         return false;
     }
@@ -398,6 +407,9 @@ static void get_reg_pool(const PirTargetSpec *target, MRegClass rc, const MPReg 
     } else if (arch == PIR_ARCH_MSP430) {
         *out_pool = (rc == MREG_CLASS_GP) ? MSP_GP_REGS : NULL;
         *out_len  = (rc == MREG_CLASS_GP) ? NUM_MSP_GP_REGS : 0u;
+    } else if (arch == PIR_ARCH_THUMB1) {
+        *out_pool = (rc == MREG_CLASS_GP) ? T1_GP_REGS : NULL;
+        *out_len  = (rc == MREG_CLASS_GP) ? NUM_T1_GP_REGS : 0u;
     } else if (arch == PIR_ARCH_THUMB2 || arch == PIR_ARCH_ARM32) {
         *out_pool = (rc == MREG_CLASS_GP) ? T2_GP_REGS : T2_FP_REGS;
         *out_len  = (rc == MREG_CLASS_GP) ? NUM_T2_GP_REGS : NUM_T2_FP_REGS;
@@ -924,7 +936,9 @@ static void compute_intervals(const MFunc *mf, LiveInterval *v_ivs,
                             iv_add_range(&fixed_ivs[p], pos, pos + 1u);
                         }
                     }
-                } else if (mf->target->arch == PIR_ARCH_THUMB2 || mf->target->arch == PIR_ARCH_ARM32) {
+                } else if (mf->target->arch == PIR_ARCH_THUMB2 ||
+                           mf->target->arch == PIR_ARCH_THUMB1 ||
+                           mf->target->arch == PIR_ARCH_ARM32) {
                     static const MPReg T2_CALL_CLOB_GP[] = {
                         T2_R0, T2_R1, T2_R2, T2_R3, T2_R12
                     };
@@ -1324,11 +1338,11 @@ static void emit_mov_imm64(PirArch arch, MInstVec *out, MPReg dst, uint64_t val,
         return;
     }
     if (arch == PIR_ARCH_RV32 || arch == PIR_ARCH_PPC32 ||
-        arch == PIR_ARCH_THUMB2 || arch == PIR_ARCH_ARM32 ||
+        arch == PIR_ARCH_THUMB2 || arch == PIR_ARCH_THUMB1 || arch == PIR_ARCH_ARM32 ||
         arch == PIR_ARCH_M68K || arch == PIR_ARCH_SPARC32 ||
         arch == PIR_ARCH_MIPS32) {
         MOpcode op = (arch == PIR_ARCH_PPC32)  ? MI_PPC_LI
-                   : (arch == PIR_ARCH_THUMB2 || arch == PIR_ARCH_ARM32 ||
+                   : (arch == PIR_ARCH_THUMB2 || arch == PIR_ARCH_THUMB1 || arch == PIR_ARCH_ARM32 ||
                       arch == PIR_ARCH_M68K || arch == PIR_ARCH_SPARC32)
                      ? MI_T2_LI : MI_RV32_LI;
         MInst m = minst_make(op, 4u, loc);
@@ -1464,7 +1478,7 @@ static void lower_pcopy_bundle(const MFunc *mf, const MPCopyBundle *pc,
                   : (arch == PIR_ARCH_PPC32 || arch == PIR_ARCH_PPC64) ? PPC_SCRATCH_GP0
                   : (arch == PIR_ARCH_AVR)    ? AVR_SCRATCH_GP0
                   : (arch == PIR_ARCH_MSP430) ? MSP_SCRATCH_GP0
-                  : (arch == PIR_ARCH_THUMB2 || arch == PIR_ARCH_ARM32) ? T2_SCRATCH_GP0 : A64_SCRATCH_GP0;
+                  : (arch == PIR_ARCH_THUMB2 || arch == PIR_ARCH_THUMB1 || arch == PIR_ARCH_ARM32) ? T2_SCRATCH_GP0 : A64_SCRATCH_GP0;
     MPReg slot_gp = (arch == PIR_ARCH_X86_64) ? X64_SCRATCH_GP0
                   : (arch == PIR_ARCH_I386)   ? I386_SCRATCH_GP1
                   : (arch == PIR_ARCH_M68K)   ? M68K_SCRATCH_GP1
@@ -1475,7 +1489,7 @@ static void lower_pcopy_bundle(const MFunc *mf, const MPCopyBundle *pc,
                   : (arch == PIR_ARCH_PPC32 || arch == PIR_ARCH_PPC64) ? PPC_SCRATCH_GP1
                   : (arch == PIR_ARCH_AVR)    ? AVR_SCRATCH_GP1
                   : (arch == PIR_ARCH_MSP430) ? MSP_SCRATCH_GP1
-                  : (arch == PIR_ARCH_THUMB2 || arch == PIR_ARCH_ARM32) ? T2_SCRATCH_GP2 : A64_SCRATCH_GP2;
+                  : (arch == PIR_ARCH_THUMB2 || arch == PIR_ARCH_THUMB1 || arch == PIR_ARCH_ARM32) ? T2_SCRATCH_GP2 : A64_SCRATCH_GP2;
     MPReg cyc_fp  = (arch == PIR_ARCH_X86_64) ? X64_SCRATCH_FP2
                   : (arch == PIR_ARCH_I386)   ? I386_SCRATCH_FP2
                   : (arch == PIR_ARCH_M68K)   ? M68K_SCRATCH_FP2
@@ -1486,7 +1500,7 @@ static void lower_pcopy_bundle(const MFunc *mf, const MPCopyBundle *pc,
                   : (arch == PIR_ARCH_RV32 || arch == PIR_ARCH_RV64 || arch == PIR_ARCH_LOONGARCH64) ? RV32_SCRATCH_FP2
                   : (arch == PIR_ARCH_PPC32)  ? PPC_SCRATCH_FP2
                   : (arch == PIR_ARCH_PPC64)  ? PPC64_SCRATCH_FP2
-                  : (arch == PIR_ARCH_THUMB2 || arch == PIR_ARCH_ARM32) ? T2_SCRATCH_FP2 : A64_SCRATCH_FP2;
+                  : (arch == PIR_ARCH_THUMB2 || arch == PIR_ARCH_THUMB1 || arch == PIR_ARCH_ARM32) ? T2_SCRATCH_FP2 : A64_SCRATCH_FP2;
     MPReg slot_fp = (arch == PIR_ARCH_X86_64) ? X64_SCRATCH_FP1
                   : (arch == PIR_ARCH_I386)   ? I386_SCRATCH_FP1
                   : (arch == PIR_ARCH_M68K)   ? M68K_SCRATCH_FP1
@@ -1497,7 +1511,7 @@ static void lower_pcopy_bundle(const MFunc *mf, const MPCopyBundle *pc,
                   : (arch == PIR_ARCH_RV32 || arch == PIR_ARCH_RV64 || arch == PIR_ARCH_LOONGARCH64) ? RV32_SCRATCH_FP1
                   : (arch == PIR_ARCH_PPC32)  ? PPC_SCRATCH_FP1
                   : (arch == PIR_ARCH_PPC64)  ? PPC64_SCRATCH_FP1
-                  : (arch == PIR_ARCH_THUMB2 || arch == PIR_ARCH_ARM32) ? T2_SCRATCH_FP1 : A64_SCRATCH_FP1;
+                  : (arch == PIR_ARCH_THUMB2 || arch == PIR_ARCH_THUMB1 || arch == PIR_ARCH_ARM32) ? T2_SCRATCH_FP1 : A64_SCRATCH_FP1;
 
     PendingCopy *copies = (PendingCopy *)calloc(pc->count, sizeof(PendingCopy));
     if (!copies) abort();
@@ -1648,7 +1662,8 @@ static bool rewrite_blocks(MFunc *mf, PirDiag *diag) {
     bool is_ppc64  = (mf->target->arch == PIR_ARCH_PPC64);
     bool is_avr    = (mf->target->arch == PIR_ARCH_AVR);
     bool is_msp    = (mf->target->arch == PIR_ARCH_MSP430);
-    bool is_t2     = (mf->target->arch == PIR_ARCH_THUMB2 || mf->target->arch == PIR_ARCH_ARM32);
+    bool is_t2     = (mf->target->arch == PIR_ARCH_THUMB2 || mf->target->arch == PIR_ARCH_THUMB1 ||
+                      mf->target->arch == PIR_ARCH_ARM32);
     const MPReg *GP_SCRATCH = is_x64 ? X64_GP_SCRATCH
                             : is_i386 ? I386_GP_SCRATCH
                             : is_m68k ? M68K_GP_SCRATCH
@@ -1949,7 +1964,8 @@ static bool verify_mir_common(const MFunc *mf, bool post_ra, PirDiag *diag) {
                             (mf->target && mf->target->arch == PIR_ARCH_M68K &&
                              ((op->u.preg >= 16u && op->u.preg < 32u) || op->u.preg >= 40u)) ||
                             (mf->target && (mf->target->arch == PIR_ARCH_AVR ||
-                                            mf->target->arch == PIR_ARCH_MSP430) && op->u.preg >= 16u)) {
+                                            mf->target->arch == PIR_ARCH_MSP430 ||
+                                            mf->target->arch == PIR_ARCH_THUMB1) && op->u.preg >= 16u)) {
                             pir_diag_error(diag, 0u, 0u, "MIR verifier: preg %u out of range", (unsigned)op->u.preg);
                             return false;
                         }
@@ -2057,6 +2073,7 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
     /* Ensure any explicit callee-saved physical register defs (AVR call args in r8..r17,
      * Thumb-2/M68k/s390x/Win64 callee-saved scratch regs) are recorded so the frame pass saves them. */
     bool is_t2_arch = (mf->target && (mf->target->arch == PIR_ARCH_THUMB2 ||
+                                      mf->target->arch == PIR_ARCH_THUMB1 ||
                                       mf->target->arch == PIR_ARCH_ARM32 ||
                                       mf->target->arch == PIR_ARCH_M68K ||
                                       mf->target->arch == PIR_ARCH_S390X ||

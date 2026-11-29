@@ -314,7 +314,8 @@ static bool legalize_i128_func(PirModule *mod, const PirTargetSpec *target, PirF
                     fn->cabi_ret.agg_size  = 0u;
                     fn->cabi_ret.agg_align = 0u;
                 } else if (target->arch == PIR_ARCH_RV32 || target->arch == PIR_ARCH_PPC32 ||
-                           target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32 ||
+                           target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1 ||
+                           target->arch == PIR_ARCH_ARM32 ||
                            target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430 ||
                            target->arch == PIR_ARCH_M68K || target->arch == PIR_ARCH_SPARC32 ||
                            target->arch == PIR_ARCH_MIPS32 || target->arch == PIR_ARCH_I386 ||
@@ -1260,7 +1261,8 @@ static void split_i128_decl(PirModule *mod, const PirTargetSpec *target, PirCall
                 cabi_ret_io->agg_size  = 0u;
                 cabi_ret_io->agg_align = 0u;
             } else if (target->arch == PIR_ARCH_RV32 || target->arch == PIR_ARCH_PPC32 ||
-                       target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32 ||
+                       target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1 ||
+                       target->arch == PIR_ARCH_ARM32 ||
                        target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430 ||
                        target->arch == PIR_ARCH_M68K || target->arch == PIR_ARCH_SPARC32 ||
                        target->arch == PIR_ARCH_MIPS32 || target->arch == PIR_ARCH_I386 ||

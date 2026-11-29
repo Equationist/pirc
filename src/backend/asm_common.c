@@ -207,7 +207,9 @@ static void emit_elf_section_directive(FILE *out, const PirModule *mod,
                                        const PirTargetSpec *target,
                                        const char *custom_sec, PirGlobalSeg seg,
                                        bool has_reloc, bool is_zero, bool is_func) {
-    bool is_arm = (target && (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32));
+    bool is_arm = (target && (target->arch == PIR_ARCH_THUMB2 ||
+                              target->arch == PIR_ARCH_THUMB1 ||
+                              target->arch == PIR_ARCH_ARM32));
     const char *tp = is_arm ? "%" : "@";
     bool no_elf_tls = (target && (target->arch == PIR_ARCH_AVR ||
                                   target->arch == PIR_ARCH_MSP430 ||
@@ -216,7 +218,8 @@ static void emit_elf_section_directive(FILE *out, const PirModule *mod,
                                     target->arch == PIR_ARCH_MIPS32 || target->arch == PIR_ARCH_MIPS64 ||
                                     target->arch == PIR_ARCH_PPC64 || target->arch == PIR_ARCH_S390X ||
                                     target->arch == PIR_ARCH_LOONGARCH64) && target->os == PIR_OS_BAREMETAL) ||
-                                  (target->arch == PIR_ARCH_THUMB2 && target->os == PIR_OS_BAREMETAL)));
+                                  ((target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1) &&
+                                   target->os == PIR_OS_BAREMETAL)));
     if (!custom_sec || custom_sec[0] == '\0') {
         if (is_func) {
             fputs("\t.text\n", out);
@@ -840,7 +843,8 @@ bool pir_asm_emit_module_footer(FILE *out, const PirModule *mod, const PirTarget
         fprintf(out, ".subsections_via_symbols\n");
     } else if (pir_asm_obj_format(target) == PIR_OBJ_COFF) {
         /* PE/COFF requires no .note.GNU-stack section. */
-    } else if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) {
+    } else if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1 ||
+               target->arch == PIR_ARCH_ARM32) {
         fprintf(out, "\t.section .note.GNU-stack,\"\",%%progbits\n");
     } else {
         fprintf(out, "\t.section .note.GNU-stack,\"\",@progbits\n");
