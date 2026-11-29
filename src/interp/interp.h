@@ -30,6 +30,7 @@ typedef struct {
     uint32_t stack_align;
     bool     force_stack;
     bool     no_f32_promote;
+    uint8_t  group_words;
 } PirCallArgMeta;
 
 static inline bool pir_ptr_is_null(PirPtr p) {

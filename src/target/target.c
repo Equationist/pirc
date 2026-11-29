@@ -909,6 +909,34 @@ bool pir_abi_classify_retbuf(const PirModule *mod, const PirTargetSpec *target,
     return false;
 }
 
+uint32_t pir_target_max_native_alloca_align(const PirTargetSpec *target) {
+    if (!target) return 16u;
+    switch (target->arch) {
+        case PIR_ARCH_AVR:      return 1u;
+        case PIR_ARCH_MSP430:   return 2u;
+        case PIR_ARCH_M68K:     return 4u;
+        case PIR_ARCH_THUMB2:
+        case PIR_ARCH_ARM32:
+        case PIR_ARCH_SPARC32:  return 8u;
+        case PIR_ARCH_X86_64:
+        case PIR_ARCH_I386:
+        case PIR_ARCH_ARM64:
+        case PIR_ARCH_RV32:
+        case PIR_ARCH_RV64:
+        case PIR_ARCH_LOONGARCH64:
+        case PIR_ARCH_PPC32:
+        case PIR_ARCH_PPC64:
+        case PIR_ARCH_SPARC64:
+        case PIR_ARCH_MIPS32:
+        case PIR_ARCH_MIPS64:
+        case PIR_ARCH_S390X:
+        case PIR_ARCH_CUSTOM:
+        case PIR_ARCH_UNKNOWN:
+            return 16u;
+    }
+    return 16u;
+}
+
 static uint64_t abi_align_up_u64(uint64_t v, uint64_t al) {
     return (v + al - 1u) & ~(al - 1u);
 }
@@ -984,9 +1012,14 @@ void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
                       !out->is_indirect && !out->force_mem);
 
     uint64_t slot_sz = (target->ptr_bytes == 2u) ? 2u : (target->ptr_bytes == 4u) ? 4u : 8u;
-    out->mem_step = out->is_indirect
-                    ? slot_sz
-                    : abi_align_up_u64(out->size > 0u ? out->size : slot_sz, slot_sz);
+    if (target->arch == PIR_ARCH_AVR && is_buf && !out->is_indirect) {
+        /* AVR stacks variadic structs byte-packed without rounding odd sizes up to 2B. */
+        out->mem_step = (out->size > 0u) ? out->size : 1u;
+    } else {
+        out->mem_step = out->is_indirect
+                        ? slot_sz
+                        : abi_align_up_u64(out->size > 0u ? out->size : slot_sz, slot_sz);
+    }
 
     out->mem_align = (target->arch == PIR_ARCH_AVR) ? 1u : slot_sz;
     if (is_sysv_x64) {
@@ -1006,10 +1039,12 @@ void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
         if (stk_al > 8u) out->mem_align = (stk_al > 16u) ? 16u : stk_al;
     } else if (is_darwin_a64 && !out->is_indirect) {
         if (out->align > 8u) out->mem_align = (out->align > 16u) ? 16u : out->align;
+    } else if ((target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) && !out->is_indirect) {
+        /* AAPCS32 §5.5: variadic arg alignment uses natural (not over-aligned _Alignas) alignment. */
+        if (out->nat_align >= 8u) out->mem_align = 8u;
     } else if ((target->arch == PIR_ARCH_RV32 || target->arch == PIR_ARCH_PPC32 ||
-                target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32 ||
                 target->arch == PIR_ARCH_MIPS32) && !out->is_indirect) {
-        /* 32-bit RISC-V ILP32D, SysV PPC32, AAPCS32 & MIPS32 O32: 8B aligned variadic args align cursor to 8 bytes. */
+        /* 32-bit RISC-V ILP32D, SysV PPC32 & MIPS32 O32: 8B aligned variadic args align cursor to 8 bytes. */
         if (out->align >= 8u) out->mem_align = 8u;
     } else if ((target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_LOONGARCH64) && !out->is_indirect) {
         /* 64-bit RISC-V / LoongArch64 LP64D: 16B aligned variadic args (i128) align cursor to 16 bytes. */

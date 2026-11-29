@@ -17,6 +17,7 @@
 typedef struct {
     FILE                *out;
     const PirTargetSpec *target;
+    const PirModule     *mod;
     const uint32_t      *blk_redir;
     bool                 need_branch_relax;
     uint32_t             local_lbl_seq;
@@ -42,6 +43,22 @@ static bool rv64_needs_sym_quote(const char *name) {
         if (end && *end == '\0' && n >= 0 && n <= 31) return true;
     }
     return false;
+}
+
+static bool rv64_is_bare_call_sym(const char *s) {
+    if (!s || !s[0] || rv64_needs_sym_quote(s)) return false;
+    unsigned char c0 = (unsigned char)s[0];
+    if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_' || c0 == '.')) {
+        return false;
+    }
+    for (const char *p = s + 1; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '$')) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static const char *gp_name(MPReg r) {
@@ -532,7 +549,7 @@ static void emit_inst(Rv64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_RV32_CALL: {
             const char *cname = ins->ops[0].u.sym.name;
-            if (!rv64_needs_sym_quote(cname)) {
+            if (rv64_is_bare_call_sym(cname)) {
                 fputs("\tcall ", out);
                 pir_asm_emit_sym(out, target, cname, NULL, rv64_needs_sym_quote);
                 fputc('\n', out);
@@ -576,7 +593,7 @@ static void emit_inst(Rv64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                         lp, mf->fn_index, redir_blk(ctx, jt->targets[k]),
                         lp, mf->fn_index, jtid);
             }
-            pir_asm_emit_section_directive(out, NULL, target, mf->pir_fn->section,
+            pir_asm_emit_section_directive(out, ctx->mod, target, mf->pir_fn->section,
                                            PIR_GSEG_DATA, false, false, true);
             return;
         }
@@ -724,6 +741,7 @@ static void emit_inst(Rv64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
 
 static bool rv64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     Rv64AsmCtx *ctx = (Rv64AsmCtx *)em->ctx;
+    ctx->mod = mod;
     FILE *out = ctx->out;
     const PirTargetSpec *target = ctx->target;
     const char *lp = pir_asm_lbl_pfx(target);
@@ -734,30 +752,18 @@ static bool rv64_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             MOpcode op = blk->insts.data[j].op;
             if (op == MI_RV32_ATOMIC_RMW || op == MI_RV32_ATOMIC_CAS) total_words += 32u;
-            else if (op == MI_RV32_LI) total_words += 6u;
-            else if (op == MI_RV32_TLS_ADDR || op == MI_RV32_SYM_ADDR) total_words += 3u;
+            else if (op == MI_RV32_SWITCH_TBL) total_words += 12u;
+            else if (op == MI_RV32_LI) total_words += 8u;
+            else if (op == MI_RV32_TLS_ADDR || op == MI_RV32_SYM_ADDR) total_words += 4u;
             else total_words += 2u;
         }
     }
     ctx->need_branch_relax = (total_words > 750u);
 
     uint32_t nb = mf->blocks.len;
-    uint32_t *blk_redir = nb ? (uint32_t *)malloc(nb * sizeof(uint32_t)) : NULL;
-    bool     *blk_skip  = nb ? (bool *)calloc(nb, sizeof(bool)) : NULL;
-    if (nb && (!blk_redir || !blk_skip)) abort();
-    for (uint32_t b = 0u; b < nb; ++b) blk_redir[b] = b;
-    for (uint32_t b = 1u; b < nb; ++b) {
-        const MBlock *blk = &mf->blocks.data[b];
-        if (blk->insts.len == 1u && blk->insts.data[0].op == MI_RV32_J) {
-            uint32_t tgt = blk->insts.data[0].ops[0].u.block_id;
-            if (tgt != b) { blk_redir[b] = tgt; blk_skip[b] = true; }
-        }
-    }
-    for (uint32_t b = 0u; b < nb; ++b) {
-        uint32_t cur = blk_redir[b];
-        for (uint32_t hops = 0u; hops < nb && blk_redir[cur] != cur; ++hops) cur = blk_redir[cur];
-        blk_redir[b] = cur;
-    }
+    uint32_t *blk_redir = NULL;
+    bool     *blk_skip  = NULL;
+    pir_asm_build_blk_redir(mf, MI_RV32_J, &blk_redir, &blk_skip);
     ctx->blk_redir = blk_redir;
 
     pir_asm_emit_func_prologue(out, mod, target, mf, 2u, "@", rv64_needs_sym_quote);

@@ -342,7 +342,8 @@ static void verify_params_and_ret(Verifier *v, const char *owner, uint32_t line,
             check_ssa_type(v, pd->type, line, "parameter");
         }
         if (pd->abi_byval_size > 0u || pd->abi_byval_align != 0u ||
-            pd->abi_stack_align != 0u || pd->abi_force_stack) {
+            pd->abi_stack_align != 0u || pd->abi_force_stack ||
+            pd->abi_group_words != 0u) {
             has_lowered_abi = true;
             if (cc != PIR_CC_C) {
                 pir_diag_error(v->diag, line, 0u, "'%s': lowered C ABI parameter metadata requires cc \"c\"", owner);
@@ -352,8 +353,9 @@ static void verify_params_and_ret(Verifier *v, const char *owner, uint32_t line,
                                  pd->abi_kind == PIR_PARAM_NORMAL && is_ptr_type(pd->type),
                                  pd->abi_byval_size, pd->abi_byval_align, pd->abi_stack_align,
                                  max_sz);
-        if (pd->abi_kind != PIR_PARAM_NORMAL && (pd->abi_stack_align != 0u || pd->abi_force_stack)) {
-            pir_diag_error(v->diag, line, 0u, "'%s': stack_align/force_stack cannot be combined with HIR byval/retbuf", owner);
+        if (pd->abi_kind != PIR_PARAM_NORMAL &&
+            (pd->abi_stack_align != 0u || pd->abi_force_stack || pd->abi_group_words != 0u)) {
+            pir_diag_error(v->diag, line, 0u, "'%s': stack_align/force_stack/group_words cannot be combined with HIR byval/retbuf", owner);
         }
         if ((pd->attrs & (PIR_PATTR_NOALIAS | PIR_PATTR_READONLY)) != 0u &&
             !(pd->type.kind == PIR_TYPE_SCALAR && pd->type.u.scalar == PIR_SCALAR_PTR)) {
@@ -726,11 +728,13 @@ static void check_call_args(Verifier *v, const PirFunction *fn, const PirInst *i
             }
         }
         if (arg->call_byval_size > 0u || arg->call_byval_align != 0u ||
-            arg->call_stack_align != 0u || arg->call_force_stack) {
+            arg->call_stack_align != 0u || arg->call_force_stack ||
+            arg->call_group_words != 0u) {
             call_has_lowered_meta = true;
         }
         if (arg->call_abi == PIR_PARAM_BYVAL &&
-            (arg->call_byval_size > 0u || arg->call_stack_align != 0u || arg->call_force_stack)) {
+            (arg->call_byval_size > 0u || arg->call_stack_align != 0u ||
+             arg->call_force_stack || arg->call_group_words != 0u)) {
             pir_diag_error(v->diag, inst->src_line, 0u,
                            "call to '%s': cannot combine byval(@T) with lowered C ABI metadata", callee_name);
         }
@@ -953,7 +957,8 @@ static bool operand_has_call_meta(const PirOperand *op) {
            op->call_byval_size != 0u ||
            op->call_byval_align != 0u ||
            op->call_force_stack ||
-           op->call_no_f32_promote;
+           op->call_no_f32_promote ||
+           op->call_group_words != 0u;
 }
 
 static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst) {
@@ -1505,13 +1510,16 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             if (!align_valid_u32(inst->align)) {
                 pir_diag_error(v->diag, inst->src_line, 0u,
                                "alignment %u is not a valid power of two", inst->align);
-            } else if (inst->op == PIR_OP_ALLOCA_PTR && inst->align > 16u) {
-                uint64_t max_b = max_obj_bytes(v->target);
-                uint64_t pad   = (uint64_t)(inst->align - 16u);
-                if (pad >= max_b || inst->imm_u64 > max_b - pad) {
-                    pir_diag_error(v->diag, inst->src_line, 0u,
-                                   "overaligned alloca.ptr size %" PRIu64 " (align %u) exceeds maximum",
-                                   inst->imm_u64, inst->align);
+            } else {
+                uint32_t native_al = pir_target_max_native_alloca_align(v->target);
+                if (inst->align > native_al) {
+                    uint64_t max_b = max_obj_bytes(v->target);
+                    uint64_t pad   = (uint64_t)(inst->align - native_al);
+                    if (pad >= max_b || inst->imm_u64 > max_b - pad) {
+                        pir_diag_error(v->diag, inst->src_line, 0u,
+                                       "overaligned alloca.ptr size %" PRIu64 " (align %u) exceeds maximum",
+                                       inst->imm_u64, inst->align);
+                    }
                 }
             }
             break;
@@ -1640,14 +1648,6 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             if (!align_valid_u32(inst->align)) {
                 pir_diag_error(v->diag, inst->src_line, 0u,
                                "alignment %u is not a valid power of two", inst->align);
-            } else if (inst->op == PIR_OP_ALLOCA_PTR && inst->align > 16u) {
-                uint64_t max_b = max_obj_bytes(v->target);
-                uint64_t pad   = (uint64_t)(inst->align - 16u);
-                if (pad >= max_b || inst->imm_u64 > max_b - pad) {
-                    pir_diag_error(v->diag, inst->src_line, 0u,
-                                   "overaligned alloca.ptr size %" PRIu64 " (align %u) exceeds maximum",
-                                   inst->imm_u64, inst->align);
-                }
             }
             break;
 
@@ -1675,14 +1675,6 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             if (!align_valid_u32(inst->align)) {
                 pir_diag_error(v->diag, inst->src_line, 0u,
                                "alignment %u is not a valid power of two", inst->align);
-            } else if (inst->op == PIR_OP_ALLOCA_PTR && inst->align > 16u) {
-                uint64_t max_b = max_obj_bytes(v->target);
-                uint64_t pad   = (uint64_t)(inst->align - 16u);
-                if (pad >= max_b || inst->imm_u64 > max_b - pad) {
-                    pir_diag_error(v->diag, inst->src_line, 0u,
-                                   "overaligned alloca.ptr size %" PRIu64 " (align %u) exceeds maximum",
-                                   inst->imm_u64, inst->align);
-                }
             }
             break;
 

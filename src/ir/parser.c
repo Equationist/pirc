@@ -695,6 +695,19 @@ static bool parse_operand(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
                 }
                 out->call_no_f32_promote = true;
                 advance_tok(p);
+            } else if (strcmp(p->cur.text, "group_words") == 0) {
+                if (out->call_group_words != 0u) {
+                    pir_diag_error(p->diag, p->cur.line, p->cur.col, "duplicate 'group_words' attribute");
+                    return false;
+                }
+                advance_tok(p);
+                uint32_t gw = 0u;
+                if (!parse_u32_positive(p, &gw, "group_words")) return false;
+                if (gw > 255u) {
+                    pir_diag_error(p->diag, p->cur.line, p->cur.col, "group_words value %u exceeds 255", gw);
+                    return false;
+                }
+                out->call_group_words = (uint8_t)gw;
             } else {
                 break;
             }
@@ -1801,6 +1814,24 @@ static bool parse_param_list(Parser *p, bool require_names,
                     }
                     pd.abi_force_stack = true;
                     advance_tok(p);
+                } else if (strcmp(p->cur.text, "group_words") == 0) {
+                    if (pd.abi_group_words != 0u) {
+                        pir_diag_error(p->diag, p->cur.line, p->cur.col, "duplicate 'group_words' attribute");
+                        PIR_VEC_FREE(&params);
+                        return false;
+                    }
+                    advance_tok(p);
+                    uint32_t gw = 0u;
+                    if (!parse_u32_positive(p, &gw, "group_words")) {
+                        PIR_VEC_FREE(&params);
+                        return false;
+                    }
+                    if (gw > 255u) {
+                        pir_diag_error(p->diag, p->cur.line, p->cur.col, "group_words value %u exceeds 255", gw);
+                        PIR_VEC_FREE(&params);
+                        return false;
+                    }
+                    pd.abi_group_words = (uint8_t)gw;
                 } else {
                     break;
                 }

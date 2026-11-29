@@ -52,8 +52,8 @@ static const char *gp_name(MPReg r) {
 }
 
 static MPReg pick_tmp(MPReg avoid1, MPReg avoid2) {
-    if (T2_R12 != avoid1 && T2_R12 != avoid2) return T2_R12;
     if (T2_R11 != avoid1 && T2_R11 != avoid2) return T2_R11;
+    if (T2_R12 != avoid1 && T2_R12 != avoid2) return T2_R12;
     return T2_R10;
 }
 

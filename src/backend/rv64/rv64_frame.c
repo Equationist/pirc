@@ -229,11 +229,14 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                         emit_mem_at_off(&out, true, cs_gp[i], RV32_FP_REG, cs_gp_off[i], 8u, RV32_SCRATCH_GP1, loc);
                     }
                     emit_mem_at_off(&out, true, RV32_RA, RV32_FP_REG, ra_off, 8u, RV32_SCRATCH_GP1, loc);
-                    /* Restore sp = fp (= incoming caller sp), then restore saved s0! */
+                    /* Load saved s0 BEFORE raising sp (RISC-V psABI forbids reading below sp). */
+                    MInst mv_t = minst_make(MI_RV32_MV, 8u, loc);
+                    mv_t.op_count = 2u; mv_t.ops[0] = mop_preg_def(RV32_SCRATCH_GP0); mv_t.ops[1] = mop_preg_use(RV32_FP_REG);
+                    PIR_VEC_PUSH(&out, mv_t);
+                    emit_mem_at_off(&out, true, RV32_FP_REG, RV32_SCRATCH_GP0, s0_off, 8u, RV32_SCRATCH_GP1, loc);
                     MInst sp_r = minst_make(MI_RV32_MV, 8u, loc);
-                    sp_r.op_count = 2u; sp_r.ops[0] = mop_preg_def(RV32_SP); sp_r.ops[1] = mop_preg_use(RV32_FP_REG);
+                    sp_r.op_count = 2u; sp_r.ops[0] = mop_preg_def(RV32_SP); sp_r.ops[1] = mop_preg_use(RV32_SCRATCH_GP0);
                     PIR_VEC_PUSH(&out, sp_r);
-                    emit_mem_at_off(&out, true, RV32_FP_REG, RV32_SP, s0_off, 8u, RV32_SCRATCH_GP1, loc);
                 }
                 PIR_VEC_PUSH(&out, ins);
             } else {

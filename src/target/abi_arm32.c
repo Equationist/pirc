@@ -297,6 +297,8 @@ bool pir_abi_arm32_param(const PirModule *mod, const PirTargetSpec *target,
                 if (target->caps.has_hw_fp) {
                     if (arm32_alloc_vfp_slots(&st->fp_used, 1u, 1u)) {
                         out->fp_used = 1u;
+                    } else {
+                        out->force_stack = true;
                     }
                 } else if (st->gp_used < 4u) {
                     out->gp_used = 1u;
@@ -312,6 +314,8 @@ bool pir_abi_arm32_param(const PirModule *mod, const PirTargetSpec *target,
                 if (target->caps.has_hw_fp) {
                     if (arm32_alloc_vfp_slots(&st->fp_used, 2u, 2u)) {
                         out->fp_used = 1u;
+                    } else {
+                        out->force_stack = true;
                     }
                 } else {
                     if (st->gp_used < 4u && (st->gp_used & 1u) != 0u) {

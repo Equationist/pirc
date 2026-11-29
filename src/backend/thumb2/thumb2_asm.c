@@ -52,8 +52,8 @@ static const char *gp_name(MPReg r) {
 }
 
 static MPReg pick_tmp(MPReg avoid1, MPReg avoid2) {
-    if (T2_R12 != avoid1 && T2_R12 != avoid2) return T2_R12;
     if (T2_R11 != avoid1 && T2_R11 != avoid2) return T2_R11;
+    if (T2_R12 != avoid1 && T2_R12 != avoid2) return T2_R12;
     return T2_R10;
 }
 
@@ -747,18 +747,19 @@ static void emit_inst(T2AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_T2_SWITCH_TBL: {
             MPReg idx = ins->ops[0].u.preg;
+            MPReg tmp = pick_tmp(idx, idx);
             uint32_t jtid = ins->ops[1].u.jtable_id;
             const MJTable *jt = &mf->jtables.data[jtid];
             uint32_t def_b = redir_blk(ctx, jt->default_blk);
             if (jt->num_entries <= 255u) {
                 fprintf(out, "\tcmp %s, #%u\n", gp_name(idx), jt->num_entries);
             } else {
-                emit_li32(out, T2_R12, jt->num_entries);
-                fprintf(out, "\tcmp %s, r12\n", gp_name(idx));
+                emit_li32(out, tmp, jt->num_entries);
+                fprintf(out, "\tcmp %s, %s\n", gp_name(idx), gp_name(tmp));
             }
             fprintf(out, "\tbhs.w %sF%u_B%u\n", lp, mf->fn_index, def_b);
-            fprintf(out, "\tadr.w r12, %sF%u_JT%u\n", lp, mf->fn_index, jtid);
-            fprintf(out, "\tldr.w pc, [r12, %s, lsl #2]\n", gp_name(idx));
+            fprintf(out, "\tadr.w %s, %sF%u_JT%u\n", gp_name(tmp), lp, mf->fn_index, jtid);
+            fprintf(out, "\tldr.w pc, [%s, %s, lsl #2]\n", gp_name(tmp), gp_name(idx));
             fprintf(out, "\t.p2align 2\n");
             fprintf(out, "%sF%u_JT%u:\n", lp, mf->fn_index, jtid);
             for (uint32_t k = 0u; k < jt->num_entries; ++k) {
@@ -912,27 +913,11 @@ static bool t2_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
     const PirTargetSpec *target = ctx->target;
     const char *lp = pir_asm_lbl_pfx(target);
 
-    /* Fold empty trampoline blocks (single MI_T2_B). */
+    /* Fold empty trampoline blocks (single MI_T2_B), breaking pure cycles safely. */
     uint32_t nb = mf->blocks.len;
-    uint32_t *blk_redir = nb ? (uint32_t *)malloc(nb * sizeof(uint32_t)) : NULL;
-    bool     *blk_skip  = nb ? (bool *)calloc(nb, sizeof(bool)) : NULL;
-    if (nb && (!blk_redir || !blk_skip)) abort();
-    for (uint32_t b = 0u; b < nb; ++b) blk_redir[b] = b;
-    for (uint32_t b = 1u; b < nb; ++b) {
-        const MBlock *blk = &mf->blocks.data[b];
-        if (blk->insts.len == 1u && blk->insts.data[0].op == MI_T2_B) {
-            uint32_t tgt = blk->insts.data[0].ops[0].u.block_id;
-            if (tgt != b) {
-                blk_redir[b] = tgt;
-                blk_skip[b]  = true;
-            }
-        }
-    }
-    for (uint32_t b = 0u; b < nb; ++b) {
-        uint32_t cur = blk_redir[b];
-        for (uint32_t hops = 0u; hops < nb && blk_redir[cur] != cur; ++hops) cur = blk_redir[cur];
-        blk_redir[b] = cur;
-    }
+    uint32_t *blk_redir = NULL;
+    bool     *blk_skip  = NULL;
+    pir_asm_build_blk_redir(mf, MI_T2_B, &blk_redir, &blk_skip);
     ctx->blk_redir = blk_redir;
 
     /* ARM ELF requires %function (NOT @function, because @ starts a comment in ARM asm!)

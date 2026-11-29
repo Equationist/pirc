@@ -394,6 +394,9 @@ static void print_operand(const PirModule *mod, const PirFunction *fn,
     if (op->call_no_f32_promote) {
         fputs(" no_f32_promote", out);
     }
+    if (op->call_group_words > 0u) {
+        fprintf(out, " group_words %u", (unsigned)op->call_group_words);
+    }
 }
 
 static void print_branch_target(const PirModule *mod, const PirFunction *fn,
@@ -451,6 +454,9 @@ static void print_param_list(const PirModule *mod, const PirParamDecl *params,
         }
         if (params[i].abi_force_stack) {
             fputs(" force_stack", out);
+        }
+        if (params[i].abi_group_words > 0u) {
+            fprintf(out, " group_words %u", (unsigned)params[i].abi_group_words);
         }
     }
     if (is_variadic) {

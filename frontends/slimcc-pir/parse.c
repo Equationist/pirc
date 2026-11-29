@@ -204,7 +204,7 @@ static void initializer3(Token **rest, Token *tok, Initializer *init, Node *expr
 static Node *lvar_initializer(Token **rest, Token *tok, Obj *var, bool try_promote);
 static void gvar_initializer(Token **rest, Token *tok, Obj *var);
 static void write_gvar_data(Relocation *rel_head, Relocation **cur, Initializer *init, char *buf,
-                            int64_t offset, EvalKind ev_kind);
+                            int64_t offset, EvalKind ev_kind, bool has_base);
 static void constexpr_initializer(Token **rest, Token *tok, Obj *init_var, Obj *var);
 static void constexpr_initializer2(Initializer *init, Obj *init_var, Obj *var);
 static Node *constexpr_lvar_init(Obj *init_var, Obj *var, Token *tok);
@@ -1071,13 +1071,18 @@ static void cleanup_attr(Token *name, Token *tok, VarAttr *attr, Obj *var) {
     Node *n = new_node(ND_FUNCALL, tok);
     n->call.expr = new_var_node(fn, tok);
     n->call.expr->ty = fn->ty;
-    n->ty = ty_void;
+    n->ty = unqual(fn->ty->return_ty);
 
     Node *arg = new_unary(ND_ADDR, new_var_node(var, tok), tok);
     add_type(arg);
 
     n->call.args = alloc_ast_var(arg->ty);
     n->call.args->arg_expr = arg;
+
+    if (n->ty->kind == TY_STRUCT ||
+        n->ty->kind == TY_UNION ||
+        (n->ty->kind == TY_BITINT && bitint_rtn_need_copy(n->ty->bit_cnt)))
+      n->call.rtn_buf = new_lvar((fn->ty->return_ty->qual & Q_ATOMIC) ? fn->ty->return_ty : n->ty);
 
     DeferStmt *defr2 = new_defr(DF_CLEANUP_FN);
     defr2->cleanup_fn = n;
@@ -1481,6 +1486,9 @@ static Type *param_declarator(Type *basety, Type *ty, Token *tok, bool is_fndef)
 static void func_params(Token *tok, Type *fn_ty, bool is_def) {
   fn_ty->kind = TY_FUNC;
 
+  while (tok->kind == TK_PRAGMA)
+    pragma_pack(&tok, tok);
+
   if (tok->kind == TK_DOT3 && tok->next->kind == TK_RPAREN) {
     if (is_iso_std && opt_std < STD_C23 && !tok->file->is_syshdr)
       error_tok(tok, "ISO C requires a named argument before '...'");
@@ -1504,6 +1512,8 @@ static void func_params(Token *tok, Type *fn_ty, bool is_def) {
     Node *expr = NULL;
 
     while (comma_list(&tok, &tok, TK_RPAREN, cur != &head)) {
+      while (tok->kind == TK_PRAGMA)
+        pragma_pack(&tok, tok);
       if (tok->kind == TK_DOT3) {
         fn_ty->is_variadic = true;
         skip_tk(tok->next, TK_RPAREN);
@@ -2901,7 +2911,7 @@ static void create_lvar_init_ex(Node **cur, Initializer *init, InitDesg *desg, T
     var->is_string_lit = true;
     var->init_data = checked_gvar_alloc(init->ty->size, false, tok);
 
-    write_gvar_data(NULL, NULL, init, var->init_data, 0, EV_CONST);
+    write_gvar_data(NULL, NULL, init, var->init_data, 0, EV_CONST, false);
 
     if (init->ty->size > fill_sz)
       memset(var->init_data + fill_sz, 0, init->ty->size - fill_sz);
@@ -3105,9 +3115,14 @@ static void sort_relocs(Relocation *head) {
 }
 
 static void write_gvar_data(Relocation *rel_head, Relocation **cur, Initializer *init, char *buf,
-                            int64_t offset, EvalKind ev_kind) {
+                            int64_t offset, EvalKind ev_kind, bool has_base) {
   switch (init->kind) {
   case INIT_NONE:
+    if (has_base && init->is_zero && init->ty->size > 0) {
+      remove_relocs_in_range(rel_head, cur, offset, offset + init->ty->size);
+      memset(buf + offset, 0, (size_t)init->ty->size);
+    }
+    return;
   case INIT_FLEX:
   case INIT_FLEX_NESTED: {
     return;
@@ -3119,6 +3134,11 @@ static void write_gvar_data(Relocation *rel_head, Relocation **cur, Initializer 
 
     if (init->ty->kind == TY_ARRAY)
       error_tok(node->tok, "array initializer must be an initializer list");
+
+    if (has_base && init->ty->size > 0) {
+      remove_relocs_in_range(rel_head, cur, offset, offset + init->ty->size);
+      memset(buf + offset, 0, (size_t)init->ty->size);
+    }
 
     // Direct initialization with a const variable
     if (init->kind == INIT_EXPR) {
@@ -3189,11 +3209,19 @@ static void write_gvar_data(Relocation *rel_head, Relocation **cur, Initializer 
     error_tok(node->tok, "invalid initializer");
   }
   case INIT_STR_ARRAY: {
+    if (has_base && init->ty->size > 0) {
+      remove_relocs_in_range(rel_head, cur, offset, offset + init->ty->size);
+      memset(buf + offset, 0, (size_t)init->ty->size);
+    }
     size_t len = MIN(init->ty->array_len, init->tok->ty->array_len);
     memcpy(buf + offset, init->tok->str, init->ty->base->size * len);
     return;
   }
   case INIT_NUM_SEQ: {
+    if (has_base && init->ty->size > 0) {
+      remove_relocs_in_range(rel_head, cur, offset, offset + init->ty->size);
+      memset(buf + offset, 0, (size_t)init->ty->size);
+    }
     Initializer tmp = {.kind = INIT_TOK, .ty = init->ty->base};
     int64_t sz = init->ty->base->size;
     int64_t cnt = 0;
@@ -3201,7 +3229,7 @@ static void write_gvar_data(Relocation *rel_head, Relocation **cur, Initializer 
       if (cnt >= init->ty->array_len)
         break;
       tmp.tok = t;
-      write_gvar_data(rel_head, cur, &tmp, buf, offset + sz * cnt, ev_kind);
+      write_gvar_data(rel_head, cur, &tmp, buf, offset + sz * cnt, ev_kind, false);
       cnt++;
     }
     return;
@@ -3210,30 +3238,39 @@ static void write_gvar_data(Relocation *rel_head, Relocation **cur, Initializer 
     if (init->ty->kind == TY_ARRAY) {
       int64_t sz = init->ty->base->size;
       for (int i = 0; i < init->list.cnt; i++)
-        write_gvar_data(rel_head, cur, &init->list.data[i], buf, offset + sz * i, ev_kind);
+        write_gvar_data(rel_head, cur, &init->list.data[i], buf, offset + sz * i, ev_kind, has_base);
+      if (has_base && init->list.cnt < init->ty->array_len && sz > 0) {
+        int64_t tail_start = offset + sz * init->list.cnt;
+        int64_t tail_end = offset + init->ty->size;
+        if (tail_end > tail_start) {
+          remove_relocs_in_range(rel_head, cur, tail_start, tail_end);
+          memset(buf + tail_start, 0, (size_t)(tail_end - tail_start));
+        }
+      }
       return;
     }
 
     if (init->ty->kind == TY_STRUCT || init->ty->kind == TY_UNION) {
       if (init->list.base_expr) {
         Initializer base_init = {.ty = init->ty, .kind = INIT_EXPR, .expr = init->list.base_expr};
-        write_gvar_data(rel_head, cur, &base_init, buf, offset, ev_kind);
+        write_gvar_data(rel_head, cur, &base_init, buf, offset, ev_kind, has_base);
+      } else if (init->ty->kind == TY_UNION && has_base && init->ty->size > 0 &&
+                 init->list.union_idx < init->list.cnt) {
+        Initializer *uinit = &init->list.data[init->list.union_idx];
+        if ((uinit->kind != INIT_NONE && uinit->kind != INIT_LIST) || uinit->is_zero) {
+          remove_relocs_in_range(rel_head, cur, offset, offset + init->ty->size);
+          memset(buf + offset, 0, (size_t)init->ty->size);
+        }
       }
+      bool child_has_base = has_base || (init->list.base_expr != NULL);
       for (Member *mem = init->ty->members; mem_iter(&mem); mem = mem->next) {
         if (init->ty->kind == TY_UNION && init->list.union_idx != mem->idx)
           continue;
 
         Initializer *init2 = &init->list.data[mem->idx];
-        if (init->list.base_expr && !mem->is_bitfield &&
-            ((init2->kind != INIT_NONE && init2->kind != INIT_LIST) || init2->is_zero) &&
-            mem->ty->size > 0) {
-          remove_relocs_in_range(rel_head, cur, offset + mem->offset,
-                                 offset + mem->offset + mem->ty->size);
-          memset(buf + offset + mem->offset, 0, (size_t)mem->ty->size);
-        }
         if (mem->is_bitfield &&
             (init2->kind == INIT_EXPR || init2->kind == INIT_TOK ||
-             (init->list.base_expr && init2->kind == INIT_NONE && init2->is_zero))) {
+             (child_has_base && init2->kind == INIT_NONE && init2->is_zero))) {
           Node *node = (init2->kind == INIT_NONE)
                        ? new_num(0, mem->name ? mem->name : &(Token){0})
                        : init_num_tok(init2, &(Node){.kind = ND_NUM, .tok = init2->tok});
@@ -3281,7 +3318,7 @@ static void write_gvar_data(Relocation *rel_head, Relocation **cur, Initializer 
           }
           continue;
         }
-        write_gvar_data(rel_head, cur, init2, buf, offset + mem->offset, ev_kind);
+        write_gvar_data(rel_head, cur, init2, buf, offset + mem->offset, ev_kind, child_has_base);
       }
       return;
     }
@@ -3301,7 +3338,7 @@ static void gvar_initializer(Token **rest, Token *tok, Obj *var) {
   Relocation head = {0};
   char *buf = checked_gvar_alloc(var->ty->size, true, tok);
 
-  write_gvar_data(&head, &(Relocation *){&head}, &init, buf, 0, EV_LABEL);
+  write_gvar_data(&head, &(Relocation *){&head}, &init, buf, 0, EV_LABEL, false);
   sort_relocs(&head);
 
   var->rel = head.next;
@@ -3334,7 +3371,7 @@ static void constexpr_initializer2(Initializer *init, Obj *init_var, Obj *var) {
   Relocation head = {0};
   char *buf = checked_gvar_alloc(init_var->ty->size, true, init->tok ? init->tok : &(Token){0});
 
-  write_gvar_data(&head, &(Relocation *){&head}, init, buf, 0, EV_CONST);
+  write_gvar_data(&head, &(Relocation *){&head}, init, buf, 0, EV_CONST, false);
   sort_relocs(&head);
 
   init_var->init_data = var->constexpr_data = buf;
@@ -3821,24 +3858,30 @@ static Node *compound_stmt2(Token **rest, Token *tok, NodeKind kind) {
   Node head = {0};
   Node *cur = &head;
   Node *result = NULL;
+  bool has_label = false;
   for (;;) {
     Node *prev_cur = cur;
     Token *label_list = label_stmt(&tok, tok, &cur);
+    if (cur != prev_cur)
+      has_label = true;
 
     if (tok->kind == TK_RCURLY) {
-      if (cur != prev_cur && opt_std < STD_C23)
+      if (has_label && opt_std < STD_C23)
         error_tok(tok, "label at end of compound statement requires C23");
       break;
     }
-    if (consume_tk(&tok, tok, TK_SEMI))
+    if (consume_tk(&tok, tok, TK_SEMI)) {
+      has_label = false;
       continue;
+    }
     if (tok->kind == TK_PRAGMA) {
       pragma_pack(&tok, tok);
       continue;
     }
     if (tok->kind == TK_static_assert) {
-      if (cur != prev_cur && is_iso_std && opt_std < STD_C23 && !tok->file->is_syshdr)
+      if (has_label && is_iso_std && opt_std < STD_C23 && !tok->file->is_syshdr)
         error_tok(tok, "label followed by a declaration is a C23 extension");
+      has_label = false;
       eval_static_assert(&tok, tok->next);
       tok = skip_tk(tok, TK_SEMI);
       continue;
@@ -3846,13 +3889,15 @@ static Node *compound_stmt2(Token **rest, Token *tok, NodeKind kind) {
 
     Node *node;
     if (is_typename(tok)) {
-      if (cur != prev_cur && is_iso_std && opt_std < STD_C23 && !tok->file->is_syshdr)
+      if (has_label && is_iso_std && opt_std < STD_C23 && !tok->file->is_syshdr)
         error_tok(tok, "label followed by a declaration is a C23 extension");
+      has_label = false;
       Node *expr = declaration(&tok, tok);
       if (!expr)
         continue;
       node = new_unary(ND_EXPR_STMT, expr, tok);
     } else {
+      has_label = false;
       node = result = stmt(&tok, tok, label_list);
     }
     cur = cur->next = node;
@@ -4877,7 +4922,7 @@ static long_double_t eval_double(Node *node) {
       int64_t cnt = bitint_buffer_size(lhs->ty) / 8;
       bool is_neg = !lhs->ty->is_unsigned && ((int64_t)(&data->as64)[cnt - 1] < 0);
       if (is_neg)
-        eval_bitint_neg(lhs->ty->bit_cnt, data);
+        eval_bitint_neg((int32_t)(cnt * 64), data);
       long_double_t acc = 0.0;
       for (int64_t i = cnt - 1; i >= 0; i--)
         acc = acc * 18446744073709551616.0 + (long_double_t)(&data->as64)[i];
@@ -5141,24 +5186,28 @@ static BitBuf *eval_bitint(Node *node) {
       if (eval_recover && *eval_recover)
         return free(val), NULL;
 
-      val = realloc(val, bitint_buffer_size(ty));
+      size_t bsz = bitint_buffer_size(ty);
+      val = realloc(val, bsz);
       if (ty->bit_cnt > lhs->ty->bit_cnt)
-        eval_bitint_sign_ext(lhs->ty->bit_cnt, val, ty->bit_cnt, lhs->ty->is_unsigned);
+        eval_bitint_sign_ext(lhs->ty->bit_cnt, val, (int32_t)(bsz * 8), lhs->ty->is_unsigned);
+      else
+        clean_bitint(val, ty);
       return val;
     }
     if (is_integer(lhs->ty)) {
-      BitBuf *val = calloc(1, bitint_buffer_size(ty));
+      size_t bsz = bitint_buffer_size(ty);
+      BitBuf *val = calloc(1, bsz);
       val->as64 = eval(lhs);
 
       if (ty->bit_cnt > lhs->ty->size * 8)
-        eval_bitint_sign_ext(lhs->ty->size * 8, val, ty->bit_cnt, lhs->ty->is_unsigned);
+        eval_bitint_sign_ext(lhs->ty->size * 8, val, (int32_t)(bsz * 8), lhs->ty->is_unsigned);
       return val;
     }
     if (is_flonum(lhs->ty)) {
       long_double_t d = eval_double(lhs);
       if (eval_recover && *eval_recover)
         return NULL;
-      if (!(d == d) || (ty->is_unsigned && d <= -1.0)) {
+      if (!(d == d) || (d - d != 0.0) || (ty->is_unsigned && d <= -1.0)) {
         eval_error2(node, "float-to-_BitInt conversion out of range in constant expression");
         return NULL;
       }
@@ -5176,8 +5225,42 @@ static BitBuf *eval_bitint(Node *node) {
         (&val->as64)[i] = (uint64_t)rem;
         mag = q_int;
       }
+      bool ovf = (mag >= 1.0);
+      if (!ovf) {
+        int32_t limit_bit = ty->is_unsigned ? ty->bit_cnt : (ty->bit_cnt - 1);
+        int64_t w_idx = limit_bit / 64;
+        int32_t b_idx = limit_bit % 64;
+        uint64_t hi_bits = 0;
+        for (int64_t i = w_idx + 1; i < cnt; i++)
+          hi_bits |= (&val->as64)[i];
+        uint64_t top_w = (w_idx < cnt) ? ((&val->as64)[w_idx] >> b_idx) : 0;
+        if (hi_bits != 0) {
+          ovf = true;
+        } else if (ty->is_unsigned || !is_neg) {
+          if (top_w != 0)
+            ovf = true;
+        } else {
+          /* Negative signed _BitInt(N): allow magnitude up to exact 2^(N-1). */
+          if (top_w > 1) {
+            ovf = true;
+          } else if (top_w == 1) {
+            uint64_t lo_mask = (b_idx == 0) ? 0 : ((UINT64_C(1) << b_idx) - 1);
+            uint64_t lo_bits = (w_idx < cnt) ? ((&val->as64)[w_idx] & lo_mask) : 0;
+            for (int64_t i = 0; i < w_idx; i++)
+              lo_bits |= (&val->as64)[i];
+            if (lo_bits != 0)
+              ovf = true;
+          }
+        }
+      }
+      if (ovf) {
+        free(val);
+        eval_error2(node, "float-to-_BitInt conversion out of range in constant expression");
+        return NULL;
+      }
       if (is_neg)
-        eval_bitint_neg(ty->bit_cnt, val);
+        eval_bitint_neg((int32_t)(cnt * 64), val);
+      clean_bitint(val, ty);
       return val;
     }
     eval_error2(node, "unimplemented cast");

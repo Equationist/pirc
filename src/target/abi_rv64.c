@@ -161,8 +161,7 @@ bool pir_abi_rv64_param(const PirModule *mod, const PirTargetSpec *target,
         }
         if (ly.size <= 16u) {
             uint32_t nregs = (ly.size <= 8u) ? 1u : 2u;
-            uint32_t nat_al = pir_abi_natural_align(mod, target, pd->abi_type);
-            if (nat_al >= 16u) {
+            if (ly.align >= 16u) {
                 out->stack_align = 16u;
             }
             out->kind      = PIR_ABI_DIRECT;

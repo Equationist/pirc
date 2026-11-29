@@ -159,6 +159,7 @@ void  free(void *p);
 void *malloc(size_t sz) {
     if (!heap_cur) heap_cur = __heap_start;
     if (sz == 0u) sz = 1u;
+    if (sz > ~(size_t)0u - 31u) return NULL;
     size_t total = ((sz + 15u) & ~(size_t)15u) + 16u;
     if ((size_t)(__heap_end - heap_cur) < total) return NULL;
     size_t *hdr = (size_t *)heap_cur;
@@ -169,6 +170,7 @@ void *malloc(size_t sz) {
 }
 
 void *calloc(size_t n, size_t sz) {
+    if (n != 0u && sz > ~(size_t)0u / n) return NULL;
     size_t tot = n * sz;
     void *p = malloc(tot);
     if (p) memset(p, 0, tot);
@@ -233,7 +235,7 @@ static int print_double(double v, int prec) {
         n++;
         v = -v;
     }
-    if (v > 4e9) {
+    if (((bits.u >> 52u) & 0x7FFu) == 0x7FFu || v >= 1e18) {
         const char *s = "inf";
         while (*s) { _pir_rv64_putc((unsigned char)*s++); n++; }
         return n;
@@ -242,14 +244,14 @@ static int print_double(double v, int prec) {
     if (prec > 9) prec = 9;
     uint32_t iscale = 1u;
     for (int i = 0; i < prec; ++i) iscale *= 10u;
-    uint32_t ipart = (uint32_t)v;
+    uint64_t ipart = (uint64_t)v;
     double frac = v - (double)ipart;
     uint32_t fpart = (uint32_t)(frac * (double)iscale + 0.5);
     if (fpart >= iscale) {
         fpart -= iscale;
         ipart++;
     }
-    n += print_uint((uint64_t)ipart, 10u, 0);
+    n += print_uint(ipart, 10u, 0);
     if (prec > 0) {
         _pir_rv64_putc('.');
         n++;
@@ -273,6 +275,7 @@ int printf(const char *fmt, ...) {
     for (const char *s = fmt; *s; ++s) {
         if (*s != '%') { _pir_rv64_putc((unsigned char)*s); total++; continue; }
         s++;
+        if (!*s) break;
         if (*s == '%') { _pir_rv64_putc('%'); total++; continue; }
         int is_64 = 0;
         int prec  = -1;
@@ -284,6 +287,7 @@ int printf(const char *fmt, ...) {
             while (*s >= '0' && *s <= '9') { prec = prec * 10 + (*s - '0'); s++; }
         }
         if (*s == 'l') { is_64 = 1; s++; if (*s == 'l') { s++; } }
+        if (!*s) break;
         if (*s == 'd' || *s == 'i') {
             int64_t v = is_64 ? va_arg(ap, int64_t) : (int64_t)va_arg(ap, int32_t);
             if (v < 0) { _pir_rv64_putc('-'); total++; total += print_uint(~(uint64_t)v + 1u, 10u, 0); }

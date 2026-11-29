@@ -114,13 +114,27 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
             }
             if (ins->op == MI_T2_ATOMIC_RMW || ins->op == MI_T2_ATOMIC_CAS ||
                 (ins->op == MI_T2_BITOP && ins->aux_id == 4u) ||
+                (ins->op == MI_T2_LOAD_IMM_FP && ins->width == 8u) ||
+                ins->op == MI_T2_SWITCH_TBL || ins->op == MI_T2_MUL_WIDE ||
+                ins->op == MI_VA_START ||
                 ins->op == MI_T2_LD || ins->op == MI_T2_ST ||
                 ins->op == MI_T2_VLD || ins->op == MI_T2_VST ||
                 ins->op == MI_LOAD_SLOT || ins->op == MI_STORE_SLOT ||
                 ins->op == MI_LOAD_INARG || ins->op == MI_STORE_OUTARG ||
+                ins->op == MI_FRAME_ADDR ||
                 ins->op == MI_T2_ADDI || ins->op == MI_T2_ANDI ||
                 ins->op == MI_T2_ORI || ins->op == MI_T2_XORI) {
                 mf->used_callee_gp_mask |= (1u << 11u); /* r11 secondary asm scratch */
+                bool has_r11 = false, has_r12 = false;
+                for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                    if (ins->ops[k].kind == MOP_PREG) {
+                        if (ins->ops[k].u.preg == T2_R11) has_r11 = true;
+                        if (ins->ops[k].u.preg == T2_R12) has_r12 = true;
+                    }
+                }
+                if (has_r11 && has_r12) {
+                    mf->used_callee_gp_mask |= (1u << 10u); /* r10 pick_tmp 3rd-reg fallback */
+                }
             }
         }
     }
@@ -139,8 +153,8 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
 
     uint32_t gp_mask = (mf->used_callee_gp_mask & 0x0F70u) | (1u << 7u) | (1u << 14u); /* r4..r6,r8..r11 + r7 + lr */
     if ((popcount_u32(gp_mask) & 1u) != 0u) {
-        /* Keep push.w 8-byte aligned by including one extra callee-saved GP reg! */
-        static const uint32_t PAD_CANDS[] = { 4u, 5u, 6u, 8u, 9u, 10u, 11u };
+        /* Keep push.w 8-byte aligned by including one extra reg (r3 fallback when all 7 callee-saved + r7 + lr are set). */
+        static const uint32_t PAD_CANDS[] = { 4u, 5u, 6u, 8u, 9u, 10u, 11u, 3u };
         for (size_t k = 0u; k < sizeof(PAD_CANDS) / sizeof(PAD_CANDS[0]); ++k) {
             if ((gp_mask & (1u << PAD_CANDS[k])) == 0u) {
                 gp_mask |= (1u << PAD_CANDS[k]);

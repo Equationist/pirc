@@ -341,6 +341,7 @@ static void isel_call(AvrISelCtx *c, const PirInst *inst, uint32_t loc) {
     AvrArgLoc *locs   = nargs ? (AvrArgLoc *)calloc(nargs, sizeof(AvrArgLoc)) : NULL;
     if (nargs && (!arg_v || !arg_w || !arg_gw || !arg_fs || !locs)) abort();
 
+    uint8_t va_group_rem = 0u;
     for (uint32_t i = 0u; i < nargs; ++i) {
         const PirOperand *aop = &inst->operands[first_arg + i];
         arg_v[i]  = mat_op(c, aop, loc);
@@ -354,9 +355,21 @@ static void isel_call(AvrISelCtx *c, const PirInst *inst, uint32_t loc) {
         arg_fs[i] = aop->call_force_stack ||
                     (callee_params && pi < callee_param_count && callee_params[pi].abi_force_stack);
 
-        /* On AVR variadic stack, widen ONLY variadic (non-fixed) i8 args to 16-bit
-         * (C default int promotion); fixed i8 params occupy 1 byte on the stack. */
-        if (is_variadic && pi >= callee_param_count && arg_w[i] == 1u) {
+        bool in_va_agg = false;
+        if (is_variadic && pi >= callee_param_count) {
+            if (va_group_rem == 0u && gw >= 1u) {
+                va_group_rem = gw;
+            }
+            if (va_group_rem > 0u) {
+                in_va_agg = true;
+                va_group_rem--;
+            }
+        }
+
+        /* On AVR variadic stack, widen ONLY standalone variadic i8 scalars to 16-bit
+         * (C default int promotion); fixed i8 params and bytes unpacked from variadic
+         * byval structs occupy 1 byte on the stack. */
+        if (is_variadic && pi >= callee_param_count && !in_va_agg && arg_w[i] == 1u) {
             MVReg wv = new_gp(c);
             emit_zext8(c, wv, arg_v[i], loc);
             arg_v[i] = wv;
@@ -666,13 +679,34 @@ static void isel_inst(AvrISelCtx *c, PirInstId iid, const PirInst *inst) {
             MInst sb = minst_make(MI_AVR_SUB, 2u, loc);
             sb.op_count = 3u; sb.ops[0] = mop_vreg_def(nsp); sb.ops[1] = mop_vreg_use(sp); sb.ops[2] = mop_vreg_use(sz);
             emit(c, sb);
-            MInst osp = minst_make(MI_AVR_OUT_SP, 2u, loc);
-            osp.op_count = 1u; osp.ops[0] = mop_vreg_use(nsp);
-            emit(c, osp);
-            /* AVR SP points 1 byte below the top of stack -> buffer starts at SP + 1. */
-            MInst ad = minst_make(MI_AVR_ADDI, 2u, loc);
-            ad.op_count = 3u; ad.ops[0] = mop_vreg_def(dst); ad.ops[1] = mop_vreg_use(nsp); ad.ops[2] = mop_imm(1);
-            emit(c, ad);
+            /* AVR SP points 1 byte below the top of stack -> raw buffer starts at nsp + 1. */
+            uint32_t al = inst->align;
+            if (al > 1u && (al & (al - 1u)) == 0u && al <= 32768u) {
+                MVReg raw_p = new_gp(c);
+                MInst ad = minst_make(MI_AVR_ADDI, 2u, loc);
+                ad.op_count = 3u; ad.ops[0] = mop_vreg_def(raw_p); ad.ops[1] = mop_vreg_use(nsp); ad.ops[2] = mop_imm(1);
+                emit(c, ad);
+                MVReg aln_p = new_gp(c);
+                MInst an = minst_make(MI_AVR_ANDI, 2u, loc);
+                an.op_count = 3u; an.ops[0] = mop_vreg_def(aln_p); an.ops[1] = mop_vreg_use(raw_p);
+                an.ops[2] = mop_imm((int64_t)(uint16_t)(~(al - 1u)));
+                emit(c, an);
+                MVReg aln_sp = new_gp(c);
+                MInst s1 = minst_make(MI_AVR_ADDI, 2u, loc);
+                s1.op_count = 3u; s1.ops[0] = mop_vreg_def(aln_sp); s1.ops[1] = mop_vreg_use(aln_p); s1.ops[2] = mop_imm(-1);
+                emit(c, s1);
+                MInst osp = minst_make(MI_AVR_OUT_SP, 2u, loc);
+                osp.op_count = 1u; osp.ops[0] = mop_vreg_use(aln_sp);
+                emit(c, osp);
+                emit_copy(c, dst, aln_p, loc);
+            } else {
+                MInst osp = minst_make(MI_AVR_OUT_SP, 2u, loc);
+                osp.op_count = 1u; osp.ops[0] = mop_vreg_use(nsp);
+                emit(c, osp);
+                MInst ad = minst_make(MI_AVR_ADDI, 2u, loc);
+                ad.op_count = 3u; ad.ops[0] = mop_vreg_def(dst); ad.ops[1] = mop_vreg_use(nsp); ad.ops[2] = mop_imm(1);
+                emit(c, ad);
+            }
             return;
         }
 

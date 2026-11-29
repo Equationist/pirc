@@ -245,7 +245,7 @@ static uint64_t t2_plan_args(uint32_t n, bool is_variadic, bool has_hw_fp,
                              const bool *is_fp, const uint8_t *widths,
                              const uint32_t *stk_aligns, const bool *force_stack,
                              const uint8_t *group_words, T2ArgLoc *locs,
-                             uint32_t *out_gp_used) {
+                             uint32_t *out_gp_used, uint64_t *out_raw_stk) {
     uint32_t gp_used = 0u;
     uint32_t s_mask  = 0u;
     bool     vfp_spilled = false;
@@ -302,7 +302,10 @@ static uint64_t t2_plan_args(uint32_t n, bool is_variadic, bool has_hw_fp,
         }
 
         if (is_fp[i] && !is_variadic && force_stack && force_stack[i]) {
-            /* Spilled HFA elements forced directly to stack without consuming GP regs. */
+            /* Spilled HFA elements forced directly to stack without consuming GP regs.
+             * Per AAPCS32-VFP §6.1.2.1, once any CPRC spills to stack, no later FP arg
+             * may backfill remaining VFP registers. */
+            vfp_spilled = true;
             uint64_t sz = (widths[i] == 8u) ? 8u : 4u;
             uint64_t al = (stk_aligns && stk_aligns[i] >= 8u) ? 8u : sz;
             stk_off = (stk_off + al - 1u) & ~(al - 1u);
@@ -348,6 +351,7 @@ static uint64_t t2_plan_args(uint32_t n, bool is_variadic, bool has_hw_fp,
     }
 
     if (out_gp_used) *out_gp_used = gp_used;
+    if (out_raw_stk) *out_raw_stk = stk_off;
     return (stk_off + 7u) & ~UINT64_C(7);
 }
 
@@ -495,7 +499,7 @@ static void isel_call(T2ISelCtx *c, const PirInst *inst, uint32_t loc) {
     }
 
     uint64_t out_bytes = t2_plan_args(nargs, is_variadic, c->target->caps.has_hw_fp,
-                                      arg_fp, arg_w, arg_al, arg_fs, arg_gw, locs, NULL);
+                                      arg_fp, arg_w, arg_al, arg_fs, arg_gw, locs, NULL, NULL);
     if (out_bytes > c->mf->max_out_args_bytes) c->mf->max_out_args_bytes = out_bytes;
 
     if (out_bytes > 0u) {
@@ -1139,12 +1143,25 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                 emit_copy(c, dst, raw, 4u, loc);
             } else {
                 MVReg lo = new_gp(c), hi = new_gp(c);
+                MVReg p_lhs = new_gp(c); c->mf->vregs.data[p_lhs].fixed_preg = T2_R0;
+                MVReg p_rhs = new_gp(c); c->mf->vregs.data[p_rhs].fixed_preg = T2_R1;
+                MVReg p_rlo = new_gp(c); c->mf->vregs.data[p_rlo].fixed_preg = T2_R2;
+                MVReg p_rhi = new_gp(c); c->mf->vregs.data[p_rhi].fixed_preg = T2_R3;
+                MPCopyEntry ents[2];
+                memset(ents, 0, sizeof(ents));
+                ents[0].dst = p_lhs; ents[0].src = lhs; ents[0].rclass = MREG_CLASS_GP; ents[0].byte_size = 4u;
+                ents[1].dst = p_rhs; ents[1].src = rhs; ents[1].rclass = MREG_CLASS_GP; ents[1].byte_size = 4u;
+                MInst pc = minst_make(MI_PCOPY, 4u, loc);
+                pc.aux_id = mfunc_add_pcopy(c->mf, ents, 2u);
+                emit(c, pc);
                 MInst mw = minst_make(MI_T2_MUL_WIDE, 4u, loc);
                 mw.is_signed = trap_s;
                 mw.op_count  = 4u;
-                mw.ops[0] = mop_vreg_def_ec(lo); mw.ops[1] = mop_vreg_def_ec(hi);
-                mw.ops[2] = mop_vreg_use(lhs);   mw.ops[3] = mop_vreg_use(rhs);
+                mw.ops[0] = mop_vreg_def_ec(p_rlo); mw.ops[1] = mop_vreg_def_ec(p_rhi);
+                mw.ops[2] = mop_vreg_use(p_lhs);    mw.ops[3] = mop_vreg_use(p_rhs);
                 emit(c, mw);
+                emit_copy(c, lo, p_rlo, 4u, loc);
+                emit_copy(c, hi, p_rhi, 4u, loc);
                 if (trap_u) {
                     MVReg zr = new_gp(c); emit_li(c, zr, 0u, loc);
                     emit_trap_if_cmp(c, MCOND_NE, hi, zr, loc);
@@ -1181,12 +1198,25 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                 sh.ops[1] = mop_vreg_use(prod); sh.ops[2] = mop_imm((int64_t)(w * 8u));
                 emit(c, sh);
             } else {
+                MVReg p_lhs = new_gp(c); c->mf->vregs.data[p_lhs].fixed_preg = T2_R0;
+                MVReg p_rhs = new_gp(c); c->mf->vregs.data[p_rhs].fixed_preg = T2_R1;
+                MVReg p_rlo = new_gp(c); c->mf->vregs.data[p_rlo].fixed_preg = T2_R2;
+                MVReg p_rhi = new_gp(c); c->mf->vregs.data[p_rhi].fixed_preg = T2_R3;
+                MPCopyEntry ents[2];
+                memset(ents, 0, sizeof(ents));
+                ents[0].dst = p_lhs; ents[0].src = lhs; ents[0].rclass = MREG_CLASS_GP; ents[0].byte_size = 4u;
+                ents[1].dst = p_rhs; ents[1].src = rhs; ents[1].rclass = MREG_CLASS_GP; ents[1].byte_size = 4u;
+                MInst pc = minst_make(MI_PCOPY, 4u, loc);
+                pc.aux_id = mfunc_add_pcopy(c->mf, ents, 2u);
+                emit(c, pc);
                 MInst mw = minst_make(MI_T2_MUL_WIDE, 4u, loc);
                 mw.is_signed = is_s;
                 mw.op_count  = 4u;
-                mw.ops[0] = mop_vreg_def_ec(dlo); mw.ops[1] = mop_vreg_def_ec(dhi);
-                mw.ops[2] = mop_vreg_use(lhs);    mw.ops[3] = mop_vreg_use(rhs);
+                mw.ops[0] = mop_vreg_def_ec(p_rlo); mw.ops[1] = mop_vreg_def_ec(p_rhi);
+                mw.ops[2] = mop_vreg_use(p_lhs);    mw.ops[3] = mop_vreg_use(p_rhs);
                 emit(c, mw);
+                emit_copy(c, dlo, p_rlo, 4u, loc);
+                emit_copy(c, dhi, p_rhi, 4u, loc);
             }
             return;
         }
@@ -1419,55 +1449,59 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
 
         case PIR_OP_FPTOSI:
         case PIR_OP_FPTOUI: {
-            bool is_s = (inst->op == PIR_OP_FPTOSI);
-            bool is_sat = (inst->flags & PIR_FLAG_SAT) != 0u;
-            uint8_t dw = t2_val_width(inst->ty);
-            uint8_t fw = t2_val_width(inst->operands[0].type);
-            MVReg dst = c->val_vreg[inst->results[0]];
-            MVReg src = mat_op(c, &inst->operands[0], loc);
+            bool is_s   = (inst->op == PIR_OP_FPTOSI);
+            bool is_trp = (inst->flags & PIR_FLAG_TRAP) != 0u;
+            bool is_sat = (inst->flags & (PIR_FLAG_TRAP | PIR_FLAG_UNSAFE)) == 0u;
+            uint8_t dw  = t2_val_width(inst->ty);
+            uint8_t fw  = t2_val_width(inst->operands[0].type);
+            MVReg dst   = c->val_vreg[inst->results[0]];
+            MVReg src   = mat_op(c, &inst->operands[0], loc);
 
-            if (!is_sat) {
-                /* Trap on NaN or out-of-range! Check src == src (ordered). */
-                MVReg ord = new_gp(c);
-                MInst fc = minst_make(MI_T2_FCMP_SET, fw, loc);
-                fc.aux_id = 0u;
-                fc.op_count = 4u; fc.ops[0] = mop_vreg_def(ord);
-                fc.ops[1] = mop_vreg_use(src); fc.ops[2] = mop_vreg_use(src);
-                fc.ops[3] = mop_cond(MCOND_NE); /* unordered or ne -> trap! */
+            if (is_trp) {
+                /* Promote f32 -> f64 so exclusive integer bounds are exact. */
+                MVReg fd = src;
+                if (fw == 4u) {
+                    fd = new_fp(c, 8u);
+                    MInst ext = minst_make(MI_T2_FCVT_F2F, 8u, loc);
+                    ext.op_count = 2u; ext.ops[0] = mop_vreg_def(fd); ext.ops[1] = mop_vreg_use(src);
+                    emit(c, ext);
+                }
+                /* Trap on NaN: unordered or ne -> trap. */
+                MVReg unord = new_gp(c);
+                MInst fc = minst_make(MI_T2_FCMP_SET, 8u, loc);
+                fc.op_count = 4u; fc.ops[0] = mop_vreg_def(unord);
+                fc.ops[1] = mop_vreg_use(fd); fc.ops[2] = mop_vreg_use(fd);
+                fc.ops[3] = mop_cond(MCOND_NE);
                 fc.aux_id = 1u; /* unordered_true */
                 emit(c, fc);
-                emit_trap_if_nz(c, ord, loc);
+                emit_trap_if_nz(c, unord, loc);
 
-                /* Range check using exact float bounds:
-                 * i8:  [-128, 128)   u8:  [0, 256)
-                 * i16: [-32768, 32768) u16: [0, 65536)
-                 * i32: [-2147483648, 2147483648) u32: [0, 4294967296) */
-                double d_lo = is_s ? (dw == 1u ? -128.0 : dw == 2u ? -32768.0 : -2147483648.0) : 0.0;
-                double d_hi = is_s ? (dw == 1u ?  128.0 : dw == 2u ?  32768.0 :  2147483648.0)
-                                   : (dw == 1u ?  256.0 : dw == 2u ?  65536.0 :  4294967296.0);
+                /* Truncation toward zero: valid iff lo_excl < fd < hi_excl (all exact in f64). */
                 uint64_t lo_bits = 0u, hi_bits = 0u;
-                if (fw == 4u) {
-                    float fl = (float)d_lo, fh = (float)d_hi;
-                    uint32_t bl = 0u, bh = 0u;
-                    memcpy(&bl, &fl, 4u); memcpy(&bh, &fh, 4u);
-                    lo_bits = bl; hi_bits = bh;
+                if (is_s) {
+                    if (dw == 1u)      { lo_bits = 0xC060200000000000ULL; /* -129.0 */        hi_bits = 0x4060000000000000ULL; /* 128.0 */ }
+                    else if (dw == 2u) { lo_bits = 0xC0E0002000000000ULL; /* -32769.0 */      hi_bits = 0x40E0000000000000ULL; /* 32768.0 */ }
+                    else               { lo_bits = 0xC1E0000000200000ULL; /* -2147483649.0 */ hi_bits = 0x41E0000000000000ULL; /* 2147483648.0 */ }
                 } else {
-                    memcpy(&lo_bits, &d_lo, 8u); memcpy(&hi_bits, &d_hi, 8u);
+                    lo_bits = 0xBFF0000000000000ULL; /* -1.0 */
+                    if (dw == 1u)      hi_bits = 0x4070000000000000ULL; /* 256.0 */
+                    else if (dw == 2u) hi_bits = 0x40F0000000000000ULL; /* 65536.0 */
+                    else               hi_bits = 0x41F0000000000000ULL; /* 4294967296.0 */
                 }
-                MVReg v_lo = new_fp(c, fw), v_hi = new_fp(c, fw);
-                emit_load_imm_fp(c, v_lo, lo_bits, fw, loc);
-                emit_load_imm_fp(c, v_hi, hi_bits, fw, loc);
+                MVReg v_lo = new_fp(c, 8u), v_hi = new_fp(c, 8u);
+                emit_load_imm_fp(c, v_lo, lo_bits, 8u, loc);
+                emit_load_imm_fp(c, v_hi, hi_bits, 8u, loc);
 
                 MVReg bad_lo = new_gp(c), bad_hi = new_gp(c);
-                MInst cl = minst_make(MI_T2_FCMP_SET, fw, loc);
+                MInst cl = minst_make(MI_T2_FCMP_SET, 8u, loc);
                 cl.op_count = 4u; cl.ops[0] = mop_vreg_def(bad_lo);
-                cl.ops[1] = mop_vreg_use(src); cl.ops[2] = mop_vreg_use(v_lo); cl.ops[3] = mop_cond(MCOND_MI);
+                cl.ops[1] = mop_vreg_use(fd); cl.ops[2] = mop_vreg_use(v_lo); cl.ops[3] = mop_cond(MCOND_LS);
                 emit(c, cl);
                 emit_trap_if_nz(c, bad_lo, loc);
 
-                MInst ch = minst_make(MI_T2_FCMP_SET, fw, loc);
+                MInst ch = minst_make(MI_T2_FCMP_SET, 8u, loc);
                 ch.op_count = 4u; ch.ops[0] = mop_vreg_def(bad_hi);
-                ch.ops[1] = mop_vreg_use(src); ch.ops[2] = mop_vreg_use(v_hi); ch.ops[3] = mop_cond(MCOND_GE);
+                ch.ops[1] = mop_vreg_use(fd); ch.ops[2] = mop_vreg_use(v_hi); ch.ops[3] = mop_cond(MCOND_GE);
                 emit(c, ch);
                 emit_trap_if_nz(c, bad_hi, loc);
             }
@@ -1989,10 +2023,11 @@ bool pir_thumb2_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t 
             p_gw[i] = pd->abi_group_words;
         }
         uint32_t gp_used = 0u;
-        uint64_t fixed_stk = t2_plan_args(np, fn->is_variadic, target->caps.has_hw_fp,
-                                          p_fp, p_w, p_al, p_fs, p_gw, ploc, &gp_used);
+        uint64_t raw_stk = 0u;
+        (void)t2_plan_args(np, fn->is_variadic, target->caps.has_hw_fp,
+                           p_fp, p_w, p_al, p_fs, p_gw, ploc, &gp_used, &raw_stk);
         out_mf->va_fixed_gp          = gp_used;
-        out_mf->va_fixed_stack_bytes = fixed_stk;
+        out_mf->va_fixed_stack_bytes = raw_stk;
 
         /* 1. Capture GP register params first (r0..r3). */
         MVReg gp_cap[4] = { MVREG_NONE, MVREG_NONE, MVREG_NONE, MVREG_NONE };

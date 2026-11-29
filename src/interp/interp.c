@@ -1872,9 +1872,21 @@ static bool exec_function(PirInterp *it, PirFuncId func_id,
                         if (va_aid == 0u) break;
                         PIR_VEC_PUSH(&fr.stack_allocs, va_aid);
                         size_t off = 0u;
+                        uint8_t avr_va_grp_rem = 0u;
+                        bool is_avr_va = (it->target && it->target->arch == PIR_ARCH_AVR);
                         for (uint32_t k = 0u; k < fr.vararg_count; ++k) {
                             const PirVal *va = &fr.varargs[k];
                             const PirCallArgMeta *mt = fr.vararg_meta ? &fr.vararg_meta[k] : NULL;
+                            bool in_avr_va_agg = false;
+                            if (is_avr_va) {
+                                if (avr_va_grp_rem == 0u && mt && mt->group_words >= 1u) {
+                                    avr_va_grp_rem = mt->group_words;
+                                }
+                                if (avr_va_grp_rem > 0u) {
+                                    in_avr_va_agg = true;
+                                    avr_va_grp_rem--;
+                                }
+                            }
                             if (mt && mt->byval_size > 0u) {
                                 size_t al = (mt->byval_align > slot_sz) ? (size_t)mt->byval_align : slot_sz;
                                 if (al > slot_sz) {
@@ -1934,7 +1946,11 @@ static bool exec_function(PirInterp *it, PirFuncId func_id,
                             } else {
                                 pir_interp_mem_write(it, dst, va->bytes, vsz, 1u);
                             }
-                            off += (vsz + slot_sz - 1u) & ~(slot_sz - 1u);
+                            if (in_avr_va_agg && vsz == 1u) {
+                                off += 1u;
+                            } else {
+                                off += (vsz + slot_sz - 1u) & ~(slot_sz - 1u);
+                            }
                         }
                         PirPtr va_ptr = { va_aid, 0 };
                         pir_interp_mem_write_ptr(it, ap.ptr, va_ptr, 1u);
@@ -1956,6 +1972,7 @@ static bool exec_function(PirInterp *it, PirFuncId func_id,
                         cmeta[k].stack_align    = aop->call_stack_align;
                         cmeta[k].force_stack    = aop->call_force_stack;
                         cmeta[k].no_f32_promote = aop->call_no_f32_promote;
+                        cmeta[k].group_words    = aop->call_group_words;
                     }
                     if (!it->mod->funcs.data[cid].is_defined &&
                         strcmp(it->mod->funcs.data[cid].name, "__pir_setjmp") == 0 &&
@@ -2041,6 +2058,7 @@ static bool exec_function(PirInterp *it, PirFuncId func_id,
                         cmeta[k].stack_align    = aop->call_stack_align;
                         cmeta[k].force_stack    = aop->call_force_stack;
                         cmeta[k].no_f32_promote = aop->call_no_f32_promote;
+                        cmeta[k].group_words    = aop->call_group_words;
                     }
                     exec_call_target(it, cid, cargs, cmeta, nargs, &r0);
                     free(cmeta);

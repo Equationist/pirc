@@ -4,6 +4,7 @@
  */
 
 #include "lower/lower.h"
+#include "target/target.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -347,13 +348,14 @@ static bool maybe_verify_hir(const PirModule *mod, const PirTargetSpec *target, 
 #endif
 }
 
-/* Rewrite any PIR_OP_ALLOCA_PTR with align > 16 into an over-allocated 16B-aligned
- * frame slot + dynamic pointer alignment (x29/rbp are guaranteed 16B aligned). */
+/* Rewrite any PIR_OP_ALLOCA_PTR with align > target native stack alignment into
+ * an over-allocated natively-aligned frame slot + dynamic pointer alignment. */
 static bool pir_legalize_overaligned_allocas(PirModule *mod, const PirTargetSpec *target,
                                              PirDiag *diag) {
     PirType tptr   = pir_type_scalar(PIR_SCALAR_PTR);
     PirType idx_ty = pir_type_scalar(pir_ptr_int_scalar(target->ptr_bytes));
     uint64_t idx_mask = pir_ptr_int_mask(target->ptr_bytes);
+    uint32_t max_native_al = pir_target_max_native_alloca_align(target);
 
     for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
         PirFunction *fn = &mod->funcs.data[fi];
@@ -361,7 +363,8 @@ static bool pir_legalize_overaligned_allocas(PirModule *mod, const PirTargetSpec
 
         bool has_any = false;
         for (uint32_t i = 0u; i < fn->insts.len; ++i) {
-            if (fn->insts.data[i].op == PIR_OP_ALLOCA_PTR && fn->insts.data[i].align > 16u) {
+            if (fn->insts.data[i].op == PIR_OP_ALLOCA_PTR &&
+                fn->insts.data[i].align > max_native_al) {
                 has_any = true;
                 break;
             }
@@ -374,12 +377,10 @@ static bool pir_legalize_overaligned_allocas(PirModule *mod, const PirTargetSpec
             for (uint32_t j = 0u; j < n; ++j) {
                 PirInstId iid = fn->blocks.data[b].insts.data[j];
                 PirInst copy  = fn->insts.data[iid];
-                if (copy.op == PIR_OP_ALLOCA_PTR && copy.align > 16u &&
+                if (copy.op == PIR_OP_ALLOCA_PTR && copy.align > max_native_al &&
                     copy.results[0] != PIR_INVALID_ID) {
                     uint64_t al = (uint64_t)copy.align;
-                    uint64_t base_al = (target->arch == PIR_ARCH_AVR) ? 1u
-                                     : (target->arch == PIR_ARCH_MSP430) ? 2u
-                                     : (target->arch == PIR_ARCH_SPARC32) ? 8u : 16u;
+                    uint64_t base_al = (uint64_t)max_native_al;
                     uint64_t max_sz = pir_max_alloc_bytes(target->ptr_bytes);
                     if (al - base_al > max_sz || copy.imm_u64 > max_sz - (al - base_al)) {
                         pir_diag_error(diag, copy.src_line, 0u,
