@@ -11,17 +11,13 @@
 
 #include "backend/backend.h"
 #include "backend/asm_common.h"
+#include "backend/isel_common.h"
 
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define SPARC64_CONV_OFF 2039 /* %fp + 2047 - 8 */
-
-typedef struct {
-    FILE                *out;
-    const PirTargetSpec *target;
-} Sparc64AsmCtx;
 
 static bool sparc64_needs_sym_quote(const char *name) {
     return name && name[0] == '.';
@@ -41,28 +37,8 @@ static const char *sparc64_reg_name(MPReg p) {
     return (p < 64u) ? NAMES[p] : "%g0";
 }
 
-typedef struct {
-    uint64_t *vals;
-    uint8_t  *widths;
-    uint32_t  len;
-    uint32_t  cap;
-} Sparc64ConstPool;
-
-static uint32_t sp64_pool_add(Sparc64ConstPool *cp, uint64_t val, uint8_t w) {
-    for (uint32_t i = 0u; i < cp->len; ++i) {
-        if (cp->widths[i] == w && cp->vals[i] == val) return i;
-    }
-    if (cp->len == cp->cap) {
-        uint32_t ncap = cp->cap ? cp->cap * 2u : 16u;
-        cp->vals   = (uint64_t *)realloc(cp->vals, (size_t)ncap * sizeof(uint64_t));
-        cp->widths = (uint8_t  *)realloc(cp->widths, (size_t)ncap * sizeof(uint8_t));
-        if (!cp->vals || !cp->widths) abort();
-        cp->cap = ncap;
-    }
-    uint32_t id = cp->len++;
-    cp->vals[id]   = val;
-    cp->widths[id] = w;
-    return id;
+static inline uint32_t sp64_pool_add(PirConstPool *cp, uint64_t val, uint8_t w) {
+    return pir_const_pool_add(cp, val, w);
 }
 
 static bool fits_simm13(int64_t v) {
@@ -185,7 +161,7 @@ static const char *sp64_fp_br(MCond c, uint32_t unord) {
 }
 
 static void emit_inst_sparc64(FILE *out, const PirTargetSpec *target, uint32_t func_id,
-                              const MInst *ins, Sparc64ConstPool *pool, uint32_t *lbl_seq) {
+                              const MInst *ins, PirConstPool *pool, uint32_t *lbl_seq) {
     switch ((int)ins->op) {
         case MI_T2_LI:
             emit_li64_reg(out, sparc64_reg_name(ins->ops[0].u.preg), (uint64_t)ins->ops[1].u.imm);
@@ -578,45 +554,28 @@ static void emit_inst_sparc64(FILE *out, const PirTargetSpec *target, uint32_t f
             const char *sn = sparc64_reg_name(ins->ops[1].u.preg);
             bool src_d = (ins->aux_width == 8u);
             uint8_t dw = ins->width;
+            PirFptoiMode mode = (PirFptoiMode)ins->aux_id;
             if (src_d) fprintf(out, "\tfmovd %s, %%f30\n", sn);
             else       fprintf(out, "\tfstod %s, %%f30\n", sn);
 
             uint32_t l_done = (*lbl_seq)++, l_nan = (*lbl_seq)++, l_min = (*lbl_seq)++,
                      l_max  = (*lbl_seq)++, l_ok  = (*lbl_seq)++;
 
-            fprintf(out, "\tfcmpd %%fcc0, %%f30, %%f30\n");
-            fprintf(out, "\tfbu %%fcc0, .L%u_s%u\n\tnop\n", func_id, l_nan);
-
-            if (ins->is_signed) {
-                uint64_t min_d = 0u, max_d = 0u;
-                uint64_t min_i = 0u, max_i = 0u;
-                if (dw == 1u) {
-                    min_d = UINT64_C(0xC060000000000000);
-                    max_d = UINT64_C(0x405FC00000000000);
-                    min_i = UINT64_C(0xFFFFFFFFFFFFFF80); max_i = 127u;
-                } else if (dw == 2u) {
-                    min_d = UINT64_C(0xC0E0000000000000);
-                    max_d = UINT64_C(0x40DFFFC000000000);
-                    min_i = UINT64_C(0xFFFFFFFFFFFF8000); max_i = 32767u;
-                } else if (dw == 4u) {
-                    min_d = UINT64_C(0xC1E0000000000000);
-                    max_d = UINT64_C(0x41DFFFFFFFC00000);
-                    min_i = UINT64_C(0xFFFFFFFF80000000); max_i = UINT64_C(0x7FFFFFFF);
-                } else {
-                    min_d = UINT64_C(0xC3E0000000000000);
-                    max_d = UINT64_C(0x43E0000000000000);
-                    min_i = UINT64_C(0x8000000000000000); max_i = UINT64_C(0x7FFFFFFFFFFFFFFF);
-                }
-                uint32_t cmin = sp64_pool_add(pool, min_d, 8u);
-                uint32_t cmax = sp64_pool_add(pool, max_d, 8u);
+            if (mode != PIR_FPTOI_UNSAFE) {
+                PirFptoiBounds b = pir_isel_fptoi_bounds(ins->is_signed, dw);
+                uint32_t cmin = sp64_pool_add(pool, b.lo_f64_bits, 8u);
+                uint32_t cmax = sp64_pool_add(pool, b.hi_f64_bits, 8u);
                 char smin[64], smax[64];
                 snprintf(smin, sizeof(smin), ".Lfc_%u_%u", func_id, cmin);
                 snprintf(smax, sizeof(smax), ".Lfc_%u_%u", func_id, cmax);
 
+                fprintf(out, "\tfcmpd %%fcc0, %%f30, %%f30\n");
+                fprintf(out, "\tfbu %%fcc0, .L%u_s%u\n\tnop\n", func_id, l_nan);
+
                 emit_sym_addr_reg(out, "%g1", smin, 0);
                 fprintf(out, "\tldd [%%g1], %%f28\n");
                 fprintf(out, "\tfcmpd %%fcc0, %%f30, %%f28\n");
-                fprintf(out, "\tfble %%fcc0, .L%u_s%u\n\tnop\n", func_id, l_min);
+                fprintf(out, "\t%s %%fcc0, .L%u_s%u\n\tnop\n", b.lo_use_lt ? "fbl" : "fble", func_id, l_min);
 
                 emit_sym_addr_reg(out, "%g1", smax, 0);
                 fprintf(out, "\tldd [%%g1], %%f28\n");
@@ -624,83 +583,57 @@ static void emit_inst_sparc64(FILE *out, const PirTargetSpec *target, uint32_t f
                 fprintf(out, "\tfbge %%fcc0, .L%u_s%u\n\tnop\n", func_id, l_max);
                 fprintf(out, "\tba .L%u_s%u\n\tnop\n", func_id, l_ok);
 
-                fprintf(out, ".L%u_s%u:\n\tmov 0, %s\n\tba .L%u_s%u\n\tnop\n", func_id, l_nan, dn, func_id, l_done);
+                fprintf(out, ".L%u_s%u:\n", func_id, l_nan);
+                if (mode == PIR_FPTOI_TRAP) {
+                    fprintf(out, "\tta 5\n");
+                } else {
+                    fprintf(out, "\tmov 0, %s\n\tba .L%u_s%u\n\tnop\n", dn, func_id, l_done);
+                }
                 fprintf(out, ".L%u_s%u:\n", func_id, l_min);
-                emit_li64_reg(out, dn, min_i);
-                fprintf(out, "\tba .L%u_s%u\n\tnop\n", func_id, l_done);
+                if (mode == PIR_FPTOI_TRAP) {
+                    fprintf(out, "\tta 5\n");
+                } else {
+                    emit_li64_reg(out, dn, b.sat_min);
+                    fprintf(out, "\tba .L%u_s%u\n\tnop\n", func_id, l_done);
+                }
                 fprintf(out, ".L%u_s%u:\n", func_id, l_max);
-                emit_li64_reg(out, dn, max_i);
-                fprintf(out, "\tba .L%u_s%u\n\tnop\n", func_id, l_done);
+                if (mode == PIR_FPTOI_TRAP) {
+                    fprintf(out, "\tta 5\n");
+                } else {
+                    emit_li64_reg(out, dn, b.sat_max);
+                    fprintf(out, "\tba .L%u_s%u\n\tnop\n", func_id, l_done);
+                }
                 fprintf(out, ".L%u_s%u:\n", func_id, l_ok);
+            }
+
+            if (!ins->is_signed && dw == 8u) {
+                uint32_t l_big = (*lbl_seq)++;
+                uint32_t c2p63 = sp64_pool_add(pool, UINT64_C(0x43E0000000000000), 8u);
+                char s63[64];
+                snprintf(s63, sizeof(s63), ".Lfc_%u_%u", func_id, c2p63);
+                emit_sym_addr_reg(out, "%g1", s63, 0);
+                fprintf(out, "\tldd [%%g1], %%f28\n");
+                fprintf(out, "\tfcmpd %%fcc0, %%f30, %%f28\n");
+                fprintf(out, "\tfbge %%fcc0, .L%u_s%u\n\tnop\n", func_id, l_big);
+
                 fprintf(out, "\tfdtox %%f30, %%f30\n");
                 fprintf(out, "\tstd %%f30, [%%fp+%d]\n", SPARC64_CONV_OFF);
                 fprintf(out, "\tldx [%%fp+%d], %s\n", SPARC64_CONV_OFF, dn);
-                fprintf(out, ".L%u_s%u:\n", func_id, l_done);
+                fprintf(out, "\tba .L%u_s%u\n\tnop\n", func_id, l_done);
+
+                fprintf(out, ".L%u_s%u:\n", func_id, l_big);
+                fprintf(out, "\tfsubd %%f30, %%f28, %%f30\n");
+                fprintf(out, "\tfdtox %%f30, %%f30\n");
+                fprintf(out, "\tstd %%f30, [%%fp+%d]\n", SPARC64_CONV_OFF);
+                fprintf(out, "\tldx [%%fp+%d], %s\n", SPARC64_CONV_OFF, dn);
+                fprintf(out, "\tmov 1, %%g1\n\tsllx %%g1, 63, %%g1\n");
+                fprintf(out, "\txor %s, %%g1, %s\n", dn, dn);
             } else {
-                uint32_t czero = sp64_pool_add(pool, 0u, 8u);
-                char szero[64];
-                snprintf(szero, sizeof(szero), ".Lfc_%u_%u", func_id, czero);
-                emit_sym_addr_reg(out, "%g1", szero, 0);
-                fprintf(out, "\tldd [%%g1], %%f28\n");
-                fprintf(out, "\tfcmpd %%fcc0, %%f30, %%f28\n");
-                fprintf(out, "\tfble %%fcc0, .L%u_s%u\n\tnop\n", func_id, l_nan);
-
-                if (dw < 8u) {
-                    uint64_t max_d = (dw == 1u) ? UINT64_C(0x406FE00000000000)
-                                   : (dw == 2u) ? UINT64_C(0x40EFFFE000000000)
-                                                : UINT64_C(0x41EFFFFFFFE00000);
-                    uint64_t max_u = (dw == 1u) ? 255u : (dw == 2u) ? 65535u : UINT64_C(0xFFFFFFFF);
-                    uint32_t cmax = sp64_pool_add(pool, max_d, 8u);
-                    char smax[64];
-                    snprintf(smax, sizeof(smax), ".Lfc_%u_%u", func_id, cmax);
-                    emit_sym_addr_reg(out, "%g1", smax, 0);
-                    fprintf(out, "\tldd [%%g1], %%f28\n");
-                    fprintf(out, "\tfcmpd %%fcc0, %%f30, %%f28\n");
-                    fprintf(out, "\tfbge %%fcc0, .L%u_s%u\n\tnop\n", func_id, l_max);
-                    fprintf(out, "\tfdtox %%f30, %%f30\n");
-                    fprintf(out, "\tstd %%f30, [%%fp+%d]\n", SPARC64_CONV_OFF);
-                    fprintf(out, "\tldx [%%fp+%d], %s\n", SPARC64_CONV_OFF, dn);
-                    fprintf(out, "\tba .L%u_s%u\n\tnop\n", func_id, l_done);
-                    fprintf(out, ".L%u_s%u:\n\tmov 0, %s\n\tba .L%u_s%u\n\tnop\n", func_id, l_nan, dn, func_id, l_done);
-                    fprintf(out, ".L%u_s%u:\n", func_id, l_max);
-                    emit_li64_reg(out, dn, max_u);
-                    fprintf(out, ".L%u_s%u:\n", func_id, l_done);
-                } else {
-                    uint32_t c2p64 = sp64_pool_add(pool, UINT64_C(0x43F0000000000000), 8u);
-                    uint32_t c2p63 = sp64_pool_add(pool, UINT64_C(0x43E0000000000000), 8u);
-                    char s64[64], s63[64];
-                    snprintf(s64, sizeof(s64), ".Lfc_%u_%u", func_id, c2p64);
-                    snprintf(s63, sizeof(s63), ".Lfc_%u_%u", func_id, c2p63);
-
-                    emit_sym_addr_reg(out, "%g1", s64, 0);
-                    fprintf(out, "\tldd [%%g1], %%f28\n");
-                    fprintf(out, "\tfcmpd %%fcc0, %%f30, %%f28\n");
-                    fprintf(out, "\tfbge %%fcc0, .L%u_s%u\n\tnop\n", func_id, l_max);
-
-                    emit_sym_addr_reg(out, "%g1", s63, 0);
-                    fprintf(out, "\tldd [%%g1], %%f28\n");
-                    fprintf(out, "\tfcmpd %%fcc0, %%f30, %%f28\n");
-                    fprintf(out, "\tfbge %%fcc0, .L%u_s%u\n\tnop\n", func_id, l_min);
-
-                    fprintf(out, "\tfdtox %%f30, %%f30\n");
-                    fprintf(out, "\tstd %%f30, [%%fp+%d]\n", SPARC64_CONV_OFF);
-                    fprintf(out, "\tldx [%%fp+%d], %s\n", SPARC64_CONV_OFF, dn);
-                    fprintf(out, "\tba .L%u_s%u\n\tnop\n", func_id, l_done);
-
-                    fprintf(out, ".L%u_s%u:\n", func_id, l_min);
-                    fprintf(out, "\tfsubd %%f30, %%f28, %%f30\n");
-                    fprintf(out, "\tfdtox %%f30, %%f30\n");
-                    fprintf(out, "\tstd %%f30, [%%fp+%d]\n", SPARC64_CONV_OFF);
-                    fprintf(out, "\tldx [%%fp+%d], %s\n", SPARC64_CONV_OFF, dn);
-                    fprintf(out, "\tmov 1, %%g1\n\tsllx %%g1, 63, %%g1\n");
-                    fprintf(out, "\txor %s, %%g1, %s\n", dn, dn);
-                    fprintf(out, "\tba .L%u_s%u\n\tnop\n", func_id, l_done);
-
-                    fprintf(out, ".L%u_s%u:\n\tmov 0, %s\n\tba .L%u_s%u\n\tnop\n", func_id, l_nan, dn, func_id, l_done);
-                    fprintf(out, ".L%u_s%u:\n\tmov -1, %s\n", func_id, l_max, dn);
-                    fprintf(out, ".L%u_s%u:\n", func_id, l_done);
-                }
+                fprintf(out, "\tfdtox %%f30, %%f30\n");
+                fprintf(out, "\tstd %%f30, [%%fp+%d]\n", SPARC64_CONV_OFF);
+                fprintf(out, "\tldx [%%fp+%d], %s\n", SPARC64_CONV_OFF, dn);
             }
+            fprintf(out, ".L%u_s%u:\n", func_id, l_done);
             break;
         }
 
@@ -961,21 +894,16 @@ static void emit_inst_sparc64(FILE *out, const PirTargetSpec *target, uint32_t f
             fprintf(out, "\tta 5\n");
             break;
 
-        default:
+        case MI_NOP:
             break;
+
+        default:
+            pir_asm_unexpected_op("sparc64", ins->op);
     }
 }
 
-static bool sparc64_emit_header(PirCodeEmitter *em, const PirModule *mod,
-                                const PirTargetSpec *target) {
-    Sparc64AsmCtx *ctx = (Sparc64AsmCtx *)em->ctx;
-    (void)target;
-    pir_asm_emit_dwarf_files(ctx->out, mod);
-    return true;
-}
-
 static bool sparc64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
-    Sparc64AsmCtx *ctx = (Sparc64AsmCtx *)em->ctx;
+    PirAsmBaseCtx *ctx = (PirAsmBaseCtx *)em->ctx;
     FILE *out = ctx->out;
     const PirTargetSpec *target = ctx->target;
     const PirFunction *fn = mf->pir_fn;
@@ -985,11 +913,13 @@ static bool sparc64_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
                                    PIR_GSEG_DATA, false, false, true);
     fprintf(out, "\t.p2align 2\n");
     pir_asm_emit_linkage(out, target, fn->linkage, fn->name, sparc64_needs_sym_quote);
-    fprintf(out, "\t.type %s, @function\n", fn->name);
-    fprintf(out, "%s:\n", fn->name);
+    fputs("\t.type ", out);
+    pir_asm_emit_sym(out, target, fn->name, NULL, sparc64_needs_sym_quote);
+    fputs(", @function\n", out);
+    pir_asm_emit_sym(out, target, fn->name, NULL, sparc64_needs_sym_quote);
+    fputs(":\n", out);
 
-    Sparc64ConstPool pool;
-    memset(&pool, 0, sizeof(pool));
+    PirConstPool pool = {0};
     uint32_t lbl_seq = 0u;
 
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
@@ -1000,18 +930,22 @@ static bool sparc64_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
         }
     }
 
-    fprintf(out, "\t.size %s, .-%s\n\n", fn->name, fn->name);
+    fputs("\t.size ", out);
+    pir_asm_emit_sym(out, target, fn->name, NULL, sparc64_needs_sym_quote);
+    fputs(", .-", out);
+    pir_asm_emit_sym(out, target, fn->name, NULL, sparc64_needs_sym_quote);
+    fputs("\n\n", out);
 
     if (pool.len > 0u || mf->jtables.len > 0u) {
         fprintf(out, "\t.section .rodata\n");
         for (uint32_t i = 0u; i < pool.len; ++i) {
             fprintf(out, "\t.p2align 3\n.Lfc_%u_%u:\n", func_id, i);
-            if (pool.widths[i] == 8u) {
-                uint32_t hi = (uint32_t)(pool.vals[i] >> 32u);
-                uint32_t lo = (uint32_t)(pool.vals[i] & 0xFFFFFFFFu);
+            if (pool.data[i].width == 8u) {
+                uint32_t hi = (uint32_t)(pool.data[i].bits >> 32u);
+                uint32_t lo = (uint32_t)(pool.data[i].bits & 0xFFFFFFFFu);
                 fprintf(out, "\t.word 0x%08" PRIx32 ", 0x%08" PRIx32 "\n", hi, lo);
             } else {
-                fprintf(out, "\t.word 0x%08" PRIx32 "\n", (uint32_t)(pool.vals[i] & 0xFFFFFFFFu));
+                fprintf(out, "\t.word 0x%08" PRIx32 "\n", (uint32_t)(pool.data[i].bits & 0xFFFFFFFFu));
             }
         }
         for (uint32_t j = 0u; j < mf->jtables.len; ++j) {
@@ -1024,32 +958,20 @@ static bool sparc64_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
         fprintf(out, "\n");
     }
 
-    free(pool.vals);
-    free(pool.widths);
+    pir_const_pool_free(&pool);
     return true;
 }
 
-static bool sparc64_emit_globals(PirCodeEmitter *em, const PirModule *mod,
-                                 const PirTargetSpec *target) {
-    Sparc64AsmCtx *ctx = (Sparc64AsmCtx *)em->ctx;
-    return pir_asm_emit_globals(ctx->out, mod, target, sparc64_needs_sym_quote);
-}
-
-static bool sparc64_emit_footer(PirCodeEmitter *em, const PirModule *mod,
-                                const PirTargetSpec *target) {
-    Sparc64AsmCtx *ctx = (Sparc64AsmCtx *)em->ctx;
-    return pir_asm_emit_module_footer(ctx->out, mod, target);
-}
-
 void pir_sparc64_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target) {
-    Sparc64AsmCtx *ctx = (Sparc64AsmCtx *)calloc(1u, sizeof(Sparc64AsmCtx));
+    PirAsmBaseCtx *ctx = (PirAsmBaseCtx *)calloc(1u, sizeof(PirAsmBaseCtx));
     if (!ctx) abort();
-    ctx->out    = out;
-    ctx->target = target;
+    ctx->out         = out;
+    ctx->target      = target;
+    ctx->needs_quote = sparc64_needs_sym_quote;
 
     em->ctx                = ctx;
-    em->emit_module_header = sparc64_emit_header;
+    em->emit_module_header = pir_asm_std_emit_header;
     em->emit_function      = sparc64_emit_function;
-    em->emit_globals       = sparc64_emit_globals;
-    em->emit_module_footer = sparc64_emit_footer;
+    em->emit_globals       = pir_asm_std_emit_globals;
+    em->emit_module_footer = pir_asm_std_emit_footer;
 }

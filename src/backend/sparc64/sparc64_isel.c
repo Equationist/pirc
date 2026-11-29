@@ -22,6 +22,7 @@
  */
 
 #include "backend/backend.h"
+#include "backend/isel_common.h"
 #include "analysis/cfg.h"
 
 #include <stdlib.h>
@@ -73,10 +74,6 @@ static MVReg new_gp(Sparc64ISelCtx *c) {
 
 static MVReg new_fp(Sparc64ISelCtx *c, uint8_t bytes) {
     return mfunc_new_vreg(c->mf, MREG_CLASS_FP, bytes == 8u ? 8u : 4u);
-}
-
-static uint64_t eval_imm_u64(const PirOperand *op) {
-    return op->u.imm_int.is_negative ? (UINT64_C(0) - op->u.imm_int.lo) : op->u.imm_int.lo;
 }
 
 static void emit_li(Sparc64ISelCtx *c, MVReg dst, uint64_t val, uint32_t loc) {
@@ -176,7 +173,7 @@ static MVReg mat_op(Sparc64ISelCtx *c, const PirOperand *op, uint32_t loc) {
             return c->val_vreg[op->u.val];
         case PIR_OPER_IMM_INT: {
             MVReg r = new_gp(c);
-            emit_li(c, r, eval_imm_u64(op), loc);
+            emit_li(c, r, pir_isel_eval_imm_u64(op), loc);
             return r;
         }
         case PIR_OPER_IMM_FLOAT: {
@@ -205,55 +202,17 @@ static MVReg mat_ext(Sparc64ISelCtx *c, const PirOperand *op, uint8_t w, bool is
     return r;
 }
 
-static void emit_branch_pcopy(Sparc64ISelCtx *c, const PirBranchTarget *bt, uint32_t loc) {
-    if (bt->arg_count == 0u) return;
-    const PirBlock *dst_blk = &c->fn->blocks.data[bt->target];
-    MPCopyEntry *ents = (MPCopyEntry *)calloc(bt->arg_count, sizeof(MPCopyEntry));
-    if (!ents) abort();
-    uint32_t cnt = 0u;
+static MVReg mat_op_cb(void *ctx, const PirOperand *op, uint32_t loc) {
+    return mat_op((Sparc64ISelCtx *)ctx, op, loc);
+}
 
-    for (uint32_t k = 0u; k < bt->arg_count; ++k) {
-        PirValueId dv = dst_blk->params.data[k];
-        const PirOperand *aop = &bt->args[k];
-        MVReg dvreg = c->val_vreg[dv];
-        const MVRegInfo *dvi = &c->mf->vregs.data[dvreg];
-        ents[cnt].dst       = dvreg;
-        ents[cnt].rclass    = dvi->rclass;
-        ents[cnt].byte_size = dvi->byte_size;
-        if (aop->kind == PIR_OPER_IMM_INT && dvi->rclass == MREG_CLASS_GP) {
-            ents[cnt].src_is_imm = true;
-            ents[cnt].imm_bits   = eval_imm_u64(aop);
-        } else if (aop->kind == PIR_OPER_IMM_FLOAT && dvi->rclass == MREG_CLASS_FP) {
-            ents[cnt].src_is_imm = true;
-            ents[cnt].imm_bits   = aop->u.imm_float.bits;
-        } else {
-            ents[cnt].src_is_imm = false;
-            ents[cnt].src        = mat_op(c, aop, loc);
-        }
-        cnt++;
-    }
-    if (cnt > 0u) {
-        uint32_t pid = mfunc_add_pcopy(c->mf, ents, cnt);
-        MInst pc = minst_make(MI_PCOPY, 8u, loc);
-        pc.aux_id = pid;
-        emit(c, pc);
-    }
-    free(ents);
+static void emit_branch_pcopy(Sparc64ISelCtx *c, const PirBranchTarget *bt, uint32_t loc) {
+    pir_isel_emit_branch_pcopy(c->mf, c->fn, c->cur_mblk, c->val_vreg, bt, loc, mat_op_cb, c);
 }
 
 static uint32_t resolve_edge_target(Sparc64ISelCtx *c, const PirBranchTarget *bt, uint32_t loc) {
-    uint32_t dst_mb = c->blk_map[bt->target];
-    if (bt->arg_count == 0u) return dst_mb;
-    uint32_t tramp = mfunc_new_block(c->mf, NULL);
-    uint32_t saved = c->cur_mblk;
-    c->cur_mblk = tramp;
-    emit_branch_pcopy(c, bt, loc);
-    MInst j = minst_make(MI_T2_B, 8u, loc);
-    j.op_count = 1u; j.ops[0] = mop_block(dst_mb);
-    emit(c, j);
-    mfunc_add_edge(c->mf, tramp, dst_mb);
-    c->cur_mblk = saved;
-    return tramp;
+    return pir_isel_resolve_edge_target(c->mf, c->fn, c->blk_map, &c->cur_mblk,
+                                        c->val_vreg, bt, MI_T2_B, loc, mat_op_cb, c);
 }
 
 static void emit_fp_to_gp(Sparc64ISelCtx *c, MVReg dst, MVReg src, uint8_t w, uint32_t loc) {
@@ -565,41 +524,6 @@ static void isel_call(Sparc64ISelCtx *c, const PirInst *inst, uint32_t loc) {
     free(arg_vregs);
 }
 
-static MCond pir_cmp_to_mcond(PirOpcode op) {
-    switch ((int)op) {
-        case PIR_OP_CMP_EQ:   return MCOND_EQ;
-        case PIR_OP_CMP_NE:   return MCOND_NE;
-        case PIR_OP_CMP_LT_S: return MCOND_LT;
-        case PIR_OP_CMP_LE_S: return MCOND_LE;
-        case PIR_OP_CMP_GT_S: return MCOND_GT;
-        case PIR_OP_CMP_GE_S: return MCOND_GE;
-        case PIR_OP_CMP_LT_U: return MCOND_CC;
-        case PIR_OP_CMP_LE_U: return MCOND_LS;
-        case PIR_OP_CMP_GT_U: return MCOND_HI;
-        case PIR_OP_CMP_GE_U: return MCOND_CS;
-        default:              return MCOND_EQ;
-    }
-}
-
-static MCond pir_fcmp_to_mcond(PirOpcode op, uint32_t *out_unord) {
-    *out_unord = 0u;
-    switch ((int)op) {
-        case PIR_OP_FCMP_OEQ: return MCOND_EQ;
-        case PIR_OP_FCMP_ONE: return MCOND_NE;
-        case PIR_OP_FCMP_OLT: return MCOND_LT;
-        case PIR_OP_FCMP_OLE: return MCOND_LE;
-        case PIR_OP_FCMP_OGT: return MCOND_GT;
-        case PIR_OP_FCMP_OGE: return MCOND_GE;
-        case PIR_OP_FCMP_UEQ: *out_unord = 1u; return MCOND_EQ;
-        case PIR_OP_FCMP_UNE: *out_unord = 1u; return MCOND_NE;
-        case PIR_OP_FCMP_ULT: *out_unord = 1u; return MCOND_LT;
-        case PIR_OP_FCMP_ULE: *out_unord = 1u; return MCOND_LE;
-        case PIR_OP_FCMP_UGT: *out_unord = 1u; return MCOND_GT;
-        case PIR_OP_FCMP_UGE: *out_unord = 1u; return MCOND_GE;
-        default:              return MCOND_EQ;
-    }
-}
-
 static void isel_inst(Sparc64ISelCtx *c, const PirInst *inst) {
     uint32_t loc = inst->loc_idx;
     uint8_t  w   = sp64_val_width(inst->ty);
@@ -652,7 +576,7 @@ static void isel_inst(Sparc64ISelCtx *c, const PirInst *inst) {
             MVReg dst  = c->val_vreg[inst->results[0]];
             MVReg base = mat_op(c, &inst->operands[0], loc);
             if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
-                int64_t imm = (int64_t)eval_imm_u64(&inst->operands[1]);
+                int64_t imm = (int64_t)pir_isel_eval_imm_u64(&inst->operands[1]);
                 MInst ad = minst_make(MI_T2_ADDI, 8u, loc);
                 ad.op_count = 3u;
                 ad.ops[0] = mop_vreg_def(dst); ad.ops[1] = mop_vreg_use(base); ad.ops[2] = mop_imm(imm);
@@ -832,7 +756,7 @@ static void isel_inst(Sparc64ISelCtx *c, const PirInst *inst) {
             sc.ops[0] = mop_vreg_def(dst);
             sc.ops[1] = mop_vreg_use(a);
             sc.ops[2] = mop_vreg_use(b);
-            sc.ops[3] = mop_cond(pir_cmp_to_mcond(inst->op));
+            sc.ops[3] = mop_cond(pir_isel_icmp_to_mcond(inst->op));
             emit(c, sc);
             break;
         }
@@ -905,6 +829,7 @@ static void isel_inst(Sparc64ISelCtx *c, const PirInst *inst) {
             MInst m = minst_make(MI_T2_FCVT_F2I, w, loc);
             m.is_signed = (inst->op == PIR_OP_FPTOSI);
             m.aux_width = sp64_val_width(inst->operands[0].type);
+            m.aux_id    = (uint32_t)pir_isel_fptoi_mode(inst->flags);
             m.op_count = 2u; m.ops[0] = mop_vreg_def(dst); m.ops[1] = mop_vreg_use(a);
             emit(c, m);
             break;
@@ -920,7 +845,7 @@ static void isel_inst(Sparc64ISelCtx *c, const PirInst *inst) {
             MVReg a = mat_op(c, &inst->operands[0], loc);
             MVReg b = mat_op(c, &inst->operands[1], loc);
             uint32_t unord = 0u;
-            MCond mc = pir_fcmp_to_mcond(inst->op, &unord);
+            MCond mc = pir_isel_fcmp_to_mcond(inst->op, &unord);
             MInst fc = minst_make(MI_T2_FCMP_SET, sp64_val_width(inst->operands[0].type), loc);
             fc.aux_id   = unord;
             fc.op_count = 4u;

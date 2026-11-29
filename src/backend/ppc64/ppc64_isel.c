@@ -8,6 +8,7 @@
  */
 
 #include "backend/backend.h"
+#include "backend/isel_common.h"
 
 #include <inttypes.h>
 #include <math.h>
@@ -57,12 +58,6 @@ static uint8_t reg_width(PirType t) {
     uint8_t w = type_width(t);
     if (is_fp_type(t)) return w;
     return (w >= 8u) ? 8u : 4u;
-}
-
-static uint64_t eval_imm_u64(const PirOperand *op) {
-    uint64_t v = op->u.imm_int.lo;
-    if (op->u.imm_int.is_negative) v = UINT64_C(0) - v;
-    return v;
 }
 
 static MBlock *cur_blk(P64Isel *is) {
@@ -243,7 +238,7 @@ static MVReg mat_op(P64Isel *is, const PirOperand *op, PirType hint_ty) {
             return is->val_vreg[op->u.val];
 
         case PIR_OPER_IMM_INT: {
-            uint64_t u = eval_imm_u64(op);
+            uint64_t u = pir_isel_eval_imm_u64(op);
             int64_t sv = (int64_t)u;
             uint8_t w = type_width(ty);
             if (w == 1u)      sv = (int8_t)sv;
@@ -518,32 +513,16 @@ static void emit_fptoi(P64Isel *is, MVReg dst, MVReg src, uint8_t dst_w, bool is
 
     is->cur_mblk = b_ord;
     if (is_trap) {
-        double min_d, max_excl_d;
-        if (is_signed) {
-            if (dst_w == 1u)      { min_d = -128.0;                 max_excl_d = 128.0; }
-            else if (dst_w == 2u) { min_d = -32768.0;               max_excl_d = 32768.0; }
-            else if (dst_w == 4u) { min_d = -2147483648.0;          max_excl_d = 2147483648.0; }
-            else                  { min_d = -9223372036854775808.0; max_excl_d = 9223372036854775808.0; }
-        } else {
-            min_d = 0.0;
-            if (dst_w == 1u)      max_excl_d = 256.0;
-            else if (dst_w == 2u) max_excl_d = 65536.0;
-            else if (dst_w == 4u) max_excl_d = 4294967296.0;
-            else                  max_excl_d = 18446744073709551616.0;
-        }
-        double lo_excl = is_signed ? (dst_w == 8u ? -9223372036854775808.0 : (min_d - 1.0)) : -1.0;
-        uint64_t lo_bits = 0u, hi_bits = 0u;
-        memcpy(&lo_bits, &lo_excl, 8u);
-        memcpy(&hi_bits, &max_excl_d, 8u);
+        PirFptoiBounds b = pir_isel_fptoi_bounds(is_signed, dst_w);
 
         MVReg flo = new_fp(is, 8u);
         MInst llo = minst_make(MI_PPC_LOAD_IMM_FP, 8u, is->cur_loc);
-        llo.op_count = 2u; llo.ops[0] = mop_vreg_def(flo); llo.ops[1] = mop_imm((int64_t)lo_bits);
+        llo.op_count = 2u; llo.ops[0] = mop_vreg_def(flo); llo.ops[1] = mop_imm((int64_t)b.lo_f64_bits);
         emit(is, llo);
 
         MVReg fhi = new_fp(is, 8u);
         MInst lhi = minst_make(MI_PPC_LOAD_IMM_FP, 8u, is->cur_loc);
-        lhi.op_count = 2u; lhi.ops[0] = mop_vreg_def(fhi); lhi.ops[1] = mop_imm((int64_t)hi_bits);
+        lhi.op_count = 2u; lhi.ops[0] = mop_vreg_def(fhi); lhi.ops[1] = mop_imm((int64_t)b.hi_f64_bits);
         emit(is, lhi);
 
         uint32_t b_trap = new_mblock(is);
@@ -553,7 +532,7 @@ static void emit_fptoi(P64Isel *is, MVReg dst, MVReg src, uint8_t dst_w, bool is
         MInst c1 = minst_make(MI_PPC_FCMPU, 8u, is->cur_loc);
         c1.op_count = 2u; c1.ops[0] = mop_vreg_use(src); c1.ops[1] = mop_vreg_use(flo);
         emit(is, c1);
-        emit_bc(is, (is_signed && dst_w == 8u) ? MCOND_LT : MCOND_LE, b_trap);
+        emit_bc(is, b.lo_use_lt ? MCOND_LT : MCOND_LE, b_trap);
         emit_b(is, b_chk2);
 
         is->cur_mblk = b_chk2;
@@ -1311,9 +1290,9 @@ static bool lower_inst(P64Isel *is, const PirInst *inst) {
         case PIR_OP_FPTOUI: {
             PirType sty = inst->operands[0].type;
             MVReg a = mat_op(is, &inst->operands[0], sty);
+            PirFptoiMode mode = pir_isel_fptoi_mode(inst->flags);
             emit_fptoi(is, dst, a, w, inst->op == PIR_OP_FPTOSI,
-                       (inst->flags & PIR_FLAG_SAT) != 0u,
-                       (inst->flags & PIR_FLAG_TRAP) != 0u);
+                       mode == PIR_FPTOI_SAT, mode == PIR_FPTOI_TRAP);
             return true;
         }
 
@@ -1426,7 +1405,7 @@ static bool lower_inst(P64Isel *is, const PirInst *inst) {
         case PIR_OP_PTR_ADD: {
             MVReg base = mat_op(is, &inst->operands[0], pir_type_scalar(PIR_SCALAR_PTR));
             if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
-                int64_t off = (int64_t)eval_imm_u64(&inst->operands[1]);
+                int64_t off = (int64_t)pir_isel_eval_imm_u64(&inst->operands[1]);
                 if (off == 0) {
                     emit_copy_v(is, dst, base, 8u);
                     return true;

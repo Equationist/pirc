@@ -20,13 +20,10 @@
  */
 
 #include "backend/backend.h"
+#include "backend/isel_common.h"
 
 #include <stdlib.h>
 #include <string.h>
-
-static uint64_t align_up_u64(uint64_t v, uint64_t al) {
-    return (v + al - 1u) & ~(al - 1u);
-}
 
 static bool fits_simm16(int64_t v) {
     return v >= -32768 && v <= 32767;
@@ -127,7 +124,7 @@ bool pir_ppc32_frame_lower(MFunc *mf, PirDiag *diag) {
     if (need_frame) {
         if (mf->is_variadic) {
             /* 96-byte 8B-aligned reg_save_area: r3..r10 (32B) + f1..f8 (64B). */
-            cur_neg = align_up_u64(cur_neg, 8u) + 96u;
+            cur_neg = pir_frame_align_up_u64(cur_neg, 8u) + 96u;
             mf->ppc_reg_save_off = -(int64_t)cur_neg;
         }
         cur_neg += 4u;
@@ -138,7 +135,7 @@ bool pir_ppc32_frame_lower(MFunc *mf, PirDiag *diag) {
             cs_gp_off[i] = -(int64_t)cur_neg;
         }
         if (n_cs_fp > 0u) {
-            cur_neg = align_up_u64(cur_neg, 8u);
+            cur_neg = pir_frame_align_up_u64(cur_neg, 8u);
             for (uint32_t i = 0u; i < n_cs_fp; ++i) {
                 cur_neg += 8u;
                 cs_fp_off[i] = -(int64_t)cur_neg;
@@ -147,14 +144,14 @@ bool pir_ppc32_frame_lower(MFunc *mf, PirDiag *diag) {
         for (uint32_t s = 0u; s < mf->slots.len; ++s) {
             uint64_t al = mf->slots.data[s].align > 0u ? mf->slots.data[s].align : 1u;
             if (al > 16u) al = 16u;
-            cur_neg = align_up_u64(cur_neg + mf->slots.data[s].size, al);
+            cur_neg = pir_frame_align_up_u64(cur_neg + mf->slots.data[s].size, al);
             mf->slots.data[s].fp_offset = -(int64_t)cur_neg;
         }
     }
 
     uint64_t static_out = mf->has_alloca_dyn ? 0u : mf->max_out_args_bytes;
     /* Reserve at least 8 bytes at sp+0 (backchain) and sp+4 (callee LR save). */
-    uint64_t total_frame = need_frame ? align_up_u64(cur_neg + 8u + static_out, 16u) : 0u;
+    uint64_t total_frame = need_frame ? pir_frame_align_up_u64(cur_neg + 8u + static_out, 16u) : 0u;
     mf->local_frame_size = total_frame;
 
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {

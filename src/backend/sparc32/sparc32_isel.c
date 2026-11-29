@@ -21,6 +21,7 @@
 
 #include "analysis/cfg.h"
 #include "backend/backend.h"
+#include "backend/isel_common.h"
 #include "lower/lower.h"
 #include "opt/opt.h"
 
@@ -77,11 +78,6 @@ static MVReg new_gp(Sparc32ISelCtx *c) {
 
 static MVReg new_fp(Sparc32ISelCtx *c, uint8_t bytes) {
     return mfunc_new_vreg(c->mf, MREG_CLASS_FP, bytes);
-}
-
-static uint32_t eval_imm_u32(const PirOperand *op) {
-    uint64_t raw = op->u.imm_int.is_negative ? (UINT64_C(0) - op->u.imm_int.lo) : op->u.imm_int.lo;
-    return (uint32_t)(raw & 0xFFFFFFFFu);
 }
 
 static void emit_li(Sparc32ISelCtx *c, MVReg dst, uint32_t val, uint32_t loc) {
@@ -165,7 +161,7 @@ static MVReg mat_op(Sparc32ISelCtx *c, const PirOperand *op, uint32_t loc) {
             return c->val_vreg[op->u.val];
         case PIR_OPER_IMM_INT: {
             MVReg r = new_gp(c);
-            emit_li(c, r, eval_imm_u32(op), loc);
+            emit_li(c, r, pir_isel_eval_imm_u32(op), loc);
             return r;
         }
         case PIR_OPER_IMM_FLOAT: {
@@ -244,55 +240,17 @@ static void emit_trap_if_cmp(Sparc32ISelCtx *c, MCond cc, MVReg lhs, MVReg rhs, 
  * Block-Parameter Parallel Copies & Edge Splitting
  * ========================================================================= */
 
-static void emit_branch_pcopy(Sparc32ISelCtx *c, const PirBranchTarget *bt, uint32_t loc) {
-    if (bt->arg_count == 0u) return;
-    const PirBlock *dst_blk = &c->fn->blocks.data[bt->target];
-    MPCopyEntry *ents = (MPCopyEntry *)calloc(bt->arg_count, sizeof(MPCopyEntry));
-    if (!ents) abort();
-    uint32_t cnt = 0u;
+static MVReg mat_op_cb(void *ctx, const PirOperand *op, uint32_t loc) {
+    return mat_op((Sparc32ISelCtx *)ctx, op, loc);
+}
 
-    for (uint32_t k = 0u; k < bt->arg_count; ++k) {
-        PirValueId dv = dst_blk->params.data[k];
-        const PirOperand *aop = &bt->args[k];
-        MVReg dvreg = c->val_vreg[dv];
-        const MVRegInfo *dvi = &c->mf->vregs.data[dvreg];
-        ents[cnt].dst       = dvreg;
-        ents[cnt].rclass    = dvi->rclass;
-        ents[cnt].byte_size = dvi->byte_size;
-        if (aop->kind == PIR_OPER_IMM_INT && dvi->rclass == MREG_CLASS_GP) {
-            ents[cnt].src_is_imm = true;
-            ents[cnt].imm_bits   = (uint64_t)eval_imm_u32(aop);
-        } else if (aop->kind == PIR_OPER_IMM_FLOAT && dvi->rclass == MREG_CLASS_FP) {
-            ents[cnt].src_is_imm = true;
-            ents[cnt].imm_bits   = aop->u.imm_float.bits;
-        } else {
-            ents[cnt].src_is_imm = false;
-            ents[cnt].src        = mat_op(c, aop, loc);
-        }
-        cnt++;
-    }
-    if (cnt > 0u) {
-        uint32_t pid = mfunc_add_pcopy(c->mf, ents, cnt);
-        MInst pc = minst_make(MI_PCOPY, 4u, loc);
-        pc.aux_id = pid;
-        emit(c, pc);
-    }
-    free(ents);
+static void emit_branch_pcopy(Sparc32ISelCtx *c, const PirBranchTarget *bt, uint32_t loc) {
+    pir_isel_emit_branch_pcopy(c->mf, c->fn, c->cur_mblk, c->val_vreg, bt, loc, mat_op_cb, c);
 }
 
 static uint32_t resolve_edge_target(Sparc32ISelCtx *c, const PirBranchTarget *bt, uint32_t loc) {
-    uint32_t dst_mb = c->blk_map[bt->target];
-    if (bt->arg_count == 0u) return dst_mb;
-    uint32_t tramp = mfunc_new_block(c->mf, NULL);
-    uint32_t saved = c->cur_mblk;
-    c->cur_mblk = tramp;
-    emit_branch_pcopy(c, bt, loc);
-    MInst j = minst_make(MI_T2_B, 4u, loc);
-    j.op_count = 1u; j.ops[0] = mop_block(dst_mb);
-    emit(c, j);
-    mfunc_add_edge(c->mf, tramp, dst_mb);
-    c->cur_mblk = saved;
-    return tramp;
+    return pir_isel_resolve_edge_target(c->mf, c->fn, c->blk_map, &c->cur_mblk,
+                                        c->val_vreg, bt, MI_T2_B, loc, mat_op_cb, c);
 }
 
 /* =========================================================================
@@ -489,7 +447,7 @@ static void isel_inst(Sparc32ISelCtx *c, const PirInst *inst) {
             } else if (op->kind == PIR_OPER_SYM) {
                 emit_sym_addr(c, dst, op->u.sym.name, op->u.sym.offset, loc);
             } else {
-                emit_li(c, dst, eval_imm_u32(op), loc);
+                emit_li(c, dst, pir_isel_eval_imm_u32(op), loc);
             }
             break;
         }
@@ -539,7 +497,7 @@ static void isel_inst(Sparc32ISelCtx *c, const PirInst *inst) {
         case PIR_OP_PTR_ADD: {
             MVReg base = mat_op(c, &inst->operands[0], loc);
             if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
-                int64_t off = (int64_t)(int32_t)eval_imm_u32(&inst->operands[1]);
+                int64_t off = (int64_t)(int32_t)pir_isel_eval_imm_u32(&inst->operands[1]);
                 if (off == 0) {
                     emit_copy(c, dst, base, 4u, loc);
                 } else {
@@ -861,7 +819,7 @@ static void isel_inst(Sparc32ISelCtx *c, const PirInst *inst) {
             MVReg lhs = is_shl ? mat_op(c, &inst->operands[0], loc)
                                : mat_ext(c, &inst->operands[0], w, is_sar, loc);
             if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
-                uint32_t sh = eval_imm_u32(&inst->operands[1]);
+                uint32_t sh = pir_isel_eval_imm_u32(&inst->operands[1]);
                 if ((inst->flags & PIR_FLAG_TRAP) != 0u && sh >= bits) {
                     emit(c, minst_make(MI_T2_TRAP, 4u, loc));
                     emit_li(c, dst, 0u, loc);
@@ -1003,15 +961,14 @@ static void isel_inst(Sparc32ISelCtx *c, const PirInst *inst) {
 
         case PIR_OP_FPTOSI:
         case PIR_OP_FPTOUI: {
-            bool is_s   = (inst->op == PIR_OP_FPTOSI);
-            bool is_sat = (inst->flags & PIR_FLAG_SAT) != 0u;
-            bool is_trp = (inst->flags & PIR_FLAG_TRAP) != 0u;
-            uint8_t fw  = sparc_val_width(inst->operands[0].type);
-            MVReg src   = mat_op(c, &inst->operands[0], loc);
-            MInst cv    = minst_make(MI_T2_FCVT_F2I, fw, loc);
+            bool is_s         = (inst->op == PIR_OP_FPTOSI);
+            PirFptoiMode mode = pir_isel_fptoi_mode(inst->flags);
+            uint8_t fw        = sparc_val_width(inst->operands[0].type);
+            MVReg src         = mat_op(c, &inst->operands[0], loc);
+            MInst cv          = minst_make(MI_T2_FCVT_F2I, fw, loc);
             cv.is_signed = is_s;
             cv.aux_width = w;
-            cv.aux_id    = is_trp ? 2u : is_sat ? 1u : 0u;
+            cv.aux_id    = (mode == PIR_FPTOI_TRAP) ? 2u : (mode == PIR_FPTOI_SAT) ? 1u : 0u;
             cv.op_count  = 2u; cv.ops[0] = mop_vreg_def(dst); cv.ops[1] = mop_vreg_use(src);
             emit(c, cv);
             break;

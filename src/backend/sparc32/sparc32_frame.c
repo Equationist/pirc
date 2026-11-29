@@ -25,14 +25,10 @@
  */
 
 #include "backend/backend.h"
+#include "backend/isel_common.h"
 
 #include <stdlib.h>
 #include <string.h>
-
-static uint64_t align_up_u64(uint64_t v, uint64_t al) {
-    if (al <= 1u) return v;
-    return (v + al - 1u) & ~(al - 1u);
-}
 
 static bool sparc_is_fp_preg(MPReg p) {
     return p >= 32u && p < 64u;
@@ -78,13 +74,13 @@ bool pir_sparc32_frame_lower(MFunc *mf, PirDiag *diag) {
         uint64_t al = sl->align > 0u ? (uint64_t)sl->align : 4u;
         if (al > 8u) al = 8u; /* SPARCv8 guarantees 8-byte SP/FP alignment; >16B padded in lower.c */
         uint64_t sz = sl->size > 0u ? sl->size : 1u;
-        cur = align_up_u64(cur + sz, al);
+        cur = pir_frame_align_up_u64(cur + sz, al);
         sl->fp_offset = -(int64_t)cur;
     }
-    uint64_t local_sz = align_up_u64(cur, 16u);
-    uint64_t out_area = align_up_u64(92u + mf->max_out_args_bytes, 16u);
+    uint64_t local_sz = pir_frame_align_up_u64(cur, 16u);
+    uint64_t out_area = pir_frame_align_up_u64(92u + mf->max_out_args_bytes, 16u);
     if (out_area < 96u) out_area = 96u;
-    uint64_t frame_sz = align_up_u64(out_area + local_sz, 16u);
+    uint64_t frame_sz = pir_frame_align_up_u64(out_area + local_sz, 16u);
     mf->local_frame_size = frame_sz;
 
     /* Incoming args base: [%fp + 68] = word 0 (%i0 home), [%fp + 92] = word 6 (first stack arg),

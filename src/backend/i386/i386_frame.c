@@ -15,21 +15,18 @@
  */
 
 #include "backend/backend.h"
+#include "backend/isel_common.h"
 
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
-static uint64_t align_up_u64(uint64_t v, uint64_t al) {
-    return (v + al - 1u) & ~(al - 1u);
-}
-
 /* Round `cur` up so that `(ebp - cur)` is aligned to `al` (given `ebp ≡ 8 (mod 16)`). */
 static uint64_t align_down_from_ebp(uint64_t cur, uint64_t al) {
     if (al <= 1u) return cur;
-    if (al <= 8u) return align_up_u64(cur, al);
+    if (al <= 8u) return pir_frame_align_up_u64(cur, al);
     /* For al >= 16 (e.g. 16): require (8 - cur) ≡ 0 (mod 16) <=> cur ≡ 8 (mod 16). */
-    return align_up_u64(cur + 8u, 16u) - 8u;
+    return pir_frame_align_up_u64(cur + 8u, 16u) - 8u;
 }
 
 static void emit_i386_lea(MInstVec *out, MPReg dst, MPReg base, int64_t off, uint32_t loc) {
@@ -130,7 +127,7 @@ bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
 
     if (!mf->has_alloca_dyn && mf->max_out_args_bytes > 0u) {
         cur = align_down_from_ebp(cur, 16u);
-        cur += align_up_u64(mf->max_out_args_bytes, 16u);
+        cur += pir_frame_align_up_u64(mf->max_out_args_bytes, 16u);
     }
 
     /* Keep esp 16-byte aligned when calls/dyn-alloca exist (local_frame_size ≡ 8 mod 16). */
@@ -240,14 +237,14 @@ bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
             }
             if (ins.op == MI_CALL_ADJ_DOWN) {
                 if (mf->has_alloca_dyn) {
-                    uint64_t bytes = align_up_u64((uint64_t)ins.ops[0].u.imm, 16u);
+                    uint64_t bytes = pir_frame_align_up_u64((uint64_t)ins.ops[0].u.imm, 16u);
                     emit_i386_sp_adj(&out, true, bytes, loc);
                 }
                 continue;
             }
             if (ins.op == MI_CALL_ADJ_UP) {
                 if (mf->has_alloca_dyn) {
-                    uint64_t bytes = align_up_u64((uint64_t)ins.ops[0].u.imm, 16u);
+                    uint64_t bytes = pir_frame_align_up_u64((uint64_t)ins.ops[0].u.imm, 16u);
                     emit_i386_sp_adj(&out, false, bytes, loc);
                 }
                 continue;

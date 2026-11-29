@@ -12,6 +12,7 @@
 
 #include "analysis/cfg.h"
 #include "backend/backend.h"
+#include "backend/isel_common.h"
 #include "lower/lower.h"
 #include "opt/opt.h"
 
@@ -48,11 +49,6 @@ static void emit(MspISelCtx *c, MInst ins) {
 
 static MVReg new_gp(MspISelCtx *c) {
     return mfunc_new_vreg(c->mf, MREG_CLASS_GP, 2u);
-}
-
-static uint16_t eval_imm_u16(const PirOperand *op) {
-    uint64_t raw = op->u.imm_int.is_negative ? (UINT64_C(0) - op->u.imm_int.lo) : op->u.imm_int.lo;
-    return (uint16_t)(raw & 0xFFFFu);
 }
 
 static void emit_li(MspISelCtx *c, MVReg dst, uint16_t val, uint32_t loc) {
@@ -131,7 +127,7 @@ static MVReg mat_op(MspISelCtx *c, const PirOperand *op, uint32_t loc) {
             return c->val_vreg[op->u.val];
         case PIR_OPER_IMM_INT: {
             MVReg r = new_gp(c);
-            emit_li(c, r, eval_imm_u16(op), loc);
+            emit_li(c, r, pir_isel_eval_imm_u16(op), loc);
             return r;
         }
         case PIR_OPER_SYM: {
@@ -202,42 +198,12 @@ static void emit_trap_if_nz(MspISelCtx *c, MVReg cond, uint32_t loc) {
     c->cur_mblk = b_ok;
 }
 
-static void emit_branch_pcopy(MspISelCtx *c, const PirBranchTarget *tgt, uint32_t loc) {
-    if (tgt->arg_count == 0u) return;
-    const PirBlock *tb = &c->fn->blocks.data[tgt->target];
-    MPCopyEntry *ents = (MPCopyEntry *)calloc(tgt->arg_count, sizeof(MPCopyEntry));
-    if (!ents) abort();
-    uint32_t n = 0u;
-    for (uint32_t i = 0u; i < tgt->arg_count; ++i) {
-        PirValueId pv = tb->params.data[i];
-        MVReg dst = c->val_vreg[pv];
-        const PirOperand *arg = &tgt->args[i];
-        if (arg->kind == PIR_OPER_IMM_INT) {
-            ents[n].dst        = dst;
-            ents[n].src        = MVREG_NONE;
-            ents[n].rclass     = MREG_CLASS_GP;
-            ents[n].byte_size  = 2u;
-            ents[n].src_is_imm = true;
-            ents[n].imm_bits   = (uint64_t)eval_imm_u16(arg);
-            n++;
-        } else {
-            MVReg src = mat_op(c, arg, loc);
-            if (src != dst) {
-                ents[n].dst       = dst;
-                ents[n].src       = src;
-                ents[n].rclass    = MREG_CLASS_GP;
-                ents[n].byte_size = 2u;
-                n++;
-            }
-        }
-    }
-    if (n > 0u) {
-        uint32_t pid = mfunc_add_pcopy(c->mf, ents, n);
-        MInst pc = minst_make(MI_PCOPY, 2u, loc);
-        pc.aux_id = pid;
-        emit(c, pc);
-    }
-    free(ents);
+static MVReg mat_op_cb(void *ctx, const PirOperand *op, uint32_t loc) {
+    return mat_op((MspISelCtx *)ctx, op, loc);
+}
+
+static void emit_branch_pcopy(MspISelCtx *c, const PirBranchTarget *bt, uint32_t loc) {
+    pir_isel_emit_branch_pcopy(c->mf, c->fn, c->cur_mblk, c->val_vreg, bt, loc, mat_op_cb, c);
 }
 
 /* =========================================================================
@@ -557,7 +523,7 @@ static void isel_inst(MspISelCtx *c, const PirInst *inst) {
                 emit_sym_addr(c, dst, inst->operands[0].u.sym.name,
                               inst->operands[0].u.sym.offset, loc);
             } else {
-                emit_li(c, dst, eval_imm_u16(&inst->operands[0]), loc);
+                emit_li(c, dst, pir_isel_eval_imm_u16(&inst->operands[0]), loc);
             }
             return;
         }
@@ -645,7 +611,7 @@ static void isel_inst(MspISelCtx *c, const PirInst *inst) {
             MVReg dst  = c->val_vreg[inst->results[0]];
             MVReg base = mat_op(c, &inst->operands[0], loc);
             if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
-                int16_t off = (int16_t)eval_imm_u16(&inst->operands[1]);
+                int16_t off = (int16_t)pir_isel_eval_imm_u16(&inst->operands[1]);
                 if (off == 0) {
                     emit_copy(c, dst, base, loc);
                 } else {
@@ -880,7 +846,7 @@ static void isel_inst(MspISelCtx *c, const PirInst *inst) {
                 al.op_count = 3u;
                 al.ops[0] = mop_vreg_def(dst);
                 al.ops[1] = mop_vreg_use(lhs);
-                al.ops[2] = mop_imm((int64_t)eval_imm_u16(&inst->operands[1]));
+                al.ops[2] = mop_imm((int64_t)pir_isel_eval_imm_u16(&inst->operands[1]));
                 emit(c, al);
             } else {
                 MVReg rhs = mat_op(c, &inst->operands[1], loc);
@@ -913,7 +879,7 @@ static void isel_inst(MspISelCtx *c, const PirInst *inst) {
                 emit_trap_if_cmp(c, amt, lim, MCOND_CS, loc);
             }
             if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
-                uint16_t s = eval_imm_u16(&inst->operands[1]) & (bw - 1u);
+                uint16_t s = pir_isel_eval_imm_u16(&inst->operands[1]) & (bw - 1u);
                 if (s == 0u) {
                     emit_copy(c, dst, lhs, loc);
                 } else {

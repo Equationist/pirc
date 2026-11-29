@@ -25,19 +25,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct {
-    uint32_t id;
-    uint8_t  width; /* 4 or 8 */
-    uint64_t bits;
-} M68kConstPoolEntry;
-
-typedef struct {
-    M68kConstPoolEntry *entries;
-    uint32_t            len;
-    uint32_t            cap;
-    uint32_t            next_id;
-} M68kConstPool;
-
 static const char *m68k_reg_name(MPReg r) {
     static const char *const D_NAMES[8] = {
         "%d0", "%d1", "%d2", "%d3", "%d4", "%d5", "%d6", "%d7"
@@ -86,25 +73,8 @@ static const char *m68k_size_sfx(uint8_t w) {
     return "l";
 }
 
-static uint32_t m68k_pool_add(M68kConstPool *pool, uint8_t width, uint64_t bits) {
-    for (uint32_t i = 0u; i < pool->len; ++i) {
-        if (pool->entries[i].width == width && pool->entries[i].bits == bits) {
-            return pool->entries[i].id;
-        }
-    }
-    if (pool->len == pool->cap) {
-        uint32_t ncap = pool->cap ? pool->cap * 2u : 16u;
-        pool->entries = (M68kConstPoolEntry *)realloc(
-            pool->entries, (size_t)ncap * sizeof(M68kConstPoolEntry));
-        if (!pool->entries) abort();
-        pool->cap = ncap;
-    }
-    uint32_t id = pool->next_id++;
-    pool->entries[pool->len].id    = id;
-    pool->entries[pool->len].width = width;
-    pool->entries[pool->len].bits  = bits;
-    pool->len++;
-    return id;
+static inline uint32_t m68k_pool_add(PirConstPool *pool, uint8_t width, uint64_t bits) {
+    return pir_const_pool_add(pool, bits, width);
 }
 
 static void emit_movem_reglist(FILE *out, uint32_t mask, bool is_fp) {
@@ -230,7 +200,7 @@ static void emit_shift_reg(FILE *out, const char *mnem, MPReg dst, MPReg lhs, MP
 }
 
 static void emit_inst_m68k(FILE *out, const MFunc *mf, uint32_t func_id,
-                           const MInst *ins, M68kConstPool *pool, uint32_t *lbl_seq) {
+                           const MInst *ins, PirConstPool *pool, uint32_t *lbl_seq) {
     switch ((int)ins->op) {
         case MI_T2_LI: {
             MPReg d = ins->ops[0].u.preg;
@@ -983,41 +953,23 @@ static void emit_inst_m68k(FILE *out, const MFunc *mf, uint32_t func_id,
             fprintf(out, "    illegal\n");
             break;
 
+        case MI_NOP:
+            break;
+
         default:
             (void)mf;
-            break;
+            pir_asm_unexpected_op("m68k", ins->op);
     }
 }
 
-typedef struct {
-    FILE                *out;
-    const PirTargetSpec *target;
-} M68kAsmCtx;
-
 static bool m68k_needs_sym_quote(const char *name) {
-    if (!name || !name[0]) return true;
-    static const char *const RESERVED[] = {
-        "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7",
-        "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7",
-        "sp", "fp", "pc", "sr", "ccr",
-        "fp0", "fp1", "fp2", "fp3", "fp4", "fp5", "fp6", "fp7"
-    };
-    for (size_t i = 0u; i < sizeof(RESERVED) / sizeof(RESERVED[0]); ++i) {
-        if (strcmp(name, RESERVED[i]) == 0) return true;
-    }
+    /* M68k GAS syntax prefixes all registers with '%', so bare symbol names never collide. */
+    (void)name;
     return false;
 }
 
-static bool m68k_emit_header(PirCodeEmitter *em, const PirModule *mod,
-                             const PirTargetSpec *target) {
-    M68kAsmCtx *ctx = (M68kAsmCtx *)em->ctx;
-    (void)target;
-    pir_asm_emit_dwarf_files(ctx->out, mod);
-    return true;
-}
-
 static bool m68k_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
-    M68kAsmCtx *ctx = (M68kAsmCtx *)em->ctx;
+    PirAsmBaseCtx *ctx = (PirAsmBaseCtx *)em->ctx;
     FILE *out = ctx->out;
     const PirTargetSpec *target = ctx->target;
     const PirFunction *fn = mf->pir_fn;
@@ -1027,11 +979,13 @@ static bool m68k_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
                                    PIR_GSEG_DATA, false, false, true);
     fprintf(out, ".p2align 1\n");
     pir_asm_emit_linkage(out, target, fn->linkage, fn->name, m68k_needs_sym_quote);
-    fprintf(out, ".type %s, @function\n", fn->name);
-    fprintf(out, "%s:\n", fn->name);
+    fputs(".type ", out);
+    pir_asm_emit_sym(out, target, fn->name, NULL, m68k_needs_sym_quote);
+    fputs(", @function\n", out);
+    pir_asm_emit_sym(out, target, fn->name, NULL, m68k_needs_sym_quote);
+    fputs(":\n", out);
 
-    M68kConstPool pool;
-    memset(&pool, 0, sizeof(pool));
+    PirConstPool pool = {0};
     uint32_t lbl_seq = 0u;
 
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
@@ -1042,20 +996,24 @@ static bool m68k_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
         }
     }
 
-    fprintf(out, ".size %s, .-%s\n\n", fn->name, fn->name);
+    fputs(".size ", out);
+    pir_asm_emit_sym(out, target, fn->name, NULL, m68k_needs_sym_quote);
+    fputs(", .-", out);
+    pir_asm_emit_sym(out, target, fn->name, NULL, m68k_needs_sym_quote);
+    fputs("\n\n", out);
 
     /* Emit floating-point literal pool & jump tables into .rodata (big-endian word order). */
     if (pool.len > 0u || mf->jtables.len > 0u) {
         fprintf(out, ".section .rodata\n");
         for (uint32_t i = 0u; i < pool.len; ++i) {
             fprintf(out, ".p2align 2\n");
-            fprintf(out, ".Lfc_%u_%u:\n", func_id, pool.entries[i].id);
-            if (pool.entries[i].width == 4u) {
-                uint32_t w = (uint32_t)(pool.entries[i].bits & 0xFFFFFFFFu);
+            fprintf(out, ".Lfc_%u_%u:\n", func_id, i);
+            if (pool.data[i].width == 4u) {
+                uint32_t w = (uint32_t)(pool.data[i].bits & 0xFFFFFFFFu);
                 fprintf(out, "    .long 0x%08" PRIx32 "\n", w);
             } else {
-                uint32_t hi = (uint32_t)((pool.entries[i].bits >> 32u) & 0xFFFFFFFFu);
-                uint32_t lo = (uint32_t)(pool.entries[i].bits & 0xFFFFFFFFu);
+                uint32_t hi = (uint32_t)((pool.data[i].bits >> 32u) & 0xFFFFFFFFu);
+                uint32_t lo = (uint32_t)(pool.data[i].bits & 0xFFFFFFFFu);
                 fprintf(out, "    .long 0x%08" PRIx32 ", 0x%08" PRIx32 "\n", hi, lo);
             }
         }
@@ -1070,31 +1028,20 @@ static bool m68k_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
         fprintf(out, "\n");
     }
 
-    free(pool.entries);
+    pir_const_pool_free(&pool);
     return true;
 }
 
-static bool m68k_emit_globals(PirCodeEmitter *em, const PirModule *mod,
-                              const PirTargetSpec *target) {
-    M68kAsmCtx *ctx = (M68kAsmCtx *)em->ctx;
-    return pir_asm_emit_globals(ctx->out, mod, target, m68k_needs_sym_quote);
-}
-
-static bool m68k_emit_footer(PirCodeEmitter *em, const PirModule *mod,
-                             const PirTargetSpec *target) {
-    M68kAsmCtx *ctx = (M68kAsmCtx *)em->ctx;
-    return pir_asm_emit_module_footer(ctx->out, mod, target);
-}
-
 void pir_m68k_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target) {
-    M68kAsmCtx *ctx = (M68kAsmCtx *)calloc(1u, sizeof(M68kAsmCtx));
+    PirAsmBaseCtx *ctx = (PirAsmBaseCtx *)calloc(1u, sizeof(PirAsmBaseCtx));
     if (!ctx) abort();
-    ctx->out    = out;
-    ctx->target = target;
+    ctx->out         = out;
+    ctx->target      = target;
+    ctx->needs_quote = m68k_needs_sym_quote;
 
     em->ctx                = ctx;
-    em->emit_module_header = m68k_emit_header;
+    em->emit_module_header = pir_asm_std_emit_header;
     em->emit_function      = m68k_emit_function;
-    em->emit_globals       = m68k_emit_globals;
-    em->emit_module_footer = m68k_emit_footer;
+    em->emit_globals       = pir_asm_std_emit_globals;
+    em->emit_module_footer = pir_asm_std_emit_footer;
 }

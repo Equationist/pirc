@@ -22,23 +22,10 @@
  */
 
 #include "backend/backend.h"
+#include "backend/isel_common.h"
 
 #include <stdlib.h>
 #include <string.h>
-
-static uint64_t align_up_u64(uint64_t v, uint64_t al) {
-    if (al <= 1u) return v;
-    return (v + al - 1u) & ~(al - 1u);
-}
-
-static uint32_t popcount_u32(uint32_t x) {
-    uint32_t c = 0u;
-    while (x != 0u) {
-        c += (x & 1u);
-        x >>= 1u;
-    }
-    return c;
-}
 
 static bool m68k_is_fp_preg(MPReg p) {
     return p >= 32u && p < 40u;
@@ -90,8 +77,8 @@ bool pir_m68k_frame_lower(MFunc *mf, PirDiag *diag) {
     /* 2. Compute saved callee-saved GP (%d2..%d7) and FP (%fp2..%fp7) masks. */
     uint32_t gp_mask = mf->used_callee_gp_mask & 0x00FCu; /* bits 2..7 => d2..d7 */
     uint32_t fp_mask = mf->used_callee_fp_mask & 0x00FCu; /* bits 2..7 => fp2..fp7 */
-    uint64_t gp_saved_bytes = (uint64_t)popcount_u32(gp_mask) * 4u;
-    uint64_t fp_saved_bytes = (uint64_t)popcount_u32(fp_mask) * 12u; /* 68040 extended = 12B */
+    uint64_t gp_saved_bytes = (uint64_t)pir_frame_popcount_u32(gp_mask) * 4u;
+    uint64_t fp_saved_bytes = (uint64_t)pir_frame_popcount_u32(fp_mask) * 12u; /* 68040 extended = 12B */
     uint64_t saved_bytes    = gp_saved_bytes + fp_saved_bytes;
 
     /* 3. Assign negative %a6 offsets to all local allocas & spill slots below saved regs. */
@@ -101,10 +88,10 @@ bool pir_m68k_frame_lower(MFunc *mf, PirDiag *diag) {
         uint64_t al = sl->align > 0u ? (uint64_t)sl->align : 4u;
         if (al > 4u) al = 4u; /* Over-aligned (>4B) allocas are dynamically aligned in lower.c */
         uint64_t sz = sl->size > 0u ? sl->size : 1u;
-        cur = align_up_u64(cur + sz, al);
+        cur = pir_frame_align_up_u64(cur + sz, al);
         sl->fp_offset = -(int64_t)(saved_bytes + cur);
     }
-    uint64_t local_sz = align_up_u64(cur, 4u);
+    uint64_t local_sz = pir_frame_align_up_u64(cur, 4u);
     mf->local_frame_size = local_sz;
 
     /* Offset from %a6 (FP) to caller's first outgoing stack argument:

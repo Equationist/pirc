@@ -17,13 +17,10 @@
  */
 
 #include "backend/backend.h"
+#include "backend/isel_common.h"
 
 #include <stdlib.h>
 #include <string.h>
-
-static uint64_t align_up_u64(uint64_t v, uint64_t al) {
-    return (v + al - 1u) & ~(al - 1u);
-}
 
 static bool fits_simm12(int64_t v) {
     return v >= -2048 && v <= 2047;
@@ -137,7 +134,7 @@ bool pir_rv32_frame_lower(MFunc *mf, PirDiag *diag) {
             cs_gp_off[i] = -(int64_t)cur_neg;
         }
         if (n_cs_fp > 0u) {
-            cur_neg = align_up_u64(cur_neg, 8u);
+            cur_neg = pir_frame_align_up_u64(cur_neg, 8u);
             for (uint32_t i = 0u; i < n_cs_fp; ++i) {
                 cur_neg += 8u;
                 cs_fp_off[i] = -(int64_t)cur_neg;
@@ -146,13 +143,13 @@ bool pir_rv32_frame_lower(MFunc *mf, PirDiag *diag) {
         for (uint32_t s = 0u; s < mf->slots.len; ++s) {
             uint64_t al = mf->slots.data[s].align > 0u ? mf->slots.data[s].align : 1u;
             if (al > 16u) al = 16u;
-            cur_neg = align_up_u64(cur_neg + mf->slots.data[s].size, al);
+            cur_neg = pir_frame_align_up_u64(cur_neg + mf->slots.data[s].size, al);
             mf->slots.data[s].fp_offset = -(int64_t)cur_neg;
         }
     }
 
     uint64_t static_out = mf->has_alloca_dyn ? 0u : mf->max_out_args_bytes;
-    uint64_t total_frame = need_frame ? align_up_u64(cur_neg + static_out, 16u) : 0u;
+    uint64_t total_frame = need_frame ? pir_frame_align_up_u64(cur_neg + static_out, 16u) : 0u;
     mf->local_frame_size = total_frame;
 
     /* Rewrite every block: expand pseudo-ops, insert prologue in blk 0, epilogue before MI_RV32_RET. */

@@ -4,14 +4,11 @@
  */
 
 #include "backend/backend.h"
+#include "backend/isel_common.h"
 
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
-
-static uint64_t align_up_u64(uint64_t v, uint64_t al) {
-    return (v + al - 1u) & ~(al - 1u);
-}
 
 static bool fits_i32(int64_t v) {
     return v >= INT32_MIN && v <= INT32_MAX;
@@ -165,7 +162,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
 
     int64_t cs_fp_off[16];
     if (n_cs_fp > 0u) {
-        cur = align_up_u64(cur, 16u);
+        cur = pir_frame_align_up_u64(cur, 16u);
         for (uint32_t i = 0u; i < n_cs_fp; ++i) {
             cur += 16u;
             cs_fp_off[i] = -(int64_t)cur;
@@ -173,7 +170,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
     }
 
     if (is_sysv_va) {
-        cur = align_up_u64(cur, 16u);
+        cur = pir_frame_align_up_u64(cur, 16u);
         cur += 176u; /* 48B GP (rdi,rsi,rdx,rcx,r8,r9) + 128B XMM (xmm0..xmm7) */
         mf->x64_reg_save_off = -(int64_t)cur;
     }
@@ -186,7 +183,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
             uint32_t al = mf->slots.data[s].align;
             if (al < 1u) al = 1u;
             cur += sz;
-            cur = align_up_u64(cur, (uint64_t)al);
+            cur = pir_frame_align_up_u64(cur, (uint64_t)al);
             mf->slots.data[s].fp_offset = -(int64_t)cur;
         }
     }
@@ -195,7 +192,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
     bool need_vla_out_realign = (mf->has_alloca_dyn && mf->max_out_args_align > 16u);
     if (need_vla_out_realign) {
         cur += 8u;
-        cur = align_up_u64(cur, 8u);
+        cur = pir_frame_align_up_u64(cur, 8u);
         vla_out_sp_off = -(int64_t)cur;
     }
 
@@ -205,11 +202,11 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
 
     uint32_t out_al = (mf->max_out_args_align > 16u) ? mf->max_out_args_align : 16u;
     if (!mf->has_alloca_dyn && mf->max_out_args_bytes > 0u) {
-        cur = align_up_u64(cur, 16u);
-        cur += align_up_u64(mf->max_out_args_bytes, (uint64_t)out_al);
+        cur = pir_frame_align_up_u64(cur, 16u);
+        cur += pir_frame_align_up_u64(mf->max_out_args_bytes, (uint64_t)out_al);
     }
 
-    mf->local_frame_size = align_up_u64(cur, 16u);
+    mf->local_frame_size = pir_frame_align_up_u64(cur, 16u);
     int probe_mode = is_darwin ? ((mf->local_frame_size >= 4096u) ? 1 : 0)
                    : is_win64  ? ((mf->local_frame_size >= 4096u) ? 3 : 0)
                                : ((mf->local_frame_size >= 4096u) ? 2 : 0);
@@ -366,7 +363,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
             if (ins.op == MI_CALL_ADJ_DOWN) {
                 if (mf->has_alloca_dyn) {
                     if (need_vla_out_realign) {
-                        uint64_t bytes = align_up_u64((uint64_t)ins.ops[0].u.imm, (uint64_t)out_al);
+                        uint64_t bytes = pir_frame_align_up_u64((uint64_t)ins.ops[0].u.imm, (uint64_t)out_al);
                         MInst gsp = minst_make(MI_X64_MOV_RSP, 8u, loc);
                         gsp.aux_id = 0u; gsp.op_count = 1u; gsp.ops[0] = mop_preg_def(X64_SCRATCH_GP0);
                         PIR_VEC_PUSH(&out, gsp);
@@ -379,7 +376,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                         al_sp.ops[1]   = mop_imm(-(int64_t)out_al);
                         PIR_VEC_PUSH(&out, al_sp);
                     } else {
-                        uint64_t bytes = align_up_u64((uint64_t)ins.ops[0].u.imm, 16u);
+                        uint64_t bytes = pir_frame_align_up_u64((uint64_t)ins.ops[0].u.imm, 16u);
                         emit_x64_sp_adjust(&out, true, bytes, 0, win_chkstk_sym, loc);
                     }
                 }
@@ -394,7 +391,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                         ssp.aux_id = 1u; ssp.op_count = 1u; ssp.ops[0] = mop_preg_use(X64_SCRATCH_GP0);
                         PIR_VEC_PUSH(&out, ssp);
                     } else {
-                        uint64_t bytes = align_up_u64((uint64_t)ins.ops[0].u.imm, 16u);
+                        uint64_t bytes = pir_frame_align_up_u64((uint64_t)ins.ops[0].u.imm, 16u);
                         emit_x64_sp_adjust(&out, false, bytes, 0, win_chkstk_sym, loc);
                     }
                 }
@@ -408,7 +405,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                      * slots 0..3 are homed at [rbp+16..40], overflow stack args follow at [rbp+48..]. */
                     uint64_t va_off = (mf->va_fixed_gp < 4u)
                                       ? ((uint64_t)mf->va_fixed_gp * 8u)
-                                      : align_up_u64(mf->va_fixed_stack_bytes, 8u);
+                                      : pir_frame_align_up_u64(mf->va_fixed_stack_bytes, 8u);
                     emit_x64_lea_off(&out, tmp, X64_RBP, 16 + (int64_t)va_off, loc);
                     emit_x64_mem(&out, false, tmp, ap_ptr, 0, 8u, false, tmp, loc);
                     continue;
@@ -421,7 +418,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                  */
                 uint32_t gp_off = (mf->va_fixed_gp < 6u ? mf->va_fixed_gp : 6u) * 8u;
                 uint32_t fp_off = 48u + (mf->va_fixed_fp < 8u ? mf->va_fixed_fp : 8u) * 16u;
-                uint64_t va_stk = align_up_u64(mf->va_fixed_stack_bytes, 8u);
+                uint64_t va_stk = pir_frame_align_up_u64(mf->va_fixed_stack_bytes, 8u);
 
                 MInst m0 = minst_make(MI_X64_MOV_RI, 4u, loc);
                 m0.op_count = 2u; m0.ops[0] = mop_preg_def(tmp); m0.ops[1] = mop_imm((int64_t)gp_off);

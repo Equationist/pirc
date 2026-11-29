@@ -12,15 +12,11 @@
 
 #include "backend/backend.h"
 #include "backend/asm_common.h"
+#include "backend/isel_common.h"
 
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
-
-typedef struct {
-    FILE                *out;
-    const PirTargetSpec *target;
-} S390xAsmCtx;
 
 static bool s390x_needs_sym_quote(const char *name) {
     return name && name[0] == '.';
@@ -41,13 +37,6 @@ static const char *s390_reg_name(MPReg p) {
 }
 
 typedef struct {
-    uint64_t *vals;
-    uint8_t  *widths;
-    uint32_t  len;
-    uint32_t  cap;
-} S390ConstPool;
-
-typedef struct {
     const char *name;
     int64_t     offset;
     bool        is_tls;
@@ -59,21 +48,8 @@ typedef struct {
     uint32_t    cap;
 } S390SymPool;
 
-static uint32_t s390_const_add(S390ConstPool *cp, uint64_t val, uint8_t w) {
-    for (uint32_t i = 0u; i < cp->len; ++i) {
-        if (cp->widths[i] == w && cp->vals[i] == val) return i;
-    }
-    if (cp->len == cp->cap) {
-        uint32_t ncap = cp->cap ? cp->cap * 2u : 16u;
-        cp->vals   = (uint64_t *)realloc(cp->vals, (size_t)ncap * sizeof(uint64_t));
-        cp->widths = (uint8_t  *)realloc(cp->widths, (size_t)ncap * sizeof(uint8_t));
-        if (!cp->vals || !cp->widths) abort();
-        cp->cap = ncap;
-    }
-    uint32_t id = cp->len++;
-    cp->vals[id]   = val;
-    cp->widths[id] = w;
-    return id;
+static inline uint32_t s390_const_add(PirConstPool *cp, uint64_t val, uint8_t w) {
+    return pir_const_pool_add(cp, val, w);
 }
 
 static uint32_t s390_sym_add(S390SymPool *sp, const char *name, int64_t offset, bool is_tls) {
@@ -164,7 +140,7 @@ static uint32_t s390_fp_mask(MCond c, uint32_t unord) {
 }
 
 static void emit_inst_s390x(FILE *out, const PirTargetSpec *target, uint32_t func_id,
-                            const MInst *ins, S390ConstPool *cpool, S390SymPool *spool,
+                            const MInst *ins, PirConstPool *cpool, S390SymPool *spool,
                             uint32_t *lbl_seq) {
     switch ((int)ins->op) {
         case MI_T2_LI:
@@ -558,85 +534,76 @@ static void emit_inst_s390x(FILE *out, const PirTargetSpec *target, uint32_t fun
             const char *sn = s390_reg_name(ins->ops[1].u.preg);
             bool src_d = (ins->aux_width == 8u);
             uint8_t dw = ins->width;
+            PirFptoiMode mode = (PirFptoiMode)ins->aux_id;
+
+            if (mode == PIR_FPTOI_UNSAFE) {
+                if (ins->is_signed) {
+                    fprintf(out, "\t%s %s, 5, %s\n", src_d ? "cgdbr" : "cgebr", dn, sn);
+                } else {
+                    fprintf(out, "\t%s %s, 5, %s, 0\n", src_d ? "clgdbr" : "clgebr", dn, sn);
+                }
+                break;
+            }
+
             const char *cmpr = src_d ? "cdbr" : "cebr";
             const char *cmpm = src_d ? "cdb"  : "ceb";
+            PirFptoiBounds b = pir_isel_fptoi_bounds(ins->is_signed, dw);
+            uint64_t lo_c = b.lo_f64_bits;
+            uint64_t hi_c = b.hi_f64_bits;
+            bool lo_lt = b.lo_use_lt;
+            if (!src_d) {
+                double dlo = 0.0, dhi = 0.0;
+                memcpy(&dlo, &b.lo_f64_bits, 8u);
+                memcpy(&dhi, &b.hi_f64_bits, 8u);
+                float flo = (float)dlo, fhi = (float)dhi;
+                uint32_t u32_lo = 0u, u32_hi = 0u;
+                memcpy(&u32_lo, &flo, 4u);
+                memcpy(&u32_hi, &fhi, 4u);
+                lo_c = u32_lo;
+                hi_c = u32_hi;
+                if (ins->is_signed && dw == 4u) lo_lt = true;
+            }
 
             uint32_t l_nan = (*lbl_seq)++, l_min = (*lbl_seq)++,
                      l_max = (*lbl_seq)++, l_done = (*lbl_seq)++;
+            uint32_t cmin = s390_const_add(cpool, lo_c, src_d ? 8u : 4u);
+            uint32_t cmax = s390_const_add(cpool, hi_c, src_d ? 8u : 4u);
 
-            /* NaN -> 0 */
             fprintf(out, "\t%s %s, %s\n", cmpr, sn, sn);
             fprintf(out, "\tjgo .L%u_s%u\n", func_id, l_nan);
-
+            fprintf(out, "\tlarl %%r1, .Lfc_%u_%u\n", func_id, cmin);
+            fprintf(out, "\t%s %s, 0(%%r1)\n", cmpm, sn);
+            fprintf(out, "\t%s .L%u_s%u\n", lo_lt ? "jgl" : "jgle", func_id, l_min);
+            fprintf(out, "\tlarl %%r1, .Lfc_%u_%u\n", func_id, cmax);
+            fprintf(out, "\t%s %s, 0(%%r1)\n", cmpm, sn);
+            fprintf(out, "\tjghe .L%u_s%u\n", func_id, l_max);
             if (ins->is_signed) {
-                uint64_t min_f = 0u, max_f = 0u;
-                uint64_t min_i = 0u, max_i = 0u;
-                if (dw == 1u) {
-                    min_f = src_d ? UINT64_C(0xC060000000000000) : UINT64_C(0xC3000000);
-                    max_f = src_d ? UINT64_C(0x405FC00000000000) : UINT64_C(0x42FE0000);
-                    min_i = UINT64_C(0xFFFFFFFFFFFFFF80); max_i = 127u;
-                } else if (dw == 2u) {
-                    min_f = src_d ? UINT64_C(0xC0E0000000000000) : UINT64_C(0xC7000000);
-                    max_f = src_d ? UINT64_C(0x40DFFFC000000000) : UINT64_C(0x46FFFE00);
-                    min_i = UINT64_C(0xFFFFFFFFFFFF8000); max_i = 32767u;
-                } else if (dw == 4u) {
-                    min_f = src_d ? UINT64_C(0xC1E0000000000000) : UINT64_C(0xCF000000);
-                    max_f = src_d ? UINT64_C(0x41DFFFFFFFC00000) : UINT64_C(0x4F000000);
-                    min_i = UINT64_C(0xFFFFFFFF80000000); max_i = UINT64_C(0x7FFFFFFF);
-                } else {
-                    min_f = src_d ? UINT64_C(0xC3E0000000000000) : UINT64_C(0xDF000000);
-                    max_f = src_d ? UINT64_C(0x43E0000000000000) : UINT64_C(0x5F000000);
-                    min_i = UINT64_C(0x8000000000000000); max_i = UINT64_C(0x7FFFFFFFFFFFFFFF);
-                }
-                uint32_t cmin = s390_const_add(cpool, min_f, src_d ? 8u : 4u);
-                uint32_t cmax = s390_const_add(cpool, max_f, src_d ? 8u : 4u);
-                fprintf(out, "\tlarl %%r1, .Lfc_%u_%u\n", func_id, cmin);
-                fprintf(out, "\t%s %s, 0(%%r1)\n", cmpm, sn);
-                fprintf(out, "\tjgle .L%u_s%u\n", func_id, l_min);
-                fprintf(out, "\tlarl %%r1, .Lfc_%u_%u\n", func_id, cmax);
-                fprintf(out, "\t%s %s, 0(%%r1)\n", cmpm, sn);
-                fprintf(out, "\tjghe .L%u_s%u\n", func_id, l_max);
                 fprintf(out, "\t%s %s, 5, %s\n", src_d ? "cgdbr" : "cgebr", dn, sn);
-                fprintf(out, "\tjg .L%u_s%u\n", func_id, l_done);
-
-                fprintf(out, ".L%u_s%u:\n\tlghi %s, 0\n\tjg .L%u_s%u\n", func_id, l_nan, dn, func_id, l_done);
-                fprintf(out, ".L%u_s%u:\n", func_id, l_min);
-                emit_li64_reg(out, dn, min_i);
-                fprintf(out, "\tjg .L%u_s%u\n", func_id, l_done);
-                fprintf(out, ".L%u_s%u:\n", func_id, l_max);
-                emit_li64_reg(out, dn, max_i);
-                fprintf(out, ".L%u_s%u:\n", func_id, l_done);
             } else {
-                uint64_t max_f = 0u, max_u = 0u;
-                if (dw == 1u) {
-                    max_f = src_d ? UINT64_C(0x406FE00000000000) : UINT64_C(0x437F0000);
-                    max_u = 255u;
-                } else if (dw == 2u) {
-                    max_f = src_d ? UINT64_C(0x40EFFFE000000000) : UINT64_C(0x477FFF00);
-                    max_u = 65535u;
-                } else if (dw == 4u) {
-                    max_f = src_d ? UINT64_C(0x41EFFFFFFFE00000) : UINT64_C(0x4F800000);
-                    max_u = UINT64_C(0xFFFFFFFF);
-                } else {
-                    max_f = src_d ? UINT64_C(0x43F0000000000000) : UINT64_C(0x5F800000);
-                    max_u = UINT64_MAX;
-                }
-                uint32_t czero = s390_const_add(cpool, 0u, src_d ? 8u : 4u);
-                uint32_t cmax  = s390_const_add(cpool, max_f, src_d ? 8u : 4u);
-                fprintf(out, "\tlarl %%r1, .Lfc_%u_%u\n", func_id, czero);
-                fprintf(out, "\t%s %s, 0(%%r1)\n", cmpm, sn);
-                fprintf(out, "\tjgle .L%u_s%u\n", func_id, l_nan);
-                fprintf(out, "\tlarl %%r1, .Lfc_%u_%u\n", func_id, cmax);
-                fprintf(out, "\t%s %s, 0(%%r1)\n", cmpm, sn);
-                fprintf(out, "\tjghe .L%u_s%u\n", func_id, l_max);
                 fprintf(out, "\t%s %s, 5, %s, 0\n", src_d ? "clgdbr" : "clgebr", dn, sn);
-                fprintf(out, "\tjg .L%u_s%u\n", func_id, l_done);
-
-                fprintf(out, ".L%u_s%u:\n\tlghi %s, 0\n\tjg .L%u_s%u\n", func_id, l_nan, dn, func_id, l_done);
-                fprintf(out, ".L%u_s%u:\n", func_id, l_max);
-                emit_li64_reg(out, dn, max_u);
-                fprintf(out, ".L%u_s%u:\n", func_id, l_done);
             }
+            fprintf(out, "\tjg .L%u_s%u\n", func_id, l_done);
+
+            fprintf(out, ".L%u_s%u:\n", func_id, l_nan);
+            if (mode == PIR_FPTOI_TRAP) {
+                fprintf(out, "\t.short 0x0000\n");
+            } else {
+                fprintf(out, "\tlghi %s, 0\n\tjg .L%u_s%u\n", dn, func_id, l_done);
+            }
+            fprintf(out, ".L%u_s%u:\n", func_id, l_min);
+            if (mode == PIR_FPTOI_TRAP) {
+                fprintf(out, "\t.short 0x0000\n");
+            } else {
+                emit_li64_reg(out, dn, b.sat_min);
+                fprintf(out, "\tjg .L%u_s%u\n", func_id, l_done);
+            }
+            fprintf(out, ".L%u_s%u:\n", func_id, l_max);
+            if (mode == PIR_FPTOI_TRAP) {
+                fprintf(out, "\t.short 0x0000\n");
+            } else {
+                emit_li64_reg(out, dn, b.sat_max);
+            }
+            fprintf(out, ".L%u_s%u:\n", func_id, l_done);
             break;
         }
 
@@ -808,21 +775,16 @@ static void emit_inst_s390x(FILE *out, const PirTargetSpec *target, uint32_t fun
             fprintf(out, "\t.short 0x0000\n");
             break;
 
-        default:
+        case MI_NOP:
             break;
+
+        default:
+            pir_asm_unexpected_op("s390x", ins->op);
     }
 }
 
-static bool s390x_emit_header(PirCodeEmitter *em, const PirModule *mod,
-                              const PirTargetSpec *target) {
-    S390xAsmCtx *ctx = (S390xAsmCtx *)em->ctx;
-    (void)target;
-    pir_asm_emit_dwarf_files(ctx->out, mod);
-    return true;
-}
-
 static bool s390x_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
-    S390xAsmCtx *ctx = (S390xAsmCtx *)em->ctx;
+    PirAsmBaseCtx *ctx = (PirAsmBaseCtx *)em->ctx;
     FILE *out = ctx->out;
     const PirTargetSpec *target = ctx->target;
     const PirFunction *fn = mf->pir_fn;
@@ -832,13 +794,14 @@ static bool s390x_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
                                    PIR_GSEG_DATA, false, false, true);
     fprintf(out, "\t.p2align 3\n");
     pir_asm_emit_linkage(out, target, fn->linkage, fn->name, s390x_needs_sym_quote);
-    fprintf(out, "\t.type %s, @function\n", fn->name);
-    fprintf(out, "%s:\n", fn->name);
+    fputs("\t.type ", out);
+    pir_asm_emit_sym(out, target, fn->name, NULL, s390x_needs_sym_quote);
+    fputs(", @function\n", out);
+    pir_asm_emit_sym(out, target, fn->name, NULL, s390x_needs_sym_quote);
+    fputs(":\n", out);
 
-    S390ConstPool cpool;
-    S390SymPool   spool;
-    memset(&cpool, 0, sizeof(cpool));
-    memset(&spool, 0, sizeof(spool));
+    PirConstPool  cpool = {0};
+    S390SymPool   spool = {0};
     uint32_t lbl_seq = 0u;
 
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
@@ -849,16 +812,20 @@ static bool s390x_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
         }
     }
 
-    fprintf(out, "\t.size %s, .-%s\n\n", fn->name, fn->name);
+    fputs("\t.size ", out);
+    pir_asm_emit_sym(out, target, fn->name, NULL, s390x_needs_sym_quote);
+    fputs(", .-", out);
+    pir_asm_emit_sym(out, target, fn->name, NULL, s390x_needs_sym_quote);
+    fputs("\n\n", out);
 
     if (cpool.len > 0u || spool.len > 0u || mf->jtables.len > 0u) {
         fprintf(out, "\t.section .rodata\n");
         for (uint32_t i = 0u; i < cpool.len; ++i) {
             fprintf(out, "\t.p2align 3\n.Lfc_%u_%u:\n", func_id, i);
-            if (cpool.widths[i] == 8u) {
-                fprintf(out, "\t.quad 0x%016" PRIx64 "\n", cpool.vals[i]);
+            if (cpool.data[i].width == 8u) {
+                fprintf(out, "\t.quad 0x%016" PRIx64 "\n", cpool.data[i].bits);
             } else {
-                fprintf(out, "\t.long 0x%08" PRIx32 "\n", (uint32_t)(cpool.vals[i] & 0xFFFFFFFFu));
+                fprintf(out, "\t.long 0x%08" PRIx32 "\n", (uint32_t)(cpool.data[i].bits & 0xFFFFFFFFu));
             }
         }
         for (uint32_t i = 0u; i < spool.len; ++i) {
@@ -881,33 +848,21 @@ static bool s390x_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
         fprintf(out, "\n");
     }
 
-    free(cpool.vals);
-    free(cpool.widths);
+    pir_const_pool_free(&cpool);
     free(spool.data);
     return true;
 }
 
-static bool s390x_emit_globals(PirCodeEmitter *em, const PirModule *mod,
-                               const PirTargetSpec *target) {
-    S390xAsmCtx *ctx = (S390xAsmCtx *)em->ctx;
-    return pir_asm_emit_globals(ctx->out, mod, target, s390x_needs_sym_quote);
-}
-
-static bool s390x_emit_footer(PirCodeEmitter *em, const PirModule *mod,
-                              const PirTargetSpec *target) {
-    S390xAsmCtx *ctx = (S390xAsmCtx *)em->ctx;
-    return pir_asm_emit_module_footer(ctx->out, mod, target);
-}
-
 void pir_s390x_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target) {
-    S390xAsmCtx *ctx = (S390xAsmCtx *)calloc(1u, sizeof(S390xAsmCtx));
+    PirAsmBaseCtx *ctx = (PirAsmBaseCtx *)calloc(1u, sizeof(PirAsmBaseCtx));
     if (!ctx) abort();
-    ctx->out    = out;
-    ctx->target = target;
+    ctx->out         = out;
+    ctx->target      = target;
+    ctx->needs_quote = s390x_needs_sym_quote;
 
     em->ctx                = ctx;
-    em->emit_module_header = s390x_emit_header;
+    em->emit_module_header = pir_asm_std_emit_header;
     em->emit_function      = s390x_emit_function;
-    em->emit_globals       = s390x_emit_globals;
-    em->emit_module_footer = s390x_emit_footer;
+    em->emit_globals       = pir_asm_std_emit_globals;
+    em->emit_module_footer = pir_asm_std_emit_footer;
 }

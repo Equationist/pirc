@@ -556,7 +556,7 @@ static void emit_inst(T1AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
     const PirTargetSpec *target = ctx->target;
     const char *lp = pir_asm_lbl_pfx(target);
 
-    switch (ins->op) {
+    switch ((unsigned)ins->op) {
         case MI_NOP:
             return;
 
@@ -1042,142 +1042,8 @@ static void emit_inst(T1AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             maybe_flush_ltorg(ctx, true);
             return;
 
-        case MI_T2_VPUSH: case MI_T2_VPOP: case MI_T2_MUL_WIDE: case MI_T2_DIV:
-        case MI_T2_BITOP: case MI_T2_VLD: case MI_T2_VST: case MI_T2_VMOV_F:
-        case MI_T2_LOAD_IMM_FP: case MI_T2_VMOV_G2S: case MI_T2_VMOV_S2G:
-        case MI_T2_VMOV_G2D: case MI_T2_VMOV_D2G: case MI_T2_PACK_S2: case MI_T2_UNPACK_S:
-        case MI_T2_FADD: case MI_T2_FSUB: case MI_T2_FMUL: case MI_T2_FDIV:
-        case MI_T2_FNEG: case MI_T2_FABS: case MI_T2_FSQRT:
-        case MI_T2_FCVT_F2F: case MI_T2_FCVT_I2F: case MI_T2_FCVT_F2I:
-        case MI_T2_FCMP_SET: case MI_T2_FSELECT:
-        case MI_COPY: case MI_PCOPY: case MI_FRAME_ADDR: case MI_LOAD_SLOT: case MI_STORE_SLOT:
-        case MI_LOAD_INARG: case MI_INARG_ADDR: case MI_STORE_OUTARG: case MI_COPY_OUTARG_MEM:
-        case MI_VA_START: case MI_CALL_ADJ_DOWN: case MI_CALL_ADJ_UP:
-        case MI_A64_MOVZ: case MI_A64_MOVN: case MI_A64_MOVK: case MI_A64_MOV_RR:
-        case MI_A64_ADD_RR: case MI_A64_ADD_RI: case MI_A64_ADDS_RR: case MI_A64_ADDS_RI:
-        case MI_A64_SUB_RR: case MI_A64_SUB_RI: case MI_A64_SUBS_RR: case MI_A64_SUBS_RI:
-        case MI_A64_ADC: case MI_A64_ADCS: case MI_A64_SBC: case MI_A64_SBCS:
-        case MI_A64_MUL: case MI_A64_MADD: case MI_A64_MSUB:
-        case MI_A64_SMULL: case MI_A64_UMULL: case MI_A64_SMULH: case MI_A64_UMULH:
-        case MI_A64_SDIV: case MI_A64_UDIV:
-        case MI_A64_AND_RR: case MI_A64_ORR_RR: case MI_A64_EOR_RR:
-        case MI_A64_AND_RI: case MI_A64_ORR_RI: case MI_A64_EOR_RI: case MI_A64_MVN:
-        case MI_A64_LSL_RR: case MI_A64_LSR_RR: case MI_A64_ASR_RR: case MI_A64_ROR_RR:
-        case MI_A64_LSL_RI: case MI_A64_LSR_RI: case MI_A64_ASR_RI: case MI_A64_ROR_RI:
-        case MI_A64_CLZ: case MI_A64_RBIT: case MI_A64_REV: case MI_A64_REV16:
-        case MI_A64_SXTB: case MI_A64_SXTH: case MI_A64_SXTW: case MI_A64_UXTB: case MI_A64_UXTH:
-        case MI_A64_CMP_RR: case MI_A64_CMP_RI: case MI_A64_CMP_SXTW: case MI_A64_CMP_ASR63:
-        case MI_A64_TST_RR: case MI_A64_CSET: case MI_A64_CSEL:
-        case MI_A64_LDR: case MI_A64_LDR_REG: case MI_A64_STR: case MI_A64_STR_REG:
-        case MI_A64_LDP: case MI_A64_STP: case MI_A64_MOV_SP:
-        case MI_A64_SYM_ADDR: case MI_A64_TLS_ADDR:
-        case MI_A64_LDAR: case MI_A64_STLR: case MI_A64_DMB:
-        case MI_A64_ATOMIC_RMW: case MI_A64_ATOMIC_CAS:
-        case MI_A64_FMOV_RR: case MI_A64_FMOV_G2F: case MI_A64_FMOV_F2G:
-        case MI_A64_FADD: case MI_A64_FSUB: case MI_A64_FMUL: case MI_A64_FDIV:
-        case MI_A64_FNEG: case MI_A64_FABS: case MI_A64_FSQRT:
-        case MI_A64_FCMP: case MI_A64_FCSEL: case MI_A64_FCVT:
-        case MI_A64_SCVTF: case MI_A64_UCVTF: case MI_A64_FCVTZS: case MI_A64_FCVTZU:
-        case MI_A64_VADD: case MI_A64_VSUB: case MI_A64_VMUL:
-        case MI_A64_VAND: case MI_A64_VORR: case MI_A64_VEOR: case MI_A64_VMVN:
-        case MI_A64_VBSL: case MI_A64_VBIT:
-        case MI_A64_VFADD: case MI_A64_VFSUB: case MI_A64_VFMUL: case MI_A64_VFDIV:
-        case MI_A64_VFMIN: case MI_A64_VFMAX: case MI_A64_VFNEG:
-        case MI_A64_VCMEQ: case MI_A64_VCMGT: case MI_A64_VCMGE: case MI_A64_VCMHI: case MI_A64_VCMHS:
-        case MI_A64_VFCMEQ: case MI_A64_VFCMGT: case MI_A64_VFCMGE:
-        case MI_A64_VDUP_GP: case MI_A64_VDUP_LANE: case MI_A64_VUMOV: case MI_A64_VFMOV_LANE:
-        case MI_A64_VINS_GP: case MI_A64_VINS_LANE: case MI_A64_VSHL_S: case MI_A64_VSHL_U:
-        case MI_A64_VNEG: case MI_A64_VCNT: case MI_A64_VADDV:
-        case MI_A64_VSCVTF: case MI_A64_VUCVTF: case MI_A64_VFCVTZS: case MI_A64_VFCVTZU:
-        case MI_A64_B: case MI_A64_BCOND: case MI_A64_CBZ: case MI_A64_CBNZ:
-        case MI_A64_BL: case MI_A64_BLR: case MI_A64_SWITCH_TBL: case MI_A64_RET: case MI_A64_UDF:
-        case MI_X64_MOV_RR: case MI_X64_MOV_RI: case MI_X64_MOVSX: case MI_X64_MOVZX:
-        case MI_X64_MOV_RM: case MI_X64_MOV_RM_IDX: case MI_X64_MOV_MR: case MI_X64_MOV_MR_IDX:
-        case MI_X64_LEA: case MI_X64_LEA_IDX: case MI_X64_PUSH: case MI_X64_POP:
-        case MI_X64_MOV_RSP: case MI_X64_SYM_ADDR: case MI_X64_TLS_ADDR:
-        case MI_X64_ADD_RR: case MI_X64_ADD_RI: case MI_X64_SUB_RR: case MI_X64_SUB_RI:
-        case MI_X64_ADC_RR: case MI_X64_SBB_RR: case MI_X64_IMUL_RR: case MI_X64_IMUL_RRI:
-        case MI_X64_MUL_1: case MI_X64_IMUL_1: case MI_X64_CQO: case MI_X64_IDIV: case MI_X64_DIV:
-        case MI_X64_AND_RR: case MI_X64_AND_RI: case MI_X64_OR_RR: case MI_X64_OR_RI:
-        case MI_X64_XOR_RR: case MI_X64_XOR_RI: case MI_X64_NEG: case MI_X64_NOT:
-        case MI_X64_SHL_RI: case MI_X64_SHR_RI: case MI_X64_SAR_RI: case MI_X64_ROR_RI:
-        case MI_X64_SHL_CL: case MI_X64_SHR_CL: case MI_X64_SAR_CL: case MI_X64_ROR_CL:
-        case MI_X64_BSR: case MI_X64_BSF: case MI_X64_BSWAP:
-        case MI_X64_CMP_RR: case MI_X64_CMP_RI: case MI_X64_TEST_RR: case MI_X64_TEST_RI:
-        case MI_X64_SETCC: case MI_X64_CMOVCC:
-        case MI_X64_MFENCE: case MI_X64_ATOMIC_RMW: case MI_X64_ATOMIC_CAS:
-        case MI_X64_MOVX_RR: case MI_X64_MOVX_RM: case MI_X64_MOVX_RM_IDX:
-        case MI_X64_MOVX_MR: case MI_X64_MOVX_MR_IDX: case MI_X64_MOV_G2X: case MI_X64_MOV_X2G:
-        case MI_X64_ADDSS: case MI_X64_ADDSD: case MI_X64_SUBSS: case MI_X64_SUBSD:
-        case MI_X64_MULSS: case MI_X64_MULSD: case MI_X64_DIVSS: case MI_X64_DIVSD:
-        case MI_X64_SQRTSS: case MI_X64_SQRTSD: case MI_X64_UCOMISS: case MI_X64_UCOMISD:
-        case MI_X64_CVTSS2SD: case MI_X64_CVTSD2SS: case MI_X64_CVTSI2SS: case MI_X64_CVTSI2SD:
-        case MI_X64_CVTTSS2SI: case MI_X64_CVTTSD2SI:
-        case MI_X64_PADDB: case MI_X64_PADDW: case MI_X64_PADDD: case MI_X64_PADDQ:
-        case MI_X64_PSUBB: case MI_X64_PSUBW: case MI_X64_PSUBD: case MI_X64_PSUBQ:
-        case MI_X64_PMULLW: case MI_X64_PAND: case MI_X64_POR: case MI_X64_PXOR: case MI_X64_PANDN:
-        case MI_X64_ADDPS: case MI_X64_ADDPD: case MI_X64_SUBPS: case MI_X64_SUBPD:
-        case MI_X64_MULPS: case MI_X64_MULPD: case MI_X64_DIVPS: case MI_X64_DIVPD:
-        case MI_X64_MINPS: case MI_X64_MINPD: case MI_X64_MAXPS: case MI_X64_MAXPD:
-        case MI_X64_PCMPEQB: case MI_X64_PCMPEQW: case MI_X64_PCMPEQD:
-        case MI_X64_PCMPGTB: case MI_X64_PCMPGTW: case MI_X64_PCMPGTD:
-        case MI_X64_CMPPS: case MI_X64_CMPPD: case MI_X64_PSHUFD:
-        case MI_X64_PUNPCKLBW: case MI_X64_PUNPCKLWD: case MI_X64_PUNPCKLDQ: case MI_X64_PUNPCKLQDQ:
-        case MI_X64_CVTDQ2PS: case MI_X64_CVTTPS2DQ:
-        case MI_X64_JMP: case MI_X64_JCC: case MI_X64_CALL: case MI_X64_CALL_IND:
-        case MI_X64_SWITCH_TBL: case MI_X64_RET: case MI_X64_UD2:
-        case MI_RV32_LI: case MI_RV32_MV: case MI_RV32_SYM_ADDR: case MI_RV32_TLS_ADDR:
-        case MI_RV32_LD: case MI_RV32_ST: case MI_RV32_FLD: case MI_RV32_FST: case MI_RV32_MOV_SP:
-        case MI_RV32_ADD: case MI_RV32_ADDI: case MI_RV32_SUB:
-        case MI_RV32_MUL: case MI_RV32_MULH: case MI_RV32_MULHU:
-        case MI_RV32_DIV: case MI_RV32_DIVU: case MI_RV32_REM: case MI_RV32_REMU:
-        case MI_RV32_AND: case MI_RV32_ANDI: case MI_RV32_OR: case MI_RV32_ORI:
-        case MI_RV32_XOR: case MI_RV32_XORI:
-        case MI_RV32_SLL: case MI_RV32_SLLI: case MI_RV32_SRL: case MI_RV32_SRLI:
-        case MI_RV32_SRA: case MI_RV32_SRAI:
-        case MI_RV32_SLT: case MI_RV32_SLTI: case MI_RV32_SLTU: case MI_RV32_SLTIU:
-        case MI_RV32_SEQZ: case MI_RV32_SNEZ:
-        case MI_RV32_FENCE: case MI_RV32_ATOMIC_RMW: case MI_RV32_ATOMIC_CAS:
-        case MI_RV32_FMV_RR: case MI_RV32_FMV_W_X: case MI_RV32_FMV_X_W: case MI_RV32_LOAD_IMM_F64:
-        case MI_RV32_FADD: case MI_RV32_FSUB: case MI_RV32_FMUL: case MI_RV32_FDIV:
-        case MI_RV32_FNEG: case MI_RV32_FABS: case MI_RV32_FSQRT:
-        case MI_RV32_FEQ: case MI_RV32_FLT: case MI_RV32_FLE:
-        case MI_RV32_FCVT_S_D: case MI_RV32_FCVT_D_S:
-        case MI_RV32_FCVT_F_W: case MI_RV32_FCVT_F_WU:
-        case MI_RV32_FCVT_W_F: case MI_RV32_FCVT_WU_F:
-        case MI_RV32_J: case MI_RV32_BCC: case MI_RV32_CALL: case MI_RV32_CALL_IND:
-        case MI_RV32_SWITCH_TBL: case MI_RV32_RET: case MI_RV32_UNIMP:
-        case MI_PPC_LI: case MI_PPC_MR: case MI_PPC_SYM_ADDR: case MI_PPC_TLS_ADDR:
-        case MI_PPC_LD: case MI_PPC_ST: case MI_PPC_STWU: case MI_PPC_FLD: case MI_PPC_FST:
-        case MI_PPC_MOV_SP: case MI_PPC_MFLR: case MI_PPC_MTLR:
-        case MI_PPC_ADD: case MI_PPC_ADDI: case MI_PPC_SUB:
-        case MI_PPC_MULLW: case MI_PPC_MULHW: case MI_PPC_MULHWU:
-        case MI_PPC_DIVW: case MI_PPC_DIVWU:
-        case MI_PPC_AND: case MI_PPC_ANDI: case MI_PPC_OR: case MI_PPC_ORI:
-        case MI_PPC_XOR: case MI_PPC_XORI:
-        case MI_PPC_SLW: case MI_PPC_SLWI: case MI_PPC_SRW: case MI_PPC_SRWI:
-        case MI_PPC_SRAW: case MI_PPC_SRAWI: case MI_PPC_EXTSB: case MI_PPC_EXTSH:
-        case MI_PPC_CMPW: case MI_PPC_CMPWI: case MI_PPC_CMPLW: case MI_PPC_CMPLWI:
-        case MI_PPC_SETCC:
-        case MI_PPC_SYNC: case MI_PPC_ATOMIC_RMW: case MI_PPC_ATOMIC_CAS:
-        case MI_PPC_FMR: case MI_PPC_LOAD_IMM_FP:
-        case MI_PPC_FADD: case MI_PPC_FSUB: case MI_PPC_FMUL: case MI_PPC_FDIV:
-        case MI_PPC_FNEG: case MI_PPC_FABS: case MI_PPC_FSQRT:
-        case MI_PPC_FRSP: case MI_PPC_FCMPU: case MI_PPC_FCTIWZ:
-        case MI_PPC_B: case MI_PPC_BC: case MI_PPC_CALL: case MI_PPC_CALL_IND:
-        case MI_PPC_SWITCH_TBL: case MI_PPC_RET: case MI_PPC_TRAP:
-        case MI_AVR_LI: case MI_AVR_MOV: case MI_AVR_SYM_ADDR:
-        case MI_AVR_LD: case MI_AVR_ST: case MI_AVR_PUSH: case MI_AVR_POP:
-        case MI_AVR_IN_SP: case MI_AVR_OUT_SP: case MI_AVR_ADJ_SP:
-        case MI_AVR_ADD: case MI_AVR_ADDI: case MI_AVR_SUB: case MI_AVR_MUL: case MI_AVR_MUL_WIDE:
-        case MI_AVR_AND: case MI_AVR_ANDI: case MI_AVR_OR: case MI_AVR_ORI: case MI_AVR_XOR: case MI_AVR_XORI:
-        case MI_AVR_SHL: case MI_AVR_SHLI: case MI_AVR_SHR: case MI_AVR_SHRI: case MI_AVR_SAR: case MI_AVR_SARI:
-        case MI_AVR_SEXT8: case MI_AVR_ZEXT8: case MI_AVR_CMP_SET: case MI_AVR_SELECT:
-        case MI_AVR_ATOMIC_LD: case MI_AVR_ATOMIC_ST: case MI_AVR_ATOMIC_RMW: case MI_AVR_ATOMIC_CAS:
-        case MI_AVR_JMP: case MI_AVR_BR_NZ: case MI_AVR_BR_Z: case MI_AVR_BR_CMP:
-        case MI_AVR_CALL: case MI_AVR_ICALL: case MI_AVR_SWITCH_TBL: case MI_AVR_RET: case MI_AVR_TRAP:
-            fprintf(stderr, "pirc: Thumb-1 asm emitter encountered unsupported opcode %u\n", (unsigned)ins->op);
-            abort();
+        default:
+            pir_asm_unexpected_op("thumb1", ins->op);
     }
 }
 

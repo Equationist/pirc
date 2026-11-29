@@ -28,13 +28,10 @@
  */
 
 #include "backend/backend.h"
+#include "backend/isel_common.h"
 
 #include <stdlib.h>
 #include <string.h>
-
-static uint64_t align_up_u64(uint64_t v, uint64_t al) {
-    return (v + al - 1u) & ~(al - 1u);
-}
 
 static bool fits_simm16(int64_t v) {
     return v >= -32768 && v <= 32767;
@@ -176,7 +173,7 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
             if (al > 16u) al = 16u;
             /* Ensure 4-byte alignment minimum so DS-form ld/std never misaligns when possible */
             if (al < 4u && mf->slots.data[s].size >= 4u) al = 4u;
-            cur_neg = align_up_u64(cur_neg + mf->slots.data[s].size, al);
+            cur_neg = pir_frame_align_up_u64(cur_neg + mf->slots.data[s].size, al);
             mf->slots.data[s].fp_offset = -(int64_t)cur_neg;
         }
     }
@@ -186,7 +183,7 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
         out_area = mf->max_out_args_bytes < 64u ? 64u : mf->max_out_args_bytes;
     }
     /* ELFv2 minimum frame header is 32 bytes (0:backchain, 8:CR, 16:LR, 24:TOC). */
-    uint64_t total_frame = need_frame ? align_up_u64(cur_neg + 32u + out_area, 16u) : 0u;
+    uint64_t total_frame = need_frame ? pir_frame_align_up_u64(cur_neg + 32u + out_area, 16u) : 0u;
     mf->local_frame_size = total_frame;
 
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
@@ -348,7 +345,7 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
                     /* Reserve 32B ELFv2 header + max(64B, out_bytes), 16B-aligned, preserving backchain. */
                     uint64_t req = (uint64_t)ins.ops[0].u.imm;
                     if (req < 64u) req = 64u;
-                    int64_t adj = (int64_t)align_up_u64(32u + req, 16u);
+                    int64_t adj = (int64_t)pir_frame_align_up_u64(32u + req, 16u);
                     MInst lbc = minst_make(MI_PPC_LD, 8u, loc);
                     lbc.op_count = 3u; lbc.ops[0] = mop_preg_def(PPC_SCRATCH_GP0);
                     lbc.ops[1] = mop_preg_use(PPC_SP); lbc.ops[2] = mop_imm(0);
@@ -365,7 +362,7 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
                 if (mf->has_alloca_dyn) {
                     uint64_t req = (uint64_t)ins.ops[0].u.imm;
                     if (req < 64u) req = 64u;
-                    int64_t adj = (int64_t)align_up_u64(32u + req, 16u);
+                    int64_t adj = (int64_t)pir_frame_align_up_u64(32u + req, 16u);
                     emit_add_off(&out, PPC_SP, PPC_SP, adj, PPC_SCRATCH_GP1, loc);
                 }
                 continue;

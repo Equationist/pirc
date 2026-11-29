@@ -20,29 +20,12 @@
 
 #include "backend/asm_common.h"
 #include "backend/backend.h"
+#include "backend/isel_common.h"
 
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-typedef struct {
-    FILE                *out;
-    const PirTargetSpec *target;
-} Sparc32AsmCtx;
-
-typedef struct {
-    uint32_t id;
-    uint8_t  width; /* 4 or 8 */
-    uint64_t bits;
-} SparcConstEntry;
-
-typedef struct {
-    SparcConstEntry *entries;
-    uint32_t         len;
-    uint32_t         cap;
-    uint32_t         next_id;
-} SparcConstPool;
 
 static bool sparc_needs_sym_quote(const char *name) {
     (void)name;
@@ -99,25 +82,8 @@ static const char *sparc_cond_cc(MCond cc) {
     return "e";
 }
 
-static uint32_t pool_add(SparcConstPool *pool, uint8_t width, uint64_t bits) {
-    for (uint32_t i = 0u; i < pool->len; ++i) {
-        if (pool->entries[i].width == width && pool->entries[i].bits == bits) {
-            return pool->entries[i].id;
-        }
-    }
-    if (pool->len == pool->cap) {
-        uint32_t ncap = pool->cap ? pool->cap * 2u : 16u;
-        pool->entries = (SparcConstEntry *)realloc(
-            pool->entries, (size_t)ncap * sizeof(SparcConstEntry));
-        if (!pool->entries) abort();
-        pool->cap = ncap;
-    }
-    uint32_t id = pool->next_id++;
-    pool->entries[pool->len].id    = id;
-    pool->entries[pool->len].width = width;
-    pool->entries[pool->len].bits  = bits;
-    pool->len++;
-    return id;
+static inline uint32_t pool_add(PirConstPool *pool, uint8_t width, uint64_t bits) {
+    return pir_const_pool_add(pool, bits, width);
 }
 
 static void emit_li_reg(FILE *out, const char *dst, uint32_t val) {
@@ -160,7 +126,7 @@ static void emit_mem_op(FILE *out, const char *mnem, const char *reg, const char
 }
 
 static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t func_id,
-                              const MInst *ins, SparcConstPool *pool, uint32_t *lbl_seq) {
+                              const MInst *ins, PirConstPool *pool, uint32_t *lbl_seq) {
     switch ((int)ins->op) {
         case MI_T2_LI:
             emit_li_reg(out, sparc_reg_name(ins->ops[0].u.preg), (uint32_t)ins->ops[1].u.imm);
@@ -798,28 +764,14 @@ static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t f
                 fprintf(out, "\tfmovs %s, %s\n", sparc_fp_lo_name(s), sparc_fp_lo_name(fv));
             }
 
-            /* Exact exclusive bounds after truncation toward zero:
-             * x <= lo_excl  OR  x >= hi_excl  => out of bounds! */
-            double lo_excl = 0.0, hi_excl = 0.0;
-            uint32_t sat_lo = 0u, sat_hi = 0u;
-            if (ins->is_signed) {
-                if (iw == 1u)      { lo_excl = -129.0;        hi_excl = 128.0;        sat_lo = 0xFFFFFF80u; sat_hi = 0x7Fu; }
-                else if (iw == 2u) { lo_excl = -32769.0;      hi_excl = 32768.0;      sat_lo = 0xFFFF8000u; sat_hi = 0x7FFFu; }
-                else               { lo_excl = -2147483649.0; hi_excl = 2147483648.0; sat_lo = 0x80000000u; sat_hi = 0x7FFFFFFFu; }
-            } else {
-                lo_excl = -1.0; sat_lo = 0u;
-                if (iw == 1u)      { hi_excl = 256.0;        sat_hi = 0xFFu; }
-                else if (iw == 2u) { hi_excl = 65536.0;      sat_hi = 0xFFFFu; }
-                else               { hi_excl = 4294967296.0; sat_hi = 0xFFFFFFFFu; }
-            }
+            PirFptoiBounds b = pir_isel_fptoi_bounds(ins->is_signed, iw);
+            uint32_t sat_lo  = (uint32_t)b.sat_min;
+            uint32_t sat_hi  = (uint32_t)b.sat_max;
 
             uint32_t l_done = (*lbl_seq)++;
             if (mode == 1u || mode == 2u) {
-                uint64_t lo_bits = 0u, hi_bits = 0u;
-                memcpy(&lo_bits, &lo_excl, 8u);
-                memcpy(&hi_bits, &hi_excl, 8u);
-                uint32_t cid_lo = pool_add(pool, 8u, lo_bits);
-                uint32_t cid_hi = pool_add(pool, 8u, hi_bits);
+                uint32_t cid_lo = pool_add(pool, 8u, b.lo_f64_bits);
+                uint32_t cid_hi = pool_add(pool, 8u, b.hi_f64_bits);
 
                 uint32_t l_nan = (*lbl_seq)++;
                 uint32_t l_lo  = (*lbl_seq)++;
@@ -1083,21 +1035,16 @@ static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t f
             fprintf(out, "\tunimp 0\n");
             break;
 
-        default:
+        case MI_NOP:
             break;
+
+        default:
+            pir_asm_unexpected_op("sparc32", ins->op);
     }
 }
 
-static bool sparc32_emit_header(PirCodeEmitter *em, const PirModule *mod,
-                                const PirTargetSpec *target) {
-    Sparc32AsmCtx *ctx = (Sparc32AsmCtx *)em->ctx;
-    (void)target;
-    pir_asm_emit_dwarf_files(ctx->out, mod);
-    return true;
-}
-
 static bool sparc32_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
-    Sparc32AsmCtx *ctx = (Sparc32AsmCtx *)em->ctx;
+    PirAsmBaseCtx *ctx = (PirAsmBaseCtx *)em->ctx;
     FILE *out = ctx->out;
     const PirTargetSpec *target = ctx->target;
     const PirFunction *fn = mf->pir_fn;
@@ -1107,11 +1054,13 @@ static bool sparc32_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
                                    PIR_GSEG_DATA, false, false, true);
     fprintf(out, "\t.p2align 2\n");
     pir_asm_emit_linkage(out, target, fn->linkage, fn->name, sparc_needs_sym_quote);
-    fprintf(out, "\t.type %s, @function\n", fn->name);
-    fprintf(out, "%s:\n", fn->name);
+    fputs("\t.type ", out);
+    pir_asm_emit_sym(out, target, fn->name, NULL, sparc_needs_sym_quote);
+    fputs(", @function\n", out);
+    pir_asm_emit_sym(out, target, fn->name, NULL, sparc_needs_sym_quote);
+    fputs(":\n", out);
 
-    SparcConstPool pool;
-    memset(&pool, 0, sizeof(pool));
+    PirConstPool pool = {0};
     uint32_t lbl_seq = 0u;
 
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
@@ -1122,19 +1071,23 @@ static bool sparc32_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
         }
     }
 
-    fprintf(out, "\t.size %s, .-%s\n\n", fn->name, fn->name);
+    fputs("\t.size ", out);
+    pir_asm_emit_sym(out, target, fn->name, NULL, sparc_needs_sym_quote);
+    fputs(", .-", out);
+    pir_asm_emit_sym(out, target, fn->name, NULL, sparc_needs_sym_quote);
+    fputs("\n\n", out);
 
     if (pool.len > 0u || mf->jtables.len > 0u) {
         fprintf(out, "\t.section .rodata\n");
         for (uint32_t i = 0u; i < pool.len; ++i) {
             fprintf(out, "\t.p2align 3\n");
-            fprintf(out, ".Lfc_%u_%u:\n", func_id, pool.entries[i].id);
-            if (pool.entries[i].width == 4u) {
-                uint32_t w = (uint32_t)(pool.entries[i].bits & 0xFFFFFFFFu);
+            fprintf(out, ".Lfc_%u_%u:\n", func_id, i);
+            if (pool.data[i].width == 4u) {
+                uint32_t w = (uint32_t)(pool.data[i].bits & 0xFFFFFFFFu);
                 fprintf(out, "\t.word 0x%08" PRIx32 "\n", w);
             } else {
-                uint32_t hi = (uint32_t)((pool.entries[i].bits >> 32u) & 0xFFFFFFFFu);
-                uint32_t lo = (uint32_t)(pool.entries[i].bits & 0xFFFFFFFFu);
+                uint32_t hi = (uint32_t)((pool.data[i].bits >> 32u) & 0xFFFFFFFFu);
+                uint32_t lo = (uint32_t)(pool.data[i].bits & 0xFFFFFFFFu);
                 fprintf(out, "\t.word 0x%08" PRIx32 ", 0x%08" PRIx32 "\n", hi, lo);
             }
         }
@@ -1149,31 +1102,20 @@ static bool sparc32_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
         fprintf(out, "\n");
     }
 
-    free(pool.entries);
+    pir_const_pool_free(&pool);
     return true;
 }
 
-static bool sparc32_emit_globals(PirCodeEmitter *em, const PirModule *mod,
-                                 const PirTargetSpec *target) {
-    Sparc32AsmCtx *ctx = (Sparc32AsmCtx *)em->ctx;
-    return pir_asm_emit_globals(ctx->out, mod, target, sparc_needs_sym_quote);
-}
-
-static bool sparc32_emit_footer(PirCodeEmitter *em, const PirModule *mod,
-                                const PirTargetSpec *target) {
-    Sparc32AsmCtx *ctx = (Sparc32AsmCtx *)em->ctx;
-    return pir_asm_emit_module_footer(ctx->out, mod, target);
-}
-
 void pir_sparc32_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target) {
-    Sparc32AsmCtx *ctx = (Sparc32AsmCtx *)calloc(1u, sizeof(Sparc32AsmCtx));
+    PirAsmBaseCtx *ctx = (PirAsmBaseCtx *)calloc(1u, sizeof(PirAsmBaseCtx));
     if (!ctx) abort();
-    ctx->out    = out;
-    ctx->target = target;
+    ctx->out         = out;
+    ctx->target      = target;
+    ctx->needs_quote = sparc_needs_sym_quote;
 
     em->ctx                = ctx;
-    em->emit_module_header = sparc32_emit_header;
+    em->emit_module_header = pir_asm_std_emit_header;
     em->emit_function      = sparc32_emit_function;
-    em->emit_globals       = sparc32_emit_globals;
-    em->emit_module_footer = sparc32_emit_footer;
+    em->emit_globals       = pir_asm_std_emit_globals;
+    em->emit_module_footer = pir_asm_std_emit_footer;
 }

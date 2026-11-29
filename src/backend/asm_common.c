@@ -4,6 +4,7 @@
  */
 
 #include "backend/asm_common.h"
+#include "backend/backend.h"
 
 #include <inttypes.h>
 #include <stdlib.h>
@@ -851,4 +852,138 @@ bool pir_asm_emit_module_footer(FILE *out, const PirModule *mod, const PirTarget
         fprintf(out, "\t.section .note.GNU-stack,\"\",@progbits\n");
     }
     return true;
+}
+
+void pir_asm_unexpected_op(const char *arch_name, MOpcode op) {
+    fprintf(stderr, "pirc internal error: unexpected MIR opcode %u in %s asm emitter\n",
+            (unsigned)op, arch_name);
+    abort();
+}
+
+bool pir_asm_std_emit_header(PirCodeEmitter *em, const PirModule *mod,
+                             const PirTargetSpec *target) {
+    PirAsmBaseCtx *ctx = (PirAsmBaseCtx *)em->ctx;
+    (void)target;
+    pir_asm_emit_dwarf_files(ctx->out, mod);
+    return true;
+}
+
+bool pir_asm_std_emit_globals(PirCodeEmitter *em, const PirModule *mod,
+                              const PirTargetSpec *target) {
+    PirAsmBaseCtx *ctx = (PirAsmBaseCtx *)em->ctx;
+    return pir_asm_emit_globals(ctx->out, mod, target, ctx->needs_quote);
+}
+
+bool pir_asm_std_emit_footer(PirCodeEmitter *em, const PirModule *mod,
+                             const PirTargetSpec *target) {
+    PirAsmBaseCtx *ctx = (PirAsmBaseCtx *)em->ctx;
+    return pir_asm_emit_module_footer(ctx->out, mod, target);
+}
+
+uint32_t pir_const_pool_add(PirConstPool *pool, uint64_t bits, uint8_t width) {
+    for (uint32_t i = 0u; i < pool->len; ++i) {
+        if (pool->data[i].bits == bits && pool->data[i].width == width) {
+            return i;
+        }
+    }
+    if (pool->len >= pool->cap) {
+        uint32_t ncap = pool->cap ? (pool->cap * 2u) : 16u;
+        PirConstEntry *nd = (PirConstEntry *)realloc(pool->data, (size_t)ncap * sizeof(PirConstEntry));
+        if (!nd) abort();
+        pool->data = nd;
+        pool->cap  = ncap;
+    }
+    uint32_t id = pool->len++;
+    pool->data[id].bits  = bits;
+    pool->data[id].width = width;
+    return id;
+}
+
+void pir_const_pool_free(PirConstPool *pool) {
+    free(pool->data);
+    pool->data = NULL;
+    pool->len  = 0u;
+    pool->cap  = 0u;
+}
+
+/* =========================================================================
+ * Table-Driven Top-Level Backend Driver
+ * ========================================================================= */
+
+typedef struct {
+    PirArch arch;
+    bool (*isel_func)(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
+                      const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
+    bool (*frame_lower)(MFunc *mf, PirDiag *diag);
+    void (*asm_emitter_init)(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+} PirBackendDesc;
+
+static const PirBackendDesc PIR_BACKENDS[] = {
+    { PIR_ARCH_ARM64,       pir_arm64_isel_func,   pir_arm64_frame_lower,   pir_arm64_asm_emitter_init       },
+    { PIR_ARCH_X86_64,      pir_x64_isel_func,     pir_x64_frame_lower,     pir_x64_asm_emitter_init         },
+    { PIR_ARCH_I386,        pir_i386_isel_func,    pir_i386_frame_lower,    pir_i386_asm_emitter_init        },
+    { PIR_ARCH_RV32,        pir_rv32_isel_func,    pir_rv32_frame_lower,    pir_rv32_asm_emitter_init        },
+    { PIR_ARCH_RV64,        pir_rv64_isel_func,    pir_rv64_frame_lower,    pir_rv64_asm_emitter_init        },
+    { PIR_ARCH_LOONGARCH64, pir_rv64_isel_func,    pir_rv64_frame_lower,    pir_loongarch64_asm_emitter_init },
+    { PIR_ARCH_PPC32,       pir_ppc32_isel_func,   pir_ppc32_frame_lower,   pir_ppc32_asm_emitter_init       },
+    { PIR_ARCH_PPC64,       pir_ppc64_isel_func,   pir_ppc64_frame_lower,   pir_ppc64_asm_emitter_init       },
+    { PIR_ARCH_AVR,         pir_avr_isel_func,     pir_avr_frame_lower,     pir_avr_asm_emitter_init         },
+    { PIR_ARCH_MSP430,      pir_msp430_isel_func,  pir_msp430_frame_lower,  pir_msp430_asm_emitter_init      },
+    { PIR_ARCH_M68K,        pir_m68k_isel_func,    pir_m68k_frame_lower,    pir_m68k_asm_emitter_init        },
+    { PIR_ARCH_SPARC32,     pir_sparc32_isel_func, pir_sparc32_frame_lower, pir_sparc32_asm_emitter_init     },
+    { PIR_ARCH_SPARC64,     pir_sparc64_isel_func, pir_sparc64_frame_lower, pir_sparc64_asm_emitter_init     },
+    { PIR_ARCH_MIPS32,      pir_mips32_isel_func,  pir_mips32_frame_lower,  pir_mips32_asm_emitter_init      },
+    { PIR_ARCH_MIPS64,      pir_mips64_isel_func,  pir_mips64_frame_lower,  pir_mips64_asm_emitter_init      },
+    { PIR_ARCH_S390X,       pir_s390x_isel_func,   pir_s390x_frame_lower,   pir_s390x_asm_emitter_init       },
+    { PIR_ARCH_THUMB2,      pir_thumb2_isel_func,  pir_thumb2_frame_lower,  pir_thumb2_asm_emitter_init      },
+    { PIR_ARCH_THUMB1,      pir_thumb2_isel_func,  pir_thumb2_frame_lower,  pir_thumb1_asm_emitter_init      },
+    { PIR_ARCH_ARM32,       pir_thumb2_isel_func,  pir_thumb2_frame_lower,  pir_arm32_asm_emitter_init       },
+    { PIR_ARCH_XTENSA,      pir_xtensa_isel_func,  pir_xtensa_frame_lower,  pir_xtensa_asm_emitter_init      },
+};
+
+static const PirBackendDesc *find_backend_desc(PirArch arch) {
+    for (size_t i = 0u; i < sizeof(PIR_BACKENDS) / sizeof(PIR_BACKENDS[0]); ++i) {
+        if (PIR_BACKENDS[i].arch == arch) return &PIR_BACKENDS[i];
+    }
+    return NULL;
+}
+
+bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
+                          FILE *out, PirDiag *diag) {
+    const PirBackendDesc *bd = find_backend_desc(target->arch);
+    if (!bd) {
+        pir_diag_error(diag, 0u, 0u,
+                       "native assembly emission for target '%s' is not supported",
+                       target->triple);
+        return false;
+    }
+
+    PirCodeEmitter em;
+    bd->asm_emitter_init(&em, out, target);
+
+    bool ok = em.emit_module_header(&em, mod, target);
+
+    for (uint32_t fi = 0u; fi < mod->funcs.len && ok; ++fi) {
+        const PirFunction *fn = &mod->funcs.data[fi];
+        if (!fn->is_defined) continue;
+
+        MFunc mf;
+        ok = bd->isel_func(mod, fn, fi, target, &mf, diag);
+#ifdef PIR_VERIFY_ALL
+        if (ok) ok = pir_mir_verify_pre_ra(&mf, diag);
+#endif
+        if (ok) ok = pir_regalloc_run(&mf, diag);
+#ifdef PIR_VERIFY_ALL
+        if (ok) ok = pir_mir_verify_post_ra(&mf, diag);
+#endif
+        if (ok) ok = bd->frame_lower(&mf, diag);
+        if (ok) ok = em.emit_function(&em, mod, &mf);
+        mfunc_destroy(&mf);
+    }
+
+    if (ok) ok = em.emit_globals(&em, mod, target);
+    if (ok) ok = em.emit_module_footer(&em, mod, target);
+
+    free(em.ctx);
+    return ok;
 }

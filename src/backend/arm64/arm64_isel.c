@@ -4,6 +4,7 @@
  */
 
 #include "backend/backend.h"
+#include "backend/isel_common.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -89,18 +90,6 @@ static MVecArr pir_vec_to_arr(PirVecType v) {
             return MARR_NONE;
     }
     return MARR_NONE;
-}
-
-static uint64_t eval_imm_u64(const PirOperand *op) {
-    uint64_t v = op->u.imm_int.lo;
-    if (op->u.imm_int.is_negative) {
-        v = UINT64_C(0) - v;
-    }
-    return v;
-}
-
-static uint64_t align_up_u64(uint64_t v, uint64_t al) {
-    return (v + al - 1u) & ~(al - 1u);
 }
 
 /* =========================================================================
@@ -297,7 +286,7 @@ static MVReg mat_op(ISelCtx *c, const PirOperand *op, uint32_t loc) {
         case PIR_OPER_IMM_INT: {
             uint8_t w = pir_type_vreg_bytes(op->type);
             MVReg r = new_gp(c, w);
-            emit_imm_gp(c, r, eval_imm_u64(op), w, loc);
+            emit_imm_gp(c, r, pir_isel_eval_imm_u64(op), w, loc);
             return r;
         }
         case PIR_OPER_IMM_FLOAT: {
@@ -388,7 +377,7 @@ static uint32_t build_edge_pcopy(ISelCtx *c, const PirBranchTarget *bt, uint32_t
             entries[cnt].src        = c->val_vreg[bt->args[i].u.val];
         } else if (bt->args[i].kind == PIR_OPER_IMM_INT) {
             entries[cnt].src_is_imm = true;
-            entries[cnt].imm_bits   = eval_imm_u64(&bt->args[i]);
+            entries[cnt].imm_bits   = pir_isel_eval_imm_u64(&bt->args[i]);
         } else if (bt->args[i].kind == PIR_OPER_IMM_FLOAT) {
             entries[cnt].src_is_imm = true;
             entries[cnt].imm_bits   = bt->args[i].u.imm_float.bits;
@@ -539,7 +528,7 @@ static void emit_scalar_int_cmp_flags(ISelCtx *c, const PirInst *inst, uint32_t 
             }
         } else if (inst->ty.kind == PIR_TYPE_SCALAR &&
                    (inst->ty.u.scalar == PIR_SCALAR_I8 || inst->ty.u.scalar == PIR_SCALAR_I16)) {
-            uint64_t raw = eval_imm_u64(&inst->operands[1]);
+            uint64_t raw = pir_isel_eval_imm_u64(&inst->operands[1]);
             int64_t norm = (inst->ty.u.scalar == PIR_SCALAR_I8)
                            ? (is_signed ? (int64_t)(int8_t)raw : (int64_t)(uint8_t)raw)
                            : (is_signed ? (int64_t)(int16_t)raw : (int64_t)(uint16_t)raw);
@@ -707,8 +696,8 @@ static bool try_match_ror(const PirFunction *fn, const uint32_t *val_uses,
 
     if (shr_ins->operands[1].kind == PIR_OPER_IMM_INT &&
         shl_ins->operands[1].kind == PIR_OPER_IMM_INT) {
-        uint64_t ra = eval_imm_u64(&shr_ins->operands[1]);
-        uint64_t la = eval_imm_u64(&shl_ins->operands[1]);
+        uint64_t ra = pir_isel_eval_imm_u64(&shr_ins->operands[1]);
+        uint64_t la = pir_isel_eval_imm_u64(&shl_ins->operands[1]);
         if (ra >= 1u && ra < bits && la >= 1u && la < bits && (ra + la) == bits) {
             *out_shr_id = shr_id;
             *out_shl_id = shl_id;
@@ -732,7 +721,7 @@ static bool try_match_ror(const PirFunction *fn, const uint32_t *val_uses,
                     sub_ins->operands[0].kind == PIR_OPER_IMM_INT &&
                     sub_ins->operands[1].kind == PIR_OPER_VAL &&
                     sub_ins->operands[1].u.val == nv) {
-                    uint64_t lhs = eval_imm_u64(&sub_ins->operands[0]);
+                    uint64_t lhs = pir_isel_eval_imm_u64(&sub_ins->operands[0]);
                     if (lhs == bits || lhs == 0u) {
                         *out_shr_id = shr_id;
                         *out_shl_id = shl_id;
@@ -1254,7 +1243,7 @@ static void plan_call_args(const PirTargetSpec *target,
             /* Darwin ARM64: ALL variadic arguments pass strictly on the stack (min 8B; 16B if over-aligned). */
             uint64_t al = (mb >= 16u) ? 16u : 8u;
             if (arg_aligns && arg_aligns[i] > al) al = arg_aligns[i];
-            st_off = align_up_u64(st_off, al);
+            st_off = pir_frame_align_up_u64(st_off, al);
             locs[i].is_reg    = false;
             locs[i].stack_off = (int64_t)st_off;
             if (!no_f32_prom && ty.kind == PIR_TYPE_SCALAR && ty.u.scalar == PIR_SCALAR_F32) {
@@ -1262,7 +1251,7 @@ static void plan_call_args(const PirTargetSpec *target,
                 locs[i].mem_bytes = 8u;
                 st_off += 8u;
             } else {
-                st_off += (mb > 8u) ? align_up_u64(mb, 8u) : 8u;
+                st_off += (mb > 8u) ? pir_frame_align_up_u64(mb, 8u) : 8u;
             }
             continue;
         }
@@ -1279,8 +1268,8 @@ static void plan_call_args(const PirTargetSpec *target,
                 locs[i].preg   = A64_GP(gp++);
             } else {
                 uint64_t al = 8u;
-                uint64_t sz = (mb > 8u) ? align_up_u64(mb, 8u) : 8u;
-                st_off = align_up_u64(st_off, al);
+                uint64_t sz = (mb > 8u) ? pir_frame_align_up_u64(mb, 8u) : 8u;
+                st_off = pir_frame_align_up_u64(st_off, al);
                 locs[i].is_reg    = false;
                 locs[i].stack_off = (int64_t)st_off;
                 st_off += sz;
@@ -1302,7 +1291,7 @@ static void plan_call_args(const PirTargetSpec *target,
                 uint64_t al = is_darwin ? (uint64_t)mb : (mb > 8u ? (uint64_t)mb : 8u);
                 if (arg_aligns && arg_aligns[i] > al) al = arg_aligns[i];
                 uint64_t sz = is_darwin ? (uint64_t)mb : (mb > 8u ? (uint64_t)mb : 8u);
-                st_off = align_up_u64(st_off, al);
+                st_off = pir_frame_align_up_u64(st_off, al);
                 locs[i].is_reg    = false;
                 locs[i].stack_off = (int64_t)st_off;
                 st_off += sz;
@@ -1315,7 +1304,7 @@ static void plan_call_args(const PirTargetSpec *target,
                 uint64_t al = is_darwin ? (uint64_t)mb : 8u;
                 if (arg_aligns && arg_aligns[i] > al) al = arg_aligns[i];
                 uint64_t sz = is_darwin ? (uint64_t)mb : 8u;
-                st_off = align_up_u64(st_off, al);
+                st_off = pir_frame_align_up_u64(st_off, al);
                 locs[i].is_reg    = false;
                 locs[i].stack_off = (int64_t)st_off;
                 st_off += sz;
@@ -1664,7 +1653,7 @@ static bool try_match_mem_addr(ISelCtx *c, const PirOperand *ptr_op, uint8_t wid
             const PirInst *pa = &c->fn->insts.data[vd->def_inst];
             /* Constant offset fusion: [base, #imm] (supports multi-use across blocks when fused!) */
             if (pa->operands[0].kind == PIR_OPER_VAL && pa->operands[1].kind == PIR_OPER_IMM_INT) {
-                int64_t off = (int64_t)eval_imm_u64(&pa->operands[1]);
+                int64_t off = (int64_t)pir_isel_eval_imm_u64(&pa->operands[1]);
                 bool fits = (off >= -256 && off <= 255) ||
                             (off >= 0 && width > 0u && (off % width) == 0 && (off / width) <= 4095);
                 if (fits) {
@@ -1698,7 +1687,7 @@ static bool try_match_mem_addr(ISelCtx *c, const PirOperand *ptr_op, uint8_t wid
                     c->fn->insts.data[ivd->def_inst].operands[0].kind == PIR_OPER_VAL &&
                     c->fn->insts.data[ivd->def_inst].operands[1].kind == PIR_OPER_IMM_INT &&
                     c->val_uses[idx_v] == 1u) {
-                    uint64_t sh = eval_imm_u64(&c->fn->insts.data[ivd->def_inst].operands[1]);
+                    uint64_t sh = pir_isel_eval_imm_u64(&c->fn->insts.data[ivd->def_inst].operands[1]);
                     if ((sh == 0u) || (sh < 64u && width > 1u && ((uint64_t)1u << sh) == (uint64_t)width)) {
                         sh_amt = (uint8_t)sh;
                         idx_v  = c->fn->insts.data[ivd->def_inst].operands[0].u.val;
@@ -1754,7 +1743,7 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
             if (op->kind == PIR_OPER_SYM) {
                 emit_sym_addr(c, dst0, op->u.sym.name, op->u.sym.offset, loc);
             } else if (op->kind == PIR_OPER_IMM_INT) {
-                emit_imm_gp(c, dst0, eval_imm_u64(op), pir_type_vreg_bytes(inst->ty), loc);
+                emit_imm_gp(c, dst0, pir_isel_eval_imm_u64(op), pir_type_vreg_bytes(inst->ty), loc);
             } else if (op->kind == PIR_OPER_IMM_FLOAT) {
                 uint8_t w = pir_type_vreg_bytes(inst->ty);
                 MVReg gp = new_gp(c, w);
@@ -2077,7 +2066,7 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
             }
             MVReg a = mat_op(c, &inst->operands[0], loc);
             if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
-                uint64_t imm_v = eval_imm_u64(&inst->operands[1]);
+                uint64_t imm_v = pir_isel_eval_imm_u64(&inst->operands[1]);
                 uint32_t bits = (w <= 4u) ? 32u : 64u;
                 uint64_t full = (bits == 64u) ? UINT64_MAX : ((1ULL << bits) - 1ULL);
                 if (is_arm64_bitmask_imm(imm_v, w)) {
@@ -2170,7 +2159,7 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
             }
 
             if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
-                uint64_t amt = eval_imm_u64(&inst->operands[1]) & (uint64_t)(bits - 1u);
+                uint64_t amt = pir_isel_eval_imm_u64(&inst->operands[1]) & (uint64_t)(bits - 1u);
                 if (amt == 0u) {
                     MInst cp = minst_make(MI_COPY, w, loc);
                     cp.op_count = 2u; cp.ops[0] = mop_vreg_def(dst0); cp.ops[1] = mop_vreg_use(a);
@@ -2837,8 +2826,8 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
             MVReg base = mat_op(c, &inst->operands[0], loc);
             if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
                 int64_t off = (inst->ty.u.scalar == PIR_SCALAR_I32)
-                              ? (int64_t)(int32_t)eval_imm_u64(&inst->operands[1])
-                              : (int64_t)eval_imm_u64(&inst->operands[1]);
+                              ? (int64_t)(int32_t)pir_isel_eval_imm_u64(&inst->operands[1])
+                              : (int64_t)pir_isel_eval_imm_u64(&inst->operands[1]);
                 if (off == 0) {
                     MInst cp = minst_make(MI_COPY, 8u, loc);
                     cp.op_count = 2u; cp.ops[0] = mop_vreg_def(dst0); cp.ops[1] = mop_vreg_use(base);
@@ -3404,7 +3393,7 @@ static void analyze_fusion(ISelCtx *c, const PirCfg *cfg) {
                         if (pa->op == PIR_OP_PTR_ADD &&
                             pa->operands[0].kind == PIR_OPER_VAL &&
                             pa->operands[1].kind == PIR_OPER_IMM_INT) {
-                            int64_t off = (int64_t)eval_imm_u64(&pa->operands[1]);
+                            int64_t off = (int64_t)pir_isel_eval_imm_u64(&pa->operands[1]);
                             bool fits = (off >= -256 && off <= 255) ||
                                         (off >= 0 && mb > 0u && (off % mb) == 0 && (off / mb) <= 4095);
                             if (fits) const_pa_ok_uses[pv]++;
@@ -3520,7 +3509,7 @@ static void analyze_fusion(ISelCtx *c, const PirCfg *cfg) {
                         const PirInst *pa = &fn->insts.data[vd->def_inst];
                         if (pa->op == PIR_OP_PTR_ADD && pa->operands[0].kind == PIR_OPER_VAL) {
                             if (pa->operands[1].kind == PIR_OPER_IMM_INT) {
-                                int64_t off = (int64_t)eval_imm_u64(&pa->operands[1]);
+                                int64_t off = (int64_t)pir_isel_eval_imm_u64(&pa->operands[1]);
                                 bool fits = (off >= -256 && off <= 255) ||
                                             (off >= 0 && mb > 0u && (off % mb) == 0 && (off / mb) <= 4095);
                                 if (fits) c->inst_fused[vd->def_inst] = true;
@@ -3540,7 +3529,7 @@ static void analyze_fusion(ISelCtx *c, const PirCfg *cfg) {
                                     if (sh->op == PIR_OP_SHL && (sh->flags & PIR_FLAG_TRAP) == 0u &&
                                         sh->operands[0].kind == PIR_OPER_VAL &&
                                         sh->operands[1].kind == PIR_OPER_IMM_INT) {
-                                        uint64_t amt = eval_imm_u64(&sh->operands[1]);
+                                        uint64_t amt = pir_isel_eval_imm_u64(&sh->operands[1]);
                                         if (amt == 0u || (amt < 64u && mb > 1u && ((uint64_t)1u << amt) == (uint64_t)mb)) {
                                             c->inst_fused[ivd->def_inst] = true;
                                             iv = sh->operands[0].u.val;

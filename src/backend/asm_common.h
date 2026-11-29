@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "backend/backend.h"
 #include "backend/mir.h"
 #include "ir/ir.h"
 
@@ -79,5 +80,34 @@ bool pir_asm_emit_globals(FILE *out, const PirModule *mod, const PirTargetSpec *
 
 /* Emit Mach-O DWARF CU footer + .subsections_via_symbols, or ELF .note.GNU-stack. */
 bool pir_asm_emit_module_footer(FILE *out, const PirModule *mod, const PirTargetSpec *target);
+
+/* Fail-fast diagnostic when a target asm emitter sees an unsupported MIR opcode. */
+void pir_asm_unexpected_op(const char *arch_name, MOpcode op);
+
+/* Standard emitter base context (embed as first field of arch-specific ctx or use directly). */
+typedef struct {
+    FILE                *out;
+    const PirTargetSpec *target;
+    PirAsmNeedsQuoteFn   needs_quote;
+} PirAsmBaseCtx;
+
+bool pir_asm_std_emit_header(PirCodeEmitter *em, const PirModule *mod, const PirTargetSpec *target);
+bool pir_asm_std_emit_globals(PirCodeEmitter *em, const PirModule *mod, const PirTargetSpec *target);
+bool pir_asm_std_emit_footer(PirCodeEmitter *em, const PirModule *mod, const PirTargetSpec *target);
+
+/* Reusable deduplicating literal pool for FP/integer constants. */
+typedef struct {
+    uint64_t bits;
+    uint8_t  width;
+} PirConstEntry;
+
+typedef struct {
+    PirConstEntry *data;
+    uint32_t       len;
+    uint32_t       cap;
+} PirConstPool;
+
+uint32_t pir_const_pool_add(PirConstPool *pool, uint64_t bits, uint8_t width);
+void     pir_const_pool_free(PirConstPool *pool);
 
 #endif /* PIR_BACKEND_ASM_COMMON_H */

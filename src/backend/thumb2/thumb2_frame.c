@@ -21,23 +21,10 @@
  */
 
 #include "backend/backend.h"
+#include "backend/isel_common.h"
 
 #include <stdlib.h>
 #include <string.h>
-
-static uint64_t align_up_u64(uint64_t v, uint64_t al) {
-    if (al <= 1u) return v;
-    return (v + al - 1u) & ~(al - 1u);
-}
-
-static uint32_t popcount_u32(uint32_t x) {
-    uint32_t c = 0u;
-    while (x != 0u) {
-        c += (x & 1u);
-        x >>= 1u;
-    }
-    return c;
-}
 
 static void emit_add_fp_off(MInstVec *out, MPReg dst, MPReg base, int64_t off, uint32_t loc) {
     if (off == 0) {
@@ -95,10 +82,10 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
         uint64_t al = sl->align > 0u ? (uint64_t)sl->align : 4u;
         if (al > 8u) al = 8u; /* Over-aligned (>8B) allocas are already dynamically aligned in lower.c */
         uint64_t sz = sl->size > 0u ? sl->size : 1u;
-        cur = align_up_u64(cur + sz, al);
+        cur = pir_frame_align_up_u64(cur + sz, al);
         sl->fp_offset = -(int64_t)cur;
     }
-    uint64_t local_sz = align_up_u64(cur, 8u);
+    uint64_t local_sz = pir_frame_align_up_u64(cur, 8u);
     mf->local_frame_size = local_sz;
 
     /* 2. Scan instructions to record any implicit assembler scratch usage (r11, d15).
@@ -155,7 +142,7 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
     uint64_t fp_saved_bytes = (uint64_t)fp_cnt * 8u;
 
     uint32_t gp_mask = (mf->used_callee_gp_mask & 0x0F70u) | (1u << 7u) | (1u << 14u); /* r4..r6,r8..r11 + r7 + lr */
-    if ((popcount_u32(gp_mask) & 1u) != 0u) {
+    if ((pir_frame_popcount_u32(gp_mask) & 1u) != 0u) {
         /* Keep push.w 8-byte aligned by including one extra reg (r3 fallback when all 7 callee-saved + r7 + lr are set). */
         static const uint32_t PAD_CANDS[] = { 4u, 5u, 6u, 8u, 9u, 10u, 11u, 3u };
         for (size_t k = 0u; k < sizeof(PAD_CANDS) / sizeof(PAD_CANDS[0]); ++k) {
@@ -165,7 +152,7 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
             }
         }
     }
-    uint64_t gp_saved_bytes = (uint64_t)popcount_u32(gp_mask) * 4u;
+    uint64_t gp_saved_bytes = (uint64_t)pir_frame_popcount_u32(gp_mask) * 4u;
     uint64_t va_save_bytes  = mf->is_variadic ? 16u : 0u;
 
     /* Offset from r7 (FP) to caller's first outgoing stack argument. */

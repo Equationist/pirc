@@ -21,14 +21,10 @@
  */
 
 #include "backend/backend.h"
+#include "backend/isel_common.h"
 
 #include <stdlib.h>
 #include <string.h>
-
-static uint64_t align_up_u64(uint64_t v, uint64_t al) {
-    if (al <= 1u) return v;
-    return (v + al - 1u) & ~(al - 1u);
-}
 
 static void emit_add_off(MInstVec *out, MPReg dst, MPReg base, int64_t off, uint32_t loc) {
     if (off == 0) {
@@ -90,12 +86,12 @@ bool pir_xtensa_frame_lower(MFunc *mf, PirDiag *diag) {
         uint64_t al = sl->align > 0u ? (uint64_t)sl->align : 4u;
         if (al > 16u) al = 16u;
         uint64_t sz = sl->size > 0u ? sl->size : 1u;
-        cur = align_up_u64(cur + sz, al);
+        cur = pir_frame_align_up_u64(cur + sz, al);
         sl->fp_offset = -(int64_t)cur;
     }
 
     uint64_t outarg_sz  = mf->has_alloca_dyn ? 0u : mf->max_out_args_bytes;
-    uint64_t frame_size = align_up_u64(cur + outarg_sz, 16u);
+    uint64_t frame_size = pir_frame_align_up_u64(cur + outarg_sz, 16u);
     mf->local_frame_size = frame_size;
 
     /* 3. Rewrite all blocks: prologue, frame pseudos, epilogue. */

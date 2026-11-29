@@ -4,13 +4,10 @@
  */
 
 #include "backend/backend.h"
+#include "backend/isel_common.h"
 
 #include <stdlib.h>
 #include <string.h>
-
-static uint64_t align_up_u64(uint64_t v, uint64_t al) {
-    return (v + al - 1u) & ~(al - 1u);
-}
 
 static void emit_mov_u64(MInstVec *out, MPReg dst, uint64_t val, uint32_t loc) {
     uint16_t chunks[4] = {
@@ -657,7 +654,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
     }
 
     if (is_linux_va) {
-        cur = align_up_u64(cur, 16u);
+        cur = pir_frame_align_up_u64(cur, 16u);
         mf->linux_gr_top_off = -(int64_t)cur;
         cur += 64u; /* x0..x7 save area: [gr_top - 64 .. gr_top) */
         mf->linux_vr_top_off = -(int64_t)cur;
@@ -673,18 +670,18 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
             uint32_t al = mf->slots.data[s].align;
             if (al < 1u) al = 1u;
             cur += sz;
-            cur = align_up_u64(cur, (uint64_t)al);
+            cur = pir_frame_align_up_u64(cur, (uint64_t)al);
             mf->slots.data[s].fp_offset = -(int64_t)cur;
         }
     }
 
     /* Reserve fixed outgoing call arg space below locals if no dynamic alloca. */
     if (!mf->has_alloca_dyn && mf->max_out_args_bytes > 0u) {
-        cur = align_up_u64(cur, 16u);
-        cur += align_up_u64(mf->max_out_args_bytes, 16u);
+        cur = pir_frame_align_up_u64(cur, 16u);
+        cur += pir_frame_align_up_u64(mf->max_out_args_bytes, 16u);
     }
 
-    mf->local_frame_size = align_up_u64(cur, 16u);
+    mf->local_frame_size = pir_frame_align_up_u64(cur, 16u);
     int probe_mode = is_darwin ? ((mf->local_frame_size >= 16384u) ? 1 : 0)
                    : is_win64  ? ((mf->local_frame_size >= 4096u)  ? 3 : 0)
                                : ((mf->local_frame_size >= 4096u)  ? 2 : 0);
@@ -772,14 +769,14 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
             }
             if (ins.op == MI_CALL_ADJ_DOWN) {
                 if (mf->has_alloca_dyn) {
-                    uint64_t bytes = align_up_u64((uint64_t)ins.ops[0].u.imm, 16u);
+                    uint64_t bytes = pir_frame_align_up_u64((uint64_t)ins.ops[0].u.imm, 16u);
                     emit_sp_adjust(&out, true, bytes, 0, loc);
                 }
                 continue;
             }
             if (ins.op == MI_CALL_ADJ_UP) {
                 if (mf->has_alloca_dyn) {
-                    uint64_t bytes = align_up_u64((uint64_t)ins.ops[0].u.imm, 16u);
+                    uint64_t bytes = pir_frame_align_up_u64((uint64_t)ins.ops[0].u.imm, 16u);
                     emit_sp_adjust(&out, false, bytes, 0, loc);
                 }
                 continue;
@@ -787,7 +784,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
             if (ins.op == MI_VA_START) {
                 MPReg ap_ptr = ins.ops[0].u.preg;
                 MPReg tmp = (ap_ptr == A64_SCRATCH_GP1) ? A64_SCRATCH_GP2 : A64_SCRATCH_GP1;
-                uint64_t va_off = align_up_u64(mf->va_fixed_stack_bytes, 8u);
+                uint64_t va_off = pir_frame_align_up_u64(mf->va_fixed_stack_bytes, 8u);
                 if (is_darwin) {
                     /* Darwin ARM64 va_list is a flat 8B char* cursor pointing at caller_sp + va_off */
                     emit_add_signed_off(&out, tmp, A64_FP_REG, 16 + (int64_t)va_off, tmp, loc);
