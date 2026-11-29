@@ -327,6 +327,20 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
             }
             execlp(s390_cc, s390_cc, "--target=s390x-unknown-linux-gnu", "-march=z13",
                    "-fno-pic", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
+        } else if (target && target->arch == PIR_ARCH_LOONGARCH64) {
+            const char *la_cc = getenv("PIRC_LOONGARCH64_CC");
+            if (!la_cc || !la_cc[0]) {
+                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
+                    la_cc = "/opt/homebrew/opt/llvm/bin/clang";
+                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
+                    la_cc = "/usr/local/opt/llvm/bin/clang";
+                else
+                    la_cc = "clang";
+            }
+            char target_flag[128];
+            snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
+            execlp(la_cc, la_cc, target_flag, "-mabi=lp64d", "-fno-pic",
+                   "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
         } else if (target && target->triple) {
             char target_flag[128];
             snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);

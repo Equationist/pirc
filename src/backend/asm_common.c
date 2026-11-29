@@ -214,7 +214,8 @@ static void emit_elf_section_directive(FILE *out, const PirModule *mod,
                                   (target->arch == PIR_ARCH_M68K && target->os == PIR_OS_BAREMETAL) ||
                                   ((target->arch == PIR_ARCH_SPARC32 || target->arch == PIR_ARCH_SPARC64 ||
                                     target->arch == PIR_ARCH_MIPS32 || target->arch == PIR_ARCH_MIPS64 ||
-                                    target->arch == PIR_ARCH_PPC64 || target->arch == PIR_ARCH_S390X) && target->os == PIR_OS_BAREMETAL) ||
+                                    target->arch == PIR_ARCH_PPC64 || target->arch == PIR_ARCH_S390X ||
+                                    target->arch == PIR_ARCH_LOONGARCH64) && target->os == PIR_OS_BAREMETAL) ||
                                   (target->arch == PIR_ARCH_THUMB2 && target->os == PIR_OS_BAREMETAL)));
     if (!custom_sec || custom_sec[0] == '\0') {
         if (is_func) {

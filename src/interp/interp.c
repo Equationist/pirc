@@ -1889,7 +1889,8 @@ static bool exec_function(PirInterp *it, PirFuncId func_id,
                                            !(mt && mt->no_f32_promote));
                             size_t vsz = is_f32 ? 8u : type_byte_size(va->ty, it->ptr_bytes);
                             if (vsz == 0u) vsz = slot_sz;
-                            if (is_darwin_arm64 || (it->target && it->target->arch == PIR_ARCH_RV64)) {
+                            if (is_darwin_arm64 || (it->target && (it->target->arch == PIR_ARCH_RV64 ||
+                                                                   it->target->arch == PIR_ARCH_LOONGARCH64))) {
                                 size_t al = (vsz > 8u) ? 16u : 8u;
                                 if (mt && mt->stack_align > al) al = mt->stack_align;
                                 if (al > 8u) {

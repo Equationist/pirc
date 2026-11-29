@@ -71,7 +71,8 @@ static bool build_plan(const PirModule *mod, const PirTargetSpec *target,
                 ret_type.kind == PIR_TYPE_VECTOR)) {
         /* Match i128.c & simd.c: 32-bit/16-bit targets prepend a hidden sret ptr for i128/vectors. */
         st.gp_used += 1u;
-    } else if ((target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_SPARC64 ||
+    } else if ((target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_LOONGARCH64 ||
+                target->arch == PIR_ARCH_SPARC64 ||
                 target->arch == PIR_ARCH_MIPS64 || target->arch == PIR_ARCH_PPC64 ||
                 target->arch == PIR_ARCH_S390X) &&
                ret_type.kind == PIR_TYPE_VECTOR) {
@@ -639,7 +640,8 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                     va_st.gp_used += nw;
                     if (va_st.gp_used > max_gp) va_st.gp_used = max_gp;
                 }
-            } else if ((target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_SPARC64 ||
+            } else if ((target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_LOONGARCH64 ||
+                        target->arch == PIR_ARCH_SPARC64 ||
                         target->arch == PIR_ARCH_MIPS64 || target->arch == PIR_ARCH_PPC64) &&
                        vinfo.kind == PIR_ABI_DIRECT && vinfo.reg_count > 0u) {
                 /* 64-bit LP64 variadic byval: always passed in GP registers/stack (never FP regs). */

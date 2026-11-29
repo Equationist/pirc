@@ -51,6 +51,7 @@ BACKEND_SRCS  := src/backend/mir.c src/backend/regalloc.c src/backend/asm_common
                  src/backend/mips64/mips64_asm.c \
                  src/backend/s390x/s390x_isel.c src/backend/s390x/s390x_frame.c \
                  src/backend/s390x/s390x_asm.c \
+                 src/backend/loongarch64/loongarch64_asm.c \
                  src/backend/thumb2/thumb2_isel.c src/backend/thumb2/thumb2_frame.c \
                  src/backend/thumb2/thumb2_asm.c \
                  src/backend/arm32/arm32_asm.c \
@@ -72,7 +73,7 @@ TEST_M0_SAN := $(BUILD_DIR)/test_m0_ir_san
 TEST_M1     := $(BUILD_DIR)/test_m1_cfg_dom
 TEST_M1_SAN := $(BUILD_DIR)/test_m1_cfg_dom_san
 
-.PHONY: all clean test test-m0 test-m1 test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-thumb2 test-arm32 test-i386 test-san test-roundtrip test-verifier-neg bench slimcc-pir bootstrap ada83-pir test-ada83 bench-ada83
+.PHONY: all clean test test-m0 test-m1 test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-arm32 test-i386 test-san test-roundtrip test-verifier-neg bench slimcc-pir bootstrap ada83-pir test-ada83 bench-ada83
 
 all: $(BIN)
 
@@ -193,13 +194,16 @@ test-ppc64: $(BIN_SAN)
 test-s390x: $(BIN_SAN)
 	sh tests/run_s390x_tests.sh ./$(BIN_SAN)
 
+test-loongarch64: $(BIN_SAN)
+	sh tests/run_loongarch64_tests.sh ./$(BIN_SAN)
+
 test-arm32: $(BIN_SAN)
 	sh tests/run_arm32_tests.sh ./$(BIN_SAN)
 
 test-i386: $(BIN_SAN)
 	sh tests/run_i386_tests.sh ./$(BIN_SAN)
 
-test-san: $(BIN_SAN) $(TEST_M0_SAN) $(TEST_M1_SAN) test-roundtrip test-verifier-neg test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-thumb2 test-arm32 test-i386
+test-san: $(BIN_SAN) $(TEST_M0_SAN) $(TEST_M1_SAN) test-roundtrip test-verifier-neg test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-arm32 test-i386
 	./$(TEST_M0_SAN)
 	./$(TEST_M1_SAN)
 	./$(BIN_SAN) --version
@@ -242,10 +246,11 @@ test: $(BIN) test-m0 test-m1
 	sh tests/run_mips32_tests.sh ./$(BIN)
 	sh tests/run_mips64_tests.sh ./$(BIN)
 	sh tests/run_s390x_tests.sh ./$(BIN)
+	sh tests/run_loongarch64_tests.sh ./$(BIN)
 	sh tests/run_thumb2_tests.sh ./$(BIN)
 	sh tests/run_arm32_tests.sh ./$(BIN)
 	sh tests/run_i386_tests.sh ./$(BIN)
-	@echo "ALL M0-M8 + RV32 + RV64 + PPC32 + PPC64 + AVR + MSP430 + M68K + SPARC32 + SPARC64 + MIPS32 + MIPS64 + S390X + THUMB2 + ARM32 + I386 TESTS PASSED"
+	@echo "ALL M0-M8 + RV32 + RV64 + PPC32 + PPC64 + AVR + MSP430 + M68K + SPARC32 + SPARC64 + MIPS32 + MIPS64 + S390X + LOONGARCH64 + THUMB2 + ARM32 + I386 TESTS PASSED"
 
 bench: $(BIN)
 	PIRC=./$(BIN) bash tests/benchmarks/run_benchmarks.sh
