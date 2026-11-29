@@ -398,7 +398,8 @@ static bool legalize_i64_func(PirModule *mod, const PirTargetSpec *target, PirFu
                 p0.type = t32;
                 p1.type = t32;
                 if ((target->arch == PIR_ARCH_PPC32 || target->arch == PIR_ARCH_THUMB2 ||
-                     target->arch == PIR_ARCH_THUMB1 || target->arch == PIR_ARCH_ARM32) &&
+                     target->arch == PIR_ARCH_THUMB1 || target->arch == PIR_ARCH_ARM32 ||
+                     target->arch == PIR_ARCH_XTENSA) &&
                     fn->cc == PIR_CC_C && p0.abi_stack_align < 8u) {
                     p0.abi_stack_align = 8u;
                 }
@@ -517,7 +518,7 @@ static bool legalize_i64_func(PirModule *mod, const PirTargetSpec *target, PirFu
                             second.call_force_stack = copy.operands[k].call_force_stack;
                             if ((target->arch == PIR_ARCH_PPC32 || target->arch == PIR_ARCH_THUMB2 ||
                                  target->arch == PIR_ARCH_THUMB1 || target->arch == PIR_ARCH_ARM32 ||
-                                 target->arch == PIR_ARCH_MIPS32) &&
+                                 target->arch == PIR_ARCH_MIPS32 || target->arch == PIR_ARCH_XTENSA) &&
                                 call_is_c && first.call_stack_align < 8u) {
                                 first.call_stack_align = 8u;
                             }
@@ -530,7 +531,8 @@ static bool legalize_i64_func(PirModule *mod, const PirTargetSpec *target, PirFu
                                 second.has_explicit_type = true;
                                 if ((target->arch == PIR_ARCH_RV32 || target->arch == PIR_ARCH_PPC32 ||
                                      target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1 ||
-                                     target->arch == PIR_ARCH_ARM32 || target->arch == PIR_ARCH_MIPS32) &&
+                                     target->arch == PIR_ARCH_ARM32 || target->arch == PIR_ARCH_MIPS32 ||
+                                     target->arch == PIR_ARCH_XTENSA) &&
                                     first.call_stack_align < 8u) {
                                     first.call_stack_align = 8u;
                                 }
@@ -1478,7 +1480,7 @@ static void split_i64_decl(PirModule *mod, const PirTargetSpec *target, PirCalli
             p0.type = t32; p1.type = t32;
             if ((target->arch == PIR_ARCH_PPC32 || target->arch == PIR_ARCH_THUMB2 ||
                  target->arch == PIR_ARCH_THUMB1 || target->arch == PIR_ARCH_ARM32 ||
-                 target->arch == PIR_ARCH_MIPS32) &&
+                 target->arch == PIR_ARCH_MIPS32 || target->arch == PIR_ARCH_XTENSA) &&
                 cc == PIR_CC_C && p0.abi_stack_align < 8u) {
                 p0.abi_stack_align = 8u;
             }

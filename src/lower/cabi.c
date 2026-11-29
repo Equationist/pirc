@@ -96,7 +96,7 @@ static bool build_plan(const PirModule *mod, const PirTargetSpec *target,
                 target->arch == PIR_ARCH_M68K || target->arch == PIR_ARCH_SPARC32 ||
                 target->arch == PIR_ARCH_MIPS32 ||
                 target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1 ||
-                target->arch == PIR_ARCH_ARM32) &&
+                target->arch == PIR_ARCH_ARM32 || target->arch == PIR_ARCH_XTENSA) &&
                ((ret_type.kind == PIR_TYPE_SCALAR && ret_type.u.scalar == PIR_SCALAR_I128) ||
                 ret_type.kind == PIR_TYPE_VECTOR)) {
         /* Match i128.c & simd.c: 32-bit/16-bit targets prepend a hidden sret ptr for i128/vectors. */

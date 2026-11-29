@@ -142,6 +142,12 @@ bool pir_i386_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
 bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_i386_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
 
+/* Xtensa (32-bit Little-Endian, Call0 ABI, soft-float) backend passes */
+bool pir_xtensa_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
+                          const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
+bool pir_xtensa_frame_lower(MFunc *mf, PirDiag *diag);
+void pir_xtensa_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+
 /* Top-level backend driver: lowers every defined function to post-regalloc MFunc
  * and streams through the selected CodeEmitter. */
 bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,

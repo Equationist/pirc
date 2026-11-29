@@ -611,6 +611,7 @@ typedef enum {
     PIR_ARCH_THUMB1,
     PIR_ARCH_ARM32,
     PIR_ARCH_I386,
+    PIR_ARCH_XTENSA,
     PIR_ARCH_CUSTOM
 } PirArch;
 

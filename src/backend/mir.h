@@ -414,6 +414,34 @@ static inline uint32_t s390_reg_num(MPReg r) {
     return (r >= 32u) ? (uint32_t)(r - 32u) : (uint32_t)r;
 }
 
+/* Xtensa (32-bit LE, Call0 ABI, soft-float) physical register numbering:
+ *   0..15 : a0..a15
+ *           a0      = return address (RA)
+ *           a1      = stack pointer (SP, 16-byte aligned)
+ *           a2..a7  = caller-saved arg/return regs (6 GP arg slots, 4 GP ret slots a2..a5)
+ *           a8      = dedicated assembler temp (never allocated by regalloc)
+ *           a9..a11 = caller-saved regalloc scratches (GP0/GP1/GP2)
+ *           a12..a14 = callee-saved allocatable GP regs
+ *           a15     = callee-saved frame pointer (FP)
+ */
+#define XT_A(n)         ((MPReg)(n))
+#define XT_RA           XT_A(0u)
+#define XT_SP           XT_A(1u)
+#define XT_A2           XT_A(2u)
+#define XT_A3           XT_A(3u)
+#define XT_A4           XT_A(4u)
+#define XT_A5           XT_A(5u)
+#define XT_A6           XT_A(6u)
+#define XT_A7           XT_A(7u)
+#define XT_ASM_TMP      XT_A(8u)
+#define XT_SCRATCH_GP0  XT_A(9u)
+#define XT_SCRATCH_GP1  XT_A(10u)
+#define XT_SCRATCH_GP2  XT_A(11u)
+#define XT_A12          XT_A(12u)
+#define XT_A13          XT_A(13u)
+#define XT_A14          XT_A(14u)
+#define XT_FP           XT_A(15u)
+
 /* ARM Thumb-2 (ARMv7E-M, Cortex-M7 FPv5-D16) physical register numbering:
  *   0..15  : GP r0..r15
  *            r0..r3   caller-saved args/rets
