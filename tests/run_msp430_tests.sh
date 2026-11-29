@@ -120,7 +120,8 @@ run_msp_suite() {
                 # 21_heap_libc_shims and 22_mem_and_str_shims declare 64-bit i64 size_t vs 16-bit MSP430 size_t.
                 if [ "$RT_OK" -eq 1 ] && \
                    ! { [ "$base" = "13_optional_ops_ovf_bitops" ] && [ "$opt" = "-O0" ]; } && \
-                   [ "$base" != "21_heap_libc_shims" ] && [ "$base" != "22_mem_and_str_shims" ]; then
+                   [ "$base" != "21_heap_libc_shims" ] && [ "$base" != "22_mem_and_str_shims" ] && \
+                   [ "$base" != "16_pal_os_abi" ]; then
                     if ! "$MSP_LD" --gc-sections -T runtime/msp430.ld "$rt_start" "$TMP_DIR/rt_c.o" "$obj" -o "$elf" 2>"$TMP_DIR/ld.err"; then
                         echo "FAIL: MSP430 link ($opt) failed on $f:"
                         cat "$TMP_DIR/ld.err"

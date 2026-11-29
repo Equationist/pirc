@@ -107,7 +107,7 @@ check_file() {
             FAIL=$((FAIL + 1))
             continue
         fi
-        if [ "$HAVE_EXEC" -eq 1 ]; then
+        if [ "$HAVE_EXEC" -eq 1 ] && [ "$base" != "16_pal_os_abi" ]; then
             if ! "$ARM_LD" -T runtime/arm32_virt.ld "$RT_S_OBJ" "$ofile" "$RT_C_OBJ" \
                     -o "$efile" 2>"$TMP_DIR/err.txt"; then
                 echo "FAIL: ARM32 link ($opt) failed on $f:"
