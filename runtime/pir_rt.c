@@ -69,7 +69,8 @@ __asm__(
     "    mov x1, #0\n"
     "    b _setjmp\n"
 );
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(__loongarch__) || \
+      defined(__powerpc64__) || defined(__powerpc__) || defined(__arm__)
 __asm__(
     ".globl __pir_setjmp\n"
     ".p2align 2\n"
@@ -88,20 +89,6 @@ __asm__(
     ".p2align 2\n"
     "__pir_setjmp:\n"
     "    tail _setjmp\n"
-);
-#elif defined(__loongarch__)
-__asm__(
-    ".globl __pir_setjmp\n"
-    ".p2align 2\n"
-    "__pir_setjmp:\n"
-    "    b _setjmp\n"
-);
-#elif defined(__powerpc64__) || defined(__powerpc__)
-__asm__(
-    ".globl __pir_setjmp\n"
-    ".p2align 2\n"
-    "__pir_setjmp:\n"
-    "    b _setjmp\n"
 );
 #elif defined(__s390x__)
 __asm__(
@@ -126,15 +113,14 @@ __asm__(
     "    j _setjmp\n"
     "    nop\n"
 );
-#elif defined(__arm__)
-__asm__(
-    ".globl __pir_setjmp\n"
-    ".p2align 2\n"
-    "__pir_setjmp:\n"
-    "    b _setjmp\n"
-);
 #else
 #error "Unsupported target architecture for __pir_setjmp"
+#endif
+
+#if defined(_WIN32)
+#define PIR_LONGJMP(jb, val) longjmp((jb), (val))
+#else
+#define PIR_LONGJMP(jb, val) _longjmp((jb), (val))
 #endif
 
 typedef struct {
@@ -161,11 +147,7 @@ void __pir_unwind_resume(void *exn) {
             /* Standard shadow-stack frame: pop and jump to landing pad. */
             __pir_exc_head = prev;
             top->exn = exn;
-#if defined(_WIN32)
-            longjmp(top->jb, 1);
-#else
-            _longjmp(top->jb, 1);
-#endif
+            PIR_LONGJMP(top->jb, 1);
         }
         /* Table-based unwind frame: inspect exact call-site return PC of `top`'s frame. */
         const PirLsdaTable *lsda = NULL;
@@ -197,11 +179,7 @@ void __pir_unwind_resume(void *exn) {
         }
         if (lpad_val > 0) {
             top->exn = exn;
-#if defined(_WIN32)
-            longjmp(top->jb, lpad_val);
-#else
-            _longjmp(top->jb, lpad_val);
-#endif
+            PIR_LONGJMP(top->jb, lpad_val);
         }
         /* Unmatched (e.g. `resume` inside catch block): pop and continue walking up. */
         __pir_exc_head = prev;

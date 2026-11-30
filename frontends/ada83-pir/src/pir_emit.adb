@@ -47,11 +47,6 @@ package body Pir_Emit is
         or else E.Def_Funcs.Contains (U);
    end Has_Symbol;
 
-   function Has_Type (E : Emitter; Name : String) return Boolean is
-   begin
-      return E.Type_Set.Contains (To_Unbounded_String (Name));
-   end Has_Type;
-
    procedure Add_Type_Decl (E : in out Emitter; Decl : String) is
       -- Extract "@name" from "type @name = ..."
       At_Pos : constant Natural := Ada.Strings.Fixed.Index (Decl, "@");
@@ -71,7 +66,12 @@ package body Pir_Emit is
       Append (E.Types_Buf, Decl & NL);
    end Add_Type_Decl;
 
-   procedure Add_Data_Decl (E : in out Emitter; Name : String; Decl : String) is
+   procedure Add_Sym_Decl
+     (E         : in out Emitter;
+      Name      : String;
+      Decl      : String;
+      Is_Global : Boolean)
+   is
       U : constant Unbounded_String := To_Unbounded_String (Name);
    begin
       if Is_Extern_Decl (Decl) then
@@ -85,26 +85,22 @@ package body Pir_Emit is
             return;
          end if;
          E.Def_Data_Syms.Include (U);
-         Append (E.Data_Buf, Decl & NL);
+         if Is_Global then
+            Append (E.Globals_Buf, Decl & NL);
+         else
+            Append (E.Data_Buf, Decl & NL);
+         end if;
       end if;
+   end Add_Sym_Decl;
+
+   procedure Add_Data_Decl (E : in out Emitter; Name : String; Decl : String) is
+   begin
+      Add_Sym_Decl (E, Name, Decl, Is_Global => False);
    end Add_Data_Decl;
 
    procedure Add_Global_Decl (E : in out Emitter; Name : String; Decl : String) is
-      U : constant Unbounded_String := To_Unbounded_String (Name);
    begin
-      if Is_Extern_Decl (Decl) then
-         if E.Def_Data_Syms.Contains (U) or else E.Ext_Data_Syms.Contains (U) then
-            return;
-         end if;
-         E.Ext_Data_Syms.Include (U);
-         Append (E.Ext_Data_Buf, Decl & NL);
-      else
-         if E.Def_Data_Syms.Contains (U) then
-            return;
-         end if;
-         E.Def_Data_Syms.Include (U);
-         Append (E.Globals_Buf, Decl & NL);
-      end if;
+      Add_Sym_Decl (E, Name, Decl, Is_Global => True);
    end Add_Global_Decl;
 
    procedure Add_Extern_Func (E : in out Emitter; Name : String; Decl : String) is
@@ -170,13 +166,8 @@ package body Pir_Emit is
    end Img;
 
    function Img (V : Integer) return String is
-      S : constant String := Integer'Image (V);
    begin
-      if S (S'First) = ' ' then
-         return S (S'First + 1 .. S'Last);
-      else
-         return S;
-      end if;
+      return Img (Long_Long_Integer (V));
    end Img;
 
    function Next_Reg (E : in out Emitter; Prefix : String := "t") return String is
@@ -230,14 +221,7 @@ package body Pir_Emit is
 
    procedure Emit_Term (E : in out Emitter; Line : String) is
    begin
-      if E.Cur.Terminated then
-         return;
-      end if;
-      if E.Cur.In_Entry then
-         Append (E.Cur.Entry_Body, "    " & Line & NL);
-      else
-         Append (E.Cur.Rest_Body, "    " & Line & NL);
-      end if;
+      Emit_Inst (E, Line);
       E.Cur.Terminated := True;
    end Emit_Term;
 

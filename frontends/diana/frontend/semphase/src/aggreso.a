@@ -1225,9 +1225,7 @@ package body AGGRESO is
 		    if LO_VAL /= CONST_VOID and then HI_VAL /= CONST_VOID then
 			if not UARITH."<="(LO_VAL, HI_VAL) then
 			    -- LRM 4.3.2(6) (AGG-03): null range choice is only allowed as the sole choice
-			    if AGGREGATE_ARRAY'LENGTH > 1 then
-				ERROR(D(LX_SRCPOS, CH), "Null range choice not allowed with other choices in array aggregate");
-			    end if;
+			    ERROR(D(LX_SRCPOS, CH), "Null range choice not allowed with other choices in array aggregate");
 			else
 			    if CUR_MAX /= CONST_VOID then
 				if UARITH."<="(LO_VAL, CUR_MAX) then

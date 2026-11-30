@@ -8,6 +8,8 @@ package REQUTIL is
 
     function GET_BASE_STRUCT(TYPE_SPEC: TREE) return TREE;
 
+    function IS_UNCOMPLETED_INCOMPLETE(TS: TREE) return BOOLEAN;
+
     function GET_VISIBLE_SUBSTRUCT(TS: TREE) return TREE;
 
     function HAS_DISCRIMINANTS(TS: TREE) return BOOLEAN;

@@ -150,7 +150,6 @@ package body STMWALK is
 	    when DN_LOOP =>
 		declare
 		    SOURCE_NAME: constant TREE := D(AS_SOURCE_NAME, STM);
-		    SOURCE_DEF: TREE;
 		    STM_S: constant TREE := D(AS_STM_S, STM);
 		begin
 		    -- make sure there is a name
@@ -158,7 +157,6 @@ package body STMWALK is
 
 		    -- define the label
 		    DECLARE_ONE_LABEL_BLOCK_LOOP_ID(SOURCE_NAME, STM, H);
-		    SOURCE_DEF := GET_DEF_FOR_ID(SOURCE_NAME);
 
 		    -- scan for labels in the sequence of statements
 		    DECLARE_LABEL_BLOCK_LOOP_IDS(STM_S, H);
@@ -168,7 +166,6 @@ package body STMWALK is
 	    when DN_BLOCK =>
 		declare
 		    SOURCE_NAME: constant TREE := D(AS_SOURCE_NAME, STM);
-		    BLOCK_BODY: constant TREE := D(AS_BLOCK_BODY, STM);
 		begin
 		    -- make sure there is a name
                     CHECK_DUMMY_BLOCK_LOOP_NAME(SOURCE_NAME, "Block__");
@@ -874,7 +871,6 @@ package body STMWALK is
 						Pfx: constant TREE := D(AS_NAME, Cur);
 						Des: constant TREE := D(AS_DESIGNATOR, Cur);
 						Df: TREE := CONST_VOID;
-						Pt: TREE := CONST_VOID;
 					    begin
 						if Des /= CONST_VOID
 						and then (KIND(Des) in CLASS_USED_OBJECT or else KIND(Des) in CLASS_USED_NAME) then
@@ -890,24 +886,17 @@ package body STMWALK is
 							or else KIND(Df) = DN_OUT_ID
 							or else KIND(Df) = DN_ITERATION_ID;
 						end if;
-						if Pfx /= CONST_VOID and then KIND(Pfx) in CLASS_EXP then
-						    Pt := D(SM_EXP_TYPE, Pfx);
-						    if Pt /= CONST_VOID and then KIND(GET_BASE_STRUCT(Pt)) = DN_ACCESS then
-							return TRUE;
-						    end if;
+						if IS_ACCESS_EXPR(Pfx) then
+						    return TRUE;
 						end if;
 						Cur := Pfx;
 					    end;
 					when DN_INDEXED | DN_SLICE =>
 					    declare
 						Pfx: constant TREE := D(AS_NAME, Cur);
-						Pt: TREE := CONST_VOID;
 					    begin
-						if Pfx /= CONST_VOID and then KIND(Pfx) in CLASS_EXP then
-						    Pt := D(SM_EXP_TYPE, Pfx);
-						    if Pt /= CONST_VOID and then KIND(GET_BASE_STRUCT(Pt)) = DN_ACCESS then
-							return TRUE;
-						    end if;
+						if IS_ACCESS_EXPR(Pfx) then
+						    return TRUE;
 						end if;
 						Cur := Pfx;
 					    end;
@@ -1220,25 +1209,9 @@ package body STMWALK is
 		end loop;
 
 		-- LRM 9.5(8): ACCEPT statement only allowed inside a task body
-		declare
-		    U_SN: constant TREE := D(XD_SOURCE_NAME, UNIT_DEF);
-		    IN_TASK: BOOLEAN := FALSE;
-		begin
-		    if KIND(U_SN) = DN_TASK_BODY_ID then
-			IN_TASK := TRUE;
-		    elsif KIND(U_SN) in CLASS_TYPE_NAME
-		    and then D(SM_TYPE_SPEC, U_SN) /= CONST_VOID
-		    and then KIND(GET_BASE_TYPE(U_SN)) = DN_TASK_SPEC then
-			IN_TASK := TRUE;
-		    elsif KIND(U_SN) = DN_VARIABLE_ID
-		    and then D(SM_OBJ_TYPE, U_SN) /= CONST_VOID
-		    and then KIND(GET_BASE_STRUCT(D(SM_OBJ_TYPE, U_SN))) = DN_TASK_SPEC then
-			IN_TASK := TRUE;
-		    end if;
-		    if not IN_TASK then
-			ERROR(D(LX_SRCPOS, STM), "Accept statement must be inside task body");
-		    end if;
-		end;
+		if not IS_TASK_UNIT_ID(D(XD_SOURCE_NAME, UNIT_DEF)) then
+		    ERROR(D(LX_SRCPOS, STM), "Accept statement must be inside task body");
+		end if;
 
 		H.REGION_DEF := UNIT_DEF;
 		TEMP_ENTRY_DEF := MAKE_DEF_FOR_ID
@@ -1324,26 +1297,18 @@ package body STMWALK is
 
 		ENTER_BODY(PRIOR_ENTRY_DEF, H, S);
 		declare
-		    PREV_CAN_RET: constant BOOLEAN := CAN_RETURN;
-		    PREV_IN_HND:  constant BOOLEAN := IN_HANDLER;
-		    PREV_STM_B:   constant NATURAL := STM_BARRIER;
-		    PREV_LOOP_B:  constant NATURAL := LOOP_BARRIER;
+		    B_STATE:      BODY_STATE_TYPE;
 		    PREV_ACC_SP:  constant NATURAL := ACCEPT_SP;
 		begin
-		    CAN_RETURN := TRUE;
 		    -- LRM 11.3(3): bare raise; is allowed inside accept enclosed by an exception handler
-		    STM_BARRIER := STM_SP;
-		    LOOP_BARRIER := LOOP_SP;
+		    PUSH_BODY_BARRIER(B_STATE, NEW_CAN_RETURN => TRUE, CLEAR_HANDLER => FALSE);
 		    if ACCEPT_SP < MAX_ACTIVE_ACCEPTS then
 			ACCEPT_SP := ACCEPT_SP + 1;
 			ACTIVE_ACCEPTS(ACCEPT_SP) := PRIOR_ENTRY_DEF;
 		    end if;
 		    WALK_STM_S(STM_S, H);
 		    ACCEPT_SP := PREV_ACC_SP;
-		    CAN_RETURN := PREV_CAN_RET;
-		    IN_HANDLER := PREV_IN_HND;
-		    STM_BARRIER := PREV_STM_B;
-		    LOOP_BARRIER := PREV_LOOP_B;
+		    POP_BODY_BARRIER(B_STATE);
 		end;
 		LEAVE_BODY(PRIOR_ENTRY_DEF, S);
 	    end;
@@ -1508,14 +1473,7 @@ package body STMWALK is
 	    declare
 		SOURCE_NAME: constant TREE := D(AS_SOURCE_NAME, STM);
 		BLOCK_BODY: constant TREE := D(AS_BLOCK_BODY, STM);
-
-		ITEM_S: TREE := D(AS_ITEM_S, BLOCK_BODY);
-		STM_S: TREE := D(AS_STM_S, BLOCK_BODY);
-		ALTERNATIVE_S: TREE := D(AS_ALTERNATIVE_S, BLOCK_BODY);
-		ALTERNATIVE_LIST: SEQ_TYPE;
-		ALTERNATIVE: TREE;
-
-		SOURCE_DEF: TREE := GET_DEF_FOR_ID(SOURCE_NAME);
+		SOURCE_DEF: constant TREE := GET_DEF_FOR_ID(SOURCE_NAME);
 		H: H_TYPE := WALK_STM.H;
 		S: S_TYPE;
 	    begin
@@ -1523,27 +1481,7 @@ package body STMWALK is
 
 		ENTER_BODY(SOURCE_DEF, H, S);
 		H.RETURN_TYPE := WALK_STM.H.RETURN_TYPE;
-		WALK_ITEM_S(ITEM_S, H);
-		CHECK_COMPLETIONS(ITEM_S);
-		if STM_S /= CONST_VOID then
-		    DECLARE_LABEL_BLOCK_LOOP_IDS(STM_S, H);
-		end if;
-		if ALTERNATIVE_S = CONST_VOID then
-		    ALTERNATIVE_LIST := MAKE;
-		else
-		    ALTERNATIVE_LIST := LIST(ALTERNATIVE_S);
-		end if;
-		while not IS_EMPTY(ALTERNATIVE_LIST) loop
-		    POP(ALTERNATIVE_LIST, ALTERNATIVE);
-		    if KIND(ALTERNATIVE) = DN_ALTERNATIVE then
-			DECLARE_LABEL_BLOCK_LOOP_IDS
-				( D(AS_STM_S, ALTERNATIVE), H);
-		    end if;
-		end loop;
-		if STM_S /= CONST_VOID then
-		    WALK_STM_S(STM_S, H);
-		end if;
-		WALK_ALTERNATIVE_S(ALTERNATIVE_S, H);
+		WALK_BLOCK_BODY(BLOCK_BODY, H);
 		LEAVE_BODY(SOURCE_DEF, S);
 	    end;
 

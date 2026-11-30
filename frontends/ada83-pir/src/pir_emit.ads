@@ -17,7 +17,6 @@ package Pir_Emit is
    procedure Add_Global_Decl (E : in out Emitter; Name : String; Decl : String);
    procedure Add_Extern_Func (E : in out Emitter; Name : String; Decl : String);
    function Has_Symbol (E : Emitter; Name : String) return Boolean;
-   function Has_Type (E : Emitter; Name : String) return Boolean;
 
    -- Function-level buffering (supports nested function emission via save/restore)
    type Func_Buffer is private;

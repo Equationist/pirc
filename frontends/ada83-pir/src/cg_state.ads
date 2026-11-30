@@ -60,7 +60,6 @@ package Cg_State is
    type Field_Entry is record
       Field_Idx           : Natural := 0;
       In_Union            : Boolean := False;
-      Var_Idx             : Natural := 0;
       Byte_Offset         : Natural := 0;
       Field_Size          : Natural := 0;
       Has_Explicit_Offset : Boolean := False;
@@ -142,8 +141,6 @@ package Cg_State is
       Ret_Composite : Boolean := False;
       Ret_Uncon_Arr : Boolean := False;
       Ret_Type      : TREE := (0, 0, 0);
-      Is_External    : Boolean := False;
-      Is_Emitted     : Boolean := False;
       Is_C_Interface : Boolean := False;
       Is_C_Export    : Boolean := False;
       Elab_Flag      : Unbounded_String;
@@ -221,24 +218,11 @@ package Cg_State is
       Hash            => Ada.Strings.Hash,
       Equivalent_Keys => "=");
 
-   package U32_U32_Maps is new Ada.Containers.Hashed_Maps
-     (Key_Type        => Unsigned_32,
-      Element_Type    => Unsigned_32,
-      Hash            => Hash_U32,
-      Equivalent_Keys => "=");
-
    package U64_Str_Maps is new Ada.Containers.Hashed_Maps
      (Key_Type        => Unsigned_64,
       Element_Type    => Unbounded_String,
       Hash            => Hash_U64,
       Equivalent_Keys => "=");
-
-   package Str_Map_Maps is new Ada.Containers.Hashed_Maps
-     (Key_Type        => Unsigned_64,
-      Element_Type    => U32_Str_Maps.Map,
-      Hash            => Hash_U64,
-      Equivalent_Keys => "=",
-      "="             => U32_Str_Maps."=");
 
    type Access_Master_Info is record
       Local_Ptr  : Unbounded_String;
@@ -331,7 +315,6 @@ package Cg_State is
       Dyn_Local_Reg    : Unbounded_String;
       Parent_Subp      : Unsigned_32 := 0;
       Needs_SL         : Boolean := False;
-      Is_Emitted       : Boolean := False;
       Elab_Flag        : Unbounded_String;
       Elab_Is_Local    : Boolean := False;
       Elab_Is_Tls      : Boolean := False;
@@ -351,33 +334,31 @@ package Cg_State is
       Hash            => Hash_U32,
       Equivalent_Keys => "=");
 
-   package Tree_Map_Maps is new Ada.Containers.Hashed_Maps
-     (Key_Type        => Unsigned_64,
-      Element_Type    => Tree_Maps.Map,
-      Hash            => Hash_U64,
-      Equivalent_Keys => "=",
-      "="             => Tree_Maps."=");
+   type Gen_Env_Snapshot is record
+      Subst : Tree_Maps.Map;
+      Exc   : U32_Str_Maps.Map;
+      Vars  : Var_Maps.Map;
+      Subps : Subp_Maps.Map;
+      Tasks : Task_Maps.Map;
+   end record;
 
-   package Var_Map_Maps is new Ada.Containers.Hashed_Maps
+   package Gen_Env_Maps is new Ada.Containers.Hashed_Maps
      (Key_Type        => Unsigned_64,
-      Element_Type    => Var_Maps.Map,
+      Element_Type    => Gen_Env_Snapshot,
       Hash            => Hash_U64,
-      Equivalent_Keys => "=",
-      "="             => Var_Maps."=");
+      Equivalent_Keys => "=");
 
-   package Subp_Map_Maps is new Ada.Containers.Hashed_Maps
-     (Key_Type        => Unsigned_64,
-      Element_Type    => Subp_Maps.Map,
-      Hash            => Hash_U64,
-      Equivalent_Keys => "=",
-      "="             => Subp_Maps."=");
+   type Gen_Elab_Info is record
+      Flag_Sym   : Unbounded_String;
+      Local_Ptr  : Unbounded_String;
+      Owner_Subp : Unsigned_32 := 0;
+   end record;
 
-   package Task_Map_Maps is new Ada.Containers.Hashed_Maps
-     (Key_Type        => Unsigned_64,
-      Element_Type    => Task_Maps.Map,
-      Hash            => Hash_U64,
-      Equivalent_Keys => "=",
-      "="             => Task_Maps."=");
+   package Gen_Elab_Maps is new Ada.Containers.Hashed_Maps
+     (Key_Type        => Unsigned_32,
+      Element_Type    => Gen_Elab_Info,
+      Hash            => Hash_U32,
+      Equivalent_Keys => "=");
 
    type Cap_Slot_Pair is record
       Cap_Slot     : Natural := 0;
@@ -477,16 +458,10 @@ package Cg_State is
       Generic_Decls    : Tree_Maps.Map;
       Generic_Body     : Tree_Maps.Map;
       Gen_Subunits     : Tree_Maps.Map; -- separate subunit bodies belonging to generic templates (c94008d, ca3011a)
-      Generic_Env      : Tree_Map_Maps.Map; -- captured outer Generic_Subst for nested generics
-      Gen_Env_Exc      : Str_Map_Maps.Map; -- captured outer Gen_Local_Exc_Tags for nested generics
-      Gen_Env_Vars     : Var_Map_Maps.Map;  -- captured outer generic body Vars for nested generics
-      Gen_Env_Subps    : Subp_Map_Maps.Map; -- captured outer generic body Subps for nested generics
-      Gen_Env_Tasks    : Task_Map_Maps.Map; -- captured outer generic body Tasks for nested generics
+      Gen_Envs         : Gen_Env_Maps.Map; -- captured outer generic snapshots (Subst/Exc/Vars/Subps/Tasks)
       Gen_Cap_Slots    : U64_Cap_Maps.Map;  -- Gen_Env_Key(Path_Tag, Var_Key) -> parent frame slots for multi-inst local generics
       Gen_Body_Nested_Gens : Nested_Gen_Vecs.Vector; -- nested generics registered during active outer generic body
-      Gen_Elab_Flags   : U32_Str_Maps.Map; -- generic key -> @ada_gelab_... global
-      Gen_Elab_Locals  : U32_Str_Maps.Map; -- generic key -> local alloca i8 ptr in owning subp
-      Gen_Elab_Owners  : U32_U32_Maps.Map; -- generic key -> owning subp key for Gen_Elab_Locals
+      Gen_Elabs        : Gen_Elab_Maps.Map; -- generic key -> global/local elab flag & owning subp
       Generic_Subst    : Tree_Maps.Map; -- active formal -> actual during generic emission
       Param_Alias      : Tree_Maps.Map; -- separate-spec body-param -> spec-param alias (keeps Generic_Subst empty!)
       Subp_Renames     : Tree_Maps.Map; -- SID -> DN_RENAMES_UNIT (when instant.a leaves SM_UNIT_DESC void)
@@ -591,15 +566,24 @@ package Cg_State is
       Uplevel_Cache               : U64_Str_Maps.Map;
    end record;
 
+   -- Snapshot of pre-evaluated dynamic subtype / object / expression constraint maps
+   type Saved_Eval_Snapshot is record
+      Type_Ranges    : Saved_Range_Maps.Map;
+      Var_Ranges     : Saved_Range_Maps.Map;
+      Var_Acc_Ranges : Saved_Range_Maps.Map;
+      Type_Discs     : Saved_Disc_Maps.Map;
+      Var_Discs      : Saved_Disc_Maps.Map;
+      Expr_Vals      : Saved_Expr_Maps.Map;
+   end record;
+
    -- Apply active generic substitution (if any) to a DIANA type or definition node.
    -- Type resolution hierarchy:
    --   Subst_Resolve_Type : apply generic map + private/incomplete views (keeps subtype constraints)
    --   Base_Of_Type       : strip subtype constraints (SM_BASE_TYPE) ONLY; stops at derived types!
-   --   Root_Base_Type / Subst_Base_Type : strip subtypes AND follow SM_DERIVED on enums/privates to root
+   --   Subst_Base_Type    : strip subtypes AND follow SM_DERIVED on enums/privates to root
    function Subst_Tree (Ctx : Context; T : TREE) return TREE;
    function Subst_Resolve_Type (Ctx : Context; T : TREE) return TREE;
    function Base_Of_Type (Ctx : Context; T : TREE) return TREE;
-   function Root_Base_Type (Ctx : Context; T : TREE) return TREE;
    function Subst_Base_Type (Ctx : Context; T : TREE) return TREE;
 
    -- Scoped temporary variable/discriminant binding helpers
@@ -617,6 +601,10 @@ package Cg_State is
    procedure Reset_Subp_State (Ctx : in out Context);
    procedure Restore_Subp_State (Ctx : in out Context; Snap : Subp_State_Snapshot);
 
+   -- Save / restore pre-evaluated constraint/discriminant/expr maps across generic body emission
+   function Save_Eval_State (Ctx : Context) return Saved_Eval_Snapshot;
+   procedure Restore_Eval_State (Ctx : in out Context; Snap : Saved_Eval_Snapshot);
+
    -- Restore saved display-global slots for subprograms with separate subunits
    procedure Emit_Stub_Restores (Ctx : in out Context);
 
@@ -629,7 +617,6 @@ package Cg_State is
 
    -- Resolve and materialize PIR type info for any DIANA type spec
    function Get_Type_Info (Ctx : in out Context; Raw_Type : TREE) return Type_Info;
-   function Is_Bit_Packed_Bool_Array (Ctx : in out Context; TS : TREE) return Boolean;
 
    -- Check whether a record/private type has discriminants with defaults, or whether a param needs a hidden 'CONSTRAINED i8 arg
    function Record_Has_Default_Discs (Ctx : Context; Raw_T : TREE) return Boolean;
@@ -658,7 +645,6 @@ package Cg_State is
 
    -- Check whether a subprogram has `pragma INTERFACE/IMPORT (C, ...)` or `pragma EXPORT (C, ...)`
    function Is_C_Interfaced (Subp_Id : TREE) return Boolean;
-   function C_Import_Name (Subp_Id : TREE) return String;
    procedure Scan_C_Export_Pragmas (Ctx : in out Context; Decl_List : TREE);
    function Get_C_Export_Name (Ctx : in out Context; Subp_Id : TREE) return String;
    function C_Ret_Ext_Attr (Ctx : in out Context; Ret_Type : TREE) return String;
@@ -673,10 +659,6 @@ package Cg_State is
    -- Emit a raise of an exception tag (jumps to local handler if inside one, else resume)
    procedure Emit_Raise_Tag (Ctx : in out Context; Tag_Sym : String);
    procedure Emit_Raise_Reg (Ctx : in out Context; Exn_Reg : String);
-
-   -- Check if currently inside a handled region (so calls should use invoke)
-   function Has_Active_Handler (Ctx : Context) return Boolean;
-   function Active_Handler_Label (Ctx : Context) return String;
 
    -- Emit a call (or invoke if inside a handler)
    procedure Emit_Call_Or_Invoke
@@ -738,10 +720,14 @@ package Cg_State is
       Release_SS    : Boolean := True;
       Restore_SP    : Boolean := True);
 
-   -- Storage byte size / alignment of an element stored inside an array or record
+   -- Storage byte size / alignment / PIR type of an element stored inside an array or record
    -- (dynamic constrained arrays are stored inline as Arr_Desc_Size-byte @__ada_arr_desc structs).
    function Elem_Storage_Size (ETI : Type_Info) return Natural;
    function Elem_Storage_Align (ETI : Type_Info) return Natural;
+   function Elem_Storage_Pir_Type
+     (Ctx        : in out Context;
+      TI         : Type_Info;
+      Exact_Dims : Boolean := False) return String;
 
    -- P6-W7.1/W7.2: Collision-free 64-bit key combining active instantiation path tag and AST Tree_Key
    function Gen_Env_Key (Tag : String; Key : Unsigned_32) return Unsigned_64;

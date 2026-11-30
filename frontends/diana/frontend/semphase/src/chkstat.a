@@ -148,14 +148,9 @@ package body CHKSTAT is
 		if C_N /= CONST_VOID and then KIND(C_N) = DN_RANGE then
 		    return C_N;
 		elsif C_N = CONST_VOID then
-		    NM := D(AS_NAME, SI_N);
-		    if NM /= CONST_VOID and then KIND(NM) = DN_SELECTED then
-			NM := D(AS_DESIGNATOR, NM);
-		    end if;
-		    if NM /= CONST_VOID and then KIND(NM) = DN_USED_NAME_ID
-		    and then D(SM_DEFN, NM) /= CONST_VOID
-		    and then KIND(D(SM_DEFN, NM)) in CLASS_TYPE_NAME then
-			TS_N := UNWRAP_FULL_TYPE_SPEC(D(SM_TYPE_SPEC, D(SM_DEFN, NM)));
+		    NM := GET_NAME_DEFN(D(AS_NAME, SI_N));
+		    if NM /= CONST_VOID and then KIND(NM) in CLASS_TYPE_NAME then
+			TS_N := UNWRAP_FULL_TYPE_SPEC(D(SM_TYPE_SPEC, NM));
 			if TS_N /= CONST_VOID and then KIND(TS_N) in CLASS_SCALAR then
 			    return D(SM_RANGE, TS_N);
 			end if;
@@ -194,6 +189,22 @@ package body CHKSTAT is
 	C_LO, C_HI: TREE;
 	TMP, CUR_MAX, NEXT_V: TREE;
 	COVERED: BOOLEAN := FALSE;
+
+	procedure RECORD_INTERVAL(LO_V, HI_V, SRCPOS: TREE; DUP_MSG: STRING) is
+	begin
+	    for K in 1 .. N_INTV loop
+		if UARITH."<="(LO_ARR(K), HI_V)
+		and then UARITH."<="(LO_V, HI_ARR(K)) then
+		    ERROR(SRCPOS, DUP_MSG);
+		    exit;
+		end if;
+	    end loop;
+	    if N_INTV < MAX_INTV then
+		N_INTV := N_INTV + 1;
+		LO_ARR(N_INTV) := LO_V;
+		HI_ARR(N_INTV) := HI_V;
+	    end if;
+	end RECORD_INTERVAL;
     begin
 	while not IS_EMPTY(IT_L) loop
 	    POP(IT_L, IT_NODE);
@@ -229,19 +240,7 @@ package body CHKSTAT is
 			    NON_STATIC := TRUE;
 			    ERROR(D(LX_SRCPOS, CH), LABEL & " choice must be static");
 			else
-			    C_HI := C_LO;
-			    for K in 1 .. N_INTV loop
-				if UARITH."<="(LO_ARR(K), C_HI)
-				and then UARITH."<="(C_LO, HI_ARR(K)) then
-				    ERROR(D(LX_SRCPOS, CH), "Duplicate " & LABEL & " choice");
-				    exit;
-				end if;
-			    end loop;
-			    if N_INTV < MAX_INTV then
-				N_INTV := N_INTV + 1;
-				LO_ARR(N_INTV) := C_LO;
-				HI_ARR(N_INTV) := C_HI;
-			    end if;
+			    RECORD_INTERVAL(C_LO, C_LO, D(LX_SRCPOS, CH), "Duplicate " & LABEL & " choice");
 			end if;
 		    elsif KIND(CH) = DN_CHOICE_RANGE then
 			declare
@@ -269,15 +268,10 @@ package body CHKSTAT is
 				    begin
 					if SI_N /= CONST_VOID and then KIND(SI_N) = DN_SUBTYPE_INDICATION then
 					    C_N := D(AS_CONSTRAINT, SI_N);
-					    NM := D(AS_NAME, SI_N);
-					    if NM /= CONST_VOID and then KIND(NM) = DN_SELECTED then
-						NM := D(AS_DESIGNATOR, NM);
-					    end if;
+					    NM := GET_NAME_DEFN(D(AS_NAME, SI_N));
 					    if C_N /= CONST_VOID and then KIND(C_N) = DN_RANGE
-					    and then NM /= CONST_VOID and then KIND(NM) = DN_USED_NAME_ID
-					    and then D(SM_DEFN, NM) /= CONST_VOID
-					    and then KIND(D(SM_DEFN, NM)) in CLASS_TYPE_NAME then
-						TS_N := UNWRAP_FULL_TYPE_SPEC(D(SM_TYPE_SPEC, D(SM_DEFN, NM)));
+					    and then NM /= CONST_VOID and then KIND(NM) in CLASS_TYPE_NAME then
+						TS_N := UNWRAP_FULL_TYPE_SPEC(D(SM_TYPE_SPEC, NM));
 						if TS_N /= CONST_VOID and then KIND(TS_N) in DN_ENUMERATION .. DN_INTEGER
 						and then D(SM_RANGE, TS_N) /= CONST_VOID
 						and then KIND(D(SM_RANGE, TS_N)) = DN_RANGE then
@@ -306,18 +300,7 @@ package body CHKSTAT is
 					NON_STATIC := TRUE;
 					ERROR(D(LX_SRCPOS, CH), LABEL & " range must be static");
 				    elsif UARITH."<="(C_LO, C_HI) then
-					for K in 1 .. N_INTV loop
-					    if UARITH."<="(LO_ARR(K), C_HI)
-					    and then UARITH."<="(C_LO, HI_ARR(K)) then
-						ERROR(D(LX_SRCPOS, CH), "Overlapping " & LABEL & " choice");
-						exit;
-					    end if;
-					end loop;
-					if N_INTV < MAX_INTV then
-					    N_INTV := N_INTV + 1;
-					    LO_ARR(N_INTV) := C_LO;
-					    HI_ARR(N_INTV) := C_HI;
-					end if;
+					RECORD_INTERVAL(C_LO, C_HI, D(LX_SRCPOS, CH), "Overlapping " & LABEL & " choice");
 				    end if;
 				elsif not NON_STATIC then
 				    NON_STATIC := TRUE;
@@ -359,7 +342,7 @@ package body CHKSTAT is
 	    else
 		for I in 2 .. N_INTV loop
 		    for J in reverse 2 .. I loop
-			if UARITH.U_POS(UARITH."<"(LO_ARR(J), LO_ARR(J - 1))) /= 0 then
+			if UARITH."<"(LO_ARR(J), LO_ARR(J - 1)) then
 			    TMP := LO_ARR(J); LO_ARR(J) := LO_ARR(J - 1); LO_ARR(J - 1) := TMP;
 			    TMP := HI_ARR(J); HI_ARR(J) := HI_ARR(J - 1); HI_ARR(J - 1) := TMP;
 			end if;
@@ -370,7 +353,7 @@ package body CHKSTAT is
 		    for I in 2 .. N_INTV loop
 			NEXT_V := UARITH."+"(CUR_MAX, UARITH.U_VAL(1));
 			if NEXT_V /= CONST_VOID and then UARITH."<="(LO_ARR(I), NEXT_V) then
-			    if UARITH.U_POS(UARITH."<"(CUR_MAX, HI_ARR(I))) /= 0 then
+			    if UARITH."<"(CUR_MAX, HI_ARR(I)) then
 				CUR_MAX := HI_ARR(I);
 			    end if;
 			else

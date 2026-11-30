@@ -81,6 +81,22 @@ package SEMGLOB is
     IN_DEFAULT_EXP: BOOLEAN := FALSE;
     ALLOW_DEFERRED_CONST: BOOLEAN := FALSE;
 
+    type BODY_STATE_TYPE is
+	record
+	    FUNC_HAS_RETURN: BOOLEAN;
+	    CAN_RETURN:      BOOLEAN;
+	    IN_HANDLER:      BOOLEAN;
+	    STM_BARRIER:     NATURAL;
+	    LOOP_BARRIER:    NATURAL;
+	end record;
+    procedure PUSH_BODY_BARRIER
+	( STATE:          out BODY_STATE_TYPE
+	; NEW_CAN_RETURN: BOOLEAN
+	; CLEAR_HANDLER:  BOOLEAN := TRUE );
+    procedure POP_BODY_BARRIER(STATE: BODY_STATE_TYPE);
+
+    function STRIP_TO_BASE_TYPE(TS: TREE) return TREE;
+
     -- B9: constrained incomplete types (b37212a/b)
     CONSTR_INC_CNT: NATURAL := 0;
     CONSTR_INC_TS: array (1 .. 128) of TREE;

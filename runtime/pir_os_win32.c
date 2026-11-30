@@ -21,8 +21,6 @@
 
 #include "pir_os.h"
 
-extern void __pir_unwind_resume(void *exn);
-
 static int32_t pir_map_crt_errno(int e) {
     switch (e) {
         case 0:       return PIR_OK;
@@ -57,27 +55,9 @@ static int32_t pir_map_winerr(DWORD err) {
     }
 }
 
-/* ---- Memory ---- */
+/* ---- Memory / Flush / Process (shared) ---- */
 
-void *__pir_os_alloc(int64_t size) {
-    if (size < 0) return NULL;
-    return malloc((size > 0) ? (size_t)size : 1u);
-}
-
-void *__pir_os_calloc(int64_t count, int64_t size) {
-    if (count < 0 || size < 0) return NULL;
-    if (count == 0 || size == 0) return calloc(1u, 1u);
-    return calloc((size_t)count, (size_t)size);
-}
-
-void *__pir_os_realloc(void *ptr, int64_t new_size) {
-    if (new_size < 0) return NULL;
-    return realloc(ptr, (new_size > 0) ? (size_t)new_size : 1u);
-}
-
-void __pir_os_free(void *ptr) {
-    free(ptr);
-}
+#include "pir_os_common.inc"
 
 /* ---- Time ---- */
 
@@ -144,11 +124,12 @@ int32_t __pir_os_fd_open(const char *path, int32_t flags, int32_t mode) {
 }
 
 int32_t __pir_os_fd_close(int32_t fd) {
-    return (_close((int)fd) == 0) ? PIR_OK : PIR_ERR_GENERIC;
+    if (fd < 0) return PIR_ERR_INVAL;
+    return (_close((int)fd) == 0) ? PIR_OK : pir_map_crt_errno(errno);
 }
 
 int64_t __pir_os_fd_read(int32_t fd, void *buf, int64_t len) {
-    if (fd < 0 || len < 0) return PIR_ERR_INVAL;
+    if (fd < 0 || len < 0 || (!buf && len > 0)) return PIR_ERR_INVAL;
     if (len == 0) return 0;
     unsigned int chunk = (len > 0x7FFFFFFFLL) ? 0x7FFFFFFFu : (unsigned int)len;
     int n = _read((int)fd, buf, chunk);
@@ -156,7 +137,7 @@ int64_t __pir_os_fd_read(int32_t fd, void *buf, int64_t len) {
 }
 
 int64_t __pir_os_fd_write(int32_t fd, const void *buf, int64_t len) {
-    if (fd < 0 || len < 0) return PIR_ERR_INVAL;
+    if (fd < 0 || len < 0 || (!buf && len > 0)) return PIR_ERR_INVAL;
     if (len == 0) return 0;
     const uint8_t *p = (const uint8_t *)buf;
     int64_t total = 0;
@@ -172,27 +153,30 @@ int64_t __pir_os_fd_write(int32_t fd, const void *buf, int64_t len) {
 }
 
 int64_t __pir_os_fd_seek(int32_t fd, int64_t offset, int32_t whence) {
-    int w = (whence == PIR_SEEK_SET) ? SEEK_SET :
-            (whence == PIR_SEEK_CUR) ? SEEK_CUR : SEEK_END;
+    if (fd < 0) return PIR_ERR_INVAL;
+    int w;
+    if (whence == PIR_SEEK_SET)      w = SEEK_SET;
+    else if (whence == PIR_SEEK_CUR) w = SEEK_CUR;
+    else if (whence == PIR_SEEK_END) w = SEEK_END;
+    else return PIR_ERR_INVAL;
     __int64 pos = _lseeki64((int)fd, (__int64)offset, w);
-    return (pos < 0) ? PIR_ERR_GENERIC : (int64_t)pos;
+    return (pos < 0) ? pir_map_crt_errno(errno) : (int64_t)pos;
 }
 
 int64_t __pir_os_fd_size(int32_t fd) {
+    if (fd < 0) return PIR_ERR_INVAL;
     __int64 sz = _filelengthi64((int)fd);
-    return (sz < 0) ? PIR_ERR_GENERIC : (int64_t)sz;
+    return (sz < 0) ? pir_map_crt_errno(errno) : (int64_t)sz;
 }
 
 int32_t __pir_os_fd_truncate(int32_t fd, int64_t size) {
-    return (_chsize_s((int)fd, (__int64)size) == 0) ? PIR_OK : PIR_ERR_GENERIC;
-}
-
-int32_t __pir_os_fd_flush(int32_t fd) {
-    (void)fd;
-    return PIR_OK;
+    if (fd < 0 || size < 0) return PIR_ERR_INVAL;
+    int err = _chsize_s((int)fd, (__int64)size);
+    return (err == 0) ? PIR_OK : pir_map_crt_errno(err);
 }
 
 int32_t __pir_os_fd_isatty(int32_t fd) {
+    if (fd < 0) return 0;
     return _isatty((int)fd) ? 1 : 0;
 }
 
@@ -237,11 +221,9 @@ int64_t __pir_os_getenv(const char *name, char *out_buf, int64_t out_cap) {
 }
 
 int32_t __pir_os_atexit(void (*fn)(void)) {
-    return (fn && atexit(fn) == 0) ? PIR_OK : PIR_ERR_GENERIC;
+    if (!fn) return PIR_ERR_INVAL;
+    return (atexit(fn) == 0) ? PIR_OK : PIR_ERR_GENERIC;
 }
-
-void __pir_os_exit(int32_t code) { exit((int)code); }
-void __pir_os_abort(void) { abort(); }
 
 /* ---- Threads & Synchronization ---- */
 
@@ -400,10 +382,8 @@ void *__pir_os_tls_key_get(void *key) {
 
 /* ---- Faults / Stack Overflow ---- */
 
-static const void *g_win_stack_ovf_tag = NULL;
-
 void __pir_os_set_stack_overflow_tag(const void *exc_tag) {
-    g_win_stack_ovf_tag = exc_tag;
+    (void)exc_tag;
 }
 
 void *__pir_os_stack_guard_install(void) {

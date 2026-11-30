@@ -23,8 +23,56 @@ procedure Diana2Pir is
    Enable_Checks : Boolean := True;
    Emit_Main     : Boolean := True;
    Diana_Open    : Boolean := False;
+   Failed        : Boolean := False;
 
    I : Natural := 1;
+
+   procedure Fail_Close (Msg : String) is
+   begin
+      Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, Msg);
+      if Diana_Open then
+         CLOSE_DIANA;
+         Diana_Open := False;
+      end if;
+      Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
+   end Fail_Close;
+
+   function Match_Opt
+     (Arg         : String;
+      Opt_Name    : String;
+      Out_Val     : in out Unbounded_String;
+      Allow_Eq    : Boolean := True;
+      Allow_Empty : Boolean := False) return Boolean
+   is
+      Eq_Prefix : constant String := Opt_Name & "=";
+      Raw_Val   : Unbounded_String;
+      Err_Opt   : Unbounded_String;
+   begin
+      if Arg = Opt_Name then
+         if I + 1 > Ada.Command_Line.Argument_Count then
+            Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "diana2pir: missing value for " & Opt_Name);
+            Failed := True;
+            return True;
+         end if;
+         I := I + 1;
+         Raw_Val := To_Unbounded_String (Ada.Command_Line.Argument (I));
+         Err_Opt := To_Unbounded_String (Opt_Name);
+      elsif Allow_Eq and then Arg'Length >= Eq_Prefix'Length
+        and then Arg (Arg'First .. Arg'First + Eq_Prefix'Length - 1) = Eq_Prefix
+      then
+         Raw_Val := To_Unbounded_String (Arg (Arg'First + Eq_Prefix'Length .. Arg'Last));
+         Err_Opt := To_Unbounded_String (Eq_Prefix);
+      else
+         return False;
+      end if;
+      if not Allow_Empty and then Length (Raw_Val) = 0 then
+         Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "diana2pir: empty value for " & To_String (Err_Opt));
+         Failed := True;
+         return True;
+      end if;
+      Out_Val := Raw_Val;
+      return True;
+   end Match_Opt;
 begin
    while I <= Ada.Command_Line.Argument_Count loop
       declare
@@ -38,24 +86,15 @@ begin
             Emit_Main := False;
          elsif Arg = "--main" then
             Emit_Main := True;
-         elsif Arg = "--target" and then I + 1 <= Ada.Command_Line.Argument_Count then
-            I := I + 1;
-            Target_Triple := To_Unbounded_String (Ada.Command_Line.Argument (I));
-         elsif Arg'Length > 9 and then Arg (Arg'First .. Arg'First + 8) = "--target=" then
-            Target_Triple := To_Unbounded_String (Arg (Arg'First + 9 .. Arg'Last));
-         elsif Arg = "--record-obj" and then I + 1 <= Ada.Command_Line.Argument_Count then
-            I := I + 1;
-            Record_Obj := To_Unbounded_String (Ada.Command_Line.Argument (I));
-         elsif Arg'Length > 13 and then Arg (Arg'First .. Arg'First + 12) = "--record-obj=" then
-            Record_Obj := To_Unbounded_String (Arg (Arg'First + 13 .. Arg'Last));
-         elsif Arg = "--lib" and then I + 1 <= Ada.Command_Line.Argument_Count then
-            I := I + 1;
-            Lib_Dir := To_Unbounded_String (Ada.Command_Line.Argument (I));
-         elsif Arg'Length > 6 and then Arg (Arg'First .. Arg'First + 5) = "--lib=" then
-            Lib_Dir := To_Unbounded_String (Arg (Arg'First + 6 .. Arg'Last));
-         elsif Arg = "-o" and then I + 1 <= Ada.Command_Line.Argument_Count then
-            I := I + 1;
-            Output_Path := To_Unbounded_String (Ada.Command_Line.Argument (I));
+         elsif Match_Opt (Arg, "--target", Target_Triple)
+           or else Match_Opt (Arg, "--record-obj", Record_Obj)
+           or else Match_Opt (Arg, "--lib", Lib_Dir)
+           or else Match_Opt (Arg, "-o", Output_Path, Allow_Eq => False, Allow_Empty => True)
+         then
+            if Failed then
+               Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
+               return;
+            end if;
          else
             Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "diana2pir: unknown option: " & Arg);
             Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
@@ -74,31 +113,19 @@ begin
       Ctx       : Cg_State.Context;
    begin
       if Err_Cnt > 0 then
-         Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error,
-           "diana2pir: aborting due to" & Integer'Image (Err_Cnt) & " frontend error(s)");
-         CLOSE_DIANA;
-         Diana_Open := False;
-         Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
+         Fail_Close ("diana2pir: aborting due to" & Integer'Image (Err_Cnt) & " frontend error(s)");
          return;
       end if;
 
       User_Root := D (XD_USER_ROOT, CONST_ROOT);
       if Diana_Util.Is_Void_Tree (User_Root) then
-         Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error,
-           "diana2pir: empty or invalid DIANA tree (no user root)");
-         CLOSE_DIANA;
-         Diana_Open := False;
-         Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
+         Fail_Close ("diana2pir: empty or invalid DIANA tree (no user root)");
          return;
       end if;
 
       Structure := D (XD_STRUCTURE, User_Root);
       if Diana_Util.Is_Void_Tree (Structure) or else KIND (Structure) /= DN_COMPILATION then
-         Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error,
-           "diana2pir: empty or invalid DIANA compilation structure");
-         CLOSE_DIANA;
-         Diana_Open := False;
-         Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
+         Fail_Close ("diana2pir: empty or invalid DIANA compilation structure");
          return;
       end if;
 
@@ -116,11 +143,7 @@ begin
          -- so partial superseding on later recompilation never causes duplicate-symbol link errors!
          if not Emit_Main and then Length (Record_Obj) > 0 and then CU_Count > 1 then
             if Length (Output_Path) = 0 then
-               Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error,
-                 "diana2pir: -o <path> is required when compiling multiple compilation units in library mode");
-               CLOSE_DIANA;
-               Diana_Open := False;
-               Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
+               Fail_Close ("diana2pir: -o <path> is required when compiling multiple compilation units in library mode");
                return;
             end if;
             declare
@@ -170,10 +193,5 @@ exception
       end if;
       Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
    when E : others =>
-      if Diana_Open then
-         CLOSE_DIANA;
-      end if;
-      Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error,
-        "diana2pir: internal error: " & Ada.Exceptions.Exception_Information (E));
-      Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
+      Fail_Close ("diana2pir: internal error: " & Ada.Exceptions.Exception_Information (E));
 end Diana2Pir;

@@ -3,9 +3,28 @@
 
 with Ada.Characters.Handling;
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
-with Interfaces; use Interfaces;
 
 package body Ada_Sym_Util is
+
+   use Interfaces;
+
+   function FNV1a_32 (S : String) return Interfaces.Unsigned_32 is
+      H : Unsigned_32 := 16#811C_9DC5#;
+   begin
+      for C of S loop
+         H := (H xor Unsigned_32 (Character'Pos (C))) * 16#0100_0193#;
+      end loop;
+      return H;
+   end FNV1a_32;
+
+   function FNV1a_64 (S : String) return Interfaces.Unsigned_64 is
+      H : Unsigned_64 := 16#CBF2_9CE4_8422_2325#;
+   begin
+      for C of S loop
+         H := (H xor Unsigned_64 (Character'Pos (C))) * 16#0000_0100_0000_01B3#;
+      end loop;
+      return H;
+   end FNV1a_64;
 
    function Cap_Pir_Sym (Full : String; Suffix : String := "") return String is
    begin
@@ -13,15 +32,10 @@ package body Ada_Sym_Util is
          return Full;
       end if;
       declare
-         H    : Unsigned_64 := 16#CBF2_9CE4_8422_2325#;
          Hex  : constant String := "0123456789abcdef";
          HStr : String (1 .. 16);
-         Tmp  : Unsigned_64;
+         Tmp  : Unsigned_64 := FNV1a_64 (Full);
       begin
-         for C of Full loop
-            H := (H xor Character'Pos (C)) * 16#0000_0100_0000_01B3#;
-         end loop;
-         Tmp := H;
          for K in reverse 1 .. 16 loop
             HStr (K) := Hex (Natural (Tmp and 15) + 1);
             Tmp := Shift_Right (Tmp, 4);

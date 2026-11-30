@@ -1,6 +1,5 @@
 with USERPK; use USERPK;
 with SETUTIL; use SETUTIL;
-with SETUTIL; use SETUTIL;
 with DIANAMAN; use DIANAMAN;
 
 package REDSUBP is
@@ -34,6 +33,8 @@ package REDSUBP is
     function GET_TYPE_OF_DISCRETE_RANGE(DISCRETE_RANGE: TREE) return TREE;
 
     function EXPR_TYPE_OR_VOID(N: TREE) return TREE;
+
+    function IS_ACCESS_EXPR(PFX: TREE) return BOOLEAN;
 
     procedure CHECK_NO_OUT_READ(EXP: TREE);
 

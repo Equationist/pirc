@@ -62,35 +62,10 @@ static int32_t pir_map_errno(int err) {
 }
 
 /* =========================================================================
- * Memory
+ * Memory / Flush / Process (shared)
  * ========================================================================= */
 
-void *__pir_os_alloc(int64_t size) {
-    if (size < 0) return NULL;
-    size_t sz = (size > 0) ? (size_t)size : 1u;
-    if ((uint64_t)size > (uint64_t)SIZE_MAX) return NULL;
-    return malloc(sz);
-}
-
-void *__pir_os_calloc(int64_t count, int64_t size) {
-    if (count < 0 || size < 0) return NULL;
-    uint64_t uc = (uint64_t)count;
-    uint64_t us = (uint64_t)size;
-    if (uc > (uint64_t)SIZE_MAX || us > (uint64_t)SIZE_MAX) return NULL;
-    if (uc == 0u || us == 0u) return calloc(1u, 1u);
-    if (uc > (uint64_t)SIZE_MAX / us) return NULL;
-    return calloc((size_t)uc, (size_t)us);
-}
-
-void *__pir_os_realloc(void *ptr, int64_t new_size) {
-    if (new_size < 0 || (uint64_t)new_size > (uint64_t)SIZE_MAX) return NULL;
-    size_t sz = (new_size > 0) ? (size_t)new_size : 1u;
-    return realloc(ptr, sz);
-}
-
-void __pir_os_free(void *ptr) {
-    free(ptr);
-}
+#include "pir_os_common.inc"
 
 /* =========================================================================
  * Time
@@ -228,11 +203,6 @@ int32_t __pir_os_fd_truncate(int32_t fd, int64_t size) {
     return PIR_OK;
 }
 
-int32_t __pir_os_fd_flush(int32_t fd) {
-    if (fd < 0) return PIR_ERR_INVAL;
-    return PIR_OK;
-}
-
 int32_t __pir_os_fd_isatty(int32_t fd) {
     if (fd < 0) return 0;
     return isatty((int)fd) ? 1 : 0;
@@ -287,14 +257,6 @@ int64_t __pir_os_getenv(const char *name, char *out_buf, int64_t out_cap) {
 int32_t __pir_os_atexit(void (*fn)(void)) {
     if (!fn) return PIR_ERR_INVAL;
     return (atexit(fn) == 0) ? PIR_OK : PIR_ERR_GENERIC;
-}
-
-void __pir_os_exit(int32_t code) {
-    exit((int)code);
-}
-
-void __pir_os_abort(void) {
-    abort();
 }
 
 /* =========================================================================
@@ -422,12 +384,7 @@ void *__pir_os_thread_spawn(void (*fn)(void *), void *arg,
     if (pthread_attr_init(&attr) != 0) { free(thr); free(st); return NULL; }
 
     if (stack_size > 0) {
-        if ((uint64_t)stack_size > (uint64_t)SIZE_MAX) {
-            pthread_attr_destroy(&attr);
-            free(thr);
-            free(st);
-            return NULL;
-        }
+        if ((uint64_t)stack_size > (uint64_t)SIZE_MAX) goto fail_attr;
         size_t req = (size_t)stack_size;
         long min_l = (long)PTHREAD_STACK_MIN;
         size_t min_sz = (min_l > 0) ? (size_t)min_l : 16384u;
@@ -437,12 +394,7 @@ void *__pir_os_thread_spawn(void (*fn)(void *), void *arg,
             size_t p = (size_t)pgsz;
             if (req <= SIZE_MAX - p) req = (req + p - 1u) & ~(p - 1u);
         }
-        if (pthread_attr_setstacksize(&attr, req) != 0) {
-            pthread_attr_destroy(&attr);
-            free(thr);
-            free(st);
-            return NULL;
-        }
+        if (pthread_attr_setstacksize(&attr, req) != 0) goto fail_attr;
     }
 
     int has_prio = (priority >= 0);
@@ -462,13 +414,15 @@ void *__pir_os_thread_spawn(void (*fn)(void *), void *arg,
         (void)pthread_attr_setinheritsched(&attr, PTHREAD_INHERIT_SCHED);
         rc = pthread_create(thr, &attr, pir_thread_trampoline, st);
     }
+    if (rc != 0) goto fail_attr;
     pthread_attr_destroy(&attr);
-    if (rc != 0) {
-        free(thr);
-        free(st);
-        return NULL;
-    }
     return (void *)thr;
+
+fail_attr:
+    pthread_attr_destroy(&attr);
+    free(thr);
+    free(st);
+    return NULL;
 }
 
 int32_t __pir_os_thread_join(void *thr) {

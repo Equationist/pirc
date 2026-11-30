@@ -1,7 +1,13 @@
 -- Copyright (c) 2026 Ummon Karpe
 -- SPDX-License-Identifier: BSD-3-Clause
 
+with Interfaces;
+
 package Ada_Sym_Util is
+
+   -- Standard FNV-1a hash helpers (32-bit and 64-bit).
+   function FNV1a_32 (S : String) return Interfaces.Unsigned_32;
+   function FNV1a_64 (S : String) return Interfaces.Unsigned_64;
 
    -- Deterministic 64-bit FNV-1a symbol cap (> 96 chars) shared by diana2pir and ada83_bind.
    -- Keeps the 48-char prefix + "_h" + 16-hex hash + optional Suffix.

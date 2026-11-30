@@ -23,30 +23,21 @@ package body EXPRESO is
 
 
     function GET_NAME_DEFN(NAME: TREE) return TREE is
+	CUR: TREE := NAME;
+	RES: TREE;
     begin
-	case KIND(NAME) is
-	when DN_VOID =>
-	    return CONST_VOID;
-	when DN_SELECTED =>
-	    return D(SM_DEFN, D(AS_DESIGNATOR, NAME));
-	when CLASS_DESIGNATOR =>
-	    return D(SM_DEFN, NAME);
-	when others =>
-	    return CONST_VOID;
-	end case;
-    end GET_NAME_DEFN;
-
-    -- $$$$ probably shouldn't be here
-    function LENGTH(A: SEQ_TYPE) return NATURAL is
-	COUNT: NATURAL := 0;
-	ATAIL: SEQ_TYPE := A;
-    begin
-	while not IS_EMPTY(ATAIL) loop
-	    COUNT := COUNT + 1;
-	    ATAIL := TAIL(ATAIL);
+	while CUR /= CONST_VOID and then CUR /= CONST_VIRGIN and then KIND(CUR) = DN_SELECTED loop
+	    CUR := D(AS_DESIGNATOR, CUR);
 	end loop;
-	return COUNT;
-    end LENGTH;
+	if CUR /= CONST_VOID and then CUR /= CONST_VIRGIN and then KIND(CUR) in CLASS_DESIGNATOR then
+	    RES := D(SM_DEFN, CUR);
+	    if RES = CONST_VIRGIN then
+		return CONST_VOID;
+	    end if;
+	    return RES;
+	end if;
+	return CONST_VOID;
+    end GET_NAME_DEFN;
 
     function APPROP_STRUCT(TYPE_SPEC: TREE) return TREE is
 	TYPE_STRUCT: TREE := GET_BASE_STRUCT(TYPE_SPEC);
@@ -528,8 +519,7 @@ package body EXPRESO is
 			    ERROR(D(LX_SRCPOS, QUALIFIED), "Premature use of uncompleted private type in allocator");
 			elsif QT /= CONST_VOID and then IS_LIMITED_TYPE(QT) then
 			    ERROR(D(LX_SRCPOS, QUALIFIED), "Qualified allocator not allowed for limited type");
-			elsif QT /= CONST_VOID and then KIND(GET_BASE_STRUCT(QT)) = DN_INCOMPLETE
-			and then D(XD_FULL_TYPE_SPEC, GET_BASE_STRUCT(QT)) = CONST_VOID then
+			elsif IS_UNCOMPLETED_INCOMPLETE(QT) then
 			    ERROR(D(LX_SRCPOS, QUALIFIED), "Premature use of incomplete type in allocator");
 			end if;
 		    end;
@@ -553,18 +543,13 @@ package body EXPRESO is
 		    end if;
 		    FREEZE_TYPE(SUBTYPE_SPEC);
 		    FREEZE_TYPE(TYPE_SPEC);
-		    declare
-			SBS: constant TREE := GET_BASE_STRUCT(SUBTYPE_SPEC);
-		    begin
-			if SBS /= CONST_VOID and then KIND(SBS) = DN_INCOMPLETE
-			and then D(XD_FULL_TYPE_SPEC, SBS) = CONST_VOID then
-			    ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
-				  "Premature use of incomplete type in allocator");
-			elsif IS_UNCONSTRAINED_WITHOUT_DEFAULTS(SUBTYPE_SPEC) then
-			    ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
-				  "Allocator subtype must be constrained");
-			end if;
-		    end;
+		    if IS_UNCOMPLETED_INCOMPLETE(SUBTYPE_SPEC) then
+			ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
+			      "Premature use of incomplete type in allocator");
+		    elsif IS_UNCONSTRAINED_WITHOUT_DEFAULTS(SUBTYPE_SPEC) then
+			ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
+			      "Allocator subtype must be constrained");
+		    end if;
 		end if;
 		D(AS_SUBTYPE_INDICATION, EXP, SUBTYPE_INDICATION);
 		D(SM_EXP_TYPE, EXP, TYPE_SPEC);
@@ -908,8 +893,7 @@ package body EXPRESO is
 	    or else KIND(DESIG_STRUCT) in CLASS_PRIVATE_SPEC
 	    or else KIND(DESIG_STRUCT) = DN_INCOMPLETE then
 
-		if KIND(DESIG_STRUCT) = DN_INCOMPLETE
-		and then D(XD_FULL_TYPE_SPEC, DESIG_STRUCT) = CONST_VOID
+		if IS_UNCOMPLETED_INCOMPLETE(DESIG_STRUCT)
 		and then CONSTR_INC_CNT < 128 then
 		    CONSTR_INC_CNT := CONSTR_INC_CNT + 1;
 		    CONSTR_INC_TS(CONSTR_INC_CNT) := DESIG_STRUCT;

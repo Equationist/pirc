@@ -563,30 +563,12 @@ package body Diana_Util is
       Cur : TREE := Exc_Id;
    begin
       for Step in 1 .. 1024 loop
-         exit when Is_Void_Tree (Cur);
-         exit when KIND (Cur) /= DN_EXCEPTION_ID;
+         exit when Is_Void_Tree (Cur) or else KIND (Cur) /= DN_EXCEPTION_ID;
          declare
-            Ren : constant TREE := D (SM_RENAMES_EXC, Cur);
+            Def : constant TREE := Get_Name_Defn (D (SM_RENAMES_EXC, Cur));
          begin
-            exit when Is_Void_Tree (Ren);
-            if KIND (Ren) = DN_EXCEPTION_ID then
-               Cur := Ren;
-            elsif KIND (Ren) in CLASS_DESIGNATOR or else KIND (Ren) = DN_SELECTED then
-               declare
-                  Target : TREE := Ren;
-               begin
-                  while not Is_Void_Tree (Target) and then KIND (Target) = DN_SELECTED loop
-                     Target := D (AS_DESIGNATOR, Target);
-                  end loop;
-                  if not Is_Void_Tree (Target) and then KIND (Target) in CLASS_DESIGNATOR then
-                     Cur := D (SM_DEFN, Target);
-                  else
-                     exit;
-                  end if;
-               end;
-            else
-               exit;
-            end if;
+            exit when Is_Void_Tree (Def) or else KIND (Def) /= DN_EXCEPTION_ID;
+            Cur := Def;
          end;
       end loop;
       return Cur;
@@ -715,6 +697,62 @@ package body Diana_Util is
       end if;
    end Limbs_To_I64_Checked;
 
+   procedure Round_F64_To_I64_Checked
+     (V                    : Interfaces.IEEE_Float_64;
+      Val                  : out Integer_64;
+      Valid                : out Boolean;
+      Min_I                : Integer_64 := Integer_64'First;
+      Max_I                : Integer_64 := Integer_64'Last;
+      Allow_Pos_2_63_Clamp : Boolean := False;
+      Round_Outward        : Boolean := False)
+   is
+      Min_F : constant IEEE_Float_64 := IEEE_Float_64 (Min_I);
+      Max_F : constant IEEE_Float_64 := IEEE_Float_64 (Max_I);
+      Rnd   : IEEE_Float_64;
+   begin
+      Val   := 0;
+      Valid := True;
+      if not (V = V) then
+         Valid := False;
+         return;
+      end if;
+      if Round_Outward then
+         if V >= 0.0 then
+            Rnd := IEEE_Float_64'Ceiling (V);
+         else
+            Rnd := IEEE_Float_64'Floor (V);
+         end if;
+      else
+         Rnd := IEEE_Float_64'Rounding (V);
+      end if;
+      -- IEEE_Float_64(Integer_64'Last) = 2.0**63 = 9223372036854775808.0 which is > Integer_64'Last!
+      if Rnd < Min_F then
+         Val   := Min_I;
+         Valid := False;
+      elsif Rnd >= 9223372036854775808.0 then
+         Val := Max_I;
+         if not (Allow_Pos_2_63_Clamp and then Max_I = Integer_64'Last
+                 and then Rnd = 9223372036854775808.0)
+         then
+            Valid := False;
+         end if;
+      elsif Max_I < Integer_64'Last and then Rnd > Max_F then
+         Val   := Max_I;
+         Valid := False;
+      elsif Rnd <= -9223372036854775808.0 then
+         Val := Min_I;
+      else
+         Val := Integer_64 (Rnd);
+         if Val < Min_I then
+            Val   := Min_I;
+            Valid := False;
+         elsif Val > Max_I then
+            Val   := Max_I;
+            Valid := False;
+         end if;
+      end if;
+   end Round_F64_To_I64_Checked;
+
    procedure Eval_Int64_Checked
      (Val_Node   : TREE;
       Val        : out Integer_64;
@@ -754,27 +792,10 @@ package body Diana_Util is
                end if;
             end;
             declare
-               F : constant IEEE_Float_64 := Eval_Float64 (Val_Node);
-               R : IEEE_Float_64;
+               Ok : Boolean;
             begin
-               if not (F = F) then
-                  Val := 0;
-                  Overflowed := True;
-                  return;
-               end if;
-               R := IEEE_Float_64'Rounding (F);
-               -- IEEE_Float_64(Integer_64'Last) = 2.0**63 = 9223372036854775808.0 which is > Integer_64'Last!
-               if R >= 9223372036854775808.0 then
-                  Val := Integer_64'Last;
-                  Overflowed := True;
-               elsif R < -9223372036854775808.0 then
-                  Val := Integer_64'First;
-                  Overflowed := True;
-               elsif R = -9223372036854775808.0 then
-                  Val := Integer_64'First;
-               else
-                  Val := Integer_64 (R);
-               end if;
+               Round_F64_To_I64_Checked (Eval_Float64 (Val_Node), Val, Ok);
+               Overflowed := not Ok;
             end;
          end;
          return;
@@ -899,7 +920,6 @@ package body Diana_Util is
    function Is_Standard_Root_Enum (T : TREE; Name : String) return Boolean is
       B   : TREE := Base_Type_Spec (T);
       Src : TREE;
-      Reg : TREE;
    begin
       if Is_Void_Tree (B) or else KIND (B) /= DN_ENUMERATION then
          return False;
@@ -920,20 +940,7 @@ package body Diana_Util is
       if Is_Void_Tree (Src) or else Sym_Name (Src) /= Name then
          return False;
       end if;
-      Reg := D (XD_REGION, Src);
-      if Is_Void_Tree (Reg) or else KIND (Reg) /= DN_PACKAGE_ID then
-         return False;
-      end if;
-      if Sym_Name (Reg) = "_STANDRD" then
-         return True;
-      elsif Sym_Name (Reg) = "STANDARD" then
-         declare
-            Parent_R : constant TREE := D (XD_REGION, Reg);
-         begin
-            return Is_Void_Tree (Parent_R) or else Sym_Name (Parent_R) = "_STANDRD";
-         end;
-      end if;
-      return False;
+      return Is_Predefined_Standard_Pkg (D (XD_REGION, Src));
    end Is_Standard_Root_Enum;
 
    function Is_Boolean_Type (T : TREE) return Boolean is
@@ -1137,6 +1144,27 @@ package body Diana_Util is
       end if;
    end Get_Effective_Integer_Bounds;
 
+   function Min_Bits_For_Range (Lo, Hi : Integer_64) return Natural is
+      Min_V : constant Integer_64 := Integer_64'Min (Lo, Hi);
+      Max_V : constant Integer_64 := Integer_64'Max (Lo, Hi);
+   begin
+      if (Min_V >= 0 and then Max_V <= 255)
+        or else (Min_V >= -128 and then Max_V <= 127)
+      then
+         return 8;
+      elsif (Min_V >= 0 and then Max_V <= 65535)
+        or else (Min_V >= -32768 and then Max_V <= 32767)
+      then
+         return 16;
+      elsif (Min_V >= 0 and then Max_V <= 4294967295)
+        or else (Min_V >= -2147483648 and then Max_V <= 2147483647)
+      then
+         return 32;
+      else
+         return 64;
+      end if;
+   end Min_Bits_For_Range;
+
    function Scalar_Bits (T : TREE) return Natural is
       R : constant TREE := Resolve_Type_Spec (T);
       B : constant TREE := Base_Type_Spec (T);
@@ -1194,30 +1222,12 @@ package body Diana_Util is
                   Cur_E := Resolve_Type_Spec (D (SM_DERIVED, Cur_E));
                end loop;
                declare
-                  Need_B : Natural := 8;
+                  Need_B : constant Natural :=
+                    (if Has_Rep then Min_Bits_For_Range (Min_Rep, Max_Rep) else 8);
+                  Sz_B   : constant Natural :=
+                    (if Sz <= 8 then 8 elsif Sz <= 16 then 16 elsif Sz <= 32 then 32 else 64);
                begin
-                  if Has_Rep then
-                     if (Min_Rep >= 0 and then Max_Rep <= 255)
-                       or else (Min_Rep >= -128 and then Max_Rep <= 127)
-                     then
-                        Need_B := 8;
-                     elsif (Min_Rep >= 0 and then Max_Rep <= 65535)
-                       or else (Min_Rep >= -32768 and then Max_Rep <= 32767)
-                     then
-                        Need_B := 16;
-                     elsif (Min_Rep >= 0 and then Max_Rep <= 4294967295)
-                       or else (Min_Rep >= -2147483648 and then Max_Rep <= 2147483647)
-                     then
-                        Need_B := 32;
-                     else
-                        Need_B := 64;
-                     end if;
-                  end if;
-                  if Sz <= 8 then return Natural'Max (8, Need_B);
-                  elsif Sz <= 16 then return Natural'Max (16, Need_B);
-                  elsif Sz <= 32 then return Natural'Max (32, Need_B);
-                  else return 64;
-                  end if;
+                  return Natural'Max (Sz_B, Need_B);
                end;
             end;
          when DN_INTEGER =>
@@ -1225,7 +1235,8 @@ package body Diana_Util is
                Sz : Integer_64 := Safe_Impl_Size (R);
                St : Boolean;
                Lo, Hi : Integer_64;
-               Min_V, Max_V : Integer_64;
+               Min_V, Max_V : Integer_64 := 0;
+               Sz_B : Natural;
                Fits_Sz : Boolean := True;
             begin
                if Sz = 0 and then not Is_Void_Tree (B) and then KIND (B) = DN_INTEGER then
@@ -1235,21 +1246,10 @@ package body Diana_Util is
                if St then
                   Min_V := Integer_64'Min (Lo, Hi);
                   Max_V := Integer_64'Max (Lo, Hi);
-               else
-                  Min_V := 0;
-                  Max_V := 0;
                end if;
+               Sz_B := (if Sz <= 8 then 8 elsif Sz <= 16 then 16 elsif Sz <= 32 then 32 else 64);
                if Sz > 0 and then St then
-                  if Sz <= 8 then
-                     Fits_Sz := (Min_V >= -128 and then Max_V <= 127)
-                       or else (Min_V >= 0 and then Max_V <= 255);
-                  elsif Sz <= 16 then
-                     Fits_Sz := (Min_V >= -32768 and then Max_V <= 32767)
-                       or else (Min_V >= 0 and then Max_V <= 65535);
-                  elsif Sz <= 32 then
-                     Fits_Sz := (Min_V >= -2147483648 and then Max_V <= 2147483647)
-                       or else (Min_V >= 0 and then Max_V <= 4294967295);
-                  end if;
+                  Fits_Sz := Min_Bits_For_Range (Min_V, Max_V) <= Sz_B;
                end if;
                if Sz <= 0 or else not Fits_Sz then
                   if St then
@@ -1259,11 +1259,8 @@ package body Diana_Util is
                      end if;
                   end if;
                   return 32;
-               elsif Sz <= 8 then return 8;
-               elsif Sz <= 16 then return 16;
-               elsif Sz <= 32 then return 32;
-               else return 64;
                end if;
+               return Sz_B;
             end;
          when DN_FLOAT =>
             declare
@@ -1345,46 +1342,76 @@ package body Diana_Util is
       end if;
    end Pow2_Floor;
 
+   function Find_Fixed_Small_Node (T : TREE) return TREE is
+      Cur : TREE := T;
+   begin
+      for Step in 1 .. 16 loop
+         declare
+            R  : constant TREE := Resolve_Type_Spec (Cur);
+            B  : constant TREE := Base_Type_Spec (Cur);
+            Sm : TREE;
+         begin
+            if not Is_Void_Tree (B) and then KIND (B) = DN_FIXED then
+               Sm := D (CD_IMPL_SMALL, B);
+               if Has_Static_Val (Sm) then
+                  return Sm;
+               end if;
+            end if;
+            if not Is_Void_Tree (R) and then KIND (R) = DN_FIXED then
+               Sm := D (CD_IMPL_SMALL, R);
+               if Has_Static_Val (Sm) then
+                  return Sm;
+               end if;
+            end if;
+            exit when Is_Void_Tree (B) or else KIND (B) /= DN_FIXED
+              or else Is_Void_Tree (D (SM_DERIVED, B));
+            declare
+               Der : constant TREE := Resolve_Type_Spec (D (SM_DERIVED, B));
+            begin
+               exit when Is_Void_Tree (Der) or else Der = B or else Der = R or else KIND (Der) /= DN_FIXED;
+               Cur := Der;
+            end;
+         end;
+      end loop;
+      return CONST_VOID;
+   end Find_Fixed_Small_Node;
+
    -- Representation tick scale: ALWAYS use Base_Type_Spec(T) first so fixed subtypes
    -- with coarser DELTA still share the base type's scaled-integer representation!
    function Fixed_Small (T : TREE) return IEEE_Float_64 is
-      R  : constant TREE := Resolve_Type_Spec (T);
-      B  : constant TREE := Base_Type_Spec (T);
-      Sm : TREE;
+      Sm  : TREE := Find_Fixed_Small_Node (T);
+      Cur : TREE := T;
    begin
-      if not Is_Void_Tree (B) and then KIND (B) = DN_FIXED then
-         Sm := D (CD_IMPL_SMALL, B);
-         if Has_Static_Val (Sm) then
-            return Eval_Float64 (Sm);
-         end if;
+      if Has_Static_Val (Sm) then
+         return Eval_Float64 (Sm);
       end if;
-      if not Is_Void_Tree (R) and then KIND (R) = DN_FIXED then
-         Sm := D (CD_IMPL_SMALL, R);
-         if Has_Static_Val (Sm) then
-            return Eval_Float64 (Sm);
-         end if;
-      end if;
-      if not Is_Void_Tree (B) and then KIND (B) = DN_FIXED then
-         Sm := D (SM_ACCURACY, B);
-         if Has_Static_Val (Sm) then
-            return Pow2_Floor (Eval_Float64 (Sm));
-         end if;
-      end if;
-      if not Is_Void_Tree (R) and then KIND (R) = DN_FIXED then
-         Sm := D (SM_ACCURACY, R);
-         if Has_Static_Val (Sm) then
-            return Pow2_Floor (Eval_Float64 (Sm));
-         end if;
-      end if;
-      if not Is_Void_Tree (B) and then KIND (B) = DN_FIXED and then not Is_Void_Tree (D (SM_DERIVED, B)) then
+      for Step in 1 .. 16 loop
          declare
-            Der : constant TREE := Resolve_Type_Spec (D (SM_DERIVED, B));
+            R : constant TREE := Resolve_Type_Spec (Cur);
+            B : constant TREE := Base_Type_Spec (Cur);
          begin
-            if not Is_Void_Tree (Der) and then Der /= B and then Der /= R and then KIND (Der) = DN_FIXED then
-               return Fixed_Small (Der);
+            if not Is_Void_Tree (B) and then KIND (B) = DN_FIXED then
+               Sm := D (SM_ACCURACY, B);
+               if Has_Static_Val (Sm) then
+                  return Pow2_Floor (Eval_Float64 (Sm));
+               end if;
             end if;
+            if not Is_Void_Tree (R) and then KIND (R) = DN_FIXED then
+               Sm := D (SM_ACCURACY, R);
+               if Has_Static_Val (Sm) then
+                  return Pow2_Floor (Eval_Float64 (Sm));
+               end if;
+            end if;
+            exit when Is_Void_Tree (B) or else KIND (B) /= DN_FIXED
+              or else Is_Void_Tree (D (SM_DERIVED, B));
+            declare
+               Der : constant TREE := Resolve_Type_Spec (D (SM_DERIVED, B));
+            begin
+               exit when Is_Void_Tree (Der) or else Der = B or else Der = R or else KIND (Der) /= DN_FIXED;
+               Cur := Der;
+            end;
          end;
-      end if;
+      end loop;
       return 1.0E-9;
    end Fixed_Small;
 
@@ -1426,36 +1453,13 @@ package body Diana_Util is
       Num : out Integer_64;
       Den : out Integer_64)
    is
-      R  : constant TREE := Resolve_Type_Spec (T);
-      B  : constant TREE := Base_Type_Spec (T);
-      Sm : TREE := CONST_VOID;
+      Sm     : constant TREE := Find_Fixed_Small_Node (T);
       O1, O2 : Boolean;
       N, D_V : Integer_64;
    begin
       Ok  := False;
       Num := 1;
       Den := 1;
-      if not Is_Void_Tree (B) and then KIND (B) = DN_FIXED then
-         Sm := D (CD_IMPL_SMALL, B);
-      end if;
-      if (Is_Void_Tree (Sm) or else KIND (Sm) /= DN_REAL_VAL)
-        and then not Is_Void_Tree (R) and then KIND (R) = DN_FIXED
-      then
-         Sm := D (CD_IMPL_SMALL, R);
-      end if;
-      if (Is_Void_Tree (Sm) or else KIND (Sm) /= DN_REAL_VAL)
-        and then not Is_Void_Tree (B) and then KIND (B) = DN_FIXED
-        and then not Is_Void_Tree (D (SM_DERIVED, B))
-      then
-         declare
-            Der : constant TREE := Resolve_Type_Spec (D (SM_DERIVED, B));
-         begin
-            if not Is_Void_Tree (Der) and then Der /= B and then Der /= R and then KIND (Der) = DN_FIXED then
-               Fixed_Small_Rational (Der, Ok, Num, Den);
-               return;
-            end if;
-         end;
-      end if;
       if not Is_Void_Tree (Sm) and then KIND (Sm) = DN_REAL_VAL then
          Eval_Int64_Checked (D (XD_NUMER, Sm), N, O1);
          Eval_Int64_Checked (D (XD_DENOM, Sm), D_V, O2);
@@ -1479,7 +1483,6 @@ package body Diana_Util is
       Force_64      : Boolean := False;
       Round_Outward : Boolean := False)
    is
-      R    : constant TREE := Resolve_Type_Spec (Fixed_T);
       BT   : constant TREE := Base_Type_Spec (Fixed_T);
       Bits : constant Natural :=
         (if Force_64 then 64
@@ -1490,19 +1493,11 @@ package body Diana_Util is
       Max_I : constant Integer_64 :=
         (if Bits >= 64 then Integer_64'Last
          else Integer_64 (Shift_Left (Unsigned_64 (1), Bits - 1) - 1));
-      Sm_Node    : TREE := CONST_VOID;
+      Sm_Node    : constant TREE := Find_Fixed_Small_Node (Fixed_T);
       Used_Exact : Boolean := False;
    begin
       Val := 0;
       Ovf := False;
-      if not Is_Void_Tree (BT) and then KIND (BT) = DN_FIXED then
-         Sm_Node := D (CD_IMPL_SMALL, BT);
-      end if;
-      if (Is_Void_Tree (Sm_Node) or else KIND (Sm_Node) /= DN_REAL_VAL)
-        and then not Is_Void_Tree (R) and then KIND (R) = DN_FIXED
-      then
-         Sm_Node := D (CD_IMPL_SMALL, R);
-      end if;
       if not Is_Void_Tree (Sm_Node) and then KIND (Sm_Node) = DN_REAL_VAL
         and then not Is_Void_Tree (SV)
         and then (KIND (SV) = DN_REAL_VAL or else KIND (SV) = DN_NUM_VAL)
@@ -1541,45 +1536,18 @@ package body Diana_Util is
       end if;
       if not Used_Exact then
          declare
-            Sm    : constant IEEE_Float_64 := Fixed_Small (Fixed_T);
-            FVal  : constant IEEE_Float_64 := Eval_Float64 (SV);
-            Rat   : constant IEEE_Float_64 := (if Sm > 0.0 then FVal / Sm else 0.0);
-            Min_F : constant IEEE_Float_64 := IEEE_Float_64 (Min_I);
-            Max_F : constant IEEE_Float_64 := IEEE_Float_64 (Max_I);
-            Rnd   : IEEE_Float_64;
+            Sm   : constant IEEE_Float_64 := Fixed_Small (Fixed_T);
+            FVal : constant IEEE_Float_64 := Eval_Float64 (SV);
+            Rat  : constant IEEE_Float_64 := (if Sm > 0.0 then FVal / Sm else 0.0);
+            Ok   : Boolean;
          begin
-            if not (Rat = Rat) then
-               Ovf := True;
-               Val := 0;
-            else
-               if Round_Outward then
-                  if Rat >= 0.0 then
-                     Rnd := IEEE_Float_64'Ceiling (Rat);
-                  else
-                     Rnd := IEEE_Float_64'Floor (Rat);
-                  end if;
-               else
-                  Rnd := IEEE_Float_64'Rounding (Rat);
-               end if;
-               if Rnd < Min_F then
-                  Ovf := True; Val := Min_I;
-               elsif Bits >= 64 and then Rnd > 9223372036854775808.0 then
-                  Ovf := True; Val := Max_I;
-               elsif Bits < 64 and then Rnd > Max_F then
-                  Ovf := True; Val := Max_I;
-               elsif Rnd >= 9223372036854775808.0 then
-                  Val := Max_I;
-               elsif Rnd <= -9223372036854775808.0 then
-                  Val := Min_I;
-               else
-                  Val := Integer_64 (Rnd);
-                  if Val < Min_I then
-                     Ovf := True; Val := Min_I;
-                  elsif Val > Max_I then
-                     Ovf := True; Val := Max_I;
-                  end if;
-               end if;
-            end if;
+            Round_F64_To_I64_Checked
+              (Rat, Val, Ok,
+               Min_I                => Min_I,
+               Max_I                => Max_I,
+               Allow_Pos_2_63_Clamp => Bits >= 64,
+               Round_Outward        => Round_Outward);
+            Ovf := not Ok;
          end;
       end if;
    end Eval_Fixed_Ticks_Exact_Checked;
@@ -1640,6 +1608,29 @@ package body Diana_Util is
       return Fixed_Small (T);
    end Fixed_Delta;
 
+   procedure Get_Range_Bounds
+     (Range_Node : TREE;
+      Lo, Hi     : out Interfaces.Integer_64;
+      Valid      : out Boolean)
+   is
+   begin
+      Lo    := 0;
+      Hi    := 0;
+      Valid := False;
+      if not Is_Void_Tree (Range_Node) and then KIND (Range_Node) = DN_RANGE then
+         declare
+            V1 : constant TREE := Safe_SM_Value (D (AS_EXP1, Range_Node));
+            V2 : constant TREE := Safe_SM_Value (D (AS_EXP2, Range_Node));
+         begin
+            if Has_Static_Val (V1) and then Has_Static_Val (V2) then
+               Lo    := Eval_Int64 (V1);
+               Hi    := Eval_Int64 (V2);
+               Valid := True;
+            end if;
+         end;
+      end if;
+   end Get_Range_Bounds;
+
    procedure Get_Discrete_Bounds
      (T      : TREE;
       Static : out Boolean;
@@ -1655,25 +1646,7 @@ package body Diana_Util is
          return;
       end if;
       if KIND (R) = DN_INTEGER or else KIND (R) = DN_ENUMERATION then
-         declare
-            Rng : constant TREE := D (SM_RANGE, R);
-         begin
-            if not Is_Void_Tree (Rng) and then KIND (Rng) = DN_RANGE then
-               declare
-                  E1 : constant TREE := D (AS_EXP1, Rng);
-                  E2 : constant TREE := D (AS_EXP2, Rng);
-                  V1 : constant TREE := Safe_SM_Value (E1);
-                  V2 : constant TREE := Safe_SM_Value (E2);
-               begin
-                  if Has_Static_Val (V1) and then Has_Static_Val (V2) then
-                     Static := True;
-                     First := Eval_Int64 (V1);
-                     Last  := Eval_Int64 (V2);
-                     return;
-                  end if;
-               end;
-            end if;
-         end;
+         Get_Range_Bounds (D (SM_RANGE, R), First, Last, Static);
       end if;
    end Get_Discrete_Bounds;
 
@@ -1901,6 +1874,41 @@ package body Diana_Util is
       end loop;
       return To_String (Res);
    end Decode_Ada_String_Lit;
+
+   procedure For_Each_Comp_Decl (CL : TREE) is
+      DS    : TREE;
+      Decls : SEQ_TYPE;
+      Decl  : TREE;
+   begin
+      if Is_Void_Tree (CL) then
+         return;
+      end if;
+      DS := D (AS_DECL_S, CL);
+      if Is_Void_Tree (DS) then
+         return;
+      end if;
+      Decls := LIST (DS);
+      while not IS_EMPTY (Decls) loop
+         POP (Decls, Decl);
+         if KIND (Decl) = DN_VARIABLE_DECL then
+            declare
+               NS_Node : constant TREE := D (AS_SOURCE_NAME_S, Decl);
+            begin
+               if not Is_Void_Tree (NS_Node) then
+                  declare
+                     Names : SEQ_TYPE := LIST (NS_Node);
+                     CID   : TREE;
+                  begin
+                     while not IS_EMPTY (Names) loop
+                        POP (Names, CID);
+                        On_Comp_Id (CID, Decl);
+                     end loop;
+                  end;
+               end if;
+            end;
+         end if;
+      end loop;
+   end For_Each_Comp_Decl;
 
    function Type_Contains_Task_Generic (Raw_T : TREE; Depth : Natural := 0) return Boolean is
       R : constant TREE := Resolve_T (Raw_T);

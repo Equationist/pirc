@@ -44,15 +44,53 @@ package body SEMGLOB is
 	DEF_ACC_CNT := 0;
     end INITIALIZE_GLOBAL_DATA;
 
-    procedure FREEZE_REC(TS: TREE; DEPTH: NATURAL) is
+    procedure PUSH_BODY_BARRIER
+	( STATE:          out BODY_STATE_TYPE
+	; NEW_CAN_RETURN: BOOLEAN
+	; CLEAR_HANDLER:  BOOLEAN := TRUE )
+    is
+    begin
+	STATE.FUNC_HAS_RETURN := FUNC_HAS_RETURN;
+	STATE.CAN_RETURN := CAN_RETURN;
+	STATE.IN_HANDLER := IN_HANDLER;
+	STATE.STM_BARRIER := STM_BARRIER;
+	STATE.LOOP_BARRIER := LOOP_BARRIER;
+	CAN_RETURN := NEW_CAN_RETURN;
+	if CLEAR_HANDLER then
+	    IN_HANDLER := FALSE;
+	end if;
+	STM_BARRIER := STM_SP;
+	LOOP_BARRIER := LOOP_SP;
+    end PUSH_BODY_BARRIER;
+
+    procedure POP_BODY_BARRIER(STATE: BODY_STATE_TYPE) is
+    begin
+	FUNC_HAS_RETURN := STATE.FUNC_HAS_RETURN;
+	CAN_RETURN := STATE.CAN_RETURN;
+	IN_HANDLER := STATE.IN_HANDLER;
+	STM_BARRIER := STATE.STM_BARRIER;
+	LOOP_BARRIER := STATE.LOOP_BARRIER;
+    end POP_BODY_BARRIER;
+
+    function STRIP_TO_BASE_TYPE(TS: TREE) return TREE is
 	BT: TREE := TS;
     begin
-	if TS = CONST_VOID or else DEPTH > 8 then return; end if;
+	if BT = CONST_VOID then
+	    return CONST_VOID;
+	end if;
 	if KIND(BT) in CLASS_CONSTRAINED or else KIND(BT) in DN_ENUMERATION .. DN_FIXED then
 	    if D(SM_BASE_TYPE, BT) /= CONST_VOID then
 		BT := D(SM_BASE_TYPE, BT);
 	    end if;
 	end if;
+	return BT;
+    end STRIP_TO_BASE_TYPE;
+
+    procedure FREEZE_REC(TS: TREE; DEPTH: NATURAL) is
+	BT: TREE;
+    begin
+	if TS = CONST_VOID or else DEPTH > 8 then return; end if;
+	BT := STRIP_TO_BASE_TYPE(TS);
 	if BT = CONST_VOID then return; end if;
 	for I in 1 .. FROZEN_CNT loop
 	    if FROZEN_ARR(I) = BT then return; end if;
@@ -63,7 +101,7 @@ package body SEMGLOB is
 	end if;
 	if KIND(BT) = DN_ARRAY then
 	    FREEZE_REC(D(SM_COMP_TYPE, BT), DEPTH + 1);
-	    if KIND(BT) = DN_ARRAY and then D(SM_INDEX_S, BT) /= CONST_VOID then
+	    if D(SM_INDEX_S, BT) /= CONST_VOID then
 		declare
 		    IL: SEQ_TYPE := LIST(D(SM_INDEX_S, BT));
 		    IT: TREE;
@@ -145,14 +183,9 @@ package body SEMGLOB is
     end FREEZE_TYPE;
 
     function IS_FROZEN(TS: TREE) return BOOLEAN is
-	BT: TREE := TS;
+	BT: constant TREE := STRIP_TO_BASE_TYPE(TS);
     begin
-	if TS = CONST_VOID then return FALSE; end if;
-	if KIND(BT) in CLASS_CONSTRAINED or else KIND(BT) in DN_ENUMERATION .. DN_FIXED then
-	    if D(SM_BASE_TYPE, BT) /= CONST_VOID then
-		BT := D(SM_BASE_TYPE, BT);
-	    end if;
-	end if;
+	if BT = CONST_VOID then return FALSE; end if;
 	for I in 1 .. FROZEN_CNT loop
 	    if FROZEN_ARR(I) = BT then return TRUE; end if;
 	end loop;

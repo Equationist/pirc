@@ -49,29 +49,11 @@ package body DERIVED is
 
 	-- LRM 3.4(11) (ADV-3.4-06): do not derive operations from an enclosing package
 	-- visible part whose end has not yet been reached (including inside nested packages).
-	declare
-	    IN_PARENT_VIS: BOOLEAN := FALSE;
-	    CUR_R: TREE := H.REGION_DEF;
-	begin
-	    if CUR_R /= CONST_VOID then
-		if H.IS_IN_SPEC and then PARENT_REGION = D(XD_SOURCE_NAME, CUR_R) then
-		    IN_PARENT_VIS := TRUE;
-		else
-		    while CUR_R /= CONST_VOID and then DB(XD_IS_IN_SPEC, CUR_R) loop
-			CUR_R := D(XD_REGION_DEF, CUR_R);
-			if CUR_R /= CONST_VOID and then PARENT_REGION = D(XD_SOURCE_NAME, CUR_R) then
-			    IN_PARENT_VIS := TRUE;
-			    exit;
-			end if;
-		    end loop;
-		end if;
-	    end if;
-
 	if (KIND(PARENT_REGION) = DN_PACKAGE_ID
 	    or else (KIND(PARENT_REGION) = DN_GENERIC_ID
 		     and then KIND(D(SM_SPEC, PARENT_REGION)) = DN_PACKAGE_SPEC))
 	and then DB(XD_IS_IN_SPEC, PARENT_DEF)
-	and then not IN_PARENT_VIS
+	and then not IN_ENCLOSING_VISIBLE_PART(PARENT_REGION, H)
 	then
 
 	    -- scan decl list of visible part in which parent is defined
@@ -193,7 +175,6 @@ package body DERIVED is
 
 	-- return the list of derived subprograms
 	return DERIVED_SUBPROGRAM_LIST;
-	end;
     end MAKE_DERIVED_SUBPROGRAM_LIST;
 
 

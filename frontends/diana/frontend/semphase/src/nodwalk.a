@@ -134,9 +134,7 @@ package body NODWALK is
 		if ALLOW_INCOMPLETE then
 		    SN := D(AS_SOURCE_NAME, IT);
 		    if SN /= CONST_VOID and then KIND(SN) in CLASS_TYPE_NAME
-		    and then D(SM_TYPE_SPEC, SN) /= CONST_VOID
-		    and then KIND(D(SM_TYPE_SPEC, SN)) = DN_INCOMPLETE
-		    and then D(XD_FULL_TYPE_SPEC, D(SM_TYPE_SPEC, SN)) = CONST_VOID then
+		    and then IS_UNCOMPLETED_INCOMPLETE(D(SM_TYPE_SPEC, SN)) then
 			return TRUE;
 		    end if;
 		end if;
@@ -162,9 +160,7 @@ package body NODWALK is
 	    when DN_TYPE_DECL =>
 		SN := D(AS_SOURCE_NAME, IT);
 		if SN /= CONST_VOID and then KIND(SN) in CLASS_TYPE_NAME
-		and then D(SM_TYPE_SPEC, SN) /= CONST_VOID
-		and then KIND(D(SM_TYPE_SPEC, SN)) = DN_INCOMPLETE
-		and then D(XD_FULL_TYPE_SPEC, D(SM_TYPE_SPEC, SN)) = CONST_VOID then
+		and then IS_UNCOMPLETED_INCOMPLETE(D(SM_TYPE_SPEC, SN)) then
 		    ERROR(D(LX_SRCPOS, IT), "Missing full declaration for incomplete type");
 		end if;
 	    when DN_SUBPROG_ENTRY_DECL =>
@@ -208,13 +204,8 @@ package body NODWALK is
     end CHECK_COMPLETIONS;
 
     function TYPE_CONTAINS_TARGET(TS: TREE; TARGET: TREE; DEPTH: NATURAL) return BOOLEAN is
-	CUR: TREE := TS;
+	CUR: constant TREE := TS;
 	CL: TREE;
-	DL: SEQ_TYPE;
-	DECL: TREE;
-	VP: TREE;
-	VL: SEQ_TYPE;
-	V: TREE;
     begin
 	if CUR = CONST_VOID or else TARGET = CONST_VOID or else DEPTH > 24 then
 	    return FALSE;
@@ -237,47 +228,20 @@ package body NODWALK is
 	    CL := D(SM_COMP_LIST, CUR);
 	    if CL /= CONST_VOID and then KIND(CL) = DN_COMP_LIST then
 		declare
-		    function CHECK_CL(C: TREE; D_CUR: NATURAL) return BOOLEAN is
-			DS_N: TREE;
-			D_L: SEQ_TYPE;
-			D_IT: TREE;
-			SN_L: SEQ_TYPE;
-			V_P: TREE;
-			V_L: SEQ_TYPE;
-			V_IT: TREE;
+		    FOUND: BOOLEAN := FALSE;
+		    procedure CHK(DECL: TREE; STOP: in out BOOLEAN) is
+			SN_L: constant SEQ_TYPE := LIST(D(AS_SOURCE_NAME_S, DECL));
 		    begin
-			if C = CONST_VOID or else KIND(C) /= DN_COMP_LIST or else D_CUR > 24 then
-			    return FALSE;
+			if not IS_EMPTY(SN_L)
+			and then TYPE_CONTAINS_TARGET(D(SM_OBJ_TYPE, HEAD(SN_L)), TARGET, DEPTH + 1) then
+			    FOUND := TRUE;
+			    STOP := TRUE;
 			end if;
-			DS_N := D(AS_DECL_S, C);
-			if DS_N /= CONST_VOID then
-			    D_L := LIST(DS_N);
-			    while not IS_EMPTY(D_L) loop
-				POP(D_L, D_IT);
-				if KIND(D_IT) = DN_VARIABLE_DECL then
-				    SN_L := LIST(D(AS_SOURCE_NAME_S, D_IT));
-				    if not IS_EMPTY(SN_L)
-				    and then TYPE_CONTAINS_TARGET(D(SM_OBJ_TYPE, HEAD(SN_L)), TARGET, D_CUR + 1) then
-					return TRUE;
-				    end if;
-				end if;
-			    end loop;
-			end if;
-			V_P := D(AS_VARIANT_PART, C);
-			if V_P /= CONST_VOID and then KIND(V_P) = DN_VARIANT_PART then
-			    V_L := LIST(D(AS_VARIANT_S, V_P));
-			    while not IS_EMPTY(V_L) loop
-				POP(V_L, V_IT);
-				if KIND(V_IT) = DN_VARIANT
-				and then CHECK_CL(D(AS_COMP_LIST, V_IT), D_CUR + 1) then
-				    return TRUE;
-				end if;
-			    end loop;
-			end if;
-			return FALSE;
-		    end CHECK_CL;
+		    end CHK;
+		    procedure WALK_CL is new WALK_COMP_LIST(CHK);
 		begin
-		    return CHECK_CL(CL, DEPTH + 1);
+		    WALK_CL(CL, MAX_DEPTH => 24);
+		    return FOUND;
 		end;
 	    end if;
 	when others =>
@@ -303,30 +267,65 @@ package body NODWALK is
 		( NODE: TREE
 		; H: H_TYPE
 		; DEFER_VISIBLE: BOOLEAN := FALSE );
-    procedure FINISH_VARIABLE_DECL(NODE: TREE; H: H_TYPE);
     function IS_CONSTANT_EXP (EXP: TREE) return BOOLEAN;
     procedure REPROCESS_USE_CLAUSES(DECL_S: TREE; H: H_TYPE);
     procedure FIXUP_CONSTRAINED_ARRAY_OBJECTS(SOURCE_NAME_S: TREE; H: H_TYPE);
     procedure CHECK_EQUALITY_OPERATOR(OPERATOR_ID: TREE; H: H_TYPE);
 
-    -- $$$$ should be combined with upper case for make_used_op_from_string
-    procedure FORCE_UPPER_CASE(OPERATOR_ID: TREE) is
-	function MAKE_UPPER_CASE(A_IN: STRING) return STRING is
-            MAGIC: constant := CHARACTER'POS('a') - CHARACTER'POS('A');
-            A: STRING (A_IN'RANGE) := A_IN;
-	begin
-            for II in A'RANGE loop
-                if A(II) in 'a' .. 'z' then
-                    A(II) := CHARACTER'VAL(CHARACTER'POS(A(II)) - MAGIC);
-		end if;
-	    end loop;
-	    return A;
-	end MAKE_UPPER_CASE;
-
+    procedure VALIDATE_OPERATOR_ID(OPERATOR_ID: TREE) is
     begin
+	if KIND(OPERATOR_ID) /= DN_OPERATOR_ID then
+	    return;
+	end if;
 	D(LX_SYMREP, OPERATOR_ID, STORESYM
-		( MAKE_UPPER_CASE(PRINTNAME(D(LX_SYMREP, OPERATOR_ID))) ) );
-    end FORCE_UPPER_CASE;
+		( TO_UPPER_CASE(PRINTNAME(D(LX_SYMREP, OPERATOR_ID))) ) );
+	declare
+	    OP: constant STRING := PRINTNAME(D(LX_SYMREP, OPERATOR_ID));
+	begin
+	    if OP /= """AND""" and then OP /= """OR""" and then OP /= """XOR"""
+	    and then OP /= """=""" and then OP /= """/="""
+	    and then OP /= """<""" and then OP /= """<="""
+	    and then OP /= """>""" and then OP /= """>="""
+	    and then OP /= """+""" and then OP /= """-""" and then OP /= """&"""
+	    and then OP /= """*""" and then OP /= """/"""
+	    and then OP /= """MOD""" and then OP /= """REM""" and then OP /= """**"""
+	    and then OP /= """ABS""" and then OP /= """NOT""" then
+		ERROR(D(LX_SRCPOS, OPERATOR_ID), "Invalid operator symbol - " & OP);
+	    end if;
+	end;
+    end VALIDATE_OPERATOR_ID;
+
+    procedure MARK_PACKAGE_USED(NAME_DEFN: TREE; ALLOW_GENERIC: BOOLEAN := FALSE) is
+	BASE_ID: constant TREE := GET_BASE_PACKAGE(NAME_DEFN);
+	PACKAGE_DEF: TREE;
+    begin
+	if BASE_ID = CONST_VOID then
+	    return;
+	end if;
+	if KIND(BASE_ID) = DN_PACKAGE_ID
+	or else (ALLOW_GENERIC
+		 and then KIND(BASE_ID) = DN_GENERIC_ID
+		 and then D(SM_SPEC, BASE_ID) /= CONST_VOID
+		 and then KIND(D(SM_SPEC, BASE_ID)) = DN_PACKAGE_SPEC) then
+	    PACKAGE_DEF := GET_DEF_FOR_ID(BASE_ID);
+	    if DI(XD_LEX_LEVEL, PACKAGE_DEF) <= 0
+	    and then not DB(XD_IS_USED, PACKAGE_DEF) then
+		DB(XD_IS_USED, PACKAGE_DEF, TRUE);
+		SU.USED_PACKAGE_LIST := INSERT(SU.USED_PACKAGE_LIST, PACKAGE_DEF);
+	    end if;
+	end if;
+    end MARK_PACKAGE_USED;
+
+    procedure CLEAR_NAME_DEFN(NAME: TREE) is
+	TARGET: TREE := NAME;
+    begin
+	if KIND(TARGET) = DN_SELECTED then
+	    TARGET := D(AS_DESIGNATOR, TARGET);
+	end if;
+	if TARGET /= CONST_VOID and then KIND(TARGET) in CLASS_DESIGNATOR then
+	    D(SM_DEFN, TARGET, CONST_VOID);
+	end if;
+    end CLEAR_NAME_DEFN;
 
     procedure WALK(NODE: TREE; H: H_TYPE) is
 
@@ -386,8 +385,7 @@ package body NODWALK is
 		if TYPE_SPEC /= CONST_VOID then
 		    if CONTAINS_UNCOMPLETED_PRIVATE(TYPE_SPEC) then
 			ERROR(D(LX_SRCPOS, TYPE_DEF), "Premature use of uncompleted private type");
-		    elsif KIND(GET_BASE_STRUCT(TYPE_SPEC)) = DN_INCOMPLETE
-		    and then D(XD_FULL_TYPE_SPEC, GET_BASE_STRUCT(TYPE_SPEC)) = CONST_VOID then
+		    elsif IS_UNCOMPLETED_INCOMPLETE(TYPE_SPEC) then
 			ERROR(D(LX_SRCPOS, TYPE_DEF), "Premature use of incomplete type");
 		    end if;
 		end if;
@@ -454,8 +452,7 @@ package body NODWALK is
 		-- private (for non-component vars) and uncompleted incomplete types (including
 		-- anonymous constrained array declarations).
 		if TYPE_SPEC /= CONST_VOID then
-		    if KIND(GET_BASE_STRUCT(TYPE_SPEC)) = DN_INCOMPLETE
-		    and then D(XD_FULL_TYPE_SPEC, GET_BASE_STRUCT(TYPE_SPEC)) = CONST_VOID then
+		    if IS_UNCOMPLETED_INCOMPLETE(TYPE_SPEC) then
 			ERROR(D(LX_SRCPOS, TYPE_DEF), "Premature use of incomplete type");
 		    elsif (H.REGION_DEF = CONST_VOID
 			   or else D(XD_SOURCE_NAME, H.REGION_DEF) = CONST_VOID
@@ -516,6 +513,23 @@ package body NODWALK is
 
 			procedure CHECK_COMP_TYPE_DEF(TD: TREE) is
 			    CON: TREE;
+
+			    procedure CHECK_INDEX_CONSTRAINT(IC: TREE) is
+				RL: SEQ_TYPE := LIST(D(AS_DISCRETE_RANGE_S, IC));
+				R: TREE;
+			    begin
+				while not IS_EMPTY(RL) loop
+				    POP(RL, R);
+				    if KIND(R) = DN_RANGE then
+					CHECK_DISCR_EXPR(D(AS_EXP1, R), TRUE, 0);
+					CHECK_DISCR_EXPR(D(AS_EXP2, R), TRUE, 0);
+				    elsif KIND(R) = DN_DISCRETE_SUBTYPE then
+					CHECK_COMP_TYPE_DEF(D(AS_SUBTYPE_INDICATION, R));
+				    else
+					CHECK_DISCR_EXPR(R, FALSE, 0);
+				    end if;
+				end loop;
+			    end CHECK_INDEX_CONSTRAINT;
 			begin
 			    if TD = CONST_VOID then
 				return;
@@ -523,22 +537,7 @@ package body NODWALK is
 			    if KIND(TD) = DN_CONSTRAINED_ARRAY_DEF then
 				CON := D(AS_CONSTRAINT, TD);
 				if CON /= CONST_VOID and then KIND(CON) = DN_INDEX_CONSTRAINT then
-				    declare
-					RL: SEQ_TYPE := LIST(D(AS_DISCRETE_RANGE_S, CON));
-					R: TREE;
-				    begin
-					while not IS_EMPTY(RL) loop
-					    POP(RL, R);
-					    if KIND(R) = DN_RANGE then
-						CHECK_DISCR_EXPR(D(AS_EXP1, R), TRUE, 0);
-						CHECK_DISCR_EXPR(D(AS_EXP2, R), TRUE, 0);
-					    elsif KIND(R) = DN_DISCRETE_SUBTYPE then
-						CHECK_COMP_TYPE_DEF(D(AS_SUBTYPE_INDICATION, R));
-					    else
-						CHECK_DISCR_EXPR(R, FALSE, 0);
-					    end if;
-					end loop;
-				    end;
+				    CHECK_INDEX_CONSTRAINT(CON);
 				end if;
 				CHECK_COMP_TYPE_DEF(D(AS_SUBTYPE_INDICATION, TD));
 			    elsif KIND(TD) = DN_SUBTYPE_INDICATION then
@@ -547,22 +546,7 @@ package body NODWALK is
 				    return;
 				end if;
 				if KIND(CON) = DN_INDEX_CONSTRAINT then
-				    declare
-					RL: SEQ_TYPE := LIST(D(AS_DISCRETE_RANGE_S, CON));
-					R: TREE;
-				    begin
-					while not IS_EMPTY(RL) loop
-					    POP(RL, R);
-					    if KIND(R) = DN_RANGE then
-						CHECK_DISCR_EXPR(D(AS_EXP1, R), TRUE, 0);
-						CHECK_DISCR_EXPR(D(AS_EXP2, R), TRUE, 0);
-					    elsif KIND(R) = DN_DISCRETE_SUBTYPE then
-						CHECK_COMP_TYPE_DEF(D(AS_SUBTYPE_INDICATION, R));
-					    else
-						CHECK_DISCR_EXPR(R, FALSE, 0);
-					    end if;
-					end loop;
-				    end;
+				    CHECK_INDEX_CONSTRAINT(CON);
 				elsif KIND(CON) = DN_DSCRMT_CONSTRAINT then
 				    declare
 					AL: SEQ_TYPE := LIST(D(AS_GENERAL_ASSOC_S, CON));
@@ -683,7 +667,6 @@ package body NODWALK is
 		NAME: TREE := D(AS_NAME, NODE);
 
 		TYPE_SPEC: TREE;
-		TYPESET: TYPESET_TYPE;
 	    begin
 
 		-- insert names in the environment
@@ -1014,9 +997,7 @@ package body NODWALK is
 		TYPE_SPEC: TREE;
 	    begin
 		TYPE_SPEC := EVAL_TYPE_DEF(SUBTYPE_INDICATION, SOURCE_NAME, H);
-		if TYPE_SPEC /= CONST_VOID
-		and then KIND(GET_BASE_STRUCT(TYPE_SPEC)) = DN_INCOMPLETE
-		and then D(XD_FULL_TYPE_SPEC, GET_BASE_STRUCT(TYPE_SPEC)) = CONST_VOID then
+		if IS_UNCOMPLETED_INCOMPLETE(TYPE_SPEC) then
 		    ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION), "Premature use of incomplete type");
 		end if;
 		if TYPE_SPEC /= CONST_VOID
@@ -1204,23 +1185,7 @@ package body NODWALK is
 		SOURCE_DEF: TREE;
 		PRIOR_DEF: TREE;
 	    begin
-		if KIND(SOURCE_NAME) = DN_OPERATOR_ID then
-		    FORCE_UPPER_CASE(SOURCE_NAME);
-		    declare
-			OP: constant STRING := PRINTNAME(D(LX_SYMREP, SOURCE_NAME));
-		    begin
-			if OP /= """AND""" and then OP /= """OR""" and then OP /= """XOR"""
-			and then OP /= """=""" and then OP /= """/="""
-			and then OP /= """<""" and then OP /= """<="""
-			and then OP /= """>""" and then OP /= """>="""
-			and then OP /= """+""" and then OP /= """-""" and then OP /= """&"""
-			and then OP /= """*""" and then OP /= """/"""
-			and then OP /= """MOD""" and then OP /= """REM""" and then OP /= """**"""
-			and then OP /= """ABS""" and then OP /= """NOT""" then
-			    ERROR(D(LX_SRCPOS, SOURCE_NAME), "Invalid operator symbol - " & OP);
-			end if;
-		    end;
-		end if;
+		VALIDATE_OPERATOR_ID(SOURCE_NAME);
 		SOURCE_DEF := MAKE_DEF_FOR_ID(SOURCE_NAME,H);
 		D(SM_SPEC, SOURCE_NAME, HEADER);
 		if KIND(SOURCE_NAME) /= DN_ENTRY_ID then
@@ -1355,17 +1320,8 @@ package body NODWALK is
 		    else
 			-- Reject renaming of named numbers and enumeration literals
 			declare
-			    HEAD_DEFN: TREE := CONST_VOID;
-			    HEAD_NODE: TREE := NAME;
+			    HEAD_DEFN: constant TREE := GET_NAME_DEFN(NAME);
 			begin
-			    if KIND(HEAD_NODE) = DN_SELECTED then
-				HEAD_NODE := D(AS_DESIGNATOR, HEAD_NODE);
-			    end if;
-			    if HEAD_NODE /= CONST_VOID
-			    and then (KIND(HEAD_NODE) = DN_USED_OBJECT_ID
-				      or else KIND(HEAD_NODE) in CLASS_USED_NAME) then
-				HEAD_DEFN := D(SM_DEFN, HEAD_NODE);
-			    end if;
 			    if HEAD_DEFN /= CONST_VOID
 			    and then (KIND(HEAD_DEFN) = DN_NUMBER_ID
 				      or else KIND(HEAD_DEFN) = DN_ENUMERATION_ID
@@ -1486,13 +1442,11 @@ package body NODWALK is
 	-- for a use clause (not part of a context clause)
 	when DN_USE =>
 	    declare
-		NAME_S: TREE := D(AS_NAME_S, NODE);
+		NAME_S: constant TREE := D(AS_NAME_S, NODE);
 
 		NAME_LIST: SEQ_TYPE := LIST(NAME_S);
 		NAME: TREE;
-		NAME_DEFN: TREE;
 		NEW_NAME_LIST: SEQ_TYPE := MAKE;
-		PACKAGE_DEF: TREE;
 	    begin
 
 		-- for each used name
@@ -1502,39 +1456,7 @@ package body NODWALK is
 		    -- evaluate and resolve package name
 		    NAME := WALK_NAME(DN_PACKAGE_ID, NAME);
 		    NEW_NAME_LIST := APPEND(NEW_NAME_LIST, NAME);
-
-		    -- get the package id of the original (unrenamed) package
-		    loop
-			NAME_DEFN := GET_NAME_DEFN(NAME);
-			exit
-			    when NAME_DEFN = CONST_VOID
-			    or else KIND(NAME_DEFN) /= DN_PACKAGE_ID
-			    or else KIND(D(SM_UNIT_DESC, NAME_DEFN))
-					/= DN_RENAMES_UNIT;
-			NAME := D(AS_NAME, D(SM_UNIT_DESC, NAME_DEFN));
-		    end loop;
-
-		    -- if it is indeed a package id (or enclosing generic package)
-		    if KIND(NAME_DEFN) = DN_PACKAGE_ID
-		    or else (KIND(NAME_DEFN) = DN_GENERIC_ID
-			     and then D(SM_SPEC, NAME_DEFN) /= CONST_VOID
-			     and then KIND(D(SM_SPEC, NAME_DEFN)) = DN_PACKAGE_SPEC) then
-
-			-- get the def corresponding to the package
-			PACKAGE_DEF := GET_DEF_FOR_ID(NAME_DEFN);
-
-			-- if it is not an enclosing region and not used
-			if DI(XD_LEX_LEVEL, PACKAGE_DEF) <= 0
-			and then not DB(XD_IS_USED, PACKAGE_DEF) then
-
-			    -- mark it used
-			    DB(XD_IS_USED, PACKAGE_DEF, TRUE);
-
-			    -- add it to list of used regions
-			    SU.USED_PACKAGE_LIST
-				    := INSERT(SU.USED_PACKAGE_LIST,PACKAGE_DEF);
-			end if;
-		    end if;
+		    MARK_PACKAGE_USED(GET_NAME_DEFN(NAME), ALLOW_GENERIC => TRUE);
 		end loop;
 
 		-- replace name list with list of resolved names
@@ -1565,23 +1487,7 @@ package body NODWALK is
 		SOURCE_DEF: TREE;
 		PRIOR_DEF: TREE;
 	    begin
-		if KIND(SOURCE_NAME) = DN_OPERATOR_ID then
-		    FORCE_UPPER_CASE(SOURCE_NAME);
-		    declare
-			OP: constant STRING := PRINTNAME(D(LX_SYMREP, SOURCE_NAME));
-		    begin
-			if OP /= """AND""" and then OP /= """OR""" and then OP /= """XOR"""
-			and then OP /= """=""" and then OP /= """/="""
-			and then OP /= """<""" and then OP /= """<="""
-			and then OP /= """>""" and then OP /= """>="""
-			and then OP /= """+""" and then OP /= """-""" and then OP /= """&"""
-			and then OP /= """*""" and then OP /= """/"""
-			and then OP /= """MOD""" and then OP /= """REM""" and then OP /= """**"""
-			and then OP /= """ABS""" and then OP /= """NOT""" then
-			    ERROR(D(LX_SRCPOS, SOURCE_NAME), "Invalid operator symbol - " & OP);
-			end if;
-		    end;
-		end if;
+		VALIDATE_OPERATOR_ID(SOURCE_NAME);
 		SOURCE_DEF := MAKE_DEF_FOR_ID(SOURCE_NAME,H);
 		D(SM_SPEC, SOURCE_NAME, HEADER);
 		D(SM_UNIT_DESC, SOURCE_NAME, CONST_VOID);
@@ -1702,17 +1608,10 @@ package body NODWALK is
 		    MAKE_DEF_VISIBLE(SOURCE_DEF, D(SM_SPEC, FIRST_NAME));
 		end if;
 		declare
-		    PREV_HAS_RET: constant BOOLEAN := FUNC_HAS_RETURN;
-		    PREV_CAN_RET: constant BOOLEAN := CAN_RETURN;
-		    PREV_IN_HND:  constant BOOLEAN := IN_HANDLER;
-		    PREV_STM_B:   constant NATURAL := STM_BARRIER;
-		    PREV_LOOP_B:  constant NATURAL := LOOP_BARRIER;
+		    B_STATE: BODY_STATE_TYPE;
 		    IS_FUNC_BODY: BOOLEAN := FALSE;
 		begin
-		    CAN_RETURN := TRUE;
-		    IN_HANDLER := FALSE;
-		    STM_BARRIER := STM_SP;
-		    LOOP_BARRIER := LOOP_SP;
+		    PUSH_BODY_BARRIER(B_STATE, NEW_CAN_RETURN => TRUE);
 		    if KIND(D(XD_HEADER,SOURCE_DEF)) = DN_FUNCTION_SPEC then
 			H.RETURN_TYPE := GET_BASE_TYPE
 					(D(AS_NAME,D(XD_HEADER,SOURCE_DEF)));
@@ -1723,11 +1622,7 @@ package body NODWALK is
 		    if IS_FUNC_BODY and then not FUNC_HAS_RETURN then
 			ERROR(D(LX_SRCPOS, NODE), "Function body must contain a return statement");
 		    end if;
-		    FUNC_HAS_RETURN := PREV_HAS_RET;
-		    CAN_RETURN := PREV_CAN_RET;
-		    IN_HANDLER := PREV_IN_HND;
-		    STM_BARRIER := PREV_STM_B;
-		    LOOP_BARRIER := PREV_LOOP_B;
+		    POP_BODY_BARRIER(B_STATE);
 		end;
 		if KIND(FIRST_NAME) = DN_GENERIC_ID then
 		    MAKE_DEF_VISIBLE(SOURCE_DEF);
@@ -1820,25 +1715,16 @@ package body NODWALK is
 			end if;
 		    end;
 		    declare
-			PREV_CAN_RET: constant BOOLEAN := CAN_RETURN;
-			PREV_IN_HND:  constant BOOLEAN := IN_HANDLER;
-			PREV_STM_B:   constant NATURAL := STM_BARRIER;
-			PREV_LOOP_B:  constant NATURAL := LOOP_BARRIER;
+			B_STATE: BODY_STATE_TYPE;
 			SPEC: constant TREE := D(SM_SPEC, SOURCE_NAME);
 		    begin
-			CAN_RETURN := FALSE;
-			IN_HANDLER := FALSE;
-			STM_BARRIER := STM_SP;
-			LOOP_BARRIER := LOOP_SP;
+			PUSH_BODY_BARRIER(B_STATE, NEW_CAN_RETURN => FALSE);
 			WALK_UNIT_DESC(SOURCE_NAME, BODY_NODE, H);
 			if SPEC /= CONST_VOID and then KIND(SPEC) = DN_PACKAGE_SPEC then
 			    CHECK_COMPLETIONS(D(AS_DECL_S1, SPEC));
 			    CHECK_COMPLETIONS(D(AS_DECL_S2, SPEC));
 			end if;
-			CAN_RETURN := PREV_CAN_RET;
-			IN_HANDLER := PREV_IN_HND;
-			STM_BARRIER := PREV_STM_B;
-			LOOP_BARRIER := PREV_LOOP_B;
+			POP_BODY_BARRIER(B_STATE);
 		    end;
 		    LEAVE_BODY(SOURCE_DEF, S);
 		    if KIND(FIRST_NAME) = DN_GENERIC_ID then
@@ -1904,34 +1790,14 @@ package body NODWALK is
 		if TASK_TYPE /= CONST_VOID then
 		    RECORD_BODY(PRIOR_NAME);
 		end if;
-		if KIND(BODY_NODE) /= DN_STUB then
-		    if TASK_TYPE /= CONST_VOID then
-			null;
-			-- D(XD_BODY, TASK_TYPE, BODY_NODE);
-		    end if;
-		else
-		    if TASK_TYPE /= CONST_VOID then
-			null;
-			-- D(XD_STUB, TASK_TYPE, SOURCE_NAME);
-		    end if;
-		end if;
 
 		ENTER_BODY(SOURCE_DEF, H, S);
 		declare
-		    PREV_CAN_RET: constant BOOLEAN := CAN_RETURN;
-		    PREV_IN_HND:  constant BOOLEAN := IN_HANDLER;
-		    PREV_STM_B:   constant NATURAL := STM_BARRIER;
-		    PREV_LOOP_B:  constant NATURAL := LOOP_BARRIER;
+		    B_STATE: BODY_STATE_TYPE;
 		begin
-		    CAN_RETURN := FALSE;
-		    IN_HANDLER := FALSE;
-		    STM_BARRIER := STM_SP;
-		    LOOP_BARRIER := LOOP_SP;
+		    PUSH_BODY_BARRIER(B_STATE, NEW_CAN_RETURN => FALSE);
 		    WALK_UNIT_DESC(SOURCE_NAME, BODY_NODE, H);
-		    CAN_RETURN := PREV_CAN_RET;
-		    IN_HANDLER := PREV_IN_HND;
-		    STM_BARRIER := PREV_STM_B;
-		    LOOP_BARRIER := PREV_LOOP_B;
+		    POP_BODY_BARRIER(B_STATE);
 		end;
 		LEAVE_BODY(SOURCE_DEF, S);
 	    end;
@@ -1980,9 +1846,7 @@ package body NODWALK is
 		    DUMMY := EVAL_TYPE_MARK(NAME);
 		    NAME := RESOLVE_TYPE_MARK(NAME);
 		    D(AS_NAME, NODE, NAME);
-		    if DUMMY /= CONST_VOID
-		    and then KIND(GET_BASE_STRUCT(DUMMY)) = DN_INCOMPLETE
-		    and then D(XD_FULL_TYPE_SPEC, GET_BASE_STRUCT(DUMMY)) = CONST_VOID then
+		    if IS_UNCOMPLETED_INCOMPLETE(DUMMY) then
 			ERROR(D(LX_SRCPOS, NAME), "Premature use of incomplete type");
 		    end if;
 		end if;
@@ -2042,9 +1906,7 @@ package body NODWALK is
 			    if KIND(IT) = DN_TYPE_DECL then
 				SN := D(AS_SOURCE_NAME, IT);
 				if SN /= CONST_VOID and then KIND(SN) in CLASS_TYPE_NAME
-				and then D(SM_TYPE_SPEC, SN) /= CONST_VOID
-				and then KIND(D(SM_TYPE_SPEC, SN)) = DN_INCOMPLETE
-				and then D(XD_FULL_TYPE_SPEC, D(SM_TYPE_SPEC, SN)) = CONST_VOID then
+				and then IS_UNCOMPLETED_INCOMPLETE(D(SM_TYPE_SPEC, SN)) then
 				    ERROR(D(LX_SRCPOS, IT),
 					  "Incomplete type in visible part must be completed in visible part");
 				end if;
@@ -2183,35 +2045,7 @@ package body NODWALK is
 
 
 	when DN_BLOCK_BODY =>
-	    -- $$$$ note - block statement treated separately
-            -- ... but it doesn't have to be
-	    declare
-		ITEM_S: TREE := D(AS_ITEM_S, NODE);
-		STM_S: TREE := D(AS_STM_S, NODE);
-		ALTERNATIVE_S: TREE := D(AS_ALTERNATIVE_S, NODE);
-		ALTERNATIVE_LIST: SEQ_TYPE;
-		ALTERNATIVE: TREE;
-	    begin
-		WALK_ITEM_S(ITEM_S, H);
-		CHECK_COMPLETIONS(ITEM_S);
-		if STM_S /= CONST_VOID then
-		    DECLARE_LABEL_BLOCK_LOOP_IDS(STM_S, H);
-		end if;
-		if ALTERNATIVE_S /= CONST_VOID then
-		    ALTERNATIVE_LIST := LIST(ALTERNATIVE_S);
-		    while not IS_EMPTY(ALTERNATIVE_LIST) loop
-			POP(ALTERNATIVE_LIST, ALTERNATIVE);
-			if KIND(ALTERNATIVE) = DN_ALTERNATIVE then
-			    DECLARE_LABEL_BLOCK_LOOP_IDS
-					(D(AS_STM_S,ALTERNATIVE) ,H);
-			end if;
-		    end loop;
-		end if;
-		if STM_S /= CONST_VOID then
-		    WALK_STM_S(STM_S, H);
-		end if;
-		WALK_ALTERNATIVE_S(ALTERNATIVE_S, H);
-	    end;
+	    WALK_BLOCK_BODY(NODE, H);
 
 
 	when DN_STUB =>
@@ -2524,9 +2358,7 @@ package body NODWALK is
 	end if;
 
 	-- LRM 3.8.1(3) (03_8-BUG-04): incomplete type cannot be parameter/discriminant type before completion
-	if TYPE_SPEC /= CONST_VOID
-	and then KIND(GET_BASE_STRUCT(TYPE_SPEC)) = DN_INCOMPLETE
-	and then D(XD_FULL_TYPE_SPEC, GET_BASE_STRUCT(TYPE_SPEC)) = CONST_VOID then
+	if IS_UNCOMPLETED_INCOMPLETE(TYPE_SPEC) then
 	    ERROR(D(LX_SRCPOS, NAME), "Premature use of incomplete type");
 	end if;
 
@@ -2587,12 +2419,7 @@ package body NODWALK is
 			    PSN := D(XD_SOURCE_NAME, PARENT);
 			    if KIND(PSN) = DN_PACKAGE_ID
 			    or else KIND(PSN) = DN_GENERIC_ID
-			    or else (KIND(PSN) in CLASS_TYPE_NAME
-				     and then D(SM_TYPE_SPEC, PSN) /= CONST_VOID
-				     and then KIND(GET_BASE_TYPE(PSN)) = DN_TASK_SPEC)
-			    or else (KIND(PSN) = DN_VARIABLE_ID
-				     and then D(SM_OBJ_TYPE, PSN) /= CONST_VOID
-				     and then KIND(GET_BASE_STRUCT(D(SM_OBJ_TYPE, PSN))) = DN_TASK_SPEC)
+			    or else IS_TASK_UNIT_ID(PSN)
 			    then
 				CHILD := PARENT;
 				PARENT := D(XD_REGION_DEF, CHILD);
@@ -2613,41 +2440,6 @@ package body NODWALK is
 			, INIT_EXP => EXP
 			, DEFER_VISIBLE => DEFER_VISIBLE);
     end FINISH_PARAM_DECL;
-
-
-    procedure FINISH_VARIABLE_DECL(NODE: TREE; H: H_TYPE) is
-	SOURCE_NAME_S: TREE := D(AS_SOURCE_NAME_S, NODE);
-	EXP: TREE := D(AS_EXP, NODE);
-	TYPE_DEF: TREE := D(AS_TYPE_DEF, NODE);
-
-	TYPE_SPEC: TREE;
-	TYPESET: TYPESET_TYPE;
-    begin
-	TYPE_SPEC := EVAL_SUBTYPE_INDICATION(TYPE_DEF);
-	RESOLVE_SUBTYPE_INDICATION(TYPE_DEF, TYPE_SPEC);
-	D(AS_TYPE_DEF, NODE, TYPE_DEF);
-
-	-- LRM 3.6.1 / 3.7.2: record component subtype must be constrained (no unconstrained array or record without default discriminants)
-	if IS_UNCONSTRAINED_WITHOUT_DEFAULTS(TYPE_SPEC) then
-	    ERROR(D(LX_SRCPOS, TYPE_DEF), "Component subtype must be constrained");
-	end if;
-
-	if EXP /= CONST_VOID then
-	    if not IS_NONLIMITED_TYPE(TYPE_SPEC) then
-                ERROR(D(LX_SRCPOS, TYPE_DEF), "Initial value for limited type");
-		TYPE_SPEC := CONST_VOID;
-	    end if;
-
-	    EVAL_EXP_TYPES(EXP, TYPESET);
-	    REQUIRE_TYPE(GET_BASE_TYPE(TYPE_SPEC), EXP, TYPESET);
-	    EXP := AGGRESO.RESOLVE_TARGET_EXP(EXP, TYPE_SPEC, TYPESET);
-	    CHECK_NO_OUT_READ(EXP);
-	end if;
-
-	INSERT_OBJ_TYPE_AND_INIT_EXP_IN_S(SOURCE_NAME_S
-			, OBJ_TYPE => TYPE_SPEC
-			, INIT_EXP => EXP);
-    end FINISH_VARIABLE_DECL;
 
 
     function WALK_EXP_MUST_BE_NAME(NAME: TREE) return TREE is
@@ -2683,15 +2475,7 @@ package body NODWALK is
             ERROR(D(LX_SRCPOS, NAME), "Name must be " & NODE_IMAGE(ID_KIND));
 	    -- added wbe 9/21/90
 	    -- clear defn if wrong kind
-	    if KIND(NEW_NAME) = DN_SELECTED then
-		if KIND(D(AS_DESIGNATOR, NEW_NAME)) in CLASS_USED_NAME
-		or else KIND(D(AS_DESIGNATOR, NEW_NAME)) in CLASS_USED_OBJECT then
-		    D(SM_DEFN, D(AS_DESIGNATOR, NEW_NAME), CONST_VOID);
-		end if;
-	    elsif KIND(NEW_NAME) in CLASS_USED_NAME
-	    or else KIND(NEW_NAME) in CLASS_USED_OBJECT then
-		D(SM_DEFN, NEW_NAME, CONST_VOID);
-	    end if;
+	    CLEAR_NAME_DEFN(NEW_NAME);
 	end if;
 
 	return NEW_NAME;
@@ -2706,15 +2490,7 @@ package body NODWALK is
 	if NAME_DEFN /= CONST_VOID
 	and then KIND(NAME_DEFN) not in CLASS_TYPE_NAME then
             ERROR(D(LX_SRCPOS, NAME), "Type mark required");
-	    if KIND(NEW_NAME) = DN_SELECTED then
-		if KIND(D(AS_DESIGNATOR, NEW_NAME)) in CLASS_USED_NAME
-		or else KIND(D(AS_DESIGNATOR, NEW_NAME)) in CLASS_USED_OBJECT then
-		    D(SM_DEFN, D(AS_DESIGNATOR, NEW_NAME), CONST_VOID);
-		end if;
-	    elsif KIND(NEW_NAME) in CLASS_USED_NAME
-	    or else KIND(NEW_NAME) in CLASS_USED_OBJECT then
-		D(SM_DEFN, NEW_NAME, CONST_VOID);
-	    end if;
+	    CLEAR_NAME_DEFN(NEW_NAME);
 	end if;
 
 	return NEW_NAME;
@@ -2776,6 +2552,34 @@ package body NODWALK is
     end WALK_ITEM_S;
 
 
+    procedure WALK_BLOCK_BODY (BLOCK_BODY: TREE; H: H_TYPE) is
+	ITEM_S: constant TREE := D(AS_ITEM_S, BLOCK_BODY);
+	STM_S: constant TREE := D(AS_STM_S, BLOCK_BODY);
+	ALTERNATIVE_S: constant TREE := D(AS_ALTERNATIVE_S, BLOCK_BODY);
+	ALTERNATIVE_LIST: SEQ_TYPE;
+	ALTERNATIVE: TREE;
+    begin
+	WALK_ITEM_S(ITEM_S, H);
+	CHECK_COMPLETIONS(ITEM_S);
+	if STM_S /= CONST_VOID then
+	    DECLARE_LABEL_BLOCK_LOOP_IDS(STM_S, H);
+	end if;
+	if ALTERNATIVE_S /= CONST_VOID then
+	    ALTERNATIVE_LIST := LIST(ALTERNATIVE_S);
+	    while not IS_EMPTY(ALTERNATIVE_LIST) loop
+		POP(ALTERNATIVE_LIST, ALTERNATIVE);
+		if KIND(ALTERNATIVE) = DN_ALTERNATIVE then
+		    DECLARE_LABEL_BLOCK_LOOP_IDS(D(AS_STM_S, ALTERNATIVE), H);
+		end if;
+	    end loop;
+	end if;
+	if STM_S /= CONST_VOID then
+	    WALK_STM_S(STM_S, H);
+	end if;
+	WALK_ALTERNATIVE_S(ALTERNATIVE_S, H);
+    end WALK_BLOCK_BODY;
+
+
     function IS_CONSTANT_EXP (EXP: TREE) return BOOLEAN is
 	-- returns True if Exp is a name of a constant (or constant value)
 	-- (for purposes of renames, LRM 3.2.1(12) / 8.5(5))
@@ -2809,14 +2613,9 @@ package body NODWALK is
 		if DF /= CONST_VOID and then KIND(DF) = DN_DISCRIMINANT_ID then
 		    return TRUE;
 		elsif DF /= CONST_VOID and then KIND(DF) = DN_COMPONENT_ID then
-		    declare
-			PT: constant TREE := EXPR_TYPE_OR_VOID(PFX);
-		    begin
-			if PT /= CONST_VOID
-			and then KIND(GET_BASE_STRUCT(PT)) = DN_ACCESS then
-			    return FALSE;
-			end if;
-		    end;
+		    if IS_ACCESS_EXPR(PFX) then
+			return FALSE;
+		    end if;
 		    return IS_CONSTANT_EXP(PFX);
 		else
 		    return IS_CONSTANT_EXP(DES);
@@ -2825,10 +2624,8 @@ package body NODWALK is
 	when DN_INDEXED | DN_SLICE =>
 	    declare
 		PFX: constant TREE := D(AS_NAME, EXP);
-		PT: constant TREE := EXPR_TYPE_OR_VOID(PFX);
 	    begin
-		if PT /= CONST_VOID
-		and then KIND(GET_BASE_STRUCT(PT)) = DN_ACCESS then
+		if IS_ACCESS_EXPR(PFX) then
 		    return FALSE;
 		end if;
 		return IS_CONSTANT_EXP(PFX);
@@ -2852,9 +2649,6 @@ package body NODWALK is
 	DECL: TREE;
 	ITEM_LIST: SEQ_TYPE;
 	ITEM: TREE;
-	ITEM_DEFN: TREE;
-	ITEM_DEF: TREE;
-	HOPS: NATURAL;
     begin
 	if DECL_S = CONST_VOID then
 	    return;
@@ -2867,34 +2661,7 @@ package body NODWALK is
 		ITEM_LIST := LIST(D(AS_NAME_S, DECL));
 		while not IS_EMPTY(ITEM_LIST) loop
 		    POP(ITEM_LIST, ITEM);
-		    HOPS := 0;
-		    loop
-			if KIND(ITEM) = DN_SELECTED then
-			    ITEM := D(AS_DESIGNATOR, ITEM);
-			end if;
-			if KIND(ITEM) = DN_USED_NAME_ID then
-			    ITEM_DEFN := D(SM_DEFN, ITEM);
-			else
-			    ITEM_DEFN := CONST_VOID;
-			end if;
-			HOPS := HOPS + 1;
-			exit when HOPS > 32
-			    or else ITEM_DEFN = CONST_VOID
-			    or else KIND(ITEM_DEFN) /= DN_PACKAGE_ID
-			    or else D(SM_UNIT_DESC, ITEM_DEFN) = CONST_VOID
-			    or else KIND(D(SM_UNIT_DESC, ITEM_DEFN))
-					/= DN_RENAMES_UNIT;
-			ITEM := D(AS_NAME, D(SM_UNIT_DESC, ITEM_DEFN));
-		    end loop;
-		    if ITEM_DEFN /= CONST_VOID and then KIND(ITEM_DEFN) = DN_PACKAGE_ID then
-			ITEM_DEF := GET_DEF_FOR_ID(ITEM_DEFN);
-			if DI(XD_LEX_LEVEL, ITEM_DEF) <= 0
-			and then not DB(XD_IS_USED, ITEM_DEF) then
-			    DB(XD_IS_USED, ITEM_DEF, TRUE);
-			    SU.USED_PACKAGE_LIST
-				    := INSERT(SU.USED_PACKAGE_LIST,ITEM_DEF);
-			end if;
-		    end if;
+		    MARK_PACKAGE_USED(GET_NAME_DEFN(ITEM));
 		end loop;
 	    elsif KIND(DECL) = DN_TYPE_DECL
 	    and then ( KIND(D(AS_TYPE_DEF, DECL)) = DN_RECORD_DEF
@@ -3013,7 +2780,8 @@ package body NODWALK is
             ERROR(D(LX_SRCPOS,OPERATOR_ID), "Definition of ""/="" operator");
 	end if;
 
-	-- LRM 6.7(2): operator declarations may not have default parameter values and must have valid arity
+	-- LRM 6.7(2)/(4) / 8.5(11): operator declarations may not have default parameter values,
+	-- must have valid arity, and explicit "=" requires two parameters of same type returning Boolean.
 	declare
 	    OP_STR: constant STRING := PRINTNAME(SYMREP);
 	    F_SPEC: constant TREE := D(SM_SPEC, OPERATOR_ID);
@@ -3022,6 +2790,7 @@ package body NODWALK is
 	    SN_LIST: SEQ_TYPE;
 	    SN: TREE;
 	    P_CNT: NATURAL := 0;
+	    T1, T2: TREE := CONST_VOID;
 	begin
 	    if F_SPEC /= CONST_VOID and then KIND(F_SPEC) = DN_FUNCTION_SPEC then
 		P_LIST := LIST(D(AS_PARAM_S, F_SPEC));
@@ -3034,6 +2803,11 @@ package body NODWALK is
 		    while not IS_EMPTY(SN_LIST) loop
 			POP(SN_LIST, SN);
 			P_CNT := P_CNT + 1;
+			if P_CNT = 1 then
+			    T1 := GET_BASE_TYPE(D(SM_OBJ_TYPE, SN));
+			elsif P_CNT = 2 then
+			    T2 := GET_BASE_TYPE(D(SM_OBJ_TYPE, SN));
+			end if;
 		    end loop;
 		end loop;
 		if OP_STR = """NOT""" or else OP_STR = """ABS""" then
@@ -3049,44 +2823,18 @@ package body NODWALK is
 			ERROR(D(LX_SRCPOS, OPERATOR_ID), "Binary operator must have exactly two parameters");
 		    end if;
 		end if;
-	    end if;
-	end;
 
-	if SYMREP = EQUAL_SYM then
-	    -- LRM 6.7(4) / 8.5(11): explicit "=" requires two parameters of same type
-	    -- returning Boolean; non-renaming declarations also require a limited type.
-	    declare
-		IS_RENAMING: constant BOOLEAN :=
-		    D(SM_UNIT_DESC, OPERATOR_ID) /= CONST_VOID
-		    and then KIND(D(SM_UNIT_DESC, OPERATOR_ID)) = DN_RENAMES_UNIT;
-		F_SPEC: constant TREE := D(SM_SPEC, OPERATOR_ID);
-		P_LIST: SEQ_TYPE;
-		P_DECL: TREE;
-		SN_LIST: SEQ_TYPE;
-		SN: TREE;
-		P_CNT: NATURAL := 0;
-		T1, T2: TREE := CONST_VOID;
-		RET_T: TREE := CONST_VOID;
-		STILL_LIMITED: BOOLEAN := FALSE;
-	    begin
-		if F_SPEC /= CONST_VOID and then KIND(F_SPEC) = DN_FUNCTION_SPEC then
-		    if D(AS_NAME, F_SPEC) /= CONST_VOID then
-			RET_T := GET_BASE_TYPE(D(AS_NAME, F_SPEC));
-		    end if;
-		    P_LIST := LIST(D(AS_PARAM_S, F_SPEC));
-		    while not IS_EMPTY(P_LIST) loop
-			POP(P_LIST, P_DECL);
-			SN_LIST := LIST(D(AS_SOURCE_NAME_S, P_DECL));
-			while not IS_EMPTY(SN_LIST) loop
-			    POP(SN_LIST, SN);
-			    P_CNT := P_CNT + 1;
-			    if P_CNT = 1 then
-				T1 := GET_BASE_TYPE(D(SM_OBJ_TYPE, SN));
-			    elsif P_CNT = 2 then
-				T2 := GET_BASE_TYPE(D(SM_OBJ_TYPE, SN));
-			    end if;
-			end loop;
-		    end loop;
+		if SYMREP = EQUAL_SYM then
+		    declare
+			IS_RENAMING: constant BOOLEAN :=
+			    D(SM_UNIT_DESC, OPERATOR_ID) /= CONST_VOID
+			    and then KIND(D(SM_UNIT_DESC, OPERATOR_ID)) = DN_RENAMES_UNIT;
+			RET_T: TREE := CONST_VOID;
+			STILL_LIMITED: BOOLEAN := FALSE;
+		    begin
+			if D(AS_NAME, F_SPEC) /= CONST_VOID then
+			    RET_T := GET_BASE_TYPE(D(AS_NAME, F_SPEC));
+			end if;
 		    if T1 /= CONST_VOID and then KIND(T1) = DN_ARRAY
 		    and then D(SM_COMP_TYPE, T1) /= CONST_VOID
 		    and then KIND(D(SM_COMP_TYPE, T1)) = DN_L_PRIVATE
@@ -3176,8 +2924,11 @@ package body NODWALK is
 			    end if;
 			end;
 		    end if;
+		    end;
 		end if;
-	    end;
+	    end if;
+	end;
+	if SYMREP = EQUAL_SYM then
 	    NEW_ID := COPY_NODE(OPERATOR_ID);
 	    -- set sm_first to the created id
 	    D(SM_FIRST, NEW_ID, NEW_ID);

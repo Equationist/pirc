@@ -11,6 +11,12 @@ private package Cg_Stmt.Decls is
       Is_Subunit     : Boolean := False;
       Force_Remangle : Boolean := False);
 
+   procedure Pre_Reg_Nested_Items
+     (Ctx                  : in out Context;
+      DS                   : TREE;
+      Force_Subunit_Extern : Boolean := False;
+      Use_Zero_Parent      : Boolean := False);
+
    procedure Emit_Decl_Items
      (Ctx        : in out Context;
       Item_S     : TREE;

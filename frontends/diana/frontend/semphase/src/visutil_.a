@@ -29,6 +29,8 @@ package VISUTIL is
     function CAST_SEQ_TYPE (ARG: TREE) return SEQ_TYPE;
     function NODE_REP (NODE: TREE) return STRING;
     function COPY_NODE (NODE: TREE) return TREE;
+    function SEQ_LENGTH (L: SEQ_TYPE) return NATURAL;
+    function TO_UPPER_CASE (A: STRING) return STRING;
     procedure INIT_PARAM_CURSOR
 		( CURSOR:		out PARAM_CURSOR_TYPE
 		; PARAM_LIST: 		SEQ_TYPE);

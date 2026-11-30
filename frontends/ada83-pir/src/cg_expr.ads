@@ -191,12 +191,6 @@ package Cg_Expr is
       Disc_Type : TREE;
       Out_Reg   : out Unbounded_String) return Boolean;
 
-   -- True if an object renaming expression evaluates to an EK_Slice descriptor (@ada_rnd__ vs @ada_rnp__)
-   function Is_Slice_Renaming_Expr
-     (Ctx   : in out Context;
-      Ren_E : TREE;
-      ATy   : TREE) return Boolean;
-
    -- Emit default initialization (discriminants, default record components, null access, tasks) into Dst_Ptr
    procedure Emit_Default_Init
      (Ctx            : in out Context;
@@ -366,13 +360,6 @@ package Cg_Expr is
       Raw_Pir : String;
       Ada_T   : TREE) return String;
 
-   procedure Emit_Variant_Check_For_Field
-     (Ctx       : in out Context;
-      Rec_Ptr   : String;
-      Rec_T     : TREE;
-      Field_Def : TREE;
-      Use_CK    : Unsigned_32);
-
    function Emit_Bitfield_Load
      (Ctx       : in out Context;
       Rec_Ptr   : String;
@@ -467,14 +454,6 @@ package Cg_Expr is
       First_64 : String;
       Last_64  : String;
       Exc_Tag  : String := "") return String;
-
-   -- Compute positional/string upper bound Lo_64 + Count - 1 with 64-bit overflow & LRM 4.2(4) underflow checks
-   function Emit_Range_End_Checked_I64
-     (Ctx        : in out Context;
-      Lo_64      : String;
-      Count      : Integer_64;
-      Hi_64      : String;
-      Base_Idx_T : TREE) return String;
 
    type Bool_Array_4 is array (1 .. Max_Array_Dims) of Boolean;
 
@@ -610,30 +589,16 @@ package Cg_Expr is
 
 private
 
-   -- Internal helpers shared with Cg_Expr child packages
-   function Format_Int_Imm_For_Pir (Val : Integer_64; Pir_Ty : String) return String;
-   function Min_Signed_For_Pir (Pir_Ty : String) return Long_Long_Integer;
-   procedure Get_Pir_Int_Bounds
-     (Pir_Ty      : String;
-      Is_Unsigned : Boolean;
-      Min_Val     : out Long_Long_Integer;
-      Max_Val     : out Long_Long_Integer);
+   -- Internal constants and generic dispatchers shared with Cg_Expr child packages
+   F32_Max_Val : constant IEEE_Float_64 := 3.4028234663852886E+38;
+   F64_Max_Val : constant IEEE_Float_64 := 1.7976931348623157E+308;
 
-   function Emit_Fixed_Ticks_To_F64
-     (Ctx     : in out Context;
-      Val_Reg : String;
-      Fixed_T : TREE;
-      Prefix  : String := "fx") return String;
-
-   function Emit_F64_To_Fixed_Ticks
-     (Ctx     : in out Context;
-      F_Reg   : String;
-      F_Pir   : String;
-      Fixed_T : TREE;
-      Dst_Pir : String;
-      Tag     : String := "") return String;
-
-   function Is_Access_To_Uncon_Array (Ctx : Context; T : TREE) return Boolean;
+   generic
+      with procedure On_Iter (Ctx : in out Context; Idx_I64 : String);
+   procedure Emit_Counted_I64_Loop
+     (Ctx       : in out Context;
+      Count_I64 : String;
+      Prefix    : String);
 
    -- Generic variant-part dispatcher (eliminates duplicated loops & dead blocks after `others`)
    generic
@@ -644,109 +609,5 @@ private
       DV64      : String;
       Disc_Type : TREE;
       Prefix    : String);
-
-   -- Emit a static scalar value (numeric literal, named number, or static constant)
-   function Emit_Static_Scalar_Value
-     (Ctx         : in out Context;
-      SV          : TREE;
-      Raw_ET      : TREE;
-      Target_Type : TREE;
-      Reg_Pfx     : String) return Expr_Val;
-
-   -- Unified storage pool ('STORAGE_SIZE) lookup & global symbol emission (shared by allocators, Unchecked_Deallocation, 'STORAGE_SIZE)
-   type Storage_Pool_Info is record
-      Found       : Boolean := False;
-      Owner_Type  : TREE := CONST_VOID;
-      SS_Expr     : TREE := CONST_VOID;
-      Is_Lib_Pool : Boolean := False;
-      Used_Sym    : Unbounded_String;
-      SS_Sym      : Unbounded_String;
-   end record;
-
-   function Resolve_Storage_Pool_Info
-     (Ctx          : Context;
-      Raw_Type     : TREE;
-      Include_Task : Boolean := False) return Storage_Pool_Info;
-
-   function Emit_Pool_Used_Ptr
-     (Ctx : in out Context;
-      PI  : Storage_Pool_Info) return String;
-
-   function Emit_Load_Storage_Size_I64
-     (Ctx         : in out Context;
-      PI          : Storage_Pool_Info;
-      Target_Type : TREE := CONST_VOID) return String;
-
-   -- Canonical discrete attribute function emitter ('POS, 'VAL, 'SUCC, 'PRED, 'IMAGE, 'VALUE)
-   -- shared by Cg_Expr.Attr and Cg_Expr.Call (both direct and renamed attribute functions)
-   function Emit_Discrete_Attr_Op
-     (Ctx      : in out Context;
-      AName    : String;
-      Pfx_T    : TREE;
-      Res_Type : TREE;
-      Arg_N    : TREE) return Expr_Val;
-
-   procedure Ensure_Enum_Tables_Pkg
-     (Ctx       : in out Context;
-      Base_Enum : TREE;
-      Ptrs_Sym  : out Unbounded_String;
-      Count     : out Natural);
-
-   function Find_Enum_Rep_Type (Ctx : Context; T : TREE) return TREE;
-   function Enum_Rep_Has_Negative (BT : TREE) return Boolean;
-   function Emit_Enum_Rep_Table (Ctx : in out Context; BT : TREE; Count : out Natural) return String;
-   function Emit_Enum_Pos_To_Rep_I64
-     (Ctx    : in out Context;
-      BT     : TREE;
-      Val_R  : String;
-      Pir_Ty : String) return String;
-   function Emit_Enum_Rep_I64_To_Pos
-     (Ctx     : in out Context;
-      BT      : TREE;
-      Rep_I64 : String) return String;
-
-   function Emit_Field_Addr
-     (Ctx     : in out Context;
-      Rec_Ptr : String;
-      Rec_Pir : String;
-      FE      : Field_Entry;
-      Prefix  : String := "fp") return String;
-
-   procedure Emit_Store_Field_Scalar
-     (Ctx       : in out Context;
-      Rec_Ptr   : String;
-      Rec_Pir   : String;
-      FE        : Field_Entry;
-      Val_Reg   : String;
-      Comp_Type : TREE;
-      Comp_TI   : Type_Info;
-      Max_Align : Natural := 8);
-
-   function Emit_Load_Field_I64
-     (Ctx       : in out Context;
-      Rec_Ptr   : String;
-      Rec_Pir   : String;
-      FE        : Field_Entry;
-      Comp_Type : TREE;
-      Comp_TI   : Type_Info;
-      Max_Align : Natural := 8) return String;
-
-   function Type_Has_Dyn_Arr
-     (Ctx   : in out Context;
-      T     : TREE;
-      Depth : Natural := 0) return Boolean;
-
-   procedure Emit_Deep_Copy_Elem_At
-     (Ctx       : in out Context;
-      Elem_Ptr  : String;
-      Elem_Type : TREE;
-      Max_Align : Natural := 8);
-
-   function Emit_Variant_Choice_Match
-     (Ctx       : in out Context;
-      DV64      : String;
-      Disc_Type : TREE;
-      Choice_S  : TREE;
-      Is_Others : out Boolean) return String;
 
 end Cg_Expr;

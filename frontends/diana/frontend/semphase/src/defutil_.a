@@ -36,6 +36,12 @@ package DEFUTIL is
     function UNWRAP_FULL_TYPE_SPEC(TS: TREE) return TREE;
     function GET_BASE_TYPE(TYPE_SPEC_OR_EXP_OR_ID: TREE) return TREE;
     function GET_BASE_PACKAGE(PACKAGE_ID: TREE) return TREE;
+    function IS_TASK_UNIT_ID(ID: TREE) return BOOLEAN;
+    function IN_ENCLOSING_VISIBLE_PART(TARGET_REGION: TREE; H: H_TYPE) return BOOLEAN;
+
+    generic
+	with procedure ON_DECL(DECL: TREE; STOP: in out BOOLEAN);
+    procedure WALK_COMP_LIST(COMP_LIST: TREE; MAX_DEPTH: NATURAL := 32);
 
     function CONTAINS_UNCOMPLETED_PRIVATE(TS: TREE; DEPTH: NATURAL := 0) return BOOLEAN;
 

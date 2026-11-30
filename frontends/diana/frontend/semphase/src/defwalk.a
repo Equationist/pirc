@@ -56,8 +56,7 @@ package body DEFWALK is
             if IS_UNCONSTRAINED_WITHOUT_DEFAULTS(RES) then
                 ERROR(D(LX_SRCPOS, SUB_IND),
                       "Array component subtype must be constrained");
-            elsif KIND(GET_BASE_STRUCT(RES)) = DN_INCOMPLETE
-            and then D(XD_FULL_TYPE_SPEC, GET_BASE_STRUCT(RES)) = CONST_VOID then
+            elsif IS_UNCOMPLETED_INCOMPLETE(RES) then
                 ERROR(D(LX_SRCPOS, SUB_IND),
                       "Premature use of incomplete type");
             end if;
@@ -868,7 +867,7 @@ package body DEFWALK is
                         DID: TREE := CONST_VOID;
                     begin
                         if DBS /= CONST_VOID
-                        and then ((KIND(DBS) = DN_INCOMPLETE and then D(XD_FULL_TYPE_SPEC, DBS) = CONST_VOID)
+                        and then (IS_UNCOMPLETED_INCOMPLETE(DBS)
                                   or else (KIND(DBS) in CLASS_PRIVATE_SPEC
                                            and then D(SM_TYPE_SPEC, DBS) = CONST_VOID
                                            and then D(SM_DERIVED, DBS) = CONST_VOID)) then
@@ -935,50 +934,24 @@ package body DEFWALK is
                         PARENT_TYPE := CONST_VOID;
                     end if;
                 elsif KIND(PARENT_TYPE) in CLASS_PRIVATE_SPEC
-                and then D(SM_TYPE_SPEC, PARENT_TYPE) = CONST_VOID
-                and then D(SM_DERIVED, PARENT_TYPE) = CONST_VOID then
-                    declare
-                        PID: constant TREE := D(XD_SOURCE_NAME, PARENT_TYPE);
-                    begin
-                        if PID /= CONST_VOID and then D(XD_REGION, PID) /= CONST_VOID
-                        and then KIND(D(XD_REGION, PID)) /= DN_GENERIC_ID
-                        and then DI(XD_LEX_LEVEL, GET_DEF_FOR_ID(D(XD_REGION, PID))) > 0 then
-                            ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
-                                  "Premature derivation from uncompleted private type");
-                        end if;
-                    end;
+                and then CONTAINS_UNCOMPLETED_PRIVATE(PARENT_TYPE) then
+                    ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
+                          "Premature derivation from uncompleted private type");
                 elsif H.REGION_DEF /= CONST_VOID then
                     -- LRM 3.4(11) (ADV-3.4-05): cannot derive from a derived type declared in
                     -- the same package visible part (including from inside a nested package
                     -- within that visible part).
                     declare
                         PID: constant TREE := D(XD_SOURCE_NAME, PARENT_TYPE);
-                        CUR_R: TREE := H.REGION_DEF;
-                        IN_SAME_VIS: BOOLEAN := FALSE;
                     begin
                         if PID /= CONST_VOID
                         and then D(XD_REGION, PID) /= D(XD_SOURCE_NAME, PREDEFINED_STANDARD_DEF)
                         and then (D(SM_DERIVED, PARENT_TYPE) /= CONST_VOID
                                   or else (KIND(PARENT_TYPE) in DN_INTEGER .. DN_FIXED
                                            and then DB(SM_IS_ANONYMOUS, PARENT_TYPE)))
-                        then
-                            if H.IS_IN_SPEC
-                            and then D(XD_REGION, PID) = D(XD_SOURCE_NAME, CUR_R) then
-                                IN_SAME_VIS := TRUE;
-                            else
-                                while CUR_R /= CONST_VOID and then DB(XD_IS_IN_SPEC, CUR_R) loop
-                                    CUR_R := D(XD_REGION_DEF, CUR_R);
-                                    if CUR_R /= CONST_VOID
-                                    and then D(XD_REGION, PID) = D(XD_SOURCE_NAME, CUR_R) then
-                                        IN_SAME_VIS := TRUE;
-                                        exit;
-                                    end if;
-                                end loop;
-                            end if;
-                            if IN_SAME_VIS then
-                                ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
-                                      "Cannot derive from derived type in same package visible part");
-                            end if;
+                        and then IN_ENCLOSING_VISIBLE_PART(D(XD_REGION, PID), H) then
+                            ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
+                                  "Cannot derive from derived type in same package visible part");
                         end if;
                     end;
                 end if;

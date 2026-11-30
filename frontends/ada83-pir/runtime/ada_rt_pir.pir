@@ -43,12 +43,29 @@ export @__ada_exc_data_error       = data align 1 { "IO_EXCEPTIONS.DATA_ERROR", 
 export @__ada_exc_layout_error     = data align 1 { "IO_EXCEPTIONS.LAYOUT_ERROR", 0 }
 export @__ada_exc_time_error       = data align 1 { "CALENDAR.TIME_ERROR", 0 }
 
+@__ada_exc_tbl = data align 8 {
+    ptr @__ada_exc_constraint_error,
+    ptr @__ada_exc_numeric_error,
+    ptr @__ada_exc_program_error,
+    ptr @__ada_exc_storage_error,
+    ptr @__ada_exc_tasking_error,
+    ptr @__ada_exc_status_error,
+    ptr @__ada_exc_mode_error,
+    ptr @__ada_exc_name_error,
+    ptr @__ada_exc_use_error,
+    ptr @__ada_exc_device_error,
+    ptr @__ada_exc_end_error,
+    ptr @__ada_exc_data_error,
+    ptr @__ada_exc_layout_error,
+    ptr @__ada_exc_time_error
+}
+
 @__ada_raised_pfx  = data align 1 { "raised " }
 @__ada_unknown_exc = data align 1 { "UNKNOWN_EXCEPTION", 0 }
 @__ada_nl_byte     = data align 1 { "\n" }
 
-// Thread-local runtime state slots (0..15) + per-thread allocator task group stack (256 * 2 i64)
-@__ada_tls_slots = tls [16 x i64] = zeroinit, align 8
+// Thread-local runtime state slots (0..7) + per-thread allocator task group stack (256 * 2 i64)
+@__ada_tls_slots = tls [8 x i64] = zeroinit, align 8
 @__ada_tls_alloc = tls [512 x i64] = zeroinit, align 8
 
 sig @AdaTaskBodySig = (ptr, ptr) -> void cc "c"
@@ -98,68 +115,14 @@ export func @__pir_rt_early_init() -> void cc "c" {
 
 export func @ada_pir_exc_tag(%id: i32) -> i64 cc "c" {
 .entry:
-    switch.i32 %id, default .d0 [
-        0 -> .e0,
-        1 -> .e1,
-        2 -> .e2,
-        3 -> .e3,
-        4 -> .e4,
-        5 -> .e5,
-        6 -> .e6,
-        7 -> .e7,
-        8 -> .e8,
-        9 -> .e9,
-        10 -> .e10,
-        11 -> .e11,
-        12 -> .e12,
-        13 -> .e13
-    ]
-.e0:
-    %p0 = addr @__ada_exc_constraint_error
-    jmp .done(%p0)
-.e1:
-    %p1 = addr @__ada_exc_numeric_error
-    jmp .done(%p1)
-.e2:
-    %p2 = addr @__ada_exc_program_error
-    jmp .done(%p2)
-.e3:
-    %p3 = addr @__ada_exc_storage_error
-    jmp .done(%p3)
-.e4:
-    %p4 = addr @__ada_exc_tasking_error
-    jmp .done(%p4)
-.e5:
-    %p5 = addr @__ada_exc_status_error
-    jmp .done(%p5)
-.e6:
-    %p6 = addr @__ada_exc_mode_error
-    jmp .done(%p6)
-.e7:
-    %p7 = addr @__ada_exc_name_error
-    jmp .done(%p7)
-.e8:
-    %p8 = addr @__ada_exc_use_error
-    jmp .done(%p8)
-.e9:
-    %p9 = addr @__ada_exc_device_error
-    jmp .done(%p9)
-.e10:
-    %p10 = addr @__ada_exc_end_error
-    jmp .done(%p10)
-.e11:
-    %p11 = addr @__ada_exc_data_error
-    jmp .done(%p11)
-.e12:
-    %p12 = addr @__ada_exc_layout_error
-    jmp .done(%p12)
-.e13:
-    %p13 = addr @__ada_exc_time_error
-    jmp .done(%p13)
-.d0:
-    %pd = addr @__ada_exc_program_error
-    jmp .done(%pd)
-.done(%p: ptr):
+    %lo = cmp_lt_s.i32 %id, 0
+    %hi = cmp_gt_s.i32 %id, 13
+    %bad = or.i8 %lo, %hi
+    %safe = select.i32 %bad, 2, %id
+    %tbl = addr @__ada_exc_tbl
+    %idx = sext.i64 %safe
+    %ep = elem_ptr ptr, %tbl, %idx
+    %p = load.ptr %ep, align 8
     %r = ptrtoint.i64 %p
     ret %r
 }
@@ -266,12 +229,6 @@ export func @ada_pir_atomic_sub_i64(%addr: i64, %delta: i64) -> i64 cc "c" {
     ret %nv
 }
 
-export func @ada_pir_fence() -> void cc "c" {
-.entry:
-    fence [seq_cst]
-    ret
-}
-
 // =========================================================================
 // Thread-Local Storage Accessors
 // =========================================================================
@@ -349,20 +306,6 @@ export func @ada_pir_store_i64(%addr: i64, %val: i64) -> void cc "c" {
     ret
 }
 
-export func @ada_pir_load_f64(%addr: i64) -> f64 cc "c" {
-.entry:
-    %p = inttoptr.ptr %addr
-    %v = load.f64 %p, align 1
-    ret %v
-}
-
-export func @ada_pir_store_f64(%addr: i64, %val: f64) -> void cc "c" {
-.entry:
-    %p = inttoptr.ptr %addr
-    store.f64 %val, %p, align 1
-    ret
-}
-
 export func @ada_pir_memcpy(%dst: i64, %src: i64, %len: i64) -> void cc "c" {
 .entry:
     %c = cmp_le_s.i64 %len, 0
@@ -402,12 +345,6 @@ export func @ada_pir_and64(%a: i64, %b: i64) -> i64 cc "c" {
 export func @ada_pir_or64(%a: i64, %b: i64) -> i64 cc "c" {
 .entry:
     %r = or.i64 %a, %b
-    ret %r
-}
-
-export func @ada_pir_xor64(%a: i64, %b: i64) -> i64 cc "c" {
-.entry:
-    %r = xor.i64 %a, %b
     ret %r
 }
 
@@ -513,41 +450,22 @@ export func @ada_pir_mul_ovf_i64(%a: i64, %b: i64, %out_p: ptr, %out_ovf: ptr) -
     ret
 }
 
-export func @ada_pir_add_i128_range(%a: i64, %b: i64, %lo: i64, %hi: i64, %out_p: ptr, %out_ok: ptr) -> void cc "c" {
+export func @ada_pir_addsub_i128_range(%a: i64, %b: i64, %is_sub: i32, %lo: i64, %hi: i64, %out_p: ptr, %out_ok: ptr) -> void cc "c" {
 .entry:
     %a128 = sext.i128 %a
     %b128 = sext.i128 %b
     %sum  = add.i128 %a128, %b128
-    %lo128 = sext.i128 %lo
-    %hi128 = sext.i128 %hi
-    %c1 = cmp_lt_s.i128 %sum, %lo128
-    %c2 = cmp_gt_s.i128 %sum, %hi128
-    %bad = or.i8 %c1, %c2
-    br %bad, .oob, .ok
-.ok:
-    %res = trunc.i64 %sum
-    store.i64 %res, %out_p, align 8
-    store.i32 1, %out_ok, align 4
-    ret
-.oob:
-    store.i64 0, %out_p, align 8
-    store.i32 0, %out_ok, align 4
-    ret
-}
-
-export func @ada_pir_sub_i128_range(%a: i64, %b: i64, %lo: i64, %hi: i64, %out_p: ptr, %out_ok: ptr) -> void cc "c" {
-.entry:
-    %a128 = sext.i128 %a
-    %b128 = sext.i128 %b
     %dif  = sub.i128 %a128, %b128
+    %subb = cmp_ne.i32 %is_sub, 0
+    %val  = select.i128 %subb, %dif, %sum
     %lo128 = sext.i128 %lo
     %hi128 = sext.i128 %hi
-    %c1 = cmp_lt_s.i128 %dif, %lo128
-    %c2 = cmp_gt_s.i128 %dif, %hi128
+    %c1 = cmp_lt_s.i128 %val, %lo128
+    %c2 = cmp_gt_s.i128 %val, %hi128
     %bad = or.i8 %c1, %c2
     br %bad, .oob, .ok
 .ok:
-    %res = trunc.i64 %dif
+    %res = trunc.i64 %val
     store.i64 %res, %out_p, align 8
     store.i32 1, %out_ok, align 4
     ret

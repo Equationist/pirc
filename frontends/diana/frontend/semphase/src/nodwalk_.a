@@ -31,6 +31,8 @@ package NODWALK is
 
     procedure WALK_ITEM_S (ITEM_S: TREE; H: H_TYPE);
 
+    procedure WALK_BLOCK_BODY (BLOCK_BODY: TREE; H: H_TYPE);
+
     procedure WALK_SOURCE_NAME_S(SOURCE_NAME_S: TREE; H: H_TYPE);
 
     procedure CHECK_COMPLETIONS(ITEM_S: TREE);

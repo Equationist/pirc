@@ -104,8 +104,9 @@ package body PRAWALK is
 
     procedure WALK_PRAGMA_ARGUMENTS(USED_NAME_ID, GEN_ASSOC_S: TREE; H: H_TYPE)
     is
-	PRAGMA_ID:	TREE := D(SM_DEFN, USED_NAME_ID);
-	ARGUMENT_ID_LIST: SEQ_TYPE := LIST(D(SM_ARGUMENT_ID_S,PRAGMA_ID));
+	PRAGMA_ID:	constant TREE := D(SM_DEFN, USED_NAME_ID);
+	PRAGMA_KIND:	constant DEFINED_PRAGMAS := DEFINED_PRAGMAS'VAL(DI(XD_POS, PRAGMA_ID));
+	ARGUMENT_ID_LIST: constant SEQ_TYPE := LIST(D(SM_ARGUMENT_ID_S,PRAGMA_ID));
 	ASSOC_LIST:	SEQ_TYPE := LIST(GEN_ASSOC_S);
 	ASSOC_NODE:	TREE;
 	ASSOC_EXP:	TREE;
@@ -113,16 +114,15 @@ package body PRAWALK is
 	DEFSET: 	DEFSET_TYPE;
 	DEFINTERP:	DEFINTERP_TYPE;
 	TYPESET:	TYPESET_TYPE;
-	TYPEINTERP:	TYPEINTERP_TYPE;
 	DEF:		TREE;
 	ID:		TREE;
 	IDLIST: 	SEQ_TYPE := MAKE;
 	NEW_ASSOC_LIST: SEQ_TYPE := MAKE;
     begin
 
-        case DEFINED_PRAGMAS'VAL(DI(XD_POS,D(SM_DEFN,USED_NAME_ID))) is
+        case PRAGMA_KIND is
 
-	when CONTROLLED =>
+	when CONTROLLED | PACK =>
 	    -- $$$$ immediately within declarative part or package specification
 	    GET_ARGUMENT_EXP(USED_NAME_ID,ASSOC_LIST,ASSOC_EXP);
 	    if not IS_EMPTY(ASSOC_LIST) then
@@ -133,16 +133,30 @@ package body PRAWALK is
 	    ASSOC_EXP := WALK_TYPE_MARK(ASSOC_EXP);
 	    NEW_ASSOC_LIST := APPEND(NEW_ASSOC_LIST, ASSOC_EXP);
 	    ASSOC_TYPE := GET_BASE_STRUCT(ASSOC_EXP);
-	    if ASSOC_TYPE = CONST_VOID or else KIND(ASSOC_TYPE) /= DN_ACCESS
-	    or else D(SM_DERIVED,ASSOC_TYPE) /= CONST_VOID then
-                ERROR(D(LX_SRCPOS,ASSOC_EXP), "CONTROLLED not allowed for type");
+	    if ASSOC_TYPE = CONST_VOID
+	    or else (PRAGMA_KIND = CONTROLLED
+		     and then (KIND(ASSOC_TYPE) /= DN_ACCESS
+			       or else D(SM_DERIVED,ASSOC_TYPE) /= CONST_VOID))
+	    or else (PRAGMA_KIND = PACK
+		     and then KIND(ASSOC_TYPE) not in DN_ARRAY .. DN_RECORD) then
+		if PRAGMA_KIND = CONTROLLED then
+		    ERROR(D(LX_SRCPOS,ASSOC_EXP), "CONTROLLED not allowed for type");
+		else
+		    ERROR(D(LX_SRCPOS,ASSOC_EXP), "PACK not allowed for type");
+		end if;
 	    elsif H.REGION_DEF = CONST_VOID
 	    or else D(XD_REGION, D(XD_SOURCE_NAME,ASSOC_TYPE))
 			/= D(XD_SOURCE_NAME, H.REGION_DEF)
 	    then
-                ERROR(D(LX_SRCPOS,ASSOC_EXP), "CONTROLLED not allowed here");
-	    else
+		if PRAGMA_KIND = CONTROLLED then
+		    ERROR(D(LX_SRCPOS,ASSOC_EXP), "CONTROLLED not allowed here");
+		else
+		    ERROR(D(LX_SRCPOS,ASSOC_EXP), "PACK not allowed here");
+		end if;
+	    elsif PRAGMA_KIND = CONTROLLED then
 		DB(SM_IS_CONTROLLED, ASSOC_TYPE, TRUE);
+	    else
+		DB(SM_IS_PACKED, ASSOC_TYPE, TRUE);
 	    end if;
 
 	when ELABORATE =>
@@ -203,76 +217,30 @@ package body PRAWALK is
 		    when IS_EMPTY(ASSOC_LIST);
 	    end loop;
 
-	when INTERFACE =>
+	when INTERFACE | EXPORT | IMPORT =>
 	    -- $$$$ at place of declarative item or following library unit spec
-	    if not IS_EMPTY(ASSOC_LIST) then
-		declare
-		    FIRST_A: TREE := HEAD(ASSOC_LIST);
-		begin
-		    if KIND(FIRST_A) = DN_ASSOC then
-			FIRST_A := D(AS_EXP, FIRST_A);
-		    end if;
-		    if FIRST_A /= CONST_VOID
-		    and then (KIND(FIRST_A) = DN_USED_OBJECT_ID or else KIND(FIRST_A) in CLASS_USED_NAME)
-		    and then PRINTNAME(D(LX_SYMREP, FIRST_A)) = "NO_LANGUAGE" then
-			PRAGMA_CONTEXT := CONST_VOID;
-			ERROR(D(LX_SRCPOS, FIRST_A), "Unsupported interface language");
-			raise PRAGMA_ERROR;
-		    end if;
-		end;
-	    end if;
-	    GET_ARGUMENT_NAME
-		    ( USED_NAME_ID
-		    , ASSOC_LIST
-		    , ASSOC_EXP
-		    , NEW_ASSOC_LIST
-		    , ARGUMENT_ID_LIST );
-	    GET_ARGUMENT_EXP(USED_NAME_ID,ASSOC_LIST,ASSOC_EXP, ALLOW_OP => TRUE);
-	    if not IS_EMPTY(ASSOC_LIST) then
-		WARNING(D(LX_SRCPOS, USED_NAME_ID), "Too many pragma arguments");
-		raise PRAGMA_ERROR;
-	    end if;
-	    MUST_BE_NAME(ASSOC_EXP);
-	    FIND_VISIBILITY(ASSOC_EXP, DEFSET);
-	    while not IS_EMPTY(DEFSET) loop
-		POP(DEFSET, DEFINTERP);
-		DEF := GET_DEF(DEFINTERP);
-		ID := D(XD_SOURCE_NAME, DEF);
-		if D(XD_REGION_DEF,DEF) = H.REGION_DEF
-		and then KIND(ID) in CLASS_SUBPROG_NAME
-		then
-		    IDLIST := APPEND(IDLIST, ID);
-		    if D(XD_BODY,ID) /= CONST_VOID
-		    or else D(XD_STUB,ID) /= CONST_VOID then
-                        ERROR(D(LX_SRCPOS,ASSOC_EXP), "Body already given");
-			raise PRAGMA_ERROR;
-		    end if;
-		end if;
-	    end loop;
-	    if IS_EMPTY(IDLIST) then
-                ERROR(D(LX_SRCPOS,ASSOC_EXP), "No such subprogram");
-	    end if;
-	    if KIND(ASSOC_EXP) = DN_SELECTED then
-		D(SM_DEFN, D(AS_DESIGNATOR, ASSOC_EXP), CAST_TREE(IDLIST));
-	    elsif KIND(ASSOC_EXP) in CLASS_USED_NAME or else KIND(ASSOC_EXP) in CLASS_USED_OBJECT then
-		D(SM_DEFN,ASSOC_EXP,CAST_TREE(IDLIST));
-		if KIND(ASSOC_EXP) = DN_USED_OBJECT_ID then
-		    ASSOC_EXP := MAKE_USED_NAME_ID_FROM_OBJECT(ASSOC_EXP);
-		end if;
-	    end if;
-	    NEW_ASSOC_LIST := APPEND(NEW_ASSOC_LIST, ASSOC_EXP);
-	    while not IS_EMPTY(IDLIST) loop
-		POP(IDLIST,ID);
-		D(SM_INTERFACE, ID, D(SM_DEFN,HEAD(NEW_ASSOC_LIST)));
-	    end loop;
-
-	when EXPORT | IMPORT =>
 	    declare
-		IS_IMP: constant BOOLEAN :=
-		    DEFINED_PRAGMAS'VAL(DI(XD_POS,D(SM_DEFN,USED_NAME_ID))) = IMPORT;
+		NEEDS_NO_BODY: constant BOOLEAN :=
+		    PRAGMA_KIND = INTERFACE or else PRAGMA_KIND = IMPORT;
 		EXT_EXP: TREE := CONST_VOID;
 		LINK_SYM: TREE := CONST_VOID;
 	    begin
+		if PRAGMA_KIND = INTERFACE and then not IS_EMPTY(ASSOC_LIST) then
+		    declare
+			FIRST_A: TREE := HEAD(ASSOC_LIST);
+		    begin
+			if KIND(FIRST_A) = DN_ASSOC then
+			    FIRST_A := D(AS_EXP, FIRST_A);
+			end if;
+			if FIRST_A /= CONST_VOID
+			and then (KIND(FIRST_A) = DN_USED_OBJECT_ID or else KIND(FIRST_A) in CLASS_USED_NAME)
+			and then PRINTNAME(D(LX_SYMREP, FIRST_A)) = "NO_LANGUAGE" then
+			    PRAGMA_CONTEXT := CONST_VOID;
+			    ERROR(D(LX_SRCPOS, FIRST_A), "Unsupported interface language");
+			    raise PRAGMA_ERROR;
+			end if;
+		    end;
+		end if;
 		GET_ARGUMENT_NAME
 			( USED_NAME_ID
 			, ASSOC_LIST
@@ -280,7 +248,7 @@ package body PRAWALK is
 			, NEW_ASSOC_LIST
 			, ARGUMENT_ID_LIST );
 		GET_ARGUMENT_EXP(USED_NAME_ID, ASSOC_LIST, ASSOC_EXP, ALLOW_OP => TRUE);
-		if not IS_EMPTY(ASSOC_LIST) then
+		if PRAGMA_KIND /= INTERFACE and then not IS_EMPTY(ASSOC_LIST) then
 		    GET_ARGUMENT_EXP(USED_NAME_ID, ASSOC_LIST, EXT_EXP);
 		    if KIND(EXT_EXP) /= DN_STRING_LITERAL then
 			ERROR(D(LX_SRCPOS, EXT_EXP), "External name must be a string literal");
@@ -302,8 +270,8 @@ package body PRAWALK is
 		    and then KIND(ID) in CLASS_SUBPROG_NAME
 		    then
 			IDLIST := APPEND(IDLIST, ID);
-			if IS_IMP and then (D(XD_BODY, ID) /= CONST_VOID
-			                    or else D(XD_STUB, ID) /= CONST_VOID) then
+			if NEEDS_NO_BODY and then (D(XD_BODY, ID) /= CONST_VOID
+						   or else D(XD_STUB, ID) /= CONST_VOID) then
 			    ERROR(D(LX_SRCPOS, ASSOC_EXP), "Body already given");
 			    raise PRAGMA_ERROR;
 			end if;
@@ -311,11 +279,13 @@ package body PRAWALK is
 		end loop;
 		if IS_EMPTY(IDLIST) then
 		    ERROR(D(LX_SRCPOS, ASSOC_EXP), "No such subprogram");
-		    raise PRAGMA_ERROR;
+		    if PRAGMA_KIND /= INTERFACE then
+			raise PRAGMA_ERROR;
+		    end if;
 		end if;
 		if KIND(ASSOC_EXP) = DN_SELECTED then
 		    D(SM_DEFN, D(AS_DESIGNATOR, ASSOC_EXP), CAST_TREE(IDLIST));
-		else
+		elsif KIND(ASSOC_EXP) in CLASS_USED_NAME or else KIND(ASSOC_EXP) in CLASS_USED_OBJECT then
 		    D(SM_DEFN, ASSOC_EXP, CAST_TREE(IDLIST));
 		    if KIND(ASSOC_EXP) = DN_USED_OBJECT_ID then
 			ASSOC_EXP := MAKE_USED_NAME_ID_FROM_OBJECT(ASSOC_EXP);
@@ -325,7 +295,7 @@ package body PRAWALK is
 		if EXT_EXP /= CONST_VOID then
 		    NEW_ASSOC_LIST := APPEND(NEW_ASSOC_LIST, EXT_EXP);
 		end if;
-		if IS_IMP then
+		if NEEDS_NO_BODY then
 		    while not IS_EMPTY(IDLIST) loop
 			POP(IDLIST, ID);
 			if LINK_SYM /= CONST_VOID then
@@ -357,28 +327,6 @@ package body PRAWALK is
 		    , ASSOC_EXP
 		    , NEW_ASSOC_LIST
 		    , ARGUMENT_ID_LIST );
-
-	when PACK =>
-	    -- $$$$ positions as for representation clause; before rep attr
-	    GET_ARGUMENT_EXP(USED_NAME_ID,ASSOC_LIST,ASSOC_EXP);
-	    if not IS_EMPTY(ASSOC_LIST) then
-		WARNING(D(LX_SRCPOS, USED_NAME_ID), "Too many pragma arguments");
-		raise PRAGMA_ERROR;
-	    end if;
-	    MUST_BE_SIMPLE_NAME(ASSOC_EXP);
-	    ASSOC_EXP := WALK_TYPE_MARK(ASSOC_EXP);
-	    NEW_ASSOC_LIST := APPEND(NEW_ASSOC_LIST, ASSOC_EXP);
-	    ASSOC_TYPE := GET_BASE_STRUCT(ASSOC_EXP);
-	    if ASSOC_TYPE = CONST_VOID or else KIND(ASSOC_TYPE) not in DN_ARRAY .. DN_RECORD then
-                ERROR(D(LX_SRCPOS,ASSOC_EXP), "PACK not allowed for type");
-	    elsif H.REGION_DEF = CONST_VOID
-	    or else D(XD_REGION, D(XD_SOURCE_NAME,ASSOC_TYPE))
-			/= D(XD_SOURCE_NAME, H.REGION_DEF)
-	    then
-                ERROR(D(LX_SRCPOS,ASSOC_EXP), "PACK not allowed here");
-	    else
-		DB(SM_IS_PACKED, ASSOC_TYPE, TRUE);
-	    end if;
 
 	when PAGE =>
 	    null;

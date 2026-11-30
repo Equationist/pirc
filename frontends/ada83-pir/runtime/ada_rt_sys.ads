@@ -20,8 +20,6 @@ package Ada_Rt_Sys is
    PIR_O_RDWR   : constant := 4;
    PIR_O_CREAT  : constant := 8;
    PIR_O_TRUNC  : constant := 16;
-   PIR_O_APPEND : constant := 32;
-   PIR_O_EXCL   : constant := 64;
 
    -- Canonical PIR PAL seek origins
    PIR_SEEK_SET : constant := 0;
@@ -31,20 +29,13 @@ package Ada_Rt_Sys is
    -- Canonical PIR PAL standard file descriptors
    PIR_FD_STDIN  : constant := 0;
    PIR_FD_STDOUT : constant := 1;
-   PIR_FD_STDERR : constant := 2;
 
    -- Canonical PIR PAL error codes
    PIR_OK           : constant := 0;
-   PIR_ERR_GENERIC  : constant := -1;
    PIR_ERR_NOENT    : constant := -2;
-   PIR_ERR_EXIST    : constant := -3;
-   PIR_ERR_ACCES    : constant := -4;
-   PIR_ERR_ISDIR    : constant := -5;
    PIR_ERR_TIMEDOUT : constant := -6;
-   PIR_ERR_NOMEM    : constant := -7;
    PIR_ERR_INVAL    : constant := -8;
    PIR_ERR_INTR     : constant := -9;
-   PIR_ERR_RANGE    : constant := -10;
 
    -- Predefined Ada exception IDs (mapped to @__ada_exc_* in ada_rt_pir.pir)
    EXC_CONSTRAINT_ERROR : constant := 0;
@@ -117,12 +108,6 @@ package Ada_Rt_Sys is
    function Pir_Os_Fd_Truncate (Fd : Integer; Size : Long_Integer) return Integer;
    pragma Import (C, Pir_Os_Fd_Truncate, "__pir_os_fd_truncate");
 
-   function Pir_Os_Fd_Flush (Fd : Integer) return Integer;
-   pragma Import (C, Pir_Os_Fd_Flush, "__pir_os_fd_flush");
-
-   function Pir_Os_Fd_Isatty (Fd : Integer) return Integer;
-   pragma Import (C, Pir_Os_Fd_Isatty, "__pir_os_fd_isatty");
-
    function Pir_Os_Path_Unlink (Path : Long_Integer) return Integer;
    pragma Import (C, Pir_Os_Path_Unlink, "__pir_os_path_unlink");
 
@@ -137,12 +122,6 @@ package Ada_Rt_Sys is
 
    function Pir_Os_Atexit (Fn : Long_Integer) return Integer;
    pragma Import (C, Pir_Os_Atexit, "__pir_os_atexit");
-
-   procedure Pir_Os_Exit (Code : Integer);
-   pragma Import (C, Pir_Os_Exit, "__pir_os_exit");
-
-   procedure Pir_Os_Abort;
-   pragma Import (C, Pir_Os_Abort, "__pir_os_abort");
 
    function Pir_Os_Mutex_New (Recursive : Integer) return Long_Integer;
    pragma Import (C, Pir_Os_Mutex_New, "__pir_os_mutex_new");
@@ -171,9 +150,6 @@ package Ada_Rt_Sys is
    function Pir_Os_Cond_Timedwait_Ns (Cv : Long_Integer; Mtx : Long_Integer; Rel_Ns : Long_Integer) return Integer;
    pragma Import (C, Pir_Os_Cond_Timedwait_Ns, "__pir_os_cond_timedwait_ns");
 
-   procedure Pir_Os_Cond_Signal (Cv : Long_Integer);
-   pragma Import (C, Pir_Os_Cond_Signal, "__pir_os_cond_signal");
-
    procedure Pir_Os_Cond_Broadcast (Cv : Long_Integer);
    pragma Import (C, Pir_Os_Cond_Broadcast, "__pir_os_cond_broadcast");
 
@@ -182,9 +158,6 @@ package Ada_Rt_Sys is
 
    function Pir_Os_Thread_Join (Thr : Long_Integer) return Integer;
    pragma Import (C, Pir_Os_Thread_Join, "__pir_os_thread_join");
-
-   function Pir_Os_Thread_Detach (Thr : Long_Integer) return Integer;
-   pragma Import (C, Pir_Os_Thread_Detach, "__pir_os_thread_detach");
 
    procedure Pir_Os_Thread_Yield;
    pragma Import (C, Pir_Os_Thread_Yield, "__pir_os_thread_yield");
@@ -206,9 +179,6 @@ package Ada_Rt_Sys is
 
    procedure Pir_Os_Tls_Key_Set (Key : Long_Integer; Val : Long_Integer);
    pragma Import (C, Pir_Os_Tls_Key_Set, "__pir_os_tls_key_set");
-
-   function Pir_Os_Tls_Key_Get (Key : Long_Integer) return Long_Integer;
-   pragma Import (C, Pir_Os_Tls_Key_Get, "__pir_os_tls_key_get");
 
    procedure Pir_Os_Set_Stack_Overflow_Tag (Tag : Long_Integer);
    pragma Import (C, Pir_Os_Set_Stack_Overflow_Tag, "__pir_os_set_stack_overflow_tag");
@@ -266,9 +236,6 @@ package Ada_Rt_Sys is
    function Ada_Pir_Atomic_Sub_I64 (Addr : Long_Integer; Delta_V : Long_Integer) return Long_Integer;
    pragma Interface (C, Ada_Pir_Atomic_Sub_I64);
 
-   procedure Ada_Pir_Fence;
-   pragma Interface (C, Ada_Pir_Fence);
-
    -- TLS slots
    function Ada_Pir_Tls_Get (Slot : Integer) return Long_Integer;
    pragma Interface (C, Ada_Pir_Tls_Get);
@@ -298,12 +265,6 @@ package Ada_Rt_Sys is
    procedure Ada_Pir_Store_I64 (Addr : Long_Integer; Val : Long_Integer);
    pragma Interface (C, Ada_Pir_Store_I64);
 
-   function Ada_Pir_Load_F64 (Addr : Long_Integer) return Long_Float;
-   pragma Interface (C, Ada_Pir_Load_F64);
-
-   procedure Ada_Pir_Store_F64 (Addr : Long_Integer; Val : Long_Float);
-   pragma Interface (C, Ada_Pir_Store_F64);
-
    procedure Ada_Pir_Memcpy (Dst : Long_Integer; Src : Long_Integer; Len : Long_Integer);
    pragma Interface (C, Ada_Pir_Memcpy);
 
@@ -316,9 +277,6 @@ package Ada_Rt_Sys is
 
    function Ada_Pir_Or64 (A : Long_Integer; B : Long_Integer) return Long_Integer;
    pragma Interface (C, Ada_Pir_Or64);
-
-   function Ada_Pir_Xor64 (A : Long_Integer; B : Long_Integer) return Long_Integer;
-   pragma Interface (C, Ada_Pir_Xor64);
 
    function Ada_Pir_Shl64 (A : Long_Integer; Shift : Integer) return Long_Integer;
    pragma Interface (C, Ada_Pir_Shl64);
@@ -367,13 +325,10 @@ package Ada_Rt_Sys is
      (A, B : Long_Integer; Out_Prod : out Long_Integer; Out_Ovf : out Integer);
    pragma Interface (C, Ada_Pir_Mul_Ovf_I64);
 
-   procedure Ada_Pir_Add_I128_Range
-     (A, B, Lo, Hi : Long_Integer; Out_Res : out Long_Integer; Out_Ok : out Integer);
-   pragma Interface (C, Ada_Pir_Add_I128_Range);
-
-   procedure Ada_Pir_Sub_I128_Range
-     (A, B, Lo, Hi : Long_Integer; Out_Res : out Long_Integer; Out_Ok : out Integer);
-   pragma Interface (C, Ada_Pir_Sub_I128_Range);
+   procedure Ada_Pir_Addsub_I128_Range
+     (A, B : Long_Integer; Is_Sub : Integer; Lo, Hi : Long_Integer;
+      Out_Res : out Long_Integer; Out_Ok : out Integer);
+   pragma Interface (C, Ada_Pir_Addsub_I128_Range);
 
    procedure Ada_Pir_U128_Mul (A : Long_Integer; B : Long_Integer; Out_Lo : out Long_Integer; Out_Hi : out Long_Integer);
    pragma Interface (C, Ada_Pir_U128_Mul);

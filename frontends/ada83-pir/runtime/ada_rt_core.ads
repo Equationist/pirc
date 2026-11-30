@@ -44,9 +44,23 @@ package Ada_Rt_Core is
    function Cstr_Len (S : Long_Integer) return Integer;
    pragma Export (C, Cstr_Len, "__ada_cstr_len");
 
-   -- Internal Ada-ABI helpers for cross-runtime calls (avoids PIR ptr/i64 extern collision)
+   -- Internal Ada-ABI helpers shared across runtime units (avoids PIR ptr/i64 extern collision)
    function Cstr_Len_Addr (S : Long_Integer) return Integer;
    function Ss_Alloc_Addr (Bytes : Long_Integer; Align : Long_Integer) return Long_Integer;
+   function Once_Begin (State_Addr : Long_Integer) return Boolean;
+   procedure Once_Done (State_Addr : Long_Integer);
+   function Abs_U64 (V : Long_Integer) return Long_Integer;
+   function Upper_Byte (C : Integer) return Integer;
+   function Digit_Val (C : Integer) return Integer;
+   function Fpow_Pos_F64 (Base : Long_Float; Ue_In : Long_Integer) return Long_Float;
+   procedure Try_Apply_Signed_U64
+     (Q_Lo : Long_Integer; Q_Hi : Long_Integer; Neg : Boolean;
+      Out_Val : out Long_Integer; Ok : out Boolean);
+   function Format_I64_Base
+     (Buf : Long_Integer; Cap : Integer; Val : Long_Integer;
+      Base : Integer; Leading_Space : Boolean) return Integer;
+   function Lookup_Enum_Name
+     (Ptr_A : Long_Integer; Len : Integer; Tbl : Long_Integer; Cnt : Integer) return Integer;
 
    function Img_I64 (Val : Long_Integer; Buf : Long_Integer) return Integer;
    pragma Export (C, Img_I64, "__ada_img_i64");

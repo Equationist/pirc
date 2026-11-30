@@ -65,6 +65,19 @@ package body REQUTIL is
     end GET_BASE_STRUCT;
 
 
+    function IS_UNCOMPLETED_INCOMPLETE(TS: TREE) return BOOLEAN is
+	BS: TREE;
+    begin
+	if TS = CONST_VOID then
+	    return FALSE;
+	end if;
+	BS := GET_BASE_STRUCT(TS);
+	return BS /= CONST_VOID
+	    and then KIND(BS) = DN_INCOMPLETE
+	    and then D(XD_FULL_TYPE_SPEC, BS) = CONST_VOID;
+    end IS_UNCOMPLETED_INCOMPLETE;
+
+
     function GET_VISIBLE_SUBSTRUCT(TS: TREE) return TREE is
     begin
 	if TS = CONST_VOID then
@@ -473,48 +486,6 @@ package body REQUTIL is
 
 	function IS_NONLIMITED_TYPE_REC(ITEM_IN: TREE; DEPTH: NATURAL) return BOOLEAN is
 	    TS: constant TREE := GET_BASE_STRUCT(ITEM_IN);
-
-	    function IS_NONLIMITED_COMP_LIST(COMP_LIST: TREE; D_CUR: NATURAL) return BOOLEAN is
-		DECL_S_NODE:	TREE;
-		DECL_LIST:	SEQ_TYPE;
-		DECL:		TREE;
-		VARIANT_PART:	TREE;
-		VARIANT_LIST:	SEQ_TYPE;
-		VARIANT:	TREE;
-	    begin
-		if COMP_LIST = CONST_VOID or else KIND(COMP_LIST) /= DN_COMP_LIST then
-		    return TRUE;
-		end if;
-		DECL_S_NODE := D(AS_DECL_S, COMP_LIST);
-		if DECL_S_NODE /= CONST_VOID then
-		    DECL_LIST := LIST(DECL_S_NODE);
-		    while not IS_EMPTY(DECL_LIST) loop
-			POP(DECL_LIST, DECL);
-			if KIND(DECL) = DN_VARIABLE_DECL then
-			    if not IS_NONLIMITED_TYPE_REC(GET_VARIABLE_TYPE_SPEC(DECL), D_CUR + 1)
-			    then
-				return FALSE;
-			    end if;
-			end if;
-		    end loop;
-		end if;
-		VARIANT_PART := D(AS_VARIANT_PART, COMP_LIST);
-		if VARIANT_PART /= CONST_VOID and then KIND(VARIANT_PART) = DN_VARIANT_PART then
-		    VARIANT_LIST := LIST(D(AS_VARIANT_S, VARIANT_PART));
-		    while not IS_EMPTY(VARIANT_LIST) loop
-			POP(VARIANT_LIST, VARIANT);
-			if KIND(VARIANT) = DN_VARIANT then
-			    if not IS_NONLIMITED_COMP_LIST
-				    ( D(AS_COMP_LIST, VARIANT), D_CUR + 1 )
-			    then
-				return FALSE;
-			    end if;
-			end if;
-		    end loop;
-		end if;
-		return TRUE;
-	    end IS_NONLIMITED_COMP_LIST;
-
 	begin
 	    if TS = CONST_VOID or else DEPTH > 32
 	    or else KIND(TS) not in CLASS_TYPE_SPEC then
@@ -528,7 +499,20 @@ package body REQUTIL is
 		if DB(SM_IS_LIMITED, TS) then
 		    return FALSE;
 		end if;
-		return IS_NONLIMITED_COMP_LIST(D(SM_COMP_LIST, TS), DEPTH + 1);
+		declare
+		    OK: BOOLEAN := TRUE;
+		    procedure CHK(DECL: TREE; STOP: in out BOOLEAN) is
+		    begin
+			if not IS_NONLIMITED_TYPE_REC(GET_VARIABLE_TYPE_SPEC(DECL), DEPTH + 1) then
+			    OK := FALSE;
+			    STOP := TRUE;
+			end if;
+		    end CHK;
+		    procedure WALK_CL is new WALK_COMP_LIST(CHK);
+		begin
+		    WALK_CL(D(SM_COMP_LIST, TS));
+		    return OK;
+		end;
 	    when DN_ARRAY =>
 		if DB(SM_IS_LIMITED, TS) then
 		    return FALSE;
@@ -746,8 +730,7 @@ package body REQUTIL is
 
 
     function IS_FUNCTION_OR_ENUMERATION_DEF(ITEM: TREE) return BOOLEAN is
-	ITEM_KIND: NODE_NAME := KIND(D(XD_SOURCE_NAME,ITEM));
-	ITEM_STRUCT: TREE;
+	ITEM_KIND: constant NODE_NAME := KIND(D(XD_SOURCE_NAME,ITEM));
     begin
 	if ITEM_KIND = DN_FUNCTION_ID or ITEM_KIND = DN_OPERATOR_ID
 			or ITEM_KIND = DN_BLTN_OPERATOR_ID

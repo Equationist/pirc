@@ -53,6 +53,11 @@ package Diana_Util is
    function Is_Array_Type (T : TREE) return Boolean;
    function Is_String_Type (T : TREE) return Boolean;
 
+   -- Generic iterator over component identifiers in a record component list's AS_DECL_S
+   generic
+      with procedure On_Comp_Id (Comp_Id : TREE; Var_Decl : TREE);
+   procedure For_Each_Comp_Decl (CL : TREE);
+
    -- Generic recursive check whether a type directly or transitively contains a task component
    generic
       with function Resolve_T (T : TREE) return TREE;
@@ -68,7 +73,12 @@ package Diana_Util is
    function Fixed_Attr_Small (T : TREE) return IEEE_Float_64;
    function Fixed_Delta (T : TREE) return IEEE_Float_64;
 
-   -- Static range extraction for discrete subtypes (returns False if dynamic)
+   -- Static range extraction for DN_RANGE nodes and discrete subtypes (returns False if dynamic)
+   procedure Get_Range_Bounds
+     (Range_Node : TREE;
+      Lo, Hi     : out Interfaces.Integer_64;
+      Valid      : out Boolean);
+
    procedure Get_Discrete_Bounds
      (T      : TREE;
       Static : out Boolean;

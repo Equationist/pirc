@@ -21,31 +21,9 @@ extern int   putchar(int ch);
 extern void  exit(int code);
 extern void  abort(void);
 
-/* ---- Memory ---- */
+/* ---- Memory / Flush / Process (shared) ---- */
 
-void *__pir_os_alloc(int64_t size) {
-    if (size < 0 || (uint64_t)size > (uint64_t)SIZE_MAX) return NULL;
-    return malloc((size > 0) ? (size_t)size : 1u);
-}
-
-void *__pir_os_calloc(int64_t count, int64_t size) {
-    if (count < 0 || size < 0) return NULL;
-    uint64_t uc = (uint64_t)count;
-    uint64_t us = (uint64_t)size;
-    if (uc > (uint64_t)SIZE_MAX || us > (uint64_t)SIZE_MAX) return NULL;
-    if (uc == 0u || us == 0u) return calloc(1u, 1u);
-    if (uc > (uint64_t)SIZE_MAX / us) return NULL;
-    return calloc((size_t)uc, (size_t)us);
-}
-
-void *__pir_os_realloc(void *ptr, int64_t new_size) {
-    if (new_size < 0 || (uint64_t)new_size > (uint64_t)SIZE_MAX) return NULL;
-    return realloc(ptr, (new_size > 0) ? (size_t)new_size : 1u);
-}
-
-void __pir_os_free(void *ptr) {
-    free(ptr);
-}
+#include "pir_os_common.inc"
 
 /* ---- Time ---- */
 
@@ -88,15 +66,12 @@ int64_t __pir_os_fd_seek(int32_t fd, int64_t offset, int32_t whence) {
 
 int64_t __pir_os_fd_size(int32_t fd) { (void)fd; return PIR_ERR_GENERIC; }
 int32_t __pir_os_fd_truncate(int32_t fd, int64_t size) { (void)fd; (void)size; return PIR_ERR_GENERIC; }
-int32_t __pir_os_fd_flush(int32_t fd) { (void)fd; return PIR_OK; }
 int32_t __pir_os_fd_isatty(int32_t fd) { return (fd == PIR_FD_STDIN || fd == PIR_FD_STDOUT || fd == PIR_FD_STDERR) ? 1 : 0; }
 int32_t __pir_os_path_unlink(const char *path) { (void)path; return PIR_ERR_GENERIC; }
 int32_t __pir_os_temp_open(char *out_path, int64_t out_cap) { (void)out_path; (void)out_cap; return PIR_ERR_GENERIC; }
 int32_t __pir_os_getcwd(char *out_buf, int64_t out_cap) { (void)out_buf; (void)out_cap; return PIR_ERR_GENERIC; }
 int64_t __pir_os_getenv(const char *name, char *out_buf, int64_t out_cap) { (void)name; (void)out_buf; (void)out_cap; return PIR_ERR_NOENT; }
 int32_t __pir_os_atexit(void (*fn)(void)) { (void)fn; return PIR_OK; }
-void    __pir_os_exit(int32_t code) { exit((int)code); }
-void    __pir_os_abort(void) { abort(); }
 
 /* ---- Single-Threaded Sync / Thread Stubs ---- */
 

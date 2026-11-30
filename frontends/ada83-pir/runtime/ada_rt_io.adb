@@ -23,6 +23,10 @@ package body Ada_Rt_Io is
    ADA_FK_SEQ  : constant := 2;
    ADA_FK_DIR  : constant := 3;
 
+   LEX_K_I64   : constant := 0;
+   LEX_K_F64   : constant := 1;
+   LEX_K_FIX64 : constant := 2;
+
    type Path_Buf is array (Integer range 0 .. ADA_PATH_CAP - 1) of Character;
    type Form_Buf is array (Integer range 0 .. ADA_FORM_CAP - 1) of Character;
    type Read_Buf is array (Integer range 0 .. RBUF_CAP - 1) of Character;
@@ -280,50 +284,44 @@ package body Ada_Rt_Io is
    procedure Io_Init is
       Rc : Integer;
    begin
-      if Ada_Pir_Atomic_Load_I32 (Long_Integer (G_Io_Init'Address)) = 2 then
+      if not Ada_Rt_Core.Once_Begin (Long_Integer (G_Io_Init'Address)) then
          return;
       end if;
-      if Ada_Pir_Atomic_Cas_I32 (Long_Integer (G_Io_Init'Address), 0, 1) /= 0 then
-         G_Io_Table_Mtx := Pir_Os_Mutex_New (0);
-         for I in Integer range 0 .. ADA_MAX_FILES - 1 loop
-            G_File_Mtx (I)  := Pir_Os_Mutex_New (1);
-            G_Files (I).Fd  := -1;
-         end loop;
-         G_Next_Gen   := 1;
-         G_Cur_Input  := 1;
-         G_Cur_Output := 2;
+      G_Io_Table_Mtx := Pir_Os_Mutex_New (0);
+      for I in Integer range 0 .. ADA_MAX_FILES - 1 loop
+         G_File_Mtx (I)  := Pir_Os_Mutex_New (1);
+         G_Files (I).Fd  := -1;
+      end loop;
+      G_Next_Gen   := 1;
+      G_Cur_Input  := 1;
+      G_Cur_Output := 2;
 
-         -- Handle 1 = Standard_Input (fd 0, gen 0)
-         G_Files (1).Kind    := ADA_FK_TEXT;
-         G_Files (1).Is_Open := 1;
-         G_Files (1).Is_Std  := 1;
-         G_Files (1).Mode    := 0;
-         G_Files (1).Gen     := 0;
-         G_Files (1).Fd      := PIR_FD_STDIN;
-         Store_Lit_Into_Path (G_Files (1).Name, "STANDARD_INPUT");
-         G_Files (1).Col     := 1;
-         G_Files (1).Line    := 1;
-         G_Files (1).Page    := 1;
+      -- Handle 1 = Standard_Input (fd 0, gen 0)
+      G_Files (1).Kind    := ADA_FK_TEXT;
+      G_Files (1).Is_Open := 1;
+      G_Files (1).Is_Std  := 1;
+      G_Files (1).Mode    := 0;
+      G_Files (1).Gen     := 0;
+      G_Files (1).Fd      := PIR_FD_STDIN;
+      Store_Lit_Into_Path (G_Files (1).Name, "STANDARD_INPUT");
+      G_Files (1).Col     := 1;
+      G_Files (1).Line    := 1;
+      G_Files (1).Page    := 1;
 
-         -- Handle 2 = Standard_Output (fd 1, gen 0)
-         G_Files (2).Kind    := ADA_FK_TEXT;
-         G_Files (2).Is_Open := 1;
-         G_Files (2).Is_Std  := 1;
-         G_Files (2).Mode    := 1;
-         G_Files (2).Gen     := 0;
-         G_Files (2).Fd      := PIR_FD_STDOUT;
-         Store_Lit_Into_Path (G_Files (2).Name, "STANDARD_OUTPUT");
-         G_Files (2).Col     := 1;
-         G_Files (2).Line    := 1;
-         G_Files (2).Page    := 1;
+      -- Handle 2 = Standard_Output (fd 1, gen 0)
+      G_Files (2).Kind    := ADA_FK_TEXT;
+      G_Files (2).Is_Open := 1;
+      G_Files (2).Is_Std  := 1;
+      G_Files (2).Mode    := 1;
+      G_Files (2).Gen     := 0;
+      G_Files (2).Fd      := PIR_FD_STDOUT;
+      Store_Lit_Into_Path (G_Files (2).Name, "STANDARD_OUTPUT");
+      G_Files (2).Col     := 1;
+      G_Files (2).Line    := 1;
+      G_Files (2).Page    := 1;
 
-         Rc := Pir_Os_Atexit (Long_Integer (Cleanup_Temps'Address));
-         Ada_Pir_Atomic_Store_I32 (Long_Integer (G_Io_Init'Address), 2);
-      else
-         while Ada_Pir_Atomic_Load_I32 (Long_Integer (G_Io_Init'Address)) /= 2 loop
-            Pir_Os_Thread_Yield;
-         end loop;
-      end if;
+      Rc := Pir_Os_Atexit (Long_Integer (Cleanup_Temps'Address));
+      Ada_Rt_Core.Once_Done (Long_Integer (G_Io_Init'Address));
    end Io_Init;
 
    -- =========================================================================
@@ -418,6 +416,24 @@ package body Ada_Rt_Io is
       end if;
       return Acquire_Open_File (H);
    end Acquire_Target_File;
+
+   function Acquire_Text_In (F_Ptr : Long_Integer) return Integer is
+      Slot : constant Integer := Acquire_Target_File (F_Ptr, False);
+   begin
+      if G_Files (Slot).Mode /= 0 then
+         Io_Raise (EXC_MODE_ERROR);
+      end if;
+      return Slot;
+   end Acquire_Text_In;
+
+   function Acquire_Text_Out (F_Ptr : Long_Integer) return Integer is
+      Slot : constant Integer := Acquire_Target_File (F_Ptr, True);
+   begin
+      if G_Files (Slot).Mode /= 1 then
+         Io_Raise (EXC_MODE_ERROR);
+      end if;
+      return Slot;
+   end Acquire_Text_Out;
 
    procedure Release_Open_File (Slot : Integer) is
       Depth : Long_Integer;
@@ -532,6 +548,24 @@ package body Ada_Rt_Io is
       Pir_Os_Mutex_Unlock (G_Io_Table_Mtx);
    end Flush_All_Open_Files;
 
+   function Acquire_Bin_File
+     (F_Ptr : Long_Integer; Flush_First : Boolean;
+      Req_Mode : Integer; Forbid_Mode : Integer) return Integer
+   is
+      Slot : Integer;
+   begin
+      if Flush_First then
+         Flush_All_Open_Files;
+      end if;
+      Slot := Acquire_Open_File (Read_Handle (F_Ptr));
+      if (Req_Mode >= 0 and then G_Files (Slot).Mode /= Req_Mode)
+        or else (Forbid_Mode >= 0 and then G_Files (Slot).Mode = Forbid_Mode)
+      then
+         Io_Raise (EXC_MODE_ERROR);
+      end if;
+      return Slot;
+   end Acquire_Bin_File;
+
    procedure Refresh_Dir_Size (Slot : Integer; Elem_Sz : Long_Integer) is
       Sz      : Long_Integer;
       Cnt     : Long_Integer;
@@ -601,7 +635,19 @@ package body Ada_Rt_Io is
       Is_Cur_Out   : Boolean := False;
       Slot         : Integer;
       H            : Integer;
-      Rc           : Integer;
+
+      procedure Fail_Close_Temp (Unlock_Tbl : Boolean; Exc_Id : Integer) is
+         Dum : Integer;
+      begin
+         if Unlock_Tbl then
+            Pir_Os_Mutex_Unlock (G_Io_Table_Mtx);
+         end if;
+         Dum := Pir_Os_Fd_Close (Fd);
+         if Is_Temp /= 0 and then Cname (0) /= ASCII.NUL then
+            Dum := Pir_Os_Path_Unlink (Long_Integer (Cname (0)'Address));
+         end if;
+         Io_Raise (Exc_Id);
+      end Fail_Close_Temp;
    begin
       Io_Init;
       Pir_Os_Mutex_Lock (G_Io_Table_Mtx);
@@ -656,9 +702,7 @@ package body Ada_Rt_Io is
                Io_Raise (EXC_USE_ERROR);
             end if;
             if not Store_Full_Name (Long_Integer (Full_Name (0)'Address), ADA_PATH_CAP, Long_Integer (Cname (0)'Address)) then
-               Rc := Pir_Os_Fd_Close (Fd);
-               Rc := Pir_Os_Path_Unlink (Long_Integer (Cname (0)'Address));
-               Io_Raise (EXC_USE_ERROR);
+               Fail_Close_Temp (False, EXC_USE_ERROR);
             end if;
          else
             Fd := Pir_Os_Fd_Open (Long_Integer (Cname (0)'Address), PIR_O_RDWR + PIR_O_CREAT + PIR_O_TRUNC, 8#666#);
@@ -675,8 +719,7 @@ package body Ada_Rt_Io is
             Sz := Pir_Os_Fd_Size (Fd);
             if Sz < 0 then
                if Kind = ADA_FK_DIR then
-                  Rc := Pir_Os_Fd_Close (Fd);
-                  Io_Raise (EXC_USE_ERROR);
+                  Fail_Close_Temp (False, EXC_USE_ERROR);
                end if;
                Sz := 0;
             end if;
@@ -690,34 +733,19 @@ package body Ada_Rt_Io is
          Old_H := 0;
       end if;
       if Old_H > 0 then
-         Pir_Os_Mutex_Unlock (G_Io_Table_Mtx);
-         Rc := Pir_Os_Fd_Close (Fd);
-         if Is_Temp /= 0 and then Cname (0) /= ASCII.NUL then
-            Rc := Pir_Os_Path_Unlink (Long_Integer (Cname (0)'Address));
-         end if;
-         Io_Raise (EXC_STATUS_ERROR);
+         Fail_Close_Temp (True, EXC_STATUS_ERROR);
       end if;
       if Kind = ADA_FK_TEXT and then Old_H < 0 then
          Prev_H     := -Old_H;
          Is_Cur_In  := Prev_H = Ada_Pir_Atomic_Load_I32 (Long_Integer (G_Cur_Input'Address));
          Is_Cur_Out := Prev_H = Ada_Pir_Atomic_Load_I32 (Long_Integer (G_Cur_Output'Address));
          if (Is_Cur_In and then Mode /= 0) or else (Is_Cur_Out and then Mode /= 1) then
-            Pir_Os_Mutex_Unlock (G_Io_Table_Mtx);
-            Rc := Pir_Os_Fd_Close (Fd);
-            if Is_Temp /= 0 and then Cname (0) /= ASCII.NUL then
-               Rc := Pir_Os_Path_Unlink (Long_Integer (Cname (0)'Address));
-            end if;
-            Io_Raise (EXC_MODE_ERROR);
+            Fail_Close_Temp (True, EXC_MODE_ERROR);
          end if;
       end if;
       Slot := Alloc_Slot_Locked;
       if Slot = 0 then
-         Pir_Os_Mutex_Unlock (G_Io_Table_Mtx);
-         Rc := Pir_Os_Fd_Close (Fd);
-         if Is_Temp /= 0 and then Cname (0) /= ASCII.NUL then
-            Rc := Pir_Os_Path_Unlink (Long_Integer (Cname (0)'Address));
-         end if;
-         Io_Raise (EXC_USE_ERROR);
+         Fail_Close_Temp (True, EXC_USE_ERROR);
       end if;
 
       G_Files (Slot).Kind    := Kind;
@@ -871,10 +899,28 @@ package body Ada_Rt_Io is
    procedure Tio_Reset_Mode_Locked (Slot : Integer; H : Integer; New_Mode : Integer) is
       Cur_In  : Integer;
       Cur_Out : Integer;
-      New_Fd  : Integer;
       Flags   : Integer;
-      Rc      : Integer;
-      Pos     : Long_Integer;
+
+      procedure Reopen_Or_Rewind (Open_Flags : Integer; Trunc_Temp : Boolean) is
+         New_Fd : Integer;
+         Rc     : Integer;
+         Pos    : Long_Integer;
+      begin
+         if G_Files (Slot).Is_Temp = 0 and then G_Files (Slot).Name (0) /= ASCII.NUL then
+            New_Fd := Pir_Os_Fd_Open (Long_Integer (G_Files (Slot).Name (0)'Address), Open_Flags, 8#666#);
+            if New_Fd < 0 then
+               Io_Raise (EXC_USE_ERROR);
+            end if;
+            Rc := Pir_Os_Fd_Close (G_Files (Slot).Fd);
+            G_Files (Slot).Fd := New_Fd;
+         else
+            Pos := Pir_Os_Fd_Seek (G_Files (Slot).Fd, 0, PIR_SEEK_SET);
+            if Trunc_Temp and then Pir_Os_Fd_Truncate (G_Files (Slot).Fd, 0) /= 0 then
+               Io_Raise (EXC_USE_ERROR);
+            end if;
+         end if;
+         Io_Discard_Read (Slot);
+      end Reopen_Or_Rewind;
    begin
       if G_Files (Slot).Is_Std /= 0 then
          if New_Mode /= G_Files (Slot).Mode then
@@ -897,22 +943,7 @@ package body Ada_Rt_Io is
       if G_Files (Slot).Kind = ADA_FK_TEXT then
          if New_Mode = 1 then
             Io_Flush_Write (Slot);
-            if G_Files (Slot).Is_Temp = 0 and then G_Files (Slot).Name (0) /= ASCII.NUL then
-               New_Fd := Pir_Os_Fd_Open
-                 (Long_Integer (G_Files (Slot).Name (0)'Address),
-                  PIR_O_RDWR + PIR_O_CREAT + PIR_O_TRUNC, 8#666#);
-               if New_Fd < 0 then
-                  Io_Raise (EXC_USE_ERROR);
-               end if;
-               Rc := Pir_Os_Fd_Close (G_Files (Slot).Fd);
-               G_Files (Slot).Fd := New_Fd;
-            else
-               Pos := Pir_Os_Fd_Seek (G_Files (Slot).Fd, 0, PIR_SEEK_SET);
-               if Pir_Os_Fd_Truncate (G_Files (Slot).Fd, 0) /= 0 then
-                  Io_Raise (EXC_USE_ERROR);
-               end if;
-            end if;
-            Io_Discard_Read (Slot);
+            Reopen_Or_Rewind (PIR_O_RDWR + PIR_O_CREAT + PIR_O_TRUNC, True);
             G_Files (Slot).Wrote_Any   := 0;
             G_Files (Slot).Last_Was_Nl := 0;
             G_Files (Slot).Last_Was_Ff := 0;
@@ -922,18 +953,7 @@ package body Ada_Rt_Io is
             else
                Io_Flush_Write (Slot);
             end if;
-            if G_Files (Slot).Is_Temp = 0 and then G_Files (Slot).Name (0) /= ASCII.NUL then
-               New_Fd := Pir_Os_Fd_Open
-                 (Long_Integer (G_Files (Slot).Name (0)'Address), PIR_O_RDONLY, 8#666#);
-               if New_Fd < 0 then
-                  Io_Raise (EXC_USE_ERROR);
-               end if;
-               Rc := Pir_Os_Fd_Close (G_Files (Slot).Fd);
-               G_Files (Slot).Fd := New_Fd;
-            else
-               Pos := Pir_Os_Fd_Seek (G_Files (Slot).Fd, 0, PIR_SEEK_SET);
-            end if;
-            Io_Discard_Read (Slot);
+            Reopen_Or_Rewind (PIR_O_RDONLY, False);
          end if;
          G_Files (Slot).Mode     := New_Mode;
          G_Files (Slot).Col      := 1;
@@ -943,35 +963,14 @@ package body Ada_Rt_Io is
          G_Files (Slot).Page_Len := 0;
       else
          Io_Flush_Write (Slot);
-         if G_Files (Slot).Is_Temp = 0 and then G_Files (Slot).Name (0) /= ASCII.NUL then
-            if G_Files (Slot).Kind = ADA_FK_SEQ then
-               if New_Mode = 0 then
-                  Flags := PIR_O_RDONLY;
-               else
-                  Flags := PIR_O_RDWR + PIR_O_CREAT + PIR_O_TRUNC;
-               end if;
-            else
-               if New_Mode = 0 then
-                  Flags := PIR_O_RDONLY;
-               else
-                  Flags := PIR_O_RDWR;
-               end if;
-            end if;
-            New_Fd := Pir_Os_Fd_Open (Long_Integer (G_Files (Slot).Name (0)'Address), Flags, 8#666#);
-            if New_Fd < 0 then
-               Io_Raise (EXC_USE_ERROR);
-            end if;
-            Rc := Pir_Os_Fd_Close (G_Files (Slot).Fd);
-            G_Files (Slot).Fd := New_Fd;
-         elsif G_Files (Slot).Kind = ADA_FK_SEQ and then New_Mode = 1 then
-            Pos := Pir_Os_Fd_Seek (G_Files (Slot).Fd, 0, PIR_SEEK_SET);
-            if Pir_Os_Fd_Truncate (G_Files (Slot).Fd, 0) /= 0 then
-               Io_Raise (EXC_USE_ERROR);
-            end if;
+         if New_Mode = 0 then
+            Flags := PIR_O_RDONLY;
+         elsif G_Files (Slot).Kind = ADA_FK_SEQ then
+            Flags := PIR_O_RDWR + PIR_O_CREAT + PIR_O_TRUNC;
          else
-            Pos := Pir_Os_Fd_Seek (G_Files (Slot).Fd, 0, PIR_SEEK_SET);
+            Flags := PIR_O_RDWR;
          end if;
-         Io_Discard_Read (Slot);
+         Reopen_Or_Rewind (Flags, G_Files (Slot).Kind = ADA_FK_SEQ and then New_Mode = 1);
          if G_Files (Slot).Kind = ADA_FK_SEQ and then New_Mode = 1 then
             G_Files (Slot).Dir_Size := 0;
          end if;
@@ -1140,10 +1139,7 @@ package body Ada_Rt_Io is
       if To < 0 then
          Io_Raise (EXC_CONSTRAINT_ERROR);
       end if;
-      Slot := Acquire_Target_File (F_Ptr, True);
-      if G_Files (Slot).Mode /= 1 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
+      Slot := Acquire_Text_Out (F_Ptr);
       G_Files (Slot).Line_Len := To;
       Release_Open_File (Slot);
    end Tio_Set_Line_Length;
@@ -1154,72 +1150,58 @@ package body Ada_Rt_Io is
       if To < 0 then
          Io_Raise (EXC_CONSTRAINT_ERROR);
       end if;
-      Slot := Acquire_Target_File (F_Ptr, True);
-      if G_Files (Slot).Mode /= 1 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
+      Slot := Acquire_Text_Out (F_Ptr);
       G_Files (Slot).Page_Len := To;
       Release_Open_File (Slot);
    end Tio_Set_Page_Length;
 
    function Tio_Line_Length (F_Ptr : Long_Integer) return Integer is
-      Slot : constant Integer := Acquire_Target_File (F_Ptr, True);
-      R    : Integer;
+      Slot : constant Integer := Acquire_Text_Out (F_Ptr);
+      R    : constant Integer := G_Files (Slot).Line_Len;
    begin
-      if G_Files (Slot).Mode /= 1 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
-      R := G_Files (Slot).Line_Len;
       Release_Open_File (Slot);
       return R;
    end Tio_Line_Length;
 
    function Tio_Page_Length (F_Ptr : Long_Integer) return Integer is
-      Slot : constant Integer := Acquire_Target_File (F_Ptr, True);
-      R    : Integer;
+      Slot : constant Integer := Acquire_Text_Out (F_Ptr);
+      R    : constant Integer := G_Files (Slot).Page_Len;
    begin
-      if G_Files (Slot).Mode /= 1 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
-      R := G_Files (Slot).Page_Len;
       Release_Open_File (Slot);
       return R;
    end Tio_Page_Length;
 
-   function Tio_Col (F_Ptr : Long_Integer) return Integer is
+   function Tio_Pos_Query (F_Ptr : Long_Integer; Which : Integer) return Integer is
       Slot : constant Integer := Acquire_Target_File (F_Ptr, True);
-      R    : Integer;
+      V    : Long_Integer;
    begin
-      if G_Files (Slot).Col > Long_Integer (Integer'Last) then
+      if Which = 0 then
+         V := G_Files (Slot).Col;
+      elsif Which = 1 then
+         V := G_Files (Slot).Line;
+      else
+         V := G_Files (Slot).Page;
+      end if;
+      if V > Long_Integer (Integer'Last) then
          Io_Raise (EXC_LAYOUT_ERROR);
       end if;
-      R := Integer (G_Files (Slot).Col);
       Release_Open_File (Slot);
-      return R;
+      return Integer (V);
+   end Tio_Pos_Query;
+
+   function Tio_Col (F_Ptr : Long_Integer) return Integer is
+   begin
+      return Tio_Pos_Query (F_Ptr, 0);
    end Tio_Col;
 
    function Tio_Line (F_Ptr : Long_Integer) return Integer is
-      Slot : constant Integer := Acquire_Target_File (F_Ptr, True);
-      R    : Integer;
    begin
-      if G_Files (Slot).Line > Long_Integer (Integer'Last) then
-         Io_Raise (EXC_LAYOUT_ERROR);
-      end if;
-      R := Integer (G_Files (Slot).Line);
-      Release_Open_File (Slot);
-      return R;
+      return Tio_Pos_Query (F_Ptr, 1);
    end Tio_Line;
 
    function Tio_Page (F_Ptr : Long_Integer) return Integer is
-      Slot : constant Integer := Acquire_Target_File (F_Ptr, True);
-      R    : Integer;
    begin
-      if G_Files (Slot).Page > Long_Integer (Integer'Last) then
-         Io_Raise (EXC_LAYOUT_ERROR);
-      end if;
-      R := Integer (G_Files (Slot).Page);
-      Release_Open_File (Slot);
-      return R;
+      return Tio_Pos_Query (F_Ptr, 2);
    end Tio_Page;
 
    procedure Tio_Write_Nl (Slot : Integer) is
@@ -1261,10 +1243,7 @@ package body Ada_Rt_Io is
       if Spacing < 1 then
          Io_Raise (EXC_CONSTRAINT_ERROR);
       end if;
-      Slot := Acquire_Target_File (F_Ptr, True);
-      if G_Files (Slot).Mode /= 1 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
+      Slot := Acquire_Text_Out (F_Ptr);
       for I in 1 .. Spacing loop
          Tio_Write_Nl (Slot);
       end loop;
@@ -1273,11 +1252,8 @@ package body Ada_Rt_Io is
    end Tio_New_Line;
 
    procedure Tio_New_Page (F_Ptr : Long_Integer) is
-      Slot : constant Integer := Acquire_Target_File (F_Ptr, True);
+      Slot : constant Integer := Acquire_Text_Out (F_Ptr);
    begin
-      if G_Files (Slot).Mode /= 1 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
       Tio_New_Page_Locked (Slot);
       Release_Open_File (Slot);
    end Tio_New_Page;
@@ -1292,25 +1268,18 @@ package body Ada_Rt_Io is
    end Tio_End_Of_Line_Locked;
 
    function Tio_End_Of_Line (F_Ptr : Long_Integer) return Boolean is
-      Slot : constant Integer := Acquire_Target_File (F_Ptr, False);
-      Res  : Boolean;
+      Slot : constant Integer := Acquire_Text_In (F_Ptr);
+      Res  : constant Boolean := Tio_End_Of_Line_Locked (Slot) /= 0;
    begin
-      if G_Files (Slot).Mode /= 0 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
-      Res := Tio_End_Of_Line_Locked (Slot) /= 0;
       Release_Open_File (Slot);
       return Res;
    end Tio_End_Of_Line;
 
    function Tio_End_Of_Page (F_Ptr : Long_Integer) return Boolean is
-      Slot : constant Integer := Acquire_Target_File (F_Ptr, False);
+      Slot  : constant Integer := Acquire_Text_In (F_Ptr);
       C, C2 : Integer;
       Res   : Boolean := False;
    begin
-      if G_Files (Slot).Mode /= 0 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
       C := Tio_Getc (Slot);
       if C = EOF_CHAR or else C = 12 then
          if C /= EOF_CHAR then
@@ -1334,13 +1303,10 @@ package body Ada_Rt_Io is
    end Tio_End_Of_Page;
 
    function Tio_End_Of_File (F_Ptr : Long_Integer) return Boolean is
-      Slot : constant Integer := Acquire_Target_File (F_Ptr, False);
+      Slot      : constant Integer := Acquire_Text_In (F_Ptr);
       C, C2, C3 : Integer;
-      Res : Boolean := False;
+      Res       : Boolean := False;
    begin
-      if G_Files (Slot).Mode /= 0 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
       C := Tio_Getc (Slot);
       if C = EOF_CHAR then
          Res := True;
@@ -1423,21 +1389,15 @@ package body Ada_Rt_Io is
       if Spacing < 1 then
          Io_Raise (EXC_CONSTRAINT_ERROR);
       end if;
-      Slot := Acquire_Target_File (F_Ptr, False);
-      if G_Files (Slot).Mode /= 0 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
+      Slot := Acquire_Text_In (F_Ptr);
       Tio_Skip_Line_Locked (Slot, Spacing);
       Release_Open_File (Slot);
    end Tio_Skip_Line;
 
    procedure Tio_Skip_Page (F_Ptr : Long_Integer) is
-      Slot : constant Integer := Acquire_Target_File (F_Ptr, False);
+      Slot : constant Integer := Acquire_Text_In (F_Ptr);
       C    : Integer;
    begin
-      if G_Files (Slot).Mode /= 0 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
       C := Tio_Getc (Slot);
       if C = EOF_CHAR then
          Io_Raise (EXC_END_ERROR);
@@ -1538,41 +1498,36 @@ package body Ada_Rt_Io is
    end Tio_Put_One;
 
    procedure Tio_Put_Char (F_Ptr : Long_Integer; C : U8_Byte) is
-      Slot : constant Integer := Acquire_Target_File (F_Ptr, True);
+      Slot : constant Integer := Acquire_Text_Out (F_Ptr);
    begin
-      if G_Files (Slot).Mode /= 1 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
       Tio_Put_One (Slot, Integer (C));
       Io_Flush_Write (Slot);
       Release_Open_File (Slot);
    end Tio_Put_Char;
 
-   procedure Tio_Put_Str (F_Ptr : Long_Integer; Ptr_A : Long_Integer; Len : Integer) is
-      Slot : constant Integer := Acquire_Target_File (F_Ptr, True);
+   procedure Tio_Put_Str_Common
+     (F_Ptr : Long_Integer; Ptr_A : Long_Integer; Len : Integer; Add_Nl : Boolean)
+   is
+      Slot : constant Integer := Acquire_Text_Out (F_Ptr);
    begin
-      if G_Files (Slot).Mode /= 1 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
       for I in 0 .. Len - 1 loop
          Tio_Put_One (Slot, Ada_Pir_Load_U8 (Ptr_A + Long_Integer (I)));
       end loop;
+      if Add_Nl then
+         Tio_Write_Nl (Slot);
+      end if;
       Io_Flush_Write (Slot);
       Release_Open_File (Slot);
+   end Tio_Put_Str_Common;
+
+   procedure Tio_Put_Str (F_Ptr : Long_Integer; Ptr_A : Long_Integer; Len : Integer) is
+   begin
+      Tio_Put_Str_Common (F_Ptr, Ptr_A, Len, False);
    end Tio_Put_Str;
 
    procedure Tio_Put_Line (F_Ptr : Long_Integer; Ptr_A : Long_Integer; Len : Integer) is
-      Slot : constant Integer := Acquire_Target_File (F_Ptr, True);
    begin
-      if G_Files (Slot).Mode /= 1 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
-      for I in 0 .. Len - 1 loop
-         Tio_Put_One (Slot, Ada_Pir_Load_U8 (Ptr_A + Long_Integer (I)));
-      end loop;
-      Tio_Write_Nl (Slot);
-      Io_Flush_Write (Slot);
-      Release_Open_File (Slot);
+      Tio_Put_Str_Common (F_Ptr, Ptr_A, Len, True);
    end Tio_Put_Line;
 
    function Tio_Get_Char_Locked (Slot : Integer) return Integer is
@@ -1593,23 +1548,16 @@ package body Ada_Rt_Io is
    end Tio_Get_Char_Locked;
 
    function Tio_Get_Char (F_Ptr : Long_Integer) return U8_Byte is
-      Slot : constant Integer := Acquire_Target_File (F_Ptr, False);
-      C    : Integer;
+      Slot : constant Integer := Acquire_Text_In (F_Ptr);
+      C    : constant Integer := Tio_Get_Char_Locked (Slot);
    begin
-      if G_Files (Slot).Mode /= 0 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
-      C := Tio_Get_Char_Locked (Slot);
       Release_Open_File (Slot);
       return U8_Byte (C);
    end Tio_Get_Char;
 
    procedure Tio_Get_Str (F_Ptr : Long_Integer; Ptr_A : Long_Integer; Len : Integer) is
-      Slot : constant Integer := Acquire_Target_File (F_Ptr, False);
+      Slot : constant Integer := Acquire_Text_In (F_Ptr);
    begin
-      if G_Files (Slot).Mode /= 0 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
       for I in 0 .. Len - 1 loop
          Ada_Pir_Store_U8 (Ptr_A + Long_Integer (I), Tio_Get_Char_Locked (Slot));
       end loop;
@@ -1620,13 +1568,10 @@ package body Ada_Rt_Io is
      (F_Ptr : Long_Integer; Ptr_A : Long_Integer;
       First : Integer; Len : Integer; Last_Out : Long_Integer)
    is
-      Slot  : constant Integer := Acquire_Target_File (F_Ptr, False);
+      Slot  : constant Integer := Acquire_Text_In (F_Ptr);
       Count : Integer := 0;
       C     : Integer;
    begin
-      if G_Files (Slot).Mode /= 0 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
       if Len <= 0 then
          Ada_Pir_Store_I32 (Last_Out, First - 1);
          Release_Open_File (Slot);
@@ -1654,64 +1599,34 @@ package body Ada_Rt_Io is
    -- =========================================================================
 
    function Format_Int_Ada (Buf : Long_Integer; Cap : Integer; Val : Long_Integer; Base : Integer) return Integer is
-      Digits_S : constant String := "0123456789ABCDEF";
-      Rev      : array (0 .. 95) of Integer;
-      Neg      : Boolean := False;
-      U        : Long_Integer;
-      Rlen     : Integer := 0;
-      Pos      : Integer := 0;
-      D        : Long_Integer;
    begin
       if Base < 2 or else Base > 16 then
          Io_Raise (EXC_CONSTRAINT_ERROR);
       end if;
-      if Val < 0 then
-         Neg := True;
-         U   := Ada_Pir_I64_Add_Wrap (-(Val + 1), 1);
-      else
-         U   := Val;
-      end if;
-      if U = 0 then
-         Rev (0) := 48;
-         Rlen    := 1;
-      else
-         while U /= 0 loop
-            D := Ada_Pir_U64_Rem (U, Long_Integer (Base));
-            Rev (Rlen) := Character'Pos (Digits_S (1 + Integer (D)));
-            Rlen := Rlen + 1;
-            U := Ada_Pir_U64_Div (U, Long_Integer (Base));
-         end loop;
-      end if;
-      if Neg then
-         Ada_Pir_Store_U8 (Buf, 45); -- '-'
-         Pos := 1;
-      end if;
-      if Base /= 10 then
-         if Base >= 10 then
-            Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 49); -- '1'
-            Pos := Pos + 1;
-            Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 48 + (Base - 10));
-            Pos := Pos + 1;
-         else
-            Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 48 + Base);
-            Pos := Pos + 1;
-         end if;
-         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 35); -- '#'
-         Pos := Pos + 1;
-      end if;
-      for I in reverse 0 .. Rlen - 1 loop
-         if Pos < Cap - 2 then
-            Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), Rev (I));
-            Pos := Pos + 1;
-         end if;
-      end loop;
-      if Base /= 10 then
-         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 35); -- '#'
-         Pos := Pos + 1;
-      end if;
-      Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 0);
-      return Pos;
+      return Ada_Rt_Core.Format_I64_Base (Buf, Cap, Val, Base, False);
    end Format_Int_Ada;
+
+   procedure Put_Right_Aligned_Str
+     (Dst : Long_Integer; Dst_Len : Integer;
+      Src : Long_Integer; Src_Len : Integer; Heap_To_Free : Long_Integer)
+   is
+      Pad : Integer;
+   begin
+      if Src_Len > Dst_Len then
+         if Heap_To_Free /= 0 then
+            Pir_Os_Free (Heap_To_Free);
+         end if;
+         Io_Raise (EXC_LAYOUT_ERROR);
+      end if;
+      Pad := Dst_Len - Src_Len;
+      if Pad > 0 then
+         Ada_Pir_Memset (Dst, 32, Long_Integer (Pad));
+      end if;
+      Ada_Pir_Memcpy (Dst + Long_Integer (Pad), Src, Long_Integer (Src_Len));
+      if Heap_To_Free /= 0 then
+         Pir_Os_Free (Heap_To_Free);
+      end if;
+   end Put_Right_Aligned_Str;
 
    procedure Tio_Put_Field_Locked
      (Slot : Integer; S : Long_Integer; Len : Integer; Pad : Long_Integer;
@@ -1764,10 +1679,7 @@ package body Ada_Rt_Io is
       if Width < 0 then
          Io_Raise (EXC_CONSTRAINT_ERROR);
       end if;
-      Slot := Acquire_Target_File (F_Ptr, True);
-      if G_Files (Slot).Mode /= 1 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
+      Slot := Acquire_Text_Out (F_Ptr);
       Nlen := Format_Int_Ada (Long_Integer (Num (0)'Address), 128, Val, Base);
       if Long_Integer (Width) > Long_Integer (Nlen) then
          Pad := Long_Integer (Width) - Long_Integer (Nlen);
@@ -1779,34 +1691,14 @@ package body Ada_Rt_Io is
    procedure Tio_Put_I64_Str (Dst : Long_Integer; Dst_Len : Integer; Val : Long_Integer; Base : Integer) is
       Num  : array (0 .. 127) of Character;
       Nlen : Integer;
-      Pad  : Integer;
    begin
       Nlen := Format_Int_Ada (Long_Integer (Num (0)'Address), 128, Val, Base);
-      if Nlen > Dst_Len then
-         Io_Raise (EXC_LAYOUT_ERROR);
-      end if;
-      Pad := Dst_Len - Nlen;
-      if Pad > 0 then
-         Ada_Pir_Memset (Dst, 32, Long_Integer (Pad));
-      end if;
-      Ada_Pir_Memcpy (Dst + Long_Integer (Pad), Long_Integer (Num (0)'Address), Long_Integer (Nlen));
+      Put_Right_Aligned_Str (Dst, Dst_Len, Long_Integer (Num (0)'Address), Nlen, 0);
    end Tio_Put_I64_Str;
 
    -- =========================================================================
    -- Strict Ada 83 Numeric & Enumeration Lexers (LRM 14.3.7, 14.3.8, 14.3.9)
    -- =========================================================================
-
-   function Digit_Val (C : Integer) return Integer is
-   begin
-      if C >= 48 and then C <= 57 then
-         return C - 48;
-      elsif C >= 65 and then C <= 70 then
-         return 10 + (C - 65);
-      elsif C >= 97 and then C <= 102 then
-         return 10 + (C - 97);
-      end if;
-      return -1;
-   end Digit_Val;
 
    function Is_Alpha (C : Integer) return Boolean is
    begin
@@ -1817,14 +1709,6 @@ package body Ada_Rt_Io is
    begin
       return Is_Alpha (C) or else (C >= 48 and then C <= 57);
    end Is_Alnum;
-
-   function Upper_Ch (C : Integer) return Integer is
-   begin
-      if C >= 97 and then C <= 122 then
-         return C - 32;
-      end if;
-      return C;
-   end Upper_Ch;
 
    function Lex_Peek (S : Lex_Src) return Integer is
    begin
@@ -1890,32 +1774,28 @@ package body Ada_Rt_Io is
       Extra    : Integer := 0;
       Lz       : Integer := 0;
       Max_Dv   : Integer := -1;
-      C, Dv, Nx, Ndv, Dum : Integer;
+      C, Dv, Dum : Integer;
+
+      function Decode_Digit (Ch : Integer) return Integer is
+      begin
+         if Allow_Hex then
+            return Ada_Rt_Core.Digit_Val (Ch);
+         elsif Ch >= 48 and then Ch <= 57 then
+            return Ch - 48;
+         end if;
+         return -1;
+      end Decode_Digit;
    begin
       Ovf_Out    := 0;
       Lz_Out     := 0;
       Max_Dv_Out := -1;
-      C := Lex_Peek (S);
-      if Allow_Hex then
-         Dv := Digit_Val (C);
-      elsif C >= 48 and then C <= 57 then
-         Dv := C - 48;
-      else
-         Dv := -1;
-      end if;
-      if Dv < 0 then
+      if Decode_Digit (Lex_Peek (S)) < 0 then
          N_Out := 0;
          return;
       end if;
       loop
-         C := Lex_Peek (S);
-         if Allow_Hex then
-            Dv := Digit_Val (C);
-         elsif C >= 48 and then C <= 57 then
-            Dv := C - 48;
-         else
-            Dv := -1;
-         end if;
+         C  := Lex_Peek (S);
+         Dv := Decode_Digit (C);
          if Dv >= 0 then
             Lex_Get (S, Dum);
             if Dv >= Base then
@@ -1926,19 +1806,12 @@ package body Ada_Rt_Io is
                Max_Dv := Dv;
             end if;
             Seen_Any := True;
-            if Strip_Lz and then not Seen_Nz then
-               if Dv = 0 then
-                  Lz := Lz + 1;
-               else
-                  Seen_Nz := True;
-                  if N < Max_Out - 1 then
-                     Ada_Pir_Store_U8 (Out_Buf + Long_Integer (N), C);
-                     N := N + 1;
-                  else
-                     Extra := Extra + 1;
-                  end if;
-               end if;
+            if Strip_Lz and then not Seen_Nz and then Dv = 0 then
+               Lz := Lz + 1;
             else
+               if Dv /= 0 then
+                  Seen_Nz := True;
+               end if;
                if N < Max_Out - 1 then
                   Ada_Pir_Store_U8 (Out_Buf + Long_Integer (N), C);
                   N := N + 1;
@@ -1948,15 +1821,7 @@ package body Ada_Rt_Io is
             end if;
          elsif C = 95 then -- '_'
             Lex_Get (S, Dum);
-            Nx := Lex_Peek (S);
-            if Allow_Hex then
-               Ndv := Digit_Val (Nx);
-            elsif Nx >= 48 and then Nx <= 57 then
-               Ndv := Nx - 48;
-            else
-               Ndv := -1;
-            end if;
-            if Ndv < 0 then
+            if Decode_Digit (Lex_Peek (S)) < 0 then
                N_Out := -1;
                return;
             end if;
@@ -2038,7 +1903,7 @@ package body Ada_Rt_Io is
          Fkeep := 64;
       end if;
       for I in 0 .. Fkeep - 1 loop
-         Frac  := Frac + Long_Float (Digit_Val (Ada_Pir_Load_U8 (Bf + Long_Integer (I)))) * Scale;
+         Frac  := Frac + Long_Float (Ada_Rt_Core.Digit_Val (Ada_Pir_Load_U8 (Bf + Long_Integer (I)))) * Scale;
          Scale := Scale / Long_Float (Base);
       end loop;
       return Frac;
@@ -2064,7 +1929,6 @@ package body Ada_Rt_Io is
       Lim_M  : Long_Integer;
       Expv   : Long_Integer := 0;
       Exp_Ok : Boolean := False;
-      Max_Neg : constant Long_Integer := Long_Integer'First;
    begin
       Out_Val := 0;
       Ok := False;
@@ -2094,7 +1958,7 @@ package body Ada_Rt_Io is
          end if;
          Base := Long_Integer (B);
          for I in 0 .. Nb - 1 loop
-            Dval := Digit_Val (Character'Pos (Bd (I)));
+            Dval := Ada_Rt_Core.Digit_Val (Character'Pos (Bd (I)));
             if Dval < 0 or else Long_Integer (Dval) >= Base then
                return;
             end if;
@@ -2142,54 +2006,15 @@ package body Ada_Rt_Io is
          end if;
       end if;
 
-      if Neg then
-         if Ada_Pir_U64_Lt (Max_Neg, Mag) /= 0 then
-            return;
-         end if;
-         if Mag = Max_Neg then
-            Out_Val := Long_Integer'First;
-         else
-            Out_Val := -Mag;
-         end if;
-      else
-         if Ada_Pir_U64_Lt (Long_Integer'Last, Mag) /= 0 then
-            return;
-         end if;
-         Out_Val := Mag;
-      end if;
-      Ok := True;
+      Ada_Rt_Core.Try_Apply_Signed_U64 (Mag, 0, Neg, Out_Val, Ok);
    end Lex_Parse_I64_Core;
-
-   function Pow_Int_F64 (Base : Long_Float; Expv : Long_Integer) return Long_Float is
-      Res : Long_Float := 1.0;
-      Neg : Boolean := False;
-      E   : Long_Integer;
-      B   : Long_Float := Base;
-   begin
-      if Expv < 0 then
-         Neg := True;
-         E   := Ada_Pir_I64_Add_Wrap (-(Expv + 1), 1);
-      else
-         E   := Expv;
-      end if;
-      while E /= 0 loop
-         if Ada_Pir_And64 (E, 1) /= 0 then
-            Res := Res * B;
-         end if;
-         B := B * B;
-         E := Ada_Pir_Shr64 (E, 1);
-      end loop;
-      if Neg then
-         return 1.0 / Res;
-      end if;
-      return Res;
-   end Pow_Int_F64;
 
    function Scale_Base_F64 (Val_In : Long_Float; Base : Integer; Expv : Long_Integer) return Long_Float is
       Val   : Long_Float := Val_In;
       Shift : Integer;
       Tot   : Long_Integer;
       Rem_E : Long_Integer;
+      B_F64 : constant Long_Float := Long_Float (Base);
    begin
       if Val = 0.0 or else Expv = 0 then
          return Val;
@@ -2207,28 +2032,33 @@ package body Ada_Rt_Io is
       end if;
       Rem_E := Expv;
       while Rem_E > 200 loop
-         Val   := Val * Pow_Int_F64 (Long_Float (Base), 200);
+         Val   := Val * Ada_Rt_Core.Fpow_Pos_F64 (B_F64, 200);
          Rem_E := Rem_E - 200;
       end loop;
       while Rem_E < -200 loop
-         Val   := Val * Pow_Int_F64 (Long_Float (Base), -200);
+         Val   := Val * (1.0 / Ada_Rt_Core.Fpow_Pos_F64 (B_F64, 200));
          Rem_E := Rem_E + 200;
       end loop;
-      if Rem_E /= 0 then
-         Val := Val * Pow_Int_F64 (Long_Float (Base), Rem_E);
+      if Rem_E > 0 then
+         Val := Val * Ada_Rt_Core.Fpow_Pos_F64 (B_F64, Rem_E);
+      elsif Rem_E < 0 then
+         Val := Val * (1.0 / Ada_Rt_Core.Fpow_Pos_F64 (B_F64, -Rem_E));
       end if;
       return Val;
    end Scale_Base_F64;
 
-   procedure Lex_Parse_F64_Core
-     (S : in out Lex_Src; Require_All : Boolean;
-      Out_Val : out Long_Float; Ok : out Boolean)
+   procedure Lex_Parse_Real_Core
+     (S : in out Lex_Src; Require_All : Boolean; Is_Fix : Boolean;
+      Snum : Long_Integer; Sden : Long_Integer;
+      Lo : Long_Integer; Hi : Long_Integer;
+      Out_F64 : out Long_Float; Out_Fix : out Long_Integer; Ok : out Boolean)
    is
       Neg    : Boolean := False;
       C, Dum : Integer;
       D1     : array (0 .. 255) of Character;
       N1, Ovf1, Lz1, Md1 : Integer;
       Val    : Long_Float := 0.0;
+      Ticks  : Long_Integer := 0;
       Base   : Integer := 10;
       Delim  : Integer;
       B      : Integer;
@@ -2243,10 +2073,46 @@ package body Ada_Rt_Io is
       Exp_Ok   : Boolean := False;
       D2       : array (0 .. 255) of Character;
       N2, Ovf2, Lz2, Md2 : Integer;
-      Tot_Exp  : Long_Integer;
       Dec_Ok   : Boolean := False;
+      Sc       : Long_Float;
+
+      procedure Parse_Dec_Real
+        (P1 : Long_Integer; Len1 : Integer; Ovf1_V : Integer;
+         P2 : Long_Integer; Len2 : Integer; Lz2_V : Integer;
+         Int_Z : Boolean; Expv_In : Long_Integer; Ok_Out : out Boolean)
+      is
+         Adj   : Long_Integer := Long_Integer (Ovf1_V);
+         Tot_E : Long_Integer;
+         D1_N  : Integer := Len1;
+         D2_P  : Long_Integer := P2;
+         D2_N  : Integer := Len2;
+         Ionly : Boolean := False;
+      begin
+         if Int_Z then
+            Adj := Adj - Long_Integer (Lz2_V);
+         end if;
+         Tot_E := Expv_In + Adj;
+         if Tot_E > 100_000 then Tot_E := 100_000; end if;
+         if Tot_E < -100_000 then Tot_E := -100_000; end if;
+         if Ovf1_V > 0 then
+            D2_P  := 0;
+            D2_N  := 0;
+            Ionly := True;
+         elsif Int_Z then
+            D1_N  := 0;
+         end if;
+         if Is_Fix then
+            Ada_Rt_Flt.Parse_Dec_Fix64
+              (Neg, P1, D1_N, D2_P, D2_N, Ionly, Tot_E,
+               Snum, Sden, Lo, Hi, Ticks, Ok_Out);
+         else
+            Ada_Rt_Flt.Parse_Dec_F64
+              (Neg, P1, D1_N, D2_P, D2_N, Ionly, Tot_E, Val, Ok_Out);
+         end if;
+      end Parse_Dec_Real;
    begin
-      Out_Val := 0.0;
+      Out_F64 := 0.0;
+      Out_Fix := 0;
       Ok := False;
       C := Lex_Peek (S);
       if C = 43 or else C = 45 then
@@ -2285,23 +2151,9 @@ package body Ada_Rt_Io is
             if not Exp_Ok then
                return;
             end if;
-            Exp_Adj := Long_Integer (Ovf_Bi);
-            if Int_Zero then
-               Exp_Adj := Exp_Adj - Long_Integer (Lz_Bf);
-            end if;
-            Tot_Exp := Expv + Exp_Adj;
-            if Tot_Exp > 100_000 then Tot_Exp := 100_000; end if;
-            if Tot_Exp < -100_000 then Tot_Exp := -100_000; end if;
-            if Ovf_Bi > 0 then
-               Ada_Rt_Flt.Parse_Dec_F64
-                 (Neg, Long_Integer (Bi (0)'Address), Nbi, 0, 0, True, Tot_Exp, Val, Dec_Ok);
-            elsif Int_Zero then
-               Ada_Rt_Flt.Parse_Dec_F64
-                 (Neg, Long_Integer (Bi (0)'Address), 0, Long_Integer (Bf (0)'Address), Nbf, False, Tot_Exp, Val, Dec_Ok);
-            else
-               Ada_Rt_Flt.Parse_Dec_F64
-                 (Neg, Long_Integer (Bi (0)'Address), Nbi, Long_Integer (Bf (0)'Address), Nbf, False, Tot_Exp, Val, Dec_Ok);
-            end if;
+            Parse_Dec_Real
+              (Long_Integer (Bi (0)'Address), Nbi, Ovf_Bi,
+               Long_Integer (Bf (0)'Address), Nbf, Lz_Bf, Int_Zero, Expv, Dec_Ok);
             if not Dec_Ok then
                return;
             end if;
@@ -2310,7 +2162,7 @@ package body Ada_Rt_Io is
                Keep := Nbi;
                if Keep > 64 then Keep := 64; end if;
                for I in 0 .. Keep - 1 loop
-                  Val := Val * Long_Float (Base) + Long_Float (Digit_Val (Character'Pos (Bi (I))));
+                  Val := Val * Long_Float (Base) + Long_Float (Ada_Rt_Core.Digit_Val (Character'Pos (Bi (I))));
                end loop;
                Exp_Adj := Long_Integer (Nbi - Keep) + Long_Integer (Ovf_Bi);
                if Exp_Adj = 0 and then Lz_Bf < 64 then
@@ -2337,6 +2189,21 @@ package body Ada_Rt_Io is
             if Neg then
                Val := -Val;
             end if;
+            if Is_Fix then
+               if not (Val = Val) or else (Val - Val /= 0.0) then
+                  return;
+               end if;
+               Sc := Val * (Long_Float (Sden) / Long_Float (Snum));
+               if not (Sc = Sc) or else Sc < -9_223_372_036_854_775_808.0
+                 or else Sc >= 9_223_372_036_854_775_808.0
+               then
+                  return;
+               end if;
+               Ticks := Ada_Rt_Core.F64_To_I64_Round (Sc, Long_Integer'First, Long_Integer'Last, 0);
+               if Ticks < Lo or else Ticks > Hi then
+                  return;
+               end if;
+            end if;
          end if;
       else
          if C /= 46 then -- '.'
@@ -2348,28 +2215,13 @@ package body Ada_Rt_Io is
          if N2 <= 0 then
             return;
          end if;
-         Exp_Adj := Long_Integer (Ovf1);
-         if Int_Zero then
-            Exp_Adj := Exp_Adj - Long_Integer (Lz2);
-         end if;
          Lex_Parse_Exponent (S, True, 100_000, Expv, Exp_Ok);
          if not Exp_Ok then
             return;
          end if;
-         Tot_Exp := Expv + Exp_Adj;
-         if Tot_Exp > 100_000 then Tot_Exp := 100_000; end if;
-         if Tot_Exp < -100_000 then Tot_Exp := -100_000; end if;
-
-         if Ovf1 > 0 then
-            Ada_Rt_Flt.Parse_Dec_F64
-              (Neg, Long_Integer (D1 (0)'Address), N1, 0, 0, True, Tot_Exp, Val, Dec_Ok);
-         elsif Int_Zero then
-            Ada_Rt_Flt.Parse_Dec_F64
-              (Neg, Long_Integer (D1 (0)'Address), 0, Long_Integer (D2 (0)'Address), N2, False, Tot_Exp, Val, Dec_Ok);
-         else
-            Ada_Rt_Flt.Parse_Dec_F64
-              (Neg, Long_Integer (D1 (0)'Address), N1, Long_Integer (D2 (0)'Address), N2, False, Tot_Exp, Val, Dec_Ok);
-         end if;
+         Parse_Dec_Real
+           (Long_Integer (D1 (0)'Address), N1, Ovf1,
+            Long_Integer (D2 (0)'Address), N2, Lz2, Int_Zero, Expv, Dec_Ok);
          if not Dec_Ok then
             return;
          end if;
@@ -2384,12 +2236,15 @@ package body Ada_Rt_Io is
          end if;
       end if;
 
-      if not (Val = Val) or else (Val - Val /= 0.0) then
-         return;
+      if not Is_Fix then
+         if not (Val = Val) or else (Val - Val /= 0.0) then
+            return;
+         end if;
       end if;
-      Out_Val := Val;
+      Out_F64 := Val;
+      Out_Fix := Ticks;
       Ok := True;
-   end Lex_Parse_F64_Core;
+   end Lex_Parse_Real_Core;
 
    procedure Io_Buf_Grow
      (Buf_Io : in out Long_Integer; Cap_Io : in out Long_Integer;
@@ -2470,9 +2325,31 @@ package body Ada_Rt_Io is
       Out_Len := Integer (N);
    end Lex_Read_Fixed_Width_Alloc;
 
-   function Tio_Get_I64 (F_Ptr : Long_Integer; Width : Integer) return Long_Integer is
+   procedure Lex_Parse_Num_Kind
+     (S : in out Lex_Src; Require_All : Boolean; Kind : Integer;
+      Snum : Long_Integer; Sden : Long_Integer;
+      Lo : Long_Integer; Hi : Long_Integer;
+      Out_I64 : out Long_Integer; Out_F64 : out Long_Float; Ok : out Boolean)
+   is
+   begin
+      Out_I64 := 0;
+      Out_F64 := 0.0;
+      if Kind = LEX_K_I64 then
+         Lex_Parse_I64_Core (S, Require_All, Out_I64, Ok);
+      elsif Kind = LEX_K_F64 then
+         Lex_Parse_Real_Core (S, Require_All, False, 0, 0, 0, 0, Out_F64, Out_I64, Ok);
+      else
+         Lex_Parse_Real_Core (S, Require_All, True, Snum, Sden, Lo, Hi, Out_F64, Out_I64, Ok);
+      end if;
+   end Lex_Parse_Num_Kind;
+
+   procedure Tio_Get_Num_File
+     (F_Ptr : Long_Integer; Width : Integer; Kind : Integer;
+      Snum : Long_Integer; Sden : Long_Integer;
+      Lo : Long_Integer; Hi : Long_Integer;
+      Out_I64 : out Long_Integer; Out_F64 : out Long_Float)
+   is
       Slot : Integer;
-      Val  : Long_Integer := 0;
       Ok   : Boolean := False;
       Ok2  : Boolean := False;
       Sbuf : array (0 .. 255) of Character;
@@ -2480,13 +2357,12 @@ package body Ada_Rt_Io is
       N    : Integer := 0;
       S    : Lex_Src;
    begin
+      Out_I64 := 0;
+      Out_F64 := 0.0;
       if Width < 0 then
          Io_Raise (EXC_CONSTRAINT_ERROR);
       end if;
-      Slot := Acquire_Target_File (F_Ptr, False);
-      if G_Files (Slot).Mode /= 0 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
+      Slot := Acquire_Text_In (F_Ptr);
       if Width > 0 then
          Lex_Read_Fixed_Width_Alloc (Slot, Width, Long_Integer (Sbuf (0)'Address), 256, Buf, N);
          if N < 0 then
@@ -2498,7 +2374,7 @@ package body Ada_Rt_Io is
          S := (Slot => 0, Str => Buf, Pos => 0, Len => N);
          Lex_Skip_Leading (S, Ok);
          if Ok then
-            Lex_Parse_I64_Core (S, True, Val, Ok2);
+            Lex_Parse_Num_Kind (S, True, Kind, Snum, Sden, Lo, Hi, Out_I64, Out_F64, Ok2);
          end if;
          if Buf /= Long_Integer (Sbuf (0)'Address) then
             Pir_Os_Free (Buf);
@@ -2506,19 +2382,60 @@ package body Ada_Rt_Io is
          if not (Ok and then Ok2) then
             Io_Raise (EXC_DATA_ERROR);
          end if;
-         Release_Open_File (Slot);
-         return Val;
+      else
+         S := (Slot => Slot, Str => 0, Pos => 0, Len => 0);
+         Lex_Skip_Leading (S, Ok);
+         if not Ok then
+            Io_Raise (EXC_END_ERROR);
+         end if;
+         Lex_Parse_Num_Kind (S, False, Kind, Snum, Sden, Lo, Hi, Out_I64, Out_F64, Ok2);
+         if not Ok2 then
+            Io_Raise (EXC_DATA_ERROR);
+         end if;
       end if;
-      S := (Slot => Slot, Str => 0, Pos => 0, Len => 0);
-      Lex_Skip_Leading (S, Ok);
+      Release_Open_File (Slot);
+   end Tio_Get_Num_File;
+
+   procedure Lex_Str_Begin (Src : Long_Integer; Len : Integer; S : out Lex_Src) is
+      Ls : Lex_Src := (Slot => 0, Str => Src, Pos => 0, Len => Len);
+      Ok : Boolean := False;
+   begin
+      Lex_Skip_Leading (Ls, Ok);
       if not Ok then
          Io_Raise (EXC_END_ERROR);
       end if;
-      Lex_Parse_I64_Core (S, False, Val, Ok2);
-      if not Ok2 then
+      S := Ls;
+   end Lex_Str_Begin;
+
+   procedure Lex_Str_End (S : Lex_Src; First : Integer; Last_Out : Long_Integer; Ok : Boolean) is
+   begin
+      if not Ok then
          Io_Raise (EXC_DATA_ERROR);
       end if;
-      Release_Open_File (Slot);
+      if Last_Out /= 0 then
+         Ada_Pir_Store_I32 (Last_Out, First + (S.Pos - 1));
+      end if;
+   end Lex_Str_End;
+
+   procedure Tio_Get_Num_Str
+     (Src : Long_Integer; First : Integer; Len : Integer; Last_Out : Long_Integer;
+      Kind : Integer; Snum : Long_Integer; Sden : Long_Integer;
+      Lo : Long_Integer; Hi : Long_Integer;
+      Out_I64 : out Long_Integer; Out_F64 : out Long_Float)
+   is
+      S  : Lex_Src;
+      Ok : Boolean := False;
+   begin
+      Lex_Str_Begin (Src, Len, S);
+      Lex_Parse_Num_Kind (S, False, Kind, Snum, Sden, Lo, Hi, Out_I64, Out_F64, Ok);
+      Lex_Str_End (S, First, Last_Out, Ok);
+   end Tio_Get_Num_Str;
+
+   function Tio_Get_I64 (F_Ptr : Long_Integer; Width : Integer) return Long_Integer is
+      Val : Long_Integer := 0;
+      Dum : Long_Float := 0.0;
+   begin
+      Tio_Get_Num_File (F_Ptr, Width, LEX_K_I64, 0, 0, 0, 0, Val, Dum);
       return Val;
    end Tio_Get_I64;
 
@@ -2526,21 +2443,10 @@ package body Ada_Rt_Io is
      (Src : Long_Integer; First : Integer; Len : Integer; Last_Out : Long_Integer)
       return Long_Integer
    is
-      S   : Lex_Src := (Slot => 0, Str => Src, Pos => 0, Len => Len);
       Val : Long_Integer := 0;
-      Ok  : Boolean := False;
+      Dum : Long_Float := 0.0;
    begin
-      Lex_Skip_Leading (S, Ok);
-      if not Ok then
-         Io_Raise (EXC_END_ERROR);
-      end if;
-      Lex_Parse_I64_Core (S, False, Val, Ok);
-      if not Ok then
-         Io_Raise (EXC_DATA_ERROR);
-      end if;
-      if Last_Out /= 0 then
-         Ada_Pir_Store_I32 (Last_Out, First + (S.Pos - 1));
-      end if;
+      Tio_Get_Num_Str (Src, First, Len, Last_Out, LEX_K_I64, 0, 0, 0, 0, Val, Dum);
       return Val;
    end Tio_Get_I64_Str;
 
@@ -2548,13 +2454,13 @@ package body Ada_Rt_Io is
    -- Float_IO / Fixed_IO
    -- =========================================================================
 
-   function Format_F64_Min_Len (Val : Long_Float; Fore : Integer; Aft : Integer; Exp_Digits : Integer) return Long_Integer is
+   function Format_Real_Min_Len (Is_Neg : Boolean; Fore : Integer; Aft : Integer; Exp_Digits : Integer) return Long_Integer is
       Min_Before : Long_Integer := 1;
       Eff_Aft    : Long_Integer := Long_Integer (Aft);
       Min_Exp    : Long_Integer := 0;
       Min_W      : Long_Integer;
    begin
-      if Val < 0.0 then
+      if Is_Neg then
          Min_Before := 2;
       end if;
       if Long_Integer (Fore) > Min_Before then
@@ -2572,10 +2478,12 @@ package body Ada_Rt_Io is
          Min_Exp := 2 + Min_W;
       end if;
       return Min_Before + 1 + Eff_Aft + Min_Exp;
-   end Format_F64_Min_Len;
+   end Format_Real_Min_Len;
 
-   procedure Tio_Put_F64
-     (F_Ptr : Long_Integer; Val : Long_Float;
+   procedure Tio_Put_Real_Common
+     (F_Ptr : Long_Integer; Is_Fix : Boolean;
+      Val : Long_Float; Ticks : Long_Integer;
+      Snum : Long_Integer; Sden : Long_Integer;
       Fore : Integer; Aft : Integer; Exp_Digits : Integer)
    is
       Slot       : Integer;
@@ -2583,20 +2491,27 @@ package body Ada_Rt_Io is
       Rlen       : Integer := 0;
       Before_Dot : Integer := 0;
       Pad        : Long_Integer := 0;
+      Is_Neg     : Boolean;
    begin
       if Fore < 0 or else Aft < 0 or else Exp_Digits < 0 then
          Io_Raise (EXC_CONSTRAINT_ERROR);
       end if;
-      Slot := Acquire_Target_File (F_Ptr, True);
-      if G_Files (Slot).Mode /= 1 then
-         Io_Raise (EXC_MODE_ERROR);
+      Slot := Acquire_Text_Out (F_Ptr);
+      if Is_Fix then
+         Is_Neg := (Ticks < 0);
+      else
+         Is_Neg := (Val < 0.0);
       end if;
       if G_Files (Slot).Line_Len > 0
-        and then Format_F64_Min_Len (Val, Fore, Aft, Exp_Digits) > Long_Integer (G_Files (Slot).Line_Len)
+        and then Format_Real_Min_Len (Is_Neg, Fore, Aft, Exp_Digits) > Long_Integer (G_Files (Slot).Line_Len)
       then
          Io_Raise (EXC_LAYOUT_ERROR);
       end if;
-      Ada_Rt_Flt.Format_F64_Raw (Val, Aft, Exp_Digits, Raw, Rlen, Before_Dot);
+      if Is_Fix then
+         Ada_Rt_Flt.Format_Fix64_Raw (Ticks, Snum, Sden, Aft, Exp_Digits, Raw, Rlen, Before_Dot);
+      else
+         Ada_Rt_Flt.Format_F64_Raw (Val, Aft, Exp_Digits, Raw, Rlen, Before_Dot);
+      end if;
       if Raw = 0 then
          Io_Raise (EXC_STORAGE_ERROR);
       end if;
@@ -2605,88 +2520,60 @@ package body Ada_Rt_Io is
       end if;
       Tio_Put_Field_Locked (Slot, Raw, Rlen, Pad, False, False, Raw);
       Release_Open_File (Slot);
-   end Tio_Put_F64;
+   end Tio_Put_Real_Common;
 
-   procedure Tio_Put_F64_Str
-     (Dst : Long_Integer; Dst_Len : Integer; Val : Long_Float;
+   procedure Tio_Put_Real_Str_Common
+     (Dst : Long_Integer; Dst_Len : Integer; Is_Fix : Boolean;
+      Val : Long_Float; Ticks : Long_Integer;
+      Snum : Long_Integer; Sden : Long_Integer;
       Aft : Integer; Exp_Digits : Integer)
    is
       Raw        : Long_Integer := 0;
       Rlen       : Integer := 0;
       Before_Dot : Integer := 0;
-      Pad        : Integer;
+      Is_Neg     : Boolean;
    begin
       if Aft < 0 or else Exp_Digits < 0 then
          Io_Raise (EXC_CONSTRAINT_ERROR);
       end if;
-      if Format_F64_Min_Len (Val, 0, Aft, Exp_Digits) > Long_Integer (Dst_Len) then
+      if Is_Fix then
+         Is_Neg := (Ticks < 0);
+      else
+         Is_Neg := (Val < 0.0);
+      end if;
+      if Format_Real_Min_Len (Is_Neg, 0, Aft, Exp_Digits) > Long_Integer (Dst_Len) then
          Io_Raise (EXC_LAYOUT_ERROR);
       end if;
-      Ada_Rt_Flt.Format_F64_Raw (Val, Aft, Exp_Digits, Raw, Rlen, Before_Dot);
+      if Is_Fix then
+         Ada_Rt_Flt.Format_Fix64_Raw (Ticks, Snum, Sden, Aft, Exp_Digits, Raw, Rlen, Before_Dot);
+      else
+         Ada_Rt_Flt.Format_F64_Raw (Val, Aft, Exp_Digits, Raw, Rlen, Before_Dot);
+      end if;
       if Raw = 0 then
          Io_Raise (EXC_STORAGE_ERROR);
       end if;
-      if Rlen > Dst_Len then
-         Pir_Os_Free (Raw);
-         Io_Raise (EXC_LAYOUT_ERROR);
-      end if;
-      Pad := Dst_Len - Rlen;
-      if Pad > 0 then
-         Ada_Pir_Memset (Dst, 32, Long_Integer (Pad));
-      end if;
-      Ada_Pir_Memcpy (Dst + Long_Integer (Pad), Raw, Long_Integer (Rlen));
-      Pir_Os_Free (Raw);
+      Put_Right_Aligned_Str (Dst, Dst_Len, Raw, Rlen, Raw);
+   end Tio_Put_Real_Str_Common;
+
+   procedure Tio_Put_F64
+     (F_Ptr : Long_Integer; Val : Long_Float;
+      Fore : Integer; Aft : Integer; Exp_Digits : Integer) is
+   begin
+      Tio_Put_Real_Common (F_Ptr, False, Val, 0, 0, 0, Fore, Aft, Exp_Digits);
+   end Tio_Put_F64;
+
+   procedure Tio_Put_F64_Str
+     (Dst : Long_Integer; Dst_Len : Integer; Val : Long_Float;
+      Aft : Integer; Exp_Digits : Integer) is
+   begin
+      Tio_Put_Real_Str_Common (Dst, Dst_Len, False, Val, 0, 0, 0, Aft, Exp_Digits);
    end Tio_Put_F64_Str;
 
    function Tio_Get_F64 (F_Ptr : Long_Integer; Width : Integer) return Long_Float is
-      Slot : Integer;
-      Val  : Long_Float := 0.0;
-      Ok   : Boolean := False;
-      Ok2  : Boolean := False;
-      Sbuf : array (0 .. 255) of Character;
-      Buf  : Long_Integer := 0;
-      N    : Integer := 0;
-      S    : Lex_Src;
+      Dum : Long_Integer := 0;
+      Val : Long_Float := 0.0;
    begin
-      if Width < 0 then
-         Io_Raise (EXC_CONSTRAINT_ERROR);
-      end if;
-      Slot := Acquire_Target_File (F_Ptr, False);
-      if G_Files (Slot).Mode /= 0 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
-      if Width > 0 then
-         Lex_Read_Fixed_Width_Alloc (Slot, Width, Long_Integer (Sbuf (0)'Address), 256, Buf, N);
-         if N < 0 then
-            if Buf /= Long_Integer (Sbuf (0)'Address) then
-               Pir_Os_Free (Buf);
-            end if;
-            Io_Raise (EXC_END_ERROR);
-         end if;
-         S := (Slot => 0, Str => Buf, Pos => 0, Len => N);
-         Lex_Skip_Leading (S, Ok);
-         if Ok then
-            Lex_Parse_F64_Core (S, True, Val, Ok2);
-         end if;
-         if Buf /= Long_Integer (Sbuf (0)'Address) then
-            Pir_Os_Free (Buf);
-         end if;
-         if not (Ok and then Ok2) then
-            Io_Raise (EXC_DATA_ERROR);
-         end if;
-         Release_Open_File (Slot);
-         return Val;
-      end if;
-      S := (Slot => Slot, Str => 0, Pos => 0, Len => 0);
-      Lex_Skip_Leading (S, Ok);
-      if not Ok then
-         Io_Raise (EXC_END_ERROR);
-      end if;
-      Lex_Parse_F64_Core (S, False, Val, Ok2);
-      if not Ok2 then
-         Io_Raise (EXC_DATA_ERROR);
-      end if;
-      Release_Open_File (Slot);
+      Tio_Get_Num_File (F_Ptr, Width, LEX_K_F64, 0, 0, 0, 0, Dum, Val);
       return Val;
    end Tio_Get_F64;
 
@@ -2694,295 +2581,27 @@ package body Ada_Rt_Io is
      (Src : Long_Integer; First : Integer; Len : Integer; Last_Out : Long_Integer)
       return Long_Float
    is
-      S   : Lex_Src := (Slot => 0, Str => Src, Pos => 0, Len => Len);
+      Dum : Long_Integer := 0;
       Val : Long_Float := 0.0;
-      Ok  : Boolean := False;
    begin
-      Lex_Skip_Leading (S, Ok);
-      if not Ok then
-         Io_Raise (EXC_END_ERROR);
-      end if;
-      Lex_Parse_F64_Core (S, False, Val, Ok);
-      if not Ok then
-         Io_Raise (EXC_DATA_ERROR);
-      end if;
-      if Last_Out /= 0 then
-         Ada_Pir_Store_I32 (Last_Out, First + (S.Pos - 1));
-      end if;
+      Tio_Get_Num_Str (Src, First, Len, Last_Out, LEX_K_F64, 0, 0, 0, 0, Dum, Val);
       return Val;
    end Tio_Get_F64_Str;
-
-   -- =========================================================================
-   -- Exact 64-bit Fixed_IO (rational ticks * Snum / Sden, zero f64 loss)
-   -- =========================================================================
-
-   procedure Lex_Parse_Fix64_Core
-     (S : in out Lex_Src; Require_All : Boolean;
-      Snum : Long_Integer; Sden : Long_Integer;
-      Lo : Long_Integer; Hi : Long_Integer;
-      Out_Ticks : out Long_Integer; Ok : out Boolean)
-   is
-      Neg    : Boolean := False;
-      C, Dum : Integer;
-      D1     : array (0 .. 255) of Character;
-      N1, Ovf1, Lz1, Md1 : Integer;
-      Val    : Long_Float := 0.0;
-      Base   : Integer := 10;
-      Delim  : Integer;
-      B      : Integer;
-      Bi, Bf : array (0 .. 255) of Character;
-      Nbi, Ovf_Bi, Lz_Bi, Max_Bi : Integer;
-      Nbf, Ovf_Bf, Lz_Bf, Max_Bf : Integer;
-      Int_Zero : Boolean;
-      Exp_Adj  : Long_Integer := 0;
-      Keep     : Integer;
-      Frac     : Long_Float;
-      Expv     : Long_Integer := 0;
-      Exp_Ok   : Boolean := False;
-      D2       : array (0 .. 255) of Character;
-      N2, Ovf2, Lz2, Md2 : Integer;
-      Tot_Exp  : Long_Integer;
-      Dec_Ok   : Boolean := False;
-      Ticks    : Long_Integer := 0;
-      Sc       : Long_Float;
-   begin
-      Out_Ticks := 0;
-      Ok := False;
-      C := Lex_Peek (S);
-      if C = 43 or else C = 45 then
-         Neg := (C = 45);
-         Lex_Get (S, Dum);
-      end if;
-      Lex_Digits_Ex (S, 10, False, Long_Integer (D1 (0)'Address), 256, True, N1, Ovf1, Lz1, Md1);
-      if N1 <= 0 then
-         return;
-      end if;
-
-      C := Lex_Peek (S);
-      if C = 35 or else C = 58 then
-         Delim := C;
-         Lex_Get (S, Dum);
-         B := Integer (Lex_Decode_Clamped_U (Long_Integer (D1 (0)'Address), N1, Ovf1, 100));
-         Lex_Digits_Ex (S, 16, True, Long_Integer (Bi (0)'Address), 256, True, Nbi, Ovf_Bi, Lz_Bi, Max_Bi);
-         if Nbi <= 0 or else Lex_Peek (S) /= 46 then
-            return;
-         end if;
-         Lex_Get (S, Dum);
-         Int_Zero := (Nbi = 1 and then Bi (0) = '0' and then Ovf_Bi = 0);
-         Lex_Digits_Ex
-           (S, 16, True, Long_Integer (Bf (0)'Address), 256,
-            (B /= 10 or else Int_Zero), Nbf, Ovf_Bf, Lz_Bf, Max_Bf);
-         if Nbf <= 0 or else Lex_Peek (S) /= Delim then
-            return;
-         end if;
-         Lex_Get (S, Dum);
-         if B < 2 or else B > 16 or else Max_Bi >= B or else Max_Bf >= B then
-            return;
-         end if;
-         Base := B;
-         if Base = 10 then
-            Lex_Parse_Exponent (S, True, 100_000, Expv, Exp_Ok);
-            if not Exp_Ok then
-               return;
-            end if;
-            Exp_Adj := Long_Integer (Ovf_Bi);
-            if Int_Zero then
-               Exp_Adj := Exp_Adj - Long_Integer (Lz_Bf);
-            end if;
-            Tot_Exp := Expv + Exp_Adj;
-            if Tot_Exp > 100_000 then Tot_Exp := 100_000; end if;
-            if Tot_Exp < -100_000 then Tot_Exp := -100_000; end if;
-            if Ovf_Bi > 0 then
-               Ada_Rt_Flt.Parse_Dec_Fix64
-                 (Neg, Long_Integer (Bi (0)'Address), Nbi, 0, 0, True, Tot_Exp,
-                  Snum, Sden, Lo, Hi, Ticks, Dec_Ok);
-            elsif Int_Zero then
-               Ada_Rt_Flt.Parse_Dec_Fix64
-                 (Neg, Long_Integer (Bi (0)'Address), 0, Long_Integer (Bf (0)'Address), Nbf, False, Tot_Exp,
-                  Snum, Sden, Lo, Hi, Ticks, Dec_Ok);
-            else
-               Ada_Rt_Flt.Parse_Dec_Fix64
-                 (Neg, Long_Integer (Bi (0)'Address), Nbi, Long_Integer (Bf (0)'Address), Nbf, False, Tot_Exp,
-                  Snum, Sden, Lo, Hi, Ticks, Dec_Ok);
-            end if;
-            if not Dec_Ok then
-               return;
-            end if;
-         else
-            if not Int_Zero then
-               Keep := Nbi;
-               if Keep > 64 then Keep := 64; end if;
-               for I in 0 .. Keep - 1 loop
-                  Val := Val * Long_Float (Base) + Long_Float (Digit_Val (Character'Pos (Bi (I))));
-               end loop;
-               Exp_Adj := Long_Integer (Nbi - Keep) + Long_Integer (Ovf_Bi);
-               if Exp_Adj = 0 and then Lz_Bf < 64 then
-                  Frac := Accumulate_Based_Frac (Long_Integer (Bf (0)'Address), Nbf, Base);
-                  if Lz_Bf = 0 then
-                     Val := Val + Frac;
-                  else
-                     Val := Val + Scale_Base_F64 (Frac, Base, -Long_Integer (Lz_Bf));
-                  end if;
-               end if;
-            else
-               Val := Accumulate_Based_Frac (Long_Integer (Bf (0)'Address), Nbf, Base);
-               if Val /= 0.0 then
-                  Exp_Adj := -Long_Integer (Lz_Bf);
-               end if;
-            end if;
-            Lex_Parse_Exponent (S, True, 50_000, Expv, Exp_Ok);
-            if not Exp_Ok then
-               return;
-            end if;
-            if Val /= 0.0 then
-               Val := Scale_Base_F64 (Val, Base, Expv + Exp_Adj);
-            end if;
-            if Neg then
-               Val := -Val;
-            end if;
-            if not (Val = Val) or else (Val - Val /= 0.0) then
-               return;
-            end if;
-            Sc := Val * (Long_Float (Sden) / Long_Float (Snum));
-            if not (Sc = Sc) or else Sc < -9_223_372_036_854_775_808.0
-              or else Sc >= 9_223_372_036_854_775_808.0
-            then
-               return;
-            end if;
-            Ticks := Ada_Rt_Core.F64_To_I64_Round (Sc, Long_Integer'First, Long_Integer'Last, 0);
-            if Ticks < Lo or else Ticks > Hi then
-               return;
-            end if;
-         end if;
-      else
-         if C /= 46 then -- '.'
-            return;
-         end if;
-         Lex_Get (S, Dum);
-         Int_Zero := (N1 = 1 and then D1 (0) = '0' and then Ovf1 = 0);
-         Lex_Digits_Ex (S, 10, False, Long_Integer (D2 (0)'Address), 256, Int_Zero, N2, Ovf2, Lz2, Md2);
-         if N2 <= 0 then
-            return;
-         end if;
-         Exp_Adj := Long_Integer (Ovf1);
-         if Int_Zero then
-            Exp_Adj := Exp_Adj - Long_Integer (Lz2);
-         end if;
-         Lex_Parse_Exponent (S, True, 100_000, Expv, Exp_Ok);
-         if not Exp_Ok then
-            return;
-         end if;
-         Tot_Exp := Expv + Exp_Adj;
-         if Tot_Exp > 100_000 then Tot_Exp := 100_000; end if;
-         if Tot_Exp < -100_000 then Tot_Exp := -100_000; end if;
-         if Ovf1 > 0 then
-            Ada_Rt_Flt.Parse_Dec_Fix64
-              (Neg, Long_Integer (D1 (0)'Address), N1, 0, 0, True, Tot_Exp,
-               Snum, Sden, Lo, Hi, Ticks, Dec_Ok);
-         elsif Int_Zero then
-            Ada_Rt_Flt.Parse_Dec_Fix64
-              (Neg, Long_Integer (D1 (0)'Address), 0, Long_Integer (D2 (0)'Address), N2, False, Tot_Exp,
-               Snum, Sden, Lo, Hi, Ticks, Dec_Ok);
-         else
-            Ada_Rt_Flt.Parse_Dec_Fix64
-              (Neg, Long_Integer (D1 (0)'Address), N1, Long_Integer (D2 (0)'Address), N2, False, Tot_Exp,
-               Snum, Sden, Lo, Hi, Ticks, Dec_Ok);
-         end if;
-         if not Dec_Ok then
-            return;
-         end if;
-      end if;
-
-      if Require_All then
-         while Lex_Peek (S) = 32 or else Lex_Peek (S) = 9 loop
-            Lex_Get (S, Dum);
-         end loop;
-         if Lex_Peek (S) /= EOF_CHAR then
-            return;
-         end if;
-      end if;
-      Out_Ticks := Ticks;
-      Ok := True;
-   end Lex_Parse_Fix64_Core;
 
    procedure Tio_Put_Fix64
      (F_Ptr : Long_Integer; Ticks : Long_Integer;
       Snum : Long_Integer; Sden : Long_Integer;
-      Fore : Integer; Aft : Integer; Exp_Digits : Integer)
-   is
-      Slot       : Integer;
-      Raw        : Long_Integer := 0;
-      Rlen       : Integer := 0;
-      Before_Dot : Integer := 0;
-      Pad        : Long_Integer := 0;
-      Sign_V     : Long_Float := 0.0;
+      Fore : Integer; Aft : Integer; Exp_Digits : Integer) is
    begin
-      if Fore < 0 or else Aft < 0 or else Exp_Digits < 0 then
-         Io_Raise (EXC_CONSTRAINT_ERROR);
-      end if;
-      Slot := Acquire_Target_File (F_Ptr, True);
-      if G_Files (Slot).Mode /= 1 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
-      if Ticks < 0 then
-         Sign_V := -1.0;
-      end if;
-      if G_Files (Slot).Line_Len > 0
-        and then Format_F64_Min_Len (Sign_V, Fore, Aft, Exp_Digits) > Long_Integer (G_Files (Slot).Line_Len)
-      then
-         Io_Raise (EXC_LAYOUT_ERROR);
-      end if;
-      Ada_Rt_Flt.Format_Fix64_Raw (Ticks, Snum, Sden, Aft, Exp_Digits, Raw, Rlen, Before_Dot);
-      if Raw = 0 then
-         Io_Raise (EXC_STORAGE_ERROR);
-      end if;
-      if Long_Integer (Fore) > Long_Integer (Before_Dot) then
-         Pad := Long_Integer (Fore) - Long_Integer (Before_Dot);
-      end if;
-      if G_Files (Slot).Line_Len > 0
-        and then Long_Integer (Rlen) + Pad > Long_Integer (G_Files (Slot).Line_Len)
-      then
-         Pir_Os_Free (Raw);
-         Io_Raise (EXC_LAYOUT_ERROR);
-      end if;
-      Tio_Put_Field_Locked (Slot, Raw, Rlen, Pad, False, False, Raw);
-      Release_Open_File (Slot);
+      Tio_Put_Real_Common (F_Ptr, True, 0.0, Ticks, Snum, Sden, Fore, Aft, Exp_Digits);
    end Tio_Put_Fix64;
 
    procedure Tio_Put_Fix64_Str
      (Dst : Long_Integer; Dst_Len : Integer; Ticks : Long_Integer;
       Snum : Long_Integer; Sden : Long_Integer;
-      Aft : Integer; Exp_Digits : Integer)
-   is
-      Raw        : Long_Integer := 0;
-      Rlen       : Integer := 0;
-      Before_Dot : Integer := 0;
-      Pad        : Integer;
-      Sign_V     : Long_Float := 0.0;
+      Aft : Integer; Exp_Digits : Integer) is
    begin
-      if Aft < 0 or else Exp_Digits < 0 then
-         Io_Raise (EXC_CONSTRAINT_ERROR);
-      end if;
-      if Ticks < 0 then
-         Sign_V := -1.0;
-      end if;
-      if Format_F64_Min_Len (Sign_V, 0, Aft, Exp_Digits) > Long_Integer (Dst_Len) then
-         Io_Raise (EXC_LAYOUT_ERROR);
-      end if;
-      Ada_Rt_Flt.Format_Fix64_Raw (Ticks, Snum, Sden, Aft, Exp_Digits, Raw, Rlen, Before_Dot);
-      if Raw = 0 then
-         Io_Raise (EXC_STORAGE_ERROR);
-      end if;
-      if Rlen > Dst_Len then
-         Pir_Os_Free (Raw);
-         Io_Raise (EXC_LAYOUT_ERROR);
-      end if;
-      Pad := Dst_Len - Rlen;
-      if Pad > 0 then
-         Ada_Pir_Memset (Dst, 32, Long_Integer (Pad));
-      end if;
-      Ada_Pir_Memcpy (Dst + Long_Integer (Pad), Raw, Long_Integer (Rlen));
-      Pir_Os_Free (Raw);
+      Tio_Put_Real_Str_Common (Dst, Dst_Len, True, 0.0, Ticks, Snum, Sden, Aft, Exp_Digits);
    end Tio_Put_Fix64_Str;
 
    function Tio_Get_Fix64
@@ -2990,54 +2609,10 @@ package body Ada_Rt_Io is
       Snum : Long_Integer; Sden : Long_Integer;
       Lo : Long_Integer; Hi : Long_Integer) return Long_Integer
    is
-      Slot : Integer;
-      Val  : Long_Integer := 0;
-      Ok   : Boolean := False;
-      Ok2  : Boolean := False;
-      Sbuf : array (0 .. 255) of Character;
-      Buf  : Long_Integer := 0;
-      N    : Integer := 0;
-      S    : Lex_Src;
+      Val : Long_Integer := 0;
+      Dum : Long_Float := 0.0;
    begin
-      if Width < 0 then
-         Io_Raise (EXC_CONSTRAINT_ERROR);
-      end if;
-      Slot := Acquire_Target_File (F_Ptr, False);
-      if G_Files (Slot).Mode /= 0 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
-      if Width > 0 then
-         Lex_Read_Fixed_Width_Alloc (Slot, Width, Long_Integer (Sbuf (0)'Address), 256, Buf, N);
-         if N < 0 then
-            if Buf /= Long_Integer (Sbuf (0)'Address) then
-               Pir_Os_Free (Buf);
-            end if;
-            Io_Raise (EXC_END_ERROR);
-         end if;
-         S := (Slot => 0, Str => Buf, Pos => 0, Len => N);
-         Lex_Skip_Leading (S, Ok);
-         if Ok then
-            Lex_Parse_Fix64_Core (S, True, Snum, Sden, Lo, Hi, Val, Ok2);
-         end if;
-         if Buf /= Long_Integer (Sbuf (0)'Address) then
-            Pir_Os_Free (Buf);
-         end if;
-         if not (Ok and then Ok2) then
-            Io_Raise (EXC_DATA_ERROR);
-         end if;
-         Release_Open_File (Slot);
-         return Val;
-      end if;
-      S := (Slot => Slot, Str => 0, Pos => 0, Len => 0);
-      Lex_Skip_Leading (S, Ok);
-      if not Ok then
-         Io_Raise (EXC_END_ERROR);
-      end if;
-      Lex_Parse_Fix64_Core (S, False, Snum, Sden, Lo, Hi, Val, Ok2);
-      if not Ok2 then
-         Io_Raise (EXC_DATA_ERROR);
-      end if;
-      Release_Open_File (Slot);
+      Tio_Get_Num_File (F_Ptr, Width, LEX_K_FIX64, Snum, Sden, Lo, Hi, Val, Dum);
       return Val;
    end Tio_Get_Fix64;
 
@@ -3046,21 +2621,10 @@ package body Ada_Rt_Io is
       Snum : Long_Integer; Sden : Long_Integer;
       Lo : Long_Integer; Hi : Long_Integer) return Long_Integer
    is
-      S   : Lex_Src := (Slot => 0, Str => Src, Pos => 0, Len => Len);
       Val : Long_Integer := 0;
-      Ok  : Boolean := False;
+      Dum : Long_Float := 0.0;
    begin
-      Lex_Skip_Leading (S, Ok);
-      if not Ok then
-         Io_Raise (EXC_END_ERROR);
-      end if;
-      Lex_Parse_Fix64_Core (S, False, Snum, Sden, Lo, Hi, Val, Ok);
-      if not Ok then
-         Io_Raise (EXC_DATA_ERROR);
-      end if;
-      if Last_Out /= 0 then
-         Ada_Pir_Store_I32 (Last_Out, First + (S.Pos - 1));
-      end if;
+      Tio_Get_Num_Str (Src, First, Len, Last_Out, LEX_K_FIX64, Snum, Sden, Lo, Hi, Val, Dum);
       return Val;
    end Tio_Get_Fix64_Str;
 
@@ -3077,10 +2641,7 @@ package body Ada_Rt_Io is
       if Width < 0 then
          Io_Raise (EXC_CONSTRAINT_ERROR);
       end if;
-      Slot := Acquire_Target_File (F_Ptr, True);
-      if G_Files (Slot).Mode /= 1 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
+      Slot := Acquire_Text_Out (F_Ptr);
       if Lit /= 0 then
          Nlen := Ada_Rt_Core.Cstr_Len_Addr (Lit);
          Is_Char := (Nlen = 3 and then Ada_Pir_Load_U8 (Lit) = 39 and then Ada_Pir_Load_U8 (Lit + 2) = 39);
@@ -3124,17 +2685,12 @@ package body Ada_Rt_Io is
       Tok     : Long_Integer := Long_Integer (Sbuf (0)'Address);
       Tok_Cap : Long_Integer := 256;
       N       : Long_Integer := 0;
-      Is_Char : Boolean := False;
       C, Ch, Cl, Nx, Dum : Integer;
       Matched : Integer := -1;
-      Lit     : Long_Integer;
-      Llen    : Integer;
-      Eq      : Boolean;
    begin
       Out_Idx := 0;
       C := Lex_Peek (S);
       if C = 39 then -- '\''
-         Is_Char := True;
          Lex_Get (S, Dum);
          Ch := Lex_Peek (S);
          if Ch < 32 or else Ch > 126 then
@@ -3168,7 +2724,7 @@ package body Ada_Rt_Io is
                   Io_Raise (EXC_DATA_ERROR);
                end if;
             else
-               Ada_Pir_Store_U8 (Tok + N, Upper_Ch (C));
+               Ada_Pir_Store_U8 (Tok + N, Ada_Rt_Core.Upper_Byte (C));
                N := N + 1;
             end if;
          end loop;
@@ -3183,36 +2739,7 @@ package body Ada_Rt_Io is
          Io_Raise (EXC_DATA_ERROR);
       end if;
 
-      for I in 0 .. Count - 1 loop
-         Lit := Ada_Pir_Load_I64 (Tbl + Long_Integer (I) * 8);
-         if Lit /= 0 then
-            Llen := Ada_Rt_Core.Cstr_Len_Addr (Lit);
-            if Is_Char then
-               if Llen = 3
-                 and then Ada_Pir_Load_U8 (Lit) = Ada_Pir_Load_U8 (Tok)
-                 and then Ada_Pir_Load_U8 (Lit + 1) = Ada_Pir_Load_U8 (Tok + 1)
-                 and then Ada_Pir_Load_U8 (Lit + 2) = Ada_Pir_Load_U8 (Tok + 2)
-               then
-                  Matched := I;
-                  exit;
-               end if;
-            else
-               if Long_Integer (Llen) = N then
-                  Eq := True;
-                  for K in 0 .. N - 1 loop
-                     if Upper_Ch (Ada_Pir_Load_U8 (Lit + K)) /= Ada_Pir_Load_U8 (Tok + K) then
-                        Eq := False;
-                        exit;
-                     end if;
-                  end loop;
-                  if Eq then
-                     Matched := I;
-                     exit;
-                  end if;
-               end if;
-            end if;
-         end if;
-      end loop;
+      Matched := Ada_Rt_Core.Lookup_Enum_Name (Tok, Integer (N), Tbl, Count);
 
       if Tok /= Long_Integer (Sbuf (0)'Address) then
          Pir_Os_Free (Tok);
@@ -3228,14 +2755,11 @@ package body Ada_Rt_Io is
      (F_Ptr : Long_Integer; Tbl : Long_Integer; Count : Integer; Is_Char_Type : Integer)
       return Integer
    is
-      Slot : constant Integer := Acquire_Target_File (F_Ptr, False);
+      Slot : constant Integer := Acquire_Text_In (F_Ptr);
       S    : Lex_Src := (Slot => Slot, Str => 0, Pos => 0, Len => 0);
       Ok   : Boolean := False;
       Res  : Integer := 0;
    begin
-      if G_Files (Slot).Mode /= 0 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
       Lex_Skip_Leading (S, Ok);
       if not Ok then
          Io_Raise (EXC_END_ERROR);
@@ -3250,18 +2774,12 @@ package body Ada_Rt_Io is
       Tbl : Long_Integer; Count : Integer; Last_Out : Long_Integer; Is_Char_Type : Integer)
       return Integer
    is
-      S   : Lex_Src := (Slot => 0, Str => Src, Pos => 0, Len => Len);
-      Ok  : Boolean := False;
+      S   : Lex_Src;
       Res : Integer := 0;
    begin
-      Lex_Skip_Leading (S, Ok);
-      if not Ok then
-         Io_Raise (EXC_END_ERROR);
-      end if;
+      Lex_Str_Begin (Src, Len, S);
       Lex_Parse_Enum_Core (S, Tbl, Count, Is_Char_Type, Res);
-      if Last_Out /= 0 then
-         Ada_Pir_Store_I32 (Last_Out, First + (S.Pos - 1));
-      end if;
+      Lex_Str_End (S, First, Last_Out, True);
       return Res;
    end Tio_Get_Enum_Str;
 
@@ -3359,53 +2877,53 @@ package body Ada_Rt_Io is
       end if;
    end Bio_Read_Into_Safe;
 
-   procedure Seq_Read (F_Ptr : Long_Integer; Item : Long_Integer; Elem_Sz : Long_Integer) is
-      Slot      : Integer;
+   procedure Bio_Write_Exact (Slot : Integer; Src : Long_Integer; Count : Long_Integer) is
+   begin
+      if Pir_Os_Fd_Write (G_Files (Slot).Fd, Src, Count) /= Count then
+         Io_Raise (EXC_DEVICE_ERROR);
+      end if;
+   end Bio_Write_Exact;
+
+   procedure Bio_Read_Elem (Slot : Integer; Item : Long_Integer; Elem_Sz : Long_Integer) is
       Zero_Mark : Character := ASCII.NUL;
    begin
-      Flush_All_Open_Files;
-      Slot := Acquire_Open_File (Read_Handle (F_Ptr));
-      if G_Files (Slot).Mode /= 0 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
       if Elem_Sz > 0 then
          Bio_Read_Into_Safe (Slot, Item, Elem_Sz);
       else
          Bio_Read_Into_Safe (Slot, Long_Integer (Zero_Mark'Address), 1);
       end if;
+   end Bio_Read_Elem;
+
+   procedure Bio_Write_Elem (Slot : Integer; Item : Long_Integer; Elem_Sz : Long_Integer) is
+      Zero_Mark : Character := ASCII.NUL;
+   begin
+      if Elem_Sz > 0 then
+         Bio_Write_Exact (Slot, Item, Elem_Sz);
+      else
+         Bio_Write_Exact (Slot, Long_Integer (Zero_Mark'Address), 1);
+      end if;
+   end Bio_Write_Elem;
+
+   procedure Seq_Read (F_Ptr : Long_Integer; Item : Long_Integer; Elem_Sz : Long_Integer) is
+      Slot : constant Integer := Acquire_Bin_File (F_Ptr, True, 0, -1);
+   begin
+      Bio_Read_Elem (Slot, Item, Elem_Sz);
       Release_Open_File (Slot);
    end Seq_Read;
 
    procedure Seq_Write (F_Ptr : Long_Integer; Item : Long_Integer; Elem_Sz : Long_Integer) is
-      Slot      : constant Integer := Acquire_Open_File (Read_Handle (F_Ptr));
-      Zero_Mark : Character := ASCII.NUL;
+      Slot : constant Integer := Acquire_Bin_File (F_Ptr, False, 1, -1);
    begin
-      if G_Files (Slot).Mode /= 1 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
-      if Elem_Sz > 0 then
-         if Pir_Os_Fd_Write (G_Files (Slot).Fd, Item, Elem_Sz) /= Elem_Sz then
-            Io_Raise (EXC_DEVICE_ERROR);
-         end if;
-      else
-         if Pir_Os_Fd_Write (G_Files (Slot).Fd, Long_Integer (Zero_Mark'Address), 1) /= 1 then
-            Io_Raise (EXC_DEVICE_ERROR);
-         end if;
-      end if;
+      Bio_Write_Elem (Slot, Item, Elem_Sz);
       Release_Open_File (Slot);
    end Seq_Write;
 
    procedure Seq_Read_Framed (F_Ptr : Long_Integer; Item : Long_Integer; Elem_Sz : Long_Integer) is
-      Slot    : Integer;
+      Slot    : constant Integer := Acquire_Bin_File (F_Ptr, True, 0, -1);
       File_Sz : Long_Integer := 0;
       Got     : Long_Integer := 0;
       Err     : Boolean := False;
    begin
-      Flush_All_Open_Files;
-      Slot := Acquire_Open_File (Read_Handle (F_Ptr));
-      if G_Files (Slot).Mode /= 0 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
       Bio_Read_Exact (Slot, Long_Integer (File_Sz'Address), 8, Got, Err);
       if Err then
          Io_Raise (EXC_DEVICE_ERROR);
@@ -3423,19 +2941,12 @@ package body Ada_Rt_Io is
    end Seq_Read_Framed;
 
    procedure Seq_Write_Framed (F_Ptr : Long_Integer; Item : Long_Integer; Elem_Sz : Long_Integer) is
-      Slot : constant Integer := Acquire_Open_File (Read_Handle (F_Ptr));
+      Slot : constant Integer := Acquire_Bin_File (F_Ptr, False, 1, -1);
       Sz   : Long_Integer := Elem_Sz;
    begin
-      if G_Files (Slot).Mode /= 1 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
-      if Pir_Os_Fd_Write (G_Files (Slot).Fd, Long_Integer (Sz'Address), 8) /= 8 then
-         Io_Raise (EXC_DEVICE_ERROR);
-      end if;
+      Bio_Write_Exact (Slot, Long_Integer (Sz'Address), 8);
       if Elem_Sz > 0 then
-         if Pir_Os_Fd_Write (G_Files (Slot).Fd, Item, Elem_Sz) /= Elem_Sz then
-            Io_Raise (EXC_DEVICE_ERROR);
-         end if;
+         Bio_Write_Exact (Slot, Item, Elem_Sz);
       end if;
       Release_Open_File (Slot);
    end Seq_Write_Framed;
@@ -3444,7 +2955,7 @@ package body Ada_Rt_Io is
      (F_Ptr : Long_Integer; Item : Long_Integer;
       Ndims : Integer; Lens : Long_Integer; Elem_Sz : Long_Integer)
    is
-      Slot         : Integer;
+      Slot         : constant Integer := Acquire_Bin_File (F_Ptr, True, 0, -1);
       F_Nd         : Integer := 0;
       Got          : Long_Integer := 0;
       Err          : Boolean := False;
@@ -3454,11 +2965,6 @@ package body Ada_Rt_Io is
       Bytes_L      : Long_Integer;
       Mismatch     : Boolean;
    begin
-      Flush_All_Open_Files;
-      Slot := Acquire_Open_File (Read_Handle (F_Ptr));
-      if G_Files (Slot).Mode /= 0 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
       Bio_Read_Exact (Slot, Long_Integer (F_Nd'Address), 4, Got, Err);
       if Err then
          Io_Raise (EXC_DEVICE_ERROR);
@@ -3517,43 +3023,30 @@ package body Ada_Rt_Io is
      (F_Ptr : Long_Integer; Item : Long_Integer;
       Ndims : Integer; Lens : Long_Integer; Elem_Sz : Long_Integer)
    is
-      Slot    : constant Integer := Acquire_Open_File (Read_Handle (F_Ptr));
+      Slot    : constant Integer := Acquire_Bin_File (F_Ptr, False, 1, -1);
       Nd      : Integer := Ndims;
       Sz      : Long_Integer := Elem_Sz;
       Bytes_L : Long_Integer;
    begin
-      if G_Files (Slot).Mode /= 1 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
       if Ndims <= 0 or else Lens = 0 or else Elem_Sz < 0 then
          Io_Raise (EXC_DEVICE_ERROR);
       end if;
       Bytes_L := Long_Integer (Ndims) * 8;
-      if Pir_Os_Fd_Write (G_Files (Slot).Fd, Long_Integer (Nd'Address), 4) /= 4
-        or else Pir_Os_Fd_Write (G_Files (Slot).Fd, Lens, Bytes_L) /= Bytes_L
-        or else Pir_Os_Fd_Write (G_Files (Slot).Fd, Long_Integer (Sz'Address), 8) /= 8
-      then
-         Io_Raise (EXC_DEVICE_ERROR);
-      end if;
+      Bio_Write_Exact (Slot, Long_Integer (Nd'Address), 4);
+      Bio_Write_Exact (Slot, Lens, Bytes_L);
+      Bio_Write_Exact (Slot, Long_Integer (Sz'Address), 8);
       if Elem_Sz > 0 then
-         if Pir_Os_Fd_Write (G_Files (Slot).Fd, Item, Elem_Sz) /= Elem_Sz then
-            Io_Raise (EXC_DEVICE_ERROR);
-         end if;
+         Bio_Write_Exact (Slot, Item, Elem_Sz);
       end if;
       Release_Open_File (Slot);
    end Seq_Write_Framed_Nd;
 
    function Seq_Eof (F_Ptr : Long_Integer) return Boolean is
-      Slot : Integer;
+      Slot : constant Integer := Acquire_Bin_File (F_Ptr, True, 0, -1);
       Ch   : Character := ASCII.NUL;
       N    : Long_Integer;
       Res  : Boolean;
    begin
-      Flush_All_Open_Files;
-      Slot := Acquire_Open_File (Read_Handle (F_Ptr));
-      if G_Files (Slot).Mode /= 0 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
       if G_Files (Slot).Pb_Len > 0 then
          Res := False;
       else
@@ -3614,24 +3107,15 @@ package body Ada_Rt_Io is
      (F_Ptr : Long_Integer; Item : Long_Integer; Elem_Sz : Long_Integer;
       From_Pos : Long_Integer; Has_Pos : Integer)
    is
-      Slot      : Integer;
-      Idx       : Long_Integer;
-      Zero_Mark : Character := ASCII.NUL;
+      Slot : Integer;
+      Idx  : Long_Integer;
    begin
       if Has_Pos /= 0 and then From_Pos < 1 then
          Io_Raise (EXC_CONSTRAINT_ERROR);
       end if;
-      Flush_All_Open_Files;
-      Slot := Acquire_Open_File (Read_Handle (F_Ptr));
-      if G_Files (Slot).Mode = 2 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
-      Idx := Dir_Seek_Elem_Locked (Slot, Elem_Sz, From_Pos, Has_Pos, False);
-      if Elem_Sz > 0 then
-         Bio_Read_Into_Safe (Slot, Item, Elem_Sz);
-      else
-         Bio_Read_Into_Safe (Slot, Long_Integer (Zero_Mark'Address), 1);
-      end if;
+      Slot := Acquire_Bin_File (F_Ptr, True, -1, 2);
+      Idx  := Dir_Seek_Elem_Locked (Slot, Elem_Sz, From_Pos, Has_Pos, False);
+      Bio_Read_Elem (Slot, Item, Elem_Sz);
       if Idx < Long_Integer'Last then
          G_Files (Slot).Dir_Index := Idx + 1;
       end if;
@@ -3642,32 +3126,20 @@ package body Ada_Rt_Io is
      (F_Ptr : Long_Integer; Item : Long_Integer; Elem_Sz : Long_Integer;
       To_Pos : Long_Integer; Has_Pos : Integer)
    is
-      Slot      : Integer;
-      Idx       : Long_Integer;
-      Disk_Sz   : Long_Integer := Elem_Sz;
-      Zero_Mark : Character := ASCII.NUL;
+      Slot    : Integer;
+      Idx     : Long_Integer;
+      Disk_Sz : Long_Integer := Elem_Sz;
    begin
       if Has_Pos /= 0 and then To_Pos < 1 then
          Io_Raise (EXC_CONSTRAINT_ERROR);
       end if;
-      Slot := Acquire_Open_File (Read_Handle (F_Ptr));
-      if G_Files (Slot).Mode = 0 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
+      Slot := Acquire_Bin_File (F_Ptr, False, -1, 0);
       if Disk_Sz <= 0 then
          Disk_Sz := 1;
       end if;
       Idx := Dir_Seek_Elem_Locked (Slot, Disk_Sz, To_Pos, Has_Pos, True);
       G_Files (Slot).Elem_Sz := Disk_Sz;
-      if Elem_Sz > 0 then
-         if Pir_Os_Fd_Write (G_Files (Slot).Fd, Item, Elem_Sz) /= Elem_Sz then
-            Io_Raise (EXC_DEVICE_ERROR);
-         end if;
-      else
-         if Pir_Os_Fd_Write (G_Files (Slot).Fd, Long_Integer (Zero_Mark'Address), 1) /= 1 then
-            Io_Raise (EXC_DEVICE_ERROR);
-         end if;
-      end if;
+      Bio_Write_Elem (Slot, Item, Elem_Sz);
       if Idx > G_Files (Slot).Dir_Size then
          G_Files (Slot).Dir_Size := Idx;
       end if;
@@ -3683,13 +3155,13 @@ package body Ada_Rt_Io is
       if To_Pos < 1 then
          Io_Raise (EXC_CONSTRAINT_ERROR);
       end if;
-      Slot := Acquire_Open_File (Read_Handle (F_Ptr));
+      Slot := Acquire_Bin_File (F_Ptr, False, -1, -1);
       G_Files (Slot).Dir_Index := To_Pos;
       Release_Open_File (Slot);
    end Dir_Set_Index;
 
    function Dir_Index (F_Ptr : Long_Integer) return Integer is
-      Slot : constant Integer := Acquire_Open_File (Read_Handle (F_Ptr));
+      Slot : constant Integer := Acquire_Bin_File (F_Ptr, False, -1, -1);
       Res  : Integer;
    begin
       if G_Files (Slot).Dir_Index > Long_Integer (Integer'Last) then
@@ -3701,11 +3173,9 @@ package body Ada_Rt_Io is
    end Dir_Index;
 
    function Dir_Size (F_Ptr : Long_Integer) return Integer is
-      Slot : Integer;
+      Slot : constant Integer := Acquire_Bin_File (F_Ptr, True, -1, -1);
       Res  : Integer;
    begin
-      Flush_All_Open_Files;
-      Slot := Acquire_Open_File (Read_Handle (F_Ptr));
       Refresh_Dir_Size (Slot, 0);
       if G_Files (Slot).Dir_Size > Long_Integer (Integer'Last) then
          Io_Raise (EXC_CONSTRAINT_ERROR);
@@ -3716,14 +3186,9 @@ package body Ada_Rt_Io is
    end Dir_Size;
 
    function Dir_Eof (F_Ptr : Long_Integer) return Boolean is
-      Slot : Integer;
+      Slot : constant Integer := Acquire_Bin_File (F_Ptr, True, -1, 2);
       Res  : Boolean;
    begin
-      Flush_All_Open_Files;
-      Slot := Acquire_Open_File (Read_Handle (F_Ptr));
-      if G_Files (Slot).Mode = 2 then
-         Io_Raise (EXC_MODE_ERROR);
-      end if;
       Refresh_Dir_Size (Slot, 0);
       Res := G_Files (Slot).Dir_Index > G_Files (Slot).Dir_Size;
       Release_Open_File (Slot);

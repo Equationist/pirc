@@ -185,23 +185,7 @@ procedure SEMPHASE is
 
 	declare
 	    H: H_TYPE := INITIAL_H;
-	    ADDRESS_DEFLIST: SEQ_TYPE;
-	    ADDRESS_DEF: TREE;
 	begin
-	    ---- get predefined address, if predefined system was withed
-	    --PREDEFINED_ADDRESS := CONST_VOID;
-            --ADDRESS_DEFLIST := LIST(STORESYM("_ADDRESS"));
-	    --while not IS_EMPTY(ADDRESS_DEFLIST) loop
-	    --	  POP(ADDRESS_DEFLIST, ADDRESS_DEF);
-	    --	  if D(XD_REGION_DEF,D(XD_REGION_DEF,ADDRESS_DEF))
-	    --		      = PREDEFINED_STANDARD_DEF
-	    --	  then
-	    --	      PREDEFINED_ADDRESS
-	    --		      := D(SM_TYPE_SPEC,D(XD_SOURCE_NAME,ADDRESS_DEF));
-	    --	      exit;
-	    --	  end if;
-	    --end loop;
-
 	    NODWALK.RESET_UNIT_BODIES;
 	    REPCLAU.RESET_REP_TABLES;
 	    STMWALK.RESET_STM_TABLES;

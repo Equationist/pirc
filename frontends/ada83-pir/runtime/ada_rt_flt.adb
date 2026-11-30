@@ -5,6 +5,7 @@
 -- Uses stack-allocated base-2^30 big integers (zero libc/libm dependencies).
 
 with Ada_Rt_Sys; use Ada_Rt_Sys;
+with Ada_Rt_Core;
 
 package body Ada_Rt_Flt is
 
@@ -14,7 +15,8 @@ package body Ada_Rt_Flt is
    MAX_LIMB  : constant := 127;           -- 128 * 30 = 3840 bits
 
    type Limb_Arr is array (0 .. MAX_LIMB) of Integer;
-   type Dec320   is array (0 .. 319) of Integer;
+   type Dec320   is array (0 .. 319) of Character;
+   type Sig_Arr  is array (Integer range <>) of Integer;
 
    type Big_Int is record
       Len : Integer;
@@ -175,6 +177,39 @@ package body Ada_Rt_Flt is
       end loop;
       Big_Trim (A);
    end Big_Sub;
+
+   procedure Big_Add (A : in out Big_Int; B : Big_Int) is
+      Carry : Long_Integer := 0;
+      Sum   : Long_Integer;
+      Av    : Long_Integer;
+      Bv    : Long_Integer;
+      New_L : Integer := A.Len;
+   begin
+      if B.Len > New_L then
+         New_L := B.Len;
+      end if;
+      for I in 0 .. New_L - 1 loop
+         if I < A.Len then
+            Av := Long_Integer (A.W (I));
+         else
+            Av := 0;
+         end if;
+         if I < B.Len then
+            Bv := Long_Integer (B.W (I));
+         else
+            Bv := 0;
+         end if;
+         Sum     := Av + Bv + Carry;
+         A.W (I) := Integer (Ada_Pir_And64 (Sum, LIMB_MASK));
+         Carry   := Ada_Pir_Shr64 (Sum, LIMB_BITS);
+      end loop;
+      A.Len := New_L;
+      if Carry > 0 and then A.Len <= MAX_LIMB then
+         A.W (A.Len) := Integer (Carry);
+         A.Len       := A.Len + 1;
+      end if;
+      Big_Trim (A);
+   end Big_Add;
 
    procedure Big_Div_Small (B : in out Big_Int; Div : Long_Integer; Rem_Out : out Long_Integer) is
       Rem_V : Long_Integer := 0;
@@ -338,7 +373,7 @@ package body Ada_Rt_Flt is
       D      : Integer;
    begin
       if B.Len = 0 then
-         Digs (0) := 0;
+         Digs (0) := Character'Val (0);
          N_Out := 1;
          return;
       end if;
@@ -356,17 +391,91 @@ package body Ada_Rt_Flt is
             Div := Div / 10;
             if D /= 0 or else Started then
                Started := True;
-               Digs (Pos) := D;
+               Digs (Pos) := Character'Val (D);
                Pos := Pos + 1;
             end if;
          end loop;
       end loop;
       if Pos = 0 then
-         Digs (0) := 0;
+         Digs (0) := Character'Val (0);
          Pos := 1;
       end if;
       N_Out := Pos;
    end Big_To_Dec;
+
+   -- Carry-propagate +1 through u8 digit buffer Ptr[0..Len-1] (elements 0..9).
+   -- If Sci_Bump is True and carry overflows past index 0, rewrites to 100..0
+   -- and increments Dec_Exp.
+   procedure Round_Dec_Buf
+     (Ptr       : Long_Integer;
+      Len       : Integer;
+      Sci_Bump  : Boolean;
+      Dec_Exp   : in out Integer;
+      Carry_Out : out Boolean)
+   is
+      Carry : Integer := 1;
+      Dv    : Integer;
+   begin
+      for I in reverse 0 .. Len - 1 loop
+         Dv := Ada_Pir_Load_U8 (Ptr + Long_Integer (I)) + Carry;
+         if Dv >= 10 then
+            Ada_Pir_Store_U8 (Ptr + Long_Integer (I), 0);
+            Carry := 1;
+         else
+            Ada_Pir_Store_U8 (Ptr + Long_Integer (I), Dv);
+            Carry := 0;
+            exit;
+         end if;
+      end loop;
+      if Carry /= 0 then
+         if Sci_Bump then
+            Ada_Pir_Store_U8 (Ptr, 1);
+            for I in 1 .. Len - 1 loop
+               Ada_Pir_Store_U8 (Ptr + Long_Integer (I), 0);
+            end loop;
+            Dec_Exp := Dec_Exp + 1;
+         end if;
+         Carry_Out := True;
+      else
+         Carry_Out := False;
+      end if;
+   end Round_Dec_Buf;
+
+   -- Emit [-]<d0>.<d1..dEff_Aft>E<exp> into Buf (pads trailing zeros past Digs_Len).
+   procedure Emit_Sci_Buf
+     (Buf            : Long_Integer;
+      Neg            : Boolean;
+      Digs           : Long_Integer;
+      Digs_Len       : Integer;
+      Eff_Aft        : Integer;
+      Dec_Exp        : Integer;
+      Exp_Digits     : Integer;
+      Out_Len        : out Integer;
+      Out_Before_Dot : out Integer)
+   is
+      Pos : Integer := 0;
+   begin
+      if Neg then
+         Ada_Pir_Store_U8 (Buf, 45);
+         Pos := 1;
+      end if;
+      Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 48 + Ada_Pir_Load_U8 (Digs));
+      Pos := Pos + 1;
+      Out_Before_Dot := Pos;
+      Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 46); -- '.'
+      Pos := Pos + 1;
+      for I in 1 .. Eff_Aft loop
+         if I < Digs_Len then
+            Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 48 + Ada_Pir_Load_U8 (Digs + Long_Integer (I)));
+         else
+            Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 48);
+         end if;
+         Pos := Pos + 1;
+      end loop;
+      Append_Exp (Buf, Pos, Dec_Exp, Exp_Digits);
+      Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 0);
+      Out_Len := Pos;
+   end Emit_Sci_Buf;
 
    procedure Format_F64_Raw
      (Val            : Long_Float;
@@ -394,6 +503,7 @@ package body Ada_Rt_Flt is
       Round_Up : Boolean := False;
       Sticky  : Boolean := False;
       Carry   : Integer;
+      Carry_Out : Boolean := False;
       K       : Integer;
       Int_Val : Long_Integer;
       Dig     : Integer;
@@ -506,7 +616,7 @@ package body Ada_Rt_Flt is
                Pos := 1;
             end if;
             for I in 0 .. Int_Len - 1 loop
-               Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 48 + Int_D (I));
+               Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 48 + Character'Pos (Int_D (I)));
                Pos := Pos + 1;
             end loop;
             Out_Before_Dot := Pos;
@@ -527,56 +637,21 @@ package body Ada_Rt_Flt is
             if Keep < Int_Len then
                Sticky := False;
                for I in Keep + 1 .. Int_Len - 1 loop
-                  if Int_D (I) /= 0 then
+                  if Character'Pos (Int_D (I)) /= 0 then
                      Sticky := True;
                      exit;
                   end if;
                end loop;
-               if Int_D (Keep) > 5
-                 or else (Int_D (Keep) = 5 and then (Sticky or else (Int_D (Keep - 1) rem 2) /= 0))
+               if Character'Pos (Int_D (Keep)) > 5
+                 or else (Character'Pos (Int_D (Keep)) = 5 and then (Sticky or else (Character'Pos (Int_D (Keep - 1)) rem 2) /= 0))
                then
-                  Carry := 1;
-                  for I in reverse 0 .. Keep - 1 loop
-                     Int_D (I) := Int_D (I) + Carry;
-                     if Int_D (I) >= 10 then
-                        Int_D (I) := 0;
-                        Carry := 1;
-                     else
-                        Carry := 0;
-                        exit;
-                     end if;
-                  end loop;
-                  if Carry /= 0 then
-                     Int_D (0) := 1;
-                     for I in 1 .. Keep - 1 loop
-                        Int_D (I) := 0;
-                     end loop;
-                     Dec_Exp := Dec_Exp + 1;
-                  end if;
+                  Round_Dec_Buf (Long_Integer (Int_D (0)'Address), Keep, True, Dec_Exp, Carry_Out);
                end if;
             end if;
-            Pos := 0;
-            if Neg then
-               Ada_Pir_Store_U8 (Buf, 45);
-               Pos := 1;
-            end if;
-            Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 48 + Int_D (0));
-            Pos := Pos + 1;
-            Out_Before_Dot := Pos;
-            Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 46);
-            Pos := Pos + 1;
-            for I in 1 .. Eff_Aft loop
-               if I < Int_Len then
-                  Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 48 + Int_D (I));
-               else
-                  Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 48);
-               end if;
-               Pos := Pos + 1;
-            end loop;
-            Append_Exp (Buf, Pos, Dec_Exp, Exp_Digits);
-            Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 0);
+            Emit_Sci_Buf
+              (Buf, Neg, Long_Integer (Int_D (0)'Address), Int_Len,
+               Eff_Aft, Dec_Exp, Exp_Digits, Out_Len, Out_Before_Dot);
             Out_Buf := Buf;
-            Out_Len := Pos;
             return;
          end if;
       else
@@ -607,7 +682,7 @@ package body Ada_Rt_Flt is
                end if;
                Dig_Start := Pos;
                for I in 0 .. Int_Len - 1 loop
-                  Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 48 + Int_D (I));
+                  Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 48 + Character'Pos (Int_D (I)));
                   Pos := Pos + 1;
                end loop;
                Dot_Pos := Pos;
@@ -681,27 +756,27 @@ package body Ada_Rt_Flt is
                   Dec_Exp := Int_Len - 1;
                   if Int_Len >= Need then
                      for I in 0 .. Need - 1 loop
-                        Ada_Pir_Store_U8 (Sig_Buf + Long_Integer (I), Int_D (I));
+                        Ada_Pir_Store_U8 (Sig_Buf + Long_Integer (I), Character'Pos (Int_D (I)));
                      end loop;
                      Sticky := (Big_N.Len > 0);
                      for I in Need + 1 .. Int_Len - 1 loop
-                        if Int_D (I) /= 0 then
+                        if Character'Pos (Int_D (I)) /= 0 then
                            Sticky := True;
                            exit;
                         end if;
                      end loop;
                      if Int_Len > Need then
-                        Last_D := Int_D (Need - 1);
-                        Round_Up := (Int_D (Need) > 5)
-                          or else (Int_D (Need) = 5 and then (Sticky or else (Last_D rem 2) /= 0));
+                        Last_D := Character'Pos (Int_D (Need - 1));
+                        Round_Up := (Character'Pos (Int_D (Need)) > 5)
+                          or else (Character'Pos (Int_D (Need)) = 5 and then (Sticky or else (Last_D rem 2) /= 0));
                      else
-                        Last_D := Int_D (Need - 1);
+                        Last_D := Character'Pos (Int_D (Need - 1));
                         Cmp := Big_Cmp_Half (Big_N, K);
                         Round_Up := (Cmp > 0) or else (Cmp = 0 and then (Last_D rem 2) /= 0);
                      end if;
                   else
                      for I in 0 .. Int_Len - 1 loop
-                        Ada_Pir_Store_U8 (Sig_Buf + Long_Integer (I), Int_D (I));
+                        Ada_Pir_Store_U8 (Sig_Buf + Long_Integer (I), Character'Pos (Int_D (I)));
                      end loop;
                      Have := Int_Len;
                      while Have < Need loop
@@ -734,46 +809,13 @@ package body Ada_Rt_Flt is
                end if;
 
                if Round_Up then
-                  Carry := 1;
-                  for I in reverse 0 .. Need - 1 loop
-                     Dig := Ada_Pir_Load_U8 (Sig_Buf + Long_Integer (I)) + Carry;
-                     if Dig >= 10 then
-                        Ada_Pir_Store_U8 (Sig_Buf + Long_Integer (I), 0);
-                        Carry := 1;
-                     else
-                        Ada_Pir_Store_U8 (Sig_Buf + Long_Integer (I), Dig);
-                        Carry := 0;
-                        exit;
-                     end if;
-                  end loop;
-                  if Carry /= 0 then
-                     Ada_Pir_Store_U8 (Sig_Buf, 1);
-                     for I in 1 .. Need - 1 loop
-                        Ada_Pir_Store_U8 (Sig_Buf + Long_Integer (I), 0);
-                     end loop;
-                     Dec_Exp := Dec_Exp + 1;
-                  end if;
+                  Round_Dec_Buf (Sig_Buf, Need, True, Dec_Exp, Carry_Out);
                end if;
 
-               Pos := 0;
-               if Neg then
-                  Ada_Pir_Store_U8 (Buf, 45);
-                  Pos := 1;
-               end if;
-               Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 48 + Ada_Pir_Load_U8 (Sig_Buf));
-               Pos := Pos + 1;
-               Out_Before_Dot := Pos;
-               Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 46);
-               Pos := Pos + 1;
-               for I in 1 .. Eff_Aft loop
-                  Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 48 + Ada_Pir_Load_U8 (Sig_Buf + Long_Integer (I)));
-                  Pos := Pos + 1;
-               end loop;
+               Emit_Sci_Buf
+                 (Buf, Neg, Sig_Buf, Need, Eff_Aft, Dec_Exp, Exp_Digits, Out_Len, Out_Before_Dot);
                Pir_Os_Free (Sig_Buf);
-               Append_Exp (Buf, Pos, Dec_Exp, Exp_Digits);
-               Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 0);
                Out_Buf := Buf;
-               Out_Len := Pos;
                return;
             end;
          end if;
@@ -783,6 +825,75 @@ package body Ada_Rt_Flt is
    -- =========================================================================
    -- Parse_Dec_F64 (Exact decimal string -> IEEE-754 binary64)
    -- =========================================================================
+
+   procedure Collect_Dec_Digits
+     (D1       : Long_Integer;
+      N1       : Integer;
+      D2       : Long_Integer;
+      N2       : Integer;
+      Int_Only : Boolean;
+      Tot_Exp  : Long_Integer;
+      Sig_D    : in out Sig_Arr;
+      Sig_N    : out Integer;
+      Dec_Exp  : out Long_Integer;
+      Sticky   : out Boolean)
+   is
+      Max_Sig : constant Integer := Sig_D'Length;
+      First   : constant Integer := Sig_D'First;
+      N       : Integer := 0;
+      Exp_V   : Long_Integer := Tot_Exp;
+      Seen_Nz : Boolean := False;
+      Stk     : Boolean := False;
+      Dv      : Integer;
+   begin
+      -- Collect significant digits from D1 (integer part)
+      for I in 0 .. N1 - 1 loop
+         Dv := Ada_Pir_Load_U8 (D1 + Long_Integer (I)) - 48;
+         if Dv /= 0 or else Seen_Nz then
+            Seen_Nz := True;
+            if N < Max_Sig then
+               Sig_D (First + N) := Dv;
+               N := N + 1;
+            else
+               Exp_V := Exp_V + 1;
+               if Dv /= 0 then
+                  Stk := True;
+               end if;
+            end if;
+         end if;
+      end loop;
+
+      -- Collect significant digits from D2 (fractional part)
+      if not Int_Only then
+         for I in 0 .. N2 - 1 loop
+            Dv := Ada_Pir_Load_U8 (D2 + Long_Integer (I)) - 48;
+            if Dv /= 0 or else Seen_Nz then
+               Seen_Nz := True;
+               if N < Max_Sig then
+                  Sig_D (First + N) := Dv;
+                  N := N + 1;
+                  Exp_V := Exp_V - 1;
+               else
+                  if Dv /= 0 then
+                     Stk := True;
+                  end if;
+               end if;
+            else
+               Exp_V := Exp_V - 1;
+            end if;
+         end loop;
+      end if;
+
+      -- Strip trailing zeros from Sig_D
+      while N > 0 and then Sig_D (First + N - 1) = 0 loop
+         N := N - 1;
+         Exp_V := Exp_V + 1;
+      end loop;
+
+      Sig_N   := N;
+      Dec_Exp := Exp_V;
+      Sticky  := Stk;
+   end Collect_Dec_Digits;
 
    function Pow10_Exact (E : Integer) return Long_Float is
       P : Long_Float := 1.0;
@@ -804,14 +915,10 @@ package body Ada_Rt_Flt is
       Out_Val  : out Long_Float;
       Out_Ok   : out Boolean)
    is
-      MAX_SIG : constant := 768;
-      Sig_D   : array (Integer range 0 .. MAX_SIG - 1) of Integer;
+      Sig_D   : Sig_Arr (0 .. 767);
       Sig_N   : Integer := 0;
-      Seen_Nz : Boolean := False;
       Sticky  : Boolean := False;
       Dec_Exp : Long_Integer := Tot_Exp;
-      C       : Integer;
-      Dv      : Integer;
       Mant    : Long_Integer := 0;
       Log10_E : Long_Integer;
       V       : Long_Float;
@@ -826,56 +933,11 @@ package body Ada_Rt_Flt is
       Round_Up : Boolean;
       Bits    : Long_Integer;
       Biased  : Long_Integer;
-      Shift_C : Integer;
    begin
       Out_Val := 0.0;
       Out_Ok  := False;
 
-      -- Collect significant digits from D1 (integer part)
-      for I in 0 .. N1 - 1 loop
-         C  := Ada_Pir_Load_U8 (D1 + Long_Integer (I));
-         Dv := C - 48;
-         if Dv /= 0 or else Seen_Nz then
-            Seen_Nz := True;
-            if Sig_N < MAX_SIG then
-               Sig_D (Sig_N) := Dv;
-               Sig_N := Sig_N + 1;
-            else
-               Dec_Exp := Dec_Exp + 1;
-               if Dv /= 0 then
-                  Sticky := True;
-               end if;
-            end if;
-         end if;
-      end loop;
-
-      -- Collect significant digits from D2 (fractional part)
-      if not Int_Only then
-         for I in 0 .. N2 - 1 loop
-            C  := Ada_Pir_Load_U8 (D2 + Long_Integer (I));
-            Dv := C - 48;
-            if Dv /= 0 or else Seen_Nz then
-               Seen_Nz := True;
-               if Sig_N < MAX_SIG then
-                  Sig_D (Sig_N) := Dv;
-                  Sig_N := Sig_N + 1;
-                  Dec_Exp := Dec_Exp - 1;
-               else
-                  if Dv /= 0 then
-                     Sticky := True;
-                  end if;
-               end if;
-            else
-               Dec_Exp := Dec_Exp - 1;
-            end if;
-         end loop;
-      end if;
-
-      -- Strip trailing zeros from Sig_D
-      while Sig_N > 0 and then Sig_D (Sig_N - 1) = 0 loop
-         Sig_N := Sig_N - 1;
-         Dec_Exp := Dec_Exp + 1;
-      end loop;
+      Collect_Dec_Digits (D1, N1, D2, N2, Int_Only, Tot_Exp, Sig_D, Sig_N, Dec_Exp, Sticky);
 
       if Sig_N = 0 then
          if Neg then
@@ -1049,8 +1111,6 @@ package body Ada_Rt_Flt is
       M2  : constant Long_Integer := Ada_Pir_Shr64 (M, 60);
       Res : Big_Int;
       Tmp : Big_Int;
-      Carry : Long_Integer;
-      Sum   : Long_Integer;
    begin
       if B.Len = 0 or else M = 0 then
          Big_Zero (B);
@@ -1070,37 +1130,31 @@ package body Ada_Rt_Flt is
          Tmp := B;
          Big_Mul_Add (Tmp, M1, 0);
          Big_Shl (Tmp, 30);
-         Carry := 0;
-         if Tmp.Len > Res.Len then Res.Len := Tmp.Len; end if;
-         for I in 0 .. Res.Len - 1 loop
-            Sum := Long_Integer (Res.W (I)) + Long_Integer (Tmp.W (I)) + Carry;
-            Res.W (I) := Integer (Ada_Pir_And64 (Sum, LIMB_MASK));
-            Carry     := Ada_Pir_Shr64 (Sum, LIMB_BITS);
-         end loop;
-         if Carry > 0 and then Res.Len <= MAX_LIMB then
-            Res.W (Res.Len) := Integer (Carry);
-            Res.Len         := Res.Len + 1;
-         end if;
+         Big_Add (Res, Tmp);
       end if;
       if M2 /= 0 then
          Tmp := B;
          Big_Mul_Add (Tmp, M2, 0);
          Big_Shl (Tmp, 60);
-         Carry := 0;
-         if Tmp.Len > Res.Len then Res.Len := Tmp.Len; end if;
-         for I in 0 .. Res.Len - 1 loop
-            Sum := Long_Integer (Res.W (I)) + Long_Integer (Tmp.W (I)) + Carry;
-            Res.W (I) := Integer (Ada_Pir_And64 (Sum, LIMB_MASK));
-            Carry     := Ada_Pir_Shr64 (Sum, LIMB_BITS);
-         end loop;
-         if Carry > 0 and then Res.Len <= MAX_LIMB then
-            Res.W (Res.Len) := Integer (Carry);
-            Res.Len         := Res.Len + 1;
-         end if;
+         Big_Add (Res, Tmp);
       end if;
-      Big_Trim (Res);
       B := Res;
    end Big_Mul_U64;
+
+   procedure Fix_Next_Digit (Rem_V : in out Long_Integer; Sden : Long_Integer; Dig : out Integer) is
+      T_Lo, T_Hi, D_Lo, D_Hi, R_Hi : Long_Integer;
+   begin
+      Ada_Pir_U128_Mul (Rem_V, 10, T_Lo, T_Hi);
+      Ada_Pir_U128_Divmod (T_Lo, T_Hi, Sden, 0, D_Lo, D_Hi, Rem_V, R_Hi);
+      Dig := Integer (D_Lo);
+   end Fix_Next_Digit;
+
+   function Fix_Rem_Ge_Half (Rem_V : Long_Integer; Sden : Long_Integer) return Boolean is
+      R2_Lo, R2_Hi : Long_Integer;
+   begin
+      Ada_Pir_U128_Add (Rem_V, 0, Rem_V, 0, R2_Lo, R2_Hi);
+      return Ada_Pir_U128_Ge (R2_Lo, R2_Hi, Sden, 0) /= 0;
+   end Fix_Rem_Ge_Half;
 
    procedure Format_Fix64_Raw
      (Ticks          : Long_Integer;
@@ -1116,7 +1170,6 @@ package body Ada_Rt_Flt is
       Neg     : Boolean;
       Ut      : Long_Integer;
       P_Lo, P_Hi, Q_Lo, Q_Hi, R_Lo, R_Hi : Long_Integer;
-      T_Lo, T_Hi, D_Lo, D_Hi, R2_Lo, R2_Hi : Long_Integer;
       Big_Q   : Big_Int;
       Big_Hi  : Big_Int;
       Int_D   : Dec320;
@@ -1127,13 +1180,11 @@ package body Ada_Rt_Flt is
       Digs_P  : Long_Integer := 0;
       Tot_D   : Integer;
       Dec_Exp : Integer := 0;
-      Carry   : Integer;
       Round_Up : Boolean := False;
       Non_Zero : Boolean := False;
       Rem_V   : Long_Integer;
       K       : Integer;
-      Dv      : Integer;
-      All_Z   : Boolean := True;
+      Dv      : Integer := 0;
       Carry_Out : Boolean := False;
    begin
       Out_Buf := 0;
@@ -1151,13 +1202,7 @@ package body Ada_Rt_Flt is
       end if;
 
       Neg := (Ticks < 0);
-      if Ticks = Long_Integer'First then
-         Ut := Long_Integer'First;
-      elsif Neg then
-         Ut := -Ticks;
-      else
-         Ut := Ticks;
-      end if;
+      Ut  := Ada_Rt_Core.Abs_U64 (Ticks);
 
       Ada_Pir_U128_Mul (Ut, Snum, P_Lo, P_Hi);
       Ada_Pir_U128_Divmod (P_Lo, P_Hi, Sden, 0, Q_Lo, Q_Hi, R_Lo, R_Hi);
@@ -1168,18 +1213,7 @@ package body Ada_Rt_Flt is
       if Q_Hi /= 0 then
          Big_Set_U64 (Big_Hi, Q_Hi);
          Big_Shl (Big_Hi, 64);
-         Carry := 0;
-         if Big_Hi.Len > Big_Q.Len then Big_Q.Len := Big_Hi.Len; end if;
-         for I in 0 .. Big_Q.Len - 1 loop
-            T_Lo := Long_Integer (Big_Q.W (I)) + Long_Integer (Big_Hi.W (I)) + Long_Integer (Carry);
-            Big_Q.W (I) := Integer (Ada_Pir_And64 (T_Lo, LIMB_MASK));
-            Carry       := Integer (Ada_Pir_Shr64 (T_Lo, LIMB_BITS));
-         end loop;
-         if Carry > 0 and then Big_Q.Len <= MAX_LIMB then
-            Big_Q.W (Big_Q.Len) := Carry;
-            Big_Q.Len           := Big_Q.Len + 1;
-         end if;
-         Big_Trim (Big_Q);
+         Big_Add (Big_Q, Big_Hi);
       end if;
       Big_To_Dec (Big_Q, Int_D, Int_Len);
 
@@ -1189,39 +1223,13 @@ package body Ada_Rt_Flt is
             return;
          end if;
          for I in 0 .. Eff_Aft - 1 loop
-            Ada_Pir_U128_Mul (Rem_V, 10, T_Lo, T_Hi);
-            Ada_Pir_U128_Divmod (T_Lo, T_Hi, Sden, 0, D_Lo, D_Hi, Rem_V, R_Hi);
-            Ada_Pir_Store_U8 (Digs_P + Long_Integer (I), Integer (D_Lo));
+            Fix_Next_Digit (Rem_V, Sden, Dv);
+            Ada_Pir_Store_U8 (Digs_P + Long_Integer (I), Dv);
          end loop;
-         Ada_Pir_U128_Add (Rem_V, 0, Rem_V, 0, R2_Lo, R2_Hi);
-         if Ada_Pir_U128_Ge (R2_Lo, R2_Hi, Sden, 0) /= 0 then
-            Carry := 1;
-            for I in reverse 0 .. Eff_Aft - 1 loop
-               exit when Carry = 0;
-               Dv := Ada_Pir_Load_U8 (Digs_P + Long_Integer (I)) + Carry;
-               if Dv >= 10 then
-                  Ada_Pir_Store_U8 (Digs_P + Long_Integer (I), Dv - 10);
-                  Carry := 1;
-               else
-                  Ada_Pir_Store_U8 (Digs_P + Long_Integer (I), Dv);
-                  Carry := 0;
-               end if;
-            end loop;
-            if Carry > 0 then
-               for I in reverse 0 .. Int_Len - 1 loop
-                  exit when Carry = 0;
-                  Dv := Int_D (I) + Carry;
-                  if Dv >= 10 then
-                     Int_D (I) := Dv - 10;
-                     Carry := 1;
-                  else
-                     Int_D (I) := Dv;
-                     Carry := 0;
-                  end if;
-               end loop;
-               if Carry > 0 then
-                  Carry_Out := True;
-               end if;
+         if Fix_Rem_Ge_Half (Rem_V, Sden) then
+            Round_Dec_Buf (Digs_P, Eff_Aft, False, Dec_Exp, Carry_Out);
+            if Carry_Out then
+               Round_Dec_Buf (Long_Integer (Int_D (0)'Address), Int_Len, False, Dec_Exp, Carry_Out);
             end if;
          end if;
          Cap := Long_Integer (Int_Len) + Long_Integer (Eff_Aft) + 32;
@@ -1240,7 +1248,7 @@ package body Ada_Rt_Flt is
             Pos := Pos + 1;
          end if;
          for I in 0 .. Int_Len - 1 loop
-            Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 48 + Int_D (I));
+            Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 48 + Character'Pos (Int_D (I)));
             Pos := Pos + 1;
          end loop;
          Out_Before_Dot := Pos;
@@ -1251,6 +1259,7 @@ package body Ada_Rt_Flt is
               48 + Ada_Pir_Load_U8 (Digs_P + Long_Integer (I)));
             Pos := Pos + 1;
          end loop;
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 0);
          Pir_Os_Free (Digs_P);
          Out_Buf := Buf;
          Out_Len := Pos;
@@ -1266,68 +1275,44 @@ package body Ada_Rt_Flt is
       if Digs_P = 0 then
          return;
       end if;
-      Non_Zero := not (Int_Len = 1 and then Int_D (0) = 0);
+      Non_Zero := not (Int_Len = 1 and then Character'Pos (Int_D (0)) = 0);
       if Non_Zero then
          Dec_Exp := Int_Len - 1;
          K := 0;
          while K < Tot_D and then K < Int_Len loop
-            Ada_Pir_Store_U8 (Digs_P + Long_Integer (K), Int_D (K));
+            Ada_Pir_Store_U8 (Digs_P + Long_Integer (K), Character'Pos (Int_D (K)));
             K := K + 1;
          end loop;
          if K < Tot_D then
             while K < Tot_D loop
-               Ada_Pir_U128_Mul (Rem_V, 10, T_Lo, T_Hi);
-               Ada_Pir_U128_Divmod (T_Lo, T_Hi, Sden, 0, D_Lo, D_Hi, Rem_V, R_Hi);
-               Ada_Pir_Store_U8 (Digs_P + Long_Integer (K), Integer (D_Lo));
+               Fix_Next_Digit (Rem_V, Sden, Dv);
+               Ada_Pir_Store_U8 (Digs_P + Long_Integer (K), Dv);
                K := K + 1;
             end loop;
-            Ada_Pir_U128_Add (Rem_V, 0, Rem_V, 0, R2_Lo, R2_Hi);
-            Round_Up := Ada_Pir_U128_Ge (R2_Lo, R2_Hi, Sden, 0) /= 0;
+            Round_Up := Fix_Rem_Ge_Half (Rem_V, Sden);
          elsif Tot_D < Int_Len then
-            Round_Up := (Int_D (Tot_D) >= 5);
+            Round_Up := (Character'Pos (Int_D (Tot_D)) >= 5);
          else
             -- Tot_D = Int_Len: all integer digits kept; next digit comes from Rem_V / Sden
-            Ada_Pir_U128_Add (Rem_V, 0, Rem_V, 0, R2_Lo, R2_Hi);
-            Round_Up := Ada_Pir_U128_Ge (R2_Lo, R2_Hi, Sden, 0) /= 0;
+            Round_Up := Fix_Rem_Ge_Half (Rem_V, Sden);
          end if;
       else
          Dec_Exp := 0;
          loop
             Dec_Exp := Dec_Exp - 1;
-            Ada_Pir_U128_Mul (Rem_V, 10, T_Lo, T_Hi);
-            Ada_Pir_U128_Divmod (T_Lo, T_Hi, Sden, 0, D_Lo, D_Hi, Rem_V, R_Hi);
-            exit when D_Lo /= 0 or else Dec_Exp < -1000;
+            Fix_Next_Digit (Rem_V, Sden, Dv);
+            exit when Dv /= 0 or else Dec_Exp < -1000;
          end loop;
-         Ada_Pir_Store_U8 (Digs_P, Integer (D_Lo));
+         Ada_Pir_Store_U8 (Digs_P, Dv);
          for I in 1 .. Tot_D - 1 loop
-            Ada_Pir_U128_Mul (Rem_V, 10, T_Lo, T_Hi);
-            Ada_Pir_U128_Divmod (T_Lo, T_Hi, Sden, 0, D_Lo, D_Hi, Rem_V, R_Hi);
-            Ada_Pir_Store_U8 (Digs_P + Long_Integer (I), Integer (D_Lo));
+            Fix_Next_Digit (Rem_V, Sden, Dv);
+            Ada_Pir_Store_U8 (Digs_P + Long_Integer (I), Dv);
          end loop;
-         Ada_Pir_U128_Add (Rem_V, 0, Rem_V, 0, R2_Lo, R2_Hi);
-         Round_Up := Ada_Pir_U128_Ge (R2_Lo, R2_Hi, Sden, 0) /= 0;
+         Round_Up := Fix_Rem_Ge_Half (Rem_V, Sden);
       end if;
 
       if Round_Up then
-         Carry := 1;
-         for I in reverse 0 .. Tot_D - 1 loop
-            exit when Carry = 0;
-            Dv := Ada_Pir_Load_U8 (Digs_P + Long_Integer (I)) + Carry;
-            if Dv >= 10 then
-               Ada_Pir_Store_U8 (Digs_P + Long_Integer (I), Dv - 10);
-               Carry := 1;
-            else
-               Ada_Pir_Store_U8 (Digs_P + Long_Integer (I), Dv);
-               Carry := 0;
-            end if;
-         end loop;
-         if Carry > 0 then
-            Ada_Pir_Store_U8 (Digs_P, 1);
-            for I in 1 .. Tot_D - 1 loop
-               Ada_Pir_Store_U8 (Digs_P + Long_Integer (I), 0);
-            end loop;
-            Dec_Exp := Dec_Exp + 1;
-         end if;
+         Round_Dec_Buf (Digs_P, Tot_D, True, Dec_Exp, Carry_Out);
       end if;
 
       Cap := Long_Integer (Tot_D) + Long_Integer (Exp_Digits) + 32;
@@ -1336,25 +1321,9 @@ package body Ada_Rt_Flt is
          Pir_Os_Free (Digs_P);
          return;
       end if;
-      Pos := 0;
-      if Neg then
-         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 45);
-         Pos := Pos + 1;
-      end if;
-      Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 48 + Ada_Pir_Load_U8 (Digs_P));
-      Pos := Pos + 1;
-      Out_Before_Dot := Pos;
-      Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 46);
-      Pos := Pos + 1;
-      for I in 1 .. Tot_D - 1 loop
-         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos),
-           48 + Ada_Pir_Load_U8 (Digs_P + Long_Integer (I)));
-         Pos := Pos + 1;
-      end loop;
-      Append_Exp (Buf, Pos, Dec_Exp, Exp_Digits);
+      Emit_Sci_Buf (Buf, Neg, Digs_P, Tot_D, Eff_Aft, Dec_Exp, Exp_Digits, Out_Len, Out_Before_Dot);
       Pir_Os_Free (Digs_P);
       Out_Buf := Buf;
-      Out_Len := Pos;
    end Format_Fix64_Raw;
 
    procedure Parse_Dec_Fix64
@@ -1372,20 +1341,17 @@ package body Ada_Rt_Flt is
       Out_Ticks : out Long_Integer;
       Out_Ok    : out Boolean)
    is
-      MAX_SIG : constant := 120;
-      Sig_D   : array (0 .. 119) of Integer;
+      Sig_D   : Sig_Arr (0 .. 119);
       Sig_N   : Integer := 0;
       Dec_Exp : Long_Integer := Tot_Exp;
-      Seen_Nz : Boolean := False;
       Sticky  : Boolean := False;
-      C, Dv   : Integer;
       Log10_E : Long_Integer;
       Num, Den, Den_S : Big_Int;
       Nb, Db, Shift : Integer;
       Q_Lo, Q_Hi : Long_Integer := 0;
       Cmp     : Integer;
-      V       : Long_Integer;
-      Max_Neg : constant Long_Integer := Long_Integer'First;
+      V       : Long_Integer := 0;
+      Sign_Ok : Boolean := False;
    begin
       Out_Ticks := 0;
       Out_Ok    := False;
@@ -1393,44 +1359,7 @@ package body Ada_Rt_Flt is
          return;
       end if;
 
-      for I in 0 .. N1 - 1 loop
-         C  := Ada_Pir_Load_U8 (D1 + Long_Integer (I));
-         Dv := C - 48;
-         if Dv /= 0 or else Seen_Nz then
-            Seen_Nz := True;
-            if Sig_N < MAX_SIG then
-               Sig_D (Sig_N) := Dv;
-               Sig_N := Sig_N + 1;
-            else
-               Dec_Exp := Dec_Exp + 1;
-               if Dv /= 0 then Sticky := True; end if;
-            end if;
-         end if;
-      end loop;
-
-      if not Int_Only then
-         for I in 0 .. N2 - 1 loop
-            C  := Ada_Pir_Load_U8 (D2 + Long_Integer (I));
-            Dv := C - 48;
-            if Dv /= 0 or else Seen_Nz then
-               Seen_Nz := True;
-               if Sig_N < MAX_SIG then
-                  Sig_D (Sig_N) := Dv;
-                  Sig_N := Sig_N + 1;
-                  Dec_Exp := Dec_Exp - 1;
-               else
-                  if Dv /= 0 then Sticky := True; end if;
-               end if;
-            else
-               Dec_Exp := Dec_Exp - 1;
-            end if;
-         end loop;
-      end if;
-
-      while Sig_N > 0 and then Sig_D (Sig_N - 1) = 0 loop
-         Sig_N := Sig_N - 1;
-         Dec_Exp := Dec_Exp + 1;
-      end loop;
+      Collect_Dec_Digits (D1, N1, D2, N2, Int_Only, Tot_Exp, Sig_D, Sig_N, Dec_Exp, Sticky);
 
       if Sig_N = 0 then
          if 0 >= Lo and then 0 <= Hi then
@@ -1507,23 +1436,8 @@ package body Ada_Rt_Flt is
          Ada_Pir_U128_Add (Q_Lo, Q_Hi, 1, 0, Q_Lo, Q_Hi);
       end if;
 
-      if not Neg then
-         if Q_Hi /= 0 or else Ada_Pir_U64_Lt (Long_Integer'Last, Q_Lo) /= 0 then
-            return;
-         end if;
-         V := Q_Lo;
-      else
-         if Q_Hi /= 0 or else Ada_Pir_U64_Lt (Max_Neg, Q_Lo) /= 0 then
-            return;
-         end if;
-         if Q_Lo = Max_Neg then
-            V := Long_Integer'First;
-         else
-            V := -Q_Lo;
-         end if;
-      end if;
-
-      if V < Lo or else V > Hi then
+      Ada_Rt_Core.Try_Apply_Signed_U64 (Q_Lo, Q_Hi, Neg, V, Sign_Ok);
+      if not Sign_Ok or else V < Lo or else V > Hi then
          return;
       end if;
       Out_Ticks := V;

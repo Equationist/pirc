@@ -30,7 +30,6 @@ private package Cg_Expr.Composite is
 
    function Find_Enum_Rep_Type (Ctx : Context; T : TREE) return TREE;
    function Enum_Rep_Has_Negative (BT : TREE) return Boolean;
-   function Emit_Enum_Rep_Table (Ctx : in out Context; BT : TREE; Count : out Natural) return String;
    function Emit_Enum_Pos_To_Rep_I64
      (Ctx    : in out Context;
       BT     : TREE;
@@ -78,16 +77,6 @@ private package Cg_Expr.Composite is
       Comp_TI   : Type_Info;
       Prefix    : String := "fv";
       Max_Align : Natural := 8) return String;
-
-   procedure Emit_Store_Field_Scalar
-     (Ctx       : in out Context;
-      Rec_Ptr   : String;
-      Rec_Pir   : String;
-      FE        : Field_Entry;
-      Val_Reg   : String;
-      Comp_Type : TREE;
-      Comp_TI   : Type_Info;
-      Max_Align : Natural := 8);
 
    function Emit_Load_Field_I64
      (Ctx       : in out Context;

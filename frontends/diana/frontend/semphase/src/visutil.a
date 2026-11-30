@@ -760,25 +760,39 @@ package body VISUTIL is
 
     ----------------------------------------------------------------
 
+    function SEQ_LENGTH (L: SEQ_TYPE) return NATURAL is
+	TEMP:  SEQ_TYPE := L;
+	COUNT: NATURAL := 0;
+    begin
+	while not IS_EMPTY(TEMP) loop
+	    COUNT := COUNT + 1;
+	    TEMP := TAIL(TEMP);
+	end loop;
+	return COUNT;
+    end SEQ_LENGTH;
+
+    ----------------------------------------------------------------
+
+    function TO_UPPER_CASE (A: STRING) return STRING is
+	A_WORK: STRING(1 .. A'LENGTH) := A;
+	MAGIC: constant := CHARACTER'POS('a') - CHARACTER'POS('A');
+    begin
+	for I in A_WORK'RANGE loop
+	    if A_WORK(I) in 'a' .. 'z' then
+		A_WORK(I) := CHARACTER'VAL(CHARACTER'POS(A_WORK(I)) - MAGIC);
+	    end if;
+	end loop;
+	return A_WORK;
+    end TO_UPPER_CASE;
+
+    ----------------------------------------------------------------
+
     function MAKE_USED_OP_FROM_STRING(STRING_NODE: TREE) return TREE is
-
-	function MAKE_UPPER_CASE (A: STRING) return STRING is
-            A_WORK: STRING(1 .. A'LENGTH) := A;
-            MAGIC: constant := CHARACTER'POS('a') - CHARACTER'POS('A');
-	begin
-            for I in A_WORK'RANGE loop
-                if A_WORK(I) in 'a' .. 'z' then
-                    A_WORK(I) := CHARACTER'VAL(CHARACTER'POS(A_WORK(I))-MAGIC);
-		end if;
-	    end loop;
-	    return A_WORK;
-	end MAKE_UPPER_CASE;
-
     begin -- Make_Used_Op_From_String
 	return MAKE_USED_OP
 		( LX_SRCPOS => D(LX_SRCPOS, STRING_NODE)
 		, LX_SYMREP
-			=> STORESYM(MAKE_UPPER_CASE(PRINTNAME
+			=> STORESYM(TO_UPPER_CASE(PRINTNAME
 					(D(LX_SYMREP,STRING_NODE)) )));
     end MAKE_USED_OP_FROM_STRING;
 

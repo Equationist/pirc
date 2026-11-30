@@ -852,7 +852,6 @@ package body DEFUTIL is
 
     function GET_BASE_TYPE(TYPE_SPEC_OR_EXP_OR_ID: TREE) return TREE is
 	TYPE_SPEC: TREE := TYPE_SPEC_OR_EXP_OR_ID;
-	TYPE_ID:   TREE;
     begin
 
 	-- get a type spec for the expression or id
@@ -924,21 +923,99 @@ package body DEFUTIL is
 
 
     function GET_BASE_PACKAGE(PACKAGE_ID: TREE) return TREE is
+	CUR: TREE := PACKAGE_ID;
 	UNIT_DESC: TREE;
 	BASE_ID: TREE;
     begin
-	if PACKAGE_ID = CONST_VOID or else KIND(PACKAGE_ID) /= DN_PACKAGE_ID then
-	    return PACKAGE_ID;
-	end if;
-	UNIT_DESC := D(SM_UNIT_DESC, PACKAGE_ID);
-	if KIND(UNIT_DESC) = DN_RENAMES_UNIT then
+	for HOPS in 1 .. 32 loop
+	    exit when CUR = CONST_VOID or else KIND(CUR) /= DN_PACKAGE_ID;
+	    UNIT_DESC := D(SM_UNIT_DESC, CUR);
+	    exit when UNIT_DESC = CONST_VOID or else KIND(UNIT_DESC) /= DN_RENAMES_UNIT;
 	    BASE_ID := GET_NAME_DEFN(D(AS_NAME, UNIT_DESC));
-	    if BASE_ID /= CONST_VOID then
-		return GET_BASE_PACKAGE(BASE_ID);
-	    end if;
-	end if;
-	return PACKAGE_ID;
+	    exit when BASE_ID = CONST_VOID;
+	    CUR := BASE_ID;
+	end loop;
+	return CUR;
     end GET_BASE_PACKAGE;
+
+    function IS_TASK_UNIT_ID(ID: TREE) return BOOLEAN is
+    begin
+	if ID = CONST_VOID then
+	    return FALSE;
+	elsif KIND(ID) = DN_TASK_BODY_ID then
+	    return TRUE;
+	elsif KIND(ID) in CLASS_TYPE_NAME
+	and then D(SM_TYPE_SPEC, ID) /= CONST_VOID
+	and then KIND(GET_BASE_TYPE(ID)) = DN_TASK_SPEC then
+	    return TRUE;
+	elsif KIND(ID) = DN_VARIABLE_ID
+	and then D(SM_OBJ_TYPE, ID) /= CONST_VOID then
+	    declare
+		OT: constant TREE := GET_BASE_TYPE(D(SM_OBJ_TYPE, ID));
+	    begin
+		return OT /= CONST_VOID and then KIND(OT) = DN_TASK_SPEC;
+	    end;
+	end if;
+	return FALSE;
+    end IS_TASK_UNIT_ID;
+
+    function IN_ENCLOSING_VISIBLE_PART(TARGET_REGION: TREE; H: H_TYPE) return BOOLEAN is
+	CUR_R: TREE := H.REGION_DEF;
+    begin
+	if CUR_R = CONST_VOID or else TARGET_REGION = CONST_VOID then
+	    return FALSE;
+	end if;
+	if H.IS_IN_SPEC and then TARGET_REGION = D(XD_SOURCE_NAME, CUR_R) then
+	    return TRUE;
+	end if;
+	while CUR_R /= CONST_VOID and then DB(XD_IS_IN_SPEC, CUR_R) loop
+	    CUR_R := D(XD_REGION_DEF, CUR_R);
+	    if CUR_R /= CONST_VOID and then TARGET_REGION = D(XD_SOURCE_NAME, CUR_R) then
+		return TRUE;
+	    end if;
+	end loop;
+	return FALSE;
+    end IN_ENCLOSING_VISIBLE_PART;
+
+    procedure WALK_COMP_LIST(COMP_LIST: TREE; MAX_DEPTH: NATURAL := 32) is
+	STOP: BOOLEAN := FALSE;
+
+	procedure REC(CL: TREE; DEPTH: NATURAL) is
+	    DL: SEQ_TYPE;
+	    IT: TREE;
+	    VP: TREE;
+	    VL: SEQ_TYPE;
+	    VN: TREE;
+	begin
+	    if STOP or else CL = CONST_VOID or else KIND(CL) /= DN_COMP_LIST or else DEPTH > MAX_DEPTH then
+		return;
+	    end if;
+	    if D(AS_DECL_S, CL) /= CONST_VOID then
+		DL := LIST(D(AS_DECL_S, CL));
+		while not IS_EMPTY(DL) and then not STOP loop
+		    POP(DL, IT);
+		    if KIND(IT) = DN_VARIABLE_DECL then
+			ON_DECL(IT, STOP);
+		    end if;
+		end loop;
+	    end if;
+	    if STOP then
+		return;
+	    end if;
+	    VP := D(AS_VARIANT_PART, CL);
+	    if VP /= CONST_VOID and then KIND(VP) = DN_VARIANT_PART and then D(AS_VARIANT_S, VP) /= CONST_VOID then
+		VL := LIST(D(AS_VARIANT_S, VP));
+		while not IS_EMPTY(VL) and then not STOP loop
+		    POP(VL, VN);
+		    if KIND(VN) = DN_VARIANT then
+			REC(D(AS_COMP_LIST, VN), DEPTH + 1);
+		    end if;
+		end loop;
+	    end if;
+	end REC;
+    begin
+	REC(COMP_LIST, 0);
+    end WALK_COMP_LIST;
 
     function CONTAINS_UNCOMPLETED_PRIVATE(TS: TREE; DEPTH: NATURAL := 0) return BOOLEAN is
 	BS: TREE;
@@ -946,12 +1023,7 @@ package body DEFUTIL is
 	if TS = CONST_VOID or else DEPTH > 6 then
 	    return FALSE;
 	end if;
-	BS := TS;
-	if KIND(BS) in CLASS_CONSTRAINED or else KIND(BS) in DN_ENUMERATION .. DN_FIXED then
-	    if D(SM_BASE_TYPE, BS) /= CONST_VOID then
-		BS := D(SM_BASE_TYPE, BS);
-	    end if;
-	end if;
+	BS := STRIP_TO_BASE_TYPE(TS);
 	if BS = CONST_VOID then
 	    return FALSE;
 	end if;
@@ -975,43 +1047,19 @@ package body DEFUTIL is
 	    return CONTAINS_UNCOMPLETED_PRIVATE(D(SM_COMP_TYPE, BS), DEPTH + 1);
 	elsif KIND(BS) = DN_RECORD then
 	    declare
-		function CL_HAS_UNCOMP(CL: TREE) return BOOLEAN is
-		    DL: SEQ_TYPE;
-		    IT: TREE;
-		    VP: TREE;
-		    VL: SEQ_TYPE;
-		    VN: TREE;
+		FOUND: BOOLEAN := FALSE;
+		procedure CHK(DECL: TREE; STOP: in out BOOLEAN) is
+		    NS: constant SEQ_TYPE := LIST(D(AS_SOURCE_NAME_S, DECL));
 		begin
-		    if CL = CONST_VOID or else KIND(CL) /= DN_COMP_LIST then return FALSE; end if;
-		    if D(AS_DECL_S, CL) /= CONST_VOID then
-			DL := LIST(D(AS_DECL_S, CL));
-			while not IS_EMPTY(DL) loop
-			    POP(DL, IT);
-			    if KIND(IT) = DN_VARIABLE_DECL then
-				declare
-				    NS: constant SEQ_TYPE := LIST(D(AS_SOURCE_NAME_S, IT));
-				begin
-				    if not IS_EMPTY(NS) and then CONTAINS_UNCOMPLETED_PRIVATE(D(SM_OBJ_TYPE, HEAD(NS)), DEPTH + 1) then
-					return TRUE;
-				    end if;
-				end;
-			    end if;
-			end loop;
+		    if not IS_EMPTY(NS) and then CONTAINS_UNCOMPLETED_PRIVATE(D(SM_OBJ_TYPE, HEAD(NS)), DEPTH + 1) then
+			FOUND := TRUE;
+			STOP := TRUE;
 		    end if;
-		    VP := D(AS_VARIANT_PART, CL);
-		    if VP /= CONST_VOID and then KIND(VP) = DN_VARIANT_PART and then D(AS_VARIANT_S, VP) /= CONST_VOID then
-			VL := LIST(D(AS_VARIANT_S, VP));
-			while not IS_EMPTY(VL) loop
-			    POP(VL, VN);
-			    if KIND(VN) = DN_VARIANT and then CL_HAS_UNCOMP(D(AS_COMP_LIST, VN)) then
-				return TRUE;
-			    end if;
-			end loop;
-		    end if;
-		    return FALSE;
-		end CL_HAS_UNCOMP;
+		end CHK;
+		procedure WALK_CL is new WALK_COMP_LIST(CHK);
 	    begin
-		return CL_HAS_UNCOMP(D(SM_COMP_LIST, BS));
+		WALK_CL(D(SM_COMP_LIST, BS));
+		return FOUND;
 	    end;
 	end if;
 	return FALSE;
@@ -1023,6 +1071,18 @@ package body DEFUTIL is
 	P2_1:  constant TREE := U_VAL(2);
 	REAL_ONE: TREE;
 	RES: TREE;
+
+	procedure SCALE_UP(VAL: in out TREE) is
+	begin
+	    for STEP in 1 .. 64 loop
+		exit when VAL = CONST_VOID or else not (VAL * P2_16 <= ACCURACY);
+		VAL := VAL * P2_16;
+	    end loop;
+	    for STEP in 1 .. 20 loop
+		exit when VAL = CONST_VOID or else not (VAL * P2_1 <= ACCURACY);
+		VAL := VAL * P2_1;
+	    end loop;
+	end SCALE_UP;
     begin
 	if ACCURACY = CONST_VOID or else KIND(ACCURACY) /= DN_REAL_VAL then
 	    return CONST_VOID;
@@ -1031,14 +1091,7 @@ package body DEFUTIL is
 	and then not (D(XD_NUMER, BASE_SMALL) <= U_VAL(0)) then
 	    RES := BASE_SMALL;
 	    if RES <= ACCURACY then
-		for STEP in 1 .. 64 loop
-		    exit when RES = CONST_VOID or else not (RES * P2_16 <= ACCURACY);
-		    RES := RES * P2_16;
-		end loop;
-		for STEP in 1 .. 20 loop
-		    exit when RES = CONST_VOID or else not (RES * P2_1 <= ACCURACY);
-		    RES := RES * P2_1;
-		end loop;
+		SCALE_UP(RES);
 	    end if;
 	    return RES;
 	end if;
@@ -1047,14 +1100,7 @@ package body DEFUTIL is
 	D(XD_DENOM, REAL_ONE, U_VAL(1));
 	RES := REAL_ONE;
 	if ACCURACY >= REAL_ONE then
-	    for STEP in 1 .. 64 loop
-		exit when RES = CONST_VOID or else not (RES * P2_16 <= ACCURACY);
-		RES := RES * P2_16;
-	    end loop;
-	    for STEP in 1 .. 20 loop
-		exit when RES = CONST_VOID or else not (RES * P2_1 <= ACCURACY);
-		RES := RES * P2_1;
-	    end loop;
+	    SCALE_UP(RES);
 	else
 	    for STEP in 1 .. 64 loop
 		exit when RES = CONST_VOID or else (RES / P2_16 <= ACCURACY);

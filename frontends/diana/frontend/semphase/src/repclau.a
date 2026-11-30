@@ -99,6 +99,20 @@ package body REPCLAU is
 	return TRUE;
     end CHECK_AND_RECORD_REP;
 
+    procedure CHECK_AND_RECORD_REP
+		( K      : REP_CLAUSE_KIND
+		; T      : TREE
+		; SRCPOS : TREE
+		; MSG    : STRING )
+    is
+    begin
+	if HAS_SEEN_REP(K, T) then
+	    ERROR(SRCPOS, MSG);
+	else
+	    RECORD_SEEN_REP(K, T);
+	end if;
+    end CHECK_AND_RECORD_REP;
+
     function SAFE_U_POS (V : TREE) return INTEGER is
     begin
 	if V = CONST_VOID then
@@ -115,25 +129,42 @@ package body REPCLAU is
 	DIFF, POW2 : TREE;
 	BITS : INTEGER := 1;
     begin
-	if SAFE_U_POS(V1 < U_VAL(0)) /= 0 then
+	if V1 < U_VAL(0) then
 	    DIFF := U_VAL(0) - V1;
-	    if SAFE_U_POS(V2 >= DIFF) /= 0 then
+	    if V2 >= DIFF then
 		DIFF := V2 + U_VAL(1);
 	    end if;
 	    POW2 := U_VAL(1);
-	    while SAFE_U_POS(POW2 < DIFF) /= 0 and then BITS < 64 loop
+	    while POW2 < DIFF and then BITS < 64 loop
 		POW2 := POW2 + POW2;
 		BITS := BITS + 1;
 	    end loop;
 	else
 	    POW2 := U_VAL(2);
-	    while SAFE_U_POS(POW2 <= V2) /= 0 and then BITS < 64 loop
+	    while POW2 <= V2 and then BITS < 64 loop
 		POW2 := POW2 + POW2;
 		BITS := BITS + 1;
 	    end loop;
 	end if;
 	return BITS;
     end MIN_DISCRETE_BITS;
+
+    function FIXED_RANGE_FITS_BITS
+		( LO_B, HI_B, SM : TREE
+		; BITS : INTEGER ) return BOOLEAN
+    is
+	use UARITH;
+	ZERO_R: constant TREE := SM * U_VAL(0);
+	LIM: TREE;
+    begin
+	if LO_B < ZERO_R then
+	    LIM := SM * (U_VAL(2) ** U_VAL(BITS - 1));
+	    return HI_B <= LIM and then (-LIM) <= LO_B;
+	else
+	    LIM := SM * (U_VAL(2) ** U_VAL(BITS));
+	    return HI_B <= LIM;
+	end if;
+    end FIXED_RANGE_FITS_BITS;
 
     function SAFE_IMPL_SIZE (TS : TREE) return TREE is
 	SZ : TREE;
@@ -161,6 +192,192 @@ package body REPCLAU is
 	end if;
 	return 0;
     end GET_IMPL_SIZE_BITS;
+
+    procedure ARRAY_ELEMENT_COUNT
+		( ARR_SUB    : TREE
+		; TOT_EL     : out TREE
+		; ALL_STATIC : out BOOLEAN )
+    is
+	use UARITH;
+	IL: SEQ_TYPE := LIST(D(SM_INDEX_SUBTYPE_S, ARR_SUB));
+	IT, RNG, V1, V2: TREE;
+	TOTAL: TREE := U_VAL(1);
+	STATIC_OK: BOOLEAN := TRUE;
+    begin
+	while not IS_EMPTY(IL) loop
+	    POP(IL, IT);
+	    if KIND(IT) in DN_ENUMERATION .. DN_INTEGER
+	    and then D(SM_RANGE, IT) /= CONST_VOID
+	    and then KIND(D(SM_RANGE, IT)) = DN_RANGE then
+		RNG := D(SM_RANGE, IT);
+		V1 := GET_STATIC_VALUE(D(AS_EXP1, RNG));
+		V2 := GET_STATIC_VALUE(D(AS_EXP2, RNG));
+		if V1 = CONST_VOID or else V2 = CONST_VOID then
+		    STATIC_OK := FALSE;
+		elsif V1 <= V2 then
+		    TOTAL := TOTAL * (V2 - V1 + U_VAL(1));
+		else
+		    TOTAL := U_VAL(0);
+		end if;
+	    else
+		STATIC_OK := FALSE;
+	    end if;
+	end loop;
+	TOT_EL := TOTAL;
+	ALL_STATIC := STATIC_OK;
+    end ARRAY_ELEMENT_COUNT;
+
+    function PACKED_ARRAY_ELEM_BITS
+		( ARR_BASE, COMP_T : TREE
+		; RAW_BITS : INTEGER ) return INTEGER
+    is
+	EL_BITS: INTEGER := RAW_BITS;
+	IS_PACKED_BOOL: BOOLEAN := FALSE;
+	CUR_AT: TREE := ARR_BASE;
+    begin
+	-- Backend stores array elements byte-aligned except 1-bit packed Boolean arrays (pragma PACK).
+	if EL_BITS = 1 and then IS_BOOLEAN_TYPE(COMP_T) then
+	    while CUR_AT /= CONST_VOID loop
+		if KIND(CUR_AT) = DN_ARRAY and then DB(SM_IS_PACKED, CUR_AT) then
+		    IS_PACKED_BOOL := TRUE;
+		    exit;
+		elsif KIND(CUR_AT) = DN_ARRAY and then D(SM_DERIVED, CUR_AT) /= CONST_VOID then
+		    CUR_AT := GET_BASE_STRUCT(D(SM_DERIVED, CUR_AT));
+		else
+		    exit;
+		end if;
+	    end loop;
+	end if;
+	if not IS_PACKED_BOOL then
+	    if EL_BITS < 8 then
+		EL_BITS := 8;
+	    elsif EL_BITS <= INTEGER'LAST - 7 then
+		EL_BITS := ((EL_BITS + 7) / 8) * 8;
+	    end if;
+	end if;
+	return EL_BITS;
+    end PACKED_ARRAY_ELEM_BITS;
+
+    function MIN_COMP_BITS
+		( CT_IN                : TREE
+		; HONOR_EXPLICIT_SIZE  : BOOLEAN := FALSE
+		; HONOR_BASE_IMPL_SIZE : BOOLEAN := FALSE ) return INTEGER
+    is
+	use UARITH;
+	CT: TREE := CT_IN;
+	BT: TREE;
+    begin
+	if CT = CONST_VOID then return 1; end if;
+	if KIND(CT) = DN_SUBTYPE_INDICATION then
+	    CT := D(SM_TYPE_SPEC, CT);
+	end if;
+	CT := UNWRAP_FULL_TYPE_SPEC(CT);
+	if CT = CONST_VOID then return 1; end if;
+	BT := GET_BASE_STRUCT(CT);
+	if BT = CONST_VOID then return 1; end if;
+	if KIND(CT) = DN_CONSTRAINED_ARRAY then
+	    declare
+		TOT_EL: TREE;
+		ALL_ST: BOOLEAN;
+		COMP_T: constant TREE := D(SM_COMP_TYPE, BT);
+		EL_BITS: INTEGER := 8;
+	    begin
+		ARRAY_ELEMENT_COUNT(CT, TOT_EL, ALL_ST);
+		if not ALL_ST then return 1; end if;
+		if COMP_T /= CONST_VOID then
+		    EL_BITS := PACKED_ARRAY_ELEM_BITS(BT, COMP_T, MIN_COMP_BITS(COMP_T, HONOR_EXPLICIT_SIZE));
+		end if;
+		return SAFE_U_POS(TOT_EL * U_VAL(EL_BITS));
+	    end;
+	elsif KIND(CT) = DN_RECORD or else KIND(CT) = DN_CONSTRAINED_RECORD then
+	    declare
+		EX_REC: constant INTEGER := GET_REC_EXTENT(BT);
+	    begin
+		if EX_REC > 0 then
+		    return EX_REC;
+		end if;
+		if KIND(CT) = DN_RECORD and then D(SM_SIZE, CT) /= CONST_VOID
+		and then KIND(D(SM_SIZE, CT)) = DN_NUM_VAL then
+		    return SAFE_U_POS(D(SM_SIZE, CT));
+		end if;
+		return 1;
+	    end;
+	elsif KIND(CT) in DN_ENUMERATION .. DN_INTEGER then
+	    declare
+		CRNG: constant TREE := D(SM_RANGE, CT);
+		V1, V2: TREE;
+	    begin
+		if HONOR_EXPLICIT_SIZE
+		and then HAS_SEEN_REP(RC_SIZE, CT)
+		and then D(CD_IMPL_SIZE, CT) /= CONST_VOID
+		and then KIND(D(CD_IMPL_SIZE, CT)) = DN_NUM_VAL then
+		    return SAFE_U_POS(D(CD_IMPL_SIZE, CT));
+		elsif HONOR_BASE_IMPL_SIZE
+		and then D(SM_BASE_TYPE, CT) = CT
+		and then SAFE_IMPL_SIZE(CT) /= CONST_VOID then
+		    return SAFE_U_POS(SAFE_IMPL_SIZE(CT));
+		end if;
+		if KIND(CT) = DN_ENUMERATION then
+		    declare
+			LITS: SEQ_TYPE := LIST(D(SM_LITERAL_S, BT));
+			LIT: TREE;
+			FIRST_R, LAST_R: TREE := CONST_VOID;
+			HAS_REP: BOOLEAN := FALSE;
+		    begin
+			while not IS_EMPTY(LITS) loop
+			    POP(LITS, LIT);
+			    if D(SM_REP, LIT) /= CONST_VOID and then KIND(D(SM_REP, LIT)) = DN_NUM_VAL then
+				HAS_REP := TRUE;
+				if FIRST_R = CONST_VOID then FIRST_R := D(SM_REP, LIT); end if;
+				LAST_R := D(SM_REP, LIT);
+			    end if;
+			end loop;
+			if HAS_REP and then FIRST_R /= CONST_VOID and then LAST_R /= CONST_VOID then
+			    return MIN_DISCRETE_BITS(FIRST_R, LAST_R);
+			end if;
+		    end;
+		end if;
+		if CRNG /= CONST_VOID and then KIND(CRNG) = DN_RANGE then
+		    V1 := GET_STATIC_VALUE(D(AS_EXP1, CRNG));
+		    V2 := GET_STATIC_VALUE(D(AS_EXP2, CRNG));
+		    if V1 /= CONST_VOID and then V2 /= CONST_VOID and then V1 <= V2 then
+			return MIN_DISCRETE_BITS(V1, V2);
+		    end if;
+		end if;
+		if KIND(CT) = DN_INTEGER and then SAFE_IMPL_SIZE(CT) /= CONST_VOID then
+		    return SAFE_U_POS(SAFE_IMPL_SIZE(CT));
+		end if;
+		return 1;
+	    end;
+	elsif KIND(CT) = DN_FLOAT then
+	    if SAFE_IMPL_SIZE(CT) /= CONST_VOID then
+		return SAFE_U_POS(SAFE_IMPL_SIZE(CT));
+	    else
+		return 32;
+	    end if;
+	elsif KIND(CT) = DN_FIXED then
+	    if HONOR_EXPLICIT_SIZE and then SAFE_IMPL_SIZE(CT) /= CONST_VOID then
+		return SAFE_U_POS(SAFE_IMPL_SIZE(CT));
+	    else
+		return 1;
+	    end if;
+	elsif KIND(CT) = DN_ACCESS or else KIND(CT) = DN_CONSTRAINED_ACCESS then
+	    if KIND(BT) = DN_ACCESS and then D(SM_SIZE, BT) /= CONST_VOID
+	    and then KIND(D(SM_SIZE, BT)) = DN_NUM_VAL then
+		return SAFE_U_POS(D(SM_SIZE, BT));
+	    else
+		return 64;
+	    end if;
+	elsif KIND(CT) = DN_TASK_SPEC then
+	    if D(SM_SIZE, CT) /= CONST_VOID and then KIND(D(SM_SIZE, CT)) = DN_NUM_VAL then
+		return SAFE_U_POS(D(SM_SIZE, CT));
+	    else
+		return 64;
+	    end if;
+	else
+	    return 1;
+	end if;
+    end MIN_COMP_BITS;
 
     procedure CHECK_TYPE_IN_CURRENT_REGION(ID: TREE; SRCPOS: TREE; H: H_TYPE) is
 	DEF: TREE;
@@ -265,43 +482,19 @@ package body REPCLAU is
 		end;
 	    end if;
 	    declare
-		function CL_NONSTAT(CL: TREE) return BOOLEAN is
-		    DL: SEQ_TYPE;
-		    IT: TREE;
-		    VP: TREE;
-		    VL: SEQ_TYPE;
-		    VN: TREE;
+		FOUND: BOOLEAN := FALSE;
+		procedure CHK(DECL: TREE; STOP: in out BOOLEAN) is
+		    NS: constant SEQ_TYPE := LIST(D(AS_SOURCE_NAME_S, DECL));
 		begin
-		    if CL = CONST_VOID or else KIND(CL) /= DN_COMP_LIST then return FALSE; end if;
-		    if D(AS_DECL_S, CL) /= CONST_VOID then
-			DL := LIST(D(AS_DECL_S, CL));
-			while not IS_EMPTY(DL) loop
-			    POP(DL, IT);
-			    if KIND(IT) = DN_VARIABLE_DECL then
-				declare
-				    NS: constant SEQ_TYPE := LIST(D(AS_SOURCE_NAME_S, IT));
-				begin
-				    if not IS_EMPTY(NS) and then HAS_NONSTATIC_CONSTRAINT(D(SM_OBJ_TYPE, HEAD(NS)), DEPTH + 1) then
-					return TRUE;
-				    end if;
-				end;
-			    end if;
-			end loop;
+		    if not IS_EMPTY(NS) and then HAS_NONSTATIC_CONSTRAINT(D(SM_OBJ_TYPE, HEAD(NS)), DEPTH + 1) then
+			FOUND := TRUE;
+			STOP := TRUE;
 		    end if;
-		    VP := D(AS_VARIANT_PART, CL);
-		    if VP /= CONST_VOID and then KIND(VP) = DN_VARIANT_PART and then D(AS_VARIANT_S, VP) /= CONST_VOID then
-			VL := LIST(D(AS_VARIANT_S, VP));
-			while not IS_EMPTY(VL) loop
-			    POP(VL, VN);
-			    if KIND(VN) = DN_VARIANT and then CL_NONSTAT(D(AS_COMP_LIST, VN)) then
-				return TRUE;
-			    end if;
-			end loop;
-		    end if;
-		    return FALSE;
-		end CL_NONSTAT;
+		end CHK;
+		procedure WALK_CL is new WALK_COMP_LIST(CHK);
 	    begin
-		return CL_NONSTAT(D(SM_COMP_LIST, TS));
+		WALK_CL(D(SM_COMP_LIST, TS));
+		return FOUND;
 	    end;
 	elsif KIND(TS) in CLASS_PRIVATE_SPEC and then D(SM_TYPE_SPEC, TS) /= CONST_VOID then
 	    return HAS_NONSTATIC_CONSTRAINT(D(SM_TYPE_SPEC, TS), DEPTH + 1);
@@ -380,16 +573,7 @@ package body REPCLAU is
 	D(AS_NAME, ATTRIBUTE, PREFIX);
 	D(SM_EXP_TYPE, ATTRIBUTE, CONST_VOID);
 	-- LRM 13.1(3): representation clause must be in same declarative part as entity
-	declare
-	    PFX_CHK: TREE := PREFIX;
-	begin
-	    if PFX_CHK /= CONST_VOID and then KIND(PFX_CHK) = DN_SELECTED then
-		PFX_CHK := D(AS_DESIGNATOR, PFX_CHK);
-	    end if;
-	    if PFX_CHK /= CONST_VOID and then KIND(PFX_CHK) = DN_USED_NAME_ID then
-		CHECK_TYPE_IN_CURRENT_REGION(D(SM_DEFN, PFX_CHK), D(LX_SRCPOS, PREFIX), H);
-	    end if;
-	end;
+	CHECK_TYPE_IN_CURRENT_REGION(GET_NAME_DEFN(PREFIX), D(LX_SRCPOS, PREFIX), H);
 	EVAL_EXP_TYPES(EXP, TYPESET);
 	if ATTRIBUTE_ID /= CONST_VOID then
             case DEFINED_ATTRIBUTES'VAL(DI(XD_POS,ATTRIBUTE_ID)) is
@@ -401,7 +585,7 @@ package body REPCLAU is
 		    STATIC_VALUE := GET_STATIC_VALUE(EXP);
 		    if STATIC_VALUE = CONST_VOID then
                         ERROR(D(LX_SRCPOS,EXP), "Static expression required");
-		    elsif SAFE_U_POS(UARITH."<"(STATIC_VALUE, UARITH.U_VAL(0))) /= 0 then
+		    elsif UARITH."<"(STATIC_VALUE, UARITH.U_VAL(0)) then
 			ERROR(D(LX_SRCPOS,EXP), "Size must be non-negative");
 		    end if;
 		end if;
@@ -411,21 +595,12 @@ package body REPCLAU is
 		end if;
 		-- LRM 13.1(4): length clause cannot be given for a subtype declared by a subtype_declaration
 		declare
-		    PFX_N: TREE := PREFIX;
-		    PFX_D: TREE := CONST_VOID;
+		    PFX_D: constant TREE := GET_NAME_DEFN(PREFIX);
 		begin
-		    if PFX_N /= CONST_VOID and then KIND(PFX_N) = DN_SELECTED then
-			PFX_N := D(AS_DESIGNATOR, PFX_N);
-		    end if;
-		    if PFX_N /= CONST_VOID and then KIND(PFX_N) = DN_USED_NAME_ID then
-			PFX_D := D(SM_DEFN, PFX_N);
-		    end if;
 		    if PFX_D /= CONST_VOID and then KIND(PFX_D) = DN_SUBTYPE_ID then
 			ERROR(D(LX_SRCPOS, PREFIX), "Size clause not allowed for subtype");
 		    elsif PFX_D /= CONST_VOID and then KIND(PFX_D) in CLASS_TYPE_NAME
-		    and then D(SM_TYPE_SPEC, PFX_D) /= CONST_VOID
-		    and then KIND(D(SM_TYPE_SPEC, PFX_D)) = DN_INCOMPLETE
-		    and then D(XD_FULL_TYPE_SPEC, D(SM_TYPE_SPEC, PFX_D)) = CONST_VOID then
+		    and then IS_UNCOMPLETED_INCOMPLETE(D(SM_TYPE_SPEC, PFX_D)) then
 			ERROR(D(LX_SRCPOS, PREFIX), "Size clause not allowed for incomplete type");
 		    end if;
 		end;
@@ -443,7 +618,7 @@ package body REPCLAU is
 		    end loop;
 		    if KIND(UNDER_T) in CLASS_SCALAR then
 		        -- LRM 13.2(6): reject 'SIZE smaller than minimum bits required for scalar subtype
-		        if STATIC_VALUE /= CONST_VOID and then SAFE_U_POS(UARITH."<"(STATIC_VALUE, UARITH.U_VAL(0))) = 0 then
+		        if STATIC_VALUE /= CONST_VOID and then not UARITH."<"(STATIC_VALUE, UARITH.U_VAL(0)) then
 			    declare
 			        use UARITH;
 			        PFX_SUB: TREE := D(SM_TYPE_SPEC, GET_NAME_DEFN(PREFIX));
@@ -491,14 +666,14 @@ package body REPCLAU is
 						end;
 					    end if;
 					    REQ_BITS := MIN_DISCRETE_BITS(V1, V2);
-					    if SAFE_U_POS(STATIC_VALUE < U_VAL(REQ_BITS)) /= 0 then
+					    if STATIC_VALUE < U_VAL(REQ_BITS) then
 					        ERROR(D(LX_SRCPOS, EXP), "Size too small for type");
 					    end if;
 				        end if;
 				    end if;
 			        elsif PFX_SUB /= CONST_VOID and then KIND(PFX_SUB) = DN_FLOAT then
 				    if SAFE_IMPL_SIZE(UNDER_T) /= CONST_VOID
-				    and then SAFE_U_POS(STATIC_VALUE < SAFE_IMPL_SIZE(UNDER_T)) /= 0 then
+				    and then STATIC_VALUE < SAFE_IMPL_SIZE(UNDER_T) then
 					ERROR(D(LX_SRCPOS, EXP), "Size too small for floating point type");
 				    end if;
 			        elsif PFX_SUB /= CONST_VOID and then KIND(PFX_SUB) = DN_FIXED then
@@ -510,29 +685,14 @@ package body REPCLAU is
 					    V1 := GET_STATIC_VALUE(D(AS_EXP1, RNG));
 					    V2 := GET_STATIC_VALUE(D(AS_EXP2, RNG));
 					    if V1 /= CONST_VOID and then V2 /= CONST_VOID and then V1 <= V2 then
-						declare
-						    ZERO_R: constant TREE := SM * U_VAL(0);
-						    IS_NEG: constant BOOLEAN := (SAFE_U_POS(V1 < ZERO_R) /= 0);
-						begin
-						    REQ_BITS := 1;
-						    if IS_NEG then
-							while REQ_BITS < 64
-							and then (not (V2 <= SM * (U_VAL(2) ** U_VAL(REQ_BITS - 1)))
-								  or else not (-(SM * (U_VAL(2) ** U_VAL(REQ_BITS - 1))) <= V1))
-							loop
-							    REQ_BITS := REQ_BITS + 1;
-							end loop;
-						    else
-							while REQ_BITS < 64
-							and then not (V2 <= SM * (U_VAL(2) ** U_VAL(REQ_BITS)))
-							loop
-							    REQ_BITS := REQ_BITS + 1;
-							end loop;
-						    end if;
-						    if SAFE_U_POS(STATIC_VALUE < U_VAL(REQ_BITS)) /= 0 then
-							ERROR(D(LX_SRCPOS, EXP), "Size too small for fixed point type");
-						    end if;
-						end;
+						REQ_BITS := 1;
+						while REQ_BITS < 64
+						and then not FIXED_RANGE_FITS_BITS(V1, V2, SM, REQ_BITS) loop
+						    REQ_BITS := REQ_BITS + 1;
+						end loop;
+						if STATIC_VALUE < U_VAL(REQ_BITS) then
+						    ERROR(D(LX_SRCPOS, EXP), "Size too small for fixed point type");
+						end if;
 					    end if;
 					end if;
 				    end;
@@ -562,7 +722,7 @@ package body REPCLAU is
 			    end if;
 		        end if;
 		    elsif KIND(PREFIX_TYPE) = DN_ACCESS then
-		        if STATIC_VALUE /= CONST_VOID and then SAFE_U_POS(UARITH."<"(STATIC_VALUE, UARITH.U_VAL(64))) /= 0 then
+		        if STATIC_VALUE /= CONST_VOID and then UARITH."<"(STATIC_VALUE, UARITH.U_VAL(64)) then
 			    ERROR(D(LX_SRCPOS, EXP), "Size too small for access type");
 		        else
 			    D(SM_SIZE, PREFIX_TYPE, STATIC_VALUE);
@@ -575,96 +735,19 @@ package body REPCLAU is
 			begin
 			    if PFX_SUB /= CONST_VOID and then KIND(PFX_SUB) = DN_CONSTRAINED_ARRAY then
 				declare
-				    IS_N: constant TREE := D(SM_INDEX_SUBTYPE_S, PFX_SUB);
-				    IL: SEQ_TYPE := LIST(IS_N);
-				    IT: TREE;
-				    RNG: TREE;
-				    V1, V2: TREE;
-				    TOT_EL: TREE := U_VAL(1);
-				    HAS_NONSTAT: BOOLEAN := FALSE;
+				    TOT_EL: TREE;
+				    ALL_STAT: BOOLEAN;
 				    COMP_T: constant TREE := D(SM_COMP_TYPE, PREFIX_TYPE);
-				    COMP_BITS: INTEGER := 8;
+				    COMP_BITS: INTEGER;
 				begin
-				    while not IS_EMPTY(IL) loop
-					POP(IL, IT);
-					RNG := D(SM_RANGE, IT);
-					if RNG /= CONST_VOID and then KIND(RNG) = DN_RANGE then
-					    V1 := GET_STATIC_VALUE(D(AS_EXP1, RNG));
-					    V2 := GET_STATIC_VALUE(D(AS_EXP2, RNG));
-					    if V1 = CONST_VOID or else V2 = CONST_VOID then
-						HAS_NONSTAT := TRUE;
-					    elsif V1 <= V2 then
-						TOT_EL := TOT_EL * (V2 - V1 + U_VAL(1));
-					    else
-						TOT_EL := U_VAL(0);
-					    end if;
-					else
-					    HAS_NONSTAT := TRUE;
-					end if;
-				    end loop;
-				    if HAS_NONSTAT or else HAS_NONSTATIC_CONSTRAINT(COMP_T) then
+				    ARRAY_ELEMENT_COUNT(PFX_SUB, TOT_EL, ALL_STAT);
+				    if not ALL_STAT or else HAS_NONSTATIC_CONSTRAINT(COMP_T) then
 					ERROR(D(LX_SRCPOS, PREFIX), "Size clause not allowed for array with non-static bounds");
 				    elsif STATIC_VALUE /= CONST_VOID and then COMP_T /= CONST_VOID then
-					if KIND(COMP_T) in DN_ENUMERATION .. DN_INTEGER then
-					    declare
-						CRNG: constant TREE := D(SM_RANGE, COMP_T);
-						CSZ: TREE := CONST_VOID;
-						CV1, CV2: TREE;
-					    begin
-						if HAS_SEEN_REP(RC_SIZE, COMP_T) then
-						    CSZ := D(CD_IMPL_SIZE, COMP_T);
-						end if;
-						if CSZ /= CONST_VOID and then KIND(CSZ) = DN_NUM_VAL then
-						    COMP_BITS := SAFE_U_POS(CSZ);
-						elsif CRNG /= CONST_VOID and then KIND(CRNG) = DN_RANGE then
-						    CV1 := GET_STATIC_VALUE(D(AS_EXP1, CRNG));
-						    CV2 := GET_STATIC_VALUE(D(AS_EXP2, CRNG));
-						    if CV1 /= CONST_VOID and then CV2 /= CONST_VOID
-						    and then SAFE_U_POS(CV1 <= CV2) /= 0 then
-							COMP_BITS := MIN_DISCRETE_BITS(CV1, CV2);
-						    elsif KIND(COMP_T) = DN_ENUMERATION then
-							COMP_BITS := 1;
-						    elsif SAFE_IMPL_SIZE(COMP_T) /= CONST_VOID then
-							COMP_BITS := SAFE_U_POS(SAFE_IMPL_SIZE(COMP_T));
-						    end if;
-						elsif KIND(COMP_T) = DN_ENUMERATION then
-						    COMP_BITS := 1;
-						elsif SAFE_IMPL_SIZE(COMP_T) /= CONST_VOID then
-						    COMP_BITS := SAFE_U_POS(SAFE_IMPL_SIZE(COMP_T));
-						end if;
-					    end;
-					elsif KIND(COMP_T) in CLASS_SCALAR and then SAFE_IMPL_SIZE(COMP_T) /= CONST_VOID then
-					    COMP_BITS := SAFE_U_POS(SAFE_IMPL_SIZE(COMP_T));
-					end if;
-					-- Backend stores array elements at byte granularity (min 8 bits/elem),
-					-- except 1-bit packed Boolean arrays (pragma PACK); reject unsupported
-					-- sub-byte array 'Size clauses per LRM 13.1(10)/13.2(5).
-					declare
-					    IS_PACKED_BOOL: BOOLEAN := FALSE;
-					    CUR_BT: TREE := GET_BASE_STRUCT(COMP_T);
-					begin
-					    if DB(SM_IS_PACKED, PREFIX_TYPE) and then COMP_BITS = 1 then
-						while CUR_BT /= CONST_VOID loop
-						    if CUR_BT = PREDEFINED_BOOLEAN then
-							IS_PACKED_BOOL := TRUE;
-							exit;
-						    elsif KIND(CUR_BT) = DN_ENUMERATION
-						    and then D(SM_DERIVED, CUR_BT) /= CONST_VOID then
-							CUR_BT := GET_BASE_STRUCT(D(SM_DERIVED, CUR_BT));
-						    else
-							exit;
-						    end if;
-						end loop;
-					    end if;
-					    if not IS_PACKED_BOOL then
-						if COMP_BITS < 8 then
-						    COMP_BITS := 8;
-						elsif COMP_BITS <= INTEGER'LAST - 7 then
-						    COMP_BITS := ((COMP_BITS + 7) / 8) * 8;
-						end if;
-					    end if;
-					end;
-					if SAFE_U_POS(STATIC_VALUE < TOT_EL * U_VAL(COMP_BITS)) /= 0 then
+					COMP_BITS := PACKED_ARRAY_ELEM_BITS
+						( PREFIX_TYPE, COMP_T
+						, MIN_COMP_BITS(COMP_T, HONOR_EXPLICIT_SIZE => TRUE) );
+					if STATIC_VALUE < TOT_EL * U_VAL(COMP_BITS) then
 					    ERROR(D(LX_SRCPOS, EXP), "Size too small for array type");
 					end if;
 				    end if;
@@ -690,7 +773,7 @@ package body REPCLAU is
 				    IT: TREE;
 				    NS: SEQ_TYPE;
 				    SN: TREE;
-				    CT: TREE;
+				    CBITS: INTEGER;
 				begin
 				    while not IS_EMPTY(DL) loop
 					POP(DL, IT);
@@ -698,40 +781,14 @@ package body REPCLAU is
 					    NS := LIST(D(AS_SOURCE_NAME_S, IT));
 					    while not IS_EMPTY(NS) loop
 						POP(NS, SN);
-						CT := D(SM_OBJ_TYPE, SN);
-						if CT /= CONST_VOID and then KIND(CT) in DN_ENUMERATION .. DN_INTEGER then
-						    declare
-							CBT: constant TREE := D(SM_BASE_TYPE, CT);
-							CRNG: constant TREE := D(SM_RANGE, CT);
-							CBITS: INTEGER := 1;
-							V1, V2: TREE;
-						    begin
-							if CBT = CT and then SAFE_IMPL_SIZE(CT) /= CONST_VOID then
-							    CBITS := SAFE_U_POS(SAFE_IMPL_SIZE(CT));
-							elsif CRNG /= CONST_VOID and then KIND(CRNG) = DN_RANGE then
-							    V1 := GET_STATIC_VALUE(D(AS_EXP1, CRNG));
-							    V2 := GET_STATIC_VALUE(D(AS_EXP2, CRNG));
-							    if V1 /= CONST_VOID and then V2 /= CONST_VOID
-							    and then SAFE_U_POS(V1 <= V2) /= 0 then
-								CBITS := MIN_DISCRETE_BITS(V1, V2);
-							    end if;
-							end if;
-							if CBITS >= INTEGER'LAST - MIN_BITS then
-							    MIN_BITS := INTEGER'LAST;
-							else
-							    MIN_BITS := MIN_BITS + CBITS;
-							end if;
-						    end;
-						elsif CT /= CONST_VOID and then KIND(CT) = DN_FLOAT then
-						    if 32 >= INTEGER'LAST - MIN_BITS then
-							MIN_BITS := INTEGER'LAST;
-						    else
-							MIN_BITS := MIN_BITS + 32;
-						    end if;
+						CBITS := MIN_COMP_BITS
+							( D(SM_OBJ_TYPE, SN)
+							, HONOR_EXPLICIT_SIZE => TRUE
+							, HONOR_BASE_IMPL_SIZE => TRUE );
+						if CBITS >= INTEGER'LAST - MIN_BITS then
+						    MIN_BITS := INTEGER'LAST;
 						else
-						    if MIN_BITS < INTEGER'LAST then
-							MIN_BITS := MIN_BITS + 1;
-						    end if;
+						    MIN_BITS := MIN_BITS + CBITS;
 						end if;
 					    end loop;
 					end if;
@@ -742,7 +799,7 @@ package body REPCLAU is
 				MIN_BITS := GET_REC_EXTENT(PREFIX_TYPE);
 			    end if;
 			    if STATIC_VALUE /= CONST_VOID and then MIN_BITS > 0
-			    and then SAFE_U_POS(STATIC_VALUE < U_VAL(MIN_BITS)) /= 0 then
+			    and then STATIC_VALUE < U_VAL(MIN_BITS) then
 				ERROR(D(LX_SRCPOS, EXP), "Size too small for record type");
 			    end if;
 			    D(SM_SIZE, PREFIX_TYPE, STATIC_VALUE);
@@ -790,11 +847,10 @@ package body REPCLAU is
                             , "Must be fixed point type");
 		else
 		    declare
-			OK_SM: constant BOOLEAN := CHECK_AND_RECORD_REP(
-			    RC_SMALL, PREFIX_TYPE, D(LX_SRCPOS, ATTRIBUTE), "Duplicate Small clause");
-			PFX_SUB_SM: TREE := UNWRAP_FULL_TYPE_SPEC(D(SM_TYPE_SPEC, GET_NAME_DEFN(PREFIX)));
+			PFX_SUB_SM: constant TREE := UNWRAP_FULL_TYPE_SPEC(D(SM_TYPE_SPEC, GET_NAME_DEFN(PREFIX)));
 			ACC_NODE: TREE;
 		    begin
+			CHECK_AND_RECORD_REP(RC_SMALL, PREFIX_TYPE, D(LX_SRCPOS, ATTRIBUTE), "Duplicate Small clause");
 			if PFX_SUB_SM /= CONST_VOID and then KIND(PFX_SUB_SM) = DN_FIXED
 			and then D(SM_ACCURACY, PFX_SUB_SM) /= CONST_VOID then
 			    ACC_NODE := D(SM_ACCURACY, PFX_SUB_SM);
@@ -855,26 +911,10 @@ package body REPCLAU is
 				and then CUR_BITS > 0 and then CUR_BITS < 64 then
 				    -- LRM 13.2 (13_1_5-10): if 'Size was already specified, re-verify
 				    -- that the declared range fits in that Size with the new 'Small.
-				    declare
-					ZERO_R: constant TREE := STATIC_VALUE * U_VAL(0);
-					IS_SGN: constant BOOLEAN := SAFE_U_POS(LO_B < ZERO_R) /= 0;
-					LIM: TREE;
-				    begin
-					if IS_SGN then
-					    LIM := U_VAL(2) ** U_VAL(CUR_BITS - 1);
-					    if not (HI_B <= STATIC_VALUE * LIM
-						and then -(STATIC_VALUE * LIM) <= LO_B) then
-						ERROR(D(LX_SRCPOS, EXP),
-						      "Fixed point range does not fit in specified Size for this Small");
-					    end if;
-					else
-					    LIM := U_VAL(2) ** U_VAL(CUR_BITS);
-					    if not (HI_B <= STATIC_VALUE * LIM) then
-						ERROR(D(LX_SRCPOS, EXP),
-						      "Fixed point range does not fit in specified Size for this Small");
-					    end if;
-					end if;
-				    end;
+				    if not FIXED_RANGE_FITS_BITS(LO_B, HI_B, STATIC_VALUE, CUR_BITS) then
+					ERROR(D(LX_SRCPOS, EXP),
+					      "Fixed point range does not fit in specified Size for this Small");
+				    end if;
 				end if;
 			    end if;
 			    D(SM_VALUE, D(AS_EXP1, D(SM_RANGE,PREFIX_TYPE))
@@ -915,21 +955,15 @@ package body REPCLAU is
 	    return;
 	end if;
 	declare
-	    SN_CHK: TREE := SIMPLE_NAME;
-	    OK_EN: BOOLEAN;
+	    SN_D: constant TREE := GET_NAME_DEFN(SIMPLE_NAME);
 	begin
-	    if SN_CHK /= CONST_VOID and then KIND(SN_CHK) = DN_SELECTED then
-		SN_CHK := D(AS_DESIGNATOR, SN_CHK);
+	    if SN_D /= CONST_VOID and then KIND(SN_D) = DN_SUBTYPE_ID then
+		ERROR(D(LX_SRCPOS, SIMPLE_NAME), "Enumeration representation clause not allowed for subtype");
+	    else
+		CHECK_TYPE_IN_CURRENT_REGION(SN_D, D(LX_SRCPOS, SIMPLE_NAME), H);
 	    end if;
-	    if SN_CHK /= CONST_VOID and then KIND(SN_CHK) = DN_USED_NAME_ID then
-		if D(SM_DEFN, SN_CHK) /= CONST_VOID and then KIND(D(SM_DEFN, SN_CHK)) = DN_SUBTYPE_ID then
-		    ERROR(D(LX_SRCPOS, SIMPLE_NAME), "Enumeration representation clause not allowed for subtype");
-		else
-		    CHECK_TYPE_IN_CURRENT_REGION(D(SM_DEFN, SN_CHK), D(LX_SRCPOS, SIMPLE_NAME), H);
-		end if;
-	    end if;
-	    OK_EN := CHECK_AND_RECORD_REP(RC_ENUM, ENUM_TYPE, D(LX_SRCPOS, SIMPLE_NAME),
-					  "Duplicate enumeration representation clause");
+	    CHECK_AND_RECORD_REP(RC_ENUM, ENUM_TYPE, D(LX_SRCPOS, SIMPLE_NAME),
+				 "Duplicate enumeration representation clause");
 	end;
 
 	-- (just in case it doesn't resolve)
@@ -1191,13 +1225,9 @@ package body REPCLAU is
 	    NAME_TYPE := GET_BASE_TYPE(NAME_ID);
 	    RECORD_DEF := GET_DEF(HEAD(DEFSET));
 	    CHECK_TYPE_IN_CURRENT_REGION(NAME_ID, D(LX_SRCPOS, SIMPLE_NAME), H);
-	    declare
-		OK_REC: constant BOOLEAN := CHECK_AND_RECORD_REP(
-		    RC_RECORD, NAME_TYPE, D(LX_SRCPOS, SIMPLE_NAME),
-		    "Duplicate record representation clause");
-	    begin
-		null;
-	    end;
+	    CHECK_AND_RECORD_REP(
+		RC_RECORD, NAME_TYPE, D(LX_SRCPOS, SIMPLE_NAME),
+		"Duplicate record representation clause");
 	end if;
 	SIMPLE_NAME := MAKE_USED_NAME_ID_FROM_OBJECT (SIMPLE_NAME);
 	D(SM_DEFN, SIMPLE_NAME, NAME_ID);
@@ -1230,263 +1260,30 @@ package body REPCLAU is
 		COMP_ID: TREE;
 		LO_BIT: TREE;
 		HI_BIT: TREE;
-		IS_VAR: BOOLEAN;
 	    end record;
 	    PLACED: array (1 .. 128) of BIT_REC;
 	    PLACED_CNT: NATURAL := 0;
 	    MAX_REC_BITS: INTEGER := 0;
 
-	    function MIN_COMP_BITS (CT_IN : TREE) return INTEGER is
-		use UARITH;
-		CT: TREE := CT_IN;
-		BT: TREE;
-	    begin
-		if CT = CONST_VOID then return 1; end if;
-		if KIND(CT) = DN_SUBTYPE_INDICATION then
-		    CT := D(SM_TYPE_SPEC, CT);
-		end if;
-		CT := UNWRAP_FULL_TYPE_SPEC(CT);
-		if CT = CONST_VOID then return 1; end if;
-		BT := GET_BASE_STRUCT(CT);
-		if BT = CONST_VOID then return 1; end if;
-		if KIND(CT) = DN_CONSTRAINED_ARRAY then
-		    declare
-			IDX_L: SEQ_TYPE := LIST(D(SM_INDEX_SUBTYPE_S, CT));
-			IDX_T: TREE;
-			TOT_EL: TREE := U_VAL(1);
-			ALL_ST: BOOLEAN := TRUE;
-			COMP_T: constant TREE := D(SM_COMP_TYPE, BT);
-			EL_BITS: INTEGER := 8;
-		    begin
-			while not IS_EMPTY(IDX_L) loop
-			    POP(IDX_L, IDX_T);
-			    if KIND(IDX_T) in DN_ENUMERATION .. DN_INTEGER
-			    and then D(SM_RANGE, IDX_T) /= CONST_VOID
-			    and then KIND(D(SM_RANGE, IDX_T)) = DN_RANGE then
-				declare
-				    R1: constant TREE := GET_STATIC_VALUE(D(AS_EXP1, D(SM_RANGE, IDX_T)));
-				    R2: constant TREE := GET_STATIC_VALUE(D(AS_EXP2, D(SM_RANGE, IDX_T)));
-				begin
-				    if R1 /= CONST_VOID and then R2 /= CONST_VOID then
-					if SAFE_U_POS(R2 < R1) /= 0 then
-					    TOT_EL := U_VAL(0);
-					else
-					    TOT_EL := TOT_EL * (R2 - R1 + U_VAL(1));
-					end if;
-				    else
-					ALL_ST := FALSE;
-				    end if;
-				end;
-			    else
-				ALL_ST := FALSE;
-			    end if;
-			end loop;
-			if not ALL_ST then return 1; end if;
-			if COMP_T /= CONST_VOID then
-			    EL_BITS := MIN_COMP_BITS(COMP_T);
-			    -- Backend stores array elements byte-aligned except 1-bit packed Boolean arrays (pragma PACK).
-			    declare
-				IS_PACKED_BOOL: BOOLEAN := FALSE;
-				CUR_BT: TREE := GET_BASE_STRUCT(COMP_T);
-				CUR_AT: TREE := BT;
-			    begin
-				if EL_BITS = 1 then
-				    while CUR_AT /= CONST_VOID loop
-					if KIND(CUR_AT) = DN_ARRAY and then DB(SM_IS_PACKED, CUR_AT) then
-					    exit;
-					elsif KIND(CUR_AT) = DN_ARRAY and then D(SM_DERIVED, CUR_AT) /= CONST_VOID then
-					    CUR_AT := GET_BASE_STRUCT(D(SM_DERIVED, CUR_AT));
-					else
-					    CUR_AT := CONST_VOID;
-					    exit;
-					end if;
-				    end loop;
-				    if CUR_AT /= CONST_VOID then
-					while CUR_BT /= CONST_VOID loop
-					    if CUR_BT = PREDEFINED_BOOLEAN then
-						IS_PACKED_BOOL := TRUE;
-						exit;
-					    elsif KIND(CUR_BT) = DN_ENUMERATION
-					    and then D(SM_DERIVED, CUR_BT) /= CONST_VOID then
-						CUR_BT := GET_BASE_STRUCT(D(SM_DERIVED, CUR_BT));
-					    else
-						exit;
-					    end if;
-					end loop;
-				    end if;
-				end if;
-				if not IS_PACKED_BOOL then
-				    if EL_BITS < 8 then
-					EL_BITS := 8;
-				    elsif EL_BITS <= INTEGER'LAST - 7 then
-					EL_BITS := ((EL_BITS + 7) / 8) * 8;
-				    end if;
-				end if;
-			    end;
-			end if;
-			return SAFE_U_POS(TOT_EL * U_VAL(EL_BITS));
-		    end;
-		elsif KIND(CT) = DN_RECORD or else KIND(CT) = DN_CONSTRAINED_RECORD then
-		    declare
-			EX_REC: constant INTEGER := GET_REC_EXTENT(BT);
-		    begin
-			if EX_REC > 0 then
-			    return EX_REC;
-			end if;
-			if KIND(CT) = DN_RECORD and then D(SM_SIZE, CT) /= CONST_VOID
-			and then KIND(D(SM_SIZE, CT)) = DN_NUM_VAL then
-			    return SAFE_U_POS(D(SM_SIZE, CT));
-			end if;
-			return 1;
-		    end;
-		elsif KIND(CT) = DN_ENUMERATION then
-		    declare
-			LITS: SEQ_TYPE := LIST(D(SM_LITERAL_S, BT));
-			LIT: TREE;
-			FIRST_R, LAST_R: TREE := CONST_VOID;
-			HAS_REP: BOOLEAN := FALSE;
-			CRNG: constant TREE := D(SM_RANGE, CT);
-			V1, V2: TREE;
-		    begin
-			while not IS_EMPTY(LITS) loop
-			    POP(LITS, LIT);
-			    if D(SM_REP, LIT) /= CONST_VOID and then KIND(D(SM_REP, LIT)) = DN_NUM_VAL then
-				HAS_REP := TRUE;
-				if FIRST_R = CONST_VOID then FIRST_R := D(SM_REP, LIT); end if;
-				LAST_R := D(SM_REP, LIT);
-			    end if;
-			end loop;
-			if HAS_REP and then FIRST_R /= CONST_VOID and then LAST_R /= CONST_VOID then
-			    return MIN_DISCRETE_BITS(FIRST_R, LAST_R);
-			end if;
-			if CRNG /= CONST_VOID and then KIND(CRNG) = DN_RANGE then
-			    V1 := GET_STATIC_VALUE(D(AS_EXP1, CRNG));
-			    V2 := GET_STATIC_VALUE(D(AS_EXP2, CRNG));
-			    if V1 /= CONST_VOID and then V2 /= CONST_VOID
-			    and then SAFE_U_POS(V1 <= V2) /= 0 then
-				return MIN_DISCRETE_BITS(V1, V2);
-			    end if;
-			end if;
-			return 1;
-		    end;
-		elsif KIND(CT) = DN_INTEGER then
-		    declare
-			CRNG: constant TREE := D(SM_RANGE, CT);
-			V1, V2: TREE;
-		    begin
-			if CRNG /= CONST_VOID and then KIND(CRNG) = DN_RANGE then
-			    V1 := GET_STATIC_VALUE(D(AS_EXP1, CRNG));
-			    V2 := GET_STATIC_VALUE(D(AS_EXP2, CRNG));
-			    if V1 /= CONST_VOID and then V2 /= CONST_VOID
-			    and then SAFE_U_POS(V1 <= V2) /= 0 then
-				return MIN_DISCRETE_BITS(V1, V2);
-			    end if;
-			end if;
-			if SAFE_IMPL_SIZE(CT) /= CONST_VOID then
-			    return SAFE_U_POS(SAFE_IMPL_SIZE(CT));
-			end if;
-			return 1;
-		    end;
-		elsif KIND(CT) = DN_FLOAT then
-		    if SAFE_IMPL_SIZE(CT) /= CONST_VOID then
-			return SAFE_U_POS(SAFE_IMPL_SIZE(CT));
-		    else
-			return 32;
-		    end if;
-		elsif KIND(CT) = DN_FIXED then
-		    return 1;
-		elsif KIND(CT) = DN_ACCESS or else KIND(CT) = DN_CONSTRAINED_ACCESS then
-		    if KIND(BT) = DN_ACCESS and then D(SM_SIZE, BT) /= CONST_VOID
-		    and then KIND(D(SM_SIZE, BT)) = DN_NUM_VAL then
-			return SAFE_U_POS(D(SM_SIZE, BT));
-		    else
-			return 64;
-		    end if;
-		elsif KIND(CT) = DN_TASK_SPEC then
-		    if D(SM_SIZE, CT) /= CONST_VOID and then KIND(D(SM_SIZE, CT)) = DN_NUM_VAL then
-			return SAFE_U_POS(D(SM_SIZE, CT));
-		    else
-			return 64;
-		    end if;
-		else
-		    return 1;
-		end if;
-	    end MIN_COMP_BITS;
-
-	    function IS_IN_FIXED_PART(CID: TREE) return BOOLEAN is
-		CL: TREE;
-		DL: SEQ_TYPE;
-		IT: TREE;
-		NS: SEQ_TYPE;
-		SN: TREE;
-	    begin
-		if NAME_TYPE = CONST_VOID or else KIND(NAME_TYPE) /= DN_RECORD then
-		    return TRUE;
-		end if;
-		if D(SM_DISCRIMINANT_S, NAME_TYPE) /= CONST_VOID then
-		    DL := LIST(D(SM_DISCRIMINANT_S, NAME_TYPE));
-		    while not IS_EMPTY(DL) loop
-			POP(DL, IT);
-			if KIND(IT) = DN_DSCRMT_DECL then
-			    NS := LIST(D(AS_SOURCE_NAME_S, IT));
-			    while not IS_EMPTY(NS) loop
-				POP(NS, SN);
-				if SN = CID then return TRUE; end if;
-			    end loop;
-			end if;
-		    end loop;
-		end if;
-		CL := D(SM_COMP_LIST, NAME_TYPE);
-		if CL /= CONST_VOID and then D(AS_DECL_S, CL) /= CONST_VOID then
-		    DL := LIST(D(AS_DECL_S, CL));
-		    while not IS_EMPTY(DL) loop
-			POP(DL, IT);
-			if KIND(IT) = DN_VARIABLE_DECL then
-			    NS := LIST(D(AS_SOURCE_NAME_S, IT));
-			    while not IS_EMPTY(NS) loop
-				POP(NS, SN);
-				if SN = CID then return TRUE; end if;
-			    end loop;
-			end if;
-		    end loop;
-		end if;
-		return FALSE;
-	    end IS_IN_FIXED_PART;
-
 	    function COMP_IN_COMP_LIST(CID, CL: TREE) return BOOLEAN is
-		DL: SEQ_TYPE;
-		IT: TREE;
-		NS: SEQ_TYPE;
-		SN: TREE;
-		VP: TREE;
-		VL: SEQ_TYPE;
-		VN: TREE;
+		FOUND: BOOLEAN := FALSE;
+		procedure CHK(DECL: TREE; STOP: in out BOOLEAN) is
+		    NS: SEQ_TYPE := LIST(D(AS_SOURCE_NAME_S, DECL));
+		    SN: TREE;
+		begin
+		    while not IS_EMPTY(NS) loop
+			POP(NS, SN);
+			if SN = CID then
+			    FOUND := TRUE;
+			    STOP := TRUE;
+			    return;
+			end if;
+		    end loop;
+		end CHK;
+		procedure WALK_CL is new WALK_COMP_LIST(CHK);
 	    begin
-		if CL = CONST_VOID then return FALSE; end if;
-		if D(AS_DECL_S, CL) /= CONST_VOID then
-		    DL := LIST(D(AS_DECL_S, CL));
-		    while not IS_EMPTY(DL) loop
-			POP(DL, IT);
-			if KIND(IT) = DN_VARIABLE_DECL then
-			    NS := LIST(D(AS_SOURCE_NAME_S, IT));
-			    while not IS_EMPTY(NS) loop
-				POP(NS, SN);
-				if SN = CID then return TRUE; end if;
-			    end loop;
-			end if;
-		    end loop;
-		end if;
-		VP := D(AS_VARIANT_PART, CL);
-		if VP /= CONST_VOID and then D(AS_VARIANT_S, VP) /= CONST_VOID then
-		    VL := LIST(D(AS_VARIANT_S, VP));
-		    while not IS_EMPTY(VL) loop
-			POP(VL, VN);
-			if KIND(VN) = DN_VARIANT and then COMP_IN_COMP_LIST(CID, D(AS_COMP_LIST, VN)) then
-			    return TRUE;
-			end if;
-		    end loop;
-		end if;
-		return FALSE;
+		WALK_CL(CL);
+		return FOUND;
 	    end COMP_IN_COMP_LIST;
 
 	    function IN_DIFF_VARIANTS(C1, C2, CL: TREE) return BOOLEAN is
@@ -1565,24 +1362,19 @@ package body REPCLAU is
 			elsif CID /= CONST_VOID then
 			    declare
 				CT_C: constant TREE := D(SM_OBJ_TYPE, CID);
+				LO_B: constant TREE := POS_V * U_VAL(8) + FB_V;
+				HI_B: constant TREE := POS_V * U_VAL(8) + LB_V;
 			    begin
 				if HAS_DISCRIMINANTS(CT_C)
 				and then HAS_NONSTATIC_CONSTRAINT(CT_C) then
 				    ERROR(D(LX_SRCPOS, COMP_REP), "Component clause not allowed for non-statically constrained discriminated component");
 				end if;
-			    end;
-			    declare
-				LO_B: constant TREE := POS_V * U_VAL(8) + FB_V;
-				HI_B: constant TREE := POS_V * U_VAL(8) + LB_V;
-				IS_V: constant BOOLEAN := not IS_IN_FIXED_PART(CID);
-			    begin
-				if SAFE_U_POS(POS_V < U_VAL(0)) /= 0 or else SAFE_U_POS(FB_V < U_VAL(0)) /= 0 then
+				if POS_V < U_VAL(0) or else FB_V < U_VAL(0) then
 				    ERROR(D(LX_SRCPOS, COMP_REP), "Negative position or bit in component clause");
-				elsif SAFE_U_POS(LB_V < FB_V) /= 0 then
+				elsif LB_V < FB_V then
 				    ERROR(D(LX_SRCPOS, REP_RANGE), "First bit exceeds last bit in component clause");
 				else
 				    declare
-					CT_C: constant TREE := D(SM_OBJ_TYPE, CID);
 					WIDTH_V: constant TREE := HI_B - LO_B + U_VAL(1);
 					REQ_B: constant INTEGER := MIN_COMP_BITS(CT_C);
 					LO_INT: constant INTEGER := SAFE_U_POS(LO_B);
@@ -1598,7 +1390,7 @@ package body REPCLAU is
 					and then LO_INT mod 8 /= 0 then
 					    ERROR(D(LX_SRCPOS, COMP_REP), "Composite component must start on a byte boundary");
 					end if;
-					if REQ_B > 0 and then SAFE_U_POS(WIDTH_V < U_VAL(REQ_B)) /= 0 then
+					if REQ_B > 0 and then WIDTH_V < U_VAL(REQ_B) then
 					    ERROR(D(LX_SRCPOS, COMP_REP), "Component bit range too small for component type");
 					end if;
 					if END_B > MAX_REC_BITS then
@@ -1611,14 +1403,14 @@ package body REPCLAU is
 					ERROR(D(LX_SRCPOS, COMP_REP), "Duplicate component clause");
 				    elsif not (NAME_TYPE /= CONST_VOID and then KIND(NAME_TYPE) = DN_RECORD
 					       and then IN_DIFF_VARIANTS(CID, PLACED(K).COMP_ID, D(SM_COMP_LIST, NAME_TYPE)))
-				    and then SAFE_U_POS(HI_B < PLACED(K).LO_BIT) = 0
-				    and then SAFE_U_POS(PLACED(K).HI_BIT < LO_B) = 0 then
+				    and then not (HI_B < PLACED(K).LO_BIT)
+				    and then not (PLACED(K).HI_BIT < LO_B) then
 					ERROR(D(LX_SRCPOS, COMP_REP), "Overlapping component clauses");
 				    end if;
 				end loop;
 				if PLACED_CNT < 128 then
 				    PLACED_CNT := PLACED_CNT + 1;
-				    PLACED(PLACED_CNT) := (CID, LO_B, HI_B, IS_V);
+				    PLACED(PLACED_CNT) := (CID, LO_B, HI_B);
 				end if;
 			    end;
 			end if;
@@ -1642,7 +1434,7 @@ package body REPCLAU is
 		    SZ_V: constant TREE := D(SM_SIZE, NAME_TYPE);
 		begin
 		    if SZ_V /= CONST_VOID and then KIND(SZ_V) = DN_NUM_VAL
-		    and then SAFE_U_POS(SZ_V < U_VAL(MAX_REC_BITS)) /= 0 then
+		    and then SZ_V < U_VAL(MAX_REC_BITS) then
 			ERROR(D(LX_SRCPOS, SIMPLE_NAME), "Record representation clause exceeds specified Size");
 		    end if;
 		end;

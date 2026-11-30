@@ -1,0 +1,159 @@
+-- Copyright (c) 2026 Ummon Karpe
+-- SPDX-License-Identifier: BSD-3-Clause
+
+private package Cg_Expr.Arrays is
+
+   function Is_Named_No_Others_Agg (AN : TREE; Rem_D : Natural) return Boolean;
+
+   function Is_Access_To_Uncon_Array (Ctx : Context; T : TREE) return Boolean;
+
+   function Is_Slice_Renaming_Expr
+     (Ctx   : in out Context;
+      Ren_E : TREE;
+      ATy   : TREE) return Boolean;
+
+   procedure Get_Array_Dim_Bounds
+     (Ctx       : in out Context;
+      Arr       : Expr_Val;
+      Dim       : Natural;
+      First_Reg : out Unbounded_String;
+      Last_Reg  : out Unbounded_String);
+
+   function Resolve_Array_View (Ctx : in out Context; V : Expr_Val) return Array_View;
+
+   procedure Emit_Discrete_Range
+     (Ctx      : in out Context;
+      Rng_Node : TREE;
+      Pir_Ty   : out Unbounded_String;
+      Low_Reg  : out Unbounded_String;
+      High_Reg : out Unbounded_String);
+
+   procedure Emit_Index_Bounds
+     (Ctx      : in out Context;
+      Idx_Type : TREE;
+      First_R  : out Unbounded_String;
+      Last_R   : out Unbounded_String);
+
+   function Emit_Dim_Len_I64
+     (Ctx      : in out Context;
+      First_64 : String;
+      Last_64  : String) return String;
+
+   function Emit_Dim_Len_Checked_I64
+     (Ctx      : in out Context;
+      First_64 : String;
+      Last_64  : String;
+      Exc_Tag  : String := "") return String;
+
+   function Emit_Range_End_Checked_I64
+     (Ctx        : in out Context;
+      Lo_64      : String;
+      Count      : Integer_64;
+      Hi_64      : String;
+      Base_Idx_T : TREE) return String;
+
+   procedure Emit_Agg_Pass1_Bounds
+     (Ctx         : in out Context;
+      Agg_Node    : TREE;
+      Tgt_TI      : Type_Info;
+      Base_TI     : Type_Info;
+      ND          : Natural;
+      Firsts      : out Str_Array_4;
+      Lasts       : out Str_Array_4;
+      Rng_Keys    : in out U32_Vecs.Vector;
+      Exp_Keys    : in out U32_Vecs.Vector;
+      Others_Dims : Bool_Array_4 := (others => False));
+
+   procedure Release_Agg_Pass1_Cache
+     (Ctx      : in out Context;
+      Rng_Keys : U32_Vecs.Vector;
+      Exp_Keys : U32_Vecs.Vector);
+
+   procedure Emit_Array_Byte_Size_I64
+     (Ctx           : in out Context;
+      Firsts        : Str_Array_4;
+      Lasts         : Str_Array_4;
+      NDims         : Natural;
+      Elem_Sz       : Natural;
+      Tot_Elems     : out Unbounded_String;
+      Tot_Bytes     : out Unbounded_String;
+      Is_Bit_Packed : Boolean := False);
+
+   procedure Static_Array_Total_Elems
+     (TI        : Type_Info;
+      Total     : out Integer_64;
+      Valid     : out Boolean;
+      Start_Dim : Positive := 1);
+
+   function Emit_Bit_Load
+     (Ctx         : in out Context;
+      Base_Ptr    : String;
+      Bit_Idx_I64 : String) return String;
+
+   procedure Emit_Bit_Store
+     (Ctx         : in out Context;
+      Base_Ptr    : String;
+      Bit_Idx_I64 : String;
+      Val_I8      : String);
+
+   function Emit_Bit_Load_At
+     (Ctx     : in out Context;
+      Val     : Expr_Val;
+      Idx_I64 : String) return String;
+
+   function Emit_Packed_Byte_Size
+     (Ctx            : in out Context;
+      Total_Bits_I64 : String) return String;
+
+   procedure Emit_Packed_Tail_Mask
+     (Ctx            : in out Context;
+      Base_Ptr       : String;
+      Total_Bits_I64 : String);
+
+   procedure Emit_Packed_Bit_Copy
+     (Ctx         : in out Context;
+      Dst_Ptr     : String;
+      Dst_Bit_Off : String;
+      Src_Ptr     : String;
+      Src_Bit_Off : String;
+      Count_I64   : String;
+      May_Alias   : Boolean := True);
+
+   function Emit_Materialize_Bit_Slice
+     (Ctx : in out Context;
+      Src : Expr_Val) return Expr_Val;
+
+   procedure Emit_Array_Length_Check
+     (Ctx   : in out Context;
+      LHS   : Expr_Val;
+      RHS   : Expr_Val;
+      NDims : Natural);
+
+   procedure Emit_Constrained_Array_Check
+     (Ctx          : in out Context;
+      Tgt_Type     : TREE;
+      Tgt_TI       : Type_Info;
+      Src_Val      : Expr_Val;
+      Exact_Bounds : Boolean := False;
+      Dst_Firsts   : Str_Array_4 := (others => Null_Unbounded_String);
+      Dst_Lasts    : Str_Array_4 := (others => Null_Unbounded_String));
+
+   procedure Emit_Store_Arr_Desc
+     (Ctx      : in out Context;
+      Desc_Ptr : String;
+      Data_Ptr : String;
+      Firsts   : Str_Array_4;
+      Lasts    : Str_Array_4;
+      ND       : Natural;
+      Desc_Ty  : String := "@__ada_arr_desc";
+      Align    : Natural := 8);
+
+   procedure Emit_Unpack_Arr_Desc
+     (Ctx      : in out Context;
+      Desc_Ptr : String;
+      Des_T    : TREE;
+      Out_Val  : out Expr_Val;
+      Desc_Ty  : String := "@__ada_arr_desc";
+      Align    : Natural := 8);
+
+end Cg_Expr.Arrays;

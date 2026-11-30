@@ -20,6 +20,7 @@ procedure Ada83_Bind is
    Objs_Out      : Unbounded_String := Null_Unbounded_String;
    Check_Only    : Boolean := False;
    Skip_Checks   : Boolean := False;
+   Failed        : Boolean := False;
    OK            : Boolean := False;
 
    I : Natural := 1;
@@ -32,32 +33,41 @@ procedure Ada83_Bind is
          "[--target=<triple>] [--emit-pir=<pir>] [--objs-out=<txt>] [--check-only] [--skip-checks]");
    end Print_Usage;
 
-   function Take_Opt_Arg
-     (Opt_Name       : String;
-      Out_Val        : out Unbounded_String;
-      Allow_Empty    : Boolean := True) return Boolean
+   function Match_Opt
+     (Arg         : String;
+      Opt_Name    : String;
+      Out_Val     : in out Unbounded_String;
+      Allow_Empty : Boolean := True) return Boolean
    is
+      Eq_Prefix : constant String := Opt_Name & "=";
+      Raw_Val   : Unbounded_String;
+      Err_Opt   : Unbounded_String;
    begin
-      if I + 1 > Ada.Command_Line.Argument_Count then
-         Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada83_bind: missing value for " & Opt_Name);
-         Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
-         Out_Val := Null_Unbounded_String;
+      if Arg = Opt_Name then
+         if I + 1 > Ada.Command_Line.Argument_Count then
+            Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada83_bind: missing value for " & Opt_Name);
+            Failed := True;
+            return True;
+         end if;
+         I := I + 1;
+         Raw_Val := To_Unbounded_String (Ada.Command_Line.Argument (I));
+         Err_Opt := To_Unbounded_String (Opt_Name);
+      elsif Arg'Length >= Eq_Prefix'Length
+        and then Arg (Arg'First .. Arg'First + Eq_Prefix'Length - 1) = Eq_Prefix
+      then
+         Raw_Val := To_Unbounded_String (Arg (Arg'First + Eq_Prefix'Length .. Arg'Last));
+         Err_Opt := To_Unbounded_String (Eq_Prefix);
+      else
          return False;
       end if;
-      I := I + 1;
-      declare
-         Val : constant String := Ada.Command_Line.Argument (I);
-      begin
-         if not Allow_Empty and then Val'Length = 0 then
-            Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada83_bind: empty value for " & Opt_Name);
-            Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
-            Out_Val := Null_Unbounded_String;
-            return False;
-         end if;
-         Out_Val := To_Unbounded_String (Val);
-      end;
+      if not Allow_Empty and then Length (Raw_Val) = 0 then
+         Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada83_bind: empty value for " & To_String (Err_Opt));
+         Failed := True;
+         return True;
+      end if;
+      Out_Val := Raw_Val;
       return True;
-   end Take_Opt_Arg;
+   end Match_Opt;
 begin
    while I <= Ada.Command_Line.Argument_Count loop
       declare
@@ -71,40 +81,17 @@ begin
             Check_Only := True;
          elsif Arg = "--skip-checks" then
             Skip_Checks := True;
-         elsif Arg = "--lib" then
-            if not Take_Opt_Arg ("--lib", Lib_Dir, Allow_Empty => False) then return; end if;
-         elsif Arg'Length >= 6 and then Arg (Arg'First .. Arg'First + 5) = "--lib=" then
-            if Arg'Length = 6 then
-               Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada83_bind: empty value for --lib=");
+         elsif Match_Opt (Arg, "--lib", Lib_Dir, Allow_Empty => False)
+           or else Match_Opt (Arg, "--main", Main_Unit)
+           or else Match_Opt (Arg, "--main-obj", Main_Obj)
+           or else Match_Opt (Arg, "--target", Target_Triple, Allow_Empty => False)
+           or else Match_Opt (Arg, "--emit-pir", Pir_Out)
+           or else Match_Opt (Arg, "--objs-out", Objs_Out)
+         then
+            if Failed then
                Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
                return;
             end if;
-            Lib_Dir := To_Unbounded_String (Arg (Arg'First + 6 .. Arg'Last));
-         elsif Arg = "--main" then
-            if not Take_Opt_Arg ("--main", Main_Unit) then return; end if;
-         elsif Arg'Length >= 7 and then Arg (Arg'First .. Arg'First + 6) = "--main=" then
-            Main_Unit := To_Unbounded_String (Arg (Arg'First + 7 .. Arg'Last));
-         elsif Arg = "--main-obj" then
-            if not Take_Opt_Arg ("--main-obj", Main_Obj) then return; end if;
-         elsif Arg'Length >= 11 and then Arg (Arg'First .. Arg'First + 10) = "--main-obj=" then
-            Main_Obj := To_Unbounded_String (Arg (Arg'First + 11 .. Arg'Last));
-         elsif Arg = "--target" then
-            if not Take_Opt_Arg ("--target", Target_Triple, Allow_Empty => False) then return; end if;
-         elsif Arg'Length >= 9 and then Arg (Arg'First .. Arg'First + 8) = "--target=" then
-            if Arg'Length = 9 then
-               Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada83_bind: empty value for --target=");
-               Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
-               return;
-            end if;
-            Target_Triple := To_Unbounded_String (Arg (Arg'First + 9 .. Arg'Last));
-         elsif Arg = "--emit-pir" then
-            if not Take_Opt_Arg ("--emit-pir", Pir_Out) then return; end if;
-         elsif Arg'Length >= 11 and then Arg (Arg'First .. Arg'First + 10) = "--emit-pir=" then
-            Pir_Out := To_Unbounded_String (Arg (Arg'First + 11 .. Arg'Last));
-         elsif Arg = "--objs-out" then
-            if not Take_Opt_Arg ("--objs-out", Objs_Out) then return; end if;
-         elsif Arg'Length >= 11 and then Arg (Arg'First .. Arg'First + 10) = "--objs-out=" then
-            Objs_Out := To_Unbounded_String (Arg (Arg'First + 11 .. Arg'Last));
          else
             Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada83_bind: unknown option: " & Arg);
             Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);

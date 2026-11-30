@@ -26,8 +26,6 @@ package body REDSUBP is
     type ACTUAL_ARRAY_TYPE is array (POSITIVE range <>) of ACTUAL_TYPE;
 
 
-    function LENGTH(LIST: SEQ_TYPE) return NATURAL;
-
     function GET_FUNCTION_RESULT_SUBTYPE(NAME_DEFINTERP: DEFINTERP_TYPE)
 	    return TREE;
 
@@ -78,19 +76,6 @@ package body REDSUBP is
     function GET_ARRAY_COMPONENT_TYPE(TYPE_SPEC: TREE) return TREE;
 
     --======================================================================
-
-    function LENGTH(LIST: SEQ_TYPE) return NATURAL is
-	-- gives length of a seq_type
-	LIST_TAIL: SEQ_TYPE := LIST;
-	COUNT: NATURAL := 0;
-    begin
-	while not IS_EMPTY(LIST_TAIL) loop
-	    LIST_TAIL := TAIL(LIST_TAIL);
-	    COUNT := COUNT + 1;
-	end loop;
-	return COUNT;
-    end LENGTH;
-
 
     procedure EVAL_SUBP_CALL
 		( EXP:		TREE
@@ -878,7 +863,7 @@ package body REDSUBP is
 		; IS_SLICE_OUT: out BOOLEAN )
     is
 	ASSOC_LIST:	SEQ_TYPE := LIST(GEN_ASSOC_S);
-	ACTUAL_COUNT:	NATURAL := LENGTH(ASSOC_LIST);
+	ACTUAL_COUNT:	constant NATURAL := SEQ_LENGTH(ASSOC_LIST);
 
 	INDEX_TYPESET: TYPESET_TYPE := EMPTY_TYPESET;
 
@@ -1058,7 +1043,7 @@ package body REDSUBP is
 		    then
 			RESULT_STRUCT := DEREF_IF_ALLOWED(GET_BASE_STRUCT(D(AS_NAME, HEADER)));
 			if KIND(RESULT_STRUCT) = DN_ARRAY
-			and then LENGTH(LIST(D(SM_INDEX_S, RESULT_STRUCT)))
+			and then SEQ_LENGTH(LIST(D(SM_INDEX_S, RESULT_STRUCT)))
                                         = ACTUAL'LENGTH
 			then
 			    CHECK_ACTUAL_LIST
@@ -1089,7 +1074,7 @@ package body REDSUBP is
 		    RESULT_STRUCT := DEREF_IF_ALLOWED(GET_BASE_STRUCT(D(SM_OBJ_TYPE, NAME_ID)));
 		    if not NAMED_SEEN
 		    and then KIND(RESULT_STRUCT) = DN_ARRAY
-		    and then LENGTH(LIST(D(SM_INDEX_S, RESULT_STRUCT)))
+		    and then SEQ_LENGTH(LIST(D(SM_INDEX_S, RESULT_STRUCT)))
                                     = ACTUAL'LENGTH
 		    then
 			CHECK_SUBSCRIPT_LIST
@@ -1222,7 +1207,7 @@ package body REDSUBP is
 		; IS_SLICE_OUT: out BOOLEAN )
     is
 	ASSOC_LIST:	SEQ_TYPE := LIST(GEN_ASSOC_S);
-	ACTUAL_COUNT:	NATURAL := LENGTH(ASSOC_LIST);
+	ACTUAL_COUNT:	constant NATURAL := SEQ_LENGTH(ASSOC_LIST);
 
 	ACTUAL: ACTUAL_ARRAY_TYPE (1 .. ACTUAL_COUNT);
 	ACTUALS_OK: BOOLEAN;
@@ -1274,7 +1259,7 @@ package body REDSUBP is
 	    ACTUALS_OK := FALSE;
 	    NAME_STRUCT := DEREF_IF_ALLOWED(GET_BASE_STRUCT(GET_TYPE(TYPEINTERP)));
 	    if KIND(NAME_STRUCT) = DN_ARRAY
-	    and then LENGTH(LIST(D(SM_INDEX_S, NAME_STRUCT)))
+	    and then SEQ_LENGTH(LIST(D(SM_INDEX_S, NAME_STRUCT)))
                                 = ACTUAL'LENGTH
 	    then
 		CHECK_SUBSCRIPT_LIST
@@ -1450,7 +1435,7 @@ package body REDSUBP is
 	ACTUAL_LIST: SEQ_TYPE := LIST(GEN_ASSOC_S);
 	ACTUAL_TAIL: SEQ_TYPE := ACTUAL_LIST;
 
-	ACTUAL: array ( 1 .. LENGTH(ACTUAL_LIST) ) of ACTUAL_TYPE;
+	ACTUAL: array ( 1 .. SEQ_LENGTH(ACTUAL_LIST) ) of ACTUAL_TYPE;
 	POSITIONAL_LAST: NATURAL := 0;
 
 	DEF_HEADER: TREE := D(XD_HEADER, DEF);
@@ -2035,9 +2020,8 @@ package body REDSUBP is
 	    when DN_INDEXED | DN_SLICE =>
 		declare
 		    PFX: constant TREE := D(AS_NAME, BASE_N);
-		    PT: constant TREE := EXPR_TYPE_OR_VOID(PFX);
 		begin
-		    if PT /= CONST_VOID and then KIND(GET_BASE_STRUCT(PT)) = DN_ACCESS then
+		    if IS_ACCESS_EXPR(PFX) then
 			return TRUE;
 		    end if;
 		    BASE_N := PFX;
@@ -2054,13 +2038,9 @@ package body REDSUBP is
 		    if DF /= CONST_VOID and then KIND(DF) = DN_DISCRIMINANT_ID then
 			return FALSE;
 		    elsif DF /= CONST_VOID and then KIND(DF) = DN_COMPONENT_ID then
-			declare
-			    PT: constant TREE := EXPR_TYPE_OR_VOID(PFX);
-			begin
-			    if PT /= CONST_VOID and then KIND(GET_BASE_STRUCT(PT)) = DN_ACCESS then
-				return TRUE;
-			    end if;
-			end;
+			if IS_ACCESS_EXPR(PFX) then
+			    return TRUE;
+			end if;
 			BASE_N := PFX;
 		    else
 			BASE_N := DES;

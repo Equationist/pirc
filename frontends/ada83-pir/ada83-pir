@@ -157,7 +157,11 @@ if [ "$SINGLE_MODES" -eq 1 ] && [ ${#SRCS[@]} -ne 1 ]; then
 fi
 
 # Validate toolchain binaries and source files upfront
-for tool in "$DIANA_BIN/parphase" "$DIANA_BIN/libphase" "$DIANA_BIN/semphase" "$DIANA_BIN/errphase" "$DIANA_BIN/writelib" "$DIANA2PIR" "$PIRC"; do
+REQ_TOOLS=("$DIANA_BIN/parphase" "$DIANA_BIN/libphase" "$DIANA_BIN/semphase" "$DIANA_BIN/errphase" "$DIANA_BIN/writelib" "$DIANA2PIR" "$PIRC")
+if [ "$COMPILE_ONLY" -eq 0 ] && [ "$SINGLE_MODES" -eq 0 ]; then
+    REQ_TOOLS+=("$ADA83_BIND")
+fi
+for tool in "${REQ_TOOLS[@]}"; do
     if [ ! -x "$tool" ]; then
         echo "ada83-pir: required tool not found or not executable: $tool" >&2
         exit 1
@@ -198,10 +202,26 @@ else
     init_work_lib "$WORK"
 fi
 
-USE_SINGLE_DIRECT=0
-if [ "$EMIT_PIR" -eq 1 ] || [ "$EMIT_ASM" -eq 1 ] || [ "$DO_INTERP" -eq 1 ]; then
-    USE_SINGLE_DIRECT=1
-fi
+USE_SINGLE_DIRECT="$SINGLE_MODES"
+
+# Run a DIANA frontend phase with log capture and optional errphase fallback
+run_phase() {
+    local phase="$1"
+    local log="$2"
+    local use_errphase="${3:-0}"
+    if ! "$DIANA_BIN/$phase" >"$log" 2>&1; then
+        if [ "$use_errphase" -eq 1 ]; then
+            "$DIANA_BIN/errphase" >"$WORK/err.log" 2>&1 || true
+            if [ -s "$WORK/err.log" ]; then
+                cat "$WORK/err.log" >&2
+                return 1
+            fi
+        fi
+        cat "$log" >&2
+        return 1
+    fi
+    return 0
+}
 
 # Run errphase safely under set -euo pipefail (no piped SIGPIPE, anchored to errphase output)
 check_diana_errors() {
@@ -233,7 +253,7 @@ TX_CUR_SEQ=0
 
 rollback_lib() {
     if [ "$USE_SINGLE_DIRECT" -eq 1 ]; then
-        rm -f "$WORK/single_direct_$$.pir" "$WORK/single_direct_$$.o"
+        rm -f "$WORK/single_direct_$$.pir"
     fi
     if [ "$TX_ACTIVE" -eq 0 ]; then
         return 0
@@ -272,7 +292,6 @@ for idx in "${!SRCS[@]}"; do
     src_abs="$(cd -- "$(dirname -- "${SRCS[$idx]}")" && pwd)/$(basename -- "${SRCS[$idx]}")"
     if [ "$USE_SINGLE_DIRECT" -eq 1 ]; then
         pir_out="$WORK/single_direct_$$.pir"
-        obj_out="$WORK/single_direct_$$.o"
     else
         TX_PREV_SEQ="$OBJ_SEQ"
         OBJ_SEQ=$((OBJ_SEQ + 1))
@@ -301,34 +320,16 @@ for idx in "${!SRCS[@]}"; do
         cp PARSE.VM '$$$.TMP'
         chmod 644 '$$$.TMP'
 
-        if ! "$DIANA_BIN/parphase" >"$WORK/par.log" 2>&1; then
-            cat "$WORK/par.log" >&2
-            exit 1
-        fi
+        run_phase parphase "$WORK/par.log" || exit 1
         if grep -q "Syntax error" "$WORK/par.log"; then
             "$DIANA_BIN/errphase" >&2 || cat "$WORK/par.log" >&2
             exit 1
         fi
-        if ! check_diana_errors "$WORK/err.log"; then
-            exit 1
-        fi
-        if ! "$DIANA_BIN/libphase" >"$WORK/lib.log" 2>&1; then
-            cat "$WORK/lib.log" >&2
-            exit 1
-        fi
+        check_diana_errors "$WORK/err.log" || exit 1
+        run_phase libphase "$WORK/lib.log" || exit 1
         cp '$$$.TMP' SEMPHASE.TMP
-        if ! "$DIANA_BIN/semphase" >"$WORK/sem.log" 2>&1; then
-            "$DIANA_BIN/errphase" >"$WORK/err.log" 2>&1 || true
-            if [ -s "$WORK/err.log" ]; then
-                cat "$WORK/err.log" >&2
-            else
-                cat "$WORK/sem.log" >&2
-            fi
-            exit 1
-        fi
-        if ! check_diana_errors "$WORK/err.log"; then
-            exit 1
-        fi
+        run_phase semphase "$WORK/sem.log" 1 || exit 1
+        check_diana_errors "$WORK/err.log" || exit 1
 
         if [ "$USE_SINGLE_DIRECT" -eq 1 ]; then
             "$DIANA2PIR" --target="$TARGET" "$CHECKS_FLAG" --main -o "$pir_out"
@@ -366,44 +367,36 @@ for idx in "${!SRCS[@]}"; do
         exit 0
     fi
 
-    if [ -f "$pir_out" ]; then
-        if ! "$PIRC" --target="$TARGET" "$OPT" -c "$pir_out" -o "$obj_out"; then
+    # Compile emitted PIR unit(s) (either single unit_<N>.pir or multi-CU unit_<N>__cu*.pir)
+    pir_files=("$pir_out")
+    if [ ! -f "$pir_out" ]; then
+        pir_files=("$WORK/objs/unit_${OBJ_SEQ}__cu"*.pir)
+    fi
+    for pf in "${pir_files[@]}"; do
+        [ -f "$pf" ] || continue
+        of="${pf%.pir}.o"
+        if ! "$PIRC" --target="$TARGET" "$OPT" -c "$pf" -o "$of"; then
             rollback_lib
             exit 1
         fi
-        SINGLE_OBJ="$obj_out"
-    else
-        for cu_pir in "$WORK/objs/unit_${OBJ_SEQ}__cu"*.pir; do
-            [ -f "$cu_pir" ] || continue
-            cu_obj="${cu_pir%.pir}.o"
-            if ! "$PIRC" --target="$TARGET" "$OPT" -c "$cu_pir" -o "$cu_obj"; then
-                rollback_lib
-                exit 1
-            fi
-            SINGLE_OBJ="$cu_obj"
-        done
-    fi
+        SINGLE_OBJ="$of"
+    done
 
     # Commit compiled unit into ADA__LIB only AFTER codegen & pirc -c succeed!
-    if [ "$USE_SINGLE_DIRECT" -eq 0 ]; then
-        rm -rf "$WORK/ADA__LIB.bak.tmp" "$WORK/ADA__LIB.bak"
-        cp -R "$WORK/ADA__LIB" "$WORK/ADA__LIB.bak.tmp" && mv -f "$WORK/ADA__LIB.bak.tmp" "$WORK/ADA__LIB.bak"
-        if ! (
-            cd "$WORK"
-            if [ -f ADA__LIB.TMP ]; then
-                mv ADA__LIB.TMP ADA__LIB.CTL
-            fi
-            cp '$$$.TMP' WRITELIB.TMP
-            if ! "$DIANA_BIN/writelib" >"$WORK/wlib.log" 2>&1; then
-                cat "$WORK/wlib.log" >&2
-                exit 1
-            fi
-        ); then
-            rollback_lib
-            exit 1
+    rm -rf "$WORK/ADA__LIB.bak.tmp" "$WORK/ADA__LIB.bak"
+    cp -R "$WORK/ADA__LIB" "$WORK/ADA__LIB.bak.tmp" && mv -f "$WORK/ADA__LIB.bak.tmp" "$WORK/ADA__LIB.bak"
+    if ! (
+        cd "$WORK"
+        if [ -f ADA__LIB.TMP ]; then
+            mv ADA__LIB.TMP ADA__LIB.CTL
         fi
-        rm -rf "$WORK/ADA__LIB.bak"
+        cp '$$$.TMP' WRITELIB.TMP
+        run_phase writelib "$WORK/wlib.log" || exit 1
+    ); then
+        rollback_lib
+        exit 1
     fi
+    rm -rf "$WORK/ADA__LIB.bak"
 
     TX_ACTIVE=0
     rm -f "$WORK/ADA__LIB.CTL.bak" "$WORK/UNITS.IDX.bak"
@@ -416,43 +409,37 @@ if [ "$COMPILE_ONLY" -eq 1 ]; then
     exit 0
 fi
 
-OBJS=()
-if [ "$USE_SINGLE_DIRECT" -eq 1 ]; then
-    OBJS+=("$SINGLE_OBJ")
-else
-    if [ ! -x "$ADA83_BIND" ]; then
-        echo "ada83-pir: binder not found or not executable: $ADA83_BIND" >&2
-        exit 1
-    fi
-    # Run pure-Ada LRM Chapter 10 binder (ada83_bind)
-    BIND_PIR="$WORK/objs/binder_main.pir"
-    BIND_OBJ="$WORK/objs/binder_main.o"
-    OBJS_TXT="$WORK/objs/live_objs.txt"
-    BIND_ARGS=(--lib="$WORK/ADA__LIB" --target="$TARGET" --emit-pir="$BIND_PIR" --objs-out="$OBJS_TXT")
-    if [ -n "$MAIN_UNIT" ]; then
-        BIND_ARGS+=(--main="$MAIN_UNIT")
-    fi
-    "$ADA83_BIND" "${BIND_ARGS[@]}"
-    "$PIRC" --target="$TARGET" "$OPT" -c "$BIND_PIR" -o "$BIND_OBJ"
-    while IFS= read -r obj_line || [ -n "$obj_line" ]; do
-        [ -n "$obj_line" ] && OBJS+=("$obj_line")
-    done < "$OBJS_TXT"
-    OBJS+=("$BIND_OBJ")
+# Run pure-Ada LRM Chapter 10 binder (ada83_bind)
+BIND_PIR="$WORK/objs/binder_main.pir"
+BIND_OBJ="$WORK/objs/binder_main.o"
+OBJS_TXT="$WORK/objs/live_objs.txt"
+BIND_ARGS=(--lib="$WORK/ADA__LIB" --target="$TARGET" --emit-pir="$BIND_PIR" --objs-out="$OBJS_TXT")
+if [ -n "$MAIN_UNIT" ]; then
+    BIND_ARGS+=(--main="$MAIN_UNIT")
 fi
+"$ADA83_BIND" "${BIND_ARGS[@]}"
+"$PIRC" --target="$TARGET" "$OPT" -c "$BIND_PIR" -o "$BIND_OBJ"
+
+OBJS=()
+while IFS= read -r obj_line || [ -n "$obj_line" ]; do
+    [ -n "$obj_line" ] && OBJS+=("$obj_line")
+done < "$OBJS_TXT"
+OBJS+=("$BIND_OBJ")
 
 if [ -z "$OUTPUT" ]; then
     OUTPUT="a.out"
 fi
 
 case "$TARGET" in
-    aarch64-apple-darwin*)
-        cc -arch arm64 "${OBJS[@]}" ${EXTRA_LINK[@]+"${EXTRA_LINK[@]}"} "$SCRIPT_DIR/build/ada_rt_arm64.o" "$SCRIPT_DIR/build/ada_io_arm64.o" "$SCRIPT_DIR/build/ada_task_arm64.o" "$SCRIPT_DIR/build/pir_rt_arm64.o" "$SCRIPT_DIR/build/pir_os_arm64.o" -lm -lpthread -o "$OUTPUT"
-        ;;
-    x86_64-apple-darwin*)
-        cc -arch x86_64 "${OBJS[@]}" ${EXTRA_LINK[@]+"${EXTRA_LINK[@]}"} "$SCRIPT_DIR/build/ada_rt_x64.o" "$SCRIPT_DIR/build/ada_io_x64.o" "$SCRIPT_DIR/build/ada_task_x64.o" "$SCRIPT_DIR/build/pir_rt_x64.o" "$SCRIPT_DIR/build/pir_os_x64.o" -lm -lpthread -o "$OUTPUT"
-        ;;
+    aarch64-apple-darwin*) CC_ARCH="arm64";  RT_SFX="arm64" ;;
+    x86_64-apple-darwin*)  CC_ARCH="x86_64"; RT_SFX="x64"   ;;
     *)
         echo "ada83-pir: unsupported link target '$TARGET'" >&2
         exit 1
         ;;
 esac
+
+cc -arch "$CC_ARCH" "${OBJS[@]}" ${EXTRA_LINK[@]+"${EXTRA_LINK[@]}"} \
+    "$SCRIPT_DIR/build/ada_rt_${RT_SFX}.o" "$SCRIPT_DIR/build/ada_io_${RT_SFX}.o" \
+    "$SCRIPT_DIR/build/ada_task_${RT_SFX}.o" "$SCRIPT_DIR/build/pir_rt_${RT_SFX}.o" \
+    "$SCRIPT_DIR/build/pir_os_${RT_SFX}.o" -lm -lpthread -o "$OUTPUT"
