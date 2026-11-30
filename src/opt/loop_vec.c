@@ -39,6 +39,7 @@ typedef struct {
     bool       is_mem_addr;   /* addr calc instruction (shl/mul/ptr_add/sext/sub) */
     bool       is_iv_step;    /* %iv1 = add %iv, 1 */
     bool       is_vec_op;     /* lane-wise vectorizable op or load/store */
+    bool       is_inv_hoist;  /* alias-free loop-invariant load or pure scalar op hoisted to vpre */
     PirOperand mem_base;      /* loop-invariant base ptr (for load/store) */
     int64_t    mem_delta;     /* constant element index offset (e.g. -1 for 1-based arrays) */
 } BodyInstInfo;
@@ -86,18 +87,8 @@ static bool lv_small_imm_to_i64(const PirOperand *c, int64_t *out) {
 }
 
 static bool op_is_imm_i64(const PirFunction *fn, PirOperand op, int64_t *out) {
-    if (op.kind == PIR_OPER_IMM_INT) {
-        return lv_small_imm_to_i64(&op, out);
-    }
-    if (op.kind == PIR_OPER_VAL && op.u.val < fn->values.len) {
-        PirInstId did = fn->values.data[op.u.val].def_inst;
-        if (did != PIR_INVALID_ID && fn->insts.data[did].op == PIR_OP_CONST &&
-            fn->insts.data[did].operand_count == 1u &&
-            fn->insts.data[did].operands[0].kind == PIR_OPER_IMM_INT) {
-            return lv_small_imm_to_i64(&fn->insts.data[did].operands[0], out);
-        }
-    }
-    return false;
+    PirOperand imm;
+    return pir_op_const_int_op(fn, op, &imm) && lv_small_imm_to_i64(&imm, out);
 }
 
 static bool operand_outside_loop(const PirFunction *fn, const PirLoop *loop, PirOperand op) {
@@ -573,7 +564,10 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
     bool *in_body_val   = (bool *)calloc(fn->values.len + 1u, sizeof(bool));
     bool *is_addr_inst  = (bool *)calloc(fn->insts.len + 1u, sizeof(bool));
     bool *is_vec_val    = (bool *)calloc(fn->values.len + 1u, sizeof(bool));
-    if (!binfo || !in_body_val || !is_addr_inst || !is_vec_val) abort();
+    bool *is_inv_val    = (bool *)calloc(fn->values.len + 1u, sizeof(bool));
+    PirOperand inv_load_ptrs[8];
+    uint32_t   inv_load_cnt = 0u;
+    if (!binfo || !in_body_val || !is_addr_inst || !is_vec_val || !is_inv_val) abort();
 
     bool legal = true;
 
@@ -591,16 +585,23 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
             uint32_t eb = 0u, lvf = 0u;
             PirVecType lvt;
             if (!is_vectorizable_elem_type(ins->ty, &eb, &lvf, &lvt)) { legal = false; break; }
-            if (elem_bytes == 0u) {
-                elem_bytes = eb; vf = lvf; dummy_vt = lvt;
-            } else if (elem_bytes != eb) {
-                legal = false; break;
-            }
             PirOperand pop = (ins->op == PIR_OP_LOAD) ? ins->operands[0] : ins->operands[1];
             PirOperand base;
             int64_t delta = 0;
             bool narrow_shift = false;
             PirInstId pa_id, off1, off2, off3;
+            if (ins->op == PIR_OP_LOAD && operand_outside_loop(fn, loop, pop)) {
+                /* Loop-invariant load: hoist into guarded vpre_bid if disjoint from all loop stores. */
+                if (inv_load_cnt >= 8u) { legal = false; break; }
+                inv_load_ptrs[inv_load_cnt++] = pop;
+                binfo[j].is_inv_hoist = true;
+                continue;
+            }
+            if (elem_bytes == 0u) {
+                elem_bytes = eb; vf = lvf; dummy_vt = lvt;
+            } else if (elem_bytes != eb) {
+                legal = false; break;
+            }
             if (!match_unit_stride_ptr(mod, fn, loop, body_bid, iv, is_signed, elem_bytes, pop,
                                        &base, &delta, &narrow_shift, &pa_id, &off1, &off2, &off3)) {
                 legal = false; break;
@@ -636,6 +637,18 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
     /* Pass 2: Alias safety check (static PIR_ALIAS_NO or up to 4 runtime non-overlap guards). */
     RuntimeAliasPair rt_pairs[4];
     uint32_t rt_pair_cnt = 0u;
+
+    /* Any loop-invariant load hoisted into vpre must be provably disjoint from every loop store. */
+    for (uint32_t k = 0u; k < inv_load_cnt && legal; ++k) {
+        for (uint32_t si = 0u; si < store_cnt; ++si) {
+            if (classify_loop_pair(fn, store_descs[si].base, 0, inv_load_ptrs[k], 0,
+                                   elem_bytes, target->ptr_bytes) != LV_ALIAS_NONE) {
+                legal = false;
+                break;
+            }
+        }
+    }
+    if (!legal) goto cleanup;
 
     for (uint32_t si = 0u; si < store_cnt && legal; ++si) {
         for (uint32_t sj = si + 1u; sj < store_cnt; ++sj) {
@@ -680,7 +693,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
     }
     if (!legal) goto cleanup;
 
-    /* Pass 3: Verify every body instruction is either addr-calc, iv-step, or vectorizable lane op. */
+    /* Pass 3: Verify every body instruction is either addr-calc, iv-step, hoisted-inv, or vectorizable lane op. */
     for (uint32_t j = 0u; j < nb && legal; ++j) {
         PirInstId iid = body->insts.data[j];
         const PirInst *ins = &fn->insts.data[iid];
@@ -692,28 +705,50 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
             binfo[j].is_mem_addr = true;
             continue;
         }
+        if (binfo[j].is_inv_hoist) {
+            is_inv_val[ins->results[0]] = true;
+            continue;
+        }
         if (ins->op == PIR_OP_LOAD) {
             is_vec_val[ins->results[0]] = true;
             continue;
         }
         if (ins->op == PIR_OP_STORE) {
             PirOperand sv = ins->operands[0];
-            if (sv.kind == PIR_OPER_VAL && !operand_outside_loop(fn, loop, sv) && !is_vec_val[sv.u.val]) {
+            if (sv.kind == PIR_OPER_VAL && !operand_outside_loop(fn, loop, sv) &&
+                !is_vec_val[sv.u.val] && !is_inv_val[sv.u.val]) {
                 legal = false;
             }
             continue;
         }
+        /* Pure scalar instruction whose operands are all loop-invariant or hoisted-invariant -> hoist to vpre! */
+        if (ins->results[0] != PIR_INVALID_ID &&
+            (pir_inst_effects(mod, fn, ins) & PIR_EFF_PURE_HOISTABLE) != 0u) {
+            bool all_inv = true;
+            for (uint32_t k = 0u; k < ins->operand_count; ++k) {
+                PirOperand op = ins->operands[k];
+                if (op.kind == PIR_OPER_VAL && !operand_outside_loop(fn, loop, op) && !is_inv_val[op.u.val]) {
+                    all_inv = false;
+                    break;
+                }
+            }
+            if (all_inv) {
+                binfo[j].is_inv_hoist = true;
+                is_inv_val[ins->results[0]] = true;
+                continue;
+            }
+        }
         if (!is_vectorizable_lane_op(ins, elem_bytes)) {
             legal = false; break;
         }
-        /* All operands must be either vectorized body values or loop-invariant scalars! */
+        /* All operands must be either vectorized body values or loop-invariant / hoisted-invariant scalars! */
         for (uint32_t k = 0u; k < ins->operand_count; ++k) {
             PirOperand op = ins->operands[k];
             if (ins->op == PIR_OP_SELECT && k == 0u) {
                 /* Condition must be a vectorized comparison mask from body */
                 if (op.kind != PIR_OPER_VAL || !is_vec_val[op.u.val]) { legal = false; break; }
             } else if (op.kind == PIR_OPER_VAL) {
-                if (!operand_outside_loop(fn, loop, op) && !is_vec_val[op.u.val]) {
+                if (!operand_outside_loop(fn, loop, op) && !is_vec_val[op.u.val] && !is_inv_val[op.u.val]) {
                     legal = false; break;
                 }
             }
@@ -939,8 +974,24 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
             }
         }
 
-        /* Emit runtime non-overlap alias checks in guard_bid if static alias analysis returned MAY. */
+        /* Emit runtime non-overlap alias checks in a separate block AFTER branching on the
+         * trip-count guard so short-trip loops skip all pointer alias math completely! */
         if (rt_pair_cnt > 0u) {
+            PirBlockId alias_bid = pir_fn_new_block(mod, fn, "valias", sline);
+            PirInst tc_br = pir_make_inst(PIR_OP_BR, pir_type_scalar(PIR_SCALAR_VOID), sline, 0u);
+            tc_br.operands = pir_alloc_ops(mod, 1u);
+            tc_br.operands[0] = pir_op_val(c_ok, i8_ty);
+            tc_br.operand_count = 1u;
+            tc_br.targets[0].target    = alias_bid;
+            tc_br.targets[0].arg_count = 0u;
+            tc_br.targets[1].target    = hdr_bid;
+            tc_br.targets[1].args      = pir_alloc_ops(mod, 1u);
+            tc_br.targets[1].args[0]   = iv_init;
+            tc_br.targets[1].arg_count = 1u;
+            pir_fn_append_inst(fn, &fn->blocks.data[guard_bid].insts, tc_br);
+            guard_bid = alias_bid;
+            c_ok = PIR_INVALID_ID;
+
             PirOperand iv0_64 = iv_init;
             PirOperand lim_64 = excl_limit;
             if (iv_ty.u.scalar == PIR_SCALAR_I32) {
@@ -1005,16 +1056,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                 i_sw.operand_count = 2u;
                 i_sw.results[0] = c_sw;
                 pir_fn_append_inst(fn, &fn->blocks.data[guard_bid].insts, i_sw);
-
-                PirValueId c_n = pir_fn_new_val(mod, fn, "vg_oksw", i8_ty, guard_bid, PIR_INVALID_ID, 0u);
-                PirInst i_n = pir_make_inst(PIR_OP_AND, i8_ty, sline, 0u);
-                i_n.operands = pir_alloc_ops(mod, 2u);
-                i_n.operands[0] = pir_op_val(c_ok, i8_ty);
-                i_n.operands[1] = pir_op_val(c_sw, i8_ty);
-                i_n.operand_count = 2u;
-                i_n.results[0] = c_n;
-                pir_fn_append_inst(fn, &fn->blocks.data[guard_bid].insts, i_n);
-                c_ok = c_n;
+                c_ok = c_sw;
             }
 
             PirOperand iv0_by = iv0_64;
@@ -1165,13 +1207,17 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                 ipok.operand_count = 2u; ipok.results[0] = pair_ok;
                 pir_fn_append_inst(fn, &fn->blocks.data[guard_bid].insts, ipok);
 
-                PirValueId c_next = pir_fn_new_val(mod, fn, "vg_okp", i8_ty, guard_bid, PIR_INVALID_ID, 0u);
-                PirInst inx = pir_make_inst(PIR_OP_AND, i8_ty, sline, 0u);
-                inx.operands = pir_alloc_ops(mod, 2u);
-                inx.operands[0] = pir_op_val(c_ok, i8_ty); inx.operands[1] = pir_op_val(pair_ok, i8_ty);
-                inx.operand_count = 2u; inx.results[0] = c_next;
-                pir_fn_append_inst(fn, &fn->blocks.data[guard_bid].insts, inx);
-                c_ok = c_next;
+                if (c_ok == PIR_INVALID_ID) {
+                    c_ok = pair_ok;
+                } else {
+                    PirValueId c_next = pir_fn_new_val(mod, fn, "vg_okp", i8_ty, guard_bid, PIR_INVALID_ID, 0u);
+                    PirInst inx = pir_make_inst(PIR_OP_AND, i8_ty, sline, 0u);
+                    inx.operands = pir_alloc_ops(mod, 2u);
+                    inx.operands[0] = pir_op_val(c_ok, i8_ty); inx.operands[1] = pir_op_val(pair_ok, i8_ty);
+                    inx.operand_count = 2u; inx.results[0] = c_next;
+                    pir_fn_append_inst(fn, &fn->blocks.data[guard_bid].insts, inx);
+                    c_ok = c_next;
+                }
             }
         }
 
@@ -1263,6 +1309,30 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
         for (uint32_t j = 0u; j < nb; ++j) body_iids[j] = fn->blocks.data[body_bid].insts.data[j];
 
         uint32_t orig_nvals = fn->values.len;
+        PirValueId *inv_map = (PirValueId *)malloc(orig_nvals * sizeof(PirValueId));
+        if (!inv_map) abort();
+        for (uint32_t v = 0u; v < orig_nvals; ++v) inv_map[v] = PIR_INVALID_ID;
+
+        /* Emit hoisted loop-invariant loads & pure scalar ops once into guarded vpre_bid. */
+        for (uint32_t j = 0u; j < nb; ++j) {
+            if (!binfo[j].is_inv_hoist) continue;
+            PirInst orig = fn->insts.data[body_iids[j]];
+            PirInst hi = orig;
+            hi.operands = pir_alloc_ops(mod, orig.operand_count);
+            for (uint32_t k = 0u; k < orig.operand_count; ++k) {
+                PirOperand op = orig.operands[k];
+                if (op.kind == PIR_OPER_VAL && op.u.val < orig_nvals && inv_map[op.u.val] != PIR_INVALID_ID) {
+                    op.u.val = inv_map[op.u.val];
+                }
+                hi.operands[k] = op;
+            }
+            PirValueId hv = pir_fn_new_val(mod, fn, "vinv", orig.ty, vpre_bid, PIR_INVALID_ID, 0u);
+            hi.results[0] = hv;
+            hi.results[1] = PIR_INVALID_ID;
+            pir_fn_append_inst(fn, &fn->blocks.data[vpre_bid].insts, hi);
+            inv_map[orig.results[0]] = hv;
+        }
+
         PirValueId *vmap[4] = { NULL, NULL, NULL, NULL };
         for (uint32_t u = 0u; u < unroll; ++u) {
             vmap[u] = (PirValueId *)malloc(orig_nvals * sizeof(PirValueId));
@@ -1350,6 +1420,9 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                         if (sv.kind == PIR_OPER_VAL && sv.u.val < orig_nvals && vmap[u][sv.u.val] != PIR_INVALID_ID) {
                             vsv = vmap[u][sv.u.val];
                         } else {
+                            if (sv.kind == PIR_OPER_VAL && sv.u.val < orig_nvals && inv_map[sv.u.val] != PIR_INVALID_ID) {
+                                sv.u.val = inv_map[sv.u.val];
+                            }
                             vsv = get_or_emit_splat(mod, fn, vpre_bid, splats, &nsplats, 32u, sv, vty, sline);
                         }
                         PirInst st = pir_make_inst(PIR_OP_STORE, vty, orig.src_line, orig.loc_idx);
@@ -1383,6 +1456,9 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                         PirValueId mv = vmap[u][op.u.val];
                         vi.operands[k] = pir_op_val(mv, fn->values.data[mv].type);
                     } else {
+                        if (op.kind == PIR_OPER_VAL && op.u.val < orig_nvals && inv_map[op.u.val] != PIR_INVALID_ID) {
+                            op.u.val = inv_map[op.u.val];
+                        }
                         PirValueId spv = get_or_emit_splat(mod, fn, vpre_bid, splats, &nsplats, 32u, op, vop_ty, sline);
                         vi.operands[k] = pir_op_val(spv, vop_ty);
                     }
@@ -1395,6 +1471,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
         }
 
         for (uint32_t u = 0u; u < unroll; ++u) free(vmap[u]);
+        free(inv_map);
 
         /* Terminate vpre_bid -> jmp vhdr_bid(iv_init) (after all splats have been emitted!). */
         PirInst pre_jmp = pir_make_inst(PIR_OP_JMP, pir_type_scalar(PIR_SCALAR_VOID), sline, 0u);
@@ -1427,6 +1504,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
     free(in_body_val);
     free(is_addr_inst);
     free(is_vec_val);
+    free(is_inv_val);
     return true;
 
 cleanup:
@@ -1434,6 +1512,7 @@ cleanup:
     free(in_body_val);
     free(is_addr_inst);
     free(is_vec_val);
+    free(is_inv_val);
     return false;
 }
 

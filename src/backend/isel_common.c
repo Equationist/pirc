@@ -471,9 +471,32 @@ void pir_isel_emit_branch_pcopy(MFunc *mf, const PirFunction *fn, uint32_t cur_m
         ents[cnt].byte_size = dvi->byte_size;
 
         if (aop->kind == PIR_OPER_VAL) {
-            MVReg sv = val_vreg[aop->u.val];
+            PirValueId sv_id = aop->u.val;
+            MVReg sv = val_vreg[sv_id];
             if (sv == dvreg) continue;
-            ents[cnt].src = sv;
+            bool folded_imm = false;
+            if (dvi->rclass == MREG_CLASS_GP && sv_id < fn->values.len) {
+                PirInstId cdid = fn->values.data[sv_id].def_inst;
+                if (cdid != PIR_INVALID_ID) {
+                    const PirInst *cins = &fn->insts.data[cdid];
+                    if (cins->op == PIR_OP_CONST && cins->operand_count == 1u &&
+                        cins->operands[0].kind == PIR_OPER_IMM_INT) {
+                        uint64_t bits = pir_isel_eval_imm_u64(&cins->operands[0]);
+                        uint64_t m = (dvi->byte_size <= 4u) ? (bits & 0xFFFFFFFFu) : bits;
+                        bool one_insn = ((m & ~UINT64_C(0xFFFF)) == 0u) ||
+                                        (dvi->byte_size <= 4u && (m >> 16u) == 0xFFFFu) ||
+                                        (dvi->byte_size == 8u && (~m & ~UINT64_C(0xFFFF)) == 0u);
+                        if (one_insn) {
+                            ents[cnt].src_is_imm = true;
+                            ents[cnt].imm_bits   = bits;
+                            folded_imm = true;
+                        }
+                    }
+                }
+            }
+            if (!folded_imm) {
+                ents[cnt].src = sv;
+            }
         } else if (aop->kind == PIR_OPER_IMM_INT && dvi->rclass == MREG_CLASS_GP) {
             ents[cnt].src_is_imm = true;
             ents[cnt].imm_bits   = pir_isel_eval_imm_u64(aop);
@@ -674,4 +697,56 @@ bool pir_frame_lower_sparc(MFunc *mf, bool is_64) {
         blk->insts = out;
     }
     return true;
+}
+
+void pir_a64_emit_mov_imm(MInstVec *out, MOperand dst_def, MOperand dst_defuse,
+                          uint64_t val, uint8_t width, uint32_t loc) {
+    if (width <= 4u) {
+        val &= 0xFFFFFFFFu;
+        uint16_t lo = (uint16_t)(val & 0xFFFFu);
+        uint16_t hi = (uint16_t)((val >> 16u) & 0xFFFFu);
+        if (hi == 0xFFFFu) {
+            MInst m = minst_make_2(MI_A64_MOVN, 4u, loc, dst_def, mop_imm((uint16_t)(~lo)));
+            m.aux_width = 0u;
+            PIR_VEC_PUSH(out, m);
+            return;
+        }
+        MInst m = minst_make_2(MI_A64_MOVZ, 4u, loc, dst_def, mop_imm(lo));
+        m.aux_width = 0u;
+        PIR_VEC_PUSH(out, m);
+        if (hi != 0u) {
+            MInst k = minst_make_2(MI_A64_MOVK, 4u, loc, dst_defuse, mop_imm(hi));
+            k.aux_width = 16u;
+            PIR_VEC_PUSH(out, k);
+        }
+        return;
+    }
+    uint16_t chunks[4] = {
+        (uint16_t)(val & 0xFFFFu),
+        (uint16_t)((val >> 16u) & 0xFFFFu),
+        (uint16_t)((val >> 32u) & 0xFFFFu),
+        (uint16_t)((val >> 48u) & 0xFFFFu)
+    };
+    uint32_t zcnt = 0u, fcnt = 0u;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (chunks[i] == 0u) zcnt++;
+        if (chunks[i] == 0xFFFFu) fcnt++;
+    }
+    bool use_movn = (fcnt > zcnt);
+    uint16_t skip = use_movn ? 0xFFFFu : 0u;
+    bool first = true;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (chunks[i] == skip && !(first && i == 3u)) continue;
+        if (first) {
+            MInst m = minst_make_2(use_movn ? MI_A64_MOVN : MI_A64_MOVZ, 8u, loc,
+                                   dst_def, mop_imm(use_movn ? (uint16_t)(~chunks[i]) : chunks[i]));
+            m.aux_width = (uint8_t)(i * 16u);
+            PIR_VEC_PUSH(out, m);
+            first = false;
+        } else {
+            MInst k = minst_make_2(MI_A64_MOVK, 8u, loc, dst_defuse, mop_imm(chunks[i]));
+            k.aux_width = (uint8_t)(i * 16u);
+            PIR_VEC_PUSH(out, k);
+        }
+    }
 }

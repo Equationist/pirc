@@ -39,13 +39,20 @@ enum {
     PIR_EFF_HAS_UB_FLAG    = 1u << 7  /* Carries [trap*]/[unsafe*]/[nonzero] semantics */
 };
 
-/* Shared optimizer predicates */
-bool     pir_op_is_tls_sym(const PirModule *mod, const PirOperand *op);
-uint32_t pir_inst_effects(const PirModule *mod, const PirFunction *fn, const PirInst *ins);
-bool     pir_is_returns_twice_name(const char *name);
-bool     pir_call_is_returns_twice(const PirModule *mod, const PirInst *ins);
-bool     pir_fn_has_returns_twice(const PirModule *mod, const PirFunction *fn);
-bool     pir_operand_is_proven_bool_i8(const PirFunction *fn, PirOperand op);
-bool     pir_operand_eq_exact(PirOperand a, PirOperand b);
+/* Shared optimizer predicates & utilities */
+bool       pir_op_is_tls_sym(const PirModule *mod, const PirOperand *op);
+uint32_t   pir_inst_effects(const PirModule *mod, const PirFunction *fn, const PirInst *ins);
+bool       pir_is_returns_twice_name(const char *name);
+bool       pir_call_is_returns_twice(const PirModule *mod, const PirInst *ins);
+bool       pir_fn_has_returns_twice(const PirModule *mod, const PirFunction *fn);
+bool       pir_operand_is_proven_bool_i8(const PirFunction *fn, PirOperand op);
+bool       pir_operand_eq_exact(PirOperand a, PirOperand b);
+bool       pir_op_const_int_op(const PirFunction *fn, PirOperand op, PirOperand *imm_out);
+bool       pir_op_const_int(const PirFunction *fn, PirOperand op, uint64_t *out);
+PirValueId pir_val_alias_resolve(PirValueId *alias, uint32_t nvals, PirValueId v);
+void       pir_ops_resolve_alias(PirValueId *alias, uint32_t nvals, PirOperand *ops, uint32_t n);
+void       pir_fn_apply_val_alias(PirFunction *fn, PirValueId *alias, uint32_t nvals);
+void       pir_inst_clear_spec_flags(PirInst *ins);
+uint32_t   pir_mod_find_func(const PirModule *mod, const PirOperand *sym_op);
 
 #endif /* PIR_OPT_OPT_H */

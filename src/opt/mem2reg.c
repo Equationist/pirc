@@ -371,20 +371,10 @@ static int64_t sroa_imm_to_i64(const PirOperand *c) {
 }
 
 static bool sroa_const_i64(const PirFunction *fn, PirOperand op, int64_t *out) {
-    if (op.kind == PIR_OPER_IMM_INT) {
-        *out = sroa_imm_to_i64(&op);
-        return true;
-    }
-    if (op.kind == PIR_OPER_VAL && op.u.val < fn->values.len) {
-        PirInstId did = fn->values.data[op.u.val].def_inst;
-        if (did != PIR_INVALID_ID && fn->insts.data[did].op == PIR_OP_CONST &&
-            fn->insts.data[did].operand_count == 1u &&
-            fn->insts.data[did].operands[0].kind == PIR_OPER_IMM_INT) {
-            *out = sroa_imm_to_i64(&fn->insts.data[did].operands[0]);
-            return true;
-        }
-    }
-    return false;
+    PirOperand imm;
+    if (!pir_op_const_int_op(fn, op, &imm)) return false;
+    *out = sroa_imm_to_i64(&imm);
+    return true;
 }
 
 static uint32_t sroa_type_bytes(PirType ty, uint8_t ptr_bytes) {
@@ -664,121 +654,6 @@ void pir_opt_mem2reg(PirModule *mod, PirFunction *fn, const PirTargetSpec *targe
     run_sroa(mod, fn, ptr_bytes);
 
     uint32_t nvals = fn->values.len;
-
-    /* Pre-canonicalize zero-offset ptr_add (%p = ptr_add %base, 0) so frontends that
-     * emit ptr_add %alloca, 0 do not falsely mark allocas as escaped before GVN runs.
-     * Resolve chains of arbitrary depth with cycle detection so no kept use ever
-     * references a deleted instruction. */
-    PirCfg zcfg;
-    pir_cfg_build(&zcfg, fn);
-    PirValueId *zero_alias = (PirValueId *)malloc(nvals * sizeof(PirValueId));
-    if (!zero_alias) abort();
-    for (uint32_t v = 0u; v < nvals; ++v) zero_alias[v] = PIR_INVALID_ID;
-    bool has_zero_pa = false;
-    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
-        if (!zcfg.reachable[b]) continue;
-        const PirBlock *blk = &fn->blocks.data[b];
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-            if (ins->op == PIR_OP_PTR_ADD && ins->operand_count == 2u &&
-                (ins->flags & PIR_FLAG_INBOUNDS) == 0u &&
-                ins->results[0] < nvals && ins->operands[0].kind == PIR_OPER_VAL &&
-                ins->operands[1].kind == PIR_OPER_IMM_INT &&
-                ins->operands[1].u.imm_int.lo == 0u && ins->operands[1].u.imm_int.hi == 0u) {
-                PirValueId base = ins->operands[0].u.val;
-                bool base_ok = (ptr_bytes == 8u);
-                if (!base_ok && base < nvals) {
-                    PirInstId bdef = fn->values.data[base].def_inst;
-                    if (bdef != PIR_INVALID_ID && fn->insts.data[bdef].op == PIR_OP_ALLOCA_PTR) {
-                        base_ok = true;
-                    }
-                }
-                if (base_ok && base != ins->results[0]) {
-                    zero_alias[ins->results[0]] = base;
-                    has_zero_pa = true;
-                }
-            }
-        }
-    }
-    if (has_zero_pa) {
-        uint8_t *state = (uint8_t *)calloc(nvals, sizeof(uint8_t));
-        PirValueId *path = (PirValueId *)malloc(nvals * sizeof(PirValueId));
-        if (!state || !path) abort();
-        for (uint32_t v = 0u; v < nvals; ++v) {
-            if (zero_alias[v] == PIR_INVALID_ID || state[v] == 2u) continue;
-            uint32_t plen = 0u;
-            PirValueId cur = v;
-            bool cyclic = false;
-            while (cur < nvals && zero_alias[cur] != PIR_INVALID_ID) {
-                if (state[cur] == 2u) {
-                    cur = zero_alias[cur];
-                    break;
-                }
-                if (state[cur] == 1u) {
-                    cyclic = true;
-                    break;
-                }
-                state[cur] = 1u;
-                path[plen++] = cur;
-                cur = zero_alias[cur];
-            }
-            if (cyclic) {
-                /* Break cycles in unreachable code by keeping all cyclic nodes intact. */
-                for (uint32_t k = 0u; k < plen; ++k) {
-                    zero_alias[path[k]] = PIR_INVALID_ID;
-                    state[path[k]] = 2u;
-                }
-            } else {
-                for (uint32_t k = 0u; k < plen; ++k) {
-                    zero_alias[path[k]] = cur;
-                    state[path[k]] = 2u;
-                }
-            }
-        }
-        free(path);
-        free(state);
-        for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
-            PirBlock *blk = &fn->blocks.data[b];
-            uint32_t out_j = 0u;
-            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-                PirInstId iid = blk->insts.data[j];
-                PirInst *ins = &fn->insts.data[iid];
-                if (zcfg.reachable[b] && ins->results[0] < nvals &&
-                    zero_alias[ins->results[0]] != PIR_INVALID_ID) {
-                    continue;
-                }
-                for (uint32_t k = 0u; k < ins->operand_count; ++k) {
-                    if (ins->operands[k].kind == PIR_OPER_VAL && ins->operands[k].u.val < nvals) {
-                        PirValueId r = zero_alias[ins->operands[k].u.val];
-                        if (r != PIR_INVALID_ID) ins->operands[k].u.val = r;
-                    }
-                }
-                for (uint32_t t = 0u; t < 2u; ++t) {
-                    for (uint32_t k = 0u; k < ins->targets[t].arg_count; ++k) {
-                        if (ins->targets[t].args[k].kind == PIR_OPER_VAL &&
-                            ins->targets[t].args[k].u.val < nvals) {
-                            PirValueId r = zero_alias[ins->targets[t].args[k].u.val];
-                            if (r != PIR_INVALID_ID) ins->targets[t].args[k].u.val = r;
-                        }
-                    }
-                }
-                for (uint32_t c = 0u; c < ins->switch_case_count; ++c) {
-                    for (uint32_t k = 0u; k < ins->switch_cases[c].target.arg_count; ++k) {
-                        if (ins->switch_cases[c].target.args[k].kind == PIR_OPER_VAL &&
-                            ins->switch_cases[c].target.args[k].u.val < nvals) {
-                            PirValueId r = zero_alias[ins->switch_cases[c].target.args[k].u.val];
-                            if (r != PIR_INVALID_ID) ins->switch_cases[c].target.args[k].u.val = r;
-                        }
-                    }
-                }
-                blk->insts.data[out_j++] = iid;
-            }
-            blk->insts.len = out_j;
-        }
-    }
-    free(zero_alias);
-    pir_cfg_destroy(&zcfg);
-
     int32_t *val_to_slot = (int32_t *)malloc(nvals * sizeof(int32_t));
     if (!val_to_slot) abort();
     for (uint32_t v = 0u; v < nvals; ++v) val_to_slot[v] = -1;
@@ -808,6 +683,51 @@ void pir_opt_mem2reg(PirModule *mod, PirFunction *fn, const PirTargetSpec *targe
 
     PirCfg cfg;
     pir_cfg_build(&cfg, fn);
+
+    /* Pre-canonicalize zero-offset ptr_add (%p = ptr_add %base, 0) in reachable blocks
+     * so frontends emitting ptr_add %alloca, 0 do not falsely mark allocas as escaped. */
+    PirValueId *zero_alias = (PirValueId *)malloc(nvals * sizeof(PirValueId));
+    if (!zero_alias) abort();
+    for (uint32_t v = 0u; v < nvals; ++v) zero_alias[v] = PIR_INVALID_ID;
+    bool has_zero_pa = false;
+    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+        if (!cfg.reachable[b]) continue;
+        const PirBlock *blk = &fn->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            if (ins->op == PIR_OP_PTR_ADD && ins->operand_count == 2u &&
+                (ins->flags & PIR_FLAG_INBOUNDS) == 0u &&
+                ins->results[0] < nvals && ins->operands[0].kind == PIR_OPER_VAL &&
+                ins->operands[1].kind == PIR_OPER_IMM_INT &&
+                ins->operands[1].u.imm_int.lo == 0u && ins->operands[1].u.imm_int.hi == 0u) {
+                PirValueId base = ins->operands[0].u.val;
+                bool base_ok = (ptr_bytes == 8u) ||
+                               (base < nvals && val_to_slot[base] >= 0);
+                if (base_ok && base != ins->results[0]) {
+                    zero_alias[ins->results[0]] = base;
+                    has_zero_pa = true;
+                }
+            }
+        }
+    }
+    if (has_zero_pa) {
+        pir_fn_apply_val_alias(fn, zero_alias, nvals);
+        for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+            if (!cfg.reachable[b]) continue;
+            PirBlock *blk = &fn->blocks.data[b];
+            uint32_t out_j = 0u;
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                PirInstId iid = blk->insts.data[j];
+                const PirInst *ins = &fn->insts.data[iid];
+                if (ins->results[0] < nvals && zero_alias[ins->results[0]] != PIR_INVALID_ID) {
+                    continue;
+                }
+                blk->insts.data[out_j++] = iid;
+            }
+            blk->insts.len = out_j;
+        }
+    }
+    free(zero_alias);
 
     /* Scan all uses across the function to check escape / volatile / type uniformity.
      * Any reference inside an unreachable block disqualifies the alloca so rename_block

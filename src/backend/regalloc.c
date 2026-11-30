@@ -4,6 +4,7 @@
  */
 
 #include "backend/backend.h"
+#include "backend/isel_common.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -686,8 +687,10 @@ typedef struct {
     LiveRange *ranges;
     uint32_t   len;
     uint32_t   cap;
+    uint32_t   spill_weight;
     MPReg      assigned;
     bool       spilled;
+    bool       is_remat;
 } LiveInterval;
 
 static void iv_add_range(LiveInterval *iv, uint32_t start, uint32_t end) {
@@ -779,10 +782,96 @@ static bool bs_test(const uint64_t *bs, uint32_t bit) {
 }
 
 /* =========================================================================
+ * Block Loop-Depth Weight Estimator (Natural Loops on MFunc CFG)
+ * ========================================================================= */
+
+static void compute_block_weights(const MFunc *mf, uint32_t *blk_weight) {
+    uint32_t nb = mf->blocks.len;
+    if (nb == 0u) return;
+
+    uint8_t  *reach   = (uint8_t *)calloc(nb, sizeof(uint8_t));
+    uint8_t  *in_loop = (uint8_t *)calloc(nb, sizeof(uint8_t));
+    uint8_t  *depth   = (uint8_t *)calloc(nb, sizeof(uint8_t));
+    uint32_t *stack   = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    if (!reach || !in_loop || !depth || !stack) abort();
+
+    /* BFS/DFS reachability from entry block 0. */
+    uint32_t sp = 0u;
+    reach[0] = 1u;
+    stack[sp++] = 0u;
+    while (sp > 0u) {
+        uint32_t b = stack[--sp];
+        const MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t si = 0u; si < blk->succs.len; ++si) {
+            uint32_t s = blk->succs.data[si];
+            if (s < nb && !reach[s]) {
+                reach[s] = 1u;
+                stack[sp++] = s;
+            }
+        }
+    }
+
+    /* For each backedge b -> h (h <= b), walk preds backward stopping at h.
+     * If entry block 0 is not reached (when h != 0), h dominates b and this is a natural loop. */
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (!reach[b]) continue;
+        const MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t si = 0u; si < blk->succs.len; ++si) {
+            uint32_t h = blk->succs.data[si];
+            if (h > b || !reach[h]) continue;
+            memset(in_loop, 0, nb);
+            in_loop[h] = 1u;
+            sp = 0u;
+            if (!in_loop[b]) {
+                in_loop[b] = 1u;
+                stack[sp++] = b;
+            }
+            bool bad = false;
+            while (sp > 0u) {
+                uint32_t cur = stack[--sp];
+                const MBlock *cblk = &mf->blocks.data[cur];
+                for (uint32_t pi = 0u; pi < cblk->preds.len; ++pi) {
+                    uint32_t p = cblk->preds.data[pi];
+                    if (p >= nb || !reach[p]) continue;
+                    if (!in_loop[p]) {
+                        if (p == 0u && h != 0u) { bad = true; break; }
+                        in_loop[p] = 1u;
+                        stack[sp++] = p;
+                    }
+                }
+                if (bad) break;
+            }
+            if (!bad) {
+                for (uint32_t k = 0u; k < nb; ++k) {
+                    if (in_loop[k] && depth[k] < 4u) depth[k]++;
+                }
+            }
+        }
+    }
+
+    static const uint32_t POW64[5] = { 1u, 64u, 4096u, 262144u, 16777216u };
+    for (uint32_t b = 0u; b < nb; ++b) {
+        blk_weight[b] = POW64[depth[b] <= 4u ? depth[b] : 4u];
+    }
+
+    free(reach);
+    free(in_loop);
+    free(depth);
+    free(stack);
+}
+
+static void add_spill_weight(LiveInterval *iv, uint32_t w) {
+    uint32_t cap = UINT32_MAX / 2u;
+    if (iv->spill_weight >= cap - w) iv->spill_weight = cap;
+    else iv->spill_weight += w;
+}
+
+/* =========================================================================
  * Liveness & Interval Construction
  * ========================================================================= */
 
-static void compute_intervals(const MFunc *mf, LiveInterval *v_ivs,
+static void compute_intervals(const MFunc *mf, const uint32_t *blk_weight,
+                              LiveInterval *v_ivs,
                               LiveInterval *fixed_ivs, LiveInterval *call_iv) {
     uint32_t nb = mf->blocks.len;
     uint32_t nv = mf->vregs.len;
@@ -798,19 +887,21 @@ static void compute_intervals(const MFunc *mf, LiveInterval *v_ivs,
     uint64_t *b_out     = (uint64_t *)calloc((size_t)nb * words, sizeof(uint64_t));
     if (!blk_start || !blk_end || !b_use || !b_def || !b_in || !b_out) abort();
 
-    /* 1. Assign dense even instruction positions across blocks. */
+    /* 1. Assign dense even instruction positions across blocks.
+     * Reserve 2 entry slots [bs, bs+2) before j==0 so uses at j==0 span [bs, bs+2)
+     * while defs at j==0 start at pos = bs+2 (strictly disjoint from uses!). */
     uint32_t cur_pos = 2u;
     for (uint32_t b = 0u; b < nb; ++b) {
         blk_start[b] = cur_pos;
-        cur_pos += mf->blocks.data[b].insts.len * 2u;
-        if (mf->blocks.data[b].insts.len == 0u) cur_pos += 2u;
+        cur_pos += 2u + mf->blocks.data[b].insts.len * 2u;
         blk_end[b] = cur_pos;
     }
 
-    /* 2. Compute per-block use/def sets. */
+    /* 2. Compute per-block use/def sets and loop-weighted spill costs. */
     for (uint32_t b = 0u; b < nb; ++b) {
         uint64_t *use_s = &b_use[(size_t)b * words];
         uint64_t *def_s = &b_def[(size_t)b * words];
+        uint32_t bw = blk_weight[b];
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const MInst *ins = &blk->insts.data[j];
@@ -819,12 +910,18 @@ static void compute_intervals(const MFunc *mf, LiveInterval *v_ivs,
                 for (uint32_t k = 0u; k < pc->count; ++k) {
                     if (!pc->entries[k].src_is_imm) {
                         MVReg sv = pc->entries[k].src;
-                        if (sv < nv && !bs_test(def_s, sv)) bs_set(use_s, sv);
+                        if (sv < nv) {
+                            if (!bs_test(def_s, sv)) bs_set(use_s, sv);
+                            add_spill_weight(&v_ivs[sv], bw);
+                        }
                     }
                 }
                 for (uint32_t k = 0u; k < pc->count; ++k) {
                     MVReg dv = pc->entries[k].dst;
-                    if (dv < nv) bs_set(def_s, dv);
+                    if (dv < nv) {
+                        bs_set(def_s, dv);
+                        add_spill_weight(&v_ivs[dv], bw);
+                    }
                 }
                 continue;
             }
@@ -832,14 +929,20 @@ static void compute_intervals(const MFunc *mf, LiveInterval *v_ivs,
             for (uint8_t k = 0u; k < ins->op_count; ++k) {
                 if (ins->ops[k].kind == MOP_VREG && ins->ops[k].is_use) {
                     MVReg v = ins->ops[k].u.vreg;
-                    if (v < nv && !bs_test(def_s, v)) bs_set(use_s, v);
+                    if (v < nv) {
+                        if (!bs_test(def_s, v)) bs_set(use_s, v);
+                        add_spill_weight(&v_ivs[v], bw);
+                    }
                 }
             }
             /* Defs second */
             for (uint8_t k = 0u; k < ins->op_count; ++k) {
                 if (ins->ops[k].kind == MOP_VREG && ins->ops[k].is_def) {
                     MVReg v = ins->ops[k].u.vreg;
-                    if (v < nv) bs_set(def_s, v);
+                    if (v < nv) {
+                        bs_set(def_s, v);
+                        add_spill_weight(&v_ivs[v], bw);
+                    }
                 }
             }
         }
@@ -898,20 +1001,20 @@ static void compute_intervals(const MFunc *mf, LiveInterval *v_ivs,
 
         for (uint32_t j = blk->insts.len; j-- > 0u; ) {
             const MInst *ins = &blk->insts.data[j];
-            uint32_t pos = bs + j * 2u;
+            uint32_t pos = bs + 2u + j * 2u;
 
             if (ins->op == MI_PCOPY) {
                 const MPCopyBundle *pc = &mf->pcopies.data[ins->aux_id];
-                /* Defs at pos */
+                /* Defs start at pos (strictly disjoint from uses [bs, pos)). */
                 for (uint32_t k = 0u; k < pc->count; ++k) {
                     MVReg dv = pc->entries[k].dst;
                     if (dv < nv) iv_trim_start(&v_ivs[dv], pos);
                 }
-                /* Uses up to pos */
+                /* Uses live up to pos. */
                 for (uint32_t k = 0u; k < pc->count; ++k) {
                     if (!pc->entries[k].src_is_imm) {
                         MVReg sv = pc->entries[k].src;
-                        if (sv < nv) iv_add_range(&v_ivs[sv], bs, pos > bs ? pos : pos + 1u);
+                        if (sv < nv) iv_add_range(&v_ivs[sv], bs, pos);
                     }
                 }
                 continue;
@@ -942,8 +1045,7 @@ static void compute_intervals(const MFunc *mf, LiveInterval *v_ivs,
                         uint32_t def_pos = ins->ops[k].is_early_clobber ? (pos - 1u) : pos;
                         iv_trim_start(&v_ivs[v], def_pos);
                         if (ins->ops[k].is_early_clobber) {
-                            /* Cover both [pos-1, pos) and [pos, pos+1) so even a dead
-                             * early-clobber def at j==0 (pos==bs) conflicts with uses [bs, bs+1). */
+                            /* Cover [pos-1, pos+1) so early-clobber conflicts with uses [bs, pos). */
                             iv_add_range(&v_ivs[v], def_pos, pos + 1u);
                         }
                     }
@@ -966,10 +1068,7 @@ static void compute_intervals(const MFunc *mf, LiveInterval *v_ivs,
                 if (ins->ops[k].kind == MOP_VREG && ins->ops[k].is_use) {
                     MVReg v = ins->ops[k].u.vreg;
                     if (v < nv) {
-                        /* For single-instruction defuse or normal use, live from block start to pos.
-                         * If pos == bs (first inst of block), add [bs, bs+1) so interval is non-empty! */
-                        uint32_t end_p = (pos > bs) ? pos : (pos + 1u);
-                        iv_add_range(&v_ivs[v], bs, end_p);
+                        iv_add_range(&v_ivs[v], bs, pos);
                     }
                 } else if (ins->ops[k].kind == MOP_PREG && ins->ops[k].is_use) {
                     MPReg p = ins->ops[k].u.preg;
@@ -1017,6 +1116,36 @@ static void compute_intervals(const MFunc *mf, LiveInterval *v_ivs,
  * Linear Scan Core (Per Register Class)
  * ========================================================================= */
 
+typedef struct {
+    MVReg    partner[8];
+    uint32_t weight[8];
+    uint8_t  count;
+} CopyHints;
+
+static void add_copy_hint(CopyHints *h, MVReg partner, uint32_t w) {
+    uint32_t cap = UINT32_MAX / 2u;
+    for (uint8_t i = 0u; i < h->count; ++i) {
+        if (h->partner[i] == partner) {
+            h->weight[i] = (h->weight[i] >= cap - w) ? cap : (h->weight[i] + w);
+            return;
+        }
+    }
+    if (h->count < 8u) {
+        h->partner[h->count] = partner;
+        h->weight[h->count]  = w;
+        h->count++;
+    } else {
+        uint8_t min_i = 0u;
+        for (uint8_t i = 1u; i < 8u; ++i) {
+            if (h->weight[i] < h->weight[min_i]) min_i = i;
+        }
+        if (w > h->weight[min_i]) {
+            h->partner[min_i] = partner;
+            h->weight[min_i]  = w;
+        }
+    }
+}
+
 static const LiveInterval *g_sort_ivs = NULL;
 
 static int cmp_iv_order(const void *pa, const void *pb) {
@@ -1031,7 +1160,8 @@ static int cmp_iv_order(const void *pa, const void *pb) {
     return 0;
 }
 
-static void run_linear_scan_class(MFunc *mf, MRegClass rc, LiveInterval *v_ivs,
+static void run_linear_scan_class(MFunc *mf, MRegClass rc, const uint32_t *blk_weight,
+                                  LiveInterval *v_ivs,
                                   const LiveInterval *fixed_ivs, const LiveInterval *call_iv) {
     const ArchRegDesc *desc = get_arch_reg_desc(mf->target);
     const MPReg *pool = NULL;
@@ -1040,10 +1170,45 @@ static void run_linear_scan_class(MFunc *mf, MRegClass rc, LiveInterval *v_ivs,
     if (pool_len == 0u) return;
     uint32_t nv = mf->vregs.len;
 
-    uint32_t *order = (uint32_t *)malloc(((size_t)nv + 1u) * sizeof(uint32_t));
-    uint32_t *active = (uint32_t *)malloc(((size_t)nv + 1u) * sizeof(uint32_t));
-    uint32_t *inactive = (uint32_t *)malloc(((size_t)nv + 1u) * sizeof(uint32_t));
-    if (!order || !active || !inactive) abort();
+    uint32_t  *order    = (uint32_t *)malloc(((size_t)nv + 1u) * sizeof(uint32_t));
+    uint32_t  *active   = (uint32_t *)malloc(((size_t)nv + 1u) * sizeof(uint32_t));
+    uint32_t  *inactive = (uint32_t *)malloc(((size_t)nv + 1u) * sizeof(uint32_t));
+    CopyHints *hints    = (CopyHints *)calloc((size_t)nv + 1u, sizeof(CopyHints));
+    if (!order || !active || !inactive || !hints) abort();
+
+    /* Collect MI_PCOPY and MI_COPY coalescing affinities for this register class. */
+    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+        const MBlock *blk = &mf->blocks.data[b];
+        uint32_t bw = blk_weight[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const MInst *ins = &blk->insts.data[j];
+            if (ins->op == MI_PCOPY) {
+                const MPCopyBundle *pc = &mf->pcopies.data[ins->aux_id];
+                uint32_t pw = (bw <= UINT32_MAX / 2u) ? (bw * 2u) : bw;
+                for (uint32_t k = 0u; k < pc->count; ++k) {
+                    if (pc->entries[k].src_is_imm) continue;
+                    MVReg dv = pc->entries[k].dst;
+                    MVReg sv = pc->entries[k].src;
+                    if (dv < nv && sv < nv && dv != sv &&
+                        mf->vregs.data[dv].rclass == rc &&
+                        mf->vregs.data[sv].rclass == rc) {
+                        add_copy_hint(&hints[dv], sv, pw);
+                        add_copy_hint(&hints[sv], dv, pw);
+                    }
+                }
+            } else if (ins->op == MI_COPY && ins->op_count == 2u &&
+                       ins->ops[0].kind == MOP_VREG && ins->ops[1].kind == MOP_VREG) {
+                MVReg dv = ins->ops[0].u.vreg;
+                MVReg sv = ins->ops[1].u.vreg;
+                if (dv < nv && sv < nv && dv != sv &&
+                    mf->vregs.data[dv].rclass == rc &&
+                    mf->vregs.data[sv].rclass == rc) {
+                    add_copy_hint(&hints[dv], sv, bw);
+                    add_copy_hint(&hints[sv], dv, bw);
+                }
+            }
+        }
+    }
 
     uint32_t norder = 0u;
     for (uint32_t v = 0u; v < nv; ++v) {
@@ -1128,11 +1293,25 @@ static void run_linear_scan_class(MFunc *mf, MRegClass rc, LiveInterval *v_ivs,
             }
         }
 
-        /* 4. Try hint register first, then first free register in pool order (caller-saved first). */
+        /* 4. Try fixed hint register, then highest-weight already-allocated copy/phi partner,
+         *    then first free register in pool order (caller-saved first). */
         MPReg chosen = MREG_NONE;
         MPReg hint = mf->vregs.data[cur_v].hint_preg;
         if (hint != MREG_NONE && is_allocatable_preg(desc, rc, hint) && free_until[hint] >= cur_e) {
             chosen = hint;
+        }
+        if (chosen == MREG_NONE && hints[cur_v].count > 0u) {
+            uint32_t best_w = 0u;
+            for (uint8_t hi = 0u; hi < hints[cur_v].count; ++hi) {
+                MVReg pv = hints[cur_v].partner[hi];
+                uint32_t pw = hints[cur_v].weight[hi];
+                MPReg p = v_ivs[pv].assigned;
+                if (p != MREG_NONE && pw > best_w &&
+                    is_allocatable_preg(desc, rc, p) && free_until[p] >= cur_e) {
+                    best_w = pw;
+                    chosen = p;
+                }
+            }
         }
         if (chosen == MREG_NONE) {
             for (uint32_t pi = 0u; pi < pool_len; ++pi) {
@@ -1150,16 +1329,25 @@ static void run_linear_scan_class(MFunc *mf, MRegClass rc, LiveInterval *v_ivs,
             continue;
         }
 
-        /* 5. No register free for full interval: try evicting the furthest-ending active
-         *    interval whose register has no fixed/inactive conflict with cur. */
+        /* 5. No register free for full interval: evict the lowest spill-weight active interval
+         *    (rematerializable constants have weight 0; ties broken by furthest end),
+         *    only if it is cheaper (or equal weight and ends strictly later) than cur. */
+        uint32_t cur_w = cur->is_remat ? 0u : cur->spill_weight;
         uint32_t evict_idx = UINT32_MAX;
-        uint32_t max_end   = cur_e;
+        uint32_t best_w    = UINT32_MAX;
+        uint32_t best_end  = 0u;
         for (uint32_t i = 0u; i < nactive; ++i) {
             uint32_t av = active[i];
             MPReg p = v_ivs[av].assigned;
             if (p >= 64u) continue;
+            uint32_t av_w   = v_ivs[av].is_remat ? 0u : v_ivs[av].spill_weight;
             uint32_t av_end = iv_end(&v_ivs[av]);
-            if (av_end <= max_end) continue;
+            if (av_w > cur_w) continue;
+            if (av_w == cur_w && av_end <= cur_e) continue;
+            if (evict_idx != UINT32_MAX) {
+                if (av_w > best_w) continue;
+                if (av_w == best_w && av_end <= best_end) continue;
+            }
             /* Verify p has no fixed/inactive conflict with cur */
             if (iv_next_intersect(cur, &fixed_ivs[p]) < cur_e) continue;
             if (is_128_vec && desc->vec128_clobbers_cs_fp && is_callee_saved_fp(desc, p) && call_inter < cur_e) continue;
@@ -1172,7 +1360,8 @@ static void run_linear_scan_class(MFunc *mf, MRegClass rc, LiveInterval *v_ivs,
                 }
             }
             if (!clash) {
-                max_end   = av_end;
+                best_w    = av_w;
+                best_end  = av_end;
                 evict_idx = i;
             }
         }
@@ -1190,9 +1379,101 @@ static void run_linear_scan_class(MFunc *mf, MRegClass rc, LiveInterval *v_ivs,
         }
     }
 
+    /* Post-RA copy-partner recoloring: eliminate high-weight MI_PCOPY/MI_COPY moves
+     * caused by linear scan allocating an earlier caller-saved partner before a later
+     * call-crossing callee-saved partner (e.g. loop-header phi vs body phi across cold call).
+     * Only moves to registers ALREADY assigned to a copy partner (zero extra callee-saved
+     * prologue spills) and strictly increases total coalesced copy weight. */
+    if (norder > 1u) {
+        uint32_t reg_head[64];
+        for (uint32_t r = 0u; r < 64u; ++r) reg_head[r] = UINT32_MAX;
+        uint32_t *reg_next = (uint32_t *)malloc(((size_t)nv + 1u) * sizeof(uint32_t));
+        if (!reg_next) abort();
+        for (uint32_t v = 0u; v < nv; ++v) reg_next[v] = UINT32_MAX;
+
+        for (uint32_t oi = 0u; oi < norder; ++oi) {
+            uint32_t v = order[oi];
+            MPReg p = v_ivs[v].assigned;
+            if (p != MREG_NONE && p < 64u) {
+                reg_next[v] = reg_head[p];
+                reg_head[p] = v;
+            }
+        }
+
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            bool any_recolored = false;
+            for (uint32_t oi = 0u; oi < norder; ++oi) {
+                uint32_t v = order[oi];
+                MPReg cur_p = v_ivs[v].assigned;
+                if (cur_p == MREG_NONE || cur_p >= 64u || hints[v].count == 0u) continue;
+
+                const LiveInterval *viv = &v_ivs[v];
+                uint64_t cur_score = (mf->vregs.data[v].hint_preg == cur_p) ? 1u : 0u;
+                for (uint8_t hi = 0u; hi < hints[v].count; ++hi) {
+                    if (v_ivs[hints[v].partner[hi]].assigned == cur_p) {
+                        cur_score += hints[v].weight[hi];
+                    }
+                }
+
+                bool is_128_vec = (rc == MREG_CLASS_FP && viv->byte_size == 16u);
+                uint32_t call_inter = is_128_vec ? iv_next_intersect(viv, call_iv) : UINT32_MAX;
+
+                MPReg best_p = MREG_NONE;
+                uint64_t best_score = cur_score;
+                for (uint8_t hi = 0u; hi < hints[v].count; ++hi) {
+                    MPReg cand_p = v_ivs[hints[v].partner[hi]].assigned;
+                    if (cand_p == MREG_NONE || cand_p >= 64u || cand_p == cur_p) continue;
+                    if (!is_allocatable_preg(desc, rc, cand_p)) continue;
+
+                    uint64_t cand_score = (mf->vregs.data[v].hint_preg == cand_p) ? 1u : 0u;
+                    for (uint8_t hj = 0u; hj < hints[v].count; ++hj) {
+                        if (v_ivs[hints[v].partner[hj]].assigned == cand_p) {
+                            cand_score += hints[v].weight[hj];
+                        }
+                    }
+                    if (cand_score <= best_score) continue;
+
+                    /* Verify cand_p is 100% conflict-free for v. */
+                    if (iv_next_intersect(viv, &fixed_ivs[cand_p]) != UINT32_MAX) continue;
+                    if (is_128_vec && desc->vec128_clobbers_cs_fp &&
+                        is_callee_saved_fp(desc, cand_p) && call_inter != UINT32_MAX) {
+                        continue;
+                    }
+                    bool clash = false;
+                    for (uint32_t u = reg_head[cand_p]; u != UINT32_MAX; u = reg_next[u]) {
+                        if (iv_next_intersect(viv, &v_ivs[u]) != UINT32_MAX) {
+                            clash = true;
+                            break;
+                        }
+                    }
+                    if (!clash) {
+                        best_score = cand_score;
+                        best_p = cand_p;
+                    }
+                }
+
+                if (best_p != MREG_NONE) {
+                    /* Unlink v from reg_head[cur_p] and prepend to reg_head[best_p]. */
+                    uint32_t *pp = &reg_head[cur_p];
+                    while (*pp != UINT32_MAX) {
+                        if (*pp == v) { *pp = reg_next[v]; break; }
+                        pp = &reg_next[*pp];
+                    }
+                    reg_next[v] = reg_head[best_p];
+                    reg_head[best_p] = v;
+                    v_ivs[v].assigned = best_p;
+                    any_recolored = true;
+                }
+            }
+            if (!any_recolored) break;
+        }
+        free(reg_next);
+    }
+
     free(order);
     free(active);
     free(inactive);
+    free(hints);
 }
 
 /* =========================================================================
@@ -1265,63 +1546,7 @@ static void emit_mov_imm64(const ArchRegDesc *desc, MInstVec *out, MPReg dst, ui
         PIR_VEC_PUSH(out, minst_make_2(desc->imm_op, inst_w, loc, mop_preg_def(dst), mop_imm(imm_val)));
         return;
     }
-    if (width <= 4u) {
-        val &= 0xFFFFFFFFu;
-        uint16_t lo = (uint16_t)(val & 0xFFFFu);
-        uint16_t hi = (uint16_t)((val >> 16u) & 0xFFFFu);
-        MInst m = minst_make_2(MI_A64_MOVZ, 4u, loc, mop_preg_def(dst), mop_imm(lo));
-        m.aux_width = 0u;
-        PIR_VEC_PUSH(out, m);
-        if (hi != 0u) {
-            MInst k = minst_make_2(MI_A64_MOVK, 4u, loc, mop_preg_defuse(dst), mop_imm(hi));
-            k.aux_width = 16u;
-            PIR_VEC_PUSH(out, k);
-        }
-        return;
-    }
-    /* 64-bit immediate */
-    uint16_t chunks[4] = {
-        (uint16_t)(val & 0xFFFFu),
-        (uint16_t)((val >> 16u) & 0xFFFFu),
-        (uint16_t)((val >> 32u) & 0xFFFFu),
-        (uint16_t)((val >> 48u) & 0xFFFFu)
-    };
-    uint32_t zcnt = 0u, fcnt = 0u;
-    for (uint32_t i = 0u; i < 4u; ++i) {
-        if (chunks[i] == 0u) zcnt++;
-        if (chunks[i] == 0xFFFFu) fcnt++;
-    }
-    bool first = true;
-    if (fcnt > zcnt) {
-        for (uint32_t i = 0u; i < 4u; ++i) {
-            if (chunks[i] == 0xFFFFu && !(first && i == 3u)) continue;
-            if (first) {
-                MInst m = minst_make(MI_A64_MOVN, 8u, loc);
-                m.aux_width = (uint8_t)(i * 16u);
-                m.op_count = 2u; m.ops[0] = mop_preg_def(dst); m.ops[1] = mop_imm((uint16_t)(~chunks[i]));
-                PIR_VEC_PUSH(out, m);
-                first = false;
-            } else {
-                MInst k = minst_make_2(MI_A64_MOVK, 8u, loc, mop_preg_defuse(dst), mop_imm(chunks[i]));
-                k.aux_width = (uint8_t)(i * 16u);
-                PIR_VEC_PUSH(out, k);
-            }
-        }
-    } else {
-        for (uint32_t i = 0u; i < 4u; ++i) {
-            if (chunks[i] == 0u && !(first && i == 3u)) continue;
-            if (first) {
-                MInst m = minst_make_2(MI_A64_MOVZ, 8u, loc, mop_preg_def(dst), mop_imm(chunks[i]));
-                m.aux_width = (uint8_t)(i * 16u);
-                PIR_VEC_PUSH(out, m);
-                first = false;
-            } else {
-                MInst k = minst_make_2(MI_A64_MOVK, 8u, loc, mop_preg_defuse(dst), mop_imm(chunks[i]));
-                k.aux_width = (uint8_t)(i * 16u);
-                PIR_VEC_PUSH(out, k);
-            }
-        }
-    }
+    pir_a64_emit_mov_imm(out, mop_preg_def(dst), mop_preg_defuse(dst), val, width, loc);
 }
 
 static void emit_pcloc_move(MInstVec *out, PCLoc dst, PCLoc src,
@@ -1349,12 +1574,14 @@ typedef struct {
 } PendingCopy;
 
 static void lower_pcopy_bundle(const MFunc *mf, const ArchRegDesc *desc,
-                               const MPCopyBundle *pc, uint32_t loc, MInstVec *out) {
+                               const MPCopyBundle *pc, const uint8_t *remat_ok,
+                               const MInst *remat_inst, uint32_t loc, MInstVec *out) {
     if (pc->count == 0u) return;
     MPReg cyc_gp  = desc->pcopy_cyc_gp;
     MPReg slot_gp = desc->pcopy_slot_gp;
     MPReg cyc_fp  = desc->pcopy_cyc_fp;
     MPReg slot_fp = desc->pcopy_slot_fp;
+    uint32_t nv   = mf->vregs.len;
 
     PendingCopy *copies = (PendingCopy *)calloc(pc->count, sizeof(PendingCopy));
     if (!copies) abort();
@@ -1362,8 +1589,13 @@ static void lower_pcopy_bundle(const MFunc *mf, const ArchRegDesc *desc,
 
     for (uint32_t i = 0u; i < pc->count; ++i) {
         if (pc->entries[i].src_is_imm) continue;
+        MVReg sv = pc->entries[i].src;
+        if (sv < nv && remat_ok && remat_ok[sv] &&
+            mf->vregs.data[sv].assigned_preg == MREG_NONE) {
+            continue; /* Emitted directly below after reg/slot copies */
+        }
         PCLoc d = vreg_to_pcloc(mf, pc->entries[i].dst);
-        PCLoc s = vreg_to_pcloc(mf, pc->entries[i].src);
+        PCLoc s = vreg_to_pcloc(mf, sv);
         if (pcloc_eq(d, s)) continue;
         copies[ncopies].dst  = d;
         copies[ncopies].src  = s;
@@ -1413,9 +1645,26 @@ static void lower_pcopy_bundle(const MFunc *mf, const ArchRegDesc *desc,
     }
     free(copies);
 
-    /* Emit immediate-source copies LAST (they read no locations, so cannot clobber any src). */
+    /* Emit immediate-source & spilled-remat-source copies LAST (they read no live
+     * regs/slots, so they cannot clobber any reg/slot copy source). */
     for (uint32_t i = 0u; i < pc->count; ++i) {
-        if (!pc->entries[i].src_is_imm) continue;
+        if (!pc->entries[i].src_is_imm) {
+            MVReg sv = pc->entries[i].src;
+            if (sv < nv && remat_ok && remat_ok[sv] &&
+                mf->vregs.data[sv].assigned_preg == MREG_NONE) {
+                PCLoc d = vreg_to_pcloc(mf, pc->entries[i].dst);
+                MPReg target_reg = (d.kind == PC_LOC_REG) ? d.preg : cyc_gp;
+                MInst rm = remat_inst[sv];
+                rm.loc_idx = loc;
+                rm.ops[0]  = mop_preg_def(target_reg);
+                PIR_VEC_PUSH(out, rm);
+                if (d.kind == PC_LOC_SLOT) {
+                    PIR_VEC_PUSH(out, minst_make_2(MI_STORE_SLOT, d.byte_size, loc,
+                        mop_preg_use(target_reg), mop_slot(d.slot_id)));
+                }
+            }
+            continue;
+        }
         PCLoc d = vreg_to_pcloc(mf, pc->entries[i].dst);
         uint64_t bits = pc->entries[i].imm_bits;
         if (d.rclass == MREG_CLASS_GP) {
@@ -1451,7 +1700,9 @@ static void lower_pcopy_bundle(const MFunc *mf, const ArchRegDesc *desc,
  * Post-Allocation Rewriting (Spill Reloads/Stores + VReg -> PReg)
  * ========================================================================= */
 
-static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc, PirDiag *diag) {
+static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
+                           const uint8_t *remat_ok, const MInst *remat_inst,
+                           PirDiag *diag) {
     const MPReg *GP_SCRATCH = desc->gp_scratch;
     const MPReg *FP_SCRATCH = desc->fp_scratch;
     MPReg addr_tmp_gp       = desc->addr_tmp_gp;
@@ -1463,8 +1714,19 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc, PirDiag *diag) {
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             MInst ins = blk->insts.data[j];
             if (ins.op == MI_PCOPY) {
-                lower_pcopy_bundle(mf, desc, &mf->pcopies.data[ins.aux_id], ins.loc_idx, &out);
+                lower_pcopy_bundle(mf, desc, &mf->pcopies.data[ins.aux_id],
+                                   remat_ok, remat_inst, ins.loc_idx, &out);
                 continue;
+            }
+            /* Skip the original defining MOVZ/MOVN/FRAME_ADDR of a spilled remat vreg. */
+            if ((ins.op == MI_A64_MOVZ || ins.op == MI_A64_MOVN || ins.op == MI_FRAME_ADDR) &&
+                ins.op_count >= 2u && ins.ops[0].kind == MOP_VREG &&
+                ins.ops[0].is_def && !ins.ops[0].is_use) {
+                MVReg dv = ins.ops[0].u.vreg;
+                if (dv < mf->vregs.len && remat_ok[dv] &&
+                    mf->vregs.data[dv].assigned_preg == MREG_NONE) {
+                    continue;
+                }
             }
 
             /* Collect unique spilled vregs in this instruction; duplicate vregs share one scratch. */
@@ -1582,12 +1844,20 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc, PirDiag *diag) {
             }
             for (uint32_t phase = 0u; phase < 2u; ++phase) {
                 for (uint32_t m = 0u; m < nmapped; ++m) {
-                    const MVRegInfo *vi = &mf->vregs.data[mapped_v[m]];
+                    MVReg mv = mapped_v[m];
+                    const MVRegInfo *vi = &mf->vregs.data[mv];
                     if (!mapped_need_load[m] || vi->rclass != MREG_CLASS_GP) continue;
                     bool is_addr_tmp = (mapped_p[m] == addr_tmp_gp);
                     if ((phase == 1u) != is_addr_tmp) continue;
-                    PIR_VEC_PUSH(&out, minst_make_2(MI_LOAD_SLOT, vi->byte_size, ins.loc_idx,
-                        mop_preg_def(mapped_p[m]), mop_slot((uint32_t)vi->spill_slot)));
+                    if (remat_ok[mv]) {
+                        MInst rm = remat_inst[mv];
+                        rm.loc_idx = ins.loc_idx;
+                        rm.ops[0]  = mop_preg_def(mapped_p[m]);
+                        PIR_VEC_PUSH(&out, rm);
+                    } else {
+                        PIR_VEC_PUSH(&out, minst_make_2(MI_LOAD_SLOT, vi->byte_size, ins.loc_idx,
+                            mop_preg_def(mapped_p[m]), mop_slot((uint32_t)vi->spill_slot)));
+                    }
                 }
             }
 
@@ -1759,24 +2029,80 @@ bool pir_mir_verify_post_ra(const MFunc *mf, PirDiag *diag) {
 
 bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
     uint32_t nv = mf->vregs.len;
+    uint32_t nb = mf->blocks.len;
     LiveInterval *v_ivs = (LiveInterval *)calloc((size_t)nv + 1u, sizeof(LiveInterval));
+    uint32_t *blk_weight = (uint32_t *)calloc((size_t)nb + 1u, sizeof(uint32_t));
+    uint8_t  *remat_ok   = (uint8_t *)calloc((size_t)nv + 1u, sizeof(uint8_t));
+    MInst    *remat_inst = (MInst *)calloc((size_t)nv + 1u, sizeof(MInst));
+    uint8_t  *def_cnt    = (uint8_t *)calloc((size_t)nv + 1u, sizeof(uint8_t));
+    uint8_t  *in_pcopy   = (uint8_t *)calloc((size_t)nv + 1u, sizeof(uint8_t));
     LiveInterval fixed_ivs[64];
     LiveInterval call_iv;
     memset(fixed_ivs, 0, sizeof(fixed_ivs));
     memset(&call_iv, 0, sizeof(call_iv));
-    if (!v_ivs) abort();
+    if (!v_ivs || !blk_weight || !remat_ok || !remat_inst || !def_cnt || !in_pcopy) abort();
+
+    /* Identify single-def 1-instruction constant/frame-addr materializations (ARM64 MOVZ/MOVN
+     * and AArch64/x64 MI_FRAME_ADDR) that are not MI_PCOPY dsts so they can be rematerialized
+     * cheaply if spilled (including when used as MI_PCOPY sources). */
+    bool allow_frame_remat = (mf->target && (mf->target->arch == PIR_ARCH_ARM64 ||
+                                             mf->target->arch == PIR_ARCH_X86_64));
+    for (uint32_t b = 0u; b < nb; ++b) {
+        const MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const MInst *ins = &blk->insts.data[j];
+            if (ins->op == MI_PCOPY) {
+                const MPCopyBundle *pc = &mf->pcopies.data[ins->aux_id];
+                for (uint32_t k = 0u; k < pc->count; ++k) {
+                    if (pc->entries[k].dst < nv) in_pcopy[pc->entries[k].dst] = 1u;
+                }
+                continue;
+            }
+            for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                if (ins->ops[k].kind == MOP_VREG && ins->ops[k].is_def) {
+                    MVReg v = ins->ops[k].u.vreg;
+                    if (v < nv && def_cnt[v] < 2u) {
+                        def_cnt[v]++;
+                        bool is_mov_imm = ((ins->op == MI_A64_MOVZ || ins->op == MI_A64_MOVN) &&
+                                           ins->op_count == 2u && k == 0u && !ins->ops[0].is_use &&
+                                           ins->ops[1].kind == MOP_IMM);
+                        bool is_faddr   = (allow_frame_remat && ins->op == MI_FRAME_ADDR &&
+                                           ins->op_count >= 2u && ins->op_count <= 3u &&
+                                           k == 0u && !ins->ops[0].is_use &&
+                                           ins->ops[1].kind == MOP_SLOT &&
+                                           (ins->op_count == 2u || ins->ops[2].kind == MOP_IMM));
+                        if (def_cnt[v] == 1u && (is_mov_imm || is_faddr)) {
+                            remat_ok[v]   = 1u;
+                            remat_inst[v] = *ins;
+                        } else {
+                            remat_ok[v] = 0u;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     for (uint32_t v = 0u; v < nv; ++v) {
+        if (def_cnt[v] != 1u || in_pcopy[v] ||
+            mf->vregs.data[v].fixed_preg != MREG_NONE ||
+            mf->vregs.data[v].rclass != MREG_CLASS_GP) {
+            remat_ok[v] = 0u;
+        }
         v_ivs[v].vreg      = v;
         v_ivs[v].rclass    = mf->vregs.data[v].rclass;
         v_ivs[v].byte_size = mf->vregs.data[v].byte_size;
         v_ivs[v].assigned  = MREG_NONE;
+        v_ivs[v].is_remat  = (remat_ok[v] != 0u);
     }
+    free(def_cnt);
+    free(in_pcopy);
 
-    compute_intervals(mf, v_ivs, fixed_ivs, &call_iv);
+    compute_block_weights(mf, blk_weight);
+    compute_intervals(mf, blk_weight, v_ivs, fixed_ivs, &call_iv);
 
-    run_linear_scan_class(mf, MREG_CLASS_GP, v_ivs, fixed_ivs, &call_iv);
-    run_linear_scan_class(mf, MREG_CLASS_FP, v_ivs, fixed_ivs, &call_iv);
+    run_linear_scan_class(mf, MREG_CLASS_GP, blk_weight, v_ivs, fixed_ivs, &call_iv);
+    run_linear_scan_class(mf, MREG_CLASS_FP, blk_weight, v_ivs, fixed_ivs, &call_iv);
 
     /* Commit assignments & allocate unique spill slots per spilled vreg (safe for setjmp/longjmp). */
     const ArchRegDesc *desc = get_arch_reg_desc(mf->target);
@@ -1786,10 +2112,14 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
         MVRegInfo *vi = &mf->vregs.data[v];
         if (v_ivs[v].spilled || v_ivs[v].assigned == MREG_NONE) {
             vi->assigned_preg = MREG_NONE;
-            uint32_t min_sz = (uint32_t)desc->min_spill_size;
-            uint32_t sz = vi->byte_size >= min_sz ? vi->byte_size : min_sz;
-            uint32_t al = (desc->fixed_spill_align != 0u) ? (uint32_t)desc->fixed_spill_align : sz;
-            vi->spill_slot = (int32_t)mfunc_add_slot(mf, sz, al, true);
+            if (remat_ok[v]) {
+                vi->spill_slot = -1;
+            } else {
+                uint32_t min_sz = (uint32_t)desc->min_spill_size;
+                uint32_t sz = vi->byte_size >= min_sz ? vi->byte_size : min_sz;
+                uint32_t al = (desc->fixed_spill_align != 0u) ? (uint32_t)desc->fixed_spill_align : sz;
+                vi->spill_slot = (int32_t)mfunc_add_slot(mf, sz, al, true);
+            }
         } else {
             vi->assigned_preg = v_ivs[v].assigned;
             vi->spill_slot    = -1;
@@ -1801,7 +2131,7 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
         }
     }
 
-    bool ok = rewrite_blocks(mf, desc, diag);
+    bool ok = rewrite_blocks(mf, desc, remat_ok, remat_inst, diag);
 
     /* Ensure any explicit callee-saved physical register defs (e.g. AVR call args in r8..r17,
      * Thumb-2/M68k/s390x/Win64/MIPS callee-saved scratch regs) are recorded for frame lowering. */
@@ -1828,5 +2158,8 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
     for (uint32_t r = 0u; r < 64u; ++r) free(fixed_ivs[r].ranges);
     free(call_iv.ranges);
     free(v_ivs);
+    free(blk_weight);
+    free(remat_ok);
+    free(remat_inst);
     return ok;
 }

@@ -156,14 +156,7 @@ static void hoist_inst(PirFunction *fn, PirBlockId from_b, uint32_t idx, PirBloc
     }
 
     PirInst *ins = &fn->insts.data[iid];
-    if ((ins->op == PIR_OP_ADD || ins->op == PIR_OP_SUB || ins->op == PIR_OP_MUL) &&
-        (ins->flags & (PIR_FLAG_UNSAFE_S | PIR_FLAG_UNSAFE_U)) != 0u) {
-        ins->flags &= ~(uint32_t)(PIR_FLAG_UNSAFE_S | PIR_FLAG_UNSAFE_U);
-        ins->flags |= PIR_FLAG_WRAP;
-    }
-    if (ins->op == PIR_OP_PTR_ADD) {
-        ins->flags &= ~(uint32_t)PIR_FLAG_INBOUNDS;
-    }
+    pir_inst_clear_spec_flags(ins);
     uint32_t rc = pir_inst_result_count(ins);
     for (uint32_t r = 0u; r < rc; ++r) {
         PirValueId rv = pir_inst_result(ins, r);
@@ -222,9 +215,16 @@ void pir_opt_licm(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) 
                         if ((pir_inst_effects(mod, fn, ins) & PIR_EFF_PURE_HOISTABLE) != 0u &&
                             all_ops_invariant(fn, lp, ins)) {
                             /* 128-bit vector regs are caller-saved on AAPCS64 and SysV x64, and
-                             * trivial constants are cheaper to rematerialize than to hold in a
-                             * callee-saved register or spill slot across a call. */
-                            if (!(has_call && (ins->ty.kind == PIR_TYPE_VECTOR || ins->op == PIR_OP_CONST))) {
+                             * trivial constants / symbol addresses / constant-offset ptr_add are
+                             * cheaper to fold or rematerialize than to hold in callee-saved regs
+                             * or spill slots across a call. */
+                            bool is_const_ptr_add = (ins->op == PIR_OP_PTR_ADD &&
+                                                     ins->operand_count == 2u &&
+                                                     ins->operands[1].kind == PIR_OPER_IMM_INT);
+                            if (!(has_call && (ins->ty.kind == PIR_TYPE_VECTOR ||
+                                               ins->op == PIR_OP_CONST ||
+                                               ins->op == PIR_OP_ADDR ||
+                                               is_const_ptr_add))) {
                                 can_hoist = true;
                             }
                         } else if (load_is_safe_to_hoist(mod, fn, target, &dom, lp, b, j, ins, has_barrier)) {

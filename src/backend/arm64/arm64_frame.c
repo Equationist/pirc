@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-#include "backend/asm_common.h"
 #include "backend/backend.h"
 #include "backend/isel_common.h"
 
@@ -11,26 +10,7 @@
 #include <string.h>
 
 static void emit_mov_u64(MInstVec *out, MPReg dst, uint64_t val, uint32_t loc) {
-    uint16_t chunks[4] = {
-        (uint16_t)(val & 0xFFFFu),
-        (uint16_t)((val >> 16u) & 0xFFFFu),
-        (uint16_t)((val >> 32u) & 0xFFFFu),
-        (uint16_t)((val >> 48u) & 0xFFFFu)
-    };
-    bool first = true;
-    for (uint32_t i = 0u; i < 4u; ++i) {
-        if (chunks[i] == 0u && !(first && i == 3u)) continue;
-        if (first) {
-            MInst m = minst_make_2(MI_A64_MOVZ, 8u, loc, mop_preg_def(dst), mop_imm(chunks[i]));
-            m.aux_width = (uint8_t)(i * 16u);
-            PIR_VEC_PUSH(out, m);
-            first = false;
-        } else {
-            MInst k = minst_make_2(MI_A64_MOVK, 8u, loc, mop_preg_defuse(dst), mop_imm(chunks[i]));
-            k.aux_width = (uint8_t)(i * 16u);
-            PIR_VEC_PUSH(out, k);
-        }
-    }
+    pir_a64_emit_mov_imm(out, mop_preg_def(dst), mop_preg_defuse(dst), val, 8u, loc);
 }
 
 /* Compute dst = base + signed_off using at most 1 scratch reg (which may equal dst). */
@@ -125,110 +105,6 @@ static void emit_sp_adjust(MInstVec *out, bool is_sub, uint64_t bytes,
         mop_preg_def(A64_SP), mop_preg_use(A64_SP), mop_preg_use(A64_SCRATCH_GP1)));
 }
 
-static bool a64_is_callee_saved_gp(MPReg r) {
-    return !a64_is_fp_preg(r) && r >= A64_GP(19u) && r <= A64_GP(28u);
-}
-
-static bool a64_is_caller_saved_gp(MPReg r) {
-    return !a64_is_fp_preg(r) && r <= A64_GP(14u);
-}
-
-static bool a64_is_safe_fastpath_alu(MOpcode op) {
-    return op == MI_COPY       || op == MI_A64_MOV_RR ||
-           op == MI_A64_MOVZ   || op == MI_A64_MOVN   || op == MI_A64_MOVK   ||
-           op == MI_A64_ADD_RR || op == MI_A64_ADD_RI ||
-           op == MI_A64_SUB_RR || op == MI_A64_SUB_RI ||
-           op == MI_A64_AND_RR || op == MI_A64_ORR_RR || op == MI_A64_EOR_RR ||
-           op == MI_A64_AND_RI || op == MI_A64_ORR_RI || op == MI_A64_EOR_RI ||
-           op == MI_A64_LSL_RI || op == MI_A64_LSR_RI || op == MI_A64_ASR_RI ||
-           op == MI_A64_SXTB   || op == MI_A64_SXTH   || op == MI_A64_SXTW   ||
-           op == MI_A64_UXTB   || op == MI_A64_UXTH   ||
-           op == MI_A64_CMP_RR || op == MI_A64_CMP_RI || op == MI_A64_TST_RR;
-}
-
-static bool a64_rewrite_fastpath_inst(MInst *ins, const MPReg cs_map[32],
-                                      const uint8_t cs_map_w[32],
-                                      uint32_t clobbered_mask,
-                                      uint32_t *out_def_mask) {
-    uint32_t def_mask = 0u;
-    for (uint32_t k = 0u; k < ins->op_count; ++k) {
-        MOperand *op = &ins->ops[k];
-        if (op->kind == MOP_IMM || op->kind == MOP_COND || op->kind == MOP_BLOCK) {
-            continue;
-        }
-        if (op->kind != MOP_PREG) return false;
-        MPReg r = op->u.preg;
-        if (a64_is_fp_preg(r)) return false;
-
-        if (op->is_use && op->is_def) {
-            if (!a64_is_caller_saved_gp(r)) return false;
-            def_mask |= (1u << a64_reg_num(r));
-        } else if (op->is_use) {
-            if (a64_is_callee_saved_gp(r)) {
-                uint32_t rn = a64_reg_num(r);
-                MPReg mapped = cs_map[rn];
-                if (mapped == MREG_NONE || ins->width > cs_map_w[rn]) return false;
-                if ((clobbered_mask & (1u << a64_reg_num(mapped))) != 0u) return false;
-                op->u.preg = mapped;
-            } else if (!a64_is_caller_saved_gp(r)) {
-                return false;
-            }
-        } else if (op->is_def) {
-            if (!a64_is_caller_saved_gp(r)) return false;
-            def_mask |= (1u << a64_reg_num(r));
-        }
-    }
-    if (ins->op == MI_COPY) {
-        ins->op = MI_A64_MOV_RR;
-    }
-    if (out_def_mask) *out_def_mask = def_mask;
-    return true;
-}
-
-static bool a64_collect_leaf_ret_path(const MFunc *mf, uint32_t start_bid,
-                                      const MPReg cs_map[32], const uint8_t cs_map_w[32],
-                                      MInst out_insts[8], uint32_t *out_len) {
-    uint32_t bid = start_bid;
-    uint32_t n_out = 0u;
-    uint32_t clobbered = 0u;
-
-    for (uint32_t hop = 0u; hop < 2u; ++hop) {
-        if (bid >= mf->blocks.len) return false;
-        const MBlock *blk = &mf->blocks.data[bid];
-        bool jumped = false;
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            MInst ins = blk->insts.data[j];
-            if (ins.op == MI_NOP) continue;
-            if (ins.op == MI_A64_RET) {
-                if (n_out >= 8u) return false;
-                out_insts[n_out++] = ins;
-                *out_len = n_out;
-                return true;
-            }
-            if (ins.op == MI_A64_B && j + 1u == blk->insts.len) {
-                uint32_t next_bid = ins.ops[0].u.block_id;
-                if (next_bid == bid) return false;
-                bid = next_bid;
-                jumped = true;
-                break;
-            }
-            if (!a64_is_safe_fastpath_alu(ins.op)) return false;
-            uint32_t def_m = 0u;
-            if (!a64_rewrite_fastpath_inst(&ins, cs_map, cs_map_w, clobbered, &def_m)) {
-                return false;
-            }
-            clobbered |= def_m;
-            if (ins.op == MI_A64_MOV_RR && ins.width == 8u && ins.ops[0].u.preg == ins.ops[1].u.preg) {
-                continue;
-            }
-            if (n_out >= 7u) return false;
-            out_insts[n_out++] = ins;
-        }
-        if (!jumped) return false;
-    }
-    return false;
-}
-
 static void emit_arm64_prologue(MInstVec *out, const MFunc *mf,
                                 const MPReg *cs_gp, uint32_t n_cs_gp,
                                 const int64_t *cs_gp_off, uint32_t n_gp_pairs,
@@ -312,224 +188,6 @@ static void emit_arm64_prologue(MInstVec *out, const MFunc *mf,
     }
 }
 
-static uint32_t a64_count_block_refs(const MFunc *mf, uint32_t target_bid,
-                                     uint32_t skip_bid0, uint32_t skip_bid1) {
-    uint32_t cnt = 0u;
-    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
-        if (b == skip_bid0 || b == skip_bid1) continue;
-        const MBlock *blk = &mf->blocks.data[b];
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            const MInst *ins = &blk->insts.data[j];
-            for (uint32_t k = 0u; k < ins->op_count; ++k) {
-                if (ins->ops[k].kind == MOP_BLOCK && ins->ops[k].u.block_id == target_bid) {
-                    cnt++;
-                }
-            }
-        }
-    }
-    for (uint32_t jt = 0u; jt < mf->jtables.len; ++jt) {
-        for (uint32_t k = 0u; k < mf->jtables.data[jt].num_entries; ++k) {
-            if (mf->jtables.data[jt].targets[k] == target_bid) cnt++;
-        }
-    }
-    return cnt;
-}
-
-/* Simple, sound ARM64 shrink-wrapping: when entry block (or its immediate jump target)
- * performs a pure caller-saved guard branching to a leaf early-return path (e.g. recursive
- * base cases in Fib/Tak/QSort), inline the epilogue-free leaf return directly into block 0
- * (zero taken branches on base case!) and attach the prologue + deferred arg copies directly
- * to slow_target (or a trampoline if slow_target has other predecessors). */
-static bool try_arm64_shrink_wrap(MFunc *mf,
-                                  const MPReg *cs_gp, uint32_t n_cs_gp,
-                                  const int64_t *cs_gp_off, uint32_t n_gp_pairs,
-                                  const MPReg *cs_fp, uint32_t n_cs_fp,
-                                  const int64_t *cs_fp_off, uint32_t n_fp_pairs,
-                                  int probe_mode, bool is_linux_va,
-                                  uint32_t *out_prol_bid, bool *out_prol_inlined) {
-    if (mf->blocks.len < 2u || mf->is_variadic || is_linux_va || probe_mode != 0 || mf->has_alloca_dyn) {
-        return false;
-    }
-    if (a64_count_block_refs(mf, 0u, MBLOCK_NONE, MBLOCK_NONE) != 0u) return false;
-
-    MPReg   cs_map[32];
-    uint8_t cs_map_w[32];
-    for (uint32_t r = 0u; r < 32u; ++r) { cs_map[r] = MREG_NONE; cs_map_w[r] = 0u; }
-
-    MInst    deferred[10];
-    uint32_t n_deferred = 0u;
-    uint32_t src_pinned_mask = 0u;
-
-    MInst    prefix[12];
-    uint32_t n_prefix = 0u;
-
-    const MBlock *blk0 = &mf->blocks.data[0];
-    uint32_t test_bid = 0u;
-    bool found_branch = false;
-    MInst br_inst;
-    memset(&br_inst, 0, sizeof(br_inst));
-    uint32_t t_bid = MBLOCK_NONE;
-    uint32_t f_bid = MBLOCK_NONE;
-    uint32_t ploc = (blk0->insts.len > 0u) ? blk0->insts.data[0].loc_idx : 0u;
-
-    for (uint32_t j = 0u; j < blk0->insts.len; ++j) {
-        MInst ins = blk0->insts.data[j];
-        if (ins.op == MI_NOP) continue;
-
-        /* Defer callee-saved entry-arg copies (`mov x19, x0`) into the slow-path prologue. */
-        if ((ins.op == MI_COPY || ins.op == MI_A64_MOV_RR) && ins.op_count == 2u &&
-            ins.ops[0].kind == MOP_PREG && ins.ops[1].kind == MOP_PREG &&
-            a64_is_callee_saved_gp(ins.ops[0].u.preg) &&
-            a64_is_caller_saved_gp(ins.ops[1].u.preg)) {
-            uint32_t dn = a64_reg_num(ins.ops[0].u.preg);
-            if (cs_map[dn] != MREG_NONE || n_deferred >= 10u) return false;
-            cs_map[dn]   = ins.ops[1].u.preg;
-            cs_map_w[dn] = ins.width;
-            src_pinned_mask |= (1u << a64_reg_num(ins.ops[1].u.preg));
-            if (ins.op == MI_COPY) ins.op = MI_A64_MOV_RR;
-            deferred[n_deferred++] = ins;
-            continue;
-        }
-
-        if (ins.op == MI_A64_B && j + 1u == blk0->insts.len) {
-            test_bid = ins.ops[0].u.block_id;
-            if (test_bid == 0u || test_bid >= mf->blocks.len) return false;
-            break;
-        }
-
-        if ((ins.op == MI_A64_BCOND || ins.op == MI_A64_CBZ || ins.op == MI_A64_CBNZ) &&
-            j + 2u == blk0->insts.len && blk0->insts.data[j + 1u].op == MI_A64_B) {
-            uint32_t br_def = 0u;
-            if (!a64_rewrite_fastpath_inst(&ins, cs_map, cs_map_w, 0u, &br_def)) return false;
-            br_inst = ins;
-            t_bid = ins.ops[1].u.block_id;
-            f_bid = blk0->insts.data[j + 1u].ops[0].u.block_id;
-            found_branch = true;
-            break;
-        }
-
-        if (!a64_is_safe_fastpath_alu(ins.op) || n_prefix >= 12u) return false;
-        uint32_t def_m = 0u;
-        if (!a64_rewrite_fastpath_inst(&ins, cs_map, cs_map_w, 0u, &def_m)) return false;
-        if ((def_m & src_pinned_mask) != 0u) return false;
-        if (ins.op == MI_A64_MOV_RR && ins.width == 8u && ins.ops[0].u.preg == ins.ops[1].u.preg) continue;
-        prefix[n_prefix++] = ins;
-    }
-
-    if (!found_branch) {
-        if (test_bid == 0u || test_bid >= mf->blocks.len) return false;
-        const MBlock *tblk = &mf->blocks.data[test_bid];
-        if (tblk->insts.len < 2u || tblk->insts.len > 6u) return false;
-        for (uint32_t j = 0u; j < tblk->insts.len; ++j) {
-            MInst ins = tblk->insts.data[j];
-            if (ins.op == MI_NOP) continue;
-            if ((ins.op == MI_A64_BCOND || ins.op == MI_A64_CBZ || ins.op == MI_A64_CBNZ) &&
-                j + 2u == tblk->insts.len && tblk->insts.data[j + 1u].op == MI_A64_B) {
-                uint32_t br_def = 0u;
-                if (!a64_rewrite_fastpath_inst(&ins, cs_map, cs_map_w, 0u, &br_def)) return false;
-                br_inst = ins;
-                t_bid = ins.ops[1].u.block_id;
-                f_bid = tblk->insts.data[j + 1u].ops[0].u.block_id;
-                found_branch = true;
-                break;
-            }
-            if (!a64_is_safe_fastpath_alu(ins.op) || n_prefix >= 12u) return false;
-            uint32_t def_m = 0u;
-            if (!a64_rewrite_fastpath_inst(&ins, cs_map, cs_map_w, 0u, &def_m)) return false;
-            if ((def_m & src_pinned_mask) != 0u) return false;
-            if (ins.op == MI_A64_MOV_RR && ins.width == 8u && ins.ops[0].u.preg == ins.ops[1].u.preg) continue;
-            prefix[n_prefix++] = ins;
-        }
-    }
-
-    if (!found_branch || t_bid >= mf->blocks.len || f_bid >= mf->blocks.len) return false;
-    if (t_bid == 0u || f_bid == 0u) return false;
-
-    MInst    t_leaf_insts[8], f_leaf_insts[8];
-    uint32_t t_leaf_len = 0u, f_leaf_len = 0u;
-    bool t_is_leaf = a64_collect_leaf_ret_path(mf, t_bid, cs_map, cs_map_w, t_leaf_insts, &t_leaf_len);
-    bool f_is_leaf = a64_collect_leaf_ret_path(mf, f_bid, cs_map, cs_map_w, f_leaf_insts, &f_leaf_len);
-    if (t_is_leaf == f_is_leaf) return false; /* exactly one side must be the leaf early return */
-
-    uint32_t slow_target    = t_is_leaf ? f_bid : t_bid;
-    const MInst *leaf_insts = t_is_leaf ? t_leaf_insts : f_leaf_insts;
-    uint32_t     leaf_len   = t_is_leaf ? t_leaf_len   : f_leaf_len;
-
-    /* Determine whether test_bid becomes dead after bypassing it from block 0,
-     * and whether slow_target has zero other predecessors so we can prepend the prologue directly! */
-    bool test_becomes_dead = (test_bid != 0u &&
-                              a64_count_block_refs(mf, test_bid, 0u, MBLOCK_NONE) == 0u);
-    uint32_t skip1 = test_becomes_dead ? test_bid : MBLOCK_NONE;
-    bool slow_single_pred = (slow_target != test_bid &&
-                             a64_count_block_refs(mf, slow_target, 0u, skip1) == 0u);
-
-    if (test_becomes_dead) {
-        /* Turn dead test_bid into a 1-inst jump trampoline so arm64_asm omits it completely. */
-        MInstVec empty_jmp = {0};
-        PIR_VEC_PUSH(&empty_jmp, minst_make_1(MI_A64_B, 4u, ploc, mop_block(slow_target)));
-        PIR_VEC_FREE(&mf->blocks.data[test_bid].insts);
-        mf->blocks.data[test_bid].insts = empty_jmp;
-    }
-
-    uint32_t prol_target = slow_target;
-    if (slow_single_pred) {
-        /* Prepend prologue + deferred copies directly to slow_target (zero extra branch!). */
-        MInstVec pvec = {0};
-        emit_arm64_prologue(&pvec, mf, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
-                            cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs, probe_mode, is_linux_va, false, ploc);
-        for (uint32_t i = 0u; i < n_deferred; ++i) {
-            PIR_VEC_PUSH(&pvec, deferred[i]);
-        }
-        MBlock *sblk = &mf->blocks.data[slow_target];
-        for (uint32_t i = 0u; i < sblk->insts.len; ++i) {
-            PIR_VEC_PUSH(&pvec, sblk->insts.data[i]);
-        }
-        PIR_VEC_FREE(&sblk->insts);
-        sblk->insts = pvec;
-        *out_prol_bid     = slow_target;
-        *out_prol_inlined = true;
-    } else {
-        uint32_t prol_bid = mf->blocks.len;
-        MBlock prol_blk;
-        memset(&prol_blk, 0, sizeof(prol_blk));
-        prol_blk.id = prol_bid;
-        emit_arm64_prologue(&prol_blk.insts, mf, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
-                            cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs, probe_mode, is_linux_va, false, ploc);
-        for (uint32_t i = 0u; i < n_deferred; ++i) {
-            PIR_VEC_PUSH(&prol_blk.insts, deferred[i]);
-        }
-        PIR_VEC_PUSH(&prol_blk.insts, minst_make_1(MI_A64_B, 4u, ploc, mop_block(slow_target)));
-        PIR_VEC_PUSH(&mf->blocks, prol_blk);
-        prol_target       = prol_bid;
-        *out_prol_bid     = prol_bid;
-        *out_prol_inlined = false;
-    }
-
-    /* Rewrite block 0: guard -> conditional branch to prol_target; fallthrough to inline leaf ret! */
-    MInstVec new0 = {0};
-    for (uint32_t i = 0u; i < n_prefix; ++i) {
-        PIR_VEC_PUSH(&new0, prefix[i]);
-    }
-    if (t_is_leaf) {
-        if (br_inst.op == MI_A64_BCOND) {
-            br_inst.ops[0].u.cond = pir_asm_invert_cond(br_inst.ops[0].u.cond);
-        } else if (br_inst.op == MI_A64_CBZ) {
-            br_inst.op = MI_A64_CBNZ;
-        } else if (br_inst.op == MI_A64_CBNZ) {
-            br_inst.op = MI_A64_CBZ;
-        }
-    }
-    br_inst.ops[1] = mop_block(prol_target);
-    PIR_VEC_PUSH(&new0, br_inst);
-    for (uint32_t i = 0u; i < leaf_len; ++i) {
-        PIR_VEC_PUSH(&new0, leaf_insts[i]);
-    }
-
-    PIR_VEC_FREE(&mf->blocks.data[0].insts);
-    mf->blocks.data[0].insts = new0;
-    return true;
-}
-
 bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
     (void)diag;
     bool is_darwin   = (mf->target->os == PIR_OS_MACOS);
@@ -599,21 +257,37 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                    : is_win64  ? ((mf->local_frame_size >= 4096u)  ? 3 : 0)
                                : ((mf->local_frame_size >= 4096u)  ? 2 : 0);
 
-    /* Attempt shrink-wrapping so base-case / fast-path returns skip the frame prologue & epilogue. */
-    uint32_t sw_prol_bid = MBLOCK_NONE;
-    bool sw_prol_inlined = false;
-    bool shrink_wrapped = try_arm64_shrink_wrap(mf, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
-                                                cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs,
-                                                probe_mode, is_linux_va,
-                                                &sw_prol_bid, &sw_prol_inlined);
+    /* Pure zero-frame leaf omission: when a function has no calls, no callee-saved regs,
+     * no local stack slots, no dynamic alloca, is non-variadic, and never touches x29/stack args,
+     * omit the frame pointer push/pop completely (valid under AAPCS64 and Darwin ABI). */
+    bool omit_leaf_fp = (n_cs_gp == 0u && n_cs_fp == 0u &&
+                         mf->local_frame_size == 0u && !mf->has_alloca_dyn &&
+                         !mf->is_variadic && !is_linux_va && !is_win64_va &&
+                         mf->slots.len == 0u && mf->max_out_args_bytes == 0u);
+    if (omit_leaf_fp) {
+        for (uint32_t b = 0u; b < mf->blocks.len && omit_leaf_fp; ++b) {
+            const MBlock *blk = &mf->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const MInst *ins = &blk->insts.data[j];
+                if (ins->is_call || ins->op == MI_A64_BL || ins->op == MI_A64_BLR ||
+                    ins->op == MI_A64_TLS_ADDR || ins->op == MI_LOAD_INARG ||
+                    ins->op == MI_STORE_OUTARG || ins->op == MI_FRAME_ADDR ||
+                    ins->op == MI_LOAD_SLOT || ins->op == MI_STORE_SLOT ||
+                    ins->op == MI_VA_START || ins->op == MI_A64_MOV_SP) {
+                    omit_leaf_fp = false;
+                    break;
+                }
+            }
+        }
+    }
 
-    /* 3. Rewrite every block: prepend prologue in block 0 (unless shrink-wrapped), expand pseudo-ops, expand epilogue before RET. */
+    /* 3. Rewrite every block: prepend prologue in block 0 (unless leaf-omitted),
+     *    expand pseudo-ops, expand epilogue before RET. */
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
-        if (shrink_wrapped && (b == 0u || (!sw_prol_inlined && b == sw_prol_bid))) continue;
         MBlock *blk = &mf->blocks.data[b];
         MInstVec out = {0};
 
-        if (b == 0u && !shrink_wrapped) {
+        if (b == 0u && !omit_leaf_fp) {
             uint32_t ploc = (blk->insts.len > 0u) ? blk->insts.data[0].loc_idx : 0u;
             emit_arm64_prologue(&out, mf, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
                                 cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs,
@@ -650,8 +324,16 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                 MPReg dst = ins.ops[0].u.preg;
                 uint32_t sid = ins.ops[1].u.slot_id;
                 int64_t off = mf->slots.data[sid].fp_offset;
+                MPReg base = A64_FP_REG;
+                if (!mf->has_alloca_dyn && !fits_ldr_str_imm(off, ins.width)) {
+                    int64_t sp_off = (int64_t)mf->local_frame_size + off;
+                    if (sp_off >= 0 && fits_ldr_str_imm(sp_off, ins.width)) {
+                        base = A64_SP;
+                        off  = sp_off;
+                    }
+                }
                 MPReg scratch = a64_is_fp_preg(dst) ? A64_SCRATCH_GP1 : dst;
-                emit_mem_at_base_off(&out, true, dst, A64_FP_REG, off, ins.width,
+                emit_mem_at_base_off(&out, true, dst, base, off, ins.width,
                                      ins.is_signed, scratch, loc);
                 continue;
             }
@@ -659,8 +341,16 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                 MPReg src = ins.ops[0].u.preg;
                 uint32_t sid = ins.ops[1].u.slot_id;
                 int64_t off = mf->slots.data[sid].fp_offset;
+                MPReg base = A64_FP_REG;
+                if (!mf->has_alloca_dyn && !fits_ldr_str_imm(off, ins.width)) {
+                    int64_t sp_off = (int64_t)mf->local_frame_size + off;
+                    if (sp_off >= 0 && fits_ldr_str_imm(sp_off, ins.width)) {
+                        base = A64_SP;
+                        off  = sp_off;
+                    }
+                }
                 MPReg scratch = (src == A64_SCRATCH_GP1) ? A64_SCRATCH_GP2 : A64_SCRATCH_GP1;
-                emit_mem_at_base_off(&out, false, src, A64_FP_REG, off, ins.width,
+                emit_mem_at_base_off(&out, false, src, base, off, ins.width,
                                      false, scratch, loc);
                 continue;
             }
@@ -738,6 +428,10 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                 continue;
             }
             if (ins.op == MI_A64_RET || ins.op == MI_A64_TAIL_B || ins.op == MI_A64_TAIL_BR) {
+                if (omit_leaf_fp) {
+                    PIR_VEC_PUSH(&out, ins);
+                    continue;
+                }
                 /* Epilogue: restore callee-saved FP & GP pairs, mov sp, x29, ldp x29, x30, [sp], #16, ret */
                 for (uint32_t i = n_fp_pairs; i-- > 0u; ) {
                     MPReg r0 = cs_fp[i * 2u];

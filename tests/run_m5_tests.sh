@@ -84,7 +84,7 @@ for f in tests/opt/*.pir; do
         [ -z "$op" ] && continue
         if ! awk -v op="$op" '
             BEGIN { in_loop = 0; found = 0 }
-            /^\.loop[:(]/ { in_loop = 1 }
+            /^\.(loop|body)[:(]/ { in_loop = 1 }
             /^\.exit[:(]/ || /^\}/ { in_loop = 0 }
             in_loop && index($0, op) > 0 { found = 1 }
             END { exit !found }

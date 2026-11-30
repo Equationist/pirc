@@ -613,6 +613,9 @@ typedef enum {
     MI_A64_TST_RR,      /* tst rn, rm */
     MI_A64_CSET,        /* cset dst, cond */
     MI_A64_CSEL,        /* csel dst, rn, rm, cond */
+    MI_A64_CSINC,       /* csinc dst, rn, rm, cond */
+    MI_A64_CNEG,        /* cneg dst, rn, cond */
+    MI_A64_UBFX,        /* ubfx dst, rn, #lsb, #width (aux_width=lsb, aux_lane2=width) */
 
     /* ARM64 Memory, Stack, Symbols, TLS & Atomics */
     MI_A64_LDR,         /* ldr[b/h/w/x/s/d/q] dst, [base, #imm] (unsigned/signed) */

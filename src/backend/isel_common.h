@@ -208,4 +208,8 @@ void pir_frame_emit_rv_mem_off(MInstVec *out, uint8_t ptr_w, int64_t simm_min, i
 /* Shared SPARCv8 (32-bit) / SPARCv9 (64-bit) register-window frame lowering. */
 bool pir_frame_lower_sparc(MFunc *mf, bool is_64);
 
+/* Shared ARM64 movz/movn + movk immediate materialization (works for vregs or pregs). */
+void pir_a64_emit_mov_imm(MInstVec *out, MOperand dst_def, MOperand dst_defuse,
+                          uint64_t val, uint8_t width, uint32_t loc);
+
 #endif /* PIR_BACKEND_ISEL_COMMON_H */

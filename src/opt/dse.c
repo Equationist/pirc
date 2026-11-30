@@ -32,30 +32,6 @@ typedef struct {
 typedef PIR_VEC(ActiveStore) ActiveStoreVec;
 typedef PIR_VEC(ActiveLoad)  ActiveLoadVec;
 
-static PirValueId resolve_alias(PirValueId *alias, uint32_t nvals, PirValueId v) {
-    PirValueId root = v;
-    uint32_t steps = 0u;
-    while (root < nvals && alias[root] != PIR_INVALID_ID && steps < nvals) {
-        root = alias[root];
-        steps++;
-    }
-    PirValueId cur = v;
-    while (cur != root && cur < nvals && alias[cur] != PIR_INVALID_ID) {
-        PirValueId next = alias[cur];
-        alias[cur] = root;
-        cur = next;
-    }
-    return root;
-}
-
-static void resolve_ops(PirValueId *alias, uint32_t nvals, PirOperand *ops, uint32_t n) {
-    for (uint32_t i = 0u; i < n; ++i) {
-        if (ops[i].kind == PIR_OPER_VAL) {
-            ops[i].u.val = resolve_alias(alias, nvals, ops[i].u.val);
-        }
-    }
-}
-
 typedef struct {
     PirModule           *mod;
     PirFunction         *fn;
@@ -89,7 +65,7 @@ static void dse_process_block(DseCtx *ctx, PirBlockId b, const ActiveLoadVec *pa
 
         for (uint32_t j = 0u; j < n; ++j) {
             PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-            resolve_ops(ctx->alias, ctx->nvals, ins->operands, ins->operand_count);
+            pir_ops_resolve_alias(ctx->alias, ctx->nvals, ins->operands, ins->operand_count);
             uint32_t eff = pir_inst_effects(ctx->mod, fn, ins);
 
             if (ins->op == PIR_OP_STORE) {
@@ -160,7 +136,7 @@ static void dse_process_block(DseCtx *ctx, PirBlockId b, const ActiveLoadVec *pa
                                                             ctx->target->ptr_bytes);
                         if (ar == PIR_ALIAS_MUST && pir_type_eq(as->ty, ins->ty)) {
                             if (as->val.kind == PIR_OPER_VAL) {
-                                ctx->alias[ins->results[0]] = resolve_alias(ctx->alias, ctx->nvals, as->val.u.val);
+                                ctx->alias[ins->results[0]] = pir_val_alias_resolve(ctx->alias, ctx->nvals, as->val.u.val);
                                 dead[j] = true;
                             } else {
                                 PirOpcode cop = (as->val.kind == PIR_OPER_SYM) ? PIR_OP_ADDR : PIR_OP_CONST;
@@ -184,7 +160,7 @@ static void dse_process_block(DseCtx *ctx, PirBlockId b, const ActiveLoadVec *pa
                             PirAliasResult ar = pir_alias_query(fn, al->ptr, al->size, ins->operands[0], lsz,
                                                                 ctx->target->ptr_bytes);
                             if (ar == PIR_ALIAS_MUST && pir_type_eq(al->ty, ins->ty)) {
-                                ctx->alias[ins->results[0]] = resolve_alias(ctx->alias, ctx->nvals, al->val);
+                                ctx->alias[ins->results[0]] = pir_val_alias_resolve(ctx->alias, ctx->nvals, al->val);
                                 dead[j] = true;
                                 forwarded = true;
                                 break;
@@ -288,19 +264,7 @@ void pir_opt_dse(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
     dse_walk_dom_tree(&ctx, 0u);
 
     /* Apply forwarded load aliases across all blocks. */
-    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
-        const PirBlock *blk = &fn->blocks.data[b];
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-            resolve_ops(alias, nvals, ins->operands, ins->operand_count);
-            resolve_ops(alias, nvals, ins->targets[0].args, ins->targets[0].arg_count);
-            resolve_ops(alias, nvals, ins->targets[1].args, ins->targets[1].arg_count);
-            for (uint32_t c = 0u; c < ins->switch_case_count; ++c) {
-                resolve_ops(alias, nvals, ins->switch_cases[c].target.args,
-                            ins->switch_cases[c].target.arg_count);
-            }
-        }
-    }
+    pir_fn_apply_val_alias(fn, alias, nvals);
 
     free(alias);
     pir_dom_destroy(&dom);

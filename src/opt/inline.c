@@ -20,32 +20,42 @@
  * using PIR's block-parameter SSA directly (no phi-node repair needed!).
  */
 
-#define INLINE_MAX_INSTS_GENERAL     48u
-#define INLINE_MAX_BLOCKS_GENERAL    6u
-#define INLINE_MAX_INSTS_SINGLE_CALL 180u
-#define INLINE_MAX_BLOCKS_SINGLE_CALL 24u
-#define INLINE_MAX_CALLER_INSTS      2000u
-#define INLINE_MAX_ADDED_PER_CALLER  600u
+#define INLINE_MAX_INSTS_GENERAL      64u
+#define INLINE_MAX_BLOCKS_GENERAL     14u
+#define INLINE_MAX_INSTS_SINGLE_CALL  260u
+#define INLINE_MAX_BLOCKS_SINGLE_CALL 40u
+#define INLINE_MAX_CALLER_INSTS       6000u
+#define INLINE_MAX_ADDED_PER_CALLER   1800u
+#define INLINE_MAX_CALLER_TINY_HARD   24000u
+#define INLINE_TINY_MAX_INSTS         16u
+#define INLINE_TINY_MAX_BLOCKS        2u
 
-static uint32_t find_func_by_sym(const PirModule *mod, const PirOperand *sym_op) {
-    if (sym_op->kind != PIR_OPER_SYM || !sym_op->u.sym.name) return PIR_INVALID_ID;
-    if (sym_op->u.sym.is_func && sym_op->u.sym.id < mod->funcs.len) {
-        const PirFunction *f = &mod->funcs.data[sym_op->u.sym.id];
-        if (f->name && strcmp(f->name, sym_op->u.sym.name) == 0) {
-            return sym_op->u.sym.id;
+static bool cfg_has_backedge(const PirCfg *cfg) {
+    for (uint32_t ri = 0u; ri < cfg->rpo_len; ++ri) {
+        PirBlockId b = cfg->rpo[ri];
+        for (uint32_t s = 0u; s < cfg->succs[b].len; ++s) {
+            PirBlockId sb = cfg->succs[b].data[s];
+            if (sb < cfg->num_blocks && cfg->rpo_num[sb] != PIR_INVALID_ID &&
+                cfg->rpo_num[sb] <= cfg->rpo_num[b]) {
+                return true;
+            }
         }
     }
-    for (uint32_t i = 0u; i < mod->funcs.len; ++i) {
-        if (mod->funcs.data[i].name && strcmp(mod->funcs.data[i].name, sym_op->u.sym.name) == 0) {
-            return i;
-        }
+    return false;
+}
+
+static bool call_has_const_int_arg(const PirFunction *caller, const PirInst *call_ins) {
+    for (uint32_t k = 1u; k < call_ins->operand_count; ++k) {
+        if (pir_op_const_int(caller, call_ins->operands[k], NULL)) return true;
     }
-    return PIR_INVALID_ID;
+    return false;
 }
 
 static bool is_callee_inlineable(const PirModule *mod, const PirFunction *callee,
                                  const PirCfg *ccfg, uint32_t total_calls_to_callee,
-                                 uint32_t *out_inst_count, uint64_t *out_alloca_bytes) {
+                                 bool has_const_arg,
+                                 uint32_t *out_inst_count, uint64_t *out_alloca_bytes,
+                                 bool *out_has_call) {
     if (!callee->is_defined || callee->naked_asm != NULL) return false;
     if (callee->linkage == PIR_LINK_WEAK) return false;
     if ((callee->attrs & (PIR_FATTR_NOINLINE | PIR_FATTR_NAKED | PIR_FATTR_RETURNS_TWICE)) != 0u) return false;
@@ -55,11 +65,11 @@ static bool is_callee_inlineable(const PirModule *mod, const PirFunction *callee
     if (callee->blocks.data[0].params.len != 0u) return false;
 
     bool single_internal = (callee->linkage == PIR_LINK_INTERNAL && total_calls_to_callee == 1u);
-    if ((callee->attrs & PIR_FATTR_COLD) != 0u &&
-        (callee->attrs & PIR_FATTR_INLINE) == 0u && !single_internal) {
+    bool has_inline_attr = ((callee->attrs & PIR_FATTR_INLINE) != 0u);
+    if ((callee->attrs & PIR_FATTR_COLD) != 0u && !has_inline_attr && !single_internal) {
         return false;
     }
-    bool prefer_inline = single_internal || ((callee->attrs & PIR_FATTR_INLINE) != 0u);
+    bool prefer_inline = single_internal || has_inline_attr;
     uint32_t max_blocks = prefer_inline ? INLINE_MAX_BLOCKS_SINGLE_CALL : INLINE_MAX_BLOCKS_GENERAL;
     uint32_t max_insts  = prefer_inline ? INLINE_MAX_INSTS_SINGLE_CALL  : INLINE_MAX_INSTS_GENERAL;
     if (ccfg->rpo_len > max_blocks) return false;
@@ -124,10 +134,15 @@ static bool is_callee_inlineable(const PirModule *mod, const PirFunction *callee
     }
 
     if (n_rets == 0u) return false;
-    /* Avoid inlining non-leaf multi-call callees larger than 24 insts to bound register pressure across calls. */
-    if (!single_internal && has_call && n_insts > 24u) return false;
+    /* Bound non-leaf multi-call callees to control register pressure across calls, while
+     * allowing explicit `inline` helpers and constant-arg specializations slightly more room. */
+    if (!single_internal && has_call) {
+        uint32_t max_nonleaf = has_inline_attr ? 96u : (has_const_arg ? 64u : 32u);
+        if (n_insts > max_nonleaf) return false;
+    }
     *out_inst_count   = n_insts;
     *out_alloca_bytes = alloca_bytes;
+    *out_has_call     = has_call;
     return true;
 }
 
@@ -472,80 +487,13 @@ static void inline_call_site(PirModule *mod, PirFunction *caller,
     free(blk_map);
 }
 
-static void clone_func_snapshot(const PirFunction *src, PirFunction *dst) {
-    memset(dst, 0, sizeof(*dst));
-    dst->name        = src->name;
-    dst->linkage     = src->linkage;
-    dst->is_defined  = src->is_defined;
-    dst->is_variadic = src->is_variadic;
-    dst->param_count = src->param_count;
-    dst->params      = src->params;
-    dst->ret_type    = src->ret_type;
-    dst->cabi_ret    = src->cabi_ret;
-
-    dst->blocks.len = src->blocks.len;
-    dst->blocks.cap = src->blocks.len;
-    if (src->blocks.len > 0u) {
-        dst->blocks.data = (PirBlock *)calloc(src->blocks.len, sizeof(PirBlock));
-        if (!dst->blocks.data) abort();
-        for (uint32_t b = 0u; b < src->blocks.len; ++b) {
-            dst->blocks.data[b].label    = src->blocks.data[b].label;
-            dst->blocks.data[b].src_line = src->blocks.data[b].src_line;
-            uint32_t np = src->blocks.data[b].params.len;
-            if (np > 0u) {
-                dst->blocks.data[b].params.data = (PirValueId *)malloc((size_t)np * sizeof(PirValueId));
-                if (!dst->blocks.data[b].params.data) abort();
-                memcpy(dst->blocks.data[b].params.data, src->blocks.data[b].params.data,
-                       (size_t)np * sizeof(PirValueId));
-                dst->blocks.data[b].params.len = np;
-                dst->blocks.data[b].params.cap = np;
-            }
-            uint32_t ni = src->blocks.data[b].insts.len;
-            if (ni > 0u) {
-                dst->blocks.data[b].insts.data = (PirInstId *)malloc((size_t)ni * sizeof(PirInstId));
-                if (!dst->blocks.data[b].insts.data) abort();
-                memcpy(dst->blocks.data[b].insts.data, src->blocks.data[b].insts.data,
-                       (size_t)ni * sizeof(PirInstId));
-                dst->blocks.data[b].insts.len = ni;
-                dst->blocks.data[b].insts.cap = ni;
-            }
-        }
-    }
-
-    dst->insts.len = src->insts.len;
-    dst->insts.cap = src->insts.len;
-    if (src->insts.len > 0u) {
-        dst->insts.data = (PirInst *)malloc((size_t)src->insts.len * sizeof(PirInst));
-        if (!dst->insts.data) abort();
-        memcpy(dst->insts.data, src->insts.data, (size_t)src->insts.len * sizeof(PirInst));
-    }
-
-    dst->values.len = src->values.len;
-    dst->values.cap = src->values.len;
-    if (src->values.len > 0u) {
-        dst->values.data = (PirValueDef *)malloc((size_t)src->values.len * sizeof(PirValueDef));
-        if (!dst->values.data) abort();
-        memcpy(dst->values.data, src->values.data, (size_t)src->values.len * sizeof(PirValueDef));
-    }
-}
-
-static void free_func_snapshot(PirFunction *snap) {
-    for (uint32_t b = 0u; b < snap->blocks.len; ++b) {
-        free(snap->blocks.data[b].params.data);
-        free(snap->blocks.data[b].insts.data);
-    }
-    free(snap->blocks.data);
-    free(snap->insts.data);
-    free(snap->values.data);
-}
-
 static bool func_calls_target(const PirModule *mod, const PirFunction *fn, uint32_t target_fi) {
     for (uint32_t bi = 0u; bi < fn->blocks.len; ++bi) {
         const PirBlock *blk = &fn->blocks.data[bi];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
             if (ins->op == PIR_OP_CALL && ins->operand_count >= 1u &&
-                find_func_by_sym(mod, &ins->operands[0]) == target_fi) {
+                pir_mod_find_func(mod, &ins->operands[0]) == target_fi) {
                 return true;
             }
         }
@@ -553,96 +501,47 @@ static bool func_calls_target(const PirModule *mod, const PirFunction *fn, uint3
     return false;
 }
 
-/* Bounded 1-level self-inlining for tiny pure-register recursive functions (e.g. Fib, Tak),
- * gated by target callee-saved register budget so we avoid spilling on 5-cs-reg x86-64. */
-static void try_self_inline_tiny(PirModule *mod, PirFunction *fn, uint32_t fi,
-                                 const PirTargetSpec *target) {
-    uint32_t max_params = (target && target->arch == PIR_ARCH_ARM64) ? 3u : 2u;
-    uint32_t max_calls  = (target && target->arch == PIR_ARCH_ARM64) ? 3u : 2u;
-    if (!fn->is_defined || fn->naked_asm != NULL || fn->linkage == PIR_LINK_WEAK ||
-        (fn->attrs & (PIR_FATTR_NOINLINE | PIR_FATTR_NAKED | PIR_FATTR_RETURNS_TWICE)) != 0u ||
-        fn->is_variadic || fn->cabi_ret.kind != PIR_CABI_RET_NONE || fn->blocks.len == 0u ||
-        fn->blocks.data[0].params.len != 0u || fn->param_count > max_params) {
-        return;
-    }
-    for (uint32_t k = 0u; k < fn->param_count; ++k) {
-        if (fn->params[k].abi_byval_size > 0u ||
-            fn->params[k].val_id == PIR_INVALID_ID || fn->params[k].val_id >= fn->values.len) {
-            return;
-        }
-    }
+/* Build bottom-up (post-order DFS) call-graph ordering so leaf helpers inline
+ * into their callers before those callers are evaluated as callees. */
+static uint32_t build_bottom_up_order(const PirModule *mod, uint32_t *order) {
+    uint32_t nfuncs = mod->funcs.len;
+    uint32_t *deg = (uint32_t *)calloc((size_t)nfuncs + 1u, sizeof(uint32_t));
+    if (!deg) abort();
 
-    PirCfg ccfg;
-    pir_cfg_build(&ccfg, fn);
-    if (ccfg.rpo_len == 0u || ccfg.rpo_len > 12u) { pir_cfg_destroy(&ccfg); return; }
-
-    uint32_t n_insts = 0u, n_rets = 0u, self_calls = 0u;
-    bool ok = true;
-    for (uint32_t ri = 0u; ri < ccfg.rpo_len && ok; ++ri) {
-        const PirBlock *blk = &fn->blocks.data[ccfg.rpo[ri]];
-        n_insts += blk->insts.len;
-        if (n_insts > 36u) { ok = false; break; }
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-            if (ins->op == PIR_OP_ALLOCA_PTR || ins->op == PIR_OP_ALLOCA_DYN ||
-                ins->op == PIR_OP_STACKSAVE  || ins->op == PIR_OP_STACKRESTORE ||
-                ins->op == PIR_OP_VA_START   || ins->op == PIR_OP_CALL_INDIRECT ||
-                ins->op == PIR_OP_INVOKE     || ins->op == PIR_OP_INVOKE_INDIRECT ||
-                ins->op == PIR_OP_TAILCALL   || ins->op == PIR_OP_TAILCALL_INDIRECT) {
-                ok = false; break;
-            }
-            if (ins->op == PIR_OP_CALL && ins->operand_count >= 1u) {
-                uint32_t cid = find_func_by_sym(mod, &ins->operands[0]);
-                if (cid == fi) {
-                    if (!call_site_matches_callee(fn, ins, fn)) { ok = false; break; }
-                    self_calls++;
-                } else if (pir_call_is_returns_twice(mod, ins)) {
-                    ok = false; break;
+    uint32_t total_edges = 0u;
+    for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+        const PirFunction *fn = &mod->funcs.data[fi];
+        if (!fn->is_defined) continue;
+        for (uint32_t bi = 0u; bi < fn->blocks.len; ++bi) {
+            const PirBlock *blk = &fn->blocks.data[bi];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                if (ins->op == PIR_OP_CALL && ins->operand_count >= 1u) {
+                    uint32_t cid = pir_mod_find_func(mod, &ins->operands[0]);
+                    if (cid < nfuncs && cid != fi && mod->funcs.data[cid].is_defined) {
+                        deg[fi]++;
+                        total_edges++;
+                    }
                 }
             }
-            if (ins->op == PIR_OP_RET) n_rets++;
-        }
-    }
-    pir_cfg_destroy(&ccfg);
-    if (!ok || n_rets == 0u || self_calls == 0u || self_calls > max_calls) return;
-
-    PirFunction snap;
-    clone_func_snapshot(fn, &snap);
-    PirCfg scfg;
-    pir_cfg_build(&scfg, &snap);
-
-    /* Inline ONLY original reachable self-call sites (iid < orig_ninsts) for exact 1-level unfolding. */
-    uint32_t orig_ninsts = fn->insts.len;
-    uint32_t orig_nblks  = snap.blocks.len;
-    uint32_t inlined = 0u;
-    for (uint32_t bi = 0u; bi < fn->blocks.len && inlined < self_calls; ++bi) {
-        if (bi < orig_nblks && !scfg.reachable[bi]) continue;
-        for (uint32_t j = 0u; j < fn->blocks.data[bi].insts.len; ++j) {
-            PirInstId iid = fn->blocks.data[bi].insts.data[j];
-            if (iid >= orig_ninsts) continue;
-            const PirInst *ins = &fn->insts.data[iid];
-            if (ins->op == PIR_OP_CALL && ins->operand_count >= 1u &&
-                find_func_by_sym(mod, &ins->operands[0]) == fi) {
-                inline_call_site(mod, fn, bi, j, &snap, &scfg);
-                inlined++;
-                break;
-            }
         }
     }
 
-    pir_cfg_destroy(&scfg);
-    free_func_snapshot(&snap);
-}
+    uint32_t *off   = (uint32_t *)malloc(((size_t)nfuncs + 1u) * sizeof(uint32_t));
+    uint32_t *cur   = (uint32_t *)malloc(((size_t)nfuncs + 1u) * sizeof(uint32_t));
+    uint32_t *edges = (uint32_t *)malloc(((size_t)total_edges + 1u) * sizeof(uint32_t));
+    uint8_t  *state = (uint8_t *)calloc(nfuncs, sizeof(uint8_t));
+    uint32_t *stk_f = (uint32_t *)malloc(((size_t)nfuncs + 1u) * sizeof(uint32_t));
+    uint32_t *stk_e = (uint32_t *)malloc(((size_t)nfuncs + 1u) * sizeof(uint32_t));
+    if (!off || !cur || !edges || !state || !stk_f || !stk_e) abort();
 
-void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
-    uint32_t nfuncs = mod->funcs.len;
-    if (nfuncs == 0u) return;
-
-    /* Count direct calls and detect self-recursive functions across the module. */
-    uint32_t *call_counts = (uint32_t *)calloc(nfuncs, sizeof(uint32_t));
-    bool     *is_self_rec = (bool *)calloc(nfuncs, sizeof(bool));
-    bool     *inlined_mut = (bool *)calloc(nfuncs, sizeof(bool));
-    if (!call_counts || !is_self_rec || !inlined_mut) abort();
+    uint32_t acc = 0u;
+    for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+        off[fi] = acc;
+        cur[fi] = acc;
+        acc += deg[fi];
+    }
+    off[nfuncs] = acc;
 
     for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
         const PirFunction *fn = &mod->funcs.data[fi];
@@ -652,7 +551,74 @@ void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
             for (uint32_t j = 0u; j < blk->insts.len; ++j) {
                 const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
                 if (ins->op == PIR_OP_CALL && ins->operand_count >= 1u) {
-                    uint32_t cid = find_func_by_sym(mod, &ins->operands[0]);
+                    uint32_t cid = pir_mod_find_func(mod, &ins->operands[0]);
+                    if (cid < nfuncs && cid != fi && mod->funcs.data[cid].is_defined) {
+                        edges[cur[fi]++] = cid;
+                    }
+                }
+            }
+        }
+    }
+
+    uint32_t order_len = 0u;
+    for (uint32_t root = 0u; root < nfuncs; ++root) {
+        if (state[root] != 0u || !mod->funcs.data[root].is_defined) continue;
+        uint32_t sp = 0u;
+        state[root] = 1u;
+        stk_f[sp]   = root;
+        stk_e[sp]   = off[root];
+        sp++;
+        while (sp > 0u) {
+            uint32_t u = stk_f[sp - 1u];
+            uint32_t e = stk_e[sp - 1u];
+            if (e < off[u + 1u]) {
+                stk_e[sp - 1u] = e + 1u;
+                uint32_t v = edges[e];
+                if (state[v] == 0u) {
+                    state[v]  = 1u;
+                    stk_f[sp] = v;
+                    stk_e[sp] = off[v];
+                    sp++;
+                }
+            } else {
+                state[u] = 2u;
+                order[order_len++] = u;
+                sp--;
+            }
+        }
+    }
+
+    free(stk_e);
+    free(stk_f);
+    free(state);
+    free(edges);
+    free(cur);
+    free(off);
+    free(deg);
+    return order_len;
+}
+
+void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
+    (void)target;
+    uint32_t nfuncs = mod->funcs.len;
+    if (nfuncs == 0u) return;
+
+    /* Count direct calls and detect self-recursive functions across the module. */
+    uint32_t *call_counts = (uint32_t *)calloc(nfuncs, sizeof(uint32_t));
+    bool     *is_self_rec = (bool *)calloc(nfuncs, sizeof(bool));
+    bool     *inlined_mut = (bool *)calloc(nfuncs, sizeof(bool));
+    uint32_t *order       = (uint32_t *)malloc(nfuncs * sizeof(uint32_t));
+    if (!call_counts || !is_self_rec || !inlined_mut || !order) abort();
+
+    for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+        const PirFunction *fn = &mod->funcs.data[fi];
+        if (!fn->is_defined) continue;
+        for (uint32_t bi = 0u; bi < fn->blocks.len; ++bi) {
+            const PirBlock *blk = &fn->blocks.data[bi];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                if (ins->op == PIR_OP_CALL && ins->operand_count >= 1u) {
+                    uint32_t cid = pir_mod_find_func(mod, &ins->operands[0]);
                     if (cid < nfuncs) {
                         call_counts[cid]++;
                         if (cid == fi) is_self_rec[fi] = true;
@@ -662,23 +628,19 @@ void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
         }
     }
 
-    for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
-        if (is_self_rec[fi]) {
-            try_self_inline_tiny(mod, &mod->funcs.data[fi], fi, target);
-        }
-    }
+    uint32_t order_len = build_bottom_up_order(mod, order);
 
-    for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+    for (uint32_t oi = 0u; oi < order_len; ++oi) {
+        uint32_t fi = order[oi];
         PirFunction *caller = &mod->funcs.data[fi];
         if (!caller->is_defined || caller->blocks.len == 0u) continue;
-        if (caller->insts.len >= INLINE_MAX_CALLER_INSTS) continue;
+        if (caller->insts.len >= INLINE_MAX_CALLER_TINY_HARD) continue;
 
         memset(inlined_mut, 0, nfuncs * sizeof(bool));
         uint32_t added_insts = 0u;
         uint64_t added_alloca_bytes = 0u;
         for (uint32_t bi = 0u; bi < caller->blocks.len; ++bi) {
-            if (caller->insts.len >= INLINE_MAX_CALLER_INSTS ||
-                added_insts >= INLINE_MAX_ADDED_PER_CALLER) {
+            if (caller->insts.len >= INLINE_MAX_CALLER_TINY_HARD) {
                 break;
             }
             for (uint32_t j = 0u; j < caller->blocks.data[bi].insts.len; ++j) {
@@ -686,7 +648,7 @@ void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
                 const PirInst *ins = &caller->insts.data[iid];
                 if (ins->op != PIR_OP_CALL || ins->operand_count < 1u || ins->unwind_lpad_id > 0u) continue;
 
-                uint32_t cid = find_func_by_sym(mod, &ins->operands[0]);
+                uint32_t cid = pir_mod_find_func(mod, &ins->operands[0]);
                 if (cid == PIR_INVALID_ID || cid == fi || is_self_rec[cid] || inlined_mut[cid]) {
                     continue;
                 }
@@ -698,18 +660,46 @@ void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
                 pir_cfg_build(&ccfg, callee);
                 uint32_t callee_insts = 0u;
                 uint64_t callee_alloca_bytes = 0u;
+                bool callee_has_call = false;
+                bool has_const_arg = call_has_const_int_arg(caller, ins);
                 bool ok = is_callee_inlineable(mod, callee, &ccfg, call_counts[cid],
-                                               &callee_insts, &callee_alloca_bytes);
+                                               has_const_arg, &callee_insts,
+                                               &callee_alloca_bytes, &callee_has_call);
                 if (ok && is_self_rec[fi] && callee_alloca_bytes > 0u) {
                     ok = false;
                 }
                 if (ok && added_alloca_bytes + callee_alloca_bytes > 8192u) {
                     ok = false;
                 }
-                if (ok &&
-                    caller->insts.len + callee_insts <= INLINE_MAX_CALLER_INSTS &&
-                    added_insts + callee_insts <= INLINE_MAX_ADDED_PER_CALLER) {
+                /* Avoid pulling a looping helper (e.g. cold single-call normalize) into
+                 * a reused/inline helper, which would bloat the helper and block its own inlining. */
+                if (ok && callee_insts > 24u &&
+                    (call_counts[fi] > 1u || (caller->attrs & PIR_FATTR_INLINE) != 0u) &&
+                    cfg_has_backedge(&ccfg)) {
+                    ok = false;
+                }
+                bool is_tiny_leaf = (!callee_has_call && callee_alloca_bytes == 0u &&
+                                     ((callee_insts <= INLINE_TINY_MAX_INSTS &&
+                                       ccfg.rpo_len <= INLINE_TINY_MAX_BLOCKS) ||
+                                      ((callee->attrs & PIR_FATTR_INLINE) != 0u &&
+                                       callee_insts <= 40u && ccfg.rpo_len <= 6u)));
+                bool budget_ok = is_tiny_leaf
+                                 ? (caller->insts.len + callee_insts <= INLINE_MAX_CALLER_TINY_HARD)
+                                 : (caller->insts.len + callee_insts <= INLINE_MAX_CALLER_INSTS &&
+                                    added_insts + callee_insts <= INLINE_MAX_ADDED_PER_CALLER);
+                if (ok && budget_ok) {
                     bool mut_rec = func_calls_target(mod, callee, fi);
+                    if (call_counts[cid] > 0u) call_counts[cid]--;
+                    for (uint32_t ri = 0u; ri < ccfg.rpo_len; ++ri) {
+                        const PirBlock *cblk = &callee->blocks.data[ccfg.rpo[ri]];
+                        for (uint32_t cj = 0u; cj < cblk->insts.len; ++cj) {
+                            const PirInst *cins = &callee->insts.data[cblk->insts.data[cj]];
+                            if (cins->op == PIR_OP_CALL && cins->operand_count >= 1u) {
+                                uint32_t tcid = pir_mod_find_func(mod, &cins->operands[0]);
+                                if (tcid < nfuncs) call_counts[tcid]++;
+                            }
+                        }
+                    }
                     inline_call_site(mod, caller, bi, j, callee, &ccfg);
                     added_insts += callee_insts;
                     added_alloca_bytes += callee_alloca_bytes;
@@ -727,6 +717,7 @@ void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
         }
     }
 
+    free(order);
     free(inlined_mut);
     free(is_self_rec);
     free(call_counts);

@@ -2,7 +2,7 @@
 // EXPECT_RET: 109
 // EXPECT_LIR_CONTAINS: load.v2f64
 // EXPECT_LIR_CONTAINS: store.v16i8
-// EXPECT_LIR_CONTAINS: .tco_loop
+// EXPECT_LIR_CONTAINS: %tco_acc_
 // EXPECT_LIR_CONTAINS: select.i32
 target "aarch64-apple-darwin"
 
