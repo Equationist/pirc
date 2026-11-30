@@ -40,6 +40,7 @@ typedef struct {
   bool is_packed;
   bool is_gnu_inline;
   bool is_always_inline;
+  bool is_noinline;
   bool is_noreturn;
   bool has_noreturn_kw;
   bool is_returns_twice;
@@ -218,7 +219,14 @@ static int64_t eval2(Node *node, EvalContext *ctx);
 static Obj *eval_var(Node *node, int64_t *ofs, bool let_volatile);
 static bool is_static_const_var(Obj *var);
 static Node *assign(Token **rest, Token *tok);
+typedef struct {
+  long_double_t re;
+  long_double_t im;
+} ComplexVal;
+
 static long_double_t eval_double(Node *node);
+static ComplexVal eval_complex(Node *node);
+static bool is_const_complex(Node *node, ComplexVal *out);
 static BitBuf *eval_bitint(Node *node);
 static void clean_bitint(BitBuf *val, Type *ty);
 static bool is_const_bitint_strict(Node *node, BitBuf **result);
@@ -475,7 +483,8 @@ static bool invalid_cast(Node *node, Type *to) {
     if (to->kind == TY_STRUCT || to->kind == TY_UNION)
       return true;
   }
-  if ((node->ty->base && is_flonum(to)) || (is_flonum(node->ty) && to->base))
+  if ((node->ty->base && (is_flonum(to) || is_complex(to))) ||
+      ((is_flonum(node->ty) || is_complex(node->ty)) && to->base))
     return true;
 
   return false;
@@ -520,7 +529,7 @@ static Node *cond_cast(Node *expr) {
   case ND_NOT:    return expr;
   }
   ptr_convert(&expr);
-  if (is_flonum(expr->ty)) {
+  if (is_flonum(expr->ty) || is_complex(expr->ty)) {
     Node *node = arena_calloc(&ast_arena, sizeof(Node));
     node->kind = ND_CAST;
     node->tok = expr->tok;
@@ -1004,6 +1013,7 @@ static void tyspec_attr(Token *tok, VarAttr *attr, TokenKind kind) {
   bool_attr(tok, kind, "packed", &attr->is_packed);
   bool_attr(tok, kind, "gnu_inline", &attr->is_gnu_inline);
   bool_attr(tok, kind, "always_inline", &attr->is_always_inline);
+  bool_attr(tok, kind, "noinline", &attr->is_noinline);
   bool_attr(tok, kind, "noreturn", &attr->is_noreturn);
   bool_attr(tok, kind, "returns_twice", &attr->is_returns_twice);
   bool_attr(tok, kind, "used", &attr->is_used);
@@ -1051,6 +1061,9 @@ static void func_attr(Token *name, Token *tok, VarAttr *attr, Obj *fn) {
 
   fn->is_always_inline |= attr->is_always_inline;
   DeclAttr(bool_attr, "always_inline", &fn->is_always_inline);
+
+  fn->is_noinline |= attr->is_noinline;
+  DeclAttr(bool_attr, "noinline", &fn->is_noinline);
 }
 
 static void mem_attr(Token *name, Token *tok, VarAttr *attr, Member *mem) {
@@ -1081,6 +1094,7 @@ static void cleanup_attr(Token *name, Token *tok, VarAttr *attr, Obj *var) {
 
     if (n->ty->kind == TY_STRUCT ||
         n->ty->kind == TY_UNION ||
+        is_complex(n->ty) ||
         (n->ty->kind == TY_BITINT && bitint_rtn_need_copy(n->ty->bit_cnt)))
       n->call.rtn_buf = new_lvar((fn->ty->return_ty->qual & Q_ATOMIC) ? fn->ty->return_ty : n->ty);
 
@@ -1165,7 +1179,7 @@ static void chk_bitint_within_64bit(BitBuf *data, Type *ty, Token *tok);
 
 static int64_t eval_ice_node(Node *node, IceMode mode, Token *err_tok, const char *non_int_msg) {
   bool prv_strict = eval_strict;
-  if (is_iso_std && (!node->tok || !node->tok->file || !node->tok->file->is_syshdr))
+  if (is_iso_user_tok(node->tok))
     eval_strict = true;
 
   if (is_integer(node->ty)) {
@@ -1233,6 +1247,7 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr, StorageClass ctx)
     UNSIGNED = 1 << 18,
     OTHER = 1 << 20,
     BITINT = 1 << 21,
+    COMPLEX = 1 << 22,
   };
 
   Type *ty = NULL;
@@ -1252,7 +1267,7 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr, StorageClass ctx)
 
     TokenKind tk_kind = tok->kind;
     if (!is_type_kw(tk_kind)) {
-      if (!ty && (ty = find_typedef(tok))) {
+      if (!ty && !counter && (ty = find_typedef(tok))) {
         tok = tok->next;
         counter |= OTHER;
         continue;
@@ -1264,33 +1279,40 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr, StorageClass ctx)
 
     switch (tk_kind) {
     case TK_auto:
-      if (is_iso_std && (attr->strg & SC_AUTO) && !kw_tok->file->is_syshdr)
+      if (is_iso_user_tok(kw_tok) && (attr->strg & SC_AUTO))
         error_tok(kw_tok, "duplicate 'auto' storage class specifier");
       attr->strg |= SC_AUTO; continue;
     case TK_extern:
-      if (is_iso_std && (attr->strg & SC_EXTERN) && !kw_tok->file->is_syshdr)
+      if (is_iso_user_tok(kw_tok) && (attr->strg & SC_EXTERN))
         error_tok(kw_tok, "duplicate 'extern' storage class specifier");
       attr->strg |= SC_EXTERN; continue;
     case TK_register:
-      if (is_iso_std && (attr->strg & SC_REGISTER) && !kw_tok->file->is_syshdr)
+      if (is_iso_user_tok(kw_tok) && (attr->strg & SC_REGISTER))
         error_tok(kw_tok, "duplicate 'register' storage class specifier");
       attr->strg |= SC_REGISTER; continue;
     case TK_static:
-      if (is_iso_std && (attr->strg & SC_STATIC) && !kw_tok->file->is_syshdr)
+      if (is_iso_user_tok(kw_tok) && (attr->strg & SC_STATIC))
         error_tok(kw_tok, "duplicate 'static' storage class specifier");
       attr->strg |= SC_STATIC; continue;
     case TK_typedef:
-      if (is_iso_std && (attr->strg & SC_TYPEDEF) && !kw_tok->file->is_syshdr)
+      if (is_iso_user_tok(kw_tok) && (attr->strg & SC_TYPEDEF))
         error_tok(kw_tok, "duplicate 'typedef' storage class specifier");
       attr->strg |= SC_TYPEDEF; continue;
     case TK_thread_local:
-      if (is_iso_std && (attr->strg & SC_THREAD) && !kw_tok->file->is_syshdr)
+      if (is_iso_user_tok(kw_tok) && opt_std < STD_C11)
+        error_tok(kw_tok, "'_Thread_local' is a C11 extension");
+      if (is_iso_user_tok(kw_tok) && (attr->strg & SC_THREAD))
         error_tok(kw_tok, "duplicate '_Thread_local' storage class specifier");
       attr->strg |= SC_THREAD; continue;
     case TK_inline:       attr->strg |= SC_INLINE; continue;
     case TK_constexpr:    attr->strg |= SC_CONSTEXPR; continue;
-    case TK_Noreturn:     attr->is_noreturn = true; attr->has_noreturn_kw = true; continue;
+    case TK_Noreturn:
+      if (is_iso_user_tok(kw_tok) && opt_std < STD_C11)
+        error_tok(kw_tok, "'_Noreturn' is a C11 extension");
+      attr->is_noreturn = true; attr->has_noreturn_kw = true; continue;
     case TK_alignas: {
+      if (is_iso_user_tok(kw_tok) && opt_std < STD_C11)
+        error_tok(kw_tok, "'_Alignas' is a C11 extension");
       tok = skip_tk(tok, TK_LPAREN);
       int align;
       if (is_typename(tok)) {
@@ -1322,6 +1344,8 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr, StorageClass ctx)
     case TK_restrict: qual |= Q_RESTRICT; continue;
     case TK_volatile: qual |= Q_VOLATILE; continue;
     case TK_Atomic:
+      if (is_iso_user_tok(kw_tok) && opt_std < STD_C11)
+        error_tok(kw_tok, "'_Atomic' is a C11 extension");
       qual |= Q_ATOMIC;
       if (consume_tk(&tok, tok, TK_LPAREN)) {
         if (ty)
@@ -1344,7 +1368,7 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr, StorageClass ctx)
       case TK_typeof:        ty = typeof_specifier(&tok, tok, attr); break;
       case TK_typeof_unqual: ty = tyof_unqual(typeof_specifier(&tok, tok, attr)); break;
       case TK_auto_type:
-        if (is_iso_std && !kw_tok->file->is_syshdr)
+        if (is_iso_user_tok(kw_tok))
           error_tok(kw_tok, "'__auto_type' is a GNU extension");
         ty = new_type(TY_AUTO, -1, 0);
         break;
@@ -1364,10 +1388,17 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr, StorageClass ctx)
     case TK_long:     counter += LONG; break;
     case TK_float:    counter += FLOAT; break;
     case TK_double:   counter += DOUBLE; break;
+    case TK_Complex:
+      if (is_iso_user_tok(kw_tok) && opt_std < STD_C99)
+        error_tok(kw_tok, "'_Complex' is a C99 extension");
+      counter += COMPLEX;
+      break;
+    case TK_Imaginary:
+      error_tok(kw_tok, "'_Imaginary' types are not supported");
     case TK_signed:   counter += SIGNED; break;
     case TK_unsigned: counter += UNSIGNED; break;
     case TK_BitInt:
-      if (is_iso_std && opt_std < STD_C23 && !kw_tok->file->is_syshdr)
+      if (is_iso_user_tok(kw_tok) && opt_std < STD_C23)
         error_tok(kw_tok, "'_BitInt' is a C23 extension");
       counter += BITINT;
       ty = new_bitint(const_expr(&tok, skip_tk(tok, TK_LPAREN)), tok);
@@ -1408,6 +1439,11 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr, StorageClass ctx)
     case FLOAT:                        ty = ty_float; break;
     case DOUBLE:                       ty = ty_double; break;
     case LONG + DOUBLE:                ty = ty_ldouble; break;
+    case COMPLEX:
+    case COMPLEX + LONG:               ty = NULL; break;
+    case FLOAT + COMPLEX:              ty = ty_cfloat; break;
+    case DOUBLE + COMPLEX:             ty = ty_cdouble; break;
+    case LONG + DOUBLE + COMPLEX:      ty = ty_cldouble; break;
     case BITINT:
     case BITINT + SIGNED:              break;
     case BITINT + UNSIGNED:            ty->is_unsigned = true; break;
@@ -1424,6 +1460,9 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr, StorageClass ctx)
       error_tok(tok, "'inline' not allowed here");
     error_tok(tok, "invalid storage class");
   }
+
+  if (!ty && (counter & COMPLEX))
+    error_tok(tok, "invalid complex type");
 
   if (!ty) {
     if (opt_std < STD_C99) {
@@ -1490,7 +1529,7 @@ static void func_params(Token *tok, Type *fn_ty, bool is_def) {
     pragma_pack(&tok, tok);
 
   if (tok->kind == TK_DOT3 && tok->next->kind == TK_RPAREN) {
-    if (is_iso_std && opt_std < STD_C23 && !tok->file->is_syshdr)
+    if (is_iso_user_tok(tok) && opt_std < STD_C23)
       error_tok(tok, "ISO C requires a named argument before '...'");
     fn_ty->is_variadic = true;
     return;
@@ -1531,7 +1570,7 @@ static void func_params(Token *tok, Type *fn_ty, bool is_def) {
       if (cur == &head && !name && raw_ty == basety && basety->kind == TY_VOID &&
           !basety->qual && attr.strg == SC_NONE && tok->kind == TK_RPAREN)
         break;
-      if (is_def && !name && is_iso_std && opt_std < STD_C23 && !tok->file->is_syshdr)
+      if (is_def && !name && is_iso_user_tok(tok) && opt_std < STD_C23)
         error_tok(tok, "parameter name omitted in function definition");
       Type *param_ty = param_declarator(basety, raw_ty, tok, is_def);
 
@@ -1555,7 +1594,7 @@ static void func_params(Token *tok, Type *fn_ty, bool is_def) {
 
     Token *start = tok;
     if (!is_def) {
-      if (is_iso_std && !tok->file->is_syshdr)
+      if (is_iso_user_tok(tok))
         error_tok(tok, "identifier list in function declarator that is not a definition");
       while (comma_list(&tok, &tok, TK_RPAREN, tok != start))
         ident_tok(&tok, tok);
@@ -1595,7 +1634,7 @@ static void array_dimension2(Type *ty, Token *tok, Node *expr) {
   Type *basety = ty->base;
   if (basety->size < 0 || basety->kind == TY_VOID || basety->kind == TY_FUNC)
     error_tok(tok, "invalid array element type");
-  if (is_iso_std && basety->is_flexible && !tok->file->is_syshdr)
+  if (is_iso_user_tok(tok) && basety->is_flexible)
     error_tok(tok, "array of structs with flexible array member is not allowed in ISO C");
 
   if (!expr) {
@@ -1610,7 +1649,7 @@ static void array_dimension2(Type *ty, Token *tok, Node *expr) {
   if (is_const_expr_strict(expr, &array_len)) {
     if (array_len < 0)
       error_tok(expr->tok, "size of array is negative");
-    if (is_iso_std && array_len == 0 && !expr->tok->file->is_syshdr)
+    if (is_iso_user_tok(expr->tok) && array_len == 0)
       error_tok(expr->tok, "zero-size array is not allowed in ISO C");
     if (basety->kind == TY_VLA) {
       vla_setty(ty, NULL, array_len);
@@ -1619,7 +1658,7 @@ static void array_dimension2(Type *ty, Token *tok, Node *expr) {
     array_setty(ty, basety, array_len);
     return;
   }
-  if (is_iso_std && !expr->tok->file->is_syshdr && is_ice_expr_syntax(expr))
+  if (is_iso_user_tok(expr->tok) && is_ice_expr_syntax(expr))
     error_tok(expr->tok, "invalid constant expression for array size");
   vla_setty(ty, expr, 0);
   return;
@@ -1629,7 +1668,10 @@ static QualMask pointer_qualifiers(Token **rest, Token *tok) {
   QualMask qual = 0;
   for (;; tok = tok->next) {
     switch (tok->kind) {
-    case TK_Atomic:   qual |= Q_ATOMIC; continue;
+    case TK_Atomic:
+      if (is_iso_user_tok(tok) && opt_std < STD_C11)
+        error_tok(tok, "'_Atomic' is a C11 extension");
+      qual |= Q_ATOMIC; continue;
     case TK_const:    qual |= Q_CONST; continue;
     case TK_restrict: qual |= Q_RESTRICT; continue;
     case TK_volatile: qual |= Q_VOLATILE; continue;
@@ -1713,7 +1755,7 @@ static Type *type_suffix(Token **rest, Token *tok, Type *ty) {
 }
 
 static Type *declarator2(Token **rest, Token *tok, Type *ty, Token **name_tok, bool allow_abstract) {
-  if (++parse_depth > 256)
+  if (++parse_depth > 2048)
     error_tok(tok, "declarator nesting depth exceeded");
   while (tok->kind == TK_PRAGMA)
     pragma_pack(&tok, tok);
@@ -1845,7 +1887,7 @@ static Type *enum_specifier(Token **rest, Token *tok) {
     if (tok->kind != TK_LCURLY && !is_fixed) {
       *rest = tok;
       Type *found = find_tag(tag);
-      if (is_iso_std && !tag->file->is_syshdr &&
+      if (is_iso_user_tok(tag) &&
           (!found || found->kind == TY_ENUM_INCMP))
         error_tok(tag, "ISO C forbids forward references to 'enum' types");
       return enum_ty_tag(tag, found);
@@ -1860,7 +1902,7 @@ static Type *enum_specifier(Token **rest, Token *tok) {
   Type *ty = enum_ty_tag(tag, tag_ty);
 
   if (is_fixed) {
-    if (is_iso_std && opt_std < STD_C23 && !tok->file->is_syshdr)
+    if (is_iso_user_tok(tok) && opt_std < STD_C23)
       error_tok(tok, "enum with fixed underlying type is a C23 extension");
     Type *fixed_ty = unqual(typename(&tok, tok->next));
 
@@ -1931,7 +1973,7 @@ static Type *enum_specifier(Token **rest, Token *tok) {
           dyn_ty = ty_int;
           ovf_val = (uint64_t)INT32_MAX + 1;
         } else {
-          if (is_iso_std && opt_std < STD_C23 && !name->file->is_syshdr)
+          if (is_iso_user_tok(name) && opt_std < STD_C23)
             error_tok(name, "enumerator value is not representable as 'int'");
           dyn_ty = unqual(val_ty);
           ovf_val = enum_ovf_val(dyn_ty);
@@ -1946,7 +1988,7 @@ static Type *enum_specifier(Token **rest, Token *tok) {
 
       if (val == ovf_val) {
         if (dyn_ty) {
-          if (is_iso_std && opt_std < STD_C23 && !name->file->is_syshdr)
+          if (is_iso_user_tok(name) && opt_std < STD_C23)
             error_tok(name, "enumerator value overflows 'int'");
           // assume 32-bit int
           if (!dyn_ty->is_unsigned && (ovf_val - 1 < INT64_MAX))
@@ -2169,8 +2211,8 @@ static Node *declaration2(Token **rest, Token *tok, Type *basety, VarAttr *attr,
   if (attr->strg & SC_STATIC) {
     if (ty->kind == TY_VLA)
       error_tok(tok, "variable length arrays cannot be 'static'");
-    if (is_iso_std && fnctx && fnctx->fn->is_ext_inline && !fnctx->fn->is_static &&
-        !fnctx->fn->export_fn && !(eff_qual(ty) & Q_CONST) && !tok->file->is_syshdr)
+    if (is_iso_user_tok(tok) && fnctx && fnctx->fn->is_ext_inline && !fnctx->fn->is_static &&
+        !fnctx->fn->export_fn && !(eff_qual(ty) & Q_CONST))
       error_tok(name, "non-const static local variable in external inline function");
 
     Obj *var = new_static_lvar(ty);
@@ -2223,7 +2265,7 @@ static Node *declaration2(Token **rest, Token *tok, Type *basety, VarAttr *attr,
     cleanup_attr(name, tok, attr, var);
 
     if (tok->kind == TK_EQ) {
-      if (is_iso_std && opt_std < STD_C23 && !tok->file->is_syshdr)
+      if (is_iso_user_tok(tok) && opt_std < STD_C23)
         error_tok(tok, "variable-sized object may not be initialized");
       tok = skip_tk(tok->next, TK_LCURLY);
       tok = skip_tk(tok, TK_RCURLY);
@@ -2270,7 +2312,7 @@ static Node *cond_declaration(Token **rest, Token *tok, TokenKind stopper, int c
       *rest = skip_tk(tok, stopper);
       return n;
     }
-    if (is_iso_std && opt_std <= STD_C23 && !tok->file->is_syshdr)
+    if (is_iso_user_tok(tok) && opt_std <= STD_C23)
       error_tok(tok, "declaration in condition is a C2y extension");
 
     VarAttr attr = {0};
@@ -2317,7 +2359,7 @@ static Node *declaration_sc(Token **rest, Token *tok, StorageClass allow_sc, boo
   if (attr.strg & SC_EXTERN) {
     if (for_init && is_iso_std)
       error_tok(start, "declaration in 'for' loop initial declaration cannot be 'extern'");
-    if (tok->kind == TK_SEMI && is_iso_std && !tok->file->is_syshdr &&
+    if (tok->kind == TK_SEMI && is_iso_user_tok(tok) &&
         basety->is_enum && !has_lcurly_before(start, tok))
       error_tok(start, "declaration does not declare anything");
     global_declaration(rest, tok, basety, &attr);
@@ -2341,7 +2383,7 @@ static Node *declaration_sc(Token **rest, Token *tok, StorageClass allow_sc, boo
   }
 
   if (attr.strg & SC_TYPEDEF) {
-    if (for_init && is_iso_std && !tok->file->is_syshdr)
+    if (for_init && is_iso_user_tok(tok))
       error_tok(start, "'for' loop initial declaration cannot be a typedef");
     chk_inline(&attr, tok);
     chain_expr(&expr, parse_typedef(rest, tok, basety, &attr));
@@ -2352,7 +2394,7 @@ static Node *declaration_sc(Token **rest, Token *tok, StorageClass allow_sc, boo
     Obj *decl_var = NULL;
     bool is_obj = false;
     chain_expr(&expr, declaration2(&tok, tok, basety, &attr, &decl_var, &is_obj));
-    if (for_init && is_iso_std && !tok->file->is_syshdr && !is_obj)
+    if (for_init && is_iso_user_tok(tok) && !is_obj)
       error_tok(start, "'for' loop initial declaration must declare an object");
   } while (comma_list(rest, &tok, TK_SEMI, true));
 
@@ -2364,7 +2406,7 @@ static Node *declaration(Token **rest, Token *tok) {
 }
 
 static Token *skip_excess_element(Token *tok) {
-  if (is_iso_std && !tok->file->is_syshdr)
+  if (is_iso_user_tok(tok))
     error_tok(tok, "excess elements in initializer");
   if (tok->kind == TK_LCURLY) {
     tok = tok->next;
@@ -2391,13 +2433,13 @@ static Token *skip_excess_scalar(Token *tok) {
 static void string_initializer(Token *tok, Initializer *init) {
   if (tok->ty->base->size != init->ty->base->size)
     error_tok(tok, "array initialization with string of incompatible size");
-  if (is_iso_std && tok->ty->base->size > 1 &&
-      tok->ty->base->is_unsigned != init->ty->base->is_unsigned && !tok->file->is_syshdr)
+  if (is_iso_user_tok(tok) && tok->ty->base->size > 1 &&
+      tok->ty->base->is_unsigned != init->ty->base->is_unsigned)
     error_tok(tok, "array initialization with string of incompatible type");
 
   if (init->kind == INIT_FLEX)
     init->ty = array_of(init->ty->base, tok->ty->array_len);
-  else if (is_iso_std && tok->ty->array_len - 1 > init->ty->array_len && !tok->file->is_syshdr)
+  else if (is_iso_user_tok(tok) && tok->ty->array_len - 1 > init->ty->array_len)
     error_tok(tok, "initializer-string for array is too long");
 
   set_init(init, INIT_STR_ARRAY);
@@ -2412,7 +2454,7 @@ static void array_designator(Token **rest, Token *tok, Type *ty, int *begin, int
   *begin = (int)b;
 
   if (tok->kind == TK_DOT3) {
-    if (is_iso_std && !tok->file->is_syshdr)
+    if (is_iso_user_tok(tok))
       error_tok(tok, "GNU array designator range is not allowed in ISO C");
     int64_t e = const_expr(&tok, tok->next);
     if (e < 0 || e >= ty->array_len || e > INT32_MAX)
@@ -2506,7 +2548,7 @@ static void designation(Token **rest, Token *tok, Initializer *init, bool post_b
   }
 
   if (post_bracket) {
-    if (!consume_tk(&tok, tok, TK_EQ) && is_iso_std && !tok->file->is_syshdr)
+    if (!consume_tk(&tok, tok, TK_EQ) && is_iso_user_tok(tok))
       error_tok(tok, "GNU array designator without '=' is not allowed in ISO C");
   } else {
     tok = skip_tk(tok, TK_EQ);
@@ -2655,7 +2697,7 @@ static bool is_num_seq(Token **rest, Token *tok, int32_t *val) {
 static void initializer3(Token **rest, Token *tok, Initializer *init, Node *expr) {
   bool has_brace = !expr && consume_tk(&tok, tok, TK_LCURLY);
   if (has_brace && consume_tk(rest, tok, TK_RCURLY)) {
-    if (is_iso_std && opt_std < STD_C23 && !tok->file->is_syshdr)
+    if (is_iso_user_tok(tok) && opt_std < STD_C23)
       error_tok(tok, "empty initializer braces are a C23 extension");
     if (init->kind == INIT_FLEX)
       init->ty = array_of(init->ty->base, 0);
@@ -2678,7 +2720,7 @@ static void initializer3(Token **rest, Token *tok, Initializer *init, Node *expr
       if (is_num_seq(rest, tok, &len)) {
         if (init->kind == INIT_FLEX)
           init->ty = array_of(init->ty->base, len);
-        else if (is_iso_std && len > init->ty->array_len && !tok->file->is_syshdr)
+        else if (is_iso_user_tok(tok) && len > init->ty->array_len)
           error_tok(tok, "excess elements in array initializer");
 
         init->kind = INIT_NUM_SEQ;
@@ -2715,7 +2757,7 @@ static void initializer3(Token **rest, Token *tok, Initializer *init, Node *expr
 
   if (init->ty->kind == TY_STRUCT || init->ty->kind == TY_UNION) {
     if (has_brace) {
-      if ((init->ty->qual & Q_ATOMIC) && is_iso_std && !tok->file->is_syshdr)
+      if ((init->ty->qual & Q_ATOMIC) && is_iso_user_tok(tok))
         error_tok(tok, "cannot initialize '_Atomic' struct or union with brace-enclosed member list");
       set_init(init, INIT_NONE);
       init->is_zero = true;
@@ -2750,7 +2792,7 @@ static void initializer3(Token **rest, Token *tok, Initializer *init, Node *expr
     int64_t cnt = 0;
     while (consume_tk(&tok, tok, TK_LCURLY))
       cnt++;
-    if (is_iso_std && !tok->file->is_syshdr && (has_brace ? cnt > 0 : cnt > 1))
+    if (is_iso_user_tok(tok) && (has_brace ? cnt > 0 : cnt > 1))
       error_tok(tok, "excess braces around scalar initializer");
 
     init->kind = INIT_EXPR;
@@ -2803,7 +2845,7 @@ static void initializer(Token **rest, Token *tok, Initializer *init, Obj *var) {
 
     Initializer *i = &init->list.data[init->list.cnt - 1];
     if (i->kind != INIT_FLEX && i->kind != INIT_FLEX_NESTED &&
-        is_iso_std && !start->file->is_syshdr)
+        is_iso_user_tok(start))
       error_tok(start, "initialization of flexible array member is not allowed in ISO C");
     if (i->ty->size > 0)
       ty->size += i->ty->size;
@@ -3198,6 +3240,18 @@ static void write_gvar_data(Relocation *rel_head, Relocation **cur, Initializer 
       return;
     }
 
+    if (is_complex(init->ty)) {
+      ComplexVal cv = eval_complex(node);
+      if (init->ty->kind == TY_CFLOAT) {
+        float parts[2] = {(float)cv.re, (float)cv.im};
+        memcpy(buf + offset, parts, sizeof(parts));
+      } else {
+        double parts[2] = {(double)cv.re, (double)cv.im};
+        memcpy(buf + offset, parts, sizeof(parts));
+      }
+      return;
+    }
+
     if (init->ty->kind == TY_BITINT) {
       BitBuf *val = eval_bitint(node);
       clean_bitint(val, node->ty);
@@ -3407,6 +3461,8 @@ static bool is_typename_paren(Token **rest, Token *tok, Type **ty, VarAttr *attr
 }
 
 static void eval_static_assert(Token **rest, Token *tok) {
+  if (is_iso_user_tok(tok) && opt_std < STD_C11)
+    error_tok(tok, "'_Static_assert' is a C11 extension");
   Node *node = conditional(&tok, skip_tk(tok, TK_LPAREN));
   add_type(node);
 
@@ -3417,7 +3473,7 @@ static void eval_static_assert(Token **rest, Token *tok) {
     if (tok->next->kind != TK_STR)
       error_tok(tok, "expected string literal");
     tok = tok->next->next;
-  } else if (is_iso_std && opt_std < STD_C23 && !tok->file->is_syshdr) {
+  } else if (is_iso_user_tok(tok) && opt_std < STD_C23) {
     error_tok(tok, "_Static_assert with no message is a C23 extension");
   }
   *rest = skip_tk(tok, TK_RPAREN);
@@ -3455,7 +3511,7 @@ static void case_range(Token **rest, Token *tok, Node *sw, Node *case_node) {
   int64_t lo = eval_case_const_expr(&tok, tok);
   int64_t hi;
   if (consume_tk(&tok, tok, TK_DOT3)) {
-    if (is_iso_std && !tok->file->is_syshdr)
+    if (is_iso_user_tok(tok))
       error_tok(tok, "GNU case range is not allowed in ISO C");
     hi = eval_case_const_expr(&tok, tok);
   } else {
@@ -3637,7 +3693,7 @@ static JumpContext *resolve_labeled_jump(Token **rest, Token *tok) {
 
   Token *name = NULL;
   if (tok->next->kind == TK_IDENT) {
-    if (is_iso_std && !tok->file->is_syshdr)
+    if (is_iso_user_tok(tok))
       error_tok(tok->next, "labeled break/continue is not allowed in ISO C");
     name = tok = tok->next;
   }
@@ -3658,7 +3714,7 @@ static JumpContext *resolve_labeled_jump(Token **rest, Token *tok) {
 static Node *stmt_inner(Token **rest, Token *tok, Token *label_list);
 
 static Node *stmt(Token **rest, Token *tok, Token *label_list) {
-  if (++parse_depth > 256)
+  if (++parse_depth > 2048)
     error_tok(tok, "statement nesting depth exceeded");
   Node *r = stmt_inner(rest, tok, label_list);
   parse_depth--;
@@ -3879,7 +3935,7 @@ static Node *compound_stmt2(Token **rest, Token *tok, NodeKind kind) {
       continue;
     }
     if (tok->kind == TK_static_assert) {
-      if (has_label && is_iso_std && opt_std < STD_C23 && !tok->file->is_syshdr)
+      if (has_label && is_iso_user_tok(tok) && opt_std < STD_C23)
         error_tok(tok, "label followed by a declaration is a C23 extension");
       has_label = false;
       eval_static_assert(&tok, tok->next);
@@ -3889,7 +3945,7 @@ static Node *compound_stmt2(Token **rest, Token *tok, NodeKind kind) {
 
     Node *node;
     if (is_typename(tok)) {
-      if (has_label && is_iso_std && opt_std < STD_C23 && !tok->file->is_syshdr)
+      if (has_label && is_iso_user_tok(tok) && opt_std < STD_C23)
         error_tok(tok, "label followed by a declaration is a C23 extension");
       has_label = false;
       Node *expr = declaration(&tok, tok);
@@ -3916,6 +3972,7 @@ static Node *compound_stmt2(Token **rest, Token *tok, NodeKind kind) {
     add_type(result);
     Type *ty = result->m.lhs->ty;
     if (ty->kind == TY_STRUCT || ty->kind == TY_UNION ||
+        is_complex(ty) ||
         (ty->kind == TY_BITINT && bitint_rtn_need_copy(ty->bit_cnt))) {
       Obj *var = new_lvar((ty->qual & Q_ATOMIC) ? ty : unqual(ty));
       Node *n = new_binary(ND_ASSIGN, new_var_node(var, tok), result->m.lhs, tok);
@@ -3929,7 +3986,7 @@ static Node *compound_stmt2(Token **rest, Token *tok, NodeKind kind) {
 }
 
 static Node *compound_stmt(Token **rest, Token *tok, NodeKind kind) {
-  if (++parse_depth > 256)
+  if (++parse_depth > 2048)
     error_tok(tok, "statement nesting depth exceeded");
   enter_scope();
   Node *r = compound_stmt2(rest, tok, kind);
@@ -4084,6 +4141,18 @@ int64_t eval_sign_extend(Type *ty, int64_t val) {
   return val;
 }
 
+static int64_t eval_cmp_int(NodeKind kind, int64_t a, int64_t b, bool is_u) {
+  switch (kind) {
+  case ND_EQ: return a == b;
+  case ND_NE: return a != b;
+  case ND_LT: return is_u ? (uint64_t)a < (uint64_t)b : a < b;
+  case ND_LE: return is_u ? (uint64_t)a <= (uint64_t)b : a <= b;
+  case ND_GT: return is_u ? (uint64_t)a > (uint64_t)b : a > b;
+  case ND_GE: return is_u ? (uint64_t)a >= (uint64_t)b : a >= b;
+  }
+  internal_error();
+}
+
 static int64_t eval_cmp(Node *node) {
   Node *lhs = node->m.lhs;
   Node *rhs = node->m.rhs;
@@ -4106,18 +4175,26 @@ static int64_t eval_cmp(Node *node) {
     case ND_GE: return res != 1;
     }
   } else if (is_flonum(lhs->ty)) {
-    if (eval_strict && is_iso_std && (!node->tok || !node->tok->file || !node->tok->file->is_syshdr))
+    if (eval_strict && is_iso_user_tok(node->tok))
       return eval_error(node);
+    long_double_t a = eval_double(lhs), b = eval_double(rhs);
     switch (node->kind) {
-    case ND_EQ: return eval_double(lhs) == eval_double(rhs);
-    case ND_NE: return eval_double(lhs) != eval_double(rhs);
-    case ND_LT: return eval_double(lhs) < eval_double(rhs);
-    case ND_LE: return eval_double(lhs) <= eval_double(rhs);
-    case ND_GT: return eval_double(lhs) > eval_double(rhs);
-    case ND_GE: return eval_double(lhs) >= eval_double(rhs);
+    case ND_EQ: return a == b;
+    case ND_NE: return a != b;
+    case ND_LT: return a < b;
+    case ND_LE: return a <= b;
+    case ND_GT: return a > b;
+    case ND_GE: return a >= b;
     }
+  } else if (is_complex(lhs->ty)) {
+    if (eval_strict && is_iso_user_tok(node->tok))
+      return eval_error(node);
+    ComplexVal l = eval_complex(lhs);
+    ComplexVal r = eval_complex(rhs);
+    return node->kind == ND_EQ ? (l.re == r.re && l.im == r.im)
+                               : (l.re != r.re || l.im != r.im);
   } else if (is_ptr(lhs->ty) || is_ptr(rhs->ty)) {
-    if (eval_strict && is_iso_std && (!node->tok || !node->tok->file || !node->tok->file->is_syshdr))
+    if (eval_strict && is_iso_user_tok(node->tok))
       return eval_error(node);
     EvalContext lctx = {.kind = EV_LABEL};
     EvalContext rctx = {.kind = EV_LABEL};
@@ -4125,26 +4202,8 @@ static int64_t eval_cmp(Node *node) {
     int64_t rv = eval2(rhs, &rctx);
     if (eval_recover && *eval_recover)
       return 0;
-    if (lctx.var == rctx.var) {
-      if (!lctx.var) {
-        switch (node->kind) {
-        case ND_EQ: return (uint64_t)lv == (uint64_t)rv;
-        case ND_NE: return (uint64_t)lv != (uint64_t)rv;
-        case ND_LT: return (uint64_t)lv < (uint64_t)rv;
-        case ND_LE: return (uint64_t)lv <= (uint64_t)rv;
-        case ND_GT: return (uint64_t)lv > (uint64_t)rv;
-        case ND_GE: return (uint64_t)lv >= (uint64_t)rv;
-        }
-      }
-      switch (node->kind) {
-      case ND_EQ: return lv == rv;
-      case ND_NE: return lv != rv;
-      case ND_LT: return lv < rv;
-      case ND_LE: return lv <= rv;
-      case ND_GT: return lv > rv;
-      case ND_GE: return lv >= rv;
-      }
-    }
+    if (lctx.var == rctx.var)
+      return eval_cmp_int(node->kind, lv, rv, !lctx.var);
     if ((node->kind == ND_EQ || node->kind == ND_NE) &&
         ((lctx.var && !lctx.var->is_weak && !rctx.var && rv == 0) ||
          (rctx.var && !rctx.var->is_weak && !lctx.var && lv == 0) ||
@@ -4153,24 +4212,10 @@ static int64_t eval_cmp(Node *node) {
       return node->kind == ND_NE;
     }
     return eval_error(node);
-  } else if (lhs->ty->is_unsigned) {
-    switch (node->kind) {
-    case ND_EQ: return (uint64_t)eval(lhs) == (uint64_t)eval(rhs);
-    case ND_NE: return (uint64_t)eval(lhs) != (uint64_t)eval(rhs);
-    case ND_LT: return (uint64_t)eval(lhs) < (uint64_t)eval(rhs);
-    case ND_LE: return (uint64_t)eval(lhs) <= (uint64_t)eval(rhs);
-    case ND_GT: return (uint64_t)eval(lhs) > (uint64_t)eval(rhs);
-    case ND_GE: return (uint64_t)eval(lhs) >= (uint64_t)eval(rhs);
-    }
   } else {
-    switch (node->kind) {
-    case ND_EQ: return eval(lhs) == eval(rhs);
-    case ND_NE: return eval(lhs) != eval(rhs);
-    case ND_LT: return eval(lhs) < eval(rhs);
-    case ND_LE: return eval(lhs) <= eval(rhs);
-    case ND_GT: return eval(lhs) > eval(rhs);
-    case ND_GE: return eval(lhs) >= eval(rhs);
-    }
+    int64_t lv = eval(lhs);
+    int64_t rv = eval(rhs);
+    return eval_cmp_int(node->kind, lv, rv, lhs->ty->is_unsigned);
   }
   internal_error();
 }
@@ -4186,20 +4231,20 @@ static bool is_ice_expr_syntax(Node *n) {
     return false;
   switch (n->kind) {
   case ND_NUM:
-    return !n->ty || !is_flonum(n->ty);
+    return !n->ty || (!is_flonum(n->ty) && !is_complex(n->ty));
   case ND_NULL_EXPR:
     return true;
   case ND_POS:
   case ND_NEG:
   case ND_NOT:
   case ND_BITNOT:
-    if (n->m.lhs && n->m.lhs->ty && (is_flonum(n->m.lhs->ty) || is_ptr(n->m.lhs->ty)))
+    if (n->m.lhs && n->m.lhs->ty && (is_flonum(n->m.lhs->ty) || is_complex(n->m.lhs->ty) || is_ptr(n->m.lhs->ty)))
       return false;
     return is_ice_expr_syntax(n->m.lhs);
   case ND_CAST:
     if (!n->ty || !is_integer(n->ty))
       return false;
-    if (n->m.lhs && n->m.lhs->ty && is_ptr(n->m.lhs->ty))
+    if (n->m.lhs && n->m.lhs->ty && (is_ptr(n->m.lhs->ty) || is_complex(n->m.lhs->ty)))
       return false;
     if (n->m.lhs && n->m.lhs->ty && is_flonum(n->m.lhs->ty))
       return !n->is_implicit_cast && n->m.lhs->kind == ND_NUM;
@@ -4224,8 +4269,8 @@ static bool is_ice_expr_syntax(Node *n) {
   case ND_LOGAND:
   case ND_LOGOR:
   case ND_COMMA:
-    if ((n->m.lhs && n->m.lhs->ty && (is_flonum(n->m.lhs->ty) || is_ptr(n->m.lhs->ty))) ||
-        (n->m.rhs && n->m.rhs->ty && (is_flonum(n->m.rhs->ty) || is_ptr(n->m.rhs->ty))))
+    if ((n->m.lhs && n->m.lhs->ty && (is_flonum(n->m.lhs->ty) || is_complex(n->m.lhs->ty) || is_ptr(n->m.lhs->ty))) ||
+        (n->m.rhs && n->m.rhs->ty && (is_flonum(n->m.rhs->ty) || is_complex(n->m.rhs->ty) || is_ptr(n->m.rhs->ty))))
       return false;
     return is_ice_expr_syntax(n->m.lhs) && is_ice_expr_syntax(n->m.rhs);
   case ND_COND:
@@ -4262,6 +4307,70 @@ static int64_t eval_sub_no_label(Node *n, EvalContext *ctx) {
   return v;
 }
 
+static bool eval_signed_arith_ovf(NodeKind kind, Type *ty, int64_t lval, int64_t rval) {
+  if (!is_integer(ty) || ty->is_unsigned)
+    return false;
+  if (ty->size == 4) {
+    int32_t res;
+    if (kind == ND_ADD) return __builtin_add_overflow((int32_t)lval, (int32_t)rval, &res);
+    if (kind == ND_SUB) return __builtin_sub_overflow((int32_t)lval, (int32_t)rval, &res);
+    if (kind == ND_MUL) return __builtin_mul_overflow((int32_t)lval, (int32_t)rval, &res);
+  } else if (ty->size == 8) {
+    int64_t res;
+    if (kind == ND_ADD) return __builtin_add_overflow(lval, rval, &res);
+    if (kind == ND_SUB) return __builtin_sub_overflow(lval, rval, &res);
+    if (kind == ND_MUL) return __builtin_mul_overflow(lval, rval, &res);
+  }
+  return false;
+}
+
+static bool eval_wide_bitint_shift_amt(Node *rhs, uint64_t *out_amt, bool *out_oob) {
+  if (!(rhs->kind == ND_CAST && rhs->m.lhs->ty->kind == TY_BITINT &&
+        rhs->m.lhs->ty->bit_cnt > 64))
+    return false;
+  BitBuf *rb = eval_bitint(rhs->m.lhs);
+  if (eval_recover && *eval_recover)
+    return free(rb), true;
+  clean_bitint(rb, rhs->m.lhs->ty);
+  int64_t rcnt = bitint_buffer_size(rhs->m.lhs->ty) / 8;
+  bool oob = (!rhs->m.lhs->ty->is_unsigned && ((int64_t)(&rb->as64)[rcnt - 1] < 0));
+  for (int64_t i = 1; i < rcnt && !oob; i++)
+    if ((&rb->as64)[i] != 0)
+      oob = true;
+  *out_amt = rb->as64;
+  *out_oob = oob;
+  free(rb);
+  return true;
+}
+
+static int64_t eval_fp_to_int(Node *node, long_double_t d, Type *ty, bool strict_iso) {
+  if (ty->kind == TY_BOOL)
+    return d != 0;
+  if (!(d == d))
+    return strict_iso ? eval_error2(node, "float-to-integer conversion out of range in constant expression") : 0;
+  if (ty->size == 8 && ty->is_unsigned) {
+    if (d < 0.0 || d >= 18446744073709551616.0)
+      return strict_iso ? eval_error2(node, "float-to-integer conversion out of range in constant expression") : 0;
+    return (int64_t)(uint64_t)d;
+  }
+  if (d < -9223372036854775808.0 || d >= 9223372036854775808.0)
+    return strict_iso ? eval_error2(node, "float-to-integer conversion out of range in constant expression") : 0;
+  int64_t iv = (int64_t)d;
+  if (strict_iso && is_integer(ty) && ty->size < 8) {
+    int bits = ty->size * 8;
+    if (ty->is_unsigned) {
+      if (d < 0.0 || (uint64_t)iv >= (UINT64_C(1) << bits))
+        return eval_error2(node, "float-to-integer conversion out of range in constant expression");
+    } else {
+      int64_t minv = -(INT64_C(1) << (bits - 1));
+      int64_t maxv = (INT64_C(1) << (bits - 1)) - 1;
+      if (iv < minv || iv > maxv)
+        return eval_error2(node, "float-to-integer conversion out of range in constant expression");
+    }
+  }
+  return eval_sign_extend(ty, iv);
+}
+
 static int64_t eval2_inner(Node *node, EvalContext *ctx) {
   if (eval_recover && *eval_recover)
     return 0;
@@ -4269,24 +4378,14 @@ static int64_t eval2_inner(Node *node, EvalContext *ctx) {
   Type *ty = node->ty;
   Node *lhs = node->m.lhs;
   Node *rhs = node->m.rhs;
-  bool strict_iso = eval_strict && is_iso_std &&
-                    (!node->tok || !node->tok->file || !node->tok->file->is_syshdr);
+  bool strict_iso = eval_strict && is_iso_user_tok(node->tok);
 
   switch (node->kind) {
   case ND_ADD: {
     int64_t lval = eval2(lhs, ctx);
     int64_t rval = eval2(rhs, ctx);
-    if (strict_iso && is_integer(ty) && !ty->is_unsigned) {
-      if (ty->size == 4) {
-        int32_t res;
-        if (__builtin_add_overflow((int32_t)lval, (int32_t)rval, &res))
-          return eval_error2(node, "integer overflow in constant expression");
-      } else if (ty->size == 8) {
-        int64_t res;
-        if (__builtin_add_overflow(lval, rval, &res))
-          return eval_error2(node, "integer overflow in constant expression");
-      }
-    }
+    if (strict_iso && eval_signed_arith_ovf(ND_ADD, ty, lval, rval))
+      return eval_error2(node, "integer overflow in constant expression");
     return eval_sign_extend(ty, (uint64_t)lval + (uint64_t)rval);
   }
   case ND_SUB: {
@@ -4311,64 +4410,35 @@ static int64_t eval2_inner(Node *node, EvalContext *ctx) {
     }
     int64_t lval = eval2(lhs, ctx);
     int64_t rval = eval(rhs);
-    if (strict_iso && is_integer(ty) && !ty->is_unsigned) {
-      if (ty->size == 4) {
-        int32_t res;
-        if (__builtin_sub_overflow((int32_t)lval, (int32_t)rval, &res))
-          return eval_error2(node, "integer overflow in constant expression");
-      } else if (ty->size == 8) {
-        int64_t res;
-        if (__builtin_sub_overflow(lval, rval, &res))
-          return eval_error2(node, "integer overflow in constant expression");
-      }
-    }
+    if (strict_iso && eval_signed_arith_ovf(ND_SUB, ty, lval, rval))
+      return eval_error2(node, "integer overflow in constant expression");
     return eval_sign_extend(ty, (uint64_t)lval - (uint64_t)rval);
   }
   case ND_MUL: {
     int64_t lval = eval_sub_no_label(lhs, ctx);
     int64_t rval = eval_sub_no_label(rhs, ctx);
-    if (strict_iso && is_integer(ty) && !ty->is_unsigned) {
-      if (ty->size == 4) {
-        int32_t res;
-        if (__builtin_mul_overflow((int32_t)lval, (int32_t)rval, &res))
-          return eval_error2(node, "integer overflow in constant expression");
-      } else if (ty->size == 8) {
-        int64_t res;
-        if (__builtin_mul_overflow(lval, rval, &res))
-          return eval_error2(node, "integer overflow in constant expression");
-      }
-    }
+    if (strict_iso && eval_signed_arith_ovf(ND_MUL, ty, lval, rval))
+      return eval_error2(node, "integer overflow in constant expression");
     return eval_sign_extend(ty, (uint64_t)lval * (uint64_t)rval);
   }
-  case ND_DIV: {
-    int64_t lval = eval_sub_no_label(lhs, ctx);
-    int64_t rval = eval_sub_no_label(rhs, ctx);
-    if (!rval)
-      return eval_error2(rhs, "division by zero during constant evaluation");
-    if (ty->is_unsigned)
-      return (uint64_t)lval / rval;
-    if (((ty->size == 8 && lval == INT64_MIN) || (ty->size == 4 && lval == INT32_MIN)) &&
-        rval == -1) {
-      if (eval_strict && is_iso_std && (!node->tok || !node->tok->file || !node->tok->file->is_syshdr))
-        return eval_error2(node, "integer overflow in constant expression");
-      return lval;
-    }
-    return lval / rval;
-  }
+  case ND_DIV:
   case ND_REM: {
     int64_t lval = eval_sub_no_label(lhs, ctx);
     int64_t rval = eval_sub_no_label(rhs, ctx);
     if (!rval)
-      return eval_error2(rhs, "remainder by zero during constant evaluation");
+      return eval_error2(rhs, node->kind == ND_DIV
+                                  ? "division by zero during constant evaluation"
+                                  : "remainder by zero during constant evaluation");
     if (ty->is_unsigned)
-      return (uint64_t)lval % rval;
+      return node->kind == ND_DIV ? (int64_t)((uint64_t)lval / (uint64_t)rval)
+                                  : (int64_t)((uint64_t)lval % (uint64_t)rval);
     if (((ty->size == 8 && lval == INT64_MIN) || (ty->size == 4 && lval == INT32_MIN)) &&
         rval == -1) {
-      if (eval_strict && is_iso_std && (!node->tok || !node->tok->file || !node->tok->file->is_syshdr))
+      if (strict_iso)
         return eval_error2(node, "integer overflow in constant expression");
-      return 0;
+      return node->kind == ND_DIV ? lval : 0;
     }
-    return lval % rval;
+    return node->kind == ND_DIV ? lval / rval : lval % rval;
   }
   case ND_POS:    return eval_sub_no_label(lhs, ctx);
   case ND_NEG: {
@@ -4387,22 +4457,13 @@ static int64_t eval2_inner(Node *node, EvalContext *ctx) {
     int64_t lval = eval_sub_no_label(lhs, ctx);
     int64_t rval = 0;
     bool r_oob = false;
-    if (rhs->kind == ND_CAST && rhs->m.lhs->ty->kind == TY_BITINT &&
-        rhs->m.lhs->ty->bit_cnt > 64) {
-      BitBuf *rb = eval_bitint(rhs->m.lhs);
+    uint64_t wamt = 0;
+    if (eval_wide_bitint_shift_amt(rhs, &wamt, &r_oob)) {
       if (eval_recover && *eval_recover)
-        return free(rb), 0;
-      clean_bitint(rb, rhs->m.lhs->ty);
-      int64_t rcnt = bitint_buffer_size(rhs->m.lhs->ty) / 8;
-      if (!rhs->m.lhs->ty->is_unsigned && ((int64_t)(&rb->as64)[rcnt - 1] < 0))
+        return 0;
+      if (wamt >= (uint64_t)(ty->size * 8))
         r_oob = true;
-      for (int64_t i = 1; i < rcnt && !r_oob; i++)
-        if ((&rb->as64)[i] != 0)
-          r_oob = true;
-      if ((uint64_t)rb->as64 >= (uint64_t)(ty->size * 8))
-        r_oob = true;
-      rval = (int64_t)rb->as64;
-      free(rb);
+      rval = (int64_t)wamt;
     } else {
       rval = eval_sub_no_label(rhs, ctx);
       if (rval < 0 || rval >= ty->size * 8)
@@ -4519,44 +4580,19 @@ static int64_t eval2_inner(Node *node, EvalContext *ctx) {
       return eval_sign_extend(ty, ival);
     }
 
+    if (is_complex(lhs->ty)) {
+      if (strict_iso)
+        return eval_error(lhs);
+      ComplexVal c = eval_complex(lhs);
+      if (ty->kind == TY_BOOL)
+        return (c.re != 0) || (c.im != 0);
+      return eval_fp_to_int(node, c.re, ty, false);
+    }
+
     if (is_flonum(lhs->ty)) {
       if (strict_iso && (node->is_implicit_cast || lhs->kind != ND_NUM))
         return eval_error(lhs);
-      long_double_t d = eval_double(lhs);
-      if (ty->kind == TY_BOOL)
-        return d != 0;
-      if (!(d == d)) {
-        if (strict_iso)
-          return eval_error2(node, "float-to-integer conversion out of range in constant expression");
-        return 0;
-      }
-      if (ty->size == 8 && ty->is_unsigned) {
-        if (d < 0.0 || d >= 18446744073709551616.0) {
-          if (strict_iso)
-            return eval_error2(node, "float-to-integer conversion out of range in constant expression");
-          return 0;
-        }
-        return (int64_t)(uint64_t)d;
-      }
-      if (d < -9223372036854775808.0 || d >= 9223372036854775808.0) {
-        if (strict_iso)
-          return eval_error2(node, "float-to-integer conversion out of range in constant expression");
-        return 0;
-      }
-      int64_t iv = (int64_t)d;
-      if (strict_iso && is_integer(ty) && ty->size < 8) {
-        int bits = ty->size * 8;
-        if (ty->is_unsigned) {
-          if (d < 0.0 || (uint64_t)iv >= (UINT64_C(1) << bits))
-            return eval_error2(node, "float-to-integer conversion out of range in constant expression");
-        } else {
-          int64_t minv = -(INT64_C(1) << (bits - 1));
-          int64_t maxv = (INT64_C(1) << (bits - 1)) - 1;
-          if (iv < minv || iv > maxv)
-            return eval_error2(node, "float-to-integer conversion out of range in constant expression");
-        }
-      }
-      return eval_sign_extend(ty, iv);
+      return eval_fp_to_int(node, eval_double(lhs), ty, strict_iso);
     }
 
     if (ty->kind == TY_BOOL || (is_integer(ty) && ty->size < ty_nullptr->size)) {
@@ -4895,6 +4931,14 @@ static long_double_t eval_double(Node *node) {
   }
   case ND_POS:  return eval_double(lhs);
   case ND_NEG:  return -eval_double(lhs);
+  case ND_REAL:
+    if (is_complex(lhs->ty))
+      return eval_fp_cast(eval_complex(lhs).re, ty);
+    return eval_double(lhs);
+  case ND_IMAG:
+    if (is_complex(lhs->ty))
+      return eval_fp_cast(eval_complex(lhs).im, ty);
+    return 0;
   case ND_COND: {
     bool cond = eval(node->ctrl.cond);
     if (eval_strict) {
@@ -4905,6 +4949,8 @@ static long_double_t eval_double(Node *node) {
     return cond ? eval_double(node->ctrl.then) : eval_double(node->ctrl.els);
   }
   case ND_CAST:
+    if (is_complex(lhs->ty))
+      return eval_fp_cast(eval_complex(lhs).re, ty);
     if (is_flonum(lhs->ty))
       return eval_fp_cast(eval_double(lhs), ty);
 
@@ -4953,9 +4999,158 @@ static long_double_t eval_double(Node *node) {
   return eval_error(node);
 }
 
+static ComplexVal eval_complex_cast(ComplexVal v, Type *ty) {
+  Type *et = complex_elem_ty(ty);
+  ComplexVal r = {eval_fp_cast(v.re, et), eval_fp_cast(v.im, et)};
+  return r;
+}
+
+static ComplexVal eval_complex(Node *node) {
+  ComplexVal zero = {0, 0};
+  if (eval_recover && *eval_recover)
+    return zero;
+
+  Type *ty = node->ty;
+  Node *lhs = node->m.lhs;
+  Node *rhs = node->m.rhs;
+
+  switch (node->kind) {
+  case ND_NUM:
+    return (ComplexVal){node->num.fval, node->num.fval_im};
+  case ND_COMPLEX:
+    return eval_complex_cast((ComplexVal){eval_double(lhs), eval_double(rhs)}, ty);
+  case ND_POS:
+    return eval_complex(lhs);
+  case ND_NEG: {
+    ComplexVal v = eval_complex(lhs);
+    return (ComplexVal){-v.re, -v.im};
+  }
+  case ND_ADD: {
+    if (!is_complex(lhs->ty)) {
+      long_double_t u = eval_double(lhs);
+      ComplexVal b = eval_complex(rhs);
+      return eval_complex_cast((ComplexVal){u + b.re, b.im}, ty);
+    }
+    if (!is_complex(rhs->ty)) {
+      ComplexVal a = eval_complex(lhs);
+      long_double_t u = eval_double(rhs);
+      return eval_complex_cast((ComplexVal){a.re + u, a.im}, ty);
+    }
+    ComplexVal a = eval_complex(lhs), b = eval_complex(rhs);
+    return eval_complex_cast((ComplexVal){a.re + b.re, a.im + b.im}, ty);
+  }
+  case ND_SUB: {
+    if (!is_complex(lhs->ty)) {
+      long_double_t u = eval_double(lhs);
+      ComplexVal b = eval_complex(rhs);
+      return eval_complex_cast((ComplexVal){u - b.re, -b.im}, ty);
+    }
+    if (!is_complex(rhs->ty)) {
+      ComplexVal a = eval_complex(lhs);
+      long_double_t u = eval_double(rhs);
+      return eval_complex_cast((ComplexVal){a.re - u, a.im}, ty);
+    }
+    ComplexVal a = eval_complex(lhs), b = eval_complex(rhs);
+    return eval_complex_cast((ComplexVal){a.re - b.re, a.im - b.im}, ty);
+  }
+  case ND_MUL: {
+    if (!is_complex(lhs->ty)) {
+      long_double_t u = eval_double(lhs);
+      ComplexVal b = eval_complex(rhs);
+      return eval_complex_cast((ComplexVal){u * b.re, u * b.im}, ty);
+    }
+    if (!is_complex(rhs->ty)) {
+      ComplexVal a = eval_complex(lhs);
+      long_double_t u = eval_double(rhs);
+      return eval_complex_cast((ComplexVal){a.re * u, a.im * u}, ty);
+    }
+    ComplexVal a = eval_complex(lhs), b = eval_complex(rhs);
+    return eval_complex_cast((ComplexVal){a.re * b.re - a.im * b.im,
+                                          a.re * b.im + a.im * b.re}, ty);
+  }
+  case ND_DIV: {
+    if (!is_complex(rhs->ty)) {
+      ComplexVal a = eval_complex(lhs);
+      long_double_t u = eval_double(rhs);
+      return eval_complex_cast((ComplexVal){a.re / u, a.im / u}, ty);
+    }
+    ComplexVal a = is_complex(lhs->ty) ? eval_complex(lhs) : (ComplexVal){eval_double(lhs), 0};
+    ComplexVal b = eval_complex(rhs);
+    long_double_t ar = b.re < 0 ? -b.re : b.re;
+    long_double_t ai = b.im < 0 ? -b.im : b.im;
+    ComplexVal r;
+    if (ar >= ai) {
+      long_double_t ratio = b.im / b.re;
+      long_double_t denom = b.re + b.im * ratio;
+      r.re = (a.re + a.im * ratio) / denom;
+      r.im = (a.im - a.re * ratio) / denom;
+    } else {
+      long_double_t ratio = b.re / b.im;
+      long_double_t denom = b.im + b.re * ratio;
+      r.re = (a.re * ratio + a.im) / denom;
+      r.im = (a.im * ratio - a.re) / denom;
+    }
+    return eval_complex_cast(r, ty);
+  }
+  case ND_COND: {
+    bool cond = eval(node->ctrl.cond);
+    return cond ? eval_complex(node->ctrl.then) : eval_complex(node->ctrl.els);
+  }
+  case ND_CAST:
+    if (is_complex(lhs->ty))
+      return eval_complex_cast(eval_complex(lhs), ty);
+    if (is_flonum(lhs->ty))
+      return eval_complex_cast((ComplexVal){eval_double(lhs), 0}, ty);
+    if (is_integer(lhs->ty)) {
+      int64_t val = eval(lhs);
+      long_double_t dv = (lhs->ty->size == 8 && lhs->ty->is_unsigned)
+                           ? (long_double_t)(uint64_t)val
+                           : (long_double_t)val;
+      return eval_complex_cast((ComplexVal){dv, 0}, ty);
+    }
+    eval_error2(node, "unimplemented complex cast");
+    return zero;
+  default:
+    break;
+  }
+
+  char *data = eval_constexpr_data(node);
+  if (data) {
+    if (ty->kind == TY_CFLOAT) {
+      float parts[2];
+      memcpy(parts, data, sizeof(parts));
+      return (ComplexVal){parts[0], parts[1]};
+    }
+    double parts[2];
+    memcpy(parts, data, sizeof(parts));
+    return (ComplexVal){parts[0], parts[1]};
+  }
+
+  eval_error(node);
+  return zero;
+}
+
+static bool is_const_complex(Node *node, ComplexVal *out) {
+  bool failed = false;
+  bool *prev = eval_recover;
+  eval_recover = &failed;
+  ComplexVal v = eval_complex(node);
+  eval_recover = prev;
+  if (!failed && out)
+    *out = v;
+  return !failed;
+}
+
 static bool bitint_sign_bit(const BitBuf *v, int64_t bits) {
   int64_t idx = (bits - 1) / 64;
   return (((&v->as64)[idx] >> ((bits - 1) % 64)) & 1u) != 0u;
+}
+
+static bool bitint_is_all_ones(const BitBuf *v, int64_t cnt) {
+  for (int64_t i = 0; i < cnt; i++)
+    if ((&v->as64)[i] != UINT64_MAX)
+      return false;
+  return true;
 }
 
 static bool bitint_is_signed_min(const BitBuf *v, Type *ty) {
@@ -5031,14 +5226,8 @@ static BitBuf *eval_bitint(Node *node) {
           memcpy(chk_b, lval, bsz);
           clean_bitint(chk_a, ty);
           clean_bitint(chk_b, ty);
-          bool ovf = false;
-          if (bitint_is_signed_min(chk_a, ty)) {
-            int64_t cnt = (int64_t)(bsz / 8);
-            bool b_m1 = true;
-            for (int64_t i = 0; i < cnt; i++)
-              if ((&chk_b->as64)[i] != UINT64_MAX) { b_m1 = false; break; }
-            if (b_m1) ovf = true;
-          }
+          bool ovf = bitint_is_signed_min(chk_a, ty) &&
+                     bitint_is_all_ones(chk_b, (int64_t)(bsz / 8));
           if (!ovf) {
             eval_bitint_div(ty->bit_cnt, chk_a, chk_b, false, true);
             clean_bitint(chk_b, ty);
@@ -5073,25 +5262,11 @@ static BitBuf *eval_bitint(Node *node) {
         int64_t cnt = bitint_buffer_size(ty) / 8;
         clean_bitint(lval, ty);
         clean_bitint(rval, ty);
-        bool r_m1 = true;
-        for (int64_t i = 0; i < cnt; i++)
-          if ((&rval->as64)[i] != UINT64_MAX) { r_m1 = false; break; }
-        if (r_m1) {
-          int64_t top_idx = (ty->bit_cnt - 1) / 64;
-          uint64_t top_bit = UINT64_C(1) << ((ty->bit_cnt - 1) % 64);
-          bool l_min = true;
-          for (int64_t i = 0; i < top_idx; i++)
-            if ((&lval->as64)[i] != 0) { l_min = false; break; }
-          if ((&lval->as64)[top_idx] != ~(top_bit - 1))
-            l_min = false;
-          for (int64_t i = top_idx + 1; i < cnt; i++)
-            if ((&lval->as64)[i] != UINT64_MAX) { l_min = false; break; }
-          if (l_min) {
-            free(lval);
-            free(rval);
-            eval_error2(node, "integer overflow in constant expression");
-            return NULL;
-          }
+        if (bitint_is_all_ones(rval, cnt) && bitint_is_signed_min(lval, ty)) {
+          free(lval);
+          free(rval);
+          eval_error2(node, "integer overflow in constant expression");
+          return NULL;
         }
       }
       eval_bitint_div(ty->bit_cnt, lval, rval, ty->is_unsigned, node->kind == ND_DIV);
@@ -5104,20 +5279,11 @@ static BitBuf *eval_bitint(Node *node) {
   case ND_SHR:
   case ND_SAR: {
     BitBuf *val = eval_bitint(lhs);
-    uint64_t amount;
-    if (rhs->kind == ND_CAST && rhs->m.lhs->ty->kind == TY_BITINT &&
-        rhs->m.lhs->ty->bit_cnt > 64) {
-      BitBuf *rb = eval_bitint(rhs->m.lhs);
+    uint64_t amount = 0;
+    bool oob = false;
+    if (eval_wide_bitint_shift_amt(rhs, &amount, &oob)) {
       if (eval_recover && *eval_recover)
-        return free(val), free(rb), NULL;
-      clean_bitint(rb, rhs->m.lhs->ty);
-      int64_t rcnt = bitint_buffer_size(rhs->m.lhs->ty) / 8;
-      bool oob = (!rhs->m.lhs->ty->is_unsigned && ((int64_t)(&rb->as64)[rcnt - 1] < 0));
-      for (int64_t i = 1; i < rcnt && !oob; i++)
-        if ((&rb->as64)[i] != 0)
-          oob = true;
-      amount = rb->as64;
-      free(rb);
+        return free(val), NULL;
       if (oob) {
         free(val);
         eval_error2(rhs, "invalid shift amount");
@@ -5418,6 +5584,8 @@ static Node *arith_assign_addsub(NodeKind kind, Node *lhs, Node *rhs, Token *tok
 }
 
 static Node *new_inc_dec(Node *lhs, Token *tok, int addend) {
+  if (is_complex(lhs->ty))
+    error_tok(tok, "cannot increment or decrement complex value");
   if (!(lhs->ty->qual & Q_ATOMIC) &&
       lhs->ty->kind != TY_BOOL &&
       !is_bitfield(lhs) &&
@@ -5450,7 +5618,7 @@ static void chk_assignable(Node *node) {
 static Node *assign_inner(Token **rest, Token *tok);
 
 static Node *assign(Token **rest, Token *tok) {
-  if (++parse_depth > 256)
+  if (++parse_depth > 2048)
     error_tok(tok, "expression nesting depth exceeded");
   Node *r = assign_inner(rest, tok);
   parse_depth--;
@@ -5530,7 +5698,7 @@ Type *vla_cond_result_len(Type *ty1, Type *ty2, Type *base, Node **cond, Obj **c
 static Node *conditional_inner(Token **rest, Token *tok);
 
 static Node *conditional(Token **rest, Token *tok) {
-  if (++parse_depth > 256)
+  if (++parse_depth > 2048)
     error_tok(tok, "expression nesting depth exceeded");
   Node *r = conditional_inner(rest, tok);
   parse_depth--;
@@ -5550,7 +5718,7 @@ static Node *conditional_inner(Token **rest, Token *tok) {
   if (!consume_tk(&tok, tok->next, TK_COLON)) {
     node->ctrl.then = expression(&tok, tok->next);
     tok = skip_tk(tok, TK_COLON);
-  } else if (is_iso_std && !tok->file->is_syshdr) {
+  } else if (is_iso_user_tok(tok)) {
     error_tok(tok, "GNU omitted conditional operand is not allowed in ISO C");
   }
   node->ctrl.els = conditional(rest, tok);
@@ -5810,7 +5978,7 @@ static bool is_lvalue_expr(Node *n) {
 static Node *unary_inner(Token **rest, Token *tok);
 
 static Node *unary(Token **rest, Token *tok) {
-  if (++parse_depth > 256)
+  if (++parse_depth > 2048)
     error_tok(tok, "expression nesting depth exceeded");
   Node *r = unary_inner(rest, tok);
   parse_depth--;
@@ -5869,6 +6037,8 @@ static Node *unary_inner(Token **rest, Token *tok) {
   if (tok->kind == TK_ADD2) {
     Node *node = unary(rest, tok->next);
     chk_assignable(node);
+    if (is_complex(node->ty))
+      error_tok(tok, "cannot increment complex value");
     return arith_assign_addsub(ND_ADD, node, new_num(1, tok), tok);
   }
 
@@ -5876,21 +6046,32 @@ static Node *unary_inner(Token **rest, Token *tok) {
   if (tok->kind == TK_SUB2) {
     Node *node = unary(rest, tok->next);
     chk_assignable(node);
+    if (is_complex(node->ty))
+      error_tok(tok, "cannot decrement complex value");
     return arith_assign_addsub(ND_SUB, node, new_num(1, tok), tok);
   }
+
+  if (tok->kind == TK_IDENT && equal(tok, "__real__"))
+    return new_unary(ND_REAL, unary(rest, tok->next), tok);
+
+  if (tok->kind == TK_IDENT && equal(tok, "__imag__"))
+    return new_unary(ND_IMAG, unary(rest, tok->next), tok);
 
   // [GNU] labels-as-values
   if (tok->kind == TK_AND2)
     error_tok(tok, "labels-as-values is not supported by PIR backend");
 
   if (tok->kind == TK_alignof) {
+    if (is_iso_user_tok(tok) && opt_std < STD_C11 &&
+        (equal(tok, "_Alignof") || equal(tok, "alignof")))
+      error_tok(tok, "'_Alignof' is a C11 extension");
     Type *ty;
     VarAttr attr = {0};
     int attr_align = 0;
     if (is_typename_paren(rest, tok->next, &ty, &attr)) {
       attr_align = attr.align;
     } else {
-      if (is_iso_std && !tok->file->is_syshdr &&
+      if (is_iso_user_tok(tok) &&
           (equal(tok, "_Alignof") || equal(tok, "alignof")))
         error_tok(tok, "'_Alignof' applied to an expression is a GNU extension");
       Node *node = unary(rest, tok->next);
@@ -5915,7 +6096,7 @@ static Node *unary_inner(Token **rest, Token *tok) {
   }
 
   if (tok->kind == TK_Countof) {
-    if (is_iso_std && opt_std < STD_C23 && !tok->file->is_syshdr)
+    if (is_iso_user_tok(tok) && opt_std < STD_C23)
       error_tok(tok, "'_Countof' is a C2y extension");
     Node *expr = NULL;
     Type *ty = sizeof_arg(rest, tok->next, &expr);
@@ -5954,7 +6135,7 @@ static Node *unary_inner(Token **rest, Token *tok) {
   }
 
   if (tok->kind == TK_static_assert) {
-    if (is_iso_std && !tok->file->is_syshdr)
+    if (is_iso_user_tok(tok))
       error_tok(tok, "_Static_assert is not allowed in an expression");
     eval_static_assert(rest, tok->next);
     return new_node(ND_NULL_EXPR, tok);
@@ -5981,7 +6162,7 @@ static Node *unary_inner(Token **rest, Token *tok) {
     }
 
     if (tok->kind == TK_LCURLY) {
-      if (is_iso_std && !tok->file->is_syshdr)
+      if (is_iso_user_tok(tok))
         error_tok(tok, "GNU statement expression is not allowed in ISO C");
       if (!fnctx)
         error_tok(tok, "statement expression not in a function");
@@ -6045,7 +6226,7 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
 
   while (tok->kind != TK_RCURLY) {
     if (tok->kind == TK_SEMI) {
-      if (is_iso_std && !tok->file->is_syshdr)
+      if (is_iso_user_tok(tok))
         error_tok(tok, "extra ';' inside struct or union is not allowed in ISO C");
       tok = tok->next;
       continue;
@@ -6069,7 +6250,7 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
     if (tok->kind == TK_SEMI && (basety->kind == TY_STRUCT || basety->kind == TY_UNION)) {
       if (basety->size < 0)
         error_tok(tok, "member has incomplete type");
-      if (is_iso_std && ty->kind != TY_UNION && basety->is_flexible && !tok->file->is_syshdr)
+      if (is_iso_user_tok(tok) && ty->kind != TY_UNION && basety->is_flexible)
         error_tok(tok, "struct with flexible array member cannot be a member in ISO C");
       bool has_struct_kw = false;
       for (Token *t = decl_start; t && t != tok; t = t->next) {
@@ -6078,7 +6259,9 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
           break;
         }
       }
-      if ((basety->tag || (is_iso_std && !has_struct_kw && !tok->file->is_syshdr)) &&
+      if (is_iso_user_tok(tok) && opt_std < STD_C11)
+        error_tok(tok, "anonymous structs and unions are a C11 extension");
+      if ((basety->tag || (is_iso_user_tok(tok) && !has_struct_kw)) &&
           !opt_ms_anon_struct)
         error_tok(tok,
                   "enable MSVC anonymous struct extension with `-fms-anonymous-structs`");
@@ -6097,7 +6280,7 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
     }
 
     if (tok->kind == TK_SEMI) {
-      if (is_iso_std && (!tok->file || !tok->file->is_syshdr))
+      if (is_iso_user_tok(tok))
         error_tok(decl_start, "declaration does not declare anything");
       tok = tok->next;
       continue;
@@ -6114,7 +6297,7 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
       }
       if (is_vm_ty(mem->ty) || mem->ty->kind == TY_FUNC || mem->ty->kind == TY_VOID)
         error_tok(tok, "invalid member type");
-      if (is_iso_std && ty->kind != TY_UNION && mem->ty->is_flexible && !tok->file->is_syshdr)
+      if (is_iso_user_tok(tok) && ty->kind != TY_UNION && mem->ty->is_flexible)
         error_tok(tok, "struct with flexible array member cannot be a member in ISO C");
 
       if (consume_tk(&tok, tok, TK_COLON)) {
@@ -6171,7 +6354,7 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
     }
     ty->is_flexible = true;
   }
-  if (is_iso_std && !tok->file->is_syshdr) {
+  if (is_iso_user_tok(tok)) {
     if (!head.next)
       error_tok(tok, "empty struct/union is not allowed in ISO C");
     bool has_named = false;
@@ -6430,7 +6613,7 @@ static Node *struct_ref(Node *node, Token *tok) {
   add_type(node);
   if (node->ty->kind != TY_STRUCT && node->ty->kind != TY_UNION)
     error_tok(node->tok, "not a struct nor a union");
-  if (is_iso_std && (node->ty->qual & Q_ATOMIC) && !tok->file->is_syshdr)
+  if (is_iso_user_tok(tok) && (node->ty->qual & Q_ATOMIC))
     error_tok(tok, "cannot access member of '_Atomic' struct or union");
 
   Type *ty = node->ty;
@@ -6552,6 +6735,7 @@ static Node *funcall(Token **rest, Token *tok, Node *fn) {
   // to allocate a space for the return value.
   if (node->ty->kind == TY_STRUCT ||
       node->ty->kind == TY_UNION ||
+      is_complex(node->ty) ||
       (node->ty->kind == TY_BITINT && bitint_rtn_need_copy(node->ty->bit_cnt)))
     node->call.rtn_buf = new_lvar((ty->return_ty->qual & Q_ATOMIC) ? ty->return_ty : node->ty);
   return node;
@@ -6714,8 +6898,7 @@ static Node *compound_literal(Token **rest, Token *tok) {
   tok = skip_tk(tok, TK_RPAREN);
 
   if (!fnctx || (!uneval_depth && is_const_context()) || (attr.strg & SC_STATIC)) {
-    if (is_iso_std && fnctx && !uneval_depth && is_const_context() && !(attr.strg & SC_STATIC) &&
-        !start->file->is_syshdr)
+    if (is_iso_user_tok(start) && fnctx && !uneval_depth && is_const_context() && !(attr.strg & SC_STATIC))
       error_tok(start, "block-scope compound literal is not a constant expression");
     Obj *var = new_anon_gvar(ty);
     var->is_compound_lit = true;
@@ -6796,12 +6979,25 @@ static Node *builtin_functions(Token **rest, Token *tok) {
 
     if (((is_integer(exp->ty) || is_ptr(exp->ty)) && is_const_expr(exp, NULL)) ||
         (is_flonum(exp->ty) && is_const_fp(exp, NULL)) ||
+        (is_complex(exp->ty) && is_const_complex(exp, NULL)) ||
         (exp->ty->kind == TY_BITINT && is_const_bitint(exp, NULL)) ||
         (exp->kind == ND_VAR && exp->m.var->is_string_lit))
       node->num.val = 1;
 
     node->ty = ty_int;
     *rest = skip_tk(tok, TK_RPAREN);
+    return node;
+  }
+
+  if (equal(tok, "__builtin_complex")) {
+    Token *start = tok;
+    tok = skip_tk(tok->next, TK_LPAREN);
+    Node *re = assign(&tok, tok);
+    tok = skip_tk(tok, TK_COMMA);
+    Node *im = assign(&tok, tok);
+    *rest = skip_tk(tok, TK_RPAREN);
+    Node *node = new_binary(ND_COMPLEX, re, im, start);
+    add_type(node);
     return node;
   }
 
@@ -6829,7 +7025,7 @@ static Node *builtin_functions(Token **rest, Token *tok) {
     tok = skip_tk(tok->next, TK_LPAREN);
     Token *ty_start = tok;
     Type *ty = typename(&tok, tok);
-    if (is_iso_std && opt_std < STD_C23 && !ty_start->file->is_syshdr &&
+    if (is_iso_user_tok(ty_start) && opt_std < STD_C23 &&
         has_lcurly_before(ty_start, tok))
       error_tok(ty_start, "defining a type within 'offsetof' is a C23 extension");
     Node *node = new_unary(ND_DEREF, new_cast(new_num(0, tok), pointer_to(ty)), tok);
@@ -6996,8 +7192,11 @@ static Node *builtin_functions(Token **rest, Token *tok) {
 }
 
 static Node *primary(Token **rest, Token *tok) {
-  if (tok->kind == TK_Generic)
+  if (tok->kind == TK_Generic) {
+    if (is_iso_user_tok(tok) && opt_std < STD_C11)
+      error_tok(tok, "'_Generic' is a C11 extension");
     return generic_selection(rest, tok->next);
+  }
 
   if (tok->kind == TK_IDENT) {
     VarScope *sc = find_var(tok);
@@ -7005,8 +7204,8 @@ static Node *primary(Token **rest, Token *tok) {
 
     if (sc) {
       if (sc->var) {
-        if (is_iso_std && fnctx && fnctx->fn->is_ext_inline && !fnctx->fn->is_static &&
-            !tok->file->is_syshdr && sc->var->is_static &&
+        if (is_iso_user_tok(tok) && fnctx && fnctx->fn->is_ext_inline && !fnctx->fn->is_static &&
+            sc->var->is_static &&
             (sc->var->kind == OBJ_GLOBAL || sc->var->kind == OBJ_TLS) &&
             !sc->var->is_static_lvar)
           error_tok(tok, "inline function with external linkage cannot reference static identifier");
@@ -7178,6 +7377,8 @@ static Node *parse_typedef(Token **rest, Token *tok, Type *basety, VarAttr *attr
     if (vsc) {
       if (!vsc->type_def)
         error_tok(name, "redeclaration of '%.*s'", name->len, name->loc);
+      if (is_iso_user_tok(name) && opt_std < STD_C11)
+        error_tok(name, "redefinition of typedef '%.*s' is a C11 extension", name->len, name->loc);
       if (is_iso_std ? !is_same_typedef_ty(ty, vsc->type_def) : !is_compatible2(ty, vsc->type_def))
         error_tok(name, "incompatible redeclaration");
       if (is_variably_modified(ty) || is_variably_modified(vsc->type_def))
@@ -7356,7 +7557,7 @@ static Node *func_old_style_param(Token **rest, Token *tok, Type *prot_ty, Type 
     if (var->ty)
       continue;
 
-    if (is_iso_std && opt_std >= STD_C99 && !tok->file->is_syshdr)
+    if (is_iso_user_tok(tok) && opt_std >= STD_C99)
       error_tok(tok, "type of K&R parameter defaults to 'int'");
     if (!prot_ty->is_oldstyle)
       chk_param_ty(prot_ty, ty_int, idx, tok);
@@ -7390,8 +7591,7 @@ static void func_definition(Token **rest, Token *tok, Obj *fn, Type *ty) {
     error_tok(tok, "nested function not supported");
   if (ty->return_ty->size < 0)
     error_tok(tok, "incomplete return type");
-  if (is_iso_std && ty->return_ty->kind == TY_VOID && ty->return_ty->qual != 0 &&
-      !tok->file->is_syshdr)
+  if (is_iso_user_tok(tok) && ty->return_ty->kind == TY_VOID && ty->return_ty->qual != 0)
     error_tok(tok, "function cannot have qualified 'void' return type");
   fn->is_definition = true;
 
@@ -7572,6 +7772,7 @@ static Obj *func_prototype(Token *tok, Token *name, Type *ty, VarAttr *attr, boo
   }
   bind_external_decl_scope(name, fn, scoped_fn_ty, prev_vsc, true);
 
+  fn->is_inline |= ((attr->strg & SC_INLINE) != 0);
   fn->is_gnu_inline |= is_gnu_inline;
 
   aligned_attr(name, tok, attr, &fn->alt_align);
@@ -7675,7 +7876,7 @@ static void global_declaration(Token **rest, Token *tok, Type *basety, VarAttr *
 
     assembler_name(&tok, tok, var);
     chk_alignas_natural(attr, ty, name);
-    if (is_iso_std && !tok->file->is_syshdr) {
+    if (is_iso_user_tok(tok)) {
       int cur_al = attr->has_alignas ? MAX(attr->alignas_val, ty->align) : 0;
       if (existed) {
         if (var->has_alignas && attr->has_alignas && cur_al != var->alignas_val)
@@ -7761,7 +7962,7 @@ Obj *parse(Token *tok) {
       free_head = free_parsed_tok(free_head, tok);
 
     if (tok->kind == TK_SEMI) {
-      if (is_iso_std && !tok->file->is_syshdr)
+      if (is_iso_user_tok(tok))
         error_tok(tok, "extra ';' outside of a function is not allowed in ISO C");
       tok = tok->next;
       continue;
@@ -7822,7 +8023,7 @@ Obj *parse(Token *tok) {
     arena_off(&ast_arena);
   }
 
-  if (is_iso_std && !has_decl && (!tok->file || !tok->file->is_syshdr))
+  if (is_iso_user_tok(tok) && !has_decl)
     error_tok(tok, "ISO C requires a translation unit to contain at least one declaration");
 
   for (Obj *v = glb_head->next; v; v = v->next) {

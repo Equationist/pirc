@@ -187,6 +187,7 @@ void *calloc(size_t n, size_t sz) {
 void free(void *p) { (void)p; }
 
 void *realloc(void *p, size_t sz) {
+    if (sz == 0u) { free(p); return NULL; }
     if (!p) return malloc(sz);
     HeapHdr *h = ((HeapHdr *)p) - 1;
     if (sz <= h->size) return p;

@@ -284,7 +284,7 @@ slimcc-pir:
 	$(MAKE) -C frontends/slimcc-pir -f Makefile.pir
 
 bootstrap: $(BIN) slimcc-pir
-	sh tests/bootstrap/run_bootstrap.sh
+	PIRC_SRCS="src/main.c $(CORE_SRCS)" sh tests/bootstrap/run_bootstrap.sh
 
 # Ada 83 -> PIR frontend (DIANA + diana2pir)
 ada83-pir:

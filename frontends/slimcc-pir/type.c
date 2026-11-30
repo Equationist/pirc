@@ -26,6 +26,14 @@ Type *ty_ldouble = &(Type){.kind = TY_LDOUBLE, .size = 8, .align = 8};
 Type *ty_ldouble = &(Type){.kind = TY_LDOUBLE, .size = 16, .align = 16};
 #endif
 
+Type *ty_cfloat = &(Type){.kind = TY_CFLOAT, .size = 8, .align = 4};
+Type *ty_cdouble = &(Type){.kind = TY_CDOUBLE, .size = 16, .align = 8};
+#ifdef BOOTSTRAP_NO_LDOUBLE
+Type *ty_cldouble = &(Type){.kind = TY_CLDOUBLE, .size = 16, .align = 8};
+#else
+Type *ty_cldouble = &(Type){.kind = TY_CLDOUBLE, .size = 32, .align = 16};
+#endif
+
 Type *ty_size_t;
 Type *ty_ptrdiff_t;
 
@@ -345,8 +353,21 @@ bool is_flonum(Type *ty) {
   return ty->kind == TY_FLOAT || ty->kind == TY_DOUBLE || ty->kind == TY_LDOUBLE;
 }
 
+bool is_complex(Type *ty) {
+  return ty->kind == TY_CFLOAT || ty->kind == TY_CDOUBLE || ty->kind == TY_CLDOUBLE;
+}
+
+Type *complex_elem_ty(Type *ty) {
+  switch (ty->kind) {
+  case TY_CFLOAT:   return ty_float;
+  case TY_CDOUBLE:  return ty_double;
+  case TY_CLDOUBLE: return ty_ldouble;
+  default:          return NULL;
+  }
+}
+
 bool is_numeric(Type *ty) {
-  return is_int_class(ty) || is_flonum(ty);
+  return is_int_class(ty) || is_flonum(ty) || is_complex(ty);
 }
 
 bool is_array(Type *ty) {
@@ -708,6 +729,19 @@ static Type *rebind_ptr_base(Type *ptr_ty, Type *new_base) {
   return res;
 }
 
+static Obj *merge_composite_params(Obj *p1, Obj *p2, bool pick_second) {
+  Obj head = {0};
+  Obj *cur = &head;
+  for (; p1 && p2; p1 = p1->param_next, p2 = p2->param_next) {
+    Obj *np = arena_calloc(&cc1_arena, sizeof(Obj));
+    *np = *(pick_second ? p2 : p1);
+    np->ty = composite_type(p1->ty, p2->ty);
+    np->param_next = NULL;
+    cur = cur->param_next = np;
+  }
+  return head.param_next;
+}
+
 Type *composite_type(Type *t1, Type *t2) {
   if (!t1 || !t2 || t1 == t2)
     return t1 ? t1 : t2;
@@ -734,63 +768,14 @@ Type *composite_type(Type *t1, Type *t2) {
   if (t1->kind == TY_PTR && t2->kind == TY_PTR)
     return rebind_ptr_base(t1, composite_type(t1->base, t2->base));
   if (t1->kind == TY_FUNC && t2->kind == TY_FUNC) {
-    Type *ret = composite_type(t1->return_ty, t2->return_ty);
-    if (t1->is_oldstyle && !t2->is_oldstyle) {
-      Type *res = copy_type(t2);
-      res->return_ty = ret;
-      if (t1->is_oldstyle_def) {
-        Obj head = {0};
-        Obj *cur = &head;
-        for (Obj *p1 = t1->param_list, *p2 = t2->param_list; p1 && p2;
-             p1 = p1->param_next, p2 = p2->param_next) {
-          Obj *np = arena_calloc(&cc1_arena, sizeof(Obj));
-          *np = *p2;
-          np->ty = composite_type(p1->ty, p2->ty);
-          np->param_next = NULL;
-          cur = cur->param_next = np;
-        }
-        res->param_list = head.param_next;
-      }
-      return res;
-    }
-    if (!t1->is_oldstyle && t2->is_oldstyle) {
-      Type *res = copy_type(t1);
-      res->return_ty = ret;
-      if (t2->is_oldstyle_def) {
-        Obj head = {0};
-        Obj *cur = &head;
-        for (Obj *p1 = t1->param_list, *p2 = t2->param_list; p1 && p2;
-             p1 = p1->param_next, p2 = p2->param_next) {
-          Obj *np = arena_calloc(&cc1_arena, sizeof(Obj));
-          *np = *p1;
-          np->ty = composite_type(p1->ty, p2->ty);
-          np->param_next = NULL;
-          cur = cur->param_next = np;
-        }
-        res->param_list = head.param_next;
-      }
-      return res;
-    }
-    if (t1->is_oldstyle && t2->is_oldstyle && !t1->is_oldstyle_def && t2->is_oldstyle_def) {
-      Type *res = copy_type(t2);
-      res->return_ty = ret;
-      return res;
-    }
-    Type *res = copy_type(t1);
-    res->return_ty = ret;
-    if (!t1->is_oldstyle && !t2->is_oldstyle) {
-      Obj head = {0};
-      Obj *cur = &head;
-      for (Obj *p1 = t1->param_list, *p2 = t2->param_list; p1 && p2;
-           p1 = p1->param_next, p2 = p2->param_next) {
-        Obj *np = arena_calloc(&cc1_arena, sizeof(Obj));
-        *np = *p1;
-        np->ty = composite_type(p1->ty, p2->ty);
-        np->param_next = NULL;
-        cur = cur->param_next = np;
-      }
-      res->param_list = head.param_next;
-    }
+    bool use_t2 = (t1->is_oldstyle && !t2->is_oldstyle) ||
+                  (t1->is_oldstyle && t2->is_oldstyle && !t1->is_oldstyle_def && t2->is_oldstyle_def);
+    Type *res = copy_type(use_t2 ? t2 : t1);
+    res->return_ty = composite_type(t1->return_ty, t2->return_ty);
+    if ((!t1->is_oldstyle && !t2->is_oldstyle) ||
+        (t1->is_oldstyle && !t2->is_oldstyle && t1->is_oldstyle_def) ||
+        (!t1->is_oldstyle && t2->is_oldstyle && t2->is_oldstyle_def))
+      res->param_list = merge_composite_params(t1->param_list, t2->param_list, use_t2);
     return res;
   }
   return t1;
@@ -1080,6 +1065,16 @@ static Type *get_common_type(Node **lhs, Node **rhs) {
   if (!is_numeric(ty2))
     error_tok((*rhs)->tok, "invalid operand");
 
+  bool cpx = is_complex(ty1) || is_complex(ty2);
+  if (ty1->kind == TY_CLDOUBLE || ty2->kind == TY_CLDOUBLE ||
+      (cpx && (ty1->kind == TY_LDOUBLE || ty2->kind == TY_LDOUBLE)))
+    return ty_cldouble;
+  if (ty1->kind == TY_CDOUBLE || ty2->kind == TY_CDOUBLE ||
+      (cpx && (ty1->kind == TY_DOUBLE || ty2->kind == TY_DOUBLE)))
+    return ty_cdouble;
+  if (cpx)
+    return ty_cfloat;
+
   if (ty1->kind == TY_LDOUBLE || ty2->kind == TY_LDOUBLE)
     return ty_ldouble;
   if (ty1->kind == TY_DOUBLE || ty2->kind == TY_DOUBLE)
@@ -1137,6 +1132,26 @@ static Type *usual_arith_conv(Node **lhs, Node **rhs) {
   return ty;
 }
 
+/* C99 §6.3.1.8p1 & Annex G.5.2: preserve real vs complex domain for +, -, *, /
+ * so real*complex avoids 0*Inf=NaN and real+/-complex preserves signed zero. */
+static Type *usual_arith_conv_cpx(Node **lhs, Node **rhs) {
+  Type *lt = unenum(unqual((*lhs)->ty));
+  Type *rt = unenum(unqual((*rhs)->ty));
+  if (is_complex(lt) != is_complex(rt)) {
+    Type *cty = unenum(unqual(get_common_type(lhs, rhs)));
+    Type *rty = complex_elem_ty(cty);
+    if (is_complex(lt)) {
+      cast_if_not(cty, lhs);
+      cast_if_not(rty, rhs);
+    } else {
+      cast_if_not(rty, lhs);
+      cast_if_not(cty, rhs);
+    }
+    return cty;
+  }
+  return usual_arith_conv(lhs, rhs);
+}
+
 void _add_type(Node *node) {
   // Done in wrapper macro
   // if (node->ty)
@@ -1156,14 +1171,14 @@ void _add_type(Node *node) {
     if (ptr)
       node->ty = unqual(ptr->ty);
     else
-      node->ty = usual_arith_conv(&node->m.lhs, &node->m.rhs);
+      node->ty = usual_arith_conv_cpx(&node->m.lhs, &node->m.rhs);
     return;
   }
   case ND_MUL:
   case ND_DIV:
     add_type(node->m.lhs);
     add_type(node->m.rhs);
-    node->ty = usual_arith_conv(&node->m.lhs, &node->m.rhs);
+    node->ty = usual_arith_conv_cpx(&node->m.lhs, &node->m.rhs);
     return;
   case ND_REM:
   case ND_BITAND:
@@ -1229,7 +1244,33 @@ void _add_type(Node *node) {
       int_to_ptr(&node->m.lhs);
       return;
     }
+    if (is_rel && (is_complex(node->m.lhs->ty) || is_complex(node->m.rhs->ty)))
+      error_tok(node->tok, "invalid operands to relational operator");
     usual_arith_conv(&node->m.lhs, &node->m.rhs);
+    return;
+  }
+  case ND_COMPLEX: {
+    add_type(node->m.lhs);
+    add_type(node->m.rhs);
+    Type *lt = unqual(node->m.lhs->ty);
+    Type *rt = unqual(node->m.rhs->ty);
+    if (!is_flonum(lt) || !is_flonum(rt))
+      error_tok(node->tok, "__builtin_complex requires real floating-point operands");
+    Type *ct = usual_arith_conv(&node->m.lhs, &node->m.rhs);
+    node->ty = (ct->kind == TY_FLOAT) ? ty_cfloat
+             : (ct->kind == TY_LDOUBLE) ? ty_cldouble : ty_cdouble;
+    return;
+  }
+  case ND_REAL:
+  case ND_IMAG: {
+    add_type(node->m.lhs);
+    Type *lt = unqual(node->m.lhs->ty);
+    if (is_complex(lt))
+      node->ty = complex_elem_ty(lt);
+    else if (is_numeric(lt))
+      node->ty = lt;
+    else
+      error_tok(node->tok, "invalid operand to __real__/__imag__");
     return;
   }
   case ND_NOT:

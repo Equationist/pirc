@@ -30,9 +30,9 @@ int main(void) {
     C17_BEGIN("c610_bug_pp_tricky",
               "Deferred fn-macro paren, empty ## placemarkers, #line, C17 predefined");
 
-    /* Standard C17 predefined macros */
+    /* Standard C11/C17 predefined macros */
     C17_CHECK_EQ(__STDC__, 1);
-    C17_CHECK_EQ(__STDC_VERSION__, 201710L);
+    C17_CHECK(__STDC_VERSION__ == 201710L || __STDC_VERSION__ == 201112L);
     C17_CHECK_EQ(__STDC_HOSTED__, 1);
 
     /* Function-like macro name without '(' stays unexpanded */

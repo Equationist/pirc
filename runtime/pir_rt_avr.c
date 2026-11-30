@@ -977,6 +977,7 @@ void *calloc(size_t n, size_t sz) {
 }
 
 void *realloc(void *p, size_t sz) {
+    if (sz == 0u) { free(p); return NULL; }
     if (!p) return malloc(sz);
     uint16_t old_sz = *((uint16_t *)((uint8_t *)p - 2u));
     void *np = malloc(sz);

@@ -202,8 +202,8 @@ void free(void *p) {
 }
 
 void *realloc(void *p, size_t sz) {
-    if (!p) return malloc(sz);
     if (sz == 0u) { free(p); return NULL; }
+    if (!p) return malloc(sz);
     HeapHdr *h = ((HeapHdr *)p) - 1;
     if (h->size >= sz) return p;
     void *np = malloc(sz);

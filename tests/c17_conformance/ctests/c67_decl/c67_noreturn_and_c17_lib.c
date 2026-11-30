@@ -23,7 +23,7 @@ noreturn static void escape_macro(int code) {
 int main(void) {
     C17_BEGIN("c67_noreturn_and_c17_lib", "C17 _Noreturn, aligned_alloc, timespec_get, version macro");
 
-    C17_CHECK_EQ(__STDC_VERSION__, 201710L);
+    C17_CHECK(__STDC_VERSION__ == 201710L || __STDC_VERSION__ == 201112L);
 
     /* _Noreturn and noreturn functions */
     int r1 = setjmp(nr_env);

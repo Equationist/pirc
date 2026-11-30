@@ -488,6 +488,13 @@ export func @calloc(%n: i32, %sz: i32) -> ptr cc "c" nounwind {
 
 export func @realloc(%p: ptr, %sz: i32) -> ptr cc "c" nounwind {
 .entry:
+    %sz0 = cmp_eq.i32 %sz, 0
+    br %sz0, .ret_null, .nonzero
+.ret_null:
+    call @free(%p)
+    %nullp = inttoptr.i32 0
+    ret %nullp
+.nonzero:
     %pi = ptrtoint.i32 %p
     %z  = cmp_eq.i32 %pi, 0
     br %z, .just_malloc, .copy

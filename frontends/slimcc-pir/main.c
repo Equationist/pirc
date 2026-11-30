@@ -229,8 +229,10 @@ static void cli_macros(void) {
   if (opt_std >= STD_C99)
     define_macro("__GNUC_STDC_INLINE__", "1");
 
-  define_macro("__STDC_UTF_16__", "1");
-  define_macro("__STDC_UTF_32__", "1");
+  if (opt_std >= STD_C11) {
+    define_macro("__STDC_UTF_16__", "1");
+    define_macro("__STDC_UTF_32__", "1");
+  }
 
   define_macro("__STDC_DEFER_TS25755__", opt_fdefer_ts ? "2" : "1");
 

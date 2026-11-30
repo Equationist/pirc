@@ -201,8 +201,8 @@ void *malloc(size_t sz) {
 void *calloc(size_t n, size_t sz) { size_t t = n * sz; void *p = malloc(t); if (p) memset(p, 0, t); return p; }
 void free(void *p) { if (!p) return; HeapHdr *h = ((HeapHdr *)p) - 1; h->next_free = g_free_list; g_free_list = h; }
 void *realloc(void *p, size_t sz) {
-    if (!p) return malloc(sz);
     if (sz == 0u) { free(p); return NULL; }
+    if (!p) return malloc(sz);
     HeapHdr *h = ((HeapHdr *)p) - 1;
     if (h->size >= sz) return p;
     void *np = malloc(sz);

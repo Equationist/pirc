@@ -225,6 +225,7 @@ void *malloc(size_t sz) {
 }
 void *calloc(size_t n, size_t sz) { size_t tot = n * sz; void *p = malloc(tot); if (p) memset(p, 0, tot); return p; }
 void *realloc(void *p, size_t sz) {
+    if (sz == 0u) { free(p); return NULL; }
     if (!p) return malloc(sz);
     size_t old_sz = *((size_t *)((uint8_t *)p - 16u));
     void *np = malloc(sz);

@@ -358,6 +358,8 @@ typedef enum {
   TK_long,
   TK_float,
   TK_double,
+  TK_Complex,
+  TK_Imaginary,
   TK_unsigned,
   TK_struct,
   TK_union,
@@ -532,8 +534,10 @@ struct Obj {
 
   // Function
   bool export_fn;
+  bool is_inline;
   bool is_gnu_inline;
   bool is_always_inline;
+  bool is_noinline;
   bool is_noreturn;
   bool returns_twice;
   bool dont_reuse_stk;
@@ -630,6 +634,9 @@ typedef enum {
   ND_CKD_ARITH,
   ND_THREAD_FENCE,
   ND_UNREACHABLE,
+  ND_COMPLEX,
+  ND_REAL,
+  ND_IMAG,
   ND_UNKNOWN,
 } NodeKind;
 
@@ -676,6 +683,7 @@ struct Node {
     int64_t val;
     BitBuf *bitint_data;
     long_double_t fval;
+    long_double_t fval_im;
     enum {
       MATH_CONSTANT_NOT = 0,
       MATH_CONSTANT_NANF,
@@ -848,6 +856,9 @@ typedef enum {
   TY_FLOAT,
   TY_DOUBLE,
   TY_LDOUBLE,
+  TY_CFLOAT,
+  TY_CDOUBLE,
+  TY_CLDOUBLE,
   TY_ENUM_INCMP,
   TY_PTR,
   TY_NULLPTR,
@@ -950,6 +961,9 @@ extern Type *ty_ullong;
 extern Type *ty_float;
 extern Type *ty_double;
 extern Type *ty_ldouble;
+extern Type *ty_cfloat;
+extern Type *ty_cdouble;
+extern Type *ty_cldouble;
 
 extern Type *ty_size_t;
 extern Type *ty_ptrdiff_t;
@@ -969,6 +983,8 @@ bool is_pow_of_two(uint64_t val);
 bool is_integer(Type *ty);
 bool is_int_class(Type *ty);
 bool is_flonum(Type *ty);
+bool is_complex(Type *ty);
+Type *complex_elem_ty(Type *ty);
 bool is_numeric(Type *ty);
 bool is_array(Type *ty);
 bool is_decay_ty(Type *ty);

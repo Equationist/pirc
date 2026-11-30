@@ -2,7 +2,7 @@
 
 A self-contained, strict ISO C17 conformance test suite designed to exercise `slimcc-pir` (frontend + PIR HIR emitter) and `pirc` (verifier, progressive lowering, SSA optimizer, register allocator, and native backend), inspired by the ACVC 1.11 architecture (`tests/acvc83/`).
 
-Every test is validated against a strict ISO C17 reference compiler (`clang -std=c17 -pedantic-errors`). Optional C17 features (`_Complex` via `__STDC_NO_COMPLEX__`, `<threads.h>` via `__STDC_NO_THREADS__`) are cleanly gated as `NOT-APPLICABLE` per ISO C17 §6.10.8.3, while C17 `_Atomic` / `<stdatomic.h>` and `_Thread_local` are thoroughly tested including multi-threaded `pthread` stress tests.
+Every test is validated against a strict ISO C17 reference compiler (`clang -std=c17 -pedantic-errors`). Optional C17 features (`<threads.h>` via `__STDC_NO_THREADS__`) are cleanly gated as `NOT-APPLICABLE` per ISO C17 §6.10.8.3, while `_Complex` / `<complex.h>` (including `CMPLX`/`CMPLXF`/`CMPLXL` and `_Atomic` complex), `_Atomic` / `<stdatomic.h>`, `_Thread_local`, and 0-length `realloc(p, 0) == NULL` are all implemented and tested (including multi-threaded `pthread` stress tests).
 
 ## Test Classes
 

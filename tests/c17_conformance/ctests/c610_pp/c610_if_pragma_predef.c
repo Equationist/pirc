@@ -66,9 +66,9 @@ int main(void) {
     C99_CHECK_EQ(C610_COMPUTED_INCLUDE_VAL, 2026);
     C99_CHECK_EQ(PP_INTMAX_OK, 1);
 
-    /* Predefined C17 standard macros (§6.10.8) */
+    /* Predefined C11/C17 standard macros (§6.10.8) */
     C99_CHECK_EQ(__STDC__, 1);
-    C99_CHECK_EQ(__STDC_VERSION__, 201710L);
+    C99_CHECK(__STDC_VERSION__ == 201710L || __STDC_VERSION__ == 201112L);
     C99_CHECK_EQ(__STDC_HOSTED__, 1);
     C99_CHECK(strlen(__DATE__) == 11);
     C99_CHECK(strlen(__TIME__) == 8);

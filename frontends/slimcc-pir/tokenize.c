@@ -433,6 +433,12 @@ TokenKind ident_keyword(Token *tok) {
     hashmap_put(&map, "long", (void *)TK_long);
     hashmap_put(&map, "float", (void *)TK_float);
     hashmap_put(&map, "double", (void *)TK_double);
+    if (opt_std >= STD_C99 || !is_iso_std) {
+      hashmap_put(&map, "_Complex", (void *)TK_Complex);
+      hashmap_put(&map, "_Imaginary", (void *)TK_Imaginary);
+    }
+    hashmap_put(&map, "__complex", (void *)TK_Complex);
+    hashmap_put(&map, "__complex__", (void *)TK_Complex);
     hashmap_put(&map, "unsigned", (void *)TK_unsigned);
     hashmap_put(&map, "struct", (void *)TK_struct);
     hashmap_put(&map, "union", (void *)TK_union);
@@ -1200,26 +1206,44 @@ void convert_pp_number(Token *tok, Node *node) {
 
   char *end;
   long_double_t val = strtod(p, &end);
-  Type *ty;
-  if (*end == 'f' || *end == 'F') {
-    val = strtof(p, NULL);
-    ty = ty_float;
-    end++;
-  } else if (*end == 'l' || *end == 'L') {
+  Type *ty = ty_double;
+  bool is_imag = false;
+  bool seen_flt_suf = false;
+
+  while (end < &p[len]) {
+    if (!seen_flt_suf && (*end == 'f' || *end == 'F')) {
+      val = strtof(p, NULL);
+      ty = ty_float;
+      seen_flt_suf = true;
+      end++;
+    } else if (!seen_flt_suf && (*end == 'l' || *end == 'L')) {
 #ifndef BOOTSTRAP_NO_LDOUBLE
-    val = strtold(p, NULL);
+      val = strtold(p, NULL);
 #endif
-    ty = ty_ldouble;
-    end++;
-  } else {
-    ty = ty_double;
+      ty = ty_ldouble;
+      seen_flt_suf = true;
+      end++;
+    } else if (!is_imag && (*end == 'i' || *end == 'I' || *end == 'j' || *end == 'J') &&
+               (!is_iso_std || (tok->file && tok->file->is_syshdr))) {
+      is_imag = true;
+      end++;
+    } else {
+      break;
+    }
   }
 
   if (&p[len] != end)
     error_tok(tok, "invalid numeric constant");
 
-  node->num.fval = val;
-  node->ty = ty;
+  if (is_imag) {
+    node->num.fval = 0;
+    node->num.fval_im = val;
+    node->ty = (ty == ty_float) ? ty_cfloat : (ty == ty_ldouble) ? ty_cldouble : ty_cdouble;
+  } else {
+    node->num.fval = val;
+    node->num.fval_im = 0;
+    node->ty = ty;
+  }
 }
 
 // Initialize line info for all tokens.

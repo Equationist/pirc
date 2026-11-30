@@ -69,7 +69,7 @@ static void undef_macro2(Token *tok);
 static Token *skip_line(Token *tok) {
   if (tok->at_bol)
     return tok;
-  if (is_iso_std && !tok->file->is_syshdr)
+  if (is_iso_user_tok(tok))
     error_tok(tok, "extra tokens at end of preprocessor directive");
   warn_tok(tok, "extra token");
   while (!tok->at_bol)
@@ -611,7 +611,7 @@ static Macro *new_funclike_macro(char *name, Token **rest, Token *tok) {
     if (opt_std >= STD_C23 && equal(tok, "__VA_OPT__"))
       error_tok(tok, "'__VA_OPT__' cannot be used as a macro parameter name");
     if (!tok->next->at_bol && tok->next->kind == TK_DOT3) {
-      if (is_iso_std && !tok->file->is_syshdr)
+      if (is_iso_user_tok(tok))
         error_tok(tok, "named variadic macros are a GNU extension");
       if (tok->next->next->at_bol)
         error_tok(tok->next->next, "unterminated macro parameter list");
@@ -631,7 +631,7 @@ static Macro *new_funclike_macro(char *name, Token **rest, Token *tok) {
 static Macro *read_macro_name(Token **rest, Token *tok) {
   if (tok->kind != TK_IDENT)
     error_tok(tok, "macro name must be an identifier");
-  if (is_iso_std && !tok->file->is_syshdr) {
+  if (is_iso_user_tok(tok)) {
     if (equal(tok, "defined"))
       error_tok(tok, "'defined' cannot be used as a macro name");
     if (equal(tok, "__VA_ARGS__"))
@@ -748,7 +748,7 @@ static void read_macro_definition(Token **rest, Token *tok) {
   chk_macro_startend(m->body, last);
   chk_macro_hash(m);
   chk_macro_va_opt(m);
-  if (is_iso_std && !name_tok->file->is_syshdr) {
+  if (is_iso_user_tok(name_tok)) {
     if (m->is_objlike && m->body->kind != TK_EOF && !m->body->has_space)
       error_tok(m->body, "ISO C requires whitespace after the macro name");
     if (!m->has_va_arg) {
@@ -827,7 +827,7 @@ static MacroContext read_macro_args(Token *tok, Macro *m) {
 
     MacroArg *ap = &ctx.args[idx];
     if (is_va_arg && tok->kind == TK_RPAREN) {
-      if (is_iso_std && opt_std < STD_C23 && idx > 0 && !tok->file->is_syshdr)
+      if (is_iso_user_tok(tok) && opt_std < STD_C23 && idx > 0)
         error_tok(tok, "too few arguments for variadic macro");
       ctx.omit_comma = !(is_iso_std && idx == 0);
     } else if (idx)
@@ -838,6 +838,40 @@ static MacroContext read_macro_args(Token *tok, Macro *m) {
 
   skip_tk(tok, TK_RPAREN);
   return ctx;
+}
+
+static Token *scan_pragma_op(Token *start, Token **out_str, Token **copy_cur) {
+  if (copy_cur)
+    *copy_cur = (*copy_cur)->next = copy_token(start);
+  Token *tok = start->next;
+  for (int progress = 0;;) {
+    if (tok->kind == TK_EOF)
+      error_tok(start, "unterminated _Pragma sequence");
+    pop_macro_lock(tok);
+    if (try_expand_nonroot(&tok))
+      continue;
+    switch (progress++) {
+    case 0:
+      if (tok->kind != TK_LPAREN)
+        error_tok(tok, "expected '('");
+      break;
+    case 1:
+      if (tok->kind != TK_STR)
+        error_tok(tok, "expected string literal");
+      if (out_str)
+        *out_str = tok;
+      break;
+    case 2:
+      if (tok->kind != TK_RPAREN)
+        error_tok(tok, "expected ')'");
+      break;
+    }
+    if (copy_cur)
+      *copy_cur = (*copy_cur)->next = copy_token(tok);
+    tok = tok->next;
+    if (progress == 3)
+      return tok;
+  }
 }
 
 static Token *expand_tok_ex(Token *tok, bool defer_pragma) {
@@ -859,41 +893,7 @@ static Token *expand_tok_ex(Token *tok, bool defer_pragma) {
         /* C17 6.10.3.4p3 / 6.10.9: Do not execute _Pragma(...) eagerly during
          * macro argument prescan; validate syntax (catching bare _Pragma) and
          * keep it in the expanded argument tokens for rescanning. */
-        Token *pstart = tok;
-        cur = cur->next = copy_token(tok);
-        tok = tok->next;
-        Token *lp = NULL;
-        Token *str_tok = NULL;
-        for (int progress = 0;;) {
-          if (tok->kind == TK_EOF)
-            error_tok(pstart, "unterminated _Pragma sequence");
-          pop_macro_lock(tok);
-          if (try_expand_nonroot(&tok))
-            continue;
-          switch (progress++) {
-          case 0:
-            if (tok->kind != TK_LPAREN)
-              error_tok(tok, "expected '('");
-            lp = tok;
-            cur = cur->next = copy_token(lp);
-            tok = tok->next;
-            continue;
-          case 1:
-            if (tok->kind != TK_STR)
-              error_tok(tok, "expected string literal");
-            str_tok = tok;
-            cur = cur->next = copy_token(str_tok);
-            tok = tok->next;
-            continue;
-          case 2:
-            if (tok->kind != TK_RPAREN)
-              error_tok(tok, "expected ')'");
-            cur = cur->next = copy_token(tok);
-            tok = tok->next;
-            break;
-          }
-          break;
-        }
+        tok = scan_pragma_op(tok, NULL, &cur);
         continue;
       }
       if (m && expand_macro(&tok, tok, m, false))
@@ -1088,7 +1088,7 @@ static Token *subst(Token *tok, MacroContext *ctx) {
     if (tok->kind == TK_COMMA && tok->next->kind == TK_HASH2 && ctx->m->has_va_arg) {
       MacroArg *arg = find_arg(NULL, tok->next->next, ctx);
       if (arg && (arg == &ctx->args[ctx->m->arg_cnt - 1])) {
-        if (is_iso_std && !tok->file->is_syshdr &&
+        if (is_iso_user_tok(tok) &&
             (ctx->omit_comma || arg->tok->kind != TK_EOF))
           error_tok(tok, "GNU ', ## __VA_ARGS__' extension is not allowed in ISO C");
         if (ctx->omit_comma) {
@@ -1677,7 +1677,7 @@ static void read_line_marker(Token **rest, Token *tok, bool is_line_dir) {
       error_tok(tok, "invalid line marker");
     line_no = line_no * 10 + (tok->loc[i] - '0');
   }
-  if (is_iso_std && is_line_dir && (line_no <= 0 || line_no > 2147483647) && !start->file->is_syshdr)
+  if (is_iso_user_tok(start) && is_line_dir && (line_no <= 0 || line_no > 2147483647))
     error_tok(tok, "invalid line marker");
 
   /* Physical line immediately following the #line directive itself (C17 6.10.4p2). */
@@ -1692,10 +1692,10 @@ static void read_line_marker(Token **rest, Token *tok, bool is_line_dir) {
     error_tok(tok, "filename expected");
   if (tok->str_invalid)
     error_tok(tok, "invalid string literal in #line directive");
-  if (is_iso_std && is_line_dir && tok->loc[0] != '"' && !start->file->is_syshdr)
+  if (is_iso_user_tok(start) && is_line_dir && tok->loc[0] != '"')
     error_tok(tok, "invalid filename in #line directive");
 
-  if (is_iso_std && is_line_dir && tok->next->kind != TK_EOF && !start->file->is_syshdr)
+  if (is_iso_user_tok(start) && is_line_dir && tok->next->kind != TK_EOF)
     error_tok(tok->next, "extra tokens at end of #line directive");
 
   start->file->display_file_no = add_display_file(tok->str);
@@ -1778,7 +1778,7 @@ static Token *directives(Token **cur, Token *start, bool is_root) {
     return tok;
 
   if (equal(tok, "embed")) {
-    if (is_iso_std && opt_std < STD_C23 && !start->file->is_syshdr)
+    if (is_iso_user_tok(start) && opt_std < STD_C23)
       error_tok(tok, "'#embed' is a C23 extension");
     Token *file_tok = tok->next;
     Token *cont;
@@ -1803,7 +1803,7 @@ static Token *directives(Token **cur, Token *start, bool is_root) {
   }
 
   if (equal(tok, "include_next")) {
-    if (is_iso_std && !start->file->is_syshdr)
+    if (is_iso_user_tok(start))
       error_tok(tok, "'#include_next' is a GNU extension");
     Token *file_tok = tok->next;
     const char *dir = NULL;
@@ -1822,7 +1822,7 @@ static Token *directives(Token **cur, Token *start, bool is_root) {
   }
 
   if (equal(tok, "def")) {
-    if (is_iso_std && !start->file->is_syshdr)
+    if (is_iso_user_tok(start))
       error_tok(tok, "'#def' is not a standard preprocessor directive");
     read_macro_definition2(&tok, tok->next);
     return tok;
@@ -1832,7 +1832,7 @@ static Token *directives(Token **cur, Token *start, bool is_root) {
     tok = tok->next;
     if (tok->at_bol || tok->kind != TK_IDENT)
       error_tok(tok, "macro name must be an identifier");
-    if (is_iso_std && !tok->file->is_syshdr) {
+    if (is_iso_user_tok(tok)) {
       if (equal(tok, "defined"))
         error_tok(tok, "'defined' cannot be used as a macro name");
       if (equal(tok, "__VA_ARGS__"))
@@ -1938,7 +1938,7 @@ static Token *directives(Token **cur, Token *start, bool is_root) {
   }
 
   if (tok->kind == TK_PP_NUM) {
-    if (is_iso_std && !start->file->is_syshdr && !start->file->is_preprocessed)
+    if (is_iso_user_tok(start) && !start->file->is_preprocessed)
       error_tok(tok, "GNU linemarker directive is not allowed in ISO C");
     read_line_marker(&tok, tok, false);
     return tok;
@@ -1948,7 +1948,7 @@ static Token *directives(Token **cur, Token *start, bool is_root) {
     error_tok(tok, "error");
 
   if (equal(tok, "warning")) {
-    if (is_iso_std && opt_std < STD_C23 && !start->file->is_syshdr)
+    if (is_iso_user_tok(start) && opt_std < STD_C23)
       error_tok(tok, "'#warning' is a C23 extension");
     warn_tok(tok, "warning");
     do {
@@ -2138,35 +2138,8 @@ static Token *base_file_macro(Token *start) {
 }
 
 static Token *pragma_macro(Token *start) {
-  Token *tok = start->next;
   Token *str_tok = NULL;
-
-  for (int progress = 0;;) {
-    if (tok->kind == TK_EOF)
-      error_tok(start, "unterminated _Pragma sequence");
-
-    pop_macro_lock(tok);
-
-    if (try_expand_nonroot(&tok))
-      continue;
-
-    switch (progress++) {
-    case 0: {
-      tok = skip_tk(tok, TK_LPAREN);
-      continue;
-    }
-    case 1:
-      if (tok->kind != TK_STR)
-        error_tok(tok, "expected string literal");
-      str_tok = tok;
-      tok = tok->next;
-      continue;
-    case 2: {
-      tok = skip_tk(tok, TK_RPAREN);
-    }
-    }
-    break;
-  }
+  Token *tok = scan_pragma_op(start, &str_tok, NULL);
   const char *s = str_tok->loc;
   const char *e = s + str_tok->len;
   if (s + 1 < e && s[0] == 'u' && s[1] == '8')
@@ -2315,8 +2288,6 @@ void init_macros(void) {
   define_macro("__STDC_EMBED_NOT_FOUND__", "0");
   define_macro("__STDC_HOSTED__", "1");
   define_macro("__STDC__", "1");
-
-  define_macro("__STDC_NO_COMPLEX__", "1");
 
   define_macro("__C99_MACRO_WITH_VA_ARGS", "1");
   define_macro("__USER_LABEL_PREFIX__", "_");
@@ -2597,7 +2568,7 @@ static Token *preprocess3(Token *tok) {
     }
 
     if (tok->kind == TK_LBRACK && consume_tk(&tok, tok->next, TK_LBRACK)) {
-      if (is_iso_std && opt_std < STD_C23 && !start->file->is_syshdr)
+      if (is_iso_user_tok(start) && opt_std < STD_C23)
         error_tok(start, "C23 '[[]]' attributes are not allowed in ISO C17");
       Token *list = split_bracket(&tok, tok);
       filter_attr(list, &attr_cur, true);
