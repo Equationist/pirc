@@ -76,7 +76,7 @@ TEST_M0_SAN := $(BUILD_DIR)/test_m0_ir_san
 TEST_M1     := $(BUILD_DIR)/test_m1_cfg_dom
 TEST_M1_SAN := $(BUILD_DIR)/test_m1_cfg_dom_san
 
-.PHONY: all clean test test-m0 test-m1 test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-i386 test-xtensa test-windows test-freebsd test-openbsd test-san test-roundtrip test-verifier-neg bench slimcc-pir bootstrap ada83-pir test-ada83 bench-ada83
+.PHONY: all clean test test-m0 test-m1 test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-i386 test-xtensa test-windows test-freebsd test-openbsd test-san test-roundtrip test-verifier-neg bench slimcc-pir bootstrap ada83-pir test-ada83 bench-ada83 zig-pir test-zig
 
 all: $(BIN)
 
@@ -295,6 +295,13 @@ test-ada83: $(BIN_SAN)
 
 bench-ada83: $(BIN)
 	PIRC=./$(BIN) bash tests/benchmarks_ada83/run_ada_benchmarks.sh
+
+# Zig -> PIR frontend (zero-upstream-edits AIR -> PIR backend)
+zig-pir:
+	$(MAKE) -C frontends/zig-pir all
+
+test-zig: $(BIN_SAN) zig-pir
+	PIRC=./$(BIN_SAN) bash tests/zig/run_zig_tests.sh
 
 clean:
 	rm -rf $(BUILD_DIR)

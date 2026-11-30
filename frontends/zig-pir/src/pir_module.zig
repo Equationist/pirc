@@ -1,0 +1,1246 @@
+// Copyright (c) 2026 Ummon Karpe
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! Module-level PIR v0.3.0 HIR state: type classification, C-ABI aggregate type
+//! definitions, indirect call signatures, deterministic symbol naming, worklists,
+//! and target-exact constant data serialization with pointer relocations.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
+const zc = @import("zig_compiler");
+const pw = @import("pir_writer.zig");
+
+const InternPool = zc.InternPool;
+const Type = zc.Type;
+const Value = zc.Value;
+const Zcu = zc.Zcu;
+const codegen = zc.codegen;
+const ScalarTy = pw.ScalarTy;
+const Buf = pw.Buf;
+
+pub const PirRep = union(enum) {
+    none,
+    scalar: ScalarTy,
+    aggregate,
+};
+
+pub const DataItem = union(enum) {
+    bytes: []const u8,
+    zero: u64,
+    reloc: struct {
+        sym: []const u8,
+        offset: u64,
+    },
+};
+
+pub const DataBuilder = struct {
+    gpa: Allocator,
+    items: std.ArrayList(DataItem) = .empty,
+    cur_bytes: std.ArrayList(u8) = .empty,
+    byte_pos: u64 = 0,
+
+    pub fn init(gpa: Allocator) DataBuilder {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(self: *DataBuilder) void {
+        for (self.items.items) |it| {
+            switch (it) {
+                .bytes => |b| self.gpa.free(b),
+                else => {},
+            }
+        }
+        self.items.deinit(self.gpa);
+        self.cur_bytes.deinit(self.gpa);
+    }
+
+    fn flushBytes(self: *DataBuilder) !void {
+        if (self.cur_bytes.items.len == 0) return;
+        const owned = try self.gpa.dupe(u8, self.cur_bytes.items);
+        self.cur_bytes.clearRetainingCapacity();
+        try self.items.append(self.gpa, .{ .bytes = owned });
+    }
+
+    pub fn writeBytes(self: *DataBuilder, data: []const u8) !void {
+        if (data.len == 0) return;
+        try self.cur_bytes.appendSlice(self.gpa, data);
+        self.byte_pos += data.len;
+    }
+
+    pub fn writeByte(self: *DataBuilder, b: u8) !void {
+        try self.cur_bytes.append(self.gpa, b);
+        self.byte_pos += 1;
+    }
+
+    pub fn writeZeros(self: *DataBuilder, count: u64) !void {
+        if (count == 0) return;
+        if (count <= 16) {
+            var i: u64 = 0;
+            while (i < count) : (i += 1) {
+                try self.cur_bytes.append(self.gpa, 0);
+            }
+            self.byte_pos += count;
+            return;
+        }
+        try self.flushBytes();
+        if (self.items.items.len > 0) {
+            if (self.items.items[self.items.items.len - 1] == .zero) {
+                self.items.items[self.items.items.len - 1].zero += count;
+                self.byte_pos += count;
+                return;
+            }
+        }
+        try self.items.append(self.gpa, .{ .zero = count });
+        self.byte_pos += count;
+    }
+
+    pub fn writeSplat(self: *DataBuilder, b: u8, count: u64) !void {
+        if (count == 0) return;
+        if (b == 0) return self.writeZeros(count);
+        var i: u64 = 0;
+        while (i < count) : (i += 1) {
+            try self.cur_bytes.append(self.gpa, b);
+        }
+        self.byte_pos += count;
+    }
+
+    pub fn writeInt(self: *DataBuilder, comptime T: type, val: T, endian: std.builtin.Endian) !void {
+        var bytes: [@divExact(@typeInfo(T).int.bits, 8)]u8 = undefined;
+        std.mem.writeInt(T, &bytes, val, endian);
+        try self.writeBytes(&bytes);
+    }
+
+    pub fn writeReloc(self: *DataBuilder, sym: []const u8, offset: u64, ptr_bytes: u64) !void {
+        try self.flushBytes();
+        try self.items.append(self.gpa, .{ .reloc = .{ .sym = sym, .offset = offset } });
+        self.byte_pos += ptr_bytes;
+    }
+
+    pub fn isAllZero(self: *DataBuilder) bool {
+        for (self.items.items) |it| {
+            switch (it) {
+                .zero => {},
+                .reloc => return false,
+                .bytes => |bs| {
+                    for (bs) |b| if (b != 0) return false;
+                },
+            }
+        }
+        for (self.cur_bytes.items) |b| if (b != 0) return false;
+        return true;
+    }
+
+    pub fn finishToBuf(self: *DataBuilder, out: *Buf) !void {
+        try self.flushBytes();
+        try out.writeAll("{ ");
+        for (self.items.items, 0..) |it, idx| {
+            if (idx > 0) try out.writeAll(", ");
+            switch (it) {
+                .bytes => |bs| try out.writeEscapedString(bs),
+                .zero => |n| try out.print("zeroinit {d}", .{n}),
+                .reloc => |r| {
+                    try out.writeAll("ptr ");
+                    try out.writeGlobalSym(r.sym);
+                    if (r.offset != 0) {
+                        try out.print(" + {d}", .{r.offset});
+                    }
+                },
+            }
+        }
+        try out.writeAll(" }");
+    }
+};
+
+pub const UavKey = struct {
+    val: InternPool.Index,
+    orig_ty: InternPool.Index,
+};
+
+pub const PirModule = struct {
+    gpa: Allocator,
+    arena: Allocator,
+    pt: Zcu.PerThread,
+    zcu: *Zcu,
+    ip: *InternPool,
+    target_triple: []const u8,
+    target: *const std.Target,
+    ptr_bits: u16,
+    ptr_bytes: u64,
+    ptr_int_ty: ScalarTy,
+    endian: std.builtin.Endian,
+
+    // Export map: Nav.Index -> exported symbol name (primary export).
+    nav_export_name: std.AutoHashMapUnmanaged(InternPool.Nav.Index, []const u8) = .empty,
+    nav_export_linkage: std.AutoHashMapUnmanaged(InternPool.Nav.Index, std.lang.GlobalLinkage) = .empty,
+    nav_export_section: std.AutoHashMapUnmanaged(InternPool.Nav.Index, []const u8) = .empty,
+
+    // Deterministic symbol names for Navs and UAVs.
+    nav_sym_names: std.AutoHashMapUnmanaged(InternPool.Nav.Index, []const u8) = .empty,
+    uav_sym_names: std.AutoHashMapUnmanaged(InternPool.Index, []const u8) = .empty,
+    next_uav_id: u32 = 0,
+
+    // Worklists (order-preserving ArrayHashMap).
+    func_queue: std.AutoArrayHashMapUnmanaged(InternPool.Index, void) = .empty,
+    global_nav_queue: std.AutoArrayHashMapUnmanaged(InternPool.Nav.Index, void) = .empty,
+    extern_func_queue: std.AutoArrayHashMapUnmanaged(InternPool.Nav.Index, void) = .empty,
+    extern_global_queue: std.AutoArrayHashMapUnmanaged(InternPool.Nav.Index, void) = .empty,
+    uav_queue: std.AutoArrayHashMapUnmanaged(InternPool.Index, u32) = .empty, // val -> min align
+    emitted_global_navs: usize = 0,
+    emitted_uavs: usize = 0,
+
+    // C-ABI aggregate type definitions (`type @T_N = ...`).
+    agg_type_by_def: std.StringHashMapUnmanaged([]const u8) = .empty,
+    agg_type_defs: std.ArrayList(struct { name: []const u8, def: []const u8 }) = .empty,
+    agg_type_by_zig: std.AutoHashMapUnmanaged(InternPool.Index, []const u8) = .empty,
+
+    // Indirect call signature definitions (`sig @S_N = ...`).
+    sig_by_def: std.StringHashMapUnmanaged([]const u8) = .empty,
+    sig_defs: std.ArrayList(struct { name: []const u8, def: []const u8 }) = .empty,
+
+    // Runtime helper externs declared on demand (e.g. libm, compiler_rt).
+    helper_externs: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+
+    // Debug source files registered (`file <id> "<path>"`).
+    file_ids: std.AutoHashMapUnmanaged(Zcu.File.Index, u32) = .empty,
+    file_paths: std.ArrayList([]const u8) = .empty,
+
+    // Error name table emitted on demand (`@errorName`).
+    need_error_name_table: bool = false,
+    // Enum tag name tables emitted on demand (`@tagName`).
+    tag_name_enums: std.AutoArrayHashMapUnmanaged(InternPool.Index, []const u8) = .empty,
+
+    // Output section buffers.
+    globals_buf: Buf,
+    funcs_buf: Buf,
+
+    pub fn init(gpa: Allocator, arena: Allocator, pt: Zcu.PerThread, target_triple: []const u8) PirModule {
+        const zcu = pt.zcu;
+        const target = zcu.getTarget();
+        const ptr_bits = target.ptrBitWidth();
+        const ptr_bytes: u64 = @divExact(ptr_bits, 8);
+        return .{
+            .gpa = gpa,
+            .arena = arena,
+            .pt = pt,
+            .zcu = zcu,
+            .ip = &zcu.intern_pool,
+            .target_triple = target_triple,
+            .target = target,
+            .ptr_bits = ptr_bits,
+            .ptr_bytes = ptr_bytes,
+            .ptr_int_ty = if (ptr_bits <= 32) .i32 else .i64,
+            .endian = target.cpu.arch.endian(),
+            .globals_buf = Buf.init(gpa),
+            .funcs_buf = Buf.init(gpa),
+        };
+    }
+
+    pub fn deinit(self: *PirModule) void {
+        self.nav_export_name.deinit(self.gpa);
+        self.nav_export_linkage.deinit(self.gpa);
+        self.nav_export_section.deinit(self.gpa);
+        self.nav_sym_names.deinit(self.gpa);
+        self.uav_sym_names.deinit(self.gpa);
+        self.func_queue.deinit(self.gpa);
+        self.global_nav_queue.deinit(self.gpa);
+        self.extern_func_queue.deinit(self.gpa);
+        self.extern_global_queue.deinit(self.gpa);
+        self.uav_queue.deinit(self.gpa);
+        self.agg_type_by_def.deinit(self.gpa);
+        self.agg_type_defs.deinit(self.gpa);
+        self.agg_type_by_zig.deinit(self.gpa);
+        self.sig_by_def.deinit(self.gpa);
+        self.sig_defs.deinit(self.gpa);
+        self.helper_externs.deinit(self.gpa);
+        self.file_ids.deinit(self.gpa);
+        self.file_paths.deinit(self.gpa);
+        self.tag_name_enums.deinit(self.gpa);
+        self.globals_buf.deinit();
+        self.funcs_buf.deinit();
+    }
+
+    pub fn classifyType(self: *const PirModule, ty: Type) PirRep {
+        if (!ty.hasRuntimeBits(self.zcu)) return .none;
+        return switch (ty.zigTypeTag(self.zcu)) {
+            .bool => .{ .scalar = .i8 },
+            .int => blk: {
+                const info = ty.intInfo(self.zcu);
+                if (info.bits == 0) break :blk .none;
+                if (info.bits <= 128) break :blk .{ .scalar = ScalarTy.intForBits(info.bits) };
+                break :blk .aggregate;
+            },
+            .@"enum" => blk: {
+                const tag_ty = ty.backingIntType(self.zcu);
+                break :blk self.classifyType(tag_ty);
+            },
+            .error_set => .{ .scalar = ScalarTy.intForBits(self.zcu.errorSetBits()) },
+            .float => blk: {
+                const bits = ty.floatBits(self.target);
+                break :blk switch (bits) {
+                    32 => .{ .scalar = .f32 },
+                    64 => .{ .scalar = .f64 },
+                    else => .aggregate,
+                };
+            },
+            .pointer => blk: {
+                if (ty.isSlice(self.zcu)) break :blk .aggregate;
+                break :blk .{ .scalar = .ptr };
+            },
+            .optional => blk: {
+                if (ty.isPtrLikeOptional(self.zcu)) break :blk .{ .scalar = .ptr };
+                break :blk .aggregate;
+            },
+            .@"struct", .@"union", .array, .vector, .error_union => .aggregate,
+            .@"fn" => .{ .scalar = .ptr },
+            else => .none,
+        };
+    }
+
+    pub fn isSignedInt(self: *const PirModule, ty: Type) bool {
+        return switch (ty.zigTypeTag(self.zcu)) {
+            .int => ty.intInfo(self.zcu).signedness == .signed,
+            .@"enum" => ty.backingIntType(self.zcu).intInfo(self.zcu).signedness == .signed,
+            else => false,
+        };
+    }
+
+    pub fn intBitWidth(self: *const PirModule, ty: Type) u16 {
+        return switch (ty.zigTypeTag(self.zcu)) {
+            .bool => 1,
+            .int => ty.intInfo(self.zcu).bits,
+            .@"enum" => ty.backingIntType(self.zcu).intInfo(self.zcu).bits,
+            .error_set => self.zcu.errorSetBits(),
+            else => 0,
+        };
+    }
+
+    pub fn getAlignBytes(self: *const PirModule, ty: Type) u32 {
+        const a = ty.abiAlignment(self.zcu).toByteUnits() orelse 1;
+        return @intCast(@max(a, 1));
+    }
+
+    pub fn registerDebugFile(self: *PirModule, file_idx: Zcu.File.Index) !u32 {
+        if (self.file_ids.get(file_idx)) |id| return id;
+        const id: u32 = @intCast(self.file_paths.items.len);
+        const file = self.zcu.fileByIndex(file_idx);
+        const path = try self.arena.dupe(u8, file.sub_file_path);
+        try self.file_paths.append(self.gpa, path);
+        try self.file_ids.put(self.gpa, file_idx, id);
+        return id;
+    }
+
+    pub fn registerHelperExtern(self: *PirModule, name: []const u8, decl_line: []const u8) !void {
+        if (self.helper_externs.contains(name)) return;
+        const name_copy = try self.arena.dupe(u8, name);
+        const decl_copy = try self.arena.dupe(u8, decl_line);
+        try self.helper_externs.put(self.gpa, name_copy, decl_copy);
+    }
+
+    /// Register a PIR structural type (`type @T_N = ...`) for C ABI `byval`/`retbuf`.
+    pub fn getOrRegisterCAbiType(self: *PirModule, ty: Type) ![]const u8 {
+        if (self.agg_type_by_zig.get(ty.toIntern())) |existing| return existing;
+
+        var def = Buf.init(self.gpa);
+        defer def.deinit();
+
+        const abi_size = ty.abiSize(self.zcu);
+        const abi_align = self.getAlignBytes(ty);
+
+        switch (ty.zigTypeTag(self.zcu)) {
+            .@"struct" => {
+                const st = self.ip.loadStructType(ty.toIntern());
+                if (st.layout == .@"packed") {
+                    // Packed struct in C ABI: treat as backing integer or packed byte array.
+                    try def.print("[{d} x i8], align {d}", .{ @max(abi_size, 1), abi_align });
+                } else {
+                    try def.writeAll("{ ");
+                    const field_types = st.field_types.get(self.ip);
+                    const offsets = st.field_offsets.get(self.ip);
+                    var first = true;
+                    var cur_off: u64 = 0;
+                    var it = st.iterateRuntimeOrder(self.ip);
+                    while (it.next()) |fi| {
+                        const fty = Type.fromInterned(field_types[fi]);
+                        if (!fty.hasRuntimeBits(self.zcu)) continue;
+                        const foff = offsets[fi];
+                        if (foff > cur_off) {
+                            // Check if natural alignment already inserts this padding; if not, pad explicitly.
+                            const falign = self.getAlignBytes(fty);
+                            const nat_off = std.mem.alignForward(u64, cur_off, falign);
+                            if (foff > nat_off) {
+                                if (!first) try def.writeAll(", ");
+                                first = false;
+                                try def.print("[{d} x i8]", .{foff - cur_off});
+                                cur_off = foff;
+                            }
+                        }
+                        if (!first) try def.writeAll(", ");
+                        first = false;
+                        try self.writeCAbiFieldType(&def, fty);
+                        cur_off = foff + fty.abiSize(self.zcu);
+                    }
+                    if (first) {
+                        try def.writeAll("i8");
+                    } else if (cur_off < abi_size) {
+                        const nat_end = std.mem.alignForward(u64, cur_off, abi_align);
+                        if (abi_size > nat_end) {
+                            try def.print(", [{d} x i8]", .{abi_size - cur_off});
+                        }
+                    }
+                    try def.writeAll(" }");
+                    if (abi_align > 1) {
+                        try def.print(", align {d}", .{abi_align});
+                    }
+                }
+            },
+            .@"union" => {
+                const un = self.zcu.typeToUnion(ty).?;
+                const layout = ty.unionGetLayout(self.zcu);
+                if (layout.tag_size == 0) {
+                    try def.writeAll("union { ");
+                    var first = true;
+                    for (un.field_types.get(self.ip)) |ft_ip| {
+                        const fty = Type.fromInterned(ft_ip);
+                        if (!fty.hasRuntimeBits(self.zcu)) continue;
+                        if (!first) try def.writeAll(", ");
+                        first = false;
+                        try self.writeCAbiFieldType(&def, fty);
+                    }
+                    if (first) try def.writeAll("i8");
+                    try def.writeAll(" }");
+                    if (abi_align > 1) try def.print(", align {d}", .{abi_align});
+                } else {
+                    try def.print("[{d} x i8], align {d}", .{ @max(abi_size, 1), abi_align });
+                }
+            },
+            .array => {
+                const elem_ty = ty.childType(self.zcu);
+                const len = ty.arrayLenIncludingSentinel(self.zcu);
+                try def.print("[{d} x ", .{@max(len, 1)});
+                try self.writeCAbiFieldType(&def, elem_ty);
+                try def.writeByte(']');
+            },
+            else => {
+                try def.print("[{d} x i8], align {d}", .{ @max(abi_size, 1), abi_align });
+            },
+        }
+
+        const def_str = try self.arena.dupe(u8, def.items());
+        if (self.agg_type_by_def.get(def_str)) |existing_name| {
+            try self.agg_type_by_zig.put(self.gpa, ty.toIntern(), existing_name);
+            return existing_name;
+        }
+        const name = try std.fmt.allocPrint(self.arena, "T_{d}", .{self.agg_type_defs.items.len});
+        try self.agg_type_defs.append(self.gpa, .{ .name = name, .def = def_str });
+        try self.agg_type_by_def.put(self.gpa, def_str, name);
+        try self.agg_type_by_zig.put(self.gpa, ty.toIntern(), name);
+        return name;
+    }
+
+    fn writeCAbiFieldType(self: *PirModule, out: *Buf, ty: Type) anyerror!void {
+        switch (self.classifyType(ty)) {
+            .none => try out.writeAll("i8"),
+            .scalar => |s| try out.writeAll(s.name()),
+            .aggregate => {
+                const tname = try self.getOrRegisterCAbiType(ty);
+                try out.writeGlobalSym(tname);
+            },
+        }
+    }
+
+    pub fn isCCallConv(cc: std.lang.CallingConvention) bool {
+        return switch (cc) {
+            .auto, .@"inline" => false,
+            else => true,
+        };
+    }
+
+    /// Format the PIR parameter & return signature of a Zig function type.
+    /// Returns the `sig @S_N` symbol name for `call_indirect`.
+    pub fn getOrRegisterSig(self: *PirModule, fn_ty: Type) ![]const u8 {
+        const fn_info = self.zcu.typeToFunc(fn_ty).?;
+        const is_c = isCCallConv(fn_info.cc);
+        const ret_ty = Type.fromInterned(fn_info.return_type);
+        const ret_rep = self.classifyType(ret_ty);
+
+        var def = Buf.init(self.gpa);
+        defer def.deinit();
+
+        try def.writeByte('(');
+        var first = true;
+        if (ret_rep == .aggregate) {
+            if (is_c) {
+                const tname = try self.getOrRegisterCAbiType(ret_ty);
+                try def.writeAll("retbuf(");
+                try def.writeGlobalSym(tname);
+                try def.writeByte(')');
+            } else {
+                try def.writeAll("ptr");
+            }
+            first = false;
+        }
+        for (fn_info.param_types.get(self.ip)) |pty_ip| {
+            const pty = Type.fromInterned(pty_ip);
+            const prep = self.classifyType(pty);
+            if (prep == .none) continue;
+            if (!first) try def.writeAll(", ");
+            first = false;
+            switch (prep) {
+                .none => unreachable,
+                .scalar => |s| try def.writeAll(s.name()),
+                .aggregate => {
+                    if (is_c) {
+                        const tname = try self.getOrRegisterCAbiType(pty);
+                        try def.writeAll("byval(");
+                        try def.writeGlobalSym(tname);
+                        try def.writeByte(')');
+                    } else {
+                        try def.writeAll("ptr");
+                    }
+                },
+            }
+        }
+        if (fn_info.is_var_args) {
+            if (!first) try def.writeAll(", ");
+            try def.writeAll("...");
+        }
+        try def.writeAll(") -> ");
+        switch (ret_rep) {
+            .none, .aggregate => try def.writeAll("void"),
+            .scalar => |s| try def.writeAll(s.name()),
+        }
+        try def.writeAll(if (is_c) " cc \"c\"" else " cc \"internal\"");
+
+        const def_str = try self.arena.dupe(u8, def.items());
+        if (self.sig_by_def.get(def_str)) |existing| return existing;
+        const name = try std.fmt.allocPrint(self.arena, "S_{d}", .{self.sig_defs.items.len});
+        try self.sig_defs.append(self.gpa, .{ .name = name, .def = def_str });
+        try self.sig_by_def.put(self.gpa, def_str, name);
+        return name;
+    }
+
+    pub fn collectExports(self: *PirModule) !void {
+        for (self.zcu.single_exports.values()) |exp_idx| {
+            try self.recordExport(exp_idx.ptr(self.zcu));
+        }
+        for (self.zcu.multi_exports.values()) |range| {
+            const slice = self.zcu.all_exports.items[range.index..][0..range.len];
+            for (slice) |*exp| {
+                try self.recordExport(exp);
+            }
+        }
+    }
+
+    fn recordExport(self: *PirModule, exp: *const Zcu.Export) !void {
+        const exp_name = try self.arena.dupe(u8, exp.opts.name.toSlice(self.ip));
+        switch (exp.exported) {
+            .nav => |nav_idx| {
+                if (!self.nav_export_name.contains(nav_idx)) {
+                    try self.nav_export_name.put(self.gpa, nav_idx, exp_name);
+                    try self.nav_export_linkage.put(self.gpa, nav_idx, exp.opts.linkage);
+                    if (exp.opts.section.toSlice(self.ip)) |sec| {
+                        try self.nav_export_section.put(self.gpa, nav_idx, try self.arena.dupe(u8, sec));
+                    }
+                }
+                try self.enqueueNav(nav_idx);
+            },
+            .uav => |uav_val| {
+                const sym = try self.enqueueUav(uav_val, 1);
+                _ = sym;
+            },
+        }
+    }
+
+    pub fn getNavSymbol(self: *PirModule, nav_idx: InternPool.Nav.Index) ![]const u8 {
+        if (self.nav_sym_names.get(nav_idx)) |existing| return existing;
+
+        const nav = self.ip.getNav(nav_idx);
+        const sym_name: []const u8 = blk: {
+            if (self.nav_export_name.get(nav_idx)) |ename| break :blk ename;
+            if (nav.resolved) |res| {
+                if (res.value != .none) {
+                    if (self.ip.indexToKey(res.value) == .@"extern") {
+                        const ext = self.ip.indexToKey(res.value).@"extern";
+                        break :blk try self.arena.dupe(u8, ext.name.toSlice(self.ip));
+                    }
+                }
+            }
+            const fqn_san = try pw.sanitizeIdent(self.arena, nav.fqn.toSlice(self.ip));
+            break :blk try std.fmt.allocPrint(self.arena, "__zig_n{d}_{s}", .{ @backingInt(nav_idx), fqn_san });
+        };
+
+        try self.nav_sym_names.put(self.gpa, nav_idx, sym_name);
+        return sym_name;
+    }
+
+    pub fn enqueueNav(self: *PirModule, nav_idx: InternPool.Nav.Index) !void {
+        _ = try self.getNavSymbol(nav_idx);
+        const nav = self.ip.getNav(nav_idx);
+        const res = nav.resolved orelse return;
+        if (res.value == .none) return;
+        switch (self.ip.indexToKey(res.value)) {
+            .func => {
+                if (!self.func_queue.contains(res.value)) {
+                    try self.func_queue.put(self.gpa, res.value, {});
+                }
+            },
+            .@"extern" => |ext| {
+                const ext_ty = Type.fromInterned(ext.ty);
+                if (ext_ty.zigTypeTag(self.zcu) == .@"fn") {
+                    if (!self.extern_func_queue.contains(nav_idx)) {
+                        try self.extern_func_queue.put(self.gpa, nav_idx, {});
+                    }
+                } else {
+                    if (!self.extern_global_queue.contains(nav_idx)) {
+                        try self.extern_global_queue.put(self.gpa, nav_idx, {});
+                    }
+                }
+            },
+            else => {
+                if (!self.global_nav_queue.contains(nav_idx)) {
+                    try self.global_nav_queue.put(self.gpa, nav_idx, {});
+                }
+            },
+        }
+    }
+
+    pub fn enqueueFunc(self: *PirModule, func_ip: InternPool.Index) ![]const u8 {
+        const func = self.zcu.funcInfo(func_ip);
+        const sym = try self.getNavSymbol(func.owner_nav);
+        if (!self.func_queue.contains(func_ip)) {
+            try self.func_queue.put(self.gpa, func_ip, {});
+        }
+        return sym;
+    }
+
+    pub fn enqueueUav(self: *PirModule, val_ip: InternPool.Index, min_align: u32) ![]const u8 {
+        const gop = try self.uav_sym_names.getOrPut(self.gpa, val_ip);
+        if (!gop.found_existing) {
+            const id = self.next_uav_id;
+            self.next_uav_id += 1;
+            gop.value_ptr.* = try std.fmt.allocPrint(self.arena, "__zig_uav_{d}", .{id});
+        }
+        const qgop = try self.uav_queue.getOrPut(self.gpa, val_ip);
+        if (!qgop.found_existing) {
+            qgop.value_ptr.* = min_align;
+        } else {
+            qgop.value_ptr.* = @max(qgop.value_ptr.*, min_align);
+        }
+        return gop.value_ptr.*;
+    }
+
+    pub fn registerTagNameEnum(self: *PirModule, enum_ty: Type) ![]const u8 {
+        const key = enum_ty.toIntern();
+        if (self.tag_name_enums.get(key)) |sym| return sym;
+        const sym = try std.fmt.allocPrint(self.arena, "__zig_tagnames_{d}", .{self.tag_name_enums.count()});
+        try self.tag_name_enums.put(self.gpa, key, sym);
+        return sym;
+    }
+
+    /// Resolve a constant Zig `ptr` InternPool value into either a symbol + byte offset
+    /// or a fixed integer address.
+    pub const ResolvedPtr = union(enum) {
+        sym: struct { name: []const u8, offset: u64 },
+        int: u64,
+    };
+
+    pub fn resolveConstPtr(self: *PirModule, ptr_ip: InternPool.Index, extra_offset: u64) anyerror!ResolvedPtr {
+        const ptr = self.ip.indexToKey(ptr_ip).ptr;
+        const offset = extra_offset + ptr.byte_offset;
+        return switch (ptr.base_addr) {
+            .nav => |nav_idx| {
+                try self.enqueueNav(nav_idx);
+                const sym = try self.getNavSymbol(nav_idx);
+                return .{ .sym = .{ .name = sym, .offset = offset } };
+            },
+            .uav => |uav| {
+                const uav_ty = Type.fromInterned(self.ip.typeOf(uav.val));
+                if (uav_ty.zigTypeTag(self.zcu) == .@"fn") {
+                    const sym = try self.enqueueFunc(uav.val);
+                    return .{ .sym = .{ .name = sym, .offset = offset } };
+                }
+                const orig_ptr_ty = Type.fromInterned(uav.orig_ty);
+                const req_align: u32 = @intCast(@max(orig_ptr_ty.ptrAlignment(self.zcu).toByteUnits() orelse 1, self.getAlignBytes(uav_ty)));
+                const sym = try self.enqueueUav(uav.val, req_align);
+                return .{ .sym = .{ .name = sym, .offset = offset } };
+            },
+            .int => .{ .int = offset },
+            .eu_payload => |eu_ptr| {
+                const payload_ty = Value.fromInterned(eu_ptr).typeOf(self.zcu).childType(self.zcu).errorUnionPayload(self.zcu);
+                const po = codegen.errUnionPayloadOffset(payload_ty, self.zcu);
+                return self.resolveConstPtr(eu_ptr, offset + po);
+            },
+            .opt_payload => |opt_ptr| self.resolveConstPtr(opt_ptr, offset),
+            .field => |field| {
+                const base_ptr = Value.fromInterned(field.base);
+                const base_ty = base_ptr.typeOf(self.zcu).childType(self.zcu);
+                const field_off: u64 = switch (base_ty.zigTypeTag(self.zcu)) {
+                    .pointer => switch (field.index) {
+                        Value.slice_ptr_index => 0,
+                        Value.slice_len_index => self.ptr_bytes,
+                        else => unreachable,
+                    },
+                    .@"struct", .@"union" => base_ty.structFieldOffset(@intCast(field.index), self.zcu),
+                    else => 0,
+                };
+                return self.resolveConstPtr(field.base, offset + field_off);
+            },
+            .arr_elem => |ae| {
+                const base_ptr_ty = Value.fromInterned(ae.base).typeOf(self.zcu);
+                const elem_size = base_ptr_ty.childType(self.zcu).abiSize(self.zcu);
+                return self.resolveConstPtr(ae.base, offset + elem_size * ae.index);
+            },
+            .comptime_alloc, .comptime_field => .{ .int = offset },
+        };
+    }
+
+    /// Serialize any Zig `Value` into a `DataBuilder` matching Zig's exact target ABI layout.
+    pub fn serializeValue(self: *PirModule, val: Value, db: *DataBuilder) anyerror!void {
+        const ty = val.typeOf(self.zcu);
+        if (!ty.hasRuntimeBits(self.zcu)) return;
+        const abi_size = ty.abiSize(self.zcu);
+
+        if (val.isUndef(self.zcu)) {
+            try db.writeZeros(abi_size);
+            return;
+        }
+
+        switch (self.ip.indexToKey(val.toIntern())) {
+            .undef => try db.writeZeros(abi_size),
+            .simple_value => |sv| switch (sv) {
+                .false => try db.writeByte(0),
+                .true => try db.writeByte(1),
+                else => try db.writeZeros(abi_size),
+            },
+            .int => {
+                var space: Value.BigIntSpace = undefined;
+                const big = val.toBigInt(&space, self.zcu);
+                const buf = try self.gpa.alloc(u8, @intCast(abi_size));
+                defer self.gpa.free(buf);
+                big.writeTwosComplement(buf, self.endian);
+                try db.writeBytes(buf);
+            },
+            .err => |err| {
+                const code = try self.pt.getErrorValue(err.name);
+                try db.writeInt(u16, @intCast(code), self.endian);
+            },
+            .error_union => |eu| {
+                const payload_ty = ty.errorUnionPayload(self.zcu);
+                const err_val: u16 = switch (eu.val) {
+                    .err_name => |en| @intCast(try self.pt.getErrorValue(en)),
+                    .payload => 0,
+                };
+                if (!payload_ty.hasRuntimeBits(self.zcu)) {
+                    try db.writeInt(u16, err_val, self.endian);
+                    return;
+                }
+                const start = db.byte_pos;
+                const err_off = codegen.errUnionErrorOffset(payload_ty, self.zcu);
+                const pay_off = codegen.errUnionPayloadOffset(payload_ty, self.zcu);
+                if (err_off < pay_off) {
+                    if (err_off > 0) try db.writeZeros(err_off);
+                    try db.writeInt(u16, err_val, self.endian);
+                    const cur = db.byte_pos - start;
+                    if (pay_off > cur) try db.writeZeros(pay_off - cur);
+                    switch (eu.val) {
+                        .err_name => try db.writeZeros(payload_ty.abiSize(self.zcu)),
+                        .payload => |p| try self.serializeValue(Value.fromInterned(p), db),
+                    }
+                } else {
+                    if (pay_off > 0) try db.writeZeros(pay_off);
+                    switch (eu.val) {
+                        .err_name => try db.writeZeros(payload_ty.abiSize(self.zcu)),
+                        .payload => |p| try self.serializeValue(Value.fromInterned(p), db),
+                    }
+                    const cur = db.byte_pos - start;
+                    if (err_off > cur) try db.writeZeros(err_off - cur);
+                    try db.writeInt(u16, err_val, self.endian);
+                }
+                const written = db.byte_pos - start;
+                if (abi_size > written) try db.writeZeros(abi_size - written);
+            },
+            .enum_tag => |et| {
+                const int_tag_ty = ty.backingIntType(self.zcu);
+                const coerced = try self.pt.getCoerced(Value.fromInterned(et.int), int_tag_ty);
+                try self.serializeValue(coerced, db);
+            },
+            .float => |fl| storage: switch (fl.storage) {
+                .f16 => |v| try db.writeInt(u16, @bitCast(v), self.endian),
+                .f32 => |v| try db.writeInt(u32, @bitCast(v), self.endian),
+                .f64 => |v| try db.writeInt(u64, @bitCast(v), self.endian),
+                .f80 => |v| {
+                    try db.writeInt(u80, @bitCast(v), self.endian);
+                    if (abi_size > 10) try db.writeZeros(abi_size - 10);
+                },
+                .f128 => |v| switch (Type.fromInterned(fl.ty).floatBits(self.target)) {
+                    16 => continue :storage .{ .f16 = @floatCast(v) },
+                    32 => continue :storage .{ .f32 = @floatCast(v) },
+                    64 => continue :storage .{ .f64 = @floatCast(v) },
+                    128 => try db.writeInt(u128, @bitCast(v), self.endian),
+                    else => try db.writeZeros(abi_size),
+                },
+            },
+            .ptr => {
+                const resolved = try self.resolveConstPtr(val.toIntern(), 0);
+                switch (resolved) {
+                    .sym => |s| try db.writeReloc(s.name, s.offset, self.ptr_bytes),
+                    .int => |addr| {
+                        if (self.ptr_bytes == 4) {
+                            try db.writeInt(u32, @truncate(addr), self.endian);
+                        } else {
+                            try db.writeInt(u64, addr, self.endian);
+                        }
+                    },
+                }
+            },
+            .slice => |sl| {
+                try self.serializeValue(Value.fromInterned(sl.ptr), db);
+                try self.serializeValue(Value.fromInterned(sl.len), db);
+            },
+            .opt => {
+                const payload_ty = ty.optionalChild(self.zcu);
+                const payload_val = val.optionalValue(self.zcu);
+                if (ty.optionalReprIsPayload(self.zcu)) {
+                    if (payload_val) |pv| {
+                        try self.serializeValue(pv, db);
+                    } else {
+                        try db.writeZeros(abi_size);
+                    }
+                } else {
+                    const start = db.byte_pos;
+                    if (payload_ty.hasRuntimeBits(self.zcu)) {
+                        if (payload_val) |pv| {
+                            try self.serializeValue(pv, db);
+                        } else {
+                            try db.writeZeros(payload_ty.abiSize(self.zcu));
+                        }
+                    }
+                    try db.writeByte(@intFromBool(payload_val != null));
+                    const written = db.byte_pos - start;
+                    if (abi_size > written) try db.writeZeros(abi_size - written);
+                }
+            },
+            .aggregate => |agg| switch (self.ip.indexToKey(ty.toIntern())) {
+                .array_type => |at| switch (agg.storage) {
+                    .bytes => |bs| try db.writeBytes(bs.toSlice(at.lenIncludingSentinel(), self.ip)),
+                    .elems, .repeated_elem => {
+                        const total_len = at.lenIncludingSentinel();
+                        var idx: u64 = 0;
+                        while (idx < total_len) : (idx += 1) {
+                            const elem_ip = switch (agg.storage) {
+                                .bytes => unreachable,
+                                .elems => |elems| elems[@intCast(idx)],
+                                .repeated_elem => |elem| if (idx < at.len) elem else at.sentinel,
+                            };
+                            try self.serializeValue(Value.fromInterned(elem_ip), db);
+                        }
+                    },
+                },
+                .vector_type => |vt| {
+                    const start = db.byte_pos;
+                    if (vt.child == .bool_type) {
+                        const bytes = try self.gpa.alloc(u8, @intCast(abi_size));
+                        defer self.gpa.free(bytes);
+                        @memset(bytes, 0);
+                        const len: usize = @intCast(vt.len);
+                        for (0..len) |idx| {
+                            const bit_index = if (self.endian == .big) len - 1 - idx else idx;
+                            const elem_ip = switch (agg.storage) {
+                                .bytes => unreachable,
+                                .elems => |elems| elems[idx],
+                                .repeated_elem => |elem| elem,
+                            };
+                            if (elem_ip == .bool_true) {
+                                bytes[bit_index / 8] |= @as(u8, 1) << @truncate(bit_index);
+                            }
+                        }
+                        try db.writeBytes(bytes);
+                    } else {
+                        switch (agg.storage) {
+                            .bytes => |bs| try db.writeBytes(bs.toSlice(vt.len, self.ip)),
+                            .elems, .repeated_elem => {
+                                var idx: u64 = 0;
+                                while (idx < vt.len) : (idx += 1) {
+                                    const elem_ip = switch (agg.storage) {
+                                        .bytes => unreachable,
+                                        .elems => |elems| elems[@intCast(idx)],
+                                        .repeated_elem => |elem| elem,
+                                    };
+                                    try self.serializeValue(Value.fromInterned(elem_ip), db);
+                                }
+                            },
+                        }
+                        const written = db.byte_pos - start;
+                        if (abi_size > written) try db.writeZeros(abi_size - written);
+                    }
+                },
+                .tuple_type => |tup| {
+                    const start = db.byte_pos;
+                    for (tup.types.get(self.ip), tup.values.get(self.ip), 0..) |fty_ip, fval_ip, fi| {
+                        if (fval_ip != .none) continue;
+                        const fty = Type.fromInterned(fty_ip);
+                        if (!fty.hasRuntimeBits(self.zcu)) continue;
+                        const cur = db.byte_pos - start;
+                        const aligned = fty.abiAlignment(self.zcu).forward(cur);
+                        if (aligned > cur) try db.writeZeros(aligned - cur);
+                        const elem_ip = switch (agg.storage) {
+                            .bytes => |bs| try self.pt.intern(.{ .int = .{
+                                .ty = fty_ip,
+                                .storage = .{ .u64 = bs.at(fi, self.ip) },
+                            } }),
+                            .elems => |elems| elems[fi],
+                            .repeated_elem => |elem| elem,
+                        };
+                        try self.serializeValue(Value.fromInterned(elem_ip), db);
+                    }
+                    const written = db.byte_pos - start;
+                    if (abi_size > written) try db.writeZeros(abi_size - written);
+                },
+                .struct_type => {
+                    const st = self.ip.loadStructType(ty.toIntern());
+                    const start = db.byte_pos;
+                    const field_types = st.field_types.get(self.ip);
+                    const offsets = st.field_offsets.get(self.ip);
+                    var it = st.iterateRuntimeOrder(self.ip);
+                    while (it.next()) |fi| {
+                        const fty_ip = field_types[fi];
+                        const fty = Type.fromInterned(fty_ip);
+                        if (!fty.hasRuntimeBits(self.zcu)) continue;
+                        const cur = db.byte_pos - start;
+                        if (offsets[fi] > cur) try db.writeZeros(offsets[fi] - cur);
+                        const fval_ip = switch (self.ip.indexToKey(val.toIntern()).aggregate.storage) {
+                            .bytes => |bs| try self.pt.intern(.{ .int = .{
+                                .ty = fty_ip,
+                                .storage = .{ .u64 = bs.at(fi, self.ip) },
+                            } }),
+                            .elems => |elems| elems[fi],
+                            .repeated_elem => |elem| elem,
+                        };
+                        try self.serializeValue(Value.fromInterned(fval_ip), db);
+                    }
+                    const written = db.byte_pos - start;
+                    if (abi_size > written) try db.writeZeros(abi_size - written);
+                },
+                else => try db.writeZeros(abi_size),
+            },
+            .un => |un| {
+                const start = db.byte_pos;
+                const layout = ty.unionGetLayout(self.zcu);
+                if (layout.payload_size == 0) {
+                    if (un.tag != .none) try self.serializeValue(Value.fromInterned(un.tag), db);
+                } else {
+                    if (layout.tag_size > 0 and layout.tag_align.compare(.gte, layout.payload_align)) {
+                        try self.serializeValue(Value.fromInterned(un.tag), db);
+                    }
+                    const union_obj = self.zcu.typeToUnion(ty).?;
+                    if (un.tag != .none) {
+                        const fi = ty.unionTagFieldIndex(Value.fromInterned(un.tag), self.zcu).?;
+                        const fty = Type.fromInterned(union_obj.field_types.get(self.ip)[fi]);
+                        if (!fty.hasRuntimeBits(self.zcu)) {
+                            try db.writeZeros(layout.payload_size);
+                        } else {
+                            try self.serializeValue(Value.fromInterned(un.val), db);
+                            if (layout.payload_size > fty.abiSize(self.zcu)) {
+                                try db.writeZeros(layout.payload_size - fty.abiSize(self.zcu));
+                            }
+                        }
+                    } else {
+                        try self.serializeValue(Value.fromInterned(un.val), db);
+                        const psize = Value.fromInterned(un.val).typeOf(self.zcu).abiSize(self.zcu);
+                        if (layout.payload_size > psize) {
+                            try db.writeZeros(layout.payload_size - psize);
+                        }
+                    }
+                    if (layout.tag_size > 0 and layout.tag_align.compare(.lt, layout.payload_align)) {
+                        try self.serializeValue(Value.fromInterned(un.tag), db);
+                    }
+                }
+                const written = db.byte_pos - start;
+                if (abi_size > written) try db.writeZeros(abi_size - written);
+            },
+            .bitpack => |bp| try self.serializeValue(Value.fromInterned(bp.backing_int_val), db),
+            else => try db.writeZeros(abi_size),
+        }
+    }
+
+    pub fn emitPendingGlobalsAndUavs(self: *PirModule) !void {
+        // Iterate until fixed point because serializing a global/UAV may enqueue new Navs/UAVs.
+        while (self.emitted_global_navs < self.global_nav_queue.count() or self.emitted_uavs < self.uav_queue.count()) {
+            while (self.emitted_global_navs < self.global_nav_queue.count()) : (self.emitted_global_navs += 1) {
+                const nav_id = self.global_nav_queue.keys()[self.emitted_global_navs];
+                try self.emitGlobalNav(nav_id);
+            }
+            while (self.emitted_uavs < self.uav_queue.count()) : (self.emitted_uavs += 1) {
+                const val_ip = self.uav_queue.keys()[self.emitted_uavs];
+                const min_align = self.uav_queue.values()[self.emitted_uavs];
+                try self.emitUav(val_ip, min_align);
+            }
+        }
+    }
+
+    fn emitGlobalNav(self: *PirModule, nav_idx: InternPool.Nav.Index) !void {
+        const nav = self.ip.getNav(nav_idx);
+        const res = nav.resolved orelse return;
+        const ty = Type.fromInterned(res.type);
+        const sym = try self.getNavSymbol(nav_idx);
+        const abi_size = @max(ty.abiSize(self.zcu), 1);
+        const align_bytes: u32 = @intCast(@max(res.@"align".toByteUnits() orelse 1, self.getAlignBytes(ty)));
+
+        var db = DataBuilder.init(self.gpa);
+        defer db.deinit();
+        if (ty.hasRuntimeBits(self.zcu) and res.value != .none) {
+            try self.serializeValue(Value.fromInterned(res.value), &db);
+        }
+        if (db.byte_pos < abi_size) {
+            try db.writeZeros(abi_size - db.byte_pos);
+        }
+
+        const is_exported = self.nav_export_name.contains(nav_idx);
+        if (is_exported) {
+            const lnk = self.nav_export_linkage.get(nav_idx) orelse .strong;
+            switch (lnk) {
+                .weak => try self.globals_buf.writeAll("weak "),
+                else => try self.globals_buf.writeAll("export "),
+            }
+        }
+        try self.globals_buf.writeGlobalSym(sym);
+        try self.globals_buf.writeAll(" = ");
+
+        if (res.@"threadlocal") {
+            try self.globals_buf.writeAll("tls ");
+        } else if (res.@"const") {
+            try self.globals_buf.writeAll("data ");
+        } else {
+            try self.globals_buf.writeAll("global ");
+        }
+
+        if (self.nav_export_section.get(nav_idx)) |sec| {
+            try self.globals_buf.writeAll("section ");
+            try self.globals_buf.writeEscapedString(sec);
+            try self.globals_buf.writeByte(' ');
+        } else if (res.@"linksection".toSlice(self.ip)) |sec| {
+            try self.globals_buf.writeAll("section ");
+            try self.globals_buf.writeEscapedString(sec);
+            try self.globals_buf.writeByte(' ');
+        }
+
+        if (!res.@"const" and db.isAllZero()) {
+            try self.globals_buf.print("[{d} x i8] = zeroinit, align {d}\n", .{ abi_size, align_bytes });
+        } else {
+            try self.globals_buf.print("align {d} ", .{align_bytes});
+            try db.finishToBuf(&self.globals_buf);
+            try self.globals_buf.writeByte('\n');
+        }
+    }
+
+    fn emitUav(self: *PirModule, val_ip: InternPool.Index, min_align: u32) !void {
+        const sym = self.uav_sym_names.get(val_ip).?;
+        const val = Value.fromInterned(val_ip);
+        const ty = val.typeOf(self.zcu);
+        const abi_size = @max(ty.abiSize(self.zcu), 1);
+        const align_bytes = @max(min_align, self.getAlignBytes(ty));
+
+        var db = DataBuilder.init(self.gpa);
+        defer db.deinit();
+        if (ty.hasRuntimeBits(self.zcu)) {
+            try self.serializeValue(val, &db);
+        }
+        if (db.byte_pos < abi_size) {
+            try db.writeZeros(abi_size - db.byte_pos);
+        }
+
+        try self.globals_buf.writeGlobalSym(sym);
+        try self.globals_buf.print(" = data align {d} ", .{align_bytes});
+        try db.finishToBuf(&self.globals_buf);
+        try self.globals_buf.writeByte('\n');
+    }
+
+    pub fn emitExternDecls(self: *PirModule, out: *Buf) !void {
+        for (self.extern_global_queue.keys()) |nav_idx| {
+            const nav = self.ip.getNav(nav_idx);
+            const res = nav.resolved.?;
+            const ext = self.ip.indexToKey(res.value).@"extern";
+            const ext_ty = Type.fromInterned(ext.ty);
+            const sym = try self.getNavSymbol(nav_idx);
+            const sz: u64 = if (ext_ty.zigTypeTag(self.zcu) == .@"opaque" or !ext_ty.hasRuntimeBits(self.zcu)) 1 else @max(ext_ty.abiSize(self.zcu), 1);
+            const al: u32 = @intCast(@max(ext.alignment.toByteUnits() orelse 1, if (ext_ty.zigTypeTag(self.zcu) == .@"opaque") @as(u32, 1) else self.getAlignBytes(ext_ty)));
+            try out.writeAll("extern ");
+            try out.writeGlobalSym(sym);
+            try out.writeAll(if (ext.is_threadlocal) " = tls " else " = global ");
+            try out.print("[{d} x i8], align {d}\n", .{ sz, al });
+        }
+
+        for (self.extern_func_queue.keys()) |nav_idx| {
+            const nav = self.ip.getNav(nav_idx);
+            const res = nav.resolved.?;
+            const ext = self.ip.indexToKey(res.value).@"extern";
+            const fn_ty = Type.fromInterned(ext.ty);
+            const sym = try self.getNavSymbol(nav_idx);
+            try self.writeFuncHeader(out, "extern ", sym, fn_ty, null, true);
+            try out.writeByte('\n');
+        }
+
+        for (self.helper_externs.values()) |decl_line| {
+            try out.writeAll(decl_line);
+            try out.writeByte('\n');
+        }
+    }
+
+    pub fn emitErrorAndTagTables(self: *PirModule, out: *Buf) !void {
+        if (self.need_error_name_table) {
+            const err_names = self.ip.global_error_set.getNamesFromMainThread();
+            // Emit string literals for each error name (index 0 = "", index 1..N = error names).
+            for (err_names, 0..) |ename, idx| {
+                const s = ename.toSlice(self.ip);
+                try out.print("@__zig_errstr_{d} = data align 1 {{ ", .{idx + 1});
+                try out.writeEscapedString(s);
+                try out.writeAll(", 0 }\n");
+            }
+            // Emit slice table: [ { ptr, len } ] indexed by error code (0..N).
+            try out.print("@__zig_errname_table = data align {d} {{ ", .{self.ptr_bytes});
+            // Slot 0: null, 0
+            try out.print("zeroinit {d}", .{self.ptr_bytes * 2});
+            for (err_names, 0..) |ename, idx| {
+                const s = ename.toSlice(self.ip);
+                var len_db = DataBuilder.init(self.gpa);
+                defer len_db.deinit();
+                if (self.ptr_bytes == 4) {
+                    try len_db.writeInt(u32, @intCast(s.len), self.endian);
+                } else {
+                    try len_db.writeInt(u64, @intCast(s.len), self.endian);
+                }
+                try out.print(", ptr @__zig_errstr_{d}, ", .{idx + 1});
+                try out.writeEscapedString(len_db.cur_bytes.items);
+            }
+            try out.writeAll(" }\n");
+        }
+    }
+
+    pub fn writeFuncHeader(
+        self: *PirModule,
+        out: *Buf,
+        linkage_prefix: []const u8,
+        sym: []const u8,
+        fn_ty: Type,
+        section: ?[]const u8,
+        is_extern: bool,
+    ) !void {
+        const fn_info = self.zcu.typeToFunc(fn_ty).?;
+        const is_c = isCCallConv(fn_info.cc);
+        const ret_ty = Type.fromInterned(fn_info.return_type);
+        const ret_rep = self.classifyType(ret_ty);
+
+        try out.writeAll(linkage_prefix);
+        try out.writeAll("func ");
+        try out.writeGlobalSym(sym);
+        try out.writeByte('(');
+        var first = true;
+        if (ret_rep == .aggregate) {
+            if (is_c) {
+                const tname = try self.getOrRegisterCAbiType(ret_ty);
+                try out.writeAll("%ret_out: retbuf(");
+                try out.writeGlobalSym(tname);
+                try out.writeByte(')');
+            } else {
+                try out.writeAll("%ret_out: ptr");
+            }
+            first = false;
+        }
+        var p_idx: usize = 0;
+        for (fn_info.param_types.get(self.ip)) |pty_ip| {
+            const pty = Type.fromInterned(pty_ip);
+            const prep = self.classifyType(pty);
+            if (prep == .none) {
+                p_idx += 1;
+                continue;
+            }
+            if (!first) try out.writeAll(", ");
+            first = false;
+            try out.print("%p{d}: ", .{p_idx});
+            switch (prep) {
+                .none => unreachable,
+                .scalar => |s| try out.writeAll(s.name()),
+                .aggregate => {
+                    if (is_c) {
+                        const tname = try self.getOrRegisterCAbiType(pty);
+                        try out.writeAll("byval(");
+                        try out.writeGlobalSym(tname);
+                        try out.writeByte(')');
+                    } else {
+                        try out.writeAll("ptr");
+                    }
+                },
+            }
+            p_idx += 1;
+        }
+        if (fn_info.is_var_args) {
+            if (!first) try out.writeAll(", ");
+            try out.writeAll("...");
+        }
+        try out.writeAll(") -> ");
+        switch (ret_rep) {
+            .none, .aggregate => try out.writeAll("void"),
+            .scalar => |s| try out.writeAll(s.name()),
+        }
+        try out.writeAll(if (is_c) " cc \"c\"" else " cc \"internal\"");
+        if (!is_extern) {
+            if (ret_ty.zigTypeTag(self.zcu) == .noreturn) {
+                try out.writeAll(" noreturn");
+            }
+            try out.writeAll(" nounwind");
+        }
+        if (section) |sec| {
+            try out.writeAll(" section ");
+            try out.writeEscapedString(sec);
+        }
+    }
+
+    /// Assemble the complete PIR module text (`target`, `file`, `type`, `sig`, `extern`, `data`/`global`/`tls`, `func`).
+    pub fn assembleModule(self: *PirModule) ![]u8 {
+        var out = Buf.init(self.gpa);
+        errdefer out.deinit();
+
+        try out.writeAll("target ");
+        try out.writeEscapedString(self.target_triple);
+        try out.writeByte('\n');
+
+        for (self.file_paths.items, 0..) |fp, fid| {
+            try out.print("file {d} ", .{fid});
+            try out.writeEscapedString(fp);
+            try out.writeByte('\n');
+        }
+        try out.writeByte('\n');
+
+        for (self.agg_type_defs.items) |td| {
+            try out.writeAll("type ");
+            try out.writeGlobalSym(td.name);
+            try out.writeAll(" = ");
+            try out.writeAll(td.def);
+            try out.writeByte('\n');
+        }
+        if (self.agg_type_defs.items.len > 0) try out.writeByte('\n');
+
+        for (self.sig_defs.items) |sd| {
+            try out.writeAll("sig ");
+            try out.writeGlobalSym(sd.name);
+            try out.writeAll(" = ");
+            try out.writeAll(sd.def);
+            try out.writeByte('\n');
+        }
+        if (self.sig_defs.items.len > 0) try out.writeByte('\n');
+
+        try self.emitExternDecls(&out);
+        try self.emitErrorAndTagTables(&out);
+        if (self.globals_buf.items().len > 0) {
+            try out.writeByte('\n');
+            try out.writeAll(self.globals_buf.items());
+        }
+        if (self.funcs_buf.items().len > 0) {
+            try out.writeByte('\n');
+            try out.writeAll(self.funcs_buf.items());
+        }
+
+        return try out.list.toOwnedSlice(self.gpa);
+    }
+};

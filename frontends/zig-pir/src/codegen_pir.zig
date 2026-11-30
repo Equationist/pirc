@@ -1,0 +1,3304 @@
+// Copyright (c) 2026 Ummon Karpe
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! Zig AIR -> PIR v0.3.0 HIR function code generator.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
+const zc = @import("zig_compiler");
+const pw = @import("pir_writer.zig");
+const pm = @import("pir_module.zig");
+
+const Air = zc.Air;
+const InternPool = zc.InternPool;
+const Type = zc.Type;
+const Value = zc.Value;
+const Zcu = zc.Zcu;
+const codegen = zc.codegen;
+const ScalarTy = pw.ScalarTy;
+const Buf = pw.Buf;
+const PirModule = pm.PirModule;
+const PirRep = pm.PirRep;
+
+pub const Val = union(enum) {
+    none,
+    reg: []const u8,
+
+    pub fn expectReg(self: Val) []const u8 {
+        return switch (self) {
+            .reg => |r| r,
+            .none => unreachable,
+        };
+    }
+};
+
+const BlockTarget = struct {
+    label: []const u8,
+    result_rep: PirRep,
+    result_ty: Type,
+    /// For aggregate block results, points to the entry-block merge alloca.
+    agg_slot: ?[]const u8 = null,
+    /// For scalar block results, the block parameter name at `.label(%v: T):`.
+    scalar_param: ?[]const u8 = null,
+    has_incoming: bool = false,
+};
+
+const LoopSwitchTarget = struct {
+    hdr_label: []const u8,
+    slot_ptr: []const u8,
+    op_ty: Type,
+    op_scalar: ScalarTy,
+};
+
+pub const FuncGen = struct {
+    mod: *PirModule,
+    gpa: Allocator,
+    arena: Allocator,
+    zcu: *Zcu,
+    ip: *InternPool,
+    pt: Zcu.PerThread,
+    air: *const Air,
+    func_index: InternPool.Index,
+    fn_ty: Type,
+    fn_info: InternPool.Key.FuncType,
+    ret_ty: Type,
+    ret_rep: PirRep,
+    is_c_cc: bool,
+    debug_file_id: ?u32 = null,
+    base_line: u32 = 0,
+
+    entry_allocas: Buf,
+    body: Buf,
+    next_tmp: u32 = 0,
+    next_blk: u32 = 0,
+    terminated: bool = false,
+
+    /// Map from AIR instruction index to its produced PIR Val.
+    inst_vals: std.AutoHashMapUnmanaged(Air.Inst.Index, Val) = .empty,
+    /// Map from `block` AIR instruction to its PIR merge target.
+    block_targets: std.AutoHashMapUnmanaged(Air.Inst.Index, BlockTarget) = .empty,
+    /// Map from `loop` AIR instruction to its PIR header label.
+    loop_targets: std.AutoHashMapUnmanaged(Air.Inst.Index, []const u8) = .empty,
+    /// Map from `loop_switch_br` AIR instruction to its dispatch target.
+    loop_switch_targets: std.AutoHashMapUnmanaged(Air.Inst.Index, LoopSwitchTarget) = .empty,
+
+    /// Parameter counter matching AIR `.arg` instructions.
+    next_arg_idx: usize = 0,
+    /// Entry-block slot for `ret_ptr` if used.
+    ret_ptr_val: ?[]const u8 = null,
+
+    pub fn emitFunction(
+        mod: *PirModule,
+        func_index: InternPool.Index,
+        air: *const Air,
+    ) !void {
+        var fn_arena = std.heap.ArenaAllocator.init(mod.gpa);
+        defer fn_arena.deinit();
+        const arena = fn_arena.allocator();
+
+        const zcu = mod.zcu;
+        const ip = mod.ip;
+        const func = zcu.funcInfo(func_index);
+        const fn_ty = Type.fromInterned(func.ty);
+        const fn_info = zcu.typeToFunc(fn_ty).?;
+        const ret_ty = Type.fromInterned(fn_info.return_type);
+        const ret_rep = mod.classifyType(ret_ty);
+        const is_c_cc = PirModule.isCCallConv(fn_info.cc);
+
+        const nav_idx = func.owner_nav;
+        const sym = try mod.getNavSymbol(nav_idx);
+
+        // Register source file for debug `loc` directives.
+        const decl_analysis = if (func.generic_owner == .none)
+            ip.getNav(nav_idx).analysis
+        else
+            ip.getNav(zcu.funcInfo(func.generic_owner).owner_nav).analysis;
+        var debug_file_id: ?u32 = null;
+        var base_line: u32 = 1;
+        if (decl_analysis) |da| {
+            const file_idx = da.zir_index.resolveFile(ip);
+            debug_file_id = try mod.registerDebugFile(file_idx);
+            base_line = func.lbrace_line + 1;
+        }
+
+        var fg: FuncGen = .{
+            .mod = mod,
+            .gpa = mod.gpa,
+            .arena = arena,
+            .zcu = zcu,
+            .ip = ip,
+            .pt = mod.pt,
+            .air = air,
+            .func_index = func_index,
+            .fn_ty = fn_ty,
+            .fn_info = fn_info,
+            .ret_ty = ret_ty,
+            .ret_rep = ret_rep,
+            .is_c_cc = is_c_cc,
+            .debug_file_id = debug_file_id,
+            .base_line = base_line,
+            .entry_allocas = Buf.init(mod.gpa),
+            .body = Buf.init(mod.gpa),
+        };
+        defer fg.deinit();
+
+        const main_body = air.getMainBody();
+        try fg.emitBody(main_body);
+        if (!fg.terminated) {
+            if (fg.ret_rep == .none or fg.ret_rep == .aggregate) {
+                try fg.body.writeAll("    ret\n");
+            } else {
+                try fg.body.writeAll("    unreachable\n");
+            }
+        }
+
+        // Write function header + `.entry:` with hoisted allocas + body to `mod.funcs_buf`.
+        const linkage_prefix: []const u8 = blk: {
+            if (mod.nav_export_name.contains(nav_idx)) {
+                const lnk = mod.nav_export_linkage.get(nav_idx) orelse .strong;
+                break :blk switch (lnk) {
+                    .weak => "weak ",
+                    else => "export ",
+                };
+            }
+            break :blk "";
+        };
+        const section: ?[]const u8 = mod.nav_export_section.get(nav_idx) orelse blk: {
+            if (ip.getNav(nav_idx).resolved) |res| {
+                break :blk res.@"linksection".toSlice(ip);
+            }
+            break :blk null;
+        };
+
+        try mod.writeFuncHeader(&mod.funcs_buf, linkage_prefix, sym, fn_ty, section, false);
+        try mod.funcs_buf.writeAll(" {\n.entry:\n");
+        try mod.funcs_buf.writeAll(fg.entry_allocas.items());
+        try mod.funcs_buf.writeAll(fg.body.items());
+        try mod.funcs_buf.writeAll("}\n\n");
+    }
+
+    fn deinit(self: *FuncGen) void {
+        self.entry_allocas.deinit();
+        self.body.deinit();
+        self.inst_vals.deinit(self.gpa);
+        self.block_targets.deinit(self.gpa);
+        self.loop_targets.deinit(self.gpa);
+        self.loop_switch_targets.deinit(self.gpa);
+    }
+
+    fn freshReg(self: *FuncGen) ![]const u8 {
+        const id = self.next_tmp;
+        self.next_tmp += 1;
+        return try std.fmt.allocPrint(self.arena, "%t{d}", .{id});
+    }
+
+    fn freshBlock(self: *FuncGen, prefix: []const u8) ![]const u8 {
+        const id = self.next_blk;
+        self.next_blk += 1;
+        return try std.fmt.allocPrint(self.arena, ".{s}_{d}", .{ prefix, id });
+    }
+
+    fn startBlock(self: *FuncGen, label: []const u8) !void {
+        try self.body.print("\n{s}:\n", .{label});
+        self.terminated = false;
+    }
+
+    fn startBlockWithParam(self: *FuncGen, label: []const u8, param: []const u8, ty: ScalarTy) !void {
+        try self.body.print("\n{s}({s}: {s}):\n", .{ label, param, ty.name() });
+        self.terminated = false;
+    }
+
+    fn emitEntryAlloca(self: *FuncGen, size: u64, align_bytes: u32) ![]const u8 {
+        const r = try self.freshReg();
+        const sz = @max(size, 1);
+        const al = @max(align_bytes, 1);
+        try self.entry_allocas.print("    {s} = alloca.ptr {d}, align {d}\n", .{ r, sz, al });
+        return r;
+    }
+
+    fn emitEntryVaListAlloca(self: *FuncGen) ![]const u8 {
+        const r = try self.freshReg();
+        try self.entry_allocas.print("    {s} = alloca va_list\n", .{r});
+        return r;
+    }
+
+    fn emitPtrOffset(self: *FuncGen, base: []const u8, byte_offset: u64) ![]const u8 {
+        if (byte_offset == 0) return base;
+        const r = try self.freshReg();
+        try self.body.print("    {s} = ptr_add.{s} {s}, {d}\n", .{
+            r, self.mod.ptr_int_ty.name(), base, byte_offset,
+        });
+        return r;
+    }
+
+    fn emitMemcpy(self: *FuncGen, dst: []const u8, src: []const u8, size: u64, align_bytes: u32) !void {
+        if (size == 0) return;
+        try self.body.print("    memcpy {s}, {s}, {d}, align {d}\n", .{ dst, src, size, @max(align_bytes, 1) });
+    }
+
+    fn emitZeroMem(self: *FuncGen, dst: []const u8, size: u64, align_bytes: u32) !void {
+        if (size == 0) return;
+        try self.body.print("    memset {s}, 0, {d}, align {d}\n", .{ dst, size, @max(align_bytes, 1) });
+    }
+
+    /// Mask unsigned or sign-extend signed non-power-of-two integer widths (`u1`, `u3`, `i5`, `u24`, ...).
+    fn normalizeInt(self: *FuncGen, reg: []const u8, ty: Type) ![]const u8 {
+        const bits = self.mod.intBitWidth(ty);
+        if (bits == 0) return reg;
+        const sc = ScalarTy.intForBits(bits);
+        const container_bits = sc.bitWidth(self.mod.ptr_bits);
+        if (bits >= container_bits) return reg;
+        if (self.mod.isSignedInt(ty)) {
+            const shift = container_bits - bits;
+            const s1 = try self.freshReg();
+            const s2 = try self.freshReg();
+            try self.body.print("    {s} = shl.{s} {s}, {d}\n", .{ s1, sc.name(), reg, shift });
+            try self.body.print("    {s} = sar.{s} {s}, {d}\n", .{ s2, sc.name(), s1, shift });
+            return s2;
+        } else {
+            const mask: u128 = (@as(u128, 1) << @intCast(bits)) - 1;
+            const r = try self.freshReg();
+            try self.body.print("    {s} = and.{s} {s}, ", .{ r, sc.name(), reg });
+            try self.body.writeU128Lit(mask);
+            try self.body.writeByte('\n');
+            return r;
+        }
+    }
+
+    fn maskUnsigned(self: *FuncGen, reg: []const u8, sc: ScalarTy, bits: u16) ![]const u8 {
+        const container_bits = sc.bitWidth(self.mod.ptr_bits);
+        if (bits >= container_bits) return reg;
+        const mask: u128 = (@as(u128, 1) << @intCast(bits)) - 1;
+        const r = try self.freshReg();
+        try self.body.print("    {s} = and.{s} {s}, ", .{ r, sc.name(), reg });
+        try self.body.writeU128Lit(mask);
+        try self.body.writeByte('\n');
+        return r;
+    }
+
+    fn coerceIntWidth(self: *FuncGen, reg: []const u8, src_ty: Type, dst_sc: ScalarTy) ![]const u8 {
+        const src_bits = self.mod.intBitWidth(src_ty);
+        const src_sc = ScalarTy.intForBits(@max(src_bits, 1));
+        if (src_sc == dst_sc) return reg;
+        const src_w = src_sc.bitWidth(self.mod.ptr_bits);
+        const dst_w = dst_sc.bitWidth(self.mod.ptr_bits);
+        const r = try self.freshReg();
+        if (dst_w > src_w) {
+            const op = if (self.mod.isSignedInt(src_ty)) "sext" else "zext";
+            try self.body.print("    {s} = {s}.{s} {s}\n", .{ r, op, dst_sc.name(), reg });
+        } else {
+            try self.body.print("    {s} = trunc.{s} {s}\n", .{ r, dst_sc.name(), reg });
+        }
+        return r;
+    }
+
+    fn coerceIntScalar(self: *FuncGen, reg: []const u8, src_sc: ScalarTy, dst_sc: ScalarTy, signed: bool) ![]const u8 {
+        if (src_sc == dst_sc) return reg;
+        const src_w = src_sc.bitWidth(self.mod.ptr_bits);
+        const dst_w = dst_sc.bitWidth(self.mod.ptr_bits);
+        const r = try self.freshReg();
+        if (dst_w > src_w) {
+            const op = if (signed) "sext" else "zext";
+            try self.body.print("    {s} = {s}.{s} {s}\n", .{ r, op, dst_sc.name(), reg });
+        } else {
+            try self.body.print("    {s} = trunc.{s} {s}\n", .{ r, dst_sc.name(), reg });
+        }
+        return r;
+    }
+
+    fn resolveRef(self: *FuncGen, ref: Air.Inst.Ref) anyerror!Val {
+        if (ref.toIndex()) |idx| {
+            return self.inst_vals.get(idx) orelse .none;
+        }
+        const ip_idx = ref.toInterned() orelse return .none;
+        return self.materializeConst(ip_idx);
+    }
+
+    fn materializeConst(self: *FuncGen, ip_idx: InternPool.Index) anyerror!Val {
+        const val = Value.fromInterned(ip_idx);
+        const ty = val.typeOf(self.zcu);
+        const rep = self.mod.classifyType(ty);
+        switch (rep) {
+            .none => return .none,
+            .aggregate => {
+                const sym = try self.mod.enqueueUav(ip_idx, self.mod.getAlignBytes(ty));
+                const r = try self.freshReg();
+                try self.body.print("    {s} = addr ", .{r});
+                try self.body.writeGlobalSym(sym);
+                try self.body.writeByte('\n');
+                return .{ .reg = r };
+            },
+            .scalar => |sc| {
+                if (val.isUndef(self.zcu)) {
+                    const r = try self.freshReg();
+                    switch (sc) {
+                        .f32 => try self.body.print("    {s} = const.f32 0.0\n", .{r}),
+                        .f64 => try self.body.print("    {s} = const.f64 0.0\n", .{r}),
+                        .ptr => try self.body.print("    {s} = const.ptr 0\n", .{r}),
+                        else => try self.body.print("    {s} = const.{s} 0\n", .{ r, sc.name() }),
+                    }
+                    return .{ .reg = r };
+                }
+
+                switch (self.ip.indexToKey(ip_idx)) {
+                    .simple_value => |sv| {
+                        const r = try self.freshReg();
+                        const lit: u8 = switch (sv) {
+                            .true => 1,
+                            else => 0,
+                        };
+                        try self.body.print("    {s} = const.{s} {d}\n", .{ r, sc.name(), lit });
+                        return .{ .reg = r };
+                    },
+                    .int => {
+                        return .{ .reg = try self.emitIntConst(val, ty, sc) };
+                    },
+                    .enum_tag => |et| {
+                        const tag_ty = ty.backingIntType(self.zcu);
+                        const coerced = try self.pt.getCoerced(Value.fromInterned(et.int), tag_ty);
+                        return .{ .reg = try self.emitIntConst(coerced, tag_ty, sc) };
+                    },
+                    .err => |err| {
+                        const code = try self.pt.getErrorValue(err.name);
+                        const r = try self.freshReg();
+                        try self.body.print("    {s} = const.{s} {d}\n", .{ r, sc.name(), code });
+                        return .{ .reg = r };
+                    },
+                    .float => |fl| {
+                        const r = try self.freshReg();
+                        switch (sc) {
+                            .f32 => {
+                                const f: f32 = switch (fl.storage) {
+                                    .f32 => |v| v,
+                                    .f64 => |v| @floatCast(v),
+                                    .f128 => |v| @floatCast(v),
+                                    else => 0,
+                                };
+                                try self.body.print("    {s} = const.f32 ", .{r});
+                                try self.body.writeFloat32Lit(f);
+                                try self.body.writeByte('\n');
+                            },
+                            .f64 => {
+                                const d: f64 = switch (fl.storage) {
+                                    .f64 => |v| v,
+                                    .f32 => |v| @floatCast(v),
+                                    .f128 => |v| @floatCast(v),
+                                    else => 0,
+                                };
+                                try self.body.print("    {s} = const.f64 ", .{r});
+                                try self.body.writeFloat64Lit(d);
+                                try self.body.writeByte('\n');
+                            },
+                            else => unreachable,
+                        }
+                        return .{ .reg = r };
+                    },
+                    .ptr => {
+                        const resolved = try self.mod.resolveConstPtr(ip_idx, 0);
+                        return .{ .reg = try self.emitResolvedPtr(resolved) };
+                    },
+                    .opt => {
+                        // Must be pointer-like optional (scalar .ptr).
+                        if (val.optionalValue(self.zcu)) |pv| {
+                            return self.materializeConst(pv.toIntern());
+                        }
+                        const r = try self.freshReg();
+                        try self.body.print("    {s} = const.ptr 0\n", .{r});
+                        return .{ .reg = r };
+                    },
+                    .func => {
+                        const sym = try self.mod.enqueueFunc(ip_idx);
+                        const r = try self.freshReg();
+                        try self.body.print("    {s} = addr ", .{r});
+                        try self.body.writeGlobalSym(sym);
+                        try self.body.writeByte('\n');
+                        return .{ .reg = r };
+                    },
+                    .@"extern" => |ext| {
+                        try self.mod.enqueueNav(ext.owner_nav);
+                        const sym = try self.mod.getNavSymbol(ext.owner_nav);
+                        const r = try self.freshReg();
+                        try self.body.print("    {s} = addr ", .{r});
+                        try self.body.writeGlobalSym(sym);
+                        try self.body.writeByte('\n');
+                        return .{ .reg = r };
+                    },
+                    .bitpack => |bp| {
+                        return self.materializeConst(bp.backing_int_val);
+                    },
+                    else => {
+                        const r = try self.freshReg();
+                        try self.body.print("    {s} = const.{s} 0\n", .{ r, sc.name() });
+                        return .{ .reg = r };
+                    },
+                }
+            },
+        }
+    }
+
+    fn emitIntConst(self: *FuncGen, val: Value, ty: Type, sc: ScalarTy) ![]const u8 {
+        var space: Value.BigIntSpace = undefined;
+        const big = val.toBigInt(&space, self.zcu);
+        var bytes: [16]u8 = @splat(0);
+        const byte_len: usize = @intCast(sc.byteSize(self.mod.ptr_bytes));
+        big.writeTwosComplement(bytes[0..byte_len], .little);
+        const raw_u128: u128 = std.mem.readInt(u128, &bytes, .little);
+        const container_bits = sc.bitWidth(self.mod.ptr_bits);
+        const mask: u128 = if (container_bits >= 128) std.math.maxInt(u128) else (@as(u128, 1) << @intCast(container_bits)) - 1;
+        const masked = raw_u128 & mask;
+        const r = try self.freshReg();
+        try self.body.print("    {s} = const.{s} ", .{ r, sc.name() });
+        try self.body.writeU128Lit(masked);
+        try self.body.writeByte('\n');
+        // Normalize signed non-power-of-two if needed.
+        const bits = self.mod.intBitWidth(ty);
+        if (bits > 0 and bits < container_bits and self.mod.isSignedInt(ty)) {
+            return self.normalizeInt(r, ty);
+        }
+        return r;
+    }
+
+    fn emitResolvedPtr(self: *FuncGen, resolved: PirModule.ResolvedPtr) ![]const u8 {
+        switch (resolved) {
+            .sym => |s| {
+                const a = try self.freshReg();
+                try self.body.print("    {s} = addr ", .{a});
+                try self.body.writeGlobalSym(s.name);
+                try self.body.writeByte('\n');
+                return self.emitPtrOffset(a, s.offset);
+            },
+            .int => |addr| {
+                if (addr == 0) {
+                    const r = try self.freshReg();
+                    try self.body.print("    {s} = const.ptr 0\n", .{r});
+                    return r;
+                }
+                const c = try self.freshReg();
+                const r = try self.freshReg();
+                try self.body.print("    {s} = const.{s} {d}\n", .{ c, self.mod.ptr_int_ty.name(), addr });
+                try self.body.print("    {s} = inttoptr.ptr {s}\n", .{ r, c });
+                return r;
+            },
+        }
+    }
+
+    fn emitBody(self: *FuncGen, body: []const Air.Inst.Index) anyerror!void {
+        for (body) |inst| {
+            if (self.terminated) break;
+            const res = try self.emitInst(inst);
+            try self.inst_vals.put(self.gpa, inst, res);
+        }
+    }
+
+    fn emitInst(self: *FuncGen, inst: Air.Inst.Index) anyerror!Val {
+        const tag = self.air.instructions.items(.tag)[@backingInt(inst)];
+        const data = self.air.instructions.items(.data)[@backingInt(inst)];
+        const inst_ty = self.air.typeOfIndex(inst, self.ip);
+
+        switch (tag) {
+            .arg => {
+                // Find the matching runtime parameter index in `fn_info.param_types`.
+                const param_types = self.fn_info.param_types.get(self.ip);
+                while (self.next_arg_idx < param_types.len) {
+                    const pty = Type.fromInterned(param_types[self.next_arg_idx]);
+                    const p_idx = self.next_arg_idx;
+                    self.next_arg_idx += 1;
+                    const prep = self.mod.classifyType(pty);
+                    if (prep == .none) continue;
+                    const pname = try std.fmt.allocPrint(self.arena, "%p{d}", .{p_idx});
+                    return .{ .reg = pname };
+                }
+                return .none;
+            },
+
+            .alloc => {
+                const child_ty = inst_ty.childType(self.zcu);
+                const sz = child_ty.abiSize(self.zcu);
+                const al = @max(self.mod.getAlignBytes(child_ty), @as(u32, @intCast(inst_ty.ptrAlignment(self.zcu).toByteUnits() orelse 1)));
+                const slot = try self.emitEntryAlloca(sz, al);
+                // Zero-initialize bitpacked bool vectors so bit-level RMW stores never read uninit bytes.
+                if (child_ty.zigTypeTag(self.zcu) == .vector and child_ty.childType(self.zcu).zigTypeTag(self.zcu) == .bool and sz > 0) {
+                    try self.emitZeroMem(slot, sz, al);
+                }
+                return .{ .reg = slot };
+            },
+
+            .ret_ptr => {
+                const child_ty = inst_ty.childType(self.zcu);
+                if (self.ret_rep == .aggregate) {
+                    self.ret_ptr_val = "%ret_out";
+                    return .{ .reg = "%ret_out" };
+                }
+                const sz = child_ty.abiSize(self.zcu);
+                const al = self.mod.getAlignBytes(child_ty);
+                const slot = try self.emitEntryAlloca(sz, al);
+                self.ret_ptr_val = slot;
+                return .{ .reg = slot };
+            },
+
+            .ret, .ret_safe => {
+                const operand = data.un_op;
+                if (self.ret_rep == .none) {
+                    try self.body.writeAll("    ret\n");
+                } else if (self.ret_rep == .aggregate) {
+                    const src = (try self.resolveRef(operand)).expectReg();
+                    if (!std.mem.eql(u8, src, "%ret_out")) {
+                        try self.emitMemcpy("%ret_out", src, self.ret_ty.abiSize(self.zcu), self.mod.getAlignBytes(self.ret_ty));
+                    }
+                    try self.body.writeAll("    ret\n");
+                } else {
+                    const v = (try self.resolveRef(operand)).expectReg();
+                    try self.body.print("    ret {s}\n", .{v});
+                }
+                self.terminated = true;
+                return .none;
+            },
+
+            .ret_load => {
+                const ptr_ref = data.un_op;
+                if (self.ret_rep == .none) {
+                    try self.body.writeAll("    ret\n");
+                } else if (self.ret_rep == .aggregate) {
+                    const src = (try self.resolveRef(ptr_ref)).expectReg();
+                    if (!std.mem.eql(u8, src, "%ret_out")) {
+                        try self.emitMemcpy("%ret_out", src, self.ret_ty.abiSize(self.zcu), self.mod.getAlignBytes(self.ret_ty));
+                    }
+                    try self.body.writeAll("    ret\n");
+                } else {
+                    const ptr = (try self.resolveRef(ptr_ref)).expectReg();
+                    const sc = self.ret_rep.scalar;
+                    const r = try self.freshReg();
+                    try self.body.print("    {s} = load.{s} {s}, align {d}\n", .{
+                        r, sc.name(), ptr, self.mod.getAlignBytes(self.ret_ty),
+                    });
+                    const norm = try self.normalizeInt(r, self.ret_ty);
+                    try self.body.print("    ret {s}\n", .{norm});
+                }
+                self.terminated = true;
+                return .none;
+            },
+
+            .load => {
+                const ptr_ref = data.ty_op.operand;
+                const rep = self.mod.classifyType(inst_ty);
+                if (rep == .none) return .none;
+                const ptr_ty = self.air.typeOf(ptr_ref, self.ip);
+                const ptr_info = ptr_ty.ptrInfo(self.zcu);
+                const is_volatile = ptr_ty.isVolatilePtr(self.zcu);
+                var ptr = (try self.resolveRef(ptr_ref)).expectReg();
+                if (ptr_info.flags.vector_index != .none) {
+                    const vidx: u64 = @backingInt(ptr_info.flags.vector_index);
+                    if (inst_ty.zigTypeTag(self.zcu) == .bool) {
+                        const bp = try self.emitPtrOffset(ptr, vidx / 8);
+                        const b = try self.freshReg();
+                        const sh = try self.freshReg();
+                        const bit = try self.freshReg();
+                        try self.body.print("    {s} = load.i8 {s}, align 1\n", .{ b, bp });
+                        try self.body.print("    {s} = shr.i8 {s}, {d}\n", .{ sh, b, vidx % 8 });
+                        try self.body.print("    {s} = and.i8 {s}, 1\n", .{ bit, sh });
+                        return .{ .reg = bit };
+                    }
+                    ptr = try self.emitPtrOffset(ptr, vidx * inst_ty.abiSize(self.zcu));
+                }
+                const al: u32 = @intCast(@max(ptr_ty.ptrAlignment(self.zcu).toByteUnits() orelse 1, 1));
+                switch (rep) {
+                    .none => return .none,
+                    .scalar => |sc| {
+                        const r = try self.freshReg();
+                        if (is_volatile) {
+                            try self.body.print("    {s} = load.{s} {s}, align {d} [volatile]\n", .{ r, sc.name(), ptr, al });
+                        } else {
+                            try self.body.print("    {s} = load.{s} {s}, align {d}\n", .{ r, sc.name(), ptr, al });
+                        }
+                        return .{ .reg = try self.normalizeInt(r, inst_ty) };
+                    },
+                    .aggregate => {
+                        const dst = try self.emitEntryAlloca(inst_ty.abiSize(self.zcu), self.mod.getAlignBytes(inst_ty));
+                        try self.emitMemcpy(dst, ptr, inst_ty.abiSize(self.zcu), @min(al, self.mod.getAlignBytes(inst_ty)));
+                        return .{ .reg = dst };
+                    },
+                }
+            },
+
+            .store, .store_safe => {
+                const bin = data.bin_op;
+                const ptr_ty = self.air.typeOf(bin.lhs, self.ip);
+                const ptr_info = ptr_ty.ptrInfo(self.zcu);
+                const val_ty = self.air.typeOf(bin.rhs, self.ip);
+                const rep = self.mod.classifyType(val_ty);
+                if (rep == .none) return .none;
+                var ptr = (try self.resolveRef(bin.lhs)).expectReg();
+                const val = (try self.resolveRef(bin.rhs)).expectReg();
+                if (ptr_info.flags.vector_index != .none) {
+                    const vidx: u64 = @backingInt(ptr_info.flags.vector_index);
+                    if (val_ty.zigTypeTag(self.zcu) == .bool) {
+                        const bp = try self.emitPtrOffset(ptr, vidx / 8);
+                        const mask: u8 = @as(u8, 1) << @truncate(vidx % 8);
+                        const inv_mask: u8 = ~mask;
+                        const old_b = try self.freshReg();
+                        const cleared = try self.freshReg();
+                        const bit1 = try self.freshReg();
+                        const sh = try self.freshReg();
+                        const new_b = try self.freshReg();
+                        try self.body.print("    {s} = load.i8 {s}, align 1\n", .{ old_b, bp });
+                        try self.body.print("    {s} = and.i8 {s}, {d}\n", .{ cleared, old_b, inv_mask });
+                        try self.body.print("    {s} = and.i8 {s}, 1\n", .{ bit1, val });
+                        try self.body.print("    {s} = shl.i8 {s}, {d}\n", .{ sh, bit1, vidx % 8 });
+                        try self.body.print("    {s} = or.i8 {s}, {s}\n", .{ new_b, cleared, sh });
+                        try self.body.print("    store.i8 {s}, {s}, align 1\n", .{ new_b, bp });
+                        return .none;
+                    }
+                    ptr = try self.emitPtrOffset(ptr, vidx * val_ty.abiSize(self.zcu));
+                }
+                const is_volatile = ptr_ty.isVolatilePtr(self.zcu);
+                const al: u32 = @intCast(@max(ptr_ty.ptrAlignment(self.zcu).toByteUnits() orelse 1, 1));
+                switch (rep) {
+                    .none => {},
+                    .scalar => |sc| {
+                        if (is_volatile) {
+                            try self.body.print("    store.{s} {s}, {s}, align {d} [volatile]\n", .{ sc.name(), val, ptr, al });
+                        } else {
+                            try self.body.print("    store.{s} {s}, {s}, align {d}\n", .{ sc.name(), val, ptr, al });
+                        }
+                    },
+                    .aggregate => {
+                        if (!std.mem.eql(u8, ptr, val)) {
+                            try self.emitMemcpy(ptr, val, val_ty.abiSize(self.zcu), @min(al, self.mod.getAlignBytes(val_ty)));
+                        }
+                    },
+                }
+                return .none;
+            },
+
+            // ---- Arithmetic ----
+            .add, .add_optimized, .add_wrap, .add_safe => return self.emitBinArith(data.bin_op, inst_ty, .add, tag == .add_optimized),
+            .sub, .sub_optimized, .sub_wrap, .sub_safe => return self.emitBinArith(data.bin_op, inst_ty, .sub, tag == .sub_optimized),
+            .mul, .mul_optimized, .mul_wrap, .mul_safe => return self.emitBinArith(data.bin_op, inst_ty, .mul, tag == .mul_optimized),
+            .div_float, .div_float_optimized => return self.emitBinArith(data.bin_op, inst_ty, .div_float, tag == .div_float_optimized),
+            .div_trunc, .div_trunc_optimized, .div_exact, .div_exact_optimized => return self.emitIntDivRem(data.bin_op, inst_ty, .div),
+            .rem, .rem_optimized => return self.emitIntDivRem(data.bin_op, inst_ty, .rem),
+            .div_floor, .div_floor_optimized => return self.emitDivFloor(data.bin_op, inst_ty),
+            .mod, .mod_optimized => return self.emitMod(data.bin_op, inst_ty),
+            .add_sat => return self.emitSatArith(data.bin_op, inst_ty, .add),
+            .sub_sat => return self.emitSatArith(data.bin_op, inst_ty, .sub),
+            .mul_sat => return self.emitSatArith(data.bin_op, inst_ty, .mul),
+            .shl_sat => return self.emitShlSat(data.bin_op, inst_ty),
+
+            .add_with_overflow => return self.emitOverflowOp(data.ty_pl, inst_ty, .add),
+            .sub_with_overflow => return self.emitOverflowOp(data.ty_pl, inst_ty, .sub),
+            .mul_with_overflow => return self.emitOverflowOp(data.ty_pl, inst_ty, .mul),
+            .shl_with_overflow => return self.emitShlOverflow(data.ty_pl, inst_ty),
+
+            .min => return self.emitMinMax(data.bin_op, inst_ty, true),
+            .max => return self.emitMinMax(data.bin_op, inst_ty, false),
+            .neg, .neg_optimized => return self.emitNeg(data.un_op, inst_ty),
+            .abs => return self.emitAbs(data.ty_op.operand, inst_ty),
+            .mul_add => return self.emitMulAdd(data.pl_op, inst_ty),
+
+            // ---- Bitwise & Shifts & Bitops ----
+            .bit_and => return self.emitBitwise(data.bin_op, inst_ty, "and"),
+            .bit_or => return self.emitBitwise(data.bin_op, inst_ty, "or"),
+            .xor => return self.emitBitwise(data.bin_op, inst_ty, "xor"),
+            .not => return self.emitNot(data.ty_op.operand, inst_ty),
+            .shl, .shl_exact => return self.emitShift(data.bin_op, inst_ty, .shl),
+            .shr, .shr_exact => return self.emitShift(data.bin_op, inst_ty, .shr),
+            .clz => return self.emitBitCount(data.ty_op.operand, inst_ty, .clz),
+            .ctz => return self.emitBitCount(data.ty_op.operand, inst_ty, .ctz),
+            .popcount => return self.emitBitCount(data.ty_op.operand, inst_ty, .popcnt),
+            .byte_swap => return self.emitByteSwap(data.ty_op.operand, inst_ty),
+            .bit_reverse => return self.emitBitReverse(data.ty_op.operand, inst_ty),
+
+            // ---- Float Math Intrinsics ----
+            .sqrt => return self.emitFloatMath1(data.un_op, inst_ty, "sqrtf", "sqrt"),
+            .sin => return self.emitFloatMath1(data.un_op, inst_ty, "sinf", "sin"),
+            .cos => return self.emitFloatMath1(data.un_op, inst_ty, "cosf", "cos"),
+            .tan => return self.emitFloatMath1(data.un_op, inst_ty, "tanf", "tan"),
+            .exp => return self.emitFloatMath1(data.un_op, inst_ty, "expf", "exp"),
+            .exp2 => return self.emitFloatMath1(data.un_op, inst_ty, "exp2f", "exp2"),
+            .log => return self.emitFloatMath1(data.un_op, inst_ty, "logf", "log"),
+            .log2 => return self.emitFloatMath1(data.un_op, inst_ty, "log2f", "log2"),
+            .log10 => return self.emitFloatMath1(data.un_op, inst_ty, "log10f", "log10"),
+            .floor => return self.emitFloatMath1(data.un_op, inst_ty, "floorf", "floor"),
+            .ceil => return self.emitFloatMath1(data.un_op, inst_ty, "ceilf", "ceil"),
+            .round => return self.emitFloatMath1(data.un_op, inst_ty, "roundf", "round"),
+            .trunc_float => return self.emitFloatMath1(data.un_op, inst_ty, "truncf", "trunc"),
+
+            // ---- Comparisons & Select ----
+            .cmp_lt, .cmp_lt_optimized => return self.emitCmp(data.bin_op, .lt),
+            .cmp_lte, .cmp_lte_optimized => return self.emitCmp(data.bin_op, .lte),
+            .cmp_eq, .cmp_eq_optimized => return self.emitCmp(data.bin_op, .eq),
+            .cmp_gte, .cmp_gte_optimized => return self.emitCmp(data.bin_op, .gte),
+            .cmp_gt, .cmp_gt_optimized => return self.emitCmp(data.bin_op, .gt),
+            .cmp_neq, .cmp_neq_optimized => return self.emitCmp(data.bin_op, .neq),
+            .select => return self.emitSelect(data.pl_op, inst_ty),
+
+            // ---- Casts & Conversions ----
+            .bit_cast => return self.emitBitCast(data.ty_op.operand, inst_ty),
+            .ptr_cast, .addrspace_cast => return self.resolveRef(data.ty_op.operand),
+            .ptr_from_int => return self.emitPtrFromInt(data.ty_op.operand),
+            .int_from_ptr => return self.emitIntFromPtr(data.ty_op.operand, inst_ty),
+            .int_cast, .trunc => return self.emitIntCast(data.ty_op.operand, inst_ty),
+            .fptrunc => return self.emitFpConv(data.ty_op.operand, inst_ty, "fptrunc"),
+            .fpext => return self.emitFpConv(data.ty_op.operand, inst_ty, "fpext"),
+            .int_from_float, .int_from_float_optimized => return self.emitIntFromFloat(data.ty_op.operand, inst_ty),
+            .float_from_int => return self.emitFloatFromInt(data.ty_op.operand, inst_ty),
+            .error_cast, .error_from_int, .int_from_error => return self.emitIntCast(data.ty_op.operand, inst_ty),
+
+            // ---- Pointer Math & Memory Intrinsics ----
+            .ptr_add => return self.emitPtrAddSub(data.ty_pl, false),
+            .ptr_sub => return self.emitPtrAddSub(data.ty_pl, true),
+            .ptr_elem_ptr => return self.emitPtrElemPtr(data.ty_pl),
+            .slice_elem_ptr => return self.emitSliceElemPtr(data.ty_pl),
+            .slice_elem_val => return self.emitSliceElemVal(data.bin_op, inst_ty),
+            .array_elem_val => return self.emitArrayElemVal(data.bin_op, inst_ty),
+            .memcpy => return self.emitMemCopyOrMove(data.bin_op, "memcpy"),
+            .memmove => return self.emitMemCopyOrMove(data.bin_op, "memmove"),
+            .memset, .memset_safe => return self.emitMemset(data.bin_op),
+            .runtime_nav_ptr => {
+                const nav_idx = data.ty_nav.nav;
+                try self.mod.enqueueNav(nav_idx);
+                const sym = try self.mod.getNavSymbol(nav_idx);
+                const r = try self.freshReg();
+                try self.body.print("    {s} = addr ", .{r});
+                try self.body.writeGlobalSym(sym);
+                try self.body.writeByte('\n');
+                return .{ .reg = r };
+            },
+            .prefetch => return .none,
+
+            // ---- Structs, Slices, Aggregates, Unions, Optionals, Errors ----
+            .struct_field_ptr => {
+                const extra = self.air.extraData(Air.StructField, data.ty_pl.payload).data;
+                return self.emitStructFieldPtr(extra.struct_operand, extra.field_index, inst_ty);
+            },
+            .struct_field_ptr_index_0 => return self.emitStructFieldPtr(data.ty_op.operand, 0, inst_ty),
+            .struct_field_ptr_index_1 => return self.emitStructFieldPtr(data.ty_op.operand, 1, inst_ty),
+            .struct_field_ptr_index_2 => return self.emitStructFieldPtr(data.ty_op.operand, 2, inst_ty),
+            .struct_field_ptr_index_3 => return self.emitStructFieldPtr(data.ty_op.operand, 3, inst_ty),
+            .agg_field_val => return self.emitAggFieldVal(data.ty_pl, inst_ty),
+            .field_parent_ptr => return self.emitFieldParentPtr(data.ty_pl, inst_ty),
+
+            .slice => return self.emitSliceInit(data.ty_pl, inst_ty),
+            .slice_ptr => {
+                const sl = (try self.resolveRef(data.ty_op.operand)).expectReg();
+                return .{ .reg = try self.loadSlicePtr(sl) };
+            },
+            .slice_len => {
+                const sl = (try self.resolveRef(data.ty_op.operand)).expectReg();
+                return .{ .reg = try self.loadSliceLen(sl) };
+            },
+            .ptr_slice_ptr_ptr => return self.resolveRef(data.ty_op.operand),
+            .ptr_slice_len_ptr => {
+                const p = (try self.resolveRef(data.ty_op.operand)).expectReg();
+                return .{ .reg = try self.emitPtrOffset(p, self.mod.ptr_bytes) };
+            },
+
+            .aggregate_init => return self.emitAggregateInit(data.ty_pl, inst_ty),
+            .splat => return self.emitSplat(data.ty_op.operand, inst_ty),
+            .legalize_vec_elem_val => return self.emitVecElemVal(data.bin_op, inst_ty),
+            .legalize_vec_store_elem => return self.emitVecStoreElem(data.pl_op),
+
+            .union_init => return self.emitUnionInit(data.ty_pl, inst_ty),
+            .get_union_tag => return self.emitGetUnionTag(data.ty_op.operand, inst_ty),
+            .set_union_tag => return self.emitSetUnionTag(data.bin_op),
+            .union_from_enum => return self.emitUnionFromEnum(data.ty_op.operand, inst_ty),
+
+            .is_null => return self.emitIsNull(data.un_op, false, false),
+            .is_non_null => return self.emitIsNull(data.un_op, true, false),
+            .is_null_ptr => return self.emitIsNull(data.un_op, false, true),
+            .is_non_null_ptr => return self.emitIsNull(data.un_op, true, true),
+            .optional_payload => return self.emitOptionalPayload(data.ty_op.operand, inst_ty),
+            .optional_payload_ptr => return self.resolveRef(data.ty_op.operand),
+            .optional_payload_ptr_set => return self.emitOptionalPayloadPtrSet(data.ty_op.operand),
+            .wrap_optional => return self.emitWrapOptional(data.ty_op.operand, inst_ty),
+
+            .is_err => return self.emitIsErr(data.un_op, false, false),
+            .is_non_err => return self.emitIsErr(data.un_op, true, false),
+            .is_err_ptr => return self.emitIsErr(data.un_op, false, true),
+            .is_non_err_ptr => return self.emitIsErr(data.un_op, true, true),
+            .unwrap_errunion_payload => return self.emitUnwrapErrUnionPayload(data.ty_op.operand, inst_ty),
+            .unwrap_errunion_err => return self.emitUnwrapErrUnionErr(data.ty_op.operand, inst_ty),
+            .unwrap_errunion_payload_ptr => return self.emitUnwrapErrUnionPayloadPtr(data.ty_op.operand),
+            .unwrap_errunion_err_ptr => return self.emitUnwrapErrUnionErrPtr(data.ty_op.operand),
+            .errunion_payload_ptr_set => return self.emitErrUnionPayloadPtrSet(data.ty_op.operand),
+            .wrap_errunion_payload => return self.emitWrapErrUnionPayload(data.ty_op.operand, inst_ty),
+            .wrap_errunion_err => return self.emitWrapErrUnionErr(data.ty_op.operand, inst_ty),
+
+            .@"try", .try_cold => return self.emitTry(inst, inst_ty),
+            .try_ptr, .try_ptr_cold => return self.emitTryPtr(inst, inst_ty),
+
+            .is_named_enum_value => return self.emitIsNamedEnumValue(data.un_op),
+            .error_set_has_value => return self.emitErrorSetHasValue(data.ty_op),
+            .error_name => return self.emitErrorName(data.un_op),
+            .tag_name => return self.emitTagName(data.un_op),
+            .cmp_lte_errors_len => {
+                const v = (try self.resolveRef(data.un_op)).expectReg();
+                const ty = self.air.typeOf(data.un_op, self.ip);
+                const sc = self.mod.classifyType(ty).scalar;
+                const r = try self.freshReg();
+                try self.body.print("    {s} = cmp_le_u.{s} {s}, {d}\n", .{
+                    r, sc.name(), v, self.ip.global_error_set.getNamesFromMainThread().len,
+                });
+                return .{ .reg = r };
+            },
+
+            // ---- Control Flow ----
+            .block => return self.emitBlock(inst, inst_ty),
+            .br => return self.emitBr(data.br),
+            .loop => return self.emitLoop(inst),
+            .repeat => {
+                const hdr = self.loop_targets.get(data.repeat.loop_inst).?;
+                try self.body.print("    jmp {s}\n", .{hdr});
+                self.terminated = true;
+                return .none;
+            },
+            .cond_br => return self.emitCondBr(inst),
+            .switch_br => return self.emitSwitchBr(inst, false),
+            .loop_switch_br => return self.emitSwitchBr(inst, true),
+            .switch_dispatch => return self.emitSwitchDispatch(data.br),
+            .trap, .breakpoint => {
+                try self.body.writeAll("    trap\n");
+                self.terminated = true;
+                return .none;
+            },
+            .unreach => {
+                try self.body.writeAll("    unreachable\n");
+                self.terminated = true;
+                return .none;
+            },
+
+            // ---- Calls ----
+            .call, .call_always_tail, .call_never_tail, .call_never_inline => return self.emitCall(inst, inst_ty),
+            .legalize_compiler_rt_call => return self.emitCompilerRtCall(inst, inst_ty),
+
+            // ---- Atomics ----
+            .atomic_load => return self.emitAtomicLoad(data.atomic_load, inst_ty),
+            .atomic_store_unordered => return self.emitAtomicStore(data.bin_op, "relaxed"),
+            .atomic_store_monotonic => return self.emitAtomicStore(data.bin_op, "relaxed"),
+            .atomic_store_release => return self.emitAtomicStore(data.bin_op, "release"),
+            .atomic_store_seq_cst => return self.emitAtomicStore(data.bin_op, "seq_cst"),
+            .atomic_rmw => return self.emitAtomicRmw(data.pl_op, inst_ty),
+            .cmpxchg_weak => return self.emitCmpxchg(data.ty_pl, inst_ty, true),
+            .cmpxchg_strong => return self.emitCmpxchg(data.ty_pl, inst_ty, false),
+
+            // ---- C Varargs ----
+            .c_va_start => {
+                const slot = try self.emitEntryVaListAlloca();
+                try self.body.print("    va_start {s}\n", .{slot});
+                if (self.mod.classifyType(inst_ty) == .scalar) {
+                    const sc = self.mod.classifyType(inst_ty).scalar;
+                    const r = try self.freshReg();
+                    try self.body.print("    {s} = load.{s} {s}, align {d}\n", .{
+                        r, sc.name(), slot, self.mod.getAlignBytes(inst_ty),
+                    });
+                    return .{ .reg = r };
+                }
+                return .{ .reg = slot };
+            },
+            .c_va_arg => return self.emitVaArg(data.ty_op.operand, inst_ty),
+            .c_va_copy => {
+                const src = (try self.resolveRef(data.ty_op.operand)).expectReg();
+                const dst = try self.emitEntryVaListAlloca();
+                try self.body.print("    va_copy {s}, {s}\n", .{ dst, src });
+                if (self.mod.classifyType(inst_ty) == .scalar) {
+                    const sc = self.mod.classifyType(inst_ty).scalar;
+                    const r = try self.freshReg();
+                    try self.body.print("    {s} = load.{s} {s}, align {d}\n", .{
+                        r, sc.name(), dst, self.mod.getAlignBytes(inst_ty),
+                    });
+                    return .{ .reg = r };
+                }
+                return .{ .reg = dst };
+            },
+            .c_va_end => {
+                const ap = (try self.resolveRef(data.un_op)).expectReg();
+                try self.body.print("    va_end {s}\n", .{ap});
+                return .none;
+            },
+
+            // ---- Debug & Error Trace ----
+            .dbg_stmt => {
+                if (self.debug_file_id) |fid| {
+                    try self.body.print("    loc {d}, {d}, {d}\n", .{
+                        fid,
+                        self.base_line + data.dbg_stmt.line,
+                        data.dbg_stmt.column + 1,
+                    });
+                }
+                return .none;
+            },
+            .dbg_inline_block => {
+                const unwrapped = self.air.unwrapDbgBlock(inst);
+                return self.emitBlockCommon(inst, unwrapped.body, unwrapped.ty);
+            },
+            .dbg_empty_stmt,
+            .dbg_var_ptr,
+            .dbg_var_val,
+            .dbg_arg_inline,
+            .save_err_return_trace_index,
+            .set_err_return_trace,
+            => return .none,
+            .err_return_trace => {
+                const r = try self.freshReg();
+                try self.body.print("    {s} = const.ptr 0\n", .{r});
+                return .{ .reg = r };
+            },
+            .ret_addr, .frame_addr => {
+                const r = try self.freshReg();
+                try self.body.print("    {s} = const.{s} 0\n", .{ r, self.mod.ptr_int_ty.name() });
+                return .{ .reg = r };
+            },
+
+            // Unsupported/target-specific AIR tags:
+            .assembly => {
+                std.process.fatal("zig-pir: inline assembly is outside PIR v0.3 core spec (docs/PIR.md §1.3)", .{});
+            },
+            else => {
+                std.process.fatal("zig-pir: unhandled AIR instruction tag '.{s}'", .{@tagName(tag)});
+            },
+        }
+    }
+
+    // =========================================================================
+    // Arithmetic, Bitwise, Comparisons
+    // =========================================================================
+
+    const ArithKind = enum { add, sub, mul, div_float };
+
+    fn emitBinArith(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op"), ty: Type, kind: ArithKind, optimized: bool) !Val {
+        const rep = self.mod.classifyType(ty);
+        if (rep == .none) return .none;
+        const sc = rep.scalar;
+        const lhs = (try self.resolveRef(bin.lhs)).expectReg();
+        const rhs = (try self.resolveRef(bin.rhs)).expectReg();
+        const r = try self.freshReg();
+
+        if (sc.isFloat()) {
+            const op = switch (kind) {
+                .add => "fadd",
+                .sub => "fsub",
+                .mul => "fmul",
+                .div_float => "fdiv",
+            };
+            if (optimized) {
+                try self.body.print("    {s} = {s}.{s} {s}, {s} [fast]\n", .{ r, op, sc.name(), lhs, rhs });
+            } else {
+                try self.body.print("    {s} = {s}.{s} {s}, {s}\n", .{ r, op, sc.name(), lhs, rhs });
+            }
+            return .{ .reg = r };
+        }
+
+        const op = switch (kind) {
+            .add => "add",
+            .sub => "sub",
+            .mul => "mul",
+            .div_float => unreachable,
+        };
+        try self.body.print("    {s} = {s}.{s} {s}, {s}\n", .{ r, op, sc.name(), lhs, rhs });
+        return .{ .reg = try self.normalizeInt(r, ty) };
+    }
+
+    fn emitIntDivRem(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op"), ty: Type, kind: enum { div, rem }) !Val {
+        const sc = self.mod.classifyType(ty).scalar;
+        const lhs = (try self.resolveRef(bin.lhs)).expectReg();
+        const rhs = (try self.resolveRef(bin.rhs)).expectReg();
+        const r = try self.freshReg();
+        if (sc.isFloat()) {
+            if (kind == .div) {
+                const q = try self.freshReg();
+                try self.body.print("    {s} = fdiv.{s} {s}, {s}\n", .{ q, sc.name(), lhs, rhs });
+                return self.callFloatMath1Reg(q, sc, "truncf", "trunc");
+            } else {
+                return self.callFloatMath2Reg(lhs, rhs, sc, "fmodf", "fmod");
+            }
+        }
+        const signed = self.mod.isSignedInt(ty);
+        const op = switch (kind) {
+            .div => if (signed) "div_s" else "div_u",
+            .rem => if (signed) "rem_s" else "rem_u",
+        };
+        try self.body.print("    {s} = {s}.{s} {s}, {s}\n", .{ r, op, sc.name(), lhs, rhs });
+        return .{ .reg = try self.normalizeInt(r, ty) };
+    }
+
+    fn emitDivFloor(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op"), ty: Type) !Val {
+        const sc = self.mod.classifyType(ty).scalar;
+        const lhs = (try self.resolveRef(bin.lhs)).expectReg();
+        const rhs = (try self.resolveRef(bin.rhs)).expectReg();
+        if (sc.isFloat()) {
+            const q = try self.freshReg();
+            try self.body.print("    {s} = fdiv.{s} {s}, {s}\n", .{ q, sc.name(), lhs, rhs });
+            return self.callFloatMath1Reg(q, sc, "floorf", "floor");
+        }
+        if (!self.mod.isSignedInt(ty)) {
+            const r = try self.freshReg();
+            try self.body.print("    {s} = div_u.{s} {s}, {s}\n", .{ r, sc.name(), lhs, rhs });
+            return .{ .reg = try self.normalizeInt(r, ty) };
+        }
+        // Signed floor division: q = lhs / rhs; r = lhs % rhs; if (r != 0 && (lhs ^ rhs) < 0) q - 1 else q
+        const q = try self.freshReg();
+        const rem = try self.freshReg();
+        const rem_nz = try self.freshReg();
+        const x = try self.freshReg();
+        const neg_sign = try self.freshReg();
+        const adj = try self.freshReg();
+        const q_minus = try self.freshReg();
+        const res = try self.freshReg();
+        try self.body.print("    {s} = div_s.{s} {s}, {s}\n", .{ q, sc.name(), lhs, rhs });
+        try self.body.print("    {s} = rem_s.{s} {s}, {s}\n", .{ rem, sc.name(), lhs, rhs });
+        try self.body.print("    {s} = cmp_ne.{s} {s}, 0\n", .{ rem_nz, sc.name(), rem });
+        try self.body.print("    {s} = xor.{s} {s}, {s}\n", .{ x, sc.name(), lhs, rhs });
+        try self.body.print("    {s} = cmp_lt_s.{s} {s}, 0\n", .{ neg_sign, sc.name(), x });
+        try self.body.print("    {s} = and.i8 {s}, {s}\n", .{ adj, rem_nz, neg_sign });
+        try self.body.print("    {s} = sub.{s} {s}, 1\n", .{ q_minus, sc.name(), q });
+        try self.body.print("    {s} = select.{s} {s}, {s}, {s}\n", .{ res, sc.name(), adj, q_minus, q });
+        return .{ .reg = try self.normalizeInt(res, ty) };
+    }
+
+    fn emitMod(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op"), ty: Type) !Val {
+        const sc = self.mod.classifyType(ty).scalar;
+        const lhs = (try self.resolveRef(bin.lhs)).expectReg();
+        const rhs = (try self.resolveRef(bin.rhs)).expectReg();
+        if (sc.isFloat()) {
+            // mod(a, b) = rem(a, b); if (rem < 0) rem + b else rem
+            const rval = (try self.callFloatMath2Reg(lhs, rhs, sc, "fmodf", "fmod")).expectReg();
+            const is_neg = try self.freshReg();
+            const sum = try self.freshReg();
+            const res = try self.freshReg();
+            try self.body.print("    {s} = fcmp_olt.{s} {s}, 0.0\n", .{ is_neg, sc.name(), rval });
+            try self.body.print("    {s} = fadd.{s} {s}, {s}\n", .{ sum, sc.name(), rval, rhs });
+            try self.body.print("    {s} = select.{s} {s}, {s}, {s}\n", .{ res, sc.name(), is_neg, sum, rval });
+            return .{ .reg = res };
+        }
+        if (!self.mod.isSignedInt(ty)) {
+            const r = try self.freshReg();
+            try self.body.print("    {s} = rem_u.{s} {s}, {s}\n", .{ r, sc.name(), lhs, rhs });
+            return .{ .reg = try self.normalizeInt(r, ty) };
+        }
+        // Signed Euclidean mod (rhs > 0): rem = lhs % rhs; if (rem < 0) rem + rhs else rem
+        const rem = try self.freshReg();
+        const is_neg = try self.freshReg();
+        const sum = try self.freshReg();
+        const res = try self.freshReg();
+        try self.body.print("    {s} = rem_s.{s} {s}, {s}\n", .{ rem, sc.name(), lhs, rhs });
+        try self.body.print("    {s} = cmp_lt_s.{s} {s}, 0\n", .{ is_neg, sc.name(), rem });
+        try self.body.print("    {s} = add.{s} {s}, {s}\n", .{ sum, sc.name(), rem, rhs });
+        try self.body.print("    {s} = select.{s} {s}, {s}, {s}\n", .{ res, sc.name(), is_neg, sum, rem });
+        return .{ .reg = try self.normalizeInt(res, ty) };
+    }
+
+    fn emitSatArith(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op"), ty: Type, kind: enum { add, sub, mul }) !Val {
+        const sc = self.mod.classifyType(ty).scalar;
+        const bits = self.mod.intBitWidth(ty);
+        const signed = self.mod.isSignedInt(ty);
+        const lhs = (try self.resolveRef(bin.lhs)).expectReg();
+        const rhs = (try self.resolveRef(bin.rhs)).expectReg();
+        const container_bits = sc.bitWidth(self.mod.ptr_bits);
+
+        const min_val: u128 = if (signed) (@as(u128, 1) << @intCast(bits - 1)) else 0;
+        const max_val: u128 = if (signed) ((@as(u128, 1) << @intCast(bits - 1)) - 1) else ((@as(u128, 1) << @intCast(bits)) - 1);
+
+        if (bits == container_bits) {
+            const val_r = try self.freshReg();
+            const ovf_r = try self.freshReg();
+            const op = switch (kind) {
+                .add => if (signed) "add_ovf_s" else "add_ovf_u",
+                .sub => if (signed) "sub_ovf_s" else "sub_ovf_u",
+                .mul => if (signed) "mul_ovf_s" else "mul_ovf_u",
+            };
+            try self.body.print("    {s}, {s} = {s}.{s} {s}, {s}\n", .{ val_r, ovf_r, op, sc.name(), lhs, rhs });
+            const sat_r = try self.freshReg();
+            if (!signed) {
+                const bound = if (kind == .sub) @as(u128, 0) else max_val;
+                const c = try self.freshReg();
+                try self.body.print("    {s} = const.{s} ", .{ c, sc.name() });
+                try self.body.writeU128Lit(bound);
+                try self.body.writeByte('\n');
+                try self.body.print("    {s} = select.{s} {s}, {s}, {s}\n", .{ sat_r, sc.name(), ovf_r, c, val_r });
+                return .{ .reg = sat_r };
+            }
+            // Signed saturation: determine sign of saturated result.
+            const cmin = try self.freshReg();
+            const cmax = try self.freshReg();
+            try self.body.print("    {s} = const.{s} ", .{ cmin, sc.name() });
+            try self.body.writeU128Lit(min_val);
+            try self.body.writeByte('\n');
+            try self.body.print("    {s} = const.{s} ", .{ cmax, sc.name() });
+            try self.body.writeU128Lit(max_val);
+            try self.body.writeByte('\n');
+
+            const is_neg_ovf = try self.freshReg();
+            switch (kind) {
+                .add, .sub => {
+                    // For signed add/sub overflow, result wrapped sign is opposite of true sign:
+                    // if wrapped result >= 0, true result was negative -> min_val.
+                    try self.body.print("    {s} = cmp_ge_s.{s} {s}, 0\n", .{ is_neg_ovf, sc.name(), val_r });
+                },
+                .mul => {
+                    const x = try self.freshReg();
+                    try self.body.print("    {s} = xor.{s} {s}, {s}\n", .{ x, sc.name(), lhs, rhs });
+                    try self.body.print("    {s} = cmp_lt_s.{s} {s}, 0\n", .{ is_neg_ovf, sc.name(), x });
+                },
+            }
+            const clamped = try self.freshReg();
+            try self.body.print("    {s} = select.{s} {s}, {s}, {s}\n", .{ clamped, sc.name(), is_neg_ovf, cmin, cmax });
+            try self.body.print("    {s} = select.{s} {s}, {s}, {s}\n", .{ sat_r, sc.name(), ovf_r, clamped, val_r });
+            return .{ .reg = sat_r };
+        }
+
+        // Non-power-of-two width (bits < container_bits): compute in wider container and clamp!
+        const wide_sc: ScalarTy = if (container_bits < 128 and kind == .mul) ScalarTy.intForBits(@as(u64, bits) * 2) else sc;
+        const wl = try self.coerceIntScalar(lhs, sc, wide_sc, signed);
+        const wr = try self.coerceIntScalar(rhs, sc, wide_sc, signed);
+        const raw = try self.freshReg();
+        const op = switch (kind) {
+            .add => "add",
+            .sub => "sub",
+            .mul => "mul",
+        };
+        try self.body.print("    {s} = {s}.{s} {s}, {s}\n", .{ raw, op, wide_sc.name(), wl, wr });
+        const cmin = try self.freshReg();
+        const cmax = try self.freshReg();
+        const wide_bits = wide_sc.bitWidth(self.mod.ptr_bits);
+        const wide_mask: u128 = if (wide_bits >= 128) std.math.maxInt(u128) else ((@as(u128, 1) << @intCast(wide_bits)) - 1);
+        const wide_min: u128 = if (signed) (@as(u128, std.math.maxInt(u128)) << @intCast(bits - 1)) & wide_mask else 0;
+        try self.body.print("    {s} = const.{s} ", .{ cmin, wide_sc.name() });
+        try self.body.writeU128Lit(wide_min);
+        try self.body.writeByte('\n');
+        try self.body.print("    {s} = const.{s} ", .{ cmax, wide_sc.name() });
+        try self.body.writeU128Lit(max_val);
+        try self.body.writeByte('\n');
+
+        const cmp_lt = if (signed) "cmp_lt_s" else "cmp_lt_u";
+        const cmp_gt = if (signed) "cmp_gt_s" else "cmp_gt_u";
+        const too_lo = try self.freshReg();
+        const too_hi = try self.freshReg();
+        const cl1 = try self.freshReg();
+        const cl2 = try self.freshReg();
+        try self.body.print("    {s} = {s}.{s} {s}, {s}\n", .{ too_lo, cmp_lt, wide_sc.name(), raw, cmin });
+        try self.body.print("    {s} = select.{s} {s}, {s}, {s}\n", .{ cl1, wide_sc.name(), too_lo, cmin, raw });
+        try self.body.print("    {s} = {s}.{s} {s}, {s}\n", .{ too_hi, cmp_gt, wide_sc.name(), cl1, cmax });
+        try self.body.print("    {s} = select.{s} {s}, {s}, {s}\n", .{ cl2, wide_sc.name(), too_hi, cmax, cl1 });
+        const narrow = try self.coerceIntScalar(cl2, wide_sc, sc, signed);
+        return .{ .reg = try self.normalizeInt(narrow, ty) };
+    }
+
+    fn emitShlSat(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op"), ty: Type) !Val {
+        const sc = self.mod.classifyType(ty).scalar;
+        const bits = self.mod.intBitWidth(ty);
+        const signed = self.mod.isSignedInt(ty);
+        const lhs = (try self.resolveRef(bin.lhs)).expectReg();
+        const rhs_ty = self.air.typeOf(bin.rhs, self.ip);
+        const rhs_raw = (try self.resolveRef(bin.rhs)).expectReg();
+        const rhs = try self.coerceIntWidth(rhs_raw, rhs_ty, sc);
+
+        // If rhs >= bits or shifting out non-sign bits -> saturate.
+        const ge_w = try self.freshReg();
+        try self.body.print("    {s} = cmp_ge_u.{s} {s}, {d}\n", .{ ge_w, sc.name(), rhs, bits });
+        const shifted_raw = try self.freshReg();
+        try self.body.print("    {s} = shl.{s} {s}, {s}\n", .{ shifted_raw, sc.name(), lhs, rhs });
+        const shifted = try self.normalizeInt(shifted_raw, ty);
+        const back = try self.freshReg();
+        try self.body.print("    {s} = {s}.{s} {s}, {s}\n", .{ back, if (signed) "sar" else "shr", sc.name(), shifted, rhs });
+        const diff = try self.freshReg();
+        try self.body.print("    {s} = cmp_ne.{s} {s}, {s}\n", .{ diff, sc.name(), back, lhs });
+        const nz = try self.freshReg();
+        try self.body.print("    {s} = cmp_ne.{s} {s}, 0\n", .{ nz, sc.name(), lhs });
+        const ovf1 = try self.freshReg();
+        const ovf = try self.freshReg();
+        try self.body.print("    {s} = or.i8 {s}, {s}\n", .{ ovf1, ge_w, diff });
+        try self.body.print("    {s} = and.i8 {s}, {s}\n", .{ ovf, ovf1, nz });
+
+        const max_val: u128 = if (signed) ((@as(u128, 1) << @intCast(bits - 1)) - 1) else ((@as(u128, 1) << @intCast(bits)) - 1);
+        const cmax = try self.freshReg();
+        try self.body.print("    {s} = const.{s} ", .{ cmax, sc.name() });
+        try self.body.writeU128Lit(max_val);
+        try self.body.writeByte('\n');
+
+        const sat_val = if (signed) blk: {
+            const min_val: u128 = (@as(u128, 1) << @intCast(bits - 1));
+            const cmin_raw = try self.freshReg();
+            try self.body.print("    {s} = const.{s} ", .{ cmin_raw, sc.name() });
+            try self.body.writeU128Lit(min_val);
+            try self.body.writeByte('\n');
+            const cmin = try self.normalizeInt(cmin_raw, ty);
+            const is_neg = try self.freshReg();
+            const sv = try self.freshReg();
+            try self.body.print("    {s} = cmp_lt_s.{s} {s}, 0\n", .{ is_neg, sc.name(), lhs });
+            try self.body.print("    {s} = select.{s} {s}, {s}, {s}\n", .{ sv, sc.name(), is_neg, cmin, cmax });
+            break :blk sv;
+        } else cmax;
+
+        const res = try self.freshReg();
+        try self.body.print("    {s} = select.{s} {s}, {s}, {s}\n", .{ res, sc.name(), ovf, sat_val, shifted });
+        return .{ .reg = res };
+    }
+
+    fn emitOverflowOp(self: *FuncGen, ty_pl: @FieldType(Air.Inst.Data, "ty_pl"), tuple_ty: Type, kind: enum { add, sub, mul }) !Val {
+        const bin = self.air.extraData(Air.Bin, ty_pl.payload).data;
+        const op_ty = self.air.typeOf(bin.lhs, self.ip);
+        const sc = self.mod.classifyType(op_ty).scalar;
+        const bits = self.mod.intBitWidth(op_ty);
+        const signed = self.mod.isSignedInt(op_ty);
+        const container_bits = sc.bitWidth(self.mod.ptr_bits);
+        const lhs = (try self.resolveRef(bin.lhs)).expectReg();
+        const rhs = (try self.resolveRef(bin.rhs)).expectReg();
+
+        var val_r: []const u8 = undefined;
+        var ovf_r: []const u8 = undefined;
+
+        if (bits == container_bits) {
+            val_r = try self.freshReg();
+            ovf_r = try self.freshReg();
+            const op = switch (kind) {
+                .add => if (signed) "add_ovf_s" else "add_ovf_u",
+                .sub => if (signed) "sub_ovf_s" else "sub_ovf_u",
+                .mul => if (signed) "mul_ovf_s" else "mul_ovf_u",
+            };
+            try self.body.print("    {s}, {s} = {s}.{s} {s}, {s}\n", .{ val_r, ovf_r, op, sc.name(), lhs, rhs });
+        } else {
+            // Compute in wider width if mul, else container width; compare full result vs normalized.
+            const wide_sc: ScalarTy = if (container_bits < 128 and kind == .mul) ScalarTy.intForBits(@as(u64, bits) * 2) else sc;
+            const wl = try self.coerceIntScalar(lhs, sc, wide_sc, signed);
+            const wr = try self.coerceIntScalar(rhs, sc, wide_sc, signed);
+            const full = try self.freshReg();
+            const op = switch (kind) {
+                .add => "add",
+                .sub => "sub",
+                .mul => "mul",
+            };
+            try self.body.print("    {s} = {s}.{s} {s}, {s}\n", .{ full, op, wide_sc.name(), wl, wr });
+            const trunc_r = try self.coerceIntScalar(full, wide_sc, sc, signed);
+            val_r = try self.normalizeInt(trunc_r, op_ty);
+            const back_wide = try self.coerceIntScalar(val_r, sc, wide_sc, signed);
+            ovf_r = try self.freshReg();
+            try self.body.print("    {s} = cmp_ne.{s} {s}, {s}\n", .{ ovf_r, wide_sc.name(), full, back_wide });
+        }
+
+        // Pack into result tuple `{ T, u1 }` in memory.
+        const slot = try self.emitEntryAlloca(tuple_ty.abiSize(self.zcu), self.mod.getAlignBytes(tuple_ty));
+        const off0 = tuple_ty.structFieldOffset(0, self.zcu);
+        const off1 = tuple_ty.structFieldOffset(1, self.zcu);
+        const p0 = try self.emitPtrOffset(slot, off0);
+        const p1 = try self.emitPtrOffset(slot, off1);
+        try self.body.print("    store.{s} {s}, {s}, align {d}\n", .{ sc.name(), val_r, p0, self.mod.getAlignBytes(op_ty) });
+        try self.body.print("    store.i8 {s}, {s}, align 1\n", .{ ovf_r, p1 });
+        return .{ .reg = slot };
+    }
+
+    fn emitShlOverflow(self: *FuncGen, ty_pl: @FieldType(Air.Inst.Data, "ty_pl"), tuple_ty: Type) !Val {
+        const bin = self.air.extraData(Air.Bin, ty_pl.payload).data;
+        const op_ty = self.air.typeOf(bin.lhs, self.ip);
+        const rhs_ty = self.air.typeOf(bin.rhs, self.ip);
+        const sc = self.mod.classifyType(op_ty).scalar;
+        const bits = self.mod.intBitWidth(op_ty);
+        const signed = self.mod.isSignedInt(op_ty);
+        const lhs = (try self.resolveRef(bin.lhs)).expectReg();
+        const rhs_raw = (try self.resolveRef(bin.rhs)).expectReg();
+        const rhs = try self.coerceIntWidth(rhs_raw, rhs_ty, sc);
+
+        const shifted_raw = try self.freshReg();
+        try self.body.print("    {s} = shl.{s} {s}, {s}\n", .{ shifted_raw, sc.name(), lhs, rhs });
+        const shifted = try self.normalizeInt(shifted_raw, op_ty);
+        const back = try self.freshReg();
+        try self.body.print("    {s} = {s}.{s} {s}, {s}\n", .{ back, if (signed) "sar" else "shr", sc.name(), shifted, rhs });
+        const ovf = try self.freshReg();
+        try self.body.print("    {s} = cmp_ne.{s} {s}, {s}\n", .{ ovf, sc.name(), back, lhs });
+        const ge_w = try self.freshReg();
+        try self.body.print("    {s} = cmp_ge_u.{s} {s}, {d}\n", .{ ge_w, sc.name(), rhs, bits });
+        const nz = try self.freshReg();
+        try self.body.print("    {s} = cmp_ne.{s} {s}, 0\n", .{ nz, sc.name(), lhs });
+        const ovf_hi = try self.freshReg();
+        const ovf_final = try self.freshReg();
+        try self.body.print("    {s} = and.i8 {s}, {s}\n", .{ ovf_hi, ge_w, nz });
+        try self.body.print("    {s} = or.i8 {s}, {s}\n", .{ ovf_final, ovf, ovf_hi });
+
+        const slot = try self.emitEntryAlloca(tuple_ty.abiSize(self.zcu), self.mod.getAlignBytes(tuple_ty));
+        const off0 = tuple_ty.structFieldOffset(0, self.zcu);
+        const off1 = tuple_ty.structFieldOffset(1, self.zcu);
+        const p0 = try self.emitPtrOffset(slot, off0);
+        const p1 = try self.emitPtrOffset(slot, off1);
+        try self.body.print("    store.{s} {s}, {s}, align {d}\n", .{ sc.name(), shifted, p0, self.mod.getAlignBytes(op_ty) });
+        try self.body.print("    store.i8 {s}, {s}, align 1\n", .{ ovf_final, p1 });
+        return .{ .reg = slot };
+    }
+
+    fn emitMinMax(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op"), ty: Type, is_min: bool) !Val {
+        const sc = self.mod.classifyType(ty).scalar;
+        const lhs = (try self.resolveRef(bin.lhs)).expectReg();
+        const rhs = (try self.resolveRef(bin.rhs)).expectReg();
+        const c = try self.freshReg();
+        const r = try self.freshReg();
+        if (sc.isFloat()) {
+            const cmp_op = if (is_min) "fcmp_olt" else "fcmp_ogt";
+            try self.body.print("    {s} = {s}.{s} {s}, {s}\n", .{ c, cmp_op, sc.name(), lhs, rhs });
+        } else {
+            const signed = self.mod.isSignedInt(ty);
+            const cmp_op = if (is_min)
+                (if (signed) "cmp_lt_s" else "cmp_lt_u")
+            else
+                (if (signed) "cmp_gt_s" else "cmp_gt_u");
+            try self.body.print("    {s} = {s}.{s} {s}, {s}\n", .{ c, cmp_op, sc.name(), lhs, rhs });
+        }
+        try self.body.print("    {s} = select.{s} {s}, {s}, {s}\n", .{ r, sc.name(), c, lhs, rhs });
+        return .{ .reg = r };
+    }
+
+    fn emitNeg(self: *FuncGen, operand: Air.Inst.Ref, ty: Type) !Val {
+        const sc = self.mod.classifyType(ty).scalar;
+        const v = (try self.resolveRef(operand)).expectReg();
+        const r = try self.freshReg();
+        if (sc.isFloat()) {
+            try self.body.print("    {s} = fneg.{s} {s}\n", .{ r, sc.name(), v });
+            return .{ .reg = r };
+        }
+        try self.body.print("    {s} = sub.{s} 0, {s}\n", .{ r, sc.name(), v });
+        return .{ .reg = try self.normalizeInt(r, ty) };
+    }
+
+    fn emitAbs(self: *FuncGen, operand: Air.Inst.Ref, dst_ty: Type) !Val {
+        const src_ty = self.air.typeOf(operand, self.ip);
+        const src_sc = self.mod.classifyType(src_ty).scalar;
+        const dst_sc = self.mod.classifyType(dst_ty).scalar;
+        const v = (try self.resolveRef(operand)).expectReg();
+        if (src_sc.isFloat()) {
+            return self.callFloatMath1Reg(v, src_sc, "fabsf", "fabs");
+        }
+        const neg = try self.freshReg();
+        const is_neg = try self.freshReg();
+        const sel = try self.freshReg();
+        try self.body.print("    {s} = sub.{s} 0, {s}\n", .{ neg, src_sc.name(), v });
+        try self.body.print("    {s} = cmp_lt_s.{s} {s}, 0\n", .{ is_neg, src_sc.name(), v });
+        try self.body.print("    {s} = select.{s} {s}, {s}, {s}\n", .{ sel, src_sc.name(), is_neg, neg, v });
+        const coerced = try self.coerceIntScalar(sel, src_sc, dst_sc, false);
+        return .{ .reg = try self.normalizeInt(coerced, dst_ty) };
+    }
+
+    fn emitMulAdd(self: *FuncGen, pl_op: @FieldType(Air.Inst.Data, "pl_op"), ty: Type) !Val {
+        const bin = self.air.extraData(Air.Bin, pl_op.payload).data;
+        const sc = self.mod.classifyType(ty).scalar;
+        const a = (try self.resolveRef(bin.lhs)).expectReg();
+        const b = (try self.resolveRef(bin.rhs)).expectReg();
+        const c = (try self.resolveRef(pl_op.operand)).expectReg();
+        const p = try self.freshReg();
+        const r = try self.freshReg();
+        try self.body.print("    {s} = fmul.{s} {s}, {s}\n", .{ p, sc.name(), a, b });
+        try self.body.print("    {s} = fadd.{s} {s}, {s}\n", .{ r, sc.name(), p, c });
+        return .{ .reg = r };
+    }
+
+    fn emitBitwise(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op"), ty: Type, op: []const u8) !Val {
+        const sc = self.mod.classifyType(ty).scalar;
+        const lhs = (try self.resolveRef(bin.lhs)).expectReg();
+        const rhs = (try self.resolveRef(bin.rhs)).expectReg();
+        const r = try self.freshReg();
+        try self.body.print("    {s} = {s}.{s} {s}, {s}\n", .{ r, op, sc.name(), lhs, rhs });
+        return .{ .reg = try self.normalizeInt(r, ty) };
+    }
+
+    fn emitNot(self: *FuncGen, operand: Air.Inst.Ref, ty: Type) !Val {
+        const sc = self.mod.classifyType(ty).scalar;
+        const v = (try self.resolveRef(operand)).expectReg();
+        const r = try self.freshReg();
+        if (ty.zigTypeTag(self.zcu) == .bool) {
+            try self.body.print("    {s} = xor.i8 {s}, 1\n", .{ r, v });
+            return .{ .reg = r };
+        }
+        try self.body.print("    {s} = xor.{s} {s}, -1\n", .{ r, sc.name(), v });
+        return .{ .reg = try self.normalizeInt(r, ty) };
+    }
+
+    fn emitShift(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op"), ty: Type, dir: enum { shl, shr }) !Val {
+        const sc = self.mod.classifyType(ty).scalar;
+        const lhs = (try self.resolveRef(bin.lhs)).expectReg();
+        const rhs_ty = self.air.typeOf(bin.rhs, self.ip);
+        const rhs_raw = (try self.resolveRef(bin.rhs)).expectReg();
+        const rhs = try self.coerceIntWidth(rhs_raw, rhs_ty, sc);
+        const r = try self.freshReg();
+        const op = switch (dir) {
+            .shl => "shl",
+            .shr => if (self.mod.isSignedInt(ty)) "sar" else "shr",
+        };
+        try self.body.print("    {s} = {s}.{s} {s}, {s}\n", .{ r, op, sc.name(), lhs, rhs });
+        return .{ .reg = try self.normalizeInt(r, ty) };
+    }
+
+    fn emitBitCount(self: *FuncGen, operand: Air.Inst.Ref, dst_ty: Type, kind: enum { clz, ctz, popcnt }) !Val {
+        const src_ty = self.air.typeOf(operand, self.ip);
+        const src_sc = self.mod.classifyType(src_ty).scalar;
+        const dst_sc = self.mod.classifyType(dst_ty).scalar;
+        const bits = self.mod.intBitWidth(src_ty);
+        const container_bits = src_sc.bitWidth(self.mod.ptr_bits);
+        var v = (try self.resolveRef(operand)).expectReg();
+
+        // Ensure high padding bits are 0 for non-pow2 unsigned/signed widths.
+        if (bits < container_bits) {
+            v = try self.maskUnsigned(v, src_sc, bits);
+        }
+
+        const raw = try self.freshReg();
+        switch (kind) {
+            .clz => {
+                try self.body.print("    {s} = clz.{s} {s}\n", .{ raw, src_sc.name(), v });
+                const adj = if (bits < container_bits) blk: {
+                    const diff = container_bits - bits;
+                    const s = try self.freshReg();
+                    try self.body.print("    {s} = sub.{s} {s}, {d}\n", .{ s, src_sc.name(), raw, diff });
+                    break :blk s;
+                } else raw;
+                const coerced = try self.coerceIntScalar(adj, src_sc, dst_sc, false);
+                return .{ .reg = try self.normalizeInt(coerced, dst_ty) };
+            },
+            .ctz => {
+                if (bits < container_bits) {
+                    // Set bit `bits` so ctz stops at `bits` when input is 0!
+                    const bit_hi = try self.freshReg();
+                    const or_v = try self.freshReg();
+                    try self.body.print("    {s} = const.{s} ", .{ bit_hi, src_sc.name() });
+                    try self.body.writeU128Lit(@as(u128, 1) << @intCast(bits));
+                    try self.body.writeByte('\n');
+                    try self.body.print("    {s} = or.{s} {s}, {s}\n", .{ or_v, src_sc.name(), v, bit_hi });
+                    try self.body.print("    {s} = ctz.{s} {s}\n", .{ raw, src_sc.name(), or_v });
+                } else {
+                    try self.body.print("    {s} = ctz.{s} {s}\n", .{ raw, src_sc.name(), v });
+                }
+                const coerced = try self.coerceIntScalar(raw, src_sc, dst_sc, false);
+                return .{ .reg = try self.normalizeInt(coerced, dst_ty) };
+            },
+            .popcnt => {
+                try self.body.print("    {s} = popcnt.{s} {s}\n", .{ raw, src_sc.name(), v });
+                const coerced = try self.coerceIntScalar(raw, src_sc, dst_sc, false);
+                return .{ .reg = try self.normalizeInt(coerced, dst_ty) };
+            },
+        }
+    }
+
+    fn emitByteSwap(self: *FuncGen, operand: Air.Inst.Ref, ty: Type) !Val {
+        const sc = self.mod.classifyType(ty).scalar;
+        const bits = self.mod.intBitWidth(ty);
+        const v = (try self.resolveRef(operand)).expectReg();
+        if (bits <= 8) return .{ .reg = v };
+        const container_bits = sc.bitWidth(self.mod.ptr_bits);
+        const r = try self.freshReg();
+        try self.body.print("    {s} = bswap.{s} {s}\n", .{ r, sc.name(), v });
+        if (bits < container_bits) {
+            const shifted = try self.freshReg();
+            try self.body.print("    {s} = shr.{s} {s}, {d}\n", .{ shifted, sc.name(), r, container_bits - bits });
+            return .{ .reg = try self.normalizeInt(shifted, ty) };
+        }
+        return .{ .reg = r };
+    }
+
+    fn emitBitReverse(self: *FuncGen, operand: Air.Inst.Ref, ty: Type) !Val {
+        const sc = self.mod.classifyType(ty).scalar;
+        const bits = self.mod.intBitWidth(ty);
+        const v = (try self.resolveRef(operand)).expectReg();
+        if (bits <= 1) return .{ .reg = v };
+        // Portable bit-reversal loop in PIR (works for any width 2..128!).
+        const loop_hdr = try self.freshBlock("bitrev");
+        const loop_body = try self.freshBlock("bitrev_b");
+        const loop_exit = try self.freshBlock("bitrev_e");
+        const r_in = try self.freshReg();
+        const r_out = try self.freshReg();
+        const r_i = try self.freshReg();
+        const r_res = try self.freshReg();
+        try self.body.print("    jmp {s}({s}, 0, 0)\n", .{ loop_hdr, v });
+        try self.body.print("\n{s}({s}: {s}, {s}: {s}, {s}: i32):\n", .{
+            loop_hdr, r_in, sc.name(), r_out, sc.name(), r_i,
+        });
+        const done = try self.freshReg();
+        try self.body.print("    {s} = cmp_ge_u.i32 {s}, {d}\n", .{ done, r_i, bits });
+        try self.body.print("    br {s}, {s}({s}), {s}\n", .{ done, loop_exit, r_out, loop_body });
+
+        try self.startBlock(loop_body);
+        const bit = try self.freshReg();
+        const out_sh = try self.freshReg();
+        const out_nx = try self.freshReg();
+        const in_nx = try self.freshReg();
+        const i_nx = try self.freshReg();
+        try self.body.print("    {s} = and.{s} {s}, 1\n", .{ bit, sc.name(), r_in });
+        try self.body.print("    {s} = shl.{s} {s}, 1\n", .{ out_sh, sc.name(), r_out });
+        try self.body.print("    {s} = or.{s} {s}, {s}\n", .{ out_nx, sc.name(), out_sh, bit });
+        try self.body.print("    {s} = shr.{s} {s}, 1\n", .{ in_nx, sc.name(), r_in });
+        try self.body.print("    {s} = add.i32 {s}, 1\n", .{ i_nx, r_i });
+        try self.body.print("    jmp {s}({s}, {s}, {s})\n", .{ loop_hdr, in_nx, out_nx, i_nx });
+
+        try self.startBlockWithParam(loop_exit, r_res, sc);
+        return .{ .reg = try self.normalizeInt(r_res, ty) };
+    }
+
+    fn emitFloatMath1(self: *FuncGen, operand: Air.Inst.Ref, ty: Type, fn32: []const u8, fn64: []const u8) !Val {
+        const sc = self.mod.classifyType(ty).scalar;
+        const v = (try self.resolveRef(operand)).expectReg();
+        return self.callFloatMath1Reg(v, sc, fn32, fn64);
+    }
+
+    fn callFloatMath1Reg(self: *FuncGen, v: []const u8, sc: ScalarTy, fn32: []const u8, fn64: []const u8) !Val {
+        const fname = if (sc == .f32) fn32 else fn64;
+        const decl = try std.fmt.allocPrint(self.arena, "extern func @{s}(%x: {s}) -> {s} cc \"c\"", .{
+            fname, sc.name(), sc.name(),
+        });
+        try self.mod.registerHelperExtern(fname, decl);
+        const r = try self.freshReg();
+        try self.body.print("    {s} = call @{s}({s})\n", .{ r, fname, v });
+        return .{ .reg = r };
+    }
+
+    fn callFloatMath2Reg(self: *FuncGen, a: []const u8, b: []const u8, sc: ScalarTy, fn32: []const u8, fn64: []const u8) !Val {
+        const fname = if (sc == .f32) fn32 else fn64;
+        const decl = try std.fmt.allocPrint(self.arena, "extern func @{s}(%a: {s}, %b: {s}) -> {s} cc \"c\"", .{
+            fname, sc.name(), sc.name(), sc.name(),
+        });
+        try self.mod.registerHelperExtern(fname, decl);
+        const r = try self.freshReg();
+        try self.body.print("    {s} = call @{s}({s}, {s})\n", .{ r, fname, a, b });
+        return .{ .reg = r };
+    }
+
+    fn emitCmp(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op"), op: std.math.CompareOperator) !Val {
+        const op_ty = self.air.typeOf(bin.lhs, self.ip);
+        const rep = self.mod.classifyType(op_ty);
+        if (rep == .none) {
+            const r = try self.freshReg();
+            const lit: u8 = switch (op) {
+                .eq, .lte, .gte => 1,
+                .neq, .lt, .gt => 0,
+            };
+            try self.body.print("    {s} = const.i8 {d}\n", .{ r, lit });
+            return .{ .reg = r };
+        }
+        const lhs = (try self.resolveRef(bin.lhs)).expectReg();
+        const rhs = (try self.resolveRef(bin.rhs)).expectReg();
+        const sc = rep.scalar;
+        const r = try self.freshReg();
+
+        if (sc.isFloat()) {
+            const fop = switch (op) {
+                .eq => "fcmp_oeq",
+                .neq => "fcmp_une",
+                .lt => "fcmp_olt",
+                .lte => "fcmp_ole",
+                .gt => "fcmp_ogt",
+                .gte => "fcmp_oge",
+            };
+            try self.body.print("    {s} = {s}.{s} {s}, {s}\n", .{ r, fop, sc.name(), lhs, rhs });
+            return .{ .reg = r };
+        }
+        if (sc == .ptr) {
+            const pop = switch (op) {
+                .eq => "cmp_eq",
+                .neq => "cmp_ne",
+                .lt => "cmp_lt_u",
+                .lte => "cmp_le_u",
+                .gt => "cmp_gt_u",
+                .gte => "cmp_ge_u",
+            };
+            try self.body.print("    {s} = {s}.ptr {s}, {s}\n", .{ r, pop, lhs, rhs });
+            return .{ .reg = r };
+        }
+        const signed = self.mod.isSignedInt(op_ty);
+        const iop = switch (op) {
+            .eq => "cmp_eq",
+            .neq => "cmp_ne",
+            .lt => if (signed) "cmp_lt_s" else "cmp_lt_u",
+            .lte => if (signed) "cmp_le_s" else "cmp_le_u",
+            .gt => if (signed) "cmp_gt_s" else "cmp_gt_u",
+            .gte => if (signed) "cmp_ge_s" else "cmp_ge_u",
+        };
+        try self.body.print("    {s} = {s}.{s} {s}, {s}\n", .{ r, iop, sc.name(), lhs, rhs });
+        return .{ .reg = r };
+    }
+
+    fn emitSelect(self: *FuncGen, pl_op: @FieldType(Air.Inst.Data, "pl_op"), ty: Type) !Val {
+        const rep = self.mod.classifyType(ty);
+        if (rep == .none) return .none;
+        const bin = self.air.extraData(Air.Bin, pl_op.payload).data;
+        const cond = (try self.resolveRef(pl_op.operand)).expectReg();
+        const tv = (try self.resolveRef(bin.lhs)).expectReg();
+        const fv = (try self.resolveRef(bin.rhs)).expectReg();
+        const r = try self.freshReg();
+        const sel_ty: ScalarTy = switch (rep) {
+            .none => unreachable,
+            .scalar => |s| s,
+            .aggregate => .ptr,
+        };
+        try self.body.print("    {s} = select.{s} {s}, {s}, {s}\n", .{ r, sel_ty.name(), cond, tv, fv });
+        return .{ .reg = r };
+    }
+
+    // =========================================================================
+    // Casts & Conversions
+    // =========================================================================
+
+    fn emitBitCast(self: *FuncGen, operand: Air.Inst.Ref, dst_ty: Type) !Val {
+        const src_ty = self.air.typeOf(operand, self.ip);
+        const src_rep = self.mod.classifyType(src_ty);
+        const dst_rep = self.mod.classifyType(dst_ty);
+        if (dst_rep == .none) return .none;
+        if (src_rep == .none) {
+            const dst = try self.emitEntryAlloca(dst_ty.abiSize(self.zcu), self.mod.getAlignBytes(dst_ty));
+            return .{ .reg = dst };
+        }
+        const v = (try self.resolveRef(operand)).expectReg();
+
+        switch (src_rep) {
+            .scalar => |src_sc| switch (dst_rep) {
+                .scalar => |dst_sc| {
+                    if (src_sc == dst_sc) {
+                        return .{ .reg = try self.normalizeInt(v, dst_ty) };
+                    }
+                    if (src_sc == .ptr and dst_sc.isInt()) {
+                        const r = try self.freshReg();
+                        try self.body.print("    {s} = ptrtoint.{s} {s}\n", .{ r, dst_sc.name(), v });
+                        return .{ .reg = try self.normalizeInt(r, dst_ty) };
+                    }
+                    if (src_sc.isInt() and dst_sc == .ptr) {
+                        const p = try self.coerceIntScalar(v, src_sc, self.mod.ptr_int_ty, false);
+                        const r = try self.freshReg();
+                        try self.body.print("    {s} = inttoptr.ptr {s}\n", .{ r, p });
+                        return .{ .reg = r };
+                    }
+                    if (src_sc.bitWidth(self.mod.ptr_bits) == dst_sc.bitWidth(self.mod.ptr_bits)) {
+                        const r = try self.freshReg();
+                        try self.body.print("    {s} = bitcast.{s} {s}\n", .{ r, dst_sc.name(), v });
+                        return .{ .reg = try self.normalizeInt(r, dst_ty) };
+                    }
+                    // Fallback through memory slot when container widths differ (e.g., packed int widths).
+                    const sz = @max(src_ty.abiSize(self.zcu), dst_ty.abiSize(self.zcu));
+                    const al = @max(self.mod.getAlignBytes(src_ty), self.mod.getAlignBytes(dst_ty));
+                    const slot = try self.emitEntryAlloca(sz, al);
+                    try self.body.print("    store.{s} {s}, {s}, align {d}\n", .{ src_sc.name(), v, slot, al });
+                    const r = try self.freshReg();
+                    try self.body.print("    {s} = load.{s} {s}, align {d}\n", .{ r, dst_sc.name(), slot, al });
+                    return .{ .reg = try self.normalizeInt(r, dst_ty) };
+                },
+                .aggregate => {
+                    const sz = @max(src_ty.abiSize(self.zcu), dst_ty.abiSize(self.zcu));
+                    const al = @max(self.mod.getAlignBytes(src_ty), self.mod.getAlignBytes(dst_ty));
+                    const slot = try self.emitEntryAlloca(sz, al);
+                    try self.body.print("    store.{s} {s}, {s}, align {d}\n", .{ src_sc.name(), v, slot, al });
+                    return .{ .reg = slot };
+                },
+                .none => return .none,
+            },
+            .aggregate => switch (dst_rep) {
+                .scalar => |dst_sc| {
+                    const r = try self.freshReg();
+                    try self.body.print("    {s} = load.{s} {s}, align 1\n", .{ r, dst_sc.name(), v });
+                    return .{ .reg = try self.normalizeInt(r, dst_ty) };
+                },
+                .aggregate => {
+                    const sz = dst_ty.abiSize(self.zcu);
+                    const al = self.mod.getAlignBytes(dst_ty);
+                    const slot = try self.emitEntryAlloca(sz, al);
+                    try self.emitMemcpy(slot, v, @min(sz, src_ty.abiSize(self.zcu)), 1);
+                    return .{ .reg = slot };
+                },
+                .none => return .none,
+            },
+            .none => unreachable,
+        }
+    }
+
+    fn emitPtrFromInt(self: *FuncGen, operand: Air.Inst.Ref) !Val {
+        const src_ty = self.air.typeOf(operand, self.ip);
+        const v = (try self.resolveRef(operand)).expectReg();
+        const pi = try self.coerceIntWidth(v, src_ty, self.mod.ptr_int_ty);
+        const r = try self.freshReg();
+        try self.body.print("    {s} = inttoptr.ptr {s}\n", .{ r, pi });
+        return .{ .reg = r };
+    }
+
+    fn emitIntFromPtr(self: *FuncGen, operand: Air.Inst.Ref, dst_ty: Type) !Val {
+        const v = (try self.resolveRef(operand)).expectReg();
+        const dst_sc = self.mod.classifyType(dst_ty).scalar;
+        const pi = try self.freshReg();
+        try self.body.print("    {s} = ptrtoint.{s} {s}\n", .{ pi, self.mod.ptr_int_ty.name(), v });
+        const coerced = try self.coerceIntScalar(pi, self.mod.ptr_int_ty, dst_sc, false);
+        return .{ .reg = try self.normalizeInt(coerced, dst_ty) };
+    }
+
+    fn emitIntCast(self: *FuncGen, operand: Air.Inst.Ref, dst_ty: Type) !Val {
+        const dst_rep = self.mod.classifyType(dst_ty);
+        if (dst_rep == .none) return .none;
+        const src_ty = self.air.typeOf(operand, self.ip);
+        const src_rep = self.mod.classifyType(src_ty);
+        const dst_sc = dst_rep.scalar;
+        if (src_rep == .none) {
+            const r = try self.freshReg();
+            try self.body.print("    {s} = const.{s} 0\n", .{ r, dst_sc.name() });
+            return .{ .reg = r };
+        }
+        const v = (try self.resolveRef(operand)).expectReg();
+        const coerced = try self.coerceIntWidth(v, src_ty, dst_sc);
+        return .{ .reg = try self.normalizeInt(coerced, dst_ty) };
+    }
+
+    fn emitFpConv(self: *FuncGen, operand: Air.Inst.Ref, dst_ty: Type, op: []const u8) !Val {
+        const dst_sc = self.mod.classifyType(dst_ty).scalar;
+        const v = (try self.resolveRef(operand)).expectReg();
+        const src_ty = self.air.typeOf(operand, self.ip);
+        const src_sc = self.mod.classifyType(src_ty).scalar;
+        if (src_sc == dst_sc) return .{ .reg = v };
+        const r = try self.freshReg();
+        try self.body.print("    {s} = {s}.{s} {s}\n", .{ r, op, dst_sc.name(), v });
+        return .{ .reg = r };
+    }
+
+    fn emitIntFromFloat(self: *FuncGen, operand: Air.Inst.Ref, dst_ty: Type) !Val {
+        const dst_rep = self.mod.classifyType(dst_ty);
+        if (dst_rep == .none) return .none;
+        const dst_sc = dst_rep.scalar;
+        const v = (try self.resolveRef(operand)).expectReg();
+        const signed = self.mod.isSignedInt(dst_ty);
+        const op = if (signed) "fptosi" else "fptoui";
+        const r = try self.freshReg();
+        try self.body.print("    {s} = {s}.{s} {s}\n", .{ r, op, dst_sc.name(), v });
+        return .{ .reg = try self.normalizeInt(r, dst_ty) };
+    }
+
+    fn emitFloatFromInt(self: *FuncGen, operand: Air.Inst.Ref, dst_ty: Type) !Val {
+        const dst_sc = self.mod.classifyType(dst_ty).scalar;
+        const src_ty = self.air.typeOf(operand, self.ip);
+        const v = (try self.resolveRef(operand)).expectReg();
+        const signed = self.mod.isSignedInt(src_ty);
+        const op = if (signed) "sitofp" else "uitofp";
+        const r = try self.freshReg();
+        try self.body.print("    {s} = {s}.{s} {s}\n", .{ r, op, dst_sc.name(), v });
+        return .{ .reg = r };
+    }
+
+    // =========================================================================
+    // Pointers, Structs, Slices, Arrays, Unions, Optionals, Errors
+    // =========================================================================
+
+    fn mulByConstPtrInt(self: *FuncGen, reg: []const u8, factor: u64) ![]const u8 {
+        if (factor == 1) return reg;
+        const r = try self.freshReg();
+        try self.body.print("    {s} = mul.{s} {s}, {d}\n", .{ r, self.mod.ptr_int_ty.name(), reg, factor });
+        return r;
+    }
+
+    fn emitPtrAddSub(self: *FuncGen, ty_pl: @FieldType(Air.Inst.Data, "ty_pl"), is_sub: bool) !Val {
+        const bin = self.air.extraData(Air.Bin, ty_pl.payload).data;
+        const ptr_ty = ty_pl.ty;
+        const elem_sz = ptr_ty.childType(self.zcu).abiSize(self.zcu);
+        const base = (try self.resolveRef(bin.lhs)).expectReg();
+        if (elem_sz == 0) return .{ .reg = base };
+        const idx_ty = self.air.typeOf(bin.rhs, self.ip);
+        const idx_raw = (try self.resolveRef(bin.rhs)).expectReg();
+        var off = try self.coerceIntWidth(idx_raw, idx_ty, self.mod.ptr_int_ty);
+        off = try self.mulByConstPtrInt(off, elem_sz);
+        if (is_sub) {
+            const neg = try self.freshReg();
+            try self.body.print("    {s} = sub.{s} 0, {s}\n", .{ neg, self.mod.ptr_int_ty.name(), off });
+            off = neg;
+        }
+        const r = try self.freshReg();
+        try self.body.print("    {s} = ptr_add.{s} {s}, {s}\n", .{ r, self.mod.ptr_int_ty.name(), base, off });
+        return .{ .reg = r };
+    }
+
+    fn emitPtrElemPtr(self: *FuncGen, ty_pl: @FieldType(Air.Inst.Data, "ty_pl")) !Val {
+        const bin = self.air.extraData(Air.Bin, ty_pl.payload).data;
+        const ptr_ty = self.air.typeOf(bin.lhs, self.ip);
+        const child = ptr_ty.childType(self.zcu);
+        const elem_ty = switch (child.zigTypeTag(self.zcu)) {
+            .array, .vector => child.childType(self.zcu),
+            else => child,
+        };
+        const elem_sz = elem_ty.abiSize(self.zcu);
+        const base = (try self.resolveRef(bin.lhs)).expectReg();
+        if (elem_sz == 0) return .{ .reg = base };
+        const idx_ty = self.air.typeOf(bin.rhs, self.ip);
+        const idx_raw = (try self.resolveRef(bin.rhs)).expectReg();
+        const idx = try self.coerceIntWidth(idx_raw, idx_ty, self.mod.ptr_int_ty);
+        const off = try self.mulByConstPtrInt(idx, elem_sz);
+        const r = try self.freshReg();
+        try self.body.print("    {s} = ptr_add.{s} {s}, {s}\n", .{ r, self.mod.ptr_int_ty.name(), base, off });
+        return .{ .reg = r };
+    }
+
+    fn emitSliceElemPtr(self: *FuncGen, ty_pl: @FieldType(Air.Inst.Data, "ty_pl")) !Val {
+        const bin = self.air.extraData(Air.Bin, ty_pl.payload).data;
+        const slice_ty = self.air.typeOf(bin.lhs, self.ip);
+        const elem_sz = slice_ty.childType(self.zcu).abiSize(self.zcu);
+        const sl = (try self.resolveRef(bin.lhs)).expectReg();
+        const base = try self.loadSlicePtr(sl);
+        if (elem_sz == 0) return .{ .reg = base };
+        const idx_ty = self.air.typeOf(bin.rhs, self.ip);
+        const idx_raw = (try self.resolveRef(bin.rhs)).expectReg();
+        const idx = try self.coerceIntWidth(idx_raw, idx_ty, self.mod.ptr_int_ty);
+        const off = try self.mulByConstPtrInt(idx, elem_sz);
+        const r = try self.freshReg();
+        try self.body.print("    {s} = ptr_add.{s} {s}, {s}\n", .{ r, self.mod.ptr_int_ty.name(), base, off });
+        return .{ .reg = r };
+    }
+
+    fn emitSliceElemVal(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op"), elem_ty: Type) !Val {
+        const rep = self.mod.classifyType(elem_ty);
+        if (rep == .none) return .none;
+        const elem_sz = elem_ty.abiSize(self.zcu);
+        const sl = (try self.resolveRef(bin.lhs)).expectReg();
+        const base = try self.loadSlicePtr(sl);
+        const idx_ty = self.air.typeOf(bin.rhs, self.ip);
+        const idx_raw = (try self.resolveRef(bin.rhs)).expectReg();
+        const idx = try self.coerceIntWidth(idx_raw, idx_ty, self.mod.ptr_int_ty);
+        const off = try self.mulByConstPtrInt(idx, elem_sz);
+        const ep = try self.freshReg();
+        try self.body.print("    {s} = ptr_add.{s} {s}, {s}\n", .{ ep, self.mod.ptr_int_ty.name(), base, off });
+        return self.loadValueFromPtr(ep, elem_ty, self.mod.getAlignBytes(elem_ty));
+    }
+
+    fn emitArrayElemVal(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op"), elem_ty: Type) !Val {
+        const rep = self.mod.classifyType(elem_ty);
+        if (rep == .none) return .none;
+        const elem_sz = elem_ty.abiSize(self.zcu);
+        const arr_ptr = (try self.resolveRef(bin.lhs)).expectReg();
+        const idx_ty = self.air.typeOf(bin.rhs, self.ip);
+        const idx_raw = (try self.resolveRef(bin.rhs)).expectReg();
+        const idx = try self.coerceIntWidth(idx_raw, idx_ty, self.mod.ptr_int_ty);
+        const off = try self.mulByConstPtrInt(idx, elem_sz);
+        const ep = try self.freshReg();
+        try self.body.print("    {s} = ptr_add.{s} {s}, {s}\n", .{ ep, self.mod.ptr_int_ty.name(), arr_ptr, off });
+        return self.loadValueFromPtr(ep, elem_ty, self.mod.getAlignBytes(elem_ty));
+    }
+
+    fn emitVecElemVal(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op"), elem_ty: Type) !Val {
+        if (elem_ty.zigTypeTag(self.zcu) == .bool) {
+            const vec_ptr = (try self.resolveRef(bin.lhs)).expectReg();
+            const idx_ty = self.air.typeOf(bin.rhs, self.ip);
+            const idx_raw = (try self.resolveRef(bin.rhs)).expectReg();
+            const idx = try self.coerceIntWidth(idx_raw, idx_ty, self.mod.ptr_int_ty);
+            const byte_off = try self.freshReg();
+            const bit_off_w = try self.freshReg();
+            const bit_off = try self.freshReg();
+            const bp = try self.freshReg();
+            const b = try self.freshReg();
+            const sh = try self.freshReg();
+            const res = try self.freshReg();
+            try self.body.print("    {s} = shr.{s} {s}, 3\n", .{ byte_off, self.mod.ptr_int_ty.name(), idx });
+            try self.body.print("    {s} = and.{s} {s}, 7\n", .{ bit_off_w, self.mod.ptr_int_ty.name(), idx });
+            try self.body.print("    {s} = trunc.i8 {s}\n", .{ bit_off, bit_off_w });
+            try self.body.print("    {s} = ptr_add.{s} {s}, {s}\n", .{ bp, self.mod.ptr_int_ty.name(), vec_ptr, byte_off });
+            try self.body.print("    {s} = load.i8 {s}, align 1\n", .{ b, bp });
+            try self.body.print("    {s} = shr.i8 {s}, {s}\n", .{ sh, b, bit_off });
+            try self.body.print("    {s} = and.i8 {s}, 1\n", .{ res, sh });
+            return .{ .reg = res };
+        }
+        return self.emitArrayElemVal(bin, elem_ty);
+    }
+
+    fn emitVecStoreElem(self: *FuncGen, pl_op: @FieldType(Air.Inst.Data, "pl_op")) !Val {
+        const extra = self.air.extraData(Air.Bin, pl_op.payload).data;
+        const vec_ptr_ty = self.air.typeOf(pl_op.operand, self.ip);
+        const elem_ty = vec_ptr_ty.childType(self.zcu).childType(self.zcu);
+        const elem_sz = elem_ty.abiSize(self.zcu);
+        if (elem_sz == 0) return .none;
+        const vec_ptr = (try self.resolveRef(pl_op.operand)).expectReg();
+        const idx_ty = self.air.typeOf(extra.lhs, self.ip);
+        const idx_raw = (try self.resolveRef(extra.lhs)).expectReg();
+        const idx = try self.coerceIntWidth(idx_raw, idx_ty, self.mod.ptr_int_ty);
+        if (elem_ty.zigTypeTag(self.zcu) == .bool) {
+            const eval = (try self.resolveRef(extra.rhs)).expectReg();
+            const byte_off = try self.freshReg();
+            const bit_off_w = try self.freshReg();
+            const bit_off = try self.freshReg();
+            const bp = try self.freshReg();
+            const old_b = try self.freshReg();
+            const mask = try self.freshReg();
+            const inv_mask = try self.freshReg();
+            const cleared = try self.freshReg();
+            const bit1 = try self.freshReg();
+            const sh = try self.freshReg();
+            const new_b = try self.freshReg();
+            try self.body.print("    {s} = shr.{s} {s}, 3\n", .{ byte_off, self.mod.ptr_int_ty.name(), idx });
+            try self.body.print("    {s} = and.{s} {s}, 7\n", .{ bit_off_w, self.mod.ptr_int_ty.name(), idx });
+            try self.body.print("    {s} = trunc.i8 {s}\n", .{ bit_off, bit_off_w });
+            try self.body.print("    {s} = ptr_add.{s} {s}, {s}\n", .{ bp, self.mod.ptr_int_ty.name(), vec_ptr, byte_off });
+            try self.body.print("    {s} = load.i8 {s}, align 1\n", .{ old_b, bp });
+            try self.body.print("    {s} = shl.i8 1, {s}\n", .{ mask, bit_off });
+            try self.body.print("    {s} = xor.i8 {s}, -1\n", .{ inv_mask, mask });
+            try self.body.print("    {s} = and.i8 {s}, {s}\n", .{ cleared, old_b, inv_mask });
+            try self.body.print("    {s} = and.i8 {s}, 1\n", .{ bit1, eval });
+            try self.body.print("    {s} = shl.i8 {s}, {s}\n", .{ sh, bit1, bit_off });
+            try self.body.print("    {s} = or.i8 {s}, {s}\n", .{ new_b, cleared, sh });
+            try self.body.print("    store.i8 {s}, {s}, align 1\n", .{ new_b, bp });
+            return .none;
+        }
+        const off = try self.mulByConstPtrInt(idx, elem_sz);
+        const ep = try self.freshReg();
+        try self.body.print("    {s} = ptr_add.{s} {s}, {s}\n", .{ ep, self.mod.ptr_int_ty.name(), vec_ptr, off });
+        const eval = try self.resolveRef(extra.rhs);
+        try self.storeValueToPtr(ep, eval, elem_ty, self.mod.getAlignBytes(elem_ty));
+        return .none;
+    }
+
+    fn loadValueFromPtr(self: *FuncGen, ptr: []const u8, ty: Type, align_bytes: u32) !Val {
+        const rep = self.mod.classifyType(ty);
+        switch (rep) {
+            .none => return .none,
+            .scalar => |sc| {
+                const r = try self.freshReg();
+                try self.body.print("    {s} = load.{s} {s}, align {d}\n", .{ r, sc.name(), ptr, @max(align_bytes, 1) });
+                return .{ .reg = try self.normalizeInt(r, ty) };
+            },
+            .aggregate => {
+                const dst = try self.emitEntryAlloca(ty.abiSize(self.zcu), self.mod.getAlignBytes(ty));
+                try self.emitMemcpy(dst, ptr, ty.abiSize(self.zcu), @min(@max(align_bytes, 1), self.mod.getAlignBytes(ty)));
+                return .{ .reg = dst };
+            },
+        }
+    }
+
+    fn storeValueToPtr(self: *FuncGen, ptr: []const u8, val: Val, ty: Type, align_bytes: u32) !void {
+        const rep = self.mod.classifyType(ty);
+        switch (rep) {
+            .none => {},
+            .scalar => |sc| {
+                try self.body.print("    store.{s} {s}, {s}, align {d}\n", .{ sc.name(), val.expectReg(), ptr, @max(align_bytes, 1) });
+            },
+            .aggregate => {
+                const src = val.expectReg();
+                if (!std.mem.eql(u8, ptr, src)) {
+                    try self.emitMemcpy(ptr, src, ty.abiSize(self.zcu), @min(@max(align_bytes, 1), self.mod.getAlignBytes(ty)));
+                }
+            },
+        }
+    }
+
+    const MemSpan = struct {
+        ptr: []const u8,
+        len: ?[]const u8,
+        elem_ty: Type,
+    };
+
+    fn resolveMemSpan(self: *FuncGen, ref: Air.Inst.Ref) !MemSpan {
+        const ty = self.air.typeOf(ref, self.ip);
+        const v = (try self.resolveRef(ref)).expectReg();
+        if (ty.isSlice(self.zcu)) {
+            return .{
+                .ptr = try self.loadSlicePtr(v),
+                .len = try self.loadSliceLen(v),
+                .elem_ty = ty.childType(self.zcu),
+            };
+        }
+        const child = ty.childType(self.zcu);
+        switch (child.zigTypeTag(self.zcu)) {
+            .array => {
+                const c = try self.freshReg();
+                try self.body.print("    {s} = const.{s} {d}\n", .{ c, self.mod.ptr_int_ty.name(), child.arrayLen(self.zcu) });
+                return .{
+                    .ptr = v,
+                    .len = c,
+                    .elem_ty = child.childType(self.zcu),
+                };
+            },
+            .vector => {
+                const c = try self.freshReg();
+                try self.body.print("    {s} = const.{s} {d}\n", .{ c, self.mod.ptr_int_ty.name(), child.vectorLen(self.zcu) });
+                return .{
+                    .ptr = v,
+                    .len = c,
+                    .elem_ty = child.childType(self.zcu),
+                };
+            },
+            else => {
+                // Many-item pointer (`[*]T`): length comes from the other operand.
+                return .{
+                    .ptr = v,
+                    .len = null,
+                    .elem_ty = child,
+                };
+            },
+        }
+    }
+
+    fn emitMemCopyOrMove(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op"), op: []const u8) !Val {
+        const dst = try self.resolveMemSpan(bin.lhs);
+        const src = try self.resolveMemSpan(bin.rhs);
+        const elem_sz = dst.elem_ty.abiSize(self.zcu);
+        if (elem_sz == 0) return .none;
+        const len = dst.len orelse src.len.?;
+        const bytes = try self.mulByConstPtrInt(len, elem_sz);
+        try self.body.print("    {s} {s}, {s}, {s}, align 1\n", .{ op, dst.ptr, src.ptr, bytes });
+        return .none;
+    }
+
+    fn emitMemset(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op")) !Val {
+        const dst = try self.resolveMemSpan(bin.lhs);
+        const elem_ty = dst.elem_ty;
+        const elem_sz = elem_ty.abiSize(self.zcu);
+        if (elem_sz == 0) return .none;
+        const dst_p = dst.ptr;
+        const len = dst.len.?;
+        const elem_val = try self.resolveRef(bin.rhs);
+
+        if (elem_sz == 1 and self.mod.classifyType(elem_ty) == .scalar) {
+            try self.body.print("    memset {s}, {s}, {s}, align 1\n", .{ dst_p, elem_val.expectReg(), len });
+            return .none;
+        }
+        // General loop for multi-byte element memset.
+        const hdr = try self.freshBlock("mset_h");
+        const bdy = try self.freshBlock("mset_b");
+        const ext = try self.freshBlock("mset_e");
+        const idx_reg = try self.freshReg();
+        try self.body.print("    jmp {s}(0)\n", .{hdr});
+        try self.startBlockWithParam(hdr, idx_reg, self.mod.ptr_int_ty);
+        const done = try self.freshReg();
+        try self.body.print("    {s} = cmp_ge_u.{s} {s}, {s}\n", .{ done, self.mod.ptr_int_ty.name(), idx_reg, len });
+        try self.body.print("    br {s}, {s}, {s}\n", .{ done, ext, bdy });
+
+        try self.startBlock(bdy);
+        const off = try self.mulByConstPtrInt(idx_reg, elem_sz);
+        const ep = try self.freshReg();
+        try self.body.print("    {s} = ptr_add.{s} {s}, {s}\n", .{ ep, self.mod.ptr_int_ty.name(), dst_p, off });
+        try self.storeValueToPtr(ep, elem_val, elem_ty, self.mod.getAlignBytes(elem_ty));
+        const next_i = try self.freshReg();
+        try self.body.print("    {s} = add.{s} {s}, 1\n", .{ next_i, self.mod.ptr_int_ty.name(), idx_reg });
+        try self.body.print("    jmp {s}({s})\n", .{ hdr, next_i });
+
+        try self.startBlock(ext);
+        return .none;
+    }
+
+    fn emitStructFieldPtr(self: *FuncGen, struct_ptr_ref: Air.Inst.Ref, field_index: u32, dst_ptr_ty: Type) !Val {
+        const ptr_agg_ty = self.air.typeOf(struct_ptr_ref, self.ip);
+        const agg_ty = ptr_agg_ty.childType(self.zcu);
+        const base = (try self.resolveRef(struct_ptr_ref)).expectReg();
+        const byte_off: u64 = switch (agg_ty.zigTypeTag(self.zcu)) {
+            .@"union" => blk: {
+                const layout = agg_ty.unionGetLayout(self.zcu);
+                if (layout.tag_size > 0 and layout.tag_align.compare(.gte, layout.payload_align)) {
+                    break :blk layout.tag_size;
+                }
+                break :blk 0;
+            },
+            else => codegen.fieldOffset(ptr_agg_ty, dst_ptr_ty, field_index, self.zcu),
+        };
+        return .{ .reg = try self.emitPtrOffset(base, byte_off) };
+    }
+
+    fn emitAggFieldVal(self: *FuncGen, ty_pl: @FieldType(Air.Inst.Data, "ty_pl"), field_ty: Type) !Val {
+        const rep = self.mod.classifyType(field_ty);
+        if (rep == .none) return .none;
+        const extra = self.air.extraData(Air.StructField, ty_pl.payload).data;
+        const agg_ty = self.air.typeOf(extra.struct_operand, self.ip);
+        const base = (try self.resolveRef(extra.struct_operand)).expectReg();
+        const byte_off: u64 = switch (agg_ty.zigTypeTag(self.zcu)) {
+            .@"union" => blk: {
+                const layout = agg_ty.unionGetLayout(self.zcu);
+                if (layout.tag_size > 0 and layout.tag_align.compare(.gte, layout.payload_align)) {
+                    break :blk layout.tag_size;
+                }
+                break :blk 0;
+            },
+            .array, .vector => agg_ty.childType(self.zcu).abiSize(self.zcu) * extra.field_index,
+            else => agg_ty.structFieldOffset(extra.field_index, self.zcu),
+        };
+        const fp = try self.emitPtrOffset(base, byte_off);
+        return self.loadValueFromPtr(fp, field_ty, self.mod.getAlignBytes(field_ty));
+    }
+
+    fn emitFieldParentPtr(self: *FuncGen, ty_pl: @FieldType(Air.Inst.Data, "ty_pl"), dst_ptr_ty: Type) !Val {
+        const extra = self.air.extraData(Air.FieldParentPtr, ty_pl.payload).data;
+        const parent_ty = dst_ptr_ty.childType(self.zcu);
+        const fp = (try self.resolveRef(extra.field_ptr)).expectReg();
+        const off = parent_ty.structFieldOffset(extra.field_index, self.zcu);
+        if (off == 0) return .{ .reg = fp };
+        const neg_off: i64 = -@as(i64, @intCast(off));
+        const r = try self.freshReg();
+        try self.body.print("    {s} = ptr_add.{s} {s}, {d}\n", .{ r, self.mod.ptr_int_ty.name(), fp, neg_off });
+        return .{ .reg = r };
+    }
+
+    fn loadSlicePtr(self: *FuncGen, slice_slot: []const u8) ![]const u8 {
+        const r = try self.freshReg();
+        try self.body.print("    {s} = load.ptr {s}, align {d}\n", .{ r, slice_slot, self.mod.ptr_bytes });
+        return r;
+    }
+
+    fn loadSliceLen(self: *FuncGen, slice_slot: []const u8) ![]const u8 {
+        const lp = try self.emitPtrOffset(slice_slot, self.mod.ptr_bytes);
+        const r = try self.freshReg();
+        try self.body.print("    {s} = load.{s} {s}, align {d}\n", .{ r, self.mod.ptr_int_ty.name(), lp, self.mod.ptr_bytes });
+        return r;
+    }
+
+    fn emitSliceInit(self: *FuncGen, ty_pl: @FieldType(Air.Inst.Data, "ty_pl"), slice_ty: Type) !Val {
+        const bin = self.air.extraData(Air.Bin, ty_pl.payload).data;
+        const p = (try self.resolveRef(bin.lhs)).expectReg();
+        const len_raw = (try self.resolveRef(bin.rhs)).expectReg();
+        const len_ty = self.air.typeOf(bin.rhs, self.ip);
+        const len = try self.coerceIntWidth(len_raw, len_ty, self.mod.ptr_int_ty);
+
+        const slot = try self.emitEntryAlloca(slice_ty.abiSize(self.zcu), @intCast(self.mod.ptr_bytes));
+        try self.body.print("    store.ptr {s}, {s}, align {d}\n", .{ p, slot, self.mod.ptr_bytes });
+        const lp = try self.emitPtrOffset(slot, self.mod.ptr_bytes);
+        try self.body.print("    store.{s} {s}, {s}, align {d}\n", .{ self.mod.ptr_int_ty.name(), len, lp, self.mod.ptr_bytes });
+        return .{ .reg = slot };
+    }
+
+    fn emitAggregateInit(self: *FuncGen, ty_pl: @FieldType(Air.Inst.Data, "ty_pl"), agg_ty: Type) !Val {
+        if (!agg_ty.hasRuntimeBits(self.zcu)) return .none;
+        const slot = try self.emitEntryAlloca(agg_ty.abiSize(self.zcu), self.mod.getAlignBytes(agg_ty));
+
+        switch (agg_ty.zigTypeTag(self.zcu)) {
+            .@"struct" => {
+                const n = agg_ty.structFieldCount(self.zcu);
+                const elems: []const Air.Inst.Ref = @ptrCast(self.air.extra.items[ty_pl.payload..][0..n]);
+                for (elems, 0..) |eref, fi| {
+                    const fty = agg_ty.fieldType(fi, self.zcu);
+                    if (!fty.hasRuntimeBits(self.zcu)) continue;
+                    const fval = try self.resolveRef(eref);
+                    const off = agg_ty.structFieldOffset(fi, self.zcu);
+                    const fp = try self.emitPtrOffset(slot, off);
+                    try self.storeValueToPtr(fp, fval, fty, self.mod.getAlignBytes(fty));
+                }
+            },
+            .array => {
+                const len: usize = @intCast(agg_ty.arrayLen(self.zcu));
+                const elem_ty = agg_ty.childType(self.zcu);
+                const elem_sz = elem_ty.abiSize(self.zcu);
+                const elems: []const Air.Inst.Ref = @ptrCast(self.air.extra.items[ty_pl.payload..][0..len]);
+                for (elems, 0..) |eref, idx| {
+                    const eval = try self.resolveRef(eref);
+                    const ep = try self.emitPtrOffset(slot, elem_sz * idx);
+                    try self.storeValueToPtr(ep, eval, elem_ty, self.mod.getAlignBytes(elem_ty));
+                }
+                if (agg_ty.sentinel(self.zcu)) |sent| {
+                    const sval = try self.materializeConst(sent.toIntern());
+                    const sp = try self.emitPtrOffset(slot, elem_sz * len);
+                    try self.storeValueToPtr(sp, sval, elem_ty, self.mod.getAlignBytes(elem_ty));
+                }
+            },
+            .vector => {
+                const len: usize = @intCast(agg_ty.vectorLen(self.zcu));
+                const elem_ty = agg_ty.childType(self.zcu);
+                const elem_sz = elem_ty.abiSize(self.zcu);
+                const elems: []const Air.Inst.Ref = @ptrCast(self.air.extra.items[ty_pl.payload..][0..len]);
+                for (elems, 0..) |eref, idx| {
+                    const eval = try self.resolveRef(eref);
+                    const ep = try self.emitPtrOffset(slot, elem_sz * idx);
+                    try self.storeValueToPtr(ep, eval, elem_ty, self.mod.getAlignBytes(elem_ty));
+                }
+            },
+            else => {},
+        }
+        return .{ .reg = slot };
+    }
+
+    fn emitSplat(self: *FuncGen, operand: Air.Inst.Ref, vec_ty: Type) !Val {
+        const slot = try self.emitEntryAlloca(vec_ty.abiSize(self.zcu), self.mod.getAlignBytes(vec_ty));
+        const len: usize = @intCast(vec_ty.vectorLen(self.zcu));
+        const elem_ty = vec_ty.childType(self.zcu);
+        const elem_sz = elem_ty.abiSize(self.zcu);
+        const eval = try self.resolveRef(operand);
+        for (0..len) |idx| {
+            const ep = try self.emitPtrOffset(slot, elem_sz * idx);
+            try self.storeValueToPtr(ep, eval, elem_ty, self.mod.getAlignBytes(elem_ty));
+        }
+        return .{ .reg = slot };
+    }
+
+    fn emitUnionInit(self: *FuncGen, ty_pl: @FieldType(Air.Inst.Data, "ty_pl"), union_ty: Type) !Val {
+        if (!union_ty.hasRuntimeBits(self.zcu)) return .none;
+        const extra = self.air.extraData(Air.UnionInit, ty_pl.payload).data;
+        const layout = union_ty.unionGetLayout(self.zcu);
+        const slot = try self.emitEntryAlloca(union_ty.abiSize(self.zcu), self.mod.getAlignBytes(union_ty));
+        const union_obj = self.zcu.typeToUnion(union_ty).?;
+        const field_ty = Type.fromInterned(union_obj.field_types.get(self.ip)[extra.field_index]);
+
+        const payload_off: u64 = if (layout.tag_size > 0 and layout.tag_align.compare(.gte, layout.payload_align)) layout.tag_size else 0;
+        const tag_off: u64 = if (layout.tag_size > 0 and layout.tag_align.compare(.lt, layout.payload_align)) layout.payload_size else 0;
+
+        if (field_ty.hasRuntimeBits(self.zcu)) {
+            const init_val = try self.resolveRef(extra.init);
+            const pp = try self.emitPtrOffset(slot, payload_off);
+            try self.storeValueToPtr(pp, init_val, field_ty, self.mod.getAlignBytes(field_ty));
+        }
+        if (layout.tag_size > 0) {
+            const tag_ty = union_ty.unionTagTypeRuntime(self.zcu).?;
+            const tag_val = try self.pt.enumValueFieldIndex(tag_ty, extra.field_index);
+            const tval = try self.materializeConst(tag_val.toIntern());
+            const tp = try self.emitPtrOffset(slot, tag_off);
+            try self.storeValueToPtr(tp, tval, tag_ty, self.mod.getAlignBytes(tag_ty));
+        }
+        return .{ .reg = slot };
+    }
+
+    fn emitGetUnionTag(self: *FuncGen, operand: Air.Inst.Ref, tag_ty: Type) !Val {
+        if (!tag_ty.hasRuntimeBits(self.zcu)) return .none;
+        const union_ty = self.air.typeOf(operand, self.ip);
+        const layout = union_ty.unionGetLayout(self.zcu);
+        const u_slot = (try self.resolveRef(operand)).expectReg();
+        const tag_off: u64 = if (layout.tag_align.compare(.lt, layout.payload_align)) layout.payload_size else 0;
+        const tp = try self.emitPtrOffset(u_slot, tag_off);
+        return self.loadValueFromPtr(tp, tag_ty, self.mod.getAlignBytes(tag_ty));
+    }
+
+    fn emitSetUnionTag(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op")) !Val {
+        const union_ptr_ty = self.air.typeOf(bin.lhs, self.ip);
+        const union_ty = union_ptr_ty.childType(self.zcu);
+        const layout = union_ty.unionGetLayout(self.zcu);
+        if (layout.tag_size == 0) return .none;
+        const tag_ty = self.air.typeOf(bin.rhs, self.ip);
+        const u_ptr = (try self.resolveRef(bin.lhs)).expectReg();
+        const tval = try self.resolveRef(bin.rhs);
+        const tag_off: u64 = if (layout.tag_align.compare(.lt, layout.payload_align)) layout.payload_size else 0;
+        const tp = try self.emitPtrOffset(u_ptr, tag_off);
+        try self.storeValueToPtr(tp, tval, tag_ty, self.mod.getAlignBytes(tag_ty));
+        return .none;
+    }
+
+    fn emitUnionFromEnum(self: *FuncGen, operand: Air.Inst.Ref, union_ty: Type) !Val {
+        if (!union_ty.hasRuntimeBits(self.zcu)) return .none;
+        const tag_ty = self.air.typeOf(operand, self.ip);
+        const layout = union_ty.unionGetLayout(self.zcu);
+        const slot = try self.emitEntryAlloca(union_ty.abiSize(self.zcu), self.mod.getAlignBytes(union_ty));
+        if (layout.tag_size > 0) {
+            const tval = try self.resolveRef(operand);
+            const tag_off: u64 = if (layout.tag_align.compare(.lt, layout.payload_align)) layout.payload_size else 0;
+            const tp = try self.emitPtrOffset(slot, tag_off);
+            try self.storeValueToPtr(tp, tval, tag_ty, self.mod.getAlignBytes(tag_ty));
+        }
+        return .{ .reg = slot };
+    }
+
+    // ---- Optionals ----
+
+    fn emitIsNull(self: *FuncGen, operand: Air.Inst.Ref, invert: bool, is_ptr: bool) !Val {
+        const raw_ty = self.air.typeOf(operand, self.ip);
+        const opt_ty = if (is_ptr) raw_ty.childType(self.zcu) else raw_ty;
+        const v = (try self.resolveRef(operand)).expectReg();
+
+        if (opt_ty.isPtrLikeOptional(self.zcu)) {
+            const p = if (is_ptr) blk: {
+                const lp = try self.freshReg();
+                try self.body.print("    {s} = load.ptr {s}, align {d}\n", .{ lp, v, self.mod.ptr_bytes });
+                break :blk lp;
+            } else v;
+            const r = try self.freshReg();
+            const op = if (invert) "cmp_ne" else "cmp_eq";
+            try self.body.print("    {s} = {s}.ptr {s}, 0\n", .{ r, op, p });
+            return .{ .reg = r };
+        }
+        // Non-pointer optional: flag byte lives right after payload (offset = payload_ty.abiSize).
+        const payload_ty = opt_ty.optionalChild(self.zcu);
+        const flag_off = if (payload_ty.hasRuntimeBits(self.zcu)) payload_ty.abiSize(self.zcu) else 0;
+        const fp = try self.emitPtrOffset(v, flag_off);
+        const flag = try self.freshReg();
+        try self.body.print("    {s} = load.i8 {s}, align 1\n", .{ flag, fp });
+        const r = try self.freshReg();
+        const op = if (invert) "cmp_ne" else "cmp_eq";
+        try self.body.print("    {s} = {s}.i8 {s}, 0\n", .{ r, op, flag });
+        return .{ .reg = r };
+    }
+
+    fn emitOptionalPayload(self: *FuncGen, operand: Air.Inst.Ref, payload_ty: Type) !Val {
+        const rep = self.mod.classifyType(payload_ty);
+        if (rep == .none) return .none;
+        const opt_ty = self.air.typeOf(operand, self.ip);
+        const v = (try self.resolveRef(operand)).expectReg();
+        if (opt_ty.isPtrLikeOptional(self.zcu)) {
+            return .{ .reg = v };
+        }
+        return self.loadValueFromPtr(v, payload_ty, self.mod.getAlignBytes(payload_ty));
+    }
+
+    fn emitOptionalPayloadPtrSet(self: *FuncGen, operand: Air.Inst.Ref) !Val {
+        const ptr_ty = self.air.typeOf(operand, self.ip);
+        const opt_ty = ptr_ty.childType(self.zcu);
+        const v = (try self.resolveRef(operand)).expectReg();
+        if (!opt_ty.isPtrLikeOptional(self.zcu)) {
+            const payload_ty = opt_ty.optionalChild(self.zcu);
+            const flag_off = if (payload_ty.hasRuntimeBits(self.zcu)) payload_ty.abiSize(self.zcu) else 0;
+            const fp = try self.emitPtrOffset(v, flag_off);
+            try self.body.print("    store.i8 1, {s}, align 1\n", .{fp});
+        }
+        return .{ .reg = v };
+    }
+
+    fn emitWrapOptional(self: *FuncGen, operand: Air.Inst.Ref, opt_ty: Type) !Val {
+        if (opt_ty.isPtrLikeOptional(self.zcu)) {
+            return self.resolveRef(operand);
+        }
+        const payload_ty = opt_ty.optionalChild(self.zcu);
+        const slot = try self.emitEntryAlloca(opt_ty.abiSize(self.zcu), self.mod.getAlignBytes(opt_ty));
+        if (payload_ty.hasRuntimeBits(self.zcu)) {
+            const pv = try self.resolveRef(operand);
+            try self.storeValueToPtr(slot, pv, payload_ty, self.mod.getAlignBytes(payload_ty));
+        }
+        const flag_off = if (payload_ty.hasRuntimeBits(self.zcu)) payload_ty.abiSize(self.zcu) else 0;
+        const fp = try self.emitPtrOffset(slot, flag_off);
+        try self.body.print("    store.i8 1, {s}, align 1\n", .{fp});
+        return .{ .reg = slot };
+    }
+
+    // ---- Error Unions ----
+
+    fn loadErrUnionCode(self: *FuncGen, eu_ptr: []const u8, eu_ty: Type) ![]const u8 {
+        const payload_ty = eu_ty.errorUnionPayload(self.zcu);
+        const err_off = codegen.errUnionErrorOffset(payload_ty, self.zcu);
+        const ep = try self.emitPtrOffset(eu_ptr, err_off);
+        const err_sc = ScalarTy.intForBits(self.zcu.errorSetBits());
+        const r = try self.freshReg();
+        try self.body.print("    {s} = load.{s} {s}, align {d}\n", .{
+            r, err_sc.name(), ep, err_sc.byteSize(self.mod.ptr_bytes),
+        });
+        return r;
+    }
+
+    fn emitIsErr(self: *FuncGen, operand: Air.Inst.Ref, invert: bool, is_ptr: bool) !Val {
+        const raw_ty = self.air.typeOf(operand, self.ip);
+        const eu_ty = if (is_ptr) raw_ty.childType(self.zcu) else raw_ty;
+        const eu_ptr = (try self.resolveRef(operand)).expectReg();
+        const code = try self.loadErrUnionCode(eu_ptr, eu_ty);
+        const err_sc = ScalarTy.intForBits(self.zcu.errorSetBits());
+        const r = try self.freshReg();
+        const op = if (invert) "cmp_eq" else "cmp_ne";
+        try self.body.print("    {s} = {s}.{s} {s}, 0\n", .{ r, op, err_sc.name(), code });
+        return .{ .reg = r };
+    }
+
+    fn emitUnwrapErrUnionPayload(self: *FuncGen, operand: Air.Inst.Ref, payload_ty: Type) !Val {
+        if (!payload_ty.hasRuntimeBits(self.zcu)) return .none;
+        const eu_ptr = (try self.resolveRef(operand)).expectReg();
+        const pay_off = codegen.errUnionPayloadOffset(payload_ty, self.zcu);
+        const pp = try self.emitPtrOffset(eu_ptr, pay_off);
+        return self.loadValueFromPtr(pp, payload_ty, self.mod.getAlignBytes(payload_ty));
+    }
+
+    fn emitUnwrapErrUnionErr(self: *FuncGen, operand: Air.Inst.Ref, err_ty: Type) !Val {
+        _ = err_ty;
+        const eu_ty = self.air.typeOf(operand, self.ip);
+        const eu_ptr = (try self.resolveRef(operand)).expectReg();
+        return .{ .reg = try self.loadErrUnionCode(eu_ptr, eu_ty) };
+    }
+
+    fn emitUnwrapErrUnionPayloadPtr(self: *FuncGen, operand: Air.Inst.Ref) !Val {
+        const eu_ptr_ty = self.air.typeOf(operand, self.ip);
+        const payload_ty = eu_ptr_ty.childType(self.zcu).errorUnionPayload(self.zcu);
+        const eu_ptr = (try self.resolveRef(operand)).expectReg();
+        const pay_off = codegen.errUnionPayloadOffset(payload_ty, self.zcu);
+        return .{ .reg = try self.emitPtrOffset(eu_ptr, pay_off) };
+    }
+
+    fn emitUnwrapErrUnionErrPtr(self: *FuncGen, operand: Air.Inst.Ref) !Val {
+        const eu_ptr_ty = self.air.typeOf(operand, self.ip);
+        const payload_ty = eu_ptr_ty.childType(self.zcu).errorUnionPayload(self.zcu);
+        const eu_ptr = (try self.resolveRef(operand)).expectReg();
+        const err_off = codegen.errUnionErrorOffset(payload_ty, self.zcu);
+        return .{ .reg = try self.emitPtrOffset(eu_ptr, err_off) };
+    }
+
+    fn emitErrUnionPayloadPtrSet(self: *FuncGen, operand: Air.Inst.Ref) !Val {
+        const eu_ptr_ty = self.air.typeOf(operand, self.ip);
+        const payload_ty = eu_ptr_ty.childType(self.zcu).errorUnionPayload(self.zcu);
+        const eu_ptr = (try self.resolveRef(operand)).expectReg();
+        const err_off = codegen.errUnionErrorOffset(payload_ty, self.zcu);
+        const ep = try self.emitPtrOffset(eu_ptr, err_off);
+        const err_sc = ScalarTy.intForBits(self.zcu.errorSetBits());
+        try self.body.print("    store.{s} 0, {s}, align {d}\n", .{
+            err_sc.name(), ep, err_sc.byteSize(self.mod.ptr_bytes),
+        });
+        const pay_off = codegen.errUnionPayloadOffset(payload_ty, self.zcu);
+        return .{ .reg = try self.emitPtrOffset(eu_ptr, pay_off) };
+    }
+
+    fn emitWrapErrUnionPayload(self: *FuncGen, operand: Air.Inst.Ref, eu_ty: Type) !Val {
+        const payload_ty = eu_ty.errorUnionPayload(self.zcu);
+        const slot = try self.emitEntryAlloca(eu_ty.abiSize(self.zcu), self.mod.getAlignBytes(eu_ty));
+        const err_off = codegen.errUnionErrorOffset(payload_ty, self.zcu);
+        const ep = try self.emitPtrOffset(slot, err_off);
+        const err_sc = ScalarTy.intForBits(self.zcu.errorSetBits());
+        try self.body.print("    store.{s} 0, {s}, align {d}\n", .{
+            err_sc.name(), ep, err_sc.byteSize(self.mod.ptr_bytes),
+        });
+        if (payload_ty.hasRuntimeBits(self.zcu)) {
+            const pv = try self.resolveRef(operand);
+            const pay_off = codegen.errUnionPayloadOffset(payload_ty, self.zcu);
+            const pp = try self.emitPtrOffset(slot, pay_off);
+            try self.storeValueToPtr(pp, pv, payload_ty, self.mod.getAlignBytes(payload_ty));
+        }
+        return .{ .reg = slot };
+    }
+
+    fn emitWrapErrUnionErr(self: *FuncGen, operand: Air.Inst.Ref, eu_ty: Type) !Val {
+        const payload_ty = eu_ty.errorUnionPayload(self.zcu);
+        const slot = try self.emitEntryAlloca(eu_ty.abiSize(self.zcu), self.mod.getAlignBytes(eu_ty));
+        const err_off = codegen.errUnionErrorOffset(payload_ty, self.zcu);
+        const ep = try self.emitPtrOffset(slot, err_off);
+        const err_sc = ScalarTy.intForBits(self.zcu.errorSetBits());
+        const ev = (try self.resolveRef(operand)).expectReg();
+        try self.body.print("    store.{s} {s}, {s}, align {d}\n", .{
+            err_sc.name(), ev, ep, err_sc.byteSize(self.mod.ptr_bytes),
+        });
+        return .{ .reg = slot };
+    }
+
+    fn emitTry(self: *FuncGen, inst: Air.Inst.Index, payload_ty: Type) !Val {
+        const u = self.air.unwrapTry(inst);
+        const eu_ty = self.air.typeOf(u.error_union, self.ip);
+        const eu_ptr = (try self.resolveRef(u.error_union)).expectReg();
+        const code = try self.loadErrUnionCode(eu_ptr, eu_ty);
+        const err_sc = ScalarTy.intForBits(self.zcu.errorSetBits());
+        const is_err = try self.freshReg();
+        try self.body.print("    {s} = cmp_ne.{s} {s}, 0\n", .{ is_err, err_sc.name(), code });
+
+        const err_blk = try self.freshBlock("try_err");
+        const ok_blk = try self.freshBlock("try_ok");
+        try self.body.print("    br {s}, {s}, {s}\n", .{ is_err, err_blk, ok_blk });
+
+        try self.startBlock(err_blk);
+        try self.emitBody(u.else_body);
+        if (!self.terminated) {
+            try self.body.writeAll("    unreachable\n");
+            self.terminated = true;
+        }
+
+        try self.startBlock(ok_blk);
+        if (!payload_ty.hasRuntimeBits(self.zcu)) return .none;
+        const pay_off = codegen.errUnionPayloadOffset(payload_ty, self.zcu);
+        const pp = try self.emitPtrOffset(eu_ptr, pay_off);
+        return self.loadValueFromPtr(pp, payload_ty, self.mod.getAlignBytes(payload_ty));
+    }
+
+    fn emitTryPtr(self: *FuncGen, inst: Air.Inst.Index, payload_ptr_ty: Type) !Val {
+        _ = payload_ptr_ty;
+        const u = self.air.unwrapTryPtr(inst);
+        const eu_ptr_ty = self.air.typeOf(u.error_union_ptr, self.ip);
+        const eu_ty = eu_ptr_ty.childType(self.zcu);
+        const eu_ptr = (try self.resolveRef(u.error_union_ptr)).expectReg();
+        const code = try self.loadErrUnionCode(eu_ptr, eu_ty);
+        const err_sc = ScalarTy.intForBits(self.zcu.errorSetBits());
+        const is_err = try self.freshReg();
+        try self.body.print("    {s} = cmp_ne.{s} {s}, 0\n", .{ is_err, err_sc.name(), code });
+
+        const err_blk = try self.freshBlock("tryp_err");
+        const ok_blk = try self.freshBlock("tryp_ok");
+        try self.body.print("    br {s}, {s}, {s}\n", .{ is_err, err_blk, ok_blk });
+
+        try self.startBlock(err_blk);
+        try self.emitBody(u.else_body);
+        if (!self.terminated) {
+            try self.body.writeAll("    unreachable\n");
+            self.terminated = true;
+        }
+
+        try self.startBlock(ok_blk);
+        const payload_ty = eu_ty.errorUnionPayload(self.zcu);
+        const pay_off = codegen.errUnionPayloadOffset(payload_ty, self.zcu);
+        return .{ .reg = try self.emitPtrOffset(eu_ptr, pay_off) };
+    }
+
+    fn emitErrorName(self: *FuncGen, operand: Air.Inst.Ref) !Val {
+        self.mod.need_error_name_table = true;
+        const code_raw = (try self.resolveRef(operand)).expectReg();
+        const err_ty = self.air.typeOf(operand, self.ip);
+        const code = try self.coerceIntWidth(code_raw, err_ty, self.mod.ptr_int_ty);
+        const tbl = try self.freshReg();
+        try self.body.print("    {s} = addr @__zig_errname_table\n", .{tbl});
+        const off = try self.mulByConstPtrInt(code, self.mod.ptr_bytes * 2);
+        const ep = try self.freshReg();
+        try self.body.print("    {s} = ptr_add.{s} {s}, {s}\n", .{ ep, self.mod.ptr_int_ty.name(), tbl, off });
+        const slot = try self.emitEntryAlloca(self.mod.ptr_bytes * 2, @intCast(self.mod.ptr_bytes));
+        try self.emitMemcpy(slot, ep, self.mod.ptr_bytes * 2, @intCast(self.mod.ptr_bytes));
+        return .{ .reg = slot };
+    }
+
+    fn emitTagName(self: *FuncGen, operand: Air.Inst.Ref) !Val {
+        const enum_ty = self.air.typeOf(operand, self.ip);
+        const sc = self.mod.classifyType(enum_ty).scalar;
+        const v = (try self.resolveRef(operand)).expectReg();
+        const slot = try self.emitEntryAlloca(self.mod.ptr_bytes * 2, @intCast(self.mod.ptr_bytes));
+        const enum_info = self.ip.loadEnumType(enum_ty.toIntern());
+        const names = enum_info.field_names.get(self.ip);
+        const merge = try self.freshBlock("tagn_m");
+        const def_blk = try self.freshBlock("tagn_def");
+
+        // Emit chain/switch over enum field values.
+        const case_blks = try self.arena.alloc([]const u8, names.len);
+        for (0..names.len) |idx| {
+            case_blks[idx] = try self.freshBlock("tagn_c");
+        }
+        try self.body.print("    switch.{s} {s}, default {s} [", .{ sc.name(), v, def_blk });
+        for (names, 0..) |_, idx| {
+            const tv = try self.pt.enumValueFieldIndex(enum_ty, @intCast(idx));
+            var space: Value.BigIntSpace = undefined;
+            const tag_int = try self.pt.getCoerced(tv, enum_ty.backingIntType(self.zcu));
+            const big = tag_int.toBigInt(&space, self.zcu);
+            var bytes: [16]u8 = @splat(0);
+            const blen: usize = @intCast(sc.byteSize(self.mod.ptr_bytes));
+            big.writeTwosComplement(bytes[0..blen], .little);
+            const raw: u128 = std.mem.readInt(u128, &bytes, .little);
+            const cbits = sc.bitWidth(self.mod.ptr_bits);
+            const mask: u128 = if (cbits >= 128) std.math.maxInt(u128) else (@as(u128, 1) << @intCast(cbits)) - 1;
+            if (idx > 0) try self.body.writeAll(", ");
+            try self.body.writeU128Lit(raw & mask);
+            try self.body.print(" -> {s}", .{case_blks[idx]});
+        }
+        try self.body.writeAll(" ]\n");
+
+        for (names, 0..) |name_nts, idx| {
+            try self.startBlock(case_blks[idx]);
+            const s = name_nts.toSlice(self.ip);
+            // Create a null-terminated string constant in globals_buf.
+            const str_sym = try std.fmt.allocPrint(self.mod.arena, "__zig_tagstr_{d}_{d}", .{
+                @backingInt(enum_ty.toIntern()), idx,
+            });
+            const gop = try self.mod.helper_externs.getOrPut(self.mod.gpa, str_sym);
+            if (!gop.found_existing) {
+                var sb = Buf.init(self.gpa);
+                defer sb.deinit();
+                try sb.writeGlobalSym(str_sym);
+                try sb.writeAll(" = data align 1 { ");
+                try sb.writeEscapedString(s);
+                try sb.writeAll(", 0 }");
+                gop.value_ptr.* = try self.mod.arena.dupe(u8, sb.items());
+            }
+            const a = try self.freshReg();
+            try self.body.print("    {s} = addr ", .{a});
+            try self.body.writeGlobalSym(str_sym);
+            try self.body.writeByte('\n');
+            try self.body.print("    store.ptr {s}, {s}, align {d}\n", .{ a, slot, self.mod.ptr_bytes });
+            const lp = try self.emitPtrOffset(slot, self.mod.ptr_bytes);
+            try self.body.print("    store.{s} {d}, {s}, align {d}\n", .{ self.mod.ptr_int_ty.name(), s.len, lp, self.mod.ptr_bytes });
+            try self.body.print("    jmp {s}\n", .{merge});
+        }
+        try self.startBlock(def_blk);
+        try self.body.writeAll("    unreachable\n");
+        try self.startBlock(merge);
+        return .{ .reg = slot };
+    }
+
+    fn emitIsNamedEnumValue(self: *FuncGen, operand: Air.Inst.Ref) !Val {
+        const enum_ty = self.air.typeOf(operand, self.ip);
+        const sc = self.mod.classifyType(enum_ty).scalar;
+        const v = (try self.resolveRef(operand)).expectReg();
+        const enum_info = self.ip.loadEnumType(enum_ty.toIntern());
+        const names = enum_info.field_names.get(self.ip);
+        var acc = try self.freshReg();
+        try self.body.print("    {s} = const.i8 0\n", .{acc});
+        for (0..names.len) |idx| {
+            const tv = try self.pt.enumValueFieldIndex(enum_ty, @intCast(idx));
+            const tag_int = try self.pt.getCoerced(tv, enum_ty.backingIntType(self.zcu));
+            const c = try self.emitIntConst(tag_int, enum_ty.backingIntType(self.zcu), sc);
+            const eq = try self.freshReg();
+            const nx = try self.freshReg();
+            try self.body.print("    {s} = cmp_eq.{s} {s}, {s}\n", .{ eq, sc.name(), v, c });
+            try self.body.print("    {s} = or.i8 {s}, {s}\n", .{ nx, acc, eq });
+            acc = nx;
+        }
+        return .{ .reg = acc };
+    }
+
+    fn emitErrorSetHasValue(self: *FuncGen, ty_op: @FieldType(Air.Inst.Data, "ty_op")) !Val {
+        const set_ty = ty_op.ty;
+        const v = (try self.resolveRef(ty_op.operand)).expectReg();
+        const err_sc = ScalarTy.intForBits(self.zcu.errorSetBits());
+        const names = self.ip.indexToKey(set_ty.toIntern()).error_set_type.names.get(self.ip);
+        var acc = try self.freshReg();
+        try self.body.print("    {s} = const.i8 0\n", .{acc});
+        for (names) |ename| {
+            const code = try self.pt.getErrorValue(ename);
+            const eq = try self.freshReg();
+            const nx = try self.freshReg();
+            try self.body.print("    {s} = cmp_eq.{s} {s}, {d}\n", .{ eq, err_sc.name(), v, code });
+            try self.body.print("    {s} = or.i8 {s}, {s}\n", .{ nx, acc, eq });
+            acc = nx;
+        }
+        return .{ .reg = acc };
+    }
+
+    // =========================================================================
+    // Control Flow: block, br, loop, cond_br, switch_br, loop_switch_br
+    // =========================================================================
+
+    fn emitBlock(self: *FuncGen, inst: Air.Inst.Index, ty: Type) !Val {
+        const u = self.air.unwrapBlock(inst);
+        return self.emitBlockCommon(inst, u.body, ty);
+    }
+
+    fn emitBlockCommon(self: *FuncGen, inst: Air.Inst.Index, body: []const Air.Inst.Index, ty: Type) !Val {
+        const rep = self.mod.classifyType(ty);
+        const merge_label = try self.freshBlock("blk_m");
+        var target: BlockTarget = .{
+            .label = merge_label,
+            .result_rep = rep,
+            .result_ty = ty,
+        };
+        switch (rep) {
+            .none => {},
+            .scalar => {
+                target.scalar_param = try self.freshReg();
+            },
+            .aggregate => {
+                target.agg_slot = try self.emitEntryAlloca(ty.abiSize(self.zcu), self.mod.getAlignBytes(ty));
+            },
+        }
+        try self.block_targets.put(self.gpa, inst, target);
+
+        try self.emitBody(body);
+
+        const final_target = self.block_targets.get(inst).?;
+        if (!self.terminated) {
+            // Fallthrough (only valid for void/noreturn blocks if somehow reached).
+            if (rep == .none) {
+                try self.body.print("    jmp {s}\n", .{merge_label});
+                self.terminated = true;
+            } else {
+                try self.body.writeAll("    unreachable\n");
+                self.terminated = true;
+            }
+        }
+
+        if (!final_target.has_incoming and rep != .none) {
+            // Block never breaks (e.g., all paths return/trap/unreachable); remain terminated!
+            return .none;
+        }
+
+        switch (rep) {
+            .none => {
+                if (final_target.has_incoming or ty.zigTypeTag(self.zcu) != .noreturn) {
+                    try self.startBlock(merge_label);
+                }
+                return .none;
+            },
+            .scalar => |sc| {
+                try self.startBlockWithParam(merge_label, final_target.scalar_param.?, sc);
+                return .{ .reg = final_target.scalar_param.? };
+            },
+            .aggregate => {
+                try self.startBlock(merge_label);
+                return .{ .reg = final_target.agg_slot.? };
+            },
+        }
+    }
+
+    fn emitBr(self: *FuncGen, br_data: @FieldType(Air.Inst.Data, "br")) !Val {
+        const tgt_ptr = self.block_targets.getPtr(br_data.block_inst).?;
+        tgt_ptr.has_incoming = true;
+        const tgt = tgt_ptr.*;
+        switch (tgt.result_rep) {
+            .none => {
+                try self.body.print("    jmp {s}\n", .{tgt.label});
+            },
+            .scalar => {
+                const v = (try self.resolveRef(br_data.operand)).expectReg();
+                try self.body.print("    jmp {s}({s})\n", .{ tgt.label, v });
+            },
+            .aggregate => {
+                const v = (try self.resolveRef(br_data.operand)).expectReg();
+                const slot = tgt.agg_slot.?;
+                if (!std.mem.eql(u8, slot, v)) {
+                    try self.emitMemcpy(slot, v, tgt.result_ty.abiSize(self.zcu), self.mod.getAlignBytes(tgt.result_ty));
+                }
+                try self.body.print("    jmp {s}\n", .{tgt.label});
+            },
+        }
+        self.terminated = true;
+        return .none;
+    }
+
+    fn emitLoop(self: *FuncGen, inst: Air.Inst.Index) !Val {
+        const u = self.air.unwrapBlock(inst);
+        const hdr = try self.freshBlock("loop");
+        try self.loop_targets.put(self.gpa, inst, hdr);
+        try self.body.print("    jmp {s}\n", .{hdr});
+        try self.startBlock(hdr);
+        try self.emitBody(u.body);
+        if (!self.terminated) {
+            try self.body.print("    jmp {s}\n", .{hdr});
+            self.terminated = true;
+        }
+        return .none;
+    }
+
+    fn emitCondBr(self: *FuncGen, inst: Air.Inst.Index) !Val {
+        const u = self.air.unwrapCondBr(inst);
+        const cond = (try self.resolveRef(u.condition)).expectReg();
+        const then_blk = try self.freshBlock("then");
+        const else_blk = try self.freshBlock("else");
+        try self.body.print("    br {s}, {s}, {s}\n", .{ cond, then_blk, else_blk });
+
+        try self.startBlock(then_blk);
+        try self.emitBody(u.then_body);
+        if (!self.terminated) {
+            try self.body.writeAll("    unreachable\n");
+            self.terminated = true;
+        }
+
+        try self.startBlock(else_blk);
+        try self.emitBody(u.else_body);
+        if (!self.terminated) {
+            try self.body.writeAll("    unreachable\n");
+            self.terminated = true;
+        }
+        return .none;
+    }
+
+    fn emitSwitchBr(self: *FuncGen, inst: Air.Inst.Index, is_loop: bool) !Val {
+        var sw = self.air.unwrapSwitch(inst);
+        const op_ty = self.air.typeOf(sw.operand, self.ip);
+        const sc = self.mod.classifyType(op_ty).scalar;
+        const signed = self.mod.isSignedInt(op_ty);
+        const init_val = (try self.resolveRef(sw.operand)).expectReg();
+
+        var cond_val = init_val;
+        if (is_loop) {
+            const slot = try self.emitEntryAlloca(op_ty.abiSize(self.zcu), self.mod.getAlignBytes(op_ty));
+            try self.body.print("    store.{s} {s}, {s}, align {d}\n", .{
+                sc.name(), init_val, slot, self.mod.getAlignBytes(op_ty),
+            });
+            const hdr = try self.freshBlock("lsw_hdr");
+            try self.loop_switch_targets.put(self.gpa, inst, .{
+                .hdr_label = hdr,
+                .slot_ptr = slot,
+                .op_ty = op_ty,
+                .op_scalar = sc,
+            });
+            try self.body.print("    jmp {s}\n", .{hdr});
+            try self.startBlock(hdr);
+            const loaded = try self.freshReg();
+            try self.body.print("    {s} = load.{s} {s}, align {d}\n", .{
+                loaded, sc.name(), slot, self.mod.getAlignBytes(op_ty),
+            });
+            cond_val = try self.normalizeInt(loaded, op_ty);
+        }
+
+        // Collect cases and labels.
+        const CaseInfo = struct {
+            label: []const u8,
+            items: []const Air.Inst.Ref,
+            ranges: []const [2]Air.Inst.Ref,
+            body: []const Air.Inst.Index,
+        };
+        var cases: std.ArrayList(CaseInfo) = .empty;
+        defer cases.deinit(self.gpa);
+
+        var has_any_range = false;
+        var has_any_item = false;
+        var it = sw.iterateCases();
+        while (it.next()) |c| {
+            const lbl = try self.freshBlock("sw_c");
+            if (c.ranges.len > 0) has_any_range = true;
+            if (c.items.len > 0) has_any_item = true;
+            try cases.append(self.gpa, .{
+                .label = lbl,
+                .items = c.items,
+                .ranges = c.ranges,
+                .body = c.body,
+            });
+        }
+        const else_body = it.elseBody();
+        const else_lbl = try self.freshBlock("sw_else");
+        const range_lbl = if (has_any_range) try self.freshBlock("sw_rng") else else_lbl;
+
+        if (has_any_item) {
+            try self.body.print("    switch.{s} {s}, default {s} [", .{ sc.name(), cond_val, range_lbl });
+            var first_item = true;
+            const cbits = sc.bitWidth(self.mod.ptr_bits);
+            const mask: u128 = if (cbits >= 128) std.math.maxInt(u128) else (@as(u128, 1) << @intCast(cbits)) - 1;
+            const blen: usize = @intCast(sc.byteSize(self.mod.ptr_bytes));
+
+            for (cases.items) |c| {
+                for (c.items) |item_ref| {
+                    if (!first_item) try self.body.writeAll(", ");
+                    first_item = false;
+                    const lit = try self.constRefToMaskedU128(item_ref, op_ty, blen, mask);
+                    try self.body.writeU128Lit(lit);
+                    try self.body.print(" -> {s}", .{c.label});
+                }
+            }
+            try self.body.writeAll(" ]\n");
+        } else {
+            try self.body.print("    jmp {s}\n", .{range_lbl});
+        }
+        self.terminated = true;
+
+        if (has_any_range) {
+            try self.startBlock(range_lbl);
+            const cmp_ge = if (signed) "cmp_ge_s" else "cmp_ge_u";
+            const cmp_le = if (signed) "cmp_le_s" else "cmp_le_u";
+            for (cases.items) |c| {
+                for (c.ranges) |rng| {
+                    const lo = (try self.resolveRef(rng[0])).expectReg();
+                    const hi = (try self.resolveRef(rng[1])).expectReg();
+                    const g = try self.freshReg();
+                    const l = try self.freshReg();
+                    const in_r = try self.freshReg();
+                    const next_chk = try self.freshBlock("sw_rn");
+                    try self.body.print("    {s} = {s}.{s} {s}, {s}\n", .{ g, cmp_ge, sc.name(), cond_val, lo });
+                    try self.body.print("    {s} = {s}.{s} {s}, {s}\n", .{ l, cmp_le, sc.name(), cond_val, hi });
+                    try self.body.print("    {s} = and.i8 {s}, {s}\n", .{ in_r, g, l });
+                    try self.body.print("    br {s}, {s}, {s}\n", .{ in_r, c.label, next_chk });
+                    try self.startBlock(next_chk);
+                }
+            }
+            try self.body.print("    jmp {s}\n", .{else_lbl});
+            self.terminated = true;
+        }
+
+        for (cases.items) |c| {
+            try self.startBlock(c.label);
+            try self.emitBody(c.body);
+            if (!self.terminated) {
+                try self.body.writeAll("    unreachable\n");
+                self.terminated = true;
+            }
+        }
+
+        try self.startBlock(else_lbl);
+        if (else_body.len > 0) {
+            try self.emitBody(else_body);
+        }
+        if (!self.terminated) {
+            try self.body.writeAll("    unreachable\n");
+            self.terminated = true;
+        }
+        return .none;
+    }
+
+    fn emitSwitchDispatch(self: *FuncGen, br_data: @FieldType(Air.Inst.Data, "br")) !Val {
+        const tgt = self.loop_switch_targets.get(br_data.block_inst).?;
+        const next_val = (try self.resolveRef(br_data.operand)).expectReg();
+        try self.body.print("    store.{s} {s}, {s}, align {d}\n", .{
+            tgt.op_scalar.name(), next_val, tgt.slot_ptr, self.mod.getAlignBytes(tgt.op_ty),
+        });
+        try self.body.print("    jmp {s}\n", .{tgt.hdr_label});
+        self.terminated = true;
+        return .none;
+    }
+
+    fn constRefToMaskedU128(self: *FuncGen, ref: Air.Inst.Ref, op_ty: Type, byte_len: usize, mask: u128) !u128 {
+        const ip_idx = ref.toInterned().?;
+        const val = Value.fromInterned(ip_idx);
+        switch (self.ip.indexToKey(ip_idx)) {
+            .simple_value => |sv| return if (sv == .true) 1 else 0,
+            .err => |err| return @intCast(try self.pt.getErrorValue(err.name)),
+            .enum_tag => |et| {
+                const tag_ty = op_ty.backingIntType(self.zcu);
+                const coerced = try self.pt.getCoerced(Value.fromInterned(et.int), tag_ty);
+                var space: Value.BigIntSpace = undefined;
+                const big = coerced.toBigInt(&space, self.zcu);
+                var bytes: [16]u8 = @splat(0);
+                big.writeTwosComplement(bytes[0..byte_len], .little);
+                return std.mem.readInt(u128, &bytes, .little) & mask;
+            },
+            else => {
+                var space: Value.BigIntSpace = undefined;
+                const big = val.toBigInt(&space, self.zcu);
+                var bytes: [16]u8 = @splat(0);
+                big.writeTwosComplement(bytes[0..byte_len], .little);
+                return std.mem.readInt(u128, &bytes, .little) & mask;
+            },
+        }
+    }
+
+    // =========================================================================
+    // Calls (Direct, Indirect, C ABI byval/retbuf, Variadic, Compiler-RT)
+    // =========================================================================
+
+    fn emitCall(self: *FuncGen, inst: Air.Inst.Index, ret_ty: Type) !Val {
+        const u = self.air.unwrapCall(inst);
+        const callee_ty = self.air.typeOf(u.callee, self.ip);
+        const fn_ty = if (callee_ty.zigTypeTag(self.zcu) == .pointer) callee_ty.childType(self.zcu) else callee_ty;
+        const fn_info = self.zcu.typeToFunc(fn_ty).?;
+        const is_c = PirModule.isCCallConv(fn_info.cc);
+        const ret_rep = self.mod.classifyType(ret_ty);
+
+        // Determine direct symbol vs indirect function pointer.
+        var direct_sym: ?[]const u8 = null;
+        var indirect_ptr: ?[]const u8 = null;
+        if (u.callee.toInterned()) |callee_ip| {
+            switch (self.ip.indexToKey(callee_ip)) {
+                .func => {
+                    direct_sym = try self.mod.enqueueFunc(callee_ip);
+                },
+                .@"extern" => |ext| {
+                    try self.mod.enqueueNav(ext.owner_nav);
+                    direct_sym = try self.mod.getNavSymbol(ext.owner_nav);
+                },
+                .ptr => |p| switch (p.base_addr) {
+                    .nav => |nav_idx| {
+                        try self.mod.enqueueNav(nav_idx);
+                        const nav = self.ip.getNav(nav_idx);
+                        if (nav.resolved) |res| {
+                            if (res.value != .none and (self.ip.indexToKey(res.value) == .func or self.ip.indexToKey(res.value) == .@"extern")) {
+                                direct_sym = try self.mod.getNavSymbol(nav_idx);
+                            }
+                        }
+                        if (direct_sym == null) indirect_ptr = (try self.resolveRef(u.callee)).expectReg();
+                    },
+                    .uav => |uav| {
+                        const uty = Type.fromInterned(self.ip.typeOf(uav.val));
+                        if (uty.zigTypeTag(self.zcu) == .@"fn") {
+                            direct_sym = try self.mod.enqueueFunc(uav.val);
+                        } else {
+                            indirect_ptr = (try self.resolveRef(u.callee)).expectReg();
+                        }
+                    },
+                    else => indirect_ptr = (try self.resolveRef(u.callee)).expectReg(),
+                },
+                else => indirect_ptr = (try self.resolveRef(u.callee)).expectReg(),
+            }
+        } else {
+            indirect_ptr = (try self.resolveRef(u.callee)).expectReg();
+        }
+
+        // Prepare aggregate return buffer if needed.
+        var ret_slot: ?[]const u8 = null;
+        if (ret_rep == .aggregate) {
+            ret_slot = try self.emitEntryAlloca(ret_ty.abiSize(self.zcu), self.mod.getAlignBytes(ret_ty));
+        }
+
+        // Evaluate all arguments before emitting the call line.
+        const fixed_count = fn_info.param_types.len;
+        const ArgItem = struct {
+            reg: []const u8,
+            c_byval_type: ?[]const u8 = null,
+            vararg_scalar: ?ScalarTy = null,
+        };
+        var eval_args: std.ArrayList(ArgItem) = .empty;
+        defer eval_args.deinit(self.gpa);
+
+        for (u.args, 0..) |arg_ref, idx| {
+            const arg_ty = self.air.typeOf(arg_ref, self.ip);
+            const arg_rep = self.mod.classifyType(arg_ty);
+            if (arg_rep == .none) continue;
+            const val = (try self.resolveRef(arg_ref)).expectReg();
+            const is_vararg = fn_info.is_var_args and idx >= fixed_count;
+            switch (arg_rep) {
+                .none => unreachable,
+                .scalar => |sc| {
+                    var arg_reg = val;
+                    var out_sc = sc;
+                    // C default argument promotions for variadic calls (float -> double, small int -> i32).
+                    if (is_vararg and is_c) {
+                        if (sc == .f32) {
+                            const w = try self.freshReg();
+                            try self.body.print("    {s} = fpext.f64 {s}\n", .{ w, val });
+                            arg_reg = w;
+                            out_sc = .f64;
+                        } else if (sc == .i8 or sc == .i16) {
+                            arg_reg = try self.coerceIntScalar(val, sc, .i32, self.mod.isSignedInt(arg_ty));
+                            out_sc = .i32;
+                        }
+                    }
+                    try eval_args.append(self.gpa, .{
+                        .reg = arg_reg,
+                        .vararg_scalar = if (is_vararg) out_sc else null,
+                    });
+                },
+                .aggregate => {
+                    // Copy aggregate into a fresh temp slot so callee cannot mutate caller's variable.
+                    const copy_slot = try self.emitEntryAlloca(arg_ty.abiSize(self.zcu), self.mod.getAlignBytes(arg_ty));
+                    try self.emitMemcpy(copy_slot, val, arg_ty.abiSize(self.zcu), self.mod.getAlignBytes(arg_ty));
+                    const byval_t: ?[]const u8 = if (is_c) try self.mod.getOrRegisterCAbiType(arg_ty) else null;
+                    try eval_args.append(self.gpa, .{
+                        .reg = copy_slot,
+                        .c_byval_type = byval_t,
+                    });
+                },
+            }
+        }
+
+        // Emit call / call_indirect.
+        var res_reg: ?[]const u8 = null;
+        try self.body.writeAll("    ");
+        if (ret_rep == .scalar) {
+            res_reg = try self.freshReg();
+            try self.body.print("{s} = ", .{res_reg.?});
+        }
+        if (direct_sym) |sym| {
+            try self.body.writeAll("call ");
+            try self.body.writeGlobalSym(sym);
+            try self.body.writeByte('(');
+        } else {
+            const sig_name = try self.mod.getOrRegisterSig(fn_ty);
+            try self.body.writeAll("call_indirect ");
+            try self.body.writeGlobalSym(sig_name);
+            try self.body.print(", {s}(", .{indirect_ptr.?});
+        }
+
+        var first = true;
+        if (ret_slot) |rs| {
+            try self.body.writeAll(rs);
+            first = false;
+        }
+        for (eval_args.items) |ai| {
+            if (!first) try self.body.writeAll(", ");
+            first = false;
+            try self.body.writeAll(ai.reg);
+            if (ai.vararg_scalar) |vs| {
+                // PIR allows bare SSA regs in varargs (type is known from SSA def),
+                // and requires explicit tag for byval structs.
+                _ = vs;
+            } else if (ai.c_byval_type != null and fn_info.is_var_args) {
+                try self.body.writeAll(": byval(");
+                try self.body.writeGlobalSym(ai.c_byval_type.?);
+                try self.body.writeByte(')');
+            }
+        }
+        try self.body.writeAll(")\n");
+
+        if (ret_ty.zigTypeTag(self.zcu) == .noreturn) {
+            try self.body.writeAll("    unreachable\n");
+            self.terminated = true;
+            return .none;
+        }
+        if (ret_slot) |rs| return .{ .reg = rs };
+        if (res_reg) |rr| return .{ .reg = rr };
+        return .none;
+    }
+
+    fn emitCompilerRtCall(self: *FuncGen, inst: Air.Inst.Index, ret_ty: Type) !Val {
+        const u = self.air.unwrapCompilerRtCall(inst);
+        const fname = @tagName(u.func);
+        const ret_rep = self.mod.classifyType(ret_ty);
+
+        var decl = Buf.init(self.gpa);
+        defer decl.deinit();
+        try decl.print("extern func @{s}(", .{fname});
+        var arg_regs: std.ArrayList([]const u8) = .empty;
+        defer arg_regs.deinit(self.gpa);
+        for (u.args, 0..) |aref, idx| {
+            const aty = self.air.typeOf(aref, self.ip);
+            const sc = self.mod.classifyType(aty).scalar;
+            const r = (try self.resolveRef(aref)).expectReg();
+            try arg_regs.append(self.gpa, r);
+            if (idx > 0) try decl.writeAll(", ");
+            try decl.print("%a{d}: {s}", .{ idx, sc.name() });
+        }
+        try decl.writeAll(") -> ");
+        switch (ret_rep) {
+            .scalar => |s| try decl.writeAll(s.name()),
+            else => try decl.writeAll("void"),
+        }
+        try decl.writeAll(" cc \"c\"");
+        try self.mod.registerHelperExtern(fname, decl.items());
+
+        var res_reg: ?[]const u8 = null;
+        try self.body.writeAll("    ");
+        if (ret_rep == .scalar) {
+            res_reg = try self.freshReg();
+            try self.body.print("{s} = ", .{res_reg.?});
+        }
+        try self.body.print("call @{s}(", .{fname});
+        for (arg_regs.items, 0..) |ar, idx| {
+            if (idx > 0) try self.body.writeAll(", ");
+            try self.body.writeAll(ar);
+        }
+        try self.body.writeAll(")\n");
+        if (res_reg) |rr| return .{ .reg = rr };
+        return .none;
+    }
+
+    // =========================================================================
+    // Atomics & C Varargs
+    // =========================================================================
+
+    fn pirMemOrder(order: std.lang.AtomicOrder) []const u8 {
+        return switch (order) {
+            .unordered, .monotonic => "relaxed",
+            .acquire => "acquire",
+            .release => "release",
+            .acq_rel => "acq_rel",
+            .seq_cst => "seq_cst",
+        };
+    }
+
+    fn emitAtomicLoad(self: *FuncGen, al: @FieldType(Air.Inst.Data, "atomic_load"), ty: Type) !Val {
+        const rep = self.mod.classifyType(ty);
+        if (rep == .none) return .none;
+        const ptr = (try self.resolveRef(al.ptr)).expectReg();
+        switch (rep) {
+            .none => unreachable,
+            .scalar => |sc| {
+                const r = try self.freshReg();
+                try self.body.print("    {s} = atomic_load.{s} {s} [{s}]\n", .{ r, sc.name(), ptr, pirMemOrder(al.order) });
+                return .{ .reg = try self.normalizeInt(r, ty) };
+            },
+            .aggregate => {
+                const sz = ty.abiSize(self.zcu);
+                const isc = ScalarTy.intForBits(sz * 8);
+                const r = try self.freshReg();
+                try self.body.print("    {s} = atomic_load.{s} {s} [{s}]\n", .{ r, isc.name(), ptr, pirMemOrder(al.order) });
+                const slot = try self.emitEntryAlloca(sz, self.mod.getAlignBytes(ty));
+                try self.body.print("    store.{s} {s}, {s}, align {d}\n", .{ isc.name(), r, slot, self.mod.getAlignBytes(ty) });
+                return .{ .reg = slot };
+            },
+        }
+    }
+
+    fn emitAtomicStore(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op"), ord: []const u8) !Val {
+        const val_ty = self.air.typeOf(bin.rhs, self.ip);
+        const rep = self.mod.classifyType(val_ty);
+        if (rep == .none) return .none;
+        const ptr = (try self.resolveRef(bin.lhs)).expectReg();
+        const val = (try self.resolveRef(bin.rhs)).expectReg();
+        switch (rep) {
+            .none => unreachable,
+            .scalar => |sc| {
+                try self.body.print("    atomic_store.{s} {s}, {s} [{s}]\n", .{ sc.name(), val, ptr, ord });
+            },
+            .aggregate => {
+                const sz = val_ty.abiSize(self.zcu);
+                const isc = ScalarTy.intForBits(sz * 8);
+                const raw = try self.freshReg();
+                try self.body.print("    {s} = load.{s} {s}, align {d}\n", .{ raw, isc.name(), val, self.mod.getAlignBytes(val_ty) });
+                try self.body.print("    atomic_store.{s} {s}, {s} [{s}]\n", .{ isc.name(), raw, ptr, ord });
+            },
+        }
+        return .none;
+    }
+
+    fn emitAtomicRmw(self: *FuncGen, pl_op: @FieldType(Air.Inst.Data, "pl_op"), ty: Type) !Val {
+        const extra = self.air.extraData(Air.AtomicRmw, pl_op.payload).data;
+        const rep = self.mod.classifyType(ty);
+        if (rep == .none) return .none;
+        const ptr = (try self.resolveRef(pl_op.operand)).expectReg();
+        const val_raw = (try self.resolveRef(extra.operand)).expectReg();
+        const ord = pirMemOrder(extra.ordering());
+        const is_agg = (rep == .aggregate);
+        const sc: ScalarTy = if (is_agg) ScalarTy.intForBits(ty.abiSize(self.zcu) * 8) else rep.scalar;
+        const val = if (is_agg) blk: {
+            const lv = try self.freshReg();
+            try self.body.print("    {s} = load.{s} {s}, align {d}\n", .{ lv, sc.name(), val_raw, self.mod.getAlignBytes(ty) });
+            break :blk lv;
+        } else val_raw;
+        const pir_op: ?[]const u8 = switch (extra.op()) {
+            .Xchg => "xchg",
+            .Add => "add",
+            .Sub => "sub",
+            .And => "and",
+            .Or => "or",
+            .Xor => "xor",
+            else => null,
+        };
+        if (pir_op) |op| {
+            const r = try self.freshReg();
+            try self.body.print("    {s} = atomic_rmw.{s}.{s} {s}, {s} [{s}]\n", .{ r, op, sc.name(), ptr, val, ord });
+            if (is_agg) {
+                const slot = try self.emitEntryAlloca(ty.abiSize(self.zcu), self.mod.getAlignBytes(ty));
+                try self.body.print("    store.{s} {s}, {s}, align {d}\n", .{ sc.name(), r, slot, self.mod.getAlignBytes(ty) });
+                return .{ .reg = slot };
+            }
+            return .{ .reg = try self.normalizeInt(r, ty) };
+        }
+        // Emulate min/max/nand via CAS loop!
+        const hdr = try self.freshBlock("rmw_cas");
+        const exit_b = try self.freshBlock("rmw_done");
+        const init_old = try self.freshReg();
+        try self.body.print("    {s} = atomic_load.{s} {s} [relaxed]\n", .{ init_old, sc.name(), ptr });
+        try self.body.print("    jmp {s}({s})\n", .{ hdr, init_old });
+        const cur = try self.freshReg();
+        try self.startBlockWithParam(hdr, cur, sc);
+        const next_val = try self.freshReg();
+        const signed = self.mod.isSignedInt(ty);
+        switch (extra.op()) {
+            .Nand => {
+                const a = try self.freshReg();
+                try self.body.print("    {s} = and.{s} {s}, {s}\n", .{ a, sc.name(), cur, val });
+                try self.body.print("    {s} = xor.{s} {s}, -1\n", .{ next_val, sc.name(), a });
+            },
+            .Min => {
+                const c = try self.freshReg();
+                try self.body.print("    {s} = {s}.{s} {s}, {s}\n", .{ c, if (signed) "cmp_lt_s" else "cmp_lt_u", sc.name(), val, cur });
+                try self.body.print("    {s} = select.{s} {s}, {s}, {s}\n", .{ next_val, sc.name(), c, val, cur });
+            },
+            .Max => {
+                const c = try self.freshReg();
+                try self.body.print("    {s} = {s}.{s} {s}, {s}\n", .{ c, if (signed) "cmp_gt_s" else "cmp_gt_u", sc.name(), val, cur });
+                try self.body.print("    {s} = select.{s} {s}, {s}, {s}\n", .{ next_val, sc.name(), c, val, cur });
+            },
+            else => unreachable,
+        }
+        const fail_ord = if (extra.ordering() == .release or extra.ordering() == .acq_rel) "relaxed" else ord;
+        const prev = try self.freshReg();
+        const ok = try self.freshReg();
+        try self.body.print("    {s}, {s} = atomic_cmpxchg.{s} {s}, {s}, {s} [{s}, {s}] [weak]\n", .{
+            prev, ok, sc.name(), ptr, cur, next_val, ord, fail_ord,
+        });
+        const res = try self.freshReg();
+        try self.body.print("    br {s}, {s}({s}), {s}({s})\n", .{ ok, exit_b, prev, hdr, prev });
+        try self.startBlockWithParam(exit_b, res, sc);
+        return .{ .reg = try self.normalizeInt(res, ty) };
+    }
+
+    fn emitCmpxchg(self: *FuncGen, ty_pl: @FieldType(Air.Inst.Data, "ty_pl"), opt_ty: Type, is_weak: bool) !Val {
+        const extra = self.air.extraData(Air.Cmpxchg, ty_pl.payload).data;
+        const child_ty = opt_ty.optionalChild(self.zcu);
+        const child_rep = self.mod.classifyType(child_ty);
+        const is_agg = (child_rep == .aggregate);
+        const sc: ScalarTy = if (is_agg) ScalarTy.intForBits(child_ty.abiSize(self.zcu) * 8) else child_rep.scalar;
+        const ptr = (try self.resolveRef(extra.ptr)).expectReg();
+        const exp_raw = (try self.resolveRef(extra.expected_value)).expectReg();
+        const new_raw = (try self.resolveRef(extra.new_value)).expectReg();
+        const exp = if (is_agg) blk: {
+            const r = try self.freshReg();
+            try self.body.print("    {s} = load.{s} {s}, align {d}\n", .{ r, sc.name(), exp_raw, self.mod.getAlignBytes(child_ty) });
+            break :blk r;
+        } else exp_raw;
+        const new_v = if (is_agg) blk: {
+            const r = try self.freshReg();
+            try self.body.print("    {s} = load.{s} {s}, align {d}\n", .{ r, sc.name(), new_raw, self.mod.getAlignBytes(child_ty) });
+            break :blk r;
+        } else new_raw;
+        const succ_ord = pirMemOrder(extra.successOrder());
+        const fail_ord = pirMemOrder(extra.failureOrder());
+
+        const old_r = try self.freshReg();
+        const ok_r = try self.freshReg();
+        if (is_weak) {
+            try self.body.print("    {s}, {s} = atomic_cmpxchg.{s} {s}, {s}, {s} [{s}, {s}] [weak]\n", .{
+                old_r, ok_r, sc.name(), ptr, exp, new_v, succ_ord, fail_ord,
+            });
+        } else {
+            try self.body.print("    {s}, {s} = atomic_cmpxchg.{s} {s}, {s}, {s} [{s}, {s}]\n", .{
+                old_r, ok_r, sc.name(), ptr, exp, new_v, succ_ord, fail_ord,
+            });
+        }
+
+        // Result of Zig cmpxchg is `?T`: null if succeeded (ok == 1), else old_r (ok == 0)!
+        if (opt_ty.isPtrLikeOptional(self.zcu)) {
+            const null_p = try self.freshReg();
+            const res = try self.freshReg();
+            try self.body.print("    {s} = const.ptr 0\n", .{null_p});
+            try self.body.print("    {s} = select.ptr {s}, {s}, {s}\n", .{ res, ok_r, null_p, old_r });
+            return .{ .reg = res };
+        }
+        const slot = try self.emitEntryAlloca(opt_ty.abiSize(self.zcu), self.mod.getAlignBytes(opt_ty));
+        try self.body.print("    store.{s} {s}, {s}, align {d}\n", .{ sc.name(), old_r, slot, self.mod.getAlignBytes(child_ty) });
+        const flag_off = child_ty.abiSize(self.zcu);
+        const fp = try self.emitPtrOffset(slot, flag_off);
+        const not_ok = try self.freshReg();
+        try self.body.print("    {s} = xor.i8 {s}, 1\n", .{ not_ok, ok_r });
+        try self.body.print("    store.i8 {s}, {s}, align 1\n", .{ not_ok, fp });
+        return .{ .reg = slot };
+    }
+
+    fn emitVaArg(self: *FuncGen, ap_ref: Air.Inst.Ref, dst_ty: Type) !Val {
+        const rep = self.mod.classifyType(dst_ty);
+        if (rep == .none) return .none;
+        const ap = (try self.resolveRef(ap_ref)).expectReg();
+        switch (rep) {
+            .none => return .none,
+            .scalar => |sc| {
+                const r = try self.freshReg();
+                try self.body.print("    {s} = va_arg.{s} {s}\n", .{ r, sc.name(), ap });
+                return .{ .reg = try self.normalizeInt(r, dst_ty) };
+            },
+            .aggregate => {
+                const tname = try self.mod.getOrRegisterCAbiType(dst_ty);
+                const slot = try self.emitEntryAlloca(dst_ty.abiSize(self.zcu), self.mod.getAlignBytes(dst_ty));
+                try self.body.writeAll("    va_arg_buf ");
+                try self.body.writeGlobalSym(tname);
+                try self.body.print(", {s}, {s}\n", .{ slot, ap });
+                return .{ .reg = slot };
+            },
+        }
+    }
+};

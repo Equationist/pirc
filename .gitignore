@@ -24,6 +24,12 @@ a.out
 /frontends/ada83-pir/obj/
 /frontends/ada83-pir/build/
 
+# Frontends: zig-pir build outputs & fetched upstream Zig
+/frontends/zig-pir/bin/
+/frontends/zig-pir/build/
+/frontends/zig-pir/.zig-cache/
+/frontends/zig-pir/zig-out/
+
 # Frontends: diana (vendored) build outputs
 /frontends/diana/bin/
 /frontends/diana/obj/
