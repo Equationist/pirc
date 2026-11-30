@@ -8,7 +8,7 @@ type @Big = { i32, i32, i32, i32 }
 @g_atom64 = global i64 = 1000000000000, align 8
 
 // Deep recursion (>12 frames) to exercise SPARCv8 register window overflow & underflow traps!
-func @deep_sum(%n: i32) -> i32 cc "c" [nounwind] {
+func @deep_sum(%n: i32) -> i32 cc "c" nounwind {
 .entry:
     %is_zero = cmp_le_s.i32 %n, 0
     br %is_zero, .base, .rec
@@ -22,7 +22,7 @@ func @deep_sum(%n: i32) -> i32 cc "c" [nounwind] {
 }
 
 // 9 integer arguments (6 in %i0..%i5, 3 on stack [%fp+92..100])
-func @sum9(%a: i32, %b: i32, %c: i32, %d: i32, %e: i32, %f: i32, %g: i32, %h: i32, %i: i32) -> i32 cc "c" [nounwind] {
+func @sum9(%a: i32, %b: i32, %c: i32, %d: i32, %e: i32, %f: i32, %g: i32, %h: i32, %i: i32) -> i32 cc "c" nounwind {
 .entry:
     %s0 = add.i32 %a, %b [wrap]
     %s1 = add.i32 %s0, %c [wrap]
@@ -35,7 +35,7 @@ func @sum9(%a: i32, %b: i32, %c: i32, %d: i32, %e: i32, %f: i32, %g: i32, %h: i3
     ret %s7
 }
 
-func @make_big(%out: retbuf(@Big), %a: i32, %b: i32, %c: i32, %d: i32) -> void cc "c" [nounwind] {
+func @make_big(%out: retbuf(@Big), %a: i32, %b: i32, %c: i32, %d: i32) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Big, %out, 0
     %p1 = field_ptr @Big, %out, 1
@@ -48,7 +48,7 @@ func @make_big(%out: retbuf(@Big), %a: i32, %b: i32, %c: i32, %d: i32) -> void c
     ret
 }
 
-func @sum_big(%b: byval(@Big)) -> i32 cc "c" [nounwind] {
+func @sum_big(%b: byval(@Big)) -> i32 cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Big, %b, 0
     %p1 = field_ptr @Big, %b, 1
@@ -64,7 +64,7 @@ func @sum_big(%b: byval(@Big)) -> i32 cc "c" [nounwind] {
     ret %s
 }
 
-func @fp_math(%a: f64, %b: f64, %c: f32) -> i32 cc "c" [nounwind] {
+func @fp_math(%a: f64, %b: f64, %c: f32) -> i32 cc "c" nounwind {
 .entry:
     %sum  = fadd.f64 %a, %b
     %c64  = fpext.f64 %c
@@ -75,7 +75,7 @@ func @fp_math(%a: f64, %b: f64, %c: f32) -> i32 cc "c" [nounwind] {
     ret %r
 }
 
-func @va_sum(%n: i32, ...) -> i32 cc "c" [nounwind] {
+func @va_sum(%n: i32, ...) -> i32 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -93,7 +93,7 @@ func @va_sum(%n: i32, ...) -> i32 cc "c" [nounwind] {
     ret %acc
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // 1. Big-endian byte order check on 0x11223344
     %be_slot = alloca i32, align 4
@@ -146,7 +146,7 @@ export func @main() -> i32 cc "c" [nounwind] {
 
 .chk_atom:
     // 6. ldstub spinlock atomic RMW & CMPXCHG + 64-bit atomic
-    %ap32 = const.ptr @g_atom32
+    %ap32 = addr @g_atom32
     %old32 = atomic_rmw.add.i32 %ap32, 23 [seq_cst]
     %old32_ok = cmp_eq.i32 %old32, 100
     %cas_old, %cas_ok = atomic_cmpxchg.i32 %ap32, 123, 200 [seq_cst, seq_cst]

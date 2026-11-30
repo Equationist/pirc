@@ -6,7 +6,7 @@ type @Wire = packed { i8, i32, i16 }
 type @Pair = { i32, i32 }
 type @Box  = union { i64, f64, @Pair }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // 1. Packed struct: fields at exact offsets 0, 1, 5 (align 1)
     %w = alloca @Wire

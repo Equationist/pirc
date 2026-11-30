@@ -3,9 +3,9 @@
 // R12: SysV x86-64 retbuf for packed { i64, f32, pad 1 } (size 13)
 target "x86_64-unknown-linux-gnu"
 
-type @S = packed { i64, f32, pad 1 }
+type @S = layout(size 13, align 1) { @0: i64, @8: f32 }
 
-func @make(%out: retbuf(@S)) -> void cc "c" [nounwind] {
+func @make(%out: retbuf(@S)) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @S, %out, 0
     store.i64 35, %p0, align 1
@@ -14,7 +14,7 @@ func @make(%out: retbuf(@S)) -> void cc "c" [nounwind] {
     ret
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %s = alloca @S
     call @make(%s)

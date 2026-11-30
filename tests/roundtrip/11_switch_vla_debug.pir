@@ -5,7 +5,7 @@ file 0 "src/sample.c"
 @vtable     = data align 8 { ptr @dispatch }
 @vtable_off = data align 8 section ".rodata.vt" { ptr @vtable + 8 }
 
-extern func @abort() -> void cc "c" [noreturn]
+extern func @abort() -> void cc "c" noreturn
 
 weak func @dispatch(%tag: i32, %n: i64) -> i32 {
 .entry:

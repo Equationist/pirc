@@ -2,7 +2,7 @@
 // EXPECT_RET: 61
 target "x86_64-unknown-linux-gnu"
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // 1. 64x64 -> 128 multiply crossing 2^64:
     // (2^40 + 3) * (2^40 + 5) = 2^80 + 8*2^40 + 15

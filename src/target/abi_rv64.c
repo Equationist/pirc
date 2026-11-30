@@ -91,7 +91,6 @@ static void walk_rv64_fp_struct(const PirModule *mod, const PirTargetSpec *targe
         return;
     }
     const PirAggDef *agg = &mod->agg_types.data[aid];
-    if (agg->kind == PIR_AGG_PAD) return;
     if (agg->kind == PIR_AGG_UNION) {
         w->valid = false;
         return;
@@ -113,7 +112,9 @@ static void walk_rv64_fp_struct(const PirModule *mod, const PirTargetSpec *targe
     uint64_t pos = 0u;
     for (uint32_t i = 0u; i < agg->field_count && w->valid; ++i) {
         PirTypeLayout fl = pir_type_layout(mod, target, agg->fields[i]);
-        uint64_t foff = is_packed ? pos : rv64_align_up(pos, fl.align);
+        uint64_t foff = (agg->kind == PIR_AGG_LAYOUT)
+                        ? (agg->field_offsets ? agg->field_offsets[i] : 0u)
+                        : (is_packed ? pos : rv64_align_up(pos, fl.align));
         walk_rv64_fp_struct(mod, target, agg->fields[i], base_off + foff, w);
         pos = foff + fl.size;
     }
@@ -212,6 +213,8 @@ bool pir_abi_rv64_param(const PirModule *mod, const PirTargetSpec *target,
             case PIR_SCALAR_PTR:
             case PIR_SCALAR_VOID:
             case PIR_SCALAR_I128:
+            case PIR_SCALAR_IPTR:
+            case PIR_SCALAR_F16:
             case PIR_SCALAR_VALIST:
                 out->gp_used = 1u;
                 if (st->gp_used < 8u) st->gp_used++;

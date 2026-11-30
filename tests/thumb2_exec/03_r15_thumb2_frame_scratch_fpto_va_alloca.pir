@@ -24,7 +24,7 @@ extern func @calloc(%n: i32, %sz: i32) -> ptr cc "c"
 extern func @printf(%fmt: ptr, ...) -> i32 cc "c"
 
 // 1 & 2: High GP pressure + >300B frame + spilled pcopy cycle + mul_wide + mul [trap] + 9-reg push align
-func @heavy_frame_and_pcopy(%n: i32, %a: i32, %b: i32, %c: i32) -> i32 cc "c" [nounwind] {
+func @heavy_frame_and_pcopy(%n: i32, %a: i32, %b: i32, %c: i32) -> i32 cc "c" nounwind {
 .entry:
     %pad = alloca.ptr 320, align 4
     store.i32 %a, %pad, align 4
@@ -75,7 +75,7 @@ func @heavy_frame_and_pcopy(%n: i32, %a: i32, %b: i32, %c: i32) -> i32 cc "c" [n
 }
 
 // 3: Switch table with spilled index + empty infinite-loop block (blk_redir cycle break)
-func @spilled_switch(%idx: i32, %k0: i32, %k1: i32, %k2: i32, %k3: i32) -> i32 cc "c" [nounwind] {
+func @spilled_switch(%idx: i32, %k0: i32, %k1: i32, %k2: i32, %k3: i32) -> i32 cc "c" nounwind {
 .entry:
     %a0 = add.i32 %k0, 1 [wrap]
     %a1 = add.i32 %k1, 2 [wrap]
@@ -129,7 +129,7 @@ func @spilled_switch(%idx: i32, %k0: i32, %k1: i32, %k2: i32, %k3: i32) -> i32 c
 }
 
 // 4: fptosi/fptoui default saturation & [trap] negative fractional bounds
-func @check_fptoi() -> i32 cc "c" [nounwind] {
+func @check_fptoi() -> i32 cc "c" nounwind {
 .entry:
     %nan_i = const.i64 0x7FF8000000000000
     %nan = bitcast.f64 %nan_i
@@ -193,7 +193,7 @@ func @check_fptoi() -> i32 cc "c" [nounwind] {
 }
 
 // 5: Variadic function with 5 fixed i32 args (4B fixed stack)
-func @va_odd_fixed(%a0: i32, %a1: i32, %a2: i32, %a3: i32, %a4: i32, ...) -> i32 cc "c" [nounwind] {
+func @va_odd_fixed(%a0: i32, %a1: i32, %a2: i32, %a3: i32, %a4: i32, ...) -> i32 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -210,7 +210,7 @@ func @va_odd_fixed(%a0: i32, %a1: i32, %a2: i32, %a3: i32, %a4: i32, ...) -> i32
 }
 
 // 6: HFA spill must disable VFP backfilling for trailing scalar f32
-func @hfa_spill_no_backfill(%d0: f64, %d1: f64, %d2: f64, %d3: f64, %d4: f64, %d5: f64, %d6: f64, %h: byval(@Hfa4f), %tail: f32) -> f32 cc "c" [nounwind] {
+func @hfa_spill_no_backfill(%d0: f64, %d1: f64, %d2: f64, %d3: f64, %d4: f64, %d5: f64, %d6: f64, %h: byval(@Hfa4f), %tail: f32) -> f32 cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Hfa4f, %h, 0
     %p3 = field_ptr @Hfa4f, %h, 3
@@ -224,7 +224,7 @@ func @hfa_spill_no_backfill(%d0: f64, %d1: f64, %d2: f64, %d3: f64, %d4: f64, %d
 }
 
 // 7: Variadic function returning retbuf(@Hfa4f) via Base AAPCS hidden sret
-func @va_ret_hfa(%rb: retbuf(@Hfa4f), %tag: i32, ...) -> void cc "c" [nounwind] {
+func @va_ret_hfa(%rb: retbuf(@Hfa4f), %tag: i32, ...) -> void cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -247,7 +247,7 @@ func @va_ret_hfa(%rb: retbuf(@Hfa4f), %tag: i32, ...) -> void cc "c" [nounwind] 
 }
 
 // 8: Variadic byval(@Hfa3d) (>16B) and over-aligned @Al8 (nat_align=4)
-func @va_structs(%tag: i32, ...) -> i32 cc "c" [nounwind] {
+func @va_structs(%tag: i32, ...) -> i32 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -277,7 +277,7 @@ func @va_structs(%tag: i32, ...) -> i32 cc "c" [nounwind] {
 }
 
 // 9: Over-aligned allocas (align 16 and align 32) on 8-byte SP Thumb-2
-func @check_overaligned_alloca() -> i32 cc "c" [nounwind] {
+func @check_overaligned_alloca() -> i32 cc "c" nounwind {
 .entry:
     %can1 = alloca.ptr 4, align 4
     store.i32 0x5A5A5A5A, %can1, align 4
@@ -321,7 +321,7 @@ func @check_overaligned_alloca() -> i32 cc "c" [nounwind] {
     ret 24
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %h = call @heavy_frame_and_pcopy(5, 1, 2, 3)
     %hc = cmp_eq.i32 %h, 0

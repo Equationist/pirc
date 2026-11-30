@@ -16,7 +16,7 @@ type @Quad16 = { i32, i32, i32, i32 }
 @g_atom32 = global i32 = 100, align 4
 @g_atom64 = global i64 = 10000000000, align 8
 
-func @make_quad(%out: retbuf(@Quad16), %a: i32, %b: i32, %c: i32, %d: i32) -> void cc "c" [nounwind] {
+func @make_quad(%out: retbuf(@Quad16), %a: i32, %b: i32, %c: i32, %d: i32) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Quad16, %out, 0
     %p1 = field_ptr @Quad16, %out, 1
@@ -29,7 +29,7 @@ func @make_quad(%out: retbuf(@Quad16), %a: i32, %b: i32, %c: i32, %d: i32) -> vo
     ret
 }
 
-func @sum_va(%n: i32, ...) -> i32 cc "c" [nounwind] {
+func @sum_va(%n: i32, ...) -> i32 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -47,7 +47,7 @@ func @sum_va(%n: i32, ...) -> i32 cc "c" [nounwind] {
     ret %r
 }
 
-func @div_checks() -> i32 [nounwind] {
+func @div_checks() -> i32 nounwind {
 .entry:
     %a = const.i32 -123456
     %b = const.i32 37
@@ -86,7 +86,7 @@ func @div_checks() -> i32 [nounwind] {
     ret %c
 }
 
-func @pressure_check(%x: i32) -> i32 [nounwind] {
+func @pressure_check(%x: i32) -> i32 nounwind {
 .entry:
     %v0 = add.i32 %x, 1
     %v1 = add.i32 %x, 2
@@ -117,7 +117,7 @@ func @pressure_check(%x: i32) -> i32 [nounwind] {
     ret %t7
 }
 
-func @switch_check(%k: i32) -> i32 [nounwind] {
+func @switch_check(%k: i32) -> i32 nounwind {
 .entry:
     switch.i32 %k, default .def [
         0 -> .c0,
@@ -140,7 +140,7 @@ func @switch_check(%k: i32) -> i32 [nounwind] {
 .def: ret 99
 }
 
-func @float_and_i64_check() -> i32 [nounwind] {
+func @float_and_i64_check() -> i32 nounwind {
 .entry:
     %a = const.f64 12.5
     %b = const.f64 3.25
@@ -168,7 +168,7 @@ func @float_and_i64_check() -> i32 [nounwind] {
     ret %e
 }
 
-func @atomic_check() -> i32 [nounwind] {
+func @atomic_check() -> i32 nounwind {
 .entry:
     %p32 = addr @g_atom32
     %o32 = atomic_rmw.add.i32 %p32, 23 [seq_cst]
@@ -201,7 +201,7 @@ func @atomic_check() -> i32 [nounwind] {
     ret %e
 }
 
-func @large_frame_check(%v: i32) -> i32 [nounwind] {
+func @large_frame_check(%v: i32) -> i32 nounwind {
 .entry:
     %buf = alloca.ptr 2048, align 16
     %off0 = const.i32 0

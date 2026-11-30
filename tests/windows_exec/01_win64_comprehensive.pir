@@ -2,7 +2,7 @@ target "x86_64-pc-windows-msvc"
 
 type @Big24 = { i64, i64, i64 }
 
-func @leaf_mix(%a: i64, %b: f64, %c: i64, %d: f64, %e: i64, %f: f64) -> i64 [nounwind] {
+func @leaf_mix(%a: i64, %b: f64, %c: i64, %d: f64, %e: i64, %f: f64) -> i64 nounwind {
 .entry:
     %t0 = fptosi.i64 %b [sat]
     %t1 = fptosi.i64 %d [sat]
@@ -15,7 +15,7 @@ func @leaf_mix(%a: i64, %b: f64, %c: i64, %d: f64, %e: i64, %f: f64) -> i64 [nou
     ret %s4
 }
 
-func @callee_saved_stress(%x: i64, %y: f64) -> i64 [nounwind] {
+func @callee_saved_stress(%x: i64, %y: f64) -> i64 nounwind {
 .entry:
     %a0 = add.i64 %x, 1 [wrap]
     %a1 = add.i64 %x, 2 [wrap]
@@ -42,7 +42,7 @@ func @callee_saved_stress(%x: i64, %y: f64) -> i64 [nounwind] {
     ret %res
 }
 
-func @big_stack_probe(%k: i32) -> i32 [nounwind] {
+func @big_stack_probe(%k: i32) -> i32 nounwind {
 .entry:
     %buf = alloca.ptr 8192, align 16
     store.i32 %k, %buf, align 4
@@ -60,7 +60,7 @@ func @big_stack_probe(%k: i32) -> i32 [nounwind] {
     ret %r
 }
 
-func @va_sum(%n: i32, ...) -> i64 cc "c" [nounwind] {
+func @va_sum(%n: i32, ...) -> i64 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -82,7 +82,7 @@ func @va_sum(%n: i32, ...) -> i64 cc "c" [nounwind] {
     ret %res
 }
 
-func @simd_sum() -> i32 [nounwind] {
+func @simd_sum() -> i32 nounwind {
 .entry:
     %va = splat.v4i32 10
     %vb = splat.v4i32 5
@@ -97,7 +97,7 @@ func @simd_sum() -> i32 [nounwind] {
     ret %res
 }
 
-func @i128_arith(%a: i64, %b: i64) -> i64 [nounwind] {
+func @i128_arith(%a: i64, %b: i64) -> i64 nounwind {
 .entry:
     %x = zext.i128 %a
     %y = zext.i128 %b
@@ -107,7 +107,7 @@ func @i128_arith(%a: i64, %b: i64) -> i64 [nounwind] {
     ret %r
 }
 
-func @make_big(%out: retbuf(@Big24), %a: i64, %b: i64, %c: i64) -> void cc "c" [nounwind] {
+func @make_big(%out: retbuf(@Big24), %a: i64, %b: i64, %c: i64) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Big24, %out, 0
     %p1 = field_ptr @Big24, %out, 1
@@ -118,7 +118,7 @@ func @make_big(%out: retbuf(@Big24), %a: i64, %b: i64, %c: i64) -> void cc "c" [
     ret
 }
 
-func @sum_big(%s: byval(@Big24)) -> i64 cc "c" [nounwind] {
+func @sum_big(%s: byval(@Big24)) -> i64 cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Big24, %s, 0
     %p1 = field_ptr @Big24, %s, 1
@@ -131,7 +131,7 @@ func @sum_big(%s: byval(@Big24)) -> i64 cc "c" [nounwind] {
     ret %r
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %cs = call @callee_saved_stress(10, 2.0)
     %ok1 = cmp_eq.i64 %cs, 160

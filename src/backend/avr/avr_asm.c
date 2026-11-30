@@ -165,7 +165,8 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             MPReg base = ins->ops[1].u.preg;
             int64_t disp = ins->ops[2].u.imm;
             uint8_t w = ins->width;
-            if (base == AVR_Y && disp >= 0 && disp + (int64_t)w - 1 <= 63) {
+            bool is_progmem = (ins->aux_id == 1u);
+            if (!is_progmem && base == AVR_Y && disp >= 0 && disp + (int64_t)w - 1 <= 63) {
                 fprintf(out, "\tldd r%u, Y+%" PRId64 "\n", avr_lo_reg(d), disp);
                 if (w == 2u) {
                     fprintf(out, "\tldd r%u, Y+%" PRId64 "\n", avr_hi_reg(d), disp + 1);
@@ -178,12 +179,13 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             if (disp != 0) {
                 emit_add_imm_high_inplace(out, AVR_Z, (uint16_t)disp, 2u);
             }
+            const char *mn = is_progmem ? "lpm" : "ld";
             if (w == 1u) {
-                fprintf(out, "\tld r%u, Z\n", avr_lo_reg(d));
+                fprintf(out, "\t%s r%u, Z\n", mn, avr_lo_reg(d));
             } else if (d == AVR_Z) {
-                fprintf(out, "\tld r0, Z+\n\tld r31, Z\n\tmov r30, r0\n");
+                fprintf(out, "\t%s r0, Z+\n\t%s r31, Z\n\tmov r30, r0\n", mn, mn);
             } else {
-                fprintf(out, "\tld r%u, Z+\n\tld r%u, Z\n", avr_lo_reg(d), avr_hi_reg(d));
+                fprintf(out, "\t%s r%u, Z+\n\t%s r%u, Z\n", mn, avr_lo_reg(d), mn, avr_hi_reg(d));
             }
             return;
         }
@@ -572,6 +574,8 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 case PIR_RMW_XCHG:
                     fprintf(out, "\tmovw r26, r%u\n", avr_lo_reg(val));
                     break;
+                case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
+                case PIR_RMW_MAX_S: case PIR_RMW_MAX_U: break;
             }
             fprintf(out, "\tmovw r30, r%u\n", avr_lo_reg(ptr));
             if (w == 1u) fprintf(out, "\tst Z, r26\n");

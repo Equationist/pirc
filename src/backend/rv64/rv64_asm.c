@@ -439,6 +439,8 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                     case PIR_RMW_AND:  fprintf(out, "\tand a7, a5, %s\n", v); break;
                     case PIR_RMW_OR:   fprintf(out, "\tor a7, a5, %s\n", v); break;
                     case PIR_RMW_XOR:  fprintf(out, "\txor a7, a5, %s\n", v); break;
+                    case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
+                    case PIR_RMW_MAX_S: case PIR_RMW_MAX_U: break;
                 }
                 fprintf(out, "\tand a7, a7, a6\n");
                 fprintf(out, "\tsllw a7, a7, %s\n", t_sh);

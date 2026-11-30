@@ -23,6 +23,10 @@ static uint32_t rd32(const uint8_t *p) {
 static uint64_t rd64(const uint8_t *p) {
     return (uint64_t)rd32(p) | ((uint64_t)rd32(p + 4) << 32u);
 }
+static void wr16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8u) & 0xFFu);
+}
 static void wr32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v & 0xFFu);
     p[1] = (uint8_t)((v >> 8u) & 0xFFu);
@@ -49,6 +53,7 @@ static void wr64(uint8_t *p, uint64_t v) {
 #define IMAGE_REL_ARM64_SECREL_LOW12A  0x0009u
 #define IMAGE_REL_ARM64_SECREL_HIGH12A 0x000Au
 #define IMAGE_REL_ARM64_SECREL_LOW12L  0x000Bu
+#define IMAGE_REL_ARM64_SECTION        0x000Du
 #define IMAGE_REL_ARM64_ADDR64         0x000Eu
 
 /* ARM64 Win64 __chkstk: x15 = bytes/16, touches pages down using x16/x17, preserves all other regs. */
@@ -153,6 +158,34 @@ static int w_a64_printf(const char *fmt, uint64_t a1, uint64_t a2, uint64_t a3,
     return total;
 }
 
+static void w_a64_atomic_load_16(const void *ptr, void *out, int32_t order) {
+    (void)order; memcpy(out, ptr, 16u);
+}
+static void w_a64_atomic_store_16(void *ptr, const void *val, int32_t order) {
+    (void)order; memcpy(ptr, val, 16u);
+}
+static void w_a64_atomic_rmw_16(int32_t op, void *ptr, const void *val, void *out, int32_t order) {
+    (void)order;
+    uint64_t o[2], v[2], n[2];
+    memcpy(o, ptr, 16u); memcpy(v, val, 16u); memcpy(out, o, 16u);
+    n[0] = o[0]; n[1] = o[1];
+    if (op == 0)      { n[0] = o[0] + v[0]; n[1] = o[1] + v[1] + (n[0] < o[0] ? 1u : 0u); }
+    else if (op == 1) { n[0] = o[0] - v[0]; n[1] = o[1] - v[1] - (o[0] < v[0] ? 1u : 0u); }
+    else if (op == 2) { n[0] = o[0] & v[0]; n[1] = o[1] & v[1]; }
+    else if (op == 3) { n[0] = o[0] | v[0]; n[1] = o[1] | v[1]; }
+    else if (op == 4) { n[0] = o[0] ^ v[0]; n[1] = o[1] ^ v[1]; }
+    else if (op == 5) { n[0] = v[0];        n[1] = v[1];        }
+    memcpy(ptr, n, 16u);
+}
+static uint8_t w_a64_atomic_cmpxchg_16(void *ptr, const void *exp, const void *des, void *out, int32_t s, int32_t f) {
+    (void)s; (void)f;
+    uint8_t cur[16];
+    memcpy(cur, ptr, 16u); memcpy(out, cur, 16u);
+    uint8_t ok = (memcmp(cur, exp, 16u) == 0) ? 1u : 0u;
+    if (ok) memcpy(ptr, des, 16u);
+    return ok;
+}
+
 typedef struct { const char *name; void *addr; bool is_func; } HostShim;
 static const HostShim HOST_SHIMS[] = {
     { "malloc", (void *)malloc, true },
@@ -178,7 +211,19 @@ static const HostShim HOST_SHIMS[] = {
     { "fabs", (void *)fabs, true },
     { "fabsf", (void *)fabsf, true },
     { "floor", (void *)floor, true },
+    { "floorf", (void *)floorf, true },
     { "ceil", (void *)ceil, true },
+    { "ceilf", (void *)ceilf, true },
+    { "trunc", (void *)trunc, true },
+    { "truncf", (void *)truncf, true },
+    { "round", (void *)round, true },
+    { "roundf", (void *)roundf, true },
+    { "fma", (void *)fma, true },
+    { "fmaf", (void *)fmaf, true },
+    { "fmin", (void *)fmin, true },
+    { "fminf", (void *)fminf, true },
+    { "fmax", (void *)fmax, true },
+    { "fmaxf", (void *)fmaxf, true },
     { "fmod", (void *)fmod, true },
     { "fmodf", (void *)fmodf, true },
     { "pow", (void *)pow, true },
@@ -186,6 +231,14 @@ static const HostShim HOST_SHIMS[] = {
     { "__udivti3", (void *)w_a64_udivti3, true },
     { "__modti3", (void *)w_a64_modti3, true },
     { "__umodti3", (void *)w_a64_umodti3, true },
+    { "__pir_divti3", (void *)w_a64_divti3, true },
+    { "__pir_udivti3", (void *)w_a64_udivti3, true },
+    { "__pir_modti3", (void *)w_a64_modti3, true },
+    { "__pir_umodti3", (void *)w_a64_umodti3, true },
+    { "__pir_atomic_load_16", (void *)w_a64_atomic_load_16, true },
+    { "__pir_atomic_store_16", (void *)w_a64_atomic_store_16, true },
+    { "__pir_atomic_rmw_16", (void *)w_a64_atomic_rmw_16, true },
+    { "__pir_atomic_cmpxchg_16", (void *)w_a64_atomic_cmpxchg_16, true },
     { "__chkstk", (void *)w_a64_chkstk, true },
     { "__pir_setjmp", (void *)w_a64_setjmp, true },
     { "__pir_longjmp", (void *)w_a64_longjmp, true },
@@ -476,6 +529,15 @@ int main(int argc, char **argv) {
                         uint32_t cur_addend = ((insn >> 10u) & 0xFFFu) << sh;
                         uint32_t off = ((((uint32_t)(uintptr_t)target) + cur_addend) & 0xFFFu) >> sh;
                         wr32(loc, (insn & ~(0xFFFu << 10u)) | (off << 10u));
+                        break;
+                    }
+                    case IMAGE_REL_ARM64_SECTION: {
+                        wr16(loc, (uint16_t)(secno > 0 ? secno : 1));
+                        break;
+                    }
+                    case IMAGE_REL_ARM64_SECREL: {
+                        uint32_t addend = rd32(loc);
+                        wr32(loc, secrel_off + addend);
                         break;
                     }
                     case IMAGE_REL_ARM64_SECREL_HIGH12A: {

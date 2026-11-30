@@ -79,9 +79,17 @@ uint32_t pir_inst_effects(const PirModule *mod, const PirFunction *fn, const Pir
         case PIR_OP_FCMP_OLE: case PIR_OP_FCMP_OGT: case PIR_OP_FCMP_OGE:
         case PIR_OP_FCMP_UEQ: case PIR_OP_FCMP_UNE: case PIR_OP_FCMP_ULT:
         case PIR_OP_FCMP_ULE: case PIR_OP_FCMP_UGT: case PIR_OP_FCMP_UGE:
+        case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
+        case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
+        case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U:
+        case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
+        case PIR_OP_ROTL: case PIR_OP_ROTR: case PIR_OP_BITREV:
+        case PIR_OP_FABS: case PIR_OP_FMIN: case PIR_OP_FMAX:
+        case PIR_OP_FSQRT: case PIR_OP_FMA:
+        case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
         case PIR_OP_ZEXT: case PIR_OP_SEXT: case PIR_OP_TRUNC:
         case PIR_OP_SITOFP: case PIR_OP_UITOFP: case PIR_OP_FPEXT: case PIR_OP_FPTRUNC:
-        case PIR_OP_BITCAST: case PIR_OP_PTRTOINT: case PIR_OP_INTTOPTR:
+        case PIR_OP_BITCAST: case PIR_OP_PTRTOINT: case PIR_OP_INTTOPTR: case PIR_OP_ADDRSPACECAST:
         case PIR_OP_PTR_ADD: case PIR_OP_SPLAT: case PIR_OP_EXTRACT:
         case PIR_OP_INSERT: case PIR_OP_SHUFFLE:
             if (pure_flags_ok) eff |= PIR_EFF_PURE_HOISTABLE;
@@ -96,10 +104,11 @@ uint32_t pir_inst_effects(const PirModule *mod, const PirFunction *fn, const Pir
 
         case PIR_OP_FPTOSI:
         case PIR_OP_FPTOUI:
-            if ((ins->flags & PIR_FLAG_SAT) != 0u) {
-                if (pure_flags_ok) eff |= PIR_EFF_PURE_HOISTABLE;
-            } else {
+            if ((ins->flags & PIR_FLAG_TRAP) != 0u) {
                 eff |= PIR_EFF_MAY_TRAP;
+            } else if ((ins->flags & PIR_FLAG_UNSAFE) == 0u) {
+                /* Default (flagless) and [sat] saturate cleanly without trapping or UB. */
+                if (pure_flags_ok) eff |= PIR_EFF_PURE_HOISTABLE;
             }
             break;
 
@@ -174,17 +183,53 @@ uint32_t pir_inst_effects(const PirModule *mod, const PirFunction *fn, const Pir
             eff |= PIR_EFF_MAY_READ_MEM | PIR_EFF_MAY_WRITE_MEM | PIR_EFF_MEM_BARRIER;
             break;
 
-        case PIR_OP_CALL:
-            if (!pir_inst_is_pure_math_call(mod, fn, ins)) {
+        case PIR_OP_CALL: {
+            uint32_t cattrs = 0u;
+            PirCabiRetKind cret = PIR_CABI_RET_NONE;
+            if (ins->sig_id < mod->sigs.len) {
+                cattrs = mod->sigs.data[ins->sig_id].attrs;
+                cret   = mod->sigs.data[ins->sig_id].cabi_ret.kind;
+            } else if (ins->operand_count >= 1u &&
+                       ins->operands[0].kind == PIR_OPER_SYM &&
+                       ins->operands[0].u.sym.is_func &&
+                       ins->operands[0].u.sym.id < mod->funcs.len) {
+                cattrs = mod->funcs.data[ins->operands[0].u.sym.id].attrs;
+                cret   = mod->funcs.data[ins->operands[0].u.sym.id].cabi_ret.kind;
+            }
+            if ((cattrs & PIR_FATTR_READONLY) != 0u &&
+                (cattrs & (PIR_FATTR_RETURNS_TWICE | PIR_FATTR_NORETURN)) == 0u &&
+                cret == PIR_CABI_RET_NONE) {
+                eff |= PIR_EFF_MAY_READ_MEM | PIR_EFF_REAL_CALL;
+                if ((cattrs & PIR_FATTR_NOUNWIND) == 0u &&
+                    (ins->flags & PIR_FLAG_NOUNWIND) == 0u) {
+                    eff |= PIR_EFF_MAY_TRAP;
+                }
+            } else {
                 eff |= PIR_EFF_MAY_TRAP | PIR_EFF_MAY_READ_MEM | PIR_EFF_MAY_WRITE_MEM |
                        PIR_EFF_MEM_BARRIER | PIR_EFF_REAL_CALL;
             }
             break;
+        }
 
-        case PIR_OP_CALL_INDIRECT:
-            eff |= PIR_EFF_MAY_TRAP | PIR_EFF_MAY_READ_MEM | PIR_EFF_MAY_WRITE_MEM |
-                   PIR_EFF_MEM_BARRIER | PIR_EFF_REAL_CALL;
+        case PIR_OP_CALL_INDIRECT: {
+            uint32_t cattrs = (ins->sig_id < mod->sigs.len) ? mod->sigs.data[ins->sig_id].attrs : 0u;
+            PirCabiRetKind cret = (ins->sig_id < mod->sigs.len)
+                                      ? mod->sigs.data[ins->sig_id].cabi_ret.kind
+                                      : PIR_CABI_RET_NONE;
+            if ((cattrs & PIR_FATTR_READONLY) != 0u &&
+                (cattrs & (PIR_FATTR_RETURNS_TWICE | PIR_FATTR_NORETURN)) == 0u &&
+                cret == PIR_CABI_RET_NONE) {
+                eff |= PIR_EFF_MAY_READ_MEM | PIR_EFF_REAL_CALL;
+                if ((cattrs & PIR_FATTR_NOUNWIND) == 0u &&
+                    (ins->flags & PIR_FLAG_NOUNWIND) == 0u) {
+                    eff |= PIR_EFF_MAY_TRAP;
+                }
+            } else {
+                eff |= PIR_EFF_MAY_TRAP | PIR_EFF_MAY_READ_MEM | PIR_EFF_MAY_WRITE_MEM |
+                       PIR_EFF_MEM_BARRIER | PIR_EFF_REAL_CALL;
+            }
             break;
+        }
 
         case PIR_OP_INVOKE:
         case PIR_OP_INVOKE_INDIRECT:
@@ -195,6 +240,22 @@ uint32_t pir_inst_effects(const PirModule *mod, const PirFunction *fn, const Pir
         case PIR_OP_RESUME:
             eff |= PIR_EFF_CONTROL_FLOW | PIR_EFF_MAY_TRAP | PIR_EFF_MAY_READ_MEM |
                    PIR_EFF_MAY_WRITE_MEM | PIR_EFF_MEM_BARRIER;
+            break;
+
+        case PIR_OP_TRAP_IF:
+        case PIR_OP_ASSUME:
+            eff |= PIR_EFF_MAY_TRAP;
+            break;
+
+        case PIR_OP_DBG_DECLARE:
+        case PIR_OP_DBG_VALUE:
+            /* Strict non-semantic invariant: zero side effects, never blocks opt passes. */
+            break;
+
+        case PIR_OP_TAILCALL:
+        case PIR_OP_TAILCALL_INDIRECT:
+            eff |= PIR_EFF_CONTROL_FLOW | PIR_EFF_MAY_TRAP | PIR_EFF_MAY_READ_MEM |
+                   PIR_EFF_MAY_WRITE_MEM | PIR_EFF_MEM_BARRIER | PIR_EFF_REAL_CALL;
             break;
 
         case PIR_OP_TRAP:
@@ -212,41 +273,6 @@ uint32_t pir_inst_effects(const PirModule *mod, const PirFunction *fn, const Pir
     return eff;
 }
 
-bool pir_inst_is_pure_math_call(const PirModule *mod, const PirFunction *fn, const PirInst *ins) {
-    if (!mod || !fn || !ins || ins->op != PIR_OP_CALL || ins->operand_count != 2u ||
-        ins->results[0] == PIR_INVALID_ID || ins->results[1] != PIR_INVALID_ID ||
-        ins->operands[0].kind != PIR_OPER_SYM || !ins->operands[0].u.sym.name ||
-        !ins->operands[0].u.sym.is_func || ins->operands[0].u.sym.id >= mod->funcs.len) {
-        return false;
-    }
-    const PirFunction *callee = &mod->funcs.data[ins->operands[0].u.sym.id];
-    if (callee->is_defined || callee->is_variadic || callee->param_count != 1u ||
-        callee->cabi_ret.kind != PIR_CABI_RET_NONE) {
-        return false;
-    }
-    const char *cn = ins->operands[0].u.sym.name;
-    PirType expect;
-    if (strcmp(cn, "sqrt") == 0 || strcmp(cn, "fabs") == 0) {
-        expect = pir_type_scalar(PIR_SCALAR_F64);
-    } else if (strcmp(cn, "sqrtf") == 0 || strcmp(cn, "fabsf") == 0) {
-        expect = pir_type_scalar(PIR_SCALAR_F32);
-    } else {
-        return false;
-    }
-    if (!pir_type_eq(callee->ret_type, expect) || !pir_type_eq(callee->params[0].type, expect)) {
-        return false;
-    }
-    if (ins->results[0] >= fn->values.len || !pir_type_eq(fn->values.data[ins->results[0]].type, expect)) {
-        return false;
-    }
-    PirType arg_ty = ins->operands[1].type;
-    if (ins->operands[1].kind == PIR_OPER_VAL) {
-        if (ins->operands[1].u.val >= fn->values.len) return false;
-        arg_ty = fn->values.data[ins->operands[1].u.val].type;
-    }
-    return pir_type_eq(arg_ty, expect);
-}
-
 bool pir_is_returns_twice_name(const char *cn) {
     if (!cn) return false;
     return strcmp(cn, "__pir_setjmp") == 0 || strcmp(cn, "setjmp") == 0 ||
@@ -256,15 +282,36 @@ bool pir_is_returns_twice_name(const char *cn) {
            strcmp(cn, "savectx") == 0;
 }
 
-bool pir_fn_has_returns_twice(const PirFunction *fn) {
+bool pir_call_is_returns_twice(const PirModule *mod, const PirInst *ins) {
+    if (!ins || ins->op != PIR_OP_CALL || ins->operand_count < 1u ||
+        ins->operands[0].kind != PIR_OPER_SYM) {
+        return false;
+    }
+    const char *cn = ins->operands[0].u.sym.name;
+    if (pir_is_returns_twice_name(cn)) return true;
+    if (!mod || !cn) return false;
+    if (ins->operands[0].u.sym.is_func && ins->operands[0].u.sym.id < mod->funcs.len) {
+        const PirFunction *f = &mod->funcs.data[ins->operands[0].u.sym.id];
+        if (f->name && strcmp(f->name, cn) == 0) {
+            return (f->attrs & PIR_FATTR_RETURNS_TWICE) != 0u;
+        }
+    }
+    for (uint32_t i = 0u; i < mod->funcs.len; ++i) {
+        const PirFunction *f = &mod->funcs.data[i];
+        if (f->name && strcmp(f->name, cn) == 0) {
+            return (f->attrs & PIR_FATTR_RETURNS_TWICE) != 0u;
+        }
+    }
+    return false;
+}
+
+bool pir_fn_has_returns_twice(const PirModule *mod, const PirFunction *fn) {
     if (!fn) return false;
     for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
         const PirBlock *blk = &fn->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-            if (ins->op == PIR_OP_CALL && ins->operand_count >= 1u &&
-                ins->operands[0].kind == PIR_OPER_SYM &&
-                pir_is_returns_twice_name(ins->operands[0].u.sym.name)) {
+            if (pir_call_is_returns_twice(mod, ins)) {
                 return true;
             }
         }
@@ -321,6 +368,8 @@ bool pir_operand_eq_exact(PirOperand a, PirOperand b) {
         case PIR_OPER_INVOKE_RET:
         case PIR_OPER_INVOKE_EXN:
             return true;
+        case PIR_OPER_UNDEF:
+            return pir_type_eq(a.type, b.type);
     }
     return false;
 }
@@ -339,7 +388,7 @@ typedef void (*FnPassTarget)(PirModule *, PirFunction *, const PirTargetSpec *);
 
 static bool run_simple(PirModule *mod, const PirTargetSpec *target, PirDiag *diag, FnPassSimple p) {
     for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
-        if (mod->funcs.data[fi].is_defined) {
+        if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
             p(mod, &mod->funcs.data[fi]);
         }
     }
@@ -348,7 +397,7 @@ static bool run_simple(PirModule *mod, const PirTargetSpec *target, PirDiag *dia
 
 static bool run_target(PirModule *mod, const PirTargetSpec *target, PirDiag *diag, FnPassTarget p) {
     for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
-        if (mod->funcs.data[fi].is_defined) {
+        if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
             p(mod, &mod->funcs.data[fi], target);
         }
     }

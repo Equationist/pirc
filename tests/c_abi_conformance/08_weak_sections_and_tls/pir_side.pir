@@ -13,31 +13,31 @@ export @pir_reg_2 = data align 8 section "__DATA,__pir_reg" {
 @pir_tls_slot = tls i64 = 123, align 8
 
 // 3. Weak linkage functions
-weak func @weak_overridden_by_c() -> i32 cc "c" [nounwind] {
+weak func @weak_overridden_by_c() -> i32 cc "c" nounwind {
 .entry:
     ret 11
 }
 
-weak func @weak_only_in_pir() -> i32 cc "c" [nounwind] {
+weak func @weak_only_in_pir() -> i32 cc "c" nounwind {
 .entry:
     ret 33
 }
 
-weak func @weak_both_sides() -> i32 cc "c" [nounwind] {
+weak func @weak_both_sides() -> i32 cc "c" nounwind {
 .entry:
     ret 55
 }
 
-export func @pir_tls_get() -> i64 cc "c" [nounwind] {
+export func @pir_tls_get() -> i64 cc "c" nounwind {
 .entry:
-    %p = const.ptr @pir_tls_slot
+    %p = addr @pir_tls_slot
     %v = load.i64 %p, align 8
     ret %v
 }
 
-export func @pir_tls_set(%v: i64) -> void cc "c" [nounwind] {
+export func @pir_tls_set(%v: i64) -> void cc "c" nounwind {
 .entry:
-    %p = const.ptr @pir_tls_slot
+    %p = addr @pir_tls_slot
     store.i64 %v, %p, align 8
     ret
 }

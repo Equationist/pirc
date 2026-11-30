@@ -50,7 +50,8 @@ static bool s390x_single_fp_agg(const PirModule *mod, const PirTargetSpec *targe
     uint32_t aid = ty.u.agg_id;
     if (aid >= mod->agg_types.len) return false;
     const PirAggDef *agg = &mod->agg_types.data[aid];
-    if (agg->kind == PIR_AGG_STRUCT || agg->kind == PIR_AGG_PACKED_STRUCT) {
+    if (agg->kind == PIR_AGG_STRUCT || agg->kind == PIR_AGG_PACKED_STRUCT ||
+        agg->kind == PIR_AGG_LAYOUT) {
         uint32_t found = 0u;
         PirType single = pir_type_scalar(PIR_SCALAR_VOID);
         for (uint32_t i = 0u; i < agg->field_count; ++i) {

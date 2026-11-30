@@ -78,6 +78,8 @@ bool pir_abi_msp430_param(const PirModule *mod, const PirTargetSpec *target,
             case PIR_SCALAR_I8:
             case PIR_SCALAR_I16:
             case PIR_SCALAR_PTR:
+            case PIR_SCALAR_IPTR:
+            case PIR_SCALAR_F16:
             case PIR_SCALAR_VALIST:
             case PIR_SCALAR_VOID:
                 out->kind      = PIR_ABI_DIRECT;

@@ -7,7 +7,7 @@ type @Item = { i8, i32, i32 }
 type @Items = [4 x @Item]
 type @Grid = [3 x [4 x i32]]
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %items = alloca @Items
     jmp .fill_items(0)

@@ -5,7 +5,7 @@ type @PadI64 = { i8, i64 }
 type @MixDI = { f64, i32 }
 type @Big24 = { i64, i64, i64 }
 
-func @test_arith_and_bitops(%a: i32, %b: i32) -> i32 [nounwind] {
+func @test_arith_and_bitops(%a: i32, %b: i32) -> i32 nounwind {
 .entry:
     %s1, %ov1 = add_ovf_s.i32 %a, %b
     %s2, %ov2 = sub_ovf_u.i32 %a, %b
@@ -47,7 +47,7 @@ func @test_arith_and_bitops(%a: i32, %b: i32) -> i32 [nounwind] {
     ret %t18
 }
 
-func @test_i64_and_fp(%a: i64, %b: i64, %fa: f32, %db: f64) -> i64 cc "c" [nounwind] {
+func @test_i64_and_fp(%a: i64, %b: i64, %fa: f32, %db: f64) -> i64 cc "c" nounwind {
 .entry:
     %sum = add.i64 %a, %b [wrap]
     %mul = mul.i64 %sum, 7 [wrap]
@@ -87,7 +87,7 @@ func @test_i64_and_fp(%a: i64, %b: i64, %fa: f32, %db: f64) -> i64 cc "c" [nounw
     ret %r6
 }
 
-func @struct_mix_di(%out: retbuf(@MixDI), %in: byval(@MixDI)) -> void cc "c" [nounwind] {
+func @struct_mix_di(%out: retbuf(@MixDI), %in: byval(@MixDI)) -> void cc "c" nounwind {
 .entry:
     %fd  = field_ptr @MixDI, %in, 0
     %fi  = field_ptr @MixDI, %in, 1
@@ -102,7 +102,7 @@ func @struct_mix_di(%out: retbuf(@MixDI), %in: byval(@MixDI)) -> void cc "c" [no
     ret
 }
 
-func @dense_switch(%k: i32) -> i32 [nounwind] {
+func @dense_switch(%k: i32) -> i32 nounwind {
 .entry:
     switch.i32 %k, default .def [
         0 -> .c0, 1 -> .c1, 2 -> .c2, 3 -> .c3, 4 -> .c4,
@@ -119,7 +119,7 @@ func @dense_switch(%k: i32) -> i32 [nounwind] {
 .def: ret -1
 }
 
-func @va_sum(%n: i32, ...) -> i64 cc "c" [nounwind] {
+func @va_sum(%n: i32, ...) -> i64 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -139,7 +139,7 @@ func @va_sum(%n: i32, ...) -> i64 cc "c" [nounwind] {
     ret %s3
 }
 
-func @test_dyn_alloca(%n: i32) -> i32 [nounwind] {
+func @test_dyn_alloca(%n: i32) -> i32 nounwind {
 .entry:
     %bytes = mul.i32 %n, 4 [wrap]
     %buf = alloca_dyn %bytes, align 16
@@ -160,7 +160,7 @@ func @test_dyn_alloca(%n: i32) -> i32 [nounwind] {
     ret %res
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // Verify SysV i386 4-byte alignment of f64 & i64 inside structs
     %pd  = alloca @PadD

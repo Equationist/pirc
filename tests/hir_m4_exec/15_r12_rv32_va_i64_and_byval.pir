@@ -5,10 +5,10 @@
 target "riscv32-unknown-linux-gnu"
 
 type @F2 = { f64, f64 }
-type @Pad4 = { pad 4 }
+type @Pad4 = layout(size 4, align 1) {}
 type @IF = { i8, f32 }
 
-func @va_i64(%a: i64, %b: i64, ...) -> i32 cc "c" [nounwind] {
+func @va_i64(%a: i64, %b: i64, ...) -> i32 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -20,7 +20,7 @@ func @va_i64(%a: i64, %b: i64, ...) -> i32 cc "c" [nounwind] {
     ret %sum
 }
 
-func @va_f2_pad(%n: i32, ...) -> i32 cc "c" [nounwind] {
+func @va_f2_pad(%n: i32, ...) -> i32 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -40,7 +40,7 @@ func @va_f2_pad(%n: i32, ...) -> i32 cc "c" [nounwind] {
     ret %res
 }
 
-func @make_if(%out: retbuf(@IF)) -> void cc "c" [nounwind] {
+func @make_if(%out: retbuf(@IF)) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @IF, %out, 0
     store.i8 7, %p0, align 1
@@ -49,12 +49,12 @@ func @make_if(%out: retbuf(@IF)) -> void cc "c" [nounwind] {
     ret
 }
 
-export func @a0() -> i32 cc "c" [nounwind] {
+export func @a0() -> i32 cc "c" nounwind {
 .entry:
     ret 2
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %r1 = call @va_i64(10, 20, 5: i32, 7: i64)
     %p4 = alloca @Pad4

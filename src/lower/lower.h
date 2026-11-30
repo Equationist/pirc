@@ -23,10 +23,14 @@ typedef struct {
 bool pir_lower_module(PirModule *mod, const PirTargetSpec *target, PirDiag *diag);
 
 /* Individual M3/M4 lowering passes (strict order per PIR.md §6.2) */
+bool pir_lower_iptr(PirModule *mod, const PirTargetSpec *target, PirDiag *diag);
 bool pir_lower_exceptions(PirModule *mod, const PirTargetSpec *target, PirDiag *diag);
 bool pir_lower_varargs(PirModule *mod, const PirTargetSpec *target, PirDiag *diag);
 bool pir_lower_cabi(PirModule *mod, const PirTargetSpec *target, PirDiag *diag);
 bool pir_lower_aggregates(PirModule *mod, const PirTargetSpec *target, PirDiag *diag);
+bool pir_lower_multiret(PirModule *mod, const PirTargetSpec *target, PirDiag *diag);
+bool pir_lower_universal_ops(PirModule *mod, const PirTargetSpec *target, PirDiag *diag);
+bool pir_legalize_f16(PirModule *mod, const PirTargetSpec *target, PirDiag *diag);
 bool pir_legalize_i128(PirModule *mod, const PirTargetSpec *target, PirDiag *diag);
 bool pir_legalize_soft_float(PirModule *mod, const PirTargetSpec *target, PirDiag *diag);
 bool pir_legalize_i64(PirModule *mod, const PirTargetSpec *target, PirDiag *diag);

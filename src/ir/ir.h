@@ -43,6 +43,8 @@ typedef enum {
     PIR_SCALAR_I32,
     PIR_SCALAR_I64,
     PIR_SCALAR_I128,   /* HIR only; legalized to i64 pairs in LIR */
+    PIR_SCALAR_IPTR,   /* HIR only; resolved to i16/i32/i64 at lowering pass 0 */
+    PIR_SCALAR_F16,    /* HIR only; legalized via f32 + i16 storage in LIR */
     PIR_SCALAR_F32,
     PIR_SCALAR_F64,
     PIR_SCALAR_PTR,
@@ -80,6 +82,7 @@ typedef enum {
 
 typedef struct {
     PirTypeKind kind;
+    uint16_t    addrspace; /* Non-zero only for PIR_SCALAR_PTR (ptr<N>) */
     union {
         PirScalarType scalar;
         PirVecType    vec;
@@ -89,22 +92,33 @@ typedef struct {
 
 static inline PirType pir_type_scalar(PirScalarType s) {
     PirType t;
-    t.kind     = PIR_TYPE_SCALAR;
-    t.u.scalar = s;
+    t.kind      = PIR_TYPE_SCALAR;
+    t.addrspace = 0u;
+    t.u.scalar  = s;
+    return t;
+}
+
+static inline PirType pir_type_ptr_as(uint16_t addrspace) {
+    PirType t;
+    t.kind      = PIR_TYPE_SCALAR;
+    t.addrspace = addrspace;
+    t.u.scalar  = PIR_SCALAR_PTR;
     return t;
 }
 
 static inline PirType pir_type_vec(PirVecType v) {
     PirType t;
-    t.kind  = PIR_TYPE_VECTOR;
-    t.u.vec = v;
+    t.kind      = PIR_TYPE_VECTOR;
+    t.addrspace = 0u;
+    t.u.vec     = v;
     return t;
 }
 
 static inline PirType pir_type_agg(PirTypeId id) {
     PirType t;
-    t.kind     = PIR_TYPE_NAMED_AGG;
-    t.u.agg_id = id;
+    t.kind      = PIR_TYPE_NAMED_AGG;
+    t.addrspace = 0u;
+    t.u.agg_id  = id;
     return t;
 }
 
@@ -113,20 +127,22 @@ typedef enum {
     PIR_AGG_PACKED_STRUCT,
     PIR_AGG_UNION,
     PIR_AGG_ARRAY,
-    PIR_AGG_PAD
+    PIR_AGG_LAYOUT
 } PirAggKind;
 
 typedef struct {
     const char *name;         /* Without '@' sigil; NULL for anonymous array */
     uint32_t    src_line;
     PirAggKind  kind;
-    /* For STRUCT / PACKED_STRUCT / UNION */
+    /* For STRUCT / PACKED_STRUCT / UNION / LAYOUT */
     PirType    *fields;
+    uint64_t   *field_offsets; /* For LAYOUT: explicit byte offset per field */
     uint32_t    field_count;
+    uint64_t    explicit_size; /* For LAYOUT: explicit total byte size */
     /* For ARRAY */
     PirType     elem_type;
     uint64_t    array_len;
-    /* Optional minimum alignment override (0 = natural alignment) */
+    /* Optional minimum alignment override (0 = natural alignment; for LAYOUT = explicit align) */
     uint32_t    min_align;
     /* Optional ABI hint: force MEMORY class on SysV AMD64 (e.g. <=2B _Atomic/FAM structs) */
     bool        abi_memory;
@@ -136,9 +152,16 @@ typedef struct {
  * 3. Linkage, Calling Conventions, Attributes & Semantic Flags
  * ========================================================================= */
 
+#define PIR_RAW_SYM_PREFIX '\x01'
+
+static inline bool pir_sym_is_raw(const char *name) {
+    return name != NULL && name[0] == PIR_RAW_SYM_PREFIX;
+}
+
 typedef enum {
     PIR_LINK_INTERNAL = 0,
     PIR_LINK_EXPORT,
+    PIR_LINK_HIDDEN,
     PIR_LINK_EXTERN,
     PIR_LINK_WEAK
 } PirLinkage;
@@ -163,12 +186,17 @@ typedef enum {
 } PirParamAttrs;
 
 typedef enum {
-    PIR_FATTR_NONE        = 0u,
-    PIR_FATTR_NOUNWIND    = 1u << 0,
-    PIR_FATTR_NORETURN    = 1u << 1,
-    PIR_FATTR_READONLY    = 1u << 2,
-    PIR_FATTR_RET_SIGNEXT = 1u << 3,
-    PIR_FATTR_RET_ZEROEXT = 1u << 4
+    PIR_FATTR_NONE          = 0u,
+    PIR_FATTR_NOUNWIND      = 1u << 0,
+    PIR_FATTR_NORETURN      = 1u << 1,
+    PIR_FATTR_READONLY      = 1u << 2,
+    PIR_FATTR_RET_SIGNEXT   = 1u << 3,
+    PIR_FATTR_RET_ZEROEXT   = 1u << 4,
+    PIR_FATTR_COLD          = 1u << 5,
+    PIR_FATTR_INLINE        = 1u << 6,
+    PIR_FATTR_NOINLINE      = 1u << 7,
+    PIR_FATTR_NAKED         = 1u << 8,
+    PIR_FATTR_RETURNS_TWICE = 1u << 9
 } PirFuncAttrs;
 
 typedef struct {
@@ -211,6 +239,8 @@ typedef struct {
     uint32_t        param_count;
     bool            is_variadic;
     PirType         ret_type;
+    PirType        *ret_types;  /* Non-NULL when ret_count >= 2 (arena-allocated) */
+    uint32_t        ret_count;  /* 0 = void/derive from ret_type, >=2 = multi-value */
     PirCabiRetInfo  cabi_ret;
 } PirSigDef;
 
@@ -248,7 +278,12 @@ typedef enum {
     PIR_RMW_AND,
     PIR_RMW_OR,
     PIR_RMW_XOR,
-    PIR_RMW_XCHG
+    PIR_RMW_XCHG,
+    PIR_RMW_NAND,
+    PIR_RMW_MIN_S,
+    PIR_RMW_MIN_U,
+    PIR_RMW_MAX_S,
+    PIR_RMW_MAX_U
 } PirRmwOp;
 
 /* =========================================================================
@@ -268,6 +303,17 @@ typedef enum {
     PIR_OP_DIV_U,
     PIR_OP_REM_S,
     PIR_OP_REM_U,
+    PIR_OP_NEG,
+    PIR_OP_NOT,
+    PIR_OP_ABS,
+    PIR_OP_MIN_S,
+    PIR_OP_MIN_U,
+    PIR_OP_MAX_S,
+    PIR_OP_MAX_U,
+    PIR_OP_ADD_SAT_S,
+    PIR_OP_ADD_SAT_U,
+    PIR_OP_SUB_SAT_S,
+    PIR_OP_SUB_SAT_U,
 
     /* Checked overflow arithmetic (2 results: %val, %ovf: i8) */
     PIR_OP_ADD_OVF_S,
@@ -290,12 +336,15 @@ typedef enum {
     PIR_OP_SHL,
     PIR_OP_SHR,
     PIR_OP_SAR,
+    PIR_OP_ROTL,
+    PIR_OP_ROTR,
 
     /* Bit manipulation */
     PIR_OP_CLZ,
     PIR_OP_CTZ,
     PIR_OP_POPCNT,
     PIR_OP_BSWAP,
+    PIR_OP_BITREV,
 
     /* Floating-point arithmetic (scalar & vector) */
     PIR_OP_FADD,
@@ -303,6 +352,15 @@ typedef enum {
     PIR_OP_FMUL,
     PIR_OP_FDIV,
     PIR_OP_FNEG,
+    PIR_OP_FABS,
+    PIR_OP_FMIN,
+    PIR_OP_FMAX,
+    PIR_OP_FSQRT,
+    PIR_OP_FMA,
+    PIR_OP_FLOOR,
+    PIR_OP_CEIL,
+    PIR_OP_FTRUNC,            /* Parsed/printed as `trunc.<F>` (float round-toward-zero) */
+    PIR_OP_ROUND,
 
     /* Integer comparisons */
     PIR_OP_CMP_EQ,
@@ -346,6 +404,7 @@ typedef enum {
     PIR_OP_BITCAST,
     PIR_OP_PTRTOINT,
     PIR_OP_INTTOPTR,
+    PIR_OP_ADDRSPACECAST,
 
     /* SIMD lane operations */
     PIR_OP_SPLAT,
@@ -382,9 +441,13 @@ typedef enum {
     PIR_OP_VA_COPY,           /* HIR only */
     PIR_OP_VA_END,            /* HIR only */
 
-    /* Calls */
+    /* Calls, hints, and non-semantic debug bindings */
     PIR_OP_CALL,
     PIR_OP_CALL_INDIRECT,
+    PIR_OP_TRAP_IF,           /* Non-terminator: trap if i8 cond != 0 */
+    PIR_OP_ASSUME,            /* Non-terminator: UB if i8 cond == 0 (0-cost hint) */
+    PIR_OP_DBG_DECLARE,       /* Non-semantic: bind !var to memory slot ptr */
+    PIR_OP_DBG_VALUE,         /* Non-semantic: bind !var to SSA value / undef / imm */
 
     /* Terminators */
     PIR_OP_JMP,
@@ -394,6 +457,8 @@ typedef enum {
     PIR_OP_INVOKE_INDIRECT,   /* HIR only */
     PIR_OP_RESUME,            /* HIR only */
     PIR_OP_RET,
+    PIR_OP_TAILCALL,          /* Guaranteed tail call (cc "internal") */
+    PIR_OP_TAILCALL_INDIRECT, /* Guaranteed indirect tail call (cc "internal") */
     PIR_OP_TRAP,
     PIR_OP_UNREACHABLE
 } PirOpcode;
@@ -408,7 +473,8 @@ typedef enum {
     PIR_OPER_IMM_FLOAT,       /* IEEE 754 bit pattern (f32 in low 32 bits, f64 in 64) */
     PIR_OPER_SYM,             /* Global/Function symbol + constant byte offset */
     PIR_OPER_INVOKE_RET,      /* Reserved `ret` placeholder on invoke `then` edge */
-    PIR_OPER_INVOKE_EXN       /* Reserved `exn` placeholder on invoke `unwind` edge */
+    PIR_OPER_INVOKE_EXN,      /* Reserved `exn` placeholder on invoke `unwind` edge */
+    PIR_OPER_UNDEF            /* Undefined arbitrary bit pattern of expected type */
 } PirOperandKind;
 
 typedef struct {
@@ -421,7 +487,6 @@ typedef struct {
     uint32_t        call_byval_align; /* SysV x64 variadic inline stack byval alignment */
     uint32_t        call_stack_align; /* Call-site outgoing stack alignment override (0 = default) */
     bool            call_force_stack; /* Force variadic arg onto stack (e.g. SysV i128 at gp==5) */
-    bool            call_no_f32_promote; /* Suppress variadic f32->f64 promotion (e.g. unpacked HFA) */
     uint8_t         call_group_words; /* AVR multi-word C ABI arg group count on first word (0/1 = single) */
     union {
         PirValueId val;
@@ -443,6 +508,10 @@ typedef struct {
             bool        is_func;
             uint32_t    id;
         } sym;
+        struct {
+            uint32_t index;
+            bool     has_index;
+        } invoke_ret;
     } u;
 } PirOperand;
 
@@ -456,13 +525,116 @@ typedef struct {
     uint64_t        case_lo;
     uint64_t        case_hi;
     bool            is_negative;
+    bool            hi_is_negative;
+    bool            is_range;
     PirBranchTarget target;
 } PirSwitchCase;
+
+typedef uint32_t PirDbgId;
+
+typedef enum {
+    PIR_DBG_NONE = 0,         /* Forward-reference placeholder until defined */
+    PIR_DBG_CU,
+    PIR_DBG_NAMESPACE,
+    PIR_DBG_FUNC,
+    PIR_DBG_SCOPE,
+    PIR_DBG_LOC,
+    PIR_DBG_BASE,
+    PIR_DBG_DERIVED,
+    PIR_DBG_ARRAY,
+    PIR_DBG_COMPOSITE,
+    PIR_DBG_ENUM,
+    PIR_DBG_SUBRANGE,
+    PIR_DBG_FUNC_TYPE,
+    PIR_DBG_GLOBAL,
+    PIR_DBG_VAR
+} PirDbgKind;
+
+typedef enum {
+    PIR_DBG_ENC_SIGNED = 0,
+    PIR_DBG_ENC_UNSIGNED,
+    PIR_DBG_ENC_FLOAT,
+    PIR_DBG_ENC_BOOL,
+    PIR_DBG_ENC_CHAR,
+    PIR_DBG_ENC_UTF,
+    PIR_DBG_ENC_ADDRESS
+} PirDbgBaseEnc;
+
+typedef enum {
+    PIR_DBG_DER_PTR = 0,
+    PIR_DBG_DER_REF,
+    PIR_DBG_DER_CONST,
+    PIR_DBG_DER_VOLATILE,
+    PIR_DBG_DER_RESTRICT,
+    PIR_DBG_DER_TYPEDEF
+} PirDbgDerivedKind;
+
+typedef enum {
+    PIR_DBG_COMP_STRUCT = 0,
+    PIR_DBG_COMP_UNION,
+    PIR_DBG_COMP_CLASS,
+    PIR_DBG_COMP_TUPLE
+} PirDbgCompositeKind;
+
+typedef enum {
+    PIR_DBG_EXPR_DEREF = 0,
+    PIR_DBG_EXPR_PLUS_CONST,
+    PIR_DBG_EXPR_PIECE
+} PirDbgExprKind;
+
+typedef struct {
+    PirDbgExprKind kind;
+    int64_t        imm;       /* plus_const offset or piece byte_off */
+    uint32_t       bits;      /* piece bit size */
+} PirDbgExprOp;
+
+typedef struct {
+    const char *name;
+    PirDbgId    type_id;
+    uint64_t    offset;
+    uint32_t    bit_offset;
+    uint32_t    bit_size;
+    bool        has_bitfield;
+} PirDbgMember;
+
+typedef struct {
+    const char *name;
+    int64_t     value;        /* Plain enumerator value or tagged-union discriminant */
+    bool        is_tagged;    /* true => { name, disc, type, offset } */
+    PirDbgId    type_id;
+    uint64_t    offset;
+} PirDbgVariant;
+
+typedef struct {
+    const char *id_name;      /* Metadata identifier without '!' */
+    PirDbgKind  kind;
+    uint32_t    src_line;
+    union {
+        struct { const char *producer; const char *lang; const char *dir; uint32_t opt; } cu;
+        struct { const char *name; PirDbgId parent; PirFileId file; uint32_t line; } ns;
+        struct { const char *name; const char *link; PirFileId file; uint32_t line; PirDbgId type_id; PirDbgId scope; } func;
+        struct { PirDbgId parent; PirFileId file; uint32_t line; uint32_t col; } scope;
+        struct { PirFileId file; uint32_t line; uint32_t col; PirDbgId scope; PirDbgId inlined_at; } loc;
+        struct { const char *name; uint32_t bits; PirDbgBaseEnc enc; } base;
+        struct { PirDbgDerivedKind dkind; PirDbgId base; const char *name; uint32_t bits; } derived;
+        struct { PirDbgId elem; uint64_t len; bool has_len; int64_t lower; bool has_lower; } array;
+        struct { PirDbgCompositeKind ckind; const char *name; uint64_t bytes; uint32_t align;
+                 PirFileId file; uint32_t line; PirDbgMember *members; uint32_t member_count; } composite;
+        struct { const char *name; PirDbgId base; uint64_t bytes; PirFileId file; uint32_t line;
+                 PirDbgVariant *variants; uint32_t variant_count; } en;
+        struct { const char *name; PirDbgId base; int64_t lo; int64_t hi; } subrange;
+        struct { PirDbgId ret; PirDbgId *params; uint32_t param_count; } func_type;
+        struct { const char *name; PirDbgId type_id; PirFileId file; uint32_t line; PirDbgId scope; } global;
+        struct { const char *name; PirDbgId type_id; PirFileId file; uint32_t line; PirDbgId scope; uint32_t arg; } var;
+    } u;
+} PirDbgRec;
 
 typedef struct {
     PirFileId file_id;
     uint32_t  line;
     uint32_t  col;
+    PirDbgId  scope_id;       /* PIR_INVALID_ID if omitted */
+    PirDbgId  inlined_at;     /* PIR_INVALID_ID if omitted */
 } PirSourceLoc;
 
 typedef struct {
@@ -479,8 +651,10 @@ typedef struct {
     uint32_t       flags;     /* PirSemFlags bitmask */
     PirOperand    *operands;
     uint32_t       operand_count;
-    PirValueId     results[2];/* PIR_INVALID_ID if unused */
-    uint32_t       align;     /* Byte alignment (0 if unspecified) */
+    PirValueId     results[2];    /* PIR_INVALID_ID if unused */
+    PirValueId    *extra_results; /* Results 2..result_count-1 (arena-allocated, NULL when <= 2) */
+    uint32_t       result_count;  /* Explicit count when >= 3 (0 => derive from results[0..1]) */
+    uint32_t       align;         /* Byte alignment (0 if unspecified) */
     uint64_t       imm_u64;   /* Static field index, alloca byte size, or lane index */
     PirType        aux_type;  /* Aggregate type for alloca/field_ptr/elem_ptr/va_arg_buf */
     PirSigId       sig_id;    /* Signature for call_indirect / invoke indirect */
@@ -493,8 +667,12 @@ typedef struct {
     PirBranchTarget targets[2]; /* jmp:[0], br:[0]=true,[1]=false, invoke:[0]=then,[1]=unwind */
     PirSwitchCase  *switch_cases;
     uint32_t        switch_case_count;
-    /* Source debug location index (0 = none) */
+    /* Source debug location index (0 = none) & debug/unwind metadata */
     uint32_t       loc_idx;
+    PirDbgId       dbg_var;       /* PIR_INVALID_ID unless DBG_DECLARE / DBG_VALUE */
+    PirDbgExprOp  *dbg_expr;
+    uint32_t       dbg_expr_count;
+    uint32_t       unwind_lpad_id;/* 0 = none, 1..N = LSDA landing-pad id for --unwind=table */
     uint32_t       src_line;  /* .pir file line for diagnostics */
 } PirInst;
 
@@ -517,8 +695,12 @@ typedef struct {
     uint32_t       param_count;
     bool           is_variadic;
     PirType        ret_type;
+    PirType       *ret_types; /* Non-NULL when ret_count >= 2 (arena-allocated) */
+    uint32_t       ret_count; /* 0 = derive from ret_type, >= 2 = multi-value */
     PirCabiRetInfo cabi_ret;
     bool           is_defined;
+    const char    *naked_asm; /* Non-NULL for `naked` functions containing raw assembly */
+    PirDbgId       dbg_id;    /* PIR_INVALID_ID if no !dbg attachment */
 
     PIR_VEC(PirBlock)     blocks;
     PIR_VEC(PirInst)      insts;
@@ -536,15 +718,18 @@ typedef enum {
     PIR_GITEM_BYTES = 0,
     PIR_GITEM_ZERO,
     PIR_GITEM_RELOC,          /* ptr @sym [+ offset] */
+    PIR_GITEM_REL32,          /* rel32 @sym [+ offset] - @base */
     PIR_GITEM_INT,            /* Integer literal */
     PIR_GITEM_FLOAT           /* Float literal */
 } PirGlobalItemKind;
 
 typedef struct {
     PirGlobalItemKind kind;
+    PirScalarType     item_scalar; /* Optional explicit scalar type in braced data (VOID = default) */
     const uint8_t    *bytes;
     uint64_t          len;
     const char       *sym_name;
+    const char       *rel_base;    /* Base symbol for PIR_GITEM_REL32 */
     int64_t           sym_offset;
     uint64_t          int_lo;
     uint64_t          int_hi;
@@ -561,6 +746,7 @@ typedef struct {
     PirLinkage     linkage;
     bool           is_weak_extern;
     PirGlobalSeg   seg;
+    uint16_t       addrspace; /* Address space (0 = default RAM, 1 = AVR Flash PROGMEM, etc.) */
     const char    *section;
     uint32_t       align;
     PirType        type;      /* HIR global type; flattened in LIR */
@@ -569,6 +755,7 @@ typedef struct {
     bool           is_braced;
     PirGlobalItem *items;
     uint32_t       item_count;
+    PirDbgId       dbg_id;    /* PIR_INVALID_ID if no !dbg attachment */
 } PirGlobal;
 
 typedef struct {
@@ -577,13 +764,23 @@ typedef struct {
 } PirFileDecl;
 
 typedef struct {
+    const char *name;
+    const char *target;
+    uint32_t    src_line;
+    PirLinkage  linkage;
+} PirAlias;
+
+typedef struct {
     PirArena              arena;
     const char           *target_triple;
     PIR_VEC(PirFileDecl)  files;
     PIR_VEC(PirAggDef)    agg_types;
     PIR_VEC(PirSigDef)    sigs;
     PIR_VEC(PirGlobal)    globals;
+    PIR_VEC(PirAlias)     aliases;
     PIR_VEC(PirFunction)  funcs;
+    PIR_VEC(const char *) module_asms;
+    PIR_VEC(PirDbgRec)    dbg_recs;
 } PirModule;
 
 /* =========================================================================
@@ -629,9 +826,16 @@ static inline bool pir_os_is_elf_unix(PirOs os) {
     return os == PIR_OS_LINUX || os == PIR_OS_FREEBSD || os == PIR_OS_OPENBSD;
 }
 
+typedef enum {
+    PIR_UNWIND_SHADOW_STACK = 0,
+    PIR_UNWIND_TABLE
+} PirUnwindModel;
+
 typedef struct {
-    uint16_t max_simd_bits;   /* 0, 128, or 256 */
-    uint8_t  max_int_bits;    /* 16, 32, or 64 (0 treated as 64) */
+    uint16_t       max_simd_bits;   /* 0, 128, or 256 */
+    uint8_t        max_int_bits;    /* 16, 32, or 64 (0 treated as 64) */
+    uint8_t        max_ret_regs;    /* Max native LIR multi-value return regs (1..8; 0 treated as 1) */
+    PirUnwindModel unwind_model;    /* shadow_stack (default) or table (PC-range rel32 LSDA) */
     bool     has_mul_wide;
     bool     has_add_carry;
     bool     has_ovf_ops;
@@ -639,6 +843,14 @@ typedef struct {
     bool     has_switch;
     bool     has_hw_fp;       /* false -> soft-float legalization (f32->i32, f64->i64) */
     bool     has_hw_div;      /* false -> libcall div/rem on native int width */
+    bool     has_trap_if;     /* true -> backend lowers PIR_OP_TRAP_IF directly */
+    bool     has_tailcall;    /* true -> backend lowers PIR_OP_TAILCALL* directly */
+    bool     has_hw_fabs_fsqrt; /* true -> backend lowers scalar fabs/fsqrt directly */
+    bool     has_hw_fma;      /* true -> backend lowers scalar fma directly */
+    bool     has_hw_round_fp; /* true -> backend lowers scalar floor/ceil/trunc/round directly */
+    bool     has_hw_fmin_fmax;/* true -> backend lowers scalar fmin/fmax directly */
+    bool     has_hw_rot;      /* true -> backend lowers scalar rotl/rotr directly */
+    bool     has_hw_bitrev;   /* true -> backend lowers scalar bitrev directly */
 } PirBackendCaps;
 
 typedef struct {
@@ -649,8 +861,101 @@ typedef struct {
     bool           is_big_endian;
     uint32_t       va_list_size;
     uint32_t       va_list_align;
+    /* Target ABI/verifier properties (eliminates PIR_ARCH_* switches in verify.c) */
+    uint8_t        abi_max_multi_ret_regs;
+    bool           abi_supports_byval_size;
+    bool           abi_supports_sret_x8;
+    bool           abi_supports_sret_rax;
+    bool           abi_multi_ret_pads_regs;
+    bool           abi_multi_ret_allows_partial_fp;
+    uint16_t       readonly_addrspace;
+    bool           forbids_func_reloc_offset;
     PirBackendCaps caps;
 } PirTargetSpec;
+
+static inline bool pir_type_is_void(PirType t) {
+    return t.kind == PIR_TYPE_SCALAR && t.u.scalar == PIR_SCALAR_VOID;
+}
+
+static inline uint32_t pir_ret_list_count(PirType ret_type, uint32_t ret_count) {
+    if (ret_count > 1u) return ret_count;
+    return pir_type_is_void(ret_type) ? 0u : 1u;
+}
+
+static inline PirType pir_ret_list_type(PirType ret_type, const PirType *ret_types,
+                                        uint32_t ret_count, uint32_t idx) {
+    if (ret_types && idx < ret_count) return ret_types[idx];
+    return ret_type;
+}
+
+static inline uint32_t pir_fn_ret_count(const PirFunction *fn) {
+    return pir_ret_list_count(fn->ret_type, fn->ret_count);
+}
+
+static inline PirType pir_fn_ret_type(const PirFunction *fn, uint32_t idx) {
+    return pir_ret_list_type(fn->ret_type, fn->ret_types, fn->ret_count, idx);
+}
+
+static inline uint32_t pir_sig_ret_count(const PirSigDef *sig) {
+    return pir_ret_list_count(sig->ret_type, sig->ret_count);
+}
+
+static inline PirType pir_sig_ret_type(const PirSigDef *sig, uint32_t idx) {
+    return pir_ret_list_type(sig->ret_type, sig->ret_types, sig->ret_count, idx);
+}
+
+static inline void pir_set_ret_types(PirModule *mod, PirType *ret_type_io,
+                                     PirType **ret_types_io, uint32_t *ret_count_io,
+                                     const PirType *types, uint32_t count) {
+    if (count == 0u) {
+        *ret_type_io  = pir_type_scalar(PIR_SCALAR_VOID);
+        *ret_types_io = NULL;
+        *ret_count_io = 0u;
+    } else if (count == 1u) {
+        *ret_type_io  = types[0];
+        *ret_types_io = NULL;
+        *ret_count_io = 1u;
+    } else {
+        PirType *arr = PIR_ARENA_NEW_ARRAY(&mod->arena, PirType, count);
+        for (uint32_t i = 0u; i < count; ++i) arr[i] = types[i];
+        *ret_type_io  = arr[0];
+        *ret_types_io = arr;
+        *ret_count_io = count;
+    }
+}
+
+static inline uint32_t pir_inst_result_count(const PirInst *inst) {
+    if (inst->result_count > 0u) return inst->result_count;
+    if (inst->results[1] != PIR_INVALID_ID) return 2u;
+    if (inst->results[0] != PIR_INVALID_ID) return 1u;
+    return 0u;
+}
+
+static inline PirValueId pir_inst_result(const PirInst *inst, uint32_t idx) {
+    if (idx < 2u) return inst->results[idx];
+    return (inst->extra_results && idx < inst->result_count) ? inst->extra_results[idx - 2u] : PIR_INVALID_ID;
+}
+
+static inline void pir_inst_set_result(PirInst *inst, uint32_t idx, PirValueId v) {
+    if (idx < 2u) {
+        inst->results[idx] = v;
+    } else if (inst->extra_results && idx < inst->result_count) {
+        inst->extra_results[idx - 2u] = v;
+    }
+}
+
+static inline void pir_inst_alloc_results(PirModule *mod, PirInst *inst, uint32_t count) {
+    inst->results[0]    = PIR_INVALID_ID;
+    inst->results[1]    = PIR_INVALID_ID;
+    inst->extra_results = NULL;
+    inst->result_count  = count;
+    if (count > 2u) {
+        inst->extra_results = PIR_ARENA_NEW_ARRAY(&mod->arena, PirValueId, count - 2u);
+        for (uint32_t i = 0u; i < count - 2u; ++i) {
+            inst->extra_results[i] = PIR_INVALID_ID;
+        }
+    }
+}
 
 static inline PirScalarType pir_ptr_int_scalar(uint8_t ptr_bytes) {
     if (ptr_bytes == 2u) return PIR_SCALAR_I16;
@@ -686,7 +991,10 @@ static inline void pir_module_init(PirModule *m) {
     m->agg_types.data = NULL; m->agg_types.len = 0u; m->agg_types.cap = 0u;
     m->sigs.data      = NULL; m->sigs.len      = 0u; m->sigs.cap      = 0u;
     m->globals.data   = NULL; m->globals.len   = 0u; m->globals.cap   = 0u;
+    m->aliases.data   = NULL; m->aliases.len   = 0u; m->aliases.cap   = 0u;
     m->funcs.data     = NULL; m->funcs.len     = 0u; m->funcs.cap     = 0u;
+    m->module_asms.data = NULL; m->module_asms.len = 0u; m->module_asms.cap = 0u;
+    m->dbg_recs.data    = NULL; m->dbg_recs.len    = 0u; m->dbg_recs.cap    = 0u;
 }
 
 static inline void pir_module_destroy(PirModule *m) {
@@ -705,7 +1013,10 @@ static inline void pir_module_destroy(PirModule *m) {
     PIR_VEC_FREE(&m->agg_types);
     PIR_VEC_FREE(&m->sigs);
     PIR_VEC_FREE(&m->globals);
+    PIR_VEC_FREE(&m->aliases);
     PIR_VEC_FREE(&m->funcs);
+    PIR_VEC_FREE(&m->module_asms);
+    PIR_VEC_FREE(&m->dbg_recs);
     pir_arena_destroy(&m->arena);
 }
 
@@ -718,7 +1029,9 @@ static inline bool pir_type_eq(PirType a, PirType b) {
         return false;
     }
     switch (a.kind) {
-        case PIR_TYPE_SCALAR:    return a.u.scalar == b.u.scalar;
+        case PIR_TYPE_SCALAR:
+            return a.u.scalar == b.u.scalar &&
+                   (a.u.scalar != PIR_SCALAR_PTR || a.addrspace == b.addrspace);
         case PIR_TYPE_VECTOR:    return a.u.vec    == b.u.vec;
         case PIR_TYPE_NAMED_AGG: return a.u.agg_id == b.u.agg_id;
     }
@@ -732,8 +1045,10 @@ static inline bool pir_scalar_is_int(PirScalarType s) {
         case PIR_SCALAR_I32:
         case PIR_SCALAR_I64:
         case PIR_SCALAR_I128:
+        case PIR_SCALAR_IPTR:
             return true;
         case PIR_SCALAR_VOID:
+        case PIR_SCALAR_F16:
         case PIR_SCALAR_F32:
         case PIR_SCALAR_F64:
         case PIR_SCALAR_PTR:
@@ -744,23 +1059,71 @@ static inline bool pir_scalar_is_int(PirScalarType s) {
 }
 
 static inline bool pir_scalar_is_float(PirScalarType s) {
-    return s == PIR_SCALAR_F32 || s == PIR_SCALAR_F64;
+    return s == PIR_SCALAR_F16 || s == PIR_SCALAR_F32 || s == PIR_SCALAR_F64;
 }
 
 static inline uint32_t pir_scalar_bits(PirScalarType s, uint8_t ptr_bytes) {
     switch (s) {
         case PIR_SCALAR_I8:     return 8u;
-        case PIR_SCALAR_I16:    return 16u;
+        case PIR_SCALAR_I16:
+        case PIR_SCALAR_F16:    return 16u;
         case PIR_SCALAR_I32:
         case PIR_SCALAR_F32:    return 32u;
         case PIR_SCALAR_I64:
         case PIR_SCALAR_F64:    return 64u;
         case PIR_SCALAR_I128:   return 128u;
+        case PIR_SCALAR_IPTR:
         case PIR_SCALAR_PTR:    return (uint32_t)ptr_bytes * 8u;
         case PIR_SCALAR_VOID:
         case PIR_SCALAR_VALIST: return 0u;
     }
     return 0u;
+}
+
+/* Exact IEEE-754 binary32 -> binary16 (round-to-nearest-even) and binary16 -> binary32. */
+static inline uint16_t pir_f32_to_f16_bits(uint32_t f32) {
+    uint32_t sign = (f32 >> 16u) & 0x8000u;
+    uint32_t exp  = (f32 >> 23u) & 0xFFu;
+    uint32_t mant = f32 & 0x7FFFFFu;
+    if (exp == 0xFFu) {
+        if (mant == 0u) return (uint16_t)(sign | 0x7C00u); /* Inf */
+        uint16_t qnan = (uint16_t)((mant >> 13u) | 0x0200u);
+        return (uint16_t)(sign | 0x7C00u | (qnan ? qnan : 1u));
+    }
+    int32_t e = (int32_t)exp - 127 + 15;
+    if (e >= 31) return (uint16_t)(sign | 0x7C00u); /* Overflow -> Inf */
+    if (e <= 0) {
+        if (e < -10) return (uint16_t)sign; /* Underflow -> signed zero */
+        uint32_t m = mant | 0x800000u;
+        uint32_t shift = (uint32_t)(14 - e);
+        uint32_t half = UINT32_C(1) << (shift - 1u);
+        uint32_t rem  = m & ((UINT32_C(1) << shift) - 1u);
+        uint32_t res  = m >> shift;
+        if (rem > half || (rem == half && (res & 1u) != 0u)) res++;
+        return (uint16_t)(sign | res);
+    }
+    uint32_t rem = mant & 0x1FFFu;
+    uint32_t res = ((uint32_t)e << 10u) | (mant >> 13u);
+    if (rem > 0x1000u || (rem == 0x1000u && (res & 1u) != 0u)) res++;
+    return (uint16_t)(sign | res);
+}
+
+static inline uint32_t pir_f16_to_f32_bits(uint16_t h) {
+    uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16u;
+    uint32_t exp  = (h >> 10u) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    if (exp == 0u) {
+        if (mant == 0u) return sign;
+        uint32_t e = 127u - 14u;
+        while ((mant & 0x400u) == 0u) { mant <<= 1u; e--; }
+        mant &= 0x3FFu;
+        return sign | (e << 23u) | (mant << 13u);
+    }
+    if (exp == 31u) {
+        if (mant == 0u) return sign | 0x7F800000u;
+        return sign | 0x7FC00000u | (mant << 13u);
+    }
+    return sign | ((exp + (127u - 15u)) << 23u) | (mant << 13u);
 }
 
 static inline PirScalarType pir_vec_elem_scalar(PirVecType v) {
@@ -872,12 +1235,18 @@ static inline bool pir_op_is_terminator(PirOpcode op) {
         case PIR_OP_INVOKE_INDIRECT:
         case PIR_OP_RESUME:
         case PIR_OP_RET:
+        case PIR_OP_TAILCALL:
+        case PIR_OP_TAILCALL_INDIRECT:
         case PIR_OP_TRAP:
         case PIR_OP_UNREACHABLE:
             return true;
         case PIR_OP_CONST: case PIR_OP_ADDR:
         case PIR_OP_ADD: case PIR_OP_SUB: case PIR_OP_MUL:
         case PIR_OP_DIV_S: case PIR_OP_DIV_U: case PIR_OP_REM_S: case PIR_OP_REM_U:
+        case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
+        case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
+        case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U:
+        case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
         case PIR_OP_ADD_OVF_S: case PIR_OP_ADD_OVF_U:
         case PIR_OP_SUB_OVF_S: case PIR_OP_SUB_OVF_U:
         case PIR_OP_MUL_OVF_S: case PIR_OP_MUL_OVF_U:
@@ -885,8 +1254,12 @@ static inline bool pir_op_is_terminator(PirOpcode op) {
         case PIR_OP_ADD_CARRY: case PIR_OP_SUB_BORROW:
         case PIR_OP_AND: case PIR_OP_OR: case PIR_OP_XOR:
         case PIR_OP_SHL: case PIR_OP_SHR: case PIR_OP_SAR:
-        case PIR_OP_CLZ: case PIR_OP_CTZ: case PIR_OP_POPCNT: case PIR_OP_BSWAP:
+        case PIR_OP_ROTL: case PIR_OP_ROTR:
+        case PIR_OP_CLZ: case PIR_OP_CTZ: case PIR_OP_POPCNT: case PIR_OP_BSWAP: case PIR_OP_BITREV:
         case PIR_OP_FADD: case PIR_OP_FSUB: case PIR_OP_FMUL: case PIR_OP_FDIV: case PIR_OP_FNEG:
+        case PIR_OP_FABS: case PIR_OP_FMIN: case PIR_OP_FMAX:
+        case PIR_OP_FSQRT: case PIR_OP_FMA:
+        case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
         case PIR_OP_CMP_EQ: case PIR_OP_CMP_NE:
         case PIR_OP_CMP_LT_S: case PIR_OP_CMP_LT_U: case PIR_OP_CMP_LE_S: case PIR_OP_CMP_LE_U:
         case PIR_OP_CMP_GT_S: case PIR_OP_CMP_GT_U: case PIR_OP_CMP_GE_S: case PIR_OP_CMP_GE_U:
@@ -898,7 +1271,7 @@ static inline bool pir_op_is_terminator(PirOpcode op) {
         case PIR_OP_ZEXT: case PIR_OP_SEXT: case PIR_OP_TRUNC:
         case PIR_OP_FPTOSI: case PIR_OP_FPTOUI: case PIR_OP_SITOFP: case PIR_OP_UITOFP:
         case PIR_OP_FPEXT: case PIR_OP_FPTRUNC: case PIR_OP_BITCAST:
-        case PIR_OP_PTRTOINT: case PIR_OP_INTTOPTR:
+        case PIR_OP_PTRTOINT: case PIR_OP_INTTOPTR: case PIR_OP_ADDRSPACECAST:
         case PIR_OP_SPLAT: case PIR_OP_EXTRACT: case PIR_OP_INSERT: case PIR_OP_SHUFFLE:
         case PIR_OP_ALLOCA: case PIR_OP_ALLOCA_PTR: case PIR_OP_ALLOCA_DYN:
         case PIR_OP_STACKSAVE: case PIR_OP_STACKRESTORE:
@@ -910,6 +1283,8 @@ static inline bool pir_op_is_terminator(PirOpcode op) {
         case PIR_OP_VA_START: case PIR_OP_VA_ARG: case PIR_OP_VA_ARG_BUF:
         case PIR_OP_VA_COPY: case PIR_OP_VA_END:
         case PIR_OP_CALL: case PIR_OP_CALL_INDIRECT:
+        case PIR_OP_TRAP_IF: case PIR_OP_ASSUME:
+        case PIR_OP_DBG_DECLARE: case PIR_OP_DBG_VALUE:
             return false;
     }
     return false;
@@ -936,10 +1311,12 @@ static inline bool pir_global_is_all_zero(const PirGlobal *g) {
         switch (gi->kind) {
             case PIR_GITEM_ZERO:
                 break;
-            case PIR_GITEM_INT:
+            case PIR_GITEM_INT: {
+                bool item_fp = is_fp || pir_scalar_is_float(gi->item_scalar);
                 if (gi->int_lo != 0u || gi->int_hi != 0u) return false;
-                if (is_fp && gi->int_neg) return false;
+                if (item_fp && gi->int_neg) return false;
                 break;
+            }
             case PIR_GITEM_FLOAT:
                 if (gi->float_bits != 0u || (gi->has_f32_bits && gi->float32_bits != 0u)) {
                     return false;
@@ -951,6 +1328,7 @@ static inline bool pir_global_is_all_zero(const PirGlobal *g) {
                 }
                 break;
             case PIR_GITEM_RELOC:
+            case PIR_GITEM_REL32:
                 return false;
         }
     }

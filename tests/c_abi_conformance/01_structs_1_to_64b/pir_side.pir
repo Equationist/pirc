@@ -14,13 +14,13 @@ type @S24 = { i64, i64, i64 }
 type @S32 = { [4 x i64] }
 type @S64 = { [8 x i64] }
 
-extern func @c_rt_s3(%out: retbuf(@S3), %x: byval(@S3)) -> void cc "c" [nounwind]
-extern func @c_rt_s16(%out: retbuf(@S16), %x: byval(@S16)) -> void cc "c" [nounwind]
-extern func @c_rt_s17(%out: retbuf(@S17), %x: byval(@S17)) -> void cc "c" [nounwind]
-extern func @c_rt_s64(%out: retbuf(@S64), %x: byval(@S64)) -> void cc "c" [nounwind]
-extern func @c_spill_s16(%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a5: i64, %a6: i64, %s: byval(@S16)) -> i64 cc "c" [nounwind]
+extern func @c_rt_s3(%out: retbuf(@S3), %x: byval(@S3)) -> void cc "c" nounwind
+extern func @c_rt_s16(%out: retbuf(@S16), %x: byval(@S16)) -> void cc "c" nounwind
+extern func @c_rt_s17(%out: retbuf(@S17), %x: byval(@S17)) -> void cc "c" nounwind
+extern func @c_rt_s64(%out: retbuf(@S64), %x: byval(@S64)) -> void cc "c" nounwind
+extern func @c_spill_s16(%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a5: i64, %a6: i64, %s: byval(@S16)) -> i64 cc "c" nounwind
 
-export func @pir_rt_s1(%out: retbuf(@S1), %x: byval(@S1)) -> void cc "c" [nounwind] {
+export func @pir_rt_s1(%out: retbuf(@S1), %x: byval(@S1)) -> void cc "c" nounwind {
 .entry:
     %p = field_ptr @S1, %x, 0
     %v = load.i8 %p, align 1
@@ -30,7 +30,7 @@ export func @pir_rt_s1(%out: retbuf(@S1), %x: byval(@S1)) -> void cc "c" [nounwi
     ret
 }
 
-export func @pir_rt_s2(%out: retbuf(@S2), %x: byval(@S2)) -> void cc "c" [nounwind] {
+export func @pir_rt_s2(%out: retbuf(@S2), %x: byval(@S2)) -> void cc "c" nounwind {
 .entry:
     %p = field_ptr @S2, %x, 0
     %v = load.i16 %p, align 2
@@ -40,7 +40,7 @@ export func @pir_rt_s2(%out: retbuf(@S2), %x: byval(@S2)) -> void cc "c" [nounwi
     ret
 }
 
-export func @pir_rt_s3(%out: retbuf(@S3), %x: byval(@S3)) -> void cc "c" [nounwind] {
+export func @pir_rt_s3(%out: retbuf(@S3), %x: byval(@S3)) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @S3, %x, 0
     %p1 = field_ptr @S3, %x, 1
@@ -61,7 +61,7 @@ export func @pir_rt_s3(%out: retbuf(@S3), %x: byval(@S3)) -> void cc "c" [nounwi
     ret
 }
 
-export func @pir_rt_s4(%out: retbuf(@S4), %x: byval(@S4)) -> void cc "c" [nounwind] {
+export func @pir_rt_s4(%out: retbuf(@S4), %x: byval(@S4)) -> void cc "c" nounwind {
 .entry:
     %p = field_ptr @S4, %x, 0
     %v = load.i32 %p, align 4
@@ -71,7 +71,7 @@ export func @pir_rt_s4(%out: retbuf(@S4), %x: byval(@S4)) -> void cc "c" [nounwi
     ret
 }
 
-export func @pir_rt_s5(%out: retbuf(@S5), %x: byval(@S5)) -> void cc "c" [nounwind] {
+export func @pir_rt_s5(%out: retbuf(@S5), %x: byval(@S5)) -> void cc "c" nounwind {
 .entry:
     %xa = field_ptr @S5, %x, 0
     %oa = field_ptr @S5, %out, 0
@@ -87,7 +87,7 @@ export func @pir_rt_s5(%out: retbuf(@S5), %x: byval(@S5)) -> void cc "c" [nounwi
     ret
 }
 
-export func @pir_rt_s7(%out: retbuf(@S7), %x: byval(@S7)) -> void cc "c" [nounwind] {
+export func @pir_rt_s7(%out: retbuf(@S7), %x: byval(@S7)) -> void cc "c" nounwind {
 .entry:
     %xa = field_ptr @S7, %x, 0
     %oa = field_ptr @S7, %out, 0
@@ -103,7 +103,7 @@ export func @pir_rt_s7(%out: retbuf(@S7), %x: byval(@S7)) -> void cc "c" [nounwi
     ret
 }
 
-export func @pir_rt_s8(%out: retbuf(@S8), %x: byval(@S8)) -> void cc "c" [nounwind] {
+export func @pir_rt_s8(%out: retbuf(@S8), %x: byval(@S8)) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @S8, %x, 0
     %p1 = field_ptr @S8, %x, 1
@@ -118,7 +118,7 @@ export func @pir_rt_s8(%out: retbuf(@S8), %x: byval(@S8)) -> void cc "c" [nounwi
     ret
 }
 
-export func @pir_rt_s12(%out: retbuf(@S12), %x: byval(@S12)) -> void cc "c" [nounwind] {
+export func @pir_rt_s12(%out: retbuf(@S12), %x: byval(@S12)) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @S12, %x, 0
     %p1 = field_ptr @S12, %x, 1
@@ -138,7 +138,7 @@ export func @pir_rt_s12(%out: retbuf(@S12), %x: byval(@S12)) -> void cc "c" [nou
     ret
 }
 
-export func @pir_rt_s16(%out: retbuf(@S16), %x: byval(@S16)) -> void cc "c" [nounwind] {
+export func @pir_rt_s16(%out: retbuf(@S16), %x: byval(@S16)) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @S16, %x, 0
     %p1 = field_ptr @S16, %x, 1
@@ -154,7 +154,7 @@ export func @pir_rt_s16(%out: retbuf(@S16), %x: byval(@S16)) -> void cc "c" [nou
     ret
 }
 
-export func @pir_rt_s17(%out: retbuf(@S17), %x: byval(@S17)) -> void cc "c" [nounwind] {
+export func @pir_rt_s17(%out: retbuf(@S17), %x: byval(@S17)) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @S17, %x, 0
     %p1 = field_ptr @S17, %x, 1
@@ -175,7 +175,7 @@ export func @pir_rt_s17(%out: retbuf(@S17), %x: byval(@S17)) -> void cc "c" [nou
     ret
 }
 
-export func @pir_rt_s24(%out: retbuf(@S24), %x: byval(@S24)) -> void cc "c" [nounwind] {
+export func @pir_rt_s24(%out: retbuf(@S24), %x: byval(@S24)) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @S24, %x, 0
     %p1 = field_ptr @S24, %x, 1
@@ -195,7 +195,7 @@ export func @pir_rt_s24(%out: retbuf(@S24), %x: byval(@S24)) -> void cc "c" [nou
     ret
 }
 
-export func @pir_rt_s32(%out: retbuf(@S32), %x: byval(@S32)) -> void cc "c" [nounwind] {
+export func @pir_rt_s32(%out: retbuf(@S32), %x: byval(@S32)) -> void cc "c" nounwind {
 .entry:
     %xa = field_ptr @S32, %x, 0
     %oa = field_ptr @S32, %out, 0
@@ -211,7 +211,7 @@ export func @pir_rt_s32(%out: retbuf(@S32), %x: byval(@S32)) -> void cc "c" [nou
     ret
 }
 
-export func @pir_rt_s64(%out: retbuf(@S64), %x: byval(@S64)) -> void cc "c" [nounwind] {
+export func @pir_rt_s64(%out: retbuf(@S64), %x: byval(@S64)) -> void cc "c" nounwind {
 .entry:
     %xa = field_ptr @S64, %x, 0
     %oa = field_ptr @S64, %out, 0
@@ -229,7 +229,7 @@ export func @pir_rt_s64(%out: retbuf(@S64), %x: byval(@S64)) -> void cc "c" [nou
     ret
 }
 
-export func @pir_spill_s16(%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a5: i64, %a6: i64, %s: byval(@S16)) -> i64 cc "c" [nounwind] {
+export func @pir_spill_s16(%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a5: i64, %a6: i64, %s: byval(@S16)) -> i64 cc "c" nounwind {
 .entry:
     %t0 = add.i64 %a0, %a1
     %t1 = add.i64 %a2, %a3
@@ -248,7 +248,7 @@ export func @pir_spill_s16(%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a5
     ret %res
 }
 
-export func @pir_drive_c_calls() -> i64 cc "c" [nounwind] {
+export func @pir_drive_c_calls() -> i64 cc "c" nounwind {
 .entry:
     // 1. S3 -> C
     %in3 = alloca @S3

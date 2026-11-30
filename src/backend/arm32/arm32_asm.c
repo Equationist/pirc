@@ -679,6 +679,8 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 case PIR_RMW_AND:  fprintf(out, "\tand %s, %s, %s\n", gp_name(t_nv), gp_name(d), gp_name(v)); break;
                 case PIR_RMW_OR:   fprintf(out, "\torr %s, %s, %s\n", gp_name(t_nv), gp_name(d), gp_name(v)); break;
                 case PIR_RMW_XOR:  fprintf(out, "\teor %s, %s, %s\n", gp_name(t_nv), gp_name(d), gp_name(v)); break;
+                case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
+                case PIR_RMW_MAX_S: case PIR_RMW_MAX_U: break;
             }
             fprintf(out, "\t%s %s, %s, [%s]\n", stx, gp_name(t_st), gp_name(t_nv), gp_name(p));
             fprintf(out, "\tcmp %s, #0\n", gp_name(t_st));

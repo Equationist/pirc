@@ -2,7 +2,7 @@
 // EXPECT_RET: 89
 target "x86_64-unknown-linux-gnu"
 
-func @fib_rec(%n: i32) -> i32 [nounwind] {
+func @fib_rec(%n: i32) -> i32 nounwind {
 .entry:
     %base = cmp_le_s.i32 %n, 1
     br %base, .ret_n, .recurse
@@ -19,7 +19,7 @@ func @fib_rec(%n: i32) -> i32 [nounwind] {
     ret %s
 }
 
-func @is_even(%n: i32) -> i8 [nounwind] {
+func @is_even(%n: i32) -> i8 nounwind {
 .entry:
     %z = cmp_eq.i32 %n, 0
     br %z, .yes, .step
@@ -33,7 +33,7 @@ func @is_even(%n: i32) -> i8 [nounwind] {
     ret %r
 }
 
-func @is_odd(%n: i32) -> i8 [nounwind] {
+func @is_odd(%n: i32) -> i8 nounwind {
 .entry:
     %z = cmp_eq.i32 %n, 0
     br %z, .no, .step
@@ -47,7 +47,7 @@ func @is_odd(%n: i32) -> i8 [nounwind] {
     ret %r
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // fib_rec(11) = 89; is_even(14) = 1; is_odd(13) = 1; is_even(13) = 0
     %f = call @fib_rec(11)

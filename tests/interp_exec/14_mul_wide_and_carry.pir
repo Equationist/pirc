@@ -4,7 +4,7 @@ target "x86_64-unknown-linux-gnu"
 
 // Exercises exact LIR primitives emitted by LegalizeI128:
 // mul_wide_u, mul_wide_s, add_carry, sub_borrow
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // 1) Unsigned wide mul: (2^63) * 4 = 2^65 -> lo=0, hi=2
     %big = const.i64 -9223372036854775808

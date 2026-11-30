@@ -38,24 +38,24 @@ type @Packed9  = packed { i8, i64 }
 type @Big24    = { i64, i64, i8 }
 
 // Darwin ARM64 does NOT require even-register alignment for i128: (w0=i32, x1:x2=i128)
-extern func @darwin_i32_then_i128(%tag: i32, %big: i128) -> i64 cc "c" [nounwind]
-extern func @take_hfa2f(%h: byval(@Hfa2F)) -> f32 cc "c" [nounwind]
-extern func @take_hfa4f(%h: byval(@Hfa4F)) -> f32 cc "c" [nounwind]
-extern func @take_hfa2d(%h: byval(@Hfa2D)) -> f64 cc "c" [nounwind]
-extern func @take_hva2(%h: byval(@Hva2)) -> v4f32 cc "c" [nounwind]
-extern func @take_non_hfa5(%h: byval(@NonHfa5)) -> f32 cc "c" [nounwind]
-extern func @ret_non_hfa5(%out: retbuf(@NonHfa5), %v: f32) -> void cc "c" [nounwind]
-extern func @take_int_pair(%p: byval(@IntPair)) -> i32 cc "c" [nounwind]
-extern func @ret_int_pair(%out: retbuf(@IntPair), %a: i32, %b: i32) -> void cc "c" [nounwind]
-extern func @take_mixed_8b(%p: byval(@Mixed8)) -> i32 cc "c" [nounwind]
-extern func @take_mixed_16b(%p: byval(@Mixed16)) -> i64 cc "c" [nounwind]
-extern func @take_packed_9b(%p: byval(@Packed9)) -> i64 cc "c" [nounwind]
-extern func @take_big_24b(%p: byval(@Big24)) -> i64 cc "c" [nounwind]
-extern func @ret_big_24b(%out: retbuf(@Big24), %v: i64) -> void cc "c" [nounwind]
-extern func @take_simd_wrap(%w: byval(@SimdWrap)) -> v4f32 cc "c" [nounwind]
-extern func @ret_simd_wrap(%out: retbuf(@SimdWrap), %v: v4f32) -> void cc "c" [nounwind]
+extern func @darwin_i32_then_i128(%tag: i32, %big: i128) -> i64 cc "c" nounwind
+extern func @take_hfa2f(%h: byval(@Hfa2F)) -> f32 cc "c" nounwind
+extern func @take_hfa4f(%h: byval(@Hfa4F)) -> f32 cc "c" nounwind
+extern func @take_hfa2d(%h: byval(@Hfa2D)) -> f64 cc "c" nounwind
+extern func @take_hva2(%h: byval(@Hva2)) -> v4f32 cc "c" nounwind
+extern func @take_non_hfa5(%h: byval(@NonHfa5)) -> f32 cc "c" nounwind
+extern func @ret_non_hfa5(%out: retbuf(@NonHfa5), %v: f32) -> void cc "c" nounwind
+extern func @take_int_pair(%p: byval(@IntPair)) -> i32 cc "c" nounwind
+extern func @ret_int_pair(%out: retbuf(@IntPair), %a: i32, %b: i32) -> void cc "c" nounwind
+extern func @take_mixed_8b(%p: byval(@Mixed8)) -> i32 cc "c" nounwind
+extern func @take_mixed_16b(%p: byval(@Mixed16)) -> i64 cc "c" nounwind
+extern func @take_packed_9b(%p: byval(@Packed9)) -> i64 cc "c" nounwind
+extern func @take_big_24b(%p: byval(@Big24)) -> i64 cc "c" nounwind
+extern func @ret_big_24b(%out: retbuf(@Big24), %v: i64) -> void cc "c" nounwind
+extern func @take_simd_wrap(%w: byval(@SimdWrap)) -> v4f32 cc "c" nounwind
+extern func @ret_simd_wrap(%out: retbuf(@SimdWrap), %v: v4f32) -> void cc "c" nounwind
 
-export func @driver(%tag: i32, %big: i128, %v: v4f32) -> i64 cc "c" [nounwind] {
+export func @driver(%tag: i32, %big: i128, %v: v4f32) -> i64 cc "c" nounwind {
 .entry:
     %h2f = alloca @Hfa2F
     %h4f = alloca @Hfa4F

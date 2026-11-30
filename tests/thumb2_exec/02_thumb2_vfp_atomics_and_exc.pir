@@ -14,7 +14,7 @@ func @throw_inner(%flag: i32) -> i32 cc "c" {
     %is_t = cmp_ne.i32 %flag, 0
     br %is_t, .do_throw, .ok
 .do_throw:
-    %e = const.ptr @exn_obj
+    %e = addr @exn_obj
     resume %e
 .ok:
     ret 42
@@ -31,7 +31,7 @@ func @mid_frame(%flag: i32, %keep: f64) -> f64 cc "c" {
     resume %exn
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // 1. All 12 ordered/unordered VFPv5-D16 fcmp predicates on NaN & normal values
     %z = const.f64 0.0
@@ -95,22 +95,22 @@ export func @main() -> i32 cc "c" [nounwind] {
 
 .t3:
     // 3. Hardware LL/SC atomics: 8-bit, 16-bit, 32-bit, 64-bit
-    %p8 = const.ptr @g_a8
+    %p8 = addr @g_a8
     %o8 = atomic_rmw.add.i8 %p8, 5 [seq_cst]
     %v8, %c8 = atomic_cmpxchg.i8 %p8, 15, 30 [seq_cst, seq_cst]
     %l8 = atomic_load.i8 %p8 [seq_cst]
 
-    %p16 = const.ptr @g_a16
+    %p16 = addr @g_a16
     %o16 = atomic_rmw.add.i16 %p16, 234 [seq_cst]
     %v16, %c16 = atomic_cmpxchg.i16 %p16, 1234, 5678 [seq_cst, seq_cst]
     %l16 = atomic_load.i16 %p16 [seq_cst]
 
-    %p32 = const.ptr @g_a32
+    %p32 = addr @g_a32
     %o32 = atomic_rmw.add.i32 %p32, 50000 [seq_cst]
     %v32, %c32 = atomic_cmpxchg.i32 %p32, 150000, 200000 [seq_cst, seq_cst]
     %l32 = atomic_load.i32 %p32 [seq_cst]
 
-    %p64 = const.ptr @g_a64
+    %p64 = addr @g_a64
     %o64 = atomic_rmw.add.i64 %p64, 5000000000 [seq_cst]
     %v64, %c64 = atomic_cmpxchg.i64 %p64, 15000000000, 25000000000 [seq_cst, seq_cst]
     %l64 = atomic_load.i64 %p64 [seq_cst]

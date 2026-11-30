@@ -21,7 +21,7 @@ export func @log_and_sum(%fmt: ptr, %n: i32, ...) -> i32 cc "c" {
     %first = va_arg.i32 %ap
     va_end %ap
 
-    %f = const.ptr @fmt_str
+    %f = addr @fmt_str
     call @printf(%f, %first, 42: i32, 3.14: f64, %pair: byval(@Pair))
     ret %first
 }

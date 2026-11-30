@@ -4,7 +4,7 @@
  *
  * Freestanding C99 runtime helpers for bare-metal SPARCv9 64-bit Big-Endian
  * (sparc64-unknown-elf on QEMU sun4u):
- *   - 128-bit div/rem (__divti3, __udivti3, __modti3, __umodti3) (big-endian U128)
+ *   - 128-bit div/rem (__pir_divti3, __pir_udivti3, __pir_modti3, __pir_umodti3) (big-endian U128)
  *   - Shadow-stack exception unwinder (__pir_unwind_resume, __pir_exc_head)
  *   - Minimal freestanding libc (memcpy, memmove, memset, memcmp, strlen,
  *     bump malloc/calloc/realloc/free, putchar, puts, printf, exit, abort)
@@ -66,15 +66,15 @@ static void ti3_common(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint
     *out = res;
 }
 
-void __divti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi);
-void __udivti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi);
-void __modti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi);
-void __umodti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi);
+void __pir_divti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi);
+void __pir_udivti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi);
+void __pir_modti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi);
+void __pir_umodti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi);
 
-void __divti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi)  { ti3_common(out, alo, ahi, blo, bhi, 1, 0); }
-void __udivti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi) { ti3_common(out, alo, ahi, blo, bhi, 0, 0); }
-void __modti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi)  { ti3_common(out, alo, ahi, blo, bhi, 1, 1); }
-void __umodti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi) { ti3_common(out, alo, ahi, blo, bhi, 0, 1); }
+void __pir_divti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi)  { ti3_common(out, alo, ahi, blo, bhi, 1, 0); }
+void __pir_udivti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi) { ti3_common(out, alo, ahi, blo, bhi, 0, 0); }
+void __pir_modti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi)  { ti3_common(out, alo, ahi, blo, bhi, 1, 1); }
+void __pir_umodti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi) { ti3_common(out, alo, ahi, blo, bhi, 0, 1); }
 
 /* =========================================================================
  * Shadow-Stack Exception Unwinder (non-TLS on bare-metal single-core SPARCv9)

@@ -814,7 +814,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                 }
                 continue;
             }
-            if (ins.op == MI_A64_RET) {
+            if (ins.op == MI_A64_RET || ins.op == MI_A64_TAIL_B || ins.op == MI_A64_TAIL_BR) {
                 /* Epilogue: restore callee-saved FP & GP pairs, mov sp, x29, ldp x29, x30, [sp], #16, ret */
                 for (uint32_t i = n_fp_pairs; i-- > 0u; ) {
                     MPReg r0 = cs_fp[i * 2u];

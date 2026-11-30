@@ -8,7 +8,7 @@
 target "aarch64-apple-darwin"
 
 // simplify_cfg must prune unreachable blocks, fold constant br, and merge single-pred chains.
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %c = const.i8 1
     br %c, .mid(20), .dead_const(99)

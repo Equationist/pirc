@@ -16,7 +16,7 @@ func @ret_v256_internal(%x: i32) -> v8i32 {
     ret %w
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %x = call @ret_i128_internal(11, 22)
     %lo = trunc.i64 %x

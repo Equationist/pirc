@@ -6,7 +6,7 @@ type @Big = { i32, i32, i32, i32 }
 @g_atom32 = global i32 = 100, align 4
 @g_atom64 = global i64 = 1000000000000, align 8
 
-func @make_big(%out: retbuf(@Big), %a: i32, %b: i32, %c: i32, %d: i32) -> void cc "c" [nounwind] {
+func @make_big(%out: retbuf(@Big), %a: i32, %b: i32, %c: i32, %d: i32) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Big, %out, 0
     %p1 = field_ptr @Big, %out, 1
@@ -19,7 +19,7 @@ func @make_big(%out: retbuf(@Big), %a: i32, %b: i32, %c: i32, %d: i32) -> void c
     ret
 }
 
-func @sum_big(%b: byval(@Big)) -> i32 cc "c" [nounwind] {
+func @sum_big(%b: byval(@Big)) -> i32 cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Big, %b, 0
     %p1 = field_ptr @Big, %b, 1
@@ -35,7 +35,7 @@ func @sum_big(%b: byval(@Big)) -> i32 cc "c" [nounwind] {
     ret %s
 }
 
-func @fp_math(%a: f64, %b: f64, %c: f32) -> i32 cc "c" [nounwind] {
+func @fp_math(%a: f64, %b: f64, %c: f32) -> i32 cc "c" nounwind {
 .entry:
     %sum  = fadd.f64 %a, %b
     %c64  = fpext.f64 %c
@@ -46,7 +46,7 @@ func @fp_math(%a: f64, %b: f64, %c: f32) -> i32 cc "c" [nounwind] {
     ret %r
 }
 
-func @va_sum(%n: i32, ...) -> i32 cc "c" [nounwind] {
+func @va_sum(%n: i32, ...) -> i32 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -64,7 +64,7 @@ func @va_sum(%n: i32, ...) -> i32 cc "c" [nounwind] {
     ret %acc
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // 1. Big-endian byte order check on 0x11223344
     %be_slot = alloca i32, align 4
@@ -108,7 +108,7 @@ export func @main() -> i32 cc "c" [nounwind] {
 
 .chk_atom:
     // 5. Hardware cas.l atomic RMW & CMPXCHG + 64-bit atomic
-    %ap32 = const.ptr @g_atom32
+    %ap32 = addr @g_atom32
     %old32 = atomic_rmw.add.i32 %ap32, 23 [seq_cst]
     %old32_ok = cmp_eq.i32 %old32, 100
     %cas_old, %cas_ok = atomic_cmpxchg.i32 %ap32, 123, 200 [seq_cst, seq_cst]

@@ -22,13 +22,13 @@ type @Hfa32 = { f64, f64 }, align 32
 
 @g_z128 = global i128 = { zeroinit }, align 16
 
-func @custom_sec_fn(%x: i32) -> i32 cc "c" section "__TEXT,__pir_r4" [nounwind] {
+func @custom_sec_fn(%x: i32) -> i32 cc "c" section "__TEXT,__pir_r4" nounwind {
 .entry:
     %r = add.i32 %x, 41 [wrap]
     ret %r
 }
 
-func @multi_switch_i128(%a: i128, %b: i128) -> i32 cc "c" [nounwind] {
+func @multi_switch_i128(%a: i128, %b: i128) -> i32 cc "c" nounwind {
 .entry:
     switch.i128 %a, default .a_def [
         0 -> .a_0,
@@ -59,7 +59,7 @@ func @multi_switch_i128(%a: i128, %b: i128) -> i32 cc "c" [nounwind] {
     ret %r3
 }
 
-func @i128_fp_round_and_trap() -> i32 cc "c" [nounwind] {
+func @i128_fp_round_and_trap() -> i32 cc "c" nounwind {
 .entry:
     // Exact double-rounding trap for uitofp.f64:
     // ((2^53 + 1) << 10) + 1 = 0x2000000000000401 (exact midpoint + 1 ULP -> rounds UP!)
@@ -102,7 +102,7 @@ func @i128_fp_round_and_trap() -> i32 cc "c" [nounwind] {
     ret %res
 }
 
-func @fptoi_trap_bounds(%f_mhalf: f64, %f_m128h: f64, %f_m32k: f64, %f_m2g: f64) -> i32 cc "c" [nounwind] {
+func @fptoi_trap_bounds(%f_mhalf: f64, %f_m128h: f64, %f_m32k: f64, %f_m2g: f64) -> i32 cc "c" nounwind {
 .entry:
     // trunc(-0.5) == 0 -> valid for unsigned & signed [trap]
     %u8 = fptoui.i8 %f_mhalf [trap]
@@ -130,7 +130,7 @@ func @fptoi_trap_bounds(%f_mhalf: f64, %f_m128h: f64, %f_m32k: f64, %f_m2g: f64)
     ret %r
 }
 
-func @switch_i8_signed(%x: i8) -> i32 cc "c" [nounwind] {
+func @switch_i8_signed(%x: i8) -> i32 cc "c" nounwind {
 .entry:
     switch.i8 %x, default .def [
         -128 -> .c_min,
@@ -153,7 +153,7 @@ func @switch_i8_signed(%x: i8) -> i32 cc "c" [nounwind] {
     ret 99
 }
 
-func @bitcast_imm_test() -> i32 cc "c" [nounwind] {
+func @bitcast_imm_test() -> i32 cc "c" nounwind {
 .entry:
     %f1 = bitcast.f32 1065353216
     %d1 = bitcast.f64 4607182418800017408
@@ -164,7 +164,7 @@ func @bitcast_imm_test() -> i32 cc "c" [nounwind] {
     ret %r
 }
 
-func @make_hfa32(%out: retbuf(@Hfa32), %a: f64, %b: f64, %ok_ptr: ptr) -> void cc "c" [nounwind] {
+func @make_hfa32(%out: retbuf(@Hfa32), %a: f64, %b: f64, %ok_ptr: ptr) -> void cc "c" nounwind {
 .entry:
     %pi = ptrtoint.i64 %out
     %rem = and.i64 %pi, 31
@@ -178,7 +178,7 @@ func @make_hfa32(%out: retbuf(@Hfa32), %a: f64, %b: f64, %ok_ptr: ptr) -> void c
     ret
 }
 
-func @neg_i32_ptr_add_alias() -> i32 cc "c" [nounwind] {
+func @neg_i32_ptr_add_alias() -> i32 cc "c" nounwind {
 .entry:
     %arr = alloca [4 x i32], align 4
     %p0 = ptr_add.i64 %arr, 0
@@ -194,7 +194,7 @@ func @neg_i32_ptr_add_alias() -> i32 cc "c" [nounwind] {
     ret %v
 }
 
-func @licm_guarded_uninit(%n: i32, %flag: i8) -> i32 cc "c" [nounwind] {
+func @licm_guarded_uninit(%n: i32, %flag: i8) -> i32 cc "c" nounwind {
 .entry:
     %slot = alloca i32, align 4
     jmp .loop(0, 0)
@@ -217,7 +217,7 @@ func @licm_guarded_uninit(%n: i32, %flag: i8) -> i32 cc "c" [nounwind] {
     ret %acc
 }
 
-func @cfg_nonbool_cond(%c: i8, %a: i32, %b: i32) -> i32 cc "c" [nounwind] {
+func @cfg_nonbool_cond(%c: i8, %a: i32, %b: i32) -> i32 cc "c" nounwind {
 .entry:
     br %c, .t, .f
 .t:
@@ -228,7 +228,7 @@ func @cfg_nonbool_cond(%c: i8, %a: i32, %b: i32) -> i32 cc "c" [nounwind] {
     ret %v
 }
 
-func @vec_fminmax_ieee() -> i32 cc "c" [nounwind] {
+func @vec_fminmax_ieee() -> i32 cc "c" nounwind {
 .entry:
     // Signed zero: -0.0 < +0.0 is false, so select(olt(-0.0, +0.0), -0.0, +0.0) MUST return +0.0 (bits 0x0)!
     %mz_i = const.i32 0x80000000
@@ -258,7 +258,7 @@ func @vec_fminmax_ieee() -> i32 cc "c" [nounwind] {
     ret %r
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // 1. Custom executable function section
     %r1 = call @custom_sec_fn(1)

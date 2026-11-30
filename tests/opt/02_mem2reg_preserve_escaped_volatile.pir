@@ -5,10 +5,10 @@
 // EXPECT_LIR_CONTAINS: @escape_sink
 target "aarch64-apple-darwin"
 
-extern func @escape_sink(%p: ptr) -> void cc "c" [nounwind]
+extern func @escape_sink(%p: ptr) -> void cc "c" nounwind
 
 // Escaped alloca and volatile-accessed alloca must NOT be promoted by mem2reg.
-export func @preserve_allocas(%x: i32) -> i32 cc "c" [nounwind] {
+export func @preserve_allocas(%x: i32) -> i32 cc "c" nounwind {
 .entry:
     %esc = alloca.ptr 4, align 4
     %vol = alloca.ptr 4, align 4

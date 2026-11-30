@@ -88,9 +88,7 @@ static void walk_hfa_memo(const PirModule *mod, const PirTargetSpec *target,
 
     HfaWalk local = { true, false, pir_type_scalar(PIR_SCALAR_VOID), 0u, 1u };
     const PirAggDef *agg = &mod->agg_types.data[aid];
-    if (agg->kind == PIR_AGG_PAD) {
-        local.valid = false;
-    } else if (agg->kind == PIR_AGG_ARRAY) {
+    if (agg->kind == PIR_AGG_ARRAY) {
         PirTypeLayout el = pir_type_layout(mod, target, agg->elem_type);
         if (el.size == 0u || agg->array_len == 0u || agg->array_len > 4u) {
             local.valid = false;
@@ -140,7 +138,9 @@ static void walk_hfa_memo(const PirModule *mod, const PirTargetSpec *target,
         uint64_t pos = 0u;
         for (uint32_t i = 0u; i < agg->field_count && local.valid; ++i) {
             PirTypeLayout fl = pir_type_layout(mod, target, agg->fields[i]);
-            uint64_t foff = (agg->kind == PIR_AGG_STRUCT) ? a64_align_up(pos, fl.align) : pos;
+            uint64_t foff = (agg->kind == PIR_AGG_LAYOUT)
+                            ? (agg->field_offsets ? agg->field_offsets[i] : 0u)
+                            : ((agg->kind == PIR_AGG_STRUCT) ? a64_align_up(pos, fl.align) : pos);
             walk_hfa_memo(mod, target, agg->fields[i], foff, &local, cache, done);
             pos = foff + fl.size;
         }

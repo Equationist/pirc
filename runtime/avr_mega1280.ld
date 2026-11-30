@@ -15,13 +15,13 @@ MEMORY {
 }
 
 SECTIONS {
-    .text 0x000000 : {
+    /* Place .vectors, startup, .progmem (16-bit lpm), and .data LMA in low Flash (< 64 KiB)
+     * BEFORE .text so 16-bit PROGMEM loads and startup .data copy always stay below 64 KiB. */
+    .init 0x000000 : {
         KEEP(*(.vectors))
         *(.text.startup)
-        *(.text .text.*)
         *(.progmem .progmem.*)
         . = ALIGN(2);
-        _etext = .;
     } > FLASH
 
     .data : {
@@ -34,6 +34,12 @@ SECTIONS {
     } > SRAM AT> FLASH
 
     __data_load_start = LOADADDR(.data);
+
+    .text ALIGN(LOADADDR(.data) + SIZEOF(.data), 2) : {
+        *(.text .text.*)
+        . = ALIGN(2);
+        _etext = .;
+    } > FLASH
 
     .bss (NOLOAD) : {
         __bss_start = .;

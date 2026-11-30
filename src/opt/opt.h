@@ -42,9 +42,9 @@ enum {
 /* Shared optimizer predicates */
 bool     pir_op_is_tls_sym(const PirModule *mod, const PirOperand *op);
 uint32_t pir_inst_effects(const PirModule *mod, const PirFunction *fn, const PirInst *ins);
-bool     pir_inst_is_pure_math_call(const PirModule *mod, const PirFunction *fn, const PirInst *ins);
 bool     pir_is_returns_twice_name(const char *name);
-bool     pir_fn_has_returns_twice(const PirFunction *fn);
+bool     pir_call_is_returns_twice(const PirModule *mod, const PirInst *ins);
+bool     pir_fn_has_returns_twice(const PirModule *mod, const PirFunction *fn);
 bool     pir_operand_is_proven_bool_i8(const PirFunction *fn, PirOperand op);
 bool     pir_operand_eq_exact(PirOperand a, PirOperand b);
 

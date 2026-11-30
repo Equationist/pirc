@@ -3,7 +3,7 @@
 // EXPECT_RET: 59
 target "x86_64-unknown-linux-gnu"
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // 16-bit, 32-bit, 64-bit checked overflow ops
     %a16, %o16 = add_ovf_s.i16 32767, 1

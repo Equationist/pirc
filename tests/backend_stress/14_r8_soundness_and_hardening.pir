@@ -10,7 +10,7 @@
 // - LICM TLS address non-speculation & [readonly] call safety
 target "aarch64-apple-darwin"
 
-type @Pad1 = { pad 4 }
+type @Pad1 = layout(size 4, align 1) {}
 type @Pad2 = { @Pad1, @Pad1 }
 type @Pad3 = { @Pad2, @Pad2 }
 type @Pad4 = { @Pad3, @Pad3 }
@@ -38,7 +38,7 @@ func @ro_helper(%p: ptr) -> i64 cc "c" readonly {
     ret %v
 }
 
-func @mem2_roundtrip(%out: retbuf(@Mem2), %in: byval(@Mem2)) -> void cc "c" [nounwind] {
+func @mem2_roundtrip(%out: retbuf(@Mem2), %in: byval(@Mem2)) -> void cc "c" nounwind {
 .entry:
     %b0 = load.i8 %in, align 1
     %p1 = ptr_add.i64 %in, 1
@@ -51,7 +51,7 @@ func @mem2_roundtrip(%out: retbuf(@Mem2), %in: byval(@Mem2)) -> void cc "c" [nou
     ret
 }
 
-func @vec256_add_sum(%a: v8i32, %b: v8i32) -> i32 cc "c" [nounwind] {
+func @vec256_add_sum(%a: v8i32, %b: v8i32) -> i32 cc "c" nounwind {
 .entry:
     %s = add.v8i32 %a, %b [wrap]
     %e0 = extract.v8i32 %s, 0
@@ -60,7 +60,7 @@ func @vec256_add_sum(%a: v8i32, %b: v8i32) -> i32 cc "c" [nounwind] {
     ret %sum
 }
 
-func @tco_sum(%n: i64, %acc: i64) -> i64 cc "c" [nounwind] {
+func @tco_sum(%n: i64, %acc: i64) -> i64 cc "c" nounwind {
 .entry:
     %done = cmp_le_s.i64 %n, 0
     br %done, .ret_acc, .step
@@ -73,7 +73,7 @@ func @tco_sum(%n: i64, %acc: i64) -> i64 cc "c" [nounwind] {
     ret %r
 }
 
-func @licm_tls_and_ro(%n: i64, %buf: ptr) -> i64 cc "c" [nounwind] {
+func @licm_tls_and_ro(%n: i64, %buf: ptr) -> i64 cc "c" nounwind {
 .entry:
     jmp .loop(0, 0)
 .loop(%i: i64, %acc: i64):
@@ -92,7 +92,7 @@ func @licm_tls_and_ro(%n: i64, %buf: ptr) -> i64 cc "c" [nounwind] {
     ret %acc
 }
 
-func @f32_exact_parse() -> i32 cc "c" [nounwind] {
+func @f32_exact_parse() -> i32 cc "c" nounwind {
 .entry:
     // 7.038531e-26 is a classic double-rounding midpoint for IEEE-754 binary32:
     // direct strtof -> 0x15a4a126, double->float -> 0x15a4a125

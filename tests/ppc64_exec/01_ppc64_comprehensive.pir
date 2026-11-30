@@ -8,7 +8,7 @@ target "powerpc64le-unknown-elf"
 @g_atom32 = global i32 = 100, align 4
 @g_atom8  = global i8  = 10, align 1
 
-func @dense_sw(%x: i64) -> i64 cc "c" [nounwind] {
+func @dense_sw(%x: i64) -> i64 cc "c" nounwind {
 .entry:
     switch.i64 %x, default .def [
         0 -> .c0,
@@ -25,7 +25,7 @@ func @dense_sw(%x: i64) -> i64 cc "c" [nounwind] {
 .def: ret 99
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // 1. Dense switch
     %sw0 = call @dense_sw(3)

@@ -28,6 +28,10 @@ static int32_t rds32(const uint8_t *p) { return (int32_t)rd32(p); }
 static uint64_t rd64(const uint8_t *p) {
     return (uint64_t)rd32(p) | ((uint64_t)rd32(p + 4) << 32u);
 }
+static void wr16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8u) & 0xFFu);
+}
 static void wr32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v & 0xFFu);
     p[1] = (uint8_t)((v >> 8u) & 0xFFu);
@@ -51,6 +55,7 @@ static void wr64(uint8_t *p, uint64_t v) {
 #define IMAGE_REL_AMD64_REL32_3  0x0007u
 #define IMAGE_REL_AMD64_REL32_4  0x0008u
 #define IMAGE_REL_AMD64_REL32_5  0x0009u
+#define IMAGE_REL_AMD64_SECTION  0x000Au
 #define IMAGE_REL_AMD64_SECREL   0x000Bu
 
 /* ---- Win64 ms_abi runtime shims ---- */
@@ -76,10 +81,50 @@ static float __attribute__((ms_abi)) w_sqrtf(float x) { return sqrtf(x); }
 static double __attribute__((ms_abi)) w_fabs(double x) { return fabs(x); }
 static float __attribute__((ms_abi)) w_fabsf(float x) { return fabsf(x); }
 static double __attribute__((ms_abi)) w_floor(double x) { return floor(x); }
+static float __attribute__((ms_abi)) w_floorf(float x) { return floorf(x); }
 static double __attribute__((ms_abi)) w_ceil(double x) { return ceil(x); }
+static float __attribute__((ms_abi)) w_ceilf(float x) { return ceilf(x); }
+static double __attribute__((ms_abi)) w_trunc(double x) { return trunc(x); }
+static float __attribute__((ms_abi)) w_truncf(float x) { return truncf(x); }
+static double __attribute__((ms_abi)) w_round(double x) { return round(x); }
+static float __attribute__((ms_abi)) w_roundf(float x) { return roundf(x); }
+static double __attribute__((ms_abi)) w_fma(double a, double b, double c) { return fma(a, b, c); }
+static float __attribute__((ms_abi)) w_fmaf(float a, float b, float c) { return fmaf(a, b, c); }
+static double __attribute__((ms_abi)) w_fmin(double a, double b) { return fmin(a, b); }
+static float __attribute__((ms_abi)) w_fminf(float a, float b) { return fminf(a, b); }
+static double __attribute__((ms_abi)) w_fmax(double a, double b) { return fmax(a, b); }
+static float __attribute__((ms_abi)) w_fmaxf(float a, float b) { return fmaxf(a, b); }
 static double __attribute__((ms_abi)) w_fmod(double x, double y) { return fmod(x, y); }
 static float __attribute__((ms_abi)) w_fmodf(float x, float y) { return fmodf(x, y); }
 static double __attribute__((ms_abi)) w_pow(double x, double y) { return pow(x, y); }
+
+static void __attribute__((ms_abi)) w_atomic_load_16(const void *ptr, void *out, int32_t order) {
+    (void)order; memcpy(out, ptr, 16u);
+}
+static void __attribute__((ms_abi)) w_atomic_store_16(void *ptr, const void *val, int32_t order) {
+    (void)order; memcpy(ptr, val, 16u);
+}
+static void __attribute__((ms_abi)) w_atomic_rmw_16(int32_t op, void *ptr, const void *val, void *out, int32_t order) {
+    (void)order;
+    uint64_t o[2], v[2], n[2];
+    memcpy(o, ptr, 16u); memcpy(v, val, 16u); memcpy(out, o, 16u);
+    n[0] = o[0]; n[1] = o[1];
+    if (op == 0)      { n[0] = o[0] + v[0]; n[1] = o[1] + v[1] + (n[0] < o[0] ? 1u : 0u); }
+    else if (op == 1) { n[0] = o[0] - v[0]; n[1] = o[1] - v[1] - (o[0] < v[0] ? 1u : 0u); }
+    else if (op == 2) { n[0] = o[0] & v[0]; n[1] = o[1] & v[1]; }
+    else if (op == 3) { n[0] = o[0] | v[0]; n[1] = o[1] | v[1]; }
+    else if (op == 4) { n[0] = o[0] ^ v[0]; n[1] = o[1] ^ v[1]; }
+    else if (op == 5) { n[0] = v[0];        n[1] = v[1];        }
+    memcpy(ptr, n, 16u);
+}
+static uint8_t __attribute__((ms_abi)) w_atomic_cmpxchg_16(void *ptr, const void *exp, const void *des, void *out, int32_t s, int32_t f) {
+    (void)s; (void)f;
+    uint8_t cur[16];
+    memcpy(cur, ptr, 16u); memcpy(out, cur, 16u);
+    uint8_t ok = (memcmp(cur, exp, 16u) == 0) ? 1u : 0u;
+    if (ok) memcpy(ptr, des, 16u);
+    return ok;
+}
 
 /* Minimal Win64 ms_abi printf supporting %d,%i,%u,%ld,%lu,%lld,%llu,%x,%X,%p,%s,%c,%f,%g,%% */
 static int __attribute__((ms_abi)) w_printf(const char *fmt, ...) {
@@ -279,14 +324,30 @@ static const HostShim HOST_SHIMS[] = {
     { "fabs", (void *)w_fabs, true },
     { "fabsf", (void *)w_fabsf, true },
     { "floor", (void *)w_floor, true },
+    { "floorf", (void *)w_floorf, true },
     { "ceil", (void *)w_ceil, true },
+    { "ceilf", (void *)w_ceilf, true },
+    { "trunc", (void *)w_trunc, true },
+    { "truncf", (void *)w_truncf, true },
+    { "round", (void *)w_round, true },
+    { "roundf", (void *)w_roundf, true },
+    { "fma", (void *)w_fma, true },
+    { "fmaf", (void *)w_fmaf, true },
+    { "fmin", (void *)w_fmin, true },
+    { "fminf", (void *)w_fminf, true },
+    { "fmax", (void *)w_fmax, true },
+    { "fmaxf", (void *)w_fmaxf, true },
     { "fmod", (void *)w_fmod, true },
     { "fmodf", (void *)w_fmodf, true },
     { "pow", (void *)w_pow, true },
-    { "__divti3", (void *)w_divti3, true },
-    { "__udivti3", (void *)w_udivti3, true },
-    { "__modti3", (void *)w_modti3, true },
-    { "__umodti3", (void *)w_umodti3, true },
+    { "__pir_divti3", (void *)w_divti3, true },
+    { "__pir_udivti3", (void *)w_udivti3, true },
+    { "__pir_modti3", (void *)w_modti3, true },
+    { "__pir_umodti3", (void *)w_umodti3, true },
+    { "__pir_atomic_load_16", (void *)w_atomic_load_16, true },
+    { "__pir_atomic_store_16", (void *)w_atomic_store_16, true },
+    { "__pir_atomic_rmw_16", (void *)w_atomic_rmw_16, true },
+    { "__pir_atomic_cmpxchg_16", (void *)w_atomic_cmpxchg_16, true },
     { "__chkstk", (void *)w_chkstk, true },
     { "___chkstk_ms", (void *)w_chkstk, true },
     { "__pir_setjmp", (void *)w_setjmp, true },
@@ -565,6 +626,10 @@ int main(int argc, char **argv) {
                             return 2;
                         }
                         wr32(loc, (uint32_t)(int32_t)disp);
+                        break;
+                    }
+                    case IMAGE_REL_AMD64_SECTION: {
+                        wr16(loc, (uint16_t)(secno > 0 ? secno : 1));
                         break;
                     }
                     case IMAGE_REL_AMD64_SECREL: {

@@ -14,18 +14,18 @@ func @void_worker(%should_throw: i32) -> void {
     br %t, .do_throw, .do_ok
 
 .do_throw:
-    %ep = const.ptr @g_err
+    %ep = addr @g_err
     resume %ep
 
 .do_ok:
-    %fp = const.ptr @g_flag
+    %fp = addr @g_flag
     store.i32 20, %fp, align 4
     ret
 }
 
 func @int_worker(%x: i32) -> i32 {
 .entry:
-    %ep = const.ptr @g_err
+    %ep = addr @g_err
     store.i32 %x, %ep, align 4
     resume %ep
 }
@@ -38,18 +38,18 @@ export func @main() -> i32 cc "c" {
 
 .after_void(%k: i32):
     // 2. Indirect void invoke that throws
-    %f_void = const.ptr @void_worker
+    %f_void = addr @void_worker
     invoke_indirect @VoidThrowSig, %f_void(1) then .bad2 unwind .caught_void(exn, %k)
 
 .caught_void(%e1: ptr, %k2: i32):
     %v1 = load.i32 %e1, align 4
     // 3. Indirect non-void invoke that throws payload 17
-    %f_int = const.ptr @int_worker
+    %f_int = addr @int_worker
     invoke_indirect @IntThrowSig, %f_int(%v1) then .bad3(ret) unwind .caught_int(exn, %k2)
 
 .caught_int(%e2: ptr, %k3: i32):
     %ev = load.i32 %e2, align 4
-    %fp = const.ptr @g_flag
+    %fp = addr @g_flag
     %fv = load.i32 %fp, align 4
     // fv=20, ev=17 -> 20 + 17 = 37 (also check k3 == 10)
     %ok = cmp_eq.i32 %k3, 10

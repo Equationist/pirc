@@ -2,7 +2,7 @@
 // EXPECT_RET: 37
 target "x86_64-unknown-linux-gnu"
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // Signed add overflow: INT_MAX + 1 -> INT_MIN, ovf=1
     %s1, %o1 = add_ovf_s.i32 2147483647, 1

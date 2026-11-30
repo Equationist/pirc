@@ -3,7 +3,7 @@
 // EXPECT_RET: 58
 target "x86_64-unknown-linux-gnu"
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %va = splat.v4i32 10
     %va1 = insert.v4i32 %va, 5, 0

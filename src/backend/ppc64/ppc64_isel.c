@@ -49,7 +49,7 @@ static uint8_t type_width(PirType t) {
         case PIR_SCALAR_F32:    return 4u;
         case PIR_SCALAR_F64:    return 8u;
         case PIR_SCALAR_I128:   return 16u;
-        case PIR_SCALAR_VALIST: return 8u;
+        case PIR_SCALAR_IPTR: case PIR_SCALAR_F16: case PIR_SCALAR_VALIST: return 8u;
     }
     return 8u;
 }
@@ -255,6 +255,13 @@ static MVReg mat_op(P64Isel *is, const PirOperand *op, PirType hint_ty) {
             return r;
         }
 
+        case PIR_OPER_UNDEF: {
+            PirOperand z = *op;
+            memset(&z.u, 0, sizeof(z.u));
+            z.kind = (op->type.kind == PIR_TYPE_SCALAR && pir_scalar_is_float(op->type.u.scalar))
+                     ? PIR_OPER_IMM_FLOAT : PIR_OPER_IMM_INT;
+            return mat_op(is, &z, hint_ty);
+        }
         case PIR_OPER_INVOKE_RET:
         case PIR_OPER_INVOKE_EXN:
             abort();
@@ -719,7 +726,6 @@ static void emit_call(P64Isel *is, const PirInst *inst, bool is_indirect) {
     const char        *callee_name = (!is_indirect && inst->operands[0].u.sym.name)
                                      ? inst->operands[0].u.sym.name : "";
     bool is_vararg               = csig.is_variadic;
-    uint32_t fixed_params        = (callee_fn || callee_sig) ? csig.fixed_count : 0u;
     PirCabiRetInfo cabi_ret      = csig.cabi_ret;
 
     /* Both PIR_OP_CALL (op0 = callee sym) and PIR_OP_CALL_INDIRECT (op0 = fn ptr) start args at 1 */
@@ -900,9 +906,7 @@ static void emit_call(P64Isel *is, const PirInst *inst, bool is_indirect) {
 
         if (is_fp_type(arg_ty[i])) {
             uint8_t fw = (arg_ty[i].u.scalar == PIR_SCALAR_F32) ? 4u : 8u;
-            bool is_va_arg = is_vararg && (p_idx >= fixed_params);
             MVReg fv = arg_v[i];
-            if (is_va_arg && fw == 4u && !op->call_no_f32_promote) fw = 8u;
             bool put_in_fp = (fp_i < 13u);
             if (put_in_fp) {
                 reg_args[n_reg_args++] = (RegArg){ PPC_FP(1u + fp_i), fv, fw };
@@ -941,7 +945,8 @@ static void emit_call(P64Isel *is, const PirInst *inst, bool is_indirect) {
             gv = ev;
         } else if (tw == 4u) {
             MVReg ev = new_gp(is, 8u);
-            emit_sext(is, ev, gv, 4u);
+            if ((pattr & PIR_PATTR_ZEROEXT) != 0u) emit_mask_u(is, ev, gv, 4u);
+            else                                   emit_sext(is, ev, gv, 4u);
             gv = ev;
         }
         if (slot < 8u) {
@@ -1301,7 +1306,8 @@ static bool lower_inst(P64Isel *is, const PirInst *inst) {
         }
 
         case PIR_OP_PTRTOINT:
-        case PIR_OP_INTTOPTR: {
+        case PIR_OP_INTTOPTR:
+        case PIR_OP_ADDRSPACECAST: {
             MVReg a = mat_op(is, &inst->operands[0], inst->operands[0].type);
             emit_copy_v(is, dst, a, rw);
             return true;
@@ -1685,7 +1691,8 @@ static bool lower_inst(P64Isel *is, const PirInst *inst) {
                         v = ev;
                     } else if (rtw == 4u) {
                         MVReg ev = new_gp(is, 8u);
-                        emit_sext(is, ev, v, 4u);
+                        if ((is->fn->attrs & PIR_FATTR_RET_ZEROEXT) != 0u) emit_mask_u(is, ev, v, 4u);
+                        else                                               emit_sext(is, ev, v, 4u);
                         v = ev;
                     }
                     emit_copy_to_preg(is, PPC_R3, v, 8u);
@@ -1697,6 +1704,11 @@ static bool lower_inst(P64Isel *is, const PirInst *inst) {
         }
 
         case PIR_OP_TRAP:
+        case PIR_OP_ASSUME:
+        case PIR_OP_DBG_DECLARE:
+        case PIR_OP_DBG_VALUE:
+            return true;
+
         case PIR_OP_UNREACHABLE:
             emit_trap(is);
             return true;
@@ -1709,7 +1721,14 @@ static bool lower_inst(P64Isel *is, const PirInst *inst) {
         case PIR_OP_SPLAT: case PIR_OP_EXTRACT: case PIR_OP_INSERT: case PIR_OP_SHUFFLE:
         case PIR_OP_ALLOCA: case PIR_OP_FIELD_PTR: case PIR_OP_ELEM_PTR:
         case PIR_OP_VA_ARG: case PIR_OP_VA_ARG_BUF: case PIR_OP_VA_COPY:
-        case PIR_OP_INVOKE: case PIR_OP_INVOKE_INDIRECT: case PIR_OP_RESUME:
+        case PIR_OP_INVOKE: case PIR_OP_INVOKE_INDIRECT: case PIR_OP_TRAP_IF: case PIR_OP_TAILCALL: case PIR_OP_TAILCALL_INDIRECT:
+        case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
+        case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
+        case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U: case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
+        case PIR_OP_ROTL: case PIR_OP_ROTR: case PIR_OP_BITREV:
+        case PIR_OP_FABS: case PIR_OP_FMIN: case PIR_OP_FMAX: case PIR_OP_FSQRT: case PIR_OP_FMA:
+        case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
+        case PIR_OP_RESUME:
             pir_diag_error(is->diag, inst->src_line, 0u,
                            "PPC64 isel: unsupported non-LIR opcode %u", (unsigned)inst->op);
             return false;

@@ -29,7 +29,6 @@ typedef struct {
     uint32_t byval_align;
     uint32_t stack_align;
     bool     force_stack;
-    bool     no_f32_promote;
     uint8_t  group_words;
 } PirCallArgMeta;
 

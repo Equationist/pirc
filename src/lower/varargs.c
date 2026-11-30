@@ -792,6 +792,7 @@ static void va_split_vec_spec(PirVecType vt, uint16_t max_bits, PirType *out_pie
         case PIR_SCALAR_I32: v64 = PIR_VEC_V2I32; break;
         case PIR_SCALAR_F32: v64 = PIR_VEC_V2F32; break;
         case PIR_SCALAR_I64: case PIR_SCALAR_F64: case PIR_SCALAR_I128:
+        case PIR_SCALAR_IPTR: case PIR_SCALAR_F16:
         case PIR_SCALAR_PTR: case PIR_SCALAR_VALIST: case PIR_SCALAR_VOID:
             *out_piece = pir_type_scalar(elem);
             *out_cnt   = lanes;
@@ -1195,17 +1196,18 @@ bool pir_lower_varargs(PirModule *mod, const PirTargetSpec *target, PirDiag *dia
                 const PirParamDecl *cal_params = NULL;
                 uint32_t cal_pcount = 0u;
                 bool has_any = false;
-                if (copy.op == PIR_OP_CALL && copy.operands[0].kind == PIR_OPER_SYM &&
-                    copy.operands[0].u.sym.is_func) {
-                    const PirFunction *cal = &mod->funcs.data[copy.operands[0].u.sym.id];
-                    cal_params = cal->params;
-                    cal_pcount = cal->param_count;
-                    if (fn_has_valist_byval[copy.operands[0].u.sym.id]) has_any = true;
-                } else if (copy.op == PIR_OP_CALL_INDIRECT && copy.sig_id < mod->sigs.len) {
+                if ((copy.op == PIR_OP_CALL || copy.op == PIR_OP_CALL_INDIRECT) &&
+                    copy.sig_id < mod->sigs.len) {
                     const PirSigDef *sig = &mod->sigs.data[copy.sig_id];
                     cal_params = sig->params;
                     cal_pcount = sig->param_count;
                     if (sig_has_valist_byval[copy.sig_id]) has_any = true;
+                } else if (copy.op == PIR_OP_CALL && copy.operands[0].kind == PIR_OPER_SYM &&
+                           copy.operands[0].u.sym.is_func) {
+                    const PirFunction *cal = &mod->funcs.data[copy.operands[0].u.sym.id];
+                    cal_params = cal->params;
+                    cal_pcount = cal->param_count;
+                    if (fn_has_valist_byval[copy.operands[0].u.sym.id]) has_any = true;
                 }
                 if ((copy.op == PIR_OP_CALL || copy.op == PIR_OP_CALL_INDIRECT) && !has_any) {
                     for (uint32_t k = 1u; k < copy.operand_count; ++k) {

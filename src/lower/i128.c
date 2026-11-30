@@ -234,14 +234,12 @@ static bool legalize_i128_func(PirModule *mod, const PirTargetSpec *target, PirF
                 if (is_i128(ins->operands[k].type)) { uses_i128 = true; break; }
             }
             if (uses_i128) break;
-            if (ins->op == PIR_OP_CALL && ins->operands[0].u.sym.is_func &&
-                ins->operands[0].u.sym.id < orig_funcs &&
-                fn_ret_i128[ins->operands[0].u.sym.id]) {
-                uses_i128 = true;
-                break;
-            }
-            if (ins->op == PIR_OP_CALL_INDIRECT && ins->sig_id < mod->sigs.len &&
-                sig_ret_i128[ins->sig_id]) {
+            if ((ins->op == PIR_OP_CALL || ins->op == PIR_OP_CALL_INDIRECT) &&
+                ins->sig_id < mod->sigs.len) {
+                if (sig_ret_i128[ins->sig_id]) { uses_i128 = true; break; }
+            } else if (ins->op == PIR_OP_CALL && ins->operands[0].u.sym.is_func &&
+                       ins->operands[0].u.sym.id < orig_funcs &&
+                       fn_ret_i128[ins->operands[0].u.sym.id]) {
                 uses_i128 = true;
                 break;
             }
@@ -307,6 +305,7 @@ static bool legalize_i128_func(PirModule *mod, const PirTargetSpec *target, PirF
             PIR_VEC_PUSH(&nfp, op);
 
             fn->ret_type = tvoid;
+            fn->attrs &= ~(uint32_t)PIR_FATTR_READONLY;
             if (fn->cc == PIR_CC_C) {
                 if (target->arch == PIR_ARCH_X86_64 && target->os == PIR_OS_WINDOWS) {
                     fn->cabi_ret.kind      = PIR_CABI_RET_SRET_RAX;
@@ -406,11 +405,11 @@ static bool legalize_i128_func(PirModule *mod, const PirTargetSpec *target, PirF
             /* Split i128 arguments and returns at call / call_indirect sites. */
             if (copy.op == PIR_OP_CALL || copy.op == PIR_OP_CALL_INDIRECT) {
                 bool call_ret_i128 = false;
-                if (copy.op == PIR_OP_CALL && copy.operands[0].u.sym.is_func &&
-                    copy.operands[0].u.sym.id < orig_funcs) {
-                    call_ret_i128 = fn_ret_i128[copy.operands[0].u.sym.id];
-                } else if (copy.op == PIR_OP_CALL_INDIRECT && copy.sig_id < mod->sigs.len) {
+                if (copy.sig_id < mod->sigs.len) {
                     call_ret_i128 = sig_ret_i128[copy.sig_id];
+                } else if (copy.op == PIR_OP_CALL && copy.operands[0].u.sym.is_func &&
+                           copy.operands[0].u.sym.id < orig_funcs) {
+                    call_ret_i128 = fn_ret_i128[copy.operands[0].u.sym.id];
                 }
                 bool has_i128_arg = false;
                 for (uint32_t k = 1u; k < copy.operand_count; ++k) {
@@ -767,6 +766,168 @@ static bool legalize_i128_func(PirModule *mod, const PirTargetSpec *target, PirF
                 s1.operands[0] = target->is_big_endian ? vlo : vhi;
                 s1.operands[1] = pir_op_val(pa.results[0], tptr);
                 pir_fn_append_inst(fn, &new_insts, s1);
+            } else if (copy.op == PIR_OP_ATOMIC_LOAD || copy.op == PIR_OP_ATOMIC_STORE ||
+                       copy.op == PIR_OP_ATOMIC_RMW  || copy.op == PIR_OP_ATOMIC_CMPXCHG) {
+                PirType t32 = pir_type_scalar(PIR_SCALAR_I32);
+                if (copy.op == PIR_OP_ATOMIC_LOAD) {
+                    PirValueId out_s = pir_fn_emit_entry_alloca(mod, fn, "a16o", 16u, 16u, ln, lc, &entry_allocas);
+                    PirType ptys[3] = { tptr, tptr, t32 };
+                    PirFuncId cid = pir_ensure_verified_extern_func(mod, "__pir_atomic_load_16",
+                                                                    ptys, 3u, tvoid, ln, "i128 atomic", diag);
+                    if (cid == PIR_INVALID_ID) { PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&entry_allocas); PIR_VEC_FREE(&aliases); free(map); return false; }
+                    fn = &mod->funcs.data[fi];
+                    PirInst cl = pir_make_inst(PIR_OP_CALL, tvoid, ln, lc);
+                    cl.flags = PIR_FLAG_NOUNWIND;
+                    cl.operand_count = 4u; cl.operands = pir_alloc_ops(mod, 4u);
+                    cl.operands[0] = pir_op_sym_func(mod->funcs.data[cid].name, cid);
+                    cl.operands[1] = copy.operands[0];
+                    cl.operands[2] = pir_op_val(out_s, tptr);
+                    cl.operands[3] = pir_op_imm_i((uint64_t)copy.order, false, t32);
+                    pir_fn_append_inst(fn, &new_insts, cl);
+
+                    PirInst l0 = pir_make_inst(PIR_OP_LOAD, t64, ln, lc);
+                    l0.align = 8u; l0.operand_count = 1u; l0.operands = pir_alloc_ops(mod, 1u);
+                    l0.operands[0] = pir_op_val(out_s, tptr);
+                    l0.results[0] = target->is_big_endian ? rhi : rlo;
+                    pir_fn_append_inst(fn, &new_insts, l0);
+                    PirValueId p8 = pir_emit_ptr_add_const(mod, fn, b, &new_insts, out_s, 8u, target, ln, lc);
+                    PirInst l1 = pir_make_inst(PIR_OP_LOAD, t64, ln, lc);
+                    l1.align = 8u; l1.operand_count = 1u; l1.operands = pir_alloc_ops(mod, 1u);
+                    l1.operands[0] = pir_op_val(p8, tptr);
+                    l1.results[0] = target->is_big_endian ? rlo : rhi;
+                    pir_fn_append_inst(fn, &new_insts, l1);
+                } else if (copy.op == PIR_OP_ATOMIC_STORE) {
+                    PirOperand vlo, vhi;
+                    operand_to_pair(&copy.operands[0], map, &vlo, &vhi);
+                    PirValueId val_s = pir_fn_emit_entry_alloca(mod, fn, "a16v", 16u, 16u, ln, lc, &entry_allocas);
+                    PirInst s0 = pir_make_inst(PIR_OP_STORE, t64, ln, lc);
+                    s0.align = 8u; s0.operand_count = 2u; s0.operands = pir_alloc_ops(mod, 2u);
+                    s0.operands[0] = target->is_big_endian ? vhi : vlo;
+                    s0.operands[1] = pir_op_val(val_s, tptr);
+                    pir_fn_append_inst(fn, &new_insts, s0);
+                    PirValueId p8 = pir_emit_ptr_add_const(mod, fn, b, &new_insts, val_s, 8u, target, ln, lc);
+                    PirInst s1 = pir_make_inst(PIR_OP_STORE, t64, ln, lc);
+                    s1.align = 8u; s1.operand_count = 2u; s1.operands = pir_alloc_ops(mod, 2u);
+                    s1.operands[0] = target->is_big_endian ? vlo : vhi;
+                    s1.operands[1] = pir_op_val(p8, tptr);
+                    pir_fn_append_inst(fn, &new_insts, s1);
+
+                    PirType ptys[3] = { tptr, tptr, t32 };
+                    PirFuncId cid = pir_ensure_verified_extern_func(mod, "__pir_atomic_store_16",
+                                                                    ptys, 3u, tvoid, ln, "i128 atomic", diag);
+                    if (cid == PIR_INVALID_ID) { PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&entry_allocas); PIR_VEC_FREE(&aliases); free(map); return false; }
+                    fn = &mod->funcs.data[fi];
+                    PirInst cl = pir_make_inst(PIR_OP_CALL, tvoid, ln, lc);
+                    cl.flags = PIR_FLAG_NOUNWIND;
+                    cl.operand_count = 4u; cl.operands = pir_alloc_ops(mod, 4u);
+                    cl.operands[0] = pir_op_sym_func(mod->funcs.data[cid].name, cid);
+                    cl.operands[1] = copy.operands[1];
+                    cl.operands[2] = pir_op_val(val_s, tptr);
+                    cl.operands[3] = pir_op_imm_i((uint64_t)copy.order, false, t32);
+                    pir_fn_append_inst(fn, &new_insts, cl);
+                } else if (copy.op == PIR_OP_ATOMIC_RMW) {
+                    PirOperand vlo, vhi;
+                    operand_to_pair(&copy.operands[1], map, &vlo, &vhi);
+                    PirValueId val_s = pir_fn_emit_entry_alloca(mod, fn, "a16v", 16u, 16u, ln, lc, &entry_allocas);
+                    PirValueId out_s = pir_fn_emit_entry_alloca(mod, fn, "a16o", 16u, 16u, ln, lc, &entry_allocas);
+                    PirInst s0 = pir_make_inst(PIR_OP_STORE, t64, ln, lc);
+                    s0.align = 8u; s0.operand_count = 2u; s0.operands = pir_alloc_ops(mod, 2u);
+                    s0.operands[0] = target->is_big_endian ? vhi : vlo;
+                    s0.operands[1] = pir_op_val(val_s, tptr);
+                    pir_fn_append_inst(fn, &new_insts, s0);
+                    PirValueId vp8 = pir_emit_ptr_add_const(mod, fn, b, &new_insts, val_s, 8u, target, ln, lc);
+                    PirInst s1 = pir_make_inst(PIR_OP_STORE, t64, ln, lc);
+                    s1.align = 8u; s1.operand_count = 2u; s1.operands = pir_alloc_ops(mod, 2u);
+                    s1.operands[0] = target->is_big_endian ? vlo : vhi;
+                    s1.operands[1] = pir_op_val(vp8, tptr);
+                    pir_fn_append_inst(fn, &new_insts, s1);
+
+                    PirType ptys[5] = { t32, tptr, tptr, tptr, t32 };
+                    PirFuncId cid = pir_ensure_verified_extern_func(mod, "__pir_atomic_rmw_16",
+                                                                    ptys, 5u, tvoid, ln, "i128 atomic", diag);
+                    if (cid == PIR_INVALID_ID) { PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&entry_allocas); PIR_VEC_FREE(&aliases); free(map); return false; }
+                    fn = &mod->funcs.data[fi];
+                    PirInst cl = pir_make_inst(PIR_OP_CALL, tvoid, ln, lc);
+                    cl.flags = PIR_FLAG_NOUNWIND;
+                    cl.operand_count = 6u; cl.operands = pir_alloc_ops(mod, 6u);
+                    cl.operands[0] = pir_op_sym_func(mod->funcs.data[cid].name, cid);
+                    cl.operands[1] = pir_op_imm_i((uint64_t)copy.rmw_op, false, t32);
+                    cl.operands[2] = copy.operands[0];
+                    cl.operands[3] = pir_op_val(val_s, tptr);
+                    cl.operands[4] = pir_op_val(out_s, tptr);
+                    cl.operands[5] = pir_op_imm_i((uint64_t)copy.order, false, t32);
+                    pir_fn_append_inst(fn, &new_insts, cl);
+
+                    PirInst l0 = pir_make_inst(PIR_OP_LOAD, t64, ln, lc);
+                    l0.align = 8u; l0.operand_count = 1u; l0.operands = pir_alloc_ops(mod, 1u);
+                    l0.operands[0] = pir_op_val(out_s, tptr);
+                    l0.results[0] = target->is_big_endian ? rhi : rlo;
+                    pir_fn_append_inst(fn, &new_insts, l0);
+                    PirValueId op8 = pir_emit_ptr_add_const(mod, fn, b, &new_insts, out_s, 8u, target, ln, lc);
+                    PirInst l1 = pir_make_inst(PIR_OP_LOAD, t64, ln, lc);
+                    l1.align = 8u; l1.operand_count = 1u; l1.operands = pir_alloc_ops(mod, 1u);
+                    l1.operands[0] = pir_op_val(op8, tptr);
+                    l1.results[0] = target->is_big_endian ? rlo : rhi;
+                    pir_fn_append_inst(fn, &new_insts, l1);
+                } else {
+                    /* PIR_OP_ATOMIC_CMPXCHG on i128 */
+                    PirOperand elo, ehi, dlo, dhi;
+                    operand_to_pair(&copy.operands[1], map, &elo, &ehi);
+                    operand_to_pair(&copy.operands[2], map, &dlo, &dhi);
+                    PirValueId exp_s = pir_fn_emit_entry_alloca(mod, fn, "a16e", 16u, 16u, ln, lc, &entry_allocas);
+                    PirValueId des_s = pir_fn_emit_entry_alloca(mod, fn, "a16d", 16u, 16u, ln, lc, &entry_allocas);
+                    PirValueId out_s = pir_fn_emit_entry_alloca(mod, fn, "a16o", 16u, 16u, ln, lc, &entry_allocas);
+
+                    PirInst es0 = pir_make_inst(PIR_OP_STORE, t64, ln, lc);
+                    es0.align = 8u; es0.operand_count = 2u; es0.operands = pir_alloc_ops(mod, 2u);
+                    es0.operands[0] = target->is_big_endian ? ehi : elo; es0.operands[1] = pir_op_val(exp_s, tptr);
+                    pir_fn_append_inst(fn, &new_insts, es0);
+                    PirValueId ep8 = pir_emit_ptr_add_const(mod, fn, b, &new_insts, exp_s, 8u, target, ln, lc);
+                    PirInst es1 = pir_make_inst(PIR_OP_STORE, t64, ln, lc);
+                    es1.align = 8u; es1.operand_count = 2u; es1.operands = pir_alloc_ops(mod, 2u);
+                    es1.operands[0] = target->is_big_endian ? elo : ehi; es1.operands[1] = pir_op_val(ep8, tptr);
+                    pir_fn_append_inst(fn, &new_insts, es1);
+
+                    PirInst ds0 = pir_make_inst(PIR_OP_STORE, t64, ln, lc);
+                    ds0.align = 8u; ds0.operand_count = 2u; ds0.operands = pir_alloc_ops(mod, 2u);
+                    ds0.operands[0] = target->is_big_endian ? dhi : dlo; ds0.operands[1] = pir_op_val(des_s, tptr);
+                    pir_fn_append_inst(fn, &new_insts, ds0);
+                    PirValueId dp8 = pir_emit_ptr_add_const(mod, fn, b, &new_insts, des_s, 8u, target, ln, lc);
+                    PirInst ds1 = pir_make_inst(PIR_OP_STORE, t64, ln, lc);
+                    ds1.align = 8u; ds1.operand_count = 2u; ds1.operands = pir_alloc_ops(mod, 2u);
+                    ds1.operands[0] = target->is_big_endian ? dlo : dhi; ds1.operands[1] = pir_op_val(dp8, tptr);
+                    pir_fn_append_inst(fn, &new_insts, ds1);
+
+                    PirType ptys[6] = { tptr, tptr, tptr, tptr, t32, t32 };
+                    PirFuncId cid = pir_ensure_verified_extern_func(mod, "__pir_atomic_cmpxchg_16",
+                                                                    ptys, 6u, t8, ln, "i128 atomic", diag);
+                    if (cid == PIR_INVALID_ID) { PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&entry_allocas); PIR_VEC_FREE(&aliases); free(map); return false; }
+                    fn = &mod->funcs.data[fi];
+                    PirInst cl = pir_make_inst(PIR_OP_CALL, t8, ln, lc);
+                    cl.flags = PIR_FLAG_NOUNWIND;
+                    cl.operand_count = 7u; cl.operands = pir_alloc_ops(mod, 7u);
+                    cl.operands[0] = pir_op_sym_func(mod->funcs.data[cid].name, cid);
+                    cl.operands[1] = copy.operands[0];
+                    cl.operands[2] = pir_op_val(exp_s, tptr);
+                    cl.operands[3] = pir_op_val(des_s, tptr);
+                    cl.operands[4] = pir_op_val(out_s, tptr);
+                    cl.operands[5] = pir_op_imm_i((uint64_t)copy.order, false, t32);
+                    cl.operands[6] = pir_op_imm_i((uint64_t)copy.fail_order, false, t32);
+                    cl.results[0]  = copy.results[1]; /* %ok: i8 */
+                    pir_fn_append_inst(fn, &new_insts, cl);
+
+                    PirInst l0 = pir_make_inst(PIR_OP_LOAD, t64, ln, lc);
+                    l0.align = 8u; l0.operand_count = 1u; l0.operands = pir_alloc_ops(mod, 1u);
+                    l0.operands[0] = pir_op_val(out_s, tptr);
+                    l0.results[0] = target->is_big_endian ? rhi : rlo;
+                    pir_fn_append_inst(fn, &new_insts, l0);
+                    PirValueId op8 = pir_emit_ptr_add_const(mod, fn, b, &new_insts, out_s, 8u, target, ln, lc);
+                    PirInst l1 = pir_make_inst(PIR_OP_LOAD, t64, ln, lc);
+                    l1.align = 8u; l1.operand_count = 1u; l1.operands = pir_alloc_ops(mod, 1u);
+                    l1.operands[0] = pir_op_val(op8, tptr);
+                    l1.results[0] = target->is_big_endian ? rlo : rhi;
+                    pir_fn_append_inst(fn, &new_insts, l1);
+                }
             } else if (copy.op == PIR_OP_ADD || copy.op == PIR_OP_SUB) {
                 PirOperand alo, ahi, blo, bhi;
                 operand_to_pair(&copy.operands[0], map, &alo, &ahi);
@@ -978,9 +1139,9 @@ static bool legalize_i128_func(PirModule *mod, const PirTargetSpec *target, PirF
                         emit_trap_if(mod, fn, b, &new_insts, ovf, ln, lc);
                     }
                 }
-                const char *cname = (copy.op == PIR_OP_DIV_S) ? "__divti3"
-                                  : (copy.op == PIR_OP_DIV_U) ? "__udivti3"
-                                  : (copy.op == PIR_OP_REM_S) ? "__modti3" : "__umodti3";
+                const char *cname = (copy.op == PIR_OP_DIV_S) ? "__pir_divti3"
+                                  : (copy.op == PIR_OP_DIV_U) ? "__pir_udivti3"
+                                  : (copy.op == PIR_OP_REM_S) ? "__pir_modti3" : "__pir_umodti3";
                 PirType ptys[5] = { tptr, t64, t64, t64, t64 };
                 PirFuncId cid = pir_ensure_verified_extern_func(mod, cname, ptys, 5u,
                                                                 pir_type_scalar(PIR_SCALAR_VOID),
@@ -1316,11 +1477,14 @@ bool pir_legalize_i128(PirModule *mod, const PirTargetSpec *target, PirDiag *dia
 
     bool ok = true;
     for (uint32_t fi = 0u; fi < orig_funcs; ++fi) {
-        if (mod->funcs.data[fi].is_defined) {
+        if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
             if (!legalize_i128_func(mod, target, fi, fn_ret_i128, sig_ret_i128, orig_funcs, diag)) {
                 ok = false;
             }
         } else {
+            if (is_i128(mod->funcs.data[fi].ret_type)) {
+                mod->funcs.data[fi].attrs &= ~(uint32_t)PIR_FATTR_READONLY;
+            }
             split_i128_decl(mod, target, mod->funcs.data[fi].cc,
                             &mod->funcs.data[fi].params, &mod->funcs.data[fi].param_count,
                             &mod->funcs.data[fi].ret_type, &mod->funcs.data[fi].cabi_ret);
@@ -1332,6 +1496,9 @@ bool pir_legalize_i128(PirModule *mod, const PirTargetSpec *target, PirDiag *dia
         return false;
     }
     for (uint32_t si = 0u; si < orig_sigs; ++si) {
+        if (is_i128(mod->sigs.data[si].ret_type)) {
+            mod->sigs.data[si].attrs &= ~(uint32_t)PIR_FATTR_READONLY;
+        }
         split_i128_decl(mod, target, mod->sigs.data[si].cc,
                         &mod->sigs.data[si].params, &mod->sigs.data[si].param_count,
                         &mod->sigs.data[si].ret_type, &mod->sigs.data[si].cabi_ret);

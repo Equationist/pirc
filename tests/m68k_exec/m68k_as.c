@@ -254,7 +254,7 @@ static bool eval_expr(AsmCtx *a, const char *expr, uint32_t *out_val) {
         }
     }
 
-    /* Symbol [+/- offset] */
+    /* Symbol [+/- term]... where each term is an integer or symbol */
     const char *s0 = p;
     while (*p && *p != '+' && *p != '-' && *p != ' ' && *p != '\t') p++;
     size_t slen = (size_t)(p - s0);
@@ -263,15 +263,31 @@ static bool eval_expr(AsmCtx *a, const char *expr, uint32_t *out_val) {
     memcpy(sname, s0, slen);
     sname[slen] = '\0';
 
-    uint32_t base = sym_vaddr(a, sname);
-    while (*p == ' ' || *p == '\t') p++;
-    int64_t off = 0;
-    if (*p == '+' || *p == '-') {
-        char *end = NULL;
-        off = strtoll(p, &end, 0);
-        if (!end || end == p) return false;
+    int64_t acc = (int64_t)sym_vaddr(a, sname);
+    for (;;) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p != '+' && *p != '-') break;
+        int64_t sign = (*p == '-') ? -1 : 1;
+        p++;
+        while (*p == ' ' || *p == '\t') p++;
+        if (isdigit((unsigned char)*p)) {
+            char *end = NULL;
+            int64_t iv = (int64_t)strtoll(p, &end, 0);
+            if (!end || end == p) return false;
+            acc += sign * iv;
+            p = end;
+        } else {
+            const char *t0 = p;
+            while (*p && *p != '+' && *p != '-' && *p != ' ' && *p != '\t') p++;
+            size_t tlen = (size_t)(p - t0);
+            if (tlen == 0u || tlen >= 200u) return false;
+            char tname[200];
+            memcpy(tname, t0, tlen);
+            tname[tlen] = '\0';
+            acc += sign * (int64_t)sym_vaddr(a, tname);
+        }
     }
-    *out_val = (uint32_t)((int64_t)base + off);
+    *out_val = (uint32_t)acc;
     return true;
 }
 
@@ -1063,10 +1079,29 @@ static void process_line(AsmCtx *a, char *line) {
             }
             return;
         }
+        if (strcmp(dir, ".set") == 0 || strcmp(dir, ".equ") == 0) {
+            if (a->pass == 1) {
+                char *comma = strchr(p, ',');
+                if (comma) {
+                    *comma = '\0';
+                    char *lhs = skip_ws(p);
+                    char *rhs = skip_ws(comma + 1);
+                    trim_right(lhs);
+                    trim_right(rhs);
+                    Sym *ts = sym_find(&a->syms, rhs, a->file_id);
+                    if (ts && ts->defined) {
+                        bool is_wk = false;
+                        bool is_gl = bind_lookup(&a->binds, lhs, &is_wk);
+                        sym_define(&a->syms, lhs, ts->sec, ts->off, a->file_id, is_gl, is_wk);
+                    }
+                }
+            }
+            return;
+        }
         if (strcmp(dir, ".type") == 0 || strcmp(dir, ".size") == 0 ||
             strcmp(dir, ".file") == 0 || strcmp(dir, ".loc")  == 0 ||
-            strcmp(dir, ".ident") == 0 || strcmp(dir, ".cfi_startproc") == 0 ||
-            strcmp(dir, ".cfi_endproc") == 0) {
+            strcmp(dir, ".ident") == 0 || strcmp(dir, ".hidden") == 0 ||
+            strcmp(dir, ".cfi_startproc") == 0 || strcmp(dir, ".cfi_endproc") == 0) {
             return;
         }
         if (strcmp(dir, ".p2align") == 0 || strcmp(dir, ".balign") == 0 || strcmp(dir, ".align") == 0) {

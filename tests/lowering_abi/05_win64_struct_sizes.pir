@@ -22,17 +22,17 @@ type @S8  = { i32, i32 }
 type @S12 = { i32, i32, i32 }
 type @S16 = { i64, i64 }
 
-extern func @win_s1(%p: byval(@S1)) -> i32 cc "c" [nounwind]
-extern func @win_s2(%p: byval(@S2)) -> i32 cc "c" [nounwind]
-extern func @win_s3(%p: byval(@S3)) -> i32 cc "c" [nounwind]
-extern func @win_s4(%p: byval(@S4)) -> i32 cc "c" [nounwind]
-extern func @win_s6(%p: byval(@S6)) -> i32 cc "c" [nounwind]
-extern func @win_s8(%p: byval(@S8)) -> i32 cc "c" [nounwind]
-extern func @win_s12(%p: byval(@S12)) -> i32 cc "c" [nounwind]
-extern func @win_s16(%p: byval(@S16)) -> i32 cc "c" [nounwind]
-extern func @win_ret16(%out: retbuf(@S16), %v: i64) -> void cc "c" [nounwind]
+extern func @win_s1(%p: byval(@S1)) -> i32 cc "c" nounwind
+extern func @win_s2(%p: byval(@S2)) -> i32 cc "c" nounwind
+extern func @win_s3(%p: byval(@S3)) -> i32 cc "c" nounwind
+extern func @win_s4(%p: byval(@S4)) -> i32 cc "c" nounwind
+extern func @win_s6(%p: byval(@S6)) -> i32 cc "c" nounwind
+extern func @win_s8(%p: byval(@S8)) -> i32 cc "c" nounwind
+extern func @win_s12(%p: byval(@S12)) -> i32 cc "c" nounwind
+extern func @win_s16(%p: byval(@S16)) -> i32 cc "c" nounwind
+extern func @win_ret16(%out: retbuf(@S16), %v: i64) -> void cc "c" nounwind
 
-export func @driver() -> i32 cc "c" [nounwind] {
+export func @driver() -> i32 cc "c" nounwind {
 .entry:
     %a1 = alloca @S1
     %a2 = alloca @S2

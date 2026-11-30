@@ -7,8 +7,8 @@
 // - i128 sret return buffer 16B alignment
 target "riscv32-unknown-elf"
 
-type @PadLead   = { pad 2, i16, f32 }
-type @PadMid    = { f32, pad 2, i8 }
+type @PadLead   = layout(size 8, align 4) { @2: i16, @4: f32 }
+type @PadMid    = layout(size 8, align 4) { @0: f32, @6: i8 }
 type @MixID     = { i32, f64 }
 type @MixFD     = { f32, f64 }
 type @ArrF2     = { [2 x f32] }
@@ -17,8 +17,8 @@ type @PkI8F64   = packed { i8, f64 }
 
 func @make_pad_lead(%out: retbuf(@PadLead), %a: i16, %b: f32) -> void cc "c" nounwind {
 .entry:
-    %p1 = field_ptr @PadLead, %out, 1
-    %p2 = field_ptr @PadLead, %out, 2
+    %p1 = field_ptr @PadLead, %out, 0
+    %p2 = field_ptr @PadLead, %out, 1
     store.i16 %a, %p1, align 2
     store.f32 %b, %p2, align 4
     ret
@@ -27,7 +27,7 @@ func @make_pad_lead(%out: retbuf(@PadLead), %a: i16, %b: f32) -> void cc "c" nou
 func @make_pad_mid(%out: retbuf(@PadMid), %f: f32, %b: i8) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @PadMid, %out, 0
-    %p2 = field_ptr @PadMid, %out, 2
+    %p2 = field_ptr @PadMid, %out, 1
     store.f32 %f, %p0, align 4
     store.i8 %b, %p2, align 1
     ret
@@ -170,8 +170,8 @@ export func @main() -> i32 cc "c" nounwind {
     %pl = alloca @PadLead
     memset %pl, 0, 8, align 4
     call @make_pad_lead(%pl, 17, 25.0)
-    %pl1 = field_ptr @PadLead, %pl, 1
-    %pl2 = field_ptr @PadLead, %pl, 2
+    %pl1 = field_ptr @PadLead, %pl, 0
+    %pl2 = field_ptr @PadLead, %pl, 1
     %pla = load.i16 %pl1, align 2
     %plb = load.f32 %pl2, align 4
     %pla32 = sext.i32 %pla
@@ -181,7 +181,7 @@ export func @main() -> i32 cc "c" nounwind {
     memset %pm, 0, 8, align 4
     call @make_pad_mid(%pm, 10.0, 33)
     %pm0 = field_ptr @PadMid, %pm, 0
-    %pm2 = field_ptr @PadMid, %pm, 2
+    %pm2 = field_ptr @PadMid, %pm, 1
     %pma = load.f32 %pm0, align 4
     %pmb = load.i8 %pm2, align 1
     %pma32 = fptosi.i32 %pma [sat]

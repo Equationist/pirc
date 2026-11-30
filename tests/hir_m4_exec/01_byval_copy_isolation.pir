@@ -6,7 +6,7 @@ type @SmallPair = { i32, i32 }
 type @BigRecord = { i64, i64, i64, i64 }
 
 // Mutates its byval parameters; caller's originals must remain untouched.
-export func @mutate_and_sum(%s: byval(@SmallPair), %b: byval(@BigRecord)) -> i32 cc "c" [nounwind] {
+export func @mutate_and_sum(%s: byval(@SmallPair), %b: byval(@BigRecord)) -> i32 cc "c" nounwind {
 .entry:
     %s0 = field_ptr @SmallPair, %s, 0
     %s1 = field_ptr @SmallPair, %s, 1
@@ -31,7 +31,7 @@ export func @mutate_and_sum(%s: byval(@SmallPair), %b: byval(@BigRecord)) -> i32
     ret %res
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %sp = alloca @SmallPair
     %sp0 = field_ptr @SmallPair, %sp, 0

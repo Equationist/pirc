@@ -11,7 +11,7 @@ target "aarch64-apple-darwin"
 // 7. Large >4KB frame with high GP pressure (ARM64 x16/x17 scratch isolation)
 
 type @Pair16 = { i64, i64 }
-type @Pad16  = { pad 16 }
+type @Pad16  = layout(size 16, align 1) {}
 type @PadBig = [1024 x @Pad16]
 
 @g_negz_f32 = data f32 = -0.0, align 4
@@ -21,7 +21,7 @@ type @PadBig = [1024 x @Pad16]
 @g_pad_big  = data @PadBig = zeroinit, align 16
 
 // 1. Check -0.0 globals preserve their sign bit.
-func @test_negzero_globals() -> i32 [nounwind] {
+func @test_negzero_globals() -> i32 nounwind {
 .entry:
     %pf32 = addr @g_negz_f32
     %f32v = load.f32 %pf32, align 4
@@ -54,7 +54,7 @@ func @test_negzero_globals() -> i32 [nounwind] {
 
 // 2. GVN must NOT CSE inttoptr of same integer across distinct allocas/provenances,
 //    nor hoist ptr_add [inbounds] out of a guarded branch.
-func @test_gvn_inttoptr_and_inbounds(%cond: i8) -> i32 [nounwind] {
+func @test_gvn_inttoptr_and_inbounds(%cond: i8) -> i32 nounwind {
 .entry:
     %a = alloca i32, align 4
     %b = alloca i32, align 4
@@ -79,7 +79,7 @@ func @test_gvn_inttoptr_and_inbounds(%cond: i8) -> i32 [nounwind] {
 }
 
 // 3. if_convert_diamonds must preserve -0.0 (not leak [fast] flag).
-func @test_diamond_negzero(%c: i8, %x: f64) -> i64 [nounwind] {
+func @test_diamond_negzero(%c: i8, %x: f64) -> i64 nounwind {
 .entry:
     %b = cmp_ne.i8 %c, 0
     br %b, .t, .f
@@ -95,7 +95,7 @@ func @test_diamond_negzero(%c: i8, %x: f64) -> i64 [nounwind] {
 }
 
 // 4. Self-recursive byval must NOT be mis-tail-call-optimized into overwriting caller frame.
-func @test_byval_rec(%s: byval(@Pair16), %n: i32) -> i64 cc "c" [nounwind] {
+func @test_byval_rec(%s: byval(@Pair16), %n: i32) -> i64 cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Pair16, %s, 0
     %p1 = field_ptr @Pair16, %s, 1
@@ -120,7 +120,7 @@ func @test_byval_rec(%s: byval(@Pair16), %n: i32) -> i64 cc "c" [nounwind] {
 }
 
 // 5. Unreachable block referencing reachable def + unreachable predecessor to merge block.
-func @test_unreach_ssa(%x: i32) -> i32 [nounwind] {
+func @test_unreach_ssa(%x: i32) -> i32 nounwind {
 .entry:
     %y = add.i32 %x, 7 [wrap]
     jmp .merge(%y)
@@ -133,7 +133,7 @@ func @test_unreach_ssa(%x: i32) -> i32 [nounwind] {
 
 // 6. Loop with negative i32 immediate addition (tests loop_vec i32 imm sign-ext)
 //    and i64 shifted-index store (tests loop_vec i64 shift-wrap guard).
-func @test_loop_vec_neg_imm(%arr: ptr, %n: i64) -> i32 [nounwind] {
+func @test_loop_vec_neg_imm(%arr: ptr, %n: i64) -> i32 nounwind {
 .entry:
     jmp .loop(0)
 .loop(%i: i64):
@@ -157,7 +157,7 @@ func @test_loop_vec_neg_imm(%arr: ptr, %n: i64) -> i32 [nounwind] {
 }
 
 // 7. Large >4KB stack frame + many live GP values (tests ARM64 x16/x17 spill scratch isolation).
-func @test_large_frame_spill(%a: i64, %b: i64) -> i64 [nounwind] {
+func @test_large_frame_spill(%a: i64, %b: i64) -> i64 nounwind {
 .entry:
     %big = alloca [5000 x i8], align 8
     %v0 = add.i64 %a, 1 [wrap]

@@ -7,11 +7,11 @@ type @Hfa3d  = { f64, f64, f64 }
 type @Small4 = { i8, i16 }
 type @Mid12  = { i32, i32, i32 }
 
-extern func @c_vfp_backfill(%a: f32, %b: f64, %c: f32, %d: f64, %e: f32) -> f64 cc "c" [nounwind]
-extern func @c_make_hfa4f(%out: retbuf(@Hfa4f), %a: f32, %b: f32, %c: f32, %d: f32) -> void cc "c" [nounwind]
-extern func @c_sum_va(%tag: i32, ...) -> i32 cc "c" [nounwind]
+extern func @c_vfp_backfill(%a: f32, %b: f64, %c: f32, %d: f64, %e: f32) -> f64 cc "c" nounwind
+extern func @c_make_hfa4f(%out: retbuf(@Hfa4f), %a: f32, %b: f32, %c: f32, %d: f32) -> void cc "c" nounwind
+extern func @c_sum_va(%tag: i32, ...) -> i32 cc "c" nounwind
 
-export func @pir_vfp_backfill(%a: f32, %b: f64, %c: f32, %d: f64, %e: f32) -> f64 cc "c" [nounwind] {
+export func @pir_vfp_backfill(%a: f32, %b: f64, %c: f32, %d: f64, %e: f32) -> f64 cc "c" nounwind {
 .entry:
     %ad = fpext.f64 %a
     %cd = fpext.f64 %c
@@ -23,7 +23,7 @@ export func @pir_vfp_backfill(%a: f32, %b: f64, %c: f32, %d: f64, %e: f32) -> f6
     ret %s4
 }
 
-export func @pir_make_hfa4f(%out: retbuf(@Hfa4f), %a: f32, %b: f32, %c: f32, %d: f32) -> void cc "c" [nounwind] {
+export func @pir_make_hfa4f(%out: retbuf(@Hfa4f), %a: f32, %b: f32, %c: f32, %d: f32) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Hfa4f, %out, 0
     %p1 = field_ptr @Hfa4f, %out, 1
@@ -36,7 +36,7 @@ export func @pir_make_hfa4f(%out: retbuf(@Hfa4f), %a: f32, %b: f32, %c: f32, %d:
     ret
 }
 
-export func @pir_sum_hfa4f(%tag: f32, %x: f64, %h: byval(@Hfa4f)) -> f32 cc "c" [nounwind] {
+export func @pir_sum_hfa4f(%tag: f32, %x: f64, %h: byval(@Hfa4f)) -> f32 cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Hfa4f, %h, 0
     %p1 = field_ptr @Hfa4f, %h, 1
@@ -55,7 +55,7 @@ export func @pir_sum_hfa4f(%tag: f32, %x: f64, %h: byval(@Hfa4f)) -> f32 cc "c" 
     ret %r
 }
 
-export func @pir_make_hfa3d(%out: retbuf(@Hfa3d), %a: f64, %b: f64, %c: f64) -> void cc "c" [nounwind] {
+export func @pir_make_hfa3d(%out: retbuf(@Hfa3d), %a: f64, %b: f64, %c: f64) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Hfa3d, %out, 0
     %p1 = field_ptr @Hfa3d, %out, 1
@@ -66,7 +66,7 @@ export func @pir_make_hfa3d(%out: retbuf(@Hfa3d), %a: f64, %b: f64, %c: f64) -> 
     ret
 }
 
-export func @pir_make_small4(%out: retbuf(@Small4), %a: i8, %b: i16) -> void cc "c" [nounwind] {
+export func @pir_make_small4(%out: retbuf(@Small4), %a: i8, %b: i16) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Small4, %out, 0
     %p1 = field_ptr @Small4, %out, 1
@@ -75,7 +75,7 @@ export func @pir_make_small4(%out: retbuf(@Small4), %a: i8, %b: i16) -> void cc 
     ret
 }
 
-export func @pir_eval_mid12(%k0: i32, %k1: i32, %m: byval(@Mid12)) -> i32 cc "c" [nounwind] {
+export func @pir_eval_mid12(%k0: i32, %k1: i32, %m: byval(@Mid12)) -> i32 cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Mid12, %m, 0
     %p1 = field_ptr @Mid12, %m, 1
@@ -90,7 +90,7 @@ export func @pir_eval_mid12(%k0: i32, %k1: i32, %m: byval(@Mid12)) -> i32 cc "c"
     ret %r
 }
 
-export func @pir_i64_align(%t: i32, %x: i64, %y: i64) -> i64 cc "c" [nounwind] {
+export func @pir_i64_align(%t: i32, %x: i64, %y: i64) -> i64 cc "c" nounwind {
 .entry:
     %t64 = zext.i64 %t
     %s1 = add.i64 %x, %y
@@ -98,7 +98,7 @@ export func @pir_i64_align(%t: i32, %x: i64, %y: i64) -> i64 cc "c" [nounwind] {
     ret %r
 }
 
-export func @pir_run_checks() -> i32 cc "c" [nounwind] {
+export func @pir_run_checks() -> i32 cc "c" nounwind {
 .entry:
     %r1 = call @c_vfp_backfill(2.5, 3.25, 4.5, 5.75, 6.0)
     %ok1 = fcmp_oeq.f64 %r1, 22.0

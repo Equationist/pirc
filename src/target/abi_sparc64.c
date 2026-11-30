@@ -79,7 +79,6 @@ static void walk_sparc64_slices(const PirModule *mod, const PirTargetSpec *targe
     uint32_t aid = ty.u.agg_id;
     if (aid >= mod->agg_types.len) return;
     const PirAggDef *agg = &mod->agg_types.data[aid];
-    if (agg->kind == PIR_AGG_PAD) return;
     if (agg->kind == PIR_AGG_UNION) {
         PirTypeLayout ly = pir_type_layout(mod, target, ty);
         uint32_t si = (uint32_t)(base_off / 8u);
@@ -102,7 +101,9 @@ static void walk_sparc64_slices(const PirModule *mod, const PirTargetSpec *targe
     uint64_t pos = 0u;
     for (uint32_t i = 0u; i < agg->field_count; ++i) {
         PirTypeLayout fl = pir_type_layout(mod, target, agg->fields[i]);
-        uint64_t foff = is_packed ? pos : sp64_align_up(pos, fl.align);
+        uint64_t foff = (agg->kind == PIR_AGG_LAYOUT)
+                        ? (agg->field_offsets ? agg->field_offsets[i] : 0u)
+                        : (is_packed ? pos : sp64_align_up(pos, fl.align));
         walk_sparc64_slices(mod, target, agg->fields[i], base_off + foff, slices, nslices);
         pos = foff + fl.size;
     }

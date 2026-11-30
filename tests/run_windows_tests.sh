@@ -190,7 +190,7 @@ cat > "$TMPDIR_W/tls_win.pir" << 'EOF'
 target "x86_64-pc-windows-msvc"
 @t_init = tls i32 = 42, align 4
 @t_zero = tls i32 = zeroinit, align 4
-export func @read_tls() -> i32 cc "c" [nounwind] {
+export func @read_tls() -> i32 cc "c" nounwind {
 .entry:
     %p0 = addr @t_init
     %p1 = addr @t_zero

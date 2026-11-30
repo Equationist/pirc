@@ -124,6 +124,13 @@ static MVReg mat_op(MspISelCtx *c, const PirOperand *op, uint32_t loc) {
             return r;
         }
         case PIR_OPER_IMM_FLOAT:
+        case PIR_OPER_UNDEF: {
+            PirOperand z = *op;
+            memset(&z.u, 0, sizeof(z.u));
+            z.kind = (op->type.kind == PIR_TYPE_SCALAR && pir_scalar_is_float(op->type.u.scalar))
+                     ? PIR_OPER_IMM_FLOAT : PIR_OPER_IMM_INT;
+            return mat_op(c, &z, loc);
+        }
         case PIR_OPER_INVOKE_RET:
         case PIR_OPER_INVOKE_EXN:
             break;
@@ -899,7 +906,8 @@ static void isel_inst(MspISelCtx *c, const PirInst *inst) {
         case PIR_OP_TRUNC:
         case PIR_OP_BITCAST:
         case PIR_OP_PTRTOINT:
-        case PIR_OP_INTTOPTR: {
+        case PIR_OP_INTTOPTR:
+        case PIR_OP_ADDRSPACECAST: {
             MVReg dst = c->val_vreg[inst->results[0]];
             MVReg src = mat_op(c, &inst->operands[0], loc);
             emit_copy(c, dst, src, loc);
@@ -1112,6 +1120,11 @@ static void isel_inst(MspISelCtx *c, const PirInst *inst) {
             emit(c, minst_make(MI_AVR_TRAP, 2u, loc));
             return;
 
+        case PIR_OP_ASSUME:
+        case PIR_OP_DBG_DECLARE:
+        case PIR_OP_DBG_VALUE:
+            return;
+
         case PIR_OP_UNREACHABLE:
             emit(c, minst_make(MI_AVR_TRAP, 2u, loc));
             return;
@@ -1138,7 +1151,14 @@ static void isel_inst(MspISelCtx *c, const PirInst *inst) {
         case PIR_OP_ALLOCA: case PIR_OP_FIELD_PTR: case PIR_OP_ELEM_PTR:
         case PIR_OP_MEMCPY: case PIR_OP_MEMMOVE: case PIR_OP_MEMSET:
         case PIR_OP_VA_ARG: case PIR_OP_VA_ARG_BUF: case PIR_OP_VA_COPY:
-        case PIR_OP_INVOKE: case PIR_OP_INVOKE_INDIRECT: case PIR_OP_RESUME:
+        case PIR_OP_INVOKE: case PIR_OP_INVOKE_INDIRECT: case PIR_OP_TRAP_IF: case PIR_OP_TAILCALL: case PIR_OP_TAILCALL_INDIRECT:
+        case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
+        case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
+        case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U: case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
+        case PIR_OP_ROTL: case PIR_OP_ROTR: case PIR_OP_BITREV:
+        case PIR_OP_FABS: case PIR_OP_FMIN: case PIR_OP_FMAX: case PIR_OP_FSQRT: case PIR_OP_FMA:
+        case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
+        case PIR_OP_RESUME:
             pir_diag_error(c->diag, inst->src_line, 0u,
                            "MSP430 isel: unlowered opcode %u in @%s",
                            (unsigned)inst->op, c->fn->name);

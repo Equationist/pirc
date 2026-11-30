@@ -12,28 +12,28 @@ target "avr-unknown-elf"
 type @S5 = { i8, i8, i8, i8, i8 }
 type @S6 = { i16, i16, i16 }
 type @A3 = { i8, i8, i8 }
-sig @fn_sig = (i16) -> i16 cc "c" [nounwind]
+sig @fn_sig = (i16) -> i16 cc "c" nounwind
 
 @g_i16 = global i16 = 42, align 2
 @fn_tbl = data align 1 { ptr @r1 }
 @fmt_big = data align 1 { "%.2f\n", 0 }
 
-extern func @printf(%fmt: ptr, ...) -> i32 cc "c" [nounwind]
+extern func @printf(%fmt: ptr, ...) -> i32 cc "c" nounwind
 
-func @sp(%x: i16) -> i16 cc "c" [nounwind] {
+func @sp(%x: i16) -> i16 cc "c" nounwind {
 .entry:
     %r = add.i16 %x, 1
     ret %r
 }
 
-func @r1(%x: i16) -> i16 cc "c" [nounwind] {
+func @r1(%x: i16) -> i16 cc "c" nounwind {
 .entry:
     %r = add.i16 %x, 33
     ret %r
 }
 
 // Test 1: Large frame (>80B) with spilled phi swap/3-way cycles
-weak func @test_pcopy_large(%n: i16) -> i16 cc "c" [nounwind] {
+weak func @test_pcopy_large(%n: i16) -> i16 cc "c" nounwind {
 .entry:
     %buf = alloca.ptr 80, align 1
     store.i16 %n, %buf, align 1
@@ -65,7 +65,7 @@ weak func @test_pcopy_large(%n: i16) -> i16 cc "c" [nounwind] {
 }
 
 // Test 2: High-pressure mul_wide_u.i16 + mul_wide_s.i16 + mul.i16 [trap_s] on large frame
-weak func @test_mul_wide(%x: i16, %y: i16) -> i16 cc "c" [nounwind] {
+weak func @test_mul_wide(%x: i16, %y: i16) -> i16 cc "c" nounwind {
 .entry:
     %pad = alloca.ptr 80, align 1
     store.i16 %x, %pad, align 1
@@ -102,14 +102,14 @@ weak func @test_mul_wide(%x: i16, %y: i16) -> i16 cc "c" [nounwind] {
 }
 
 // Test 4: i128 cc "c" return + bitcast.i32
-weak func @make_i128(%a: i16) -> i128 cc "c" [nounwind] {
+weak func @make_i128(%a: i16) -> i128 cc "c" nounwind {
 .entry:
     %e = zext.i128 %a
     %r = add.i128 %e, 5
     ret %r
 }
 
-weak func @test_bitcast_i32(%x: i32) -> i32 cc "c" [nounwind] {
+weak func @test_bitcast_i32(%x: i32) -> i32 cc "c" nounwind {
 .entry:
     %b1 = bitcast.i32 %x
     %b2 = bitcast.i32 7
@@ -118,7 +118,7 @@ weak func @test_bitcast_i32(%x: i32) -> i32 cc "c" [nounwind] {
 }
 
 // Test 6: alias.c -O2 regressions (negative i16 offset, mul.i16 stride, shl.i16 16 [mask])
-weak func @alias_neg_off(%a: ptr) -> i16 cc "c" [nounwind] {
+weak func @alias_neg_off(%a: ptr) -> i16 cc "c" nounwind {
 .entry:
     %p1 = ptr_add.i16 %a, 4 [inbounds]
     %p2 = ptr_add.i16 %p1, 65532 [inbounds]
@@ -128,7 +128,7 @@ weak func @alias_neg_off(%a: ptr) -> i16 cc "c" [nounwind] {
     ret %v
 }
 
-weak func @alias_mul_stride(%a: ptr, %idx: i16) -> i16 cc "c" [nounwind] {
+weak func @alias_mul_stride(%a: ptr, %idx: i16) -> i16 cc "c" nounwind {
 .entry:
     %off = mul.i16 %idx, 65532 [unsafe_s]
     %p = ptr_add.i16 %a, %off [inbounds]
@@ -139,7 +139,7 @@ weak func @alias_mul_stride(%a: ptr, %idx: i16) -> i16 cc "c" [nounwind] {
     ret %v
 }
 
-weak func @alias_shl16(%a: ptr, %idx: i16) -> i16 cc "c" [nounwind] {
+weak func @alias_shl16(%a: ptr, %idx: i16) -> i16 cc "c" nounwind {
 .entry:
     %off = shl.i16 %idx, 16 [mask]
     %p = ptr_add.i16 %a, %off
@@ -151,7 +151,7 @@ weak func @alias_shl16(%a: ptr, %idx: i16) -> i16 cc "c" [nounwind] {
 }
 
 // Test 7: 5B/6B retbuf, fixed i8 variadic, spilled i8 & odd A3
-weak func @ret_s5(%out: retbuf(@S5), %base: i8) -> void cc "c" [nounwind] {
+weak func @ret_s5(%out: retbuf(@S5), %base: i8) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @S5, %out, 0
     %p1 = field_ptr @S5, %out, 1
@@ -170,7 +170,7 @@ weak func @ret_s5(%out: retbuf(@S5), %base: i8) -> void cc "c" [nounwind] {
     ret
 }
 
-weak func @va_fixed_i8(%tag: i8, %b: i16, ...) -> i16 cc "c" [nounwind] {
+weak func @va_fixed_i8(%tag: i8, %b: i16, ...) -> i16 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -184,7 +184,7 @@ weak func @va_fixed_i8(%tag: i8, %b: i16, ...) -> i16 cc "c" [nounwind] {
     ret %s2
 }
 
-weak func @spilled_i8_a3(%a0: i16, %a1: i16, %a2: i16, %a3: i16, %a4: i16, %a5: i16, %a6: i16, %a7: i16, %a8: i16, %b9: i8, %s10: byval(@A3), %a11: i16) -> i16 cc "c" [nounwind] {
+weak func @spilled_i8_a3(%a0: i16, %a1: i16, %a2: i16, %a3: i16, %a4: i16, %a5: i16, %a6: i16, %a7: i16, %a8: i16, %b9: i8, %s10: byval(@A3), %a11: i16) -> i16 cc "c" nounwind {
 .entry:
     %p0 = field_ptr @A3, %s10, 0
     %p1 = field_ptr @A3, %s10, 1

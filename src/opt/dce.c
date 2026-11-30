@@ -17,7 +17,7 @@ static bool inst_is_live_root(const PirModule *mod, const PirFunction *fn, const
                 PIR_EFF_MEM_BARRIER | PIR_EFF_HAS_UB_FLAG)) != 0u) {
         return true;
     }
-    return ins->op == PIR_OP_CALL;
+    return false;
 }
 
 typedef struct {
@@ -153,6 +153,33 @@ void pir_opt_dce(PirModule *mod, PirFunction *fn) {
                 mark_edge_arg(&ctx, &term->targets[1], db, pidx);
                 for (uint32_t c = 0u; c < term->switch_case_count; ++c) {
                     mark_edge_arg(&ctx, &term->switch_cases[c].target, db, pidx);
+                }
+            }
+        }
+    }
+
+    /* 2b. Strict non-semantic debug invariant: preserve dbg_declare/dbg_value without
+     * keeping dead defining instructions alive; rewrite eliminated operands to undef. */
+    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+        if (!cfg.reachable[b]) continue;
+        const PirBlock *blk = &fn->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            PirInstId iid = blk->insts.data[j];
+            PirInst *ins = &fn->insts.data[iid];
+            if (ins->op != PIR_OP_DBG_DECLARE && ins->op != PIR_OP_DBG_VALUE) continue;
+            ctx.inst_live[iid] = true;
+            if (ins->operand_count >= 1u && ins->operands[0].kind == PIR_OPER_VAL) {
+                PirValueId v = ins->operands[0].u.val;
+                if (v < fn->values.len) {
+                    const PirValueDef *vd = &fn->values.data[v];
+                    bool is_fn_param = (vd->def_block == PIR_INVALID_ID);
+                    bool def_alive   = is_fn_param || ctx.val_live[v];
+                    if (!def_alive) {
+                        PirType ty = vd->type;
+                        memset(&ins->operands[0], 0, sizeof(ins->operands[0]));
+                        ins->operands[0].kind = PIR_OPER_UNDEF;
+                        ins->operands[0].type = ty;
+                    }
                 }
             }
         }

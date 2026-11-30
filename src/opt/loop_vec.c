@@ -120,6 +120,8 @@ static bool is_vectorizable_elem_type(PirType ty, uint32_t *out_bytes, uint32_t 
         case PIR_SCALAR_I64: *out_bytes = 8u; *out_vf = 2u;  *out_vty = PIR_VEC_V2I64; return true;
         case PIR_SCALAR_VOID:
         case PIR_SCALAR_I128:
+        case PIR_SCALAR_IPTR:
+        case PIR_SCALAR_F16:
         case PIR_SCALAR_PTR:
         case PIR_SCALAR_VALIST:
             return false;

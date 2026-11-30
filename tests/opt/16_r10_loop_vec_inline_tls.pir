@@ -4,12 +4,12 @@ target "aarch64-apple-darwin"
 
 weak extern @weak_tls_arr = tls [16 x i32]
 
-func @ret_weak_tls() -> ptr cc "c" [nounwind] {
+func @ret_weak_tls() -> ptr cc "c" nounwind {
 .entry:
     ret @weak_tls_arr
 }
 
-export func @zero_trip_tls_loop(%n: i64, %cond: i8) -> i32 cc "c" [nounwind] {
+export func @zero_trip_tls_loop(%n: i64, %cond: i8) -> i32 cc "c" nounwind {
 .entry:
     %c = cmp_lt_s.i64 0, %n
     br %c, .loop(0, 0), .done(0)
@@ -29,7 +29,7 @@ export func @zero_trip_tls_loop(%n: i64, %cond: i8) -> i32 cc "c" [nounwind] {
     ret %res
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %r = call @zero_trip_tls_loop(0, 0)
     ret %r

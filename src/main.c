@@ -101,6 +101,18 @@ static char *read_entire_file(const char *path, size_t *out_len) {
     return buf;
 }
 
+static const char *host_default_triple(void) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    return "aarch64-apple-darwin";
+#elif defined(__APPLE__) && defined(__x86_64__)
+    return "x86_64-apple-darwin";
+#elif defined(__aarch64__)
+    return "aarch64-unknown-linux-gnu";
+#else
+    return "x86_64-unknown-linux-gnu";
+#endif
+}
+
 static void print_usage(void) {
     fprintf(stderr,
             "Usage: pirc [options] <input.pir>\n"
@@ -118,6 +130,7 @@ static void print_usage(void) {
             "  -o <file>           Output file path for -S / --emit-asm / -c\n"
             "  --target=<triple>   Override target triple (also: --target <triple>)\n"
             "  --caps=<profile>    Override backend caps (default|scalar|avx2|minimal)\n"
+            "  --unwind=<model>    Select exception unwind model (shadow_stack|table)\n"
             "  -O0 | -O1 | -O2     Set LIR optimization level (default: -O0)\n");
 }
 
@@ -432,6 +445,7 @@ int main(int argc, char **argv) {
     PirVerifyMode mode  = PIR_VERIFY_HIR;
     const char *target_override = NULL;
     const char *caps_profile    = NULL;
+    const char *unwind_model    = NULL;
     const char *output_path     = NULL;
     const char *input_path      = NULL;
 
@@ -500,6 +514,14 @@ int main(int argc, char **argv) {
                 return 1;
             }
             caps_profile = argv[++i];
+        } else if (strncmp(arg, "--unwind=", 9u) == 0) {
+            unwind_model = arg + 9;
+        } else if (strcmp(arg, "--unwind") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "pirc: '--unwind' requires a model argument (shadow_stack|table)\n");
+                return 1;
+            }
+            unwind_model = argv[++i];
         } else if (arg[0] == '-') {
             fprintf(stderr, "pirc: unknown option '%s'\n", arg);
             print_usage();
@@ -515,7 +537,7 @@ int main(int argc, char **argv) {
     }
 
     if (do_version) {
-        printf("pirc 0.3.0-m8 (PIR Specification v0.3.0)\n");
+        printf("pirc 1.0.0 (PIR Specification v1.0.0)\n");
         return 0;
     }
 
@@ -569,14 +591,36 @@ int main(int argc, char **argv) {
         mod.target_triple = pir_arena_strdup(&mod.arena, target_override);
     }
     const char *triple = mod.target_triple;
+    if (!triple && (do_emit_lir || do_interp || do_emit_asm || do_emit_obj ||
+                    do_dump_layout || want_lir)) {
+        triple = host_default_triple();
+    }
     if (triple && pir_target_from_triple(triple, &tspec)) {
         if (caps_profile && !pir_target_apply_caps(&tspec, caps_profile)) {
             fprintf(stderr, "pirc: unknown caps profile '%s'\n", caps_profile);
             rc = 1;
             goto cleanup;
         }
-        /* Native ARM64 (NEON) and x86-64 (SSE2) backends support up to 128-bit SIMD vectors. */
-        if ((do_emit_asm || do_emit_obj) && tspec.caps.max_simd_bits > 128u) {
+        if (unwind_model) {
+            if (strcmp(unwind_model, "shadow_stack") == 0) {
+                tspec.caps.unwind_model = PIR_UNWIND_SHADOW_STACK;
+            } else if (strcmp(unwind_model, "table") == 0) {
+                if (tspec.arch != PIR_ARCH_ARM64 && tspec.arch != PIR_ARCH_X86_64) {
+                    fprintf(stderr, "pirc: '--unwind=table' is supported on aarch64 and x86_64 targets\n");
+                    rc = 1;
+                    goto cleanup;
+                }
+                tspec.caps.unwind_model = PIR_UNWIND_TABLE;
+            } else {
+                fprintf(stderr, "pirc: unknown unwind model '%s' (expected shadow_stack or table)\n",
+                        unwind_model);
+                rc = 1;
+                goto cleanup;
+            }
+        }
+        /* ARM64 (NEON) supports up to 128-bit SIMD; x86-64 supports 128-bit (SSE2) or 256-bit (--caps=avx2). */
+        if ((do_emit_asm || do_emit_obj) && tspec.arch != PIR_ARCH_X86_64 &&
+            tspec.caps.max_simd_bits > 128u) {
             tspec.caps.max_simd_bits = 128u;
         }
         target_ptr = &tspec;
@@ -614,7 +658,9 @@ int main(int argc, char **argv) {
     }
 
     if (do_emit_lir || do_interp || do_emit_asm || do_emit_obj) {
-        if (!target_ptr || !pir_lower_module(&mod, target_ptr, &diag)) {
+        if (!target_ptr) { rc = 1; goto cleanup; }
+        if (!mod.target_triple) mod.target_triple = pir_arena_strdup(&mod.arena, triple);
+        if (!pir_lower_module(&mod, target_ptr, &diag)) {
             rc = 1;
             goto cleanup;
         }

@@ -6,35 +6,35 @@ type @S8     = { i32, i32 }
 type @MixCDI = { i8, f64, i32 }
 type @Big24  = { i64, i64, i64 }
 
-extern func @c_ret_f32(%a: f32, %b: f32) -> f32 cc "c" [nounwind]
-extern func @c_ret_f64(%a: f64, %b: f64) -> f64 cc "c" [nounwind]
-extern func @c_ret_i64(%a: i32, %b: i64, %d: f64) -> i64 cc "c" [nounwind]
-extern func @c_sum8(%a: i32, %b: i32, %c: i32, %d: i32, %e: i32, %f: i32, %g: i32, %h: i32) -> i32 cc "c" [nounwind]
-extern func @c_ret_s1(%out: retbuf(@S1), %in: byval(@S1)) -> void cc "c" [nounwind]
-extern func @c_ret_s4(%out: retbuf(@S4), %in: byval(@S4)) -> void cc "c" [nounwind]
-extern func @c_ret_s8(%out: retbuf(@S8), %in: byval(@S8)) -> void cc "c" [nounwind]
-extern func @c_ret_mix(%out: retbuf(@MixCDI), %in: byval(@MixCDI)) -> void cc "c" [nounwind]
-extern func @c_ret_big24(%out: retbuf(@Big24), %in: byval(@Big24)) -> void cc "c" [nounwind]
-extern func @c_variadic_mix(%tag: i32, ...) -> i64 cc "c" [nounwind]
-extern func @run_c_calls_pir() -> i32 cc "c" [nounwind]
+extern func @c_ret_f32(%a: f32, %b: f32) -> f32 cc "c" nounwind
+extern func @c_ret_f64(%a: f64, %b: f64) -> f64 cc "c" nounwind
+extern func @c_ret_i64(%a: i32, %b: i64, %d: f64) -> i64 cc "c" nounwind
+extern func @c_sum8(%a: i32, %b: i32, %c: i32, %d: i32, %e: i32, %f: i32, %g: i32, %h: i32) -> i32 cc "c" nounwind
+extern func @c_ret_s1(%out: retbuf(@S1), %in: byval(@S1)) -> void cc "c" nounwind
+extern func @c_ret_s4(%out: retbuf(@S4), %in: byval(@S4)) -> void cc "c" nounwind
+extern func @c_ret_s8(%out: retbuf(@S8), %in: byval(@S8)) -> void cc "c" nounwind
+extern func @c_ret_mix(%out: retbuf(@MixCDI), %in: byval(@MixCDI)) -> void cc "c" nounwind
+extern func @c_ret_big24(%out: retbuf(@Big24), %in: byval(@Big24)) -> void cc "c" nounwind
+extern func @c_variadic_mix(%tag: i32, ...) -> i64 cc "c" nounwind
+extern func @run_c_calls_pir() -> i32 cc "c" nounwind
 
 // --- PIR functions exported to C ---
 
-export func @pir_ret_f32(%a: f32, %b: f32) -> f32 cc "c" [nounwind] {
+export func @pir_ret_f32(%a: f32, %b: f32) -> f32 cc "c" nounwind {
 .entry:
     %t = fmul.f32 %a, 2.0
     %r = fadd.f32 %t, %b
     ret %r
 }
 
-export func @pir_ret_f64(%a: f64, %b: f64) -> f64 cc "c" [nounwind] {
+export func @pir_ret_f64(%a: f64, %b: f64) -> f64 cc "c" nounwind {
 .entry:
     %t = fmul.f64 %a, 3.0
     %r = fsub.f64 %t, %b
     ret %r
 }
 
-export func @pir_ret_i64(%a: i32, %b: i64, %d: f64) -> i64 cc "c" [nounwind] {
+export func @pir_ret_i64(%a: i32, %b: i64, %d: f64) -> i64 cc "c" nounwind {
 .entry:
     %a64 = sext.i64 %a
     %d64 = fptosi.i64 %d [sat]
@@ -43,7 +43,7 @@ export func @pir_ret_i64(%a: i32, %b: i64, %d: f64) -> i64 cc "c" [nounwind] {
     ret %s1
 }
 
-export func @pir_ret_mix(%out: retbuf(@MixCDI), %in: byval(@MixCDI)) -> void cc "c" [nounwind] {
+export func @pir_ret_mix(%out: retbuf(@MixCDI), %in: byval(@MixCDI)) -> void cc "c" nounwind {
 .entry:
     %ft = field_ptr @MixCDI, %in, 0
     %fd = field_ptr @MixCDI, %in, 1
@@ -63,7 +63,7 @@ export func @pir_ret_mix(%out: retbuf(@MixCDI), %in: byval(@MixCDI)) -> void cc 
     ret
 }
 
-export func @pir_ret_big24(%out: retbuf(@Big24), %in: byval(@Big24)) -> void cc "c" [nounwind] {
+export func @pir_ret_big24(%out: retbuf(@Big24), %in: byval(@Big24)) -> void cc "c" nounwind {
 .entry:
     %f0 = field_ptr @Big24, %in, 0
     %f1 = field_ptr @Big24, %in, 1
@@ -83,7 +83,7 @@ export func @pir_ret_big24(%out: retbuf(@Big24), %in: byval(@Big24)) -> void cc 
     ret
 }
 
-export func @pir_variadic_sum(%tag: i32, ...) -> i64 cc "c" [nounwind] {
+export func @pir_variadic_sum(%tag: i32, ...) -> i64 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -103,7 +103,7 @@ export func @pir_variadic_sum(%tag: i32, ...) -> i64 cc "c" [nounwind] {
     ret %s3
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // 1. f32 & f64 in GP regs + %f0 return
     %rf = call @c_ret_f32(3.5, 4.0) // 11.0

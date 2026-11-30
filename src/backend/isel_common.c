@@ -163,6 +163,16 @@ void pir_isel_collect_call_sig(const PirModule *mod, const PirInst *inst,
             out->param_count = cf->param_count;
             out->cabi_ret    = cf->cabi_ret;
         }
+        if (inst->sig_id < mod->sigs.len) {
+            const PirSigDef *sig = &mod->sigs.data[inst->sig_id];
+            out->callee_sig  = sig;
+            out->is_variadic = sig->is_variadic;
+            out->fixed_count = sig->param_count;
+            out->ret_type    = sig->ret_type;
+            out->params      = sig->params;
+            out->param_count = sig->param_count;
+            out->cabi_ret    = sig->cabi_ret;
+        }
     } else if (out->is_ind && inst->sig_id < mod->sigs.len) {
         const PirSigDef *sig = &mod->sigs.data[inst->sig_id];
         out->callee_sig  = sig;
@@ -278,7 +288,7 @@ static uint8_t isel_scalar_bytes(PirType ty, uint8_t ptr_bytes) {
         case PIR_SCALAR_F64:  return 8u;
         case PIR_SCALAR_I128: return 16u;
         case PIR_SCALAR_PTR:
-        case PIR_SCALAR_VALIST:
+        case PIR_SCALAR_IPTR: case PIR_SCALAR_F16: case PIR_SCALAR_VALIST:
         case PIR_SCALAR_VOID: return ptr_bytes;
     }
     return ptr_bytes;
@@ -330,6 +340,15 @@ PirSymMeta pir_isel_lookup_sym(const PirModule *mod, const char *name) {
             sm.is_func  = true;
             sm.use_got  = (f->linkage == PIR_LINK_EXTERN || f->linkage == PIR_LINK_WEAK);
             sm.is_local = (f->linkage == PIR_LINK_INTERNAL);
+            return sm;
+        }
+    }
+    for (uint32_t i = 0u; i < mod->aliases.len; ++i) {
+        const PirAlias *al = &mod->aliases.data[i];
+        if (strcmp(al->name, name) == 0) {
+            sm = pir_isel_lookup_sym(mod, al->target);
+            sm.use_got  = (al->linkage == PIR_LINK_WEAK);
+            sm.is_local = (al->linkage == PIR_LINK_INTERNAL);
             return sm;
         }
     }

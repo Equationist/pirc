@@ -11,9 +11,11 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 PASS=0
 FAIL=0
 
-# Compile runtime/pir_rt.c once for x86_64-apple-darwin exception tests
+# Compile runtime/pir_rt.c and runtime/pir_os_posix.c once for x86_64-apple-darwin exception & PAL tests
 RT_OBJ="$TMP_DIR/pir_rt_x64.o"
+OS_OBJ="$TMP_DIR/pir_os_posix_x64.o"
 cc -arch x86_64 -O2 -c runtime/pir_rt.c -o "$RT_OBJ"
+cc -arch x86_64 -std=c99 -O2 -c runtime/pir_os_posix.c -o "$OS_OBJ"
 
 run_x64_suite() {
     dir="$1"
@@ -38,7 +40,7 @@ run_x64_suite() {
             fi
 
             if [ "$link_rt" = "1" ]; then
-                link_cmd_extra="$RT_OBJ"
+                link_cmd_extra="$RT_OBJ $OS_OBJ -lpthread"
             else
                 link_cmd_extra=""
             fi
@@ -177,6 +179,32 @@ if PIRC="$BIN" TARGET=x86_64-apple-darwin bash tests/c_abi_conformance/run_c_abi
     PASS=$((PASS + 1))
 else
     echo "FAIL: C ABI conformance suite failed on x86_64-apple-darwin"
+    FAIL=$((FAIL + 1))
+fi
+
+echo "[M8 gate] Checking --unwind=table & --caps=avx2 (YMM v256) on x86_64-apple-darwin..."
+cc -arch x86_64 -c -O2 -fno-omit-frame-pointer runtime/pir_rt.c -o "$TMP_DIR/rt_tw_x64.o"
+"$BIN" --target=x86_64-apple-darwin --unwind=table -O2 -c tests/hir_m4_exec/08_exc_void_and_indirect_invoke.pir -o "$TMP_DIR/tw_x64.o"
+cc -arch x86_64 "$TMP_DIR/tw_x64.o" "$TMP_DIR/rt_tw_x64.o" -lm -o "$TMP_DIR/tw_x64.exe"
+set +e
+arch -x86_64 "$TMP_DIR/tw_x64.exe" >/dev/null 2>&1
+tw_x64_rc=$?
+set -e
+if [ "$tw_x64_rc" -eq 37 ]; then
+    echo "  TABLE-UNWIND x86_64 PASS (exit=37)"
+    PASS=$((PASS + 1))
+else
+    echo "FAIL: --unwind=table x86_64 expected 37 got $tw_x64_rc"
+    FAIL=$((FAIL + 1))
+fi
+
+"$BIN" --target=x86_64-apple-darwin --caps=avx2 -O2 -c tests/hir_exec/32_v1_m7_avx2_v256_exec.pir -o "$TMP_DIR/avx2.o"
+cc -arch x86_64 "$TMP_DIR/avx2.o" -o "$TMP_DIR/avx2.exe"
+if arch -x86_64 "$TMP_DIR/avx2.exe"; then
+    echo "  AVX2 v256 x86_64 PASS (exit=0)"
+    PASS=$((PASS + 1))
+else
+    echo "FAIL: AVX2 v256 x86_64 execution failed"
     FAIL=$((FAIL + 1))
 fi
 

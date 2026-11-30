@@ -2,7 +2,7 @@
 // EXPECT_RET: 45
 target "x86_64-unknown-linux-gnu"
 
-func @sum_vla(%n: i64) -> i32 [nounwind] {
+func @sum_vla(%n: i64) -> i32 nounwind {
 .entry:
     %sp = stacksave
     %bytes = mul.i64 %n, 4
@@ -41,7 +41,7 @@ func @sum_vla(%n: i64) -> i32 [nounwind] {
     ret %total
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // Sum 0..9 = 45
     %r = call @sum_vla(10)

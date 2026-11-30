@@ -17,22 +17,22 @@ type @Big10   = { i16, i16, i16, i16, i16 }
 
 @fn_tbl = data align 1 { ptr @fn_add, ptr @fn_sub }
 
-func @fn_add(%a: i16, %b: i16) -> i16 cc "c" [nounwind] {
+func @fn_add(%a: i16, %b: i16) -> i16 cc "c" nounwind {
 .entry:
     %r = add.i16 %a, %b
     ret %r
 }
 
-func @fn_sub(%a: i16, %b: i16) -> i16 cc "c" [nounwind] {
+func @fn_sub(%a: i16, %b: i16) -> i16 cc "c" nounwind {
 .entry:
     %r = sub.i16 %a, %b
     ret %r
 }
 
-sig @bin16 = (i16, i16) -> i16 cc "c" [nounwind]
+sig @bin16 = (i16, i16) -> i16 cc "c" nounwind
 
 // 11 i16 args: 9 in r24:r25..r8:r9, 2 on stack!
-func @sum_11(%a0: i16, %a1: i16, %a2: i16, %a3: i16, %a4: i16, %a5: i16, %a6: i16, %a7: i16, %a8: i16, %a9: i16, %a10: i16) -> i16 cc "c" [nounwind] {
+func @sum_11(%a0: i16, %a1: i16, %a2: i16, %a3: i16, %a4: i16, %a5: i16, %a6: i16, %a7: i16, %a8: i16, %a9: i16, %a10: i16) -> i16 cc "c" nounwind {
 .entry:
     %s0 = add.i16 %a0, %a1
     %s1 = add.i16 %s0, %a2
@@ -47,7 +47,7 @@ func @sum_11(%a0: i16, %a1: i16, %a2: i16, %a3: i16, %a4: i16, %a5: i16, %a6: i1
     ret %s9
 }
 
-func @make_small3(%out: retbuf(@Small3), %a: i8, %b: i16) -> void cc "c" [nounwind] {
+func @make_small3(%out: retbuf(@Small3), %a: i8, %b: i16) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Small3, %out, 0
     %p1 = field_ptr @Small3, %out, 1
@@ -56,7 +56,7 @@ func @make_small3(%out: retbuf(@Small3), %a: i8, %b: i16) -> void cc "c" [nounwi
     ret
 }
 
-func @eval_small3(%s: byval(@Small3)) -> i16 cc "c" [nounwind] {
+func @eval_small3(%s: byval(@Small3)) -> i16 cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Small3, %s, 0
     %p1 = field_ptr @Small3, %s, 1
@@ -67,7 +67,7 @@ func @eval_small3(%s: byval(@Small3)) -> i16 cc "c" [nounwind] {
     ret %r
 }
 
-func @make_quad(%out: retbuf(@Quad16), %a: i16, %b: i16, %c: i16, %d: i16) -> void cc "c" [nounwind] {
+func @make_quad(%out: retbuf(@Quad16), %a: i16, %b: i16, %c: i16, %d: i16) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Quad16, %out, 0
     %p1 = field_ptr @Quad16, %out, 1
@@ -80,7 +80,7 @@ func @make_quad(%out: retbuf(@Quad16), %a: i16, %b: i16, %c: i16, %d: i16) -> vo
     ret
 }
 
-func @sum_quad(%s: byval(@Quad16)) -> i16 cc "c" [nounwind] {
+func @sum_quad(%s: byval(@Quad16)) -> i16 cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Quad16, %s, 0
     %p1 = field_ptr @Quad16, %s, 1
@@ -96,7 +96,7 @@ func @sum_quad(%s: byval(@Quad16)) -> i16 cc "c" [nounwind] {
     ret %r
 }
 
-func @make_big10(%out: retbuf(@Big10), %v: i16) -> void cc "c" [nounwind] {
+func @make_big10(%out: retbuf(@Big10), %v: i16) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Big10, %out, 0
     %p1 = field_ptr @Big10, %out, 1
@@ -115,7 +115,7 @@ func @make_big10(%out: retbuf(@Big10), %v: i16) -> void cc "c" [nounwind] {
     ret
 }
 
-func @sum_big10(%s: byval(@Big10)) -> i16 cc "c" [nounwind] {
+func @sum_big10(%s: byval(@Big10)) -> i16 cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Big10, %s, 0
     %p1 = field_ptr @Big10, %s, 1
@@ -134,7 +134,7 @@ func @sum_big10(%s: byval(@Big10)) -> i16 cc "c" [nounwind] {
     ret %s3
 }
 
-func @dense_sw(%x: i16) -> i16 cc "c" [nounwind] {
+func @dense_sw(%x: i16) -> i16 cc "c" nounwind {
 .entry:
     switch.i16 %x, default .def [
         10 -> .c10,
@@ -157,7 +157,7 @@ func @dense_sw(%x: i16) -> i16 cc "c" [nounwind] {
     ret -1
 }
 
-func @sum_va(%n: i16, ...) -> i16 cc "c" [nounwind] {
+func @sum_va(%n: i16, ...) -> i16 cc "c" nounwind {
 .entry:
     %ap = alloca.ptr 2, align 1
     va_start %ap
@@ -175,7 +175,7 @@ func @sum_va(%n: i16, ...) -> i16 cc "c" [nounwind] {
     ret %res
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // 1. Verify 16-bit pointer layout: offsetof(PtrSt, ptr) == 1
     %ps = alloca @PtrSt

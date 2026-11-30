@@ -52,6 +52,11 @@ static void print_escaped_string(const uint8_t *bytes, size_t len, FILE *out) {
 }
 
 static void print_global_sym(const char *name, FILE *out) {
+    if (pir_sym_is_raw(name)) {
+        fputs("@raw", out);
+        print_escaped_string((const uint8_t *)(name + 1), strlen(name + 1), out);
+        return;
+    }
     fputc('@', out);
     if (is_bare_sym(name)) {
         fputs(name, out);
@@ -69,10 +74,14 @@ static void print_u128(uint64_t hi, uint64_t lo, bool neg, FILE *out) {
     }
 }
 
-static void print_float_bits(uint64_t bits, PirType ty, FILE *out) {
+static bool print_float_bits(uint64_t bits, PirType ty, FILE *out) {
     PirScalarType sc = (ty.kind == PIR_TYPE_VECTOR)
                        ? pir_vec_elem_scalar(ty.u.vec)
                        : (ty.kind == PIR_TYPE_SCALAR ? ty.u.scalar : PIR_SCALAR_F64);
+    if (sc == PIR_SCALAR_F16) {
+        fprintf(out, "f16:0x%04" PRIx16, (uint16_t)(bits & 0xFFFFu));
+        return true;
+    }
     double val = 0.0;
     if (sc == PIR_SCALAR_F32) {
         uint32_t b32 = (uint32_t)bits;
@@ -84,15 +93,21 @@ static void print_float_bits(uint64_t bits, PirType ty, FILE *out) {
     }
 
     if (isnan(val)) {
-        bool neg = (sc == PIR_SCALAR_F32)
-                   ? ((bits & UINT64_C(0x80000000)) != 0u)
-                   : ((bits >> 63u) != 0u);
-        fputs(neg ? "-nan" : "nan", out);
-        return;
+        if (sc == PIR_SCALAR_F32) {
+            uint32_t b32 = (uint32_t)bits;
+            if (b32 == 0x7fc00000u) { fputs("nan", out); return false; }
+            if (b32 == 0xffc00000u) { fputs("-nan", out); return false; }
+            fprintf(out, "f32:0x%08" PRIx32, b32);
+            return true;
+        }
+        if (bits == UINT64_C(0x7ff8000000000000)) { fputs("nan", out); return false; }
+        if (bits == UINT64_C(0xfff8000000000000)) { fputs("-nan", out); return false; }
+        fprintf(out, "f64:0x%016" PRIx64, bits);
+        return true;
     }
     if (isinf(val)) {
         fputs(val < 0.0 ? "-inf" : "inf", out);
-        return;
+        return false;
     }
     char buf[64];
     if (sc == PIR_SCALAR_F32) {
@@ -104,6 +119,7 @@ static void print_float_bits(uint64_t bits, PirType ty, FILE *out) {
     if (!strchr(buf, '.') && !strchr(buf, 'e') && !strchr(buf, 'E')) {
         fputs(".0", out);
     }
+    return false;
 }
 
 static const char *scalar_name(PirScalarType s) {
@@ -114,6 +130,8 @@ static const char *scalar_name(PirScalarType s) {
         case PIR_SCALAR_I32:    return "i32";
         case PIR_SCALAR_I64:    return "i64";
         case PIR_SCALAR_I128:   return "i128";
+        case PIR_SCALAR_IPTR:   return "iptr";
+        case PIR_SCALAR_F16:    return "f16";
         case PIR_SCALAR_F32:    return "f32";
         case PIR_SCALAR_F64:    return "f64";
         case PIR_SCALAR_PTR:    return "ptr";
@@ -149,6 +167,9 @@ void pir_print_type(const PirModule *mod, PirType ty, FILE *out) {
     switch (ty.kind) {
         case PIR_TYPE_SCALAR:
             fputs(scalar_name(ty.u.scalar), out);
+            if (ty.u.scalar == PIR_SCALAR_PTR && ty.addrspace != 0u) {
+                fprintf(out, "<%u>", (unsigned)ty.addrspace);
+            }
             break;
         case PIR_TYPE_VECTOR:
             fputs(vec_name(ty.u.vec), out);
@@ -161,8 +182,6 @@ void pir_print_type(const PirModule *mod, PirType ty, FILE *out) {
             const PirAggDef *agg = &mod->agg_types.data[ty.u.agg_id];
             if (agg->name) {
                 print_global_sym(agg->name, out);
-            } else if (agg->kind == PIR_AGG_PAD) {
-                fprintf(out, "pad %" PRIu64, agg->array_len);
             } else {
                 fprintf(out, "[%" PRIu64 " x ", agg->array_len);
                 pir_print_type(mod, agg->elem_type, out);
@@ -187,12 +206,17 @@ static const char *order_name(PirMemOrder o) {
 
 static const char *rmw_name(PirRmwOp r) {
     switch (r) {
-        case PIR_RMW_ADD:  return "add";
-        case PIR_RMW_SUB:  return "sub";
-        case PIR_RMW_AND:  return "and";
-        case PIR_RMW_OR:   return "or";
-        case PIR_RMW_XOR:  return "xor";
-        case PIR_RMW_XCHG: return "xchg";
+        case PIR_RMW_ADD:   return "add";
+        case PIR_RMW_SUB:   return "sub";
+        case PIR_RMW_AND:   return "and";
+        case PIR_RMW_OR:    return "or";
+        case PIR_RMW_XOR:   return "xor";
+        case PIR_RMW_XCHG:  return "xchg";
+        case PIR_RMW_NAND:  return "nand";
+        case PIR_RMW_MIN_S: return "min_s";
+        case PIR_RMW_MIN_U: return "min_u";
+        case PIR_RMW_MAX_S: return "max_s";
+        case PIR_RMW_MAX_U: return "max_u";
     }
     return "add";
 }
@@ -208,6 +232,17 @@ static const char *opcode_name(PirOpcode op) {
         case PIR_OP_DIV_U:           return "div_u";
         case PIR_OP_REM_S:           return "rem_s";
         case PIR_OP_REM_U:           return "rem_u";
+        case PIR_OP_NEG:             return "neg";
+        case PIR_OP_NOT:             return "not";
+        case PIR_OP_ABS:             return "abs";
+        case PIR_OP_MIN_S:           return "min_s";
+        case PIR_OP_MIN_U:           return "min_u";
+        case PIR_OP_MAX_S:           return "max_s";
+        case PIR_OP_MAX_U:           return "max_u";
+        case PIR_OP_ADD_SAT_S:       return "add_sat_s";
+        case PIR_OP_ADD_SAT_U:       return "add_sat_u";
+        case PIR_OP_SUB_SAT_S:       return "sub_sat_s";
+        case PIR_OP_SUB_SAT_U:       return "sub_sat_u";
         case PIR_OP_ADD_OVF_S:       return "add_ovf_s";
         case PIR_OP_ADD_OVF_U:       return "add_ovf_u";
         case PIR_OP_SUB_OVF_S:       return "sub_ovf_s";
@@ -224,15 +259,27 @@ static const char *opcode_name(PirOpcode op) {
         case PIR_OP_SHL:             return "shl";
         case PIR_OP_SHR:             return "shr";
         case PIR_OP_SAR:             return "sar";
+        case PIR_OP_ROTL:            return "rotl";
+        case PIR_OP_ROTR:            return "rotr";
         case PIR_OP_CLZ:             return "clz";
         case PIR_OP_CTZ:             return "ctz";
         case PIR_OP_POPCNT:          return "popcnt";
         case PIR_OP_BSWAP:           return "bswap";
+        case PIR_OP_BITREV:          return "bitrev";
         case PIR_OP_FADD:            return "fadd";
         case PIR_OP_FSUB:            return "fsub";
         case PIR_OP_FMUL:            return "fmul";
         case PIR_OP_FDIV:            return "fdiv";
         case PIR_OP_FNEG:            return "fneg";
+        case PIR_OP_FABS:            return "fabs";
+        case PIR_OP_FMIN:            return "fmin";
+        case PIR_OP_FMAX:            return "fmax";
+        case PIR_OP_FSQRT:           return "fsqrt";
+        case PIR_OP_FMA:             return "fma";
+        case PIR_OP_FLOOR:           return "floor";
+        case PIR_OP_CEIL:            return "ceil";
+        case PIR_OP_FTRUNC:          return "trunc";
+        case PIR_OP_ROUND:           return "round";
         case PIR_OP_CMP_EQ:          return "cmp_eq";
         case PIR_OP_CMP_NE:          return "cmp_ne";
         case PIR_OP_CMP_LT_S:        return "cmp_lt_s";
@@ -268,6 +315,7 @@ static const char *opcode_name(PirOpcode op) {
         case PIR_OP_BITCAST:         return "bitcast";
         case PIR_OP_PTRTOINT:        return "ptrtoint";
         case PIR_OP_INTTOPTR:        return "inttoptr";
+        case PIR_OP_ADDRSPACECAST:   return "addrspacecast";
         case PIR_OP_SPLAT:           return "splat";
         case PIR_OP_EXTRACT:         return "extract";
         case PIR_OP_INSERT:          return "insert";
@@ -297,6 +345,10 @@ static const char *opcode_name(PirOpcode op) {
         case PIR_OP_VA_END:          return "va_end";
         case PIR_OP_CALL:            return "call";
         case PIR_OP_CALL_INDIRECT:   return "call_indirect";
+        case PIR_OP_TRAP_IF:         return "trap_if";
+        case PIR_OP_ASSUME:          return "assume";
+        case PIR_OP_DBG_DECLARE:     return "dbg_declare";
+        case PIR_OP_DBG_VALUE:       return "dbg_value";
         case PIR_OP_JMP:             return "jmp";
         case PIR_OP_BR:              return "br";
         case PIR_OP_SWITCH:          return "switch";
@@ -304,6 +356,8 @@ static const char *opcode_name(PirOpcode op) {
         case PIR_OP_INVOKE_INDIRECT: return "invoke_indirect";
         case PIR_OP_RESUME:          return "resume";
         case PIR_OP_RET:             return "ret";
+        case PIR_OP_TAILCALL:        return "tailcall";
+        case PIR_OP_TAILCALL_INDIRECT: return "tailcall_indirect";
         case PIR_OP_TRAP:            return "trap";
         case PIR_OP_UNREACHABLE:     return "unreachable";
     }
@@ -343,6 +397,7 @@ static void print_flags(uint32_t flags, FILE *out) {
 
 static void print_operand(const PirModule *mod, const PirFunction *fn,
                           const PirOperand *op, FILE *out) {
+    bool self_typed_bits = false;
     switch (op->kind) {
         case PIR_OPER_VAL:
             if (op->u.val < fn->values.len) {
@@ -355,7 +410,7 @@ static void print_operand(const PirModule *mod, const PirFunction *fn,
             print_u128(op->u.imm_int.hi, op->u.imm_int.lo, op->u.imm_int.is_negative, out);
             break;
         case PIR_OPER_IMM_FLOAT:
-            print_float_bits(op->u.imm_float.bits, op->type, out);
+            self_typed_bits = print_float_bits(op->u.imm_float.bits, op->type, out);
             break;
         case PIR_OPER_SYM:
             print_global_sym(op->u.sym.name, out);
@@ -363,13 +418,20 @@ static void print_operand(const PirModule *mod, const PirFunction *fn,
             else if (op->u.sym.offset < 0) fprintf(out, " - %" PRIu64, UINT64_C(0) - (uint64_t)op->u.sym.offset);
             break;
         case PIR_OPER_INVOKE_RET:
-            fputs("ret", out);
+            if (op->u.invoke_ret.has_index) {
+                fprintf(out, "ret.%u", op->u.invoke_ret.index);
+            } else {
+                fputs("ret", out);
+            }
             break;
         case PIR_OPER_INVOKE_EXN:
             fputs("exn", out);
             break;
+        case PIR_OPER_UNDEF:
+            fputs("undef", out);
+            break;
     }
-    if (op->has_explicit_type) {
+    if (op->has_explicit_type && !self_typed_bits) {
         fputs(": ", out);
         if (op->call_abi == PIR_PARAM_BYVAL) {
             fputs("byval(", out);
@@ -390,9 +452,6 @@ static void print_operand(const PirModule *mod, const PirFunction *fn,
     }
     if (op->call_force_stack) {
         fputs(" force_stack", out);
-    }
-    if (op->call_no_f32_promote) {
-        fputs(" no_f32_promote", out);
     }
     if (op->call_group_words > 0u) {
         fprintf(out, " group_words %u", (unsigned)op->call_group_words);
@@ -470,6 +529,7 @@ static void print_linkage(PirLinkage l, bool is_weak_extern, FILE *out) {
     switch (l) {
         case PIR_LINK_INTERNAL: break;
         case PIR_LINK_EXPORT:   fputs("export ", out); break;
+        case PIR_LINK_HIDDEN:   fputs("hidden ", out); break;
         case PIR_LINK_EXTERN:
             fputs(is_weak_extern ? "weak extern " : "extern ", out);
             break;
@@ -487,11 +547,21 @@ static void print_fn_cc_attrs(const PirModule *mod, PirCallingConv cc, uint32_t 
         fputs(" section ", out);
         print_escaped_string((const uint8_t *)sec, strlen(sec), out);
     }
-    if (attrs & PIR_FATTR_NOUNWIND)    fputs(" nounwind", out);
-    if (attrs & PIR_FATTR_NORETURN)    fputs(" noreturn", out);
-    if (attrs & PIR_FATTR_READONLY)    fputs(" readonly", out);
-    if (attrs & PIR_FATTR_RET_SIGNEXT) fputs(" signext", out);
-    if (attrs & PIR_FATTR_RET_ZEROEXT) fputs(" zeroext", out);
+    static const struct { uint32_t bit; const char *text; } ATTR_STRS[] = {
+        { PIR_FATTR_NOUNWIND,      " nounwind"      },
+        { PIR_FATTR_NORETURN,      " noreturn"      },
+        { PIR_FATTR_READONLY,      " readonly"      },
+        { PIR_FATTR_COLD,          " cold"          },
+        { PIR_FATTR_INLINE,        " inline"        },
+        { PIR_FATTR_NOINLINE,      " noinline"      },
+        { PIR_FATTR_NAKED,         " naked"         },
+        { PIR_FATTR_RETURNS_TWICE, " returns_twice" },
+        { PIR_FATTR_RET_SIGNEXT,   " signext"       },
+        { PIR_FATTR_RET_ZEROEXT,   " zeroext"       }
+    };
+    for (size_t i = 0u; i < sizeof(ATTR_STRS) / sizeof(ATTR_STRS[0]); ++i) {
+        if (attrs & ATTR_STRS[i].bit) fputs(ATTR_STRS[i].text, out);
+    }
     if (cabi_ret) {
         switch (cabi_ret->kind) {
             case PIR_CABI_RET_NONE:
@@ -531,16 +601,31 @@ static void print_global_item(const PirGlobalItem *it, PirType hint_ty, FILE *ou
             }
             break;
         case PIR_GITEM_INT:
-            print_u128(it->int_hi, it->int_lo, it->int_neg, out);
+            if (it->item_scalar == PIR_SCALAR_PTR && it->int_lo == 0u && it->int_hi == 0u && !it->int_neg) {
+                fputs("null", out);
+            } else {
+                if (it->item_scalar != PIR_SCALAR_VOID) {
+                    fprintf(out, "%s ", scalar_name(it->item_scalar));
+                }
+                print_u128(it->int_hi, it->int_lo, it->int_neg, out);
+            }
             break;
         case PIR_GITEM_FLOAT: {
-            PirScalarType sc = (hint_ty.kind == PIR_TYPE_VECTOR)
-                               ? pir_vec_elem_scalar(hint_ty.u.vec)
-                               : (hint_ty.kind == PIR_TYPE_SCALAR ? hint_ty.u.scalar : PIR_SCALAR_F64);
+            PirType eff_ty = (it->item_scalar != PIR_SCALAR_VOID)
+                             ? pir_type_scalar(it->item_scalar) : hint_ty;
+            PirScalarType sc = (eff_ty.kind == PIR_TYPE_VECTOR)
+                               ? pir_vec_elem_scalar(eff_ty.u.vec)
+                               : (eff_ty.kind == PIR_TYPE_SCALAR ? eff_ty.u.scalar : PIR_SCALAR_F64);
             uint64_t fbits = (sc == PIR_SCALAR_F32 && it->has_f32_bits)
                              ? (uint64_t)it->float32_bits
                              : it->float_bits;
-            print_float_bits(fbits, hint_ty, out);
+            if (it->item_scalar != PIR_SCALAR_VOID) {
+                if (sc == PIR_SCALAR_F16)      fprintf(out, "f16:0x%04" PRIx16, (uint16_t)(fbits & 0xFFFFu));
+                else if (sc == PIR_SCALAR_F32) fprintf(out, "f32:0x%08" PRIx32, (uint32_t)fbits);
+                else                           fprintf(out, "f64:0x%016" PRIx64, fbits);
+            } else {
+                print_float_bits(fbits, eff_ty, out);
+            }
             break;
         }
         case PIR_GITEM_RELOC:
@@ -548,6 +633,14 @@ static void print_global_item(const PirGlobalItem *it, PirType hint_ty, FILE *ou
             print_global_sym(it->sym_name, out);
             if (it->sym_offset > 0)      fprintf(out, " + %" PRId64, it->sym_offset);
             else if (it->sym_offset < 0) fprintf(out, " - %" PRIu64, UINT64_C(0) - (uint64_t)it->sym_offset);
+            break;
+        case PIR_GITEM_REL32:
+            fputs("rel32 ", out);
+            print_global_sym(it->sym_name, out);
+            if (it->sym_offset > 0)      fprintf(out, " + %" PRId64, it->sym_offset);
+            else if (it->sym_offset < 0) fprintf(out, " - %" PRIu64, UINT64_C(0) - (uint64_t)it->sym_offset);
+            fputs(" - ", out);
+            print_global_sym(it->rel_base, out);
             break;
     }
 }
@@ -584,13 +677,30 @@ static void print_agg_on_union_reloc(const PirGlobalItem *it, void *ctx) {
     print_agg_item_cb((PrintAggCtx *)ctx, it, pir_type_scalar(PIR_SCALAR_PTR));
 }
 
+static void print_ret_types(const PirModule *mod, PirType ret_type,
+                            const PirType *ret_types, uint32_t ret_count, FILE *out) {
+    if (ret_count >= 2u && ret_types) {
+        fputc('(', out);
+        for (uint32_t i = 0u; i < ret_count; ++i) {
+            if (i > 0u) fputs(", ", out);
+            pir_print_type(mod, ret_types[i], out);
+        }
+        fputc(')', out);
+    } else {
+        pir_print_type(mod, ret_type, out);
+    }
+}
+
 static void print_inst(const PirModule *mod, const PirFunction *fn,
                        const PirInst *inst, FILE *out) {
     fputs("    ", out);
-    if (inst->results[0] != PIR_INVALID_ID) {
-        fprintf(out, "%%%s", fn->values.data[inst->results[0]].name);
-        if (inst->results[1] != PIR_INVALID_ID) {
-            fprintf(out, ", %%%s", fn->values.data[inst->results[1]].name);
+    uint32_t rc = pir_inst_result_count(inst);
+    if (rc > 0u && pir_inst_result(inst, 0u) != PIR_INVALID_ID) {
+        for (uint32_t r = 0u; r < rc; ++r) {
+            PirValueId rv = pir_inst_result(inst, r);
+            if (rv == PIR_INVALID_ID) break;
+            if (r > 0u) fputs(", ", out);
+            fprintf(out, "%%%s", fn->values.data[rv].name);
         }
         fputs(" = ", out);
     }
@@ -606,6 +716,10 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
         case PIR_OP_CONST:
         case PIR_OP_ADD: case PIR_OP_SUB: case PIR_OP_MUL:
         case PIR_OP_DIV_S: case PIR_OP_DIV_U: case PIR_OP_REM_S: case PIR_OP_REM_U:
+        case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
+        case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
+        case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U:
+        case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
         case PIR_OP_ADD_OVF_S: case PIR_OP_ADD_OVF_U:
         case PIR_OP_SUB_OVF_S: case PIR_OP_SUB_OVF_U:
         case PIR_OP_MUL_OVF_S: case PIR_OP_MUL_OVF_U:
@@ -613,8 +727,12 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
         case PIR_OP_ADD_CARRY: case PIR_OP_SUB_BORROW:
         case PIR_OP_AND: case PIR_OP_OR: case PIR_OP_XOR:
         case PIR_OP_SHL: case PIR_OP_SHR: case PIR_OP_SAR:
-        case PIR_OP_CLZ: case PIR_OP_CTZ: case PIR_OP_POPCNT: case PIR_OP_BSWAP:
+        case PIR_OP_ROTL: case PIR_OP_ROTR:
+        case PIR_OP_CLZ: case PIR_OP_CTZ: case PIR_OP_POPCNT: case PIR_OP_BSWAP: case PIR_OP_BITREV:
         case PIR_OP_FADD: case PIR_OP_FSUB: case PIR_OP_FMUL: case PIR_OP_FDIV: case PIR_OP_FNEG:
+        case PIR_OP_FABS: case PIR_OP_FMIN: case PIR_OP_FMAX:
+        case PIR_OP_FSQRT: case PIR_OP_FMA:
+        case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
         case PIR_OP_CMP_EQ: case PIR_OP_CMP_NE:
         case PIR_OP_CMP_LT_S: case PIR_OP_CMP_LT_U: case PIR_OP_CMP_LE_S: case PIR_OP_CMP_LE_U:
         case PIR_OP_CMP_GT_S: case PIR_OP_CMP_GT_U: case PIR_OP_CMP_GE_S: case PIR_OP_CMP_GE_U:
@@ -626,7 +744,7 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
         case PIR_OP_ZEXT: case PIR_OP_SEXT: case PIR_OP_TRUNC:
         case PIR_OP_FPTOSI: case PIR_OP_FPTOUI: case PIR_OP_SITOFP: case PIR_OP_UITOFP:
         case PIR_OP_FPEXT: case PIR_OP_FPTRUNC: case PIR_OP_BITCAST:
-        case PIR_OP_PTRTOINT: case PIR_OP_INTTOPTR:
+        case PIR_OP_PTRTOINT: case PIR_OP_INTTOPTR: case PIR_OP_ADDRSPACECAST:
         case PIR_OP_SPLAT: case PIR_OP_EXTRACT: case PIR_OP_INSERT: case PIR_OP_SHUFFLE:
         case PIR_OP_PTR_ADD:
         case PIR_OP_LOAD: case PIR_OP_STORE:
@@ -644,9 +762,12 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
         case PIR_OP_FENCE:
         case PIR_OP_VA_START: case PIR_OP_VA_ARG_BUF: case PIR_OP_VA_COPY: case PIR_OP_VA_END:
         case PIR_OP_CALL: case PIR_OP_CALL_INDIRECT:
+        case PIR_OP_TRAP_IF: case PIR_OP_ASSUME:
+        case PIR_OP_DBG_DECLARE: case PIR_OP_DBG_VALUE:
         case PIR_OP_JMP: case PIR_OP_BR:
         case PIR_OP_INVOKE: case PIR_OP_INVOKE_INDIRECT: case PIR_OP_RESUME:
-        case PIR_OP_RET: case PIR_OP_TRAP: case PIR_OP_UNREACHABLE:
+        case PIR_OP_RET: case PIR_OP_TAILCALL: case PIR_OP_TAILCALL_INDIRECT:
+        case PIR_OP_TRAP: case PIR_OP_UNREACHABLE:
             break;
     }
 
@@ -704,6 +825,7 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
             fputs(", ", out);
             print_operand(mod, fn, &inst->operands[2], out);
             fprintf(out, ", align %u", inst->align);
+            print_flags(inst->flags, out);
             break;
         case PIR_OP_ATOMIC_LOAD:
             fputc(' ', out);
@@ -764,8 +886,13 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
             fputc(']', out);
             break;
         case PIR_OP_CALL:
+        case PIR_OP_TAILCALL:
             fputc(' ', out);
             print_operand(mod, fn, &inst->operands[0], out);
+            if (inst->sig_id != PIR_INVALID_ID && inst->sig_id < mod->sigs.len) {
+                fputs(" : ", out);
+                print_global_sym(mod->sigs.data[inst->sig_id].name, out);
+            }
             fputc('(', out);
             for (uint32_t k = 1u; k < inst->operand_count; ++k) {
                 if (k > 1u) fputs(", ", out);
@@ -775,6 +902,7 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
             print_flags(inst->flags, out);
             break;
         case PIR_OP_CALL_INDIRECT:
+        case PIR_OP_TAILCALL_INDIRECT:
             fputc(' ', out);
             print_global_sym(mod->sigs.data[inst->sig_id].name, out);
             fputs(", ", out);
@@ -787,9 +915,40 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
             fputc(')', out);
             print_flags(inst->flags, out);
             break;
+        case PIR_OP_TRAP_IF:
+        case PIR_OP_ASSUME:
+            fputc(' ', out);
+            print_operand(mod, fn, &inst->operands[0], out);
+            break;
+        case PIR_OP_DBG_DECLARE:
+        case PIR_OP_DBG_VALUE:
+            fprintf(out, " !%s, ",
+                    inst->dbg_var < mod->dbg_recs.len ? mod->dbg_recs.data[inst->dbg_var].id_name : "?");
+            if (inst->operand_count >= 1u) {
+                print_operand(mod, fn, &inst->operands[0], out);
+            }
+            for (uint32_t k = 0u; k < inst->dbg_expr_count; ++k) {
+                const PirDbgExprOp *eo = &inst->dbg_expr[k];
+                switch (eo->kind) {
+                    case PIR_DBG_EXPR_DEREF:
+                        fputs(", deref", out);
+                        break;
+                    case PIR_DBG_EXPR_PLUS_CONST:
+                        fprintf(out, ", plus_const %" PRId64, eo->imm);
+                        break;
+                    case PIR_DBG_EXPR_PIECE:
+                        fprintf(out, ", piece %" PRId64 ", %u", eo->imm, eo->bits);
+                        break;
+                }
+            }
+            break;
         case PIR_OP_INVOKE:
             fputc(' ', out);
             print_operand(mod, fn, &inst->operands[0], out);
+            if (inst->sig_id != PIR_INVALID_ID && inst->sig_id < mod->sigs.len) {
+                fputs(" : ", out);
+                print_global_sym(mod->sigs.data[inst->sig_id].name, out);
+            }
             fputc('(', out);
             for (uint32_t k = 1u; k < inst->operand_count; ++k) {
                 if (k > 1u) fputs(", ", out);
@@ -835,8 +994,16 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
             fputs(" [\n", out);
             for (uint32_t c = 0u; c < inst->switch_case_count; ++c) {
                 fputs("        ", out);
-                print_u128(inst->switch_cases[c].case_hi, inst->switch_cases[c].case_lo,
-                           inst->switch_cases[c].is_negative, out);
+                if (inst->switch_cases[c].is_range) {
+                    print_u128(0u, inst->switch_cases[c].case_lo,
+                               inst->switch_cases[c].is_negative, out);
+                    fputs("..", out);
+                    print_u128(0u, inst->switch_cases[c].case_hi,
+                               inst->switch_cases[c].hi_is_negative, out);
+                } else {
+                    print_u128(inst->switch_cases[c].case_hi, inst->switch_cases[c].case_lo,
+                               inst->switch_cases[c].is_negative, out);
+                }
                 fputs(" -> ", out);
                 print_branch_target(mod, fn, &inst->switch_cases[c].target, out);
                 if (c + 1u < inst->switch_case_count) fputc(',', out);
@@ -847,7 +1014,10 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
         case PIR_OP_RET:
             if (inst->operand_count > 0u) {
                 fputc(' ', out);
-                print_operand(mod, fn, &inst->operands[0], out);
+                for (uint32_t k = 0u; k < inst->operand_count; ++k) {
+                    if (k > 0u) fputs(", ", out);
+                    print_operand(mod, fn, &inst->operands[k], out);
+                }
             }
             break;
         case PIR_OP_STACKSAVE:
@@ -857,6 +1027,10 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
         case PIR_OP_CONST: case PIR_OP_ADDR:
         case PIR_OP_ADD: case PIR_OP_SUB: case PIR_OP_MUL:
         case PIR_OP_DIV_S: case PIR_OP_DIV_U: case PIR_OP_REM_S: case PIR_OP_REM_U:
+        case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
+        case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
+        case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U:
+        case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
         case PIR_OP_ADD_OVF_S: case PIR_OP_ADD_OVF_U:
         case PIR_OP_SUB_OVF_S: case PIR_OP_SUB_OVF_U:
         case PIR_OP_MUL_OVF_S: case PIR_OP_MUL_OVF_U:
@@ -864,8 +1038,12 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
         case PIR_OP_ADD_CARRY: case PIR_OP_SUB_BORROW:
         case PIR_OP_AND: case PIR_OP_OR: case PIR_OP_XOR:
         case PIR_OP_SHL: case PIR_OP_SHR: case PIR_OP_SAR:
-        case PIR_OP_CLZ: case PIR_OP_CTZ: case PIR_OP_POPCNT: case PIR_OP_BSWAP:
+        case PIR_OP_ROTL: case PIR_OP_ROTR:
+        case PIR_OP_CLZ: case PIR_OP_CTZ: case PIR_OP_POPCNT: case PIR_OP_BSWAP: case PIR_OP_BITREV:
         case PIR_OP_FADD: case PIR_OP_FSUB: case PIR_OP_FMUL: case PIR_OP_FDIV: case PIR_OP_FNEG:
+        case PIR_OP_FABS: case PIR_OP_FMIN: case PIR_OP_FMAX:
+        case PIR_OP_FSQRT: case PIR_OP_FMA:
+        case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
         case PIR_OP_CMP_EQ: case PIR_OP_CMP_NE:
         case PIR_OP_CMP_LT_S: case PIR_OP_CMP_LT_U: case PIR_OP_CMP_LE_S: case PIR_OP_CMP_LE_U:
         case PIR_OP_CMP_GT_S: case PIR_OP_CMP_GT_U: case PIR_OP_CMP_GE_S: case PIR_OP_CMP_GE_U:
@@ -877,7 +1055,7 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
         case PIR_OP_ZEXT: case PIR_OP_SEXT: case PIR_OP_TRUNC:
         case PIR_OP_FPTOSI: case PIR_OP_FPTOUI: case PIR_OP_SITOFP: case PIR_OP_UITOFP:
         case PIR_OP_FPEXT: case PIR_OP_FPTRUNC: case PIR_OP_BITCAST:
-        case PIR_OP_PTRTOINT: case PIR_OP_INTTOPTR:
+        case PIR_OP_PTRTOINT: case PIR_OP_INTTOPTR: case PIR_OP_ADDRSPACECAST:
         case PIR_OP_SPLAT:
         case PIR_OP_STACKRESTORE:
         case PIR_OP_PTR_ADD:
@@ -893,10 +1071,191 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
     fputc('\n', out);
 }
 
-void pir_print_module(const PirModule *mod, FILE *out) {
-    fputs("target ", out);
-    print_escaped_string((const uint8_t *)mod->target_triple, strlen(mod->target_triple), out);
+static void print_dbg_recs(const PirModule *mod, FILE *out) {
+    if (mod->dbg_recs.len == 0u) return;
     fputc('\n', out);
+    for (uint32_t i = 0u; i < mod->dbg_recs.len; ++i) {
+        const PirDbgRec *r = &mod->dbg_recs.data[i];
+        if (r->kind == PIR_DBG_NONE) continue;
+        fprintf(out, "!%s = ", r->id_name);
+        switch (r->kind) {
+            case PIR_DBG_NONE: break;
+            case PIR_DBG_CU:
+                fputs("dbg_cu { producer: ", out);
+                print_escaped_string((const uint8_t *)(r->u.cu.producer ? r->u.cu.producer : ""),
+                                     r->u.cu.producer ? strlen(r->u.cu.producer) : 0u, out);
+                fputs(", lang: ", out);
+                print_escaped_string((const uint8_t *)(r->u.cu.lang ? r->u.cu.lang : ""),
+                                     r->u.cu.lang ? strlen(r->u.cu.lang) : 0u, out);
+                fputs(", dir: ", out);
+                print_escaped_string((const uint8_t *)(r->u.cu.dir ? r->u.cu.dir : ""),
+                                     r->u.cu.dir ? strlen(r->u.cu.dir) : 0u, out);
+                fprintf(out, ", opt: %u }", r->u.cu.opt);
+                break;
+            case PIR_DBG_NAMESPACE:
+                fputs("dbg_namespace { name: ", out);
+                print_escaped_string((const uint8_t *)(r->u.ns.name ? r->u.ns.name : ""),
+                                     r->u.ns.name ? strlen(r->u.ns.name) : 0u, out);
+                fprintf(out, ", parent: !%s, file: %u, line: %u }",
+                        r->u.ns.parent < mod->dbg_recs.len ? mod->dbg_recs.data[r->u.ns.parent].id_name : "?",
+                        r->u.ns.file, r->u.ns.line);
+                break;
+            case PIR_DBG_FUNC:
+                fputs("dbg_func { name: ", out);
+                print_escaped_string((const uint8_t *)(r->u.func.name ? r->u.func.name : ""),
+                                     r->u.func.name ? strlen(r->u.func.name) : 0u, out);
+                if (r->u.func.link) {
+                    fputs(", link: ", out);
+                    print_escaped_string((const uint8_t *)r->u.func.link, strlen(r->u.func.link), out);
+                }
+                fprintf(out, ", file: %u, line: %u, type: !%s, scope: !%s }",
+                        r->u.func.file, r->u.func.line,
+                        r->u.func.type_id < mod->dbg_recs.len ? mod->dbg_recs.data[r->u.func.type_id].id_name : "?",
+                        r->u.func.scope < mod->dbg_recs.len ? mod->dbg_recs.data[r->u.func.scope].id_name : "?");
+                break;
+            case PIR_DBG_SCOPE:
+                fprintf(out, "dbg_scope { parent: !%s, file: %u, line: %u, col: %u }",
+                        r->u.scope.parent < mod->dbg_recs.len ? mod->dbg_recs.data[r->u.scope.parent].id_name : "?",
+                        r->u.scope.file, r->u.scope.line, r->u.scope.col);
+                break;
+            case PIR_DBG_LOC:
+                fprintf(out, "dbg_loc { file: %u, line: %u, col: %u, scope: !%s",
+                        r->u.loc.file, r->u.loc.line, r->u.loc.col,
+                        r->u.loc.scope < mod->dbg_recs.len ? mod->dbg_recs.data[r->u.loc.scope].id_name : "?");
+                if (r->u.loc.inlined_at != PIR_INVALID_ID && r->u.loc.inlined_at < mod->dbg_recs.len) {
+                    fprintf(out, ", inlined_at: !%s", mod->dbg_recs.data[r->u.loc.inlined_at].id_name);
+                }
+                fputs(" }", out);
+                break;
+            case PIR_DBG_BASE: {
+                static const char *const encs[] = { "signed", "unsigned", "float", "bool", "char", "utf", "address" };
+                fputs("dbg_base { name: ", out);
+                print_escaped_string((const uint8_t *)(r->u.base.name ? r->u.base.name : ""),
+                                     r->u.base.name ? strlen(r->u.base.name) : 0u, out);
+                fprintf(out, ", bits: %u, enc: %s }", r->u.base.bits, encs[r->u.base.enc]);
+                break;
+            }
+            case PIR_DBG_DERIVED: {
+                static const char *const dks[] = { "ptr", "ref", "const", "volatile", "restrict", "typedef" };
+                fprintf(out, "dbg_derived { kind: %s, base: ", dks[r->u.derived.dkind]);
+                if (r->u.derived.base == PIR_INVALID_ID) fputs("void", out);
+                else fprintf(out, "!%s", r->u.derived.base < mod->dbg_recs.len ? mod->dbg_recs.data[r->u.derived.base].id_name : "?");
+                if (r->u.derived.name) {
+                    fputs(", name: ", out);
+                    print_escaped_string((const uint8_t *)r->u.derived.name, strlen(r->u.derived.name), out);
+                }
+                if (r->u.derived.bits > 0u) fprintf(out, ", bits: %u", r->u.derived.bits);
+                fputs(" }", out);
+                break;
+            }
+            case PIR_DBG_ARRAY:
+                fprintf(out, "dbg_array { elem: !%s",
+                        r->u.array.elem < mod->dbg_recs.len ? mod->dbg_recs.data[r->u.array.elem].id_name : "?");
+                if (r->u.array.has_len)   fprintf(out, ", len: %" PRIu64, r->u.array.len);
+                if (r->u.array.has_lower) fprintf(out, ", lower: %" PRId64, r->u.array.lower);
+                fputs(" }", out);
+                break;
+            case PIR_DBG_COMPOSITE: {
+                static const char *const cks[] = { "struct", "union", "class", "tuple" };
+                fprintf(out, "dbg_composite { kind: %s, name: ", cks[r->u.composite.ckind]);
+                print_escaped_string((const uint8_t *)(r->u.composite.name ? r->u.composite.name : ""),
+                                     r->u.composite.name ? strlen(r->u.composite.name) : 0u, out);
+                fprintf(out, ", bytes: %" PRIu64 ", align: %u, file: %u, line: %u, members: [",
+                        r->u.composite.bytes, r->u.composite.align, r->u.composite.file, r->u.composite.line);
+                for (uint32_t m = 0u; m < r->u.composite.member_count; ++m) {
+                    const PirDbgMember *mb = &r->u.composite.members[m];
+                    if (m > 0u) fputs(", ", out);
+                    else fputc(' ', out);
+                    fputs("{ name: ", out);
+                    print_escaped_string((const uint8_t *)(mb->name ? mb->name : ""),
+                                         mb->name ? strlen(mb->name) : 0u, out);
+                    fprintf(out, ", type: !%s, offset: %" PRIu64,
+                            mb->type_id < mod->dbg_recs.len ? mod->dbg_recs.data[mb->type_id].id_name : "?",
+                            mb->offset);
+                    if (mb->has_bitfield) {
+                        fprintf(out, ", bit_offset: %u, bit_size: %u", mb->bit_offset, mb->bit_size);
+                    }
+                    fputs(" }", out);
+                }
+                fputs(r->u.composite.member_count > 0u ? " ] }" : "] }", out);
+                break;
+            }
+            case PIR_DBG_ENUM:
+                fputs("dbg_enum { name: ", out);
+                print_escaped_string((const uint8_t *)(r->u.en.name ? r->u.en.name : ""),
+                                     r->u.en.name ? strlen(r->u.en.name) : 0u, out);
+                fprintf(out, ", base: !%s, bytes: %" PRIu64 ", file: %u, line: %u, variants: [",
+                        r->u.en.base < mod->dbg_recs.len ? mod->dbg_recs.data[r->u.en.base].id_name : "?",
+                        r->u.en.bytes, r->u.en.file, r->u.en.line);
+                for (uint32_t v = 0u; v < r->u.en.variant_count; ++v) {
+                    const PirDbgVariant *vr = &r->u.en.variants[v];
+                    if (v > 0u) fputs(", ", out);
+                    else fputc(' ', out);
+                    fputs("{ name: ", out);
+                    print_escaped_string((const uint8_t *)(vr->name ? vr->name : ""),
+                                         vr->name ? strlen(vr->name) : 0u, out);
+                    if (vr->is_tagged) {
+                        fprintf(out, ", disc: %" PRId64 ", type: !%s, offset: %" PRIu64 " }",
+                                vr->value,
+                                vr->type_id < mod->dbg_recs.len ? mod->dbg_recs.data[vr->type_id].id_name : "?",
+                                vr->offset);
+                    } else {
+                        fprintf(out, ", value: %" PRId64 " }", vr->value);
+                    }
+                }
+                fputs(r->u.en.variant_count > 0u ? " ] }" : "] }", out);
+                break;
+            case PIR_DBG_SUBRANGE:
+                fputs("dbg_subrange { name: ", out);
+                print_escaped_string((const uint8_t *)(r->u.subrange.name ? r->u.subrange.name : ""),
+                                     r->u.subrange.name ? strlen(r->u.subrange.name) : 0u, out);
+                fprintf(out, ", base: !%s, lo: %" PRId64 ", hi: %" PRId64 " }",
+                        r->u.subrange.base < mod->dbg_recs.len ? mod->dbg_recs.data[r->u.subrange.base].id_name : "?",
+                        r->u.subrange.lo, r->u.subrange.hi);
+                break;
+            case PIR_DBG_FUNC_TYPE:
+                fputs("dbg_func_type { ret: ", out);
+                if (r->u.func_type.ret == PIR_INVALID_ID) fputs("void", out);
+                else fprintf(out, "!%s", r->u.func_type.ret < mod->dbg_recs.len ? mod->dbg_recs.data[r->u.func_type.ret].id_name : "?");
+                fputs(", params: [", out);
+                for (uint32_t p = 0u; p < r->u.func_type.param_count; ++p) {
+                    fprintf(out, "%s!%s", p > 0u ? ", " : " ",
+                            r->u.func_type.params[p] < mod->dbg_recs.len
+                            ? mod->dbg_recs.data[r->u.func_type.params[p]].id_name : "?");
+                }
+                fputs(r->u.func_type.param_count > 0u ? " ] }" : "] }", out);
+                break;
+            case PIR_DBG_GLOBAL:
+                fputs("dbg_global { name: ", out);
+                print_escaped_string((const uint8_t *)(r->u.global.name ? r->u.global.name : ""),
+                                     r->u.global.name ? strlen(r->u.global.name) : 0u, out);
+                fprintf(out, ", type: !%s, file: %u, line: %u, scope: !%s }",
+                        r->u.global.type_id < mod->dbg_recs.len ? mod->dbg_recs.data[r->u.global.type_id].id_name : "?",
+                        r->u.global.file, r->u.global.line,
+                        r->u.global.scope < mod->dbg_recs.len ? mod->dbg_recs.data[r->u.global.scope].id_name : "?");
+                break;
+            case PIR_DBG_VAR:
+                fputs("dbg_var { name: ", out);
+                print_escaped_string((const uint8_t *)(r->u.var.name ? r->u.var.name : ""),
+                                     r->u.var.name ? strlen(r->u.var.name) : 0u, out);
+                fprintf(out, ", type: !%s, file: %u, line: %u, scope: !%s",
+                        r->u.var.type_id < mod->dbg_recs.len ? mod->dbg_recs.data[r->u.var.type_id].id_name : "?",
+                        r->u.var.file, r->u.var.line,
+                        r->u.var.scope < mod->dbg_recs.len ? mod->dbg_recs.data[r->u.var.scope].id_name : "?");
+                if (r->u.var.arg > 0u) fprintf(out, ", arg: %u", r->u.var.arg);
+                fputs(" }", out);
+                break;
+        }
+        fputc('\n', out);
+    }
+}
+
+void pir_print_module(const PirModule *mod, FILE *out) {
+    if (mod->target_triple) {
+        fputs("target ", out);
+        print_escaped_string((const uint8_t *)mod->target_triple, strlen(mod->target_triple), out);
+        fputc('\n', out);
+    }
 
     for (uint32_t i = 0u; i < mod->files.len; ++i) {
         fprintf(out, "file %u ", mod->files.data[i].id);
@@ -925,9 +1284,15 @@ void pir_print_module(const PirModule *mod, FILE *out) {
                 if (a->abi_memory) fputs(", memory", out);
                 fputc('\n', out);
                 continue;
-            case PIR_AGG_PAD:
-                fprintf(out, "pad %" PRIu64, a->array_len);
-                if (a->min_align > 0u) fprintf(out, ", align %u", a->min_align);
+            case PIR_AGG_LAYOUT:
+                fprintf(out, "layout(size %" PRIu64 ", align %u) { ",
+                        a->explicit_size, a->min_align ? a->min_align : 1u);
+                for (uint32_t f = 0u; f < a->field_count; ++f) {
+                    if (f > 0u) fputs(", ", out);
+                    fprintf(out, "@%" PRIu64 ": ", a->field_offsets ? a->field_offsets[f] : 0u);
+                    pir_print_type(mod, a->fields[f], out);
+                }
+                fputs(a->field_count > 0u ? " }" : "}", out);
                 if (a->abi_memory) fputs(", memory", out);
                 fputc('\n', out);
                 continue;
@@ -936,7 +1301,7 @@ void pir_print_module(const PirModule *mod, FILE *out) {
             if (f > 0u) fputs(", ", out);
             pir_print_type(mod, a->fields[f], out);
         }
-        fputs(" }", out);
+        fputs(a->field_count > 0u ? " }" : "}", out);
         if (a->min_align > 0u) fprintf(out, ", align %u", a->min_align);
         if (a->abi_memory) fputs(", memory", out);
         fputc('\n', out);
@@ -950,10 +1315,12 @@ void pir_print_module(const PirModule *mod, FILE *out) {
         fputs(" = ", out);
         print_param_list(mod, s->params, s->param_count, s->is_variadic, out);
         fputs(" -> ", out);
-        pir_print_type(mod, s->ret_type, out);
+        print_ret_types(mod, s->ret_type, s->ret_types, s->ret_count, out);
         print_fn_cc_attrs(mod, s->cc, s->attrs, NULL, &s->cabi_ret, out);
         fputc('\n', out);
     }
+
+    print_dbg_recs(mod, out);
 
     if (mod->globals.len > 0u) fputc('\n', out);
     PirTargetSpec parsed_target;
@@ -979,6 +1346,9 @@ void pir_print_module(const PirModule *mod, FILE *out) {
             case PIR_GSEG_RODATA: fputs("data", out);   break;
             case PIR_GSEG_DATA:   fputs("global", out); break;
             case PIR_GSEG_TLS:    fputs("tls", out);    break;
+        }
+        if (g->addrspace != 0u) {
+            fprintf(out, " addrspace(%u)", (unsigned)g->addrspace);
         }
         if (g->section) {
             fputs(" section ", out);
@@ -1032,9 +1402,30 @@ void pir_print_module(const PirModule *mod, FILE *out) {
             }
             fputs(" }", out);
         }
+        if (g->dbg_id != PIR_INVALID_ID && g->dbg_id < mod->dbg_recs.len) {
+            fprintf(out, " !dbg !%s", mod->dbg_recs.data[g->dbg_id].id_name);
+        }
         fputc('\n', out);
     }
     if (pad_cache && pad_cache != stack_pad_cache) free(pad_cache);
+
+    if (mod->aliases.len > 0u) fputc('\n', out);
+    for (uint32_t i = 0u; i < mod->aliases.len; ++i) {
+        const PirAlias *al = &mod->aliases.data[i];
+        print_linkage(al->linkage, false, out);
+        print_global_sym(al->name, out);
+        fputs(" = alias ", out);
+        print_global_sym(al->target, out);
+        fputc('\n', out);
+    }
+
+    if (mod->module_asms.len > 0u) fputc('\n', out);
+    for (uint32_t i = 0u; i < mod->module_asms.len; ++i) {
+        fputs("asm ", out);
+        print_escaped_string((const uint8_t *)mod->module_asms.data[i],
+                             strlen(mod->module_asms.data[i]), out);
+        fputc('\n', out);
+    }
 
     for (uint32_t i = 0u; i < mod->funcs.len; ++i) {
         const PirFunction *fn = &mod->funcs.data[i];
@@ -1044,13 +1435,22 @@ void pir_print_module(const PirModule *mod, FILE *out) {
         print_global_sym(fn->name, out);
         print_param_list(mod, fn->params, fn->param_count, fn->is_variadic, out);
         fputs(" -> ", out);
-        pir_print_type(mod, fn->ret_type, out);
+        print_ret_types(mod, fn->ret_type, fn->ret_types, fn->ret_count, out);
         print_fn_cc_attrs(mod, fn->cc, fn->attrs, fn->section, &fn->cabi_ret, out);
+        if (fn->dbg_id != PIR_INVALID_ID && fn->dbg_id < mod->dbg_recs.len) {
+            fprintf(out, " !dbg !%s", mod->dbg_recs.data[fn->dbg_id].id_name);
+        }
         if (!fn->is_defined) {
             fputc('\n', out);
             continue;
         }
         fputs(" {\n", out);
+        if (fn->naked_asm != NULL) {
+            fputs("    asm ", out);
+            print_escaped_string((const uint8_t *)fn->naked_asm, strlen(fn->naked_asm), out);
+            fputs("\n}\n", out);
+            continue;
+        }
         for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
             const PirBlock *blk = &fn->blocks.data[b];
             if (b > 0u) fputc('\n', out);
@@ -1071,7 +1471,14 @@ void pir_print_module(const PirModule *mod, FILE *out) {
                 const PirInst *inst = &fn->insts.data[blk->insts.data[j]];
                 if (inst->loc_idx != 0u && inst->loc_idx != last_loc) {
                     const PirSourceLoc *loc = &fn->locs.data[inst->loc_idx];
-                    fprintf(out, "    loc %u, %u, %u\n", loc->file_id, loc->line, loc->col);
+                    fprintf(out, "    loc %u, %u, %u", loc->file_id, loc->line, loc->col);
+                    if (loc->scope_id != PIR_INVALID_ID && loc->scope_id < mod->dbg_recs.len) {
+                        fprintf(out, ", scope !%s", mod->dbg_recs.data[loc->scope_id].id_name);
+                    }
+                    if (loc->inlined_at != PIR_INVALID_ID && loc->inlined_at < mod->dbg_recs.len) {
+                        fprintf(out, ", inlined_at !%s", mod->dbg_recs.data[loc->inlined_at].id_name);
+                    }
+                    fputc('\n', out);
                     last_loc = inst->loc_idx;
                 }
                 print_inst(mod, fn, inst, out);

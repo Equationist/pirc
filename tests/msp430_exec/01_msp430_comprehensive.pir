@@ -12,7 +12,7 @@ type @Mix6   = { i16, i16, i16 }
 @g_val   = global i16 = 1234, align 2
 @exn_tok = global i16 = 777, align 2
 
-func @test_arith(%a: i16, %b: i16) -> i16 [nounwind] {
+func @test_arith(%a: i16, %b: i16) -> i16 nounwind {
 .entry:
     %s = add.i16 %a, %b [wrap]
     %d = sub.i16 %a, %b [wrap]
@@ -31,7 +31,7 @@ func @test_arith(%a: i16, %b: i16) -> i16 [nounwind] {
     ret %t5
 }
 
-func @test_switch(%k: i16) -> i16 [nounwind] {
+func @test_switch(%k: i16) -> i16 nounwind {
 .entry:
     switch.i16 %k, default .def [
         0 -> .c0, 1 -> .c1, 2 -> .c2, 3 -> .c3, 4 -> .c4
@@ -44,7 +44,7 @@ func @test_switch(%k: i16) -> i16 [nounwind] {
 .def: ret -3
 }
 
-func @test_byval_retbuf(%out: retbuf(@Mix6), %k: i16, %in: byval(@Mix6)) -> void cc "c" [nounwind] {
+func @test_byval_retbuf(%out: retbuf(@Mix6), %k: i16, %in: byval(@Mix6)) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Mix6, %in, 0
     %p1 = field_ptr @Mix6, %in, 1
@@ -64,7 +64,7 @@ func @test_byval_retbuf(%out: retbuf(@Mix6), %k: i16, %in: byval(@Mix6)) -> void
     ret
 }
 
-func @va_sum16(%n: i16, ...) -> i16 cc "c" [nounwind] {
+func @va_sum16(%n: i16, ...) -> i16 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -85,7 +85,7 @@ func @throw_fn() -> i16 {
     resume %e
 }
 
-func @test_exc(%x: i16, %y: i16) -> i16 [nounwind] {
+func @test_exc(%x: i16, %y: i16) -> i16 nounwind {
 .entry:
     invoke @throw_fn() then .ok(ret) unwind .caught(exn)
 .ok(%v: i16):
@@ -97,7 +97,7 @@ func @test_exc(%x: i16, %y: i16) -> i16 [nounwind] {
     ret %s1
 }
 
-export func @main() -> i16 cc "c" [nounwind] {
+export func @main() -> i16 cc "c" nounwind {
 .entry:
     // 1. Verify MSP430 2-byte alignment cap for i16/i32/i64 structs
     %p16 = alloca @Pad16

@@ -1,9 +1,9 @@
 target "aarch64-apple-darwin"
 
-extern func @malloc(%size: i64) -> ptr cc "c" [nounwind]
-extern func @free(%p: ptr) -> void cc "c" [nounwind]
+extern func @malloc(%size: i64) -> ptr cc "c" nounwind
+extern func @free(%p: ptr) -> void cc "c" nounwind
 
-func @simd_clamp_kernel(%dst: ptr noalias, %src: ptr noalias readonly, %n: i64, %gain: f32, %lo: f32, %hi: f32) -> void [nounwind] {
+func @simd_clamp_kernel(%dst: ptr noalias, %src: ptr noalias readonly, %n: i64, %gain: f32, %lo: f32, %hi: f32) -> void nounwind {
 .entry:
     %vg = splat.v4f32 %gain
     %vlo = splat.v4f32 %lo
@@ -32,7 +32,7 @@ func @simd_clamp_kernel(%dst: ptr noalias, %src: ptr noalias readonly, %n: i64, 
     ret
 }
 
-export func @bench_run() -> i64 cc "c" [nounwind] {
+export func @bench_run() -> i64 cc "c" nounwind {
 .entry:
     %N = const.i64 262144
     %bytes = const.i64 1048576

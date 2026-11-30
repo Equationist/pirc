@@ -13,13 +13,13 @@ type @Hfa4 = { f32, f32, f32, f32 }
 // 5-element float struct exceeds HFA max of 4 -> indirect ptr / x8 retbuf
 type @NonHfa5 = { f32, f32, f32, f32, f32 }
 
-extern func @take_hfa4(%h: byval(@Hfa4)) -> f32 cc "c" [nounwind]
-extern func @take_non_hfa5(%h: byval(@NonHfa5)) -> f32 cc "c" [nounwind]
-extern func @ret_non_hfa5(%out: retbuf(@NonHfa5), %v: f32) -> void cc "c" [nounwind]
+extern func @take_hfa4(%h: byval(@Hfa4)) -> f32 cc "c" nounwind
+extern func @take_non_hfa5(%h: byval(@NonHfa5)) -> f32 cc "c" nounwind
+extern func @ret_non_hfa5(%out: retbuf(@NonHfa5), %v: f32) -> void cc "c" nounwind
 // AAPCS64 even-register-pair alignment for i128: (x0=i32, pad x1, x2:x3=i128)
-extern func @take_i32_then_i128(%tag: i32, %big: i128) -> i64 cc "c" [nounwind]
+extern func @take_i32_then_i128(%tag: i32, %big: i128) -> i64 cc "c" nounwind
 
-export func @driver(%tag: i32, %big: i128) -> i64 cc "c" [nounwind] {
+export func @driver(%tag: i32, %big: i128) -> i64 cc "c" nounwind {
 .entry:
     %h4 = alloca @Hfa4
     %h5 = alloca @NonHfa5

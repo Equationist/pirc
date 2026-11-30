@@ -3,7 +3,7 @@
 // Round 11 regression: Win64 variadic 64-bit vector args (v2i32) must be passed indirectly.
 target "x86_64-pc-windows-msvc"
 
-func @callee(%n: i32, ...) -> i32 cc "c" [nounwind] {
+func @callee(%n: i32, ...) -> i32 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -15,7 +15,7 @@ func @callee(%n: i32, ...) -> i32 cc "c" [nounwind] {
     ret %s
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %v0 = splat.v2i32 10
     %v1 = insert.v2i32 %v0, 32, 1

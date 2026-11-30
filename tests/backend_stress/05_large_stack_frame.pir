@@ -5,7 +5,7 @@ target "aarch64-apple-darwin"
 // Large stack frames:
 //  1. 8192B (> 4095B AArch64 sub sp, #imm12 limit -> forces materialized frame offset)
 //  2. 24576B (>= 16 KB -> requires Darwin stack probing via ___chkstk_darwin)
-func @touch_helper(%p: ptr, %v: i64) -> i64 [nounwind] {
+func @touch_helper(%p: ptr, %v: i64) -> i64 nounwind {
 .entry:
     %cur = load.i64 %p, align 8
     %sum = add.i64 %cur, %v
@@ -13,7 +13,7 @@ func @touch_helper(%p: ptr, %v: i64) -> i64 [nounwind] {
     ret %sum
 }
 
-func @frame_8k() -> i64 [nounwind] {
+func @frame_8k() -> i64 nounwind {
 .entry:
     %buf = alloca.ptr 8192, align 16
     %p0 = ptr_add.i64 %buf, 0 [inbounds]
@@ -33,7 +33,7 @@ func @frame_8k() -> i64 [nounwind] {
     ret %res
 }
 
-func @frame_24k() -> i64 [nounwind] {
+func @frame_24k() -> i64 nounwind {
 .entry:
     %big = alloca.ptr 24576, align 16
     %q0 = ptr_add.i64 %big, 0 [inbounds]
@@ -55,7 +55,7 @@ func @frame_24k() -> i64 [nounwind] {
     ret %res
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %a = call @frame_8k()
     %b = call @frame_24k()

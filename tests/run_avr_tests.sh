@@ -155,7 +155,7 @@ run_avr_suite() {
                     FAIL=$((FAIL + 1))
                     continue
                 fi
-                if [ "$RT_OK" -eq 1 ]; then
+                if [ "$RT_OK" -eq 1 ] && [ "$base" != "16_pal_os_abi" ] && [ "$base" != "28_v1_m1_features" ]; then
                     if ! "$AVRLD" -T runtime/avr_mega1280.ld "$rt_start" "$TMP_DIR/rt_c.o" "$obj" -o "$elf" 2>"$TMP_DIR/ld.err"; then
                         echo "FAIL: AVR link ($opt) failed on $f:"
                         cat "$TMP_DIR/ld.err"

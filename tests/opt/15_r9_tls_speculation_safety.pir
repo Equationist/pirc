@@ -5,7 +5,7 @@ target "aarch64-apple-darwin"
 
 weak extern @weak_tls = tls i32
 
-export func @no_speculate_tls(%cond: i8, %fallback: ptr) -> ptr cc "c" [nounwind] {
+export func @no_speculate_tls(%cond: i8, %fallback: ptr) -> ptr cc "c" nounwind {
 .entry:
     br %cond, .take, .skip
 .take:
@@ -17,7 +17,7 @@ export func @no_speculate_tls(%cond: i8, %fallback: ptr) -> ptr cc "c" [nounwind
     ret %res
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %s = alloca.ptr 8, align 8
     %r = call @no_speculate_tls(0, %s)

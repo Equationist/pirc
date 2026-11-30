@@ -715,91 +715,37 @@ static const char *get_pir_agg_type_name(Type *ty) {
     if (!w.unaligned && has_special_eb) {
       SBuf fields;
       sb_init(&fields);
-      int32_t nat_al = 1;
-      if (sz <= 8) {
-        if (w.cls[0] == 0) {
-          sb_printf(&fields, "pad %" PRIi64, sz);
-        } else if (w.cls[0] == 1) {
-          if (sz == 4) {
-            sb_printf(&fields, "f32");
-            nat_al = 4;
-          } else if (al < 8) {
-            if (sz == 8)
-              sb_printf(&fields, "f32, f32");
-            else
-              sb_printf(&fields, "f32, pad %" PRIi64, sz - 4);
-            nat_al = 4;
-          } else {
-            sb_printf(&fields, "f64");
-            nat_al = 8;
-          }
-        } else {
-          if (sz == 8 && al >= 8) { sb_printf(&fields, "i64"); nat_al = 8; }
-          else if (sz == 8 && al >= 4) { sb_printf(&fields, "i32, i32"); nat_al = 4; }
-          else if (sz == 4 && al >= 4) { sb_printf(&fields, "i32"); nat_al = 4; }
-          else if (sz == 2 && al >= 2) { sb_printf(&fields, "i16"); nat_al = 2; }
-          else { sb_printf(&fields, "[%" PRIi64 " x i8]", sz); }
-        }
-      } else {
-        /* Eightbyte 0: occupies exact bytes 0..7 */
-        if (w.cls[0] == 0) {
-          sb_printf(&fields, "pad 8");
-        } else if (w.cls[0] == 1) {
-          if (al < 8) {
-            sb_printf(&fields, "f32, f32");
-            if (4 > nat_al) nat_al = 4;
-          } else {
-            sb_printf(&fields, "f64");
-            if (8 > nat_al) nat_al = 8;
-          }
-        } else {
-          if (al >= 8) {
-            sb_printf(&fields, "i64");
-            if (8 > nat_al) nat_al = 8;
-          } else if (al >= 4) {
-            sb_printf(&fields, "i32, i32");
-            if (4 > nat_al) nat_al = 4;
-          } else if (al >= 2) {
-            sb_printf(&fields, "[4 x i16]");
-            if (2 > nat_al) nat_al = 2;
-          } else {
-            sb_printf(&fields, "[8 x i8]");
-          }
-        }
-        sb_printf(&fields, ", ");
-        /* Eightbyte 1: occupies exact remaining bytes 8..(sz-1) */
-        int64_t rem = sz - 8;
-        if (w.cls[1] == 0) {
-          sb_printf(&fields, "pad %" PRIi64, rem);
-        } else if (w.cls[1] == 1) {
+      bool first = true;
+      for (int eb = 0; eb < (sz > 8 ? 2 : 1); eb++) {
+        int64_t off = (int64_t)eb * 8;
+        int64_t rem = (eb == 0) ? (sz > 8 ? 8 : sz) : (sz - 8);
+        if (w.cls[eb] == 0) continue; /* NO_CLASS padding: omitted in layout(...) */
+        if (!first) sb_printf(&fields, ", ");
+        first = false;
+        if (w.cls[eb] == 1) {
           if (rem == 4) {
-            sb_printf(&fields, "f32");
-            if (4 > nat_al) nat_al = 4;
+            sb_printf(&fields, "@%" PRIi64 ": f32", off);
           } else if (al < 8) {
             if (rem == 8)
-              sb_printf(&fields, "f32, f32");
+              sb_printf(&fields, "@%" PRIi64 ": f32, @%" PRIi64 ": f32", off, off + 4);
             else
-              sb_printf(&fields, "f32, pad %" PRIi64, rem - 4);
-            if (4 > nat_al) nat_al = 4;
+              sb_printf(&fields, "@%" PRIi64 ": f32", off);
           } else {
-            sb_printf(&fields, "f64");
-            if (8 > nat_al) nat_al = 8;
+            sb_printf(&fields, "@%" PRIi64 ": f64", off);
           }
         } else {
-          if (rem == 8 && al >= 8) { sb_printf(&fields, "i64"); if (8 > nat_al) nat_al = 8; }
-          else if (rem == 8 && al >= 4) { sb_printf(&fields, "i32, i32"); if (4 > nat_al) nat_al = 4; }
-          else if (rem == 4 && al >= 4) { sb_printf(&fields, "i32"); if (4 > nat_al) nat_al = 4; }
-          else if (rem == 2 && al >= 2) { sb_printf(&fields, "i16"); if (2 > nat_al) nat_al = 2; }
-          else { sb_printf(&fields, "[%" PRIi64 " x i8]", rem); }
+          if (rem == 8 && al >= 8)      sb_printf(&fields, "@%" PRIi64 ": i64", off);
+          else if (rem == 8 && al >= 4) sb_printf(&fields, "@%" PRIi64 ": i32, @%" PRIi64 ": i32", off, off + 4);
+          else if (rem == 4 && al >= 4) sb_printf(&fields, "@%" PRIi64 ": i32", off);
+          else if (rem == 2 && al >= 2) sb_printf(&fields, "@%" PRIi64 ": i16", off);
+          else                          sb_printf(&fields, "@%" PRIi64 ": [%" PRIi64 " x i8]", off, rem);
         }
       }
       SBuf sb;
       sb_init(&sb);
-      bool need_packed = (al < nat_al);
-      sb_printf(&sb, "%s{ %s }", need_packed ? "packed " : "", fields.buf ? fields.buf : "");
-      int32_t eff_nat = need_packed ? 1 : nat_al;
-      if (al > eff_nat)
-        sb_printf(&sb, ", align %d", align_ceil_pow2(al, 4096));
+      int32_t lay_al = al > 1 ? align_ceil_pow2(al, 4096) : 1;
+      sb_printf(&sb, "layout(size %" PRIi64 ", align %d) { %s }",
+                sz, lay_al, fields.buf ? fields.buf : "");
       const char *res = register_pir_type_def(sb.buf);
       sb_free(&fields);
       sb_free(&sb);
@@ -812,9 +758,8 @@ static const char *get_pir_agg_type_name(Type *ty) {
   if (!is_x64_pir_target() && is_unnamed_bf_only_agg(ty)) {
     SBuf sb;
     sb_init(&sb);
-    sb_printf(&sb, "{ pad %" PRIi64 " }", sz);
-    if (al > 1)
-      sb_printf(&sb, ", align %d", align_ceil_pow2(al, 4096));
+    int32_t lay_al = al > 1 ? align_ceil_pow2(al, 4096) : 1;
+    sb_printf(&sb, "layout(size %" PRIi64 ", align %d) {}", sz, lay_al);
     const char *res = register_pir_type_def(sb.buf);
     sb_free(&sb);
     return res;

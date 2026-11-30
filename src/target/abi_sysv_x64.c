@@ -127,9 +127,6 @@ static void walk_sysv(const PirModule *mod, const PirTargetSpec *target,
         w->unaligned = true;
         return;
     }
-    if (agg->kind == PIR_AGG_PAD) {
-        return; /* Explicit padding is NO_CLASS (EB_NONE) */
-    }
     PirTypeLayout aly = pir_type_layout(mod, target, ty);
     if (aly.align > 1u && (base_off % aly.align) != 0u) {
         w->unaligned = true;
@@ -150,7 +147,9 @@ static void walk_sysv(const PirModule *mod, const PirTargetSpec *target,
         uint64_t pos = 0u;
         for (uint32_t i = 0u; i < agg->field_count && !w->unaligned; ++i) {
             PirTypeLayout fl = pir_type_layout(mod, target, agg->fields[i]);
-            uint64_t foff = (agg->kind == PIR_AGG_STRUCT) ? sysv_align_up(pos, fl.align) : pos;
+            uint64_t foff = (agg->kind == PIR_AGG_LAYOUT)
+                            ? (agg->field_offsets ? agg->field_offsets[i] : 0u)
+                            : ((agg->kind == PIR_AGG_STRUCT) ? sysv_align_up(pos, fl.align) : pos);
             walk_sysv(mod, target, agg->fields[i], base_off + foff, w, seen_off);
             pos = foff + fl.size;
         }

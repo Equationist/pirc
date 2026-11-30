@@ -225,11 +225,10 @@ static bool merge_single_pred(PirModule *mod, PirFunction *fn, const PirCfg *cfg
                 PirInstId iid = fn->blocks.data[b].insts.data[j];
                 PIR_VEC_PUSH(&fn->blocks.data[a].insts, iid);
                 const PirInst *ins = &fn->insts.data[iid];
-                if (ins->results[0] != PIR_INVALID_ID) {
-                    fn->values.data[ins->results[0]].def_block = a;
-                }
-                if (ins->results[1] != PIR_INVALID_ID) {
-                    fn->values.data[ins->results[1]].def_block = a;
+                uint32_t rc = pir_inst_result_count(ins);
+                for (uint32_t r = 0u; r < rc; ++r) {
+                    PirValueId rv = pir_inst_result(ins, r);
+                    if (rv != PIR_INVALID_ID) fn->values.data[rv].def_block = a;
                 }
             }
             fn->blocks.data[b].params.len = 0u;
@@ -843,9 +842,7 @@ static bool eliminate_self_tail_calls(PirModule *mod, PirFunction *fn) {
                 ins->op == PIR_OP_VA_START) {
                 return false;
             }
-            if (ins->op == PIR_OP_CALL && ins->operand_count >= 1u &&
-                ins->operands[0].kind == PIR_OPER_SYM &&
-                pir_is_returns_twice_name(ins->operands[0].u.sym.name)) {
+            if (pir_call_is_returns_twice(mod, ins)) {
                 return false;
             }
         }
@@ -887,8 +884,11 @@ static bool eliminate_self_tail_calls(PirModule *mod, PirFunction *fn) {
     /* Update def_block of instructions moved from blocks[0] to body_bid. */
     for (uint32_t j = 0u; j < fn->blocks.data[body_bid].insts.len; ++j) {
         PirInst *ins = &fn->insts.data[fn->blocks.data[body_bid].insts.data[j]];
-        if (ins->results[0] != PIR_INVALID_ID) fn->values.data[ins->results[0]].def_block = body_bid;
-        if (ins->results[1] != PIR_INVALID_ID) fn->values.data[ins->results[1]].def_block = body_bid;
+        uint32_t rc = pir_inst_result_count(ins);
+        for (uint32_t r = 0u; r < rc; ++r) {
+            PirValueId rv = pir_inst_result(ins, r);
+            if (rv != PIR_INVALID_ID) fn->values.data[rv].def_block = body_bid;
+        }
     }
 
     /* Replace all uses of fn->params[k] across all existing blocks (1..body_bid) with new_params[k]. */
@@ -1024,8 +1024,91 @@ static bool eliminate_self_tail_calls(PirModule *mod, PirFunction *fn) {
     return true;
 }
 
+static bool simplify_hints_and_noreturn(PirModule *mod, PirFunction *fn) {
+    bool changed = false;
+    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+        PirBlock *blk = &fn->blocks.data[b];
+        uint32_t out_n = 0u;
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            PirInstId iid = blk->insts.data[j];
+            const PirInst *ins = &fn->insts.data[iid];
+            if ((ins->op == PIR_OP_TRAP_IF || ins->op == PIR_OP_ASSUME) &&
+                ins->operand_count == 1u) {
+                uint64_t cv = 0u;
+                bool is_c = false;
+                if (ins->operands[0].kind == PIR_OPER_IMM_INT) {
+                    cv = (ins->operands[0].u.imm_int.is_negative
+                          ? (UINT64_C(0) - ins->operands[0].u.imm_int.lo)
+                          : ins->operands[0].u.imm_int.lo) & 0xFFu;
+                    is_c = true;
+                } else if (ins->operands[0].kind == PIR_OPER_VAL &&
+                           ins->operands[0].u.val < fn->values.len) {
+                    PirInstId di = fn->values.data[ins->operands[0].u.val].def_inst;
+                    if (di != PIR_INVALID_ID && fn->insts.data[di].op == PIR_OP_CONST &&
+                        fn->insts.data[di].operand_count == 1u &&
+                        fn->insts.data[di].operands[0].kind == PIR_OPER_IMM_INT) {
+                        const PirOperand *co = &fn->insts.data[di].operands[0];
+                        cv = (co->u.imm_int.is_negative ? (UINT64_C(0) - co->u.imm_int.lo)
+                                                        : co->u.imm_int.lo) & 0xFFu;
+                        is_c = true;
+                    }
+                }
+                if (is_c) {
+                    if (ins->op == PIR_OP_TRAP_IF && cv == 0u) {
+                        changed = true;
+                        continue; /* trap_if 0 -> no-op */
+                    }
+                    if (ins->op == PIR_OP_ASSUME && cv != 0u) {
+                        changed = true;
+                        continue; /* assume 1 -> no-op */
+                    }
+                    if (ins->op == PIR_OP_TRAP_IF && cv != 0u) {
+                        uint32_t ln = ins->src_line, lc = ins->loc_idx;
+                        blk->insts.len = out_n;
+                        PirInst tr = pir_make_inst(PIR_OP_TRAP, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
+                        pir_fn_append_inst(fn, &blk->insts, tr);
+                        changed = true;
+                        goto next_blk;
+                    }
+                }
+            }
+            blk->insts.data[out_n++] = iid;
+            if ((ins->op == PIR_OP_CALL || ins->op == PIR_OP_CALL_INDIRECT) &&
+                j + 1u < blk->insts.len) {
+                uint32_t cattrs = 0u;
+                if (ins->sig_id < mod->sigs.len) {
+                    cattrs = mod->sigs.data[ins->sig_id].attrs;
+                } else if (ins->op == PIR_OP_CALL && ins->operand_count >= 1u &&
+                           ins->operands[0].kind == PIR_OPER_SYM &&
+                           ins->operands[0].u.sym.is_func &&
+                           ins->operands[0].u.sym.id < mod->funcs.len) {
+                    cattrs = mod->funcs.data[ins->operands[0].u.sym.id].attrs;
+                }
+                if ((cattrs & PIR_FATTR_NORETURN) != 0u) {
+                    if (j + 2u == blk->insts.len &&
+                        fn->insts.data[blk->insts.data[j + 1u]].op == PIR_OP_UNREACHABLE) {
+                        blk->insts.data[out_n++] = blk->insts.data[j + 1u];
+                        blk->insts.len = out_n;
+                        goto next_blk;
+                    }
+                    uint32_t ln = ins->src_line, lc = ins->loc_idx;
+                    blk->insts.len = out_n;
+                    PirInst unr = pir_make_inst(PIR_OP_UNREACHABLE, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
+                    pir_fn_append_inst(fn, &blk->insts, unr);
+                    changed = true;
+                    goto next_blk;
+                }
+            }
+        }
+        blk->insts.len = out_n;
+    next_blk:;
+    }
+    return changed;
+}
+
 void pir_opt_simplify_cfg(PirModule *mod, PirFunction *fn) {
     if (fn->blocks.len == 0u) return;
+    (void)simplify_hints_and_noreturn(mod, fn);
     {
         PirCfg init_cfg;
         pir_cfg_build(&init_cfg, fn);

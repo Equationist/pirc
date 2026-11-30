@@ -7,7 +7,7 @@ target "aarch64-apple-darwin"
 
 func @leaf_throw() -> i32 {
 .entry:
-    %p = const.ptr @g_payload
+    %p = addr @g_payload
     resume %p
 }
 
@@ -20,7 +20,7 @@ func @middle_frame() -> i32 {
 
 .cleanup(%e: ptr):
     // Run destructor/cleanup logic, then rethrow via resume
-    %cp = const.ptr @g_cleanup
+    %cp = addr @g_cleanup
     %cur = load.i32 %cp, align 4
     %next = add.i32 %cur, 1
     store.i32 %next, %cp, align 4
@@ -35,7 +35,7 @@ export func @main() -> i32 cc "c" {
     trap
 
 .handle(%e: ptr):
-    %cp = const.ptr @g_cleanup
+    %cp = addr @g_cleanup
     %cleanups = load.i32 %cp, align 4
     %c_ok = cmp_eq.i32 %cleanups, 1
     br %c_ok, .done(%e), .fail

@@ -8,7 +8,7 @@ target "avr-unknown-elf"
 type @S3 = { i8, i8, i8 }
 type @S5 = { i16, i16, i8 }
 
-func @va_odd_structs(%tag: i16, ...) -> i16 cc "c" [nounwind] {
+func @va_odd_structs(%tag: i16, ...) -> i16 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -47,7 +47,7 @@ func @va_odd_structs(%tag: i16, ...) -> i16 cc "c" [nounwind] {
     ret %r6
 }
 
-func @test_overaligned_allocas() -> i16 cc "c" [nounwind] {
+func @test_overaligned_allocas() -> i16 cc "c" nounwind {
 .entry:
     %b1 = alloca.ptr 1, align 1
     store.i8 0x5A, %b1, align 1
@@ -119,7 +119,7 @@ func @test_overaligned_allocas() -> i16 cc "c" [nounwind] {
     ret 18
 }
 
-export func @main() -> i16 cc "c" [nounwind] {
+export func @main() -> i16 cc "c" nounwind {
 .entry:
     %r1 = call @test_overaligned_allocas()
     %c1 = cmp_ne.i16 %r1, 0

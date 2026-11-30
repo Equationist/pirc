@@ -17,7 +17,55 @@ static PirOs elf_os_from_triple(const char *triple) {
     return PIR_OS_BAREMETAL;
 }
 
-bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
+static void populate_target_abi_flags(PirTargetSpec *out) {
+    if (out->arch == PIR_ARCH_ARM64) {
+        out->caps.max_ret_regs = 4u;
+    } else if (out->arch == PIR_ARCH_X86_64 ||
+               out->arch == PIR_ARCH_RV64 ||
+               out->arch == PIR_ARCH_RV32) {
+        out->caps.max_ret_regs = 2u;
+    } else {
+        out->caps.max_ret_regs = 1u;
+    }
+    out->caps.has_trap_if       = (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_X86_64);
+    out->caps.has_tailcall      = (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_X86_64);
+    out->caps.has_hw_fabs_fsqrt = out->caps.has_hw_fp &&
+                                  (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_X86_64 ||
+                                   out->arch == PIR_ARCH_RV64  || out->arch == PIR_ARCH_RV32 ||
+                                   out->arch == PIR_ARCH_MIPS64 || out->arch == PIR_ARCH_MIPS32);
+    out->caps.has_hw_fma        = (out->arch == PIR_ARCH_ARM64);
+    out->caps.has_hw_round_fp   = (out->arch == PIR_ARCH_ARM64);
+    out->caps.has_hw_fmin_fmax  = (out->arch == PIR_ARCH_ARM64);
+    out->caps.has_hw_rot        = (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_X86_64);
+    out->caps.has_hw_bitrev     = (out->arch == PIR_ARCH_ARM64);
+    out->abi_supports_byval_size =
+        (out->arch == PIR_ARCH_I386 || out->arch == PIR_ARCH_MSP430 ||
+         out->arch == PIR_ARCH_M68K || out->arch == PIR_ARCH_MIPS32 ||
+         out->arch == PIR_ARCH_MIPS64 || out->arch == PIR_ARCH_PPC64 ||
+         (out->arch == PIR_ARCH_X86_64 && out->os != PIR_OS_WINDOWS));
+    out->abi_supports_sret_x8 =
+        (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_SPARC32);
+    out->abi_supports_sret_rax =
+        (out->arch == PIR_ARCH_X86_64 || out->arch == PIR_ARCH_I386 ||
+         out->arch == PIR_ARCH_MIPS32 || out->arch == PIR_ARCH_MIPS64);
+    if (out->arch == PIR_ARCH_PPC64) {
+        out->abi_max_multi_ret_regs = 8u;
+    } else if (out->arch == PIR_ARCH_X86_64 || out->arch == PIR_ARCH_I386 ||
+               out->arch == PIR_ARCH_RV32 || out->arch == PIR_ARCH_RV64 ||
+               out->arch == PIR_ARCH_LOONGARCH64 || out->arch == PIR_ARCH_PPC32) {
+        out->abi_max_multi_ret_regs = 2u;
+    } else {
+        out->abi_max_multi_ret_regs = 4u;
+    }
+    out->abi_multi_ret_pads_regs =
+        (out->arch == PIR_ARCH_RV32 || out->arch == PIR_ARCH_RV64 ||
+         out->arch == PIR_ARCH_LOONGARCH64);
+    out->abi_multi_ret_allows_partial_fp = (out->arch == PIR_ARCH_X86_64);
+    out->readonly_addrspace              = (out->arch == PIR_ARCH_AVR) ? 1u : 0u;
+    out->forbids_func_reloc_offset       = (out->arch == PIR_ARCH_AVR);
+}
+
+static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out) {
     if (!triple || !out) {
         return false;
     }
@@ -546,17 +594,13 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
         out->caps.max_simd_bits = 128u;
         return true;
     }
-    if (strcmp(triple, "riscv64-unknown-linux-gnu") == 0) {
-        out->arch           = PIR_ARCH_CUSTOM;
-        out->os             = PIR_OS_LINUX;
-        out->ptr_bytes      = 8u;
-        out->is_big_endian  = false;
-        out->va_list_size   = 8u;
-        out->va_list_align  = 8u;
-        out->caps.max_simd_bits = 0u;
-        return true;
-    }
     return false;
+}
+
+bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
+    if (!pir_target_from_triple_inner(triple, out)) return false;
+    populate_target_abi_flags(out);
+    return true;
 }
 
 bool pir_target_apply_caps(PirTargetSpec *spec, const char *profile) {
@@ -783,8 +827,10 @@ static uint32_t pir_abi_natural_align_rec(const PirModule *mod, const PirTargetS
     }
     const PirAggDef *agg = &mod->agg_types.data[aid];
     uint32_t res = 1u;
-    if (agg->kind == PIR_AGG_PACKED_STRUCT || agg->kind == PIR_AGG_PAD) {
+    if (agg->kind == PIR_AGG_PACKED_STRUCT) {
         res = (!is_outer && agg->min_align > 1u) ? agg->min_align : 1u;
+    } else if (agg->kind == PIR_AGG_LAYOUT) {
+        res = (agg->min_align > 1u) ? agg->min_align : 1u;
     } else if (agg->kind == PIR_AGG_ARRAY) {
         uint32_t ea = pir_abi_natural_align_rec(mod, target, agg->elem_type, false, cache);
         if (!is_outer && agg->min_align > ea) ea = agg->min_align;

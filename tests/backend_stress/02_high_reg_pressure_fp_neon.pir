@@ -4,7 +4,7 @@ target "aarch64-apple-darwin"
 
 // High FP/NEON register pressure across a call:
 // 14 live f64 values + 4 live v4f32 vectors across @clobber_fp force d8..d15 saves and FP/SIMD spills.
-func @clobber_fp(%x: f64) -> f64 [nounwind] {
+func @clobber_fp(%x: f64) -> f64 nounwind {
 .entry:
     %a = fadd.f64 %x, 1.0
     %b = fmul.f64 %a, 2.0
@@ -15,7 +15,7 @@ func @clobber_fp(%x: f64) -> f64 [nounwind] {
     ret %res
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %f0  = const.f64 1.0
     %f1  = fadd.f64 %f0, 1.0

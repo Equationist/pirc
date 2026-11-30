@@ -11,7 +11,7 @@ type @Hfa4    = { f32, f32, f32, f32 }
 type @Mixed16 = { i64, f64 }
 type @Packed9 = packed { i8, i64 }
 
-export func @sum_hfa4(%h: byval(@Hfa4)) -> f32 cc "c" [nounwind] {
+export func @sum_hfa4(%h: byval(@Hfa4)) -> f32 cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Hfa4, %h, 0
     %p1 = field_ptr @Hfa4, %h, 1
@@ -27,7 +27,7 @@ export func @sum_hfa4(%h: byval(@Hfa4)) -> f32 cc "c" [nounwind] {
     ret %res
 }
 
-export func @sum_mixed16(%m: byval(@Mixed16)) -> i64 cc "c" [nounwind] {
+export func @sum_mixed16(%m: byval(@Mixed16)) -> i64 cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Mixed16, %m, 0
     %p1 = field_ptr @Mixed16, %m, 1
@@ -38,7 +38,7 @@ export func @sum_mixed16(%m: byval(@Mixed16)) -> i64 cc "c" [nounwind] {
     ret %res
 }
 
-export func @sum_packed9(%p: byval(@Packed9)) -> i64 cc "c" [nounwind] {
+export func @sum_packed9(%p: byval(@Packed9)) -> i64 cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Packed9, %p, 0
     %p1 = field_ptr @Packed9, %p, 1
@@ -52,7 +52,7 @@ export func @sum_packed9(%p: byval(@Packed9)) -> i64 cc "c" [nounwind] {
     ret %res
 }
 
-export func @darwin_i32_then_i128(%tag: i32, %big: i128) -> i64 cc "c" [nounwind] {
+export func @darwin_i32_then_i128(%tag: i32, %big: i128) -> i64 cc "c" nounwind {
 .entry:
     %lo = trunc.i64 %big
     %shifted = shr.i128 %big, 64
@@ -63,7 +63,7 @@ export func @darwin_i32_then_i128(%tag: i32, %big: i128) -> i64 cc "c" [nounwind
     ret %res
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // 1. Hfa4: 1.0 + 2.0 + 3.0 + 4.0 = 10
     %h = alloca @Hfa4

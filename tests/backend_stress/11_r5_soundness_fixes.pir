@@ -30,7 +30,7 @@ type @PtrPad   = { i8, ptr }
 @g_pad_arr = data @PadArr = { 1, 100, 2, 200 }, align 4
 
 // 2a. Non-pow2 stride with [unsafe_u] must NOT assume disjointness under 64-bit wraparound.
-func @test_alias_nonpow2(%base: ptr, %idx: i64) -> i32 [nounwind] {
+func @test_alias_nonpow2(%base: ptr, %idx: i64) -> i32 nounwind {
 .entry:
     %p_arr = ptr_add.i64 %base, 8
     %m = mul.i64 %idx, 12 [unsafe_u]
@@ -43,7 +43,7 @@ func @test_alias_nonpow2(%base: ptr, %idx: i64) -> i32 [nounwind] {
 }
 
 // 3. cabi.c shifted param_index after byval expansion must NOT misattribute noalias.
-func @test_cabi_param_index(%s: byval(@Pair16), %p1: ptr, %p2: ptr noalias) -> i64 cc "c" [nounwind] {
+func @test_cabi_param_index(%s: byval(@Pair16), %p1: ptr, %p2: ptr noalias) -> i64 cc "c" nounwind {
 .entry:
     store.i64 10, %p1, align 8
     store.i64 20, %p2, align 8
@@ -55,7 +55,7 @@ func @test_cabi_param_index(%s: byval(@Pair16), %p1: ptr, %p2: ptr noalias) -> i
 }
 
 // 4. loop_vec pre-shifted base pointer without [inbounds]
-func @test_preshifted_loop(%base: ptr, %n: i64) -> i32 [nounwind] {
+func @test_preshifted_loop(%base: ptr, %n: i64) -> i32 nounwind {
 .entry:
     %pre = ptr_add.i64 %base, -16
     jmp .loop(4, 0)
@@ -75,7 +75,7 @@ func @test_preshifted_loop(%base: ptr, %n: i64) -> i32 [nounwind] {
 }
 
 // 6. Same-type bitcast.i128
-func @test_bitcast_i128(%x: i128) -> i64 [nounwind] {
+func @test_bitcast_i128(%x: i128) -> i64 nounwind {
 .entry:
     %y = bitcast.i128 %x
     %lo = trunc.i64 %y
@@ -83,7 +83,7 @@ func @test_bitcast_i128(%x: i128) -> i64 [nounwind] {
 }
 
 // 7. Non-entry static alloca reused across loop iterations
-func @test_loop_static_alloca() -> i32 [nounwind] {
+func @test_loop_static_alloca() -> i32 nounwind {
 .entry:
     jmp .head(0, 0)
 .head(%i: i32, %prev: ptr):
@@ -110,7 +110,7 @@ func @test_loop_static_alloca() -> i32 [nounwind] {
 }
 
 // 8. va_arg.f32 and va_arg.v4i32
-func @test_varargs(%tag: i32, ...) -> i32 cc "c" [nounwind] {
+func @test_varargs(%tag: i32, ...) -> i32 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -127,7 +127,7 @@ func @test_varargs(%tag: i32, ...) -> i32 cc "c" [nounwind] {
 }
 
 // 9. Dominating same-named block parameters
-func @test_dom_bparams(%cond: i8) -> i32 [nounwind] {
+func @test_dom_bparams(%cond: i8) -> i32 nounwind {
 .entry:
     br %cond, .left(10), .right(20)
 .left(%x: i32):
@@ -141,7 +141,7 @@ func @test_dom_bparams(%cond: i8) -> i32 [nounwind] {
 }
 
 // 10. Padded struct byval + retbuf + memcpy with embedded ptr provenance
-func @make_pad_st(%out: retbuf(@PadSt), %a: i8, %b: i32) -> void cc "c" [nounwind] {
+func @make_pad_st(%out: retbuf(@PadSt), %a: i8, %b: i32) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @PadSt, %out, 0
     store.i8 %a, %p0, align 1
@@ -150,7 +150,7 @@ func @make_pad_st(%out: retbuf(@PadSt), %a: i8, %b: i32) -> void cc "c" [nounwin
     ret
 }
 
-func @sum_pad_st(%s: byval(@PadSt)) -> i32 cc "c" [nounwind] {
+func @sum_pad_st(%s: byval(@PadSt)) -> i32 cc "c" nounwind {
 .entry:
     %p0 = field_ptr @PadSt, %s, 0
     %a = load.i8 %p0, align 1
@@ -161,7 +161,7 @@ func @sum_pad_st(%s: byval(@PadSt)) -> i32 cc "c" [nounwind] {
     ret %r
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // 1. Check braced typed vector & scalar globals
     %p_vi = addr @gv_i32

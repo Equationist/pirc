@@ -5,7 +5,7 @@ target "x86_64-unknown-linux-gnu"
 type @Inner = { i8, i64, i8, i32 }
 type @Outer = { i8, @Inner, i16 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %o = alloca @Outer
     %o_tag = field_ptr @Outer, %o, 0

@@ -61,7 +61,7 @@ static uint8_t sparc_val_width(PirType ty) {
             case PIR_SCALAR_F64: return 8u;
             case PIR_SCALAR_I32: case PIR_SCALAR_F32: case PIR_SCALAR_PTR:
             case PIR_SCALAR_VOID: case PIR_SCALAR_I64: case PIR_SCALAR_I128:
-            case PIR_SCALAR_VALIST:
+            case PIR_SCALAR_IPTR: case PIR_SCALAR_F16: case PIR_SCALAR_VALIST:
                 return 4u;
         }
     }
@@ -162,6 +162,13 @@ static MVReg mat_op(Sparc32ISelCtx *c, const PirOperand *op, uint32_t loc) {
             MVReg r = new_gp(c);
             emit_sym_addr(c, r, op->u.sym.name, op->u.sym.offset, loc);
             return r;
+        }
+        case PIR_OPER_UNDEF: {
+            PirOperand z = *op;
+            memset(&z.u, 0, sizeof(z.u));
+            z.kind = (op->type.kind == PIR_TYPE_SCALAR && pir_scalar_is_float(op->type.u.scalar))
+                     ? PIR_OPER_IMM_FLOAT : PIR_OPER_IMM_INT;
+            return mat_op(c, &z, loc);
         }
         case PIR_OPER_INVOKE_RET:
         case PIR_OPER_INVOKE_EXN:
@@ -286,16 +293,7 @@ static void isel_call(Sparc32ISelCtx *c, const PirInst *inst, uint32_t loc) {
         bool is_fp = sparc_is_fp_type(aop->type);
         uint8_t w  = sparc_val_width(aop->type);
         uint32_t pi = (is_multi_ret || is_sret) ? (i + 1u) : i;
-
-        /* C variadic promotion: f32 -> f64 */
-        if (is_variadic && i >= eff_fixed && is_fp && w == 4u && !aop->call_no_f32_promote) {
-            MVReg dv = new_fp(c, 8u);
-            MInst cv = minst_make(MI_T2_FCVT_F2F, 8u, loc);
-            cv.op_count = 2u; cv.ops[0] = mop_vreg_def(dv); cv.ops[1] = mop_vreg_use(v);
-            emit(c, cv);
-            v = dv;
-            w = 8u;
-        }
+        (void)eff_fixed; (void)is_variadic;
 
         if (is_fp && w == 4u) {
             MVReg gw = new_gp(c);
@@ -946,7 +944,8 @@ static void isel_inst(Sparc32ISelCtx *c, const PirInst *inst) {
         }
 
         case PIR_OP_PTRTOINT:
-        case PIR_OP_INTTOPTR: {
+        case PIR_OP_INTTOPTR:
+        case PIR_OP_ADDRSPACECAST: {
             MVReg src = mat_op(c, &inst->operands[0], loc);
             emit_copy(c, dst, src, 4u, loc);
             break;
@@ -1182,6 +1181,11 @@ static void isel_inst(Sparc32ISelCtx *c, const PirInst *inst) {
             break;
         }
 
+        case PIR_OP_ASSUME:
+        case PIR_OP_DBG_DECLARE:
+        case PIR_OP_DBG_VALUE:
+            break;
+
         case PIR_OP_UNREACHABLE:
         case PIR_OP_TRAP:
             emit(c, minst_make(MI_T2_TRAP, 4u, loc));
@@ -1194,6 +1198,13 @@ static void isel_inst(Sparc32ISelCtx *c, const PirInst *inst) {
         case PIR_OP_MUL_OVF_S: case PIR_OP_MUL_OVF_U:
         case PIR_OP_CLZ: case PIR_OP_CTZ: case PIR_OP_POPCNT: case PIR_OP_BSWAP:
         case PIR_OP_SPLAT: case PIR_OP_EXTRACT: case PIR_OP_INSERT: case PIR_OP_SHUFFLE:
+        case PIR_OP_TRAP_IF: case PIR_OP_TAILCALL: case PIR_OP_TAILCALL_INDIRECT:
+        case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
+        case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
+        case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U: case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
+        case PIR_OP_ROTL: case PIR_OP_ROTR: case PIR_OP_BITREV:
+        case PIR_OP_FABS: case PIR_OP_FMIN: case PIR_OP_FMAX: case PIR_OP_FSQRT: case PIR_OP_FMA:
+        case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
         case PIR_OP_ALLOCA:
         case PIR_OP_MEMCPY: case PIR_OP_MEMMOVE: case PIR_OP_MEMSET:
         case PIR_OP_FIELD_PTR: case PIR_OP_ELEM_PTR:

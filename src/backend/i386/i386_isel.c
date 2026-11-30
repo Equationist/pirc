@@ -58,7 +58,7 @@ static uint8_t i386_val_width(PirType ty) {
             case PIR_SCALAR_I8:  return 1u;
             case PIR_SCALAR_I16: return 2u;
             case PIR_SCALAR_I32: case PIR_SCALAR_F32: case PIR_SCALAR_PTR:
-            case PIR_SCALAR_VALIST: case PIR_SCALAR_VOID:
+            case PIR_SCALAR_IPTR: case PIR_SCALAR_F16: case PIR_SCALAR_VALIST: case PIR_SCALAR_VOID:
                 return 4u;
             case PIR_SCALAR_I64: case PIR_SCALAR_F64:
                 return 8u;
@@ -179,6 +179,13 @@ static MVReg mat_op(I386ISelCtx *c, const PirOperand *op, uint32_t loc) {
             emit_sym_addr(c, r, op->u.sym.name, op->u.sym.offset, loc);
             return r;
         }
+        case PIR_OPER_UNDEF: {
+            PirOperand z = *op;
+            memset(&z.u, 0, sizeof(z.u));
+            z.kind = (op->type.kind == PIR_TYPE_SCALAR && pir_scalar_is_float(op->type.u.scalar))
+                     ? PIR_OPER_IMM_FLOAT : PIR_OPER_IMM_INT;
+            return mat_op(c, &z, loc);
+        }
         case PIR_OPER_INVOKE_RET:
         case PIR_OPER_INVOKE_EXN:
             break;
@@ -298,14 +305,14 @@ static uint64_t i386_plan_stack_args(uint32_t n, uint32_t fixed_n, bool is_varia
                                      const uint8_t *widths, const bool *is_fp,
                                      const uint64_t *byval_sz, const bool *no_f32_prom,
                                      int64_t *out_off, uint64_t *out_sz) {
+    (void)fixed_n; (void)is_variadic; (void)no_f32_prom;
     uint64_t off = 0u;
     for (uint32_t i = 0u; i < n; ++i) {
-        bool is_va = is_variadic && (i >= fixed_n);
         uint64_t sz = 4u;
         if (byval_sz && byval_sz[i] > 0u) {
             sz = (byval_sz[i] + 3u) & ~UINT64_C(3);
             if (sz == 0u) sz = 4u;
-        } else if (is_fp[i] && (widths[i] == 8u || (is_va && !(no_f32_prom && no_f32_prom[i])))) {
+        } else if (is_fp[i] && widths[i] == 8u) {
             sz = 8u;
         } else {
             sz = 4u;
@@ -369,7 +376,7 @@ static void emit_call_inst(I386ISelCtx *c, const PirInst *inst) {
         if (aop->call_byval_size > 0u) {
             byval_sz[i] = aop->call_byval_size;
         }
-        no_f32p[i]  = aop->call_no_f32_promote;
+        no_f32p[i]  = false;
         arg_vregs[i] = mat_op(c, aop, loc);
     }
 
@@ -387,7 +394,6 @@ static void emit_call_inst(I386ISelCtx *c, const PirInst *inst) {
     }
 
     for (uint32_t i = 0u; i < nargs; ++i) {
-        bool is_va = is_variadic && (i >= eff_fixed);
         if (byval_sz[i] > 0u) {
             MInst cp = minst_make(MI_COPY_OUTARG_MEM, 4u, loc);
             cp.aux_id   = (uint32_t)byval_sz[i];
@@ -395,15 +401,6 @@ static void emit_call_inst(I386ISelCtx *c, const PirInst *inst) {
             cp.ops[0]   = mop_vreg_use(arg_vregs[i]);
             cp.ops[1]   = mop_imm(arg_off[i]);
             emit(c, cp);
-        } else if (is_fp[i] && widths[i] == 4u && is_va && !no_f32p[i]) {
-            /* C default argument promotion: variadic float -> double (8B). */
-            MVReg d64 = new_fp(c, 8u);
-            MInst cv = minst_make(MI_X64_CVTSS2SD, 8u, loc);
-            cv.op_count = 2u; cv.ops[0] = mop_vreg_def(d64); cv.ops[1] = mop_vreg_use(arg_vregs[i]);
-            emit(c, cv);
-            MInst st = minst_make(MI_STORE_OUTARG, 8u, loc);
-            st.op_count = 2u; st.ops[0] = mop_vreg_use(d64); st.ops[1] = mop_imm(arg_off[i]);
-            emit(c, st);
         } else if (is_fp[i]) {
             MInst st = minst_make(MI_STORE_OUTARG, widths[i], loc);
             st.op_count = 2u; st.ops[0] = mop_vreg_use(arg_vregs[i]); st.ops[1] = mop_imm(arg_off[i]);
@@ -1487,7 +1484,8 @@ static void select_inst(I386ISelCtx *c, const PirInst *inst) {
 
         case PIR_OP_TRUNC:
         case PIR_OP_PTRTOINT:
-        case PIR_OP_INTTOPTR: {
+        case PIR_OP_INTTOPTR:
+        case PIR_OP_ADDRSPACECAST: {
             MVReg dst = c->val_vreg[inst->results[0]];
             MVReg src = mat_op(c, &inst->operands[0], loc);
             emit_copy(c, dst, src, 4u, loc);
@@ -1927,6 +1925,11 @@ static void select_inst(I386ISelCtx *c, const PirInst *inst) {
         }
 
         case PIR_OP_TRAP:
+        case PIR_OP_ASSUME:
+        case PIR_OP_DBG_DECLARE:
+        case PIR_OP_DBG_VALUE:
+            return;
+
         case PIR_OP_UNREACHABLE:
             emit(c, minst_make(MI_X64_UD2, 4u, loc));
             return;
@@ -1935,7 +1938,14 @@ static void select_inst(I386ISelCtx *c, const PirInst *inst) {
         case PIR_OP_ALLOCA: case PIR_OP_FIELD_PTR: case PIR_OP_ELEM_PTR:
         case PIR_OP_MEMCPY: case PIR_OP_MEMMOVE: case PIR_OP_MEMSET:
         case PIR_OP_VA_COPY: case PIR_OP_VA_ARG: case PIR_OP_VA_ARG_BUF:
-        case PIR_OP_INVOKE: case PIR_OP_INVOKE_INDIRECT: case PIR_OP_RESUME:
+        case PIR_OP_INVOKE: case PIR_OP_INVOKE_INDIRECT: case PIR_OP_TRAP_IF: case PIR_OP_TAILCALL: case PIR_OP_TAILCALL_INDIRECT:
+        case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
+        case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
+        case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U: case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
+        case PIR_OP_ROTL: case PIR_OP_ROTR: case PIR_OP_BITREV:
+        case PIR_OP_FABS: case PIR_OP_FMIN: case PIR_OP_FMAX: case PIR_OP_FSQRT: case PIR_OP_FMA:
+        case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
+        case PIR_OP_RESUME:
             pir_diag_error(c->diag, inst->src_line, 0u,
                            "i386 ISel: unsupported LIR opcode %u", (unsigned)inst->op);
             c->ok = false;

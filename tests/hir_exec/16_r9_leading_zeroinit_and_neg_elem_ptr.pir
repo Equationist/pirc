@@ -3,7 +3,7 @@ target "aarch64-apple-darwin"
 type @Arr2 = [2 x i32]
 @lead_z = global @Arr2 = { zeroinit, 42 }, align 4
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %p0 = elem_ptr i32, @lead_z, 0
     %p1 = elem_ptr i32, @lead_z, 1

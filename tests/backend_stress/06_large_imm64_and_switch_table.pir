@@ -3,7 +3,7 @@
 target "aarch64-apple-darwin"
 
 // 1. Multi-chunk 64-bit immediates (exercises AArch64 movz + 3x movk sequences)
-func @imm64_check() -> i32 [nounwind] {
+func @imm64_check() -> i32 nounwind {
 .entry:
     %a = const.i64 0x123456789ABCDEF0
     %b = const.i64 0xFEDCBA9876543210
@@ -28,7 +28,7 @@ func @imm64_check() -> i32 [nounwind] {
 }
 
 // 2. Dense 16-case switch.i32 (exercises PC-relative jump tables in __TEXT without absolute relocs)
-func @dense_switch(%k: i32) -> i32 [nounwind] {
+func @dense_switch(%k: i32) -> i32 nounwind {
 .entry:
     switch.i32 %k, default .def [
         0  -> .c0,
@@ -68,7 +68,7 @@ func @dense_switch(%k: i32) -> i32 [nounwind] {
 .def: ret 99
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %r1 = call @imm64_check()
     jmp .loop(0, %r1)

@@ -860,6 +860,8 @@ static void emit_inst_m68k(FILE *out, const MFunc *mf, uint32_t func_id,
                 case PIR_RMW_XOR:
                     fprintf(out, "    eor.l %s, %s\n", t1n, t2n);
                     break;
+                case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
+                case PIR_RMW_MAX_S: case PIR_RMW_MAX_U: break;
             }
             fprintf(out, "    cas.%s %s, %s, (%%a0)\n", sfx, on, t2n);
             fprintf(out, "    bne .L%u_s%u\n", func_id, l_loop);

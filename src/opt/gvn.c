@@ -87,6 +87,10 @@ static uint32_t gvn_hash_inst(const PirInst *ins, const PirOperand *canon) {
             case PIR_OPER_INVOKE_RET:
             case PIR_OPER_INVOKE_EXN:
                 break;
+            case PIR_OPER_UNDEF:
+                h = gvn_mix(h, (uint64_t)op->type.kind);
+                h = gvn_mix(h, (uint64_t)op->type.u.scalar);
+                break;
         }
     }
     return h;
@@ -196,6 +200,9 @@ static bool op_less(PirOperand a, PirOperand b) {
             return (a.u.sym.name && b.u.sym.name) ? (strcmp(a.u.sym.name, b.u.sym.name) < 0) : false;
         case PIR_OPER_INVOKE_RET:
         case PIR_OPER_INVOKE_EXN: return false;
+        case PIR_OPER_UNDEF:
+            if (a.type.kind != b.type.kind) return (int)a.type.kind < (int)b.type.kind;
+            return (int)a.type.u.scalar < (int)b.type.u.scalar;
     }
     return false;
 }

@@ -9,7 +9,7 @@ type @S40 = { i64, i64, i64, i64, i64 }
 @g_atom64 = global i64 = 1000000000000, align 8
 
 // Deep recursion (20 frames) to exercise SPARCv9 spill_0_normal & fill_0_normal!
-func @deep_sum(%n: i64) -> i64 cc "c" [nounwind] {
+func @deep_sum(%n: i64) -> i64 cc "c" nounwind {
 .entry:
     %is_zero = cmp_le_s.i64 %n, 0
     br %is_zero, .base, .rec
@@ -23,7 +23,7 @@ func @deep_sum(%n: i64) -> i64 cc "c" [nounwind] {
 }
 
 // 9 mixed int/float/double args testing slot-indexed %o0..%o5, %f3/%f4/%f9/%f10/%f15/%f16 & stack slot 6!
-func @mix9(%a: i32, %b: f32, %c: f64, %d: i32, %e: f32, %f: f64, %g: i32, %h: f32, %i: f64) -> i64 cc "c" [nounwind] {
+func @mix9(%a: i32, %b: f32, %c: f64, %d: i32, %e: f32, %f: f64, %g: i32, %h: f32, %i: f64) -> i64 cc "c" nounwind {
 .entry:
     %a64 = sext.i64 %a
     %d64 = sext.i64 %d
@@ -45,7 +45,7 @@ func @mix9(%a: i32, %b: f32, %c: f64, %d: i32, %e: f32, %f: f64, %g: i32, %h: f3
     ret %s7
 }
 
-func @make_s32(%out: retbuf(@S32), %a: i64, %b: i64, %c: i64, %d: i64) -> void cc "c" [nounwind] {
+func @make_s32(%out: retbuf(@S32), %a: i64, %b: i64, %c: i64, %d: i64) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @S32, %out, 0
     %p1 = field_ptr @S32, %out, 1
@@ -58,7 +58,7 @@ func @make_s32(%out: retbuf(@S32), %a: i64, %b: i64, %c: i64, %d: i64) -> void c
     ret
 }
 
-func @make_s40(%out: retbuf(@S40), %v: i64) -> void cc "c" [nounwind] {
+func @make_s40(%out: retbuf(@S40), %v: i64) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @S40, %out, 0
     %p1 = field_ptr @S40, %out, 1
@@ -77,7 +77,7 @@ func @make_s40(%out: retbuf(@S40), %v: i64) -> void cc "c" [nounwind] {
     ret
 }
 
-func @va_sum(%n: i32, ...) -> i64 cc "c" [nounwind] {
+func @va_sum(%n: i32, ...) -> i64 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -95,7 +95,7 @@ func @va_sum(%n: i32, ...) -> i64 cc "c" [nounwind] {
     ret %acc
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // 1. Big-endian 64-bit byte order check on 0x0102030405060708
     %be_slot = alloca i64, align 8
@@ -142,10 +142,10 @@ export func @main() -> i32 cc "c" [nounwind] {
 
 .chk_atom:
     // 4. Hardware cas (32-bit) & casx (64-bit) atomics!
-    %ap32 = const.ptr @g_atom32
+    %ap32 = addr @g_atom32
     %old32 = atomic_rmw.add.i32 %ap32, 23 [seq_cst]
     %cas32_old, %cas32_ok = atomic_cmpxchg.i32 %ap32, 123, 200 [seq_cst, seq_cst]
-    %ap64 = const.ptr @g_atom64
+    %ap64 = addr @g_atom64
     %old64 = atomic_rmw.add.i64 %ap64, 5000000000 [seq_cst]
     %cas64_old, %cas64_ok = atomic_cmpxchg.i64 %ap64, 1005000000000, 2000000000000 [seq_cst, seq_cst]
     %v64 = atomic_load.i64 %ap64 [seq_cst]

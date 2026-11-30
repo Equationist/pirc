@@ -2,7 +2,7 @@
 // EXPECT_RET: 55
 target "x86_64-unknown-linux-gnu"
 
-func @fib_iter(%n: i32) -> i32 [nounwind] {
+func @fib_iter(%n: i32) -> i32 nounwind {
 .entry:
     jmp .loop(0, 0, 1)
 
@@ -19,7 +19,7 @@ func @fib_iter(%n: i32) -> i32 [nounwind] {
     ret %ans
 }
 
-func @gcd_iter(%a: i32, %b: i32) -> i32 [nounwind] {
+func @gcd_iter(%a: i32, %b: i32) -> i32 nounwind {
 .entry:
     jmp .loop(%a, %b)
 
@@ -35,7 +35,7 @@ func @gcd_iter(%a: i32, %b: i32) -> i32 [nounwind] {
     ret %g
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // fib(10) = 55, gcd(48, 18) = 6
     %f = call @fib_iter(10)

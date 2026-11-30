@@ -59,7 +59,7 @@ static uint8_t sp64_val_width(PirType t) {
         case PIR_SCALAR_PTR:  return 8u;
         case PIR_SCALAR_VOID: return 0u;
         case PIR_SCALAR_I128:
-        case PIR_SCALAR_VALIST: return 8u;
+        case PIR_SCALAR_IPTR: case PIR_SCALAR_F16: case PIR_SCALAR_VALIST: return 8u;
     }
     return 8u;
 }
@@ -174,6 +174,13 @@ static MVReg mat_op(Sparc64ISelCtx *c, const PirOperand *op, uint32_t loc) {
             MVReg r = new_gp(c);
             emit_sym_addr(c, r, op->u.sym.name, op->u.sym.offset, loc);
             return r;
+        }
+        case PIR_OPER_UNDEF: {
+            PirOperand z = *op;
+            memset(&z.u, 0, sizeof(z.u));
+            z.kind = (op->type.kind == PIR_TYPE_SCALAR && pir_scalar_is_float(op->type.u.scalar))
+                     ? PIR_OPER_IMM_FLOAT : PIR_OPER_IMM_INT;
+            return mat_op(c, &z, loc);
         }
         case PIR_OPER_INVOKE_RET:
         case PIR_OPER_INVOKE_EXN:
@@ -686,7 +693,8 @@ static void isel_inst(Sparc64ISelCtx *c, const PirInst *inst) {
             break;
         }
 
-        case PIR_OP_PTRTOINT: case PIR_OP_INTTOPTR: {
+        case PIR_OP_PTRTOINT: case PIR_OP_INTTOPTR:
+        case PIR_OP_ADDRSPACECAST: {
             MVReg dst = c->val_vreg[inst->results[0]];
             uint8_t sw = sp64_val_width(inst->operands[0].type);
             MVReg a = (inst->op == PIR_OP_INTTOPTR && sw < 8u)
@@ -1095,6 +1103,13 @@ static void isel_inst(Sparc64ISelCtx *c, const PirInst *inst) {
                 if (sp64_is_fp_type(rty)) {
                     emit_copy_v2p(c, SPARC_F(0u), rv, sp64_val_width(rty), loc);
                 } else {
+                    uint8_t rw = sp64_val_width(rty);
+                    if (rw < 8u &&
+                        (c->fn->attrs & (PIR_FATTR_RET_SIGNEXT | PIR_FATTR_RET_ZEROEXT)) != 0u) {
+                        MVReg ev = new_gp(c);
+                        emit_ext(c, ev, rv, rw, (c->fn->attrs & PIR_FATTR_RET_SIGNEXT) != 0u, loc);
+                        rv = ev;
+                    }
                     emit_copy_v2p(c, SPARC_I(0u), rv, 8u, loc);
                 }
             }
@@ -1103,6 +1118,11 @@ static void isel_inst(Sparc64ISelCtx *c, const PirInst *inst) {
             break;
         }
 
+        case PIR_OP_ASSUME:
+        case PIR_OP_DBG_DECLARE:
+        case PIR_OP_DBG_VALUE:
+            break;
+
         case PIR_OP_UNREACHABLE:
         case PIR_OP_TRAP: {
             MInst tr = minst_make(MI_T2_TRAP, 8u, loc);
@@ -1110,6 +1130,13 @@ static void isel_inst(Sparc64ISelCtx *c, const PirInst *inst) {
             break;
         }
 
+        case PIR_OP_TRAP_IF: case PIR_OP_TAILCALL: case PIR_OP_TAILCALL_INDIRECT:
+        case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
+        case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
+        case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U: case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
+        case PIR_OP_ROTL: case PIR_OP_ROTR: case PIR_OP_BITREV:
+        case PIR_OP_FABS: case PIR_OP_FMIN: case PIR_OP_FMAX: case PIR_OP_FSQRT: case PIR_OP_FMA:
+        case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
         default:
             pir_diag_error(c->diag, inst->src_line, 0u,
                            "sparc64 isel: unsupported LIR opcode %d", (int)inst->op);

@@ -9,9 +9,9 @@ target "aarch64-unknown-linux-gnu"
 
 type @Pair = { i32, i32 }
 
-extern func @vprintf(%fmt: ptr, %ap: byval(va_list)) -> i32 cc "c" [nounwind]
+extern func @vprintf(%fmt: ptr, %ap: byval(va_list)) -> i32 cc "c" nounwind
 
-export func @aapcs64_varargs(%fmt: ptr, ...) -> i32 cc "c" [nounwind] {
+export func @aapcs64_varargs(%fmt: ptr, ...) -> i32 cc "c" nounwind {
 .entry:
     %ap  = alloca va_list
     %ap2 = alloca va_list

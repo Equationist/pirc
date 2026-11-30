@@ -18,7 +18,10 @@ typedef enum {
     TOK_NEWLINE,
     TOK_LOCAL,      /* %name or %0 */
     TOK_GLOBAL,     /* @name or @"quoted" */
+    TOK_META,       /* !name (debug metadata identifier) */
+    TOK_AT_INT,     /* @<uint> byte offset in layout(...) */
     TOK_LABEL,      /* .name (attached=true for type/op suffix like add.i32) */
+    TOK_DOT_INT,    /* .<uint> (attached=true for ret.0 / ret.1) */
     TOK_IDENT,      /* bareword */
     TOK_INT,        /* 128-bit integer literal */
     TOK_FLOAT,      /* floating-point literal (or -inf) */
@@ -33,9 +36,12 @@ typedef enum {
     TOK_COLON,      /* : */
     TOK_EQ,         /* = */
     TOK_ARROW,      /* -> */
+    TOK_DOTDOT,     /* .. */
     TOK_ELLIPSIS,   /* ... */
     TOK_PLUS,       /* + */
     TOK_MINUS,      /* - */
+    TOK_LT,         /* < */
+    TOK_GT,         /* > */
     TOK_ERR
 } PirTokKind;
 

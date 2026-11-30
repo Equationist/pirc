@@ -12,7 +12,7 @@ type @ArrInts = [3 x i32]
 
 export func @sym_no_space() -> ptr {
 .entry:
-    %p = const.ptr @base-16
+    %p = addr @base-16
     ret %p
 }
 

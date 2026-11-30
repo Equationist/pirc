@@ -7,9 +7,9 @@ target "aarch64-apple-darwin"
     0, 0, 0, 0,  2, 0, 0, 0,  4, 0, 0, 0,  6, 0, 0, 0
 }
 
-export func @bench_run() -> i64 cc "c" [nounwind] {
+export func @bench_run() -> i64 cc "c" nounwind {
 .entry:
-    %prog = const.ptr @vm_prog
+    %prog = addr @vm_prog
     jmp .loop(0, 1, 7, 0)
 
 .loop(%step: i64, %a: i64, %b: i64, %pc: i64):

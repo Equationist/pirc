@@ -3,7 +3,7 @@
 target "x86_64-unknown-linux-gnu"
 
 // Simulates lowered array of 4 structs of layout { i8 tag (off 0), pad 3, i32 w (off 4), i32 h (off 8) } -> stride 12
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %arr = alloca.ptr 48, align 4
     jmp .init_loop(0)

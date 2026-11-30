@@ -2,7 +2,7 @@
 // EXPECT_RET: 64
 target "x86_64-unknown-linux-gnu"
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %slot = alloca.ptr 4, align 4
     atomic_store.i32 10, %slot [release]

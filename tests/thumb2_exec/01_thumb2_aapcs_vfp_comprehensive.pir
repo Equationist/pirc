@@ -6,7 +6,7 @@ target "thumbv7em-none-eabihf"
 // 3. HFA structs {f32,f32,f32,f32} in s0..s3 and {f64,f64,f64} in d0..d2
 // 4. Non-HFA structs: <=4B in r0, >4B sret, <=16B split across r0..r3+stack, >16B ptr
 // 5. i64 even-register alignment (r0:r1, r2:r3, skip r1/r3)
-// 6. Thumb interworking function pointers (const.ptr @fn + table + call_indirect blx)
+// 6. Thumb interworking function pointers (addr @fn + table + call_indirect blx)
 // 7. Dense Thumb-2 jump table switch (ldr.w pc, [r12, idx, lsl #2])
 // 8. AAPCS32 variadics (r0..r3 save area + stack, including variadic f64 & i64)
 // 9. Dynamic alloca_dyn + stacksave + stackrestore (8-byte SP alignment)
@@ -19,22 +19,22 @@ type @Big24  = { i32, i32, i32, i32, i32, i32 }
 
 @fn_tbl = data align 4 { ptr @fn_add, ptr @fn_sub }
 
-func @fn_add(%a: i32, %b: i32) -> i32 cc "c" [nounwind] {
+func @fn_add(%a: i32, %b: i32) -> i32 cc "c" nounwind {
 .entry:
     %r = add.i32 %a, %b
     ret %r
 }
 
-func @fn_sub(%a: i32, %b: i32) -> i32 cc "c" [nounwind] {
+func @fn_sub(%a: i32, %b: i32) -> i32 cc "c" nounwind {
 .entry:
     %r = sub.i32 %a, %b
     ret %r
 }
 
-sig @bin32 = (i32, i32) -> i32 cc "c" [nounwind]
+sig @bin32 = (i32, i32) -> i32 cc "c" nounwind
 
 // AAPCS32-VFP backfilling: %a -> s0, %b -> d1(s2:s3), %c -> s1!
-func @vfp_backfill(%a: f32, %b: f64, %c: f32, %d: f64, %e: f32) -> f64 cc "c" [nounwind] {
+func @vfp_backfill(%a: f32, %b: f64, %c: f32, %d: f64, %e: f32) -> f64 cc "c" nounwind {
 .entry:
     %ad = fpext.f64 %a
     %cd = fpext.f64 %c
@@ -46,7 +46,7 @@ func @vfp_backfill(%a: f32, %b: f64, %c: f32, %d: f64, %e: f32) -> f64 cc "c" [n
     ret %s4
 }
 
-func @make_hfa4f(%out: retbuf(@Hfa4f), %a: f32, %b: f32, %c: f32, %d: f32) -> void cc "c" [nounwind] {
+func @make_hfa4f(%out: retbuf(@Hfa4f), %a: f32, %b: f32, %c: f32, %d: f32) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Hfa4f, %out, 0
     %p1 = field_ptr @Hfa4f, %out, 1
@@ -59,7 +59,7 @@ func @make_hfa4f(%out: retbuf(@Hfa4f), %a: f32, %b: f32, %c: f32, %d: f32) -> vo
     ret
 }
 
-func @sum_hfa4f(%tag: f32, %x: f64, %h: byval(@Hfa4f)) -> f32 cc "c" [nounwind] {
+func @sum_hfa4f(%tag: f32, %x: f64, %h: byval(@Hfa4f)) -> f32 cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Hfa4f, %h, 0
     %p1 = field_ptr @Hfa4f, %h, 1
@@ -78,7 +78,7 @@ func @sum_hfa4f(%tag: f32, %x: f64, %h: byval(@Hfa4f)) -> f32 cc "c" [nounwind] 
     ret %r
 }
 
-func @make_hfa3d(%out: retbuf(@Hfa3d), %a: f64, %b: f64, %c: f64) -> void cc "c" [nounwind] {
+func @make_hfa3d(%out: retbuf(@Hfa3d), %a: f64, %b: f64, %c: f64) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Hfa3d, %out, 0
     %p1 = field_ptr @Hfa3d, %out, 1
@@ -89,7 +89,7 @@ func @make_hfa3d(%out: retbuf(@Hfa3d), %a: f64, %b: f64, %c: f64) -> void cc "c"
     ret
 }
 
-func @sum_hfa3d(%h: byval(@Hfa3d)) -> f64 cc "c" [nounwind] {
+func @sum_hfa3d(%h: byval(@Hfa3d)) -> f64 cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Hfa3d, %h, 0
     %p1 = field_ptr @Hfa3d, %h, 1
@@ -102,7 +102,7 @@ func @sum_hfa3d(%h: byval(@Hfa3d)) -> f64 cc "c" [nounwind] {
     ret %r
 }
 
-func @make_small3(%out: retbuf(@Small3), %a: i8, %b: i16) -> void cc "c" [nounwind] {
+func @make_small3(%out: retbuf(@Small3), %a: i8, %b: i16) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Small3, %out, 0
     %p1 = field_ptr @Small3, %out, 1
@@ -112,7 +112,7 @@ func @make_small3(%out: retbuf(@Small3), %a: i8, %b: i16) -> void cc "c" [nounwi
 }
 
 // Mid12 (3 words) after 2 GP args -> splits r2, r3 + stack!
-func @eval_mid12(%k0: i32, %k1: i32, %m: byval(@Mid12)) -> i32 cc "c" [nounwind] {
+func @eval_mid12(%k0: i32, %k1: i32, %m: byval(@Mid12)) -> i32 cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Mid12, %m, 0
     %p1 = field_ptr @Mid12, %m, 1
@@ -127,7 +127,7 @@ func @eval_mid12(%k0: i32, %k1: i32, %m: byval(@Mid12)) -> i32 cc "c" [nounwind]
     ret %r
 }
 
-func @make_big24(%out: retbuf(@Big24), %v: i32) -> void cc "c" [nounwind] {
+func @make_big24(%out: retbuf(@Big24), %v: i32) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Big24, %out, 0
     %p1 = field_ptr @Big24, %out, 1
@@ -149,7 +149,7 @@ func @make_big24(%out: retbuf(@Big24), %v: i32) -> void cc "c" [nounwind] {
     ret
 }
 
-func @sum_big24(%b: byval(@Big24)) -> i32 cc "c" [nounwind] {
+func @sum_big24(%b: byval(@Big24)) -> i32 cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Big24, %b, 0
     %p1 = field_ptr @Big24, %b, 1
@@ -172,7 +172,7 @@ func @sum_big24(%b: byval(@Big24)) -> i32 cc "c" [nounwind] {
 }
 
 // i64 even-reg alignment: %t in r0, %x in r2:r3, %y on 8B stack!
-func @i64_align_test(%t: i32, %x: i64, %y: i64) -> i64 cc "c" [nounwind] {
+func @i64_align_test(%t: i32, %x: i64, %y: i64) -> i64 cc "c" nounwind {
 .entry:
     %t64 = zext.i64 %t
     %s1 = add.i64 %x, %y
@@ -180,7 +180,7 @@ func @i64_align_test(%t: i32, %x: i64, %y: i64) -> i64 cc "c" [nounwind] {
     ret %r
 }
 
-func @dense_sw(%x: i32) -> i32 cc "c" [nounwind] {
+func @dense_sw(%x: i32) -> i32 cc "c" nounwind {
 .entry:
     switch.i32 %x, default .def [
         10 -> .c10,
@@ -203,7 +203,7 @@ func @dense_sw(%x: i32) -> i32 cc "c" [nounwind] {
     ret -1
 }
 
-func @sum_va_mixed(%tag: i32, ...) -> i32 cc "c" [nounwind] {
+func @sum_va_mixed(%tag: i32, ...) -> i32 cc "c" nounwind {
 .entry:
     %ap = alloca.ptr 4, align 4
     va_start %ap
@@ -221,7 +221,7 @@ func @sum_va_mixed(%tag: i32, ...) -> i32 cc "c" [nounwind] {
     ret %r
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // 1. Hardware sdiv/udiv, umull/smull, clz, ctz, popcnt, bswap
     %q = div_s.i32 -100000, 7        // -14285
@@ -304,7 +304,7 @@ export func @main() -> i32 cc "c" [nounwind] {
 
 .t6:
     // 6. Thumb interworking function pointers (const.ptr & global table)
-    %tbl = const.ptr @fn_tbl
+    %tbl = addr @fn_tbl
     %f0 = load.ptr %tbl, align 4
     %tbl4 = ptr_add.i32 %tbl, 4
     %f1 = load.ptr %tbl4, align 4

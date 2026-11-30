@@ -55,7 +55,7 @@ static uint8_t m68k_val_width(PirType ty) {
             case PIR_SCALAR_F64: return 8u;
             case PIR_SCALAR_I32: case PIR_SCALAR_F32: case PIR_SCALAR_PTR:
             case PIR_SCALAR_VOID: case PIR_SCALAR_I64: case PIR_SCALAR_I128:
-            case PIR_SCALAR_VALIST:
+            case PIR_SCALAR_IPTR: case PIR_SCALAR_F16: case PIR_SCALAR_VALIST:
                 return 4u;
         }
     }
@@ -157,6 +157,13 @@ static MVReg mat_op(M68kISelCtx *c, const PirOperand *op, uint32_t loc) {
             emit_sym_addr(c, r, op->u.sym.name, op->u.sym.offset, loc);
             return r;
         }
+        case PIR_OPER_UNDEF: {
+            PirOperand z = *op;
+            memset(&z.u, 0, sizeof(z.u));
+            z.kind = (op->type.kind == PIR_TYPE_SCALAR && pir_scalar_is_float(op->type.u.scalar))
+                     ? PIR_OPER_IMM_FLOAT : PIR_OPER_IMM_INT;
+            return mat_op(c, &z, loc);
+        }
         case PIR_OPER_INVOKE_RET:
         case PIR_OPER_INVOKE_EXN:
             break;
@@ -226,14 +233,14 @@ static uint64_t m68k_plan_stack_args(uint32_t n, uint32_t fixed_n, bool is_varia
                                      const uint8_t *widths, const bool *is_fp,
                                      const uint64_t *byval_sz, const bool *no_f32_prom,
                                      int64_t *out_off, uint64_t *out_sz) {
+    (void)fixed_n; (void)is_variadic; (void)no_f32_prom;
     uint64_t off = 0u;
     for (uint32_t i = 0u; i < n; ++i) {
-        bool is_va = is_variadic && (i >= fixed_n);
         uint64_t sz = 4u;
         if (byval_sz && byval_sz[i] > 0u) {
             sz = (byval_sz[i] + 3u) & ~UINT64_C(3);
             if (sz == 0u) sz = 4u;
-        } else if (is_fp[i] && (widths[i] == 8u || (is_va && !(no_f32_prom && no_f32_prom[i])))) {
+        } else if (is_fp[i] && widths[i] == 8u) {
             sz = 8u;
         } else {
             sz = 4u;
@@ -306,7 +313,7 @@ static void isel_call(M68kISelCtx *c, const PirInst *inst, uint32_t loc) {
         arg_v[i]   = mat_op(c, aop, loc);
         arg_fp[i]  = m68k_is_fp_type(aop->type);
         arg_w[i]   = m68k_val_width(aop->type);
-        no_f32p[i] = aop->call_no_f32_promote;
+        no_f32p[i] = false;
 
         uint32_t pi = is_multi_ret ? (i + 1u) : i;
         if (callee_params && pi < callee_param_count && callee_params[pi].abi_byval_size > 0u) {
@@ -314,16 +321,6 @@ static void isel_call(M68kISelCtx *c, const PirInst *inst, uint32_t loc) {
         }
         if (aop->call_byval_size > 0u) {
             byval_sz[i] = aop->call_byval_size;
-        }
-
-        /* C variadic default promotion: f32 -> f64 */
-        if (is_variadic && i >= eff_fixed && arg_fp[i] && arg_w[i] == 4u && !no_f32p[i]) {
-            MVReg dv = new_fp(c, 8u);
-            MInst cv = minst_make(MI_T2_FCVT_F2F, 8u, loc);
-            cv.op_count = 2u; cv.ops[0] = mop_vreg_def(dv); cv.ops[1] = mop_vreg_use(arg_v[i]);
-            emit(c, cv);
-            arg_v[i] = dv;
-            arg_w[i] = 8u;
         }
 
         /* Extend i8/i16 args to 32-bit stack slot (default zeroext unless signext). */
@@ -1020,7 +1017,8 @@ static void isel_inst(M68kISelCtx *c, const PirInst *inst) {
         }
 
         case PIR_OP_PTRTOINT:
-        case PIR_OP_INTTOPTR: {
+        case PIR_OP_INTTOPTR:
+        case PIR_OP_ADDRSPACECAST: {
             MVReg src = mat_op(c, &inst->operands[0], loc);
             emit_copy(c, dst, src, 4u, loc);
             break;
@@ -1295,6 +1293,11 @@ static void isel_inst(M68kISelCtx *c, const PirInst *inst) {
             break;
         }
 
+        case PIR_OP_ASSUME:
+        case PIR_OP_DBG_DECLARE:
+        case PIR_OP_DBG_VALUE:
+            break;
+
         case PIR_OP_UNREACHABLE:
         case PIR_OP_TRAP:
             emit(c, minst_make(MI_T2_TRAP, 4u, loc));
@@ -1311,7 +1314,14 @@ static void isel_inst(M68kISelCtx *c, const PirInst *inst) {
         case PIR_OP_MEMCPY: case PIR_OP_MEMMOVE: case PIR_OP_MEMSET:
         case PIR_OP_FIELD_PTR: case PIR_OP_ELEM_PTR:
         case PIR_OP_VA_ARG_BUF:
-        case PIR_OP_INVOKE: case PIR_OP_INVOKE_INDIRECT: case PIR_OP_RESUME:
+        case PIR_OP_INVOKE: case PIR_OP_INVOKE_INDIRECT: case PIR_OP_TRAP_IF: case PIR_OP_TAILCALL: case PIR_OP_TAILCALL_INDIRECT:
+        case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
+        case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
+        case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U: case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
+        case PIR_OP_ROTL: case PIR_OP_ROTR: case PIR_OP_BITREV:
+        case PIR_OP_FABS: case PIR_OP_FMIN: case PIR_OP_FMAX: case PIR_OP_FSQRT: case PIR_OP_FMA:
+        case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
+        case PIR_OP_RESUME:
             pir_diag_error(c->diag, inst->src_line, 0u,
                            "m68k backend: unexpected non-LIR opcode %u", (unsigned)inst->op);
             c->ok = false;

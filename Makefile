@@ -9,7 +9,7 @@ WARN      := -Wall -Wextra -Werror -Wswitch-enum -Wconversion \
 OPT       ?= -O2
 DBG       := -g
 CFLAGS    := $(STD) $(WARN) $(OPT) $(DBG) -Isrc
-LDFLAGS   :=
+LDFLAGS   := -lm
 
 SAN_FLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g -DPIR_VERIFY_ALL=1
 

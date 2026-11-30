@@ -917,6 +917,8 @@ static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t f
                 case PIR_RMW_AND:  fprintf(out, "\tand %%g2, %s, %%g3\n", vn); break;
                 case PIR_RMW_OR:   fprintf(out, "\tor %%g2, %s, %%g3\n", vn); break;
                 case PIR_RMW_XOR:  fprintf(out, "\txor %%g2, %s, %%g3\n", vn); break;
+                case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
+                case PIR_RMW_MAX_S: case PIR_RMW_MAX_U: break;
             }
             fprintf(out, "\t%s %%g3, [%s]\n", smn, pn);
             fprintf(out, "\tstbar\n");

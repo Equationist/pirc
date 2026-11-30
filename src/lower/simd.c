@@ -129,7 +129,7 @@ static void set_simd_sret_cabi(const PirTargetSpec *target, PirCallingConv cc,
             split_spec(orig_ret_ty.u.vec, 128u, &pty, &cnt);
             cabi_ret->kind      = PIR_CABI_RET_MULTI_REG;
             cabi_ret->reg_count = cnt;
-            for (uint32_t k = 0u; k < cnt && k < 4u; ++k) {
+            for (uint32_t k = 0u; k < cnt && k < 8u; ++k) {
                 cabi_ret->regs[k] = pty;
             }
             cabi_ret->agg_size  = 32u;
@@ -222,6 +222,7 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
 
             PirType orig_ret = fn->ret_type;
             fn->ret_type = tvoid;
+            fn->attrs &= ~(uint32_t)PIR_FATTR_READONLY;
             set_simd_sret_cabi(target, fn->cc, orig_ret, &fn->cabi_ret);
         }
         for (uint32_t i = 0u; i < fn->param_count; ++i) {
@@ -882,11 +883,14 @@ bool pir_legalize_simd(PirModule *mod, const PirTargetSpec *target, PirDiag *dia
     }
     uint16_t max_bits = target->caps.max_simd_bits;
     for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
-        if (mod->funcs.data[fi].is_defined) {
+        if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
             if (!legalize_simd_func(mod, target, fi, diag)) {
                 return false;
             }
         } else {
+            if (needs_split(mod->funcs.data[fi].ret_type, max_bits)) {
+                mod->funcs.data[fi].attrs &= ~(uint32_t)PIR_FATTR_READONLY;
+            }
             split_simd_decl(mod, target, mod->funcs.data[fi].cc,
                             &mod->funcs.data[fi].params, &mod->funcs.data[fi].param_count,
                             &mod->funcs.data[fi].ret_type, &mod->funcs.data[fi].cabi_ret,
@@ -894,6 +898,9 @@ bool pir_legalize_simd(PirModule *mod, const PirTargetSpec *target, PirDiag *dia
         }
     }
     for (uint32_t si = 0u; si < mod->sigs.len; ++si) {
+        if (needs_split(mod->sigs.data[si].ret_type, max_bits)) {
+            mod->sigs.data[si].attrs &= ~(uint32_t)PIR_FATTR_READONLY;
+        }
         split_simd_decl(mod, target, mod->sigs.data[si].cc,
                         &mod->sigs.data[si].params, &mod->sigs.data[si].param_count,
                         &mod->sigs.data[si].ret_type, &mod->sigs.data[si].cabi_ret,

@@ -22,12 +22,12 @@ type @PtrSt    = { i8, ptr }
 @g_str  = data align 1 { "ppc32-be", 0 }
 @g_fmt  = data align 1 { "BE:%s:%d:%lld:%.2f\n", 0 }
 
-extern func @malloc(%n: i32) -> ptr cc "c" [nounwind]
-extern func @calloc(%n: i32, %s: i32) -> ptr cc "c" [nounwind]
-extern func @realloc(%p: ptr, %n: i32) -> ptr cc "c" [nounwind]
-extern func @free(%p: ptr) -> void cc "c" [nounwind]
-extern func @strlen(%s: ptr) -> i32 cc "c" [nounwind]
-extern func @printf(%fmt: ptr, ...) -> i32 cc "c" [nounwind]
+extern func @malloc(%n: i32) -> ptr cc "c" nounwind
+extern func @calloc(%n: i32, %s: i32) -> ptr cc "c" nounwind
+extern func @realloc(%p: ptr, %n: i32) -> ptr cc "c" nounwind
+extern func @free(%p: ptr) -> void cc "c" nounwind
+extern func @strlen(%s: ptr) -> i32 cc "c" nounwind
+extern func @printf(%fmt: ptr, ...) -> i32 cc "c" nounwind
 
 func @add_i64_align(%tag: i32, %a: i64, %b: i64) -> i64 cc "c" nounwind {
 .entry:

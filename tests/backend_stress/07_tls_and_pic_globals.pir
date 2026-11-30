@@ -9,13 +9,13 @@ target "aarch64-apple-darwin"
 @g_ptr_off = data align 8 { ptr @g_data + 1 }
 @t_slot    = tls i64 = 13, align 8
 
-weak func @weak_helper(%x: i32) -> i32 cc "c" [nounwind] {
+weak func @weak_helper(%x: i32) -> i32 cc "c" nounwind {
 .entry:
     %r = mul.i32 %x, 2
     ret %r
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // Hold 6 live GP values across Darwin TLS TLV thunk materialization & call
     %k0 = const.i64 1

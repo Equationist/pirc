@@ -6,11 +6,11 @@ type @Small4 = { i8, i16 }
 type @Mid12  = { i32, i32, i32 }
 type @PairD  = { f64, f64 }
 
-extern func @c_mix_fp(%a: f32, %b: f64, %c: f32, %d: f64) -> f64 cc "c" [nounwind]
-extern func @c_make_mid12(%out: retbuf(@Mid12), %x: i32, %y: i32, %z: i32) -> void cc "c" [nounwind]
-extern func @c_sum_va(%tag: i32, ...) -> i32 cc "c" [nounwind]
+extern func @c_mix_fp(%a: f32, %b: f64, %c: f32, %d: f64) -> f64 cc "c" nounwind
+extern func @c_make_mid12(%out: retbuf(@Mid12), %x: i32, %y: i32, %z: i32) -> void cc "c" nounwind
+extern func @c_sum_va(%tag: i32, ...) -> i32 cc "c" nounwind
 
-export func @pir_mix_fp(%a: f32, %b: f64, %c: f32, %d: f64) -> f64 cc "c" [nounwind] {
+export func @pir_mix_fp(%a: f32, %b: f64, %c: f32, %d: f64) -> f64 cc "c" nounwind {
 .entry:
     %ad = fpext.f64 %a
     %cd = fpext.f64 %c
@@ -20,7 +20,7 @@ export func @pir_mix_fp(%a: f32, %b: f64, %c: f32, %d: f64) -> f64 cc "c" [nounw
     ret %s3
 }
 
-export func @pir_make_small4(%out: retbuf(@Small4), %a: i8, %b: i16) -> void cc "c" [nounwind] {
+export func @pir_make_small4(%out: retbuf(@Small4), %a: i8, %b: i16) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Small4, %out, 0
     %p1 = field_ptr @Small4, %out, 1
@@ -29,7 +29,7 @@ export func @pir_make_small4(%out: retbuf(@Small4), %a: i8, %b: i16) -> void cc 
     ret
 }
 
-export func @pir_make_mid12(%out: retbuf(@Mid12), %x: i32, %y: i32, %z: i32) -> void cc "c" [nounwind] {
+export func @pir_make_mid12(%out: retbuf(@Mid12), %x: i32, %y: i32, %z: i32) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Mid12, %out, 0
     %p1 = field_ptr @Mid12, %out, 1
@@ -40,7 +40,7 @@ export func @pir_make_mid12(%out: retbuf(@Mid12), %x: i32, %y: i32, %z: i32) -> 
     ret
 }
 
-export func @pir_eval_mid12(%k0: i32, %k1: i32, %m: byval(@Mid12)) -> i32 cc "c" [nounwind] {
+export func @pir_eval_mid12(%k0: i32, %k1: i32, %m: byval(@Mid12)) -> i32 cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Mid12, %m, 0
     %p1 = field_ptr @Mid12, %m, 1
@@ -55,7 +55,7 @@ export func @pir_eval_mid12(%k0: i32, %k1: i32, %m: byval(@Mid12)) -> i32 cc "c"
     ret %r
 }
 
-export func @pir_make_paird(%out: retbuf(@PairD), %x: f64, %y: f64) -> void cc "c" [nounwind] {
+export func @pir_make_paird(%out: retbuf(@PairD), %x: f64, %y: f64) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @PairD, %out, 0
     %p1 = field_ptr @PairD, %out, 1
@@ -64,7 +64,7 @@ export func @pir_make_paird(%out: retbuf(@PairD), %x: f64, %y: f64) -> void cc "
     ret
 }
 
-export func @pir_i64_align(%t: i32, %x: i64, %y: i64) -> i64 cc "c" [nounwind] {
+export func @pir_i64_align(%t: i32, %x: i64, %y: i64) -> i64 cc "c" nounwind {
 .entry:
     %t64 = zext.i64 %t
     %s1 = add.i64 %x, %y
@@ -72,7 +72,7 @@ export func @pir_i64_align(%t: i32, %x: i64, %y: i64) -> i64 cc "c" [nounwind] {
     ret %r
 }
 
-export func @pir_run_checks() -> i32 cc "c" [nounwind] {
+export func @pir_run_checks() -> i32 cc "c" nounwind {
 .entry:
     %r1 = call @c_mix_fp(2.5, 3.25, 4.5, 5.75) // 16.0
     %ok1 = fcmp_oeq.f64 %r1, 16.0

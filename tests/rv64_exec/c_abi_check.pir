@@ -6,20 +6,20 @@ type @MixFI   = { f32, i32 }
 type @PairI64 = { i64, i64 }
 type @Big24   = { i64, i64, i64 }
 
-extern func @c_sum_many(%g0: i64, %g1: i64, %g2: i64, %g3: i64, %g4: i64, %g5: i64, %g6: i64, %g7: i64, %g8: i64, %g9: i64, %f0: f64, %f1: f64, %f2: f64, %f3: f64, %f4: f64, %f5: f64, %f6: f64, %f7: f64, %f8: f64, %f9: f64) -> i64 cc "c" [nounwind]
-extern func @c_ret_pair_f64(%out: retbuf(@PairF64), %in: byval(@PairF64)) -> void cc "c" [nounwind]
-extern func @c_ret_mix_di(%out: retbuf(@MixDI), %in: byval(@MixDI)) -> void cc "c" [nounwind]
-extern func @c_ret_mix_fi(%out: retbuf(@MixFI), %in: byval(@MixFI)) -> void cc "c" [nounwind]
-extern func @c_ret_pair_i64(%out: retbuf(@PairI64), %in: byval(@PairI64)) -> void cc "c" [nounwind]
-extern func @c_ret_big24(%out: retbuf(@Big24), %in: byval(@Big24)) -> void cc "c" [nounwind]
-extern func @c_i128_align(%tag: i32, %x: i128) -> i128 cc "c" [nounwind]
-extern func @c_variadic_mix(%tag: i32, ...) -> i64 cc "c" [nounwind]
-extern func @c_split_a7_stack(%g0: i64, %g1: i64, %g2: i64, %g3: i64, %g4: i64, %g5: i64, %g6: i64, %sp: byval(@PairI64)) -> i64 cc "c" [nounwind]
-extern func @run_c_calls_pir() -> i32 cc "c" [nounwind]
+extern func @c_sum_many(%g0: i64, %g1: i64, %g2: i64, %g3: i64, %g4: i64, %g5: i64, %g6: i64, %g7: i64, %g8: i64, %g9: i64, %f0: f64, %f1: f64, %f2: f64, %f3: f64, %f4: f64, %f5: f64, %f6: f64, %f7: f64, %f8: f64, %f9: f64) -> i64 cc "c" nounwind
+extern func @c_ret_pair_f64(%out: retbuf(@PairF64), %in: byval(@PairF64)) -> void cc "c" nounwind
+extern func @c_ret_mix_di(%out: retbuf(@MixDI), %in: byval(@MixDI)) -> void cc "c" nounwind
+extern func @c_ret_mix_fi(%out: retbuf(@MixFI), %in: byval(@MixFI)) -> void cc "c" nounwind
+extern func @c_ret_pair_i64(%out: retbuf(@PairI64), %in: byval(@PairI64)) -> void cc "c" nounwind
+extern func @c_ret_big24(%out: retbuf(@Big24), %in: byval(@Big24)) -> void cc "c" nounwind
+extern func @c_i128_align(%tag: i32, %x: i128) -> i128 cc "c" nounwind
+extern func @c_variadic_mix(%tag: i32, ...) -> i64 cc "c" nounwind
+extern func @c_split_a7_stack(%g0: i64, %g1: i64, %g2: i64, %g3: i64, %g4: i64, %g5: i64, %g6: i64, %sp: byval(@PairI64)) -> i64 cc "c" nounwind
+extern func @run_c_calls_pir() -> i32 cc "c" nounwind
 
 // --- PIR functions exported to C ---
 
-export func @pir_mix_di(%out: retbuf(@MixDI), %in: byval(@MixDI)) -> void cc "c" [nounwind] {
+export func @pir_mix_di(%out: retbuf(@MixDI), %in: byval(@MixDI)) -> void cc "c" nounwind {
 .entry:
     %fd = field_ptr @MixDI, %in, 0
     %fi = field_ptr @MixDI, %in, 1
@@ -34,7 +34,7 @@ export func @pir_mix_di(%out: retbuf(@MixDI), %in: byval(@MixDI)) -> void cc "c"
     ret
 }
 
-export func @pir_pair_f64(%out: retbuf(@PairF64), %in: byval(@PairF64)) -> void cc "c" [nounwind] {
+export func @pir_pair_f64(%out: retbuf(@PairF64), %in: byval(@PairF64)) -> void cc "c" nounwind {
 .entry:
     %f0 = field_ptr @PairF64, %in, 0
     %f1 = field_ptr @PairF64, %in, 1
@@ -49,7 +49,7 @@ export func @pir_pair_f64(%out: retbuf(@PairF64), %in: byval(@PairF64)) -> void 
     ret
 }
 
-export func @pir_big24(%out: retbuf(@Big24), %in: byval(@Big24)) -> void cc "c" [nounwind] {
+export func @pir_big24(%out: retbuf(@Big24), %in: byval(@Big24)) -> void cc "c" nounwind {
 .entry:
     %f0 = field_ptr @Big24, %in, 0
     %f1 = field_ptr @Big24, %in, 1
@@ -69,7 +69,7 @@ export func @pir_big24(%out: retbuf(@Big24), %in: byval(@Big24)) -> void cc "c" 
     ret
 }
 
-export func @pir_i128_align(%tag: i32, %x: i128) -> i128 cc "c" [nounwind] {
+export func @pir_i128_align(%tag: i32, %x: i128) -> i128 cc "c" nounwind {
 .entry:
     %x2 = add.i128 %x, %x [wrap]
     %t  = sext.i128 %tag
@@ -77,7 +77,7 @@ export func @pir_i128_align(%tag: i32, %x: i128) -> i128 cc "c" [nounwind] {
     ret %r
 }
 
-export func @pir_split_a7_stack(%g0: i64, %g1: i64, %g2: i64, %g3: i64, %g4: i64, %g5: i64, %g6: i64, %sp: byval(@PairI64)) -> i64 cc "c" [nounwind] {
+export func @pir_split_a7_stack(%g0: i64, %g1: i64, %g2: i64, %g3: i64, %g4: i64, %g5: i64, %g6: i64, %sp: byval(@PairI64)) -> i64 cc "c" nounwind {
 .entry:
     %fa = field_ptr @PairI64, %sp, 0
     %fb = field_ptr @PairI64, %sp, 1
@@ -96,7 +96,7 @@ export func @pir_split_a7_stack(%g0: i64, %g1: i64, %g2: i64, %g3: i64, %g4: i64
     ret %s7
 }
 
-export func @pir_variadic_sum(%tag: i32, ...) -> i64 cc "c" [nounwind] {
+export func @pir_variadic_sum(%tag: i32, ...) -> i64 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -119,7 +119,7 @@ export func @pir_variadic_sum(%tag: i32, ...) -> i64 cc "c" [nounwind] {
     ret %s4
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // 1. 10 GP + 10 FP args (spills both GP and FP to stack)
     %r1 = call @c_sum_many(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0)

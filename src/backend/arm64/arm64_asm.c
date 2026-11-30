@@ -17,10 +17,12 @@
  * ========================================================================= */
 
 typedef struct {
-    PirAsmBaseCtx   base;
-    uint32_t        local_seq; /* Unique counter for LL/SC loop labels */
-    const uint32_t *blk_redir; /* Empty jump-only trampoline redirection */
-    bool            need_branch_relax; /* Relax 19-bit b.cond/cbz/cbnz when fn > 512 KiB */
+    PirAsmBaseCtx      base;
+    uint32_t           local_seq; /* Unique counter for LL/SC loop labels */
+    const uint32_t    *blk_redir; /* Empty jump-only trampoline redirection */
+    bool               need_branch_relax; /* Relax 19-bit b.cond/cbz/cbnz when fn > 512 KiB */
+    bool               need_uw_tbl;
+    PIR_VEC(uint32_t)  uw_lpads;  /* Landing-pad IDs for --unwind=table LSDA */
 } A64AsmCtx;
 
 static uint32_t redir_blk(const A64AsmCtx *ctx, uint32_t bid) {
@@ -451,6 +453,7 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_A64_SYM_ADDR: {
             fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, 8u);
             const char *name = ins->ops[1].u.sym.name;
+            if (name && strncmp(name, "__pir_lsda_", 11) == 0) ctx->need_uw_tbl = true;
             bool use_got     = ins->ops[1].u.sym.use_got;
             if (pir_asm_is_macho(target)) {
                 if (use_got) {
@@ -551,6 +554,8 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                 case PIR_RMW_OR:   fprintf(out, "\torr %s, %s, %s\n", t1, r0, r2); break;
                 case PIR_RMW_XOR:  fprintf(out, "\teor %s, %s, %s\n", t1, r0, r2); break;
                 case PIR_RMW_XCHG: fprintf(out, "\tmov %s, %s\n", t1, r2); break;
+                case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
+                case PIR_RMW_MAX_S: case PIR_RMW_MAX_U: break;
             }
             fprintf(out, "\t%s%s w17, %s, [%s]\n", stm, sfx, t1, r1);
             fprintf(out, "\tcbnz w17, %sARM_%u_%u\n", lp, mf->fn_index, seq);
@@ -611,10 +616,13 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             fprintf(out, "\tfmov %s, %s\n", r0, r1);
             return;
 
-        case MI_A64_FADD: case MI_A64_FSUB: case MI_A64_FMUL: case MI_A64_FDIV: {
-            const char *m = (ins->op == MI_A64_FADD) ? "fadd"
-                          : (ins->op == MI_A64_FSUB) ? "fsub"
-                          : (ins->op == MI_A64_FMUL) ? "fmul" : "fdiv";
+        case MI_A64_FADD: case MI_A64_FSUB: case MI_A64_FMUL: case MI_A64_FDIV:
+        case MI_A64_FMINNM: case MI_A64_FMAXNM: {
+            const char *m = (ins->op == MI_A64_FADD)   ? "fadd"
+                          : (ins->op == MI_A64_FSUB)   ? "fsub"
+                          : (ins->op == MI_A64_FMUL)   ? "fmul"
+                          : (ins->op == MI_A64_FDIV)   ? "fdiv"
+                          : (ins->op == MI_A64_FMINNM) ? "fminnm" : "fmaxnm";
             fmt_fp(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
             fmt_fp(r1, sizeof(r1), ins->ops[1].u.preg, ins->width);
             fmt_fp(r2, sizeof(r2), ins->ops[2].u.preg, ins->width);
@@ -622,11 +630,28 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             return;
         }
 
+        case MI_A64_FMADD: {
+            fmt_fp(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
+            fmt_fp(r1, sizeof(r1), ins->ops[1].u.preg, ins->width);
+            fmt_fp(r2, sizeof(r2), ins->ops[2].u.preg, ins->width);
+            fmt_fp(r3, sizeof(r3), ins->ops[3].u.preg, ins->width);
+            fprintf(out, "\tfmadd %s, %s, %s, %s\n", r0, r1, r2, r3);
+            return;
+        }
+
         case MI_A64_FNEG:
         case MI_A64_FABS:
-        case MI_A64_FSQRT: {
-            const char *m = (ins->op == MI_A64_FNEG) ? "fneg"
-                          : (ins->op == MI_A64_FABS) ? "fabs" : "fsqrt";
+        case MI_A64_FSQRT:
+        case MI_A64_FRINTM:
+        case MI_A64_FRINTP:
+        case MI_A64_FRINTZ:
+        case MI_A64_FRINTA: {
+            const char *m = (ins->op == MI_A64_FNEG)   ? "fneg"
+                          : (ins->op == MI_A64_FABS)   ? "fabs"
+                          : (ins->op == MI_A64_FSQRT)  ? "fsqrt"
+                          : (ins->op == MI_A64_FRINTM) ? "frintm"
+                          : (ins->op == MI_A64_FRINTP) ? "frintp"
+                          : (ins->op == MI_A64_FRINTZ) ? "frintz" : "frinta";
             fmt_fp(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
             fmt_fp(r1, sizeof(r1), ins->ops[1].u.preg, ins->width);
             fprintf(out, "\t%s %s, %s\n", m, r0, r1);
@@ -800,6 +825,16 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_A64_BL:
+            if (ins->aux_id > 0u) {
+                uint32_t sid = ctx->uw_lpads.len;
+                PIR_VEC_PUSH(&ctx->uw_lpads, ins->aux_id);
+                fprintf(out, "%sUWB_%u_%u:\n", lp, mf->fn_index, sid);
+                fputs("\tbl ", out);
+                a64_emit_sym(out, target, ins->ops[0].u.sym.name);
+                fputc('\n', out);
+                fprintf(out, "%sUWE_%u_%u:\n", lp, mf->fn_index, sid);
+                return;
+            }
             fputs("\tbl ", out);
             a64_emit_sym(out, target, ins->ops[0].u.sym.name);
             fputc('\n', out);
@@ -807,7 +842,25 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_A64_BLR:
             fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, 8u);
+            if (ins->aux_id > 0u) {
+                uint32_t sid = ctx->uw_lpads.len;
+                PIR_VEC_PUSH(&ctx->uw_lpads, ins->aux_id);
+                fprintf(out, "%sUWB_%u_%u:\n\tblr %s\n%sUWE_%u_%u:\n",
+                        lp, mf->fn_index, sid, r0, lp, mf->fn_index, sid);
+                return;
+            }
             fprintf(out, "\tblr %s\n", r0);
+            return;
+
+        case MI_A64_TAIL_B:
+            fputs("\tb ", out);
+            a64_emit_sym(out, target, ins->ops[0].u.sym.name);
+            fputc('\n', out);
+            return;
+
+        case MI_A64_TAIL_BR:
+            fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, 8u);
+            fprintf(out, "\tbr %s\n", r0);
             return;
 
         case MI_A64_SWITCH_TBL: {
@@ -962,6 +1015,19 @@ static bool a64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
 
     /* Emit PC-relative switch jump tables right after function in __TEXT (zero absolute relocs!). */
     pir_asm_emit_jtables(out, target, mf, blk_redir);
+
+    if (ctx->need_uw_tbl || ctx->uw_lpads.len > 0u) {
+        fputs("\t.p2align 2\n", out);
+        fprintf(out, "%sUW_%u:\n", lp, mf->fn_index);
+        fprintf(out, "\t.long %u\n", ctx->uw_lpads.len);
+        for (uint32_t u = 0u; u < ctx->uw_lpads.len; ++u) {
+            fprintf(out, "\t.long %sUWB_%u_%u - %sUW_%u\n", lp, mf->fn_index, u, lp, mf->fn_index);
+            fprintf(out, "\t.long %sUWE_%u_%u - %sUW_%u\n", lp, mf->fn_index, u, lp, mf->fn_index);
+            fprintf(out, "\t.long %u\n", ctx->uw_lpads.data[u]);
+        }
+        PIR_VEC_FREE(&ctx->uw_lpads);
+        ctx->need_uw_tbl = false;
+    }
 
     ctx->blk_redir = NULL;
     free(blk_redir);

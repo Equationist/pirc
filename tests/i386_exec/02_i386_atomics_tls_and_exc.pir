@@ -4,7 +4,7 @@ target "i386-unknown-elf"
 @tls_zero = tls i32 = zeroinit, align 4
 @exn_tok  = global i32 = 0x5678, align 4
 
-func @test_atomics() -> i32 [nounwind] {
+func @test_atomics() -> i32 nounwind {
 .entry:
     %buf = alloca.ptr 16, align 8
     store.i32 0x04030201, %buf, align 4
@@ -72,7 +72,7 @@ func @test_atomics() -> i32 [nounwind] {
     ret %res
 }
 
-func @test_tls() -> i32 [nounwind] {
+func @test_tls() -> i32 nounwind {
 .entry:
     %p0 = addr @tls_init
     %p1 = addr @tls_zero
@@ -85,7 +85,7 @@ func @test_tls() -> i32 [nounwind] {
     ret %r
 }
 
-func @test_fcmp_all(%a: f64, %b: f64) -> i32 [nounwind] {
+func @test_fcmp_all(%a: f64, %b: f64) -> i32 nounwind {
 .entry:
     %c0  = fcmp_oeq.f64 %a, %b
     %c1  = fcmp_one.f64 %a, %b
@@ -148,7 +148,7 @@ func @throw_helper(%do_throw: i32) -> i32 {
     ret 777
 }
 
-func @test_exc_preserve(%g1: i32, %g2: i32, %g3: i32) -> i32 [nounwind] {
+func @test_exc_preserve(%g1: i32, %g2: i32, %g3: i32) -> i32 nounwind {
 .entry:
     invoke @throw_helper(1) then .normal(ret) unwind .caught(exn)
 .normal(%v: i32):
@@ -161,7 +161,7 @@ func @test_exc_preserve(%g1: i32, %g2: i32, %g3: i32) -> i32 [nounwind] {
     ret %s2
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %r0  = call @test_atomics()
     %r1  = call @test_tls()

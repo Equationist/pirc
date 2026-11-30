@@ -17,7 +17,7 @@ export func @checked_double(%out: retbuf(@Point), %in: byval(@Point)) -> void cc
     br %bad, .do_throw, .do_ok
 
 .do_throw:
-    %ep = const.ptr @g_err
+    %ep = addr @g_err
     resume %ep
 
 .do_ok:

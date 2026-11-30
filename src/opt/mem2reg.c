@@ -20,6 +20,7 @@ typedef struct {
     bool        has_type;
     bool        promotable;
     PirValueId  zero_val;
+    PirDbgId    dbg_var;
 } Mem2RegSlot;
 
 static uint32_t min_type_bytes(PirType ty, uint8_t ptr_bytes) {
@@ -195,16 +196,44 @@ static void rename_block(RenameCtx *ctx, PirBlockId root_b) {
             }
 
             PirInstIdVec new_insts = {NULL, 0u, 0u};
+            /* Emit dbg_value bindings for any promoted block parameters at block entry. */
+            for (uint32_t s = 0u; s < ctx->nslots; ++s) {
+                PirValueId pv = ctx->phi_param[(size_t)s * ctx->fn->blocks.len + b];
+                if (pv != PIR_INVALID_ID && ctx->slots[s].dbg_var != PIR_INVALID_ID) {
+                    PirInst dv = pir_make_inst(PIR_OP_DBG_VALUE, pir_type_scalar(PIR_SCALAR_VOID),
+                                               ctx->fn->blocks.data[b].src_line, 0u);
+                    dv.dbg_var = ctx->slots[s].dbg_var;
+                    dv.operand_count = 1u;
+                    dv.operands = pir_alloc_ops(ctx->mod, 1u);
+                    dv.operands[0] = pir_op_val(pv, ctx->slots[s].slot_type);
+                    pir_fn_append_inst(ctx->fn, &new_insts, dv);
+                }
+            }
             uint32_t old_len = ctx->fn->blocks.data[b].insts.len;
             for (uint32_t j = 0u; j < old_len; ++j) {
                 PirInstId iid = ctx->fn->blocks.data[b].insts.data[j];
                 PirInst *ins = &ctx->fn->insts.data[iid];
                 remap_ops(ctx, ins->operands, ins->operand_count);
 
-                /* Drop promoted allocas */
+                /* Drop promoted allocas and their dbg_declare bindings */
                 if (ins->op == PIR_OP_ALLOCA_PTR && ins->results[0] < ctx->orig_nvals) {
                     int32_t si = ctx->val_to_slot[ins->results[0]];
                     if (si >= 0) continue;
+                }
+                if (ins->op == PIR_OP_DBG_DECLARE && ins->operand_count >= 1u &&
+                    ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < ctx->orig_nvals) {
+                    int32_t si = ctx->val_to_slot[ins->operands[0].u.val];
+                    if (si >= 0) continue;
+                }
+                if (ins->op == PIR_OP_DBG_VALUE && ins->operand_count >= 1u &&
+                    ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < ctx->orig_nvals) {
+                    int32_t si = ctx->val_to_slot[ins->operands[0].u.val];
+                    if (si >= 0) {
+                        PirType ty = ins->operands[0].type;
+                        memset(&ins->operands[0], 0, sizeof(ins->operands[0]));
+                        ins->operands[0].kind = PIR_OPER_UNDEF;
+                        ins->operands[0].type = ty;
+                    }
                 }
 
                 /* Promote load from slot */
@@ -242,6 +271,14 @@ static void rename_block(RenameCtx *ctx, PirBlockId root_b) {
                             pir_fn_append_inst(ctx->fn, &new_insts, ci);
                         }
                         PIR_VEC_PUSH(&ctx->stacks[si], sv);
+                        if (ctx->slots[si].dbg_var != PIR_INVALID_ID) {
+                            PirInst dv = pir_make_inst(PIR_OP_DBG_VALUE, pir_type_scalar(PIR_SCALAR_VOID), sline, loc);
+                            dv.dbg_var = ctx->slots[si].dbg_var;
+                            dv.operand_count = 1u;
+                            dv.operands = pir_alloc_ops(ctx->mod, 1u);
+                            dv.operands[0] = pir_op_val(sv, sty);
+                            pir_fn_append_inst(ctx->fn, &new_insts, dv);
+                        }
                         continue;
                     }
                 }
@@ -524,6 +561,8 @@ static void run_sroa(PirModule *mod, PirFunction *fn, uint8_t ptr_bytes) {
                                            ins->ty, ins->flags, ins->align, ptr_bytes);
                     }
                 }
+            } else if (ins->op == PIR_OP_DBG_DECLARE || ins->op == PIR_OP_DBG_VALUE) {
+                /* Strict non-semantic debug bindings never disqualify SROA. */
             } else {
                 sroa_disqualify_ops(ins->operands, ins->operand_count,
                                     val_base, nvals, cands.data);
@@ -619,7 +658,7 @@ void pir_opt_mem2reg(PirModule *mod, PirFunction *fn, const PirTargetSpec *targe
      * abnormal CFG edges from unwinding calls/resume back to the setjmp landing pad.
      * Promoting stack slots to SSA across those invisible edges would drop stores
      * executed before an exception unwinds (or clobber callee-saved regs on longjmp). */
-    if (pir_fn_has_returns_twice(fn)) return;
+    if (pir_fn_has_returns_twice(mod, fn)) return;
 
     uint8_t ptr_bytes = target ? target->ptr_bytes : 8u;
     run_sroa(mod, fn, ptr_bytes);
@@ -757,6 +796,7 @@ void pir_opt_mem2reg(PirModule *mod, PirFunction *fn, const PirTargetSpec *targe
         s.alloc_size  = ins->imm_u64;
         s.promotable  = true;
         s.zero_val    = PIR_INVALID_ID;
+        s.dbg_var     = PIR_INVALID_ID;
         val_to_slot[s.alloca_val] = (int32_t)cands.len;
         PIR_VEC_PUSH(&cands, s);
     }
@@ -828,6 +868,17 @@ void pir_opt_mem2reg(PirModule *mod, PirFunction *fn, const PirTargetSpec *targe
                         }
                     }
                 }
+            } else if (ins->op == PIR_OP_DBG_DECLARE) {
+                if (ins->operand_count >= 1u && ins->operands[0].kind == PIR_OPER_VAL &&
+                    ins->operands[0].u.val < nvals) {
+                    int32_t si = val_to_slot[ins->operands[0].u.val];
+                    if (si >= 0 && cands.data[si].dbg_var == PIR_INVALID_ID &&
+                        ins->dbg_expr_count == 0u) {
+                        cands.data[si].dbg_var = ins->dbg_var;
+                    }
+                }
+            } else if (ins->op == PIR_OP_DBG_VALUE) {
+                /* Non-semantic debug binding never disqualifies mem2reg. */
             } else {
                 disqualify_in_ops(ins->operands, ins->operand_count,
                                   val_to_slot, nvals, cands.data);

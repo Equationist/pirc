@@ -8,9 +8,9 @@
 // EXPECT_LIR_FORBIDS: va_end
 target "x86_64-pc-windows-msvc"
 
-extern func @vprintf(%fmt: ptr, %ap: byval(va_list)) -> i32 cc "c" [nounwind]
+extern func @vprintf(%fmt: ptr, %ap: byval(va_list)) -> i32 cc "c" nounwind
 
-export func @win64_varargs(%fmt: ptr, ...) -> i32 cc "c" [nounwind] {
+export func @win64_varargs(%fmt: ptr, ...) -> i32 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap

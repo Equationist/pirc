@@ -11,7 +11,7 @@ func @maybe_throw(%k: i32) -> i32 {
     br %is_odd, .throw_it, .ret_it
 
 .throw_it:
-    %gp = const.ptr @g_err_val
+    %gp = addr @g_err_val
     store.i32 %k, %gp, align 4
     resume %gp
 

@@ -3,13 +3,13 @@ target "x86_64-pc-windows-msvc"
 type @Small8 = { i32, i32 }
 type @Big24  = { i64, i64, i64 }
 
-extern func @c_mix6(%a: i64, %b: f64, %c: i64, %d: f64, %e: i64, %f: f64) -> i64 cc "c" [nounwind]
-extern func @c_add_small(%out: retbuf(@Small8), %x: byval(@Small8), %y: byval(@Small8)) -> void cc "c" [nounwind]
-extern func @c_make_big(%out: retbuf(@Big24), %a: i64, %b: i64, %c: i64) -> void cc "c" [nounwind]
-extern func @c_sum_big(%s: byval(@Big24)) -> i64 cc "c" [nounwind]
-extern func @c_va_mix(%tag: i32, ...) -> i64 cc "c" [nounwind]
+extern func @c_mix6(%a: i64, %b: f64, %c: i64, %d: f64, %e: i64, %f: f64) -> i64 cc "c" nounwind
+extern func @c_add_small(%out: retbuf(@Small8), %x: byval(@Small8), %y: byval(@Small8)) -> void cc "c" nounwind
+extern func @c_make_big(%out: retbuf(@Big24), %a: i64, %b: i64, %c: i64) -> void cc "c" nounwind
+extern func @c_sum_big(%s: byval(@Big24)) -> i64 cc "c" nounwind
+extern func @c_va_mix(%tag: i32, ...) -> i64 cc "c" nounwind
 
-export func @pir_mix6(%a: i64, %b: f64, %c: i64, %d: f64, %e: i64, %f: f64) -> i64 cc "c" [nounwind] {
+export func @pir_mix6(%a: i64, %b: f64, %c: i64, %d: f64, %e: i64, %f: f64) -> i64 cc "c" nounwind {
 .entry:
     %t0 = fptosi.i64 %b [sat]
     %t1 = fptosi.i64 %d [sat]
@@ -22,7 +22,7 @@ export func @pir_mix6(%a: i64, %b: f64, %c: i64, %d: f64, %e: i64, %f: f64) -> i
     ret %s4
 }
 
-export func @pir_add_small(%out: retbuf(@Small8), %x: byval(@Small8), %y: byval(@Small8)) -> void cc "c" [nounwind] {
+export func @pir_add_small(%out: retbuf(@Small8), %x: byval(@Small8), %y: byval(@Small8)) -> void cc "c" nounwind {
 .entry:
     %xa = load.i32 %x, align 4
     %xbp = field_ptr @Small8, %x, 1
@@ -38,7 +38,7 @@ export func @pir_add_small(%out: retbuf(@Small8), %x: byval(@Small8), %y: byval(
     ret
 }
 
-export func @pir_make_big(%out: retbuf(@Big24), %a: i64, %b: i64, %c: i64) -> void cc "c" [nounwind] {
+export func @pir_make_big(%out: retbuf(@Big24), %a: i64, %b: i64, %c: i64) -> void cc "c" nounwind {
 .entry:
     %a1 = add.i64 %a, 1 [wrap]
     %b1 = add.i64 %b, 2 [wrap]
@@ -51,7 +51,7 @@ export func @pir_make_big(%out: retbuf(@Big24), %a: i64, %b: i64, %c: i64) -> vo
     ret
 }
 
-export func @pir_sum_big(%s: byval(@Big24)) -> i64 cc "c" [nounwind] {
+export func @pir_sum_big(%s: byval(@Big24)) -> i64 cc "c" nounwind {
 .entry:
     %p1 = field_ptr @Big24, %s, 1
     %p2 = field_ptr @Big24, %s, 2
@@ -65,7 +65,7 @@ export func @pir_sum_big(%s: byval(@Big24)) -> i64 cc "c" [nounwind] {
     ret %r
 }
 
-export func @pir_va_mix(%tag: i32, ...) -> i64 cc "c" [nounwind] {
+export func @pir_va_mix(%tag: i32, ...) -> i64 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -86,7 +86,7 @@ export func @pir_va_mix(%tag: i32, ...) -> i64 cc "c" [nounwind] {
     ret %s4
 }
 
-export func @pir_check_c_calls() -> i32 cc "c" [nounwind] {
+export func @pir_check_c_calls() -> i32 cc "c" nounwind {
 .entry:
     %m = call @c_mix6(1, 2.0, 3, 4.0, 5, 6.0)
     %ok1 = cmp_eq.i64 %m, 21

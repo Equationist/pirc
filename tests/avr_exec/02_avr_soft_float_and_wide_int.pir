@@ -2,13 +2,13 @@ target "avr-unknown-elf"
 
 // AVR soft-float (f32/f64), i32/i64/i128 wide integer legalization, and scalarized SIMD test.
 
-func @add_i64(%a: i64, %b: i64) -> i64 cc "c" [nounwind] {
+func @add_i64(%a: i64, %b: i64) -> i64 cc "c" nounwind {
 .entry:
     %r = add.i64 %a, %b
     ret %r
 }
 
-func @f64_poly(%x: f64) -> f64 cc "c" [nounwind] {
+func @f64_poly(%x: f64) -> f64 cc "c" nounwind {
 .entry:
     // x * x + 2.5 * x - 1.0
     %x2 = fmul.f64 %x, %x
@@ -18,7 +18,7 @@ func @f64_poly(%x: f64) -> f64 cc "c" [nounwind] {
     ret %r
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // 1. Soft-float f32 arithmetic & conversions
     %i15 = const.i32 -15

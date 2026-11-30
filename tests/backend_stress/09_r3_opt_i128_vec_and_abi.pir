@@ -25,7 +25,7 @@ type @Rec = { i8, i32, i64, f64 }
 @g_rel  = global ptr = ptr @g_arr + 12, align 8
 @g_rel_neg = global ptr = ptr @g_arr + -4, align 8
 
-func @vec_mem2reg_zero(%cond: i8) -> i32 cc "c" [nounwind] {
+func @vec_mem2reg_zero(%cond: i8) -> i32 cc "c" nounwind {
 .entry:
     %a = alloca v4i32, align 16
     %f = alloca v4f32, align 16
@@ -46,7 +46,7 @@ func @vec_mem2reg_zero(%cond: i8) -> i32 cc "c" [nounwind] {
     ret %sum
 }
 
-func @licm_volatile_test(%p: ptr, %flag: ptr) -> i32 cc "c" [nounwind] {
+func @licm_volatile_test(%p: ptr, %flag: ptr) -> i32 cc "c" nounwind {
 .entry:
     jmp .loop(0, 0)
 .loop(%i: i32, %acc: i32):
@@ -65,7 +65,7 @@ func @licm_volatile_test(%p: ptr, %flag: ptr) -> i32 cc "c" [nounwind] {
     ret %acc
 }
 
-func @i128_suite(%x: i128, %y: i128) -> i64 cc "c" [nounwind] {
+func @i128_suite(%x: i128, %y: i128) -> i64 cc "c" nounwind {
 .entry:
     switch.i128 %x, default .sw_def [
         0 -> .sw_0,
@@ -98,7 +98,7 @@ func @i128_suite(%x: i128, %y: i128) -> i64 cc "c" [nounwind] {
     ret %res
 }
 
-func @sum_v8i32(%v: v8i32) -> i32 cc "c" [nounwind] {
+func @sum_v8i32(%v: v8i32) -> i32 cc "c" nounwind {
 .entry:
     %e0 = extract.v8i32 %v, 0
     %e7 = extract.v8i32 %v, 7
@@ -106,7 +106,7 @@ func @sum_v8i32(%v: v8i32) -> i32 cc "c" [nounwind] {
     ret %s
 }
 
-func @subword_ext(%a: i8 signext, %b: i8 zeroext, %c: i16 signext, %d: i16 zeroext) -> i16 signext cc "c" [nounwind] {
+func @subword_ext(%a: i8 signext, %b: i8 zeroext, %c: i16 signext, %d: i16 zeroext) -> i16 signext cc "c" nounwind {
 .entry:
     %a32 = sext.i32 %a
     %b32 = zext.i32 %b
@@ -119,7 +119,7 @@ func @subword_ext(%a: i8 signext, %b: i8 zeroext, %c: i16 signext, %d: i16 zeroe
     ret %r
 }
 
-func @dead_trampoline_and_sibling(%c: i8) -> i32 cc "c" [nounwind] {
+func @dead_trampoline_and_sibling(%c: i8) -> i32 cc "c" nounwind {
 .entry:
     br %c, .left(10), .right(20)
 .left(%x: i32):
@@ -134,7 +134,7 @@ func @dead_trampoline_and_sibling(%c: i8) -> i32 cc "c" [nounwind] {
     ret %v
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // 1. mem2reg vector zero-init (entry edge is uninit, dynamically taken path stores first)
     %m1 = call @vec_mem2reg_zero(1)

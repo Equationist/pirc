@@ -5,7 +5,7 @@ target "x86_64-unknown-linux-gnu"
 
 type @Arr8F = [8 x f32]
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %arr = alloca @Arr8F, align 32
     // Initialize [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]

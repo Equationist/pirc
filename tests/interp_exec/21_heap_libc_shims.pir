@@ -2,12 +2,12 @@
 // EXPECT_RET: 72
 target "x86_64-unknown-linux-gnu"
 
-extern func @malloc(%size: i64) -> ptr cc "c" [nounwind]
-extern func @free(%p: ptr) -> void cc "c" [nounwind]
-extern func @memset(%dst: ptr, %c: i32, %n: i64) -> ptr cc "c" [nounwind]
-extern func @memcpy(%dst: ptr, %src: ptr, %n: i64) -> ptr cc "c" [nounwind]
+extern func @malloc(%size: i64) -> ptr cc "c" nounwind
+extern func @free(%p: ptr) -> void cc "c" nounwind
+extern func @memset(%dst: ptr, %c: i32, %n: i64) -> ptr cc "c" nounwind
+extern func @memcpy(%dst: ptr, %src: ptr, %n: i64) -> ptr cc "c" nounwind
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %a = call @malloc(32)
     %b = call @malloc(32)

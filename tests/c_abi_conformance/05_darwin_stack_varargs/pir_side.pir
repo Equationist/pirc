@@ -6,11 +6,11 @@ type @Big24 = { i64, i64, i64 }
 @fmt_out = data align 1 { "pir:%d:%.2f:%s", 0 }
 @str_ok  = data align 1 { "ok", 0 }
 
-extern func @vsnprintf(%buf: ptr, %cap: i64, %fmt: ptr, %ap: byval(va_list)) -> i32 cc "c" [nounwind]
-extern func @snprintf(%buf: ptr, %cap: i64, %fmt: ptr, ...) -> i32 cc "c" [nounwind]
-extern func @c_consume_varargs(%tag: i32, ...) -> i64 cc "c" [nounwind]
+extern func @vsnprintf(%buf: ptr, %cap: i64, %fmt: ptr, %ap: byval(va_list)) -> i32 cc "c" nounwind
+extern func @snprintf(%buf: ptr, %cap: i64, %fmt: ptr, ...) -> i32 cc "c" nounwind
+extern func @c_consume_varargs(%tag: i32, ...) -> i64 cc "c" nounwind
 
-export func @pir_sum_varargs(%tag: i32, ...) -> i64 cc "c" [nounwind] {
+export func @pir_sum_varargs(%tag: i32, ...) -> i64 cc "c" nounwind {
 .entry:
     %ap  = alloca va_list
     %ap2 = alloca va_list
@@ -49,7 +49,7 @@ export func @pir_sum_varargs(%tag: i32, ...) -> i64 cc "c" [nounwind] {
     ret %res
 }
 
-export func @pir_format_via_vsnprintf(%buf: ptr, %cap: i64, %fmt: ptr, ...) -> i32 cc "c" [nounwind] {
+export func @pir_format_via_vsnprintf(%buf: ptr, %cap: i64, %fmt: ptr, ...) -> i32 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -58,11 +58,11 @@ export func @pir_format_via_vsnprintf(%buf: ptr, %cap: i64, %fmt: ptr, ...) -> i
     ret %n
 }
 
-export func @pir_drive_c_varargs(%out_buf: ptr, %cap: i64) -> i32 cc "c" [nounwind] {
+export func @pir_drive_c_varargs(%out_buf: ptr, %cap: i64) -> i32 cc "c" nounwind {
 .entry:
     // 1. Call host C snprintf with typed inline literals + string ptr
-    %fmt = const.ptr @fmt_out
-    %sok = const.ptr @str_ok
+    %fmt = addr @fmt_out
+    %sok = addr @str_ok
     %n = call @snprintf(%out_buf, %cap, %fmt, 42: i32, 3.25: f64, %sok)
 
     // 2. Call custom C varargs with scalar + Pair (8B) + Big24 (24B)

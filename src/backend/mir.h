@@ -641,6 +641,13 @@ typedef enum {
     MI_A64_FNEG,        /* fneg s/d */
     MI_A64_FABS,        /* fabs s/d */
     MI_A64_FSQRT,       /* fsqrt s/d */
+    MI_A64_FMADD,       /* fmadd d, a, b, c */
+    MI_A64_FMINNM,      /* fminnm d, a, b */
+    MI_A64_FMAXNM,      /* fmaxnm d, a, b */
+    MI_A64_FRINTM,      /* frintm d, a (floor) */
+    MI_A64_FRINTP,      /* frintp d, a (ceil) */
+    MI_A64_FRINTZ,      /* frintz d, a (trunc) */
+    MI_A64_FRINTA,      /* frinta d, a (round ties away) */
     MI_A64_FCMP,        /* fcmp sn/dn, sm/dm */
     MI_A64_FCSEL,       /* fcsel sd/dd, sn/dn, sm/dm, cond */
     MI_A64_FCVT,        /* fcvt d->s (width=4) or s->d (width=8) */
@@ -699,6 +706,8 @@ typedef enum {
     MI_A64_BLR,         /* blr rn (call clobbers!) */
     MI_A64_SWITCH_TBL,  /* PC-relative jump table dispatch (val, jtable_id, default_blk) */
     MI_A64_RET,         /* ret (epilogue marker before frame pass) */
+    MI_A64_TAIL_B,      /* b symbol (tail-call epilogue marker before frame pass) */
+    MI_A64_TAIL_BR,     /* br x17 (indirect tail-call epilogue marker before frame pass) */
     MI_A64_UDF,         /* udf #0 (deterministic SIGILL / exit 132 trap) */
 
     /* x86-64 Data Movement, Memory & Addressing */
@@ -743,10 +752,12 @@ typedef enum {
     MI_X64_SHL_RI,
     MI_X64_SHR_RI,
     MI_X64_SAR_RI,
+    MI_X64_ROL_RI,
     MI_X64_ROR_RI,
     MI_X64_SHL_CL,
     MI_X64_SHR_CL,
     MI_X64_SAR_CL,
+    MI_X64_ROL_CL,
     MI_X64_ROR_CL,
     MI_X64_BSR,
     MI_X64_BSF,
@@ -800,6 +811,8 @@ typedef enum {
     MI_X64_PSUBD,
     MI_X64_PSUBQ,
     MI_X64_PMULLW,
+    MI_X64_VPMULLD,
+    MI_X64_VPBROADCAST,
     MI_X64_PAND,
     MI_X64_POR,
     MI_X64_PXOR,
@@ -839,6 +852,8 @@ typedef enum {
     MI_X64_CALL_IND,
     MI_X64_SWITCH_TBL,
     MI_X64_RET,
+    MI_X64_TAIL_JMP,
+    MI_X64_TAIL_JMP_IND,
     MI_X64_UD2,
 
     /* RISC-V 32-bit (RV32IMAFD) Data Movement, Memory & Addressing */

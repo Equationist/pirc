@@ -50,7 +50,7 @@ static uint8_t rv64_val_width(PirType ty) {
             case PIR_SCALAR_I16: return 2u;
             case PIR_SCALAR_I32: case PIR_SCALAR_F32: return 4u;
             case PIR_SCALAR_I64: case PIR_SCALAR_F64: case PIR_SCALAR_PTR:
-            case PIR_SCALAR_VOID: case PIR_SCALAR_I128: case PIR_SCALAR_VALIST:
+            case PIR_SCALAR_VOID: case PIR_SCALAR_I128: case PIR_SCALAR_IPTR: case PIR_SCALAR_F16: case PIR_SCALAR_VALIST:
                 return 8u;
         }
     }
@@ -193,6 +193,13 @@ static MVReg mat_op(Rv64ISelCtx *c, const PirOperand *op, uint32_t loc) {
             MVReg r = new_gp(c);
             emit_sym_addr(c, r, op->u.sym.name, op->u.sym.offset, loc);
             return r;
+        }
+        case PIR_OPER_UNDEF: {
+            PirOperand z = *op;
+            memset(&z.u, 0, sizeof(z.u));
+            z.kind = (op->type.kind == PIR_TYPE_SCALAR && pir_scalar_is_float(op->type.u.scalar))
+                     ? PIR_OPER_IMM_FLOAT : PIR_OPER_IMM_INT;
+            return mat_op(c, &z, loc);
         }
         case PIR_OPER_INVOKE_RET:
         case PIR_OPER_INVOKE_EXN:
@@ -459,21 +466,12 @@ static void isel_call(Rv64ISelCtx *c, const PirInst *inst, uint32_t loc) {
         arg_fs[i] = aop->call_force_stack ||
                     (callee_params && pi < callee_param_count && callee_params[pi].abi_force_stack);
 
-        /* C variadic default promotion: f32 -> f64 in variadic positions. */
-        if (is_variadic && i >= fixed_n && arg_fp[i] && arg_w[i] == 4u && !aop->call_no_f32_promote) {
-            MVReg dv = new_fp(c, 8u);
-            MInst cv = minst_make(MI_RV32_FCVT_D_S, 8u, loc);
-            cv.op_count = 2u; cv.ops[0] = mop_vreg_def(dv); cv.ops[1] = mop_vreg_use(arg_v[i]);
-            emit(c, cv);
-            arg_v[i] = dv;
-            arg_w[i] = 8u;
-        }
-
-        /* LP64D: i32 args are always sign-extended to 64 bits; i8/i16 respect signext/zeroext. */
+        /* LP64D: i32 args default to sign-extension to 64 bits unless zeroext is explicitly set;
+         * i8/i16 respect signext/zeroext. */
         if (!arg_fp[i] && arg_w[i] < 8u) {
-            bool sext = (arg_w[i] == 4u) ||
-                        (callee_params && pi < callee_param_count &&
-                         (callee_params[pi].attrs & PIR_PATTR_SIGNEXT) != 0u);
+            uint32_t pattr = (callee_params && pi < callee_param_count) ? callee_params[pi].attrs : 0u;
+            bool sext = ((arg_w[i] == 4u) && ((pattr & PIR_PATTR_ZEROEXT) == 0u)) ||
+                        ((pattr & PIR_PATTR_SIGNEXT) != 0u);
             MVReg wv = new_gp(c);
             emit_ext(c, wv, arg_v[i], arg_w[i], sext, loc);
             arg_v[i] = wv;
@@ -576,16 +574,25 @@ static void isel_call(Rv64ISelCtx *c, const PirInst *inst, uint32_t loc) {
         for (uint32_t k = 0u; k < cabi_ret.reg_count && k < 4u; ++k) {
             emit_multi_ret_store(c, rvs[k], rfp[k], rw[k], multi_ret_buf, offs[k], cabi_ret.agg_size, loc);
         }
-    } else if (inst->results[0] != PIR_INVALID_ID) {
-        MVReg dst = c->val_vreg[inst->results[0]];
-        if (rv64_is_fp_type(inst->ty)) {
-            MInst cp = minst_make(MI_COPY, rv64_val_width(inst->ty), loc);
-            cp.op_count = 2u; cp.ops[0] = mop_vreg_def(dst); cp.ops[1] = mop_preg_use(RV32_FA0);
-            emit(c, cp);
-        } else {
-            MInst cp = minst_make(MI_COPY, 8u, loc);
-            cp.op_count = 2u; cp.ops[0] = mop_vreg_def(dst); cp.ops[1] = mop_preg_use(RV32_A0);
-            emit(c, cp);
+    } else if (pir_inst_result_count(inst) > 0u) {
+        uint32_t rc = pir_inst_result_count(inst);
+        uint32_t g_idx = 0u, f_idx = 0u;
+        for (uint32_t k = 0u; k < rc; ++k) {
+            PirValueId rvid = pir_inst_result(inst, k);
+            if (rvid == PIR_INVALID_ID) continue;
+            PirType rt = c->fn->values.data[rvid].type;
+            MVReg dst = c->val_vreg[rvid];
+            if (rv64_is_fp_type(rt)) {
+                MInst cp = minst_make(MI_COPY, rv64_val_width(rt), loc);
+                cp.op_count = 2u; cp.ops[0] = mop_vreg_def(dst);
+                cp.ops[1] = mop_preg_use(RV32_FP(10u + f_idx++));
+                emit(c, cp);
+            } else {
+                MInst cp = minst_make(MI_COPY, 8u, loc);
+                cp.op_count = 2u; cp.ops[0] = mop_vreg_def(dst);
+                cp.ops[1] = mop_preg_use(RV32_GP(10u + g_idx++));
+                emit(c, cp);
+            }
         }
     }
 
@@ -1087,7 +1094,8 @@ static void isel_inst(Rv64ISelCtx *c, PirInstId iid, const PirInst *inst) {
             return;
         }
 
-        case PIR_OP_INTTOPTR: {
+        case PIR_OP_INTTOPTR:
+        case PIR_OP_ADDRSPACECAST: {
             MVReg dst = c->val_vreg[inst->results[0]];
             uint8_t sw = rv64_val_width(inst->operands[0].type);
             MVReg src = mat_op(c, &inst->operands[0], loc);
@@ -1144,10 +1152,14 @@ static void isel_inst(Rv64ISelCtx *c, PirInstId iid, const PirInst *inst) {
             return;
         }
 
-        case PIR_OP_FNEG: {
+        case PIR_OP_FNEG:
+        case PIR_OP_FABS:
+        case PIR_OP_FSQRT: {
             MVReg dst = c->val_vreg[inst->results[0]];
             MVReg src = mat_op(c, &inst->operands[0], loc);
-            MInst f = minst_make(MI_RV32_FNEG, rv64_val_width(inst->ty), loc);
+            MOpcode fop = (inst->op == PIR_OP_FNEG) ? MI_RV32_FNEG
+                        : (inst->op == PIR_OP_FABS) ? MI_RV32_FABS : MI_RV32_FSQRT;
+            MInst f = minst_make(fop, rv64_val_width(inst->ty), loc);
             f.op_count = 2u; f.ops[0] = mop_vreg_def(dst); f.ops[1] = mop_vreg_use(src);
             emit(c, f);
             return;
@@ -1619,17 +1631,31 @@ static void isel_inst(Rv64ISelCtx *c, PirInstId iid, const PirInst *inst) {
                     emit(c, cp);
                 }
             } else if (inst->operand_count >= 1u) {
-                uint8_t rw = rv64_val_width(c->fn->ret_type);
-                if (rv64_is_fp_type(c->fn->ret_type)) {
-                    MVReg rv = mat_op(c, &inst->operands[0], loc);
-                    MInst cp = minst_make(MI_COPY, rw, loc);
-                    cp.op_count = 2u; cp.ops[0] = mop_preg_def(RV32_FA0); cp.ops[1] = mop_vreg_use(rv);
-                    emit(c, cp);
-                } else {
-                    bool sext = (rw == 4u) || ((c->fn->attrs & PIR_FATTR_RET_SIGNEXT) != 0u);
-                    MVReg rv = mat_ext(c, &inst->operands[0], rw, sext, loc);
-                    MInst cp = minst_make(MI_COPY, 8u, loc);
-                    cp.op_count = 2u; cp.ops[0] = mop_preg_def(RV32_A0); cp.ops[1] = mop_vreg_use(rv);
+                uint32_t nret = inst->operand_count;
+                MVReg rvs[4];
+                MPReg rregs[4];
+                uint8_t rws[4];
+                uint32_t g_idx = 0u, f_idx = 0u;
+                for (uint32_t k = 0u; k < nret && k < 4u; ++k) {
+                    PirType rty = pir_fn_ret_type(c->fn, k);
+                    uint8_t rw  = rv64_val_width(rty);
+                    if (rv64_is_fp_type(rty)) {
+                        rvs[k]   = mat_op(c, &inst->operands[k], loc);
+                        rregs[k] = RV32_FP(10u + f_idx++);
+                        rws[k]   = rw;
+                    } else {
+                        bool sext = (nret == 1u)
+                                    ? (((rw == 4u) && ((c->fn->attrs & PIR_FATTR_RET_ZEROEXT) == 0u)) ||
+                                       ((c->fn->attrs & PIR_FATTR_RET_SIGNEXT) != 0u))
+                                    : (rw == 4u);
+                        rvs[k]   = mat_ext(c, &inst->operands[k], rw, sext, loc);
+                        rregs[k] = RV32_GP(10u + g_idx++);
+                        rws[k]   = 8u;
+                    }
+                }
+                for (uint32_t k = 0u; k < nret && k < 4u; ++k) {
+                    MInst cp = minst_make(MI_COPY, rws[k], loc);
+                    cp.op_count = 2u; cp.ops[0] = mop_preg_def(rregs[k]); cp.ops[1] = mop_vreg_use(rvs[k]);
                     emit(c, cp);
                 }
             }
@@ -1638,6 +1664,11 @@ static void isel_inst(Rv64ISelCtx *c, PirInstId iid, const PirInst *inst) {
         }
 
         case PIR_OP_TRAP:
+        case PIR_OP_ASSUME:
+        case PIR_OP_DBG_DECLARE:
+        case PIR_OP_DBG_VALUE:
+            return;
+
         case PIR_OP_UNREACHABLE:
             emit(c, minst_make(MI_RV32_UNIMP, 8u, loc));
             return;
@@ -1651,7 +1682,14 @@ static void isel_inst(Rv64ISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_ALLOCA: case PIR_OP_FIELD_PTR: case PIR_OP_ELEM_PTR:
         case PIR_OP_MEMCPY: case PIR_OP_MEMMOVE: case PIR_OP_MEMSET:
         case PIR_OP_VA_COPY: case PIR_OP_VA_ARG: case PIR_OP_VA_ARG_BUF:
-        case PIR_OP_INVOKE: case PIR_OP_INVOKE_INDIRECT: case PIR_OP_RESUME:
+        case PIR_OP_INVOKE: case PIR_OP_INVOKE_INDIRECT: case PIR_OP_TRAP_IF: case PIR_OP_TAILCALL: case PIR_OP_TAILCALL_INDIRECT:
+        case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
+        case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
+        case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U: case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
+        case PIR_OP_ROTL: case PIR_OP_ROTR: case PIR_OP_BITREV:
+        case PIR_OP_FMIN: case PIR_OP_FMAX: case PIR_OP_FMA:
+        case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
+        case PIR_OP_RESUME:
             pir_diag_error(c->diag, inst->src_line, 0u,
                            "RV64 ISel: unsupported LIR opcode %u", (unsigned)inst->op);
             c->ok = false;

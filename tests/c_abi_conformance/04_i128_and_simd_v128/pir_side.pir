@@ -1,15 +1,15 @@
 target "aarch64-apple-darwin"
 
-extern func @c_darwin_odd_i128(%a: i32, %b: i128, %c: i64, %d: i128) -> i128 cc "c" [nounwind]
-extern func @c_sum10_v4f32(%v0: v4f32, %v1: v4f32, %v2: v4f32, %v3: v4f32, %v4: v4f32, %v5: v4f32, %v6: v4f32, %v7: v4f32, %v8: v4f32, %v9: v4f32) -> v4f32 cc "c" [nounwind]
+extern func @c_darwin_odd_i128(%a: i32, %b: i128, %c: i64, %d: i128) -> i128 cc "c" nounwind
+extern func @c_sum10_v4f32(%v0: v4f32, %v1: v4f32, %v2: v4f32, %v3: v4f32, %v4: v4f32, %v5: v4f32, %v6: v4f32, %v7: v4f32, %v8: v4f32, %v9: v4f32) -> v4f32 cc "c" nounwind
 
-export func @pir_add_i128(%a: i128, %b: i128) -> i128 cc "c" [nounwind] {
+export func @pir_add_i128(%a: i128, %b: i128) -> i128 cc "c" nounwind {
 .entry:
     %r = add.i128 %a, %b [wrap]
     ret %r
 }
 
-export func @pir_darwin_odd_i128(%a: i32, %b: i128, %c: i64, %d: i128) -> i128 cc "c" [nounwind] {
+export func @pir_darwin_odd_i128(%a: i32, %b: i128, %c: i64, %d: i128) -> i128 cc "c" nounwind {
 .entry:
     %a128 = sext.i128 %a
     %c128 = sext.i128 %c
@@ -19,7 +19,7 @@ export func @pir_darwin_odd_i128(%a: i32, %b: i128, %c: i64, %d: i128) -> i128 c
     ret %res
 }
 
-export func @pir_spill_i128(%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a5: i64, %a6: i64, %big: i128) -> i128 cc "c" [nounwind] {
+export func @pir_spill_i128(%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a5: i64, %a6: i64, %big: i128) -> i128 cc "c" nounwind {
 .entry:
     %t0 = add.i64 %a0, %a1
     %t1 = add.i64 %a2, %a3
@@ -32,32 +32,32 @@ export func @pir_spill_i128(%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a
     ret %res
 }
 
-export func @pir_fma_v4f32(%a: v4f32, %b: v4f32, %c: v4f32) -> v4f32 cc "c" [nounwind] {
+export func @pir_fma_v4f32(%a: v4f32, %b: v4f32, %c: v4f32) -> v4f32 cc "c" nounwind {
 .entry:
     %p = fmul.v4f32 %a, %b
     %r = fadd.v4f32 %p, %c
     ret %r
 }
 
-export func @pir_add_v2f64(%a: v2f64, %b: v2f64) -> v2f64 cc "c" [nounwind] {
+export func @pir_add_v2f64(%a: v2f64, %b: v2f64) -> v2f64 cc "c" nounwind {
 .entry:
     %r = fadd.v2f64 %a, %b
     ret %r
 }
 
-export func @pir_add_v4i32(%a: v4i32, %b: v4i32) -> v4i32 cc "c" [nounwind] {
+export func @pir_add_v4i32(%a: v4i32, %b: v4i32) -> v4i32 cc "c" nounwind {
 .entry:
     %r = add.v4i32 %a, %b
     ret %r
 }
 
-export func @pir_add_v16i8(%a: v16i8, %b: v16i8) -> v16i8 cc "c" [nounwind] {
+export func @pir_add_v16i8(%a: v16i8, %b: v16i8) -> v16i8 cc "c" nounwind {
 .entry:
     %r = add.v16i8 %a, %b
     ret %r
 }
 
-export func @pir_sum10_v4f32(%v0: v4f32, %v1: v4f32, %v2: v4f32, %v3: v4f32, %v4: v4f32, %v5: v4f32, %v6: v4f32, %v7: v4f32, %v8: v4f32, %v9: v4f32) -> v4f32 cc "c" [nounwind] {
+export func @pir_sum10_v4f32(%v0: v4f32, %v1: v4f32, %v2: v4f32, %v3: v4f32, %v4: v4f32, %v5: v4f32, %v6: v4f32, %v7: v4f32, %v8: v4f32, %v9: v4f32) -> v4f32 cc "c" nounwind {
 .entry:
     %s0 = fadd.v4f32 %v0, %v1
     %s1 = fadd.v4f32 %v2, %v3
@@ -71,7 +71,7 @@ export func @pir_sum10_v4f32(%v0: v4f32, %v1: v4f32, %v2: v4f32, %v3: v4f32, %v4
     ret %res
 }
 
-export func @pir_drive_c_i128_simd() -> i32 cc "c" [nounwind] {
+export func @pir_drive_c_i128_simd() -> i32 cc "c" nounwind {
 .entry:
     %one = const.i128 1
     %hi1 = shl.i128 %one, 64 [mask]

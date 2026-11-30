@@ -307,14 +307,12 @@ static bool legalize_i64_func(PirModule *mod, const PirTargetSpec *target, PirFu
                 if (is_i64(ins->operands[k].type)) { uses_i64 = true; break; }
             }
             if (uses_i64) break;
-            if (ins->op == PIR_OP_CALL && ins->operands[0].u.sym.is_func &&
-                ins->operands[0].u.sym.id < orig_funcs &&
-                fn_ret_i64[ins->operands[0].u.sym.id]) {
-                uses_i64 = true;
-                break;
-            }
-            if (ins->op == PIR_OP_CALL_INDIRECT && ins->sig_id < mod->sigs.len &&
-                sig_ret_i64[ins->sig_id]) {
+            if ((ins->op == PIR_OP_CALL || ins->op == PIR_OP_CALL_INDIRECT) &&
+                ins->sig_id < mod->sigs.len) {
+                if (sig_ret_i64[ins->sig_id]) { uses_i64 = true; break; }
+            } else if (ins->op == PIR_OP_CALL && ins->operands[0].u.sym.is_func &&
+                       ins->operands[0].u.sym.id < orig_funcs &&
+                       fn_ret_i64[ins->operands[0].u.sym.id]) {
                 uses_i64 = true;
                 break;
             }
@@ -380,6 +378,7 @@ static bool legalize_i64_func(PirModule *mod, const PirTargetSpec *target, PirFu
             PIR_VEC_PUSH(&nfp, op);
 
             fn->ret_type = tvoid;
+            fn->attrs &= ~(uint32_t)PIR_FATTR_READONLY;
             if (fn->cc == PIR_CC_C) {
                 fn->cabi_ret.kind      = PIR_CABI_RET_MULTI_REG;
                 fn->cabi_ret.reg_count = 2u;
@@ -477,19 +476,19 @@ static bool legalize_i64_func(PirModule *mod, const PirTargetSpec *target, PirFu
                 bool call_is_var  = false;
                 bool call_is_c    = false;
                 uint32_t fixed_n  = 0u;
-                if (copy.op == PIR_OP_CALL && copy.operands[0].u.sym.is_func &&
-                    copy.operands[0].u.sym.id < orig_funcs) {
-                    const PirFunction *cal = &mod->funcs.data[copy.operands[0].u.sym.id];
-                    call_ret_i64 = fn_ret_i64[copy.operands[0].u.sym.id];
-                    call_is_var  = cal->is_variadic;
-                    call_is_c    = (cal->cc == PIR_CC_C);
-                    fixed_n      = fn_orig_params[copy.operands[0].u.sym.id];
-                } else if (copy.op == PIR_OP_CALL_INDIRECT && copy.sig_id < mod->sigs.len) {
+                if (copy.sig_id < mod->sigs.len) {
                     const PirSigDef *sig = &mod->sigs.data[copy.sig_id];
                     call_ret_i64 = sig_ret_i64[copy.sig_id];
                     call_is_var  = sig->is_variadic;
                     call_is_c    = (sig->cc == PIR_CC_C);
                     fixed_n      = sig_orig_params[copy.sig_id];
+                } else if (copy.op == PIR_OP_CALL && copy.operands[0].u.sym.is_func &&
+                           copy.operands[0].u.sym.id < orig_funcs) {
+                    const PirFunction *cal = &mod->funcs.data[copy.operands[0].u.sym.id];
+                    call_ret_i64 = fn_ret_i64[copy.operands[0].u.sym.id];
+                    call_is_var  = cal->is_variadic;
+                    call_is_c    = (cal->cc == PIR_CC_C);
+                    fixed_n      = fn_orig_params[copy.operands[0].u.sym.id];
                 }
                 bool has_i64_arg = false;
                 for (uint32_t k = 1u; k < copy.operand_count; ++k) {
@@ -1526,12 +1525,15 @@ bool pir_legalize_i64(PirModule *mod, const PirTargetSpec *target, PirDiag *diag
 
     bool ok = true;
     for (uint32_t fi = 0u; fi < orig_funcs; ++fi) {
-        if (mod->funcs.data[fi].is_defined) {
+        if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
             if (!legalize_i64_func(mod, target, fi, fn_ret_i64, sig_ret_i64,
                                    fn_orig_params, sig_orig_params, orig_funcs, diag)) {
                 ok = false;
             }
         } else {
+            if (is_i64(mod->funcs.data[fi].ret_type)) {
+                mod->funcs.data[fi].attrs &= ~(uint32_t)PIR_FATTR_READONLY;
+            }
             split_i64_decl(mod, target, mod->funcs.data[fi].cc,
                            &mod->funcs.data[fi].params, &mod->funcs.data[fi].param_count,
                            &mod->funcs.data[fi].ret_type, &mod->funcs.data[fi].cabi_ret);
@@ -1545,6 +1547,9 @@ bool pir_legalize_i64(PirModule *mod, const PirTargetSpec *target, PirDiag *diag
         return false;
     }
     for (uint32_t si = 0u; si < orig_sigs; ++si) {
+        if (is_i64(mod->sigs.data[si].ret_type)) {
+            mod->sigs.data[si].attrs &= ~(uint32_t)PIR_FATTR_READONLY;
+        }
         split_i64_decl(mod, target, mod->sigs.data[si].cc,
                        &mod->sigs.data[si].params, &mod->sigs.data[si].param_count,
                        &mod->sigs.data[si].ret_type, &mod->sigs.data[si].cabi_ret);

@@ -4,11 +4,11 @@ target "riscv32-unknown-elf"
 //   1. Variadic i8/i16 arguments must be zero-extended in both GP registers and stack slots
 //   2. multi_ret with explicit reg_offsets ({ pad 2, i8, f32 }) preserves exact field offsets
 
-type @PaddedF32 = { pad 2, i8, f32 }
+type @PaddedF32 = layout(size 8, align 4) { @2: i8, @4: f32 }
 
 @g_raw = global i32 = 0xDEAD5611, align 4
 
-weak func @va_read(%n: i32, ...) -> i32 cc "c" [nounwind] {
+weak func @va_read(%n: i32, ...) -> i32 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -28,16 +28,16 @@ weak func @va_read(%n: i32, ...) -> i32 cc "c" [nounwind] {
     ret %a2
 }
 
-weak func @make_padded(%out: retbuf(@PaddedF32), %a: i8, %b: f32) -> void cc "c" [nounwind] {
+weak func @make_padded(%out: retbuf(@PaddedF32), %a: i8, %b: f32) -> void cc "c" nounwind {
 .entry:
-    %p0 = field_ptr @PaddedF32, %out, 1
-    %p1 = field_ptr @PaddedF32, %out, 2
+    %p0 = field_ptr @PaddedF32, %out, 0
+    %p1 = field_ptr @PaddedF32, %out, 1
     store.i8 %a, %p0, align 1
     store.f32 %b, %p1, align 4
     ret
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %gp  = addr @g_raw
     %raw = load.i32 %gp, align 4
@@ -50,8 +50,8 @@ export func @main() -> i32 cc "c" [nounwind] {
 .c2:
     %buf = alloca @PaddedF32
     call @make_padded(%buf, 42, 3.5)
-    %p0 = field_ptr @PaddedF32, %buf, 1
-    %p1 = field_ptr @PaddedF32, %buf, 2
+    %p0 = field_ptr @PaddedF32, %buf, 0
+    %p1 = field_ptr @PaddedF32, %buf, 1
     %v0 = load.i8 %p0, align 1
     %v1 = load.f32 %p1, align 4
     %ok2a = cmp_eq.i8 %v0, 42

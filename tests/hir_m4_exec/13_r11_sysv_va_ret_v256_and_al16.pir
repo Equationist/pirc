@@ -5,9 +5,9 @@
 target "x86_64-apple-darwin"
 
 type @S16 = { i64, i64 }
-type @Al16I = { i32, pad 12 }, align 16
+type @Al16I = layout(size 16, align 16) { @0: i32 }
 
-func @vf(%a: i64, %b: i64, %c: i64, %d: i64, ...) -> v8i32 cc "c" [nounwind] {
+func @vf(%a: i64, %b: i64, %c: i64, %d: i64, ...) -> v8i32 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -24,14 +24,14 @@ func @vf(%a: i64, %b: i64, %c: i64, %d: i64, ...) -> v8i32 cc "c" [nounwind] {
     ret %v
 }
 
-func @take_al16(%x: byval(@Al16I)) -> i32 cc "c" [nounwind] {
+func @take_al16(%x: byval(@Al16I)) -> i32 cc "c" nounwind {
 .entry:
     %p = field_ptr @Al16I, %x, 0
     %v = load.i32 %p, align 4
     ret %v
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %s = alloca @S16
     %p0 = field_ptr @S16, %s, 0

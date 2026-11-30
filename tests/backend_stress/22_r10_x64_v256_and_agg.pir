@@ -6,7 +6,7 @@ target "aarch64-apple-darwin"
 
 type @Wrap = { i64, v8i32 }
 
-func @make_v256() -> v8i32 cc "c" [nounwind] {
+func @make_v256() -> v8i32 cc "c" nounwind {
 .entry:
     %v0 = splat.v8i32 10
     %v1 = insert.v8i32 %v0, 11, 1
@@ -19,7 +19,7 @@ func @make_v256() -> v8i32 cc "c" [nounwind] {
     ret %v7
 }
 
-func @sum_v256(%v: v8i32) -> i32 cc "c" [nounwind] {
+func @sum_v256(%v: v8i32) -> i32 cc "c" nounwind {
 .entry:
     %e0 = extract.v8i32 %v, 0
     %e1 = extract.v8i32 %v, 1
@@ -39,7 +39,7 @@ func @sum_v256(%v: v8i32) -> i32 cc "c" [nounwind] {
     ret %s6
 }
 
-func @take_wrap(%w: byval(@Wrap)) -> i64 cc "c" [nounwind] {
+func @take_wrap(%w: byval(@Wrap)) -> i64 cc "c" nounwind {
 .entry:
     %a = load.i64 %w, align 8
     %vp = field_ptr @Wrap, %w, 1
@@ -50,7 +50,7 @@ func @take_wrap(%w: byval(@Wrap)) -> i64 cc "c" [nounwind] {
     ret %tot
 }
 
-func @va_wrap(%n: i32, ...) -> i64 cc "c" [nounwind] {
+func @va_wrap(%n: i32, ...) -> i64 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     %buf = alloca @Wrap
@@ -61,12 +61,12 @@ func @va_wrap(%n: i32, ...) -> i64 cc "c" [nounwind] {
     ret %r
 }
 
-func @long() -> i32 cc "c" [nounwind] { .entry: ret 1 }
-func @float() -> i32 cc "c" [nounwind] { .entry: ret 2 }
-func @double() -> i32 cc "c" [nounwind] { .entry: ret 3 }
-func @mmword() -> i32 cc "c" [nounwind] { .entry: ret 4 }
+func @long() -> i32 cc "c" nounwind { .entry: ret 1 }
+func @float() -> i32 cc "c" nounwind { .entry: ret 2 }
+func @double() -> i32 cc "c" nounwind { .entry: ret 3 }
+func @mmword() -> i32 cc "c" nounwind { .entry: ret 4 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %v = call @make_v256()
     %vs = call @sum_v256(%v)

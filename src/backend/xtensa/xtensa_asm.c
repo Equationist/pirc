@@ -405,6 +405,8 @@ static void emit_inst(XtAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                 case PIR_RMW_AND:  sb_printf(&ctx->body, "\tand a8, %s, %s\n", gp_name(d), gp_name(v)); break;
                 case PIR_RMW_OR:   sb_printf(&ctx->body, "\tor a8, %s, %s\n", gp_name(d), gp_name(v)); break;
                 case PIR_RMW_XOR:  sb_printf(&ctx->body, "\txor a8, %s, %s\n", gp_name(d), gp_name(v)); break;
+                case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
+                case PIR_RMW_MAX_S: case PIR_RMW_MAX_U: break;
             }
             sb_printf(&ctx->body, "\t%s a8, %s, 0\n\tmemw\n", stm, gp_name(p));
             return;

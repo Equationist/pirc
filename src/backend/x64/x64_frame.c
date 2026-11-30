@@ -427,7 +427,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                 emit_x64_mem(&out, false, tmp, ap_ptr, 16, 8u, false, tmp, loc);
                 continue;
             }
-            if (ins.op == MI_X64_RET) {
+            if (ins.op == MI_X64_RET || ins.op == MI_X64_TAIL_JMP || ins.op == MI_X64_TAIL_JMP_IND) {
                 /* Restore Win64 callee-saved XMM registers */
                 for (uint32_t i = n_cs_fp; i-- > 0u; ) {
                     emit_x64_mem(&out, true, cs_fp[i], X64_RBP, cs_fp_off[i],

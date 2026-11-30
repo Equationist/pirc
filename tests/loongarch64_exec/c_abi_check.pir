@@ -22,7 +22,7 @@ extern func @c_ret_s24(retbuf(@S24), byval(@S24)) -> void cc "c"
 extern func @c_sum_va(i32, ...) -> i64 cc "c"
 extern func @c_run_checks_from_c() -> i32 cc "c"
 
-export func @pir_sum10(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64, %g: i64, %h: i64, %i: i64, %j: i64) -> i64 cc "c" [nounwind] {
+export func @pir_sum10(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64, %g: i64, %h: i64, %i: i64, %j: i64) -> i64 cc "c" nounwind {
 .entry:
     %t1 = mul.i64 %a, 1 [wrap]
     %t2 = mul.i64 %b, 2 [wrap]
@@ -46,7 +46,7 @@ export func @pir_sum10(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64, %g:
     ret %s9
 }
 
-export func @pir_mix_args(%a: i32, %b: f64, %c: f32, %d: i32, %e: f64) -> f64 cc "c" [nounwind] {
+export func @pir_mix_args(%a: i32, %b: f64, %c: f32, %d: i32, %e: f64) -> f64 cc "c" nounwind {
 .entry:
     %da = sitofp.f64 %a
     %dc = fpext.f64 %c
@@ -62,7 +62,7 @@ export func @pir_mix_args(%a: i32, %b: f64, %c: f32, %d: i32, %e: f64) -> f64 cc
     ret %r4
 }
 
-export func @pir_ret_s1(%out: retbuf(@S1), %x: byval(@S1)) -> void cc "c" [nounwind] {
+export func @pir_ret_s1(%out: retbuf(@S1), %x: byval(@S1)) -> void cc "c" nounwind {
 .entry:
     %i0 = field_ptr @S1, %x, 0
     %v  = load.i8 %i0, align 1
@@ -72,7 +72,7 @@ export func @pir_ret_s1(%out: retbuf(@S1), %x: byval(@S1)) -> void cc "c" [nounw
     ret
 }
 
-export func @pir_ret_s3(%out: retbuf(@S3), %x: byval(@S3)) -> void cc "c" [nounwind] {
+export func @pir_ret_s3(%out: retbuf(@S3), %x: byval(@S3)) -> void cc "c" nounwind {
 .entry:
     %i0 = field_ptr @S3, %x, 0
     %i1 = field_ptr @S3, %x, 1
@@ -92,7 +92,7 @@ export func @pir_ret_s3(%out: retbuf(@S3), %x: byval(@S3)) -> void cc "c" [nounw
     ret
 }
 
-export func @pir_ret_sf8(%out: retbuf(@SF8), %k: i32, %x: byval(@SF8), %after: i64) -> void cc "c" [nounwind] {
+export func @pir_ret_sf8(%out: retbuf(@SF8), %k: i32, %x: byval(@SF8), %after: i64) -> void cc "c" nounwind {
 .entry:
     %i0 = field_ptr @SF8, %x, 0
     %i1 = field_ptr @SF8, %x, 1
@@ -109,7 +109,7 @@ export func @pir_ret_sf8(%out: retbuf(@SF8), %k: i32, %x: byval(@SF8), %after: i
     ret
 }
 
-export func @pir_ret_sd16(%out: retbuf(@SD16), %x: byval(@SD16)) -> void cc "c" [nounwind] {
+export func @pir_ret_sd16(%out: retbuf(@SD16), %x: byval(@SD16)) -> void cc "c" nounwind {
 .entry:
     %i0 = field_ptr @SD16, %x, 0
     %i1 = field_ptr @SD16, %x, 1
@@ -124,7 +124,7 @@ export func @pir_ret_sd16(%out: retbuf(@SD16), %x: byval(@SD16)) -> void cc "c" 
     ret
 }
 
-export func @pir_ret_sfi8(%out: retbuf(@SFI8), %x: byval(@SFI8)) -> void cc "c" [nounwind] {
+export func @pir_ret_sfi8(%out: retbuf(@SFI8), %x: byval(@SFI8)) -> void cc "c" nounwind {
 .entry:
     %i0 = field_ptr @SFI8, %x, 0
     %i1 = field_ptr @SFI8, %x, 1
@@ -139,7 +139,7 @@ export func @pir_ret_sfi8(%out: retbuf(@SFI8), %x: byval(@SFI8)) -> void cc "c" 
     ret
 }
 
-export func @pir_ret_s16(%out: retbuf(@S16), %x: byval(@S16)) -> void cc "c" [nounwind] {
+export func @pir_ret_s16(%out: retbuf(@S16), %x: byval(@S16)) -> void cc "c" nounwind {
 .entry:
     %i0 = field_ptr @S16, %x, 0
     %i1 = field_ptr @S16, %x, 1
@@ -154,7 +154,7 @@ export func @pir_ret_s16(%out: retbuf(@S16), %x: byval(@S16)) -> void cc "c" [no
     ret
 }
 
-export func @pir_ret_s24(%out: retbuf(@S24), %x: byval(@S24)) -> void cc "c" [nounwind] {
+export func @pir_ret_s24(%out: retbuf(@S24), %x: byval(@S24)) -> void cc "c" nounwind {
 .entry:
     %i0 = field_ptr @S24, %x, 0
     %i1 = field_ptr @S24, %x, 1
@@ -174,7 +174,7 @@ export func @pir_ret_s24(%out: retbuf(@S24), %x: byval(@S24)) -> void cc "c" [no
     ret
 }
 
-export func @pir_sum_va(%n: i32, ...) -> i64 cc "c" [nounwind] {
+export func @pir_sum_va(%n: i32, ...) -> i64 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -205,7 +205,7 @@ export func @pir_sum_va(%n: i32, ...) -> i64 cc "c" [nounwind] {
     ret %s4
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %cr = call @c_run_checks_from_c()
     %c0 = cmp_ne.i32 %cr, 0

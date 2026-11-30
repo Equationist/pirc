@@ -4,7 +4,7 @@ target "x86_64-unknown-linux-gnu"
 
 type @BigBuf = [128 x i8]
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // Large constant memset (> 64 bytes -> libc fallback path)
     %buf = alloca @BigBuf, align 8

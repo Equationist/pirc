@@ -89,7 +89,6 @@ static void walk_m64_agg(const PirModule *mod, const PirTargetSpec *target,
     uint32_t aid = ty.u.agg_id;
     if (aid >= mod->agg_types.len) { w->only_fp = false; return; }
     const PirAggDef *agg = &mod->agg_types.data[aid];
-    if (agg->kind == PIR_AGG_PAD) return;
     if (agg->kind == PIR_AGG_UNION || agg->kind == PIR_AGG_ARRAY) {
         w->only_fp = false;
         PirTypeLayout ly = pir_type_layout(mod, target, ty);
@@ -103,7 +102,9 @@ static void walk_m64_agg(const PirModule *mod, const PirTargetSpec *target,
     uint64_t pos = 0u;
     for (uint32_t i = 0u; i < agg->field_count; ++i) {
         PirTypeLayout fl = pir_type_layout(mod, target, agg->fields[i]);
-        uint64_t foff = packed ? pos : m64_align_up(pos, fl.align);
+        uint64_t foff = (agg->kind == PIR_AGG_LAYOUT)
+                        ? (agg->field_offsets ? agg->field_offsets[i] : 0u)
+                        : (packed ? pos : m64_align_up(pos, fl.align));
         walk_m64_agg(mod, target, agg->fields[i], base_off + foff, packed, w);
         pos = foff + fl.size;
     }

@@ -1,9 +1,9 @@
 target "aarch64-apple-darwin"
 
-extern func @malloc(%size: i64) -> ptr cc "c" [nounwind]
-extern func @free(%p: ptr) -> void cc "c" [nounwind]
+extern func @malloc(%size: i64) -> ptr cc "c" nounwind
+extern func @free(%p: ptr) -> void cc "c" nounwind
 
-func @partition(%arr: ptr noalias, %lo: i64, %hi: i64) -> i64 [nounwind] {
+func @partition(%arr: ptr noalias, %lo: i64, %hi: i64) -> i64 nounwind {
 .entry:
     %hi_off = shl.i64 %hi, 2 [mask]
     %piv_p = ptr_add.i64 %arr, %hi_off [inbounds]
@@ -40,7 +40,7 @@ func @partition(%arr: ptr noalias, %lo: i64, %hi: i64) -> i64 [nounwind] {
     ret %i
 }
 
-func @qsort_rec(%arr: ptr noalias, %lo: i64, %hi: i64) -> void [nounwind] {
+func @qsort_rec(%arr: ptr noalias, %lo: i64, %hi: i64) -> void nounwind {
 .entry:
     %ok = cmp_lt_s.i64 %lo, %hi
     br %ok, .split, .done
@@ -57,7 +57,7 @@ func @qsort_rec(%arr: ptr noalias, %lo: i64, %hi: i64) -> void [nounwind] {
     ret
 }
 
-export func @bench_run() -> i64 cc "c" [nounwind] {
+export func @bench_run() -> i64 cc "c" nounwind {
 .entry:
     %N = const.i64 65536
     %bytes = const.i64 262144

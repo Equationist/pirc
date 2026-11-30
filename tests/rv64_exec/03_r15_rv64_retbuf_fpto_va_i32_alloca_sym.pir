@@ -19,7 +19,7 @@ extern func @malloc(%sz: i64) -> ptr cc "c"
 extern func @calloc(%n: i64, %sz: i64) -> ptr cc "c"
 extern func @printf(%fmt: ptr, ...) -> i32 cc "c"
 
-func @make_s13(%rb: retbuf(@S13), %a: i64, %b: i32, %c: i8) -> void cc "c" [nounwind] {
+func @make_s13(%rb: retbuf(@S13), %a: i64, %b: i32, %c: i8) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @S13, %rb, 0
     %p1 = field_ptr @S13, %rb, 1
@@ -30,7 +30,7 @@ func @make_s13(%rb: retbuf(@S13), %a: i64, %b: i32, %c: i8) -> void cc "c" [noun
     ret
 }
 
-func @test_retbuf_narrow() -> i32 cc "c" [nounwind] {
+func @test_retbuf_narrow() -> i32 cc "c" nounwind {
 .entry:
     %raw = alloca.ptr 24, align 8
     %p0 = ptr_add.i64 %raw, 0
@@ -68,7 +68,7 @@ func @test_retbuf_narrow() -> i32 cc "c" [nounwind] {
     ret 14
 }
 
-func @make_pack9(%rb: retbuf(@Pack9), %a: i64, %b: i8) -> void cc "c" [nounwind] {
+func @make_pack9(%rb: retbuf(@Pack9), %a: i64, %b: i8) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Pack9, %rb, 0
     %p1 = field_ptr @Pack9, %rb, 1
@@ -77,7 +77,7 @@ func @make_pack9(%rb: retbuf(@Pack9), %a: i64, %b: i8) -> void cc "c" [nounwind]
     ret
 }
 
-func @test_pack9_no_clobber() -> i32 cc "c" [nounwind] {
+func @test_pack9_no_clobber() -> i32 cc "c" nounwind {
 .entry:
     %raw = alloca.ptr 16, align 8
     store.i64 0xAAAAAAAAAAAAAAAA, %raw, align 8
@@ -100,7 +100,7 @@ func @test_pack9_no_clobber() -> i32 cc "c" [nounwind] {
 }
 
 // 2: fptosi/fptoui default saturation & [trap] bounds
-func @test_fptoi() -> i32 cc "c" [nounwind] {
+func @test_fptoi() -> i32 cc "c" nounwind {
 .entry:
     %nan_i = const.i64 0x7FF8000000000000
     %nan = bitcast.f64 %nan_i
@@ -157,7 +157,7 @@ func @test_fptoi() -> i32 cc "c" [nounwind] {
 }
 
 // 3: Variadic with 9 fixed i64 args (8B odd stack multiple)
-func @va_nine_fixed(%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a5: i64, %a6: i64, %a7: i64, %a8: i64, ...) -> i64 cc "c" [nounwind] {
+func @va_nine_fixed(%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a5: i64, %a6: i64, %a7: i64, %a8: i64, ...) -> i64 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -171,7 +171,7 @@ func @va_nine_fixed(%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a5: i64, 
 }
 
 // 4 & 5: inttoptr(i32), ptrtoint(i32), ptr_add(i32) negative, alloca_dyn(i32 dirty) & align 4096
-func @test_i32_ptr_and_alloca_dyn(%raw_sz: i64) -> i32 cc "c" [nounwind] {
+func @test_i32_ptr_and_alloca_dyn(%raw_sz: i64) -> i32 cc "c" nounwind {
 .entry:
     %c32 = const.i32 0x80001234
     %p32 = inttoptr.ptr %c32
@@ -220,7 +220,7 @@ func @test_i32_ptr_and_alloca_dyn(%raw_sz: i64) -> i32 cc "c" [nounwind] {
 }
 
 // 6: Quoted non-bare symbol + dead empty infinite loop
-func @"a-b"(%x: i64) -> i64 cc "c" [nounwind] {
+func @"a-b"(%x: i64) -> i64 cc "c" nounwind {
 .entry:
     %c = cmp_eq.i64 %x, -999999
     br %c, .inf1, .done
@@ -233,7 +233,7 @@ func @"a-b"(%x: i64) -> i64 cc "c" [nounwind] {
     ret %r
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %r1 = call @test_retbuf_narrow()
     %c1 = cmp_ne.i32 %r1, 0

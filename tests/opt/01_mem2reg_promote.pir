@@ -9,7 +9,7 @@
 target "aarch64-apple-darwin"
 
 // Non-escaping entry-block scalar allocas must be 100% promoted by mem2reg.
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %i_slot = alloca.ptr 4, align 4
     %acc_slot = alloca.ptr 4, align 4

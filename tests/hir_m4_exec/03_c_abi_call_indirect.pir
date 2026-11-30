@@ -3,10 +3,10 @@
 target "aarch64-apple-darwin"
 
 type @Point = { i32, i32 }
-sig @TransformSig = (retbuf(@Point), byval(@Point), i32) -> void cc "c" [nounwind]
-sig @ScoreSig     = (byval(@Point)) -> i32 cc "c" [nounwind]
+sig @TransformSig = (retbuf(@Point), byval(@Point), i32) -> void cc "c" nounwind
+sig @ScoreSig     = (byval(@Point)) -> i32 cc "c" nounwind
 
-export func @scale_point(%out: retbuf(@Point), %in: byval(@Point), %k: i32) -> void cc "c" [nounwind] {
+export func @scale_point(%out: retbuf(@Point), %in: byval(@Point), %k: i32) -> void cc "c" nounwind {
 .entry:
     %ix = field_ptr @Point, %in, 0
     %iy = field_ptr @Point, %in, 1
@@ -21,7 +21,7 @@ export func @scale_point(%out: retbuf(@Point), %in: byval(@Point), %k: i32) -> v
     ret
 }
 
-export func @point_score(%p: byval(@Point)) -> i32 cc "c" [nounwind] {
+export func @point_score(%p: byval(@Point)) -> i32 cc "c" nounwind {
 .entry:
     %px = field_ptr @Point, %p, 0
     %py = field_ptr @Point, %p, 1
@@ -33,7 +33,7 @@ export func @point_score(%p: byval(@Point)) -> i32 cc "c" [nounwind] {
     ret %s
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %p = alloca @Point
     %q = alloca @Point
@@ -42,8 +42,8 @@ export func @main() -> i32 cc "c" [nounwind] {
     store.i32 4, %px, align 4
     store.i32 10, %py, align 4
 
-    %fn_tr = const.ptr @scale_point
-    %fn_sc = const.ptr @point_score
+    %fn_tr = addr @scale_point
+    %fn_sc = addr @point_score
 
     // scale (4, 10) by 3 -> (12, 30); then score = 2*12 + 30 = 54; plus orig x=4 -> 58
     call_indirect @TransformSig, %fn_tr(%q, %p, 3)

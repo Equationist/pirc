@@ -11,7 +11,7 @@ type @Point = { i32, i32 }
 
 export func @probe() -> i32 {
 .entry:
-    %gp = const.ptr @g_point
+    %gp = addr @g_point
     %yp = field_ptr @Point, %gp, 1
     store.i32 12, %yp, align 4
     %v = load.i32 %yp, align 4

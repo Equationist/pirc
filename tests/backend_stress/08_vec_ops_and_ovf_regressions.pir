@@ -10,19 +10,19 @@
 
 target "aarch64-apple-darwin"
 
-func @mul_dead_ovf(%a: i64, %b: i64) -> i64 cc "c" [nounwind] {
+func @mul_dead_ovf(%a: i64, %b: i64) -> i64 cc "c" nounwind {
 .entry:
     %prod, %ovf = mul_ovf_u.i64 %a, %b
     ret %prod
 }
 
-func @vec_cast_uninit(%v: v2i32, %a: f64, %b: f64, %c: f64, %d: f64) -> v2i64 cc "c" [nounwind] {
+func @vec_cast_uninit(%v: v2i32, %a: f64, %b: f64, %c: f64, %d: f64) -> v2i64 cc "c" nounwind {
 .entry:
     %r = sext.v2i64 %v
     ret %r
 }
 
-func @cross_width_casts(%p_i64: ptr, %p_f64: ptr) -> i64 cc "c" [nounwind] {
+func @cross_width_casts(%p_i64: ptr, %p_f64: ptr) -> i64 cc "c" nounwind {
 .entry:
     %v64 = load.v4i64 %p_i64, align 8
     %v32 = trunc.v4i32 %v64
@@ -41,7 +41,7 @@ func @cross_width_casts(%p_i64: ptr, %p_f64: ptr) -> i64 cc "c" [nounwind] {
     ret %s1
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // 1. mul_ovf_u with dead overflow flag: 7 * 9 == 63
     %m = call @mul_dead_ovf(7, 9)

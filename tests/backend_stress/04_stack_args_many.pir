@@ -3,7 +3,7 @@
 target "aarch64-apple-darwin"
 
 // Stack-passed arguments (>8 GP, >8 FP, and Darwin naturally packed sub-word stack args):
-export func @sum12_gp(%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a5: i64, %a6: i64, %a7: i64, %a8: i64, %a9: i64, %a10: i64, %a11: i64) -> i64 cc "c" [nounwind] {
+export func @sum12_gp(%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a5: i64, %a6: i64, %a7: i64, %a8: i64, %a9: i64, %a10: i64, %a11: i64) -> i64 cc "c" nounwind {
 .entry:
     %r0 = add.i64 %a0, %a1
     %r1 = add.i64 %a2, %a3
@@ -24,7 +24,7 @@ export func @sum12_gp(%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a5: i64
     ret %res
 }
 
-export func @sum12_fp(%f0: f64, %f1: f64, %f2: f64, %f3: f64, %f4: f64, %f5: f64, %f6: f64, %f7: f64, %f8: f64, %f9: f64, %f10: f64, %f11: f64) -> f64 cc "c" [nounwind] {
+export func @sum12_fp(%f0: f64, %f1: f64, %f2: f64, %f3: f64, %f4: f64, %f5: f64, %f6: f64, %f7: f64, %f8: f64, %f9: f64, %f10: f64, %f11: f64) -> f64 cc "c" nounwind {
 .entry:
     %r0 = fadd.f64 %f0, %f1
     %r1 = fadd.f64 %f2, %f3
@@ -45,7 +45,7 @@ export func @sum12_fp(%f0: f64, %f1: f64, %f2: f64, %f3: f64, %f4: f64, %f5: f64
 }
 
 // Darwin ARM64 packs non-variadic sub-word stack args (%s0..%s4) to natural alignment!
-export func @packed_stack_args(%r0: i64, %r1: i64, %r2: i64, %r3: i64, %r4: i64, %r5: i64, %r6: i64, %r7: i64, %s0: i8, %s1: i16, %s2: i32, %s3: i64, %s4: i8) -> i64 cc "c" [nounwind] {
+export func @packed_stack_args(%r0: i64, %r1: i64, %r2: i64, %r3: i64, %r4: i64, %r5: i64, %r6: i64, %r7: i64, %s0: i8, %s1: i16, %s2: i32, %s3: i64, %s4: i8) -> i64 cc "c" nounwind {
 .entry:
     %z0 = zext.i64 %s0
     %z1 = zext.i64 %s1
@@ -60,7 +60,7 @@ export func @packed_stack_args(%r0: i64, %r1: i64, %r2: i64, %r3: i64, %r4: i64,
     ret %res
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // 8 + (2*1 + 3*2 + 4*3 + 5*4) = 8 + 40 = 48
     %g = call @sum12_gp(1, 1, 1, 1, 1, 1, 1, 1, 2, 3, 4, 5)

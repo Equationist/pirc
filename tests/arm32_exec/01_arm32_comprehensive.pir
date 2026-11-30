@@ -10,7 +10,7 @@ type @Big20 = { i32, i32, i32, i32, i32 }
 @tls_zero = tls i32 = zeroinit, align 4
 @exn_tok  = global i32 = 0x5678, align 4
 
-func @test_bitops_and_div(%a: i32, %b: i32) -> i32 [nounwind] {
+func @test_bitops_and_div(%a: i32, %b: i32) -> i32 nounwind {
 .entry:
     %lz = clz.i32 0x00100000
     %tz = ctz.i32 0x00100000
@@ -32,7 +32,7 @@ func @test_bitops_and_div(%a: i32, %b: i32) -> i32 [nounwind] {
     ret %t8
 }
 
-func @test_vfp_and_tls(%fa: f32, %db: f64) -> i32 [nounwind] {
+func @test_vfp_and_tls(%fa: f32, %db: f64) -> i32 nounwind {
 .entry:
     %da = fpext.f64 %fa
     %sum = fadd.f64 %da, %db
@@ -50,7 +50,7 @@ func @test_vfp_and_tls(%fa: f32, %db: f64) -> i32 [nounwind] {
     ret %r
 }
 
-func @test_switch(%k: i32) -> i32 [nounwind] {
+func @test_switch(%k: i32) -> i32 nounwind {
 .entry:
     switch.i32 %k, default .def [
         0 -> .c0, 1 -> .c1, 2 -> .c2, 3 -> .c3, 4 -> .c4, 5 -> .c5
@@ -70,7 +70,7 @@ func @throw_fn() -> i32 {
     resume %e
 }
 
-func @test_exc(%x: i32, %y: i32) -> i32 [nounwind] {
+func @test_exc(%x: i32, %y: i32) -> i32 nounwind {
 .entry:
     invoke @throw_fn() then .ok(ret) unwind .caught(exn)
 .ok(%v: i32):
@@ -82,7 +82,7 @@ func @test_exc(%x: i32, %y: i32) -> i32 [nounwind] {
     ret %s1
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %r0 = call @test_bitops_and_div(-123456, 78901)
     %r1 = call @test_vfp_and_tls(9.0, 16.0)

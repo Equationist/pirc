@@ -43,12 +43,14 @@ static PirTypeLayout pir_type_layout_rec(const PirModule *mod, const PirTargetSp
             switch (ty.u.scalar) {
                 case PIR_SCALAR_VOID:   res.size = 0u; res.align = 1u; break;
                 case PIR_SCALAR_I8:     res.size = 1u; res.align = 1u; break;
-                case PIR_SCALAR_I16:    res.size = 2u; res.align = 2u; break;
+                case PIR_SCALAR_I16:
+                case PIR_SCALAR_F16:    res.size = 2u; res.align = 2u; break;
                 case PIR_SCALAR_I32:
                 case PIR_SCALAR_F32:    res.size = 4u; res.align = 4u; break;
                 case PIR_SCALAR_I64:
                 case PIR_SCALAR_F64:    res.size = 8u; res.align = 8u; break;
                 case PIR_SCALAR_I128:   res.size = 16u; res.align = 16u; break;
+                case PIR_SCALAR_IPTR:
                 case PIR_SCALAR_PTR:
                     res.size  = target->ptr_bytes;
                     res.align = target->ptr_bytes;
@@ -152,10 +154,15 @@ static PirTypeLayout pir_type_layout_rec(const PirModule *mod, const PirTargetSp
                     res.stride = stride;
                     break;
                 }
-                case PIR_AGG_PAD:
-                    res.size  = agg->array_len;
-                    res.align = 1u;
+                case PIR_AGG_LAYOUT: {
+                    for (uint32_t i = 0u; i < agg->field_count; ++i) {
+                        PirTypeLayout fl = pir_type_layout_rec(mod, target, agg->fields[i], cache, done, depth + 1u);
+                        if (fl.overflow) res.overflow = true;
+                    }
+                    res.size  = agg->explicit_size;
+                    res.align = agg->min_align ? agg->min_align : 1u;
                     break;
+                }
             }
             if (agg->min_align > res.align) {
                 res.align = agg->min_align;
@@ -205,6 +212,9 @@ uint64_t pir_field_offset(const PirModule *mod, const PirTargetSpec *target,
     if (agg->kind == PIR_AGG_UNION || agg->kind == PIR_AGG_ARRAY) {
         return 0u;
     }
+    if (agg->kind == PIR_AGG_LAYOUT) {
+        return (field_idx < agg->field_count && agg->field_offsets) ? agg->field_offsets[field_idx] : 0u;
+    }
     uint64_t off = 0u;
     for (uint32_t i = 0u; i < field_idx; ++i) {
         PirTypeLayout fl = pir_type_layout(mod, target, agg->fields[i]);
@@ -232,7 +242,9 @@ static PirValueId emit_ptr_add_const(PirModule *mod, PirFunction *fn, PirBlockId
     pa.operands      = pir_alloc_ops(mod, 2u);
     pa.operands[0]   = base;
     pa.operands[1]   = pir_op_imm_i(offset, false, idx_ty);
-    pa.results[0]    = pir_fn_new_val(mod, fn, "gep", pir_type_scalar(PIR_SCALAR_PTR),
+    pa.results[0]    = pir_fn_new_val(mod, fn, "gep",
+                                      base.type.kind == PIR_TYPE_SCALAR && base.type.u.scalar == PIR_SCALAR_PTR
+                                      ? base.type : pir_type_scalar(PIR_SCALAR_PTR),
                                       blk_id, PIR_INVALID_ID, 0u);
     pir_fn_append_inst(fn, out, pa);
     return pa.results[0];
@@ -244,6 +256,171 @@ static PirScalarType pick_chunk_type(uint64_t rem, uint32_t align, uint32_t *out
     if (rem >= 2u && align >= 2u) { *out_bytes = 2u; return PIR_SCALAR_I16; }
     *out_bytes = 1u;
     return PIR_SCALAR_I8;
+}
+
+static void lower_volatile_mem_intrinsic(PirModule *mod, const PirTargetSpec *target,
+                                         PirFuncId fi, PirBlockId blk_id, uint32_t inst_pos,
+                                         uint32_t old_len, PirInstIdVec *out,
+                                         const PirInst *inst) {
+    PirFunction *fn = &mod->funcs.data[fi];
+    PirType t8     = pir_type_scalar(PIR_SCALAR_I8);
+    PirType tvoid  = pir_type_scalar(PIR_SCALAR_VOID);
+    PirType idx_ty = pir_type_scalar(pir_ptr_int_scalar(target->ptr_bytes));
+    uint32_t ln = inst->src_line, lc = inst->loc_idx;
+
+    PirOperand dst = inst->operands[0];
+    PirOperand src = inst->operands[1];
+    PirOperand len = inst->operands[2];
+    PirType dst_pty = (dst.type.kind == PIR_TYPE_SCALAR && dst.type.u.scalar == PIR_SCALAR_PTR)
+                      ? dst.type : pir_type_scalar(PIR_SCALAR_PTR);
+    PirType src_pty = (src.type.kind == PIR_TYPE_SCALAR && src.type.u.scalar == PIR_SCALAR_PTR)
+                      ? src.type : pir_type_scalar(PIR_SCALAR_PTR);
+
+    /* Normalize length to target pointer-index integer width. */
+    PirOperand n_op = len;
+    if (len.kind == PIR_OPER_IMM_INT) {
+        uint64_t lv = len.u.imm_int.is_negative ? (UINT64_C(0) - len.u.imm_int.lo) : len.u.imm_int.lo;
+        n_op = pir_op_imm_i(lv & pir_ptr_int_mask(target->ptr_bytes), false, idx_ty);
+    } else if (!pir_type_eq(len.type, idx_ty)) {
+        uint32_t lbits = pir_type_bits(len.type, target->ptr_bytes);
+        uint32_t ibits = (uint32_t)target->ptr_bytes * 8u;
+        PirInst cv = pir_make_inst(lbits > ibits ? PIR_OP_TRUNC : PIR_OP_ZEXT, idx_ty, ln, lc);
+        cv.operand_count = 1u; cv.operands = pir_alloc_ops(mod, 1u);
+        cv.operands[0] = len;
+        cv.results[0]  = pir_fn_new_val(mod, fn, "vmlen", idx_ty, blk_id, PIR_INVALID_ID, 0u);
+        pir_fn_append_inst(fn, out, cv);
+        n_op = pir_op_val(cv.results[0], idx_ty);
+    }
+
+    PirValueId is_bwd = PIR_INVALID_ID;
+    PirValueId last_idx = PIR_INVALID_ID;
+    if (inst->op == PIR_OP_MEMMOVE) {
+        PirInst cg = pir_make_inst(PIR_OP_CMP_GT_U, dst_pty, ln, lc);
+        cg.operand_count = 2u; cg.operands = pir_alloc_ops(mod, 2u);
+        cg.operands[0] = dst; cg.operands[1] = src;
+        cg.results[0]  = pir_fn_new_val(mod, fn, "vmbwd", t8, blk_id, PIR_INVALID_ID, 0u);
+        pir_fn_append_inst(fn, out, cg);
+        is_bwd = cg.results[0];
+
+        PirInst lm1 = pir_make_inst(PIR_OP_SUB, idx_ty, ln, lc);
+        lm1.flags = PIR_FLAG_WRAP;
+        lm1.operand_count = 2u; lm1.operands = pir_alloc_ops(mod, 2u);
+        lm1.operands[0] = n_op; lm1.operands[1] = pir_op_imm_i(1u, false, idx_ty);
+        lm1.results[0]  = pir_fn_new_val(mod, fn, "vmlast", idx_ty, blk_id, PIR_INVALID_ID, 0u);
+        pir_fn_append_inst(fn, out, lm1);
+        last_idx = lm1.results[0];
+    }
+
+    PirBlockId hdr_b  = pir_fn_new_block(mod, fn, "vm_hdr", ln);
+    PirBlockId body_b = pir_fn_new_block(mod, fn, "vm_body", ln);
+    PirBlockId cont_b = pir_fn_new_block(mod, fn, "vm_cont", ln);
+
+    PirValueId iv = pir_fn_new_val(mod, fn, "vmi", idx_ty, hdr_b, PIR_INVALID_ID, 0u);
+    PIR_VEC_PUSH(&fn->blocks.data[hdr_b].params, iv);
+
+    /* Jump from current block to loop header with i = 0. */
+    PirInst jh = pir_make_inst(PIR_OP_JMP, tvoid, ln, lc);
+    jh.targets[0].target    = hdr_b;
+    jh.targets[0].arg_count = 1u;
+    jh.targets[0].args      = pir_alloc_ops(mod, 1u);
+    jh.targets[0].args[0]   = pir_op_imm_i(0u, false, idx_ty);
+    pir_fn_append_inst(fn, out, jh);
+
+    /* Header: br (i < n), body, cont */
+    PirInst lt = pir_make_inst(PIR_OP_CMP_LT_U, idx_ty, ln, lc);
+    lt.operand_count = 2u; lt.operands = pir_alloc_ops(mod, 2u);
+    lt.operands[0] = pir_op_val(iv, idx_ty); lt.operands[1] = n_op;
+    lt.results[0]  = pir_fn_new_val(mod, fn, "vmc", t8, hdr_b, PIR_INVALID_ID, 0u);
+    pir_fn_append_inst(fn, &fn->blocks.data[hdr_b].insts, lt);
+
+    PirInst br = pir_make_inst(PIR_OP_BR, tvoid, ln, lc);
+    br.operand_count = 1u; br.operands = pir_alloc_ops(mod, 1u);
+    br.operands[0] = pir_op_val(lt.results[0], t8);
+    br.targets[0].target = body_b;
+    br.targets[1].target = cont_b;
+    pir_fn_append_inst(fn, &fn->blocks.data[hdr_b].insts, br);
+
+    /* Body: compute byte offset (forward or backward for memmove), volatile load/store, i+1. */
+    PirOperand off_op = pir_op_val(iv, idx_ty);
+    if (inst->op == PIR_OP_MEMMOVE) {
+        PirInst rev = pir_make_inst(PIR_OP_SUB, idx_ty, ln, lc);
+        rev.flags = PIR_FLAG_WRAP;
+        rev.operand_count = 2u; rev.operands = pir_alloc_ops(mod, 2u);
+        rev.operands[0] = pir_op_val(last_idx, idx_ty);
+        rev.operands[1] = pir_op_val(iv, idx_ty);
+        rev.results[0]  = pir_fn_new_val(mod, fn, "vmrev", idx_ty, body_b, PIR_INVALID_ID, 0u);
+        pir_fn_append_inst(fn, &fn->blocks.data[body_b].insts, rev);
+
+        PirInst sel = pir_make_inst(PIR_OP_SELECT, idx_ty, ln, lc);
+        sel.operand_count = 3u; sel.operands = pir_alloc_ops(mod, 3u);
+        sel.operands[0] = pir_op_val(is_bwd, t8);
+        sel.operands[1] = pir_op_val(rev.results[0], idx_ty);
+        sel.operands[2] = pir_op_val(iv, idx_ty);
+        sel.results[0]  = pir_fn_new_val(mod, fn, "vmoff", idx_ty, body_b, PIR_INVALID_ID, 0u);
+        pir_fn_append_inst(fn, &fn->blocks.data[body_b].insts, sel);
+        off_op = pir_op_val(sel.results[0], idx_ty);
+    }
+
+    PirOperand byte_op = src;
+    if (inst->op != PIR_OP_MEMSET) {
+        PirInst spa = pir_make_inst(PIR_OP_PTR_ADD, idx_ty, ln, lc);
+        spa.flags = PIR_FLAG_INBOUNDS;
+        spa.operand_count = 2u; spa.operands = pir_alloc_ops(mod, 2u);
+        spa.operands[0] = src; spa.operands[1] = off_op;
+        spa.results[0]  = pir_fn_new_val(mod, fn, "vmsp", src_pty, body_b, PIR_INVALID_ID, 0u);
+        pir_fn_append_inst(fn, &fn->blocks.data[body_b].insts, spa);
+
+        PirInst ld = pir_make_inst(PIR_OP_LOAD, t8, ln, lc);
+        ld.align = 1u; ld.flags = PIR_FLAG_VOLATILE;
+        ld.operand_count = 1u; ld.operands = pir_alloc_ops(mod, 1u);
+        ld.operands[0] = pir_op_val(spa.results[0], src_pty);
+        ld.results[0]  = pir_fn_new_val(mod, fn, "vmb", t8, body_b, PIR_INVALID_ID, 0u);
+        pir_fn_append_inst(fn, &fn->blocks.data[body_b].insts, ld);
+        byte_op = pir_op_val(ld.results[0], t8);
+    }
+
+    PirInst dpa = pir_make_inst(PIR_OP_PTR_ADD, idx_ty, ln, lc);
+    dpa.flags = PIR_FLAG_INBOUNDS;
+    dpa.operand_count = 2u; dpa.operands = pir_alloc_ops(mod, 2u);
+    dpa.operands[0] = dst; dpa.operands[1] = off_op;
+    dpa.results[0]  = pir_fn_new_val(mod, fn, "vmdp", dst_pty, body_b, PIR_INVALID_ID, 0u);
+    pir_fn_append_inst(fn, &fn->blocks.data[body_b].insts, dpa);
+
+    PirInst st = pir_make_inst(PIR_OP_STORE, t8, ln, lc);
+    st.align = 1u; st.flags = PIR_FLAG_VOLATILE;
+    st.operand_count = 2u; st.operands = pir_alloc_ops(mod, 2u);
+    st.operands[0] = byte_op;
+    st.operands[1] = pir_op_val(dpa.results[0], dst_pty);
+    pir_fn_append_inst(fn, &fn->blocks.data[body_b].insts, st);
+
+    PirInst inc = pir_make_inst(PIR_OP_ADD, idx_ty, ln, lc);
+    inc.flags = PIR_FLAG_WRAP;
+    inc.operand_count = 2u; inc.operands = pir_alloc_ops(mod, 2u);
+    inc.operands[0] = pir_op_val(iv, idx_ty);
+    inc.operands[1] = pir_op_imm_i(1u, false, idx_ty);
+    inc.results[0]  = pir_fn_new_val(mod, fn, "vmi1", idx_ty, body_b, PIR_INVALID_ID, 0u);
+    pir_fn_append_inst(fn, &fn->blocks.data[body_b].insts, inc);
+
+    PirInst jb = pir_make_inst(PIR_OP_JMP, tvoid, ln, lc);
+    jb.targets[0].target    = hdr_b;
+    jb.targets[0].arg_count = 1u;
+    jb.targets[0].args      = pir_alloc_ops(mod, 1u);
+    jb.targets[0].args[0]   = pir_op_val(inc.results[0], idx_ty);
+    pir_fn_append_inst(fn, &fn->blocks.data[body_b].insts, jb);
+
+    /* Move remaining instructions of blk_id into cont_b and update def_block. */
+    for (uint32_t k = inst_pos + 1u; k < old_len; ++k) {
+        PirInstId rem_id = fn->blocks.data[blk_id].insts.data[k];
+        PIR_VEC_PUSH(&fn->blocks.data[cont_b].insts, rem_id);
+        const PirInst *ri = &fn->insts.data[rem_id];
+        uint32_t rcnt = pir_inst_result_count(ri);
+        for (uint32_t r = 0u; r < rcnt; ++r) {
+            PirValueId rv = pir_inst_result(ri, r);
+            if (rv != PIR_INVALID_ID && rv < fn->values.len) {
+                fn->values.data[rv].def_block = cont_b;
+            }
+        }
+    }
 }
 
 static bool lower_mem_intrinsic(PirModule *mod, const PirTargetSpec *target,
@@ -412,16 +589,14 @@ static bool pir_agg_is_pad_only_rec(const PirModule *mod, PirType ty, int8_t *ca
     const PirAggDef *agg = &mod->agg_types.data[aid];
     bool res = false;
     switch (agg->kind) {
-        case PIR_AGG_PAD:
-            res = true;
-            break;
         case PIR_AGG_ARRAY:
             res = (agg->array_len == 0u || pir_agg_is_pad_only_rec(mod, agg->elem_type, cache, depth + 1u));
             break;
         case PIR_AGG_STRUCT:
         case PIR_AGG_PACKED_STRUCT:
         case PIR_AGG_UNION:
-            res = (agg->field_count > 0u);
+        case PIR_AGG_LAYOUT:
+            res = true;
             for (uint32_t f = 0u; f < agg->field_count && res; ++f) {
                 if (!pir_agg_is_pad_only_rec(mod, agg->fields[f], cache, depth + 1u)) res = false;
             }
@@ -509,9 +684,6 @@ static void pir_agg_init_walk_rec(const PirModule *mod, const PirTargetSpec *tar
     if (ty.u.agg_id >= mod->agg_types.len) return;
     const PirAggDef *ad = &mod->agg_types.data[ty.u.agg_id];
     switch (ad->kind) {
-        case PIR_AGG_PAD:
-            if (vis->emit_implicit_zeros && vis->on_gap) vis->on_gap(ly.size, ctx);
-            break;
         case PIR_AGG_ARRAY:
             if (pir_agg_is_pad_only_cached(mod, ad->elem_type, pad_cache)) {
                 if (vis->emit_implicit_zeros && vis->on_gap) vis->on_gap(ly.size, ctx);
@@ -551,18 +723,19 @@ static void pir_agg_init_walk_rec(const PirModule *mod, const PirTargetSpec *tar
             }
             break;
         case PIR_AGG_STRUCT:
-        case PIR_AGG_PACKED_STRUCT: {
+        case PIR_AGG_PACKED_STRUCT:
+        case PIR_AGG_LAYOUT: {
             uint64_t off = 0u;
             for (uint32_t f = 0u; f < ad->field_count; ++f) {
                 if (!vis->emit_implicit_zeros && *idx >= item_count) break;
                 PirTypeLayout fl = { 0u, 1u, 0u, false };
                 if (vis->emit_implicit_zeros && target) {
                     fl = pir_type_layout(mod, target, ad->fields[f]);
-                    if (ad->kind == PIR_AGG_STRUCT) {
-                        uint64_t next_off = align_up_u64(off, fl.align);
-                        if (next_off > off && vis->on_gap) vis->on_gap(next_off - off, ctx);
-                        off = next_off;
-                    }
+                    uint64_t next_off = (ad->kind == PIR_AGG_LAYOUT)
+                                        ? (ad->field_offsets ? ad->field_offsets[f] : 0u)
+                                        : (ad->kind == PIR_AGG_STRUCT ? align_up_u64(off, fl.align) : off);
+                    if (next_off > off && vis->on_gap) vis->on_gap(next_off - off, ctx);
+                    off = next_off;
                 }
                 uint32_t before = *idx;
                 pir_agg_init_walk_rec(mod, target, ad->fields[f], items, item_count, idx, pad_cache, vis, ctx, depth + 1u);
@@ -646,7 +819,22 @@ static void flatten_on_scalar(PirScalarType sc, const PirGlobalItem *it, uint64_
         emit_bytes_gitem(fc->mod, fc->out, it->bytes, copy_n);
         if (copy_n < byte_size) emit_zero_gitem(fc->out, byte_size - copy_n);
     } else if (it->kind == PIR_GITEM_FLOAT) {
-        if (sc == PIR_SCALAR_F32) {
+        if (sc == PIR_SCALAR_F16) {
+            uint16_t hb = (uint16_t)(it->float_bits & 0xFFFFu);
+            if (it->item_scalar != PIR_SCALAR_F16) {
+                uint32_t fb = it->has_f32_bits ? it->float32_bits : 0u;
+                if (!it->has_f32_bits) {
+                    double dv = 0.0;
+                    memcpy(&dv, &it->float_bits, 8u);
+                    float fv = (float)dv;
+                    memcpy(&fb, &fv, 4u);
+                }
+                hb = pir_f32_to_f16_bits(fb);
+            }
+            uint8_t buf[2];
+            encode_u64_bytes(buf, (uint64_t)hb, 2u, fc->target->is_big_endian);
+            emit_bytes_gitem(fc->mod, fc->out, buf, 2u);
+        } else if (sc == PIR_SCALAR_F32) {
             uint32_t fb = 0u;
             if (it->has_f32_bits) {
                 fb = it->float32_bits;
@@ -756,8 +944,7 @@ bool pir_lower_aggregates(PirModule *mod, const PirTargetSpec *target, PirDiag *
 
         /* Note: lower_mem_intrinsic may append extern funcs and reallocate mod->funcs.data,
          * so index mod->funcs.data[fi] fresh when needed. */
-        uint32_t num_blocks = mod->funcs.data[fi].blocks.len;
-        for (uint32_t b = 0u; b < num_blocks; ++b) {
+        for (uint32_t b = 0u; b < mod->funcs.data[fi].blocks.len; ++b) {
             PirInstIdVec new_insts = {0};
             uint32_t old_len = mod->funcs.data[fi].blocks.data[b].insts.len;
 
@@ -778,7 +965,7 @@ bool pir_lower_aggregates(PirModule *mod, const PirTargetSpec *target, PirDiag *
                     slot->op       = PIR_OP_ALLOCA_PTR;
                     slot->ty       = pir_type_scalar(PIR_SCALAR_PTR);
                     slot->aux_type = pir_type_scalar(PIR_SCALAR_VOID);
-                    slot->imm_u64  = ly.size > 0u ? ly.size : 1u;
+                    slot->imm_u64  = ly.size;
                     slot->align    = al > 0u ? al : 1u;
                     PIR_VEC_PUSH(&new_insts, iid);
                 } else if (copy.op == PIR_OP_FIELD_PTR) {
@@ -914,6 +1101,10 @@ bool pir_lower_aggregates(PirModule *mod, const PirTargetSpec *target, PirDiag *
                     }
                 } else if (copy.op == PIR_OP_MEMCPY || copy.op == PIR_OP_MEMMOVE ||
                            copy.op == PIR_OP_MEMSET) {
+                    if ((copy.flags & PIR_FLAG_VOLATILE) != 0u) {
+                        lower_volatile_mem_intrinsic(mod, target, fi, b, j, old_len, &new_insts, &copy);
+                        break;
+                    }
                     if (!lower_mem_intrinsic(mod, target, fi, b, &new_insts, &copy, diag)) {
                         PIR_VEC_FREE(&new_insts);
                         return false;

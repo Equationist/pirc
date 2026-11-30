@@ -11,11 +11,11 @@ type @Pair  = { i32, i32 }
 type @Vec2F = { f32, f32 }
 type @Big   = { i64, i64, i64 }
 
-sig @PairFn = (retbuf(@Pair), byval(@Pair)) -> void cc "c" [nounwind]
-sig @Hfa2Fn = (byval(@Vec2F)) -> f32 cc "c" [nounwind]
-sig @BigFn  = (retbuf(@Big), byval(@Big)) -> void cc "c" [nounwind]
+sig @PairFn = (retbuf(@Pair), byval(@Pair)) -> void cc "c" nounwind
+sig @Hfa2Fn = (byval(@Vec2F)) -> f32 cc "c" nounwind
+sig @BigFn  = (retbuf(@Big), byval(@Big)) -> void cc "c" nounwind
 
-export func @invoke_callbacks(%f1: ptr, %f2: ptr, %f3: ptr) -> i32 cc "c" [nounwind] {
+export func @invoke_callbacks(%f1: ptr, %f2: ptr, %f3: ptr) -> i32 cc "c" nounwind {
 .entry:
     %p_in = alloca @Pair
     %p_out = alloca @Pair

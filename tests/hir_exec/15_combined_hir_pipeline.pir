@@ -7,7 +7,7 @@ target "x86_64-unknown-linux-gnu"
 type @Record = { i8, i128, v4i32 }
 type @Table = [2 x @Record]
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %tbl = alloca @Table, align 16
     %r0 = elem_ptr @Table, %tbl, 0

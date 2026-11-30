@@ -3,7 +3,7 @@
 // EXPECT_RET: 36
 target "x86_64-unknown-linux-gnu"
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // 64-bit vectors: v2f32, v2i32, v4i16, v8i8
     %slot = alloca v2f32, align 8

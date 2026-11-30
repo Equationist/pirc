@@ -1,9 +1,9 @@
 target "aarch64-apple-darwin"
 
-extern func @malloc(%size: i64) -> ptr cc "c" [nounwind]
-extern func @free(%p: ptr) -> void cc "c" [nounwind]
+extern func @malloc(%size: i64) -> ptr cc "c" nounwind
+extern func @free(%p: ptr) -> void cc "c" nounwind
 
-func @matmul_kernel(%C: ptr noalias, %A: ptr noalias readonly, %B: ptr noalias readonly, %n: i64) -> void [nounwind] {
+func @matmul_kernel(%C: ptr noalias, %A: ptr noalias readonly, %B: ptr noalias readonly, %n: i64) -> void nounwind {
 .entry:
     jmp .loop_i(0)
 
@@ -49,7 +49,7 @@ func @matmul_kernel(%C: ptr noalias, %A: ptr noalias readonly, %B: ptr noalias r
     ret
 }
 
-export func @bench_run() -> i64 cc "c" [nounwind] {
+export func @bench_run() -> i64 cc "c" nounwind {
 .entry:
     %N = const.i64 128
     %M = const.i64 16384

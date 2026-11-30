@@ -4,7 +4,7 @@ target "x86_64-unknown-linux-gnu"
 
 file 0 "tests/interp_exec/22_volatile_and_debug_locs.pir"
 
-weak func @helper_ro(%p: ptr readonly, %q: ptr noalias) -> i32 [nounwind] {
+weak func @helper_ro(%p: ptr readonly, %q: ptr noalias) -> i32 nounwind {
 .entry:
     loc 0, 8, 5
     %v = load.i32 %p, align 4
@@ -13,7 +13,7 @@ weak func @helper_ro(%p: ptr readonly, %q: ptr noalias) -> i32 [nounwind] {
     ret %s
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     loc 0, 16, 5
     %s1 = alloca.ptr 4, align 4

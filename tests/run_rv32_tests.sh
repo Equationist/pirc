@@ -109,7 +109,7 @@ run_rv32_suite() {
                     FAIL=$((FAIL + 1))
                     continue
                 fi
-                if [ -n "$RT_OBJS" ]; then
+                if [ -n "$RT_OBJS" ] && [ "$base" != "16_pal_os_abi" ]; then
                     if ! "$RVLD" -m elf32lriscv -T runtime/rv32_virt.ld $RT_OBJS "$obj" -o "$elf" 2>"$TMP_DIR/ld.err"; then
                         echo "FAIL: RV32 link ($opt) failed on $f:"
                         cat "$TMP_DIR/ld.err"

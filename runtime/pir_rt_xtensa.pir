@@ -6,9 +6,9 @@
 
 target "xtensa-unknown-elf"
 
-extern func @_pir_xt_putc(%ch: i32) -> void cc "c" [nounwind]
-extern func @_pir_xt_exit(%code: i32) -> void cc "c" [noreturn]
-extern func @__pir_longjmp(%jb: ptr, %val: i32) -> void cc "c" [noreturn]
+extern func @_pir_xt_putc(%ch: i32) -> void cc "c" nounwind
+extern func @_pir_xt_exit(%code: i32) -> void cc "c" noreturn
+extern func @__pir_longjmp(%jb: ptr, %val: i32) -> void cc "c" noreturn
 
 weak @__pir_exc_head = tls ptr = 0, align 4
 @__heap_buf          = global [262144 x i8] = zeroinit, align 16
@@ -23,7 +23,7 @@ weak @__pir_exc_head = tls ptr = 0, align 4
 // 64-bit Unsigned Div/Mod (bit-by-bit restoring division)
 // =========================================================================
 
-func @_u64_divmod(%a: i64, %b: i64, %q_out: ptr, %r_out: ptr) -> void [nounwind] {
+func @_u64_divmod(%a: i64, %b: i64, %q_out: ptr, %r_out: ptr) -> void nounwind {
 .entry:
     jmp .loop(63, 0, 0)
 
@@ -57,7 +57,7 @@ func @_u64_divmod(%a: i64, %b: i64, %q_out: ptr, %r_out: ptr) -> void [nounwind]
     ret
 }
 
-export func @__udivdi3(%a: i64, %b: i64) -> i64 cc "c" [nounwind] {
+export func @__udivdi3(%a: i64, %b: i64) -> i64 cc "c" nounwind {
 .entry:
     %qp = alloca i64, align 4
     %rp = alloca i64, align 4
@@ -66,7 +66,7 @@ export func @__udivdi3(%a: i64, %b: i64) -> i64 cc "c" [nounwind] {
     ret %q
 }
 
-export func @__umoddi3(%a: i64, %b: i64) -> i64 cc "c" [nounwind] {
+export func @__umoddi3(%a: i64, %b: i64) -> i64 cc "c" nounwind {
 .entry:
     %qp = alloca i64, align 4
     %rp = alloca i64, align 4
@@ -75,7 +75,7 @@ export func @__umoddi3(%a: i64, %b: i64) -> i64 cc "c" [nounwind] {
     ret %r
 }
 
-export func @__divdi3(%a: i64, %b: i64) -> i64 cc "c" [nounwind] {
+export func @__divdi3(%a: i64, %b: i64) -> i64 cc "c" nounwind {
 .entry:
     %na  = cmp_lt_s.i64 %a, 0
     %nb  = cmp_lt_s.i64 %b, 0
@@ -94,7 +94,7 @@ export func @__divdi3(%a: i64, %b: i64) -> i64 cc "c" [nounwind] {
     ret %res
 }
 
-export func @__moddi3(%a: i64, %b: i64) -> i64 cc "c" [nounwind] {
+export func @__moddi3(%a: i64, %b: i64) -> i64 cc "c" nounwind {
 .entry:
     %na  = cmp_lt_s.i64 %a, 0
     %nb  = cmp_lt_s.i64 %b, 0
@@ -116,7 +116,7 @@ export func @__moddi3(%a: i64, %b: i64) -> i64 cc "c" [nounwind] {
 // 128-bit Division / Remainder (big-endian layout: [out+0]=hi, [out+8]=lo)
 // =========================================================================
 
-func @_u128_divmod(%out: ptr, %alo: i64, %ahi: i64, %blo: i64, %bhi: i64, %is_s: i32, %want_r: i32) -> void [nounwind] {
+func @_u128_divmod(%out: ptr, %alo: i64, %ahi: i64, %blo: i64, %bhi: i64, %is_s: i32, %want_r: i32) -> void nounwind {
 .entry:
     %z0 = const.i64 0
     %sa = cmp_lt_s.i64 %ahi, 0
@@ -212,25 +212,25 @@ func @_u128_divmod(%out: ptr, %alo: i64, %ahi: i64, %blo: i64, %bhi: i64, %is_s:
     ret
 }
 
-export func @__divti3(%out: ptr, %alo: i64, %ahi: i64, %blo: i64, %bhi: i64) -> void cc "c" [nounwind] {
+export func @__pir_divti3(%out: ptr, %alo: i64, %ahi: i64, %blo: i64, %bhi: i64) -> void cc "c" nounwind {
 .entry:
     call @_u128_divmod(%out, %alo, %ahi, %blo, %bhi, 1, 0)
     ret
 }
 
-export func @__udivti3(%out: ptr, %alo: i64, %ahi: i64, %blo: i64, %bhi: i64) -> void cc "c" [nounwind] {
+export func @__pir_udivti3(%out: ptr, %alo: i64, %ahi: i64, %blo: i64, %bhi: i64) -> void cc "c" nounwind {
 .entry:
     call @_u128_divmod(%out, %alo, %ahi, %blo, %bhi, 0, 0)
     ret
 }
 
-export func @__modti3(%out: ptr, %alo: i64, %ahi: i64, %blo: i64, %bhi: i64) -> void cc "c" [nounwind] {
+export func @__pir_modti3(%out: ptr, %alo: i64, %ahi: i64, %blo: i64, %bhi: i64) -> void cc "c" nounwind {
 .entry:
     call @_u128_divmod(%out, %alo, %ahi, %blo, %bhi, 1, 1)
     ret
 }
 
-export func @__umodti3(%out: ptr, %alo: i64, %ahi: i64, %blo: i64, %bhi: i64) -> void cc "c" [nounwind] {
+export func @__pir_umodti3(%out: ptr, %alo: i64, %ahi: i64, %blo: i64, %bhi: i64) -> void cc "c" nounwind {
 .entry:
     call @_u128_divmod(%out, %alo, %ahi, %blo, %bhi, 0, 1)
     ret
@@ -240,14 +240,14 @@ export func @__umodti3(%out: ptr, %alo: i64, %ahi: i64, %blo: i64, %bhi: i64) ->
 // 64-bit Software Atomics (single-core bare-metal, little-endian memory)
 // =========================================================================
 
-export func @__pir_atomic_load_8(%p: ptr, %out: ptr) -> void cc "c" [nounwind] {
+export func @__pir_atomic_load_8(%p: ptr, %out: ptr) -> void cc "c" nounwind {
 .entry:
     %v = load.i64 %p, align 4
     store.i64 %v, %out, align 4
     ret
 }
 
-export func @__pir_atomic_store_8(%p: ptr, %lo: i32, %hi: i32) -> void cc "c" [nounwind] {
+export func @__pir_atomic_store_8(%p: ptr, %lo: i32, %hi: i32) -> void cc "c" nounwind {
 .entry:
     store.i32 %lo, %p, align 4
     %p4 = ptr_add.i32 %p, 4
@@ -255,7 +255,7 @@ export func @__pir_atomic_store_8(%p: ptr, %lo: i32, %hi: i32) -> void cc "c" [n
     ret
 }
 
-export func @__pir_atomic_rmw_8(%p: ptr, %out: ptr, %op: i32, %lo: i32, %hi: i32) -> void cc "c" [nounwind] {
+export func @__pir_atomic_rmw_8(%p: ptr, %out: ptr, %op: i32, %lo: i32, %hi: i32) -> void cc "c" nounwind {
 .entry:
     %old  = load.i64 %p, align 4
     %lo64 = zext.i64 %lo
@@ -295,7 +295,7 @@ export func @__pir_atomic_rmw_8(%p: ptr, %out: ptr, %op: i32, %lo: i32, %hi: i32
     ret
 }
 
-export func @__pir_atomic_cmpxchg_8(%p: ptr, %out: ptr, %elo: i32, %ehi: i32, %nlo: i32, %nhi: i32) -> i8 cc "c" [nounwind] {
+export func @__pir_atomic_cmpxchg_8(%p: ptr, %out: ptr, %elo: i32, %ehi: i32, %nlo: i32, %nhi: i32) -> i8 cc "c" nounwind {
 .entry:
     %old = load.i64 %p, align 4
     %e0  = zext.i64 %elo
@@ -320,9 +320,9 @@ export func @__pir_atomic_cmpxchg_8(%p: ptr, %out: ptr, %elo: i32, %ehi: i32, %n
 // Shadow-Stack Exception Unwinder
 // =========================================================================
 
-export func @__pir_unwind_resume(%exn: ptr) -> void cc "c" [noreturn] {
+export func @__pir_unwind_resume(%exn: ptr) -> void cc "c" noreturn {
 .entry:
-    %hp = const.ptr @__pir_exc_head
+    %hp = addr @__pir_exc_head
     %f  = load.ptr %hp, align 4
     %fi = ptrtoint.i32 %f
     %is_null = cmp_eq.i32 %fi, 0
@@ -344,7 +344,7 @@ export func @__pir_unwind_resume(%exn: ptr) -> void cc "c" [noreturn] {
 // Freestanding Memory / String / Heap / I/O Shims
 // =========================================================================
 
-export func @memcpy(%dst: ptr, %src: ptr, %n: i32) -> ptr cc "c" [nounwind] {
+export func @memcpy(%dst: ptr, %src: ptr, %n: i32) -> ptr cc "c" nounwind {
 .entry:
     jmp .loop(0)
 .loop(%i: i32):
@@ -361,7 +361,7 @@ export func @memcpy(%dst: ptr, %src: ptr, %n: i32) -> ptr cc "c" [nounwind] {
     ret %dst
 }
 
-export func @memmove(%dst: ptr, %src: ptr, %n: i32) -> ptr cc "c" [nounwind] {
+export func @memmove(%dst: ptr, %src: ptr, %n: i32) -> ptr cc "c" nounwind {
 .entry:
     %di  = ptrtoint.i32 %dst
     %si  = ptrtoint.i32 %src
@@ -391,7 +391,7 @@ export func @memmove(%dst: ptr, %src: ptr, %n: i32) -> ptr cc "c" [nounwind] {
     ret %dst
 }
 
-export func @memset(%dst: ptr, %c: i32, %n: i32) -> ptr cc "c" [nounwind] {
+export func @memset(%dst: ptr, %c: i32, %n: i32) -> ptr cc "c" nounwind {
 .entry:
     %cb = trunc.i8 %c
     jmp .loop(0)
@@ -407,7 +407,7 @@ export func @memset(%dst: ptr, %c: i32, %n: i32) -> ptr cc "c" [nounwind] {
     ret %dst
 }
 
-export func @memcmp(%a: ptr, %b: ptr, %n: i32) -> i32 cc "c" [nounwind] {
+export func @memcmp(%a: ptr, %b: ptr, %n: i32) -> i32 cc "c" nounwind {
 .entry:
     jmp .loop(0)
 .loop(%i: i32):
@@ -432,7 +432,7 @@ export func @memcmp(%a: ptr, %b: ptr, %n: i32) -> i32 cc "c" [nounwind] {
     ret 0
 }
 
-export func @strlen(%s: ptr) -> i64 cc "c" [nounwind] {
+export func @strlen(%s: ptr) -> i64 cc "c" nounwind {
 .entry:
     jmp .loop(0)
 .loop(%i: i32):
@@ -448,9 +448,9 @@ export func @strlen(%s: ptr) -> i64 cc "c" [nounwind] {
     ret %r64
 }
 
-export func @malloc(%sz: i32) -> ptr cc "c" [nounwind] {
+export func @malloc(%sz: i32) -> ptr cc "c" nounwind {
 .entry:
-    %cp   = const.ptr @_heap_cur
+    %cp   = addr @_heap_cur
     %off  = load.i32 %cp, align 4
     %zsz  = cmp_eq.i32 %sz, 0
     %sz1  = select.i32 %zsz, 1, %sz
@@ -464,7 +464,7 @@ export func @malloc(%sz: i32) -> ptr cc "c" [nounwind] {
     %z = inttoptr.ptr 0
     ret %z
 .alloc:
-    %base = const.ptr @__heap_buf
+    %base = addr @__heap_buf
     %cur  = ptr_add.i32 %base, %off
     store.i32 %sz1, %cur, align 4
     store.i32 %nxt, %cp, align 4
@@ -472,7 +472,7 @@ export func @malloc(%sz: i32) -> ptr cc "c" [nounwind] {
     ret %res
 }
 
-export func @calloc(%n: i32, %sz: i32) -> ptr cc "c" [nounwind] {
+export func @calloc(%n: i32, %sz: i32) -> ptr cc "c" nounwind {
 .entry:
     %tot = mul.i32 %n, %sz [wrap]
     %p   = call @malloc(%tot)
@@ -486,7 +486,7 @@ export func @calloc(%n: i32, %sz: i32) -> ptr cc "c" [nounwind] {
     ret %p
 }
 
-export func @realloc(%p: ptr, %sz: i32) -> ptr cc "c" [nounwind] {
+export func @realloc(%p: ptr, %sz: i32) -> ptr cc "c" nounwind {
 .entry:
     %pi = ptrtoint.i32 %p
     %z  = cmp_eq.i32 %pi, 0
@@ -510,19 +510,19 @@ export func @realloc(%p: ptr, %sz: i32) -> ptr cc "c" [nounwind] {
     ret %np
 }
 
-export func @free(%p: ptr) -> void cc "c" [nounwind] {
+export func @free(%p: ptr) -> void cc "c" nounwind {
 .entry:
     ret
 }
 
-export func @putchar(%c: i32) -> i32 cc "c" [nounwind] {
+export func @putchar(%c: i32) -> i32 cc "c" nounwind {
 .entry:
     %b = and.i32 %c, 255
     call @_pir_xt_putc(%b)
     ret %b
 }
 
-export func @puts(%s: ptr) -> i32 cc "c" [nounwind] {
+export func @puts(%s: ptr) -> i32 cc "c" nounwind {
 .entry:
     jmp .loop(0)
 .loop(%i: i32):
@@ -541,7 +541,7 @@ export func @puts(%s: ptr) -> i32 cc "c" [nounwind] {
     ret %tot
 }
 
-func @_print_str(%s: ptr) -> i32 [nounwind] {
+func @_print_str(%s: ptr) -> i32 nounwind {
 .entry:
     jmp .loop(0)
 .loop(%i: i32):
@@ -558,7 +558,7 @@ func @_print_str(%s: ptr) -> i32 [nounwind] {
     ret %i
 }
 
-func @_print_uint(%v: i64, %base: i64, %upper: i32) -> i32 [nounwind] {
+func @_print_uint(%v: i64, %base: i64, %upper: i32) -> i32 nounwind {
 .entry:
     %z = cmp_eq.i64 %v, 0
     br %z, .zero, .conv
@@ -570,8 +570,8 @@ func @_print_uint(%v: i64, %base: i64, %upper: i32) -> i32 [nounwind] {
     %qp    = alloca i64, align 4
     %rp    = alloca i64, align 4
     %is_hi = cmp_ne.i32 %upper, 0
-    %hi_p  = const.ptr @_hex_hi
-    %lo_p  = const.ptr @_hex_lo
+    %hi_p  = addr @_hex_hi
+    %lo_p  = addr @_hex_lo
     %digs  = select.ptr %is_hi, %hi_p, %lo_p
     jmp .dloop(%v, 0)
 .dloop(%cur: i64, %n: i32):
@@ -602,12 +602,12 @@ func @_print_uint(%v: i64, %base: i64, %upper: i32) -> i32 [nounwind] {
     ret %cnt
 }
 
-func @_print_double(%v0: f64, %prec0: i32) -> i32 [nounwind] {
+func @_print_double(%v0: f64, %prec0: i32) -> i32 nounwind {
 .entry:
     %isnan = fcmp_une.f64 %v0, %v0
     br %isnan, .p_nan, .chk_sign
 .p_nan:
-    %sn = const.ptr @_str_nan
+    %sn = addr @_str_nan
     %nn = call @_print_str(%sn)
     ret %nn
 .chk_sign:
@@ -624,7 +624,7 @@ func @_print_double(%v0: f64, %prec0: i32) -> i32 [nounwind] {
     %is_inf = fcmp_ogt.f64 %v, %big
     br %is_inf, .p_inf, .do_num
 .p_inf:
-    %si = const.ptr @_str_inf
+    %si = addr @_str_inf
     %ni = call @_print_str(%si)
     %ti = add.i32 %n0, %ni [wrap]
     ret %ti
@@ -696,7 +696,7 @@ func @_print_double(%v0: f64, %prec0: i32) -> i32 [nounwind] {
     ret %res
 }
 
-export func @printf(%fmt: ptr, ...) -> i32 cc "c" [nounwind] {
+export func @printf(%fmt: ptr, ...) -> i32 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -889,7 +889,7 @@ export func @printf(%fmt: ptr, ...) -> i32 cc "c" [nounwind] {
     %sv  = va_arg.ptr %ap
     %svi = ptrtoint.i32 %sv
     %sn  = cmp_eq.i32 %svi, 0
-    %np0 = const.ptr @_str_null
+    %np0 = addr @_str_null
     %str = select.ptr %sn, %np0, %sv
     %ns  = call @_print_str(%str)
     %nts = add.i32 %tot, %ns [wrap]
@@ -900,14 +900,14 @@ export func @printf(%fmt: ptr, ...) -> i32 cc "c" [nounwind] {
     ret %final
 }
 
-export func @exit(%code: i32) -> void cc "c" [noreturn] {
+export func @exit(%code: i32) -> void cc "c" noreturn {
 .entry:
     %c = and.i32 %code, 255
     call @_pir_xt_exit(%c)
     trap
 }
 
-export func @abort() -> void cc "c" [noreturn] {
+export func @abort() -> void cc "c" noreturn {
 .entry:
     call @_pir_xt_exit(132)
     trap

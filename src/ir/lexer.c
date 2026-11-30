@@ -4,6 +4,7 @@
  */
 
 #include "ir/lexer.h"
+#include "ir/ir.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -340,6 +341,8 @@ PirToken pir_lexer_next(PirLexer *lex) {
     if (c == ':') { advance(lex); tok.kind = TOK_COLON;    return tok; }
     if (c == '=') { advance(lex); tok.kind = TOK_EQ;       return tok; }
     if (c == '+') { advance(lex); tok.kind = TOK_PLUS;     return tok; }
+    if (c == '<') { advance(lex); tok.kind = TOK_LT;       return tok; }
+    if (c == '>') { advance(lex); tok.kind = TOK_GT;       return tok; }
 
     if (c == '-') {
         if (peek(lex, 1) == '>') {
@@ -379,7 +382,24 @@ PirToken pir_lexer_next(PirLexer *lex) {
             tok.kind = TOK_ELLIPSIS;
             return tok;
         }
+        if (peek(lex, 1) == '.') {
+            advance(lex); advance(lex);
+            tok.kind = TOK_DOTDOT;
+            return tok;
+        }
         advance(lex);
+        if (isdigit((unsigned char)peek(lex, 0))) {
+            PirToken nt = lex_number(lex, false, tok.line, tok.col, tok.attached);
+            if (nt.kind != TOK_INT || nt.int_hi != 0u || nt.int_neg) {
+                if (nt.kind != TOK_ERR) {
+                    pir_diag_error(lex->diag, tok.line, tok.col, "expected unsigned integer index after '.'");
+                }
+                tok.kind = TOK_ERR;
+                return tok;
+            }
+            nt.kind = TOK_DOT_INT;
+            return nt;
+        }
         size_t start = lex->pos;
         if (!is_ident_start((unsigned char)peek(lex, 0))) {
             pir_diag_error(lex->diag, tok.line, tok.col, "expected identifier after '.'");
@@ -416,8 +436,28 @@ PirToken pir_lexer_next(PirLexer *lex) {
         return tok;
     }
 
+    if (c == '!') {
+        advance(lex);
+        size_t start = lex->pos;
+        if (!is_ident_start((unsigned char)peek(lex, 0)) && !isdigit((unsigned char)peek(lex, 0))) {
+            pir_diag_error(lex->diag, tok.line, tok.col, "expected metadata identifier after '!'");
+            tok.kind = TOK_ERR;
+            return tok;
+        }
+        while (is_ident_cont((unsigned char)peek(lex, 0))) advance(lex);
+        tok.kind = TOK_META;
+        tok.len  = lex->pos - start;
+        tok.text = pir_arena_strndup(lex->arena, lex->src + start, tok.len);
+        return tok;
+    }
+
     if (c == '@') {
         advance(lex);
+        bool is_raw = (peek(lex, 0) == 'r' && peek(lex, 1) == 'a' &&
+                       peek(lex, 2) == 'w' && peek(lex, 3) == '"');
+        if (is_raw) {
+            advance(lex); advance(lex); advance(lex);
+        }
         if (peek(lex, 0) == '"') {
             advance(lex);
             char *s = NULL;
@@ -441,10 +481,32 @@ PirToken pir_lexer_next(PirLexer *lex) {
                 tok.kind = TOK_ERR;
                 return tok;
             }
+            if (s[0] == PIR_RAW_SYM_PREFIX) {
+                pir_diag_error(lex->diag, tok.line, tok.col, "symbol name cannot start with 0x01");
+                tok.kind = TOK_ERR;
+                return tok;
+            }
+            if (is_raw) {
+                char *rs = (char *)pir_arena_alloc_aligned(lex->arena, slen + 2u, 1u);
+                rs[0] = PIR_RAW_SYM_PREFIX;
+                memcpy(rs + 1u, s, slen + 1u);
+                s = rs;
+                slen += 1u;
+            }
             tok.kind = TOK_GLOBAL;
             tok.text = s;
             tok.len  = slen;
             return tok;
+        }
+        if (isdigit((unsigned char)peek(lex, 0))) {
+            PirToken nt = lex_number(lex, false, tok.line, tok.col, tok.attached);
+            if (nt.kind != TOK_INT || nt.int_neg || nt.int_hi != 0u) {
+                pir_diag_error(lex->diag, tok.line, tok.col, "expected unsigned byte offset after '@'");
+                tok.kind = TOK_ERR;
+                return tok;
+            }
+            nt.kind = TOK_AT_INT;
+            return nt;
         }
         size_t start = lex->pos;
         if (!is_ident_start((unsigned char)peek(lex, 0))) {

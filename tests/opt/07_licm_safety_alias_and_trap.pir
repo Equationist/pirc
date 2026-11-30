@@ -7,7 +7,7 @@ target "aarch64-apple-darwin"
 
 // LICM safety:
 // 1. Load from %p may alias store to %q -> MUST remain inside loop.
-func @aliased_loop(%p: ptr, %q: ptr, %n: i32) -> i32 [nounwind] {
+func @aliased_loop(%p: ptr, %q: ptr, %n: i32) -> i32 nounwind {
 .entry:
     jmp .loop(1, 0)
 
@@ -27,7 +27,7 @@ func @aliased_loop(%p: ptr, %q: ptr, %n: i32) -> i32 [nounwind] {
 }
 
 // 2. Trapping op inside a potentially 0-trip loop MUST NOT be hoisted to preheader.
-func @guarded_div_loop(%n: i32, %d: i32) -> i32 [nounwind] {
+func @guarded_div_loop(%n: i32, %d: i32) -> i32 nounwind {
 .entry:
     jmp .loop(0, 0)
 
@@ -47,7 +47,7 @@ func @guarded_div_loop(%n: i32, %d: i32) -> i32 [nounwind] {
 
 // 3. Noalias (`restrict`) pointer load inside a conditional/0-trip loop MUST NOT
 //    be speculatively hoisted (p may be NULL!).
-func @guarded_noalias_null(%p: ptr noalias, %n: i32) -> i32 [nounwind] {
+func @guarded_noalias_null(%p: ptr noalias, %n: i32) -> i32 nounwind {
 .entry:
     jmp .loop(0, 0)
 
@@ -76,7 +76,7 @@ func @guarded_noalias_null(%p: ptr noalias, %n: i32) -> i32 [nounwind] {
     ret %res
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %slot = alloca.ptr 4, align 4
     store.i32 0, %slot, align 4

@@ -5,7 +5,7 @@ type @MixDI   = { f64, i32 }
 type @MixFI   = { f32, i32 }
 type @Big24   = { i64, i64, i64 }
 
-func @test_i64_and_w(%a: i32, %b: i32, %x: i64, %y: i64) -> i64 [nounwind] {
+func @test_i64_and_w(%a: i32, %b: i32, %x: i64, %y: i64) -> i64 nounwind {
 .entry:
     %w_add = add.i32 %a, %b [wrap]
     %w_sub = sub.i32 %a, %b [wrap]
@@ -35,7 +35,7 @@ func @test_i64_and_w(%a: i32, %b: i32, %x: i64, %y: i64) -> i64 [nounwind] {
     ret %t5
 }
 
-func @test_i128_ops(%tag: i32, %a: i128, %b: i128) -> i128 cc "c" [nounwind] {
+func @test_i128_ops(%tag: i32, %a: i128, %b: i128) -> i128 cc "c" nounwind {
 .entry:
     %sum = add.i128 %a, %b [wrap]
     %dif = sub.i128 %a, %b [wrap]
@@ -49,7 +49,7 @@ func @test_i128_ops(%tag: i32, %a: i128, %b: i128) -> i128 cc "c" [nounwind] {
     ret %r1
 }
 
-func @test_fp_and_cvts(%fa: f32, %db: f64, %iv: i64) -> i64 [nounwind] {
+func @test_fp_and_cvts(%fa: f32, %db: f64, %iv: i64) -> i64 nounwind {
 .entry:
     %da   = fpext.f64 %fa
     %sum  = fadd.f64 %da, %db
@@ -79,7 +79,7 @@ func @test_fp_and_cvts(%fa: f32, %db: f64, %iv: i64) -> i64 [nounwind] {
     ret %a3
 }
 
-func @struct_pair_f64(%out: retbuf(@PairF64), %in: byval(@PairF64)) -> void cc "c" [nounwind] {
+func @struct_pair_f64(%out: retbuf(@PairF64), %in: byval(@PairF64)) -> void cc "c" nounwind {
 .entry:
     %a  = field_ptr @PairF64, %in, 0
     %b  = field_ptr @PairF64, %in, 1
@@ -94,7 +94,7 @@ func @struct_pair_f64(%out: retbuf(@PairF64), %in: byval(@PairF64)) -> void cc "
     ret
 }
 
-func @struct_mix_di(%out: retbuf(@MixDI), %in: byval(@MixDI)) -> void cc "c" [nounwind] {
+func @struct_mix_di(%out: retbuf(@MixDI), %in: byval(@MixDI)) -> void cc "c" nounwind {
 .entry:
     %fd  = field_ptr @MixDI, %in, 0
     %fi  = field_ptr @MixDI, %in, 1
@@ -109,7 +109,7 @@ func @struct_mix_di(%out: retbuf(@MixDI), %in: byval(@MixDI)) -> void cc "c" [no
     ret
 }
 
-func @struct_big24(%out: retbuf(@Big24), %in: byval(@Big24)) -> void cc "c" [nounwind] {
+func @struct_big24(%out: retbuf(@Big24), %in: byval(@Big24)) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Big24, %in, 0
     %p1 = field_ptr @Big24, %in, 1
@@ -129,7 +129,7 @@ func @struct_big24(%out: retbuf(@Big24), %in: byval(@Big24)) -> void cc "c" [nou
     ret
 }
 
-func @dense_switch(%k: i32) -> i32 [nounwind] {
+func @dense_switch(%k: i32) -> i32 nounwind {
 .entry:
     switch.i32 %k, default .def [
         0 -> .c0, 1 -> .c1, 2 -> .c2, 3 -> .c3, 4 -> .c4,
@@ -148,7 +148,7 @@ func @dense_switch(%k: i32) -> i32 [nounwind] {
 .def: ret -1
 }
 
-func @va_sum(%n: i32, ...) -> i64 cc "c" [nounwind] {
+func @va_sum(%n: i32, ...) -> i64 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -171,7 +171,7 @@ func @va_sum(%n: i32, ...) -> i64 cc "c" [nounwind] {
     ret %s4
 }
 
-func @test_dyn_alloca(%n: i64) -> i64 [nounwind] {
+func @test_dyn_alloca(%n: i64) -> i64 nounwind {
 .entry:
     %bytes = mul.i64 %n, 8 [wrap]
     %buf = alloca_dyn %bytes, align 16
@@ -192,7 +192,7 @@ func @test_dyn_alloca(%n: i64) -> i64 [nounwind] {
     ret %res
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %r1 = call @test_i64_and_w(-19, 43, 1000000000003, 9876543210123)
 

@@ -5,8 +5,8 @@
 // EXPECT_LIR_FORBIDS: @__pir_exc_head
 target "aarch64-apple-darwin"
 
-sig @SafeSig = (i32) -> i32 cc "c" [nounwind]
-extern func @safe_fn(%x: i32) -> i32 cc "c" [nounwind]
+sig @SafeSig = (i32) -> i32 cc "c" nounwind
+extern func @safe_fn(%x: i32) -> i32 cc "c" nounwind
 
 export func @both_downgrade(%x: i32, %cb: ptr) -> i32 cc "c" {
 .entry:

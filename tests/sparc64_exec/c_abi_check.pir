@@ -10,22 +10,22 @@ type @Mix24 = { i8, f64, i32 }
 type @S32   = { i64, i64, i64, i64 }
 type @S40   = { i64, i64, i64, i64, i64 }
 
-extern func @c_mix9(%a: i32, %b: f32, %c: f64, %d: i32, %e: f32, %f: f64, %g: i32, %h: f32, %i: f64) -> f32 cc "c" [nounwind]
-extern func @c_ret_s1(%out: retbuf(@S1), %in: byval(@S1)) -> void cc "c" [nounwind]
-extern func @c_ret_s4(%out: retbuf(@S4), %in: byval(@S4)) -> void cc "c" [nounwind]
-extern func @c_ret_s8(%out: retbuf(@S8), %in: byval(@S8)) -> void cc "c" [nounwind]
-extern func @c_ret_s16(%out: retbuf(@S16), %in: byval(@S16)) -> void cc "c" [nounwind]
-extern func @c_ret_f8(%out: retbuf(@F8), %in: byval(@F8)) -> void cc "c" [nounwind]
-extern func @c_ret_d16(%out: retbuf(@D16), %in: byval(@D16)) -> void cc "c" [nounwind]
-extern func @c_ret_mix24(%out: retbuf(@Mix24), %in: byval(@Mix24)) -> void cc "c" [nounwind]
-extern func @c_ret_s32(%out: retbuf(@S32), %in: byval(@S32)) -> void cc "c" [nounwind]
-extern func @c_ret_s40(%out: retbuf(@S40), %in: byval(@S40)) -> void cc "c" [nounwind]
-extern func @c_variadic_mix(%tag: i32, ...) -> i64 cc "c" [nounwind]
-extern func @run_c_calls_pir() -> i32 cc "c" [nounwind]
+extern func @c_mix9(%a: i32, %b: f32, %c: f64, %d: i32, %e: f32, %f: f64, %g: i32, %h: f32, %i: f64) -> f32 cc "c" nounwind
+extern func @c_ret_s1(%out: retbuf(@S1), %in: byval(@S1)) -> void cc "c" nounwind
+extern func @c_ret_s4(%out: retbuf(@S4), %in: byval(@S4)) -> void cc "c" nounwind
+extern func @c_ret_s8(%out: retbuf(@S8), %in: byval(@S8)) -> void cc "c" nounwind
+extern func @c_ret_s16(%out: retbuf(@S16), %in: byval(@S16)) -> void cc "c" nounwind
+extern func @c_ret_f8(%out: retbuf(@F8), %in: byval(@F8)) -> void cc "c" nounwind
+extern func @c_ret_d16(%out: retbuf(@D16), %in: byval(@D16)) -> void cc "c" nounwind
+extern func @c_ret_mix24(%out: retbuf(@Mix24), %in: byval(@Mix24)) -> void cc "c" nounwind
+extern func @c_ret_s32(%out: retbuf(@S32), %in: byval(@S32)) -> void cc "c" nounwind
+extern func @c_ret_s40(%out: retbuf(@S40), %in: byval(@S40)) -> void cc "c" nounwind
+extern func @c_variadic_mix(%tag: i32, ...) -> i64 cc "c" nounwind
+extern func @run_c_calls_pir() -> i32 cc "c" nounwind
 
 // --- PIR functions exported to C ---
 
-export func @pir_mix9(%a: i32, %b: f32, %c: f64, %d: i32, %e: f32, %f: f64, %g: i32, %h: f32, %i: f64) -> f32 cc "c" [nounwind] {
+export func @pir_mix9(%a: i32, %b: f32, %c: f64, %d: i32, %e: f32, %f: f64, %g: i32, %h: f32, %i: f64) -> f32 cc "c" nounwind {
 .entry:
     %af = sitofp.f32 %a
     %df = sitofp.f32 %d
@@ -44,7 +44,7 @@ export func @pir_mix9(%a: i32, %b: f32, %c: f64, %d: i32, %e: f32, %f: f64, %g: 
     ret %s7
 }
 
-export func @pir_ret_s1(%out: retbuf(@S1), %in: byval(@S1)) -> void cc "c" [nounwind] {
+export func @pir_ret_s1(%out: retbuf(@S1), %in: byval(@S1)) -> void cc "c" nounwind {
 .entry:
     %pi = field_ptr @S1, %in, 0
     %po = field_ptr @S1, %out, 0
@@ -54,7 +54,7 @@ export func @pir_ret_s1(%out: retbuf(@S1), %in: byval(@S1)) -> void cc "c" [noun
     ret
 }
 
-export func @pir_ret_f8(%out: retbuf(@F8), %in: byval(@F8)) -> void cc "c" [nounwind] {
+export func @pir_ret_f8(%out: retbuf(@F8), %in: byval(@F8)) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @F8, %in, 0
     %p1 = field_ptr @F8, %in, 1
@@ -69,7 +69,7 @@ export func @pir_ret_f8(%out: retbuf(@F8), %in: byval(@F8)) -> void cc "c" [noun
     ret
 }
 
-export func @pir_ret_mix24(%out: retbuf(@Mix24), %in: byval(@Mix24)) -> void cc "c" [nounwind] {
+export func @pir_ret_mix24(%out: retbuf(@Mix24), %in: byval(@Mix24)) -> void cc "c" nounwind {
 .entry:
     %ft = field_ptr @Mix24, %in, 0
     %fd = field_ptr @Mix24, %in, 1
@@ -89,7 +89,7 @@ export func @pir_ret_mix24(%out: retbuf(@Mix24), %in: byval(@Mix24)) -> void cc 
     ret
 }
 
-export func @pir_ret_s32(%out: retbuf(@S32), %in: byval(@S32)) -> void cc "c" [nounwind] {
+export func @pir_ret_s32(%out: retbuf(@S32), %in: byval(@S32)) -> void cc "c" nounwind {
 .entry:
     %i0 = field_ptr @S32, %in, 0
     %i1 = field_ptr @S32, %in, 1
@@ -114,7 +114,7 @@ export func @pir_ret_s32(%out: retbuf(@S32), %in: byval(@S32)) -> void cc "c" [n
     ret
 }
 
-export func @pir_ret_s40(%out: retbuf(@S40), %in: byval(@S40)) -> void cc "c" [nounwind] {
+export func @pir_ret_s40(%out: retbuf(@S40), %in: byval(@S40)) -> void cc "c" nounwind {
 .entry:
     %i0 = field_ptr @S40, %in, 0
     %i1 = field_ptr @S40, %in, 1
@@ -144,7 +144,7 @@ export func @pir_ret_s40(%out: retbuf(@S40), %in: byval(@S40)) -> void cc "c" [n
     ret
 }
 
-export func @pir_variadic_sum(%tag: i32, ...) -> i64 cc "c" [nounwind] {
+export func @pir_variadic_sum(%tag: i32, ...) -> i64 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -169,7 +169,7 @@ export func @pir_variadic_sum(%tag: i32, ...) -> i64 cc "c" [nounwind] {
     ret %s5
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // 1. 9 mixed int/float/double args (slot-indexed FP regs + stack slot 6)
     %m9 = call @c_mix9(1, 2.0: f32, 3.0: f64, 4, 5.0: f32, 6.0: f64, 7, 8.0: f32, 9.0: f64)

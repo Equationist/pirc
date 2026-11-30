@@ -7,7 +7,7 @@ target "aarch64-apple-darwin"
 //  2. Pure 3-cycle rotation: jmp .rot3(%b, %c, %a, %n1)
 //  3. Overlapping shift chain: (%a <- %b, %b <- %c, %c <- %next)
 //  4. Simultaneous GP + FP 2-cycle swap
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     jmp .swap2(10, 3, 5)
 

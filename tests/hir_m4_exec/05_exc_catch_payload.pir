@@ -8,7 +8,7 @@ type @ErrObj = { i32, i32 }
 
 func @raise_err(%code: i32, %detail: i32) -> i32 {
 .entry:
-    %ep = const.ptr @g_err
+    %ep = addr @g_err
     %p_code = field_ptr @ErrObj, %ep, 0
     %p_det  = field_ptr @ErrObj, %ep, 1
     store.i32 %code, %p_code, align 4

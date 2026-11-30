@@ -14,14 +14,14 @@ type @FltPair  = { f32, f32 }
 type @Mixed8   = { i32, f32 }
 type @Mixed16  = { i64, f64 }
 
-extern func @take_int_pair(%p: byval(@IntPair)) -> i32 cc "c" [nounwind]
-extern func @take_flt_pair(%p: byval(@FltPair)) -> f32 cc "c" [nounwind]
-extern func @take_mixed_8b(%p: byval(@Mixed8)) -> i32 cc "c" [nounwind]
-extern func @take_mixed_16b(%p: byval(@Mixed16)) -> i64 cc "c" [nounwind]
-extern func @ret_int_pair(%out: retbuf(@IntPair), %a: i32, %b: i32) -> void cc "c" [nounwind]
-extern func @ret_flt_pair(%out: retbuf(@FltPair), %x: f32, %y: f32) -> void cc "c" [nounwind]
+extern func @take_int_pair(%p: byval(@IntPair)) -> i32 cc "c" nounwind
+extern func @take_flt_pair(%p: byval(@FltPair)) -> f32 cc "c" nounwind
+extern func @take_mixed_8b(%p: byval(@Mixed8)) -> i32 cc "c" nounwind
+extern func @take_mixed_16b(%p: byval(@Mixed16)) -> i64 cc "c" nounwind
+extern func @ret_int_pair(%out: retbuf(@IntPair), %a: i32, %b: i32) -> void cc "c" nounwind
+extern func @ret_flt_pair(%out: retbuf(@FltPair), %x: f32, %y: f32) -> void cc "c" nounwind
 
-export func @driver() -> i32 cc "c" [nounwind] {
+export func @driver() -> i32 cc "c" nounwind {
 .entry:
     %ip = alloca @IntPair
     %fp = alloca @FltPair

@@ -492,6 +492,8 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                     case PIR_RMW_AND:  fprintf(out, "\tand $t8, $a5, %s\n", v); break;
                     case PIR_RMW_OR:   fprintf(out, "\tor $t8, $a5, %s\n", v); break;
                     case PIR_RMW_XOR:  fprintf(out, "\txor $t8, $a5, %s\n", v); break;
+                    case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
+                    case PIR_RMW_MAX_S: case PIR_RMW_MAX_U: break;
                 }
                 if (raw_mask == 0xFFu) {
                     fprintf(out, "\tandi $t8, $t8, 255\n");

@@ -2,7 +2,7 @@
 // EXPECT_RET: 42
 target "x86_64-unknown-linux-gnu"
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %a = const.i32 100
     %b = const.i32 23

@@ -579,24 +579,48 @@ static void ti3_common(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint
     *out = res;
 }
 
-void __divti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi)  { ti3_common(out, alo, ahi, blo, bhi, 1, 0); }
-void __udivti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi) { ti3_common(out, alo, ahi, blo, bhi, 0, 0); }
-void __modti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi)  { ti3_common(out, alo, ahi, blo, bhi, 1, 1); }
-void __umodti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi) { ti3_common(out, alo, ahi, blo, bhi, 0, 1); }
+void __pir_divti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi)  { ti3_common(out, alo, ahi, blo, bhi, 1, 0); }
+void __pir_udivti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi) { ti3_common(out, alo, ahi, blo, bhi, 0, 0); }
+void __pir_modti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi)  { ti3_common(out, alo, ahi, blo, bhi, 1, 1); }
+void __pir_umodti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi) { ti3_common(out, alo, ahi, blo, bhi, 0, 1); }
 
 /* =========================================================================
- * 64-bit Software Atomics (single-core bare-metal)
+ * 64-bit Software Atomics (MIPS32r2 LL/SC striped spinlock; SMP-safe)
  * ========================================================================= */
 
+static volatile uint32_t pir_atomic8_locks[16];
+
+static inline volatile uint32_t *pir_atomic8_lock_for(const volatile void *p) {
+    uintptr_t h = (uintptr_t)p;
+    return &pir_atomic8_locks[(h >> 3u) & 15u];
+}
+
+static inline void pir_atomic8_acquire(volatile uint32_t *lk) {
+    while (__atomic_exchange_n(lk, 1u, __ATOMIC_ACQUIRE) != 0u) {
+    }
+}
+
+static inline void pir_atomic8_release(volatile uint32_t *lk) {
+    __atomic_store_n(lk, 0u, __ATOMIC_RELEASE);
+}
+
 void __pir_atomic_load_8(const volatile uint64_t *p, uint64_t *out) {
+    volatile uint32_t *lk = pir_atomic8_lock_for(p);
+    pir_atomic8_acquire(lk);
     *out = *p;
+    pir_atomic8_release(lk);
 }
 
 void __pir_atomic_store_8(volatile uint64_t *p, uint32_t lo, uint32_t hi) {
+    volatile uint32_t *lk = pir_atomic8_lock_for(p);
+    pir_atomic8_acquire(lk);
     *p = (uint64_t)lo | ((uint64_t)hi << 32u);
+    pir_atomic8_release(lk);
 }
 
 void __pir_atomic_rmw_8(volatile uint64_t *p, uint64_t *out, uint32_t op, uint32_t lo, uint32_t hi) {
+    volatile uint32_t *lk = pir_atomic8_lock_for(p);
+    pir_atomic8_acquire(lk);
     uint64_t old = *p;
     uint64_t rhs = (uint64_t)lo | ((uint64_t)hi << 32u);
     uint64_t nv  = old;
@@ -606,21 +630,26 @@ void __pir_atomic_rmw_8(volatile uint64_t *p, uint64_t *out, uint32_t op, uint32
     else if (op == 3u) nv = old | rhs;
     else if (op == 4u) nv = old ^ rhs;
     else if (op == 5u) nv = rhs;
+    *p = nv;
+    pir_atomic8_release(lk);
     *out = old;
-    *p   = nv;
 }
 
 uint8_t __pir_atomic_cmpxchg_8(volatile uint64_t *p, uint64_t *out,
                                uint32_t elo, uint32_t ehi, uint32_t nlo, uint32_t nhi) {
+    volatile uint32_t *lk = pir_atomic8_lock_for(p);
+    pir_atomic8_acquire(lk);
     uint64_t old = *p;
     uint64_t exp = (uint64_t)elo | ((uint64_t)ehi << 32u);
     uint64_t des = (uint64_t)nlo | ((uint64_t)nhi << 32u);
-    *out = old;
+    uint8_t ok = 0u;
     if (old == exp) {
         *p = des;
-        return 1u;
+        ok = 1u;
     }
-    return 0u;
+    pir_atomic8_release(lk);
+    *out = old;
+    return ok;
 }
 
 /* =========================================================================

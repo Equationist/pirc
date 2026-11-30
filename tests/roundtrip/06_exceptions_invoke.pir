@@ -1,7 +1,7 @@
 target "x86_64-unknown-linux-gnu"
 
 extern func @may_throw(%x: i32) -> i32 cc "c"
-extern func @cleanup_log(%code: i32) -> void cc "c" [nounwind]
+extern func @cleanup_log(%code: i32) -> void cc "c" nounwind
 
 export func @guarded(%x: i32) -> i32 {
 .entry:

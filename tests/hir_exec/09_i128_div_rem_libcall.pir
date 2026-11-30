@@ -3,7 +3,7 @@
 target "x86_64-unknown-linux-gnu"
 
 // Exercises i128 div_s/div_u/rem_s/rem_u lowering to __divti3/__udivti3/__modti3/__umodti3
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // Build N = (10 * 2^64) + 37
     %ten = const.i128 10

@@ -3,7 +3,7 @@
 // EXPECT_RET: 41
 target "x86_64-unknown-linux-gnu"
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %buf = alloca.ptr 16, align 16
     %p0 = ptr_add.i64 %buf, 0 [inbounds]

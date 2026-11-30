@@ -2,7 +2,7 @@
 // EXPECT_RET: 41
 target "aarch64-apple-darwin"
 
-func @no_throw_fn(%x: i32) -> i32 [nounwind] {
+func @no_throw_fn(%x: i32) -> i32 nounwind {
 .entry:
     %r = add.i32 %x, 10
     ret %r

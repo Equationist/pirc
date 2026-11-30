@@ -361,6 +361,8 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                     case PIR_RMW_OR:   fprintf(out, "\tor $24, %s, %s\n",   rd, val); break;
                     case PIR_RMW_XOR:  fprintf(out, "\txor $24, %s, %s\n",  rd, val); break;
                     case PIR_RMW_XCHG: fprintf(out, "\taddu $24, %s, $0\n", val);     break;
+                    case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
+                    case PIR_RMW_MAX_S: case PIR_RMW_MAX_U: break;
                 }
                 fprintf(out, "\tsc $24, 0(%s)\n", ptr);
                 fprintf(out, "\tbeq $24, $0, %sARM_%u\n\tnop\n", lp, seq);
@@ -384,6 +386,8 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                     case PIR_RMW_OR:   fprintf(out, "\tor $24, $24, %s\n",   val); break;
                     case PIR_RMW_XOR:  fprintf(out, "\txor $24, $24, %s\n",  val); break;
                     case PIR_RMW_XCHG: fprintf(out, "\taddu $24, %s, $0\n",  val); break;
+                    case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
+                    case PIR_RMW_MAX_S: case PIR_RMW_MAX_U: break;
                 }
                 emit_mask_subword(out, "$24", "$24", wmask);
                 fprintf(out, "\tsllv $24, $24, $15\n");

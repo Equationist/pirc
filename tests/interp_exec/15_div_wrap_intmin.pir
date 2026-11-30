@@ -2,7 +2,7 @@
 // EXPECT_RET: 29
 target "x86_64-unknown-linux-gnu"
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // INT_MIN / -1 with [wrap] must NOT trap; evaluates to INT_MIN, remainder 0
     %min32 = const.i32 -2147483648

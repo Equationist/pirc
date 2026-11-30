@@ -6,10 +6,10 @@
 // EXPECT_NO_CRITICAL_EDGES: true
 target "aarch64-apple-darwin"
 
-extern func @side_effect(%x: i32) -> i32 cc "c" [nounwind]
+extern func @side_effect(%x: i32) -> i32 cc "c" nounwind
 
 // 1. DCE removes dead pure ops (12345) while preserving side-effecting calls and reachable trap.
-export func @dce_test(%x: i32, %fail: i8) -> i32 cc "c" [nounwind] {
+export func @dce_test(%x: i32, %fail: i8) -> i32 cc "c" nounwind {
 .entry:
     %dead = mul.i32 %x, 12345
     %dead2 = add.i32 %dead, 7
@@ -24,7 +24,7 @@ export func @dce_test(%x: i32, %fail: i8) -> i32 cc "c" [nounwind] {
 }
 
 // 2. EdgeSplit splits critical edge (.entry -> .join) because .entry has 2 succs and .join has 2 preds.
-export func @critical_edge_test(%cond: i8, %a: i32, %b: i32) -> i32 cc "c" [nounwind] {
+export func @critical_edge_test(%cond: i8, %a: i32, %b: i32) -> i32 cc "c" nounwind {
 .entry:
     br %cond, .join(%a), .alt
 

@@ -8,11 +8,11 @@ target "x86_64-unknown-linux-gnu"
 
 type @SimdWrap = { v4f32 }
 
-extern func @c_i128_add(%a: i128, %b: i128) -> i64 cc "c" [nounwind]
-extern func @c_v4f32_dot(%a: v4f32, %b: v4f32) -> f32 cc "c" [nounwind]
-extern func @c_v4f32_wrap(%w: byval(@SimdWrap)) -> f32 cc "c" [nounwind]
+extern func @c_i128_add(%a: i128, %b: i128) -> i64 cc "c" nounwind
+extern func @c_v4f32_dot(%a: v4f32, %b: v4f32) -> f32 cc "c" nounwind
+extern func @c_v4f32_wrap(%w: byval(@SimdWrap)) -> f32 cc "c" nounwind
 
-export func @driver(%a: i128, %b: i128, %v: v4f32) -> i64 cc "c" [nounwind] {
+export func @driver(%a: i128, %b: i128, %v: v4f32) -> i64 cc "c" nounwind {
 .entry:
     %w = alloca @SimdWrap, align 16
     %wf = field_ptr @SimdWrap, %w, 0

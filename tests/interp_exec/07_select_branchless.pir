@@ -2,7 +2,7 @@
 // EXPECT_RET: 31
 target "x86_64-unknown-linux-gnu"
 
-func @clamp_i32(%x: i32, %lo: i32, %hi: i32) -> i32 [nounwind] {
+func @clamp_i32(%x: i32, %lo: i32, %hi: i32) -> i32 nounwind {
 .entry:
     %lt = cmp_lt_s.i32 %x, %lo
     %v1 = select.i32 %lt, %lo, %x
@@ -11,7 +11,7 @@ func @clamp_i32(%x: i32, %lo: i32, %hi: i32) -> i32 [nounwind] {
     ret %v2
 }
 
-func @abs_i32(%x: i32) -> i32 [nounwind] {
+func @abs_i32(%x: i32) -> i32 nounwind {
 .entry:
     %neg = sub.i32 0, %x
     %is_neg = cmp_lt_s.i32 %x, 0
@@ -19,7 +19,7 @@ func @abs_i32(%x: i32) -> i32 [nounwind] {
     ret %r
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %c1 = call @clamp_i32(-50, 10, 20)
     %c2 = call @clamp_i32(15, 10, 20)

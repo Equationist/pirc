@@ -8,19 +8,19 @@ type @HFA8F = { f32, f32, f32, f32, f32, f32, f32, f32 }
 type @S16   = { i64, i64 }
 type @S24   = { i64, i64, i64 }
 
-extern func @c_sum10(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64, %g: i64, %h: i64, %i: i64, %j: i64) -> i64 cc "c" [nounwind]
-extern func @c_mix_args(%a: i32, %b: f64, %c: f32, %d: i32, %e: f64) -> f64 cc "c" [nounwind]
-extern func @c_ret_s1(%out: retbuf(@S1), %in: byval(@S1)) -> void cc "c" [nounwind]
-extern func @c_ret_s3(%out: retbuf(@S3), %in: byval(@S3)) -> void cc "c" [nounwind]
-extern func @c_ret_sf8(%out: retbuf(@SF8), %k: i32, %in: byval(@SF8), %after: i64) -> void cc "c" [nounwind]
-extern func @c_ret_sd16(%out: retbuf(@SD16), %in: byval(@SD16)) -> void cc "c" [nounwind]
-extern func @c_ret_hfa8(%out: retbuf(@HFA8F), %in: byval(@HFA8F)) -> void cc "c" [nounwind]
-extern func @c_ret_s16(%out: retbuf(@S16), %in: byval(@S16)) -> void cc "c" [nounwind]
-extern func @c_ret_s24(%out: retbuf(@S24), %in: byval(@S24)) -> void cc "c" [nounwind]
-extern func @c_sum_va(%n: i32, ...) -> i64 cc "c" [nounwind]
-extern func @c_run_checks_from_c() -> i32 cc "c" [nounwind]
+extern func @c_sum10(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64, %g: i64, %h: i64, %i: i64, %j: i64) -> i64 cc "c" nounwind
+extern func @c_mix_args(%a: i32, %b: f64, %c: f32, %d: i32, %e: f64) -> f64 cc "c" nounwind
+extern func @c_ret_s1(%out: retbuf(@S1), %in: byval(@S1)) -> void cc "c" nounwind
+extern func @c_ret_s3(%out: retbuf(@S3), %in: byval(@S3)) -> void cc "c" nounwind
+extern func @c_ret_sf8(%out: retbuf(@SF8), %k: i32, %in: byval(@SF8), %after: i64) -> void cc "c" nounwind
+extern func @c_ret_sd16(%out: retbuf(@SD16), %in: byval(@SD16)) -> void cc "c" nounwind
+extern func @c_ret_hfa8(%out: retbuf(@HFA8F), %in: byval(@HFA8F)) -> void cc "c" nounwind
+extern func @c_ret_s16(%out: retbuf(@S16), %in: byval(@S16)) -> void cc "c" nounwind
+extern func @c_ret_s24(%out: retbuf(@S24), %in: byval(@S24)) -> void cc "c" nounwind
+extern func @c_sum_va(%n: i32, ...) -> i64 cc "c" nounwind
+extern func @c_run_checks_from_c() -> i32 cc "c" nounwind
 
-export func @pir_sum10(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64, %g: i64, %h: i64, %i: i64, %j: i64) -> i64 cc "c" [nounwind] {
+export func @pir_sum10(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64, %g: i64, %h: i64, %i: i64, %j: i64) -> i64 cc "c" nounwind {
 .entry:
     %t1 = mul.i64 %b, 2 [wrap]
     %s1 = add.i64 %a, %t1 [wrap]
@@ -43,7 +43,7 @@ export func @pir_sum10(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64, %g:
     ret %s9
 }
 
-export func @pir_mix_args(%a: i32, %b: f64, %c: f32, %d: i32, %e: f64) -> f64 cc "c" [nounwind] {
+export func @pir_mix_args(%a: i32, %b: f64, %c: f32, %d: i32, %e: f64) -> f64 cc "c" nounwind {
 .entry:
     %ad = sitofp.f64 %a
     %cd = fpext.f64 %c
@@ -59,7 +59,7 @@ export func @pir_mix_args(%a: i32, %b: f64, %c: f32, %d: i32, %e: f64) -> f64 cc
     ret %s3
 }
 
-export func @pir_ret_s1(%out: retbuf(@S1), %in: byval(@S1)) -> void cc "c" [nounwind] {
+export func @pir_ret_s1(%out: retbuf(@S1), %in: byval(@S1)) -> void cc "c" nounwind {
 .entry:
     %pi = field_ptr @S1, %in, 0
     %v  = load.i8 %pi, align 1
@@ -69,7 +69,7 @@ export func @pir_ret_s1(%out: retbuf(@S1), %in: byval(@S1)) -> void cc "c" [noun
     ret
 }
 
-export func @pir_ret_s3(%out: retbuf(@S3), %in: byval(@S3)) -> void cc "c" [nounwind] {
+export func @pir_ret_s3(%out: retbuf(@S3), %in: byval(@S3)) -> void cc "c" nounwind {
 .entry:
     %i0 = field_ptr @S3, %in, 0
     %i1 = field_ptr @S3, %in, 1
@@ -89,7 +89,7 @@ export func @pir_ret_s3(%out: retbuf(@S3), %in: byval(@S3)) -> void cc "c" [noun
     ret
 }
 
-export func @pir_ret_sf8(%out: retbuf(@SF8), %k: i32, %in: byval(@SF8), %after: i64) -> void cc "c" [nounwind] {
+export func @pir_ret_sf8(%out: retbuf(@SF8), %k: i32, %in: byval(@SF8), %after: i64) -> void cc "c" nounwind {
 .entry:
     %i0 = field_ptr @SF8, %in, 0
     %i1 = field_ptr @SF8, %in, 1
@@ -106,7 +106,7 @@ export func @pir_ret_sf8(%out: retbuf(@SF8), %k: i32, %in: byval(@SF8), %after: 
     ret
 }
 
-export func @pir_ret_sd16(%out: retbuf(@SD16), %in: byval(@SD16)) -> void cc "c" [nounwind] {
+export func @pir_ret_sd16(%out: retbuf(@SD16), %in: byval(@SD16)) -> void cc "c" nounwind {
 .entry:
     %i0 = field_ptr @SD16, %in, 0
     %i1 = field_ptr @SD16, %in, 1
@@ -121,7 +121,7 @@ export func @pir_ret_sd16(%out: retbuf(@SD16), %in: byval(@SD16)) -> void cc "c"
     ret
 }
 
-export func @pir_ret_hfa8(%out: retbuf(@HFA8F), %in: byval(@HFA8F)) -> void cc "c" [nounwind] {
+export func @pir_ret_hfa8(%out: retbuf(@HFA8F), %in: byval(@HFA8F)) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @HFA8F, %in, 0
     %p1 = field_ptr @HFA8F, %in, 1
@@ -166,7 +166,7 @@ export func @pir_ret_hfa8(%out: retbuf(@HFA8F), %in: byval(@HFA8F)) -> void cc "
     ret
 }
 
-export func @pir_ret_s16(%out: retbuf(@S16), %in: byval(@S16)) -> void cc "c" [nounwind] {
+export func @pir_ret_s16(%out: retbuf(@S16), %in: byval(@S16)) -> void cc "c" nounwind {
 .entry:
     %i0 = field_ptr @S16, %in, 0
     %i1 = field_ptr @S16, %in, 1
@@ -181,7 +181,7 @@ export func @pir_ret_s16(%out: retbuf(@S16), %in: byval(@S16)) -> void cc "c" [n
     ret
 }
 
-export func @pir_ret_s24(%out: retbuf(@S24), %in: byval(@S24)) -> void cc "c" [nounwind] {
+export func @pir_ret_s24(%out: retbuf(@S24), %in: byval(@S24)) -> void cc "c" nounwind {
 .entry:
     %i0 = field_ptr @S24, %in, 0
     %i1 = field_ptr @S24, %in, 1
@@ -201,7 +201,7 @@ export func @pir_ret_s24(%out: retbuf(@S24), %in: byval(@S24)) -> void cc "c" [n
     ret
 }
 
-export func @pir_sum_va(%n: i32, ...) -> i64 cc "c" [nounwind] {
+export func @pir_sum_va(%n: i32, ...) -> i64 cc "c" nounwind {
 .entry:
     %ap = alloca va_list
     va_start %ap
@@ -232,7 +232,7 @@ export func @pir_sum_va(%n: i32, ...) -> i64 cc "c" [nounwind] {
     ret %s4
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %cr = call @c_run_checks_from_c()
     %c0 = cmp_ne.i32 %cr, 0

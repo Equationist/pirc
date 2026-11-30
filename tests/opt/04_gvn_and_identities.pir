@@ -7,7 +7,7 @@
 target "aarch64-apple-darwin"
 
 // GVN must eliminate redundant dominating expressions and fold safe algebraic identities.
-export func @gvn_and_peepholes(%x: i32, %y: i32) -> i32 cc "c" [nounwind] {
+export func @gvn_and_peepholes(%x: i32, %y: i32) -> i32 cc "c" nounwind {
 .entry:
     %sum1 = add.i32 %x, %y
     %zero = xor.i32 %x, %x

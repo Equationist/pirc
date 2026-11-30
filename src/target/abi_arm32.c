@@ -75,9 +75,7 @@ static void arm32_walk_hfa(const PirModule *mod, const PirTargetSpec *target,
     uint32_t aid = ty.u.agg_id;
     if (aid >= mod->agg_types.len) { w->valid = false; return; }
     const PirAggDef *agg = &mod->agg_types.data[aid];
-    if (agg->kind == PIR_AGG_PAD) {
-        w->valid = false;
-    } else if (agg->kind == PIR_AGG_ARRAY) {
+    if (agg->kind == PIR_AGG_ARRAY) {
         PirTypeLayout el = pir_type_layout(mod, target, agg->elem_type);
         if (el.size == 0u || agg->array_len == 0u || agg->array_len > 4u) {
             w->valid = false;
@@ -122,7 +120,9 @@ static void arm32_walk_hfa(const PirModule *mod, const PirTargetSpec *target,
         uint64_t pos = 0u;
         for (uint32_t i = 0u; i < agg->field_count && w->valid; ++i) {
             PirTypeLayout fl = pir_type_layout(mod, target, agg->fields[i]);
-            uint64_t foff = is_packed ? pos : arm32_align_up(pos, fl.align);
+            uint64_t foff = (agg->kind == PIR_AGG_LAYOUT)
+                            ? (agg->field_offsets ? agg->field_offsets[i] : 0u)
+                            : (is_packed ? pos : arm32_align_up(pos, fl.align));
             if (!pir_abi_is_pad_only_agg(mod, agg->fields[i])) {
                 arm32_walk_hfa(mod, target, agg->fields[i], base_off + foff, w);
             }
@@ -334,6 +334,8 @@ bool pir_abi_arm32_param(const PirModule *mod, const PirTargetSpec *target,
             case PIR_SCALAR_I16:
             case PIR_SCALAR_I32:
             case PIR_SCALAR_PTR:
+            case PIR_SCALAR_IPTR:
+            case PIR_SCALAR_F16:
             case PIR_SCALAR_VALIST:
             case PIR_SCALAR_VOID:
                 out->kind      = PIR_ABI_DIRECT;

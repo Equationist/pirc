@@ -101,6 +101,7 @@ typedef struct {
 
 typedef enum {
     FIX_ABS32 = 0,
+    FIX_REL32_DIFF,
     FIX_L32R,
     FIX_CALL0,
     FIX_J,
@@ -113,6 +114,7 @@ typedef struct {
     SecKind  sec;
     uint32_t off;
     char    *sym;
+    char    *sub_sym;
     int      file_id;
     int64_t  addend;
 } Fixup;
@@ -222,6 +224,7 @@ static void add_fixup(AsmState *st, FixKind kind, SecKind sec, uint32_t off,
     f->sec     = sec;
     f->off     = off;
     f->sym     = xstrdup(sym);
+    f->sub_sym = NULL;
     f->file_id = file_id;
     f->addend  = addend;
 }
@@ -504,6 +507,22 @@ static bool assemble_file(AsmState *st, const char *path, int file_id) {
             } else if (strcmp(mn, ".word") == 0 || strcmp(mn, ".long") == 0 || strcmp(mn, ".4byte") == 0) {
                 char *ops[64]; int n = split_operands(p, ops, 64);
                 for (int i = 0; i < n; ++i) {
+                    /* Check for symA [+ imm] - symB relative difference */
+                    char *minus = strstr(ops[i], " - ");
+                    if (minus && !isdigit((unsigned char)minus[3]) && minus[3] != '-') {
+                        *minus = '\0';
+                        bool is_sym = false; char sn[256]; int64_t iv = 0;
+                        char subn[256];
+                        unquote_ident(minus + 3, subn, sizeof(subn));
+                        if (!parse_expr(ops[i], &is_sym, sn, sizeof(sn), &iv) || !is_sym) {
+                            fprintf(stderr, "%s:%d: bad .word diff expr\n", path, lineno);
+                            fclose(fp); return false;
+                        }
+                        add_fixup(st, FIX_REL32_DIFF, cur_sec, (uint32_t)st->secs[cur_sec].len, sn, file_id, iv);
+                        st->fixups[st->fix_len - 1u].sub_sym = xstrdup(subn);
+                        sec_u32(&st->secs[cur_sec], 0u);
+                        continue;
+                    }
                     bool is_sym = false; char sn[256]; int64_t iv = 0;
                     if (!parse_expr(ops[i], &is_sym, sn, sizeof(sn), &iv)) {
                         fprintf(stderr, "%s:%d: bad .word expr '%s'\n", path, lineno, ops[i]);
@@ -537,9 +556,21 @@ static bool assemble_file(AsmState *st, const char *path, int file_id) {
                 emit_escaped_string(&st->secs[cur_sec], p, false);
             } else if (strcmp(mn, ".asciz") == 0 || strcmp(mn, ".string") == 0) {
                 emit_escaped_string(&st->secs[cur_sec], p, true);
+            } else if (strcmp(mn, ".set") == 0 || strcmp(mn, ".equ") == 0) {
+                char *ops[4]; int n = split_operands(p, ops, 4);
+                if (n >= 2) {
+                    char lhs[256], rhs[256];
+                    unquote_ident(ops[0], lhs, sizeof(lhs));
+                    unquote_ident(ops[1], rhs, sizeof(rhs));
+                    Sym *ts = find_sym(st, rhs, file_id);
+                    if (ts && ts->defined) {
+                        define_sym(st, lhs, file_id, ts->sec, ts->off);
+                    }
+                }
             } else if (strcmp(mn, ".type") == 0 || strcmp(mn, ".size") == 0 ||
                        strcmp(mn, ".file") == 0 || strcmp(mn, ".loc") == 0 ||
                        strcmp(mn, ".local") == 0 || strcmp(mn, ".ident") == 0 ||
+                       strcmp(mn, ".hidden") == 0 ||
                        strncmp(mn, ".cfi_", 5) == 0) {
                 /* Metadata directives ignored in static bare-metal image. */
             } else {
@@ -730,6 +761,16 @@ int main(int argc, char **argv) {
             case FIX_ABS32:
                 write_u32_at(slot, target);
                 break;
+            case FIX_REL32_DIFF: {
+                Sym *bsym = find_sym(&st, f->sub_sym, f->file_id);
+                if (!bsym || !bsym->defined) {
+                    fprintf(stderr, "xtensa_as_ld: undefined base symbol '%s'\n", f->sub_sym);
+                    return 1;
+                }
+                uint32_t baddr = st.secs[bsym->sec].vaddr + bsym->off;
+                write_u32_at(slot, (uint32_t)(target - baddr));
+                break;
+            }
             case FIX_L32R: {
                 uint32_t base = (pc + 3u) & ~3u;
                 int32_t diff = (int32_t)(target - base);

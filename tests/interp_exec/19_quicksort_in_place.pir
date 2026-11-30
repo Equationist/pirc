@@ -2,7 +2,7 @@
 // EXPECT_RET: 92
 target "x86_64-unknown-linux-gnu"
 
-func @partition(%arr: ptr, %lo: i64, %hi: i64) -> i64 [nounwind] {
+func @partition(%arr: ptr, %lo: i64, %hi: i64) -> i64 nounwind {
 .entry:
     %hi_off = mul.i64 %hi, 4
     %piv_p = ptr_add.i64 %arr, %hi_off [inbounds]
@@ -39,7 +39,7 @@ func @partition(%arr: ptr, %lo: i64, %hi: i64) -> i64 [nounwind] {
     ret %i
 }
 
-func @qsort(%arr: ptr, %lo: i64, %hi: i64) -> void [nounwind] {
+func @qsort(%arr: ptr, %lo: i64, %hi: i64) -> void nounwind {
 .entry:
     %ok = cmp_lt_s.i64 %lo, %hi
     br %ok, .split, .done
@@ -56,7 +56,7 @@ func @qsort(%arr: ptr, %lo: i64, %hi: i64) -> void [nounwind] {
     ret
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // Unsorted: [34, 7, 23, 32, 5, 62, 1, 19] -> sorted: [1, 5, 7, 19, 23, 32, 34, 62]
     %arr = alloca.ptr 32, align 4

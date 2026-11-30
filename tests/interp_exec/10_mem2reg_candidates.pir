@@ -3,7 +3,7 @@
 target "x86_64-unknown-linux-gnu"
 
 // Frontend-style alloca-backed locals in .entry (prime target for mem2reg + -O0/-O2 diff test)
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %i_slot = alloca.ptr 4, align 4
     %acc_slot = alloca.ptr 4, align 4

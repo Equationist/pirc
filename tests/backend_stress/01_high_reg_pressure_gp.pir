@@ -4,7 +4,7 @@ target "aarch64-apple-darwin"
 
 // High GP register pressure across a call:
 // 18 simultaneously live i64 values across @clobber_gp force spills and callee-saved x19..x28 preservation.
-func @clobber_gp(%x: i64) -> i64 [nounwind] {
+func @clobber_gp(%x: i64) -> i64 nounwind {
 .entry:
     %t0 = add.i64 %x, 11
     %t1 = mul.i64 %t0, 3
@@ -21,7 +21,7 @@ func @clobber_gp(%x: i64) -> i64 [nounwind] {
     ret %res
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %v0  = const.i64 1
     %v1  = add.i64 %v0, 1

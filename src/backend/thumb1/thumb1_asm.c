@@ -890,6 +890,8 @@ static void emit_inst(T1AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                 case PIR_RMW_XOR:
                     emit_alu2_lo(ctx, "eors", true, t_nv, d, v);
                     break;
+                case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
+                case PIR_RMW_MAX_S: case PIR_RMW_MAX_U: break;
             }
             fprintf(out, "\t%s %s, [%s]\n", stm, gp_name(t_nv), gp_name(p));
             fprintf(out, "\tdmb sy\n\tmsr primask, %s\n", gp_name(t_pm));

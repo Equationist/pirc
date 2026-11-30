@@ -5,17 +5,17 @@ type @S3  = { i8, i8, i8 }
 type @S8  = { i32, i32 }
 type @S20 = { i32, i32, i32, i32, i32 }
 
-extern func @c_sum6(%a: i32, %b: i32, %c: i32, %d: i32, %e: i32, %f: i32) -> i32 cc "c" [nounwind]
-extern func @c_add_i64(%tag: i32, %x: i64, %y: i64) -> i64 cc "c" [nounwind]
-extern func @c_fp_lead(%a: f32, %b: f64, %c: f32) -> f64 cc "c" [nounwind]
-extern func @c_fp_after_int(%a: i32, %b: f32, %c: f64) -> f64 cc "c" [nounwind]
-extern func @c_take_s1_s3_s20(%p1: byval(@S1), %p3: byval(@S3), %p20: byval(@S20)) -> i32 cc "c" [nounwind]
-extern func @c_make_s8(%out: retbuf(@S8), %a: i32, %d: f64) -> void cc "c" [nounwind]
-extern func @c_make_s1(%out: retbuf(@S1), %d: f64) -> void cc "c" [nounwind]
-extern func @c_sum_va(%n: i32, ...) -> i32 cc "c" [nounwind]
-extern func @c_run_checks_from_c() -> i32 cc "c" [nounwind]
+extern func @c_sum6(%a: i32, %b: i32, %c: i32, %d: i32, %e: i32, %f: i32) -> i32 cc "c" nounwind
+extern func @c_add_i64(%tag: i32, %x: i64, %y: i64) -> i64 cc "c" nounwind
+extern func @c_fp_lead(%a: f32, %b: f64, %c: f32) -> f64 cc "c" nounwind
+extern func @c_fp_after_int(%a: i32, %b: f32, %c: f64) -> f64 cc "c" nounwind
+extern func @c_take_s1_s3_s20(%p1: byval(@S1), %p3: byval(@S3), %p20: byval(@S20)) -> i32 cc "c" nounwind
+extern func @c_make_s8(%out: retbuf(@S8), %a: i32, %d: f64) -> void cc "c" nounwind
+extern func @c_make_s1(%out: retbuf(@S1), %d: f64) -> void cc "c" nounwind
+extern func @c_sum_va(%n: i32, ...) -> i32 cc "c" nounwind
+extern func @c_run_checks_from_c() -> i32 cc "c" nounwind
 
-export func @pir_sum6(%a: i32, %b: i32, %c: i32, %d: i32, %e: i32, %f: i32) -> i32 cc "c" [nounwind] {
+export func @pir_sum6(%a: i32, %b: i32, %c: i32, %d: i32, %e: i32, %f: i32) -> i32 cc "c" nounwind {
 .entry:
     %t1 = mul.i32 %b, 2 [wrap]
     %t2 = add.i32 %a, %t1 [wrap]
@@ -30,7 +30,7 @@ export func @pir_sum6(%a: i32, %b: i32, %c: i32, %d: i32, %e: i32, %f: i32) -> i
     ret %r
 }
 
-export func @pir_add_i64(%tag: i32, %x: i64, %y: i64) -> i64 cc "c" [nounwind] {
+export func @pir_add_i64(%tag: i32, %x: i64, %y: i64) -> i64 cc "c" nounwind {
 .entry:
     %t64 = sext.i64 %tag
     %m   = mul.i64 %t64, 1000 [wrap]
@@ -39,7 +39,7 @@ export func @pir_add_i64(%tag: i32, %x: i64, %y: i64) -> i64 cc "c" [nounwind] {
     ret %s2
 }
 
-export func @pir_fp_lead(%a: f32, %b: f64, %c: f32) -> f64 cc "c" [nounwind] {
+export func @pir_fp_lead(%a: f32, %b: f64, %c: f32) -> f64 cc "c" nounwind {
 .entry:
     %ad = fpext.f64 %a
     %cd = fpext.f64 %c
@@ -51,7 +51,7 @@ export func @pir_fp_lead(%a: f32, %b: f64, %c: f32) -> f64 cc "c" [nounwind] {
     ret %s2
 }
 
-export func @pir_fp_after_int(%a: i32, %b: f32, %c: f64) -> f64 cc "c" [nounwind] {
+export func @pir_fp_after_int(%a: i32, %b: f32, %c: f64) -> f64 cc "c" nounwind {
 .entry:
     %ad = sitofp.f64 %a
     %bd = fpext.f64 %b
@@ -62,7 +62,7 @@ export func @pir_fp_after_int(%a: i32, %b: f32, %c: f64) -> f64 cc "c" [nounwind
     ret %s2
 }
 
-export func @pir_take_s1_s3_s20(%p1: byval(@S1), %p3: byval(@S3), %p20: byval(@S20)) -> i32 cc "c" [nounwind] {
+export func @pir_take_s1_s3_s20(%p1: byval(@S1), %p3: byval(@S3), %p20: byval(@S20)) -> i32 cc "c" nounwind {
 .entry:
     %q1  = field_ptr @S1, %p1, 0
     %v1  = load.i8 %q1, align 1
@@ -103,7 +103,7 @@ export func @pir_take_s1_s3_s20(%p1: byval(@S1), %p3: byval(@S3), %p20: byval(@S
     ret %s7
 }
 
-export func @pir_make_s8(%out: retbuf(@S8), %a: i32, %d: f64) -> void cc "c" [nounwind] {
+export func @pir_make_s8(%out: retbuf(@S8), %a: i32, %d: f64) -> void cc "c" nounwind {
 .entry:
     %v0 = add.i32 %a, 100 [wrap]
     %di = fptosi.i32 %d [sat]
@@ -115,7 +115,7 @@ export func @pir_make_s8(%out: retbuf(@S8), %a: i32, %d: f64) -> void cc "c" [no
     ret
 }
 
-export func @pir_make_s1(%out: retbuf(@S1), %d: f64) -> void cc "c" [nounwind] {
+export func @pir_make_s1(%out: retbuf(@S1), %d: f64) -> void cc "c" nounwind {
 .entry:
     %di = fptosi.i32 %d [sat]
     %b  = trunc.i8 %di
@@ -124,7 +124,7 @@ export func @pir_make_s1(%out: retbuf(@S1), %d: f64) -> void cc "c" [nounwind] {
     ret
 }
 
-export func @pir_sum_va(%n: i32, ...) -> i32 cc "c" [nounwind] {
+export func @pir_sum_va(%n: i32, ...) -> i32 cc "c" nounwind {
 .entry:
     %ap  = alloca va_list
     va_start %ap
@@ -156,7 +156,7 @@ export func @pir_sum_va(%n: i32, ...) -> i32 cc "c" [nounwind] {
     ret %s5
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %cr = call @c_run_checks_from_c()
     %c0 = cmp_ne.i32 %cr, 0

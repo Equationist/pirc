@@ -3,7 +3,7 @@
 // EXPECT_RET: 62
 target "x86_64-unknown-linux-gnu"
 
-func @classify(%k: i32) -> i32 [nounwind] {
+func @classify(%k: i32) -> i32 nounwind {
 .entry:
     // Sparse switch with negative keys -> tests has_switch=false binary-tree lowering
     switch.i32 %k, default .def(1) [
@@ -21,7 +21,7 @@ func @classify(%k: i32) -> i32 [nounwind] {
     ret %d
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // 11 + 17 + 3 + 19 + 11 + 1 = 62
     %r1 = call @classify(-100)

@@ -5,7 +5,7 @@ target "x86_64-unknown-linux-gnu"
 // 4x4 f32 matrix multiplication: A[i,j] = (i+1), B[i,j] = (j+1)
 // C[i,j] = sum_{k=0..3} (i+1)*(j+1) = 4*(i+1)*(j+1)
 // Trace(C) = 4*(1*1 + 2*2 + 3*3 + 4*4) = 4*(1+4+9+16) = 120; return 120 - 20 = 100
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     %A = alloca.ptr 64, align 16
     %B = alloca.ptr 64, align 16

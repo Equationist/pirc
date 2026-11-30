@@ -10,9 +10,9 @@ target "x86_64-unknown-linux-gnu"
 
 type @Pair = { i32, i32 }
 
-extern func @vprintf(%fmt: ptr, %ap: byval(va_list)) -> i32 cc "c" [nounwind]
+extern func @vprintf(%fmt: ptr, %ap: byval(va_list)) -> i32 cc "c" nounwind
 
-export func @sysv_varargs(%fmt: ptr, %count: i32, ...) -> i32 cc "c" [nounwind] {
+export func @sysv_varargs(%fmt: ptr, %count: i32, ...) -> i32 cc "c" nounwind {
 .entry:
     %ap  = alloca va_list
     %ap2 = alloca va_list

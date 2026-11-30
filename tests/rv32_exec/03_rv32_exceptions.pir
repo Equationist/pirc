@@ -10,7 +10,7 @@ func @may_throw(%flag: i32) -> i32 {
     %z = cmp_ne.i32 %flag, 0
     br %z, .do_throw, .no_throw
 .do_throw:
-    %p = const.ptr @exc_payload
+    %p = addr @exc_payload
     resume %p
 .no_throw:
     ret 17

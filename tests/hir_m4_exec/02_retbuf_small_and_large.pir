@@ -7,7 +7,7 @@ type @Vec2F   = { f32, f32 }
 type @Big4    = { i64, i64, i64, i64 }
 
 // 8B composite return (x0 on Darwin ARM64)
-export func @make_pair(%out: retbuf(@IntPair), %a: i32, %b: i32) -> void cc "c" [nounwind] {
+export func @make_pair(%out: retbuf(@IntPair), %a: i32, %b: i32) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @IntPair, %out, 0
     %p1 = field_ptr @IntPair, %out, 1
@@ -17,7 +17,7 @@ export func @make_pair(%out: retbuf(@IntPair), %a: i32, %b: i32) -> void cc "c" 
 }
 
 // 2-element HFA return (s0, s1 on Darwin ARM64)
-export func @make_vec2(%out: retbuf(@Vec2F), %x: f32, %y: f32) -> void cc "c" [nounwind] {
+export func @make_vec2(%out: retbuf(@Vec2F), %x: f32, %y: f32) -> void cc "c" nounwind {
 .entry:
     %p0 = field_ptr @Vec2F, %out, 0
     %p1 = field_ptr @Vec2F, %out, 1
@@ -27,7 +27,7 @@ export func @make_vec2(%out: retbuf(@Vec2F), %x: f32, %y: f32) -> void cc "c" [n
 }
 
 // 32B indirect return (x8 on Darwin ARM64); also tests aliasing when %out == %in in caller
-export func @inc_big(%out: retbuf(@Big4), %in: byval(@Big4), %delta: i64) -> void cc "c" [nounwind] {
+export func @inc_big(%out: retbuf(@Big4), %in: byval(@Big4), %delta: i64) -> void cc "c" nounwind {
 .entry:
     %i0 = field_ptr @Big4, %in, 0
     %i1 = field_ptr @Big4, %in, 1
@@ -54,7 +54,7 @@ export func @inc_big(%out: retbuf(@Big4), %in: byval(@Big4), %delta: i64) -> voi
     ret
 }
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // 1. IntPair: (11, 13) -> sum 24
     %ip = alloca @IntPair

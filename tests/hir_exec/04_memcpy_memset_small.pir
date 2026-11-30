@@ -5,7 +5,7 @@ target "x86_64-unknown-linux-gnu"
 type @Vec4 = { i32, i32, i32, i32 }
 type @Buf16 = [16 x i8]
 
-export func @main() -> i32 cc "c" [nounwind] {
+export func @main() -> i32 cc "c" nounwind {
 .entry:
     // Small constant-length memcpy (16 bytes -> unrollable path)
     %src = alloca @Vec4

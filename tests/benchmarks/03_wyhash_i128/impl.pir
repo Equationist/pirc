@@ -1,6 +1,6 @@
 target "aarch64-apple-darwin"
 
-export func @bench_run() -> i64 cc "c" [nounwind] {
+export func @bench_run() -> i64 cc "c" nounwind {
 .entry:
     %s0 = const.i64 0xA0761D6478BD642F
     %s1 = const.i64 0xE7037ED1A0B428DB

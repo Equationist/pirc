@@ -164,8 +164,11 @@ static void hoist_inst(PirFunction *fn, PirBlockId from_b, uint32_t idx, PirBloc
     if (ins->op == PIR_OP_PTR_ADD) {
         ins->flags &= ~(uint32_t)PIR_FLAG_INBOUNDS;
     }
-    if (ins->results[0] != PIR_INVALID_ID) fn->values.data[ins->results[0]].def_block = pre;
-    if (ins->results[1] != PIR_INVALID_ID) fn->values.data[ins->results[1]].def_block = pre;
+    uint32_t rc = pir_inst_result_count(ins);
+    for (uint32_t r = 0u; r < rc; ++r) {
+        PirValueId rv = pir_inst_result(ins, r);
+        if (rv != PIR_INVALID_ID) fn->values.data[rv].def_block = pre;
+    }
 }
 
 void pir_opt_licm(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {

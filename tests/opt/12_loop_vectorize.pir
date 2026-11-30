@@ -7,8 +7,8 @@
 
 target "aarch64-apple-darwin"
 
-extern func @malloc(%sz: i64) -> ptr cc "c" [nounwind]
-extern func @free(%p: ptr) -> void cc "c" [nounwind]
+extern func @malloc(%sz: i64) -> ptr cc "c" nounwind
+extern func @free(%p: ptr) -> void cc "c" nounwind
 
 func @vec_clamp(%dst: ptr noalias, %src: ptr noalias, %n: i64, %gain: f32, %lo: f32, %hi: f32) -> void cc "c" {
 .entry:

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * Freestanding bare-metal LoongArch64 LP64D runtime for QEMU virt:
- *   - Little-endian 128-bit division/modulo helpers (__divti3, __udivti3, __modti3, __umodti3)
+ *   - Little-endian 128-bit division/modulo helpers (__pir_divti3, __pir_udivti3, __pir_modti3, __pir_umodti3)
  *   - Exception unwinding (__pir_exc_head, __pir_unwind_resume)
  *   - printf/snprintf, malloc/calloc/realloc/free, memcpy/memmove/memset/strlen/strcmp/puts/putchar
  */
@@ -71,16 +71,16 @@ static void ti3_common(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint
     *out = res;
 }
 
-void __udivti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi) {
+void __pir_udivti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi) {
     ti3_common(out, alo, ahi, blo, bhi, 0, 0);
 }
-void __umodti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi) {
+void __pir_umodti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi) {
     ti3_common(out, alo, ahi, blo, bhi, 0, 1);
 }
-void __divti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi) {
+void __pir_divti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi) {
     ti3_common(out, alo, ahi, blo, bhi, 1, 0);
 }
-void __modti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi) {
+void __pir_modti3(U128 *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi) {
     ti3_common(out, alo, ahi, blo, bhi, 1, 1);
 }
 

@@ -11,9 +11,11 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 PASS=0
 FAIL=0
 
-# Compile runtime/pir_rt.c once for linking exception tests
+# Compile runtime/pir_rt.c and runtime/pir_os_posix.c once for linking exception & PAL tests
 RT_OBJ="$TMP_DIR/pir_rt.o"
+OS_OBJ="$TMP_DIR/pir_os_posix.o"
 cc -O2 -c runtime/pir_rt.c -o "$RT_OBJ"
+cc -std=c99 -O2 -c runtime/pir_os_posix.c -o "$OS_OBJ"
 
 run_native_suite() {
     dir="$1"
@@ -39,7 +41,7 @@ run_native_suite() {
             fi
 
             if [ "$link_rt" = "1" ]; then
-                link_cmd_extra="$RT_OBJ"
+                link_cmd_extra="$RT_OBJ $OS_OBJ -lpthread"
             else
                 link_cmd_extra=""
             fi
@@ -175,6 +177,32 @@ if cmp -s "$TMP_DIR/det1.s" "$TMP_DIR/det2.s"; then
 else
     echo "FAIL: non-deterministic assembly output"
     diff -u "$TMP_DIR/det1.s" "$TMP_DIR/det2.s"
+    FAIL=$((FAIL + 1))
+fi
+
+echo "[M6 gate] Checking --unwind=table PC-range LSDA unwinding on ARM64..."
+cc -c -O2 -fno-omit-frame-pointer runtime/pir_rt.c -o "$TMP_DIR/rt_tw.o"
+TW_OK=1
+for t in tests/hir_m4_exec/06_exc_multiframe_cleanup_resume.pir tests/hir_m4_exec/07_exc_nested_and_loop_lifo.pir tests/hir_m4_exec/08_exc_void_and_indirect_invoke.pir tests/hir_m4_exec/17_v1_m3_multiret_and_attrs.pir; do
+    set +e
+    "$BIN" --interp "$t" >/dev/null 2>&1
+    tw_exp=$?
+    set -e
+    "$BIN" --unwind=table -O2 -c "$t" -o "$TMP_DIR/tw.o"
+    cc "$TMP_DIR/tw.o" "$TMP_DIR/rt_tw.o" -lm -o "$TMP_DIR/tw.exe"
+    set +e
+    "$TMP_DIR/tw.exe" >/dev/null 2>&1
+    tw_got=$?
+    set -e
+    if [ "$tw_got" != "$tw_exp" ]; then
+        echo "FAIL: --unwind=table mismatch on $t (exp=$tw_exp got=$tw_got)"
+        TW_OK=0
+    fi
+done
+if [ "$TW_OK" -eq 1 ]; then
+    echo "  TABLE-UNWIND ARM64 PASS"
+    PASS=$((PASS + 1))
+else
     FAIL=$((FAIL + 1))
 fi
 

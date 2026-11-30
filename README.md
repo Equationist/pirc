@@ -1,6 +1,6 @@
 # pirc — Portable Intermediate Representation (PIR) Reference Compiler
 
-`pirc` is a strict C99 reference compiler, verifier, optimizer, LIR interpreter/sanitizer, and native code generator for the **Portable Intermediate Representation (PIR)** v0.3.0 (`docs/PIR.md`).
+`pirc` is a strict C99 reference compiler, verifier, optimizer, LIR interpreter/sanitizer, and native code generator for the **Portable Intermediate Representation (PIR)** v1.0.0 (`docs/PIR.md`).
 
 ## Features
 
@@ -13,6 +13,7 @@
 - **Frontends:**
   - `frontends/slimcc-pir/`: PIR HIR C frontend adapted from [`slimcc`](https://github.com/fuhsnn/slimcc) with 3-stage self-hosting bootstrap support.
   - `frontends/ada83-pir/`: Ada 83 → DIANA → PIR frontend (`diana2pir` + C99 runtime) using the vendored [`diana`](https://github.com/reznikmm/diana) Ada 83 frontend in `frontends/diana/`.
+  - `frontends/zig-pir/`: Zero-upstream-edits Zig AIR → PIR backend (`zig-pir`) linking directly against an unmodified upstream Zig compiler frontend.
 
 ## Quick Start
 
@@ -33,17 +34,23 @@ make bootstrap
 # Build Ada 83 frontend and run Ada 83 tests (requires GNAT/gprbuild + built DIANA)
 make ada83-pir
 make test-ada83
+
+# Build Zig AIR -> PIR backend and run Zig tests (syncs read-only with upstream Zig)
+make zig-pir
+make test-zig
 ```
 
 ## Repository Layout
 
-- `docs/PIR.md` — PIR v0.3.0 specification
+- `docs/PIR.md` — PIR v1.0.0 specification
+- `docs/PAL.md` — Optional Platform Abstraction Layer (`__pir_os_*`) companion specification
 - `IMPLEMENTATION_PLAN.md` — Architecture and milestone plan
 - `src/` — `pirc` compiler (`common/`, `ir/`, `analysis/`, `target/`, `lower/`, `opt/`, `interp/`, `backend/`)
 - `runtime/` — Minimal native shadow-stack exception runtime (`pir_rt.c`)
 - `frontends/slimcc-pir/` — C → PIR frontend (adapted from `slimcc`)
 - `frontends/ada83-pir/` — Ada 83 → PIR frontend (`diana2pir`) and runtime
 - `frontends/diana/` — Vendored upstream DIANA Ada 83 frontend
+- `frontends/zig-pir/` — Zero-upstream-edits Zig AIR → PIR backend (`zig-pir`)
 - `tests/` — Unit, round-trip, negative verifier, interpreter, lowering, optimization, C ABI conformance, bootstrap, Ada 83, and benchmark suites
 
 ## Licensing
