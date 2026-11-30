@@ -27,67 +27,8 @@ static uint32_t redir_blk(const I386AsmCtx *ctx, uint32_t bid) {
     return ctx->blk_redir ? ctx->blk_redir[bid] : bid;
 }
 
-static bool i386_ci_eq(const char *a, const char *b) {
-    while (*a && *b) {
-        unsigned char ca = (unsigned char)*a++;
-        unsigned char cb = (unsigned char)*b++;
-        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
-        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
-        if (ca != cb) return false;
-    }
-    return *a == '\0' && *b == '\0';
-}
-
-static bool i386_needs_sym_quote(const char *s) {
-    static const char *const RESERVED[] = {
-        "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp", "eip",
-        "ax",  "bx",  "cx",  "dx",  "si",  "di",  "bp",  "sp",  "ip",
-        "al",  "bl",  "cl",  "dl",  "ah",  "bh",  "ch",  "dh",
-        "cs",  "ds",  "es",  "fs",  "gs",  "ss",  "st",  "eiz",
-        "eflags", "flags", "mxcsr", "fpcr", "fpsr",
-        "byte", "word", "dword", "qword", "tbyte", "oword",
-        "mmword", "xmmword", "ymmword", "zmmword", "fword", "xword",
-        "long", "float", "double",
-        "ptr", "offset", "short", "near", "far", "flat", "seg",
-        "not", "and", "or", "xor", "shl", "shr", "mod"
-    };
-    if (!s || !s[0]) return true;
-    for (size_t i = 0u; i < sizeof(RESERVED) / sizeof(RESERVED[0]); ++i) {
-        if (i386_ci_eq(s, RESERVED[i])) return true;
-    }
-    char lo[16];
-    size_t len = strlen(s);
-    if (len >= sizeof(lo)) return false;
-    for (size_t i = 0u; i <= len; ++i) {
-        unsigned char c = (unsigned char)s[i];
-        lo[i] = (char)((c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c);
-    }
-    if ((lo[0] == 'x' || lo[0] == 'y' || lo[0] == 'z') &&
-        lo[1] == 'm' && lo[2] == 'm' && lo[3] >= '0' && lo[3] <= '7' && len == 4u) {
-        return true;
-    }
-    if (len == 3u &&
-        ((lo[0] == 'm' && lo[1] == 'm') ||
-         (lo[0] == 's' && lo[1] == 't') ||
-         (lo[0] == 'f' && lo[1] == 'p')) &&
-        lo[2] >= '0' && lo[2] <= '7') {
-        return true;
-    }
-    return false;
-}
-
 static void i386_emit_sym(FILE *out, const PirTargetSpec *target, const char *name) {
-    pir_asm_emit_sym(out, target, name, NULL, i386_needs_sym_quote);
-}
-
-static const char *i386_cc_str(MCond c) {
-    static const char *const CC[16] = {
-        [MCOND_EQ] = "e",  [MCOND_NE] = "ne", [MCOND_CS] = "ae", [MCOND_CC] = "b",
-        [MCOND_MI] = "s",  [MCOND_PL] = "ns", [MCOND_VS] = "o",  [MCOND_VC] = "no",
-        [MCOND_HI] = "a",  [MCOND_LS] = "be", [MCOND_GE] = "ge", [MCOND_LT] = "l",
-        [MCOND_GT] = "g",  [MCOND_LE] = "le", [MCOND_P]  = "p",  [MCOND_NP] = "np"
-    };
-    return ((unsigned)c < 16u) ? CC[(unsigned)c] : "e";
+    pir_asm_emit_sym(out, target, name, NULL, pir_asm_x86_needs_sym_quote);
 }
 
 static const char *gp32(MPReg p) {
@@ -113,13 +54,6 @@ static const char *gp_w(MPReg p, uint8_t w) {
 
 static void fmt_xmm(char *buf, size_t cap, MPReg p) {
     snprintf(buf, cap, "xmm%u", x64_reg_num(p) & 7u);
-}
-
-static const char *ptr_qual(uint8_t w) {
-    if (w == 1u) return "byte ptr";
-    if (w == 2u) return "word ptr";
-    if (w == 4u) return "dword ptr";
-    return "qword ptr";
 }
 
 static void emit_mem_disp(FILE *out, MPReg base, int64_t disp) {
@@ -198,7 +132,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 fprintf(out, ", %s\n", gp8(btmp));
                 fprintf(out, "\txchg %s, %s\n", gp32(btmp), gp32(val));
             } else {
-                fprintf(out, "\tmov %s ", ptr_qual(ins->width));
+                fprintf(out, "\tmov %s ", pir_asm_x86_ptr_qual(ins->width));
                 emit_mem_disp(out, bas, disp);
                 fprintf(out, ", %s\n", gp_w(val, ins->width));
             }
@@ -353,10 +287,10 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             return;
 
         case MI_X64_SETCC:
-            fprintf(out, "\tset%s %s\n", i386_cc_str(ins->ops[1].u.cond), gp8(ins->ops[0].u.preg));
+            fprintf(out, "\tset%s %s\n", pir_asm_x86_cc_str(ins->ops[1].u.cond), gp8(ins->ops[0].u.preg));
             return;
         case MI_X64_CMOVCC:
-            fprintf(out, "\tcmov%s %s, %s\n", i386_cc_str(ins->ops[2].u.cond),
+            fprintf(out, "\tcmov%s %s, %s\n", pir_asm_x86_cc_str(ins->ops[2].u.cond),
                     gp32(ins->ops[0].u.preg), gp32(ins->ops[1].u.preg));
             return;
 
@@ -368,7 +302,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             /* Pinned: ops[0]=eax (dst), ops[1]=ecx (ptr), ops[2]=edx (val). */
             PirRmwOp rop = (PirRmwOp)ins->aux_id;
             uint8_t w = ins->width;
-            const char *pq = ptr_qual(w);
+            const char *pq = pir_asm_x86_ptr_qual(w);
             if (rop == PIR_RMW_XCHG) {
                 fprintf(out, "\tmov eax, edx\n");
                 fprintf(out, "\txchg %s [ecx], %s\n", pq, gp_w(X64_RAX, w));
@@ -399,7 +333,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         case MI_X64_ATOMIC_CAS: {
             /* Pinned: ops[0]=eax (in=exp, out=old), ops[1]=edx (out=ok), ops[2]=ebx (ptr), ops[3]=ecx (des). */
             uint8_t w = ins->width;
-            fprintf(out, "\tlock cmpxchg %s [ebx], %s\n", ptr_qual(w), gp_w(X64_RCX, w));
+            fprintf(out, "\tlock cmpxchg %s [ebx], %s\n", pir_asm_x86_ptr_qual(w), gp_w(X64_RCX, w));
             fprintf(out, "\tsete dl\n");
             fprintf(out, "\tmovzx edx, dl\n");
             if (w == 1u)      fprintf(out, "\tmovzx eax, al\n");
@@ -412,7 +346,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             fmt_xmm(x0, sizeof(x0), ins->ops[0].u.preg);
             fprintf(out, "\t%s %s, %s [%sFC%u_%u]\n",
                     ins->width == 4u ? "movss" : "movsd", x0,
-                    ptr_qual(ins->width), lp, mf->fn_index, cid);
+                    pir_asm_x86_ptr_qual(ins->width), lp, mf->fn_index, cid);
             return;
         }
 
@@ -426,14 +360,14 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
 
         case MI_X64_MOVX_RM:
             fmt_xmm(x0, sizeof(x0), ins->ops[0].u.preg);
-            fprintf(out, "\t%s %s, %s ", ins->width == 4u ? "movss" : "movsd", x0, ptr_qual(ins->width));
+            fprintf(out, "\t%s %s, %s ", ins->width == 4u ? "movss" : "movsd", x0, pir_asm_x86_ptr_qual(ins->width));
             emit_mem_disp(out, ins->ops[1].u.preg, ins->ops[2].u.imm);
             fputc('\n', out);
             return;
 
         case MI_X64_MOVX_MR:
             fmt_xmm(x0, sizeof(x0), ins->ops[0].u.preg);
-            fprintf(out, "\t%s %s ", ins->width == 4u ? "movss" : "movsd", ptr_qual(ins->width));
+            fprintf(out, "\t%s %s ", ins->width == 4u ? "movss" : "movsd", pir_asm_x86_ptr_qual(ins->width));
             emit_mem_disp(out, ins->ops[1].u.preg, ins->ops[2].u.imm);
             fprintf(out, ", %s\n", x0);
             return;
@@ -492,7 +426,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             return;
 
         case MI_X64_JCC:
-            fprintf(out, "\tj%s %sF%u_B%u\n", i386_cc_str(ins->ops[0].u.cond),
+            fprintf(out, "\tj%s %sF%u_B%u\n", pir_asm_x86_cc_str(ins->ops[0].u.cond),
                     lp, mf->fn_index, redir_blk(ctx, ins->ops[1].u.block_id));
             return;
 
@@ -575,9 +509,9 @@ static bool i386_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
     pir_asm_build_blk_redir(mf, MI_X64_JMP, &blk_redir, &blk_skip);
     ctx->blk_redir = blk_redir;
 
-    pir_asm_emit_func_prologue(out, mod, target, mf, 4u, "@", i386_needs_sym_quote);
+    pir_asm_emit_func_prologue(out, mod, target, mf, 4u, "@", pir_asm_x86_needs_sym_quote);
     pir_asm_emit_blocks(out, mod, target, mf, blk_redir, blk_skip, MI_X64_JMP, false, emit_inst, ctx);
-    pir_asm_emit_func_epilogue(out, mod, target, mf, i386_needs_sym_quote);
+    pir_asm_emit_func_epilogue(out, mod, target, mf, pir_asm_x86_needs_sym_quote);
     pir_asm_emit_const_pool(out, target, mf->fn_index, &ctx->fp_pool, "FC", NULL);
     pir_const_pool_free(&ctx->fp_pool);
 
@@ -590,6 +524,6 @@ static bool i386_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
 void pir_i386_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target) {
     I386AsmCtx *ctx = (I386AsmCtx *)calloc(1u, sizeof(I386AsmCtx));
     if (!ctx) abort();
-    pir_asm_std_emitter_setup(em, &ctx->base, out, target, i386_needs_sym_quote, i386_emit_function);
+    pir_asm_std_emitter_setup(em, &ctx->base, out, target, pir_asm_x86_needs_sym_quote, i386_emit_function);
     ctx->base.header_prefix = "\t.intel_syntax noprefix\n";
 }

@@ -87,11 +87,8 @@ static bool xt_needs_sym_quote(const char *name) {
         long n = strtol(name + 1, &end, 10);
         if (end && *end == '\0' && n >= 0 && n <= 15) return true;
     }
-    static const char *const RESERVED[] = { "sp", "SP", "sar", "SAR", "ps", "PS" };
-    for (size_t i = 0u; i < sizeof(RESERVED) / sizeof(RESERVED[0]); ++i) {
-        if (strcmp(name, RESERVED[i]) == 0) return true;
-    }
-    return false;
+    static const char *const RESERVED[] = { "sp", "sar", "ps" };
+    return pir_asm_name_in_list(name, RESERVED, sizeof(RESERVED) / sizeof(RESERVED[0]), true);
 }
 
 static const char *gp_name(MPReg r) {

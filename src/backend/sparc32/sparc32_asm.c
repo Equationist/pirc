@@ -27,11 +27,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static bool sparc_needs_sym_quote(const char *name) {
-    (void)name;
-    return false;
-}
-
 static const char *sparc_reg_name(MPReg r) {
     static const char *const G_N[8] = { "%g0", "%g1", "%g2", "%g3", "%g4", "%g5", "%g6", "%g7" };
     static const char *const O_N[8] = { "%o0", "%o1", "%o2", "%o3", "%o4", "%o5", "%sp", "%o7" };
@@ -101,18 +96,6 @@ static const char *emit_addr_g1(FILE *out, MPReg base, int64_t disp, int64_t *ou
     return "%g1";
 }
 
-static void emit_mem_op(FILE *out, const char *mnem, const char *reg, const char *base, int64_t imm, bool is_store) {
-    if (is_store) {
-        if (imm == 0) fprintf(out, "\t%s %s, [%s]\n", mnem, reg, base);
-        else if (imm > 0) fprintf(out, "\t%s %s, [%s+%" PRId64 "]\n", mnem, reg, base, imm);
-        else fprintf(out, "\t%s %s, [%s%" PRId64 "]\n", mnem, reg, base, imm);
-    } else {
-        if (imm == 0) fprintf(out, "\t%s [%s], %s\n", mnem, base, reg);
-        else if (imm > 0) fprintf(out, "\t%s [%s+%" PRId64 "], %s\n", mnem, base, imm, reg);
-        else fprintf(out, "\t%s [%s%" PRId64 "], %s\n", mnem, base, imm, reg);
-    }
-}
-
 static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t func_id,
                               const MInst *ins, PirConstPool *pool, uint32_t *lbl_seq) {
     switch ((int)ins->op) {
@@ -164,8 +147,8 @@ static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t f
                     fprintf(out, "\tadd %s, %%g1, %%g1\n", sparc_reg_name(base));
                     br = "%g1"; imm = 0;
                 }
-                emit_mem_op(out, ins->is_signed ? "ldsb" : "ldub", "%g2", br, imm, false);
-                emit_mem_op(out, "ldub", "%g3", br, imm + 1, false);
+                pir_asm_sparc_emit_mem_op(out, ins->is_signed ? "ldsb" : "ldub", "%g2", br, imm, false);
+                pir_asm_sparc_emit_mem_op(out, "ldub", "%g3", br, imm + 1, false);
                 fprintf(out, "\tsll %%g2, 8, %%g2\n");
                 fprintf(out, "\tor %%g2, %%g3, %s\n", dn);
             } else if (unaligned && ins->width == 4u) {
@@ -176,14 +159,14 @@ static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t f
                     fprintf(out, "\tadd %s, %%g1, %%g1\n", sparc_reg_name(base));
                     br = "%g1"; imm = 0;
                 }
-                emit_mem_op(out, "ldub", "%g2", br, imm, false);
-                emit_mem_op(out, "ldub", "%g3", br, imm + 1, false);
+                pir_asm_sparc_emit_mem_op(out, "ldub", "%g2", br, imm, false);
+                pir_asm_sparc_emit_mem_op(out, "ldub", "%g3", br, imm + 1, false);
                 fprintf(out, "\tsll %%g2, 8, %%g2\n");
                 fprintf(out, "\tor %%g2, %%g3, %%g2\n");
-                emit_mem_op(out, "ldub", "%g3", br, imm + 2, false);
+                pir_asm_sparc_emit_mem_op(out, "ldub", "%g3", br, imm + 2, false);
                 fprintf(out, "\tsll %%g2, 8, %%g2\n");
                 fprintf(out, "\tor %%g2, %%g3, %%g2\n");
-                emit_mem_op(out, "ldub", "%g3", br, imm + 3, false);
+                pir_asm_sparc_emit_mem_op(out, "ldub", "%g3", br, imm + 3, false);
                 fprintf(out, "\tsll %%g2, 8, %%g2\n");
                 fprintf(out, "\tor %%g2, %%g3, %s\n", dn);
             } else {
@@ -192,7 +175,7 @@ static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t f
                                                     : "ld";
                 int64_t imm = 0;
                 const char *br = emit_addr_g1(out, base, disp, &imm);
-                emit_mem_op(out, mn, dn, br, imm, false);
+                pir_asm_sparc_emit_mem_op(out, mn, dn, br, imm, false);
             }
             break;
         }
@@ -211,8 +194,8 @@ static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t f
                     br = "%g1"; imm = 0;
                 }
                 fprintf(out, "\tsrl %s, 8, %%g2\n", sn);
-                emit_mem_op(out, "stb", "%g2", br, imm, true);
-                emit_mem_op(out, "stb", sn, br, imm + 1, true);
+                pir_asm_sparc_emit_mem_op(out, "stb", "%g2", br, imm, true);
+                pir_asm_sparc_emit_mem_op(out, "stb", sn, br, imm + 1, true);
             } else if (unaligned && ins->width == 4u) {
                 int64_t imm = 0;
                 const char *br = emit_addr_g1(out, base, disp, &imm);
@@ -222,17 +205,17 @@ static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t f
                     br = "%g1"; imm = 0;
                 }
                 fprintf(out, "\tsrl %s, 24, %%g2\n", sn);
-                emit_mem_op(out, "stb", "%g2", br, imm, true);
+                pir_asm_sparc_emit_mem_op(out, "stb", "%g2", br, imm, true);
                 fprintf(out, "\tsrl %s, 16, %%g2\n", sn);
-                emit_mem_op(out, "stb", "%g2", br, imm + 1, true);
+                pir_asm_sparc_emit_mem_op(out, "stb", "%g2", br, imm + 1, true);
                 fprintf(out, "\tsrl %s, 8, %%g2\n", sn);
-                emit_mem_op(out, "stb", "%g2", br, imm + 2, true);
-                emit_mem_op(out, "stb", sn, br, imm + 3, true);
+                pir_asm_sparc_emit_mem_op(out, "stb", "%g2", br, imm + 2, true);
+                pir_asm_sparc_emit_mem_op(out, "stb", sn, br, imm + 3, true);
             } else {
                 const char *mn = (ins->width == 1u) ? "stb" : (ins->width == 2u) ? "sth" : "st";
                 int64_t imm = 0;
                 const char *br = emit_addr_g1(out, base, disp, &imm);
-                emit_mem_op(out, mn, sn, br, imm, true);
+                pir_asm_sparc_emit_mem_op(out, mn, sn, br, imm, true);
             }
             break;
         }
@@ -252,7 +235,7 @@ static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t f
                     br = "%g1"; imm = 0;
                 }
                 for (uint8_t k = 0u; k < ins->width; ++k) {
-                    emit_mem_op(out, "ldub", "%g2", br, imm + (int64_t)k, false);
+                    pir_asm_sparc_emit_mem_op(out, "ldub", "%g2", br, imm + (int64_t)k, false);
                     fprintf(out, "\tstb %%g2, [%%fp-%u]\n", (unsigned)(8u - k));
                 }
                 fprintf(out, "\tld [%%fp-8], %s\n", sparc_reg_name(d));
@@ -266,12 +249,12 @@ static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t f
                     fprintf(out, "\tadd %s, %%g1, %%g1\n", sparc_reg_name(base));
                     br = "%g1"; imm = 0;
                 }
-                emit_mem_op(out, "ld", sparc_reg_name(d), br, imm, false);
-                emit_mem_op(out, "ld", sparc_fp_lo_name(d), br, imm + 4, false);
+                pir_asm_sparc_emit_mem_op(out, "ld", sparc_reg_name(d), br, imm, false);
+                pir_asm_sparc_emit_mem_op(out, "ld", sparc_fp_lo_name(d), br, imm + 4, false);
             } else {
                 int64_t imm = 0;
                 const char *br = emit_addr_g1(out, base, disp, &imm);
-                emit_mem_op(out, "ld", sparc_reg_name(d), br, imm, false);
+                pir_asm_sparc_emit_mem_op(out, "ld", sparc_reg_name(d), br, imm, false);
             }
             break;
         }
@@ -293,7 +276,7 @@ static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t f
                 }
                 for (uint8_t k = 0u; k < ins->width; ++k) {
                     fprintf(out, "\tldub [%%fp-%u], %%g2\n", (unsigned)(8u - k));
-                    emit_mem_op(out, "stb", "%g2", br, imm + (int64_t)k, true);
+                    pir_asm_sparc_emit_mem_op(out, "stb", "%g2", br, imm + (int64_t)k, true);
                 }
             } else if (ins->width == 8u) {
                 int64_t imm = 0;
@@ -303,12 +286,12 @@ static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t f
                     fprintf(out, "\tadd %s, %%g1, %%g1\n", sparc_reg_name(base));
                     br = "%g1"; imm = 0;
                 }
-                emit_mem_op(out, "st", sparc_reg_name(s), br, imm, true);
-                emit_mem_op(out, "st", sparc_fp_lo_name(s), br, imm + 4, true);
+                pir_asm_sparc_emit_mem_op(out, "st", sparc_reg_name(s), br, imm, true);
+                pir_asm_sparc_emit_mem_op(out, "st", sparc_fp_lo_name(s), br, imm + 4, true);
             } else {
                 int64_t imm = 0;
                 const char *br = emit_addr_g1(out, base, disp, &imm);
-                emit_mem_op(out, "st", sparc_reg_name(s), br, imm, true);
+                pir_asm_sparc_emit_mem_op(out, "st", sparc_reg_name(s), br, imm, true);
             }
             break;
         }
@@ -1043,11 +1026,11 @@ static bool sparc32_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     pir_asm_emit_section_directive(out, mod, target, fn->section,
                                    PIR_GSEG_DATA, false, false, true);
     fprintf(out, "\t.p2align 2\n");
-    pir_asm_emit_linkage(out, target, fn->linkage, fn->name, sparc_needs_sym_quote);
+    pir_asm_emit_linkage(out, target, fn->linkage, fn->name, NULL);
     fputs("\t.type ", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, sparc_needs_sym_quote);
+    pir_asm_emit_sym(out, target, fn->name, NULL, NULL);
     fputs(", @function\n", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, sparc_needs_sym_quote);
+    pir_asm_emit_sym(out, target, fn->name, NULL, NULL);
     fputs(":\n", out);
 
     PirConstPool pool = {0};
@@ -1062,9 +1045,9 @@ static bool sparc32_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     }
 
     fputs("\t.size ", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, sparc_needs_sym_quote);
+    pir_asm_emit_sym(out, target, fn->name, NULL, NULL);
     fputs(", .-", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, sparc_needs_sym_quote);
+    pir_asm_emit_sym(out, target, fn->name, NULL, NULL);
     fputs("\n\n", out);
 
     if (pool.len > 0u || mf->jtables.len > 0u) {
@@ -1101,7 +1084,7 @@ void pir_sparc32_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTarget
     if (!ctx) abort();
     ctx->out         = out;
     ctx->target      = target;
-    ctx->needs_quote = sparc_needs_sym_quote;
+    ctx->needs_quote = NULL;
 
     em->ctx                = ctx;
     em->emit_module_header = pir_asm_std_emit_header;

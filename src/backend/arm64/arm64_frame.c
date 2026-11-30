@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#include "backend/asm_common.h"
 #include "backend/backend.h"
 #include "backend/isel_common.h"
 
@@ -20,15 +21,13 @@ static void emit_mov_u64(MInstVec *out, MPReg dst, uint64_t val, uint32_t loc) {
     for (uint32_t i = 0u; i < 4u; ++i) {
         if (chunks[i] == 0u && !(first && i == 3u)) continue;
         if (first) {
-            MInst m = minst_make(MI_A64_MOVZ, 8u, loc);
+            MInst m = minst_make_2(MI_A64_MOVZ, 8u, loc, mop_preg_def(dst), mop_imm(chunks[i]));
             m.aux_width = (uint8_t)(i * 16u);
-            m.op_count = 2u; m.ops[0] = mop_preg_def(dst); m.ops[1] = mop_imm(chunks[i]);
             PIR_VEC_PUSH(out, m);
             first = false;
         } else {
-            MInst k = minst_make(MI_A64_MOVK, 8u, loc);
+            MInst k = minst_make_2(MI_A64_MOVK, 8u, loc, mop_preg_defuse(dst), mop_imm(chunks[i]));
             k.aux_width = (uint8_t)(i * 16u);
-            k.op_count = 2u; k.ops[0] = mop_preg_defuse(dst); k.ops[1] = mop_imm(chunks[i]);
             PIR_VEC_PUSH(out, k);
         }
     }
@@ -44,30 +43,25 @@ static void emit_add_signed_off(MInstVec *out, MPReg dst, MPReg base, int64_t of
                 m.aux_id = 0u; m.op_count = 1u; m.ops[0] = mop_preg_def(dst);
                 PIR_VEC_PUSH(out, m);
             } else {
-                MInst m = minst_make(MI_A64_MOV_RR, 8u, loc);
-                m.op_count = 2u; m.ops[0] = mop_preg_def(dst); m.ops[1] = mop_preg_use(base);
-                PIR_VEC_PUSH(out, m);
+                PIR_VEC_PUSH(out, minst_make_2(MI_A64_MOV_RR, 8u, loc, mop_preg_def(dst), mop_preg_use(base)));
             }
         }
         return;
     }
     if (off > 0 && off <= 4095) {
-        MInst a = minst_make(MI_A64_ADD_RI, 8u, loc);
-        a.op_count = 3u; a.ops[0] = mop_preg_def(dst); a.ops[1] = mop_preg_use(base); a.ops[2] = mop_imm(off);
-        PIR_VEC_PUSH(out, a);
+        PIR_VEC_PUSH(out, minst_make_3(MI_A64_ADD_RI, 8u, loc,
+            mop_preg_def(dst), mop_preg_use(base), mop_imm(off)));
         return;
     }
     if (off < 0 && -off <= 4095) {
-        MInst s = minst_make(MI_A64_SUB_RI, 8u, loc);
-        s.op_count = 3u; s.ops[0] = mop_preg_def(dst); s.ops[1] = mop_preg_use(base); s.ops[2] = mop_imm(-off);
-        PIR_VEC_PUSH(out, s);
+        PIR_VEC_PUSH(out, minst_make_3(MI_A64_SUB_RI, 8u, loc,
+            mop_preg_def(dst), mop_preg_use(base), mop_imm(-off)));
         return;
     }
     uint64_t mag = (off < 0) ? (uint64_t)(-off) : (uint64_t)off;
     emit_mov_u64(out, scratch, mag, loc);
-    MInst op = minst_make(off < 0 ? MI_A64_SUB_RR : MI_A64_ADD_RR, 8u, loc);
-    op.op_count = 3u; op.ops[0] = mop_preg_def(dst); op.ops[1] = mop_preg_use(base); op.ops[2] = mop_preg_use(scratch);
-    PIR_VEC_PUSH(out, op);
+    PIR_VEC_PUSH(out, minst_make_3(off < 0 ? MI_A64_SUB_RR : MI_A64_ADD_RR, 8u, loc,
+        mop_preg_def(dst), mop_preg_use(base), mop_preg_use(scratch)));
 }
 
 static bool fits_ldr_str_imm(int64_t off, uint8_t width) {
@@ -80,22 +74,16 @@ static void emit_mem_at_base_off(MInstVec *out, bool is_load, MPReg reg,
                                  MPReg base, int64_t off, uint8_t width,
                                  bool is_signed, MPReg addr_scratch, uint32_t loc) {
     if (fits_ldr_str_imm(off, width)) {
-        MInst m = minst_make(is_load ? MI_A64_LDR : MI_A64_STR, width, loc);
+        MInst m = minst_make_3(is_load ? MI_A64_LDR : MI_A64_STR, width, loc,
+            is_load ? mop_preg_def(reg) : mop_preg_use(reg), mop_preg_use(base), mop_imm(off));
         m.is_signed = is_signed;
-        m.op_count  = 3u;
-        m.ops[0]    = is_load ? mop_preg_def(reg) : mop_preg_use(reg);
-        m.ops[1]    = mop_preg_use(base);
-        m.ops[2]    = mop_imm(off);
         PIR_VEC_PUSH(out, m);
         return;
     }
     emit_add_signed_off(out, addr_scratch, base, off, addr_scratch, loc);
-    MInst m = minst_make(is_load ? MI_A64_LDR : MI_A64_STR, width, loc);
+    MInst m = minst_make_3(is_load ? MI_A64_LDR : MI_A64_STR, width, loc,
+        is_load ? mop_preg_def(reg) : mop_preg_use(reg), mop_preg_use(addr_scratch), mop_imm(0));
     m.is_signed = is_signed;
-    m.op_count  = 3u;
-    m.ops[0]    = is_load ? mop_preg_def(reg) : mop_preg_use(reg);
-    m.ops[1]    = mop_preg_use(addr_scratch);
-    m.ops[2]    = mop_imm(0);
     PIR_VEC_PUSH(out, m);
 }
 
@@ -105,60 +93,36 @@ static void emit_sp_adjust(MInstVec *out, bool is_sub, uint64_t bytes,
     if (is_sub && probe_mode == 1) {
         /* Darwin ARM64 stack probe: size in x9, call ___chkstk_darwin, then sub sp, sp, x9. */
         emit_mov_u64(out, A64_GP(9u), bytes, loc);
-        MInst bl = minst_make(MI_A64_BL, 8u, loc);
-        bl.op_count = 1u;
-        bl.ops[0]   = mop_sym("__chkstk_darwin", 0, true, false, false);
-        PIR_VEC_PUSH(out, bl);
-        MInst sub = minst_make(MI_A64_SUB_RR, 8u, loc);
-        sub.op_count = 3u;
-        sub.ops[0] = mop_preg_def(A64_SP);
-        sub.ops[1] = mop_preg_use(A64_SP);
-        sub.ops[2] = mop_preg_use(A64_GP(9u));
-        PIR_VEC_PUSH(out, sub);
+        PIR_VEC_PUSH(out, minst_make_1(MI_A64_BL, 8u, loc, mop_sym("__chkstk_darwin", 0, true, false, false)));
+        PIR_VEC_PUSH(out, minst_make_3(MI_A64_SUB_RR, 8u, loc,
+            mop_preg_def(A64_SP), mop_preg_use(A64_SP), mop_preg_use(A64_GP(9u))));
         return;
     }
     if (is_sub && probe_mode == 3) {
         /* Windows ARM64 stack probe: x15 = bytes/16, bl __chkstk, then sub sp, sp, bytes. */
         emit_mov_u64(out, A64_GP(15u), bytes / 16u, loc);
-        MInst bl = minst_make(MI_A64_BL, 8u, loc);
-        bl.op_count = 1u;
-        bl.ops[0]   = mop_sym("__chkstk", 0, true, false, false);
-        PIR_VEC_PUSH(out, bl);
+        PIR_VEC_PUSH(out, minst_make_1(MI_A64_BL, 8u, loc, mop_sym("__chkstk", 0, true, false, false)));
         emit_mov_u64(out, A64_SCRATCH_GP1, bytes, loc);
-        MInst sub = minst_make(MI_A64_SUB_RR, 8u, loc);
-        sub.op_count = 3u;
-        sub.ops[0] = mop_preg_def(A64_SP);
-        sub.ops[1] = mop_preg_use(A64_SP);
-        sub.ops[2] = mop_preg_use(A64_SCRATCH_GP1);
-        PIR_VEC_PUSH(out, sub);
+        PIR_VEC_PUSH(out, minst_make_3(MI_A64_SUB_RR, 8u, loc,
+            mop_preg_def(A64_SP), mop_preg_use(A64_SP), mop_preg_use(A64_SCRATCH_GP1)));
         return;
     }
     if (is_sub && probe_mode == 2) {
         /* Linux/generic static frame inline 4KB stack probe. */
-        MInst pr = minst_make(MI_A64_MOV_SP, 8u, loc);
+        MInst pr = minst_make_1(MI_A64_MOV_SP, 8u, loc, mop_imm((int64_t)bytes));
         pr.aux_id   = 3u;
-        pr.op_count = 1u;
-        pr.ops[0]   = mop_imm((int64_t)bytes);
         PIR_VEC_PUSH(out, pr);
         return;
     }
     if (bytes <= 4095u) {
-        MInst adj = minst_make(is_sub ? MI_A64_SUB_RI : MI_A64_ADD_RI, 8u, loc);
-        adj.op_count = 3u;
-        adj.ops[0] = mop_preg_def(A64_SP);
-        adj.ops[1] = mop_preg_use(A64_SP);
-        adj.ops[2] = mop_imm((int64_t)bytes);
-        PIR_VEC_PUSH(out, adj);
+        PIR_VEC_PUSH(out, minst_make_3(is_sub ? MI_A64_SUB_RI : MI_A64_ADD_RI, 8u, loc,
+            mop_preg_def(A64_SP), mop_preg_use(A64_SP), mop_imm((int64_t)bytes)));
         return;
     }
     /* Materialize > 4095B offset into x16 */
     emit_mov_u64(out, A64_SCRATCH_GP1, bytes, loc);
-    MInst adj = minst_make(is_sub ? MI_A64_SUB_RR : MI_A64_ADD_RR, 8u, loc);
-    adj.op_count = 3u;
-    adj.ops[0] = mop_preg_def(A64_SP);
-    adj.ops[1] = mop_preg_use(A64_SP);
-    adj.ops[2] = mop_preg_use(A64_SCRATCH_GP1);
-    PIR_VEC_PUSH(out, adj);
+    PIR_VEC_PUSH(out, minst_make_3(is_sub ? MI_A64_SUB_RR : MI_A64_ADD_RR, 8u, loc,
+        mop_preg_def(A64_SP), mop_preg_use(A64_SP), mop_preg_use(A64_SCRATCH_GP1)));
 }
 
 static bool a64_is_callee_saved_gp(MPReg r) {
@@ -282,19 +246,13 @@ static void emit_arm64_prologue(MInstVec *out, const MFunc *mf,
      *   stp x29, x30, [sp, #-16]!
      *   mov x29, sp
      */
-    MInst stp_fp = minst_make(MI_A64_STP, 8u, ploc);
+    MInst stp_fp = minst_make_4(MI_A64_STP, 8u, ploc,
+        mop_preg_use(A64_FP_REG), mop_preg_use(A64_LR_REG), mop_preg_defuse(A64_SP), mop_imm(-16));
     stp_fp.addr_mode = MADDR_PRE_INDEX;
-    stp_fp.op_count  = 4u;
-    stp_fp.ops[0] = mop_preg_use(A64_FP_REG);
-    stp_fp.ops[1] = mop_preg_use(A64_LR_REG);
-    stp_fp.ops[2] = mop_preg_defuse(A64_SP);
-    stp_fp.ops[3] = mop_imm(-16);
     PIR_VEC_PUSH(out, stp_fp);
 
-    MInst set_fp = minst_make(MI_A64_MOV_SP, 8u, ploc);
+    MInst set_fp = minst_make_1(MI_A64_MOV_SP, 8u, ploc, mop_preg_def(A64_FP_REG));
     set_fp.aux_id   = 0u;
-    set_fp.op_count = 1u;
-    set_fp.ops[0]   = mop_preg_def(A64_FP_REG);
     PIR_VEC_PUSH(out, set_fp);
 
     /* Allocate local frame (with stack probing on macOS/Windows/Linux). */
@@ -305,13 +263,9 @@ static void emit_arm64_prologue(MInstVec *out, const MFunc *mf,
         MPReg r0 = cs_gp[i * 2u];
         if (i * 2u + 1u < n_cs_gp) {
             MPReg r1 = cs_gp[i * 2u + 1u];
-            MInst stp = minst_make(MI_A64_STP, 8u, ploc);
+            MInst stp = minst_make_4(MI_A64_STP, 8u, ploc,
+                mop_preg_use(r0), mop_preg_use(r1), mop_preg_use(A64_FP_REG), mop_imm(cs_gp_off[i]));
             stp.addr_mode = MADDR_OFFSET;
-            stp.op_count  = 4u;
-            stp.ops[0] = mop_preg_use(r0);
-            stp.ops[1] = mop_preg_use(r1);
-            stp.ops[2] = mop_preg_use(A64_FP_REG);
-            stp.ops[3] = mop_imm(cs_gp_off[i]);
             PIR_VEC_PUSH(out, stp);
         } else {
             emit_mem_at_base_off(out, false, r0, A64_FP_REG, cs_gp_off[i],
@@ -324,13 +278,9 @@ static void emit_arm64_prologue(MInstVec *out, const MFunc *mf,
         MPReg r0 = cs_fp[i * 2u];
         if (i * 2u + 1u < n_cs_fp) {
             MPReg r1 = cs_fp[i * 2u + 1u];
-            MInst stp = minst_make(MI_A64_STP, 8u, ploc);
+            MInst stp = minst_make_4(MI_A64_STP, 8u, ploc,
+                mop_preg_use(r0), mop_preg_use(r1), mop_preg_use(A64_FP_REG), mop_imm(cs_fp_off[i]));
             stp.addr_mode = MADDR_OFFSET;
-            stp.op_count  = 4u;
-            stp.ops[0] = mop_preg_use(r0);
-            stp.ops[1] = mop_preg_use(r1);
-            stp.ops[2] = mop_preg_use(A64_FP_REG);
-            stp.ops[3] = mop_imm(cs_fp_off[i]);
             PIR_VEC_PUSH(out, stp);
         } else {
             emit_mem_at_base_off(out, false, r0, A64_FP_REG, cs_fp_off[i],
@@ -360,28 +310,6 @@ static void emit_arm64_prologue(MInstVec *out, const MFunc *mf,
                                  16u, false, A64_SCRATCH_GP1, ploc);
         }
     }
-}
-
-static MCond a64_invert_cond(MCond c) {
-    switch (c) {
-        case MCOND_EQ: return MCOND_NE;
-        case MCOND_NE: return MCOND_EQ;
-        case MCOND_CS: return MCOND_CC;
-        case MCOND_CC: return MCOND_CS;
-        case MCOND_MI: return MCOND_PL;
-        case MCOND_PL: return MCOND_MI;
-        case MCOND_VS: return MCOND_VC;
-        case MCOND_VC: return MCOND_VS;
-        case MCOND_HI: return MCOND_LS;
-        case MCOND_LS: return MCOND_HI;
-        case MCOND_GE: return MCOND_LT;
-        case MCOND_LT: return MCOND_GE;
-        case MCOND_GT: return MCOND_LE;
-        case MCOND_LE: return MCOND_GT;
-        case MCOND_P:  return MCOND_NP;
-        case MCOND_NP: return MCOND_P;
-    }
-    return MCOND_NE;
 }
 
 static uint32_t a64_count_block_refs(const MFunc *mf, uint32_t target_bid,
@@ -538,9 +466,7 @@ static bool try_arm64_shrink_wrap(MFunc *mf,
     if (test_becomes_dead) {
         /* Turn dead test_bid into a 1-inst jump trampoline so arm64_asm omits it completely. */
         MInstVec empty_jmp = {0};
-        MInst j = minst_make(MI_A64_B, 4u, ploc);
-        j.op_count = 1u; j.ops[0] = mop_block(slow_target);
-        PIR_VEC_PUSH(&empty_jmp, j);
+        PIR_VEC_PUSH(&empty_jmp, minst_make_1(MI_A64_B, 4u, ploc, mop_block(slow_target)));
         PIR_VEC_FREE(&mf->blocks.data[test_bid].insts);
         mf->blocks.data[test_bid].insts = empty_jmp;
     }
@@ -572,10 +498,7 @@ static bool try_arm64_shrink_wrap(MFunc *mf,
         for (uint32_t i = 0u; i < n_deferred; ++i) {
             PIR_VEC_PUSH(&prol_blk.insts, deferred[i]);
         }
-        MInst jmp_slow = minst_make(MI_A64_B, 4u, ploc);
-        jmp_slow.op_count = 1u;
-        jmp_slow.ops[0]   = mop_block(slow_target);
-        PIR_VEC_PUSH(&prol_blk.insts, jmp_slow);
+        PIR_VEC_PUSH(&prol_blk.insts, minst_make_1(MI_A64_B, 4u, ploc, mop_block(slow_target)));
         PIR_VEC_PUSH(&mf->blocks, prol_blk);
         prol_target       = prol_bid;
         *out_prol_bid     = prol_bid;
@@ -589,7 +512,7 @@ static bool try_arm64_shrink_wrap(MFunc *mf,
     }
     if (t_is_leaf) {
         if (br_inst.op == MI_A64_BCOND) {
-            br_inst.ops[0].u.cond = a64_invert_cond(br_inst.ops[0].u.cond);
+            br_inst.ops[0].u.cond = pir_asm_invert_cond(br_inst.ops[0].u.cond);
         } else if (br_inst.op == MI_A64_CBZ) {
             br_inst.op = MI_A64_CBNZ;
         } else if (br_inst.op == MI_A64_CBNZ) {
@@ -820,13 +743,9 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                     MPReg r0 = cs_fp[i * 2u];
                     if (i * 2u + 1u < n_cs_fp) {
                         MPReg r1 = cs_fp[i * 2u + 1u];
-                        MInst ldp = minst_make(MI_A64_LDP, 8u, loc);
+                        MInst ldp = minst_make_4(MI_A64_LDP, 8u, loc,
+                            mop_preg_def(r0), mop_preg_def(r1), mop_preg_use(A64_FP_REG), mop_imm(cs_fp_off[i]));
                         ldp.addr_mode = MADDR_OFFSET;
-                        ldp.op_count  = 4u;
-                        ldp.ops[0] = mop_preg_def(r0);
-                        ldp.ops[1] = mop_preg_def(r1);
-                        ldp.ops[2] = mop_preg_use(A64_FP_REG);
-                        ldp.ops[3] = mop_imm(cs_fp_off[i]);
                         PIR_VEC_PUSH(&out, ldp);
                     } else {
                         emit_mem_at_base_off(&out, true, r0, A64_FP_REG, cs_fp_off[i],
@@ -837,13 +756,9 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                     MPReg r0 = cs_gp[i * 2u];
                     if (i * 2u + 1u < n_cs_gp) {
                         MPReg r1 = cs_gp[i * 2u + 1u];
-                        MInst ldp = minst_make(MI_A64_LDP, 8u, loc);
+                        MInst ldp = minst_make_4(MI_A64_LDP, 8u, loc,
+                            mop_preg_def(r0), mop_preg_def(r1), mop_preg_use(A64_FP_REG), mop_imm(cs_gp_off[i]));
                         ldp.addr_mode = MADDR_OFFSET;
-                        ldp.op_count  = 4u;
-                        ldp.ops[0] = mop_preg_def(r0);
-                        ldp.ops[1] = mop_preg_def(r1);
-                        ldp.ops[2] = mop_preg_use(A64_FP_REG);
-                        ldp.ops[3] = mop_imm(cs_gp_off[i]);
                         PIR_VEC_PUSH(&out, ldp);
                     } else {
                         emit_mem_at_base_off(&out, true, r0, A64_FP_REG, cs_gp_off[i],
@@ -851,19 +766,13 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                     }
                 }
                 if (mf->local_frame_size > 0u || mf->has_alloca_dyn) {
-                    MInst rst_sp = minst_make(MI_A64_MOV_SP, 8u, loc);
+                    MInst rst_sp = minst_make_1(MI_A64_MOV_SP, 8u, loc, mop_preg_use(A64_FP_REG));
                     rst_sp.aux_id   = 1u;
-                    rst_sp.op_count = 1u;
-                    rst_sp.ops[0]   = mop_preg_use(A64_FP_REG);
                     PIR_VEC_PUSH(&out, rst_sp);
                 }
-                MInst ldp_fp = minst_make(MI_A64_LDP, 8u, loc);
+                MInst ldp_fp = minst_make_4(MI_A64_LDP, 8u, loc,
+                    mop_preg_def(A64_FP_REG), mop_preg_def(A64_LR_REG), mop_preg_defuse(A64_SP), mop_imm(16));
                 ldp_fp.addr_mode = MADDR_POST_INDEX;
-                ldp_fp.op_count  = 4u;
-                ldp_fp.ops[0] = mop_preg_def(A64_FP_REG);
-                ldp_fp.ops[1] = mop_preg_def(A64_LR_REG);
-                ldp_fp.ops[2] = mop_preg_defuse(A64_SP);
-                ldp_fp.ops[3] = mop_imm(16);
                 PIR_VEC_PUSH(&out, ldp_fp);
                 if (is_win64_va) {
                     emit_sp_adjust(&out, false, 64u, 0, loc);

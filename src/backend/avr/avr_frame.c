@@ -22,18 +22,12 @@
 static void emit_add_imm(MInstVec *out, MPReg dst, MPReg base, int64_t off, uint32_t loc) {
     if (off == 0) {
         if (dst != base) {
-            MInst mv = minst_make(MI_AVR_MOV, 2u, loc);
-            mv.op_count = 2u; mv.ops[0] = mop_preg_def(dst); mv.ops[1] = mop_preg_use(base);
-            PIR_VEC_PUSH(out, mv);
+            PIR_VEC_PUSH(out, minst_make_2(MI_AVR_MOV, 2u, loc, mop_preg_def(dst), mop_preg_use(base)));
         }
         return;
     }
-    MInst ai = minst_make(MI_AVR_ADDI, 2u, loc);
-    ai.op_count = 3u;
-    ai.ops[0] = mop_preg_def(dst);
-    ai.ops[1] = mop_preg_use(base);
-    ai.ops[2] = mop_imm((int64_t)(int16_t)off);
-    PIR_VEC_PUSH(out, ai);
+    PIR_VEC_PUSH(out, minst_make_3(MI_AVR_ADDI, 2u, loc,
+        mop_preg_def(dst), mop_preg_use(base), mop_imm((int64_t)(int16_t)off)));
 }
 
 bool pir_avr_frame_lower(MFunc *mf, PirDiag *diag) {
@@ -83,25 +77,17 @@ bool pir_avr_frame_lower(MFunc *mf, PirDiag *diag) {
 
         if (b == 0u && need_frame) {
             /* Prologue: push Y, push callee-saved pairs, SP -= local_sz, Y = SP. */
-            MInst py = minst_make(MI_AVR_PUSH, 2u, 0u);
-            py.op_count = 1u; py.ops[0] = mop_preg_use(AVR_FP_REG);
-            PIR_VEC_PUSH(&out, py);
+            PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_PUSH, 2u, 0u, mop_preg_use(AVR_FP_REG)));
 
             for (uint32_t i = 0u; i < n_cs_gp; ++i) {
-                MInst pc = minst_make(MI_AVR_PUSH, 2u, 0u);
-                pc.op_count = 1u; pc.ops[0] = mop_preg_use(cs_gp[i]);
-                PIR_VEC_PUSH(&out, pc);
+                PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_PUSH, 2u, 0u, mop_preg_use(cs_gp[i])));
             }
 
             if (local_sz > 0u) {
-                MInst adj = minst_make(MI_AVR_ADJ_SP, 2u, 0u);
-                adj.op_count = 1u; adj.ops[0] = mop_imm(-(int64_t)local_sz);
-                PIR_VEC_PUSH(&out, adj);
+                PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_ADJ_SP, 2u, 0u, mop_imm(-(int64_t)local_sz)));
             }
 
-            MInst iy = minst_make(MI_AVR_IN_SP, 2u, 0u);
-            iy.op_count = 1u; iy.ops[0] = mop_preg_def(AVR_FP_REG);
-            PIR_VEC_PUSH(&out, iy);
+            PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_IN_SP, 2u, 0u, mop_preg_def(AVR_FP_REG)));
         }
 
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
@@ -112,9 +98,7 @@ bool pir_avr_frame_lower(MFunc *mf, PirDiag *diag) {
                 MPReg d = ins.ops[0].u.preg;
                 MPReg s = ins.ops[1].u.preg;
                 if (d == s) continue;
-                MInst mv = minst_make(MI_AVR_MOV, 2u, loc);
-                mv.op_count = 2u; mv.ops[0] = mop_preg_def(d); mv.ops[1] = mop_preg_use(s);
-                PIR_VEC_PUSH(&out, mv);
+                PIR_VEC_PUSH(&out, minst_make_2(MI_AVR_MOV, 2u, loc, mop_preg_def(d), mop_preg_use(s)));
                 continue;
             }
             if (ins.op == MI_FRAME_ADDR) {
@@ -126,34 +110,22 @@ bool pir_avr_frame_lower(MFunc *mf, PirDiag *diag) {
             if (ins.op == MI_LOAD_SLOT) {
                 MPReg dst = ins.ops[0].u.preg;
                 int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset;
-                MInst ld = minst_make(MI_AVR_LD, ins.width, loc);
-                ld.op_count = 3u;
-                ld.ops[0] = mop_preg_def(dst);
-                ld.ops[1] = mop_preg_use(AVR_FP_REG);
-                ld.ops[2] = mop_imm(off);
-                PIR_VEC_PUSH(&out, ld);
+                PIR_VEC_PUSH(&out, minst_make_3(MI_AVR_LD, ins.width, loc,
+                    mop_preg_def(dst), mop_preg_use(AVR_FP_REG), mop_imm(off)));
                 continue;
             }
             if (ins.op == MI_STORE_SLOT) {
                 MPReg src = ins.ops[0].u.preg;
                 int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset;
-                MInst st = minst_make(MI_AVR_ST, ins.width, loc);
-                st.op_count = 3u;
-                st.ops[0] = mop_preg_use(src);
-                st.ops[1] = mop_preg_use(AVR_FP_REG);
-                st.ops[2] = mop_imm(off);
-                PIR_VEC_PUSH(&out, st);
+                PIR_VEC_PUSH(&out, minst_make_3(MI_AVR_ST, ins.width, loc,
+                    mop_preg_use(src), mop_preg_use(AVR_FP_REG), mop_imm(off)));
                 continue;
             }
             if (ins.op == MI_LOAD_INARG) {
                 MPReg dst = ins.ops[0].u.preg;
                 int64_t off = inarg_base + ins.ops[1].u.imm;
-                MInst ld = minst_make(MI_AVR_LD, ins.width, loc);
-                ld.op_count = 3u;
-                ld.ops[0] = mop_preg_def(dst);
-                ld.ops[1] = mop_preg_use(AVR_FP_REG);
-                ld.ops[2] = mop_imm(off);
-                PIR_VEC_PUSH(&out, ld);
+                PIR_VEC_PUSH(&out, minst_make_3(MI_AVR_LD, ins.width, loc,
+                    mop_preg_def(dst), mop_preg_use(AVR_FP_REG), mop_imm(off)));
                 continue;
             }
             if (ins.op == MI_STORE_OUTARG) {
@@ -161,22 +133,12 @@ bool pir_avr_frame_lower(MFunc *mf, PirDiag *diag) {
                 int64_t off = 1 + ins.ops[1].u.imm;
                 if (mf->has_alloca_dyn) {
                     MPReg sp_tmp = (src == AVR_SCRATCH_GP1) ? AVR_SCRATCH_GP0 : AVR_SCRATCH_GP1;
-                    MInst isp = minst_make(MI_AVR_IN_SP, 2u, loc);
-                    isp.op_count = 1u; isp.ops[0] = mop_preg_def(sp_tmp);
-                    PIR_VEC_PUSH(&out, isp);
-                    MInst st = minst_make(MI_AVR_ST, ins.width, loc);
-                    st.op_count = 3u;
-                    st.ops[0] = mop_preg_use(src);
-                    st.ops[1] = mop_preg_use(sp_tmp);
-                    st.ops[2] = mop_imm(off);
-                    PIR_VEC_PUSH(&out, st);
+                    PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_IN_SP, 2u, loc, mop_preg_def(sp_tmp)));
+                    PIR_VEC_PUSH(&out, minst_make_3(MI_AVR_ST, ins.width, loc,
+                        mop_preg_use(src), mop_preg_use(sp_tmp), mop_imm(off)));
                 } else {
-                    MInst st = minst_make(MI_AVR_ST, ins.width, loc);
-                    st.op_count = 3u;
-                    st.ops[0] = mop_preg_use(src);
-                    st.ops[1] = mop_preg_use(AVR_FP_REG);
-                    st.ops[2] = mop_imm(off);
-                    PIR_VEC_PUSH(&out, st);
+                    PIR_VEC_PUSH(&out, minst_make_3(MI_AVR_ST, ins.width, loc,
+                        mop_preg_use(src), mop_preg_use(AVR_FP_REG), mop_imm(off)));
                 }
                 continue;
             }
@@ -186,50 +148,34 @@ bool pir_avr_frame_lower(MFunc *mf, PirDiag *diag) {
                 MPReg tmp = (ap_ptr == AVR_SCRATCH_GP1) ? AVR_SCRATCH_GP0 : AVR_SCRATCH_GP1;
                 int64_t va_off = inarg_base + (int64_t)mf->va_fixed_stack_bytes;
                 emit_add_imm(&out, tmp, AVR_FP_REG, va_off, loc);
-                MInst st = minst_make(MI_AVR_ST, 2u, loc);
-                st.op_count = 3u;
-                st.ops[0] = mop_preg_use(tmp);
-                st.ops[1] = mop_preg_use(ap_ptr);
-                st.ops[2] = mop_imm(0);
-                PIR_VEC_PUSH(&out, st);
+                PIR_VEC_PUSH(&out, minst_make_3(MI_AVR_ST, 2u, loc,
+                    mop_preg_use(tmp), mop_preg_use(ap_ptr), mop_imm(0)));
                 continue;
             }
             if (ins.op == MI_CALL_ADJ_DOWN) {
                 if (mf->has_alloca_dyn) {
-                    MInst adj = minst_make(MI_AVR_ADJ_SP, 2u, loc);
-                    adj.op_count = 1u; adj.ops[0] = mop_imm(-ins.ops[0].u.imm);
-                    PIR_VEC_PUSH(&out, adj);
+                    PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_ADJ_SP, 2u, loc, mop_imm(-ins.ops[0].u.imm)));
                 }
                 continue;
             }
             if (ins.op == MI_CALL_ADJ_UP) {
                 if (mf->has_alloca_dyn) {
-                    MInst adj = minst_make(MI_AVR_ADJ_SP, 2u, loc);
-                    adj.op_count = 1u; adj.ops[0] = mop_imm(ins.ops[0].u.imm);
-                    PIR_VEC_PUSH(&out, adj);
+                    PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_ADJ_SP, 2u, loc, mop_imm(ins.ops[0].u.imm)));
                 }
                 continue;
             }
             if (ins.op == MI_AVR_RET) {
                 if (need_frame) {
                     if (mf->has_alloca_dyn) {
-                        MInst osp = minst_make(MI_AVR_OUT_SP, 2u, loc);
-                        osp.op_count = 1u; osp.ops[0] = mop_preg_use(AVR_FP_REG);
-                        PIR_VEC_PUSH(&out, osp);
+                        PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_OUT_SP, 2u, loc, mop_preg_use(AVR_FP_REG)));
                     }
                     if (local_sz > 0u) {
-                        MInst adj = minst_make(MI_AVR_ADJ_SP, 2u, loc);
-                        adj.op_count = 1u; adj.ops[0] = mop_imm((int64_t)local_sz);
-                        PIR_VEC_PUSH(&out, adj);
+                        PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_ADJ_SP, 2u, loc, mop_imm((int64_t)local_sz)));
                     }
                     for (uint32_t i = n_cs_gp; i > 0u; --i) {
-                        MInst pc = minst_make(MI_AVR_POP, 2u, loc);
-                        pc.op_count = 1u; pc.ops[0] = mop_preg_def(cs_gp[i - 1u]);
-                        PIR_VEC_PUSH(&out, pc);
+                        PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_POP, 2u, loc, mop_preg_def(cs_gp[i - 1u])));
                     }
-                    MInst py = minst_make(MI_AVR_POP, 2u, loc);
-                    py.op_count = 1u; py.ops[0] = mop_preg_def(AVR_FP_REG);
-                    PIR_VEC_PUSH(&out, py);
+                    PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_POP, 2u, loc, mop_preg_def(AVR_FP_REG)));
                 }
                 PIR_VEC_PUSH(&out, ins);
                 continue;

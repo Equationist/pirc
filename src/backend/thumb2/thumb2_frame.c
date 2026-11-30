@@ -29,46 +29,32 @@
 static void emit_add_fp_off(MInstVec *out, MPReg dst, MPReg base, int64_t off, uint32_t loc) {
     if (off == 0) {
         if (dst != base) {
-            MInst m = minst_make(MI_T2_MOV, 4u, loc);
-            m.op_count = 2u; m.ops[0] = mop_preg_def(dst); m.ops[1] = mop_preg_use(base);
-            PIR_VEC_PUSH(out, m);
+            PIR_VEC_PUSH(out, minst_make_2(MI_T2_MOV, 4u, loc, mop_preg_def(dst), mop_preg_use(base)));
         }
         return;
     }
-    MInst ad = minst_make(MI_T2_ADDI, 4u, loc);
-    ad.op_count = 3u;
-    ad.ops[0] = mop_preg_def(dst);
-    ad.ops[1] = mop_preg_use(base);
-    ad.ops[2] = mop_imm(off);
-    PIR_VEC_PUSH(out, ad);
+    PIR_VEC_PUSH(out, minst_make_3(MI_T2_ADDI, 4u, loc, mop_preg_def(dst), mop_preg_use(base), mop_imm(off)));
 }
 
 static void emit_slot_load(MInstVec *out, MPReg dst, MPReg base, int64_t off, uint8_t w, uint32_t loc) {
     if (t2_is_fp_preg(dst)) {
-        MInst ld = minst_make(MI_T2_VLD, (w == 8u) ? 8u : 4u, loc);
-        ld.op_count = 3u;
-        ld.ops[0] = mop_preg_def(dst); ld.ops[1] = mop_preg_use(base); ld.ops[2] = mop_imm(off);
-        PIR_VEC_PUSH(out, ld);
+        PIR_VEC_PUSH(out, minst_make_3(MI_T2_VLD, (w == 8u) ? 8u : 4u, loc,
+            mop_preg_def(dst), mop_preg_use(base), mop_imm(off)));
     } else {
-        MInst ld = minst_make(MI_T2_LD, (w <= 4u && w > 0u) ? w : 4u, loc);
+        MInst ld = minst_make_3(MI_T2_LD, (w <= 4u && w > 0u) ? w : 4u, loc,
+            mop_preg_def(dst), mop_preg_use(base), mop_imm(off));
         ld.is_signed = false;
-        ld.op_count  = 3u;
-        ld.ops[0] = mop_preg_def(dst); ld.ops[1] = mop_preg_use(base); ld.ops[2] = mop_imm(off);
         PIR_VEC_PUSH(out, ld);
     }
 }
 
 static void emit_slot_store(MInstVec *out, MPReg src, MPReg base, int64_t off, uint8_t w, uint32_t loc) {
     if (t2_is_fp_preg(src)) {
-        MInst st = minst_make(MI_T2_VST, (w == 8u) ? 8u : 4u, loc);
-        st.op_count = 3u;
-        st.ops[0] = mop_preg_use(src); st.ops[1] = mop_preg_use(base); st.ops[2] = mop_imm(off);
-        PIR_VEC_PUSH(out, st);
+        PIR_VEC_PUSH(out, minst_make_3(MI_T2_VST, (w == 8u) ? 8u : 4u, loc,
+            mop_preg_use(src), mop_preg_use(base), mop_imm(off)));
     } else {
-        MInst st = minst_make(MI_T2_ST, (w <= 4u && w > 0u) ? w : 4u, loc);
-        st.op_count = 3u;
-        st.ops[0] = mop_preg_use(src); st.ops[1] = mop_preg_use(base); st.ops[2] = mop_imm(off);
-        PIR_VEC_PUSH(out, st);
+        PIR_VEC_PUSH(out, minst_make_3(MI_T2_ST, (w <= 4u && w > 0u) ? w : 4u, loc,
+            mop_preg_use(src), mop_preg_use(base), mop_imm(off)));
     }
 }
 
@@ -164,25 +150,19 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
                 PIR_VEC_PUSH(&out, pva);
             }
             if (fp_cnt > 0u) {
-                MInst vp = minst_make(MI_T2_VPUSH, 8u, 0u);
-                vp.op_count = 2u; vp.ops[0] = mop_imm((int64_t)fp_first); vp.ops[1] = mop_imm((int64_t)fp_cnt);
-                PIR_VEC_PUSH(&out, vp);
+                PIR_VEC_PUSH(&out, minst_make_2(MI_T2_VPUSH, 8u, 0u,
+                    mop_imm((int64_t)fp_first), mop_imm((int64_t)fp_cnt)));
             }
             {
-                MInst pg = minst_make(MI_T2_PUSH, 4u, 0u);
-                pg.op_count = 1u; pg.ops[0] = mop_imm((int64_t)gp_mask);
-                PIR_VEC_PUSH(&out, pg);
+                PIR_VEC_PUSH(&out, minst_make_1(MI_T2_PUSH, 4u, 0u, mop_imm((int64_t)gp_mask)));
             }
             /* Set frame pointer r7 = sp */
             {
-                MInst fp = minst_make(MI_T2_MOV, 4u, 0u);
-                fp.op_count = 2u; fp.ops[0] = mop_preg_def(T2_FP_REG); fp.ops[1] = mop_preg_use(T2_SP);
-                PIR_VEC_PUSH(&out, fp);
+                PIR_VEC_PUSH(&out, minst_make_2(MI_T2_MOV, 4u, 0u,
+                    mop_preg_def(T2_FP_REG), mop_preg_use(T2_SP)));
             }
             if (local_sz > 0u) {
-                MInst sp = minst_make(MI_T2_ADJ_SP, 4u, 0u);
-                sp.op_count = 1u; sp.ops[0] = mop_imm(-(int64_t)local_sz);
-                PIR_VEC_PUSH(&out, sp);
+                PIR_VEC_PUSH(&out, minst_make_1(MI_T2_ADJ_SP, 4u, 0u, mop_imm(-(int64_t)local_sz)));
             }
         }
 
@@ -195,13 +175,10 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
                 MPReg s = ins.ops[1].u.preg;
                 if (d != s) {
                     if (t2_is_fp_preg(d)) {
-                        MInst mv = minst_make(MI_T2_VMOV_F, ins.width == 8u ? 8u : 4u, loc);
-                        mv.op_count = 2u; mv.ops[0] = mop_preg_def(d); mv.ops[1] = mop_preg_use(s);
-                        PIR_VEC_PUSH(&out, mv);
+                        PIR_VEC_PUSH(&out, minst_make_2(MI_T2_VMOV_F, ins.width == 8u ? 8u : 4u, loc,
+                            mop_preg_def(d), mop_preg_use(s)));
                     } else {
-                        MInst mv = minst_make(MI_T2_MOV, 4u, loc);
-                        mv.op_count = 2u; mv.ops[0] = mop_preg_def(d); mv.ops[1] = mop_preg_use(s);
-                        PIR_VEC_PUSH(&out, mv);
+                        PIR_VEC_PUSH(&out, minst_make_2(MI_T2_MOV, 4u, loc, mop_preg_def(d), mop_preg_use(s)));
                     }
                 }
             } else if (ins.op == MI_LOAD_SLOT) {
@@ -227,16 +204,12 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
             } else if (ins.op == MI_CALL_ADJ_DOWN) {
                 int64_t n = ins.ops[0].u.imm;
                 if (n > 0) {
-                    MInst sp = minst_make(MI_T2_ADJ_SP, 4u, loc);
-                    sp.op_count = 1u; sp.ops[0] = mop_imm(-n);
-                    PIR_VEC_PUSH(&out, sp);
+                    PIR_VEC_PUSH(&out, minst_make_1(MI_T2_ADJ_SP, 4u, loc, mop_imm(-n)));
                 }
             } else if (ins.op == MI_CALL_ADJ_UP) {
                 int64_t n = ins.ops[0].u.imm;
                 if (n > 0) {
-                    MInst sp = minst_make(MI_T2_ADJ_SP, 4u, loc);
-                    sp.op_count = 1u; sp.ops[0] = mop_imm(n);
-                    PIR_VEC_PUSH(&out, sp);
+                    PIR_VEC_PUSH(&out, minst_make_1(MI_T2_ADJ_SP, 4u, loc, mop_imm(n)));
                 }
             } else if (ins.op == MI_VA_START) {
                 /* Store pointer to first variadic arg into *ap_ptr. */
@@ -251,29 +224,21 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
             } else if (ins.op == MI_T2_RET) {
                 /* Restore sp = r7 (also reclaims any dynamic alloca_dyn!). */
                 if (local_sz > 0u || mf->has_alloca_dyn) {
-                    MInst rsp = minst_make(MI_T2_MOV, 4u, loc);
-                    rsp.op_count = 2u; rsp.ops[0] = mop_preg_def(T2_SP); rsp.ops[1] = mop_preg_use(T2_FP_REG);
-                    PIR_VEC_PUSH(&out, rsp);
+                    PIR_VEC_PUSH(&out, minst_make_2(MI_T2_MOV, 4u, loc,
+                        mop_preg_def(T2_SP), mop_preg_use(T2_FP_REG)));
                 }
                 if (!mf->is_variadic && fp_cnt == 0u) {
                     /* Fast single-instruction return: pop.w {..., r7, pc}! */
                     uint32_t ret_mask = (gp_mask & ~(1u << 14u)) | (1u << 15u);
-                    MInst pp = minst_make(MI_T2_POP, 4u, loc);
-                    pp.op_count = 1u; pp.ops[0] = mop_imm((int64_t)ret_mask);
-                    PIR_VEC_PUSH(&out, pp);
+                    PIR_VEC_PUSH(&out, minst_make_1(MI_T2_POP, 4u, loc, mop_imm((int64_t)ret_mask)));
                 } else {
-                    MInst pg = minst_make(MI_T2_POP, 4u, loc);
-                    pg.op_count = 1u; pg.ops[0] = mop_imm((int64_t)gp_mask);
-                    PIR_VEC_PUSH(&out, pg);
+                    PIR_VEC_PUSH(&out, minst_make_1(MI_T2_POP, 4u, loc, mop_imm((int64_t)gp_mask)));
                     if (fp_cnt > 0u) {
-                        MInst vp = minst_make(MI_T2_VPOP, 8u, loc);
-                        vp.op_count = 2u; vp.ops[0] = mop_imm((int64_t)fp_first); vp.ops[1] = mop_imm((int64_t)fp_cnt);
-                        PIR_VEC_PUSH(&out, vp);
+                        PIR_VEC_PUSH(&out, minst_make_2(MI_T2_VPOP, 8u, loc,
+                            mop_imm((int64_t)fp_first), mop_imm((int64_t)fp_cnt)));
                     }
                     if (mf->is_variadic) {
-                        MInst sp = minst_make(MI_T2_ADJ_SP, 4u, loc);
-                        sp.op_count = 1u; sp.ops[0] = mop_imm(16);
-                        PIR_VEC_PUSH(&out, sp);
+                        PIR_VEC_PUSH(&out, minst_make_1(MI_T2_ADJ_SP, 4u, loc, mop_imm(16)));
                     }
                     PIR_VEC_PUSH(&out, ins); /* emits bx lr */
                 }

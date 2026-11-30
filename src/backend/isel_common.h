@@ -8,9 +8,27 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "backend/mir.h"
 #include "ir/ir.h"
+
+/* =========================================================================
+ * Scalar Type & MIR Emit Convenience Helpers
+ * ========================================================================= */
+
+static inline bool pir_isel_is_fp_type(PirType ty) {
+    return ty.kind == PIR_TYPE_SCALAR &&
+           (ty.u.scalar == PIR_SCALAR_F32 || ty.u.scalar == PIR_SCALAR_F64);
+}
+
+static inline PirOperand pir_isel_undef_to_zero_op(const PirOperand *op) {
+    PirOperand z = *op;
+    memset(&z.u, 0, sizeof(z.u));
+    z.kind = (op->type.kind == PIR_TYPE_SCALAR && pir_scalar_is_float(op->type.u.scalar))
+             ? PIR_OPER_IMM_FLOAT : PIR_OPER_IMM_INT;
+    return z;
+}
 
 /* =========================================================================
  * Immediate Evaluation
@@ -179,5 +197,15 @@ static inline uint32_t pir_frame_popcount_u32(uint32_t x) {
 void pir_frame_layout_slots_neg(MFunc *mf, uint64_t *cur_depth, int64_t fp_bias,
                                 uint32_t default_align, uint32_t max_align,
                                 uint64_t small_first_bytes);
+
+/* Shared RV/MIPS frame-offset address & load/store helpers (MI_RV32_* opcodes). */
+void pir_frame_emit_rv_add_off(MInstVec *out, uint8_t ptr_w, int64_t simm_min, int64_t simm_max,
+                               MPReg dst, MPReg base, int64_t off, MPReg scratch, uint32_t loc);
+void pir_frame_emit_rv_mem_off(MInstVec *out, uint8_t ptr_w, int64_t simm_min, int64_t simm_max,
+                               bool is_load, bool is_fp, MPReg reg, MPReg base, int64_t off,
+                               uint8_t width, MPReg addr_scratch, uint32_t loc);
+
+/* Shared SPARCv8 (32-bit) / SPARCv9 (64-bit) register-window frame lowering. */
+bool pir_frame_lower_sparc(MFunc *mf, bool is_64);
 
 #endif /* PIR_BACKEND_ISEL_COMMON_H */

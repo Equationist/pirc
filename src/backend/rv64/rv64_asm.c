@@ -22,44 +22,6 @@ typedef struct {
     uint32_t         local_lbl_seq;
 } Rv64AsmCtx;
 
-static bool rv64_needs_sym_quote(const char *name) {
-    if (!name || !name[0]) return true;
-    static const char *const RESERVED[] = {
-        "zero", "ra", "sp", "gp", "tp", "fp",
-        "t0", "t1", "t2", "t3", "t4", "t5", "t6",
-        "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11",
-        "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7",
-        "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7", "ft8", "ft9", "ft10", "ft11",
-        "fs0", "fs1", "fs2", "fs3", "fs4", "fs5", "fs6", "fs7", "fs8", "fs9", "fs10", "fs11",
-        "fa0", "fa1", "fa2", "fa3", "fa4", "fa5", "fa6", "fa7"
-    };
-    for (size_t i = 0u; i < sizeof(RESERVED) / sizeof(RESERVED[0]); ++i) {
-        if (strcmp(name, RESERVED[i]) == 0) return true;
-    }
-    if ((name[0] == 'x' || name[0] == 'f') && name[1] >= '0' && name[1] <= '9') {
-        char *end = NULL;
-        long n = strtol(name + 1, &end, 10);
-        if (end && *end == '\0' && n >= 0 && n <= 31) return true;
-    }
-    return false;
-}
-
-static bool rv64_is_bare_call_sym(const char *s) {
-    if (!s || !s[0] || rv64_needs_sym_quote(s)) return false;
-    unsigned char c0 = (unsigned char)s[0];
-    if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_' || c0 == '.')) {
-        return false;
-    }
-    for (const char *p = s + 1; *p; ++p) {
-        unsigned char c = (unsigned char)*p;
-        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-              (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '$')) {
-            return false;
-        }
-    }
-    return true;
-}
-
 static const char *gp_name(MPReg r) {
     static const char *const N[32] = {
         "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2",
@@ -78,23 +40,6 @@ static const char *fp_name(MPReg r) {
         "fs8", "fs9", "fs10", "fs11", "ft8", "ft9", "ft10", "ft11"
     };
     return N[rv32_reg_num(r) & 31u];
-}
-
-static const char *bcc_mnem(MCond c, bool *out_swap) {
-    static const struct { const char *mn; bool swap; } TBL[16] = {
-        [MCOND_EQ] = { "beq",  false }, [MCOND_NE] = { "bne",  false },
-        [MCOND_LT] = { "blt",  false }, [MCOND_GE] = { "bge",  false },
-        [MCOND_GT] = { "blt",  true  }, [MCOND_LE] = { "bge",  true  },
-        [MCOND_CC] = { "bltu", false }, [MCOND_CS] = { "bgeu", false },
-        [MCOND_HI] = { "bltu", true  }, [MCOND_LS] = { "bgeu", true  }
-    };
-    unsigned idx = (unsigned)c;
-    if (idx < 16u && TBL[idx].mn) {
-        *out_swap = TBL[idx].swap;
-        return TBL[idx].mn;
-    }
-    *out_swap = false;
-    return "beq";
 }
 
 static uint32_t redir_blk(const Rv64AsmCtx *ctx, uint32_t b) {
@@ -128,7 +73,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             int64_t off = ins->ops[1].u.sym.offset;
             if (pir_os_is_elf_unix(target->os)) {
                 fputs("\tla ", out); fputs(d, out); fputs(", ", out);
-                pir_asm_emit_sym(out, target, ins->ops[1].u.sym.name, NULL, rv64_needs_sym_quote);
+                pir_asm_emit_sym(out, target, ins->ops[1].u.sym.name, NULL, pir_asm_rv_needs_sym_quote);
                 fputc('\n', out);
                 if (off != 0) {
                     if (off >= -2048 && off <= 2047) {
@@ -141,7 +86,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 }
             } else {
                 fputs("\tlla ", out); fputs(d, out); fputs(", ", out);
-                pir_asm_emit_sym(out, target, ins->ops[1].u.sym.name, NULL, rv64_needs_sym_quote);
+                pir_asm_emit_sym(out, target, ins->ops[1].u.sym.name, NULL, pir_asm_rv_needs_sym_quote);
                 if (off > 0) fprintf(out, "+%" PRId64, off);
                 else if (off < 0) fprintf(out, "%" PRId64, off);
                 fputc('\n', out);
@@ -152,13 +97,13 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         case MI_RV32_TLS_ADDR: {
             const char *d = gp_name(ins->ops[0].u.preg);
             fputs("\tlui ", out); fputs(d, out); fputs(", %tprel_hi(", out);
-            pir_asm_emit_sym(out, target, ins->ops[1].u.sym.name, NULL, rv64_needs_sym_quote);
+            pir_asm_emit_sym(out, target, ins->ops[1].u.sym.name, NULL, pir_asm_rv_needs_sym_quote);
             fputs(")\n\tadd ", out); fputs(d, out); fputs(", ", out); fputs(d, out);
             fputs(", tp, %tprel_add(", out);
-            pir_asm_emit_sym(out, target, ins->ops[1].u.sym.name, NULL, rv64_needs_sym_quote);
+            pir_asm_emit_sym(out, target, ins->ops[1].u.sym.name, NULL, pir_asm_rv_needs_sym_quote);
             fputs(")\n\taddi ", out); fputs(d, out); fputs(", ", out); fputs(d, out);
             fputs(", %tprel_lo(", out);
-            pir_asm_emit_sym(out, target, ins->ops[1].u.sym.name, NULL, rv64_needs_sym_quote);
+            pir_asm_emit_sym(out, target, ins->ops[1].u.sym.name, NULL, pir_asm_rv_needs_sym_quote);
             fputs(")\n", out);
             return;
         }
@@ -520,13 +465,13 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             MCond cc = ins->ops[2].u.cond;
             uint32_t tgt = redir_blk(ctx, ins->ops[3].u.block_id);
             if (!ctx->need_branch_relax) {
-                const char *mn = bcc_mnem(cc, &swap);
+                const char *mn = pir_asm_rv_bcc_mnem(cc, &swap);
                 MPReg a = swap ? ins->ops[1].u.preg : ins->ops[0].u.preg;
                 MPReg b = swap ? ins->ops[0].u.preg : ins->ops[1].u.preg;
                 fprintf(out, "\t%s %s, %s, %sF%u_B%u\n", mn, gp_name(a), gp_name(b), lp, mf->fn_index, tgt);
             } else {
                 MCond inv = pir_asm_invert_cond(cc);
-                const char *mn = bcc_mnem(inv, &swap);
+                const char *mn = pir_asm_rv_bcc_mnem(inv, &swap);
                 MPReg a = swap ? ins->ops[1].u.preg : ins->ops[0].u.preg;
                 MPReg b = swap ? ins->ops[0].u.preg : ins->ops[1].u.preg;
                 uint32_t seq = ctx->local_lbl_seq++;
@@ -539,15 +484,15 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
 
         case MI_RV32_CALL: {
             const char *cname = ins->ops[0].u.sym.name;
-            if (rv64_is_bare_call_sym(cname)) {
+            if ((!pir_asm_rv_needs_sym_quote(cname) && pir_asm_is_bare_ident(cname, true, true))) {
                 fputs("\tcall ", out);
-                pir_asm_emit_sym(out, target, cname, NULL, rv64_needs_sym_quote);
+                pir_asm_emit_sym(out, target, cname, NULL, pir_asm_rv_needs_sym_quote);
                 fputc('\n', out);
             } else {
                 uint32_t seq = ctx->local_lbl_seq++;
                 fprintf(out, "%sC%u_%u:\n", lp, mf->fn_index, seq);
                 fputs("\tauipc ra, %pcrel_hi(", out);
-                pir_asm_emit_sym(out, target, cname, NULL, rv64_needs_sym_quote);
+                pir_asm_emit_sym(out, target, cname, NULL, pir_asm_rv_needs_sym_quote);
                 fputs(")\n", out);
                 fprintf(out, "\tjalr ra, %%pcrel_lo(%sC%u_%u)(ra)\n", lp, mf->fn_index, seq);
             }
@@ -626,9 +571,9 @@ static bool rv64_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
     pir_asm_build_blk_redir(mf, MI_RV32_J, &blk_redir, &blk_skip);
     ctx->blk_redir = blk_redir;
 
-    pir_asm_emit_func_prologue(out, mod, target, mf, 2u, "@", rv64_needs_sym_quote);
+    pir_asm_emit_func_prologue(out, mod, target, mf, 2u, "@", pir_asm_rv_needs_sym_quote);
     pir_asm_emit_blocks(out, mod, target, mf, blk_redir, blk_skip, MI_RV32_J, false, emit_inst, ctx);
-    pir_asm_emit_func_epilogue(out, mod, target, mf, rv64_needs_sym_quote);
+    pir_asm_emit_func_epilogue(out, mod, target, mf, pir_asm_rv_needs_sym_quote);
 
     ctx->blk_redir = NULL;
     free(blk_redir);
@@ -639,6 +584,6 @@ static bool rv64_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
 void pir_rv64_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target) {
     Rv64AsmCtx *ctx = (Rv64AsmCtx *)calloc(1u, sizeof(Rv64AsmCtx));
     if (!ctx) abort();
-    pir_asm_std_emitter_setup(em, &ctx->base, out, target, rv64_needs_sym_quote, rv64_emit_function);
+    pir_asm_std_emitter_setup(em, &ctx->base, out, target, pir_asm_rv_needs_sym_quote, rv64_emit_function);
     ctx->base.header_prefix = "# Generated by pirc (RISC-V 64-bit RV64IMAFD / LP64D)\n";
 }

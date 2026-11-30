@@ -29,26 +29,13 @@ static uint32_t redir_blk(const A64AsmCtx *ctx, uint32_t bid) {
     return ctx->blk_redir ? ctx->blk_redir[bid] : bid;
 }
 
-static bool a64_ci_eq(const char *a, const char *b) {
-    while (*a && *b) {
-        unsigned char ca = (unsigned char)*a++;
-        unsigned char cb = (unsigned char)*b++;
-        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
-        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
-        if (ca != cb) return false;
-    }
-    return *a == '\0' && *b == '\0';
-}
-
 static bool a64_needs_sym_quote(const char *s) {
     if (!s || !s[0]) return true;
-    if (a64_ci_eq(s, "sp") || a64_ci_eq(s, "wsp") ||
-        a64_ci_eq(s, "xzr") || a64_ci_eq(s, "wzr") ||
-        a64_ci_eq(s, "lr") || a64_ci_eq(s, "fp") ||
-        a64_ci_eq(s, "ip0") || a64_ci_eq(s, "ip1") ||
-        a64_ci_eq(s, "zt0") || a64_ci_eq(s, "vg") || a64_ci_eq(s, "ffr") ||
-        a64_ci_eq(s, "nzcv") || a64_ci_eq(s, "fpcr") ||
-        a64_ci_eq(s, "fpsr") || a64_ci_eq(s, "fpmr")) {
+    static const char *const RESERVED[] = {
+        "sp", "wsp", "xzr", "wzr", "lr", "fp", "ip0", "ip1",
+        "zt0", "vg", "ffr", "nzcv", "fpcr", "fpsr", "fpmr"
+    };
+    if (pir_asm_name_in_list(s, RESERVED, sizeof(RESERVED) / sizeof(RESERVED[0]), true)) {
         return true;
     }
     unsigned char c = (unsigned char)s[0];

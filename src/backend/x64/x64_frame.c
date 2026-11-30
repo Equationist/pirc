@@ -18,27 +18,17 @@ static bool fits_i32(int64_t v) {
 static void emit_x64_lea_off(MInstVec *out, MPReg dst, MPReg base, int64_t off, uint32_t loc) {
     if (off == 0) {
         if (dst != base) {
-            MInst m = minst_make(MI_X64_MOV_RR, 8u, loc);
-            m.op_count = 2u; m.ops[0] = mop_preg_def(dst); m.ops[1] = mop_preg_use(base);
-            PIR_VEC_PUSH(out, m);
+            PIR_VEC_PUSH(out, minst_make_2(MI_X64_MOV_RR, 8u, loc, mop_preg_def(dst), mop_preg_use(base)));
         }
         return;
     }
     if (fits_i32(off)) {
-        MInst lea = minst_make(MI_X64_LEA, 8u, loc);
-        lea.op_count = 3u;
-        lea.ops[0] = mop_preg_def(dst);
-        lea.ops[1] = mop_preg_use(base);
-        lea.ops[2] = mop_imm(off);
-        PIR_VEC_PUSH(out, lea);
+        PIR_VEC_PUSH(out, minst_make_3(MI_X64_LEA, 8u, loc,
+            mop_preg_def(dst), mop_preg_use(base), mop_imm(off)));
         return;
     }
-    MInst mi = minst_make(MI_X64_MOV_RI, 8u, loc);
-    mi.op_count = 2u; mi.ops[0] = mop_preg_def(dst); mi.ops[1] = mop_imm(off);
-    PIR_VEC_PUSH(out, mi);
-    MInst ad = minst_make(MI_X64_ADD_RR, 8u, loc);
-    ad.op_count = 2u; ad.ops[0] = mop_preg_defuse(dst); ad.ops[1] = mop_preg_use(base);
-    PIR_VEC_PUSH(out, ad);
+    PIR_VEC_PUSH(out, minst_make_2(MI_X64_MOV_RI, 8u, loc, mop_preg_def(dst), mop_imm(off)));
+    PIR_VEC_PUSH(out, minst_make_2(MI_X64_ADD_RR, 8u, loc, mop_preg_defuse(dst), mop_preg_use(base)));
 }
 
 static void emit_x64_mem(MInstVec *out, bool is_load, MPReg reg, MPReg base, int64_t off,
@@ -47,22 +37,16 @@ static void emit_x64_mem(MInstVec *out, bool is_load, MPReg reg, MPReg base, int
     MOpcode mop = is_fp ? (is_load ? MI_X64_MOVX_RM : MI_X64_MOVX_MR)
                         : (is_load ? MI_X64_MOV_RM  : MI_X64_MOV_MR);
     if (fits_i32(off)) {
-        MInst m = minst_make(mop, width, loc);
+        MInst m = minst_make_3(mop, width, loc,
+            is_load ? mop_preg_def(reg) : mop_preg_use(reg), mop_preg_use(base), mop_imm(off));
         m.is_signed = is_signed;
-        m.op_count  = 3u;
-        m.ops[0]    = is_load ? mop_preg_def(reg) : mop_preg_use(reg);
-        m.ops[1]    = mop_preg_use(base);
-        m.ops[2]    = mop_imm(off);
         PIR_VEC_PUSH(out, m);
         return;
     }
     emit_x64_lea_off(out, addr_scratch, base, off, loc);
-    MInst m = minst_make(mop, width, loc);
+    MInst m = minst_make_3(mop, width, loc,
+        is_load ? mop_preg_def(reg) : mop_preg_use(reg), mop_preg_use(addr_scratch), mop_imm(0));
     m.is_signed = is_signed;
-    m.op_count  = 3u;
-    m.ops[0]    = is_load ? mop_preg_def(reg) : mop_preg_use(reg);
-    m.ops[1]    = mop_preg_use(addr_scratch);
-    m.ops[2]    = mop_imm(0);
     PIR_VEC_PUSH(out, m);
 }
 
@@ -72,44 +56,33 @@ static void emit_x64_sp_adjust(MInstVec *out, bool is_sub, uint64_t bytes,
     if (is_sub && (probe_mode == 1 || probe_mode == 3)) {
         /* Darwin / Win64 x86-64 stack probe: size in rax, call ___chkstk_darwin / __chkstk, then sub rsp, rax.
          * Both helpers preserve rax and all argument registers. */
-        MInst mi = minst_make(MI_X64_MOV_RI, 8u, loc);
-        mi.op_count = 2u; mi.ops[0] = mop_preg_def(X64_RAX); mi.ops[1] = mop_imm((int64_t)bytes);
-        PIR_VEC_PUSH(out, mi);
+        PIR_VEC_PUSH(out, minst_make_2(MI_X64_MOV_RI, 8u, loc,
+            mop_preg_def(X64_RAX), mop_imm((int64_t)bytes)));
         MInst call = minst_make(MI_X64_CALL, 8u, loc);
         call.op_count = 1u;
         call.ops[0]   = mop_sym(probe_mode == 1 ? "___chkstk_darwin" : win_chkstk_sym,
                                 0, true, false, false);
         PIR_VEC_PUSH(out, call);
-        MInst sub = minst_make(MI_X64_SUB_RR, 8u, loc);
-        sub.op_count = 2u; sub.ops[0] = mop_preg_defuse(X64_RSP); sub.ops[1] = mop_preg_use(X64_RAX);
-        PIR_VEC_PUSH(out, sub);
+        PIR_VEC_PUSH(out, minst_make_2(MI_X64_SUB_RR, 8u, loc,
+            mop_preg_defuse(X64_RSP), mop_preg_use(X64_RAX)));
         return;
     }
     if (is_sub && probe_mode == 2) {
         /* Linux/generic static frame inline 4KB stack probe. */
-        MInst pr = minst_make(MI_X64_MOV_RSP, 8u, loc);
+        MInst pr = minst_make_1(MI_X64_MOV_RSP, 8u, loc, mop_imm((int64_t)bytes));
         pr.aux_id   = 3u;
-        pr.op_count = 1u;
-        pr.ops[0]   = mop_imm((int64_t)bytes);
         PIR_VEC_PUSH(out, pr);
         return;
     }
     if (bytes <= (uint64_t)INT32_MAX) {
-        MInst adj = minst_make(is_sub ? MI_X64_SUB_RI : MI_X64_ADD_RI, 8u, loc);
-        adj.op_count = 2u;
-        adj.ops[0]   = mop_preg_defuse(X64_RSP);
-        adj.ops[1]   = mop_imm((int64_t)bytes);
-        PIR_VEC_PUSH(out, adj);
+        PIR_VEC_PUSH(out, minst_make_2(is_sub ? MI_X64_SUB_RI : MI_X64_ADD_RI, 8u, loc,
+            mop_preg_defuse(X64_RSP), mop_imm((int64_t)bytes)));
         return;
     }
-    MInst mi = minst_make(MI_X64_MOV_RI, 8u, loc);
-    mi.op_count = 2u; mi.ops[0] = mop_preg_def(X64_SCRATCH_GP0); mi.ops[1] = mop_imm((int64_t)bytes);
-    PIR_VEC_PUSH(out, mi);
-    MInst adj = minst_make(is_sub ? MI_X64_SUB_RR : MI_X64_ADD_RR, 8u, loc);
-    adj.op_count = 2u;
-    adj.ops[0]   = mop_preg_defuse(X64_RSP);
-    adj.ops[1]   = mop_preg_use(X64_SCRATCH_GP0);
-    PIR_VEC_PUSH(out, adj);
+    PIR_VEC_PUSH(out, minst_make_2(MI_X64_MOV_RI, 8u, loc,
+        mop_preg_def(X64_SCRATCH_GP0), mop_imm((int64_t)bytes)));
+    PIR_VEC_PUSH(out, minst_make_2(is_sub ? MI_X64_SUB_RR : MI_X64_ADD_RR, 8u, loc,
+        mop_preg_defuse(X64_RSP), mop_preg_use(X64_SCRATCH_GP0)));
 }
 
 bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
@@ -210,24 +183,18 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
             uint32_t ploc = (blk->insts.len > 0u) ? blk->insts.data[0].loc_idx : 0u;
 
             /* push rbp; mov rbp, rsp (establishes 16B-aligned frame pointer chain) */
-            MInst push_fp = minst_make(MI_X64_PUSH, 8u, ploc);
-            push_fp.op_count = 1u; push_fp.ops[0] = mop_preg_use(X64_RBP);
-            PIR_VEC_PUSH(&out, push_fp);
+            PIR_VEC_PUSH(&out, minst_make_1(MI_X64_PUSH, 8u, ploc, mop_preg_use(X64_RBP)));
 
-            MInst set_fp = minst_make(MI_X64_MOV_RSP, 8u, ploc);
+            MInst set_fp = minst_make_1(MI_X64_MOV_RSP, 8u, ploc, mop_preg_def(X64_RBP));
             set_fp.aux_id   = 0u;
-            set_fp.op_count = 1u; set_fp.ops[0] = mop_preg_def(X64_RBP);
             PIR_VEC_PUSH(&out, set_fp);
 
             /* Allocate local frame (with stack probing on macOS/Windows/Linux) */
             emit_x64_sp_adjust(&out, true, mf->local_frame_size, probe_mode, win_chkstk_sym, ploc);
             if (!mf->has_alloca_dyn && mf->max_out_args_align > 16u) {
                 /* Realign RSP down for >16B-aligned outgoing SysV stack arguments (e.g. _Alignas(32)). */
-                MInst al_sp = minst_make(MI_X64_AND_RI, 8u, ploc);
-                al_sp.op_count = 2u;
-                al_sp.ops[0]   = mop_preg_defuse(X64_RSP);
-                al_sp.ops[1]   = mop_imm(-(int64_t)mf->max_out_args_align);
-                PIR_VEC_PUSH(&out, al_sp);
+                PIR_VEC_PUSH(&out, minst_make_2(MI_X64_AND_RI, 8u, ploc,
+                    mop_preg_defuse(X64_RSP), mop_imm(-(int64_t)mf->max_out_args_align)));
             }
 
             /* Save callee-saved GP registers at fixed negative rbp offsets */
@@ -360,11 +327,8 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                         emit_x64_mem(&out, false, X64_SCRATCH_GP0, X64_RBP, vla_out_sp_off,
                                      8u, false, X64_SCRATCH_GP1, loc);
                         emit_x64_sp_adjust(&out, true, bytes, 0, win_chkstk_sym, loc);
-                        MInst al_sp = minst_make(MI_X64_AND_RI, 8u, loc);
-                        al_sp.op_count = 2u;
-                        al_sp.ops[0]   = mop_preg_defuse(X64_RSP);
-                        al_sp.ops[1]   = mop_imm(-(int64_t)out_al);
-                        PIR_VEC_PUSH(&out, al_sp);
+                        PIR_VEC_PUSH(&out, minst_make_2(MI_X64_AND_RI, 8u, loc,
+                            mop_preg_defuse(X64_RSP), mop_imm(-(int64_t)out_al)));
                     } else {
                         uint64_t bytes = pir_frame_align_up_u64((uint64_t)ins.ops[0].u.imm, 16u);
                         emit_x64_sp_adjust(&out, true, bytes, 0, win_chkstk_sym, loc);
@@ -410,14 +374,12 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                 uint32_t fp_off = 48u + (mf->va_fixed_fp < 8u ? mf->va_fixed_fp : 8u) * 16u;
                 uint64_t va_stk = pir_frame_align_up_u64(mf->va_fixed_stack_bytes, 8u);
 
-                MInst m0 = minst_make(MI_X64_MOV_RI, 4u, loc);
-                m0.op_count = 2u; m0.ops[0] = mop_preg_def(tmp); m0.ops[1] = mop_imm((int64_t)gp_off);
-                PIR_VEC_PUSH(&out, m0);
+                PIR_VEC_PUSH(&out, minst_make_2(MI_X64_MOV_RI, 4u, loc,
+                    mop_preg_def(tmp), mop_imm((int64_t)gp_off)));
                 emit_x64_mem(&out, false, tmp, ap_ptr, 0, 4u, false, tmp, loc);
 
-                MInst m1 = minst_make(MI_X64_MOV_RI, 4u, loc);
-                m1.op_count = 2u; m1.ops[0] = mop_preg_def(tmp); m1.ops[1] = mop_imm((int64_t)fp_off);
-                PIR_VEC_PUSH(&out, m1);
+                PIR_VEC_PUSH(&out, minst_make_2(MI_X64_MOV_RI, 4u, loc,
+                    mop_preg_def(tmp), mop_imm((int64_t)fp_off)));
                 emit_x64_mem(&out, false, tmp, ap_ptr, 4, 4u, false, tmp, loc);
 
                 emit_x64_lea_off(&out, tmp, X64_RBP, 16 + (int64_t)va_stk, loc);
@@ -439,15 +401,11 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                                  8u, false, X64_SCRATCH_GP0, loc);
                 }
                 if (mf->local_frame_size > 0u || mf->has_alloca_dyn) {
-                    MInst rst_sp = minst_make(MI_X64_MOV_RSP, 8u, loc);
+                    MInst rst_sp = minst_make_1(MI_X64_MOV_RSP, 8u, loc, mop_preg_use(X64_RBP));
                     rst_sp.aux_id   = 1u;
-                    rst_sp.op_count = 1u;
-                    rst_sp.ops[0]   = mop_preg_use(X64_RBP);
                     PIR_VEC_PUSH(&out, rst_sp);
                 }
-                MInst pop_fp = minst_make(MI_X64_POP, 8u, loc);
-                pop_fp.op_count = 1u; pop_fp.ops[0] = mop_preg_def(X64_RBP);
-                PIR_VEC_PUSH(&out, pop_fp);
+                PIR_VEC_PUSH(&out, minst_make_1(MI_X64_POP, 8u, loc, mop_preg_def(X64_RBP)));
 
                 PIR_VEC_PUSH(&out, ins);
                 continue;

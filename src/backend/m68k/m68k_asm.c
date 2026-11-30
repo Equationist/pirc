@@ -952,12 +952,6 @@ static void emit_inst_m68k(FILE *out, const MFunc *mf, uint32_t func_id,
     }
 }
 
-static bool m68k_needs_sym_quote(const char *name) {
-    /* M68k GAS syntax prefixes all registers with '%', so bare symbol names never collide. */
-    (void)name;
-    return false;
-}
-
 static bool m68k_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     PirAsmBaseCtx *ctx = (PirAsmBaseCtx *)em->ctx;
     FILE *out = ctx->out;
@@ -968,11 +962,11 @@ static bool m68k_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
     pir_asm_emit_section_directive(out, mod, target, fn->section,
                                    PIR_GSEG_DATA, false, false, true);
     fprintf(out, ".p2align 1\n");
-    pir_asm_emit_linkage(out, target, fn->linkage, fn->name, m68k_needs_sym_quote);
+    pir_asm_emit_linkage(out, target, fn->linkage, fn->name, NULL);
     fputs(".type ", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, m68k_needs_sym_quote);
+    pir_asm_emit_sym(out, target, fn->name, NULL, NULL);
     fputs(", @function\n", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, m68k_needs_sym_quote);
+    pir_asm_emit_sym(out, target, fn->name, NULL, NULL);
     fputs(":\n", out);
 
     PirConstPool pool = {0};
@@ -987,9 +981,9 @@ static bool m68k_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
     }
 
     fputs(".size ", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, m68k_needs_sym_quote);
+    pir_asm_emit_sym(out, target, fn->name, NULL, NULL);
     fputs(", .-", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, m68k_needs_sym_quote);
+    pir_asm_emit_sym(out, target, fn->name, NULL, NULL);
     fputs("\n\n", out);
 
     /* Emit floating-point literal pool & jump tables into .rodata (big-endian word order). */
@@ -1027,7 +1021,7 @@ void pir_m68k_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpe
     if (!ctx) abort();
     ctx->out         = out;
     ctx->target      = target;
-    ctx->needs_quote = m68k_needs_sym_quote;
+    ctx->needs_quote = NULL;
 
     em->ctx                = ctx;
     em->emit_module_header = pir_asm_std_emit_header;

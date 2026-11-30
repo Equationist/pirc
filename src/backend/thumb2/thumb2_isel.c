@@ -37,11 +37,6 @@ typedef struct {
     MVReg     multi_ret_vreg;
 } T2ISelCtx;
 
-static bool t2_is_fp_type(PirType ty) {
-    return ty.kind == PIR_TYPE_SCALAR &&
-           (ty.u.scalar == PIR_SCALAR_F32 || ty.u.scalar == PIR_SCALAR_F64);
-}
-
 static uint8_t t2_val_width(PirType ty) {
     if (ty.kind == PIR_TYPE_SCALAR) {
         switch (ty.u.scalar) {
@@ -70,19 +65,11 @@ static MVReg new_fp(T2ISelCtx *c, uint8_t bytes) {
 }
 
 static void emit_li(T2ISelCtx *c, MVReg dst, uint32_t val, uint32_t loc) {
-    MInst li = minst_make(MI_T2_LI, 4u, loc);
-    li.op_count = 2u;
-    li.ops[0]   = mop_vreg_def(dst);
-    li.ops[1]   = mop_imm((int64_t)(int32_t)val);
-    emit(c, li);
+    emit(c, minst_make_2(MI_T2_LI, 4u, loc, mop_vreg_def(dst), mop_imm((int64_t)(int32_t)val)));
 }
 
 static void emit_copy(T2ISelCtx *c, MVReg dst, MVReg src, uint8_t w, uint32_t loc) {
-    MInst cp = minst_make(MI_COPY, w, loc);
-    cp.op_count = 2u;
-    cp.ops[0]   = mop_vreg_def(dst);
-    cp.ops[1]   = mop_vreg_use(src);
-    emit(c, cp);
+    emit(c, minst_make_2(MI_COPY, w, loc, mop_vreg_def(dst), mop_vreg_use(src)));
 }
 
 static void emit_ext(T2ISelCtx *c, MVReg dst, MVReg src, uint8_t from_w, bool is_signed, uint32_t loc) {
@@ -90,11 +77,8 @@ static void emit_ext(T2ISelCtx *c, MVReg dst, MVReg src, uint8_t from_w, bool is
         emit_copy(c, dst, src, 4u, loc);
         return;
     }
-    MInst e = minst_make(MI_T2_EXT, from_w, loc);
+    MInst e = minst_make_2(MI_T2_EXT, from_w, loc, mop_vreg_def(dst), mop_vreg_use(src));
     e.is_signed = is_signed;
-    e.op_count  = 2u;
-    e.ops[0]    = mop_vreg_def(dst);
-    e.ops[1]    = mop_vreg_use(src);
     emit(c, e);
 }
 
@@ -107,29 +91,17 @@ static void lookup_symbol_meta(const PirModule *mod, const char *name,
 static void emit_sym_addr(T2ISelCtx *c, MVReg dst, const char *name, int64_t offset, uint32_t loc) {
     bool is_func = false, is_tls = false;
     lookup_symbol_meta(c->mod, name, &is_func, &is_tls);
-    MInst sa = minst_make(MI_T2_SYM_ADDR, 4u, loc);
-    sa.op_count = 2u;
-    sa.ops[0]   = mop_vreg_def(dst);
-    sa.ops[1]   = mop_sym(name, is_func ? 0 : offset, is_func, is_tls, false);
-    emit(c, sa);
+    emit(c, minst_make_2(MI_T2_SYM_ADDR, 4u, loc,
+        mop_vreg_def(dst), mop_sym(name, is_func ? 0 : offset, is_func, is_tls, false)));
     if (is_func && offset != 0) {
         MVReg t = new_gp(c);
         emit_copy(c, t, dst, 4u, loc);
-        MInst ad = minst_make(MI_T2_ADDI, 4u, loc);
-        ad.op_count = 3u;
-        ad.ops[0] = mop_vreg_def(dst);
-        ad.ops[1] = mop_vreg_use(t);
-        ad.ops[2] = mop_imm(offset);
-        emit(c, ad);
+        emit(c, minst_make_3(MI_T2_ADDI, 4u, loc, mop_vreg_def(dst), mop_vreg_use(t), mop_imm(offset)));
     }
 }
 
 static void emit_load_imm_fp(T2ISelCtx *c, MVReg dst, uint64_t bits, uint8_t w, uint32_t loc) {
-    MInst lf = minst_make(MI_T2_LOAD_IMM_FP, w, loc);
-    lf.op_count = 2u;
-    lf.ops[0]   = mop_vreg_def(dst);
-    lf.ops[1]   = mop_imm((int64_t)bits);
-    emit(c, lf);
+    emit(c, minst_make_2(MI_T2_LOAD_IMM_FP, w, loc, mop_vreg_def(dst), mop_imm((int64_t)bits)));
 }
 
 static MVReg mat_op(T2ISelCtx *c, const PirOperand *op, uint32_t loc) {
@@ -153,10 +125,7 @@ static MVReg mat_op(T2ISelCtx *c, const PirOperand *op, uint32_t loc) {
             return r;
         }
         case PIR_OPER_UNDEF: {
-            PirOperand z = *op;
-            memset(&z.u, 0, sizeof(z.u));
-            z.kind = (op->type.kind == PIR_TYPE_SCALAR && pir_scalar_is_float(op->type.u.scalar))
-                     ? PIR_OPER_IMM_FLOAT : PIR_OPER_IMM_INT;
+            PirOperand z = pir_isel_undef_to_zero_op(op);
             return mat_op(c, &z, loc);
         }
         case PIR_OPER_INVOKE_RET:
@@ -178,13 +147,9 @@ static void emit_trap_if_nz(T2ISelCtx *c, MVReg cond, uint32_t loc) {
     uint32_t trap_mb = mfunc_new_block(c->mf, NULL);
     uint32_t cont_mb = mfunc_new_block(c->mf, NULL);
 
-    MInst br = minst_make(MI_T2_BR_NZ, 4u, loc);
-    br.op_count = 2u; br.ops[0] = mop_vreg_use(cond); br.ops[1] = mop_block(trap_mb);
-    emit(c, br);
+    emit(c, minst_make_2(MI_T2_BR_NZ, 4u, loc, mop_vreg_use(cond), mop_block(trap_mb)));
 
-    MInst jc = minst_make(MI_T2_B, 4u, loc);
-    jc.op_count = 1u; jc.ops[0] = mop_block(cont_mb);
-    emit(c, jc);
+    emit(c, minst_make_1(MI_T2_B, 4u, loc, mop_block(cont_mb)));
 
     mfunc_add_edge(c->mf, c->cur_mblk, trap_mb);
     mfunc_add_edge(c->mf, c->cur_mblk, cont_mb);
@@ -199,17 +164,10 @@ static void emit_trap_if_cmp(T2ISelCtx *c, MCond cc, MVReg lhs, MVReg rhs, uint3
     uint32_t trap_mb = mfunc_new_block(c->mf, NULL);
     uint32_t cont_mb = mfunc_new_block(c->mf, NULL);
 
-    MInst br = minst_make(MI_T2_BC, 4u, loc);
-    br.op_count = 4u;
-    br.ops[0] = mop_vreg_use(lhs);
-    br.ops[1] = mop_vreg_use(rhs);
-    br.ops[2] = mop_cond(cc);
-    br.ops[3] = mop_block(trap_mb);
-    emit(c, br);
+    emit(c, minst_make_4(MI_T2_BC, 4u, loc,
+        mop_vreg_use(lhs), mop_vreg_use(rhs), mop_cond(cc), mop_block(trap_mb)));
 
-    MInst jc = minst_make(MI_T2_B, 4u, loc);
-    jc.op_count = 1u; jc.ops[0] = mop_block(cont_mb);
-    emit(c, jc);
+    emit(c, minst_make_1(MI_T2_B, 4u, loc, mop_block(cont_mb)));
 
     mfunc_add_edge(c->mf, c->cur_mblk, trap_mb);
     mfunc_add_edge(c->mf, c->cur_mblk, cont_mb);
@@ -397,7 +355,7 @@ static void isel_call(T2ISelCtx *c, const PirInst *inst, uint32_t loc) {
     for (uint32_t i = 0u; i < nargs; ++i) {
         const PirOperand *aop = &inst->operands[first_arg + i];
         arg_v[i]  = mat_op(c, aop, loc);
-        arg_fp[i] = t2_is_fp_type(aop->type);
+        arg_fp[i] = pir_isel_is_fp_type(aop->type);
         arg_w[i]  = t2_val_width(aop->type);
 
         uint32_t pi = (first_arg - 1u) + i;
@@ -429,19 +387,14 @@ static void isel_call(T2ISelCtx *c, const PirInst *inst, uint32_t loc) {
     if (out_bytes > c->mf->max_out_args_bytes) c->mf->max_out_args_bytes = out_bytes;
 
     if (out_bytes > 0u) {
-        MInst adj = minst_make(MI_CALL_ADJ_DOWN, 4u, loc);
-        adj.op_count = 1u; adj.ops[0] = mop_imm((int64_t)out_bytes);
-        emit(c, adj);
+        emit(c, minst_make_1(MI_CALL_ADJ_DOWN, 4u, loc, mop_imm((int64_t)out_bytes)));
     }
 
     /* Emit outgoing stack arg stores first. */
     for (uint32_t i = 0u; i < nargs; ++i) {
         if (locs[i].soff < 0) continue;
-        MInst st = minst_make(MI_STORE_OUTARG, locs[i].byte_size, loc);
-        st.op_count = 2u;
-        st.ops[0]   = mop_vreg_use(arg_v[i]);
-        st.ops[1]   = mop_imm(locs[i].soff);
-        emit(c, st);
+        emit(c, minst_make_2(MI_STORE_OUTARG, locs[i].byte_size, loc,
+            mop_vreg_use(arg_v[i]), mop_imm(locs[i].soff)));
     }
 
     MVReg ind_v = MVREG_NONE;
@@ -459,11 +412,8 @@ static void isel_call(T2ISelCtx *c, const PirInst *inst, uint32_t loc) {
         if (locs[i].gp_reg < 0) continue;
         if (arg_fp[i] && arg_w[i] == 8u && locs[i].gp_reg_hi >= 0) {
             MVReg lo_g = new_gp(c), hi_g = new_gp(c);
-            MInst mv = minst_make(MI_T2_VMOV_D2G, 8u, loc);
-            mv.op_count = 3u;
-            mv.ops[0] = mop_vreg_def(lo_g);
-            mv.ops[1] = mop_vreg_def(hi_g);
-            mv.ops[2] = mop_vreg_use(arg_v[i]);
+            MInst mv = minst_make_3(MI_T2_VMOV_D2G, 8u, loc,
+                mop_vreg_def(lo_g), mop_vreg_def(hi_g), mop_vreg_use(arg_v[i]));
             emit(c, mv);
 
             MVReg f0 = new_gp(c); c->mf->vregs.data[f0].fixed_preg = T2_GP((uint32_t)locs[i].gp_reg);
@@ -472,9 +422,7 @@ static void isel_call(T2ISelCtx *c, const PirInst *inst, uint32_t loc) {
             ents[nents].dst = f1; ents[nents].src = hi_g; ents[nents].rclass = MREG_CLASS_GP; ents[nents].byte_size = 4u; nents++;
         } else if (arg_fp[i] && arg_w[i] == 4u) {
             MVReg g = new_gp(c);
-            MInst mv = minst_make(MI_T2_VMOV_S2G, 4u, loc);
-            mv.op_count = 2u; mv.ops[0] = mop_vreg_def(g); mv.ops[1] = mop_vreg_use(arg_v[i]);
-            emit(c, mv);
+            emit(c, minst_make_2(MI_T2_VMOV_S2G, 4u, loc, mop_vreg_def(g), mop_vreg_use(arg_v[i])));
 
             MVReg f0 = new_gp(c); c->mf->vregs.data[f0].fixed_preg = T2_GP((uint32_t)locs[i].gp_reg);
             ents[nents].dst = f0; ents[nents].src = g; ents[nents].rclass = MREG_CLASS_GP; ents[nents].byte_size = 4u; nents++;
@@ -511,12 +459,8 @@ static void isel_call(T2ISelCtx *c, const PirInst *inst, uint32_t loc) {
         } else if (d_s_hi[d] != MVREG_NONE) {
             MVReg lo_v = (d_s_lo[d] != MVREG_NONE) ? d_s_lo[d] : d_s_hi[d];
             MVReg pk = new_fp(c, 8u);
-            MInst pm = minst_make(MI_T2_PACK_S2, 8u, loc);
-            pm.op_count = 3u;
-            pm.ops[0] = mop_vreg_def_ec(pk);
-            pm.ops[1] = mop_vreg_use(lo_v);
-            pm.ops[2] = mop_vreg_use(d_s_hi[d]);
-            emit(c, pm);
+            emit(c, minst_make_3(MI_T2_PACK_S2, 8u, loc,
+                mop_vreg_def_ec(pk), mop_vreg_use(lo_v), mop_vreg_use(d_s_hi[d])));
 
             MVReg fd = new_fp(c, 8u); c->mf->vregs.data[fd].fixed_preg = T2_D(d);
             ents[nents].dst = fd; ents[nents].src = pk; ents[nents].rclass = MREG_CLASS_FP; ents[nents].byte_size = 8u; nents++;
@@ -535,16 +479,13 @@ static void isel_call(T2ISelCtx *c, const PirInst *inst, uint32_t loc) {
     free(ents);
 
     if (is_ind) {
-        MInst ci = minst_make(MI_T2_CALL_IND, 4u, loc);
+        MInst ci = minst_make_1(MI_T2_CALL_IND, 4u, loc, mop_vreg_use(ind_v));
         ci.is_call  = true;
-        ci.op_count = 1u;
-        ci.ops[0]   = mop_vreg_use(ind_v);
         emit(c, ci);
     } else {
-        MInst cl = minst_make(MI_T2_CALL, 4u, loc);
+        MInst cl = minst_make_1(MI_T2_CALL, 4u, loc,
+            mop_sym(inst->operands[0].u.sym.name, 0, true, false, false));
         cl.is_call  = true;
-        cl.op_count = 1u;
-        cl.ops[0]   = mop_sym(inst->operands[0].u.sym.name, 0, true, false, false);
         emit(c, cl);
     }
 
@@ -552,16 +493,14 @@ static void isel_call(T2ISelCtx *c, const PirInst *inst, uint32_t loc) {
     if (cabi_ret.kind == PIR_CABI_RET_MULTI_REG && multi_ret_buf != MVREG_NONE) {
         uint32_t rc = cabi_ret.reg_count;
         if (rc > 4u) rc = 4u;
-        bool ret_fp = (rc > 0u && t2_is_fp_type(cabi_ret.regs[0]));
+        bool ret_fp = (rc > 0u && pir_isel_is_fp_type(cabi_ret.regs[0]));
         if (ret_fp && cabi_ret.regs[0].u.scalar == PIR_SCALAR_F32) {
             /* HFA of 2..4 f32 returned in s0..s(rc-1) (packed in d0, d1)! */
             uint32_t nd = (rc + 1u) / 2u;
             MVReg raw_d[2] = { MVREG_NONE, MVREG_NONE };
             for (uint32_t d = 0u; d < nd; ++d) {
                 raw_d[d] = new_fp(c, 8u);
-                MInst cp = minst_make(MI_COPY, 8u, loc);
-                cp.op_count = 2u; cp.ops[0] = mop_vreg_def(raw_d[d]); cp.ops[1] = mop_preg_use(T2_D(d));
-                emit(c, cp);
+                emit(c, minst_make_2(MI_COPY, 8u, loc, mop_vreg_def(raw_d[d]), mop_preg_use(T2_D(d))));
             }
             for (uint32_t k = 0u; k < rc; ++k) {
                 MVReg fv = new_fp(c, 4u);
@@ -570,89 +509,58 @@ static void isel_call(T2ISelCtx *c, const PirInst *inst, uint32_t loc) {
                 up.op_count  = 2u; up.ops[0] = mop_vreg_def(fv); up.ops[1] = mop_vreg_use(raw_d[k / 2u]);
                 emit(c, up);
 
-                MInst st = minst_make(MI_T2_VST, 4u, loc);
-                st.op_count = 3u;
-                st.ops[0] = mop_vreg_use(fv);
-                st.ops[1] = mop_vreg_use(multi_ret_buf);
-                st.ops[2] = mop_imm((int64_t)(k * 4u));
-                emit(c, st);
+                emit(c, minst_make_3(MI_T2_VST, 4u, loc,
+                    mop_vreg_use(fv), mop_vreg_use(multi_ret_buf), mop_imm((int64_t)(k * 4u))));
             }
         } else if (ret_fp) {
             /* HFA of 2..4 f64 returned in d0..d(rc-1) */
             MVReg rvs[4];
             for (uint32_t k = 0u; k < rc; ++k) {
                 rvs[k] = new_fp(c, 8u);
-                MInst cp = minst_make(MI_COPY, 8u, loc);
-                cp.op_count = 2u; cp.ops[0] = mop_vreg_def(rvs[k]); cp.ops[1] = mop_preg_use(T2_D(k));
-                emit(c, cp);
+                emit(c, minst_make_2(MI_COPY, 8u, loc, mop_vreg_def(rvs[k]), mop_preg_use(T2_D(k))));
             }
             for (uint32_t k = 0u; k < rc; ++k) {
-                MInst st = minst_make(MI_T2_VST, 8u, loc);
-                st.op_count = 3u;
-                st.ops[0] = mop_vreg_use(rvs[k]);
-                st.ops[1] = mop_vreg_use(multi_ret_buf);
-                st.ops[2] = mop_imm((int64_t)(k * 8u));
-                emit(c, st);
+                emit(c, minst_make_3(MI_T2_VST, 8u, loc,
+                    mop_vreg_use(rvs[k]), mop_vreg_use(multi_ret_buf), mop_imm((int64_t)(k * 8u))));
             }
         } else {
             /* Multi-word GP return (e.g. i64 in r0:r1) */
             MVReg rvs[4];
             for (uint32_t k = 0u; k < rc; ++k) {
                 rvs[k] = new_gp(c);
-                MInst cp = minst_make(MI_COPY, 4u, loc);
-                cp.op_count = 2u; cp.ops[0] = mop_vreg_def(rvs[k]); cp.ops[1] = mop_preg_use(T2_GP(k));
-                emit(c, cp);
+                emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(rvs[k]), mop_preg_use(T2_GP(k))));
             }
             for (uint32_t k = 0u; k < rc; ++k) {
-                MInst st = minst_make(MI_T2_ST, 4u, loc);
-                st.op_count = 3u;
-                st.ops[0] = mop_vreg_use(rvs[k]);
-                st.ops[1] = mop_vreg_use(multi_ret_buf);
-                st.ops[2] = mop_imm((int64_t)(k * 4u));
-                emit(c, st);
+                emit(c, minst_make_3(MI_T2_ST, 4u, loc,
+                    mop_vreg_use(rvs[k]), mop_vreg_use(multi_ret_buf), mop_imm((int64_t)(k * 4u))));
             }
         }
     } else if (inst->results[0] != PIR_INVALID_ID) {
         MVReg dst = c->val_vreg[inst->results[0]];
         uint8_t rw = t2_val_width(inst->ty);
-        if (t2_is_fp_type(inst->ty)) {
+        if (pir_isel_is_fp_type(inst->ty)) {
             if (is_variadic || !c->target->caps.has_hw_fp) {
                 if (rw == 8u) {
                     MVReg lo = new_gp(c), hi = new_gp(c);
-                    MInst c0 = minst_make(MI_COPY, 4u, loc);
-                    c0.op_count = 2u; c0.ops[0] = mop_vreg_def(lo); c0.ops[1] = mop_preg_use(T2_R0);
-                    emit(c, c0);
-                    MInst c1 = minst_make(MI_COPY, 4u, loc);
-                    c1.op_count = 2u; c1.ops[0] = mop_vreg_def(hi); c1.ops[1] = mop_preg_use(T2_R1);
-                    emit(c, c1);
-                    MInst mv = minst_make(MI_T2_VMOV_G2D, 8u, loc);
-                    mv.op_count = 3u; mv.ops[0] = mop_vreg_def(dst); mv.ops[1] = mop_vreg_use(lo); mv.ops[2] = mop_vreg_use(hi);
-                    emit(c, mv);
+                    emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(lo), mop_preg_use(T2_R0)));
+                    emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(hi), mop_preg_use(T2_R1)));
+                    emit(c, minst_make_3(MI_T2_VMOV_G2D, 8u, loc,
+                        mop_vreg_def(dst), mop_vreg_use(lo), mop_vreg_use(hi)));
                 } else {
                     MVReg g = new_gp(c);
-                    MInst c0 = minst_make(MI_COPY, 4u, loc);
-                    c0.op_count = 2u; c0.ops[0] = mop_vreg_def(g); c0.ops[1] = mop_preg_use(T2_R0);
-                    emit(c, c0);
-                    MInst mv = minst_make(MI_T2_VMOV_G2S, 4u, loc);
-                    mv.op_count = 2u; mv.ops[0] = mop_vreg_def(dst); mv.ops[1] = mop_vreg_use(g);
-                    emit(c, mv);
+                    emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(g), mop_preg_use(T2_R0)));
+                    emit(c, minst_make_2(MI_T2_VMOV_G2S, 4u, loc, mop_vreg_def(dst), mop_vreg_use(g)));
                 }
             } else {
-                MInst cp = minst_make(MI_COPY, rw, loc);
-                cp.op_count = 2u; cp.ops[0] = mop_vreg_def(dst); cp.ops[1] = mop_preg_use(T2_D(0));
-                emit(c, cp);
+                emit(c, minst_make_2(MI_COPY, rw, loc, mop_vreg_def(dst), mop_preg_use(T2_D(0))));
             }
         } else {
-            MInst cp = minst_make(MI_COPY, 4u, loc);
-            cp.op_count = 2u; cp.ops[0] = mop_vreg_def(dst); cp.ops[1] = mop_preg_use(T2_R0);
-            emit(c, cp);
+            emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(dst), mop_preg_use(T2_R0)));
         }
     }
 
     if (out_bytes > 0u) {
-        MInst adj = minst_make(MI_CALL_ADJ_UP, 4u, loc);
-        adj.op_count = 1u; adj.ops[0] = mop_imm((int64_t)out_bytes);
-        emit(c, adj);
+        emit(c, minst_make_1(MI_CALL_ADJ_UP, 4u, loc, mop_imm((int64_t)out_bytes)));
     }
 
     free(arg_v); free(arg_fp); free(arg_w); free(arg_al); free(arg_fs); free(arg_gw); free(locs);
@@ -684,30 +592,22 @@ static void isel_div_rem(T2ISelCtx *c, const PirInst *inst, uint32_t loc) {
         MVReg m1_r  = new_gp(c); emit_li(c, m1_r, 0xFFFFFFFFu, loc);
 
         MVReg eq_min = new_gp(c);
-        MInst c1 = minst_make(MI_T2_CMP_SET, 4u, loc);
-        c1.op_count = 4u; c1.ops[0] = mop_vreg_def(eq_min);
-        c1.ops[1] = mop_vreg_use(a); c1.ops[2] = mop_vreg_use(min_r); c1.ops[3] = mop_cond(MCOND_EQ);
-        emit(c, c1);
+        emit(c, minst_make_4(MI_T2_CMP_SET, 4u, loc,
+            mop_vreg_def(eq_min), mop_vreg_use(a), mop_vreg_use(min_r), mop_cond(MCOND_EQ)));
 
         MVReg eq_m1 = new_gp(c);
-        MInst c2 = minst_make(MI_T2_CMP_SET, 4u, loc);
-        c2.op_count = 4u; c2.ops[0] = mop_vreg_def(eq_m1);
-        c2.ops[1] = mop_vreg_use(b); c2.ops[2] = mop_vreg_use(m1_r); c2.ops[3] = mop_cond(MCOND_EQ);
-        emit(c, c2);
+        emit(c, minst_make_4(MI_T2_CMP_SET, 4u, loc,
+            mop_vreg_def(eq_m1), mop_vreg_use(b), mop_vreg_use(m1_r), mop_cond(MCOND_EQ)));
 
         is_min_m1 = new_gp(c);
-        MInst an = minst_make(MI_T2_AND, 4u, loc);
-        an.op_count = 3u; an.ops[0] = mop_vreg_def(is_min_m1);
-        an.ops[1] = mop_vreg_use(eq_min); an.ops[2] = mop_vreg_use(eq_m1);
-        emit(c, an);
+        emit(c, minst_make_3(MI_T2_AND, 4u, loc,
+            mop_vreg_def(is_min_m1), mop_vreg_use(eq_min), mop_vreg_use(eq_m1)));
 
         if (inst->flags & PIR_FLAG_WRAP) {
             MVReg one_r = new_gp(c); emit_li(c, one_r, 1u, loc);
             call_b = new_gp(c);
-            MInst sl = minst_make(MI_T2_SELECT, 4u, loc);
-            sl.op_count = 4u; sl.ops[0] = mop_vreg_def(call_b);
-            sl.ops[1] = mop_vreg_use(is_min_m1); sl.ops[2] = mop_vreg_use(one_r); sl.ops[3] = mop_vreg_use(b);
-            emit(c, sl);
+            emit(c, minst_make_4(MI_T2_SELECT, 4u, loc,
+                mop_vreg_def(call_b), mop_vreg_use(is_min_m1), mop_vreg_use(one_r), mop_vreg_use(b)));
         } else {
             emit_trap_if_nz(c, is_min_m1, loc);
         }
@@ -727,49 +627,35 @@ static void isel_div_rem(T2ISelCtx *c, const PirInst *inst, uint32_t loc) {
         pc.aux_id = pid;
         emit(c, pc);
 
-        MInst cl = minst_make(MI_T2_CALL, 4u, loc);
+        MInst cl = minst_make_1(MI_T2_CALL, 4u, loc,
+            mop_sym(is_s ? "__aeabi_idivmod" : "__aeabi_uidivmod", 0, true, false, false));
         cl.is_call  = true;
-        cl.op_count = 1u;
-        cl.ops[0]   = mop_sym(is_s ? "__aeabi_idivmod" : "__aeabi_uidivmod", 0, true, false, false);
         emit(c, cl);
 
         raw = (is_s && (inst->flags & PIR_FLAG_WRAP)) ? new_gp(c) : dst;
-        MInst rd = minst_make(MI_COPY, 4u, loc);
-        rd.op_count = 2u;
-        rd.ops[0]   = mop_vreg_def(raw);
-        rd.ops[1]   = mop_preg_use(is_rem ? T2_R1 : T2_R0);
-        emit(c, rd);
+        emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(raw), mop_preg_use(is_rem ? T2_R1 : T2_R0)));
     } else {
         MVReg q = is_rem ? new_gp(c) : ((is_s && (inst->flags & PIR_FLAG_WRAP)) ? new_gp(c) : dst);
-        MInst dv = minst_make(MI_T2_DIV, 4u, loc);
+        MInst dv = minst_make_3(MI_T2_DIV, 4u, loc, mop_vreg_def(q), mop_vreg_use(a), mop_vreg_use(call_b));
         dv.is_signed = is_s;
-        dv.op_count  = 3u;
-        dv.ops[0] = mop_vreg_def(q);
-        dv.ops[1] = mop_vreg_use(a);
-        dv.ops[2] = mop_vreg_use(call_b);
         emit(c, dv);
 
         raw = q;
         if (is_rem) {
             MVReg prod = new_gp(c);
-            MInst ml = minst_make(MI_T2_MUL, 4u, loc);
-            ml.op_count = 3u; ml.ops[0] = mop_vreg_def(prod); ml.ops[1] = mop_vreg_use(q); ml.ops[2] = mop_vreg_use(call_b);
-            emit(c, ml);
+            emit(c, minst_make_3(MI_T2_MUL, 4u, loc,
+                mop_vreg_def(prod), mop_vreg_use(q), mop_vreg_use(call_b)));
 
             raw = (is_s && (inst->flags & PIR_FLAG_WRAP)) ? new_gp(c) : dst;
-            MInst sb = minst_make(MI_T2_SUB, 4u, loc);
-            sb.op_count = 3u; sb.ops[0] = mop_vreg_def(raw); sb.ops[1] = mop_vreg_use(a); sb.ops[2] = mop_vreg_use(prod);
-            emit(c, sb);
+            emit(c, minst_make_3(MI_T2_SUB, 4u, loc, mop_vreg_def(raw), mop_vreg_use(a), mop_vreg_use(prod)));
         }
     }
 
     if (is_s && (inst->flags & PIR_FLAG_WRAP) && is_min_m1 != MVREG_NONE) {
         uint32_t wv_imm = is_rem ? 0u : ((w == 1u) ? 0xFFFFFF80u : (w == 2u) ? 0xFFFF8000u : 0x80000000u);
         MVReg wv = new_gp(c); emit_li(c, wv, wv_imm, loc);
-        MInst sl = minst_make(MI_T2_SELECT, 4u, loc);
-        sl.op_count = 4u; sl.ops[0] = mop_vreg_def(dst);
-        sl.ops[1] = mop_vreg_use(is_min_m1); sl.ops[2] = mop_vreg_use(wv); sl.ops[3] = mop_vreg_use(raw);
-        emit(c, sl);
+        emit(c, minst_make_4(MI_T2_SELECT, 4u, loc,
+            mop_vreg_def(dst), mop_vreg_use(is_min_m1), mop_vreg_use(wv), mop_vreg_use(raw)));
     }
 }
 
@@ -786,7 +672,7 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
             if (inst->operands[0].kind == PIR_OPER_SYM) {
                 emit_sym_addr(c, dst, inst->operands[0].u.sym.name,
                               inst->operands[0].u.sym.offset, loc);
-            } else if (t2_is_fp_type(inst->ty)) {
+            } else if (pir_isel_is_fp_type(inst->ty)) {
                 emit_load_imm_fp(c, dst, inst->operands[0].u.imm_float.bits,
                                  t2_val_width(inst->ty), loc);
             } else {
@@ -803,12 +689,8 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
 
         case PIR_OP_ALLOCA_PTR: {
             MVReg dst = c->val_vreg[inst->results[0]];
-            MInst fa = minst_make(MI_FRAME_ADDR, 4u, loc);
-            fa.op_count = 3u;
-            fa.ops[0] = mop_vreg_def(dst);
-            fa.ops[1] = mop_slot(c->alloca_slot[iid]);
-            fa.ops[2] = mop_imm(0);
-            emit(c, fa);
+            emit(c, minst_make_3(MI_FRAME_ADDR, 4u, loc,
+                mop_vreg_def(dst), mop_slot(c->alloca_slot[iid]), mop_imm(0)));
             return;
         }
 
@@ -821,67 +703,48 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
 
             /* aligned_sz = (sz + al - 1) & ~(al - 1) */
             MVReg t1 = new_gp(c);
-            MInst a1 = minst_make(MI_T2_ADDI, 4u, loc);
-            a1.op_count = 3u; a1.ops[0] = mop_vreg_def(t1);
-            a1.ops[1] = mop_vreg_use(sz); a1.ops[2] = mop_imm((int64_t)(al - 1u));
-            emit(c, a1);
+            emit(c, minst_make_3(MI_T2_ADDI, 4u, loc,
+                mop_vreg_def(t1), mop_vreg_use(sz), mop_imm((int64_t)(al - 1u))));
 
             MVReg mask_r = new_gp(c);
             emit_li(c, mask_r, (uint32_t)(0u - al), loc);
             MVReg asz = new_gp(c);
-            MInst an = minst_make(MI_T2_AND, 4u, loc);
-            an.op_count = 3u; an.ops[0] = mop_vreg_def(asz);
-            an.ops[1] = mop_vreg_use(t1); an.ops[2] = mop_vreg_use(mask_r);
-            emit(c, an);
+            emit(c, minst_make_3(MI_T2_AND, 4u, loc,
+                mop_vreg_def(asz), mop_vreg_use(t1), mop_vreg_use(mask_r)));
 
             MVReg sp0 = new_gp(c);
-            MInst m0 = minst_make(MI_T2_MOV, 4u, loc);
-            m0.op_count = 2u; m0.ops[0] = mop_vreg_def(sp0); m0.ops[1] = mop_preg_use(T2_SP);
-            emit(c, m0);
+            emit(c, minst_make_2(MI_T2_MOV, 4u, loc, mop_vreg_def(sp0), mop_preg_use(T2_SP)));
 
             MVReg sp1 = new_gp(c);
-            MInst sb = minst_make(MI_T2_SUB, 4u, loc);
-            sb.op_count = 3u; sb.ops[0] = mop_vreg_def(sp1);
-            sb.ops[1] = mop_vreg_use(sp0); sb.ops[2] = mop_vreg_use(asz);
-            emit(c, sb);
+            emit(c, minst_make_3(MI_T2_SUB, 4u, loc, mop_vreg_def(sp1), mop_vreg_use(sp0), mop_vreg_use(asz)));
 
             if (al > 8u) {
                 MVReg sp2 = new_gp(c);
-                MInst aln = minst_make(MI_T2_AND, 4u, loc);
-                aln.op_count = 3u; aln.ops[0] = mop_vreg_def(sp2);
-                aln.ops[1] = mop_vreg_use(sp1); aln.ops[2] = mop_vreg_use(mask_r);
-                emit(c, aln);
+                emit(c, minst_make_3(MI_T2_AND, 4u, loc,
+                    mop_vreg_def(sp2), mop_vreg_use(sp1), mop_vreg_use(mask_r)));
                 sp1 = sp2;
             }
 
-            MInst wsp = minst_make(MI_T2_MOV, 4u, loc);
-            wsp.op_count = 2u; wsp.ops[0] = mop_preg_def(T2_SP); wsp.ops[1] = mop_vreg_use(sp1);
-            emit(c, wsp);
+            emit(c, minst_make_2(MI_T2_MOV, 4u, loc, mop_preg_def(T2_SP), mop_vreg_use(sp1)));
             emit_copy(c, dst, sp1, 4u, loc);
             return;
         }
 
         case PIR_OP_STACKSAVE: {
             MVReg dst = c->val_vreg[inst->results[0]];
-            MInst m = minst_make(MI_T2_MOV, 4u, loc);
-            m.op_count = 2u; m.ops[0] = mop_vreg_def(dst); m.ops[1] = mop_preg_use(T2_SP);
-            emit(c, m);
+            emit(c, minst_make_2(MI_T2_MOV, 4u, loc, mop_vreg_def(dst), mop_preg_use(T2_SP)));
             return;
         }
 
         case PIR_OP_STACKRESTORE: {
             MVReg s = mat_op(c, &inst->operands[0], loc);
-            MInst m = minst_make(MI_T2_MOV, 4u, loc);
-            m.op_count = 2u; m.ops[0] = mop_preg_def(T2_SP); m.ops[1] = mop_vreg_use(s);
-            emit(c, m);
+            emit(c, minst_make_2(MI_T2_MOV, 4u, loc, mop_preg_def(T2_SP), mop_vreg_use(s)));
             return;
         }
 
         case PIR_OP_VA_START: {
             MVReg ap_ptr = mat_op(c, &inst->operands[0], loc);
-            MInst vs = minst_make(MI_VA_START, 4u, loc);
-            vs.op_count = 1u; vs.ops[0] = mop_vreg_use(ap_ptr);
-            emit(c, vs);
+            emit(c, minst_make_1(MI_VA_START, 4u, loc, mop_vreg_use(ap_ptr)));
             return;
         }
 
@@ -894,16 +757,13 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
             if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
                 int32_t imm = (int32_t)pir_isel_eval_imm_u32(&inst->operands[1]);
                 if (imm == 0) { emit_copy(c, dst, base, 4u, loc); return; }
-                MInst ad = minst_make(MI_T2_ADDI, 4u, loc);
-                ad.op_count = 3u; ad.ops[0] = mop_vreg_def(dst);
-                ad.ops[1] = mop_vreg_use(base); ad.ops[2] = mop_imm((int64_t)imm);
+                MInst ad = minst_make_3(MI_T2_ADDI, 4u, loc,
+                    mop_vreg_def(dst), mop_vreg_use(base), mop_imm((int64_t)imm));
                 emit(c, ad);
             } else {
                 MVReg off = mat_op(c, &inst->operands[1], loc);
-                MInst ad = minst_make(MI_T2_ADD, 4u, loc);
-                ad.op_count = 3u; ad.ops[0] = mop_vreg_def(dst);
-                ad.ops[1] = mop_vreg_use(base); ad.ops[2] = mop_vreg_use(off);
-                emit(c, ad);
+                emit(c, minst_make_3(MI_T2_ADD, 4u, loc,
+                    mop_vreg_def(dst), mop_vreg_use(base), mop_vreg_use(off)));
             }
             return;
         }
@@ -912,67 +772,49 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
             MVReg dst = c->val_vreg[inst->results[0]];
             MVReg ptr = mat_op(c, &inst->operands[0], loc);
             uint8_t w = t2_val_width(inst->ty);
-            if (t2_is_fp_type(inst->ty)) {
+            if (pir_isel_is_fp_type(inst->ty)) {
                 if (inst->align > 0u && inst->align < 4u) {
                     /* ARMv7E-M vldr requires 4-byte alignment; use unaligned core ldr + vmov. */
                     MVReg lo = new_gp(c);
-                    MInst l0 = minst_make(MI_T2_LD, 4u, loc);
-                    l0.op_count = 3u; l0.ops[0] = mop_vreg_def(lo); l0.ops[1] = mop_vreg_use(ptr); l0.ops[2] = mop_imm(0);
-                    emit(c, l0);
+                    emit(c, minst_make_3(MI_T2_LD, 4u, loc, mop_vreg_def(lo), mop_vreg_use(ptr), mop_imm(0)));
                     if (w == 8u) {
                         MVReg hi = new_gp(c);
-                        MInst l1 = minst_make(MI_T2_LD, 4u, loc);
-                        l1.op_count = 3u; l1.ops[0] = mop_vreg_def(hi); l1.ops[1] = mop_vreg_use(ptr); l1.ops[2] = mop_imm(4);
-                        emit(c, l1);
-                        MInst mv = minst_make(MI_T2_VMOV_G2D, 8u, loc);
-                        mv.op_count = 3u; mv.ops[0] = mop_vreg_def(dst); mv.ops[1] = mop_vreg_use(lo); mv.ops[2] = mop_vreg_use(hi);
-                        emit(c, mv);
+                        emit(c, minst_make_3(MI_T2_LD, 4u, loc,
+                            mop_vreg_def(hi), mop_vreg_use(ptr), mop_imm(4)));
+                        emit(c, minst_make_3(MI_T2_VMOV_G2D, 8u, loc,
+                            mop_vreg_def(dst), mop_vreg_use(lo), mop_vreg_use(hi)));
                     } else {
-                        MInst mv = minst_make(MI_T2_VMOV_G2S, 4u, loc);
-                        mv.op_count = 2u; mv.ops[0] = mop_vreg_def(dst); mv.ops[1] = mop_vreg_use(lo);
-                        emit(c, mv);
+                        emit(c, minst_make_2(MI_T2_VMOV_G2S, 4u, loc, mop_vreg_def(dst), mop_vreg_use(lo)));
                     }
                 } else {
-                    MInst ld = minst_make(MI_T2_VLD, w, loc);
-                    ld.op_count = 3u;
-                    ld.ops[0] = mop_vreg_def(dst); ld.ops[1] = mop_vreg_use(ptr); ld.ops[2] = mop_imm(0);
-                    emit(c, ld);
+                    emit(c, minst_make_3(MI_T2_VLD, w, loc, mop_vreg_def(dst), mop_vreg_use(ptr), mop_imm(0)));
                 }
             } else if (c->target->arch == PIR_ARCH_THUMB1 &&
                        inst->align > 0u && inst->align < w && w > 1u) {
                 /* ARMv6-M (Cortex-M0) traps on unaligned ldr/ldrh: assemble LE bytes safely. */
                 MVReg acc = new_gp(c);
-                MInst l0 = minst_make(MI_T2_LD, 1u, loc);
+                MInst l0 = minst_make_3(MI_T2_LD, 1u, loc, mop_vreg_def(acc), mop_vreg_use(ptr), mop_imm(0));
                 l0.is_signed = false;
-                l0.op_count  = 3u;
-                l0.ops[0] = mop_vreg_def(acc); l0.ops[1] = mop_vreg_use(ptr); l0.ops[2] = mop_imm(0);
                 emit(c, l0);
                 for (uint8_t k = 1u; k < w; ++k) {
                     MVReg bk = new_gp(c);
-                    MInst lk = minst_make(MI_T2_LD, 1u, loc);
+                    MInst lk = minst_make_3(MI_T2_LD, 1u, loc,
+                        mop_vreg_def(bk), mop_vreg_use(ptr), mop_imm((int64_t)k));
                     lk.is_signed = false;
-                    lk.op_count  = 3u;
-                    lk.ops[0] = mop_vreg_def(bk); lk.ops[1] = mop_vreg_use(ptr); lk.ops[2] = mop_imm((int64_t)k);
                     emit(c, lk);
 
                     MVReg sh = new_gp(c);
-                    MInst sl = minst_make(MI_T2_SHLI, 4u, loc);
-                    sl.op_count = 3u;
-                    sl.ops[0] = mop_vreg_def(sh); sl.ops[1] = mop_vreg_use(bk); sl.ops[2] = mop_imm((int64_t)(k * 8u));
-                    emit(c, sl);
+                    emit(c, minst_make_3(MI_T2_SHLI, 4u, loc,
+                        mop_vreg_def(sh), mop_vreg_use(bk), mop_imm((int64_t)(k * 8u))));
 
                     MVReg nxt = (k + 1u == w) ? dst : new_gp(c);
-                    MInst oi = minst_make(MI_T2_OR, 4u, loc);
-                    oi.op_count = 3u;
-                    oi.ops[0] = mop_vreg_def(nxt); oi.ops[1] = mop_vreg_use(acc); oi.ops[2] = mop_vreg_use(sh);
-                    emit(c, oi);
+                    emit(c, minst_make_3(MI_T2_OR, 4u, loc,
+                        mop_vreg_def(nxt), mop_vreg_use(acc), mop_vreg_use(sh)));
                     acc = nxt;
                 }
             } else {
-                MInst ld = minst_make(MI_T2_LD, w, loc);
+                MInst ld = minst_make_3(MI_T2_LD, w, loc, mop_vreg_def(dst), mop_vreg_use(ptr), mop_imm(0));
                 ld.is_signed = false;
-                ld.op_count  = 3u;
-                ld.ops[0] = mop_vreg_def(dst); ld.ops[1] = mop_vreg_use(ptr); ld.ops[2] = mop_imm(0);
                 emit(c, ld);
             }
             return;
@@ -982,34 +824,25 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
             MVReg val = mat_op(c, &inst->operands[0], loc);
             MVReg ptr = mat_op(c, &inst->operands[1], loc);
             uint8_t w = t2_val_width(inst->ty);
-            if (t2_is_fp_type(inst->ty)) {
+            if (pir_isel_is_fp_type(inst->ty)) {
                 if (inst->align > 0u && inst->align < 4u) {
                     /* ARMv7E-M vstr requires 4-byte alignment; use vmov + unaligned core str. */
                     if (w == 8u) {
                         MVReg lo = new_gp(c), hi = new_gp(c);
-                        MInst mv = minst_make(MI_T2_VMOV_D2G, 8u, loc);
-                        mv.op_count = 3u; mv.ops[0] = mop_vreg_def(lo); mv.ops[1] = mop_vreg_def(hi); mv.ops[2] = mop_vreg_use(val);
-                        emit(c, mv);
-                        MInst s0 = minst_make(MI_T2_ST, 4u, loc);
-                        s0.op_count = 3u; s0.ops[0] = mop_vreg_use(lo); s0.ops[1] = mop_vreg_use(ptr); s0.ops[2] = mop_imm(0);
-                        emit(c, s0);
-                        MInst s1 = minst_make(MI_T2_ST, 4u, loc);
-                        s1.op_count = 3u; s1.ops[0] = mop_vreg_use(hi); s1.ops[1] = mop_vreg_use(ptr); s1.ops[2] = mop_imm(4);
-                        emit(c, s1);
+                        emit(c, minst_make_3(MI_T2_VMOV_D2G, 8u, loc,
+                            mop_vreg_def(lo), mop_vreg_def(hi), mop_vreg_use(val)));
+                        emit(c, minst_make_3(MI_T2_ST, 4u, loc,
+                            mop_vreg_use(lo), mop_vreg_use(ptr), mop_imm(0)));
+                        emit(c, minst_make_3(MI_T2_ST, 4u, loc,
+                            mop_vreg_use(hi), mop_vreg_use(ptr), mop_imm(4)));
                     } else {
                         MVReg lo = new_gp(c);
-                        MInst mv = minst_make(MI_T2_VMOV_S2G, 4u, loc);
-                        mv.op_count = 2u; mv.ops[0] = mop_vreg_def(lo); mv.ops[1] = mop_vreg_use(val);
-                        emit(c, mv);
-                        MInst s0 = minst_make(MI_T2_ST, 4u, loc);
-                        s0.op_count = 3u; s0.ops[0] = mop_vreg_use(lo); s0.ops[1] = mop_vreg_use(ptr); s0.ops[2] = mop_imm(0);
-                        emit(c, s0);
+                        emit(c, minst_make_2(MI_T2_VMOV_S2G, 4u, loc, mop_vreg_def(lo), mop_vreg_use(val)));
+                        emit(c, minst_make_3(MI_T2_ST, 4u, loc,
+                            mop_vreg_use(lo), mop_vreg_use(ptr), mop_imm(0)));
                     }
                 } else {
-                    MInst st = minst_make(MI_T2_VST, w, loc);
-                    st.op_count = 3u;
-                    st.ops[0] = mop_vreg_use(val); st.ops[1] = mop_vreg_use(ptr); st.ops[2] = mop_imm(0);
-                    emit(c, st);
+                    emit(c, minst_make_3(MI_T2_VST, w, loc, mop_vreg_use(val), mop_vreg_use(ptr), mop_imm(0)));
                 }
             } else if (c->target->arch == PIR_ARCH_THUMB1 &&
                        inst->align > 0u && inst->align < w && w > 1u) {
@@ -1018,21 +851,14 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                     MVReg bk = val;
                     if (k > 0u) {
                         bk = new_gp(c);
-                        MInst sr = minst_make(MI_T2_LSRI, 4u, loc);
-                        sr.op_count = 3u;
-                        sr.ops[0] = mop_vreg_def(bk); sr.ops[1] = mop_vreg_use(val); sr.ops[2] = mop_imm((int64_t)(k * 8u));
-                        emit(c, sr);
+                        emit(c, minst_make_3(MI_T2_LSRI, 4u, loc,
+                            mop_vreg_def(bk), mop_vreg_use(val), mop_imm((int64_t)(k * 8u))));
                     }
-                    MInst sk = minst_make(MI_T2_ST, 1u, loc);
-                    sk.op_count = 3u;
-                    sk.ops[0] = mop_vreg_use(bk); sk.ops[1] = mop_vreg_use(ptr); sk.ops[2] = mop_imm((int64_t)k);
-                    emit(c, sk);
+                    emit(c, minst_make_3(MI_T2_ST, 1u, loc,
+                        mop_vreg_use(bk), mop_vreg_use(ptr), mop_imm((int64_t)k)));
                 }
             } else {
-                MInst st = minst_make(MI_T2_ST, w, loc);
-                st.op_count = 3u;
-                st.ops[0] = mop_vreg_use(val); st.ops[1] = mop_vreg_use(ptr); st.ops[2] = mop_imm(0);
-                emit(c, st);
+                emit(c, minst_make_3(MI_T2_ST, w, loc, mop_vreg_use(val), mop_vreg_use(ptr), mop_imm(0)));
             }
             return;
         }
@@ -1048,16 +874,14 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
             if (!trap_s && !trap_u) {
                 MVReg lhs = mat_op(c, &inst->operands[0], loc);
                 if (is_add && inst->operands[1].kind == PIR_OPER_IMM_INT) {
-                    MInst m = minst_make(MI_T2_ADDI, 4u, loc);
-                    m.op_count = 3u; m.ops[0] = mop_vreg_def(dst);
-                    m.ops[1] = mop_vreg_use(lhs); m.ops[2] = mop_imm((int64_t)(int32_t)pir_isel_eval_imm_u32(&inst->operands[1]));
+                    MInst m = minst_make_3(MI_T2_ADDI, 4u, loc,
+                        mop_vreg_def(dst), mop_vreg_use(lhs), mop_imm((int64_t)(int32_t)pir_isel_eval_imm_u32(&inst->operands[1])));
                     emit(c, m);
                     return;
                 }
                 MVReg rhs = mat_op(c, &inst->operands[1], loc);
-                MInst m = minst_make(is_add ? MI_T2_ADD : MI_T2_SUB, 4u, loc);
-                m.op_count = 3u; m.ops[0] = mop_vreg_def(dst);
-                m.ops[1] = mop_vreg_use(lhs); m.ops[2] = mop_vreg_use(rhs);
+                MInst m = minst_make_3(is_add ? MI_T2_ADD : MI_T2_SUB, 4u, loc,
+                    mop_vreg_def(dst), mop_vreg_use(lhs), mop_vreg_use(rhs));
                 emit(c, m);
                 return;
             }
@@ -1066,10 +890,8 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
             MVReg lhs = mat_ext(c, &inst->operands[0], w, trap_s, loc);
             MVReg rhs = mat_ext(c, &inst->operands[1], w, trap_s, loc);
             MVReg raw = new_gp(c);
-            MInst m = minst_make(is_add ? MI_T2_ADD : MI_T2_SUB, 4u, loc);
-            m.op_count = 3u; m.ops[0] = mop_vreg_def(raw);
-            m.ops[1] = mop_vreg_use(lhs); m.ops[2] = mop_vreg_use(rhs);
-            emit(c, m);
+            emit(c, minst_make_3(is_add ? MI_T2_ADD : MI_T2_SUB, 4u, loc,
+                mop_vreg_def(raw), mop_vreg_use(lhs), mop_vreg_use(rhs)));
 
             if (w < 4u) {
                 MVReg ext_r = new_gp(c);
@@ -1082,17 +904,12 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                  * add: ((raw ^ lhs) & (raw ^ rhs)) < 0
                  * sub: ((lhs ^ rhs) & (raw ^ lhs)) < 0 */
                 MVReg x1 = new_gp(c), x2 = new_gp(c), ov = new_gp(c), zr = new_gp(c);
-                MInst i1 = minst_make(MI_T2_XOR, 4u, loc);
-                i1.op_count = 3u; i1.ops[0] = mop_vreg_def(x1);
-                i1.ops[1] = mop_vreg_use(is_add ? raw : lhs); i1.ops[2] = mop_vreg_use(is_add ? lhs : rhs);
-                emit(c, i1);
-                MInst i2 = minst_make(MI_T2_XOR, 4u, loc);
-                i2.op_count = 3u; i2.ops[0] = mop_vreg_def(x2);
-                i2.ops[1] = mop_vreg_use(raw); i2.ops[2] = mop_vreg_use(is_add ? rhs : lhs);
-                emit(c, i2);
-                MInst i3 = minst_make(MI_T2_AND, 4u, loc);
-                i3.op_count = 3u; i3.ops[0] = mop_vreg_def(ov); i3.ops[1] = mop_vreg_use(x1); i3.ops[2] = mop_vreg_use(x2);
-                emit(c, i3);
+                emit(c, minst_make_3(MI_T2_XOR, 4u, loc,
+                    mop_vreg_def(x1), mop_vreg_use(is_add ? raw : lhs), mop_vreg_use(is_add ? lhs : rhs)));
+                emit(c, minst_make_3(MI_T2_XOR, 4u, loc,
+                    mop_vreg_def(x2), mop_vreg_use(raw), mop_vreg_use(is_add ? rhs : lhs)));
+                emit(c, minst_make_3(MI_T2_AND, 4u, loc,
+                    mop_vreg_def(ov), mop_vreg_use(x1), mop_vreg_use(x2)));
                 emit_li(c, zr, 0u, loc);
                 emit_trap_if_cmp(c, MCOND_LT, ov, zr, loc);
             }
@@ -1109,9 +926,8 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
             if (!trap_s && !trap_u) {
                 MVReg lhs = mat_op(c, &inst->operands[0], loc);
                 MVReg rhs = mat_op(c, &inst->operands[1], loc);
-                MInst ml = minst_make(MI_T2_MUL, 4u, loc);
-                ml.op_count = 3u; ml.ops[0] = mop_vreg_def(dst);
-                ml.ops[1] = mop_vreg_use(lhs); ml.ops[2] = mop_vreg_use(rhs);
+                MInst ml = minst_make_3(MI_T2_MUL, 4u, loc,
+                    mop_vreg_def(dst), mop_vreg_use(lhs), mop_vreg_use(rhs));
                 emit(c, ml);
                 return;
             }
@@ -1120,10 +936,8 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
             MVReg rhs = mat_ext(c, &inst->operands[1], w, trap_s, loc);
             if (w < 4u) {
                 MVReg raw = new_gp(c);
-                MInst ml = minst_make(MI_T2_MUL, 4u, loc);
-                ml.op_count = 3u; ml.ops[0] = mop_vreg_def(raw);
-                ml.ops[1] = mop_vreg_use(lhs); ml.ops[2] = mop_vreg_use(rhs);
-                emit(c, ml);
+                emit(c, minst_make_3(MI_T2_MUL, 4u, loc,
+                    mop_vreg_def(raw), mop_vreg_use(lhs), mop_vreg_use(rhs)));
                 MVReg ext_r = new_gp(c);
                 emit_ext(c, ext_r, raw, w, trap_s, loc);
                 emit_trap_if_cmp(c, MCOND_NE, raw, ext_r, loc);
@@ -1141,11 +955,9 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                 MInst pc = minst_make(MI_PCOPY, 4u, loc);
                 pc.aux_id = mfunc_add_pcopy(c->mf, ents, 2u);
                 emit(c, pc);
-                MInst mw = minst_make(MI_T2_MUL_WIDE, 4u, loc);
+                MInst mw = minst_make_4(MI_T2_MUL_WIDE, 4u, loc,
+                    mop_vreg_def_ec(p_rlo), mop_vreg_def_ec(p_rhi), mop_vreg_use(p_lhs), mop_vreg_use(p_rhs));
                 mw.is_signed = trap_s;
-                mw.op_count  = 4u;
-                mw.ops[0] = mop_vreg_def_ec(p_rlo); mw.ops[1] = mop_vreg_def_ec(p_rhi);
-                mw.ops[2] = mop_vreg_use(p_lhs);    mw.ops[3] = mop_vreg_use(p_rhs);
                 emit(c, mw);
                 emit_copy(c, lo, p_rlo, 4u, loc);
                 emit_copy(c, hi, p_rhi, 4u, loc);
@@ -1154,10 +966,8 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                     emit_trap_if_cmp(c, MCOND_NE, hi, zr, loc);
                 } else {
                     MVReg sgn = new_gp(c);
-                    MInst sh = minst_make(MI_T2_ASRI, 4u, loc);
-                    sh.op_count = 3u; sh.ops[0] = mop_vreg_def(sgn);
-                    sh.ops[1] = mop_vreg_use(lo); sh.ops[2] = mop_imm(31);
-                    emit(c, sh);
+                    emit(c, minst_make_3(MI_T2_ASRI, 4u, loc,
+                        mop_vreg_def(sgn), mop_vreg_use(lo), mop_imm(31)));
                     emit_trap_if_cmp(c, MCOND_NE, hi, sgn, loc);
                 }
                 emit_copy(c, dst, lo, 4u, loc);
@@ -1175,15 +985,11 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
             MVReg rhs = mat_ext(c, &inst->operands[1], w, is_s, loc);
             if (w < 4u) {
                 MVReg prod = new_gp(c);
-                MInst ml = minst_make(MI_T2_MUL, 4u, loc);
-                ml.op_count = 3u; ml.ops[0] = mop_vreg_def(prod);
-                ml.ops[1] = mop_vreg_use(lhs); ml.ops[2] = mop_vreg_use(rhs);
-                emit(c, ml);
+                emit(c, minst_make_3(MI_T2_MUL, 4u, loc,
+                    mop_vreg_def(prod), mop_vreg_use(lhs), mop_vreg_use(rhs)));
                 emit_copy(c, dlo, prod, 4u, loc);
-                MInst sh = minst_make(is_s ? MI_T2_ASRI : MI_T2_LSRI, 4u, loc);
-                sh.op_count = 3u; sh.ops[0] = mop_vreg_def(dhi);
-                sh.ops[1] = mop_vreg_use(prod); sh.ops[2] = mop_imm((int64_t)(w * 8u));
-                emit(c, sh);
+                emit(c, minst_make_3(is_s ? MI_T2_ASRI : MI_T2_LSRI, 4u, loc,
+                    mop_vreg_def(dhi), mop_vreg_use(prod), mop_imm((int64_t)(w * 8u))));
             } else {
                 MVReg p_lhs = new_gp(c); c->mf->vregs.data[p_lhs].fixed_preg = T2_R0;
                 MVReg p_rhs = new_gp(c); c->mf->vregs.data[p_rhs].fixed_preg = T2_R1;
@@ -1196,11 +1002,9 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                 MInst pc = minst_make(MI_PCOPY, 4u, loc);
                 pc.aux_id = mfunc_add_pcopy(c->mf, ents, 2u);
                 emit(c, pc);
-                MInst mw = minst_make(MI_T2_MUL_WIDE, 4u, loc);
+                MInst mw = minst_make_4(MI_T2_MUL_WIDE, 4u, loc,
+                    mop_vreg_def_ec(p_rlo), mop_vreg_def_ec(p_rhi), mop_vreg_use(p_lhs), mop_vreg_use(p_rhs));
                 mw.is_signed = is_s;
-                mw.op_count  = 4u;
-                mw.ops[0] = mop_vreg_def_ec(p_rlo); mw.ops[1] = mop_vreg_def_ec(p_rhi);
-                mw.ops[2] = mop_vreg_use(p_lhs);    mw.ops[3] = mop_vreg_use(p_rhs);
                 emit(c, mw);
                 emit_copy(c, dlo, p_rlo, 4u, loc);
                 emit_copy(c, dhi, p_rhi, 4u, loc);
@@ -1223,18 +1027,14 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
             if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
                 MOpcode mop = (inst->op == PIR_OP_AND) ? MI_T2_ANDI
                             : (inst->op == PIR_OP_OR)  ? MI_T2_ORI : MI_T2_XORI;
-                MInst m = minst_make(mop, 4u, loc);
-                m.op_count = 3u; m.ops[0] = mop_vreg_def(dst);
-                m.ops[1] = mop_vreg_use(lhs); m.ops[2] = mop_imm((int64_t)(int32_t)pir_isel_eval_imm_u32(&inst->operands[1]));
+                MInst m = minst_make_3(mop, 4u, loc,
+                    mop_vreg_def(dst), mop_vreg_use(lhs), mop_imm((int64_t)(int32_t)pir_isel_eval_imm_u32(&inst->operands[1])));
                 emit(c, m);
             } else {
                 MVReg rhs = mat_op(c, &inst->operands[1], loc);
                 MOpcode mop = (inst->op == PIR_OP_AND) ? MI_T2_AND
                             : (inst->op == PIR_OP_OR)  ? MI_T2_OR : MI_T2_XOR;
-                MInst m = minst_make(mop, 4u, loc);
-                m.op_count = 3u; m.ops[0] = mop_vreg_def(dst);
-                m.ops[1] = mop_vreg_use(lhs); m.ops[2] = mop_vreg_use(rhs);
-                emit(c, m);
+                emit(c, minst_make_3(mop, 4u, loc, mop_vreg_def(dst), mop_vreg_use(lhs), mop_vreg_use(rhs)));
             }
             return;
         }
@@ -1260,10 +1060,8 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                 if (sh == 0u) { emit_copy(c, dst, lhs, 4u, loc); return; }
                 MOpcode mop = (inst->op == PIR_OP_SHL) ? MI_T2_SHLI
                             : is_sar ? MI_T2_ASRI : MI_T2_LSRI;
-                MInst m = minst_make(mop, 4u, loc);
-                m.op_count = 3u; m.ops[0] = mop_vreg_def(dst);
-                m.ops[1] = mop_vreg_use(lhs); m.ops[2] = mop_imm((int64_t)sh);
-                emit(c, m);
+                emit(c, minst_make_3(mop, 4u, loc,
+                    mop_vreg_def(dst), mop_vreg_use(lhs), mop_imm((int64_t)sh)));
             } else {
                 MVReg rhs = mat_ext(c, &inst->operands[1], w, false, loc);
                 if (inst->flags & PIR_FLAG_TRAP) {
@@ -1271,17 +1069,12 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                     emit_trap_if_cmp(c, MCOND_CS, rhs, lim, loc);
                 }
                 MVReg shv = new_gp(c);
-                MInst mk = minst_make(MI_T2_ANDI, 4u, loc);
-                mk.op_count = 3u; mk.ops[0] = mop_vreg_def(shv);
-                mk.ops[1] = mop_vreg_use(rhs); mk.ops[2] = mop_imm((int64_t)(bits - 1u));
-                emit(c, mk);
+                emit(c, minst_make_3(MI_T2_ANDI, 4u, loc,
+                    mop_vreg_def(shv), mop_vreg_use(rhs), mop_imm((int64_t)(bits - 1u))));
 
                 MOpcode mop = (inst->op == PIR_OP_SHL) ? MI_T2_SHL
                             : is_sar ? MI_T2_ASR : MI_T2_LSR;
-                MInst m = minst_make(mop, 4u, loc);
-                m.op_count = 3u; m.ops[0] = mop_vreg_def(dst);
-                m.ops[1] = mop_vreg_use(lhs); m.ops[2] = mop_vreg_use(shv);
-                emit(c, m);
+                emit(c, minst_make_3(mop, 4u, loc, mop_vreg_def(dst), mop_vreg_use(lhs), mop_vreg_use(shv)));
             }
             return;
         }
@@ -1295,10 +1088,8 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
             b.aux_id = 0u; b.op_count = 2u; b.ops[0] = mop_vreg_def(raw); b.ops[1] = mop_vreg_use(src);
             emit(c, b);
             if (w < 4u) {
-                MInst sb = minst_make(MI_T2_ADDI, 4u, loc);
-                sb.op_count = 3u; sb.ops[0] = mop_vreg_def(dst);
-                sb.ops[1] = mop_vreg_use(raw); sb.ops[2] = mop_imm(-(int64_t)(32u - w * 8u));
-                emit(c, sb);
+                emit(c, minst_make_3(MI_T2_ADDI, 4u, loc,
+                    mop_vreg_def(dst), mop_vreg_use(raw), mop_imm(-(int64_t)(32u - w * 8u))));
             }
             return;
         }
@@ -1309,10 +1100,8 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
             MVReg src = mat_ext(c, &inst->operands[0], w, false, loc);
             if (w < 4u) {
                 MVReg sent = new_gp(c);
-                MInst o = minst_make(MI_T2_ORI, 4u, loc);
-                o.op_count = 3u; o.ops[0] = mop_vreg_def(sent);
-                o.ops[1] = mop_vreg_use(src); o.ops[2] = mop_imm((int64_t)(1u << (w * 8u)));
-                emit(c, o);
+                emit(c, minst_make_3(MI_T2_ORI, 4u, loc,
+                    mop_vreg_def(sent), mop_vreg_use(src), mop_imm((int64_t)(1u << (w * 8u)))));
                 src = sent;
             }
             MInst b = minst_make(MI_T2_BITOP, 4u, loc);
@@ -1364,22 +1153,18 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_BITCAST: {
             MVReg dst = c->val_vreg[inst->results[0]];
             MVReg src = mat_op(c, &inst->operands[0], loc);
-            bool dst_fp = t2_is_fp_type(inst->ty);
-            bool src_fp = t2_is_fp_type(inst->operands[0].type);
+            bool dst_fp = pir_isel_is_fp_type(inst->ty);
+            bool src_fp = pir_isel_is_fp_type(inst->operands[0].type);
             if (!dst_fp && !src_fp) {
                 emit_copy(c, dst, src, 4u, loc);
             } else if (dst_fp && src_fp) {
                 emit_copy(c, dst, src, t2_val_width(inst->ty), loc);
             } else if (dst_fp && !src_fp) {
                 /* i32 -> f32 */
-                MInst mv = minst_make(MI_T2_VMOV_G2S, 4u, loc);
-                mv.op_count = 2u; mv.ops[0] = mop_vreg_def(dst); mv.ops[1] = mop_vreg_use(src);
-                emit(c, mv);
+                emit(c, minst_make_2(MI_T2_VMOV_G2S, 4u, loc, mop_vreg_def(dst), mop_vreg_use(src)));
             } else {
                 /* f32 -> i32 */
-                MInst mv = minst_make(MI_T2_VMOV_S2G, 4u, loc);
-                mv.op_count = 2u; mv.ops[0] = mop_vreg_def(dst); mv.ops[1] = mop_vreg_use(src);
-                emit(c, mv);
+                emit(c, minst_make_2(MI_T2_VMOV_S2G, 4u, loc, mop_vreg_def(dst), mop_vreg_use(src)));
             }
             return;
         }
@@ -1395,10 +1180,7 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
             MOpcode mop = (inst->op == PIR_OP_FADD) ? MI_T2_FADD
                         : (inst->op == PIR_OP_FSUB) ? MI_T2_FSUB
                         : (inst->op == PIR_OP_FMUL) ? MI_T2_FMUL : MI_T2_FDIV;
-            MInst f = minst_make(mop, w, loc);
-            f.op_count = 3u; f.ops[0] = mop_vreg_def(dst);
-            f.ops[1] = mop_vreg_use(lhs); f.ops[2] = mop_vreg_use(rhs);
-            emit(c, f);
+            emit(c, minst_make_3(mop, w, loc, mop_vreg_def(dst), mop_vreg_use(lhs), mop_vreg_use(rhs)));
             return;
         }
 
@@ -1406,9 +1188,7 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
             MVReg dst = c->val_vreg[inst->results[0]];
             uint8_t w = t2_val_width(inst->ty);
             MVReg src = mat_op(c, &inst->operands[0], loc);
-            MInst f = minst_make(MI_T2_FNEG, w, loc);
-            f.op_count = 2u; f.ops[0] = mop_vreg_def(dst); f.ops[1] = mop_vreg_use(src);
-            emit(c, f);
+            emit(c, minst_make_2(MI_T2_FNEG, w, loc, mop_vreg_def(dst), mop_vreg_use(src)));
             return;
         }
 
@@ -1416,9 +1196,8 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_FPTRUNC: {
             MVReg dst = c->val_vreg[inst->results[0]];
             MVReg src = mat_op(c, &inst->operands[0], loc);
-            MInst f = minst_make(MI_T2_FCVT_F2F, t2_val_width(inst->ty), loc);
-            f.op_count = 2u; f.ops[0] = mop_vreg_def(dst); f.ops[1] = mop_vreg_use(src);
-            emit(c, f);
+            emit(c, minst_make_2(MI_T2_FCVT_F2F, t2_val_width(inst->ty), loc,
+                mop_vreg_def(dst), mop_vreg_use(src)));
             return;
         }
 
@@ -1450,9 +1229,7 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                 MVReg fd = src;
                 if (fw == 4u) {
                     fd = new_fp(c, 8u);
-                    MInst ext = minst_make(MI_T2_FCVT_F2F, 8u, loc);
-                    ext.op_count = 2u; ext.ops[0] = mop_vreg_def(fd); ext.ops[1] = mop_vreg_use(src);
-                    emit(c, ext);
+                    emit(c, minst_make_2(MI_T2_FCVT_F2F, 8u, loc, mop_vreg_def(fd), mop_vreg_use(src)));
                 }
                 /* Trap on NaN: unordered or ne -> trap. */
                 MVReg unord = new_gp(c);
@@ -1471,25 +1248,20 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                 emit_load_imm_fp(c, v_hi, b.hi_f64_bits, 8u, loc);
 
                 MVReg bad_lo = new_gp(c), bad_hi = new_gp(c);
-                MInst cl = minst_make(MI_T2_FCMP_SET, 8u, loc);
-                cl.op_count = 4u; cl.ops[0] = mop_vreg_def(bad_lo);
-                cl.ops[1] = mop_vreg_use(fd); cl.ops[2] = mop_vreg_use(v_lo); cl.ops[3] = mop_cond(MCOND_LS);
-                emit(c, cl);
+                emit(c, minst_make_4(MI_T2_FCMP_SET, 8u, loc,
+                    mop_vreg_def(bad_lo), mop_vreg_use(fd), mop_vreg_use(v_lo), mop_cond(MCOND_LS)));
                 emit_trap_if_nz(c, bad_lo, loc);
 
-                MInst ch = minst_make(MI_T2_FCMP_SET, 8u, loc);
-                ch.op_count = 4u; ch.ops[0] = mop_vreg_def(bad_hi);
-                ch.ops[1] = mop_vreg_use(fd); ch.ops[2] = mop_vreg_use(v_hi); ch.ops[3] = mop_cond(MCOND_GE);
-                emit(c, ch);
+                emit(c, minst_make_4(MI_T2_FCMP_SET, 8u, loc,
+                    mop_vreg_def(bad_hi), mop_vreg_use(fd), mop_vreg_use(v_hi), mop_cond(MCOND_GE)));
                 emit_trap_if_nz(c, bad_hi, loc);
             }
 
             /* VFP vcvt.{s32,u32}.{f32,f64} natively saturates to 32-bit range & NaN->0! */
             MVReg raw = (dw < 4u && is_sat) ? new_gp(c) : dst;
-            MInst cv = minst_make(MI_T2_FCVT_F2I, fw, loc);
+            MInst cv = minst_make_2(MI_T2_FCVT_F2I, fw, loc, mop_vreg_def(raw), mop_vreg_use(src));
             cv.is_signed = is_s;
             cv.aux_id    = is_sat ? 1u : 0u;
-            cv.op_count  = 2u; cv.ops[0] = mop_vreg_def(raw); cv.ops[1] = mop_vreg_use(src);
             emit(c, cv);
 
             if (dw < 4u && is_sat) {
@@ -1499,25 +1271,15 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                 emit_li(c, rmn, mn, loc); emit_li(c, rmx, mx, loc);
                 MVReg c_lo = new_gp(c), t1 = new_gp(c), c_hi = new_gp(c);
 
-                MInst cm1 = minst_make(MI_T2_CMP_SET, 4u, loc);
-                cm1.op_count = 4u; cm1.ops[0] = mop_vreg_def(c_lo);
-                cm1.ops[1] = mop_vreg_use(raw); cm1.ops[2] = mop_vreg_use(rmn);
-                cm1.ops[3] = mop_cond(is_s ? MCOND_LT : MCOND_CC);
-                emit(c, cm1);
-                MInst s1 = minst_make(MI_T2_SELECT, 4u, loc);
-                s1.op_count = 4u; s1.ops[0] = mop_vreg_def(t1);
-                s1.ops[1] = mop_vreg_use(c_lo); s1.ops[2] = mop_vreg_use(rmn); s1.ops[3] = mop_vreg_use(raw);
-                emit(c, s1);
+                emit(c, minst_make_4(MI_T2_CMP_SET, 4u, loc,
+                    mop_vreg_def(c_lo), mop_vreg_use(raw), mop_vreg_use(rmn), mop_cond(is_s ? MCOND_LT : MCOND_CC)));
+                emit(c, minst_make_4(MI_T2_SELECT, 4u, loc,
+                    mop_vreg_def(t1), mop_vreg_use(c_lo), mop_vreg_use(rmn), mop_vreg_use(raw)));
 
-                MInst cm2 = minst_make(MI_T2_CMP_SET, 4u, loc);
-                cm2.op_count = 4u; cm2.ops[0] = mop_vreg_def(c_hi);
-                cm2.ops[1] = mop_vreg_use(t1); cm2.ops[2] = mop_vreg_use(rmx);
-                cm2.ops[3] = mop_cond(is_s ? MCOND_GT : MCOND_HI);
-                emit(c, cm2);
-                MInst s2 = minst_make(MI_T2_SELECT, 4u, loc);
-                s2.op_count = 4u; s2.ops[0] = mop_vreg_def(dst);
-                s2.ops[1] = mop_vreg_use(c_hi); s2.ops[2] = mop_vreg_use(rmx); s2.ops[3] = mop_vreg_use(t1);
-                emit(c, s2);
+                emit(c, minst_make_4(MI_T2_CMP_SET, 4u, loc,
+                    mop_vreg_def(c_hi), mop_vreg_use(t1), mop_vreg_use(rmx), mop_cond(is_s ? MCOND_GT : MCOND_HI)));
+                emit(c, minst_make_4(MI_T2_SELECT, 4u, loc,
+                    mop_vreg_def(dst), mop_vreg_use(c_hi), mop_vreg_use(rmx), mop_vreg_use(t1)));
             }
             return;
         }
@@ -1531,13 +1293,8 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                          inst->op == PIR_OP_CMP_GT_S || inst->op == PIR_OP_CMP_GE_S);
             MVReg lhs = mat_ext(c, &inst->operands[0], w, is_s, loc);
             MVReg rhs = mat_ext(c, &inst->operands[1], w, is_s, loc);
-            MInst cm = minst_make(MI_T2_CMP_SET, 4u, loc);
-            cm.op_count = 4u;
-            cm.ops[0] = mop_vreg_def(dst);
-            cm.ops[1] = mop_vreg_use(lhs);
-            cm.ops[2] = mop_vreg_use(rhs);
-            cm.ops[3] = mop_cond(pir_isel_icmp_to_mcond(inst->op));
-            emit(c, cm);
+            emit(c, minst_make_4(MI_T2_CMP_SET, 4u, loc,
+                mop_vreg_def(dst), mop_vreg_use(lhs), mop_vreg_use(rhs), mop_cond(pir_isel_icmp_to_mcond(inst->op))));
             return;
         }
 
@@ -1563,13 +1320,9 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
             else if (inst->op == PIR_OP_FCMP_UGE) { cc = MCOND_PL; unord_true = 0u; }
             else if (inst->op == PIR_OP_FCMP_ONE) { cc = MCOND_NE; unord_true = 2u; }
             else if (inst->op == PIR_OP_FCMP_UEQ) { cc = MCOND_EQ; unord_true = 1u; }
-            MInst fc = minst_make(MI_T2_FCMP_SET, fw, loc);
+            MInst fc = minst_make_4(MI_T2_FCMP_SET, fw, loc,
+                mop_vreg_def(dst), mop_vreg_use(lhs), mop_vreg_use(rhs), mop_cond(cc));
             fc.aux_id   = unord_true;
-            fc.op_count = 4u;
-            fc.ops[0] = mop_vreg_def(dst);
-            fc.ops[1] = mop_vreg_use(lhs);
-            fc.ops[2] = mop_vreg_use(rhs);
-            fc.ops[3] = mop_cond(cc);
             emit(c, fc);
             return;
         }
@@ -1579,16 +1332,13 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
             MVReg cond = mat_ext(c, &inst->operands[0], 1u, false, loc);
             MVReg tv   = mat_op(c, &inst->operands[1], loc);
             MVReg fv   = mat_op(c, &inst->operands[2], loc);
-            if (t2_is_fp_type(inst->ty)) {
-                MInst sl = minst_make(MI_T2_FSELECT, t2_val_width(inst->ty), loc);
-                sl.op_count = 4u; sl.ops[0] = mop_vreg_def(dst);
-                sl.ops[1] = mop_vreg_use(cond); sl.ops[2] = mop_vreg_use(tv); sl.ops[3] = mop_vreg_use(fv);
+            if (pir_isel_is_fp_type(inst->ty)) {
+                MInst sl = minst_make_4(MI_T2_FSELECT, t2_val_width(inst->ty), loc,
+                    mop_vreg_def(dst), mop_vreg_use(cond), mop_vreg_use(tv), mop_vreg_use(fv));
                 emit(c, sl);
             } else {
-                MInst sl = minst_make(MI_T2_SELECT, 4u, loc);
-                sl.op_count = 4u; sl.ops[0] = mop_vreg_def(dst);
-                sl.ops[1] = mop_vreg_use(cond); sl.ops[2] = mop_vreg_use(tv); sl.ops[3] = mop_vreg_use(fv);
-                emit(c, sl);
+                emit(c, minst_make_4(MI_T2_SELECT, 4u, loc,
+                    mop_vreg_def(dst), mop_vreg_use(cond), mop_vreg_use(tv), mop_vreg_use(fv)));
             }
             return;
         }
@@ -1600,18 +1350,16 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_ATOMIC_LOAD: {
             MVReg dst = c->val_vreg[inst->results[0]];
             MVReg ptr = mat_op(c, &inst->operands[0], loc);
-            MInst al = minst_make(MI_T2_ATOMIC_LD, t2_val_width(inst->ty), loc);
-            al.op_count = 2u; al.ops[0] = mop_vreg_def(dst); al.ops[1] = mop_vreg_use(ptr);
-            emit(c, al);
+            emit(c, minst_make_2(MI_T2_ATOMIC_LD, t2_val_width(inst->ty), loc,
+                mop_vreg_def(dst), mop_vreg_use(ptr)));
             return;
         }
 
         case PIR_OP_ATOMIC_STORE: {
             MVReg val = mat_op(c, &inst->operands[0], loc);
             MVReg ptr = mat_op(c, &inst->operands[1], loc);
-            MInst as = minst_make(MI_T2_ATOMIC_ST, t2_val_width(inst->ty), loc);
-            as.op_count = 2u; as.ops[0] = mop_vreg_use(val); as.ops[1] = mop_vreg_use(ptr);
-            emit(c, as);
+            emit(c, minst_make_2(MI_T2_ATOMIC_ST, t2_val_width(inst->ty), loc,
+                mop_vreg_use(val), mop_vreg_use(ptr)));
             return;
         }
 
@@ -1630,12 +1378,9 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
             uint32_t pid = mfunc_add_pcopy(c->mf, ents, 2u);
             MInst pc = minst_make(MI_PCOPY, 4u, loc); pc.aux_id = pid; emit(c, pc);
 
-            MInst ar = minst_make(MI_T2_ATOMIC_RMW, t2_val_width(inst->ty), loc);
+            MInst ar = minst_make_3(MI_T2_ATOMIC_RMW, t2_val_width(inst->ty), loc,
+                mop_vreg_def_ec(p_dst), mop_vreg_use(p_ptr), mop_vreg_use(p_val));
             ar.aux_id   = (uint32_t)inst->rmw_op;
-            ar.op_count = 3u;
-            ar.ops[0] = mop_vreg_def_ec(p_dst);
-            ar.ops[1] = mop_vreg_use(p_ptr);
-            ar.ops[2] = mop_vreg_use(p_val);
             emit(c, ar);
             emit_copy(c, dst, p_dst, 4u, loc);
             return;
@@ -1683,9 +1428,7 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_JMP: {
             emit_branch_pcopy(c, &inst->targets[0], loc);
             uint32_t dst_mb = c->blk_map[inst->targets[0].target];
-            MInst j = minst_make(MI_T2_B, 4u, loc);
-            j.op_count = 1u; j.ops[0] = mop_block(dst_mb);
-            emit(c, j);
+            emit(c, minst_make_1(MI_T2_B, 4u, loc, mop_block(dst_mb)));
             mfunc_add_edge(c->mf, c->cur_mblk, dst_mb);
             return;
         }
@@ -1695,13 +1438,9 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
             uint32_t t_mb = resolve_edge_target(c, &inst->targets[0], loc);
             uint32_t f_mb = resolve_edge_target(c, &inst->targets[1], loc);
 
-            MInst br = minst_make(MI_T2_BR_NZ, 4u, loc);
-            br.op_count = 2u; br.ops[0] = mop_vreg_use(cond); br.ops[1] = mop_block(t_mb);
-            emit(c, br);
+            emit(c, minst_make_2(MI_T2_BR_NZ, 4u, loc, mop_vreg_use(cond), mop_block(t_mb)));
 
-            MInst j = minst_make(MI_T2_B, 4u, loc);
-            j.op_count = 1u; j.ops[0] = mop_block(f_mb);
-            emit(c, j);
+            emit(c, minst_make_1(MI_T2_B, 4u, loc, mop_block(f_mb)));
 
             mfunc_add_edge(c->mf, c->cur_mblk, t_mb);
             mfunc_add_edge(c->mf, c->cur_mblk, f_mb);
@@ -1726,14 +1465,10 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                 MVReg idx = val;
                 if (plan.min_val != 0) {
                     idx = new_gp(c);
-                    MInst sb = minst_make(MI_T2_ADDI, 4u, loc);
-                    sb.op_count = 3u; sb.ops[0] = mop_vreg_def(idx);
-                    sb.ops[1] = mop_vreg_use(val); sb.ops[2] = mop_imm(-plan.min_val);
-                    emit(c, sb);
+                    emit(c, minst_make_3(MI_T2_ADDI, 4u, loc,
+                        mop_vreg_def(idx), mop_vreg_use(val), mop_imm(-plan.min_val)));
                 }
-                MInst st = minst_make(MI_T2_SWITCH_TBL, 4u, loc);
-                st.op_count = 2u; st.ops[0] = mop_vreg_use(idx); st.ops[1] = mop_jtable(jtid);
-                emit(c, st);
+                emit(c, minst_make_2(MI_T2_SWITCH_TBL, 4u, loc, mop_vreg_use(idx), mop_jtable(jtid)));
                 mfunc_add_edge(c->mf, c->cur_mblk, def_mb);
                 const MJTable *jt = &c->mf->jtables.data[jtid];
                 for (uint32_t s = 0u; s < jt->num_entries; ++s) {
@@ -1744,16 +1479,11 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                     uint32_t cv = (uint32_t)pir_isel_switch_case_s64(&inst->switch_cases[k], inst->ty);
                     uint32_t tgt = resolve_edge_target(c, &inst->switch_cases[k].target, loc);
                     MVReg kv = new_gp(c); emit_li(c, kv, cv, loc);
-                    MInst br = minst_make(MI_T2_BC, 4u, loc);
-                    br.op_count = 4u;
-                    br.ops[0] = mop_vreg_use(val); br.ops[1] = mop_vreg_use(kv);
-                    br.ops[2] = mop_cond(MCOND_EQ); br.ops[3] = mop_block(tgt);
-                    emit(c, br);
+                    emit(c, minst_make_4(MI_T2_BC, 4u, loc,
+                        mop_vreg_use(val), mop_vreg_use(kv), mop_cond(MCOND_EQ), mop_block(tgt)));
                     mfunc_add_edge(c->mf, c->cur_mblk, tgt);
                 }
-                MInst j = minst_make(MI_T2_B, 4u, loc);
-                j.op_count = 1u; j.ops[0] = mop_block(def_mb);
-                emit(c, j);
+                emit(c, minst_make_1(MI_T2_B, 4u, loc, mop_block(def_mb)));
                 mfunc_add_edge(c->mf, c->cur_mblk, def_mb);
             }
             return;
@@ -1763,118 +1493,85 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
             if (c->fn->cabi_ret.kind == PIR_CABI_RET_MULTI_REG && c->multi_ret_vreg != MVREG_NONE) {
                 uint32_t rc = c->fn->cabi_ret.reg_count;
                 if (rc > 4u) rc = 4u;
-                bool ret_fp = (rc > 0u && t2_is_fp_type(c->fn->cabi_ret.regs[0]));
+                bool ret_fp = (rc > 0u && pir_isel_is_fp_type(c->fn->cabi_ret.regs[0]));
                 if (ret_fp && c->fn->cabi_ret.regs[0].u.scalar == PIR_SCALAR_F32) {
                     MVReg fvs[4];
                     for (uint32_t k = 0u; k < rc; ++k) {
                         fvs[k] = new_fp(c, 4u);
-                        MInst ld = minst_make(MI_T2_VLD, 4u, loc);
-                        ld.op_count = 3u;
-                        ld.ops[0] = mop_vreg_def(fvs[k]);
-                        ld.ops[1] = mop_vreg_use(c->multi_ret_vreg);
-                        ld.ops[2] = mop_imm((int64_t)(k * 4u));
-                        emit(c, ld);
+                        emit(c, minst_make_3(MI_T2_VLD, 4u, loc,
+                            mop_vreg_def(fvs[k]), mop_vreg_use(c->multi_ret_vreg), mop_imm((int64_t)(k * 4u))));
                     }
                     uint32_t nd = (rc + 1u) / 2u;
                     MVReg pks[2] = { MVREG_NONE, MVREG_NONE };
                     for (uint32_t d = 0u; d < nd; ++d) {
                         if (d * 2u + 1u < rc) {
                             pks[d] = new_fp(c, 8u);
-                            MInst pm = minst_make(MI_T2_PACK_S2, 8u, loc);
-                            pm.op_count = 3u; pm.ops[0] = mop_vreg_def_ec(pks[d]);
-                            pm.ops[1] = mop_vreg_use(fvs[d * 2u]); pm.ops[2] = mop_vreg_use(fvs[d * 2u + 1u]);
-                            emit(c, pm);
+                            emit(c, minst_make_3(MI_T2_PACK_S2, 8u, loc,
+                                mop_vreg_def_ec(pks[d]), mop_vreg_use(fvs[d * 2u]), mop_vreg_use(fvs[d * 2u + 1u])));
                         } else {
                             pks[d] = fvs[d * 2u];
                         }
                     }
                     for (uint32_t d = 0u; d < nd; ++d) {
                         uint8_t w = (d * 2u + 1u < rc) ? 8u : 4u;
-                        MInst cp = minst_make(MI_COPY, w, loc);
-                        cp.op_count = 2u; cp.ops[0] = mop_preg_def(T2_D(d)); cp.ops[1] = mop_vreg_use(pks[d]);
-                        emit(c, cp);
+                        emit(c, minst_make_2(MI_COPY, w, loc, mop_preg_def(T2_D(d)), mop_vreg_use(pks[d])));
                     }
                 } else if (ret_fp) {
                     MVReg fvs[4];
                     for (uint32_t k = 0u; k < rc; ++k) {
                         fvs[k] = new_fp(c, 8u);
-                        MInst ld = minst_make(MI_T2_VLD, 8u, loc);
-                        ld.op_count = 3u;
-                        ld.ops[0] = mop_vreg_def(fvs[k]);
-                        ld.ops[1] = mop_vreg_use(c->multi_ret_vreg);
-                        ld.ops[2] = mop_imm((int64_t)(k * 8u));
-                        emit(c, ld);
+                        emit(c, minst_make_3(MI_T2_VLD, 8u, loc,
+                            mop_vreg_def(fvs[k]), mop_vreg_use(c->multi_ret_vreg), mop_imm((int64_t)(k * 8u))));
                     }
                     for (uint32_t k = 0u; k < rc; ++k) {
-                        MInst cp = minst_make(MI_COPY, 8u, loc);
-                        cp.op_count = 2u; cp.ops[0] = mop_preg_def(T2_D(k)); cp.ops[1] = mop_vreg_use(fvs[k]);
-                        emit(c, cp);
+                        emit(c, minst_make_2(MI_COPY, 8u, loc, mop_preg_def(T2_D(k)), mop_vreg_use(fvs[k])));
                     }
                 } else {
                     MVReg gvs[4];
                     for (uint32_t k = 0u; k < rc; ++k) {
                         gvs[k] = new_gp(c);
-                        MInst ld = minst_make(MI_T2_LD, 4u, loc);
-                        ld.op_count = 3u;
-                        ld.ops[0] = mop_vreg_def(gvs[k]);
-                        ld.ops[1] = mop_vreg_use(c->multi_ret_vreg);
-                        ld.ops[2] = mop_imm((int64_t)(k * 4u));
-                        emit(c, ld);
+                        emit(c, minst_make_3(MI_T2_LD, 4u, loc,
+                            mop_vreg_def(gvs[k]), mop_vreg_use(c->multi_ret_vreg), mop_imm((int64_t)(k * 4u))));
                     }
                     for (uint32_t k = 0u; k < rc; ++k) {
-                        MInst cp = minst_make(MI_COPY, 4u, loc);
-                        cp.op_count = 2u; cp.ops[0] = mop_preg_def(T2_GP(k)); cp.ops[1] = mop_vreg_use(gvs[k]);
-                        emit(c, cp);
+                        emit(c, minst_make_2(MI_COPY, 4u, loc, mop_preg_def(T2_GP(k)), mop_vreg_use(gvs[k])));
                     }
                 }
             } else if (inst->operand_count >= 1u) {
                 uint8_t rw = t2_val_width(c->fn->ret_type);
-                if (t2_is_fp_type(c->fn->ret_type)) {
+                if (pir_isel_is_fp_type(c->fn->ret_type)) {
                     MVReg rv = mat_op(c, &inst->operands[0], loc);
                     if (c->fn->is_variadic || !c->target->caps.has_hw_fp) {
                         if (rw == 8u) {
                             MVReg lo = new_gp(c), hi = new_gp(c);
-                            MInst mv = minst_make(MI_T2_VMOV_D2G, 8u, loc);
-                            mv.op_count = 3u; mv.ops[0] = mop_vreg_def(lo); mv.ops[1] = mop_vreg_def(hi); mv.ops[2] = mop_vreg_use(rv);
-                            emit(c, mv);
-                            MInst c0 = minst_make(MI_COPY, 4u, loc);
-                            c0.op_count = 2u; c0.ops[0] = mop_preg_def(T2_R0); c0.ops[1] = mop_vreg_use(lo);
-                            emit(c, c0);
-                            MInst c1 = minst_make(MI_COPY, 4u, loc);
-                            c1.op_count = 2u; c1.ops[0] = mop_preg_def(T2_R1); c1.ops[1] = mop_vreg_use(hi);
-                            emit(c, c1);
+                            emit(c, minst_make_3(MI_T2_VMOV_D2G, 8u, loc,
+                                mop_vreg_def(lo), mop_vreg_def(hi), mop_vreg_use(rv)));
+                            emit(c, minst_make_2(MI_COPY, 4u, loc, mop_preg_def(T2_R0), mop_vreg_use(lo)));
+                            emit(c, minst_make_2(MI_COPY, 4u, loc, mop_preg_def(T2_R1), mop_vreg_use(hi)));
                         } else {
                             MVReg g = new_gp(c);
-                            MInst mv = minst_make(MI_T2_VMOV_S2G, 4u, loc);
-                            mv.op_count = 2u; mv.ops[0] = mop_vreg_def(g); mv.ops[1] = mop_vreg_use(rv);
-                            emit(c, mv);
-                            MInst c0 = minst_make(MI_COPY, 4u, loc);
-                            c0.op_count = 2u; c0.ops[0] = mop_preg_def(T2_R0); c0.ops[1] = mop_vreg_use(g);
-                            emit(c, c0);
+                            emit(c, minst_make_2(MI_T2_VMOV_S2G, 4u, loc, mop_vreg_def(g), mop_vreg_use(rv)));
+                            emit(c, minst_make_2(MI_COPY, 4u, loc, mop_preg_def(T2_R0), mop_vreg_use(g)));
                         }
                     } else {
-                        MInst cp = minst_make(MI_COPY, rw, loc);
-                        cp.op_count = 2u; cp.ops[0] = mop_preg_def(T2_D(0)); cp.ops[1] = mop_vreg_use(rv);
-                        emit(c, cp);
+                        emit(c, minst_make_2(MI_COPY, rw, loc, mop_preg_def(T2_D(0)), mop_vreg_use(rv)));
                     }
                 } else {
                     bool sext = (c->fn->attrs & PIR_FATTR_RET_SIGNEXT) != 0u;
                     MVReg rv = mat_ext(c, &inst->operands[0], rw, sext, loc);
-                    MInst cp = minst_make(MI_COPY, 4u, loc);
-                    cp.op_count = 2u; cp.ops[0] = mop_preg_def(T2_R0); cp.ops[1] = mop_vreg_use(rv);
-                    emit(c, cp);
+                    emit(c, minst_make_2(MI_COPY, 4u, loc, mop_preg_def(T2_R0), mop_vreg_use(rv)));
                 }
             }
             emit(c, minst_make(MI_T2_RET, 4u, loc));
             return;
         }
 
-        case PIR_OP_TRAP:
         case PIR_OP_ASSUME:
         case PIR_OP_DBG_DECLARE:
         case PIR_OP_DBG_VALUE:
             return;
 
+        case PIR_OP_TRAP:
         case PIR_OP_UNREACHABLE:
             emit(c, minst_make(MI_T2_TRAP, 4u, loc));
             return;
@@ -1907,7 +1604,7 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
  * ========================================================================= */
 
 static void thumb2_vreg_spec(PirType ty, MRegClass *out_rc, uint8_t *out_bytes) {
-    if (t2_is_fp_type(ty)) {
+    if (pir_isel_is_fp_type(ty)) {
         *out_rc = MREG_CLASS_FP; *out_bytes = t2_val_width(ty);
     } else {
         *out_rc = MREG_CLASS_GP; *out_bytes = 4u;
@@ -1945,10 +1642,8 @@ bool pir_thumb2_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t 
         uint32_t ral = fn->cabi_ret.agg_align >= 4u ? fn->cabi_ret.agg_align : 4u;
         uint32_t rslot = mfunc_add_slot(out_mf, rsz, ral, false);
         ctx.multi_ret_vreg = ctx.val_vreg[fn->params[0].val_id];
-        MInst fa = minst_make(MI_FRAME_ADDR, 4u, 0u);
-        fa.op_count = 3u; fa.ops[0] = mop_vreg_def(ctx.multi_ret_vreg);
-        fa.ops[1] = mop_slot(rslot); fa.ops[2] = mop_imm(0);
-        emit(&ctx, fa);
+        emit(&ctx, minst_make_3(MI_FRAME_ADDR, 4u, 0u,
+            mop_vreg_def(ctx.multi_ret_vreg), mop_slot(rslot), mop_imm(0)));
         first_p = 1u;
     }
 
@@ -1964,7 +1659,7 @@ bool pir_thumb2_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t 
 
         for (uint32_t i = 0u; i < np; ++i) {
             const PirParamDecl *pd = &fn->params[first_p + i];
-            p_fp[i] = t2_is_fp_type(pd->type);
+            p_fp[i] = pir_isel_is_fp_type(pd->type);
             p_w[i]  = t2_val_width(pd->type);
             p_al[i] = pd->abi_stack_align;
             p_fs[i] = pd->abi_force_stack;
@@ -1986,9 +1681,7 @@ bool pir_thumb2_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t 
             }
             if (needed) {
                 gp_cap[r] = new_gp(&ctx);
-                MInst cp = minst_make(MI_COPY, 4u, 0u);
-                cp.op_count = 2u; cp.ops[0] = mop_vreg_def(gp_cap[r]); cp.ops[1] = mop_preg_use(T2_GP(r));
-                emit(&ctx, cp);
+                emit(&ctx, minst_make_2(MI_COPY, 4u, 0u, mop_vreg_def(gp_cap[r]), mop_preg_use(T2_GP(r))));
             }
         }
 
@@ -2006,9 +1699,8 @@ bool pir_thumb2_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t 
         for (uint32_t d = 0u; d < 8u; ++d) {
             if (d_cap_w[d] > 0u) {
                 d_cap[d] = new_fp(&ctx, d_cap_w[d]);
-                MInst cp = minst_make(MI_COPY, d_cap_w[d], 0u);
-                cp.op_count = 2u; cp.ops[0] = mop_vreg_def(d_cap[d]); cp.ops[1] = mop_preg_use(T2_D(d));
-                emit(&ctx, cp);
+                emit(&ctx, minst_make_2(MI_COPY, d_cap_w[d], 0u,
+                    mop_vreg_def(d_cap[d]), mop_preg_use(T2_D(d))));
             }
         }
 
@@ -2018,16 +1710,12 @@ bool pir_thumb2_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t 
             MVReg dst = ctx.val_vreg[pd->val_id];
             if (ploc[i].gp_reg >= 0) {
                 if (p_fp[i] && p_w[i] == 8u && ploc[i].gp_reg_hi >= 0) {
-                    MInst mv = minst_make(MI_T2_VMOV_G2D, 8u, 0u);
-                    mv.op_count = 3u; mv.ops[0] = mop_vreg_def(dst);
-                    mv.ops[1] = mop_vreg_use(gp_cap[ploc[i].gp_reg]);
-                    mv.ops[2] = mop_vreg_use(gp_cap[ploc[i].gp_reg_hi]);
+                    MInst mv = minst_make_3(MI_T2_VMOV_G2D, 8u, 0u,
+                        mop_vreg_def(dst), mop_vreg_use(gp_cap[ploc[i].gp_reg]), mop_vreg_use(gp_cap[ploc[i].gp_reg_hi]));
                     emit(&ctx, mv);
                 } else if (p_fp[i] && p_w[i] == 4u) {
-                    MInst mv = minst_make(MI_T2_VMOV_G2S, 4u, 0u);
-                    mv.op_count = 2u; mv.ops[0] = mop_vreg_def(dst);
-                    mv.ops[1] = mop_vreg_use(gp_cap[ploc[i].gp_reg]);
-                    emit(&ctx, mv);
+                    emit(&ctx, minst_make_2(MI_T2_VMOV_G2S, 4u, 0u,
+                        mop_vreg_def(dst), mop_vreg_use(gp_cap[ploc[i].gp_reg])));
                 } else {
                     emit_copy(&ctx, dst, gp_cap[ploc[i].gp_reg], 4u, 0u);
                 }
@@ -2039,15 +1727,13 @@ bool pir_thumb2_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t 
                 } else if (d_cap_w[d] == 4u && (s & 1u) == 0u) {
                     emit_copy(&ctx, dst, d_cap[d], 4u, 0u);
                 } else {
-                    MInst up = minst_make(MI_T2_UNPACK_S, 4u, 0u);
+                    MInst up = minst_make_2(MI_T2_UNPACK_S, 4u, 0u, mop_vreg_def(dst), mop_vreg_use(d_cap[d]));
                     up.aux_width = (uint8_t)(s & 1u);
-                    up.op_count  = 2u; up.ops[0] = mop_vreg_def(dst); up.ops[1] = mop_vreg_use(d_cap[d]);
                     emit(&ctx, up);
                 }
             } else if (ploc[i].soff >= 0) {
-                MInst ld = minst_make(MI_LOAD_INARG, ploc[i].byte_size, 0u);
-                ld.op_count = 2u; ld.ops[0] = mop_vreg_def(dst); ld.ops[1] = mop_imm(ploc[i].soff);
-                emit(&ctx, ld);
+                emit(&ctx, minst_make_2(MI_LOAD_INARG, ploc[i].byte_size, 0u,
+                    mop_vreg_def(dst), mop_imm(ploc[i].soff)));
             }
         }
 

@@ -28,31 +28,8 @@ typedef struct {
     bool            use_far_br;
 } T1AsmCtx;
 
-static bool t1_needs_sym_quote(const char *name) {
-    if (!name || !name[0]) return true;
-    if ((name[0] == 'r' || name[0] == 'R' || name[0] == 's' || name[0] == 'S' ||
-         name[0] == 'd' || name[0] == 'D' || name[0] == 'q' || name[0] == 'Q') &&
-        name[1] >= '0' && name[1] <= '9') {
-        char *end = NULL;
-        long n = strtol(name + 1, &end, 10);
-        if (end && *end == '\0' && n >= 0 && n <= 31) return true;
-    }
-    static const char *const RESERVED[] = {
-        "sp", "SP", "lr", "LR", "pc", "PC", "ip", "IP", "fp", "FP", "sl", "SL",
-        "sb", "SB", "apsr", "APSR", "primask", "PRIMASK", "cpsr", "CPSR"
-    };
-    for (size_t i = 0u; i < sizeof(RESERVED) / sizeof(RESERVED[0]); ++i) {
-        if (strcmp(name, RESERVED[i]) == 0) return true;
-    }
-    return false;
-}
-
 static const char *gp_name(MPReg r) {
-    static const char *const N[16] = {
-        "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7",
-        "r8", "r9", "r10", "r11", "r12", "sp", "lr", "pc"
-    };
-    return N[t2_reg_num(r) & 15u];
+    return pir_asm_arm32_gp_name(t2_reg_num(r));
 }
 
 static bool is_lo(MPReg r) {
@@ -71,16 +48,6 @@ static MPReg pick_lo(uint32_t avoid_mask) {
     return T2_R0;
 }
 
-static const char *cond_str(MCond c) {
-    static const char *const CC[16] = {
-        [MCOND_EQ] = "eq", [MCOND_NE] = "ne", [MCOND_CS] = "hs", [MCOND_CC] = "lo",
-        [MCOND_MI] = "mi", [MCOND_PL] = "pl", [MCOND_VS] = "vs", [MCOND_VC] = "vc",
-        [MCOND_HI] = "hi", [MCOND_LS] = "ls", [MCOND_GE] = "ge", [MCOND_LT] = "lt",
-        [MCOND_GT] = "gt", [MCOND_LE] = "le", [MCOND_P]  = "vs", [MCOND_NP] = "vc"
-    };
-    return ((unsigned)c < 16u) ? CC[(unsigned)c] : "eq";
-}
-
 static uint32_t redir_blk(const T1AsmCtx *ctx, uint32_t b) {
     return ctx->blk_redir ? ctx->blk_redir[b] : b;
 }
@@ -94,23 +61,10 @@ static void note_lit(T1AsmCtx *ctx) {
     ctx->lit_est_bytes += 6u;
 }
 
-static void emit_reg_list(FILE *out, uint32_t mask) {
-    fputc('{', out);
-    bool first = true;
-    for (uint32_t i = 0u; i < 16u; ++i) {
-        if ((mask & (1u << i)) != 0u) {
-            if (!first) fputs(", ", out);
-            fputs(gp_name(T2_GP(i)), out);
-            first = false;
-        }
-    }
-    fputc('}', out);
-}
-
 static void emit_push_mask(T1AsmCtx *ctx, uint32_t lo_mask) {
     if (lo_mask == 0u) return;
     fputs("\tpush ", ctx->base.out);
-    emit_reg_list(ctx->base.out, lo_mask);
+    pir_asm_arm32_emit_reg_list(ctx->base.out, lo_mask);
     fputc('\n', ctx->base.out);
     note_bytes(ctx, 2u);
 }
@@ -118,7 +72,7 @@ static void emit_push_mask(T1AsmCtx *ctx, uint32_t lo_mask) {
 static void emit_pop_mask(T1AsmCtx *ctx, uint32_t lo_mask) {
     if (lo_mask == 0u) return;
     fputs("\tpop ", ctx->base.out);
-    emit_reg_list(ctx->base.out, lo_mask);
+    pir_asm_arm32_emit_reg_list(ctx->base.out, lo_mask);
     fputc('\n', ctx->base.out);
     note_bytes(ctx, 2u);
 }
@@ -520,7 +474,7 @@ static void emit_cond_branch_blk(T1AsmCtx *ctx, const MFunc *mf, MCond cc, uint3
     const char *lp = pir_asm_lbl_pfx(ctx->base.target);
     MCond inv = pir_asm_invert_cond(cc);
     uint32_t seq = ctx->local_lbl_seq++;
-    fprintf(out, "\tb%s %sbrsk_%u\n", cond_str(inv), lp, seq);
+    fprintf(out, "\tb%s %sbrsk_%u\n", pir_asm_arm32_cond_str(inv), lp, seq);
     note_bytes(ctx, 2u);
     emit_branch_blk(ctx, mf, blk_id);
     fprintf(out, "%sbrsk_%u:\n", lp, seq);
@@ -555,7 +509,7 @@ static void emit_inst(T1AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             MPReg lo = is_lo(dst) ? dst : T2_R0;
             if (!is_lo(dst)) emit_push_mask(ctx, reg_bit(lo));
             fprintf(out, "\tldr %s, =", gp_name(lo));
-            pir_asm_emit_sym(out, target, sname, NULL, t1_needs_sym_quote);
+            pir_asm_emit_sym(out, target, sname, NULL, pir_asm_arm32_needs_sym_quote);
             if (off > 0) fprintf(out, "+%" PRId64, off);
             else if (off < 0) fprintf(out, "%" PRId64, off);
             fputc('\n', out);
@@ -797,7 +751,7 @@ static void emit_inst(T1AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             MPReg ld = is_lo(d) ? d : pick_lo(reg_bit(a) | reg_bit(b));
             if (!is_lo(d)) emit_push_mask(ctx, reg_bit(ld));
             fprintf(out, "\tcmp %s, %s\n", gp_name(a), gp_name(b));
-            fprintf(out, "\tb%s %scst_%u\n", cond_str(cc), lp, seq);
+            fprintf(out, "\tb%s %scst_%u\n", pir_asm_arm32_cond_str(cc), lp, seq);
             fprintf(out, "\tmovs %s, #0\n", gp_name(ld));
             fprintf(out, "\tb %scse_%u\n", lp, seq);
             fprintf(out, "%scst_%u:\n", lp, seq);
@@ -959,7 +913,7 @@ static void emit_inst(T1AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_T2_CALL:
             fputs("\tbl ", out);
-            pir_asm_emit_sym(out, target, ins->ops[0].u.sym.name, NULL, t1_needs_sym_quote);
+            pir_asm_emit_sym(out, target, ins->ops[0].u.sym.name, NULL, pir_asm_arm32_needs_sym_quote);
             fputc('\n', out);
             note_bytes(ctx, 4u);
             return;
@@ -1045,16 +999,7 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
     }
     ctx->use_far_br = (total_insts > 110u || mf->jtables.len > 0u);
 
-    pir_asm_emit_section_directive(out, mod, target, mf->pir_fn->section,
-                                   PIR_GSEG_DATA, false, false, true);
-    pir_asm_emit_linkage(out, target, mf->pir_fn->linkage, mf->pir_fn->name, t1_needs_sym_quote);
-    fputs("\t.type ", out);
-    pir_asm_emit_sym(out, target, mf->pir_fn->name, NULL, t1_needs_sym_quote);
-    fputs(", %function\n", out);
-    fprintf(out, "\t.p2align 1\n");
-    fprintf(out, "\t.thumb_func\n");
-    pir_asm_emit_sym(out, target, mf->pir_fn->name, NULL, t1_needs_sym_quote);
-    fputs(":\n\t.cfi_startproc\n", out);
+    pir_asm_emit_func_prologue(out, mod, target, mf, 1u, "%", pir_asm_arm32_needs_sym_quote);
 
     PirDwarfLocState loc_st = { 0u, false };
     for (uint32_t b = 0u; b < nb; ++b) {
@@ -1080,7 +1025,7 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
         ctx->lit_est_bytes = 0u;
     }
 
-    pir_asm_emit_func_epilogue(out, mod, target, mf, t1_needs_sym_quote);
+    pir_asm_emit_func_epilogue(out, mod, target, mf, pir_asm_arm32_needs_sym_quote);
 
     ctx->blk_redir = NULL;
     free(blk_redir);
@@ -1091,6 +1036,6 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
 void pir_thumb1_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target) {
     T1AsmCtx *ctx = (T1AsmCtx *)calloc(1u, sizeof(T1AsmCtx));
     if (!ctx) abort();
-    pir_asm_std_emitter_setup(em, &ctx->base, out, target, t1_needs_sym_quote, t1_emit_function);
+    pir_asm_std_emitter_setup(em, &ctx->base, out, target, pir_asm_arm32_needs_sym_quote, t1_emit_function);
     ctx->base.header_prefix = "@ Generated by pirc (ARM Cortex-M0 / ARMv6-M Thumb-1 soft-float)\n\t.syntax unified\n\t.arch armv6-m\n\t.thumb\n";
 }

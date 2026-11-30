@@ -24,62 +24,16 @@
 
 #define RV32_FP_REG RV32_GP(8u)
 
-static bool fits_simm12(int64_t v) {
-    return v >= -2048 && v <= 2047;
-}
-
 static void emit_add_off(MInstVec *out, MPReg dst, MPReg base, int64_t off,
                          MPReg scratch, uint32_t loc) {
-    if (off == 0) {
-        if (dst != base) {
-            MInst mv = minst_make(MI_RV32_MV, 8u, loc);
-            mv.op_count = 2u; mv.ops[0] = mop_preg_def(dst); mv.ops[1] = mop_preg_use(base);
-            PIR_VEC_PUSH(out, mv);
-        }
-        return;
-    }
-    if (fits_simm12(off)) {
-        MInst ai = minst_make(MI_RV32_ADDI, 8u, loc);
-        ai.op_count = 3u; ai.ops[0] = mop_preg_def(dst); ai.ops[1] = mop_preg_use(base);
-        ai.ops[2] = mop_imm(off);
-        PIR_VEC_PUSH(out, ai);
-        return;
-    }
-    MInst li = minst_make(MI_RV32_LI, 8u, loc);
-    li.op_count = 2u; li.ops[0] = mop_preg_def(scratch); li.ops[1] = mop_imm(off);
-    PIR_VEC_PUSH(out, li);
-    MInst ad = minst_make(MI_RV32_ADD, 8u, loc);
-    ad.op_count = 3u; ad.ops[0] = mop_preg_def(dst); ad.ops[1] = mop_preg_use(base);
-    ad.ops[2] = mop_preg_use(scratch);
-    PIR_VEC_PUSH(out, ad);
+    pir_frame_emit_rv_add_off(out, 8u, -2048, 2047, dst, base, off, scratch, loc);
 }
 
 static void emit_mem_at_off(MInstVec *out, bool is_load, MPReg reg,
                             MPReg base, int64_t off, uint8_t width,
                             MPReg addr_scratch, uint32_t loc) {
-    bool is_fp = rv32_is_fp_preg(reg);
-    MOpcode op = is_load ? (is_fp ? MI_RV32_FLD : MI_RV32_LD)
-                         : (is_fp ? MI_RV32_FST : MI_RV32_ST);
-    uint8_t mw = is_fp ? ((width == 4u) ? 4u : 8u) : 8u;
-    if (fits_simm12(off)) {
-        MInst m = minst_make(op, mw, loc);
-        m.is_signed = true;
-        m.op_count  = 3u;
-        m.ops[0] = is_load ? mop_preg_def(reg) : mop_preg_use(reg);
-        m.ops[1] = mop_preg_use(base);
-        m.ops[2] = mop_imm(off);
-        PIR_VEC_PUSH(out, m);
-        return;
-    }
-    MPReg addr = (is_load && !is_fp && reg != base) ? reg : addr_scratch;
-    emit_add_off(out, addr, base, off, addr, loc);
-    MInst m = minst_make(op, mw, loc);
-    m.is_signed = true;
-    m.op_count  = 3u;
-    m.ops[0] = is_load ? mop_preg_def(reg) : mop_preg_use(reg);
-    m.ops[1] = mop_preg_use(addr);
-    m.ops[2] = mop_imm(0);
-    PIR_VEC_PUSH(out, m);
+    pir_frame_emit_rv_mem_off(out, 8u, -2048, 2047, is_load, rv32_is_fp_preg(reg),
+                              reg, base, off, width, addr_scratch, loc);
 }
 
 static void emit_sp_adj(MInstVec *out, int64_t delta, uint32_t loc) {
@@ -170,13 +124,11 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                 MPReg d = ins.ops[0].u.preg, s = ins.ops[1].u.preg;
                 if (d != s) {
                     if (rv32_is_fp_preg(d)) {
-                        MInst mv = minst_make(MI_RV32_FMV_RR, ins.width == 4u ? 4u : 8u, loc);
-                        mv.op_count = 2u; mv.ops[0] = mop_preg_def(d); mv.ops[1] = mop_preg_use(s);
-                        PIR_VEC_PUSH(&out, mv);
+                        PIR_VEC_PUSH(&out, minst_make_2(MI_RV32_FMV_RR, ins.width == 4u ? 4u : 8u, loc,
+                            mop_preg_def(d), mop_preg_use(s)));
                     } else {
-                        MInst mv = minst_make(MI_RV32_MV, 8u, loc);
-                        mv.op_count = 2u; mv.ops[0] = mop_preg_def(d); mv.ops[1] = mop_preg_use(s);
-                        PIR_VEC_PUSH(&out, mv);
+                        PIR_VEC_PUSH(&out, minst_make_2(MI_RV32_MV, 8u, loc,
+                            mop_preg_def(d), mop_preg_use(s)));
                     }
                 }
             } else if (ins.op == MI_LOAD_SLOT) {
@@ -222,13 +174,11 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                     }
                     emit_mem_at_off(&out, true, RV32_RA, RV32_FP_REG, ra_off, 8u, RV32_SCRATCH_GP1, loc);
                     /* Load saved s0 BEFORE raising sp (RISC-V psABI forbids reading below sp). */
-                    MInst mv_t = minst_make(MI_RV32_MV, 8u, loc);
-                    mv_t.op_count = 2u; mv_t.ops[0] = mop_preg_def(RV32_SCRATCH_GP0); mv_t.ops[1] = mop_preg_use(RV32_FP_REG);
-                    PIR_VEC_PUSH(&out, mv_t);
+                    PIR_VEC_PUSH(&out, minst_make_2(MI_RV32_MV, 8u, loc,
+                        mop_preg_def(RV32_SCRATCH_GP0), mop_preg_use(RV32_FP_REG)));
                     emit_mem_at_off(&out, true, RV32_FP_REG, RV32_SCRATCH_GP0, s0_off, 8u, RV32_SCRATCH_GP1, loc);
-                    MInst sp_r = minst_make(MI_RV32_MV, 8u, loc);
-                    sp_r.op_count = 2u; sp_r.ops[0] = mop_preg_def(RV32_SP); sp_r.ops[1] = mop_preg_use(RV32_SCRATCH_GP0);
-                    PIR_VEC_PUSH(&out, sp_r);
+                    PIR_VEC_PUSH(&out, minst_make_2(MI_RV32_MV, 8u, loc,
+                        mop_preg_def(RV32_SP), mop_preg_use(RV32_SCRATCH_GP0)));
                 }
                 PIR_VEC_PUSH(&out, ins);
             } else {

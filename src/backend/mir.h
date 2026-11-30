@@ -1290,7 +1290,7 @@ uint32_t mfunc_add_jtable(MFunc *mf, int64_t min_val, uint32_t num_entries,
 void     mfunc_add_edge(MFunc *mf, uint32_t from_blk, uint32_t to_blk);
 void     mblock_push(MBlock *blk, MInst inst);
 
-/* Operand constructors */
+/* Operand & Instruction constructors */
 MInst    minst_make(MOpcode op, uint8_t width, uint32_t loc_idx);
 MOperand mop_vreg_def(MVReg v);
 MOperand mop_vreg_use(MVReg v);
@@ -1305,5 +1305,42 @@ MOperand mop_block(uint32_t blk_id);
 MOperand mop_slot(uint32_t slot_id);
 MOperand mop_jtable(uint32_t jt_id);
 MOperand mop_cond(MCond c);
+
+static inline MInst minst_make_1(MOpcode op, uint8_t width, uint32_t loc, MOperand o0) {
+    MInst mi = minst_make(op, width, loc);
+    mi.op_count = 1u;
+    mi.ops[0]   = o0;
+    return mi;
+}
+
+static inline MInst minst_make_2(MOpcode op, uint8_t width, uint32_t loc,
+                                 MOperand o0, MOperand o1) {
+    MInst mi = minst_make(op, width, loc);
+    mi.op_count = 2u;
+    mi.ops[0]   = o0;
+    mi.ops[1]   = o1;
+    return mi;
+}
+
+static inline MInst minst_make_3(MOpcode op, uint8_t width, uint32_t loc,
+                                 MOperand o0, MOperand o1, MOperand o2) {
+    MInst mi = minst_make(op, width, loc);
+    mi.op_count = 3u;
+    mi.ops[0]   = o0;
+    mi.ops[1]   = o1;
+    mi.ops[2]   = o2;
+    return mi;
+}
+
+static inline MInst minst_make_4(MOpcode op, uint8_t width, uint32_t loc,
+                                 MOperand o0, MOperand o1, MOperand o2, MOperand o3) {
+    MInst mi = minst_make(op, width, loc);
+    mi.op_count = 4u;
+    mi.ops[0]   = o0;
+    mi.ops[1]   = o1;
+    mi.ops[2]   = o2;
+    mi.ops[3]   = o3;
+    return mi;
+}
 
 #endif /* PIR_BACKEND_MIR_H */

@@ -18,10 +18,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static bool s390x_needs_sym_quote(const char *name) {
-    return name && name[0] == '.';
-}
-
 static const char *s390_reg_name(MPReg p) {
     static const char *const GP_NAMES[16] = {
         "%r0", "%r1", "%r2",  "%r3",  "%r4",  "%r5",  "%r6",  "%r7",
@@ -781,11 +777,11 @@ static bool s390x_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
     pir_asm_emit_section_directive(out, mod, target, fn->section,
                                    PIR_GSEG_DATA, false, false, true);
     fprintf(out, "\t.p2align 3\n");
-    pir_asm_emit_linkage(out, target, fn->linkage, fn->name, s390x_needs_sym_quote);
+    pir_asm_emit_linkage(out, target, fn->linkage, fn->name, pir_asm_quote_leading_dot);
     fputs("\t.type ", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, s390x_needs_sym_quote);
+    pir_asm_emit_sym(out, target, fn->name, NULL, pir_asm_quote_leading_dot);
     fputs(", @function\n", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, s390x_needs_sym_quote);
+    pir_asm_emit_sym(out, target, fn->name, NULL, pir_asm_quote_leading_dot);
     fputs(":\n", out);
 
     PirConstPool  cpool = {0};
@@ -801,9 +797,9 @@ static bool s390x_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
     }
 
     fputs("\t.size ", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, s390x_needs_sym_quote);
+    pir_asm_emit_sym(out, target, fn->name, NULL, pir_asm_quote_leading_dot);
     fputs(", .-", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, s390x_needs_sym_quote);
+    pir_asm_emit_sym(out, target, fn->name, NULL, pir_asm_quote_leading_dot);
     fputs("\n\n", out);
 
     if (cpool.len > 0u || spool.len > 0u || mf->jtables.len > 0u) {
@@ -846,7 +842,7 @@ void pir_s390x_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSp
     if (!ctx) abort();
     ctx->out         = out;
     ctx->target      = target;
-    ctx->needs_quote = s390x_needs_sym_quote;
+    ctx->needs_quote = pir_asm_quote_leading_dot;
 
     em->ctx                = ctx;
     em->emit_module_header = pir_asm_std_emit_header;

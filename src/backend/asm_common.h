@@ -131,4 +131,38 @@ void     pir_const_pool_free(PirConstPool *pool);
 void     pir_asm_emit_const_pool(FILE *out, const PirTargetSpec *target, uint32_t fn_index,
                                  const PirConstPool *pool, const char *lbl_tag, const char *dir64);
 
+/* Shared symbol/identifier matching utilities for target asm emitters. */
+bool pir_asm_strcasecmp(const char *a, const char *b);
+bool pir_asm_name_in_list(const char *s, const char *const *list, size_t n, bool ci);
+bool pir_asm_is_bare_ident(const char *s, bool allow_leading_dot, bool allow_dollar);
+bool pir_asm_quote_leading_dot(const char *name);
+
+/* Shared sibling-ISA assembly helpers (ARM32/Thumb, x86/x64, MIPS, RISC-V/LoongArch, PPC, SPARC). */
+bool        pir_asm_arm32_needs_sym_quote(const char *name);
+const char *pir_asm_arm32_gp_name(uint32_t reg_num);
+const char *pir_asm_arm32_cond_str(MCond c);
+void        pir_asm_arm32_emit_reg_list(FILE *out, uint32_t mask);
+
+bool        pir_asm_x86_needs_sym_quote(const char *s);
+const char *pir_asm_x86_cc_str(MCond c);
+const char *pir_asm_x86_ptr_qual(uint8_t width);
+
+bool        pir_asm_mips_needs_sym_quote(const char *s);
+void        pir_asm_mips_emit_bcc(FILE *out, const PirTargetSpec *target, uint32_t fn_index,
+                                  MCond c, const char *rs1, const char *rs2, uint32_t dst_blk,
+                                  bool need_branch_relax, uint32_t *local_seq);
+
+bool        pir_asm_rv_needs_sym_quote(const char *s);
+const char *pir_asm_rv_bcc_mnem(MCond c, bool *out_swap);
+
+void        pir_asm_ppc_prepare_op_sym(FILE *out, const PirTargetSpec *target,
+                                       const char *name, const char *tag,
+                                       uint32_t *local_seq, char *alias_buf, size_t alias_sz);
+void        pir_asm_ppc_emit_bc(FILE *out, const PirTargetSpec *target, uint32_t fn_index,
+                                MCond c, uint32_t dst_blk,
+                                bool need_branch_relax, uint32_t *local_seq);
+
+void        pir_asm_sparc_emit_mem_op(FILE *out, const char *mnem, const char *reg,
+                                      const char *base, int64_t imm, bool is_store);
+
 #endif /* PIR_BACKEND_ASM_COMMON_H */

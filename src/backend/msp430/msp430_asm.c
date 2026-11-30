@@ -30,13 +30,8 @@ static bool msp_needs_sym_quote(const char *name) {
         long n = strtol(name + 1, &end, 10);
         if (end && *end == '\0' && n >= 0 && n <= 15) return true;
     }
-    static const char *const RESERVED[] = {
-        "pc", "PC", "sp", "SP", "sr", "SR", "cg", "CG", "cg1", "CG1", "cg2", "CG2"
-    };
-    for (size_t i = 0u; i < sizeof(RESERVED) / sizeof(RESERVED[0]); ++i) {
-        if (strcmp(name, RESERVED[i]) == 0) return true;
-    }
-    return false;
+    static const char *const RESERVED[] = { "pc", "sp", "sr", "cg", "cg1", "cg2" };
+    return pir_asm_name_in_list(name, RESERVED, sizeof(RESERVED) / sizeof(RESERVED[0]), true);
 }
 
 static const char *rname(MPReg r) {

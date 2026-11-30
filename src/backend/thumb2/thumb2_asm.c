@@ -23,47 +23,14 @@ typedef struct {
     uint32_t        local_lbl_seq;
 } T2AsmCtx;
 
-static bool t2_needs_sym_quote(const char *name) {
-    if (!name || !name[0]) return true;
-    if ((name[0] == 'r' || name[0] == 'R' || name[0] == 's' || name[0] == 'S' ||
-         name[0] == 'd' || name[0] == 'D' || name[0] == 'q' || name[0] == 'Q') &&
-        name[1] >= '0' && name[1] <= '9') {
-        char *end = NULL;
-        long n = strtol(name + 1, &end, 10);
-        if (end && *end == '\0' && n >= 0 && n <= 31) return true;
-    }
-    static const char *const RESERVED[] = {
-        "sp", "SP", "lr", "LR", "pc", "PC", "ip", "IP", "fp", "FP", "sl", "SL",
-        "sb", "SB", "apsr", "APSR", "fpscr", "FPSCR", "cpsr", "CPSR"
-    };
-    for (size_t i = 0u; i < sizeof(RESERVED) / sizeof(RESERVED[0]); ++i) {
-        if (strcmp(name, RESERVED[i]) == 0) return true;
-    }
-    return false;
-}
-
 static const char *gp_name(MPReg r) {
-    static const char *const N[16] = {
-        "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7",
-        "r8", "r9", "r10", "r11", "r12", "sp", "lr", "pc"
-    };
-    return N[t2_reg_num(r) & 15u];
+    return pir_asm_arm32_gp_name(t2_reg_num(r));
 }
 
 static MPReg pick_tmp(MPReg avoid1, MPReg avoid2) {
     if (T2_R11 != avoid1 && T2_R11 != avoid2) return T2_R11;
     if (T2_R12 != avoid1 && T2_R12 != avoid2) return T2_R12;
     return T2_R10;
-}
-
-static const char *cond_str(MCond c) {
-    static const char *const CC[16] = {
-        [MCOND_EQ] = "eq", [MCOND_NE] = "ne", [MCOND_CS] = "hs", [MCOND_CC] = "lo",
-        [MCOND_MI] = "mi", [MCOND_PL] = "pl", [MCOND_VS] = "vs", [MCOND_VC] = "vc",
-        [MCOND_HI] = "hi", [MCOND_LS] = "ls", [MCOND_GE] = "ge", [MCOND_LT] = "lt",
-        [MCOND_GT] = "gt", [MCOND_LE] = "le", [MCOND_P]  = "vs", [MCOND_NP] = "vc"
-    };
-    return ((unsigned)c < 16u) ? CC[(unsigned)c] : "eq";
 }
 
 static uint32_t redir_blk(const T2AsmCtx *ctx, uint32_t b) {
@@ -112,19 +79,6 @@ static void emit_add_imm32(FILE *out, MPReg dst, MPReg src, int64_t imm) {
     fprintf(out, "\tadd.w %s, %s, %s\n", gp_name(dst), gp_name(src), gp_name(tmp));
 }
 
-static void emit_reg_list(FILE *out, uint32_t mask) {
-    fputc('{', out);
-    bool first = true;
-    for (uint32_t i = 0u; i < 16u; ++i) {
-        if ((mask & (1u << i)) != 0u) {
-            if (!first) fputs(", ", out);
-            fputs(gp_name(T2_GP(i)), out);
-            first = false;
-        }
-    }
-    fputc('}', out);
-}
-
 static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
     T2AsmCtx *ctx = (T2AsmCtx *)vctx;
     FILE *out = ctx->base.out;
@@ -150,12 +104,12 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             const char *sname = ins->ops[1].u.sym.name;
             int64_t off = ins->ops[1].u.sym.offset;
             fprintf(out, "\tmovw %s, :lower16:", d);
-            pir_asm_emit_sym(out, target, sname, NULL, t2_needs_sym_quote);
+            pir_asm_emit_sym(out, target, sname, NULL, pir_asm_arm32_needs_sym_quote);
             if (off > 0) fprintf(out, "+%" PRId64, off);
             else if (off < 0) fprintf(out, "%" PRId64, off);
             fputc('\n', out);
             fprintf(out, "\tmovt %s, :upper16:", d);
-            pir_asm_emit_sym(out, target, sname, NULL, t2_needs_sym_quote);
+            pir_asm_emit_sym(out, target, sname, NULL, pir_asm_arm32_needs_sym_quote);
             if (off > 0) fprintf(out, "+%" PRId64, off);
             else if (off < 0) fprintf(out, "%" PRId64, off);
             fputc('\n', out);
@@ -201,13 +155,13 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
 
         case MI_T2_PUSH:
             fputs("\tpush.w ", out);
-            emit_reg_list(out, (uint32_t)ins->ops[0].u.imm);
+            pir_asm_arm32_emit_reg_list(out, (uint32_t)ins->ops[0].u.imm);
             fputc('\n', out);
             return;
 
         case MI_T2_POP:
             fputs("\tpop.w ", out);
-            emit_reg_list(out, (uint32_t)ins->ops[0].u.imm);
+            pir_asm_arm32_emit_reg_list(out, (uint32_t)ins->ops[0].u.imm);
             fputc('\n', out);
             return;
 
@@ -366,7 +320,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 if (t0 != T2_R12) save_mask |= (1u << t2_reg_num(t0));
                 if (t1 != T2_R12) save_mask |= (1u << t2_reg_num(t1));
                 if (save_mask != 0u) {
-                    fputs("\tpush.w ", out); emit_reg_list(out, save_mask); fputc('\n', out);
+                    fputs("\tpush.w ", out); pir_asm_arm32_emit_reg_list(out, save_mask); fputc('\n', out);
                 }
                 const char *dn = gp_name(d), *sn = gp_name(s), *a = gp_name(t0), *b = gp_name(t1);
                 if (d != s) fprintf(out, "\tmov %s, %s\n", dn, sn);
@@ -384,7 +338,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 fprintf(out, "\tmul %s, %s, %s\n", dn, dn, a);
                 fprintf(out, "\tlsr.w %s, %s, #24\n", dn, dn);
                 if (save_mask != 0u) {
-                    fputs("\tpop.w ", out); emit_reg_list(out, save_mask); fputc('\n', out);
+                    fputs("\tpop.w ", out); pir_asm_arm32_emit_reg_list(out, save_mask); fputc('\n', out);
                 }
             }
             return;
@@ -395,9 +349,9 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             MCond cc = ins->ops[3].u.cond;
             MCond inv = pir_asm_invert_cond(cc);
             fprintf(out, "\tcmp %s, %s\n", gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            fprintf(out, "\tite %s\n", cond_str(cc));
-            fprintf(out, "\tmov%s.w %s, #1\n", cond_str(cc), d);
-            fprintf(out, "\tmov%s.w %s, #0\n", cond_str(inv), d);
+            fprintf(out, "\tite %s\n", pir_asm_arm32_cond_str(cc));
+            fprintf(out, "\tmov%s.w %s, #1\n", pir_asm_arm32_cond_str(cc), d);
+            fprintf(out, "\tmov%s.w %s, #0\n", pir_asm_arm32_cond_str(inv), d);
             return;
         }
 
@@ -594,13 +548,13 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 MCond cc = ins->ops[3].u.cond;
                 fprintf(out, "\tmov.w %s, #0\n", d);
                 fprintf(out, "\tit vs\n\tmovvs.w %s, #1\n", d);
-                fprintf(out, "\tit %s\n\tmov%s.w %s, #1\n", cond_str(cc), cond_str(cc), d);
+                fprintf(out, "\tit %s\n\tmov%s.w %s, #1\n", pir_asm_arm32_cond_str(cc), pir_asm_arm32_cond_str(cc), d);
             } else {
                 MCond cc = ins->ops[3].u.cond;
                 MCond inv = pir_asm_invert_cond(cc);
-                fprintf(out, "\tite %s\n", cond_str(cc));
-                fprintf(out, "\tmov%s.w %s, #1\n", cond_str(cc), d);
-                fprintf(out, "\tmov%s.w %s, #0\n", cond_str(inv), d);
+                fprintf(out, "\tite %s\n", pir_asm_arm32_cond_str(cc));
+                fprintf(out, "\tmov%s.w %s, #1\n", pir_asm_arm32_cond_str(cc), d);
+                fprintf(out, "\tmov%s.w %s, #0\n", pir_asm_arm32_cond_str(inv), d);
             }
             return;
         }
@@ -696,7 +650,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         case MI_T2_BC: {
             MCond cc = ins->ops[2].u.cond;
             fprintf(out, "\tcmp %s, %s\n", gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg));
-            fprintf(out, "\tb%s.w %sF%u_B%u\n", cond_str(cc), lp, mf->fn_index,
+            fprintf(out, "\tb%s.w %sF%u_B%u\n", pir_asm_arm32_cond_str(cc), lp, mf->fn_index,
                     redir_blk(ctx, ins->ops[3].u.block_id));
             return;
         }
@@ -710,7 +664,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
 
         case MI_T2_CALL:
             fputs("\tbl ", out);
-            pir_asm_emit_sym(out, target, ins->ops[0].u.sym.name, NULL, t2_needs_sym_quote);
+            pir_asm_emit_sym(out, target, ins->ops[0].u.sym.name, NULL, pir_asm_arm32_needs_sym_quote);
             fputc('\n', out);
             return;
 
@@ -764,18 +718,10 @@ static bool t2_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
     pir_asm_build_blk_redir(mf, MI_T2_B, &blk_redir, &blk_skip);
     ctx->blk_redir = blk_redir;
 
-    /* ARM ELF requires %function (NOT @function) and .thumb_func right before the label. */
-    pir_asm_emit_section_directive(out, mod, target, mf->pir_fn->section,
-                                   PIR_GSEG_DATA, false, false, true);
-    pir_asm_emit_linkage(out, target, mf->pir_fn->linkage, mf->pir_fn->name, t2_needs_sym_quote);
-    fputs("\t.type ", out);
-    pir_asm_emit_sym(out, target, mf->pir_fn->name, NULL, t2_needs_sym_quote);
-    fputs(", %function\n\t.p2align 1\n\t.thumb_func\n", out);
-    pir_asm_emit_sym(out, target, mf->pir_fn->name, NULL, t2_needs_sym_quote);
-    fputs(":\n\t.cfi_startproc\n", out);
+    pir_asm_emit_func_prologue(out, mod, target, mf, 1u, "%", pir_asm_arm32_needs_sym_quote);
 
     pir_asm_emit_blocks(out, mod, target, mf, blk_redir, blk_skip, MI_T2_B, false, emit_inst, ctx);
-    pir_asm_emit_func_epilogue(out, mod, target, mf, t2_needs_sym_quote);
+    pir_asm_emit_func_epilogue(out, mod, target, mf, pir_asm_arm32_needs_sym_quote);
 
     ctx->blk_redir = NULL;
     free(blk_redir);
@@ -786,7 +732,7 @@ static bool t2_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
 void pir_thumb2_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target) {
     T2AsmCtx *ctx = (T2AsmCtx *)calloc(1u, sizeof(T2AsmCtx));
     if (!ctx) abort();
-    pir_asm_std_emitter_setup(em, &ctx->base, out, target, t2_needs_sym_quote, t2_emit_function);
+    pir_asm_std_emitter_setup(em, &ctx->base, out, target, pir_asm_arm32_needs_sym_quote, t2_emit_function);
     ctx->base.header_prefix = target->caps.has_hw_fp
         ? "@ Generated by pirc (ARM Thumb-2 ARMv7E-M FPv5-D16)\n\t.syntax unified\n\t.arch armv7e-m\n\t.fpu fpv5-d16\n\t.thumb\n"
         : "@ Generated by pirc (ARM Thumb-2 ARMv7-M soft-float)\n\t.syntax unified\n\t.arch armv7-m\n\t.thumb\n";

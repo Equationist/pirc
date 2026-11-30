@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#include "backend/backend.h"
 #include "backend/isel_common.h"
 
 #include <stdlib.h>
@@ -505,10 +506,7 @@ uint32_t pir_isel_resolve_edge_target(MFunc *mf, const PirFunction *fn,
     uint32_t saved = *cur_mblk;
     *cur_mblk = tramp;
     pir_isel_emit_branch_pcopy(mf, fn, tramp, val_vreg, bt, loc, mat_op, mat_ctx);
-    MInst j = minst_make(jmp_op, 0u, loc);
-    j.op_count = 1u;
-    j.ops[0]   = mop_block(dst_mb);
-    PIR_VEC_PUSH(&mf->blocks.data[tramp].insts, j);
+    PIR_VEC_PUSH(&mf->blocks.data[tramp].insts, minst_make_1(jmp_op, 0u, loc, mop_block(dst_mb)));
     mfunc_add_edge(mf, tramp, dst_mb);
     *cur_mblk = saved;
     return tramp;
@@ -538,4 +536,142 @@ void pir_frame_layout_slots_neg(MFunc *mf, uint64_t *cur_depth, int64_t fp_bias,
         }
     }
     *cur_depth = cur;
+}
+
+void pir_frame_emit_rv_add_off(MInstVec *out, uint8_t ptr_w, int64_t simm_min, int64_t simm_max,
+                               MPReg dst, MPReg base, int64_t off, MPReg scratch, uint32_t loc) {
+    if (off == 0) {
+        if (dst != base) {
+            PIR_VEC_PUSH(out, minst_make_2(MI_RV32_MV, ptr_w, loc,
+                                           mop_preg_def(dst), mop_preg_use(base)));
+        }
+        return;
+    }
+    if (off >= simm_min && off <= simm_max) {
+        PIR_VEC_PUSH(out, minst_make_3(MI_RV32_ADDI, ptr_w, loc,
+                                       mop_preg_def(dst), mop_preg_use(base), mop_imm(off)));
+        return;
+    }
+    PIR_VEC_PUSH(out, minst_make_2(MI_RV32_LI, ptr_w, loc, mop_preg_def(scratch), mop_imm(off)));
+    PIR_VEC_PUSH(out, minst_make_3(MI_RV32_ADD, ptr_w, loc,
+                                   mop_preg_def(dst), mop_preg_use(base), mop_preg_use(scratch)));
+}
+
+void pir_frame_emit_rv_mem_off(MInstVec *out, uint8_t ptr_w, int64_t simm_min, int64_t simm_max,
+                               bool is_load, bool is_fp, MPReg reg, MPReg base, int64_t off,
+                               uint8_t width, MPReg addr_scratch, uint32_t loc) {
+    MOpcode op = is_load ? (is_fp ? MI_RV32_FLD : MI_RV32_LD)
+                         : (is_fp ? MI_RV32_FST : MI_RV32_ST);
+    uint8_t mw = (ptr_w == 8u) ? (is_fp ? ((width == 4u) ? 4u : 8u) : 8u) : width;
+    bool mark_signed = (ptr_w == 8u);
+    if (off >= simm_min && off <= simm_max) {
+        MInst m = minst_make_3(op, mw, loc,
+                               is_load ? mop_preg_def(reg) : mop_preg_use(reg),
+                               mop_preg_use(base), mop_imm(off));
+        if (mark_signed) m.is_signed = true;
+        PIR_VEC_PUSH(out, m);
+        return;
+    }
+    MPReg addr = (ptr_w == 8u && is_load && !is_fp && reg != base) ? reg : addr_scratch;
+    pir_frame_emit_rv_add_off(out, ptr_w, simm_min, simm_max, addr, base, off, addr, loc);
+    MInst m = minst_make_3(op, mw, loc,
+                           is_load ? mop_preg_def(reg) : mop_preg_use(reg),
+                           mop_preg_use(addr), mop_imm(0));
+    if (mark_signed) m.is_signed = true;
+    PIR_VEC_PUSH(out, m);
+}
+
+static void sparc_emit_slot_mem(MInstVec *out, bool is_load, uint8_t ptr_w,
+                                MPReg reg, MPReg base, int64_t off, uint8_t w, uint32_t loc) {
+    bool is_fp = (reg >= 32u && reg < 64u);
+    if (is_fp) {
+        PIR_VEC_PUSH(out, minst_make_3(is_load ? MI_T2_VLD : MI_T2_VST, (w == 8u) ? 8u : 4u, loc,
+                                       is_load ? mop_preg_def(reg) : mop_preg_use(reg),
+                                       mop_preg_use(base), mop_imm(off)));
+        return;
+    }
+    uint8_t mw = (w == 1u || w == 2u || w == 4u || (ptr_w == 8u && w == 8u)) ? w : ptr_w;
+    MInst m = minst_make_3(is_load ? MI_T2_LD : MI_T2_ST, mw, loc,
+                           is_load ? mop_preg_def(reg) : mop_preg_use(reg),
+                           mop_preg_use(base), mop_imm(off));
+    if (is_load) m.is_signed = false;
+    PIR_VEC_PUSH(out, m);
+}
+
+bool pir_frame_lower_sparc(MFunc *mf, bool is_64) {
+    const uint8_t  ptr_w        = is_64 ? 8u : 4u;
+    const int64_t  stack_bias   = is_64 ? 2047 : 0;
+    const uint32_t max_align    = is_64 ? 16u : 8u;
+    const uint64_t out_hdr      = is_64 ? 176u : 92u;
+    const uint64_t min_out_area = is_64 ? 176u : 96u;
+    const int64_t  inarg_base   = stack_bias + (is_64 ? 128 : 68);
+    const int64_t  outarg_base  = stack_bias + (int64_t)out_hdr;
+
+    uint64_t cur = 8u;
+    pir_frame_layout_slots_neg(mf, &cur, stack_bias, ptr_w, max_align, 0u);
+    uint64_t local_sz = pir_frame_align_up_u64(cur, 16u);
+    uint64_t out_area = pir_frame_align_up_u64(out_hdr + mf->max_out_args_bytes, 16u);
+    if (out_area < min_out_area) out_area = min_out_area;
+    uint64_t frame_sz = pir_frame_align_up_u64(out_area + local_sz, 16u);
+    mf->local_frame_size = frame_sz;
+
+    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+        MBlock *blk = &mf->blocks.data[b];
+        MInstVec out = {0};
+
+        if (b == 0u) {
+            MInst sv = minst_make_1(MI_T2_PUSH, ptr_w, 0u, mop_imm(-(int64_t)frame_sz));
+            sv.aux_id = 1u;
+            PIR_VEC_PUSH(&out, sv);
+            if (mf->is_variadic) {
+                for (uint32_t r = 0u; r < 6u; ++r) {
+                    sparc_emit_slot_mem(&out, false, ptr_w, SPARC_I(r), SPARC_FP_REG,
+                                        inarg_base + (int64_t)(r * (uint32_t)ptr_w), ptr_w, 0u);
+                }
+            }
+        }
+
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            MInst ins = blk->insts.data[j];
+            uint32_t loc = ins.loc_idx;
+
+            if (ins.op == MI_COPY) {
+                MPReg d = ins.ops[0].u.preg, s = ins.ops[1].u.preg;
+                if (d != s) {
+                    bool is_fp = (d >= 32u && d < 64u);
+                    PIR_VEC_PUSH(&out, minst_make_2(is_fp ? MI_T2_VMOV_F : MI_T2_MOV,
+                                                    is_fp ? ((ins.width == 8u) ? 8u : 4u) : ptr_w,
+                                                    loc, mop_preg_def(d), mop_preg_use(s)));
+                }
+            } else if (ins.op == MI_LOAD_SLOT || ins.op == MI_STORE_SLOT) {
+                int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset;
+                sparc_emit_slot_mem(&out, ins.op == MI_LOAD_SLOT, ptr_w,
+                                    ins.ops[0].u.preg, SPARC_FP_REG, off, ins.width, loc);
+            } else if (ins.op == MI_FRAME_ADDR) {
+                int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset + ins.ops[2].u.imm;
+                PIR_VEC_PUSH(&out, minst_make_3(MI_T2_ADDI, ptr_w, loc,
+                                                mop_preg_def(ins.ops[0].u.preg),
+                                                mop_preg_use(SPARC_FP_REG), mop_imm(off)));
+            } else if (ins.op == MI_LOAD_INARG) {
+                sparc_emit_slot_mem(&out, true, ptr_w, ins.ops[0].u.preg, SPARC_FP_REG,
+                                    inarg_base + ins.ops[1].u.imm, ins.width, loc);
+            } else if (ins.op == MI_STORE_OUTARG) {
+                sparc_emit_slot_mem(&out, false, ptr_w, ins.ops[0].u.preg, SPARC_SP,
+                                    outarg_base + ins.ops[1].u.imm, ins.width, loc);
+            } else if (ins.op == MI_T2_ADJ_SP && ins.op_count == 3u) {
+                ins.aux_id = (uint32_t)(stack_bias + (int64_t)out_area);
+                PIR_VEC_PUSH(&out, ins);
+            } else if (ins.op == MI_VA_START) {
+                int64_t va_off = inarg_base + (int64_t)mf->va_fixed_stack_bytes;
+                PIR_VEC_PUSH(&out, minst_make_2(MI_VA_START, ptr_w, loc,
+                                                mop_preg_use(ins.ops[0].u.preg), mop_imm(va_off)));
+            } else {
+                PIR_VEC_PUSH(&out, ins);
+            }
+        }
+
+        PIR_VEC_FREE(&blk->insts);
+        blk->insts = out;
+    }
+    return true;
 }

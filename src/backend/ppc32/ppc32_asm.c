@@ -36,47 +36,16 @@ static unsigned fp_num(MPReg p) {
     return (unsigned)(ppc_reg_num(p) & 31u);
 }
 
-static bool ppc32_needs_sym_quote(const char *s) {
-    /* PowerPC ELF uses bare numeric registers (0..31), so register-like names
-     * (r0..r31, f0..f31, cr0..cr7, sp, lr, ctr, xer) are valid bare symbols. */
-    (void)s;
-    return false;
-}
-
-static bool ppc32_sym_requires_alias(const char *s) {
-    if (!s || !s[0]) return true;
-    unsigned char c0 = (unsigned char)s[0];
-    if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_')) {
-        return true;
-    }
-    for (const char *p = s; *p; ++p) {
-        unsigned char c = (unsigned char)*p;
-        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-              (c >= '0' && c <= '9') || c == '_' || c == '.')) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static void ppc32_emit_sym(FILE *out, const PirTargetSpec *target, const char *name) {
-    pir_asm_emit_sym(out, target, name, NULL, ppc32_needs_sym_quote);
+    pir_asm_emit_sym(out, target, name, NULL, NULL);
 }
 
 /* LLVM-MC's PowerPC parser rejects quoted string symbols inside instruction
  * operands (lis @ha / addi @l / addis @tprel@ha / bl). For any non-bare symbol
  * name, emit a local .set alias right before the instruction and reference it. */
 static void ppc32_prepare_op_sym(PpcAsmCtx *ctx, const char *name, char *alias_buf, size_t alias_sz) {
-    if (!ppc32_sym_requires_alias(name)) {
-        alias_buf[0] = '\0';
-        return;
-    }
-    uint32_t seq = ctx->local_seq++;
-    const char *lp = pir_asm_lbl_pfx(ctx->base.target);
-    snprintf(alias_buf, alias_sz, "%sPS%u", lp, seq);
-    fprintf(ctx->base.out, "\t.set %s, ", alias_buf);
-    ppc32_emit_sym(ctx->base.out, ctx->base.target, name);
-    fputc('\n', ctx->base.out);
+    pir_asm_ppc_prepare_op_sym(ctx->base.out, ctx->base.target, name, "PS",
+                               &ctx->local_seq, alias_buf, alias_sz);
 }
 
 static void emit_li_imm(FILE *out, unsigned rd, int32_t v) {
@@ -94,28 +63,8 @@ static void emit_li_imm(FILE *out, unsigned rd, int32_t v) {
 }
 
 static void emit_bc(PpcAsmCtx *ctx, const MFunc *mf, MCond c, uint32_t dst_blk) {
-    static const struct { const char *mn; const char *inv; } TBL[16] = {
-        [MCOND_EQ] = { "beq", "bne" }, [MCOND_NE] = { "bne", "beq" },
-        [MCOND_LT] = { "blt", "bge" }, [MCOND_CC] = { "blt", "bge" }, [MCOND_MI] = { "blt", "bge" },
-        [MCOND_GE] = { "bge", "blt" }, [MCOND_CS] = { "bge", "blt" }, [MCOND_PL] = { "bge", "blt" },
-        [MCOND_GT] = { "bgt", "ble" }, [MCOND_HI] = { "bgt", "ble" },
-        [MCOND_LE] = { "ble", "bgt" }, [MCOND_LS] = { "ble", "bgt" },
-        [MCOND_VS] = { "bun", "bnu" }, [MCOND_P]  = { "bun", "bnu" },
-        [MCOND_VC] = { "bnu", "bun" }, [MCOND_NP] = { "bnu", "bun" }
-    };
-    FILE *out = ctx->base.out;
-    const char *lp = pir_asm_lbl_pfx(ctx->base.target);
-    unsigned idx = (unsigned)c;
-    const char *mn  = (idx < 16u && TBL[idx].mn) ? TBL[idx].mn  : "beq";
-    const char *inv = (idx < 16u && TBL[idx].mn) ? TBL[idx].inv : "bne";
-    if (ctx->need_branch_relax) {
-        uint32_t seq = ctx->local_seq++;
-        fprintf(out, "\t%s %sBRX%u\n", inv, lp, seq);
-        fprintf(out, "\tb %sBB%u_%u\n", lp, mf->fn_index, dst_blk);
-        fprintf(out, "%sBRX%u:\n", lp, seq);
-    } else {
-        fprintf(out, "\t%s %sBB%u_%u\n", mn, lp, mf->fn_index, dst_blk);
-    }
+    pir_asm_ppc_emit_bc(ctx->base.out, ctx->base.target, mf->fn_index,
+                        c, dst_blk, ctx->need_branch_relax, &ctx->local_seq);
 }
 
 static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
@@ -599,10 +548,10 @@ static bool ppc32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
     pir_asm_build_blk_redir(mf, MI_PPC_B, &blk_redir, &blk_skip);
     ctx->blk_redir = blk_redir;
 
-    pir_asm_emit_func_prologue(out, mod, target, mf, 2u, "@", ppc32_needs_sym_quote);
+    pir_asm_emit_func_prologue(out, mod, target, mf, 2u, "@", NULL);
     pir_asm_emit_blocks(out, mod, target, mf, blk_redir, blk_skip, MI_PPC_B, true, emit_inst, ctx);
     pir_asm_emit_jtables(out, target, mf, blk_redir);
-    pir_asm_emit_func_epilogue(out, mod, target, mf, ppc32_needs_sym_quote);
+    pir_asm_emit_func_epilogue(out, mod, target, mf, NULL);
     pir_asm_emit_const_pool(out, target, mf->fn_index, &ctx->cpool, "FC", ".quad");
     pir_const_pool_free(&ctx->cpool);
 
@@ -615,6 +564,6 @@ static bool ppc32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
 void pir_ppc32_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target) {
     PpcAsmCtx *ctx = (PpcAsmCtx *)calloc(1u, sizeof(PpcAsmCtx));
     if (!ctx) abort();
-    pir_asm_std_emitter_setup(em, &ctx->base, out, target, ppc32_needs_sym_quote, ppc32_emit_function);
+    pir_asm_std_emitter_setup(em, &ctx->base, out, target, NULL, ppc32_emit_function);
     ctx->base.header_emit_text_sec = true;
 }

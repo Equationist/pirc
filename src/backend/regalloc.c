@@ -1262,25 +1262,19 @@ static void emit_mov_imm64(const ArchRegDesc *desc, MInstVec *out, MPReg dst, ui
             case IMM_LOAD_A64:
                 break;
         }
-        MInst m = minst_make(desc->imm_op, inst_w, loc);
-        m.op_count = 2u;
-        m.ops[0]   = mop_preg_def(dst);
-        m.ops[1]   = mop_imm(imm_val);
-        PIR_VEC_PUSH(out, m);
+        PIR_VEC_PUSH(out, minst_make_2(desc->imm_op, inst_w, loc, mop_preg_def(dst), mop_imm(imm_val)));
         return;
     }
     if (width <= 4u) {
         val &= 0xFFFFFFFFu;
         uint16_t lo = (uint16_t)(val & 0xFFFFu);
         uint16_t hi = (uint16_t)((val >> 16u) & 0xFFFFu);
-        MInst m = minst_make(MI_A64_MOVZ, 4u, loc);
+        MInst m = minst_make_2(MI_A64_MOVZ, 4u, loc, mop_preg_def(dst), mop_imm(lo));
         m.aux_width = 0u;
-        m.op_count = 2u; m.ops[0] = mop_preg_def(dst); m.ops[1] = mop_imm(lo);
         PIR_VEC_PUSH(out, m);
         if (hi != 0u) {
-            MInst k = minst_make(MI_A64_MOVK, 4u, loc);
+            MInst k = minst_make_2(MI_A64_MOVK, 4u, loc, mop_preg_defuse(dst), mop_imm(hi));
             k.aux_width = 16u;
-            k.op_count = 2u; k.ops[0] = mop_preg_defuse(dst); k.ops[1] = mop_imm(hi);
             PIR_VEC_PUSH(out, k);
         }
         return;
@@ -1308,9 +1302,8 @@ static void emit_mov_imm64(const ArchRegDesc *desc, MInstVec *out, MPReg dst, ui
                 PIR_VEC_PUSH(out, m);
                 first = false;
             } else {
-                MInst k = minst_make(MI_A64_MOVK, 8u, loc);
+                MInst k = minst_make_2(MI_A64_MOVK, 8u, loc, mop_preg_defuse(dst), mop_imm(chunks[i]));
                 k.aux_width = (uint8_t)(i * 16u);
-                k.op_count = 2u; k.ops[0] = mop_preg_defuse(dst); k.ops[1] = mop_imm(chunks[i]);
                 PIR_VEC_PUSH(out, k);
             }
         }
@@ -1318,15 +1311,13 @@ static void emit_mov_imm64(const ArchRegDesc *desc, MInstVec *out, MPReg dst, ui
         for (uint32_t i = 0u; i < 4u; ++i) {
             if (chunks[i] == 0u && !(first && i == 3u)) continue;
             if (first) {
-                MInst m = minst_make(MI_A64_MOVZ, 8u, loc);
+                MInst m = minst_make_2(MI_A64_MOVZ, 8u, loc, mop_preg_def(dst), mop_imm(chunks[i]));
                 m.aux_width = (uint8_t)(i * 16u);
-                m.op_count = 2u; m.ops[0] = mop_preg_def(dst); m.ops[1] = mop_imm(chunks[i]);
                 PIR_VEC_PUSH(out, m);
                 first = false;
             } else {
-                MInst k = minst_make(MI_A64_MOVK, 8u, loc);
+                MInst k = minst_make_2(MI_A64_MOVK, 8u, loc, mop_preg_defuse(dst), mop_imm(chunks[i]));
                 k.aux_width = (uint8_t)(i * 16u);
-                k.op_count = 2u; k.ops[0] = mop_preg_defuse(dst); k.ops[1] = mop_imm(chunks[i]);
                 PIR_VEC_PUSH(out, k);
             }
         }
@@ -1338,32 +1329,16 @@ static void emit_pcloc_move(MInstVec *out, PCLoc dst, PCLoc src,
     if (pcloc_eq(dst, src)) return;
     uint8_t w = dst.byte_size;
     if (dst.kind == PC_LOC_REG && src.kind == PC_LOC_REG) {
-        MInst c = minst_make(MI_COPY, w, loc);
-        c.op_count = 2u;
-        c.ops[0] = mop_preg_def(dst.preg);
-        c.ops[1] = mop_preg_use(src.preg);
-        PIR_VEC_PUSH(out, c);
+        PIR_VEC_PUSH(out, minst_make_2(MI_COPY, w, loc, mop_preg_def(dst.preg), mop_preg_use(src.preg)));
     } else if (dst.kind == PC_LOC_REG && src.kind == PC_LOC_SLOT) {
-        MInst ld = minst_make(MI_LOAD_SLOT, w, loc);
-        ld.op_count = 2u;
-        ld.ops[0] = mop_preg_def(dst.preg);
-        ld.ops[1] = mop_slot(src.slot_id);
-        PIR_VEC_PUSH(out, ld);
+        PIR_VEC_PUSH(out, minst_make_2(MI_LOAD_SLOT, w, loc, mop_preg_def(dst.preg), mop_slot(src.slot_id)));
     } else if (dst.kind == PC_LOC_SLOT && src.kind == PC_LOC_REG) {
-        MInst st = minst_make(MI_STORE_SLOT, w, loc);
-        st.op_count = 2u;
-        st.ops[0] = mop_preg_use(src.preg);
-        st.ops[1] = mop_slot(dst.slot_id);
-        PIR_VEC_PUSH(out, st);
+        PIR_VEC_PUSH(out, minst_make_2(MI_STORE_SLOT, w, loc, mop_preg_use(src.preg), mop_slot(dst.slot_id)));
     } else {
         /* Slot -> Slot via second scratch register (never clobbers cycle-breaker tmp!) */
         MPReg tmp = (dst.rclass == MREG_CLASS_GP) ? slot_tmp_gp : slot_tmp_fp;
-        MInst ld = minst_make(MI_LOAD_SLOT, w, loc);
-        ld.op_count = 2u; ld.ops[0] = mop_preg_def(tmp); ld.ops[1] = mop_slot(src.slot_id);
-        PIR_VEC_PUSH(out, ld);
-        MInst st = minst_make(MI_STORE_SLOT, w, loc);
-        st.op_count = 2u; st.ops[0] = mop_preg_use(tmp); st.ops[1] = mop_slot(dst.slot_id);
-        PIR_VEC_PUSH(out, st);
+        PIR_VEC_PUSH(out, minst_make_2(MI_LOAD_SLOT, w, loc, mop_preg_def(tmp), mop_slot(src.slot_id)));
+        PIR_VEC_PUSH(out, minst_make_2(MI_STORE_SLOT, w, loc, mop_preg_use(tmp), mop_slot(dst.slot_id)));
     }
 }
 
@@ -1447,9 +1422,8 @@ static void lower_pcopy_bundle(const MFunc *mf, const ArchRegDesc *desc,
             MPReg target_reg = (d.kind == PC_LOC_REG) ? d.preg : cyc_gp;
             emit_mov_imm64(desc, out, target_reg, bits, d.byte_size, loc);
             if (d.kind == PC_LOC_SLOT) {
-                MInst st = minst_make(MI_STORE_SLOT, d.byte_size, loc);
-                st.op_count = 2u; st.ops[0] = mop_preg_use(target_reg); st.ops[1] = mop_slot(d.slot_id);
-                PIR_VEC_PUSH(out, st);
+                PIR_VEC_PUSH(out, minst_make_2(MI_STORE_SLOT, d.byte_size, loc,
+                    mop_preg_use(target_reg), mop_slot(d.slot_id)));
             }
         } else {
             /* Float scalar immediate (f32 or f64) */
@@ -1457,20 +1431,17 @@ static void lower_pcopy_bundle(const MFunc *mf, const ArchRegDesc *desc,
             bool use_direct = (desc->fp_imm_kind == FP_IMM_DIRECT) ||
                               (desc->fp_imm_kind == FP_IMM_DIRECT_F64_ONLY && d.byte_size == 8u);
             if (use_direct) {
-                MInst lf = minst_make(desc->fp_imm_op, d.byte_size, loc);
-                lf.op_count = 2u; lf.ops[0] = mop_preg_def(fp_t); lf.ops[1] = mop_imm((int64_t)bits);
-                PIR_VEC_PUSH(out, lf);
+                PIR_VEC_PUSH(out, minst_make_2(desc->fp_imm_op, d.byte_size, loc,
+                    mop_preg_def(fp_t), mop_imm((int64_t)bits)));
             } else {
                 MPReg gp_t = cyc_gp;
                 emit_mov_imm64(desc, out, gp_t, bits, d.byte_size, loc);
-                MInst fm = minst_make(desc->g2f_op, d.byte_size, loc);
-                fm.op_count = 2u; fm.ops[0] = mop_preg_def(fp_t); fm.ops[1] = mop_preg_use(gp_t);
-                PIR_VEC_PUSH(out, fm);
+                PIR_VEC_PUSH(out, minst_make_2(desc->g2f_op, d.byte_size, loc,
+                    mop_preg_def(fp_t), mop_preg_use(gp_t)));
             }
             if (d.kind == PC_LOC_SLOT) {
-                MInst st = minst_make(MI_STORE_SLOT, d.byte_size, loc);
-                st.op_count = 2u; st.ops[0] = mop_preg_use(fp_t); st.ops[1] = mop_slot(d.slot_id);
-                PIR_VEC_PUSH(out, st);
+                PIR_VEC_PUSH(out, minst_make_2(MI_STORE_SLOT, d.byte_size, loc,
+                    mop_preg_use(fp_t), mop_slot(d.slot_id)));
             }
         }
     }
@@ -1605,11 +1576,8 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc, PirDiag *diag) {
             for (uint32_t m = 0u; m < nmapped; ++m) {
                 const MVRegInfo *vi = &mf->vregs.data[mapped_v[m]];
                 if (mapped_need_load[m] && vi->rclass == MREG_CLASS_FP) {
-                    MInst ld = minst_make(MI_LOAD_SLOT, vi->byte_size, ins.loc_idx);
-                    ld.op_count = 2u;
-                    ld.ops[0] = mop_preg_def(mapped_p[m]);
-                    ld.ops[1] = mop_slot((uint32_t)vi->spill_slot);
-                    PIR_VEC_PUSH(&out, ld);
+                    PIR_VEC_PUSH(&out, minst_make_2(MI_LOAD_SLOT, vi->byte_size, ins.loc_idx,
+                        mop_preg_def(mapped_p[m]), mop_slot((uint32_t)vi->spill_slot)));
                 }
             }
             for (uint32_t phase = 0u; phase < 2u; ++phase) {
@@ -1618,11 +1586,8 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc, PirDiag *diag) {
                     if (!mapped_need_load[m] || vi->rclass != MREG_CLASS_GP) continue;
                     bool is_addr_tmp = (mapped_p[m] == addr_tmp_gp);
                     if ((phase == 1u) != is_addr_tmp) continue;
-                    MInst ld = minst_make(MI_LOAD_SLOT, vi->byte_size, ins.loc_idx);
-                    ld.op_count = 2u;
-                    ld.ops[0] = mop_preg_def(mapped_p[m]);
-                    ld.ops[1] = mop_slot((uint32_t)vi->spill_slot);
-                    PIR_VEC_PUSH(&out, ld);
+                    PIR_VEC_PUSH(&out, minst_make_2(MI_LOAD_SLOT, vi->byte_size, ins.loc_idx,
+                        mop_preg_def(mapped_p[m]), mop_slot((uint32_t)vi->spill_slot)));
                 }
             }
 
@@ -1641,21 +1606,15 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc, PirDiag *diag) {
                     if (!mapped_need_store[m] || vi->rclass != MREG_CLASS_GP) continue;
                     bool is_addr_tmp = (mapped_p[m] == addr_tmp_gp);
                     if ((phase == 0u) != is_addr_tmp) continue;
-                    MInst st = minst_make(MI_STORE_SLOT, vi->byte_size, ins.loc_idx);
-                    st.op_count = 2u;
-                    st.ops[0] = mop_preg_use(mapped_p[m]);
-                    st.ops[1] = mop_slot((uint32_t)vi->spill_slot);
-                    PIR_VEC_PUSH(&out, st);
+                    PIR_VEC_PUSH(&out, minst_make_2(MI_STORE_SLOT, vi->byte_size, ins.loc_idx,
+                        mop_preg_use(mapped_p[m]), mop_slot((uint32_t)vi->spill_slot)));
                 }
             }
             for (uint32_t m = 0u; m < nmapped; ++m) {
                 const MVRegInfo *vi = &mf->vregs.data[mapped_v[m]];
                 if (mapped_need_store[m] && vi->rclass == MREG_CLASS_FP) {
-                    MInst st = minst_make(MI_STORE_SLOT, vi->byte_size, ins.loc_idx);
-                    st.op_count = 2u;
-                    st.ops[0] = mop_preg_use(mapped_p[m]);
-                    st.ops[1] = mop_slot((uint32_t)vi->spill_slot);
-                    PIR_VEC_PUSH(&out, st);
+                    PIR_VEC_PUSH(&out, minst_make_2(MI_STORE_SLOT, vi->byte_size, ins.loc_idx,
+                        mop_preg_use(mapped_p[m]), mop_slot((uint32_t)vi->spill_slot)));
                 }
             }
         }

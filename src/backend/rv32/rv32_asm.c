@@ -50,42 +50,8 @@ static const char *fp_name(MPReg p) {
     return RV32_FP_NAMES[rv32_reg_num(p) & 31u];
 }
 
-static bool rv32_needs_sym_quote(const char *s) {
-    if (!s || !s[0]) return true;
-    if (strcmp(s, "fp") == 0) return true;
-    for (uint32_t i = 0u; i < 32u; ++i) {
-        if (strcmp(s, RV32_GP_NAMES[i]) == 0 || strcmp(s, RV32_FP_NAMES[i]) == 0) {
-            return true;
-        }
-    }
-    if ((s[0] == 'x' || s[0] == 'f') && s[1] >= '0' && s[1] <= '9') {
-        if (s[2] == '\0') return true;
-        if (s[2] >= '0' && s[2] <= '9' && s[3] == '\0') {
-            uint32_t v = (uint32_t)(s[1] - '0') * 10u + (uint32_t)(s[2] - '0');
-            return v <= 31u && s[1] != '0';
-        }
-    }
-    return false;
-}
-
-static bool rv32_is_bare_call_sym(const char *s) {
-    if (!s || !s[0]) return false;
-    unsigned char c0 = (unsigned char)s[0];
-    if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_' || c0 == '.')) {
-        return false;
-    }
-    for (const char *p = s + 1; *p; ++p) {
-        unsigned char c = (unsigned char)*p;
-        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-              (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '$')) {
-            return false;
-        }
-    }
-    return true;
-}
-
 static void rv32_emit_sym(FILE *out, const PirTargetSpec *target, const char *name) {
-    pir_asm_emit_sym(out, target, name, NULL, rv32_needs_sym_quote);
+    pir_asm_emit_sym(out, target, name, NULL, pir_asm_rv_needs_sym_quote);
 }
 
 static uint32_t add_f64_const(Rv32AsmCtx *ctx, uint64_t bits) {
@@ -476,7 +442,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
 
         case MI_RV32_CALL: {
             const char *cname = ins->ops[0].u.sym.name;
-            if (rv32_is_bare_call_sym(cname)) {
+            if ((!pir_asm_rv_needs_sym_quote(cname) && pir_asm_is_bare_ident(cname, true, true))) {
                 fprintf(out, "\tcall %s\n", cname);
             } else {
                 uint32_t seq = ctx->local_seq++;
@@ -551,10 +517,10 @@ static bool rv32_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
     pir_asm_build_blk_redir(mf, MI_RV32_J, &blk_redir, &blk_skip);
     ctx->blk_redir = blk_redir;
 
-    pir_asm_emit_func_prologue(out, mod, target, mf, 2u, "@", rv32_needs_sym_quote);
+    pir_asm_emit_func_prologue(out, mod, target, mf, 2u, "@", pir_asm_rv_needs_sym_quote);
     pir_asm_emit_blocks(out, mod, target, mf, blk_redir, blk_skip, MI_RV32_J, true, emit_inst, ctx);
     pir_asm_emit_jtables(out, target, mf, blk_redir);
-    pir_asm_emit_func_epilogue(out, mod, target, mf, rv32_needs_sym_quote);
+    pir_asm_emit_func_epilogue(out, mod, target, mf, pir_asm_rv_needs_sym_quote);
     pir_asm_emit_const_pool(out, target, mf->fn_index, &ctx->f64_pool, "FC", ".quad");
     pir_const_pool_free(&ctx->f64_pool);
 
@@ -567,6 +533,6 @@ static bool rv32_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
 void pir_rv32_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target) {
     Rv32AsmCtx *ctx = (Rv32AsmCtx *)calloc(1u, sizeof(Rv32AsmCtx));
     if (!ctx) abort();
-    pir_asm_std_emitter_setup(em, &ctx->base, out, target, rv32_needs_sym_quote, rv32_emit_function);
+    pir_asm_std_emitter_setup(em, &ctx->base, out, target, pir_asm_rv_needs_sym_quote, rv32_emit_function);
     ctx->base.header_emit_text_sec = true;
 }

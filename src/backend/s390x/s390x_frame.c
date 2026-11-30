@@ -31,32 +31,24 @@
 
 static void emit_slot_load(MInstVec *out, MPReg dst, MPReg base, int64_t off, uint8_t w, uint32_t loc) {
     if (s390_is_fp_preg(dst)) {
-        MInst ld = minst_make(MI_T2_VLD, (w == 8u) ? 8u : 4u, loc);
-        ld.op_count = 3u;
-        ld.ops[0] = mop_preg_def(dst); ld.ops[1] = mop_preg_use(base); ld.ops[2] = mop_imm(off);
-        PIR_VEC_PUSH(out, ld);
+        PIR_VEC_PUSH(out, minst_make_3(MI_T2_VLD, (w == 8u) ? 8u : 4u, loc,
+            mop_preg_def(dst), mop_preg_use(base), mop_imm(off)));
     } else {
         uint8_t lw = (w == 1u || w == 2u || w == 4u || w == 8u) ? w : 8u;
-        MInst ld = minst_make(MI_T2_LD, lw, loc);
+        MInst ld = minst_make_3(MI_T2_LD, lw, loc, mop_preg_def(dst), mop_preg_use(base), mop_imm(off));
         ld.is_signed = false;
-        ld.op_count  = 3u;
-        ld.ops[0] = mop_preg_def(dst); ld.ops[1] = mop_preg_use(base); ld.ops[2] = mop_imm(off);
         PIR_VEC_PUSH(out, ld);
     }
 }
 
 static void emit_slot_store(MInstVec *out, MPReg src, MPReg base, int64_t off, uint8_t w, uint32_t loc) {
     if (s390_is_fp_preg(src)) {
-        MInst st = minst_make(MI_T2_VST, (w == 8u) ? 8u : 4u, loc);
-        st.op_count = 3u;
-        st.ops[0] = mop_preg_use(src); st.ops[1] = mop_preg_use(base); st.ops[2] = mop_imm(off);
-        PIR_VEC_PUSH(out, st);
+        PIR_VEC_PUSH(out, minst_make_3(MI_T2_VST, (w == 8u) ? 8u : 4u, loc,
+            mop_preg_use(src), mop_preg_use(base), mop_imm(off)));
     } else {
         uint8_t sw = (w == 1u || w == 2u || w == 4u || w == 8u) ? w : 8u;
-        MInst st = minst_make(MI_T2_ST, sw, loc);
-        st.op_count = 3u;
-        st.ops[0] = mop_preg_use(src); st.ops[1] = mop_preg_use(base); st.ops[2] = mop_imm(off);
-        PIR_VEC_PUSH(out, st);
+        PIR_VEC_PUSH(out, minst_make_3(MI_T2_ST, sw, loc,
+            mop_preg_use(src), mop_preg_use(base), mop_imm(off)));
     }
 }
 
@@ -107,10 +99,8 @@ bool pir_s390x_frame_lower(MFunc *mf, PirDiag *diag) {
         if (b == 0u) {
             /* Prologue pseudo: saves %r6..%r15 (or %r2..%r15 + %f0,%f2,%f4,%f6 if variadic)
              * into caller's 160B save area, sets %r11 = %r15, allocates frame_sz, writes backchain. */
-            MInst pro = minst_make(MI_T2_PUSH, 8u, 0u);
+            MInst pro = minst_make_1(MI_T2_PUSH, 8u, 0u, mop_imm((int64_t)frame_sz));
             pro.aux_id   = mf->is_variadic ? 1u : 0u;
-            pro.op_count = 1u;
-            pro.ops[0]   = mop_imm((int64_t)frame_sz);
             PIR_VEC_PUSH(&out, pro);
 
             for (uint32_t r = 8u; r <= 15u; ++r) {
@@ -129,9 +119,8 @@ bool pir_s390x_frame_lower(MFunc *mf, PirDiag *diag) {
                 MPReg s = ins.ops[1].u.preg;
                 if (d != s) {
                     MOpcode op = s390_is_fp_preg(d) ? MI_T2_VMOV_F : MI_T2_MOV;
-                    MInst mv = minst_make(op, s390_is_fp_preg(d) ? (ins.width == 8u ? 8u : 4u) : 8u, loc);
-                    mv.op_count = 2u; mv.ops[0] = mop_preg_def(d); mv.ops[1] = mop_preg_use(s);
-                    PIR_VEC_PUSH(&out, mv);
+                    PIR_VEC_PUSH(&out, minst_make_2(op, s390_is_fp_preg(d) ? (ins.width == 8u ? 8u : 4u) : 8u, loc,
+                        mop_preg_def(d), mop_preg_use(s)));
                 }
             } else if (ins.op == MI_LOAD_SLOT) {
                 MPReg dst = ins.ops[0].u.preg;
@@ -144,10 +133,8 @@ bool pir_s390x_frame_lower(MFunc *mf, PirDiag *diag) {
             } else if (ins.op == MI_FRAME_ADDR) {
                 MPReg dst = ins.ops[0].u.preg;
                 int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset + ins.ops[2].u.imm;
-                MInst ad = minst_make(MI_T2_ADDI, 8u, loc);
-                ad.op_count = 3u;
-                ad.ops[0] = mop_preg_def(dst); ad.ops[1] = mop_preg_use(S390_FP_REG); ad.ops[2] = mop_imm(off);
-                PIR_VEC_PUSH(&out, ad);
+                PIR_VEC_PUSH(&out, minst_make_3(MI_T2_ADDI, 8u, loc,
+                    mop_preg_def(dst), mop_preg_use(S390_FP_REG), mop_imm(off)));
             } else if (ins.op == MI_LOAD_INARG) {
                 MPReg dst = ins.ops[0].u.preg;
                 int64_t off = 160 + ins.ops[1].u.imm;
@@ -168,13 +155,8 @@ bool pir_s390x_frame_lower(MFunc *mf, PirDiag *diag) {
                  *   @24 void *__reg_save_area = %r11
                  */
                 MPReg ap = ins.ops[0].u.preg;
-                MInst vs = minst_make(MI_VA_START, 8u, loc);
-                vs.op_count = 4u;
-                vs.ops[0]   = mop_preg_use(ap);
-                vs.ops[1]   = mop_imm((int64_t)mf->va_fixed_gp);
-                vs.ops[2]   = mop_imm((int64_t)mf->va_fixed_fp);
-                vs.ops[3]   = mop_imm(160 + (int64_t)mf->va_fixed_stack_bytes);
-                PIR_VEC_PUSH(&out, vs);
+                PIR_VEC_PUSH(&out, minst_make_4(MI_VA_START, 8u, loc,
+                    mop_preg_use(ap), mop_imm((int64_t)mf->va_fixed_gp), mop_imm((int64_t)mf->va_fixed_fp), mop_imm(160 + (int64_t)mf->va_fixed_stack_bytes)));
             } else if (ins.op == MI_T2_RET) {
                 for (uint32_t r = 8u; r <= 15u; ++r) {
                     if ((fp_mask & (1u << r)) != 0u) {

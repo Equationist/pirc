@@ -489,6 +489,9 @@ void pir_asm_emit_func_prologue(FILE *out, const PirModule *mod, const PirTarget
         fprintf(out, ", %sfunction\n", elf_type_pfx);
     }
     fprintf(out, "\t.p2align %u\n", p2align);
+    if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1) {
+        fputs("\t.thumb_func\n", out);
+    }
     pir_asm_emit_sym(out, target, fn->name, NULL, arch_needs_quote);
     fputs(":\n", out);
     if ((mod->files.len > 0u && fmt == PIR_OBJ_MACHO) || mod->dbg_recs.len > 0u) {
@@ -1631,4 +1634,323 @@ bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
 
     free(em.ctx);
     return ok;
+}
+
+/* =========================================================================
+ * Shared Symbol Matching & Sibling-ISA Assembly Helpers
+ * ========================================================================= */
+
+bool pir_asm_strcasecmp(const char *a, const char *b) {
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb) return false;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+bool pir_asm_name_in_list(const char *s, const char *const *list, size_t n, bool ci) {
+    for (size_t i = 0u; i < n; ++i) {
+        if (ci ? pir_asm_strcasecmp(s, list[i]) : (strcmp(s, list[i]) == 0)) return true;
+    }
+    return false;
+}
+
+bool pir_asm_is_bare_ident(const char *s, bool allow_leading_dot, bool allow_dollar) {
+    if (!s || !s[0]) return false;
+    unsigned char c0 = (unsigned char)s[0];
+    if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_' ||
+          (allow_leading_dot && c0 == '.'))) {
+        return false;
+    }
+    for (const char *p = s + 1; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '.' ||
+              (allow_dollar && c == '$'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool pir_asm_quote_leading_dot(const char *name) {
+    return name && name[0] == '.';
+}
+
+static bool match_reg_num_range(const char *s, uint32_t max_val) {
+    if (s[0] < '0' || s[0] > '9') return false;
+    if (s[1] == '\0') return (uint32_t)(s[0] - '0') <= max_val;
+    if (s[1] >= '0' && s[1] <= '9' && s[2] == '\0') {
+        uint32_t v = (uint32_t)(s[0] - '0') * 10u + (uint32_t)(s[1] - '0');
+        return v <= max_val;
+    }
+    return false;
+}
+
+bool pir_asm_arm32_needs_sym_quote(const char *name) {
+    if (!name || !name[0]) return true;
+    unsigned char c0 = (unsigned char)name[0];
+    if (c0 >= 'A' && c0 <= 'Z') c0 = (unsigned char)(c0 + ('a' - 'A'));
+    if ((c0 == 'r' || c0 == 's' || c0 == 'd' || c0 == 'q') &&
+        match_reg_num_range(name + 1, 31u)) {
+        return true;
+    }
+    static const char *const RESERVED[] = {
+        "sp", "lr", "pc", "ip", "fp", "sl", "sb", "apsr", "fpscr", "primask", "cpsr"
+    };
+    return pir_asm_name_in_list(name, RESERVED, sizeof(RESERVED) / sizeof(RESERVED[0]), true);
+}
+
+const char *pir_asm_arm32_gp_name(uint32_t reg_num) {
+    static const char *const N[16] = {
+        "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7",
+        "r8", "r9", "r10", "r11", "r12", "sp", "lr", "pc"
+    };
+    return N[reg_num & 15u];
+}
+
+const char *pir_asm_arm32_cond_str(MCond c) {
+    static const char *const CC[16] = {
+        [MCOND_EQ] = "eq", [MCOND_NE] = "ne", [MCOND_CS] = "hs", [MCOND_CC] = "lo",
+        [MCOND_MI] = "mi", [MCOND_PL] = "pl", [MCOND_VS] = "vs", [MCOND_VC] = "vc",
+        [MCOND_HI] = "hi", [MCOND_LS] = "ls", [MCOND_GE] = "ge", [MCOND_LT] = "lt",
+        [MCOND_GT] = "gt", [MCOND_LE] = "le", [MCOND_P]  = "vs", [MCOND_NP] = "vc"
+    };
+    return ((unsigned)c < 16u) ? CC[(unsigned)c] : "eq";
+}
+
+void pir_asm_arm32_emit_reg_list(FILE *out, uint32_t mask) {
+    fputc('{', out);
+    bool first = true;
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        if ((mask & (1u << i)) != 0u) {
+            if (!first) fputs(", ", out);
+            fputs(pir_asm_arm32_gp_name(i), out);
+            first = false;
+        }
+    }
+    fputc('}', out);
+}
+
+bool pir_asm_x86_needs_sym_quote(const char *s) {
+    static const char *const RESERVED[] = {
+        "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "rip",
+        "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp", "eip",
+        "ax",  "bx",  "cx",  "dx",  "si",  "di",  "bp",  "sp",  "ip",
+        "al",  "bl",  "cl",  "dl",  "ah",  "bh",  "ch",  "dh",
+        "sil", "dil", "bpl", "spl",
+        "cs",  "ds",  "es",  "fs",  "gs",  "ss",  "st",
+        "eiz", "riz", "rflags", "eflags", "flags", "mxcsr", "ssp", "fpcr", "fpsr",
+        "byte", "word", "dword", "qword", "tbyte", "oword",
+        "mmword", "xmmword", "ymmword", "zmmword", "fword", "xword",
+        "long", "float", "double",
+        "ptr", "offset", "short", "near", "far", "flat", "seg",
+        "not", "and", "or", "xor", "shl", "shr", "mod"
+    };
+    if (!s || !s[0]) return true;
+    if (pir_asm_name_in_list(s, RESERVED, sizeof(RESERVED) / sizeof(RESERVED[0]), true)) {
+        return true;
+    }
+    char lo[16];
+    size_t len = strlen(s);
+    if (len >= sizeof(lo)) return false;
+    for (size_t i = 0u; i <= len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        lo[i] = (char)((c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c);
+    }
+    if (lo[0] == 'r' && lo[1] >= '8' && lo[1] <= '9') {
+        if (len == 2u) return true;
+        if (len == 3u && (lo[2] == 'b' || lo[2] == 'w' || lo[2] == 'd')) return true;
+    }
+    if (lo[0] == 'r' && lo[1] >= '1' && lo[1] <= '3' && lo[2] >= '0' && lo[2] <= '9') {
+        uint32_t rv = (uint32_t)(lo[1] - '0') * 10u + (uint32_t)(lo[2] - '0');
+        if (rv >= 10u && rv <= 31u) {
+            if (len == 3u) return true;
+            if (len == 4u && (lo[3] == 'b' || lo[3] == 'w' || lo[3] == 'd')) return true;
+        }
+    }
+    if ((lo[0] == 'x' || lo[0] == 'y' || lo[0] == 'z') &&
+        lo[1] == 'm' && lo[2] == 'm' && lo[3] >= '0' && lo[3] <= '9') {
+        if (len == 4u) return true;
+        if (len == 5u && lo[4] >= '0' && lo[4] <= '9' && lo[3] != '0') {
+            uint32_t v = (uint32_t)(lo[3] - '0') * 10u + (uint32_t)(lo[4] - '0');
+            if (v <= 31u) return true;
+        }
+    }
+    if (len == 4u && lo[0] == 't' && lo[1] == 'm' && lo[2] == 'm' &&
+        lo[3] >= '0' && lo[3] <= '7') {
+        return true;
+    }
+    if (len == 3u &&
+        ((lo[0] == 'm' && lo[1] == 'm') ||
+         (lo[0] == 's' && lo[1] == 't') ||
+         (lo[0] == 'f' && lo[1] == 'p')) &&
+        lo[2] >= '0' && lo[2] <= '7') {
+        return true;
+    }
+    if (len == 2u && lo[0] == 'k' && lo[1] >= '0' && lo[1] <= '7') return true;
+    if (((lo[0] == 'c' && lo[1] == 'r') ||
+         (lo[0] == 'd' && (lo[1] == 'r' || lo[1] == 'b'))) &&
+        lo[2] >= '0' && lo[2] <= '9') {
+        if (len == 3u) return true;
+        if (len == 4u && lo[2] == '1' && lo[3] >= '0' && lo[3] <= '5') return true;
+    }
+    return false;
+}
+
+const char *pir_asm_x86_cc_str(MCond c) {
+    static const char *const CC[16] = {
+        [MCOND_EQ] = "e",  [MCOND_NE] = "ne", [MCOND_CS] = "ae", [MCOND_CC] = "b",
+        [MCOND_MI] = "s",  [MCOND_PL] = "ns", [MCOND_VS] = "o",  [MCOND_VC] = "no",
+        [MCOND_HI] = "a",  [MCOND_LS] = "be", [MCOND_GE] = "ge", [MCOND_LT] = "l",
+        [MCOND_GT] = "g",  [MCOND_LE] = "le", [MCOND_P]  = "p",  [MCOND_NP] = "np"
+    };
+    return ((unsigned)c < 16u) ? CC[(unsigned)c] : "e";
+}
+
+const char *pir_asm_x86_ptr_qual(uint8_t width) {
+    if (width == 1u)  return "byte ptr";
+    if (width == 2u)  return "word ptr";
+    if (width == 4u)  return "dword ptr";
+    if (width == 8u)  return "qword ptr";
+    if (width == 32u) return "ymmword ptr";
+    return "xmmword ptr";
+}
+
+bool pir_asm_mips_needs_sym_quote(const char *s) {
+    if (!s || !s[0]) return true;
+    static const char *const KW[] = {
+        "zero", "at", "gp", "sp", "fp", "ra",
+        "v0", "v1", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7",
+        "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9",
+        "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8",
+        "k0", "k1"
+    };
+    return pir_asm_name_in_list(s, KW, sizeof(KW) / sizeof(KW[0]), false);
+}
+
+void pir_asm_mips_emit_bcc(FILE *out, const PirTargetSpec *target, uint32_t fn_index,
+                           MCond c, const char *rs1, const char *rs2, uint32_t dst_blk,
+                           bool need_branch_relax, uint32_t *local_seq) {
+    static const struct { const char *slt; bool swap; bool want_ne; } SLT[16] = {
+        [MCOND_LT] = { "slt",  false, true  }, [MCOND_GE] = { "slt",  false, false },
+        [MCOND_GT] = { "slt",  true,  true  }, [MCOND_LE] = { "slt",  true,  false },
+        [MCOND_CC] = { "sltu", false, true  }, [MCOND_CS] = { "sltu", false, false },
+        [MCOND_HI] = { "sltu", true,  true  }, [MCOND_LS] = { "sltu", true,  false }
+    };
+    const char *lp = pir_asm_lbl_pfx(target);
+    unsigned idx = (unsigned)c;
+    const char *a, *b, *mn, *inv;
+    if (idx < 16u && SLT[idx].slt) {
+        fprintf(out, "\t%s $1, %s, %s\n", SLT[idx].slt,
+                SLT[idx].swap ? rs2 : rs1, SLT[idx].swap ? rs1 : rs2);
+        a   = "$1";
+        b   = "$0";
+        mn  = SLT[idx].want_ne ? "bne" : "beq";
+        inv = SLT[idx].want_ne ? "beq" : "bne";
+    } else {
+        a   = rs1;
+        b   = rs2;
+        mn  = (c == MCOND_EQ) ? "beq" : "bne";
+        inv = (c == MCOND_EQ) ? "bne" : "beq";
+    }
+    if (need_branch_relax) {
+        uint32_t seq = (*local_seq)++;
+        fprintf(out, "\t%s %s, %s, %sBRX%u\n\tnop\n", inv, a, b, lp, seq);
+        fprintf(out, "\tj %sBB%u_%u\n\tnop\n", lp, fn_index, dst_blk);
+        fprintf(out, "%sBRX%u:\n", lp, seq);
+    } else {
+        fprintf(out, "\t%s %s, %s, %sBB%u_%u\n\tnop\n", mn, a, b, lp, fn_index, dst_blk);
+    }
+}
+
+bool pir_asm_rv_needs_sym_quote(const char *s) {
+    if (!s || !s[0]) return true;
+    static const char *const RESERVED[] = {
+        "zero", "ra", "sp", "gp", "tp", "fp",
+        "t0", "t1", "t2", "t3", "t4", "t5", "t6",
+        "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11",
+        "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7",
+        "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7", "ft8", "ft9", "ft10", "ft11",
+        "fs0", "fs1", "fs2", "fs3", "fs4", "fs5", "fs6", "fs7", "fs8", "fs9", "fs10", "fs11",
+        "fa0", "fa1", "fa2", "fa3", "fa4", "fa5", "fa6", "fa7"
+    };
+    if (pir_asm_name_in_list(s, RESERVED, sizeof(RESERVED) / sizeof(RESERVED[0]), false)) {
+        return true;
+    }
+    return (s[0] == 'x' || s[0] == 'f') && match_reg_num_range(s + 1, 31u);
+}
+
+const char *pir_asm_rv_bcc_mnem(MCond c, bool *out_swap) {
+    static const struct { const char *mn; bool swap; } TBL[16] = {
+        [MCOND_EQ] = { "beq",  false }, [MCOND_NE] = { "bne",  false },
+        [MCOND_LT] = { "blt",  false }, [MCOND_GE] = { "bge",  false },
+        [MCOND_GT] = { "blt",  true  }, [MCOND_LE] = { "bge",  true  },
+        [MCOND_CC] = { "bltu", false }, [MCOND_CS] = { "bgeu", false },
+        [MCOND_HI] = { "bltu", true  }, [MCOND_LS] = { "bgeu", true  }
+    };
+    unsigned idx = (unsigned)c;
+    if (idx < 16u && TBL[idx].mn) {
+        *out_swap = TBL[idx].swap;
+        return TBL[idx].mn;
+    }
+    *out_swap = false;
+    return "beq";
+}
+
+void pir_asm_ppc_prepare_op_sym(FILE *out, const PirTargetSpec *target,
+                                const char *name, const char *tag,
+                                uint32_t *local_seq, char *alias_buf, size_t alias_sz) {
+    if (pir_asm_is_bare_ident(name, false, false)) {
+        alias_buf[0] = '\0';
+        return;
+    }
+    uint32_t seq = (*local_seq)++;
+    const char *lp = pir_asm_lbl_pfx(target);
+    snprintf(alias_buf, alias_sz, "%s%s%u", lp, tag, seq);
+    fprintf(out, "\t.set %s, ", alias_buf);
+    pir_asm_emit_sym(out, target, name, NULL, NULL);
+    fputc('\n', out);
+}
+
+void pir_asm_ppc_emit_bc(FILE *out, const PirTargetSpec *target, uint32_t fn_index,
+                         MCond c, uint32_t dst_blk,
+                         bool need_branch_relax, uint32_t *local_seq) {
+    static const struct { const char *mn; const char *inv; } TBL[16] = {
+        [MCOND_EQ] = { "beq", "bne" }, [MCOND_NE] = { "bne", "beq" },
+        [MCOND_LT] = { "blt", "bge" }, [MCOND_CC] = { "blt", "bge" }, [MCOND_MI] = { "blt", "bge" },
+        [MCOND_GE] = { "bge", "blt" }, [MCOND_CS] = { "bge", "blt" }, [MCOND_PL] = { "bge", "blt" },
+        [MCOND_GT] = { "bgt", "ble" }, [MCOND_HI] = { "bgt", "ble" },
+        [MCOND_LE] = { "ble", "bgt" }, [MCOND_LS] = { "ble", "bgt" },
+        [MCOND_VS] = { "bun", "bnu" }, [MCOND_P]  = { "bun", "bnu" },
+        [MCOND_VC] = { "bnu", "bun" }, [MCOND_NP] = { "bnu", "bun" }
+    };
+    const char *lp = pir_asm_lbl_pfx(target);
+    unsigned idx = (unsigned)c;
+    const char *mn  = (idx < 16u && TBL[idx].mn) ? TBL[idx].mn  : "beq";
+    const char *inv = (idx < 16u && TBL[idx].mn) ? TBL[idx].inv : "bne";
+    if (need_branch_relax) {
+        uint32_t seq = (*local_seq)++;
+        fprintf(out, "\t%s %sBRX%u\n", inv, lp, seq);
+        fprintf(out, "\tb %sBB%u_%u\n", lp, fn_index, dst_blk);
+        fprintf(out, "%sBRX%u:\n", lp, seq);
+    } else {
+        fprintf(out, "\t%s %sBB%u_%u\n", mn, lp, fn_index, dst_blk);
+    }
+}
+
+void pir_asm_sparc_emit_mem_op(FILE *out, const char *mnem, const char *reg,
+                               const char *base, int64_t imm, bool is_store) {
+    if (is_store) {
+        if (imm == 0)     fprintf(out, "\t%s %s, [%s]\n", mnem, reg, base);
+        else if (imm > 0) fprintf(out, "\t%s %s, [%s+%" PRId64 "]\n", mnem, reg, base, imm);
+        else              fprintf(out, "\t%s %s, [%s%" PRId64 "]\n", mnem, reg, base, imm);
+    } else {
+        if (imm == 0)     fprintf(out, "\t%s [%s], %s\n", mnem, base, reg);
+        else if (imm > 0) fprintf(out, "\t%s [%s+%" PRId64 "], %s\n", mnem, base, imm, reg);
+        else              fprintf(out, "\t%s [%s%" PRId64 "], %s\n", mnem, base, imm, reg);
+    }
 }

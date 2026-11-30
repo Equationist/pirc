@@ -57,23 +57,6 @@ static const char *fp_name(MPReg r) {
     return N[rv32_reg_num(r) & 31u];
 }
 
-static const char *bcc_mnem(MCond c, bool *out_swap) {
-    static const struct { const char *mn; bool swap; } TBL[16] = {
-        [MCOND_EQ] = { "beq",  false }, [MCOND_NE] = { "bne",  false },
-        [MCOND_LT] = { "blt",  false }, [MCOND_GE] = { "bge",  false },
-        [MCOND_GT] = { "blt",  true  }, [MCOND_LE] = { "bge",  true  },
-        [MCOND_CC] = { "bltu", false }, [MCOND_CS] = { "bgeu", false },
-        [MCOND_HI] = { "bltu", true  }, [MCOND_LS] = { "bgeu", true  }
-    };
-    unsigned idx = (unsigned)c;
-    if (idx < 16u && TBL[idx].mn) {
-        *out_swap = TBL[idx].swap;
-        return TBL[idx].mn;
-    }
-    *out_swap = false;
-    return "beq";
-}
-
 static uint32_t redir_blk(const La64AsmCtx *ctx, uint32_t b) {
     return ctx->blk_redir ? ctx->blk_redir[b] : b;
 }
@@ -572,13 +555,13 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             MCond cc = ins->ops[2].u.cond;
             uint32_t tgt = redir_blk(ctx, ins->ops[3].u.block_id);
             if (!ctx->need_branch_relax) {
-                const char *mn = bcc_mnem(cc, &swap);
+                const char *mn = pir_asm_rv_bcc_mnem(cc, &swap);
                 MPReg a = swap ? ins->ops[1].u.preg : ins->ops[0].u.preg;
                 MPReg b = swap ? ins->ops[0].u.preg : ins->ops[1].u.preg;
                 fprintf(out, "\t%s %s, %s, %sF%u_B%u\n", mn, gp_name(a), gp_name(b), lp, mf->fn_index, tgt);
             } else {
                 MCond inv = pir_asm_invert_cond(cc);
-                const char *mn = bcc_mnem(inv, &swap);
+                const char *mn = pir_asm_rv_bcc_mnem(inv, &swap);
                 MPReg a = swap ? ins->ops[1].u.preg : ins->ops[0].u.preg;
                 MPReg b = swap ? ins->ops[0].u.preg : ins->ops[1].u.preg;
                 uint32_t seq = ctx->local_lbl_seq++;

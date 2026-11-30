@@ -32,18 +32,11 @@ static uint64_t align_down_from_ebp(uint64_t cur, uint64_t al) {
 static void emit_i386_lea(MInstVec *out, MPReg dst, MPReg base, int64_t off, uint32_t loc) {
     if (off == 0) {
         if (dst != base) {
-            MInst m = minst_make(MI_X64_MOV_RR, 4u, loc);
-            m.op_count = 2u; m.ops[0] = mop_preg_def(dst); m.ops[1] = mop_preg_use(base);
-            PIR_VEC_PUSH(out, m);
+            PIR_VEC_PUSH(out, minst_make_2(MI_X64_MOV_RR, 4u, loc, mop_preg_def(dst), mop_preg_use(base)));
         }
         return;
     }
-    MInst lea = minst_make(MI_X64_LEA, 4u, loc);
-    lea.op_count = 3u;
-    lea.ops[0]   = mop_preg_def(dst);
-    lea.ops[1]   = mop_preg_use(base);
-    lea.ops[2]   = mop_imm(off);
-    PIR_VEC_PUSH(out, lea);
+    PIR_VEC_PUSH(out, minst_make_3(MI_X64_LEA, 4u, loc, mop_preg_def(dst), mop_preg_use(base), mop_imm(off)));
 }
 
 static void emit_i386_mem(MInstVec *out, bool is_load, MPReg reg, MPReg base, int64_t off,
@@ -51,22 +44,16 @@ static void emit_i386_mem(MInstVec *out, bool is_load, MPReg reg, MPReg base, in
     bool is_fp = x64_is_fp_preg(reg);
     MOpcode mop = is_fp ? (is_load ? MI_X64_MOVX_RM : MI_X64_MOVX_MR)
                         : (is_load ? MI_X64_MOV_RM  : MI_X64_MOV_MR);
-    MInst m = minst_make(mop, width, loc);
+    MInst m = minst_make_3(mop, width, loc,
+        is_load ? mop_preg_def(reg) : mop_preg_use(reg), mop_preg_use(base), mop_imm(off));
     m.is_signed = is_signed;
-    m.op_count  = 3u;
-    m.ops[0]    = is_load ? mop_preg_def(reg) : mop_preg_use(reg);
-    m.ops[1]    = mop_preg_use(base);
-    m.ops[2]    = mop_imm(off);
     PIR_VEC_PUSH(out, m);
 }
 
 static void emit_i386_sp_adj(MInstVec *out, bool is_sub, uint64_t bytes, uint32_t loc) {
     if (bytes == 0u) return;
-    MInst adj = minst_make(is_sub ? MI_X64_SUB_RI : MI_X64_ADD_RI, 4u, loc);
-    adj.op_count = 2u;
-    adj.ops[0]   = mop_preg_defuse(X64_RSP);
-    adj.ops[1]   = mop_imm((int64_t)bytes);
-    PIR_VEC_PUSH(out, adj);
+    PIR_VEC_PUSH(out, minst_make_2(is_sub ? MI_X64_SUB_RI : MI_X64_ADD_RI, 4u, loc,
+        mop_preg_defuse(X64_RSP), mop_imm((int64_t)bytes)));
 }
 
 bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
@@ -145,13 +132,10 @@ bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
         if (b == 0u) {
             uint32_t ploc = (blk->insts.len > 0u) ? blk->insts.data[0].loc_idx : 0u;
 
-            MInst push_fp = minst_make(MI_X64_PUSH, 4u, ploc);
-            push_fp.op_count = 1u; push_fp.ops[0] = mop_preg_use(X64_RBP);
-            PIR_VEC_PUSH(&out, push_fp);
+            PIR_VEC_PUSH(&out, minst_make_1(MI_X64_PUSH, 4u, ploc, mop_preg_use(X64_RBP)));
 
-            MInst set_fp = minst_make(MI_X64_MOV_RSP, 4u, ploc);
+            MInst set_fp = minst_make_1(MI_X64_MOV_RSP, 4u, ploc, mop_preg_def(X64_RBP));
             set_fp.aux_id   = 0u;
-            set_fp.op_count = 1u; set_fp.ops[0] = mop_preg_def(X64_RBP);
             PIR_VEC_PUSH(&out, set_fp);
 
             emit_i386_sp_adj(&out, true, mf->local_frame_size, ploc);
@@ -262,15 +246,11 @@ bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
                     emit_i386_mem(&out, true, cs_gp[i], X64_RBP, cs_gp_off[i], 4u, false, loc);
                 }
                 if (mf->local_frame_size > 0u || mf->has_alloca_dyn) {
-                    MInst rst_sp = minst_make(MI_X64_MOV_RSP, 4u, loc);
+                    MInst rst_sp = minst_make_1(MI_X64_MOV_RSP, 4u, loc, mop_preg_use(X64_RBP));
                     rst_sp.aux_id   = 1u;
-                    rst_sp.op_count = 1u;
-                    rst_sp.ops[0]   = mop_preg_use(X64_RBP);
                     PIR_VEC_PUSH(&out, rst_sp);
                 }
-                MInst pop_fp = minst_make(MI_X64_POP, 4u, loc);
-                pop_fp.op_count = 1u; pop_fp.ops[0] = mop_preg_def(X64_RBP);
-                PIR_VEC_PUSH(&out, pop_fp);
+                PIR_VEC_PUSH(&out, minst_make_1(MI_X64_POP, 4u, loc, mop_preg_def(X64_RBP)));
 
                 PIR_VEC_PUSH(&out, ins);
                 continue;

@@ -29,18 +29,12 @@
 static void emit_add_off(MInstVec *out, MPReg dst, MPReg base, int64_t off, uint32_t loc) {
     if (off == 0) {
         if (dst != base) {
-            MInst mv = minst_make(MI_RV32_MV, 4u, loc);
-            mv.op_count = 2u; mv.ops[0] = mop_preg_def(dst); mv.ops[1] = mop_preg_use(base);
-            PIR_VEC_PUSH(out, mv);
+            PIR_VEC_PUSH(out, minst_make_2(MI_RV32_MV, 4u, loc, mop_preg_def(dst), mop_preg_use(base)));
         }
         return;
     }
-    MInst ai = minst_make(MI_RV32_ADDI, 4u, loc);
-    ai.op_count = 3u;
-    ai.ops[0] = mop_preg_def(dst);
-    ai.ops[1] = mop_preg_use(base);
-    ai.ops[2] = mop_imm(off);
-    PIR_VEC_PUSH(out, ai);
+    PIR_VEC_PUSH(out, minst_make_3(MI_RV32_ADDI, 4u, loc,
+        mop_preg_def(dst), mop_preg_use(base), mop_imm(off)));
 }
 
 static void emit_slot_mem(MInstVec *out, bool is_load, MPReg reg, MPReg base,
@@ -117,9 +111,7 @@ bool pir_xtensa_frame_lower(MFunc *mf, PirDiag *diag) {
             if (ins.op == MI_COPY) {
                 MPReg d = ins.ops[0].u.preg, s = ins.ops[1].u.preg;
                 if (d != s) {
-                    MInst mv = minst_make(MI_RV32_MV, 4u, loc);
-                    mv.op_count = 2u; mv.ops[0] = mop_preg_def(d); mv.ops[1] = mop_preg_use(s);
-                    PIR_VEC_PUSH(&out, mv);
+                    PIR_VEC_PUSH(&out, minst_make_2(MI_RV32_MV, 4u, loc, mop_preg_def(d), mop_preg_use(s)));
                 }
             } else if (ins.op == MI_LOAD_SLOT) {
                 MPReg dst = ins.ops[0].u.preg;
@@ -162,12 +154,10 @@ bool pir_xtensa_frame_lower(MFunc *mf, PirDiag *diag) {
                 emit_slot_mem(&out, true, XT_RA, XT_FP, ra_off, 4u, loc);
                 emit_slot_mem(&out, true, XT_SCRATCH_GP0, XT_FP, fp_off, 4u, loc);
                 /* Restore sp = fp (also reclaims any dynamic alloca_dyn) and restore caller fp. */
-                MInst rsp = minst_make(MI_RV32_MV, 4u, loc);
-                rsp.op_count = 2u; rsp.ops[0] = mop_preg_def(XT_SP); rsp.ops[1] = mop_preg_use(XT_FP);
-                PIR_VEC_PUSH(&out, rsp);
-                MInst rfp = minst_make(MI_RV32_MV, 4u, loc);
-                rfp.op_count = 2u; rfp.ops[0] = mop_preg_def(XT_FP); rfp.ops[1] = mop_preg_use(XT_SCRATCH_GP0);
-                PIR_VEC_PUSH(&out, rfp);
+                PIR_VEC_PUSH(&out, minst_make_2(MI_RV32_MV, 4u, loc,
+                    mop_preg_def(XT_SP), mop_preg_use(XT_FP)));
+                PIR_VEC_PUSH(&out, minst_make_2(MI_RV32_MV, 4u, loc,
+                    mop_preg_def(XT_FP), mop_preg_use(XT_SCRATCH_GP0)));
                 PIR_VEC_PUSH(&out, ins);
             } else {
                 PIR_VEC_PUSH(&out, ins);
