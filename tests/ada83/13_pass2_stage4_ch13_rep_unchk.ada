@@ -6,9 +6,10 @@ procedure Pass2_Stage4_Ch13 is
 
    -- 1 & 2. Record with bitfields including a 64-bit field spanning 9 bytes (bit 3..66)
    type Small_U4 is range 0 .. 15;
+   subtype Small_U3 is Small_U4 range 0 .. 7;
    type Big64 is range -2**62 .. 2**62 - 1;
    type Bit_Rec is record
-      Lo3  : Small_U4;
+      Lo3  : Small_U3;
       Span : Big64;
       Hi5  : Small_U4;
       Mid  : Small_U4;

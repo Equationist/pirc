@@ -282,6 +282,9 @@ package body FIXWITH is
 		end;
 	    elsif KIND(BASE_STRUCT) = DN_RECORD then
 		FIX_WITH_COMP_LIST(D(SM_COMP_LIST, BASE_STRUCT), DEF);
+	    elsif KIND(BASE_STRUCT) = DN_TASK_SPEC
+	    and then D(SM_DECL_S, BASE_STRUCT) /= CONST_VOID then
+		FIX_WITH_DECL_LIST(LIST(D(SM_DECL_S, BASE_STRUCT)), DEF, TRUE);
 	    end if;
 	    -- (ops for [l-]private created at full declaration)
 	    if KIND(TYPE_DEF) = DN_PRIVATE_DEF then

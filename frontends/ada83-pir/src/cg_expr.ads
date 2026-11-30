@@ -16,14 +16,18 @@ package Cg_Expr is
       EK_Void);
 
    type Expr_Val is record
-      Kind       : Expr_Kind := EK_Void;
-      Reg        : Unbounded_String;
-      Pir_Type   : Unbounded_String;
-      Ada_Type   : TREE := (0, 0, 0);
-      Align      : Natural := 4;
-      NDims      : Natural := 0;
-      First_Regs : Str_Array_4;
-      Last_Regs  : Str_Array_4;
+      Kind          : Expr_Kind := EK_Void;
+      Reg           : Unbounded_String;
+      Pir_Type      : Unbounded_String;
+      Ada_Type      : TREE := (0, 0, 0);
+      Align         : Natural := 4;
+      NDims         : Natural := 0;
+      First_Regs    : Str_Array_4;
+      Last_Regs     : Str_Array_4;
+      Is_Bit_Packed : Boolean := False;
+      Bit_Idx_Reg   : Unbounded_String;
+      Rec_Ptr       : Unbounded_String;
+      Rec_Type      : TREE := (0, 0, 0);
    end record;
 
    -- Evaluate an expression (produces a scalar value, composite pointer, or slice descriptor)
@@ -223,17 +227,69 @@ package Cg_Expr is
 
    -- Emit composite copy from Src to Dst
    procedure Emit_Copy_Composite
-     (Ctx       : in out Context;
-      Dst_Ptr   : String;
-      Src       : Expr_Val;
-      Dst_Type  : TREE;
-      Max_Align : Natural := 8);
+     (Ctx         : in out Context;
+      Dst_Ptr     : String;
+      Src         : Expr_Val;
+      Dst_Type    : TREE;
+      Max_Align   : Natural := 8;
+      Dst_Bit_Off : String := "");
+
+   -- Canonical bit-packed pragma Pack Boolean array helpers (LSB-first, 1 bit per element)
+   function Emit_Bit_Load
+     (Ctx         : in out Context;
+      Base_Ptr    : String;
+      Bit_Idx_I64 : String) return String;
+
+   procedure Emit_Bit_Store
+     (Ctx         : in out Context;
+      Base_Ptr    : String;
+      Bit_Idx_I64 : String;
+      Val_I8      : String);
+
+   function Emit_Packed_Byte_Size
+     (Ctx            : in out Context;
+      Total_Bits_I64 : String) return String;
+
+   procedure Emit_Packed_Tail_Mask
+     (Ctx            : in out Context;
+      Base_Ptr       : String;
+      Total_Bits_I64 : String);
+
+   procedure Emit_Packed_Bit_Copy
+     (Ctx         : in out Context;
+      Dst_Ptr     : String;
+      Dst_Bit_Off : String;
+      Src_Ptr     : String;
+      Src_Bit_Off : String;
+      Count_I64   : String;
+      May_Alias   : Boolean := True);
+
+   function Emit_Materialize_Bit_Slice
+     (Ctx : in out Context;
+      Src : Expr_Val) return Expr_Val;
 
    -- True if Src_T and Dst_T are distinct derived record base types with differing representation
    function Needs_Record_Rep_Conv
      (Ctx   : in out Context;
       Src_T : TREE;
       Dst_T : TREE) return Boolean;
+
+   procedure Emit_Record_Rep_Copy_Into
+     (Ctx        : in out Context;
+      Dst_Ptr    : String;
+      Dst_T      : TREE;
+      Src_Ptr    : String;
+      Src_T      : TREE;
+      Discs_Only : Boolean := False;
+      Max_Align  : Natural := 8);
+
+   function Emit_Alloc_Record_Rep_Copy
+     (Ctx        : in out Context;
+      Dst_T      : TREE;
+      Src_Ptr    : String;
+      Src_T      : TREE;
+      Discs_Only : Boolean := False;
+      Reg_Pfx    : String := "rc") return String;
 
    -- Bitfield helpers for record representation clauses (LRM 13.4)
    function Is_Bitfield (FE : Field_Entry) return Boolean;
@@ -263,16 +319,21 @@ package Cg_Expr is
    -- Unified scalar writable target (DN_CONVERSION chains, bitfields, SM_REP enums, variant checks, pragma Shared)
    type Tree_Arr_8 is array (1 .. 8) of TREE;
    type Scalar_Target is record
-      Is_BF      : Boolean := False;
-      Is_Shared  : Boolean := False;
-      Dst_Ptr    : Unbounded_String;
-      BF_FE      : Field_Entry;
+      Is_BF       : Boolean := False;
+      Is_Bit_Elem : Boolean := False;
+      Is_Shared   : Boolean := False;
+      Dst_Ptr     : Unbounded_String;
+      Bit_Idx_Reg : Unbounded_String;
+      BF_FE       : Field_Entry;
       Inner_T    : TREE := CONST_VOID;
       Inner_Pir  : Unbounded_String;
       Inner_Al   : Natural := 4;
       N_Convs    : Natural := 0;
       Conv_Ts    : Tree_Arr_8 := (others => CONST_VOID);
       Outer_T    : TREE := CONST_VOID;
+      Obj_Node   : TREE := CONST_VOID;
+      Rec_Ptr    : Unbounded_String;
+      Rec_Type   : TREE := CONST_VOID;
    end record;
 
    function Resolve_Scalar_Target
@@ -291,6 +352,19 @@ package Cg_Expr is
       Val_Reg : String;
       Val_Pir : String;
       Val_T   : TREE);
+
+   -- LRM 13.3: Encode/decode custom enumeration SM_REP codes at memory load/store boundaries
+   function Emit_Mem_Encode_Scalar
+     (Ctx     : in out Context;
+      Val_Reg : String;
+      Val_Pir : String;
+      Ada_T   : TREE) return String;
+
+   function Emit_Mem_Decode_Scalar
+     (Ctx     : in out Context;
+      Raw_Reg : String;
+      Raw_Pir : String;
+      Ada_T   : TREE) return String;
 
    procedure Emit_Variant_Check_For_Field
      (Ctx       : in out Context;
@@ -424,13 +498,14 @@ package Cg_Expr is
 
    -- Compute super-null-safe, overflow-checked total element count & byte size (raises STORAGE_ERROR on overflow)
    procedure Emit_Array_Byte_Size_I64
-     (Ctx       : in out Context;
-      Firsts    : Str_Array_4;
-      Lasts     : Str_Array_4;
-      NDims     : Natural;
-      Elem_Sz   : Natural;
-      Tot_Elems : out Unbounded_String;
-      Tot_Bytes : out Unbounded_String);
+     (Ctx           : in out Context;
+      Firsts        : Str_Array_4;
+      Lasts         : Str_Array_4;
+      NDims         : Natural;
+      Elem_Sz       : Natural;
+      Tot_Elems     : out Unbounded_String;
+      Tot_Bytes     : out Unbounded_String;
+      Is_Bit_Packed : Boolean := False);
 
    -- Emit Ada 83 LRM 5.2.1(2) array length check across dims 1..NDims (with null-to-null allowance)
    procedure Emit_Array_Length_Check
@@ -457,6 +532,55 @@ package Cg_Expr is
      (Ctx : Context;
       T   : TREE;
       SR  : out Saved_Range_Info) return Boolean;
+
+   -- RAII overlay restoring per-object (multi-id, nested, or cross-CU) frozen bounds/discriminants
+   type Saved_Rng_Backup is record
+      Key      : Unsigned_32 := 0;
+      Had_Orig : Boolean := False;
+      Orig     : Saved_Range_Info;
+   end record;
+   type Saved_Rng_Backup_Arr is array (1 .. Max_Array_Dims) of Saved_Rng_Backup;
+
+   type Var_Saved_Overlay is record
+      Rng_Count : Natural := 0;
+      Rngs      : Saved_Rng_Backup_Arr;
+      Disc_Key  : Unsigned_32 := 0;
+      Had_Disc  : Boolean := False;
+      Orig_Disc : Saved_Disc_Info;
+   end record;
+
+   procedure Push_Var_Saved_Overlay
+     (Ctx       : in out Context;
+      Obj_Node  : TREE;
+      Obj_Type  : TREE;
+      Ov        : out Var_Saved_Overlay);
+
+   procedure Pop_Var_Saved_Overlay
+     (Ctx : in out Context;
+      Ov  : Var_Saved_Overlay);
+
+   -- Persist per-object frozen range/discriminant constraints (local capture + cross-CU export)
+   procedure Save_Obj_Per_Var_Constraints
+     (Ctx        : in out Context;
+      Obj_Id     : TREE;
+      Obj_Type   : TREE;
+      Is_Global  : Boolean;
+      Export_All : Boolean);
+
+   -- Export a library-level named subtype's inherited frozen range/discriminants across CUs
+   procedure Export_Inherited_Type_Constraints
+     (Ctx    : in out Context;
+      Dst_Id : TREE;
+      Dst_T  : TREE);
+
+   -- Bind enclosing record's discriminants around a discriminant-dependent component check
+   procedure Bind_Record_Discs_For_Component
+     (Ctx      : in out Context;
+      Rec_Ptr  : String;
+      Rec_Type : TREE;
+      Scope    : in out Temp_Var_Scope);
+
+   function Expr_Has_Unbound_Discr (Ctx : Context; Node : TREE; Depth : Natural := 0) return Boolean;
 
    function Emit_Clamp_Alloc_Size_I64
      (Ctx       : in out Context;
@@ -510,7 +634,6 @@ private
       Tag     : String := "") return String;
 
    function Is_Access_To_Uncon_Array (Ctx : Context; T : TREE) return Boolean;
-   function Expr_Has_Unbound_Discr (Ctx : Context; Node : TREE; Depth : Natural := 0) return Boolean;
 
    -- Generic variant-part dispatcher (eliminates duplicated loops & dead blocks after `others`)
    generic
@@ -625,22 +748,5 @@ private
       Disc_Type : TREE;
       Choice_S  : TREE;
       Is_Others : out Boolean) return String;
-
-   procedure Emit_Record_Rep_Copy_Into
-     (Ctx        : in out Context;
-      Dst_Ptr    : String;
-      Dst_T      : TREE;
-      Src_Ptr    : String;
-      Src_T      : TREE;
-      Discs_Only : Boolean := False;
-      Max_Align  : Natural := 8);
-
-   function Emit_Alloc_Record_Rep_Copy
-     (Ctx        : in out Context;
-      Dst_T      : TREE;
-      Src_Ptr    : String;
-      Src_T      : TREE;
-      Discs_Only : Boolean := False;
-      Reg_Pfx    : String := "rc") return String;
 
 end Cg_Expr;

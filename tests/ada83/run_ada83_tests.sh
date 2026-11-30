@@ -459,6 +459,286 @@ EOF
     echo "  PASS p6_driver_binder"
 }
 
+run_adv_multi_sep_case() {
+    # Adversarial audit separate-compilation, ABE-at-elab, binder obsolescence & priority checks
+    local mdir="$TDIR/multi_adv"
+    for cfg in "aarch64-apple-darwin:-O0" "aarch64-apple-darwin:-O2" "x86_64-apple-darwin:-O2"; do
+        local tgt="${cfg%%:*}"
+        local opt="${cfg##*:}"
+        local ldir="$TMP/adv_sep_lib_${tgt}_${opt#-}"
+        local bin="$TMP/adv_sep_${tgt}_${opt#-}"
+        local out="$TMP/adv_sep_${tgt}_${opt#-}.out"
+        mkdir -p "$ldir"
+        local ok=1
+        for f in adv_sep_helper.ads adv_sep_helper.adb adv_sep_pkg.ads adv_sep_pkg.adb adv_sep_subunits.adb \
+                 adv_sep_rec_parent.ads adv_sep_rec_parent.adb adv_sep_rec_child.adb \
+                 adv_sep_gen_outer.ads adv_sep_gen_outer.adb adv_sep_gen_inst.ads adv_sep_main.adb; do
+            if ! "$ADA_CC" --pirc="$PIRC" --target="$tgt" "$opt" -L "$ldir" -c "$mdir/$f" 2>"$TMP/cc.err"; then
+                ok=0; break
+            fi
+        done
+        if [ "$ok" -eq 0 ] || ! "$ADA_CC" --pirc="$PIRC" --target="$tgt" "$opt" -L "$ldir" --bind adv_sep_main -o "$bin" 2>"$TMP/cc.err"; then
+            echo "FAIL [adv_multi_sep $tgt $opt] compile/bind failed:"
+            cat "$TMP/cc.err"
+            FAIL=$((FAIL + 1))
+            continue
+        fi
+        if [ "$tgt" = "x86_64-apple-darwin" ]; then
+            if ! arch -x86_64 "$bin" >"$out" 2>"$TMP/run.err"; then
+                echo "FAIL [adv_multi_sep $tgt $opt] runtime crash:"
+                cat "$TMP/run.err"
+                FAIL=$((FAIL + 1))
+                continue
+            fi
+        else
+            if ! "$bin" >"$out" 2>"$TMP/run.err"; then
+                echo "FAIL [adv_multi_sep $tgt $opt] runtime crash:"
+                cat "$TMP/run.err"
+                FAIL=$((FAIL + 1))
+                continue
+            fi
+        fi
+        if ! grep -qx "ADV_MULTI_SEP_OK" "$out"; then
+            echo "FAIL [adv_multi_sep $tgt $opt] unexpected output:"
+            cat "$out"
+            FAIL=$((FAIL + 1))
+        else
+            PASS=$((PASS + 1))
+        fi
+    done
+
+    # ABE-at-elaboration tests (must raise unhandled PROGRAM_ERROR before main)
+    for f in abe_03_9_04.ada abe_10_3_5_01.ada abe_10_3_5_02.ada; do
+        local bin="$TMP/${f%.ada}"
+        if ! "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 "$mdir/$f" -o "$bin" 2>"$TMP/cc.err"; then
+            echo "FAIL [adv_abe:$f] compile failed:"
+            cat "$TMP/cc.err"
+            FAIL=$((FAIL + 1))
+            continue
+        fi
+        local out
+        out="$("$bin" 2>&1 || true)"
+        if echo "$out" | grep -q "PROGRAM_ERROR"; then
+            PASS=$((PASS + 1))
+        else
+            echo "FAIL [adv_abe:$f] expected PROGRAM_ERROR, got: $out"
+            FAIL=$((FAIL + 1))
+        fi
+    done
+    local a6dir="$TMP/adv_abe6_lib"
+    mkdir -p "$a6dir"
+    if "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$a6dir" -c "$mdir/abe_03_9_06_p.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$a6dir" -c "$mdir/abe_03_9_06_p.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$a6dir" -c "$mdir/abe_03_9_06_m.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$a6dir" --bind abe_03_9_06_m -o "$TMP/adv_abe6_bin" 2>"$TMP/cc.err"; then
+        local out6
+        out6="$("$TMP/adv_abe6_bin" 2>&1 || true)"
+        if echo "$out6" | grep -q "PROGRAM_ERROR"; then
+            PASS=$((PASS + 1))
+        else
+            echo "FAIL [adv_abe:03_9_06] expected PROGRAM_ERROR, got: $out6"
+            FAIL=$((FAIL + 1))
+        fi
+    else
+        echo "FAIL [adv_abe:03_9_06] compile/bind failed:"
+        cat "$TMP/cc.err"
+        FAIL=$((FAIL + 1))
+    fi
+
+    # 10_3_5_04: recompiling generic body does not obsolete non-instantiating with-only spec
+    local obsdir="$TMP/adv_obs_lib"
+    mkdir -p "$obsdir"
+    if "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$obsdir" -c "$mdir/obs_gs.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$obsdir" -c "$mdir/obs_gb1.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$obsdir" -c "$mdir/obs_cs.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$obsdir" -c "$mdir/obs_cb.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$obsdir" -c "$mdir/obs_m.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$obsdir" -c "$mdir/obs_gb2.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$obsdir" -c "$mdir/obs_cb.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$obsdir" --bind obs_main -o "$TMP/adv_obs_bin" 2>"$TMP/cc.err" &&
+       "$TMP/adv_obs_bin" | grep -qx "OBS_OK"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [adv_obs:10_3_5_04] generic-body recompile obsolescence check failed:"
+        cat "$TMP/cc.err"
+        FAIL=$((FAIL + 1))
+    fi
+
+    # ADA83-9.8: illegal/duplicate pragma Priority forms must not take effect in emitted PIR
+    if "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O0 --emit-pir "$mdir/prio_9_8.ada" -o "$TMP/adv_prio.pir" 2>/dev/null &&
+       grep -q "set_main_priority" "$TMP/adv_prio.pir" &&
+       grep -q "task_set_priority" "$TMP/adv_prio.pir" &&
+       ! grep -E "(set_main_priority|task_set_priority).*(i32 5|i32 8|i32 9)" "$TMP/adv_prio.pir"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [adv_prio:9.8] illegal pragma Priority emitted in PIR!"
+        FAIL=$((FAIL + 1))
+    fi
+    # Audit-B2: Nested subprogram subunit A -> B -> C with spec in A (-L separate compilation)
+    local b2dir="$TMP/adv_nested_subp_lib"
+    mkdir -p "$b2dir"
+    if "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$b2dir" -c "$mdir/adv_nested_subp_a.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$b2dir" -c "$mdir/adv_nested_subp_a.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$b2dir" -c "$mdir/adv_nested_subp_a_b.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$b2dir" -c "$mdir/adv_nested_subp_a_b_c.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$b2dir" -c "$mdir/adv_nested_subp_main.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$b2dir" --bind adv_nested_subp_main -o "$TMP/adv_nested_subp_bin" 2>"$TMP/cc.err" &&
+       "$TMP/adv_nested_subp_bin" | grep -qx "ADV_NESTED_SUBP_OK"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [adv_nested_subp:Audit-B2] nested subprogram subunit A->B->C failed:"
+        cat "$TMP/cc.err"
+        FAIL=$((FAIL + 1))
+    fi
+
+    # Audit-B3: Access-before-elaboration on separate package body subunit (-L separate compilation)
+    local b3dir="$TMP/adv_pkg_subu_abe_lib"
+    mkdir -p "$b3dir"
+    if "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$b3dir" -c "$mdir/adv_pkg_subu_abe.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$b3dir" -c "$mdir/adv_pkg_subu_abe_subp.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$b3dir" --bind adv_pkg_subu_abe -o "$TMP/adv_pkg_subu_abe_bin" 2>"$TMP/cc.err" &&
+       "$TMP/adv_pkg_subu_abe_bin" | grep -qx "ADV_PKG_SUBU_ABE_OK"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [adv_pkg_subu_abe:Audit-B3] package body subunit ABE check failed:"
+        cat "$TMP/cc.err"
+        FAIL=$((FAIL + 1))
+    fi
+
+    echo "  PASS adv_multi_sep"
+}
+
+run_r2_c_abi_case() {
+    local name="43_r2_c_abi"
+    for cfg in "aarch64-apple-darwin:-O0" "aarch64-apple-darwin:-O2" "x86_64-apple-darwin:-O2"; do
+        local tgt="${cfg%%:*}"
+        local opt="${cfg##*:}"
+        local arch_flag="arm64"
+        if [ "$tgt" = "x86_64-apple-darwin" ]; then arch_flag="x86_64"; fi
+        local cobj="$TMP/c_r2_abi_${arch_flag}.o"
+        local bin="$TMP/${name}_${tgt}_${opt#-}"
+        local out="$TMP/${name}_${tgt}_${opt#-}.out"
+        if ! cc -std=c99 -O2 -arch "$arch_flag" -c "$TDIR/c_r2_abi_helper.c" -o "$cobj" 2>"$TMP/cc.err" ||
+           ! "$ADA_CC" --pirc="$PIRC" --target="$tgt" "$opt" "$TDIR/43_r2_c_abi_export.ada" "$cobj" -o "$bin" 2>"$TMP/cc.err"; then
+            echo "FAIL [$name $tgt $opt] compile/link failed:"
+            cat "$TMP/cc.err"
+            FAIL=$((FAIL + 1))
+            continue
+        fi
+        if [ "$tgt" = "x86_64-apple-darwin" ]; then
+            if ! arch -x86_64 "$bin" >"$out" 2>"$TMP/run.err"; then
+                echo "FAIL [$name $tgt $opt] runtime crash:"
+                cat "$TMP/run.err"
+                FAIL=$((FAIL + 1))
+                continue
+            fi
+        else
+            if ! "$bin" >"$out" 2>"$TMP/run.err"; then
+                echo "FAIL [$name $tgt $opt] runtime crash:"
+                cat "$TMP/run.err"
+                FAIL=$((FAIL + 1))
+                continue
+            fi
+        fi
+        if ! grep -qx "R2_43_C_ABI_OK" "$out"; then
+            echo "FAIL [$name $tgt $opt] unexpected output:"
+            cat "$out"
+            FAIL=$((FAIL + 1))
+        else
+            PASS=$((PASS + 1))
+        fi
+    done
+    echo "  PASS $name"
+}
+
+run_r2_multi_and_driver_case() {
+    local mdir="$TDIR/multi_adv"
+
+    # [H7] --no-checks must still elaborate dynamic subtype range snapshots
+    if "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 --no-checks \
+         "$TDIR/41_r2_expr_gen_io_rt.ada" -o "$TMP/r2_h7_nc_bin" 2>"$TMP/cc.err"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [r2_h7_no_checks] --no-checks compile/link failed:"
+        cat "$TMP/cc.err"
+        FAIL=$((FAIL + 1))
+    fi
+
+    # [H8 + M13] --emit-pir single-direct multi-CU mode must not leak parent subunit SSA regs
+    if "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 --emit-pir \
+         "$TDIR/42_r2_subunits_tasking.ada" -o "$TMP/r2_h8.pir" 2>"$TMP/cc.err" &&
+       "$PIRC" --target="aarch64-apple-darwin" -O2 -c "$TMP/r2_h8.pir" -o "$TMP/r2_h8.o" 2>"$TMP/cc.err"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [r2_h8_emit_pir] --emit-pir single-direct multi-CU failed:"
+        cat "$TMP/cc.err"
+        FAIL=$((FAIL + 1))
+    fi
+
+    # [L2] -c <file> -o <out.o> without -L must produce a real object file
+    rm -f "$TMP/r2_l2_obj.o"
+    if "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -c \
+         "$TDIR/01_checked_arith_and_exceptions.ada" -o "$TMP/r2_l2_obj.o" 2>"$TMP/cc.err" &&
+       [ -s "$TMP/r2_l2_obj.o" ]; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [r2_l2_c_o] -c -o without -L failed to produce .o:"
+        cat "$TMP/cc.err"
+        FAIL=$((FAIL + 1))
+    fi
+
+    # [H18 + H19] -L external nested generic referencing outer body-local exc/task/gen inst
+    local h18dir="$TMP/r2_h18_lib"
+    mkdir -p "$h18dir"
+    if "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$h18dir" -c "$mdir/r2_h18_helper.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$h18dir" -c "$mdir/r2_h18_helper.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$h18dir" -c "$mdir/r2_h18_outer.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$h18dir" -c "$mdir/r2_h18_outer.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$h18dir" -c "$mdir/r2_h18_inst.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$h18dir" -c "$mdir/r2_h18_main.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$h18dir" --bind r2_h18_main -o "$TMP/r2_h18_bin" 2>"$TMP/cc.err" &&
+       "$TMP/r2_h18_bin" | grep -qx "R2_H18_H19_OK"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [r2_h18_h19] external nested generic body-local exc/task/gen failed:"
+        cat "$TMP/cc.err"
+        FAIL=$((FAIL + 1))
+    fi
+
+    # [H23] -L derived task type in library spec inherits entries across CUs
+    local h23dir="$TMP/r2_h23_lib"
+    mkdir -p "$h23dir"
+    if "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$h23dir" -c "$mdir/r2_h23_tasks.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$h23dir" -c "$mdir/r2_h23_tasks.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$h23dir" -c "$mdir/r2_h23_main.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$h23dir" --bind r2_h23_main -o "$TMP/r2_h23_bin" 2>"$TMP/cc.err" &&
+       "$TMP/r2_h23_bin" | grep -qx "R2_H23_OK"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [r2_h23] derived task type across CUs failed:"
+        cat "$TMP/cc.err"
+        FAIL=$((FAIL + 1))
+    fi
+
+    # [H24] -L parent body instantiating generic whose body is a separate subunit
+    local h24dir="$TMP/r2_h24_lib"
+    mkdir -p "$h24dir"
+    if "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$h24dir" -c "$mdir/r2_h24_p.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$h24dir" -c "$mdir/r2_h24_p.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$h24dir" -c "$mdir/r2_h24_p_add_k.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$h24dir" -c "$mdir/r2_h24_main.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$h24dir" --bind r2_h24_main -o "$TMP/r2_h24_bin" 2>"$TMP/cc.err" &&
+       "$TMP/r2_h24_bin" | grep -qx "R2_H24_OK"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [r2_h24] generic subunit body instantiated in parent -L failed:"
+        cat "$TMP/cc.err"
+        FAIL=$((FAIL + 1))
+    fi
+
+    echo "  PASS r2_multi_and_driver"
+}
+
 echo "=== Ada 83 -> DIANA -> PIR Conformance Suite (PIRC=$PIRC, WITH_GNAT=$WITH_GNAT) ==="
 run_case "01_exc"     "$TDIR/01_checked_arith_and_exceptions.ada"
 run_case "02_nested"  "$TDIR/02_nested_subprograms_static_link.ada"
@@ -492,11 +772,23 @@ run_case "30_p6_sc"   "$TDIR/30_p6_scalar_call_rtl.ada"
 run_case "31_p6_cmp"  "$TDIR/31_p6_comp_stmt_gen.ada"
 run_case "32_p6_rt"   "$TDIR/32_p6_task_io_rt.ada"
 run_case "33_p2_ref"  "$TDIR/33_refactor_pass2_regressions.ada"
+run_case "34_adv_c23" "$TDIR/34_adv_ch02_03_decls_scalars.ada"
+run_case "35_adv_c34" "$TDIR/35_adv_ch03_04_comp_exprs.ada"
+run_case "36_adv_c58" "$TDIR/36_adv_ch05_08_stmts_pkgs_vis.ada"
+run_case "37_adv_c09" "$TDIR/37_adv_ch09_tasking_calendar.ada"
+run_case "38_adv_c12" "$TDIR/38_adv_ch10_12_subunits_exc_gen.ada"
+run_case "39_adv_c14" "$TDIR/39_adv_ch13_14_rep_io.ada"
+run_case "40_r2_pack" "$TDIR/40_r2_packed_bool_and_rep.ada"
+run_case "41_r2_expr" "$TDIR/41_r2_expr_gen_io_rt.ada"
+run_case "42_r2_subu" "$TDIR/42_r2_subunits_tasking.ada"
 run_multi_sep_case
 run_c_iface_case
+run_r2_c_abi_case
 run_p4_driver_case
 run_p5_driver_binder_case
 run_p6_driver_binder_case
+run_adv_multi_sep_case
+run_r2_multi_and_driver_case
 
 NEG_OK=0
 NEG_FAIL_BEFORE=$FAIL

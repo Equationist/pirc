@@ -189,7 +189,7 @@ procedure Pass3_Stage3_Test is
       end Take_Arr3;
    begin
       declare
-         A_Cov : Arr3 := (Sub12 => 99, others => Tick);
+         A_Cov : Arr3 := Arr3'(Sub12 => 99, others => Tick);
          RQ    : constant Int_Arr := Ret_Qual;
       begin
          -- P3-3.6: unconstrained return qualified aggregate preserves bounds

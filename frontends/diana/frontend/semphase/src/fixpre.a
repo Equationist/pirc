@@ -760,7 +760,9 @@ procedure FIXPRE is
                             , XD_POS => SUPPRESS_ARGUMENTS'POS(ARG_NAME) );
 		    NEW_ARG_LIST := APPEND(NEW_ARG_LIST, NEW_ARG);
 		end loop;
-	    elsif PRAGMA_NAME = INTERFACE then
+	    elsif PRAGMA_NAME = INTERFACE
+	    or else PRAGMA_NAME = EXPORT
+	    or else PRAGMA_NAME = IMPORT then
 		for ARG_NAME in INTERFACE_ARGUMENTS loop
 		    NEW_ARG := MAKE_ARGUMENT_ID
 			    ( LX_SYMREP => STORESYM

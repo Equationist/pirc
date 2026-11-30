@@ -493,6 +493,10 @@ procedure LIBPHASE is
 	while not IS_EMPTY(WITH_NAME_LIST) loop
 	  WITH_NAME := HEAD(WITH_NAME_LIST);
 	  WITH_NAME_LIST := TAIL(WITH_NAME_LIST);
+	  if KIND(WITH_NAME) /= DN_USED_OBJECT_ID then
+	    ERROR(D(LX_SRCPOS,WITH_NAME),
+		  "Simple unit name required in with clause");
+	  else
 	  UNIT := LOAD_UNIT(PRINTNAME(D(LX_SYMREP,WITH_NAME)), ".DCL");
 	  if UNIT = CONST_VOID then
 	    ERROR(D(LX_SRCPOS,WITH_NAME),
@@ -510,6 +514,7 @@ procedure LIBPHASE is
 	    WITH_UNIT(UNIT);
 	    WITH_BODY := D(AS_ALL_DECL,UNIT);
 	    D(SM_DEFN, WITH_NAME, SON1(WITH_BODY));
+	  end if;
 	  end if;
 	end loop;
       end if;
@@ -929,7 +934,8 @@ procedure LIBPHASE is
       end loop;
     end loop;
 
-    -- Also load separately-compiled .BDY for any library generic unit loaded via WITH
+    -- Also load separately-compiled .BDY (and .SUB subunits) for any library generic unit,
+    -- library package containing nested generics, or library generic instantiation loaded via WITH
     -- so codegen (diana2pir) can inline/instantiate its body via D(SM_BODY, GEN_ID).
     declare
       UL: SEQ_TYPE := LOADED_UNIT_LIST;
@@ -942,11 +948,274 @@ procedure LIBPHASE is
       NL: SEQ_TYPE;
       NU: TREE;
       NAD: TREE;
+
+      function ATTACH_SUB_IN_BLOCK(BLK: TREE; SB: TREE) return BOOLEAN is
+        ITL: SEQ_TYPE;
+        IT: TREE;
+        SUB_BLK: TREE;
+      begin
+        if BLK = CONST_VOID or else KIND(BLK) /= DN_BLOCK_BODY
+          or else D(AS_ITEM_S, BLK) = CONST_VOID
+        then
+          return FALSE;
+        end if;
+        ITL := LIST(D(AS_ITEM_S, BLK));
+        while not IS_EMPTY(ITL) loop
+          POP(ITL, IT);
+          if KIND(IT) = DN_SUBPROGRAM_BODY or else KIND(IT) = DN_PACKAGE_BODY or else KIND(IT) = DN_TASK_BODY then
+            if KIND(IT) = KIND(SB)
+              and then D(AS_BODY, IT) /= CONST_VOID
+              and then KIND(D(AS_BODY, IT)) = DN_STUB
+              and then D(AS_SOURCE_NAME, IT) /= CONST_VOID
+              and then PRINTNAME(D(LX_SYMREP, D(AS_SOURCE_NAME, IT))) =
+                       PRINTNAME(D(LX_SYMREP, D(AS_SOURCE_NAME, SB)))
+            then
+              D(AS_BODY, IT, D(AS_BODY, SB));
+              return TRUE;
+            end if;
+            SUB_BLK := D(AS_BODY, IT);
+            if SUB_BLK /= CONST_VOID and then KIND(SUB_BLK) = DN_BLOCK_BODY then
+              if ATTACH_SUB_IN_BLOCK(SUB_BLK, SB) then
+                return TRUE;
+              end if;
+            end if;
+          end if;
+        end loop;
+        return FALSE;
+      end ATTACH_SUB_IN_BLOCK;
+
+      procedure ATTACH_UNIT_SUBUNITS(UNAME: TREE; BLK_B: TREE) is
+        CHANGED: BOOLEAN := TRUE;
+      begin
+        if BLK_B = CONST_VOID or else KIND(BLK_B) /= DN_BLOCK_BODY then
+          return;
+        end if;
+        for PASS in 1 .. 6 loop
+          exit when not CHANGED;
+          CHANGED := FALSE;
+          declare
+            LIS: SEQ_TYPE := LIB_INFO_SEQ;
+            LI: TREE;
+            SUB_U, SUB_AD, SB: TREE;
+          begin
+            while not IS_EMPTY(LIS) loop
+              POP(LIS, LI);
+              if PRINTNAME(D(XD_PRIMARY, LI)) = PRINTNAME(UNAME)
+                and then PRINTNAME(D(XD_SECONDARY, LI)) /= "$"
+              then
+                declare
+                  SUB_BEING_COMPILED: BOOLEAN := FALSE;
+                  SNL: SEQ_TYPE := NEW_UNIT_LIST;
+                  SNU, SNAD, SNB: TREE;
+                begin
+                  while not IS_EMPTY(SNL) loop
+                    POP(SNL, SNU);
+                    SNAD := D(AS_ALL_DECL, SNU);
+                    if SNAD /= CONST_VOID and then KIND(SNAD) = DN_SUBUNIT then
+                      SNB := D(AS_SUBUNIT_BODY, SNAD);
+                      if SNB /= CONST_VOID and then D(AS_SOURCE_NAME, SNB) /= CONST_VOID
+                        and then PRINTNAME(D(LX_SYMREP, D(AS_SOURCE_NAME, SNB))) =
+                                 PRINTNAME(D(XD_SECONDARY, LI))
+                      then
+                        SUB_BEING_COMPILED := TRUE;
+                        exit;
+                      end if;
+                    end if;
+                  end loop;
+                  if not SUB_BEING_COMPILED then
+                    SUB_U := LOAD_UNIT(STORESYM(PRINTNAME(D(XD_SHORT, LI)) & ".SUB"));
+                    if SUB_U /= CONST_VOID and then D(AS_ALL_DECL, SUB_U) /= CONST_VOID
+                      and then KIND(D(AS_ALL_DECL, SUB_U)) = DN_SUBUNIT
+                    then
+                      SUB_AD := D(AS_ALL_DECL, SUB_U);
+                      SB := D(AS_SUBUNIT_BODY, SUB_AD);
+                      if SB /= CONST_VOID and then D(AS_SOURCE_NAME, SB) /= CONST_VOID then
+                        if ATTACH_SUB_IN_BLOCK(BLK_B, SB) then
+                          CHANGED := TRUE;
+                        end if;
+                      end if;
+                    end if;
+                  end if;
+                end;
+              end if;
+            end loop;
+          end;
+        end loop;
+      end ATTACH_UNIT_SUBUNITS;
+
+      procedure ATTACH_GEN_BODIES(DS: TREE; ITMS: TREE) is
+        DL: SEQ_TYPE;
+        IT: TREE;
+        GI: TREE;
+        GN: TREE;
+        BL: SEQ_TYPE;
+        BI: TREE;
+        BN: TREE;
+        NH: TREE;
+        NB: TREE;
+      begin
+        if DS = CONST_VOID or else ITMS = CONST_VOID then return; end if;
+        DL := LIST(DS);
+        while not IS_EMPTY(DL) loop
+          POP(DL, IT);
+          if KIND(IT) = DN_GENERIC_DECL then
+            GI := D(AS_SOURCE_NAME, IT);
+            if GI /= CONST_VOID then
+              GN := D(LX_SYMREP, GI);
+              BL := LIST(ITMS);
+              while not IS_EMPTY(BL) loop
+                POP(BL, BI);
+                if (KIND(BI) = DN_SUBPROGRAM_BODY or else KIND(BI) = DN_PACKAGE_BODY)
+                and then D(AS_SOURCE_NAME, BI) /= CONST_VOID then
+                  BN := D(LX_SYMREP, D(AS_SOURCE_NAME, BI));
+                  if PRINTNAME(BN) = PRINTNAME(GN) then
+                    if D(SM_BODY, GI) = CONST_VOID then
+                      D(SM_BODY, GI, BI);
+                    end if;
+                    NH := D(AS_HEADER, IT);
+                    if KIND(BI) = DN_PACKAGE_BODY and then NH /= CONST_VOID and then KIND(NH) = DN_PACKAGE_SPEC then
+                      NB := D(AS_BODY, BI);
+                      if NB /= CONST_VOID and then KIND(NB) = DN_BLOCK_BODY then
+                        ATTACH_GEN_BODIES(D(AS_DECL_S1, NH), D(AS_ITEM_S, NB));
+                        ATTACH_GEN_BODIES(D(AS_DECL_S2, NH), D(AS_ITEM_S, NB));
+                      end if;
+                    end if;
+                    exit;
+                  end if;
+                end if;
+              end loop;
+            end if;
+          elsif KIND(IT) = DN_PACKAGE_DECL then
+            GI := D(AS_SOURCE_NAME, IT);
+            NH := D(AS_HEADER, IT);
+            if GI /= CONST_VOID and then NH /= CONST_VOID and then KIND(NH) = DN_PACKAGE_SPEC then
+              GN := D(LX_SYMREP, GI);
+              BL := LIST(ITMS);
+              while not IS_EMPTY(BL) loop
+                POP(BL, BI);
+                if KIND(BI) = DN_PACKAGE_BODY and then D(AS_SOURCE_NAME, BI) /= CONST_VOID then
+                  BN := D(LX_SYMREP, D(AS_SOURCE_NAME, BI));
+                  if PRINTNAME(BN) = PRINTNAME(GN) then
+                    NB := D(AS_BODY, BI);
+                    if NB /= CONST_VOID and then KIND(NB) = DN_BLOCK_BODY then
+                      ATTACH_GEN_BODIES(D(AS_DECL_S1, NH), D(AS_ITEM_S, NB));
+                      ATTACH_GEN_BODIES(D(AS_DECL_S2, NH), D(AS_ITEM_S, NB));
+                    end if;
+                    exit;
+                  end if;
+                end if;
+              end loop;
+            end if;
+          end if;
+        end loop;
+      end ATTACH_GEN_BODIES;
+
+      procedure SCAN_INST_IN_DECLS(DS: TREE; DEPTH: NATURAL := 0);
+
+      procedure ATTACH_INST_PKG_GENS(PD: TREE; DEPTH: NATURAL := 0) is
+        PID_I: constant TREE := D(AS_SOURCE_NAME, PD);
+        UK_I: constant TREE := D(AS_UNIT_KIND, PD);
+        HDR_I: TREE := CONST_VOID;
+        TMPL_N, TMPL_DEF, TMPL_SYM, TMPL_BDY, TMPL_AD, PB_BLK: TREE;
+      begin
+        if DEPTH > 8 or else PID_I = CONST_VOID or else UK_I = CONST_VOID or else KIND(UK_I) /= DN_INSTANTIATION then
+          return;
+        end if;
+        HDR_I := D(SM_SPEC, PID_I);
+        if HDR_I = CONST_VOID or else KIND(HDR_I) /= DN_PACKAGE_SPEC then
+          return;
+        end if;
+        TMPL_N := UNSELECTED(D(AS_NAME, UK_I));
+        if TMPL_N = CONST_VOID then return; end if;
+        TMPL_DEF := D(SM_DEFN, TMPL_N);
+        if TMPL_DEF = CONST_VOID then return; end if;
+        TMPL_SYM := D(LX_SYMREP, TMPL_DEF);
+        if TMPL_SYM = CONST_VOID then return; end if;
+        TMPL_AD := D(SM_BODY, TMPL_DEF);
+        if TMPL_AD = CONST_VOID then
+          TMPL_BDY := LOAD_UNIT(PRINTNAME(TMPL_SYM), ".BDY");
+          if TMPL_BDY /= CONST_VOID and then D(AS_ALL_DECL, TMPL_BDY) /= CONST_VOID
+            and then KIND(D(AS_ALL_DECL, TMPL_BDY)) = DN_PACKAGE_BODY
+          then
+            TMPL_AD := D(AS_ALL_DECL, TMPL_BDY);
+            D(SM_BODY, TMPL_DEF, TMPL_AD);
+            ATTACH_UNIT_SUBUNITS(TMPL_SYM, D(AS_BODY, TMPL_AD));
+          end if;
+        end if;
+        if TMPL_AD /= CONST_VOID and then KIND(TMPL_AD) = DN_PACKAGE_BODY then
+          PB_BLK := D(AS_BODY, TMPL_AD);
+          if PB_BLK /= CONST_VOID and then KIND(PB_BLK) = DN_BLOCK_BODY then
+            ATTACH_GEN_BODIES(D(AS_DECL_S1, HDR_I), D(AS_ITEM_S, PB_BLK));
+            ATTACH_GEN_BODIES(D(AS_DECL_S2, HDR_I), D(AS_ITEM_S, PB_BLK));
+            SCAN_INST_IN_DECLS(D(AS_ITEM_S, PB_BLK), DEPTH + 1);
+          end if;
+        end if;
+      end ATTACH_INST_PKG_GENS;
+
+      procedure SCAN_INST_IN_DECLS(DS: TREE; DEPTH: NATURAL := 0) is
+        DL: SEQ_TYPE;
+        IT: TREE;
+        NH: TREE;
+      begin
+        if DEPTH > 8 or else DS = CONST_VOID then return; end if;
+        DL := LIST(DS);
+        while not IS_EMPTY(DL) loop
+          POP(DL, IT);
+          if KIND(IT) = DN_PACKAGE_DECL then
+            if D(AS_UNIT_KIND, IT) /= CONST_VOID and then KIND(D(AS_UNIT_KIND, IT)) = DN_INSTANTIATION then
+              ATTACH_INST_PKG_GENS(IT, DEPTH + 1);
+            else
+              NH := D(AS_HEADER, IT);
+              if NH /= CONST_VOID and then KIND(NH) = DN_PACKAGE_SPEC then
+                SCAN_INST_IN_DECLS(D(AS_DECL_S1, NH), DEPTH + 1);
+                SCAN_INST_IN_DECLS(D(AS_DECL_S2, NH), DEPTH + 1);
+              end if;
+            end if;
+          elsif KIND(IT) = DN_SUBPROG_ENTRY_DECL
+            and then D(AS_UNIT_KIND, IT) /= CONST_VOID
+            and then KIND(D(AS_UNIT_KIND, IT)) = DN_INSTANTIATION
+          then
+            declare
+              TMPL_N: constant TREE := UNSELECTED(D(AS_NAME, D(AS_UNIT_KIND, IT)));
+              TMPL_DEF, TMPL_SYM, TMPL_BDY: TREE;
+            begin
+              if TMPL_N /= CONST_VOID then
+                TMPL_DEF := D(SM_DEFN, TMPL_N);
+                if TMPL_DEF /= CONST_VOID and then KIND(TMPL_DEF) = DN_GENERIC_ID
+                  and then D(SM_BODY, TMPL_DEF) = CONST_VOID
+                then
+                  TMPL_SYM := D(LX_SYMREP, TMPL_DEF);
+                  if TMPL_SYM /= CONST_VOID then
+                    TMPL_BDY := LOAD_UNIT(PRINTNAME(TMPL_SYM), ".BDY");
+                    if TMPL_BDY /= CONST_VOID and then D(AS_ALL_DECL, TMPL_BDY) /= CONST_VOID
+                      and then KIND(D(AS_ALL_DECL, TMPL_BDY)) = DN_SUBPROGRAM_BODY
+                    then
+                      D(SM_BODY, TMPL_DEF, D(AS_ALL_DECL, TMPL_BDY));
+                      ATTACH_UNIT_SUBUNITS(TMPL_SYM, D(AS_BODY, D(AS_ALL_DECL, TMPL_BDY)));
+                    end if;
+                  end if;
+                end if;
+              end if;
+            end;
+          elsif KIND(IT) = DN_PACKAGE_BODY then
+            declare
+              NB: constant TREE := D(AS_BODY, IT);
+            begin
+              if NB /= CONST_VOID and then KIND(NB) = DN_BLOCK_BODY then
+                SCAN_INST_IN_DECLS(D(AS_ITEM_S, NB), DEPTH + 1);
+              end if;
+            end;
+          end if;
+        end loop;
+      end SCAN_INST_IN_DECLS;
     begin
       while not IS_EMPTY(UL) loop
 	POP(UL, LU);
 	AD := D(AS_ALL_DECL, LU);
 	if AD /= CONST_VOID and then KIND(AD) = DN_PACKAGE_DECL then
+	  if D(AS_UNIT_KIND, AD) /= CONST_VOID and then KIND(D(AS_UNIT_KIND, AD)) = DN_INSTANTIATION then
+	    ATTACH_INST_PKG_GENS(AD);
+	  else
 	  declare
 	    PID: constant TREE := D(AS_SOURCE_NAME, AD);
 	    HDR: constant TREE := D(AS_HEADER, AD);
@@ -955,6 +1224,7 @@ procedure LIBPHASE is
 	      DL: SEQ_TYPE;
 	      IT: TREE;
 	      GI: TREE;
+	      NH: TREE;
 	    begin
 	      if DS = CONST_VOID then return; end if;
 	      DL := LIST(DS);
@@ -966,44 +1236,28 @@ procedure LIBPHASE is
 		    HAS_GEN := TRUE;
 		    return;
 		  end if;
-		end if;
-	      end loop;
-	    end SCAN_FOR_GEN;
-	    procedure ATTACH_GEN_BODIES(DS: TREE; ITMS: TREE) is
-	      DL: SEQ_TYPE;
-	      IT: TREE;
-	      GI: TREE;
-	      GN: TREE;
-	      BL: SEQ_TYPE;
-	      BI: TREE;
-	      BN: TREE;
-	    begin
-	      if DS = CONST_VOID or else ITMS = CONST_VOID then return; end if;
-	      DL := LIST(DS);
-	      while not IS_EMPTY(DL) loop
-		POP(DL, IT);
-		if KIND(IT) = DN_GENERIC_DECL then
-		  GI := D(AS_SOURCE_NAME, IT);
-		  if GI /= CONST_VOID and then D(SM_BODY, GI) = CONST_VOID then
-		    GN := D(LX_SYMREP, GI);
-		    BL := LIST(ITMS);
-		    while not IS_EMPTY(BL) loop
-		      POP(BL, BI);
-		      if (KIND(BI) = DN_SUBPROGRAM_BODY or else KIND(BI) = DN_PACKAGE_BODY)
-		      and then D(AS_SOURCE_NAME, BI) /= CONST_VOID then
-			BN := D(LX_SYMREP, D(AS_SOURCE_NAME, BI));
-			if PRINTNAME(BN) = PRINTNAME(GN) then
-			  D(SM_BODY, GI, BI);
-			  exit;
-			end if;
-		      end if;
-		    end loop;
+		  NH := D(AS_HEADER, IT);
+		  if NH /= CONST_VOID and then KIND(NH) = DN_PACKAGE_SPEC then
+		    SCAN_FOR_GEN(D(AS_DECL_S1, NH));
+		    if HAS_GEN then return; end if;
+		    SCAN_FOR_GEN(D(AS_DECL_S2, NH));
+		    if HAS_GEN then return; end if;
+		  end if;
+		elsif KIND(IT) = DN_PACKAGE_DECL then
+		  NH := D(AS_HEADER, IT);
+		  if NH /= CONST_VOID and then KIND(NH) = DN_PACKAGE_SPEC then
+		    SCAN_FOR_GEN(D(AS_DECL_S1, NH));
+		    if HAS_GEN then return; end if;
+		    SCAN_FOR_GEN(D(AS_DECL_S2, NH));
+		    if HAS_GEN then return; end if;
 		  end if;
 		end if;
 	      end loop;
-	    end ATTACH_GEN_BODIES;
+	    end SCAN_FOR_GEN;
 	  begin
 	    if PID /= CONST_VOID and then HDR /= CONST_VOID and then KIND(HDR) = DN_PACKAGE_SPEC then
+	      SCAN_INST_IN_DECLS(D(AS_DECL_S1, HDR));
+	      SCAN_INST_IN_DECLS(D(AS_DECL_S2, HDR));
 	      SCAN_FOR_GEN(D(AS_DECL_S1, HDR));
 	      if not HAS_GEN then SCAN_FOR_GEN(D(AS_DECL_S2, HDR)); end if;
 	      if HAS_GEN then
@@ -1028,6 +1282,7 @@ procedure LIBPHASE is
 		      PB_BLK: constant TREE := D(AS_BODY, D(AS_ALL_DECL, BDY_U));
 		    begin
 		      if PB_BLK /= CONST_VOID and then KIND(PB_BLK) = DN_BLOCK_BODY then
+			ATTACH_UNIT_SUBUNITS(GNAME, PB_BLK);
 			ATTACH_GEN_BODIES(D(AS_DECL_S1, HDR), D(AS_ITEM_S, PB_BLK));
 			ATTACH_GEN_BODIES(D(AS_DECL_S2, HDR), D(AS_ITEM_S, PB_BLK));
 		      end if;
@@ -1037,6 +1292,7 @@ procedure LIBPHASE is
 	      end if;
 	    end if;
 	  end;
+	  end if;
 	elsif AD /= CONST_VOID and then KIND(AD) = DN_GENERIC_DECL then
 	  GID := D(AS_SOURCE_NAME, AD);
 	  if GID /= CONST_VOID and then D(SM_BODY, GID) = CONST_VOID then
@@ -1060,78 +1316,11 @@ procedure LIBPHASE is
 	      and then (KIND(D(AS_ALL_DECL, BDY_U)) = DN_SUBPROGRAM_BODY
 			or else KIND(D(AS_ALL_DECL, BDY_U)) = DN_PACKAGE_BODY) then
 		D(SM_BODY, GID, D(AS_ALL_DECL, BDY_U));
-		-- P3-5.3: Recursively load & attach any separately-compiled .SUB subunits belonging to this library generic (ca3011a)
-		declare
-		  BDY_D: constant TREE := D(AS_ALL_DECL, BDY_U);
-		  BLK_B: constant TREE := D(AS_BODY, BDY_D);
-		  CHANGED: BOOLEAN := TRUE;
-		  function ATTACH_SUB_IN_BLOCK(BLK: TREE; SB: TREE) return BOOLEAN is
-		    ITL: SEQ_TYPE;
-		    IT: TREE;
-		    SUB_BLK: TREE;
-		  begin
-		    if BLK = CONST_VOID or else KIND(BLK) /= DN_BLOCK_BODY
-		      or else D(AS_ITEM_S, BLK) = CONST_VOID
-		    then
-		      return FALSE;
-		    end if;
-		    ITL := LIST(D(AS_ITEM_S, BLK));
-		    while not IS_EMPTY(ITL) loop
-		      POP(ITL, IT);
-		      if KIND(IT) = DN_SUBPROGRAM_BODY or else KIND(IT) = DN_PACKAGE_BODY or else KIND(IT) = DN_TASK_BODY then
-			if KIND(IT) = KIND(SB)
-			  and then D(AS_BODY, IT) /= CONST_VOID
-			  and then KIND(D(AS_BODY, IT)) = DN_STUB
-			  and then D(AS_SOURCE_NAME, IT) /= CONST_VOID
-			  and then PRINTNAME(D(LX_SYMREP, D(AS_SOURCE_NAME, IT))) =
-				   PRINTNAME(D(LX_SYMREP, D(AS_SOURCE_NAME, SB)))
-			then
-			  D(AS_BODY, IT, D(AS_BODY, SB));
-			  return TRUE;
-			end if;
-			SUB_BLK := D(AS_BODY, IT);
-			if SUB_BLK /= CONST_VOID and then KIND(SUB_BLK) = DN_BLOCK_BODY then
-			  if ATTACH_SUB_IN_BLOCK(SUB_BLK, SB) then
-			    return TRUE;
-			  end if;
-			end if;
-		      end if;
-		    end loop;
-		    return FALSE;
-		  end ATTACH_SUB_IN_BLOCK;
-		begin
-		  if BLK_B /= CONST_VOID and then KIND(BLK_B) = DN_BLOCK_BODY then
-		    for PASS in 1 .. 6 loop
-		      exit when not CHANGED;
-		      CHANGED := FALSE;
-		      declare
-			LIS: SEQ_TYPE := LIB_INFO_SEQ;
-			LI: TREE;
-			SUB_U, SUB_AD, SB: TREE;
-		      begin
-			while not IS_EMPTY(LIS) loop
-			  POP(LIS, LI);
-			  if PRINTNAME(D(XD_PRIMARY, LI)) = PRINTNAME(GNAME)
-			    and then PRINTNAME(D(XD_SECONDARY, LI)) /= "$"
-			  then
-			    SUB_U := LOAD_UNIT(STORESYM(PRINTNAME(D(XD_SHORT, LI)) & ".SUB"));
-			    if SUB_U /= CONST_VOID and then D(AS_ALL_DECL, SUB_U) /= CONST_VOID
-			      and then KIND(D(AS_ALL_DECL, SUB_U)) = DN_SUBUNIT
-			    then
-			      SUB_AD := D(AS_ALL_DECL, SUB_U);
-			      SB := D(AS_SUBUNIT_BODY, SUB_AD);
-			      if SB /= CONST_VOID and then D(AS_SOURCE_NAME, SB) /= CONST_VOID then
-				if ATTACH_SUB_IN_BLOCK(BLK_B, SB) then
-				  CHANGED := TRUE;
-				end if;
-			      end if;
-			    end if;
-			  end if;
-			end loop;
-		      end;
-		    end loop;
-		  end if;
-		end;
+		ATTACH_UNIT_SUBUNITS(GNAME, D(AS_BODY, D(AS_ALL_DECL, BDY_U)));
+		if D(AS_BODY, D(AS_ALL_DECL, BDY_U)) /= CONST_VOID
+		and then KIND(D(AS_BODY, D(AS_ALL_DECL, BDY_U))) = DN_BLOCK_BODY then
+		  SCAN_INST_IN_DECLS(D(AS_ITEM_S, D(AS_BODY, D(AS_ALL_DECL, BDY_U))));
+		end if;
 	      end if;
 	    end if;
 	  end if;

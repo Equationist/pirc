@@ -2,8 +2,10 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 
 with Ada.Containers.Hashed_Maps;
+with Ada.Containers.Indefinite_Hashed_Maps;
 with Ada.Containers.Hashed_Sets;
 with Ada.Containers.Vectors;
+with Ada.Strings.Hash;
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
 with Interfaces; use Interfaces;
 with USERPK; use USERPK;
@@ -14,6 +16,7 @@ package Cg_State is
 
    function Hash_U32 (K : Unsigned_32) return Ada.Containers.Hash_Type;
    function Hash_U64 (K : Unsigned_64) return Ada.Containers.Hash_Type;
+   function Inst_Tagged_Key (Key : Unsigned_32; Tag : String) return Unsigned_32;
 
    -- Type descriptor cached per DIANA type spec
    type Type_Kind is
@@ -30,20 +33,21 @@ package Cg_State is
       Idx_Type  : TREE := (0, 0, 0);
    end record;
 
-   Max_Array_Dims : constant Natural := 8;
-   Arr_Desc_Size  : constant Natural := 8 + 2 * Max_Array_Dims * 8; -- 136 bytes
+   Max_Array_Dims : constant Natural := 16;
+   Arr_Desc_Size  : constant Natural := 8 + 2 * Max_Array_Dims * 8; -- 264 bytes
 
    type Dim_Array is array (1 .. Max_Array_Dims) of Dim_Bound;
 
    type Type_Info is record
-      Kind        : Type_Kind := TK_Void;
-      Pir_Type    : Unbounded_String;
-      Byte_Size   : Natural := 0;
-      Align       : Natural := 1;
-      NDims       : Natural := 0;
-      Dims        : Dim_Array;
-      Elem_Type   : TREE := (0, 0, 0);
-      Is_Dynamic  : Boolean := False;
+      Kind          : Type_Kind := TK_Void;
+      Pir_Type      : Unbounded_String;
+      Byte_Size     : Natural := 0;
+      Align         : Natural := 1;
+      NDims         : Natural := 0;
+      Dims          : Dim_Array;
+      Elem_Type     : TREE := (0, 0, 0);
+      Is_Dynamic    : Boolean := False;
+      Is_Bit_Packed : Boolean := False;
    end record;
 
    package Type_Maps is new Ada.Containers.Hashed_Maps
@@ -115,6 +119,9 @@ package Cg_State is
       -- For bitfield component object renamings (LRM 8.5, 13.4):
       Is_Bitfield     : Boolean := False;
       BF_FE           : Field_Entry;
+      -- For packed Boolean array element renamings (pragma Pack):
+      Is_Bit_Elem     : Boolean := False;
+      Bit_Idx_Reg     : Unbounded_String;
    end record;
 
    package Var_Maps is new Ada.Containers.Hashed_Maps
@@ -138,11 +145,14 @@ package Cg_State is
       Is_External    : Boolean := False;
       Is_Emitted     : Boolean := False;
       Is_C_Interface : Boolean := False;
+      Is_C_Export    : Boolean := False;
       Elab_Flag      : Unbounded_String;
       Elab_Is_Local  : Boolean := False;
       Elab_Owner     : Unsigned_32 := 0;
       Elab_Cap_Slot  : Natural := 0;
       Elab_Local_Ptr : Unbounded_String;
+      SL_Display_Global : Unbounded_String;
+      Frame_Display_Sym : Unbounded_String;
    end record;
 
    package Subp_Maps is new Ada.Containers.Hashed_Maps
@@ -205,6 +215,12 @@ package Cg_State is
       Hash            => Hash_U32,
       Equivalent_Keys => "=");
 
+   package Str_Str_Maps is new Ada.Containers.Indefinite_Hashed_Maps
+     (Key_Type        => String,
+      Element_Type    => Unbounded_String,
+      Hash            => Ada.Strings.Hash,
+      Equivalent_Keys => "=");
+
    package U32_U32_Maps is new Ada.Containers.Hashed_Maps
      (Key_Type        => Unsigned_32,
       Element_Type    => Unsigned_32,
@@ -238,12 +254,15 @@ package Cg_State is
       Equivalent_Keys => "=");
 
    -- Scalar out / in-out copy-out entries (Ada 83 LRM 6.2(7) by-copy semantics)
+   -- Also used for subunit Dijkstra-display save/restore entries (Stub_Restores)
    type Copy_Out_Entry is record
-      Ptr_Reg  : Unbounded_String;
-      Loc_Reg  : Unbounded_String;
-      Pir_Type : Unbounded_String;
-      Align    : Natural := 4;
-      Ada_Type : TREE := (0, 0, 0);
+      Ptr_Reg   : Unbounded_String;
+      Loc_Reg   : Unbounded_String;
+      Pir_Type  : Unbounded_String;
+      Align     : Natural := 4;
+      Ada_Type  : TREE := (0, 0, 0);
+      Byte_Size : Natural := 0;
+      Flag_Reg  : Unbounded_String := Null_Unbounded_String;
    end record;
 
    package Copy_Out_Vecs is new Ada.Containers.Vectors (Natural, Copy_Out_Entry);
@@ -261,6 +280,10 @@ package Cg_State is
       Fam_Lo_Sym    : Unbounded_String;
       Fam_Hi_Sym    : Unbounded_String;
       Fam_Exported  : Boolean := False;
+      Fam_Is_Local  : Boolean := False;
+      Fam_Owner     : Unsigned_32 := 0;
+      Fam_Cap_Slot  : Natural := 0;
+      Fam_Local_Reg : Unbounded_String;
       Entry_Header  : TREE := (0, 0, 0);
       Pkt_Type      : Unbounded_String;
       Has_Params    : Boolean := False;
@@ -302,11 +325,16 @@ package Cg_State is
       Has_Dyn_Entries  : Boolean := False;
       Dyn_Entries_Sym  : Unbounded_String;
       Dyn_Entries_Exp  : Boolean := False;
+      Dyn_Is_Local     : Boolean := False;
+      Dyn_Owner        : Unsigned_32 := 0;
+      Dyn_Cap_Slot     : Natural := 0;
+      Dyn_Local_Reg    : Unbounded_String;
       Parent_Subp      : Unsigned_32 := 0;
       Needs_SL         : Boolean := False;
       Is_Emitted       : Boolean := False;
       Elab_Flag        : Unbounded_String;
       Elab_Is_Local    : Boolean := False;
+      Elab_Is_Tls      : Boolean := False;
       Elab_Owner       : Unsigned_32 := 0;
       Elab_Cap_Slot    : Natural := 0;
       Elab_Fallback    : Unbounded_String;
@@ -373,13 +401,14 @@ package Cg_State is
 
    -- Pre-evaluated subtype bounds / discriminants / component constraint expressions (LRM 3.2.1, 3.7.2)
    type Saved_Range_Info is record
-      Lo_Ptr     : Unbounded_String;
-      Hi_Ptr     : Unbounded_String;
-      Pir_Type   : Unbounded_String;
-      Align      : Natural := 4;
-      Is_Global  : Boolean := False;
-      Owner_Subp : Unsigned_32 := 0;
-      Cap_Slot   : Natural := 0;
+      Lo_Ptr       : Unbounded_String;
+      Hi_Ptr       : Unbounded_String;
+      Ext_Pair_Sym : Unbounded_String; -- exported/imported [2 x Pir_Type] global symbol (cross-CU)
+      Pir_Type     : Unbounded_String;
+      Align        : Natural := 4;
+      Is_Global    : Boolean := False;
+      Owner_Subp   : Unsigned_32 := 0;
+      Cap_Slot     : Natural := 0;
    end record;
 
    package Saved_Range_Maps is new Ada.Containers.Hashed_Maps
@@ -393,13 +422,14 @@ package Cg_State is
    type Saved_Disc_Aligns is array (1 .. 8) of Natural;
 
    type Saved_Disc_Info is record
-      Count      : Natural := 0;
-      Ptrs       : Saved_Disc_Ptrs;
-      Pir_Types  : Saved_Disc_Types;
-      Aligns     : Saved_Disc_Aligns := (others => 4);
-      Is_Global  : Boolean := False;
-      Owner_Subp : Unsigned_32 := 0;
-      Cap_Slot   : Natural := 0;
+      Count       : Natural := 0;
+      Ptrs        : Saved_Disc_Ptrs;
+      Ext_Arr_Sym : Unbounded_String; -- exported/imported [8 x i64] global symbol (cross-CU)
+      Pir_Types   : Saved_Disc_Types;
+      Aligns      : Saved_Disc_Aligns := (others => 4);
+      Is_Global   : Boolean := False;
+      Owner_Subp  : Unsigned_32 := 0;
+      Cap_Slot    : Natural := 0;
    end record;
 
    package Saved_Disc_Maps is new Ada.Containers.Hashed_Maps
@@ -458,13 +488,17 @@ package Cg_State is
       Gen_Elab_Locals  : U32_Str_Maps.Map; -- generic key -> local alloca i8 ptr in owning subp
       Gen_Elab_Owners  : U32_U32_Maps.Map; -- generic key -> owning subp key for Gen_Elab_Locals
       Generic_Subst    : Tree_Maps.Map; -- active formal -> actual during generic emission
+      Param_Alias      : Tree_Maps.Map; -- separate-spec body-param -> spec-param alias (keeps Generic_Subst empty!)
       Subp_Renames     : Tree_Maps.Map; -- SID -> DN_RENAMES_UNIT (when instant.a leaves SM_UNIT_DESC void)
       Gen_Inst_Tag     : Unbounded_String; -- per-instantiation disambiguator for local subps
+      Gen_Export_Pfx   : Unbounded_String; -- cross-unit export prefix for library generic inst body items
       In_Gen_Body      : Boolean := False; -- True while emitting a generic body (incl. nested packages inside it)
       In_Subunit       : Boolean := False; -- True when emitting a DN_SUBUNIT compilation unit
       In_Lib_Pkg_Body  : Boolean := False; -- True when emitting a non-support library package body
       Has_Stubs        : Boolean := False; -- True when emitting a unit that contains DN_STUB declarations
       Exc_Tags         : U32_Str_Maps.Map; -- exception key -> @__ada_exc_... symbol name
+      C_Export_Names   : U32_Str_Maps.Map; -- subp key -> external C symbol from pragma Export
+      C_Export_Scanned : U32_Sets.Set;     -- package/list keys already scanned for pragma Export
 
       -- Current subprogram / task state
       Cur_Subp_Key      : Unsigned_32 := 0;
@@ -482,16 +516,26 @@ package Cg_State is
       Cur_Is_Func                 : Boolean := False;
       Uplevel_Cache     : U64_Str_Maps.Map; -- (Owner_Subp << 32 | Slot) -> entry-block uplevel var addr reg
       Pkg_Task_Groups   : I64_Maps.Map;  -- local package task group IDs (PID key -> group_id)
+      Pkgs_With_Bodies  : U32_Sets.Set;  -- package ID keys known to have a package body in this CU
+      Record_Subu_Body_Vars : Boolean := False;
+      Subu_Body_Vars    : Copy_Out_Vecs.Vector; -- globals declared in a non-library separate package body
       Cur_Task_Group_Id : Integer_64 := 0;
       Next_Task_Group_Id : Integer_64 := 1;
       Renamed_Entries   : Renamed_Entry_Maps.Map; -- SID key -> pre-evaluated task/idx globals
       Access_Masters    : Access_Master_Maps.Map; -- access base type key -> declaring master binding
-      Saved_Type_Ranges : Saved_Range_Maps.Map; -- scalar subtype key -> pre-evaluated Lo/Hi allocas/globals
-      Saved_Var_Ranges  : Saved_Range_Maps.Map; -- object ID key -> per-object frozen Lo/Hi (multi-object decls)
-      Saved_Type_Discs  : Saved_Disc_Maps.Map;  -- constrained record key -> pre-evaluated disc allocas/globals
-      Saved_Expr_Vals   : Saved_Expr_Maps.Map;  -- record comp constraint expr key -> pre-evaluated alloca/global
+      Saved_Type_Ranges    : Saved_Range_Maps.Map; -- scalar subtype key -> pre-evaluated Lo/Hi allocas/globals
+      Saved_Var_Ranges     : Saved_Range_Maps.Map; -- object ID key -> per-object frozen Lo/Hi (multi-object decls)
+      Saved_Var_Acc_Ranges : Saved_Range_Maps.Map; -- Inst_Tagged_Key(Obj_Key, "dN") -> per-object access-to-array dim ranges
+      Saved_Type_Discs     : Saved_Disc_Maps.Map;  -- constrained record key -> pre-evaluated disc allocas/globals
+      Saved_Var_Discs      : Saved_Disc_Maps.Map;  -- object ID key -> per-object frozen discs (record / access-to-record)
+      Ext_Type_Range_Syms  : U32_Str_Maps.Map;     -- external library array index subtype key -> @ada_sr__...__dN
+      Elab_Active_Types    : U32_Sets.Set;         -- types currently being elaborated (suppress self-import)
+      Saved_Expr_Vals      : Saved_Expr_Maps.Map;  -- record comp constraint expr key -> pre-evaluated alloca/global
       Gen_Local_Exc_Tags : U32_Str_Maps.Map;    -- generic-local exception key -> tagged @__ada_exc_... sym
       Pool_Used_Syms     : U32_Str_Maps.Map;    -- access base type key -> declaring @ada_pool_used... sym
+      Pool_Used_Locals   : Saved_Expr_Maps.Map; -- local access base type key -> stack alloca / cap slot
+      C_Extern_Sigs      : Str_Str_Maps.Map;    -- C extern @sym -> first declared signature
+      C_Sig_Counter      : Natural := 0;
 
       Loops                : Loop_Vecs.Vector;
       Handlers             : Handler_Vecs.Vector;
@@ -535,6 +579,7 @@ package Cg_State is
       Cur_Is_Func                 : Boolean := False;
       Has_Stubs                   : Boolean := False;
       In_Lib_Pkg_Body             : Boolean := False;
+      Record_Subu_Body_Vars       : Boolean := False;
       Cur_Task_Group_Id           : Integer_64 := 0;
       Loops                       : Loop_Vecs.Vector;
       Handlers                    : Handler_Vecs.Vector;
@@ -584,6 +629,7 @@ package Cg_State is
 
    -- Resolve and materialize PIR type info for any DIANA type spec
    function Get_Type_Info (Ctx : in out Context; Raw_Type : TREE) return Type_Info;
+   function Is_Bit_Packed_Bool_Array (Ctx : in out Context; TS : TREE) return Boolean;
 
    -- Check whether a record/private type has discriminants with defaults, or whether a param needs a hidden 'CONSTRAINED i8 arg
    function Record_Has_Default_Discs (Ctx : Context; Raw_T : TREE) return Boolean;
@@ -610,8 +656,12 @@ package Cg_State is
    -- Emit runtime externs are declared
    procedure Ensure_Runtime_Externs (Ctx : in out Context);
 
-   -- Check whether a subprogram has `pragma INTERFACE (C, ...)`
+   -- Check whether a subprogram has `pragma INTERFACE/IMPORT (C, ...)` or `pragma EXPORT (C, ...)`
    function Is_C_Interfaced (Subp_Id : TREE) return Boolean;
+   function C_Import_Name (Subp_Id : TREE) return String;
+   procedure Scan_C_Export_Pragmas (Ctx : in out Context; Decl_List : TREE);
+   function Get_C_Export_Name (Ctx : in out Context; Subp_Id : TREE) return String;
+   function C_Ret_Ext_Attr (Ctx : in out Context; Ret_Type : TREE) return String;
 
    -- Compute deterministic mangled PIR symbol name for a subprogram
    function Mangle_Subp_Name

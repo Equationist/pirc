@@ -7,6 +7,7 @@ with MAKENOD; use MAKENOD;
 with GENSUBS; use GENSUBS;
 with HOMUNIT; use HOMUNIT;
 with EXPTYPE, EXPRESO; use EXPTYPE, EXPRESO;
+with AGGRESO;
 with REQUTIL; use REQUTIL;
 with REDSUBP; use REDSUBP;
 with SETUTIL; use SETUTIL;
@@ -618,11 +619,26 @@ package body INSTANT is
     begin
 	case KIND(FORMAL_ID) is
 	when DN_IN_ID | DN_IN_OUT_ID =>
-	    BASE_TYPE := GET_BASE_TYPE(FORMAL_ID);
-	    SUBSTITUTE(BASE_TYPE, NODE_HASH, H);
-	    EVAL_EXP_TYPES(ACTUAL_EXP, TYPESET);
-	    REQUIRE_TYPE(GET_BASE_TYPE(BASE_TYPE), ACTUAL_EXP, TYPESET);
-	    ACTUAL_EXP := RESOLVE_EXP(ACTUAL_EXP, TYPESET);
+	    declare
+		FORMAL_SUB: TREE := D(SM_OBJ_TYPE, FORMAL_ID);
+		U_FSUB: TREE := CONST_VOID;
+	    begin
+		SUBSTITUTE(FORMAL_SUB, NODE_HASH, H);
+		BASE_TYPE := GET_BASE_TYPE(FORMAL_ID);
+		SUBSTITUTE(BASE_TYPE, NODE_HASH, H);
+		EVAL_EXP_TYPES(ACTUAL_EXP, TYPESET);
+		REQUIRE_TYPE(GET_BASE_TYPE(BASE_TYPE), ACTUAL_EXP, TYPESET);
+		if FORMAL_SUB /= CONST_VOID then
+		    U_FSUB := UNWRAP_FULL_TYPE_SPEC(FORMAL_SUB);
+		end if;
+		if KIND(FORMAL_ID) = DN_IN_ID and then U_FSUB /= CONST_VOID
+		and then KIND(U_FSUB) = DN_CONSTRAINED_ARRAY then
+		    ACTUAL_EXP := AGGRESO.RESOLVE_TARGET_EXP
+			( ACTUAL_EXP, FORMAL_SUB, TYPESET, CHECK_OTHERS => TRUE );
+		else
+		    ACTUAL_EXP := RESOLVE_EXP(ACTUAL_EXP, TYPESET);
+		end if;
+	    end;
 	    if ACTUAL_EXP /= CONST_VOID then
 		FREEZE_TYPE(EXPR_TYPE_OR_VOID(ACTUAL_EXP));
 		if KIND(FORMAL_ID) = DN_IN_ID then
@@ -836,6 +852,10 @@ package body INSTANT is
 				G_SPEC: TREE := CONST_VOID;
 			    begin
 				if IS_UNCON_NO_DEF and then GEN_ID /= CONST_VOID and then KIND(GEN_ID) = DN_GENERIC_ID then
+				    if PRINTNAME(D(LX_SYMREP, GEN_ID)) = "UNCHECKED_CONVERSION"
+				    and then PRINTNAME(D(LX_SYMREP, FORMAL_ID)) = "TARGET" then
+					ERROR(SRC_POS, "Unchecked_Conversion target subtype must be constrained");
+				    end if;
 				    G_SPEC := D(SM_SPEC, GEN_ID);
 				    if G_SPEC /= CONST_VOID and then KIND(G_SPEC) = DN_PACKAGE_SPEC then
 					if DECL_S_USES_UNCON_FORMAL(D(AS_DECL_S1, G_SPEC), FORMAL_ID)
@@ -1222,6 +1242,129 @@ package body INSTANT is
                             D(SM_LITERAL_S, TYPE_SPEC, D(SM_LITERAL_S, BASE_TYPE));
                             D(CD_IMPL_SIZE, TYPE_SPEC, D(CD_IMPL_SIZE, BASE_TYPE));
                         end if;
+                    elsif KIND(TYPE_SPEC) = DN_INTEGER then
+                        BASE_TYPE := GET_BASE_TYPE(TYPE_SPEC);
+                        if KIND(BASE_TYPE) = DN_INTEGER
+                        and then D(SM_DERIVED, BASE_TYPE) /= CONST_VOID then
+                            declare
+                                DER_T: constant TREE := D(SM_DERIVED, BASE_TYPE);
+                                DER_BT: constant TREE := GET_BASE_TYPE(DER_T);
+                                FORMAL_DER: constant BOOLEAN :=
+                                    D(SM_RANGE, BASE_TYPE) = CONST_VOID;
+                            begin
+                                if KIND(DER_T) = DN_INTEGER then
+                                    if FORMAL_DER and then D(CD_IMPL_SIZE, DER_BT) /= CONST_VOID then
+                                        D(CD_IMPL_SIZE, BASE_TYPE, D(CD_IMPL_SIZE, DER_BT));
+                                    end if;
+                                    if D(SM_RANGE, BASE_TYPE) = CONST_VOID
+                                    and then D(SM_RANGE, DER_BT) /= CONST_VOID then
+                                        D(SM_RANGE, BASE_TYPE, D(SM_RANGE, DER_BT));
+                                    end if;
+                                    if TYPE_SPEC /= BASE_TYPE then
+                                        if FORMAL_DER
+                                        and then D(CD_IMPL_SIZE, TYPE_SPEC) = CONST_VOID
+                                        and then D(CD_IMPL_SIZE, DER_BT) /= CONST_VOID then
+                                            D(CD_IMPL_SIZE, TYPE_SPEC, D(CD_IMPL_SIZE, DER_BT));
+                                        end if;
+                                        if D(SM_RANGE, TYPE_SPEC) = CONST_VOID
+                                        and then D(SM_RANGE, DER_T) /= CONST_VOID then
+                                            D(SM_RANGE, TYPE_SPEC, D(SM_RANGE, DER_T));
+                                        end if;
+                                    end if;
+                                end if;
+                            end;
+                        end if;
+                    elsif KIND(TYPE_SPEC) = DN_FLOAT then
+                        BASE_TYPE := GET_BASE_TYPE(TYPE_SPEC);
+                        if KIND(BASE_TYPE) = DN_FLOAT
+                        and then D(SM_DERIVED, BASE_TYPE) /= CONST_VOID then
+                            declare
+                                DER_T: constant TREE := D(SM_DERIVED, BASE_TYPE);
+                                DER_BT: constant TREE := GET_BASE_TYPE(DER_T);
+                                FORMAL_DER: constant BOOLEAN :=
+                                    D(SM_RANGE, BASE_TYPE) = CONST_VOID
+                                    or else D(SM_ACCURACY, BASE_TYPE) = CONST_VOID;
+                            begin
+                                if KIND(DER_T) = DN_FLOAT then
+                                    if FORMAL_DER and then D(CD_IMPL_SIZE, DER_BT) /= CONST_VOID then
+                                        D(CD_IMPL_SIZE, BASE_TYPE, D(CD_IMPL_SIZE, DER_BT));
+                                    end if;
+                                    if D(SM_ACCURACY, BASE_TYPE) = CONST_VOID
+                                    and then D(SM_ACCURACY, DER_BT) /= CONST_VOID then
+                                        D(SM_ACCURACY, BASE_TYPE, D(SM_ACCURACY, DER_BT));
+                                    end if;
+                                    if D(SM_RANGE, BASE_TYPE) = CONST_VOID
+                                    and then D(SM_RANGE, DER_BT) /= CONST_VOID then
+                                        D(SM_RANGE, BASE_TYPE, D(SM_RANGE, DER_BT));
+                                    end if;
+                                    if TYPE_SPEC /= BASE_TYPE then
+                                        if FORMAL_DER
+                                        and then D(CD_IMPL_SIZE, TYPE_SPEC) = CONST_VOID
+                                        and then D(CD_IMPL_SIZE, DER_BT) /= CONST_VOID then
+                                            D(CD_IMPL_SIZE, TYPE_SPEC, D(CD_IMPL_SIZE, DER_BT));
+                                        end if;
+                                        if D(SM_ACCURACY, TYPE_SPEC) = CONST_VOID
+                                        and then D(SM_ACCURACY, DER_T) /= CONST_VOID then
+                                            D(SM_ACCURACY, TYPE_SPEC, D(SM_ACCURACY, DER_T));
+                                        end if;
+                                        if D(SM_RANGE, TYPE_SPEC) = CONST_VOID
+                                        and then D(SM_RANGE, DER_T) /= CONST_VOID then
+                                            D(SM_RANGE, TYPE_SPEC, D(SM_RANGE, DER_T));
+                                        end if;
+                                    end if;
+                                end if;
+                            end;
+                        end if;
+                    elsif KIND(TYPE_SPEC) = DN_FIXED then
+                        BASE_TYPE := GET_BASE_TYPE(TYPE_SPEC);
+                        if KIND(BASE_TYPE) = DN_FIXED
+                        and then D(SM_DERIVED, BASE_TYPE) /= CONST_VOID then
+                            declare
+                                DER_T: constant TREE := D(SM_DERIVED, BASE_TYPE);
+                                DER_BT: constant TREE := GET_BASE_TYPE(DER_T);
+                                FORMAL_DER: constant BOOLEAN :=
+                                    D(SM_RANGE, BASE_TYPE) = CONST_VOID
+                                    or else D(SM_ACCURACY, BASE_TYPE) = CONST_VOID
+                                    or else D(CD_IMPL_SMALL, BASE_TYPE) = CONST_VOID;
+                            begin
+                                if KIND(DER_T) = DN_FIXED then
+                                    if FORMAL_DER and then D(CD_IMPL_SIZE, DER_BT) /= CONST_VOID then
+                                        D(CD_IMPL_SIZE, BASE_TYPE, D(CD_IMPL_SIZE, DER_BT));
+                                    end if;
+                                    if D(CD_IMPL_SMALL, BASE_TYPE) = CONST_VOID
+                                    and then D(CD_IMPL_SMALL, DER_BT) /= CONST_VOID then
+                                        D(CD_IMPL_SMALL, BASE_TYPE, D(CD_IMPL_SMALL, DER_BT));
+                                    end if;
+                                    if D(SM_ACCURACY, BASE_TYPE) = CONST_VOID
+                                    and then D(SM_ACCURACY, DER_BT) /= CONST_VOID then
+                                        D(SM_ACCURACY, BASE_TYPE, D(SM_ACCURACY, DER_BT));
+                                    end if;
+                                    if D(SM_RANGE, BASE_TYPE) = CONST_VOID
+                                    and then D(SM_RANGE, DER_BT) /= CONST_VOID then
+                                        D(SM_RANGE, BASE_TYPE, D(SM_RANGE, DER_BT));
+                                    end if;
+                                    if TYPE_SPEC /= BASE_TYPE then
+                                        if FORMAL_DER
+                                        and then D(CD_IMPL_SIZE, TYPE_SPEC) = CONST_VOID
+                                        and then D(CD_IMPL_SIZE, DER_BT) /= CONST_VOID then
+                                            D(CD_IMPL_SIZE, TYPE_SPEC, D(CD_IMPL_SIZE, DER_BT));
+                                        end if;
+                                        if D(CD_IMPL_SMALL, TYPE_SPEC) = CONST_VOID
+                                        and then D(CD_IMPL_SMALL, DER_T) /= CONST_VOID then
+                                            D(CD_IMPL_SMALL, TYPE_SPEC, D(CD_IMPL_SMALL, DER_T));
+                                        end if;
+                                        if D(SM_ACCURACY, TYPE_SPEC) = CONST_VOID
+                                        and then D(SM_ACCURACY, DER_T) /= CONST_VOID then
+                                            D(SM_ACCURACY, TYPE_SPEC, D(SM_ACCURACY, DER_T));
+                                        end if;
+                                        if D(SM_RANGE, TYPE_SPEC) = CONST_VOID
+                                        and then D(SM_RANGE, DER_T) /= CONST_VOID then
+                                            D(SM_RANGE, TYPE_SPEC, D(SM_RANGE, DER_T));
+                                        end if;
+                                    end if;
+                                end if;
+                            end;
+                        end if;
                     end if;
                     DERIVED.REMEMBER_DERIVED_DECL(DECL);
                 end if;
@@ -1421,6 +1564,20 @@ package body INSTANT is
 		    or else STM_S_USES_UNCON_FORMAL(D(AS_STM_S, D(AS_BODY, IT)), FORMAL_ID, DEPTH + 1) then
 			return TRUE;
 		    end if;
+		    if D(AS_ALTERNATIVE_S, D(AS_BODY, IT)) /= CONST_VOID then
+			declare
+			    AL: SEQ_TYPE := LIST(D(AS_ALTERNATIVE_S, D(AS_BODY, IT)));
+			    A: TREE;
+			begin
+			    while not IS_EMPTY(AL) loop
+				POP(AL, A);
+				if KIND(A) = DN_ALTERNATIVE
+				and then STM_S_USES_UNCON_FORMAL(D(AS_STM_S, A), FORMAL_ID, DEPTH + 1) then
+				    return TRUE;
+				end if;
+			    end loop;
+			end;
+		    end if;
 		end if;
 	    when others =>
 		null;
@@ -1545,6 +1702,20 @@ package body INSTANT is
 	    if DECL_S_USES_UNCON_FORMAL(D(AS_ITEM_S, BB), FORMAL_ID, 0)
 	    or else STM_S_USES_UNCON_FORMAL(D(AS_STM_S, BB), FORMAL_ID, 0) then
 		ERROR(SRC_POS, "Unconstrained actual without defaults not allowed for generic formal");
+	    elsif D(AS_ALTERNATIVE_S, BB) /= CONST_VOID then
+		declare
+		    AL: SEQ_TYPE := LIST(D(AS_ALTERNATIVE_S, BB));
+		    A: TREE;
+		begin
+		    while not IS_EMPTY(AL) loop
+			POP(AL, A);
+			if KIND(A) = DN_ALTERNATIVE
+			and then STM_S_USES_UNCON_FORMAL(D(AS_STM_S, A), FORMAL_ID, 0) then
+			    ERROR(SRC_POS, "Unconstrained actual without defaults not allowed for generic formal");
+			    exit;
+			end if;
+		    end loop;
+		end;
 	    end if;
 	end if;
     end CHECK_GEN_BODY_UNCON;

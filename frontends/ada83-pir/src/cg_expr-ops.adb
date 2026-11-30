@@ -66,14 +66,17 @@ package body Cg_Expr.Ops is
       BO             : constant String := Next_Reg (Ctx.E, "abo");
       Nx             : constant String := Next_Reg (Ctx.E, "anx");
       BT             : constant TREE := Subst_Base_Type (Ctx, L.Ada_Type);
+      LTI            : constant Type_Info := Get_Type_Info (Ctx, L.Ada_Type);
+      RTI_B          : constant Type_Info := Get_Type_Info (Ctx, Res_Type);
+      Is_Bit_P       : constant Boolean := LTI.Is_Bit_Packed or else RTI_B.Is_Bit_Packed;
       CompT          : constant TREE :=
         (if not Is_Void_Tree (BT) and then KIND (BT) in DN_ARRAY | DN_CONSTRAINED_ARRAY
          then Subst_Tree (Ctx, D (SM_COMP_TYPE, BT)) else CONST_VOID);
       ETI            : constant Type_Info := Get_Type_Info (Ctx, CompT);
       EP             : constant String := (if not Is_Void_Tree (CompT) then To_String (ETI.Pir_Type) else "i8");
-      EAl            : constant Natural := (if not Is_Void_Tree (CompT) then Natural'Max (1, ETI.Align) else 1);
+      EAl            : constant Natural := (if Is_Bit_P then 1 elsif not Is_Void_Tree (CompT) then Natural'Max (1, ETI.Align) else 1);
       ESz            : constant Natural := (if not Is_Void_Tree (CompT) then Natural'Max (1, ETI.Byte_Size) else 1);
-      Byt64          : constant String := Next_Reg (Ctx.E, "aby");
+      Byt64          : Unbounded_String;
       Off64          : constant String := Next_Reg (Ctx.E, "aof");
    begin
       Get_Array_Dim_Bounds (Ctx, L, 1, F1, L1);
@@ -92,36 +95,102 @@ package body Cg_Expr.Ops is
                end if;
             end;
          end if;
-         Emit_Inst (Ctx.E, Byt64 & " = mul.i64 " & Len1 & ", " & Img (ESz));
-         Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", Byt64 & ", " & Img (EAl), "ptr", Buf);
+         if Is_Bit_P then
+            Byt64 := To_Unbounded_String (Emit_Packed_Byte_Size (Ctx, Len1));
+            declare
+               AlB : constant String := Emit_Clamp_Alloc_Size_I64 (Ctx, To_String (Byt64), 1, "abp");
+            begin
+               Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", AlB & ", 1", "ptr", Buf);
+               Emit_Inst (Ctx.E, "memset " & To_String (Buf) & ", 0, " & AlB & ", align 1");
+            end;
+         else
+            declare
+               B_R : constant String := Next_Reg (Ctx.E, "aby");
+            begin
+               Emit_Inst (Ctx.E, B_R & " = mul.i64 " & Len1 & ", " & Img (ESz));
+               Byt64 := To_Unbounded_String (B_R);
+               Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", B_R & ", " & Img (EAl), "ptr", Buf);
+            end;
+         end if;
          Emit_Term (Ctx.E, "jmp " & L_H & "(0)");
          Emit_Label (Ctx.E, L_H, IR & ": i64");
          Emit_Inst (Ctx.E, Cnd & " = cmp_lt_s.i64 " & IR & ", " & Len1);
          Emit_Term (Ctx.E, "br " & Cnd & ", " & L_B & ", " & L_E);
          Emit_Label (Ctx.E, L_B);
-         Emit_Inst (Ctx.E, Off64 & " = mul.i64 " & IR & ", " & Img (ESz));
-         Emit_Inst (Ctx.E, Q1 & " = ptr_add.i64 " & To_String (L.Reg) & ", " & Off64 & " [inbounds]");
-         Emit_Inst (Ctx.E, QD & " = ptr_add.i64 " & To_String (Buf) & ", " & Off64 & " [inbounds]");
-         Emit_Inst (Ctx.E, B1 & " = load." & EP & " " & Q1 & ", align " &
-           Img (Natural'Max (1, Natural'Min (EAl, (if L.Align > 0 then L.Align else EAl)))));
-         if Is_Unary then
-            Emit_Inst (Ctx.E, BO & " = xor." & EP & " " & B1 & ", 1");
-         else
+         if Is_Bit_P then
             declare
-               Q2   : constant String := Next_Reg (Ctx.E, "aq2");
-               B2   : constant String := Next_Reg (Ctx.E, "ab2");
-               BOpc : constant String := (if Op_Pos = 0 then "and." & EP elsif Op_Pos = 1 then "or." & EP else "xor." & EP);
+               LI : Unbounded_String := To_Unbounded_String (IR);
+               LV_B : Unbounded_String;
             begin
-               Emit_Inst (Ctx.E, Q2 & " = ptr_add.i64 " & To_String (R_V.Reg) & ", " & Off64 & " [inbounds]");
-               Emit_Inst (Ctx.E, B2 & " = load." & EP & " " & Q2 & ", align " &
-                 Img (Natural'Max (1, Natural'Min (EAl, (if R_V.Align > 0 then R_V.Align else EAl)))));
-               Emit_Inst (Ctx.E, BO & " = " & BOpc & " " & B1 & ", " & B2);
+               if Length (L.Bit_Idx_Reg) > 0 then
+                  declare
+                     L2R : constant String := Next_Reg (Ctx.E, "al2");
+                  begin
+                     Emit_Inst (Ctx.E, L2R & " = add.i64 " & To_String (L.Bit_Idx_Reg) & ", " & IR);
+                     LI := To_Unbounded_String (L2R);
+                  end;
+               end if;
+               LV_B := To_Unbounded_String (Emit_Bit_Load (Ctx, To_String (L.Reg), To_String (LI)));
+               if Is_Unary then
+                  Emit_Inst (Ctx.E, BO & " = xor.i8 " & To_String (LV_B) & ", 1");
+               else
+                  declare
+                     RI   : Unbounded_String := To_Unbounded_String (IR);
+                     RV_B : Unbounded_String;
+                     BOpc : constant String := (if Op_Pos = 0 then "and.i8" elsif Op_Pos = 1 then "or.i8" else "xor.i8");
+                  begin
+                     if Length (R_V.Bit_Idx_Reg) > 0 then
+                        declare
+                           R2R : constant String := Next_Reg (Ctx.E, "ar2");
+                        begin
+                           Emit_Inst (Ctx.E, R2R & " = add.i64 " & To_String (R_V.Bit_Idx_Reg) & ", " & IR);
+                           RI := To_Unbounded_String (R2R);
+                        end;
+                     end if;
+                     RV_B := To_Unbounded_String (Emit_Bit_Load (Ctx, To_String (R_V.Reg), To_String (RI)));
+                     Emit_Inst (Ctx.E, BO & " = " & BOpc & " " & To_String (LV_B) & ", " & To_String (RV_B));
+                  end;
+               end if;
+               if not Is_Void_Tree (CompT) then
+                  Emit_Range_Check (Ctx, BO, "i8", CompT);
+               end if;
+               Emit_Bit_Store (Ctx, To_String (Buf), IR, BO);
+            end;
+         else
+            Emit_Inst (Ctx.E, Off64 & " = mul.i64 " & IR & ", " & Img (ESz));
+            Emit_Inst (Ctx.E, Q1 & " = ptr_add.i64 " & To_String (L.Reg) & ", " & Off64 & " [inbounds]");
+            Emit_Inst (Ctx.E, QD & " = ptr_add.i64 " & To_String (Buf) & ", " & Off64 & " [inbounds]");
+            Emit_Inst (Ctx.E, B1 & " = load." & EP & " " & Q1 & ", align " &
+              Img (Natural'Max (1, Natural'Min (EAl, (if L.Align > 0 then L.Align else EAl)))));
+            declare
+               D1 : constant String := Emit_Mem_Decode_Scalar (Ctx, B1, EP, CompT);
+            begin
+               if Is_Unary then
+                  Emit_Inst (Ctx.E, BO & " = xor." & EP & " " & D1 & ", 1");
+               else
+                  declare
+                     Q2   : constant String := Next_Reg (Ctx.E, "aq2");
+                     B2   : constant String := Next_Reg (Ctx.E, "ab2");
+                     D2   : Unbounded_String;
+                     BOpc : constant String := (if Op_Pos = 0 then "and." & EP elsif Op_Pos = 1 then "or." & EP else "xor." & EP);
+                  begin
+                     Emit_Inst (Ctx.E, Q2 & " = ptr_add.i64 " & To_String (R_V.Reg) & ", " & Off64 & " [inbounds]");
+                     Emit_Inst (Ctx.E, B2 & " = load." & EP & " " & Q2 & ", align " &
+                       Img (Natural'Max (1, Natural'Min (EAl, (if R_V.Align > 0 then R_V.Align else EAl)))));
+                     D2 := To_Unbounded_String (Emit_Mem_Decode_Scalar (Ctx, B2, EP, CompT));
+                     Emit_Inst (Ctx.E, BO & " = " & BOpc & " " & D1 & ", " & To_String (D2));
+                  end;
+               end if;
+            end;
+            if not Is_Void_Tree (CompT) then
+               Emit_Range_Check (Ctx, BO, EP, CompT);
+            end if;
+            declare
+               Enc_BO : constant String := Emit_Mem_Encode_Scalar (Ctx, BO, EP, CompT);
+            begin
+               Emit_Inst (Ctx.E, "store." & EP & " " & Enc_BO & ", " & QD & ", align " & Img (EAl));
             end;
          end if;
-         if not Is_Void_Tree (CompT) then
-            Emit_Range_Check (Ctx, BO, EP, CompT);
-         end if;
-         Emit_Inst (Ctx.E, "store." & EP & " " & BO & ", " & QD & ", align " & Img (EAl));
          Emit_Inst (Ctx.E, Nx & " = add.i64 " & IR & ", 1 [unsafe_s]");
          Emit_Term (Ctx.E, "jmp " & L_H & "(" & Nx & ")");
          Emit_Label (Ctx.E, L_E);
@@ -133,6 +202,7 @@ package body Cg_Expr.Ops is
          Res.NDims          := 1;
          Res.First_Regs (1) := F1;
          Res.Last_Regs (1)  := L1;
+         Res.Is_Bit_Packed  := Is_Bit_P;
          return Res;
       end;
    end Emit_Bool_Array_Logic_Op;
@@ -301,7 +371,11 @@ package body Cg_Expr.Ops is
                         begin
                            Emit_Discriminant_Check (Ctx, SV, Comp_T, Is_Access => True);
                            Emit_Entry_Alloca (Ctx.E, Tmp & " = alloca " & To_String (ETI.Pir_Type) & ", align " & Img (EAl));
-                           Emit_Inst (Ctx.E, "store." & To_String (ETI.Pir_Type) & " " & SV & ", " & Tmp & ", align " & Img (EAl));
+                           declare
+                              SE : constant String := Emit_Mem_Encode_Scalar (Ctx, SV, To_String (ETI.Pir_Type), Comp_T);
+                           begin
+                              Emit_Inst (Ctx.E, "store." & To_String (ETI.Pir_Type) & " " & SE & ", " & Tmp & ", align " & Img (EAl));
+                           end;
                            Out_Ptr := To_Unbounded_String (Tmp);
                         end;
                      elsif Is_DE then
@@ -428,44 +502,74 @@ package body Cg_Expr.Ops is
                      Emit_Inst (Ctx.E, Last64 & " = add.i64 " & To_String (Res_F) & ", " & Tm1);
                   end if;
                end;
-               if Ctx.Enable_Checks then
-                  Emit_Inst (Ctx.E, Bytes & ", " & Byt_Ovf & " = mul_ovf_s.i64 " & Tot64 & ", " & Img (ESz));
-                  Emit_Check_Fail_If (Ctx, Byt_Ovf, Storage_Error_Tag (Ctx));
-               else
-                  Emit_Inst (Ctx.E, Bytes & " = mul.i64 " & Tot64 & ", " & Img (ESz));
-               end if;
-               Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", Bytes & ", " & Img (EAl), "ptr", Buf_U);
-               Emit_Inst (Ctx.E, LBy & " = mul.i64 " & To_String (L_Len) & ", " & Img (ESz));
-               Emit_Inst (Ctx.E, "memcpy " & To_String (Buf_U) & ", " & To_String (L_Ptr) & ", " & LBy & ", align " &
-                 Img (Natural'Max (1, Natural'Min (EAl, (if not L_Is_Elem and then L.Align > 0 then L.Align else EAl)))));
-               Emit_Inst (Ctx.E, Dst2 & " = ptr_add.i64 " & To_String (Buf_U) & ", " & LBy & " [inbounds]");
-               Emit_Inst (Ctx.E, RBy & " = mul.i64 " & To_String (R_Len) & ", " & Img (ESz));
-               Emit_Inst (Ctx.E, "memcpy " & Dst2 & ", " & To_String (R_Ptr) & ", " & RBy & ", align " &
-                 Img (Natural'Max (1, Natural'Min (EAl, (if not R_Is_Elem and then R_V.Align > 0 then R_V.Align else EAl)))));
-               -- P6-W5.8: Deep-copy any embedded dynamic array descriptors so result never aliases operands!
-               if Is_DE or else Type_Has_Dyn_Arr (Ctx, Comp_T) then
+               if BTI.Is_Bit_Packed then
                   declare
-                     L_CH : constant String := Next_Label (Ctx.E, "ccdh");
-                     L_CB : constant String := Next_Label (Ctx.E, "ccdb");
-                     L_CE : constant String := Next_Label (Ctx.E, "ccde");
-                     CI_R : constant String := Next_Reg (Ctx.E, "ccdi");
-                     CC_R : constant String := Next_Reg (Ctx.E, "ccdc");
-                     CO_R : constant String := Next_Reg (Ctx.E, "ccdo");
-                     CP_R : constant String := Next_Reg (Ctx.E, "ccdp");
-                     CN_R : constant String := Next_Reg (Ctx.E, "ccdn");
+                     PByt : constant String := Emit_Packed_Byte_Size (Ctx, Tot64);
+                     AlB  : constant String := Emit_Clamp_Alloc_Size_I64 (Ctx, PByt, 1, "cbp");
                   begin
-                     Emit_Term (Ctx.E, "jmp " & L_CH & "(0)");
-                     Emit_Label (Ctx.E, L_CH, CI_R & ": i64");
-                     Emit_Inst (Ctx.E, CC_R & " = cmp_lt_s.i64 " & CI_R & ", " & Tot64);
-                     Emit_Term (Ctx.E, "br " & CC_R & ", " & L_CB & ", " & L_CE);
-                     Emit_Label (Ctx.E, L_CB);
-                     Emit_Inst (Ctx.E, CO_R & " = mul.i64 " & CI_R & ", " & Img (ESz));
-                     Emit_Inst (Ctx.E, CP_R & " = ptr_add.i64 " & To_String (Buf_U) & ", " & CO_R & " [inbounds]");
-                     Emit_Deep_Copy_Elem_At (Ctx, CP_R, Comp_T, Max_Align => EAl);
-                     Emit_Inst (Ctx.E, CN_R & " = add.i64 " & CI_R & ", 1 [unsafe_s]");
-                     Emit_Term (Ctx.E, "jmp " & L_CH & "(" & CN_R & ")");
-                     Emit_Label (Ctx.E, L_CE);
+                     Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", AlB & ", 1", "ptr", Buf_U);
+                     Emit_Inst (Ctx.E, "memset " & To_String (Buf_U) & ", 0, " & AlB & ", align 1");
+                     if L_Is_Elem then
+                        declare
+                           LB : constant String := Next_Reg (Ctx.E, "clb");
+                        begin
+                           Emit_Inst (Ctx.E, LB & " = load.i8 " & To_String (L_Ptr) & ", align 1");
+                           Emit_Bit_Store (Ctx, To_String (Buf_U), "0", LB);
+                        end;
+                     else
+                        Emit_Packed_Bit_Copy (Ctx, To_String (Buf_U), "0", To_String (L_Ptr), To_String (L.Bit_Idx_Reg), To_String (L_Len), May_Alias => False);
+                     end if;
+                     if R_Is_Elem then
+                        declare
+                           RB : constant String := Next_Reg (Ctx.E, "crb");
+                        begin
+                           Emit_Inst (Ctx.E, RB & " = load.i8 " & To_String (R_Ptr) & ", align 1");
+                           Emit_Bit_Store (Ctx, To_String (Buf_U), To_String (L_Len), RB);
+                        end;
+                     else
+                        Emit_Packed_Bit_Copy (Ctx, To_String (Buf_U), To_String (L_Len), To_String (R_Ptr), To_String (R_V.Bit_Idx_Reg), To_String (R_Len), May_Alias => False);
+                     end if;
                   end;
+               else
+                  if Ctx.Enable_Checks then
+                     Emit_Inst (Ctx.E, Bytes & ", " & Byt_Ovf & " = mul_ovf_s.i64 " & Tot64 & ", " & Img (ESz));
+                     Emit_Check_Fail_If (Ctx, Byt_Ovf, Storage_Error_Tag (Ctx));
+                  else
+                     Emit_Inst (Ctx.E, Bytes & " = mul.i64 " & Tot64 & ", " & Img (ESz));
+                  end if;
+                  Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", Bytes & ", " & Img (EAl), "ptr", Buf_U);
+                  Emit_Inst (Ctx.E, LBy & " = mul.i64 " & To_String (L_Len) & ", " & Img (ESz));
+                  Emit_Inst (Ctx.E, "memcpy " & To_String (Buf_U) & ", " & To_String (L_Ptr) & ", " & LBy & ", align " &
+                    Img (Natural'Max (1, Natural'Min (EAl, (if not L_Is_Elem and then L.Align > 0 then L.Align else EAl)))));
+                  Emit_Inst (Ctx.E, Dst2 & " = ptr_add.i64 " & To_String (Buf_U) & ", " & LBy & " [inbounds]");
+                  Emit_Inst (Ctx.E, RBy & " = mul.i64 " & To_String (R_Len) & ", " & Img (ESz));
+                  Emit_Inst (Ctx.E, "memcpy " & Dst2 & ", " & To_String (R_Ptr) & ", " & RBy & ", align " &
+                    Img (Natural'Max (1, Natural'Min (EAl, (if not R_Is_Elem and then R_V.Align > 0 then R_V.Align else EAl)))));
+                  -- P6-W5.8: Deep-copy any embedded dynamic array descriptors so result never aliases operands!
+                  if Is_DE or else Type_Has_Dyn_Arr (Ctx, Comp_T) then
+                     declare
+                        L_CH : constant String := Next_Label (Ctx.E, "ccdh");
+                        L_CB : constant String := Next_Label (Ctx.E, "ccdb");
+                        L_CE : constant String := Next_Label (Ctx.E, "ccde");
+                        CI_R : constant String := Next_Reg (Ctx.E, "ccdi");
+                        CC_R : constant String := Next_Reg (Ctx.E, "ccdc");
+                        CO_R : constant String := Next_Reg (Ctx.E, "ccdo");
+                        CP_R : constant String := Next_Reg (Ctx.E, "ccdp");
+                        CN_R : constant String := Next_Reg (Ctx.E, "ccdn");
+                     begin
+                        Emit_Term (Ctx.E, "jmp " & L_CH & "(0)");
+                        Emit_Label (Ctx.E, L_CH, CI_R & ": i64");
+                        Emit_Inst (Ctx.E, CC_R & " = cmp_lt_s.i64 " & CI_R & ", " & Tot64);
+                        Emit_Term (Ctx.E, "br " & CC_R & ", " & L_CB & ", " & L_CE);
+                        Emit_Label (Ctx.E, L_CB);
+                        Emit_Inst (Ctx.E, CO_R & " = mul.i64 " & CI_R & ", " & Img (ESz));
+                        Emit_Inst (Ctx.E, CP_R & " = ptr_add.i64 " & To_String (Buf_U) & ", " & CO_R & " [inbounds]");
+                        Emit_Deep_Copy_Elem_At (Ctx, CP_R, Comp_T, Max_Align => EAl);
+                        Emit_Inst (Ctx.E, CN_R & " = add.i64 " & CI_R & ", 1 [unsafe_s]");
+                        Emit_Term (Ctx.E, "jmp " & L_CH & "(" & CN_R & ")");
+                        Emit_Label (Ctx.E, L_CE);
+                     end;
+                  end if;
                end if;
                declare
                   Final_L64 : Unbounded_String := To_Unbounded_String (Last64);
@@ -482,10 +586,11 @@ package body Cg_Expr.Ops is
                   Res.Reg            := Buf_U;
                   Res.Pir_Type       := To_Unbounded_String ("ptr");
                   Res.Ada_Type       := BT;
-                  Res.Align          := EAl;
+                  Res.Align          := (if BTI.Is_Bit_Packed then 1 else EAl);
                   Res.NDims          := 1;
                   Res.First_Regs (1) := Res_F;
                   Res.Last_Regs (1)  := Final_L64;
+                  Res.Is_Bit_Packed  := BTI.Is_Bit_Packed;
                end;
                end;
                return Res;
@@ -630,7 +735,41 @@ package body Cg_Expr.Ops is
                      Emit_Term (Ctx.E, "br " & BN & ", " & L_End & "(1), " & L_Chk);
                      Emit_Label (Ctx.E, L_Chk);
                   end;
-                  if ETI.Kind in TK_Record | TK_Constrained_Array
+                  if Get_Type_Info (Ctx, A1.Ada_Type).Is_Bit_Packed or else Get_Type_Info (Ctx, A2.Ada_Type).Is_Bit_Packed then
+                     Emit_Term (Ctx.E, "br " & To_String (All_Eq) & ", " & L_Hdr & "(0), " & L_End & "(0)");
+                     Emit_Label (Ctx.E, L_Hdr, I_Reg & ": i64");
+                     Emit_Inst (Ctx.E, Done & " = cmp_ge_s.i64 " & I_Reg & ", " & To_String (Tot64));
+                     Emit_Term (Ctx.E, "br " & Done & ", " & L_End & "(1), " & L_Bdy);
+                     Emit_Label (Ctx.E, L_Bdy);
+                     declare
+                        I1, I2 : Unbounded_String := To_Unbounded_String (I_Reg);
+                        B1, B2 : Unbounded_String;
+                        Neq    : constant String := Next_Reg (Ctx.E, "pbn");
+                     begin
+                        if Length (A1.Bit_Idx_Reg) > 0 then
+                           declare
+                              R1 : constant String := Next_Reg (Ctx.E, "pbi1");
+                           begin
+                              Emit_Inst (Ctx.E, R1 & " = add.i64 " & To_String (A1.Bit_Idx_Reg) & ", " & I_Reg);
+                              I1 := To_Unbounded_String (R1);
+                           end;
+                        end if;
+                        if Length (A2.Bit_Idx_Reg) > 0 then
+                           declare
+                              R2 : constant String := Next_Reg (Ctx.E, "pbi2");
+                           begin
+                              Emit_Inst (Ctx.E, R2 & " = add.i64 " & To_String (A2.Bit_Idx_Reg) & ", " & I_Reg);
+                              I2 := To_Unbounded_String (R2);
+                           end;
+                        end if;
+                        B1 := To_Unbounded_String (Emit_Bit_Load (Ctx, To_String (A1.Reg), To_String (I1)));
+                        B2 := To_Unbounded_String (Emit_Bit_Load (Ctx, To_String (A2.Reg), To_String (I2)));
+                        Emit_Inst (Ctx.E, Neq & " = cmp_ne.i8 " & To_String (B1) & ", " & To_String (B2));
+                        Emit_Inst (Ctx.E, Nx & " = add.i64 " & I_Reg & ", 1 [unsafe_s]");
+                        Emit_Term (Ctx.E, "br " & Neq & ", " & L_End & "(0), " & L_Hdr & "(" & Nx & ")");
+                     end;
+                     Emit_Label (Ctx.E, L_End, OutR & ": i8");
+                  elsif ETI.Kind in TK_Record | TK_Constrained_Array
                     or else Is_Float_Type (Subst_Resolve_Type (Ctx, Elem_Type))
                   then
                      Emit_Term (Ctx.E, "br " & To_String (All_Eq) & ", " & L_Hdr & "(0), " & L_End & "(0)");
@@ -758,15 +897,26 @@ package body Cg_Expr.Ops is
                            Emit_Inst (Ctx.E, Dn & " = cmp_ge_s.i64 " & IR & ", " & Img (Long_Long_Integer (N_Tot)));
                            Emit_Term (Ctx.E, "br " & Dn & ", " & L_E & "(1), " & L_B);
                            Emit_Label (Ctx.E, L_B);
-                           declare
-                              EP1 : constant String := Emit_Elem_Ptr (Ctx, ETI, P1_Reg, IR);
-                              EP2 : constant String := Emit_Elem_Ptr (Ctx, ETI, P2_Reg, IR);
-                           begin
-                              EEq := To_Unbounded_String (Emit_Val_Equal (EP1, EP2, VTI.Elem_Type,
-                                Is_Dyn_Desc    => (ETI.Kind = TK_Constrained_Array and then ETI.Is_Dynamic),
-                                Depth          => Depth + 1,
-                                Align_Override => (if Align_Override > 0 then Natural'Min (Align_Override, Natural'Max (1, ETI.Align)) else 0)));
-                           end;
+                           if VTI.Is_Bit_Packed then
+                              declare
+                                 B1 : constant String := Emit_Bit_Load (Ctx, P1_Reg, IR);
+                                 B2 : constant String := Emit_Bit_Load (Ctx, P2_Reg, IR);
+                                 EQ : constant String := Next_Reg (Ctx.E, "pbce");
+                              begin
+                                 Emit_Inst (Ctx.E, EQ & " = cmp_eq.i8 " & B1 & ", " & B2);
+                                 EEq := To_Unbounded_String (EQ);
+                              end;
+                           else
+                              declare
+                                 EP1 : constant String := Emit_Elem_Ptr (Ctx, ETI, P1_Reg, IR);
+                                 EP2 : constant String := Emit_Elem_Ptr (Ctx, ETI, P2_Reg, IR);
+                              begin
+                                 EEq := To_Unbounded_String (Emit_Val_Equal (EP1, EP2, VTI.Elem_Type,
+                                   Is_Dyn_Desc    => (ETI.Kind = TK_Constrained_Array and then ETI.Is_Dynamic),
+                                   Depth          => Depth + 1,
+                                   Align_Override => (if Align_Override > 0 then Natural'Min (Align_Override, Natural'Max (1, ETI.Align)) else 0)));
+                              end;
+                           end if;
                            Emit_Inst (Ctx.E, Nx & " = add.i64 " & IR & ", 1 [unsafe_s]");
                            Emit_Term (Ctx.E, "br " & To_String (EEq) & ", " & L_H & "(" & Nx & "), " & L_E & "(0)");
                            Emit_Label (Ctx.E, L_E, OutR & ": i8");
@@ -1029,17 +1179,53 @@ package body Cg_Expr.Ops is
                Emit_Inst (Ctx.E, Done & " = cmp_ge_s.i64 " & IR & ", " & Min64);
                Emit_Term (Ctx.E, "br " & Done & ", " & L_E & "(" & LCmp & "), " & L_B);
                Emit_Label (Ctx.E, L_B);
-               Emit_Inst (Ctx.E, Q1 & " = elem_ptr " & EP & ", " & To_String (L.Reg) & ", " & IR);
-               Emit_Inst (Ctx.E, Q2 & " = elem_ptr " & EP & ", " & To_String (R_V.Reg) & ", " & IR);
-               Emit_Inst (Ctx.E, V1 & " = load." & EP & " " & Q1 & ", align " &
-                 Img (Natural'Max (1, Natural'Min (Natural'Max (1, ETI.Align), (if L.Align > 0 then L.Align else Natural'Max (1, ETI.Align))))));
-               Emit_Inst (Ctx.E, V2 & " = load." & EP & " " & Q2 & ", align " &
-                 Img (Natural'Max (1, Natural'Min (Natural'Max (1, ETI.Align), (if R_V.Align > 0 then R_V.Align else Natural'Max (1, ETI.Align))))));
-               Emit_Inst (Ctx.E, Neq & " = cmp_ne." & EP & " " & V1 & ", " & V2);
-               Emit_Inst (Ctx.E, Nx & " = add.i64 " & IR & ", 1 [unsafe_s]");
-               Emit_Term (Ctx.E, "br " & Neq & ", " & L_D & ", " & L_H & "(" & Nx & ")");
-               Emit_Label (Ctx.E, L_D);
-               Emit_Inst (Ctx.E, ECmp & " = " & ECmpOp & "." & EP & " " & V1 & ", " & V2);
+               if Get_Type_Info (Ctx, LT).Is_Bit_Packed then
+                  declare
+                     I1, I2 : Unbounded_String := To_Unbounded_String (IR);
+                     D1, D2 : Unbounded_String;
+                  begin
+                     if Length (L.Bit_Idx_Reg) > 0 then
+                        declare
+                           R1 : constant String := Next_Reg (Ctx.E, "ari1");
+                        begin
+                           Emit_Inst (Ctx.E, R1 & " = add.i64 " & To_String (L.Bit_Idx_Reg) & ", " & IR);
+                           I1 := To_Unbounded_String (R1);
+                        end;
+                     end if;
+                     if Length (R_V.Bit_Idx_Reg) > 0 then
+                        declare
+                           R2 : constant String := Next_Reg (Ctx.E, "ari2");
+                        begin
+                           Emit_Inst (Ctx.E, R2 & " = add.i64 " & To_String (R_V.Bit_Idx_Reg) & ", " & IR);
+                           I2 := To_Unbounded_String (R2);
+                        end;
+                     end if;
+                     D1 := To_Unbounded_String (Emit_Bit_Load (Ctx, To_String (L.Reg), To_String (I1)));
+                     D2 := To_Unbounded_String (Emit_Bit_Load (Ctx, To_String (R_V.Reg), To_String (I2)));
+                     Emit_Inst (Ctx.E, Neq & " = cmp_ne.i8 " & To_String (D1) & ", " & To_String (D2));
+                     Emit_Inst (Ctx.E, Nx & " = add.i64 " & IR & ", 1 [unsafe_s]");
+                     Emit_Term (Ctx.E, "br " & Neq & ", " & L_D & ", " & L_H & "(" & Nx & ")");
+                     Emit_Label (Ctx.E, L_D);
+                     Emit_Inst (Ctx.E, ECmp & " = " & ECmpOp & ".i8 " & To_String (D1) & ", " & To_String (D2));
+                  end;
+               else
+                  Emit_Inst (Ctx.E, Q1 & " = elem_ptr " & EP & ", " & To_String (L.Reg) & ", " & IR);
+                  Emit_Inst (Ctx.E, Q2 & " = elem_ptr " & EP & ", " & To_String (R_V.Reg) & ", " & IR);
+                  Emit_Inst (Ctx.E, V1 & " = load." & EP & " " & Q1 & ", align " &
+                    Img (Natural'Max (1, Natural'Min (Natural'Max (1, ETI.Align), (if L.Align > 0 then L.Align else Natural'Max (1, ETI.Align))))));
+                  Emit_Inst (Ctx.E, V2 & " = load." & EP & " " & Q2 & ", align " &
+                    Img (Natural'Max (1, Natural'Min (Natural'Max (1, ETI.Align), (if R_V.Align > 0 then R_V.Align else Natural'Max (1, ETI.Align))))));
+                  declare
+                     D1 : constant String := Emit_Mem_Decode_Scalar (Ctx, V1, EP, ET);
+                     D2 : constant String := Emit_Mem_Decode_Scalar (Ctx, V2, EP, ET);
+                  begin
+                     Emit_Inst (Ctx.E, Neq & " = cmp_ne." & EP & " " & D1 & ", " & D2);
+                     Emit_Inst (Ctx.E, Nx & " = add.i64 " & IR & ", 1 [unsafe_s]");
+                     Emit_Term (Ctx.E, "br " & Neq & ", " & L_D & ", " & L_H & "(" & Nx & ")");
+                     Emit_Label (Ctx.E, L_D);
+                     Emit_Inst (Ctx.E, ECmp & " = " & ECmpOp & "." & EP & " " & D1 & ", " & D2);
+                  end;
+               end if;
                Emit_Term (Ctx.E, "jmp " & L_E & "(" & ECmp & ")");
                Emit_Label (Ctx.E, L_E, OutR & ": i8");
                Res.Kind     := EK_Scalar;

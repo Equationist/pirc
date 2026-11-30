@@ -618,6 +618,9 @@ package body SETUTIL is
 	if KIND(EXP) = DN_SELECTED then
 	    return FETCH_DEFSET(D(AS_DESIGNATOR,EXP));
 	else
+	    if D(SM_DEFN, EXP) = CONST_VOID then
+		return EMPTY_DEFSET;
+	    end if;
 	    return DEFSET_TYPE(CAST_SEQ_TYPE(D(SM_DEFN, EXP)));
 	end if;
     end FETCH_DEFSET;

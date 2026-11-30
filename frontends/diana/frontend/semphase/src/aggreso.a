@@ -260,6 +260,12 @@ package body AGGRESO is
 					, UNWRAP_FULL_TYPE_SPEC(D(SM_OBJ_TYPE, PARAM_CURSOR.ID))
 					, NAMED_OTHERS_OK => TRUE );
 			AGGREGATE_ARRAY(NAMED_SUB).RESOLVED := TRUE;
+		    else
+			-- LRM 4.3.2 (AGG-05): multi-choice association (A | B => ...) must still
+			-- check subtype-dependent array aggregate OTHERS legality for each component.
+			CHECK_ARRAY_AGG_OTHERS
+				( AGGREGATE_ARRAY(NAMED_SUB).EXP
+				, UNWRAP_FULL_TYPE_SPEC(D(SM_OBJ_TYPE, PARAM_CURSOR.ID)) );
 		    end if;
 
 		    -- add expression to normalized list
@@ -475,7 +481,8 @@ package body AGGRESO is
 		( EXP:			TREE
 		; SUBTYPE_SPEC:		TREE
 		; TYPESET:		TYPESET_TYPE
-		; CHECK_OTHERS:		BOOLEAN := TRUE )
+		; CHECK_OTHERS:		BOOLEAN := TRUE
+		; NAMED_OTHERS_OK:	BOOLEAN := FALSE )
 	    return TREE
     is
 	U_TS: constant TREE := UNWRAP_FULL_TYPE_SPEC(SUBTYPE_SPEC);
@@ -484,7 +491,7 @@ package body AGGRESO is
 	if EXP /= CONST_VOID and then KIND(EXP) = DN_AGGREGATE
 	and then not IS_EMPTY(TYPESET)
 	and then U_TS /= CONST_VOID and then KIND(U_TS) = DN_CONSTRAINED_ARRAY then
-	    RES := RESOLVE_EXP(EXP, U_TS);
+	    RES := RESOLVE_EXP_OR_AGGREGATE(EXP, U_TS, NAMED_OTHERS_OK => NAMED_OTHERS_OK);
 	else
 	    RES := RESOLVE_EXP(EXP, TYPESET);
 	end if;
@@ -835,6 +842,16 @@ package body AGGRESO is
 	-- replace list in general_assoc_s with resolved list
 	if POSITIONAL_SEEN then
 	    LIST(GENERAL_ASSOC_S, NEW_ASSOC_LIST);
+	end if;
+
+	-- LRM 4.3.2(5) (AGG-04): positional associations with OTHERS require a static applicable
+	-- index constraint (KIND(INDEX) /= DN_INDEX guarantees a constrained applicable subtype).
+	if POSITIONAL_SEEN and then OTHERS_SEEN and then not NAMED_SEEN then
+	    if KIND(INDEX) = DN_INDEX
+	    or else not CHKSTAT.IS_STATIC_SUBTYPE(INDEX) then
+		ERROR(D(LX_SRCPOS, EXP),
+		      "OTHERS with positional associations requires static array subtype");
+	    end if;
 	end if;
 
 	-- if a named association was seen
@@ -1205,23 +1222,29 @@ package body AGGRESO is
 		    else
 			HI_VAL := LO_VAL;
 		    end if;
-		    if LO_VAL /= CONST_VOID and then HI_VAL /= CONST_VOID
-		    and then UARITH."<="(LO_VAL, HI_VAL) then
-			if CUR_MAX /= CONST_VOID then
-			    if UARITH."<="(LO_VAL, CUR_MAX) then
-				ERROR(D(LX_SRCPOS, CH), "Duplicate or overlapping choice in array aggregate");
-			    elsif NO_OTHERS then
-				declare
-				    NEXT_V: constant TREE := UARITH."+"(CUR_MAX, UARITH.U_VAL(1));
-				begin
-				    if NEXT_V /= CONST_VOID and then not UARITH."<="(LO_VAL, NEXT_V) then
-					ERROR(D(LX_SRCPOS, CH), "Non-contiguous choices in array aggregate");
-				    end if;
-				end;
+		    if LO_VAL /= CONST_VOID and then HI_VAL /= CONST_VOID then
+			if not UARITH."<="(LO_VAL, HI_VAL) then
+			    -- LRM 4.3.2(6) (AGG-03): null range choice is only allowed as the sole choice
+			    if AGGREGATE_ARRAY'LENGTH > 1 then
+				ERROR(D(LX_SRCPOS, CH), "Null range choice not allowed with other choices in array aggregate");
 			    end if;
-			end if;
-			if CUR_MAX = CONST_VOID or else not UARITH."<="(HI_VAL, CUR_MAX) then
-			    CUR_MAX := HI_VAL;
+			else
+			    if CUR_MAX /= CONST_VOID then
+				if UARITH."<="(LO_VAL, CUR_MAX) then
+				    ERROR(D(LX_SRCPOS, CH), "Duplicate or overlapping choice in array aggregate");
+				elsif NO_OTHERS then
+				    declare
+					NEXT_V: constant TREE := UARITH."+"(CUR_MAX, UARITH.U_VAL(1));
+				    begin
+					if NEXT_V /= CONST_VOID and then not UARITH."<="(LO_VAL, NEXT_V) then
+					    ERROR(D(LX_SRCPOS, CH), "Non-contiguous choices in array aggregate");
+					end if;
+				    end;
+				end if;
+			    end if;
+			    if CUR_MAX = CONST_VOID or else not UARITH."<="(HI_VAL, CUR_MAX) then
+				CUR_MAX := HI_VAL;
+			    end if;
 			end if;
 		    end if;
 		end loop;

@@ -4,12 +4,13 @@
 private package Cg_Stmt.Subps is
 
    procedure Emit_Subprogram_Body
-     (Ctx           : in out Context;
-      Body_Node     : TREE;
-      Override_Id   : TREE := CONST_VOID;
-      Override_Spec : TREE := CONST_VOID;
-      Is_Exported   : Boolean := False;
-      Is_Subunit    : Boolean := False);
+     (Ctx              : in out Context;
+      Body_Node        : TREE;
+      Override_Id      : TREE := CONST_VOID;
+      Override_Spec    : TREE := CONST_VOID;
+      Is_Exported      : Boolean := False;
+      Is_Subunit       : Boolean := False;
+      Extern_Elab_Flag : String := "");
 
    procedure Emit_Task_Body
      (Ctx       : in out Context;

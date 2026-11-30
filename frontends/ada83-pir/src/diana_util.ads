@@ -83,6 +83,9 @@ package Diana_Util is
    function Qualified_Ada_Name (Id : TREE) return String;
    function Is_Library_Level (Id : TREE) return Boolean;
    function Is_Predefined_Standard_Pkg (Pkg_Id : TREE) return Boolean;
+   function Is_Predefined_Top_Decl (Id : TREE) return Boolean;
+   function Is_Predefined_Top_Pkg (Pkg_Id : TREE; Name : String) return Boolean;
+   function Is_Task_Body_Local (Id : TREE) return Boolean;
 
    -- Convert a DIANA string literal node's symbol text into raw characters (unquoting "")
    function Decode_Ada_String_Lit (Raw : String) return String;
@@ -97,9 +100,13 @@ package Diana_Util is
    -- Exact rational fixed-point tick evaluation with asymmetric [-2^(Bits-1) .. 2^(Bits-1)-1] overflow check
    procedure Eval_Fixed_Ticks_Exact_Checked
      (SV       : TREE;
-      Fixed_T  : TREE;
-      Val      : out Integer_64;
-      Ovf      : out Boolean;
-      Force_64 : Boolean := False);
+      Fixed_T       : TREE;
+      Val           : out Integer_64;
+      Ovf           : out Boolean;
+      Force_64      : Boolean := False;
+      Round_Outward : Boolean := False);
+
+   -- Exact arbitrary-precision fixed-point 'Aft (LRM 3.5.10(8)): returns 0 if unavailable.
+   function Fixed_Delta_Aft_Exact (Del_T : TREE) return Integer;
 
 end Diana_Util;

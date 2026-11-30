@@ -310,6 +310,18 @@ package body REDSUBP is
 			end if;
 		    end if;
 		end loop;
+		-- LRM 4.5.5(10) / AI83-00001: allow implicit conversion of universal_real
+		-- "*" / "/" results (e.g. 6.0 / 15.0) ONLY in a fixed-point context.
+		if IS_EMPTY(NEW_DEFSET)
+		and then KIND(GET_BASE_STRUCT(TYPE_SPEC)) = DN_FIXED then
+		    DEFSET := FETCH_DEFSET(NAME);
+		    while not IS_EMPTY(DEFSET) loop
+			POP(DEFSET, DEFINTERP);
+			if IS_UNIV_REAL_MUL_DIV_DEF(GET_DEF(DEFINTERP)) then
+			    ADD_TO_DEFSET(NEW_DEFSET, DEFINTERP);
+			end if;
+		    end loop;
+		end if;
 		if IS_EMPTY(NEW_DEFSET) then
                     ERROR(D(LX_SRCPOS,NAME), "**** No valid defs in resolve");
 		end if;
@@ -359,10 +371,18 @@ package body REDSUBP is
 			D(AS_NAME, EXP, NAME);
 			return RESOLVE_INDEXED(EXP);
 		    else
-			D(SM_EXP_TYPE
-				, EXP
-				, GET_FUNCTION_RESULT_SUBTYPE
-					( HEAD(NEW_DEFSET) ) );
+			declare
+			    RES_ST: TREE := GET_FUNCTION_RESULT_SUBTYPE(HEAD(NEW_DEFSET));
+			begin
+			    if TYPE_SPEC /= CONST_VOID
+			    and then KIND(RES_ST) = DN_UNIVERSAL_REAL
+			    and then KIND(GET_BASE_STRUCT(TYPE_SPEC)) = DN_FIXED
+			    and then IS_UNIV_REAL_MUL_DIV_DEF(GET_DEF(HEAD(NEW_DEFSET)))
+			    then
+				RES_ST := TYPE_SPEC;
+			    end if;
+			    D(SM_EXP_TYPE, EXP, RES_ST);
+			end;
 			D(SM_NORMALIZED_PARAM_S
 				, EXP
 				, RESOLVE_SUBP_PARAMETERS
@@ -621,6 +641,9 @@ package body REDSUBP is
 	-- make slice
 
 	end if;
+	if RESOLVED_NAME /= CONST_VOID and then KIND(RESOLVED_NAME) = DN_CONVERSION then
+	    ERROR(D(LX_SRCPOS, RESOLVED_NAME), "Type conversion cannot be used as prefix of slice");
+	end if;
 	return MAKE_SLICE
 			( LX_SRCPOS => D(LX_SRCPOS, NAME)
 			, AS_NAME => RESOLVED_NAME
@@ -643,6 +666,9 @@ package body REDSUBP is
     begin
 
 	-- check that name is array type
+	if NAME /= CONST_VOID and then KIND(NAME) = DN_CONVERSION then
+	    ERROR(D(LX_SRCPOS, NAME), "Type conversion cannot be used as prefix of indexed component");
+	end if;
 	if KIND(ARRAY_TYPE) = DN_ACCESS then
 	    ARRAY_TYPE := GET_BASE_STRUCT(D(SM_DESIG_TYPE,ARRAY_TYPE));
 	end if;
@@ -706,9 +732,10 @@ package body REDSUBP is
 		    POP(PARAM_TYPESET, PARAM_TYPEINTERP);
 		    PARAM_STRUCT := GET_BASE_STRUCT(GET_TYPE(PARAM_TYPEINTERP));
 		    if KIND(PARAM_STRUCT) in DN_INTEGER .. DN_FIXED
-		    or KIND(PARAM_STRUCT)
+		    or else KIND(PARAM_STRUCT)
 			       in DN_UNIVERSAL_INTEGER .. DN_UNIVERSAL_REAL
-		    or KIND(PARAM_STRUCT) in DN_ANY_INTEGER .. DN_ANY_REAL
+		    or else KIND(PARAM_STRUCT) in DN_ANY_INTEGER .. DN_ANY_REAL
+		    or else GET_ANCESTOR_TYPE(PARAM_STRUCT) = GET_ANCESTOR_TYPE(TARGET_STRUCT)
 		    then
 			ADD_TO_TYPESET
 				( NEW_TYPESET
@@ -720,7 +747,12 @@ package body REDSUBP is
 		while not IS_EMPTY(PARAM_TYPESET) loop
 		    POP(PARAM_TYPESET, PARAM_TYPEINTERP);
 		    PARAM_STRUCT := GET_BASE_STRUCT(GET_TYPE(PARAM_TYPEINTERP));
-		    if KIND(PARAM_STRUCT) = DN_ARRAY
+		    if GET_ANCESTOR_TYPE(PARAM_STRUCT) = GET_ANCESTOR_TYPE(TARGET_STRUCT) then
+			ADD_TO_TYPESET
+				( NEW_TYPESET
+				, GET_BASE_TYPE(PARAM_STRUCT)
+				, GET_EXTRAINFO(PARAM_TYPEINTERP) );
+		    elsif KIND(PARAM_STRUCT) = DN_ARRAY
 		    and then GET_BASE_TYPE(D(SM_COMP_TYPE, TARGET_STRUCT))
 				= GET_BASE_TYPE(D(SM_COMP_TYPE, PARAM_STRUCT))
 		    then
@@ -869,7 +901,11 @@ package body REDSUBP is
 	EXTRAINFO:		EXTRAINFO_TYPE;
     begin
 	if INDEX /= CONST_VOID then
-	    EVAL_EXP_TYPES(INDEX, INDEX_TYPESET);
+	    if D(SM_EXP_TYPE, INDEX) /= CONST_VOID then
+		INDEX_TYPESET := FETCH_TYPESET(INDEX);
+	    else
+		EVAL_EXP_TYPES(INDEX, INDEX_TYPESET);
+	    end if;
 	end if;
 
         for I in ACTUAL'RANGE loop
@@ -1114,7 +1150,8 @@ package body REDSUBP is
 			( GET_BASE_TYPE(D(SM_OBJ_TYPE, PARAM_CURSOR.ID))
 			, ACTUAL(I).TYPESET
 			, NEW_ACTUALS_OK
-			, SUB_EXTRAINFO );
+			, SUB_EXTRAINFO
+			, ACTUAL(I).EXP );
 	    if not NEW_ACTUALS_OK then
 		ACTUALS_OK := FALSE;
 		EXTRAINFO := NULL_EXTRAINFO;
@@ -1146,7 +1183,8 @@ package body REDSUBP is
 					( D(SM_OBJ_TYPE, PARAM_CURSOR.ID) )
 				, ACTUAL(I).TYPESET
 				, NEW_ACTUALS_OK
-				, SUB_EXTRAINFO );
+				, SUB_EXTRAINFO
+				, ACTUAL(I).EXP );
 		    if NEW_ACTUALS_OK then
 			ACTUAL_SEEN := TRUE;
 			ADD_EXTRAINFO(NEW_EXTRAINFO, SUB_EXTRAINFO);
@@ -1309,7 +1347,8 @@ package body REDSUBP is
 			( FORMAL_TYPE:	 TREE
 			; ACTUAL_TYPESET: TYPESET_TYPE
 			; ACTUALS_OK:	out BOOLEAN
-			; EXTRAINFO:	out EXTRAINFO_TYPE )
+			; EXTRAINFO:	out EXTRAINFO_TYPE
+			; ACTUAL_EXP:	TREE := CONST_VOID )
     is
 	TYPESET:	TYPESET_TYPE := ACTUAL_TYPESET;
 	TYPEINTERP:	TYPEINTERP_TYPE;
@@ -1373,6 +1412,11 @@ package body REDSUBP is
 			return;
 		    end if;
 		end case;
+
+	    elsif KIND(TYPE_SPEC) = DN_UNIVERSAL_REAL
+	    and then KIND(GET_BASE_STRUCT(FORMAL_TYPE)) = DN_FIXED
+	    and then IS_UNIV_REAL_MUL_DIV(ACTUAL_EXP) then
+		return;
 
 	    elsif KIND(FORMAL_TYPE) = DN_UNIVERSAL_FIXED then
 		if KIND(GET_BASE_STRUCT(TYPE_SPEC)) = DN_FIXED then
@@ -2305,6 +2349,14 @@ package body REDSUBP is
 		    and then D(SM_INIT_EXP, DF) /= CONST_VOID then
 			CUR := D(SM_INIT_EXP, DF);
 		    else
+			-- LRM 8.5(5) (ADV-8.5-02): constants and IN parameters cannot have their
+			-- discriminants changed, so renaming their variant/discriminant-dependent
+			-- subcomponents is always legal.
+			if KIND(DF) = DN_CONSTANT_ID
+			or else KIND(DF) = DN_IN_ID
+			or else KIND(DF) = DN_ITERATION_ID then
+			    return;
+			end if;
 			if DEP_ON_CUR
 			and then (KIND(DF) = DN_VARIABLE_ID or else KIND(DF) = DN_IN_OUT_ID or else KIND(DF) = DN_OUT_ID) then
 			    declare

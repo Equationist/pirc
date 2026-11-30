@@ -18,4 +18,6 @@ package REPCLAU is
 		; COMP_REP_S:	TREE
 		; H:		H_TYPE );
 
+    procedure RESET_REP_TABLES;
+
 end REPCLAU;

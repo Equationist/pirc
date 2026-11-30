@@ -143,6 +143,14 @@ if [ "$COMPILE_ONLY" -eq 1 ] && [ "$SINGLE_MODES" -gt 0 ]; then
     echo "ada83-pir: -c cannot be combined with --emit-pir, -S, or --interp" >&2
     exit 1
 fi
+if [ "$COMPILE_ONLY" -eq 1 ] && [ -z "$LIB_DIR" ] && [ -z "$OUTPUT" ]; then
+    echo "ada83-pir: -c requires -L <dir> (or -o <file> for a single unit)" >&2
+    exit 1
+fi
+if [ "$COMPILE_ONLY" -eq 1 ] && [ -n "$OUTPUT" ] && [ ${#SRCS[@]} -ne 1 ]; then
+    echo "ada83-pir: -c with -o requires exactly one source file" >&2
+    exit 1
+fi
 if [ "$SINGLE_MODES" -eq 1 ] && [ ${#SRCS[@]} -ne 1 ]; then
     echo "ada83-pir: --emit-pir, -S, and --interp require exactly one source file" >&2
     exit 1
@@ -178,7 +186,7 @@ init_work_lib() {
 if [ -n "$LIB_DIR" ]; then
     mkdir -p -- "$LIB_DIR"
     WORK="$(cd -- "$LIB_DIR" && pwd)"
-    if [ ! -f "$WORK/.ready" ] && [ ! -f "$WORK/PARSE.VM" ]; then
+    if [ ! -f "$WORK/.ready" ]; then
         init_work_lib "$WORK"
     fi
     mkdir -p "$WORK/objs"
@@ -249,6 +257,7 @@ rollback_lib() {
         rm -f "$WORK/objs/unit_${TX_CUR_SEQ}.pir" "$WORK/objs/unit_${TX_CUR_SEQ}.o" \
               "$WORK/objs/unit_${TX_CUR_SEQ}__cu"*.pir "$WORK/objs/unit_${TX_CUR_SEQ}__cu"*.o
     fi
+    rm -rf "$WORK/ADA__LIB.bak.tmp" "$WORK/ADA__LIB.CTL.bak.tmp" "$WORK/UNITS.IDX.bak.tmp"
     rm -f "$WORK/\$\$\$.TMP" "$WORK/\$\$\$PGM.TMP" "$WORK/SEMPHASE.TMP" "$WORK/WRITELIB.TMP" "$WORK/ADA__LIB.TMP"
 }
 
@@ -277,12 +286,12 @@ for idx in "${!SRCS[@]}"; do
     TX_HAD_IDX=0
     TX_ACTIVE=1
     if [ "$USE_SINGLE_DIRECT" -eq 0 ]; then
-        cp "$WORK/ADA__LIB.CTL" "$WORK/ADA__LIB.CTL.bak"
+        cp "$WORK/ADA__LIB.CTL" "$WORK/ADA__LIB.CTL.bak.tmp" && mv -f "$WORK/ADA__LIB.CTL.bak.tmp" "$WORK/ADA__LIB.CTL.bak"
         if [ -f "$WORK/ADA__LIB/UNITS.IDX" ]; then
-            cp "$WORK/ADA__LIB/UNITS.IDX" "$WORK/UNITS.IDX.bak"
+            cp "$WORK/ADA__LIB/UNITS.IDX" "$WORK/UNITS.IDX.bak.tmp" && mv -f "$WORK/UNITS.IDX.bak.tmp" "$WORK/UNITS.IDX.bak"
             TX_HAD_IDX=1
         fi
-        rm -rf "$WORK/ADA__LIB.bak"
+        rm -rf "$WORK/ADA__LIB.bak" "$WORK/ADA__LIB.bak.tmp"
     fi
 
     if ! (
@@ -377,7 +386,8 @@ for idx in "${!SRCS[@]}"; do
 
     # Commit compiled unit into ADA__LIB only AFTER codegen & pirc -c succeed!
     if [ "$USE_SINGLE_DIRECT" -eq 0 ]; then
-        cp -R "$WORK/ADA__LIB" "$WORK/ADA__LIB.bak"
+        rm -rf "$WORK/ADA__LIB.bak.tmp" "$WORK/ADA__LIB.bak"
+        cp -R "$WORK/ADA__LIB" "$WORK/ADA__LIB.bak.tmp" && mv -f "$WORK/ADA__LIB.bak.tmp" "$WORK/ADA__LIB.bak"
         if ! (
             cd "$WORK"
             if [ -f ADA__LIB.TMP ]; then
@@ -400,6 +410,9 @@ for idx in "${!SRCS[@]}"; do
 done
 
 if [ "$COMPILE_ONLY" -eq 1 ]; then
+    if [ -n "$OUTPUT" ] && [ -n "$SINGLE_OBJ" ] && [ -f "$SINGLE_OBJ" ]; then
+        cp "$SINGLE_OBJ" "$OUTPUT"
+    fi
     exit 0
 fi
 
@@ -433,10 +446,10 @@ fi
 
 case "$TARGET" in
     aarch64-apple-darwin*)
-        cc -arch arm64 "${OBJS[@]}" ${EXTRA_LINK[@]+"${EXTRA_LINK[@]}"} "$SCRIPT_DIR/build/ada_rt_arm64.o" "$SCRIPT_DIR/build/ada_io_arm64.o" "$SCRIPT_DIR/build/ada_task_arm64.o" "$SCRIPT_DIR/build/pir_rt_arm64.o" -lm -lpthread -o "$OUTPUT"
+        cc -arch arm64 "${OBJS[@]}" ${EXTRA_LINK[@]+"${EXTRA_LINK[@]}"} "$SCRIPT_DIR/build/ada_rt_arm64.o" "$SCRIPT_DIR/build/ada_io_arm64.o" "$SCRIPT_DIR/build/ada_task_arm64.o" "$SCRIPT_DIR/build/pir_rt_arm64.o" "$SCRIPT_DIR/build/pir_os_arm64.o" -lm -lpthread -o "$OUTPUT"
         ;;
     x86_64-apple-darwin*)
-        cc -arch x86_64 "${OBJS[@]}" ${EXTRA_LINK[@]+"${EXTRA_LINK[@]}"} "$SCRIPT_DIR/build/ada_rt_x64.o" "$SCRIPT_DIR/build/ada_io_x64.o" "$SCRIPT_DIR/build/ada_task_x64.o" "$SCRIPT_DIR/build/pir_rt_x64.o" -lm -lpthread -o "$OUTPUT"
+        cc -arch x86_64 "${OBJS[@]}" ${EXTRA_LINK[@]+"${EXTRA_LINK[@]}"} "$SCRIPT_DIR/build/ada_rt_x64.o" "$SCRIPT_DIR/build/ada_io_x64.o" "$SCRIPT_DIR/build/ada_task_x64.o" "$SCRIPT_DIR/build/pir_rt_x64.o" "$SCRIPT_DIR/build/pir_os_x64.o" -lm -lpthread -o "$OUTPUT"
         ;;
     *)
         echo "ada83-pir: unsupported link target '$TARGET'" >&2

@@ -141,7 +141,7 @@ procedure Pass3_Stage7_Valid_Test is
       -- P3-7.1: Multi-choice array aggregate with subtype mark
       subtype Sub34 is Integer range 3 .. 4;
       type A5 is array (1 .. 5) of Integer;
-      Arr_MC : A5 := (1 .. 2 | Sub34 => 10, others => 99);
+      Arr_MC : A5 := A5'(1 .. 2 | Sub34 => 10, others => 99);
 
       -- P3-7.3: Operator renaming attribute
       function "+" (X : Integer) return Integer renames Integer'Succ;
@@ -159,9 +159,9 @@ procedure Pass3_Stage7_Valid_Test is
          function Foo (X : B) return B;
       end Der_Hide_Base;
 
-      -- P3-7.7: Named+others aggregates in const, var, assign, return, default param
-      C_Agg : constant A5 := (1 => 10, others => 2);
-      V_Agg : A5 := (2 => 20, others => 3);
+      -- P3-7.7: Named+others aggregates in qualified const/var/assign/default & unqualified return (LRM 4.3.2(6))
+      C_Agg : constant A5 := A5'(1 => 10, others => 2);
+      V_Agg : A5 := A5'(2 => 20, others => 3);
 
       -- P3-7.8: Non-static non-discriminant in out component
       Dyn_N : Integer := 3;
@@ -210,25 +210,26 @@ procedure Pass3_Stage7_Valid_Test is
       DF : Der_Fix := 1.5;
 
       -- Later declarative items (bodies)
+      -- Valid LRM 4.1.3(16): outer procedure hidden by non-overloadable block/unique enclosing name
       procedure Ov_P (Dummy : Integer) is
          Only_In_Int : Integer := 77;
-         procedure Ov_P (Dummy2 : Boolean) is
+         procedure Inner_P (Dummy2 : Boolean) is
             Only_In_Bool : Integer := 88;
          begin
             if Dummy = 0 or else Dummy2 then null; end if;
-            if Ov_P.Only_In_Int /= 77 or else Ov_P.Only_In_Bool /= 88 then
-               Fail ("Overloaded enclosing subprogram expanded name");
+            if Ov_P.Only_In_Int /= 77 or else Inner_P.Only_In_Bool /= 88 then
+               Fail ("Enclosing subprogram expanded name");
             end if;
-         end Ov_P;
+         end Inner_P;
       begin
-         Ov_P (True);
+         Inner_P (True);
       end Ov_P;
 
       package body Der_Hide_Base is
          function Foo (X : B) return B is begin return X; end Foo;
       end Der_Hide_Base;
 
-      function Ret_Agg (D : A5 := (5 => 50, others => 1)) return A5 is
+      function Ret_Agg (D : A5 := A5'(5 => 50, others => 1)) return A5 is
       begin
          if D (5) /= 50 or else D (1) /= 1 then
             Fail ("Default param named+others aggregate");
@@ -287,7 +288,7 @@ procedure Pass3_Stage7_Valid_Test is
          end if;
       end;
 
-      V_Agg := (4 => 40, others => 5);
+      V_Agg := A5'(4 => 40, others => 5);
       if C_Agg (1) /= 10 or else C_Agg (5) /= 2 or else V_Agg (4) /= 40 or else Ret_Agg (3) /= 30 then
          Fail ("P3-7.7 named+others aggregates");
       end if;

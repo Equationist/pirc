@@ -92,6 +92,13 @@ package SEMGLOB is
     procedure FREEZE_TYPE(TS: TREE);
     function IS_FROZEN(TS: TREE) return BOOLEAN;
 
+    -- Object freezing for address clauses (LRM 13.1(6))
+    IN_ADDRESS_TARGET: BOOLEAN := FALSE;
+    FROZEN_OBJ_CNT: NATURAL := 0;
+    FROZEN_OBJ_ARR: array (1 .. 1024) of TREE;
+    procedure FREEZE_OBJECT(OBJ_ID: TREE);
+    function IS_OBJECT_FROZEN(OBJ_ID: TREE) return BOOLEAN;
+
     -- B1: generic body map & pending unconstrained formal checks (bc3204*/bc3205*)
     GEN_BODY_CNT: NATURAL := 0;
     GEN_BODY_ID: array (1 .. 256) of TREE;

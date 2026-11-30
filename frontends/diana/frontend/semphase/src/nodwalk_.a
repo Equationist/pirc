@@ -8,6 +8,7 @@ package NODWALK is
 	record
 	    SB: SB_TYPE;
 	    SU: SU_TYPE;
+	    PREV_REGION_SP: NATURAL := 0;
 	end record;
 
     procedure WALK(NODE: TREE; H: H_TYPE);
@@ -35,5 +36,7 @@ package NODWALK is
     procedure CHECK_COMPLETIONS(ITEM_S: TREE);
 
     procedure RESET_UNIT_BODIES;
+
+    function IS_GENERIC_FORMAL_TYPE_ID(TID: TREE) return BOOLEAN;
 
 end NODWALK;

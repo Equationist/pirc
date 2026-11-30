@@ -7,5 +7,6 @@ package STMWALK is
     procedure WALK_STM_S(STM_S: TREE; H: H_TYPE);
     procedure WALK_ALTERNATIVE_S(ALTERNATIVE_S: TREE; H: H_TYPE);
     function WALK_STM (STM_IN: TREE; H: H_TYPE) return TREE;
+    procedure RESET_STM_TABLES;
 
 end STMWALK;

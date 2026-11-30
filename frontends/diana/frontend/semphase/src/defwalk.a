@@ -56,6 +56,10 @@ package body DEFWALK is
             if IS_UNCONSTRAINED_WITHOUT_DEFAULTS(RES) then
                 ERROR(D(LX_SRCPOS, SUB_IND),
                       "Array component subtype must be constrained");
+            elsif KIND(GET_BASE_STRUCT(RES)) = DN_INCOMPLETE
+            and then D(XD_FULL_TYPE_SPEC, GET_BASE_STRUCT(RES)) = CONST_VOID then
+                ERROR(D(LX_SRCPOS, SUB_IND),
+                      "Premature use of incomplete type");
             end if;
         end if;
         COMP_T := RES;
@@ -539,7 +543,7 @@ package body DEFWALK is
                     ERROR(D(LX_SRCPOS,EXP), "Fixed accuracy must be static");
 
                 -- else if accuracy is not positive
-                elsif D(XD_NUMER,ACCURACY) <= U_VAL(0) then
+                elsif KIND(ACCURACY) /= DN_REAL_VAL or else D(XD_NUMER,ACCURACY) <= U_VAL(0) then
 
                     -- put out error message
                     ERROR(D(LX_SRCPOS,EXP), "Fixed accuracy must positive");
@@ -593,7 +597,7 @@ package body DEFWALK is
                     if UPPER_BOUND = CONST_VOID then
 
                         -- put out error message
-                        ERROR(D(LX_SRCPOS,EXP1), "Upper bound must be static");
+                        ERROR(D(LX_SRCPOS,EXP2), "Upper bound must be static");
 
                     -- and return void to indicate error to caller
                     end if;
@@ -829,6 +833,13 @@ package body DEFWALK is
 
                 DESIG_TYPE: TREE;
             begin
+                -- LRM 12.1.2(3) (12_1_2_bug1): generic formal access type must be `access type_mark`
+                if IN_GENERIC_FORMALS
+                and then KIND(SUBTYPE_INDICATION) = DN_SUBTYPE_INDICATION
+                and then D(AS_CONSTRAINT, SUBTYPE_INDICATION) /= CONST_VOID then
+                    ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
+                          "Constraint not allowed on generic formal access designated subtype");
+                end if;
                 -- evaluate the designated type
                 DESIG_TYPE := EVAL_SUBTYPE_INDICATION(SUBTYPE_INDICATION);
                 RESOLVE_SUBTYPE_INDICATION(SUBTYPE_INDICATION, DESIG_TYPE);
@@ -874,11 +885,13 @@ package body DEFWALK is
                         end if;
                     end;
 
-                    -- if subtype indication contains a constraint
-                    -- $$$$ worry about constrained desig type
-
-                    if KIND(SUBTYPE_INDICATION) = DN_SUBTYPE_INDICATION
-                    and then D(AS_CONSTRAINT, SUBTYPE_INDICATION) /= CONST_VOID
+                    -- LRM 3.8(3) (03_8-BUG-05): construct DN_CONSTRAINED_ACCESS whenever
+                    -- either the access subtype indication has a constraint OR its
+                    -- designated subtype is already constrained (so re-constraining is caught).
+                    if (KIND(SUBTYPE_INDICATION) = DN_SUBTYPE_INDICATION
+                        and then D(AS_CONSTRAINT, SUBTYPE_INDICATION) /= CONST_VOID)
+                    or else (DESIG_TYPE /= CONST_VOID
+                             and then KIND(DESIG_TYPE) in CLASS_CONSTRAINED)
                     then
 
                         -- construct a constrained_access node
@@ -934,19 +947,38 @@ package body DEFWALK is
                                   "Premature derivation from uncompleted private type");
                         end if;
                     end;
-                elsif H.IS_IN_SPEC and then H.REGION_DEF /= CONST_VOID then
-                    -- LRM 3.4(11): cannot derive from a derived type declared in same visible part
+                elsif H.REGION_DEF /= CONST_VOID then
+                    -- LRM 3.4(11) (ADV-3.4-05): cannot derive from a derived type declared in
+                    -- the same package visible part (including from inside a nested package
+                    -- within that visible part).
                     declare
                         PID: constant TREE := D(XD_SOURCE_NAME, PARENT_TYPE);
+                        CUR_R: TREE := H.REGION_DEF;
+                        IN_SAME_VIS: BOOLEAN := FALSE;
                     begin
                         if PID /= CONST_VOID
-                        and then D(XD_REGION, PID) = D(XD_SOURCE_NAME, H.REGION_DEF)
+                        and then D(XD_REGION, PID) /= D(XD_SOURCE_NAME, PREDEFINED_STANDARD_DEF)
                         and then (D(SM_DERIVED, PARENT_TYPE) /= CONST_VOID
                                   or else (KIND(PARENT_TYPE) in DN_INTEGER .. DN_FIXED
                                            and then DB(SM_IS_ANONYMOUS, PARENT_TYPE)))
                         then
-                            ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
-                                  "Cannot derive from derived type in same package visible part");
+                            if H.IS_IN_SPEC
+                            and then D(XD_REGION, PID) = D(XD_SOURCE_NAME, CUR_R) then
+                                IN_SAME_VIS := TRUE;
+                            else
+                                while CUR_R /= CONST_VOID and then DB(XD_IS_IN_SPEC, CUR_R) loop
+                                    CUR_R := D(XD_REGION_DEF, CUR_R);
+                                    if CUR_R /= CONST_VOID
+                                    and then D(XD_REGION, PID) = D(XD_SOURCE_NAME, CUR_R) then
+                                        IN_SAME_VIS := TRUE;
+                                        exit;
+                                    end if;
+                                end loop;
+                            end if;
+                            if IN_SAME_VIS then
+                                ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION),
+                                      "Cannot derive from derived type in same package visible part");
+                            end if;
                         end if;
                     end;
                 end if;
@@ -1128,11 +1160,27 @@ package body DEFWALK is
 
 
         when DN_PRIVATE_DEF =>
+            if not IN_GENERIC_FORMALS
+            and then not (H.IS_IN_SPEC and then H.REGION_DEF /= CONST_VOID
+                          and then (KIND(D(XD_SOURCE_NAME, H.REGION_DEF)) = DN_PACKAGE_ID
+                                    or else (KIND(D(XD_SOURCE_NAME, H.REGION_DEF)) = DN_GENERIC_ID
+                                             and then KIND(D(SM_SPEC, D(XD_SOURCE_NAME, H.REGION_DEF))) = DN_PACKAGE_SPEC)))
+            then
+                ERROR(D(LX_SRCPOS, TYPE_DEF), "Private type declaration only allowed in package visible part");
+            end if;
             TYPE_SPEC := MAKE_PRIVATE;
             D(SM_DISCRIMINANT_S, TYPE_SPEC, DSCRMT_DECL_S);
 
 
         when DN_L_PRIVATE_DEF =>
+            if not IN_GENERIC_FORMALS
+            and then not (H.IS_IN_SPEC and then H.REGION_DEF /= CONST_VOID
+                          and then (KIND(D(XD_SOURCE_NAME, H.REGION_DEF)) = DN_PACKAGE_ID
+                                    or else (KIND(D(XD_SOURCE_NAME, H.REGION_DEF)) = DN_GENERIC_ID
+                                             and then KIND(D(SM_SPEC, D(XD_SOURCE_NAME, H.REGION_DEF))) = DN_PACKAGE_SPEC)))
+            then
+                ERROR(D(LX_SRCPOS, TYPE_DEF), "Private type declaration only allowed in package visible part");
+            end if;
             TYPE_SPEC := MAKE_L_PRIVATE;
             D(SM_DISCRIMINANT_S, TYPE_SPEC, DSCRMT_DECL_S);
 
@@ -1472,7 +1520,8 @@ package body DEFWALK is
                         S_LO, S_HI: TREE := CONST_VOID;
                     begin
                         if (KIND(NAME) in CLASS_USED_NAME or else KIND(NAME) = DN_USED_OBJECT_ID)
-                        and then D(SM_DEFN, NAME) /= CONST_VOID then
+                        and then D(SM_DEFN, NAME) /= CONST_VOID
+                        and then KIND(D(SM_DEFN, NAME)) in CLASS_OBJECT_NAME then
                             DISCR_T := D(SM_OBJ_TYPE, D(SM_DEFN, NAME));
                         end if;
                         if DISCR_T /= CONST_VOID and then CHKSTAT.IS_STATIC_SUBTYPE(DISCR_T) then

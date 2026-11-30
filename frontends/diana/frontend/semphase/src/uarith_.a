@@ -28,6 +28,8 @@ package UARITH is
     function U_MEMBER(VALUE, DISCRETE_RANGE: TREE) return TREE;
 
     -- following return boolean (for compiler range tests)
+    function "<"(LEFT, RIGHT: TREE) return BOOLEAN;
+    function ">"(LEFT, RIGHT: TREE) return BOOLEAN;
     function "<="(LEFT, RIGHT: TREE) return BOOLEAN;
     function ">="(LEFT, RIGHT: TREE) return BOOLEAN;
     function U_EQUAL(LEFT, RIGHT: TREE) return BOOLEAN;

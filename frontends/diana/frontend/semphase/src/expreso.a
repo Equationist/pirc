@@ -135,6 +135,12 @@ package body EXPRESO is
 		end if;
 
 		D(SM_DEFN, EXP, DEFN);
+		if DEFN /= CONST_VOID
+		and then (KIND(DEFN) = DN_VARIABLE_ID or else KIND(DEFN) = DN_CONSTANT_ID)
+		and then not IN_DEFAULT_EXP
+		and then not IN_ADDRESS_TARGET then
+		    FREEZE_OBJECT(DEFN);
+		end if;
 		if KIND(DEFN) = DN_FUNCTION_ID
                 or else KIND(DEFN) = DN_GENERIC_ID then
                     -- it's function call with all default args
@@ -183,7 +189,8 @@ package body EXPRESO is
 
 
 	when DN_USED_OP =>
-            QUIT("Invalid parameter for Resolve_Exp");
+	    -- already resolved (e.g., enclosing operator symbol in expanded name)
+	    null;
 
 
 	when DN_USED_NAME_ID =>
@@ -224,8 +231,10 @@ package body EXPRESO is
 		    D(SM_VALUE, EXP, GET_STATIC_VALUE(DESIGNATOR));
 		    D(SM_EXP_TYPE, EXP, D(SM_EXP_TYPE, DESIGNATOR));
 
-		    -- if prefix can be expression
-		    if KIND(NAME) not in CLASS_USED_NAME then
+		    -- if prefix can be expression (not an already-resolved expanded name)
+		    if KIND(NAME) not in CLASS_USED_NAME
+		    and then not (KIND(NAME) = DN_SELECTED
+				  and then KIND(D(AS_DESIGNATOR, NAME)) in CLASS_USED_NAME) then
 
 			-- get saved typeset for name
 			NAME_TYPESET := FETCH_TYPESET(NAME);
@@ -238,14 +247,18 @@ package body EXPRESO is
 			end if;
 			while not IS_EMPTY(NAME_TYPESET) loop
 			    POP(NAME_TYPESET, NAME_TYPEINTERP);
-			    if D(XD_SOURCE_NAME
-				      ,APPROP_STRUCT(GET_TYPE(NAME_TYPEINTERP)))
-				    = DESIGNATOR_REGION
-			    then
-				ADD_TO_TYPESET
-					( NEW_NAME_TYPESET
-					, NAME_TYPEINTERP);
-			    end if;
+			    declare
+				AST: constant TREE := APPROP_STRUCT(GET_TYPE(NAME_TYPEINTERP));
+			    begin
+				if AST /= CONST_VOID
+				and then KIND(AST) in CLASS_TYPE_SPEC
+				and then D(XD_SOURCE_NAME, AST) = DESIGNATOR_REGION
+				then
+				    ADD_TO_TYPESET
+					    ( NEW_NAME_TYPESET
+					    , NAME_TYPEINTERP);
+				end if;
+			    end;
 			end loop;
 
 			-- require a unique type
@@ -253,6 +266,9 @@ package body EXPRESO is
 
 			-- resolve the name
 			NAME := RESOLVE_EXP(NAME, NEW_NAME_TYPESET);
+			if NAME /= CONST_VOID and then KIND(NAME) = DN_CONVERSION then
+			    ERROR(D(LX_SRCPOS, NAME), "Type conversion cannot be used as prefix of selected component");
+			end if;
 			D(AS_NAME, EXP, NAME);
 		    end if;
 
@@ -318,6 +334,9 @@ package body EXPRESO is
 		-- resolve the name
 		REQUIRE_UNIQUE_TYPE(NAME, NEW_NAME_TYPESET);
 		NAME := RESOLVE_EXP(NAME, NEW_NAME_TYPESET);
+		if NAME /= CONST_VOID and then KIND(NAME) = DN_CONVERSION then
+		    ERROR(D(LX_SRCPOS, NAME), "Type conversion cannot be used as prefix of .all");
+		end if;
 		D(AS_NAME, EXP, NAME);
 
 		-- expression type is designated subtype of name type
@@ -568,7 +587,9 @@ package body EXPRESO is
 	    -- save the range type and resolve the bounds
 	    D(SM_TYPE_SPEC, EXP, TYPE_SPEC);
 	    D(AS_EXP1, EXP, RESOLVE_EXP(D(AS_EXP1, EXP), TYPE_SPEC));
+	    CHECK_NO_OUT_READ(D(AS_EXP1, EXP));
 	    D(AS_EXP2, EXP, RESOLVE_EXP(D(AS_EXP2, EXP), TYPE_SPEC));
+	    CHECK_NO_OUT_READ(D(AS_EXP2, EXP));
 	    return EXP;
 
 	-- else if it is a range attribute
@@ -674,8 +695,10 @@ package body EXPRESO is
 	REQUIRE_TYPE(BASE_TYPE, EXP1, TYPESET_1);
 	REQUIRE_TYPE(BASE_TYPE, EXP2, TYPESET_2);
 	EXP1 := RESOLVE_EXP(EXP1, TYPESET_1);
+	CHECK_NO_OUT_READ(EXP1);
 	D(AS_EXP1, RANGE_NODE, EXP1);
 	EXP2 := RESOLVE_EXP(EXP2, TYPESET_2);
+	CHECK_NO_OUT_READ(EXP2);
 	D(AS_EXP2, RANGE_NODE, EXP2);
 	D(SM_TYPE_SPEC, RANGE_NODE, BASE_TYPE);
     end WALK_RANGE;
@@ -712,6 +735,9 @@ package body EXPRESO is
 	TYPE_STRUCT := GET_BASE_STRUCT(NEW_TYPE_SPEC);
 	if KIND(NEW_TYPE_SPEC) in CLASS_PRIVATE_SPEC
 	--and then KIND(TYPE_STRUCT) not in CLASS_PRIVATE_SPEC then
+	and then TYPE_STRUCT /= CONST_VOID
+	and then KIND(TYPE_STRUCT) in CLASS_TYPE_SPEC
+	and then D(XD_SOURCE_NAME, TYPE_STRUCT) /= CONST_VOID
 	and then TYPE_STRUCT /= D(SM_TYPE_SPEC,D(XD_SOURCE_NAME,TYPE_STRUCT))
         then
 	    NEW_TYPE_SPEC := D(SM_TYPE_SPEC, NEW_TYPE_SPEC);
@@ -1022,10 +1048,13 @@ package body EXPRESO is
 
 		-- if the prefix can be an expression
 		-- (otherwise it is already resolved as a used name)
-		if KIND(PREFIX) in CLASS_USED_OBJECT
+		if (KIND(PREFIX) in CLASS_USED_OBJECT
+			and then KIND(PREFIX) /= DN_USED_OP)
 		or else (KIND(PREFIX) = DN_SELECTED
 			and then KIND(D(AS_DESIGNATOR,PREFIX))
-				    in CLASS_USED_OBJECT)
+				    in CLASS_USED_OBJECT
+			and then KIND(D(AS_DESIGNATOR,PREFIX))
+				    /= DN_USED_OP)
 		-- added 7/20/90 wbe
 		or else (KIND(PREFIX) /= DN_SELECTED
 			and then KIND(PREFIX) in CLASS_NAME_EXP)
@@ -1078,9 +1107,14 @@ package body EXPRESO is
 			ERROR(D(LX_SRCPOS,NAME)
                                 , "***** No defs for prefix of selected");
 		    end if;
-		    D(AS_NAME, NAME, RESOLVE_EXP
-				( D(AS_NAME,NAME)
-				, NEW_TYPESET ));
+		    declare
+			RES_PFX: constant TREE := RESOLVE_EXP(D(AS_NAME, NAME), NEW_TYPESET);
+		    begin
+			if RES_PFX /= CONST_VOID and then KIND(RES_PFX) = DN_CONVERSION then
+			    ERROR(D(LX_SRCPOS, RES_PFX), "Type conversion cannot be used as prefix of selected component");
+			end if;
+			D(AS_NAME, NAME, RES_PFX);
+		    end;
 		end if;
 		return NAME;
 	    end;
@@ -1133,6 +1167,15 @@ package body EXPRESO is
 		, NORMALIZED_LIST
 		, LAST_POSITIONAL );
 	RESOLVE_RECORD_ASSOC_S(GENERAL_ASSOC_S, AGGREGATE_ARRAY);
+	declare
+	    NL: SEQ_TYPE := NORMALIZED_LIST;
+	    NE: TREE;
+	begin
+	    while not IS_EMPTY(NL) loop
+		POP(NL, NE);
+		CHECK_NO_OUT_READ(NE);
+	    end loop;
+	end;
 	return MAKE_EXP_S(LIST => NORMALIZED_LIST);
     end WALK_DISCRMT_CONSTRAINT;
 end EXPRESO;

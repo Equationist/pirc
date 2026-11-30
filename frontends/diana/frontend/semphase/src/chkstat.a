@@ -257,6 +257,48 @@ package body CHKSTAT is
 				ERROR(D(LX_SRCPOS, CH), LABEL & " subtype choice must be static");
 			    else
 				R_NODE := GET_DISCRETE_RANGE_NODE(DR);
+				if KIND(DR) = DN_DISCRETE_SUBTYPE then
+				    -- LRM 3.5(4) / 5.4(4) (05_3_4_BUG_03): non-null static range constraint
+				    -- on a subtype indication in a case/variant choice must lie within the
+				    -- subtype mark's static range.
+				    declare
+					SI_N: constant TREE := D(AS_SUBTYPE_INDICATION, DR);
+					C_N: TREE;
+					NM: TREE;
+					TS_N: TREE;
+				    begin
+					if SI_N /= CONST_VOID and then KIND(SI_N) = DN_SUBTYPE_INDICATION then
+					    C_N := D(AS_CONSTRAINT, SI_N);
+					    NM := D(AS_NAME, SI_N);
+					    if NM /= CONST_VOID and then KIND(NM) = DN_SELECTED then
+						NM := D(AS_DESIGNATOR, NM);
+					    end if;
+					    if C_N /= CONST_VOID and then KIND(C_N) = DN_RANGE
+					    and then NM /= CONST_VOID and then KIND(NM) = DN_USED_NAME_ID
+					    and then D(SM_DEFN, NM) /= CONST_VOID
+					    and then KIND(D(SM_DEFN, NM)) in CLASS_TYPE_NAME then
+						TS_N := UNWRAP_FULL_TYPE_SPEC(D(SM_TYPE_SPEC, D(SM_DEFN, NM)));
+						if TS_N /= CONST_VOID and then KIND(TS_N) in DN_ENUMERATION .. DN_INTEGER
+						and then D(SM_RANGE, TS_N) /= CONST_VOID
+						and then KIND(D(SM_RANGE, TS_N)) = DN_RANGE then
+						    declare
+							RC_LO: constant TREE := GET_STATIC_VALUE(D(AS_EXP1, C_N));
+							RC_HI: constant TREE := GET_STATIC_VALUE(D(AS_EXP2, C_N));
+							M_LO: constant TREE := GET_STATIC_VALUE(D(AS_EXP1, D(SM_RANGE, TS_N)));
+							M_HI: constant TREE := GET_STATIC_VALUE(D(AS_EXP2, D(SM_RANGE, TS_N)));
+						    begin
+							if RC_LO /= CONST_VOID and then RC_HI /= CONST_VOID
+							and then M_LO /= CONST_VOID and then M_HI /= CONST_VOID
+							and then UARITH."<="(RC_LO, RC_HI)
+							and then (not UARITH."<="(M_LO, RC_LO) or else not UARITH."<="(RC_HI, M_HI)) then
+							    ERROR(D(LX_SRCPOS, C_N), "Range constraint incompatible with subtype mark");
+							end if;
+						    end;
+						end if;
+					    end if;
+					end if;
+				    end;
+				end if;
 				if R_NODE /= CONST_VOID and then KIND(R_NODE) = DN_RANGE then
 				    C_LO := GET_STATIC_VALUE(D(AS_EXP1, R_NODE));
 				    C_HI := GET_STATIC_VALUE(D(AS_EXP2, R_NODE));

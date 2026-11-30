@@ -56,7 +56,8 @@ package AGGRESO is
 		( EXP:			TREE
 		; SUBTYPE_SPEC:		TREE
 		; TYPESET:		TYPESET_TYPE
-		; CHECK_OTHERS:		BOOLEAN := TRUE )
+		; CHECK_OTHERS:		BOOLEAN := TRUE
+		; NAMED_OTHERS_OK:	BOOLEAN := FALSE )
 	    return TREE;
 
 private

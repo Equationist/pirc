@@ -36,9 +36,37 @@ package body NODWALK is
     LP_OUT_SPECS: array (1 .. MAX_LP_OUT) of TREE;
     LP_OUT_COUNT: NATURAL := 0;
 
+    MAX_DEF_CONST: constant NATURAL := 512;
+    DEF_CONST_IDS: array (1 .. MAX_DEF_CONST) of TREE;
+    DEF_CONST_TMS: array (1 .. MAX_DEF_CONST) of TREE;
+    DEF_CONST_COUNT: NATURAL := 0;
+
     MAX_BODIES: constant NATURAL := 4096;
     BODY_IDS: array (1 .. MAX_BODIES) of TREE;
     BODY_COUNT: NATURAL := 0;
+
+    function IS_GENERIC_FORMAL_TYPE_ID(TID: TREE) return BOOLEAN is
+	REG: TREE;
+	GPS: TREE;
+	GL: SEQ_TYPE;
+	IT: TREE;
+    begin
+	if TID = CONST_VOID then return FALSE; end if;
+	REG := D(XD_REGION, TID);
+	if REG = CONST_VOID or else KIND(REG) /= DN_GENERIC_ID then
+	    return FALSE;
+	end if;
+	GPS := D(SM_GENERIC_PARAM_S, REG);
+	if GPS = CONST_VOID then return FALSE; end if;
+	GL := LIST(GPS);
+	while not IS_EMPTY(GL) loop
+	    POP(GL, IT);
+	    if KIND(IT) = DN_TYPE_DECL and then D(AS_SOURCE_NAME, IT) = TID then
+		return TRUE;
+	    end if;
+	end loop;
+	return FALSE;
+    end IS_GENERIC_FORMAL_TYPE_ID;
 
     procedure RESET_UNIT_BODIES is
     begin
@@ -269,7 +297,8 @@ package body NODWALK is
 		( SOURCE_NAME_S:	TREE
 		; OBJ_TYPE:		TREE
 		; INIT_EXP:		TREE := CONST_VOID
-		; DEFER_VISIBLE:	BOOLEAN := FALSE );
+		; DEFER_VISIBLE:	BOOLEAN := FALSE
+		; DECL_TYPE_DEF:	TREE := CONST_VOID );
     procedure FINISH_PARAM_DECL
 		( NODE: TREE
 		; H: H_TYPE
@@ -351,9 +380,15 @@ package body NODWALK is
 		    TYPE_SPEC := EVAL_SUBTYPE_INDICATION(TYPE_DEF);
 		    RESOLVE_SUBTYPE_INDICATION(TYPE_DEF, TYPE_SPEC);
 		    D(AS_TYPE_DEF, NODE, TYPE_DEF);
-		    -- LRM 7.4.1: constant cannot have premature uncompleted private type (unconstrained array/record IS allowed!)
-		    if TYPE_SPEC /= CONST_VOID and then CONTAINS_UNCOMPLETED_PRIVATE(TYPE_SPEC) then
+		end if;
+		-- LRM 3.8.1 / 7.4.1 (BUG-074-09, 03_8-BUG-04): constant cannot have premature
+		-- uncompleted private or incomplete type (including anonymous array component).
+		if TYPE_SPEC /= CONST_VOID then
+		    if CONTAINS_UNCOMPLETED_PRIVATE(TYPE_SPEC) then
 			ERROR(D(LX_SRCPOS, TYPE_DEF), "Premature use of uncompleted private type");
+		    elsif KIND(GET_BASE_STRUCT(TYPE_SPEC)) = DN_INCOMPLETE
+		    and then D(XD_FULL_TYPE_SPEC, GET_BASE_STRUCT(TYPE_SPEC)) = CONST_VOID then
+			ERROR(D(LX_SRCPOS, TYPE_DEF), "Premature use of incomplete type");
 		    end if;
 		end if;
 
@@ -371,7 +406,8 @@ package body NODWALK is
 		-- complete source_name definitions and make visible
 		INSERT_OBJ_TYPE_AND_INIT_EXP_IN_S(SOURCE_NAME_S
 				, OBJ_TYPE => TYPE_SPEC
-				, INIT_EXP => EXP);
+				, INIT_EXP => EXP
+				, DECL_TYPE_DEF => TYPE_DEF);
 
 		-- if type definition is a constrained array definition
 		if KIND(TYPE_DEF) = DN_CONSTRAINED_ARRAY_DEF then
@@ -410,17 +446,146 @@ package body NODWALK is
 		    TYPE_SPEC := EVAL_SUBTYPE_INDICATION(TYPE_DEF);
 		    RESOLVE_SUBTYPE_INDICATION(TYPE_DEF, TYPE_SPEC);
 		    D(AS_TYPE_DEF, NODE, TYPE_DEF);
-		    -- LRM 3.6.1 / 3.7.2 / 7.4.1: variable subtype must be constrained and not premature uncompleted private
-		    if TYPE_SPEC /= CONST_VOID then
-			if IS_UNCONSTRAINED_WITHOUT_DEFAULTS(TYPE_SPEC) then
-			    ERROR(D(LX_SRCPOS, TYPE_DEF), "Variable subtype must be constrained");
-			elsif (H.REGION_DEF = CONST_VOID
-			       or else D(XD_SOURCE_NAME, H.REGION_DEF) = CONST_VOID
-			       or else KIND(D(XD_SOURCE_NAME, H.REGION_DEF)) not in CLASS_TYPE_NAME)
-			and then CONTAINS_UNCOMPLETED_PRIVATE(TYPE_SPEC) then
-			    ERROR(D(LX_SRCPOS, TYPE_DEF), "Premature use of uncompleted private type");
-			end if;
+		    if TYPE_SPEC /= CONST_VOID and then IS_UNCONSTRAINED_WITHOUT_DEFAULTS(TYPE_SPEC) then
+			ERROR(D(LX_SRCPOS, TYPE_DEF), "Variable subtype must be constrained");
 		    end if;
+		end if;
+		-- LRM 3.8.1 / 7.4.1 (BUG-074-09, 03_8-BUG-04): reject premature uncompleted
+		-- private (for non-component vars) and uncompleted incomplete types (including
+		-- anonymous constrained array declarations).
+		if TYPE_SPEC /= CONST_VOID then
+		    if KIND(GET_BASE_STRUCT(TYPE_SPEC)) = DN_INCOMPLETE
+		    and then D(XD_FULL_TYPE_SPEC, GET_BASE_STRUCT(TYPE_SPEC)) = CONST_VOID then
+			ERROR(D(LX_SRCPOS, TYPE_DEF), "Premature use of incomplete type");
+		    elsif (H.REGION_DEF = CONST_VOID
+			   or else D(XD_SOURCE_NAME, H.REGION_DEF) = CONST_VOID
+			   or else KIND(D(XD_SOURCE_NAME, H.REGION_DEF)) not in CLASS_TYPE_NAME)
+		    and then CONTAINS_UNCOMPLETED_PRIVATE(TYPE_SPEC) then
+			ERROR(D(LX_SRCPOS, TYPE_DEF), "Premature use of uncompleted private type");
+		    end if;
+		end if;
+		-- LRM 3.7.1(6) (03_7-06): within a record component subtype definition,
+		-- a discriminant may only appear directly (not parenthesized or in an expression)
+		-- as a bound of an index constraint or value of a discriminant constraint.
+		if H.REGION_DEF /= CONST_VOID
+		and then D(XD_SOURCE_NAME, H.REGION_DEF) /= CONST_VOID
+		and then KIND(D(XD_SOURCE_NAME, H.REGION_DEF)) in CLASS_TYPE_NAME
+		and then TYPE_DEF /= CONST_VOID then
+		    declare
+			REC_SN: constant TREE := D(XD_SOURCE_NAME, H.REGION_DEF);
+			procedure CHECK_DISCR_EXPR(E: TREE; ALLOW_DIRECT: BOOLEAN; DEPTH: NATURAL) is
+			    K: NODE_NAME;
+			begin
+			    if E = CONST_VOID or else E = CONST_VIRGIN or else DEPTH > 64 then
+				return;
+			    end if;
+			    K := KIND(E);
+			    if K = DN_USED_OBJECT_ID then
+				declare
+				    DF: constant TREE := D(SM_DEFN, E);
+				begin
+				    if DF /= CONST_VOID and then KIND(DF) = DN_DISCRIMINANT_ID
+				    and then D(XD_REGION, DF) = REC_SN then
+					if not ALLOW_DIRECT then
+					    ERROR(D(LX_SRCPOS, E),
+						  "Discriminant must appear directly in index or discriminant constraint");
+					end if;
+				    end if;
+				end;
+				return;
+			    end if;
+			    if K not in CLASS_ALL_SOURCE then
+				return;
+			    end if;
+			    if ARITY(E) = ARBITRARY then
+				declare
+				    L: SEQ_TYPE := LIST(E);
+				    IT: TREE;
+				begin
+				    while not IS_EMPTY(L) loop
+					POP(L, IT);
+					CHECK_DISCR_EXPR(IT, FALSE, DEPTH + 1);
+				    end loop;
+				end;
+			    else
+				for I in 1 .. ARITIES'POS(ARITY(E)) loop
+				    CHECK_DISCR_EXPR(DABS(I, E), FALSE, DEPTH + 1);
+				end loop;
+			    end if;
+			end CHECK_DISCR_EXPR;
+
+			procedure CHECK_COMP_TYPE_DEF(TD: TREE) is
+			    CON: TREE;
+			begin
+			    if TD = CONST_VOID then
+				return;
+			    end if;
+			    if KIND(TD) = DN_CONSTRAINED_ARRAY_DEF then
+				CON := D(AS_CONSTRAINT, TD);
+				if CON /= CONST_VOID and then KIND(CON) = DN_INDEX_CONSTRAINT then
+				    declare
+					RL: SEQ_TYPE := LIST(D(AS_DISCRETE_RANGE_S, CON));
+					R: TREE;
+				    begin
+					while not IS_EMPTY(RL) loop
+					    POP(RL, R);
+					    if KIND(R) = DN_RANGE then
+						CHECK_DISCR_EXPR(D(AS_EXP1, R), TRUE, 0);
+						CHECK_DISCR_EXPR(D(AS_EXP2, R), TRUE, 0);
+					    elsif KIND(R) = DN_DISCRETE_SUBTYPE then
+						CHECK_COMP_TYPE_DEF(D(AS_SUBTYPE_INDICATION, R));
+					    else
+						CHECK_DISCR_EXPR(R, FALSE, 0);
+					    end if;
+					end loop;
+				    end;
+				end if;
+				CHECK_COMP_TYPE_DEF(D(AS_SUBTYPE_INDICATION, TD));
+			    elsif KIND(TD) = DN_SUBTYPE_INDICATION then
+				CON := D(AS_CONSTRAINT, TD);
+				if CON = CONST_VOID then
+				    return;
+				end if;
+				if KIND(CON) = DN_INDEX_CONSTRAINT then
+				    declare
+					RL: SEQ_TYPE := LIST(D(AS_DISCRETE_RANGE_S, CON));
+					R: TREE;
+				    begin
+					while not IS_EMPTY(RL) loop
+					    POP(RL, R);
+					    if KIND(R) = DN_RANGE then
+						CHECK_DISCR_EXPR(D(AS_EXP1, R), TRUE, 0);
+						CHECK_DISCR_EXPR(D(AS_EXP2, R), TRUE, 0);
+					    elsif KIND(R) = DN_DISCRETE_SUBTYPE then
+						CHECK_COMP_TYPE_DEF(D(AS_SUBTYPE_INDICATION, R));
+					    else
+						CHECK_DISCR_EXPR(R, FALSE, 0);
+					    end if;
+					end loop;
+				    end;
+				elsif KIND(CON) = DN_DSCRMT_CONSTRAINT then
+				    declare
+					AL: SEQ_TYPE := LIST(D(AS_GENERAL_ASSOC_S, CON));
+					A: TREE;
+				    begin
+					while not IS_EMPTY(AL) loop
+					    POP(AL, A);
+					    if KIND(A) = DN_NAMED or else KIND(A) = DN_ASSOC then
+						CHECK_DISCR_EXPR(D(AS_EXP, A), TRUE, 0);
+					    else
+						CHECK_DISCR_EXPR(A, TRUE, 0);
+					    end if;
+					end loop;
+				    end;
+				else
+				    -- Range, float, or fixed constraint: discriminant NEVER allowed!
+				    CHECK_DISCR_EXPR(CON, FALSE, 0);
+				end if;
+			    end if;
+			end CHECK_COMP_TYPE_DEF;
+		    begin
+			CHECK_COMP_TYPE_DEF(TYPE_DEF);
+		    end;
 		end if;
 
 		-- if an expression is given
@@ -445,9 +610,7 @@ package body NODWALK is
 			D(AS_EXP, NODE, EXP);
 			IN_DEFAULT_EXP := PREV_DEF_E;
 			ALLOW_DEFERRED_CONST := PREV_ALLOW_DC;
-			if not IS_COMP_DEF then
-			    CHECK_NO_OUT_READ(EXP);
-			end if;
+			CHECK_NO_OUT_READ(EXP);
 		    end;
 		end if;
 		if H.REGION_DEF = CONST_VOID
@@ -559,6 +722,26 @@ package body NODWALK is
 		INSERT_OBJ_TYPE_AND_INIT_EXP_IN_S(SOURCE_NAME_S
 				, OBJ_TYPE => TYPE_SPEC
 				, INIT_EXP => CONST_VOID);
+		-- Record exact deferred constant subtype mark for conformance check (LRM 7.4.3(2))
+		declare
+		    TM_ID: TREE := CONST_VOID;
+		    SNL: SEQ_TYPE := LIST(SOURCE_NAME_S);
+		    SNI: TREE;
+		begin
+		    if NAME /= CONST_VOID then
+			TM_ID := GET_NAME_DEFN(NAME);
+		    end if;
+		    if TM_ID /= CONST_VOID then
+			while not IS_EMPTY(SNL) loop
+			    POP(SNL, SNI);
+			    if DEF_CONST_COUNT < MAX_DEF_CONST then
+				DEF_CONST_COUNT := DEF_CONST_COUNT + 1;
+				DEF_CONST_IDS(DEF_CONST_COUNT) := SNI;
+				DEF_CONST_TMS(DEF_CONST_COUNT) := TM_ID;
+			    end if;
+			end loop;
+		    end if;
+		end;
 	    end;
 
 
@@ -596,8 +779,10 @@ package body NODWALK is
 
 			-- if full type already declared
 			-- ... or we are in the visible part of a package
+			-- ... or PRIOR_NAME is a generic formal private type (LRM 12.1.2, 12_1_2_bug5)
 			if D(SM_TYPE_SPEC,PRIOR_SPEC) /= CONST_VOID
-			or else H.IS_IN_SPEC then
+			or else H.IS_IN_SPEC
+			or else IS_GENERIC_FORMAL_TYPE_ID(PRIOR_NAME) then
 
 			    -- remember that this one is in error
 			    PRIOR_SPEC := CONST_VOID;
@@ -685,7 +870,9 @@ package body NODWALK is
 		    LEAVE_REGION(SOURCE_DEF, S);
 		    H := WALK.H;
 
-		    if KIND(TYPE_DEF) not in DN_ACCESS_DEF .. DN_L_PRIVATE_DEF
+		    if KIND(TYPE_DEF) /= DN_RECORD_DEF
+		    and then KIND(TYPE_DEF) /= DN_PRIVATE_DEF
+		    and then KIND(TYPE_DEF) /= DN_L_PRIVATE_DEF
 		    and then TYPE_DEF /= CONST_VOID
 		    then
 			ERROR(D(LX_SRCPOS,DSCRMT_DECL_S),
@@ -710,6 +897,13 @@ package body NODWALK is
 			    end if;
 			end if;
 		    end if;
+		elsif PRIOR_DEF /= CONST_VOID
+		and then PRIOR_SPEC /= CONST_VOID
+		and then D(SM_DISCRIMINANT_S, PRIOR_SPEC) /= CONST_VOID
+		and then not IS_EMPTY(LIST(D(SM_DISCRIMINANT_S, PRIOR_SPEC))) then
+		    -- LRM 7.4.1(2) / 3.8.1(4) (BUG-074-01): full type must repeat discriminant part
+		    ERROR(D(LX_SRCPOS, SOURCE_NAME),
+			  "Full type declaration must have matching discriminant part");
 		end if;
 
 		if PRIOR_DEF /= CONST_VOID then
@@ -745,6 +939,15 @@ package body NODWALK is
 				and then IS_LIMITED_TYPE(TYPE_SPEC) then
 				    ERROR(D(LX_SRCPOS, TYPE_DEF),
 					  "Full declaration of non-limited private type cannot be limited");
+				end if;
+				if KIND(PRIOR_SPEC) in CLASS_PRIVATE_SPEC
+				and then (D(SM_DISCRIMINANT_S, PRIOR_SPEC) = CONST_VOID
+					  or else IS_EMPTY(LIST(D(SM_DISCRIMINANT_S, PRIOR_SPEC))))
+				and then IS_UNCONSTRAINED_WITHOUT_DEFAULTS(TYPE_SPEC) then
+				    -- LRM 7.4.1(2) (BUG-074-02): non-discriminated private type cannot be
+				    -- completed by an unconstrained array or unconstrained discriminated type
+				    ERROR(D(LX_SRCPOS, TYPE_DEF),
+					  "Full declaration of non-discriminated private type must be constrained");
 				end if;
 				if KIND(PRIOR_SPEC) in CLASS_PRIVATE_SPEC
 				and then TYPE_CONTAINS_TARGET(TYPE_SPEC, PRIOR_SPEC, 0) then
@@ -811,6 +1014,18 @@ package body NODWALK is
 		TYPE_SPEC: TREE;
 	    begin
 		TYPE_SPEC := EVAL_TYPE_DEF(SUBTYPE_INDICATION, SOURCE_NAME, H);
+		if TYPE_SPEC /= CONST_VOID
+		and then KIND(GET_BASE_STRUCT(TYPE_SPEC)) = DN_INCOMPLETE
+		and then D(XD_FULL_TYPE_SPEC, GET_BASE_STRUCT(TYPE_SPEC)) = CONST_VOID then
+		    ERROR(D(LX_SRCPOS, SUBTYPE_INDICATION), "Premature use of incomplete type");
+		end if;
+		if TYPE_SPEC /= CONST_VOID
+		and then SUBTYPE_INDICATION /= CONST_VOID
+		and then KIND(SUBTYPE_INDICATION) = DN_SUBTYPE_INDICATION
+		and then D(AS_CONSTRAINT, SUBTYPE_INDICATION) /= CONST_VOID
+		and then KIND(TYPE_SPEC) in CLASS_TYPE_SPEC then
+		    D(XD_SOURCE_NAME, TYPE_SPEC, SOURCE_NAME);
+		end if;
 		D(SM_TYPE_SPEC, SOURCE_NAME, TYPE_SPEC);
 		PRIOR_DEF := GET_PRIOR_DEF(SOURCE_DEF);
 		if PRIOR_DEF /= CONST_VOID then
@@ -847,6 +1062,30 @@ package body NODWALK is
 			if KIND(D(XD_SOURCE_NAME,PRIOR_DEF))
 				 = DN_L_PRIVATE_TYPE_ID
 			then
+			    declare
+				P_SPEC: constant TREE := D(SM_TYPE_SPEC, D(XD_SOURCE_NAME, PRIOR_DEF));
+			    begin
+				if H.IS_IN_SPEC then
+				    ERROR(D(LX_SRCPOS, SOURCE_NAME),
+					  "Full type declaration for private type must be in private part");
+				elsif P_SPEC /= CONST_VOID and then D(SM_TYPE_SPEC, P_SPEC) /= CONST_VOID then
+				    ERROR(D(LX_SRCPOS, SOURCE_NAME),
+					  "Duplicate full type declaration for private type");
+				end if;
+				if P_SPEC /= CONST_VOID
+				and then D(SM_DISCRIMINANT_S, P_SPEC) /= CONST_VOID
+				and then not IS_EMPTY(LIST(D(SM_DISCRIMINANT_S, P_SPEC))) then
+				    ERROR(D(LX_SRCPOS, SOURCE_NAME),
+					  "Task type cannot complete discriminated private type");
+				end if;
+				for K in 1 .. LP_OUT_COUNT loop
+				    if LP_OUT_SPECS(K) = P_SPEC then
+					ERROR(D(LX_SRCPOS, SOURCE_NAME),
+					      "Limited private type used as OUT parameter cannot have limited full type");
+					exit;
+				    end if;
+				end loop;
+			    end;
 			    REMOVE_DEF_FROM_ENVIRONMENT(SOURCE_DEF);
 			    D(SM_FIRST, SOURCE_NAME
 				     , D(XD_SOURCE_NAME, PRIOR_DEF));
@@ -990,14 +1229,30 @@ package body NODWALK is
 		end if;
 
 		if HEADER /= CONST_VOID then
-		    ENTER_REGION(SOURCE_DEF, H, S);
-		    H.SUBP_SYMREP := D(LX_SYMREP, SOURCE_NAME);
-		    --WALK_ITEM_S(D(AS_PARAM_S,HEADER), H);
-		    WALK_HEADER(HEADER, H);
-		    LEAVE_REGION(SOURCE_DEF, S);
-		    H := WALK.H;
+		    declare
+			PREV_FORB: constant TREE := FORBIDDEN_SELECTOR_SYMREP;
+		    begin
+			ENTER_REGION(SOURCE_DEF, H, S);
+			H.SUBP_SYMREP := D(LX_SYMREP, SOURCE_NAME);
+			FORBIDDEN_SELECTOR_SYMREP := D(LX_SYMREP, SOURCE_NAME);
+			--WALK_ITEM_S(D(AS_PARAM_S,HEADER), H);
+			WALK_HEADER(HEADER, H);
+			FORBIDDEN_SELECTOR_SYMREP := PREV_FORB;
+			LEAVE_REGION(SOURCE_DEF, S);
+			H := WALK.H;
+		    end;
 		end if;
-		WALK_UNIT_DESC(SOURCE_NAME, UNIT_KIND, H, HEADER);
+		if UNIT_KIND /= CONST_VOID and then KIND(UNIT_KIND) = DN_INSTANTIATION then
+		    declare
+			PREV_FORB: constant TREE := FORBIDDEN_SELECTOR_SYMREP;
+		    begin
+			FORBIDDEN_SELECTOR_SYMREP := D(LX_SYMREP, SOURCE_NAME);
+			WALK_UNIT_DESC(SOURCE_NAME, UNIT_KIND, H, HEADER);
+			FORBIDDEN_SELECTOR_SYMREP := PREV_FORB;
+		    end;
+		else
+		    WALK_UNIT_DESC(SOURCE_NAME, UNIT_KIND, H, HEADER);
+		end if;
 		HEADER := D(SM_SPEC, SOURCE_NAME); -- in case instantiation
 		if KIND(HEADER) = DN_ENTRY
 		and then D(AS_DISCRETE_RANGE, HEADER) /= CONST_VOID then
@@ -1356,20 +1611,26 @@ package body NODWALK is
 		    -- (spec was generated in libphase; do not redo it)
 		    null;
 		else
-		    ENTER_REGION(SOURCE_DEF, H, S);
-		    --WALK_ITEM_S(D(AS_PARAM_S,HEADER), H);
-		    H.SUBP_SYMREP := D(LX_SYMREP, SOURCE_NAME);
-		    if SOURCE_DEF /= PRIOR_DEF
-                    and then KIND(FIRST_NAME) = DN_GENERIC_ID then
-			-- (spec is generic) - $$$$
-                        SWITCH_REGION(FIRST_NAME, SOURCE_DEF);
-  		        WALK_HEADER(HEADER, H);
-                        SWITCH_REGION(FIRST_NAME, PRIOR_DEF);
-                    else
-  		        WALK_HEADER(HEADER, H);
-		    end if;
-	            LEAVE_REGION(SOURCE_DEF, S);
-		    H := WALK.H;
+		    declare
+			PREV_FORB: constant TREE := FORBIDDEN_SELECTOR_SYMREP;
+		    begin
+			ENTER_REGION(SOURCE_DEF, H, S);
+			--WALK_ITEM_S(D(AS_PARAM_S,HEADER), H);
+			H.SUBP_SYMREP := D(LX_SYMREP, SOURCE_NAME);
+			FORBIDDEN_SELECTOR_SYMREP := D(LX_SYMREP, SOURCE_NAME);
+			if SOURCE_DEF /= PRIOR_DEF
+			and then KIND(FIRST_NAME) = DN_GENERIC_ID then
+			    -- (spec is generic) - $$$$
+			    SWITCH_REGION(FIRST_NAME, SOURCE_DEF);
+			    WALK_HEADER(HEADER, H);
+			    SWITCH_REGION(FIRST_NAME, PRIOR_DEF);
+			else
+			    WALK_HEADER(HEADER, H);
+			end if;
+			FORBIDDEN_SELECTOR_SYMREP := PREV_FORB;
+			LEAVE_REGION(SOURCE_DEF, S);
+			H := WALK.H;
+		    end;
 		end if;
 
 		if FIRST_NAME = SOURCE_NAME then
@@ -1416,8 +1677,9 @@ package body NODWALK is
 		    elsif KIND(FIRST_NAME) in CLASS_SUBPROG_NAME
 		    and then D(SM_UNIT_DESC, FIRST_NAME) /= CONST_VOID
 		    and then (KIND(D(SM_UNIT_DESC, FIRST_NAME)) = DN_RENAMES_UNIT
-			      or else KIND(D(SM_UNIT_DESC, FIRST_NAME)) = DN_INSTANTIATION) then
-			ERROR(D(LX_SRCPOS, NODE), "Body not allowed for subprogram renaming or instantiation");
+			      or else KIND(D(SM_UNIT_DESC, FIRST_NAME)) = DN_INSTANTIATION
+			      or else KIND(D(SM_UNIT_DESC, FIRST_NAME)) in DN_BOX_DEFAULT .. DN_NO_DEFAULT) then
+			ERROR(D(LX_SRCPOS, NODE), "Body not allowed for subprogram renaming, instantiation, or generic formal");
 		    end if;
 		    --D(XD_BODY, FIRST_NAME, BODY_NODE);
 		    D(SM_SPEC, SOURCE_NAME, D(SM_SPEC, FIRST_NAME));
@@ -1512,6 +1774,7 @@ package body NODWALK is
                                     , "Duplicate name for package - "
 				      & PRINTNAME(D(LX_SYMREP,SOURCE_NAME)) );
 			SOURCE_DEF := MAKE_DEF_FOR_ID(SOURCE_NAME, H);
+			D(SM_SPEC, SOURCE_NAME, CONST_VOID);
 			MAKE_DEF_IN_ERROR(SOURCE_DEF);
 			FIRST_NAME := SOURCE_NAME;
 		    elsif KIND(FIRST_NAME) = DN_PACKAGE_ID
@@ -1551,7 +1814,7 @@ package body NODWALK is
 		    declare
 			SPEC: TREE := D(SM_SPEC, SOURCE_NAME);
 		    begin
-			if SPEC /= CONST_VOID then
+			if SPEC /= CONST_VOID and then KIND(SPEC) = DN_PACKAGE_SPEC then
 			    REPROCESS_USE_CLAUSES(D(AS_DECL_S1,SPEC), H);
 			    REPROCESS_USE_CLAUSES(D(AS_DECL_S2,SPEC), H);
 			end if;
@@ -1717,6 +1980,11 @@ package body NODWALK is
 		    DUMMY := EVAL_TYPE_MARK(NAME);
 		    NAME := RESOLVE_TYPE_MARK(NAME);
 		    D(AS_NAME, NODE, NAME);
+		    if DUMMY /= CONST_VOID
+		    and then KIND(GET_BASE_STRUCT(DUMMY)) = DN_INCOMPLETE
+		    and then D(XD_FULL_TYPE_SPEC, GET_BASE_STRUCT(DUMMY)) = CONST_VOID then
+			ERROR(D(LX_SRCPOS, NAME), "Premature use of incomplete type");
+		    end if;
 		end if;
 		while not IS_EMPTY(P_LIST) loop
 		    POP(P_LIST, P_ITEM);
@@ -1786,6 +2054,40 @@ package body NODWALK is
 		end if;
 		H.IS_IN_SPEC := FALSE;
 		WALK_ITEM_S(DECL_S2, H);
+		-- LRM 7.4.1 / 7.4.3 (ADV-03-08, BUG-074-03, BUG-074-04): every private type
+		-- and every deferred constant in the visible part must be completed in the private part.
+		if DECL_S1 /= CONST_VOID then
+		    declare
+			IL: SEQ_TYPE := LIST(DECL_S1);
+			IT: TREE;
+			SN: TREE;
+			SN_L: SEQ_TYPE;
+		    begin
+			while not IS_EMPTY(IL) loop
+			    POP(IL, IT);
+			    if KIND(IT) = DN_TYPE_DECL then
+				SN := D(AS_SOURCE_NAME, IT);
+				if SN /= CONST_VOID
+				and then (KIND(SN) = DN_PRIVATE_TYPE_ID or else KIND(SN) = DN_L_PRIVATE_TYPE_ID)
+				and then D(SM_TYPE_SPEC, SN) /= CONST_VOID
+				and then KIND(D(SM_TYPE_SPEC, SN)) in CLASS_PRIVATE_SPEC
+				and then D(SM_TYPE_SPEC, D(SM_TYPE_SPEC, SN)) = CONST_VOID then
+				    ERROR(D(LX_SRCPOS, IT),
+					  "Missing full type declaration for private type");
+				end if;
+			    elsif KIND(IT) = DN_DEFERRED_CONSTANT_DECL then
+				SN_L := LIST(D(AS_SOURCE_NAME_S, IT));
+				while not IS_EMPTY(SN_L) loop
+				    POP(SN_L, SN);
+				    if SN /= CONST_VOID and then D(SM_INIT_EXP, SN) = CONST_VOID then
+					ERROR(D(LX_SRCPOS, SN),
+					      "Missing full constant declaration for deferred constant");
+				    end if;
+				end loop;
+			    end if;
+			end loop;
+		    end;
+		end if;
 		-- LRM 3.8.1 / AI-00007 (b37212a/b): incomplete type constrained in private part cannot be deferred to body
 		if H.REGION_DEF /= CONST_VOID and then D(XD_SOURCE_NAME, H.REGION_DEF) /= CONST_VOID then
 		    declare
@@ -1950,6 +2252,7 @@ package body NODWALK is
     begin
 	S.SB := SB;
 	S.SU := SU;
+	S.PREV_REGION_SP := REGION_SP;
 	H.REGION_DEF := DEF;
 	H.LEX_LEVEL := H.LEX_LEVEL + 1;
 	DI(XD_LEX_LEVEL, DEF, H.LEX_LEVEL);
@@ -1967,13 +2270,11 @@ package body NODWALK is
     procedure LEAVE_REGION(DEF: TREE; S: S_TYPE) is
 	PACKAGE_DEF: TREE;
     begin
+	REGION_SP := S.PREV_REGION_SP;
 	if REGION_SP > 0 then
-	    REGION_SP := REGION_SP - 1;
-	    if REGION_SP > 0 then
-		CURRENT_REGION_DEF := REGION_STACK(REGION_SP);
-	    else
-		CURRENT_REGION_DEF := CONST_VOID;
-	    end if;
+	    CURRENT_REGION_DEF := REGION_STACK(REGION_SP);
+	else
+	    CURRENT_REGION_DEF := CONST_VOID;
 	end if;
 	DI(XD_LEX_LEVEL, DEF, 0);
 	while not IS_EMPTY(SU.USED_PACKAGE_LIST) loop
@@ -2009,7 +2310,8 @@ package body NODWALK is
 		( SOURCE_NAME_S:	TREE
 		; OBJ_TYPE:		TREE
 		; INIT_EXP:		TREE := CONST_VOID
-		; DEFER_VISIBLE:	BOOLEAN := FALSE )
+		; DEFER_VISIBLE:	BOOLEAN := FALSE
+		; DECL_TYPE_DEF:	TREE := CONST_VOID )
     is
 	SOURCE_NAME_LIST:	SEQ_TYPE := LIST(SOURCE_NAME_S);
 	SOURCE_NAME:		TREE;
@@ -2037,22 +2339,82 @@ package body NODWALK is
 	    elsif PRIOR_DEF /= CONST_VOID then
 		if KIND(SOURCE_NAME) = DN_CONSTANT_ID then
 		    PRIOR_NAME := D(XD_SOURCE_NAME, PRIOR_DEF);
-		    if KIND(PRIOR_NAME) = DN_CONSTANT_ID
-		    and then D(SM_INIT_EXP,PRIOR_NAME) = CONST_VOID
-		    and then GET_BASE_TYPE(D(SM_OBJ_TYPE,PRIOR_NAME))
-				= GET_BASE_TYPE(TEMP_OBJ_TYPE)
-		    then
-			REMOVE_DEF_FROM_ENVIRONMENT(SOURCE_DEF);
-			D(SM_FIRST, SOURCE_NAME, PRIOR_NAME);
-			-- (Leave type private)
-			--D(SM_OBJ_TYPE, PRIOR_NAME, TEMP_OBJ_TYPE);
-			D(SM_INIT_EXP, PRIOR_NAME, TEMP_INIT_EXP);
-		    else
-			ERROR(D(LX_SRCPOS,SOURCE_NAME)
-                                    , "Duplicate declaration of constant - "
-				      & PRINTNAME(D(LX_SYMREP,SOURCE_NAME)) );
-			MAKE_DEF_IN_ERROR(SOURCE_DEF);
-		    end if;
+		    -- LRM 7.4.3(2) (ADV-03-09/10, BUG-074-07/08): completing a deferred constant
+		    -- requires a full declaration (TEMP_INIT_EXP /= CONST_VOID) in the private part
+		    -- (not DB(XD_IS_IN_SPEC, SOURCE_DEF)) with conforming subtype mark (no constraint).
+		    declare
+			TM_CONFORMS: BOOLEAN := FALSE;
+			PRIOR_TM: TREE := CONST_VOID;
+			FULL_TM: TREE := CONST_VOID;
+			HAS_CONSTR: BOOLEAN := FALSE;
+		    begin
+			if DECL_TYPE_DEF /= CONST_VOID then
+			    if KIND(DECL_TYPE_DEF) = DN_CONSTRAINED_ARRAY_DEF then
+				HAS_CONSTR := TRUE;
+			    elsif KIND(DECL_TYPE_DEF) = DN_SUBTYPE_INDICATION then
+				if D(AS_CONSTRAINT, DECL_TYPE_DEF) /= CONST_VOID then
+				    HAS_CONSTR := TRUE;
+				end if;
+				if D(AS_NAME, DECL_TYPE_DEF) /= CONST_VOID then
+				    FULL_TM := GET_NAME_DEFN(D(AS_NAME, DECL_TYPE_DEF));
+				end if;
+			    else
+				FULL_TM := GET_NAME_DEFN(DECL_TYPE_DEF);
+			    end if;
+			end if;
+			for K in 1 .. DEF_CONST_COUNT loop
+			    if DEF_CONST_IDS(K) = PRIOR_NAME then
+				PRIOR_TM := DEF_CONST_TMS(K);
+				exit;
+			    end if;
+			end loop;
+			-- AI-00060 / C74307A: an explicit constraint is allowed on the full declaration
+			-- of a deferred constant iff the deferred constant's subtype is unconstrained
+			-- (unconstrained discriminated record or unconstrained array).
+			if HAS_CONSTR then
+			    declare
+				PS: constant TREE := UNWRAP_FULL_TYPE_SPEC(D(SM_OBJ_TYPE, PRIOR_NAME));
+			    begin
+				if PS /= CONST_VOID
+				and then (KIND(PS) = DN_ARRAY
+					  or else (KIND(PS) = DN_RECORD
+						   and then D(SM_DISCRIMINANT_S, PS) /= CONST_VOID
+						   and then not IS_EMPTY(LIST(D(SM_DISCRIMINANT_S, PS))))) then
+				    HAS_CONSTR := FALSE;
+				end if;
+			    end;
+			end if;
+			if not HAS_CONSTR then
+			    if PRIOR_TM /= CONST_VOID and then FULL_TM /= CONST_VOID then
+				if FULL_TM = PRIOR_TM then
+				    TM_CONFORMS := TRUE;
+				elsif KIND(FULL_TM) = DN_TYPE_ID
+				and then D(SM_FIRST, FULL_TM) = PRIOR_TM then
+				    TM_CONFORMS := TRUE;
+				end if;
+			    elsif UNWRAP_FULL_TYPE_SPEC(D(SM_OBJ_TYPE, PRIOR_NAME))
+				  = UNWRAP_FULL_TYPE_SPEC(TEMP_OBJ_TYPE) then
+				TM_CONFORMS := TRUE;
+			    end if;
+			end if;
+			if KIND(PRIOR_NAME) = DN_CONSTANT_ID
+			and then D(SM_INIT_EXP,PRIOR_NAME) = CONST_VOID
+			and then TEMP_INIT_EXP /= CONST_VOID
+			and then not DB(XD_IS_IN_SPEC, SOURCE_DEF)
+			and then TM_CONFORMS
+			then
+			    REMOVE_DEF_FROM_ENVIRONMENT(SOURCE_DEF);
+			    D(SM_FIRST, SOURCE_NAME, PRIOR_NAME);
+			    -- (Leave type private)
+			    --D(SM_OBJ_TYPE, PRIOR_NAME, TEMP_OBJ_TYPE);
+			    D(SM_INIT_EXP, PRIOR_NAME, TEMP_INIT_EXP);
+			else
+			    ERROR(D(LX_SRCPOS,SOURCE_NAME)
+                                        , "Duplicate or non-conforming declaration of constant - "
+					  & PRINTNAME(D(LX_SYMREP,SOURCE_NAME)) );
+			    MAKE_DEF_IN_ERROR(SOURCE_DEF);
+			end if;
+		    end;
 		else
 		    ERROR(D(LX_SRCPOS,SOURCE_NAME)
                                 , "Duplicate declaration - "
@@ -2148,6 +2510,7 @@ package body NODWALK is
 			    SUB_T := D(SM_TYPE_SPEC, GET_NAME_DEFN(NAME));
 			end if;
 			EXP := AGGRESO.RESOLVE_TARGET_EXP(EXP, SUB_T, TYPESET);
+			CHECK_NO_OUT_READ(EXP);
 		    end;
 		    IN_DEFAULT_EXP := PREV_DEF_E;
 		    ALLOW_DEFERRED_CONST := PREV_ALLOW_DC;
@@ -2158,6 +2521,20 @@ package body NODWALK is
 	-- get subtype for object
 	if TYPE_SPEC /= CONST_VOID then
 	    TYPE_SPEC := D(SM_TYPE_SPEC, GET_NAME_DEFN(NAME));
+	end if;
+
+	-- LRM 3.8.1(3) (03_8-BUG-04): incomplete type cannot be parameter/discriminant type before completion
+	if TYPE_SPEC /= CONST_VOID
+	and then KIND(GET_BASE_STRUCT(TYPE_SPEC)) = DN_INCOMPLETE
+	and then D(XD_FULL_TYPE_SPEC, GET_BASE_STRUCT(TYPE_SPEC)) = CONST_VOID then
+	    ERROR(D(LX_SRCPOS, NAME), "Premature use of incomplete type");
+	end if;
+
+	-- LRM 3.7.1(2) (FLT-09, 03_7-05, 12_1_2_bug2): discriminant must have a discrete type
+	if KIND(NODE) = DN_DSCRMT_DECL
+	and then TYPE_SPEC /= CONST_VOID
+	and then not IS_DISCRETE_TYPE(TYPE_SPEC) then
+	    ERROR(D(LX_SRCPOS, NAME), "Discriminant type must be discrete");
 	end if;
 
 	-- LRM 7.4.4(4): OUT parameter may not have a limited type except limited private
@@ -2184,10 +2561,12 @@ package body NODWALK is
 			ALLOWED := TRUE;
 		    end if;
 		end if;
-		-- Limited private type in visible part of enclosing package (including nested visible packages/tasks/generics)
+		-- Limited private type in visible part of enclosing package (including nested visible packages/tasks/generics),
+		-- excluding generic formal limited private types (LRM 7.4.4(4), 12_1_2_bug3).
 		if not ALLOWED and then KIND(BS) = DN_L_PRIVATE
 		and then D(SM_DERIVED, BS) = CONST_VOID
-		and then D(XD_SOURCE_NAME, BS) /= CONST_VOID then
+		and then D(XD_SOURCE_NAME, BS) /= CONST_VOID
+		and then not IS_GENERIC_FORMAL_TYPE_ID(D(XD_SOURCE_NAME, BS)) then
 		    declare
 			LP_REG: constant TREE := D(XD_REGION_DEF, GET_DEF_FOR_ID(D(XD_SOURCE_NAME, BS)));
 			CHILD: TREE := H.REGION_DEF;
@@ -2262,6 +2641,7 @@ package body NODWALK is
 	    EVAL_EXP_TYPES(EXP, TYPESET);
 	    REQUIRE_TYPE(GET_BASE_TYPE(TYPE_SPEC), EXP, TYPESET);
 	    EXP := AGGRESO.RESOLVE_TARGET_EXP(EXP, TYPE_SPEC, TYPESET);
+	    CHECK_NO_OUT_READ(EXP);
 	end if;
 
 	INSERT_OBJ_TYPE_AND_INIT_EXP_IN_S(SOURCE_NAME_S
@@ -2570,6 +2950,24 @@ package body NODWALK is
 	    UNCONSTRAINED_SPEC
 		    := COPY_NODE
 			    (D(SM_BASE_TYPE, CONSTRAINED_SPEC));
+	    -- LRM 3.3.1 / 3.2.1 (ADV-03-04): each object in a multi-id anonymous array decl
+	    -- elaborates its component subtype indication independently; clone anonymous
+	    -- component subtype spec so dynamic bounds do not alias across objects.
+	    declare
+		CT: constant TREE := D(SM_COMP_TYPE, UNCONSTRAINED_SPEC);
+	    begin
+		if CT /= CONST_VOID
+		and then (KIND(CT) = DN_ENUMERATION or else KIND(CT) = DN_INTEGER
+			  or else KIND(CT) = DN_FLOAT or else KIND(CT) = DN_FIXED
+			  or else KIND(CT) = DN_CONSTRAINED_ARRAY
+			  or else KIND(CT) = DN_CONSTRAINED_RECORD
+			  or else KIND(CT) = DN_CONSTRAINED_ACCESS)
+		and then (D(XD_SOURCE_NAME, CT) = CONST_VOID
+			  or else KIND(D(XD_SOURCE_NAME, CT)) not in CLASS_TYPE_NAME
+			  or else D(SM_TYPE_SPEC, D(XD_SOURCE_NAME, CT)) /= CT) then
+		    D(SM_COMP_TYPE, UNCONSTRAINED_SPEC, COPY_NODE(CT));
+		end if;
+	    end;
 	    D(XD_SOURCE_NAME, CONSTRAINED_SPEC, SOURCE_NAME);
 	    D(XD_SOURCE_NAME, UNCONSTRAINED_SPEC, SOURCE_NAME);
 	    D(SM_BASE_TYPE
@@ -2693,20 +3091,90 @@ package body NODWALK is
 		    and then D(SM_COMP_TYPE, T1) /= CONST_VOID
 		    and then KIND(D(SM_COMP_TYPE, T1)) = DN_L_PRIVATE
 		    and then D(XD_SOURCE_NAME, T1) /= CONST_VOID
-		    and then D(XD_REGION_DEF, GET_DEF_FOR_ID(D(XD_SOURCE_NAME, T1))) /= H.REGION_DEF
 		    then
-			STILL_LIMITED := TRUE;
+			declare
+			    LIM_T: constant TREE := D(SM_COMP_TYPE, T1);
+			    LIM_REG: TREE := CONST_VOID;
+			    T1_REG: constant TREE := D(XD_REGION_DEF, GET_DEF_FOR_ID(D(XD_SOURCE_NAME, T1)));
+			    CUR_R: TREE := H.REGION_DEF;
+			    IN_LIM_PKG: BOOLEAN := FALSE;
+			    IN_T1_REG: BOOLEAN := FALSE;
+			begin
+			    if D(XD_SOURCE_NAME, LIM_T) /= CONST_VOID then
+				LIM_REG := D(XD_REGION_DEF, GET_DEF_FOR_ID(D(XD_SOURCE_NAME, LIM_T)));
+			    else
+				LIM_REG := T1_REG;
+			    end if;
+			    while CUR_R /= CONST_VOID loop
+				if CUR_R = LIM_REG then
+				    IN_LIM_PKG := TRUE;
+				end if;
+				if CUR_R = T1_REG then
+				    IN_T1_REG := TRUE;
+				end if;
+				CUR_R := D(XD_REGION_DEF, CUR_R);
+			    end loop;
+			    -- LRM 7.4.4(4) (c74409b): composite type with limited private component remains
+			    -- limited until within the immediate scope of BOTH the composite type and the
+			    -- full declaration of the limited private type.
+			    if not (IN_LIM_PKG and then IN_T1_REG) then
+				STILL_LIMITED := TRUE;
+			    end if;
+			end;
 		    end if;
 		    if P_CNT /= 2 then
 			ERROR(D(LX_SRCPOS, OPERATOR_ID),
 			      "Explicit ""="" requires two parameters of same limited type returning Boolean");
-		    elsif T1 /= CONST_VOID and then T2 /= CONST_VOID and then RET_T /= CONST_VOID
-		    and then (T1 /= T2
-			      or else RET_T /= PREDEFINED_BOOLEAN
-			      or else (not IS_RENAMING and then IS_NONLIMITED_TYPE(T1) and then not STILL_LIMITED))
-		    then
-			ERROR(D(LX_SRCPOS, OPERATOR_ID),
-			      "Explicit ""="" requires two parameters of same limited type returning Boolean");
+		    elsif T1 /= CONST_VOID and then T2 /= CONST_VOID and then RET_T /= CONST_VOID then
+			declare
+			    REN_IS_EQ: BOOLEAN := FALSE;
+			begin
+			    if IS_RENAMING then
+				declare
+				    RN: TREE := D(AS_NAME, D(SM_UNIT_DESC, OPERATOR_ID));
+				    DEF_ID: TREE;
+				begin
+				    for HOP in 1 .. 16 loop
+					exit when RN = CONST_VOID;
+					if KIND(RN) = DN_SELECTED then
+					    RN := D(AS_DESIGNATOR, RN);
+					end if;
+					exit when RN = CONST_VOID;
+					if KIND(RN) = DN_USED_OP
+					and then D(LX_SYMREP, RN) = EQUAL_SYM then
+					    REN_IS_EQ := TRUE;
+					    exit;
+					end if;
+					if KIND(RN) in CLASS_USED_NAME or else KIND(RN) in CLASS_USED_OBJECT then
+					    DEF_ID := D(SM_DEFN, RN);
+					    exit when DEF_ID = CONST_VOID;
+					    if (KIND(DEF_ID) = DN_OPERATOR_ID or else KIND(DEF_ID) = DN_BLTN_OPERATOR_ID)
+					    and then D(LX_SYMREP, DEF_ID) = EQUAL_SYM then
+						REN_IS_EQ := TRUE;
+						exit;
+					    end if;
+					    if KIND(DEF_ID) in CLASS_SUBPROG_NAME
+					    and then D(SM_UNIT_DESC, DEF_ID) /= CONST_VOID
+					    and then KIND(D(SM_UNIT_DESC, DEF_ID)) = DN_RENAMES_UNIT then
+						RN := D(AS_NAME, D(SM_UNIT_DESC, DEF_ID));
+					    else
+						exit;
+					    end if;
+					else
+					    exit;
+					end if;
+				    end loop;
+				end;
+			    end if;
+			    if T1 /= T2
+			    or else RET_T /= PREDEFINED_BOOLEAN
+			    or else (IS_RENAMING and then not REN_IS_EQ)
+			    or else (not IS_RENAMING and then IS_NONLIMITED_TYPE(T1) and then not STILL_LIMITED)
+			    then
+				ERROR(D(LX_SRCPOS, OPERATOR_ID),
+				      "Explicit ""="" requires two parameters of same limited type returning Boolean");
+			    end if;
+			end;
 		    end if;
 		end if;
 	    end;

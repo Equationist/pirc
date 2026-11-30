@@ -254,15 +254,88 @@ package body PRAWALK is
 	    end if;
 	    if KIND(ASSOC_EXP) = DN_SELECTED then
 		D(SM_DEFN, D(AS_DESIGNATOR, ASSOC_EXP), CAST_TREE(IDLIST));
-	    else
+	    elsif KIND(ASSOC_EXP) in CLASS_USED_NAME or else KIND(ASSOC_EXP) in CLASS_USED_OBJECT then
 		D(SM_DEFN,ASSOC_EXP,CAST_TREE(IDLIST));
-		ASSOC_EXP := MAKE_USED_NAME_ID_FROM_OBJECT(ASSOC_EXP);
+		if KIND(ASSOC_EXP) = DN_USED_OBJECT_ID then
+		    ASSOC_EXP := MAKE_USED_NAME_ID_FROM_OBJECT(ASSOC_EXP);
+		end if;
 	    end if;
 	    NEW_ASSOC_LIST := APPEND(NEW_ASSOC_LIST, ASSOC_EXP);
 	    while not IS_EMPTY(IDLIST) loop
 		POP(IDLIST,ID);
 		D(SM_INTERFACE, ID, D(SM_DEFN,HEAD(NEW_ASSOC_LIST)));
 	    end loop;
+
+	when EXPORT | IMPORT =>
+	    declare
+		IS_IMP: constant BOOLEAN :=
+		    DEFINED_PRAGMAS'VAL(DI(XD_POS,D(SM_DEFN,USED_NAME_ID))) = IMPORT;
+		EXT_EXP: TREE := CONST_VOID;
+		LINK_SYM: TREE := CONST_VOID;
+	    begin
+		GET_ARGUMENT_NAME
+			( USED_NAME_ID
+			, ASSOC_LIST
+			, ASSOC_EXP
+			, NEW_ASSOC_LIST
+			, ARGUMENT_ID_LIST );
+		GET_ARGUMENT_EXP(USED_NAME_ID, ASSOC_LIST, ASSOC_EXP, ALLOW_OP => TRUE);
+		if not IS_EMPTY(ASSOC_LIST) then
+		    GET_ARGUMENT_EXP(USED_NAME_ID, ASSOC_LIST, EXT_EXP);
+		    if KIND(EXT_EXP) /= DN_STRING_LITERAL then
+			ERROR(D(LX_SRCPOS, EXT_EXP), "External name must be a string literal");
+			raise PRAGMA_ERROR;
+		    end if;
+		    LINK_SYM := D(LX_SYMREP, EXT_EXP);
+		end if;
+		if not IS_EMPTY(ASSOC_LIST) then
+		    WARNING(D(LX_SRCPOS, USED_NAME_ID), "Too many pragma arguments");
+		    raise PRAGMA_ERROR;
+		end if;
+		MUST_BE_NAME(ASSOC_EXP);
+		FIND_VISIBILITY(ASSOC_EXP, DEFSET);
+		while not IS_EMPTY(DEFSET) loop
+		    POP(DEFSET, DEFINTERP);
+		    DEF := GET_DEF(DEFINTERP);
+		    ID := D(XD_SOURCE_NAME, DEF);
+		    if D(XD_REGION_DEF, DEF) = H.REGION_DEF
+		    and then KIND(ID) in CLASS_SUBPROG_NAME
+		    then
+			IDLIST := APPEND(IDLIST, ID);
+			if IS_IMP and then (D(XD_BODY, ID) /= CONST_VOID
+			                    or else D(XD_STUB, ID) /= CONST_VOID) then
+			    ERROR(D(LX_SRCPOS, ASSOC_EXP), "Body already given");
+			    raise PRAGMA_ERROR;
+			end if;
+		    end if;
+		end loop;
+		if IS_EMPTY(IDLIST) then
+		    ERROR(D(LX_SRCPOS, ASSOC_EXP), "No such subprogram");
+		    raise PRAGMA_ERROR;
+		end if;
+		if KIND(ASSOC_EXP) = DN_SELECTED then
+		    D(SM_DEFN, D(AS_DESIGNATOR, ASSOC_EXP), CAST_TREE(IDLIST));
+		else
+		    D(SM_DEFN, ASSOC_EXP, CAST_TREE(IDLIST));
+		    if KIND(ASSOC_EXP) = DN_USED_OBJECT_ID then
+			ASSOC_EXP := MAKE_USED_NAME_ID_FROM_OBJECT(ASSOC_EXP);
+		    end if;
+		end if;
+		NEW_ASSOC_LIST := APPEND(NEW_ASSOC_LIST, ASSOC_EXP);
+		if EXT_EXP /= CONST_VOID then
+		    NEW_ASSOC_LIST := APPEND(NEW_ASSOC_LIST, EXT_EXP);
+		end if;
+		if IS_IMP then
+		    while not IS_EMPTY(IDLIST) loop
+			POP(IDLIST, ID);
+			if LINK_SYM /= CONST_VOID then
+			    D(SM_INTERFACE, ID, LINK_SYM);
+			else
+			    D(SM_INTERFACE, ID, D(SM_DEFN, HEAD(NEW_ASSOC_LIST)));
+			end if;
+		    end loop;
+		end if;
+	    end;
 
 	when LIST =>
 	    -- $$$$ not generating listing
@@ -311,8 +384,13 @@ package body PRAWALK is
 	    null;
 
 	when PRIORITY =>
-	    -- $$$$ task or main program
+	    -- LRM 9.8(1-2) (ADA83-9.8-ILLEGAL-PRAGMA-PRIORITY-APPLIED):
+	    -- requires exactly one static Priority argument; illegal extra args ignored/warned.
 	    GET_ARGUMENT_EXP(USED_NAME_ID,ASSOC_LIST,ASSOC_EXP);
+	    if not IS_EMPTY(ASSOC_LIST) then
+		WARNING(D(LX_SRCPOS, USED_NAME_ID), "Too many arguments for pragma Priority");
+		raise PRAGMA_ERROR;
+	    end if;
 	    EVAL_EXP_TYPES(ASSOC_EXP, TYPESET);
 	    REQUIRE_TYPE(PREDEFINED_INTEGER, ASSOC_EXP, TYPESET);
 	    ASSOC_EXP := RESOLVE_EXP(ASSOC_EXP, TYPESET);

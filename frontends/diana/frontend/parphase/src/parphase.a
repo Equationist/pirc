@@ -21,6 +21,12 @@ procedure PARPHASE is
   SOURCEPOS:	TREE;	   -- (really a SOURCE_POSITION)
   TOKENSYM:	BYTE;	   -- byte with ter/nonter rep
 
+  -- LRM 2.8(4) (LEX-003): synthetic null; injection for trailing pragmas in select alternatives
+  SYNTH_STAGE:	NATURAL := 0;
+  SAVED_TTYPE:	LEXTYPE := LT_END_MARK;
+  SAVED_TTEXT:	PNAME;
+  SAVED_SRCPOS:	TREE := CONST_VOID;
+
   PRINT_PARSE:	BOOLEAN := FALSE; -- print parse tree while parsing
   PRINT_SEM:	BOOLEAN := FALSE; -- print semantics while parsing
 
@@ -168,6 +174,15 @@ procedure PARPHASE is
     ASYM:		BYTE;
     NBR_OF_SYLS:	NATURAL; -- number of syllables to be popped
     ZERO_BYTE:		constant BYTE := BYTE(0);
+    SELECT_DEPTH:	NATURAL := 0;
+    RECORD_DEPTH:	NATURAL := 0;
+    DECL_DEPTH:		NATURAL := 0;
+    PREV_TTYPE:		LEXTYPE := LT_END_MARK;
+    IN_PRAGMA:		BOOLEAN := FALSE;
+    PRAGMA_PAREN:	NATURAL := 0;
+    PRAGMA_AFTER_SEMI:	BOOLEAN := FALSE;
+    JUST_SEMI_PRAGMA:	BOOLEAN := FALSE;
+    AFTER_TERMINATE:	BOOLEAN := FALSE;
 
     procedure DEBUG_PRINT(TXT: STRING) is
     begin
@@ -271,7 +286,68 @@ procedure PARPHASE is
 	STACK(SP).STATE := ACTION;
 	STACK(SP).SRCPOS := SOURCEPOS;
 	STACK(SP+1).SRCPOS := SOURCEPOS;
+	-- Track select/record/declare nesting and trailing pragmas after ';' (LRM 2.8(4))
+	if TTYPE = LT_SELECT then
+	  if PREV_TTYPE = LT_END then
+	    if SELECT_DEPTH > 0 then
+	      SELECT_DEPTH := SELECT_DEPTH - 1;
+	    end if;
+	  else
+	    SELECT_DEPTH := SELECT_DEPTH + 1;
+	  end if;
+	  AFTER_TERMINATE := FALSE;
+	elsif TTYPE = LT_RECORD then
+	  if PREV_TTYPE = LT_END then
+	    if RECORD_DEPTH > 0 then
+	      RECORD_DEPTH := RECORD_DEPTH - 1;
+	    end if;
+	  else
+	    RECORD_DEPTH := RECORD_DEPTH + 1;
+	  end if;
+	elsif TTYPE = LT_DECLARE then
+	  DECL_DEPTH := DECL_DEPTH + 1;
+	elsif TTYPE = LT_BEGIN then
+	  if DECL_DEPTH > 0 then
+	    DECL_DEPTH := DECL_DEPTH - 1;
+	  end if;
+	elsif TTYPE = LT_TERMINATE then
+	  AFTER_TERMINATE := TRUE;
+	elsif TTYPE = LT_OR or else TTYPE = LT_ELSE or else TTYPE = LT_ACCEPT or else TTYPE = LT_DELAY then
+	  AFTER_TERMINATE := FALSE;
+	end if;
+	if IN_PRAGMA then
+	  if TTYPE = LT_LEFT_PAREN then
+	    PRAGMA_PAREN := PRAGMA_PAREN + 1;
+	  elsif TTYPE = LT_RIGHT_PAREN and then PRAGMA_PAREN > 0 then
+	    PRAGMA_PAREN := PRAGMA_PAREN - 1;
+	  elsif TTYPE = LT_SEMICOLON and then PRAGMA_PAREN = 0 then
+	    IN_PRAGMA := FALSE;
+	    JUST_SEMI_PRAGMA := PRAGMA_AFTER_SEMI;
+	    PRAGMA_AFTER_SEMI := FALSE;
+	  end if;
+	elsif TTYPE = LT_PRAGMA then
+	  IN_PRAGMA := TRUE;
+	  PRAGMA_PAREN := 0;
+	  PRAGMA_AFTER_SEMI := (PREV_TTYPE = LT_SEMICOLON);
+	  JUST_SEMI_PRAGMA := FALSE;
+	else
+	  JUST_SEMI_PRAGMA := FALSE;
+	end if;
+	PREV_TTYPE := TTYPE;
 	GET_TOKEN;
+	if SELECT_DEPTH > 0 and then RECORD_DEPTH = 0 and then DECL_DEPTH = 0
+	and then JUST_SEMI_PRAGMA and then not AFTER_TERMINATE
+	and then (TTYPE = LT_OR or else TTYPE = LT_ELSE or else TTYPE = LT_END) then
+	  -- LRM 2.8(4): trailing pragma(s) after accept/delay/entry-call ';' before or/else/end
+	  SAVED_TTYPE := TTYPE;
+	  SET(SAVED_TTEXT, TO => TO_STRING(TTEXT));
+	  SAVED_SRCPOS := SOURCEPOS;
+	  TTYPE := LT_NULL;
+	  SET(TTEXT, TO => "NULL");
+	  TOKENSYM := BYTE(LEXTYPE'POS(LT_NULL));
+	  SYNTH_STAGE := 1;
+	  JUST_SEMI_PRAGMA := FALSE;
+	end if;
       elsif ACTION = 0 then
 	-- syntax error encountered
 	if SLINE.LEN > 0 then
@@ -368,6 +444,20 @@ procedure PARPHASE is
 
   procedure GET_TOKEN is
   begin
+    if SYNTH_STAGE = 1 then
+      TTYPE := LT_SEMICOLON;
+      SET(TTEXT, TO => ";");
+      TOKENSYM := BYTE(LEXTYPE'POS(LT_SEMICOLON));
+      SYNTH_STAGE := 2;
+      return;
+    elsif SYNTH_STAGE = 2 then
+      TTYPE := SAVED_TTYPE;
+      SET(TTEXT, TO => TO_STRING(SAVED_TTEXT));
+      SOURCEPOS := SAVED_SRCPOS;
+      TOKENSYM := BYTE(LEXTYPE'POS(TTYPE));
+      SYNTH_STAGE := 0;
+      return;
+    end if;
     if TTYPE /= LT_END_MARK then
       LEX_SCAN(SLINE, COL, F_COL, TTYPE, TTEXT);
     end if;

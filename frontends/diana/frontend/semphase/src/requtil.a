@@ -105,16 +105,22 @@ package body REQUTIL is
 
 
     function IS_UNCONSTRAINED_WITHOUT_DEFAULTS(TS: TREE) return BOOLEAN is
+	S: TREE := TS;
     begin
-	if TS = CONST_VOID then
+	if S = CONST_VOID then
 	    return FALSE;
 	end if;
-	if KIND(TS) = DN_ARRAY then
+	-- LRM 3.8.1 (03_8-BUG-06): unwrap incomplete/private view to its visible subtype spec
+	-- so an incomplete type completed by a derived constrained record is recognized as constrained.
+	if KIND(S) = DN_INCOMPLETE and then D(XD_FULL_TYPE_SPEC, S) /= CONST_VOID then
+	    S := D(XD_FULL_TYPE_SPEC, S);
+	end if;
+	if KIND(S) = DN_ARRAY then
 	    return TRUE;
 	end if;
-	return KIND(TS) not in CLASS_CONSTRAINED
-	    and then HAS_DISCRIMINANTS(TS)
-	    and then not HAS_DEFAULT_DISCRIMINANTS(TS);
+	return KIND(S) not in CLASS_CONSTRAINED
+	    and then HAS_DISCRIMINANTS(S)
+	    and then not HAS_DEFAULT_DISCRIMINANTS(S);
     end IS_UNCONSTRAINED_WITHOUT_DEFAULTS;
 
 
@@ -236,6 +242,76 @@ package body REQUTIL is
     end IS_CHARACTER_TYPE;
 
 
+    function IS_UNIV_REAL_MUL_DIV_DEF(DEF: TREE) return BOOLEAN is
+	SN: TREE;
+	HDR: TREE;
+	PL: SEQ_TYPE;
+	P1, P2: TREE;
+	SNL1, SNL2: SEQ_TYPE;
+    begin
+	if DEF = CONST_VOID then return FALSE; end if;
+	SN := D(XD_SOURCE_NAME, DEF);
+	if SN = CONST_VOID or else KIND(SN) /= DN_BLTN_OPERATOR_ID then
+	    return FALSE;
+	end if;
+	declare
+	    S: constant STRING := PRINTNAME(D(LX_SYMREP, SN));
+	begin
+	    if S /= """*""" and then S /= """/""" then
+		return FALSE;
+	    end if;
+	end;
+	HDR := D(XD_HEADER, DEF);
+	if HDR = CONST_VOID or else KIND(HDR) /= DN_FUNCTION_SPEC then
+	    return FALSE;
+	end if;
+	if KIND(GET_BASE_TYPE(D(AS_NAME, HDR))) /= DN_UNIVERSAL_REAL then
+	    return FALSE;
+	end if;
+	PL := LIST(D(AS_PARAM_S, HDR));
+	if IS_EMPTY(PL) then return FALSE; end if;
+	POP(PL, P1);
+	SNL1 := LIST(D(AS_SOURCE_NAME_S, P1));
+	if IS_EMPTY(SNL1) then return FALSE; end if;
+	if KIND(GET_BASE_TYPE(D(SM_OBJ_TYPE, HEAD(SNL1)))) /= DN_UNIVERSAL_REAL then
+	    return FALSE;
+	end if;
+	if IS_EMPTY(PL) then
+	    return TRUE;
+	end if;
+	POP(PL, P2);
+	SNL2 := LIST(D(AS_SOURCE_NAME_S, P2));
+	if IS_EMPTY(SNL2) then return FALSE; end if;
+	return KIND(GET_BASE_TYPE(D(SM_OBJ_TYPE, HEAD(SNL2)))) = DN_UNIVERSAL_REAL;
+    end IS_UNIV_REAL_MUL_DIV_DEF;
+
+    function IS_UNIV_REAL_MUL_DIV(EXP: TREE) return BOOLEAN is
+	E: TREE := EXP;
+	NM: TREE;
+	DS: DEFSET_TYPE;
+	DI_T: DEFINTERP_TYPE;
+    begin
+	while E /= CONST_VOID and then KIND(E) = DN_PARENTHESIZED loop
+	    E := D(AS_EXP, E);
+	end loop;
+	if E = CONST_VOID or else KIND(E) /= DN_FUNCTION_CALL then
+	    return FALSE;
+	end if;
+	NM := D(AS_NAME, E);
+	if NM = CONST_VOID then return FALSE; end if;
+	if KIND(NM) /= DN_SELECTED and then KIND(NM) not in CLASS_DESIGNATOR then
+	    return FALSE;
+	end if;
+	DS := FETCH_DEFSET(NM);
+	while not IS_EMPTY(DS) loop
+	    POP(DS, DI_T);
+	    if IS_UNIV_REAL_MUL_DIV_DEF(GET_DEF(DI_T)) then
+		return TRUE;
+	    end if;
+	end loop;
+	return FALSE;
+    end IS_UNIV_REAL_MUL_DIV;
+
     procedure REQUIRE_SAME_TYPES
 		( EXP_1:	TREE
 		; TYPESET_1:	TYPESET_TYPE
@@ -267,11 +343,17 @@ package body REQUTIL is
 		if TYPE_SPEC_1 = TYPE_SPEC_2
 		or else IS_MEMBER_OF_UNSPECIFIED
 				(TYPE_SPEC_1, TYPE_SPEC_2)
+		or else (KIND(TYPE_SPEC_2) = DN_UNIVERSAL_REAL
+			 and then KIND(GET_BASE_STRUCT(TYPE_SPEC_1)) = DN_FIXED
+			 and then IS_UNIV_REAL_MUL_DIV(EXP_2))
 		then
 		    ADD_EXTRAINFO(TYPEINTERP_1, TYPEINTERP_2);
 		    ADD_TO_TYPESET(NEW_TYPESET, TYPEINTERP_1);
 		elsif IS_MEMBER_OF_UNSPECIFIED
 				(TYPE_SPEC_2, TYPE_SPEC_1)
+		or else (KIND(TYPE_SPEC_1) = DN_UNIVERSAL_REAL
+			 and then KIND(GET_BASE_STRUCT(TYPE_SPEC_2)) = DN_FIXED
+			 and then IS_UNIV_REAL_MUL_DIV(EXP_1))
 		then
 		    ADD_EXTRAINFO(TYPEINTERP_2, TYPEINTERP_1);
 		    ADD_TO_TYPESET(NEW_TYPESET, TYPEINTERP_2);
@@ -308,7 +390,15 @@ package body REQUTIL is
 		ADD_TO_TYPESET(NEW_TYPESET, TYPEINTERP);
 	    else
 		TYPE_KIND := KIND(TYPE_NODE);
-		if TYPE_KIND in CLASS_UNSPECIFIED_TYPE then
+		if TYPE_KIND = DN_UNIVERSAL_REAL then
+		    if KIND(GET_BASE_STRUCT(TYPE_SPEC)) = DN_FIXED
+		    and then IS_UNIV_REAL_MUL_DIV(EXP) then
+			ADD_TO_TYPESET
+				( NEW_TYPESET
+				, TYPE_SPEC
+				, GET_EXTRAINFO(TYPEINTERP) );
+		    end if;
+		elsif TYPE_KIND in CLASS_UNSPECIFIED_TYPE then
 		    TYPE_STRUCT := GET_BASE_STRUCT(TYPE_SPEC);
                     case CLASS_UNSPECIFIED_TYPE'(TYPE_KIND) is
 		    when DN_ANY_ACCESS =>

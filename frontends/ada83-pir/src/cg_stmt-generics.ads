@@ -27,6 +27,7 @@ private package Cg_Stmt.Generics is
      (Ctx        : in out Context;
       Inst_Decl  : TREE;
       Export_All : Boolean;
-      Has_Dyn    : in out Boolean);
+      Has_Dyn    : in out Boolean;
+      Body_Only  : Boolean := False);
 
 end Cg_Stmt.Generics;

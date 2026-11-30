@@ -5,6 +5,8 @@ with SEMGLOB; use SEMGLOB;
 with FIXWITH;
 with DEFUTIL; use DEFUTIL;
 with NODWALK; use NODWALK;
+with REPCLAU;
+with STMWALK;
 with VISUTIL; use VISUTIL;
 
 procedure SEMPHASE is
@@ -201,12 +203,102 @@ procedure SEMPHASE is
 	    --end loop;
 
 	    NODWALK.RESET_UNIT_BODIES;
+	    REPCLAU.RESET_REP_TABLES;
+	    STMWALK.RESET_STM_TABLES;
 	    H.REGION_DEF := PREDEFINED_STANDARD_DEF;
 	    H.LEX_LEVEL := 2;
 	    H.IS_IN_SPEC := TRUE;
 	    H.IS_IN_BODY := FALSE;
 	    if KIND(ALL_DECL) = DN_SUBUNIT then
 		ENTER_ANCESTOR_REGION(D(AS_NAME, ALL_DECL), H);
+		-- LRM 10.2(3)-(5) (10_1_2-007): verify a matching body stub of the same
+		-- kind and simple name exists in the parent unit's declarative part.
+		declare
+		    SUB_BODY: constant TREE := D(AS_SUBUNIT_BODY, ALL_DECL);
+		    PAR_SN: TREE := CONST_VOID;
+		    FOUND_STUB: BOOLEAN := FALSE;
+		    procedure CHECK_UNIT_FOR_STUB(U_ALL: TREE) is
+			CAND: TREE := U_ALL;
+			BB: TREE;
+			IL: SEQ_TYPE;
+			IT: TREE;
+		    begin
+			if CAND = CONST_VOID or else FOUND_STUB then return; end if;
+			if KIND(CAND) = DN_SUBUNIT then
+			    CAND := D(AS_SUBUNIT_BODY, CAND);
+			end if;
+			if CAND = CONST_VOID then return; end if;
+			if KIND(CAND) = DN_SUBPROGRAM_BODY
+			or else KIND(CAND) = DN_PACKAGE_BODY
+			or else KIND(CAND) = DN_TASK_BODY then
+			    declare
+				CSN: constant TREE := D(AS_SOURCE_NAME, CAND);
+				MATCHES_PAR: BOOLEAN := FALSE;
+			    begin
+				if CSN /= CONST_VOID then
+				    if CSN = PAR_SN then
+					MATCHES_PAR := TRUE;
+				    elsif KIND(CSN) in CLASS_UNIT_NAME
+				    or else KIND(CSN) = DN_TYPE_ID
+				    or else KIND(CSN) = DN_TASK_BODY_ID then
+					MATCHES_PAR := (D(SM_FIRST, CSN) = PAR_SN);
+				    end if;
+				end if;
+				BB := D(AS_BODY, CAND);
+				if BB /= CONST_VOID and then KIND(BB) = DN_BLOCK_BODY
+				and then D(AS_ITEM_S, BB) /= CONST_VOID then
+				    IL := LIST(D(AS_ITEM_S, BB));
+				    while not IS_EMPTY(IL) and then not FOUND_STUB loop
+					POP(IL, IT);
+					if MATCHES_PAR
+					and then KIND(IT) = KIND(SUB_BODY)
+					and then D(AS_BODY, IT) /= CONST_VOID
+					and then KIND(D(AS_BODY, IT)) = DN_STUB
+					and then D(AS_SOURCE_NAME, IT) /= CONST_VOID
+					and then PRINTNAME(D(LX_SYMREP, D(AS_SOURCE_NAME, IT)))
+						 = PRINTNAME(D(LX_SYMREP, D(AS_SOURCE_NAME, SUB_BODY)))
+					then
+					    FOUND_STUB := TRUE;
+					    return;
+					elsif not MATCHES_PAR
+					and then (KIND(IT) = DN_PACKAGE_BODY
+						  or else KIND(IT) = DN_SUBPROGRAM_BODY
+						  or else KIND(IT) = DN_TASK_BODY) then
+					    CHECK_UNIT_FOR_STUB(IT);
+					end if;
+				    end loop;
+				end if;
+			    end;
+			end if;
+		    end CHECK_UNIT_FOR_STUB;
+		begin
+		    if H.REGION_DEF /= CONST_VOID and then SUB_BODY /= CONST_VOID then
+			PAR_SN := D(XD_SOURCE_NAME, H.REGION_DEF);
+			if PAR_SN /= CONST_VOID and then PAR_SN /= D(XD_SOURCE_NAME, PREDEFINED_STANDARD_DEF) then
+			    declare
+				WL: SEQ_TYPE := WITH_LIST;
+				TW: TREE;
+				CU_L: SEQ_TYPE := LIST(D(AS_COMPLTN_UNIT_S, D(XD_STRUCTURE, D(XD_USER_ROOT, CONST_ROOT))));
+				CU_IT: TREE;
+			    begin
+				while not IS_EMPTY(WL) and then not FOUND_STUB loop
+				    POP(WL, TW);
+				    CHECK_UNIT_FOR_STUB(D(AS_ALL_DECL, D(TW_COMP_UNIT, TW)));
+				end loop;
+				while not IS_EMPTY(CU_L) and then not FOUND_STUB loop
+				    POP(CU_L, CU_IT);
+				    if CU_IT /= COMPILATION_UNIT then
+					CHECK_UNIT_FOR_STUB(D(AS_ALL_DECL, CU_IT));
+				    end if;
+				end loop;
+			    end;
+			    if not FOUND_STUB then
+				ERROR(D(LX_SRCPOS, SUB_BODY),
+				      "No matching body stub found in parent unit");
+			    end if;
+			end if;
+		    end if;
+		end;
 		COMPILATION_UNIT_LEX_LEVEL := H.LEX_LEVEL + 1;
 		WALK_ITEM(D(AS_SUBUNIT_BODY, ALL_DECL), H);
 	    else

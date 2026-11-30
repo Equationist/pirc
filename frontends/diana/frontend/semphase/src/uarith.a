@@ -298,6 +298,16 @@ package body UARITH is
 
 
     -- following return BOOLEAN (for compiler range tests)
+    function "<"(LEFT, RIGHT: TREE) return BOOLEAN is
+    begin
+	return (LEFT < RIGHT) = U_VAL(1);
+    end "<";
+
+    function ">"(LEFT, RIGHT: TREE) return BOOLEAN is
+    begin
+	return (LEFT > RIGHT) = U_VAL(1);
+    end ">";
+
     function "<="(LEFT, RIGHT: TREE) return BOOLEAN is
     begin
 	return (LEFT <= RIGHT) = U_VAL(1);

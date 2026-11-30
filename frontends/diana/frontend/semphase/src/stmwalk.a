@@ -35,6 +35,14 @@ package body STMWALK is
     ACTIVE_ACCEPTS: array (1 .. MAX_ACTIVE_ACCEPTS) of TREE;
     ACCEPT_SP: NATURAL := 0;
 
+    procedure RESET_STM_TABLES is
+    begin
+	LBL_CNT := 0;
+	STM_SP := 0;
+	LOOP_SP := 0;
+	ACCEPT_SP := 0;
+    end RESET_STM_TABLES;
+
     procedure RESOLVE_BOOL_CONDITION(EXP: in out TREE) is
 	TYPESET: TYPESET_TYPE;
     begin
@@ -277,6 +285,7 @@ package body STMWALK is
 	STM: TREE;
 
 	NEW_STM_LIST: SEQ_TYPE := MAKE;
+	PREV_STM_SP: constant NATURAL := STM_SP;
     begin
 	if STM_SP < MAX_ACTIVE_STM then
 	    STM_SP := STM_SP + 1;
@@ -292,9 +301,7 @@ package body STMWALK is
 
 	-- replace statement list with new statement list
 	LIST(STM_S, NEW_STM_LIST);
-	if STM_SP > 0 then
-	    STM_SP := STM_SP - 1;
-	end if;
+	STM_SP := PREV_STM_SP;
     end WALK_STM_S;
 
     ------------------------------------------------------------------------
@@ -320,7 +327,7 @@ package body STMWALK is
 
 	-- for each element of the alternative list
 	declare
-	    SEEN_EXCS: array (1 .. 128) of TREE;
+	    SEEN_EXCS: array (1 .. 4096) of TREE;
 	    SEEN_EXC_CNT: NATURAL := 0;
 	    HAS_EXC_OTHERS: BOOLEAN := FALSE;
 	    EXC_ID: TREE;
@@ -373,7 +380,7 @@ package body STMWALK is
 			EXC_ID := GET_NAME_DEFN(CHOICE_EXP);
 			if EXC_ID /= CONST_VOID and then KIND(EXC_ID) = DN_EXCEPTION_ID then
 			    CAN_EXC := EXC_ID;
-			    for STEP in 1 .. 16 loop
+			    for STEP in 1 .. 1024 loop
 				exit when D(SM_RENAMES_EXC, CAN_EXC) = CONST_VOID;
 				declare
 				    RN: constant TREE := D(SM_RENAMES_EXC, CAN_EXC);
@@ -395,7 +402,7 @@ package body STMWALK is
 				    exit;
 				end if;
 			    end loop;
-			    if SEEN_EXC_CNT < 128 then
+			    if SEEN_EXC_CNT < 4096 then
 				SEEN_EXC_CNT := SEEN_EXC_CNT + 1;
 				SEEN_EXCS(SEEN_EXC_CNT) := CAN_EXC;
 			    end if;
@@ -490,6 +497,9 @@ package body STMWALK is
 		    REQUIRE_TASK_TYPE(NAME, TYPESET);
 		    REQUIRE_UNIQUE_TYPE(NAME, TYPESET);
 		    NAME := RESOLVE_EXP(NAME, TYPESET);
+		    if NAME /= CONST_VOID and then KIND(NAME) = DN_CONVERSION then
+			ERROR(D(LX_SRCPOS, NAME), "Type conversion not allowed as task name in abort statement");
+		    end if;
 		    CHECK_NO_OUT_READ(NAME);
 
 		    -- add to new name list
@@ -545,7 +555,7 @@ package body STMWALK is
 				end if;
 				RDEF := D(XD_REGION_DEF, RDEF);
 			    end loop;
-			    EXP := AGGRESO.RESOLVE_TARGET_EXP(EXP, RET_S, TYPESET);
+			    EXP := AGGRESO.RESOLVE_TARGET_EXP(EXP, RET_S, TYPESET, NAMED_OTHERS_OK => TRUE);
 			end;
 			D(AS_EXP, STM, EXP);
 			CHECK_NO_OUT_READ(EXP);
@@ -601,18 +611,79 @@ package body STMWALK is
 		NAME := RESOLVE_EXP(NAME, TYPESET);
 		D(AS_NAME, STM, NAME);
 
-		-- resolve exp (LRM 4.3.2(6): OTHERS is allowed on assignment to unconstrained array/slice object)
+		-- resolve exp (LRM 4.3.2(5)-(6) / 05_1_2_006: OTHERS in assignment is only
+		-- allowed for constrained array targets or slices; with other choices it
+		-- requires a static applicable index constraint / static slice range).
 		declare
 		    TGT_SUB: TREE := CONST_VOID;
 		    U_TGT: TREE := CONST_VOID;
+		    IS_SLICE_TGT: constant BOOLEAN := NAME /= CONST_VOID and then KIND(NAME) = DN_SLICE;
 		begin
-		    if NAME /= CONST_VOID then
+		    if NAME /= CONST_VOID and then KIND(NAME) in CLASS_EXP then
 			TGT_SUB := D(SM_EXP_TYPE, NAME);
 			U_TGT := UNWRAP_FULL_TYPE_SPEC(TGT_SUB);
 		    end if;
 		    EXP := AGGRESO.RESOLVE_TARGET_EXP
 			( EXP, TGT_SUB, TYPESET
-			, CHECK_OTHERS => (U_TGT /= CONST_VOID and then KIND(U_TGT) = DN_CONSTRAINED_ARRAY) );
+			, CHECK_OTHERS => (not IS_SLICE_TGT
+					   and then U_TGT /= CONST_VOID
+					   and then KIND(U_TGT) = DN_CONSTRAINED_ARRAY) );
+		    if (IS_SLICE_TGT or else (U_TGT /= CONST_VOID and then KIND(U_TGT) = DN_ARRAY))
+		    and then EXP /= CONST_VOID and then KIND(EXP) = DN_AGGREGATE then
+			declare
+			    AL: SEQ_TYPE := LIST(D(AS_GENERAL_ASSOC_S, EXP));
+			    IT: TREE;
+			    CS: SEQ_TYPE;
+			    CH: TREE;
+			    HAS_OTH: BOOLEAN := FALSE;
+			    HAS_OTHER: BOOLEAN := FALSE;
+			    DR: TREE := CONST_VOID;
+			    DR_STATIC: BOOLEAN := FALSE;
+			begin
+			    while not IS_EMPTY(AL) loop
+				POP(AL, IT);
+				if KIND(IT) = DN_NAMED then
+				    CS := LIST(D(AS_CHOICE_S, IT));
+				    while not IS_EMPTY(CS) loop
+					POP(CS, CH);
+					if KIND(CH) = DN_CHOICE_OTHERS then
+					    HAS_OTH := TRUE;
+					else
+					    HAS_OTHER := TRUE;
+					end if;
+				    end loop;
+				else
+				    HAS_OTHER := TRUE;
+				end if;
+			    end loop;
+			    if HAS_OTH and then HAS_OTHER then
+				if IS_SLICE_TGT then
+				    DR := D(AS_DISCRETE_RANGE, NAME);
+				    if DR /= CONST_VOID and then KIND(DR) = DN_RANGE then
+					DR_STATIC := GET_STATIC_VALUE(D(AS_EXP1, DR)) /= CONST_VOID
+					    and then GET_STATIC_VALUE(D(AS_EXP2, DR)) /= CONST_VOID;
+				    elsif DR /= CONST_VOID and then KIND(DR) = DN_DISCRETE_SUBTYPE then
+					declare
+					    SI: constant TREE := D(AS_SUBTYPE_INDICATION, DR);
+					    RN: constant TREE := CHKSTAT.GET_DISCRETE_RANGE_NODE(DR);
+					begin
+					    if SI /= CONST_VOID and then RN /= CONST_VOID and then KIND(RN) = DN_RANGE then
+						DR_STATIC := GET_STATIC_VALUE(D(AS_EXP1, RN)) /= CONST_VOID
+						    and then GET_STATIC_VALUE(D(AS_EXP2, RN)) /= CONST_VOID;
+					    end if;
+					end;
+				    end if;
+				    if not DR_STATIC then
+					ERROR(D(LX_SRCPOS, EXP),
+					      "OTHERS with other choices requires static slice range");
+				    end if;
+				else
+				    ERROR(D(LX_SRCPOS, EXP),
+					  "OTHERS with other choices not allowed for unconstrained array target");
+				end if;
+			    end if;
+			end;
+		    end if;
 		end;
 		D(AS_EXP, STM, EXP);
 
@@ -770,23 +841,97 @@ package body STMWALK is
 
 			-- LRM 5.4(5): applicable subtype is object/qualified/conversion subtype
 			-- if static, otherwise base type.
+			-- (05_3_4_BUG_02): selected/indexed component of a function call result is a
+			-- value, NOT an object (LRM 3.2(1)), unless dereferencing an access value.
 			if not IS_UNIV then
-			    if KIND(EXP) = DN_USED_OBJECT_ID
-			    or else KIND(EXP) = DN_SELECTED
-			    or else KIND(EXP) = DN_INDEXED
-			    or else KIND(EXP) = DN_ALL
-			    or else KIND(EXP) = DN_QUALIFIED
-			    or else KIND(EXP) = DN_CONVERSION then
-				APP_T := EXP_T;
-			    else
-				APP_T := REQUIRED_TYPE;
-			    end if;
+			    declare
+				function IS_CASE_OBJECT_NAME(E: TREE) return BOOLEAN is
+				    Cur: TREE := E;
+				begin
+				    loop
+					if Cur = CONST_VOID then
+					    return FALSE;
+					end if;
+					case KIND(Cur) is
+					when DN_ALL =>
+					    return TRUE;
+					when DN_USED_OBJECT_ID =>
+					    declare
+						DF: constant TREE := D(SM_DEFN, Cur);
+					    begin
+						return DF /= CONST_VOID
+						   and then (KIND(DF) = DN_VARIABLE_ID
+							     or else KIND(DF) = DN_CONSTANT_ID
+							     or else KIND(DF) = DN_IN_ID
+							     or else KIND(DF) = DN_IN_OUT_ID
+							     or else KIND(DF) = DN_OUT_ID
+							     or else KIND(DF) = DN_ITERATION_ID
+							     or else KIND(DF) = DN_COMPONENT_ID
+							     or else KIND(DF) = DN_DISCRIMINANT_ID);
+					    end;
+					when DN_SELECTED =>
+					    declare
+						Pfx: constant TREE := D(AS_NAME, Cur);
+						Des: constant TREE := D(AS_DESIGNATOR, Cur);
+						Df: TREE := CONST_VOID;
+						Pt: TREE := CONST_VOID;
+					    begin
+						if Des /= CONST_VOID
+						and then (KIND(Des) in CLASS_USED_OBJECT or else KIND(Des) in CLASS_USED_NAME) then
+						    Df := D(SM_DEFN, Des);
+						end if;
+						if Df /= CONST_VOID
+						and then KIND(Df) /= DN_COMPONENT_ID
+						and then KIND(Df) /= DN_DISCRIMINANT_ID then
+						    return KIND(Df) = DN_VARIABLE_ID
+							or else KIND(Df) = DN_CONSTANT_ID
+							or else KIND(Df) = DN_IN_ID
+							or else KIND(Df) = DN_IN_OUT_ID
+							or else KIND(Df) = DN_OUT_ID
+							or else KIND(Df) = DN_ITERATION_ID;
+						end if;
+						if Pfx /= CONST_VOID and then KIND(Pfx) in CLASS_EXP then
+						    Pt := D(SM_EXP_TYPE, Pfx);
+						    if Pt /= CONST_VOID and then KIND(GET_BASE_STRUCT(Pt)) = DN_ACCESS then
+							return TRUE;
+						    end if;
+						end if;
+						Cur := Pfx;
+					    end;
+					when DN_INDEXED | DN_SLICE =>
+					    declare
+						Pfx: constant TREE := D(AS_NAME, Cur);
+						Pt: TREE := CONST_VOID;
+					    begin
+						if Pfx /= CONST_VOID and then KIND(Pfx) in CLASS_EXP then
+						    Pt := D(SM_EXP_TYPE, Pfx);
+						    if Pt /= CONST_VOID and then KIND(GET_BASE_STRUCT(Pt)) = DN_ACCESS then
+							return TRUE;
+						    end if;
+						end if;
+						Cur := Pfx;
+					    end;
+					when others =>
+					    return FALSE;
+					end case;
+				    end loop;
+				end IS_CASE_OBJECT_NAME;
+			    begin
+				if KIND(EXP) = DN_QUALIFIED
+				or else KIND(EXP) = DN_CONVERSION
+				or else IS_CASE_OBJECT_NAME(EXP) then
+				    APP_T := EXP_T;
+				else
+				    APP_T := REQUIRED_TYPE;
+				end if;
+			    end;
+			    APP_T := UNWRAP_FULL_TYPE_SPEC(APP_T);
 			    if APP_T /= CONST_VOID and then CHKSTAT.IS_STATIC_SUBTYPE(APP_T) then
 				if KIND(APP_T) in DN_ENUMERATION .. DN_INTEGER then
 				    RNG := D(SM_RANGE, APP_T);
 				end if;
 			    else
-				APP_T := REQUIRED_TYPE;
+				APP_T := UNWRAP_FULL_TYPE_SPEC(REQUIRED_TYPE);
 				if APP_T /= CONST_VOID and then KIND(APP_T) in DN_ENUMERATION .. DN_INTEGER then
 				    RNG := D(SM_RANGE, APP_T);
 				end if;
@@ -1111,6 +1256,12 @@ package body STMWALK is
 		    PRIOR_ENTRY_DEF := GET_PRIOR_HOMOGRAPH_DEF
 				( TEMP_ENTRY_DEF
 				, PARAM_S );
+		    if PRIOR_ENTRY_DEF /= CONST_VOID
+		    and then KIND(D(XD_SOURCE_NAME, PRIOR_ENTRY_DEF)) = DN_ENTRY_ID
+		    and then D(SM_SPEC, D(XD_SOURCE_NAME, PRIOR_ENTRY_DEF)) /= CONST_VOID
+		    and then D(AS_DISCRETE_RANGE, D(SM_SPEC, D(XD_SOURCE_NAME, PRIOR_ENTRY_DEF))) /= CONST_VOID then
+			ERROR(D(LX_SRCPOS, DESIGNATOR), "Entry index required for entry family accept");
+		    end if;
 		else
 		    PRIOR_ENTRY_DEF := GET_PRIOR_DEF(TEMP_ENTRY_DEF);
 		    if PRIOR_ENTRY_DEF /= CONST_VOID
@@ -1334,16 +1485,18 @@ package body STMWALK is
 			CHECK_LBL_CLASH(STM_S);
 		    end;
 		end if;
-		if LOOP_SP < MAX_ACTIVE_LOOPS then
-		    LOOP_SP := LOOP_SP + 1;
-		    ACTIVE_LOOPS(LOOP_SP) := SOURCE_NAME;
-		end if;
+		declare
+		    PREV_LOOP_SP: constant NATURAL := LOOP_SP;
+		begin
+		    if LOOP_SP < MAX_ACTIVE_LOOPS then
+			LOOP_SP := LOOP_SP + 1;
+			ACTIVE_LOOPS(LOOP_SP) := SOURCE_NAME;
+		    end if;
 
-		-- walk the sequence of statements
-		WALK_STM_S(STM_S, H);
-		if LOOP_SP > 0 then
-		    LOOP_SP := LOOP_SP - 1;
-		end if;
+		    -- walk the sequence of statements
+		    WALK_STM_S(STM_S, H);
+		    LOOP_SP := PREV_LOOP_SP;
+		end;
 
 		-- leave the declarative region
 		LEAVE_BODY(SOURCE_DEF, S);

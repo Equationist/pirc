@@ -618,6 +618,7 @@ def run_single_test(
                 str(ADA_FRONT_DIR / "build" / f"ada_io_{rt_sfx}.o"),
                 str(ADA_FRONT_DIR / "build" / f"ada_task_{rt_sfx}.o"),
                 str(ADA_FRONT_DIR / "build" / f"pir_rt_{rt_sfx}.o"),
+                str(ADA_FRONT_DIR / "build" / f"pir_os_{rt_sfx}.o"),
                 "-lm", "-lpthread", "-o", str(exe),
             ]
             rc, out, err = run_cmd(cmd, work, timeout)
@@ -659,6 +660,7 @@ def run_single_test(
             str(ADA_FRONT_DIR / "build" / f"ada_io_{rt_sfx}.o"),
             str(ADA_FRONT_DIR / "build" / f"ada_task_{rt_sfx}.o"),
             str(ADA_FRONT_DIR / "build" / f"pir_rt_{rt_sfx}.o"),
+            str(ADA_FRONT_DIR / "build" / f"pir_os_{rt_sfx}.o"),
             "-lm", "-lpthread", "-o", str(exe),
         ]
         rc, out, err = run_cmd(cmd, work, timeout)

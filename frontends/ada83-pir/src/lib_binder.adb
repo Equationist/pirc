@@ -338,6 +338,8 @@ package body Lib_Binder is
          while not IS_EMPTY (CL) loop
             POP (CL, CE);
             if KIND (CE) = DN_WITH then
+               -- LRM 10.5(9) & 2.8(8): any pragma Elaborate before a subsequent with/use is misplaced and ignored
+               Elabs_CSV := Null_Unbounded_String;
                declare
                   NL : SEQ_TYPE := LIST (D (AS_NAME_S, CE));
                   NM : TREE;
@@ -357,6 +359,8 @@ package body Lib_Binder is
                   end loop;
                end;
                Scan_Ctx (D (AS_USE_PRAGMA_S, CE));
+            elsif KIND (CE) = DN_USE then
+               Elabs_CSV := Null_Unbounded_String;
             elsif KIND (CE) = DN_PRAGMA then
                declare
                   PID_N  : constant TREE := D (AS_USED_NAME_ID, CE);
@@ -448,9 +452,11 @@ package body Lib_Binder is
       Lib_Dir    : String := "ADA__LIB";
       Per_CU_Obj : Boolean := False)
    is
-      Idx_Path : constant String := Lib_Dir & "/UNITS.IDX";
-      Seq      : Natural := Read_Max_Seq (Idx_Path);
-      F        : Ada.Text_IO.File_Type;
+      Idx_Path     : constant String := Lib_Dir & "/UNITS.IDX";
+      Seq          : Natural := Read_Max_Seq (Idx_Path) + 1;
+      Seen_Batch_K : USet.Set;
+      Seen_Bodies  : USet.Set;
+      F            : Ada.Text_IO.File_Type;
       CL       : SEQ_TYPE := LIST (D (AS_COMPLTN_UNIT_S, Comp_Node));
       CU       : TREE;
       CU_Idx   : Natural := 0;
@@ -751,7 +757,25 @@ package body Lib_Binder is
                         raise Constraint_Error with "invalid character in object path: " & Unit_Obj;
                      end if;
                   end loop;
-                  Seq := Seq + 1;
+                  -- H25: CUs compiled together in one batch share the same Seq unless a unit is
+                  -- redefined/recompiled later in the same file (prevents false generic-body obsolescence!).
+                  declare
+                     BK   : constant Unbounded_String := To_Unbounded_String (To_String (Kind_Str) & ":" & To_String (UName));
+                     KS_S : constant String := To_String (Kind_Str);
+                     Is_S : constant Boolean :=
+                       KS_S = "package_spec" or else KS_S = "procedure_spec" or else KS_S = "function_spec"
+                       or else KS_S = "package_inst" or else KS_S = "procedure_inst" or else KS_S = "function_inst";
+                  begin
+                     if Seen_Batch_K.Contains (BK) or else (Is_S and then Seen_Bodies.Contains (UName)) then
+                        Seq := Seq + 1;
+                        Seen_Batch_K.Clear;
+                        Seen_Bodies.Clear;
+                     end if;
+                     Seen_Batch_K.Include (BK);
+                     if KS_S = "package_body" or else KS_S = "procedure_body" or else KS_S = "function_body" then
+                        Seen_Bodies.Include (UName);
+                     end if;
+                  end;
                   Ada.Text_IO.Put_Line (F,
                     "U|" & Trim_Img (Seq) &
                     "|" & To_String (Kind_Str) &
@@ -1110,17 +1134,6 @@ package body Lib_Binder is
                            end if;
                         end loop;
                      end if;
-                     if not Obs then
-                        for G of BD.Insts loop
-                           if G /= UN
-                             and then ((Gen_Body_Time.Contains (G) and then Gen_Body_Time.Element (G) > BD.Seq)
-                                       or else (Gen_Sub_Time.Contains (G) and then Gen_Sub_Time.Element (G) > BD.Seq))
-                           then
-                              Obs := True;
-                              exit;
-                           end if;
-                        end loop;
-                     end if;
                      if Obs then
                         To_Drop.Append (UN);
                      end if;
@@ -1317,7 +1330,7 @@ package body Lib_Binder is
                   end if;
                   if Specs.Contains (W) and then Specs.Element (W).Is_Gen
                     and then Gen_Body_Time.Contains (W) and then Gen_Body_Time.Element (W) > U.Seq
-                    and then (Is_Inst_Unit or else (Gen_Body_Count.Contains (W) and then Gen_Body_Count.Element (W) > 1))
+                    and then Is_Inst_Unit
                   then
                      Fail ("binder error: " & Label & " is obsolete (generic body '" & To_String (W) & "' was recompiled)");
                      return False;
@@ -1442,9 +1455,10 @@ package body Lib_Binder is
          Pkg_Specs    : USet.Set;
          Pkg_Bodies   : USet.Set;
          Graph_Units  : USet.Set;
-         Graph_Bodies : USet.Set;
-         Gen_Units    : USet.Set;
-         All_Withs    : USet.Set;
+         Graph_Bodies   : USet.Set;
+         Gen_Units      : USet.Set;
+         Subp_Elab_Units : USet.Set;
+         All_Withs      : USet.Set;
 
          type ENode is record
             Is_Body   : Boolean := False;
@@ -1553,15 +1567,22 @@ package body Lib_Binder is
                         Graph_Bodies.Include (Unit_Maps.Key (C));
                         if BD.Is_Gen and then UN /= "length_check" and then UN /= "enum_check" then
                            Gen_Units.Include (Unit_Maps.Key (C));
-                           if Specs.Contains (Unit_Maps.Key (C)) and then BD.Seq > Specs.Element (Unit_Maps.Key (C)).Seq then
+                           if Specs.Contains (Unit_Maps.Key (C)) and then BD.Seq >= Specs.Element (Unit_Maps.Key (C)).Seq then
                               Pkg_Bodies.Include (Unit_Maps.Key (C));
                            end if;
                         elsif To_String (BD.Kind) = "package_body"
                           and then Pkg_Specs.Contains (Unit_Maps.Key (C))
                           and then Specs.Contains (Unit_Maps.Key (C))
-                          and then BD.Seq > Specs.Element (Unit_Maps.Key (C)).Seq
+                          and then BD.Seq >= Specs.Element (Unit_Maps.Key (C)).Seq
                         then
                            Pkg_Bodies.Include (Unit_Maps.Key (C));
+                        elsif (To_String (BD.Kind) = "procedure_body" or else To_String (BD.Kind) = "function_body")
+                          and then not BD.Is_Gen
+                          and then Specs.Contains (Unit_Maps.Key (C))
+                          and then (To_String (Specs.Element (Unit_Maps.Key (C)).Kind) = "procedure_spec"
+                                    or else To_String (Specs.Element (Unit_Maps.Key (C)).Kind) = "function_spec")
+                        then
+                           Subp_Elab_Units.Include (Unit_Maps.Key (C));
                         end if;
                      end if;
                      for W of BD.Withs loop
@@ -1663,7 +1684,17 @@ package body Lib_Binder is
                   PRoot : constant String := Root_Of_Parent (To_String (SU.Parent));
                begin
                   if Is_Reachable (To_Unbounded_String (PRoot)) then
-                     Add_Hard_Unit_Deps (EKey (True, PRoot), SU);
+                     -- M12: A subunit of a standalone library subprogram `with`ing its own ancestor
+                     -- is redundant (LRM 10.1.1(4)/AI83-00232), not a circular dependency.
+                     for W of SU.Withs loop
+                        if To_String (W) /= PRoot or else Specs.Contains (W) then
+                           Add_Prereq (EKey (True, PRoot), EKey (False, To_String (W)));
+                        end if;
+                     end loop;
+                     for E of SU.Elabs loop
+                        Add_Prereq (EKey (True, PRoot), EKey (False, To_String (E)));
+                        Add_Prereq (EKey (True, PRoot), EKey (True, To_String (E)));
+                     end loop;
                   end if;
                end;
             end loop;
@@ -1933,6 +1964,9 @@ package body Lib_Binder is
                   for G of Gen_Units loop
                      Ada.Text_IO.Put_Line (PF, "export @ada_gelab__" & Ada_Sym_Util.Sanitize_Ada_Ident (To_String (G)) & " = global i8 = 0, align 1");
                   end loop;
+                  for S of Subp_Elab_Units loop
+                     Ada.Text_IO.Put_Line (PF, "export @ada_selab__" & Ada_Sym_Util.Sanitize_Ada_Ident (To_String (S)) & " = global i8 = 0, align 1");
+                  end loop;
 
                   for Idx of Order loop
                      declare
@@ -1963,6 +1997,10 @@ package body Lib_Binder is
                               Ada.Text_IO.Put_Line (PF, "  %ge_" & Trim_Img (Step_No) & " = addr @ada_gelab__" & Ada_Sym_Util.Sanitize_Ada_Ident (To_String (EN.Name)));
                               Ada.Text_IO.Put_Line (PF, "  store.i8 1, %ge_" & Trim_Img (Step_No) & ", align 1");
                            end if;
+                        elsif EN.Is_Body and then Subp_Elab_Units.Contains (EN.Name) then
+                           Step_No := Step_No + 1;
+                           Ada.Text_IO.Put_Line (PF, "  %se_" & Trim_Img (Step_No) & " = addr @ada_selab__" & Ada_Sym_Util.Sanitize_Ada_Ident (To_String (EN.Name)));
+                           Ada.Text_IO.Put_Line (PF, "  store.i8 1, %se_" & Trim_Img (Step_No) & ", align 1");
                         elsif EN.Emit_Call then
                            declare
                               Sfx : constant String := (if EN.Is_Body then "elab_body" else "elab_spec");

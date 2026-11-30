@@ -168,9 +168,13 @@ procedure Pass3_Stage6_Test is
       end if;
 
       -- P3-6.7: Record view conversion with differing rep (selection + in out copy-back)
-      if Base_R (DR).A /= 11 or else Base_R (DR).B /= 22 then
-         Fail ("Record view conv field selection");
-      end if;
+      declare
+         BR : constant Base_R := Base_R (DR);
+      begin
+         if BR.A /= 11 or else BR.B /= 22 then
+            Fail ("Record view conv field selection");
+         end if;
+      end;
       Swap_Base (Base_R (DR));
       if DR.A /= 22 or else DR.B /= 11 then
          Fail ("Record view conv in out copy-back");

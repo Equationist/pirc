@@ -4,11 +4,12 @@
 private package Cg_Expr.Composite is
 
    procedure Emit_Copy_Composite
-     (Ctx       : in out Context;
-      Dst_Ptr   : String;
-      Src       : Expr_Val;
-      Dst_Type  : TREE;
-      Max_Align : Natural := 8);
+     (Ctx         : in out Context;
+      Dst_Ptr     : String;
+      Src         : Expr_Val;
+      Dst_Type    : TREE;
+      Max_Align   : Natural := 8;
+      Dst_Bit_Off : String := "");
 
    procedure Emit_Init_Composite
      (Ctx          : in out Context;
@@ -106,6 +107,39 @@ private package Cg_Expr.Composite is
      (Ctx       : in out Context;
       Elem_Ptr  : String;
       Elem_Type : TREE;
+      Max_Align : Natural := 8);
+
+   -- Deep value serialization/deserialization for Sequential_IO & Direct_IO on records/arrays
+   -- containing discriminant-dependent dynamic array components (LRM 14.2.2, 14.2.4).
+   procedure Emit_Bio_Seq_Deep_Dyn_Arrays
+     (Ctx       : in out Context;
+      File_Ptr  : String;
+      Elem_Ptr  : String;
+      Elem_Type : TREE;
+      Is_Write  : Boolean;
+      Max_Align : Natural := 8);
+
+   procedure Compute_Bio_Flat_Max_Extra
+     (Ctx           : in out Context;
+      Elem_Type     : TREE;
+      Max_Extra     : out Integer_64;
+      Is_Static_Max : out Boolean;
+      Is_Unbounded  : out Boolean);
+
+   procedure Emit_Bio_Flat_Dyn_Size
+     (Ctx       : in out Context;
+      Elem_Ptr  : String;
+      Elem_Type : TREE;
+      Acc_Ptr   : String;
+      Max_Align : Natural := 8);
+
+   procedure Emit_Bio_Flat_Dyn_Transfer
+     (Ctx       : in out Context;
+      Elem_Ptr  : String;
+      Elem_Type : TREE;
+      Flat_Buf  : String;
+      Off_Ptr   : String;
+      Is_Pack   : Boolean;
       Max_Align : Natural := 8);
 
    function Emit_Variant_Choice_Match

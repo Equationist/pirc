@@ -133,6 +133,8 @@ __asm__(
     "__pir_setjmp:\n"
     "    b _setjmp\n"
 );
+#else
+#error "Unsupported target architecture for __pir_setjmp"
 #endif
 
 typedef struct {

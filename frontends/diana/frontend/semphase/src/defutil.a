@@ -520,7 +520,9 @@ package body DEFUTIL is
 		    ID_LIST_1 := LIST(D(AS_SOURCE_NAME_S,PARAM_1));
 		    ID_LIST_2 := LIST(D(AS_SOURCE_NAME_S,PARAM_2));
 
-		    if KIND(PARAM_1) /= KIND(PARAM_2) then
+		    if KIND(PARAM_1) /= KIND(PARAM_2)
+		    or else (KIND(PARAM_1) = DN_IN
+			     and then DB(LX_DEFAULT, PARAM_1) /= DB(LX_DEFAULT, PARAM_2)) then
 			exit;
 		    end if;
 
@@ -624,8 +626,30 @@ package body DEFUTIL is
 	when DN_STRING_LITERAL =>
 	    return PRINTNAME(D(LX_SYMREP, EXP_1)) = PRINTNAME(D(LX_SYMREP, EXP_2));
 	when DN_SELECTED =>
-	    return IS_COMPATIBLE_EXPRESSION(D(AS_DESIGNATOR, EXP_1), D(AS_DESIGNATOR, EXP_2));
+	    if not IS_COMPATIBLE_EXPRESSION(D(AS_DESIGNATOR, EXP_1), D(AS_DESIGNATOR, EXP_2)) then
+		return FALSE;
+	    end if;
+	    -- LRM 6.3.1 (06_1_3-BUG-04): for record/task component selection (not package/unit expanded name),
+	    -- prefixes must also conform (e.g. R1.F vs R2.F do NOT conform).
+	    declare
+		DES1: constant TREE := D(AS_DESIGNATOR, EXP_1);
+		DF1: TREE := CONST_VOID;
+	    begin
+		if DES1 /= CONST_VOID
+		and then (KIND(DES1) in CLASS_USED_OBJECT or else KIND(DES1) in CLASS_USED_NAME) then
+		    DF1 := D(SM_DEFN, DES1);
+		end if;
+		if DF1 /= CONST_VOID
+		and then (KIND(DF1) = DN_COMPONENT_ID or else KIND(DF1) = DN_DISCRIMINANT_ID
+			  or else KIND(DF1) = DN_ENTRY_ID) then
+		    return IS_COMPATIBLE_EXPRESSION(D(AS_NAME, EXP_1), D(AS_NAME, EXP_2));
+		end if;
+	    end;
+	    return TRUE;
 	when DN_FUNCTION_CALL =>
+	    if DB(LX_PREFIX, EXP_1) /= DB(LX_PREFIX, EXP_2) then
+		return FALSE;
+	    end if;
 	    if not IS_COMPATIBLE_EXPRESSION(D(AS_NAME, EXP_1), D(AS_NAME, EXP_2)) then
 		return FALSE;
 	    end if;
@@ -638,6 +662,9 @@ package body DEFUTIL is
 		    POP(L1, A1);
 		    POP(L2, A2);
 		    if KIND(A1) = DN_ASSOC and then KIND(A2) = DN_ASSOC then
+			if D(LX_SYMREP, D(AS_USED_NAME, A1)) /= D(LX_SYMREP, D(AS_USED_NAME, A2)) then
+			    return FALSE;
+			end if;
 			if not IS_COMPATIBLE_EXPRESSION(D(AS_EXP, A1), D(AS_EXP, A2)) then
 			    return FALSE;
 			end if;
@@ -651,6 +678,110 @@ package body DEFUTIL is
 		end loop;
 		return IS_EMPTY(L1) and then IS_EMPTY(L2);
 	    end;
+	when DN_AGGREGATE =>
+	    declare
+		L1: SEQ_TYPE := LIST(D(AS_GENERAL_ASSOC_S, EXP_1));
+		L2: SEQ_TYPE := LIST(D(AS_GENERAL_ASSOC_S, EXP_2));
+		A1, A2: TREE;
+	    begin
+		while not IS_EMPTY(L1) and then not IS_EMPTY(L2) loop
+		    POP(L1, A1);
+		    POP(L2, A2);
+		    if KIND(A1) = DN_NAMED and then KIND(A2) = DN_NAMED then
+			declare
+			    C1: SEQ_TYPE := LIST(D(AS_CHOICE_S, A1));
+			    C2: SEQ_TYPE := LIST(D(AS_CHOICE_S, A2));
+			    CH1, CH2: TREE;
+			begin
+			    while not IS_EMPTY(C1) and then not IS_EMPTY(C2) loop
+				POP(C1, CH1);
+				POP(C2, CH2);
+				if KIND(CH1) /= KIND(CH2) then
+				    return FALSE;
+				end if;
+				if KIND(CH1) = DN_CHOICE_EXP then
+				    if not IS_COMPATIBLE_EXPRESSION(D(AS_EXP, CH1), D(AS_EXP, CH2)) then
+					return FALSE;
+				    end if;
+				elsif KIND(CH1) = DN_CHOICE_RANGE then
+				    if not IS_COMPATIBLE_EXPRESSION(D(AS_DISCRETE_RANGE, CH1), D(AS_DISCRETE_RANGE, CH2)) then
+					return FALSE;
+				    end if;
+				end if;
+			    end loop;
+			    if not IS_EMPTY(C1) or else not IS_EMPTY(C2) then
+				return FALSE;
+			    end if;
+			end;
+			if not IS_COMPATIBLE_EXPRESSION(D(AS_EXP, A1), D(AS_EXP, A2)) then
+			    return FALSE;
+			end if;
+		    elsif KIND(A1) /= DN_NAMED and then KIND(A2) /= DN_NAMED then
+			if not IS_COMPATIBLE_EXPRESSION(A1, A2) then
+			    return FALSE;
+			end if;
+		    else
+			return FALSE;
+		    end if;
+		end loop;
+		return IS_EMPTY(L1) and then IS_EMPTY(L2);
+	    end;
+	when DN_ATTRIBUTE =>
+	    return IS_COMPATIBLE_EXPRESSION(D(AS_NAME, EXP_1), D(AS_NAME, EXP_2))
+	       and then D(LX_SYMREP, D(AS_USED_NAME_ID, EXP_1)) = D(LX_SYMREP, D(AS_USED_NAME_ID, EXP_2))
+	       and then IS_COMPATIBLE_EXPRESSION(D(AS_EXP, EXP_1), D(AS_EXP, EXP_2));
+	when DN_SHORT_CIRCUIT =>
+	    return KIND(D(AS_SHORT_CIRCUIT_OP, EXP_1)) = KIND(D(AS_SHORT_CIRCUIT_OP, EXP_2))
+	       and then IS_COMPATIBLE_EXPRESSION(D(AS_EXP1, EXP_1), D(AS_EXP1, EXP_2))
+	       and then IS_COMPATIBLE_EXPRESSION(D(AS_EXP2, EXP_1), D(AS_EXP2, EXP_2));
+	when DN_INDEXED =>
+	    if not IS_COMPATIBLE_EXPRESSION(D(AS_NAME, EXP_1), D(AS_NAME, EXP_2)) then
+		return FALSE;
+	    end if;
+	    declare
+		L1: SEQ_TYPE := LIST(D(AS_EXP_S, EXP_1));
+		L2: SEQ_TYPE := LIST(D(AS_EXP_S, EXP_2));
+		E1, E2: TREE;
+	    begin
+		while not IS_EMPTY(L1) and then not IS_EMPTY(L2) loop
+		    POP(L1, E1);
+		    POP(L2, E2);
+		    if not IS_COMPATIBLE_EXPRESSION(E1, E2) then
+			return FALSE;
+		    end if;
+		end loop;
+		return IS_EMPTY(L1) and then IS_EMPTY(L2);
+	    end;
+	when DN_SLICE =>
+	    return IS_COMPATIBLE_EXPRESSION(D(AS_NAME, EXP_1), D(AS_NAME, EXP_2))
+	       and then IS_COMPATIBLE_EXPRESSION(D(AS_DISCRETE_RANGE, EXP_1), D(AS_DISCRETE_RANGE, EXP_2));
+	when DN_QUALIFIED | DN_CONVERSION =>
+	    return IS_COMPATIBLE_EXPRESSION(D(AS_NAME, EXP_1), D(AS_NAME, EXP_2))
+	       and then IS_COMPATIBLE_EXPRESSION(D(AS_EXP, EXP_1), D(AS_EXP, EXP_2));
+	when DN_RANGE =>
+	    return IS_COMPATIBLE_EXPRESSION(D(AS_EXP1, EXP_1), D(AS_EXP1, EXP_2))
+	       and then IS_COMPATIBLE_EXPRESSION(D(AS_EXP2, EXP_1), D(AS_EXP2, EXP_2));
+	when DN_RANGE_MEMBERSHIP =>
+	    return KIND(D(AS_MEMBERSHIP_OP, EXP_1)) = KIND(D(AS_MEMBERSHIP_OP, EXP_2))
+	       and then IS_COMPATIBLE_EXPRESSION(D(AS_EXP, EXP_1), D(AS_EXP, EXP_2))
+	       and then IS_COMPATIBLE_EXPRESSION(D(AS_RANGE, EXP_1), D(AS_RANGE, EXP_2));
+	when DN_TYPE_MEMBERSHIP =>
+	    return KIND(D(AS_MEMBERSHIP_OP, EXP_1)) = KIND(D(AS_MEMBERSHIP_OP, EXP_2))
+	       and then IS_COMPATIBLE_EXPRESSION(D(AS_EXP, EXP_1), D(AS_EXP, EXP_2))
+	       and then IS_COMPATIBLE_EXPRESSION(D(AS_NAME, EXP_1), D(AS_NAME, EXP_2));
+	when DN_ALL =>
+	    return IS_COMPATIBLE_EXPRESSION(D(AS_NAME, EXP_1), D(AS_NAME, EXP_2));
+	when DN_QUALIFIED_ALLOCATOR =>
+	    return IS_COMPATIBLE_EXPRESSION(D(AS_QUALIFIED, EXP_1), D(AS_QUALIFIED, EXP_2));
+	when DN_SUBTYPE_ALLOCATOR =>
+	    return IS_COMPATIBLE_EXPRESSION(D(AS_SUBTYPE_INDICATION, EXP_1), D(AS_SUBTYPE_INDICATION, EXP_2));
+	when DN_SUBTYPE_INDICATION =>
+	    return IS_COMPATIBLE_EXPRESSION(D(AS_NAME, EXP_1), D(AS_NAME, EXP_2))
+	       and then IS_COMPATIBLE_EXPRESSION(D(AS_CONSTRAINT, EXP_1), D(AS_CONSTRAINT, EXP_2));
+	when DN_DISCRETE_SUBTYPE =>
+	    return IS_COMPATIBLE_EXPRESSION(D(AS_SUBTYPE_INDICATION, EXP_1), D(AS_SUBTYPE_INDICATION, EXP_2));
+	when DN_NULL_ACCESS =>
+	    return TRUE;
 	when others =>
 	    return TRUE;
 	end case;
@@ -840,7 +971,7 @@ package body DEFUTIL is
 		end;
 	    end if;
 	    return FALSE;
-	elsif KIND(BS) = DN_ARRAY or else KIND(BS) = DN_CONSTRAINED_ARRAY then
+	elsif KIND(BS) = DN_ARRAY then
 	    return CONTAINS_UNCOMPLETED_PRIVATE(D(SM_COMP_TYPE, BS), DEPTH + 1);
 	elsif KIND(BS) = DN_RECORD then
 	    declare

@@ -169,6 +169,7 @@ package body Cg_Expr.Call is
                     or else (not Is_Void_Tree (A2_T) and then KIND (A2_T) = DN_UNIVERSAL_REAL)
                     or else Is_Discrete_Type (Res_Type)
                     or else Is_Fixed_Type (Res_Type)
+                    or else Is_Float_Type (Res_Type)
                   then
                      if Is_Float_Type (Res_Type) or else Is_Fixed_Type (Res_Type) or else Is_Discrete_Type (Res_Type) then
                         return Emit_Static_Scalar_Value (Ctx, SV, Res_Type, Res_Type, "urf");
@@ -261,11 +262,12 @@ package body Cg_Expr.Call is
                First_A := False;
                Append (Args_Buf, S);
             end Add_Arg;
+            Is_C_ABI : constant Boolean := SI.Is_C_Interface or else SI.Is_C_Export;
          begin
-            if SI.Needs_SL then
+            if SI.Needs_SL and then not Is_C_ABI then
                Add_Arg (Emit_Parent_Frame_Ptr (Ctx, SI.Parent_Subp));
             end if;
-            if not SI.Is_C_Interface then
+            if not Is_C_ABI then
                if SI.Ret_Uncon_Arr then
                   declare
                      RTI     : constant Type_Info := Get_Type_Info (Ctx, SI.Ret_Type);
@@ -286,6 +288,20 @@ package body Cg_Expr.Call is
                      Add_Arg (Tmp);
                   end;
                end if;
+            elsif SI.Is_Function and then SI.Ret_Composite then
+               declare
+                  RTI : constant Type_Info := Get_Type_Info (Ctx, SI.Ret_Type);
+               begin
+                  if RTI.Kind = TK_Record then
+                     declare
+                        Tmp : constant String := Next_Reg (Ctx.E, "cretbuf");
+                     begin
+                        Emit_Entry_Alloca (Ctx.E, Tmp & " = alloca " & To_String (RTI.Pir_Type) & ", align " & Img (RTI.Align));
+                        Ret_Buf := To_Unbounded_String (Tmp);
+                        Add_Arg (Tmp);
+                     end;
+                  end if;
+               end;
             end if;
 
             -- Walk formal parameters in lockstep with actuals
@@ -316,6 +332,14 @@ package body Cg_Expr.Call is
                end record;
                package PRC_Vecs is new Ada.Containers.Vectors (Natural, Post_Rec_Conv);
                Rec_Convs : PRC_Vecs.Vector;
+               type Post_Bit_Slice_Out is record
+                  Dst_Ptr     : Unbounded_String;
+                  Dst_Bit_Off : Unbounded_String;
+                  Tmp_Ptr     : Unbounded_String;
+                  Count_I64   : Unbounded_String;
+               end record;
+               package PBSO_Vecs is new Ada.Containers.Vectors (Natural, Post_Bit_Slice_Out);
+               Bit_Slice_Outs : PBSO_Vecs.Vector;
 
                procedure Emit_Rec_Disc_Check_Maybe_Rep
                  (Src_Ptr : String;
@@ -375,6 +399,24 @@ package body Cg_Expr.Call is
                                     else
                                        AV := Emit_LValue (Ctx, Act);
                                     end if;
+                                    if AV.Is_Bit_Packed and then Length (AV.Bit_Idx_Reg) > 0 then
+                                       declare
+                                          Orig_AV : constant Expr_Val := AV;
+                                          F_S, L_S : Unbounded_String;
+                                          Cnt_S    : Unbounded_String;
+                                       begin
+                                          Get_Array_Dim_Bounds (Ctx, Orig_AV, 1, F_S, L_S);
+                                          Cnt_S := To_Unbounded_String (Emit_Dim_Len_I64 (Ctx, To_String (F_S), To_String (L_S)));
+                                          AV := Emit_Materialize_Bit_Slice (Ctx, Orig_AV);
+                                          if Mode /= DN_IN then
+                                             Bit_Slice_Outs.Append
+                                               ((Dst_Ptr     => Orig_AV.Reg,
+                                                 Dst_Bit_Off => Orig_AV.Bit_Idx_Reg,
+                                                 Tmp_Ptr     => AV.Reg,
+                                                 Count_I64   => Cnt_S));
+                                          end if;
+                                       end;
+                                    end if;
                                     if FTI.Kind = TK_Constrained_Array then
                                        -- LRM 6.4.1(5) (cc1311b, P3-3.7): constrained array formal requires exact bounds match
                                        -- (positional/others aggregate & string literal slide; named-without-others checks exact bounds!)
@@ -403,7 +445,7 @@ package body Cg_Expr.Call is
                                              end;
                                           end if;
                                           Add_Arg (To_String (AV.Reg));
-                                          if not SI.Is_C_Interface then
+                                          if not Is_C_ABI then
                                              for D_Idx in 1 .. ND_A loop
                                                 Add_Arg (To_String (Tgt.First_Regs (D_Idx)));
                                                 Add_Arg (To_String (Tgt.Last_Regs (D_Idx)));
@@ -412,7 +454,7 @@ package body Cg_Expr.Call is
                                        end;
                                     else
                                        Add_Arg (To_String (AV.Reg));
-                                       if not SI.Is_C_Interface then
+                                       if not Is_C_ABI then
                                           for D_Idx in 1 .. FTI.NDims loop
                                              declare
                                                 F_R, L_R : Unbounded_String;
@@ -569,10 +611,28 @@ package body Cg_Expr.Call is
                                                 Emit_Exact_Bounds_Check (Ctx, AV_W.Firsts, AV_W.Lasts, Tgt.First_Regs, Tgt.Last_Regs, ND_A);
                                              end;
                                           end if;
+                                          if AV.Is_Bit_Packed and then Length (AV.Bit_Idx_Reg) > 0 then
+                                             declare
+                                                Orig_AV  : constant Expr_Val := AV;
+                                                F_S, L_S : Unbounded_String;
+                                                Cnt_S    : Unbounded_String;
+                                             begin
+                                                Get_Array_Dim_Bounds (Ctx, Orig_AV, 1, F_S, L_S);
+                                                Cnt_S := To_Unbounded_String (Emit_Dim_Len_I64 (Ctx, To_String (F_S), To_String (L_S)));
+                                                AV := Emit_Materialize_Bit_Slice (Ctx, Orig_AV);
+                                                if Mode /= DN_IN then
+                                                   Bit_Slice_Outs.Append
+                                                     ((Dst_Ptr     => Orig_AV.Reg,
+                                                       Dst_Bit_Off => Orig_AV.Bit_Idx_Reg,
+                                                       Tmp_Ptr     => AV.Reg,
+                                                       Count_I64   => Cnt_S));
+                                                end if;
+                                             end;
+                                          end if;
                                        end;
                                     end if;
                                     Add_Arg (To_String (AV.Reg));
-                                    if not SI.Is_C_Interface and then Needs_Constrained_Param (Ctx, FT, Mode) then
+                                    if not Is_C_ABI and then Needs_Constrained_Param (Ctx, FT, Mode) then
                                        Add_Arg (Emit_Actual_Constrained (Ctx, Act));
                                     end if;
                                  end;
@@ -602,8 +662,9 @@ package body Cg_Expr.Call is
                                     if Mode = DN_IN_OUT then
                                        declare
                                           In_V : constant String := Emit_Load_Scalar_Target (Ctx, Tgt, FT, To_String (FTI.Pir_Type));
+                                          Enc  : constant String := Emit_Mem_Encode_Scalar (Ctx, In_V, To_String (FTI.Pir_Type), FT);
                                        begin
-                                          Emit_Inst (Ctx.E, "store." & To_String (FTI.Pir_Type) & " " & In_V & ", " & Tmp_Slot & ", align " & Img (Al_F));
+                                          Emit_Inst (Ctx.E, "store." & To_String (FTI.Pir_Type) & " " & Enc & ", " & Tmp_Slot & ", align " & Img (Al_F));
                                        end;
                                     else
                                        Emit_Inst (Ctx.E, "memset " & Tmp_Slot & ", 0, " & Img (Natural'Max (1, FTI.Byte_Size)) & ", align 1");
@@ -625,7 +686,11 @@ package body Cg_Expr.Call is
                                       Emit_Typed_Scalar_Convert (Ctx, To_String (AV.Reg), AV.Ada_Type, SP, FT, DP, Check_Range => True);
                                  begin
                                     Emit_Discriminant_Check (Ctx, Reg_S, FT, Is_Access => True);
-                                    Add_Arg (Reg_S);
+                                    if Is_C_ABI then
+                                       Add_Arg (Emit_Mem_Encode_Scalar (Ctx, Reg_S, DP, FT));
+                                    else
+                                       Add_Arg (Reg_S);
+                                    end if;
                                  end;
                               end if;
                            end;
@@ -653,13 +718,53 @@ package body Cg_Expr.Call is
                      end if;
                   end loop;
                end Emit_Post_Checks;
+               procedure Emit_Subp_Call_Inst (Ret_Pir : String) is
+                  Sym : constant String := To_String (SI.Pir_Name);
+               begin
+                  if Is_C_ABI and then Ctx.C_Extern_Sigs.Contains (Sym) then
+                     declare
+                        Ret_S   : constant String := (if Ret_Pir'Length = 0 then "void" else Ret_Pir);
+                        Ret_Ext : constant String :=
+                          (if SI.Is_Function and then not SI.Ret_Composite
+                           then C_Ret_Ext_Attr (Ctx, SI.Ret_Type) else "");
+                        P_Tys   : constant String :=
+                          Build_Param_Sig (Ctx, SI.Spec_Node, False, SI.Ret_Composite, SI.Ret_Type, False, Is_C_Interface => True);
+                        Want_S  : constant String := "(" & P_Tys & ") -> " & Ret_S & Ret_Ext;
+                     begin
+                        if To_String (Ctx.C_Extern_Sigs.Element (Sym)) /= Want_S then
+                           Ctx.C_Sig_Counter := Ctx.C_Sig_Counter + 1;
+                           declare
+                              Sig_N : constant String := "@__ada_csig_" & Img (Ctx.C_Sig_Counter);
+                              FP_R  : constant String := Next_Reg (Ctx.E, "cfp");
+                           begin
+                              Add_Type_Decl (Ctx.E, "sig " & Sig_N & " = (" & P_Tys & ") -> " & Ret_S & " cc ""c""" & Ret_Ext);
+                              Emit_Inst (Ctx.E, FP_R & " = addr " & Sym);
+                              if Ret_Pir'Length > 0 then
+                                 declare
+                                    R : constant String := Next_Reg (Ctx.E, "crv");
+                                 begin
+                                    Emit_Inst (Ctx.E, R & " = call_indirect " & Sig_N & ", " & FP_R & "(" & To_String (Args_Buf) & ")");
+                                    RV := To_Unbounded_String (R);
+                                 end;
+                              else
+                                 Emit_Inst (Ctx.E, "call_indirect " & Sig_N & ", " & FP_R & "(" & To_String (Args_Buf) & ")");
+                              end if;
+                              return;
+                           end;
+                        end if;
+                     end;
+                  end if;
+                  Emit_Call_Or_Invoke (Ctx, Sym, To_String (Args_Buf), Ret_Pir, RV);
+               end Emit_Subp_Call_Inst;
             begin
                if not SI.Is_Function or else SI.Ret_Composite then
-                  if SI.Is_C_Interface and then SI.Is_Function and then SI.Ret_Composite then
-                     Emit_Call_Or_Invoke (Ctx, To_String (SI.Pir_Name), To_String (Args_Buf), "ptr", RV);
+                  if Is_C_ABI and then SI.Is_Function and then SI.Ret_Composite
+                    and then Get_Type_Info (Ctx, SI.Ret_Type).Kind /= TK_Record
+                  then
+                     Emit_Subp_Call_Inst ("ptr");
                      Ret_Buf := RV;
                   else
-                     Emit_Call_Or_Invoke (Ctx, To_String (SI.Pir_Name), To_String (Args_Buf), "", RV);
+                     Emit_Subp_Call_Inst ("");
                   end if;
                   Emit_Post_Checks;
                   for RC of Rec_Convs loop
@@ -679,11 +784,18 @@ package body Cg_Expr.Call is
                   end loop;
                   for CO of Conv_Outs loop
                      declare
-                        Lv : constant String := Next_Reg (Ctx.E, "vco");
+                        Lv  : constant String := Next_Reg (Ctx.E, "vco");
+                        Dec : Unbounded_String;
                      begin
                         Emit_Inst (Ctx.E, Lv & " = load." & To_String (CO.Src_Pir) & " " & To_String (CO.Tmp_Ptr) & ", align " & Img (CO.Src_Align));
-                        Emit_Store_Scalar_Target (Ctx, CO.Tgt, Lv, To_String (CO.Src_Pir), CO.Src_Type);
+                        Dec := To_Unbounded_String (Emit_Mem_Decode_Scalar (Ctx, Lv, To_String (CO.Src_Pir), CO.Src_Type));
+                        Emit_Store_Scalar_Target (Ctx, CO.Tgt, To_String (Dec), To_String (CO.Src_Pir), CO.Src_Type);
                      end;
+                  end loop;
+                  for BS of Bit_Slice_Outs loop
+                     Emit_Packed_Bit_Copy
+                       (Ctx, To_String (BS.Dst_Ptr), To_String (BS.Dst_Bit_Off),
+                        To_String (BS.Tmp_Ptr), "0", To_String (BS.Count_I64), May_Alias => False);
                   end loop;
                   if SI.Ret_Uncon_Arr then
                      declare
@@ -700,6 +812,7 @@ package body Cg_Expr.Call is
                         RTI       : constant Type_Info := Get_Type_Info (Ctx, SI.Ret_Type);
                         Res_T_Eff : constant TREE := (if not Is_Void_Tree (Res_Type) then Res_Type else SI.Ret_Type);
                         Res_Base  : constant TREE := Subst_Base_Type (Ctx, Res_T_Eff);
+                        Res_TI    : constant Type_Info := Get_Type_Info (Ctx, Res_T_Eff);
                      begin
                         if not Is_Void_Tree (Res_Base) and then RTI.Kind = TK_Record
                           and then Needs_Record_Rep_Conv (Ctx, SI.Ret_Type, Res_Base)
@@ -712,15 +825,44 @@ package body Cg_Expr.Call is
                               Res.Kind     := EK_Addr;
                               Res.Reg      := To_Unbounded_String (CBuf);
                               Res.Pir_Type := DRTI.Pir_Type;
-                              Res.Ada_Type := Res_T_Eff;
+                              Res.Ada_Type := (if Subst_Base_Type (Ctx, SI.Ret_Type) /= Res_Base then Res_Base else Res_T_Eff);
                               Res.Align    := Natural'Max (1, DRTI.Align);
+                           end;
+                        elsif RTI.Kind = TK_Constrained_Array
+                          and then not Is_Void_Tree (Res_Base)
+                          and then Subst_Base_Type (Ctx, SI.Ret_Type) /= Res_Base
+                          and then Res_TI.Kind = TK_Constrained_Array
+                        then
+                           -- LRM 3.4(6),(12): derived function returning a constrained parent array subtype
+                           -- preserves parent subtype's bounds, NOT derived subtype's constraint!
+                           declare
+                              ND_R : constant Natural := Natural'Max (1, Natural'Min (RTI.NDims, Max_Array_Dims));
+                           begin
+                              Res.Kind     := EK_Slice;
+                              Res.Reg      := Ret_Buf;
+                              Res.Pir_Type := RTI.Pir_Type;
+                              Res.Ada_Type := Res_Base;
+                              Res.Align    := RTI.Align;
+                              Res.NDims    := ND_R;
+                              for D_Idx in 1 .. ND_R loop
+                                 Emit_Index_Bounds (Ctx, RTI.Dims (D_Idx).Idx_Type,
+                                                    Res.First_Regs (D_Idx), Res.Last_Regs (D_Idx));
+                              end loop;
                            end;
                         else
                            Res.Kind     := EK_Addr;
                            Res.Reg      := Ret_Buf;
                            Res.Pir_Type := RTI.Pir_Type;
-                           Res.Ada_Type := Res_T_Eff;
-                           Res.Align    := RTI.Align;
+                           if RTI.Kind = TK_Record
+                             and then not Is_Void_Tree (Res_Base)
+                             and then Subst_Base_Type (Ctx, SI.Ret_Type) /= Res_Base
+                           then
+                              Res.Ada_Type := Res_Base;
+                           else
+                              Res.Ada_Type := Res_T_Eff;
+                           end if;
+                           Res.Align         := RTI.Align;
+                           Res.Is_Bit_Packed := RTI.Is_Bit_Packed;
                         end if;
                      end;
                   end if;
@@ -734,7 +876,10 @@ package body Cg_Expr.Call is
                      Out_Al   : Natural := RTI.Align;
                      Out_AT   : TREE := (if Invert_Bool then Res_Type else SI.Ret_Type);
                   begin
-                     Emit_Call_Or_Invoke (Ctx, To_String (SI.Pir_Name), To_String (Args_Buf), To_String (RTI.Pir_Type), RV);
+                     Emit_Subp_Call_Inst (To_String (RTI.Pir_Type));
+                     if Is_C_ABI then
+                        RV := To_Unbounded_String (Emit_Mem_Decode_Scalar (Ctx, To_String (RV), To_String (RTI.Pir_Type), SI.Ret_Type));
+                     end if;
                      Emit_Post_Checks;
                      if Invert_Bool then
                         declare

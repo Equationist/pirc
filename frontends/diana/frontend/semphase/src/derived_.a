@@ -11,4 +11,6 @@ package DERIVED is
     procedure REMEMBER_DERIVED_DECL (DECL: TREE);
     -- (called from Fixwith -- remembers derived decl with derived subp)
 
+    function HAS_DERIVED_SUBPROGRAMS (TYPE_ID: TREE) return BOOLEAN;
+
 end DERIVED;

@@ -269,16 +269,17 @@ package body Diana_Util is
    -- Exact arbitrary-precision rational (N / D, with sign Neg) rounded half-away-from-zero
    -- into signed [Min_I .. Max_I], with optional 64-bit positive 2^63 clamp for Ada 'Last ticks.
    procedure Eval_Big_Rational_To_I64_Checked
-     (N_Init              : Big_Limb_Arr;
-      N_Len0              : Natural;
-      D_Init              : Big_Limb_Arr;
-      D_Len0              : Natural;
-      Neg                 : Boolean;
-      Min_I               : Integer_64;
-      Max_I               : Integer_64;
+     (N_Init               : Big_Limb_Arr;
+      N_Len0               : Natural;
+      D_Init               : Big_Limb_Arr;
+      D_Len0               : Natural;
+      Neg                  : Boolean;
+      Min_I                : Integer_64;
+      Max_I                : Integer_64;
       Allow_Pos_2_63_Clamp : Boolean;
-      Val                 : out Integer_64;
-      Overflowed          : out Boolean)
+      Val                  : out Integer_64;
+      Overflowed           : out Boolean;
+      Round_Outward        : Boolean := False)
    is
       N_Cur  : Big_Limb_Arr := N_Init;
       N_Len  : Natural := N_Len0;
@@ -315,13 +316,23 @@ package body Diana_Util is
             Q := Q or 1;
          end if;
       end loop;
-      -- Round half away from zero: 2 * Remainder >= D
-      Mul2_Big (N_Cur, N_Len);
-      if Cmp_Big (N_Cur, N_Len, D_Init, D_Len0) >= 0 then
-         if Q = Unsigned_64'Last then
-            Q_Ovf := True;
-         else
-            Q := Q + 1;
+      -- Round: outward (ceiling of magnitude for 'Mantissa/'Large) or half-away-from-zero (2 * Remainder >= D)
+      if Round_Outward then
+         if not (N_Len = 1 and then N_Cur (1) = 0) then
+            if Q = Unsigned_64'Last then
+               Q_Ovf := True;
+            else
+               Q := Q + 1;
+            end if;
+         end if;
+      else
+         Mul2_Big (N_Cur, N_Len);
+         if Cmp_Big (N_Cur, N_Len, D_Init, D_Len0) >= 0 then
+            if Q = Unsigned_64'Last then
+               Q_Ovf := True;
+            else
+               Q := Q + 1;
+            end if;
          end if;
       end if;
       if Q_Ovf then
@@ -551,7 +562,7 @@ package body Diana_Util is
    function Canonical_Exc (Exc_Id : TREE) return TREE is
       Cur : TREE := Exc_Id;
    begin
-      for Step in 1 .. 16 loop
+      for Step in 1 .. 1024 loop
          exit when Is_Void_Tree (Cur);
          exit when KIND (Cur) /= DN_EXCEPTION_ID;
          declare
@@ -1142,16 +1153,72 @@ package body Diana_Util is
             return 64;
          when DN_ENUMERATION =>
             declare
-               Sz : Integer_64 := Safe_Impl_Size (R);
+               Sz      : Integer_64 := Safe_Impl_Size (R);
+               Min_Rep : Integer_64 := 0;
+               Max_Rep : Integer_64 := 0;
+               Has_Rep : Boolean := False;
+               Cur_E   : TREE := R;
             begin
                if Sz = 0 and then not Is_Void_Tree (B) and then KIND (B) = DN_ENUMERATION then
                   Sz := Safe_Impl_Size (B);
                end if;
-               if Sz <= 8 then return 8;
-               elsif Sz <= 16 then return 16;
-               elsif Sz <= 32 then return 32;
-               else return 64;
-               end if;
+               for Step in 1 .. 16 loop
+                  exit when Is_Void_Tree (Cur_E) or else KIND (Cur_E) /= DN_ENUMERATION;
+                  declare
+                     LS : constant TREE := D (SM_LITERAL_S, Cur_E);
+                  begin
+                     if not Is_Void_Tree (LS) then
+                        declare
+                           EL  : SEQ_TYPE := LIST (LS);
+                           Lit : TREE;
+                        begin
+                           while not IS_EMPTY (EL) loop
+                              POP (EL, Lit);
+                              if Has_Static_Val (D (SM_REP, Lit)) then
+                                 declare
+                                    RV : constant Integer_64 := Eval_Int64 (D (SM_REP, Lit));
+                                 begin
+                                    if not Has_Rep then
+                                       Min_Rep := RV; Max_Rep := RV; Has_Rep := True;
+                                    else
+                                       if RV < Min_Rep then Min_Rep := RV; end if;
+                                       if RV > Max_Rep then Max_Rep := RV; end if;
+                                    end if;
+                                 end;
+                              end if;
+                           end loop;
+                        end;
+                        exit when Has_Rep;
+                     end if;
+                  end;
+                  Cur_E := Resolve_Type_Spec (D (SM_DERIVED, Cur_E));
+               end loop;
+               declare
+                  Need_B : Natural := 8;
+               begin
+                  if Has_Rep then
+                     if (Min_Rep >= 0 and then Max_Rep <= 255)
+                       or else (Min_Rep >= -128 and then Max_Rep <= 127)
+                     then
+                        Need_B := 8;
+                     elsif (Min_Rep >= 0 and then Max_Rep <= 65535)
+                       or else (Min_Rep >= -32768 and then Max_Rep <= 32767)
+                     then
+                        Need_B := 16;
+                     elsif (Min_Rep >= 0 and then Max_Rep <= 4294967295)
+                       or else (Min_Rep >= -2147483648 and then Max_Rep <= 2147483647)
+                     then
+                        Need_B := 32;
+                     else
+                        Need_B := 64;
+                     end if;
+                  end if;
+                  if Sz <= 8 then return Natural'Max (8, Need_B);
+                  elsif Sz <= 16 then return Natural'Max (16, Need_B);
+                  elsif Sz <= 32 then return Natural'Max (32, Need_B);
+                  else return 64;
+                  end if;
+               end;
             end;
          when DN_INTEGER =>
             declare
@@ -1309,6 +1376,15 @@ package body Diana_Util is
             return Pow2_Floor (Eval_Float64 (Sm));
          end if;
       end if;
+      if not Is_Void_Tree (B) and then KIND (B) = DN_FIXED and then not Is_Void_Tree (D (SM_DERIVED, B)) then
+         declare
+            Der : constant TREE := Resolve_Type_Spec (D (SM_DERIVED, B));
+         begin
+            if not Is_Void_Tree (Der) and then Der /= B and then Der /= R and then KIND (Der) = DN_FIXED then
+               return Fixed_Small (Der);
+            end if;
+         end;
+      end if;
       return 1.0E-9;
    end Fixed_Small;
 
@@ -1367,6 +1443,19 @@ package body Diana_Util is
       then
          Sm := D (CD_IMPL_SMALL, R);
       end if;
+      if (Is_Void_Tree (Sm) or else KIND (Sm) /= DN_REAL_VAL)
+        and then not Is_Void_Tree (B) and then KIND (B) = DN_FIXED
+        and then not Is_Void_Tree (D (SM_DERIVED, B))
+      then
+         declare
+            Der : constant TREE := Resolve_Type_Spec (D (SM_DERIVED, B));
+         begin
+            if not Is_Void_Tree (Der) and then Der /= B and then Der /= R and then KIND (Der) = DN_FIXED then
+               Fixed_Small_Rational (Der, Ok, Num, Den);
+               return;
+            end if;
+         end;
+      end if;
       if not Is_Void_Tree (Sm) and then KIND (Sm) = DN_REAL_VAL then
          Eval_Int64_Checked (D (XD_NUMER, Sm), N, O1);
          Eval_Int64_Checked (D (XD_DENOM, Sm), D_V, O2);
@@ -1383,11 +1472,12 @@ package body Diana_Util is
    end Fixed_Small_Rational;
 
    procedure Eval_Fixed_Ticks_Exact_Checked
-     (SV       : TREE;
-      Fixed_T  : TREE;
-      Val      : out Integer_64;
-      Ovf      : out Boolean;
-      Force_64 : Boolean := False)
+     (SV            : TREE;
+      Fixed_T       : TREE;
+      Val           : out Integer_64;
+      Ovf           : out Boolean;
+      Force_64      : Boolean := False;
+      Round_Outward : Boolean := False)
    is
       R    : constant TREE := Resolve_Type_Spec (Fixed_T);
       BT   : constant TREE := Base_Type_Spec (Fixed_T);
@@ -1443,7 +1533,7 @@ package body Diana_Util is
                if not NP_Tr and then not DP_Tr and then not (DP_L = 1 and then Den_P (1) = 0) then
                   Eval_Big_Rational_To_I64_Checked
                     (Num_P, NP_L, Den_P, DP_L, VN_Neg xor VD_Neg,
-                     Min_I, Max_I, Bits >= 64, Val, Ovf);
+                     Min_I, Max_I, Bits >= 64, Val, Ovf, Round_Outward => Round_Outward);
                   Used_Exact := True;
                end if;
             end if;
@@ -1462,7 +1552,15 @@ package body Diana_Util is
                Ovf := True;
                Val := 0;
             else
-               Rnd := IEEE_Float_64'Rounding (Rat);
+               if Round_Outward then
+                  if Rat >= 0.0 then
+                     Rnd := IEEE_Float_64'Ceiling (Rat);
+                  else
+                     Rnd := IEEE_Float_64'Floor (Rat);
+                  end if;
+               else
+                  Rnd := IEEE_Float_64'Rounding (Rat);
+               end if;
                if Rnd < Min_F then
                   Ovf := True; Val := Min_I;
                elsif Bits >= 64 and then Rnd > 9223372036854775808.0 then
@@ -1485,6 +1583,41 @@ package body Diana_Util is
          end;
       end if;
    end Eval_Fixed_Ticks_Exact_Checked;
+
+   function Fixed_Delta_Aft_Exact (Del_T : TREE) return Integer is
+      N_Digs, D_Digs, Tmp : Big_Limb_Arr;
+      Ten_Arr             : constant Big_Limb_Arr := (1 => 10, others => 0);
+      N_Len, D_Len, T_Len : Natural;
+      N_Neg, D_Neg        : Boolean;
+      N_Tr, D_Tr, T_Tr    : Boolean;
+      N                   : Integer := 1;
+   begin
+      if Is_Void_Tree (Del_T) or else KIND (Del_T) /= DN_REAL_VAL then
+         return 0;
+      end if;
+      Decode_Num_Val_Limbs (D (XD_NUMER, Del_T), N_Digs, N_Len, N_Neg, N_Tr);
+      Decode_Num_Val_Limbs (D (XD_DENOM, Del_T), D_Digs, D_Len, D_Neg, D_Tr);
+      if N_Tr or else D_Tr or else N_Neg or else D_Neg
+        or else (N_Len = 1 and then N_Digs (1) = 0)
+        or else (D_Len = 1 and then D_Digs (1) = 0)
+      then
+         return 0;
+      end if;
+      Mul_Big (N_Digs, N_Len, Ten_Arr, 1, Tmp, T_Len, T_Tr);
+      if T_Tr then
+         return 0;
+      end if;
+      N_Digs := Tmp;
+      N_Len  := T_Len;
+      while N < 38 and then Cmp_Big (N_Digs, N_Len, D_Digs, D_Len) < 0 loop
+         N := N + 1;
+         Mul_Big (N_Digs, N_Len, Ten_Arr, 1, Tmp, T_Len, T_Tr);
+         exit when T_Tr;
+         N_Digs := Tmp;
+         N_Len  := T_Len;
+      end loop;
+      return N;
+   end Fixed_Delta_Aft_Exact;
 
    -- Subtype 'DELTA attribute
    function Fixed_Delta (T : TREE) return IEEE_Float_64 is
@@ -1592,6 +1725,52 @@ package body Diana_Util is
       end;
       return False;
    end Is_Predefined_Standard_Pkg;
+
+   function Is_Predefined_Top_Decl (Id : TREE) return Boolean is
+      Can : constant TREE := Canonical_Def (Id);
+      Reg : TREE;
+   begin
+      if Is_Void_Tree (Can) or else KIND (Can) not in CLASS_SOURCE_NAME then
+         return False;
+      end if;
+      Reg := D (XD_REGION, Can);
+      return Is_Void_Tree (Reg) or else Is_Predefined_Standard_Pkg (Reg);
+   end Is_Predefined_Top_Decl;
+
+   function Is_Predefined_Top_Pkg (Pkg_Id : TREE; Name : String) return Boolean is
+      Can : constant TREE := Canonical_Def (Pkg_Id);
+   begin
+      if Is_Void_Tree (Can) or else KIND (Can) /= DN_PACKAGE_ID then
+         return False;
+      end if;
+      return Sym_Name (Can) = Name and then Is_Predefined_Top_Decl (Can);
+   end Is_Predefined_Top_Pkg;
+
+   function Is_Task_Body_Local (Id : TREE) return Boolean is
+      Cur : TREE := Canonical_Def (Id);
+   begin
+      if Is_Void_Tree (Cur) or else KIND (Cur) not in CLASS_SOURCE_NAME then
+         return False;
+      end if;
+      Cur := D (XD_REGION, Cur);
+      for Depth in 1 .. 16 loop
+         exit when Is_Void_Tree (Cur);
+         if KIND (Cur) = DN_TASK_BODY_ID
+           or else (KIND (Cur) in CLASS_TYPE_NAME and then Is_Task_Type (D (SM_TYPE_SPEC, Cur)))
+           or else (KIND (Cur) = DN_VARIABLE_ID and then Is_Task_Type (D (SM_OBJ_TYPE, Cur)))
+         then
+            return True;
+         elsif KIND (Cur) = DN_PACKAGE_ID then
+            if Is_Predefined_Standard_Pkg (Cur) then
+               return False;
+            end if;
+            Cur := D (XD_REGION, Cur);
+         else
+            return False;
+         end if;
+      end loop;
+      return False;
+   end Is_Task_Body_Local;
 
    function Qualified_Ada_Name (Id : TREE) return String is
       Parts : Unbounded_String;

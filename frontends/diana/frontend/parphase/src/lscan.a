@@ -1,7 +1,9 @@
+with TEXT_IO;
 package body LSCAN is
 
   CHAR_CONTEXT:    BOOLEAN;
   ATTRIBUTE_CONTEXT: BOOLEAN;
+  ALLOW_LEADING_UNDERSCORE: BOOLEAN := FALSE;
 
   type TOKEN_TYPE is (NIL, IDENT, PUNCT, QUOTE, INT, DEC, CHAR, ERROR);
 
@@ -23,9 +25,19 @@ package body LSCAN is
 
   procedure LEX_INIT is
     T_HASH : INTEGER;
+    F      : TEXT_IO.FILE_TYPE;
   begin
     CHAR_CONTEXT := TRUE;
     ATTRIBUTE_CONTEXT := FALSE;
+    ALLOW_LEADING_UNDERSCORE := FALSE;
+    begin
+      TEXT_IO.OPEN(F, TEXT_IO.IN_FILE, "_standrd.aa");
+      TEXT_IO.CLOSE(F);
+      ALLOW_LEADING_UNDERSCORE := TRUE;
+    exception
+      when others =>
+        ALLOW_LEADING_UNDERSCORE := FALSE;
+    end;
 
     for I in 0 .. HASH_TABLE'LAST loop
       HASH_TABLE(I) := LT_IDENTIFIER;
@@ -156,11 +168,11 @@ package body LSCAN is
       TTYPE := IDENT;
       goto SCAN_IDENT;
     when '_' =>
-      -- Allow leading underscore only for predefined _standrd identifiers;
-      -- reject bare '_' and consecutive '__'.
-      TTYPE := IDENT;
-      if CHR not in 'A' .. 'Z' and then CHR not in 'a' .. 'z'
-      and then CHR not in '0' .. '9' then
+      -- LRM 2.3(2) (LEX-002): identifiers cannot begin with an underscore
+      -- (except when bootstrapping predefined _standrd.aa / system.aa)
+      if ALLOW_LEADING_UNDERSCORE then
+        TTYPE := IDENT;
+      else
         TTYPE := ERROR;
       end if;
       goto SCAN_IDENT;

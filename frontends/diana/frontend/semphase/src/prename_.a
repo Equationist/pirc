@@ -19,7 +19,9 @@ package PRENAME is
       SUPPRESS,
       SYSTEM_NAME,
 
-      DEBUG );  -- DEBUG(ON|OFF) -- enables/disables trace in compiler
+      DEBUG,   -- DEBUG(ON|OFF) -- enables/disables trace in compiler
+      EXPORT,  -- EXPORT(C, Subp [, "c_name"]) -- export Ada subprogram with C ABI
+      IMPORT );-- IMPORT(C, Subp [, "c_name"]) -- import C subprogram with optional link name
 
   type LIST_ARGUMENTS is (OFF, ON);
 

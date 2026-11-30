@@ -37,6 +37,8 @@ package body SEMGLOB is
 	ALLOW_DEFERRED_CONST := FALSE;
 	CONSTR_INC_CNT := 0;
 	FROZEN_CNT := 0;
+	IN_ADDRESS_TARGET := FALSE;
+	FROZEN_OBJ_CNT := 0;
 	GEN_BODY_CNT := 0;
 	PEND_UNCON_CNT := 0;
 	DEF_ACC_CNT := 0;
@@ -59,7 +61,7 @@ package body SEMGLOB is
 	    FROZEN_CNT := FROZEN_CNT + 1;
 	    FROZEN_ARR(FROZEN_CNT) := BT;
 	end if;
-	if KIND(BT) = DN_ARRAY or else KIND(BT) = DN_CONSTRAINED_ARRAY then
+	if KIND(BT) = DN_ARRAY then
 	    FREEZE_REC(D(SM_COMP_TYPE, BT), DEPTH + 1);
 	    if KIND(BT) = DN_ARRAY and then D(SM_INDEX_S, BT) /= CONST_VOID then
 		declare
@@ -156,6 +158,27 @@ package body SEMGLOB is
 	end loop;
 	return FALSE;
     end IS_FROZEN;
+
+    procedure FREEZE_OBJECT(OBJ_ID: TREE) is
+    begin
+	if OBJ_ID = CONST_VOID then return; end if;
+	for I in 1 .. FROZEN_OBJ_CNT loop
+	    if FROZEN_OBJ_ARR(I) = OBJ_ID then return; end if;
+	end loop;
+	if FROZEN_OBJ_CNT < 1024 then
+	    FROZEN_OBJ_CNT := FROZEN_OBJ_CNT + 1;
+	    FROZEN_OBJ_ARR(FROZEN_OBJ_CNT) := OBJ_ID;
+	end if;
+    end FREEZE_OBJECT;
+
+    function IS_OBJECT_FROZEN(OBJ_ID: TREE) return BOOLEAN is
+    begin
+	if OBJ_ID = CONST_VOID then return FALSE; end if;
+	for I in 1 .. FROZEN_OBJ_CNT loop
+	    if FROZEN_OBJ_ARR(I) = OBJ_ID then return TRUE; end if;
+	end loop;
+	return FALSE;
+    end IS_OBJECT_FROZEN;
 
     function IS_ACC_DEREF_BLOCKED(TS: TREE) return BOOLEAN is
     begin

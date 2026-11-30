@@ -180,7 +180,15 @@ package body EXPTYPE is
 		FIND_VISIBILITY(EXP, DEFSET);
 		if not IS_EMPTY(DEFSET) then
 		    SOURCE_NAME := GET_THE_ID(DEFSET);
-		    if KIND(SOURCE_NAME) in CLASS_TYPE_NAME
+		    if KIND(EXP) /= DN_SELECTED
+		    and then SOURCE_NAME /= CONST_VOID
+		    and then KIND(SOURCE_NAME) = DN_COMPONENT_ID then
+			-- LRM 8.3 / 3.7 (03_7-07, vis-02): non-discriminant record components
+			-- hide outer homographs within the record but are never directly visible
+			-- as expressions.
+			ERROR(D(LX_SRCPOS, EXP), "Record component cannot be used directly as expression");
+			STASH_DEFSET(EXP, EMPTY_DEFSET);
+		    elsif KIND(SOURCE_NAME) in CLASS_TYPE_NAME
 		    and then not ( KIND(GET_BASE_STRUCT(SOURCE_NAME))
 						 = DN_TASK_SPEC
 			    and then DI(XD_LEX_LEVEL, GET_DEF_FOR_ID
@@ -220,6 +228,8 @@ package body EXPTYPE is
 			end if;
 		    end if;
 		    STASH_DEFSET(EXP, DEFSET);
+		else
+		    STASH_DEFSET(EXP, EMPTY_DEFSET);
 		end if;
 	    end;
 
@@ -440,7 +450,18 @@ package body EXPTYPE is
 
 	TYPE_ID := GET_THE_ID(DEFSET);
 	if KIND(TYPE_ID) in CLASS_TYPE_NAME then
-	    null;
+	    -- LRM 9.1(9) (BUG-09-04): inside a task type's own specification or body,
+	    -- the task type name denotes the current task object and is not a type mark.
+	    if KIND(TYPE_ID) = DN_TYPE_ID
+	    and then D(SM_TYPE_SPEC, TYPE_ID) /= CONST_VOID
+	    and then KIND(GET_BASE_STRUCT(D(SM_TYPE_SPEC, TYPE_ID))) = DN_TASK_SPEC
+	    and then D(XD_SOURCE_NAME, GET_BASE_STRUCT(D(SM_TYPE_SPEC, TYPE_ID))) /= CONST_VOID
+	    and then DI(XD_LEX_LEVEL, GET_DEF_FOR_ID(D(XD_SOURCE_NAME, GET_BASE_STRUCT(D(SM_TYPE_SPEC, TYPE_ID))))) > 0
+	    then
+		ERROR(D(LX_SRCPOS, EXP),
+		      "Task type name denotes current task object, not a type mark");
+		TYPE_ID := CONST_VOID;
+	    end if;
 	elsif TYPE_ID /= CONST_VOID then
             ERROR(D(LX_SRCPOS,EXP), "Not a type name - "
 				    & PRINTNAME(D(LX_SYMREP,TYPE_ID)) );

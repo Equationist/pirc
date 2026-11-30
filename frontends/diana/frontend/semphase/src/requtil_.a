@@ -65,6 +65,10 @@ package REQUTIL is
 			; UNSPEC_TYPE: TREE )
 	    return BOOLEAN;
 
+    function IS_UNIV_REAL_MUL_DIV_DEF(DEF: TREE) return BOOLEAN;
+
+    function IS_UNIV_REAL_MUL_DIV(EXP: TREE) return BOOLEAN;
+
     function IS_NONLIMITED_COMPOSITE_TYPE (TYPE_SPEC: TREE) return BOOLEAN;
     function IS_STRING_TYPE (TYPE_SPEC: TREE) return BOOLEAN;
     function IS_CHARACTER_TYPE (TYPE_SPEC: TREE) return BOOLEAN;

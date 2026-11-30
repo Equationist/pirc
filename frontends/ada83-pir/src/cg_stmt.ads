@@ -37,12 +37,13 @@ private
       Force_Remangle : Boolean := False);
 
    procedure Emit_Subprogram_Body
-     (Ctx           : in out Context;
-      Body_Node     : TREE;
-      Override_Id   : TREE := CONST_VOID;
-      Override_Spec : TREE := CONST_VOID;
-      Is_Exported   : Boolean := False;
-      Is_Subunit    : Boolean := False);
+     (Ctx              : in out Context;
+      Body_Node        : TREE;
+      Override_Id      : TREE := CONST_VOID;
+      Override_Spec    : TREE := CONST_VOID;
+      Is_Exported      : Boolean := False;
+      Is_Subunit       : Boolean := False;
+      Extern_Elab_Flag : String := "");
 
    procedure Emit_Task_Body
      (Ctx       : in out Context;
@@ -98,7 +99,8 @@ private
      (Ctx        : in out Context;
       Inst_Decl  : TREE;
       Export_All : Boolean;
-      Has_Dyn    : in out Boolean);
+      Has_Dyn    : in out Boolean;
+      Body_Only  : Boolean := False);
 
    procedure Maybe_Spill_To_Frame (Ctx : in out Context; Slot : Integer; Ptr_Reg : String);
    function Contains_Ext_Stub (Ctx : Context; Node : TREE) return Boolean;
