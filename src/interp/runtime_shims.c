@@ -1548,7 +1548,7 @@ bool pir_interp_try_shim(PirInterp *it, const char *name,
         }
         PirPtr p = args[0].ptr;
         if (pir_ptr_is_null(p)) {
-            if (new_sz_u64 > (UINT64_C(1) << 30)) {
+            if (new_sz_u64 == 0u || new_sz_u64 > (UINT64_C(1) << 30)) {
                 out_ret->ptr.alloc_id = 0u;
                 out_ret->ptr.offset   = 0;
                 return true;
@@ -1565,6 +1565,12 @@ bool pir_interp_try_shim(PirInterp *it, const char *name,
         PirAlloc *old_a = &it->allocs.data[p.alloc_id];
         if (!old_a->is_heap || !old_a->alive || p.offset != 0) {
             pir_interp_fail(it, PIR_INTERP_UB, "realloc of dead/non-heap/interior pointer");
+            return true;
+        }
+        if (new_sz_u64 == 0u) {
+            old_a->alive = false;
+            out_ret->ptr.alloc_id = 0u;
+            out_ret->ptr.offset   = 0;
             return true;
         }
         if (new_sz_u64 > (UINT64_C(1) << 30)) {
