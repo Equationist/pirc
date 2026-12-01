@@ -30,10 +30,28 @@ static void emit_add_off(MInstVec *out, MPReg dst, MPReg base, int64_t off,
 }
 
 static void emit_mem_at_off(MInstVec *out, bool is_load, MPReg reg,
-                            MPReg base, int64_t off, uint8_t width,
+                            MPReg base, int64_t off, uint8_t width, bool is_signed,
                             MPReg addr_scratch, uint32_t loc) {
-    pir_frame_emit_rv_mem_off(out, 8u, -2048, 2047, is_load, rv32_is_fp_preg(reg),
-                              reg, base, off, width, addr_scratch, loc);
+    bool is_fp = rv32_is_fp_preg(reg);
+    MOpcode op = is_load ? (is_fp ? MI_RV32_FLD : MI_RV32_LD)
+                         : (is_fp ? MI_RV32_FST : MI_RV32_ST);
+    uint8_t mw = is_fp ? ((width == 4u) ? 4u : 8u)
+                       : ((width == 1u || width == 2u || width == 4u) ? width : 8u);
+    if (off >= -2048 && off <= 2047) {
+        MInst m = minst_make_3(op, mw, loc,
+                               is_load ? mop_preg_def(reg) : mop_preg_use(reg),
+                               mop_preg_use(base), mop_imm(off));
+        m.is_signed = is_signed;
+        PIR_VEC_PUSH(out, m);
+        return;
+    }
+    MPReg addr = (is_load && !is_fp && reg != base) ? reg : addr_scratch;
+    emit_add_off(out, addr, base, off, addr, loc);
+    MInst m = minst_make_3(op, mw, loc,
+                           is_load ? mop_preg_def(reg) : mop_preg_use(reg),
+                           mop_preg_use(addr), mop_imm(0));
+    m.is_signed = is_signed;
+    PIR_VEC_PUSH(out, m);
 }
 
 static void emit_sp_adj(MInstVec *out, int64_t delta, uint32_t loc) {
@@ -69,29 +87,41 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
     bool need_frame = mf->has_calls || mf->has_alloca_dyn || mf->is_variadic ||
                       mf->slots.len > 0u || n_cs_gp > 0u || n_cs_fp > 0u ||
                       mf->max_out_args_bytes > 0u;
+    bool need_ra    = mf->has_calls;
+    bool use_fp     = mf->has_alloca_dyn || mf->is_variadic;
 
-    uint64_t cur_neg = va_save_bytes;
+    uint64_t cur_neg = 0u;
+    uint64_t total_frame = 0u;
     int64_t ra_off = 0, s0_off = 0;
     int64_t cs_gp_off[16];
     int64_t cs_fp_off[16];
-
-    if (need_frame) {
-        cur_neg += 8u; ra_off = -(int64_t)cur_neg;
-        cur_neg += 8u; s0_off = -(int64_t)cur_neg;
-        for (uint32_t i = 0u; i < n_cs_gp; ++i) {
-            cur_neg += 8u;
-            cs_gp_off[i] = -(int64_t)cur_neg;
-        }
-        for (uint32_t i = 0u; i < n_cs_fp; ++i) {
-            cur_neg += 8u;
-            cs_fp_off[i] = -(int64_t)cur_neg;
-        }
-        pir_frame_layout_slots_neg(mf, &cur_neg, 0, 1u, 16u, 0u);
-    }
-
     uint64_t static_out = mf->has_alloca_dyn ? 0u : mf->max_out_args_bytes;
-    uint64_t total_frame = need_frame ? pir_frame_align_up_u64(cur_neg + static_out, 16u) : 0u;
+
+    for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
+        cur_neg = va_save_bytes;
+        ra_off = 0;
+        s0_off = 0;
+        if (need_frame) {
+            if (need_ra) { cur_neg += 8u; ra_off = -(int64_t)cur_neg; }
+            if (use_fp)  { cur_neg += 8u; s0_off = -(int64_t)cur_neg; }
+            for (uint32_t i = 0u; i < n_cs_gp; ++i) {
+                cur_neg += 8u;
+                cs_gp_off[i] = -(int64_t)cur_neg;
+            }
+            for (uint32_t i = 0u; i < n_cs_fp; ++i) {
+                cur_neg += 8u;
+                cs_fp_off[i] = -(int64_t)cur_neg;
+            }
+            pir_frame_layout_slots_neg(mf, &cur_neg, 0, 1u, 16u, 64u);
+        }
+        total_frame = need_frame ? pir_frame_align_up_u64(cur_neg + static_out, 16u) : 0u;
+        if (!need_frame || use_fp || total_frame <= 2047u) break;
+        use_fp = true;
+    }
     mf->local_frame_size = total_frame;
+
+    MPReg   frame_base = (need_frame && use_fp) ? RV32_FP_REG : RV32_SP;
+    int64_t frame_bias = (need_frame && !use_fp) ? (int64_t)total_frame : 0;
 
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         MBlock *blk = &mf->blocks.data[b];
@@ -99,20 +129,32 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
 
         if (b == 0u && need_frame) {
             emit_sp_adj(&out, -(int64_t)total_frame, 0u);
-            emit_mem_at_off(&out, false, RV32_RA, RV32_SP, (int64_t)total_frame + ra_off, 8u, RV32_SCRATCH_GP1, 0u);
-            emit_mem_at_off(&out, false, RV32_FP_REG, RV32_SP, (int64_t)total_frame + s0_off, 8u, RV32_SCRATCH_GP1, 0u);
-            emit_add_off(&out, RV32_FP_REG, RV32_SP, (int64_t)total_frame, RV32_SCRATCH_GP1, 0u);
+            if (use_fp) {
+                if (need_ra) {
+                    emit_mem_at_off(&out, false, RV32_RA, RV32_SP, (int64_t)total_frame + ra_off,
+                                    8u, true, RV32_SCRATCH_GP1, 0u);
+                }
+                emit_mem_at_off(&out, false, RV32_FP_REG, RV32_SP, (int64_t)total_frame + s0_off,
+                                8u, true, RV32_SCRATCH_GP1, 0u);
+                emit_add_off(&out, RV32_FP_REG, RV32_SP, (int64_t)total_frame, RV32_SCRATCH_GP1, 0u);
+            } else if (need_ra) {
+                emit_mem_at_off(&out, false, RV32_RA, RV32_SP, frame_bias + ra_off,
+                                8u, true, RV32_SCRATCH_GP1, 0u);
+            }
             if (mf->is_variadic && mf->va_fixed_gp < 8u) {
                 for (uint32_t r = mf->va_fixed_gp; r < 8u; ++r) {
                     int64_t off = -(int64_t)((8u - r) * 8u);
-                    emit_mem_at_off(&out, false, RV32_GP(10u + r), RV32_FP_REG, off, 8u, RV32_SCRATCH_GP1, 0u);
+                    emit_mem_at_off(&out, false, RV32_GP(10u + r), RV32_FP_REG, off,
+                                    8u, true, RV32_SCRATCH_GP1, 0u);
                 }
             }
             for (uint32_t i = 0u; i < n_cs_gp; ++i) {
-                emit_mem_at_off(&out, false, cs_gp[i], RV32_FP_REG, cs_gp_off[i], 8u, RV32_SCRATCH_GP1, 0u);
+                emit_mem_at_off(&out, false, cs_gp[i], frame_base, frame_bias + cs_gp_off[i],
+                                8u, true, RV32_SCRATCH_GP1, 0u);
             }
             for (uint32_t i = 0u; i < n_cs_fp; ++i) {
-                emit_mem_at_off(&out, false, cs_fp[i], RV32_FP_REG, cs_fp_off[i], 8u, RV32_SCRATCH_GP1, 0u);
+                emit_mem_at_off(&out, false, cs_fp[i], frame_base, frame_bias + cs_fp_off[i],
+                                8u, true, RV32_SCRATCH_GP1, 0u);
             }
         }
 
@@ -120,7 +162,9 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
             MInst ins = blk->insts.data[j];
             uint32_t loc = ins.loc_idx;
 
-            if (ins.op == MI_COPY) {
+            if (ins.op == MI_NOP) {
+                continue;
+            } else if (ins.op == MI_COPY) {
                 MPReg d = ins.ops[0].u.preg, s = ins.ops[1].u.preg;
                 if (d != s) {
                     if (rv32_is_fp_preg(d)) {
@@ -133,25 +177,32 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                 }
             } else if (ins.op == MI_LOAD_SLOT) {
                 MPReg dst = ins.ops[0].u.preg;
-                int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset;
-                emit_mem_at_off(&out, true, dst, RV32_FP_REG, off, ins.width, RV32_SCRATCH_GP1, loc);
+                int64_t off = frame_bias + mf->slots.data[ins.ops[1].u.slot_id].fp_offset +
+                              ((ins.op_count >= 3u) ? ins.ops[2].u.imm : 0);
+                /* Spill loads (op_count==2) are 8B GP or 4B/8B FP; direct alloca loads carry width/is_signed. */
+                bool is_s = (ins.op_count >= 3u) ? ins.is_signed : true;
+                uint8_t w = (ins.op_count >= 3u || rv32_is_fp_preg(dst)) ? ins.width : 8u;
+                emit_mem_at_off(&out, true, dst, frame_base, off, w, is_s, RV32_SCRATCH_GP1, loc);
             } else if (ins.op == MI_STORE_SLOT) {
                 MPReg src = ins.ops[0].u.preg;
-                int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset;
+                int64_t off = frame_bias + mf->slots.data[ins.ops[1].u.slot_id].fp_offset +
+                              ((ins.op_count >= 3u) ? ins.ops[2].u.imm : 0);
+                uint8_t w = (ins.op_count >= 3u || rv32_is_fp_preg(src)) ? ins.width : 8u;
                 MPReg sc = (src == RV32_SCRATCH_GP1) ? RV32_SCRATCH_GP2 : RV32_SCRATCH_GP1;
-                emit_mem_at_off(&out, false, src, RV32_FP_REG, off, ins.width, sc, loc);
+                emit_mem_at_off(&out, false, src, frame_base, off, w, false, sc, loc);
             } else if (ins.op == MI_FRAME_ADDR) {
                 MPReg dst = ins.ops[0].u.preg;
-                int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset + ins.ops[2].u.imm;
-                emit_add_off(&out, dst, RV32_FP_REG, off, RV32_SCRATCH_GP1, loc);
+                int64_t off = frame_bias + mf->slots.data[ins.ops[1].u.slot_id].fp_offset +
+                              ((ins.op_count >= 3u) ? ins.ops[2].u.imm : 0);
+                emit_add_off(&out, dst, frame_base, off, RV32_SCRATCH_GP1, loc);
             } else if (ins.op == MI_LOAD_INARG) {
                 MPReg dst = ins.ops[0].u.preg;
-                MPReg base = need_frame ? RV32_FP_REG : RV32_SP;
-                emit_mem_at_off(&out, true, dst, base, ins.ops[1].u.imm, ins.width, RV32_SCRATCH_GP1, loc);
+                emit_mem_at_off(&out, true, dst, frame_base, frame_bias + ins.ops[1].u.imm,
+                                ins.width, true, RV32_SCRATCH_GP1, loc);
             } else if (ins.op == MI_STORE_OUTARG) {
                 MPReg src = ins.ops[0].u.preg;
                 MPReg sc = (src == RV32_SCRATCH_GP1) ? RV32_SCRATCH_GP2 : RV32_SCRATCH_GP1;
-                emit_mem_at_off(&out, false, src, RV32_SP, ins.ops[1].u.imm, ins.width, sc, loc);
+                emit_mem_at_off(&out, false, src, RV32_SP, ins.ops[1].u.imm, ins.width, false, sc, loc);
             } else if (ins.op == MI_CALL_ADJ_DOWN) {
                 if (mf->has_alloca_dyn) emit_sp_adj(&out, -ins.ops[0].u.imm, loc);
             } else if (ins.op == MI_CALL_ADJ_UP) {
@@ -163,22 +214,38 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                                  : (int64_t)mf->va_fixed_stack_bytes;
                 MPReg tmp = (ap == RV32_SCRATCH_GP0) ? RV32_SCRATCH_GP1 : RV32_SCRATCH_GP0;
                 emit_add_off(&out, tmp, RV32_FP_REG, va_off, tmp, loc);
-                emit_mem_at_off(&out, false, tmp, ap, 0, 8u, RV32_SCRATCH_GP2, loc);
+                emit_mem_at_off(&out, false, tmp, ap, 0, 8u, false, RV32_SCRATCH_GP2, loc);
             } else if (ins.op == MI_RV32_RET) {
                 if (need_frame) {
                     for (uint32_t i = 0u; i < n_cs_fp; ++i) {
-                        emit_mem_at_off(&out, true, cs_fp[i], RV32_FP_REG, cs_fp_off[i], 8u, RV32_SCRATCH_GP1, loc);
+                        emit_mem_at_off(&out, true, cs_fp[i], frame_base, frame_bias + cs_fp_off[i],
+                                        8u, true, RV32_SCRATCH_GP1, loc);
                     }
                     for (uint32_t i = 0u; i < n_cs_gp; ++i) {
-                        emit_mem_at_off(&out, true, cs_gp[i], RV32_FP_REG, cs_gp_off[i], 8u, RV32_SCRATCH_GP1, loc);
+                        emit_mem_at_off(&out, true, cs_gp[i], frame_base, frame_bias + cs_gp_off[i],
+                                        8u, true, RV32_SCRATCH_GP1, loc);
                     }
-                    emit_mem_at_off(&out, true, RV32_RA, RV32_FP_REG, ra_off, 8u, RV32_SCRATCH_GP1, loc);
-                    /* Load saved s0 BEFORE raising sp (RISC-V psABI forbids reading below sp). */
-                    PIR_VEC_PUSH(&out, minst_make_2(MI_RV32_MV, 8u, loc,
-                        mop_preg_def(RV32_SCRATCH_GP0), mop_preg_use(RV32_FP_REG)));
-                    emit_mem_at_off(&out, true, RV32_FP_REG, RV32_SCRATCH_GP0, s0_off, 8u, RV32_SCRATCH_GP1, loc);
-                    PIR_VEC_PUSH(&out, minst_make_2(MI_RV32_MV, 8u, loc,
-                        mop_preg_def(RV32_SP), mop_preg_use(RV32_SCRATCH_GP0)));
+                    if (need_ra) {
+                        emit_mem_at_off(&out, true, RV32_RA, frame_base, frame_bias + ra_off,
+                                        8u, true, RV32_SCRATCH_GP1, loc);
+                    }
+                    if (use_fp) {
+                        if (!mf->has_alloca_dyn) {
+                            emit_mem_at_off(&out, true, RV32_FP_REG, RV32_FP_REG, s0_off,
+                                            8u, true, RV32_SCRATCH_GP1, loc);
+                            emit_sp_adj(&out, (int64_t)total_frame, loc);
+                        } else {
+                            /* Load saved s0 BEFORE raising sp (RISC-V psABI forbids reading below sp). */
+                            PIR_VEC_PUSH(&out, minst_make_2(MI_RV32_MV, 8u, loc,
+                                mop_preg_def(RV32_SCRATCH_GP0), mop_preg_use(RV32_FP_REG)));
+                            emit_mem_at_off(&out, true, RV32_FP_REG, RV32_SCRATCH_GP0, s0_off,
+                                            8u, true, RV32_SCRATCH_GP1, loc);
+                            PIR_VEC_PUSH(&out, minst_make_2(MI_RV32_MV, 8u, loc,
+                                mop_preg_def(RV32_SP), mop_preg_use(RV32_SCRATCH_GP0)));
+                        }
+                    } else {
+                        emit_sp_adj(&out, (int64_t)total_frame, loc);
+                    }
                 }
                 PIR_VEC_PUSH(&out, ins);
             } else {

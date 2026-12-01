@@ -1079,6 +1079,8 @@ typedef enum {
     MI_T2_SYM_ADDR,         /* dst = sym (+ offset) via movw :lower16: / movt :upper16: */
     MI_T2_LD,               /* dst = *(T*)(base + disp) (width=1/2/4, is_signed) */
     MI_T2_ST,               /* *(T*)(base + disp) = src (width=1/2/4) */
+    MI_T2_LD_IDX,           /* dst = *(T*)(base + (idx << shift)) (width=1/2/4, is_signed) */
+    MI_T2_ST_IDX,           /* *(T*)(base + (idx << shift)) = src (width=1/2/4) */
     MI_T2_PUSH,             /* push.w {regmask} */
     MI_T2_POP,              /* pop.w  {regmask} */
     MI_T2_VPUSH,            /* vpush  {d_first .. d_first+cnt-1} */
@@ -1089,7 +1091,10 @@ typedef enum {
     MI_T2_ADD,
     MI_T2_ADDI,
     MI_T2_SUB,
+    MI_T2_NEG,              /* dst = -src (rsbs / rsb #0) */
     MI_T2_MUL,
+    MI_T2_MLA,              /* dst = a * b + acc (Thumb-2 / ARM32) */
+    MI_T2_MLS,              /* dst = acc - a * b (Thumb-2 / ARM32) */
     MI_T2_MUL_WIDE,         /* dst_lo, dst_hi, lhs, rhs (is_signed: smull/umull) */
     MI_T2_DIV,              /* dst, lhs, rhs (is_signed: sdiv/udiv) */
     MI_T2_AND,
@@ -1107,7 +1112,9 @@ typedef enum {
     MI_T2_EXT,              /* sxtb/uxtb/sxth/uxth (width=1/2, is_signed) */
     MI_T2_BITOP,            /* aux_id: 0=clz, 1=ctz, 2=bswap, 3=bitrev, 4=ctpop */
     MI_T2_CMP_SET,          /* dst = (lhs <cond> rhs) ? 1 : 0 via IT predication */
+    MI_T2_CMPI_SET,         /* dst = (lhs <cond> imm32) ? 1 : 0 via cmp/cmn + IT */
     MI_T2_SELECT,           /* dst = (cond != 0) ? tv : fv via ITE */
+    MI_T2_CMP_SELECT,       /* dst = (lhs <cond> rhs/imm) ? tv : fv (aux_id=MCond, <=3 GP uses) */
 
     /* ARM Thumb-2 VFPv5-D16 Floating-Point */
     MI_T2_VLD,              /* vldr.32 / vldr.64 */
@@ -1143,6 +1150,9 @@ typedef enum {
     /* ARM Thumb-2 Control Flow */
     MI_T2_B,                /* b.w target_blk */
     MI_T2_BC,               /* cmp lhs, rhs; b<cc>.w target_blk */
+    MI_T2_BCI,              /* cmp/cmn lhs, #imm; b<cc>.w target_blk */
+    MI_T2_FBC,              /* vcmp lhs, rhs; vmrs; b<cc>.w target_blk */
+    MI_T2_TST_BR,           /* tst lhs, rhs/#imm; beq/bne.w target_blk */
     MI_T2_BR_NZ,            /* cmp reg, #0; bne.w target_blk */
     MI_T2_BR_Z,             /* cmp reg, #0; beq.w target_blk */
     MI_T2_CALL,             /* bl sym */

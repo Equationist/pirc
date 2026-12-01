@@ -27,10 +27,63 @@ static const char *gp_name(MPReg r) {
     return pir_asm_arm32_gp_name(t2_reg_num(r));
 }
 
+static bool t2_is_lo(MPReg r) {
+    return t2_reg_num(r) <= 7u;
+}
+
 static MPReg pick_tmp(MPReg avoid1, MPReg avoid2) {
-    if (T2_R11 != avoid1 && T2_R11 != avoid2) return T2_R11;
     if (T2_R12 != avoid1 && T2_R12 != avoid2) return T2_R12;
+    if (T2_R11 != avoid1 && T2_R11 != avoid2) return T2_R11;
     return T2_R10;
+}
+
+static bool t2_is_mod_imm(uint32_t v) {
+    if (v <= 0xFFu) return true;
+    if ((v & 0xFF00FF00u) == 0u && (v & 0xFFu) == ((v >> 16u) & 0xFFu)) return true;
+    if ((v & 0x00FF00FFu) == 0u && ((v >> 8u) & 0xFFu) == ((v >> 24u) & 0xFFu)) return true;
+    uint32_t b = v & 0xFFu;
+    if (v == (b | (b << 8u) | (b << 16u) | (b << 24u))) return true;
+    uint32_t clz = 0u;
+    for (uint32_t bit = 31u; bit > 0u; --bit) {
+        if ((v & (UINT32_C(1) << bit)) != 0u) break;
+        clz++;
+    }
+    return clz <= 23u && (v & ~(UINT32_C(0xFF000000) >> clz)) == 0u;
+}
+
+static const char *t2_vfp_imm_str(uint64_t bits, bool is64) {
+    if (!is64) {
+        switch ((uint32_t)(bits & 0xFFFFFFFFu)) {
+            case 0x3F800000u: return "1.0";
+            case 0xBF800000u: return "-1.0";
+            case 0x40000000u: return "2.0";
+            case 0xC0000000u: return "-2.0";
+            case 0x3F000000u: return "0.5";
+            case 0xBF000000u: return "-0.5";
+            case 0x40400000u: return "3.0";
+            case 0xC0400000u: return "-3.0";
+            case 0x40800000u: return "4.0";
+            case 0xC0800000u: return "-4.0";
+            case 0x3E800000u: return "0.25";
+            case 0xBE800000u: return "-0.25";
+            default: return NULL;
+        }
+    }
+    switch (bits) {
+        case UINT64_C(0x3FF0000000000000): return "1.0";
+        case UINT64_C(0xBFF0000000000000): return "-1.0";
+        case UINT64_C(0x4000000000000000): return "2.0";
+        case UINT64_C(0xC000000000000000): return "-2.0";
+        case UINT64_C(0x3FE0000000000000): return "0.5";
+        case UINT64_C(0xBFE0000000000000): return "-0.5";
+        case UINT64_C(0x4008000000000000): return "3.0";
+        case UINT64_C(0xC008000000000000): return "-3.0";
+        case UINT64_C(0x4010000000000000): return "4.0";
+        case UINT64_C(0xC010000000000000): return "-4.0";
+        case UINT64_C(0x3FD0000000000000): return "0.25";
+        case UINT64_C(0xBFD0000000000000): return "-0.25";
+        default: return NULL;
+    }
 }
 
 static uint32_t redir_blk(const T2AsmCtx *ctx, uint32_t b) {
@@ -39,19 +92,35 @@ static uint32_t redir_blk(const T2AsmCtx *ctx, uint32_t b) {
 
 static void emit_li32(FILE *out, MPReg dst, uint32_t val) {
     const char *d = gp_name(dst);
+    if (val <= 255u && t2_is_lo(dst)) {
+        fprintf(out, "\tmovs %s, #%u\n", d, (unsigned)val);
+        return;
+    }
+    if (t2_is_mod_imm(val)) {
+        fprintf(out, "\tmov.w %s, #%u\n", d, (unsigned)val);
+        return;
+    }
+    if (t2_is_mod_imm(~val)) {
+        fprintf(out, "\tmvn.w %s, #%u\n", d, (unsigned)(~val));
+        return;
+    }
     uint16_t lo = (uint16_t)(val & 0xFFFFu);
     uint16_t hi = (uint16_t)((val >> 16u) & 0xFFFFu);
-    if (hi == 0u) {
-        if (lo <= 255u) {
-            fprintf(out, "\tmov.w %s, #%u\n", d, (unsigned)lo);
-        } else {
-            fprintf(out, "\tmovw %s, #%u\n", d, (unsigned)lo);
-        }
-    } else if (val >= 0xFFFFFF00u) {
-        fprintf(out, "\tmvn.w %s, #%u\n", d, (unsigned)(~val));
-    } else {
-        fprintf(out, "\tmovw %s, #%u\n", d, (unsigned)lo);
+    fprintf(out, "\tmovw %s, #%u\n", d, (unsigned)lo);
+    if (hi != 0u) {
         fprintf(out, "\tmovt %s, #%u\n", d, (unsigned)hi);
+    }
+}
+
+static void emit_cmp_imm32(FILE *out, MPReg lhs, uint32_t imm) {
+    if (t2_is_mod_imm(imm)) {
+        fprintf(out, "\tcmp %s, #%u\n", gp_name(lhs), (unsigned)imm);
+    } else if (imm != 0u && t2_is_mod_imm(0u - imm)) {
+        fprintf(out, "\tcmn.w %s, #%u\n", gp_name(lhs), (unsigned)(0u - imm));
+    } else {
+        MPReg tmp = pick_tmp(lhs, lhs);
+        emit_li32(out, tmp, imm);
+        fprintf(out, "\tcmp %s, %s\n", gp_name(lhs), gp_name(tmp));
     }
 }
 
@@ -61,6 +130,38 @@ static void emit_add_imm32(FILE *out, MPReg dst, MPReg src, int64_t imm) {
         if (dst != src) fprintf(out, "\tmov %s, %s\n", gp_name(dst), gp_name(src));
         return;
     }
+    if (dst == T2_SP && src == T2_SP) {
+        if (s32 > 0 && s32 <= 508 && (s32 & 3) == 0) {
+            fprintf(out, "\tadd sp, #%d\n", s32);
+            return;
+        }
+        if (s32 < 0 && s32 >= -508 && ((-s32) & 3) == 0) {
+            fprintf(out, "\tsub sp, #%d\n", -s32);
+            return;
+        }
+    }
+    if (src == T2_SP && t2_is_lo(dst) && s32 > 0 && s32 <= 1020 && (s32 & 3) == 0) {
+        fprintf(out, "\tadd %s, sp, #%d\n", gp_name(dst), s32);
+        return;
+    }
+    if (t2_is_lo(dst) && t2_is_lo(src)) {
+        if (s32 > 0 && s32 <= 7) {
+            fprintf(out, "\tadds %s, %s, #%d\n", gp_name(dst), gp_name(src), s32);
+            return;
+        }
+        if (s32 < 0 && s32 >= -7) {
+            fprintf(out, "\tsubs %s, %s, #%d\n", gp_name(dst), gp_name(src), -s32);
+            return;
+        }
+        if (dst == src && s32 > 0 && s32 <= 255) {
+            fprintf(out, "\tadds %s, #%d\n", gp_name(dst), s32);
+            return;
+        }
+        if (dst == src && s32 < 0 && s32 >= -255) {
+            fprintf(out, "\tsubs %s, #%d\n", gp_name(dst), -s32);
+            return;
+        }
+    }
     if (s32 > 0 && s32 <= 4095) {
         fprintf(out, "\taddw %s, %s, #%d\n", gp_name(dst), gp_name(src), s32);
         return;
@@ -68,6 +169,17 @@ static void emit_add_imm32(FILE *out, MPReg dst, MPReg src, int64_t imm) {
     if (s32 < 0 && s32 >= -4095) {
         fprintf(out, "\tsubw %s, %s, #%d\n", gp_name(dst), gp_name(src), -s32);
         return;
+    }
+    if (s32 > 0 && t2_is_mod_imm((uint32_t)s32)) {
+        fprintf(out, "\tadd.w %s, %s, #%u\n", gp_name(dst), gp_name(src), (unsigned)(uint32_t)s32);
+        return;
+    }
+    if (s32 < 0) {
+        uint32_t mag = (uint32_t)(-(int64_t)s32);
+        if (t2_is_mod_imm(mag)) {
+            fprintf(out, "\tsub.w %s, %s, #%u\n", gp_name(dst), gp_name(src), (unsigned)mag);
+            return;
+        }
     }
     if (dst != src && dst != T2_SP) {
         emit_li32(out, dst, (uint32_t)s32);
@@ -153,17 +265,48 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             return;
         }
 
-        case MI_T2_PUSH:
-            fputs("\tpush.w ", out);
-            pir_asm_arm32_emit_reg_list(out, (uint32_t)ins->ops[0].u.imm);
-            fputc('\n', out);
+        case MI_T2_LD_IDX: {
+            MPReg dst = ins->ops[0].u.preg, base = ins->ops[1].u.preg, idx = ins->ops[2].u.preg;
+            uint32_t sh = (uint32_t)ins->ops[3].u.imm;
+            const char *mn = (ins->width == 1u) ? (ins->is_signed ? "ldrsb" : "ldrb")
+                           : (ins->width == 2u) ? (ins->is_signed ? "ldrsh" : "ldrh")
+                                                : "ldr";
+            if (sh == 0u) {
+                fprintf(out, "\t%s %s, [%s, %s]\n", mn, gp_name(dst), gp_name(base), gp_name(idx));
+            } else {
+                fprintf(out, "\t%s.w %s, [%s, %s, lsl #%u]\n", mn, gp_name(dst), gp_name(base), gp_name(idx), sh);
+            }
             return;
+        }
 
-        case MI_T2_POP:
-            fputs("\tpop.w ", out);
-            pir_asm_arm32_emit_reg_list(out, (uint32_t)ins->ops[0].u.imm);
+        case MI_T2_ST_IDX: {
+            MPReg src = ins->ops[0].u.preg, base = ins->ops[1].u.preg, idx = ins->ops[2].u.preg;
+            uint32_t sh = (uint32_t)ins->ops[3].u.imm;
+            const char *mn = (ins->width == 1u) ? "strb"
+                           : (ins->width == 2u) ? "strh" : "str";
+            if (sh == 0u) {
+                fprintf(out, "\t%s %s, [%s, %s]\n", mn, gp_name(src), gp_name(base), gp_name(idx));
+            } else {
+                fprintf(out, "\t%s.w %s, [%s, %s, lsl #%u]\n", mn, gp_name(src), gp_name(base), gp_name(idx), sh);
+            }
+            return;
+        }
+
+        case MI_T2_PUSH: {
+            uint32_t mask = (uint32_t)ins->ops[0].u.imm;
+            fputs(((mask & ~0x40FFu) == 0u) ? "\tpush " : "\tpush.w ", out);
+            pir_asm_arm32_emit_reg_list(out, mask);
             fputc('\n', out);
             return;
+        }
+
+        case MI_T2_POP: {
+            uint32_t mask = (uint32_t)ins->ops[0].u.imm;
+            fputs(((mask & ~0x80FFu) == 0u) ? "\tpop " : "\tpop.w ", out);
+            pir_asm_arm32_emit_reg_list(out, mask);
+            fputc('\n', out);
+            return;
+        }
 
         case MI_T2_VPUSH:
         case MI_T2_VPOP: {
@@ -179,23 +322,65 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             emit_add_imm32(out, T2_SP, T2_SP, ins->ops[0].u.imm);
             return;
 
-        case MI_T2_ADD:
-            fprintf(out, "\tadd.w %s, %s, %s\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
+        case MI_T2_ADD: {
+            MPReg d = ins->ops[0].u.preg, a = ins->ops[1].u.preg, b = ins->ops[2].u.preg;
+            if (t2_is_lo(d) && t2_is_lo(a) && t2_is_lo(b)) {
+                fprintf(out, "\tadds %s, %s, %s\n", gp_name(d), gp_name(a), gp_name(b));
+            } else if (d == a && d != T2_SP && b != T2_SP) {
+                fprintf(out, "\tadd %s, %s\n", gp_name(d), gp_name(b));
+            } else if (d == b && d != T2_SP && a != T2_SP) {
+                fprintf(out, "\tadd %s, %s\n", gp_name(d), gp_name(a));
+            } else {
+                fprintf(out, "\tadd.w %s, %s, %s\n", gp_name(d), gp_name(a), gp_name(b));
+            }
             return;
+        }
 
         case MI_T2_ADDI:
             emit_add_imm32(out, ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.imm);
             return;
 
-        case MI_T2_SUB:
-            fprintf(out, "\tsub.w %s, %s, %s\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
+        case MI_T2_SUB: {
+            MPReg d = ins->ops[0].u.preg, a = ins->ops[1].u.preg, b = ins->ops[2].u.preg;
+            if (t2_is_lo(d) && t2_is_lo(a) && t2_is_lo(b)) {
+                fprintf(out, "\tsubs %s, %s, %s\n", gp_name(d), gp_name(a), gp_name(b));
+            } else {
+                fprintf(out, "\tsub.w %s, %s, %s\n", gp_name(d), gp_name(a), gp_name(b));
+            }
+            return;
+        }
+
+        case MI_T2_NEG: {
+            MPReg d = ins->ops[0].u.preg, s = ins->ops[1].u.preg;
+            if (t2_is_lo(d) && t2_is_lo(s)) {
+                fprintf(out, "\trsbs %s, %s, #0\n", gp_name(d), gp_name(s));
+            } else {
+                fprintf(out, "\trsb.w %s, %s, #0\n", gp_name(d), gp_name(s));
+            }
+            return;
+        }
+
+        case MI_T2_MUL: {
+            MPReg d = ins->ops[0].u.preg, a = ins->ops[1].u.preg, b = ins->ops[2].u.preg;
+            if (t2_is_lo(d) && t2_is_lo(a) && t2_is_lo(b) && (d == a || d == b)) {
+                MPReg other = (d == a) ? b : a;
+                fprintf(out, "\tmuls %s, %s, %s\n", gp_name(d), gp_name(other), gp_name(d));
+            } else {
+                fprintf(out, "\tmul %s, %s, %s\n", gp_name(d), gp_name(a), gp_name(b));
+            }
+            return;
+        }
+
+        case MI_T2_MLA:
+            fprintf(out, "\tmla %s, %s, %s, %s\n",
+                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg),
+                    gp_name(ins->ops[2].u.preg), gp_name(ins->ops[3].u.preg));
             return;
 
-        case MI_T2_MUL:
-            fprintf(out, "\tmul %s, %s, %s\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
+        case MI_T2_MLS:
+            fprintf(out, "\tmls %s, %s, %s, %s\n",
+                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg),
+                    gp_name(ins->ops[2].u.preg), gp_name(ins->ops[3].u.preg));
             return;
 
         case MI_T2_MUL_WIDE: {
@@ -222,51 +407,96 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             return;
 
         case MI_T2_AND:
-            fprintf(out, "\tand.w %s, %s, %s\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-
         case MI_T2_OR:
-            fprintf(out, "\torr.w %s, %s, %s\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
+        case MI_T2_XOR: {
+            MPReg d = ins->ops[0].u.preg, a = ins->ops[1].u.preg, b = ins->ops[2].u.preg;
+            if (t2_is_lo(d) && t2_is_lo(a) && t2_is_lo(b) && (d == a || d == b)) {
+                MPReg other = (d == a) ? b : a;
+                const char *mn = (ins->op == MI_T2_AND) ? "ands"
+                               : (ins->op == MI_T2_OR)  ? "orrs" : "eors";
+                fprintf(out, "\t%s %s, %s\n", mn, gp_name(d), gp_name(other));
+            } else {
+                const char *mn = (ins->op == MI_T2_AND) ? "and.w"
+                               : (ins->op == MI_T2_OR)  ? "orr.w" : "eor.w";
+                fprintf(out, "\t%s %s, %s, %s\n", mn, gp_name(d), gp_name(a), gp_name(b));
+            }
             return;
-
-        case MI_T2_XOR:
-            fprintf(out, "\teor.w %s, %s, %s\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
+        }
 
         case MI_T2_ANDI:
         case MI_T2_ORI:
         case MI_T2_XORI: {
             MPReg d = ins->ops[0].u.preg, s = ins->ops[1].u.preg;
             uint32_t imm = (uint32_t)ins->ops[2].u.imm;
+            if (ins->op == MI_T2_ANDI) {
+                if (imm == 0xFFu) {
+                    fprintf(out, "\t%s %s, %s\n", (t2_is_lo(d) && t2_is_lo(s)) ? "uxtb" : "uxtb.w",
+                            gp_name(d), gp_name(s));
+                    return;
+                }
+                if (imm == 0xFFFFu) {
+                    fprintf(out, "\t%s %s, %s\n", (t2_is_lo(d) && t2_is_lo(s)) ? "uxth" : "uxth.w",
+                            gp_name(d), gp_name(s));
+                    return;
+                }
+                if (t2_is_mod_imm(imm)) {
+                    fprintf(out, "\tand.w %s, %s, #%u\n", gp_name(d), gp_name(s), (unsigned)imm);
+                    return;
+                }
+                if (t2_is_mod_imm(~imm)) {
+                    fprintf(out, "\tbic.w %s, %s, #%u\n", gp_name(d), gp_name(s), (unsigned)(~imm));
+                    return;
+                }
+                if (imm > 0u && imm != 0xFFFFFFFFu && (imm & (imm + 1u)) == 0u) {
+                    uint32_t w = 0u;
+                    uint32_t t = imm;
+                    while (t != 0u) { w++; t >>= 1u; }
+                    fprintf(out, "\tubfx %s, %s, #0, #%u\n", gp_name(d), gp_name(s), w);
+                    return;
+                }
+            } else if (ins->op == MI_T2_ORI) {
+                if (t2_is_mod_imm(imm)) {
+                    fprintf(out, "\torr.w %s, %s, #%u\n", gp_name(d), gp_name(s), (unsigned)imm);
+                    return;
+                }
+                if (t2_is_mod_imm(~imm)) {
+                    fprintf(out, "\torn.w %s, %s, #%u\n", gp_name(d), gp_name(s), (unsigned)(~imm));
+                    return;
+                }
+            } else { /* MI_T2_XORI */
+                if (imm == 0xFFFFFFFFu) {
+                    fprintf(out, "\t%s %s, %s\n", (t2_is_lo(d) && t2_is_lo(s)) ? "mvns" : "mvn.w",
+                            gp_name(d), gp_name(s));
+                    return;
+                }
+                if (t2_is_mod_imm(imm)) {
+                    fprintf(out, "\teor.w %s, %s, #%u\n", gp_name(d), gp_name(s), (unsigned)imm);
+                    return;
+                }
+            }
             const char *mn = (ins->op == MI_T2_ANDI) ? "and.w"
                            : (ins->op == MI_T2_ORI)  ? "orr.w" : "eor.w";
-            if (imm <= 255u) {
-                fprintf(out, "\t%s %s, %s, #%u\n", mn, gp_name(d), gp_name(s), (unsigned)imm);
-            } else {
-                MPReg tmp = pick_tmp(d, s);
-                emit_li32(out, tmp, imm);
-                fprintf(out, "\t%s %s, %s, %s\n", mn, gp_name(d), gp_name(s), gp_name(tmp));
-            }
+            MPReg tmp = pick_tmp(d, s);
+            emit_li32(out, tmp, imm);
+            fprintf(out, "\t%s %s, %s, %s\n", mn, gp_name(d), gp_name(s), gp_name(tmp));
             return;
         }
 
         case MI_T2_SHL:
-            fprintf(out, "\tlsl.w %s, %s, %s\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-
         case MI_T2_LSR:
-            fprintf(out, "\tlsr.w %s, %s, %s\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
+        case MI_T2_ASR: {
+            MPReg d = ins->ops[0].u.preg, a = ins->ops[1].u.preg, b = ins->ops[2].u.preg;
+            if (d == a && t2_is_lo(d) && t2_is_lo(b)) {
+                const char *mn = (ins->op == MI_T2_SHL) ? "lsls"
+                               : (ins->op == MI_T2_LSR) ? "lsrs" : "asrs";
+                fprintf(out, "\t%s %s, %s\n", mn, gp_name(d), gp_name(b));
+            } else {
+                const char *mn = (ins->op == MI_T2_SHL) ? "lsl.w"
+                               : (ins->op == MI_T2_LSR) ? "lsr.w" : "asr.w";
+                fprintf(out, "\t%s %s, %s, %s\n", mn, gp_name(d), gp_name(a), gp_name(b));
+            }
             return;
-
-        case MI_T2_ASR:
-            fprintf(out, "\tasr.w %s, %s, %s\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
+        }
 
         case MI_T2_SHLI:
         case MI_T2_LSRI:
@@ -275,6 +505,10 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             MPReg d = ins->ops[0].u.preg, s = ins->ops[1].u.preg;
             if (sh == 0u) {
                 if (d != s) fprintf(out, "\tmov %s, %s\n", gp_name(d), gp_name(s));
+            } else if (t2_is_lo(d) && t2_is_lo(s)) {
+                const char *mn = (ins->op == MI_T2_SHLI) ? "lsls"
+                               : (ins->op == MI_T2_LSRI) ? "lsrs" : "asrs";
+                fprintf(out, "\t%s %s, %s, #%u\n", mn, gp_name(d), gp_name(s), sh);
             } else {
                 const char *mn = (ins->op == MI_T2_SHLI) ? "lsl.w"
                                : (ins->op == MI_T2_LSRI) ? "lsr.w" : "asr.w";
@@ -284,9 +518,12 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_T2_EXT: {
-            const char *mn = (ins->width == 1u) ? (ins->is_signed ? "sxtb.w" : "uxtb.w")
-                                                : (ins->is_signed ? "sxth.w" : "uxth.w");
-            fprintf(out, "\t%s %s, %s\n", mn, gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg));
+            MPReg d = ins->ops[0].u.preg, s = ins->ops[1].u.preg;
+            bool nar = t2_is_lo(d) && t2_is_lo(s);
+            const char *mn = (ins->width == 1u)
+                             ? (ins->is_signed ? (nar ? "sxtb" : "sxtb.w") : (nar ? "uxtb" : "uxtb.w"))
+                             : (ins->is_signed ? (nar ? "sxth" : "sxth.w") : (nar ? "uxth" : "uxth.w"));
+            fprintf(out, "\t%s %s, %s\n", mn, gp_name(d), gp_name(s));
             return;
         }
 
@@ -345,25 +582,78 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_T2_CMP_SET: {
-            const char *d = gp_name(ins->ops[0].u.preg);
+            MPReg dr = ins->ops[0].u.preg;
+            const char *d = gp_name(dr);
+            const char *suf = t2_is_lo(dr) ? "" : ".w";
             MCond cc = ins->ops[3].u.cond;
             MCond inv = pir_asm_invert_cond(cc);
             fprintf(out, "\tcmp %s, %s\n", gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
             fprintf(out, "\tite %s\n", pir_asm_arm32_cond_str(cc));
-            fprintf(out, "\tmov%s.w %s, #1\n", pir_asm_arm32_cond_str(cc), d);
-            fprintf(out, "\tmov%s.w %s, #0\n", pir_asm_arm32_cond_str(inv), d);
+            fprintf(out, "\tmov%s%s %s, #1\n", pir_asm_arm32_cond_str(cc), suf, d);
+            fprintf(out, "\tmov%s%s %s, #0\n", pir_asm_arm32_cond_str(inv), suf, d);
+            return;
+        }
+
+        case MI_T2_CMPI_SET: {
+            MPReg dr = ins->ops[0].u.preg;
+            const char *d = gp_name(dr);
+            const char *suf = t2_is_lo(dr) ? "" : ".w";
+            MCond cc = ins->ops[3].u.cond;
+            MCond inv = pir_asm_invert_cond(cc);
+            emit_cmp_imm32(out, ins->ops[1].u.preg, (uint32_t)ins->ops[2].u.imm);
+            fprintf(out, "\tite %s\n", pir_asm_arm32_cond_str(cc));
+            fprintf(out, "\tmov%s%s %s, #1\n", pir_asm_arm32_cond_str(cc), suf, d);
+            fprintf(out, "\tmov%s%s %s, #0\n", pir_asm_arm32_cond_str(inv), suf, d);
             return;
         }
 
         case MI_T2_SELECT: {
-            const char *d = gp_name(ins->ops[0].u.preg);
+            MPReg dr = ins->ops[0].u.preg, tr = ins->ops[2].u.preg, fr = ins->ops[3].u.preg;
+            const char *d = gp_name(dr);
             const char *c = gp_name(ins->ops[1].u.preg);
-            const char *tv = gp_name(ins->ops[2].u.preg);
-            const char *fv = gp_name(ins->ops[3].u.preg);
+            const char *tv = gp_name(tr);
+            const char *fv = gp_name(fr);
+            if (tr == fr) {
+                if (dr != tr) fprintf(out, "\tmov %s, %s\n", d, tv);
+                return;
+            }
             fprintf(out, "\tcmp %s, #0\n", c);
-            fprintf(out, "\tite ne\n");
-            fprintf(out, "\tmovne %s, %s\n", d, tv);
-            fprintf(out, "\tmoveq %s, %s\n", d, fv);
+            if (dr == tr) {
+                fprintf(out, "\tit eq\n\tmoveq %s, %s\n", d, fv);
+            } else if (dr == fr) {
+                fprintf(out, "\tit ne\n\tmovne %s, %s\n", d, tv);
+            } else {
+                fprintf(out, "\tite ne\n\tmovne %s, %s\n\tmoveq %s, %s\n", d, tv, d, fv);
+            }
+            return;
+        }
+
+        case MI_T2_CMP_SELECT: {
+            MPReg dr = ins->ops[0].u.preg, lhs = ins->ops[1].u.preg;
+            MPReg tr = ins->ops[3].u.preg, fr = ins->ops[4].u.preg;
+            MCond cc = (MCond)ins->aux_id;
+            MCond inv = pir_asm_invert_cond(cc);
+            if (tr == fr) {
+                if (dr != tr) fprintf(out, "\tmov %s, %s\n", gp_name(dr), gp_name(tr));
+                return;
+            }
+            if (ins->ops[2].kind == MOP_IMM) {
+                emit_cmp_imm32(out, lhs, (uint32_t)ins->ops[2].u.imm);
+            } else {
+                fprintf(out, "\tcmp %s, %s\n", gp_name(lhs), gp_name(ins->ops[2].u.preg));
+            }
+            if (dr == tr) {
+                fprintf(out, "\tit %s\n\tmov%s %s, %s\n",
+                        pir_asm_arm32_cond_str(inv), pir_asm_arm32_cond_str(inv), gp_name(dr), gp_name(fr));
+            } else if (dr == fr) {
+                fprintf(out, "\tit %s\n\tmov%s %s, %s\n",
+                        pir_asm_arm32_cond_str(cc), pir_asm_arm32_cond_str(cc), gp_name(dr), gp_name(tr));
+            } else {
+                fprintf(out, "\tite %s\n\tmov%s %s, %s\n\tmov%s %s, %s\n",
+                        pir_asm_arm32_cond_str(cc),
+                        pir_asm_arm32_cond_str(cc), gp_name(dr), gp_name(tr),
+                        pir_asm_arm32_cond_str(inv), gp_name(dr), gp_name(fr));
+            }
             return;
         }
 
@@ -415,6 +705,12 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         case MI_T2_LOAD_IMM_FP: {
             MPReg d = ins->ops[0].u.preg;
             uint64_t bits = (uint64_t)ins->ops[1].u.imm;
+            const char *vimm = t2_vfp_imm_str(bits, ins->width == 8u);
+            if (vimm) {
+                if (ins->width == 8u) fprintf(out, "\tvmov.f64 d%u, #%s\n", t2_reg_num(d), vimm);
+                else                  fprintf(out, "\tvmov.f32 s%u, #%s\n", t2_s_lo(d), vimm);
+                return;
+            }
             if (ins->width == 8u) {
                 emit_li32(out, T2_R12, (uint32_t)(bits & 0xFFFFFFFFu));
                 emit_li32(out, T2_R11, (uint32_t)((bits >> 32u) & 0xFFFFFFFFu));
@@ -562,14 +858,31 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         case MI_T2_FSELECT: {
             MPReg d = ins->ops[0].u.preg, c = ins->ops[1].u.preg;
             MPReg tv = ins->ops[2].u.preg, fv = ins->ops[3].u.preg;
+            if (tv == fv) {
+                if (d != tv) {
+                    if (ins->width == 8u) fprintf(out, "\tvmov.f64 d%u, d%u\n", t2_reg_num(d), t2_reg_num(tv));
+                    else                  fprintf(out, "\tvmov.f32 s%u, s%u\n", t2_s_lo(d), t2_s_lo(tv));
+                }
+                return;
+            }
             fprintf(out, "\tcmp %s, #0\n", gp_name(c));
-            fprintf(out, "\tite ne\n");
-            if (ins->width == 8u) {
-                fprintf(out, "\tvmovne.f64 d%u, d%u\n", t2_reg_num(d), t2_reg_num(tv));
-                fprintf(out, "\tvmoveq.f64 d%u, d%u\n", t2_reg_num(d), t2_reg_num(fv));
+            if (d == tv) {
+                fprintf(out, "\tit eq\n");
+                if (ins->width == 8u) fprintf(out, "\tvmoveq.f64 d%u, d%u\n", t2_reg_num(d), t2_reg_num(fv));
+                else                  fprintf(out, "\tvmoveq.f32 s%u, s%u\n", t2_s_lo(d), t2_s_lo(fv));
+            } else if (d == fv) {
+                fprintf(out, "\tit ne\n");
+                if (ins->width == 8u) fprintf(out, "\tvmovne.f64 d%u, d%u\n", t2_reg_num(d), t2_reg_num(tv));
+                else                  fprintf(out, "\tvmovne.f32 s%u, s%u\n", t2_s_lo(d), t2_s_lo(tv));
             } else {
-                fprintf(out, "\tvmovne.f32 s%u, s%u\n", t2_s_lo(d), t2_s_lo(tv));
-                fprintf(out, "\tvmoveq.f32 s%u, s%u\n", t2_s_lo(d), t2_s_lo(fv));
+                fprintf(out, "\tite ne\n");
+                if (ins->width == 8u) {
+                    fprintf(out, "\tvmovne.f64 d%u, d%u\n", t2_reg_num(d), t2_reg_num(tv));
+                    fprintf(out, "\tvmoveq.f64 d%u, d%u\n", t2_reg_num(d), t2_reg_num(fv));
+                } else {
+                    fprintf(out, "\tvmovne.f32 s%u, s%u\n", t2_s_lo(d), t2_s_lo(tv));
+                    fprintf(out, "\tvmoveq.f32 s%u, s%u\n", t2_s_lo(d), t2_s_lo(fv));
+                }
             }
             return;
         }
@@ -650,6 +963,51 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         case MI_T2_BC: {
             MCond cc = ins->ops[2].u.cond;
             fprintf(out, "\tcmp %s, %s\n", gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg));
+            fprintf(out, "\tb%s.w %sF%u_B%u\n", pir_asm_arm32_cond_str(cc), lp, mf->fn_index,
+                    redir_blk(ctx, ins->ops[3].u.block_id));
+            return;
+        }
+
+        case MI_T2_BCI: {
+            MCond cc = ins->ops[2].u.cond;
+            emit_cmp_imm32(out, ins->ops[0].u.preg, (uint32_t)ins->ops[1].u.imm);
+            fprintf(out, "\tb%s.w %sF%u_B%u\n", pir_asm_arm32_cond_str(cc), lp, mf->fn_index,
+                    redir_blk(ctx, ins->ops[3].u.block_id));
+            return;
+        }
+
+        case MI_T2_FBC: {
+            MCond cc = ins->ops[2].u.cond;
+            if (ins->width == 8u) {
+                fprintf(out, "\tvcmp.f64 d%u, d%u\n",
+                        t2_reg_num(ins->ops[0].u.preg), t2_reg_num(ins->ops[1].u.preg));
+            } else {
+                fprintf(out, "\tvcmp.f32 s%u, s%u\n",
+                        t2_s_lo(ins->ops[0].u.preg), t2_s_lo(ins->ops[1].u.preg));
+            }
+            fprintf(out, "\tvmrs APSR_nzcv, FPSCR\n");
+            fprintf(out, "\tb%s.w %sF%u_B%u\n", pir_asm_arm32_cond_str(cc), lp, mf->fn_index,
+                    redir_blk(ctx, ins->ops[3].u.block_id));
+            return;
+        }
+
+        case MI_T2_TST_BR: {
+            MPReg lhs = ins->ops[0].u.preg;
+            MCond cc = ins->ops[2].u.cond;
+            if (ins->ops[1].kind == MOP_IMM) {
+                uint32_t imm = (uint32_t)ins->ops[1].u.imm;
+                if (t2_is_mod_imm(imm)) {
+                    fprintf(out, "\ttst.w %s, #%u\n", gp_name(lhs), (unsigned)imm);
+                } else {
+                    MPReg tmp = pick_tmp(lhs, lhs);
+                    emit_li32(out, tmp, imm);
+                    fprintf(out, "\ttst.w %s, %s\n", gp_name(lhs), gp_name(tmp));
+                }
+            } else {
+                MPReg rhs = ins->ops[1].u.preg;
+                fprintf(out, "\t%s %s, %s\n", (t2_is_lo(lhs) && t2_is_lo(rhs)) ? "tst" : "tst.w",
+                        gp_name(lhs), gp_name(rhs));
+            }
             fprintf(out, "\tb%s.w %sF%u_B%u\n", pir_asm_arm32_cond_str(cc), lp, mf->fn_index,
                     redir_blk(ctx, ins->ops[3].u.block_id));
             return;

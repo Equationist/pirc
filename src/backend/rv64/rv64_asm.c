@@ -261,8 +261,10 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             return;
 
         case MI_RV32_FMV_RR:
-            fprintf(out, "\t%s %s, %s\n", (ins->width == 4u) ? "fmv.s" : "fmv.d",
-                    fp_name(ins->ops[0].u.preg), fp_name(ins->ops[1].u.preg));
+            if (ins->ops[0].u.preg != ins->ops[1].u.preg) {
+                fprintf(out, "\t%s %s, %s\n", (ins->width == 4u) ? "fmv.s" : "fmv.d",
+                        fp_name(ins->ops[0].u.preg), fp_name(ins->ops[1].u.preg));
+            }
             return;
 
         case MI_RV32_FMV_W_X:
@@ -336,7 +338,14 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_RV32_FENCE:
-            fprintf(out, "\tfence rw, rw\n");
+            switch ((PirMemOrder)ins->aux_id) {
+                case PIR_ORDER_ACQUIRE: fputs("\tfence r, rw\n", out); break;
+                case PIR_ORDER_RELEASE: fputs("\tfence rw, w\n", out); break;
+                case PIR_ORDER_RELAXED: break;
+                case PIR_ORDER_NONE:
+                case PIR_ORDER_ACQ_REL:
+                case PIR_ORDER_SEQ_CST: fputs("\tfence rw, rw\n", out); break;
+            }
             return;
 
         case MI_RV32_ATOMIC_RMW: {
@@ -556,15 +565,21 @@ static bool rv64_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            MOpcode op = blk->insts.data[j].op;
+            const MInst *ins = &blk->insts.data[j];
+            MOpcode op = ins->op;
             if (op == MI_RV32_ATOMIC_RMW || op == MI_RV32_ATOMIC_CAS) total_words += 32u;
             else if (op == MI_RV32_SWITCH_TBL) total_words += 12u;
-            else if (op == MI_RV32_LI) total_words += 8u;
-            else if (op == MI_RV32_TLS_ADDR || op == MI_RV32_SYM_ADDR) total_words += 4u;
-            else total_words += 2u;
+            else if (op == MI_RV32_LI) {
+                int64_t v = ins->ops[1].u.imm;
+                if (v >= -2048 && v <= 2047) total_words += 1u;
+                else if (v >= INT32_MIN && v <= INT32_MAX) total_words += 2u;
+                else total_words += 6u;
+            } else if (op == MI_RV32_TLS_ADDR || op == MI_RV32_SYM_ADDR) total_words += 3u;
+            else if (op == MI_RV32_CALL) total_words += 2u;
+            else total_words += 1u;
         }
     }
-    ctx->need_branch_relax = (total_words > 750u);
+    ctx->need_branch_relax = (total_words > 900u);
 
     uint32_t *blk_redir = NULL;
     bool     *blk_skip  = NULL;

@@ -582,7 +582,7 @@ static const ArchRegDesc DESC_THUMB2 = {
     REG_RANGE(0, 15) | REG_RANGE(32, 47),
     { T2_SCRATCH_GP0, T2_SCRATCH_GP1, T2_SCRATCH_GP2 }, 3u,
     { T2_SCRATCH_FP0, T2_SCRATCH_FP1, T2_SCRATCH_FP2 },
-    T2_SCRATCH_GP1, T2_SCRATCH_GP0, T2_SCRATCH_GP2, T2_SCRATCH_FP2, T2_SCRATCH_FP1,
+    T2_SCRATCH_GP0, T2_SCRATCH_GP1, T2_SCRATCH_GP2, T2_SCRATCH_FP2, T2_SCRATCH_FP1,
     IMM_LOAD_OP_SEXT32, MI_T2_LI, FP_IMM_DIRECT, MI_T2_LOAD_IMM_FP, MI_NOP,
     4u, 0u, false
 };
@@ -595,7 +595,7 @@ static const ArchRegDesc DESC_THUMB1 = {
     REG_RANGE(0, 15),
     { T2_SCRATCH_GP0, T2_SCRATCH_GP1, T2_SCRATCH_GP2 }, 3u,
     { MREG_NONE, MREG_NONE, MREG_NONE },
-    T2_SCRATCH_GP1, T2_SCRATCH_GP0, T2_SCRATCH_GP2, MREG_NONE, MREG_NONE,
+    T2_SCRATCH_GP0, T2_SCRATCH_GP1, T2_SCRATCH_GP2, MREG_NONE, MREG_NONE,
     IMM_LOAD_OP_SEXT32, MI_T2_LI, FP_IMM_DIRECT, MI_T2_LOAD_IMM_FP, MI_NOP,
     4u, 0u, false
 };
@@ -1722,7 +1722,8 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
             }
             /* Skip the original defining instruction of a spilled rematerializable vreg. */
             if ((ins.op == MI_A64_MOVZ || ins.op == MI_A64_MOVN || ins.op == MI_FRAME_ADDR ||
-                 ins.op == MI_X64_MOV_RI || ins.op == MI_X64_SYM_ADDR || ins.op == MI_X64_MOVX_RI) &&
+                 ins.op == MI_X64_MOV_RI || ins.op == MI_X64_SYM_ADDR || ins.op == MI_X64_MOVX_RI ||
+                 ins.op == MI_RV32_LI || ins.op == MI_T2_LI) &&
                 ins.op_count >= 2u && ins.ops[0].kind == MOP_VREG &&
                 ins.ops[0].is_def && !ins.ops[0].is_use) {
                 MVReg dv = ins.ops[0].u.vreg;
@@ -2056,6 +2057,125 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
             }
         }
 
+        /* Intra-block spill-slot store-to-reload forwarding for RV32/RV64/LA64/Thumb2/ARM32/Thumb1. */
+        if (mf->target && (mf->target->arch == PIR_ARCH_RV32 || mf->target->arch == PIR_ARCH_RV64 ||
+                           mf->target->arch == PIR_ARCH_LOONGARCH64 ||
+                           mf->target->arch == PIR_ARCH_THUMB2 || mf->target->arch == PIR_ARCH_ARM32 ||
+                           mf->target->arch == PIR_ARCH_THUMB1)) {
+            struct { bool valid; uint32_t slot_id; MPReg reg; uint8_t width; } sc[2];
+            memset(sc, 0, sizeof(sc));
+            uint32_t sc_next = 0u;
+            for (uint32_t i = 0u; i < out.len; ++i) {
+                MInst *mi = &out.data[i];
+                if (mi->op == MI_LOAD_SLOT && mi->op_count == 2u && !mi->is_signed &&
+                    mi->ops[0].kind == MOP_PREG && mi->ops[1].kind == MOP_SLOT &&
+                    mi->ops[1].u.slot_id < mf->slots.len &&
+                    mf->slots.data[mi->ops[1].u.slot_id].is_spill) {
+                    uint32_t sid = mi->ops[1].u.slot_id;
+                    MPReg dst = mi->ops[0].u.preg;
+                    bool hit = false;
+                    for (uint32_t e = 0u; e < 2u; ++e) {
+                        if (sc[e].valid && sc[e].slot_id == sid && sc[e].width == mi->width) {
+                            if (sc[e].reg == dst) {
+                                mi->op = MI_NOP;
+                                mi->op_count = 0u;
+                            } else if ((dst >= 32u) == (sc[e].reg >= 32u)) {
+                                MPReg src = sc[e].reg;
+                                *mi = minst_make_2(MI_COPY, mi->width, mi->loc_idx,
+                                    mop_preg_def(dst), mop_preg_use(src));
+                                for (uint32_t u = 0u; u < 2u; ++u) {
+                                    if (sc[u].valid && sc[u].reg == dst) sc[u].valid = false;
+                                }
+                            }
+                            hit = true;
+                            break;
+                        }
+                    }
+                    if (hit) continue;
+                    /* Large-offset MI_LOAD_SLOT in frame lowering may clobber GP scratches. */
+                    for (uint32_t u = 0u; u < 2u; ++u) {
+                        if (sc[u].valid &&
+                            (sc[u].reg == dst || sc[u].reg == GP_SCRATCH[0] ||
+                             sc[u].reg == GP_SCRATCH[1] || sc[u].reg == GP_SCRATCH[2])) {
+                            sc[u].valid = false;
+                        }
+                    }
+                    sc[sc_next].valid   = true;
+                    sc[sc_next].slot_id = sid;
+                    sc[sc_next].reg     = dst;
+                    sc[sc_next].width   = mi->width;
+                    sc_next ^= 1u;
+                    continue;
+                }
+                if (mi->op == MI_STORE_SLOT && mi->op_count == 2u &&
+                    mi->ops[0].kind == MOP_PREG && mi->ops[1].kind == MOP_SLOT &&
+                    mi->ops[1].u.slot_id < mf->slots.len &&
+                    mf->slots.data[mi->ops[1].u.slot_id].is_spill) {
+                    uint32_t sid = mi->ops[1].u.slot_id;
+                    MPReg src = mi->ops[0].u.preg;
+                    /* Large-offset MI_STORE_SLOT may clobber GP scratches (other than src). */
+                    for (uint32_t u = 0u; u < 2u; ++u) {
+                        if (sc[u].valid && sc[u].reg != src &&
+                            (sc[u].reg == GP_SCRATCH[0] || sc[u].reg == GP_SCRATCH[1] ||
+                             sc[u].reg == GP_SCRATCH[2])) {
+                            sc[u].valid = false;
+                        }
+                    }
+                    uint32_t tgt = UINT32_MAX;
+                    for (uint32_t u = 0u; u < 2u; ++u) {
+                        if (sc[u].valid && sc[u].slot_id == sid) { tgt = u; break; }
+                    }
+                    if (tgt == UINT32_MAX) {
+                        tgt = sc_next;
+                        sc_next ^= 1u;
+                    }
+                    sc[tgt].valid   = true;
+                    sc[tgt].slot_id = sid;
+                    sc[tgt].reg     = src;
+                    sc[tgt].width   = mi->width;
+                    continue;
+                }
+                if (mi->is_call || mi->op == MI_RV32_CALL || mi->op == MI_RV32_CALL_IND ||
+                    mi->op == MI_RV32_TLS_ADDR || mi->op == MI_RV32_ATOMIC_RMW ||
+                    mi->op == MI_RV32_ATOMIC_CAS || mi->op == MI_RV32_SWITCH_TBL ||
+                    mi->op == MI_T2_CALL || mi->op == MI_T2_CALL_IND ||
+                    mi->op == MI_T2_ATOMIC_RMW || mi->op == MI_T2_ATOMIC_CAS ||
+                    mi->op == MI_T2_SWITCH_TBL || mi->op == MI_T2_BITOP ||
+                    mi->op == MI_T2_LOAD_IMM_FP || mi->op == MI_T2_FCVT_I2F ||
+                    mi->op == MI_T2_FCVT_F2I || mi->op == MI_T2_PACK_S2 ||
+                    mi->op == MI_COPY_OUTARG_MEM || mi->op == MI_VA_START ||
+                    mi->op == MI_CALL_ADJ_DOWN || mi->op == MI_CALL_ADJ_UP) {
+                    sc[0].valid = false;
+                    sc[1].valid = false;
+                    continue;
+                }
+                /* Pseudo/large-offset ops may clobber GP scratches during frame/asm lowering. */
+                if (mi->op == MI_LOAD_SLOT || mi->op == MI_STORE_SLOT ||
+                    mi->op == MI_FRAME_ADDR || mi->op == MI_LOAD_INARG ||
+                    mi->op == MI_STORE_OUTARG || mi->op == MI_RV32_LOAD_IMM_F64 ||
+                    mi->op == MI_T2_LD || mi->op == MI_T2_ST ||
+                    mi->op == MI_T2_VLD || mi->op == MI_T2_VST ||
+                    mi->op == MI_T2_ADDI || mi->op == MI_T2_ANDI ||
+                    mi->op == MI_T2_ORI || mi->op == MI_T2_XORI) {
+                    for (uint32_t u = 0u; u < 2u; ++u) {
+                        if (sc[u].valid &&
+                            (sc[u].reg == GP_SCRATCH[0] || sc[u].reg == GP_SCRATCH[1] ||
+                             sc[u].reg == GP_SCRATCH[2])) {
+                            sc[u].valid = false;
+                        }
+                    }
+                }
+                for (uint8_t k = 0u; k < mi->op_count; ++k) {
+                    if (mi->ops[k].kind == MOP_PREG && mi->ops[k].is_def) {
+                        MPReg dp = mi->ops[k].u.preg;
+                        for (uint32_t u = 0u; u < 2u; ++u) {
+                            if (sc[u].valid && sc[u].reg == dp) sc[u].valid = false;
+                        }
+                    }
+                }
+            }
+        }
+
         PIR_VEC_FREE(&blk->insts);
         blk->insts = out;
     }
@@ -2209,11 +2329,18 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
     memset(&call_iv, 0, sizeof(call_iv));
     if (!v_ivs || !blk_weight || !remat_ok || !remat_inst || !def_cnt || !in_pcopy) abort();
 
-    /* Identify single-def 1-instruction constant/frame-addr materializations (ARM64 MOVZ/MOVN
-     * and AArch64/x64 MI_FRAME_ADDR) that are not MI_PCOPY dsts so they can be rematerialized
-     * cheaply if spilled (including when used as MI_PCOPY sources). */
-    bool allow_frame_remat = (mf->target && (mf->target->arch == PIR_ARCH_ARM64 ||
-                                             mf->target->arch == PIR_ARCH_X86_64));
+    /* Identify single-def 1-instruction constant/frame-addr materializations that are not
+     * MI_PCOPY dsts so they can be rematerialized cheaply if spilled (including as MI_PCOPY srcs). */
+    PirArch ra_arch = mf->target ? mf->target->arch : PIR_ARCH_UNKNOWN;
+    bool allow_frame_remat = (ra_arch == PIR_ARCH_ARM64 || ra_arch == PIR_ARCH_X86_64 ||
+                              ra_arch == PIR_ARCH_RV32 || ra_arch == PIR_ARCH_RV64 ||
+                              ra_arch == PIR_ARCH_LOONGARCH64 ||
+                              ra_arch == PIR_ARCH_THUMB2 || ra_arch == PIR_ARCH_ARM32 ||
+                              ra_arch == PIR_ARCH_THUMB1);
+    bool allow_rv_li_remat = (ra_arch == PIR_ARCH_RV32 || ra_arch == PIR_ARCH_RV64 ||
+                              ra_arch == PIR_ARCH_LOONGARCH64);
+    bool allow_t2_li_remat = (ra_arch == PIR_ARCH_THUMB2 || ra_arch == PIR_ARCH_ARM32 ||
+                              ra_arch == PIR_ARCH_THUMB1);
     for (uint32_t b = 0u; b < nb; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
@@ -2234,6 +2361,22 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
                                             ins->op == MI_X64_MOV_RI || ins->op == MI_X64_MOVX_RI) &&
                                            ins->op_count == 2u && k == 0u && !ins->ops[0].is_use &&
                                            ins->ops[1].kind == MOP_IMM);
+                        if (!is_mov_imm && allow_rv_li_remat && ins->op == MI_RV32_LI &&
+                            ins->op_count == 2u && k == 0u && !ins->ops[0].is_use &&
+                            ins->ops[1].kind == MOP_IMM &&
+                            ins->ops[1].u.imm >= -2048 && ins->ops[1].u.imm <= 2047) {
+                            is_mov_imm = true;
+                        }
+                        if (!is_mov_imm && allow_t2_li_remat && ins->op == MI_T2_LI &&
+                            ins->op_count == 2u && k == 0u && !ins->ops[0].is_use &&
+                            ins->ops[1].kind == MOP_IMM) {
+                            uint32_t iv = (uint32_t)ins->ops[1].u.imm;
+                            if (ra_arch == PIR_ARCH_THUMB1) {
+                                is_mov_imm = (iv <= 255u);
+                            } else {
+                                is_mov_imm = (iv <= 65535u || iv >= 0xFFFFFF00u);
+                            }
+                        }
                         bool is_sym_lea = (ins->op == MI_X64_SYM_ADDR &&
                                            ins->op_count == 2u && k == 0u && !ins->ops[0].is_use &&
                                            ins->ops[1].kind == MOP_SYM && !ins->ops[1].u.sym.use_got);

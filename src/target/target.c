@@ -32,7 +32,8 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
     out->caps.has_hw_fabs_fsqrt = out->caps.has_hw_fp &&
                                   (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_X86_64 ||
                                    out->arch == PIR_ARCH_RV64  || out->arch == PIR_ARCH_RV32 ||
-                                   out->arch == PIR_ARCH_MIPS64 || out->arch == PIR_ARCH_MIPS32);
+                                   out->arch == PIR_ARCH_MIPS64 || out->arch == PIR_ARCH_MIPS32 ||
+                                   out->arch == PIR_ARCH_THUMB2 || out->arch == PIR_ARCH_ARM32);
     out->caps.has_hw_fma        = (out->arch == PIR_ARCH_ARM64);
     out->caps.has_hw_round_fp   = (out->arch == PIR_ARCH_ARM64);
     out->caps.has_hw_fmin_fmax  = (out->arch == PIR_ARCH_ARM64);
