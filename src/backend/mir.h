@@ -722,8 +722,10 @@ typedef enum {
     MI_X64_MOV_RM_IDX,  /* mov/movzx/movsx dst, [base + idx*scale + disp] */
     MI_X64_MOV_MR,      /* mov [base + disp], src */
     MI_X64_MOV_MR_IDX,  /* mov [base + idx*scale + disp], src */
+    MI_X64_MOV_MI,      /* mov [base + disp], imm32 */
+    MI_X64_MOV_MI_IDX,  /* mov [base + idx*scale + disp], imm32 */
     MI_X64_LEA,         /* lea dst, [base + disp] */
-    MI_X64_LEA_IDX,     /* lea dst, [base + idx*scale + disp] */
+    MI_X64_LEA_IDX,     /* lea dst, [base + idx*scale + disp] (or [idx*scale + disp] when op_count==3) */
     MI_X64_PUSH,        /* push reg */
     MI_X64_POP,         /* pop reg */
     MI_X64_MOV_RSP,     /* mov dst, rsp (aux_id=0) or mov rsp, src (aux_id=1) */
@@ -736,6 +738,7 @@ typedef enum {
     MI_X64_SUB_RR,
     MI_X64_SUB_RI,
     MI_X64_ADC_RR,
+    MI_X64_ADC_RI,
     MI_X64_SBB_RR,
     MI_X64_IMUL_RR,     /* imul dst, src (2-address) */
     MI_X64_IMUL_RRI,    /* imul dst, src, imm32 (3-address) */
@@ -767,6 +770,12 @@ typedef enum {
     MI_X64_BSWAP,
     MI_X64_CMP_RR,
     MI_X64_CMP_RI,
+    MI_X64_CMP_RM,      /* aux_id=0: cmp reg, [base+disp]; aux_id=1: cmp [base+disp], reg */
+    MI_X64_CMP_RM_IDX,  /* aux_id=0/1 with [base + idx*scale + disp] */
+    MI_X64_CMP_MI,      /* cmp <qual> [base+disp], imm32 */
+    MI_X64_CMP_MI_IDX,  /* cmp <qual> [base + idx*scale + disp], imm32 */
+    MI_X64_ALU_RM,      /* aux_id=ADD/SUB/AND/OR/XOR/IMUL_RR: op dst, [base+disp] */
+    MI_X64_ALU_RM_IDX,  /* aux_id=ALU op: op dst, [base + idx*scale + disp] */
     MI_X64_TEST_RR,
     MI_X64_TEST_RI,
     MI_X64_SETCC,       /* set<cc> dst8; movzx dst32, dst8 */
@@ -783,6 +792,11 @@ typedef enum {
     MI_X64_MOVX_RM_IDX, /* movss/movsd/movups dst, [base + idx*scale + disp] */
     MI_X64_MOVX_MR,     /* movss/movsd/movups [base + disp], src */
     MI_X64_MOVX_MR_IDX, /* movss/movsd/movups [base + idx*scale + disp], src */
+    MI_X64_MOVX_RI,     /* xorps (0) or RIP-relative .rodata movss/movsd dst, [rip+LFP] */
+    MI_X64_FP_RM,       /* aux_id=ADD/SUB/MUL/DIV/UCOMI[SS/SD]: op xmm, [base+disp] */
+    MI_X64_FP_RM_IDX,   /* aux_id=FP op: op xmm, [base + idx*scale + disp] */
+    MI_X64_ANDPS,       /* andps xmm, xmm (FP domain) */
+    MI_X64_XORPS,       /* xorps xmm, xmm (FP domain; 1-op = zero idiom) */
     MI_X64_MOV_G2X,     /* movd/movq xmm, gp */
     MI_X64_MOV_X2G,     /* movd/movq gp, xmm */
     MI_X64_ADDSS,

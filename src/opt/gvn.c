@@ -448,8 +448,22 @@ static PirOperand make_canon_imm(uint64_t v, uint32_t bits, PirType ty) {
     return pir_op_imm_i(m, false, ty);
 }
 
-static bool fits_arm64_imm_for_op(PirOpcode op, uint64_t val, uint32_t bits) {
+static bool fits_target_imm_for_op(const PirTargetSpec *target, PirOpcode op,
+                                   uint64_t val, uint32_t bits) {
     uint64_t m = val & mask_bits(bits);
+    if (target && target->arch == PIR_ARCH_X86_64) {
+        if (op == PIR_OP_SHL || op == PIR_OP_SHR || op == PIR_OP_SAR) {
+            return m < (uint64_t)bits;
+        }
+        if (op == PIR_OP_ADD || op == PIR_OP_SUB || op == PIR_OP_MUL ||
+            op == PIR_OP_AND || op == PIR_OP_OR  || op == PIR_OP_XOR ||
+            (op >= PIR_OP_CMP_EQ && op <= PIR_OP_CMP_GE_U)) {
+            if (bits <= 32u) return true;
+            int64_t sv = (int64_t)m;
+            return sv >= INT32_MIN && sv <= INT32_MAX;
+        }
+        return false;
+    }
     if (op == PIR_OP_ADD || op == PIR_OP_SUB ||
         op == PIR_OP_ADD_OVF_S || op == PIR_OP_ADD_OVF_U ||
         op == PIR_OP_SUB_OVF_S || op == PIR_OP_SUB_OVF_U ||
@@ -472,9 +486,22 @@ static bool fits_arm64_imm_for_op(PirOpcode op, uint64_t val, uint32_t bits) {
 }
 
 /* Fold constant %val operands directly into immediate operand slots when they fit
- * native ARM64 immediates (leaving large constants as PIR_OP_CONST so LICM hoists them!). */
+ * native target immediates (leaving large constants as PIR_OP_CONST so LICM hoists them!). */
 static void propagate_int_imms(GvnCtx *ctx, PirInst *ins) {
+    bool is_x64 = (ctx->target && ctx->target->arch == PIR_ARCH_X86_64);
     if (ins->operand_count != 2u) return;
+
+    if (ins->op == PIR_OP_STORE && is_x64) {
+        uint32_t sbits = scalar_int_bits(ins->ty);
+        uint64_t sv = 0u;
+        if (sbits > 0u && ins->operands[0].kind == PIR_OPER_VAL &&
+            get_int_const(ctx, ins->operands[0], sbits, &sv)) {
+            if (sbits <= 32u || ((int64_t)sv >= INT32_MIN && (int64_t)sv <= INT32_MAX)) {
+                ins->operands[0] = make_canon_imm(sv, sbits, ins->ty);
+            }
+        }
+        return;
+    }
 
     if (ins->op == PIR_OP_PTR_ADD) {
         uint32_t pbits = scalar_int_bits(ins->ty);
@@ -483,7 +510,9 @@ static void propagate_int_imms(GvnCtx *ctx, PirInst *ins) {
         if (ins->operands[1].kind == PIR_OPER_VAL &&
             get_int_const(ctx, ins->operands[1], pbits, &off)) {
             int64_t soff = sext_bits(off, pbits);
-            if (soff >= -256 && soff <= 32760) {
+            bool fits = is_x64 ? (soff >= INT32_MIN && soff <= INT32_MAX)
+                               : (soff >= -256 && soff <= 32760);
+            if (fits) {
                 if (soff < 0) {
                     ins->operands[1] = pir_op_imm_i((uint64_t)(-soff), true, ins->operands[1].type);
                 } else {
@@ -499,6 +528,7 @@ static void propagate_int_imms(GvnCtx *ctx, PirInst *ins) {
 
     bool is_cmp = (ins->op >= PIR_OP_CMP_EQ && ins->op <= PIR_OP_CMP_GE_U);
     bool is_arith_imm = (ins->op == PIR_OP_ADD || ins->op == PIR_OP_SUB ||
+                         (is_x64 && ins->op == PIR_OP_MUL) ||
                          ins->op == PIR_OP_ADD_OVF_S || ins->op == PIR_OP_ADD_OVF_U ||
                          ins->op == PIR_OP_SUB_OVF_S || ins->op == PIR_OP_SUB_OVF_U ||
                          ins->op == PIR_OP_AND || ins->op == PIR_OP_OR || ins->op == PIR_OP_XOR ||
@@ -510,9 +540,16 @@ static void propagate_int_imms(GvnCtx *ctx, PirInst *ins) {
     bool has_b = (ins->operands[1].kind == PIR_OPER_VAL) && get_int_const(ctx, ins->operands[1], bits, &cb);
     uint64_t imask = mask_bits(bits);
 
+    /* x86-64: fold 0 into sub(0, x) so ISel emits unary `neg`. */
+    if (is_x64 && ins->op == PIR_OP_SUB && !has_ovf_flag(ins->flags) &&
+        has_a && (ca & imask) == 0u && ins->operands[1].kind == PIR_OPER_VAL) {
+        ins->operands[0] = make_canon_imm(0u, bits, ins->ty);
+        return;
+    }
+
     /* Rewrite wrap/unflagged add(x, -k) -> sub(x, k) and sub(x, -k) -> add(x, k)
      * when 1 <= k <= 4095 so small negative offsets use 12-bit ARM64 immediates. */
-    if (!has_ovf_flag(ins->flags) && (ins->op == PIR_OP_ADD || ins->op == PIR_OP_SUB)) {
+    if (!is_x64 && !has_ovf_flag(ins->flags) && (ins->op == PIR_OP_ADD || ins->op == PIR_OP_SUB)) {
         uint64_t ib = 0u;
         bool got_b = get_int_const(ctx, ins->operands[1], bits, &ib);
         if (got_b && ib > 4095u) {
@@ -537,11 +574,12 @@ static void propagate_int_imms(GvnCtx *ctx, PirInst *ins) {
         }
     }
 
-    if (has_b && fits_arm64_imm_for_op(ins->op, cb, bits)) {
+    if (has_b && fits_target_imm_for_op(ctx->target, ins->op, cb, bits)) {
         ins->operands[1] = make_canon_imm(cb, bits, ins->ty);
     } else if (has_a && ins->operands[1].kind == PIR_OPER_VAL &&
-               fits_arm64_imm_for_op(ins->op, ca, bits)) {
-        if (ins->op == PIR_OP_ADD || ins->op == PIR_OP_ADD_OVF_S || ins->op == PIR_OP_ADD_OVF_U ||
+               fits_target_imm_for_op(ctx->target, ins->op, ca, bits)) {
+        if (ins->op == PIR_OP_ADD || ins->op == PIR_OP_MUL ||
+            ins->op == PIR_OP_ADD_OVF_S || ins->op == PIR_OP_ADD_OVF_U ||
             ins->op == PIR_OP_AND || ins->op == PIR_OP_OR  || ins->op == PIR_OP_XOR) {
             ins->operands[0] = ins->operands[1];
             ins->operands[1] = make_canon_imm(ca, bits, ins->ty);
