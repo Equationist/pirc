@@ -3206,7 +3206,7 @@ static void write_gvar_data(Relocation *rel_head, Relocation **cur, Initializer 
             rel->addend = srel->addend;
             (*cur) = (*cur)->next = rel;
             srel = srel->next;
-            pos += 8;
+            pos += ty_nullptr->size;
           } else {
             buf[pos + offset] = data ? data[pos + sofs] : 0;
             pos++;

@@ -44,30 +44,39 @@ bool pir_avr_frame_lower(MFunc *mf, PirDiag *diag) {
     }
 
     bool has_inarg = false;
-    for (uint32_t b = 0u; b < mf->blocks.len && !has_inarg; ++b) {
+    bool has_va    = false;
+    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            if (blk->insts.data[j].op == MI_LOAD_INARG) {
-                has_inarg = true;
-                break;
-            }
+            MOpcode op = blk->insts.data[j].op;
+            if (op == MI_LOAD_INARG) has_inarg = true;
+            else if (op == MI_VA_START) has_va = true;
         }
     }
 
-    bool need_frame = mf->has_alloca_dyn || mf->is_variadic || has_inarg ||
-                      mf->slots.len > 0u || n_cs_gp > 0u ||
-                      mf->max_out_args_bytes > 0u;
-
+    /* Place spill slots and small slots (<= 64B) first so they sit within Y+1..Y+63
+     * for direct 1-word ldd/std addressing even when a large array alloca exists. */
+    const uint64_t small_first_bytes = 64u;
     uint64_t static_out = mf->has_alloca_dyn ? 0u : mf->max_out_args_bytes;
     uint64_t cur_off = static_out;
-    for (uint32_t s = 0u; s < mf->slots.len; ++s) {
-        /* Positive offset from Y: Y+1 is the first byte of the frame. */
-        mf->slots.data[s].fp_offset = 1 + (int64_t)cur_off;
-        cur_off += mf->slots.data[s].size;
+    for (uint32_t pass = 0u; pass < 3u; ++pass) {
+        for (uint32_t s = 0u; s < mf->slots.len; ++s) {
+            MStackSlot *sl = &mf->slots.data[s];
+            uint64_t sz = sl->size > 0u ? sl->size : 1u;
+            uint32_t bucket = sl->is_spill ? 0u : ((sz <= small_first_bytes) ? 1u : 2u);
+            if (bucket != pass) continue;
+            /* Positive offset from Y: Y+1 is the first byte of the frame. */
+            sl->fp_offset = 1 + (int64_t)cur_off;
+            cur_off += sz;
+        }
     }
 
-    uint64_t local_sz = need_frame ? cur_off : 0u;
-    uint64_t saved_sz = need_frame ? (2u + (uint64_t)n_cs_gp * 2u) : 0u;
+    uint64_t local_sz = cur_off;
+    /* Omit Y (FP) setup when local_sz == 0 && !has_alloca_dyn (and no inargs/va/slots),
+     * even if callee-saved regs are pushed/popped directly via SP. */
+    bool need_fp = mf->has_alloca_dyn || mf->is_variadic || has_va || has_inarg ||
+                   mf->slots.len > 0u || local_sz > 0u;
+    uint64_t saved_sz = (need_fp ? 2u : 0u) + (uint64_t)n_cs_gp * 2u;
     int64_t  inarg_base = (int64_t)(local_sz + saved_sz + 3u);
     mf->local_frame_size = local_sz;
 
@@ -75,25 +84,32 @@ bool pir_avr_frame_lower(MFunc *mf, PirDiag *diag) {
         MBlock *blk = &mf->blocks.data[b];
         MInstVec out = {0};
 
-        if (b == 0u && need_frame) {
-            /* Prologue: push Y, push callee-saved pairs, SP -= local_sz, Y = SP. */
-            PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_PUSH, 2u, 0u, mop_preg_use(AVR_FP_REG)));
+        if (b == 0u) {
+            /* Prologue: push Y (if need_fp), push callee-saved pairs,
+             * SP -= local_sz (tiny frames <= 6B emit push r1 in avr_asm.c), Y = SP (if need_fp). */
+            if (need_fp) {
+                PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_PUSH, 2u, 0u, mop_preg_use(AVR_FP_REG)));
+            }
 
             for (uint32_t i = 0u; i < n_cs_gp; ++i) {
                 PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_PUSH, 2u, 0u, mop_preg_use(cs_gp[i])));
             }
 
-            if (local_sz > 0u) {
-                PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_ADJ_SP, 2u, 0u, mop_imm(-(int64_t)local_sz)));
+            if (need_fp) {
+                if (local_sz > 0u) {
+                    PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_ADJ_SP, 2u, 0u, mop_imm(-(int64_t)local_sz)));
+                }
+                PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_IN_SP, 2u, 0u, mop_preg_def(AVR_FP_REG)));
             }
-
-            PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_IN_SP, 2u, 0u, mop_preg_def(AVR_FP_REG)));
         }
 
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             MInst ins = blk->insts.data[j];
             uint32_t loc = ins.loc_idx;
 
+            if (ins.op == MI_NOP) {
+                continue;
+            }
             if (ins.op == MI_COPY) {
                 MPReg d = ins.ops[0].u.preg;
                 MPReg s = ins.ops[1].u.preg;
@@ -103,20 +119,31 @@ bool pir_avr_frame_lower(MFunc *mf, PirDiag *diag) {
             }
             if (ins.op == MI_FRAME_ADDR) {
                 MPReg dst = ins.ops[0].u.preg;
-                int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset + ins.ops[2].u.imm;
+                int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset;
+                if (ins.op_count >= 3u && ins.ops[2].kind == MOP_IMM) {
+                    off += ins.ops[2].u.imm;
+                }
                 emit_add_imm(&out, dst, AVR_FP_REG, off, loc);
                 continue;
             }
             if (ins.op == MI_LOAD_SLOT) {
                 MPReg dst = ins.ops[0].u.preg;
                 int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset;
-                PIR_VEC_PUSH(&out, minst_make_3(MI_AVR_LD, ins.width, loc,
-                    mop_preg_def(dst), mop_preg_use(AVR_FP_REG), mop_imm(off)));
+                if (ins.op_count >= 3u && ins.ops[2].kind == MOP_IMM) {
+                    off += ins.ops[2].u.imm;
+                }
+                MInst ld = minst_make_3(MI_AVR_LD, ins.width, loc,
+                    mop_preg_def(dst), mop_preg_use(AVR_FP_REG), mop_imm(off));
+                ld.is_signed = ins.is_signed;
+                PIR_VEC_PUSH(&out, ld);
                 continue;
             }
             if (ins.op == MI_STORE_SLOT) {
                 MPReg src = ins.ops[0].u.preg;
                 int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset;
+                if (ins.op_count >= 3u && ins.ops[2].kind == MOP_IMM) {
+                    off += ins.ops[2].u.imm;
+                }
                 PIR_VEC_PUSH(&out, minst_make_3(MI_AVR_ST, ins.width, loc,
                     mop_preg_use(src), mop_preg_use(AVR_FP_REG), mop_imm(off)));
                 continue;
@@ -165,16 +192,18 @@ bool pir_avr_frame_lower(MFunc *mf, PirDiag *diag) {
                 continue;
             }
             if (ins.op == MI_AVR_RET) {
-                if (need_frame) {
+                if (need_fp) {
                     if (mf->has_alloca_dyn) {
                         PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_OUT_SP, 2u, loc, mop_preg_use(AVR_FP_REG)));
                     }
                     if (local_sz > 0u) {
                         PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_ADJ_SP, 2u, loc, mop_imm((int64_t)local_sz)));
                     }
-                    for (uint32_t i = n_cs_gp; i > 0u; --i) {
-                        PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_POP, 2u, loc, mop_preg_def(cs_gp[i - 1u])));
-                    }
+                }
+                for (uint32_t i = n_cs_gp; i > 0u; --i) {
+                    PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_POP, 2u, loc, mop_preg_def(cs_gp[i - 1u])));
+                }
+                if (need_fp) {
                     PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_POP, 2u, loc, mop_preg_def(AVR_FP_REG)));
                 }
                 PIR_VEC_PUSH(&out, ins);

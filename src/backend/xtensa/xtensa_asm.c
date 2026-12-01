@@ -73,6 +73,8 @@ typedef struct {
     const uint32_t *blk_redir;
     uint32_t        local_lbl_seq;
     uint32_t        cur_fn_idx;
+    bool            direct_bcc;
+    bool            direct_bccz;
 
     XtStrBuf        body;
     XtLitEntry     *lits;
@@ -305,14 +307,39 @@ static void emit_inst(XtAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                       gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
             return;
 
-        case MI_RV32_ANDI:
+        case MI_RV32_ANDI: {
+            MPReg d = ins->ops[0].u.preg, s = ins->ops[1].u.preg;
+            uint32_t mask = (uint32_t)ins->ops[2].u.imm;
+            if (mask == 0u) {
+                sb_printf(&ctx->body, "\tmovi %s, 0\n", gp_name(d));
+                return;
+            }
+            if (mask == 0xFFFFFFFFu) {
+                if (d != s) sb_printf(&ctx->body, "\tmov %s, %s\n", gp_name(d), gp_name(s));
+                return;
+            }
+            if (mask <= 0xFFFFu && (mask & (mask + 1u)) == 0u) {
+                uint32_t k = 0u, m = mask;
+                while (m != 0u) { k++; m >>= 1u; }
+                sb_printf(&ctx->body, "\textui %s, %s, 0, %u\n", gp_name(d), gp_name(s), k);
+                return;
+            }
+            emit_li32(ctx, XT_ASM_TMP, mask);
+            sb_printf(&ctx->body, "\tand %s, %s, a8\n", gp_name(d), gp_name(s));
+            return;
+        }
+
         case MI_RV32_ORI:
         case MI_RV32_XORI: {
-            const char *mn = (ins->op == MI_RV32_ANDI) ? "and"
-                           : (ins->op == MI_RV32_ORI)  ? "or" : "xor";
-            emit_li32(ctx, XT_ASM_TMP, (uint32_t)ins->ops[2].u.imm);
-            sb_printf(&ctx->body, "\t%s %s, %s, a8\n",
-                      mn, gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg));
+            MPReg d = ins->ops[0].u.preg, s = ins->ops[1].u.preg;
+            uint32_t imm = (uint32_t)ins->ops[2].u.imm;
+            if (imm == 0u) {
+                if (d != s) sb_printf(&ctx->body, "\tmov %s, %s\n", gp_name(d), gp_name(s));
+                return;
+            }
+            const char *mn = (ins->op == MI_RV32_ORI) ? "or" : "xor";
+            emit_li32(ctx, XT_ASM_TMP, imm);
+            sb_printf(&ctx->body, "\t%s %s, %s, a8\n", mn, gp_name(d), gp_name(s));
             return;
         }
 
@@ -370,9 +397,16 @@ static void emit_inst(XtAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_RV32_SLTU: {
             uint32_t seq = ctx->local_lbl_seq++;
             const char *br = (ins->op == MI_RV32_SLT) ? "blt" : "bltu";
-            sb_printf(&ctx->body, "\tmovi a8, 1\n\t%s %s, %s, %sslt_%u\n\tmovi a8, 0\n%sslt_%u:\n\tmov %s, a8\n",
-                      br, gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg),
-                      lp, seq, lp, seq, gp_name(ins->ops[0].u.preg));
+            MPReg d = ins->ops[0].u.preg;
+            MPReg a = ins->ops[1].u.preg;
+            MPReg b = ins->ops[2].u.preg;
+            if (d != a && d != b) {
+                sb_printf(&ctx->body, "\tmovi %s, 1\n\t%s %s, %s, %sslt_%u\n\tmovi %s, 0\n%sslt_%u:\n",
+                          gp_name(d), br, gp_name(a), gp_name(b), lp, seq, gp_name(d), lp, seq);
+            } else {
+                sb_printf(&ctx->body, "\tmovi a8, 1\n\t%s %s, %s, %sslt_%u\n\tmovi a8, 0\n%sslt_%u:\n\tmov %s, a8\n",
+                          br, gp_name(a), gp_name(b), lp, seq, lp, seq, gp_name(d));
+            }
             return;
         }
 
@@ -380,8 +414,15 @@ static void emit_inst(XtAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_RV32_SNEZ: {
             uint32_t seq = ctx->local_lbl_seq++;
             const char *br = (ins->op == MI_RV32_SEQZ) ? "beqz" : "bnez";
-            sb_printf(&ctx->body, "\tmovi a8, 1\n\t%s %s, %ssz_%u\n\tmovi a8, 0\n%ssz_%u:\n\tmov %s, a8\n",
-                      br, gp_name(ins->ops[1].u.preg), lp, seq, lp, seq, gp_name(ins->ops[0].u.preg));
+            MPReg d = ins->ops[0].u.preg;
+            MPReg s = ins->ops[1].u.preg;
+            if (d != s) {
+                sb_printf(&ctx->body, "\tmovi %s, 1\n\t%s %s, %ssz_%u\n\tmovi %s, 0\n%ssz_%u:\n",
+                          gp_name(d), br, gp_name(s), lp, seq, gp_name(d), lp, seq);
+            } else {
+                sb_printf(&ctx->body, "\tmovi a8, 1\n\t%s %s, %ssz_%u\n\tmovi a8, 0\n%ssz_%u:\n\tmov %s, a8\n",
+                          br, gp_name(s), lp, seq, lp, seq, gp_name(d));
+            }
             return;
         }
 
@@ -431,30 +472,106 @@ static void emit_inst(XtAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_RV32_BCC: {
             MCond cc = ins->ops[0].u.cond;
+            uint32_t tb = redir_blk(ctx, ins->ops[3].u.block_id);
+            bool lhs_z = (ins->ops[1].kind == MOP_IMM && ins->ops[1].u.imm == 0);
+            bool rhs_z = (ins->ops[2].kind == MOP_IMM && ins->ops[2].u.imm == 0);
+
+            if (lhs_z || rhs_z) {
+                MPReg reg = rhs_z ? ins->ops[1].u.preg : ins->ops[2].u.preg;
+                if (lhs_z && !rhs_z) {
+                    /* Canonicalize (0 <cc> reg) to (reg <swapped_cc> 0). */
+                    switch (cc) {
+                        case MCOND_LT: cc = MCOND_GT; break;
+                        case MCOND_GT: cc = MCOND_LT; break;
+                        case MCOND_LE: cc = MCOND_GE; break;
+                        case MCOND_GE: cc = MCOND_LE; break;
+                        case MCOND_CC: cc = MCOND_HI; break;
+                        case MCOND_HI: cc = MCOND_CC; break;
+                        case MCOND_CS: cc = MCOND_LS; break;
+                        case MCOND_LS: cc = MCOND_CS; break;
+                        case MCOND_EQ: case MCOND_NE:
+                        case MCOND_MI: case MCOND_PL: case MCOND_VS: case MCOND_VC:
+                        case MCOND_P:  case MCOND_NP:
+                            break;
+                    }
+                }
+                /* Normalize unsigned-vs-zero comparisons. */
+                if (cc == MCOND_HI) cc = MCOND_NE;
+                else if (cc == MCOND_LS) cc = MCOND_EQ;
+                else if (cc == MCOND_CC) return; /* reg <u 0 is always false */
+                else if (cc == MCOND_CS) {       /* reg >=u 0 is always true */
+                    sb_printf(&ctx->body, "\tj %sF%u_B%u\n", lp, mf->fn_index, tb);
+                    return;
+                }
+
+                const char *dir_z = NULL;
+                const char *inv_z = NULL;
+                switch (cc) {
+                    case MCOND_EQ: dir_z = "beqz"; inv_z = "bnez"; break;
+                    case MCOND_NE: dir_z = "bnez"; inv_z = "beqz"; break;
+                    case MCOND_LT: dir_z = "bltz"; inv_z = "bgez"; break;
+                    case MCOND_GE: dir_z = "bgez"; inv_z = "bltz"; break;
+                    case MCOND_GT:
+                    case MCOND_LE:
+                    case MCOND_CC: case MCOND_CS: case MCOND_HI: case MCOND_LS:
+                    case MCOND_MI: case MCOND_PL: case MCOND_VS: case MCOND_VC:
+                    case MCOND_P:  case MCOND_NP:
+                        break;
+                }
+                if (dir_z) {
+                    if (ctx->direct_bccz) {
+                        sb_printf(&ctx->body, "\t%s %s, %sF%u_B%u\n",
+                                  dir_z, gp_name(reg), lp, mf->fn_index, tb);
+                    } else {
+                        uint32_t seq = ctx->local_lbl_seq++;
+                        sb_printf(&ctx->body, "\t%s %s, %sbr_%u\n\tj %sF%u_B%u\n%sbr_%u:\n",
+                                  inv_z, gp_name(reg), lp, seq, lp, mf->fn_index, tb, lp, seq);
+                    }
+                    return;
+                }
+                /* MCOND_GT (reg >s 0 => 0 <s reg) / MCOND_LE (reg <=s 0 => 0 >=s reg). */
+                sb_puts(&ctx->body, "\tmovi a8, 0\n");
+                const char *d_op = (cc == MCOND_GT) ? "blt" : "bge";
+                const char *i_op = (cc == MCOND_GT) ? "bge" : "blt";
+                if (ctx->direct_bcc) {
+                    sb_printf(&ctx->body, "\t%s a8, %s, %sF%u_B%u\n",
+                              d_op, gp_name(reg), lp, mf->fn_index, tb);
+                } else {
+                    uint32_t seq = ctx->local_lbl_seq++;
+                    sb_printf(&ctx->body, "\t%s a8, %s, %sbr_%u\n\tj %sF%u_B%u\n%sbr_%u:\n",
+                              i_op, gp_name(reg), lp, seq, lp, mf->fn_index, tb, lp, seq);
+                }
+                return;
+            }
+
             const char *a = gp_name(ins->ops[1].u.preg);
             const char *b = gp_name(ins->ops[2].u.preg);
-            uint32_t tb = redir_blk(ctx, ins->ops[3].u.block_id);
-            uint32_t seq = ctx->local_lbl_seq++;
-            /* Emit inverted short branch over 18-bit j (reaches +/-128 KiB). */
+            const char *dir_op = "beq";
             const char *inv_op = "bne";
             const char *lhs = a, *rhs = b;
             switch (cc) {
-                case MCOND_EQ: inv_op = "bne";  break;
-                case MCOND_NE: inv_op = "beq";  break;
-                case MCOND_LT: inv_op = "bge";  break;
-                case MCOND_GE: inv_op = "blt";  break;
-                case MCOND_GT: inv_op = "bge";  lhs = b; rhs = a; break;
-                case MCOND_LE: inv_op = "blt";  lhs = b; rhs = a; break;
-                case MCOND_CC: inv_op = "bgeu"; break;
-                case MCOND_CS: inv_op = "bltu"; break;
-                case MCOND_HI: inv_op = "bgeu"; lhs = b; rhs = a; break;
-                case MCOND_LS: inv_op = "bltu"; lhs = b; rhs = a; break;
+                case MCOND_EQ: dir_op = "beq";  inv_op = "bne";  break;
+                case MCOND_NE: dir_op = "bne";  inv_op = "beq";  break;
+                case MCOND_LT: dir_op = "blt";  inv_op = "bge";  break;
+                case MCOND_GE: dir_op = "bge";  inv_op = "blt";  break;
+                case MCOND_GT: dir_op = "blt";  inv_op = "bge";  lhs = b; rhs = a; break;
+                case MCOND_LE: dir_op = "bge";  inv_op = "blt";  lhs = b; rhs = a; break;
+                case MCOND_CC: dir_op = "bltu"; inv_op = "bgeu"; break;
+                case MCOND_CS: dir_op = "bgeu"; inv_op = "bltu"; break;
+                case MCOND_HI: dir_op = "bltu"; inv_op = "bgeu"; lhs = b; rhs = a; break;
+                case MCOND_LS: dir_op = "bgeu"; inv_op = "bltu"; lhs = b; rhs = a; break;
                 case MCOND_MI: case MCOND_PL: case MCOND_VS: case MCOND_VC:
                 case MCOND_P:  case MCOND_NP:
-                    inv_op = "bne"; break;
+                    dir_op = "beq"; inv_op = "bne"; break;
             }
-            sb_printf(&ctx->body, "\t%s %s, %s, %sbr_%u\n\tj %sF%u_B%u\n%sbr_%u:\n",
-                      inv_op, lhs, rhs, lp, seq, lp, mf->fn_index, tb, lp, seq);
+            if (ctx->direct_bcc) {
+                sb_printf(&ctx->body, "\t%s %s, %s, %sF%u_B%u\n",
+                          dir_op, lhs, rhs, lp, mf->fn_index, tb);
+            } else {
+                uint32_t seq = ctx->local_lbl_seq++;
+                sb_printf(&ctx->body, "\t%s %s, %s, %sbr_%u\n\tj %sF%u_B%u\n%sbr_%u:\n",
+                          inv_op, lhs, rhs, lp, seq, lp, mf->fn_index, tb, lp, seq);
+            }
             return;
         }
 
@@ -508,6 +625,41 @@ static void emit_inst(XtAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
     }
 }
 
+static uint64_t xt_max_inst_bytes(const MFunc *mf, const MInst *ins) {
+    switch ((unsigned)ins->op) {
+        case MI_NOP:
+            return 0u;
+        case MI_RV32_ADDI:
+        case MI_RV32_ANDI:
+        case MI_RV32_ORI:
+        case MI_RV32_XORI:
+        case MI_RV32_SLL:
+        case MI_RV32_SRL:
+        case MI_RV32_SRA:
+            return 6u;
+        case MI_RV32_ST:
+        case MI_RV32_BCC:
+            return 9u;
+        case MI_RV32_SLT:
+        case MI_RV32_SLTU:
+        case MI_RV32_SEQZ:
+        case MI_RV32_SNEZ:
+            return 12u;
+        case MI_RV32_LD:
+        case MI_RV32_ATOMIC_RMW:
+            return 15u;
+        case MI_RV32_ATOMIC_CAS:
+            return 21u;
+        case MI_RV32_SWITCH_TBL: {
+            uint32_t jtid = ins->ops[1].u.jtable_id;
+            uint64_t ne = (jtid < mf->jtables.len) ? (uint64_t)mf->jtables.data[jtid].num_entries : 0u;
+            return 27u + ne * 4u;
+        }
+        default:
+            return 3u;
+    }
+}
+
 static bool xt_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     XtAsmCtx *ctx = (XtAsmCtx *)em->ctx;
     FILE *out = ctx->base.out;
@@ -522,6 +674,18 @@ static bool xt_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
     ctx->cur_fn_idx = mf->fn_index;
     ctx->body.len   = 0u;
     free_literals(ctx);
+
+    /* Compute conservative upper bound on body size for direct short-branch eligibility. */
+    uint64_t max_fn_bytes = 0u;
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (blk_skip[b]) continue;
+        const MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            max_fn_bytes += xt_max_inst_bytes(mf, &blk->insts.data[j]);
+        }
+    }
+    ctx->direct_bcc  = (max_fn_bytes <= 120u);
+    ctx->direct_bccz = (max_fn_bytes <= 2000u);
 
     /* Buffer the entire function body while collecting backward .literal entries. */
     for (uint32_t b = 0u; b < nb; ++b) {

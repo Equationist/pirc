@@ -29,14 +29,15 @@
 #include <stdlib.h>
 #include <string.h>
 
-static void emit_slot_load(MInstVec *out, MPReg dst, MPReg base, int64_t off, uint8_t w, uint32_t loc) {
+static void emit_slot_load(MInstVec *out, MPReg dst, MPReg base, int64_t off,
+                           uint8_t w, bool is_signed, uint32_t loc) {
     if (s390_is_fp_preg(dst)) {
         PIR_VEC_PUSH(out, minst_make_3(MI_T2_VLD, (w == 8u) ? 8u : 4u, loc,
             mop_preg_def(dst), mop_preg_use(base), mop_imm(off)));
     } else {
         uint8_t lw = (w == 1u || w == 2u || w == 4u || w == 8u) ? w : 8u;
         MInst ld = minst_make_3(MI_T2_LD, lw, loc, mop_preg_def(dst), mop_preg_use(base), mop_imm(off));
-        ld.is_signed = false;
+        ld.is_signed = is_signed;
         PIR_VEC_PUSH(out, ld);
     }
 }
@@ -55,23 +56,34 @@ static void emit_slot_store(MInstVec *out, MPReg src, MPReg base, int64_t off, u
 bool pir_s390x_frame_lower(MFunc *mf, PirDiag *diag) {
     (void)diag;
 
-    /* 1. Scan all instructions for any callee-saved FP register (%f8..%f15) defs. */
+    /* 1. Scan all instructions for used callee-saved GP (%r6..%r13) and FP (%f8..%f15) regs. */
+    uint32_t gp_mask = mf->used_callee_gp_mask & 0x3FC0u; /* bits 6..13 */
     uint32_t fp_mask = mf->used_callee_fp_mask & 0xFF00u; /* bits 8..15 */
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const MInst *ins = &blk->insts.data[j];
             for (uint8_t k = 0u; k < ins->op_count; ++k) {
-                if (ins->ops[k].kind == MOP_PREG && s390_is_fp_preg(ins->ops[k].u.preg)) {
-                    uint32_t rn = s390_reg_num(ins->ops[k].u.preg);
+                if (ins->ops[k].kind != MOP_PREG) continue;
+                MPReg pr = ins->ops[k].u.preg;
+                if (s390_is_fp_preg(pr)) {
+                    uint32_t rn = s390_reg_num(pr);
                     if (rn >= 8u && rn <= 15u) fp_mask |= (1u << rn);
+                } else {
+                    uint32_t rn = s390_reg_num(pr);
+                    if (rn >= 6u && rn <= 13u) gp_mask |= (1u << rn);
                 }
             }
         }
     }
+    mf->used_callee_gp_mask = gp_mask;
     mf->used_callee_fp_mask = fp_mask;
 
-    /* 2. Reserve callee-saved FPR save slots directly below %r11. */
+    /* Frame pointer (%r11) is only needed for dynamic allocas or variadic functions. */
+    bool use_fp = mf->has_alloca_dyn || mf->is_variadic;
+    if (use_fp) gp_mask |= (1u << 11u);
+
+    /* 2. Compute callee-saved FPR count and local slot layout. */
     uint64_t cur = 0u;
     int64_t fp_save_off[16];
     memset(fp_save_off, 0, sizeof(fp_save_off));
@@ -82,30 +94,68 @@ bool pir_s390x_frame_lower(MFunc *mf, PirDiag *diag) {
         }
     }
 
-    /* 3. Assign local allocas & spill slots below FPR save area. */
-    pir_frame_layout_slots_neg(mf, &cur, 0, 8u, 16u, 0u);
+    /* Layout small/spill slots closest to base register first (small_first_bytes = 64). */
+    pir_frame_layout_slots_neg(mf, &cur, 0, 8u, 16u, 64u);
 
     uint64_t local_sz = pir_frame_align_up_u64(cur, 16u);
-    uint64_t out_area = pir_frame_align_up_u64(160u + mf->max_out_args_bytes, 16u);
-    if (out_area < 160u) out_area = 160u;
+    uint64_t out_area = 0u;
+    if (mf->has_calls || mf->has_alloca_dyn || mf->is_variadic) {
+        out_area = pir_frame_align_up_u64(160u + mf->max_out_args_bytes, 16u);
+        if (out_area < 160u) out_area = 160u;
+    }
     uint64_t frame_sz = pir_frame_align_up_u64(out_area + local_sz, 16u);
     mf->local_frame_size = frame_sz;
+
+    /* If !use_fp, convert negative FP-relative offsets to positive SP-relative offsets:
+     *   sp_off = frame_sz + fp_off  (lies in [out_area .. frame_sz), positive for 4B RX ops!). */
+    MPReg base_reg = use_fp ? S390_FP_REG : S390_SP;
+    if (!use_fp && frame_sz > 0u) {
+        for (uint32_t r = 8u; r <= 15u; ++r) {
+            if ((fp_mask & (1u << r)) != 0u) {
+                fp_save_off[r] += (int64_t)frame_sz;
+            }
+        }
+        for (uint32_t i = 0u; i < mf->slots.len; ++i) {
+            mf->slots.data[i].fp_offset += (int64_t)frame_sz;
+        }
+    }
+
+    /* Determine minimal contiguous GP save range [first_gp..last_gp] in caller's RSA. */
+    uint32_t first_gp = 16u, last_gp = 0u;
+    if (mf->is_variadic) {
+        first_gp = 2u;
+        last_gp  = 15u;
+    } else {
+        uint32_t save_mask = gp_mask;
+        if (mf->has_calls || use_fp) {
+            save_mask |= (1u << 14u) | (1u << 15u);
+        }
+        for (uint32_t r = 6u; r <= 15u; ++r) {
+            if ((save_mask & (1u << r)) != 0u) {
+                if (first_gp == 16u) first_gp = r;
+                last_gp = r;
+            }
+        }
+    }
+    bool need_pro_epi = (frame_sz > 0u) || (first_gp <= last_gp) || mf->is_variadic;
+    uint32_t pro_flags = (mf->is_variadic ? 1u : 0u)
+                       | (use_fp          ? 2u : 0u)
+                       | (mf->has_calls   ? 4u : 0u);
 
     /* 4. Rewrite every block: prologue in block 0, epilogue before every MI_T2_RET. */
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         MBlock *blk = &mf->blocks.data[b];
         MInstVec out = {0};
 
-        if (b == 0u) {
-            /* Prologue pseudo: saves %r6..%r15 (or %r2..%r15 + %f0,%f2,%f4,%f6 if variadic)
-             * into caller's 160B save area, sets %r11 = %r15, allocates frame_sz, writes backchain. */
-            MInst pro = minst_make_1(MI_T2_PUSH, 8u, 0u, mop_imm((int64_t)frame_sz));
-            pro.aux_id   = mf->is_variadic ? 1u : 0u;
+        if (b == 0u && need_pro_epi) {
+            MInst pro = minst_make_3(MI_T2_PUSH, 8u, 0u,
+                mop_imm((int64_t)frame_sz), mop_imm((int64_t)first_gp), mop_imm((int64_t)last_gp));
+            pro.aux_id = pro_flags;
             PIR_VEC_PUSH(&out, pro);
 
             for (uint32_t r = 8u; r <= 15u; ++r) {
                 if ((fp_mask & (1u << r)) != 0u) {
-                    emit_slot_store(&out, S390_FP(r), S390_FP_REG, fp_save_off[r], 8u, 0u);
+                    emit_slot_store(&out, S390_FP(r), base_reg, fp_save_off[r], 8u, 0u);
                 }
             }
         }
@@ -114,7 +164,9 @@ bool pir_s390x_frame_lower(MFunc *mf, PirDiag *diag) {
             MInst ins = blk->insts.data[j];
             uint32_t loc = ins.loc_idx;
 
-            if (ins.op == MI_COPY) {
+            if (ins.op == MI_NOP) {
+                continue;
+            } else if (ins.op == MI_COPY) {
                 MPReg d = ins.ops[0].u.preg;
                 MPReg s = ins.ops[1].u.preg;
                 if (d != s) {
@@ -124,21 +176,23 @@ bool pir_s390x_frame_lower(MFunc *mf, PirDiag *diag) {
                 }
             } else if (ins.op == MI_LOAD_SLOT) {
                 MPReg dst = ins.ops[0].u.preg;
-                int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset;
-                emit_slot_load(&out, dst, S390_FP_REG, off, ins.width, loc);
+                int64_t extra = (ins.op_count >= 3u && ins.ops[2].kind == MOP_IMM) ? ins.ops[2].u.imm : 0;
+                int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset + extra;
+                emit_slot_load(&out, dst, base_reg, off, ins.width, ins.is_signed, loc);
             } else if (ins.op == MI_STORE_SLOT) {
                 MPReg src = ins.ops[0].u.preg;
-                int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset;
-                emit_slot_store(&out, src, S390_FP_REG, off, ins.width, loc);
+                int64_t extra = (ins.op_count >= 3u && ins.ops[2].kind == MOP_IMM) ? ins.ops[2].u.imm : 0;
+                int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset + extra;
+                emit_slot_store(&out, src, base_reg, off, ins.width, loc);
             } else if (ins.op == MI_FRAME_ADDR) {
                 MPReg dst = ins.ops[0].u.preg;
                 int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset + ins.ops[2].u.imm;
                 PIR_VEC_PUSH(&out, minst_make_3(MI_T2_ADDI, 8u, loc,
-                    mop_preg_def(dst), mop_preg_use(S390_FP_REG), mop_imm(off)));
+                    mop_preg_def(dst), mop_preg_use(base_reg), mop_imm(off)));
             } else if (ins.op == MI_LOAD_INARG) {
                 MPReg dst = ins.ops[0].u.preg;
-                int64_t off = 160 + ins.ops[1].u.imm;
-                emit_slot_load(&out, dst, S390_FP_REG, off, ins.width, loc);
+                int64_t off = (use_fp ? 160 : (int64_t)frame_sz + 160) + ins.ops[1].u.imm;
+                emit_slot_load(&out, dst, base_reg, off, ins.width, false, loc);
             } else if (ins.op == MI_STORE_OUTARG) {
                 MPReg src = ins.ops[0].u.preg;
                 int64_t off = 160 + ins.ops[1].u.imm;
@@ -158,14 +212,17 @@ bool pir_s390x_frame_lower(MFunc *mf, PirDiag *diag) {
                 PIR_VEC_PUSH(&out, minst_make_4(MI_VA_START, 8u, loc,
                     mop_preg_use(ap), mop_imm((int64_t)mf->va_fixed_gp), mop_imm((int64_t)mf->va_fixed_fp), mop_imm(160 + (int64_t)mf->va_fixed_stack_bytes)));
             } else if (ins.op == MI_T2_RET) {
-                for (uint32_t r = 8u; r <= 15u; ++r) {
-                    if ((fp_mask & (1u << r)) != 0u) {
-                        emit_slot_load(&out, S390_FP(r), S390_FP_REG, fp_save_off[r], 8u, loc);
+                if (need_pro_epi) {
+                    for (uint32_t r = 8u; r <= 15u; ++r) {
+                        if ((fp_mask & (1u << r)) != 0u) {
+                            emit_slot_load(&out, S390_FP(r), base_reg, fp_save_off[r], 8u, false, loc);
+                        }
                     }
+                    MInst epi = minst_make_3(MI_T2_POP, 8u, loc,
+                        mop_imm((int64_t)frame_sz), mop_imm((int64_t)first_gp), mop_imm((int64_t)last_gp));
+                    epi.aux_id = pro_flags;
+                    PIR_VEC_PUSH(&out, epi);
                 }
-                MInst epi = minst_make(MI_T2_POP, 8u, loc);
-                epi.op_count = 0u;
-                PIR_VEC_PUSH(&out, epi);
                 PIR_VEC_PUSH(&out, ins);
             } else {
                 PIR_VEC_PUSH(&out, ins);

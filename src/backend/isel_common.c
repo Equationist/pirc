@@ -256,15 +256,19 @@ void pir_isel_init_func_maps(MFunc *mf, const PirFunction *fn,
     } else if (alloca_mode == PIR_ISEL_ALLOCA_BY_INST) {
         out->alloca_slot = (uint32_t *)malloc(((size_t)ni + 1u) * sizeof(uint32_t));
         if (!out->alloca_slot) abort();
-        for (uint32_t i = 0u; i < ni; ++i) {
-            out->alloca_slot[i] = UINT32_MAX;
-            const PirInst *ins = &fn->insts.data[i];
-            if (ins->op == PIR_OP_ALLOCA_PTR) {
-                uint64_t sz = ins->imm_u64 > 0u ? ins->imm_u64 : 1u;
-                uint32_t al = ins->align > 0u ? ins->align : default_alloca_align;
-                out->alloca_slot[i] = mfunc_add_slot(mf, sz, al, false);
-            } else if (ins->op == PIR_OP_ALLOCA_DYN) {
-                mf->has_alloca_dyn = true;
+        for (uint32_t i = 0u; i < ni; ++i) out->alloca_slot[i] = UINT32_MAX;
+        for (uint32_t b = 0u; b < nb; ++b) {
+            const PirBlock *blk = &fn->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                PirInstId iid = blk->insts.data[j];
+                const PirInst *ins = &fn->insts.data[iid];
+                if (ins->op == PIR_OP_ALLOCA_PTR) {
+                    uint64_t sz = ins->imm_u64 > 0u ? ins->imm_u64 : 1u;
+                    uint32_t al = ins->align > 0u ? ins->align : default_alloca_align;
+                    out->alloca_slot[iid] = mfunc_add_slot(mf, sz, al, false);
+                } else if (ins->op == PIR_OP_ALLOCA_DYN) {
+                    mf->has_alloca_dyn = true;
+                }
             }
         }
     }
@@ -605,19 +609,23 @@ void pir_frame_emit_rv_mem_off(MInstVec *out, uint8_t ptr_w, int64_t simm_min, i
 }
 
 static void sparc_emit_slot_mem(MInstVec *out, bool is_load, uint8_t ptr_w,
-                                MPReg reg, MPReg base, int64_t off, uint8_t w, uint32_t loc) {
+                                MPReg reg, MPReg base, int64_t off, uint8_t w,
+                                bool is_signed, uint8_t align_w, uint32_t loc) {
     bool is_fp = (reg >= 32u && reg < 64u);
     if (is_fp) {
-        PIR_VEC_PUSH(out, minst_make_3(is_load ? MI_T2_VLD : MI_T2_VST, (w == 8u) ? 8u : 4u, loc,
-                                       is_load ? mop_preg_def(reg) : mop_preg_use(reg),
-                                       mop_preg_use(base), mop_imm(off)));
+        MInst m = minst_make_3(is_load ? MI_T2_VLD : MI_T2_VST, (w == 8u) ? 8u : 4u, loc,
+                               is_load ? mop_preg_def(reg) : mop_preg_use(reg),
+                               mop_preg_use(base), mop_imm(off));
+        m.aux_width = align_w;
+        PIR_VEC_PUSH(out, m);
         return;
     }
     uint8_t mw = (w == 1u || w == 2u || w == 4u || (ptr_w == 8u && w == 8u)) ? w : ptr_w;
     MInst m = minst_make_3(is_load ? MI_T2_LD : MI_T2_ST, mw, loc,
                            is_load ? mop_preg_def(reg) : mop_preg_use(reg),
                            mop_preg_use(base), mop_imm(off));
-    if (is_load) m.is_signed = false;
+    if (is_load) m.is_signed = is_signed;
+    m.aux_width = align_w;
     PIR_VEC_PUSH(out, m);
 }
 
@@ -631,7 +639,7 @@ bool pir_frame_lower_sparc(MFunc *mf, bool is_64) {
     const int64_t  outarg_base  = stack_bias + (int64_t)out_hdr;
 
     uint64_t cur = 8u;
-    pir_frame_layout_slots_neg(mf, &cur, stack_bias, ptr_w, max_align, 0u);
+    pir_frame_layout_slots_neg(mf, &cur, stack_bias, ptr_w, max_align, 64u);
     uint64_t local_sz = pir_frame_align_up_u64(cur, 16u);
     uint64_t out_area = pir_frame_align_up_u64(out_hdr + mf->max_out_args_bytes, 16u);
     if (out_area < min_out_area) out_area = min_out_area;
@@ -649,7 +657,8 @@ bool pir_frame_lower_sparc(MFunc *mf, bool is_64) {
             if (mf->is_variadic) {
                 for (uint32_t r = 0u; r < 6u; ++r) {
                     sparc_emit_slot_mem(&out, false, ptr_w, SPARC_I(r), SPARC_FP_REG,
-                                        inarg_base + (int64_t)(r * (uint32_t)ptr_w), ptr_w, 0u);
+                                        inarg_base + (int64_t)(r * (uint32_t)ptr_w),
+                                        ptr_w, false, 0u, 0u);
                 }
             }
         }
@@ -658,7 +667,9 @@ bool pir_frame_lower_sparc(MFunc *mf, bool is_64) {
             MInst ins = blk->insts.data[j];
             uint32_t loc = ins.loc_idx;
 
-            if (ins.op == MI_COPY) {
+            if (ins.op == MI_NOP) {
+                continue;
+            } else if (ins.op == MI_COPY) {
                 MPReg d = ins.ops[0].u.preg, s = ins.ops[1].u.preg;
                 if (d != s) {
                     bool is_fp = (d >= 32u && d < 64u);
@@ -667,20 +678,25 @@ bool pir_frame_lower_sparc(MFunc *mf, bool is_64) {
                                                     loc, mop_preg_def(d), mop_preg_use(s)));
                 }
             } else if (ins.op == MI_LOAD_SLOT || ins.op == MI_STORE_SLOT) {
-                int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset;
+                int64_t extra = (ins.op_count >= 3u && ins.ops[2].kind == MOP_IMM)
+                                ? ins.ops[2].u.imm : 0;
+                int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset + extra;
                 sparc_emit_slot_mem(&out, ins.op == MI_LOAD_SLOT, ptr_w,
-                                    ins.ops[0].u.preg, SPARC_FP_REG, off, ins.width, loc);
+                                    ins.ops[0].u.preg, SPARC_FP_REG, off, ins.width,
+                                    ins.is_signed, ins.aux_width, loc);
             } else if (ins.op == MI_FRAME_ADDR) {
-                int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset + ins.ops[2].u.imm;
+                int64_t extra = (ins.op_count >= 3u && ins.ops[2].kind == MOP_IMM)
+                                ? ins.ops[2].u.imm : 0;
+                int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset + extra;
                 PIR_VEC_PUSH(&out, minst_make_3(MI_T2_ADDI, ptr_w, loc,
                                                 mop_preg_def(ins.ops[0].u.preg),
                                                 mop_preg_use(SPARC_FP_REG), mop_imm(off)));
             } else if (ins.op == MI_LOAD_INARG) {
                 sparc_emit_slot_mem(&out, true, ptr_w, ins.ops[0].u.preg, SPARC_FP_REG,
-                                    inarg_base + ins.ops[1].u.imm, ins.width, loc);
+                                    inarg_base + ins.ops[1].u.imm, ins.width, false, 0u, loc);
             } else if (ins.op == MI_STORE_OUTARG) {
                 sparc_emit_slot_mem(&out, false, ptr_w, ins.ops[0].u.preg, SPARC_SP,
-                                    outarg_base + ins.ops[1].u.imm, ins.width, loc);
+                                    outarg_base + ins.ops[1].u.imm, ins.width, false, 0u, loc);
             } else if (ins.op == MI_T2_ADJ_SP && ins.op_count == 3u) {
                 ins.aux_id = (uint32_t)(stack_bias + (int64_t)out_area);
                 PIR_VEC_PUSH(&out, ins);
@@ -688,6 +704,55 @@ bool pir_frame_lower_sparc(MFunc *mf, bool is_64) {
                 int64_t va_off = inarg_base + (int64_t)mf->va_fixed_stack_bytes;
                 PIR_VEC_PUSH(&out, minst_make_2(MI_VA_START, ptr_w, loc,
                                                 mop_preg_use(ins.ops[0].u.preg), mop_imm(va_off)));
+            } else if (ins.op == MI_T2_RET) {
+                /* Fold preceding GP return-reg mov/li/add/addi into `ret; restore` delay slot. */
+                if (out.len > 0u) {
+                    MInst prev = out.data[out.len - 1u];
+                    if (prev.op_count >= 2u && prev.ops[0].kind == MOP_PREG &&
+                        prev.ops[0].u.preg >= SPARC_I(0u) && prev.ops[0].u.preg <= SPARC_I(5u)) {
+                        MPReg ret_dst = SPARC_O((uint32_t)(prev.ops[0].u.preg - SPARC_I(0u)));
+                        if (prev.op == MI_T2_MOV && prev.op_count == 2u &&
+                            prev.ops[1].kind == MOP_PREG) {
+                            out.len--;
+                            if (prev.ops[1].u.preg != prev.ops[0].u.preg) {
+                                ins.op_count = 3u;
+                                ins.ops[0] = mop_preg_def(ret_dst);
+                                ins.ops[1] = mop_preg_use(SPARC_G0);
+                                ins.ops[2] = mop_preg_use(prev.ops[1].u.preg);
+                            }
+                        } else if (prev.op == MI_T2_LI && prev.op_count == 2u &&
+                                   prev.ops[1].kind == MOP_IMM) {
+                            int64_t imm = is_64 ? prev.ops[1].u.imm
+                                                : (int64_t)(int32_t)(uint32_t)prev.ops[1].u.imm;
+                            if (imm >= -4096 && imm <= 4095) {
+                                out.len--;
+                                ins.op_count = 3u;
+                                ins.ops[0] = mop_preg_def(ret_dst);
+                                ins.ops[1] = mop_preg_use(SPARC_G0);
+                                ins.ops[2] = mop_imm(imm);
+                            }
+                        } else if (prev.op == MI_T2_ADD && prev.op_count == 3u &&
+                                   prev.ops[1].kind == MOP_PREG && prev.ops[2].kind == MOP_PREG) {
+                            out.len--;
+                            ins.op_count = 3u;
+                            ins.ops[0] = mop_preg_def(ret_dst);
+                            ins.ops[1] = mop_preg_use(prev.ops[1].u.preg);
+                            ins.ops[2] = mop_preg_use(prev.ops[2].u.preg);
+                        } else if (prev.op == MI_T2_ADDI && prev.op_count == 3u &&
+                                   prev.ops[1].kind == MOP_PREG && prev.ops[2].kind == MOP_IMM) {
+                            int64_t imm = is_64 ? prev.ops[2].u.imm
+                                                : (int64_t)(int32_t)(uint32_t)prev.ops[2].u.imm;
+                            if (imm >= -4096 && imm <= 4095) {
+                                out.len--;
+                                ins.op_count = 3u;
+                                ins.ops[0] = mop_preg_def(ret_dst);
+                                ins.ops[1] = mop_preg_use(prev.ops[1].u.preg);
+                                ins.ops[2] = mop_imm(imm);
+                            }
+                        }
+                    }
+                }
+                PIR_VEC_PUSH(&out, ins);
             } else {
                 PIR_VEC_PUSH(&out, ins);
             }

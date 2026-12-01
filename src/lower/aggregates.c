@@ -1133,6 +1133,7 @@ bool pir_lower_aggregates(PirModule *mod, const PirTargetSpec *target, PirDiag *
                 return false;
             }
             if (g->align < ly.align) g->align = ly.align;
+            g->flat_size = ly.size;
             if (g->linkage == PIR_LINK_EXTERN) {
                 g->has_type    = true;
                 g->type        = pir_type_scalar(PIR_SCALAR_I8);

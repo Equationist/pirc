@@ -5,6 +5,7 @@
 
 #include "opt/opt.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "ir/verify.h"
@@ -475,6 +476,130 @@ static bool run_target(PirModule *mod, const PirTargetSpec *target, PirDiag *dia
         }
     }
     return verify_after_pass(mod, target, diag);
+}
+
+static void mark_func_alive_by_name(const PirModule *mod, const char *name,
+                                    bool *alive, uint32_t *wl, uint32_t *wl_len) {
+    if (!name) return;
+    for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+        if (!alive[fi] && mod->funcs.data[fi].is_defined &&
+            mod->funcs.data[fi].name && strcmp(mod->funcs.data[fi].name, name) == 0) {
+            alive[fi] = true;
+            wl[(*wl_len)++] = fi;
+        }
+    }
+}
+
+static void mark_func_ops_alive(const PirModule *mod, const PirOperand *ops, uint32_t n,
+                                bool *alive, uint32_t *wl, uint32_t *wl_len) {
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (ops[i].kind == PIR_OPER_SYM) {
+            uint32_t cid = pir_mod_find_func(mod, &ops[i]);
+            if (cid < mod->funcs.len && !alive[cid] && mod->funcs.data[cid].is_defined) {
+                alive[cid] = true;
+                wl[(*wl_len)++] = cid;
+            }
+        }
+    }
+}
+
+/* Prune defined PIR_LINK_INTERNAL functions that are unreachable from all external
+ * roots (non-internal functions, main, naked/custom-section functions, aliases,
+ * global initializers, and module-level assembly). */
+void pir_opt_prune_dead_internal_funcs(PirModule *mod) {
+    uint32_t nfuncs = mod->funcs.len;
+    if (nfuncs == 0u) return;
+
+    bool has_internal_def = false;
+    for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+        const PirFunction *fn = &mod->funcs.data[fi];
+        if (fn->is_defined && fn->linkage == PIR_LINK_INTERNAL) {
+            has_internal_def = true;
+            break;
+        }
+    }
+    if (!has_internal_def) return;
+
+    bool     *alive = (bool *)calloc(nfuncs, sizeof(bool));
+    uint32_t *wl    = (uint32_t *)malloc(nfuncs * sizeof(uint32_t));
+    if (!alive || !wl) abort();
+    uint32_t wl_len = 0u;
+
+    /* 1. Root live functions: non-internal, naked, custom-section, main, or mentioned in module asm. */
+    for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+        const PirFunction *fn = &mod->funcs.data[fi];
+        if (!fn->is_defined) continue;
+        bool is_root = (fn->linkage != PIR_LINK_INTERNAL) ||
+                       (fn->naked_asm != NULL) ||
+                       ((fn->attrs & PIR_FATTR_NAKED) != 0u) ||
+                       (fn->section != NULL) ||
+                       (fn->name != NULL && strcmp(fn->name, "main") == 0);
+        if (!is_root && fn->name != NULL && mod->module_asms.len > 0u) {
+            for (uint32_t ai = 0u; ai < mod->module_asms.len; ++ai) {
+                if (mod->module_asms.data[ai] && strstr(mod->module_asms.data[ai], fn->name) != NULL) {
+                    is_root = true;
+                    break;
+                }
+            }
+        }
+        if (is_root && !alive[fi]) {
+            alive[fi] = true;
+            wl[wl_len++] = fi;
+        }
+    }
+
+    /* 2. Functions referenced by aliases or global initializers. */
+    for (uint32_t ai = 0u; ai < mod->aliases.len; ++ai) {
+        mark_func_alive_by_name(mod, mod->aliases.data[ai].target, alive, wl, &wl_len);
+    }
+    for (uint32_t gi = 0u; gi < mod->globals.len; ++gi) {
+        const PirGlobal *g = &mod->globals.data[gi];
+        for (uint32_t k = 0u; k < g->item_count; ++k) {
+            const PirGlobalItem *it = &g->items[k];
+            if (it->kind == PIR_GITEM_RELOC || it->kind == PIR_GITEM_REL32) {
+                mark_func_alive_by_name(mod, it->sym_name, alive, wl, &wl_len);
+                if (it->kind == PIR_GITEM_REL32) {
+                    mark_func_alive_by_name(mod, it->rel_base, alive, wl, &wl_len);
+                }
+            }
+        }
+    }
+
+    /* 3. Transitive reachability across all live functions' instructions and branch args. */
+    uint32_t head = 0u;
+    while (head < wl_len) {
+        const PirFunction *fn = &mod->funcs.data[wl[head++]];
+        for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+            const PirBlock *blk = &fn->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                mark_func_ops_alive(mod, ins->operands, ins->operand_count, alive, wl, &wl_len);
+                mark_func_ops_alive(mod, ins->targets[0].args, ins->targets[0].arg_count,
+                                    alive, wl, &wl_len);
+                mark_func_ops_alive(mod, ins->targets[1].args, ins->targets[1].arg_count,
+                                    alive, wl, &wl_len);
+                for (uint32_t c = 0u; c < ins->switch_case_count; ++c) {
+                    mark_func_ops_alive(mod, ins->switch_cases[c].target.args,
+                                        ins->switch_cases[c].target.arg_count,
+                                        alive, wl, &wl_len);
+                }
+            }
+        }
+    }
+
+    /* 4. Turn dead defined internal functions into unreferenced extern declarations so
+     * verifier, optimizer, and assembly emission all skip them cleanly without shifting IDs. */
+    for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+        PirFunction *fn = &mod->funcs.data[fi];
+        if (fn->is_defined && fn->linkage == PIR_LINK_INTERNAL && !alive[fi]) {
+            fn->is_defined     = false;
+            fn->linkage        = PIR_LINK_EXTERN;
+            fn->is_weak_extern = false;
+        }
+    }
+
+    free(wl);
+    free(alive);
 }
 
 bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, PirDiag *diag) {

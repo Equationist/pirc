@@ -326,7 +326,7 @@ static const char *pir_scalar_ty_name(Type *ty) {
   case TY_PCHAR:    return "i8";
   case TY_SHORT:    return "i16";
   case TY_INT:      return "i32";
-  case TY_LONG:
+  case TY_LONG:     return (ty->size == 4) ? "i32" : "i64";
   case TY_LONGLONG: return "i64";
   case TY_FLOAT:    return "f32";
   case TY_DOUBLE:
@@ -385,6 +385,9 @@ static int pir_scalar_align(Type *ty) {
   case TY_SHORT:    return 2;
   case TY_INT:
   case TY_FLOAT:    return 4;
+  case TY_LONG:
+  case TY_PTR:
+  case TY_NULLPTR:  return pir_ptr_size();
   default:          return 8;
   }
 }
@@ -897,11 +900,12 @@ static int emit_entry_alloca(int64_t bytes, int32_t align) {
   if (al > 16) {
     /* Runtime over-alignment beyond 16-byte ABI stack alignment */
     int64_t total = bytes + (int64_t)al - 1;
-    uint64_t mask = ~(uint64_t)(al - 1);
+    const char *pit = pir_ptr_int_ty();
+    uint64_t mask = is_ilp32_pir_target() ? (uint32_t)~(uint32_t)(al - 1) : ~(uint64_t)(al - 1);
     sb_printf(&fc->entry_sb, "    %%loc_raw_%d = alloca [%" PRIi64 " x i8], align 16\n", id, total);
-    sb_printf(&fc->entry_sb, "    %%loc_pi_%d = ptrtoint.i64 %%loc_raw_%d\n", id, id);
-    sb_printf(&fc->entry_sb, "    %%loc_pa_%d = add.i64 %%loc_pi_%d, %d [wrap]\n", id, id, al - 1);
-    sb_printf(&fc->entry_sb, "    %%loc_pm_%d = and.i64 %%loc_pa_%d, 0x%" PRIx64 "\n", id, id, mask);
+    sb_printf(&fc->entry_sb, "    %%loc_pi_%d = ptrtoint.%s %%loc_raw_%d\n", id, pit, id);
+    sb_printf(&fc->entry_sb, "    %%loc_pa_%d = add.%s %%loc_pi_%d, %d [wrap]\n", id, pit, id, al - 1);
+    sb_printf(&fc->entry_sb, "    %%loc_pm_%d = and.%s %%loc_pa_%d, 0x%" PRIx64 "\n", id, pit, id, mask);
     sb_printf(&fc->entry_sb, "    %%loc_%d = inttoptr.ptr %%loc_pm_%d\n", id, id);
   } else {
     sb_printf(&fc->entry_sb, "    %%loc_%d = alloca [%" PRIi64 " x i8], align %d\n", id, bytes, al);
@@ -1075,7 +1079,7 @@ static PirVal emit_complex_pack(PirVal re, PirVal im, Type *cty) {
   int32_t al = is_f32 ? 4 : 8;
   int slot = emit_entry_alloca(cty->size, cty->align);
   int p0 = new_tid();
-  sb_printf(&fc->body_sb, "    %%t%d = ptr_add.i64 %%loc_%d, 0\n", p0, slot);
+  sb_printf(&fc->body_sb, "    %%t%d = ptr_add.%s %%loc_%d, 0\n", p0, pir_ptr_int_ty(), slot);
   sb_printf(&fc->body_sb, "    store.%s %%t%d, %%t%d, align %d\n", ft, re.id, p0, al);
   PirVal p1 = emit_ptr_add_imm((PirVal){p0, "ptr"}, al);
   sb_printf(&fc->body_sb, "    store.%s %%t%d, %%t%d, align %d\n", ft, im.id, p1.id, al);
@@ -1098,7 +1102,7 @@ static PirVal emit_complex_muldiv(NodeKind kind, PirVal lv, PirVal rv, Type *cty
   (void)get_pir_agg_type_name(is_f32 ? ty_cfloat : ty_cdouble);
   int slot = emit_entry_alloca(cty->size, cty->align);
   int p = new_tid();
-  sb_printf(&fc->body_sb, "    %%t%d = ptr_add.i64 %%loc_%d, 0\n", p, slot);
+  sb_printf(&fc->body_sb, "    %%t%d = ptr_add.%s %%loc_%d, 0\n", p, pir_ptr_int_ty(), slot);
   sb_printf(&fc->body_sb, "    call @%s(%%t%d, %%t%d, %%t%d, %%t%d, %%t%d)\n",
             fn_name, p, ar.id, ai.id, br.id, bi.id);
   PirVal res = {p, "ptr"};
@@ -1139,13 +1143,14 @@ static int pir_ty_bits(const char *t) {
   if (!strcmp(t, "i8")) return 8;
   if (!strcmp(t, "i16")) return 16;
   if (!strcmp(t, "i32") || !strcmp(t, "f32")) return 32;
-  if (!strcmp(t, "i64") || !strcmp(t, "f64") || !strcmp(t, "ptr")) return 64;
+  if (!strcmp(t, "ptr")) return pir_ptr_size() * 8;
+  if (!strcmp(t, "i64") || !strcmp(t, "f64")) return 64;
   return 64;
 }
 
 static PirVal emit_loc_ptr(int slot_id) {
   int p = new_tid();
-  sb_printf(&fc->body_sb, "    %%t%d = ptr_add.i64 %%loc_%d, 0\n", p, slot_id);
+  sb_printf(&fc->body_sb, "    %%t%d = ptr_add.%s %%loc_%d, 0\n", p, pir_ptr_int_ty(), slot_id);
   PirVal v = {p, "ptr"};
   return v;
 }
@@ -1228,11 +1233,17 @@ static PirVal emit_cast_val(PirVal v, Type *from_ty, Type *to_ty) {
       return v;
     /* Int -> Ptr */
     int sb = pir_ty_bits(src_t);
+    int pb = pir_ptr_size() * 8;
+    const char *pit = pir_ptr_int_ty();
     int cur = v.id;
-    if (sb < 64) {
+    if (sb < pb) {
       int w = new_tid();
       bool is_u = from_ty->is_unsigned || from_ty->kind == TY_BOOL;
-      sb_printf(&fc->body_sb, "    %%t%d = %s.i64 %%t%d\n", w, is_u ? "zext" : "sext", cur);
+      sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d\n", w, is_u ? "zext" : "sext", pit, cur);
+      cur = w;
+    } else if (sb > pb) {
+      int w = new_tid();
+      sb_printf(&fc->body_sb, "    %%t%d = trunc.%s %%t%d\n", w, pit, cur);
       cur = w;
     }
     int r = new_tid();
@@ -1243,14 +1254,20 @@ static PirVal emit_cast_val(PirVal v, Type *from_ty, Type *to_ty) {
 
   if (!strcmp(src_t, "ptr")) {
     /* Ptr -> Int */
-    int p64 = new_tid();
-    sb_printf(&fc->body_sb, "    %%t%d = ptrtoint.i64 %%t%d\n", p64, v.id);
-    if (!strcmp(dst_t, "i64")) {
-      PirVal res = {p64, "i64"};
+    const char *pit = pir_ptr_int_ty();
+    int pb = pir_ptr_size() * 8;
+    int db = pir_ty_bits(dst_t);
+    int pi = new_tid();
+    sb_printf(&fc->body_sb, "    %%t%d = ptrtoint.%s %%t%d\n", pi, pit, v.id);
+    if (!strcmp(dst_t, pit)) {
+      PirVal res = {pi, pit};
       return emit_bitint_norm(res, to_ty);
     }
     int r = new_tid();
-    sb_printf(&fc->body_sb, "    %%t%d = trunc.%s %%t%d\n", r, dst_t, p64);
+    if (db < pb)
+      sb_printf(&fc->body_sb, "    %%t%d = trunc.%s %%t%d\n", r, dst_t, pi);
+    else
+      sb_printf(&fc->body_sb, "    %%t%d = zext.%s %%t%d\n", r, dst_t, pi);
     PirVal res = {r, dst_t};
     return emit_bitint_norm(res, to_ty);
   }
@@ -1328,10 +1345,11 @@ typedef struct {
 static AtomicAlignBlocks emit_atomic_align_begin(PirVal addr, int64_t sz, const char *pfx) {
   need_atomic_lock_helpers = true;
   AtomicAlignBlocks ab = {new_bid(), new_bid(), new_bid()};
+  const char *pit = pir_ptr_int_ty();
   int pi = new_tid(), mis = new_tid(), is_mis = new_tid();
-  sb_printf(&fc->body_sb, "    %%t%d = ptrtoint.i64 %%t%d\n", pi, addr.id);
-  sb_printf(&fc->body_sb, "    %%t%d = and.i64 %%t%d, %" PRIi64 "\n", mis, pi, sz - 1);
-  sb_printf(&fc->body_sb, "    %%t%d = cmp_ne.i64 %%t%d, 0\n", is_mis, mis);
+  sb_printf(&fc->body_sb, "    %%t%d = ptrtoint.%s %%t%d\n", pi, pit, addr.id);
+  sb_printf(&fc->body_sb, "    %%t%d = and.%s %%t%d, %" PRIi64 "\n", mis, pit, pi, sz - 1);
+  sb_printf(&fc->body_sb, "    %%t%d = cmp_ne.%s %%t%d, 0\n", is_mis, pit, mis);
   sb_printf(&fc->body_sb, "    br %%t%d, .%s_slow_%d, .%s_fast_%d\n",
             is_mis, pfx, ab.b_slow, pfx, ab.b_fast);
   fc->terminated = true;
@@ -1390,7 +1408,7 @@ static void emit_atomic_scalar_raw(AtomicOp op, int dst_tid, const char *pt,
 static void emit_atomic_lock_call(AtomicOp op, int addr_id, int src_id, int dst_id, int64_t sz) {
   need_atomic_lock_helpers = true;
   int sz_id = new_tid();
-  sb_printf(&fc->body_sb, "    %%t%d = const.i64 %" PRIi64 "\n", sz_id, sz);
+  sb_printf(&fc->body_sb, "    %%t%d = const.%s %" PRIi64 "\n", sz_id, pir_ptr_int_ty(), sz);
   if (op == AT_LOAD)
     sb_printf(&fc->body_sb, "    call @__pir_atomic_copy_n(%%t%d, %%t%d, %%t%d, %%t%d)\n",
               addr_id, dst_id, addr_id, sz_id);
@@ -1466,8 +1484,8 @@ static PirVal emit_ptr_add_imm(PirVal base, int64_t off) {
     return base;
   ensure_open_block();
   int r = new_tid();
-  sb_printf(&fc->body_sb, "    %%t%d = ptr_add.i64 %%t%d, %" PRIi64 " [inbounds]\n",
-            r, base.id, off);
+  sb_printf(&fc->body_sb, "    %%t%d = ptr_add.%s %%t%d, %" PRIi64 " [inbounds]\n",
+            r, pir_ptr_int_ty(), base.id, off);
   PirVal res = {r, "ptr"};
   return res;
 }
@@ -1770,7 +1788,7 @@ static PirVal emit_stage_padded_atomic_src(PirVal src, int64_t src_sz, int64_t d
                                            int32_t dst_al) {
   int slot = emit_entry_alloca(dst_sz, dst_al);
   int p = new_tid();
-  sb_printf(&fc->body_sb, "    %%t%d = ptr_add.i64 %%loc_%d, 0\n", p, slot);
+  sb_printf(&fc->body_sb, "    %%t%d = ptr_add.%s %%loc_%d, 0\n", p, pir_ptr_int_ty(), slot);
   sb_printf(&fc->body_sb, "    memset %%t%d, 0, %" PRIi64 ", align %d\n", p, dst_sz,
             align_floor_pow2(dst_al));
   if (src_sz > 0) {
@@ -1944,7 +1962,7 @@ static PirVal gen_addr(Node *node) {
     if (var->kind == OBJ_INDIR) {
       LocalInfo *li = register_local(var->vptr, false);
       int r = new_tid();
-      sb_printf(&fc->body_sb, "    %%t%d = load.ptr %%loc_%d, align 8\n", r, li->slot_id);
+      sb_printf(&fc->body_sb, "    %%t%d = load.ptr %%loc_%d, align %d\n", r, li->slot_id, pir_ptr_size());
       PirVal v = {r, "ptr"};
       return v;
     }
@@ -1952,9 +1970,9 @@ static PirVal gen_addr(Node *node) {
       LocalInfo *li = register_local(var, false);
       int r = new_tid();
       if (li->is_byval_param)
-        sb_printf(&fc->body_sb, "    %%t%d = ptr_add.i64 %%p_%d, 0\n", r, li->slot_id);
+        sb_printf(&fc->body_sb, "    %%t%d = ptr_add.%s %%p_%d, 0\n", r, pir_ptr_int_ty(), li->slot_id);
       else
-        sb_printf(&fc->body_sb, "    %%t%d = ptr_add.i64 %%loc_%d, 0\n", r, li->slot_id);
+        sb_printf(&fc->body_sb, "    %%t%d = ptr_add.%s %%loc_%d, 0\n", r, pir_ptr_int_ty(), li->slot_id);
       PirVal v = {r, "ptr"};
       return v;
     }
@@ -2099,7 +2117,7 @@ static PirVal gen_funcall(Node *node) {
         } else if (asz > 0 && eff_al < req_al) {
           int slot = emit_entry_alloca(asz, req_al);
           int sp = new_tid();
-          sb_printf(&fc->body_sb, "    %%t%d = ptr_add.i64 %%loc_%d, 0\n", sp, slot);
+          sb_printf(&fc->body_sb, "    %%t%d = ptr_add.%s %%loc_%d, 0\n", sp, pir_ptr_int_ty(), slot);
           sb_printf(&fc->body_sb, "    memcpy %%t%d, %%t%d, %" PRIi64 ", align %d\n",
                     sp, av.id, asz, eff_al);
           av.id = sp;
@@ -2202,7 +2220,7 @@ static PirVal gen_funcall(Node *node) {
 
   if (has_retbuf) {
     int rp = new_tid();
-    sb_printf(&fc->body_sb, "    %%t%d = ptr_add.i64 %%loc_%d, 0\n", rp, rb_li->slot_id);
+    sb_printf(&fc->body_sb, "    %%t%d = ptr_add.%s %%loc_%d, 0\n", rp, pir_ptr_int_ty(), rb_li->slot_id);
     PirVal v = {rp, "ptr"};
     return v;
   }
@@ -2391,7 +2409,7 @@ static int emit_cas_lock_call(PirVal addr, PirVal old_ptr, PirVal eff_old, PirVa
                               const char *done_pfx, int done_bid, bool pass_ok_arg) {
   need_atomic_lock_helpers = true;
   int sz_id = new_tid(), ok = new_tid();
-  sb_printf(&fc->body_sb, "    %%t%d = const.i64 %" PRIi64 "\n", sz_id, cas_sz);
+  sb_printf(&fc->body_sb, "    %%t%d = const.%s %" PRIi64 "\n", sz_id, pir_ptr_int_ty(), cas_sz);
   sb_printf(&fc->body_sb,
             "    %%t%d = call @__pir_atomic_cas_n(%%t%d, %%t%d, %%t%d, %%t%d)\n",
             ok, addr.id, eff_old.id, des_p.id, sz_id);
@@ -2464,7 +2482,9 @@ static PirVal gen_expr(Node *node) {
         sb_printf(&fc->body_sb, "    %%t%d = const.ptr 0\n", r);
       } else {
         int iv = new_tid();
-        sb_printf(&fc->body_sb, "    %%t%d = const.i64 0x%" PRIx64 "\n", iv, (uint64_t)node->num.val);
+        const char *pit = pir_ptr_int_ty();
+        uint64_t pval = is_ilp32_pir_target() ? (uint32_t)node->num.val : (uint64_t)node->num.val;
+        sb_printf(&fc->body_sb, "    %%t%d = const.%s 0x%" PRIx64 "\n", iv, pit, pval);
         sb_printf(&fc->body_sb, "    %%t%d = inttoptr.ptr %%t%d\n", r, iv);
       }
       PirVal v = {r, "ptr"};
@@ -2479,7 +2499,7 @@ static PirVal gen_expr(Node *node) {
       int32_t cnt = (int32_t)((node->ty->bit_cnt + 63) / 64);
       int32_t total_q = (int32_t)((node->ty->size + 7) / 8);
       int p = new_tid();
-      sb_printf(&fc->body_sb, "    %%t%d = ptr_add.i64 %%loc_%d, 0\n", p, slot);
+      sb_printf(&fc->body_sb, "    %%t%d = ptr_add.%s %%loc_%d, 0\n", p, pir_ptr_int_ty(), slot);
       uint64_t last_w = 0;
       for (int32_t i = 0; i < total_q; i++) {
         uint64_t w;
@@ -2789,9 +2809,11 @@ static PirVal gen_expr(Node *node) {
 
   case ND_ALLOCA:
   case ND_ALLOCA_ZINIT: {
+    const char *pit = pir_ptr_int_ty();
+    int psz = pir_ptr_size();
     PirVal sz = gen_expr(node->m.lhs);
-    if (strcmp(sz.ty, "i64") != 0)
-      sz = emit_cast_val(sz, node->m.lhs->ty, ty_ulong);
+    if (strcmp(sz.ty, pit) != 0)
+      sz = emit_cast_val(sz, node->m.lhs->ty, ty_size_t);
     ensure_open_block();
     int32_t al = 16;
     if (node->m.var) {
@@ -2813,10 +2835,10 @@ static PirVal gen_expr(Node *node) {
     if (fc->fn->dealloc_vla && node->m.var && node->m.var->vptr) {
       LocalInfo *li = register_local(node->m.var->vptr, false);
       if (li->vla_save_slot < 0)
-        li->vla_save_slot = emit_entry_scalar_alloca("ptr", 8, 8);
+        li->vla_save_slot = emit_entry_scalar_alloca("ptr", psz, psz);
       int sp = new_tid();
       sb_printf(&fc->body_sb, "    %%t%d = stacksave\n", sp);
-      sb_printf(&fc->body_sb, "    store.ptr %%t%d, %%loc_%d, align 8\n", sp, li->vla_save_slot);
+      sb_printf(&fc->body_sb, "    store.ptr %%t%d, %%loc_%d, align %d\n", sp, li->vla_save_slot, psz);
     }
     int r = new_tid();
     if (p2 > 16) {
@@ -2825,12 +2847,12 @@ static PirVal gen_expr(Node *node) {
       int pi = new_tid();
       int pa = new_tid();
       int pm = new_tid();
-      uint64_t mask = ~(uint64_t)(p2 - 1);
-      sb_printf(&fc->body_sb, "    %%t%d = add.i64 %%t%d, %d [wrap]\n", extra, sz.id, p2 - 1);
+      uint64_t mask = is_ilp32_pir_target() ? (uint32_t)~(uint32_t)(p2 - 1) : ~(uint64_t)(p2 - 1);
+      sb_printf(&fc->body_sb, "    %%t%d = add.%s %%t%d, %d [wrap]\n", extra, pit, sz.id, p2 - 1);
       sb_printf(&fc->body_sb, "    %%t%d = alloca_dyn %%t%d, align 16\n", raw, extra);
-      sb_printf(&fc->body_sb, "    %%t%d = ptrtoint.i64 %%t%d\n", pi, raw);
-      sb_printf(&fc->body_sb, "    %%t%d = add.i64 %%t%d, %d [wrap]\n", pa, pi, p2 - 1);
-      sb_printf(&fc->body_sb, "    %%t%d = and.i64 %%t%d, 0x%" PRIx64 "\n", pm, pa, mask);
+      sb_printf(&fc->body_sb, "    %%t%d = ptrtoint.%s %%t%d\n", pi, pit, raw);
+      sb_printf(&fc->body_sb, "    %%t%d = add.%s %%t%d, %d [wrap]\n", pa, pit, pi, p2 - 1);
+      sb_printf(&fc->body_sb, "    %%t%d = and.%s %%t%d, 0x%" PRIx64 "\n", pm, pit, pa, mask);
       sb_printf(&fc->body_sb, "    %%t%d = inttoptr.ptr %%t%d\n", r, pm);
     } else {
       sb_printf(&fc->body_sb, "    %%t%d = alloca_dyn %%t%d, align 16\n", r, sz.id);
@@ -2840,7 +2862,7 @@ static PirVal gen_expr(Node *node) {
     }
     if (node->m.var && node->m.var->vptr) {
       LocalInfo *li = register_local(node->m.var->vptr, false);
-      sb_printf(&fc->body_sb, "    store.ptr %%t%d, %%loc_%d, align 8\n", r, li->slot_id);
+      sb_printf(&fc->body_sb, "    store.ptr %%t%d, %%loc_%d, align %d\n", r, li->slot_id, psz);
     }
     PirVal v = {r, "ptr"};
     return v;
@@ -2987,7 +3009,7 @@ static PirVal gen_expr(Node *node) {
     if (is_mem_val_ty(ty)) {
       int slot = emit_entry_alloca(ty->size > 0 ? ty->size : 1, ty->align);
       int p = new_tid();
-      sb_printf(&fc->body_sb, "    %%t%d = ptr_add.i64 %%loc_%d, 0\n", p, slot);
+      sb_printf(&fc->body_sb, "    %%t%d = ptr_add.%s %%loc_%d, 0\n", p, pir_ptr_int_ty(), slot);
       if (ty->size > 0) {
         sb_printf(&fc->body_sb, "    va_arg_buf @%s, %%t%d, %%t%d\n",
                   get_pir_agg_type_name(ty), p, ap_ptr.id);
@@ -3001,7 +3023,7 @@ static PirVal gen_expr(Node *node) {
       int val = new_tid();
       int p = new_tid();
       sb_printf(&fc->body_sb, "    %%t%d = va_arg.%s %%t%d\n", val, pt, ap_ptr.id);
-      sb_printf(&fc->body_sb, "    %%t%d = ptr_add.i64 %%loc_%d, 0\n", p, slot);
+      sb_printf(&fc->body_sb, "    %%t%d = ptr_add.%s %%loc_%d, 0\n", p, pir_ptr_int_ty(), slot);
       sb_printf(&fc->body_sb, "    store.%s %%t%d, %%t%d, align %d\n", pt, val, p, al);
       PirVal v = {p, "ptr"};
       return v;
@@ -3036,19 +3058,20 @@ static PirVal gen_expr(Node *node) {
     Type *rty = node->m.rhs->ty;
 
     /* Pointer arithmetic */
+    const char *pit = pir_ptr_int_ty();
     if (node->kind == ND_ADD && (is_ptr(lty) || is_decay_ty(lty))) {
-      if (strcmp(rv.ty, "i64") != 0)
-        rv = emit_cast_val(rv, rty, ty_long);
+      if (strcmp(rv.ty, pit) != 0)
+        rv = emit_cast_val(rv, rty, ty_ptrdiff_t);
       int r = new_tid();
-      sb_printf(&fc->body_sb, "    %%t%d = ptr_add.i64 %%t%d, %%t%d\n", r, lv.id, rv.id);
+      sb_printf(&fc->body_sb, "    %%t%d = ptr_add.%s %%t%d, %%t%d\n", r, pit, lv.id, rv.id);
       PirVal v = {r, "ptr"};
       return v;
     }
     if (node->kind == ND_ADD && (is_ptr(rty) || is_decay_ty(rty))) {
-      if (strcmp(lv.ty, "i64") != 0)
-        lv = emit_cast_val(lv, lty, ty_long);
+      if (strcmp(lv.ty, pit) != 0)
+        lv = emit_cast_val(lv, lty, ty_ptrdiff_t);
       int r = new_tid();
-      sb_printf(&fc->body_sb, "    %%t%d = ptr_add.i64 %%t%d, %%t%d\n", r, rv.id, lv.id);
+      sb_printf(&fc->body_sb, "    %%t%d = ptr_add.%s %%t%d, %%t%d\n", r, pit, rv.id, lv.id);
       PirVal v = {r, "ptr"};
       return v;
     }
@@ -3057,18 +3080,18 @@ static PirVal gen_expr(Node *node) {
         int a = new_tid();
         int b = new_tid();
         int r = new_tid();
-        sb_printf(&fc->body_sb, "    %%t%d = ptrtoint.i64 %%t%d\n", a, lv.id);
-        sb_printf(&fc->body_sb, "    %%t%d = ptrtoint.i64 %%t%d\n", b, rv.id);
-        sb_printf(&fc->body_sb, "    %%t%d = sub.i64 %%t%d, %%t%d [wrap]\n", r, a, b);
-        PirVal v = {r, "i64"};
+        sb_printf(&fc->body_sb, "    %%t%d = ptrtoint.%s %%t%d\n", a, pit, lv.id);
+        sb_printf(&fc->body_sb, "    %%t%d = ptrtoint.%s %%t%d\n", b, pit, rv.id);
+        sb_printf(&fc->body_sb, "    %%t%d = sub.%s %%t%d, %%t%d [wrap]\n", r, pit, a, b);
+        PirVal v = {r, pit};
         return v;
       }
-      if (strcmp(rv.ty, "i64") != 0)
-        rv = emit_cast_val(rv, rty, ty_long);
+      if (strcmp(rv.ty, pit) != 0)
+        rv = emit_cast_val(rv, rty, ty_ptrdiff_t);
       int neg = new_tid();
       int r = new_tid();
-      sb_printf(&fc->body_sb, "    %%t%d = sub.i64 0, %%t%d [wrap]\n", neg, rv.id);
-      sb_printf(&fc->body_sb, "    %%t%d = ptr_add.i64 %%t%d, %%t%d\n", r, lv.id, neg);
+      sb_printf(&fc->body_sb, "    %%t%d = sub.%s 0, %%t%d [wrap]\n", neg, pit, rv.id);
+      sb_printf(&fc->body_sb, "    %%t%d = ptr_add.%s %%t%d, %%t%d\n", r, pit, lv.id, neg);
       PirVal v = {r, "ptr"};
       return v;
     }
@@ -3276,13 +3299,14 @@ static void gen_defr(Node *node) {
       if (fc->fn->dealloc_vla && !fc->terminated) {
         int sp = new_tid();
         int save_slot = fc->vla_sp_slot;
+        int psz = pir_ptr_size();
         if (defr->vla) {
           LocalInfo *li = register_local(defr->vla, false);
           if (li->vla_save_slot < 0)
-            li->vla_save_slot = emit_entry_scalar_alloca("ptr", 8, 8);
+            li->vla_save_slot = emit_entry_scalar_alloca("ptr", psz, psz);
           save_slot = li->vla_save_slot;
         }
-        sb_printf(&fc->body_sb, "    %%t%d = load.ptr %%loc_%d, align 8\n", sp, save_slot);
+        sb_printf(&fc->body_sb, "    %%t%d = load.ptr %%loc_%d, align %d\n", sp, save_slot, psz);
         sb_printf(&fc->body_sb, "    stackrestore %%t%d\n", sp);
       }
       defr = defr->next;
@@ -3688,10 +3712,11 @@ void emit_text(Obj *fn) {
 
   /* Save stack pointer in entry if function deallocates VLAs */
   if (fn->dealloc_vla) {
-    ctx.vla_sp_slot = emit_entry_scalar_alloca("ptr", 8, 8);
+    int psz = pir_ptr_size();
+    ctx.vla_sp_slot = emit_entry_scalar_alloca("ptr", psz, psz);
     int sp = new_tid();
     sb_printf(&ctx.entry_sb, "    %%t%d = stacksave\n", sp);
-    sb_printf(&ctx.entry_sb, "    store.ptr %%t%d, %%loc_%d, align 8\n", sp, ctx.vla_sp_slot);
+    sb_printf(&ctx.entry_sb, "    store.ptr %%t%d, %%loc_%d, align %d\n", sp, ctx.vla_sp_slot, psz);
   }
 
   /* Emit function body */
@@ -3890,7 +3915,7 @@ static void emit_global_def(SBuf *sb, Obj *var) {
       else if (rel->addend < 0)
         sb_printf(sb, " - %" PRIu64, -(uint64_t)rel->addend);
       rel = rel->next;
-      pos += 8;
+      pos += pir_ptr_size();
       continue;
     }
 
@@ -4067,106 +4092,110 @@ int codegen(Obj *prog, FILE *out) {
   }
 
   if (need_atomic_lock_helpers) {
-    static const char *atomic_helpers =
+    const char *pit = pir_ptr_int_ty();
+    fprintf(out,
       "\n"
-      "func @__pir_atomic_lock(%addr: ptr) -> ptr {\n"
+      "func @__pir_atomic_lock(%%addr: ptr) -> ptr {\n"
       ".entry:\n"
-      "    %pi = ptrtoint.i64 %addr\n"
-      "    %sh = shr.i64 %pi, 4 [mask]\n"
-      "    %idx = and.i64 %sh, 63\n"
-      "    %off = shl.i64 %idx, 2 [mask]\n"
-      "    %tbl = addr @__pir_atomic_locks\n"
-      "    %lp = ptr_add.i64 %tbl, %off\n"
-      "    %c1 = const.i32 1\n"
+      "    %%pi = ptrtoint.%s %%addr\n"
+      "    %%sh = shr.%s %%pi, 4 [mask]\n"
+      "    %%idx = and.%s %%sh, 63\n"
+      "    %%off = shl.%s %%idx, 2 [mask]\n"
+      "    %%tbl = addr @__pir_atomic_locks\n"
+      "    %%lp = ptr_add.%s %%tbl, %%off\n"
+      "    %%c1 = const.i32 1\n"
       "    jmp .spin\n"
       ".spin:\n"
-      "    %old = atomic_rmw.xchg.i32 %lp, %c1 [acquire]\n"
-      "    %busy = cmp_ne.i32 %old, 0\n"
-      "    br %busy, .spin, .done\n"
+      "    %%old = atomic_rmw.xchg.i32 %%lp, %%c1 [acquire]\n"
+      "    %%busy = cmp_ne.i32 %%old, 0\n"
+      "    br %%busy, .spin, .done\n"
       ".done:\n"
-      "    ret %lp\n"
+      "    ret %%lp\n"
       "}\n\n"
-      "func @__pir_atomic_copy_n(%laddr: ptr, %dst: ptr, %src: ptr, %sz: i64) -> void {\n"
+      "func @__pir_atomic_copy_n(%%laddr: ptr, %%dst: ptr, %%src: ptr, %%sz: %s) -> void {\n"
       ".entry:\n"
-      "    %lp = call @__pir_atomic_lock(%laddr)\n"
-      "    %z = const.i64 0\n"
-      "    jmp .loop(%z)\n"
-      ".loop(%i: i64):\n"
-      "    %done = cmp_ge_u.i64 %i, %sz\n"
-      "    br %done, .unlock, .step\n"
+      "    %%lp = call @__pir_atomic_lock(%%laddr)\n"
+      "    %%z = const.%s 0\n"
+      "    jmp .loop(%%z)\n"
+      ".loop(%%i: %s):\n"
+      "    %%done = cmp_ge_u.%s %%i, %%sz\n"
+      "    br %%done, .unlock, .step\n"
       ".step:\n"
-      "    %ps = ptr_add.i64 %src, %i\n"
-      "    %pd = ptr_add.i64 %dst, %i\n"
-      "    %b = load.i8 %ps, align 1\n"
-      "    store.i8 %b, %pd, align 1\n"
-      "    %ni = add.i64 %i, 1 [wrap]\n"
-      "    jmp .loop(%ni)\n"
+      "    %%ps = ptr_add.%s %%src, %%i\n"
+      "    %%pd = ptr_add.%s %%dst, %%i\n"
+      "    %%b = load.i8 %%ps, align 1\n"
+      "    store.i8 %%b, %%pd, align 1\n"
+      "    %%ni = add.%s %%i, 1 [wrap]\n"
+      "    jmp .loop(%%ni)\n"
       ".unlock:\n"
-      "    %c0 = const.i32 0\n"
-      "    atomic_store.i32 %c0, %lp [release]\n"
+      "    %%c0 = const.i32 0\n"
+      "    atomic_store.i32 %%c0, %%lp [release]\n"
       "    ret\n"
       "}\n\n"
-      "func @__pir_atomic_exch_n(%addr: ptr, %newp: ptr, %oldp: ptr, %sz: i64) -> void {\n"
+      "func @__pir_atomic_exch_n(%%addr: ptr, %%newp: ptr, %%oldp: ptr, %%sz: %s) -> void {\n"
       ".entry:\n"
-      "    %lp = call @__pir_atomic_lock(%addr)\n"
-      "    %z = const.i64 0\n"
-      "    jmp .loop(%z)\n"
-      ".loop(%i: i64):\n"
-      "    %done = cmp_ge_u.i64 %i, %sz\n"
-      "    br %done, .unlock, .step\n"
+      "    %%lp = call @__pir_atomic_lock(%%addr)\n"
+      "    %%z = const.%s 0\n"
+      "    jmp .loop(%%z)\n"
+      ".loop(%%i: %s):\n"
+      "    %%done = cmp_ge_u.%s %%i, %%sz\n"
+      "    br %%done, .unlock, .step\n"
       ".step:\n"
-      "    %pa = ptr_add.i64 %addr, %i\n"
-      "    %pn = ptr_add.i64 %newp, %i\n"
-      "    %po = ptr_add.i64 %oldp, %i\n"
-      "    %bo = load.i8 %pa, align 1\n"
-      "    %bn = load.i8 %pn, align 1\n"
-      "    store.i8 %bo, %po, align 1\n"
-      "    store.i8 %bn, %pa, align 1\n"
-      "    %ni = add.i64 %i, 1 [wrap]\n"
-      "    jmp .loop(%ni)\n"
+      "    %%pa = ptr_add.%s %%addr, %%i\n"
+      "    %%pn = ptr_add.%s %%newp, %%i\n"
+      "    %%po = ptr_add.%s %%oldp, %%i\n"
+      "    %%bo = load.i8 %%pa, align 1\n"
+      "    %%bn = load.i8 %%pn, align 1\n"
+      "    store.i8 %%bo, %%po, align 1\n"
+      "    store.i8 %%bn, %%pa, align 1\n"
+      "    %%ni = add.%s %%i, 1 [wrap]\n"
+      "    jmp .loop(%%ni)\n"
       ".unlock:\n"
-      "    %c0 = const.i32 0\n"
-      "    atomic_store.i32 %c0, %lp [release]\n"
+      "    %%c0 = const.i32 0\n"
+      "    atomic_store.i32 %%c0, %%lp [release]\n"
       "    ret\n"
       "}\n\n"
-      "func @__pir_atomic_cas_n(%addr: ptr, %exp: ptr, %des: ptr, %sz: i64) -> i8 {\n"
+      "func @__pir_atomic_cas_n(%%addr: ptr, %%exp: ptr, %%des: ptr, %%sz: %s) -> i8 {\n"
       ".entry:\n"
-      "    %lp = call @__pir_atomic_lock(%addr)\n"
-      "    %z = const.i64 0\n"
-      "    jmp .cmploop(%z)\n"
-      ".cmploop(%i: i64):\n"
-      "    %done = cmp_ge_u.i64 %i, %sz\n"
-      "    br %done, .eq, .chk\n"
+      "    %%lp = call @__pir_atomic_lock(%%addr)\n"
+      "    %%z = const.%s 0\n"
+      "    jmp .cmploop(%%z)\n"
+      ".cmploop(%%i: %s):\n"
+      "    %%done = cmp_ge_u.%s %%i, %%sz\n"
+      "    br %%done, .eq, .chk\n"
       ".chk:\n"
-      "    %pa = ptr_add.i64 %addr, %i\n"
-      "    %pe = ptr_add.i64 %exp, %i\n"
-      "    %ba = load.i8 %pa, align 1\n"
-      "    %be = load.i8 %pe, align 1\n"
-      "    %same = cmp_eq.i8 %ba, %be\n"
-      "    %ni = add.i64 %i, 1 [wrap]\n"
-      "    br %same, .cmploop(%ni), .ne\n"
+      "    %%pa = ptr_add.%s %%addr, %%i\n"
+      "    %%pe = ptr_add.%s %%exp, %%i\n"
+      "    %%ba = load.i8 %%pa, align 1\n"
+      "    %%be = load.i8 %%pe, align 1\n"
+      "    %%same = cmp_eq.i8 %%ba, %%be\n"
+      "    %%ni = add.%s %%i, 1 [wrap]\n"
+      "    br %%same, .cmploop(%%ni), .ne\n"
       ".eq:\n"
-      "    %r1 = const.i8 1\n"
-      "    jmp .copyloop(%z, %addr, %des, %r1)\n"
+      "    %%r1 = const.i8 1\n"
+      "    jmp .copyloop(%%z, %%addr, %%des, %%r1)\n"
       ".ne:\n"
-      "    %r0 = const.i8 0\n"
-      "    jmp .copyloop(%z, %exp, %addr, %r0)\n"
-      ".copyloop(%j: i64, %dst: ptr, %src: ptr, %rv: i8):\n"
-      "    %cdone = cmp_ge_u.i64 %j, %sz\n"
-      "    br %cdone, .unlock, .cstep\n"
+      "    %%r0 = const.i8 0\n"
+      "    jmp .copyloop(%%z, %%exp, %%addr, %%r0)\n"
+      ".copyloop(%%j: %s, %%dst: ptr, %%src: ptr, %%rv: i8):\n"
+      "    %%cdone = cmp_ge_u.%s %%j, %%sz\n"
+      "    br %%cdone, .unlock, .cstep\n"
       ".cstep:\n"
-      "    %ps = ptr_add.i64 %src, %j\n"
-      "    %pd = ptr_add.i64 %dst, %j\n"
-      "    %b = load.i8 %ps, align 1\n"
-      "    store.i8 %b, %pd, align 1\n"
-      "    %nj = add.i64 %j, 1 [wrap]\n"
-      "    jmp .copyloop(%nj, %dst, %src, %rv)\n"
+      "    %%ps = ptr_add.%s %%src, %%j\n"
+      "    %%pd = ptr_add.%s %%dst, %%j\n"
+      "    %%b = load.i8 %%ps, align 1\n"
+      "    store.i8 %%b, %%pd, align 1\n"
+      "    %%nj = add.%s %%j, 1 [wrap]\n"
+      "    jmp .copyloop(%%nj, %%dst, %%src, %%rv)\n"
       ".unlock:\n"
-      "    %c0 = const.i32 0\n"
-      "    atomic_store.i32 %c0, %lp [release]\n"
-      "    ret %rv\n"
-      "}\n";
-    fputs(atomic_helpers, out);
+      "    %%c0 = const.i32 0\n"
+      "    atomic_store.i32 %%c0, %%lp [release]\n"
+      "    ret %%rv\n"
+      "}\n",
+      pit, pit, pit, pit, pit,
+      pit, pit, pit, pit, pit, pit, pit,
+      pit, pit, pit, pit, pit, pit, pit, pit,
+      pit, pit, pit, pit, pit, pit, pit, pit, pit, pit, pit, pit);
   }
 
   sb_free(&ext_sb);

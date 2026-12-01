@@ -86,7 +86,10 @@ void platform_init_cc1(void) {
   /* macOS 15+ <math.h> unconditionally declares _Float16 prototypes */
   define_macro("_Float16", "float");
 
-  init_ty_lp64();
+  if (is_ilp32_pir_target())
+    init_ty_ilp32();
+  else
+    init_ty_lp64();
 }
 
 void platform_stdinc_paths(StringArray *paths) {

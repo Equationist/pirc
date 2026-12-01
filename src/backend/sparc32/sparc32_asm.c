@@ -27,6 +27,28 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef struct {
+    PirAsmBaseCtx   base;
+    const uint32_t *blk_redir;
+    PirConstPool    pool;
+    uint32_t        lbl_seq;
+} Sparc32AsmCtx;
+
+static uint32_t redir_blk(const Sparc32AsmCtx *ctx, uint32_t b) {
+    return ctx->blk_redir ? ctx->blk_redir[b] : b;
+}
+
+static const char *sparc_fp_br_cc(uint32_t pred) {
+    /* Exact SPARCv8 FP branch predicates for PIR_OP_FCMP_OEQ..PIR_OP_FCMP_UGE (0..11):
+     * 0:OEQ(fbe) 1:ONE(fblg) 2:OLT(fbl) 3:OLE(fble) 4:OGT(fbg) 5:OGE(fbge)
+     * 6:UEQ(fbue) 7:UNE(fbne) 8:ULT(fbul) 9:ULE(fbule) 10:UGT(fbug) 11:UGE(fbuge) */
+    static const char *const FBR_CC[12] = {
+        "fbe", "fblg", "fbl", "fble", "fbg", "fbge",
+        "fbue", "fbne", "fbul", "fbule", "fbug", "fbuge"
+    };
+    return (pred < 12u) ? FBR_CC[pred] : "fbe";
+}
+
 static const char *sparc_reg_name(MPReg r) {
     static const char *const G_N[8] = { "%g0", "%g1", "%g2", "%g3", "%g4", "%g5", "%g6", "%g7" };
     static const char *const O_N[8] = { "%o0", "%o1", "%o2", "%o3", "%o4", "%o5", "%sp", "%o7" };
@@ -96,8 +118,14 @@ static const char *emit_addr_g1(FILE *out, MPReg base, int64_t disp, int64_t *ou
     return "%g1";
 }
 
-static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t func_id,
-                              const MInst *ins, PirConstPool *pool, uint32_t *lbl_seq) {
+static void emit_inst_sparc32(void *vctx, const MFunc *mf, const MInst *ins) {
+    Sparc32AsmCtx *ctx = (Sparc32AsmCtx *)vctx;
+    FILE *out = ctx->base.out;
+    const PirTargetSpec *target = ctx->base.target;
+    const char *lp = pir_asm_lbl_pfx(target);
+    uint32_t func_id = mf->fn_index;
+    PirConstPool *pool = &ctx->pool;
+    uint32_t *lbl_seq = &ctx->lbl_seq;
     switch ((int)ins->op) {
         case MI_T2_LI:
             emit_li_reg(out, sparc_reg_name(ins->ops[0].u.preg), (uint32_t)ins->ops[1].u.imm);
@@ -181,7 +209,8 @@ static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t f
         }
 
         case MI_T2_ST: {
-            const char *sn = sparc_reg_name(ins->ops[0].u.preg);
+            MPReg sreg = ins->ops[0].u.preg;
+            const char *sn = sparc_reg_name(sreg);
             MPReg base = ins->ops[1].u.preg;
             int64_t disp = ins->ops[2].u.imm;
             bool unaligned = (ins->aux_width > 0u && ins->aux_width < ins->width);
@@ -193,9 +222,14 @@ static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t f
                     fprintf(out, "\tadd %s, %%g1, %%g1\n", sparc_reg_name(base));
                     br = "%g1"; imm = 0;
                 }
-                fprintf(out, "\tsrl %s, 8, %%g2\n", sn);
-                pir_asm_sparc_emit_mem_op(out, "stb", "%g2", br, imm, true);
-                pir_asm_sparc_emit_mem_op(out, "stb", sn, br, imm + 1, true);
+                if (sreg == SPARC_G0) {
+                    pir_asm_sparc_emit_mem_op(out, "stb", "%g0", br, imm, true);
+                    pir_asm_sparc_emit_mem_op(out, "stb", "%g0", br, imm + 1, true);
+                } else {
+                    fprintf(out, "\tsrl %s, 8, %%g2\n", sn);
+                    pir_asm_sparc_emit_mem_op(out, "stb", "%g2", br, imm, true);
+                    pir_asm_sparc_emit_mem_op(out, "stb", sn, br, imm + 1, true);
+                }
             } else if (unaligned && ins->width == 4u) {
                 int64_t imm = 0;
                 const char *br = emit_addr_g1(out, base, disp, &imm);
@@ -204,13 +238,19 @@ static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t f
                     fprintf(out, "\tadd %s, %%g1, %%g1\n", sparc_reg_name(base));
                     br = "%g1"; imm = 0;
                 }
-                fprintf(out, "\tsrl %s, 24, %%g2\n", sn);
-                pir_asm_sparc_emit_mem_op(out, "stb", "%g2", br, imm, true);
-                fprintf(out, "\tsrl %s, 16, %%g2\n", sn);
-                pir_asm_sparc_emit_mem_op(out, "stb", "%g2", br, imm + 1, true);
-                fprintf(out, "\tsrl %s, 8, %%g2\n", sn);
-                pir_asm_sparc_emit_mem_op(out, "stb", "%g2", br, imm + 2, true);
-                pir_asm_sparc_emit_mem_op(out, "stb", sn, br, imm + 3, true);
+                if (sreg == SPARC_G0) {
+                    for (int64_t k = 0; k < 4; ++k) {
+                        pir_asm_sparc_emit_mem_op(out, "stb", "%g0", br, imm + k, true);
+                    }
+                } else {
+                    fprintf(out, "\tsrl %s, 24, %%g2\n", sn);
+                    pir_asm_sparc_emit_mem_op(out, "stb", "%g2", br, imm, true);
+                    fprintf(out, "\tsrl %s, 16, %%g2\n", sn);
+                    pir_asm_sparc_emit_mem_op(out, "stb", "%g2", br, imm + 1, true);
+                    fprintf(out, "\tsrl %s, 8, %%g2\n", sn);
+                    pir_asm_sparc_emit_mem_op(out, "stb", "%g2", br, imm + 2, true);
+                    pir_asm_sparc_emit_mem_op(out, "stb", sn, br, imm + 3, true);
+                }
             } else {
                 const char *mn = (ins->width == 1u) ? "stb" : (ins->width == 2u) ? "sth" : "st";
                 int64_t imm = 0;
@@ -375,19 +415,45 @@ static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t f
             break;
         }
 
-        case MI_T2_SUB:
-            fprintf(out, "\tsub %s, %s, %s\n",
+        case MI_T2_SUB: {
+            const char *dn = sparc_reg_name(ins->ops[0].u.preg);
+            const char *ln = sparc_reg_name(ins->ops[1].u.preg);
+            if (ins->ops[2].kind == MOP_IMM) {
+                int64_t imm = (int64_t)(int32_t)(uint32_t)ins->ops[2].u.imm;
+                if (fits_simm13(imm)) {
+                    fprintf(out, "\tsub %s, %" PRId64 ", %s\n", ln, imm, dn);
+                } else {
+                    emit_li_reg(out, "%g1", (uint32_t)(int32_t)imm);
+                    fprintf(out, "\tsub %s, %%g1, %s\n", ln, dn);
+                }
+            } else {
+                fprintf(out, "\tsub %s, %s, %s\n", ln, sparc_reg_name(ins->ops[2].u.preg), dn);
+            }
+            break;
+        }
+
+        case MI_T2_NEG:
+            fprintf(out, "\tsub %%g0, %s, %s\n",
                     sparc_reg_name(ins->ops[1].u.preg),
-                    sparc_reg_name(ins->ops[2].u.preg),
                     sparc_reg_name(ins->ops[0].u.preg));
             break;
 
-        case MI_T2_MUL:
-            fprintf(out, "\tsmul %s, %s, %s\n",
-                    sparc_reg_name(ins->ops[1].u.preg),
-                    sparc_reg_name(ins->ops[2].u.preg),
-                    sparc_reg_name(ins->ops[0].u.preg));
+        case MI_T2_MUL: {
+            const char *dn = sparc_reg_name(ins->ops[0].u.preg);
+            const char *ln = sparc_reg_name(ins->ops[1].u.preg);
+            if (ins->ops[2].kind == MOP_IMM) {
+                int64_t imm = (int64_t)(int32_t)(uint32_t)ins->ops[2].u.imm;
+                if (fits_simm13(imm)) {
+                    fprintf(out, "\tsmul %s, %" PRId64 ", %s\n", ln, imm, dn);
+                } else {
+                    emit_li_reg(out, "%g1", (uint32_t)(int32_t)imm);
+                    fprintf(out, "\tsmul %s, %%g1, %s\n", ln, dn);
+                }
+            } else {
+                fprintf(out, "\tsmul %s, %s, %s\n", ln, sparc_reg_name(ins->ops[2].u.preg), dn);
+            }
             break;
+        }
 
         case MI_T2_MUL_WIDE: {
             const char *dlo = sparc_reg_name(ins->ops[0].u.preg);
@@ -550,21 +616,103 @@ static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t f
             break;
         }
 
+        case MI_T2_CMPI_SET: {
+            const char *dn = sparc_reg_name(ins->ops[0].u.preg);
+            const char *ln = sparc_reg_name(ins->ops[1].u.preg);
+            int64_t imm = (int64_t)(int32_t)(uint32_t)ins->ops[2].u.imm;
+            MCond cc = ins->ops[3].u.cond;
+            uint32_t l_done = (*lbl_seq)++;
+            if (fits_simm13(imm)) {
+                fprintf(out, "\tcmp %s, %" PRId64 "\n", ln, imm);
+            } else {
+                emit_li_reg(out, "%g1", (uint32_t)(int32_t)imm);
+                fprintf(out, "\tcmp %s, %%g1\n", ln);
+            }
+            fprintf(out, "\tb%s .L%u_s%u\n", sparc_cond_cc(cc), func_id, l_done);
+            fprintf(out, "\tmov 1, %s\n", dn);
+            fprintf(out, "\tmov 0, %s\n", dn);
+            fprintf(out, ".L%u_s%u:\n", func_id, l_done);
+            break;
+        }
+
         case MI_T2_SELECT: {
             MPReg d    = ins->ops[0].u.preg;
             MPReg cond = ins->ops[1].u.preg;
             MPReg tv   = ins->ops[2].u.preg;
             MPReg fv   = ins->ops[3].u.preg;
-            uint32_t l_false = (*lbl_seq)++;
-            uint32_t l_done  = (*lbl_seq)++;
+            if (tv == fv) {
+                if (d != tv) fprintf(out, "\tmov %s, %s\n", sparc_reg_name(tv), sparc_reg_name(d));
+                break;
+            }
+            uint32_t l_done = (*lbl_seq)++;
             fprintf(out, "\tcmp %s, 0\n", sparc_reg_name(cond));
-            fprintf(out, "\tbe .L%u_s%u\n", func_id, l_false);
-            fprintf(out, "\tnop\n");
-            if (d != tv) fprintf(out, "\tmov %s, %s\n", sparc_reg_name(tv), sparc_reg_name(d));
-            fprintf(out, "\tba .L%u_s%u\n", func_id, l_done);
-            fprintf(out, "\tnop\n");
-            fprintf(out, ".L%u_s%u:\n", func_id, l_false);
-            if (d != fv) fprintf(out, "\tmov %s, %s\n", sparc_reg_name(fv), sparc_reg_name(d));
+            if (d == tv) {
+                fprintf(out, "\tbne .L%u_s%u\n\tnop\n", func_id, l_done);
+                fprintf(out, "\tmov %s, %s\n", sparc_reg_name(fv), sparc_reg_name(d));
+            } else if (d == fv) {
+                fprintf(out, "\tbe .L%u_s%u\n\tnop\n", func_id, l_done);
+                fprintf(out, "\tmov %s, %s\n", sparc_reg_name(tv), sparc_reg_name(d));
+            } else {
+                fprintf(out, "\tbne .L%u_s%u\n", func_id, l_done);
+                fprintf(out, "\tmov %s, %s\n", sparc_reg_name(tv), sparc_reg_name(d));
+                fprintf(out, "\tmov %s, %s\n", sparc_reg_name(fv), sparc_reg_name(d));
+            }
+            fprintf(out, ".L%u_s%u:\n", func_id, l_done);
+            break;
+        }
+
+        case MI_T2_CMP_SELECT: {
+            MPReg d = ins->ops[0].u.preg;
+            const char *dn = sparc_reg_name(d);
+            const char *ln = sparc_reg_name(ins->ops[1].u.preg);
+            MCond cc  = (MCond)ins->aux_id;
+            MCond inv = pir_asm_invert_cond(cc);
+            bool tv_imm = (ins->ops[3].kind == MOP_IMM);
+            bool fv_imm = (ins->ops[4].kind == MOP_IMM);
+            int64_t tv_v = tv_imm ? (int64_t)(int32_t)(uint32_t)ins->ops[3].u.imm : 0;
+            int64_t fv_v = fv_imm ? (int64_t)(int32_t)(uint32_t)ins->ops[4].u.imm : 0;
+            MPReg tv_r = tv_imm ? MREG_NONE : ins->ops[3].u.preg;
+            MPReg fv_r = fv_imm ? MREG_NONE : ins->ops[4].u.preg;
+
+            if ((!tv_imm && !fv_imm && tv_r == fv_r) || (tv_imm && fv_imm && tv_v == fv_v)) {
+                if (tv_imm) emit_li_reg(out, dn, (uint32_t)(int32_t)tv_v);
+                else if (d != tv_r) fprintf(out, "\tmov %s, %s\n", sparc_reg_name(tv_r), dn);
+                break;
+            }
+
+            if (ins->ops[2].kind == MOP_IMM) {
+                int64_t cimm = (int64_t)(int32_t)(uint32_t)ins->ops[2].u.imm;
+                if (fits_simm13(cimm)) {
+                    fprintf(out, "\tcmp %s, %" PRId64 "\n", ln, cimm);
+                } else {
+                    emit_li_reg(out, "%g1", (uint32_t)(int32_t)cimm);
+                    fprintf(out, "\tcmp %s, %%g1\n", ln);
+                }
+            } else {
+                fprintf(out, "\tcmp %s, %s\n", ln, sparc_reg_name(ins->ops[2].u.preg));
+            }
+
+            uint32_t l_done = (*lbl_seq)++;
+            if (!tv_imm && d == tv_r) {
+                fprintf(out, "\tb%s .L%u_s%u\n\tnop\n", sparc_cond_cc(cc), func_id, l_done);
+                if (fv_imm) emit_li_reg(out, dn, (uint32_t)(int32_t)fv_v);
+                else        fprintf(out, "\tmov %s, %s\n", sparc_reg_name(fv_r), dn);
+            } else if (!fv_imm && d == fv_r) {
+                fprintf(out, "\tb%s .L%u_s%u\n\tnop\n", sparc_cond_cc(inv), func_id, l_done);
+                if (tv_imm) emit_li_reg(out, dn, (uint32_t)(int32_t)tv_v);
+                else        fprintf(out, "\tmov %s, %s\n", sparc_reg_name(tv_r), dn);
+            } else if (!tv_imm || fits_simm13(tv_v)) {
+                fprintf(out, "\tb%s .L%u_s%u\n", sparc_cond_cc(cc), func_id, l_done);
+                if (tv_imm) fprintf(out, "\tmov %" PRId64 ", %s\n", tv_v, dn);
+                else        fprintf(out, "\tmov %s, %s\n", sparc_reg_name(tv_r), dn);
+                if (fv_imm) emit_li_reg(out, dn, (uint32_t)(int32_t)fv_v);
+                else        fprintf(out, "\tmov %s, %s\n", sparc_reg_name(fv_r), dn);
+            } else {
+                if (fv_imm) emit_li_reg(out, dn, (uint32_t)(int32_t)fv_v);
+                else        fprintf(out, "\tmov %s, %s\n", sparc_reg_name(fv_r), dn);
+                fprintf(out, "\tb%s .L%u_s%u\n\tnop\n", sparc_cond_cc(inv), func_id, l_done);
+                emit_li_reg(out, dn, (uint32_t)(int32_t)tv_v);
+            }
             fprintf(out, ".L%u_s%u:\n", func_id, l_done);
             break;
         }
@@ -574,21 +722,36 @@ static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t f
             MPReg cond = ins->ops[1].u.preg;
             MPReg tv   = ins->ops[2].u.preg;
             MPReg fv   = ins->ops[3].u.preg;
-            uint32_t l_false = (*lbl_seq)++;
-            uint32_t l_done  = (*lbl_seq)++;
-            fprintf(out, "\tcmp %s, 0\n", sparc_reg_name(cond));
-            fprintf(out, "\tbe .L%u_s%u\n", func_id, l_false);
-            fprintf(out, "\tnop\n");
-            if (d != tv) {
-                fprintf(out, "\tfmovs %s, %s\n", sparc_reg_name(tv), sparc_reg_name(d));
-                if (ins->width == 8u) fprintf(out, "\tfmovs %s, %s\n", sparc_fp_lo_name(tv), sparc_fp_lo_name(d));
+            if (tv == fv) {
+                if (d != tv) {
+                    fprintf(out, "\tfmovs %s, %s\n", sparc_reg_name(tv), sparc_reg_name(d));
+                    if (ins->width == 8u) fprintf(out, "\tfmovs %s, %s\n", sparc_fp_lo_name(tv), sparc_fp_lo_name(d));
+                }
+                break;
             }
-            fprintf(out, "\tba .L%u_s%u\n", func_id, l_done);
-            fprintf(out, "\tnop\n");
-            fprintf(out, ".L%u_s%u:\n", func_id, l_false);
-            if (d != fv) {
+            uint32_t l_done = (*lbl_seq)++;
+            fprintf(out, "\tcmp %s, 0\n", sparc_reg_name(cond));
+            if (d == tv) {
+                fprintf(out, "\tbne .L%u_s%u\n\tnop\n", func_id, l_done);
                 fprintf(out, "\tfmovs %s, %s\n", sparc_reg_name(fv), sparc_reg_name(d));
                 if (ins->width == 8u) fprintf(out, "\tfmovs %s, %s\n", sparc_fp_lo_name(fv), sparc_fp_lo_name(d));
+            } else if (d == fv) {
+                fprintf(out, "\tbe .L%u_s%u\n\tnop\n", func_id, l_done);
+                fprintf(out, "\tfmovs %s, %s\n", sparc_reg_name(tv), sparc_reg_name(d));
+                if (ins->width == 8u) fprintf(out, "\tfmovs %s, %s\n", sparc_fp_lo_name(tv), sparc_fp_lo_name(d));
+            } else if (ins->width != 8u) {
+                fprintf(out, "\tbne .L%u_s%u\n", func_id, l_done);
+                fprintf(out, "\tfmovs %s, %s\n", sparc_reg_name(tv), sparc_reg_name(d));
+                fprintf(out, "\tfmovs %s, %s\n", sparc_reg_name(fv), sparc_reg_name(d));
+            } else {
+                uint32_t l_true = (*lbl_seq)++;
+                fprintf(out, "\tbne .L%u_s%u\n", func_id, l_true);
+                fprintf(out, "\tfmovs %s, %s\n", sparc_reg_name(tv), sparc_reg_name(d));
+                fprintf(out, "\tfmovs %s, %s\n", sparc_reg_name(fv), sparc_reg_name(d));
+                fprintf(out, "\tba .L%u_s%u\n", func_id, l_done);
+                fprintf(out, "\tfmovs %s, %s\n", sparc_fp_lo_name(fv), sparc_fp_lo_name(d));
+                fprintf(out, ".L%u_s%u:\n", func_id, l_true);
+                fprintf(out, "\tfmovs %s, %s\n", sparc_fp_lo_name(tv), sparc_fp_lo_name(d));
             }
             fprintf(out, ".L%u_s%u:\n", func_id, l_done);
             break;
@@ -833,21 +996,13 @@ static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t f
         }
 
         case MI_T2_FCMP_SET: {
-            /* Exact SPARCv8 FP branch predicates for PIR_OP_FCMP_OEQ..PIR_OP_FCMP_UGE (0..11):
-             * 0:OEQ(fbe) 1:ONE(fblg) 2:OLT(fbl) 3:OLE(fble) 4:OGT(fbg) 5:OGE(fbge)
-             * 6:UEQ(fbue) 7:UNE(fbne) 8:ULT(fbul) 9:ULE(fbule) 10:UGT(fbug) 11:UGE(fbuge) */
-            static const char *const FBR_CC[12] = {
-                "fbe", "fblg", "fbl", "fble", "fbg", "fbge",
-                "fbue", "fbne", "fbul", "fbule", "fbug", "fbuge"
-            };
             const char *dn = sparc_reg_name(ins->ops[0].u.preg);
             const char *an = sparc_reg_name(ins->ops[1].u.preg);
             const char *bn = sparc_reg_name(ins->ops[2].u.preg);
-            uint32_t pred = ins->aux_id < 12u ? ins->aux_id : 0u;
             uint32_t l_done = (*lbl_seq)++;
             fprintf(out, "\t%s %s, %s\n", (ins->width == 8u) ? "fcmpd" : "fcmps", an, bn);
             fprintf(out, "\tnop\n");
-            fprintf(out, "\t%s .L%u_s%u\n", FBR_CC[pred], func_id, l_done);
+            fprintf(out, "\t%s .L%u_s%u\n", sparc_fp_br_cc(ins->aux_id), func_id, l_done);
             fprintf(out, "\tmov 1, %s\n", dn);
             fprintf(out, "\tmov 0, %s\n", dn);
             fprintf(out, ".L%u_s%u:\n", func_id, l_done);
@@ -951,24 +1106,49 @@ static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t f
         }
 
         case MI_T2_B:
-            fprintf(out, "\tba .L%u_b%u\n\tnop\n", func_id, ins->ops[0].u.block_id);
+            fprintf(out, "\tba %sBB%u_%u\n\tnop\n", lp, func_id, redir_blk(ctx, ins->ops[0].u.block_id));
             break;
 
         case MI_T2_BC:
             fprintf(out, "\tcmp %s, %s\n",
                     sparc_reg_name(ins->ops[0].u.preg), sparc_reg_name(ins->ops[1].u.preg));
-            fprintf(out, "\tb%s .L%u_b%u\n\tnop\n",
-                    sparc_cond_cc(ins->ops[2].u.cond), func_id, ins->ops[3].u.block_id);
+            fprintf(out, "\tb%s %sBB%u_%u\n\tnop\n",
+                    sparc_cond_cc(ins->ops[2].u.cond), lp, func_id, redir_blk(ctx, ins->ops[3].u.block_id));
             break;
+
+        case MI_T2_BCI: {
+            const char *ln = sparc_reg_name(ins->ops[0].u.preg);
+            int64_t imm = (int64_t)(int32_t)(uint32_t)ins->ops[1].u.imm;
+            if (fits_simm13(imm)) {
+                fprintf(out, "\tcmp %s, %" PRId64 "\n", ln, imm);
+            } else {
+                emit_li_reg(out, "%g1", (uint32_t)(int32_t)imm);
+                fprintf(out, "\tcmp %s, %%g1\n", ln);
+            }
+            fprintf(out, "\tb%s %sBB%u_%u\n\tnop\n",
+                    sparc_cond_cc(ins->ops[2].u.cond), lp, func_id, redir_blk(ctx, ins->ops[3].u.block_id));
+            break;
+        }
+
+        case MI_T2_FBC: {
+            const char *an = sparc_reg_name(ins->ops[0].u.preg);
+            const char *bn = sparc_reg_name(ins->ops[1].u.preg);
+            /* CRITICAL SPARCv8: 1 nop required after fcmps/fcmpd before fb<cc>! */
+            fprintf(out, "\t%s %s, %s\n", (ins->width == 8u) ? "fcmpd" : "fcmps", an, bn);
+            fprintf(out, "\tnop\n");
+            fprintf(out, "\t%s %sBB%u_%u\n\tnop\n",
+                    sparc_fp_br_cc(ins->aux_id), lp, func_id, redir_blk(ctx, ins->ops[3].u.block_id));
+            break;
+        }
 
         case MI_T2_BR_NZ:
             fprintf(out, "\tcmp %s, 0\n", sparc_reg_name(ins->ops[0].u.preg));
-            fprintf(out, "\tbne .L%u_b%u\n\tnop\n", func_id, ins->ops[1].u.block_id);
+            fprintf(out, "\tbne %sBB%u_%u\n\tnop\n", lp, func_id, redir_blk(ctx, ins->ops[1].u.block_id));
             break;
 
         case MI_T2_BR_Z:
             fprintf(out, "\tcmp %s, 0\n", sparc_reg_name(ins->ops[0].u.preg));
-            fprintf(out, "\tbe .L%u_b%u\n\tnop\n", func_id, ins->ops[1].u.block_id);
+            fprintf(out, "\tbe %sBB%u_%u\n\tnop\n", lp, func_id, redir_blk(ctx, ins->ops[1].u.block_id));
             break;
 
         case MI_T2_CALL:
@@ -996,13 +1176,23 @@ static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t f
             break;
         }
 
-        case MI_T2_RET:
-            if (ins->aux_id == 1u) {
-                fprintf(out, "\tjmp %%i7+12\n\trestore\n");
+        case MI_T2_RET: {
+            const char *ret_mn = (ins->aux_id == 1u) ? "jmp %i7+12" : "ret";
+            if (ins->op_count == 3u) {
+                const char *rd  = sparc_reg_name(ins->ops[0].u.preg);
+                const char *rs1 = sparc_reg_name(ins->ops[1].u.preg);
+                if (ins->ops[2].kind == MOP_IMM) {
+                    fprintf(out, "\t%s\n\trestore %s, %" PRId64 ", %s\n",
+                            ret_mn, rs1, ins->ops[2].u.imm, rd);
+                } else {
+                    fprintf(out, "\t%s\n\trestore %s, %s, %s\n",
+                            ret_mn, rs1, sparc_reg_name(ins->ops[2].u.preg), rd);
+                }
             } else {
-                fprintf(out, "\tret\n\trestore\n");
+                fprintf(out, "\t%s\n\trestore\n", ret_mn);
             }
             break;
+        }
 
         case MI_T2_TRAP:
             fprintf(out, "\tunimp 0\n");
@@ -1017,11 +1207,19 @@ static void emit_inst_sparc32(FILE *out, const PirTargetSpec *target, uint32_t f
 }
 
 static bool sparc32_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
-    PirAsmBaseCtx *ctx = (PirAsmBaseCtx *)em->ctx;
-    FILE *out = ctx->out;
-    const PirTargetSpec *target = ctx->target;
+    Sparc32AsmCtx *ctx = (Sparc32AsmCtx *)em->ctx;
+    FILE *out = ctx->base.out;
+    const PirTargetSpec *target = ctx->base.target;
     const PirFunction *fn = mf->pir_fn;
     uint32_t func_id = mf->fn_index;
+    const char *lp = pir_asm_lbl_pfx(target);
+
+    uint32_t *blk_redir = NULL;
+    bool     *blk_skip  = NULL;
+    pir_asm_build_blk_redir(mf, MI_T2_B, &blk_redir, &blk_skip);
+    ctx->blk_redir = blk_redir;
+    ctx->pool      = (PirConstPool){0};
+    ctx->lbl_seq   = 0u;
 
     pir_asm_emit_section_directive(out, mod, target, fn->section,
                                    PIR_GSEG_DATA, false, false, true);
@@ -1033,16 +1231,8 @@ static bool sparc32_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     pir_asm_emit_sym(out, target, fn->name, NULL, NULL);
     fputs(":\n", out);
 
-    PirConstPool pool = {0};
-    uint32_t lbl_seq = 0u;
-
-    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
-        const MBlock *blk = &mf->blocks.data[b];
-        fprintf(out, ".L%u_b%u:\n", func_id, b);
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            emit_inst_sparc32(out, target, func_id, &blk->insts.data[j], &pool, &lbl_seq);
-        }
-    }
+    pir_asm_emit_blocks(out, mod, target, mf, blk_redir, blk_skip, MI_T2_B, true,
+                        emit_inst_sparc32, ctx);
 
     fputs("\t.size ", out);
     pir_asm_emit_sym(out, target, fn->name, NULL, NULL);
@@ -1050,17 +1240,17 @@ static bool sparc32_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     pir_asm_emit_sym(out, target, fn->name, NULL, NULL);
     fputs("\n\n", out);
 
-    if (pool.len > 0u || mf->jtables.len > 0u) {
+    if (ctx->pool.len > 0u || mf->jtables.len > 0u) {
         fprintf(out, "\t.section .rodata\n");
-        for (uint32_t i = 0u; i < pool.len; ++i) {
+        for (uint32_t i = 0u; i < ctx->pool.len; ++i) {
             fprintf(out, "\t.p2align 3\n");
             fprintf(out, ".Lfc_%u_%u:\n", func_id, i);
-            if (pool.data[i].width == 4u) {
-                uint32_t w = (uint32_t)(pool.data[i].bits & 0xFFFFFFFFu);
+            if (ctx->pool.data[i].width == 4u) {
+                uint32_t w = (uint32_t)(ctx->pool.data[i].bits & 0xFFFFFFFFu);
                 fprintf(out, "\t.word 0x%08" PRIx32 "\n", w);
             } else {
-                uint32_t hi = (uint32_t)((pool.data[i].bits >> 32u) & 0xFFFFFFFFu);
-                uint32_t lo = (uint32_t)(pool.data[i].bits & 0xFFFFFFFFu);
+                uint32_t hi = (uint32_t)((ctx->pool.data[i].bits >> 32u) & 0xFFFFFFFFu);
+                uint32_t lo = (uint32_t)(ctx->pool.data[i].bits & 0xFFFFFFFFu);
                 fprintf(out, "\t.word 0x%08" PRIx32 ", 0x%08" PRIx32 "\n", hi, lo);
             }
         }
@@ -1069,22 +1259,25 @@ static bool sparc32_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
             fprintf(out, "\t.p2align 2\n");
             fprintf(out, ".Ljt_%u_%u:\n", func_id, j);
             for (uint32_t e = 0u; e < jt->num_entries; ++e) {
-                fprintf(out, "\t.word .L%u_b%u\n", func_id, jt->targets[e]);
+                fprintf(out, "\t.word %sBB%u_%u\n", lp, func_id, redir_blk(ctx, jt->targets[e]));
             }
         }
         fprintf(out, "\n");
     }
 
-    pir_const_pool_free(&pool);
+    pir_const_pool_free(&ctx->pool);
+    ctx->blk_redir = NULL;
+    free(blk_redir);
+    free(blk_skip);
     return true;
 }
 
 void pir_sparc32_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target) {
-    PirAsmBaseCtx *ctx = (PirAsmBaseCtx *)calloc(1u, sizeof(PirAsmBaseCtx));
+    Sparc32AsmCtx *ctx = (Sparc32AsmCtx *)calloc(1u, sizeof(Sparc32AsmCtx));
     if (!ctx) abort();
-    ctx->out         = out;
-    ctx->target      = target;
-    ctx->needs_quote = NULL;
+    ctx->base.out         = out;
+    ctx->base.target      = target;
+    ctx->base.needs_quote = NULL;
 
     em->ctx                = ctx;
     em->emit_module_header = pir_asm_std_emit_header;

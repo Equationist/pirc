@@ -14,6 +14,9 @@
 /* Run LIR optimization pipeline at opt_level (0, 1, or 2). */
 bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, PirDiag *diag);
 
+/* Prune defined PIR_LINK_INTERNAL functions unreachable from all external roots. */
+void pir_opt_prune_dead_internal_funcs(PirModule *mod);
+
 /* Individual LIR optimization passes */
 void pir_opt_inline(PirModule *mod, const PirTargetSpec *target);
 void pir_opt_simplify_cfg(PirModule *mod, PirFunction *fn);

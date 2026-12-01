@@ -136,6 +136,8 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
     bool need_frame = mf->has_calls || mf->has_alloca_dyn || mf->is_variadic ||
                       mf->slots.len > 0u || n_cs_gp > 0u || n_cs_fp > 0u ||
                       mf->max_out_args_bytes > 0u;
+    bool omit_lr = !mf->has_calls;
+    bool try_omit_fp = need_frame && !mf->has_alloca_dyn && !mf->is_variadic;
 
     uint64_t cur_neg = 0u;
     int64_t  fp_save_off = 0;
@@ -143,8 +145,10 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
     int64_t  cs_fp_off[20];
 
     if (need_frame) {
-        cur_neg += 8u;
-        fp_save_off = -(int64_t)cur_neg;
+        if (!try_omit_fp) {
+            cur_neg += 8u;
+            fp_save_off = -(int64_t)cur_neg;
+        }
 
         for (uint32_t i = 0u; i < n_cs_gp; ++i) {
             cur_neg += 8u;
@@ -154,13 +158,17 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
             cur_neg += 8u;
             cs_fp_off[i] = -(int64_t)cur_neg;
         }
-        for (uint32_t s = 0u; s < mf->slots.len; ++s) {
-            uint64_t al = mf->slots.data[s].align > 0u ? mf->slots.data[s].align : 1u;
-            if (al > 16u) al = 16u;
-            /* Ensure 4-byte alignment minimum so DS-form ld/std never misaligns when possible */
-            if (al < 4u && mf->slots.data[s].size >= 4u) al = 4u;
-            cur_neg = pir_frame_align_up_u64(cur_neg + mf->slots.data[s].size, al);
-            mf->slots.data[s].fp_offset = -(int64_t)cur_neg;
+        /* Small slots (<= 64B) first for simm16 reachability, 4B min align for DS-form ld/std. */
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            for (uint32_t s = 0u; s < mf->slots.len; ++s) {
+                uint64_t sz = mf->slots.data[s].size;
+                if ((pass == 0u) != (sz <= 64u)) continue;
+                uint64_t al = mf->slots.data[s].align > 0u ? mf->slots.data[s].align : 1u;
+                if (al > 16u) al = 16u;
+                if (al < 4u && sz >= 4u) al = 4u;
+                cur_neg = pir_frame_align_up_u64(cur_neg + sz, al);
+                mf->slots.data[s].fp_offset = -(int64_t)cur_neg;
+            }
         }
     }
 
@@ -170,45 +178,61 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
     }
     /* ELFv2 minimum frame header is 32 bytes (0:backchain, 8:CR, 16:LR, 24:TOC). */
     uint64_t total_frame = need_frame ? pir_frame_align_up_u64(cur_neg + 32u + out_area, 16u) : 0u;
+    bool omit_fp = try_omit_fp && (total_frame <= 32700u);
+    if (try_omit_fp && !omit_fp) {
+        cur_neg = 8u;
+        fp_save_off = -8;
+        for (uint32_t i = 0u; i < n_cs_gp; ++i) { cur_neg += 8u; cs_gp_off[i] = -(int64_t)cur_neg; }
+        for (uint32_t i = 0u; i < n_cs_fp; ++i) { cur_neg += 8u; cs_fp_off[i] = -(int64_t)cur_neg; }
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            for (uint32_t s = 0u; s < mf->slots.len; ++s) {
+                uint64_t sz = mf->slots.data[s].size;
+                if ((pass == 0u) != (sz <= 64u)) continue;
+                uint64_t al = mf->slots.data[s].align > 0u ? mf->slots.data[s].align : 1u;
+                if (al > 16u) al = 16u;
+                if (al < 4u && sz >= 4u) al = 4u;
+                cur_neg = pir_frame_align_up_u64(cur_neg + sz, al);
+                mf->slots.data[s].fp_offset = -(int64_t)cur_neg;
+            }
+        }
+        total_frame = pir_frame_align_up_u64(cur_neg + 32u + out_area, 16u);
+    }
     mf->local_frame_size = total_frame;
+    MPReg base_reg = omit_fp ? PPC_SP : PPC_FP_REG;
+    int64_t sp_bias = omit_fp ? (int64_t)total_frame : 0;
 
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         MBlock *blk = &mf->blocks.data[b];
         MInstVec out = {0};
 
         if (b == 0u && need_frame) {
-            /* Prologue:
-             *   mflr 0; std 0, 16(1)          (save LR in caller's LR slot)
-             *   mr 11, 1                      (r11 = caller_sp)
-             *   stdu 1, -total_frame(1)       (or large frame sub + std 11, 0(1))
-             *   std 31, fp_save_off(11)       (save old fp)
-             *   mr 31, 11                     (fp = caller_sp)
-             *   [if variadic: store r3..r10 into caller's parameter save area 32(fp)..88(fp)]
-             *   [save callee-saved GP & FP] */
-            PIR_VEC_PUSH(&out, minst_make_1(MI_PPC_MFLR, 8u, 0u, mop_preg_def(PPC_R0)));
-
-            PIR_VEC_PUSH(&out, minst_make_3(MI_PPC_ST, 8u, 0u,
-                mop_preg_use(PPC_R0), mop_preg_use(PPC_SP), mop_imm(16)));
-
-            PIR_VEC_PUSH(&out, minst_make_2(MI_PPC_MR, 8u, 0u,
-                mop_preg_def(PPC_SCRATCH_GP0), mop_preg_use(PPC_SP)));
-
-            if (total_frame <= 32768u && (total_frame & 3u) == 0u) {
-                PIR_VEC_PUSH(&out, minst_make_1(MI_PPC_STWU, 8u, 0u, mop_imm(-(int64_t)total_frame)));
-            } else {
-                emit_add_off(&out, PPC_SP, PPC_SP, -(int64_t)total_frame, PPC_SCRATCH_GP1, 0u);
+            if (!omit_lr) {
+                PIR_VEC_PUSH(&out, minst_make_1(MI_PPC_MFLR, 8u, 0u, mop_preg_def(PPC_R0)));
                 PIR_VEC_PUSH(&out, minst_make_3(MI_PPC_ST, 8u, 0u,
-                    mop_preg_use(PPC_SCRATCH_GP0), mop_preg_use(PPC_SP), mop_imm(0)));
+                    mop_preg_use(PPC_R0), mop_preg_use(PPC_SP), mop_imm(16)));
             }
 
-            emit_mem_at_off(&out, false, PPC_FP_REG, PPC_SCRATCH_GP0, fp_save_off, 8u, false, PPC_SCRATCH_GP1, 0u);
+            if (omit_fp) {
+                PIR_VEC_PUSH(&out, minst_make_1(MI_PPC_STWU, 8u, 0u, mop_imm(-(int64_t)total_frame)));
+            } else {
+                PIR_VEC_PUSH(&out, minst_make_2(MI_PPC_MR, 8u, 0u,
+                    mop_preg_def(PPC_SCRATCH_GP0), mop_preg_use(PPC_SP)));
 
-            PIR_VEC_PUSH(&out, minst_make_2(MI_PPC_MR, 8u, 0u,
-                mop_preg_def(PPC_FP_REG), mop_preg_use(PPC_SCRATCH_GP0)));
+                if (total_frame <= 32768u && (total_frame & 3u) == 0u) {
+                    PIR_VEC_PUSH(&out, minst_make_1(MI_PPC_STWU, 8u, 0u, mop_imm(-(int64_t)total_frame)));
+                } else {
+                    emit_add_off(&out, PPC_SP, PPC_SP, -(int64_t)total_frame, PPC_SCRATCH_GP1, 0u);
+                    PIR_VEC_PUSH(&out, minst_make_3(MI_PPC_ST, 8u, 0u,
+                        mop_preg_use(PPC_SCRATCH_GP0), mop_preg_use(PPC_SP), mop_imm(0)));
+                }
+
+                emit_mem_at_off(&out, false, PPC_FP_REG, PPC_SCRATCH_GP0, fp_save_off, 8u, false, PPC_SCRATCH_GP1, 0u);
+
+                PIR_VEC_PUSH(&out, minst_make_2(MI_PPC_MR, 8u, 0u,
+                    mop_preg_def(PPC_FP_REG), mop_preg_use(PPC_SCRATCH_GP0)));
+            }
 
             if (mf->is_variadic) {
-                /* Home incoming GP argument registers r3..r10 into caller's parameter save area
-                 * [fp+32 .. fp+88] starting from va_fixed_gp (or all 8 for simplicity/safety). */
                 uint32_t start_k = mf->va_fixed_gp < 8u ? mf->va_fixed_gp : 8u;
                 for (uint32_t k = start_k; k < 8u; ++k) {
                     emit_mem_at_off(&out, false, PPC_GP(3u + k), PPC_FP_REG,
@@ -217,16 +241,18 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
             }
 
             for (uint32_t i = 0u; i < n_cs_gp; ++i) {
-                emit_mem_at_off(&out, false, cs_gp[i], PPC_FP_REG, cs_gp_off[i], 8u, false, PPC_SCRATCH_GP1, 0u);
+                emit_mem_at_off(&out, false, cs_gp[i], base_reg, cs_gp_off[i] + sp_bias, 8u, false, PPC_SCRATCH_GP1, 0u);
             }
             for (uint32_t i = 0u; i < n_cs_fp; ++i) {
-                emit_mem_at_off(&out, false, cs_fp[i], PPC_FP_REG, cs_fp_off[i], 8u, false, PPC_SCRATCH_GP1, 0u);
+                emit_mem_at_off(&out, false, cs_fp[i], base_reg, cs_fp_off[i] + sp_bias, 8u, false, PPC_SCRATCH_GP1, 0u);
             }
         }
 
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             MInst ins = blk->insts.data[j];
             uint32_t loc = ins.loc_idx;
+
+            if (ins.op == MI_NOP) continue;
 
             if (ins.op == MI_COPY) {
                 MPReg d = ins.ops[0].u.preg;
@@ -238,36 +264,39 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
             }
             if (ins.op == MI_FRAME_ADDR) {
                 MPReg dst = ins.ops[0].u.preg;
-                int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset + ins.ops[2].u.imm;
-                emit_add_off(&out, dst, PPC_FP_REG, off, dst, loc);
+                int64_t extra = (ins.op_count >= 3u) ? ins.ops[2].u.imm : 0;
+                int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset + extra + sp_bias;
+                emit_add_off(&out, dst, base_reg, off, dst, loc);
                 continue;
             }
             if (ins.op == MI_LOAD_SLOT) {
                 MPReg dst = ins.ops[0].u.preg;
-                int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset;
+                int64_t extra = (ins.op_count >= 3u) ? ins.ops[2].u.imm : 0;
+                int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset + extra + sp_bias;
                 MPReg atmp = ppc_is_fp_preg(dst) ? PPC_SCRATCH_GP1 : dst;
-                emit_mem_at_off(&out, true, dst, PPC_FP_REG, off, ins.width, ins.is_signed, atmp, loc);
+                emit_mem_at_off(&out, true, dst, base_reg, off, ins.width, ins.is_signed, atmp, loc);
                 continue;
             }
             if (ins.op == MI_STORE_SLOT) {
                 MPReg src = ins.ops[0].u.preg;
-                int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset;
+                int64_t extra = (ins.op_count >= 3u) ? ins.ops[2].u.imm : 0;
+                int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset + extra + sp_bias;
                 MPReg atmp = (src == PPC_SCRATCH_GP1) ? PPC_SCRATCH_GP2 : PPC_SCRATCH_GP1;
-                emit_mem_at_off(&out, false, src, PPC_FP_REG, off, ins.width, false, atmp, loc);
+                emit_mem_at_off(&out, false, src, base_reg, off, ins.width, false, atmp, loc);
                 continue;
             }
             if (ins.op == MI_LOAD_INARG) {
                 MPReg dst = ins.ops[0].u.preg;
-                int64_t off = 32 + ins.ops[1].u.imm;
-                MPReg base = need_frame ? PPC_FP_REG : PPC_SP;
+                int64_t off = 32 + ins.ops[1].u.imm + sp_bias;
+                MPReg base = need_frame ? base_reg : PPC_SP;
                 MPReg atmp = ppc_is_fp_preg(dst) ? PPC_SCRATCH_GP1 : dst;
                 emit_mem_at_off(&out, true, dst, base, off, ins.width, ins.is_signed, atmp, loc);
                 continue;
             }
             if (ins.op == MI_INARG_ADDR) {
                 MPReg dst = ins.ops[0].u.preg;
-                int64_t off = 32 + ins.ops[1].u.imm;
-                MPReg base = need_frame ? PPC_FP_REG : PPC_SP;
+                int64_t off = 32 + ins.ops[1].u.imm + sp_bias;
+                MPReg base = need_frame ? base_reg : PPC_SP;
                 emit_add_off(&out, dst, base, off, dst, loc);
                 continue;
             }
@@ -335,26 +364,28 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
             if (ins.op == MI_PPC_RET) {
                 if (need_frame) {
                     for (uint32_t i = n_cs_fp; i > 0u; --i) {
-                        emit_mem_at_off(&out, true, cs_fp[i - 1u], PPC_FP_REG, cs_fp_off[i - 1u],
+                        emit_mem_at_off(&out, true, cs_fp[i - 1u], base_reg, cs_fp_off[i - 1u] + sp_bias,
                                         8u, false, PPC_SCRATCH_GP1, loc);
                     }
                     for (uint32_t i = n_cs_gp; i > 0u; --i) {
-                        emit_mem_at_off(&out, true, cs_gp[i - 1u], PPC_FP_REG, cs_gp_off[i - 1u],
+                        emit_mem_at_off(&out, true, cs_gp[i - 1u], base_reg, cs_gp_off[i - 1u] + sp_bias,
                                         8u, false, PPC_SCRATCH_GP1, loc);
                     }
-                    PIR_VEC_PUSH(&out, minst_make_3(MI_PPC_LD, 8u, loc,
-                        mop_preg_def(PPC_R0), mop_preg_use(PPC_FP_REG), mop_imm(16)));
-
-                    PIR_VEC_PUSH(&out, minst_make_1(MI_PPC_MTLR, 8u, loc, mop_preg_use(PPC_R0)));
-
-                    PIR_VEC_PUSH(&out, minst_make_2(MI_PPC_MR, 8u, loc,
-                        mop_preg_def(PPC_SCRATCH_GP0), mop_preg_use(PPC_FP_REG)));
-
-                    emit_mem_at_off(&out, true, PPC_FP_REG, PPC_SCRATCH_GP0, fp_save_off,
-                                    8u, false, PPC_SCRATCH_GP1, loc);
-
-                    PIR_VEC_PUSH(&out, minst_make_2(MI_PPC_MR, 8u, loc,
-                        mop_preg_def(PPC_SP), mop_preg_use(PPC_SCRATCH_GP0)));
+                    if (!omit_lr) {
+                        PIR_VEC_PUSH(&out, minst_make_3(MI_PPC_LD, 8u, loc,
+                            mop_preg_def(PPC_R0), mop_preg_use(base_reg), mop_imm(16 + sp_bias)));
+                        PIR_VEC_PUSH(&out, minst_make_1(MI_PPC_MTLR, 8u, loc, mop_preg_use(PPC_R0)));
+                    }
+                    if (omit_fp) {
+                        emit_add_off(&out, PPC_SP, PPC_SP, (int64_t)total_frame, PPC_SCRATCH_GP1, loc);
+                    } else {
+                        PIR_VEC_PUSH(&out, minst_make_2(MI_PPC_MR, 8u, loc,
+                            mop_preg_def(PPC_SCRATCH_GP0), mop_preg_use(PPC_FP_REG)));
+                        emit_mem_at_off(&out, true, PPC_FP_REG, PPC_SCRATCH_GP0, fp_save_off,
+                                        8u, false, PPC_SCRATCH_GP1, loc);
+                        PIR_VEC_PUSH(&out, minst_make_2(MI_PPC_MR, 8u, loc,
+                            mop_preg_def(PPC_SP), mop_preg_use(PPC_SCRATCH_GP0)));
+                    }
                 }
                 PIR_VEC_PUSH(&out, ins);
                 continue;

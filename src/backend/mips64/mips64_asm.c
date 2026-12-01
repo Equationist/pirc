@@ -96,28 +96,80 @@ static void emit_li64(FILE *out, const char *rd, int64_t val) {
         }
         return;
     }
-    /* General 64-bit constant: assemble four 16-bit chunks */
+    /* General 64-bit constant: assemble four 16-bit chunks with dsll32 combining */
     uint32_t c3 = (uint32_t)((u >> 48u) & 0xFFFFu);
     uint32_t c2 = (uint32_t)((u >> 32u) & 0xFFFFu);
     uint32_t c1 = (uint32_t)((u >> 16u) & 0xFFFFu);
     uint32_t c0 = (uint32_t)(u & 0xFFFFu);
     if (c3 != 0u) {
         fprintf(out, "\tori %s, $0, %u\n", rd, (unsigned)c3);
+        if (c2 == 0u && c1 == 0u && c0 == 0u) {
+            fprintf(out, "\tdsll32 %s, %s, 16\n", rd, rd);
+            return;
+        }
+        if (c2 == 0u && c1 == 0u) {
+            fprintf(out, "\tdsll32 %s, %s, 16\n", rd, rd);
+            fprintf(out, "\tori %s, %s, %u\n", rd, rd, (unsigned)c0);
+            return;
+        }
+        if (c2 == 0u) {
+            fprintf(out, "\tdsll32 %s, %s, 0\n", rd, rd);
+            fprintf(out, "\tori %s, %s, %u\n", rd, rd, (unsigned)c1);
+            fprintf(out, "\tdsll %s, %s, 16\n", rd, rd);
+            if (c0 != 0u) fprintf(out, "\tori %s, %s, %u\n", rd, rd, (unsigned)c0);
+            return;
+        }
         fprintf(out, "\tdsll %s, %s, 16\n", rd, rd);
-        if (c2 != 0u) fprintf(out, "\tori %s, %s, %u\n", rd, rd, (unsigned)c2);
+        fprintf(out, "\tori %s, %s, %u\n", rd, rd, (unsigned)c2);
     } else {
         fprintf(out, "\tori %s, $0, %u\n", rd, (unsigned)c2);
     }
+    if (c1 == 0u) {
+        fprintf(out, "\tdsll32 %s, %s, 0\n", rd, rd);
+        if (c0 != 0u) fprintf(out, "\tori %s, %s, %u\n", rd, rd, (unsigned)c0);
+        return;
+    }
     fprintf(out, "\tdsll %s, %s, 16\n", rd, rd);
-    if (c1 != 0u) fprintf(out, "\tori %s, %s, %u\n", rd, rd, (unsigned)c1);
+    fprintf(out, "\tori %s, %s, %u\n", rd, rd, (unsigned)c1);
     fprintf(out, "\tdsll %s, %s, 16\n", rd, rd);
     if (c0 != 0u) fprintf(out, "\tori %s, %s, %u\n", rd, rd, (unsigned)c0);
 }
 
 static void emit_branch_cond(Mips64AsmCtx *ctx, const MFunc *mf, MCond c,
                              const char *rs1, const char *rs2, uint32_t dst_blk) {
-    pir_asm_mips_emit_bcc(ctx->base.out, ctx->base.target, mf->fn_index,
+    FILE *out = ctx->base.out;
+    const char *lp = pir_asm_lbl_pfx(ctx->base.target);
+    if (strcmp(rs2, "$0") == 0 &&
+        (c == MCOND_LT || c == MCOND_GE || c == MCOND_GT || c == MCOND_LE)) {
+        const char *mn  = (c == MCOND_LT) ? "bltz" : (c == MCOND_GE) ? "bgez"
+                        : (c == MCOND_GT) ? "bgtz" : "blez";
+        const char *inv = (c == MCOND_LT) ? "bgez" : (c == MCOND_GE) ? "bltz"
+                        : (c == MCOND_GT) ? "blez" : "bgtz";
+        if (ctx->need_branch_relax) {
+            uint32_t seq = ctx->local_seq++;
+            fprintf(out, "\t%s %s, %sBRX%u\n\tnop\n", inv, rs1, lp, seq);
+            fprintf(out, "\tj %sBB%u_%u\n\tnop\n", lp, mf->fn_index, dst_blk);
+            fprintf(out, "%sBRX%u:\n", lp, seq);
+        } else {
+            fprintf(out, "\t%s %s, %sBB%u_%u\n\tnop\n", mn, rs1, lp, mf->fn_index, dst_blk);
+        }
+        return;
+    }
+    pir_asm_mips_emit_bcc(out, ctx->base.target, mf->fn_index,
                           c, rs1, rs2, dst_blk, ctx->need_branch_relax, &ctx->local_seq);
+}
+
+static void emit_mips64_bc1(Mips64AsmCtx *ctx, const MFunc *mf, bool on_true, uint32_t dst_blk) {
+    FILE *out = ctx->base.out;
+    const char *lp = pir_asm_lbl_pfx(ctx->base.target);
+    if (ctx->need_branch_relax) {
+        uint32_t seq = ctx->local_seq++;
+        fprintf(out, "\t%s %sBRX%u\n\tnop\n", on_true ? "bc1f" : "bc1t", lp, seq);
+        fprintf(out, "\tj %sBB%u_%u\n\tnop\n", lp, mf->fn_index, dst_blk);
+        fprintf(out, "%sBRX%u:\n", lp, seq);
+    } else {
+        fprintf(out, "\t%s %sBB%u_%u\n\tnop\n", on_true ? "bc1t" : "bc1f", lp, mf->fn_index, dst_blk);
+    }
 }
 
 static uint32_t mips64_max_inst_words(const MInst *ins) {
@@ -126,7 +178,8 @@ static uint32_t mips64_max_inst_words(const MInst *ins) {
     if (ins->op == MI_RV32_SWITCH_TBL) return 16u;
     if (ins->op == MI_RV32_FCVT_F_WU || ins->op == MI_RV32_FCVT_WU_F) return 18u;
     if (ins->op == MI_RV32_LI) return 8u;
-    if (ins->op == MI_RV32_BCC || ins->op == MI_RV32_CALL ||
+    if (ins->op == MI_RV32_BCC || ins->op == MI_T2_BCI || ins->op == MI_T2_FBC ||
+        ins->op == MI_RV32_CALL ||
         ins->op == MI_RV32_SYM_ADDR || ins->op == MI_RV32_TLS_ADDR) return 6u;
     return 3u;
 }
@@ -492,8 +545,113 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             return;
 
         case MI_RV32_LOAD_IMM_F64: {
-            emit_li64(out, "$1", ins->ops[1].u.imm);
-            fprintf(out, "\tdmtc1 $1, %s\n", fp_name(ins->ops[0].u.preg));
+            if (ins->ops[1].u.imm == 0) {
+                fprintf(out, "\tdmtc1 $0, %s\n", fp_name(ins->ops[0].u.preg));
+            } else {
+                emit_li64(out, "$1", ins->ops[1].u.imm);
+                fprintf(out, "\tdmtc1 $1, %s\n", fp_name(ins->ops[0].u.preg));
+            }
+            return;
+        }
+
+        case MI_T2_MUL_WIDE:
+            fprintf(out, "\t%s %s, %s\n\tmflo %s\n\tmfhi %s\n",
+                    ins->is_signed ? "dmult" : "dmultu",
+                    gp_name(ins->ops[2].u.preg), gp_name(ins->ops[3].u.preg),
+                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg));
+            return;
+
+        case MI_T2_EXT:
+            if (ins->is_signed && ins->width == 1u) {
+                fprintf(out, "\tseb %s, %s\n", gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg));
+            } else if (ins->is_signed && ins->width == 2u) {
+                fprintf(out, "\tseh %s, %s\n", gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg));
+            } else if (!ins->is_signed && ins->width == 4u) {
+                fprintf(out, "\tdext %s, %s, 0, 32\n", gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg));
+            } else {
+                fprintf(out, "\tandi %s, %s, %u\n", gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg),
+                        ins->width == 1u ? 0xFFu : 0xFFFFu);
+            }
+            return;
+
+        case MI_T2_SELECT: {
+            MPReg d = ins->ops[0].u.preg;
+            MPReg cond = ins->ops[1].u.preg;
+            MPReg tv = ins->ops[2].u.preg;
+            MPReg fv = ins->ops[3].u.preg;
+            if (d == tv) {
+                if (d != fv) fprintf(out, "\tmovz %s, %s, %s\n", gp_name(d), gp_name(fv), gp_name(cond));
+            } else if (d == fv) {
+                fprintf(out, "\tmovn %s, %s, %s\n", gp_name(d), gp_name(tv), gp_name(cond));
+            } else if (d == cond) {
+                fprintf(out, "\tdaddu $1, %s, $0\n", gp_name(cond));
+                fprintf(out, "\tdaddu %s, %s, $0\n", gp_name(d), gp_name(fv));
+                fprintf(out, "\tmovn %s, %s, $1\n", gp_name(d), gp_name(tv));
+            } else {
+                fprintf(out, "\tdaddu %s, %s, $0\n", gp_name(d), gp_name(fv));
+                fprintf(out, "\tmovn %s, %s, %s\n", gp_name(d), gp_name(tv), gp_name(cond));
+            }
+            return;
+        }
+
+        case MI_T2_FSELECT: {
+            MPReg d = ins->ops[0].u.preg;
+            MPReg cond = ins->ops[1].u.preg;
+            MPReg tv = ins->ops[2].u.preg;
+            MPReg fv = ins->ops[3].u.preg;
+            char fc = (ins->width == 4u) ? 's' : 'd';
+            if (d == tv) {
+                if (d != fv) fprintf(out, "\tmovz.%c %s, %s, %s\n", fc, fp_name(d), fp_name(fv), gp_name(cond));
+            } else if (d == fv) {
+                fprintf(out, "\tmovn.%c %s, %s, %s\n", fc, fp_name(d), fp_name(tv), gp_name(cond));
+            } else {
+                fprintf(out, "\tmov.%c %s, %s\n", fc, fp_name(d), fp_name(fv));
+                fprintf(out, "\tmovn.%c %s, %s, %s\n", fc, fp_name(d), fp_name(tv), gp_name(cond));
+            }
+            return;
+        }
+
+        case MI_T2_BCI: {
+            const char *rs1 = gp_name(ins->ops[0].u.preg);
+            int64_t imm     = ins->ops[1].u.imm;
+            MCond mc        = ins->ops[2].u.cond;
+            uint32_t dst_b  = redir_blk(ctx, ins->ops[3].u.block_id);
+            bool is_u = (mc == MCOND_CC || mc == MCOND_CS);
+            bool want_ne = (mc == MCOND_LT || mc == MCOND_CC);
+            fprintf(out, "\t%s $1, %s, %" PRId64 "\n", is_u ? "sltiu" : "slti", rs1, imm);
+            emit_branch_cond(ctx, mf, want_ne ? MCOND_NE : MCOND_EQ, "$1", "$0", dst_b);
+            return;
+        }
+
+        case MI_T2_FBC: {
+            const char *fa = fp_name(ins->ops[0].u.preg);
+            const char *fb = fp_name(ins->ops[1].u.preg);
+            MCond mc       = ins->ops[2].u.cond;
+            uint32_t dst_b = redir_blk(ctx, ins->ops[3].u.block_id);
+            bool unord     = (ins->aux_id != 0u);
+            char fc        = (ins->width == 4u) ? 's' : 'd';
+            const char *cc = "c.eq";
+            bool on_true   = true;
+            const char *lhs = fa, *rhs = fb;
+            if (mc == MCOND_EQ) {
+                cc = unord ? "c.ueq" : "c.eq"; on_true = true;
+            } else if (mc == MCOND_NE) {
+                cc = unord ? "c.eq" : "c.ueq"; on_true = false;
+            } else if (mc == MCOND_LT) {
+                if (unord) { cc = "c.ole"; lhs = fb; rhs = fa; on_true = false; }
+                else       { cc = "c.olt"; on_true = true; }
+            } else if (mc == MCOND_LE) {
+                if (unord) { cc = "c.olt"; lhs = fb; rhs = fa; on_true = false; }
+                else       { cc = "c.ole"; on_true = true; }
+            } else if (mc == MCOND_GT) {
+                if (unord) { cc = "c.ole"; on_true = false; }
+                else       { cc = "c.olt"; lhs = fb; rhs = fa; on_true = true; }
+            } else { /* MCOND_GE */
+                if (unord) { cc = "c.olt"; on_true = false; }
+                else       { cc = "c.ole"; lhs = fb; rhs = fa; on_true = true; }
+            }
+            fprintf(out, "\t%s.%c %s, %s\n", cc, fc, lhs, rhs);
+            emit_mips64_bc1(ctx, mf, on_true, dst_b);
             return;
         }
 
@@ -515,14 +673,15 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_RV32_FEQ: case MI_RV32_FLT: case MI_RV32_FLE: {
-            const char *mn = (ins->op == MI_RV32_FEQ) ? "c.eq"
+            const char *mn = ((ins->aux_id & 2u) != 0u) ? "c.ueq"
+                           : (ins->op == MI_RV32_FEQ) ? "c.eq"
                            : (ins->op == MI_RV32_FLT) ? "c.olt" : "c.ole";
             const char *rd = gp_name(ins->ops[0].u.preg);
             fprintf(out, "\t%s.%c %s, %s\n", mn, ins->width == 4u ? 's' : 'd',
                     fp_name(ins->ops[1].u.preg), fp_name(ins->ops[2].u.preg));
             fprintf(out, "\tdaddu %s, $0, $0\n", rd);
             fprintf(out, "\tdaddiu $1, $0, 1\n");
-            fprintf(out, "\tmovt %s, $1, $fcc0\n", rd);
+            fprintf(out, "\t%s %s, $1, $fcc0\n", ((ins->aux_id & 1u) != 0u) ? "movf" : "movt", rd);
             return;
         }
 

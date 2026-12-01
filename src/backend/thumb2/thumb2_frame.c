@@ -36,9 +36,13 @@ static void emit_add_fp_off(MInstVec *out, MPReg dst, MPReg base, int64_t off, u
     PIR_VEC_PUSH(out, minst_make_3(MI_T2_ADDI, 4u, loc, mop_preg_def(dst), mop_preg_use(base), mop_imm(off)));
 }
 
+static inline bool t2_preg_is_fp(MPReg r) {
+    return r >= 32u && r < 64u;
+}
+
 static void emit_slot_load(MInstVec *out, MPReg dst, MPReg base, int64_t off,
                            uint8_t w, bool is_signed, uint32_t loc) {
-    if (t2_is_fp_preg(dst)) {
+    if (t2_preg_is_fp(dst)) {
         PIR_VEC_PUSH(out, minst_make_3(MI_T2_VLD, (w == 8u) ? 8u : 4u, loc,
             mop_preg_def(dst), mop_preg_use(base), mop_imm(off)));
     } else {
@@ -50,7 +54,7 @@ static void emit_slot_load(MInstVec *out, MPReg dst, MPReg base, int64_t off,
 }
 
 static void emit_slot_store(MInstVec *out, MPReg src, MPReg base, int64_t off, uint8_t w, uint32_t loc) {
-    if (t2_is_fp_preg(src)) {
+    if (t2_preg_is_fp(src)) {
         PIR_VEC_PUSH(out, minst_make_3(MI_T2_VST, (w == 8u) ? 8u : 4u, loc,
             mop_preg_use(src), mop_preg_use(base), mop_imm(off)));
     } else {
@@ -105,8 +109,8 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
                     }
                     if (has_r12) {
                         mf->used_callee_gp_mask |= (1u << 11u); /* pick_tmp fallback from r12 */
-                        if (has_r11) {
-                            mf->used_callee_gp_mask |= (1u << 10u); /* pick_tmp 3rd-reg fallback */
+                        if (has_r11 && mf->target->arch != PIR_ARCH_THUMB2) {
+                            mf->used_callee_gp_mask |= (1u << 10u); /* pick_tmp 3rd-reg fallback (ARM32) */
                         }
                     }
                 }
@@ -123,18 +127,44 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
         use_fp = true;
     }
 
-    /* 3. Assign offsets to all local allocas & spill slots (small slots first!). */
+    /* 3. Assign offsets to all referenced local allocas & spill slots (small slots first!). */
+    uint8_t *slot_used = mf->slots.len ? (uint8_t *)calloc(mf->slots.len, sizeof(uint8_t)) : NULL;
+    if (mf->slots.len && !slot_used) abort();
+    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+        const MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const MInst *ins = &blk->insts.data[j];
+            for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                if (ins->ops[k].kind == MOP_SLOT && ins->ops[k].u.slot_id < mf->slots.len) {
+                    slot_used[ins->ops[k].u.slot_id] = 1u;
+                }
+            }
+        }
+    }
+
     uint64_t static_out = use_fp ? 0u : pir_frame_align_up_u64(mf->max_out_args_bytes, 8u);
-    uint64_t cur = 0u;
-    pir_frame_layout_slots_neg(mf, &cur, 0, 4u, 8u, 64u);
-    uint64_t local_sz = pir_frame_align_up_u64(cur, 8u);
-    uint64_t total_local = static_out + local_sz;
-    if (!use_fp) {
-        /* Convert negative caller-relative offsets to positive [sp + static_out .. sp + total_local).
-         * Re-layout ascending from static_out with small slots closest to sp! */
+    uint64_t total_local = 0u;
+    if (use_fp) {
+        uint64_t cur = 0u;
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            for (uint32_t i = 0u; i < mf->slots.len; ++i) {
+                if (slot_used && !slot_used[i]) continue;
+                MStackSlot *sl = &mf->slots.data[i];
+                uint64_t sz = sl->size > 0u ? sl->size : 1u;
+                if ((pass == 0u) != (sz <= 64u)) continue;
+                uint64_t al = sl->align > 0u ? (uint64_t)sl->align : 4u;
+                if (al > 8u) al = 8u;
+                cur = pir_frame_align_up_u64(cur + sz, al);
+                sl->fp_offset = -(int64_t)cur;
+            }
+        }
+        total_local = pir_frame_align_up_u64(cur, 8u);
+    } else {
+        /* Layout ascending from static_out with small slots closest to sp for 16-bit ldr/str! */
         uint64_t pos = static_out;
         for (uint32_t pass = 0u; pass < 2u; ++pass) {
             for (uint32_t i = 0u; i < mf->slots.len; ++i) {
+                if (slot_used && !slot_used[i]) continue;
                 MStackSlot *sl = &mf->slots.data[i];
                 uint64_t sz = sl->size > 0u ? sl->size : 1u;
                 if ((pass == 0u) != (sz <= 64u)) continue;
@@ -147,6 +177,7 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
         }
         total_local = pir_frame_align_up_u64(pos, 8u);
     }
+    free(slot_used);
     mf->local_frame_size = total_local;
 
     /* 4. Compute saved VFP range (d8..d15) and saved GP mask. */
@@ -161,17 +192,23 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
     }
     uint64_t fp_saved_bytes = (uint64_t)fp_cnt * 8u;
 
-    bool need_lr = mf->has_calls || use_fp;
-    uint32_t gp_mask = (mf->used_callee_gp_mask & 0x0F70u) |
+    bool is_t2 = (mf->target->arch == PIR_ARCH_THUMB2);
+    bool need_lr = mf->has_calls || use_fp ||
+                   (is_t2 && (mf->used_callee_gp_mask & (1u << 14u)) != 0u);
+    uint32_t gp_mask = (mf->used_callee_gp_mask & (is_t2 ? 0x0FF0u : 0x0F70u)) |
                        (use_fp ? (1u << 7u) : 0u) |
                        (need_lr ? (1u << 14u) : 0u);
     if (gp_mask != 0u && (pir_frame_popcount_u32(gp_mask) & 1u) != 0u) {
-        /* Keep stack 8-byte aligned by including one extra callee-saved low reg (r4..r6 preferred
+        /* Keep stack 8-byte aligned by including one extra callee-saved low reg (r4..r7 preferred
          * so push/pop stays 16-bit!). */
-        static const uint32_t PAD_CANDS[] = { 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 3u };
-        for (size_t k = 0u; k < sizeof(PAD_CANDS) / sizeof(PAD_CANDS[0]); ++k) {
-            if ((gp_mask & (1u << PAD_CANDS[k])) == 0u) {
-                gp_mask |= (1u << PAD_CANDS[k]);
+        static const uint32_t PAD_CANDS_T2[]    = { 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 3u };
+        static const uint32_t PAD_CANDS_OTHER[] = { 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 3u };
+        const uint32_t *cands = is_t2 ? PAD_CANDS_T2 : PAD_CANDS_OTHER;
+        size_t ncands = is_t2 ? (sizeof(PAD_CANDS_T2) / sizeof(PAD_CANDS_T2[0]))
+                              : (sizeof(PAD_CANDS_OTHER) / sizeof(PAD_CANDS_OTHER[0]));
+        for (size_t k = 0u; k < ncands; ++k) {
+            if ((gp_mask & (1u << cands[k])) == 0u) {
+                gp_mask |= (1u << cands[k]);
                 break;
             }
         }
@@ -194,13 +231,22 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
                 MInst pva = minst_make(MI_T2_PUSH, 4u, 0u);
                 pva.op_count = 1u; pva.ops[0] = mop_imm(0x000Fu); /* {r0, r1, r2, r3} */
                 PIR_VEC_PUSH(&out, pva);
-            }
-            if (fp_cnt > 0u) {
-                PIR_VEC_PUSH(&out, minst_make_2(MI_T2_VPUSH, 8u, 0u,
-                    mop_imm((int64_t)fp_first), mop_imm((int64_t)fp_cnt)));
-            }
-            if (gp_mask != 0u) {
-                PIR_VEC_PUSH(&out, minst_make_1(MI_T2_PUSH, 4u, 0u, mop_imm((int64_t)gp_mask)));
+                if (fp_cnt > 0u) {
+                    PIR_VEC_PUSH(&out, minst_make_2(MI_T2_VPUSH, 8u, 0u,
+                        mop_imm((int64_t)fp_first), mop_imm((int64_t)fp_cnt)));
+                }
+                if (gp_mask != 0u) {
+                    PIR_VEC_PUSH(&out, minst_make_1(MI_T2_PUSH, 4u, 0u, mop_imm((int64_t)gp_mask)));
+                }
+            } else {
+                /* Push GP before VFP so epilogue can vpop then single-inst pop {..., pc}! */
+                if (gp_mask != 0u) {
+                    PIR_VEC_PUSH(&out, minst_make_1(MI_T2_PUSH, 4u, 0u, mop_imm((int64_t)gp_mask)));
+                }
+                if (fp_cnt > 0u) {
+                    PIR_VEC_PUSH(&out, minst_make_2(MI_T2_VPUSH, 8u, 0u,
+                        mop_imm((int64_t)fp_first), mop_imm((int64_t)fp_cnt)));
+                }
             }
             if (use_fp) {
                 PIR_VEC_PUSH(&out, minst_make_2(MI_T2_MOV, 4u, 0u,
@@ -221,7 +267,7 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
                 MPReg d = ins.ops[0].u.preg;
                 MPReg s = ins.ops[1].u.preg;
                 if (d != s) {
-                    if (t2_is_fp_preg(d)) {
+                    if (t2_preg_is_fp(d)) {
                         PIR_VEC_PUSH(&out, minst_make_2(MI_T2_VMOV_F, ins.width == 8u ? 8u : 4u, loc,
                             mop_preg_def(d), mop_preg_use(s)));
                     } else {
@@ -284,11 +330,7 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
                 } else if (total_local > 0u) {
                     PIR_VEC_PUSH(&out, minst_make_1(MI_T2_ADJ_SP, 4u, loc, mop_imm((int64_t)total_local)));
                 }
-                if (need_lr && !mf->is_variadic && fp_cnt == 0u) {
-                    /* Fast single-instruction return: pop {..., pc}! */
-                    uint32_t ret_mask = (gp_mask & ~(1u << 14u)) | (1u << 15u);
-                    PIR_VEC_PUSH(&out, minst_make_1(MI_T2_POP, 4u, loc, mop_imm((int64_t)ret_mask)));
-                } else {
+                if (mf->is_variadic) {
                     if (gp_mask != 0u) {
                         PIR_VEC_PUSH(&out, minst_make_1(MI_T2_POP, 4u, loc, mop_imm((int64_t)gp_mask)));
                     }
@@ -296,10 +338,23 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
                         PIR_VEC_PUSH(&out, minst_make_2(MI_T2_VPOP, 8u, loc,
                             mop_imm((int64_t)fp_first), mop_imm((int64_t)fp_cnt)));
                     }
-                    if (mf->is_variadic) {
-                        PIR_VEC_PUSH(&out, minst_make_1(MI_T2_ADJ_SP, 4u, loc, mop_imm(16)));
-                    }
+                    PIR_VEC_PUSH(&out, minst_make_1(MI_T2_ADJ_SP, 4u, loc, mop_imm(16)));
                     PIR_VEC_PUSH(&out, ins); /* emits bx lr */
+                } else {
+                    if (fp_cnt > 0u) {
+                        PIR_VEC_PUSH(&out, minst_make_2(MI_T2_VPOP, 8u, loc,
+                            mop_imm((int64_t)fp_first), mop_imm((int64_t)fp_cnt)));
+                    }
+                    if (need_lr) {
+                        /* Fast single-instruction return: pop {..., pc}! */
+                        uint32_t ret_mask = (gp_mask & ~(1u << 14u)) | (1u << 15u);
+                        PIR_VEC_PUSH(&out, minst_make_1(MI_T2_POP, 4u, loc, mop_imm((int64_t)ret_mask)));
+                    } else {
+                        if (gp_mask != 0u) {
+                            PIR_VEC_PUSH(&out, minst_make_1(MI_T2_POP, 4u, loc, mop_imm((int64_t)gp_mask)));
+                        }
+                        PIR_VEC_PUSH(&out, ins); /* emits bx lr */
+                    }
                 }
             } else {
                 PIR_VEC_PUSH(&out, ins);

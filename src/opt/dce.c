@@ -212,6 +212,20 @@ void pir_opt_dce(PirModule *mod, PirFunction *fn) {
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             PirInstId iid = blk->insts.data[j];
             if (ctx.inst_live[iid]) {
+                PirInst *ins = &fn->insts.data[iid];
+                if ((ins->op == PIR_OP_MUL_WIDE_U || ins->op == PIR_OP_MUL_WIDE_S) &&
+                    ins->results[0] != PIR_INVALID_ID &&
+                    ins->results[1] != PIR_INVALID_ID &&
+                    ins->results[1] < fn->values.len &&
+                    !ctx.val_live[ins->results[1]]) {
+                    PirValueId dead_hi = ins->results[1];
+                    ins->op           = PIR_OP_MUL;
+                    ins->flags        = PIR_FLAG_NONE;
+                    ins->results[1]   = PIR_INVALID_ID;
+                    ins->result_count = 0u;
+                    fn->values.data[dead_hi].def_inst  = PIR_INVALID_ID;
+                    fn->values.data[dead_hi].def_block = PIR_INVALID_ID;
+                }
                 blk->insts.data[iout++] = iid;
             }
         }

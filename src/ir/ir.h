@@ -755,6 +755,7 @@ typedef struct {
     bool           is_braced;
     PirGlobalItem *items;
     uint32_t       item_count;
+    uint64_t       flat_size; /* original aggregate byte size preserved across lowering */
     PirDbgId       dbg_id;    /* PIR_INVALID_ID if no !dbg attachment */
 } PirGlobal;
 

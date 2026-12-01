@@ -687,6 +687,235 @@ static bool try_diamond_prefix_and_mem_ifc(PirModule *mod, PirFunction *fn,
     return false;
 }
 
+static bool scan_diamond_load_arm(const PirModule *mod, const PirFunction *fn,
+                                  const PirBlock *blk, uint32_t *load_idx_out) {
+    uint32_t n = blk->insts.len - 1u;
+    uint32_t lidx = UINT32_MAX;
+    PirValueId lres = PIR_INVALID_ID;
+    for (uint32_t j = 0u; j < n; ++j) {
+        const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+        if (ins->op == PIR_OP_LOAD) {
+            if (lidx != UINT32_MAX || (ins->flags & PIR_FLAG_VOLATILE) != 0u ||
+                ins->operand_count != 1u ||
+                ins->results[0] == PIR_INVALID_ID || ins->results[1] != PIR_INVALID_ID) {
+                return false;
+            }
+            lidx = j;
+            lres = ins->results[0];
+        } else {
+            if ((pir_inst_effects(mod, fn, ins) & PIR_EFF_PURE_HOISTABLE) == 0u ||
+                ins->results[1] != PIR_INVALID_ID) {
+                return false;
+            }
+            if (lres != PIR_INVALID_ID && val_used_in_inst(ins, lres)) {
+                return false;
+            }
+        }
+    }
+    if (lidx == UINT32_MAX) return false;
+    *load_idx_out = lidx;
+    return true;
+}
+
+static bool try_sink_diamond_load(PirModule *mod, PirFunction *fn, const PirCfg *cfg,
+                                  PirBlockId b, PirBlockId t0, PirBlockId t1) {
+    const PirBlock *tb = &fn->blocks.data[t0];
+    const PirBlock *fb = &fn->blocks.data[t1];
+    if (tb->params.len != 0u || fb->params.len != 0u) return false;
+    if (tb->insts.len < 2u || tb->insts.len > 6u || fb->insts.len < 2u || fb->insts.len > 6u) {
+        return false;
+    }
+    uint32_t nt = tb->insts.len - 1u;
+    uint32_t nf = fb->insts.len - 1u;
+    const PirInst *tjmp = &fn->insts.data[tb->insts.data[nt]];
+    const PirInst *fjmp = &fn->insts.data[fb->insts.data[nf]];
+    if (tjmp->op != PIR_OP_JMP || fjmp->op != PIR_OP_JMP) return false;
+    PirBlockId mblk = tjmp->targets[0].target;
+    if (mblk != fjmp->targets[0].target || mblk == b || mblk == 0u ||
+        mblk == t0 || mblk == t1 || mblk >= cfg->num_blocks) {
+        return false;
+    }
+    uint32_t nparams = fn->blocks.data[mblk].params.len;
+    if (nparams == 0u || nparams > 4u ||
+        tjmp->targets[0].arg_count != nparams || fjmp->targets[0].arg_count != nparams) {
+        return false;
+    }
+
+    uint32_t lt_idx = UINT32_MAX, lf_idx = UINT32_MAX;
+    if (!scan_diamond_load_arm(mod, fn, tb, &lt_idx) ||
+        !scan_diamond_load_arm(mod, fn, fb, &lf_idx)) {
+        return false;
+    }
+    const PirInst *ld_t = &fn->insts.data[tb->insts.data[lt_idx]];
+    const PirInst *ld_f = &fn->insts.data[fb->insts.data[lf_idx]];
+    if (!pir_type_eq(ld_t->ty, ld_f->ty) || ld_t->align != ld_f->align ||
+        ld_t->flags != ld_f->flags) {
+        return false;
+    }
+    PirOperand ptr_t = ld_t->operands[0];
+    PirOperand ptr_f = ld_f->operands[0];
+    if (pir_op_is_tls_sym(mod, &ptr_t) || pir_op_is_tls_sym(mod, &ptr_f)) return false;
+    PirType pt_t = (ptr_t.kind == PIR_OPER_VAL && ptr_t.u.val < fn->values.len)
+                   ? fn->values.data[ptr_t.u.val].type : ptr_t.type;
+    PirType pt_f = (ptr_f.kind == PIR_OPER_VAL && ptr_f.u.val < fn->values.len)
+                   ? fn->values.data[ptr_f.u.val].type : ptr_f.type;
+    if (pt_t.kind != PIR_TYPE_SCALAR || pt_t.u.scalar != PIR_SCALAR_PTR || !pir_type_eq(pt_t, pt_f)) {
+        return false;
+    }
+    if ((ptr_t.kind == PIR_OPER_SYM || ptr_f.kind == PIR_OPER_SYM) && pt_t.addrspace != 0u) {
+        return false;
+    }
+
+    PirValueId ld_t_res = ld_t->results[0];
+    PirValueId ld_f_res = ld_f->results[0];
+    bool has_load_pair = false;
+    for (uint32_t k = 0u; k < nparams; ++k) {
+        PirOperand ta = tjmp->targets[0].args[k];
+        PirOperand fa = fjmp->targets[0].args[k];
+        bool is_t_ld = (ta.kind == PIR_OPER_VAL && ta.u.val == ld_t_res);
+        bool is_f_ld = (fa.kind == PIR_OPER_VAL && fa.u.val == ld_f_res);
+        if (is_t_ld && is_f_ld) {
+            has_load_pair = true;
+            continue;
+        }
+        if (pir_operand_eq_exact(ta, fa)) continue;
+        if (fn->values.data[fn->blocks.data[mblk].params.data[k]].type.kind != PIR_TYPE_SCALAR ||
+            ta.kind == PIR_OPER_SYM || fa.kind == PIR_OPER_SYM) {
+            return false;
+        }
+    }
+    if (!has_load_pair) return false;
+
+    PirType load_ty     = ld_t->ty;
+    uint32_t load_align = ld_t->align;
+    uint32_t load_flags = ld_t->flags;
+    PirBranchTarget t_bt = clone_branch_target(mod, tjmp->targets[0]);
+    PirBranchTarget f_bt = clone_branch_target(mod, fjmp->targets[0]);
+    const PirInst *bterm = &fn->insts.data[fn->blocks.data[b].insts.data[fn->blocks.data[b].insts.len - 1u]];
+    PirOperand cond_op = bterm->operands[0];
+    uint32_t sline = bterm->src_line;
+    uint32_t sloc  = bterm->loc_idx;
+
+    /* Factor shared ptr_add(base_t, off) / ptr_add(base_f, off) into
+     * ptr_add(select(cond, base_t, base_f), off) so backends fold [base, off] addressing. */
+    bool factored_ptr_add = false;
+    PirOperand pa_bt, pa_bf, pa_off;
+    PirType pa_idx_ty;
+    memset(&pa_bt, 0, sizeof(pa_bt));
+    memset(&pa_bf, 0, sizeof(pa_bf));
+    memset(&pa_off, 0, sizeof(pa_off));
+    memset(&pa_idx_ty, 0, sizeof(pa_idx_ty));
+    if (nt == 2u && nf == 2u && lt_idx == 1u && lf_idx == 1u &&
+        ptr_t.kind == PIR_OPER_VAL && ptr_f.kind == PIR_OPER_VAL) {
+        const PirInst *pt_ins = &fn->insts.data[tb->insts.data[0]];
+        const PirInst *pf_ins = &fn->insts.data[fb->insts.data[0]];
+        if (pt_ins->op == PIR_OP_PTR_ADD && pf_ins->op == PIR_OP_PTR_ADD &&
+            pt_ins->operand_count == 2u && pf_ins->operand_count == 2u &&
+            pt_ins->results[0] == ptr_t.u.val && pf_ins->results[0] == ptr_f.u.val &&
+            pir_type_eq(pt_ins->ty, pf_ins->ty) &&
+            pir_operand_eq_exact(pt_ins->operands[1], pf_ins->operands[1]) &&
+            !pir_op_is_tls_sym(mod, &pt_ins->operands[0]) &&
+            !pir_op_is_tls_sym(mod, &pf_ins->operands[0])) {
+            bool used_elsewhere = false;
+            for (uint32_t k = 0u; k < nparams; ++k) {
+                PirOperand ta = t_bt.args[k];
+                PirOperand fa = f_bt.args[k];
+                if ((ta.kind == PIR_OPER_VAL && ta.u.val == ptr_t.u.val) ||
+                    (fa.kind == PIR_OPER_VAL && fa.u.val == ptr_f.u.val)) {
+                    used_elsewhere = true;
+                    break;
+                }
+            }
+            if (!used_elsewhere) {
+                pa_bt     = pt_ins->operands[0];
+                pa_bf     = pf_ins->operands[0];
+                pa_off    = pt_ins->operands[1];
+                pa_idx_ty = pt_ins->ty;
+                factored_ptr_add = true;
+            }
+        }
+    }
+
+    fn->blocks.data[b].insts.len--;
+    if (!factored_ptr_add) {
+        hoist_spec_range(fn, b, t0, 0u, nt, lt_idx);
+        hoist_spec_range(fn, b, t1, 0u, nf, lf_idx);
+    } else {
+        ptr_t = pa_bt;
+        ptr_f = pa_bf;
+    }
+
+    if (ptr_t.kind == PIR_OPER_SYM) {
+        PirValueId av = pir_fn_new_val(mod, fn, "dla", pt_t, b, PIR_INVALID_ID, 0u);
+        PirInst ai = pir_make_inst(PIR_OP_ADDR, pt_t, sline, sloc);
+        ai.operands = pir_alloc_ops(mod, 1u);
+        ai.operands[0] = ptr_t;
+        ai.operand_count = 1u;
+        ai.results[0] = av;
+        pir_fn_append_inst(fn, &fn->blocks.data[b].insts, ai);
+        ptr_t = pir_op_val(av, pt_t);
+    }
+    if (ptr_f.kind == PIR_OPER_SYM) {
+        PirValueId av = pir_fn_new_val(mod, fn, "dla", pt_f, b, PIR_INVALID_ID, 0u);
+        PirInst ai = pir_make_inst(PIR_OP_ADDR, pt_f, sline, sloc);
+        ai.operands = pir_alloc_ops(mod, 1u);
+        ai.operands[0] = ptr_f;
+        ai.operand_count = 1u;
+        ai.results[0] = av;
+        pir_fn_append_inst(fn, &fn->blocks.data[b].insts, ai);
+        ptr_f = pir_op_val(av, pt_f);
+    }
+
+    PirOperand load_ptr = ptr_t;
+    if (!pir_operand_eq_exact(ptr_t, ptr_f)) {
+        PirValueId sp = pir_fn_new_val(mod, fn, "dlp", pt_t, b, PIR_INVALID_ID, 0u);
+        PirInst sel = pir_make_inst(PIR_OP_SELECT, pt_t, sline, sloc);
+        sel.operands = pir_alloc_ops(mod, 3u);
+        sel.operands[0] = cond_op;
+        sel.operands[1] = ptr_t;
+        sel.operands[2] = ptr_f;
+        sel.operand_count = 3u;
+        sel.results[0] = sp;
+        pir_fn_append_inst(fn, &fn->blocks.data[b].insts, sel);
+        load_ptr = pir_op_val(sp, pt_t);
+    }
+    if (factored_ptr_add) {
+        PirValueId pav = pir_fn_new_val(mod, fn, "dpa", pt_t, b, PIR_INVALID_ID, 0u);
+        PirInst pai = pir_make_inst(PIR_OP_PTR_ADD, pa_idx_ty, sline, sloc);
+        pai.operands = pir_alloc_ops(mod, 2u);
+        pai.operands[0] = load_ptr;
+        pai.operands[1] = pa_off;
+        pai.operand_count = 2u;
+        pai.results[0] = pav;
+        pir_fn_append_inst(fn, &fn->blocks.data[b].insts, pai);
+        load_ptr = pir_op_val(pav, pt_t);
+    }
+
+    PirValueId lv = pir_fn_new_val(mod, fn, "dlv", load_ty, b, PIR_INVALID_ID, 0u);
+    PirInst ld = pir_make_inst(PIR_OP_LOAD, load_ty, sline, sloc);
+    ld.flags = load_flags;
+    ld.align = load_align;
+    ld.operands = pir_alloc_ops(mod, 1u);
+    ld.operands[0] = load_ptr;
+    ld.operand_count = 1u;
+    ld.results[0] = lv;
+    pir_fn_append_inst(fn, &fn->blocks.data[b].insts, ld);
+
+    for (uint32_t k = 0u; k < nparams; ++k) {
+        if (t_bt.args[k].kind == PIR_OPER_VAL && t_bt.args[k].u.val == ld_t_res) {
+            t_bt.args[k] = pir_op_val(lv, load_ty);
+        }
+        if (f_bt.args[k].kind == PIR_OPER_VAL && f_bt.args[k].u.val == ld_f_res) {
+            f_bt.args[k] = pir_op_val(lv, load_ty);
+        }
+    }
+
+    fn->blocks.data[t0].insts.len = 0u;
+    fn->blocks.data[t1].insts.len = 0u;
+    emit_ifc_merge_jmp(mod, fn, b, mblk, cond_op, t_bt, f_bt, sline, sloc);
+    return true;
+}
+
 static bool if_convert_diamonds(PirModule *mod, PirFunction *fn, const PirCfg *cfg) {
     for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
         if (!cfg->reachable[b]) continue;
@@ -875,6 +1104,9 @@ static bool if_convert_diamonds(PirModule *mod, PirFunction *fn, const PirCfg *c
                 }
             }
             if (try_diamond_prefix_and_mem_ifc(mod, fn, b, t0, t1)) {
+                return true;
+            }
+            if (try_sink_diamond_load(mod, fn, cfg, b, t0, t1)) {
                 return true;
             }
         }
@@ -1786,14 +2018,15 @@ static bool try_rotate_one_loop(PirModule *mod, PirFunction *fn, const PirCfg *c
             uint32_t nparams = hb->params.len;
             if (bterm->targets[0].arg_count != nparams) continue;
 
-            /* Check 1: H's instruction results must not be used outside {H, B} or in exit_args.
-             *          Results used inside B (e.g. header zext/sext) are threaded as extra params on B.
-             * Check 2: H's block params may be used outside {H, B} ONLY if E has H as its sole pred
-             *          (in which case E dominates all external uses and receives them as new params). */
+            /* Check 1: H's instruction results and block params used outside {H, B} may be
+             *          threaded through new params on E when E has H as its sole pred.
+             *          Results used inside B (e.g. header zext/sext) are threaded as params on B. */
             bool escaped = false;
             bool param_ext_used[8] = { false, false, false, false, false, false, false, false };
+            bool alu_ext_used[4]   = { false, false, false, false };
             bool alu_in_b[4]       = { false, false, false, false };
             uint32_t n_ext_params  = 0u;
+            uint32_t n_ext_alu     = 0u;
             uint32_t n_alu_in_b    = 0u;
             bool e_single_pred = (cfg->preds[e].len == 1u && cfg->preds[e].data[0] == h);
             PirValueId h_res[4];
@@ -1818,8 +2051,14 @@ static bool try_rotate_one_loop(PirModule *mod, PirFunction *fn, const PirCfg *c
                                     n_alu_in_b++;
                                 }
                             } else {
-                                escaped = true;
-                                break;
+                                if (!e_single_pred) {
+                                    escaped = true;
+                                    break;
+                                }
+                                if (!alu_ext_used[m]) {
+                                    alu_ext_used[m] = true;
+                                    n_ext_alu++;
+                                }
                             }
                         }
                     }
@@ -1855,10 +2094,10 @@ static bool try_rotate_one_loop(PirModule *mod, PirFunction *fn, const PirCfg *c
             PirInst hterm_snap = *hterm;
             PirInstId hterm_id = hb->insts.data[n_alu];
 
-            /* 0. If any H params are used outside {H, B}, thread them through new params on E. */
-            if (n_ext_params > 0u) {
+            /* 0. If any H params or H ALU results are used outside {H, B}, thread them through E. */
+            if (n_ext_params + n_ext_alu > 0u) {
                 uint32_t old_e_argc = hterm_snap.targets[exit_side].arg_count;
-                uint32_t new_e_argc = old_e_argc + n_ext_params;
+                uint32_t new_e_argc = old_e_argc + n_ext_params + n_ext_alu;
                 PirOperand *new_h_eargs = pir_alloc_ops(mod, new_e_argc);
                 for (uint32_t k = 0u; k < old_e_argc; ++k) {
                     new_h_eargs[k] = hterm_snap.targets[exit_side].args[k];
@@ -1873,6 +2112,19 @@ static bool try_rotate_one_loop(PirModule *mod, PirFunction *fn, const PirCfg *c
                     for (uint32_t ob = 0u; ob < fn->blocks.len; ++ob) {
                         if (ob != h && ob != b) {
                             replace_val_in_block(fn, ob, h_params[pk], ep);
+                        }
+                    }
+                }
+                for (uint32_t m = 0u; m < n_alu; ++m) {
+                    if (!alu_ext_used[m]) continue;
+                    PirType rty = fn->values.data[h_res[m]].type;
+                    PirValueId ep = pir_fn_new_val(mod, fn, "lrea", rty, e, PIR_INVALID_ID,
+                                                   fn->blocks.data[e].params.len);
+                    PIR_VEC_PUSH(&fn->blocks.data[e].params, ep);
+                    new_h_eargs[cur_slot++] = pir_op_val(h_res[m], rty);
+                    for (uint32_t ob = 0u; ob < fn->blocks.len; ++ob) {
+                        if (ob != h && ob != b) {
+                            replace_val_in_block(fn, ob, h_res[m], ep);
                         }
                     }
                 }

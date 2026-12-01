@@ -210,9 +210,18 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                     gp_num(ins->ops[0].u.preg), gp_num(ins->ops[2].u.preg), gp_num(ins->ops[1].u.preg));
             return;
 
+        case MI_PPC_NEG:
+            fprintf(out, "\tneg %u, %u\n", gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg));
+            return;
+
+        case MI_PPC_MULLI:
+            fprintf(out, "\tmulli %u, %u, %" PRId64 "\n",
+                    gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), ins->ops[2].u.imm);
+            return;
+
         case MI_PPC_ADD:   case MI_PPC_MULLW: case MI_PPC_MULHW: case MI_PPC_MULHWU:
         case MI_PPC_DIVW:  case MI_PPC_DIVWU:
-        case MI_PPC_AND:   case MI_PPC_OR:    case MI_PPC_XOR:
+        case MI_PPC_AND:   case MI_PPC_OR:    case MI_PPC_XOR:   case MI_PPC_NOR:
         case MI_PPC_SLW:   case MI_PPC_SRW:   case MI_PPC_SRAW: {
             bool w64 = (ins->width == 8u);
             const char *mn = (ins->op == MI_PPC_ADD)    ? "add"
@@ -224,6 +233,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                            : (ins->op == MI_PPC_AND)    ? "and"
                            : (ins->op == MI_PPC_OR)     ? "or"
                            : (ins->op == MI_PPC_XOR)    ? "xor"
+                           : (ins->op == MI_PPC_NOR)    ? "nor"
                            : (ins->op == MI_PPC_SLW)    ? (w64 ? "sld"    : "slw")
                            : (ins->op == MI_PPC_SRW)    ? (w64 ? "srd"    : "srw")
                                                         : (w64 ? "srad"   : "sraw");
@@ -281,6 +291,17 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         case MI_PPC_CMPLWI:
             fprintf(out, "\t%s 0, %u, %" PRId64 "\n", ins->width == 8u ? "cmpldi" : "cmplwi",
                     gp_num(ins->ops[0].u.preg), ins->ops[1].u.imm);
+            return;
+
+        case MI_PPC_CROR:
+            fprintf(out, "\tcror %u, %u, %u\n",
+                    (ins->aux_id >> 16u) & 31u, (ins->aux_id >> 8u) & 31u, ins->aux_id & 31u);
+            return;
+
+        case MI_PPC_ISEL:
+            fprintf(out, "\tisel %u, %u, %u, %u\n",
+                    gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg),
+                    gp_num(ins->ops[2].u.preg), ins->aux_id & 31u);
             return;
 
         case MI_PPC_SETCC: {

@@ -1100,25 +1100,55 @@ static bool convert_pp_int(const char *loc, int len, Node *node) {
     return false;
 
   Type *ty;
-  Type *max_ty = (base == 10) ? ty_ullong : ty_ulong;
-  if (ll && u)
-    ty = ty_ullong;
-  else if (l && u)
-    ty = ty_ulong;
-  else if (u)
-    ty = (val > UINT32_MAX) ? ty_ulong : ty_uint;
-  else if (ll)
-    ty = (val > INT64_MAX) ? ty_ullong : ty_llong;
-  else if (l)
-    ty = (val > INT64_MAX) ? max_ty : ty_long;
-  else if (val > INT64_MAX)
-    ty = max_ty;
-  else if (val > UINT32_MAX)
-    ty = ty_long;
-  else if (val > INT32_MAX)
-    ty = (base == 10) ? ty_long : ty_uint;
-  else
-    ty = ty_int;
+  if (ty_long->size == 4) {
+    if (ll && u)
+      ty = ty_ullong;
+    else if (l && u)
+      ty = (val > UINT32_MAX) ? ty_ullong : ty_ulong;
+    else if (u)
+      ty = (val > UINT32_MAX) ? ty_ullong : ty_uint;
+    else if (ll)
+      ty = (val > INT64_MAX) ? ty_ullong : ty_llong;
+    else if (l) {
+      if (val > INT64_MAX)
+        ty = ty_ullong;
+      else if (val > UINT32_MAX)
+        ty = ty_llong;
+      else if (val > INT32_MAX)
+        ty = (base == 10) ? ty_llong : ty_ulong;
+      else
+        ty = ty_long;
+    } else {
+      if (val > INT64_MAX)
+        ty = ty_ullong;
+      else if (val > UINT32_MAX)
+        ty = ty_llong;
+      else if (val > INT32_MAX)
+        ty = (base == 10) ? ty_llong : ty_uint;
+      else
+        ty = ty_int;
+    }
+  } else {
+    Type *max_ty = (base == 10) ? ty_ullong : ty_ulong;
+    if (ll && u)
+      ty = ty_ullong;
+    else if (l && u)
+      ty = ty_ulong;
+    else if (u)
+      ty = (val > UINT32_MAX) ? ty_ulong : ty_uint;
+    else if (ll)
+      ty = (val > INT64_MAX) ? ty_ullong : ty_llong;
+    else if (l)
+      ty = (val > INT64_MAX) ? max_ty : ty_long;
+    else if (val > INT64_MAX)
+      ty = max_ty;
+    else if (val > UINT32_MAX)
+      ty = ty_long;
+    else if (val > INT32_MAX)
+      ty = (base == 10) ? ty_long : ty_uint;
+    else
+      ty = ty_int;
+  }
 
   node->num.val = val;
   node->ty = ty;

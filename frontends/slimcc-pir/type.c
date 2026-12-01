@@ -49,6 +49,10 @@ Type *enum_ty[8];
 EnumType ety_of_int;
 
 void init_ty_lp64(void) {
+  ty_nullptr->size = 8; ty_nullptr->align = 8;
+  ty_long->size    = 8; ty_long->align    = 8;
+  ty_ulong->size   = 8; ty_ulong->align   = 8;
+
   define_macro("_LP64", "1");
   define_macro("__LP64__", "1");
   define_macro("__SIZEOF_POINTER__", "8");
@@ -100,6 +104,66 @@ void init_ty_lp64(void) {
   enum_ty[ETY_U32] = ty_uint;
   enum_ty[ETY_I64] = ty_long;
   enum_ty[ETY_U64] = ty_ulong;
+
+  ety_of_int = ETY_I32;
+}
+
+void init_ty_ilp32(void) {
+  ty_nullptr->size = 4; ty_nullptr->align = 4;
+  ty_long->size    = 4; ty_long->align    = 4;
+  ty_ulong->size   = 4; ty_ulong->align   = 4;
+
+  define_macro("_ILP32", "1");
+  define_macro("__ILP32__", "1");
+  define_macro("__SIZEOF_POINTER__", "4");
+
+#ifdef BOOTSTRAP_NO_LDOUBLE
+  define_macro("__SIZEOF_LONG_DOUBLE__", "8");
+#else
+  define_macro("__SIZEOF_LONG_DOUBLE__", "16");
+#endif
+  define_macro("__SIZEOF_DOUBLE__", "8");
+  define_macro("__SIZEOF_FLOAT__", "4");
+  define_macro("__SIZEOF_LONG_LONG__", "8");
+  define_macro("__SIZEOF_LONG__", "4");
+  define_macro("__SIZEOF_INT__", "4");
+  define_macro("__SIZEOF_SHORT__", "2");
+
+  define_macro("__LONG_LONG_MAX__", "0x7fffffffffffffffLL");
+  define_macro("__LONG_MAX__", "0x7fffffffL");
+  define_macro("__INT_MAX__", "0x7fffffff");
+  define_macro("__SHRT_MAX__", "0x7fff");
+  define_macro("__SCHAR_MAX__", "0x7f");
+
+  define_macro("__SIZEOF_SIZE_T__", "4");
+  define_macro("__SIZEOF_PTRDIFF_T__", "4");
+  define_macro("__SIZEOF_WCHAR_T__", "4");
+
+  define_macro("__SIZE_TYPE__", "long unsigned int");
+  define_macro("__PTRDIFF_TYPE__", "long int");
+  define_macro("__WCHAR_TYPE__", "int");
+
+  define_macro("__INTMAX_TYPE__", "long long int");
+  define_macro("__UINTMAX_TYPE__", "long long unsigned int");
+
+  ty_size_t = ty_ulong;
+  ty_ptrdiff_t = ty_long;
+  ty_wchar_t = ty_int;
+
+  ty_intmax_t = ty_llong;
+  ty_uintmax_t = ty_ullong;
+
+  ty_char16_t = ty_ushort;
+  ty_char32_t = ty_uint;
+
+  enum_ty[ETY_I8] = ty_char;
+  enum_ty[ETY_U8] = ty_uchar;
+  enum_ty[ETY_I16] = ty_short;
+  enum_ty[ETY_U16] = ty_ushort;
+  enum_ty[ETY_I32] = ty_int;
+  enum_ty[ETY_U32] = ty_uint;
+  enum_ty[ETY_I64] = ty_llong;
+  enum_ty[ETY_U64] = ty_ullong;
 
   ety_of_int = ETY_I32;
 }
@@ -673,16 +737,17 @@ bool is_compatible(Type *t1, Type *t2) {
 }
 
 Type *pointer_to(Type *base) {
+  int psz = pir_ptr_size();
   if (base == ty_void) {
     static Type *vp;
-    if (!vp) {
-      vp = new_type(TY_PTR, 8, 8);
+    if (!vp || vp->size != psz) {
+      vp = new_type(TY_PTR, psz, psz);
       vp->base = base;
       vp->is_unsigned = true;
     }
     return vp;
   }
-  Type *ty = new_type(TY_PTR, 8, 8);
+  Type *ty = new_type(TY_PTR, psz, psz);
   ty->base = base;
   ty->is_unsigned = true;
   return ty;

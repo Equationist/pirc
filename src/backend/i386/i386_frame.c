@@ -91,37 +91,65 @@ bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
         }
     }
 
-    /* 2. Lay out fixed negative offsets below ebp (ebp ≡ 8 mod 16). */
+    /* 2. Decide whether to omit ebp (leaf functions with <=4B slot alignment). */
+    uint32_t max_slot_al = 1u;
+    for (uint32_t s = 0u; s < mf->slots.len; ++s) {
+        if (mf->slots.data[s].align > max_slot_al) max_slot_al = mf->slots.data[s].align;
+    }
+    bool omit_fp = (!mf->has_calls && !mf->has_alloca_dyn && !mf->is_variadic && max_slot_al <= 4u);
+    MPReg base_reg = omit_fp ? X64_RSP : X64_RBP;
+
     uint64_t cur = 0u;
     int64_t cs_gp_off[3] = { 0, 0, 0 };
-    for (uint32_t i = 0u; i < n_cs_gp; ++i) {
-        cur += 4u;
-        cs_gp_off[i] = -(int64_t)cur;
-    }
+    uint64_t inarg_base = 8u; /* [ebp + 8] above saved ebp + return eip */
 
-    /* Assign small slots (<= 64B) closest to ebp first for compact disp8 encoding. */
-    for (uint32_t pass = 0u; pass < 2u; ++pass) {
-        for (uint32_t s = 0u; s < mf->slots.len; ++s) {
-            uint64_t sz = mf->slots.data[s].size;
-            if ((pass == 0u) != (sz <= 64u)) continue;
-            uint32_t al = mf->slots.data[s].align;
-            if (al < 1u) al = 1u;
-            cur += sz;
-            cur = align_down_from_ebp(cur, (uint64_t)al);
-            mf->slots.data[s].fp_offset = -(int64_t)cur;
+    if (omit_fp) {
+        /* Lay out slots at positive offsets from esp: [esp + 0 .. local_frame_size - 1].
+         * Place small slots (<= 64B) closest to esp for disp8 encoding. */
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            for (uint32_t s = 0u; s < mf->slots.len; ++s) {
+                uint64_t sz = mf->slots.data[s].size;
+                if ((pass == 0u) != (sz <= 64u)) continue;
+                uint32_t al = mf->slots.data[s].align;
+                if (al < 1u) al = 1u;
+                cur = pir_frame_align_up_u64(cur, (uint64_t)al);
+                mf->slots.data[s].fp_offset = (int64_t)cur;
+                cur += sz;
+            }
         }
-    }
-
-    if (!mf->has_alloca_dyn && mf->max_out_args_bytes > 0u) {
-        cur = align_down_from_ebp(cur, 16u);
-        cur += pir_frame_align_up_u64(mf->max_out_args_bytes, 16u);
-    }
-
-    /* Keep esp 16-byte aligned when calls/dyn-alloca exist (local_frame_size ≡ 8 mod 16). */
-    if (cur > 0u || mf->has_calls || mf->has_alloca_dyn) {
-        mf->local_frame_size = align_down_from_ebp(cur, 16u);
+        mf->local_frame_size = pir_frame_align_up_u64(cur, 4u);
+        inarg_base = mf->local_frame_size + (uint64_t)n_cs_gp * 4u + 4u;
     } else {
-        mf->local_frame_size = 0u;
+        /* Lay out fixed negative offsets below ebp (ebp ≡ 8 mod 16). */
+        for (uint32_t i = 0u; i < n_cs_gp; ++i) {
+            cur += 4u;
+            cs_gp_off[i] = -(int64_t)cur;
+        }
+
+        /* Assign small slots (<= 64B) closest to ebp first for compact disp8 encoding. */
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            for (uint32_t s = 0u; s < mf->slots.len; ++s) {
+                uint64_t sz = mf->slots.data[s].size;
+                if ((pass == 0u) != (sz <= 64u)) continue;
+                uint32_t al = mf->slots.data[s].align;
+                if (al < 1u) al = 1u;
+                cur += sz;
+                cur = align_down_from_ebp(cur, (uint64_t)al);
+                mf->slots.data[s].fp_offset = -(int64_t)cur;
+            }
+        }
+
+        if (!mf->has_alloca_dyn && mf->max_out_args_bytes > 0u) {
+            cur = align_down_from_ebp(cur, 16u);
+            cur += pir_frame_align_up_u64(mf->max_out_args_bytes, 16u);
+        }
+
+        /* Keep esp 16-byte aligned when calls/dyn-alloca exist (local_frame_size ≡ 8 mod 16). */
+        if (cur > 0u || mf->has_calls || mf->has_alloca_dyn) {
+            mf->local_frame_size = align_down_from_ebp(cur, 16u);
+        } else {
+            mf->local_frame_size = 0u;
+        }
     }
 
     /* 3. Rewrite every block: prepend prologue in block 0, expand pseudos, emit epilogue before RET. */
@@ -132,16 +160,23 @@ bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
         if (b == 0u) {
             uint32_t ploc = (blk->insts.len > 0u) ? blk->insts.data[0].loc_idx : 0u;
 
-            PIR_VEC_PUSH(&out, minst_make_1(MI_X64_PUSH, 4u, ploc, mop_preg_use(X64_RBP)));
+            if (omit_fp) {
+                for (uint32_t i = 0u; i < n_cs_gp; ++i) {
+                    PIR_VEC_PUSH(&out, minst_make_1(MI_X64_PUSH, 4u, ploc, mop_preg_use(cs_gp[i])));
+                }
+                emit_i386_sp_adj(&out, true, mf->local_frame_size, ploc);
+            } else {
+                PIR_VEC_PUSH(&out, minst_make_1(MI_X64_PUSH, 4u, ploc, mop_preg_use(X64_RBP)));
 
-            MInst set_fp = minst_make_1(MI_X64_MOV_RSP, 4u, ploc, mop_preg_def(X64_RBP));
-            set_fp.aux_id   = 0u;
-            PIR_VEC_PUSH(&out, set_fp);
+                MInst set_fp = minst_make_1(MI_X64_MOV_RSP, 4u, ploc, mop_preg_def(X64_RBP));
+                set_fp.aux_id   = 0u;
+                PIR_VEC_PUSH(&out, set_fp);
 
-            emit_i386_sp_adj(&out, true, mf->local_frame_size, ploc);
+                emit_i386_sp_adj(&out, true, mf->local_frame_size, ploc);
 
-            for (uint32_t i = 0u; i < n_cs_gp; ++i) {
-                emit_i386_mem(&out, false, cs_gp[i], X64_RBP, cs_gp_off[i], 4u, false, ploc);
+                for (uint32_t i = 0u; i < n_cs_gp; ++i) {
+                    emit_i386_mem(&out, false, cs_gp[i], X64_RBP, cs_gp_off[i], 4u, false, ploc);
+                }
             }
         }
 
@@ -166,33 +201,39 @@ bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
                 uint32_t sid = ins.ops[1].u.slot_id;
                 int64_t extra = (ins.op_count >= 3u) ? ins.ops[2].u.imm : 0;
                 int64_t off = mf->slots.data[sid].fp_offset + extra;
-                emit_i386_lea(&out, dst, X64_RBP, off, loc);
+                emit_i386_lea(&out, dst, base_reg, off, loc);
                 continue;
             }
             if (ins.op == MI_LOAD_SLOT) {
                 MPReg dst = ins.ops[0].u.preg;
                 uint32_t sid = ins.ops[1].u.slot_id;
-                int64_t off = mf->slots.data[sid].fp_offset;
-                emit_i386_mem(&out, true, dst, X64_RBP, off, ins.width, ins.is_signed, loc);
+                int64_t extra = (ins.op_count >= 3u) ? ins.ops[2].u.imm : 0;
+                int64_t off = mf->slots.data[sid].fp_offset + extra;
+                emit_i386_mem(&out, true, dst, base_reg, off, ins.width, ins.is_signed, loc);
                 continue;
             }
             if (ins.op == MI_STORE_SLOT) {
-                MPReg src = ins.ops[0].u.preg;
                 uint32_t sid = ins.ops[1].u.slot_id;
-                int64_t off = mf->slots.data[sid].fp_offset;
-                emit_i386_mem(&out, false, src, X64_RBP, off, ins.width, false, loc);
+                int64_t extra = (ins.op_count >= 3u) ? ins.ops[2].u.imm : 0;
+                int64_t off = mf->slots.data[sid].fp_offset + extra;
+                if (ins.ops[0].kind == MOP_IMM) {
+                    PIR_VEC_PUSH(&out, minst_make_3(MI_X64_MOV_MI, ins.width, loc,
+                        mop_imm(ins.ops[0].u.imm), mop_preg_use(base_reg), mop_imm(off)));
+                } else {
+                    emit_i386_mem(&out, false, ins.ops[0].u.preg, base_reg, off, ins.width, false, loc);
+                }
                 continue;
             }
             if (ins.op == MI_LOAD_INARG) {
                 MPReg dst = ins.ops[0].u.preg;
-                int64_t off = 8 + ins.ops[1].u.imm; /* Above saved ebp (4) + return eip (4) */
-                emit_i386_mem(&out, true, dst, X64_RBP, off, ins.width, ins.is_signed, loc);
+                int64_t off = (int64_t)inarg_base + ins.ops[1].u.imm;
+                emit_i386_mem(&out, true, dst, base_reg, off, ins.width, ins.is_signed, loc);
                 continue;
             }
             if (ins.op == MI_INARG_ADDR) {
                 MPReg dst = ins.ops[0].u.preg;
-                int64_t off = 8 + ins.ops[1].u.imm;
-                emit_i386_lea(&out, dst, X64_RBP, off, loc);
+                int64_t off = (int64_t)inarg_base + ins.ops[1].u.imm;
+                emit_i386_lea(&out, dst, base_reg, off, loc);
                 continue;
             }
             if (ins.op == MI_STORE_OUTARG) {
@@ -242,15 +283,22 @@ bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
                 continue;
             }
             if (ins.op == MI_X64_RET) {
-                for (uint32_t i = n_cs_gp; i-- > 0u; ) {
-                    emit_i386_mem(&out, true, cs_gp[i], X64_RBP, cs_gp_off[i], 4u, false, loc);
+                if (omit_fp) {
+                    emit_i386_sp_adj(&out, false, mf->local_frame_size, loc);
+                    for (uint32_t i = n_cs_gp; i-- > 0u; ) {
+                        PIR_VEC_PUSH(&out, minst_make_1(MI_X64_POP, 4u, loc, mop_preg_def(cs_gp[i])));
+                    }
+                } else {
+                    for (uint32_t i = n_cs_gp; i-- > 0u; ) {
+                        emit_i386_mem(&out, true, cs_gp[i], X64_RBP, cs_gp_off[i], 4u, false, loc);
+                    }
+                    if (mf->local_frame_size > 0u || mf->has_alloca_dyn) {
+                        MInst rst_sp = minst_make_1(MI_X64_MOV_RSP, 4u, loc, mop_preg_use(X64_RBP));
+                        rst_sp.aux_id   = 1u;
+                        PIR_VEC_PUSH(&out, rst_sp);
+                    }
+                    PIR_VEC_PUSH(&out, minst_make_1(MI_X64_POP, 4u, loc, mop_preg_def(X64_RBP)));
                 }
-                if (mf->local_frame_size > 0u || mf->has_alloca_dyn) {
-                    MInst rst_sp = minst_make_1(MI_X64_MOV_RSP, 4u, loc, mop_preg_use(X64_RBP));
-                    rst_sp.aux_id   = 1u;
-                    PIR_VEC_PUSH(&out, rst_sp);
-                }
-                PIR_VEC_PUSH(&out, minst_make_1(MI_X64_POP, 4u, loc, mop_preg_def(X64_RBP)));
 
                 PIR_VEC_PUSH(&out, ins);
                 continue;

@@ -26,6 +26,7 @@ typedef struct {
     PirAsmBaseCtx   base;
     const uint32_t *blk_redir;
     uint32_t        local_lbl_seq;
+    bool            use_rjmp;
 } AvrAsmCtx;
 
 static uint32_t redir_blk(const AvrAsmCtx *ctx, uint32_t b) {
@@ -64,19 +65,37 @@ static void emit_li_pair(FILE *out, MPReg dst, uint16_t val) {
     }
 }
 
-/* Add signed 16-bit immediate to a high pair (r16..r31) in place using subi/sbci. */
+/* Add signed 16-bit immediate to a high pair (r16..r31) in place using adiw/sbiw or subi/sbci. */
 static void emit_add_imm_high_inplace(FILE *out, MPReg p, uint16_t imm, uint8_t w) {
     uint32_t lo = avr_lo_reg(p), hi = avr_hi_reg(p);
-    uint16_t neg = (uint16_t)(0u - imm);
     if (w == 1u) {
-        if ((neg & 0xFFu) != 0u) {
-            fprintf(out, "\tsubi r%u, %u\n", lo, (unsigned)(neg & 0xFFu));
+        uint8_t neg8 = (uint8_t)(0u - (imm & 0xFFu));
+        if (neg8 != 0u) {
+            fprintf(out, "\tsubi r%u, %u\n", lo, (unsigned)neg8);
         }
         return;
     }
     if (imm == 0u) return;
-    fprintf(out, "\tsubi r%u, %u\n", lo, (unsigned)(neg & 0xFFu));
-    fprintf(out, "\tsbci r%u, %u\n", hi, (unsigned)((neg >> 8u) & 0xFFu));
+    if (p >= AVR_PAIR(12) && p <= AVR_PAIR(15)) {
+        int16_t simm = (int16_t)imm;
+        if (simm >= 1 && simm <= 63) {
+            fprintf(out, "\tadiw r%u, %u\n", lo, (unsigned)simm);
+            return;
+        }
+        if (simm >= -63 && simm <= -1) {
+            fprintf(out, "\tsbiw r%u, %u\n", lo, (unsigned)(-(int)simm));
+            return;
+        }
+    }
+    uint16_t neg = (uint16_t)(0u - imm);
+    uint8_t nlo = (uint8_t)(neg & 0xFFu);
+    uint8_t nhi = (uint8_t)((neg >> 8u) & 0xFFu);
+    if (nlo == 0u) {
+        fprintf(out, "\tsubi r%u, %u\n", hi, (unsigned)nhi);
+        return;
+    }
+    fprintf(out, "\tsubi r%u, %u\n", lo, (unsigned)nlo);
+    fprintf(out, "\tsbci r%u, %u\n", hi, (unsigned)nhi);
 }
 
 static void emit_out_sp(FILE *out, MPReg src) {
@@ -88,9 +107,14 @@ static void emit_out_sp(FILE *out, MPReg src) {
     fprintf(out, "\tout 0x3d, r%u\n", lo);
 }
 
-static void emit_cmp_and_cond(FILE *out, MPReg lhs, MPReg rhs, uint8_t w, MCond cc,
-                              const char **out_br_true, const char **out_br_false) {
-    static const struct { const char *bt; const char *bf; bool swap; } TBL[16] = {
+typedef struct {
+    const char *bt;
+    const char *bf;
+    bool        swap;
+} AvrCondInfo;
+
+static AvrCondInfo avr_cond_info(MCond cc) {
+    static const AvrCondInfo TBL[16] = {
         [MCOND_EQ] = { "breq", "brne", false }, [MCOND_NE] = { "brne", "breq", false },
         [MCOND_CC] = { "brlo", "brsh", false }, [MCOND_CS] = { "brsh", "brlo", false },
         [MCOND_LT] = { "brlt", "brge", false }, [MCOND_GE] = { "brge", "brlt", false },
@@ -98,16 +122,147 @@ static void emit_cmp_and_cond(FILE *out, MPReg lhs, MPReg rhs, uint8_t w, MCond 
         [MCOND_HI] = { "brlo", "brsh", true  }, [MCOND_LS] = { "brsh", "brlo", true  }
     };
     unsigned idx = (unsigned)cc;
-    bool has = (idx < 16u && TBL[idx].bt != NULL);
-    bool swap = has && TBL[idx].swap;
-    MPReg a = swap ? rhs : lhs;
-    MPReg b = swap ? lhs : rhs;
+    if (idx < 16u && TBL[idx].bt != NULL) return TBL[idx];
+    AvrCondInfo fb = { "breq", "brne", false };
+    return fb;
+}
+
+static void emit_cmp_and_cond(FILE *out, MPReg lhs, MPReg rhs, uint8_t w, MCond cc,
+                              const char **out_br_true, const char **out_br_false) {
+    AvrCondInfo ci = avr_cond_info(cc);
+    MPReg a = ci.swap ? rhs : lhs;
+    MPReg b = ci.swap ? lhs : rhs;
     fprintf(out, "\tcp r%u, r%u\n", avr_lo_reg(a), avr_lo_reg(b));
     if (w == 2u) {
         fprintf(out, "\tcpc r%u, r%u\n", avr_hi_reg(a), avr_hi_reg(b));
     }
-    *out_br_true  = has ? TBL[idx].bt : "breq";
-    *out_br_false = has ? TBL[idx].bf : "brne";
+    *out_br_true  = ci.bt;
+    *out_br_false = ci.bf;
+}
+
+static void emit_cmp_imm_and_cond(FILE *out, MPReg lhs, uint16_t imm, uint8_t w, MCond cc,
+                                  const char **out_br_true, const char **out_br_false) {
+    if (w == 1u) imm &= 0xFFu;
+    /* Normalize swapped immediate comparisons (GT/LE/HI/LS) into non-swapped form when imm+1 fits. */
+    if (imm != 0u) {
+        if (cc == MCOND_HI) {
+            if ((w == 1u && imm < 0xFFu) || (w == 2u && imm < 0xFFFFu)) {
+                imm = (uint16_t)(imm + 1u);
+                cc = MCOND_CS;
+            }
+        } else if (cc == MCOND_LS) {
+            if ((w == 1u && imm < 0xFFu) || (w == 2u && imm < 0xFFFFu)) {
+                imm = (uint16_t)(imm + 1u);
+                cc = MCOND_CC;
+            }
+        } else if (cc == MCOND_GT || cc == MCOND_LE) {
+            int16_t simm = (w == 1u) ? (int16_t)(int8_t)imm : (int16_t)imm;
+            int16_t smax = (w == 1u) ? 127 : 32767;
+            if (simm < smax) {
+                imm = (uint16_t)(imm + 1u);
+                if (w == 1u) imm &= 0xFFu;
+                cc = (cc == MCOND_GT) ? MCOND_GE : MCOND_LT;
+            }
+        }
+    }
+
+    AvrCondInfo ci = avr_cond_info(cc);
+    *out_br_true  = ci.bt;
+    *out_br_false = ci.bf;
+
+    if (imm == 0u) {
+        if (!ci.swap) {
+            if (w == 1u) {
+                if (cc == MCOND_EQ || cc == MCOND_NE || cc == MCOND_LT || cc == MCOND_GE) {
+                    fprintf(out, "\ttst r%u\n", avr_lo_reg(lhs));
+                } else {
+                    fprintf(out, "\tcp r%u, r1\n", avr_lo_reg(lhs));
+                }
+            } else {
+                fprintf(out, "\tcp r%u, r1\n\tcpc r%u, r1\n", avr_lo_reg(lhs), avr_hi_reg(lhs));
+            }
+        } else {
+            fprintf(out, "\tcp r1, r%u\n", avr_lo_reg(lhs));
+            if (w == 2u) {
+                fprintf(out, "\tcpc r1, r%u\n", avr_hi_reg(lhs));
+            }
+        }
+        return;
+    }
+
+    uint8_t blo = (uint8_t)(imm & 0xFFu);
+    uint8_t bhi = (uint8_t)((imm >> 8u) & 0xFFu);
+    if (!ci.swap && lhs >= AVR_PAIR(8)) {
+        fprintf(out, "\tcpi r%u, %u\n", avr_lo_reg(lhs), (unsigned)blo);
+        if (w == 2u) {
+            if (bhi == 0u) {
+                fprintf(out, "\tcpc r%u, r1\n", avr_hi_reg(lhs));
+            } else {
+                MPReg t = (lhs == AVR_Z) ? AVR_X : AVR_Z;
+                uint32_t tr = avr_lo_reg(t);
+                fprintf(out, "\tpush r%u\n\tldi r%u, %u\n\tcpc r%u, r%u\n\tpop r%u\n",
+                        tr, tr, (unsigned)bhi, avr_hi_reg(lhs), tr, tr);
+            }
+        }
+        return;
+    }
+
+    /* Low pair (r2..r15) or un-normalized swapped imm: stage through saved high byte
+     * (push/ldi/pop preserve SREG flags and leave X/Z completely untouched). */
+    MPReg t = (lhs == AVR_Z) ? AVR_X : AVR_Z;
+    uint32_t tr = avr_lo_reg(t);
+    fprintf(out, "\tpush r%u\n", tr);
+    if (!ci.swap) {
+        if (blo == 0u) {
+            fprintf(out, "\tcp r%u, r1\n", avr_lo_reg(lhs));
+        } else {
+            fprintf(out, "\tldi r%u, %u\n\tcp r%u, r%u\n", tr, (unsigned)blo, avr_lo_reg(lhs), tr);
+        }
+        if (w == 2u) {
+            if (bhi == 0u) {
+                fprintf(out, "\tcpc r%u, r1\n", avr_hi_reg(lhs));
+            } else {
+                fprintf(out, "\tldi r%u, %u\n\tcpc r%u, r%u\n", tr, (unsigned)bhi, avr_hi_reg(lhs), tr);
+            }
+        }
+    } else {
+        if (blo == 0u) {
+            fprintf(out, "\tcp r1, r%u\n", avr_lo_reg(lhs));
+        } else {
+            fprintf(out, "\tldi r%u, %u\n\tcp r%u, r%u\n", tr, (unsigned)blo, tr, avr_lo_reg(lhs));
+        }
+        if (w == 2u) {
+            if (bhi == 0u) {
+                fprintf(out, "\tcpc r1, r%u\n", avr_hi_reg(lhs));
+            } else {
+                fprintf(out, "\tldi r%u, %u\n\tcpc r%u, r%u\n", tr, (unsigned)bhi, tr, avr_hi_reg(lhs));
+            }
+        }
+    }
+    fprintf(out, "\tpop r%u\n", tr);
+}
+
+static void emit_ldd_base(FILE *out, MPReg d, MPReg base_reg, char bch, int64_t disp,
+                          uint8_t w, bool is_signed) {
+    if (w == 1u) {
+        if (disp == 0) fprintf(out, "\tld r%u, %c\n", avr_lo_reg(d), bch);
+        else           fprintf(out, "\tldd r%u, %c+%" PRId64 "\n", avr_lo_reg(d), bch, disp);
+        if (is_signed) {
+            uint32_t lo = avr_lo_reg(d), hi = avr_hi_reg(d);
+            fprintf(out, "\tmov r%u, r%u\n\tlsl r%u\n\tsbc r%u, r%u\n", hi, lo, hi, hi, hi);
+        }
+        return;
+    }
+    if (d == base_reg) {
+        if (disp == 0) fprintf(out, "\tld r0, %c\n", bch);
+        else           fprintf(out, "\tldd r0, %c+%" PRId64 "\n", bch, disp);
+        fprintf(out, "\tldd r%u, %c+%" PRId64 "\n\tmov r%u, r0\n",
+                avr_hi_reg(d), bch, disp + 1, avr_lo_reg(d));
+    } else {
+        if (disp == 0) fprintf(out, "\tld r%u, %c\n", avr_lo_reg(d), bch);
+        else           fprintf(out, "\tldd r%u, %c+%" PRId64 "\n", avr_lo_reg(d), bch, disp);
+        fprintf(out, "\tldd r%u, %c+%" PRId64 "\n", avr_hi_reg(d), bch, disp + 1);
+    }
 }
 
 static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
@@ -158,12 +313,14 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             MPReg base = ins->ops[1].u.preg;
             int64_t disp = ins->ops[2].u.imm;
             uint8_t w = ins->width;
-            bool is_progmem = (ins->aux_id == 1u);
-            if (!is_progmem && base == AVR_Y && disp >= 0 && disp + (int64_t)w - 1 <= 63) {
-                fprintf(out, "\tldd r%u, Y+%" PRId64 "\n", avr_lo_reg(d), disp);
-                if (w == 2u) {
-                    fprintf(out, "\tldd r%u, Y+%" PRId64 "\n", avr_hi_reg(d), disp + 1);
+            bool is_progmem = (ins->aux_id != 0u);
+            if (!is_progmem && disp >= 0 && disp + (int64_t)(w - 1u) <= 63) {
+                if (base == AVR_Y || base == AVR_Z) {
+                    emit_ldd_base(out, d, base, (base == AVR_Y) ? 'Y' : 'Z', disp, w, ins->is_signed);
+                    return;
                 }
+                fprintf(out, "\tmovw r30, r%u\n", avr_lo_reg(base));
+                emit_ldd_base(out, d, AVR_Z, 'Z', disp, w, ins->is_signed);
                 return;
             }
             if (base != AVR_Z) {
@@ -175,6 +332,10 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             const char *mn = is_progmem ? "lpm" : "ld";
             if (w == 1u) {
                 fprintf(out, "\t%s r%u, Z\n", mn, avr_lo_reg(d));
+                if (ins->is_signed) {
+                    uint32_t lo = avr_lo_reg(d), hi = avr_hi_reg(d);
+                    fprintf(out, "\tmov r%u, r%u\n\tlsl r%u\n\tsbc r%u, r%u\n", hi, lo, hi, hi, hi);
+                }
             } else if (d == AVR_Z) {
                 fprintf(out, "\t%s r0, Z+\n\t%s r31, Z\n\tmov r30, r0\n", mn, mn);
             } else {
@@ -188,10 +349,31 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             MPReg base = ins->ops[1].u.preg;
             int64_t disp = ins->ops[2].u.imm;
             uint8_t w = ins->width;
-            if (base == AVR_Y && disp >= 0 && disp + (int64_t)w - 1 <= 63) {
-                fprintf(out, "\tstd Y+%" PRId64 ", r%u\n", disp, avr_lo_reg(s));
-                if (w == 2u) {
-                    fprintf(out, "\tstd Y+%" PRId64 ", r%u\n", disp + 1, avr_hi_reg(s));
+            if (disp >= 0 && disp + (int64_t)(w - 1u) <= 63) {
+                if (base == AVR_Y || base == AVR_Z) {
+                    char bch = (base == AVR_Y) ? 'Y' : 'Z';
+                    if (disp == 0) fprintf(out, "\tst %c, r%u\n", bch, avr_lo_reg(s));
+                    else           fprintf(out, "\tstd %c+%" PRId64 ", r%u\n", bch, disp, avr_lo_reg(s));
+                    if (w == 2u) {
+                        fprintf(out, "\tstd %c+%" PRId64 ", r%u\n", bch, disp + 1, avr_hi_reg(s));
+                    }
+                    return;
+                }
+                if (s != AVR_Z) {
+                    fprintf(out, "\tmovw r30, r%u\n", avr_lo_reg(base));
+                    if (disp == 0) fprintf(out, "\tst Z, r%u\n", avr_lo_reg(s));
+                    else           fprintf(out, "\tstd Z+%" PRId64 ", r%u\n", disp, avr_lo_reg(s));
+                    if (w == 2u) {
+                        fprintf(out, "\tstd Z+%" PRId64 ", r%u\n", disp + 1, avr_hi_reg(s));
+                    }
+                } else {
+                    if (w == 2u) fprintf(out, "\tpush r31\n");
+                    fprintf(out, "\tpush r30\n\tmovw r30, r%u\n\tpop r0\n", avr_lo_reg(base));
+                    if (disp == 0) fprintf(out, "\tst Z, r0\n");
+                    else           fprintf(out, "\tstd Z+%" PRId64 ", r0\n", disp);
+                    if (w == 2u) {
+                        fprintf(out, "\tpop r0\n\tstd Z+%" PRId64 ", r0\n", disp + 1);
+                    }
                 }
                 return;
             }
@@ -239,10 +421,24 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             return;
 
         case MI_AVR_ADJ_SP: {
-            uint16_t delta = (uint16_t)ins->ops[0].u.imm;
-            if (delta == 0u) return;
+            int16_t sdelta = (int16_t)ins->ops[0].u.imm;
+            if (sdelta == 0) return;
+            /* Tiny SP adjustments (1..6 bytes): push r1 / pop r0 is 100% interrupt-safe
+             * and strictly smaller than the 8-word in/adiw/cli/out_sp sequence. */
+            if (sdelta < 0 && sdelta >= -6) {
+                for (int k = 0; k < -(int)sdelta; ++k) {
+                    fputs("\tpush r1\n", out);
+                }
+                return;
+            }
+            if (sdelta > 0 && sdelta <= 6) {
+                for (int k = 0; k < (int)sdelta; ++k) {
+                    fputs("\tpop r0\n", out);
+                }
+                return;
+            }
             fprintf(out, "\tin r30, 0x3d\n\tin r31, 0x3e\n");
-            emit_add_imm_high_inplace(out, AVR_Z, delta, 2u);
+            emit_add_imm_high_inplace(out, AVR_Z, (uint16_t)sdelta, 2u);
             emit_out_sp(out, AVR_Z);
             return;
         }
@@ -268,6 +464,10 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         case MI_AVR_ADDI: {
             MPReg d = ins->ops[0].u.preg, s = ins->ops[1].u.preg;
             uint16_t imm = (uint16_t)ins->ops[2].u.imm;
+            if ((ins->width == 1u && (imm & 0xFFu) == 0u) || (ins->width == 2u && imm == 0u)) {
+                if (d != s) fprintf(out, "\tmovw r%u, r%u\n", avr_lo_reg(d), avr_lo_reg(s));
+                return;
+            }
             if (d >= AVR_PAIR(8)) {
                 if (d != s) fprintf(out, "\tmovw r%u, r%u\n", avr_lo_reg(d), avr_lo_reg(s));
                 emit_add_imm_high_inplace(out, d, imm, ins->width);
@@ -369,33 +569,86 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             uint16_t imm = (uint16_t)ins->ops[2].u.imm;
             uint8_t blo = (uint8_t)(imm & 0xFFu), bhi = (uint8_t)((imm >> 8u) & 0xFFu);
             if (ins->op == MI_AVR_XORI) {
-                /* AVR has no eori: load immediate bytes into free high reg + eor. */
-                MPReg t = pick_high_tmp(d, s, MREG_NONE);
-                bool push_t = (t == MREG_NONE);
                 if (d != s) fprintf(out, "\tmovw r%u, r%u\n", avr_lo_reg(d), avr_lo_reg(s));
-                if (push_t) {
-                    t = (d == AVR_Z) ? AVR_X : AVR_Z;
-                    fprintf(out, "\tpush r%u\n", avr_lo_reg(t));
+                if (blo == 0xFFu) fprintf(out, "\tcom r%u\n", avr_lo_reg(d));
+                if (ins->width == 2u && bhi == 0xFFu) fprintf(out, "\tcom r%u\n", avr_hi_reg(d));
+                bool need_lo = (blo != 0u && blo != 0xFFu);
+                bool need_hi = (ins->width == 2u && bhi != 0u && bhi != 0xFFu);
+                if (need_lo || need_hi) {
+                    /* AVR has no eori: load immediate bytes into free high reg + eor. */
+                    MPReg t = pick_high_tmp(d, s, MREG_NONE);
+                    bool push_t = (t == MREG_NONE);
+                    if (push_t) {
+                        t = (d == AVR_Z) ? AVR_X : AVR_Z;
+                        fprintf(out, "\tpush r%u\n", avr_lo_reg(t));
+                    }
+                    if (need_lo) {
+                        fprintf(out, "\tldi r%u, %u\n\teor r%u, r%u\n",
+                                avr_lo_reg(t), (unsigned)blo, avr_lo_reg(d), avr_lo_reg(t));
+                    }
+                    if (need_hi) {
+                        fprintf(out, "\tldi r%u, %u\n\teor r%u, r%u\n",
+                                avr_lo_reg(t), (unsigned)bhi, avr_hi_reg(d), avr_lo_reg(t));
+                    }
+                    if (push_t) fprintf(out, "\tpop r%u\n", avr_lo_reg(t));
                 }
-                if (blo != 0u) fprintf(out, "\tldi r%u, %u\n\teor r%u, r%u\n",
-                                       avr_lo_reg(t), (unsigned)blo, avr_lo_reg(d), avr_lo_reg(t));
-                if (ins->width == 2u && bhi != 0u) {
-                    fprintf(out, "\tldi r%u, %u\n\teor r%u, r%u\n",
-                            avr_lo_reg(t), (unsigned)bhi, avr_hi_reg(d), avr_lo_reg(t));
-                }
-                if (push_t) fprintf(out, "\tpop r%u\n", avr_lo_reg(t));
                 return;
             }
-            const char *mn = (ins->op == MI_AVR_ANDI) ? "andi" : "ori";
+            if (ins->op == MI_AVR_ANDI) {
+                if ((ins->width == 1u && blo == 0u) || (ins->width == 2u && imm == 0u)) {
+                    fprintf(out, "\tmov r%u, r1\n", avr_lo_reg(d));
+                    if (ins->width == 2u) fprintf(out, "\tmov r%u, r1\n", avr_hi_reg(d));
+                    return;
+                }
+                if ((ins->width == 1u && blo == 0xFFu) || (ins->width == 2u && imm == 0xFFFFu)) {
+                    if (d != s) fprintf(out, "\tmovw r%u, r%u\n", avr_lo_reg(d), avr_lo_reg(s));
+                    return;
+                }
+                if (ins->width == 2u && blo == 0xFFu && bhi == 0u) {
+                    if (d != s) fprintf(out, "\tmov r%u, r%u\n", avr_lo_reg(d), avr_lo_reg(s));
+                    fprintf(out, "\tmov r%u, r1\n", avr_hi_reg(d));
+                    return;
+                }
+                if (ins->width == 2u && blo == 0u && bhi == 0xFFu) {
+                    if (d != s) fprintf(out, "\tmov r%u, r%u\n", avr_hi_reg(d), avr_hi_reg(s));
+                    fprintf(out, "\tmov r%u, r1\n", avr_lo_reg(d));
+                    return;
+                }
+                if (d >= AVR_PAIR(8)) {
+                    if (d != s) fprintf(out, "\tmovw r%u, r%u\n", avr_lo_reg(d), avr_lo_reg(s));
+                    if (blo == 0u)         fprintf(out, "\tmov r%u, r1\n", avr_lo_reg(d));
+                    else if (blo != 0xFFu) fprintf(out, "\tandi r%u, %u\n", avr_lo_reg(d), (unsigned)blo);
+                    if (ins->width == 2u) {
+                        if (bhi == 0u)         fprintf(out, "\tmov r%u, r1\n", avr_hi_reg(d));
+                        else if (bhi != 0xFFu) fprintf(out, "\tandi r%u, %u\n", avr_hi_reg(d), (unsigned)bhi);
+                    }
+                } else {
+                    MPReg t = pick_high_tmp(d, s, MREG_NONE);
+                    fprintf(out, "\tmovw r%u, r%u\n", avr_lo_reg(t), avr_lo_reg(s));
+                    if (blo == 0u)         fprintf(out, "\tmov r%u, r1\n", avr_lo_reg(t));
+                    else if (blo != 0xFFu) fprintf(out, "\tandi r%u, %u\n", avr_lo_reg(t), (unsigned)blo);
+                    if (ins->width == 2u) {
+                        if (bhi == 0u)         fprintf(out, "\tmov r%u, r1\n", avr_hi_reg(t));
+                        else if (bhi != 0xFFu) fprintf(out, "\tandi r%u, %u\n", avr_hi_reg(t), (unsigned)bhi);
+                    }
+                    fprintf(out, "\tmovw r%u, r%u\n", avr_lo_reg(d), avr_lo_reg(t));
+                }
+                return;
+            }
+            /* MI_AVR_ORI */
+            if ((ins->width == 1u && blo == 0u) || (ins->width == 2u && imm == 0u)) {
+                if (d != s) fprintf(out, "\tmovw r%u, r%u\n", avr_lo_reg(d), avr_lo_reg(s));
+                return;
+            }
             if (d >= AVR_PAIR(8)) {
                 if (d != s) fprintf(out, "\tmovw r%u, r%u\n", avr_lo_reg(d), avr_lo_reg(s));
-                fprintf(out, "\t%s r%u, %u\n", mn, avr_lo_reg(d), (unsigned)blo);
-                if (ins->width == 2u) fprintf(out, "\t%s r%u, %u\n", mn, avr_hi_reg(d), (unsigned)bhi);
+                if (blo != 0u) fprintf(out, "\tori r%u, %u\n", avr_lo_reg(d), (unsigned)blo);
+                if (ins->width == 2u && bhi != 0u) fprintf(out, "\tori r%u, %u\n", avr_hi_reg(d), (unsigned)bhi);
             } else {
                 MPReg t = pick_high_tmp(d, s, MREG_NONE);
                 fprintf(out, "\tmovw r%u, r%u\n", avr_lo_reg(t), avr_lo_reg(s));
-                fprintf(out, "\t%s r%u, %u\n", mn, avr_lo_reg(t), (unsigned)blo);
-                if (ins->width == 2u) fprintf(out, "\t%s r%u, %u\n", mn, avr_hi_reg(t), (unsigned)bhi);
+                if (blo != 0u) fprintf(out, "\tori r%u, %u\n", avr_lo_reg(t), (unsigned)blo);
+                if (ins->width == 2u && bhi != 0u) fprintf(out, "\tori r%u, %u\n", avr_hi_reg(t), (unsigned)bhi);
                 fprintf(out, "\tmovw r%u, r%u\n", avr_lo_reg(d), avr_lo_reg(t));
             }
             return;
@@ -477,10 +730,16 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_AVR_CMP_SET: {
-            MPReg d = ins->ops[0].u.preg, a = ins->ops[1].u.preg, b = ins->ops[2].u.preg;
+            MPReg d = ins->ops[0].u.preg, a = ins->ops[1].u.preg;
             const char *bt = NULL, *bf = NULL;
             uint32_t lbl = ctx->local_lbl_seq++;
-            emit_cmp_and_cond(out, a, b, ins->width, ins->ops[3].u.cond, &bt, &bf);
+            if (ins->ops[2].kind == MOP_IMM) {
+                emit_cmp_imm_and_cond(out, a, (uint16_t)ins->ops[2].u.imm,
+                                      ins->width, ins->ops[3].u.cond, &bt, &bf);
+            } else {
+                emit_cmp_and_cond(out, a, ins->ops[2].u.preg,
+                                  ins->width, ins->ops[3].u.cond, &bt, &bf);
+            }
             /* mov preserves SREG flags! */
             fprintf(out, "\tmov r%u, r1\n\tmov r%u, r1\n\t%s %scm_%u\n\tinc r%u\n%scm_%u:\n",
                     avr_lo_reg(d), avr_hi_reg(d), bf, lp, lbl, avr_lo_reg(d), lp, lbl);
@@ -603,7 +862,8 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_AVR_JMP:
-            fprintf(out, "\tjmp %sBB%u_%u\n", lp, mf->fn_index, redir_blk(ctx, ins->ops[0].u.block_id));
+            fprintf(out, "\t%s %sBB%u_%u\n", ctx->use_rjmp ? "rjmp" : "jmp",
+                    lp, mf->fn_index, redir_blk(ctx, ins->ops[0].u.block_id));
             return;
 
         case MI_AVR_BR_NZ:
@@ -616,9 +876,9 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             } else {
                 fprintf(out, "\tmov r0, r%u\n\tor r0, r%u\n", avr_lo_reg(r), avr_hi_reg(r));
             }
-            fprintf(out, "\t%s %sbr_%u\n\tjmp %sBB%u_%u\n%sbr_%u:\n",
+            fprintf(out, "\t%s %sbr_%u\n\t%s %sBB%u_%u\n%sbr_%u:\n",
                     (ins->op == MI_AVR_BR_NZ) ? "breq" : "brne",
-                    lp, skip, lp, mf->fn_index, dst_b, lp, skip);
+                    lp, skip, ctx->use_rjmp ? "rjmp" : "jmp", lp, mf->fn_index, dst_b, lp, skip);
             return;
         }
 
@@ -626,10 +886,15 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             const char *bt = NULL, *bf = NULL;
             uint32_t dst_b = redir_blk(ctx, ins->ops[3].u.block_id);
             uint32_t skip = ctx->local_lbl_seq++;
-            emit_cmp_and_cond(out, ins->ops[0].u.preg, ins->ops[1].u.preg,
-                              ins->width, ins->ops[2].u.cond, &bt, &bf);
-            fprintf(out, "\t%s %sbc_%u\n\tjmp %sBB%u_%u\n%sbc_%u:\n",
-                    bf, lp, skip, lp, mf->fn_index, dst_b, lp, skip);
+            if (ins->ops[1].kind == MOP_IMM) {
+                emit_cmp_imm_and_cond(out, ins->ops[0].u.preg, (uint16_t)ins->ops[1].u.imm,
+                                      ins->width, ins->ops[2].u.cond, &bt, &bf);
+            } else {
+                emit_cmp_and_cond(out, ins->ops[0].u.preg, ins->ops[1].u.preg,
+                                  ins->width, ins->ops[2].u.cond, &bt, &bf);
+            }
+            fprintf(out, "\t%s %sbc_%u\n\t%s %sBB%u_%u\n%sbc_%u:\n",
+                    bf, lp, skip, ctx->use_rjmp ? "rjmp" : "jmp", lp, mf->fn_index, dst_b, lp, skip);
             return;
         }
 
@@ -653,13 +918,13 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             const MJTable *jt = &mf->jtables.data[jtid];
             uint32_t l_ok = ctx->local_lbl_seq++;
 
-            /* Bounds check: if (uint16_t)idx >= num_entries -> jmp default. */
+            /* Bounds check: if (uint16_t)idx >= num_entries -> rjmp/jmp default. */
             if (idx != AVR_Z) fprintf(out, "\tmovw r30, r%u\n", avr_lo_reg(idx));
             fprintf(out, "\tcpi r30, %u\n", (unsigned)(jt->num_entries & 0xFFu));
             fprintf(out, "\tldi r26, %u\n", (unsigned)((jt->num_entries >> 8u) & 0xFFu));
             fprintf(out, "\tcpc r31, r26\n");
             fprintf(out, "\tbrlo %ssw_%u\n", lp, l_ok);
-            fprintf(out, "\tjmp %sBB%u_%u\n", lp, mf->fn_index, def_b);
+            fprintf(out, "\t%s %sBB%u_%u\n", ctx->use_rjmp ? "rjmp" : "jmp", lp, mf->fn_index, def_b);
             fprintf(out, "%ssw_%u:\n", lp, l_ok);
 
             /* Word address of entry = pm(JT) + idx; byte address in RAMPZ:Z = 2 * word_addr. */
@@ -685,6 +950,57 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
     }
 }
 
+static uint32_t avr_estimate_inst_words(const MInst *ins) {
+    switch ((unsigned)ins->op) {
+        case MI_NOP:             return 0u;
+        case MI_AVR_LI:          return 4u;
+        case MI_AVR_MOV:         return 1u;
+        case MI_AVR_SYM_ADDR:    return 3u;
+        case MI_AVR_LD:          return 8u;
+        case MI_AVR_ST:          return 10u;
+        case MI_AVR_PUSH:        return 2u;
+        case MI_AVR_POP:         return 2u;
+        case MI_AVR_IN_SP:       return 2u;
+        case MI_AVR_OUT_SP:      return 5u;
+        case MI_AVR_ADJ_SP:      return 9u;
+        case MI_AVR_ADD:         return 3u;
+        case MI_AVR_ADDI:        return 4u;
+        case MI_AVR_SUB:         return 6u;
+        case MI_AVR_MUL:         return 7u;
+        case MI_AVR_MUL_WIDE:    return 26u;
+        case MI_AVR_AND:
+        case MI_AVR_OR:
+        case MI_AVR_XOR:         return 3u;
+        case MI_AVR_ANDI:
+        case MI_AVR_ORI:         return 4u;
+        case MI_AVR_XORI:        return 7u;
+        case MI_AVR_SHLI:
+        case MI_AVR_SHRI:
+        case MI_AVR_SARI:        return 16u;
+        case MI_AVR_SHL:
+        case MI_AVR_SHR:
+        case MI_AVR_SAR:         return 9u;
+        case MI_AVR_ZEXT8:       return 2u;
+        case MI_AVR_SEXT8:       return 4u;
+        case MI_AVR_CMP_SET:     return 10u;
+        case MI_AVR_SELECT:      return 6u;
+        case MI_AVR_ATOMIC_LD:   return 9u;
+        case MI_AVR_ATOMIC_ST:   return 9u;
+        case MI_AVR_ATOMIC_RMW:  return 16u;
+        case MI_AVR_ATOMIC_CAS:  return 19u;
+        case MI_AVR_JMP:         return 2u;
+        case MI_AVR_BR_NZ:
+        case MI_AVR_BR_Z:        return 5u;
+        case MI_AVR_BR_CMP:      return 9u;
+        case MI_AVR_CALL:        return 2u;
+        case MI_AVR_ICALL:       return 2u;
+        case MI_AVR_SWITCH_TBL:  return 20u;
+        case MI_AVR_RET:         return 1u;
+        case MI_AVR_TRAP:        return 2u;
+        default:                 return 8u;
+    }
+}
+
 static bool avr_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     AvrAsmCtx *ctx = (AvrAsmCtx *)em->ctx;
     FILE *out = ctx->base.out;
@@ -697,6 +1013,16 @@ static bool avr_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
     bool     *blk_skip  = NULL;
     pir_asm_build_blk_redir(mf, MI_AVR_JMP, &blk_redir, &blk_skip);
     ctx->blk_redir = blk_redir;
+
+    uint32_t est_words = 0u;
+    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+        if (blk_skip && blk_skip[b]) continue;
+        const MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            est_words += avr_estimate_inst_words(&blk->insts.data[j]);
+        }
+    }
+    ctx->use_rjmp = (est_words <= 1800u);
 
     pir_asm_emit_blocks(out, mod, target, mf, blk_redir, blk_skip, MI_AVR_JMP, true, emit_inst, ctx);
 
@@ -713,6 +1039,7 @@ static bool avr_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
     }
 
     ctx->blk_redir = NULL;
+    ctx->use_rjmp  = false;
     free(blk_redir);
     free(blk_skip);
 

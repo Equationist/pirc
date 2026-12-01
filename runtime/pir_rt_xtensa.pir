@@ -492,7 +492,7 @@ export func @realloc(%p: ptr, %sz: i32) -> ptr cc "c" nounwind {
     br %sz0, .ret_null, .nonzero
 .ret_null:
     call @free(%p)
-    %nullp = inttoptr.i32 0
+    %nullp = inttoptr.ptr 0
     ret %nullp
 .nonzero:
     %pi = ptrtoint.i32 %p

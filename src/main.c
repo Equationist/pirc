@@ -690,6 +690,11 @@ int main(int argc, char **argv) {
     }
 
     if (do_emit_asm || do_emit_obj) {
+        /* Prune dead internal functions only before native codegen at -O2 so
+         * --emit-lir/--interp still retain internal helpers for inspection/tests. */
+        if (opt_level >= 2) {
+            pir_opt_prune_dead_internal_funcs(&mod);
+        }
         /* Always split critical edges before register allocation (even at -O0). */
         for (uint32_t fi = 0u; fi < mod.funcs.len; ++fi) {
             if (mod.funcs.data[fi].is_defined) {

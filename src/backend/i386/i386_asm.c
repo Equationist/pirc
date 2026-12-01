@@ -85,7 +85,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
 
         case MI_X64_MOV_RI: {
             uint32_t v = (uint32_t)ins->ops[1].u.imm;
-            if (v == 0u) {
+            if (v == 0u && ins->aux_id == 1u) {
                 fprintf(out, "\txor %s, %s\n", gp32(ins->ops[0].u.preg), gp32(ins->ops[0].u.preg));
             } else {
                 fprintf(out, "\tmov %s, %" PRIu32 "\n", gp32(ins->ops[0].u.preg), v);
@@ -138,6 +138,12 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             }
             return;
         }
+
+        case MI_X64_MOV_MI:
+            fprintf(out, "\tmov %s ", pir_asm_x86_ptr_qual(ins->width));
+            emit_mem_disp(out, ins->ops[1].u.preg, ins->ops[2].u.imm);
+            fprintf(out, ", %" PRId32 "\n", (int32_t)ins->ops[0].u.imm);
+            return;
 
         case MI_X64_LEA:
             fprintf(out, "\tlea %s, ", gp32(ins->ops[0].u.preg));
@@ -196,6 +202,10 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             return;
         case MI_X64_IMUL_RR:
             fprintf(out, "\timul %s, %s\n", gp32(ins->ops[0].u.preg), gp32(ins->ops[1].u.preg));
+            return;
+        case MI_X64_IMUL_RRI:
+            fprintf(out, "\timul %s, %s, %" PRId32 "\n",
+                    gp32(ins->ops[0].u.preg), gp32(ins->ops[1].u.preg), (int32_t)ins->ops[2].u.imm);
             return;
         case MI_X64_MUL_1:
             fprintf(out, "\tmul %s\n", gp32(ins->ops[2].u.preg));
@@ -342,6 +352,11 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_RV32_LOAD_IMM_F64: {
+            if ((uint64_t)ins->ops[1].u.imm == 0u) {
+                fmt_xmm(x0, sizeof(x0), ins->ops[0].u.preg);
+                fprintf(out, "\txorps %s, %s\n", x0, x0);
+                return;
+            }
             uint32_t cid = pir_const_pool_add(&ctx->fp_pool, (uint64_t)ins->ops[1].u.imm, ins->width);
             fmt_xmm(x0, sizeof(x0), ins->ops[0].u.preg);
             fprintf(out, "\t%s %s, %s [%sFC%u_%u]\n",
@@ -386,8 +401,10 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         case MI_X64_SUBSS: case MI_X64_SUBSD:
         case MI_X64_MULSS: case MI_X64_MULSD:
         case MI_X64_DIVSS: case MI_X64_DIVSD:
+        case MI_X64_SQRTSS: case MI_X64_SQRTSD:
         case MI_X64_UCOMISS: case MI_X64_UCOMISD:
         case MI_X64_CVTSS2SD: case MI_X64_CVTSD2SS:
+        case MI_X64_ANDPS:
         case MI_X64_PXOR: {
             const char *mn = (ins->op == MI_X64_ADDSS)   ? "addss"
                            : (ins->op == MI_X64_ADDSD)   ? "addsd"
@@ -397,10 +414,13 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                            : (ins->op == MI_X64_MULSD)   ? "mulsd"
                            : (ins->op == MI_X64_DIVSS)   ? "divss"
                            : (ins->op == MI_X64_DIVSD)   ? "divsd"
+                           : (ins->op == MI_X64_SQRTSS)  ? "sqrtss"
+                           : (ins->op == MI_X64_SQRTSD)  ? "sqrtsd"
                            : (ins->op == MI_X64_UCOMISS) ? "ucomiss"
                            : (ins->op == MI_X64_UCOMISD) ? "ucomisd"
                            : (ins->op == MI_X64_CVTSS2SD)? "cvtss2sd"
-                           : (ins->op == MI_X64_CVTSD2SS)? "cvtsd2ss" : "pxor";
+                           : (ins->op == MI_X64_CVTSD2SS)? "cvtsd2ss"
+                           : (ins->op == MI_X64_ANDPS)   ? "andps" : "pxor";
             fmt_xmm(x0, sizeof(x0), ins->ops[0].u.preg);
             fmt_xmm(x1, sizeof(x1), ins->ops[1].u.preg);
             fprintf(out, "\t%s %s, %s\n", mn, x0, x1);

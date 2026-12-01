@@ -2310,6 +2310,47 @@ void init_macros(void) {
     define_macro("__SSE__", "1");
     define_macro("__SSE2__", "1");
     define_macro("__LITTLE_ENDIAN__", "1");
+  } else if (is_ilp32_pir_target()) {
+    const char *t = opt_pir_target;
+    bool is_be = strncmp(t, "powerpc-", 8) == 0 || strncmp(t, "ppc32", 5) == 0 ||
+                 strncmp(t, "sparc-", 6) == 0 || strncmp(t, "sparcv8", 7) == 0 ||
+                 strncmp(t, "sparc32", 7) == 0 || strcmp(t, "sparc") == 0 ||
+                 strncmp(t, "m68k", 4) == 0 ||
+                 strncmp(t, "mips-", 5) == 0 || strcmp(t, "mips") == 0;
+    if (is_be) {
+      define_macro("__BYTE_ORDER__", "4321");
+      define_macro("__BIG_ENDIAN__", "1");
+    } else {
+      define_macro("__LITTLE_ENDIAN__", "1");
+    }
+    if (strncmp(t, "thumb", 5) == 0 || strncmp(t, "armv7", 5) == 0 ||
+        strncmp(t, "armv6", 5) == 0 || strncmp(t, "arm-", 4) == 0 ||
+        strcmp(t, "cortex-m0") == 0) {
+      define_macro("__arm__", "1");
+      define_macro("__ARMEL__", "1");
+      if (strncmp(t, "thumb", 5) == 0 || strcmp(t, "cortex-m0") == 0)
+        define_macro("__thumb__", "1");
+      if (strncmp(t, "thumbv7", 7) == 0 || strncmp(t, "armv7em", 7) == 0)
+        define_macro("__thumb2__", "1");
+    } else if (strncmp(t, "i386", 4) == 0 || strncmp(t, "i686", 4) == 0) {
+      define_macro("__i386__", "1");
+      define_macro("__i386", "1");
+    } else if (strncmp(t, "riscv32", 7) == 0) {
+      define_macro("__riscv", "1");
+      define_macro("__riscv_xlen", "32");
+    } else if (strncmp(t, "mips", 4) == 0) {
+      define_macro("__mips__", "1");
+    } else if (strncmp(t, "powerpc", 7) == 0 || strncmp(t, "ppc32", 5) == 0) {
+      define_macro("__powerpc__", "1");
+    } else if (strncmp(t, "sparc", 5) == 0) {
+      define_macro("__sparc__", "1");
+    } else if (strncmp(t, "m68k", 4) == 0) {
+      define_macro("__m68k__", "1");
+    } else if (strncmp(t, "xtensa", 6) == 0) {
+      define_macro("__xtensa__", "1");
+    } else if (strncmp(t, "wasm32", 6) == 0) {
+      define_macro("__wasm32__", "1");
+    }
   } else {
     define_macro("__aarch64__", "1");
     define_macro("__arm64__", "1");
@@ -2707,8 +2748,8 @@ Token *preprocess(const char *file, StringArray *incls, StringArray *imacros) {
 Token *prepare_parse(Token *tok) {
   {
     Token *cur;
-    bool is_arm64_linux = !is_x64_pir_target() && opt_pir_target &&
-                          strstr(opt_pir_target, "linux") != NULL;
+    bool is_arm64_linux = !is_x64_pir_target() && !is_ilp32_pir_target() &&
+                          opt_pir_target && strstr(opt_pir_target, "linux") != NULL;
     const char *builtins_src = is_x64_pir_target()
       ? "typedef struct { unsigned int gp_offset; unsigned int fp_offset; void *overflow_arg_area; void *reg_save_area; } __builtin_va_list[1];"
         "typedef struct { unsigned long long __lo, __hi; } __attribute__((aligned(16))) __uint128_t;"

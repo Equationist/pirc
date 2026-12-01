@@ -1003,6 +1003,7 @@ int64_t bit_size(Type *ty);
 int64_t bitint_buffer_size(Type *ty);
 int32_t bitfield_footprint(Member *mem);
 void init_ty_lp64(void);
+void init_ty_ilp32(void);
 Type *copy_type(Type *ty);
 Type *pointer_to(Type *base);
 Type *ptr_decay(Type *ty);
@@ -1123,6 +1124,40 @@ static inline bool is_x64_pir_target(void) {
   return opt_pir_target &&
          (strncmp(opt_pir_target, "x86_64", 6) == 0 ||
           strncmp(opt_pir_target, "amd64", 5) == 0);
+}
+
+static inline bool is_ilp32_pir_target(void) {
+  if (!opt_pir_target)
+    return false;
+  const char *t = opt_pir_target;
+  return strncmp(t, "thumb", 5) == 0 ||
+         strncmp(t, "armv7", 5) == 0 ||
+         strncmp(t, "armv6", 5) == 0 ||
+         strncmp(t, "arm-", 4) == 0 ||
+         strcmp(t, "cortex-m0") == 0 ||
+         strncmp(t, "riscv32", 7) == 0 ||
+         strncmp(t, "i386", 4) == 0 ||
+         strncmp(t, "i686", 4) == 0 ||
+         strncmp(t, "mips-", 5) == 0 ||
+         strncmp(t, "mipsel", 6) == 0 ||
+         strcmp(t, "mips") == 0 ||
+         strncmp(t, "powerpc-", 8) == 0 ||
+         strncmp(t, "ppc32", 5) == 0 ||
+         strncmp(t, "sparc-", 6) == 0 ||
+         strncmp(t, "sparcv8", 7) == 0 ||
+         strncmp(t, "sparc32", 7) == 0 ||
+         strcmp(t, "sparc") == 0 ||
+         strncmp(t, "m68k", 4) == 0 ||
+         strncmp(t, "xtensa", 6) == 0 ||
+         strncmp(t, "wasm32", 6) == 0;
+}
+
+static inline int pir_ptr_size(void) {
+  return is_ilp32_pir_target() ? 4 : 8;
+}
+
+static inline const char *pir_ptr_int_ty(void) {
+  return is_ilp32_pir_target() ? "i32" : "i64";
 }
 extern int opt_pir_opt_level;
 

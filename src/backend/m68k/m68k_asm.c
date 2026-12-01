@@ -76,21 +76,45 @@ static void emit_movem_reglist(FILE *out, uint32_t mask, bool is_fp) {
     }
 }
 
-/* Compute effective address base + disp into %a0 (or emit direct d16(%aN) if base is %a6/%sp and disp fits). */
-static void emit_addr_a0(FILE *out, MPReg base, int64_t disp) {
+typedef struct {
+    PirAsmBaseCtx   base;
+    PirConstPool    pool;
+    const uint32_t *blk_redir;
+    uint32_t        lbl_seq;
+} M68kAsmCtx;
+
+static inline uint32_t m68k_redir(const M68kAsmCtx *ctx, uint32_t bid) {
+    return ctx->blk_redir ? ctx->blk_redir[bid] : bid;
+}
+
+static bool m68k_is_fp_preg(MPReg r) {
+    return r >= 32u && r < 40u;
+}
+
+/* Format effective address for (base + disp):
+ *   - Direct (%aN) / d16(%aN) when base is an A-reg (%a6/%sp) and disp fits in int16.
+ *   - movea.l base, %a0 + (%a0) / d16(%a0) when base is a D-reg and disp fits in int16.
+ *   - Fallback to movea.l + adda.l #disp, %a0 + (%a0) when disp is outside int16. */
+static void emit_mem_ea(FILE *out, MPReg base, int64_t disp, char *ea, size_t ea_sz) {
     if (m68k_is_a_reg(base)) {
         if (disp == 0) {
-            fprintf(out, "    movea.l %s, %%a0\n", m68k_reg_name(base));
+            snprintf(ea, ea_sz, "(%s)", m68k_reg_name(base));
         } else if (disp >= -32768 && disp <= 32767) {
-            fprintf(out, "    lea %" PRId64 "(%s), %%a0\n", disp, m68k_reg_name(base));
+            snprintf(ea, ea_sz, "%" PRId64 "(%s)", disp, m68k_reg_name(base));
         } else {
             fprintf(out, "    movea.l %s, %%a0\n", m68k_reg_name(base));
             fprintf(out, "    adda.l #%" PRId64 ", %%a0\n", disp);
+            snprintf(ea, ea_sz, "(%%a0)");
         }
     } else {
         fprintf(out, "    movea.l %s, %%a0\n", m68k_reg_name(base));
-        if (disp != 0) {
+        if (disp == 0) {
+            snprintf(ea, ea_sz, "(%%a0)");
+        } else if (disp >= -32768 && disp <= 32767) {
+            snprintf(ea, ea_sz, "%" PRId64 "(%%a0)", disp);
+        } else {
             fprintf(out, "    adda.l #%" PRId64 ", %%a0\n", disp);
+            snprintf(ea, ea_sz, "(%%a0)");
         }
     }
 }
@@ -187,8 +211,12 @@ static void emit_shift_reg(FILE *out, const char *mnem, MPReg dst, MPReg lhs, MP
     }
 }
 
-static void emit_inst_m68k(FILE *out, const MFunc *mf, uint32_t func_id,
-                           const MInst *ins, PirConstPool *pool, uint32_t *lbl_seq) {
+static void emit_inst_m68k(M68kAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
+    FILE *out = ctx->base.out;
+    uint32_t func_id = mf->fn_index;
+    const char *lp = pir_asm_lbl_pfx(ctx->base.target);
+    PirConstPool *pool = &ctx->pool;
+    uint32_t *lbl_seq = &ctx->lbl_seq;
     switch ((int)ins->op) {
         case MI_T2_LI: {
             MPReg d = ins->ops[0].u.preg;
@@ -233,51 +261,89 @@ static void emit_inst_m68k(FILE *out, const MFunc *mf, uint32_t func_id,
             MPReg base = ins->ops[1].u.preg;
             int64_t disp = ins->ops[2].u.imm;
             const char *dn = m68k_reg_name(d);
-            bool direct = m68k_is_a_reg(base) && (disp >= -32768 && disp <= 32767);
-            if (!direct) emit_addr_a0(out, base, disp);
-
+            char ea[48];
+            emit_mem_ea(out, base, disp, ea, sizeof(ea));
             if (ins->width == 1u) {
                 if (!ins->is_signed) fprintf(out, "    moveq #0, %s\n", dn);
-                if (direct) {
-                    if (disp == 0) fprintf(out, "    move.b (%s), %s\n", m68k_reg_name(base), dn);
-                    else fprintf(out, "    move.b %" PRId64 "(%s), %s\n", disp, m68k_reg_name(base), dn);
-                } else {
-                    fprintf(out, "    move.b (%%a0), %s\n", dn);
-                }
+                fprintf(out, "    move.b %s, %s\n", ea, dn);
                 if (ins->is_signed) fprintf(out, "    extb.l %s\n", dn);
             } else if (ins->width == 2u) {
                 if (!ins->is_signed) fprintf(out, "    moveq #0, %s\n", dn);
-                if (direct) {
-                    if (disp == 0) fprintf(out, "    move.w (%s), %s\n", m68k_reg_name(base), dn);
-                    else fprintf(out, "    move.w %" PRId64 "(%s), %s\n", disp, m68k_reg_name(base), dn);
-                } else {
-                    fprintf(out, "    move.w (%%a0), %s\n", dn);
-                }
+                fprintf(out, "    move.w %s, %s\n", ea, dn);
                 if (ins->is_signed) fprintf(out, "    ext.l %s\n", dn);
             } else {
-                if (direct) {
-                    if (disp == 0) fprintf(out, "    move.l (%s), %s\n", m68k_reg_name(base), dn);
-                    else fprintf(out, "    move.l %" PRId64 "(%s), %s\n", disp, m68k_reg_name(base), dn);
-                } else {
-                    fprintf(out, "    move.l (%%a0), %s\n", dn);
-                }
+                fprintf(out, "    move.l %s, %s\n", ea, dn);
             }
             break;
         }
 
         case MI_T2_ST: {
-            MPReg s = ins->ops[0].u.preg;
             MPReg base = ins->ops[1].u.preg;
             int64_t disp = ins->ops[2].u.imm;
-            const char *sn = m68k_reg_name(s);
             const char *sfx = m68k_size_sfx(ins->width);
-            bool direct = m68k_is_a_reg(base) && (disp >= -32768 && disp <= 32767);
-            if (direct) {
-                if (disp == 0) fprintf(out, "    move.%s %s, (%s)\n", sfx, sn, m68k_reg_name(base));
-                else fprintf(out, "    move.%s %s, %" PRId64 "(%s)\n", sfx, sn, disp, m68k_reg_name(base));
+            char ea[48];
+            emit_mem_ea(out, base, disp, ea, sizeof(ea));
+            if (ins->ops[0].kind == MOP_IMM) {
+                int64_t v = (ins->width == 1u) ? (int64_t)(uint8_t)ins->ops[0].u.imm
+                          : (ins->width == 2u) ? (int64_t)(uint16_t)ins->ops[0].u.imm
+                                               : (int64_t)(int32_t)(uint32_t)ins->ops[0].u.imm;
+                fprintf(out, "    move.%s #%" PRId64 ", %s\n", sfx, v, ea);
             } else {
-                emit_addr_a0(out, base, disp);
-                fprintf(out, "    move.%s %s, (%%a0)\n", sfx, sn);
+                fprintf(out, "    move.%s %s, %s\n", sfx, m68k_reg_name(ins->ops[0].u.preg), ea);
+            }
+            break;
+        }
+
+        case MI_T2_LD_IDX: {
+            MPReg d    = ins->ops[0].u.preg;
+            MPReg base = ins->ops[1].u.preg;
+            MPReg idx  = ins->ops[2].u.preg;
+            uint32_t sh = (uint32_t)ins->ops[3].u.imm & 3u;
+            uint32_t sc = 1u << sh;
+            const char *in = m68k_reg_name(idx);
+            const char *dn = m68k_reg_name(d);
+            fprintf(out, "    movea.l %s, %%a0\n", m68k_reg_name(base));
+            if (m68k_is_fp_preg(d)) {
+                const char *sfx = (ins->width == 8u) ? "d" : "s";
+                fprintf(out, "    fmove.%s 0(%%a0,%s.l*%u), %s\n", sfx, in, sc, dn);
+            } else if (ins->width == 1u) {
+                if (!ins->is_signed && d != idx) fprintf(out, "    moveq #0, %s\n", dn);
+                fprintf(out, "    move.b 0(%%a0,%s.l*%u), %s\n", in, sc, dn);
+                if (ins->is_signed) fprintf(out, "    extb.l %s\n", dn);
+                else if (d == idx)  fprintf(out, "    and.l #255, %s\n", dn);
+            } else if (ins->width == 2u) {
+                if (!ins->is_signed && d != idx) fprintf(out, "    moveq #0, %s\n", dn);
+                fprintf(out, "    move.w 0(%%a0,%s.l*%u), %s\n", in, sc, dn);
+                if (ins->is_signed) fprintf(out, "    ext.l %s\n", dn);
+                else if (d == idx)  fprintf(out, "    and.l #65535, %s\n", dn);
+            } else {
+                fprintf(out, "    move.l 0(%%a0,%s.l*%u), %s\n", in, sc, dn);
+            }
+            break;
+        }
+
+        case MI_T2_ST_IDX: {
+            MPReg base = ins->ops[1].u.preg;
+            MPReg idx  = ins->ops[2].u.preg;
+            uint32_t sh = (uint32_t)ins->ops[3].u.imm & 3u;
+            uint32_t sc = 1u << sh;
+            const char *in = m68k_reg_name(idx);
+            fprintf(out, "    movea.l %s, %%a0\n", m68k_reg_name(base));
+            if (ins->ops[0].kind == MOP_IMM) {
+                const char *sfx = m68k_size_sfx(ins->width);
+                int64_t v = (ins->width == 1u) ? (int64_t)(uint8_t)ins->ops[0].u.imm
+                          : (ins->width == 2u) ? (int64_t)(uint16_t)ins->ops[0].u.imm
+                                               : (int64_t)(int32_t)(uint32_t)ins->ops[0].u.imm;
+                fprintf(out, "    move.%s #%" PRId64 ", 0(%%a0,%s.l*%u)\n", sfx, v, in, sc);
+            } else {
+                MPReg s = ins->ops[0].u.preg;
+                if (m68k_is_fp_preg(s)) {
+                    const char *sfx = (ins->width == 8u) ? "d" : "s";
+                    fprintf(out, "    fmove.%s %s, 0(%%a0,%s.l*%u)\n", sfx, m68k_reg_name(s), in, sc);
+                } else {
+                    const char *sfx = m68k_size_sfx(ins->width);
+                    fprintf(out, "    move.%s %s, 0(%%a0,%s.l*%u)\n", sfx, m68k_reg_name(s), in, sc);
+                }
             }
             break;
         }
@@ -287,14 +353,9 @@ static void emit_inst_m68k(FILE *out, const MFunc *mf, uint32_t func_id,
             MPReg base = ins->ops[1].u.preg;
             int64_t disp = ins->ops[2].u.imm;
             const char *sfx = (ins->width == 8u) ? "d" : "s";
-            bool direct = m68k_is_a_reg(base) && (disp >= -32768 && disp <= 32767);
-            if (direct) {
-                if (disp == 0) fprintf(out, "    fmove.%s (%s), %s\n", sfx, m68k_reg_name(base), m68k_reg_name(d));
-                else fprintf(out, "    fmove.%s %" PRId64 "(%s), %s\n", sfx, disp, m68k_reg_name(base), m68k_reg_name(d));
-            } else {
-                emit_addr_a0(out, base, disp);
-                fprintf(out, "    fmove.%s (%%a0), %s\n", sfx, m68k_reg_name(d));
-            }
+            char ea[48];
+            emit_mem_ea(out, base, disp, ea, sizeof(ea));
+            fprintf(out, "    fmove.%s %s, %s\n", sfx, ea, m68k_reg_name(d));
             break;
         }
 
@@ -303,20 +364,15 @@ static void emit_inst_m68k(FILE *out, const MFunc *mf, uint32_t func_id,
             MPReg base = ins->ops[1].u.preg;
             int64_t disp = ins->ops[2].u.imm;
             const char *sfx = (ins->width == 8u) ? "d" : "s";
-            bool direct = m68k_is_a_reg(base) && (disp >= -32768 && disp <= 32767);
-            if (direct) {
-                if (disp == 0) fprintf(out, "    fmove.%s %s, (%s)\n", sfx, m68k_reg_name(s), m68k_reg_name(base));
-                else fprintf(out, "    fmove.%s %s, %" PRId64 "(%s)\n", sfx, m68k_reg_name(s), disp, m68k_reg_name(base));
-            } else {
-                emit_addr_a0(out, base, disp);
-                fprintf(out, "    fmove.%s %s, (%%a0)\n", sfx, m68k_reg_name(s));
-            }
+            char ea[48];
+            emit_mem_ea(out, base, disp, ea, sizeof(ea));
+            fprintf(out, "    fmove.%s %s, %s\n", sfx, m68k_reg_name(s), ea);
             break;
         }
 
         case MI_T2_PUSH: {
             if (ins->aux_id == 1u) {
-                fprintf(out, "    link.w %%a6, #0\n");
+                fprintf(out, "    link.w %%a6, #%" PRId64 "\n", ins->ops[0].u.imm);
             } else {
                 uint32_t mask = (uint32_t)ins->ops[0].u.imm;
                 if (mask != 0u) {
@@ -405,6 +461,9 @@ static void emit_inst_m68k(FILE *out, const MFunc *mf, uint32_t func_id,
                     if (d != s) fprintf(out, "    movea.l %s, %s\n", m68k_reg_name(s), m68k_reg_name(d));
                     fprintf(out, "    adda.l #%" PRId64 ", %s\n", imm, m68k_reg_name(d));
                 }
+            } else if (!m68k_is_a_reg(d) && m68k_is_a_reg(s) && imm != 0 && imm >= -32768 && imm <= 32767) {
+                fprintf(out, "    lea %" PRId64 "(%s), %%a0\n", imm, m68k_reg_name(s));
+                fprintf(out, "    move.l %%a0, %s\n", m68k_reg_name(d));
             } else {
                 if (d != s) {
                     if (m68k_is_a_reg(d)) fprintf(out, "    movea.l %s, %s\n", m68k_reg_name(s), m68k_reg_name(d));
@@ -543,6 +602,21 @@ static void emit_inst_m68k(FILE *out, const MFunc *mf, uint32_t func_id,
             break;
         }
 
+        case MI_T2_CMPI_SET: {
+            MPReg d     = ins->ops[0].u.preg;
+            MPReg lhs   = ins->ops[1].u.preg;
+            int64_t imm = (int64_t)(int32_t)(uint32_t)ins->ops[2].u.imm;
+            MCond cc    = ins->ops[3].u.cond;
+            if (imm == 0) {
+                fprintf(out, "    tst.l %s\n", m68k_reg_name(lhs));
+            } else {
+                fprintf(out, "    cmp.l #%" PRId64 ", %s\n", imm, m68k_reg_name(lhs));
+            }
+            fprintf(out, "    s%s %s\n", m68k_cond_cc(cc), m68k_reg_name(d));
+            fprintf(out, "    and.l #1, %s\n", m68k_reg_name(d));
+            break;
+        }
+
         case MI_T2_SELECT: {
             MPReg d    = ins->ops[0].u.preg;
             MPReg cond = ins->ops[1].u.preg;
@@ -588,6 +662,11 @@ static void emit_inst_m68k(FILE *out, const MFunc *mf, uint32_t func_id,
             MPReg d = ins->ops[0].u.preg;
             uint64_t bits = (uint64_t)ins->ops[1].u.imm;
             uint8_t w = (ins->width == 8u) ? 8u : 4u;
+            uint64_t mask_bits = (w == 4u) ? (bits & UINT64_C(0xFFFFFFFF)) : bits;
+            if (mask_bits == 0u) {
+                fprintf(out, "    fmove.l #0, %s\n", m68k_reg_name(d));
+                break;
+            }
             uint32_t cid = m68k_pool_add(pool, w, bits);
             fprintf(out, "    lea .Lfc_%u_%u, %%a0\n", func_id, cid);
             fprintf(out, "    fmove.%s (%%a0), %s\n", (w == 8u) ? "d" : "s", m68k_reg_name(d));
@@ -728,7 +807,9 @@ static void emit_inst_m68k(FILE *out, const MFunc *mf, uint32_t func_id,
                 if (mode == 2u) {
                     fprintf(out, "    illegal\n");
                 } else {
-                    fprintf(out, "    move.l #%" PRId64 ", %s\n", (int64_t)(int32_t)sat_lo, dn);
+                    int64_t slo = (int64_t)(int32_t)sat_lo;
+                    if (slo >= -128 && slo <= 127) fprintf(out, "    moveq #%" PRId64 ", %s\n", slo, dn);
+                    else fprintf(out, "    move.l #%" PRId64 ", %s\n", slo, dn);
                     fprintf(out, "    bra .L%u_s%u\n", func_id, l_done);
                 }
 
@@ -736,7 +817,9 @@ static void emit_inst_m68k(FILE *out, const MFunc *mf, uint32_t func_id,
                 if (mode == 2u) {
                     fprintf(out, "    illegal\n");
                 } else {
-                    fprintf(out, "    move.l #%" PRId64 ", %s\n", (int64_t)(int32_t)sat_hi, dn);
+                    int64_t shi = (int64_t)(int32_t)sat_hi;
+                    if (shi >= -128 && shi <= 127) fprintf(out, "    moveq #%" PRId64 ", %s\n", shi, dn);
+                    else fprintf(out, "    move.l #%" PRId64 ", %s\n", shi, dn);
                     fprintf(out, "    bra .L%u_s%u\n", func_id, l_done);
                 }
 
@@ -899,22 +982,51 @@ static void emit_inst_m68k(FILE *out, const MFunc *mf, uint32_t func_id,
         }
 
         case MI_T2_B:
-            fprintf(out, "    bra .L%u_b%u\n", func_id, ins->ops[0].u.block_id);
+            fprintf(out, "    bra %sBB%u_%u\n", lp, func_id, m68k_redir(ctx, ins->ops[0].u.block_id));
             break;
 
         case MI_T2_BC:
             fprintf(out, "    cmp.l %s, %s\n", m68k_reg_name(ins->ops[1].u.preg), m68k_reg_name(ins->ops[0].u.preg));
-            fprintf(out, "    b%s .L%u_b%u\n", m68k_cond_cc(ins->ops[2].u.cond), func_id, ins->ops[3].u.block_id);
+            fprintf(out, "    b%s %sBB%u_%u\n", m68k_cond_cc(ins->ops[2].u.cond), lp, func_id,
+                    m68k_redir(ctx, ins->ops[3].u.block_id));
             break;
+
+        case MI_T2_BCI: {
+            MPReg lhs   = ins->ops[0].u.preg;
+            int64_t imm = (int64_t)(int32_t)(uint32_t)ins->ops[1].u.imm;
+            MCond cc    = ins->ops[2].u.cond;
+            uint32_t dst = m68k_redir(ctx, ins->ops[3].u.block_id);
+            if (imm == 0) {
+                fprintf(out, "    tst.l %s\n", m68k_reg_name(lhs));
+            } else {
+                fprintf(out, "    cmp.l #%" PRId64 ", %s\n", imm, m68k_reg_name(lhs));
+            }
+            fprintf(out, "    b%s %sBB%u_%u\n", m68k_cond_cc(cc), lp, func_id, dst);
+            break;
+        }
+
+        case MI_T2_FBC: {
+            static const char *const FBR_CC[12] = {
+                "fbeq", "fbogl", "fbolt", "fbole", "fbogt", "fboge",
+                "fbueq", "fbne", "fbult", "fbule", "fbugt", "fbuge"
+            };
+            MPReg a = ins->ops[0].u.preg;
+            MPReg b = ins->ops[1].u.preg;
+            uint32_t pred = ins->aux_id < 12u ? ins->aux_id : 0u;
+            uint32_t dst = m68k_redir(ctx, ins->ops[2].u.block_id);
+            fprintf(out, "    fcmp.x %s, %s\n", m68k_reg_name(b), m68k_reg_name(a));
+            fprintf(out, "    %s %sBB%u_%u\n", FBR_CC[pred], lp, func_id, dst);
+            break;
+        }
 
         case MI_T2_BR_NZ:
             fprintf(out, "    tst.l %s\n", m68k_reg_name(ins->ops[0].u.preg));
-            fprintf(out, "    bne .L%u_b%u\n", func_id, ins->ops[1].u.block_id);
+            fprintf(out, "    bne %sBB%u_%u\n", lp, func_id, m68k_redir(ctx, ins->ops[1].u.block_id));
             break;
 
         case MI_T2_BR_Z:
             fprintf(out, "    tst.l %s\n", m68k_reg_name(ins->ops[0].u.preg));
-            fprintf(out, "    beq .L%u_b%u\n", func_id, ins->ops[1].u.block_id);
+            fprintf(out, "    beq %sBB%u_%u\n", lp, func_id, m68k_redir(ctx, ins->ops[1].u.block_id));
             break;
 
         case MI_T2_CALL:
@@ -952,12 +1064,24 @@ static void emit_inst_m68k(FILE *out, const MFunc *mf, uint32_t func_id,
     }
 }
 
+static void emit_inst_m68k_cb(void *vctx, const MFunc *mf, const MInst *ins) {
+    emit_inst_m68k((M68kAsmCtx *)vctx, mf, ins);
+}
+
 static bool m68k_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
-    PirAsmBaseCtx *ctx = (PirAsmBaseCtx *)em->ctx;
-    FILE *out = ctx->out;
-    const PirTargetSpec *target = ctx->target;
+    M68kAsmCtx *ctx = (M68kAsmCtx *)em->ctx;
+    FILE *out = ctx->base.out;
+    const PirTargetSpec *target = ctx->base.target;
     const PirFunction *fn = mf->pir_fn;
     uint32_t func_id = mf->fn_index;
+    const char *lp = pir_asm_lbl_pfx(target);
+
+    uint32_t *blk_redir = NULL;
+    bool     *blk_skip  = NULL;
+    pir_asm_build_blk_redir(mf, MI_T2_B, &blk_redir, &blk_skip);
+    ctx->blk_redir = blk_redir;
+    ctx->lbl_seq   = 0u;
+    memset(&ctx->pool, 0, sizeof(ctx->pool));
 
     pir_asm_emit_section_directive(out, mod, target, fn->section,
                                    PIR_GSEG_DATA, false, false, true);
@@ -969,16 +1093,8 @@ static bool m68k_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
     pir_asm_emit_sym(out, target, fn->name, NULL, NULL);
     fputs(":\n", out);
 
-    PirConstPool pool = {0};
-    uint32_t lbl_seq = 0u;
-
-    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
-        const MBlock *blk = &mf->blocks.data[b];
-        fprintf(out, ".L%u_b%u:\n", func_id, b);
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            emit_inst_m68k(out, mf, func_id, &blk->insts.data[j], &pool, &lbl_seq);
-        }
-    }
+    pir_asm_emit_blocks(out, mod, target, mf, blk_redir, blk_skip, MI_T2_B, true,
+                        emit_inst_m68k_cb, ctx);
 
     fputs(".size ", out);
     pir_asm_emit_sym(out, target, fn->name, NULL, NULL);
@@ -987,17 +1103,17 @@ static bool m68k_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
     fputs("\n\n", out);
 
     /* Emit floating-point literal pool & jump tables into .rodata (big-endian word order). */
-    if (pool.len > 0u || mf->jtables.len > 0u) {
+    if (ctx->pool.len > 0u || mf->jtables.len > 0u) {
         fprintf(out, ".section .rodata\n");
-        for (uint32_t i = 0u; i < pool.len; ++i) {
+        for (uint32_t i = 0u; i < ctx->pool.len; ++i) {
             fprintf(out, ".p2align 2\n");
             fprintf(out, ".Lfc_%u_%u:\n", func_id, i);
-            if (pool.data[i].width == 4u) {
-                uint32_t w = (uint32_t)(pool.data[i].bits & 0xFFFFFFFFu);
+            if (ctx->pool.data[i].width == 4u) {
+                uint32_t w = (uint32_t)(ctx->pool.data[i].bits & 0xFFFFFFFFu);
                 fprintf(out, "    .long 0x%08" PRIx32 "\n", w);
             } else {
-                uint32_t hi = (uint32_t)((pool.data[i].bits >> 32u) & 0xFFFFFFFFu);
-                uint32_t lo = (uint32_t)(pool.data[i].bits & 0xFFFFFFFFu);
+                uint32_t hi = (uint32_t)((ctx->pool.data[i].bits >> 32u) & 0xFFFFFFFFu);
+                uint32_t lo = (uint32_t)(ctx->pool.data[i].bits & 0xFFFFFFFFu);
                 fprintf(out, "    .long 0x%08" PRIx32 ", 0x%08" PRIx32 "\n", hi, lo);
             }
         }
@@ -1006,26 +1122,21 @@ static bool m68k_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
             fprintf(out, ".p2align 2\n");
             fprintf(out, ".Ljt_%u_%u:\n", func_id, j);
             for (uint32_t e = 0u; e < jt->num_entries; ++e) {
-                fprintf(out, "    .long .L%u_b%u\n", func_id, jt->targets[e]);
+                fprintf(out, "    .long %sBB%u_%u\n", lp, func_id, m68k_redir(ctx, jt->targets[e]));
             }
         }
         fprintf(out, "\n");
     }
 
-    pir_const_pool_free(&pool);
+    pir_const_pool_free(&ctx->pool);
+    ctx->blk_redir = NULL;
+    free(blk_redir);
+    free(blk_skip);
     return true;
 }
 
 void pir_m68k_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target) {
-    PirAsmBaseCtx *ctx = (PirAsmBaseCtx *)calloc(1u, sizeof(PirAsmBaseCtx));
+    M68kAsmCtx *ctx = (M68kAsmCtx *)calloc(1u, sizeof(M68kAsmCtx));
     if (!ctx) abort();
-    ctx->out         = out;
-    ctx->target      = target;
-    ctx->needs_quote = NULL;
-
-    em->ctx                = ctx;
-    em->emit_module_header = pir_asm_std_emit_header;
-    em->emit_function      = m68k_emit_function;
-    em->emit_globals       = pir_asm_std_emit_globals;
-    em->emit_module_footer = pir_asm_std_emit_footer;
+    pir_asm_std_emitter_setup(em, &ctx->base, out, target, NULL, m68k_emit_function);
 }

@@ -968,7 +968,9 @@ typedef enum {
     MI_PPC_ADD,
     MI_PPC_ADDI,
     MI_PPC_SUB,             /* sub dst, lhs, rhs (subf dst, rhs, lhs) */
+    MI_PPC_NEG,             /* neg dst, src */
     MI_PPC_MULLW,
+    MI_PPC_MULLI,           /* mulli dst, lhs, simm16 */
     MI_PPC_MULHW,
     MI_PPC_MULHWU,
     MI_PPC_DIVW,
@@ -979,6 +981,7 @@ typedef enum {
     MI_PPC_ORI,             /* ori dst, src, uimm16 */
     MI_PPC_XOR,
     MI_PPC_XORI,            /* xori dst, src, uimm16 */
+    MI_PPC_NOR,             /* nor dst, lhs, rhs */
     MI_PPC_SLW,
     MI_PPC_SLWI,
     MI_PPC_SRW,
@@ -991,7 +994,9 @@ typedef enum {
     MI_PPC_CMPWI,
     MI_PPC_CMPLW,
     MI_PPC_CMPLWI,
+    MI_PPC_CROR,            /* cror bt, ba, bb (aux_id = (bt<<16)|(ba<<8)|bb) */
     MI_PPC_SETCC,           /* extract CR0 bit into 0/1 in dst_gp */
+    MI_PPC_ISEL,            /* isel dst, tv, fv, crbit (POWER8; aux_id = crbit 0..3) */
 
     /* PPC32 Atomics & Fences */
     MI_PPC_SYNC,
