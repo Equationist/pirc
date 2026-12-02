@@ -7,6 +7,9 @@
 with Ada.Characters.Conversions;
 with Ada.Characters.Handling;
 with Ada.Text_IO;
+with Asis.Errors;
+with Asis.Exceptions;
+with Asis.Implementation;
 
 package body Asis.Store is
 
@@ -722,6 +725,433 @@ package body Asis.Store is
          return Result;
       end;
    end Vec_To_Elems;
+
+   -- =========================================================================
+   -- Shared ASIS Query Helpers
+   -- =========================================================================
+
+   procedure Raise_Inappropriate_Element
+     (Query  : Wide_String;
+      Detail : Wide_String := ": inappropriate element")
+   is
+   begin
+      Asis.Implementation.Set_Status
+        (Status    => Asis.Errors.Value_Error,
+         Diagnosis => Query & Detail);
+      raise Asis.Exceptions.ASIS_Inappropriate_Element;
+   end Raise_Inappropriate_Element;
+
+   function Filter_List_Elems
+     (S               : List_Slice;
+      Include_Pragmas : Boolean) return Element_List
+   is
+      Len : constant Natural := List_Length (S);
+   begin
+      if Len = 0 then
+         return Nil_Element_List;
+      end if;
+
+      if Include_Pragmas then
+         return List_To_Elems (S);
+      end if;
+
+      declare
+         V : Node_Vecs.Vector;
+      begin
+         for I in 1 .. Len loop
+            declare
+               Item : constant Node_Id := List_Item (S, I);
+            begin
+               if Node_Valid (Item)
+                 and then Get_Node (Item).Elem_Kind /= A_Pragma
+               then
+                  V.Append (Item);
+               end if;
+            end;
+         end loop;
+         return Vec_To_Elems (V);
+      end;
+   end Filter_List_Elems;
+
+   function Same_Name (A, B : Name_Id) return Boolean is
+   begin
+      if A = Nil_Name_Id or else B = Nil_Name_Id then
+         return False;
+      end if;
+      if A = B then
+         return True;
+      end if;
+      return To_Lower (Name_Text (A)) = To_Lower (Name_Text (B));
+   end Same_Name;
+
+   function Defining_Simple_Name (Def_Node : Node_Id) return Name_Id is
+      Rec : Node_Rec;
+   begin
+      if not Node_Valid (Def_Node) then
+         return Nil_Name_Id;
+      end if;
+      Rec := Get_Node (Def_Node);
+      if Rec.Elem_Kind = A_Defining_Name
+        and then Rec.Def_Name_Kind = A_Defining_Expanded_Name
+        and then Node_Valid (Rec.C2)
+      then
+         return Get_Node (Rec.C2).Name;
+      end if;
+      return Rec.Name;
+   end Defining_Simple_Name;
+
+   function Decl_Has_Name (Decl_Node : Node_Id; Target : Name_Id) return Boolean is
+      Rec : Node_Rec;
+   begin
+      if not Node_Valid (Decl_Node) or else Target = Nil_Name_Id then
+         return False;
+      end if;
+      Rec := Get_Node (Decl_Node);
+      for I in 1 .. List_Length (Rec.L1) loop
+         if Same_Name (Defining_Simple_Name (List_Item (Rec.L1, I)), Target) then
+            return True;
+         end if;
+      end loop;
+      return False;
+   end Decl_Has_Name;
+
+   function Resolve_Name_To_Decl (Expr_Node : Node_Id) return Node_Id is
+      Rec : Node_Rec;
+   begin
+      if not Node_Valid (Expr_Node) then
+         return Nil_Node_Id;
+      end if;
+      Rec := Get_Node (Expr_Node);
+      if Node_Valid (Rec.Sem_Decl) then
+         return Rec.Sem_Decl;
+      end if;
+      if Node_Valid (Rec.Sem_Def) then
+         declare
+            Def_Par : constant Node_Id := Get_Node (Rec.Sem_Def).Parent;
+         begin
+            if Node_Valid (Def_Par)
+              and then Get_Node (Def_Par).Elem_Kind = A_Declaration
+            then
+               return Def_Par;
+            end if;
+         end;
+      end if;
+      if Rec.Elem_Kind = An_Expression then
+         if Rec.Expr_Kind = A_Selected_Component and then Node_Valid (Rec.C2) then
+            return Resolve_Name_To_Decl (Rec.C2);
+         elsif Rec.Expr_Kind = An_Attribute_Reference
+           and then Node_Valid (Rec.C1)
+         then
+            if Node_Valid (Rec.Sem_Type) then
+               return Rec.Sem_Type;
+            end if;
+            return Resolve_Name_To_Decl (Rec.C1);
+         end if;
+      end if;
+      if Node_Valid (Rec.Sem_Type)
+        and then Get_Node (Rec.Sem_Type).Elem_Kind = A_Declaration
+      then
+         return Rec.Sem_Type;
+      end if;
+      return Nil_Node_Id;
+   end Resolve_Name_To_Decl;
+
+   function Resolve_Decl_From_Def (Def : Node_Id) return Node_Id is
+   begin
+      if not Node_Valid (Def) then
+         return Nil_Node_Id;
+      end if;
+      declare
+         R : constant Node_Rec := Get_Node (Def);
+      begin
+         if R.Elem_Kind = A_Declaration then
+            return Def;
+         elsif R.Elem_Kind = A_Defining_Name then
+            declare
+               Par : Node_Id := R.Parent;
+            begin
+               if Node_Valid (Par) and then Get_Node (Par).Elem_Kind = A_Defining_Name then
+                  Par := Get_Node (Par).Parent;
+               end if;
+               if Node_Valid (Par) and then Get_Node (Par).Elem_Kind = A_Declaration then
+                  return Par;
+               end if;
+            end;
+         end if;
+      end;
+      return Nil_Node_Id;
+   end Resolve_Decl_From_Def;
+
+   function Unwind_One_Subtype (Sub_Node : Node_Id) return Node_Id is
+      Rec  : constant Node_Rec := Get_Node (Sub_Node);
+      View : Node_Id;
+      Res  : Node_Id := Nil_Node_Id;
+   begin
+      if Rec.Decl_Kind /= A_Subtype_Declaration then
+         return Sub_Node;
+      end if;
+      View := Rec.C2;
+      if Node_Valid (View) then
+         if Get_Node (View).Def_Kind = A_Subtype_Indication then
+            Res := Resolve_Name_To_Decl (Get_Node (View).C1);
+         end if;
+         if not Node_Valid (Res)
+           and then Node_Valid (Get_Node (View).Sem_Type)
+           and then Get_Node (Get_Node (View).Sem_Type).Elem_Kind = A_Declaration
+         then
+            Res := Get_Node (View).Sem_Type;
+         end if;
+      end if;
+      if not Node_Valid (Res)
+        and then Node_Valid (Rec.Sem_Type)
+        and then Rec.Sem_Type /= Sub_Node
+        and then Get_Node (Rec.Sem_Type).Elem_Kind = A_Declaration
+      then
+         Res := Rec.Sem_Type;
+      end if;
+      if not Node_Valid (Res)
+        and then Node_Valid (Rec.Sem_Base_Type)
+        and then Rec.Sem_Base_Type /= Sub_Node
+        and then Get_Node (Rec.Sem_Base_Type).Elem_Kind = A_Declaration
+      then
+         Res := Rec.Sem_Base_Type;
+      end if;
+      return Res;
+   end Unwind_One_Subtype;
+
+   function Strip_Line_Comment (S : String) return String is
+      In_Str : Boolean := False;
+   begin
+      for I in S'Range loop
+         if S (I) = '"' then
+            In_Str := not In_Str;
+         elsif not In_Str
+           and then S (I) = '-'
+           and then I < S'Last
+           and then S (I + 1) = '-'
+         then
+            return S (S'First .. I - 1);
+         end if;
+      end loop;
+      return S;
+   end Strip_Line_Comment;
+
+   function Is_Ident_Char (C : Character) return Boolean is
+   begin
+      return C in 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_';
+   end Is_Ident_Char;
+
+   type Call_Formal_Entry is record
+      Def_Name     : Node_Id := Nil_Node_Id;
+      Default_Expr : Node_Id := Nil_Node_Id;
+   end record;
+
+   package Call_Formal_Vecs is new Ada.Containers.Vectors (Positive, Call_Formal_Entry);
+
+   function Get_Call_Formal_Profile
+     (Call_Rec    : Node_Rec;
+      Called_Decl : Node_Id) return List_Slice
+   is
+   begin
+      if Node_Valid (Called_Decl) then
+         declare
+            DR : constant Node_Rec := Get_Node (Called_Decl);
+         begin
+            if DR.Decl_Kind in A_Function_Instantiation | A_Procedure_Instantiation
+              and then Node_Valid (DR.Sem_Extra)
+            then
+               return Get_Node (DR.Sem_Extra).L2;
+            end if;
+            return DR.L2;
+         end;
+      end if;
+
+      --  Access-to-subprogram implicit or explicit dereference
+      if Node_Valid (Call_Rec.C1) then
+         declare
+            Pref_N : Node_Id := Call_Rec.C1;
+         begin
+            if Get_Node (Pref_N).Elem_Kind = An_Expression
+              and then Get_Node (Pref_N).Expr_Kind = An_Explicit_Dereference
+            then
+               Pref_N := Get_Node (Pref_N).C1;
+            end if;
+            if Node_Valid (Pref_N) then
+               declare
+                  Type_N : Node_Id := Get_Node (Pref_N).Sem_Type;
+               begin
+                  if Node_Valid (Type_N)
+                    and then Get_Node (Type_N).Elem_Kind = A_Declaration
+                  then
+                     if Get_Node (Type_N).Decl_Kind = A_Subtype_Declaration
+                       and then Node_Valid (Get_Node (Type_N).Sem_Base_Type)
+                     then
+                        Type_N := Get_Node (Type_N).Sem_Base_Type;
+                     end if;
+                     declare
+                        View_N : constant Node_Id := Get_Node (Type_N).C2;
+                     begin
+                        if Node_Valid (View_N) then
+                           declare
+                              VR : constant Node_Rec := Get_Node (View_N);
+                           begin
+                              if VR.Elem_Kind = A_Definition
+                                and then VR.Def_Kind = A_Type_Definition
+                                and then VR.Type_Kind = An_Access_Type_Definition
+                                and then VR.Access_Type_Kind in Access_To_Subprogram_Definition
+                              then
+                                 return VR.L1;
+                              end if;
+                           end;
+                        end if;
+                     end;
+                  end if;
+               end;
+            end if;
+         end;
+      end if;
+
+      return Empty_Slice;
+   end Get_Call_Formal_Profile;
+
+   function Build_Normalized_Call_Params
+     (Call_Id     : Node_Id;
+      Called_Decl : Node_Id) return Element_List
+   is
+      Rec : Node_Rec := Get_Node (Call_Id);
+   begin
+      if List_Length (Rec.L2) > 0 then
+         return List_To_Elems (Rec.L2);
+      end if;
+
+      declare
+         Profile : constant List_Slice := Get_Call_Formal_Profile (Rec, Called_Decl);
+         Formals : Call_Formal_Vecs.Vector;
+      begin
+         for I in 1 .. List_Length (Profile) loop
+            declare
+               P_Node : constant Node_Id := List_Item (Profile, I);
+            begin
+               if Node_Valid (P_Node) then
+                  declare
+                     PR : constant Node_Rec := Get_Node (P_Node);
+                  begin
+                     for J in 1 .. List_Length (PR.L1) loop
+                        Formals.Append
+                          ((Def_Name     => List_Item (PR.L1, J),
+                            Default_Expr => PR.C2));
+                     end loop;
+                  end;
+               end if;
+            end;
+         end loop;
+
+         if Formals.Is_Empty then
+            if List_Length (Rec.L1) = 0 then
+               return Nil_Element_List;
+            end if;
+
+            declare
+               Norm_Nodes : Node_Vecs.Vector;
+            begin
+               for I in 1 .. List_Length (Rec.L1) loop
+                  declare
+                     Orig_A : constant Node_Id := List_Item (Rec.L1, I);
+                     ORec   : constant Node_Rec := Get_Node (Orig_A);
+                     N_Id   : constant Node_Id :=
+                       New_Node (Rec.Unit, An_Association, ORec.Span);
+                     N_Rec  : Node_Rec := Get_Node (N_Id);
+                  begin
+                     N_Rec.Parent              := Call_Id;
+                     N_Rec.Assoc_Kind          := A_Parameter_Association;
+                     N_Rec.Is_Normalized       := True;
+                     N_Rec.Is_Part_Of_Implicit := True;
+                     N_Rec.Is_Defaulted_Assoc  := False;
+                     N_Rec.C1                  := ORec.C1;
+                     N_Rec.C2                  := ORec.C2;
+                     Set_Node (N_Id, N_Rec);
+                     Norm_Nodes.Append (N_Id);
+                  end;
+               end loop;
+               Rec.L2 := Make_List (Norm_Nodes, Call_Id);
+               Set_Node (Call_Id, Rec);
+               return List_To_Elems (Rec.L2);
+            end;
+         end if;
+
+         declare
+            Num_F   : constant Natural := Natural (Formals.Length);
+            Matched : array (1 .. Num_F) of Node_Id := (others => Nil_Node_Id);
+            Pos_Idx : Natural := 0;
+         begin
+            for I in 1 .. List_Length (Rec.L1) loop
+               declare
+                  A_Id : constant Node_Id := List_Item (Rec.L1, I);
+                  ARec : constant Node_Rec := Get_Node (A_Id);
+               begin
+                  if not Node_Valid (ARec.C1) then
+                     Pos_Idx := Pos_Idx + 1;
+                     if Pos_Idx <= Num_F then
+                        Matched (Pos_Idx) := ARec.C2;
+                     end if;
+                  else
+                     declare
+                        F_Rec   : constant Node_Rec := Get_Node (ARec.C1);
+                        F_Lower : constant String := To_Lower (Name_Text (F_Rec.Name));
+                     begin
+                        for K in 1 .. Num_F loop
+                           declare
+                              FD : constant Node_Id := Formals.Element (K).Def_Name;
+                           begin
+                              if (Node_Valid (F_Rec.Sem_Def) and then F_Rec.Sem_Def = FD)
+                                or else
+                                (Node_Valid (FD)
+                                 and then To_Lower (Name_Text (Get_Node (FD).Name)) = F_Lower)
+                              then
+                                 Matched (K) := ARec.C2;
+                                 exit;
+                              end if;
+                           end;
+                        end loop;
+                     end;
+                  end if;
+               end;
+            end loop;
+
+            declare
+               Norm_Nodes : Node_Vecs.Vector;
+            begin
+               for K in 1 .. Num_F loop
+                  declare
+                     FE    : constant Call_Formal_Entry := Formals.Element (K);
+                     N_Id  : constant Node_Id :=
+                       New_Node (Rec.Unit, An_Association, Rec.Span);
+                     N_Rec : Node_Rec := Get_Node (N_Id);
+                  begin
+                     N_Rec.Parent              := Call_Id;
+                     N_Rec.Assoc_Kind          := A_Parameter_Association;
+                     N_Rec.Is_Normalized       := True;
+                     N_Rec.Is_Part_Of_Implicit := True;
+                     N_Rec.C1                  := FE.Def_Name;
+                     if Node_Valid (Matched (K)) then
+                        N_Rec.C2                 := Matched (K);
+                        N_Rec.Is_Defaulted_Assoc := False;
+                     else
+                        N_Rec.C2                 := FE.Default_Expr;
+                        N_Rec.Is_Defaulted_Assoc := True;
+                     end if;
+                     Set_Node (N_Id, N_Rec);
+                     Norm_Nodes.Append (N_Id);
+                  end;
+               end loop;
+
+               Rec.L2 := Make_List (Norm_Nodes, Call_Id);
+               Set_Node (Call_Id, Rec);
+               return List_To_Elems (Rec.L2);
+            end;
+         end;
+      end;
+   end Build_Normalized_Call_Params;
 
    -- =========================================================================
    -- Deep AST Subtree Clone (Generic Instantiation)

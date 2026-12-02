@@ -31,72 +31,8 @@ package body A95_CG_Stmt is
    -- Internal Helpers
    -- =========================================================================
 
-   function Sanitize_Ident (S : String) return String is
-      Res : String := To_Lower (S);
-   begin
-      for I in Res'Range loop
-         if not (Res (I) in 'a' .. 'z' | '0' .. '9' | '_') then
-            Res (I) := '_';
-         end if;
-      end loop;
-      return Res;
-   end Sanitize_Ident;
-
    function Is_Out_Or_InOut (M : Mode_Kinds) return Boolean is
      (M = An_Out_Mode or else M = An_In_Out_Mode);
-
-   -- RM 3.7(9): Returns True only if T (or an ancestor record type) has known
-   -- discriminants with default expressions (mutable/definite unconstrained record).
-   function Has_Default_Discs_Local (T : Node_Id) return Boolean is
-      Cur : Node_Id := T;
-   begin
-      for Step in 1 .. 16 loop
-         exit when not Node_Valid (Cur);
-         declare
-            FT : constant Node_Id := Full_Type_Decl (Cur);
-         begin
-            exit when not Node_Valid (FT);
-            declare
-               FR : constant Node_Rec := Get_Node (FT);
-            begin
-               if Node_Valid (FR.C1)
-                 and then Get_Node (FR.C1).Def_Kind = A_Known_Discriminant_Part
-                 and then List_Length (Get_Node (FR.C1).L1) > 0
-               then
-                  declare
-                     DS : constant Node_Id := List_Item (Get_Node (FR.C1).L1, 1);
-                  begin
-                     return Node_Valid (Get_Node (DS).C2);
-                  end;
-               elsif Node_Valid (FR.C2)
-                 and then Get_Node (FR.C2).Def_Kind = A_Type_Definition
-                 and then Get_Node (FR.C2).Type_Kind = A_Derived_Type_Definition
-                 and then Node_Valid (Get_Node (FR.C2).C1)
-               then
-                  declare
-                     PSub : constant Node_Id := Get_Node (FR.C2).C1;
-                     Mark : constant Node_Id :=
-                       (if Get_Node (PSub).Def_Kind = A_Subtype_Indication then Get_Node (PSub).C1 else PSub);
-                     Nxt  : Node_Id := Nil_Node_Id;
-                  begin
-                     if Node_Valid (Mark) then
-                        if Node_Valid (Get_Node (Mark).Sem_Type) then
-                           Nxt := Get_Node (Mark).Sem_Type;
-                        elsif Node_Valid (Get_Node (Mark).Sem_Def) then
-                           Nxt := Decl_Of_Def_Name (Get_Node (Mark).Sem_Def);
-                        end if;
-                     end if;
-                     exit when not Node_Valid (Nxt) or else Nxt = Cur or else Nxt = FT;
-                     Cur := Nxt;
-                  end;
-               else
-                  return False;
-               end if;
-            end;
-         end;
-      end loop;
-      return False;
-   end Has_Default_Discs_Local;
 
    function Param_Ada_Type (Param_Spec : Node_Id; Def_Name : Node_Id) return Node_Id is
    begin
@@ -112,18 +48,16 @@ package body A95_CG_Stmt is
       return Nil_Node_Id;
    end Param_Ada_Type;
 
-   -- Extract parameter names (%name) and types from Build_Param_Sig(..., With_Names => True)
+   -- Extract parameter names (%name) from Build_Param_Sig(..., With_Names => True)
    procedure Parse_Sig_Params
      (Params : String;
-      Names  : out Str_Vecs.Vector;
-      Types  : out Str_Vecs.Vector)
+      Names  : out Str_Vecs.Vector)
    is
       LParen : constant Natural := Ada.Strings.Fixed.Index (Params, "(");
       RParen : Natural := 0;
       Depth  : Natural := 0;
    begin
       Names.Clear;
-      Types.Clear;
       if LParen > 0 then
          for K in LParen .. Params'Last loop
             if Params (K) = '(' then
@@ -148,10 +82,10 @@ package body A95_CG_Stmt is
       begin
          while Pos <= Sub'Last loop
             declare
-               Pct   : constant Natural := Ada.Strings.Fixed.Index (Sub, "%", From => Pos);
-               Col   : Natural;
-               Com   : Natural := 0;
-               PDep  : Natural := 0;
+               Pct  : constant Natural := Ada.Strings.Fixed.Index (Sub, "%", From => Pos);
+               Col  : Natural;
+               Com  : Natural := 0;
+               PDep : Natural := 0;
             begin
                exit when Pct = 0;
                Col := Ada.Strings.Fixed.Index (Sub, ":", From => Pct);
@@ -166,32 +100,9 @@ package body A95_CG_Stmt is
                      exit;
                   end if;
                end loop;
-               declare
-                  NM    : constant String :=
-                    Ada.Strings.Fixed.Trim (Sub (Pct .. Col - 1), Ada.Strings.Both);
-                  End_T : constant Natural := (if Com > 0 then Com - 1 else Sub'Last);
-                  RawT  : constant String :=
-                    Ada.Strings.Fixed.Trim (Sub (Col + 1 .. End_T), Ada.Strings.Both);
-                  TY    : Unbounded_String;
-               begin
-                  if (RawT'Length >= 6 and then RawT (RawT'First .. RawT'First + 5) = "byval(")
-                    or else (RawT'Length >= 7 and then RawT (RawT'First .. RawT'First + 6) = "retbuf(")
-                  then
-                     TY := To_Unbounded_String ("ptr");
-                  else
-                     declare
-                        Sp : constant Natural := Ada.Strings.Fixed.Index (RawT, " ");
-                     begin
-                        if Sp > 0 then
-                           TY := To_Unbounded_String (RawT (RawT'First .. Sp - 1));
-                        else
-                           TY := To_Unbounded_String (RawT);
-                        end if;
-                     end;
-                  end if;
-                  Names.Append (To_Unbounded_String (NM));
-                  Types.Append (TY);
-               end;
+               Names.Append
+                 (To_Unbounded_String
+                    (Ada.Strings.Fixed.Trim (Sub (Pct .. Col - 1), Ada.Strings.Both)));
                exit when Com = 0;
                Pos := Com + 1;
             end;
@@ -199,138 +110,11 @@ package body A95_CG_Stmt is
       end;
    end Parse_Sig_Params;
 
-   -- Check recursively if a type contains any task components (or access to task-containing type)
-   function Type_Has_Tasks (T : Node_Id; Depth : Natural := 0) return Boolean;
-
-   function Comp_List_Has_Tasks (Comp_List : List_Slice; Depth : Natural) return Boolean is
-   begin
-      for I in 1 .. List_Length (Comp_List) loop
-         declare
-            Item : constant Node_Id := List_Item (Comp_List, I);
-            IR   : constant Node_Rec := Get_Node (Item);
-         begin
-            if IR.Elem_Kind = A_Declaration and then IR.Decl_Kind = A_Component_Declaration then
-               declare
-                  CT : Node_Id := IR.Sem_Type;
-               begin
-                  if not Node_Valid (CT) and then Node_Valid (IR.C1) then
-                     CT := Get_Node (IR.C1).Sem_Type;
-                     if not Node_Valid (CT) and then Node_Valid (Get_Node (IR.C1).C1) then
-                        CT := Get_Node (Get_Node (IR.C1).C1).Sem_Type;
-                     end if;
-                  end if;
-                  if Node_Valid (CT) and then Type_Has_Tasks (CT, Depth + 1) then
-                     return True;
-                  end if;
-               end;
-            elsif IR.Elem_Kind = A_Definition and then IR.Def_Kind = A_Variant_Part then
-               for V in 1 .. List_Length (IR.L1) loop
-                  if Comp_List_Has_Tasks (Get_Node (List_Item (IR.L1, V)).L2, Depth + 1) then
-                     return True;
-                  end if;
-               end loop;
-            end if;
-         end;
-      end loop;
-      return False;
-   end Comp_List_Has_Tasks;
-
-   function Type_Has_Tasks (T : Node_Id; Depth : Natural := 0) return Boolean is
-      FT : Node_Id := T;
-   begin
-      if not Node_Valid (FT) or else Depth > 16 then
-         return False;
-      end if;
-      if Is_Task_Type (FT) then
-         return True;
-      end if;
-      if Get_Node (FT).Elem_Kind = A_Definition and then Get_Node (FT).Def_Kind = A_Subtype_Indication then
-         if Node_Valid (Get_Node (FT).Sem_Type) and then Get_Node (FT).Sem_Type /= FT then
-            return Type_Has_Tasks (Get_Node (FT).Sem_Type, Depth + 1);
-         elsif Node_Valid (Get_Node (FT).C1) then
-            declare
-               MR : constant Node_Rec := Get_Node (Get_Node (FT).C1);
-            begin
-               if Node_Valid (MR.Sem_Type) then
-                  return Type_Has_Tasks (MR.Sem_Type, Depth + 1);
-               elsif Node_Valid (MR.Sem_Def) then
-                  return Type_Has_Tasks (Decl_Of_Def_Name (MR.Sem_Def), Depth + 1);
-               end if;
-            end;
-         end if;
-         return False;
-      end if;
-      if Is_Array (FT) then
-         return Type_Has_Tasks (Array_Component_Type (FT), Depth + 1);
-      end if;
-      -- RM 9.3(2): Objects of an access-to-task type do NOT depend on the master
-      -- where the variable is declared; allocated tasks depend on the master where
-      -- the access type declaration itself is elaborated (handled in Decl_List_Has_Tasks).
-      if Is_Access_To_Object (FT) then
-         return False;
-      end if;
-      FT := Full_Type_Decl (Base_Type_Decl (FT));
-      if not Node_Valid (FT) then
-         return False;
-      end if;
-      if Is_Task_Type (FT) then
-         return True;
-      end if;
-      if Is_Array (FT) then
-         return Type_Has_Tasks (Array_Component_Type (FT), Depth + 1);
-      end if;
-      -- RM 9.3(2): Objects of an access-to-task type do NOT depend on the master
-      -- where the variable is declared; allocated tasks depend on the master where
-      -- the access type declaration itself is elaborated (handled in Decl_List_Has_Tasks).
-      if Is_Access_To_Object (FT) then
-         return False;
-      end if;
-      if Is_Record (FT) and then Get_Node (FT).Elem_Kind = A_Declaration then
-         declare
-            TDef : constant Node_Id := Get_Node (FT).C2;
-         begin
-            if Node_Valid (TDef) and then Get_Node (TDef).Def_Kind = A_Type_Definition then
-               declare
-                  TDR     : constant Node_Rec := Get_Node (TDef);
-                  Rec_Def : Node_Id := Nil_Node_Id;
-               begin
-                  if TDR.Type_Kind in A_Derived_Record_Extension_Definition | A_Derived_Type_Definition
-                    and then Node_Valid (TDR.C1)
-                  then
-                     declare
-                        PR : constant Node_Rec := Get_Node (TDR.C1);
-                        PT : Node_Id := PR.Sem_Type;
-                     begin
-                        if not Node_Valid (PT) and then Node_Valid (PR.Sem_Def) then
-                           PT := Decl_Of_Def_Name (PR.Sem_Def);
-                        end if;
-                        if Node_Valid (PT) and then Full_Type_Decl (PT) /= FT
-                          and then Type_Has_Tasks (PT, Depth + 1)
-                        then
-                           return True;
-                        end if;
-                     end;
-                  end if;
-                  case TDR.Type_Kind is
-                     when A_Record_Type_Definition | A_Tagged_Record_Type_Definition =>
-                        Rec_Def := TDR.C1;
-                     when A_Derived_Record_Extension_Definition =>
-                        Rec_Def := TDR.C2;
-                     when others =>
-                        null;
-                  end case;
-                  if Node_Valid (Rec_Def) and then Get_Node (Rec_Def).Def_Kind = A_Record_Definition then
-                     return Comp_List_Has_Tasks (Get_Node (Rec_Def).L1, Depth + 1);
-                  end if;
-               end;
-            end if;
-         end;
-      end if;
-      return False;
-   end Type_Has_Tasks;
-
    -- Check if a declarative list declares any task objects or access-to-task types (needs a task master!)
-   function Decl_List_Has_Tasks (Items : List_Slice) return Boolean is
+   function Decl_List_Has_Tasks
+     (Ctx   : in out A95_CG_State.Context;
+      Items : List_Slice) return Boolean
+   is
    begin
       for I in 1 .. List_Length (Items) loop
          declare
@@ -346,31 +130,31 @@ package body A95_CG_Stmt is
                         DN : constant Node_Id := First_Def_Name (D);
                         OT : constant Node_Id := Param_Ada_Type (D, DN);
                      begin
-                        if Node_Valid (OT) and then Type_Has_Tasks (OT) then
+                        if Node_Valid (OT) and then Type_Has_Tasks (Ctx, OT) then
                            return True;
                         end if;
                      end;
                   when An_Ordinary_Type_Declaration =>
-                     if Is_Access_To_Object (D) and then Type_Has_Tasks (Designated_Type (D)) then
+                     if Is_Access_To_Object (D) and then Type_Has_Tasks (Ctx, Designated_Type (D)) then
                         return True;
                      end if;
                   when A_Package_Declaration =>
-                     if Decl_List_Has_Tasks (DRec.L2) or else Decl_List_Has_Tasks (DRec.L3) then
+                     if Decl_List_Has_Tasks (Ctx, DRec.L2) or else Decl_List_Has_Tasks (Ctx, DRec.L3) then
                         return True;
                      end if;
                   when A_Package_Body_Declaration =>
-                     if Decl_List_Has_Tasks (DRec.L2) then
+                     if Decl_List_Has_Tasks (Ctx, DRec.L2) then
                         return True;
                      end if;
                   when A_Package_Instantiation =>
                      if Node_Valid (DRec.Sem_Decl)
-                       and then (Decl_List_Has_Tasks (Get_Node (DRec.Sem_Decl).L2)
-                                 or else Decl_List_Has_Tasks (Get_Node (DRec.Sem_Decl).L3))
+                       and then (Decl_List_Has_Tasks (Ctx, Get_Node (DRec.Sem_Decl).L2)
+                                 or else Decl_List_Has_Tasks (Ctx, Get_Node (DRec.Sem_Decl).L3))
                      then
                         return True;
                      end if;
                      if Node_Valid (DRec.Sem_Body)
-                       and then Decl_List_Has_Tasks (Get_Node (DRec.Sem_Body).L2)
+                       and then Decl_List_Has_Tasks (Ctx, Get_Node (DRec.Sem_Body).L2)
                      then
                         return True;
                      end if;
@@ -469,7 +253,7 @@ package body A95_CG_Stmt is
    -- Emit exported @__ada_main_<unit>() trampoline so ada95_bind links cleanly
    procedure Emit_Binder_Main_Trampoline (Ctx : in out A95_CG_State.Context; Unit_Name : String; Target_Sym : String) is
       Saved : Func_Buffer;
-      Sym   : constant String := "@__ada_main_" & Sanitize_Ident (Unit_Name);
+      Sym   : constant String := "@__ada_main_" & Sanitize_Unit_Name (Unit_Name);
    begin
       if Sym = Target_Sym then
          return;
@@ -680,12 +464,6 @@ package body A95_CG_Stmt is
       end;
    end Is_Runtime_Unit;
 
-   -- Check recursively if a type contains any controlled components (RM 7.6)
-   function Type_Has_Controlled_Parts
-     (Ctx   : in out A95_CG_State.Context;
-      T     : Node_Id;
-      Depth : Natural := 0) return Boolean;
-
    -- Pre-enter per-access-type collection finalization lists at block entry BEFORE
    -- Emit_Decl_List runs so every CK_Fin_List register strictly dominates .dunw / .cunw / .bext.
    procedure Pre_Enter_Acc_Collections
@@ -810,7 +588,7 @@ package body A95_CG_Stmt is
       Old_Dyn_Lo   : constant Node_Str_Maps.Map := (if Is_Subp then Node_Str_Maps.Empty_Map else Ctx.Dyn_Sub_Lo);
       Old_Dyn_Hi   : constant Node_Str_Maps.Map := (if Is_Subp then Node_Str_Maps.Empty_Map else Ctx.Dyn_Sub_Hi);
       Is_RT        : constant Boolean := Is_Runtime_Unit (Ctx);
-      Has_Tasks    : constant Boolean := (not Is_RT) and then Decl_List_Has_Tasks (Decls);
+      Has_Tasks    : constant Boolean := (not Is_RT) and then Decl_List_Has_Tasks (Ctx, Decls);
       Has_Handlers : constant Boolean := List_Length (Handlers) > 0;
       My_Master    : Unbounded_String;
       My_Fin       : Unbounded_String;
@@ -821,7 +599,6 @@ package body A95_CG_Stmt is
         and then not (Is_Subp and then (Ctx.Cur_Ret_Uncon
                                         or else (Node_Valid (Ctx.Cur_Ret_Type)
                                                  and then Is_Class_Wide (Ctx.Cur_Ret_Type))));
-      Dummy        : Unbounded_String;
    begin
       -- 1. Enter task master if local declarations contain tasks
       if Has_Tasks then
@@ -976,7 +753,7 @@ package body A95_CG_Stmt is
                       In_Handler    => False,
                       Cleanup_Depth => Cleanup_Depth (Ctx)));
                   if Has_Tasks and then not Is_Terminated (Ctx.E) then
-                     Emit_Call_Or_Invoke (Ctx, "@__ada_master_activate", To_String (My_Master), "", Dummy);
+                     Emit_Call_Or_Invoke (Ctx, "@__ada_master_activate", To_String (My_Master));
                   end if;
                   Emit_Stmt_List (Ctx, Stmts);
                   if not Is_Terminated (Ctx.E) then
@@ -1004,7 +781,7 @@ package body A95_CG_Stmt is
                    In_Handler    => False,
                    Cleanup_Depth => Cleanup_Depth (Ctx)));
                if Has_Tasks and then not Is_Terminated (Ctx.E) then
-                  Emit_Call_Or_Invoke (Ctx, "@__ada_master_activate", To_String (My_Master), "", Dummy);
+                  Emit_Call_Or_Invoke (Ctx, "@__ada_master_activate", To_String (My_Master));
                end if;
                Emit_Stmt_List (Ctx, Stmts);
                if not Is_Terminated (Ctx.E) then
@@ -1094,40 +871,6 @@ package body A95_CG_Stmt is
    -- =========================================================================
    -- Emit_Subprogram_Body
    -- =========================================================================
-
-   function Has_Defaulted_Discriminants (T : Node_Id) return Boolean is
-      Full_T : Node_Id;
-   begin
-      if not Node_Valid (T) or else Is_Class_Wide (T) then
-         return False;
-      end if;
-      if not Is_Unconstrained (T) then
-         return False;
-      end if;
-      Full_T := Full_Type_Decl (Base_Type_Decl (T));
-      if not Node_Valid (Full_T) then
-         return False;
-      end if;
-      declare
-         TR : constant Node_Rec := Get_Node (Full_T);
-      begin
-         if Node_Valid (TR.C1)
-           and then Get_Node (TR.C1).Def_Kind = A_Known_Discriminant_Part
-         then
-            declare
-               Discs : constant List_Slice := Get_Node (TR.C1).L1;
-            begin
-               if List_Length (Discs) > 0 then
-                  return Node_Valid (Get_Node (List_Item (Discs, 1)).C2);
-               end if;
-            end;
-         end if;
-      end;
-      return False;
-   end Has_Defaulted_Discriminants;
-
-   function Decl_List_Has_Nested_Capturers (Decls : List_Slice) return Boolean;
-   function Stmts_Have_Nested_Capturers (Stmts : List_Slice) return Boolean;
 
    function Handlers_Have_Nested_Capturers (Handlers : List_Slice) return Boolean is
    begin
@@ -1240,37 +983,6 @@ package body A95_CG_Stmt is
       return False;
    end Decl_List_Has_Nested_Capturers;
 
-   function Emit_SL_To (Ctx : in out A95_CG_State.Context; Target_Subp : Node_Id) return String is
-      Cur_Sub : Node_Id := Ctx.Cur_Subp_Node;
-      Cur_Ptr : Unbounded_String;
-   begin
-      if Target_Subp = Cur_Sub and then Length (Ctx.Cur_Frame_Reg) > 0 then
-         return To_String (Ctx.Cur_Frame_Reg);
-      end if;
-
-      Cur_Ptr := Ctx.Cur_SL_Reg;
-      if Length (Cur_Ptr) = 0 then
-         return "null";
-      end if;
-
-      if Node_Valid (Cur_Sub) and then Ctx.Subps.Contains (Cur_Sub) then
-         Cur_Sub := Ctx.Subps.Element (Cur_Sub).Parent_Subp;
-      end if;
-
-      while Node_Valid (Cur_Sub) and then Cur_Sub /= Target_Subp loop
-         exit when not Ctx.Subps.Contains (Cur_Sub);
-         declare
-            Nxt : constant String := Next_Reg (Ctx.E, "sl");
-         begin
-            Emit_Inst (Ctx.E, Nxt & " = load.ptr " & To_String (Cur_Ptr) & ", align 8");
-            Cur_Ptr := To_Unbounded_String (Nxt);
-            Cur_Sub := Ctx.Subps.Element (Cur_Sub).Parent_Subp;
-         end;
-      end loop;
-
-      return To_String (Cur_Ptr);
-   end Emit_SL_To;
-
    function Is_Dyn_Sub_Key_Node (K : Node_Id) return Boolean is
       R : constant Node_Rec := Get_Node (K);
    begin
@@ -1304,6 +1016,93 @@ package body A95_CG_Stmt is
       return False;
    end Is_Dyn_Sub_Key_Node;
 
+   function Is_Strict_Ancestor_Subp
+     (Ctx : A95_CG_State.Context;
+      Anc : Node_Id;
+      Cur : Node_Id) return Boolean
+   is
+      Walk : Node_Id := Cur;
+      Hops : Natural := 0;
+   begin
+      while Node_Valid (Walk) and then Ctx.Subps.Contains (Walk) and then Hops < 64 loop
+         Walk := Ctx.Subps.Element (Walk).Parent_Subp;
+         if Walk = Anc then
+            return True;
+         end if;
+         Hops := Hops + 1;
+      end loop;
+      return False;
+   end Is_Strict_Ancestor_Subp;
+
+   -- Reload dynamic subtype bounds ([2 x PTy] globals or captured frame slots) into fresh
+   -- SSA registers valid in the current function, discarding stale local SSA names.
+   procedure Reload_Dyn_Sub_Bounds
+     (Ctx            : in out A95_CG_State.Context;
+      Old_Lo         : Node_Str_Maps.Map;
+      Old_Hi         : Node_Str_Maps.Map;
+      Allow_Captured : Boolean := False;
+      Can_Subp       : Node_Id := Nil_Node_Id)
+   is
+      Src_Lo : constant Node_Str_Maps.Map := Old_Lo;
+      Src_Hi : constant Node_Str_Maps.Map := Old_Hi;
+   begin
+      Ctx.Dyn_Sub_Lo.Clear;
+      Ctx.Dyn_Sub_Hi.Clear;
+      for C in Src_Lo.Iterate loop
+         declare
+            K    : constant Node_Id := Node_Str_Maps.Key (C);
+            BKey : Node_Id := Nil_Node_Id;
+         begin
+            if Src_Hi.Contains (K) then
+               if Is_Dyn_Sub_Key_Node (K) and then Ctx.Vars.Contains (K) then
+                  BKey := K;
+               elsif Get_Node (K).Elem_Kind = A_Defining_Name then
+                  declare
+                     PD : constant Node_Id := Decl_Of_Def_Name (K);
+                  begin
+                     if Node_Valid (PD) and then Node_Valid (Get_Node (PD).C1)
+                       and then Ctx.Vars.Contains (Get_Node (PD).C1)
+                     then
+                        BKey := Get_Node (PD).C1;
+                     end if;
+                  end;
+               end if;
+               if Node_Valid (BKey) then
+                  declare
+                     BVI      : constant Var_Info := Ctx.Vars.Element (BKey);
+                     Can_Load : constant Boolean :=
+                       BVI.Kind = VK_Global
+                       or else (Allow_Captured
+                                and then Node_Valid (BVI.Owner_Subp)
+                                and then Is_Strict_Ancestor_Subp (Ctx, BVI.Owner_Subp, Can_Subp)
+                                and then BVI.Captured_Slot > 0
+                                and then Ctx.Subps.Contains (BVI.Owner_Subp));
+                  begin
+                     if Can_Load and then Length (BVI.Pir_Type) > 0 then
+                        declare
+                           PTy : constant String := To_String (BVI.Pir_Type);
+                           Aln : constant Natural := Natural'Max (1, BVI.Align);
+                           BP  : constant String := Emit_Var_Addr (Ctx, BVI);
+                           P0  : constant String := Next_Reg (Ctx.E, "dsgp0");
+                           P1  : constant String := Next_Reg (Ctx.E, "dsgp1");
+                           LoV : constant String := Next_Reg (Ctx.E, "dsglo");
+                           HiV : constant String := Next_Reg (Ctx.E, "dsghi");
+                        begin
+                           Emit_Inst (Ctx.E, P0 & " = elem_ptr " & PTy & ", " & BP & ", 0");
+                           Emit_Inst (Ctx.E, LoV & " = load." & PTy & " " & P0 & ", align " & Img (Aln));
+                           Emit_Inst (Ctx.E, P1 & " = elem_ptr " & PTy & ", " & BP & ", 1");
+                           Emit_Inst (Ctx.E, HiV & " = load." & PTy & " " & P1 & ", align " & Img (Aln));
+                           Ctx.Dyn_Sub_Lo.Include (K, To_Unbounded_String (LoV));
+                           Ctx.Dyn_Sub_Hi.Include (K, To_Unbounded_String (HiV));
+                        end;
+                     end if;
+                  end;
+               end if;
+            end if;
+         end;
+      end loop;
+   end Reload_Dyn_Sub_Bounds;
+
    procedure Collect_Subp_Frame_Layout
      (Ctx       : in out A95_CG_State.Context;
       Body_Node : Node_Id;
@@ -1330,6 +1129,31 @@ package body A95_CG_Stmt is
             Slot_Map.Include (Decl_N, Slot_Cnt);
          end if;
       end Add_Frame_Slot;
+
+      procedure Register_Constraint_Items (Items : List_Slice) is
+      begin
+         for CI in 1 .. List_Length (Items) loop
+            declare
+               Item_N : constant Node_Id := List_Item (Items, CI);
+            begin
+               Add_Frame_Slot (Item_N);
+               if Bind_Vars and then Node_Valid (Item_N) and then not Ctx.Vars.Contains (Item_N) then
+                  declare
+                     BVI : Var_Info;
+                  begin
+                     BVI.Kind          := VK_Local_Alloca;
+                     BVI.Pir_Type      := To_Unbounded_String ("i64");
+                     BVI.Align         := 8;
+                     BVI.Owner_Subp    := Can_Subp;
+                     BVI.Captured_Slot := Slot_Map.Element (Item_N);
+                     Ctx.Vars.Include (Item_N, BVI);
+                     Ctx.Dyn_Sub_Lo.Include (Item_N, To_Unbounded_String ("__captured"));
+                     Ctx.Dyn_Sub_Hi.Include (Item_N, To_Unbounded_String ("__captured"));
+                  end;
+               end if;
+            end;
+         end loop;
+      end Register_Constraint_Items;
 
       procedure Collect_Frame_Decl (D : Node_Id);
       procedure Collect_Frame_Stmts (Stmts : List_Slice);
@@ -1453,31 +1277,7 @@ package body A95_CG_Stmt is
                      if CK in A_Simple_Expression_Range | A_Range_Attribute_Reference then
                         Add_Frame_Slot (DR.C1);
                      elsif CK in An_Index_Constraint | A_Discriminant_Constraint then
-                        declare
-                           Items : constant List_Slice := Get_Node (Constr).L1;
-                        begin
-                           for CI in 1 .. List_Length (Items) loop
-                              declare
-                                 Item_N : constant Node_Id := List_Item (Items, CI);
-                              begin
-                                 Add_Frame_Slot (Item_N);
-                                 if Bind_Vars and then Node_Valid (Item_N) and then not Ctx.Vars.Contains (Item_N) then
-                                    declare
-                                       BVI : Var_Info;
-                                    begin
-                                       BVI.Kind          := VK_Local_Alloca;
-                                       BVI.Pir_Type      := To_Unbounded_String ("i64");
-                                       BVI.Align         := 8;
-                                       BVI.Owner_Subp    := Can_Subp;
-                                       BVI.Captured_Slot := Slot_Map.Element (Item_N);
-                                       Ctx.Vars.Include (Item_N, BVI);
-                                       Ctx.Dyn_Sub_Lo.Include (Item_N, To_Unbounded_String ("__captured"));
-                                       Ctx.Dyn_Sub_Hi.Include (Item_N, To_Unbounded_String ("__captured"));
-                                    end;
-                                 end if;
-                              end;
-                           end loop;
-                        end;
+                        Register_Constraint_Items (Get_Node (Constr).L1);
                      end if;
                   end;
                end if;
@@ -1638,31 +1438,7 @@ package body A95_CG_Stmt is
                            end;
                         end if;
                      elsif CK in An_Index_Constraint | A_Discriminant_Constraint then
-                        declare
-                           Items : constant List_Slice := Get_Node (Constr).L1;
-                        begin
-                           for CI in 1 .. List_Length (Items) loop
-                              declare
-                                 Item_N : constant Node_Id := List_Item (Items, CI);
-                              begin
-                                 Add_Frame_Slot (Item_N);
-                                 if Bind_Vars and then Node_Valid (Item_N) and then not Ctx.Vars.Contains (Item_N) then
-                                    declare
-                                       BVI : Var_Info;
-                                    begin
-                                       BVI.Kind          := VK_Local_Alloca;
-                                       BVI.Pir_Type      := To_Unbounded_String ("i64");
-                                       BVI.Align         := 8;
-                                       BVI.Owner_Subp    := Can_Subp;
-                                       BVI.Captured_Slot := Slot_Map.Element (Item_N);
-                                       Ctx.Vars.Include (Item_N, BVI);
-                                       Ctx.Dyn_Sub_Lo.Include (Item_N, To_Unbounded_String ("__captured"));
-                                       Ctx.Dyn_Sub_Hi.Include (Item_N, To_Unbounded_String ("__captured"));
-                                    end;
-                                 end if;
-                              end;
-                           end loop;
-                        end;
+                        Register_Constraint_Items (Get_Node (Constr).L1);
                      end if;
                   end;
                elsif Node_Valid (DR.C2)
@@ -1680,31 +1456,7 @@ package body A95_CG_Stmt is
                   begin
                      Add_Frame_Slot (DDN, D);
                      if CK in An_Index_Constraint | A_Discriminant_Constraint then
-                        declare
-                           Items : constant List_Slice := Get_Node (Constr).L1;
-                        begin
-                           for CI in 1 .. List_Length (Items) loop
-                              declare
-                                 Item_N : constant Node_Id := List_Item (Items, CI);
-                              begin
-                                 Add_Frame_Slot (Item_N);
-                                 if Bind_Vars and then Node_Valid (Item_N) and then not Ctx.Vars.Contains (Item_N) then
-                                    declare
-                                       BVI : Var_Info;
-                                    begin
-                                       BVI.Kind          := VK_Local_Alloca;
-                                       BVI.Pir_Type      := To_Unbounded_String ("i64");
-                                       BVI.Align         := 8;
-                                       BVI.Owner_Subp    := Can_Subp;
-                                       BVI.Captured_Slot := Slot_Map.Element (Item_N);
-                                       Ctx.Vars.Include (Item_N, BVI);
-                                       Ctx.Dyn_Sub_Lo.Include (Item_N, To_Unbounded_String ("__captured"));
-                                       Ctx.Dyn_Sub_Hi.Include (Item_N, To_Unbounded_String ("__captured"));
-                                    end;
-                                 end if;
-                              end;
-                           end loop;
-                        end;
+                        Register_Constraint_Items (Get_Node (Constr).L1);
                      end if;
                   end;
                end if;
@@ -1719,31 +1471,7 @@ package body A95_CG_Stmt is
                     and then Get_Node (Get_Node (DR.C2).C2).Constraint_Kind in
                       An_Index_Constraint | A_Discriminant_Constraint
                   then
-                     declare
-                        Items : constant List_Slice := Get_Node (Get_Node (DR.C2).C2).L1;
-                     begin
-                        for CI in 1 .. List_Length (Items) loop
-                           declare
-                              Item_N : constant Node_Id := List_Item (Items, CI);
-                           begin
-                              Add_Frame_Slot (Item_N);
-                              if Bind_Vars and then Node_Valid (Item_N) and then not Ctx.Vars.Contains (Item_N) then
-                                 declare
-                                    BVI : Var_Info;
-                                 begin
-                                    BVI.Kind          := VK_Local_Alloca;
-                                    BVI.Pir_Type      := To_Unbounded_String ("i64");
-                                    BVI.Align         := 8;
-                                    BVI.Owner_Subp    := Can_Subp;
-                                    BVI.Captured_Slot := Slot_Map.Element (Item_N);
-                                    Ctx.Vars.Include (Item_N, BVI);
-                                    Ctx.Dyn_Sub_Lo.Include (Item_N, To_Unbounded_String ("__captured"));
-                                    Ctx.Dyn_Sub_Hi.Include (Item_N, To_Unbounded_String ("__captured"));
-                                 end;
-                              end if;
-                           end;
-                        end loop;
-                     end;
+                     Register_Constraint_Items (Get_Node (Get_Node (DR.C2).C2).L1);
                   end if;
                   if Bind_Vars and then not Ctx.Vars.Contains (D) then
                      declare
@@ -1893,7 +1621,7 @@ package body A95_CG_Stmt is
                            if Is_Mut_Disc then
                               VI.Constrained_Reg := To_Unbounded_String ("__captured");
                            elsif not Is_Unconstrained (PT)
-                             or else (TI.Kind = TK_Record and then not Has_Default_Discs_Local (PT))
+                             or else (TI.Kind = TK_Record and then not Has_Defaulted_Discriminants (PT))
                            then
                               VI.Is_Constrained := True;
                            end if;
@@ -1959,7 +1687,6 @@ package body A95_CG_Stmt is
       Ret_Pir      : Unbounded_String;
       CC_Str       : constant String := (if Is_C then """c""" else """internal""");
       PNames       : Str_Vecs.Vector;
-      PTypes       : Str_Vecs.Vector;
       PIdx         : Natural := 0;
       Can_Subp     : constant Node_Id :=
         (if Node_Valid (SI.Decl_Node) then SI.Decl_Node else Body_Node);
@@ -2010,7 +1737,7 @@ package body A95_CG_Stmt is
          end;
       end if;
 
-      Parse_Sig_Params (Params, PNames, PTypes);
+      Parse_Sig_Params (Params, PNames);
 
       if NeedsSL and then Natural (PNames.Length) > PIdx then
          PIdx := PIdx + 1;
@@ -2026,20 +1753,6 @@ package body A95_CG_Stmt is
       -- Preload any captured outer Constrained_Reg flags and dynamic subtype bounds into this function's
       -- entry block so all nested uses (including a95_cg_expr*.adb) see dominating local SSA values!
       declare
-         function Is_Strict_Ancestor_Subp (Anc, Cur : Node_Id) return Boolean is
-            Walk : Node_Id := Cur;
-            Hops : Natural := 0;
-         begin
-            while Node_Valid (Walk) and then Ctx.Subps.Contains (Walk) and then Hops < 64 loop
-               Walk := Ctx.Subps.Element (Walk).Parent_Subp;
-               if Walk = Anc then
-                  return True;
-               end if;
-               Hops := Hops + 1;
-            end loop;
-            return False;
-         end Is_Strict_Ancestor_Subp;
-
          Var_Keys : Node_Vecs.Vector;
       begin
          for C in Ctx.Vars.Iterate loop
@@ -2062,13 +1775,13 @@ package body A95_CG_Stmt is
             begin
                Saved_Cons.Include (K, VI.Constrained_Reg);
                if not Is_C and then NeedsSL and then VI.Captured_Slot > 0
-                 and then Is_Strict_Ancestor_Subp (VI.Owner_Subp, Can_Subp)
+                 and then Is_Strict_Ancestor_Subp (Ctx, VI.Owner_Subp, Can_Subp)
                  and then Ctx.Subps.Contains (VI.Owner_Subp)
                  and then Length (Ctx.Subps.Element (VI.Owner_Subp).Frame_Type) > 0
                then
                   declare
                      OInfo : constant Subp_Info := Ctx.Subps.Element (VI.Owner_Subp);
-                     F_Ptr : constant String := Emit_SL_To (Ctx, VI.Owner_Subp);
+                     F_Ptr : constant String := Emit_Static_Link_To (Ctx, VI.Owner_Subp);
                      FP    : constant String := Next_Reg (Ctx.E, "capcf");
                      CP    : constant String := Next_Reg (Ctx.E, "capcp");
                      CV    : constant String := Next_Reg (Ctx.E, "capcon");
@@ -2088,61 +1801,10 @@ package body A95_CG_Stmt is
          end loop;
 
          -- Rebuild Dyn_Sub_Lo / Dyn_Sub_Hi for this function from global or captured-frame [2 x PTy] slots
-         Ctx.Dyn_Sub_Lo.Clear;
-         Ctx.Dyn_Sub_Hi.Clear;
-         for C in Saved_Dyn_Lo.Iterate loop
-            declare
-               K     : constant Node_Id := Node_Str_Maps.Key (C);
-               BKey  : Node_Id := Nil_Node_Id;
-            begin
-               if Saved_Dyn_Hi.Contains (K) then
-                  if Is_Dyn_Sub_Key_Node (K) and then Ctx.Vars.Contains (K) then
-                     BKey := K;
-                  elsif Get_Node (K).Elem_Kind = A_Defining_Name then
-                     declare
-                        PD : constant Node_Id := Decl_Of_Def_Name (K);
-                     begin
-                        if Node_Valid (PD) and then Node_Valid (Get_Node (PD).C1)
-                          and then Ctx.Vars.Contains (Get_Node (PD).C1)
-                        then
-                           BKey := Get_Node (PD).C1;
-                        end if;
-                     end;
-                  end if;
-                  if Node_Valid (BKey) then
-                     declare
-                        BVI : constant Var_Info := Ctx.Vars.Element (BKey);
-                        Can_Load : constant Boolean :=
-                          BVI.Kind = VK_Global
-                          or else (not Is_C and then NeedsSL
-                                   and then Node_Valid (BVI.Owner_Subp)
-                                   and then Is_Strict_Ancestor_Subp (BVI.Owner_Subp, Can_Subp)
-                                   and then BVI.Captured_Slot > 0
-                                   and then Ctx.Subps.Contains (BVI.Owner_Subp));
-                     begin
-                        if Can_Load and then Length (BVI.Pir_Type) > 0 then
-                           declare
-                              PTy : constant String := To_String (BVI.Pir_Type);
-                              Aln : constant Natural := Natural'Max (1, BVI.Align);
-                              BP  : constant String := Emit_Var_Addr (Ctx, BVI);
-                              P0  : constant String := Next_Reg (Ctx.E, "dsgp0");
-                              P1  : constant String := Next_Reg (Ctx.E, "dsgp1");
-                              LoV : constant String := Next_Reg (Ctx.E, "dsglo");
-                              HiV : constant String := Next_Reg (Ctx.E, "dsghi");
-                           begin
-                              Emit_Inst (Ctx.E, P0 & " = elem_ptr " & PTy & ", " & BP & ", 0");
-                              Emit_Inst (Ctx.E, LoV & " = load." & PTy & " " & P0 & ", align " & Img (Aln));
-                              Emit_Inst (Ctx.E, P1 & " = elem_ptr " & PTy & ", " & BP & ", 1");
-                              Emit_Inst (Ctx.E, HiV & " = load." & PTy & " " & P1 & ", align " & Img (Aln));
-                              Ctx.Dyn_Sub_Lo.Include (K, To_Unbounded_String (LoV));
-                              Ctx.Dyn_Sub_Hi.Include (K, To_Unbounded_String (HiV));
-                           end;
-                        end if;
-                     end;
-                  end if;
-               end if;
-            end;
-         end loop;
+         Reload_Dyn_Sub_Bounds
+           (Ctx, Saved_Dyn_Lo, Saved_Dyn_Hi,
+            Allow_Captured => not Is_C and then NeedsSL,
+            Can_Subp       => Can_Subp);
       end;
 
       -- Prepare static-link capture frame if this subprogram contains nested subprograms/tasks/protected units
@@ -2263,19 +1925,22 @@ package body A95_CG_Stmt is
                         PIdx := PIdx + 1;
                         VI.Constrained_Reg := PNames.Element (PIdx);
                      elsif not Is_Unconstrained (PT)
-                       or else (TI.Kind = TK_Record and then not Has_Default_Discs_Local (PT))
+                       or else (TI.Kind = TK_Record and then not Has_Defaulted_Discriminants (PT))
                      then
                         VI.Is_Constrained := True;
                      end if;
                   elsif Is_Out_Or_InOut (Mode) then
-                     -- Scalar OUT / IN OUT: copy-in/copy-out via local alloca (RM 6.2)
+                     -- Scalar OUT / IN OUT: copy-in/copy-out via local alloca (RM 6.2).
+                     -- RM 6.4.1(13): Access-type OUT parameters also receive the actual's initial value.
                      declare
                         PTy : constant String :=
                           (if Length (TI.Pir_Type) > 0 then To_String (TI.Pir_Type) else "i32");
                         Loc : constant String := Next_Reg (Ctx.E, "pio");
                      begin
                         Emit_Entry_Alloca (Ctx.E, Loc & " = alloca " & PTy & ", align " & Img (Al));
-                        if Mode = An_In_Out_Mode then
+                        if Mode = An_In_Out_Mode
+                          or else (Mode = An_Out_Mode and then Is_Access (PT))
+                        then
                            declare
                               InV : constant String := Next_Reg (Ctx.E, "pin");
                            begin
@@ -2360,7 +2025,7 @@ package body A95_CG_Stmt is
                   then
                      declare
                         OInfo : constant Subp_Info := Ctx.Subps.Element (AVI.Owner_Subp);
-                        F_Ptr : constant String := Emit_SL_To (Ctx, AVI.Owner_Subp);
+                        F_Ptr : constant String := Emit_Static_Link_To (Ctx, AVI.Owner_Subp);
                         FP    : constant String := Next_Reg (Ctx.E, "acfp");
                         SP    : constant String := Next_Reg (Ctx.E, "acsp");
                         CM    : constant String := Next_Reg (Ctx.E, "accm");
@@ -2381,11 +2046,7 @@ package body A95_CG_Stmt is
 
       -- Initialize library-level generic subprogram instance formal objects once on first call
       if Inst_Init_Sym'Length > 0 then
-         declare
-            Dummy_Init : Unbounded_String;
-         begin
-            Emit_Call_Or_Invoke (Ctx, Inst_Init_Sym, "", "void", Dummy_Init);
-         end;
+         Emit_Call_Or_Invoke (Ctx, Inst_Init_Sym, "");
       end if;
 
       -- Emit subprogram declarations (L3), statements (L4), and exception handlers (L5)
@@ -2430,111 +2091,6 @@ package body A95_CG_Stmt is
    -- Statements
    -- =========================================================================
 
-   -- Check recursively if a type contains any controlled components (RM 7.6)
-   function Comp_List_Has_Controlled
-     (Ctx       : in out A95_CG_State.Context;
-      Comp_List : List_Slice;
-      Depth     : Natural) return Boolean
-   is
-   begin
-      for I in 1 .. List_Length (Comp_List) loop
-         declare
-            Item : constant Node_Id := List_Item (Comp_List, I);
-            IR   : constant Node_Rec := Get_Node (Item);
-         begin
-            if IR.Elem_Kind = A_Declaration and then IR.Decl_Kind = A_Component_Declaration then
-               declare
-                  CT : Node_Id := IR.Sem_Type;
-               begin
-                  if not Node_Valid (CT) and then Node_Valid (IR.C1) then
-                     CT := Get_Node (IR.C1).Sem_Type;
-                     if not Node_Valid (CT) and then Node_Valid (Get_Node (IR.C1).C1) then
-                        CT := Get_Node (Get_Node (IR.C1).C1).Sem_Type;
-                     end if;
-                  end if;
-                  if Node_Valid (CT) and then Type_Has_Controlled_Parts (Ctx, CT, Depth + 1) then
-                     return True;
-                  end if;
-               end;
-            elsif IR.Elem_Kind = A_Definition and then IR.Def_Kind = A_Variant_Part then
-               for V in 1 .. List_Length (IR.L1) loop
-                  if Comp_List_Has_Controlled (Ctx, Get_Node (List_Item (IR.L1, V)).L2, Depth + 1) then
-                     return True;
-                  end if;
-               end loop;
-            end if;
-         end;
-      end loop;
-      return False;
-   end Comp_List_Has_Controlled;
-
-   function Type_Has_Controlled_Parts
-     (Ctx   : in out A95_CG_State.Context;
-      T     : Node_Id;
-      Depth : Natural := 0) return Boolean
-   is
-      TI : Type_Info;
-      FT : Node_Id;
-   begin
-      if not Node_Valid (T) or else Depth > 16 then
-         return False;
-      end if;
-      TI := Get_Type_Info (Ctx, T);
-      if TI.Is_Controlled
-        or else (Ctx.Sem /= null and then Is_Controlled_Type (Ctx.Sem.all, T))
-      then
-         return True;
-      end if;
-      if TI.Kind in TK_Constrained_Array | TK_Unconstrained_Array then
-         return Type_Has_Controlled_Parts (Ctx, TI.Elem_Type, Depth + 1);
-      end if;
-      if TI.Kind = TK_Record then
-         FT := Full_Type_Decl (Base_Type_Decl (T));
-         if Node_Valid (FT) and then Get_Node (FT).Elem_Kind = A_Declaration then
-            declare
-               TDef : constant Node_Id := Get_Node (FT).C2;
-            begin
-               if Node_Valid (TDef) and then Get_Node (TDef).Def_Kind = A_Type_Definition then
-                  declare
-                     TDR     : constant Node_Rec := Get_Node (TDef);
-                     Rec_Def : Node_Id := Nil_Node_Id;
-                  begin
-                     if TDR.Type_Kind in A_Derived_Record_Extension_Definition | A_Derived_Type_Definition
-                       and then Node_Valid (TDR.C1)
-                     then
-                        declare
-                           PR : constant Node_Rec := Get_Node (TDR.C1);
-                           PT : Node_Id := PR.Sem_Type;
-                        begin
-                           if not Node_Valid (PT) and then Node_Valid (PR.Sem_Def) then
-                              PT := Decl_Of_Def_Name (PR.Sem_Def);
-                           end if;
-                           if Node_Valid (PT) and then Full_Type_Decl (PT) /= FT
-                             and then Type_Has_Controlled_Parts (Ctx, PT, Depth + 1)
-                           then
-                              return True;
-                           end if;
-                        end;
-                     end if;
-                     case TDR.Type_Kind is
-                        when A_Record_Type_Definition | A_Tagged_Record_Type_Definition =>
-                           Rec_Def := TDR.C1;
-                        when A_Derived_Record_Extension_Definition =>
-                           Rec_Def := TDR.C2;
-                        when others =>
-                           null;
-                     end case;
-                     if Node_Valid (Rec_Def) and then Get_Node (Rec_Def).Def_Kind = A_Record_Definition then
-                        return Comp_List_Has_Controlled (Ctx, Get_Node (Rec_Def).L1, Depth + 1);
-                     end if;
-                  end;
-               end if;
-            end;
-         end if;
-      end if;
-      return False;
-   end Type_Has_Controlled_Parts;
-
    procedure Emit_Controlled_Array_Copy
      (Ctx       : in out A95_CG_State.Context;
       Dst_Ptr   : String;
@@ -2547,45 +2103,148 @@ package body A95_CG_Stmt is
    is
       Idx_A  : constant String := Next_Reg (Ctx.E, "cai");
       Has_E  : constant String := Next_Reg (Ctx.E, "cae");
-      L_Loop : constant String := Next_Label (Ctx.E, "calp");
+      L_Hdr  : constant String := Next_Label (Ctx.E, "calp");
       L_Body : constant String := Next_Label (Ctx.E, "cabd");
+      L_Step : constant String := Next_Label (Ctx.E, "cast");
       L_Done : constant String := Next_Label (Ctx.E, "cadn");
       Cur_I  : constant String := Next_Reg (Ctx.E, "cac");
-      Cont   : constant String := Next_Reg (Ctx.E, "cag");
       Off    : constant String := Next_Reg (Ctx.E, "cao");
       DP     : constant String := Next_Reg (Ctx.E, "cadp");
       SP     : constant String := Next_Reg (Ctx.E, "casp");
-      Nxt_I  : constant String := Next_Reg (Ctx.E, "can");
       Src_EV : Expr_Val;
    begin
-      Emit_Entry_Alloca (Ctx.E, Idx_A & " = alloca i64, align 8");
-      Emit_Inst (Ctx.E, Has_E & " = cmp_gt_s.i64 " & Tot_Elems & ", 0");
-      Emit_Term (Ctx.E, "br " & Has_E & ", " & L_Loop & ", " & L_Done);
+      if Is_Assign then
+         -- RM 5.2(14), 7.6.1(14), 9.8(11): Abort-defer overlapping slice/array assignment,
+         -- iterate in reverse when Dst_Ptr > Src_Ptr to preserve unread source elements, and
+         -- trap per-element exceptions into Fail_S so all remaining elements still finalize.
+         declare
+            Step_A : constant String := Next_Reg (Ctx.E, "cas");
+            Fail_S : constant String := Next_Reg (Ctx.E, "caf");
+            L_Dir  : constant String := Next_Label (Ctx.E, "cadr");
+            L_Rev  : constant String := Next_Label (Ctx.E, "carv");
+            L_Fwd  : constant String := Next_Label (Ctx.E, "cafw");
+            L_Fail : constant String := Next_Label (Ctx.E, "cafl");
+            Rev_C  : constant String := Next_Reg (Ctx.E, "car");
+            Init_R : constant String := Next_Reg (Ctx.E, "car0");
+            Ge0    : constant String := Next_Reg (Ctx.E, "cage");
+            LtN    : constant String := Next_Reg (Ctx.E, "calt");
+            Cont   : constant String := Next_Reg (Ctx.E, "cag");
+            Exn_R  : constant String := Next_Reg (Ctx.E, "caex");
+            Cur_I2 : constant String := Next_Reg (Ctx.E, "cac2");
+            Stp_V  : constant String := Next_Reg (Ctx.E, "casv");
+            Nxt_I  : constant String := Next_Reg (Ctx.E, "can");
+            Fail_V : constant String := Next_Reg (Ctx.E, "cafv");
+            Is_F   : constant String := Next_Reg (Ctx.E, "cafb");
+         begin
+            Add_Extern_Func (Ctx.E, "@__ada_abort_defer",
+              "extern func @__ada_abort_defer() -> void cc ""c""");
+            Add_Extern_Func (Ctx.E, "@__ada_abort_undefer",
+              "extern func @__ada_abort_undefer() -> void cc ""c""");
+            Emit_Entry_Alloca (Ctx.E, Idx_A & " = alloca i64, align 8");
+            Emit_Entry_Alloca (Ctx.E, Step_A & " = alloca i64, align 8");
+            Emit_Entry_Alloca (Ctx.E, Fail_S & " = alloca i8, align 1");
+            Emit_Inst (Ctx.E, "store.i8 0, " & Fail_S & ", align 1");
+            Emit_Call_Or_Invoke (Ctx, "@__ada_abort_defer", "", Nounwind => True);
 
-      Emit_Label (Ctx.E, L_Loop);
-      Emit_Inst (Ctx.E, "store.i64 0, " & Idx_A & ", align 8");
-      Emit_Term (Ctx.E, "jmp " & L_Body);
+            Emit_Inst (Ctx.E, Has_E & " = cmp_gt_s.i64 " & Tot_Elems & ", 0");
+            Emit_Term (Ctx.E, "br " & Has_E & ", " & L_Dir & ", " & L_Done);
 
-      Emit_Label (Ctx.E, L_Body);
-      Emit_Inst (Ctx.E, Cur_I & " = load.i64 " & Idx_A & ", align 8");
-      Emit_Inst (Ctx.E, Off & " = mul.i64 " & Cur_I & ", " & Img (Natural'Max (1, Elem_Sz)));
-      Emit_Inst (Ctx.E, DP & " = ptr_add.i64 " & Dst_Ptr & ", " & Off);
-      Emit_Inst (Ctx.E, SP & " = ptr_add.i64 " & Src_Ptr & ", " & Off);
+            Emit_Label (Ctx.E, L_Dir);
+            Emit_Inst (Ctx.E, Rev_C & " = cmp_gt_u.ptr " & Dst_Ptr & ", " & Src_Ptr);
+            Emit_Term (Ctx.E, "br " & Rev_C & ", " & L_Rev & ", " & L_Fwd);
 
-      Src_EV.Kind     := EK_Addr;
-      Src_EV.Reg      := To_Unbounded_String (SP);
-      Src_EV.Pir_Type := To_Unbounded_String ("ptr");
-      Src_EV.Ada_Type := Elem_Type;
-      Src_EV.Align    := Elem_Aln;
-      A95_CG_Expr.Composite.Emit_Copy_Composite
-        (Ctx, DP, Src_EV, Elem_Type, Is_Assign => Is_Assign, Register_Fin => False);
+            Emit_Label (Ctx.E, L_Rev);
+            Emit_Inst (Ctx.E, Init_R & " = sub.i64 " & Tot_Elems & ", 1");
+            Emit_Inst (Ctx.E, "store.i64 " & Init_R & ", " & Idx_A & ", align 8");
+            Emit_Inst (Ctx.E, "store.i64 -1, " & Step_A & ", align 8");
+            Emit_Term (Ctx.E, "jmp " & L_Hdr);
 
-      Emit_Inst (Ctx.E, Nxt_I & " = add.i64 " & Cur_I & ", 1");
-      Emit_Inst (Ctx.E, "store.i64 " & Nxt_I & ", " & Idx_A & ", align 8");
-      Emit_Inst (Ctx.E, Cont & " = cmp_lt_s.i64 " & Nxt_I & ", " & Tot_Elems);
-      Emit_Term (Ctx.E, "br " & Cont & ", " & L_Body & ", " & L_Done);
+            Emit_Label (Ctx.E, L_Fwd);
+            Emit_Inst (Ctx.E, "store.i64 0, " & Idx_A & ", align 8");
+            Emit_Inst (Ctx.E, "store.i64 1, " & Step_A & ", align 8");
+            Emit_Term (Ctx.E, "jmp " & L_Hdr);
 
-      Emit_Label (Ctx.E, L_Done);
+            Emit_Label (Ctx.E, L_Hdr);
+            Emit_Inst (Ctx.E, Cur_I & " = load.i64 " & Idx_A & ", align 8");
+            Emit_Inst (Ctx.E, Ge0 & " = cmp_ge_s.i64 " & Cur_I & ", 0");
+            Emit_Inst (Ctx.E, LtN & " = cmp_lt_s.i64 " & Cur_I & ", " & Tot_Elems);
+            Emit_Inst (Ctx.E, Cont & " = and.i8 " & Ge0 & ", " & LtN);
+            Emit_Term (Ctx.E, "br " & Cont & ", " & L_Body & ", " & L_Done);
+
+            Emit_Label (Ctx.E, L_Body);
+            Emit_Inst (Ctx.E, Off & " = mul.i64 " & Cur_I & ", " & Img (Natural'Max (1, Elem_Sz)));
+            Emit_Inst (Ctx.E, DP & " = ptr_add.i64 " & Dst_Ptr & ", " & Off);
+            Emit_Inst (Ctx.E, SP & " = ptr_add.i64 " & Src_Ptr & ", " & Off);
+
+            Src_EV.Kind     := EK_Addr;
+            Src_EV.Reg      := To_Unbounded_String (SP);
+            Src_EV.Pir_Type := To_Unbounded_String ("ptr");
+            Src_EV.Ada_Type := Elem_Type;
+            Src_EV.Align    := Elem_Aln;
+            Ctx.Handlers.Append
+              ((Handler_Label => To_Unbounded_String (L_Fail),
+                Current_Exn   => Null_Unbounded_String,
+                In_Handler    => False,
+                Cleanup_Depth => Cleanup_Depth (Ctx)));
+            A95_CG_Expr.Composite.Emit_Copy_Composite
+              (Ctx, DP, Src_EV, Elem_Type, Is_Assign => True, Register_Fin => False);
+            Ctx.Handlers.Delete_Last;
+            if not Is_Terminated (Ctx.E) then
+               Emit_Term (Ctx.E, "jmp " & L_Step);
+            end if;
+
+            Emit_Label (Ctx.E, L_Fail, Exn_R & ": ptr");
+            Emit_Inst (Ctx.E, "store.i8 1, " & Fail_S & ", align 1");
+            Emit_Term (Ctx.E, "jmp " & L_Step);
+
+            Emit_Label (Ctx.E, L_Step);
+            Emit_Inst (Ctx.E, Cur_I2 & " = load.i64 " & Idx_A & ", align 8");
+            Emit_Inst (Ctx.E, Stp_V & " = load.i64 " & Step_A & ", align 8");
+            Emit_Inst (Ctx.E, Nxt_I & " = add.i64 " & Cur_I2 & ", " & Stp_V);
+            Emit_Inst (Ctx.E, "store.i64 " & Nxt_I & ", " & Idx_A & ", align 8");
+            Emit_Term (Ctx.E, "jmp " & L_Hdr);
+
+            Emit_Label (Ctx.E, L_Done);
+            Emit_Call_Or_Invoke (Ctx, "@__ada_abort_undefer", "", Nounwind => False);
+            Emit_Inst (Ctx.E, Fail_V & " = load.i8 " & Fail_S & ", align 1");
+            Emit_Inst (Ctx.E, Is_F & " = cmp_ne.i8 " & Fail_V & ", 0");
+            Emit_Check_Fail_If (Ctx, Is_F, Program_Error_Tag (Ctx));
+         end;
+      else
+         declare
+            Cont  : constant String := Next_Reg (Ctx.E, "cag");
+            Nxt_I : constant String := Next_Reg (Ctx.E, "can");
+         begin
+            Emit_Entry_Alloca (Ctx.E, Idx_A & " = alloca i64, align 8");
+            Emit_Inst (Ctx.E, Has_E & " = cmp_gt_s.i64 " & Tot_Elems & ", 0");
+            Emit_Term (Ctx.E, "br " & Has_E & ", " & L_Hdr & ", " & L_Done);
+
+            Emit_Label (Ctx.E, L_Hdr);
+            Emit_Inst (Ctx.E, "store.i64 0, " & Idx_A & ", align 8");
+            Emit_Term (Ctx.E, "jmp " & L_Body);
+
+            Emit_Label (Ctx.E, L_Body);
+            Emit_Inst (Ctx.E, Cur_I & " = load.i64 " & Idx_A & ", align 8");
+            Emit_Inst (Ctx.E, Off & " = mul.i64 " & Cur_I & ", " & Img (Natural'Max (1, Elem_Sz)));
+            Emit_Inst (Ctx.E, DP & " = ptr_add.i64 " & Dst_Ptr & ", " & Off);
+            Emit_Inst (Ctx.E, SP & " = ptr_add.i64 " & Src_Ptr & ", " & Off);
+
+            Src_EV.Kind     := EK_Addr;
+            Src_EV.Reg      := To_Unbounded_String (SP);
+            Src_EV.Pir_Type := To_Unbounded_String ("ptr");
+            Src_EV.Ada_Type := Elem_Type;
+            Src_EV.Align    := Elem_Aln;
+            A95_CG_Expr.Composite.Emit_Copy_Composite
+              (Ctx, DP, Src_EV, Elem_Type, Is_Assign => False, Register_Fin => False);
+
+            Emit_Inst (Ctx.E, Nxt_I & " = add.i64 " & Cur_I & ", 1");
+            Emit_Inst (Ctx.E, "store.i64 " & Nxt_I & ", " & Idx_A & ", align 8");
+            Emit_Inst (Ctx.E, Cont & " = cmp_lt_s.i64 " & Nxt_I & ", " & Tot_Elems);
+            Emit_Term (Ctx.E, "br " & Cont & ", " & L_Body & ", " & L_Done);
+
+            Emit_Label (Ctx.E, L_Done);
+         end;
+      end if;
    end Emit_Controlled_Array_Copy;
 
    procedure Emit_Stmt_List (Ctx : in out A95_CG_State.Context; Stmts : List_Slice) is
@@ -2606,141 +2265,6 @@ package body A95_CG_Stmt is
          Emit_Stmt (Ctx, List_Item (Stmts, I));
       end loop;
    end Emit_Stmt_List;
-
-   function Resolve_Type_Mark_Stmt (N : Node_Id) return Node_Id is
-      Cur : Node_Id := N;
-   begin
-      if not Node_Valid (Cur) then
-         return Nil_Node_Id;
-      end if;
-      declare
-         R : constant Node_Rec := Get_Node (Cur);
-      begin
-         if R.Elem_Kind = A_Definition and then R.Def_Kind = A_Subtype_Indication then
-            if Node_Valid (R.Sem_Type) then
-               return R.Sem_Type;
-            end if;
-            Cur := R.C1;
-         end if;
-      end;
-      if not Node_Valid (Cur) then
-         return Nil_Node_Id;
-      end if;
-      declare
-         R : constant Node_Rec := Get_Node (Cur);
-      begin
-         if R.Elem_Kind = A_Declaration then
-            return Cur;
-         elsif Node_Valid (R.Sem_Type) then
-            return R.Sem_Type;
-         elsif Node_Valid (R.Sem_Def) then
-            return Decl_Of_Def_Name (R.Sem_Def);
-         elsif R.Elem_Kind = An_Expression and then R.Expr_Kind = A_Selected_Component
-           and then Node_Valid (R.C2)
-         then
-            declare
-               SR : constant Node_Rec := Get_Node (R.C2);
-            begin
-               if Node_Valid (SR.Sem_Type) then
-                  return SR.Sem_Type;
-               elsif Node_Valid (SR.Sem_Def) then
-                  return Decl_Of_Def_Name (SR.Sem_Def);
-               end if;
-            end;
-         end if;
-      end;
-      return Nil_Node_Id;
-   end Resolve_Type_Mark_Stmt;
-
-   function Is_Unconstrained_With_Derived (T : Node_Id) return Boolean is
-      Cur : Node_Id := T;
-   begin
-      if not Node_Valid (Cur) then
-         return False;
-      end if;
-      if Is_Unconstrained (Cur) then
-         return True;
-      end if;
-      for Step in 1 .. 16 loop
-         exit when not Node_Valid (Cur);
-         declare
-            R : constant Node_Rec := Get_Node (Cur);
-         begin
-            if R.Elem_Kind = A_Definition and then R.Def_Kind = A_Subtype_Indication then
-               if Node_Valid (R.C2)
-                 and then Get_Node (R.C2).Constraint_Kind in An_Index_Constraint | A_Discriminant_Constraint
-               then
-                  return False;
-               end if;
-               Cur := Resolve_Type_Mark_Stmt (R.C1);
-            elsif R.Elem_Kind = A_Declaration and then R.Decl_Kind = A_Subtype_Declaration then
-               if Node_Valid (R.C2) and then Get_Node (R.C2).Def_Kind = A_Subtype_Indication
-                 and then Node_Valid (Get_Node (R.C2).C2)
-                 and then Get_Node (Get_Node (R.C2).C2).Constraint_Kind in
-                   An_Index_Constraint | A_Discriminant_Constraint
-               then
-                  return False;
-               end if;
-               declare
-                  Nxt : constant Node_Id :=
-                    (if Node_Valid (R.C2) and then Get_Node (R.C2).Def_Kind = A_Subtype_Indication
-                     then Resolve_Type_Mark_Stmt (Get_Node (R.C2).C1)
-                     else Full_Type_Decl (Cur));
-               begin
-                  exit when not Node_Valid (Nxt) or else Nxt = Cur;
-                  Cur := Nxt;
-               end;
-            elsif R.Elem_Kind = A_Declaration then
-               declare
-                  FT : constant Node_Id := Full_Type_Decl (Cur);
-               begin
-                  exit when not Node_Valid (FT);
-                  declare
-                     FR : constant Node_Rec := Get_Node (FT);
-                  begin
-                     if Node_Valid (FR.C1)
-                       and then Get_Node (FR.C1).Def_Kind in
-                         A_Known_Discriminant_Part | An_Unknown_Discriminant_Part
-                     then
-                        return True;
-                     end if;
-                     if Node_Valid (FR.C2)
-                       and then Get_Node (FR.C2).Def_Kind = A_Type_Definition
-                       and then Get_Node (FR.C2).Type_Kind = A_Derived_Type_Definition
-                       and then Node_Valid (Get_Node (FR.C2).C1)
-                     then
-                        declare
-                           PSub : constant Node_Id := Get_Node (FR.C2).C1;
-                        begin
-                           if Get_Node (PSub).Def_Kind = A_Subtype_Indication
-                             and then Node_Valid (Get_Node (PSub).C2)
-                             and then Get_Node (Get_Node (PSub).C2).Constraint_Kind in
-                               An_Index_Constraint | A_Discriminant_Constraint
-                           then
-                              return False;
-                           end if;
-                           declare
-                              Par : constant Node_Id := Resolve_Type_Mark_Stmt (PSub);
-                           begin
-                              exit when not Node_Valid (Par) or else Par = FT;
-                              if Is_Unconstrained (Par) then
-                                 return True;
-                              end if;
-                              Cur := Par;
-                           end;
-                        end;
-                     else
-                        exit;
-                     end if;
-                  end;
-               end;
-            else
-               exit;
-            end if;
-         end;
-      end loop;
-      return False;
-   end Is_Unconstrained_With_Derived;
 
    function Emit_Bit_Load
      (Ctx      : in out A95_CG_State.Context;
@@ -2995,7 +2519,6 @@ package body A95_CG_Stmt is
                   PB        : constant String := Next_Reg (Ctx.E, "pkb");
                   Idx_Loc   : constant String := Next_Reg (Ctx.E, "pki");
                   Tmp_Buf   : Unbounded_String;
-                  Dummy     : Unbounded_String;
                begin
                   Emit_Entry_Alloca (Ctx.E, Idx_Loc & " = alloca i64, align 8");
                   Emit_Inst (Ctx.E, Has_El & " = cmp_gt_s.i64 " & To_String (Tot_El) & ", 0");
@@ -3076,7 +2599,7 @@ package body A95_CG_Stmt is
                   end;
 
                   Emit_Label (Ctx.E, L_Wr_Dn);
-                  Emit_Call_Or_Invoke (Ctx, "@__ada_free", To_String (Tmp_Buf), "void", Dummy, Nounwind => True);
+                  Emit_Call_Or_Invoke (Ctx, "@__ada_free", To_String (Tmp_Buf), Nounwind => True);
                   Emit_Term (Ctx.E, "jmp " & L_Dn);
                   Emit_Label (Ctx.E, L_Dn);
                end;
@@ -3198,33 +2721,9 @@ package body A95_CG_Stmt is
               ", " & Img (TI.Byte_Size) & ", align " & Img (Al));
          end if;
 
-      elsif TI.Kind = TK_Class_Wide then
-         -- Class-wide assignment: verify tags match (RM 5.2(15)) and copy dynamic tag size
-         declare
-            LTag : constant String := Next_Reg (Ctx.E, "cwl");
-            RTag : constant String := Next_Reg (Ctx.E, "cwr");
-            Sz   : Unbounded_String;
-         begin
-            Emit_Inst (Ctx.E, LTag & " = load.ptr " & To_String (LHS.Reg) & ", align 8");
-            Emit_Inst (Ctx.E, RTag & " = load.ptr " & To_String (RHS.Reg) & ", align 8");
-            if Ctx.Enable_Checks then
-               declare
-                  Neq : constant String := Next_Reg (Ctx.E, "cwn");
-               begin
-                  Emit_Inst (Ctx.E, Neq & " = cmp_ne.ptr " & LTag & ", " & RTag);
-                  Emit_Check_Fail_If (Ctx, Neq, Constraint_Error_Tag (Ctx));
-               end;
-            end if;
-            Emit_Call_Or_Invoke (Ctx, "@__ada_tag_size", LTag, "i64", Sz, Nounwind => True);
-            Emit_Inst (Ctx.E, "memmove " & To_String (LHS.Reg) & ", " & To_String (RHS.Reg) &
-              ", " & To_String (Sz) & ", align 8");
-            if TI.Is_Controlled or else Is_Controlled_Type (Ctx.Sem.all, LHS.Ada_Type) then
-               A95_CG_Expr.Composite.Emit_Controlled_Adjust (Ctx, To_String (LHS.Reg), LHS.Ada_Type);
-            end if;
-         end;
-
       else
-         -- Record / Tagged / Fat_Subp composite assignment (handles controlled Finalize + Adjust + discriminant check!)
+         -- Record / Tagged / Class-wide / Fat_Subp composite assignment
+         -- (handles tag check, abort-deferral, controlled Finalize + Adjust + discriminant check!)
          declare
             Con_Reg     : Unbounded_String;
             Is_Con_Stat : Boolean := not Is_Unconstrained_With_Derived (LHS.Ada_Type);
@@ -3593,11 +3092,7 @@ package body A95_CG_Stmt is
             Emit_Term (Ctx.E, "jmp " & L_Head);
             Emit_Label (Ctx.E, L_Head);
             if not Is_Runtime_Unit (Ctx) and then not Ctx.Handlers.Is_Empty then
-               declare
-                  Dummy : Unbounded_String;
-               begin
-                  Emit_Call_Or_Invoke (Ctx, "@__ada_atc_check", "", "void", Dummy, Nounwind => False);
-               end;
+               Emit_Call_Or_Invoke (Ctx, "@__ada_atc_check", "", Nounwind => False);
             end if;
             Emit_Stmt_List (Ctx, SRec.L1);
             if not Is_Terminated (Ctx.E) then
@@ -3608,11 +3103,7 @@ package body A95_CG_Stmt is
             Emit_Term (Ctx.E, "jmp " & L_Head);
             Emit_Label (Ctx.E, L_Head);
             if not Is_Runtime_Unit (Ctx) and then not Ctx.Handlers.Is_Empty then
-               declare
-                  Dummy : Unbounded_String;
-               begin
-                  Emit_Call_Or_Invoke (Ctx, "@__ada_atc_check", "", "void", Dummy, Nounwind => False);
-               end;
+               Emit_Call_Or_Invoke (Ctx, "@__ada_atc_check", "", Nounwind => False);
             end if;
             declare
                CV   : constant Expr_Val := Emit_Expr (Ctx, SRec.C2);
@@ -3801,7 +3292,7 @@ package body A95_CG_Stmt is
                           and then Node_Valid (DR_R.C1) and then Node_Valid (DR_R.C2)
                         then
                            declare
-                              Sub_T : constant Node_Id := Resolve_Type_Mark_Stmt (DR_R.C1);
+                              Sub_T : constant Node_Id := Resolve_Type_Mark (DR_R.C1);
                               ST_Ty, SLo_Raw, SHi_Raw : Unbounded_String;
                            begin
                               if Node_Valid (Sub_T) then
@@ -3881,11 +3372,7 @@ package body A95_CG_Stmt is
 
                         Emit_Label (Ctx.E, L_Body);
                         if not Is_Runtime_Unit (Ctx) and then not Ctx.Handlers.Is_Empty then
-                           declare
-                              Dummy : Unbounded_String;
-                           begin
-                              Emit_Call_Or_Invoke (Ctx, "@__ada_atc_check", "", "void", Dummy, Nounwind => False);
-                           end;
+                           Emit_Call_Or_Invoke (Ctx, "@__ada_atc_check", "", Nounwind => False);
                         end if;
                         Emit_Inst (Ctx.E, Cur_P & " = load.i64 " & Pos_Loc & ", align 8");
                         Rep_V := To_Unbounded_String (Emit_Enum_Pos_To_Rep (Ctx, Cur_P, "i64", LType));
@@ -3923,11 +3410,7 @@ package body A95_CG_Stmt is
 
                      Emit_Label (Ctx.E, L_Body);
                      if not Is_Runtime_Unit (Ctx) and then not Ctx.Handlers.Is_Empty then
-                        declare
-                           Dummy : Unbounded_String;
-                        begin
-                           Emit_Call_Or_Invoke (Ctx, "@__ada_atc_check", "", "void", Dummy, Nounwind => False);
-                        end;
+                        Emit_Call_Or_Invoke (Ctx, "@__ada_atc_check", "", Nounwind => False);
                      end if;
                      Emit_Stmt_List (Ctx, SRec.L1);
                      if not Is_Terminated (Ctx.E) then
@@ -4059,7 +3542,7 @@ package body A95_CG_Stmt is
          begin
             if IR.Elem_Kind = A_Declaration and then IR.Decl_Kind = A_Component_Declaration then
                declare
-                  CT : constant Node_Id := Resolve_Type_Mark_Stmt (IR.C1);
+                  CT : constant Node_Id := Resolve_Type_Mark (IR.C1);
                begin
                   if Node_Valid (CT) and then Is_Return_By_Ref_Type (Ctx, CT, Depth + 1) then
                      return True;
@@ -4110,7 +3593,7 @@ package body A95_CG_Stmt is
                begin
                   if TDR.Type_Kind in A_Derived_Type_Definition | A_Derived_Record_Extension_Definition then
                      declare
-                        Par_T : constant Node_Id := Resolve_Type_Mark_Stmt (TDR.C1);
+                        Par_T : constant Node_Id := Resolve_Type_Mark (TDR.C1);
                      begin
                         if Node_Valid (Par_T) and then Par_T /= Full_T
                           and then Is_Return_By_Ref_Type (Ctx, Par_T, Depth + 1)
@@ -4210,6 +3693,131 @@ package body A95_CG_Stmt is
       return False;
    end Return_Expr_Deeper_Than_Master;
 
+   -- RM 6.5(21): If a return-by-reference expression dereferences an access parameter P.all
+   -- (or subcomponent/renaming thereof) whose Var_Info carries a dynamic Acc_Level_Reg in
+   -- the current function, return that i32 register for a runtime accessibility check.
+   function Find_Return_Deref_Acc_Level
+     (Ctx  : A95_CG_State.Context;
+      Expr : Node_Id) return Unbounded_String
+   is
+      Cur : Node_Id := Expr;
+
+      function Lookup_Acc_Param_Level (P_Expr : Node_Id) return Unbounded_String is
+         PCur : Node_Id := P_Expr;
+      begin
+         for PStep in 1 .. 16 loop
+            exit when not Node_Valid (PCur);
+            declare
+               PR : constant Node_Rec := Get_Node (PCur);
+            begin
+               if PR.Elem_Kind = An_Expression then
+                  case PR.Expr_Kind is
+                     when A_Parenthesized_Expression =>
+                        PCur := PR.C1;
+                     when A_Type_Conversion | A_Qualified_Expression =>
+                        PCur := PR.C2;
+                     when A_Selected_Component =>
+                        if Node_Valid (PR.C1) and then Node_Valid (Get_Node (PR.C1).Sem_Type) then
+                           return Null_Unbounded_String;
+                        else
+                           PCur := PR.C2;
+                        end if;
+                     when An_Identifier =>
+                        declare
+                           DN : Node_Id := PR.Sem_Def;
+                           DL : constant Node_Id := PR.Sem_Decl;
+                        begin
+                           if not Node_Valid (DN) and then Node_Valid (DL) then
+                              DN := First_Def_Name (DL);
+                           end if;
+                           if Node_Valid (DL)
+                             and then Get_Node (DL).Elem_Kind = A_Declaration
+                             and then Get_Node (DL).Decl_Kind = An_Object_Renaming_Declaration
+                             and then Node_Valid (Get_Node (DL).C2)
+                           then
+                              PCur := Get_Node (DL).C2;
+                           elsif Node_Valid (DN) and then Ctx.Vars.Contains (DN) then
+                              declare
+                                 VI : constant Var_Info := Ctx.Vars.Element (DN);
+                              begin
+                                 if VI.Owner_Subp = Ctx.Cur_Subp_Node and then Length (VI.Acc_Level_Reg) > 0 then
+                                    return VI.Acc_Level_Reg;
+                                 end if;
+                              end;
+                              return Null_Unbounded_String;
+                           elsif Node_Valid (DL) and then Ctx.Vars.Contains (DL) then
+                              declare
+                                 VI : constant Var_Info := Ctx.Vars.Element (DL);
+                              begin
+                                 if VI.Owner_Subp = Ctx.Cur_Subp_Node and then Length (VI.Acc_Level_Reg) > 0 then
+                                    return VI.Acc_Level_Reg;
+                                 end if;
+                              end;
+                              return Null_Unbounded_String;
+                           else
+                              return Null_Unbounded_String;
+                           end if;
+                        end;
+                     when others =>
+                        return Null_Unbounded_String;
+                  end case;
+               else
+                  return Null_Unbounded_String;
+               end if;
+            end;
+         end loop;
+         return Null_Unbounded_String;
+      end Lookup_Acc_Param_Level;
+   begin
+      if not Node_Valid (Ctx.Cur_Subp_Node) then
+         return Null_Unbounded_String;
+      end if;
+      for Step in 1 .. 24 loop
+         exit when not Node_Valid (Cur);
+         declare
+            R : constant Node_Rec := Get_Node (Cur);
+         begin
+            if R.Elem_Kind = An_Expression then
+               case R.Expr_Kind is
+                  when A_Parenthesized_Expression =>
+                     Cur := R.C1;
+                  when A_Type_Conversion | A_Qualified_Expression =>
+                     Cur := R.C2;
+                  when An_Indexed_Component | A_Slice =>
+                     Cur := R.C1;
+                  when A_Selected_Component =>
+                     if Node_Valid (R.C1) and then Node_Valid (Get_Node (R.C1).Sem_Type) then
+                        Cur := R.C1;
+                     else
+                        Cur := R.C2;
+                     end if;
+                  when An_Explicit_Dereference =>
+                     return Lookup_Acc_Param_Level (R.C1);
+                  when An_Identifier =>
+                     declare
+                        DL : constant Node_Id := R.Sem_Decl;
+                     begin
+                        if Node_Valid (DL)
+                          and then Get_Node (DL).Elem_Kind = A_Declaration
+                          and then Get_Node (DL).Decl_Kind = An_Object_Renaming_Declaration
+                          and then Node_Valid (Get_Node (DL).C2)
+                        then
+                           Cur := Get_Node (DL).C2;
+                        else
+                           return Null_Unbounded_String;
+                        end if;
+                     end;
+                  when others =>
+                     return Null_Unbounded_String;
+               end case;
+            else
+               return Null_Unbounded_String;
+            end if;
+         end;
+      end loop;
+      return Null_Unbounded_String;
+   end Find_Return_Deref_Acc_Level;
+
    procedure Emit_Return_Stmt (Ctx : in out A95_CG_State.Context; Stmt : Node_Id) is
       SRec : constant Node_Rec := Get_Node (Stmt);
    begin
@@ -4231,10 +3839,27 @@ package body A95_CG_Stmt is
             if Ctx.Enable_Checks
               and then not Is_Terminated (Ctx.E)
               and then Is_Return_By_Ref_Type (Ctx, Ctx.Cur_Ret_Type)
-              and then Return_Expr_Deeper_Than_Master (Ctx, SRec.C1)
             then
-               Emit_Raise_Tag (Ctx, Program_Error_Tag (Ctx));
-               return;
+               if Return_Expr_Deeper_Than_Master (Ctx, SRec.C1) then
+                  Emit_Raise_Tag (Ctx, Program_Error_Tag (Ctx));
+                  return;
+               else
+                  declare
+                     Dyn_Lvl : constant Unbounded_String := Find_Return_Deref_Acc_Level (Ctx, SRec.C1);
+                  begin
+                     if Length (Dyn_Lvl) > 0 then
+                        declare
+                           Master_Lvl : constant Natural := Accessibility_Level (Ctx.Cur_Subp_Node);
+                           Master_C   : constant String :=
+                             Emit_Int_Const (Ctx, Integer_64 (Master_Lvl), "i32", "rmlvl");
+                           Too_Deep   : constant String := Next_Reg (Ctx.E, "rdep");
+                        begin
+                           Emit_Inst (Ctx.E, Too_Deep & " = cmp_gt_s.i32 " & To_String (Dyn_Lvl) & ", " & Master_C);
+                           Emit_Check_Fail_If (Ctx, Too_Deep, Program_Error_Tag (Ctx));
+                        end;
+                     end if;
+                  end;
+               end if;
             end if;
             if Ctx.Cur_Ret_Uncon or else RTI.Kind = TK_Unconstrained_Array
               or else (RTI.Kind = TK_Constrained_Array and then RTI.Is_Dynamic)
@@ -4633,14 +4258,6 @@ package body A95_CG_Stmt is
    -- Top-Level Compilation Unit Emission Helpers (ABE & Separate Subunits)
    -- =========================================================================
 
-   function Strip_At_Local (S : String) return String is
-   begin
-      if S'Length > 0 and then S (S'First) = '@' then
-         return S (S'First + 1 .. S'Last);
-      end if;
-      return S;
-   end Strip_At_Local;
-
    -- Check if a package spec instantiates any generic whose body is declared in the package body (RM 3.11(14))
    function Spec_Instantiates_Body_Generic (Spec_Decl : Node_Id; Body_Decl : Node_Id) return Boolean is
       Body_Gens : A95_CG_State.Node_Sets.Set;
@@ -4874,6 +4491,13 @@ package body A95_CG_Stmt is
       end loop;
    end Prepare_Subunit_Ancestors;
 
+   procedure Prepare_Subunit_Ancestors (Ctx : in out A95_CG_State.Context; U : Unit_Id) is
+      Ignored : Boolean;
+      pragma Warnings (Off, Ignored);
+   begin
+      Prepare_Subunit_Ancestors (Ctx, U, Ignored);
+   end Prepare_Subunit_Ancestors;
+
    -- When a separate subunit completes a generic body stub, skip emitting the template directly and
    -- emit any deferred parent-unit instantiations whose Sem_Body is now completed (RM 10.1.3 / 12.3).
    procedure Emit_Deferred_Generic_Subunit_Insts
@@ -5068,47 +4692,6 @@ package body A95_CG_Stmt is
          Work.Append (TU);
       end Enqueue;
 
-      function Resolve_Mark_Ext (N : Node_Id) return Node_Id is
-         Cur : Node_Id := N;
-      begin
-         if not Node_Valid (Cur) then
-            return Nil_Node_Id;
-         end if;
-         declare
-            R : constant Node_Rec := Get_Node (Cur);
-         begin
-            if R.Elem_Kind = A_Definition and then R.Def_Kind = A_Subtype_Indication then
-               if Node_Valid (R.Sem_Type) then
-                  return R.Sem_Type;
-               end if;
-               Cur := R.C1;
-            end if;
-         end;
-         if not Node_Valid (Cur) then
-            return Nil_Node_Id;
-         end if;
-         declare
-            R : constant Node_Rec := Get_Node (Cur);
-         begin
-            if R.Elem_Kind = A_Declaration then
-               return Cur;
-            elsif Node_Valid (R.Sem_Type) then
-               return R.Sem_Type;
-            elsif Node_Valid (R.Sem_Def) then
-               return Decl_Of_Def_Name (R.Sem_Def);
-            elsif R.Elem_Kind = An_Expression and then R.Expr_Kind = A_Selected_Component
-              and then Node_Valid (R.C2)
-            then
-               if Node_Valid (Get_Node (R.C2).Sem_Type) then
-                  return Get_Node (R.C2).Sem_Type;
-               elsif Node_Valid (Get_Node (R.C2).Sem_Def) then
-                  return Decl_Of_Def_Name (Get_Node (R.C2).Sem_Def);
-               end if;
-            end if;
-         end;
-         return Nil_Node_Id;
-      end Resolve_Mark_Ext;
-
       procedure Reg_Ext_Dsb
         (Key_N      : Node_Id;
          Def_N      : Node_Id;
@@ -5168,7 +4751,7 @@ package body A95_CG_Stmt is
                                     OT := DR.Sem_Type;
                                  end if;
                                  if not Node_Valid (OT) and then Node_Valid (DR.C1) then
-                                    OT := Resolve_Mark_Ext (DR.C1);
+                                    OT := Resolve_Type_Mark (DR.C1);
                                  end if;
                                  TI := Get_Type_Info (Ctx, OT);
                                  VI.Ada_Type   := OT;
@@ -5268,7 +4851,7 @@ package body A95_CG_Stmt is
                                  Reg_Ext_Dsb (DR.C1, Nil_Node_Id, DN, 0, Elem_Storage_Pir_Type (Ctx, TI), TI.Align);
                               elsif TI.Kind = TK_Scalar and then CK in An_Index_Constraint | A_Discriminant_Constraint then
                                  declare
-                                    Acc_B : constant Node_Id := Resolve_Mark_Ext (Get_Node (DR.C1).C1);
+                                    Acc_B : constant Node_Id := Resolve_Type_Mark (Get_Node (DR.C1).C1);
                                  begin
                                     if Node_Valid (Acc_B) and then Is_Access (Acc_B) then
                                        for K in 1 .. List_Length (Get_Node (Con).L1) loop
@@ -5302,7 +4885,7 @@ package body A95_CG_Stmt is
                                  Reg_Ext_Dsb (D, DN, DN, 0, Elem_Storage_Pir_Type (Ctx, TI), TI.Align);
                               elsif CK in An_Index_Constraint | A_Discriminant_Constraint then
                                  declare
-                                    Base_T : constant Node_Id := Resolve_Mark_Ext (Get_Node (DR.C2).C1);
+                                    Base_T : constant Node_Id := Resolve_Type_Mark (Get_Node (DR.C2).C1);
                                  begin
                                     if (Node_Valid (Base_T) and then Is_Access (Base_T))
                                       or else (CK = An_Index_Constraint and then TI.Kind = TK_Constrained_Array and then TI.Is_Dynamic)
@@ -5403,63 +4986,30 @@ package body A95_CG_Stmt is
       UName  : Unbounded_String;
       San    : Unbounded_String;
 
-      -- Reload any global dynamic subtype bounds (@dsb_*) into fresh SSA registers
-      -- valid in the current elaboration function, discarding stale local SSA names
-      -- left behind by previously emitted units in the same source file.
-      procedure Reload_Global_Dyn_Bounds is
-         Old_Lo : constant Node_Str_Maps.Map := Ctx.Dyn_Sub_Lo;
-         Old_Hi : constant Node_Str_Maps.Map := Ctx.Dyn_Sub_Hi;
+      -- RM 3.11(14): Library-level generic bodies (package/subprogram, excluding subunits)
+      -- export their ABE elaboration flag + @__ada_elab_body_<unit>() called by the binder.
+      procedure Emit_Generic_Body_Elab_Flag is
+         Guard : constant String := "@__ada_elabd_body_" & To_String (San);
+         ESym  : constant String := "@__ada_elab_body_" & To_String (San);
+         Saved : Func_Buffer;
+         Snap  : constant Subp_State_Snapshot := Save_Subp_State (Ctx);
       begin
-         Ctx.Dyn_Sub_Lo.Clear;
-         Ctx.Dyn_Sub_Hi.Clear;
-         for C in Old_Lo.Iterate loop
-            declare
-               K    : constant Node_Id := Node_Str_Maps.Key (C);
-               BKey : Node_Id := Nil_Node_Id;
-            begin
-               if Old_Hi.Contains (K) then
-                  if Ctx.Vars.Contains (K) and then Ctx.Vars.Element (K).Kind = VK_Global then
-                     BKey := K;
-                  elsif Get_Node (K).Elem_Kind = A_Defining_Name then
-                     declare
-                        PD : constant Node_Id := Decl_Of_Def_Name (K);
-                     begin
-                        if Node_Valid (PD) and then Node_Valid (Get_Node (PD).C1)
-                          and then Ctx.Vars.Contains (Get_Node (PD).C1)
-                          and then Ctx.Vars.Element (Get_Node (PD).C1).Kind = VK_Global
-                        then
-                           BKey := Get_Node (PD).C1;
-                        end if;
-                     end;
-                  end if;
-                  if Node_Valid (BKey) then
-                     declare
-                        BVI : constant Var_Info := Ctx.Vars.Element (BKey);
-                     begin
-                        if Length (BVI.Pir_Type) > 0 then
-                           declare
-                              PTy : constant String := To_String (BVI.Pir_Type);
-                              Aln : constant Natural := Natural'Max (1, BVI.Align);
-                              BP  : constant String := Emit_Var_Addr (Ctx, BVI);
-                              P0  : constant String := Next_Reg (Ctx.E, "dsgp0");
-                              P1  : constant String := Next_Reg (Ctx.E, "dsgp1");
-                              LoV : constant String := Next_Reg (Ctx.E, "dsglo");
-                              HiV : constant String := Next_Reg (Ctx.E, "dsghi");
-                           begin
-                              Emit_Inst (Ctx.E, P0 & " = elem_ptr " & PTy & ", " & BP & ", 0");
-                              Emit_Inst (Ctx.E, LoV & " = load." & PTy & " " & P0 & ", align " & Img (Aln));
-                              Emit_Inst (Ctx.E, P1 & " = elem_ptr " & PTy & ", " & BP & ", 1");
-                              Emit_Inst (Ctx.E, HiV & " = load." & PTy & " " & P1 & ", align " & Img (Aln));
-                              Ctx.Dyn_Sub_Lo.Include (K, To_Unbounded_String (LoV));
-                              Ctx.Dyn_Sub_Hi.Include (K, To_Unbounded_String (HiV));
-                           end;
-                        end if;
-                     end;
-                  end if;
-               end if;
-            end;
-         end loop;
-      end Reload_Global_Dyn_Bounds;
+         if Is_Runtime_Unit (Ctx) then
+            return;
+         end if;
+         Add_Global_Decl (Ctx.E, Guard, "export " & Guard & " = global i8 = 0, align 1");
+         Reset_Subp_State (Ctx);
+         Begin_Func (Ctx.E, Saved, "export func " & ESym & "() -> void cc ""c""");
+         declare
+            GA : constant String := Next_Reg (Ctx.E, "ega");
+         begin
+            Emit_Inst (Ctx.E, GA & " = addr " & Guard);
+            Emit_Inst (Ctx.E, "store.i8 1, " & GA & ", align 1");
+            Emit_Term (Ctx.E, "ret");
+         end;
+         End_Func (Ctx.E, Saved);
+         Restore_Subp_State (Ctx, Snap);
+      end Emit_Generic_Body_Elab_Flag;
    begin
       if not Unit_Valid (U) then
          return;
@@ -5471,7 +5021,7 @@ package body A95_CG_Stmt is
       URec  := Get_Unit (U);
       Root  := URec.Unit_Decl;
       UName := URec.Full_Name;
-      San   := To_Unbounded_String (Sanitize_Ident (To_String (UName)));
+      San   := To_Unbounded_String (Sanitize_Unit_Name (To_String (UName)));
 
       if not Node_Valid (Root) then
          return;
@@ -5497,13 +5047,15 @@ package body A95_CG_Stmt is
             end;
 
          when A_Procedure_Body | A_Function_Body =>
-            -- Skip generic subprogram bodies (emitted via instantiation clones)
+            -- Skip generic subprogram bodies (emitted via instantiation clones),
+            -- but export ABE guard flag + @__ada_elab_body_<unit>() (RM 3.11(14)).
             if (Unit_Valid (URec.Corresp_Decl)
                 and then Get_Unit (URec.Corresp_Decl).Kind in A_Generic_Procedure | A_Generic_Function)
               or else (Node_Valid (Get_Node (Root).Sem_Decl)
                        and then Get_Node (Get_Node (Root).Sem_Decl).Decl_Kind in
                          A_Generic_Procedure_Declaration | A_Generic_Function_Declaration)
             then
+               Emit_Generic_Body_Elab_Flag;
                return;
             end if;
             -- Library subprogram body: if a separate library subprogram spec (A_Procedure/A_Function,
@@ -5593,7 +5145,7 @@ package body A95_CG_Stmt is
                   Emit_Inst (Ctx.E, "store.i8 1, " & GA & ", align 1");
                end;
 
-               Reload_Global_Dyn_Bounds;
+               Reload_Dyn_Sub_Bounds (Ctx, Ctx.Dyn_Sub_Lo, Ctx.Dyn_Sub_Hi);
 
                A95_CG_Stmt.Decls.Emit_Decl_List (Ctx, RRec.L2, Is_Global => True, Export_All => True);
                A95_CG_Stmt.Decls.Emit_Decl_List (Ctx, RRec.L3, Is_Global => True, Export_All => True);
@@ -5606,12 +5158,14 @@ package body A95_CG_Stmt is
             end;
 
          when A_Package_Body =>
-            -- Skip generic package bodies (emitted via instantiation clones)
+            -- Skip generic package bodies (emitted via instantiation clones),
+            -- but export ABE guard flag + @__ada_elab_body_<unit>() (RM 3.11(14)).
             if (Unit_Valid (URec.Corresp_Decl)
                 and then Get_Unit (URec.Corresp_Decl).Kind = A_Generic_Package)
               or else (Node_Valid (Get_Node (Root).Sem_Decl)
                        and then Get_Node (Get_Node (Root).Sem_Decl).Decl_Kind = A_Generic_Package_Declaration)
             then
+               Emit_Generic_Body_Elab_Flag;
                return;
             end if;
             -- Library package body -> @__ada_elab_body_<unit>
@@ -5653,7 +5207,7 @@ package body A95_CG_Stmt is
                   Emit_Inst (Ctx.E, "store.i8 1, " & GA & ", align 1");
                end;
 
-               Reload_Global_Dyn_Bounds;
+               Reload_Dyn_Sub_Bounds (Ctx, Ctx.Dyn_Sub_Lo, Ctx.Dyn_Sub_Hi);
 
                -- RM 3.11(14), 12.3(18): if package spec instantiated a generic whose optional body
                -- appears in this package body, spec elaboration preceded body elaboration -> Program_Error!
@@ -5675,7 +5229,6 @@ package body A95_CG_Stmt is
                      NonN  : constant String := Next_Reg (Ctx.E, "lpnn");
                      L_Do  : constant String := Next_Label (Ctx.E, "lpact");
                      L_Skp : constant String := Next_Label (Ctx.E, "lpskp");
-                     Dummy : Unbounded_String;
                   begin
                      Add_Global_Decl (Ctx.E, Sym, "extern " & Sym & " = global ptr");
                      Add_Extern_Func (Ctx.E, "@__ada_task_activate",
@@ -5685,7 +5238,7 @@ package body A95_CG_Stmt is
                      Emit_Inst (Ctx.E, NonN & " = cmp_ne.ptr " & TH & ", null");
                      Emit_Term (Ctx.E, "br " & NonN & ", " & L_Do & ", " & L_Skp);
                      Emit_Label (Ctx.E, L_Do);
-                     Emit_Call_Or_Invoke (Ctx, "@__ada_task_activate", TH, "", Dummy);
+                     Emit_Call_Or_Invoke (Ctx, "@__ada_task_activate", TH);
                      if not Is_Terminated (Ctx.E) then
                         Emit_Term (Ctx.E, "jmp " & L_Skp);
                      end if;
@@ -5834,7 +5387,7 @@ package body A95_CG_Stmt is
                   Emit_Inst (Ctx.E, "store.i8 1, " & GA & ", align 1");
                end;
 
-               Reload_Global_Dyn_Bounds;
+               Reload_Dyn_Sub_Bounds (Ctx, Ctx.Dyn_Sub_Lo, Ctx.Dyn_Sub_Hi);
 
                if Ctx.Sem /= null and then Has_Sem (Root) then
                   declare
@@ -5984,7 +5537,7 @@ package body A95_CG_Stmt is
                   begin
                      if not SI.Is_C_Export and then not SI.Is_C_Import and then Length (SI.Elab_Flag) = 0 then
                         declare
-                           FSym : constant String := "@__ada_elabd_subp_" & Strip_At_Local (To_String (SI.Pir_Name));
+                           FSym : constant String := "@__ada_elabd_subp_" & Strip_At (To_String (SI.Pir_Name));
                         begin
                            Add_Global_Decl (Ctx.E, FSym, "export " & FSym & " = global i8 = 0, align 1");
                            SI.Elab_Flag := To_Unbounded_String (FSym);
@@ -6001,9 +5554,7 @@ package body A95_CG_Stmt is
 
          when A_Package_Body_Subunit =>
             declare
-               Gen_Spec     : Node_Id := Get_Node (Root).Sem_Decl;
-               Par_Is_Pkg_B : Boolean := False;
-               pragma Unreferenced (Par_Is_Pkg_B);
+               Gen_Spec : Node_Id := Get_Node (Root).Sem_Decl;
 
                procedure Emit_Noop_Binder_Elab_Body is
                   BSym  : constant String := "@__ada_elab_body_" & To_String (San);
@@ -6027,7 +5578,7 @@ package body A95_CG_Stmt is
                then
                   Gen_Spec := Get_Node (Gen_Spec).Sem_Decl;
                end if;
-               Prepare_Subunit_Ancestors (Ctx, U, Par_Is_Pkg_B);
+               Prepare_Subunit_Ancestors (Ctx, U);
                if Node_Valid (Gen_Spec)
                  and then Get_Node (Gen_Spec).Decl_Kind = A_Generic_Package_Declaration
                then
@@ -6098,7 +5649,7 @@ package body A95_CG_Stmt is
                         Emit_Label (Ctx.E, ".do_elab");
                         Emit_Inst (Ctx.E, "store.i8 1, " & GA & ", align 1");
                      end;
-                     Reload_Global_Dyn_Bounds;
+                     Reload_Dyn_Sub_Bounds (Ctx, Ctx.Dyn_Sub_Lo, Ctx.Dyn_Sub_Hi);
                   end if;
                   A95_CG_Stmt.Decls.Emit_Decl_List (Ctx, RRec.L2, Is_Global => True, Export_All => True);
                   if List_Length (RRec.L3) > 0 and then not Is_Terminated (Ctx.E) then
@@ -6133,28 +5684,18 @@ package body A95_CG_Stmt is
             end;
 
          when A_Task_Body_Subunit =>
-            declare
-               Par_Is_Pkg_B : Boolean := False;
-               pragma Unreferenced (Par_Is_Pkg_B);
-            begin
-               if Subunit_Has_Generic_Ancestor (U) then
-                  return;
-               end if;
-               Prepare_Subunit_Ancestors (Ctx, U, Par_Is_Pkg_B);
-               A95_CG_Stmt.Conc.Emit_Task_Body (Ctx, Root);
-            end;
+            if Subunit_Has_Generic_Ancestor (U) then
+               return;
+            end if;
+            Prepare_Subunit_Ancestors (Ctx, U);
+            A95_CG_Stmt.Conc.Emit_Task_Body (Ctx, Root);
 
          when A_Protected_Body_Subunit =>
-            declare
-               Par_Is_Pkg_B : Boolean := False;
-               pragma Unreferenced (Par_Is_Pkg_B);
-            begin
-               if Subunit_Has_Generic_Ancestor (U) then
-                  return;
-               end if;
-               Prepare_Subunit_Ancestors (Ctx, U, Par_Is_Pkg_B);
-               A95_CG_Stmt.Conc.Emit_Protected_Body (Ctx, Root);
-            end;
+            if Subunit_Has_Generic_Ancestor (U) then
+               return;
+            end if;
+            Prepare_Subunit_Ancestors (Ctx, U);
+            A95_CG_Stmt.Conc.Emit_Protected_Body (Ctx, Root);
 
          when A_Procedure_Renaming | A_Function_Renaming | A_Package_Renaming =>
             A95_CG_Stmt.Decls.Emit_Decl_Item (Ctx, Root, Is_Global => True, Export_All => True);

@@ -13,10 +13,8 @@ package Ada95_Rt_Core is
    function Cstr_Len_Addr (S : Long_Integer) return Integer;
    function Img_I64_Addr (Val : Long_Integer; Buf : Long_Integer) return Integer;
    function Img_U64_Addr (Val : Long_Integer; Buf : Long_Integer) return Integer;
-   function Img_F64_Addr (Val : Long_Float; Buf : Long_Integer) return Integer;
    function Img_F64_Prec_Addr (Val : Long_Float; Digs : Integer; Buf : Long_Integer) return Integer;
    function Img_Fixed_Addr (Val : Long_Float; Aft : Integer; Buf : Long_Integer) return Integer;
-   function Val_I64_Addr (Ptr_A : Long_Integer; Len : Integer) return Long_Integer;
    function Val_F64_Addr (Ptr_A : Long_Integer; Len : Integer) return Long_Float;
 
    -- Heap & Secondary Stack

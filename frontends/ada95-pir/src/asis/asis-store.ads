@@ -447,6 +447,36 @@ package Asis.Store is
    function List_To_Elems (S : List_Slice) return Element_List;
    function Vec_To_Elems (V : Node_Vecs.Vector) return Element_List;
 
+   -- =========================================================================
+   -- Shared ASIS Query Helpers
+   -- =========================================================================
+
+   procedure Raise_Inappropriate_Element
+     (Query  : Wide_String;
+      Detail : Wide_String := ": inappropriate element")
+     with No_Return;
+
+   function Filter_List_Elems
+     (S               : List_Slice;
+      Include_Pragmas : Boolean) return Element_List;
+
+   function Same_Name (A, B : Name_Id) return Boolean;
+   function Defining_Simple_Name (Def_Node : Node_Id) return Name_Id;
+   function Decl_Has_Name (Decl_Node : Node_Id; Target : Name_Id) return Boolean;
+   function Resolve_Name_To_Decl (Expr_Node : Node_Id) return Node_Id;
+   function Resolve_Decl_From_Def (Def : Node_Id) return Node_Id;
+   function Unwind_One_Subtype (Sub_Node : Node_Id) return Node_Id;
+   function Strip_Line_Comment (S : String) return String;
+   function Is_Ident_Char (C : Character) return Boolean;
+
+   function Get_Call_Formal_Profile
+     (Call_Rec    : Node_Rec;
+      Called_Decl : Node_Id) return List_Slice;
+
+   function Build_Normalized_Call_Params
+     (Call_Id     : Node_Id;
+      Called_Decl : Node_Id) return Element_List;
+
    -- Deep AST subtree clone (for generic instantiation!)
    -- Sets Is_Part_Of_Instance := True and Sem_Inst_From := Orig_Node on all cloned nodes,
    -- and records Orig -> Clone mapping in Node_Map.

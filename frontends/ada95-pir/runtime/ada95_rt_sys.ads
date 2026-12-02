@@ -6,9 +6,6 @@
 
 package Ada95_Rt_Sys is
 
-   type U8 is mod 2**8;
-   for U8'Size use 8;
-
    -- Canonical PIR PAL constants (docs/PAL.md)
    PIR_O_RDONLY : constant := 1;
    PIR_O_WRONLY : constant := 2;
@@ -25,10 +22,7 @@ package Ada95_Rt_Sys is
    PIR_FD_STDOUT : constant := 1;
    PIR_FD_STDERR : constant := 2;
 
-   PIR_OK           : constant := 0;
-   PIR_ERR_NOENT    : constant := -2;
    PIR_ERR_TIMEDOUT : constant := -6;
-   PIR_ERR_INTR     : constant := -9;
 
    -- Predefined Ada 95 exception IDs (matching ada95_rt_pir.pir @__ada_exc_tbl)
    EXC_CONSTRAINT_ERROR  : constant := 0;
@@ -55,11 +49,9 @@ package Ada95_Rt_Sys is
    EXC_ABORT_SIGNAL      : constant := 21;
 
    -- TLS slots
-   TLS_SS_CUR        : constant := 0;
-   TLS_CURRENT_TASK  : constant := 1;
-   TLS_ACTIVE_MASTER : constant := 2;
-   TLS_FIN_HEAD      : constant := 3;
-   TLS_EXIT_STATUS   : constant := 4;
+   TLS_SS_CUR       : constant := 0;
+   TLS_CURRENT_TASK : constant := 1;
+   TLS_FIN_HEAD     : constant := 3;
 
    -- PIR PAL imports
    function Pir_Os_Alloc (Size : Long_Integer) return Long_Integer;
@@ -71,9 +63,6 @@ package Ada95_Rt_Sys is
    function Pir_Os_Calloc (Count : Long_Integer; Size : Long_Integer) return Long_Integer;
    pragma Import (C, Pir_Os_Calloc, "__pir_os_calloc");
 
-   function Pir_Os_Realloc (Ptr : Long_Integer; New_Size : Long_Integer) return Long_Integer;
-   pragma Import (C, Pir_Os_Realloc, "__pir_os_realloc");
-
    procedure Pir_Os_Free (Ptr : Long_Integer);
    pragma Import (C, Pir_Os_Free, "__pir_os_free");
 
@@ -82,9 +71,6 @@ package Ada95_Rt_Sys is
 
    function Pir_Os_Clock_Mono_Ns return Long_Integer;
    pragma Import (C, Pir_Os_Clock_Mono_Ns, "__pir_os_clock_mono_ns");
-
-   procedure Pir_Os_Sleep_Ns (Ns : Long_Integer);
-   pragma Import (C, Pir_Os_Sleep_Ns, "__pir_os_sleep_ns");
 
    function Pir_Os_Fd_Open (Path : Long_Integer; Flags : Integer; Mode : Integer) return Integer;
    pragma Import (C, Pir_Os_Fd_Open, "__pir_os_fd_open");
@@ -146,9 +132,6 @@ package Ada95_Rt_Sys is
    function Pir_Os_Thread_Join (Thr : Long_Integer) return Integer;
    pragma Import (C, Pir_Os_Thread_Join, "__pir_os_thread_join");
 
-   procedure Pir_Os_Thread_Yield;
-   pragma Import (C, Pir_Os_Thread_Yield, "__pir_os_thread_yield");
-
    -- PIR primitive imports (ada95_rt_pir.pir)
    function Ada_Pir_Exc_Tag (Id : Integer) return Long_Integer;
    pragma Import (C, Ada_Pir_Exc_Tag, "ada_pir_exc_tag");
@@ -197,12 +180,6 @@ package Ada95_Rt_Sys is
 
    procedure Ada_Pir_Call_Finalizer (Fn : Long_Integer; Obj : Long_Integer);
    pragma Import (C, Ada_Pir_Call_Finalizer, "ada_pir_call_finalizer");
-
-   function Ada_Pir_Call_Prot_Barrier (Fn : Long_Integer; Obj : Long_Integer) return Integer;
-   pragma Import (C, Ada_Pir_Call_Prot_Barrier, "ada_pir_call_prot_barrier");
-
-   function Ada_Pir_Call_Prot_Entry (Fn : Long_Integer; Obj : Long_Integer; Pkt : Long_Integer) return Integer;
-   pragma Import (C, Ada_Pir_Call_Prot_Entry, "ada_pir_call_prot_entry");
 
    function Ada_Pir_Call_Prot_Barrier_Idx (Fn : Long_Integer; Obj : Long_Integer; Idx : Integer) return Integer;
    pragma Import (C, Ada_Pir_Call_Prot_Barrier_Idx, "ada_pir_call_prot_barrier_idx");

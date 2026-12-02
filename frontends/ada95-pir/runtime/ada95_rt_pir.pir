@@ -72,10 +72,8 @@ type @AdaExcOcc = { ptr, i32, i32, [256 x i8] }
 //  48: vtable        (ptr -> [num_prims x ptr])
 type @AdaTagRec = { ptr, ptr, ptr, i32, i32, i64, ptr, ptr }
 
-sig @AdaTaskBodySig   = (ptr, ptr) -> void cc "c"
-sig @AdaFinalizerSig  = (ptr) -> void cc "c"
-sig @AdaProtBarrierSig    = (ptr) -> i8 cc "c"
-sig @AdaProtEntrySig      = (ptr, ptr) -> i32 cc "c"
+sig @AdaTaskBodySig       = (ptr, ptr) -> void cc "c"
+sig @AdaFinalizerSig      = (ptr) -> void cc "c"
 sig @AdaProtBarrierIdxSig = (ptr, i32) -> i8 cc "c"
 sig @AdaProtEntryIdxSig   = (ptr, ptr, i32, ptr) -> i32 cc "c"
 
@@ -469,44 +467,6 @@ export func @ada_pir_atomic_store_i32(%addr: i64, %val: i32) -> void cc "c" {
     ret
 }
 
-export func @ada_pir_atomic_cas_i32(%addr: i64, %exp: i32, %des: i32) -> i32 cc "c" {
-.entry:
-    %p = inttoptr.ptr %addr
-    %old, %ok = atomic_cmpxchg.i32 %p, %exp, %des [acq_rel, acquire]
-    %r = zext.i32 %ok
-    ret %r
-}
-
-export func @ada_pir_atomic_add_i32(%addr: i64, %delta: i32) -> i32 cc "c" {
-.entry:
-    %p = inttoptr.ptr %addr
-    %old = atomic_rmw.add.i32 %p, %delta [acq_rel]
-    %nv = add.i32 %old, %delta
-    ret %nv
-}
-
-export func @ada_pir_atomic_load_i64(%addr: i64) -> i64 cc "c" {
-.entry:
-    %p = inttoptr.ptr %addr
-    %v = atomic_load.i64 %p [acquire]
-    ret %v
-}
-
-export func @ada_pir_atomic_store_i64(%addr: i64, %val: i64) -> void cc "c" {
-.entry:
-    %p = inttoptr.ptr %addr
-    atomic_store.i64 %val, %p [release]
-    ret
-}
-
-export func @ada_pir_atomic_cas_i64(%addr: i64, %exp: i64, %des: i64) -> i32 cc "c" {
-.entry:
-    %p = inttoptr.ptr %addr
-    %old, %ok = atomic_cmpxchg.i64 %p, %exp, %des [acq_rel, acquire]
-    %r = zext.i32 %ok
-    ret %r
-}
-
 export func @ada_pir_tls_get(%slot: i32) -> i64 cc "c" {
 .entry:
     %base = addr @__ada_tls_slots
@@ -595,27 +555,6 @@ export func @ada_pir_memset(%dst: i64, %byte_v: i32, %len: i64) -> void cc "c" {
     ret
 }
 
-export func @ada_pir_f64_to_bits(%x: f64) -> i64 cc "c" {
-.entry:
-    %r = bitcast.i64 %x
-    ret %r
-}
-
-export func @ada_pir_bits_to_f64(%b: i64) -> f64 cc "c" {
-.entry:
-    %r = bitcast.f64 %b
-    ret %r
-}
-
-export func @ada_pir_mul_ovf_i64(%a: i64, %b: i64, %out_p: ptr, %out_ovf: ptr) -> void cc "c" {
-.entry:
-    %prod, %ovf = mul_ovf_s.i64 %a, %b
-    store.i64 %prod, %out_p, align 8
-    %r = zext.i32 %ovf
-    store.i32 %r, %out_ovf, align 4
-    ret
-}
-
 // =========================================================================
 // Indirect Dispatch Primitives (Task Body, Finalizer, Protected Barriers/Entries)
 // =========================================================================
@@ -673,24 +612,6 @@ export func @ada_ada__finalization_initialize_p_limited_controlled(%obj: ptr) ->
 export func @ada_ada__finalization_finalize_p_limited_controlled(%obj: ptr) -> void cc "c" {
 .entry:
     ret
-}
-
-export func @ada_pir_call_prot_barrier(%fn: i64, %obj: i64) -> i32 cc "c" {
-.entry:
-    %fp = inttoptr.ptr %fn
-    %op = inttoptr.ptr %obj
-    %b = call_indirect @AdaProtBarrierSig, %fp(%op)
-    %r = zext.i32 %b
-    ret %r
-}
-
-export func @ada_pir_call_prot_entry(%fn: i64, %obj: i64, %pkt: i64) -> i32 cc "c" {
-.entry:
-    %fp = inttoptr.ptr %fn
-    %op = inttoptr.ptr %obj
-    %pp = inttoptr.ptr %pkt
-    %r = call_indirect @AdaProtEntrySig, %fp(%op, %pp)
-    ret %r
 }
 
 export func @ada_pir_call_prot_barrier_idx(%fn: ptr, %obj: ptr, %idx: i32) -> i32 cc "c" {

@@ -54,9 +54,8 @@ package A95_Parser.Decls is
      (P            : in out Parse_State;
       Allow_Bodies : Boolean := True) return Node_Id;
    function Parse_Entry_Decl_Or_Body
-     (P            : in out Parse_State;
-      Is_Protected : Boolean := False;
-      Is_Body      : Boolean := False) return Node_Id;
+     (P       : in out Parse_State;
+      Is_Body : Boolean := False) return Node_Id;
    function Parse_Generic_Decl (P : in out Parse_State) return Node_Id;
 
 end A95_Parser.Decls;

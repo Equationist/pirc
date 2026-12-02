@@ -5,9 +5,6 @@
 -- Asis.Store.
 
 with A95_Ids; use A95_Ids;
-with Asis.Errors;
-with Asis.Exceptions;
-with Asis.Implementation;
 with Asis.Store; use Asis.Store;
 
 package body Asis.Definitions is
@@ -15,18 +12,6 @@ package body Asis.Definitions is
    -- =========================================================================
    -- Internal Helpers
    -- =========================================================================
-
-   procedure Raise_Inappropriate_Element (Query_Name : Wide_String)
-     with No_Return;
-
-   procedure Raise_Inappropriate_Element (Query_Name : Wide_String) is
-   begin
-      Asis.Implementation.Set_Status
-        (Status    => Asis.Errors.Value_Error,
-         Diagnosis =>
-           "Asis.Definitions." & Query_Name & ": inappropriate element");
-      raise Asis.Exceptions.ASIS_Inappropriate_Element;
-   end Raise_Inappropriate_Element;
 
    function Get_Def_Node
      (Def        : Asis.Element;
@@ -39,156 +24,6 @@ package body Asis.Definitions is
       end if;
       return N;
    end Get_Def_Node;
-
-   function Filter_Pragmas
-     (Slice           : List_Slice;
-      Include_Pragmas : Boolean) return Element_List
-   is
-      Len : constant Natural := List_Length (Slice);
-   begin
-      if Len = 0 then
-         return Nil_Element_List;
-      end if;
-      if Include_Pragmas then
-         return List_To_Elems (Slice);
-      end if;
-      declare
-         V : Node_Vecs.Vector;
-      begin
-         for I in 1 .. Len loop
-            declare
-               Item : constant Node_Id := List_Item (Slice, I);
-            begin
-               if Node_Valid (Item)
-                 and then Get_Node (Item).Elem_Kind /= A_Pragma
-               then
-                  V.Append (Item);
-               end if;
-            end;
-         end loop;
-         return Vec_To_Elems (V);
-      end;
-   end Filter_Pragmas;
-
-   function Same_Name (A, B : Name_Id) return Boolean is
-   begin
-      if A = Nil_Name_Id or else B = Nil_Name_Id then
-         return False;
-      end if;
-      if A = B then
-         return True;
-      end if;
-      return To_Lower (Name_Text (A)) = To_Lower (Name_Text (B));
-   end Same_Name;
-
-   function Defining_Simple_Name (Def_Node : Node_Id) return Name_Id is
-      Rec : Node_Rec;
-   begin
-      if not Node_Valid (Def_Node) then
-         return Nil_Name_Id;
-      end if;
-      Rec := Get_Node (Def_Node);
-      if Rec.Elem_Kind = A_Defining_Name
-        and then Rec.Def_Name_Kind = A_Defining_Expanded_Name
-        and then Node_Valid (Rec.C2)
-      then
-         return Get_Node (Rec.C2).Name;
-      end if;
-      return Rec.Name;
-   end Defining_Simple_Name;
-
-   function Decl_Has_Name (Decl_Node : Node_Id; Target : Name_Id) return Boolean is
-      Rec : Node_Rec;
-   begin
-      if not Node_Valid (Decl_Node) or else Target = Nil_Name_Id then
-         return False;
-      end if;
-      Rec := Get_Node (Decl_Node);
-      for I in 1 .. List_Length (Rec.L1) loop
-         if Same_Name (Defining_Simple_Name (List_Item (Rec.L1, I)), Target) then
-            return True;
-         end if;
-      end loop;
-      return False;
-   end Decl_Has_Name;
-
-   function Resolve_Name_To_Decl (Expr_Node : Node_Id) return Node_Id is
-      Rec : Node_Rec;
-   begin
-      if not Node_Valid (Expr_Node) then
-         return Nil_Node_Id;
-      end if;
-      Rec := Get_Node (Expr_Node);
-      if Node_Valid (Rec.Sem_Decl) then
-         return Rec.Sem_Decl;
-      end if;
-      if Node_Valid (Rec.Sem_Def) then
-         declare
-            Def_Par : constant Node_Id := Get_Node (Rec.Sem_Def).Parent;
-         begin
-            if Node_Valid (Def_Par)
-              and then Get_Node (Def_Par).Elem_Kind = A_Declaration
-            then
-               return Def_Par;
-            end if;
-         end;
-      end if;
-      if Rec.Elem_Kind = An_Expression then
-         if Rec.Expr_Kind = A_Selected_Component and then Node_Valid (Rec.C2) then
-            return Resolve_Name_To_Decl (Rec.C2);
-         elsif Rec.Expr_Kind = An_Attribute_Reference
-           and then Node_Valid (Rec.C1)
-         then
-            if Node_Valid (Rec.Sem_Type) then
-               return Rec.Sem_Type;
-            end if;
-            return Resolve_Name_To_Decl (Rec.C1);
-         end if;
-      end if;
-      if Node_Valid (Rec.Sem_Type)
-        and then Get_Node (Rec.Sem_Type).Elem_Kind = A_Declaration
-      then
-         return Rec.Sem_Type;
-      end if;
-      return Nil_Node_Id;
-   end Resolve_Name_To_Decl;
-
-   function Unwind_One_Subtype (Sub_Node : Node_Id) return Node_Id is
-      Rec  : constant Node_Rec := Get_Node (Sub_Node);
-      View : Node_Id;
-      Res  : Node_Id := Nil_Node_Id;
-   begin
-      if Rec.Decl_Kind /= A_Subtype_Declaration then
-         return Sub_Node;
-      end if;
-      View := Rec.C2;
-      if Node_Valid (View) then
-         if Get_Node (View).Def_Kind = A_Subtype_Indication then
-            Res := Resolve_Name_To_Decl (Get_Node (View).C1);
-         end if;
-         if not Node_Valid (Res)
-           and then Node_Valid (Get_Node (View).Sem_Type)
-           and then Get_Node (Get_Node (View).Sem_Type).Elem_Kind = A_Declaration
-         then
-            Res := Get_Node (View).Sem_Type;
-         end if;
-      end if;
-      if not Node_Valid (Res)
-        and then Node_Valid (Rec.Sem_Type)
-        and then Rec.Sem_Type /= Sub_Node
-        and then Get_Node (Rec.Sem_Type).Elem_Kind = A_Declaration
-      then
-         Res := Rec.Sem_Type;
-      end if;
-      if not Node_Valid (Res)
-        and then Node_Valid (Rec.Sem_Base_Type)
-        and then Rec.Sem_Base_Type /= Sub_Node
-        and then Get_Node (Rec.Sem_Base_Type).Elem_Kind = A_Declaration
-      then
-         Res := Rec.Sem_Base_Type;
-      end if;
-      return Res;
-   end Unwind_One_Subtype;
 
    function Resolve_Parent_Subtype (Type_Def_Node : Node_Id) return Node_Id is
       Rec       : constant Node_Rec := Get_Node (Type_Def_Node);
@@ -1367,9 +1202,9 @@ package body Asis.Definitions is
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind = A_Record_Definition then
-         return Filter_Pragmas (Rec.L1, Include_Pragmas);
+         return Filter_List_Elems (Rec.L1, Include_Pragmas);
       elsif Rec.Def_Kind = A_Variant then
-         return Filter_Pragmas (Rec.L2, Include_Pragmas);
+         return Filter_List_Elems (Rec.L2, Include_Pragmas);
       end if;
       Raise_Inappropriate_Element ("Record_Components");
    end Record_Components;
@@ -1422,7 +1257,7 @@ package body Asis.Definitions is
       if Rec.Def_Kind /= A_Variant_Part then
          Raise_Inappropriate_Element ("Variants");
       end if;
-      return Filter_Pragmas (Rec.L1, Include_Pragmas);
+      return Filter_List_Elems (Rec.L1, Include_Pragmas);
    end Variants;
 
    -- =========================================================================
@@ -1473,7 +1308,7 @@ package body Asis.Definitions is
       if Rec.Def_Kind not in A_Task_Definition | A_Protected_Definition then
          Raise_Inappropriate_Element ("Visible_Part_Items");
       end if;
-      return Filter_Pragmas (Rec.L1, Include_Pragmas);
+      return Filter_List_Elems (Rec.L1, Include_Pragmas);
    end Visible_Part_Items;
 
    -- =========================================================================
@@ -1491,7 +1326,7 @@ package body Asis.Definitions is
       if Rec.Def_Kind not in A_Task_Definition | A_Protected_Definition then
          Raise_Inappropriate_Element ("Private_Part_Items");
       end if;
-      return Filter_Pragmas (Rec.L2, Include_Pragmas);
+      return Filter_List_Elems (Rec.L2, Include_Pragmas);
    end Private_Part_Items;
 
    -- =========================================================================

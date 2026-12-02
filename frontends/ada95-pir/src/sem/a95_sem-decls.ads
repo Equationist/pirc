@@ -35,4 +35,12 @@ package A95_Sem.Decls is
    -- Check that all incomplete types, private types, and deferred constants in scope are completed
    procedure Check_Completions (S : in out Sem_Context; Items : List_Slice);
 
+   -- RM 6.6(6): Synthesize an implicit "/=" function declaration for an explicit "=" returning Boolean
+   procedure Synthesize_Implicit_Neq
+     (S              : in out Sem_Context;
+      Eq_Decl        : Node_Id;
+      Neq_Def_Out    : out Node_Id;
+      Allow_Implicit : Boolean := False);
+   procedure Synthesize_Implicit_Neq (S : in out Sem_Context; Eq_Decl : Node_Id);
+
 end A95_Sem.Decls;

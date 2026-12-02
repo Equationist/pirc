@@ -23,14 +23,6 @@ package body Asis.Elements is
    -- Internal Helpers
    -- =========================================================================
 
-   procedure Raise_Inappropriate_Element (Msg : String) is
-   begin
-      Asis.Implementation.Set_Status
-        (Status    => Value_Error,
-         Diagnosis => To_Wide (Msg));
-      raise ASIS_Inappropriate_Element;
-   end Raise_Inappropriate_Element;
-
    procedure Raise_Inappropriate_CU (Msg : String) is
    begin
       Asis.Implementation.Set_Status
@@ -370,7 +362,7 @@ package body Asis.Elements is
    begin
       if N = Nil_Node_Id or else not Node_Valid (N) then
          Raise_Inappropriate_Element
-           ("Enclosing_Compilation_Unit: Nil_Element");
+           ("Enclosing_Compilation_Unit: Nil_Element", Detail => "");
       end if;
 
       U := Elem_Unit (Element);
@@ -1102,7 +1094,7 @@ package body Asis.Elements is
       N : constant Node_Id := Elem_Node (Element);
    begin
       if N = Nil_Node_Id or else not Node_Valid (N) then
-         Raise_Inappropriate_Element ("Enclosing_Element: Nil_Element");
+         Raise_Inappropriate_Element ("Enclosing_Element: Nil_Element", Detail => "");
       end if;
 
       declare
@@ -1134,7 +1126,7 @@ package body Asis.Elements is
       N : constant Node_Id := Elem_Node (The_Element);
    begin
       if N = Nil_Node_Id or else not Node_Valid (N) then
-         Raise_Inappropriate_Element ("Pragmas: Nil_Element");
+         Raise_Inappropriate_Element ("Pragmas: Nil_Element", Detail => "");
       end if;
 
       declare
@@ -1187,7 +1179,7 @@ package body Asis.Elements is
 
                   when others =>
                      Raise_Inappropriate_Element
-                       ("Pragmas: inappropriate declaration kind");
+                       ("Pragmas: inappropriate declaration kind", Detail => "");
                end case;
 
             when A_Definition =>
@@ -1204,7 +1196,7 @@ package body Asis.Elements is
 
                   when others =>
                      Raise_Inappropriate_Element
-                       ("Pragmas: inappropriate definition kind");
+                       ("Pragmas: inappropriate definition kind", Detail => "");
                end case;
 
             when A_Statement =>
@@ -1225,7 +1217,7 @@ package body Asis.Elements is
 
                   when others =>
                      Raise_Inappropriate_Element
-                       ("Pragmas: inappropriate statement kind");
+                       ("Pragmas: inappropriate statement kind", Detail => "");
                end case;
 
             when A_Clause =>
@@ -1235,12 +1227,12 @@ package body Asis.Elements is
                   Append_Pragmas_From_Slice (Rec.L1, Vec);
                else
                   Raise_Inappropriate_Element
-                    ("Pragmas: inappropriate clause kind");
+                    ("Pragmas: inappropriate clause kind", Detail => "");
                end if;
 
             when others =>
                Raise_Inappropriate_Element
-                 ("Pragmas: inappropriate element kind");
+                 ("Pragmas: inappropriate element kind", Detail => "");
          end case;
 
          return Vec_To_Unit_Elems
@@ -1258,7 +1250,7 @@ package body Asis.Elements is
       N : constant Node_Id := Elem_Node (Element);
    begin
       if N = Nil_Node_Id or else not Node_Valid (N) then
-         Raise_Inappropriate_Element ("Corresponding_Pragmas: Nil_Element");
+         Raise_Inappropriate_Element ("Corresponding_Pragmas: Nil_Element", Detail => "");
       end if;
 
       declare
@@ -1298,7 +1290,7 @@ package body Asis.Elements is
       begin
          if Rec.Elem_Kind not in A_Declaration | A_Statement then
             Raise_Inappropriate_Element
-              ("Corresponding_Pragmas: expected Declaration or Statement");
+              ("Corresponding_Pragmas: expected Declaration or Statement", Detail => "");
          end if;
 
          if Rec.Elem_Kind = A_Statement then
@@ -1348,7 +1340,7 @@ package body Asis.Elements is
       N : constant Node_Id := Elem_Node (Pragma_Element);
    begin
       if N = Nil_Node_Id or else not Node_Valid (N) then
-         Raise_Inappropriate_Element ("Pragma_Name_Image: Nil_Element");
+         Raise_Inappropriate_Element ("Pragma_Name_Image: Nil_Element", Detail => "");
       end if;
 
       declare
@@ -1356,7 +1348,7 @@ package body Asis.Elements is
       begin
          if Rec.Elem_Kind /= A_Pragma then
             Raise_Inappropriate_Element
-              ("Pragma_Name_Image: Element is not A_Pragma");
+              ("Pragma_Name_Image: Element is not A_Pragma", Detail => "");
          end if;
          return Name_Wide (Rec.Name);
       end;
@@ -1373,7 +1365,7 @@ package body Asis.Elements is
    begin
       if N = Nil_Node_Id or else not Node_Valid (N) then
          Raise_Inappropriate_Element
-           ("Pragma_Argument_Associations: Nil_Element");
+           ("Pragma_Argument_Associations: Nil_Element", Detail => "");
       end if;
 
       declare
@@ -1381,7 +1373,7 @@ package body Asis.Elements is
       begin
          if Rec.Elem_Kind /= A_Pragma then
             Raise_Inappropriate_Element
-              ("Pragma_Argument_Associations: Element is not A_Pragma");
+              ("Pragma_Argument_Associations: Element is not A_Pragma", Detail => "");
          end if;
 
          return Slice_To_Elems

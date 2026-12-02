@@ -258,6 +258,9 @@ package Ada95_Rt_IO is
    procedure Bin_Reset (File : Long_Integer; Mode : Integer);
    pragma Export (C, Bin_Reset, "__ada_bio_reset");
 
+   procedure Sio_Set_Mode (File : Long_Integer; Mode : Integer);
+   pragma Export (C, Sio_Set_Mode, "__ada_sio_set_mode");
+
    function Bin_Mode (File : Long_Integer) return Integer;
    pragma Export (C, Bin_Mode, "__ada_bio_mode");
 

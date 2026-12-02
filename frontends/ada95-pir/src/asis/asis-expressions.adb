@@ -3,11 +3,7 @@
 --
 -- ISO/IEC 15291:1999 ASIS 2.0 implementation: Asis.Expressions.
 
-with Ada.Containers.Vectors;
 with A95_Ids;             use A95_Ids;
-with Asis.Errors;
-with Asis.Exceptions;
-with Asis.Implementation;
 with Asis.Store;          use Asis.Store;
 
 package body Asis.Expressions is
@@ -16,21 +12,11 @@ package body Asis.Expressions is
    -- Internal Helpers
    -- =========================================================================
 
-   procedure Raise_Inappropriate (Query : Wide_String) with No_Return;
-
-   procedure Raise_Inappropriate (Query : Wide_String) is
-   begin
-      Asis.Implementation.Set_Status
-        (Status    => Asis.Errors.Value_Error,
-         Diagnosis => Query & ": inappropriate element");
-      raise Asis.Exceptions.ASIS_Inappropriate_Element;
-   end Raise_Inappropriate;
-
    function Fetch_Expression (E : Asis.Element; Query : Wide_String) return Node_Rec is
       N : constant Node_Id := Elem_Node (E);
    begin
       if not Node_Valid (N) then
-         Raise_Inappropriate (Query);
+         Raise_Inappropriate_Element (Query);
       end if;
 
       declare
@@ -39,7 +25,7 @@ package body Asis.Expressions is
          if Rec.Elem_Kind /= An_Expression
            or else Rec.Expr_Kind = Not_An_Expression
          then
-            Raise_Inappropriate (Query);
+            Raise_Inappropriate_Element (Query);
          end if;
          return Rec;
       end;
@@ -49,7 +35,7 @@ package body Asis.Expressions is
       N : constant Node_Id := Elem_Node (E);
    begin
       if not Node_Valid (N) then
-         Raise_Inappropriate (Query);
+         Raise_Inappropriate_Element (Query);
       end if;
 
       declare
@@ -58,27 +44,11 @@ package body Asis.Expressions is
          if Rec.Elem_Kind /= An_Association
            or else Rec.Assoc_Kind = Not_An_Association
          then
-            Raise_Inappropriate (Query);
+            Raise_Inappropriate_Element (Query);
          end if;
          return Rec;
       end;
    end Fetch_Association;
-
-   function Safe_Elem (N : Node_Id) return Element is
-   begin
-      if not Node_Valid (N) then
-         return Nil_Element;
-      end if;
-      return Make_Elem (N);
-   end Safe_Elem;
-
-   function Safe_List (S : List_Slice) return Element_List is
-   begin
-      if List_Length (S) = 0 then
-         return Nil_Element_List;
-      end if;
-      return List_To_Elems (S);
-   end Safe_List;
 
    function Make_Unowned_List_1 (N : Node_Id) return List_Slice is
       Orig_Parent : constant Node_Id :=
@@ -188,32 +158,6 @@ package body Asis.Expressions is
            | A_Generic_Function_Declaration;
       end;
    end Is_Function_Decl;
-
-   function Resolve_Decl_From_Def (Def : Node_Id) return Node_Id is
-   begin
-      if not Node_Valid (Def) then
-         return Nil_Node_Id;
-      end if;
-      declare
-         R : constant Node_Rec := Get_Node (Def);
-      begin
-         if R.Elem_Kind = A_Declaration then
-            return Def;
-         elsif R.Elem_Kind = A_Defining_Name then
-            declare
-               Par : Node_Id := R.Parent;
-            begin
-               if Node_Valid (Par) and then Get_Node (Par).Elem_Kind = A_Defining_Name then
-                  Par := Get_Node (Par).Parent;
-               end if;
-               if Node_Valid (Par) and then Get_Node (Par).Elem_Kind = A_Declaration then
-                  return Par;
-               end if;
-            end;
-         end if;
-      end;
-      return Nil_Node_Id;
-   end Resolve_Decl_From_Def;
 
    function Rightmost_Selector (N : Node_Id) return Node_Id is
       Cur : Node_Id := N;
@@ -517,214 +461,6 @@ package body Asis.Expressions is
          end case;
       end;
    end Collect_Refs;
-
-   --  Helpers for normalized function call parameters
-   type Formal_Entry is record
-      Def_Name     : Node_Id := Nil_Node_Id;
-      Default_Expr : Node_Id := Nil_Node_Id;
-   end record;
-
-   package Formal_Vecs is new Ada.Containers.Vectors (Positive, Formal_Entry);
-
-   function Get_Func_Formal_Profile (Expr_Rec : Node_Rec) return List_Slice is
-      Decl_N : constant Node_Id := Resolve_Called_Function_Node (Expr_Rec);
-   begin
-      if Node_Valid (Decl_N) then
-         declare
-            DR : constant Node_Rec := Get_Node (Decl_N);
-         begin
-            if DR.Decl_Kind = A_Function_Instantiation
-              and then Node_Valid (DR.Sem_Extra)
-            then
-               return Get_Node (DR.Sem_Extra).L2;
-            end if;
-            return DR.L2;
-         end;
-      end if;
-
-      --  Access-to-function implicit or explicit dereference
-      if Node_Valid (Expr_Rec.C1) then
-         declare
-            Pref_N : Node_Id := Expr_Rec.C1;
-         begin
-            if Get_Node (Pref_N).Elem_Kind = An_Expression
-              and then Get_Node (Pref_N).Expr_Kind = An_Explicit_Dereference
-            then
-               Pref_N := Get_Node (Pref_N).C1;
-            end if;
-            if Node_Valid (Pref_N) then
-               declare
-                  Type_N : Node_Id := Get_Node (Pref_N).Sem_Type;
-               begin
-                  if Node_Valid (Type_N)
-                    and then Get_Node (Type_N).Elem_Kind = A_Declaration
-                  then
-                     if Get_Node (Type_N).Decl_Kind = A_Subtype_Declaration
-                       and then Node_Valid (Get_Node (Type_N).Sem_Base_Type)
-                     then
-                        Type_N := Get_Node (Type_N).Sem_Base_Type;
-                     end if;
-                     declare
-                        View_N : constant Node_Id := Get_Node (Type_N).C2;
-                     begin
-                        if Node_Valid (View_N) then
-                           declare
-                              VR : constant Node_Rec := Get_Node (View_N);
-                           begin
-                              if VR.Elem_Kind = A_Definition
-                                and then VR.Def_Kind = A_Type_Definition
-                                and then VR.Type_Kind = An_Access_Type_Definition
-                                and then VR.Access_Type_Kind in Access_To_Subprogram_Definition
-                              then
-                                 return VR.L1;
-                              end if;
-                           end;
-                        end if;
-                     end;
-                  end if;
-               end;
-            end if;
-         end;
-      end if;
-
-      return Empty_Slice;
-   end Get_Func_Formal_Profile;
-
-   function Build_Normalized_Func_Params (Call_Id : Node_Id) return Element_List is
-      Rec : Node_Rec := Get_Node (Call_Id);
-   begin
-      if List_Length (Rec.L2) > 0 then
-         return List_To_Elems (Rec.L2);
-      end if;
-
-      declare
-         Profile : constant List_Slice := Get_Func_Formal_Profile (Rec);
-         Formals : Formal_Vecs.Vector;
-      begin
-         for I in 1 .. List_Length (Profile) loop
-            declare
-               P_Node : constant Node_Id := List_Item (Profile, I);
-            begin
-               if Node_Valid (P_Node) then
-                  declare
-                     PR : constant Node_Rec := Get_Node (P_Node);
-                  begin
-                     for J in 1 .. List_Length (PR.L1) loop
-                        Formals.Append
-                          ((Def_Name     => List_Item (PR.L1, J),
-                            Default_Expr => PR.C2));
-                     end loop;
-                  end;
-               end if;
-            end;
-         end loop;
-
-         if Formals.Is_Empty then
-            if List_Length (Rec.L1) = 0 then
-               return Nil_Element_List;
-            end if;
-
-            declare
-               Norm_Nodes : Node_Vecs.Vector;
-            begin
-               for I in 1 .. List_Length (Rec.L1) loop
-                  declare
-                     Orig_A : constant Node_Id := List_Item (Rec.L1, I);
-                     ORec   : constant Node_Rec := Get_Node (Orig_A);
-                     N_Id   : constant Node_Id :=
-                       New_Node (Rec.Unit, An_Association, ORec.Span);
-                     N_Rec  : Node_Rec := Get_Node (N_Id);
-                  begin
-                     N_Rec.Parent              := Call_Id;
-                     N_Rec.Assoc_Kind          := A_Parameter_Association;
-                     N_Rec.Is_Normalized       := True;
-                     N_Rec.Is_Part_Of_Implicit := True;
-                     N_Rec.Is_Defaulted_Assoc  := False;
-                     N_Rec.C1                  := ORec.C1;
-                     N_Rec.C2                  := ORec.C2;
-                     Set_Node (N_Id, N_Rec);
-                     Norm_Nodes.Append (N_Id);
-                  end;
-               end loop;
-               Rec.L2 := Make_List (Norm_Nodes, Call_Id);
-               Set_Node (Call_Id, Rec);
-               return List_To_Elems (Rec.L2);
-            end;
-         end if;
-
-         declare
-            Num_F   : constant Natural := Natural (Formals.Length);
-            Matched : array (1 .. Num_F) of Node_Id := (others => Nil_Node_Id);
-            Pos_Idx : Natural := 0;
-         begin
-            for I in 1 .. List_Length (Rec.L1) loop
-               declare
-                  A_Id : constant Node_Id := List_Item (Rec.L1, I);
-                  ARec : constant Node_Rec := Get_Node (A_Id);
-               begin
-                  if not Node_Valid (ARec.C1) then
-                     Pos_Idx := Pos_Idx + 1;
-                     if Pos_Idx <= Num_F then
-                        Matched (Pos_Idx) := ARec.C2;
-                     end if;
-                  else
-                     declare
-                        F_Rec   : constant Node_Rec := Get_Node (ARec.C1);
-                        F_Lower : constant String := To_Lower (Name_Text (F_Rec.Name));
-                     begin
-                        for K in 1 .. Num_F loop
-                           declare
-                              FD : constant Node_Id := Formals.Element (K).Def_Name;
-                           begin
-                              if (Node_Valid (F_Rec.Sem_Def) and then F_Rec.Sem_Def = FD)
-                                or else
-                                (Node_Valid (FD)
-                                 and then To_Lower (Name_Text (Get_Node (FD).Name)) = F_Lower)
-                              then
-                                 Matched (K) := ARec.C2;
-                                 exit;
-                              end if;
-                           end;
-                        end loop;
-                     end;
-                  end if;
-               end;
-            end loop;
-
-            declare
-               Norm_Nodes : Node_Vecs.Vector;
-            begin
-               for K in 1 .. Num_F loop
-                  declare
-                     FE    : constant Formal_Entry := Formals.Element (K);
-                     N_Id  : constant Node_Id :=
-                       New_Node (Rec.Unit, An_Association, Rec.Span);
-                     N_Rec : Node_Rec := Get_Node (N_Id);
-                  begin
-                     N_Rec.Parent              := Call_Id;
-                     N_Rec.Assoc_Kind          := A_Parameter_Association;
-                     N_Rec.Is_Normalized       := True;
-                     N_Rec.Is_Part_Of_Implicit := True;
-                     N_Rec.C1                  := FE.Def_Name;
-                     if Node_Valid (Matched (K)) then
-                        N_Rec.C2                 := Matched (K);
-                        N_Rec.Is_Defaulted_Assoc := False;
-                     else
-                        N_Rec.C2                 := FE.Default_Expr;
-                        N_Rec.Is_Defaulted_Assoc := True;
-                     end if;
-                     Set_Node (N_Id, N_Rec);
-                     Norm_Nodes.Append (N_Id);
-                  end;
-               end loop;
-
-               Rec.L2 := Make_List (Norm_Nodes, Call_Id);
-               Set_Node (Call_Id, Rec);
-               return List_To_Elems (Rec.L2);
-            end;
-         end;
-      end;
-   end Build_Normalized_Func_Params;
 
    --  Helpers for normalized record component associations
    procedure Collect_Record_Def_Components
@@ -1052,7 +788,7 @@ package body Asis.Expressions is
 
                Rec.L2 := Make_List (Norm_Nodes, Aggr_Id);
                Set_Node (Aggr_Id, Rec);
-               return Safe_List (Rec.L2);
+               return List_To_Elems (Rec.L2);
             end;
          end;
       end;
@@ -1118,7 +854,7 @@ package body Asis.Expressions is
          when An_Integer_Literal | A_Real_Literal | A_String_Literal =>
             return Name_Wide (Rec.Name);
          when others =>
-            Raise_Inappropriate ("Asis.Expressions.Value_Image");
+            Raise_Inappropriate_Element ("Asis.Expressions.Value_Image");
       end case;
    end Value_Image;
 
@@ -1138,7 +874,7 @@ package body Asis.Expressions is
          =>
             return Name_Wide (Rec.Name);
          when others =>
-            Raise_Inappropriate ("Asis.Expressions.Name_Image");
+            Raise_Inappropriate_Element ("Asis.Expressions.Name_Image");
       end case;
    end Name_Image;
 
@@ -1158,11 +894,11 @@ package body Asis.Expressions is
         or else Get_Node (Name_N).Elem_Kind /= A_Defining_Name
         or else Get_Node (Name_N).Def_Name_Kind = Not_A_Defining_Name
       then
-         Raise_Inappropriate ("Asis.Expressions.References");
+         Raise_Inappropriate_Element ("Asis.Expressions.References");
       end if;
 
       if not Node_Valid (Within_N) then
-         Raise_Inappropriate ("Asis.Expressions.References");
+         Raise_Inappropriate_Element ("Asis.Expressions.References");
       end if;
 
       declare
@@ -1237,16 +973,16 @@ package body Asis.Expressions is
          =>
             null;
          when others =>
-            Raise_Inappropriate ("Asis.Expressions.Corresponding_Name_Definition");
+            Raise_Inappropriate_Element ("Asis.Expressions.Corresponding_Name_Definition");
       end case;
 
       if Is_Attribute_Designator (N, Rec) or else Is_Pragma_Formal_Name (N, Rec) then
-         Raise_Inappropriate ("Asis.Expressions.Corresponding_Name_Definition");
+         Raise_Inappropriate_Element ("Asis.Expressions.Corresponding_Name_Definition");
       end if;
 
       --  Ambiguous pragma reference (more than one entity)
       if List_Length (Rec.L1) > 1 then
-         Raise_Inappropriate ("Asis.Expressions.Corresponding_Name_Definition");
+         Raise_Inappropriate_Element ("Asis.Expressions.Corresponding_Name_Definition");
       end if;
 
       --  Unresolved pragma-specific or ignored pragma identifier
@@ -1254,7 +990,7 @@ package body Asis.Expressions is
         and then not Node_Valid (Rec.Sem_Def)
         and then List_Length (Rec.L1) = 0
       then
-         Raise_Inappropriate ("Asis.Expressions.Corresponding_Name_Definition");
+         Raise_Inappropriate_Element ("Asis.Expressions.Corresponding_Name_Definition");
       end if;
 
       if Is_Dispatching_Call_Name (N, Rec) then
@@ -1268,7 +1004,7 @@ package body Asis.Expressions is
       end if;
 
       if List_Length (Rec.L1) = 1 then
-         return Safe_Elem (List_Item (Rec.L1, 1));
+         return Make_Elem (List_Item (Rec.L1, 1));
       end if;
 
       return Nil_Element;
@@ -1293,11 +1029,11 @@ package body Asis.Expressions is
          =>
             null;
          when others =>
-            Raise_Inappropriate ("Asis.Expressions.Corresponding_Name_Definition_List");
+            Raise_Inappropriate_Element ("Asis.Expressions.Corresponding_Name_Definition_List");
       end case;
 
       if Is_Attribute_Designator (N, Rec) or else Is_Pragma_Formal_Name (N, Rec) then
-         Raise_Inappropriate ("Asis.Expressions.Corresponding_Name_Definition_List");
+         Raise_Inappropriate_Element ("Asis.Expressions.Corresponding_Name_Definition_List");
       end if;
 
       if List_Length (Rec.L1) > 0 then
@@ -1305,7 +1041,7 @@ package body Asis.Expressions is
       end if;
 
       if Is_Pragma_Actual_Name (N, Rec) and then not Node_Valid (Rec.Sem_Def) then
-         Raise_Inappropriate ("Asis.Expressions.Corresponding_Name_Definition_List");
+         Raise_Inappropriate_Element ("Asis.Expressions.Corresponding_Name_Definition_List");
       end if;
 
       if Is_Dispatching_Call_Name (N, Rec) then
@@ -1341,7 +1077,7 @@ package body Asis.Expressions is
          if Node_Valid (Par) and then Get_Node (Par).Elem_Kind = A_Defining_Name then
             Par := Get_Node (Par).Parent;
          end if;
-         return Safe_Elem (Par);
+         return Make_Elem (Par);
       end;
    end Corresponding_Name_Declaration;
 
@@ -1361,9 +1097,9 @@ package body Asis.Expressions is
             | A_Selected_Component
             | A_Slice
          =>
-            return Safe_Elem (Rec.C1);
+            return Make_Elem (Rec.C1);
          when others =>
-            Raise_Inappropriate ("Asis.Expressions.Prefix");
+            Raise_Inappropriate_Element ("Asis.Expressions.Prefix");
       end case;
    end Prefix;
 
@@ -1378,9 +1114,9 @@ package body Asis.Expressions is
         Fetch_Expression (Expression, "Asis.Expressions.Index_Expressions");
    begin
       if Rec.Expr_Kind /= An_Indexed_Component then
-         Raise_Inappropriate ("Asis.Expressions.Index_Expressions");
+         Raise_Inappropriate_Element ("Asis.Expressions.Index_Expressions");
       end if;
-      return Safe_List (Rec.L1);
+      return List_To_Elems (Rec.L1);
    end Index_Expressions;
 
    -- =========================================================================
@@ -1394,9 +1130,9 @@ package body Asis.Expressions is
         Fetch_Expression (Expression, "Asis.Expressions.Slice_Range");
    begin
       if Rec.Expr_Kind /= A_Slice then
-         Raise_Inappropriate ("Asis.Expressions.Slice_Range");
+         Raise_Inappropriate_Element ("Asis.Expressions.Slice_Range");
       end if;
-      return Safe_Elem (Rec.C2);
+      return Make_Elem (Rec.C2);
    end Slice_Range;
 
    -- =========================================================================
@@ -1410,9 +1146,9 @@ package body Asis.Expressions is
         Fetch_Expression (Expression, "Asis.Expressions.Selector");
    begin
       if Rec.Expr_Kind /= A_Selected_Component then
-         Raise_Inappropriate ("Asis.Expressions.Selector");
+         Raise_Inappropriate_Element ("Asis.Expressions.Selector");
       end if;
-      return Safe_Elem (Rec.C2);
+      return Make_Elem (Rec.C2);
    end Selector;
 
    -- =========================================================================
@@ -1427,9 +1163,9 @@ package body Asis.Expressions is
         Fetch_Expression (Expression, "Asis.Expressions.Attribute_Designator_Identifier");
    begin
       if Rec.Expr_Kind /= An_Attribute_Reference then
-         Raise_Inappropriate ("Asis.Expressions.Attribute_Designator_Identifier");
+         Raise_Inappropriate_Element ("Asis.Expressions.Attribute_Designator_Identifier");
       end if;
-      return Safe_Elem (Rec.C2);
+      return Make_Elem (Rec.C2);
    end Attribute_Designator_Identifier;
 
    -- =========================================================================
@@ -1444,7 +1180,7 @@ package body Asis.Expressions is
         Fetch_Expression (Expression, "Asis.Expressions.Attribute_Designator_Expressions");
    begin
       if Rec.Expr_Kind /= An_Attribute_Reference then
-         Raise_Inappropriate ("Asis.Expressions.Attribute_Designator_Expressions");
+         Raise_Inappropriate_Element ("Asis.Expressions.Attribute_Designator_Expressions");
       end if;
 
       case Rec.Attr_Kind is
@@ -1455,9 +1191,9 @@ package body Asis.Expressions is
             | An_Implementation_Defined_Attribute
             | An_Unknown_Attribute
          =>
-            return Safe_List (Rec.L1);
+            return List_To_Elems (Rec.L1);
          when others =>
-            Raise_Inappropriate ("Asis.Expressions.Attribute_Designator_Expressions");
+            Raise_Inappropriate_Element ("Asis.Expressions.Attribute_Designator_Expressions");
       end case;
    end Attribute_Designator_Expressions;
 
@@ -1476,11 +1212,11 @@ package body Asis.Expressions is
       case Rec.Expr_Kind is
          when A_Record_Aggregate | An_Extension_Aggregate =>
             if not Normalized then
-               return Safe_List (Rec.L1);
+               return List_To_Elems (Rec.L1);
             end if;
             return Build_Normalized_Record_Assocs (Elem_Node (Expression));
          when others =>
-            Raise_Inappropriate ("Asis.Expressions.Record_Component_Associations");
+            Raise_Inappropriate_Element ("Asis.Expressions.Record_Component_Associations");
       end case;
    end Record_Component_Associations;
 
@@ -1496,9 +1232,9 @@ package body Asis.Expressions is
         Fetch_Expression (Expression, "Asis.Expressions.Extension_Aggregate_Expression");
    begin
       if Rec.Expr_Kind /= An_Extension_Aggregate then
-         Raise_Inappropriate ("Asis.Expressions.Extension_Aggregate_Expression");
+         Raise_Inappropriate_Element ("Asis.Expressions.Extension_Aggregate_Expression");
       end if;
-      return Safe_Elem (Rec.C1);
+      return Make_Elem (Rec.C1);
    end Extension_Aggregate_Expression;
 
    -- =========================================================================
@@ -1514,9 +1250,9 @@ package body Asis.Expressions is
    begin
       case Rec.Expr_Kind is
          when A_Positional_Array_Aggregate | A_Named_Array_Aggregate =>
-            return Safe_List (Rec.L1);
+            return List_To_Elems (Rec.L1);
          when others =>
-            Raise_Inappropriate ("Asis.Expressions.Array_Component_Associations");
+            Raise_Inappropriate_Element ("Asis.Expressions.Array_Component_Associations");
       end case;
    end Array_Component_Associations;
 
@@ -1532,9 +1268,9 @@ package body Asis.Expressions is
         Fetch_Association (Association, "Asis.Expressions.Array_Component_Choices");
    begin
       if Rec.Assoc_Kind /= An_Array_Component_Association then
-         Raise_Inappropriate ("Asis.Expressions.Array_Component_Choices");
+         Raise_Inappropriate_Element ("Asis.Expressions.Array_Component_Choices");
       end if;
-      return Safe_List (Rec.L1);
+      return List_To_Elems (Rec.L1);
    end Array_Component_Choices;
 
    -- =========================================================================
@@ -1549,9 +1285,9 @@ package body Asis.Expressions is
         Fetch_Association (Association, "Asis.Expressions.Record_Component_Choices");
    begin
       if Rec.Assoc_Kind /= A_Record_Component_Association then
-         Raise_Inappropriate ("Asis.Expressions.Record_Component_Choices");
+         Raise_Inappropriate_Element ("Asis.Expressions.Record_Component_Choices");
       end if;
-      return Safe_List (Rec.L1);
+      return List_To_Elems (Rec.L1);
    end Record_Component_Choices;
 
    -- =========================================================================
@@ -1566,9 +1302,9 @@ package body Asis.Expressions is
    begin
       case Rec.Assoc_Kind is
          when A_Record_Component_Association | An_Array_Component_Association =>
-            return Safe_Elem (Rec.C2);
+            return Make_Elem (Rec.C2);
          when others =>
-            Raise_Inappropriate ("Asis.Expressions.Component_Expression");
+            Raise_Inappropriate_Element ("Asis.Expressions.Component_Expression");
       end case;
    end Component_Expression;
 
@@ -1587,9 +1323,9 @@ package body Asis.Expressions is
             | A_Generic_Association
             | A_Pragma_Argument_Association
          =>
-            return Safe_Elem (Rec.C1);
+            return Make_Elem (Rec.C1);
          when others =>
-            Raise_Inappropriate ("Asis.Expressions.Formal_Parameter");
+            Raise_Inappropriate_Element ("Asis.Expressions.Formal_Parameter");
       end case;
    end Formal_Parameter;
 
@@ -1608,9 +1344,9 @@ package body Asis.Expressions is
             | A_Generic_Association
             | A_Pragma_Argument_Association
          =>
-            return Safe_Elem (Rec.C2);
+            return Make_Elem (Rec.C2);
          when others =>
-            Raise_Inappropriate ("Asis.Expressions.Actual_Parameter");
+            Raise_Inappropriate_Element ("Asis.Expressions.Actual_Parameter");
       end case;
    end Actual_Parameter;
 
@@ -1626,9 +1362,9 @@ package body Asis.Expressions is
         Fetch_Association (Association, "Asis.Expressions.Discriminant_Selector_Names");
    begin
       if Rec.Assoc_Kind /= A_Discriminant_Association then
-         Raise_Inappropriate ("Asis.Expressions.Discriminant_Selector_Names");
+         Raise_Inappropriate_Element ("Asis.Expressions.Discriminant_Selector_Names");
       end if;
-      return Safe_List (Rec.L1);
+      return List_To_Elems (Rec.L1);
    end Discriminant_Selector_Names;
 
    -- =========================================================================
@@ -1643,9 +1379,9 @@ package body Asis.Expressions is
         Fetch_Association (Association, "Asis.Expressions.Discriminant_Expression");
    begin
       if Rec.Assoc_Kind /= A_Discriminant_Association then
-         Raise_Inappropriate ("Asis.Expressions.Discriminant_Expression");
+         Raise_Inappropriate_Element ("Asis.Expressions.Discriminant_Expression");
       end if;
-      return Safe_Elem (Rec.C2);
+      return Make_Elem (Rec.C2);
    end Discriminant_Expression;
 
    -- =========================================================================
@@ -1717,9 +1453,9 @@ package body Asis.Expressions is
         Fetch_Expression (Expression, "Asis.Expressions.Expression_Parenthesized");
    begin
       if Rec.Expr_Kind /= A_Parenthesized_Expression then
-         Raise_Inappropriate ("Asis.Expressions.Expression_Parenthesized");
+         Raise_Inappropriate_Element ("Asis.Expressions.Expression_Parenthesized");
       end if;
-      return Safe_Elem (Rec.C1);
+      return Make_Elem (Rec.C1);
    end Expression_Parenthesized;
 
    -- =========================================================================
@@ -1755,9 +1491,9 @@ package body Asis.Expressions is
         Fetch_Expression (Expression, "Asis.Expressions.Corresponding_Called_Function");
    begin
       if Rec.Expr_Kind /= A_Function_Call then
-         Raise_Inappropriate ("Asis.Expressions.Corresponding_Called_Function");
+         Raise_Inappropriate_Element ("Asis.Expressions.Corresponding_Called_Function");
       end if;
-      return Safe_Elem (Resolve_Called_Function_Node (Rec));
+      return Make_Elem (Resolve_Called_Function_Node (Rec));
    end Corresponding_Called_Function;
 
    -- =========================================================================
@@ -1772,25 +1508,26 @@ package body Asis.Expressions is
         Fetch_Expression (Expression, "Asis.Expressions.Function_Call_Parameters");
    begin
       if Rec.Expr_Kind /= A_Function_Call then
-         Raise_Inappropriate ("Asis.Expressions.Function_Call_Parameters");
+         Raise_Inappropriate_Element ("Asis.Expressions.Function_Call_Parameters");
       end if;
 
       if not Normalized then
-         return Safe_List (Rec.L1);
+         return List_To_Elems (Rec.L1);
       end if;
 
       if Node_Valid (Rec.C1)
         and then Get_Node (Rec.C1).Elem_Kind = An_Expression
         and then Get_Node (Rec.C1).Expr_Kind = An_Attribute_Reference
       then
-         Raise_Inappropriate ("Asis.Expressions.Function_Call_Parameters");
+         Raise_Inappropriate_Element ("Asis.Expressions.Function_Call_Parameters");
       end if;
 
       if Rec.Is_Dispatching_Call then
          return Nil_Element_List;
       end if;
 
-      return Build_Normalized_Func_Params (Elem_Node (Expression));
+      return Build_Normalized_Call_Params
+        (Elem_Node (Expression), Resolve_Called_Function_Node (Rec));
    end Function_Call_Parameters;
 
    -- =========================================================================
@@ -1807,9 +1544,9 @@ package body Asis.Expressions is
    begin
       case Rec.Expr_Kind is
          when An_And_Then_Short_Circuit | An_Or_Else_Short_Circuit =>
-            return Safe_Elem (Rec.C1);
+            return Make_Elem (Rec.C1);
          when others =>
-            Raise_Inappropriate
+            Raise_Inappropriate_Element
               ("Asis.Expressions.Short_Circuit_Operation_Left_Expression");
       end case;
    end Short_Circuit_Operation_Left_Expression;
@@ -1828,9 +1565,9 @@ package body Asis.Expressions is
    begin
       case Rec.Expr_Kind is
          when An_And_Then_Short_Circuit | An_Or_Else_Short_Circuit =>
-            return Safe_Elem (Rec.C2);
+            return Make_Elem (Rec.C2);
          when others =>
-            Raise_Inappropriate
+            Raise_Inappropriate_Element
               ("Asis.Expressions.Short_Circuit_Operation_Right_Expression");
       end case;
    end Short_Circuit_Operation_Right_Expression;
@@ -1851,9 +1588,9 @@ package body Asis.Expressions is
             | An_In_Type_Membership_Test
             | A_Not_In_Type_Membership_Test
          =>
-            return Safe_Elem (Rec.C1);
+            return Make_Elem (Rec.C1);
          when others =>
-            Raise_Inappropriate ("Asis.Expressions.Membership_Test_Expression");
+            Raise_Inappropriate_Element ("Asis.Expressions.Membership_Test_Expression");
       end case;
    end Membership_Test_Expression;
 
@@ -1870,9 +1607,9 @@ package body Asis.Expressions is
    begin
       case Rec.Expr_Kind is
          when An_In_Range_Membership_Test | A_Not_In_Range_Membership_Test =>
-            return Safe_Elem (Rec.C2);
+            return Make_Elem (Rec.C2);
          when others =>
-            Raise_Inappropriate ("Asis.Expressions.Membership_Test_Range");
+            Raise_Inappropriate_Element ("Asis.Expressions.Membership_Test_Range");
       end case;
    end Membership_Test_Range;
 
@@ -1889,9 +1626,9 @@ package body Asis.Expressions is
    begin
       case Rec.Expr_Kind is
          when An_In_Type_Membership_Test | A_Not_In_Type_Membership_Test =>
-            return Safe_Elem (Rec.C2);
+            return Make_Elem (Rec.C2);
          when others =>
-            Raise_Inappropriate ("Asis.Expressions.Membership_Test_Subtype_Mark");
+            Raise_Inappropriate_Element ("Asis.Expressions.Membership_Test_Subtype_Mark");
       end case;
    end Membership_Test_Subtype_Mark;
 
@@ -1909,9 +1646,9 @@ package body Asis.Expressions is
    begin
       case Rec.Expr_Kind is
          when A_Type_Conversion | A_Qualified_Expression =>
-            return Safe_Elem (Rec.C1);
+            return Make_Elem (Rec.C1);
          when others =>
-            Raise_Inappropriate
+            Raise_Inappropriate_Element
               ("Asis.Expressions.Converted_Or_Qualified_Subtype_Mark");
       end case;
    end Converted_Or_Qualified_Subtype_Mark;
@@ -1930,9 +1667,9 @@ package body Asis.Expressions is
    begin
       case Rec.Expr_Kind is
          when A_Type_Conversion | A_Qualified_Expression =>
-            return Safe_Elem (Rec.C2);
+            return Make_Elem (Rec.C2);
          when others =>
-            Raise_Inappropriate
+            Raise_Inappropriate_Element
               ("Asis.Expressions.Converted_Or_Qualified_Expression");
       end case;
    end Converted_Or_Qualified_Expression;
@@ -1948,9 +1685,9 @@ package body Asis.Expressions is
         Fetch_Expression (Expression, "Asis.Expressions.Allocator_Subtype_Indication");
    begin
       if Rec.Expr_Kind /= An_Allocation_From_Subtype then
-         Raise_Inappropriate ("Asis.Expressions.Allocator_Subtype_Indication");
+         Raise_Inappropriate_Element ("Asis.Expressions.Allocator_Subtype_Indication");
       end if;
-      return Safe_Elem (Rec.C1);
+      return Make_Elem (Rec.C1);
    end Allocator_Subtype_Indication;
 
    -- =========================================================================
@@ -1964,9 +1701,9 @@ package body Asis.Expressions is
         Fetch_Expression (Expression, "Asis.Expressions.Allocator_Qualified_Expression");
    begin
       if Rec.Expr_Kind /= An_Allocation_From_Qualified_Expression then
-         Raise_Inappropriate ("Asis.Expressions.Allocator_Qualified_Expression");
+         Raise_Inappropriate_Element ("Asis.Expressions.Allocator_Qualified_Expression");
       end if;
-      return Safe_Elem (Rec.C1);
+      return Make_Elem (Rec.C1);
    end Allocator_Qualified_Expression;
 
 end Asis.Expressions;

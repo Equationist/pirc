@@ -14,6 +14,7 @@ with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
 with Interfaces; use Interfaces;
 with A95_Ids; use A95_Ids;
 with A95_Sem;
+with Asis.Store;
 with Pir_Emit;
 
 package A95_CG_State is
@@ -148,6 +149,7 @@ package A95_CG_State is
       Ret_Composite : Boolean := False;
       Ret_Uncon_Arr : Boolean := False;
       Ret_ClassWide : Boolean := False;
+      Ret_By_Ref    : Boolean := False;
       Ret_Type      : Node_Id := Nil_Node_Id;
       Is_C_Import   : Boolean := False;
       Is_C_Export   : Boolean := False;
@@ -353,8 +355,36 @@ package A95_CG_State is
    function Elem_Storage_Align (TI : Type_Info) return Natural;
    function Elem_Storage_Pir_Type (Ctx : in out Context; TI : Type_Info) return String;
 
+   -- Shared AST, type, discriminant & storage-pool helpers
+   function Strip_At (S : String) return String;
+   function Sanitize_Ident (S : String) return String;
+   function Sanitize_Unit_Name (S : String) return String;
+   function Safe_Align (A : Natural) return Positive;
+   function Resolve_Type_Mark (Mark : Node_Id) return Node_Id;
+   function Has_Defaulted_Discriminants (T : Node_Id) return Boolean;
+   function Is_Unconstrained_With_Derived (T : Node_Id) return Boolean;
+   function Type_Has_Tasks (Ctx : in out Context; T : Node_Id) return Boolean;
+   function Type_Has_Controlled_Parts
+     (Ctx   : in out Context;
+      T     : Node_Id;
+      Depth : Natural := 0) return Boolean;
+   function Find_Storage_Pool_Expr (Acc_T : Node_Id) return Node_Id;
+   function Find_Pool_Subp
+     (Ctx           : in out Context;
+      Pool_T        : Node_Id;
+      Subp_Name_Low : String) return Node_Id;
+   procedure Collect_Record_Discs
+     (Rec_Type   : Node_Id;
+      Disc_Defs  : out Asis.Store.Node_Vecs.Vector;
+      Disc_Types : out Asis.Store.Node_Vecs.Vector);
+   function Resolve_Disc_Assoc_Index
+     (Disc_Defs : Asis.Store.Node_Vecs.Vector;
+      Sel_Node  : Node_Id;
+      Pos_Idx   : Positive) return Natural;
+
    -- Tagged type descriptors & vtables
    function Ensure_Tag_Descriptor (Ctx : in out Context; Type_Decl : Node_Id) return String;
+   function Ensure_Latin1_To_Basic_Table (Ctx : in out Context) return String;
 
    -- Symbol mangling & externs
    function Mangle_Name (Ctx : Context; Def_Or_Decl : Node_Id; Prefix : String := "ada") return String;
@@ -388,6 +418,11 @@ package A95_CG_State is
       Ret_Type : String;
       Res_Reg  : out Unbounded_String;
       Nounwind : Boolean := False);
+   procedure Emit_Call_Or_Invoke
+     (Ctx      : in out Context;
+      Func_Sym : String;
+      Args_Str : String;
+      Nounwind : Boolean := False);
    procedure Emit_Indirect_Call_Or_Invoke
      (Ctx      : in out Context;
       Sig_Sym  : String;
@@ -395,6 +430,13 @@ package A95_CG_State is
       Args_Str : String;
       Ret_Type : String;
       Res_Reg  : out Unbounded_String);
+
+   function Emit_Static_Link_To (Ctx : in out Context; Target_Subp : Node_Id) return String;
+   procedure Emit_Guarded_Memset_Zero
+     (Ctx      : in out Context;
+      Dst_Ptr  : String;
+      Byte_Len : String;
+      Align    : Positive := 1);
 
    function Emit_Var_Addr (Ctx : in out Context; V : Var_Info) return String;
    function Emit_Elem_Ptr (Ctx : in out Context; ETI : Type_Info; Base_Ptr : String; Idx_64 : String) return String;

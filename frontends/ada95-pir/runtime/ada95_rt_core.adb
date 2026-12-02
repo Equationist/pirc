@@ -7,7 +7,7 @@ with Ada95_Rt_Sys; use Ada95_Rt_Sys;
 
 package body Ada95_Rt_Core is
 
-   -- Secondary stack chunk layout (48-byte header + payload):
+   -- Secondary stack chunk layout (24-byte header + payload):
    --   off  0: prev_chunk (i64)
    --   off  8: capacity   (i64)
    --   off 16: used       (i64)
@@ -59,9 +59,12 @@ package body Ada95_Rt_Core is
 
    -- Unix epoch (1970-01-01) minus Ada epoch (1901-01-01) in seconds:
    -- 69 years = 17 leap years (1904..1968) -> 69*365 + 17 = 25202 days
+   -- Ada.Calendar span (1901..2099 inclusive): 199*365 + 49 leap days = 72684 days
    ADA_TO_UNIX_DAYS : constant := 25202;
+   MAX_CAL_DAYS     : constant := 72684;
    NS_PER_SEC       : constant := 1_000_000_000;
    NS_PER_DAY       : constant := 86_400 * NS_PER_SEC;
+   MAX_CAL_NS       : constant := MAX_CAL_DAYS * NS_PER_DAY;
 
    function Is_Leap (Y : Integer) return Boolean is
    begin
@@ -108,11 +111,6 @@ package body Ada95_Rt_Core is
       return Img_U64 (Val, Buf);
    end Img_U64_Addr;
 
-   function Img_F64_Addr (Val : Long_Float; Buf : Long_Integer) return Integer is
-   begin
-      return Img_F64 (Val, Buf);
-   end Img_F64_Addr;
-
    function Img_F64_Prec_Addr (Val : Long_Float; Digs : Integer; Buf : Long_Integer) return Integer is
    begin
       return Img_F64_Prec (Val, Digs, Buf);
@@ -122,11 +120,6 @@ package body Ada95_Rt_Core is
    begin
       return Img_Fixed (Val, Aft, Buf);
    end Img_Fixed_Addr;
-
-   function Val_I64_Addr (Ptr_A : Long_Integer; Len : Integer) return Long_Integer is
-   begin
-      return Val_I64 (Ptr_A, Len);
-   end Val_I64_Addr;
 
    function Val_F64_Addr (Ptr_A : Long_Integer; Len : Integer) return Long_Float is
    begin
@@ -188,16 +181,16 @@ package body Ada95_Rt_Core is
       if Cur = 0 then
          return 0;
       end if;
-      return Ada_Pir_Load_I64 (Cur + 16);
+      return Cur + SS_HDR_SIZE + Ada_Pir_Load_I64 (Cur + 16);
    end Ss_Mark;
 
    function Ss_Alloc (Bytes : Long_Integer; Align : Long_Integer) return Long_Integer is
-      Cur   : Long_Integer := Ada_Pir_Tls_Get (TLS_SS_CUR);
-      A     : Long_Integer := Align;
-      Sz    : Long_Integer := Bytes;
-      Cap   : Long_Integer;
-      Used  : Long_Integer;
-      Off   : Long_Integer;
+      Cur    : Long_Integer := Ada_Pir_Tls_Get (TLS_SS_CUR);
+      A      : Long_Integer := Align;
+      Sz     : Long_Integer := Bytes;
+      Cap    : Long_Integer;
+      Used   : Long_Integer;
+      Off    : Long_Integer;
       NChunk : Long_Integer;
    begin
       if A < 8 then
@@ -238,13 +231,41 @@ package body Ada95_Rt_Core is
    end Ss_Alloc;
 
    procedure Ss_Release (Mark : Long_Integer) is
-      Cur : constant Long_Integer := Ada_Pir_Tls_Get (TLS_SS_CUR);
+      Cur  : Long_Integer := Ada_Pir_Tls_Get (TLS_SS_CUR);
+      Prev : Long_Integer;
+      Base : Long_Integer;
+      Cap  : Long_Integer;
    begin
-      if Cur /= 0 and then Mark >= 0 then
-         if Mark <= Ada_Pir_Load_I64 (Cur + 8) then
-            Ada_Pir_Store_I64 (Cur + 16, Mark);
-         end if;
+      if Cur = 0 then
+         return;
       end if;
+      if Mark = 0 then
+         while Cur /= 0 loop
+            Prev := Ada_Pir_Load_I64 (Cur);
+            if Prev = 0 and then Ada_Pir_Load_I64 (Cur + 8) = SS_DEFAULT_CAP then
+               Ada_Pir_Store_I64 (Cur + 16, 0);
+               Ada_Pir_Tls_Set (TLS_SS_CUR, Cur);
+               return;
+            end if;
+            Free (Cur);
+            Cur := Prev;
+         end loop;
+         Ada_Pir_Tls_Set (TLS_SS_CUR, 0);
+         return;
+      end if;
+      while Cur /= 0 loop
+         Base := Cur + SS_HDR_SIZE;
+         Cap  := Ada_Pir_Load_I64 (Cur + 8);
+         if Mark >= Base and then Mark <= Base + Cap then
+            Ada_Pir_Store_I64 (Cur + 16, Mark - Base);
+            Ada_Pir_Tls_Set (TLS_SS_CUR, Cur);
+            return;
+         end if;
+         Prev := Ada_Pir_Load_I64 (Cur);
+         Free (Cur);
+         Cur := Prev;
+      end loop;
+      Ada_Pir_Tls_Set (TLS_SS_CUR, 0);
    end Ss_Release;
 
    -- =========================================================================
@@ -1311,6 +1332,7 @@ package body Ada95_Rt_Core is
 
    function Cal_Time_Of (Year, Month, Day : Integer; Sec_Ns : Long_Integer) return Long_Integer is
       Days : Long_Integer := 0;
+      Res  : Long_Integer;
    begin
       if Year < 1901 or else Year > 2099 or else Month < 1 or else Month > 12
         or else Day < 1 or else Day > Days_In_Month (Year, Month)
@@ -1329,21 +1351,26 @@ package body Ada95_Rt_Core is
          Days := Days + Long_Integer (Days_In_Month (Year, M));
       end loop;
       Days := Days + Long_Integer (Day - 1);
-      return Days * NS_PER_DAY + Sec_Ns;
+      Res  := Days * NS_PER_DAY + Sec_Ns;
+      if Res >= MAX_CAL_NS then
+         Ada_Pir_Raise_Id (EXC_TIME_ERROR);
+      end if;
+      return Res;
    end Cal_Time_Of;
 
    procedure Cal_Split (Date_Ns : Long_Integer; Y_Out, M_Out, D_Out, S_Out : Long_Integer) is
-      Days : Long_Integer := Date_Ns / NS_PER_DAY;
-      Sec  : Long_Integer := Date_Ns rem NS_PER_DAY;
+      Days : Long_Integer;
+      Sec  : Long_Integer;
       Y    : Integer := 1901;
       M    : Integer := 1;
       YD   : Long_Integer;
       MD   : Long_Integer;
    begin
-      if Sec < 0 then
-         Sec := Sec + NS_PER_DAY;
-         Days := Days - 1;
+      if Date_Ns < 0 or else Date_Ns >= MAX_CAL_NS then
+         Ada_Pir_Raise_Id (EXC_TIME_ERROR);
       end if;
+      Days := Date_Ns / NS_PER_DAY;
+      Sec  := Date_Ns rem NS_PER_DAY;
       while Y < 2099 loop
          if Is_Leap (Y) then
             YD := 366;
@@ -1454,6 +1481,22 @@ package body Ada95_Rt_Core is
       Ada_Pir_Call_Finalizer (Fn, Obj);
    end Invoke_Finalizer;
 
+   procedure Unlink_Fin_List (Scope_Mark : Long_Integer) is
+      NextL : constant Long_Integer := Ada_Pir_Load_I64 (Scope_Mark);
+      PrevL : constant Long_Integer := Ada_Pir_Load_I64 (Scope_Mark + 8);
+   begin
+      if PrevL /= 0 then
+         Ada_Pir_Store_I64 (PrevL, NextL);
+      elsif Ada_Pir_Tls_Get (TLS_FIN_HEAD) = Scope_Mark then
+         Ada_Pir_Tls_Set (TLS_FIN_HEAD, NextL);
+      end if;
+      if NextL /= 0 then
+         Ada_Pir_Store_I64 (NextL + 8, PrevL);
+      end if;
+      Ada_Pir_Store_I64 (Scope_Mark, Ada_Pir_Tls_Get (TLS_FIN_FREE));
+      Ada_Pir_Tls_Set (TLS_FIN_FREE, Scope_Mark);
+   end Unlink_Fin_List;
+
    -- Slow path for Fin_Leave when at least one controlled object is registered.
    -- Separated from Fin_Leave so empty-scope unwinding keeps a tiny leaf-sized
    -- stack frame (cannot double-fault during stack-overflow unwinding) and never
@@ -1466,8 +1509,6 @@ package body Ada95_Rt_Core is
       Nxt       : Long_Integer;
       Obj       : Long_Integer;
       Fn        : Long_Integer;
-      PrevL     : Long_Integer;
-      NextL     : Long_Integer;
       Prev_D    : Long_Integer;
       Had_Exc   : Boolean := False;
    begin
@@ -1498,19 +1539,7 @@ package body Ada95_Rt_Core is
          Cur := Ada_Pir_Load_I64 (Scope_Mark + 16);
       end loop;
 
-      NextL := Ada_Pir_Load_I64 (Scope_Mark);
-      PrevL := Ada_Pir_Load_I64 (Scope_Mark + 8);
-      if PrevL /= 0 then
-         Ada_Pir_Store_I64 (PrevL, NextL);
-      elsif Ada_Pir_Tls_Get (TLS_FIN_HEAD) = Scope_Mark then
-         Ada_Pir_Tls_Set (TLS_FIN_HEAD, NextL);
-      end if;
-      if NextL /= 0 then
-         Ada_Pir_Store_I64 (NextL + 8, PrevL);
-      end if;
-      Ada_Pir_Store_I64 (Scope_Mark, Ada_Pir_Tls_Get (TLS_FIN_FREE));
-      Ada_Pir_Tls_Set (TLS_FIN_FREE, Scope_Mark);
-
+      Unlink_Fin_List (Scope_Mark);
       Ada_Pir_Tls_Set (TLS_ABORT_DEFER, Prev_D);
 
       if Had_Exc then
@@ -1523,8 +1552,6 @@ package body Ada95_Rt_Core is
    end Fin_Leave_Run;
 
    procedure Fin_Leave (Scope_Mark : Long_Integer) is
-      PrevL : Long_Integer;
-      NextL : Long_Integer;
    begin
       if Scope_Mark = 0 then
          return;
@@ -1533,18 +1560,7 @@ package body Ada95_Rt_Core is
          Fin_Leave_Run (Scope_Mark);
          return;
       end if;
-      NextL := Ada_Pir_Load_I64 (Scope_Mark);
-      PrevL := Ada_Pir_Load_I64 (Scope_Mark + 8);
-      if PrevL /= 0 then
-         Ada_Pir_Store_I64 (PrevL, NextL);
-      elsif Ada_Pir_Tls_Get (TLS_FIN_HEAD) = Scope_Mark then
-         Ada_Pir_Tls_Set (TLS_FIN_HEAD, NextL);
-      end if;
-      if NextL /= 0 then
-         Ada_Pir_Store_I64 (NextL + 8, PrevL);
-      end if;
-      Ada_Pir_Store_I64 (Scope_Mark, Ada_Pir_Tls_Get (TLS_FIN_FREE));
-      Ada_Pir_Tls_Set (TLS_FIN_FREE, Scope_Mark);
+      Unlink_Fin_List (Scope_Mark);
    end Fin_Leave;
 
    -- =========================================================================

@@ -134,7 +134,14 @@ package body A95_Sem.Scopes is
                case Rec.Decl_Kind is
                   when A_Package_Renaming_Declaration
                      | A_Generic_Package_Renaming_Declaration =>
-                     if Node_Valid (Rec.Sem_Decl) and then Rec.Sem_Decl /= Cur then
+                     if Rec.Is_Part_Of_Instance
+                       and then not Node_Valid (Rec.C2)
+                       and then (S.Vis_Syms.Contains (Cur)
+                                 or else S.Priv_Syms.Contains (Cur)
+                                 or else S.All_Syms.Contains (Cur))
+                     then
+                        exit;
+                     elsif Node_Valid (Rec.Sem_Decl) and then Rec.Sem_Decl /= Cur then
                         Cur := Rec.Sem_Decl;
                      elsif Node_Valid (Rec.C2)
                        and then Node_Valid (Get_Node (Rec.C2).Sem_Decl)
@@ -145,7 +152,9 @@ package body A95_Sem.Scopes is
                         exit;
                      end if;
 
-                  when A_Package_Instantiation =>
+                  when A_Package_Instantiation
+                     | A_Formal_Package_Declaration
+                     | A_Formal_Package_Declaration_With_Box =>
                      if S.Vis_Syms.Contains (Cur)
                        or else S.Priv_Syms.Contains (Cur)
                        or else S.All_Syms.Contains (Cur)
@@ -153,6 +162,8 @@ package body A95_Sem.Scopes is
                         exit;
                      elsif Node_Valid (Rec.Sem_Extra) and then Rec.Sem_Extra /= Cur then
                         Cur := Rec.Sem_Extra;
+                     elsif Node_Valid (Rec.Sem_Decl) and then Rec.Sem_Decl /= Cur then
+                        Cur := Rec.Sem_Decl;
                      elsif Node_Valid (Rec.Sem_Body) and then Rec.Sem_Body /= Cur then
                         Cur := Rec.Sem_Body;
                      else
@@ -1016,6 +1027,52 @@ package body A95_Sem.Scopes is
       end if;
    end Add_Owner_Sym;
 
+   procedure Copy_Owner_Syms
+     (S         : in out Sem_Context;
+      Src_Owner : Node_Id;
+      Dst_Owner : Node_Id;
+      Copy_Priv : Boolean := False)
+   is
+      Pos : Owner_Sym_Maps.Cursor;
+   begin
+      if not Node_Valid (Src_Owner) or else not Node_Valid (Dst_Owner)
+        or else Src_Owner = Dst_Owner
+      then
+         return;
+      end if;
+
+      Pos := S.Vis_Syms.Find (Src_Owner);
+      if Owner_Sym_Maps.Has_Element (Pos) then
+         S.Vis_Syms.Include (Dst_Owner, Owner_Sym_Maps.Element (Pos));
+      end if;
+
+      if Copy_Priv then
+         Pos := S.Priv_Syms.Find (Src_Owner);
+         if Owner_Sym_Maps.Has_Element (Pos) then
+            S.Priv_Syms.Include (Dst_Owner, Owner_Sym_Maps.Element (Pos));
+         end if;
+         Pos := S.All_Syms.Find (Src_Owner);
+         if Owner_Sym_Maps.Has_Element (Pos) then
+            S.All_Syms.Include (Dst_Owner, Owner_Sym_Maps.Element (Pos));
+         end if;
+      end if;
+   end Copy_Owner_Syms;
+
+   function Already_In_Current_Scope
+     (S        : Sem_Context;
+      Def_Name : Node_Id) return Boolean
+   is
+      Existing : constant Node_Vecs.Vector :=
+        Lookup_Current_Scope (S, Def_Simple_Key (Def_Name));
+   begin
+      for E of Existing loop
+         if E = Def_Name then
+            return True;
+         end if;
+      end loop;
+      return False;
+   end Already_In_Current_Scope;
+
    procedure Open_Owner_Symbols
      (S            : in out Sem_Context;
       Owner        : Node_Id;
@@ -1137,7 +1194,8 @@ package body A95_Sem.Scopes is
             if (Sc.Owner_Node = Target
                 or else (Node_Valid (Sc.Owner_Node)
                          and then Resolve_Owner (S, Sc.Owner_Node) = Target))
-              and then Sc.Kind in SK_Package_Priv | SK_Package_Body | SK_Protected | SK_Task
+              and then (Sc.Kind in SK_Package_Priv | SK_Package_Body | SK_Protected | SK_Task
+                        or else (S.In_Private_Part and then Sc.Kind = SK_Generic))
             then
                return True;
             end if;
@@ -1252,7 +1310,7 @@ package body A95_Sem.Scopes is
             if S.In_Private_Part then
                for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
                   if S.Scopes.Element (I).Owner_Node = Cur_URec.Unit_Decl
-                    and then S.Scopes.Element (I).Kind = SK_Package_Priv
+                    and then S.Scopes.Element (I).Kind in SK_Package_Priv | SK_Generic
                   then
                      return True;
                   end if;
@@ -1466,8 +1524,11 @@ package body A95_Sem.Scopes is
            ORec.Elem_Kind = A_Declaration
            and then ORec.Decl_Kind in
              A_Package_Declaration
+             | A_Package_Renaming_Declaration
              | A_Generic_Package_Declaration
              | A_Package_Instantiation
+             | A_Formal_Package_Declaration
+             | A_Formal_Package_Declaration_With_Box
              | A_Package_Body_Declaration
              | A_Task_Type_Declaration
              | A_Single_Task_Declaration
@@ -1543,8 +1604,9 @@ package body A95_Sem.Scopes is
       Result       : Node_Vecs.Vector;
       Key          : Name_Id;
       Is_Op_Name   : Boolean;
-      Has_Direct   : Boolean := False;
-      Direct_Count : Natural := 0;
+      Has_Direct             : Boolean := False;
+      Has_Enclosing_Non_Over : Boolean := False;
+      Direct_Count           : Natural := 0;
 
       -- RM 8.6(17): Within a generic subprogram body (or its instantiation), its
       -- own name denotes the current instance (an overloadable subprogram).
@@ -1677,7 +1739,10 @@ package body A95_Sem.Scopes is
                               Result.Append (Found.First_Element);
                               return Result;
                            else
-                              -- Inner overloadable hides outer non-overloadable (RM 8.3(12))
+                              -- Inner overloadable hides outer non-overloadable (RM 8.3(12)),
+                              -- and enclosing non-overloadable homograph suppresses use-visible
+                              -- declarations (RM 8.4(10)).
+                              Has_Enclosing_Non_Over := True;
                               exit;
                            end if;
                         else
@@ -1756,52 +1821,54 @@ package body A95_Sem.Scopes is
       -- ======================================================================
       -- Pass 2: Use-package clauses (RM 8.4(8-11))
       -- ======================================================================
-      declare
-         Use_Cands    : Node_Vecs.Vector;
-         Has_Non_Over : Boolean := False;
-      begin
-         for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
-            declare
-               UPkgs : constant Node_Vecs.Vector := S.Scopes.Element (I).Used_Pkgs;
-            begin
-               for Pkg of UPkgs loop
-                  declare
-                     Matches : constant Node_Vecs.Vector :=
-                       Lookup_Selected (S, Pkg, Key, Include_Priv => False);
-                  begin
-                     for Cand of Matches loop
-                        if not Contains_Node (Use_Cands, Cand) then
-                           Use_Cands.Append (Cand);
-                           if not Is_Overloadable_In_Ctx (Cand) then
-                              Has_Non_Over := True;
+      if not Has_Enclosing_Non_Over then
+         declare
+            Use_Cands    : Node_Vecs.Vector;
+            Has_Non_Over : Boolean := False;
+         begin
+            for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+               declare
+                  UPkgs : constant Node_Vecs.Vector := S.Scopes.Element (I).Used_Pkgs;
+               begin
+                  for Pkg of UPkgs loop
+                     declare
+                        Matches : constant Node_Vecs.Vector :=
+                          Lookup_Selected (S, Pkg, Key, Include_Priv => False);
+                     begin
+                        for Cand of Matches loop
+                           if not Contains_Node (Use_Cands, Cand) then
+                              Use_Cands.Append (Cand);
+                              if not Is_Overloadable_In_Ctx (Cand) then
+                                 Has_Non_Over := True;
+                              end if;
                            end if;
-                        end if;
-                     end loop;
-                  end;
-               end loop;
-            end;
-         end loop;
+                        end loop;
+                     end;
+                  end loop;
+               end;
+            end loop;
 
-         if not Use_Cands.Is_Empty then
-            if Has_Non_Over then
-               -- RM 8.4(10-11):
-               -- If any directly visible declaration exists, or if 2+ distinct potentially
-               -- use-visible declarations exist with at least one non-overloadable,
-               -- none of them is made use-visible.
-               if not Has_Direct and then Natural (Use_Cands.Length) = 1 then
-                  Result.Append (Use_Cands.First_Element);
-               end if;
-            else
-               -- All potentially use-visible declarations are overloadable:
-               -- include each one not hidden by a directly visible homograph (RM 8.4(10)).
-               for Cand of Use_Cands loop
-                  if not Hidden_By_Direct (Cand, Direct_Count) then
-                     Result.Append (Cand);
+            if not Use_Cands.Is_Empty then
+               if Has_Non_Over then
+                  -- RM 8.4(10-11):
+                  -- If any directly visible declaration exists, or if 2+ distinct potentially
+                  -- use-visible declarations exist with at least one non-overloadable,
+                  -- none of them is made use-visible.
+                  if not Has_Direct and then Natural (Use_Cands.Length) = 1 then
+                     Result.Append (Use_Cands.First_Element);
                   end if;
-               end loop;
+               else
+                  -- All potentially use-visible declarations are overloadable:
+                  -- include each one not hidden by a directly visible homograph (RM 8.4(10)).
+                  for Cand of Use_Cands loop
+                     if not Hidden_By_Direct (Cand, Direct_Count) then
+                        Result.Append (Cand);
+                     end if;
+                  end loop;
+               end if;
             end if;
-         end if;
-      end;
+         end;
+      end if;
 
       -- ======================================================================
       -- Pass 3: Use-type clauses for primitive operators (RM 8.4(8-9))

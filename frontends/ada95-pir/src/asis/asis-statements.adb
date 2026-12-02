@@ -3,11 +3,7 @@
 --
 -- ISO/IEC 15291:1999 ASIS 2.0 implementation: Asis.Statements.
 
-with Ada.Containers.Vectors;
 with A95_Ids;             use A95_Ids;
-with Asis.Errors;
-with Asis.Exceptions;
-with Asis.Implementation;
 with Asis.Store;          use Asis.Store;
 
 package body Asis.Statements is
@@ -16,28 +12,18 @@ package body Asis.Statements is
    -- Internal Helpers
    -- =========================================================================
 
-   procedure Raise_Inappropriate (Query : Wide_String) with No_Return;
-
-   procedure Raise_Inappropriate (Query : Wide_String) is
-   begin
-      Asis.Implementation.Set_Status
-        (Status    => Asis.Errors.Value_Error,
-         Diagnosis => Query & ": inappropriate element");
-      raise Asis.Exceptions.ASIS_Inappropriate_Element;
-   end Raise_Inappropriate;
-
    function Fetch_Statement (E : Asis.Element; Query : Wide_String) return Node_Rec is
       N : constant Node_Id := Elem_Node (E);
    begin
       if not Node_Valid (N) then
-         Raise_Inappropriate (Query);
+         Raise_Inappropriate_Element (Query);
       end if;
 
       declare
          Rec : constant Node_Rec := Get_Node (N);
       begin
          if Rec.Elem_Kind /= A_Statement or else Rec.Stmt_Kind = Not_A_Statement then
-            Raise_Inappropriate (Query);
+            Raise_Inappropriate_Element (Query);
          end if;
          return Rec;
       end;
@@ -47,14 +33,14 @@ package body Asis.Statements is
       N : constant Node_Id := Elem_Node (E);
    begin
       if not Node_Valid (N) then
-         Raise_Inappropriate (Query);
+         Raise_Inappropriate_Element (Query);
       end if;
 
       declare
          Rec : constant Node_Rec := Get_Node (N);
       begin
          if Rec.Elem_Kind /= A_Path or else Rec.Path_Kind = Not_A_Path then
-            Raise_Inappropriate (Query);
+            Raise_Inappropriate_Element (Query);
          end if;
          return Rec;
       end;
@@ -64,74 +50,18 @@ package body Asis.Statements is
       N : constant Node_Id := Elem_Node (E);
    begin
       if not Node_Valid (N) then
-         Raise_Inappropriate (Query);
+         Raise_Inappropriate_Element (Query);
       end if;
 
       declare
          Rec : constant Node_Rec := Get_Node (N);
       begin
          if Rec.Elem_Kind /= An_Exception_Handler then
-            Raise_Inappropriate (Query);
+            Raise_Inappropriate_Element (Query);
          end if;
          return Rec;
       end;
    end Fetch_Handler;
-
-   function Safe_Elem (N : Node_Id) return Element is
-   begin
-      if not Node_Valid (N) then
-         return Nil_Element;
-      end if;
-      return Make_Elem (N);
-   end Safe_Elem;
-
-   function Safe_List (S : List_Slice) return Element_List is
-   begin
-      if List_Length (S) = 0 then
-         return Nil_Element_List;
-      end if;
-      return List_To_Elems (S);
-   end Safe_List;
-
-   function Filter_List
-     (S               : List_Slice;
-      Include_Pragmas : Boolean) return Element_List
-   is
-      Len : constant Natural := List_Length (S);
-   begin
-      if Len = 0 then
-         return Nil_Element_List;
-      end if;
-
-      if Include_Pragmas then
-         return List_To_Elems (S);
-      end if;
-
-      declare
-         V : Node_Vecs.Vector;
-      begin
-         for I in 1 .. Len loop
-            declare
-               Item : constant Node_Id := List_Item (S, I);
-            begin
-               if Node_Valid (Item)
-                 and then Get_Node (Item).Elem_Kind /= A_Pragma
-               then
-                  V.Append (Item);
-               end if;
-            end;
-         end loop;
-         if V.Is_Empty then
-            return Nil_Element_List;
-         end if;
-         return Vec_To_Elems (V);
-      end;
-   end Filter_List;
-
-   function Is_Ident_Char (C : Character) return Boolean is
-   begin
-      return C in 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_';
-   end Is_Ident_Char;
 
    function Contains_Word (Text : String; Lower_Word : String) return Boolean is
       Low : constant String := To_Lower (Text);
@@ -157,23 +87,6 @@ package body Asis.Statements is
       end loop;
       return False;
    end Contains_Word;
-
-   function Strip_Line_Comment (S : String) return String is
-      In_Str : Boolean := False;
-      I      : Positive := S'First;
-   begin
-      while I <= S'Last loop
-         if S (I) = '"' then
-            In_Str := not In_Str;
-         elsif not In_Str and then S (I) = '-'
-           and then I < S'Last and then S (I + 1) = '-'
-         then
-            return S (S'First .. I - 1);
-         end if;
-         I := I + 1;
-      end loop;
-      return S;
-   end Strip_Line_Comment;
 
    function Rightmost_Name_Node (N : Node_Id) return Node_Id is
       Cur : Node_Id := N;
@@ -221,32 +134,6 @@ package body Asis.Statements is
            | A_Generic_Procedure_Declaration;
       end;
    end Is_Callable_Stmt_Decl;
-
-   function Resolve_Decl_From_Def (Def : Node_Id) return Node_Id is
-   begin
-      if not Node_Valid (Def) then
-         return Nil_Node_Id;
-      end if;
-      declare
-         R : constant Node_Rec := Get_Node (Def);
-      begin
-         if R.Elem_Kind = A_Declaration then
-            return Def;
-         elsif R.Elem_Kind = A_Defining_Name then
-            declare
-               Par : Node_Id := R.Parent;
-            begin
-               if Node_Valid (Par) and then Get_Node (Par).Elem_Kind = A_Defining_Name then
-                  Par := Get_Node (Par).Parent;
-               end if;
-               if Node_Valid (Par) and then Get_Node (Par).Elem_Kind = A_Declaration then
-                  return Par;
-               end if;
-            end;
-         end if;
-      end;
-      return Nil_Node_Id;
-   end Resolve_Decl_From_Def;
 
    function Resolve_Called_Entity_Node (Stmt_Rec : Node_Rec) return Node_Id is
    begin
@@ -476,215 +363,6 @@ package body Asis.Statements is
       return Nil_Node_Id;
    end Find_Label_In_Subtree;
 
-   type Formal_Entry is record
-      Def_Name     : Node_Id := Nil_Node_Id;
-      Default_Expr : Node_Id := Nil_Node_Id;
-   end record;
-
-   package Formal_Vecs is new Ada.Containers.Vectors (Positive, Formal_Entry);
-
-   function Get_Formal_Profile_Slice (Stmt_Rec : Node_Rec) return List_Slice is
-      Decl_N : constant Node_Id := Resolve_Called_Entity_Node (Stmt_Rec);
-   begin
-      if Node_Valid (Decl_N) then
-         declare
-            DR : constant Node_Rec := Get_Node (Decl_N);
-         begin
-            if DR.Decl_Kind = A_Procedure_Instantiation
-              and then Node_Valid (DR.Sem_Extra)
-            then
-               return Get_Node (DR.Sem_Extra).L2;
-            end if;
-            return DR.L2;
-         end;
-      end if;
-
-      --  Access-to-procedure implicit or explicit dereference
-      if Node_Valid (Stmt_Rec.C1) then
-         declare
-            Pref_N : Node_Id := Stmt_Rec.C1;
-         begin
-            if Get_Node (Pref_N).Elem_Kind = An_Expression
-              and then Get_Node (Pref_N).Expr_Kind = An_Explicit_Dereference
-            then
-               Pref_N := Get_Node (Pref_N).C1;
-            end if;
-            if Node_Valid (Pref_N) then
-               declare
-                  Type_N : Node_Id := Get_Node (Pref_N).Sem_Type;
-               begin
-                  if Node_Valid (Type_N)
-                    and then Get_Node (Type_N).Elem_Kind = A_Declaration
-                  then
-                     if Get_Node (Type_N).Decl_Kind = A_Subtype_Declaration
-                       and then Node_Valid (Get_Node (Type_N).Sem_Base_Type)
-                     then
-                        Type_N := Get_Node (Type_N).Sem_Base_Type;
-                     end if;
-                     declare
-                        View_N : constant Node_Id := Get_Node (Type_N).C2;
-                     begin
-                        if Node_Valid (View_N) then
-                           declare
-                              VR : constant Node_Rec := Get_Node (View_N);
-                           begin
-                              if VR.Elem_Kind = A_Definition
-                                and then VR.Def_Kind = A_Type_Definition
-                                and then VR.Type_Kind = An_Access_Type_Definition
-                                and then VR.Access_Type_Kind in Access_To_Subprogram_Definition
-                              then
-                                 return VR.L1;
-                              end if;
-                           end;
-                        end if;
-                     end;
-                  end if;
-               end;
-            end if;
-         end;
-      end if;
-
-      return Empty_Slice;
-   end Get_Formal_Profile_Slice;
-
-   function Build_Normalized_Call_Params (Call_Id : Node_Id) return Element_List is
-      Rec : Node_Rec := Get_Node (Call_Id);
-   begin
-      if List_Length (Rec.L2) > 0 then
-         return List_To_Elems (Rec.L2);
-      end if;
-
-      declare
-         Profile : constant List_Slice := Get_Formal_Profile_Slice (Rec);
-         Formals : Formal_Vecs.Vector;
-      begin
-         for I in 1 .. List_Length (Profile) loop
-            declare
-               P_Node : constant Node_Id := List_Item (Profile, I);
-            begin
-               if Node_Valid (P_Node) then
-                  declare
-                     PR : constant Node_Rec := Get_Node (P_Node);
-                  begin
-                     for J in 1 .. List_Length (PR.L1) loop
-                        Formals.Append
-                          ((Def_Name     => List_Item (PR.L1, J),
-                            Default_Expr => PR.C2));
-                     end loop;
-                  end;
-               end if;
-            end;
-         end loop;
-
-         if Formals.Is_Empty then
-            if List_Length (Rec.L1) = 0 then
-               return Nil_Element_List;
-            end if;
-
-            --  No formal profile resolved: create normalized wrappers around actuals
-            declare
-               Norm_Nodes : Node_Vecs.Vector;
-            begin
-               for I in 1 .. List_Length (Rec.L1) loop
-                  declare
-                     Orig_A : constant Node_Id := List_Item (Rec.L1, I);
-                     ORec   : constant Node_Rec := Get_Node (Orig_A);
-                     N_Id   : constant Node_Id :=
-                       New_Node (Rec.Unit, An_Association, ORec.Span);
-                     N_Rec  : Node_Rec := Get_Node (N_Id);
-                  begin
-                     N_Rec.Parent             := Call_Id;
-                     N_Rec.Assoc_Kind         := A_Parameter_Association;
-                     N_Rec.Is_Normalized      := True;
-                     N_Rec.Is_Part_Of_Implicit := True;
-                     N_Rec.Is_Defaulted_Assoc := False;
-                     N_Rec.C1                 := ORec.C1;
-                     N_Rec.C2                 := ORec.C2;
-                     Set_Node (N_Id, N_Rec);
-                     Norm_Nodes.Append (N_Id);
-                  end;
-               end loop;
-               Rec.L2 := Make_List (Norm_Nodes, Call_Id);
-               Set_Node (Call_Id, Rec);
-               return List_To_Elems (Rec.L2);
-            end;
-         end if;
-
-         --  Match explicit actuals to formals
-         declare
-            Num_F   : constant Natural := Natural (Formals.Length);
-            Matched : array (1 .. Num_F) of Node_Id := (others => Nil_Node_Id);
-            Pos_Idx : Natural := 0;
-         begin
-            for I in 1 .. List_Length (Rec.L1) loop
-               declare
-                  A_Id : constant Node_Id := List_Item (Rec.L1, I);
-                  ARec : constant Node_Rec := Get_Node (A_Id);
-               begin
-                  if not Node_Valid (ARec.C1) then
-                     Pos_Idx := Pos_Idx + 1;
-                     if Pos_Idx <= Num_F then
-                        Matched (Pos_Idx) := ARec.C2;
-                     end if;
-                  else
-                     declare
-                        F_Rec   : constant Node_Rec := Get_Node (ARec.C1);
-                        F_Lower : constant String := To_Lower (Name_Text (F_Rec.Name));
-                     begin
-                        for K in 1 .. Num_F loop
-                           declare
-                              FD : constant Node_Id := Formals.Element (K).Def_Name;
-                           begin
-                              if (Node_Valid (F_Rec.Sem_Def) and then F_Rec.Sem_Def = FD)
-                                or else
-                                (Node_Valid (FD)
-                                 and then To_Lower (Name_Text (Get_Node (FD).Name)) = F_Lower)
-                              then
-                                 Matched (K) := ARec.C2;
-                                 exit;
-                              end if;
-                           end;
-                        end loop;
-                     end;
-                  end if;
-               end;
-            end loop;
-
-            declare
-               Norm_Nodes : Node_Vecs.Vector;
-            begin
-               for K in 1 .. Num_F loop
-                  declare
-                     FE    : constant Formal_Entry := Formals.Element (K);
-                     N_Id  : constant Node_Id :=
-                       New_Node (Rec.Unit, An_Association, Rec.Span);
-                     N_Rec : Node_Rec := Get_Node (N_Id);
-                  begin
-                     N_Rec.Parent              := Call_Id;
-                     N_Rec.Assoc_Kind          := A_Parameter_Association;
-                     N_Rec.Is_Normalized       := True;
-                     N_Rec.Is_Part_Of_Implicit := True;
-                     N_Rec.C1                  := FE.Def_Name;
-                     if Node_Valid (Matched (K)) then
-                        N_Rec.C2                 := Matched (K);
-                        N_Rec.Is_Defaulted_Assoc := False;
-                     else
-                        N_Rec.C2                 := FE.Default_Expr;
-                        N_Rec.Is_Defaulted_Assoc := True;
-                     end if;
-                     Set_Node (N_Id, N_Rec);
-                     Norm_Nodes.Append (N_Id);
-                  end;
-               end loop;
-
-               Rec.L2 := Make_List (Norm_Nodes, Call_Id);
-               Set_Node (Call_Id, Rec);
-               return List_To_Elems (Rec.L2);
-            end;
-         end;
-      end;
-   end Build_Normalized_Call_Params;
-
    -- =========================================================================
    -- 18.1 function Label_Names
    -- =========================================================================
@@ -695,7 +373,7 @@ package body Asis.Statements is
       Rec : constant Node_Rec :=
         Fetch_Statement (Statement, "Asis.Statements.Label_Names");
    begin
-      return Safe_List (Rec.Labels);
+      return List_To_Elems (Rec.Labels);
    end Label_Names;
 
    -- =========================================================================
@@ -709,9 +387,9 @@ package body Asis.Statements is
         Fetch_Statement (Statement, "Asis.Statements.Assignment_Variable_Name");
    begin
       if Rec.Stmt_Kind /= An_Assignment_Statement then
-         Raise_Inappropriate ("Asis.Statements.Assignment_Variable_Name");
+         Raise_Inappropriate_Element ("Asis.Statements.Assignment_Variable_Name");
       end if;
-      return Safe_Elem (Rec.C1);
+      return Make_Elem (Rec.C1);
    end Assignment_Variable_Name;
 
    -- =========================================================================
@@ -725,9 +403,9 @@ package body Asis.Statements is
         Fetch_Statement (Statement, "Asis.Statements.Assignment_Expression");
    begin
       if Rec.Stmt_Kind /= An_Assignment_Statement then
-         Raise_Inappropriate ("Asis.Statements.Assignment_Expression");
+         Raise_Inappropriate_Element ("Asis.Statements.Assignment_Expression");
       end if;
-      return Safe_Elem (Rec.C2);
+      return Make_Elem (Rec.C2);
    end Assignment_Expression;
 
    -- =========================================================================
@@ -749,9 +427,9 @@ package body Asis.Statements is
             | A_Conditional_Entry_Call_Statement
             | An_Asynchronous_Select_Statement
          =>
-            return Filter_List (Rec.L1, Include_Pragmas);
+            return Filter_List_Elems (Rec.L1, Include_Pragmas);
          when others =>
-            Raise_Inappropriate ("Asis.Statements.Statement_Paths");
+            Raise_Inappropriate_Element ("Asis.Statements.Statement_Paths");
       end case;
    end Statement_Paths;
 
@@ -767,9 +445,9 @@ package body Asis.Statements is
    begin
       case Rec.Path_Kind is
          when An_If_Path | An_Elsif_Path =>
-            return Safe_Elem (Rec.C1);
+            return Make_Elem (Rec.C1);
          when others =>
-            Raise_Inappropriate ("Asis.Statements.Condition_Expression");
+            Raise_Inappropriate_Element ("Asis.Statements.Condition_Expression");
       end case;
    end Condition_Expression;
 
@@ -785,9 +463,9 @@ package body Asis.Statements is
         Fetch_Path (Path, "Asis.Statements.Sequence_Of_Statements");
    begin
       if Rec.Path_Kind = A_Case_Path then
-         return Filter_List (Rec.L2, Include_Pragmas);
+         return Filter_List_Elems (Rec.L2, Include_Pragmas);
       else
-         return Filter_List (Rec.L1, Include_Pragmas);
+         return Filter_List_Elems (Rec.L1, Include_Pragmas);
       end if;
    end Sequence_Of_Statements;
 
@@ -802,9 +480,9 @@ package body Asis.Statements is
         Fetch_Statement (Statement, "Asis.Statements.Case_Expression");
    begin
       if Rec.Stmt_Kind /= A_Case_Statement then
-         Raise_Inappropriate ("Asis.Statements.Case_Expression");
+         Raise_Inappropriate_Element ("Asis.Statements.Case_Expression");
       end if;
-      return Safe_Elem (Rec.C1);
+      return Make_Elem (Rec.C1);
    end Case_Expression;
 
    -- =========================================================================
@@ -818,9 +496,9 @@ package body Asis.Statements is
         Fetch_Path (Path, "Asis.Statements.Case_Statement_Alternative_Choices");
    begin
       if Rec.Path_Kind /= A_Case_Path then
-         Raise_Inappropriate ("Asis.Statements.Case_Statement_Alternative_Choices");
+         Raise_Inappropriate_Element ("Asis.Statements.Case_Statement_Alternative_Choices");
       end if;
-      return Safe_List (Rec.L1);
+      return List_To_Elems (Rec.L1);
    end Case_Statement_Alternative_Choices;
 
    -- =========================================================================
@@ -839,9 +517,9 @@ package body Asis.Statements is
             | A_For_Loop_Statement
             | A_Block_Statement
          =>
-            return Safe_Elem (Rec.C1);
+            return Make_Elem (Rec.C1);
          when others =>
-            Raise_Inappropriate ("Asis.Statements.Statement_Identifier");
+            Raise_Inappropriate_Element ("Asis.Statements.Statement_Identifier");
       end case;
    end Statement_Identifier;
 
@@ -919,9 +597,9 @@ package body Asis.Statements is
         Fetch_Statement (Statement, "Asis.Statements.While_Condition");
    begin
       if Rec.Stmt_Kind /= A_While_Loop_Statement then
-         Raise_Inappropriate ("Asis.Statements.While_Condition");
+         Raise_Inappropriate_Element ("Asis.Statements.While_Condition");
       end if;
-      return Safe_Elem (Rec.C2);
+      return Make_Elem (Rec.C2);
    end While_Condition;
 
    -- =========================================================================
@@ -935,9 +613,9 @@ package body Asis.Statements is
         Fetch_Statement (Statement, "Asis.Statements.For_Loop_Parameter_Specification");
    begin
       if Rec.Stmt_Kind /= A_For_Loop_Statement then
-         Raise_Inappropriate ("Asis.Statements.For_Loop_Parameter_Specification");
+         Raise_Inappropriate_Element ("Asis.Statements.For_Loop_Parameter_Specification");
       end if;
-      return Safe_Elem (Rec.C2);
+      return Make_Elem (Rec.C2);
    end For_Loop_Parameter_Specification;
 
    -- =========================================================================
@@ -956,9 +634,9 @@ package body Asis.Statements is
             | A_While_Loop_Statement
             | A_For_Loop_Statement
          =>
-            return Filter_List (Rec.L1, Include_Pragmas);
+            return Filter_List_Elems (Rec.L1, Include_Pragmas);
          when others =>
-            Raise_Inappropriate ("Asis.Statements.Loop_Statements");
+            Raise_Inappropriate_Element ("Asis.Statements.Loop_Statements");
       end case;
    end Loop_Statements;
 
@@ -1041,9 +719,9 @@ package body Asis.Statements is
         Fetch_Statement (Statement, "Asis.Statements.Block_Declarative_Items");
    begin
       if Rec.Stmt_Kind /= A_Block_Statement then
-         Raise_Inappropriate ("Asis.Statements.Block_Declarative_Items");
+         Raise_Inappropriate_Element ("Asis.Statements.Block_Declarative_Items");
       end if;
-      return Filter_List (Rec.L1, Include_Pragmas);
+      return Filter_List_Elems (Rec.L1, Include_Pragmas);
    end Block_Declarative_Items;
 
    -- =========================================================================
@@ -1058,9 +736,9 @@ package body Asis.Statements is
         Fetch_Statement (Statement, "Asis.Statements.Block_Statements");
    begin
       if Rec.Stmt_Kind /= A_Block_Statement then
-         Raise_Inappropriate ("Asis.Statements.Block_Statements");
+         Raise_Inappropriate_Element ("Asis.Statements.Block_Statements");
       end if;
-      return Filter_List (Rec.L2, Include_Pragmas);
+      return Filter_List_Elems (Rec.L2, Include_Pragmas);
    end Block_Statements;
 
    -- =========================================================================
@@ -1075,9 +753,9 @@ package body Asis.Statements is
         Fetch_Statement (Statement, "Asis.Statements.Block_Exception_Handlers");
    begin
       if Rec.Stmt_Kind /= A_Block_Statement then
-         Raise_Inappropriate ("Asis.Statements.Block_Exception_Handlers");
+         Raise_Inappropriate_Element ("Asis.Statements.Block_Exception_Handlers");
       end if;
-      return Filter_List (Rec.L3, Include_Pragmas);
+      return Filter_List_Elems (Rec.L3, Include_Pragmas);
    end Block_Exception_Handlers;
 
    -- =========================================================================
@@ -1091,9 +769,9 @@ package body Asis.Statements is
         Fetch_Statement (Statement, "Asis.Statements.Exit_Loop_Name");
    begin
       if Rec.Stmt_Kind /= An_Exit_Statement then
-         Raise_Inappropriate ("Asis.Statements.Exit_Loop_Name");
+         Raise_Inappropriate_Element ("Asis.Statements.Exit_Loop_Name");
       end if;
-      return Safe_Elem (Rec.C1);
+      return Make_Elem (Rec.C1);
    end Exit_Loop_Name;
 
    -- =========================================================================
@@ -1107,9 +785,9 @@ package body Asis.Statements is
         Fetch_Statement (Statement, "Asis.Statements.Exit_Condition");
    begin
       if Rec.Stmt_Kind /= An_Exit_Statement then
-         Raise_Inappropriate ("Asis.Statements.Exit_Condition");
+         Raise_Inappropriate_Element ("Asis.Statements.Exit_Condition");
       end if;
-      return Safe_Elem (Rec.C2);
+      return Make_Elem (Rec.C2);
    end Exit_Condition;
 
    -- =========================================================================
@@ -1123,7 +801,7 @@ package body Asis.Statements is
         Fetch_Statement (Statement, "Asis.Statements.Corresponding_Loop_Exited");
    begin
       if Rec.Stmt_Kind /= An_Exit_Statement then
-         Raise_Inappropriate ("Asis.Statements.Corresponding_Loop_Exited");
+         Raise_Inappropriate_Element ("Asis.Statements.Corresponding_Loop_Exited");
       end if;
 
       --  1. Check semantic link fields first
@@ -1230,9 +908,9 @@ package body Asis.Statements is
         Fetch_Statement (Statement, "Asis.Statements.Return_Expression");
    begin
       if Rec.Stmt_Kind /= A_Return_Statement then
-         Raise_Inappropriate ("Asis.Statements.Return_Expression");
+         Raise_Inappropriate_Element ("Asis.Statements.Return_Expression");
       end if;
-      return Safe_Elem (Rec.C1);
+      return Make_Elem (Rec.C1);
    end Return_Expression;
 
    -- =========================================================================
@@ -1246,9 +924,9 @@ package body Asis.Statements is
         Fetch_Statement (Statement, "Asis.Statements.Goto_Label");
    begin
       if Rec.Stmt_Kind /= A_Goto_Statement then
-         Raise_Inappropriate ("Asis.Statements.Goto_Label");
+         Raise_Inappropriate_Element ("Asis.Statements.Goto_Label");
       end if;
-      return Safe_Elem (Rec.C1);
+      return Make_Elem (Rec.C1);
    end Goto_Label;
 
    -- =========================================================================
@@ -1263,7 +941,7 @@ package body Asis.Statements is
         Fetch_Statement (Statement, "Asis.Statements.Corresponding_Destination_Statement");
    begin
       if Rec.Stmt_Kind /= A_Goto_Statement then
-         Raise_Inappropriate ("Asis.Statements.Corresponding_Destination_Statement");
+         Raise_Inappropriate_Element ("Asis.Statements.Corresponding_Destination_Statement");
       end if;
 
       --  1. Direct semantic links on the goto statement
@@ -1364,9 +1042,9 @@ package body Asis.Statements is
    begin
       case Rec.Stmt_Kind is
          when An_Entry_Call_Statement | A_Procedure_Call_Statement =>
-            return Safe_Elem (Rec.C1);
+            return Make_Elem (Rec.C1);
          when others =>
-            Raise_Inappropriate ("Asis.Statements.Called_Name");
+            Raise_Inappropriate_Element ("Asis.Statements.Called_Name");
       end case;
    end Called_Name;
 
@@ -1382,9 +1060,9 @@ package body Asis.Statements is
    begin
       case Rec.Stmt_Kind is
          when An_Entry_Call_Statement | A_Procedure_Call_Statement =>
-            return Safe_Elem (Resolve_Called_Entity_Node (Rec));
+            return Make_Elem (Resolve_Called_Entity_Node (Rec));
          when others =>
-            Raise_Inappropriate ("Asis.Statements.Corresponding_Called_Entity");
+            Raise_Inappropriate_Element ("Asis.Statements.Corresponding_Called_Entity");
       end case;
    end Corresponding_Called_Entity;
 
@@ -1402,24 +1080,25 @@ package body Asis.Statements is
       case Rec.Stmt_Kind is
          when An_Entry_Call_Statement | A_Procedure_Call_Statement =>
             if not Normalized then
-               return Safe_List (Rec.L1);
+               return List_To_Elems (Rec.L1);
             end if;
 
             if Node_Valid (Rec.C1)
               and then Get_Node (Rec.C1).Elem_Kind = An_Expression
               and then Get_Node (Rec.C1).Expr_Kind = An_Attribute_Reference
             then
-               Raise_Inappropriate ("Asis.Statements.Call_Statement_Parameters");
+               Raise_Inappropriate_Element ("Asis.Statements.Call_Statement_Parameters");
             end if;
 
             if Rec.Is_Dispatching_Call then
                return Nil_Element_List;
             end if;
 
-            return Build_Normalized_Call_Params (Elem_Node (Statement));
+            return Build_Normalized_Call_Params
+              (Elem_Node (Statement), Resolve_Called_Entity_Node (Rec));
 
          when others =>
-            Raise_Inappropriate ("Asis.Statements.Call_Statement_Parameters");
+            Raise_Inappropriate_Element ("Asis.Statements.Call_Statement_Parameters");
       end case;
    end Call_Statement_Parameters;
 
@@ -1434,9 +1113,9 @@ package body Asis.Statements is
         Fetch_Statement (Statement, "Asis.Statements.Accept_Entry_Index");
    begin
       if Rec.Stmt_Kind /= An_Accept_Statement then
-         Raise_Inappropriate ("Asis.Statements.Accept_Entry_Index");
+         Raise_Inappropriate_Element ("Asis.Statements.Accept_Entry_Index");
       end if;
-      return Safe_Elem (Rec.C2);
+      return Make_Elem (Rec.C2);
    end Accept_Entry_Index;
 
    -- =========================================================================
@@ -1450,9 +1129,9 @@ package body Asis.Statements is
         Fetch_Statement (Statement, "Asis.Statements.Accept_Entry_Direct_Name");
    begin
       if Rec.Stmt_Kind /= An_Accept_Statement then
-         Raise_Inappropriate ("Asis.Statements.Accept_Entry_Direct_Name");
+         Raise_Inappropriate_Element ("Asis.Statements.Accept_Entry_Direct_Name");
       end if;
-      return Safe_Elem (Rec.C1);
+      return Make_Elem (Rec.C1);
    end Accept_Entry_Direct_Name;
 
    -- =========================================================================
@@ -1466,9 +1145,9 @@ package body Asis.Statements is
         Fetch_Statement (Statement, "Asis.Statements.Accept_Parameters");
    begin
       if Rec.Stmt_Kind /= An_Accept_Statement then
-         Raise_Inappropriate ("Asis.Statements.Accept_Parameters");
+         Raise_Inappropriate_Element ("Asis.Statements.Accept_Parameters");
       end if;
-      return Safe_List (Rec.L1);
+      return List_To_Elems (Rec.L1);
    end Accept_Parameters;
 
    -- =========================================================================
@@ -1483,9 +1162,9 @@ package body Asis.Statements is
         Fetch_Statement (Statement, "Asis.Statements.Accept_Body_Statements");
    begin
       if Rec.Stmt_Kind /= An_Accept_Statement then
-         Raise_Inappropriate ("Asis.Statements.Accept_Body_Statements");
+         Raise_Inappropriate_Element ("Asis.Statements.Accept_Body_Statements");
       end if;
-      return Filter_List (Rec.L2, Include_Pragmas);
+      return Filter_List_Elems (Rec.L2, Include_Pragmas);
    end Accept_Body_Statements;
 
    -- =========================================================================
@@ -1501,9 +1180,9 @@ package body Asis.Statements is
         Fetch_Statement (Statement, "Asis.Statements.Accept_Body_Exception_Handlers");
    begin
       if Rec.Stmt_Kind /= An_Accept_Statement then
-         Raise_Inappropriate ("Asis.Statements.Accept_Body_Exception_Handlers");
+         Raise_Inappropriate_Element ("Asis.Statements.Accept_Body_Exception_Handlers");
       end if;
-      return Filter_List (Rec.L3, Include_Pragmas);
+      return Filter_List_Elems (Rec.L3, Include_Pragmas);
    end Accept_Body_Exception_Handlers;
 
    -- =========================================================================
@@ -1517,7 +1196,7 @@ package body Asis.Statements is
         Fetch_Statement (Statement, "Asis.Statements.Corresponding_Entry");
    begin
       if Rec.Stmt_Kind /= An_Accept_Statement then
-         Raise_Inappropriate ("Asis.Statements.Corresponding_Entry");
+         Raise_Inappropriate_Element ("Asis.Statements.Corresponding_Entry");
       end if;
 
       if Node_Valid (Rec.Sem_Decl)
@@ -1543,7 +1222,7 @@ package body Asis.Statements is
             then
                return Make_Elem (NR.Sem_Decl);
             end if;
-            return Safe_Elem (Resolve_Decl_From_Def (NR.Sem_Def));
+            return Make_Elem (Resolve_Decl_From_Def (NR.Sem_Def));
          end;
       end if;
 
@@ -1562,9 +1241,9 @@ package body Asis.Statements is
    begin
       case Rec.Stmt_Kind is
          when A_Requeue_Statement | A_Requeue_Statement_With_Abort =>
-            return Safe_Elem (Rec.C1);
+            return Make_Elem (Rec.C1);
          when others =>
-            Raise_Inappropriate ("Asis.Statements.Requeue_Entry_Name");
+            Raise_Inappropriate_Element ("Asis.Statements.Requeue_Entry_Name");
       end case;
    end Requeue_Entry_Name;
 
@@ -1580,9 +1259,9 @@ package body Asis.Statements is
    begin
       case Rec.Stmt_Kind is
          when A_Delay_Until_Statement | A_Delay_Relative_Statement =>
-            return Safe_Elem (Rec.C1);
+            return Make_Elem (Rec.C1);
          when others =>
-            Raise_Inappropriate ("Asis.Statements.Delay_Expression");
+            Raise_Inappropriate_Element ("Asis.Statements.Delay_Expression");
       end case;
    end Delay_Expression;
 
@@ -1598,9 +1277,9 @@ package body Asis.Statements is
    begin
       case Rec.Path_Kind is
          when A_Select_Path | An_Or_Path =>
-            return Safe_Elem (Rec.C1);
+            return Make_Elem (Rec.C1);
          when others =>
-            Raise_Inappropriate ("Asis.Statements.Guard");
+            Raise_Inappropriate_Element ("Asis.Statements.Guard");
       end case;
    end Guard;
 
@@ -1615,9 +1294,9 @@ package body Asis.Statements is
         Fetch_Statement (Statement, "Asis.Statements.Aborted_Tasks");
    begin
       if Rec.Stmt_Kind /= An_Abort_Statement then
-         Raise_Inappropriate ("Asis.Statements.Aborted_Tasks");
+         Raise_Inappropriate_Element ("Asis.Statements.Aborted_Tasks");
       end if;
-      return Safe_List (Rec.L1);
+      return List_To_Elems (Rec.L1);
    end Aborted_Tasks;
 
    -- =========================================================================
@@ -1631,7 +1310,7 @@ package body Asis.Statements is
       Rec : constant Node_Rec :=
         Fetch_Handler (Handler, "Asis.Statements.Choice_Parameter_Specification");
    begin
-      return Safe_Elem (Rec.C1);
+      return Make_Elem (Rec.C1);
    end Choice_Parameter_Specification;
 
    -- =========================================================================
@@ -1644,7 +1323,7 @@ package body Asis.Statements is
       Rec : constant Node_Rec :=
         Fetch_Handler (Handler, "Asis.Statements.Exception_Choices");
    begin
-      return Safe_List (Rec.L1);
+      return List_To_Elems (Rec.L1);
    end Exception_Choices;
 
    -- =========================================================================
@@ -1658,7 +1337,7 @@ package body Asis.Statements is
       Rec : constant Node_Rec :=
         Fetch_Handler (Handler, "Asis.Statements.Handler_Statements");
    begin
-      return Filter_List (Rec.L2, Include_Pragmas);
+      return Filter_List_Elems (Rec.L2, Include_Pragmas);
    end Handler_Statements;
 
    -- =========================================================================
@@ -1672,9 +1351,9 @@ package body Asis.Statements is
         Fetch_Statement (Statement, "Asis.Statements.Raised_Exception");
    begin
       if Rec.Stmt_Kind /= A_Raise_Statement then
-         Raise_Inappropriate ("Asis.Statements.Raised_Exception");
+         Raise_Inappropriate_Element ("Asis.Statements.Raised_Exception");
       end if;
-      return Safe_Elem (Rec.C1);
+      return Make_Elem (Rec.C1);
    end Raised_Exception;
 
    -- =========================================================================
@@ -1688,9 +1367,9 @@ package body Asis.Statements is
         Fetch_Statement (Statement, "Asis.Statements.Qualified_Expression");
    begin
       if Rec.Stmt_Kind /= A_Code_Statement then
-         Raise_Inappropriate ("Asis.Statements.Qualified_Expression");
+         Raise_Inappropriate_Element ("Asis.Statements.Qualified_Expression");
       end if;
-      return Safe_Elem (Rec.C1);
+      return Make_Elem (Rec.C1);
    end Qualified_Expression;
 
    -- =========================================================================

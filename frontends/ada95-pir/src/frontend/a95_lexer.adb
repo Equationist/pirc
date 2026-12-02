@@ -51,6 +51,16 @@ package body A95_Lexer is
       return (P in 16#20# .. 16#7E#) or else (P in 16#A0# .. 16#FF#);
    end Is_Graphic;
 
+   -- RM 2.1(13), 2.2(3): CR, LF, VT (16#0B#), and FF (16#0C#) are end-of-line
+   -- format effectors.
+   function Is_Line_Terminator (C : Character) return Boolean is
+   begin
+      return C = ASCII.LF
+        or else C = ASCII.CR
+        or else C = ASCII.VT
+        or else C = ASCII.FF;
+   end Is_Line_Terminator;
+
    function To_Lower_Char (C : Character) return Character is
       P : constant Natural := Character'Pos (C);
    begin
@@ -321,8 +331,7 @@ package body A95_Lexer is
             Line_End   : Natural := I - 1;
          begin
             while I <= Last
-              and then Content (I) /= ASCII.LF
-              and then Content (I) /= ASCII.CR
+              and then not Is_Line_Terminator (Content (I))
             loop
                Line_End := I;
                I := I + 1;
@@ -337,7 +346,7 @@ package body A95_Lexer is
                   if I <= Last and then Content (I) = ASCII.LF then
                      I := I + 1;
                   end if;
-               elsif Content (I) = ASCII.LF then
+               elsif Is_Line_Terminator (Content (I)) then
                   I := I + 1;
                end if;
             end if;
@@ -750,7 +759,7 @@ package body A95_Lexer is
             declare
                C : constant Character := Peek;
             begin
-               if C = ASCII.LF or else C = ASCII.CR then
+               if Is_Line_Terminator (C) then
                   exit;
                elsif C = Delim then
                   Advance; -- consume '"' or '%'
@@ -819,7 +828,7 @@ package body A95_Lexer is
          declare
             C : constant Character := Peek;
          begin
-            -- Line terminators
+            -- Line terminators (RM 2.1(13), 2.2(3): CR, CRLF, LF, VT, FF)
             if C = ASCII.CR then
                Pos := Pos + 1;
                if not At_EOF and then Peek = ASCII.LF then
@@ -828,15 +837,13 @@ package body A95_Lexer is
                Line := Line + 1;
                Col  := 1;
 
-            elsif C = ASCII.LF then
+            elsif C = ASCII.LF or else C = ASCII.VT or else C = ASCII.FF then
                Pos  := Pos + 1;
                Line := Line + 1;
                Col  := 1;
 
-            -- Horizontal whitespace / format effectors
-            elsif C = ' ' or else C = ASCII.HT
-              or else C = ASCII.VT or else C = ASCII.FF
-            then
+            -- Horizontal whitespace (SP, HT)
+            elsif C = ' ' or else C = ASCII.HT then
                Advance;
 
             -- Legacy MS-DOS end-of-file marker (Ctrl-Z, 16#1A#) at end of source
@@ -846,8 +853,7 @@ package body A95_Lexer is
                begin
                   for K in Pos + 1 .. Last loop
                      if Content (K) /= ASCII.SUB
-                       and then Content (K) /= ASCII.CR
-                       and then Content (K) /= ASCII.LF
+                       and then not Is_Line_Terminator (Content (K))
                        and then Content (K) /= ' '
                        and then Content (K) /= ASCII.HT
                      then
@@ -873,12 +879,11 @@ package body A95_Lexer is
                   end if;
                end;
 
-            -- Comments: -- to end of line (RM 2.7)
+            -- Comments: -- to end of line (RM 2.7(3))
             elsif C = '-' and then Has_Chars (2) and then Peek (1) = '-' then
                Advance (2);
                while not At_EOF
-                 and then Peek /= ASCII.LF
-                 and then Peek /= ASCII.CR
+                 and then not Is_Line_Terminator (Peek)
                loop
                   Advance;
                end loop;

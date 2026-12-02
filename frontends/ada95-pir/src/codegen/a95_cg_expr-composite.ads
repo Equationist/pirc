@@ -28,7 +28,12 @@ package A95_CG_Expr.Composite is
       Dst_Constrained : Boolean := False);
 
    -- Controlled type lifecycle hooks (RM 7.6)
-   procedure Emit_Controlled_Init   (Ctx : in out Context; Obj_Ptr : String; Obj_Type : Node_Id);
+   procedure Emit_Controlled_Init
+     (Ctx           : in out Context;
+      Obj_Ptr       : String;
+      Obj_Type      : Node_Id;
+      Register_Fin  : Boolean := False;
+      Register_Deep : Boolean := False);
    procedure Emit_Controlled_Adjust (Ctx : in out Context; Obj_Ptr : String; Obj_Type : Node_Id);
    procedure Emit_Register_Finalizer (Ctx : in out Context; Obj_Ptr : String; Obj_Type : Node_Id);
    procedure Emit_Deep_Finalize (Ctx : in out Context; Obj_Ptr : String; Obj_Type : Node_Id);
@@ -45,5 +50,8 @@ package A95_CG_Expr.Composite is
 
    -- Record equality (structural or user-defined)
    function Emit_Record_Equal (Ctx : in out Context; P1, P2 : String; Rec_Type : Node_Id) return String;
+
+   -- RM 7.6(17.1) / AI-83: True when Expr is a pure aggregate whose controlled parts are aggregates
+   function Is_Pure_Aggregate_Expr (Ctx : in out Context; Expr : Node_Id) return Boolean;
 
 end A95_CG_Expr.Composite;

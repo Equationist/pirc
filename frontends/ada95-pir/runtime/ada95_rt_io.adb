@@ -8,7 +8,7 @@ with Ada95_Rt_Core; use Ada95_Rt_Core;
 
 package body Ada95_Rt_IO is
 
-   -- Text_IO / Binary_IO file struct (96 bytes):
+   -- Text_IO / Binary_IO file struct (104 bytes):
    --   off  0: fd        (i32)
    --   off  4: mode      (i32: Text/Seq: 0=In, 1=Out, 2=Append; Dir: 0=In, 1=Inout, 2=Out)
    --   off  8: is_std    (i32)
@@ -25,8 +25,9 @@ package body Ada95_Rt_IO is
    --   off 80: push2     (i32, -1 if none)
    --   off 84: push3     (i32, -1 if none)
    --   off 88: self_fh   (i64, stores F itself so F+88 is a valid File_Access)
+   --   off 96: scratch   (i64, 1-byte I/O scratch slot avoiding per-byte alloc/free)
 
-   FILE_REC_SIZE     : constant := 96;
+   FILE_REC_SIZE     : constant := 104;
    OFF_FD            : constant := 0;
    OFF_MODE          : constant := 4;
    OFF_IS_STD        : constant := 8;
@@ -43,6 +44,7 @@ package body Ada95_Rt_IO is
    OFF_PUSH2         : constant := 80;
    OFF_PUSH3         : constant := 84;
    OFF_SELF          : constant := 88;
+   OFF_SCRATCH       : constant := 96;
 
    KIND_TEXT         : constant := 0;
    KIND_SEQ          : constant := 1;
@@ -231,27 +233,19 @@ package body Ada95_Rt_IO is
       end loop;
    end Write_All;
 
-   procedure Write_Raw_Byte (Fd : Integer; C : Integer) is
-      B : constant Long_Integer := Alloc_Addr (8);
+   procedure Write_Raw_Byte (F : Long_Integer; C : Integer) is
    begin
-      Ada_Pir_Store_U8 (B, C);
-      Write_All (Fd, B, 1);
-      Free_Addr (B);
+      Ada_Pir_Store_U8 (F + OFF_SCRATCH, C);
+      Write_All (Ada_Pir_Load_I32 (F + OFF_FD), F + OFF_SCRATCH, 1);
    end Write_Raw_Byte;
 
-   function Read_Raw_Byte (Fd : Integer) return Integer is
-      B   : constant Long_Integer := Alloc_Addr (8);
-      N   : Long_Integer;
-      Res : Integer;
+   function Read_Raw_Byte (F : Long_Integer) return Integer is
+      N : constant Long_Integer := Pir_Os_Fd_Read (Ada_Pir_Load_I32 (F + OFF_FD), F + OFF_SCRATCH, 1);
    begin
-      N := Pir_Os_Fd_Read (Fd, B, 1);
       if N <= 0 then
-         Free_Addr (B);
          return -1;
       end if;
-      Res := Ada_Pir_Load_U8 (B);
-      Free_Addr (B);
-      return Res;
+      return Ada_Pir_Load_U8 (F + OFF_SCRATCH);
    end Read_Raw_Byte;
 
    procedure Clear_Pushed (F : Long_Integer) is
@@ -270,51 +264,29 @@ package body Ada95_Rt_IO is
          Ada_Pir_Store_I32 (F + OFF_PUSH3, -1);
          return P1;
       end if;
-      return Read_Raw_Byte (Ada_Pir_Load_I32 (F + OFF_FD));
+      return Read_Raw_Byte (F);
    end Read_Byte;
 
+   function Peek_Slot (F : Long_Integer; Off : Long_Integer) return Integer is
+      C : Integer := Ada_Pir_Load_I32 (F + Off);
+   begin
+      if C >= 0 then
+         return C;
+      end if;
+      C := Read_Raw_Byte (F);
+      if C >= 0 then
+         Ada_Pir_Store_I32 (F + Off, C);
+      end if;
+      return C;
+   end Peek_Slot;
+
    function Peek_Byte (F : Long_Integer) return Integer is
-      C : Integer := Ada_Pir_Load_I32 (F + OFF_PUSH1);
    begin
-      if C >= 0 then
-         return C;
-      end if;
-      C := Read_Raw_Byte (Ada_Pir_Load_I32 (F + OFF_FD));
-      if C >= 0 then
-         Ada_Pir_Store_I32 (F + OFF_PUSH1, C);
-      end if;
-      return C;
+      return Peek_Slot (F, OFF_PUSH1);
    end Peek_Byte;
-
-   function Peek_Second (F : Long_Integer) return Integer is
-      C : Integer := Ada_Pir_Load_I32 (F + OFF_PUSH2);
-   begin
-      if C >= 0 then
-         return C;
-      end if;
-      C := Read_Raw_Byte (Ada_Pir_Load_I32 (F + OFF_FD));
-      if C >= 0 then
-         Ada_Pir_Store_I32 (F + OFF_PUSH2, C);
-      end if;
-      return C;
-   end Peek_Second;
-
-   function Peek_Third (F : Long_Integer) return Integer is
-      C : Integer := Ada_Pir_Load_I32 (F + OFF_PUSH3);
-   begin
-      if C >= 0 then
-         return C;
-      end if;
-      C := Read_Raw_Byte (Ada_Pir_Load_I32 (F + OFF_FD));
-      if C >= 0 then
-         Ada_Pir_Store_I32 (F + OFF_PUSH3, C);
-      end if;
-      return C;
-   end Peek_Third;
 
    procedure New_Line (File : Long_Integer; Spacing : Integer) is
       F        : Long_Integer;
-      Fd       : Integer;
       PL       : Long_Integer;
       Cur_Line : Long_Integer;
    begin
@@ -322,13 +294,12 @@ package body Ada95_Rt_IO is
          Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
       end if;
       F  := Check_Open_Out (File);
-      Fd := Ada_Pir_Load_I32 (F + OFF_FD);
       PL := Ada_Pir_Load_I64 (F + OFF_PAGE_LEN);
       for I in 1 .. Spacing loop
-         Write_Raw_Byte (Fd, 10);
+         Write_Raw_Byte (F, 10);
          Cur_Line := Ada_Pir_Load_I64 (F + OFF_LINE);
          if PL > 0 and then Cur_Line >= PL then
-            Write_Raw_Byte (Fd, 12);
+            Write_Raw_Byte (F, 12);
             Ada_Pir_Store_I64 (F + OFF_COL,  1);
             Ada_Pir_Store_I64 (F + OFF_LINE, 1);
             Ada_Pir_Store_I64 (F + OFF_PAGE, Ada_Pir_Load_I64 (F + OFF_PAGE) + 1);
@@ -341,16 +312,15 @@ package body Ada95_Rt_IO is
 
    procedure New_Page (File : Long_Integer) is
       F       : constant Long_Integer := Check_Open_Out (File);
-      Fd      : constant Integer      := Ada_Pir_Load_I32 (F + OFF_FD);
       Cur_Col : constant Long_Integer := Ada_Pir_Load_I64 (F + OFF_COL);
       Cur_Ln  : constant Long_Integer := Ada_Pir_Load_I64 (F + OFF_LINE);
    begin
       -- RM A.10.5(26): output line terminator before page terminator if
       -- current line is not terminated (Col > 1) or current page is terminated (Line = 1).
       if Cur_Col > 1 or else Cur_Ln = 1 then
-         Write_Raw_Byte (Fd, 10);
+         Write_Raw_Byte (F, 10);
       end if;
-      Write_Raw_Byte (Fd, 12);
+      Write_Raw_Byte (F, 12);
       Ada_Pir_Store_I64 (F + OFF_COL,  1);
       Ada_Pir_Store_I64 (F + OFF_LINE, 1);
       Ada_Pir_Store_I64 (F + OFF_PAGE, Ada_Pir_Load_I64 (F + OFF_PAGE) + 1);
@@ -363,7 +333,7 @@ package body Ada95_Rt_IO is
       if LL > 0 and then Ada_Pir_Load_I64 (F + OFF_COL) > LL then
          New_Line (F, 1);
       end if;
-      Write_Raw_Byte (Ada_Pir_Load_I32 (F + OFF_FD), C);
+      Write_Raw_Byte (F, C);
       Update_Pos_Char (F, C);
    end Put_Char;
 
@@ -418,11 +388,26 @@ package body Ada95_Rt_IO is
       return C;
    end Get_Char;
 
+   function Consume_Optional_Page_After_LF (F : Long_Integer) return Boolean is
+      C2 : Integer := Peek_Byte (F);
+   begin
+      if C2 = 12 then
+         C2 := Read_Byte (F);
+         Update_Pos_Char (F, C2);
+         return True;
+      elsif C2 < 0 then
+         Ada_Pir_Store_I64 (F + OFF_COL,  1);
+         Ada_Pir_Store_I64 (F + OFF_LINE, 1);
+         Ada_Pir_Store_I64 (F + OFF_PAGE, Ada_Pir_Load_I64 (F + OFF_PAGE) + 1);
+         return True;
+      end if;
+      return False;
+   end Consume_Optional_Page_After_LF;
+
    function Get_Line (File : Long_Integer; Buf : Long_Integer; Max_Len : Long_Integer) return Long_Integer is
-      F  : constant Long_Integer := Check_Open_In (File);
-      N  : Long_Integer := 0;
-      C  : Integer;
-      C2 : Integer;
+      F : constant Long_Integer := Check_Open_In (File);
+      N : Long_Integer := 0;
+      C : Integer;
    begin
       if Max_Len <= 0 then
          return 0;
@@ -437,14 +422,8 @@ package body Ada95_Rt_IO is
          end if;
          Update_Pos_Char (F, C);
          if C = 10 then
-            C2 := Peek_Byte (F);
-            if C2 = 12 then
-               C2 := Read_Byte (F);
-               Update_Pos_Char (F, C2);
-            elsif C2 < 0 then
-               Ada_Pir_Store_I64 (F + OFF_COL,  1);
-               Ada_Pir_Store_I64 (F + OFF_LINE, 1);
-               Ada_Pir_Store_I64 (F + OFF_PAGE, Ada_Pir_Load_I64 (F + OFF_PAGE) + 1);
+            if Consume_Optional_Page_After_LF (F) then
+               null;
             end if;
             exit;
          end if;
@@ -457,9 +436,8 @@ package body Ada95_Rt_IO is
    end Get_Line;
 
    procedure Skip_Line (File : Long_Integer; Spacing : Integer) is
-      F  : Long_Integer;
-      C  : Integer;
-      C2 : Integer;
+      F : Long_Integer;
+      C : Integer;
    begin
       if Spacing < 1 then
          Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
@@ -477,22 +455,15 @@ package body Ada95_Rt_IO is
             Update_Pos_Char (F, C);
             exit when C = 10;
          end loop;
-         C2 := Peek_Byte (F);
-         if C2 = 12 then
-            C2 := Read_Byte (F);
-            Update_Pos_Char (F, C2);
-         elsif C2 < 0 then
-            Ada_Pir_Store_I64 (F + OFF_COL,  1);
-            Ada_Pir_Store_I64 (F + OFF_LINE, 1);
-            Ada_Pir_Store_I64 (F + OFF_PAGE, Ada_Pir_Load_I64 (F + OFF_PAGE) + 1);
+         if Consume_Optional_Page_After_LF (F) then
+            null;
          end if;
       end loop;
    end Skip_Line;
 
    procedure Skip_Page (File : Long_Integer) is
-      F  : constant Long_Integer := Check_Open_In (File);
-      C  : Integer;
-      C2 : Integer;
+      F : constant Long_Integer := Check_Open_In (File);
+      C : Integer;
    begin
       if Peek_Byte (F) < 0 then
          Ada_Pir_Raise_Id (EXC_END_ERROR);
@@ -506,21 +477,9 @@ package body Ada95_Rt_IO is
             exit;
          end if;
          Update_Pos_Char (F, C);
-         if C = 12 then
-            exit;
-         end if;
+         exit when C = 12;
          if C = 10 then
-            C2 := Peek_Byte (F);
-            if C2 < 0 then
-               Ada_Pir_Store_I64 (F + OFF_COL,  1);
-               Ada_Pir_Store_I64 (F + OFF_LINE, 1);
-               Ada_Pir_Store_I64 (F + OFF_PAGE, Ada_Pir_Load_I64 (F + OFF_PAGE) + 1);
-               exit;
-            elsif C2 = 12 then
-               C2 := Read_Byte (F);
-               Update_Pos_Char (F, C2);
-               exit;
-            end if;
+            exit when Consume_Optional_Page_After_LF (F);
          end if;
       end loop;
    end Skip_Page;
@@ -545,18 +504,18 @@ package body Ada95_Rt_IO is
          return 1;
       end if;
       if C1 = 10 then
-         C2 := Peek_Second (F);
+         C2 := Peek_Slot (F, OFF_PUSH2);
          if C2 < 0 or else C2 = 12 then
             return 1;
          end if;
          return 0;
       end if;
       if C1 = 13 then
-         C2 := Peek_Second (F);
+         C2 := Peek_Slot (F, OFF_PUSH2);
          if C2 < 0 or else C2 = 12 then
             return 1;
          elsif C2 = 10 then
-            C3 := Peek_Third (F);
+            C3 := Peek_Slot (F, OFF_PUSH3);
             if C3 < 0 or else C3 = 12 then
                return 1;
             end if;
@@ -576,19 +535,19 @@ package body Ada95_Rt_IO is
          return 1;
       end if;
       if C1 = 12 then
-         C2 := Peek_Second (F);
+         C2 := Peek_Slot (F, OFF_PUSH2);
          if C2 < 0 then
             return 1;
          end if;
          return 0;
       end if;
       if C1 = 10 then
-         C2 := Peek_Second (F);
+         C2 := Peek_Slot (F, OFF_PUSH2);
          if C2 < 0 then
             return 1;
          end if;
          if C2 = 12 then
-            C3 := Peek_Third (F);
+            C3 := Peek_Slot (F, OFF_PUSH3);
             if C3 < 0 then
                return 1;
             end if;
@@ -596,12 +555,12 @@ package body Ada95_Rt_IO is
          return 0;
       end if;
       if C1 = 13 then
-         C2 := Peek_Second (F);
+         C2 := Peek_Slot (F, OFF_PUSH2);
          if C2 < 0 then
             return 1;
          end if;
          if C2 = 10 then
-            C3 := Peek_Third (F);
+            C3 := Peek_Slot (F, OFF_PUSH3);
             if C3 < 0 then
                return 1;
             end if;
@@ -770,25 +729,18 @@ package body Ada95_Rt_IO is
       return Pos;
    end Format_Int_Buf;
 
-   procedure Put_Int (File : Long_Integer; Val : Long_Integer; Width : Integer; Base : Integer) is
-      F         : Long_Integer;
+   procedure Put_Formatted_Bounded
+     (F         : Long_Integer;
       Buf       : Long_Integer;
       Len       : Integer;
-      Total_Len : Integer;
-      LL        : Long_Integer;
+      Pad_Width : Integer)
+   is
+      Total_Len : Integer := Len;
+      LL        : constant Long_Integer := Ada_Pir_Load_I64 (F + OFF_LINE_LEN);
    begin
-      if Width < 0 or else Base < 2 or else Base > 16 then
-         Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+      if Pad_Width > Total_Len then
+         Total_Len := Pad_Width;
       end if;
-      F   := Check_Open_Out (File);
-      Buf := Alloc_Addr (128);
-      Len := Format_Int_Buf (Val, False, Base, Buf);
-      if Width > Len then
-         Total_Len := Width;
-      else
-         Total_Len := Len;
-      end if;
-      LL := Ada_Pir_Load_I64 (F + OFF_LINE_LEN);
       if LL > 0 then
          if Long_Integer (Total_Len) > LL then
             Free_Addr (Buf);
@@ -798,50 +750,43 @@ package body Ada95_Rt_IO is
             New_Line (F, 1);
          end if;
       end if;
-      if Width > Len then
-         for K in 1 .. Width - Len loop
+      if Pad_Width > Len then
+         for K in 1 .. Pad_Width - Len loop
             Put_Char (F, 32);
          end loop;
       end if;
       Put_Str (F, Buf, Long_Integer (Len));
       Free_Addr (Buf);
+   end Put_Formatted_Bounded;
+
+   procedure Put_Int_Common
+     (File        : Long_Integer;
+      Val         : Long_Integer;
+      Is_Unsigned : Boolean;
+      Width       : Integer;
+      Base        : Integer)
+   is
+      F   : Long_Integer;
+      Buf : Long_Integer;
+      Len : Integer;
+   begin
+      if Width < 0 or else Base < 2 or else Base > 16 then
+         Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+      end if;
+      F   := Check_Open_Out (File);
+      Buf := Alloc_Addr (128);
+      Len := Format_Int_Buf (Val, Is_Unsigned, Base, Buf);
+      Put_Formatted_Bounded (F, Buf, Len, Width);
+   end Put_Int_Common;
+
+   procedure Put_Int (File : Long_Integer; Val : Long_Integer; Width : Integer; Base : Integer) is
+   begin
+      Put_Int_Common (File, Val, False, Width, Base);
    end Put_Int;
 
    procedure Put_Uint (File : Long_Integer; Val : Long_Integer; Width : Integer; Base : Integer) is
-      F         : Long_Integer;
-      Buf       : Long_Integer;
-      Len       : Integer;
-      Total_Len : Integer;
-      LL        : Long_Integer;
    begin
-      if Width < 0 or else Base < 2 or else Base > 16 then
-         Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
-      end if;
-      F   := Check_Open_Out (File);
-      Buf := Alloc_Addr (128);
-      Len := Format_Int_Buf (Val, True, Base, Buf);
-      if Width > Len then
-         Total_Len := Width;
-      else
-         Total_Len := Len;
-      end if;
-      LL := Ada_Pir_Load_I64 (F + OFF_LINE_LEN);
-      if LL > 0 then
-         if Long_Integer (Total_Len) > LL then
-            Free_Addr (Buf);
-            Ada_Pir_Raise_Id (EXC_LAYOUT_ERROR);
-         end if;
-         if Ada_Pir_Load_I64 (F + OFF_COL) + Long_Integer (Total_Len) - 1 > LL then
-            New_Line (F, 1);
-         end if;
-      end if;
-      if Width > Len then
-         for K in 1 .. Width - Len loop
-            Put_Char (F, 32);
-         end loop;
-      end if;
-      Put_Str (F, Buf, Long_Integer (Len));
-      Free_Addr (Buf);
+      Put_Int_Common (File, Val, True, Width, Base);
    end Put_Uint;
 
    function Format_Float_Buf
@@ -977,7 +922,6 @@ package body Ada95_Rt_IO is
       F   : Long_Integer;
       Buf : Long_Integer;
       Len : Integer;
-      LL  : Long_Integer;
    begin
       if Fore < 0 or else Aft < 0 or else Exp < 0 then
          Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
@@ -985,90 +929,69 @@ package body Ada95_Rt_IO is
       F   := Check_Open_Out (File);
       Buf := Alloc_Addr (256);
       Len := Format_Float_Buf (Val, Fore, Aft, Exp, Buf);
-      LL  := Ada_Pir_Load_I64 (F + OFF_LINE_LEN);
-      if LL > 0 then
-         if Long_Integer (Len) > LL then
-            Free_Addr (Buf);
-            Ada_Pir_Raise_Id (EXC_LAYOUT_ERROR);
-         end if;
-         if Ada_Pir_Load_I64 (F + OFF_COL) + Long_Integer (Len) - 1 > LL then
-            New_Line (F, 1);
-         end if;
-      end if;
-      Put_Str (F, Buf, Long_Integer (Len));
-      Free_Addr (Buf);
+      Put_Formatted_Bounded (F, Buf, Len, 0);
    end Put_Float;
 
-   procedure Put_Int_Str (Buf : Long_Integer; Len : Integer; Val : Long_Integer; Base : Integer) is
+   procedure Copy_Right_Justified
+     (Dst  : Long_Integer;
+      Len  : Integer;
       Tmp  : Long_Integer;
-      FLen : Integer;
-      Pad  : Integer;
+      FLen : Integer)
+   is
+      Pad : Integer;
    begin
-      if Base < 2 or else Base > 16 then
-         Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
-      end if;
-      Tmp  := Alloc_Addr (128);
-      FLen := Format_Int_Buf (Val, False, Base, Tmp);
       if FLen > Len then
          Free_Addr (Tmp);
          Ada_Pir_Raise_Id (EXC_LAYOUT_ERROR);
       end if;
       Pad := Len - FLen;
       if Pad > 0 then
-         Ada_Pir_Memset (Buf, 32, Long_Integer (Pad));
+         Ada_Pir_Memset (Dst, 32, Long_Integer (Pad));
       end if;
       if FLen > 0 then
-         Ada_Pir_Memcpy (Buf + Long_Integer (Pad), Tmp, Long_Integer (FLen));
+         Ada_Pir_Memcpy (Dst + Long_Integer (Pad), Tmp, Long_Integer (FLen));
       end if;
       Free_Addr (Tmp);
+   end Copy_Right_Justified;
+
+   procedure Put_Int_Str_Common
+     (Buf         : Long_Integer;
+      Len         : Integer;
+      Val         : Long_Integer;
+      Is_Unsigned : Boolean;
+      Base        : Integer)
+   is
+      Tmp  : Long_Integer;
+      FLen : Integer;
+   begin
+      if Base < 2 or else Base > 16 then
+         Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+      end if;
+      Tmp  := Alloc_Addr (128);
+      FLen := Format_Int_Buf (Val, Is_Unsigned, Base, Tmp);
+      Copy_Right_Justified (Buf, Len, Tmp, FLen);
+   end Put_Int_Str_Common;
+
+   procedure Put_Int_Str (Buf : Long_Integer; Len : Integer; Val : Long_Integer; Base : Integer) is
+   begin
+      Put_Int_Str_Common (Buf, Len, Val, False, Base);
    end Put_Int_Str;
 
    procedure Put_Uint_Str (Buf : Long_Integer; Len : Integer; Val : Long_Integer; Base : Integer) is
-      Tmp  : Long_Integer;
-      FLen : Integer;
-      Pad  : Integer;
    begin
-      if Base < 2 or else Base > 16 then
-         Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
-      end if;
-      Tmp  := Alloc_Addr (128);
-      FLen := Format_Int_Buf (Val, True, Base, Tmp);
-      if FLen > Len then
-         Free_Addr (Tmp);
-         Ada_Pir_Raise_Id (EXC_LAYOUT_ERROR);
-      end if;
-      Pad := Len - FLen;
-      if Pad > 0 then
-         Ada_Pir_Memset (Buf, 32, Long_Integer (Pad));
-      end if;
-      if FLen > 0 then
-         Ada_Pir_Memcpy (Buf + Long_Integer (Pad), Tmp, Long_Integer (FLen));
-      end if;
-      Free_Addr (Tmp);
+      Put_Int_Str_Common (Buf, Len, Val, True, Base);
    end Put_Uint_Str;
 
    procedure Put_Float_Str (Buf : Long_Integer; Len : Integer; Val : Long_Float; Aft : Integer; Exp : Integer) is
       Tmp  : Long_Integer;
       FLen : Integer;
-      Pad  : Integer;
    begin
       if Aft < 0 or else Exp < 0 then
          Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
       end if;
       Tmp  := Alloc_Addr (256);
       FLen := Format_Float_Buf (Val, 1, Aft, Exp, Tmp);
-      if FLen > Len then
-         Free_Addr (Tmp);
-         Ada_Pir_Raise_Id (EXC_LAYOUT_ERROR);
-      end if;
-      Pad := Len - FLen;
-      if Pad > 0 then
-         Ada_Pir_Memset (Buf, 32, Long_Integer (Pad));
-      end if;
-      if FLen > 0 then
-         Ada_Pir_Memcpy (Buf + Long_Integer (Pad), Tmp, Long_Integer (FLen));
-      end if;
-      Free_Addr (Tmp);
+      Copy_Right_Justified (Buf, Len, Tmp, FLen);
    end Put_Float_Str;
 
    function Is_Dec_Digit (C : Integer) return Boolean is
@@ -1305,31 +1228,6 @@ package body Ada95_Rt_IO is
         (Buf, Len, Require_All => False, End_Err_On_Empty => True, Last_Out => Last_Out, Free_On_Err => False);
    end Get_Int_Str;
 
-   function Pow_F64_IO (Base : Long_Float; Exp : Integer) return Long_Float is
-      Res : Long_Float := 1.0;
-      B   : Long_Float := Base;
-      E   : Integer    := Exp;
-      Neg : Boolean    := False;
-   begin
-      if E < 0 then
-         Neg := True;
-         E   := -E;
-      end if;
-      while E > 0 loop
-         if E mod 2 /= 0 then
-            Res := Res * B;
-         end if;
-         E := E / 2;
-         if E > 0 then
-            B := B * B;
-         end if;
-      end loop;
-      if Neg then
-         return 1.0 / Res;
-      end if;
-      return Res;
-   end Pow_F64_IO;
-
    function Parse_Float_IO
      (Buf              : Long_Integer;
       Len              : Integer;
@@ -1340,6 +1238,7 @@ package body Ada95_Rt_IO is
    is
       I         : Integer := 0;
       Start     : Integer;
+      End_I     : Integer;
       Ch        : Integer;
       Neg       : Boolean := False;
       Got       : Boolean := False;
@@ -1513,20 +1412,28 @@ package body Ada95_Rt_IO is
             end if;
          end if;
 
-         if Require_All and then I < Len then
-            Raise_Data_Err (Buf, Free_On_Err);
+         End_I := I;
+         if Require_All then
+            while I < Len loop
+               Ch := Ada_Pir_Load_U8 (Buf + Long_Integer (I));
+               exit when Ch /= 32 and then Ch /= 9;
+               I := I + 1;
+            end loop;
+            if I < Len then
+               Raise_Data_Err (Buf, Free_On_Err);
+            end if;
          end if;
          if Exp_Neg then
             Exp_Val := -Exp_Val;
          end if;
          if Exp_Val /= 0 then
-            Res := Res * Pow_F64_IO (Base_F, Exp_Val);
+            Res := Res * Ada95_Rt_Core.Fpow_F64 (Base_F, Exp_Val);
          end if;
          if Neg then
             Res := -Res;
          end if;
          if Last_Out /= 0 then
-            Ada_Pir_Store_I32 (Last_Out, I);
+            Ada_Pir_Store_I32 (Last_Out, End_I);
          end if;
          return Res;
       end if;
@@ -1578,12 +1485,20 @@ package body Ada95_Rt_IO is
             end if;
          end if;
       end if;
-      if Require_All and then I < Len then
-         Raise_Data_Err (Buf, Free_On_Err);
+      End_I := I;
+      if Require_All then
+         while I < Len loop
+            Ch := Ada_Pir_Load_U8 (Buf + Long_Integer (I));
+            exit when Ch /= 32 and then Ch /= 9;
+            I := I + 1;
+         end loop;
+         if I < Len then
+            Raise_Data_Err (Buf, Free_On_Err);
+         end if;
       end if;
-      Res := Val_F64_Addr (Buf + Long_Integer (Start), I - Start);
+      Res := Val_F64_Addr (Buf + Long_Integer (Start), End_I - Start);
       if Last_Out /= 0 then
-         Ada_Pir_Store_I32 (Last_Out, I);
+         Ada_Pir_Store_I32 (Last_Out, End_I);
       end if;
       return Res;
    end Parse_Float_IO;
@@ -1717,6 +1632,135 @@ package body Ada95_Rt_IO is
       return Ada_Pir_Load_I64 (F + OFF_PAGE);
    end Page;
 
+   procedure Consume_And_Store
+     (F   : Long_Integer;
+      Buf : Long_Integer;
+      Cap : Integer;
+      N   : in out Integer)
+   is
+      C : constant Integer := Read_Byte (F);
+   begin
+      Update_Pos_Char (F, C);
+      if N < Cap - 1 then
+         Ada_Pir_Store_U8 (Buf + Long_Integer (N), C);
+         N := N + 1;
+      end if;
+   end Consume_And_Store;
+
+   function Read_Fixed_Width_Field
+     (F     : Long_Integer;
+      Buf   : Long_Integer;
+      Width : Integer) return Integer
+   is
+      N : Integer := 0;
+      C : Integer := Peek_Byte (F);
+   begin
+      if C < 0 then
+         Free_Addr (Buf);
+         Ada_Pir_Raise_Id (EXC_END_ERROR);
+      end if;
+      while N < Width loop
+         C := Peek_Byte (F);
+         exit when C < 0 or else C = 10 or else C = 12 or else C = 13;
+         C := Read_Byte (F);
+         Update_Pos_Char (F, C);
+         Ada_Pir_Store_U8 (Buf + Long_Integer (N), C);
+         N := N + 1;
+      end loop;
+      return N;
+   end Read_Fixed_Width_Field;
+
+   procedure Skip_Leading_Text_WS (F : Long_Integer; Buf : Long_Integer) is
+      C : Integer;
+   begin
+      loop
+         C := Peek_Byte (F);
+         exit when C < 0
+           or else (C /= 32 and then C /= 9 and then C /= 10 and then C /= 12 and then C /= 13);
+         C := Read_Byte (F);
+         Update_Pos_Char (F, C);
+      end loop;
+      if C < 0 then
+         Free_Addr (Buf);
+         Ada_Pir_Raise_Id (EXC_END_ERROR);
+      end if;
+   end Skip_Leading_Text_WS;
+
+   procedure Read_Dec_Numeral
+     (F      : Long_Integer;
+      Buf    : Long_Integer;
+      Cap    : Integer;
+      N      : in out Integer;
+      Got    : out Boolean;
+      Prev_U : out Boolean)
+   is
+      C : Integer;
+   begin
+      Got    := False;
+      Prev_U := False;
+      loop
+         C := Peek_Byte (F);
+         if Is_Dec_Digit (C) then
+            Consume_And_Store (F, Buf, Cap, N);
+            Got    := True;
+            Prev_U := False;
+         elsif C = 95 and then Got and then not Prev_U then
+            Consume_And_Store (F, Buf, Cap, N);
+            Prev_U := True;
+         else
+            exit;
+         end if;
+      end loop;
+   end Read_Dec_Numeral;
+
+   procedure Read_Ext_Numeral
+     (F      : Long_Integer;
+      Buf    : Long_Integer;
+      Cap    : Integer;
+      N      : in out Integer;
+      Got    : out Boolean;
+      Prev_U : out Boolean)
+   is
+      C : Integer;
+   begin
+      Got    := False;
+      Prev_U := False;
+      loop
+         C := Peek_Byte (F);
+         if Ext_Digit_Val (C) >= 0 then
+            Consume_And_Store (F, Buf, Cap, N);
+            Got    := True;
+            Prev_U := False;
+         elsif C = 95 and then Got and then not Prev_U then
+            Consume_And_Store (F, Buf, Cap, N);
+            Prev_U := True;
+         else
+            exit;
+         end if;
+      end loop;
+   end Read_Ext_Numeral;
+
+   procedure Read_Optional_Exponent
+     (F   : Long_Integer;
+      Buf : Long_Integer;
+      Cap : Integer;
+      N   : in out Integer)
+   is
+      C      : Integer := Peek_Byte (F);
+      Got_E  : Boolean;
+      Prev_U : Boolean;
+      pragma Unreferenced (Got_E, Prev_U);
+   begin
+      if C = 69 or else C = 101 then
+         Consume_And_Store (F, Buf, Cap, N);
+         C := Peek_Byte (F);
+         if C = 43 or else C = 45 then
+            Consume_And_Store (F, Buf, Cap, N);
+         end if;
+         Read_Dec_Numeral (F, Buf, Cap, N, Got_E, Prev_U);
+      end if;
+   end Read_Optional_Exponent;
+
    function Get_Int (File : Long_Integer; Width : Integer) return Long_Integer is
       F            : Long_Integer;
       Cap          : Integer := 256;
@@ -1726,7 +1770,6 @@ package body Ada95_Rt_IO is
       Delim        : Integer;
       Got          : Boolean := False;
       Got_B        : Boolean := False;
-      Got_E        : Boolean := False;
       Prev_U       : Boolean := False;
       Saw_Based    : Boolean := False;
       Closed_Based : Boolean := False;
@@ -1743,65 +1786,19 @@ package body Ada95_Rt_IO is
 
       if Width > 0 then
          -- RM A.10.8(9): fixed-width field up to Width chars or line terminator
-         C := Peek_Byte (F);
-         if C < 0 then
-            Free_Addr (Buf);
-            Ada_Pir_Raise_Id (EXC_END_ERROR);
-         end if;
-         while N < Width loop
-            C := Peek_Byte (F);
-            exit when C < 0 or else C = 10 or else C = 12 or else C = 13;
-            C := Read_Byte (F);
-            Update_Pos_Char (F, C);
-            Ada_Pir_Store_U8 (Buf + Long_Integer (N), C);
-            N := N + 1;
-         end loop;
+         N := Read_Fixed_Width_Field (F, Buf, Width);
       else
          -- RM A.10.8(8): skip leading blanks, tabs, line and page terminators
-         loop
-            C := Peek_Byte (F);
-            exit when C < 0
-              or else (C /= 32 and then C /= 9 and then C /= 10 and then C /= 12 and then C /= 13);
-            C := Read_Byte (F);
-            Update_Pos_Char (F, C);
-         end loop;
-         if C < 0 then
-            Free_Addr (Buf);
-            Ada_Pir_Raise_Id (EXC_END_ERROR);
-         end if;
+         Skip_Leading_Text_WS (F, Buf);
 
          -- Optional sign '+' or '-'
+         C := Peek_Byte (F);
          if C = 43 or else C = 45 then
-            C := Read_Byte (F);
-            Update_Pos_Char (F, C);
-            Ada_Pir_Store_U8 (Buf + Long_Integer (N), C);
-            N := N + 1;
+            Consume_And_Store (F, Buf, Cap, N);
          end if;
 
          -- Decimal digits and single embedded underscores
-         loop
-            C := Peek_Byte (F);
-            if Is_Dec_Digit (C) then
-               C := Read_Byte (F);
-               Update_Pos_Char (F, C);
-               if N < Cap - 1 then
-                  Ada_Pir_Store_U8 (Buf + Long_Integer (N), C);
-                  N := N + 1;
-               end if;
-               Got := True;
-               Prev_U := False;
-            elsif C = 95 and then Got and then not Prev_U then
-               C := Read_Byte (F);
-               Update_Pos_Char (F, C);
-               if N < Cap - 1 then
-                  Ada_Pir_Store_U8 (Buf + Long_Integer (N), C);
-                  N := N + 1;
-               end if;
-               Prev_U := True;
-            else
-               exit;
-            end if;
-         end loop;
+         Read_Dec_Numeral (F, Buf, Cap, N, Got, Prev_U);
 
          -- Optional based literal #<ext_digits># or :<ext_digits>: (consumes full based syntax
          -- including closing delimiter even when base is outside 2..16, per RM A.10.8(8))
@@ -1809,94 +1806,20 @@ package body Ada95_Rt_IO is
             C := Peek_Byte (F);
             if C = 35 or else C = 58 then
                Saw_Based := True;
-               Delim := C;
-               C := Read_Byte (F);
-               Update_Pos_Char (F, C);
-               if N < Cap - 1 then
-                  Ada_Pir_Store_U8 (Buf + Long_Integer (N), C);
-                  N := N + 1;
+               Delim     := C;
+               Consume_And_Store (F, Buf, Cap, N);
+               Read_Ext_Numeral (F, Buf, Cap, N, Got_B, Prev_U);
+               if Got_B and then not Prev_U and then Peek_Byte (F) = Delim then
+                  Consume_And_Store (F, Buf, Cap, N);
+                  Closed_Based := True;
                end if;
-               Prev_U := False;
-               loop
-                  C := Peek_Byte (F);
-                  if C = Delim and then Got_B and then not Prev_U then
-                     C := Read_Byte (F);
-                     Update_Pos_Char (F, C);
-                     if N < Cap - 1 then
-                        Ada_Pir_Store_U8 (Buf + Long_Integer (N), C);
-                        N := N + 1;
-                     end if;
-                     Closed_Based := True;
-                     exit;
-                  elsif Ext_Digit_Val (C) >= 0 then
-                     C := Read_Byte (F);
-                     Update_Pos_Char (F, C);
-                     if N < Cap - 1 then
-                        Ada_Pir_Store_U8 (Buf + Long_Integer (N), C);
-                        N := N + 1;
-                     end if;
-                     Got_B := True;
-                     Prev_U := False;
-                  elsif C = 95 and then Got_B and then not Prev_U then
-                     C := Read_Byte (F);
-                     Update_Pos_Char (F, C);
-                     if N < Cap - 1 then
-                        Ada_Pir_Store_U8 (Buf + Long_Integer (N), C);
-                        N := N + 1;
-                     end if;
-                     Prev_U := True;
-                  else
-                     exit;
-                  end if;
-               end loop;
             end if;
          end if;
 
          -- Optional exponent E[+-]digits (RM 2.4.1 / A.10.8(8): consume negative exponent
          -- syntactically so file stops after exponent digits before raising Data_Error)
          if Got and then not Prev_U and then (not Saw_Based or else Closed_Based) then
-            C := Peek_Byte (F);
-            if C = 69 or else C = 101 then
-               C := Read_Byte (F);
-               Update_Pos_Char (F, C);
-               if N < Cap - 1 then
-                  Ada_Pir_Store_U8 (Buf + Long_Integer (N), C);
-                  N := N + 1;
-               end if;
-               C := Peek_Byte (F);
-               if C = 43 or else C = 45 then
-                  C := Read_Byte (F);
-                  Update_Pos_Char (F, C);
-                  if N < Cap - 1 then
-                     Ada_Pir_Store_U8 (Buf + Long_Integer (N), C);
-                     N := N + 1;
-                  end if;
-               end if;
-               Prev_U := False;
-               loop
-                  C := Peek_Byte (F);
-                  if Is_Dec_Digit (C) then
-                     C := Read_Byte (F);
-                     Update_Pos_Char (F, C);
-                     if N < Cap - 1 then
-                        Ada_Pir_Store_U8 (Buf + Long_Integer (N), C);
-                        N := N + 1;
-                     end if;
-                     Got_E := True;
-                     Prev_U := False;
-                  elsif C = 95 and then Got_E and then not Prev_U then
-                     C := Read_Byte (F);
-                     Update_Pos_Char (F, C);
-                     if N < Cap - 1 then
-                        Ada_Pir_Store_U8 (Buf + Long_Integer (N), C);
-                        N := N + 1;
-                     end if;
-                     Prev_U := True;
-                  else
-                     exit;
-                  end if;
-               end loop;
-            end if;
+            Read_Optional_Exponent (F, Buf, Cap, N);
          end if;
       end if;
 
@@ -1907,12 +1830,20 @@ package body Ada95_Rt_IO is
    end Get_Int;
 
    function Get_Float (File : Long_Integer; Width : Integer) return Long_Float is
-      F   : Long_Integer;
-      Cap : Integer := 256;
-      Buf : Long_Integer;
-      N   : Integer := 0;
-      C   : Integer;
-      Res : Long_Float;
+      F            : Long_Integer;
+      Cap          : Integer := 256;
+      Buf          : Long_Integer;
+      N            : Integer := 0;
+      C            : Integer;
+      Delim        : Integer;
+      Got          : Boolean := False;
+      Got_B        : Boolean := False;
+      Got_Fr       : Boolean := False;
+      Prev_U       : Boolean := False;
+      Saw_Based    : Boolean := False;
+      Closed_Based : Boolean := False;
+      Can_Exp      : Boolean := True;
+      Res          : Long_Float;
    begin
       if Width < 0 then
          Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
@@ -1923,39 +1854,52 @@ package body Ada95_Rt_IO is
       end if;
       Buf := Alloc_Addr (Long_Integer (Cap));
       if Width > 0 then
-         C := Peek_Byte (F);
-         if C < 0 then
-            Free_Addr (Buf);
-            Ada_Pir_Raise_Id (EXC_END_ERROR);
-         end if;
-         while N < Width loop
-            C := Peek_Byte (F);
-            exit when C < 0 or else C = 10 or else C = 12 or else C = 13;
-            C := Read_Byte (F);
-            Update_Pos_Char (F, C);
-            Ada_Pir_Store_U8 (Buf + Long_Integer (N), C);
-            N := N + 1;
-         end loop;
+         -- RM A.10.9(14): fixed-width field up to Width chars or line terminator
+         N := Read_Fixed_Width_Field (F, Buf, Width);
       else
-         loop
-            C := Peek_Byte (F);
-            exit when C < 0
-              or else (C /= 32 and then C /= 9 and then C /= 10 and then C /= 12 and then C /= 13);
-            C := Read_Byte (F);
-            Update_Pos_Char (F, C);
-         end loop;
-         if C < 0 then
-            Free_Addr (Buf);
-            Ada_Pir_Raise_Id (EXC_END_ERROR);
+         -- RM A.10.9(13): skip leading blanks, tabs, line and page terminators,
+         -- then scan only up to the syntactic boundary of a real literal.
+         Skip_Leading_Text_WS (F, Buf);
+
+         -- Optional sign '+' or '-'
+         C := Peek_Byte (F);
+         if C = 43 or else C = 45 then
+            Consume_And_Store (F, Buf, Cap, N);
          end if;
-         while N < Cap - 1 loop
+
+         -- Initial decimal digits (integer part or base of based literal)
+         Read_Dec_Numeral (F, Buf, Cap, N, Got, Prev_U);
+
+         if Got and then not Prev_U then
             C := Peek_Byte (F);
-            exit when C < 0 or else C = 32 or else C = 9 or else C = 10 or else C = 12 or else C = 13;
-            C := Read_Byte (F);
-            Update_Pos_Char (F, C);
-            Ada_Pir_Store_U8 (Buf + Long_Integer (N), C);
-            N := N + 1;
-         end loop;
+            if C = 35 or else C = 58 then
+               -- Based real literal: <base>#<ext_int>[.<ext_frac>]# (or ':')
+               Saw_Based := True;
+               Delim     := C;
+               Consume_And_Store (F, Buf, Cap, N);
+               Read_Ext_Numeral (F, Buf, Cap, N, Got_B, Prev_U);
+               if Got_B and then not Prev_U and then Peek_Byte (F) = 46 then
+                  Consume_And_Store (F, Buf, Cap, N);
+                  Read_Ext_Numeral (F, Buf, Cap, N, Got_B, Prev_U);
+               end if;
+               if Got_B and then not Prev_U and then Peek_Byte (F) = Delim then
+                  Consume_And_Store (F, Buf, Cap, N);
+                  Closed_Based := True;
+               end if;
+            elsif C = 46 then
+               -- Decimal fraction: .<dec_digits>
+               Consume_And_Store (F, Buf, Cap, N);
+               Read_Dec_Numeral (F, Buf, Cap, N, Got_Fr, Prev_U);
+               if not Got_Fr then
+                  Can_Exp := False;
+               end if;
+            end if;
+         end if;
+
+         -- Optional exponent E[+-]digits
+         if Got and then not Prev_U and then Can_Exp and then (not Saw_Based or else Closed_Based) then
+            Read_Optional_Exponent (F, Buf, Cap, N);
+         end if;
       end if;
       Res := Parse_Float_IO
         (Buf, N, Require_All => True, End_Err_On_Empty => False, Last_Out => 0, Free_On_Err => True);
@@ -1973,12 +1917,20 @@ package body Ada95_Rt_IO is
       return P;
    end Make_Cstr;
 
-   function File_Create (Mode : Integer; Name : Long_Integer; Name_Len : Integer) return Long_Integer is
-      Flags : Integer;
-      Fd    : Integer;
+   function Create_File_Common
+     (Mode     : Integer;
+      Name     : Long_Integer;
+      Name_Len : Integer;
+      Elem_Sz  : Long_Integer;
+      Kind     : Integer) return Long_Integer
+   is
       CName : Long_Integer;
       NLen  : Integer := Name_Len;
+      Flags : Integer;
+      Fd    : Integer;
+      Pos   : Long_Integer;
       F     : Long_Integer;
+      pragma Unreferenced (Pos);
    begin
       Ensure_Std_Files;
       if Name_Len <= 0 then
@@ -1989,7 +1941,7 @@ package body Ada95_Rt_IO is
          end if;
       else
          CName := Make_Cstr (Name, Name_Len);
-         if Mode = 2 then
+         if (Kind = KIND_TEXT or else Kind = KIND_SEQ) and then Mode = 2 then
             Flags := PIR_O_RDWR + PIR_O_CREAT + PIR_O_APPEND;
          else
             Flags := PIR_O_RDWR + PIR_O_CREAT + PIR_O_TRUNC;
@@ -2000,37 +1952,85 @@ package body Ada95_Rt_IO is
          Free_Addr (CName);
          Ada_Pir_Raise_Id (EXC_NAME_ERROR);
       end if;
+      if Kind = KIND_SEQ and then Mode = 2 then
+         Pos := Pir_Os_Fd_Seek (Fd, 0, PIR_SEEK_END);
+      end if;
       F := Alloc_Addr (FILE_REC_SIZE);
-      Init_File_Rec (F, Fd, Mode, 0, CName, NLen, 0, KIND_TEXT);
+      Init_File_Rec (F, Fd, Mode, 0, CName, NLen, Elem_Sz, Kind);
       Register_Open_Handle (F);
       return F;
-   end File_Create;
+   end Create_File_Common;
 
-   function File_Open (Mode : Integer; Name : Long_Integer; Name_Len : Integer) return Long_Integer is
-      Flags : Integer;
-      Fd    : Integer;
+   function Open_File_Common
+     (Mode     : Integer;
+      Name     : Long_Integer;
+      Name_Len : Integer;
+      Elem_Sz  : Long_Integer;
+      Kind     : Integer) return Long_Integer
+   is
       CName : Long_Integer;
+      Flags : Integer := PIR_O_RDWR;
+      Fd    : Integer;
+      Pos   : Long_Integer;
       F     : Long_Integer;
+      pragma Unreferenced (Pos);
    begin
       Ensure_Std_Files;
       CName := Make_Cstr (Name, Name_Len);
       if Mode = 0 then
          Flags := PIR_O_RDONLY;
-      elsif Mode = 2 then
-         Flags := PIR_O_WRONLY + PIR_O_APPEND;
-      else
-         Flags := PIR_O_WRONLY + PIR_O_TRUNC;
+      elsif Kind = KIND_TEXT then
+         if Mode = 2 then
+            Flags := PIR_O_WRONLY + PIR_O_APPEND;
+         else
+            Flags := PIR_O_WRONLY + PIR_O_TRUNC;
+         end if;
+      elsif Kind = KIND_SEQ then
+         if Mode = 2 then
+            Flags := PIR_O_RDWR + PIR_O_APPEND;
+         else
+            Flags := PIR_O_RDWR + PIR_O_TRUNC;
+         end if;
       end if;
       Fd := Pir_Os_Fd_Open (CName, Flags, 420);
+      if Fd < 0 and then Kind = KIND_SEQ and then Mode = 2 then
+         Fd := Pir_Os_Fd_Open (CName, PIR_O_WRONLY + PIR_O_APPEND, 420);
+      end if;
       if Fd < 0 then
          Free_Addr (CName);
          Ada_Pir_Raise_Id (EXC_NAME_ERROR);
       end if;
+      if Kind = KIND_SEQ and then Mode = 2 then
+         Pos := Pir_Os_Fd_Seek (Fd, 0, PIR_SEEK_END);
+      end if;
       F := Alloc_Addr (FILE_REC_SIZE);
-      Init_File_Rec (F, Fd, Mode, 0, CName, Name_Len, 0, KIND_TEXT);
+      Init_File_Rec (F, Fd, Mode, 0, CName, Name_Len, Elem_Sz, Kind);
       Register_Open_Handle (F);
       return F;
+   end Open_File_Common;
+
+   function File_Create (Mode : Integer; Name : Long_Integer; Name_Len : Integer) return Long_Integer is
+   begin
+      return Create_File_Common (Mode, Name, Name_Len, 0, KIND_TEXT);
+   end File_Create;
+
+   function File_Open (Mode : Integer; Name : Long_Integer; Name_Len : Integer) return Long_Integer is
+   begin
+      return Open_File_Common (Mode, Name, Name_Len, 0, KIND_TEXT);
    end File_Open;
+
+   procedure Clear_Default_File_Refs (F : Long_Integer) is
+   begin
+      if Cur_In_Rec = F then
+         Cur_In_Rec := 0;
+      end if;
+      if Cur_Out_Rec = F then
+         Cur_Out_Rec := 0;
+      end if;
+      if Cur_Err_Rec = F then
+         Cur_Err_Rec := 0;
+      end if;
+   end Clear_Default_File_Refs;
 
    procedure File_Close (File : Long_Integer) is
       F : constant Long_Integer := Check_Open (File);
@@ -2046,10 +2046,11 @@ package body Ada95_Rt_IO is
                        and then Ada_Pir_Load_I64 (F + OFF_LINE) = 1
                        and then Ada_Pir_Load_I64 (F + OFF_PAGE) = 1)
             then
-               Write_Raw_Byte (Ada_Pir_Load_I32 (F + OFF_FD), 10);
+               Write_Raw_Byte (F, 10);
             end if;
          end if;
          Unregister_Open_Handle (F);
+         Clear_Default_File_Refs (F);
          R := Pir_Os_Fd_Close (Ada_Pir_Load_I32 (F + OFF_FD));
          Free_Addr (Ada_Pir_Load_I64 (F + OFF_NAME_PTR));
          Free_Addr (F);
@@ -2067,6 +2068,7 @@ package body Ada95_Rt_IO is
       end if;
       CName := Ada_Pir_Load_I64 (F + OFF_NAME_PTR);
       Unregister_Open_Handle (F);
+      Clear_Default_File_Refs (F);
       R := Pir_Os_Fd_Close (Ada_Pir_Load_I32 (F + OFF_FD));
       if CName /= 0 then
          R := Pir_Os_Path_Unlink (CName);
@@ -2111,7 +2113,7 @@ package body Ada95_Rt_IO is
                     and then Ada_Pir_Load_I64 (F + OFF_LINE) = 1
                     and then Ada_Pir_Load_I64 (F + OFF_PAGE) = 1)
          then
-            Write_Raw_Byte (Ada_Pir_Load_I32 (F + OFF_FD), 10);
+            Write_Raw_Byte (F, 10);
          end if;
       end if;
       CName := Ada_Pir_Load_I64 (F + OFF_NAME_PTR);
@@ -2216,92 +2218,6 @@ package body Ada95_Rt_IO is
    end Check_Not_Open;
 
    -- Binary I/O (Sequential_IO & Direct_IO)
-   function Bin_Create_Kind
-     (Mode     : Integer;
-      Name     : Long_Integer;
-      Name_Len : Integer;
-      Elem_Sz  : Long_Integer;
-      Kind     : Integer) return Long_Integer
-   is
-      CName : Long_Integer;
-      NLen  : Integer := Name_Len;
-      Flags : Integer;
-      Fd    : Integer;
-      Pos   : Long_Integer;
-      F     : Long_Integer;
-      pragma Unreferenced (Pos);
-   begin
-      Ensure_Std_Files;
-      if Name_Len <= 0 then
-         CName := Alloc_Addr (256);
-         Fd := Pir_Os_Temp_Open (CName, 256);
-         if Fd >= 0 then
-            NLen := Cstr_Len_Addr (CName);
-         end if;
-      else
-         CName := Make_Cstr (Name, Name_Len);
-         if Kind = KIND_SEQ and then Mode = 2 then
-            Flags := PIR_O_RDWR + PIR_O_CREAT + PIR_O_APPEND;
-         else
-            Flags := PIR_O_RDWR + PIR_O_CREAT + PIR_O_TRUNC;
-         end if;
-         Fd := Pir_Os_Fd_Open (CName, Flags, 420);
-      end if;
-      if Fd < 0 then
-         Free_Addr (CName);
-         Ada_Pir_Raise_Id (EXC_NAME_ERROR);
-      end if;
-      if Kind = KIND_SEQ and then Mode = 2 then
-         Pos := Pir_Os_Fd_Seek (Fd, 0, PIR_SEEK_END);
-      end if;
-      F := Alloc_Addr (FILE_REC_SIZE);
-      Init_File_Rec (F, Fd, Mode, 0, CName, NLen, Elem_Sz, Kind);
-      Register_Open_Handle (F);
-      return F;
-   end Bin_Create_Kind;
-
-   function Bin_Open_Kind
-     (Mode     : Integer;
-      Name     : Long_Integer;
-      Name_Len : Integer;
-      Elem_Sz  : Long_Integer;
-      Kind     : Integer) return Long_Integer
-   is
-      CName : Long_Integer;
-      Flags : Integer := PIR_O_RDWR;
-      Fd    : Integer;
-      Pos   : Long_Integer;
-      F     : Long_Integer;
-      pragma Unreferenced (Pos);
-   begin
-      Ensure_Std_Files;
-      CName := Make_Cstr (Name, Name_Len);
-      if Mode = 0 then
-         Flags := PIR_O_RDONLY;
-      elsif Kind = KIND_SEQ then
-         if Mode = 2 then
-            Flags := PIR_O_RDWR + PIR_O_APPEND;
-         else
-            Flags := PIR_O_RDWR + PIR_O_TRUNC;
-         end if;
-      end if;
-      Fd := Pir_Os_Fd_Open (CName, Flags, 420);
-      if Fd < 0 and then Kind = KIND_SEQ and then Mode = 2 then
-         Fd := Pir_Os_Fd_Open (CName, PIR_O_WRONLY + PIR_O_APPEND, 420);
-      end if;
-      if Fd < 0 then
-         Free_Addr (CName);
-         Ada_Pir_Raise_Id (EXC_NAME_ERROR);
-      end if;
-      if Kind = KIND_SEQ and then Mode = 2 then
-         Pos := Pir_Os_Fd_Seek (Fd, 0, PIR_SEEK_END);
-      end if;
-      F := Alloc_Addr (FILE_REC_SIZE);
-      Init_File_Rec (F, Fd, Mode, 0, CName, Name_Len, Elem_Sz, Kind);
-      Register_Open_Handle (F);
-      return F;
-   end Bin_Open_Kind;
-
    function Seq_Create
      (Cur_File : Long_Integer;
       Mode     : Integer;
@@ -2311,7 +2227,7 @@ package body Ada95_Rt_IO is
    is
    begin
       Check_Not_Open (Cur_File);
-      return Bin_Create_Kind (Mode, Name, Name_Len, Elem_Sz, KIND_SEQ);
+      return Create_File_Common (Mode, Name, Name_Len, Elem_Sz, KIND_SEQ);
    end Seq_Create;
 
    function Seq_Open
@@ -2323,7 +2239,7 @@ package body Ada95_Rt_IO is
    is
    begin
       Check_Not_Open (Cur_File);
-      return Bin_Open_Kind (Mode, Name, Name_Len, Elem_Sz, KIND_SEQ);
+      return Open_File_Common (Mode, Name, Name_Len, Elem_Sz, KIND_SEQ);
    end Seq_Open;
 
    function Dir_Create
@@ -2335,7 +2251,7 @@ package body Ada95_Rt_IO is
    is
    begin
       Check_Not_Open (Cur_File);
-      return Bin_Create_Kind (Mode, Name, Name_Len, Elem_Sz, KIND_DIR);
+      return Create_File_Common (Mode, Name, Name_Len, Elem_Sz, KIND_DIR);
    end Dir_Create;
 
    function Dir_Open
@@ -2347,17 +2263,17 @@ package body Ada95_Rt_IO is
    is
    begin
       Check_Not_Open (Cur_File);
-      return Bin_Open_Kind (Mode, Name, Name_Len, Elem_Sz, KIND_DIR);
+      return Open_File_Common (Mode, Name, Name_Len, Elem_Sz, KIND_DIR);
    end Dir_Open;
 
    function Bin_Create (Mode : Integer; Name : Long_Integer; Name_Len : Integer; Elem_Sz : Long_Integer) return Long_Integer is
    begin
-      return Bin_Create_Kind (Mode, Name, Name_Len, Elem_Sz, KIND_DIR);
+      return Create_File_Common (Mode, Name, Name_Len, Elem_Sz, KIND_DIR);
    end Bin_Create;
 
    function Bin_Open (Mode : Integer; Name : Long_Integer; Name_Len : Integer; Elem_Sz : Long_Integer) return Long_Integer is
    begin
-      return Bin_Open_Kind (Mode, Name, Name_Len, Elem_Sz, KIND_DIR);
+      return Open_File_Common (Mode, Name, Name_Len, Elem_Sz, KIND_DIR);
    end Bin_Open;
 
    procedure Bin_Close (File : Long_Integer) is
@@ -2537,6 +2453,52 @@ package body Ada95_Rt_IO is
       end if;
       Ada_Pir_Store_I32 (F + OFF_MODE, New_Mode);
    end Bin_Reset;
+
+   -- RM A.12.1(24-25): Ada.Streams.Stream_IO.Set_Mode changes mode without
+   -- truncating the file and preserves current position (or seeks to end for Append_File).
+   procedure Sio_Set_Mode (File : Long_Integer; Mode : Integer) is
+      F         : constant Long_Integer := Check_Open (File);
+      Fd        : constant Integer      := Ada_Pir_Load_I32 (F + OFF_FD);
+      CName     : constant Long_Integer := Ada_Pir_Load_I64 (F + OFF_NAME_PTR);
+      Saved_Pos : Long_Integer;
+      Flags     : Integer;
+      New_Fd    : Integer;
+      Pos       : Long_Integer;
+      R         : Integer;
+      pragma Unreferenced (Pos, R);
+   begin
+      if CName = 0 then
+         Ada_Pir_Raise_Id (EXC_USE_ERROR);
+      end if;
+      Saved_Pos := Pir_Os_Fd_Seek (Fd, 0, PIR_SEEK_CUR);
+      if Saved_Pos < 0 then
+         Saved_Pos := 0;
+      end if;
+      if Mode = 0 then
+         Flags := PIR_O_RDONLY;
+      elsif Mode = 2 then
+         Flags := PIR_O_RDWR + PIR_O_APPEND;
+      else
+         Flags := PIR_O_RDWR;
+      end if;
+      New_Fd := Pir_Os_Fd_Open (CName, Flags, 420);
+      if New_Fd < 0 and then Mode = 2 then
+         New_Fd := Pir_Os_Fd_Open (CName, PIR_O_WRONLY + PIR_O_APPEND, 420);
+      elsif New_Fd < 0 and then Mode = 1 then
+         New_Fd := Pir_Os_Fd_Open (CName, PIR_O_WRONLY, 420);
+      end if;
+      if New_Fd < 0 then
+         Ada_Pir_Raise_Id (EXC_USE_ERROR);
+      end if;
+      R := Pir_Os_Fd_Close (Fd);
+      Ada_Pir_Store_I32 (F + OFF_FD, New_Fd);
+      if Mode = 2 then
+         Pos := Pir_Os_Fd_Seek (New_Fd, 0, PIR_SEEK_END);
+      else
+         Pos := Pir_Os_Fd_Seek (New_Fd, Saved_Pos, PIR_SEEK_SET);
+      end if;
+      Ada_Pir_Store_I32 (F + OFF_MODE, Mode);
+   end Sio_Set_Mode;
 
    function Bin_Mode (File : Long_Integer) return Integer is
    begin

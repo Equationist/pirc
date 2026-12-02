@@ -69,6 +69,26 @@ package A95_Parser is
    function Parse_Use_Clause (P : in out Parse_State) return Node_Id;
    function Parse_With_Clause (P : in out Parse_State) return Node_Id;
 
+   -- Shared expression / dotted name constructors
+   function Make_Ident_Expr
+     (P    : Parse_State;
+      Text : Name_Id;
+      Sp   : Source_Span) return Node_Id;
+   function Make_Ident_Expr (P : Parse_State; Tok : Token) return Node_Id;
+   function Make_Op_Expr
+     (P       : Parse_State;
+      Op_Kind : Asis.Operator_Kinds;
+      Op_Name : Name_Id;
+      Sp      : Source_Span) return Node_Id;
+   function Make_Op_Expr (P : Parse_State; Tok : Token) return Node_Id;
+   function Make_Selected_Component
+     (P        : Parse_State;
+      Prefix   : Node_Id;
+      Selector : Node_Id) return Node_Id;
+   function Parse_Dotted_Name
+     (P        : in out Parse_State;
+      Allow_Op : Boolean := False) return Node_Id;
+
    -- Flatten a defining program unit name or selected name to dotted string ("A.B.C")
    function Dotted_Name_Of (N : Node_Id) return String;
 

@@ -53,99 +53,6 @@ package body A95_Parser.Decls is
       end if;
    end Make_Trait;
 
-   function Make_Ident_Expr (P : Parse_State; Tok : Token) return Node_Id is
-      N   : constant Node_Id := New_Node (P.Unit, An_Expression, Tok.Span);
-      Rec : Node_Rec := Get_Node (N);
-   begin
-      Rec.Expr_Kind := An_Identifier;
-      Rec.Name      := Tok.Text;
-      Set_Node (N, Rec);
-      return N;
-   end Make_Ident_Expr;
-
-   function Make_Op_Expr (P : Parse_State; Tok : Token) return Node_Id is
-      N   : constant Node_Id := New_Node (P.Unit, An_Expression, Tok.Span);
-      Rec : Node_Rec := Get_Node (N);
-   begin
-      Rec.Expr_Kind := An_Operator_Symbol;
-      Rec.Name      := Tok.Text;
-      Rec.Op_Kind   := Classify_Operator (Name_Text (Tok.Text));
-      Set_Node (N, Rec);
-      return N;
-   end Make_Op_Expr;
-
-   -- Parse a dotted name (Ident {. Ident} [. "op"]) without consuming any trailing '('
-   -- Used for generic unit names, package names, parent unit names, etc.
-   function Parse_Dotted_Name
-     (P        : in out Parse_State;
-      Allow_Op : Boolean := False) return Node_Id
-   is
-      Res : Node_Id;
-   begin
-      if Allow_Op and then Cur_Kind (P) = Tok_String_Lit then
-         Res := Make_Op_Expr (P, Cur (P));
-         Advance (P);
-         return Res;
-      end if;
-
-      if Cur_Kind (P) = Tok_Ident then
-         Res := Make_Ident_Expr (P, Cur (P));
-         Advance (P);
-      else
-         Error_Cur (P, "expected identifier in name, found " & Token_Kind_Image (Cur_Kind (P)));
-         Res := Make_Ident_Expr
-           (P, (Kind => Tok_Ident, Span => Cur (P).Span, Text => Intern ("<error>")));
-         return Res;
-      end if;
-
-      while Match (P, Tok_Dot) loop
-         declare
-            Sel_N  : Node_Id;
-            Sel_T  : Token;
-            SC     : Node_Id;
-            SC_Rec : Node_Rec;
-         begin
-            if Allow_Op and then Cur_Kind (P) = Tok_String_Lit then
-               Sel_T := Cur (P);
-               Sel_N := Make_Op_Expr (P, Sel_T);
-               Advance (P);
-               SC := New_Node (P.Unit, An_Expression, Span_From (Get_Node (Res).Span, Sel_T.Span));
-               SC_Rec := Get_Node (SC);
-               SC_Rec.Expr_Kind := A_Selected_Component;
-               SC_Rec.Name      := Sel_T.Text;
-               SC_Rec.C1        := Res;
-               SC_Rec.C2        := Sel_N;
-               Set_Node (SC, SC_Rec);
-               Set_Parent (Res, SC);
-               Set_Parent (Sel_N, SC);
-               Res := SC;
-               exit;
-            elsif Cur_Kind (P) = Tok_Ident then
-               Sel_T := Cur (P);
-               Sel_N := Make_Ident_Expr (P, Sel_T);
-               Advance (P);
-            else
-               Error_Cur (P, "expected selector after '.', found " & Token_Kind_Image (Cur_Kind (P)));
-               Sel_T := (Kind => Tok_Ident, Span => Cur (P).Span, Text => Intern ("<error>"));
-               Sel_N := Make_Ident_Expr (P, Sel_T);
-            end if;
-
-            SC := New_Node (P.Unit, An_Expression, Span_From (Get_Node (Res).Span, Sel_T.Span));
-            SC_Rec := Get_Node (SC);
-            SC_Rec.Expr_Kind := A_Selected_Component;
-            SC_Rec.Name      := Sel_T.Text;
-            SC_Rec.C1        := Res;
-            SC_Rec.C2        := Sel_N;
-            Set_Node (SC, SC_Rec);
-            Set_Parent (Res, SC);
-            Set_Parent (Sel_N, SC);
-            Res := SC;
-         end;
-      end loop;
-
-      return Res;
-   end Parse_Dotted_Name;
-
    procedure Check_Optional_End_Name
      (P         : in out Parse_State;
       Def_Name  : Node_Id;
@@ -287,8 +194,12 @@ package body A95_Parser.Decls is
    end Adjust_Unary_Operator;
 
    -- Look ahead inside (...) starting at Cur = Tok_LParen to see if there is
-   -- a top-level Tok_Colon (distinguishes parameter_profile from entry family).
-   function Paren_Has_Top_Level_Colon (P : Parse_State) return Boolean is
+   -- a top-level Target token (e.g. Tok_Colon for parameter_profile vs entry
+   -- family, or Tok_Box for unconstrained vs constrained array).
+   function Paren_Has_Top_Level
+     (P      : Parse_State;
+      Target : Token_Kind) return Boolean
+   is
       Off   : Natural := 1;
       Depth : Natural := 0;
    begin
@@ -305,42 +216,14 @@ package body A95_Parser.Decls is
             elsif K = Tok_RParen then
                exit when Depth = 0;
                Depth := Depth - 1;
-            elsif K = Tok_Colon and then Depth = 0 then
+            elsif K = Target and then Depth = 0 then
                return True;
             end if;
             Off := Off + 1;
          end;
       end loop;
       return False;
-   end Paren_Has_Top_Level_Colon;
-
-   -- Look ahead inside (...) starting at Cur = Tok_LParen to see if there is
-   -- a top-level Tok_Box (distinguishes unconstrained from constrained array).
-   function Paren_Has_Top_Level_Box (P : Parse_State) return Boolean is
-      Off   : Natural := 1;
-      Depth : Natural := 0;
-   begin
-      if Cur_Kind (P) /= Tok_LParen then
-         return False;
-      end if;
-      loop
-         declare
-            K : constant Token_Kind := Peek_Kind (P, Off);
-         begin
-            exit when K = Tok_EOF;
-            if K = Tok_LParen then
-               Depth := Depth + 1;
-            elsif K = Tok_RParen then
-               exit when Depth = 0;
-               Depth := Depth - 1;
-            elsif K = Tok_Box and then Depth = 0 then
-               return True;
-            end if;
-            Off := Off + 1;
-         end;
-      end loop;
-      return False;
-   end Paren_Has_Top_Level_Box;
+   end Paren_Has_Top_Level;
 
    -- Look ahead inside (...) starting at Cur = Tok_LParen to classify
    -- index_constraint vs discriminant_constraint.
@@ -550,7 +433,7 @@ package body A95_Parser.Decls is
       Rec            : Node_Rec;
    begin
       Expect (P, Tok_Array);
-      Is_Unconstr := Paren_Has_Top_Level_Box (P);
+      Is_Unconstr := Paren_Has_Top_Level (P, Tok_Box);
       Expect (P, Tok_LParen, "in array type definition");
 
       if Is_Unconstr then
@@ -2005,11 +1888,9 @@ package body A95_Parser.Decls is
    -- =========================================================================
 
    function Parse_Entry_Decl_Or_Body
-     (P            : in out Parse_State;
-      Is_Protected : Boolean := False;
-      Is_Body      : Boolean := False) return Node_Id
+     (P       : in out Parse_State;
+      Is_Body : Boolean := False) return Node_Id
    is
-      pragma Unreferenced (Is_Protected);
       Start_S : constant Source_Span := Cur (P).Span;
       Def_Id  : Node_Id;
       N       : Node_Id;
@@ -2090,7 +1971,7 @@ package body A95_Parser.Decls is
             Family_Def : Node_Id := Nil_Node_Id;
             Params     : Node_Vecs.Vector;
          begin
-            if Cur_Kind (P) = Tok_LParen and then not Paren_Has_Top_Level_Colon (P) then
+            if Cur_Kind (P) = Tok_LParen and then not Paren_Has_Top_Level (P, Tok_Colon) then
                Advance (P); -- '('
                Family_Def := A95_Parser.Exprs.Parse_Discrete_Range (P, For_Subtype => True);
                Expect (P, Tok_RParen, "closing entry family definition");
@@ -2124,7 +2005,7 @@ package body A95_Parser.Decls is
          begin
             case Cur_Kind (P) is
                when Tok_Entry =>
-                  Items.Append (Parse_Entry_Decl_Or_Body (P, Is_Protected => False, Is_Body => False));
+                  Items.Append (Parse_Entry_Decl_Or_Body (P, Is_Body => False));
                when Tok_For =>
                   Items.Append (A95_Parser.Stmts.Parse_Rep_Clause (P));
                when Tok_Pragma =>
@@ -2269,7 +2150,7 @@ package body A95_Parser.Decls is
                when Tok_Procedure | Tok_Function =>
                   Items.Append (Parse_Subprogram_Decl_Or_Body (P, Allow_Bodies => False));
                when Tok_Entry =>
-                  Items.Append (Parse_Entry_Decl_Or_Body (P, Is_Protected => True, Is_Body => False));
+                  Items.Append (Parse_Entry_Decl_Or_Body (P, Is_Body => False));
                when Tok_For =>
                   Items.Append (A95_Parser.Stmts.Parse_Rep_Clause (P));
                when Tok_Pragma =>
@@ -2339,7 +2220,7 @@ package body A95_Parser.Decls is
                         Op_Items.Append (Parse_Subprogram_Decl_Or_Body (P, Allow_Bodies => True));
                      when Tok_Entry =>
                         Op_Items.Append
-                          (Parse_Entry_Decl_Or_Body (P, Is_Protected => True, Is_Body => True));
+                          (Parse_Entry_Decl_Or_Body (P, Is_Body => True));
                      when Tok_For =>
                         Op_Items.Append (A95_Parser.Stmts.Parse_Rep_Clause (P));
                      when Tok_Pragma =>

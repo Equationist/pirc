@@ -499,60 +499,114 @@ package body A95_Parser is
    -- Defining Names, Pragmas, With/Use Clauses, Dotted Name Flattening
    -- =========================================================================
 
-   function Make_Ident_Expr (P : Parse_State; Tok : Token) return Node_Id is
-      N   : constant Node_Id := New_Node (P.Unit, An_Expression, Tok.Span);
+   function Make_Ident_Expr
+     (P    : Parse_State;
+      Text : Name_Id;
+      Sp   : Source_Span) return Node_Id
+   is
+      N   : constant Node_Id := New_Node (P.Unit, An_Expression, Sp);
       Rec : Node_Rec := Get_Node (N);
    begin
       Rec.Expr_Kind := An_Identifier;
-      Rec.Name      := Tok.Text;
+      Rec.Name      := Text;
       Set_Node (N, Rec);
       return N;
    end Make_Ident_Expr;
 
-   function Parse_Dotted_Unit_Name (P : in out Parse_State) return Node_Id is
-      First_Tok : Token;
-      Res       : Node_Id;
+   function Make_Ident_Expr (P : Parse_State; Tok : Token) return Node_Id is
    begin
+      return Make_Ident_Expr (P, Tok.Text, Tok.Span);
+   end Make_Ident_Expr;
+
+   function Make_Op_Expr
+     (P       : Parse_State;
+      Op_Kind : Asis.Operator_Kinds;
+      Op_Name : Name_Id;
+      Sp      : Source_Span) return Node_Id
+   is
+      N   : constant Node_Id := New_Node (P.Unit, An_Expression, Sp);
+      Rec : Node_Rec := Get_Node (N);
+   begin
+      Rec.Expr_Kind := An_Operator_Symbol;
+      Rec.Op_Kind   := Op_Kind;
+      Rec.Name      := Op_Name;
+      Set_Node (N, Rec);
+      return N;
+   end Make_Op_Expr;
+
+   function Make_Op_Expr (P : Parse_State; Tok : Token) return Node_Id is
+   begin
+      return Make_Op_Expr
+        (P, Classify_Operator (Name_Text (Tok.Text)), Tok.Text, Tok.Span);
+   end Make_Op_Expr;
+
+   function Make_Selected_Component
+     (P        : Parse_State;
+      Prefix   : Node_Id;
+      Selector : Node_Id) return Node_Id
+   is
+      Start_Sp : constant Source_Span :=
+        (if Node_Valid (Prefix) then Get_Node (Prefix).Span else Nil_Source_Span);
+      End_Sp   : constant Source_Span :=
+        (if Node_Valid (Selector) then Get_Node (Selector).Span else Nil_Source_Span);
+      SC       : constant Node_Id :=
+        New_Node (P.Unit, An_Expression, Span_From (Start_Sp, End_Sp));
+      SC_Rec   : Node_Rec := Get_Node (SC);
+   begin
+      SC_Rec.Expr_Kind := A_Selected_Component;
+      if Node_Valid (Selector) then
+         SC_Rec.Name := Get_Node (Selector).Name;
+      end if;
+      SC_Rec.C1 := Prefix;
+      SC_Rec.C2 := Selector;
+      Set_Node (SC, SC_Rec);
+      Set_Parent (Prefix, SC);
+      Set_Parent (Selector, SC);
+      return SC;
+   end Make_Selected_Component;
+
+   function Parse_Dotted_Name
+     (P        : in out Parse_State;
+      Allow_Op : Boolean := False) return Node_Id
+   is
+      Res : Node_Id;
+   begin
+      if Allow_Op and then Cur_Kind (P) = Tok_String_Lit then
+         Res := Make_Op_Expr (P, Cur (P));
+         Advance (P);
+         return Res;
+      end if;
+
       if Cur_Kind (P) = Tok_Ident then
-         First_Tok := Cur (P);
+         Res := Make_Ident_Expr (P, Cur (P));
          Advance (P);
       else
          Error_Cur (P, "expected identifier in name, found " & Token_Kind_Image (Cur_Kind (P)));
-         First_Tok := (Kind => Tok_Ident, Span => Cur (P).Span, Text => Intern ("<error>"));
+         return Make_Ident_Expr (P, Intern ("<error>"), Cur (P).Span);
       end if;
-
-      Res := Make_Ident_Expr (P, First_Tok);
 
       while Match (P, Tok_Dot) loop
          declare
-            Sel_Tok : Token;
-            Sel_N   : Node_Id;
-            SC      : Node_Id;
-            SC_Rec  : Node_Rec;
+            Sel_N : Node_Id;
          begin
-            if Cur_Kind (P) = Tok_Ident then
-               Sel_Tok := Cur (P);
+            if Allow_Op and then Cur_Kind (P) = Tok_String_Lit then
+               Sel_N := Make_Op_Expr (P, Cur (P));
+               Advance (P);
+               Res := Make_Selected_Component (P, Res, Sel_N);
+               exit;
+            elsif Cur_Kind (P) = Tok_Ident then
+               Sel_N := Make_Ident_Expr (P, Cur (P));
                Advance (P);
             else
-               Error_Cur (P, "expected identifier after '.', found " & Token_Kind_Image (Cur_Kind (P)));
-               Sel_Tok := (Kind => Tok_Ident, Span => Cur (P).Span, Text => Intern ("<error>"));
+               Error_Cur (P, "expected selector after '.', found " & Token_Kind_Image (Cur_Kind (P)));
+               Sel_N := Make_Ident_Expr (P, Intern ("<error>"), Cur (P).Span);
             end if;
-            Sel_N := Make_Ident_Expr (P, Sel_Tok);
-            SC := New_Node (P.Unit, An_Expression, Span_From (Get_Node (Res).Span, Sel_Tok.Span));
-            SC_Rec := Get_Node (SC);
-            SC_Rec.Expr_Kind := A_Selected_Component;
-            SC_Rec.Name      := Sel_Tok.Text;
-            SC_Rec.C1        := Res;
-            SC_Rec.C2        := Sel_N;
-            Set_Node (SC, SC_Rec);
-            Set_Parent (Res, SC);
-            Set_Parent (Sel_N, SC);
-            Res := SC;
+            Res := Make_Selected_Component (P, Res, Sel_N);
          end;
       end loop;
 
       return Res;
-   end Parse_Dotted_Unit_Name;
+   end Parse_Dotted_Name;
 
    function Parse_Defining_Identifier (P : in out Parse_State) return Node_Id is
       Tok : Token;
@@ -639,22 +693,8 @@ package body A95_Parser is
          Exp_Rec : Node_Rec := Get_Node (Exp);
       begin
          for I in 2 .. Count - 1 loop
-            declare
-               Ti     : constant Token := Parts.Element (I);
-               Sel_E  : constant Node_Id := Make_Ident_Expr (P, Ti);
-               SC     : constant Node_Id :=
-                 New_Node (P.Unit, An_Expression, Span_From (Parts.Element (1).Span, Ti.Span));
-               SC_Rec : Node_Rec := Get_Node (SC);
-            begin
-               SC_Rec.Expr_Kind := A_Selected_Component;
-               SC_Rec.Name      := Ti.Text;
-               SC_Rec.C1        := Prefix;
-               SC_Rec.C2        := Sel_E;
-               Set_Node (SC, SC_Rec);
-               Set_Parent (Prefix, SC);
-               Set_Parent (Sel_E, SC);
-               Prefix := SC;
-            end;
+            Prefix := Make_Selected_Component
+              (P, Prefix, Make_Ident_Expr (P, Parts.Element (I)));
          end loop;
 
          Sel_Rec.Def_Name_Kind := A_Defining_Identifier;
@@ -780,7 +820,7 @@ package body A95_Parser is
          if Is_Type then
             Names.Append (A95_Parser.Exprs.Parse_Subtype_Mark (P));
          else
-            Names.Append (Parse_Dotted_Unit_Name (P));
+            Names.Append (Parse_Dotted_Name (P));
          end if;
          exit when not Match (P, Tok_Comma);
       end loop;
@@ -804,7 +844,7 @@ package body A95_Parser is
       Expect (P, Tok_With);
 
       loop
-         Names.Append (Parse_Dotted_Unit_Name (P));
+         Names.Append (Parse_Dotted_Name (P));
          exit when not Match (P, Tok_Comma);
       end loop;
 

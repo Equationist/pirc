@@ -24,201 +24,6 @@ package body A95_CG_Stmt.Decls is
    -- Internal Helpers
    -- =========================================================================
 
-   function Resolve_Type_Mark_Local (N : Node_Id) return Node_Id is
-      Cur : Node_Id := N;
-   begin
-      if not Node_Valid (Cur) then
-         return Nil_Node_Id;
-      end if;
-      declare
-         R : constant Node_Rec := Get_Node (Cur);
-      begin
-         if R.Elem_Kind = A_Definition and then R.Def_Kind = A_Subtype_Indication then
-            if Node_Valid (R.C1)
-              and then Get_Node (R.C1).Elem_Kind = An_Expression
-              and then Get_Node (R.C1).Expr_Kind = An_Attribute_Reference
-              and then Get_Node (R.C1).Attr_Kind = A_Base_Attribute
-              and then not Node_Valid (R.C2)
-            then
-               Cur := R.C1;
-            elsif Node_Valid (R.Sem_Type) then
-               return R.Sem_Type;
-            else
-               Cur := R.C1;
-            end if;
-         end if;
-      end;
-      if not Node_Valid (Cur) then
-         return Nil_Node_Id;
-      end if;
-      declare
-         R : constant Node_Rec := Get_Node (Cur);
-      begin
-         if R.Elem_Kind = An_Expression and then R.Expr_Kind = An_Attribute_Reference
-           and then R.Attr_Kind = A_Base_Attribute
-           and then Node_Valid (R.C1)
-         then
-            return Base_Type_Decl (Resolve_Type_Mark_Local (R.C1));
-         elsif R.Elem_Kind = A_Declaration then
-            return Cur;
-         elsif Node_Valid (R.Sem_Type) then
-            return R.Sem_Type;
-         elsif Node_Valid (R.Sem_Def) then
-            return Decl_Of_Def_Name (R.Sem_Def);
-         elsif R.Elem_Kind = An_Expression and then R.Expr_Kind = A_Selected_Component
-           and then Node_Valid (R.C2)
-         then
-            declare
-               SR : constant Node_Rec := Get_Node (R.C2);
-            begin
-               if Node_Valid (SR.Sem_Type) then
-                  return SR.Sem_Type;
-               elsif Node_Valid (SR.Sem_Def) then
-                  return Decl_Of_Def_Name (SR.Sem_Def);
-               end if;
-            end;
-         end if;
-      end;
-      return Nil_Node_Id;
-   end Resolve_Type_Mark_Local;
-
-   -- Like Is_Unconstrained, but also walks A_Derived_Type_Definition chains so
-   -- unconstrained derived discriminated records (e.g. `type Swapped_Disc is new Base_Disc;`)
-   -- are recognized as unconstrained (RM 3.7.1 / 3.3.1).
-   function Is_Unconstrained_With_Derived (T : Node_Id) return Boolean is
-      Cur : Node_Id := T;
-   begin
-      if not Node_Valid (Cur) then
-         return False;
-      end if;
-      if Is_Unconstrained (Cur) then
-         return True;
-      end if;
-      for Step in 1 .. 16 loop
-         exit when not Node_Valid (Cur);
-         declare
-            R : constant Node_Rec := Get_Node (Cur);
-         begin
-            if R.Elem_Kind = A_Definition and then R.Def_Kind = A_Subtype_Indication then
-               if Node_Valid (R.C2)
-                 and then Get_Node (R.C2).Constraint_Kind in An_Index_Constraint | A_Discriminant_Constraint
-               then
-                  return False;
-               end if;
-               Cur := Resolve_Type_Mark_Local (R.C1);
-            elsif R.Elem_Kind = A_Declaration and then R.Decl_Kind = A_Subtype_Declaration then
-               if Node_Valid (R.C2) and then Get_Node (R.C2).Def_Kind = A_Subtype_Indication
-                 and then Node_Valid (Get_Node (R.C2).C2)
-                 and then Get_Node (Get_Node (R.C2).C2).Constraint_Kind in
-                   An_Index_Constraint | A_Discriminant_Constraint
-               then
-                  return False;
-               end if;
-               declare
-                  Nxt : constant Node_Id :=
-                    (if Node_Valid (R.C2) and then Get_Node (R.C2).Def_Kind = A_Subtype_Indication
-                     then Resolve_Type_Mark_Local (Get_Node (R.C2).C1)
-                     else Full_Type_Decl (Cur));
-               begin
-                  exit when not Node_Valid (Nxt) or else Nxt = Cur;
-                  Cur := Nxt;
-               end;
-            elsif R.Elem_Kind = A_Declaration then
-               declare
-                  FT : constant Node_Id := Full_Type_Decl (Cur);
-               begin
-                  exit when not Node_Valid (FT);
-                  declare
-                     FR : constant Node_Rec := Get_Node (FT);
-                  begin
-                     if Node_Valid (FR.C1)
-                       and then Get_Node (FR.C1).Def_Kind in
-                         A_Known_Discriminant_Part | An_Unknown_Discriminant_Part
-                     then
-                        return True;
-                     end if;
-                     if Node_Valid (FR.C2)
-                       and then Get_Node (FR.C2).Def_Kind = A_Type_Definition
-                       and then Get_Node (FR.C2).Type_Kind = A_Derived_Type_Definition
-                       and then Node_Valid (Get_Node (FR.C2).C1)
-                     then
-                        declare
-                           PSub : constant Node_Id := Get_Node (FR.C2).C1;
-                        begin
-                           if Get_Node (PSub).Def_Kind = A_Subtype_Indication
-                             and then Node_Valid (Get_Node (PSub).C2)
-                             and then Get_Node (Get_Node (PSub).C2).Constraint_Kind in
-                               An_Index_Constraint | A_Discriminant_Constraint
-                           then
-                              return False;
-                           end if;
-                           declare
-                              Par : constant Node_Id := Resolve_Type_Mark_Local (PSub);
-                           begin
-                              exit when not Node_Valid (Par) or else Par = FT;
-                              if Is_Unconstrained (Par) then
-                                 return True;
-                              end if;
-                              Cur := Par;
-                           end;
-                        end;
-                     else
-                        exit;
-                     end if;
-                  end;
-               end;
-            else
-               exit;
-            end if;
-         end;
-      end loop;
-      return False;
-   end Is_Unconstrained_With_Derived;
-
-   -- RM 3.7(9): True only if T (or an ancestor record type) has known
-   -- discriminants with default expressions.
-   function Has_Default_Discs_Local (T : Node_Id) return Boolean is
-      Cur : Node_Id := T;
-   begin
-      for Step in 1 .. 16 loop
-         exit when not Node_Valid (Cur);
-         declare
-            FT : constant Node_Id := Full_Type_Decl (Cur);
-         begin
-            exit when not Node_Valid (FT);
-            declare
-               FR : constant Node_Rec := Get_Node (FT);
-            begin
-               if Node_Valid (FR.C1)
-                 and then Get_Node (FR.C1).Def_Kind = A_Known_Discriminant_Part
-                 and then List_Length (Get_Node (FR.C1).L1) > 0
-               then
-                  declare
-                     DS : constant Node_Id := List_Item (Get_Node (FR.C1).L1, 1);
-                  begin
-                     return Node_Valid (Get_Node (DS).C2);
-                  end;
-               elsif Node_Valid (FR.C2)
-                 and then Get_Node (FR.C2).Def_Kind = A_Type_Definition
-                 and then Get_Node (FR.C2).Type_Kind = A_Derived_Type_Definition
-                 and then Node_Valid (Get_Node (FR.C2).C1)
-               then
-                  declare
-                     PSub : constant Node_Id := Get_Node (FR.C2).C1;
-                     Nxt  : constant Node_Id := Resolve_Type_Mark_Local (PSub);
-                  begin
-                     exit when not Node_Valid (Nxt) or else Nxt = Cur or else Nxt = FT;
-                     Cur := Nxt;
-                  end;
-               else
-                  return False;
-               end if;
-            end;
-         end;
-      end loop;
-      return False;
-   end Has_Default_Discs_Local;
-
    function Resolve_Obj_Type (Decl : Node_Id; Def_Name : Node_Id) return Node_Id is
    begin
       -- Preserve inline constrained subtype indications (index, discriminant, or scalar range constraints)
@@ -251,7 +56,7 @@ package body A95_CG_Stmt.Decls is
               and then Get_Node (Mark).Attr_Kind = A_Base_Attribute
               and then Node_Valid (Get_Node (Mark).C1)
             then
-               return Base_Type_Decl (Resolve_Type_Mark_Local (Get_Node (Mark).C1));
+               return Base_Type_Decl (Resolve_Type_Mark (Get_Node (Mark).C1));
             end if;
          end;
       end if;
@@ -349,114 +154,6 @@ package body A95_CG_Stmt.Decls is
       return Info;
    end Get_Obj_Sem_Info;
 
-   function Has_Controlled_Parts_Local
-     (Ctx   : in out A95_CG_State.Context;
-      T     : Node_Id;
-      Depth : Natural := 0) return Boolean;
-
-   function Comp_List_Ctrl_Local
-     (Ctx       : in out A95_CG_State.Context;
-      Comp_List : List_Slice;
-      Depth     : Natural) return Boolean
-   is
-   begin
-      for I in 1 .. List_Length (Comp_List) loop
-         declare
-            IR : constant Node_Rec := Get_Node (List_Item (Comp_List, I));
-         begin
-            if IR.Elem_Kind = A_Declaration and then IR.Decl_Kind = A_Component_Declaration then
-               declare
-                  CT : Node_Id := IR.Sem_Type;
-               begin
-                  if not Node_Valid (CT) and then Node_Valid (IR.C1) then
-                     CT := Get_Node (IR.C1).Sem_Type;
-                     if not Node_Valid (CT) and then Node_Valid (Get_Node (IR.C1).C1) then
-                        CT := Get_Node (Get_Node (IR.C1).C1).Sem_Type;
-                     end if;
-                  end if;
-                  if Node_Valid (CT) and then Has_Controlled_Parts_Local (Ctx, CT, Depth + 1) then
-                     return True;
-                  end if;
-               end;
-            elsif IR.Elem_Kind = A_Definition and then IR.Def_Kind = A_Variant_Part then
-               for V in 1 .. List_Length (IR.L1) loop
-                  if Comp_List_Ctrl_Local (Ctx, Get_Node (List_Item (IR.L1, V)).L2, Depth + 1) then
-                     return True;
-                  end if;
-               end loop;
-            end if;
-         end;
-      end loop;
-      return False;
-   end Comp_List_Ctrl_Local;
-
-   function Has_Controlled_Parts_Local
-     (Ctx   : in out A95_CG_State.Context;
-      T     : Node_Id;
-      Depth : Natural := 0) return Boolean
-   is
-      TI : Type_Info;
-      FT : Node_Id;
-   begin
-      if not Node_Valid (T) or else Depth > 16 then
-         return False;
-      end if;
-      TI := Get_Type_Info (Ctx, T);
-      if TI.Is_Controlled
-        or else (Ctx.Sem /= null and then Is_Controlled_Type (Ctx.Sem.all, T))
-      then
-         return True;
-      end if;
-      if TI.Kind in TK_Constrained_Array | TK_Unconstrained_Array then
-         return Has_Controlled_Parts_Local (Ctx, TI.Elem_Type, Depth + 1);
-      end if;
-      if TI.Kind = TK_Record then
-         FT := Full_Type_Decl (Base_Type_Decl (T));
-         if Node_Valid (FT) and then Get_Node (FT).Elem_Kind = A_Declaration then
-            declare
-               TDef : constant Node_Id := Get_Node (FT).C2;
-            begin
-               if Node_Valid (TDef) and then Get_Node (TDef).Def_Kind = A_Type_Definition then
-                  declare
-                     TDR     : constant Node_Rec := Get_Node (TDef);
-                     Rec_Def : Node_Id := Nil_Node_Id;
-                  begin
-                     if TDR.Type_Kind in A_Derived_Record_Extension_Definition | A_Derived_Type_Definition
-                       and then Node_Valid (TDR.C1)
-                     then
-                        declare
-                           PR : constant Node_Rec := Get_Node (TDR.C1);
-                           PT : Node_Id := PR.Sem_Type;
-                        begin
-                           if not Node_Valid (PT) and then Node_Valid (PR.Sem_Def) then
-                              PT := Decl_Of_Def_Name (PR.Sem_Def);
-                           end if;
-                           if Node_Valid (PT) and then Full_Type_Decl (PT) /= FT
-                             and then Has_Controlled_Parts_Local (Ctx, PT, Depth + 1)
-                           then
-                              return True;
-                           end if;
-                        end;
-                     end if;
-                     case TDR.Type_Kind is
-                        when A_Record_Type_Definition | A_Tagged_Record_Type_Definition =>
-                           Rec_Def := TDR.C1;
-                        when A_Derived_Record_Extension_Definition =>
-                           Rec_Def := TDR.C2;
-                        when others =>
-                           null;
-                     end case;
-                     if Node_Valid (Rec_Def) and then Get_Node (Rec_Def).Def_Kind = A_Record_Definition then
-                        return Comp_List_Ctrl_Local (Ctx, Get_Node (Rec_Def).L1, Depth + 1);
-                     end if;
-                  end;
-               end if;
-            end;
-         end if;
-      end if;
-      return False;
-   end Has_Controlled_Parts_Local;
-
    type Disc_Exp_Entry is record
       Field_Off  : Natural := 0;
       Pir_Ty     : Unbounded_String;
@@ -498,7 +195,7 @@ package body A95_CG_Stmt.Decls is
                   Constr := CR.C2;
                   exit;
                end if;
-               Cur := Resolve_Type_Mark_Local (CR.C1);
+               Cur := Resolve_Type_Mark (CR.C1);
             elsif CR.Elem_Kind = A_Declaration and then CR.Decl_Kind = A_Subtype_Declaration then
                if Node_Valid (CR.C2) and then Get_Node (CR.C2).Def_Kind = A_Subtype_Indication then
                   if Node_Valid (Get_Node (CR.C2).C2)
@@ -507,7 +204,7 @@ package body A95_CG_Stmt.Decls is
                      Constr := Get_Node (CR.C2).C2;
                      exit;
                   end if;
-                  Cur := Resolve_Type_Mark_Local (Get_Node (CR.C2).C1);
+                  Cur := Resolve_Type_Mark (Get_Node (CR.C2).C1);
                else
                   exit;
                end if;
@@ -537,7 +234,7 @@ package body A95_CG_Stmt.Decls is
                      Constr := Get_Node (PS).C2;
                      exit;
                   end if;
-                  Cur := Resolve_Type_Mark_Local (PS);
+                  Cur := Resolve_Type_Mark (PS);
                end;
             else
                exit;
@@ -575,7 +272,7 @@ package body A95_CG_Stmt.Decls is
                         DT  : Node_Id := DSR.Sem_Type;
                      begin
                         if not Node_Valid (DT) and then Node_Valid (DSR.C1) then
-                           DT := Resolve_Type_Mark_Local (DSR.C1);
+                           DT := Resolve_Type_Mark (DSR.C1);
                         end if;
                         for J in 1 .. List_Length (DSR.L1) loop
                            Disc_DNs.Append (List_Item (DSR.L1, J));
@@ -591,7 +288,7 @@ package body A95_CG_Stmt.Decls is
                  and then Node_Valid (Get_Node (PR.C2).C1)
                then
                   declare
-                     P_Next : constant Node_Id := Full_Type_Decl (Resolve_Type_Mark_Local (Get_Node (PR.C2).C1));
+                     P_Next : constant Node_Id := Full_Type_Decl (Resolve_Type_Mark (Get_Node (PR.C2).C1));
                   begin
                      exit when not Node_Valid (P_Next) or else P_Next = Probe_R;
                      Probe_R := P_Next;
@@ -927,7 +624,7 @@ package body A95_CG_Stmt.Decls is
            and then Get_Node (Obj_Type).Def_Kind = A_Subtype_Indication
            and then Node_Valid (Get_Node (Obj_Type).C1)
          then
-            Arr_Base := Base_Type_Decl (Resolve_Type_Mark_Local (Get_Node (Obj_Type).C1));
+            Arr_Base := Base_Type_Decl (Resolve_Type_Mark (Get_Node (Obj_Type).C1));
          else
             Arr_Base := Base_Type_Decl (Obj_Type);
          end if;
@@ -1229,7 +926,7 @@ package body A95_CG_Stmt.Decls is
             if DTI.Kind = TK_Scalar then
                declare
                   Par_T  : constant Node_Id :=
-                    (if Node_Valid (Des_T) then Des_T else Resolve_Type_Mark_Local (Ind.C1));
+                    (if Node_Valid (Des_T) then Des_T else Resolve_Type_Mark (Ind.C1));
                   PTy    : constant String  := Elem_Storage_Pir_Type (Ctx, DTI);
                   Is_Uns : constant Boolean := DTI.Is_Unsigned or else DTI.Is_Modular;
                   Lo_P   : Unbounded_String;
@@ -1310,7 +1007,7 @@ package body A95_CG_Stmt.Decls is
                        and then Node_Valid (Get_Node (Rng_N).C2)
                      then
                         declare
-                           Sub_T   : constant Node_Id := Resolve_Type_Mark_Local (Get_Node (Rng_N).C1);
+                           Sub_T   : constant Node_Id := Resolve_Type_Mark (Get_Node (Rng_N).C1);
                            Sub_Uns : constant Boolean :=
                              Node_Valid (Sub_T) and then Get_Type_Info (Ctx, Sub_T).Is_Unsigned
                              and then not Get_Type_Info (Ctx, Sub_T).Has_Enum_Rep;
@@ -1351,51 +1048,10 @@ package body A95_CG_Stmt.Decls is
       elsif CK = A_Discriminant_Constraint then
          declare
             CR         : constant Node_Rec := Get_Node (Constr);
-            Full_R     : constant Node_Id  := (if Node_Valid (Des_T) then Full_Type_Decl (Des_T) else Nil_Node_Id);
             Disc_Defs  : Node_Vecs.Vector;
             Disc_Types : Node_Vecs.Vector;
-            Probe_R    : Node_Id := Full_R;
          begin
-            for Step in 1 .. 16 loop
-               exit when not Node_Valid (Probe_R);
-               declare
-                  PR : constant Node_Rec := Get_Node (Probe_R);
-               begin
-                  if Node_Valid (PR.C1) and then Get_Node (PR.C1).Def_Kind = A_Known_Discriminant_Part then
-                     declare
-                        DList : constant List_Slice := Get_Node (PR.C1).L1;
-                     begin
-                        for DI in 1 .. List_Length (DList) loop
-                           declare
-                              DS : constant Node_Id  := List_Item (DList, DI);
-                              DR : constant Node_Rec := Get_Node (DS);
-                              DT : constant Node_Id  := Resolve_Type_Mark_Local (DR.C1);
-                           begin
-                              for NI in 1 .. List_Length (DR.L1) loop
-                                 Disc_Defs.Append (List_Item (DR.L1, NI));
-                                 Disc_Types.Append (DT);
-                              end loop;
-                           end;
-                        end loop;
-                     end;
-                     exit;
-                  elsif Node_Valid (PR.C2)
-                    and then Get_Node (PR.C2).Def_Kind = A_Type_Definition
-                    and then Get_Node (PR.C2).Type_Kind in
-                      A_Derived_Type_Definition | A_Derived_Record_Extension_Definition
-                    and then Node_Valid (Get_Node (PR.C2).C1)
-                  then
-                     declare
-                        P_Next : constant Node_Id := Full_Type_Decl (Resolve_Type_Mark_Local (Get_Node (PR.C2).C1));
-                     begin
-                        exit when not Node_Valid (P_Next) or else P_Next = Probe_R;
-                        Probe_R := P_Next;
-                     end;
-                  else
-                     exit;
-                  end if;
-               end;
-            end loop;
+            Collect_Record_Discs (Des_T, Disc_Defs, Disc_Types);
 
             for K in 1 .. List_Length (CR.L1) loop
                declare
@@ -1417,22 +1073,8 @@ package body A95_CG_Stmt.Decls is
                            elsif AR.Elem_Kind = An_Association and then Node_Valid (AR.C1)
                            then AR.C1
                            else Nil_Node_Id);
-                        D_Idx : Natural := 0;
+                        D_Idx : constant Natural := Resolve_Disc_Assoc_Index (Disc_Defs, Sel_N, K);
                      begin
-                        if Node_Valid (Sel_N) then
-                           declare
-                              Want : constant String := To_Lower (Name_Text (Get_Node (Sel_N).Name));
-                           begin
-                              for DI in 1 .. Natural (Disc_Defs.Length) loop
-                                 if To_Lower (Name_Text (Get_Node (Disc_Defs.Element (DI)).Name)) = Want then
-                                    D_Idx := DI;
-                                    exit;
-                                 end if;
-                              end loop;
-                           end;
-                        elsif K <= Natural (Disc_Defs.Length) then
-                           D_Idx := K;
-                        end if;
 
                         declare
                            D_Type  : constant Node_Id  :=
@@ -1540,7 +1182,7 @@ package body A95_CG_Stmt.Decls is
               and then Node_Valid (Get_Node (Sub_Ind).C2)
             then
                declare
-                  Mark_T : constant Node_Id := Resolve_Type_Mark_Local (Get_Node (Sub_Ind).C1);
+                  Mark_T : constant Node_Id := Resolve_Type_Mark (Get_Node (Sub_Ind).C1);
                   Des_T  : constant Node_Id :=
                     (if Node_Valid (Mark_T) and then Is_Access (Mark_T)
                      then Designated_Type (Mark_T)
@@ -1554,30 +1196,11 @@ package body A95_CG_Stmt.Decls is
       end if;
    end Elab_Array_Comp_Subtype;
 
-   function Strip_At (S : String) return String is
-   begin
-      if S'Length > 0 and then S (S'First) = '@' then
-         return S (S'First + 1 .. S'Last);
-      end if;
-      return S;
-   end Strip_At;
-
    function Subp_Elab_Flag_Sym (SI : Subp_Info) return String is
      ("@__ada_elabd_subp_" & Strip_At (To_String (SI.Pir_Name)));
 
    function Gen_Elab_Flag_Sym (Ctx : A95_CG_State.Context; Gen_Spec : Node_Id) return String is
      ("@__ada_elabd_gen_" & Strip_At (Mangle_Name (Ctx, Gen_Spec, "g")));
-
-   function Sanitize_Ident (S : String) return String is
-      Res : String := To_Lower (S);
-   begin
-      for I in Res'Range loop
-         if not (Res (I) in 'a' .. 'z' | '0' .. '9' | '_') then
-            Res (I) := '_';
-         end if;
-      end loop;
-      return Res;
-   end Sanitize_Ident;
 
    function Subunit_San_Name (Stub : Node_Id) return String is
       Chain : Node_Vecs.Vector;
@@ -1586,7 +1209,7 @@ package body A95_CG_Stmt.Decls is
       Res   : Unbounded_String;
    begin
       if Unit_Valid (U) then
-         Res := To_Unbounded_String (Sanitize_Ident (To_String (Get_Unit (U).Full_Name)));
+         Res := To_Unbounded_String (Sanitize_Unit_Name (To_String (Get_Unit (U).Full_Name)));
       end if;
       while Node_Valid (Cur) loop
          declare
@@ -1609,7 +1232,7 @@ package body A95_CG_Stmt.Decls is
       end loop;
       for I in reverse 1 .. Natural (Chain.Length) loop
          declare
-            Nm : constant String := Sanitize_Ident (Name_Text (Get_Node (Chain.Element (I)).Name));
+            Nm : constant String := Sanitize_Unit_Name (Name_Text (Get_Node (Chain.Element (I)).Name));
          begin
             if Length (Res) > 0 then
                Append (Res, "_" & Nm);
@@ -1620,61 +1243,6 @@ package body A95_CG_Stmt.Decls is
       end loop;
       return To_String (Res);
    end Subunit_San_Name;
-
-   -- RM 7.6(17.1) / AI-83: Return True when Expr is a pure aggregate (unwrapping parens/
-   -- qualification) whose controlled subcomponent/element expressions are themselves aggregates
-   -- (not function calls or object copies whose temporaries still need Adjust).
-   function Is_Aggregate_Init
-     (Ctx  : in out A95_CG_State.Context;
-      Expr : Node_Id) return Boolean
-   is
-      Cur : Node_Id := Expr;
-   begin
-      for Step in 1 .. 16 loop
-         exit when not Node_Valid (Cur);
-         declare
-            R : constant Node_Rec := Get_Node (Cur);
-         begin
-            exit when R.Elem_Kind /= An_Expression;
-            case R.Expr_Kind is
-               when A_Parenthesized_Expression =>
-                  Cur := R.C1;
-               when A_Qualified_Expression =>
-                  Cur := R.C2;
-               when A_Record_Aggregate
-                  | An_Extension_Aggregate
-                  | A_Positional_Array_Aggregate
-                  | A_Named_Array_Aggregate
-               =>
-                  for I in 1 .. List_Length (R.L1) loop
-                     declare
-                        Assoc : constant Node_Id := List_Item (R.L1, I);
-                        AR    : constant Node_Rec := Get_Node (Assoc);
-                        Val_E : constant Node_Id :=
-                          (if AR.Elem_Kind = An_Association then AR.C2 else Assoc);
-                     begin
-                        if Node_Valid (Val_E) then
-                           declare
-                              VT : constant Node_Id := Get_Node (Val_E).Sem_Type;
-                           begin
-                              if Node_Valid (VT)
-                                and then Has_Controlled_Parts_Local (Ctx, VT)
-                                and then not Is_Aggregate_Init (Ctx, Val_E)
-                              then
-                                 return False;
-                              end if;
-                           end;
-                        end if;
-                     end;
-                  end loop;
-                  return True;
-               when others =>
-                  return False;
-            end case;
-         end;
-      end loop;
-      return False;
-   end Is_Aggregate_Init;
 
    procedure Emit_Dyn_Array_Elem_Init_Loop
      (Ctx         : in out A95_CG_State.Context;
@@ -1900,7 +1468,7 @@ package body A95_CG_Stmt.Decls is
                then
                   declare
                      Nxt : constant Node_Id :=
-                       Full_Type_Decl (Base_Type_Decl (Resolve_Type_Mark_Local (Get_Node (CR.C2).C1)));
+                       Full_Type_Decl (Base_Type_Decl (Resolve_Type_Mark (Get_Node (CR.C2).C1)));
                   begin
                      exit when not Node_Valid (Nxt) or else Nxt = Cur_T;
                      Cur_T := Nxt;
@@ -1925,7 +1493,7 @@ package body A95_CG_Stmt.Decls is
                         declare
                            DS  : constant Node_Id  := List_Item (DL, DI);
                            DSR : constant Node_Rec := Get_Node (DS);
-                           DT  : constant Node_Id  := Resolve_Type_Mark_Local (DSR.C1);
+                           DT  : constant Node_Id  := Resolve_Type_Mark (DSR.C1);
                         begin
                            for DJ in 1 .. List_Length (DSR.L1) loop
                               Append_Comp_Cmp (List_Item (DSR.L1, DJ), DT);
@@ -1960,7 +1528,7 @@ package body A95_CG_Stmt.Decls is
                                        CT := CNR.Sem_Type;
                                     end if;
                                     if not Node_Valid (CT) and then Node_Valid (CNR.C1) then
-                                       CT := Resolve_Type_Mark_Local (CNR.C1);
+                                       CT := Resolve_Type_Mark (CNR.C1);
                                     end if;
                                     Append_Comp_Cmp (CDN, CT);
                                  end;
@@ -2249,6 +1817,89 @@ package body A95_CG_Stmt.Decls is
       end if;
    end Zero_Literal_For;
 
+   -- Freeze a non-per-object scalar expression in a record/protected component constraint
+   -- into a one-shot global variable so it is evaluated once at type elaboration (RM 3.8(18/1)).
+   function Freeze_POE_Expr
+     (Ctx    : in out A95_CG_State.Context;
+      Expr_N : Node_Id) return Node_Id
+   is
+   begin
+      if not Node_Valid (Expr_N) or else Is_Terminated (Ctx.E) then
+         return Expr_N;
+      end if;
+      declare
+         ER : constant Node_Rec := Get_Node (Expr_N);
+      begin
+         if ER.Elem_Kind = An_Expression
+           and then ER.Expr_Kind in An_Integer_Literal | A_Real_Literal | A_Character_Literal
+         then
+            return Expr_N;
+         end if;
+         declare
+            EV : constant Expr_Val := Emit_Expr (Ctx, Expr_N);
+         begin
+            if EV.Kind /= EK_Scalar or else Length (EV.Reg) = 0 or else Length (EV.Pir_Type) = 0 then
+               return Expr_N;
+            end if;
+            declare
+               PTy   : constant String  := To_String (EV.Pir_Type);
+               Aln   : constant Natural := Natural'Max (1, EV.Align);
+               Sym   : constant String  := "@__ada_poe_" & Img (Next_Sym_Id (Ctx.E));
+               GA    : constant String  := Next_Reg (Ctx.E, "poea");
+               Tmp_D : constant Node_Id := New_Node (ER.Unit, A_Declaration);
+               Tmp_N : constant Node_Id := New_Node (ER.Unit, A_Defining_Name);
+               Ref_N : constant Node_Id := New_Node (ER.Unit, An_Expression);
+               TDR2  : Node_Rec;
+               TNR   : Node_Rec;
+               RNR   : Node_Rec;
+               VI    : Var_Info;
+            begin
+               Add_Global_Decl (Ctx.E, Sym,
+                 Sym & " = global " & PTy & " = " & Zero_Literal_For (PTy) &
+                 ", align " & Img (Aln));
+               Emit_Inst (Ctx.E, GA & " = addr " & Sym);
+               Emit_Inst (Ctx.E, "store." & PTy & " " & To_String (EV.Reg) & ", " & GA &
+                 ", align " & Img (Aln));
+
+               TNR.Id            := Tmp_N;
+               TNR.Elem_Kind     := A_Defining_Name;
+               TNR.Def_Name_Kind := A_Defining_Identifier;
+               TNR.Parent        := Tmp_D;
+               TNR.Sem_Decl      := Tmp_D;
+               TNR.Sem_Type      := EV.Ada_Type;
+               TNR.Unit          := ER.Unit;
+               Set_Node (Tmp_N, TNR);
+
+               TDR2.Id        := Tmp_D;
+               TDR2.Elem_Kind := A_Declaration;
+               TDR2.Decl_Kind := A_Variable_Declaration;
+               TDR2.L1        := Make_List_1 (Tmp_N);
+               TDR2.Sem_Type  := EV.Ada_Type;
+               TDR2.Unit      := ER.Unit;
+               Set_Node (Tmp_D, TDR2);
+
+               VI.Kind     := VK_Global;
+               VI.Pir_Name := To_Unbounded_String (Sym);
+               VI.Pir_Type := EV.Pir_Type;
+               VI.Ada_Type := EV.Ada_Type;
+               VI.Align    := Aln;
+               Ctx.Vars.Include (Tmp_N, VI);
+               Ctx.Vars.Include (Tmp_D, VI);
+
+               RNR.Id        := Ref_N;
+               RNR.Elem_Kind := An_Expression;
+               RNR.Expr_Kind := An_Identifier;
+               RNR.Sem_Def   := Tmp_N;
+               RNR.Sem_Decl  := Tmp_D;
+               RNR.Sem_Type  := EV.Ada_Type;
+               RNR.Unit      := ER.Unit;
+               Set_Node (Ref_N, RNR);
+               return Ref_N;
+            end;
+         end;
+      end;
+   end Freeze_POE_Expr;
+
    function Is_Imported_Subp (Ctx : A95_CG_State.Context; Decl : Node_Id) return Boolean is
       DN : constant Node_Id := First_Def_Name (Decl);
    begin
@@ -2260,9 +1911,6 @@ package body A95_CG_Stmt.Decls is
       end if;
       return False;
    end Is_Imported_Subp;
-
-   function Link_Prefix (Export_All : Boolean) return String is
-     (if Export_All then "export " else "");
 
    -- RM 9.2(2) & RM 10.2(25): Tasks declared in a library package specification
    -- that has a body (or whose task type is declared in that package spec) must NOT
@@ -2282,7 +1930,7 @@ package body A95_CG_Stmt.Decls is
       end if;
       if Node_Valid (Task_T) then
          declare
-            Base : constant Node_Id := Resolve_Type_Mark_Local (Task_T);
+            Base : constant Node_Id := Resolve_Type_Mark (Task_T);
             RT   : constant Node_Id :=
               (if Node_Valid (Base) then Full_Type_Decl (Root_Type_Decl (Base)) else Nil_Node_Id);
          begin
@@ -2304,7 +1952,7 @@ package body A95_CG_Stmt.Decls is
       Obj_Ptr  : String;
       Obj_Type : Node_Id)
    is
-      Base  : constant Node_Id := Resolve_Type_Mark_Local (Obj_Type);
+      Base  : constant Node_Id := Resolve_Type_Mark (Obj_Type);
       PDecl : constant Node_Id :=
         (if Node_Valid (Base) then Full_Type_Decl (Root_Type_Decl (Base)) else Nil_Node_Id);
    begin
@@ -2583,6 +2231,50 @@ package body A95_CG_Stmt.Decls is
       Init_Expr : constant Node_Id := Rec.C2;
       Has_Init  : constant Boolean := Node_Valid (Init_Expr);
       Empty_S   : Str_Array;
+
+      procedure Alloc_Dyn_Array_Desc
+        (ND_Arg   : Natural;
+         Eff_LPfx : String;
+         DN_Arg   : Node_Id;
+         VI_Arg   : in out Var_Info;
+         Desc_Out : out Unbounded_String)
+      is
+         DTy : constant String := Get_Arr_Desc_Type (Ctx, ND_Arg);
+      begin
+         Desc_Out := Null_Unbounded_String;
+         if Is_Global then
+            declare
+               DSym : constant String := Global_Var_Sym (Ctx, DN_Arg);
+               DA   : constant String := Next_Reg (Ctx.E, "gda");
+            begin
+               Add_Global_Decl (Ctx.E, DSym,
+                 Eff_LPfx & DSym & " = global " & DTy & " = zeroinit, align 8");
+               VI_Arg.Kind        := VK_Dyn_Array;
+               VI_Arg.Pir_Name    := To_Unbounded_String (DSym);
+               VI_Arg.Pir_Type    := To_Unbounded_String ("ptr");
+               VI_Arg.Has_Desc    := True;
+               VI_Arg.Desc_Global := To_Unbounded_String (DSym);
+               VI_Arg.NDims       := ND_Arg;
+               if not Is_Terminated (Ctx.E) then
+                  Emit_Inst (Ctx.E, DA & " = addr " & DSym);
+                  Desc_Out := To_Unbounded_String (DA);
+               end if;
+            end;
+         else
+            declare
+               Loc : constant String := Next_Reg (Ctx.E, "lad");
+            begin
+               Emit_Entry_Alloca (Ctx.E, Loc & " = alloca " & DTy & ", align 8");
+               VI_Arg.Kind        := VK_Dyn_Array;
+               VI_Arg.Pir_Name    := To_Unbounded_String (Loc);
+               VI_Arg.Pir_Type    := To_Unbounded_String ("ptr");
+               VI_Arg.Has_Desc    := True;
+               VI_Arg.Desc_Global := Null_Unbounded_String;
+               VI_Arg.NDims       := ND_Arg;
+               Desc_Out := To_Unbounded_String (Loc);
+            end;
+         end if;
+      end Alloc_Dyn_Array_Desc;
    begin
       -- Emit each defining identifier in the declaration (RM 3.3.1: elaborate in order)
       for I in 1 .. List_Length (Rec.L1) loop
@@ -2622,7 +2314,7 @@ package body A95_CG_Stmt.Decls is
                            end;
                         elsif CK in An_Index_Constraint | A_Discriminant_Constraint then
                            declare
-                              Acc_Base : constant Node_Id := Resolve_Type_Mark_Local (Get_Node (Obj_Type).C1);
+                              Acc_Base : constant Node_Id := Resolve_Type_Mark (Get_Node (Obj_Type).C1);
                            begin
                               if Node_Valid (Acc_Base) and then Is_Access (Acc_Base) then
                                  declare
@@ -2685,7 +2377,7 @@ package body A95_CG_Stmt.Decls is
             -- Determine constrainedness for discriminated records (RM 3.7.2(3), 3.10(9), 3.3.1(9))
             if Rec.Decl_Kind = A_Constant_Declaration
               or else (Rec.Is_Aliased and then TI.Kind = TK_Record)
-              or else (TI.Kind = TK_Record and then not Has_Default_Discs_Local (Obj_Type))
+              or else (TI.Kind = TK_Record and then not Has_Defaulted_Discriminants (Obj_Type))
               or else not Is_Unconstrained_With_Derived (Obj_Type)
               or else (Node_Valid (Obj_Type)
                        and then Get_Node (Obj_Type).Elem_Kind = A_Definition
@@ -2769,7 +2461,7 @@ package body A95_CG_Stmt.Decls is
                 An_Index_Constraint | A_Discriminant_Constraint
             then
                declare
-                  Acc_Base : constant Node_Id := Resolve_Type_Mark_Local (Get_Node (Obj_Type).C1);
+                  Acc_Base : constant Node_Id := Resolve_Type_Mark (Get_Node (Obj_Type).C1);
                begin
                   if Node_Valid (Acc_Base) and then Is_Access (Acc_Base) then
                      Elaborate_Access_Constraint_Bounds
@@ -2894,41 +2586,9 @@ package body A95_CG_Stmt.Decls is
                   -- Must be initialized by expression whose bounds determine the object's bounds
                   declare
                      ND   : constant Natural := Natural'Max (1, TI.NDims);
-                     DTy  : constant String := Get_Arr_Desc_Type (Ctx, ND);
                      Desc : Unbounded_String;
                   begin
-                     if Is_Global then
-                        declare
-                           DSym : constant String := Global_Var_Sym (Ctx, DN);
-                           DA   : constant String := Next_Reg (Ctx.E, "gda");
-                        begin
-                           Add_Global_Decl (Ctx.E, DSym,
-                             Eff_LPfx & DSym & " = global " & DTy & " = zeroinit, align 8");
-                           VI.Kind        := VK_Dyn_Array;
-                           VI.Pir_Name    := To_Unbounded_String (DSym);
-                           VI.Pir_Type    := To_Unbounded_String ("ptr");
-                           VI.Has_Desc    := True;
-                           VI.Desc_Global := To_Unbounded_String (DSym);
-                           VI.NDims       := ND;
-                           if not Is_Terminated (Ctx.E) then
-                              Emit_Inst (Ctx.E, DA & " = addr " & DSym);
-                              Desc := To_Unbounded_String (DA);
-                           end if;
-                        end;
-                     else
-                        declare
-                           Loc : constant String := Next_Reg (Ctx.E, "lad");
-                        begin
-                           Emit_Entry_Alloca (Ctx.E, Loc & " = alloca " & DTy & ", align 8");
-                           VI.Kind        := VK_Dyn_Array;
-                           VI.Pir_Name    := To_Unbounded_String (Loc);
-                           VI.Pir_Type    := To_Unbounded_String ("ptr");
-                           VI.Has_Desc    := True;
-                           VI.Desc_Global := Null_Unbounded_String;
-                           VI.NDims       := ND;
-                           Desc := To_Unbounded_String (Loc);
-                        end;
-                     end if;
+                     Alloc_Dyn_Array_Desc (ND, Eff_LPfx, DN, VI, Desc);
 
                      if Has_Init and then not Is_Terminated (Ctx.E) then
                         declare
@@ -2961,11 +2621,11 @@ package body A95_CG_Stmt.Decls is
                               end;
                            end if;
                            Emit_Call_Or_Invoke (Ctx, "@__ada_alloc", To_String (Bytes_R), "ptr", Buf_Ptr);
-                           if Has_Controlled_Parts_Local (Ctx, TI.Elem_Type) then
+                           if Type_Has_Controlled_Parts (Ctx, TI.Elem_Type) then
                               Emit_Dyn_Array_Elem_Init_Loop
                                 (Ctx, To_String (Buf_Ptr), To_String (IV.Reg), To_String (Tot_El),
                                  TI.Elem_Type, ESz, EAl, Has_Src => True,
-                                 Is_Agg_Init => Is_Aggregate_Init (Ctx, Init_Expr));
+                                 Is_Agg_Init => A95_CG_Expr.Composite.Is_Pure_Aggregate_Expr (Ctx, Init_Expr));
                            else
                               declare
                                  Has_B : constant String := Next_Reg (Ctx.E, "ahb");
@@ -3034,7 +2694,7 @@ package body A95_CG_Stmt.Decls is
                              ", " & To_String (Sz_R) & ", align 8");
                            Emit_Inst (Ctx.E, "store.ptr " & To_String (Buf_R) & ", " & To_String (Slot_Ptr) & ", align 8");
                            if TI.Is_Controlled or else Is_Controlled_Type (Ctx.Sem.all, Obj_Type) then
-                              if not Is_Aggregate_Init (Ctx, Init_Expr) then
+                              if not A95_CG_Expr.Composite.Is_Pure_Aggregate_Expr (Ctx, Init_Expr) then
                                  A95_CG_Expr.Composite.Emit_Controlled_Adjust (Ctx, To_String (Buf_R), Obj_Type);
                               end if;
                               A95_CG_Expr.Composite.Emit_Register_Finalizer (Ctx, To_String (Buf_R), Obj_Type);
@@ -3130,7 +2790,6 @@ package body A95_CG_Stmt.Decls is
                   if TI.Kind = TK_Constrained_Array and then TI.Is_Dynamic then
                      declare
                         ND      : constant Natural := Natural'Max (1, TI.NDims);
-                        DTy     : constant String := Get_Arr_Desc_Type (Ctx, ND);
                         Desc    : Unbounded_String;
                         ETI     : constant Type_Info := Get_Type_Info (Ctx, TI.Elem_Type);
                         ESz     : constant Natural :=
@@ -3144,38 +2803,7 @@ package body A95_CG_Stmt.Decls is
                         Buf_Ptr : Unbounded_String;
                         Dummy_V : Expr_Val;
                      begin
-                        if Is_Global then
-                           declare
-                              DSym : constant String := Global_Var_Sym (Ctx, DN);
-                              DA   : constant String := Next_Reg (Ctx.E, "gda");
-                           begin
-                              Add_Global_Decl (Ctx.E, DSym,
-                                Eff_LPfx & DSym & " = global " & DTy & " = zeroinit, align 8");
-                              VI.Kind        := VK_Dyn_Array;
-                              VI.Pir_Name    := To_Unbounded_String (DSym);
-                              VI.Pir_Type    := To_Unbounded_String ("ptr");
-                              VI.Has_Desc    := True;
-                              VI.Desc_Global := To_Unbounded_String (DSym);
-                              VI.NDims       := ND;
-                              if not Is_Terminated (Ctx.E) then
-                                 Emit_Inst (Ctx.E, DA & " = addr " & DSym);
-                                 Desc := To_Unbounded_String (DA);
-                              end if;
-                           end;
-                        else
-                           declare
-                              Loc : constant String := Next_Reg (Ctx.E, "lad");
-                           begin
-                              Emit_Entry_Alloca (Ctx.E, Loc & " = alloca " & DTy & ", align 8");
-                              VI.Kind        := VK_Dyn_Array;
-                              VI.Pir_Name    := To_Unbounded_String (Loc);
-                              VI.Pir_Type    := To_Unbounded_String ("ptr");
-                              VI.Has_Desc    := True;
-                              VI.Desc_Global := Null_Unbounded_String;
-                              VI.NDims       := ND;
-                              Desc := To_Unbounded_String (Loc);
-                           end;
-                        end if;
+                        Alloc_Dyn_Array_Desc (ND, Eff_LPfx, DN, VI, Desc);
 
                         if not Is_Terminated (Ctx.E) then
                            Dummy_V.Ada_Type := Obj_Type;
@@ -3266,11 +2894,11 @@ package body A95_CG_Stmt.Decls is
                                           A95_CG_Expr.Arrays.Emit_Array_Length_Check (Ctx, LV, IV, ND);
                                        end;
                                     end if;
-                                    if Has_Controlled_Parts_Local (Ctx, TI.Elem_Type) then
+                                    if Type_Has_Controlled_Parts (Ctx, TI.Elem_Type) then
                                        Emit_Dyn_Array_Elem_Init_Loop
                                          (Ctx, To_String (Buf_Ptr), To_String (IV.Reg), To_String (Tot_El),
                                           TI.Elem_Type, ESz, EAl, Has_Src => True,
-                                          Is_Agg_Init => Is_Aggregate_Init (Ctx, Init_Expr));
+                                          Is_Agg_Init => A95_CG_Expr.Composite.Is_Pure_Aggregate_Expr (Ctx, Init_Expr));
                                     else
                                        declare
                                           Has_B : constant String := Next_Reg (Ctx.E, "ahb");
@@ -3288,7 +2916,7 @@ package body A95_CG_Stmt.Decls is
                                     end if;
                                  end;
                               end;
-                           elsif Has_Controlled_Parts_Local (Ctx, TI.Elem_Type)
+                           elsif Type_Has_Controlled_Parts (Ctx, TI.Elem_Type)
                              or else ETI.Kind in TK_Record | TK_Task | TK_Protected | TK_Constrained_Array
                            then
                               Emit_Dyn_Array_Elem_Init_Loop
@@ -3360,8 +2988,8 @@ package body A95_CG_Stmt.Decls is
                                           A95_CG_Expr.Arrays.Emit_Array_Length_Check (Ctx, LV, IV, TI.NDims);
                                        end if;
                                     end;
-                                    if Has_Controlled_Parts_Local (Ctx, TI.Elem_Type) then
-                                       if Is_Aggregate_Init (Ctx, Init_Expr) then
+                                    if Type_Has_Controlled_Parts (Ctx, TI.Elem_Type) then
+                                       if A95_CG_Expr.Composite.Is_Pure_Aggregate_Expr (Ctx, Init_Expr) then
                                           -- RM 7.6(17.1) / AI-83: Aggregate initializes object in place (no Adjust)
                                           if TI.Byte_Size > 0 then
                                              Emit_Inst (Ctx.E, "memcpy " & To_String (Ptr) & ", " & To_String (IV.Reg) &
@@ -3380,7 +3008,7 @@ package body A95_CG_Stmt.Decls is
                                     if TI.Kind = TK_Record and then not Exp_Discs.Is_Empty then
                                        Emit_Check_Obj_Disc_Values (Ctx, To_String (IV.Reg), Exp_Discs);
                                     end if;
-                                    if Is_Aggregate_Init (Ctx, Init_Expr) and then Has_Controlled_Parts_Local (Ctx, Obj_Type) then
+                                    if A95_CG_Expr.Composite.Is_Pure_Aggregate_Expr (Ctx, Init_Expr) and then Type_Has_Controlled_Parts (Ctx, Obj_Type) then
                                        -- RM 7.6(17.1) / AI-83: Aggregate initializes controlled object in place (no Adjust)
                                        if TI.Byte_Size > 0 then
                                           Emit_Inst (Ctx.E, "memcpy " & To_String (Ptr) & ", " & To_String (IV.Reg) &
@@ -3481,7 +3109,7 @@ package body A95_CG_Stmt.Decls is
       Export_All : Boolean)
    is
       Rec  : Node_Rec;
-      LPfx : constant String := Link_Prefix (Export_All);
+      LPfx : constant String := (if Export_All then "export " else "");
    begin
       if not Node_Valid (Decl) then
          return;
@@ -3612,11 +3240,10 @@ package body A95_CG_Stmt.Decls is
                   begin
                      if Tag_Sym'Length > 0 and then not Is_Terminated (Ctx.E) then
                         declare
-                           TP    : constant String := Next_Reg (Ctx.E, "tagp");
-                           Dummy : Unbounded_String;
+                           TP : constant String := Next_Reg (Ctx.E, "tagp");
                         begin
                            Emit_Inst (Ctx.E, TP & " = addr " & Tag_Sym);
-                           Emit_Call_Or_Invoke (Ctx, "@__ada_tag_register", TP, "", Dummy, Nounwind => True);
+                           Emit_Call_Or_Invoke (Ctx, "@__ada_tag_register", TP, Nounwind => True);
                         end;
                      end if;
                   end;
@@ -3706,7 +3333,7 @@ package body A95_CG_Stmt.Decls is
                                       and then Node_Valid (TDR.C1)
                                     then
                                        declare
-                                          PT : constant Node_Id := Resolve_Type_Mark_Local (TDR.C1);
+                                          PT : constant Node_Id := Resolve_Type_Mark (TDR.C1);
                                        begin
                                           if Node_Valid (PT) and then Full_Type_Decl (PT) /= FT
                                             and then Local_Type_Has_Tasks (PT, Depth + 1)
@@ -3761,7 +3388,7 @@ package body A95_CG_Stmt.Decls is
                   declare
                      Des_T : constant Node_Id := Designated_Type (Decl);
                   begin
-                     if Node_Valid (Des_T) and then Has_Controlled_Parts_Local (Ctx, Des_T) then
+                     if Node_Valid (Des_T) and then Type_Has_Controlled_Parts (Ctx, Des_T) then
                         declare
                            Col_Fin : Unbounded_String;
                            DN      : constant Node_Id := First_Def_Name (Decl);
@@ -3826,7 +3453,7 @@ package body A95_CG_Stmt.Decls is
                then
                   declare
                      Des_Sub : constant Node_Id := Get_Node (Rec.C2).C1;
-                     Mark_T  : constant Node_Id := Resolve_Type_Mark_Local (Get_Node (Des_Sub).C1);
+                     Mark_T  : constant Node_Id := Resolve_Type_Mark (Get_Node (Des_Sub).C1);
                      Des_T   : constant Node_Id :=
                        (if Node_Valid (Mark_T) and then Is_Access (Mark_T)
                         then Designated_Type (Mark_T)
@@ -3862,7 +3489,7 @@ package body A95_CG_Stmt.Decls is
                              and then Node_Valid (RR.C2)
                            then
                               declare
-                                 Sub_T   : constant Node_Id := Resolve_Type_Mark_Local (RR.C1);
+                                 Sub_T   : constant Node_Id := Resolve_Type_Mark (RR.C1);
                                  Sub_Uns : constant Boolean :=
                                    Node_Valid (Sub_T) and then Get_Type_Info (Ctx, Sub_T).Is_Unsigned
                                    and then not Get_Type_Info (Ctx, Sub_T).Has_Enum_Rep;
@@ -3940,7 +3567,7 @@ package body A95_CG_Stmt.Decls is
                                      A_Derived_Type_Definition | A_Derived_Record_Extension_Definition
                                    and then Node_Valid (Get_Node (CR2.C2).C1)
                                  then
-                                    Cur := Full_Type_Decl (Resolve_Type_Mark_Local (Get_Node (CR2.C2).C1));
+                                    Cur := Full_Type_Decl (Resolve_Type_Mark (Get_Node (CR2.C2).C1));
                                     if Cur = Owner then
                                        return True;
                                     end if;
@@ -4029,84 +3656,6 @@ package body A95_CG_Stmt.Decls is
                         return False;
                      end Node_Is_Per_Object;
 
-                     function Freeze_POE_Expr (Expr_N : Node_Id) return Node_Id is
-                     begin
-                        if not Node_Valid (Expr_N) or else Is_Terminated (Ctx.E) then
-                           return Expr_N;
-                        end if;
-                        declare
-                           ER : constant Node_Rec := Get_Node (Expr_N);
-                        begin
-                           if ER.Elem_Kind = An_Expression
-                             and then ER.Expr_Kind in An_Integer_Literal | A_Real_Literal | A_Character_Literal
-                           then
-                              return Expr_N;
-                           end if;
-                           declare
-                              EV  : constant Expr_Val := Emit_Expr (Ctx, Expr_N);
-                           begin
-                              if EV.Kind /= EK_Scalar or else Length (EV.Reg) = 0 or else Length (EV.Pir_Type) = 0 then
-                                 return Expr_N;
-                              end if;
-                              declare
-                                 PTy   : constant String  := To_String (EV.Pir_Type);
-                                 Aln   : constant Natural := Natural'Max (1, EV.Align);
-                                 Sym   : constant String  := "@__ada_poe_" & Img (Next_Sym_Id (Ctx.E));
-                                 GA    : constant String  := Next_Reg (Ctx.E, "poea");
-                                 Tmp_D : constant Node_Id := New_Node (ER.Unit, A_Declaration);
-                                 Tmp_N : constant Node_Id := New_Node (ER.Unit, A_Defining_Name);
-                                 Ref_N : constant Node_Id := New_Node (ER.Unit, An_Expression);
-                                 TDR2  : Node_Rec;
-                                 TNR   : Node_Rec;
-                                 RNR   : Node_Rec;
-                                 VI    : Var_Info;
-                              begin
-                                 Add_Global_Decl (Ctx.E, Sym,
-                                   Sym & " = global " & PTy & " = " & Zero_Literal_For (PTy) &
-                                   ", align " & Img (Aln));
-                                 Emit_Inst (Ctx.E, GA & " = addr " & Sym);
-                                 Emit_Inst (Ctx.E, "store." & PTy & " " & To_String (EV.Reg) & ", " & GA &
-                                   ", align " & Img (Aln));
-
-                                 TNR.Id            := Tmp_N;
-                                 TNR.Elem_Kind     := A_Defining_Name;
-                                 TNR.Def_Name_Kind := A_Defining_Identifier;
-                                 TNR.Parent        := Tmp_D;
-                                 TNR.Sem_Decl      := Tmp_D;
-                                 TNR.Sem_Type      := EV.Ada_Type;
-                                 TNR.Unit          := ER.Unit;
-                                 Set_Node (Tmp_N, TNR);
-
-                                 TDR2.Id        := Tmp_D;
-                                 TDR2.Elem_Kind := A_Declaration;
-                                 TDR2.Decl_Kind := A_Variable_Declaration;
-                                 TDR2.L1        := Make_List_1 (Tmp_N);
-                                 TDR2.Sem_Type  := EV.Ada_Type;
-                                 TDR2.Unit      := ER.Unit;
-                                 Set_Node (Tmp_D, TDR2);
-
-                                 VI.Kind     := VK_Global;
-                                 VI.Pir_Name := To_Unbounded_String (Sym);
-                                 VI.Pir_Type := EV.Pir_Type;
-                                 VI.Ada_Type := EV.Ada_Type;
-                                 VI.Align    := Aln;
-                                 Ctx.Vars.Include (Tmp_N, VI);
-                                 Ctx.Vars.Include (Tmp_D, VI);
-
-                                 RNR.Id        := Ref_N;
-                                 RNR.Elem_Kind := An_Expression;
-                                 RNR.Expr_Kind := An_Identifier;
-                                 RNR.Sem_Def   := Tmp_N;
-                                 RNR.Sem_Decl  := Tmp_D;
-                                 RNR.Sem_Type  := EV.Ada_Type;
-                                 RNR.Unit      := ER.Unit;
-                                 Set_Node (Ref_N, RNR);
-                                 return Ref_N;
-                              end;
-                           end;
-                        end;
-                     end Freeze_POE_Expr;
-
                      procedure Elab_Per_Object_Constraint (Constr : Node_Id) is
                         CR : Node_Rec := Get_Node (Constr);
                         CK : constant Constraint_Kinds := CR.Constraint_Kind;
@@ -4134,7 +3683,7 @@ package body A95_CG_Stmt.Decls is
                                        for CI in 1 .. NCh loop
                                           exit when Is_Terminated (Ctx.E);
                                           declare
-                                             Frz : constant Node_Id := Freeze_POE_Expr (Ex_N);
+                                             Frz : constant Node_Id := Freeze_POE_Expr (Ctx, Ex_N);
                                              NA  : constant Node_Id := New_Node (AR.Unit, An_Association);
                                              NAR : Node_Rec         := AR;
                                           begin
@@ -4147,7 +3696,7 @@ package body A95_CG_Stmt.Decls is
                                        end loop;
                                     else
                                        declare
-                                          Frz : constant Node_Id := Freeze_POE_Expr (Ex_N);
+                                          Frz : constant Node_Id := Freeze_POE_Expr (Ctx, Ex_N);
                                        begin
                                           if Frz /= Ex_N then
                                              if AR.Elem_Kind = An_Association then
@@ -4182,10 +3731,10 @@ package body A95_CG_Stmt.Decls is
                                  then
                                     if RR.Disc_Range_Kind = A_Discrete_Simple_Expression_Range then
                                        if Node_Valid (RR.C1) and then not Node_Is_Per_Object (RR.C1) then
-                                          RR.C1 := Freeze_POE_Expr (RR.C1);
+                                          RR.C1 := Freeze_POE_Expr (Ctx, RR.C1);
                                        end if;
                                        if Node_Valid (RR.C2) and then not Node_Is_Per_Object (RR.C2) then
-                                          RR.C2 := Freeze_POE_Expr (RR.C2);
+                                          RR.C2 := Freeze_POE_Expr (Ctx, RR.C2);
                                        end if;
                                        Set_Node (Rng_N, RR);
                                     elsif RR.Disc_Range_Kind = A_Discrete_Subtype_Indication
@@ -4196,10 +3745,10 @@ package body A95_CG_Stmt.Decls is
                                           SR : Node_Rec := Get_Node (RR.C2);
                                        begin
                                           if Node_Valid (SR.C1) and then not Node_Is_Per_Object (SR.C1) then
-                                             SR.C1 := Freeze_POE_Expr (SR.C1);
+                                             SR.C1 := Freeze_POE_Expr (Ctx, SR.C1);
                                           end if;
                                           if Node_Valid (SR.C2) and then not Node_Is_Per_Object (SR.C2) then
-                                             SR.C2 := Freeze_POE_Expr (SR.C2);
+                                             SR.C2 := Freeze_POE_Expr (Ctx, SR.C2);
                                           end if;
                                           Set_Node (RR.C2, SR);
                                        end;
@@ -4208,10 +3757,10 @@ package body A95_CG_Stmt.Decls is
                                    and then RR.Constraint_Kind = A_Simple_Expression_Range
                                  then
                                     if Node_Valid (RR.C1) and then not Node_Is_Per_Object (RR.C1) then
-                                       RR.C1 := Freeze_POE_Expr (RR.C1);
+                                       RR.C1 := Freeze_POE_Expr (Ctx, RR.C1);
                                     end if;
                                     if Node_Valid (RR.C2) and then not Node_Is_Per_Object (RR.C2) then
-                                       RR.C2 := Freeze_POE_Expr (RR.C2);
+                                       RR.C2 := Freeze_POE_Expr (Ctx, RR.C2);
                                     end if;
                                     Set_Node (Rng_N, RR);
                                  end if;
@@ -4264,7 +3813,7 @@ package body A95_CG_Stmt.Decls is
                                              elsif CK in An_Index_Constraint | A_Discriminant_Constraint then
                                                 declare
                                                    Mark_T : constant Node_Id :=
-                                                     Resolve_Type_Mark_Local (Get_Node (Sub_Ind).C1);
+                                                     Resolve_Type_Mark (Get_Node (Sub_Ind).C1);
                                                 begin
                                                    if Node_Valid (Mark_T) then
                                                       Do_Elab := True;
@@ -4390,7 +3939,7 @@ package body A95_CG_Stmt.Decls is
                           and then Ctx.Sem /= null and then not Is_Terminated (Ctx.E)
                         then
                            declare
-                              Par_T : constant Node_Id := Resolve_Type_Mark_Local (Ind.C1);
+                              Par_T : constant Node_Id := Resolve_Type_Mark (Ind.C1);
                               New_I : Sem_Info_Rec;
                               Par_I : Sem_Info_Rec;
                               Cur_P : Node_Id := Par_T;
@@ -4490,7 +4039,7 @@ package body A95_CG_Stmt.Decls is
                            end;
                         elsif CK in An_Index_Constraint | A_Discriminant_Constraint then
                            declare
-                              Base_T : constant Node_Id := Resolve_Type_Mark_Local (Ind.C1);
+                              Base_T : constant Node_Id := Resolve_Type_Mark (Ind.C1);
                            begin
                               if Node_Valid (Base_T) and then Is_Access (Base_T) then
                                  Elaborate_Access_Constraint_Bounds
@@ -4532,7 +4081,7 @@ package body A95_CG_Stmt.Decls is
                                                   and then Node_Valid (Get_Node (Rng_N).C2)
                                                 then
                                                    declare
-                                                      Sub_T   : constant Node_Id := Resolve_Type_Mark_Local (Get_Node (Rng_N).C1);
+                                                      Sub_T   : constant Node_Id := Resolve_Type_Mark (Get_Node (Rng_N).C1);
                                                       Sub_Uns : constant Boolean :=
                                                         Node_Valid (Sub_T) and then Get_Type_Info (Ctx, Sub_T).Is_Unsigned
                                                         and then not Get_Type_Info (Ctx, Sub_T).Has_Enum_Rep;
@@ -4655,84 +4204,6 @@ package body A95_CG_Stmt.Decls is
                      end loop;
                      return False;
                   end Prot_Refs_Disc;
-
-                  function Freeze_Prot_POE (Expr_N : Node_Id) return Node_Id is
-                  begin
-                     if not Node_Valid (Expr_N) or else Is_Terminated (Ctx.E) then
-                        return Expr_N;
-                     end if;
-                     declare
-                        ER : constant Node_Rec := Get_Node (Expr_N);
-                     begin
-                        if ER.Elem_Kind = An_Expression
-                          and then ER.Expr_Kind in An_Integer_Literal | A_Real_Literal | A_Character_Literal
-                        then
-                           return Expr_N;
-                        end if;
-                        declare
-                           EV : constant Expr_Val := Emit_Expr (Ctx, Expr_N);
-                        begin
-                           if EV.Kind /= EK_Scalar or else Length (EV.Reg) = 0 or else Length (EV.Pir_Type) = 0 then
-                              return Expr_N;
-                           end if;
-                           declare
-                              PTy   : constant String  := To_String (EV.Pir_Type);
-                              Aln   : constant Natural := Natural'Max (1, EV.Align);
-                              Sym   : constant String  := "@__ada_poe_" & Img (Next_Sym_Id (Ctx.E));
-                              GA    : constant String  := Next_Reg (Ctx.E, "poea");
-                              Tmp_D : constant Node_Id := New_Node (ER.Unit, A_Declaration);
-                              Tmp_N : constant Node_Id := New_Node (ER.Unit, A_Defining_Name);
-                              Ref_N : constant Node_Id := New_Node (ER.Unit, An_Expression);
-                              TDR2  : Node_Rec;
-                              TNR   : Node_Rec;
-                              RNR   : Node_Rec;
-                              VI    : Var_Info;
-                           begin
-                              Add_Global_Decl (Ctx.E, Sym,
-                                Sym & " = global " & PTy & " = " & Zero_Literal_For (PTy) &
-                                ", align " & Img (Aln));
-                              Emit_Inst (Ctx.E, GA & " = addr " & Sym);
-                              Emit_Inst (Ctx.E, "store." & PTy & " " & To_String (EV.Reg) & ", " & GA &
-                                ", align " & Img (Aln));
-
-                              TNR.Id            := Tmp_N;
-                              TNR.Elem_Kind     := A_Defining_Name;
-                              TNR.Def_Name_Kind := A_Defining_Identifier;
-                              TNR.Parent        := Tmp_D;
-                              TNR.Sem_Decl      := Tmp_D;
-                              TNR.Sem_Type      := EV.Ada_Type;
-                              TNR.Unit          := ER.Unit;
-                              Set_Node (Tmp_N, TNR);
-
-                              TDR2.Id        := Tmp_D;
-                              TDR2.Elem_Kind := A_Declaration;
-                              TDR2.Decl_Kind := A_Variable_Declaration;
-                              TDR2.L1        := Make_List_1 (Tmp_N);
-                              TDR2.Sem_Type  := EV.Ada_Type;
-                              TDR2.Unit      := ER.Unit;
-                              Set_Node (Tmp_D, TDR2);
-
-                              VI.Kind     := VK_Global;
-                              VI.Pir_Name := To_Unbounded_String (Sym);
-                              VI.Pir_Type := EV.Pir_Type;
-                              VI.Ada_Type := EV.Ada_Type;
-                              VI.Align    := Aln;
-                              Ctx.Vars.Include (Tmp_N, VI);
-                              Ctx.Vars.Include (Tmp_D, VI);
-
-                              RNR.Id        := Ref_N;
-                              RNR.Elem_Kind := An_Expression;
-                              RNR.Expr_Kind := An_Identifier;
-                              RNR.Sem_Def   := Tmp_N;
-                              RNR.Sem_Decl  := Tmp_D;
-                              RNR.Sem_Type  := EV.Ada_Type;
-                              RNR.Unit      := ER.Unit;
-                              Set_Node (Ref_N, RNR);
-                              return Ref_N;
-                           end;
-                        end;
-                     end;
-                  end Freeze_Prot_POE;
 
                   procedure Freeze_Prot_Entry_Families (Items : List_Slice) is
                   begin
@@ -4870,7 +4341,7 @@ package body A95_CG_Stmt.Decls is
                                                (if AR.Elem_Kind = An_Association then AR.C2 else As_N);
                                           begin
                                              if not Prot_Refs_Disc (Ex_N) and then AR.Elem_Kind = An_Association then
-                                                AR.C2 := Freeze_Prot_POE (Ex_N);
+                                                AR.C2 := Freeze_POE_Expr (Ctx, Ex_N);
                                                 Set_Node (As_N, AR);
                                              end if;
                                           end;
@@ -5383,24 +4854,6 @@ package body A95_CG_Stmt.Decls is
                      -- Local renaming: allocate `alloca ptr`, store LV.Reg into it (VK_Local_Ptr loads from alloca!)
                      declare
                         PLoc : constant String := Next_Reg (Ctx.E, "lrnp");
-                        function Has_Def_Disc_Local (T : Node_Id) return Boolean is
-                           FT : Node_Id;
-                        begin
-                           if not Node_Valid (T) or else Is_Class_Wide (T) or else not Is_Unconstrained (T) then
-                              return False;
-                           end if;
-                           FT := Full_Type_Decl (Base_Type_Decl (T));
-                           if Node_Valid (FT) and then Node_Valid (Get_Node (FT).C1)
-                             and then Get_Node (Get_Node (FT).C1).Def_Kind = A_Known_Discriminant_Part
-                           then
-                              declare
-                                 DL : constant List_Slice := Get_Node (Get_Node (FT).C1).L1;
-                              begin
-                                 return List_Length (DL) > 0 and then Node_Valid (Get_Node (List_Item (DL, 1)).C2);
-                              end;
-                           end if;
-                           return False;
-                        end Has_Def_Disc_Local;
                      begin
                         Emit_Entry_Alloca (Ctx.E, PLoc & " = alloca ptr, align 8");
                         Emit_Inst (Ctx.E, "store.ptr " & To_String (LV.Reg) & ", " & PLoc & ", align 8");
@@ -5410,7 +4863,7 @@ package body A95_CG_Stmt.Decls is
                         Store_In_Capture_Frame (Ctx, DN, Decl, VI);
                         -- Spill constrainedness flag into Captured_Slot + 1 for nested subprograms / subunits
                         if VI.Captured_Slot > 0 and then TI.Kind = TK_Record
-                          and then Has_Def_Disc_Local (VI.Ada_Type)
+                          and then Has_Defaulted_Discriminants (VI.Ada_Type)
                           and then Length (Ctx.Cur_Frame_Reg) > 0
                           and then Length (Ctx.Cur_Frame_Type) > 0
                         then
@@ -5704,7 +5157,7 @@ package body A95_CG_Stmt.Decls is
                         if CR.Elem_Kind = A_Declaration and then CR.Decl_Kind = A_Component_Declaration then
                            declare
                               CT : constant Node_Id :=
-                                (if Node_Valid (CR.Sem_Type) then CR.Sem_Type else Resolve_Type_Mark_Local (CR.C1));
+                                (if Node_Valid (CR.Sem_Type) then CR.Sem_Type else Resolve_Type_Mark (CR.C1));
                            begin
                               if Node_Valid (CT) and then Var_Type_Has_Task (CT, Depth + 1) then
                                  return True;
@@ -5750,7 +5203,7 @@ package body A95_CG_Stmt.Decls is
                                     Rec_Def := TDR.C1;
                                  when A_Derived_Record_Extension_Definition =>
                                     declare
-                                       Par_T : constant Node_Id := Resolve_Type_Mark_Local (TDR.C1);
+                                       Par_T : constant Node_Id := Resolve_Type_Mark (TDR.C1);
                                     begin
                                        if Node_Valid (Par_T) and then Par_T /= FT
                                          and then Var_Type_Has_Task (Par_T, Depth + 1)
@@ -5761,7 +5214,7 @@ package body A95_CG_Stmt.Decls is
                                     Rec_Def := TDR.C2;
                                  when A_Derived_Type_Definition =>
                                     declare
-                                       Par_T : constant Node_Id := Resolve_Type_Mark_Local (TDR.C1);
+                                       Par_T : constant Node_Id := Resolve_Type_Mark (TDR.C1);
                                     begin
                                        if Node_Valid (Par_T) and then Par_T /= FT then
                                           return Var_Type_Has_Task (Par_T, Depth + 1);
@@ -5837,7 +5290,7 @@ package body A95_CG_Stmt.Decls is
                         if CR.Elem_Kind = A_Declaration and then CR.Decl_Kind = A_Component_Declaration then
                            declare
                               CT : constant Node_Id :=
-                                (if Node_Valid (CR.Sem_Type) then CR.Sem_Type else Resolve_Type_Mark_Local (CR.C1));
+                                (if Node_Valid (CR.Sem_Type) then CR.Sem_Type else Resolve_Type_Mark (CR.C1));
                            begin
                               if Node_Valid (CT) and then Type_Has_Local_Task_ABE (CT, Depth + 1) then
                                  return True;
@@ -5911,7 +5364,7 @@ package body A95_CG_Stmt.Decls is
                                     Rec_Def := TDR.C1;
                                  when A_Derived_Record_Extension_Definition =>
                                     declare
-                                       Par_T : constant Node_Id := Resolve_Type_Mark_Local (TDR.C1);
+                                       Par_T : constant Node_Id := Resolve_Type_Mark (TDR.C1);
                                     begin
                                        if Node_Valid (Par_T) and then Par_T /= FT
                                          and then Type_Has_Local_Task_ABE (Par_T, Depth + 1)
@@ -5922,7 +5375,7 @@ package body A95_CG_Stmt.Decls is
                                     Rec_Def := TDR.C2;
                                  when A_Derived_Type_Definition =>
                                     declare
-                                       Par_T : constant Node_Id := Resolve_Type_Mark_Local (TDR.C1);
+                                       Par_T : constant Node_Id := Resolve_Type_Mark (TDR.C1);
                                     begin
                                        if Node_Valid (Par_T) and then Par_T /= FT then
                                           return Type_Has_Local_Task_ABE (Par_T, Depth + 1);
@@ -5953,7 +5406,7 @@ package body A95_CG_Stmt.Decls is
                         if CR.Elem_Kind = A_Declaration and then CR.Decl_Kind = A_Component_Declaration then
                            declare
                               CT : constant Node_Id :=
-                                (if Node_Valid (CR.Sem_Type) then CR.Sem_Type else Resolve_Type_Mark_Local (CR.C1));
+                                (if Node_Valid (CR.Sem_Type) then CR.Sem_Type else Resolve_Type_Mark (CR.C1));
                            begin
                               if Node_Valid (CT) and then Type_Has_Local_Task_ABE (CT, Depth + 1) then
                                  Emit_Check_Type_ABE (CT, Flag_Slot, Depth + 1);
@@ -6011,7 +5464,7 @@ package body A95_CG_Stmt.Decls is
                                     Rec_Def := TDR.C1;
                                  when A_Derived_Record_Extension_Definition =>
                                     declare
-                                       Par_T : constant Node_Id := Resolve_Type_Mark_Local (TDR.C1);
+                                       Par_T : constant Node_Id := Resolve_Type_Mark (TDR.C1);
                                     begin
                                        if Node_Valid (Par_T) and then Par_T /= FT then
                                           Emit_Check_Type_ABE (Par_T, Flag_Slot, Depth + 1);
@@ -6020,7 +5473,7 @@ package body A95_CG_Stmt.Decls is
                                     Rec_Def := TDR.C2;
                                  when A_Derived_Type_Definition =>
                                     declare
-                                       Par_T : constant Node_Id := Resolve_Type_Mark_Local (TDR.C1);
+                                       Par_T : constant Node_Id := Resolve_Type_Mark (TDR.C1);
                                     begin
                                        if Node_Valid (Par_T) and then Par_T /= FT then
                                           Emit_Check_Type_ABE (Par_T, Flag_Slot, Depth + 1);
@@ -6093,7 +5546,7 @@ package body A95_CG_Stmt.Decls is
                         if CR.Elem_Kind = A_Declaration and then CR.Decl_Kind = A_Component_Declaration then
                            declare
                               CT : constant Node_Id :=
-                                (if Node_Valid (CR.Sem_Type) then CR.Sem_Type else Resolve_Type_Mark_Local (CR.C1));
+                                (if Node_Valid (CR.Sem_Type) then CR.Sem_Type else Resolve_Type_Mark (CR.C1));
                            begin
                               if Node_Valid (CT) and then Var_Type_Has_Task (CT, Depth + 1) then
                                  for J in 1 .. List_Length (CR.L1) loop
@@ -6133,9 +5586,8 @@ package body A95_CG_Stmt.Decls is
                   Is_Dyn   : Boolean := False;
                   Depth    : Natural := 0)
                is
-                  TI    : Type_Info;
-                  FT    : Node_Id;
-                  Dummy : Unbounded_String;
+                  TI : Type_Info;
+                  FT : Node_Id;
                begin
                   if Is_Terminated (Ctx.E) or else not Node_Valid (T) or else Depth > 8 then
                      return;
@@ -6153,9 +5605,9 @@ package body A95_CG_Stmt.Decls is
                         Emit_Term (Ctx.E, "br " & NonN & ", " & L_Do & ", " & L_Skp);
                         Emit_Label (Ctx.E, L_Do);
                         if Do_Abort then
-                           Emit_Call_Or_Invoke (Ctx, "@__ada_task_abort", TH, "", Dummy, Nounwind => True);
+                           Emit_Call_Or_Invoke (Ctx, "@__ada_task_abort", TH, Nounwind => True);
                         else
-                           Emit_Call_Or_Invoke (Ctx, "@__ada_task_activate", TH, "", Dummy);
+                           Emit_Call_Or_Invoke (Ctx, "@__ada_task_activate", TH);
                         end if;
                         if not Is_Terminated (Ctx.E) then
                            Emit_Term (Ctx.E, "jmp " & L_Skp);
@@ -6176,7 +5628,7 @@ package body A95_CG_Stmt.Decls is
                                  Rec_Def := TDR.C1;
                               when A_Derived_Record_Extension_Definition =>
                                  declare
-                                    Par_T : constant Node_Id := Resolve_Type_Mark_Local (TDR.C1);
+                                    Par_T : constant Node_Id := Resolve_Type_Mark (TDR.C1);
                                  begin
                                     if Node_Valid (Par_T) and then Par_T /= FT
                                       and then Var_Type_Has_Task (Par_T, Depth + 1)
@@ -6187,7 +5639,7 @@ package body A95_CG_Stmt.Decls is
                                  Rec_Def := TDR.C2;
                               when A_Derived_Type_Definition =>
                                  declare
-                                    Par_T : constant Node_Id := Resolve_Type_Mark_Local (TDR.C1);
+                                    Par_T : constant Node_Id := Resolve_Type_Mark (TDR.C1);
                                  begin
                                     if Node_Valid (Par_T) and then Par_T /= FT then
                                        Emit_Tasks_In_Obj (Obj_Ptr, Par_T, Do_Abort, False, Depth + 1);
@@ -6697,11 +6149,10 @@ package body A95_CG_Stmt.Decls is
                     (if Length (Ctx.Cur_Frame_Reg) > 0 then To_String (Ctx.Cur_Frame_Reg)
                      elsif Length (Ctx.Cur_SL_Reg) > 0 then To_String (Ctx.Cur_SL_Reg)
                      else "null");
-                  Dummy    : Unbounded_String;
                begin
                   Add_Extern_Func (Ctx.E, Sub_ESym, "extern func " & Sub_ESym & "(%__sl: ptr) -> void cc ""c""");
                   if not Is_Terminated (Ctx.E) then
-                     Emit_Call_Or_Invoke (Ctx, Sub_ESym, SL_Arg, "void", Dummy);
+                     Emit_Call_Or_Invoke (Ctx, Sub_ESym, SL_Arg);
                   end if;
                end;
             elsif Rec.Decl_Kind = A_Procedure_Body_Stub or else Rec.Decl_Kind = A_Function_Body_Stub then
@@ -6805,17 +6256,22 @@ package body A95_CG_Stmt.Decls is
                       | A_Generic_Procedure_Declaration
                       | A_Generic_Function_Declaration
                     and then Unit_Valid (Get_Node (Gen_Spec).Unit)
-                    and then Gen_Spec /= Get_Unit (Get_Node (Gen_Spec).Unit).Unit_Decl
                     and then (Node_Valid (Rec.Sem_Body)
-                              or else (Ctx.Sem /= null and then Ctx.Sem.Generic_Bodies.Contains (Gen_Spec)))
+                              or else (Ctx.Sem /= null and then Ctx.Sem.Generic_Bodies.Contains (Gen_Spec))
+                              or else (Gen_Spec = Get_Unit (Get_Node (Gen_Spec).Unit).Unit_Decl
+                                       and then Unit_Valid (Get_Unit (Get_Node (Gen_Spec).Unit).Corresp_Body)))
                   then
                      declare
-                        GUnit   : constant Unit_Id := Get_Node (Gen_Spec).Unit;
-                        GSym    : constant String := Gen_Elab_Flag_Sym (Ctx, Gen_Spec);
-                        Same_U  : constant Boolean := GUnit = Ctx.Cur_Unit;
-                        GA      : constant String := Next_Reg (Ctx.E, "gba");
-                        GV      : constant String := Next_Reg (Ctx.E, "gbv");
-                        Bad     : constant String := Next_Reg (Ctx.E, "gbb");
+                        GUnit      : constant Unit_Id := Get_Node (Gen_Spec).Unit;
+                        Is_Lib_Gen : constant Boolean := Gen_Spec = Get_Unit (GUnit).Unit_Decl;
+                        GSym       : constant String :=
+                          (if Is_Lib_Gen
+                           then "@__ada_elabd_body_" & Sanitize_Unit_Name (To_String (Get_Unit (GUnit).Full_Name))
+                           else Gen_Elab_Flag_Sym (Ctx, Gen_Spec));
+                        Same_U     : constant Boolean := GUnit = Ctx.Cur_Unit;
+                        GA         : constant String := Next_Reg (Ctx.E, "gba");
+                        GV         : constant String := Next_Reg (Ctx.E, "gbv");
+                        Bad        : constant String := Next_Reg (Ctx.E, "gbb");
                      begin
                         -- RM 10.2(18): When instantiating a generic declared in another library
                         -- package spec (not our own corresponding spec), ensure that library
@@ -6828,18 +6284,17 @@ package body A95_CG_Stmt.Decls is
                                         and then Get_Unit (Ctx.Cur_Unit).Corresp_Decl = GUnit)
                         then
                            declare
-                              BSym  : constant String :=
+                              BSym : constant String :=
                                 "@__ada_elab_body_"
-                                & Sanitize_Ident (To_String (Get_Unit (GUnit).Full_Name));
-                              Dummy : Unbounded_String;
+                                & Sanitize_Unit_Name (To_String (Get_Unit (GUnit).Full_Name));
                            begin
                               Add_Extern_Func (Ctx.E, BSym,
                                 "extern func " & BSym & "() -> void cc ""c""");
-                              Emit_Call_Or_Invoke (Ctx, BSym, "", "", Dummy);
+                              Emit_Call_Or_Invoke (Ctx, BSym, "");
                            end;
                         end if;
                         if not Is_Terminated (Ctx.E) then
-                           if Same_U then
+                           if Same_U and then not Is_Lib_Gen then
                               Add_Global_Decl (Ctx.E, GSym, "export " & GSym & " = global i8 = 0, align 1");
                            else
                               Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global i8");

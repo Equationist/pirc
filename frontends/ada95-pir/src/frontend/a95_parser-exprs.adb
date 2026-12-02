@@ -30,36 +30,6 @@ package body A95_Parser.Exprs is
       end if;
    end Link_Child;
 
-   function Make_Ident_Node
-     (P    : Parse_State;
-      Text : Name_Id;
-      Sp   : Source_Span) return Node_Id
-   is
-      N   : constant Node_Id := New_Node (P.Unit, An_Expression, Sp);
-      Rec : Node_Rec := Get_Node (N);
-   begin
-      Rec.Expr_Kind := An_Identifier;
-      Rec.Name      := Text;
-      Set_Node (N, Rec);
-      return N;
-   end Make_Ident_Node;
-
-   function Make_Op_Symbol_Node
-     (P       : Parse_State;
-      Op_Kind : Operator_Kinds;
-      Op_Name : Name_Id;
-      Sp      : Source_Span) return Node_Id
-   is
-      N   : constant Node_Id := New_Node (P.Unit, An_Expression, Sp);
-      Rec : Node_Rec := Get_Node (N);
-   begin
-      Rec.Expr_Kind := An_Operator_Symbol;
-      Rec.Op_Kind   := Op_Kind;
-      Rec.Name      := Op_Name;
-      Set_Node (N, Rec);
-      return N;
-   end Make_Op_Symbol_Node;
-
    function Make_Param_Assoc
      (P      : Parse_State;
       Formal : Node_Id;
@@ -88,7 +58,7 @@ package body A95_Parser.Exprs is
    is
       Full_Sp : constant Source_Span := Span_From (Node_Span (Left), Node_Span (Right));
       Op_Node : constant Node_Id :=
-        Make_Op_Symbol_Node (P, Op_Kind, Intern ("""" & Op_Img & """"), Op_Span);
+        Make_Op_Expr (P, Op_Kind, Intern ("""" & Op_Img & """"), Op_Span);
       A1      : constant Node_Id := Make_Param_Assoc (P, Nil_Node_Id, Left, Node_Span (Left));
       A2      : constant Node_Id := Make_Param_Assoc (P, Nil_Node_Id, Right, Node_Span (Right));
       Call    : constant Node_Id := New_Node (P.Unit, An_Expression, Full_Sp);
@@ -112,7 +82,7 @@ package body A95_Parser.Exprs is
    is
       Full_Sp : constant Source_Span := Span_From (Op_Span, Node_Span (Operand));
       Op_Node : constant Node_Id :=
-        Make_Op_Symbol_Node (P, Op_Kind, Intern ("""" & Op_Img & """"), Op_Span);
+        Make_Op_Expr (P, Op_Kind, Intern ("""" & Op_Img & """"), Op_Span);
       A1      : constant Node_Id := Make_Param_Assoc (P, Nil_Node_Id, Operand, Node_Span (Operand));
       Call    : constant Node_Id := New_Node (P.Unit, An_Expression, Full_Sp);
       Rec     : Node_Rec := Get_Node (Call);
@@ -839,7 +809,7 @@ package body A95_Parser.Exprs is
 
          when others =>
             Error_Cur (P, "expected expression");
-            return Make_Ident_Node (P, Nil_Name_Id, Tok.Span);
+            return Make_Ident_Expr (P, Nil_Name_Id, Tok.Span);
       end case;
    end Parse_Primary;
 
@@ -853,7 +823,7 @@ package body A95_Parser.Exprs is
    begin
       case Tok.Kind is
          when Tok_Ident =>
-            Prefix := Make_Ident_Node (P, Tok.Text, Tok.Span);
+            Prefix := Make_Ident_Expr (P, Tok);
             Advance (P);
 
          when Tok_Char_Lit =>
@@ -868,19 +838,15 @@ package body A95_Parser.Exprs is
             Advance (P);
 
          when Tok_String_Lit =>
-            declare
-               Img : constant String := Name_Text (Tok.Text);
-            begin
-               if not Is_Operator_Literal (Img) then
-                  Error_Cur (P, "invalid operator symbol in name");
-               end if;
-               Prefix := Make_Op_Symbol_Node (P, Classify_Operator (Img), Tok.Text, Tok.Span);
-            end;
+            if not Is_Operator_Literal (Name_Text (Tok.Text)) then
+               Error_Cur (P, "invalid operator symbol in name");
+            end if;
+            Prefix := Make_Op_Expr (P, Tok);
             Advance (P);
 
          when others =>
             Error_Cur (P, "expected name");
-            return Make_Ident_Node (P, Nil_Name_Id, Tok.Span);
+            return Make_Ident_Expr (P, Nil_Name_Id, Tok.Span);
       end case;
 
       -- Suffix loop: .all, .Sel, 'Attr[(Args)], '(Qual), (Slice | Call)
@@ -910,23 +876,8 @@ package body A95_Parser.Exprs is
 
                      when Tok_Ident =>
                         Advance (P);
-                        declare
-                           Sel  : constant Node_Id :=
-                             Make_Ident_Node (P, Sel_Tok.Text, Sel_Tok.Span);
-                           Comp : constant Node_Id :=
-                             New_Node
-                               (P.Unit, An_Expression,
-                                Span_From (Node_Span (Prefix), Sel_Tok.Span));
-                           Rec  : Node_Rec := Get_Node (Comp);
-                        begin
-                           Rec.Expr_Kind := A_Selected_Component;
-                           Rec.C1        := Prefix;
-                           Rec.C2        := Sel;
-                           Set_Node (Comp, Rec);
-                           Link_Child (Prefix, Comp);
-                           Link_Child (Sel, Comp);
-                           Prefix := Comp;
-                        end;
+                        Prefix := Make_Selected_Component
+                          (P, Prefix, Make_Ident_Expr (P, Sel_Tok));
 
                      when Tok_Char_Lit =>
                         Advance (P);
@@ -934,52 +885,20 @@ package body A95_Parser.Exprs is
                            Sel     : constant Node_Id :=
                              New_Node (P.Unit, An_Expression, Sel_Tok.Span);
                            Sel_Rec : Node_Rec := Get_Node (Sel);
-                           Comp    : constant Node_Id :=
-                             New_Node
-                               (P.Unit, An_Expression,
-                                Span_From (Node_Span (Prefix), Sel_Tok.Span));
-                           Rec     : Node_Rec := Get_Node (Comp);
                         begin
                            Sel_Rec.Expr_Kind := A_Character_Literal;
                            Sel_Rec.Name      := Sel_Tok.Text;
                            Set_Node (Sel, Sel_Rec);
-
-                           Rec.Expr_Kind := A_Selected_Component;
-                           Rec.C1        := Prefix;
-                           Rec.C2        := Sel;
-                           Set_Node (Comp, Rec);
-                           Link_Child (Prefix, Comp);
-                           Link_Child (Sel, Comp);
-                           Prefix := Comp;
+                           Prefix := Make_Selected_Component (P, Prefix, Sel);
                         end;
 
                      when Tok_String_Lit =>
-                        declare
-                           Img : constant String := Name_Text (Sel_Tok.Text);
-                        begin
-                           if not Is_Operator_Literal (Img) then
-                              Error_Cur (P, "expected operator symbol after '.'");
-                           end if;
-                           Advance (P);
-                           declare
-                              Sel  : constant Node_Id :=
-                                Make_Op_Symbol_Node
-                                  (P, Classify_Operator (Img), Sel_Tok.Text, Sel_Tok.Span);
-                              Comp : constant Node_Id :=
-                                New_Node
-                                  (P.Unit, An_Expression,
-                                   Span_From (Node_Span (Prefix), Sel_Tok.Span));
-                              Rec  : Node_Rec := Get_Node (Comp);
-                           begin
-                              Rec.Expr_Kind := A_Selected_Component;
-                              Rec.C1        := Prefix;
-                              Rec.C2        := Sel;
-                              Set_Node (Comp, Rec);
-                              Link_Child (Prefix, Comp);
-                              Link_Child (Sel, Comp);
-                              Prefix := Comp;
-                           end;
-                        end;
+                        if not Is_Operator_Literal (Name_Text (Sel_Tok.Text)) then
+                           Error_Cur (P, "expected operator symbol after '.'");
+                        end if;
+                        Advance (P);
+                        Prefix := Make_Selected_Component
+                          (P, Prefix, Make_Op_Expr (P, Sel_Tok));
 
                      when others =>
                         Error_Cur (P, "expected selector name or 'all' after '.'");
@@ -1023,7 +942,7 @@ package body A95_Parser.Exprs is
                         Attr_Tok  : constant Token := Cur (P);
                         Attr_Name : constant Name_Id := Attr_Designator_Name (Attr_Tok);
                         Attr_Id   : constant Node_Id :=
-                          Make_Ident_Node (P, Attr_Name, Attr_Tok.Span);
+                          Make_Ident_Expr (P, Attr_Name, Attr_Tok.Span);
                         AK        : constant Attribute_Kinds :=
                           Classify_Attribute (Name_Text (Attr_Name));
                         Args      : Node_Vecs.Vector;
@@ -1268,10 +1187,10 @@ package body A95_Parser.Exprs is
    begin
       if Tok.Kind /= Tok_Ident then
          Error_Cur (P, "expected subtype mark");
-         return Make_Ident_Node (P, Nil_Name_Id, Tok.Span);
+         return Make_Ident_Expr (P, Nil_Name_Id, Tok.Span);
       end if;
 
-      Mark := Make_Ident_Node (P, Tok.Text, Tok.Span);
+      Mark := Make_Ident_Expr (P, Tok);
       Advance (P);
 
       -- Dotted selected names: Pkg.Subpkg.My_Type
@@ -1279,20 +1198,10 @@ package body A95_Parser.Exprs is
          Advance (P);
          if Cur_Kind (P) = Tok_Ident then
             declare
-               Sel_Tok : constant Token := Cur (P);
-               Sel     : constant Node_Id := Make_Ident_Node (P, Sel_Tok.Text, Sel_Tok.Span);
-               Comp    : constant Node_Id :=
-                 New_Node (P.Unit, An_Expression, Span_From (Node_Span (Mark), Sel_Tok.Span));
-               Rec     : Node_Rec := Get_Node (Comp);
+               Sel : constant Node_Id := Make_Ident_Expr (P, Cur (P));
             begin
                Advance (P);
-               Rec.Expr_Kind := A_Selected_Component;
-               Rec.C1        := Mark;
-               Rec.C2        := Sel;
-               Set_Node (Comp, Rec);
-               Link_Child (Mark, Comp);
-               Link_Child (Sel, Comp);
-               Mark := Comp;
+               Mark := Make_Selected_Component (P, Mark, Sel);
             end;
          else
             Error_Cur (P, "expected identifier after '.' in subtype mark");
@@ -1311,7 +1220,7 @@ package body A95_Parser.Exprs is
             Attr_Tok  : constant Token := Cur (P);
             AK        : constant Attribute_Kinds :=
               Classify_Attribute (Name_Text (Attr_Tok.Text));
-            Attr_Id   : constant Node_Id := Make_Ident_Node (P, Attr_Tok.Text, Attr_Tok.Span);
+            Attr_Id   : constant Node_Id := Make_Ident_Expr (P, Attr_Tok);
             Attr_Node : constant Node_Id :=
               New_Node (P.Unit, An_Expression, Span_From (Node_Span (Mark), Attr_Tok.Span));
             Rec       : Node_Rec := Get_Node (Attr_Node);
@@ -1485,6 +1394,68 @@ package body A95_Parser.Exprs is
       return N;
    end Make_Component_Assoc;
 
+   function Try_Parse_Range_Choice
+     (P             : in out Parse_State;
+      First_Simple  : Node_Id;
+      First_Choice  : out Node_Id;
+      Must_Be_Array : in out Boolean) return Boolean
+   is
+   begin
+      First_Choice := Nil_Node_Id;
+      if Cur_Kind (P) = Tok_Dot_Dot then
+         Advance (P);
+         First_Choice  := Make_Discrete_Simple_Range (P, First_Simple, Parse_Simple_Expression (P));
+         Must_Be_Array := True;
+         return True;
+      elsif Cur_Kind (P) = Tok_Range then
+         Advance (P);
+         First_Choice  := Make_Discrete_Subtype_Ind (P, First_Simple, Parse_Range (P));
+         Must_Be_Array := True;
+         return True;
+      elsif Is_Range_Attr (First_Simple) and then Cur_Kind (P) in Tok_Bar | Tok_Arrow then
+         First_Choice  := Make_Discrete_Attr_Range (P, First_Simple);
+         Must_Be_Array := True;
+         return True;
+      end if;
+      return False;
+   end Try_Parse_Range_Choice;
+
+   procedure Finish_Named_Component_Assoc
+     (P             : in out Parse_State;
+      First_Choice  : Node_Id;
+      Start_Sp      : Source_Span;
+      Assocs        : in out Node_Vecs.Vector;
+      Has_Named     : in out Boolean;
+      Must_Be_Array : in out Boolean)
+   is
+      Choices : Node_Vecs.Vector;
+   begin
+      if Choice_Forces_Array (First_Choice) then
+         Must_Be_Array := True;
+      end if;
+      Choices.Append (First_Choice);
+      while Match (P, Tok_Bar) loop
+         declare
+            Next_C : constant Node_Id := Parse_Single_Discrete_Choice (P);
+         begin
+            if Choice_Forces_Array (Next_C) then
+               Must_Be_Array := True;
+            end if;
+            Choices.Append (Next_C);
+         end;
+      end loop;
+
+      Expect (P, Tok_Arrow, "expected '=>' after component choices");
+      declare
+         Val : constant Node_Id := Parse_Expression (P);
+      begin
+         Has_Named := True;
+         Assocs.Append
+           (Make_Component_Assoc
+              (P, A_Record_Component_Association, Choices, Val, Start_Sp));
+      end;
+   end Finish_Named_Component_Assoc;
+
    procedure Parse_Next_Component_Assoc
      (P              : in out Parse_State;
       Assocs         : in out Node_Vecs.Vector;
@@ -1515,74 +1486,26 @@ package body A95_Parser.Exprs is
 
       declare
          First_Simple : constant Node_Id := Parse_Simple_Expression (P);
-         First_Choice : Node_Id := Nil_Node_Id;
-         Is_Choice    : Boolean := False;
+         First_Choice : Node_Id;
       begin
-         if Cur_Kind (P) = Tok_Dot_Dot then
-            Advance (P);
-            declare
-               Hi : constant Node_Id := Parse_Simple_Expression (P);
-            begin
-               First_Choice  := Make_Discrete_Simple_Range (P, First_Simple, Hi);
-               Is_Choice     := True;
-               Must_Be_Array := True;
-            end;
-         elsif Cur_Kind (P) = Tok_Range then
-            Advance (P);
-            declare
-               Rng : constant Node_Id := Parse_Range (P);
-            begin
-               First_Choice  := Make_Discrete_Subtype_Ind (P, First_Simple, Rng);
-               Is_Choice     := True;
-               Must_Be_Array := True;
-            end;
-         elsif Is_Range_Attr (First_Simple) and then Cur_Kind (P) in Tok_Bar | Tok_Arrow then
-            First_Choice  := Make_Discrete_Attr_Range (P, First_Simple);
-            Is_Choice     := True;
-            Must_Be_Array := True;
+         if Try_Parse_Range_Choice (P, First_Simple, First_Choice, Must_Be_Array) then
+            Finish_Named_Component_Assoc
+              (P, First_Choice, Start_Sp, Assocs, Has_Named, Must_Be_Array);
          else
             declare
                First_Expr : constant Node_Id :=
                  Finish_Expression (P, Finish_Relation (P, First_Simple));
             begin
                if Cur_Kind (P) in Tok_Bar | Tok_Arrow then
-                  First_Choice := First_Expr;
-                  Is_Choice    := True;
-                  if Choice_Forces_Array (First_Choice) then
-                     Must_Be_Array := True;
-                  end if;
+                  Finish_Named_Component_Assoc
+                    (P, First_Expr, Start_Sp, Assocs, Has_Named, Must_Be_Array);
                else
                   -- Positional component expression
                   Has_Positional := True;
                   Assocs.Append
                     (Make_Component_Assoc
                        (P, A_Record_Component_Association, Choices, First_Expr, Start_Sp));
-                  return;
                end if;
-            end;
-         end if;
-
-         if Is_Choice then
-            Choices.Append (First_Choice);
-            while Match (P, Tok_Bar) loop
-               declare
-                  Next_C : constant Node_Id := Parse_Single_Discrete_Choice (P);
-               begin
-                  if Choice_Forces_Array (Next_C) then
-                     Must_Be_Array := True;
-                  end if;
-                  Choices.Append (Next_C);
-               end;
-            end loop;
-
-            Expect (P, Tok_Arrow, "expected '=>' after component choices");
-            declare
-               Val : constant Node_Id := Parse_Expression (P);
-            begin
-               Has_Named := True;
-               Assocs.Append
-                 (Make_Component_Assoc
-                    (P, A_Record_Component_Association, Choices, Val, Start_Sp));
             end;
          end if;
       end;
@@ -1655,31 +1578,11 @@ package body A95_Parser.Exprs is
          declare
             Item_Sp      : constant Source_Span := Cur (P).Span;
             First_Simple : constant Node_Id := Parse_Simple_Expression (P);
-            First_Choice : Node_Id := Nil_Node_Id;
-            Is_Choice    : Boolean := False;
+            First_Choice : Node_Id;
          begin
-            if Cur_Kind (P) = Tok_Dot_Dot then
-               Advance (P);
-               declare
-                  Hi : constant Node_Id := Parse_Simple_Expression (P);
-               begin
-                  First_Choice  := Make_Discrete_Simple_Range (P, First_Simple, Hi);
-                  Is_Choice     := True;
-                  Must_Be_Array := True;
-               end;
-            elsif Cur_Kind (P) = Tok_Range then
-               Advance (P);
-               declare
-                  Rng : constant Node_Id := Parse_Range (P);
-               begin
-                  First_Choice  := Make_Discrete_Subtype_Ind (P, First_Simple, Rng);
-                  Is_Choice     := True;
-                  Must_Be_Array := True;
-               end;
-            elsif Is_Range_Attr (First_Simple) and then Cur_Kind (P) in Tok_Bar | Tok_Arrow then
-               First_Choice  := Make_Discrete_Attr_Range (P, First_Simple);
-               Is_Choice     := True;
-               Must_Be_Array := True;
+            if Try_Parse_Range_Choice (P, First_Simple, First_Choice, Must_Be_Array) then
+               Finish_Named_Component_Assoc
+                 (P, First_Choice, Item_Sp, Assocs, Has_Named, Must_Be_Array);
             else
                declare
                   First_Expr : constant Node_Id :=
@@ -1747,11 +1650,8 @@ package body A95_Parser.Exprs is
 
                   -- Named association starting with First_Expr
                   if Cur_Kind (P) in Tok_Bar | Tok_Arrow then
-                     First_Choice := First_Expr;
-                     Is_Choice    := True;
-                     if Choice_Forces_Array (First_Choice) then
-                        Must_Be_Array := True;
-                     end if;
+                     Finish_Named_Component_Assoc
+                       (P, First_Expr, Item_Sp, Assocs, Has_Named, Must_Be_Array);
                   elsif Cur_Kind (P) = Tok_Comma then
                      -- Positional first component of multi-element aggregate
                      declare
@@ -1778,34 +1678,6 @@ package body A95_Parser.Exprs is
                         return Paren;
                      end;
                   end if;
-               end;
-            end if;
-
-            if Is_Choice then
-               declare
-                  Choices : Node_Vecs.Vector;
-               begin
-                  Choices.Append (First_Choice);
-                  while Match (P, Tok_Bar) loop
-                     declare
-                        Next_C : constant Node_Id := Parse_Single_Discrete_Choice (P);
-                     begin
-                        if Choice_Forces_Array (Next_C) then
-                           Must_Be_Array := True;
-                        end if;
-                        Choices.Append (Next_C);
-                     end;
-                  end loop;
-
-                  Expect (P, Tok_Arrow, "expected '=>' after component choices");
-                  declare
-                     Val : constant Node_Id := Parse_Expression (P);
-                  begin
-                     Has_Named := True;
-                     Assocs.Append
-                       (Make_Component_Assoc
-                          (P, A_Record_Component_Association, Choices, Val, Item_Sp));
-                  end;
                end;
             end if;
          end;
@@ -1878,7 +1750,7 @@ package body A95_Parser.Exprs is
                if Cur_Kind (P) = Tok_Ident and then Peek_Kind (P) in Tok_Bar | Tok_Arrow then
                   loop
                      if Cur_Kind (P) = Tok_Ident then
-                        Selectors.Append (Make_Ident_Node (P, Cur (P).Text, Cur (P).Span));
+                        Selectors.Append (Make_Ident_Expr (P, Cur (P)));
                         Advance (P);
                      else
                         Error_Cur (P, "expected discriminant selector name");
@@ -1912,7 +1784,7 @@ package body A95_Parser.Exprs is
                Assoc    : Node_Id;
             begin
                if Cur_Kind (P) = Tok_Ident and then Peek_Kind (P) = Tok_Arrow then
-                  Formal := Make_Ident_Node (P, Cur (P).Text, Cur (P).Span);
+                  Formal := Make_Ident_Expr (P, Cur (P));
                   Advance (P); -- formal identifier
                   Advance (P); -- '=>'
                elsif Assoc_Kind = A_Generic_Association
@@ -1920,12 +1792,7 @@ package body A95_Parser.Exprs is
                  and then Is_Operator_Literal (Name_Text (Cur (P).Text))
                  and then Peek_Kind (P) = Tok_Arrow
                then
-                  declare
-                     Img : constant String := Name_Text (Cur (P).Text);
-                  begin
-                     Formal :=
-                       Make_Op_Symbol_Node (P, Classify_Operator (Img), Cur (P).Text, Cur (P).Span);
-                  end;
+                  Formal := Make_Op_Expr (P, Cur (P));
                   Advance (P); -- operator symbol
                   Advance (P); -- '=>'
                end if;

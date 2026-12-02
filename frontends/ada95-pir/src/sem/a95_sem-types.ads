@@ -60,11 +60,33 @@ package A95_Sem.Types is
    function Is_Controlled_Type (S : Sem_Context; T : Node_Id) return Boolean;
    function Is_By_Reference (S : Sem_Context; T : Node_Id) return Boolean;
 
-   -- Array & Access component/designated type extraction
+   -- View-aware type predicates (RM 7.3, 7.3.1, 7.5, 4.9)
+   function Is_Opaque_Private_In_View (S : Sem_Context; T : Node_Id) return Boolean;
+   function Is_Limited_In_View (S : Sem_Context; T : Node_Id) return Boolean;
+   function Is_Indefinite_In_View (S : Sem_Context; T : Node_Id) return Boolean;
+   function Is_Static_Subtype_In_View (S : Sem_Context; T : Node_Id) return Boolean;
+
+   -- Array & Access component/designated type extraction & synthetic access construction
+   function Find_Array_Def (T : Node_Id) return Node_Id;
+   function Find_Access_Def (T : Node_Id) return Node_Id;
    function Array_Dimensions (T : Node_Id) return Natural;
    function Array_Component_Type (T : Node_Id) return Node_Id;
    function Array_Index_Type (T : Node_Id; Dim : Positive) return Node_Id;
    function Designated_Type (T : Node_Id) return Node_Id;
+
+   function Make_Anon_Access_Type
+     (S         : Sem_Context;
+      Host_Unit : Unit_Id;
+      Span      : Source_Span;
+      Desig_T   : Node_Id) return Node_Id;
+
+   function Make_Anon_Access_Type
+     (S           : Sem_Context;
+      Host_Unit   : Unit_Id;
+      Span        : Source_Span;
+      Desig_T     : Node_Id;
+      Target_Mark : Node_Id;
+      Acc_Level   : Natural) return Node_Id;
 
    -- Tagged & Class-Wide relationships (RM 3.4.1, 3.9)
    function Make_Class_Wide_Type (S : in out Sem_Context; Specific_T : Node_Id) return Node_Id;
@@ -102,6 +124,8 @@ package A95_Sem.Types is
      (S         : in out Sem_Context;
       Type_Decl : Node_Id);
 
+   function Op_Visible_Now (S : Sem_Context; Op : Node_Id) return Boolean;
+
    -- Freezing (RM 13.14)
    procedure Freeze_Type (S : in out Sem_Context; T : Node_Id; Cause : Node_Id);
 
@@ -111,7 +135,25 @@ package A95_Sem.Types is
    -- Create/ensure implicit predefined operators for a newly declared type (RM 4.5)
    procedure Create_Predefined_Ops (S : in out Sem_Context; Type_Decl : Node_Id);
 
-   -- Compute static scalar bounds of a type/subtype if static
+   -- Static scalar/discrete bounds & fixed-point utilities (RM 3.5.9, 4.9)
    procedure Compute_Static_Bounds (S : in out Sem_Context; Type_Decl : Node_Id);
+   function Default_Binary_Small (Delta_V : A95_Univ.Univ_Real) return A95_Univ.Univ_Real;
+   function Static_Val_To_Big
+     (SV : A95_Univ.Static_Val;
+      Ok : out Boolean) return A95_Univ.Big_Int;
+   function Static_Vals_Equal (A, B : A95_Univ.Static_Val) return Boolean;
+   function Is_Null_Static_Range (Lo, Hi : A95_Univ.Static_Val) return Boolean;
+   procedure Get_Discrete_Type_Bounds
+     (S      : Sem_Context;
+      T_Decl : Node_Id;
+      Lo     : out A95_Univ.Big_Int;
+      Hi     : out A95_Univ.Big_Int;
+      Ok     : out Boolean);
+   procedure Get_Static_Discrete_Range
+     (S         : in out Sem_Context;
+      Rng       : Node_Id;
+      Lo        : out A95_Univ.Big_Int;
+      Hi        : out A95_Univ.Big_Int;
+      Is_Static : out Boolean);
 
 end A95_Sem.Types;

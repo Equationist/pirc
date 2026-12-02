@@ -4,6 +4,7 @@
 -- Top-level compilation unit, subprogram, package, block, control flow,
 -- and exception handler PIR code generation.
 
+with Asis;
 with A95_Ids; use A95_Ids;
 with A95_CG_State; use A95_CG_State;
 
@@ -31,5 +32,13 @@ package A95_CG_Stmt is
       Is_Subp   : Boolean := False);
 
    procedure Emit_Copy_Outs (Ctx : in out Context);
+
+private
+
+   function Is_Out_Or_InOut (M : Asis.Mode_Kinds) return Boolean;
+   function Param_Ada_Type (Param_Spec : Node_Id; Def_Name : Node_Id) return Node_Id;
+   function Decl_List_Has_Nested_Capturers (Decls : List_Slice) return Boolean;
+   function Stmts_Have_Nested_Capturers (Stmts : List_Slice) return Boolean;
+   function Handlers_Have_Nested_Capturers (Handlers : List_Slice) return Boolean;
 
 end A95_CG_Stmt;

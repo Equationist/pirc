@@ -99,6 +99,47 @@ run_case() {
     fi
 }
 
+run_iso_case() {
+    local name="$1"
+    shift
+    local srcs=("$@")
+    local case_ok=1
+    for cfg in "aarch64-apple-darwin:-O0" "aarch64-apple-darwin:-O2" "x86_64-apple-darwin:-O2"; do
+        local tgt="${cfg%%:*}"
+        local opt="${cfg##*:}"
+        local bin="$TMP/${name}_${tgt}_${opt#-}"
+        if ! "$ADA95_CC" --pirc="$PIRC" --target="$tgt" "$opt" "${srcs[@]}" -o "$bin" 2>"$TMP/cc.err"; then
+            echo "FAIL [$name $tgt $opt] compile failed:"
+            cat "$TMP/cc.err"
+            FAIL=$((FAIL + 1))
+            case_ok=0
+            continue
+        fi
+        local out="$TMP/${name}_${tgt}_${opt#-}.out"
+        if [ "$tgt" = "x86_64-apple-darwin" ]; then
+            if ! arch -x86_64 "$bin" >"$out" 2>"$TMP/run.err"; then
+                echo "FAIL [$name $tgt $opt] runtime failure:"
+                cat "$TMP/run.err"
+                FAIL=$((FAIL + 1))
+                case_ok=0
+                continue
+            fi
+        else
+            if ! "$bin" >"$out" 2>"$TMP/run.err"; then
+                echo "FAIL [$name $tgt $opt] runtime failure:"
+                cat "$TMP/run.err"
+                FAIL=$((FAIL + 1))
+                case_ok=0
+                continue
+            fi
+        fi
+        PASS=$((PASS + 1))
+    done
+    if [ "$case_ok" -eq 1 ]; then
+        echo "  PASS iso:$name"
+    fi
+}
+
 run_neg_case() {
     local name="$1"
     local src="$2"
@@ -214,6 +255,13 @@ run_case "multi_acats_ops" \
     "$TDIR/multi/reg_acats_ops.ads" \
     "$TDIR/multi/reg_acats_ops.adb" \
     "$TDIR/multi/multi_acats_main.adb"
+
+run_case "multi_w1_ctrl" \
+    "$TDIR/multi/w1_ctrl.ads" \
+    "$TDIR/multi/w1_ctrl.adb" \
+    "$TDIR/multi/multi_w1_ctrl_main.adb"
+
+run_iso_case "strict_iso_w1" "$TDIR/strict_iso_w1.ada"
 
 echo "=== [4/4] Ada 95 Negative Legality Tests ==="
 for f in "$TDIR"/neg/*.ada; do

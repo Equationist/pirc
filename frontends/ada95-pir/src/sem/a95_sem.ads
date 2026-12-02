@@ -14,6 +14,7 @@ with Interfaces; use Interfaces;
 with A95_Ids; use A95_Ids;
 with A95_Diag;
 with A95_Univ;
+with Asis;
 with Asis.Store; use Asis.Store;
 
 package A95_Sem is
@@ -61,6 +62,9 @@ package A95_Sem is
       Align_Bytes     : Integer_64 := 0;
       Has_Comp_Size   : Boolean := False;
       Comp_Size_Bits  : Integer_64 := 0;
+      Has_Bit_Order   : Boolean := False;
+      Bit_Order_Val   : Integer_64 := 0;
+      Has_Storage_Pool : Boolean := False;
       Has_Storage_Sz  : Boolean := False;
       Storage_Sz_Expr : Node_Id := Nil_Node_Id;
       Has_Address     : Boolean := False;
@@ -90,10 +94,14 @@ package A95_Sem is
       Is_Lim_Ctrl     : Boolean := False;
 
       -- Stream attribute subprogram overrides (RM 13.13.2)
-      Stream_Read     : Node_Id := Nil_Node_Id;
-      Stream_Write    : Node_Id := Nil_Node_Id;
-      Stream_Input    : Node_Id := Nil_Node_Id;
-      Stream_Output   : Node_Id := Nil_Node_Id;
+      Stream_Read      : Node_Id := Nil_Node_Id;
+      Stream_Write     : Node_Id := Nil_Node_Id;
+      Stream_Input     : Node_Id := Nil_Node_Id;
+      Stream_Output    : Node_Id := Nil_Node_Id;
+      CW_Stream_Read   : Node_Id := Nil_Node_Id;
+      CW_Stream_Write  : Node_Id := Nil_Node_Id;
+      CW_Stream_Input  : Node_Id := Nil_Node_Id;
+      CW_Stream_Output : Node_Id := Nil_Node_Id;
 
       -- Generic instantiation formal->actual bindings (for formal package queries & deferred bodies)
       Inst_Actuals      : Node_Node_Maps.Map;
@@ -241,6 +249,7 @@ package A95_Sem is
       Cur_Acc_Level   : Natural := 0;
       In_Generic_Decl : Boolean := False;
       In_Generic_Body : Boolean := False;
+      In_Inst_Body    : Boolean := False;
       In_Handler      : Boolean := False;
       In_Private_Part : Boolean := False;
       Loop_Stack      : Loop_Ctx_Vecs.Vector;
@@ -287,6 +296,48 @@ package A95_Sem is
    -- Utility: get defining name Node_Id of a single-name declaration
    function First_Def_Name (Decl : Node_Id) return Node_Id;
    function Decl_Of_Def_Name (Def : Node_Id) return Node_Id;
+
+   -- Shared AST name, trait, deferred-constant, and calling-convention helpers
+   function Simple_Name (N : Node_Id) return Name_Id;
+   function Simple_Name (N : Node_Id) return String;
+   function Same_Name (A, B : Name_Id) return Boolean;
+   function Same_Name (A, B : Node_Id) return Boolean;
+   function Trait_Is_Abstract (TK : Asis.Trait_Kinds) return Boolean;
+   function Trait_Is_Limited (TK : Asis.Trait_Kinds) return Boolean;
+   function Expr_Has_Uncompleted_Deferred_Const
+     (S : Sem_Context;
+      E : Node_Id) return Boolean;
+   function Expr_Has_Uncompleted_Deferred_Const
+     (E     : Node_Id;
+      Depth : Natural := 0) return Boolean;
+   function Entity_Convention
+     (S    : Sem_Context;
+      Decl : Node_Id) return Convention_Kind;
+
+   -- Shared discrete choice interval set (RM 5.4 case statements & RM 3.8.1 variant parts)
+   type Discrete_Interval is record
+      Lo   : A95_Univ.Big_Int;
+      Hi   : A95_Univ.Big_Int;
+      Node : Node_Id := Nil_Node_Id;
+   end record;
+
+   package Discrete_Interval_Vecs is new Ada.Containers.Vectors (Positive, Discrete_Interval);
+
+   type Discrete_Interval_Set is record
+      Items : Discrete_Interval_Vecs.Vector;
+   end record;
+
+   procedure Add_Interval
+     (Set      : in out Discrete_Interval_Set;
+      Lo       : A95_Univ.Big_Int;
+      Hi       : A95_Univ.Big_Int;
+      Overlaps : out Boolean;
+      Node     : Node_Id := Nil_Node_Id);
+
+   function Covers_Range
+     (Set    : Discrete_Interval_Set;
+      Exp_Lo : A95_Univ.Big_Int;
+      Exp_Hi : A95_Univ.Big_Int) return Boolean;
 
    -- Per-type representation clause lookup helpers (walk derived type chain cleanly)
    procedure Find_Comp_Clause

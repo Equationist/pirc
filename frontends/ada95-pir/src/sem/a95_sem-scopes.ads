@@ -37,6 +37,21 @@ package A95_Sem.Scopes is
       Def_Name   : Node_Id;
       Is_Private : Boolean := False);
 
+   -- Copy owner symbol maps from Src_Owner to Dst_Owner (for renamings / derived records / instances)
+   procedure Copy_Owner_Syms
+     (S         : in out Sem_Context;
+      Src_Owner : Node_Id;
+      Dst_Owner : Node_Id;
+      Copy_Priv : Boolean := False);
+
+   -- True if Def_Name is already registered in the innermost active scope
+   function Already_In_Current_Scope
+     (S        : Sem_Context;
+      Def_Name : Node_Id) return Boolean;
+
+   -- True if Unit_U is a descendant compilation unit of Anc_U (following Parent_Unit)
+   function Is_Descendant_Unit (Unit_U : Unit_Id; Anc_U : Unit_Id) return Boolean;
+
    -- Re-open an existing package/record/task/protected scope (e.g. for package body or child unit)
    procedure Open_Owner_Symbols
      (S            : in out Sem_Context;
@@ -67,6 +82,9 @@ package A95_Sem.Scopes is
 
    -- True if a defining name is overloadable (subprogram, enum literal, entry)
    function Is_Overloadable (Def_Name : Node_Id) return Boolean;
+
+   -- Follow package renamings and generic instantiations to the symbol-owning declaration
+   function Resolve_Owner (S : Sem_Context; Owner : Node_Id) return Node_Id;
 
    -- Check whether private part of Pkg_Decl is currently visible (same package, body, or child unit)
    function Can_See_Private_Part (S : Sem_Context; Pkg_Decl : Node_Id) return Boolean;

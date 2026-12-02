@@ -508,8 +508,7 @@ package body A95_Lib is
             New_Rec.Is_Body       := URec.Kind in A_Library_Unit_Body | A_Subunit;
             New_Rec.Source_File   := URec.Source_File;
             New_Rec.Obj_Path      := To_Unbounded_String (Obj_Path);
-            New_Rec.Has_Elab_Body :=
-              (if Is_Generic_Unit then False else URec.Has_Elab_Body);
+            New_Rec.Has_Elab_Body := URec.Has_Elab_Body;
             -- RM 10.2(6): track required completion for both non-generic and generic specs
             New_Rec.Is_Body_Req :=
               URec.Is_Body_Req
@@ -1663,6 +1662,220 @@ package body A95_Lib is
                   end;
                end if;
             end Visit_Elab_All;
+            procedure Visit_Unit_Deps
+              (Node_Idx  : Positive;
+               Exclude_A : Natural := 0;
+               Exclude_B : Natural := 0)
+            is
+               NR : constant Idx_Record := Recs.Element (Node_Idx);
+            begin
+               -- Supporters must elaborate before dependents
+               for Sup_U of NR.Supporters loop
+                  declare
+                     Sup : constant String := To_String (Sup_U);
+                  begin
+                     if not Is_Predefined_Unit (Sup) then
+                        declare
+                           SK : constant Unbounded_String := Node_Key (Sup, False);
+                           BK : constant Unbounded_String := Node_Key (Sup, True);
+                        begin
+                           if Key_To_Idx.Contains (SK) then
+                              declare
+                                 SIdx : constant Positive := Key_To_Idx.Element (SK);
+                              begin
+                                 if SIdx /= Exclude_A and then SIdx /= Exclude_B then
+                                    Visit (SIdx);
+                                    if Cycle then
+                                       return;
+                                    end if;
+                                 end if;
+                                 -- If supporter has Elaborate_Body, elaborate its body before dependent too
+                                 if Recs.Element (SIdx).Has_Elab_Body
+                                   and then Key_To_Idx.Contains (BK)
+                                 then
+                                    declare
+                                       BIdx : constant Positive := Key_To_Idx.Element (BK);
+                                    begin
+                                       if BIdx /= Node_Idx
+                                         and then BIdx /= Exclude_A
+                                         and then BIdx /= Exclude_B
+                                       then
+                                          Visit (BIdx);
+                                          if Cycle then
+                                             return;
+                                          end if;
+                                       end if;
+                                    end;
+                                 end if;
+                              end;
+                           elsif Key_To_Idx.Contains (BK) then
+                              declare
+                                 BIdx : constant Positive := Key_To_Idx.Element (BK);
+                              begin
+                                 if BIdx /= Node_Idx
+                                   and then BIdx /= Exclude_A
+                                   and then BIdx /= Exclude_B
+                                 then
+                                    Visit (BIdx);
+                                    if Cycle then
+                                       return;
+                                    end if;
+                                 end if;
+                              end;
+                           end if;
+                        end;
+                     end if;
+                  end;
+               end loop;
+
+               -- pragma Elaborate (U): target unit body must elaborate before dependent (RM 10.2.1(25))
+               for EU of NR.Elab_Units loop
+                  declare
+                     Target : constant String := To_Low (To_String (EU));
+                  begin
+                     if not Is_Predefined_Unit (Target) then
+                        declare
+                           SK : constant Unbounded_String := Node_Key (Target, False);
+                           BK : constant Unbounded_String := Node_Key (Target, True);
+                        begin
+                           if Key_To_Idx.Contains (SK) then
+                              declare
+                                 SIdx : constant Positive := Key_To_Idx.Element (SK);
+                              begin
+                                 if SIdx /= Exclude_A and then SIdx /= Exclude_B then
+                                    Visit (SIdx);
+                                    if Cycle then
+                                       return;
+                                    end if;
+                                 end if;
+                              end;
+                           end if;
+                           if Key_To_Idx.Contains (BK) then
+                              declare
+                                 BIdx : constant Positive := Key_To_Idx.Element (BK);
+                              begin
+                                 if BIdx /= Exclude_A and then BIdx /= Exclude_B then
+                                    Visit (BIdx);
+                                    if Cycle then
+                                       return;
+                                    end if;
+                                 end if;
+                              end;
+                           end if;
+                        end;
+                     end if;
+                  end;
+               end loop;
+
+               -- pragma Elaborate_All (U): target and transitive supporters must elaborate before dependent (RM 10.2.1(27))
+               for EU of NR.Elab_All_Units loop
+                  declare
+                     Seen : Str_Sets.Set;
+                  begin
+                     Visit_Elab_All (To_String (EU), Seen);
+                     if Cycle then
+                        return;
+                     end if;
+                  end;
+               end loop;
+
+               -- RM 10.2(18): Soft elaboration preference for bodies of library generics
+               -- instantiated by this unit whenever doing so introduces no circularity.
+               for IU of NR.Inst_Units loop
+                  declare
+                     Target : constant String := To_Low (To_String (IU));
+                  begin
+                     if Target'Length > 0
+                       and then Target (Target'First) /= '#'
+                       and then not Is_Predefined_Unit (Target)
+                     then
+                        declare
+                           BK : constant Unbounded_String := Node_Key (Target, True);
+                        begin
+                           if Key_To_Idx.Contains (BK) then
+                              declare
+                                 type Bool_Arr is array (Positive range <>) of Boolean;
+                                 BIdx : constant Positive := Key_To_Idx.Element (BK);
+                                 function Reaches_Gray
+                                   (Start : Positive;
+                                    Seen  : in out Bool_Arr) return Boolean
+                                 is
+                                    BR : constant Idx_Record := Recs.Element (Start);
+                                 begin
+                                    if Colors (Start) = Gray then
+                                       return True;
+                                    end if;
+                                    if Colors (Start) = Black or else Seen (Start) then
+                                       return False;
+                                    end if;
+                                    Seen (Start) := True;
+                                    if BR.Is_Body and then not Is_Subunit_Kind (To_String (BR.Kind_Str)) then
+                                       declare
+                                          SK : constant Unbounded_String := Node_Key (To_String (BR.Full_Name), False);
+                                       begin
+                                          if Key_To_Idx.Contains (SK)
+                                            and then Reaches_Gray (Key_To_Idx.Element (SK), Seen)
+                                          then
+                                             return True;
+                                          end if;
+                                       end;
+                                    end if;
+                                    for Sup of BR.Supporters loop
+                                       declare
+                                          S_Low : constant String := To_Low (To_String (Sup));
+                                          SK    : constant Unbounded_String := Node_Key (S_Low, False);
+                                          BK2   : constant Unbounded_String := Node_Key (S_Low, True);
+                                       begin
+                                          if Key_To_Idx.Contains (SK) then
+                                             if Reaches_Gray (Key_To_Idx.Element (SK), Seen) then
+                                                return True;
+                                             end if;
+                                             if Recs.Element (Key_To_Idx.Element (SK)).Has_Elab_Body
+                                               and then Key_To_Idx.Contains (BK2)
+                                               and then Reaches_Gray (Key_To_Idx.Element (BK2), Seen)
+                                             then
+                                                return True;
+                                             end if;
+                                          elsif Key_To_Idx.Contains (BK2)
+                                            and then Reaches_Gray (Key_To_Idx.Element (BK2), Seen)
+                                          then
+                                             return True;
+                                          end if;
+                                       end;
+                                    end loop;
+                                    for EU2 of BR.Elab_Units loop
+                                       declare
+                                          BK2 : constant Unbounded_String := Node_Key (To_Low (To_String (EU2)), True);
+                                       begin
+                                          if Key_To_Idx.Contains (BK2)
+                                            and then Reaches_Gray (Key_To_Idx.Element (BK2), Seen)
+                                          then
+                                             return True;
+                                          end if;
+                                       end;
+                                    end loop;
+                                    return False;
+                                 end Reaches_Gray;
+                                 Seen_G : Bool_Arr (1 .. Natural (Recs.Length)) := (others => False);
+                              begin
+                                 if BIdx /= Node_Idx
+                                   and then BIdx /= Exclude_A
+                                   and then BIdx /= Exclude_B
+                                   and then Colors (BIdx) = White
+                                   and then not Reaches_Gray (BIdx, Seen_G)
+                                 then
+                                    Visit (BIdx);
+                                    if Cycle then
+                                       return;
+                                    end if;
+                                 end if;
+                              end;
+                           end if;
+                        end;
+                     end if;
+                  end;
+               end loop;
+            end Visit_Unit_Deps;
          begin
             if Cycle or else Colors (Idx) = Black then
                return;
@@ -1671,6 +1884,63 @@ package body A95_Lib is
                Fail ("elaboration circularity detected involving unit '" & To_String (R.Full_Name) & "'");
                Cycle := True;
                return;
+            end if;
+
+            -- RM 10.2.1(26): If this is the library body of a unit whose spec has
+            -- pragma Elaborate_Body, delegate to the spec so the (spec, body) pair
+            -- elaborates contiguously with all body supporters before the spec.
+            if R.Is_Body and then not Is_Subunit_Kind (To_String (R.Kind_Str)) then
+               declare
+                  SK : constant Unbounded_String := Node_Key (To_String (R.Full_Name), False);
+               begin
+                  if Key_To_Idx.Contains (SK) then
+                     declare
+                        SIdx : constant Positive := Key_To_Idx.Element (SK);
+                     begin
+                        if Recs.Element (SIdx).Has_Elab_Body then
+                           Visit (SIdx);
+                           return;
+                        end if;
+                     end;
+                  end if;
+               end;
+            end if;
+
+            -- RM 10.2.1(26): For a spec with pragma Elaborate_Body and an accompanying
+            -- library body, visit all supporters/pragmas of both spec and body (excluding
+            -- each other) before appending spec immediately followed by body so no
+            -- unrelated unit can elaborate between them.
+            if not R.Is_Body and then R.Has_Elab_Body then
+               declare
+                  BK : constant Unbounded_String := Node_Key (To_String (R.Full_Name), True);
+               begin
+                  if Key_To_Idx.Contains (BK) then
+                     declare
+                        BIdx : constant Positive := Key_To_Idx.Element (BK);
+                     begin
+                        if BIdx /= Idx and then Colors (BIdx) = White then
+                           Colors (Idx)  := Gray;
+                           Colors (BIdx) := Gray;
+
+                           Visit_Unit_Deps (Idx, Exclude_A => Idx, Exclude_B => BIdx);
+                           if Cycle then
+                              return;
+                           end if;
+
+                           Visit_Unit_Deps (BIdx, Exclude_A => Idx, Exclude_B => BIdx);
+                           if Cycle then
+                              return;
+                           end if;
+
+                           Colors (Idx) := Black;
+                           Order.Append (Idx);
+                           Colors (BIdx) := Black;
+                           Order.Append (BIdx);
+                           return;
+                        end if;
+                     end;
+                  end if;
+               end;
             end if;
 
             Colors (Idx) := Gray;
@@ -1717,88 +1987,10 @@ package body A95_Lib is
                end;
             end if;
 
-            -- Supporters must elaborate before dependents
-            for Sup_U of R.Supporters loop
-               declare
-                  Sup : constant String := To_String (Sup_U);
-               begin
-                  if not Is_Predefined_Unit (Sup) then
-                     declare
-                        SK : constant Unbounded_String := Node_Key (Sup, False);
-                        BK : constant Unbounded_String := Node_Key (Sup, True);
-                     begin
-                        if Key_To_Idx.Contains (SK) then
-                           declare
-                              SIdx : constant Positive := Key_To_Idx.Element (SK);
-                           begin
-                              Visit (SIdx);
-                              if Cycle then
-                                 return;
-                              end if;
-                              -- If supporter has Elaborate_Body, elaborate its body before dependent too
-                              if Recs.Element (SIdx).Has_Elab_Body
-                                and then not Is_Generic_Rec (Recs.Element (SIdx))
-                                and then Key_To_Idx.Contains (BK)
-                              then
-                                 if Key_To_Idx.Element (BK) /= Idx then
-                                    Visit (Key_To_Idx.Element (BK));
-                                    if Cycle then
-                                       return;
-                                    end if;
-                                 end if;
-                              end if;
-                           end;
-                        elsif Key_To_Idx.Contains (BK) then
-                           if Key_To_Idx.Element (BK) /= Idx then
-                              Visit (Key_To_Idx.Element (BK));
-                              if Cycle then
-                                 return;
-                              end if;
-                           end if;
-                        end if;
-                     end;
-                  end if;
-               end;
-            end loop;
-
-            -- pragma Elaborate (U): target unit body must elaborate before dependent (RM 10.2.1(25))
-            for EU of R.Elab_Units loop
-               declare
-                  Target : constant String := To_Low (To_String (EU));
-               begin
-                  if not Is_Predefined_Unit (Target) then
-                     declare
-                        SK : constant Unbounded_String := Node_Key (Target, False);
-                        BK : constant Unbounded_String := Node_Key (Target, True);
-                     begin
-                        if Key_To_Idx.Contains (SK) then
-                           Visit (Key_To_Idx.Element (SK));
-                           if Cycle then
-                              return;
-                           end if;
-                        end if;
-                        if Key_To_Idx.Contains (BK) then
-                           Visit (Key_To_Idx.Element (BK));
-                           if Cycle then
-                              return;
-                           end if;
-                        end if;
-                     end;
-                  end if;
-               end;
-            end loop;
-
-            -- pragma Elaborate_All (U): target and transitive supporters must elaborate before dependent (RM 10.2.1(27))
-            for EU of R.Elab_All_Units loop
-               declare
-                  Seen : Str_Sets.Set;
-               begin
-                  Visit_Elab_All (To_String (EU), Seen);
-                  if Cycle then
-                     return;
-                  end if;
-               end;
-            end loop;
+            Visit_Unit_Deps (Idx);
+            if Cycle then
+               return;
+            end if;
 
             Colors (Idx) := Black;
             Order.Append (Idx);
@@ -1894,6 +2086,27 @@ package body A95_Lib is
                               Pir_Emit.Emit_Label (E, NxtL);
                            end;
                         end if;
+                     elsif R.Is_Body
+                       and then not Is_Subunit_Kind (K)
+                       and then (K = "a_generic_package_body"
+                                 or else K = "a_generic_procedure_body"
+                                 or else K = "a_generic_function_body"
+                                 or else Is_Pkg_Body_Kind (K)
+                                 or else Is_Subp_Body_Kind (K))
+                       and then Key_To_Idx.Contains (Node_Key (To_String (R.Full_Name), False))
+                     then
+                        -- RM 3.11(14): Elaborate library-level generic package/subprogram bodies
+                        -- in dependency order to set their ABE elaborated flag via the strong
+                        -- export func @__ada_elab_body_<unit> emitted by the unit object file.
+                        Step_No := Step_No + 1;
+                        declare
+                           Sym  : constant String := "@__ada_elab_body_" & San;
+                           NxtL : constant String := ".el_" & Pir_Emit.Img (Step_No);
+                        begin
+                           Pir_Emit.Add_Extern_Func (E, Sym, "extern func " & Sym & "() -> void cc ""c""");
+                           Pir_Emit.Emit_Term (E, "invoke " & Sym & "() then " & NxtL & " unwind .unhandled(exn)");
+                           Pir_Emit.Emit_Label (E, NxtL);
+                        end;
                      end if;
                   end;
                end loop;

@@ -667,49 +667,6 @@ package body A95_CG_Stmt.Conc is
       return Empty;
    end Find_Entry_Info;
 
-   function Param_Ada_Type (Param_Spec : Node_Id; Def_Name : Node_Id) return Node_Id is
-   begin
-      if Node_Valid (Def_Name) and then Node_Valid (Get_Node (Def_Name).Sem_Type) then
-         return Get_Node (Def_Name).Sem_Type;
-      elsif Node_Valid (Get_Node (Param_Spec).Sem_Type) then
-         return Get_Node (Param_Spec).Sem_Type;
-      elsif Node_Valid (Get_Node (Param_Spec).C1)
-        and then Node_Valid (Get_Node (Get_Node (Param_Spec).C1).Sem_Type)
-      then
-         return Get_Node (Get_Node (Param_Spec).C1).Sem_Type;
-      end if;
-      return Nil_Node_Id;
-   end Param_Ada_Type;
-
-   function Is_Out_Or_InOut (M : Mode_Kinds) return Boolean is
-     (M = An_Out_Mode or else M = An_In_Out_Mode);
-
-   function Has_Defaulted_Discs (T : Node_Id) return Boolean is
-      Full_T : Node_Id;
-   begin
-      if not Node_Valid (T) or else Is_Class_Wide (T) or else not Is_Unconstrained (T) then
-         return False;
-      end if;
-      Full_T := Full_Type_Decl (Base_Type_Decl (T));
-      if not Node_Valid (Full_T) then
-         return False;
-      end if;
-      declare
-         TR : constant Node_Rec := Get_Node (Full_T);
-      begin
-         if Node_Valid (TR.C1) and then Get_Node (TR.C1).Def_Kind = A_Known_Discriminant_Part then
-            declare
-               Discs : constant List_Slice := Get_Node (TR.C1).L1;
-            begin
-               if List_Length (Discs) > 0 then
-                  return Node_Valid (Get_Node (List_Item (Discs, 1)).C2);
-               end if;
-            end;
-         end if;
-      end;
-      return False;
-   end Has_Defaulted_Discs;
-
    -- Build PIR struct type for an entry's parameter packet
    procedure Build_Entry_Packet_Type
      (Ctx        : in out A95_CG_State.Context;
@@ -738,7 +695,7 @@ package body A95_CG_Stmt.Conc is
                   Is_Mut_Disc : constant Boolean :=
                     Is_Out_Or_InOut (Mode)
                     and then TI.Kind = TK_Record
-                    and then Has_Defaulted_Discs (PT);
+                    and then Has_Defaulted_Discriminants (PT);
                   FTy         : Unbounded_String;
                begin
                   if Is_Out_Or_InOut (Mode) or else TI.Kind /= TK_Scalar then
@@ -1013,7 +970,7 @@ package body A95_CG_Stmt.Conc is
                   Is_Mut_Disc : constant Boolean :=
                     Is_Out_Or_InOut (Mode)
                     and then TI.Kind = TK_Record
-                    and then Has_Defaulted_Discs (PT);
+                    and then Has_Defaulted_Discriminants (PT);
                   FP          : constant String := Next_Reg (Ctx.E, "epf");
                   VI          : Var_Info;
                begin
@@ -1756,51 +1713,6 @@ package body A95_CG_Stmt.Conc is
    end record;
    package Out_Copyback_Vecs is new Ada.Containers.Vectors (Natural, Out_Copyback);
 
-   function Resolve_Entry_Conv_Mark (Mark : Node_Id) return Node_Id is
-      M : Node_Id := Mark;
-   begin
-      if not Node_Valid (M) then
-         return Nil_Node_Id;
-      end if;
-      declare
-         R : constant Node_Rec := Get_Node (M);
-      begin
-         if R.Elem_Kind = A_Definition and then R.Def_Kind = A_Subtype_Indication then
-            if Node_Valid (R.Sem_Type) then
-               return R.Sem_Type;
-            end if;
-            M := R.C1;
-         end if;
-      end;
-      if not Node_Valid (M) then
-         return Nil_Node_Id;
-      end if;
-      declare
-         R : constant Node_Rec := Get_Node (M);
-      begin
-         if R.Elem_Kind = A_Declaration then
-            return M;
-         elsif Node_Valid (R.Sem_Type) then
-            return R.Sem_Type;
-         elsif Node_Valid (R.Sem_Def) then
-            return Decl_Of_Def_Name (R.Sem_Def);
-         elsif R.Elem_Kind = An_Expression and then R.Expr_Kind = A_Selected_Component
-           and then Node_Valid (R.C2)
-         then
-            declare
-               SR : constant Node_Rec := Get_Node (R.C2);
-            begin
-               if Node_Valid (SR.Sem_Type) then
-                  return SR.Sem_Type;
-               elsif Node_Valid (SR.Sem_Def) then
-                  return Decl_Of_Def_Name (SR.Sem_Def);
-               end if;
-            end;
-         end if;
-      end;
-      return Nil_Node_Id;
-   end Resolve_Entry_Conv_Mark;
-
    procedure Peel_Entry_View_Conversions
      (Act_E      : Node_Id;
       Inner_E    : out Node_Id;
@@ -1817,7 +1729,7 @@ package body A95_CG_Stmt.Conc is
                Cur := R.C1;
             elsif R.Elem_Kind = An_Expression and then R.Expr_Kind = A_Type_Conversion then
                declare
-                  Tgt_T : constant Node_Id := Resolve_Entry_Conv_Mark (R.C1);
+                  Tgt_T : constant Node_Id := Resolve_Type_Mark (R.C1);
                begin
                   if Node_Valid (Tgt_T) then
                      Conv_Types.Append (Tgt_T);
@@ -2154,7 +2066,7 @@ package body A95_CG_Stmt.Conc is
                         Is_Mut_Disc : constant Boolean :=
                           Is_Out_Or_InOut (Mode)
                           and then TI.Kind = TK_Record
-                          and then Has_Defaulted_Discs (PT);
+                          and then Has_Defaulted_Discriminants (PT);
                         Inner_Act   : Node_Id := Act;
                         Conv_Chain  : Node_Vecs.Vector;
                         Handled_RC  : Boolean := False;
@@ -2598,7 +2510,6 @@ package body A95_CG_Stmt.Conc is
       Body_Stms : constant List_Slice := SRec.L2;
       Body_Hdls : constant List_Slice := SRec.L3;
       Acc_After : constant String := Next_Label (Ctx.E, "acc_aft");
-      Dummy     : Unbounded_String;
    begin
       EI := Find_Entry_Info (Ctx, SRec.C1, Found_EI);
       if Found_EI and then EI.Has_Params then
@@ -2650,7 +2561,7 @@ package body A95_CG_Stmt.Conc is
 
             Emit_Label (Ctx.E, Acc_Esc, AExn & ": ptr");
             Emit_Call_Or_Invoke (Ctx, "@__ada_accept_end",
-              Self_Reg & ", " & Call_Reg & ", " & AExn, "", Dummy, Nounwind => True);
+              Self_Reg & ", " & Call_Reg & ", " & AExn, Nounwind => True);
             Emit_Raise_Occurrence (Ctx, AExn);
 
             Emit_Label (Ctx.E, Acc_Done);
@@ -2661,12 +2572,12 @@ package body A95_CG_Stmt.Conc is
 
       if not Is_Terminated (Ctx.E) then
          Emit_Call_Or_Invoke (Ctx, "@__ada_accept_end",
-           Self_Reg & ", " & Call_Reg & ", null", "", Dummy, Nounwind => True);
+           Self_Reg & ", " & Call_Reg & ", null", Nounwind => True);
          Emit_Term (Ctx.E, "jmp " & Acc_After);
       end if;
       Emit_Label (Ctx.E, Acc_After);
       -- RM 9.8(5): Leaving an accept statement is an abort completion point
-      Emit_Call_Or_Invoke (Ctx, "@__ada_atc_check", "", "", Dummy, Nounwind => False);
+      Emit_Call_Or_Invoke (Ctx, "@__ada_atc_check", "", Nounwind => False);
    end Emit_Accept_Core;
 
    -- =========================================================================
@@ -3013,156 +2924,6 @@ package body A95_CG_Stmt.Conc is
       end;
    end Register_Task_Spec;
 
-   function Sanitize_Task_Ident (S : String) return String is
-      Res : String := To_Lower (S);
-   begin
-      for I in Res'Range loop
-         if not (Res (I) in 'a' .. 'z' | '0' .. '9' | '_') then
-            Res (I) := '_';
-         end if;
-      end loop;
-      return Res;
-   end Sanitize_Task_Ident;
-
-   function Task_Emit_SL_To (Ctx : in out A95_CG_State.Context; Target_Subp : Node_Id) return String is
-      Cur_Sub : Node_Id := Ctx.Cur_Subp_Node;
-      Cur_Ptr : Unbounded_String;
-   begin
-      if Target_Subp = Cur_Sub and then Length (Ctx.Cur_Frame_Reg) > 0 then
-         return To_String (Ctx.Cur_Frame_Reg);
-      end if;
-      Cur_Ptr := Ctx.Cur_SL_Reg;
-      if Length (Cur_Ptr) = 0 then
-         return "null";
-      end if;
-      if Node_Valid (Cur_Sub) and then Ctx.Subps.Contains (Cur_Sub) then
-         Cur_Sub := Ctx.Subps.Element (Cur_Sub).Parent_Subp;
-      end if;
-      while Node_Valid (Cur_Sub) and then Cur_Sub /= Target_Subp loop
-         exit when not Ctx.Subps.Contains (Cur_Sub);
-         declare
-            Nxt : constant String := Next_Reg (Ctx.E, "sl");
-         begin
-            Emit_Inst (Ctx.E, Nxt & " = load.ptr " & To_String (Cur_Ptr) & ", align 8");
-            Cur_Ptr := To_Unbounded_String (Nxt);
-            Cur_Sub := Ctx.Subps.Element (Cur_Sub).Parent_Subp;
-         end;
-      end loop;
-      return To_String (Cur_Ptr);
-   end Task_Emit_SL_To;
-
-   function Task_Decl_List_Has_Capturers (Decls : List_Slice) return Boolean;
-   function Task_Stmts_Have_Capturers (Stmts : List_Slice) return Boolean;
-
-   function Task_Handlers_Have_Capturers (Handlers : List_Slice) return Boolean is
-   begin
-      for I in 1 .. List_Length (Handlers) loop
-         if Task_Stmts_Have_Capturers (Get_Node (List_Item (Handlers, I)).L2) then
-            return True;
-         end if;
-      end loop;
-      return False;
-   end Task_Handlers_Have_Capturers;
-
-   function Task_Stmts_Have_Capturers (Stmts : List_Slice) return Boolean is
-   begin
-      for I in 1 .. List_Length (Stmts) loop
-         declare
-            SR : constant Node_Rec := Get_Node (List_Item (Stmts, I));
-         begin
-            if SR.Elem_Kind = A_Statement then
-               case SR.Stmt_Kind is
-                  when A_Block_Statement =>
-                     if Task_Decl_List_Has_Capturers (SR.L1)
-                       or else Task_Stmts_Have_Capturers (SR.L2)
-                       or else Task_Handlers_Have_Capturers (SR.L3)
-                     then
-                        return True;
-                     end if;
-                  when An_If_Statement =>
-                     for P in 1 .. List_Length (SR.L1) loop
-                        if Task_Stmts_Have_Capturers (Get_Node (List_Item (SR.L1, P)).L1) then
-                           return True;
-                        end if;
-                     end loop;
-                  when A_Case_Statement =>
-                     for P in 1 .. List_Length (SR.L1) loop
-                        if Task_Stmts_Have_Capturers (Get_Node (List_Item (SR.L1, P)).L2) then
-                           return True;
-                        end if;
-                     end loop;
-                  when A_Loop_Statement | A_While_Loop_Statement | A_For_Loop_Statement =>
-                     if Task_Stmts_Have_Capturers (SR.L1) then
-                        return True;
-                     end if;
-                  when An_Accept_Statement =>
-                     if Task_Stmts_Have_Capturers (SR.L2)
-                       or else Task_Handlers_Have_Capturers (SR.L3)
-                     then
-                        return True;
-                     end if;
-                  when A_Selective_Accept_Statement
-                     | A_Timed_Entry_Call_Statement
-                     | A_Conditional_Entry_Call_Statement
-                     | An_Asynchronous_Select_Statement =>
-                     for P in 1 .. List_Length (SR.L1) loop
-                        declare
-                           PR : constant Node_Rec := Get_Node (List_Item (SR.L1, P));
-                        begin
-                           if Task_Stmts_Have_Capturers (PR.L1)
-                             or else Task_Stmts_Have_Capturers (PR.L2)
-                           then
-                              return True;
-                           end if;
-                        end;
-                     end loop;
-                  when others =>
-                     null;
-               end case;
-            end if;
-         end;
-      end loop;
-      return False;
-   end Task_Stmts_Have_Capturers;
-
-   function Task_Decl_List_Has_Capturers (Decls : List_Slice) return Boolean is
-   begin
-      for I in 1 .. List_Length (Decls) loop
-         declare
-            DR : constant Node_Rec := Get_Node (List_Item (Decls, I));
-         begin
-            if DR.Elem_Kind = A_Declaration then
-               case DR.Decl_Kind is
-                  when A_Procedure_Body_Declaration
-                     | A_Function_Body_Declaration
-                     | A_Procedure_Renaming_Declaration
-                     | A_Function_Renaming_Declaration
-                     | A_Task_Type_Declaration
-                     | A_Single_Task_Declaration
-                     | A_Task_Body_Declaration
-                     | A_Protected_Type_Declaration
-                     | A_Single_Protected_Declaration
-                     | A_Protected_Body_Declaration
-                     | A_Package_Declaration
-                     | A_Package_Body_Declaration
-                     | A_Package_Instantiation
-                     | A_Procedure_Instantiation
-                     | A_Function_Instantiation
-                     | A_Procedure_Body_Stub
-                     | A_Function_Body_Stub
-                     | A_Package_Body_Stub
-                     | A_Task_Body_Stub
-                     | A_Protected_Body_Stub =>
-                     return True;
-                  when others =>
-                     null;
-               end case;
-            end if;
-         end;
-      end loop;
-      return False;
-   end Task_Decl_List_Has_Capturers;
-
    procedure Emit_Task_Body (Ctx : in out A95_CG_State.Context; Body_Node : Node_Id) is
       BRec          : constant Node_Rec := Get_Node (Body_Node);
       Orig_Spec     : constant Node_Id := BRec.Sem_Decl;
@@ -3176,7 +2937,6 @@ package body A95_CG_Stmt.Conc is
       Added_Self_Ks : Node_Vecs.Vector;
       Saved         : Func_Buffer;
       TInfo         : Task_CG_Info;
-      Dummy         : Unbounded_String;
       L_Unw         : Unbounded_String;
       L_Done        : Unbounded_String;
 
@@ -3253,7 +3013,7 @@ package body A95_CG_Stmt.Conc is
                then
                   declare
                      OInfo : constant Subp_Info := Ctx.Subps.Element (VI.Owner_Subp);
-                     F_Ptr : constant String := Task_Emit_SL_To (Ctx, VI.Owner_Subp);
+                     F_Ptr : constant String := Emit_Static_Link_To (Ctx, VI.Owner_Subp);
                      FP    : constant String := Next_Reg (Ctx.E, "tcapcf");
                      CP    : constant String := Next_Reg (Ctx.E, "tcapcp");
                      CV    : constant String := Next_Reg (Ctx.E, "tcapcon");
@@ -3336,9 +3096,9 @@ package body A95_CG_Stmt.Conc is
       end loop;
 
       -- Prepare task body capture frame if task body contains nested subprograms/generics/tasks/protected units
-      if Task_Decl_List_Has_Capturers (BRec.L2)
-        or else Task_Stmts_Have_Capturers (BRec.L3)
-        or else Task_Handlers_Have_Capturers (BRec.L4)
+      if Decl_List_Has_Nested_Capturers (BRec.L2)
+        or else Stmts_Have_Nested_Capturers (BRec.L3)
+        or else Handlers_Have_Nested_Capturers (BRec.L4)
       then
          declare
             Slot_Cnt : Natural := 0;
@@ -3423,7 +3183,7 @@ package body A95_CG_Stmt.Conc is
                                           Add_Slot (ADN);
                                           if Is_Out_Or_InOut (PRec.Mode_Kind)
                                             and then ATI.Kind = TK_Record
-                                            and then Has_Defaulted_Discs (APT)
+                                            and then Has_Defaulted_Discriminants (APT)
                                           then
                                              Slot_Cnt := Slot_Cnt + 1;
                                           end if;
@@ -3540,7 +3300,7 @@ package body A95_CG_Stmt.Conc is
             Scan_Handlers (BRec.L4);
 
             declare
-               FTy_Name : constant String := "@Frame_" & Sanitize_Task_Ident (To_String (TInfo.Body_Fn));
+               FTy_Name : constant String := "@Frame_" & Sanitize_Ident (To_String (TInfo.Body_Fn));
                FTy_Def  : Unbounded_String := To_Unbounded_String ("type " & FTy_Name & " = { ptr");
                Frm      : constant String := Next_Reg (Ctx.E, "tframe");
                S0       : constant String := Next_Reg (Ctx.E, "tfsl");
@@ -3664,7 +3424,7 @@ package body A95_CG_Stmt.Conc is
          A95_CG_Stmt.Decls.Emit_Decl_List (Ctx, BRec.L2, Is_Global => False, Export_All => False);
 
          -- Notify activator that activation succeeded (RM 9.2(2))!
-         Emit_Call_Or_Invoke (Ctx, "@__ada_task_activated", "%__self", "", Dummy, Nounwind => True);
+         Emit_Call_Or_Invoke (Ctx, "@__ada_task_activated", "%__self", Nounwind => True);
 
          -- Execute task body statements (L3) + exception handlers (L4),
          -- activating any tasks declared in L2 first (RM 9.2(2)-(5))!
@@ -3678,7 +3438,7 @@ package body A95_CG_Stmt.Conc is
                    In_Handler    => False,
                    Cleanup_Depth => Cleanup_Depth (Ctx)));
                if not Is_Terminated (Ctx.E) then
-                  Emit_Call_Or_Invoke (Ctx, "@__ada_master_activate", To_String (Mst_Reg), "", Dummy);
+                  Emit_Call_Or_Invoke (Ctx, "@__ada_master_activate", To_String (Mst_Reg));
                end if;
                Emit_Stmt_List (Ctx, BRec.L3);
                if not Is_Terminated (Ctx.E) then
@@ -3689,7 +3449,7 @@ package body A95_CG_Stmt.Conc is
             end;
          else
             if not Is_Terminated (Ctx.E) then
-               Emit_Call_Or_Invoke (Ctx, "@__ada_master_activate", To_String (Mst_Reg), "", Dummy);
+               Emit_Call_Or_Invoke (Ctx, "@__ada_master_activate", To_String (Mst_Reg));
             end if;
             Emit_Stmt_List (Ctx, BRec.L3);
             if not Is_Terminated (Ctx.E) then
@@ -3705,16 +3465,16 @@ package body A95_CG_Stmt.Conc is
 
       -- Unhandled exception in task -> mark body completed BEFORE waiting for dependents (RM 9.3(5))
       Emit_Label (Ctx.E, To_String (L_Unw), "%texn: ptr");
-      Emit_Call_Or_Invoke (Ctx, "@__ada_task_body_completed", "%__self", "", Dummy, Nounwind => True);
+      Emit_Call_Or_Invoke (Ctx, "@__ada_task_body_completed", "%__self", Nounwind => True);
       Emit_Unwind_To (Ctx, 0);
-      Emit_Call_Or_Invoke (Ctx, "@__ada_task_completed", "%__self", "", Dummy, Nounwind => True);
+      Emit_Call_Or_Invoke (Ctx, "@__ada_task_completed", "%__self", Nounwind => True);
       Emit_Term (Ctx.E, "ret");
 
       -- Normal completion -> mark body completed BEFORE waiting for dependents (RM 9.3(5))
       Emit_Label (Ctx.E, To_String (L_Done));
-      Emit_Call_Or_Invoke (Ctx, "@__ada_task_body_completed", "%__self", "", Dummy, Nounwind => True);
+      Emit_Call_Or_Invoke (Ctx, "@__ada_task_body_completed", "%__self", Nounwind => True);
       Emit_Unwind_To (Ctx, 0);
-      Emit_Call_Or_Invoke (Ctx, "@__ada_task_completed", "%__self", "", Dummy, Nounwind => True);
+      Emit_Call_Or_Invoke (Ctx, "@__ada_task_completed", "%__self", Nounwind => True);
       Emit_Term (Ctx.E, "ret");
 
       End_Func (Ctx.E, Saved);
@@ -3769,7 +3529,6 @@ package body A95_CG_Stmt.Conc is
       M_Reg   : Unbounded_String := Ctx.Cur_Master_Reg;
       Env_Reg : Unbounded_String := To_Unbounded_String ("null");
       TH_Reg  : Unbounded_String;
-      Dummy   : Unbounded_String;
    begin
       if not Node_Valid (TDecl) then
          return "null";
@@ -3811,7 +3570,7 @@ package body A95_CG_Stmt.Conc is
 
       if TInfo.Needs_SL then
          if Node_Valid (TInfo.Parent_Subp) then
-            Env_Reg := To_Unbounded_String (Task_Emit_SL_To (Ctx, TInfo.Parent_Subp));
+            Env_Reg := To_Unbounded_String (Emit_Static_Link_To (Ctx, TInfo.Parent_Subp));
          elsif Length (Ctx.Cur_Frame_Reg) > 0 then
             Env_Reg := Ctx.Cur_Frame_Reg;
          elsif Length (Ctx.Cur_SL_Reg) > 0 then
@@ -3867,14 +3626,14 @@ package body A95_CG_Stmt.Conc is
               "extern func @__ada_task_set_elab_flag(%t: ptr, %f: ptr) -> void cc ""c""");
             Emit_Inst (Ctx.E, FA & " = addr " & To_String (Task_Elab_Flags.Element (TDecl)));
             Emit_Call_Or_Invoke (Ctx, "@__ada_task_set_elab_flag",
-              To_String (TH_Reg) & ", " & FA, "", Dummy, Nounwind => True);
+              To_String (TH_Reg) & ", " & FA, Nounwind => True);
          end;
       end if;
 
       if Activate_Now and then Length (TH_Reg) > 0 then
          Add_Extern_Func (Ctx.E, "@__ada_task_activate",
            "extern func @__ada_task_activate(%t: ptr) -> void cc ""c""");
-         Emit_Call_Or_Invoke (Ctx, "@__ada_task_activate", To_String (TH_Reg), "", Dummy);
+         Emit_Call_Or_Invoke (Ctx, "@__ada_task_activate", To_String (TH_Reg));
       end if;
 
       return To_String (TH_Reg);
@@ -4147,27 +3906,6 @@ package body A95_CG_Stmt.Conc is
       package Saved_Op_Vecs is new Ada.Containers.Vectors (Natural, Saved_Op_Entry);
       Saved_Ops : Saved_Op_Vecs.Vector;
 
-      function Strip_At_Local (S : String) return String is
-      begin
-         if S'Length > 0 and then S (S'First) = '@' then
-            return S (S'First + 1 .. S'Last);
-         end if;
-         return S;
-      end Strip_At_Local;
-
-      function Has_Defaulted_Disc_Local (T : Node_Id) return Boolean is
-         Full_T : Node_Id;
-      begin
-         if not Node_Valid (T) or else Is_Class_Wide (T) or else not Is_Unconstrained (T) then
-            return False;
-         end if;
-         Full_T := Full_Type_Decl (Base_Type_Decl (T));
-         if Node_Valid (Full_T) and then Has_Known_Discriminants (Full_T) then
-            return Node_Valid (Get_Node (List_Item (Get_Node (Get_Node (Full_T).C1).L1, 1)).C2);
-         end if;
-         return False;
-      end Has_Defaulted_Disc_Local;
-
       procedure Emit_Prot_Subprogram
         (Subp_Body : Node_Id;
          Is_Func   : Boolean;
@@ -4184,7 +3922,6 @@ package body A95_CG_Stmt.Conc is
          Ret_Pir      : Unbounded_String;
          PNames       : Asis.Store.Str_Vecs.Vector;
          Fwd_Args     : Unbounded_String;
-         Dummy        : Unbounded_String;
          Unlock_Fn    : constant String := (if Is_Func then "@__ada_prot_unlock" else "@__ada_prot_unlock_service");
       begin
          Reset_Subp_State (Ctx);
@@ -4285,7 +4022,7 @@ package body A95_CG_Stmt.Conc is
                         Is_Mut_Disc : constant Boolean :=
                           not Is_A and then Is_Out_Or_InOut (Mode)
                           and then TI.Kind = TK_Record
-                          and then Has_Defaulted_Disc_Local (PT);
+                          and then Has_Defaulted_Discriminants (PT);
                         PName       : constant String :=
                           (if PIdx <= Natural (PNames.Length) then To_String (PNames.Element (PIdx))
                            else "%p" & Img (PIdx));
@@ -4388,7 +4125,7 @@ package body A95_CG_Stmt.Conc is
             Lock_K : constant Cleanup_Kind := (if Is_Func then CK_Prot_Read_Lock else CK_Prot_Lock);
          begin
             Emit_Inst (Ctx.E, Hdr_R & " = load.ptr " & Prot_P & ", align 8");
-            Emit_Call_Or_Invoke (Ctx, "@__ada_prot_lock", Hdr_R, "", Dummy, Nounwind => True);
+            Emit_Call_Or_Invoke (Ctx, "@__ada_prot_lock", Hdr_R, Nounwind => True);
             Push_Cleanup (Ctx, Lock_K, Hdr_R);
 
             Ctx.Handlers.Append
@@ -4400,7 +4137,7 @@ package body A95_CG_Stmt.Conc is
             Ctx.Handlers.Delete_Last;
             Pop_Cleanup (Ctx, Lock_K);
 
-            Emit_Call_Or_Invoke (Ctx, Unlock_Fn, Hdr_R, "", Dummy, Nounwind => True);
+            Emit_Call_Or_Invoke (Ctx, Unlock_Fn, Hdr_R, Nounwind => True);
             if To_String (Ret_Pir) = "void" or else Length (Call_R) = 0 then
                Emit_Term (Ctx.E, "ret");
             else
@@ -4408,7 +4145,7 @@ package body A95_CG_Stmt.Conc is
             end if;
 
             Emit_Label (Ctx.E, Unw_L, PExn & ": ptr");
-            Emit_Call_Or_Invoke (Ctx, Unlock_Fn, Hdr_R, "", Dummy, Nounwind => True);
+            Emit_Call_Or_Invoke (Ctx, Unlock_Fn, Hdr_R, Nounwind => True);
             Emit_Raise_Occurrence (Ctx, PExn);
          end;
 
@@ -4589,7 +4326,7 @@ package body A95_CG_Stmt.Conc is
             then
                declare
                   Pub_SI : constant Subp_Info := Resolve_Or_Register_Subp (Ctx, Item);
-                  Int_S  : constant String := "@__ada_pn_" & Strip_At_Local (To_String (Pub_SI.Pir_Name));
+                  Int_S  : constant String := "@__ada_pn_" & Strip_At (To_String (Pub_SI.Pir_Name));
                   Int_SI : Subp_Info := Pub_SI;
                   SKey   : constant Node_Id :=
                     (if Node_Valid (Pub_SI.Decl_Node) then Pub_SI.Decl_Node else Item);
@@ -4867,15 +4604,14 @@ package body A95_CG_Stmt.Conc is
       -- controlled private components are finalized!
       if Length (Ctx.Cur_Fin_Reg) > 0 and then not Is_Terminated (Ctx.E) then
          declare
-            Fn_R  : constant String := Next_Reg (Ctx.E, "pfinfn");
-            Dummy : Unbounded_String;
+            Fn_R : constant String := Next_Reg (Ctx.E, "pfinfn");
          begin
             Add_Extern_Func (Ctx.E, "@__ada_prot_fin_obj",
               "extern func @__ada_prot_fin_obj(%obj: ptr) -> void cc ""c""");
             Emit_Inst (Ctx.E, Fn_R & " = addr @__ada_prot_fin_obj");
             Emit_Call_Or_Invoke (Ctx, "@__ada_fin_register",
               To_String (Ctx.Cur_Fin_Reg) & ", " & Obj_Ptr & ", " & Fn_R,
-              "void", Dummy, Nounwind => True);
+              Nounwind => True);
          end;
       end if;
    end Emit_Init_Protected;
@@ -4919,7 +4655,6 @@ package body A95_CG_Stmt.Conc is
       Idx_I32    : Unbounded_String;
       Copybacks  : Out_Copyback_Vecs.Vector;
       Pkt_R      : Unbounded_String;
-      Dummy      : Unbounded_String;
       Entry_Decl : Node_Id := Nil_Node_Id;
    begin
       Resolve_Entry_Call_Target (Ctx, Stmt, Target_Ptr, EI, Found_EI, Idx_I32, Entry_Decl);
@@ -4940,11 +4675,11 @@ package body A95_CG_Stmt.Conc is
          begin
             Emit_Inst (Ctx.E, Hdr & " = load.ptr " & To_String (Target_Ptr) & ", align 8");
             Emit_Call_Or_Invoke (Ctx, "@__ada_prot_entry_call",
-              Hdr & ", " & To_String (Idx_I32) & ", " & To_String (Pkt_R), "", Dummy);
+              Hdr & ", " & To_String (Idx_I32) & ", " & To_String (Pkt_R));
          end;
       else
          Emit_Call_Or_Invoke (Ctx, "@__ada_entry_call",
-           To_String (Target_Ptr) & ", " & To_String (Idx_I32) & ", " & To_String (Pkt_R), "", Dummy);
+           To_String (Target_Ptr) & ", " & To_String (Idx_I32) & ", " & To_String (Pkt_R));
       end if;
 
       Emit_Copybacks (Ctx, Copybacks);
@@ -5244,11 +4979,7 @@ package body A95_CG_Stmt.Conc is
                   -- Terminate alternative chosen
                   Emit_Label (Ctx.E, L_Term);
                   Emit_Unwind_To (Ctx, 0);
-                  declare
-                     Dummy : Unbounded_String;
-                  begin
-                     Emit_Call_Or_Invoke (Ctx, "@__ada_task_completed", To_String (Self_R), "", Dummy, Nounwind => True);
-                  end;
+                  Emit_Call_Or_Invoke (Ctx, "@__ada_task_completed", To_String (Self_R), Nounwind => True);
                   Emit_Term (Ctx.E, "ret");
 
                   -- Else alternative chosen
@@ -5390,8 +5121,6 @@ package body A95_CG_Stmt.Conc is
                      Is_Abt    : constant String := Next_Reg (Ctx.E, "aisabt");
                      Trig_Hit  : Unbounded_String;
                      Hit_B     : constant String := Next_Reg (Ctx.E, "ahit");
-                     Unused1   : Unbounded_String;
-                     Unused2   : Unbounded_String;
                      Base_D    : constant Natural := Cleanup_Depth (Ctx);
                   begin
                      Ctx.Handlers.Append
@@ -5419,19 +5148,29 @@ package body A95_CG_Stmt.Conc is
                      Emit_Inst (Ctx.E, Is_Abt & " = cmp_eq.ptr " & To_String (Exc_Id) & ", " & Abt_P);
                      Emit_Term (Ctx.E, "br " & Is_Abt & ", " & L_Aborted & ", " & L_Other);
 
-                     -- Caught @__ada_exc_abort: finalize ATC frame and run triggering alternative's statements
-                     -- (Nounwind => False so any exception from triggering entry call propagates!)
+                     -- Caught @__ada_exc_abort: finalize THIS ATC frame. Only branch to
+                     -- L_Trig_Post when THIS ATC's trigger fired (RM 9.7.4(6-8), 9.8(15-19));
+                     -- otherwise re-raise Atc_Exn for outer ATC or external task abort!
                      Emit_Label (Ctx.E, L_Aborted);
                      Emit_Unwind_To (Ctx, Base_D);
-                     Emit_Call_Or_Invoke (Ctx, "@__ada_atc_leave", Atc_Ptr, "i32", Unused1, Nounwind => False);
-                     Emit_Term (Ctx.E, "jmp " & L_Trig_Post);
+                     declare
+                        Abt_Hit  : Unbounded_String;
+                        Abt_HitB : constant String := Next_Reg (Ctx.E, "aahit");
+                        L_Reabt  : constant String := Next_Label (Ctx.E, "atc_reab");
+                     begin
+                        Emit_Call_Or_Invoke (Ctx, "@__ada_atc_leave", Atc_Ptr, "i32", Abt_Hit, Nounwind => False);
+                        Emit_Inst (Ctx.E, Abt_HitB & " = cmp_ne.i32 " & To_String (Abt_Hit) & ", 0");
+                        Emit_Term (Ctx.E, "br " & Abt_HitB & ", " & L_Trig_Post & ", " & L_Reabt);
+                        Emit_Label (Ctx.E, L_Reabt);
+                        Emit_Raise_Occurrence (Ctx, Atc_Exn);
+                     end;
 
                      -- Other exception escaped: cancel ATC frame without propagating trigger exc and re-raise
                      Emit_Label (Ctx.E, L_Other);
                      Emit_Unwind_To (Ctx, Base_D);
                      Add_Extern_Func (Ctx.E, "@__ada_atc_cancel",
                        "extern func @__ada_atc_cancel(%a: ptr) -> void cc ""c""");
-                     Emit_Call_Or_Invoke (Ctx, "@__ada_atc_cancel", Atc_Ptr, "", Unused2, Nounwind => True);
+                     Emit_Call_Or_Invoke (Ctx, "@__ada_atc_cancel", Atc_Ptr, Nounwind => True);
                      Emit_Raise_Occurrence (Ctx, Atc_Exn);
                   end Emit_ATC_Abortable_Body;
 
@@ -5557,7 +5296,6 @@ package body A95_CG_Stmt.Conc is
       Tgt_Handle : Unbounded_String;
       Entry_Decl : Node_Id := Nil_Node_Id;
       pragma Warnings (Off, Entry_Decl);
-      Dummy      : Unbounded_String;
    begin
       Resolve_Entry_Call_Target (Ctx, Stmt, Target_Ptr, EI, Found_EI, Idx_I32, Entry_Decl);
       if not Found_EI or else Length (Target_Ptr) = 0 then
@@ -5587,7 +5325,7 @@ package body A95_CG_Stmt.Conc is
               To_String (AC.Self_Reg) & ", " & To_String (AC.Call_Reg) & ", "
               & To_String (Tgt_Kind) & ", " & To_String (Tgt_Handle) & ", "
               & To_String (Idx_I32) & ", " & With_Abort,
-              "", Dummy, Nounwind => True);
+              Nounwind => True);
             Emit_Term (Ctx.E, "jmp " & To_String (AC.Exit_Lbl));
          end;
       else
@@ -5596,20 +5334,19 @@ package body A95_CG_Stmt.Conc is
          Emit_Call_Or_Invoke (Ctx, "@__ada_prot_requeue_ex",
            To_String (Tgt_Kind) & ", " & To_String (Tgt_Handle) & ", "
            & To_String (Idx_I32) & ", " & With_Abort,
-           "", Dummy, Nounwind => True);
+           Nounwind => True);
          Emit_Term (Ctx.E, "ret 0");
       end if;
    end Emit_Requeue_Stmt;
 
    procedure Emit_Delay_Stmt (Ctx : in out A95_CG_State.Context; Stmt : Node_Id) is
-      SRec  : constant Node_Rec := Get_Node (Stmt);
-      Dummy : Unbounded_String;
+      SRec : constant Node_Rec := Get_Node (Stmt);
    begin
       if SRec.Stmt_Kind = A_Delay_Relative_Statement then
          declare
             Ns : constant String := Emit_Duration_Ns (Ctx, SRec.C1);
          begin
-            Emit_Call_Or_Invoke (Ctx, "@__ada_delay_rel", Ns, "", Dummy, Nounwind => False);
+            Emit_Call_Or_Invoke (Ctx, "@__ada_delay_rel", Ns, Nounwind => False);
          end;
       elsif SRec.Stmt_Kind = A_Delay_Until_Statement then
          declare
@@ -5618,17 +5355,16 @@ package body A95_CG_Stmt.Conc is
             Is_Mono : constant Boolean := Is_Monotonic_Time_Type (TV.Ada_Type);
          begin
             if Is_Mono then
-               Emit_Call_Or_Invoke (Ctx, "@__ada_delay_until_mono", T64, "", Dummy, Nounwind => False);
+               Emit_Call_Or_Invoke (Ctx, "@__ada_delay_until_mono", T64, Nounwind => False);
             else
-               Emit_Call_Or_Invoke (Ctx, "@__ada_delay_until_wall", T64, "", Dummy, Nounwind => False);
+               Emit_Call_Or_Invoke (Ctx, "@__ada_delay_until_wall", T64, Nounwind => False);
             end if;
          end;
       end if;
    end Emit_Delay_Stmt;
 
    procedure Emit_Abort_Stmt (Ctx : in out A95_CG_State.Context; Stmt : Node_Id) is
-      SRec  : constant Node_Rec := Get_Node (Stmt);
-      Dummy : Unbounded_String;
+      SRec : constant Node_Rec := Get_Node (Stmt);
    begin
       for I in 1 .. List_Length (SRec.L1) loop
          declare
@@ -5636,7 +5372,8 @@ package body A95_CG_Stmt.Conc is
             TH : constant String := Emit_Task_Handle_Expr (Ctx, TN);
          begin
             if TH'Length > 0 then
-               Emit_Call_Or_Invoke (Ctx, "@__ada_task_abort", TH, "", Dummy, Nounwind => True);
+               -- RM 9.8(15-19): aborting Self (or a task in an abortable region) may unwind!
+               Emit_Call_Or_Invoke (Ctx, "@__ada_task_abort", TH, Nounwind => False);
             end if;
          end;
       end loop;

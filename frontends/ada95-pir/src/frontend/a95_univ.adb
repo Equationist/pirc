@@ -985,24 +985,27 @@ package body A95_Univ is
       Ok := True;
    end Parse_Exponent;
 
-   procedure Parse_Ada_Int
-     (Img : String;
-      Val : out Big_Int;
-      Ok  : out Boolean)
+   -- Parse leading decimal integer or based integer prefix (`base#based_int`
+   -- or RM J.2 `base:based_int`, stopping before any `.` or closing `#`/`:`).
+   procedure Parse_Leading_Base_And_Int
+     (Img         : String;
+      Pos         : in out Positive;
+      Num_Base    : out Positive;
+      Mant        : out Big_Int;
+      Is_Based    : out Boolean;
+      Based_Delim : out Character;
+      Ok          : out Boolean)
    is
-      Pos      : Positive := Img'First;
-      Last     : constant Natural := Img'Last;
-      First_N  : Big_Int := Zero;
-      Cnt      : Natural;
-      Sub_Ok   : Boolean;
-      Num_Base : Positive := 10;
-      Mant     : Big_Int := Zero;
-      Exp_Neg  : Boolean := False;
-      Exp_Big  : Big_Int := Zero;
-      Has_Exp  : Boolean := False;
+      Last    : constant Natural := Img'Last;
+      First_N : Big_Int := Zero;
+      Cnt     : Natural;
+      Sub_Ok  : Boolean;
    begin
-      Val := Zero;
-      Ok  := False;
+      Num_Base    := 10;
+      Mant        := Zero;
+      Is_Based    := False;
+      Based_Delim := '#';
+      Ok          := False;
 
       if Img'Length = 0 then
          return;
@@ -1014,35 +1017,63 @@ package body A95_Univ is
       end if;
 
       if Pos <= Last and then (Img (Pos) = '#' or else Img (Pos) = ':') then
-         -- Based integer literal (RM 2.4.2 / RM J.2 alternate ':' delimiter)
+         -- Based literal (RM 2.4.2 / RM J.2 alternate ':' delimiter)
+         Is_Based    := True;
+         Based_Delim := Img (Pos);
+         if not Fits_U64 (First_N) then
+            return;
+         end if;
          declare
-            Delim : constant Character := Img (Pos);
+            B_U64 : constant Unsigned_64 := To_U64 (First_N);
          begin
-            if not Fits_U64 (First_N) then
+            if B_U64 < 2 or else B_U64 > 16 then
                return;
             end if;
-            declare
-               B_U64 : constant Unsigned_64 := To_U64 (First_N);
-            begin
-               if B_U64 < 2 or else B_U64 > 16 then
-                  return;
-               end if;
-               Num_Base := Positive (B_U64);
-            end;
-
-            Pos := Pos + 1; -- skip '#' or ':'
-            Parse_Digits (Img, Pos, Num_Base, True, Mant, Cnt, Sub_Ok);
-            if not Sub_Ok then
-               return;
-            end if;
-
-            if Pos > Last or else Img (Pos) /= Delim then
-               return;
-            end if;
-            Pos := Pos + 1; -- skip closing '#' or ':'
+            Num_Base := Positive (B_U64);
          end;
+
+         Pos := Pos + 1; -- skip '#' or ':'
+         Parse_Digits (Img, Pos, Num_Base, True, Mant, Cnt, Sub_Ok);
+         if not Sub_Ok then
+            return;
+         end if;
       else
          Mant := First_N;
+      end if;
+
+      Ok := True;
+   end Parse_Leading_Base_And_Int;
+
+   procedure Parse_Ada_Int
+     (Img : String;
+      Val : out Big_Int;
+      Ok  : out Boolean)
+   is
+      Pos         : Positive := Img'First;
+      Last        : constant Natural := Img'Last;
+      Sub_Ok      : Boolean;
+      Num_Base    : Positive;
+      Mant        : Big_Int;
+      Is_Based    : Boolean;
+      Based_Delim : Character;
+      Exp_Neg     : Boolean := False;
+      Exp_Big     : Big_Int := Zero;
+      Has_Exp     : Boolean := False;
+   begin
+      Val := Zero;
+      Ok  := False;
+
+      Parse_Leading_Base_And_Int
+        (Img, Pos, Num_Base, Mant, Is_Based, Based_Delim, Sub_Ok);
+      if not Sub_Ok then
+         return;
+      end if;
+
+      if Is_Based then
+         if Pos > Last or else Img (Pos) /= Based_Delim then
+            return;
+         end if;
+         Pos := Pos + 1; -- skip closing '#' or ':'
       end if;
 
       if Pos <= Last and then (Img (Pos) = 'E' or else Img (Pos) = 'e') then
@@ -1471,16 +1502,14 @@ package body A95_Univ is
       Val : out Univ_Real;
       Ok  : out Boolean)
    is
-      Pos        : Positive := Img'First;
-      Last       : constant Natural := Img'Last;
-      First_N    : Big_Int := Zero;
-      Cnt        : Natural;
-      Frac_Cnt   : Natural := 0;
-      Sub_Ok     : Boolean;
-      Num_Base    : Positive := 10;
-      Mant        : Big_Int := Zero;
-      Is_Based    : Boolean := False;
-      Based_Delim : Character := '#';
+      Pos         : Positive := Img'First;
+      Last        : constant Natural := Img'Last;
+      Frac_Cnt    : Natural := 0;
+      Sub_Ok      : Boolean;
+      Num_Base    : Positive;
+      Mant        : Big_Int;
+      Is_Based    : Boolean;
+      Based_Delim : Character;
       Exp_Neg     : Boolean := False;
       Exp_Big     : Big_Int := Zero;
       Has_Exp     : Boolean := False;
@@ -1488,38 +1517,10 @@ package body A95_Univ is
       Val := Real_Zero;
       Ok  := False;
 
-      if Img'Length = 0 then
-         return;
-      end if;
-
-      Parse_Digits (Img, Pos, 10, False, First_N, Cnt, Sub_Ok);
+      Parse_Leading_Base_And_Int
+        (Img, Pos, Num_Base, Mant, Is_Based, Based_Delim, Sub_Ok);
       if not Sub_Ok then
          return;
-      end if;
-
-      if Pos <= Last and then (Img (Pos) = '#' or else Img (Pos) = ':') then
-         -- Based real literal (RM 2.4.2 / RM J.2 alternate ':' delimiter)
-         Is_Based    := True;
-         Based_Delim := Img (Pos);
-         if not Fits_U64 (First_N) then
-            return;
-         end if;
-         declare
-            B_U64 : constant Unsigned_64 := To_U64 (First_N);
-         begin
-            if B_U64 < 2 or else B_U64 > 16 then
-               return;
-            end if;
-            Num_Base := Positive (B_U64);
-         end;
-
-         Pos := Pos + 1; -- skip '#' or ':'
-         Parse_Digits (Img, Pos, Num_Base, True, Mant, Cnt, Sub_Ok);
-         if not Sub_Ok then
-            return;
-         end if;
-      else
-         Mant := First_N;
       end if;
 
       -- Require '.' followed by fractional digits
