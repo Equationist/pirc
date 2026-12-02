@@ -168,6 +168,79 @@ void init_ty_ilp32(void) {
   ety_of_int = ETY_I32;
 }
 
+void init_ty_ip16(void) {
+  int32_t al2 = is_avr_pir_target() ? 1 : 2;
+  ty_short->size    = 2; ty_short->align    = al2;
+  ty_ushort->size   = 2; ty_ushort->align   = al2;
+  ty_int->size      = 2; ty_int->align      = al2;
+  ty_uint->size     = 2; ty_uint->align     = al2;
+  ty_long->size     = 4; ty_long->align     = al2;
+  ty_ulong->size    = 4; ty_ulong->align    = al2;
+  ty_llong->size    = 8; ty_llong->align    = al2;
+  ty_ullong->size   = 8; ty_ullong->align   = al2;
+  ty_nullptr->size  = 2; ty_nullptr->align  = al2;
+  ty_float->size    = 4; ty_float->align    = al2;
+  ty_double->size   = 8; ty_double->align   = al2;
+  ty_ldouble->size  = 8; ty_ldouble->align  = al2;
+  ty_cfloat->size   = 8; ty_cfloat->align   = al2;
+  ty_cdouble->size  = 16; ty_cdouble->align = al2;
+  ty_cldouble->size = 16; ty_cldouble->align = al2;
+
+  define_macro("__SIZEOF_POINTER__", "2");
+  define_macro("__SIZEOF_LONG_DOUBLE__", "8");
+  define_macro("__SIZEOF_DOUBLE__", "8");
+  define_macro("__SIZEOF_FLOAT__", "4");
+  define_macro("__SIZEOF_LONG_LONG__", "8");
+  define_macro("__SIZEOF_LONG__", "4");
+  define_macro("__SIZEOF_INT__", "2");
+  define_macro("__SIZEOF_SHORT__", "2");
+
+  define_macro("__LONG_LONG_MAX__", "0x7fffffffffffffffLL");
+  define_macro("__LONG_MAX__", "0x7fffffffL");
+  define_macro("__INT_MAX__", "0x7fff");
+  define_macro("__SHRT_MAX__", "0x7fff");
+  define_macro("__SCHAR_MAX__", "0x7f");
+
+  define_macro("__SIZEOF_SIZE_T__", "2");
+  define_macro("__SIZEOF_PTRDIFF_T__", "2");
+  define_macro("__SIZEOF_WCHAR_T__", "2");
+
+  define_macro("__SIZE_TYPE__", "unsigned int");
+  define_macro("__PTRDIFF_TYPE__", "int");
+  define_macro("__WCHAR_TYPE__", "int");
+  define_macro("__INT16_TYPE__", "int");
+  define_macro("__UINT16_TYPE__", "unsigned int");
+  define_macro("__INT32_TYPE__", "long int");
+  define_macro("__UINT32_TYPE__", "long unsigned int");
+  define_macro("__INT64_TYPE__", "long long int");
+  define_macro("__UINT64_TYPE__", "long long unsigned int");
+  define_macro("__INTPTR_TYPE__", "int");
+  define_macro("__UINTPTR_TYPE__", "unsigned int");
+  define_macro("__INTMAX_TYPE__", "long long int");
+  define_macro("__UINTMAX_TYPE__", "long long unsigned int");
+
+  ty_size_t = ty_uint;
+  ty_ptrdiff_t = ty_int;
+  ty_wchar_t = ty_int;
+
+  ty_intmax_t = ty_llong;
+  ty_uintmax_t = ty_ullong;
+
+  ty_char16_t = ty_uint;
+  ty_char32_t = ty_ulong;
+
+  enum_ty[ETY_I8] = ty_char;
+  enum_ty[ETY_U8] = ty_uchar;
+  enum_ty[ETY_I16] = ty_int;
+  enum_ty[ETY_U16] = ty_uint;
+  enum_ty[ETY_I32] = ty_long;
+  enum_ty[ETY_U32] = ty_ulong;
+  enum_ty[ETY_I64] = ty_llong;
+  enum_ty[ETY_U64] = ty_ullong;
+
+  ety_of_int = ETY_I16;
+}
+
 Type *new_type(TypeKind kind, int64_t size, int32_t align) {
   Type *ty = arena_calloc(&cc1_arena, sizeof(Type));
   ty->kind = kind;
@@ -738,16 +811,17 @@ bool is_compatible(Type *t1, Type *t2) {
 
 Type *pointer_to(Type *base) {
   int psz = pir_ptr_size();
+  int pal = pir_ptr_align();
   if (base == ty_void) {
     static Type *vp;
-    if (!vp || vp->size != psz) {
-      vp = new_type(TY_PTR, psz, psz);
+    if (!vp || vp->size != psz || vp->align != pal) {
+      vp = new_type(TY_PTR, psz, pal);
       vp->base = base;
       vp->is_unsigned = true;
     }
     return vp;
   }
-  Type *ty = new_type(TY_PTR, psz, psz);
+  Type *ty = new_type(TY_PTR, psz, pal);
   ty->base = base;
   ty->is_unsigned = true;
   return ty;

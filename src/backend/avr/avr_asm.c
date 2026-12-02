@@ -34,7 +34,7 @@ typedef struct {
 static bool avr_can_short_br(const AvrAsmCtx *ctx, uint32_t tgt_blk) {
     if (!ctx->blk_word_off) return false;
     uint32_t dist;
-    if (tgt_blk >= ctx->cur_blk) {
+    if (tgt_blk > ctx->cur_blk) {
         dist = ctx->blk_word_off[tgt_blk] - ctx->blk_word_off[ctx->cur_blk];
     } else {
         dist = ctx->blk_word_off[ctx->cur_blk + 1u] - ctx->blk_word_off[tgt_blk];
@@ -825,6 +825,76 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             return;
         }
 
+        case MI_AVR_FSHR16I: {
+            /* d = (a >> k) | (b << (16 - k)), with ops[1]=b (hi), ops[2]=a (lo), ops[3]=k (1..15). */
+            MPReg d = ins->ops[0].u.preg, b = ins->ops[1].u.preg, a = ins->ops[2].u.preg;
+            uint32_t k = (uint32_t)ins->ops[3].u.imm & 15u;
+            uint32_t dl = avr_lo_reg(d), dh = avr_hi_reg(d);
+            uint32_t al = avr_lo_reg(a), ah = avr_hi_reg(a);
+            uint32_t bl = avr_lo_reg(b), bh = avr_hi_reg(b);
+            if (k == 8u) {
+                if (d == a && d == b) {
+                    fprintf(out, "\tmov r0, r%u\n\tmov r%u, r%u\n\tmov r%u, r0\n", dl, dl, dh, dh);
+                } else if (d == b) {
+                    fprintf(out, "\tmov r%u, r%u\n\tmov r%u, r%u\n", dh, bl, dl, ah);
+                } else {
+                    fprintf(out, "\tmov r%u, r%u\n\tmov r%u, r%u\n", dl, ah, dh, bl);
+                }
+            } else if (k >= 1u && k <= 4u) {
+                fprintf(out, "\tmov r0, r%u\n", bl);
+                if (d != a) fprintf(out, "\tmovw r%u, r%u\n", dl, al);
+                for (uint32_t i = 0u; i < k; ++i) {
+                    fprintf(out, "\tlsr r0\n\tror r%u\n\tror r%u\n", dh, dl);
+                }
+            } else if (k >= 12u && k <= 15u) {
+                uint32_t s = 16u - k;
+                fprintf(out, "\tmov r0, r%u\n", ah);
+                if (d != b) fprintf(out, "\tmovw r%u, r%u\n", dl, bl);
+                for (uint32_t i = 0u; i < s; ++i) {
+                    fprintf(out, "\tlsl r0\n\trol r%u\n\trol r%u\n", dl, dh);
+                }
+            } else if (k >= 5u && k <= 7u) {
+                uint32_t s = 8u - k;
+                fprintf(out, "\tmov r0, r%u\n", al);
+                if (d == a && d == b) {
+                    fprintf(out, "\tmov r%u, r%u\n\tmov r%u, r0\n", dl, dh, dh);
+                } else if (d == b) {
+                    fprintf(out, "\tmov r%u, r%u\n\tmov r%u, r%u\n", dh, bl, dl, ah);
+                } else {
+                    fprintf(out, "\tmov r%u, r%u\n\tmov r%u, r%u\n", dl, ah, dh, bl);
+                }
+                for (uint32_t i = 0u; i < s; ++i) {
+                    fprintf(out, "\tlsl r0\n\trol r%u\n\trol r%u\n", dl, dh);
+                }
+            } else {
+                /* 9 <= k <= 11 */
+                uint32_t r = k - 8u;
+                fprintf(out, "\tmov r0, r%u\n", bh);
+                if (d == a && d == b) {
+                    fprintf(out, "\tmov r%u, r%u\n\tmov r%u, r0\n", dh, dl, dl);
+                } else if (d == b) {
+                    fprintf(out, "\tmov r%u, r%u\n\tmov r%u, r%u\n", dh, bl, dl, ah);
+                } else {
+                    fprintf(out, "\tmov r%u, r%u\n\tmov r%u, r%u\n", dl, ah, dh, bl);
+                }
+                for (uint32_t i = 0u; i < r; ++i) {
+                    fprintf(out, "\tlsr r0\n\tror r%u\n\tror r%u\n", dh, dl);
+                }
+            }
+            return;
+        }
+
+        case MI_AVR_ADD_CY: {
+            MPReg d = ins->ops[0].u.preg, h0 = ins->ops[1].u.preg;
+            MPReg ca = ins->ops[2].u.preg, cb = ins->ops[3].u.preg;
+            fprintf(out, "\tcp r%u, r%u\n\tcpc r%u, r%u\n",
+                    avr_lo_reg(ca), avr_lo_reg(cb), avr_hi_reg(ca), avr_hi_reg(cb));
+            if (d != h0) fprintf(out, "\tmovw r%u, r%u\n", avr_lo_reg(d), avr_lo_reg(h0));
+            const char *mn = ins->is_signed ? "sbc" : "adc";
+            fprintf(out, "\t%s r%u, r1\n\t%s r%u, r1\n", mn, avr_lo_reg(d), mn, avr_hi_reg(d));
+            return;
+        }
+
         case MI_AVR_ZEXT8: {
             MPReg d = ins->ops[0].u.preg, s = ins->ops[1].u.preg;
             if (d != s) fprintf(out, "\tmov r%u, r%u\n", avr_lo_reg(d), avr_lo_reg(s));
@@ -1150,6 +1220,8 @@ static uint32_t avr_estimate_inst_words(const MInst *ins) {
         case MI_AVR_SHL:
         case MI_AVR_SHR:
         case MI_AVR_SAR:         return 9u;
+        case MI_AVR_FSHR16I:     return 15u;
+        case MI_AVR_ADD_CY:      return 5u;
         case MI_AVR_ZEXT8:       return 2u;
         case MI_AVR_SEXT8:       return 4u;
         case MI_AVR_CMP_SET:     return (ins->ops[2].kind == MOP_PREG) ? 7u : 10u;
@@ -1255,6 +1327,74 @@ static bool avr_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
             if (skip_last_jmp && j == last_idx) continue;
 
             pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &dloc, ins->loc_idx);
+
+            /* Peephole: 32-bit ADD/SUB carry-chain fusion:
+             *   i0: d_lo = add/sub(a_lo, b_lo)
+             *   i1: h0   = add/sub(a_hi, b_hi)
+             *   i2: d_hi = add_cy(h0, ca, cb)  (with d_hi == h0)
+             * -> native add+adc / adc+adc or sub+sbc / sbc+sbc! */
+            if ((ins->op == MI_AVR_ADD || ins->op == MI_AVR_SUB) && ins->width == 2u) {
+                uint32_t k1 = j + 1u;
+                while (k1 < n && (blk->insts.data[k1].op == MI_NOP || (skip_last_jmp && k1 == last_idx))) k1++;
+                uint32_t k2 = (k1 < n) ? (k1 + 1u) : n;
+                while (k2 < n && (blk->insts.data[k2].op == MI_NOP || (skip_last_jmp && k2 == last_idx))) k2++;
+                if (k2 < n) {
+                    const MInst *i1 = &blk->insts.data[k1];
+                    const MInst *i2 = &blk->insts.data[k2];
+                    if (ins->op == MI_AVR_ADD && i1->op == MI_AVR_ADD && i1->width == 2u &&
+                        i2->op == MI_AVR_ADD_CY && !i2->is_signed) {
+                        MPReg d_lo = ins->ops[0].u.preg, a_lo = ins->ops[1].u.preg, b_lo = ins->ops[2].u.preg;
+                        MPReg h0   = i1->ops[0].u.preg,  a_hi = i1->ops[1].u.preg,  b_hi = i1->ops[2].u.preg;
+                        MPReg d_hi = i2->ops[0].u.preg,  h0_2 = i2->ops[1].u.preg;
+                        MPReg ca   = i2->ops[2].u.preg,  cb   = i2->ops[3].u.preg;
+                        if (h0_2 == h0 && d_hi == h0 &&
+                            ca == d_lo && (cb == a_lo || cb == b_lo) && cb != d_lo &&
+                            d_lo != a_hi && d_lo != b_hi && d_hi != d_lo) {
+                            MPReg rhs_lo = (d_lo == b_lo) ? a_lo : b_lo;
+                            if (d_lo != a_lo && d_lo != b_lo) {
+                                fprintf(out, "\tmovw r%u, r%u\n", avr_lo_reg(d_lo), avr_lo_reg(a_lo));
+                            }
+                            fprintf(out, "\tadd r%u, r%u\n\tadc r%u, r%u\n",
+                                    avr_lo_reg(d_lo), avr_lo_reg(rhs_lo),
+                                    avr_hi_reg(d_lo), avr_hi_reg(rhs_lo));
+                            MPReg rhs_hi = (d_hi == b_hi) ? a_hi : b_hi;
+                            if (d_hi != a_hi && d_hi != b_hi) {
+                                fprintf(out, "\tmovw r%u, r%u\n", avr_lo_reg(d_hi), avr_lo_reg(a_hi));
+                            }
+                            fprintf(out, "\tadc r%u, r%u\n\tadc r%u, r%u\n",
+                                    avr_lo_reg(d_hi), avr_lo_reg(rhs_hi),
+                                    avr_hi_reg(d_hi), avr_hi_reg(rhs_hi));
+                            j = k2;
+                            continue;
+                        }
+                    } else if (ins->op == MI_AVR_SUB && i1->op == MI_AVR_SUB && i1->width == 2u &&
+                               i2->op == MI_AVR_ADD_CY && i2->is_signed) {
+                        MPReg d_lo = ins->ops[0].u.preg, a_lo = ins->ops[1].u.preg, b_lo = ins->ops[2].u.preg;
+                        MPReg h0   = i1->ops[0].u.preg,  a_hi = i1->ops[1].u.preg,  b_hi = i1->ops[2].u.preg;
+                        MPReg d_hi = i2->ops[0].u.preg,  h0_2 = i2->ops[1].u.preg;
+                        MPReg ca   = i2->ops[2].u.preg,  cb   = i2->ops[3].u.preg;
+                        if (h0_2 == h0 && d_hi == h0 &&
+                            ca == a_lo && cb == b_lo && a_lo != b_lo && d_lo != b_lo &&
+                            d_lo != a_hi && d_lo != b_hi && d_hi != d_lo &&
+                            (d_hi != b_hi || d_hi == a_hi)) {
+                            if (d_lo != a_lo) {
+                                fprintf(out, "\tmovw r%u, r%u\n", avr_lo_reg(d_lo), avr_lo_reg(a_lo));
+                            }
+                            fprintf(out, "\tsub r%u, r%u\n\tsbc r%u, r%u\n",
+                                    avr_lo_reg(d_lo), avr_lo_reg(b_lo),
+                                    avr_hi_reg(d_lo), avr_hi_reg(b_lo));
+                            if (d_hi != a_hi) {
+                                fprintf(out, "\tmovw r%u, r%u\n", avr_lo_reg(d_hi), avr_lo_reg(a_hi));
+                            }
+                            fprintf(out, "\tsbc r%u, r%u\n\tsbc r%u, r%u\n",
+                                    avr_lo_reg(d_hi), avr_lo_reg(b_hi),
+                                    avr_hi_reg(d_hi), avr_hi_reg(b_hi));
+                            j = k2;
+                            continue;
+                        }
+                    }
+                }
+            }
 
             if (invert_br && j == prev_idx) {
                 if (ins->op == MI_AVR_BR_CMP) {

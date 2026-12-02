@@ -599,6 +599,21 @@ static void run_sroa(PirModule *mod, PirFunction *fn, uint8_t ptr_bytes) {
                     cands.data[val_base[ins->results[0]]].ok) {
                     continue;
                 }
+                if (ins->op == PIR_OP_DBG_DECLARE && ins->operand_count >= 1u &&
+                    ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < nvals) {
+                    int32_t ci = val_base[ins->operands[0].u.val];
+                    if (ci >= 0 && cands.data[ci].ok) continue;
+                }
+                if (ins->op == PIR_OP_DBG_VALUE && ins->operand_count >= 1u &&
+                    ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < nvals) {
+                    int32_t ci = val_base[ins->operands[0].u.val];
+                    if (ci >= 0 && cands.data[ci].ok) {
+                        PirType ty = ins->operands[0].type;
+                        memset(&ins->operands[0], 0, sizeof(ins->operands[0]));
+                        ins->operands[0].kind = PIR_OPER_UNDEF;
+                        ins->operands[0].type = ty;
+                    }
+                }
                 if (ins->op == PIR_OP_LOAD && ins->operands[0].kind == PIR_OPER_VAL &&
                     ins->operands[0].u.val < nvals) {
                     int32_t ci = val_base[ins->operands[0].u.val];

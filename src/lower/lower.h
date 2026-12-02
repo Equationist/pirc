@@ -21,6 +21,7 @@ typedef struct {
 
 /* Master HIR -> LIR lowering pipeline (verify-after-every-pass in PIR_VERIFY_ALL) */
 bool pir_lower_module(PirModule *mod, const PirTargetSpec *target, PirDiag *diag);
+bool pir_lower_module_ex(PirModule *mod, const PirTargetSpec *target, int opt_level, PirDiag *diag);
 
 /* Individual M3/M4 lowering passes (strict order per PIR.md §6.2) */
 bool pir_lower_iptr(PirModule *mod, const PirTargetSpec *target, PirDiag *diag);

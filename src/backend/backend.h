@@ -148,6 +148,19 @@ bool pir_xtensa_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t 
 bool pir_xtensa_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_xtensa_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
 
+/* Microchip PIC18 & PIC16 Enhanced Mid-Range (16-bit pair, Harvard) backend passes */
+bool pir_pic_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
+                       const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
+bool pir_pic_frame_lower(MFunc *mf, PirDiag *diag);
+void pir_pic18_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_pic16_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+
+/* Intel 8051 / MCS-51 (16-bit pair ABI over IRAM + XDATA) backend passes */
+bool pir_i8051_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
+                         const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
+bool pir_i8051_frame_lower(MFunc *mf, PirDiag *diag);
+void pir_i8051_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+
 /* Top-level backend driver: lowers every defined function to post-regalloc MFunc
  * and streams through the selected CodeEmitter. */
 bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,

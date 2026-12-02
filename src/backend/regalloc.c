@@ -168,6 +168,13 @@ static const MPReg MSP_GP_REGS[] = {
 };
 #define NUM_MSP_GP_REGS ((uint32_t)(sizeof(MSP_GP_REGS) / sizeof(MSP_GP_REGS[0])))
 
+static const MPReg PIC_GP_REGS[] = {
+    /* Caller-saved first: r0..r3 (arg/ret pairs); callee-saved: r4..r7 (t0..t2 reserved scratches) */
+    PIC_R0, PIC_R1, PIC_R2, PIC_R3,
+    PIC_R4, PIC_R5, PIC_R6, PIC_R7
+};
+#define NUM_PIC_GP_REGS ((uint32_t)(sizeof(PIC_GP_REGS) / sizeof(PIC_GP_REGS[0])))
+
 static const MPReg T2_GP_REGS[] = {
     /* ARM32 / legacy 3-scratch pool: caller-saved r0..r3, callee-saved r4..r6, r8..r9 */
     T2_R0, T2_R1, T2_R2, T2_R3,
@@ -232,6 +239,14 @@ static const MPReg XT_GP_REGS[] = {
     XT_A12, XT_A13, XT_A14
 };
 #define NUM_XT_GP_REGS ((uint32_t)(sizeof(XT_GP_REGS) / sizeof(XT_GP_REGS[0])))
+
+static const MPReg I8051_GP_REGS[] = {
+    /* Intel 8051 / MCS-51: caller-saved Bank 0 r0..r3 + IRAM r10 first;
+     * callee-saved bit-addressable IRAM r4..r9 (11 allocatable 16-bit pairs!) */
+    I8051_R0, I8051_R1, I8051_R2, I8051_R3, I8051_R10,
+    I8051_R4, I8051_R5, I8051_R6, I8051_R7, I8051_R8, I8051_R9
+};
+#define NUM_I8051_GP_REGS ((uint32_t)(sizeof(I8051_GP_REGS) / sizeof(I8051_GP_REGS[0])))
 
 static const MPReg T2_FP_REGS[] = {
     /* Caller-saved first: d0..d7 (overlay s0..s15) */
@@ -678,6 +693,32 @@ static const ArchRegDesc DESC_XTENSA = {
     4u, 0u, false
 };
 
+static const ArchRegDesc DESC_PIC = {
+    PIC_GP_REGS, NUM_PIC_GP_REGS, NULL, 0u,
+    REG_RANGE(PIC_R4, PIC_R7),
+    0u,
+    REG_RANGE(PIC_R0, PIC_R3) | REG_RANGE(PIC_T0, PIC_T2),
+    REG_RANGE(0, 15),
+    { PIC_SCRATCH_GP0, PIC_SCRATCH_GP1, PIC_SCRATCH_GP2 }, 3u,
+    { MREG_NONE, MREG_NONE, MREG_NONE },
+    PIC_SCRATCH_GP1, PIC_SCRATCH_GP0, PIC_SCRATCH_GP2, MREG_NONE, MREG_NONE,
+    IMM_LOAD_OP_U16, MI_AVR_LI, FP_IMM_G2F, MI_NOP, MI_NOP,
+    2u, 2u, false
+};
+
+static const ArchRegDesc DESC_I8051 = {
+    I8051_GP_REGS, NUM_I8051_GP_REGS, NULL, 0u,
+    REG_RANGE(I8051_R4, I8051_R9) | REG_BIT(I8051_R13),
+    0u,
+    REG_RANGE(I8051_R0, I8051_R3) | REG_RANGE(I8051_R10, I8051_R12),
+    REG_RANGE(0, 15),
+    { I8051_SCRATCH_GP0, I8051_SCRATCH_GP1, I8051_SCRATCH_GP2 }, 3u,
+    { MREG_NONE, MREG_NONE, MREG_NONE },
+    I8051_SCRATCH_GP1, I8051_SCRATCH_GP0, I8051_SCRATCH_GP1, MREG_NONE, MREG_NONE,
+    IMM_LOAD_OP_U16, MI_AVR_LI, FP_IMM_G2F, MI_NOP, MI_NOP,
+    2u, 2u, false
+};
+
 static const ArchRegDesc *get_arch_reg_desc(const PirTargetSpec *target) {
     if (!target) return &DESC_ARM64;
     switch (target->arch) {
@@ -701,6 +742,9 @@ static const ArchRegDesc *get_arch_reg_desc(const PirTargetSpec *target) {
         case PIR_ARCH_ARM32:       return &DESC_ARM32;
         case PIR_ARCH_THUMB1:      return &DESC_THUMB1;
         case PIR_ARCH_XTENSA:      return &DESC_XTENSA;
+        case PIR_ARCH_PIC18:
+        case PIR_ARCH_PIC16:       return &DESC_PIC;
+        case PIR_ARCH_I8051:       return &DESC_I8051;
         case PIR_ARCH_UNKNOWN:
         case PIR_ARCH_CUSTOM:      return &DESC_ARM64;
     }
@@ -898,6 +942,18 @@ static uint32_t iv_next_intersect(const LiveInterval *a, const LiveInterval *b) 
         else j++;
     }
     return UINT32_MAX;
+}
+
+static bool iv_overlap_closed(const LiveInterval *a, const LiveInterval *b) {
+    uint32_t i = 0u, j = 0u;
+    while (i < a->len && j < b->len) {
+        if (a->ranges[i].start <= b->ranges[j].end && b->ranges[j].start <= a->ranges[i].end) {
+            return true;
+        }
+        if (a->ranges[i].end <= b->ranges[j].end) i++;
+        else j++;
+    }
+    return false;
 }
 
 /* =========================================================================
@@ -1491,7 +1547,10 @@ static void run_linear_scan_class(MFunc *mf, MRegClass rc, const uint32_t *blk_w
         /* 5. No register free for full interval: evict the lowest spill-weight/density active
          *    interval (rematerializable constants have weight 0; ties broken by furthest end),
          *    only if it is cheaper (or equal score and ends strictly later) than cur. */
-        bool use_density = (mf->target && mf->target->arch == PIR_ARCH_THUMB2);
+        bool use_density = (mf->target &&
+                            (mf->target->arch == PIR_ARCH_THUMB2 ||
+                             mf->target->arch == PIR_ARCH_AVR ||
+                             mf->target->arch == PIR_ARCH_MSP430));
         uint64_t cur_w = use_density ? iv_spill_score(cur)
                                      : (uint64_t)(cur->is_remat ? 0u : cur->spill_weight);
         uint32_t evict_idx = UINT32_MAX;
@@ -2765,7 +2824,9 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                            mf->target->arch == PIR_ARCH_S390X ||
                            mf->target->arch == PIR_ARCH_SPARC32 || mf->target->arch == PIR_ARCH_SPARC64 ||
                            mf->target->arch == PIR_ARCH_M68K || mf->target->arch == PIR_ARCH_XTENSA ||
-                           mf->target->arch == PIR_ARCH_MSP430 || mf->target->arch == PIR_ARCH_AVR)) {
+                           mf->target->arch == PIR_ARCH_MSP430 || mf->target->arch == PIR_ARCH_AVR ||
+                           mf->target->arch == PIR_ARCH_PIC18 || mf->target->arch == PIR_ARCH_PIC16 ||
+                           mf->target->arch == PIR_ARCH_I8051)) {
             PirArch fw_arch = mf->target->arch;
             struct { bool valid; uint32_t slot_id; MPReg reg; uint8_t width; } sc[2];
             memset(sc, 0, sizeof(sc));
@@ -3081,7 +3142,9 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
                               ra_arch == PIR_ARCH_SPARC32 || ra_arch == PIR_ARCH_SPARC64 ||
                               ra_arch == PIR_ARCH_M68K);
     bool allow_ppc_li_remat = (ra_arch == PIR_ARCH_PPC32 || ra_arch == PIR_ARCH_PPC64);
-    bool allow_avr_li_remat = (ra_arch == PIR_ARCH_MSP430 || ra_arch == PIR_ARCH_AVR);
+    bool allow_avr_li_remat = (ra_arch == PIR_ARCH_MSP430 || ra_arch == PIR_ARCH_AVR ||
+                               ra_arch == PIR_ARCH_PIC18 || ra_arch == PIR_ARCH_PIC16 ||
+                               ra_arch == PIR_ARCH_I8051);
     for (uint32_t b = 0u; b < nb; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
@@ -3205,8 +3268,40 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
     run_linear_scan_class(mf, MREG_CLASS_GP, blk_weight, v_ivs, fixed_ivs, &call_iv);
     run_linear_scan_class(mf, MREG_CLASS_FP, blk_weight, v_ivs, fixed_ivs, &call_iv);
 
-    /* Commit assignments & allocate unique spill slots per spilled vreg (safe for setjmp/longjmp). */
+    /* Commit assignments & allocate spill slots (color non-overlapping spill intervals on
+     * AVR/MSP430 when setjmp is absent so hot stack frames fit in AVR Y+0..63 ldd/std range). */
     const ArchRegDesc *desc = get_arch_reg_desc(mf->target);
+    bool reuse_spill_slots = (ra_arch == PIR_ARCH_AVR || ra_arch == PIR_ARCH_MSP430);
+    if (reuse_spill_slots) {
+        for (uint32_t b = 0u; b < mf->blocks.len && reuse_spill_slots; ++b) {
+            const MBlock *blk = &mf->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const MInst *ins = &blk->insts.data[j];
+                if (ins->op == MI_AVR_CALL && ins->op_count >= 1u &&
+                    ins->ops[0].kind == MOP_SYM && ins->ops[0].u.sym.name &&
+                    strstr(ins->ops[0].u.sym.name, "setjmp") != NULL) {
+                    reuse_spill_slots = false;
+                    break;
+                }
+            }
+        }
+    }
+    uint32_t *spill_slot_ids  = NULL;
+    uint32_t *spill_slot_sz   = NULL;
+    uint32_t *spill_slot_al   = NULL;
+    uint32_t *spill_slot_head = NULL;
+    uint32_t *spill_v_next    = NULL;
+    uint32_t  num_spill_slots = 0u;
+    if (reuse_spill_slots && nv > 0u) {
+        spill_slot_ids  = (uint32_t *)malloc((size_t)nv * sizeof(uint32_t));
+        spill_slot_sz   = (uint32_t *)malloc((size_t)nv * sizeof(uint32_t));
+        spill_slot_al   = (uint32_t *)malloc((size_t)nv * sizeof(uint32_t));
+        spill_slot_head = (uint32_t *)malloc((size_t)nv * sizeof(uint32_t));
+        spill_v_next    = (uint32_t *)malloc((size_t)nv * sizeof(uint32_t));
+        if (!spill_slot_ids || !spill_slot_sz || !spill_slot_al || !spill_slot_head || !spill_v_next) abort();
+        for (uint32_t i = 0u; i < nv; ++i) spill_v_next[i] = UINT32_MAX;
+    }
+
     mf->used_callee_gp_mask = 0u;
     mf->used_callee_fp_mask = 0u;
     for (uint32_t v = 0u; v < nv; ++v) {
@@ -3219,7 +3314,38 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
                 uint32_t min_sz = (uint32_t)desc->min_spill_size;
                 uint32_t sz = vi->byte_size >= min_sz ? vi->byte_size : min_sz;
                 uint32_t al = (desc->fixed_spill_align != 0u) ? (uint32_t)desc->fixed_spill_align : sz;
-                vi->spill_slot = (int32_t)mfunc_add_slot(mf, sz, al, true);
+                int32_t chosen_slot = -1;
+                if (reuse_spill_slots && v_ivs[v].len > 0u) {
+                    for (uint32_t s = 0u; s < num_spill_slots; ++s) {
+                        if (spill_slot_sz[s] != sz || spill_slot_al[s] != al) continue;
+                        bool clash = false;
+                        for (uint32_t u = spill_slot_head[s]; u != UINT32_MAX; u = spill_v_next[u]) {
+                            if (iv_overlap_closed(&v_ivs[v], &v_ivs[u])) {
+                                clash = true;
+                                break;
+                            }
+                        }
+                        if (!clash) {
+                            chosen_slot = (int32_t)spill_slot_ids[s];
+                            spill_v_next[v] = spill_slot_head[s];
+                            spill_slot_head[s] = v;
+                            break;
+                        }
+                    }
+                    if (chosen_slot < 0) {
+                        uint32_t sid = mfunc_add_slot(mf, sz, al, true);
+                        chosen_slot = (int32_t)sid;
+                        spill_slot_ids[num_spill_slots]  = sid;
+                        spill_slot_sz[num_spill_slots]   = sz;
+                        spill_slot_al[num_spill_slots]   = al;
+                        spill_slot_head[num_spill_slots] = v;
+                        spill_v_next[v] = UINT32_MAX;
+                        num_spill_slots++;
+                    }
+                } else {
+                    chosen_slot = (int32_t)mfunc_add_slot(mf, sz, al, true);
+                }
+                vi->spill_slot = chosen_slot;
             }
         } else {
             vi->assigned_preg = v_ivs[v].assigned;
@@ -3231,6 +3357,11 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
             }
         }
     }
+    free(spill_slot_ids);
+    free(spill_slot_sz);
+    free(spill_slot_al);
+    free(spill_slot_head);
+    free(spill_v_next);
 
     bool ok = rewrite_blocks(mf, desc, v_ivs, remat_ok, remat_inst, diag);
 

@@ -660,7 +660,7 @@ int main(int argc, char **argv) {
     if (do_emit_lir || do_interp || do_emit_asm || do_emit_obj) {
         if (!target_ptr) { rc = 1; goto cleanup; }
         if (!mod.target_triple) mod.target_triple = pir_arena_strdup(&mod.arena, triple);
-        if (!pir_lower_module(&mod, target_ptr, &diag)) {
+        if (!pir_lower_module_ex(&mod, target_ptr, opt_level, &diag)) {
             rc = 1;
             goto cleanup;
         }

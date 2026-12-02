@@ -4,6 +4,7 @@
  */
 
 #include "lower/lower.h"
+#include "opt/opt.h"
 #include "target/target.h"
 
 #include <stdio.h>
@@ -396,6 +397,99 @@ static bool maybe_verify_hir(const PirModule *mod, const PirTargetSpec *target, 
 #endif
 }
 
+/* Return true iff an alloca.ptr value (and any ptr_add derived from it) is used
+ * exclusively as the address operand of direct non-atomic loads/stores (never observed
+ * numerically via ptrtoint, passed to a call, stored to memory, or passed across edges).
+ * If true and clamp_align > 0, also clamps align on all direct load/store uses so IR
+ * alignment metadata stays consistent with the clamped alloca alignment. */
+static bool alloca_addr_never_escapes(PirFunction *fn, PirValueId root, uint32_t clamp_align) {
+    uint32_t nvals = fn->values.len;
+    if (root >= nvals) return false;
+    bool *derived = (bool *)calloc(nvals, sizeof(bool));
+    if (!derived) abort();
+    derived[root] = true;
+
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+            const PirBlock *blk = &fn->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                if (ins->op == PIR_OP_PTR_ADD && ins->operand_count >= 1u &&
+                    ins->operands[0].kind == PIR_OPER_VAL &&
+                    ins->operands[0].u.val < nvals && derived[ins->operands[0].u.val] &&
+                    ins->results[0] != PIR_INVALID_ID && ins->results[0] < nvals &&
+                    !derived[ins->results[0]]) {
+                    derived[ins->results[0]] = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    bool ok = true;
+    for (uint32_t b = 0u; b < fn->blocks.len && ok; ++b) {
+        const PirBlock *blk = &fn->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len && ok; ++j) {
+            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            if (ins->op == PIR_OP_DBG_VALUE || ins->op == PIR_OP_DBG_DECLARE) continue;
+            for (uint32_t k = 0u; k < ins->operand_count; ++k) {
+                if (ins->operands[k].kind != PIR_OPER_VAL) continue;
+                PirValueId v = ins->operands[k].u.val;
+                if (v >= nvals || !derived[v]) continue;
+                bool allowed = false;
+                if (ins->op == PIR_OP_LOAD && k == 0u)    allowed = true;
+                if (ins->op == PIR_OP_STORE && k == 1u)   allowed = true;
+                if (ins->op == PIR_OP_PTR_ADD && k == 0u) allowed = true;
+                if (!allowed) { ok = false; break; }
+            }
+            if (!ok) break;
+            for (uint32_t ti = 0u; ti < 2u && ok; ++ti) {
+                const PirBranchTarget *bt = &ins->targets[ti];
+                for (uint32_t k = 0u; k < bt->arg_count; ++k) {
+                    if (bt->args[k].kind == PIR_OPER_VAL && bt->args[k].u.val < nvals &&
+                        derived[bt->args[k].u.val]) {
+                        ok = false; break;
+                    }
+                }
+            }
+            for (uint32_t ci = 0u; ci < ins->switch_case_count && ok; ++ci) {
+                const PirBranchTarget *bt = &ins->switch_cases[ci].target;
+                for (uint32_t k = 0u; k < bt->arg_count; ++k) {
+                    if (bt->args[k].kind == PIR_OPER_VAL && bt->args[k].u.val < nvals &&
+                        derived[bt->args[k].u.val]) {
+                        ok = false; break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (ok && clamp_align > 0u) {
+        for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+            const PirBlock *blk = &fn->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                if (ins->op == PIR_OP_LOAD && ins->operand_count >= 1u &&
+                    ins->operands[0].kind == PIR_OPER_VAL &&
+                    ins->operands[0].u.val < nvals && derived[ins->operands[0].u.val] &&
+                    ins->align > clamp_align) {
+                    ins->align = clamp_align;
+                } else if (ins->op == PIR_OP_STORE && ins->operand_count >= 2u &&
+                           ins->operands[1].kind == PIR_OPER_VAL &&
+                           ins->operands[1].u.val < nvals && derived[ins->operands[1].u.val] &&
+                           ins->align > clamp_align) {
+                    ins->align = clamp_align;
+                }
+            }
+        }
+    }
+
+    free(derived);
+    return ok;
+}
+
 /* Rewrite any PIR_OP_ALLOCA_PTR with align > target native stack alignment into
  * an over-allocated natively-aligned frame slot + dynamic pointer alignment. */
 static bool pir_legalize_overaligned_allocas(PirModule *mod, const PirTargetSpec *target,
@@ -429,6 +523,16 @@ static bool pir_legalize_overaligned_allocas(PirModule *mod, const PirTargetSpec
                 if ((copy.op == PIR_OP_ALLOCA_PTR || copy.op == PIR_OP_ALLOCA_DYN) &&
                     copy.align > max_native_al &&
                     copy.results[0] != PIR_INVALID_ID) {
+                    /* On byte-addressed 8051 (no hardware alignment trap), a non-escaping
+                     * alloca.ptr never exposes its numeric address: clamping its align
+                     * directly lets mem2reg/inline/gvn promote it into SSA registers! */
+                    if (target->arch == PIR_ARCH_I8051 &&
+                        copy.op == PIR_OP_ALLOCA_PTR &&
+                        alloca_addr_never_escapes(fn, copy.results[0], max_native_al)) {
+                        fn->insts.data[iid].align = max_native_al;
+                        PIR_VEC_PUSH(&out, iid);
+                        continue;
+                    }
                     uint64_t al = (uint64_t)copy.align;
                     uint64_t base_al = (uint64_t)max_native_al;
                     uint32_t ln = copy.src_line, lc = copy.loc_idx;
@@ -1001,6 +1105,10 @@ static bool pir_lower_tailcalls(PirModule *mod, const PirTargetSpec *target, Pir
 }
 
 bool pir_lower_module(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) {
+    return pir_lower_module_ex(mod, target, 0, diag);
+}
+
+bool pir_lower_module_ex(PirModule *mod, const PirTargetSpec *target, int opt_level, PirDiag *diag) {
     /* Pass 0: Resolve portable iptr -> target i16/i32/i64 before layout/ABI/lowering. */
     if (!pir_lower_iptr(mod, target, diag)) return false;
 
@@ -1058,6 +1166,29 @@ bool pir_lower_module(PirModule *mod, const PirTargetSpec *target, PirDiag *diag
     if (!maybe_verify_hir(mod, target, diag))          return false;
 #endif
 
+    /* Pre-i64 optimization & ptr_add.i64 / i32->i16 narrowing for 8/16-bit targets (zero effect on 32/64-bit). */
+    if (opt_level > 0 && target->caps.max_int_bits > 0u && target->caps.max_int_bits <= 16u) {
+        for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+            PirFunction *fn = &mod->funcs.data[fi];
+            if (!fn->is_defined || fn->naked_asm != NULL) continue;
+            pir_opt_simplify_cfg(mod, fn);
+            pir_opt_mem2reg(mod, fn, target);
+            pir_opt_gvn(mod, fn, target);
+            pir_opt_dce(mod, fn);
+        }
+        pir_opt_narrow_i32_to_i16(mod, target);
+        for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+            PirFunction *fn = &mod->funcs.data[fi];
+            if (!fn->is_defined || fn->naked_asm != NULL) continue;
+            pir_opt_gvn(mod, fn, target);
+            pir_opt_dce(mod, fn);
+        }
+        pir_sanitize_dbg_insts(mod);
+#ifdef PIR_VERIFY_ALL
+        if (!maybe_verify_hir(mod, target, diag))      return false;
+#endif
+    }
+
     if (!pir_legalize_i64(mod, target, diag))          return false;
     pir_sanitize_dbg_insts(mod);
 #ifdef PIR_VERIFY_ALL
@@ -1067,6 +1198,32 @@ bool pir_lower_module(PirModule *mod, const PirTargetSpec *target, PirDiag *diag
         if (!maybe_verify_hir(mod, target, diag)) return false;
     }
 #endif
+
+    /* Pre-i32 inlining & narrowing AFTER i64 legalization so i64 soft-float/math helpers
+     * reflect their real code size (avoiding 64 KiB MCU ROM overflow) while small i32 helpers
+     * like rotr32 still inline cleanly before i32 legalization! */
+    if (opt_level >= 2 && target->caps.max_int_bits > 0u && target->caps.max_int_bits <= 16u) {
+        pir_opt_inline(mod, target);
+        for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+            PirFunction *fn = &mod->funcs.data[fi];
+            if (!fn->is_defined || fn->naked_asm != NULL) continue;
+            pir_opt_simplify_cfg(mod, fn);
+            pir_opt_mem2reg(mod, fn, target);
+            pir_opt_gvn(mod, fn, target);
+            pir_opt_dce(mod, fn);
+        }
+        pir_opt_narrow_i32_to_i16(mod, target);
+        for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+            PirFunction *fn = &mod->funcs.data[fi];
+            if (!fn->is_defined || fn->naked_asm != NULL) continue;
+            pir_opt_gvn(mod, fn, target);
+            pir_opt_dce(mod, fn);
+        }
+        pir_sanitize_dbg_insts(mod);
+#ifdef PIR_VERIFY_ALL
+        if (!maybe_verify_hir(mod, target, diag))      return false;
+#endif
+    }
 
     if (!pir_legalize_i32(mod, target, diag))          return false;
     pir_sanitize_dbg_insts(mod);

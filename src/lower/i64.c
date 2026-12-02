@@ -330,7 +330,8 @@ static bool legalize_i64_func(PirModule *mod, const PirTargetSpec *target, PirFu
     uint32_t orig_vals = fn->values.len;
     I64Pair *map = (I64Pair *)malloc((orig_vals + 1u) * sizeof(I64Pair));
     uint8_t *val_i64_info = (uint8_t *)calloc((size_t)orig_vals + 1u, sizeof(uint8_t));
-    if (!map || !val_i64_info) abort();
+    uint64_t *val_i64_const = (uint64_t *)calloc((size_t)orig_vals + 1u, sizeof(uint64_t));
+    if (!map || !val_i64_info || !val_i64_const) abort();
     for (uint32_t i = 0u; i < fn->insts.len; ++i) {
         const PirInst *ins = &fn->insts.data[i];
         if (!is_i64(ins->ty) || ins->results[0] == PIR_INVALID_ID || ins->results[0] >= orig_vals) {
@@ -352,6 +353,8 @@ static bool legalize_i64_func(PirModule *mod, const PirTargetSpec *target, PirFu
                    ins->operands[0].kind == PIR_OPER_IMM_INT) {
             uint64_t cv = eval_i64_imm(&ins->operands[0]);
             int64_t scv = (int64_t)cv;
+            val_i64_const[ins->results[0]] = cv;
+            val_i64_info[ins->results[0]] |= 8u;
             if (scv >= INT32_MIN && scv <= INT32_MAX) val_i64_info[ins->results[0]] |= 1u;
             if (cv <= UINT32_MAX) val_i64_info[ins->results[0]] |= 2u;
             if ((cv & 0xFFFFFFFFu) == 0u) val_i64_info[ins->results[0]] |= 4u;
@@ -429,7 +432,9 @@ static bool legalize_i64_func(PirModule *mod, const PirTargetSpec *target, PirFu
                     fn->cc == PIR_CC_C && p0.abi_stack_align < 8u) {
                     p0.abi_stack_align = 8u;
                 }
-                if ((target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430) && fn->cc == PIR_CC_C) {
+                if ((target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430 ||
+                     target->arch == PIR_ARCH_PIC18 || target->arch == PIR_ARCH_PIC16 ||
+                     target->arch == PIR_ARCH_I8051) && fn->cc == PIR_CC_C) {
                     p0.abi_group_words = 2u;
                     p1.abi_group_words = 0u;
                 }
@@ -548,7 +553,9 @@ static bool legalize_i64_func(PirModule *mod, const PirTargetSpec *target, PirFu
                                 call_is_c && first.call_stack_align < 8u) {
                                 first.call_stack_align = 8u;
                             }
-                            if ((target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430) && call_is_c) {
+                            if ((target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430 ||
+                                 target->arch == PIR_ARCH_PIC18 || target->arch == PIR_ARCH_PIC16 ||
+                                 target->arch == PIR_ARCH_I8051) && call_is_c) {
                                 first.call_group_words  = 2u;
                                 second.call_group_words = 0u;
                             }
@@ -977,6 +984,44 @@ static bool legalize_i64_func(PirModule *mod, const PirTargetSpec *target, PirFu
                     emit_sel(mod, fn, b, &new_insts, t32, pir_op_val(neg_res, t8), pir_op_val(npl, t32), pir_op_val(plo, t32), ln, lc, rlo);
                     emit_sel(mod, fn, b, &new_insts, t32, pir_op_val(neg_res, t8), pir_op_val(nph, t32), pir_op_val(phi, t32), ln, lc, rhi);
                 } else {
+                    /* Power-of-2 constant multiply fast path -> shift! (Huge win for array indexing on !has_mul_wide targets!) */
+                    bool did_pow2 = false;
+                    for (int side = 0; side < 2 && !did_pow2; ++side) {
+                        uint64_t cv = 0u;
+                        bool is_c = false;
+                        const PirOperand *cop = &copy.operands[side];
+                        if (cop->kind == PIR_OPER_IMM_INT) {
+                            cv = eval_i64_imm(cop);
+                            is_c = true;
+                        } else if (cop->kind == PIR_OPER_VAL && cop->u.val < orig_vals &&
+                                   (val_i64_info[cop->u.val] & 8u) != 0u) {
+                            cv = val_i64_const[cop->u.val];
+                            is_c = true;
+                        }
+                        if (is_c && cv != 0u && (cv & (cv - 1u)) == 0u) {
+                            PirOperand xlo = (side == 0) ? blo : alo;
+                            PirOperand xhi = (side == 0) ? bhi : ahi;
+                            uint32_t sh = 0u;
+                            while ((cv >> sh) > 1u) sh++;
+                            if (sh == 0u) {
+                                emit_bin(mod, fn, b, &new_insts, PIR_OP_OR, t32, 0u, xlo, pir_op_imm_i(0u, false, t32), ln, lc, rlo);
+                                emit_bin(mod, fn, b, &new_insts, PIR_OP_OR, t32, 0u, xhi, pir_op_imm_i(0u, false, t32), ln, lc, rhi);
+                            } else if (sh < 32u) {
+                                emit_bin(mod, fn, b, &new_insts, PIR_OP_SHL, t32, PIR_FLAG_MASK, xlo, pir_op_imm_i(sh, false, t32), ln, lc, rlo);
+                                PirValueId h1 = emit_bin(mod, fn, b, &new_insts, PIR_OP_SHL, t32, PIR_FLAG_MASK, xhi, pir_op_imm_i(sh, false, t32), ln, lc, PIR_INVALID_ID);
+                                PirValueId h2 = emit_bin(mod, fn, b, &new_insts, PIR_OP_SHR, t32, PIR_FLAG_MASK, xlo, pir_op_imm_i(32u - sh, false, t32), ln, lc, PIR_INVALID_ID);
+                                emit_bin(mod, fn, b, &new_insts, PIR_OP_OR, t32, 0u, pir_op_val(h1, t32), pir_op_val(h2, t32), ln, lc, rhi);
+                            } else if (sh == 32u) {
+                                emit_un(mod, fn, b, &new_insts, PIR_OP_CONST, t32, pir_op_imm_i(0u, false, t32), ln, lc, rlo);
+                                emit_bin(mod, fn, b, &new_insts, PIR_OP_OR, t32, 0u, xlo, pir_op_imm_i(0u, false, t32), ln, lc, rhi);
+                            } else {
+                                emit_un(mod, fn, b, &new_insts, PIR_OP_CONST, t32, pir_op_imm_i(0u, false, t32), ln, lc, rlo);
+                                emit_bin(mod, fn, b, &new_insts, PIR_OP_SHL, t32, PIR_FLAG_MASK, xlo, pir_op_imm_i(sh - 32u, false, t32), ln, lc, rhi);
+                            }
+                            did_pow2 = true;
+                        }
+                    }
+                    if (did_pow2) continue;
                     bool a_sext = (copy.operands[0].kind == PIR_OPER_VAL &&
                                    copy.operands[0].u.val < orig_vals &&
                                    (val_i64_info[copy.operands[0].u.val] & 1u) != 0u) ||
@@ -1065,7 +1110,7 @@ static bool legalize_i64_func(PirModule *mod, const PirTargetSpec *target, PirFu
                     PIR_VEC_FREE(&new_insts);
                     PIR_VEC_FREE(&aliases);
                     PIR_VEC_FREE(&entry_allocas);
-                    free(val_i64_info);
+                    free(val_i64_const); free(val_i64_info);
                     free(map);
                     return false;
                 }
@@ -1081,7 +1126,9 @@ static bool legalize_i64_func(PirModule *mod, const PirTargetSpec *target, PirFu
                 hc.operands[3] = target->is_big_endian ? alo : ahi;
                 hc.operands[4] = target->is_big_endian ? call_bhi : call_blo;
                 hc.operands[5] = target->is_big_endian ? call_blo : call_bhi;
-                if (target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430) {
+                if (target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430 ||
+                    target->arch == PIR_ARCH_PIC18 || target->arch == PIR_ARCH_PIC16 ||
+                    target->arch == PIR_ARCH_I8051) {
                     hc.operands[2].call_group_words = 2u;
                     hc.operands[4].call_group_words = 2u;
                 }
@@ -1382,7 +1429,7 @@ static bool legalize_i64_func(PirModule *mod, const PirTargetSpec *target, PirFu
                 PirType ptys[2] = { tptr, tptr };
                 PirFuncId hid = pir_ensure_verified_extern_func(mod, "__pir_atomic_load_8", ptys, 2u, tvoid,
                                                                 ln, "i64 atomic legalization", diag);
-                if (hid == PIR_INVALID_ID) { PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&aliases); PIR_VEC_FREE(&entry_allocas); free(val_i64_info); free(map); return false; }
+                if (hid == PIR_INVALID_ID) { PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&aliases); PIR_VEC_FREE(&entry_allocas); free(val_i64_const); free(val_i64_info); free(map); return false; }
                 fn = &mod->funcs.data[fi];
                 PirValueId obuf = pir_fn_emit_entry_alloca(mod, fn, "al64", 8u, 8u, ln, lc, &entry_allocas);
                 PirInst hc = pir_make_inst(PIR_OP_CALL, tvoid, ln, lc);
@@ -1413,7 +1460,7 @@ static bool legalize_i64_func(PirModule *mod, const PirTargetSpec *target, PirFu
                 PirType ptys[3] = { tptr, t32, t32 };
                 PirFuncId hid = pir_ensure_verified_extern_func(mod, "__pir_atomic_store_8", ptys, 3u, tvoid,
                                                                 ln, "i64 atomic legalization", diag);
-                if (hid == PIR_INVALID_ID) { PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&aliases); PIR_VEC_FREE(&entry_allocas); free(val_i64_info); free(map); return false; }
+                if (hid == PIR_INVALID_ID) { PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&aliases); PIR_VEC_FREE(&entry_allocas); free(val_i64_const); free(val_i64_info); free(map); return false; }
                 fn = &mod->funcs.data[fi];
                 PirInst hc = pir_make_inst(PIR_OP_CALL, tvoid, ln, lc);
                 hc.flags = PIR_FLAG_NOUNWIND; hc.operand_count = 4u; hc.operands = pir_alloc_ops(mod, 4u);
@@ -1427,7 +1474,7 @@ static bool legalize_i64_func(PirModule *mod, const PirTargetSpec *target, PirFu
                 PirType ptys[5] = { tptr, tptr, t32, t32, t32 };
                 PirFuncId hid = pir_ensure_verified_extern_func(mod, "__pir_atomic_rmw_8", ptys, 5u, tvoid,
                                                                 ln, "i64 atomic legalization", diag);
-                if (hid == PIR_INVALID_ID) { PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&aliases); PIR_VEC_FREE(&entry_allocas); free(val_i64_info); free(map); return false; }
+                if (hid == PIR_INVALID_ID) { PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&aliases); PIR_VEC_FREE(&entry_allocas); free(val_i64_const); free(val_i64_info); free(map); return false; }
                 fn = &mod->funcs.data[fi];
                 PirValueId obuf = pir_fn_emit_entry_alloca(mod, fn, "ar64", 8u, 8u, ln, lc, &entry_allocas);
                 PirInst hc = pir_make_inst(PIR_OP_CALL, tvoid, ln, lc);
@@ -1461,7 +1508,7 @@ static bool legalize_i64_func(PirModule *mod, const PirTargetSpec *target, PirFu
                 PirType ptys[6] = { tptr, tptr, t32, t32, t32, t32 };
                 PirFuncId hid = pir_ensure_verified_extern_func(mod, "__pir_atomic_cmpxchg_8", ptys, 6u, t8,
                                                                 ln, "i64 atomic legalization", diag);
-                if (hid == PIR_INVALID_ID) { PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&aliases); PIR_VEC_FREE(&entry_allocas); free(val_i64_info); free(map); return false; }
+                if (hid == PIR_INVALID_ID) { PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&aliases); PIR_VEC_FREE(&entry_allocas); free(val_i64_const); free(val_i64_info); free(map); return false; }
                 fn = &mod->funcs.data[fi];
                 PirValueId obuf = pir_fn_emit_entry_alloca(mod, fn, "ac64", 8u, 8u, ln, lc, &entry_allocas);
                 PirInst hc = pir_make_inst(PIR_OP_CALL, t8, ln, lc);
@@ -1518,7 +1565,7 @@ static bool legalize_i64_func(PirModule *mod, const PirTargetSpec *target, PirFu
         }
     }
     PIR_VEC_FREE(&aliases);
-    free(val_i64_info);
+    free(val_i64_const); free(val_i64_info);
     free(map);
     return true;
 }
@@ -1566,7 +1613,9 @@ static void split_i64_decl(PirModule *mod, const PirTargetSpec *target, PirCalli
                 cc == PIR_CC_C && p0.abi_stack_align < 8u) {
                 p0.abi_stack_align = 8u;
             }
-            if ((target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430) && cc == PIR_CC_C) {
+            if ((target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430 ||
+                 target->arch == PIR_ARCH_PIC18 || target->arch == PIR_ARCH_PIC16 ||
+                 target->arch == PIR_ARCH_I8051) && cc == PIR_CC_C) {
                 p0.abi_group_words = 2u;
                 p1.abi_group_words = 0u;
             }

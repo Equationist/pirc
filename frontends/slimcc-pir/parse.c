@@ -1944,15 +1944,16 @@ static Type *enum_specifier(Token **rest, Token *tok) {
   EnumVal head = {0};
   EnumVal *cur = &head;
 
+  int64_t int_min = (ty_int->size == 2) ? INT16_MIN : INT32_MIN;
+  uint64_t int_max = (ty_int->size == 2) ? (uint64_t)INT16_MAX : (uint64_t)INT32_MAX;
   Type *dyn_ty;
   uint64_t ovf_val;
   if (ty->is_fixed_enum) {
     dyn_ty = NULL;
     ovf_val = enum_ovf_val(ty);
   } else {
-    // assume 32-bit int
     dyn_ty = ty_int;
-    ovf_val = (uint64_t)INT32_MAX + 1;
+    ovf_val = int_max + 1;
   }
 
   uint64_t val = 0;
@@ -1968,10 +1969,9 @@ static Type *enum_specifier(Token **rest, Token *tok) {
       is_neg = (!val_ty->is_unsigned && (int64_t)val < 0);
 
       if (dyn_ty) {
-        // assume 32-bit int
-        if (is_neg ? (int64_t)val >= INT32_MIN : val <= INT32_MAX) {
+        if (is_neg ? (int64_t)val >= int_min : val <= int_max) {
           dyn_ty = ty_int;
-          ovf_val = (uint64_t)INT32_MAX + 1;
+          ovf_val = int_max + 1;
         } else {
           if (is_iso_user_tok(name) && opt_std < STD_C23)
             error_tok(name, "enumerator value is not representable as 'int'");
@@ -4432,7 +4432,8 @@ static int64_t eval2_inner(Node *node, EvalContext *ctx) {
     if (ty->is_unsigned)
       return node->kind == ND_DIV ? (int64_t)((uint64_t)lval / (uint64_t)rval)
                                   : (int64_t)((uint64_t)lval % (uint64_t)rval);
-    if (((ty->size == 8 && lval == INT64_MIN) || (ty->size == 4 && lval == INT32_MIN)) &&
+    if (((ty->size == 8 && lval == INT64_MIN) || (ty->size == 4 && lval == INT32_MIN) ||
+         (ty->size == 2 && lval == INT16_MIN)) &&
         rval == -1) {
       if (strict_iso)
         return eval_error2(node, "integer overflow in constant expression");
@@ -4444,7 +4445,8 @@ static int64_t eval2_inner(Node *node, EvalContext *ctx) {
   case ND_NEG: {
     int64_t lval = eval_sub_no_label(lhs, ctx);
     if (strict_iso && is_integer(ty) && !ty->is_unsigned &&
-        ((ty->size == 4 && lval == INT32_MIN) || (ty->size == 8 && lval == INT64_MIN)))
+        ((ty->size == 2 && lval == INT16_MIN) || (ty->size == 4 && lval == INT32_MIN) ||
+         (ty->size == 8 && lval == INT64_MIN)))
       return eval_error2(node, "integer overflow in constant expression");
     return eval_sign_extend(ty, -(uint64_t)lval);
   }

@@ -1100,7 +1100,39 @@ static bool convert_pp_int(const char *loc, int len, Node *node) {
     return false;
 
   Type *ty;
-  if (ty_long->size == 4) {
+  if (ty_int->size == 2 && ty_long->size == 4) {
+    if (ll && u)
+      ty = ty_ullong;
+    else if (l && u)
+      ty = (val > UINT32_MAX) ? ty_ullong : ty_ulong;
+    else if (u)
+      ty = (val > UINT32_MAX) ? ty_ullong : (val > UINT16_MAX) ? ty_ulong : ty_uint;
+    else if (ll)
+      ty = (val > INT64_MAX) ? ty_ullong : ty_llong;
+    else if (l) {
+      if (val > INT64_MAX)
+        ty = ty_ullong;
+      else if (val > UINT32_MAX)
+        ty = ty_llong;
+      else if (val > INT32_MAX)
+        ty = (base == 10) ? ty_llong : ty_ulong;
+      else
+        ty = ty_long;
+    } else {
+      if (val > INT64_MAX)
+        ty = ty_ullong;
+      else if (val > UINT32_MAX)
+        ty = ty_llong;
+      else if (val > INT32_MAX)
+        ty = (base == 10) ? ty_llong : ty_ulong;
+      else if (val > UINT16_MAX)
+        ty = ty_long;
+      else if (val > INT16_MAX)
+        ty = (base == 10) ? ty_long : ty_uint;
+      else
+        ty = ty_int;
+    }
+  } else if (ty_long->size == 4) {
     if (ll && u)
       ty = ty_ullong;
     else if (l && u)

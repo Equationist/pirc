@@ -264,6 +264,31 @@ static inline uint32_t avr_hi_reg(MPReg p) {
 #define MSP_SCRATCH_GP1 MSP_R10
 #define MSP_SCRATCH_GP2 MSP_R9
 
+/* Microchip PIC18 & PIC16 Enhanced Mid-Range physical register numbering:
+ *   0..3   : r0..r3  (caller-saved allocatable 16-bit pairs; arg/ret #0..#3)
+ *   4..7   : r4..r7  (callee-saved allocatable 16-bit pairs)
+ *   8..10  : t0..t2  (caller-saved regalloc scratches GP0/GP1/GP2)
+ *   11     : fp      (frame pointer: FSR2 on PIC18, Bank 0 0x30:0x31 on PIC16)
+ *   12     : sp      (software stack pointer: FSR1 on PIC18 & PIC16)
+ */
+#define PIC_GP(n)       ((MPReg)(n))
+#define PIC_R0          PIC_GP(0u)
+#define PIC_R1          PIC_GP(1u)
+#define PIC_R2          PIC_GP(2u)
+#define PIC_R3          PIC_GP(3u)
+#define PIC_R4          PIC_GP(4u)
+#define PIC_R5          PIC_GP(5u)
+#define PIC_R6          PIC_GP(6u)
+#define PIC_R7          PIC_GP(7u)
+#define PIC_T0          PIC_GP(8u)
+#define PIC_T1          PIC_GP(9u)
+#define PIC_T2          PIC_GP(10u)
+#define PIC_FP          PIC_GP(11u)
+#define PIC_SP          PIC_GP(12u)
+#define PIC_SCRATCH_GP0 PIC_T0
+#define PIC_SCRATCH_GP1 PIC_T1
+#define PIC_SCRATCH_GP2 PIC_T2
+
 /* Motorola 68000 / 68040 (big-endian, split data/address banks + FPU %fp0..%fp7):
  *   0..7   : %d0..%d7 (d0..d1 caller-saved, d2..d4 callee-saved allocatable,
  *            d5..d7 callee-saved scratches GP2/GP1/GP0)
@@ -441,6 +466,37 @@ static inline uint32_t s390_reg_num(MPReg r) {
 #define XT_A13          XT_A(13u)
 #define XT_A14          XT_A(14u)
 #define XT_FP           XT_A(15u)
+
+/* Intel 8051 / MCS-51 (16-bit register-pair ABI over IRAM) physical register numbering:
+ *   0..3   : r0..r3  = Bank 0 R0:R1, R2:R3, R4:R5, R6:R7 (IRAM 0x00..0x07, caller-saved args/rets)
+ *   4..9   : r4..r9  = IRAM 0x20:0x21 .. 0x2A:0x2B (callee-saved allocatable, bit-addressable!)
+ *   10     : r10     = IRAM 0x2C:0x2D (caller-saved allocatable, bit-addressable!)
+ *   11     : r11     = IRAM 0x2E:0x2F (caller-saved SCRATCH_GP0, bit-addressable!)
+ *   12     : r12     = IRAM 0x08:0x09 (caller-saved SCRATCH_GP1)
+ *   13     : r13     = IRAM 0x0A:0x0B (callee-saved SCRATCH_GP2)
+ *   14     : SPX     = IRAM 0x0C:0x0D (16-bit software XDATA stack pointer)
+ *   15     : FPX     = IRAM 0x0E:0x0F (16-bit software XDATA frame pointer, callee-saved)
+ */
+#define I8051_GP(n)       ((MPReg)(n))
+#define I8051_R0          I8051_GP(0u)
+#define I8051_R1          I8051_GP(1u)
+#define I8051_R2          I8051_GP(2u)
+#define I8051_R3          I8051_GP(3u)
+#define I8051_R4          I8051_GP(4u)
+#define I8051_R5          I8051_GP(5u)
+#define I8051_R6          I8051_GP(6u)
+#define I8051_R7          I8051_GP(7u)
+#define I8051_R8          I8051_GP(8u)
+#define I8051_R9          I8051_GP(9u)
+#define I8051_R10         I8051_GP(10u)
+#define I8051_R11         I8051_GP(11u)
+#define I8051_R12         I8051_GP(12u)
+#define I8051_R13         I8051_GP(13u)
+#define I8051_SP          I8051_GP(14u)
+#define I8051_FP          I8051_GP(15u)
+#define I8051_SCRATCH_GP0 I8051_R11
+#define I8051_SCRATCH_GP1 I8051_R12
+#define I8051_SCRATCH_GP2 I8051_R13
 
 /* ARM Thumb-2 (ARMv7E-M, Cortex-M7 FPv5-D16) physical register numbering:
  *   0..15  : GP r0..r15
@@ -1044,6 +1100,7 @@ typedef enum {
     MI_AVR_SUB,
     MI_AVR_MUL,             /* 8x8->8 or 16x16->16 low product (restores r1=0) */
     MI_AVR_MUL_WIDE,        /* 16x16->32 (dst_lo, dst_hi, lhs, rhs; is_signed) */
+    MI_AVR_ADD32,           /* 32-bit chained add (dlo, dhi, alo, ahi, blo, bhi) */
     MI_AVR_AND,
     MI_AVR_ANDI,
     MI_AVR_OR,
@@ -1056,6 +1113,8 @@ typedef enum {
     MI_AVR_SHRI,
     MI_AVR_SAR,
     MI_AVR_SARI,
+    MI_AVR_FSHR16I,         /* dst = (a >> k) | (b << (16-k)); ops: dst, b(hi), a(lo), imm_k(1..15) */
+    MI_AVR_ADD_CY,          /* dst = h0 +- (ca <u cb ? 1 : 0); ops: dst, h0, ca, cb; is_signed=sub */
     MI_AVR_SEXT8,
     MI_AVR_ZEXT8,
     MI_AVR_CMP_SET,         /* dst = (lhs <cond> rhs) ? 1 : 0 (width=1/2) */

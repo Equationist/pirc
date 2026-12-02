@@ -93,6 +93,8 @@ static bool build_plan(const PirModule *mod, const PirTargetSpec *target,
         }
     } else if ((target->arch == PIR_ARCH_RV32 || target->arch == PIR_ARCH_PPC32 ||
                 target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430 ||
+                target->arch == PIR_ARCH_PIC18 || target->arch == PIR_ARCH_PIC16 ||
+                target->arch == PIR_ARCH_I8051 ||
                 target->arch == PIR_ARCH_M68K || target->arch == PIR_ARCH_SPARC32 ||
                 target->arch == PIR_ARCH_MIPS32 ||
                 target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1 ||
@@ -324,6 +326,8 @@ static void emit_zero_implicit_gaps(PirModule *mod, const PirTargetSpec *target,
 static bool target_uses_group_words(const PirTargetSpec *target) {
     if (!target) return false;
     return target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430 ||
+           target->arch == PIR_ARCH_PIC18 || target->arch == PIR_ARCH_PIC16 ||
+           target->arch == PIR_ARCH_I8051 ||
            target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1 ||
            target->arch == PIR_ARCH_ARM32 ||
            target->arch == PIR_ARCH_SPARC64 || target->arch == PIR_ARCH_PPC64;

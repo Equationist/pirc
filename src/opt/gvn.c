@@ -807,7 +807,9 @@ static bool fits_target_imm_for_op(const PirTargetSpec *target, PirOpcode op,
         }
         return false;
     }
-    if (target && (target->arch == PIR_ARCH_MSP430 || target->arch == PIR_ARCH_AVR)) {
+    if (target && (target->arch == PIR_ARCH_MSP430 || target->arch == PIR_ARCH_AVR ||
+                   target->arch == PIR_ARCH_PIC18 || target->arch == PIR_ARCH_PIC16 ||
+                   target->arch == PIR_ARCH_I8051)) {
         if (op == PIR_OP_SHL || op == PIR_OP_SHR || op == PIR_OP_SAR) {
             return m < (uint64_t)bits;
         }
@@ -945,8 +947,8 @@ static void propagate_int_imms(GvnCtx *ctx, PirInst *ins) {
     bool is_sparc = (arch == PIR_ARCH_SPARC32 || arch == PIR_ARCH_SPARC64);
     bool is_m68k  = (arch == PIR_ARCH_M68K);
     bool is_xt    = (arch == PIR_ARCH_XTENSA);
-    bool is_msp   = (arch == PIR_ARCH_MSP430);
-    bool is_avr   = (arch == PIR_ARCH_AVR);
+    bool is_msp   = (arch == PIR_ARCH_MSP430 || arch == PIR_ARCH_I8051);
+    bool is_avr   = (arch == PIR_ARCH_AVR || arch == PIR_ARCH_PIC18 || arch == PIR_ARCH_PIC16);
     if (ins->op == PIR_OP_INTTOPTR && ins->operand_count == 1u &&
         ins->operands[0].kind == PIR_OPER_VAL) {
         uint32_t sbits = scalar_int_bits(ins->operands[0].type);

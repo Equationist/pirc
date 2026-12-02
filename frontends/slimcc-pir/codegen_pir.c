@@ -325,7 +325,7 @@ static const char *pir_scalar_ty_name(Type *ty) {
   case TY_CHAR:
   case TY_PCHAR:    return "i8";
   case TY_SHORT:    return "i16";
-  case TY_INT:      return "i32";
+  case TY_INT:      return (ty->size == 2) ? "i16" : "i32";
   case TY_LONG:     return (ty->size == 4) ? "i32" : "i64";
   case TY_LONGLONG: return "i64";
   case TY_FLOAT:    return "f32";
@@ -382,13 +382,13 @@ static int pir_scalar_align(Type *ty) {
   case TY_BOOL:
   case TY_CHAR:
   case TY_PCHAR:    return 1;
-  case TY_SHORT:    return 2;
-  case TY_INT:
-  case TY_FLOAT:    return 4;
-  case TY_LONG:
+  case TY_SHORT:    return ty_short->align;
+  case TY_INT:      return ty_int->align;
+  case TY_FLOAT:    return ty_float->align;
+  case TY_LONG:     return ty_long->align;
   case TY_PTR:
-  case TY_NULLPTR:  return pir_ptr_size();
-  default:          return 8;
+  case TY_NULLPTR:  return pir_ptr_align();
+  default:          return is_ip16_pir_target() ? pir_ptr_align() : 8;
   }
 }
 
@@ -901,7 +901,8 @@ static int emit_entry_alloca(int64_t bytes, int32_t align) {
     /* Runtime over-alignment beyond 16-byte ABI stack alignment */
     int64_t total = bytes + (int64_t)al - 1;
     const char *pit = pir_ptr_int_ty();
-    uint64_t mask = is_ilp32_pir_target() ? (uint32_t)~(uint32_t)(al - 1) : ~(uint64_t)(al - 1);
+    uint64_t mask = is_ip16_pir_target() ? (uint16_t)~(uint16_t)(al - 1)
+                  : is_ilp32_pir_target() ? (uint32_t)~(uint32_t)(al - 1) : ~(uint64_t)(al - 1);
     sb_printf(&fc->entry_sb, "    %%loc_raw_%d = alloca [%" PRIi64 " x i8], align 16\n", id, total);
     sb_printf(&fc->entry_sb, "    %%loc_pi_%d = ptrtoint.%s %%loc_raw_%d\n", id, pit, id);
     sb_printf(&fc->entry_sb, "    %%loc_pa_%d = add.%s %%loc_pi_%d, %d [wrap]\n", id, pit, id, al - 1);
@@ -962,7 +963,7 @@ static LocalInfo *register_local(Obj *var, bool is_param) {
   }
 
   if (is_mem_val_ty(var->ty) || var->ty->kind == TY_ARRAY || var->ty->kind == TY_VLA) {
-    if (!is_ilp32_pir_target() && var->ty->kind == TY_ARRAY && var->ty->size >= 16 && al < 16)
+    if (!is_ilp32_pir_target() && !is_ip16_pir_target() && var->ty->kind == TY_ARRAY && var->ty->size >= 16 && al < 16)
       al = 16;
     li->align = al;
     li->slot_id = emit_entry_alloca(li->size, al);
@@ -1962,7 +1963,7 @@ static PirVal gen_addr(Node *node) {
     if (var->kind == OBJ_INDIR) {
       LocalInfo *li = register_local(var->vptr, false);
       int r = new_tid();
-      sb_printf(&fc->body_sb, "    %%t%d = load.ptr %%loc_%d, align %d\n", r, li->slot_id, pir_ptr_size());
+      sb_printf(&fc->body_sb, "    %%t%d = load.ptr %%loc_%d, align %d\n", r, li->slot_id, pir_ptr_align());
       PirVal v = {r, "ptr"};
       return v;
     }
@@ -2483,7 +2484,8 @@ static PirVal gen_expr(Node *node) {
       } else {
         int iv = new_tid();
         const char *pit = pir_ptr_int_ty();
-        uint64_t pval = is_ilp32_pir_target() ? (uint32_t)node->num.val : (uint64_t)node->num.val;
+        uint64_t pval = is_ip16_pir_target() ? (uint16_t)node->num.val
+                      : is_ilp32_pir_target() ? (uint32_t)node->num.val : (uint64_t)node->num.val;
         sb_printf(&fc->body_sb, "    %%t%d = const.%s 0x%" PRIx64 "\n", iv, pit, pval);
         sb_printf(&fc->body_sb, "    %%t%d = inttoptr.ptr %%t%d\n", r, iv);
       }
@@ -2588,9 +2590,10 @@ static PirVal gen_expr(Node *node) {
     PirVal b = emit_to_bool_i8(lv, node->m.lhs->ty);
     int inv = new_tid();
     int r = new_tid();
+    const char *it = pir_scalar_ty_name(ty_int);
     sb_printf(&fc->body_sb, "    %%t%d = cmp_eq.i8 %%t%d, 0\n", inv, b.id);
-    sb_printf(&fc->body_sb, "    %%t%d = zext.i32 %%t%d\n", r, inv);
-    PirVal v = {r, "i32"};
+    sb_printf(&fc->body_sb, "    %%t%d = zext.%s %%t%d\n", r, it, inv);
+    PirVal v = {r, it};
     return v;
   }
 
@@ -2773,10 +2776,11 @@ static PirVal gen_expr(Node *node) {
 
     int bi = new_tid();
     int res = new_tid();
+    const char *it = pir_scalar_ty_name(ty_int);
     sb_printf(&fc->body_sb, "\n.land_end_%d(%%t%d: i8):\n", b_end, bi);
     fc->terminated = false;
-    sb_printf(&fc->body_sb, "    %%t%d = zext.i32 %%t%d\n", res, bi);
-    PirVal v = {res, "i32"};
+    sb_printf(&fc->body_sb, "    %%t%d = zext.%s %%t%d\n", res, it, bi);
+    PirVal v = {res, it};
     return v;
   }
 
@@ -2799,10 +2803,11 @@ static PirVal gen_expr(Node *node) {
 
     int bi = new_tid();
     int res = new_tid();
+    const char *it = pir_scalar_ty_name(ty_int);
     sb_printf(&fc->body_sb, "\n.lor_end_%d(%%t%d: i8):\n", b_end, bi);
     fc->terminated = false;
-    sb_printf(&fc->body_sb, "    %%t%d = zext.i32 %%t%d\n", res, bi);
-    PirVal v = {res, "i32"};
+    sb_printf(&fc->body_sb, "    %%t%d = zext.%s %%t%d\n", res, it, bi);
+    PirVal v = {res, it};
     return v;
   }
 
@@ -2824,11 +2829,12 @@ static PirVal gen_expr(Node *node) {
   case ND_ALLOCA_ZINIT: {
     const char *pit = pir_ptr_int_ty();
     int psz = pir_ptr_size();
+    int pal = pir_ptr_align();
     PirVal sz = gen_expr(node->m.lhs);
     if (strcmp(sz.ty, pit) != 0)
       sz = emit_cast_val(sz, node->m.lhs->ty, ty_size_t);
     ensure_open_block();
-    int32_t al = 16;
+    int32_t al = is_ip16_pir_target() ? pal : 16;
     if (node->m.var) {
       if (node->m.var->alt_align > al)
         al = node->m.var->alt_align;
@@ -2843,15 +2849,15 @@ static PirVal gen_expr(Node *node) {
       }
     }
     int32_t p2 = align_ceil_pow2(al, 1 << 20);
-    if (p2 < 16)
+    if (!is_ip16_pir_target() && p2 < 16)
       p2 = 16;
     if (fc->fn->dealloc_vla && node->m.var && node->m.var->vptr) {
       LocalInfo *li = register_local(node->m.var->vptr, false);
       if (li->vla_save_slot < 0)
-        li->vla_save_slot = emit_entry_scalar_alloca("ptr", psz, psz);
+        li->vla_save_slot = emit_entry_scalar_alloca("ptr", psz, pal);
       int sp = new_tid();
       sb_printf(&fc->body_sb, "    %%t%d = stacksave\n", sp);
-      sb_printf(&fc->body_sb, "    store.ptr %%t%d, %%loc_%d, align %d\n", sp, li->vla_save_slot, psz);
+      sb_printf(&fc->body_sb, "    store.ptr %%t%d, %%loc_%d, align %d\n", sp, li->vla_save_slot, pal);
     }
     int r = new_tid();
     if (p2 > 16) {
@@ -2860,7 +2866,8 @@ static PirVal gen_expr(Node *node) {
       int pi = new_tid();
       int pa = new_tid();
       int pm = new_tid();
-      uint64_t mask = is_ilp32_pir_target() ? (uint32_t)~(uint32_t)(p2 - 1) : ~(uint64_t)(p2 - 1);
+      uint64_t mask = is_ip16_pir_target() ? (uint16_t)~(uint16_t)(p2 - 1)
+                    : is_ilp32_pir_target() ? (uint32_t)~(uint32_t)(p2 - 1) : ~(uint64_t)(p2 - 1);
       sb_printf(&fc->body_sb, "    %%t%d = add.%s %%t%d, %d [wrap]\n", extra, pit, sz.id, p2 - 1);
       sb_printf(&fc->body_sb, "    %%t%d = alloca_dyn %%t%d, align 16\n", raw, extra);
       sb_printf(&fc->body_sb, "    %%t%d = ptrtoint.%s %%t%d\n", pi, pit, raw);
@@ -2868,14 +2875,14 @@ static PirVal gen_expr(Node *node) {
       sb_printf(&fc->body_sb, "    %%t%d = and.%s %%t%d, 0x%" PRIx64 "\n", pm, pit, pa, mask);
       sb_printf(&fc->body_sb, "    %%t%d = inttoptr.ptr %%t%d\n", r, pm);
     } else {
-      sb_printf(&fc->body_sb, "    %%t%d = alloca_dyn %%t%d, align 16\n", r, sz.id);
+      sb_printf(&fc->body_sb, "    %%t%d = alloca_dyn %%t%d, align %d\n", r, sz.id, p2);
     }
     if (node->kind == ND_ALLOCA_ZINIT) {
-      sb_printf(&fc->body_sb, "    memset %%t%d, 0, %%t%d, align 16\n", r, sz.id);
+      sb_printf(&fc->body_sb, "    memset %%t%d, 0, %%t%d, align %d\n", r, sz.id, p2);
     }
     if (node->m.var && node->m.var->vptr) {
       LocalInfo *li = register_local(node->m.var->vptr, false);
-      sb_printf(&fc->body_sb, "    store.ptr %%t%d, %%loc_%d, align %d\n", r, li->slot_id, psz);
+      sb_printf(&fc->body_sb, "    store.ptr %%t%d, %%loc_%d, align %d\n", r, li->slot_id, pal);
     }
     PirVal v = {r, "ptr"};
     return v;
@@ -3128,8 +3135,9 @@ static PirVal gen_expr(Node *node) {
           sb_printf(&fc->body_sb, "    %%t%d = fcmp_une.%s %%t%d, %%t%d\n", c2, ai.ty, ai.id, bi.id);
           sb_printf(&fc->body_sb, "    %%t%d = or.i8 %%t%d, %%t%d\n", comb, c1, c2);
         }
-        sb_printf(&fc->body_sb, "    %%t%d = zext.i32 %%t%d\n", res, comb);
-        PirVal v = {res, "i32"};
+        const char *it = pir_scalar_ty_name(ty_int);
+        sb_printf(&fc->body_sb, "    %%t%d = zext.%s %%t%d\n", res, it, comb);
+        PirVal v = {res, it};
         return v;
       }
       int cmp = new_tid();
@@ -3164,8 +3172,9 @@ static PirVal gen_expr(Node *node) {
                                                : (is_u ? "cmp_ge_u" : "cmp_ge_s");
         sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d, %%t%d\n", cmp, op, lv.ty, lv.id, rv.id);
       }
-      sb_printf(&fc->body_sb, "    %%t%d = zext.i32 %%t%d\n", res, cmp);
-      PirVal v = {res, "i32"};
+      const char *it = pir_scalar_ty_name(ty_int);
+      sb_printf(&fc->body_sb, "    %%t%d = zext.%s %%t%d\n", res, it, cmp);
+      PirVal v = {res, it};
       return v;
     }
 
@@ -3313,13 +3322,14 @@ static void gen_defr(Node *node) {
         int sp = new_tid();
         int save_slot = fc->vla_sp_slot;
         int psz = pir_ptr_size();
+        int pal = pir_ptr_align();
         if (defr->vla) {
           LocalInfo *li = register_local(defr->vla, false);
           if (li->vla_save_slot < 0)
-            li->vla_save_slot = emit_entry_scalar_alloca("ptr", psz, psz);
+            li->vla_save_slot = emit_entry_scalar_alloca("ptr", psz, pal);
           save_slot = li->vla_save_slot;
         }
-        sb_printf(&fc->body_sb, "    %%t%d = load.ptr %%loc_%d, align %d\n", sp, save_slot, psz);
+        sb_printf(&fc->body_sb, "    %%t%d = load.ptr %%loc_%d, align %d\n", sp, save_slot, pal);
         sb_printf(&fc->body_sb, "    stackrestore %%t%d\n", sp);
       }
       defr = defr->next;
@@ -3726,10 +3736,11 @@ void emit_text(Obj *fn) {
   /* Save stack pointer in entry if function deallocates VLAs */
   if (fn->dealloc_vla) {
     int psz = pir_ptr_size();
-    ctx.vla_sp_slot = emit_entry_scalar_alloca("ptr", psz, psz);
+    int pal = pir_ptr_align();
+    ctx.vla_sp_slot = emit_entry_scalar_alloca("ptr", psz, pal);
     int sp = new_tid();
     sb_printf(&ctx.entry_sb, "    %%t%d = stacksave\n", sp);
-    sb_printf(&ctx.entry_sb, "    store.ptr %%t%d, %%loc_%d, align %d\n", sp, ctx.vla_sp_slot, psz);
+    sb_printf(&ctx.entry_sb, "    store.ptr %%t%d, %%loc_%d, align %d\n", sp, ctx.vla_sp_slot, pal);
   }
 
   /* Emit function body */
@@ -3741,7 +3752,8 @@ void emit_text(Obj *fn) {
       sb_printf(&ctx.body_sb, "    unreachable\n");
     } else if (!strcmp(ctx.ret_pir_ty, "void")) {
       sb_printf(&ctx.body_sb, "    ret\n");
-    } else if (!strcmp(fn->name, "main") && !strcmp(ctx.ret_pir_ty, "i32")) {
+    } else if (!strcmp(fn->name, "main") &&
+               (!strcmp(ctx.ret_pir_ty, "i32") || !strcmp(ctx.ret_pir_ty, "i16"))) {
       sb_printf(&ctx.body_sb, "    ret 0\n");
     } else {
       int z = new_tid();

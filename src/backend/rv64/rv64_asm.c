@@ -281,6 +281,15 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         case MI_RV32_FSUB:
         case MI_RV32_FMUL:
         case MI_RV32_FDIV: {
+            if (ins->op == MI_RV32_FADD && ins->op_count == 4u) {
+                const char *fmn = (ins->aux_id == 2u) ? "fmsub"
+                                : (ins->aux_id == 3u) ? "fnmsub"
+                                : (ins->aux_id == 4u) ? "fnmadd" : "fmadd";
+                fprintf(out, "\t%s.%c %s, %s, %s, %s\n", fmn, (ins->width == 4u) ? 's' : 'd',
+                        fp_name(ins->ops[0].u.preg), fp_name(ins->ops[1].u.preg),
+                        fp_name(ins->ops[2].u.preg), fp_name(ins->ops[3].u.preg));
+                return;
+            }
             const char *mn = (ins->op == MI_RV32_FADD) ? "fadd"
                            : (ins->op == MI_RV32_FSUB) ? "fsub"
                            : (ins->op == MI_RV32_FMUL) ? "fmul" : "fdiv";
@@ -517,25 +526,46 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             uint32_t jtid   = ins->ops[1].u.jtable_id;
             const MJTable *jt = &mf->jtables.data[jtid];
             uint32_t def_b  = redir_blk(ctx, jt->default_blk);
-            uint32_t seq    = ctx->local_lbl_seq++;
             const char *t0  = gp_name(RV32_SCRATCH_GP0);
             const char *t1  = gp_name(RV32_SCRATCH_GP1);
             fprintf(out, "\tli %s, %u\n", t0, jt->num_entries);
-            fprintf(out, "\tbltu %s, %s, %ssw_%u\n", idx, t0, lp, seq);
-            fprintf(out, "\tj %sF%u_B%u\n", lp, mf->fn_index, def_b);
-            fprintf(out, "%ssw_%u:\n", lp, seq);
-            fprintf(out, "\tslli %s, %s, 2\n", t0, idx);
-            fprintf(out, "\tlla %s, %sF%u_JT%u\n", t1, lp, mf->fn_index, jtid);
-            fprintf(out, "\tadd %s, %s, %s\n", t0, t1, t0);
-            fprintf(out, "\tlw %s, 0(%s)\n", t0, t0);
-            fprintf(out, "\tadd %s, %s, %s\n", t0, t1, t0);
-            fprintf(out, "\tjr %s\n", t0);
-            fprintf(out, "\t.section .rodata\n\t.p2align 2\n");
-            fprintf(out, "%sF%u_JT%u:\n", lp, mf->fn_index, jtid);
-            for (uint32_t k = 0u; k < jt->num_entries; ++k) {
-                fprintf(out, "\t.word %sF%u_B%u - %sF%u_JT%u\n",
-                        lp, mf->fn_index, redir_blk(ctx, jt->targets[k]),
-                        lp, mf->fn_index, jtid);
+            if (!ctx->need_branch_relax) {
+                fprintf(out, "\tbgeu %s, %s, %sF%u_B%u\n", idx, t0, lp, mf->fn_index, def_b);
+            } else {
+                uint32_t seq = ctx->local_lbl_seq++;
+                fprintf(out, "\tbltu %s, %s, %ssw_%u\n", idx, t0, lp, seq);
+                fprintf(out, "\tj %sF%u_B%u\n", lp, mf->fn_index, def_b);
+                fprintf(out, "%ssw_%u:\n", lp, seq);
+            }
+            if (!pir_os_is_elf_unix(target->os)) {
+                /* Bare-metal medany: 2 insns & 2 cycles shorter than PIC table-relative load! */
+                uint32_t pc_seq = ctx->local_lbl_seq++;
+                fprintf(out, "\tslli %s, %s, 3\n", t0, idx);
+                fprintf(out, "%sjtp_%u:\n", lp, pc_seq);
+                fprintf(out, "\tauipc %s, %%pcrel_hi(%sF%u_JT%u)\n", t1, lp, mf->fn_index, jtid);
+                fprintf(out, "\tadd %s, %s, %s\n", t0, t1, t0);
+                fprintf(out, "\tld %s, %%pcrel_lo(%sjtp_%u)(%s)\n", t0, lp, pc_seq, t0);
+                fprintf(out, "\tjr %s\n", t0);
+                fprintf(out, "\t.section .rodata\n\t.p2align 3\n");
+                fprintf(out, "%sF%u_JT%u:\n", lp, mf->fn_index, jtid);
+                for (uint32_t k = 0u; k < jt->num_entries; ++k) {
+                    fprintf(out, "\t.quad %sF%u_B%u\n",
+                            lp, mf->fn_index, redir_blk(ctx, jt->targets[k]));
+                }
+            } else {
+                fprintf(out, "\tslli %s, %s, 2\n", t0, idx);
+                fprintf(out, "\tlla %s, %sF%u_JT%u\n", t1, lp, mf->fn_index, jtid);
+                fprintf(out, "\tadd %s, %s, %s\n", t0, t1, t0);
+                fprintf(out, "\tlw %s, 0(%s)\n", t0, t0);
+                fprintf(out, "\tadd %s, %s, %s\n", t0, t1, t0);
+                fprintf(out, "\tjr %s\n", t0);
+                fprintf(out, "\t.section .rodata\n\t.p2align 2\n");
+                fprintf(out, "%sF%u_JT%u:\n", lp, mf->fn_index, jtid);
+                for (uint32_t k = 0u; k < jt->num_entries; ++k) {
+                    fprintf(out, "\t.word %sF%u_B%u - %sF%u_JT%u\n",
+                            lp, mf->fn_index, redir_blk(ctx, jt->targets[k]),
+                            lp, mf->fn_index, jtid);
+                }
             }
             pir_asm_emit_section_directive(out, ctx->mod, target, mf->pir_fn->section,
                                            PIR_GSEG_DATA, false, false, true);

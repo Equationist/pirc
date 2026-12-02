@@ -56,16 +56,17 @@ static bool dse_inst_may_write(const PirModule *mod, const PirFunction *fn, cons
 /* Return true if every CFG path from idom[b] (exclusive) to b (exclusive) is
  * free of any memory write / barrier, so b can safely inherit idom[b]'s loads. */
 static bool dse_idom_path_is_readonly(const DseCtx *ctx, PirBlockId b) {
-    if (ctx->cfg->preds[b].len <= 1u) return true;
-    if (!ctx->fn_has_writes) return true;
     PirBlockId dom_b = ctx->dom->idom[b];
     if (dom_b == PIR_INVALID_ID) return false;
+    if (ctx->cfg->preds[b].len == 1u && ctx->cfg->preds[b].data[0] == dom_b) return true;
+    if (!ctx->fn_has_writes) return true;
     uint32_t nb = ctx->fn->blocks.len;
     bool *vis = (bool *)calloc(nb, sizeof(bool));
     PirBlockId *q = (PirBlockId *)malloc(nb * sizeof(PirBlockId));
     if (!vis || !q) abort();
     uint32_t qh = 0u, qt = 0u;
-    vis[b] = true;
+    /* Do NOT mark vis[b]=true up front: if b is a loop header reachable from its own
+     * predecessors (backedge or self-loop), b's own writes execute before re-entering b! */
     for (uint32_t i = 0u; i < ctx->cfg->preds[b].len; ++i) {
         PirBlockId p = ctx->cfg->preds[b].data[i];
         if (p == dom_b) continue;

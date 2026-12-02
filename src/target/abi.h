@@ -163,4 +163,14 @@ bool pir_abi_xtensa_param(const PirModule *mod, const PirTargetSpec *target,
 bool pir_abi_xtensa_retbuf(const PirModule *mod, const PirTargetSpec *target,
                            PirType agg_ty, PirAbiArgInfo *out);
 
+bool pir_abi_pic_param(const PirModule *mod, const PirTargetSpec *target,
+                       const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out);
+bool pir_abi_pic_retbuf(const PirModule *mod, const PirTargetSpec *target,
+                        PirType agg_ty, PirAbiArgInfo *out);
+
+bool pir_abi_i8051_param(const PirModule *mod, const PirTargetSpec *target,
+                         const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out);
+bool pir_abi_i8051_retbuf(const PirModule *mod, const PirTargetSpec *target,
+                          PirType agg_ty, PirAbiArgInfo *out);
+
 #endif /* PIR_TARGET_ABI_H */

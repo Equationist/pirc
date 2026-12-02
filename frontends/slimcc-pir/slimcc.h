@@ -1004,6 +1004,7 @@ int64_t bitint_buffer_size(Type *ty);
 int32_t bitfield_footprint(Member *mem);
 void init_ty_lp64(void);
 void init_ty_ilp32(void);
+void init_ty_ip16(void);
 Type *copy_type(Type *ty);
 Type *pointer_to(Type *base);
 Type *ptr_decay(Type *ty);
@@ -1152,12 +1153,33 @@ static inline bool is_ilp32_pir_target(void) {
          strncmp(t, "wasm32", 6) == 0;
 }
 
+static inline bool is_ip16_pir_target(void) {
+  if (!opt_pir_target)
+    return false;
+  const char *t = opt_pir_target;
+  return strncmp(t, "avr", 3) == 0 ||
+         strncmp(t, "msp430", 6) == 0 ||
+         strncmp(t, "pic16", 5) == 0 ||
+         strncmp(t, "pic18", 5) == 0 ||
+         strncmp(t, "i8051", 5) == 0 ||
+         strncmp(t, "mcs51", 5) == 0 ||
+         strncmp(t, "8051", 4) == 0;
+}
+
+static inline bool is_avr_pir_target(void) {
+  return opt_pir_target && strncmp(opt_pir_target, "avr", 3) == 0;
+}
+
 static inline int pir_ptr_size(void) {
-  return is_ilp32_pir_target() ? 4 : 8;
+  return is_ip16_pir_target() ? 2 : is_ilp32_pir_target() ? 4 : 8;
+}
+
+static inline int pir_ptr_align(void) {
+  return is_avr_pir_target() ? 1 : pir_ptr_size();
 }
 
 static inline const char *pir_ptr_int_ty(void) {
-  return is_ilp32_pir_target() ? "i32" : "i64";
+  return is_ip16_pir_target() ? "i16" : is_ilp32_pir_target() ? "i32" : "i64";
 }
 extern int opt_pir_opt_level;
 

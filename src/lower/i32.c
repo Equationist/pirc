@@ -132,6 +132,48 @@ static void emit_mul16_wide_u(PirModule *mod, const PirTargetSpec *target,
         *out_hi = mw.results[1];
         return;
     }
+    /* Fast paths for constant operands when decomposing 16x16->32 without HW mul_wide. */
+    if (a.kind == PIR_OPER_IMM_INT && b.kind != PIR_OPER_IMM_INT) {
+        PirOperand tmp = a; a = b; b = tmp;
+    }
+    if (b.kind == PIR_OPER_IMM_INT) {
+        uint16_t bv = (uint16_t)(eval_i32_imm(&b) & 0xFFFFu);
+        if (bv == 0u) {
+            *out_lo = emit_un(mod, fn, blk, out, PIR_OP_CONST, t16, pir_op_imm_i(0u, false, t16), ln, lc, rlo_preset);
+            *out_hi = emit_un(mod, fn, blk, out, PIR_OP_CONST, t16, pir_op_imm_i(0u, false, t16), ln, lc, PIR_INVALID_ID);
+            return;
+        }
+        if (bv == 1u) {
+            *out_lo = emit_bin(mod, fn, blk, out, PIR_OP_OR, t16, 0u, a, pir_op_imm_i(0u, false, t16), ln, lc, rlo_preset);
+            *out_hi = emit_un(mod, fn, blk, out, PIR_OP_CONST, t16, pir_op_imm_i(0u, false, t16), ln, lc, PIR_INVALID_ID);
+            return;
+        }
+        if ((bv & (uint16_t)(bv - 1u)) == 0u) {
+            uint16_t sh = 0u;
+            while ((bv >> sh) > 1u) sh++;
+            *out_lo = emit_bin(mod, fn, blk, out, PIR_OP_SHL, t16, PIR_FLAG_MASK,
+                               a, pir_op_imm_i(sh, false, t16), ln, lc, rlo_preset);
+            *out_hi = emit_bin(mod, fn, blk, out, PIR_OP_SHR, t16, PIR_FLAG_MASK,
+                               a, pir_op_imm_i((uint16_t)(16u - sh), false, t16), ln, lc, PIR_INVALID_ID);
+            return;
+        }
+        if (bv <= 0xFFu) {
+            /* 16x8->24 multiply: only two 8x8 products (b1 == 0)! */
+            PirOperand m8 = pir_op_imm_i(0xFFu, false, t16);
+            PirOperand s8 = pir_op_imm_i(8u, false, t16);
+            PirValueId a0 = emit_bin(mod, fn, blk, out, PIR_OP_AND, t16, 0u, a, m8, ln, lc, PIR_INVALID_ID);
+            PirValueId a1 = emit_bin(mod, fn, blk, out, PIR_OP_SHR, t16, PIR_FLAG_MASK, a, s8, ln, lc, PIR_INVALID_ID);
+            PirValueId p00 = emit_bin(mod, fn, blk, out, PIR_OP_MUL, t16, 0u, pir_op_val(a0, t16), b, ln, lc, PIR_INVALID_ID);
+            PirValueId p10 = emit_bin(mod, fn, blk, out, PIR_OP_MUL, t16, 0u, pir_op_val(a1, t16), b, ln, lc, PIR_INVALID_ID);
+            PirValueId p00_hi = emit_bin(mod, fn, blk, out, PIR_OP_SHR, t16, PIR_FLAG_MASK, pir_op_val(p00, t16), s8, ln, lc, PIR_INVALID_ID);
+            PirValueId mid    = emit_bin(mod, fn, blk, out, PIR_OP_ADD, t16, 0u, pir_op_val(p10, t16), pir_op_val(p00_hi, t16), ln, lc, PIR_INVALID_ID);
+            PirValueId p00_lo = emit_bin(mod, fn, blk, out, PIR_OP_AND, t16, 0u, pir_op_val(p00, t16), m8, ln, lc, PIR_INVALID_ID);
+            PirValueId mid_sh = emit_bin(mod, fn, blk, out, PIR_OP_SHL, t16, PIR_FLAG_MASK, pir_op_val(mid, t16), s8, ln, lc, PIR_INVALID_ID);
+            *out_lo = emit_bin(mod, fn, blk, out, PIR_OP_OR, t16, 0u, pir_op_val(p00_lo, t16), pir_op_val(mid_sh, t16), ln, lc, rlo_preset);
+            *out_hi = emit_bin(mod, fn, blk, out, PIR_OP_SHR, t16, PIR_FLAG_MASK, pir_op_val(mid, t16), s8, ln, lc, PIR_INVALID_ID);
+            return;
+        }
+    }
     PirOperand m8 = pir_op_imm_i(0xFFu, false, t16);
     PirOperand s8 = pir_op_imm_i(8u, false, t16);
     PirValueId a0 = emit_bin(mod, fn, blk, out, PIR_OP_AND, t16, 0u, a, m8, ln, lc, PIR_INVALID_ID);
@@ -386,7 +428,96 @@ static bool legalize_i32_func(PirModule *mod, const PirTargetSpec *target, PirFu
 
     uint32_t orig_vals = fn->values.len;
     I32Pair *map = (I32Pair *)malloc((orig_vals + 1u) * sizeof(I32Pair));
-    if (!map) abort();
+    uint8_t *val_i32_info = (uint8_t *)calloc(orig_vals + 1u, sizeof(uint8_t));
+    uint32_t *val_i32_const = (uint32_t *)calloc(orig_vals + 1u, sizeof(uint32_t));
+    if (!map || !val_i32_info || !val_i32_const) abort();
+    /* Pre-scan sext/zext/const into i32 for narrow 16-bit mul/cmp/div optimization.
+     * bit 0 = sext16 (value in [-32768, 32767])
+     * bit 1 = zext16 (value in [0, 65535])
+     * bit 2 = known i32 constant (stored in val_i32_const[v])
+     * bit 3 = high 16 bits strictly unused (only truncated/low-bit-consuming uses) */
+    for (uint32_t ii = 0u; ii < fn->insts.len; ++ii) {
+        const PirInst *in0 = &fn->insts.data[ii];
+        if (!is_i32(in0->ty) || in0->results[0] >= orig_vals || in0->operand_count < 1u) continue;
+        val_i32_info[in0->results[0]] |= 8u; /* tentatively assume only low 16 bits used */
+        if (in0->op == PIR_OP_SEXT || in0->op == PIR_OP_ZEXT) {
+            PirType sty = in0->operands[0].type;
+            if (sty.kind == PIR_TYPE_SCALAR &&
+                (sty.u.scalar == PIR_SCALAR_I8 || sty.u.scalar == PIR_SCALAR_I16)) {
+                if (in0->op == PIR_OP_SEXT) {
+                    val_i32_info[in0->results[0]] |= 1u;
+                } else {
+                    val_i32_info[in0->results[0]] |= 2u;
+                    if (sty.u.scalar == PIR_SCALAR_I8) val_i32_info[in0->results[0]] |= 1u;
+                }
+            }
+        } else if (in0->op == PIR_OP_CONST && in0->operands[0].kind == PIR_OPER_IMM_INT) {
+            uint32_t cv = eval_i32_imm(&in0->operands[0]);
+            val_i32_const[in0->results[0]] = cv;
+            val_i32_info[in0->results[0]] |= 4u;
+            if ((int32_t)cv >= INT16_MIN && (int32_t)cv <= INT16_MAX) val_i32_info[in0->results[0]] |= 1u;
+            if (cv <= UINT16_MAX) val_i32_info[in0->results[0]] |= 2u;
+        }
+    }
+    /* Clear bit 3 for any i32 value whose upper 16 bits may be observed (iterate to fixed point!). */
+    bool chg = true;
+    while (chg) {
+        chg = false;
+        for (uint32_t b0 = fn->blocks.len; b0-- > 0u; ) {
+            const PirBlock *blk0 = &fn->blocks.data[b0];
+            for (uint32_t j0 = blk0->insts.len; j0-- > 0u; ) {
+                const PirInst *in0 = &fn->insts.data[blk0->insts.data[j0]];
+                bool low_only_consumer = false;
+                if (in0->op == PIR_OP_TRUNC && in0->ty.kind == PIR_TYPE_SCALAR &&
+                    (in0->ty.u.scalar == PIR_SCALAR_I8 || in0->ty.u.scalar == PIR_SCALAR_I16)) {
+                    low_only_consumer = true;
+                } else if ((in0->op == PIR_OP_ADD || in0->op == PIR_OP_SUB || in0->op == PIR_OP_MUL ||
+                            in0->op == PIR_OP_AND || in0->op == PIR_OP_OR || in0->op == PIR_OP_XOR) &&
+                           (in0->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) == 0u &&
+                           in0->results[0] < orig_vals &&
+                           (val_i32_info[in0->results[0]] & 8u) != 0u) {
+                    low_only_consumer = true;
+                }
+                if (!low_only_consumer) {
+                    for (uint32_t k0 = 0u; k0 < in0->operand_count; ++k0) {
+                        if (in0->operands[k0].kind == PIR_OPER_VAL && in0->operands[k0].u.val < orig_vals &&
+                            (val_i32_info[in0->operands[k0].u.val] & 8u) != 0u) {
+                            val_i32_info[in0->operands[k0].u.val] &= (uint8_t)~8u;
+                            chg = true;
+                        }
+                    }
+                }
+                /* Any branch-arg use (block param) may observe upper 16 bits. */
+                if (in0->op == PIR_OP_JMP || in0->op == PIR_OP_BR || in0->op == PIR_OP_SWITCH) {
+                    uint32_t nt = (in0->op == PIR_OP_BR) ? 2u : 1u;
+                    for (uint32_t t = 0u; t < nt; ++t) {
+                        for (uint32_t a = 0u; a < in0->targets[t].arg_count; ++a) {
+                            if (in0->targets[t].args[a].kind == PIR_OPER_VAL &&
+                                in0->targets[t].args[a].u.val < orig_vals &&
+                                (val_i32_info[in0->targets[t].args[a].u.val] & 8u) != 0u) {
+                                val_i32_info[in0->targets[t].args[a].u.val] &= (uint8_t)~8u;
+                                chg = true;
+                            }
+                        }
+                    }
+                    if (in0->op == PIR_OP_SWITCH) {
+                        for (uint32_t sc = 0u; sc < in0->switch_case_count; ++sc) {
+                            const PirBranchTarget *bt = &in0->switch_cases[sc].target;
+                            for (uint32_t a = 0u; a < bt->arg_count; ++a) {
+                                if (bt->args[a].kind == PIR_OPER_VAL &&
+                                    bt->args[a].u.val < orig_vals &&
+                                    (val_i32_info[bt->args[a].u.val] & 8u) != 0u) {
+                                    val_i32_info[bt->args[a].u.val] &= (uint8_t)~8u;
+                                    chg = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!chg) break;
+    }
     for (uint32_t v = 0u; v < orig_vals; ++v) {
         map[v].lo = PIR_INVALID_ID;
         map[v].hi = PIR_INVALID_ID;
@@ -893,12 +1024,120 @@ static bool legalize_i32_func(PirModule *mod, const PirTargetSpec *target, PirFu
                     emit_sel(mod, fn, b, &new_insts, t16, pir_op_val(neg_res, t8), pir_op_val(npl, t16), pir_op_val(plo, t16), ln, lc, rlo);
                     emit_sel(mod, fn, b, &new_insts, t16, pir_op_val(neg_res, t8), pir_op_val(nph, t16), pir_op_val(phi, t16), ln, lc, rhi);
                 } else {
-                    PirValueId m0l = PIR_INVALID_ID, m0h = PIR_INVALID_ID;
-                    emit_mul16_wide_u(mod, target, fn, b, &new_insts, alo, blo, ln, lc, rlo, &m0l, &m0h);
-                    PirValueId t1 = emit_bin(mod, fn, b, &new_insts, PIR_OP_MUL, t16, PIR_FLAG_WRAP, alo, bhi, ln, lc, PIR_INVALID_ID);
-                    PirValueId t2 = emit_bin(mod, fn, b, &new_insts, PIR_OP_MUL, t16, PIR_FLAG_WRAP, ahi, blo, ln, lc, PIR_INVALID_ID);
-                    PirValueId h0 = emit_bin(mod, fn, b, &new_insts, PIR_OP_ADD, t16, PIR_FLAG_WRAP, pir_op_val(m0h, t16), pir_op_val(t1, t16), ln, lc, PIR_INVALID_ID);
-                    emit_bin(mod, fn, b, &new_insts, PIR_OP_ADD, t16, PIR_FLAG_WRAP, pir_op_val(h0, t16), pir_op_val(t2, t16), ln, lc, rhi);
+                    /* Resolve known PIR_OP_CONST operands into immediates for fast mul lowering! */
+                    uint32_t cv_side[2] = { 0u, 0u };
+                    bool is_c[2] = { false, false };
+                    for (int side = 0; side < 2; ++side) {
+                        const PirOperand *cop = &copy.operands[side];
+                        if (cop->kind == PIR_OPER_IMM_INT) {
+                            is_c[side] = true;
+                            cv_side[side] = eval_i32_imm(cop);
+                        } else if (cop->kind == PIR_OPER_VAL && cop->u.val < orig_vals &&
+                                   (val_i32_info[cop->u.val] & 4u) != 0u) {
+                            is_c[side] = true;
+                            cv_side[side] = val_i32_const[cop->u.val];
+                        }
+                    }
+                    if (is_c[0]) {
+                        alo = pir_op_imm_i((uint16_t)(cv_side[0] & 0xFFFFu), false, t16);
+                        ahi = pir_op_imm_i((uint16_t)((cv_side[0] >> 16u) & 0xFFFFu), false, t16);
+                    }
+                    if (is_c[1]) {
+                        blo = pir_op_imm_i((uint16_t)(cv_side[1] & 0xFFFFu), false, t16);
+                        bhi = pir_op_imm_i((uint16_t)((cv_side[1] >> 16u) & 0xFFFFu), false, t16);
+                    }
+                    /* If only the low 16 bits of this i32 multiply are ever observed,
+                     * emit ONE native 16x16->16 multiply instead of 4 byte-multiplies! */
+                    if (copy.results[0] < orig_vals && (val_i32_info[copy.results[0]] & 8u) != 0u) {
+                        emit_bin(mod, fn, b, &new_insts, PIR_OP_MUL, t16, PIR_FLAG_WRAP, alo, blo, ln, lc, rlo);
+                        emit_un(mod, fn, b, &new_insts, PIR_OP_CONST, t16, pir_op_imm_i(0u, false, t16), ln, lc, rhi);
+                        continue;
+                    }
+                    /* Power-of-2 constant multiply fast path -> shift! */
+                    bool did_fast = false;
+                    for (int side = 0; side < 2 && !did_fast; ++side) {
+                        if (is_c[side]) {
+                            uint32_t cv = cv_side[side];
+                            if (cv != 0u && (cv & (cv - 1u)) == 0u) {
+                                PirOperand xlo = (side == 0) ? blo : alo;
+                                PirOperand xhi = (side == 0) ? bhi : ahi;
+                                uint32_t sh = 0u;
+                                while ((cv >> sh) > 1u) sh++;
+                                if (sh == 0u) {
+                                    emit_bin(mod, fn, b, &new_insts, PIR_OP_OR, t16, 0u, xlo, pir_op_imm_i(0u, false, t16), ln, lc, rlo);
+                                    emit_bin(mod, fn, b, &new_insts, PIR_OP_OR, t16, 0u, xhi, pir_op_imm_i(0u, false, t16), ln, lc, rhi);
+                                } else if (sh < 16u) {
+                                    emit_bin(mod, fn, b, &new_insts, PIR_OP_SHL, t16, PIR_FLAG_MASK, xlo, pir_op_imm_i((uint16_t)sh, false, t16), ln, lc, rlo);
+                                    PirValueId h1 = emit_bin(mod, fn, b, &new_insts, PIR_OP_SHL, t16, PIR_FLAG_MASK, xhi, pir_op_imm_i((uint16_t)sh, false, t16), ln, lc, PIR_INVALID_ID);
+                                    PirValueId h2 = emit_bin(mod, fn, b, &new_insts, PIR_OP_SHR, t16, PIR_FLAG_MASK, xlo, pir_op_imm_i((uint16_t)(16u - sh), false, t16), ln, lc, PIR_INVALID_ID);
+                                    emit_bin(mod, fn, b, &new_insts, PIR_OP_OR, t16, 0u, pir_op_val(h1, t16), pir_op_val(h2, t16), ln, lc, rhi);
+                                } else if (sh == 16u) {
+                                    emit_un(mod, fn, b, &new_insts, PIR_OP_CONST, t16, pir_op_imm_i(0u, false, t16), ln, lc, rlo);
+                                    emit_bin(mod, fn, b, &new_insts, PIR_OP_OR, t16, 0u, xlo, pir_op_imm_i(0u, false, t16), ln, lc, rhi);
+                                } else {
+                                    emit_un(mod, fn, b, &new_insts, PIR_OP_CONST, t16, pir_op_imm_i(0u, false, t16), ln, lc, rlo);
+                                    emit_bin(mod, fn, b, &new_insts, PIR_OP_SHL, t16, PIR_FLAG_MASK, xlo, pir_op_imm_i((uint16_t)(sh - 16u), false, t16), ln, lc, rhi);
+                                }
+                                did_fast = true;
+                            }
+                        }
+                    }
+                    if (!did_fast) {
+                        bool a_sext = (copy.operands[0].kind == PIR_OPER_VAL &&
+                                       copy.operands[0].u.val < orig_vals &&
+                                       (val_i32_info[copy.operands[0].u.val] & 1u) != 0u) ||
+                                      (copy.operands[0].kind == PIR_OPER_IMM_INT &&
+                                       (int32_t)eval_i32_imm(&copy.operands[0]) >= INT16_MIN &&
+                                       (int32_t)eval_i32_imm(&copy.operands[0]) <= INT16_MAX);
+                        bool b_sext = (copy.operands[1].kind == PIR_OPER_VAL &&
+                                       copy.operands[1].u.val < orig_vals &&
+                                       (val_i32_info[copy.operands[1].u.val] & 1u) != 0u) ||
+                                      (copy.operands[1].kind == PIR_OPER_IMM_INT &&
+                                       (int32_t)eval_i32_imm(&copy.operands[1]) >= INT16_MIN &&
+                                       (int32_t)eval_i32_imm(&copy.operands[1]) <= INT16_MAX);
+                        bool a_zext = (copy.operands[0].kind == PIR_OPER_VAL &&
+                                       copy.operands[0].u.val < orig_vals &&
+                                       (val_i32_info[copy.operands[0].u.val] & 2u) != 0u) ||
+                                      (copy.operands[0].kind == PIR_OPER_IMM_INT &&
+                                       eval_i32_imm(&copy.operands[0]) <= UINT16_MAX);
+                        bool b_zext = (copy.operands[1].kind == PIR_OPER_VAL &&
+                                       copy.operands[1].u.val < orig_vals &&
+                                       (val_i32_info[copy.operands[1].u.val] & 2u) != 0u) ||
+                                      (copy.operands[1].kind == PIR_OPER_IMM_INT &&
+                                       eval_i32_imm(&copy.operands[1]) <= UINT16_MAX);
+                        if (target->caps.has_mul_wide && a_sext && b_sext) {
+                            PirInst mw = pir_make_inst(PIR_OP_MUL_WIDE_S, t16, ln, lc);
+                            mw.operand_count = 2u; mw.operands = pir_alloc_ops(mod, 2u);
+                            mw.operands[0] = alo; mw.operands[1] = blo;
+                            mw.results[0]  = rlo; mw.results[1]  = rhi;
+                            pir_fn_append_inst(fn, &new_insts, mw);
+                        } else if (target->caps.has_mul_wide && a_zext && b_zext) {
+                            PirInst mw = pir_make_inst(PIR_OP_MUL_WIDE_U, t16, ln, lc);
+                            mw.operand_count = 2u; mw.operands = pir_alloc_ops(mod, 2u);
+                            mw.operands[0] = alo; mw.operands[1] = blo;
+                            mw.results[0]  = rlo; mw.results[1]  = rhi;
+                            pir_fn_append_inst(fn, &new_insts, mw);
+                        } else if (a_zext && b_zext) {
+                            PirValueId m0l = PIR_INVALID_ID, m0h = PIR_INVALID_ID;
+                            emit_mul16_wide_u(mod, target, fn, b, &new_insts, alo, blo, ln, lc, rlo, &m0l, &m0h);
+                            emit_bin(mod, fn, b, &new_insts, PIR_OP_OR, t16, 0u, pir_op_val(m0h, t16), pir_op_imm_i(0u, false, t16), ln, lc, rhi);
+                        } else if (a_sext && b_sext) {
+                            /* Signed 16x16->32 without extra multiplies: hi = umul_hi - (a<0 ? b : 0) - (b<0 ? a : 0). */
+                            PirValueId m0l = PIR_INVALID_ID, m0h = PIR_INVALID_ID;
+                            emit_mul16_wide_u(mod, target, fn, b, &new_insts, alo, blo, ln, lc, rlo, &m0l, &m0h);
+                            PirValueId c1 = emit_bin(mod, fn, b, &new_insts, PIR_OP_AND, t16, 0u, ahi, blo, ln, lc, PIR_INVALID_ID);
+                            PirValueId c2 = emit_bin(mod, fn, b, &new_insts, PIR_OP_AND, t16, 0u, bhi, alo, ln, lc, PIR_INVALID_ID);
+                            PirValueId h1 = emit_bin(mod, fn, b, &new_insts, PIR_OP_SUB, t16, PIR_FLAG_WRAP, pir_op_val(m0h, t16), pir_op_val(c1, t16), ln, lc, PIR_INVALID_ID);
+                            emit_bin(mod, fn, b, &new_insts, PIR_OP_SUB, t16, PIR_FLAG_WRAP, pir_op_val(h1, t16), pir_op_val(c2, t16), ln, lc, rhi);
+                        } else {
+                            PirValueId m0l = PIR_INVALID_ID, m0h = PIR_INVALID_ID;
+                            emit_mul16_wide_u(mod, target, fn, b, &new_insts, alo, blo, ln, lc, rlo, &m0l, &m0h);
+                            PirValueId t1 = emit_bin(mod, fn, b, &new_insts, PIR_OP_MUL, t16, PIR_FLAG_WRAP, alo, bhi, ln, lc, PIR_INVALID_ID);
+                            PirValueId t2 = emit_bin(mod, fn, b, &new_insts, PIR_OP_MUL, t16, PIR_FLAG_WRAP, ahi, blo, ln, lc, PIR_INVALID_ID);
+                            PirValueId h0 = emit_bin(mod, fn, b, &new_insts, PIR_OP_ADD, t16, PIR_FLAG_WRAP, pir_op_val(m0h, t16), pir_op_val(t1, t16), ln, lc, PIR_INVALID_ID);
+                            emit_bin(mod, fn, b, &new_insts, PIR_OP_ADD, t16, PIR_FLAG_WRAP, pir_op_val(h0, t16), pir_op_val(t2, t16), ln, lc, rhi);
+                        }
+                    }
                 }
             } else if (copy.op == PIR_OP_MUL_WIDE_U || copy.op == PIR_OP_MUL_WIDE_S) {
                 /* 32x32 -> 64 wide multiply using four 16x16 -> 32 mul_wide_u.i16 ops! */
@@ -962,6 +1201,25 @@ static bool legalize_i32_func(PirModule *mod, const PirTargetSpec *target, PirFu
                 bool is_s   = (copy.op == PIR_OP_DIV_S || copy.op == PIR_OP_REM_S);
                 bool is_rem = (copy.op == PIR_OP_REM_S || copy.op == PIR_OP_REM_U);
 
+                /* Narrow 32-bit div/rem to native 16-bit unsigned div/rem when both operands
+                 * are zext16 (non-negative 0..65535, so signed & unsigned agree with no overflow!). */
+                bool a_zext = (copy.operands[0].kind == PIR_OPER_VAL &&
+                               copy.operands[0].u.val < orig_vals &&
+                               (val_i32_info[copy.operands[0].u.val] & 2u) != 0u) ||
+                              (copy.operands[0].kind == PIR_OPER_IMM_INT &&
+                               eval_i32_imm(&copy.operands[0]) <= UINT16_MAX);
+                bool b_zext = (copy.operands[1].kind == PIR_OPER_VAL &&
+                               copy.operands[1].u.val < orig_vals &&
+                               (val_i32_info[copy.operands[1].u.val] & 2u) != 0u) ||
+                              (copy.operands[1].kind == PIR_OPER_IMM_INT &&
+                               eval_i32_imm(&copy.operands[1]) <= UINT16_MAX);
+                if (a_zext && b_zext) {
+                    PirOpcode op16 = is_rem ? PIR_OP_REM_U : PIR_OP_DIV_U;
+                    emit_bin(mod, fn, b, &new_insts, op16, t16, copy.flags, alo, blo, ln, lc, rlo);
+                    emit_un(mod, fn, b, &new_insts, PIR_OP_CONST, t16, pir_op_imm_i(0u, false, t16), ln, lc, rhi);
+                    continue;
+                }
+
                 if (!(copy.flags & PIR_FLAG_UNSAFE)) {
                     PirValueId bor = emit_bin(mod, fn, b, &new_insts, PIR_OP_OR, t16, 0u, blo, bhi, ln, lc, PIR_INVALID_ID);
                     PirValueId bz  = emit_bin(mod, fn, b, &new_insts, PIR_OP_CMP_EQ, t16, 0u,
@@ -999,6 +1257,8 @@ static bool legalize_i32_func(PirModule *mod, const PirTargetSpec *target, PirFu
                     PIR_VEC_FREE(&new_insts);
                     PIR_VEC_FREE(&aliases);
                     PIR_VEC_FREE(&entry_allocas);
+                    free(val_i32_const);
+                    free(val_i32_info);
                     free(map);
                     return false;
                 }
@@ -1061,6 +1321,98 @@ static bool legalize_i32_func(PirModule *mod, const PirTargetSpec *target, PirFu
                 PirOperand alo, ahi, slo, shi;
                 operand_to_pair16(&copy.operands[0], map, &alo, &ahi);
                 operand_to_pair16(&copy.operands[1], map, &slo, &shi);
+                /* Check if shift amount is a known constant (either imm or CONST.i16 pair). */
+                uint32_t c_slo = 0u, c_shi = 0u;
+                bool has_c_slo = false, has_c_shi = false;
+                if (slo.kind == PIR_OPER_IMM_INT) {
+                    c_slo = (uint32_t)(eval_i32_imm(&slo) & 0xFFFFu);
+                    has_c_slo = true;
+                } else if (slo.kind == PIR_OPER_VAL && slo.u.val < fn->values.len) {
+                    PirInstId di = fn->values.data[slo.u.val].def_inst;
+                    if (di != PIR_INVALID_ID && di < fn->insts.len &&
+                        fn->insts.data[di].op == PIR_OP_CONST &&
+                        fn->insts.data[di].operand_count == 1u &&
+                        fn->insts.data[di].operands[0].kind == PIR_OPER_IMM_INT) {
+                        c_slo = (uint32_t)(eval_i32_imm(&fn->insts.data[di].operands[0]) & 0xFFFFu);
+                        has_c_slo = true;
+                    }
+                }
+                if (shi.kind == PIR_OPER_IMM_INT) {
+                    c_shi = (uint32_t)(eval_i32_imm(&shi) & 0xFFFFu);
+                    has_c_shi = true;
+                } else if (shi.kind == PIR_OPER_VAL && shi.u.val < fn->values.len) {
+                    PirInstId di = fn->values.data[shi.u.val].def_inst;
+                    if (di != PIR_INVALID_ID && di < fn->insts.len &&
+                        fn->insts.data[di].op == PIR_OP_CONST &&
+                        fn->insts.data[di].operand_count == 1u &&
+                        fn->insts.data[di].operands[0].kind == PIR_OPER_IMM_INT) {
+                        c_shi = (uint32_t)(eval_i32_imm(&fn->insts.data[di].operands[0]) & 0xFFFFu);
+                        has_c_shi = true;
+                    }
+                }
+                bool const_sh_ok = has_c_slo &&
+                                   (!(copy.flags & PIR_FLAG_TRAP) ||
+                                    (has_c_shi && c_shi == 0u && c_slo < 32u));
+                if (const_sh_ok) {
+                    uint32_t k = c_slo & 31u;
+                    bool is_ar = (copy.op == PIR_OP_SAR);
+                    if (k == 0u) {
+                        if (alo.kind == PIR_OPER_VAL) { I32Alias al = { rlo, alo.u.val }; PIR_VEC_PUSH(&aliases, al); }
+                        else emit_un(mod, fn, b, &new_insts, PIR_OP_CONST, t16, alo, ln, lc, rlo);
+                        if (ahi.kind == PIR_OPER_VAL) { I32Alias ah = { rhi, ahi.u.val }; PIR_VEC_PUSH(&aliases, ah); }
+                        else emit_un(mod, fn, b, &new_insts, PIR_OP_CONST, t16, ahi, ln, lc, rhi);
+                    } else if (k == 16u) {
+                        if (copy.op == PIR_OP_SHL) {
+                            emit_un(mod, fn, b, &new_insts, PIR_OP_CONST, t16, pir_op_imm_i(0u, false, t16), ln, lc, rlo);
+                            if (alo.kind == PIR_OPER_VAL) { I32Alias ah = { rhi, alo.u.val }; PIR_VEC_PUSH(&aliases, ah); }
+                            else emit_un(mod, fn, b, &new_insts, PIR_OP_CONST, t16, alo, ln, lc, rhi);
+                        } else {
+                            if (ahi.kind == PIR_OPER_VAL) { I32Alias al = { rlo, ahi.u.val }; PIR_VEC_PUSH(&aliases, al); }
+                            else emit_un(mod, fn, b, &new_insts, PIR_OP_CONST, t16, ahi, ln, lc, rlo);
+                            if (is_ar) {
+                                emit_bin(mod, fn, b, &new_insts, PIR_OP_SAR, t16, PIR_FLAG_MASK,
+                                         ahi, pir_op_imm_i(15u, false, t16), ln, lc, rhi);
+                            } else {
+                                emit_un(mod, fn, b, &new_insts, PIR_OP_CONST, t16, pir_op_imm_i(0u, false, t16), ln, lc, rhi);
+                            }
+                        }
+                    } else if (k > 16u) {
+                        uint32_t s = k - 16u;
+                        if (copy.op == PIR_OP_SHL) {
+                            emit_un(mod, fn, b, &new_insts, PIR_OP_CONST, t16, pir_op_imm_i(0u, false, t16), ln, lc, rlo);
+                            emit_bin(mod, fn, b, &new_insts, PIR_OP_SHL, t16, PIR_FLAG_MASK,
+                                     alo, pir_op_imm_i(s, false, t16), ln, lc, rhi);
+                        } else {
+                            emit_bin(mod, fn, b, &new_insts, is_ar ? PIR_OP_SAR : PIR_OP_SHR, t16, PIR_FLAG_MASK,
+                                     ahi, pir_op_imm_i(s, false, t16), ln, lc, rlo);
+                            if (is_ar) {
+                                emit_bin(mod, fn, b, &new_insts, PIR_OP_SAR, t16, PIR_FLAG_MASK,
+                                         ahi, pir_op_imm_i(15u, false, t16), ln, lc, rhi);
+                            } else {
+                                emit_un(mod, fn, b, &new_insts, PIR_OP_CONST, t16, pir_op_imm_i(0u, false, t16), ln, lc, rhi);
+                            }
+                        }
+                    } else if (copy.op == PIR_OP_SHL) {
+                        emit_bin(mod, fn, b, &new_insts, PIR_OP_SHL, t16, PIR_FLAG_MASK,
+                                 alo, pir_op_imm_i(k, false, t16), ln, lc, rlo);
+                        PirValueId hi_s = emit_bin(mod, fn, b, &new_insts, PIR_OP_SHL, t16, PIR_FLAG_MASK,
+                                                   ahi, pir_op_imm_i(k, false, t16), ln, lc, PIR_INVALID_ID);
+                        PirValueId cy   = emit_bin(mod, fn, b, &new_insts, PIR_OP_SHR, t16, PIR_FLAG_MASK,
+                                                   alo, pir_op_imm_i(16u - k, false, t16), ln, lc, PIR_INVALID_ID);
+                        emit_bin(mod, fn, b, &new_insts, PIR_OP_OR, t16, 0u,
+                                 pir_op_val(hi_s, t16), pir_op_val(cy, t16), ln, lc, rhi);
+                    } else {
+                        emit_bin(mod, fn, b, &new_insts, is_ar ? PIR_OP_SAR : PIR_OP_SHR, t16, PIR_FLAG_MASK,
+                                 ahi, pir_op_imm_i(k, false, t16), ln, lc, rhi);
+                        PirValueId lo_s = emit_bin(mod, fn, b, &new_insts, PIR_OP_SHR, t16, PIR_FLAG_MASK,
+                                                   alo, pir_op_imm_i(k, false, t16), ln, lc, PIR_INVALID_ID);
+                        PirValueId cy   = emit_bin(mod, fn, b, &new_insts, PIR_OP_SHL, t16, PIR_FLAG_MASK,
+                                                   ahi, pir_op_imm_i(16u - k, false, t16), ln, lc, PIR_INVALID_ID);
+                        emit_bin(mod, fn, b, &new_insts, PIR_OP_OR, t16, 0u,
+                                 pir_op_val(lo_s, t16), pir_op_val(cy, t16), ln, lc, rlo);
+                    }
+                    continue;
+                }
                 if (copy.flags & PIR_FLAG_TRAP) {
                     PirValueId h_nz = emit_bin(mod, fn, b, &new_insts, PIR_OP_CMP_NE, t16, 0u,
                                                shi, pir_op_imm_i(0u, false, t16), ln, lc, PIR_INVALID_ID);
@@ -1125,6 +1477,42 @@ static bool legalize_i32_func(PirModule *mod, const PirTargetSpec *target, PirFu
                 operand_to_pair16(&copy.operands[0], map, &alo, &ahi);
                 operand_to_pair16(&copy.operands[1], map, &blo, &bhi);
                 PirValueId dst = copy.results[0];
+                /* Narrow 32-bit comparisons on sext16 or zext16 values to a SINGLE 16-bit compare! */
+                bool a_sext = (copy.operands[0].kind == PIR_OPER_VAL &&
+                               copy.operands[0].u.val < orig_vals &&
+                               (val_i32_info[copy.operands[0].u.val] & 1u) != 0u) ||
+                              (copy.operands[0].kind == PIR_OPER_IMM_INT &&
+                               (int32_t)eval_i32_imm(&copy.operands[0]) >= INT16_MIN &&
+                               (int32_t)eval_i32_imm(&copy.operands[0]) <= INT16_MAX);
+                bool b_sext = (copy.operands[1].kind == PIR_OPER_VAL &&
+                               copy.operands[1].u.val < orig_vals &&
+                               (val_i32_info[copy.operands[1].u.val] & 1u) != 0u) ||
+                              (copy.operands[1].kind == PIR_OPER_IMM_INT &&
+                               (int32_t)eval_i32_imm(&copy.operands[1]) >= INT16_MIN &&
+                               (int32_t)eval_i32_imm(&copy.operands[1]) <= INT16_MAX);
+                bool a_zext = (copy.operands[0].kind == PIR_OPER_VAL &&
+                               copy.operands[0].u.val < orig_vals &&
+                               (val_i32_info[copy.operands[0].u.val] & 2u) != 0u) ||
+                              (copy.operands[0].kind == PIR_OPER_IMM_INT &&
+                               eval_i32_imm(&copy.operands[0]) <= UINT16_MAX);
+                bool b_zext = (copy.operands[1].kind == PIR_OPER_VAL &&
+                               copy.operands[1].u.val < orig_vals &&
+                               (val_i32_info[copy.operands[1].u.val] & 2u) != 0u) ||
+                              (copy.operands[1].kind == PIR_OPER_IMM_INT &&
+                               eval_i32_imm(&copy.operands[1]) <= UINT16_MAX);
+                if (a_zext && b_zext) {
+                    PirOpcode op16 = copy.op;
+                    if (op16 == PIR_OP_CMP_LT_S)      op16 = PIR_OP_CMP_LT_U;
+                    else if (op16 == PIR_OP_CMP_LE_S) op16 = PIR_OP_CMP_LE_U;
+                    else if (op16 == PIR_OP_CMP_GT_S) op16 = PIR_OP_CMP_GT_U;
+                    else if (op16 == PIR_OP_CMP_GE_S) op16 = PIR_OP_CMP_GE_U;
+                    emit_bin(mod, fn, b, &new_insts, op16, t16, 0u, alo, blo, ln, lc, dst);
+                    continue;
+                }
+                if (a_sext && b_sext) {
+                    emit_bin(mod, fn, b, &new_insts, copy.op, t16, 0u, alo, blo, ln, lc, dst);
+                    continue;
+                }
                 if (copy.op == PIR_OP_CMP_EQ) {
                     PirValueId e0 = emit_bin(mod, fn, b, &new_insts, PIR_OP_CMP_EQ, t16, 0u, alo, blo, ln, lc, PIR_INVALID_ID);
                     PirValueId e1 = emit_bin(mod, fn, b, &new_insts, PIR_OP_CMP_EQ, t16, 0u, ahi, bhi, ln, lc, PIR_INVALID_ID);
@@ -1198,7 +1586,7 @@ static bool legalize_i32_func(PirModule *mod, const PirTargetSpec *target, PirFu
                 PirType ptys[2] = { tptr, tptr };
                 PirFuncId hid = pir_ensure_verified_extern_func(mod, "__pir_atomic_load_4", ptys, 2u, tvoid,
                                                                 ln, "i32 atomic legalization", diag);
-                if (hid == PIR_INVALID_ID) { PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&aliases); PIR_VEC_FREE(&entry_allocas); free(map); return false; }
+                if (hid == PIR_INVALID_ID) { PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&aliases); PIR_VEC_FREE(&entry_allocas); free(val_i32_const); free(val_i32_info); free(map); return false; }
                 fn = &mod->funcs.data[fi];
                 PirValueId obuf = pir_fn_emit_entry_alloca(mod, fn, "al32", 4u, def_al2, ln, lc, &entry_allocas);
                 PirInst hc = pir_make_inst(PIR_OP_CALL, tvoid, ln, lc);
@@ -1229,7 +1617,7 @@ static bool legalize_i32_func(PirModule *mod, const PirTargetSpec *target, PirFu
                 PirType ptys[3] = { tptr, t16, t16 };
                 PirFuncId hid = pir_ensure_verified_extern_func(mod, "__pir_atomic_store_4", ptys, 3u, tvoid,
                                                                 ln, "i32 atomic legalization", diag);
-                if (hid == PIR_INVALID_ID) { PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&aliases); PIR_VEC_FREE(&entry_allocas); free(map); return false; }
+                if (hid == PIR_INVALID_ID) { PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&aliases); PIR_VEC_FREE(&entry_allocas); free(val_i32_const); free(val_i32_info); free(map); return false; }
                 fn = &mod->funcs.data[fi];
                 PirInst hc = pir_make_inst(PIR_OP_CALL, tvoid, ln, lc);
                 hc.flags = PIR_FLAG_NOUNWIND; hc.operand_count = 4u; hc.operands = pir_alloc_ops(mod, 4u);
@@ -1243,7 +1631,7 @@ static bool legalize_i32_func(PirModule *mod, const PirTargetSpec *target, PirFu
                 PirType ptys[5] = { tptr, tptr, t16, t16, t16 };
                 PirFuncId hid = pir_ensure_verified_extern_func(mod, "__pir_atomic_rmw_4", ptys, 5u, tvoid,
                                                                 ln, "i32 atomic legalization", diag);
-                if (hid == PIR_INVALID_ID) { PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&aliases); PIR_VEC_FREE(&entry_allocas); free(map); return false; }
+                if (hid == PIR_INVALID_ID) { PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&aliases); PIR_VEC_FREE(&entry_allocas); free(val_i32_const); free(val_i32_info); free(map); return false; }
                 fn = &mod->funcs.data[fi];
                 PirValueId obuf = pir_fn_emit_entry_alloca(mod, fn, "ar32", 4u, def_al2, ln, lc, &entry_allocas);
                 PirInst hc = pir_make_inst(PIR_OP_CALL, tvoid, ln, lc);
@@ -1277,7 +1665,7 @@ static bool legalize_i32_func(PirModule *mod, const PirTargetSpec *target, PirFu
                 PirType ptys[6] = { tptr, tptr, t16, t16, t16, t16 };
                 PirFuncId hid = pir_ensure_verified_extern_func(mod, "__pir_atomic_cmpxchg_4", ptys, 6u, t8,
                                                                 ln, "i32 atomic legalization", diag);
-                if (hid == PIR_INVALID_ID) { PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&aliases); PIR_VEC_FREE(&entry_allocas); free(map); return false; }
+                if (hid == PIR_INVALID_ID) { PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&aliases); PIR_VEC_FREE(&entry_allocas); free(val_i32_const); free(val_i32_info); free(map); return false; }
                 fn = &mod->funcs.data[fi];
                 PirValueId obuf = pir_fn_emit_entry_alloca(mod, fn, "ac32", 4u, def_al2, ln, lc, &entry_allocas);
                 PirInst hc = pir_make_inst(PIR_OP_CALL, t8, ln, lc);
@@ -1349,6 +1737,8 @@ static bool legalize_i32_func(PirModule *mod, const PirTargetSpec *target, PirFu
         }
     }
     PIR_VEC_FREE(&aliases);
+    free(val_i32_const);
+    free(val_i32_info);
     free(map);
     return true;
 }
@@ -1482,7 +1872,10 @@ bool pir_legalize_i32(PirModule *mod, const PirTargetSpec *target, PirDiag *diag
     for (uint32_t gi = 0u; gi < mod->globals.len; ++gi) {
         PirGlobal *g = &mod->globals.data[gi];
         if (!g->has_type || !is_i32(g->type)) continue;
-        if (target->arch != PIR_ARCH_AVR && target->arch != PIR_ARCH_MSP430 && g->align < 4u) g->align = 4u;
+        if (target->arch != PIR_ARCH_AVR && target->arch != PIR_ARCH_MSP430 &&
+            target->arch != PIR_ARCH_PIC18 && target->arch != PIR_ARCH_PIC16 &&
+            target->arch != PIR_ARCH_I8051 &&
+            g->align < 4u) g->align = 4u;
         if (g->align == 0u) g->align = 1u;
         if (g->linkage == PIR_LINK_EXTERN) {
             g->has_type    = true;

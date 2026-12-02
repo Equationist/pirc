@@ -16,9 +16,11 @@
  *   [sp + 0 .. sp + out_args - 1] : outgoing stack args (when !has_alloca_dyn)
  */
 
+#include "backend/asm_common.h"
 #include "backend/backend.h"
 #include "backend/isel_common.h"
 
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -256,6 +258,362 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
         PIR_VEC_FREE(&blk->insts);
         blk->insts = out;
     }
+
+    /* Post-RA local peephole:
+     *   1. Redundant 64-bit ADDI 0, self-MV/FMV, constant subword ext fold.
+     *   2. Redundant addiw rd, rs, 0 (sext.w) when rs is already known sign-extended i32 in block.
+     *   3. Copy propagation of single-use immediate MV tmp, src -> op(..., src) (e.g. mv t4, sp; add).
+     *   4. Redundant LI with identical known constant in block.
+     *   5. Dead pure defs overwritten before any read in the same block.
+     *   6. Branch inversion for fallthrough & hot loop back-edges.
+     */
+    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+        MBlock *blk = &mf->blocks.data[b];
+
+        /* Pass A: Forward tracking of known-sext32 and known-const GP pregs within block. */
+        bool    sext32_known[32];
+        bool    const_known[32];
+        int64_t const_val[32];
+        memset(sext32_known, 0, sizeof(sext32_known));
+        memset(const_known, 0, sizeof(const_known));
+        memset(const_val, 0, sizeof(const_val));
+        sext32_known[0] = true;
+        const_known[0]  = true;
+        const_val[0]    = 0;
+
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            MInst *ins = &blk->insts.data[j];
+            if (ins->op == MI_NOP) continue;
+
+            /* Eliminate self-MV / self-FMV. */
+            if ((ins->op == MI_RV32_MV || ins->op == MI_RV32_FMV_RR) && ins->op_count >= 2u &&
+                ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_PREG &&
+                ins->ops[0].u.preg == ins->ops[1].u.preg) {
+                ins->op = MI_NOP;
+                continue;
+            }
+
+            /* 64-bit ADDI rd, rs, 0 -> NOP or MV. */
+            if (ins->op == MI_RV32_ADDI && ins->width == 8u && ins->op_count >= 3u &&
+                ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_PREG &&
+                ins->ops[2].kind == MOP_IMM && ins->ops[2].u.imm == 0) {
+                if (ins->ops[0].u.preg == ins->ops[1].u.preg) {
+                    ins->op = MI_NOP;
+                    continue;
+                }
+                ins->op = MI_RV32_MV;
+                ins->op_count = 2u;
+            }
+
+            /* Redundant 32-bit ADDIW rd, rs, 0 (sext.w) when rs is already known sext32. */
+            if (ins->op == MI_RV32_ADDI && ins->width == 4u && ins->op_count >= 3u &&
+                ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_PREG &&
+                ins->ops[2].kind == MOP_IMM && ins->ops[2].u.imm == 0 &&
+                !rv32_is_fp_preg(ins->ops[1].u.preg)) {
+                uint32_t snum = rv32_reg_num(ins->ops[1].u.preg) & 31u;
+                if (sext32_known[snum]) {
+                    if (ins->ops[0].u.preg == ins->ops[1].u.preg) {
+                        ins->op = MI_NOP;
+                        continue;
+                    }
+                    ins->op = MI_RV32_MV;
+                    ins->width = 8u;
+                    ins->op_count = 2u;
+                }
+            }
+
+            /* Fold LI r, imm; SLLI r, r, sh; SRAI/SRLI r, r, sh (sh=32,48,56) -> LI r, ext(imm). */
+            if (ins->op == MI_RV32_LI && j + 2u < blk->insts.len &&
+                ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_IMM) {
+                MPReg r = ins->ops[0].u.preg;
+                MInst *i1 = &blk->insts.data[j + 1u];
+                MInst *i2 = &blk->insts.data[j + 2u];
+                if (i1->op == MI_RV32_SLLI && i1->width == 8u &&
+                    (i2->op == MI_RV32_SRAI || i2->op == MI_RV32_SRLI) && i2->width == 8u &&
+                    i1->ops[0].kind == MOP_PREG && i1->ops[0].u.preg == r &&
+                    i1->ops[1].kind == MOP_PREG && i1->ops[1].u.preg == r &&
+                    i2->ops[0].kind == MOP_PREG && i2->ops[0].u.preg == r &&
+                    i2->ops[1].kind == MOP_PREG && i2->ops[1].u.preg == r &&
+                    i1->ops[2].kind == MOP_IMM && i2->ops[2].kind == MOP_IMM &&
+                    i1->ops[2].u.imm == i2->ops[2].u.imm &&
+                    (i1->ops[2].u.imm == 32 || i1->ops[2].u.imm == 48 || i1->ops[2].u.imm == 56)) {
+                    uint64_t u = (uint64_t)ins->ops[1].u.imm;
+                    int64_t nv;
+                    if (i1->ops[2].u.imm == 32) {
+                        nv = (i2->op == MI_RV32_SRAI) ? (int64_t)(int32_t)u : (int64_t)(uint32_t)u;
+                    } else if (i1->ops[2].u.imm == 48) {
+                        nv = (i2->op == MI_RV32_SRAI) ? (int64_t)(int16_t)u : (int64_t)(uint16_t)u;
+                    } else {
+                        nv = (i2->op == MI_RV32_SRAI) ? (int64_t)(int8_t)u : (int64_t)(uint8_t)u;
+                    }
+                    ins->ops[1].u.imm = nv;
+                    i1->op = MI_NOP;
+                    i2->op = MI_NOP;
+                }
+            }
+
+            /* Redundant identical LI rd, imm when rd already holds imm. */
+            if (ins->op == MI_RV32_LI && ins->op_count >= 2u &&
+                ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_IMM &&
+                !rv32_is_fp_preg(ins->ops[0].u.preg)) {
+                uint32_t dnum = rv32_reg_num(ins->ops[0].u.preg) & 31u;
+                if (const_known[dnum] && const_val[dnum] == ins->ops[1].u.imm) {
+                    ins->op = MI_NOP;
+                    continue;
+                }
+            }
+
+            /* Update known state for defined registers. */
+            if (ins->is_call) {
+                /* Caller-saved regs clobbered (ra, t0..t6, a0..a7). */
+                for (uint32_t r = 1u; r < 32u; ++r) {
+                    if (r == 2u || r == 3u || r == 4u || r == 8u || r == 9u || (r >= 18u && r <= 27u)) {
+                        continue;
+                    }
+                    sext32_known[r] = false;
+                    const_known[r]  = false;
+                }
+                continue;
+            }
+            if (ins->op == MI_RV32_ATOMIC_RMW || ins->op == MI_RV32_ATOMIC_CAS ||
+                ins->op == MI_RV32_SWITCH_TBL) {
+                memset(sext32_known, 0, sizeof(sext32_known));
+                memset(const_known, 0, sizeof(const_known));
+                sext32_known[0] = true;
+                const_known[0]  = true;
+                continue;
+            }
+
+            if (ins->op_count > 0u && ins->ops[0].kind == MOP_PREG && ins->ops[0].is_def &&
+                !rv32_is_fp_preg(ins->ops[0].u.preg)) {
+                uint32_t dnum = rv32_reg_num(ins->ops[0].u.preg) & 31u;
+                if (dnum != 0u) {
+                    bool new_sext = false;
+                    bool new_c = false;
+                    int64_t new_v = 0;
+                    switch ((unsigned)ins->op) {
+                        case MI_RV32_LI:
+                            if (ins->ops[1].kind == MOP_IMM) {
+                                new_c = true;
+                                new_v = ins->ops[1].u.imm;
+                                new_sext = (new_v >= INT32_MIN && new_v <= INT32_MAX);
+                            }
+                            break;
+                        case MI_RV32_MV:
+                            if (ins->ops[1].kind == MOP_PREG && !rv32_is_fp_preg(ins->ops[1].u.preg)) {
+                                uint32_t snum = rv32_reg_num(ins->ops[1].u.preg) & 31u;
+                                new_sext = sext32_known[snum];
+                                new_c    = const_known[snum];
+                                new_v    = const_val[snum];
+                            }
+                            break;
+                        case MI_RV32_ADD: case MI_RV32_ADDI: case MI_RV32_SUB:
+                        case MI_RV32_MUL: case MI_RV32_DIV:  case MI_RV32_DIVU:
+                        case MI_RV32_REM: case MI_RV32_REMU:
+                        case MI_RV32_SLL: case MI_RV32_SLLI:
+                        case MI_RV32_SRL: case MI_RV32_SRLI:
+                        case MI_RV32_SRA: case MI_RV32_SRAI:
+                            new_sext = (ins->width == 4u);
+                            break;
+                        case MI_RV32_LD:
+                            new_sext = (ins->width < 4u) || (ins->width == 4u && ins->is_signed);
+                            break;
+                        case MI_RV32_ANDI:
+                            if (ins->ops[2].kind == MOP_IMM && ins->ops[2].u.imm >= 0) {
+                                new_sext = true;
+                            } else if (ins->ops[1].kind == MOP_PREG && !rv32_is_fp_preg(ins->ops[1].u.preg)) {
+                                new_sext = sext32_known[rv32_reg_num(ins->ops[1].u.preg) & 31u];
+                            }
+                            break;
+                        case MI_RV32_ORI: case MI_RV32_XORI:
+                            if (ins->ops[1].kind == MOP_PREG && !rv32_is_fp_preg(ins->ops[1].u.preg)) {
+                                new_sext = sext32_known[rv32_reg_num(ins->ops[1].u.preg) & 31u];
+                            }
+                            break;
+                        case MI_RV32_AND: case MI_RV32_OR: case MI_RV32_XOR:
+                            if (ins->ops[1].kind == MOP_PREG && ins->ops[2].kind == MOP_PREG &&
+                                !rv32_is_fp_preg(ins->ops[1].u.preg) && !rv32_is_fp_preg(ins->ops[2].u.preg)) {
+                                new_sext = sext32_known[rv32_reg_num(ins->ops[1].u.preg) & 31u] &&
+                                           sext32_known[rv32_reg_num(ins->ops[2].u.preg) & 31u];
+                            }
+                            break;
+                        case MI_RV32_SLT: case MI_RV32_SLTI: case MI_RV32_SLTU: case MI_RV32_SLTIU:
+                        case MI_RV32_SEQZ: case MI_RV32_SNEZ:
+                        case MI_RV32_FEQ: case MI_RV32_FLT: case MI_RV32_FLE:
+                            new_sext = true;
+                            break;
+                        case MI_RV32_FCVT_W_F: case MI_RV32_FCVT_WU_F:
+                            new_sext = (ins->aux_width == 4u);
+                            break;
+                        default:
+                            break;
+                    }
+                    sext32_known[dnum] = new_sext;
+                    const_known[dnum]  = new_c;
+                    const_val[dnum]    = new_v;
+                }
+            }
+        }
+
+        /* Pass B: Immediate single-use MV forwarding (e.g. mv t4, sp; add a5, t4, a5 -> add a5, sp, a5). */
+        for (uint32_t j = 0u; j + 1u < blk->insts.len; ++j) {
+            MInst *m0 = &blk->insts.data[j];
+            if (m0->op != MI_RV32_MV || m0->op_count < 2u ||
+                m0->ops[0].kind != MOP_PREG || m0->ops[1].kind != MOP_PREG) continue;
+            MPReg rd = m0->ops[0].u.preg;
+            MPReg rs = m0->ops[1].u.preg;
+            if (rd == RV32_SP || rd == RV32_ZERO || rd == rs || rv32_is_fp_preg(rd)) continue;
+            /* Find next non-NOP instruction. */
+            uint32_t nj = j + 1u;
+            while (nj < blk->insts.len && blk->insts.data[nj].op == MI_NOP) nj++;
+            if (nj >= blk->insts.len) continue;
+            MInst *m1 = &blk->insts.data[nj];
+            if (m1->is_call || m1->op == MI_RV32_RET || m1->op == MI_RV32_SWITCH_TBL ||
+                m1->op == MI_RV32_ATOMIC_RMW || m1->op == MI_RV32_ATOMIC_CAS) continue;
+            bool m1_uses_rd = false;
+            bool m1_defs_rd = false;
+            for (uint32_t k = 0u; k < m1->op_count; ++k) {
+                if (m1->ops[k].kind == MOP_PREG && m1->ops[k].u.preg == rd) {
+                    if (m1->ops[k].is_use) m1_uses_rd = true;
+                    if (m1->ops[k].is_def) m1_defs_rd = true;
+                }
+            }
+            if (!m1_uses_rd) continue;
+            /* Only forward if rd is dead after m1 (either redefined by m1, or overwritten before read in blk,
+             * OR rd is a reserved scratch reg t4/t5/t6 which is never live across blocks). */
+            bool rd_dead_after = m1_defs_rd ||
+                (rd == RV32_SCRATCH_GP0 || rd == RV32_SCRATCH_GP1 || rd == RV32_SCRATCH_GP2);
+            if (!rd_dead_after) {
+                for (uint32_t k = nj + 1u; k < blk->insts.len; ++k) {
+                    const MInst *nk = &blk->insts.data[k];
+                    if (nk->op == MI_NOP) continue;
+                    if (nk->is_call || nk->op == MI_RV32_BCC || nk->op == MI_RV32_J ||
+                        nk->op == MI_RV32_RET || nk->op == MI_RV32_SWITCH_TBL ||
+                        nk->op == MI_RV32_ATOMIC_RMW || nk->op == MI_RV32_ATOMIC_CAS) break;
+                    bool reads = false, writes = false;
+                    for (uint32_t opi = 0u; opi < nk->op_count; ++opi) {
+                        if (nk->ops[opi].kind == MOP_PREG && nk->ops[opi].u.preg == rd) {
+                            if (nk->ops[opi].is_use) reads = true;
+                            if (nk->ops[opi].is_def) writes = true;
+                        }
+                    }
+                    if (reads) break;
+                    if (writes) { rd_dead_after = true; break; }
+                }
+            }
+            if (!rd_dead_after) continue;
+            /* If rd is scratch and not redefined by m1, verify no later inst in blk reads rd before write. */
+            if (!m1_defs_rd && (rd == RV32_SCRATCH_GP0 || rd == RV32_SCRATCH_GP1 || rd == RV32_SCRATCH_GP2)) {
+                bool later_read = false;
+                for (uint32_t k = nj + 1u; k < blk->insts.len; ++k) {
+                    const MInst *nk = &blk->insts.data[k];
+                    if (nk->op == MI_NOP) continue;
+                    bool reads = false, writes = false;
+                    for (uint32_t opi = 0u; opi < nk->op_count; ++opi) {
+                        if (nk->ops[opi].kind == MOP_PREG && nk->ops[opi].u.preg == rd) {
+                            if (nk->ops[opi].is_use) reads = true;
+                            if (nk->ops[opi].is_def) writes = true;
+                        }
+                    }
+                    if (reads) { later_read = true; break; }
+                    if (writes) break;
+                }
+                if (later_read) continue;
+            }
+            for (uint32_t k = 0u; k < m1->op_count; ++k) {
+                if (m1->ops[k].kind == MOP_PREG && m1->ops[k].is_use && !m1->ops[k].is_def &&
+                    m1->ops[k].u.preg == rd) {
+                    m1->ops[k].u.preg = rs;
+                }
+            }
+            m0->op = MI_NOP;
+        }
+
+        /* Pass C: Eliminate pure defs whose destination preg is overwritten before any read in this block. */
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            MInst *ins = &blk->insts.data[j];
+            if (ins->op != MI_RV32_LI && ins->op != MI_RV32_MV && ins->op != MI_RV32_FMV_RR &&
+                ins->op != MI_RV32_ADDI && ins->op != MI_RV32_ADD && ins->op != MI_RV32_SUB &&
+                ins->op != MI_RV32_SLLI && ins->op != MI_RV32_SRLI && ins->op != MI_RV32_SRAI &&
+                ins->op != MI_RV32_ANDI && ins->op != MI_RV32_ORI && ins->op != MI_RV32_XORI &&
+                ins->op != MI_RV32_AND && ins->op != MI_RV32_OR && ins->op != MI_RV32_XOR &&
+                ins->op != MI_RV32_SLT && ins->op != MI_RV32_SLTI &&
+                ins->op != MI_RV32_SLTU && ins->op != MI_RV32_SLTIU &&
+                ins->op != MI_RV32_SEQZ && ins->op != MI_RV32_SNEZ) continue;
+            if (ins->op_count < 2u || ins->ops[0].kind != MOP_PREG || !ins->ops[0].is_def) continue;
+            MPReg rd = ins->ops[0].u.preg;
+            if (rd == RV32_SP || rd == RV32_ZERO) continue;
+            bool overwritten = false;
+            for (uint32_t k = j + 1u; k < blk->insts.len; ++k) {
+                const MInst *ni = &blk->insts.data[k];
+                if (ni->op == MI_NOP) continue;
+                if (ni->is_call || ni->op == MI_RV32_BCC || ni->op == MI_RV32_J ||
+                    ni->op == MI_RV32_RET || ni->op == MI_RV32_SWITCH_TBL ||
+                    ni->op == MI_RV32_ATOMIC_RMW || ni->op == MI_RV32_ATOMIC_CAS) {
+                    break;
+                }
+                bool reads_rd = false, writes_rd = false;
+                for (uint32_t opi = 0u; opi < ni->op_count; ++opi) {
+                    if (ni->ops[opi].kind == MOP_PREG && ni->ops[opi].u.preg == rd) {
+                        if (ni->ops[opi].is_use) reads_rd = true;
+                        if (ni->ops[opi].is_def) writes_rd = true;
+                    }
+                }
+                if (reads_rd) break;
+                if (writes_rd) { overwritten = true; break; }
+            }
+            if (overwritten) ins->op = MI_NOP;
+        }
+
+        /* Compact MI_NOPs out of block so branch-inversion sees adjacent BCC + J. */
+        uint32_t wpos = 0u;
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            if (blk->insts.data[j].op != MI_NOP) {
+                blk->insts.data[wpos++] = blk->insts.data[j];
+            }
+        }
+        blk->insts.len = wpos;
+    }
+
+    /* Branch inversion: fallthrough to next_live block, or invert loop latches so hot backedge
+     * is taken directly by BCC (skipping unconditional J on every loop iteration). */
+    uint32_t *blk_redir = NULL;
+    bool     *blk_skip  = NULL;
+    pir_asm_build_blk_redir(mf, MI_RV32_J, &blk_redir, &blk_skip);
+    uint32_t nb = mf->blocks.len;
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (b > 0u && blk_skip[b]) continue;
+        MBlock *blk = &mf->blocks.data[b];
+        if (blk->insts.len < 2u) continue;
+        MInst *bcc = &blk->insts.data[blk->insts.len - 2u];
+        MInst *jmp = &blk->insts.data[blk->insts.len - 1u];
+        if (bcc->op != MI_RV32_BCC || jmp->op != MI_RV32_J ||
+            bcc->op_count < 4u || jmp->op_count < 1u) continue;
+        uint32_t t_raw = bcc->ops[3].u.block_id;
+        uint32_t f_raw = jmp->ops[0].u.block_id;
+        uint32_t rt = blk_redir[t_raw];
+        uint32_t rf = blk_redir[f_raw];
+        if (rt == rf) {
+            bcc->op = MI_NOP;
+            continue;
+        }
+        uint32_t next_live = b + 1u;
+        while (next_live < nb && blk_skip[next_live]) next_live++;
+        bool want_invert = false;
+        if (rt == next_live && rf != next_live) {
+            want_invert = true;
+        } else if (rt != next_live && rf != next_live &&
+                   ((rf <= b && rt > b) || (rf == b && rt != b))) {
+            want_invert = true;
+        }
+        if (want_invert) {
+            bcc->ops[2].u.cond     = pir_asm_invert_cond(bcc->ops[2].u.cond);
+            bcc->ops[3].u.block_id = f_raw;
+            jmp->ops[0].u.block_id = t_raw;
+        }
+    }
+    free(blk_redir);
+    free(blk_skip);
 
     return true;
 }

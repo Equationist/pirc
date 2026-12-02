@@ -51,8 +51,41 @@ static bool call_has_const_int_arg(const PirFunction *caller, const PirInst *cal
     return false;
 }
 
+static uint32_t inst_inline_cost(const PirFunction *callee, const PirInst *ins,
+                                 const PirTargetSpec *target) {
+    if (!target || target->caps.max_int_bits == 0u || target->caps.max_int_bits > 16u) {
+        return 1u;
+    }
+    /* On 8/16-bit MCUs, unlegalized >16-bit integer/float ops expand ~3x during legalization. */
+    uint32_t rc = pir_inst_result_count(ins);
+    for (uint32_t r = 0u; r < rc; ++r) {
+        PirValueId rv = pir_inst_result(ins, r);
+        if (rv < callee->values.len && callee->values.data[rv].type.kind == PIR_TYPE_SCALAR) {
+            PirScalarType st = callee->values.data[rv].type.u.scalar;
+            if (st == PIR_SCALAR_I32 || st == PIR_SCALAR_I64 || st == PIR_SCALAR_I128 ||
+                st == PIR_SCALAR_F32 || st == PIR_SCALAR_F64) {
+                return 3u;
+            }
+        }
+    }
+    for (uint32_t k = 0u; k < ins->operand_count; ++k) {
+        if (ins->operands[k].kind == PIR_OPER_VAL && ins->operands[k].u.val < callee->values.len) {
+            const PirType *ot = &callee->values.data[ins->operands[k].u.val].type;
+            if (ot->kind == PIR_TYPE_SCALAR) {
+                PirScalarType st = ot->u.scalar;
+                if (st == PIR_SCALAR_I32 || st == PIR_SCALAR_I64 || st == PIR_SCALAR_I128 ||
+                    st == PIR_SCALAR_F32 || st == PIR_SCALAR_F64) {
+                    return 3u;
+                }
+            }
+        }
+    }
+    return 1u;
+}
+
 static bool is_callee_inlineable(const PirModule *mod, const PirFunction *callee,
-                                 const PirCfg *ccfg, uint32_t total_calls_to_callee,
+                                 const PirCfg *ccfg, const PirTargetSpec *target,
+                                 uint32_t total_calls_to_callee,
                                  bool has_const_arg,
                                  uint32_t *out_inst_count, uint64_t *out_alloca_bytes,
                                  bool *out_has_call) {
@@ -60,7 +93,15 @@ static bool is_callee_inlineable(const PirModule *mod, const PirFunction *callee
     if (callee->linkage == PIR_LINK_WEAK) return false;
     if ((callee->attrs & (PIR_FATTR_NOINLINE | PIR_FATTR_NAKED | PIR_FATTR_RETURNS_TWICE)) != 0u) return false;
     if (callee->is_variadic) return false;
-    if (callee->cabi_ret.kind != PIR_CABI_RET_NONE) return false;
+    if (callee->cabi_ret.kind != PIR_CABI_RET_NONE) {
+        /* Void-returning multi_ret/sret callees (e.g. 16-bit i32 helpers like rotr32)
+         * pass their return buffer explicitly as param 0 and store into it before ret. */
+        if (pir_fn_ret_count(callee) != 0u || callee->param_count == 0u ||
+            callee->params[0].type.kind != PIR_TYPE_SCALAR ||
+            callee->params[0].type.u.scalar != PIR_SCALAR_PTR) {
+            return false;
+        }
+    }
     if (callee->blocks.len == 0u || ccfg->rpo_len == 0u) return false;
     if (callee->blocks.data[0].params.len != 0u) return false;
 
@@ -89,11 +130,11 @@ static bool is_callee_inlineable(const PirModule *mod, const PirFunction *callee
     for (uint32_t ri = 0u; ri < ccfg->rpo_len; ++ri) {
         PirBlockId cb = ccfg->rpo[ri];
         const PirBlock *blk = &callee->blocks.data[cb];
-        n_insts += blk->insts.len;
-        if (n_insts > max_insts) return false;
 
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const PirInst *ins = &callee->insts.data[blk->insts.data[j]];
+            n_insts += inst_inline_cost(callee, ins, target);
+            if (n_insts > max_insts) return false;
             if (ins->op == PIR_OP_ALLOCA_DYN || ins->op == PIR_OP_STACKSAVE ||
                 ins->op == PIR_OP_STACKRESTORE || ins->op == PIR_OP_VA_START) {
                 return false;
@@ -150,6 +191,24 @@ static bool call_site_matches_callee(const PirFunction *caller, const PirInst *c
                                      const PirFunction *callee) {
     if (call_ins->sig_id != PIR_INVALID_ID) return false;
     if (call_ins->operand_count != 1u + callee->param_count) return false;
+
+    if (callee->cabi_ret.kind != PIR_CABI_RET_NONE) {
+        /* Only inline multi_ret/sret callees when arg 0 is a fresh local alloca.ptr
+         * not aliased with any other call argument (guarantees alias-free return write). */
+        const PirOperand *rbuf = &call_ins->operands[1];
+        if (rbuf->kind != PIR_OPER_VAL || rbuf->u.val >= caller->values.len) return false;
+        PirInstId rdef = caller->values.data[rbuf->u.val].def_inst;
+        if (rdef == PIR_INVALID_ID || rdef >= caller->insts.len ||
+            caller->insts.data[rdef].op != PIR_OP_ALLOCA_PTR) {
+            return false;
+        }
+        for (uint32_t k = 2u; k < call_ins->operand_count; ++k) {
+            if (call_ins->operands[k].kind == PIR_OPER_VAL &&
+                call_ins->operands[k].u.val == rbuf->u.val) {
+                return false;
+            }
+        }
+    }
 
     uint32_t crc    = pir_fn_ret_count(callee);
     uint32_t got_rc = pir_inst_result_count(call_ins);
@@ -599,7 +658,6 @@ static uint32_t build_bottom_up_order(const PirModule *mod, uint32_t *order) {
 }
 
 void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
-    (void)target;
     uint32_t nfuncs = mod->funcs.len;
     if (nfuncs == 0u) return;
 
@@ -662,7 +720,7 @@ void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
                 uint64_t callee_alloca_bytes = 0u;
                 bool callee_has_call = false;
                 bool has_const_arg = call_has_const_int_arg(caller, ins);
-                bool ok = is_callee_inlineable(mod, callee, &ccfg, call_counts[cid],
+                bool ok = is_callee_inlineable(mod, callee, &ccfg, target, call_counts[cid],
                                                has_const_arg, &callee_insts,
                                                &callee_alloca_bytes, &callee_has_call);
                 if (ok && is_self_rec[fi] && callee_alloca_bytes > 0u) {

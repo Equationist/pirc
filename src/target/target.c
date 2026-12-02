@@ -45,6 +45,8 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
     out->caps.has_hw_bitrev     = (out->arch == PIR_ARCH_ARM64);
     out->abi_supports_byval_size =
         (out->arch == PIR_ARCH_I386 || out->arch == PIR_ARCH_MSP430 ||
+         out->arch == PIR_ARCH_PIC18 || out->arch == PIR_ARCH_PIC16 ||
+         out->arch == PIR_ARCH_I8051 ||
          out->arch == PIR_ARCH_M68K || out->arch == PIR_ARCH_MIPS32 ||
          out->arch == PIR_ARCH_MIPS64 || out->arch == PIR_ARCH_PPC64 ||
          (out->arch == PIR_ARCH_X86_64 && out->os != PIR_OS_WINDOWS));
@@ -308,6 +310,71 @@ static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out)
         out->caps.has_switch    = true;
         out->caps.has_hw_fp     = false; /* Soft-float legalization (f32->i32, f64->i64) */
         out->caps.has_hw_div    = false; /* Software 16-bit division helpers */
+        return true;
+    }
+    if (strcmp(triple, "pic18-unknown-elf") == 0 ||
+        strcmp(triple, "pic18f-unknown-elf") == 0 ||
+        strcmp(triple, "pic18-none-elf") == 0 ||
+        strcmp(triple, "pic18") == 0) {
+        out->arch               = PIR_ARCH_PIC18;
+        out->os                 = PIR_OS_BAREMETAL;
+        out->ptr_bytes          = 2u;
+        out->is_big_endian      = false;
+        out->va_list_size       = 2u;
+        out->va_list_align      = 2u;
+        out->caps.max_simd_bits = 0u;
+        out->caps.max_int_bits  = 16u;
+        out->caps.has_mul_wide  = true;  /* Single-cycle 8x8->16 MULWF builds 16x16->32 mul_wide */
+        out->caps.has_add_carry = false;
+        out->caps.has_ovf_ops   = false;
+        out->caps.has_bitops    = false;
+        out->caps.has_switch    = true;
+        out->caps.has_hw_fp     = false; /* Soft-float legalization (f32->i32, f64->i64) */
+        out->caps.has_hw_div    = false; /* Software 16-bit division helpers */
+        return true;
+    }
+    if (strcmp(triple, "pic16-unknown-elf") == 0 ||
+        strcmp(triple, "pic16f-unknown-elf") == 0 ||
+        strcmp(triple, "pic16-none-elf") == 0 ||
+        strcmp(triple, "pic16") == 0) {
+        out->arch               = PIR_ARCH_PIC16;
+        out->os                 = PIR_OS_BAREMETAL;
+        out->ptr_bytes          = 2u;
+        out->is_big_endian      = false;
+        out->va_list_size       = 2u;
+        out->va_list_align      = 2u;
+        out->caps.max_simd_bits = 0u;
+        out->caps.max_int_bits  = 16u;
+        out->caps.has_mul_wide  = false; /* Enhanced Mid-Range PIC16F1xxx has no HW multiplier */
+        out->caps.has_add_carry = false;
+        out->caps.has_ovf_ops   = false;
+        out->caps.has_bitops    = false;
+        out->caps.has_switch    = true;
+        out->caps.has_hw_fp     = false; /* Soft-float legalization (f32->i32, f64->i64) */
+        out->caps.has_hw_div    = false; /* Software 16-bit division helpers */
+        return true;
+    }
+    if (strcmp(triple, "i8051-unknown-elf") == 0 ||
+        strcmp(triple, "mcs51-unknown-elf") == 0 ||
+        strcmp(triple, "8051-unknown-elf") == 0 ||
+        strcmp(triple, "i8051") == 0 ||
+        strcmp(triple, "mcs51") == 0 ||
+        strcmp(triple, "8051") == 0) {
+        out->arch               = PIR_ARCH_I8051;
+        out->os                 = PIR_OS_BAREMETAL;
+        out->ptr_bytes          = 2u;
+        out->is_big_endian      = false;
+        out->va_list_size       = 2u;
+        out->va_list_align      = 2u;
+        out->caps.max_simd_bits = 0u;
+        out->caps.max_int_bits  = 16u;
+        out->caps.has_mul_wide  = true;  /* Hardware 8x8->16 MUL AB builds 16x16->32 mul_wide */
+        out->caps.has_add_carry = false;
+        out->caps.has_ovf_ops   = false;
+        out->caps.has_bitops    = false;
+        out->caps.has_switch    = true;
+        out->caps.has_hw_fp     = false; /* Soft-float legalization (f32->i32, f64->i64) */
+        out->caps.has_hw_div    = false; /* Software 16-bit division helpers (using 8-bit DIV AB fast path) */
         return true;
     }
     if (strcmp(triple, "m68k-unknown-elf") == 0 ||
@@ -948,6 +1015,12 @@ bool pir_abi_classify_param(const PirModule *mod, const PirTargetSpec *target,
     if (target->arch == PIR_ARCH_XTENSA) {
         return pir_abi_xtensa_param(mod, target, pd, st, out);
     }
+    if (target->arch == PIR_ARCH_PIC18 || target->arch == PIR_ARCH_PIC16) {
+        return pir_abi_pic_param(mod, target, pd, st, out);
+    }
+    if (target->arch == PIR_ARCH_I8051) {
+        return pir_abi_i8051_param(mod, target, pd, st, out);
+    }
     return false;
 }
 
@@ -1009,6 +1082,12 @@ bool pir_abi_classify_retbuf(const PirModule *mod, const PirTargetSpec *target,
     if (target->arch == PIR_ARCH_XTENSA) {
         return pir_abi_xtensa_retbuf(mod, target, agg_ty, out);
     }
+    if (target->arch == PIR_ARCH_PIC18 || target->arch == PIR_ARCH_PIC16) {
+        return pir_abi_pic_retbuf(mod, target, agg_ty, out);
+    }
+    if (target->arch == PIR_ARCH_I8051) {
+        return pir_abi_i8051_retbuf(mod, target, agg_ty, out);
+    }
     return false;
 }
 
@@ -1016,8 +1095,11 @@ uint32_t pir_target_max_native_alloca_align(const PirTargetSpec *target) {
     if (!target) return 16u;
     switch (target->arch) {
         case PIR_ARCH_AVR:      return 1u;
-        case PIR_ARCH_MSP430:   return 2u;
+        case PIR_ARCH_MSP430:
+        case PIR_ARCH_I8051:    return 2u;
         case PIR_ARCH_M68K:     return 4u;
+        case PIR_ARCH_PIC18:
+        case PIR_ARCH_PIC16:
         case PIR_ARCH_THUMB2:
         case PIR_ARCH_THUMB1:
         case PIR_ARCH_ARM32:

@@ -2351,6 +2351,22 @@ void init_macros(void) {
     } else if (strncmp(t, "wasm32", 6) == 0) {
       define_macro("__wasm32__", "1");
     }
+  } else if (is_ip16_pir_target()) {
+    const char *t = opt_pir_target;
+    define_macro("__LITTLE_ENDIAN__", "1");
+    if (strncmp(t, "avr", 3) == 0) {
+      define_macro("__AVR__", "1");
+      define_macro("__AVR", "1");
+    } else if (strncmp(t, "msp430", 6) == 0) {
+      define_macro("__MSP430__", "1");
+    } else if (strncmp(t, "pic16", 5) == 0) {
+      define_macro("__PIC16__", "1");
+    } else if (strncmp(t, "pic18", 5) == 0) {
+      define_macro("__PIC18__", "1");
+    } else if (strncmp(t, "i8051", 5) == 0 || strncmp(t, "mcs51", 5) == 0 ||
+               strncmp(t, "8051", 4) == 0) {
+      define_macro("__MCS51__", "1");
+    }
   } else {
     define_macro("__aarch64__", "1");
     define_macro("__arm64__", "1");
@@ -2749,6 +2765,7 @@ Token *prepare_parse(Token *tok) {
   {
     Token *cur;
     bool is_arm64_linux = !is_x64_pir_target() && !is_ilp32_pir_target() &&
+                          !is_ip16_pir_target() &&
                           opt_pir_target && strstr(opt_pir_target, "linux") != NULL;
     const char *builtins_src = is_x64_pir_target()
       ? "typedef struct { unsigned int gp_offset; unsigned int fp_offset; void *overflow_arg_area; void *reg_save_area; } __builtin_va_list[1];"

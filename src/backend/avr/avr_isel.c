@@ -23,6 +23,8 @@
 typedef enum {
     AVR_SYNTH_NONE = 0,
     AVR_SYNTH_CMP,
+    AVR_SYNTH_FSHR16I,
+    AVR_SYNTH_ADD_CY,
     AVR_SYNTH_PROMO_LOAD,
     AVR_SYNTH_PROMO_STORE
 } AvrSynthKind;
@@ -31,8 +33,11 @@ typedef struct {
     AvrSynthKind kind;
     PirOperand   op0;
     PirOperand   op1;
+    PirOperand   op2;
     MCond        cc;
+    uint16_t     imm;
     uint8_t      width;
+    bool         is_sub;
     uint32_t     promo_id;
 } AvrSynthInfo;
 
@@ -77,6 +82,8 @@ static uint8_t avr_val_width(PirType ty) {
     if (ty.kind == PIR_TYPE_SCALAR && ty.u.scalar == PIR_SCALAR_I8) return 1u;
     return 2u;
 }
+
+static bool avr_try_eval_const16(const AvrISelCtx *c, const PirOperand *op, uint16_t *out_val);
 
 static void emit(AvrISelCtx *c, MInst ins) {
     mblock_push(&c->mf->blocks.data[c->cur_mblk], ins);
@@ -976,6 +983,69 @@ static void avr_analyze_fusion(AvrISelCtx *c) {
                 c->inst_synth[iid].op1   = op_b;
                 continue;
             }
+            /* Match 16-bit funnel shift right: or.i16(shr.i16(a, k), shl.i16(b, 16-k)). */
+            if (inst->op == PIR_OP_OR && avr_val_width(inst->ty) == 2u &&
+                inst->operands[0].kind == PIR_OPER_VAL &&
+                inst->operands[1].kind == PIR_OPER_VAL) {
+                PirInstId d0 = c->val_def_inst[inst->operands[0].u.val];
+                PirInstId d1 = c->val_def_inst[inst->operands[1].u.val];
+                if (d0 != PIR_INVALID_ID && d1 != PIR_INVALID_ID &&
+                    !c->inst_fused[d0] && !c->inst_fused[d1] &&
+                    c->inst_synth[d0].kind == AVR_SYNTH_NONE &&
+                    c->inst_synth[d1].kind == AVR_SYNTH_NONE) {
+                    const PirInst *i0 = &fn->insts.data[d0];
+                    const PirInst *i1 = &fn->insts.data[d1];
+                    const PirInst *shr_i = NULL, *shl_i = NULL;
+                    if (i0->op == PIR_OP_SHR && i1->op == PIR_OP_SHL) { shr_i = i0; shl_i = i1; }
+                    else if (i0->op == PIR_OP_SHL && i1->op == PIR_OP_SHR) { shl_i = i0; shr_i = i1; }
+                    if (shr_i && shl_i &&
+                        avr_val_width(shr_i->ty) == 2u && avr_val_width(shl_i->ty) == 2u &&
+                        (shr_i->flags & PIR_FLAG_TRAP) == 0u && (shl_i->flags & PIR_FLAG_TRAP) == 0u) {
+                        uint16_t kr = 0u, kl = 0u;
+                        if (avr_try_eval_const16(c, &shr_i->operands[1], &kr) &&
+                            avr_try_eval_const16(c, &shl_i->operands[1], &kl)) {
+                            kr &= 15u; kl &= 15u;
+                            if (kr >= 1u && kr <= 15u && kr + kl == 16u) {
+                                c->inst_synth[iid].kind = AVR_SYNTH_FSHR16I;
+                                c->inst_synth[iid].op0  = shl_i->operands[0]; /* hi (b) */
+                                c->inst_synth[iid].op1  = shr_i->operands[0]; /* lo (a) */
+                                c->inst_synth[iid].imm  = kr;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            /* Match 32-bit carry/borrow add/sub: add/sub.i16(h0, zext.i16(cmp_lt_u.i16(ca, cb))). */
+            if ((inst->op == PIR_OP_ADD || inst->op == PIR_OP_SUB) &&
+                avr_val_width(inst->ty) == 2u &&
+                (inst->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) == 0u) {
+                bool is_sub = (inst->op == PIR_OP_SUB);
+                for (uint32_t ci = 0u; ci < (is_sub ? 1u : 2u); ++ci) {
+                    uint32_t cy_idx = is_sub ? 1u : (1u - ci);
+                    if (inst->operands[cy_idx].kind != PIR_OPER_VAL) continue;
+                    PirInstId zid = c->val_def_inst[inst->operands[cy_idx].u.val];
+                    if (zid == PIR_INVALID_ID || c->inst_fused[zid] ||
+                        c->inst_synth[zid].kind != AVR_SYNTH_NONE) continue;
+                    const PirInst *zi = &fn->insts.data[zid];
+                    if (zi->op != PIR_OP_ZEXT || zi->operand_count != 1u ||
+                        zi->operands[0].kind != PIR_OPER_VAL ||
+                        avr_val_width(zi->operands[0].type) != 1u) continue;
+                    PirInstId cid = c->val_def_inst[zi->operands[0].u.val];
+                    if (cid == PIR_INVALID_ID || c->inst_fused[cid] ||
+                        c->inst_synth[cid].kind != AVR_SYNTH_NONE) continue;
+                    const PirInst *cmpi = &fn->insts.data[cid];
+                    if (cmpi->op == PIR_OP_CMP_LT_U && avr_val_width(cmpi->ty) == 2u) {
+                        c->inst_synth[iid].kind   = AVR_SYNTH_ADD_CY;
+                        c->inst_synth[iid].op0    = inst->operands[1u - cy_idx];
+                        c->inst_synth[iid].op1    = cmpi->operands[0];
+                        c->inst_synth[iid].op2    = cmpi->operands[1];
+                        c->inst_synth[iid].is_sub = is_sub;
+                        break;
+                    }
+                }
+                if (c->inst_synth[iid].kind == AVR_SYNTH_ADD_CY) continue;
+            }
             if ((inst->op == PIR_OP_CMP_EQ || inst->op == PIR_OP_CMP_NE) &&
                 avr_val_width(inst->ty) == 1u &&
                 inst->operands[0].kind == PIR_OPER_VAL &&
@@ -1124,9 +1194,13 @@ static void avr_analyze_fusion(AvrISelCtx *c) {
             const AvrSynthInfo *si = &c->inst_synth[iid];
             if (si->kind == AVR_SYNTH_PROMO_STORE) {
                 if (si->op0.kind == PIR_OPER_VAL && si->op0.u.val < nv) rem_uses[si->op0.u.val]++;
-            } else if (si->kind == AVR_SYNTH_CMP) {
+            } else if (si->kind == AVR_SYNTH_CMP || si->kind == AVR_SYNTH_FSHR16I) {
                 if (si->op0.kind == PIR_OPER_VAL && si->op0.u.val < nv) rem_uses[si->op0.u.val]++;
                 if (si->op1.kind == PIR_OPER_VAL && si->op1.u.val < nv) rem_uses[si->op1.u.val]++;
+            } else if (si->kind == AVR_SYNTH_ADD_CY) {
+                if (si->op0.kind == PIR_OPER_VAL && si->op0.u.val < nv) rem_uses[si->op0.u.val]++;
+                if (si->op1.kind == PIR_OPER_VAL && si->op1.u.val < nv) rem_uses[si->op1.u.val]++;
+                if (si->op2.kind == PIR_OPER_VAL && si->op2.u.val < nv) rem_uses[si->op2.u.val]++;
             } else if (si->kind == AVR_SYNTH_PROMO_LOAD) {
                 /* no PIR operand uses */
             } else if (c->is_fusion_root[iid] && inst->op == PIR_OP_BR) {
@@ -1200,9 +1274,13 @@ static void avr_analyze_fusion(AvrISelCtx *c) {
                 if (rem_uses[inst->results[0]] != 0u) continue;
                 c->inst_fused[iid] = 1u;
                 dce_changed = true;
-                if (si->kind == AVR_SYNTH_CMP) {
+                if (si->kind == AVR_SYNTH_CMP || si->kind == AVR_SYNTH_FSHR16I) {
                     if (si->op0.kind == PIR_OPER_VAL && rem_uses[si->op0.u.val] > 0u) rem_uses[si->op0.u.val]--;
                     if (si->op1.kind == PIR_OPER_VAL && rem_uses[si->op1.u.val] > 0u) rem_uses[si->op1.u.val]--;
+                } else if (si->kind == AVR_SYNTH_ADD_CY) {
+                    if (si->op0.kind == PIR_OPER_VAL && rem_uses[si->op0.u.val] > 0u) rem_uses[si->op0.u.val]--;
+                    if (si->op1.kind == PIR_OPER_VAL && rem_uses[si->op1.u.val] > 0u) rem_uses[si->op1.u.val]--;
+                    if (si->op2.kind == PIR_OPER_VAL && rem_uses[si->op2.u.val] > 0u) rem_uses[si->op2.u.val]--;
                 } else {
                     for (uint32_t k = 0u; k < inst->operand_count; ++k) {
                         if (inst->operands[k].kind == PIR_OPER_VAL && rem_uses[inst->operands[k].u.val] > 0u) {
@@ -1794,6 +1872,26 @@ static void isel_inst(AvrISelCtx *c, PirInstId iid, const PirInst *inst) {
             case AVR_SYNTH_CMP: {
                 MVReg dst = c->val_vreg[inst->results[0]];
                 avr_emit_cmp_set(c, dst, si->width, si->cc, &si->op0, &si->op1, loc);
+                return;
+            }
+            case AVR_SYNTH_FSHR16I: {
+                MVReg dst = c->val_vreg[inst->results[0]];
+                MVReg b_hi = mat_op(c, &si->op0, loc);
+                MVReg a_lo = mat_op(c, &si->op1, loc);
+                emit(c, minst_make_4(MI_AVR_FSHR16I, 2u, loc,
+                    mop_vreg_def(dst), mop_vreg_use(b_hi), mop_vreg_use(a_lo),
+                    mop_imm((int64_t)si->imm)));
+                return;
+            }
+            case AVR_SYNTH_ADD_CY: {
+                MVReg dst = c->val_vreg[inst->results[0]];
+                MVReg h0  = mat_op(c, &si->op0, loc);
+                MVReg ca  = mat_op(c, &si->op1, loc);
+                MVReg cb  = mat_op(c, &si->op2, loc);
+                MInst ins = minst_make_4(MI_AVR_ADD_CY, 2u, loc,
+                    mop_vreg_def(dst), mop_vreg_use(h0), mop_vreg_use(ca), mop_vreg_use(cb));
+                ins.is_signed = si->is_sub;
+                emit(c, ins);
                 return;
             }
             case AVR_SYNTH_PROMO_LOAD: {

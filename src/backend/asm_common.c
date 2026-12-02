@@ -236,6 +236,9 @@ static void emit_elf_section_directive(FILE *out, const PirModule *mod,
     const char *tp = is_arm ? "%" : "@";
     bool no_elf_tls = (target && (target->arch == PIR_ARCH_AVR ||
                                   target->arch == PIR_ARCH_MSP430 ||
+                                  target->arch == PIR_ARCH_PIC18 ||
+                                  target->arch == PIR_ARCH_PIC16 ||
+                                  target->arch == PIR_ARCH_I8051 ||
                                   (target->arch == PIR_ARCH_M68K && target->os == PIR_OS_BAREMETAL) ||
                                   ((target->arch == PIR_ARCH_SPARC32 || target->arch == PIR_ARCH_SPARC64 ||
                                     target->arch == PIR_ARCH_MIPS32 || target->arch == PIR_ARCH_MIPS64 ||
@@ -1558,6 +1561,9 @@ static const PirBackendDesc PIR_BACKENDS[] = {
     { PIR_ARCH_THUMB1,      pir_thumb2_isel_func,  pir_thumb2_frame_lower,  pir_thumb1_asm_emitter_init      },
     { PIR_ARCH_ARM32,       pir_thumb2_isel_func,  pir_thumb2_frame_lower,  pir_arm32_asm_emitter_init       },
     { PIR_ARCH_XTENSA,      pir_xtensa_isel_func,  pir_xtensa_frame_lower,  pir_xtensa_asm_emitter_init      },
+    { PIR_ARCH_PIC18,       pir_pic_isel_func,     pir_pic_frame_lower,     pir_pic18_asm_emitter_init       },
+    { PIR_ARCH_PIC16,       pir_pic_isel_func,     pir_pic_frame_lower,     pir_pic16_asm_emitter_init       },
+    { PIR_ARCH_I8051,       pir_i8051_isel_func,   pir_i8051_frame_lower,   pir_i8051_asm_emitter_init       },
 };
 
 static const PirBackendDesc *find_backend_desc(PirArch arch) {

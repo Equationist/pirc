@@ -190,11 +190,17 @@ static bool lower_exceptions_shadow_stack(PirModule *mod, const PirTargetSpec *t
         if (fn_needs_frame) {
             /* Prepend one frame slot { prev: ptr, exn: ptr, jmp_buf } to blocks[0]. */
             uint64_t jb_sz = (target->arch == PIR_ARCH_AVR) ? 32u
-                           : (target->arch == PIR_ARCH_MSP430) ? 24u : 384u;
+                           : (target->arch == PIR_ARCH_MSP430 ||
+                              target->arch == PIR_ARCH_PIC18 ||
+                              target->arch == PIR_ARCH_PIC16 ||
+                              target->arch == PIR_ARCH_I8051) ? 24u : 384u;
             PirInst al = pir_make_inst(PIR_OP_ALLOCA_PTR, tptr, fn->src_line, 0u);
             al.imm_u64    = 2u * pb + jb_sz;
             al.align      = (target->arch == PIR_ARCH_AVR) ? 1u
-                          : (target->arch == PIR_ARCH_MSP430) ? 2u : 16u;
+                          : (target->arch == PIR_ARCH_MSP430 ||
+                             target->arch == PIR_ARCH_PIC18 ||
+                             target->arch == PIR_ARCH_PIC16 ||
+                             target->arch == PIR_ARCH_I8051) ? 2u : 16u;
             al.results[0] = pir_fn_new_val(mod, fn, "exc_fr", tptr, 0u, PIR_INVALID_ID, 0u);
             PirInstId aid = pir_fn_append_inst(fn, NULL, al);
             exc_frame     = al.results[0];

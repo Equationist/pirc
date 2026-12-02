@@ -75,7 +75,7 @@ static void emit_load_src(FILE *out, MPReg base, int16_t disp) {
 static bool msp_can_short_jump(const MspAsmCtx *ctx, uint32_t tgt_blk) {
     if (!ctx->blk_off) return false;
     uint32_t dist;
-    if (tgt_blk >= ctx->cur_blk) {
+    if (tgt_blk > ctx->cur_blk) {
         dist = ctx->blk_off[tgt_blk] - ctx->blk_off[ctx->cur_blk];
     } else {
         dist = ctx->blk_off[ctx->cur_blk + 1u] - ctx->blk_off[tgt_blk];
@@ -581,6 +581,96 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             return;
         }
 
+        case MI_AVR_FSHR16I: {
+            /* d = (a >> k) | (b << (16 - k)), with ops[1]=b (hi), ops[2]=a (lo), ops[3]=k (1..15). */
+            MPReg d = ins->ops[0].u.preg, b = ins->ops[1].u.preg, a = ins->ops[2].u.preg;
+            uint32_t k = (uint32_t)ins->ops[3].u.imm & 15u;
+            if (k == 8u && d == a && d == b) {
+                fprintf(out, "\tswpb %s\n", rname(d));
+                return;
+            }
+            MPReg t = pick_tmp(d, a, b);
+            bool save_t = (t == MREG_NONE);
+            if (save_t) {
+                t = MSP_R12;
+                fprintf(out, "\tpush r12\n");
+            }
+            if (k == 8u) {
+                fprintf(out, "\tmov.b %s, %s\n\tswpb %s\n", rname(b), rname(t), rname(t));
+                if (d != a) fprintf(out, "\tmov %s, %s\n", rname(a), rname(d));
+                fprintf(out, "\tswpb %s\n\tmov.b %s, %s\n\tbis %s, %s\n",
+                        rname(d), rname(d), rname(d), rname(t), rname(d));
+            } else if (k >= 1u && k <= 4u) {
+                fprintf(out, "\tmov %s, %s\n", rname(b), rname(t));
+                if (d != a) fprintf(out, "\tmov %s, %s\n", rname(a), rname(d));
+                for (uint32_t i = 0u; i < k; ++i) {
+                    fprintf(out, "\trrc %s\n\trrc %s\n", rname(t), rname(d));
+                }
+            } else if (k >= 12u && k <= 15u) {
+                uint32_t s = 16u - k;
+                fprintf(out, "\tmov %s, %s\n", rname(a), rname(t));
+                if (d != b) fprintf(out, "\tmov %s, %s\n", rname(b), rname(d));
+                for (uint32_t i = 0u; i < s; ++i) {
+                    fprintf(out, "\trla %s\n\trlc %s\n", rname(t), rname(d));
+                }
+            } else if (k >= 5u && k <= 7u) {
+                uint32_t s = 8u - k;
+                if (d == a && d == b) {
+                    fprintf(out, "\tmov %s, %s\n\tswpb %s\n\tswpb %s\n",
+                            rname(a), rname(t), rname(t), rname(d));
+                } else {
+                    bool push_a = (d == a);
+                    if (push_a) fprintf(out, "\tpush %s\n", rname(d));
+                    fprintf(out, "\tmov.b %s, %s\n\tswpb %s\n", rname(b), rname(t), rname(t));
+                    if (d != a) fprintf(out, "\tmov %s, %s\n", rname(a), rname(d));
+                    fprintf(out, "\tswpb %s\n\tmov.b %s, %s\n\tbis %s, %s\n",
+                            rname(d), rname(d), rname(d), rname(t), rname(d));
+                    if (push_a) fprintf(out, "\tpop %s\n\tswpb %s\n", rname(t), rname(t));
+                    else        fprintf(out, "\tmov %s, %s\n\tswpb %s\n", rname(a), rname(t), rname(t));
+                }
+                for (uint32_t i = 0u; i < s; ++i) {
+                    fprintf(out, "\trla %s\n\trlc %s\n", rname(t), rname(d));
+                }
+            } else {
+                /* 9 <= k <= 11 */
+                uint32_t r = k - 8u;
+                if (d == a && d == b) {
+                    fprintf(out, "\tmov %s, %s\n\tswpb %s\n\tswpb %s\n",
+                            rname(b), rname(t), rname(t), rname(d));
+                } else {
+                    bool push_b = (d == b);
+                    if (push_b) fprintf(out, "\tpush %s\n", rname(d));
+                    fprintf(out, "\tmov.b %s, %s\n\tswpb %s\n", rname(b), rname(t), rname(t));
+                    if (d != a) fprintf(out, "\tmov %s, %s\n", rname(a), rname(d));
+                    fprintf(out, "\tswpb %s\n\tmov.b %s, %s\n\tbis %s, %s\n",
+                            rname(d), rname(d), rname(d), rname(t), rname(d));
+                    if (push_b) fprintf(out, "\tpop %s\n\tswpb %s\n", rname(t), rname(t));
+                    else        fprintf(out, "\tmov %s, %s\n\tswpb %s\n", rname(b), rname(t), rname(t));
+                }
+                for (uint32_t i = 0u; i < r; ++i) {
+                    fprintf(out, "\trrc %s\n\trrc %s\n", rname(t), rname(d));
+                }
+            }
+            if (save_t) fprintf(out, "\tpop r12\n");
+            return;
+        }
+
+        case MI_AVR_ADD_CY: {
+            MPReg d = ins->ops[0].u.preg, h0 = ins->ops[1].u.preg;
+            MPReg ca = ins->ops[2].u.preg, cb = ins->ops[3].u.preg;
+            fprintf(out, "\tcmp %s, %s\n", rname(cb), rname(ca));
+            if (d != h0) fprintf(out, "\tmov %s, %s\n", rname(h0), rname(d));
+            if (ins->is_signed) {
+                /* subc #0, d computes d - (1 - C) = d - (ca <u cb) in 1 cycle! */
+                fprintf(out, "\tsubc #0, %s\n", rname(d));
+            } else {
+                uint32_t seq = ctx->local_seq++;
+                fprintf(out, "\tjhs %sacy_%u\n\tinc %s\n%sacy_%u:\n",
+                        lp, seq, rname(d), lp, seq);
+            }
+            return;
+        }
+
         case MI_AVR_SEXT8: {
             MPReg d = ins->ops[0].u.preg, a = ins->ops[1].u.preg;
             if (d != a) fprintf(out, "\tmov %s, %s\n", rname(a), rname(d));
@@ -869,6 +959,8 @@ static uint32_t msp_est_inst_bytes(const MFunc *mf, const MInst *ins) {
         case MI_AVR_SHL:
         case MI_AVR_SHR:
         case MI_AVR_SAR:         return 20u;
+        case MI_AVR_FSHR16I:     return 36u;
+        case MI_AVR_ADD_CY:      return 8u;
         case MI_AVR_MUL:
         case MI_AVR_ATOMIC_CAS:  return 24u;
         case MI_AVR_ATOMIC_RMW:  return 28u;
@@ -1129,6 +1221,70 @@ static bool msp_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
             uint32_t k = j + 1u;
             while (k < n && (blk->insts.data[k].op == MI_NOP || (skip_last_jmp && k == last_idx))) k++;
             const MInst *nxt = (k < n) ? &blk->insts.data[k] : NULL;
+
+            /* Peephole 0: 32-bit ADD/SUB carry-chain fusion:
+             *   i0: d_lo = add/sub(a_lo, b_lo)
+             *   i1: h0   = add/sub(a_hi, b_hi)
+             *   i2: d_hi = add_cy(h0, ca, cb)  (with d_hi == h0 or h0 dead after i2)
+             * -> native 2-cycle add+addc / sub+subc! */
+            if (nxt && (ins->op == MI_AVR_ADD || ins->op == MI_AVR_SUB) && nxt->op == ins->op) {
+                uint32_t k2 = k + 1u;
+                while (k2 < n && (blk->insts.data[k2].op == MI_NOP || (skip_last_jmp && k2 == last_idx))) k2++;
+                if (k2 < n && blk->insts.data[k2].op == MI_AVR_ADD_CY) {
+                    const MInst *i2 = &blk->insts.data[k2];
+                    MPReg d_lo = ins->ops[0].u.preg, a_lo = ins->ops[1].u.preg, b_lo = ins->ops[2].u.preg;
+                    MPReg h0   = nxt->ops[0].u.preg, a_hi = nxt->ops[1].u.preg, b_hi = nxt->ops[2].u.preg;
+                    MPReg d_hi = i2->ops[0].u.preg,  h0_2 = i2->ops[1].u.preg;
+                    MPReg ca   = i2->ops[2].u.preg,  cb   = i2->ops[3].u.preg;
+                    bool h0_ok = (d_hi == h0) ||
+                                 ((live_after[k2] & (uint16_t)(1u << ((uint32_t)h0 & 15u))) == 0u);
+                    if (ins->op == MI_AVR_ADD && !i2->is_signed && h0_2 == h0 && h0_ok &&
+                        ca == d_lo && (cb == a_lo || cb == b_lo) && cb != d_lo &&
+                        d_lo != a_hi && d_lo != b_hi && d_hi != d_lo) {
+                        if (d_lo == a_lo) {
+                            fprintf(out, "\tadd %s, %s\n", rname(b_lo), rname(d_lo));
+                        } else if (d_lo == b_lo) {
+                            fprintf(out, "\tadd %s, %s\n", rname(a_lo), rname(d_lo));
+                        } else {
+                            fprintf(out, "\tmov %s, %s\n\tadd %s, %s\n",
+                                    rname(a_lo), rname(d_lo), rname(b_lo), rname(d_lo));
+                        }
+                        if (d_hi == a_hi) {
+                            fprintf(out, "\taddc %s, %s\n", rname(b_hi), rname(d_hi));
+                        } else if (d_hi == b_hi) {
+                            fprintf(out, "\taddc %s, %s\n", rname(a_hi), rname(d_hi));
+                        } else {
+                            fprintf(out, "\tmov %s, %s\n\taddc %s, %s\n",
+                                    rname(a_hi), rname(d_hi), rname(b_hi), rname(d_hi));
+                        }
+                        j = k2;
+                        continue;
+                    }
+                    if (ins->op == MI_AVR_SUB && i2->is_signed && h0_2 == h0 && h0_ok &&
+                        ca == a_lo && cb == b_lo && a_lo != b_lo && d_lo != b_lo &&
+                        d_lo != a_hi && d_lo != b_hi && d_hi != d_lo) {
+                        MPReg sub_t = (d_hi == b_hi && d_hi != a_hi) ? pick_tmp(d_hi, a_hi, MREG_NONE) : MSP_R11;
+                        if (sub_t != MREG_NONE) {
+                            if (d_lo != a_lo) {
+                                fprintf(out, "\tmov %s, %s\n", rname(a_lo), rname(d_lo));
+                            }
+                            fprintf(out, "\tsub %s, %s\n", rname(b_lo), rname(d_lo));
+                            if (d_hi == a_hi) {
+                                fprintf(out, "\tsubc %s, %s\n", rname(b_hi), rname(d_hi));
+                            } else if (d_hi != b_hi) {
+                                fprintf(out, "\tmov %s, %s\n\tsubc %s, %s\n",
+                                        rname(a_hi), rname(d_hi), rname(b_hi), rname(d_hi));
+                            } else {
+                                fprintf(out, "\tmov %s, %s\n\tmov %s, %s\n\tsubc %s, %s\n",
+                                        rname(d_hi), rname(sub_t), rname(a_hi), rname(d_hi),
+                                        rname(sub_t), rname(d_hi));
+                            }
+                            j = k2;
+                            continue;
+                        }
+                    }
+                }
+            }
 
             /* Peephole 1: LD(w=2, aligned, rT, disp(rB)) + ALU(rD, ...) with rT dead:
              *   - if rD == other: fold memory directly into Format I ALU src (`op disp(rB), rD`)!
