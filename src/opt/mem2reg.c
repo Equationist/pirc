@@ -64,48 +64,12 @@ static PirValueId get_or_make_zero(RenameCtx *ctx, uint32_t s) {
     }
     PirType ty = ctx->slots[s].slot_type;
     uint32_t ln = ctx->fn->blocks.data[0].src_line;
-    PirValueId zv;
-    if (ty.kind == PIR_TYPE_VECTOR) {
-        PirType ety = pir_type_scalar(pir_vec_elem_scalar(ty.u.vec));
-        PirValueId sv = pir_fn_new_val(ctx->mod, ctx->fn, "m2r_ez", ety, 0u, PIR_INVALID_ID, 0u);
-        PirInst ci = pir_make_inst(PIR_OP_CONST, ety, ln, 0u);
-        ci.operands = pir_alloc_ops(ctx->mod, 1u);
-        ci.operand_count = 1u;
-        if (pir_type_is_float(ety)) {
-            ci.operands[0] = pir_op_imm_f(0u, ety);
-        } else {
-            ci.operands[0] = pir_op_imm_i(0u, false, ety);
-        }
-        ci.results[0] = sv;
-        PirInstId cid0 = pir_fn_append_inst(ctx->fn, NULL, ci);
-        PIR_VEC_PUSH(&ctx->entry_zeros, cid0);
-
-        zv = pir_fn_new_val(ctx->mod, ctx->fn, "m2r_z", ty, 0u, PIR_INVALID_ID, 0u);
-        PirInst sp = pir_make_inst(PIR_OP_SPLAT, ty, ln, 0u);
-        sp.operands = pir_alloc_ops(ctx->mod, 1u);
-        sp.operand_count = 1u;
-        sp.operands[0] = pir_op_val(sv, ety);
-        sp.results[0] = zv;
-        PirInstId cid1 = pir_fn_append_inst(ctx->fn, NULL, sp);
-        PIR_VEC_PUSH(&ctx->entry_zeros, cid1);
-    } else {
-        zv = pir_fn_new_val(ctx->mod, ctx->fn, "m2r_z", ty, 0u, PIR_INVALID_ID, 0u);
-        PirInst ci = pir_make_inst(PIR_OP_CONST, ty, ln, 0u);
-        ci.operands = pir_alloc_ops(ctx->mod, 1u);
-        ci.operand_count = 1u;
-        if (pir_type_is_float(ty)) {
-            ci.operands[0] = pir_op_imm_f(0u, ty);
-        } else {
-            ci.operands[0] = pir_op_imm_i(0u, false, ty);
-        }
-        ci.results[0] = zv;
-        PirInstId cid = pir_fn_append_inst(ctx->fn, NULL, ci);
-
-        /* Record to prepend to blocks[0].insts after rename_block finishes so we never
-         * mutate blocks[0].insts while rename_block(ctx, 0) is iterating over it. */
-        PIR_VEC_PUSH(&ctx->entry_zeros, cid);
-    }
-
+    PirType ety = (ty.kind == PIR_TYPE_VECTOR) ? pir_type_scalar(pir_vec_elem_scalar(ty.u.vec)) : ty;
+    PirOperand zop = pir_type_is_float(ety) ? pir_op_imm_f(0u, ety) : pir_op_imm_i(0u, false, ety);
+    /* Record to prepend to blocks[0].insts after rename_block finishes so we never
+     * mutate blocks[0].insts while rename_block(ctx, 0) is iterating over it. */
+    PirValueId zv = pir_emit_materialize_op(ctx->mod, ctx->fn, 0u, &ctx->entry_zeros,
+                                            PIR_INVALID_ID, "m2r_z", ty, zop, ln, 0u);
     ctx->slots[s].zero_val = zv;
     return zv;
 }
@@ -117,9 +81,8 @@ static PirValueId stack_top_or_zero(RenameCtx *ctx, uint32_t s) {
     return get_or_make_zero(ctx, s);
 }
 
-static void append_phi_args_to_target(RenameCtx *ctx, PirInstId tid, int target_kind, uint32_t idx) {
-    PirBranchTarget *bt_init = (target_kind == 0) ? &ctx->fn->insts.data[tid].targets[idx]
-                                                   : &ctx->fn->insts.data[tid].switch_cases[idx].target;
+static void append_phi_args_to_target(RenameCtx *ctx, PirInstId tid, uint32_t target_idx) {
+    PirBranchTarget *bt_init = pir_inst_target(&ctx->fn->insts.data[tid], target_idx);
     PirBlockId succ = bt_init->target;
     if (succ >= ctx->nblks) return;
     uint32_t extra = 0u;
@@ -142,8 +105,7 @@ static void append_phi_args_to_target(RenameCtx *ctx, PirInstId tid, int target_
         }
     }
     /* Re-index fn->insts.data in case stack_top_or_zero grew fn->insts. */
-    PirBranchTarget *bt = (target_kind == 0) ? &ctx->fn->insts.data[tid].targets[idx]
-                                             : &ctx->fn->insts.data[tid].switch_cases[idx].target;
+    PirBranchTarget *bt = pir_inst_target(&ctx->fn->insts.data[tid], target_idx);
     bt->args = nargs;
     bt->arg_count = pos;
 }
@@ -208,10 +170,7 @@ static void rename_block(RenameCtx *ctx, PirBlockId root_b) {
                     ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < ctx->orig_nvals) {
                     int32_t si = ctx->val_to_slot[ins->operands[0].u.val];
                     if (si >= 0) {
-                        PirType ty = ins->operands[0].type;
-                        memset(&ins->operands[0], 0, sizeof(ins->operands[0]));
-                        ins->operands[0].kind = PIR_OPER_UNDEF;
-                        ins->operands[0].type = ty;
+                        pir_dbg_value_set_undef(ins, ins->operands[0].type);
                     }
                 }
 
@@ -236,19 +195,11 @@ static void rename_block(RenameCtx *ctx, PirBlockId root_b) {
                         PirType sty = ctx->slots[si].slot_type;
                         uint32_t sline = ins->src_line;
                         uint32_t loc = ins->loc_idx;
-                        PirValueId sv = PIR_INVALID_ID;
-                        if (val_op.kind == PIR_OPER_VAL) {
-                            sv = val_op.u.val;
-                        } else {
-                            sv = pir_fn_new_val(ctx->mod, ctx->fn, "m2r_c", sty, b, PIR_INVALID_ID, 0u);
-                            PirOpcode cop = (val_op.kind == PIR_OPER_SYM) ? PIR_OP_ADDR : PIR_OP_CONST;
-                            PirInst ci = pir_make_inst(cop, sty, sline, loc);
-                            ci.operands = pir_alloc_ops(ctx->mod, 1u);
-                            ci.operands[0] = val_op;
-                            ci.operand_count = 1u;
-                            ci.results[0] = sv;
-                            pir_fn_append_inst(ctx->fn, &new_insts, ci);
-                        }
+                        PirValueId sv = (val_op.kind == PIR_OPER_VAL)
+                            ? val_op.u.val
+                            : pir_emit_materialize_op(ctx->mod, ctx->fn, b, &new_insts,
+                                                      PIR_INVALID_ID, "m2r_c", sty, val_op,
+                                                      sline, loc);
                         PIR_VEC_PUSH(&ctx->stacks[si], sv);
                         if (ctx->slots[si].dbg_var != PIR_INVALID_ID) {
                             PirInst dv = pir_make_inst(PIR_OP_DBG_VALUE, pir_type_scalar(PIR_SCALAR_VOID), sline, loc);
@@ -271,25 +222,11 @@ static void rename_block(RenameCtx *ctx, PirBlockId root_b) {
             /* Update terminator args & append phi arguments for outgoing edges. */
             if (ctx->fn->blocks.data[b].insts.len > 0u) {
                 PirInstId tid = ctx->fn->blocks.data[b].insts.data[ctx->fn->blocks.data[b].insts.len - 1u];
-                PirInst *term = &ctx->fn->insts.data[tid];
-                remap_ops(ctx, term->targets[0].args, term->targets[0].arg_count);
-                remap_ops(ctx, term->targets[1].args, term->targets[1].arg_count);
-                for (uint32_t c = 0u; c < term->switch_case_count; ++c) {
-                    remap_ops(ctx, term->switch_cases[c].target.args, term->switch_cases[c].target.arg_count);
-                }
-
-                PirOpcode top = term->op;
-                if (top == PIR_OP_JMP) {
-                    append_phi_args_to_target(ctx, tid, 0, 0u);
-                } else if (top == PIR_OP_BR) {
-                    append_phi_args_to_target(ctx, tid, 0, 0u);
-                    append_phi_args_to_target(ctx, tid, 0, 1u);
-                } else if (top == PIR_OP_SWITCH) {
-                    append_phi_args_to_target(ctx, tid, 0, 0u);
-                    uint32_t nc = ctx->fn->insts.data[tid].switch_case_count;
-                    for (uint32_t c = 0u; c < nc; ++c) {
-                        append_phi_args_to_target(ctx, tid, 1, c);
-                    }
+                uint32_t nt = pir_inst_target_count(&ctx->fn->insts.data[tid]);
+                for (uint32_t ti = 0u; ti < nt; ++ti) {
+                    PirBranchTarget *bt = pir_inst_target(&ctx->fn->insts.data[tid], ti);
+                    remap_ops(ctx, bt->args, bt->arg_count);
+                    append_phi_args_to_target(ctx, tid, ti);
                 }
             }
         }
@@ -338,23 +275,6 @@ typedef struct {
     uint32_t   nslices;
     SroaSlice  slices[SROA_MAX_SLICES];
 } SroaCand;
-
-static int64_t sroa_imm_to_i64(const PirOperand *c) {
-    uint64_t v = c->u.imm_int.is_negative ? (UINT64_C(0) - c->u.imm_int.lo)
-                                          : c->u.imm_int.lo;
-    if (c->type.kind == PIR_TYPE_SCALAR) {
-        if (c->type.u.scalar == PIR_SCALAR_I16) return (int64_t)(int16_t)(uint16_t)v;
-        if (c->type.u.scalar == PIR_SCALAR_I32) return (int64_t)(int32_t)(uint32_t)v;
-    }
-    return (int64_t)v;
-}
-
-static bool sroa_const_i64(const PirFunction *fn, PirOperand op, int64_t *out) {
-    PirOperand imm;
-    if (!pir_op_const_int_op(fn, op, &imm)) return false;
-    *out = sroa_imm_to_i64(&imm);
-    return true;
-}
 
 static uint32_t sroa_type_bytes(PirType ty, uint8_t ptr_bytes) {
     if (!pir_type_is_ssa(ty)) return 0u;
@@ -467,7 +387,7 @@ static void run_sroa(PirModule *mod, PirFunction *fn, uint8_t ptr_bytes) {
                 int32_t ci = val_base[ins->operands[0].u.val];
                 if (ci < 0) continue;
                 int64_t delta = 0;
-                if (sroa_const_i64(fn, ins->operands[1], &delta)) {
+                if (pir_op_const_i64(fn, ins->operands[1], &delta)) {
                     int64_t bo = val_off[ins->operands[0].u.val];
                     if ((delta > 0 && bo > INT64_MAX - delta) ||
                         (delta < 0 && bo < INT64_MIN - delta)) {
@@ -489,14 +409,10 @@ static void run_sroa(PirModule *mod, PirFunction *fn, uint8_t ptr_bytes) {
         const PirBlock *blk = &fn->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-            sroa_disqualify_ops(ins->targets[0].args, ins->targets[0].arg_count,
-                                val_base, nvals, cands.data);
-            sroa_disqualify_ops(ins->targets[1].args, ins->targets[1].arg_count,
-                                val_base, nvals, cands.data);
-            for (uint32_t c = 0u; c < ins->switch_case_count; ++c) {
-                sroa_disqualify_ops(ins->switch_cases[c].target.args,
-                                    ins->switch_cases[c].target.arg_count,
-                                    val_base, nvals, cands.data);
+            uint32_t nt = pir_inst_target_count(ins);
+            for (uint32_t ti = 0u; ti < nt; ++ti) {
+                const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
+                sroa_disqualify_ops(bt->args, bt->arg_count, val_base, nvals, cands.data);
             }
 
             if (!scfg.reachable[b]) {
@@ -587,10 +503,7 @@ static void run_sroa(PirModule *mod, PirFunction *fn, uint8_t ptr_bytes) {
                     ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < nvals) {
                     int32_t ci = val_base[ins->operands[0].u.val];
                     if (ci >= 0 && cands.data[ci].ok) {
-                        PirType ty = ins->operands[0].type;
-                        memset(&ins->operands[0], 0, sizeof(ins->operands[0]));
-                        ins->operands[0].kind = PIR_OPER_UNDEF;
-                        ins->operands[0].type = ty;
+                        pir_dbg_value_set_undef(ins, ins->operands[0].type);
                     }
                 }
                 if (ins->op == PIR_OP_LOAD && ins->operands[0].kind == PIR_OPER_VAL &&
@@ -730,14 +643,10 @@ void pir_opt_mem2reg(PirModule *mod, PirFunction *fn, const PirTargetSpec *targe
         const PirBlock *blk = &fn->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-            disqualify_in_ops(ins->targets[0].args, ins->targets[0].arg_count,
-                              val_to_slot, nvals, cands.data);
-            disqualify_in_ops(ins->targets[1].args, ins->targets[1].arg_count,
-                              val_to_slot, nvals, cands.data);
-            for (uint32_t c = 0u; c < ins->switch_case_count; ++c) {
-                disqualify_in_ops(ins->switch_cases[c].target.args,
-                                  ins->switch_cases[c].target.arg_count,
-                                  val_to_slot, nvals, cands.data);
+            uint32_t nt = pir_inst_target_count(ins);
+            for (uint32_t ti = 0u; ti < nt; ++ti) {
+                const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
+                disqualify_in_ops(bt->args, bt->arg_count, val_to_slot, nvals, cands.data);
             }
 
             if (!cfg.reachable[b]) {
@@ -902,18 +811,9 @@ void pir_opt_mem2reg(PirModule *mod, PirFunction *fn, const PirTargetSpec *targe
         const PirBlock *blk = &fn->blocks.data[b];
         if (blk->insts.len == 0u) continue;
         PirInstId tid = blk->insts.data[blk->insts.len - 1u];
-        PirOpcode top = fn->insts.data[tid].op;
-        if (top == PIR_OP_JMP) {
-            append_phi_args_to_target(&rctx, tid, 0, 0u);
-        } else if (top == PIR_OP_BR) {
-            append_phi_args_to_target(&rctx, tid, 0, 0u);
-            append_phi_args_to_target(&rctx, tid, 0, 1u);
-        } else if (top == PIR_OP_SWITCH) {
-            append_phi_args_to_target(&rctx, tid, 0, 0u);
-            uint32_t ncases = fn->insts.data[tid].switch_case_count;
-            for (uint32_t c = 0u; c < ncases; ++c) {
-                append_phi_args_to_target(&rctx, tid, 1, c);
-            }
+        uint32_t nt = pir_inst_target_count(&fn->insts.data[tid]);
+        for (uint32_t ti = 0u; ti < nt; ++ti) {
+            append_phi_args_to_target(&rctx, tid, ti);
         }
     }
 

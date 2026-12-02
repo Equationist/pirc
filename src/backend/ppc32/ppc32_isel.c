@@ -69,6 +69,7 @@ typedef struct {
     uint8_t  *load_signed_ext;
     uint8_t  *rot_or_amt;  /* left-rotate amount 1..31 for OR(SHR(x,k), SHL(x,32-k)) -> rlwinm */
     uint8_t  *andc_side;   /* 1 or 2: operand (side-1) is single-use NOT -> andc */
+    uint32_t *val_demanded;
 
     /* Single-block counted-loop LSR + bdnz metadata. */
     uint32_t   n_lsr_loops;
@@ -605,10 +606,11 @@ static void isel_call(PpcISelCtx *c, const PirInst *inst, uint32_t loc) {
                     mop_vreg_use(bv), mop_vreg_use(hidden_out_v), mop_imm((int64_t)(hi_bytes + b))));
             }
         } else {
+            uint64_t offs[8];
+            pir_isel_compute_multi_ret_offsets(&cabi_ret, 4u, offs);
             for (uint32_t k = 0u; k < nregs && k < 2u; ++k) {
-                uint64_t off = (uint64_t)k * 4u;
                 emit(c, minst_make_3(MI_PPC_ST, 4u, loc,
-                    mop_vreg_use(saved_v[k]), mop_vreg_use(hidden_out_v), mop_imm((int64_t)off)));
+                    mop_vreg_use(saved_v[k]), mop_vreg_use(hidden_out_v), mop_imm((int64_t)offs[k])));
             }
         }
         return;
@@ -641,102 +643,14 @@ static bool ppc32_is_known_zext(const PpcISelCtx *c, const PirOperand *op, uint8
         (!c->load_signed_ext || !c->load_signed_ext[di])) {
         return true;
     }
-    if (d->op == PIR_OP_ZEXT && ppc_mem_bytes(d->operands[0].type) <= w) return true;
-    return false;
-}
-
-/* Return true if EVERY use of `vid` in the entire function (within `cur_blk`, max depth 4)
- * only depends on the low `w` bytes (1 or 2) of `vid`. Used to elide provably redundant
- * sext/zext (e.g. narrow i16 accumulators in sum_i16/matmul_i16 and bit-tests in crc16). */
-static bool ppc32_only_uses_low_bits(const PpcISelCtx *c, uint32_t cur_blk,
-                                     PirValueId vid, uint8_t w, unsigned depth) {
-    if (depth == 0u || w == 0u || w >= 4u) return false;
-    uint32_t total_uses = c->val_uses ? c->val_uses[vid] : 0u;
-    if (total_uses == 0u) return false;
-    uint32_t mask_lim = (w == 1u) ? 0xFFu : 0xFFFFu;
-
-    const PirBlock *blk = &c->fn->blocks.data[cur_blk];
-    uint32_t seen_uses = 0u;
-    for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-        const PirInst *in = &c->fn->insts.data[blk->insts.data[j]];
-        bool uses_here = false;
-        uint32_t use_op_mask = 0u;
-        for (uint32_t k = 0u; k < in->operand_count; ++k) {
-            if (in->operands[k].kind == PIR_OPER_VAL && in->operands[k].u.val == vid) {
-                uses_here = true;
-                use_op_mask |= (1u << k);
-                ++seen_uses;
-            }
-        }
-        /* Reject if passed as a branch argument (block-leaving use). */
-        uint32_t nt = (in->op == PIR_OP_BR) ? 2u
-                    : (in->op == PIR_OP_JMP || in->op == PIR_OP_SWITCH) ? 1u : 0u;
-        for (uint32_t t = 0u; t < nt; ++t) {
-            for (uint32_t a = 0u; a < in->targets[t].arg_count; ++a) {
-                if (in->targets[t].args[a].kind == PIR_OPER_VAL &&
-                    in->targets[t].args[a].u.val == vid) {
-                    return false;
-                }
-            }
-        }
-        if (!uses_here) continue;
-
-        switch ((unsigned)in->op) {
-            case PIR_OP_TRUNC:
-                if (ppc_mem_bytes(in->ty) <= w) break;
-                return false;
-            case PIR_OP_STORE:
-                /* Only value operand (0) ignores upper bits; address (1) needs full 32 bits. */
-                if (use_op_mask == 1u && ppc_mem_bytes(in->ty) <= w) break;
-                return false;
-            case PIR_OP_AND:
-                /* AND with constant <= mask_lim kills upper bits regardless of downstream uses! */
-                if (in->operands[1].kind == PIR_OPER_IMM_INT &&
-                    (pir_isel_eval_imm_u32(&in->operands[1]) & ~mask_lim) == 0u) {
-                    break;
-                }
-                if (in->results[0] != PIR_INVALID_ID &&
-                    ppc32_only_uses_low_bits(c, cur_blk, in->results[0], w, depth - 1u)) {
-                    break;
-                }
-                return false;
-            case PIR_OP_ADD:
-            case PIR_OP_SUB:
-            case PIR_OP_MUL:
-                if (in->flags & PIR_FLAG_TRAP) return false;
-                if (in->results[0] != PIR_INVALID_ID &&
-                    ppc32_only_uses_low_bits(c, cur_blk, in->results[0], w, depth - 1u)) {
-                    break;
-                }
-                return false;
-            case PIR_OP_OR:
-            case PIR_OP_XOR:
-                if (in->results[0] != PIR_INVALID_ID &&
-                    ppc32_only_uses_low_bits(c, cur_blk, in->results[0], w, depth - 1u)) {
-                    break;
-                }
-                return false;
-            case PIR_OP_SHL:
-                /* Only shifted value (operand 0) preserves low-bits-only; shift count (1) does not. */
-                if ((in->flags & PIR_FLAG_TRAP) || use_op_mask != 1u) return false;
-                if (in->results[0] != PIR_INVALID_ID &&
-                    ppc32_only_uses_low_bits(c, cur_blk, in->results[0], w, depth - 1u)) {
-                    break;
-                }
-                return false;
-            case PIR_OP_SELECT:
-                /* Only true/false value operands (1 and 2) preserve low-bits-only; cond (0) does not. */
-                if ((use_op_mask & 1u) != 0u) return false;
-                if (in->results[0] != PIR_INVALID_ID &&
-                    ppc32_only_uses_low_bits(c, cur_blk, in->results[0], w, depth - 1u)) {
-                    break;
-                }
-                return false;
-            default:
-                return false;
+    if (d->op == PIR_OP_ZEXT) {
+        uint8_t sw = ppc_mem_bytes(d->operands[0].type);
+        if (sw <= w &&
+            !pir_isel_demanded_within_bytes(c->val_demanded, c->fn->values.len, d->results[0], sw)) {
+            return true;
         }
     }
-    return seen_uses == total_uses;
+    return false;
 }
 
 static bool ppc32_resolve_mem_addr(const PpcISelCtx *c, const PirOperand *ptr_op,
@@ -1342,7 +1256,7 @@ static void isel_inst(PpcISelCtx *c, uint32_t cur_blk, uint32_t inst_idx, const 
             PirScalarType s_sc = inst->operands[0].type.u.scalar;
             uint8_t sw = ppc_mem_bytes(inst->operands[0].type);
             if (sw < 4u && (ppc32_is_known_zext(c, &inst->operands[0], sw) ||
-                            ppc32_only_uses_low_bits(c, cur_blk, inst->results[0], sw, 4u))) {
+                            pir_isel_demanded_within_bytes(c->val_demanded, c->fn->values.len, inst->results[0], sw))) {
                 emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(dst), mop_vreg_use(src)));
                 return;
             }
@@ -1363,7 +1277,8 @@ static void isel_inst(PpcISelCtx *c, uint32_t cur_blk, uint32_t inst_idx, const 
                 }
             }
             uint8_t sw = ppc_mem_bytes(inst->operands[0].type);
-            if (sw < 4u && ppc32_only_uses_low_bits(c, cur_blk, inst->results[0], sw, 4u)) {
+            if (sw < 4u &&
+                pir_isel_demanded_within_bytes(c->val_demanded, c->fn->values.len, inst->results[0], sw)) {
                 emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(dst), mop_vreg_use(src)));
                 return;
             }
@@ -2182,11 +2097,12 @@ static void isel_inst(PpcISelCtx *c, uint32_t cur_blk, uint32_t inst_idx, const 
                         acc1 = nx;
                     }
                 } else {
+                    uint64_t offs[8];
+                    pir_isel_compute_multi_ret_offsets(&c->fn->cabi_ret, 4u, offs);
                     for (uint32_t k = 0u; k < nregs && k < 2u; ++k) {
-                        uint64_t off = (uint64_t)k * 4u;
                         vals[k] = new_gp(c);
                         emit(c, minst_make_3(MI_PPC_LD, 4u, loc,
-                            mop_vreg_def(vals[k]), mop_vreg_use(c->multi_ret_vreg), mop_imm((int64_t)off)));
+                            mop_vreg_def(vals[k]), mop_vreg_use(c->multi_ret_vreg), mop_imm((int64_t)offs[k])));
                     }
                 }
                 for (uint32_t k = 0u; k < nregs && k < 2u; ++k) {
@@ -2923,6 +2839,10 @@ bool pir_ppc32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
     }
     free(ptr_folded);
 
+    ctx.val_demanded = (uint32_t *)calloc((size_t)fn->values.len + 1u, sizeof(uint32_t));
+    if (!ctx.val_demanded) abort();
+    pir_isel_compute_demanded_bits32(fn, NULL, NULL, ctx.val_demanded);
+
     /* Lower incoming parameters in block 0 (SysV PPC32 SVR4 ABI). */
     ctx.cur_mblk = ctx.blk_map[0];
     uint32_t gp_i = 0u, fp_i = 0u;
@@ -2978,6 +2898,7 @@ bool pir_ppc32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
     free(ctx.load_signed_ext);
     free(ctx.rot_or_amt);
     free(ctx.andc_side);
+    free(ctx.val_demanded);
     pir_isel_free_func_maps(&maps);
     return ctx.ok;
 }

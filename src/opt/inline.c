@@ -319,7 +319,7 @@ static void inline_call_site(PirModule *mod, PirFunction *caller,
         }
     }
 
-    /* 1. Map callee parameters; materialize immediate/symbol args via PIR_OP_CONST. */
+    /* 1. Map callee parameters; materialize immediate/symbol/undef args. */
     PirInstIdVec arg_consts = {0};
     for (uint32_t k = 0u; k < callee->param_count; ++k) {
         PirValueId pv = callee->params[k].val_id;
@@ -327,20 +327,10 @@ static void inline_call_site(PirModule *mod, PirFunction *caller,
         if (arg.kind == PIR_OPER_VAL) {
             val_map[pv] = arg.u.val;
         } else {
-            PirType pty = callee->params[k].type;
-            PirInstId ciid = caller->insts.len;
-            PirValueId nv = pir_fn_new_val(mod, caller, "iv", pty, caller_bid, ciid, 0u);
-            PirOpcode cop = (arg.kind == PIR_OPER_SYM) ? PIR_OP_ADDR : PIR_OP_CONST;
-            PirInst ci = pir_make_inst(cop, pty, call_line, call_loc);
-            ci.operands      = pir_alloc_ops(mod, 1u);
-            ci.operands[0]   = arg;
-            ci.operands[0].type = pty;
-            pir_op_strip_call_meta(&ci.operands[0]);
-            ci.operand_count = 1u;
-            ci.results[0]    = nv;
-            PIR_VEC_PUSH(&caller->insts, ci);
-            PIR_VEC_PUSH(&arg_consts, ciid);
-            val_map[pv] = nv;
+            val_map[pv] = pir_emit_materialize_op(mod, caller, caller_bid, &arg_consts,
+                                                  PIR_INVALID_ID, "iv",
+                                                  callee->params[k].type, arg,
+                                                  call_line, call_loc);
         }
     }
 

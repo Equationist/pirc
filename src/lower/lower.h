@@ -120,6 +120,16 @@ PirValueId pir_lower_emit_sel(PirModule *mod, PirFunction *fn, PirBlockId b,
 PirValueId pir_lower_ensure_val(PirModule *mod, PirFunction *fn, PirBlockId b,
                                 PirInstIdVec *out, PirOperand op, PirType ty,
                                 uint32_t ln, uint32_t lc);
+PirValueId pir_lower_ptr_op_to_val(PirModule *mod, PirFunction *fn, PirBlockId blk,
+                                   PirInstIdVec *out, PirOperand op, uint32_t ln, uint32_t lc);
+void       pir_lower_emit_schoolbook_mul_u(PirModule *mod, PirFunction *fn, PirBlockId blk,
+                                           PirInstIdVec *out, PirType ty, uint32_t bits,
+                                           PirOperand a, PirOperand b,
+                                           PirValueId rlo_preset, PirValueId rhi_preset,
+                                           PirValueId *out_lo, PirValueId *out_hi,
+                                           uint32_t ln, uint32_t lc);
+void       pir_vec_split_spec(PirVecType v, uint16_t max_bits,
+                              PirType *out_piece_ty, uint32_t *out_count);
 void       pir_lower_emit_trap_if(PirModule *mod, PirFunction *fn, PirBlockId b,
                                   PirInstIdVec *out, PirValueId cond_i8,
                                   uint32_t ln, uint32_t lc);

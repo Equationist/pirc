@@ -1032,6 +1032,31 @@ static bool gvn_extract_range_bound(GvnCtx *ctx, const PirInst *c,
 }
 
 /* Returns true if the instruction was completely replaced via alias[] or rewritten to const. */
+static bool gvn_rewrite_inverted_cmp(PirInst *ins, const PirInst *src_cmp) {
+    PirOpcode inv;
+    if (!pir_cmp_invert(src_cmp->op, &inv)) return false;
+    ins->op          = inv;
+    ins->ty          = src_cmp->ty;
+    ins->flags       = src_cmp->flags;
+    ins->operands[0] = src_cmp->operands[0];
+    ins->operands[1] = src_cmp->operands[1];
+    return true;
+}
+
+static void gvn_rewrite_bool_not(GvnCtx *ctx, PirInst *ins, PirValueId bv) {
+    PirInstId did = (bv < ctx->fn->values.len) ? ctx->fn->values.data[bv].def_inst : PIR_INVALID_ID;
+    if (did != PIR_INVALID_ID && did < ctx->fn->insts.len &&
+        gvn_rewrite_inverted_cmp(ins, &ctx->fn->insts.data[did])) {
+        return;
+    }
+    PirType i8_ty    = pir_type_scalar(PIR_SCALAR_I8);
+    ins->op          = PIR_OP_CMP_EQ;
+    ins->ty          = i8_ty;
+    ins->flags       = PIR_FLAG_NONE;
+    ins->operands[0] = pir_op_val(bv, i8_ty);
+    ins->operands[1] = make_canon_imm(0u, 8u, i8_ty);
+}
+
 static bool try_simplify_identity(GvnCtx *ctx, PirBlockId blk_id, uint32_t *j_io, PirInstId iid) {
     PirInst *ins = &ctx->fn->insts.data[iid];
     PirValueId res = ins->results[0];
@@ -1219,23 +1244,7 @@ static bool try_simplify_identity(GvnCtx *ctx, PirBlockId blk_id, uint32_t *j_io
                                 return true;
                             }
                             if (r1 == 0u && r2 == 1u) {
-                                PirInstId cdid = ctx->fn->values.data[c1_op.u.val].def_inst;
-                                PirOpcode inv;
-                                if (cdid != PIR_INVALID_ID && cdid < ctx->fn->insts.len &&
-                                    pir_cmp_invert(ctx->fn->insts.data[cdid].op, &inv)) {
-                                    const PirInst *c1i = &ctx->fn->insts.data[cdid];
-                                    ins->op            = inv;
-                                    ins->ty            = c1i->ty;
-                                    ins->flags         = c1i->flags;
-                                    ins->operands[0]   = c1i->operands[0];
-                                    ins->operands[1]   = c1i->operands[1];
-                                    return false;
-                                }
-                                ins->op          = PIR_OP_CMP_EQ;
-                                ins->ty          = i8_ty;
-                                ins->flags       = PIR_FLAG_NONE;
-                                ins->operands[0] = c1_op;
-                                ins->operands[1] = make_canon_imm(0u, 8u, i8_ty);
+                                gvn_rewrite_bool_not(ctx, ins, c1_op.u.val);
                                 return false;
                             }
                         }
@@ -1280,23 +1289,7 @@ static bool try_simplify_identity(GvnCtx *ctx, PirBlockId blk_id, uint32_t *j_io
                                         ctx->alias[res] = pick_v;
                                         return true;
                                     }
-                                    PirInstId pdid = ctx->fn->values.data[pick_v].def_inst;
-                                    PirOpcode inv;
-                                    if (pdid != PIR_INVALID_ID && pdid < ctx->fn->insts.len &&
-                                        pir_cmp_invert(ctx->fn->insts.data[pdid].op, &inv)) {
-                                        const PirInst *pi = &ctx->fn->insts.data[pdid];
-                                        ins->op            = inv;
-                                        ins->ty            = pi->ty;
-                                        ins->flags         = pi->flags;
-                                        ins->operands[0]   = pi->operands[0];
-                                        ins->operands[1]   = pi->operands[1];
-                                        return false;
-                                    }
-                                    ins->op          = PIR_OP_CMP_EQ;
-                                    ins->ty          = i8_ty;
-                                    ins->flags       = PIR_FLAG_NONE;
-                                    ins->operands[0] = pir_op_val(pick_v, i8_ty);
-                                    ins->operands[1] = make_canon_imm(0u, 8u, i8_ty);
+                                    gvn_rewrite_bool_not(ctx, ins, pick_v);
                                     return false;
                                 }
                             }
@@ -1376,15 +1369,7 @@ static bool try_simplify_identity(GvnCtx *ctx, PirBlockId blk_id, uint32_t *j_io
                                 ctx->alias[res] = bv;
                                 return true;
                             }
-                            PirOpcode inv;
-                            if (pir_cmp_invert(dins->op, &inv)) {
-                                ins->op            = inv;
-                                ins->ty            = dins->ty;
-                                ins->flags         = dins->flags;
-                                ins->operands      = pir_alloc_ops(ctx->mod, 2u);
-                                ins->operands[0]   = dins->operands[0];
-                                ins->operands[1]   = dins->operands[1];
-                                ins->operand_count = 2u;
+                            if (gvn_rewrite_inverted_cmp(ins, dins)) {
                                 return false;
                             }
                         }
@@ -1880,26 +1865,22 @@ static bool sig_matches_callee(const PirSigDef *sig, const PirFunction *callee) 
         sig->param_count != callee->param_count) {
         return false;
     }
-    if (sig->cabi_ret.kind != callee->cabi_ret.kind ||
-        sig->cabi_ret.agg_size != callee->cabi_ret.agg_size ||
-        sig->cabi_ret.agg_align != callee->cabi_ret.agg_align) {
+    if ((sig->attrs & (PIR_FATTR_RET_SIGNEXT | PIR_FATTR_RET_ZEROEXT)) !=
+        (callee->attrs & (PIR_FATTR_RET_SIGNEXT | PIR_FATTR_RET_ZEROEXT))) {
+        return false;
+    }
+    if (!pir_cabi_ret_eq(&sig->cabi_ret, &callee->cabi_ret)) {
         return false;
     }
     uint32_t srcnt = pir_sig_ret_count(sig);
     uint32_t crcnt = pir_fn_ret_count(callee);
     if (srcnt != crcnt) return false;
     for (uint32_t r = 0u; r < srcnt; ++r) {
-        PirType st = pir_ret_list_type(sig->ret_type, sig->ret_types, srcnt, r);
-        PirType ct = pir_ret_list_type(callee->ret_type, callee->ret_types, crcnt, r);
-        if (!pir_type_eq(st, ct)) return false;
+        if (!pir_type_eq(pir_sig_ret_type(sig, r), pir_fn_ret_type(callee, r))) return false;
     }
     for (uint32_t i = 0u; i < sig->param_count; ++i) {
-        if (!pir_type_eq(sig->params[i].type, callee->params[i].type) ||
-            sig->params[i].attrs != callee->params[i].attrs ||
-            sig->params[i].abi_kind != callee->params[i].abi_kind ||
-            sig->params[i].abi_stack_align != callee->params[i].abi_stack_align ||
-            sig->params[i].abi_byval_size != callee->params[i].abi_byval_size ||
-            sig->params[i].abi_force_stack != callee->params[i].abi_force_stack) {
+        if (sig->params[i].attrs != callee->params[i].attrs ||
+            !pir_param_abi_eq(&sig->params[i], &callee->params[i])) {
             return false;
         }
     }
@@ -2225,12 +2206,14 @@ static void gvn_walk_dom_tree(GvnCtx *ctx, PirBlockId root_b) {
                 /* Lower external C fabs/fabsf calls to hardware PIR_OP_FABS (100% IEEE-754 exact). */
                 if (ins->op == PIR_OP_CALL && ctx->target && ctx->target->caps.has_hw_fabs_fsqrt &&
                     ins->operand_count == 2u && ins->sig_id == PIR_INVALID_ID &&
+                    ins->unwind_lpad_id == 0u &&
                     ins->results[0] != PIR_INVALID_ID && ins->results[1] == PIR_INVALID_ID &&
                     ins->operands[0].kind == PIR_OPER_SYM && ins->operands[0].u.sym.is_func &&
                     ins->operands[0].u.sym.offset == 0 &&
                     ins->operands[0].u.sym.id < ctx->mod->funcs.len) {
                     const PirFunction *callee = &ctx->mod->funcs.data[ins->operands[0].u.sym.id];
-                    if (!callee->is_defined && callee->cc == PIR_CC_C && !callee->is_variadic &&
+                    if (!callee->is_defined && !callee->is_weak_extern &&
+                        callee->cc == PIR_CC_C && !callee->is_variadic &&
                         callee->param_count == 1u && pir_fn_ret_count(callee) == 1u && callee->name) {
                         bool is_f64 = (strcmp(callee->name, "fabs") == 0 &&
                                        pir_type_eq(callee->ret_type, pir_type_scalar(PIR_SCALAR_F64)) &&
@@ -2243,6 +2226,7 @@ static void gvn_walk_dom_tree(GvnCtx *ctx, PirBlockId root_b) {
                             ins->ty            = callee->ret_type;
                             ins->flags         = PIR_FLAG_NONE;
                             ins->operands[0]   = ins->operands[1];
+                            pir_op_strip_call_meta(&ins->operands[0]);
                             ins->operand_count = 1u;
                         }
                     }
@@ -2342,11 +2326,10 @@ void pir_opt_gvn(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
         const PirBlock *blk = &fn->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-            gvn_mark_ops_used(non_addr, nvals, ins->targets[0].args, ins->targets[0].arg_count);
-            gvn_mark_ops_used(non_addr, nvals, ins->targets[1].args, ins->targets[1].arg_count);
-            for (uint32_t c = 0u; c < ins->switch_case_count; ++c) {
-                gvn_mark_ops_used(non_addr, nvals, ins->switch_cases[c].target.args,
-                                  ins->switch_cases[c].target.arg_count);
+            uint32_t nt = pir_inst_target_count(ins);
+            for (uint32_t ti = 0u; ti < nt; ++ti) {
+                const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
+                gvn_mark_ops_used(non_addr, nvals, bt->args, bt->arg_count);
             }
             if (ins->op == PIR_OP_PTR_ADD && ins->operand_count == 2u) {
                 if (ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < nvals) {

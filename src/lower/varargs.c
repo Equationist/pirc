@@ -18,14 +18,6 @@ static uint32_t va_ptr_align(const PirTargetSpec *target) {
          : (target->ptr_bytes > 0u ? (uint32_t)target->ptr_bytes : 8u);
 }
 
-static PirValueId va_ptr_to_val(PirModule *mod, PirFunction *fn, PirBlockId blk,
-                                PirInstIdVec *out, PirOperand op, uint32_t ln, uint32_t lc) {
-    if (op.kind == PIR_OPER_VAL) return op.u.val;
-    PirOpcode cop = (op.kind == PIR_OPER_SYM) ? PIR_OP_ADDR : PIR_OP_CONST;
-    return pir_lower_emit_un(mod, fn, blk, out, cop, pir_type_scalar(PIR_SCALAR_PTR),
-                             op, ln, lc, PIR_INVALID_ID);
-}
-
 static PirValueId va_emit_load(PirModule *mod, PirFunction *fn, PirBlockId blk,
                                PirInstIdVec *out, PirType ty, PirValueId ptr_v,
                                uint32_t align, uint32_t ln, uint32_t lc, PirValueId preset) {
@@ -209,7 +201,7 @@ static bool lower_va_arg_reg_save_diamond(PirModule *mod, const PirTargetSpec *t
     if (plan->is_empty) return false;
     uint32_t ln = inst->src_line, lc = inst->loc_idx;
     PirOperand ap = plan->is_buf ? inst->operands[1] : inst->operands[0];
-    PirValueId ap_v = va_ptr_to_val(mod, fn, b, head, ap, ln, lc);
+    PirValueId ap_v = pir_lower_ptr_op_to_val(mod, fn, b, head, ap, ln, lc);
 
     if (plan->force_mem) {
         PirValueId arg_mem = emit_va_cursor_consume(mod, target, fn, b, head, ap_v, ly->oaa_field_off,
@@ -297,7 +289,7 @@ static bool lower_va_arg_reg_save_diamond(PirModule *mod, const PirTargetSpec *t
         /* AAPCS64 Linux HFA: copy each element from its 16-byte __vr_top slot into packed dst_buf. */
         PirType ety = plan->abi.regs[0];
         PirTypeLayout ely = pir_type_layout(mod, target, ety);
-        PirValueId dst_v = va_ptr_to_val(mod, fn, reg_blk, rb, inst->operands[0], ln, lc);
+        PirValueId dst_v = pir_lower_ptr_op_to_val(mod, fn, reg_blk, rb, inst->operands[0], ln, lc);
         uint32_t st_al = (plan->align > 0u && plan->align < ely.align) ? plan->align : ely.align;
         for (uint32_t k = 0u; k < plan->abi.reg_count; ++k) {
             PirValueId sp = pir_emit_ptr_add_const(mod, fn, reg_blk, rb, rslot, (uint64_t)k * 16u, target, ln, lc);
@@ -352,7 +344,7 @@ static bool lower_va_arg_sysv_agg(PirModule *mod, const PirTargetSpec *target,
     pir_abi_plan_va_arg(mod, target, inst->aux_type, true, &plan);
     if (plan.is_empty) return false;
 
-    PirValueId ap_v = va_ptr_to_val(mod, fn, b, head, inst->operands[1], ln, lc);
+    PirValueId ap_v = pir_lower_ptr_op_to_val(mod, fn, b, head, inst->operands[1], ln, lc);
     if (plan.force_mem) {
         PirValueId cur_oaa = emit_va_cursor_consume(mod, target, fn, b, head, ap_v, 8u,
                                                     plan.mem_align, plan.mem_step, ln, lc);
@@ -399,7 +391,7 @@ static bool lower_va_arg_sysv_agg(PirModule *mod, const PirTargetSpec *target,
     PirInstIdVec *rb = &fn->blocks.data[reg_blk].insts;
     PirValueId rsa_p = pir_emit_ptr_add_const(mod, fn, reg_blk, rb, ap_v, 16u, target, ln, lc);
     PirValueId rsa   = va_emit_load(mod, fn, reg_blk, rb, tptr, rsa_p, 8u, ln, lc, PIR_INVALID_ID);
-    PirValueId dst_v = va_ptr_to_val(mod, fn, reg_blk, rb, dst_buf, ln, lc);
+    PirValueId dst_v = pir_lower_ptr_op_to_val(mod, fn, reg_blk, rb, dst_buf, ln, lc);
 
     uint32_t gp_i = 0u, fp_i = 0u;
     for (uint32_t k = 0u; k < info.reg_count; ++k) {
@@ -546,7 +538,7 @@ static void lower_va_arg_ptr_cursor(PirModule *mod, const PirTargetSpec *target,
     PirVaArgPlan plan;
     pir_abi_plan_va_arg(mod, target, is_buf ? inst->aux_type : inst->ty, is_buf, &plan);
     if (plan.is_empty) return;
-    PirValueId ap_v = va_ptr_to_val(mod, fn, b, out, is_buf ? inst->operands[1] : inst->operands[0], ln, lc);
+    PirValueId ap_v = pir_lower_ptr_op_to_val(mod, fn, b, out, is_buf ? inst->operands[1] : inst->operands[0], ln, lc);
     PirValueId cur_ptr = emit_va_cursor_consume(mod, target, fn, b, out, ap_v, 0u,
                                                 plan.mem_align, plan.mem_step, ln, lc);
     emit_va_arg_materialize(mod, target, fn, b, out, inst, &plan, cur_ptr);
@@ -573,52 +565,6 @@ static PirTypeId ensure_aapcs64_valist_struct(PirModule *mod) {
     PirTypeId id  = mod->agg_types.len;
     PIR_VEC_PUSH(&mod->agg_types, d);
     return id;
-}
-
-static void va_split_vec_spec(PirVecType vt, uint16_t max_bits, PirType *out_piece, uint32_t *out_cnt) {
-    PirScalarType elem = pir_vec_elem_scalar(vt);
-    uint32_t lanes = pir_vec_lanes(vt);
-    uint16_t bits  = pir_vec_bits(vt);
-    if (max_bits < 64u || (max_bits == 64u && (elem == PIR_SCALAR_I64 || elem == PIR_SCALAR_F64))) {
-        *out_piece = pir_type_scalar(elem);
-        *out_cnt   = lanes;
-        return;
-    }
-    if (max_bits == 128u && bits == 256u) {
-        PirVecType half = PIR_VEC_V4I32;
-        switch (vt) {
-            case PIR_VEC_V32I8:  half = PIR_VEC_V16I8; break;
-            case PIR_VEC_V16I16: half = PIR_VEC_V8I16; break;
-            case PIR_VEC_V8I32:  half = PIR_VEC_V4I32; break;
-            case PIR_VEC_V4I64:  half = PIR_VEC_V2I64; break;
-            case PIR_VEC_V8F32:  half = PIR_VEC_V4F32; break;
-            case PIR_VEC_V4F64:  half = PIR_VEC_V2F64; break;
-            case PIR_VEC_NONE:
-            case PIR_VEC_V8I8: case PIR_VEC_V4I16: case PIR_VEC_V2I32: case PIR_VEC_V2F32:
-            case PIR_VEC_V16I8: case PIR_VEC_V8I16: case PIR_VEC_V4I32: case PIR_VEC_V2I64:
-            case PIR_VEC_V4F32: case PIR_VEC_V2F64:
-                half = vt;
-                break;
-        }
-        *out_piece = pir_type_vec(half);
-        *out_cnt   = 2u;
-        return;
-    }
-    PirVecType v64 = PIR_VEC_V2I32;
-    switch (elem) {
-        case PIR_SCALAR_I8:  v64 = PIR_VEC_V8I8;  break;
-        case PIR_SCALAR_I16: v64 = PIR_VEC_V4I16; break;
-        case PIR_SCALAR_I32: v64 = PIR_VEC_V2I32; break;
-        case PIR_SCALAR_F32: v64 = PIR_VEC_V2F32; break;
-        case PIR_SCALAR_I64: case PIR_SCALAR_F64: case PIR_SCALAR_I128:
-        case PIR_SCALAR_IPTR: case PIR_SCALAR_F16:
-        case PIR_SCALAR_PTR: case PIR_SCALAR_VALIST: case PIR_SCALAR_VOID:
-            *out_piece = pir_type_scalar(elem);
-            *out_cnt   = lanes;
-            return;
-    }
-    *out_piece = pir_type_vec(v64);
-    *out_cnt   = (uint32_t)(bits / 64u);
 }
 
 static bool params_have_valist_byval(const PirParamDecl *params, uint32_t count) {
@@ -746,7 +692,7 @@ bool pir_lower_varargs(PirModule *mod, const PirTargetSpec *target, PirDiag *dia
                         if (is_ptr_cursor) {
                             PirOperand ptr_op = nops[k];
                             pir_op_strip_call_meta(&ptr_op);
-                            PirValueId pv = va_ptr_to_val(mod, fn, b, &out, ptr_op, copy.src_line, copy.loc_idx);
+                            PirValueId pv = pir_lower_ptr_op_to_val(mod, fn, b, &out, ptr_op, copy.src_line, copy.loc_idx);
                             PirValueId lv = va_emit_load(mod, fn, b, &out, tptr, pv, ptr_al,
                                                          copy.src_line, copy.loc_idx, PIR_INVALID_ID);
                             nops[k] = pir_op_val(lv, tptr);
@@ -814,7 +760,7 @@ bool pir_lower_varargs(PirModule *mod, const PirTargetSpec *target, PirDiag *dia
                 if (do_split) {
                     PirType pty;
                     uint32_t cnt = 0u;
-                    va_split_vec_spec(copy.ty.u.vec, target->caps.max_simd_bits, &pty, &cnt);
+                    pir_vec_split_spec(copy.ty.u.vec, target->caps.max_simd_bits, &pty, &cnt);
                     PirTypeLayout vly = pir_type_layout(mod, target, copy.ty);
                     PirTypeLayout ply = pir_type_layout(mod, target, pty);
                     uint32_t ln = copy.src_line, lc = copy.loc_idx;

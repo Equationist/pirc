@@ -9,6 +9,10 @@ type @D16   = { f64, f64 }
 type @Mix24 = { i8, f64, i32 }
 type @S32   = { i64, i64, i64, i64 }
 type @S40   = { i64, i64, i64, i64, i64 }
+type @MixIF = { i32, f32 }
+type @MixFI = { f32, i32 }
+type @MixFD = { f32, f64 }
+type @F1    = { f32 }
 
 extern func @c_mix9(%a: i32, %b: f32, %c: f64, %d: i32, %e: f32, %f: f64, %g: i32, %h: f32, %i: f64) -> f32 cc "c" nounwind
 extern func @c_ret_s1(%out: retbuf(@S1), %in: byval(@S1)) -> void cc "c" nounwind
@@ -20,6 +24,11 @@ extern func @c_ret_d16(%out: retbuf(@D16), %in: byval(@D16)) -> void cc "c" noun
 extern func @c_ret_mix24(%out: retbuf(@Mix24), %in: byval(@Mix24)) -> void cc "c" nounwind
 extern func @c_ret_s32(%out: retbuf(@S32), %in: byval(@S32)) -> void cc "c" nounwind
 extern func @c_ret_s40(%out: retbuf(@S40), %in: byval(@S40)) -> void cc "c" nounwind
+extern func @c_ret_mixif(%out: retbuf(@MixIF), %in: byval(@MixIF)) -> void cc "c" nounwind
+extern func @c_ret_mixfi(%out: retbuf(@MixFI), %in: byval(@MixFI)) -> void cc "c" nounwind
+extern func @c_ret_mixfd(%out: retbuf(@MixFD), %in: byval(@MixFD)) -> void cc "c" nounwind
+extern func @c_ret_f1(%out: retbuf(@F1), %in: byval(@F1)) -> void cc "c" nounwind
+extern func @c_ret_mixif_slot6(%out: retbuf(@MixIF), %a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64, %in: byval(@MixIF)) -> void cc "c" nounwind
 extern func @c_variadic_mix(%tag: i32, ...) -> i64 cc "c" nounwind
 extern func @run_c_calls_pir() -> i32 cc "c" nounwind
 
@@ -141,6 +150,82 @@ export func @pir_ret_s40(%out: retbuf(@S40), %in: byval(@S40)) -> void cc "c" no
     store.i64 %r2, %o2, align 8
     store.i64 %r3, %o3, align 8
     store.i64 %r4, %o4, align 8
+    ret
+}
+
+export func @pir_ret_mixif(%out: retbuf(@MixIF), %in: byval(@MixIF)) -> void cc "c" nounwind {
+.entry:
+    %p0 = field_ptr @MixIF, %in, 0
+    %p1 = field_ptr @MixIF, %in, 1
+    %v0 = load.i32 %p0, align 4
+    %v1 = load.f32 %p1, align 4
+    %r0 = add.i32 %v0, 7 [wrap]
+    %r1 = fadd.f32 %v1, 1.5
+    %o0 = field_ptr @MixIF, %out, 0
+    %o1 = field_ptr @MixIF, %out, 1
+    store.i32 %r0, %o0, align 4
+    store.f32 %r1, %o1, align 4
+    ret
+}
+
+export func @pir_ret_mixfi(%out: retbuf(@MixFI), %in: byval(@MixFI)) -> void cc "c" nounwind {
+.entry:
+    %p0 = field_ptr @MixFI, %in, 0
+    %p1 = field_ptr @MixFI, %in, 1
+    %v0 = load.f32 %p0, align 4
+    %v1 = load.i32 %p1, align 4
+    %r0 = fadd.f32 %v0, 2.5
+    %r1 = sub.i32 %v1, 9 [wrap]
+    %o0 = field_ptr @MixFI, %out, 0
+    %o1 = field_ptr @MixFI, %out, 1
+    store.f32 %r0, %o0, align 4
+    store.i32 %r1, %o1, align 4
+    ret
+}
+
+export func @pir_ret_mixfd(%out: retbuf(@MixFD), %in: byval(@MixFD)) -> void cc "c" nounwind {
+.entry:
+    %p0 = field_ptr @MixFD, %in, 0
+    %p1 = field_ptr @MixFD, %in, 1
+    %v0 = load.f32 %p0, align 4
+    %v1 = load.f64 %p1, align 8
+    %r0 = fadd.f32 %v0, 1.5
+    %r1 = fadd.f64 %v1, 2.5
+    %o0 = field_ptr @MixFD, %out, 0
+    %o1 = field_ptr @MixFD, %out, 1
+    store.f32 %r0, %o0, align 4
+    store.f64 %r1, %o1, align 8
+    ret
+}
+
+export func @pir_ret_f1(%out: retbuf(@F1), %in: byval(@F1)) -> void cc "c" nounwind {
+.entry:
+    %p0 = field_ptr @F1, %in, 0
+    %v0 = load.f32 %p0, align 4
+    %r0 = fadd.f32 %v0, 3.0
+    %o0 = field_ptr @F1, %out, 0
+    store.f32 %r0, %o0, align 4
+    ret
+}
+
+export func @pir_ret_mixif_slot6(%out: retbuf(@MixIF), %a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64, %in: byval(@MixIF)) -> void cc "c" nounwind {
+.entry:
+    %s0 = add.i64 %a, %b [wrap]
+    %s1 = add.i64 %c, %d [wrap]
+    %s2 = add.i64 %e, %f [wrap]
+    %s3 = add.i64 %s0, %s1 [wrap]
+    %s4 = add.i64 %s3, %s2 [wrap]
+    %s32 = trunc.i32 %s4
+    %p0 = field_ptr @MixIF, %in, 0
+    %p1 = field_ptr @MixIF, %in, 1
+    %v0 = load.i32 %p0, align 4
+    %v1 = load.f32 %p1, align 4
+    %r0 = add.i32 %v0, %s32 [wrap]
+    %r1 = fadd.f32 %v1, 0.5
+    %o0 = field_ptr @MixIF, %out, 0
+    %o1 = field_ptr @MixIF, %out, 1
+    store.i32 %r0, %o0, align 4
+    store.f32 %r1, %o1, align 4
     ret
 }
 
@@ -349,7 +434,78 @@ export func @main() -> i32 cc "c" nounwind {
     br %ok6, .t7, .fail(15)
 
 .t7:
-    // 7. Reverse direction: C -> PIR
+    // 7. Mixed GP+FP structs (MixIF, MixFI, MixFD, F1, slot-6 MixIF) PIR -> C
+    %ifi = alloca @MixIF
+    %ifo = alloca @MixIF
+    %pif0 = field_ptr @MixIF, %ifi, 0
+    %pif1 = field_ptr @MixIF, %ifi, 1
+    store.i32 -10, %pif0, align 4
+    store.f32 2.5, %pif1, align 4
+    call @c_ret_mixif(%ifo, %ifi)
+    %qif0 = field_ptr @MixIF, %ifo, 0
+    %qif1 = field_ptr @MixIF, %ifo, 1
+    %vif0 = load.i32 %qif0, align 4
+    %vif1 = load.f32 %qif1, align 4
+    %ok7a = cmp_eq.i32 %vif0, -3
+    %ok7b = fcmp_oeq.f32 %vif1, 4.0
+
+    %fii = alloca @MixFI
+    %fio = alloca @MixFI
+    %pfi0 = field_ptr @MixFI, %fii, 0
+    %pfi1 = field_ptr @MixFI, %fii, 1
+    store.f32 1.5, %pfi0, align 4
+    store.i32 20,  %pfi1, align 4
+    call @c_ret_mixfi(%fio, %fii)
+    %qfi0 = field_ptr @MixFI, %fio, 0
+    %qfi1 = field_ptr @MixFI, %fio, 1
+    %vfi0 = load.f32 %qfi0, align 4
+    %vfi1 = load.i32 %qfi1, align 4
+    %ok7c = fcmp_oeq.f32 %vfi0, 4.0
+    %ok7d = cmp_eq.i32 %vfi1, 11
+
+    %fdi = alloca @MixFD
+    %fdo = alloca @MixFD
+    %pfd0 = field_ptr @MixFD, %fdi, 0
+    %pfd1 = field_ptr @MixFD, %fdi, 1
+    store.f32 2.5,  %pfd0, align 4
+    store.f64 10.5, %pfd1, align 8
+    call @c_ret_mixfd(%fdo, %fdi)
+    %qfd0 = field_ptr @MixFD, %fdo, 0
+    %qfd1 = field_ptr @MixFD, %fdo, 1
+    %vfd0 = load.f32 %qfd0, align 4
+    %vfd1 = load.f64 %qfd1, align 8
+    %ok7e = fcmp_oeq.f32 %vfd0, 4.0
+    %ok7f = fcmp_oeq.f64 %vfd1, 13.0
+
+    %f1i = alloca @F1
+    %f1o = alloca @F1
+    %pf10 = field_ptr @F1, %f1i, 0
+    store.f32 4.5, %pf10, align 4
+    call @c_ret_f1(%f1o, %f1i)
+    %qf10 = field_ptr @F1, %f1o, 0
+    %vf10 = load.f32 %qf10, align 4
+    %ok7g = fcmp_oeq.f32 %vf10, 7.5
+
+    store.i32 100, %pif0, align 4
+    store.f32 3.5, %pif1, align 4
+    call @c_ret_mixif_slot6(%ifo, 1, 2, 3, 4, 5, 6, %ifi)
+    %vs60 = load.i32 %qif0, align 4
+    %vs61 = load.f32 %qif1, align 4
+    %ok7h = cmp_eq.i32 %vs60, 121
+    %ok7i = fcmp_oeq.f32 %vs61, 4.0
+
+    %k0 = and.i8 %ok7a, %ok7b
+    %k1 = and.i8 %ok7c, %ok7d
+    %k2 = and.i8 %ok7e, %ok7f
+    %k3 = and.i8 %ok7g, %ok7h
+    %k4 = and.i8 %k0, %k1
+    %k5 = and.i8 %k2, %k3
+    %k6 = and.i8 %k4, %k5
+    %ok7 = and.i8 %k6, %ok7i
+    br %ok7, .t8, .fail(16)
+
+.t8:
+    // 8. Reverse direction: C -> PIR
     %cr = call @run_c_calls_pir()
     ret %cr
 

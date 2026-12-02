@@ -47,16 +47,20 @@ static PirType map_fp_type(PirType t) {
     return t;
 }
 
+static PirOperand map_float_imm_to_int(PirOperand op, PirType int_ty, uint64_t bits) {
+    PirOperand r = pir_op_imm_i(bits, false, int_ty);
+    r.has_explicit_type = op.has_explicit_type;
+    r.call_stack_align  = op.call_stack_align;
+    r.call_force_stack  = op.call_force_stack;
+    r.call_group_words  = op.call_group_words;
+    return r;
+}
+
 static PirOperand map_fp_operand(PirOperand op) {
     if (op.kind == PIR_OPER_IMM_FLOAT) {
         PirType it = map_fp_type(op.type);
         uint64_t bits = is_f32(op.type) ? (op.u.imm_float.bits & UINT32_MAX) : op.u.imm_float.bits;
-        PirOperand r = pir_op_imm_i(bits, false, it);
-        r.has_explicit_type   = op.has_explicit_type;
-        r.call_stack_align    = op.call_stack_align;
-        r.call_force_stack    = op.call_force_stack;
-        r.call_group_words    = op.call_group_words;
-        return r;
+        return map_float_imm_to_int(op, it, bits);
     }
     if (is_fp(op.type)) {
         op.type = map_fp_type(op.type);
@@ -552,10 +556,8 @@ static PirType map_f16_type(PirType t) {
 static PirOperand map_f16_op(PirOperand op) {
     if (is_f16(op.type)) {
         if (op.kind == PIR_OPER_IMM_FLOAT) {
-            PirOperand r = pir_op_imm_i(op.u.imm_float.bits & 0xFFFFu, false,
-                                        pir_type_scalar(PIR_SCALAR_I16));
-            r.has_explicit_type = op.has_explicit_type;
-            return r;
+            return map_float_imm_to_int(op, pir_type_scalar(PIR_SCALAR_I16),
+                                        op.u.imm_float.bits & 0xFFFFu);
         }
         op.type = pir_type_scalar(PIR_SCALAR_I16);
     }

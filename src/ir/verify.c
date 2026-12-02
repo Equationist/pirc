@@ -109,7 +109,12 @@ static const char *type_str(const PirModule *mod, PirType ty, char *buf, size_t 
                 case PIR_SCALAR_F16:    return "f16";
                 case PIR_SCALAR_F32:    return "f32";
                 case PIR_SCALAR_F64:    return "f64";
-                case PIR_SCALAR_PTR:    return "ptr";
+                case PIR_SCALAR_PTR:
+                    if (ty.addrspace != 0u) {
+                        snprintf(buf, n, "ptr<%u>", (unsigned)ty.addrspace);
+                        return buf;
+                    }
+                    return "ptr";
                 case PIR_SCALAR_VALIST: return "va_list";
             }
             return "void";
@@ -831,10 +836,7 @@ static void check_call_args(Verifier *v, const PirFunction *fn, const PirInst *i
                                  arg->call_byval_size, arg->call_byval_align, arg->call_stack_align,
                                  max_sz);
         if (i < param_count) {
-            if (arg->call_byval_size != params[i].abi_byval_size ||
-                arg->call_byval_align != params[i].abi_byval_align ||
-                arg->call_stack_align != params[i].abi_stack_align ||
-                arg->call_force_stack != params[i].abi_force_stack) {
+            if (!pir_call_arg_abi_matches_param(arg, &params[i])) {
                 pir_diag_error(v->diag, inst->src_line, 0u,
                                "call to '%s': argument %u ABI metadata mismatches callee parameter",
                                callee_name, i);
@@ -2214,6 +2216,13 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                         pir_diag_error(v->diag, inst->src_line, 0u,
                                        "dbg_value operand must be an SSA value, immediate, @sym, or undef");
                     }
+                }
+                if (op0->kind == PIR_OPER_SYM &&
+                    (!op0->u.sym.name || !has_symbol(v, op0->u.sym.name))) {
+                    pir_diag_error(v->diag, inst->src_line, 0u,
+                                   "undefined symbol '@%s' in %s",
+                                   op0->u.sym.name ? op0->u.sym.name : "?",
+                                   inst->op == PIR_OP_DBG_DECLARE ? "dbg_declare" : "dbg_value");
                 }
             }
             break;

@@ -796,6 +796,10 @@ static bool parse_operand(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
     }
 
     if (allow_type_tag && match_tok(p, TOK_COLON)) {
+        if (out->has_explicit_type) {
+            pir_diag_error(p->diag, p->cur.line, p->cur.col, "duplicate explicit type annotation");
+            return false;
+        }
         out->has_explicit_type = true;
         if (is_ident(p, "byval")) {
             advance_tok(p);
@@ -3163,21 +3167,15 @@ static bool func_sigs_compatible(const PirFunction *a, const PirFunction *b) {
     uint32_t arc = pir_fn_ret_count(a);
     uint32_t brc = pir_fn_ret_count(b);
     if (a->cc != b->cc || a->is_variadic != b->is_variadic ||
-        a->param_count != b->param_count || arc != brc) {
+        a->param_count != b->param_count || arc != brc ||
+        !pir_cabi_ret_eq(&a->cabi_ret, &b->cabi_ret)) {
         return false;
     }
     for (uint32_t r = 0u; r < arc; ++r) {
         if (!pir_type_eq(pir_fn_ret_type(a, r), pir_fn_ret_type(b, r))) return false;
     }
     for (uint32_t i = 0u; i < a->param_count; ++i) {
-        if (!pir_type_eq(a->params[i].type, b->params[i].type) ||
-            a->params[i].abi_kind != b->params[i].abi_kind) {
-            return false;
-        }
-        if (a->params[i].abi_kind != PIR_PARAM_NORMAL &&
-            !pir_type_eq(a->params[i].abi_type, b->params[i].abi_type)) {
-            return false;
-        }
+        if (!pir_param_abi_eq(&a->params[i], &b->params[i])) return false;
     }
     return true;
 }

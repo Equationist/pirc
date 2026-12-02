@@ -133,30 +133,13 @@ static void dse_promote_readonly_allocas(PirModule *mod, PirFunction *fn, const 
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             PirInstId iid = blk->insts.data[j];
             const PirInst *ins = &fn->insts.data[iid];
-            if (ins->op == PIR_OP_JMP || ins->op == PIR_OP_BR ||
-                ins->op == PIR_OP_INVOKE || ins->op == PIR_OP_INVOKE_INDIRECT) {
-                uint32_t nt = (ins->op == PIR_OP_JMP) ? 1u : 2u;
-                for (uint32_t ti = 0u; ti < nt; ++ti) {
-                    for (uint32_t ai = 0u; ai < ins->targets[ti].arg_count; ++ai) {
-                        PirOperand op = ins->targets[ti].args[ai];
-                        if (op.kind == PIR_OPER_VAL && op.u.val < nvals && root_alloca[op.u.val] != PIR_INVALID_ID) {
-                            state[root_alloca[op.u.val]] = 2u;
-                        }
-                    }
-                }
-            } else if (ins->op == PIR_OP_SWITCH) {
-                for (uint32_t ai = 0u; ai < ins->targets[0].arg_count; ++ai) {
-                    PirOperand op = ins->targets[0].args[ai];
+            uint32_t nt = pir_inst_target_count(ins);
+            for (uint32_t ti = 0u; ti < nt; ++ti) {
+                const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
+                for (uint32_t ai = 0u; ai < bt->arg_count; ++ai) {
+                    PirOperand op = bt->args[ai];
                     if (op.kind == PIR_OPER_VAL && op.u.val < nvals && root_alloca[op.u.val] != PIR_INVALID_ID) {
                         state[root_alloca[op.u.val]] = 2u;
-                    }
-                }
-                for (uint32_t ci = 0u; ci < ins->switch_case_count; ++ci) {
-                    for (uint32_t ai = 0u; ai < ins->switch_cases[ci].target.arg_count; ++ai) {
-                        PirOperand op = ins->switch_cases[ci].target.args[ai];
-                        if (op.kind == PIR_OPER_VAL && op.u.val < nvals && root_alloca[op.u.val] != PIR_INVALID_ID) {
-                            state[root_alloca[op.u.val]] = 2u;
-                        }
                     }
                 }
             }

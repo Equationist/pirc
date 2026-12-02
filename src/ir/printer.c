@@ -429,6 +429,13 @@ static void print_operand(const PirModule *mod, const PirFunction *fn,
             break;
         case PIR_OPER_UNDEF:
             fputs("undef", out);
+            if (op->has_explicit_type && op->call_abi != PIR_PARAM_BYVAL &&
+                op->type.kind != PIR_TYPE_NAMED_AGG &&
+                !(op->type.kind == PIR_TYPE_SCALAR && op->type.u.scalar == PIR_SCALAR_VOID)) {
+                fputc('.', out);
+                pir_print_type(mod, op->type, out);
+                self_typed_bits = true;
+            }
             break;
     }
     if (op->has_explicit_type && !self_typed_bits) {

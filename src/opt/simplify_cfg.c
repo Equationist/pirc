@@ -118,32 +118,14 @@ static bool prune_unreachable_blocks(PirFunction *fn, const PirCfg *cfg) {
         PirBlock *blk = &fn->blocks.data[b];
         if (blk->insts.len == 0u) continue;
         PirInst *term = &fn->insts.data[blk->insts.data[blk->insts.len - 1u]];
-        if (term->op == PIR_OP_JMP) {
-            if (term->targets[0].target < n) term->targets[0].target = remap[term->targets[0].target];
-        } else if (term->op == PIR_OP_BR || term->op == PIR_OP_INVOKE ||
-                   term->op == PIR_OP_INVOKE_INDIRECT) {
-            if (term->targets[0].target < n) term->targets[0].target = remap[term->targets[0].target];
-            if (term->targets[1].target < n) term->targets[1].target = remap[term->targets[1].target];
-        } else if (term->op == PIR_OP_SWITCH) {
-            if (term->targets[0].target < n) term->targets[0].target = remap[term->targets[0].target];
-            for (uint32_t c = 0u; c < term->switch_case_count; ++c) {
-                PirBlockId t = term->switch_cases[c].target.target;
-                if (t < n) {
-                    term->switch_cases[c].target.target = remap[t];
-                }
-            }
+        uint32_t nt = pir_inst_target_count(term);
+        for (uint32_t ti = 0u; ti < nt; ++ti) {
+            PirBranchTarget *bt = pir_inst_target(term, ti);
+            if (bt->target < n) bt->target = remap[bt->target];
         }
     }
     free(remap);
     return true;
-}
-
-static void remap_ops_arr(PirOperand *ops, uint32_t n, const PirValueId *remap, uint32_t nvals) {
-    for (uint32_t i = 0u; i < n; ++i) {
-        if (ops[i].kind == PIR_OPER_VAL && ops[i].u.val < nvals) {
-            ops[i].u.val = remap[ops[i].u.val];
-        }
-    }
 }
 
 static bool merge_single_pred(PirModule *mod, PirFunction *fn, const PirCfg *cfg) {
@@ -152,7 +134,7 @@ static bool merge_single_pred(PirModule *mod, PirFunction *fn, const PirCfg *cfg
     bool *merged = (bool *)calloc(nblks + 1u, sizeof(bool));
     PirValueId *remap = (PirValueId *)malloc((nvals + 1u) * sizeof(PirValueId));
     if (!merged || !remap) abort();
-    for (uint32_t v = 0u; v < nvals; ++v) remap[v] = v;
+    for (uint32_t v = 0u; v < nvals; ++v) remap[v] = PIR_INVALID_ID;
 
     bool any_merged = false;
     bool any_remap  = false;
@@ -180,25 +162,15 @@ static bool merge_single_pred(PirModule *mod, PirFunction *fn, const PirCfg *cfg
                 PirValueId pv = fn->blocks.data[b].params.data[k];
                 PirOperand arg = jmp_bt.args[k];
                 if (arg.kind == PIR_OPER_VAL) {
-                    PirValueId rv = arg.u.val;
-                    for (uint32_t s = 0u; s < nvals && rv < nvals && remap[rv] != rv; ++s) {
-                        rv = remap[rv];
-                    }
-                    if (pv < nvals) {
+                    PirValueId rv = pir_val_alias_resolve(remap, nvals, arg.u.val);
+                    if (pv < nvals && pv != rv) {
                         remap[pv] = rv;
                         any_remap = true;
                     }
                 } else {
                     PirType pty = fn->values.data[pv].type;
-                    PirOpcode cop = (arg.kind == PIR_OPER_SYM) ? PIR_OP_ADDR : PIR_OP_CONST;
-                    PirInst ci = pir_make_inst(cop, pty, src_line, 0u);
-                    ci.operands = pir_alloc_ops(mod, 1u);
-                    ci.operands[0] = arg;
-                    ci.operand_count = 1u;
-                    ci.results[0] = pv;
-                    fn->values.data[pv].def_block = a;
-                    fn->values.data[pv].param_index = 0u;
-                    pir_fn_append_inst(fn, &fn->blocks.data[a].insts, ci);
+                    (void)pir_emit_materialize_op(mod, fn, a, &fn->blocks.data[a].insts,
+                                                  pv, "mp", pty, arg, src_line, 0u);
                 }
             }
 
@@ -223,26 +195,7 @@ static bool merge_single_pred(PirModule *mod, PirFunction *fn, const PirCfg *cfg
     }
 
     if (any_remap) {
-        for (uint32_t v = 0u; v < nvals; ++v) {
-            PirValueId r = remap[v];
-            for (uint32_t s = 0u; s < nvals && r < nvals && remap[r] != r; ++s) {
-                r = remap[r];
-            }
-            remap[v] = r;
-        }
-        for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
-            const PirBlock *blk = &fn->blocks.data[b];
-            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-                PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-                remap_ops_arr(ins->operands, ins->operand_count, remap, nvals);
-                remap_ops_arr(ins->targets[0].args, ins->targets[0].arg_count, remap, nvals);
-                remap_ops_arr(ins->targets[1].args, ins->targets[1].arg_count, remap, nvals);
-                for (uint32_t c = 0u; c < ins->switch_case_count; ++c) {
-                    remap_ops_arr(ins->switch_cases[c].target.args,
-                                  ins->switch_cases[c].target.arg_count, remap, nvals);
-                }
-            }
-        }
+        pir_fn_apply_val_alias(fn, remap, nvals);
     }
 
     free(remap);
@@ -880,16 +833,11 @@ static uint32_t count_val_uses_in_fn(const PirFunction *fn, PirValueId v) {
             for (uint32_t k = 0u; k < ins->operand_count; ++k) {
                 if (ins->operands[k].kind == PIR_OPER_VAL && ins->operands[k].u.val == v) cnt++;
             }
-            for (uint32_t t = 0u; t < 2u; ++t) {
-                for (uint32_t k = 0u; k < ins->targets[t].arg_count; ++k) {
-                    if (ins->targets[t].args[k].kind == PIR_OPER_VAL &&
-                        ins->targets[t].args[k].u.val == v) cnt++;
-                }
-            }
-            for (uint32_t sc = 0u; sc < ins->switch_case_count; ++sc) {
-                for (uint32_t k = 0u; k < ins->switch_cases[sc].target.arg_count; ++k) {
-                    if (ins->switch_cases[sc].target.args[k].kind == PIR_OPER_VAL &&
-                        ins->switch_cases[sc].target.args[k].u.val == v) cnt++;
+            uint32_t nt = pir_inst_target_count(ins);
+            for (uint32_t ti = 0u; ti < nt; ++ti) {
+                const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
+                for (uint32_t k = 0u; k < bt->arg_count; ++k) {
+                    if (bt->args[k].kind == PIR_OPER_VAL && bt->args[k].u.val == v) cnt++;
                 }
             }
         }
@@ -899,6 +847,8 @@ static uint32_t count_val_uses_in_fn(const PirFunction *fn, PirValueId v) {
 
 static bool match_self_call_inst(const PirFunction *fn, const PirInst *ins) {
     return ins->op == PIR_OP_CALL &&
+           ins->sig_id == PIR_INVALID_ID &&
+           ins->unwind_lpad_id == 0u &&
            ins->operand_count == 1u + fn->param_count &&
            ins->operands[0].kind == PIR_OPER_SYM &&
            ins->operands[0].u.sym.name != NULL &&
@@ -1001,6 +951,9 @@ static bool eliminate_self_tail_calls(PirModule *mod, PirFunction *fn) {
             }
             if (pir_call_is_returns_twice(mod, ins)) {
                 return false;
+            }
+            if (ins->op == PIR_OP_TAILCALL || ins->op == PIR_OP_TAILCALL_INDIRECT) {
+                acc_conflict = true;
             }
         }
         if (match_direct_tail_block(fn, blk)) {
@@ -1473,15 +1426,9 @@ void pir_opt_simplify_cfg(PirModule *mod, PirFunction *fn) {
 }
 
 static void split_one_edge(PirModule *mod, PirFunction *fn, PirInstId term_id,
-                           int slot_kind, uint32_t idx, PirBlockId dest) {
+                           uint32_t target_idx, PirBlockId dest) {
     PirBlockId e = pir_fn_new_block(mod, fn, "edge", fn->insts.data[term_id].src_line);
-
-    PirBranchTarget *bt = NULL;
-    if (slot_kind == 0) {
-        bt = &fn->insts.data[term_id].targets[idx];
-    } else {
-        bt = &fn->insts.data[term_id].switch_cases[idx].target;
-    }
+    PirBranchTarget *bt = pir_inst_target(&fn->insts.data[term_id], target_idx);
 
     PirInst jmp = pir_make_inst(PIR_OP_JMP, pir_type_scalar(PIR_SCALAR_VOID),
                                 fn->insts.data[term_id].src_line, 0u);
@@ -1507,25 +1454,12 @@ void pir_opt_edge_split(PirModule *mod, PirFunction *fn) {
         PirBlock *ba = &fn->blocks.data[a];
         if (ba->insts.len == 0u) continue;
         PirInstId term_id = ba->insts.data[ba->insts.len - 1u];
-        PirOpcode op = fn->insts.data[term_id].op;
-
-        if (op == PIR_OP_BR) {
-            for (uint32_t s = 0u; s < 2u; ++s) {
-                PirBlockId dst = fn->insts.data[term_id].targets[s].target;
+        uint32_t nt = pir_inst_target_count(&fn->insts.data[term_id]);
+        if (nt > 1u) {
+            for (uint32_t ti = 0u; ti < nt; ++ti) {
+                PirBlockId dst = pir_inst_target(&fn->insts.data[term_id], ti)->target;
                 if (dst < orig_n && cfg.preds[dst].len > 1u) {
-                    split_one_edge(mod, fn, term_id, 0, s, dst);
-                }
-            }
-        } else if (op == PIR_OP_SWITCH && fn->insts.data[term_id].switch_case_count > 0u) {
-            PirBlockId def_dst = fn->insts.data[term_id].targets[0].target;
-            if (def_dst < orig_n && cfg.preds[def_dst].len > 1u) {
-                split_one_edge(mod, fn, term_id, 0, 0u, def_dst);
-            }
-            uint32_t nc = fn->insts.data[term_id].switch_case_count;
-            for (uint32_t c = 0u; c < nc; ++c) {
-                PirBlockId cdst = fn->insts.data[term_id].switch_cases[c].target.target;
-                if (cdst < orig_n && cfg.preds[cdst].len > 1u) {
-                    split_one_edge(mod, fn, term_id, 1, c, cdst);
+                    split_one_edge(mod, fn, term_id, ti, dst);
                 }
             }
         }
@@ -1566,11 +1500,10 @@ static void replace_val_in_block(PirFunction *fn, PirBlockId bid, PirValueId old
     for (uint32_t j = 0u; j < blk->insts.len; ++j) {
         PirInst *ins = &fn->insts.data[blk->insts.data[j]];
         replace_val_in_ops(ins->operands, ins->operand_count, old_v, new_v);
-        replace_val_in_ops(ins->targets[0].args, ins->targets[0].arg_count, old_v, new_v);
-        replace_val_in_ops(ins->targets[1].args, ins->targets[1].arg_count, old_v, new_v);
-        for (uint32_t sc = 0u; sc < ins->switch_case_count; ++sc) {
-            replace_val_in_ops(ins->switch_cases[sc].target.args,
-                               ins->switch_cases[sc].target.arg_count, old_v, new_v);
+        uint32_t nt = pir_inst_target_count(ins);
+        for (uint32_t ti = 0u; ti < nt; ++ti) {
+            PirBranchTarget *bt = pir_inst_target(ins, ti);
+            replace_val_in_ops(bt->args, bt->arg_count, old_v, new_v);
         }
     }
 }
@@ -1815,22 +1748,17 @@ static bool try_rotate_one_loop(PirModule *mod, PirFunction *fn, const PirCfg *c
             }
             fn->blocks.data[latch].insts.len--;
 
-            /* Materialize any non-VAL next_ops via PIR_OP_CONST so cloned H insts always have VALs. */
+            /* Materialize any non-VAL next_ops so cloned H insts always have VALs. */
             PirValueId next_vals[8];
             for (uint32_t k = 0u; k < nparams; ++k) {
                 if (next_ops[k].kind == PIR_OPER_VAL) {
                     next_vals[k] = next_ops[k].u.val;
                 } else {
-                    PirOpcode cop = (next_ops[k].kind == PIR_OPER_SYM) ? PIR_OP_ADDR : PIR_OP_CONST;
-                    PirValueId cv = pir_fn_new_val(mod, fn, "lrc", h_ptys[k], latch, PIR_INVALID_ID, 0u);
-                    PirInst ci = pir_make_inst(cop, h_ptys[k], hterm_snap.src_line, hterm_snap.loc_idx);
-                    ci.operands = pir_alloc_ops(mod, 1u);
-                    ci.operands[0] = next_ops[k];
-                    ci.operands[0].type = h_ptys[k];
-                    ci.operand_count = 1u;
-                    ci.results[0] = cv;
-                    pir_fn_append_inst(fn, &fn->blocks.data[latch].insts, ci);
-                    next_vals[k] = cv;
+                    next_vals[k] = pir_emit_materialize_op(mod, fn, latch,
+                                                           &fn->blocks.data[latch].insts,
+                                                           PIR_INVALID_ID, "lrc", h_ptys[k],
+                                                           next_ops[k], hterm_snap.src_line,
+                                                           hterm_snap.loc_idx);
                 }
             }
 

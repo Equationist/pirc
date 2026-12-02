@@ -139,15 +139,6 @@ static PirOperand clear_call_meta(PirOperand op) {
     return op;
 }
 
-static PirValueId ptr_op_to_val(PirModule *mod, PirFunction *fn, PirBlockId blk,
-                                PirInstIdVec *out, PirOperand op, uint32_t ln, uint32_t lc) {
-    op = clear_call_meta(op);
-    if (op.kind == PIR_OPER_VAL) return op.u.val;
-    PirOpcode cop = (op.kind == PIR_OPER_SYM) ? PIR_OP_ADDR : PIR_OP_CONST;
-    return pir_lower_emit_un(mod, fn, blk, out, cop, pir_type_scalar(PIR_SCALAR_PTR),
-                             op, ln, lc, PIR_INVALID_ID);
-}
-
 static void cabi_emit_memop(PirModule *mod, PirFunction *fn, PirInstIdVec *out,
                             PirOpcode op, uint32_t align, PirOperand dst, PirOperand src,
                             uint64_t len, PirType idx_ty, uint32_t ln, uint32_t lc) {
@@ -522,7 +513,7 @@ static void pack_byval_arg(PirModule *mod, const PirTargetSpec *target,
         load_base_v  = stg_v;
         load_base_al = stg_al;
     } else {
-        load_base_v = ptr_op_to_val(mod, fn, blk, out, src_ptr, ln, lc);
+        load_base_v = pir_lower_ptr_op_to_val(mod, fn, blk, out, src_ptr, ln, lc);
     }
 
     for (uint32_t k = 0u; k < info->reg_count; ++k) {
@@ -888,7 +879,7 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
 
         PirTypeLayout ly = pir_type_layout(mod, target, plan->retbuf_agg_ty);
         PirTypeLayout rl = pir_type_layout(mod, target, rty);
-        PirValueId rb_out_v = ptr_op_to_val(mod, fn, blk, out, retbuf_out_ptr, ln, lc);
+        PirValueId rb_out_v = pir_lower_ptr_op_to_val(mod, fn, blk, out, retbuf_out_ptr, ln, lc);
         if (ly.size >= roff + rl.size && ly.align >= rl.align && (roff % rl.align) == 0u) {
             PirValueId dp = pir_emit_ptr_add_const(mod, fn, blk, out, rb_out_v, roff, target, ln, lc);
             PirInst st = pir_make_inst(PIR_OP_STORE, rty, ln, lc);

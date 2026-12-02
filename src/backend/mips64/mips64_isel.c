@@ -1152,8 +1152,24 @@ static void isel_inst(Mips64ISelCtx *c, const PirInst *inst) {
             return;
         }
 
-        case PIR_OP_PTRTOINT:
-        case PIR_OP_INTTOPTR:
+        case PIR_OP_PTRTOINT: {
+            MVReg dst = c->val_vreg[inst->results[0]];
+            MVReg src = mat_op(c, &inst->operands[0], loc);
+            if (inst->ty.kind == PIR_TYPE_SCALAR && inst->ty.u.scalar == PIR_SCALAR_I32) {
+                src = emit_sext_bits(c, src, 32u, loc);
+            }
+            emit_copy(c, dst, src, 8u, loc);
+            return;
+        }
+
+        case PIR_OP_INTTOPTR: {
+            MVReg dst = c->val_vreg[inst->results[0]];
+            MVReg src = mat_op(c, &inst->operands[0], loc);
+            src = normalize_int(c, src, inst->operands[0].type, false, loc);
+            emit_copy(c, dst, src, 8u, loc);
+            return;
+        }
+
         case PIR_OP_ADDRSPACECAST: {
             MVReg dst = c->val_vreg[inst->results[0]];
             MVReg src = mat_op(c, &inst->operands[0], loc);

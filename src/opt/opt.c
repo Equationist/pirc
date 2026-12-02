@@ -379,6 +379,69 @@ bool pir_op_const_int(const PirFunction *fn, PirOperand op, uint64_t *out) {
     return true;
 }
 
+bool pir_op_const_i64(const PirFunction *fn, PirOperand op, int64_t *out) {
+    PirOperand imm;
+    if (!pir_op_const_int_op(fn, op, &imm) || imm.u.imm_int.hi != 0u) return false;
+    if (out) {
+        uint64_t v = imm.u.imm_int.is_negative ? (UINT64_C(0) - imm.u.imm_int.lo) : imm.u.imm_int.lo;
+        uint32_t bits = pir_scalar_int_bits(imm.type);
+        *out = (bits > 0u) ? pir_sext_bits(v, bits) : (int64_t)v;
+    }
+    return true;
+}
+
+PirValueId pir_emit_materialize_op(PirModule *mod, PirFunction *fn,
+                                   PirBlockId bid, PirInstIdVec *out_insts,
+                                   PirValueId dst_val, const char *prefix,
+                                   PirType ty, PirOperand op,
+                                   uint32_t src_line, uint32_t loc_idx) {
+    if (dst_val == PIR_INVALID_ID) {
+        dst_val = pir_fn_new_val(mod, fn, prefix, ty, bid, PIR_INVALID_ID, 0u);
+    } else {
+        fn->values.data[dst_val].def_block   = bid;
+        fn->values.data[dst_val].param_index = 0u;
+    }
+
+    PirInst ci;
+    if (ty.kind == PIR_TYPE_VECTOR) {
+        PirType ety = pir_type_scalar(pir_vec_elem_scalar(ty.u.vec));
+        ci = pir_make_inst(PIR_OP_SPLAT, ty, src_line, loc_idx);
+        ci.operands      = pir_alloc_ops(mod, 1u);
+        ci.operand_count = 1u;
+        if (op.kind == PIR_OPER_UNDEF) {
+            memset(&ci.operands[0], 0, sizeof(ci.operands[0]));
+            ci.operands[0].kind = PIR_OPER_UNDEF;
+            ci.operands[0].type = ety;
+        } else {
+            ci.operands[0] = op;
+            pir_op_strip_call_meta(&ci.operands[0]);
+            ci.operands[0].has_explicit_type = false;
+            ci.operands[0].type = ety;
+        }
+    } else {
+        PirOpcode cop = (op.kind == PIR_OPER_SYM) ? PIR_OP_ADDR : PIR_OP_CONST;
+        ci = pir_make_inst(cop, ty, src_line, loc_idx);
+        ci.operands      = pir_alloc_ops(mod, 1u);
+        ci.operand_count = 1u;
+        ci.operands[0]   = op;
+        pir_op_strip_call_meta(&ci.operands[0]);
+        ci.operands[0].has_explicit_type = false;
+        if (cop == PIR_OP_CONST) {
+            ci.operands[0].type = ty;
+        }
+    }
+    ci.results[0] = dst_val;
+    pir_fn_append_inst(fn, out_insts, ci);
+    return dst_val;
+}
+
+void pir_dbg_value_set_undef(PirInst *ins, PirType ty) {
+    if (!ins || ins->operand_count < 1u) return;
+    memset(&ins->operands[0], 0, sizeof(ins->operands[0]));
+    ins->operands[0].kind = PIR_OPER_UNDEF;
+    ins->operands[0].type = ty;
+}
+
 PirValueId pir_val_alias_resolve(PirValueId *alias, uint32_t nvals, PirValueId v) {
     PirValueId root = v;
     uint32_t steps = 0u;
@@ -409,11 +472,10 @@ void pir_fn_apply_val_alias(PirFunction *fn, PirValueId *alias, uint32_t nvals) 
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             PirInst *ins = &fn->insts.data[blk->insts.data[j]];
             pir_ops_resolve_alias(alias, nvals, ins->operands, ins->operand_count);
-            pir_ops_resolve_alias(alias, nvals, ins->targets[0].args, ins->targets[0].arg_count);
-            pir_ops_resolve_alias(alias, nvals, ins->targets[1].args, ins->targets[1].arg_count);
-            for (uint32_t c = 0u; c < ins->switch_case_count; ++c) {
-                pir_ops_resolve_alias(alias, nvals, ins->switch_cases[c].target.args,
-                                      ins->switch_cases[c].target.arg_count);
+            uint32_t nt = pir_inst_target_count(ins);
+            for (uint32_t ti = 0u; ti < nt; ++ti) {
+                PirBranchTarget *bt = pir_inst_target(ins, ti);
+                pir_ops_resolve_alias(alias, nvals, bt->args, bt->arg_count);
             }
         }
     }
@@ -554,13 +616,10 @@ static bool ops_contain_val(const PirOperand *ops, uint32_t n, PirValueId v) {
 
 bool pir_inst_uses_val(const PirInst *ins, PirValueId v) {
     if (ops_contain_val(ins->operands, ins->operand_count, v)) return true;
-    if (ops_contain_val(ins->targets[0].args, ins->targets[0].arg_count, v)) return true;
-    if (ops_contain_val(ins->targets[1].args, ins->targets[1].arg_count, v)) return true;
-    for (uint32_t c = 0u; c < ins->switch_case_count; ++c) {
-        if (ops_contain_val(ins->switch_cases[c].target.args,
-                            ins->switch_cases[c].target.arg_count, v)) {
-            return true;
-        }
+    uint32_t nt = pir_inst_target_count(ins);
+    for (uint32_t ti = 0u; ti < nt; ++ti) {
+        const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
+        if (ops_contain_val(bt->args, bt->arg_count, v)) return true;
     }
     return false;
 }
@@ -580,11 +639,10 @@ uint32_t *pir_fn_build_use_counts(const PirFunction *fn) {
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
             bump_use_ops(uc, nvals, ins->operands, ins->operand_count);
-            bump_use_ops(uc, nvals, ins->targets[0].args, ins->targets[0].arg_count);
-            bump_use_ops(uc, nvals, ins->targets[1].args, ins->targets[1].arg_count);
-            for (uint32_t c = 0u; c < ins->switch_case_count; ++c) {
-                bump_use_ops(uc, nvals, ins->switch_cases[c].target.args,
-                             ins->switch_cases[c].target.arg_count);
+            uint32_t nt = pir_inst_target_count(ins);
+            for (uint32_t ti = 0u; ti < nt; ++ti) {
+                const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
+                bump_use_ops(uc, nvals, bt->args, bt->arg_count);
             }
         }
     }
@@ -758,14 +816,10 @@ void pir_opt_prune_dead_internal_funcs(PirModule *mod) {
             for (uint32_t j = 0u; j < blk->insts.len; ++j) {
                 const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
                 mark_func_ops_alive(mod, ins->operands, ins->operand_count, alive, wl, &wl_len);
-                mark_func_ops_alive(mod, ins->targets[0].args, ins->targets[0].arg_count,
-                                    alive, wl, &wl_len);
-                mark_func_ops_alive(mod, ins->targets[1].args, ins->targets[1].arg_count,
-                                    alive, wl, &wl_len);
-                for (uint32_t c = 0u; c < ins->switch_case_count; ++c) {
-                    mark_func_ops_alive(mod, ins->switch_cases[c].target.args,
-                                        ins->switch_cases[c].target.arg_count,
-                                        alive, wl, &wl_len);
+                uint32_t nt = pir_inst_target_count(ins);
+                for (uint32_t ti = 0u; ti < nt; ++ti) {
+                    const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
+                    mark_func_ops_alive(mod, bt->args, bt->arg_count, alive, wl, &wl_len);
                 }
             }
         }

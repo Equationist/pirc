@@ -550,6 +550,124 @@ static void emit_gp_to_fp(Sparc64ISelCtx *c, MVReg dst, MVReg src, uint8_t w, ui
     emit(c, minst_make_2(MI_T2_VMOV_G2S, w, loc, mop_vreg_def(dst), mop_vreg_use(src)));
 }
 
+static void emit_bc_trap(Sparc64ISelCtx *c, MVReg a, MVReg b, MCond cond, uint32_t loc) {
+    uint32_t b_trap = mfunc_new_block(c->mf, "trap");
+    uint32_t b_ok   = mfunc_new_block(c->mf, "trap_ok");
+    emit(c, minst_make_4(MI_T2_BC, 8u, loc,
+        mop_vreg_use(a), mop_vreg_use(b), mop_cond(cond), mop_block(b_trap)));
+    emit(c, minst_make_1(MI_T2_B, 8u, loc, mop_block(b_ok)));
+    mfunc_add_edge(c->mf, c->cur_mblk, b_trap);
+    mfunc_add_edge(c->mf, c->cur_mblk, b_ok);
+    c->cur_mblk = b_trap;
+    MInst tr = minst_make(MI_T2_TRAP, 8u, loc);
+    emit(c, tr);
+    c->cur_mblk = b_ok;
+}
+
+static void emit_bci_trap(Sparc64ISelCtx *c, MVReg a, int64_t imm, MCond cond, uint32_t loc) {
+    uint32_t b_trap = mfunc_new_block(c->mf, "trap");
+    uint32_t b_ok   = mfunc_new_block(c->mf, "trap_ok");
+    emit(c, minst_make_4(MI_T2_BCI, 8u, loc,
+        mop_vreg_use(a), mop_imm(imm), mop_cond(cond), mop_block(b_trap)));
+    emit(c, minst_make_1(MI_T2_B, 8u, loc, mop_block(b_ok)));
+    mfunc_add_edge(c->mf, c->cur_mblk, b_trap);
+    mfunc_add_edge(c->mf, c->cur_mblk, b_ok);
+    c->cur_mblk = b_trap;
+    MInst tr = minst_make(MI_T2_TRAP, 8u, loc);
+    emit(c, tr);
+    c->cur_mblk = b_ok;
+}
+
+static void emit_div_ovf_trap(Sparc64ISelCtx *c, MVReg a, MVReg b, uint8_t w, uint32_t loc) {
+    uint64_t min_u = (w == 1u) ? (uint64_t)(int64_t)INT8_MIN
+                   : (w == 2u) ? (uint64_t)(int64_t)INT16_MIN
+                   : (w == 4u) ? (uint64_t)(int64_t)INT32_MIN
+                               : (uint64_t)INT64_MIN;
+    MVReg cmin = new_gp(c), cm1 = new_gp(c);
+    MVReg d1 = new_gp(c), d2 = new_gp(c), both = new_gp(c);
+    emit_li(c, cmin, min_u, loc);
+    emit_li(c, cm1, UINT64_MAX, loc);
+    emit(c, minst_make_3(MI_T2_XOR, 8u, loc, mop_vreg_def(d1), mop_vreg_use(a), mop_vreg_use(cmin)));
+    emit(c, minst_make_3(MI_T2_XOR, 8u, loc, mop_vreg_def(d2), mop_vreg_use(b), mop_vreg_use(cm1)));
+    emit(c, minst_make_3(MI_T2_OR, 8u, loc, mop_vreg_def(both), mop_vreg_use(d1), mop_vreg_use(d2)));
+    emit_bci_trap(c, both, 0, MCOND_EQ, loc);
+}
+
+static void emit_arith_trap(Sparc64ISelCtx *c, PirOpcode op, MVReg dst,
+                            const PirOperand *op0, const PirOperand *op1,
+                            uint8_t w, bool is_signed, uint32_t loc) {
+    MVReg a = mat_ext(c, op0, w, is_signed, loc);
+    MVReg b = mat_ext(c, op1, w, is_signed, loc);
+    MOpcode mop = (op == PIR_OP_ADD) ? MI_T2_ADD
+                : (op == PIR_OP_SUB) ? MI_T2_SUB : MI_T2_MUL;
+    emit(c, minst_make_3(mop, 8u, loc, mop_vreg_def(dst), mop_vreg_use(a), mop_vreg_use(b)));
+
+    if (w < 8u) {
+        MVReg chk = new_gp(c);
+        emit_ext(c, chk, dst, w, is_signed, loc);
+        emit_bc_trap(c, dst, chk, MCOND_NE, loc);
+        return;
+    }
+    if (op == PIR_OP_MUL) {
+        /* 64-bit mul overflow check: if a != 0, catch (-1 * INT64_MIN) for signed,
+         * then verify (dst / a) == b via hardware sdivx/udivx. */
+        uint32_t b_nz = mfunc_new_block(c->mf, "mul_nz");
+        uint32_t b_ok = mfunc_new_block(c->mf, "mul_ok");
+        emit(c, minst_make_2(MI_T2_BR_Z, 8u, loc, mop_vreg_use(a), mop_block(b_ok)));
+        emit(c, minst_make_1(MI_T2_B, 8u, loc, mop_block(b_nz)));
+        mfunc_add_edge(c->mf, c->cur_mblk, b_ok);
+        mfunc_add_edge(c->mf, c->cur_mblk, b_nz);
+
+        c->cur_mblk = b_nz;
+        if (is_signed) {
+            emit_div_ovf_trap(c, b, a, 8u, loc);
+        }
+        MVReg q = new_gp(c);
+        MInst dv = minst_make_3(MI_T2_DIV, 8u, loc, mop_vreg_def(q), mop_vreg_use(dst), mop_vreg_use(a));
+        dv.is_signed = is_signed;
+        emit(c, dv);
+        emit_bc_trap(c, q, b, MCOND_NE, loc);
+        emit(c, minst_make_1(MI_T2_B, 8u, loc, mop_block(b_ok)));
+        mfunc_add_edge(c->mf, c->cur_mblk, b_ok);
+
+        c->cur_mblk = b_ok;
+        return;
+    }
+    if (!is_signed) {
+        if (op == PIR_OP_ADD) emit_bc_trap(c, dst, a, MCOND_CC, loc);
+        else                  emit_bc_trap(c, a, b, MCOND_CC, loc);
+        return;
+    }
+    bool is_add = (op == PIR_OP_ADD);
+    MVReg x1 = new_gp(c), x2 = new_gp(c), x3 = new_gp(c);
+    emit(c, minst_make_3(MI_T2_XOR, 8u, loc, mop_vreg_def(x1),
+        mop_vreg_use(is_add ? dst : a), mop_vreg_use(is_add ? a : b)));
+    emit(c, minst_make_3(MI_T2_XOR, 8u, loc, mop_vreg_def(x2),
+        mop_vreg_use(is_add ? dst : a), mop_vreg_use(is_add ? b : dst)));
+    emit(c, minst_make_3(MI_T2_AND, 8u, loc, mop_vreg_def(x3), mop_vreg_use(x1), mop_vreg_use(x2)));
+    emit_bci_trap(c, x3, 0, MCOND_LT, loc);
+}
+
+static uint32_t sp64_group_layout(uint32_t start_slot, uint32_t gw, const uint8_t *kw,
+                                  uint32_t *out_slot, uint32_t *out_sub) {
+    uint32_t cur_slot = start_slot;
+    uint32_t cur_sub  = 0u;
+    for (uint32_t k = 0u; k < gw; ++k) {
+        out_slot[k] = cur_slot;
+        out_sub[k]  = cur_sub;
+        if (kw[k] == 8u) {
+            cur_slot++;
+            cur_sub = 0u;
+        } else if (cur_sub == 0u && k + 1u < gw && kw[k + 1u] == 4u) {
+            cur_sub = 4u;
+        } else {
+            cur_slot++;
+            cur_sub = 0u;
+        }
+    }
+    return cur_slot;
+}
+
 static void isel_call(Sparc64ISelCtx *c, const PirInst *inst, uint32_t loc) {
     c->mf->has_calls = true;
     PirCallSigInfo csig;
@@ -594,19 +712,34 @@ static void isel_call(Sparc64ISelCtx *c, const PirInst *inst, uint32_t loc) {
             bool fp = pir_isel_is_fp_type(op->type);
             uint8_t aw = sp64_val_width(op->type);
 
-            MVReg v = mat_op(c, op, loc);
-            if (!is_va_anon && fp && aw == 4u && pd &&
-                (pd->abi_group_words == 2u || pd->abi_group_words == 4u) &&
-                i + pd->abi_group_words <= nargs) {
-                uint32_t gw = pd->abi_group_words;
-                arg_vregs[i] = v;
-                for (uint32_t k = 1u; k < gw; ++k) {
-                    arg_vregs[i + k] = mat_op(c, &inst->operands[first_arg + i + k], loc);
+            uint32_t gw = (!is_va_anon && op->call_group_words >= 2u) ? op->call_group_words
+                        : (!is_va_anon && pd && pd->abi_group_words >= 2u) ? pd->abi_group_words : 0u;
+            if (gw >= 2u && gw <= 4u && i + gw <= nargs) {
+                uint8_t kw[4];
+                uint32_t gslots[4], gsubs[4];
+                for (uint32_t k = 0u; k < gw; ++k) {
+                    kw[k] = sp64_val_width(inst->operands[first_arg + i + k].type);
                 }
-                p0_slot += (gw + 1u) / 2u;
+                p0_slot = sp64_group_layout(p0_slot, gw, kw, gslots, gsubs);
+                for (uint32_t k = 0u; k < gw; ++k) {
+                    const PirOperand *gop = &inst->operands[first_arg + i + k];
+                    MVReg gv = mat_op(c, gop, loc);
+                    if (!pir_isel_is_fp_type(gop->type) && kw[k] == 4u && gslots[k] < 6u) {
+                        MVReg ev = new_gp(c);
+                        if (gsubs[k] == 0u) {
+                            emit(c, minst_make_3(MI_T2_SHLI, 8u, loc,
+                                mop_vreg_def(ev), mop_vreg_use(gv), mop_imm(32)));
+                        } else {
+                            emit_ext(c, ev, gv, 4u, false, loc);
+                        }
+                        gv = ev;
+                    }
+                    arg_vregs[i + k] = gv;
+                }
                 i += gw - 1u;
                 continue;
             }
+            MVReg v = mat_op(c, op, loc);
             if (is_va_anon && fp) {
                 if (aw == 4u) {
                     MVReg f64r = new_fp(c, 8u);
@@ -644,22 +777,25 @@ static void isel_call(Sparc64ISelCtx *c, const PirInst *inst, uint32_t loc) {
         bool fp = pir_isel_is_fp_type(op->type);
         uint8_t aw = sp64_val_width(op->type);
 
-        if (!is_va_anon && fp && aw == 4u && pd &&
-            (pd->abi_group_words == 2u || pd->abi_group_words == 4u) &&
-            i + pd->abi_group_words <= nargs) {
-            uint32_t gw = pd->abi_group_words;
-            for (uint32_t k = 0u; k < gw; k += 2u) {
-                if (slot >= 16u) {
-                    uint64_t soff = (uint64_t)(slot - 6u) * 8u;
-                    emit(c, minst_make_2(MI_STORE_OUTARG, 4u, loc,
+        uint32_t gw = (!is_va_anon && op->call_group_words >= 2u) ? op->call_group_words
+                    : (!is_va_anon && pd && pd->abi_group_words >= 2u) ? pd->abi_group_words : 0u;
+        if (gw >= 2u && gw <= 4u && i + gw <= nargs) {
+            uint8_t kw[4];
+            uint32_t gslots[4], gsubs[4];
+            for (uint32_t k = 0u; k < gw; ++k) {
+                kw[k] = sp64_val_width(inst->operands[first_arg + i + k].type);
+            }
+            slot = sp64_group_layout(slot, gw, kw, gslots, gsubs);
+            for (uint32_t k = 0u; k < gw; ++k) {
+                bool gfp = pir_isel_is_fp_type(inst->operands[first_arg + i + k].type);
+                uint32_t reg_lim = gfp ? 16u : 6u;
+                if (gslots[k] >= reg_lim) {
+                    uint64_t soff = (uint64_t)(gslots[k] - 6u) * 8u + gsubs[k];
+                    emit(c, minst_make_2(MI_STORE_OUTARG, kw[k], loc,
                         mop_vreg_use(arg_vregs[i + k]), mop_imm((int64_t)soff)));
-                    if (k + 1u < gw) {
-                        emit(c, minst_make_2(MI_STORE_OUTARG, 4u, loc,
-                            mop_vreg_use(arg_vregs[i + k + 1u]), mop_imm((int64_t)(soff + 4u))));
-                    }
-                    if (soff + 8u > max_out) max_out = soff + 8u;
+                    uint64_t end_off = ((uint64_t)(gslots[k] - 6u) + 1u) * 8u;
+                    if (end_off > max_out) max_out = end_off;
                 }
-                slot++;
             }
             i += gw - 1u;
             continue;
@@ -677,8 +813,11 @@ static void isel_call(Sparc64ISelCtx *c, const PirInst *inst, uint32_t loc) {
         }
 
         if (fp) {
+            bool f32_lo = (aw == 4u) &&
+                          ((op->call_stack_align == 4u) || (pd && pd->abi_stack_align == 4u));
+            uint32_t sub = (aw == 4u && !f32_lo) ? 4u : 0u;
             if (slot >= 16u) {
-                uint64_t soff = (uint64_t)(slot - 6u) * 8u + (aw == 4u ? 4u : 0u);
+                uint64_t soff = (uint64_t)(slot - 6u) * 8u + sub;
                 emit(c, minst_make_2(MI_STORE_OUTARG, aw, loc,
                     mop_vreg_use(arg_vregs[i]), mop_imm((int64_t)soff)));
                 uint64_t end_off = ((uint64_t)(slot - 6u) + 1u) * 8u;
@@ -708,18 +847,25 @@ static void isel_call(Sparc64ISelCtx *c, const PirInst *inst, uint32_t loc) {
         bool fp = pir_isel_is_fp_type(op->type);
         uint8_t aw = sp64_val_width(op->type);
 
-        if (!is_va_anon && fp && aw == 4u && pd &&
-            (pd->abi_group_words == 2u || pd->abi_group_words == 4u) &&
-            i + pd->abi_group_words <= nargs) {
-            uint32_t gw = pd->abi_group_words;
-            for (uint32_t k = 0u; k < gw; k += 2u) {
-                if (slot < 16u) {
-                    emit_copy_v2p(c, SPARC_F(slot * 2u), arg_vregs[i + k], 4u, loc);
-                    if (k + 1u < gw) {
-                        emit_copy_v2p(c, SPARC_F(slot * 2u + 1u), arg_vregs[i + k + 1u], 4u, loc);
+        uint32_t gw = (!is_va_anon && op->call_group_words >= 2u) ? op->call_group_words
+                    : (!is_va_anon && pd && pd->abi_group_words >= 2u) ? pd->abi_group_words : 0u;
+        if (gw >= 2u && gw <= 4u && i + gw <= nargs) {
+            uint8_t kw[4];
+            uint32_t gslots[4], gsubs[4];
+            for (uint32_t k = 0u; k < gw; ++k) {
+                kw[k] = sp64_val_width(inst->operands[first_arg + i + k].type);
+            }
+            slot = sp64_group_layout(slot, gw, kw, gslots, gsubs);
+            for (uint32_t k = 0u; k < gw; ++k) {
+                bool gfp = pir_isel_is_fp_type(inst->operands[first_arg + i + k].type);
+                if (gfp) {
+                    if (gslots[k] < 16u) {
+                        MPReg fpreg = SPARC_F(gslots[k] * 2u + (gsubs[k] / 4u));
+                        emit_copy_v2p(c, fpreg, arg_vregs[i + k], kw[k], loc);
                     }
+                } else if (gslots[k] < 6u) {
+                    emit_copy_v2p(c, SPARC_O(gslots[k]), arg_vregs[i + k], 8u, loc);
                 }
-                slot++;
             }
             i += gw - 1u;
             continue;
@@ -734,8 +880,10 @@ static void isel_call(Sparc64ISelCtx *c, const PirInst *inst, uint32_t loc) {
         }
 
         if (fp) {
+            bool f32_lo = (aw == 4u) &&
+                          ((op->call_stack_align == 4u) || (pd && pd->abi_stack_align == 4u));
             if (slot < 16u) {
-                MPReg fpreg = (aw == 4u) ? SPARC_F(slot * 2u + 1u) : SPARC_F(slot * 2u);
+                MPReg fpreg = (aw == 4u && !f32_lo) ? SPARC_F(slot * 2u + 1u) : SPARC_F(slot * 2u);
                 emit_copy_v2p(c, fpreg, arg_vregs[i], aw, loc);
             }
             slot++;
@@ -782,6 +930,17 @@ static void isel_call(Sparc64ISelCtx *c, const PirInst *inst, uint32_t loc) {
                 MInst st = minst_make_3(MI_T2_VST, rw, loc,
                     mop_vreg_use(ret_vs[k]), mop_vreg_use(ret_buf), mop_imm((int64_t)off));
                 st.aux_width = (cabi_ret.agg_align >= rw && (off % rw) == 0u) ? rw : 1u;
+                emit(c, st);
+            } else if (rw == 4u) {
+                MVReg sv = ret_vs[k];
+                if ((off % 8u) == 0u) {
+                    sv = new_gp(c);
+                    emit(c, minst_make_3(MI_T2_LSRI, 8u, loc,
+                        mop_vreg_def(sv), mop_vreg_use(ret_vs[k]), mop_imm(32)));
+                }
+                MInst st = minst_make_3(MI_T2_ST, 4u, loc,
+                    mop_vreg_use(sv), mop_vreg_use(ret_buf), mop_imm((int64_t)off));
+                st.aux_width = (cabi_ret.agg_align >= 4u && (off % 4u) == 0u) ? 4u : 1u;
                 emit(c, st);
             } else {
                 uint64_t rem = (cabi_ret.agg_size > off) ? (cabi_ret.agg_size - off) : 0u;
@@ -1016,6 +1175,11 @@ static void isel_inst(Sparc64ISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_SUB: {
             MVReg dst = c->val_vreg[inst->results[0]];
             bool is_add = (inst->op == PIR_OP_ADD);
+            if ((inst->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u) {
+                emit_arith_trap(c, inst->op, dst, &inst->operands[0], &inst->operands[1],
+                                w, (inst->flags & PIR_FLAG_TRAP_S) != 0u, loc);
+                break;
+            }
             if (!is_add && sp64_op_is_zero_int(&inst->operands[0])) {
                 MVReg b = mat_op(c, &inst->operands[1], loc);
                 emit(c, minst_make_2(MI_T2_NEG, 8u, loc, mop_vreg_def(dst), mop_vreg_use(b)));
@@ -1071,6 +1235,11 @@ static void isel_inst(Sparc64ISelCtx *c, PirInstId iid, const PirInst *inst) {
 
         case PIR_OP_MUL: {
             MVReg dst = c->val_vreg[inst->results[0]];
+            if ((inst->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u) {
+                emit_arith_trap(c, PIR_OP_MUL, dst, &inst->operands[0], &inst->operands[1],
+                                w, (inst->flags & PIR_FLAG_TRAP_S) != 0u, loc);
+                break;
+            }
             if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
                 int64_t imm = (int64_t)pir_isel_eval_imm_u64(&inst->operands[1]);
                 if (sp64_fits_simm13(imm)) {
@@ -1125,11 +1294,22 @@ static void isel_inst(Sparc64ISelCtx *c, PirInstId iid, const PirInst *inst) {
             MVReg dst = c->val_vreg[inst->results[0]];
             bool is_shl = (inst->op == PIR_OP_SHL);
             bool is_sar = (inst->op == PIR_OP_SAR);
-            uint64_t mask = (w == 1u) ? 7u : (w == 2u) ? 15u : (w == 4u) ? 31u : 63u;
+            uint32_t bits = (uint32_t)w * 8u;
+            uint64_t mask = (uint64_t)(bits - 1u);
             MVReg a = is_shl ? mat_op(c, &inst->operands[0], loc)
                              : mat_ext(c, &inst->operands[0], w, is_sar, loc);
             if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
-                uint32_t sh = (uint32_t)(pir_isel_eval_imm_u64(&inst->operands[1]) & mask);
+                uint64_t raw = pir_isel_eval_imm_u64(&inst->operands[1]);
+                if (w == 1u) raw &= 0xFFu;
+                else if (w == 2u) raw &= 0xFFFFu;
+                else if (w == 4u) raw &= 0xFFFFFFFFu;
+                if ((inst->flags & PIR_FLAG_TRAP) != 0u && raw >= bits) {
+                    MInst tr = minst_make(MI_T2_TRAP, 8u, loc);
+                    emit(c, tr);
+                    emit_li(c, dst, 0u, loc);
+                    break;
+                }
+                uint32_t sh = (uint32_t)(raw & mask);
                 if (sh == 0u) {
                     emit_copy(c, dst, a, 8u, loc);
                 } else {
@@ -1139,7 +1319,12 @@ static void isel_inst(Sparc64ISelCtx *c, PirInstId iid, const PirInst *inst) {
                 }
                 break;
             }
-            MVReg b = mat_op(c, &inst->operands[1], loc);
+            MVReg b = ((inst->flags & PIR_FLAG_TRAP) != 0u)
+                    ? mat_ext(c, &inst->operands[1], w, false, loc)
+                    : mat_op(c, &inst->operands[1], loc);
+            if ((inst->flags & PIR_FLAG_TRAP) != 0u) {
+                emit_bci_trap(c, b, (int64_t)bits, MCOND_CS, loc);
+            }
             MVReg cnt = b;
             if (w < 8u) {
                 cnt = new_gp(c);
@@ -1158,6 +1343,9 @@ static void isel_inst(Sparc64ISelCtx *c, PirInstId iid, const PirInst *inst) {
             MVReg dst = c->val_vreg[inst->results[0]];
             MVReg a = mat_ext(c, &inst->operands[0], w, is_s, loc);
             MVReg b = mat_ext(c, &inst->operands[1], w, is_s, loc);
+            if (is_s && (inst->flags & (PIR_FLAG_WRAP | PIR_FLAG_UNSAFE)) == 0u) {
+                emit_div_ovf_trap(c, a, b, w, loc);
+            }
             MVReg q = is_rem ? new_gp(c) : dst;
             MInst dv = minst_make_3(MI_T2_DIV, 8u, loc, mop_vreg_def(q), mop_vreg_use(a), mop_vreg_use(b));
             dv.is_signed = is_s;
@@ -1635,6 +1823,19 @@ static void isel_inst(Sparc64ISelCtx *c, PirInstId iid, const PirInst *inst) {
                             mop_vreg_def(ret_vs[k]), mop_vreg_use(c->multi_ret_vreg), mop_imm((int64_t)off));
                         ld.aux_width = (cr->agg_align >= rw && (off % rw) == 0u) ? rw : 1u;
                         emit(c, ld);
+                    } else if (rw == 4u) {
+                        MVReg tmp = new_gp(c);
+                        MInst ld = minst_make_3(MI_T2_LD, 4u, loc,
+                            mop_vreg_def(tmp), mop_vreg_use(c->multi_ret_vreg), mop_imm((int64_t)off));
+                        ld.aux_width = (cr->agg_align >= 4u && (off % 4u) == 0u) ? 4u : 1u;
+                        emit(c, ld);
+                        if ((off % 8u) == 0u) {
+                            MVReg shv = new_gp(c);
+                            emit(c, minst_make_3(MI_T2_SHLI, 8u, loc,
+                                mop_vreg_def(shv), mop_vreg_use(tmp), mop_imm(32)));
+                            tmp = shv;
+                        }
+                        ret_vs[k] = tmp;
                     } else {
                         MVReg tmp = new_gp(c);
                         uint64_t rem = (cr->agg_size > off) ? (cr->agg_size - off) : 0u;
@@ -1768,27 +1969,44 @@ bool pir_sparc64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t
         bool fp = pir_isel_is_fp_type(pd->type);
         uint8_t pw = sp64_val_width(pd->type);
 
-        if (fp && pw == 4u && (pd->abi_group_words == 2u || pd->abi_group_words == 4u) &&
+        if (pd->abi_group_words >= 2u && pd->abi_group_words <= 4u &&
             i + pd->abi_group_words <= fn->param_count) {
             uint32_t gw = pd->abi_group_words;
-            for (uint32_t k = 0u; k < gw; k += 2u) {
-                MVReg r0 = c.val_vreg[fn->params[i + k].val_id];
-                if (slot < 16u) {
-                    if (slot <= 12u) mf->vregs.data[r0].hint_preg = SPARC_F(slot * 2u);
-                    emit_copy_p2v(&c, r0, SPARC_F(slot * 2u), 4u, 0u);
-                    if (k + 1u < gw) {
-                        MVReg r1 = c.val_vreg[fn->params[i + k + 1u].val_id];
-                        emit_copy_p2v(&c, r1, SPARC_F(slot * 2u + 1u), 4u, 0u);
+            uint8_t kw[4];
+            uint32_t gslots[4], gsubs[4];
+            for (uint32_t k = 0u; k < gw; ++k) {
+                kw[k] = sp64_val_width(fn->params[i + k].type);
+            }
+            slot = sp64_group_layout(slot, gw, kw, gslots, gsubs);
+            for (uint32_t k = 0u; k < gw; ++k) {
+                const PirParamDecl *gp = &fn->params[i + k];
+                MVReg rv = c.val_vreg[gp->val_id];
+                bool gfp = pir_isel_is_fp_type(gp->type);
+                if (gfp) {
+                    if (gslots[k] < 16u) {
+                        MPReg fpreg = SPARC_F(gslots[k] * 2u + (gsubs[k] / 4u));
+                        if (gsubs[k] == 0u && gslots[k] <= 12u) mf->vregs.data[rv].hint_preg = fpreg;
+                        emit_copy_p2v(&c, rv, fpreg, kw[k], 0u);
+                    } else {
+                        int64_t ioff = (int64_t)(gslots[k] * 8u + gsubs[k]);
+                        emit(&c, minst_make_2(MI_LOAD_INARG, kw[k], 0u, mop_vreg_def(rv), mop_imm(ioff)));
                     }
                 } else {
-                    int64_t ioff = (int64_t)(slot * 8u);
-                    emit(&c, minst_make_2(MI_LOAD_INARG, 4u, 0u, mop_vreg_def(r0), mop_imm(ioff)));
-                    if (k + 1u < gw) {
-                        MVReg r1 = c.val_vreg[fn->params[i + k + 1u].val_id];
-                        emit(&c, minst_make_2(MI_LOAD_INARG, 4u, 0u, mop_vreg_def(r1), mop_imm(ioff + 4)));
+                    if (gslots[k] < 6u) {
+                        if (kw[k] == 4u && gsubs[k] == 0u) {
+                            MVReg raw = new_gp(&c);
+                            emit_copy_p2v(&c, raw, SPARC_I(gslots[k]), 8u, 0u);
+                            emit(&c, minst_make_3(MI_T2_LSRI, 8u, 0u,
+                                mop_vreg_def(rv), mop_vreg_use(raw), mop_imm(32)));
+                        } else {
+                            mf->vregs.data[rv].hint_preg = SPARC_I(gslots[k]);
+                            emit_copy_p2v(&c, rv, SPARC_I(gslots[k]), 8u, 0u);
+                        }
+                    } else {
+                        int64_t ioff = (int64_t)(gslots[k] * 8u + gsubs[k]);
+                        emit(&c, minst_make_2(MI_LOAD_INARG, kw[k], 0u, mop_vreg_def(rv), mop_imm(ioff)));
                     }
                 }
-                slot++;
             }
             i += gw - 1u;
             continue;
@@ -1796,14 +2014,16 @@ bool pir_sparc64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t
 
         MVReg pv = c.val_vreg[pd->val_id];
         if (fp) {
+            bool f32_lo = (pw == 4u && pd->abi_stack_align == 4u);
+            uint32_t sub = (pw == 4u && !f32_lo) ? 4u : 0u;
             if (slot < 16u) {
-                MPReg fpreg = (pw == 4u) ? SPARC_F(slot * 2u + 1u) : SPARC_F(slot * 2u);
-                if (pw == 8u && slot <= 12u) {
+                MPReg fpreg = SPARC_F(slot * 2u + (sub / 4u));
+                if ((pw == 8u || f32_lo) && slot <= 12u) {
                     mf->vregs.data[pv].hint_preg = fpreg;
                 }
                 emit_copy_p2v(&c, pv, fpreg, pw, 0u);
             } else {
-                int64_t ioff = (int64_t)(slot * 8u) + (pw == 4u ? 4 : 0);
+                int64_t ioff = (int64_t)(slot * 8u + sub);
                 emit(&c, minst_make_2(MI_LOAD_INARG, pw, 0u, mop_vreg_def(pv), mop_imm(ioff)));
             }
             slot++;

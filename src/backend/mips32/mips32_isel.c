@@ -75,7 +75,7 @@ typedef struct {
     const PirInst      **val_def;
     uint32_t            *val_def_blk;
     uint32_t            *use_count;
-    bool                *skip_inst;
+    uint8_t             *skip_inst;
     uint8_t             *load_signed_ext;
     uint32_t            *val_demanded;
     uint8_t             *ext_elided;
@@ -1962,14 +1962,6 @@ static PirValueId mips32_canon_val(const PirValueId *alias, PirValueId v) {
     return v;
 }
 
-static uint32_t mips32_demanded_carry_mask(uint32_t m) {
-    if (m == 0u) return 0u;
-    if ((m & 0x80000000u) != 0u) return 0xFFFFFFFFu;
-    uint32_t b = 31u;
-    while (b > 0u && ((m & (1u << b)) == 0u)) b--;
-    return (1u << (b + 1u)) - 1u;
-}
-
 static void mips32_recompute_uses(Mips32ISelCtx *c, const PirValueId *alias) {
     const PirFunction *fn = c->fn;
     uint32_t nv = fn->values.len;
@@ -2056,7 +2048,7 @@ static void mips32_prescan_fusion(Mips32ISelCtx *c) {
     c->val_def         = (const PirInst **)calloc(nv, sizeof(const PirInst *));
     c->val_def_blk     = (uint32_t *)calloc(nv, sizeof(uint32_t));
     c->use_count       = (uint32_t *)calloc(nv, sizeof(uint32_t));
-    c->skip_inst       = (bool *)calloc(ni, sizeof(bool));
+    c->skip_inst       = (uint8_t *)calloc(ni, sizeof(uint8_t));
     c->load_signed_ext = (uint8_t *)calloc(ni, sizeof(uint8_t));
     c->val_demanded    = (uint32_t *)calloc(nv, sizeof(uint32_t));
     c->ext_elided      = (uint8_t *)calloc(ni, sizeof(uint8_t));
@@ -2326,11 +2318,8 @@ static void mips32_prescan_fusion(Mips32ISelCtx *c) {
             const PirInst *inst = &fn->insts.data[idx];
             if (inst->results[0] == PIR_INVALID_ID || inst->results[0] >= nv) continue;
             if (c->use_count[mips32_canon_val(alias, inst->results[0])] > 0u) continue;
-            if (inst->op == PIR_OP_TRUNC || inst->op == PIR_OP_ZEXT || inst->op == PIR_OP_SEXT ||
-                inst->op == PIR_OP_SHL || inst->op == PIR_OP_PTR_ADD ||
-                ((inst->op == PIR_OP_ADD || inst->op == PIR_OP_SUB) &&
-                 !(inst->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)))) {
-                c->skip_inst[idx] = true;
+            if (pir_isel_is_pure_dce_op(inst)) {
+                c->skip_inst[idx] = 1u;
                 any = true;
             }
         }
@@ -2346,118 +2335,7 @@ static void mips32_prescan_fusion(Mips32ISelCtx *c) {
     }
 
     /* Pass 1d: Demanded-bits backward fixed-point to elide dead subword SEXT/ZEXT. */
-    for (uint32_t iter = 0u; iter < 16u; ++iter) {
-        bool changed = false;
-        for (uint32_t b = 0u; b < nb; ++b) {
-            const PirBlock *blk = &fn->blocks.data[b];
-            for (uint32_t j = blk->insts.len; j > 0u; --j) {
-                uint32_t idx = blk->insts.data[j - 1u];
-                if (c->skip_inst[idx]) continue;
-                const PirInst *inst = &fn->insts.data[idx];
-                uint32_t dm = (inst->results[0] != PIR_INVALID_ID && inst->results[0] < nv)
-                              ? c->val_demanded[inst->results[0]] : 0xFFFFFFFFu;
-                uint32_t nt = (inst->op == PIR_OP_BR) ? 2u
-                            : (inst->op == PIR_OP_JMP || inst->op == PIR_OP_SWITCH) ? 1u : 0u;
-                for (uint32_t t = 0u; t < nt; ++t) {
-                    const PirBlock *tb = &fn->blocks.data[inst->targets[t].target];
-                    for (uint32_t a = 0u; a < inst->targets[t].arg_count && a < tb->params.len; ++a) {
-                        if (inst->targets[t].args[a].kind == PIR_OPER_VAL) {
-                            PirValueId av = mips32_canon_val(alias, inst->targets[t].args[a].u.val);
-                            uint32_t pd = c->val_demanded[tb->params.data[a]];
-                            if ((c->val_demanded[av] | pd) != c->val_demanded[av]) {
-                                c->val_demanded[av] |= pd; changed = true;
-                            }
-                        }
-                    }
-                }
-                for (uint32_t k = 0u; k < inst->switch_case_count; ++k) {
-                    const PirBranchTarget *bt = &inst->switch_cases[k].target;
-                    const PirBlock *tb = &fn->blocks.data[bt->target];
-                    for (uint32_t a = 0u; a < bt->arg_count && a < tb->params.len; ++a) {
-                        if (bt->args[a].kind == PIR_OPER_VAL) {
-                            PirValueId av = mips32_canon_val(alias, bt->args[a].u.val);
-                            uint32_t pd = c->val_demanded[tb->params.data[a]];
-                            if ((c->val_demanded[av] | pd) != c->val_demanded[av]) {
-                                c->val_demanded[av] |= pd; changed = true;
-                            }
-                        }
-                    }
-                }
-                uint32_t op_dm[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
-                switch ((unsigned)inst->op) {
-                    case PIR_OP_TRUNC: {
-                        uint8_t dw = mips32_mem_bytes(inst->ty);
-                        op_dm[0] = dm & ((dw == 1u) ? 0xFFu : (dw == 2u) ? 0xFFFFu : 0xFFFFFFFFu);
-                        break;
-                    }
-                    case PIR_OP_ZEXT: {
-                        uint8_t sw = mips32_mem_bytes(inst->operands[0].type);
-                        op_dm[0] = dm & ((sw == 1u) ? 0xFFu : (sw == 2u) ? 0xFFFFu : 0xFFFFFFFFu);
-                        break;
-                    }
-                    case PIR_OP_SEXT: {
-                        uint8_t sw = mips32_mem_bytes(inst->operands[0].type);
-                        uint32_t wm = (sw == 1u) ? 0xFFu : (sw == 2u) ? 0xFFFFu : 0xFFFFFFFFu;
-                        op_dm[0] = ((dm & ~wm) == 0u) ? (dm & wm) : wm;
-                        break;
-                    }
-                    case PIR_OP_ADD: case PIR_OP_SUB: case PIR_OP_MUL:
-                        if (!(inst->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U))) {
-                            uint32_t cm = mips32_demanded_carry_mask(dm);
-                            op_dm[0] = cm; op_dm[1] = cm;
-                        }
-                        break;
-                    case PIR_OP_AND: {
-                        uint32_t k0 = 0u, k1 = 0u;
-                        bool h0 = mips32_eval_const_u32(c, &inst->operands[0], &k0);
-                        bool h1 = mips32_eval_const_u32(c, &inst->operands[1], &k1);
-                        op_dm[0] = h1 ? (dm & k1) : dm;
-                        op_dm[1] = h0 ? (dm & k0) : dm;
-                        break;
-                    }
-                    case PIR_OP_OR: case PIR_OP_XOR:
-                        op_dm[0] = dm; op_dm[1] = dm;
-                        break;
-                    case PIR_OP_SHL:
-                        if (!(inst->flags & PIR_FLAG_TRAP)) {
-                            uint32_t sh = 0u;
-                            if (mips32_eval_const_u32(c, &inst->operands[1], &sh) && sh < 32u) {
-                                op_dm[0] = dm >> sh;
-                            }
-                        }
-                        break;
-                    case PIR_OP_SELECT:
-                        op_dm[0] = 0xFFFFFFFFu; op_dm[1] = dm; op_dm[2] = dm;
-                        break;
-                    case PIR_OP_STORE: {
-                        uint8_t sw = mips32_mem_bytes(inst->ty);
-                        op_dm[0] = (sw == 1u) ? 0xFFu : (sw == 2u) ? 0xFFFFu : 0xFFFFFFFFu;
-                        op_dm[1] = 0xFFFFFFFFu;
-                        break;
-                    }
-                    case PIR_OP_RET:
-                        if (inst->operand_count == 1u &&
-                            (fn->attrs & (PIR_FATTR_RET_SIGNEXT | PIR_FATTR_RET_ZEROEXT)) != 0u &&
-                            inst->ty.kind == PIR_TYPE_SCALAR &&
-                            (inst->ty.u.scalar == PIR_SCALAR_I8 || inst->ty.u.scalar == PIR_SCALAR_I16)) {
-                            op_dm[0] = (inst->ty.u.scalar == PIR_SCALAR_I8) ? 0xFFu : 0xFFFFu;
-                        }
-                        break;
-                    default: break;
-                }
-                for (uint32_t k = 0u; k < inst->operand_count; ++k) {
-                    if (inst->operands[k].kind == PIR_OPER_VAL && inst->operands[k].u.val < nv) {
-                        PirValueId ov = mips32_canon_val(alias, inst->operands[k].u.val);
-                        uint32_t d = (k < 4u) ? op_dm[k] : 0xFFFFFFFFu;
-                        if ((c->val_demanded[ov] | d) != c->val_demanded[ov]) {
-                            c->val_demanded[ov] |= d; changed = true;
-                        }
-                    }
-                }
-            }
-        }
-        if (!changed) break;
-    }
+    pir_isel_compute_demanded_bits32(fn, alias, c->skip_inst, c->val_demanded);
 
     for (uint32_t idx = 0u; idx < ni; ++idx) {
         if (c->skip_inst[idx]) continue;

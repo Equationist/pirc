@@ -664,139 +664,81 @@ static bool shim_try_soft_float(PirInterp *it, const char *name,
         else      pir_val_set_u64(out_ret, ret_ty, ru);
         return true;
     }
-    if (strcmp(name, "__floatsisf") == 0 || strcmp(name, "__floatunsisf") == 0) {
-        bool sret = shim_is_void_ret(ret_ty);
-        uint32_t idx = sret ? 1u : 0u;
-        uint64_t ab = 0u;
-        if ((sret && arg_count < 1u) || !shim_read_int_arg(it, args, arg_count, &idx, 32u, &ab)) {
-            pir_interp_fail(it, PIR_INTERP_ERR, "%s arity", name);
+    if (strncmp(name, "__float", 7) == 0) {
+        const char *s = name + 7;
+        bool is_u = (strncmp(s, "un", 2) == 0);
+        if (is_u) s += 2;
+        uint32_t src_bits = (strncmp(s, "si", 2) == 0) ? 32u
+                          : (strncmp(s, "di", 2) == 0 ? 64u : 0u);
+        bool dst_f32 = (src_bits != 0u && strcmp(s + 2, "sf") == 0);
+        bool dst_f64 = (src_bits != 0u && strcmp(s + 2, "df") == 0);
+        if (dst_f32 || dst_f64) {
+            bool sret = shim_is_void_ret(ret_ty);
+            uint32_t idx = sret ? 1u : 0u;
+            uint64_t ab = 0u;
+            if ((sret && arg_count < 1u) || !shim_read_int_arg(it, args, arg_count, &idx, src_bits, &ab)) {
+                pir_interp_fail(it, PIR_INTERP_ERR, "%s arity", name);
+                return true;
+            }
+            if (dst_f32) {
+                float fr = (src_bits == 32u)
+                           ? (is_u ? (float)(uint32_t)ab : (float)(int32_t)(uint32_t)ab)
+                           : (is_u ? (float)ab           : (float)(int64_t)ab);
+                uint32_t ru = 0u; memcpy(&ru, &fr, 4u);
+                if (sret) shim_write_u32_ret(it, args[0].ptr, ru);
+                else      pir_val_set_u64(out_ret, ret_ty, ru);
+            } else {
+                double dr = (src_bits == 32u)
+                            ? (is_u ? (double)(uint32_t)ab : (double)(int32_t)(uint32_t)ab)
+                            : (is_u ? (double)ab           : (double)(int64_t)ab);
+                uint64_t ru = 0u; memcpy(&ru, &dr, 8u);
+                if (sret) shim_write_u64_ret(it, args[0].ptr, ru);
+                else      pir_val_set_u64(out_ret, ret_ty, ru);
+            }
             return true;
         }
-        float fr = (name[7] == 'u') ? (float)(uint32_t)ab : (float)(int32_t)(uint32_t)ab;
-        uint32_t ru = 0u; memcpy(&ru, &fr, 4u);
-        if (sret) shim_write_u32_ret(it, args[0].ptr, ru);
-        else      pir_val_set_u64(out_ret, ret_ty, ru);
-        return true;
     }
-    if (strcmp(name, "__floatsidf") == 0 || strcmp(name, "__floatunsidf") == 0) {
-        bool sret = shim_is_void_ret(ret_ty);
-        uint32_t idx = sret ? 1u : 0u;
-        uint64_t ab = 0u, ru = 0u;
-        if ((sret && arg_count < 1u) || !shim_read_int_arg(it, args, arg_count, &idx, 32u, &ab)) {
-            pir_interp_fail(it, PIR_INTERP_ERR, "%s arity", name);
+    if (strncmp(name, "__fix", 5) == 0) {
+        const char *s = name + 5;
+        bool is_u = (strncmp(s, "uns", 3) == 0);
+        if (is_u) s += 3;
+        bool src_f32 = (strncmp(s, "sf", 2) == 0);
+        bool src_f64 = (strncmp(s, "df", 2) == 0);
+        uint32_t dst_bits = ((src_f32 || src_f64) && strcmp(s + 2, "si") == 0) ? 32u
+                          : (((src_f32 || src_f64) && strcmp(s + 2, "di") == 0) ? 64u : 0u);
+        if (dst_bits != 0u) {
+            bool sret = shim_is_void_ret(ret_ty);
+            uint32_t idx = sret ? 1u : 0u;
+            uint64_t ab = 0u;
+            if ((sret && arg_count < 1u) ||
+                !shim_read_int_arg(it, args, arg_count, &idx, src_f64 ? 64u : 32u, &ab)) {
+                pir_interp_fail(it, PIR_INTERP_ERR, "%s arity", name);
+                return true;
+            }
+            double da = 0.0;
+            if (src_f64) {
+                memcpy(&da, &ab, 8u);
+            } else {
+                uint32_t au = (uint32_t)ab;
+                float fa = 0.0f; memcpy(&fa, &au, 4u);
+                da = (double)fa;
+            }
+            uint64_t ru = 0u;
+            if (dst_bits == 32u) {
+                ru = is_u
+                     ? ((isnan(da) || da < 0.0) ? 0u : (da >= 4294967296.0 ? UINT32_MAX : (uint32_t)da))
+                     : (isnan(da) ? 0u : (da <= -2147483648.0 ? (uint32_t)INT32_MIN : (da >= 2147483648.0 ? (uint32_t)INT32_MAX : (uint32_t)(int32_t)da)));
+                if (sret) shim_write_u32_ret(it, args[0].ptr, (uint32_t)ru);
+                else      pir_val_set_u64(out_ret, ret_ty, ru);
+            } else {
+                ru = is_u
+                     ? ((isnan(da) || da < 0.0) ? 0u : (da >= 18446744073709551616.0 ? UINT64_MAX : (uint64_t)da))
+                     : (isnan(da) ? 0u : (da <= -9223372036854775808.0 ? (uint64_t)INT64_MIN : (da >= 9223372036854775808.0 ? (uint64_t)INT64_MAX : (uint64_t)(int64_t)da)));
+                if (sret) shim_write_u64_ret(it, args[0].ptr, ru);
+                else      pir_val_set_u64(out_ret, ret_ty, ru);
+            }
             return true;
         }
-        double dr = (name[7] == 'u') ? (double)(uint32_t)ab : (double)(int32_t)(uint32_t)ab;
-        memcpy(&ru, &dr, 8u);
-        if (sret) shim_write_u64_ret(it, args[0].ptr, ru);
-        else      pir_val_set_u64(out_ret, ret_ty, ru);
-        return true;
-    }
-    if (strcmp(name, "__floatdisf") == 0 || strcmp(name, "__floatundisf") == 0) {
-        bool sret = shim_is_void_ret(ret_ty);
-        uint32_t idx = sret ? 1u : 0u;
-        uint64_t ab = 0u;
-        if ((sret && arg_count < 1u) || !shim_read_int_arg(it, args, arg_count, &idx, 64u, &ab)) {
-            pir_interp_fail(it, PIR_INTERP_ERR, "%s arity", name);
-            return true;
-        }
-        float fr = (name[7] == 'u') ? (float)ab : (float)(int64_t)ab;
-        uint32_t ru = 0u; memcpy(&ru, &fr, 4u);
-        if (sret) shim_write_u32_ret(it, args[0].ptr, ru);
-        else      pir_val_set_u64(out_ret, ret_ty, ru);
-        return true;
-    }
-    if (strcmp(name, "__floatdidf") == 0 || strcmp(name, "__floatundidf") == 0) {
-        bool sret = shim_is_void_ret(ret_ty);
-        uint32_t idx = sret ? 1u : 0u;
-        uint64_t ab = 0u, ru = 0u;
-        if ((sret && arg_count < 1u) || !shim_read_int_arg(it, args, arg_count, &idx, 64u, &ab)) {
-            pir_interp_fail(it, PIR_INTERP_ERR, "%s arity", name);
-            return true;
-        }
-        double dr = (name[7] == 'u') ? (double)ab : (double)(int64_t)ab;
-        memcpy(&ru, &dr, 8u);
-        if (sret) shim_write_u64_ret(it, args[0].ptr, ru);
-        else      pir_val_set_u64(out_ret, ret_ty, ru);
-        return true;
-    }
-    if (strcmp(name, "__fixsfsi") == 0 || strcmp(name, "__fixunssfsi") == 0) {
-        bool sret = shim_is_void_ret(ret_ty);
-        uint32_t idx = sret ? 1u : 0u;
-        uint64_t ab = 0u;
-        if ((sret && arg_count < 1u) || !shim_read_int_arg(it, args, arg_count, &idx, 32u, &ab)) {
-            pir_interp_fail(it, PIR_INTERP_ERR, "%s arity", name);
-            return true;
-        }
-        uint32_t au = (uint32_t)ab;
-        float fa = 0.0f; memcpy(&fa, &au, 4u);
-        uint32_t ru = 0u;
-        if (name[5] == 'u') {
-            ru = (isnan(fa) || fa < 0.0f) ? 0u : (fa >= 4294967296.0f ? UINT32_MAX : (uint32_t)fa);
-        } else {
-            ru = isnan(fa) ? 0u : (fa <= -2147483648.0f ? (uint32_t)INT32_MIN : (fa >= 2147483648.0f ? (uint32_t)INT32_MAX : (uint32_t)(int32_t)fa));
-        }
-        if (sret) shim_write_u32_ret(it, args[0].ptr, ru);
-        else      pir_val_set_u64(out_ret, ret_ty, ru);
-        return true;
-    }
-    if (strcmp(name, "__fixdfsi") == 0 || strcmp(name, "__fixunsdfsi") == 0) {
-        bool sret = shim_is_void_ret(ret_ty);
-        uint32_t idx = sret ? 1u : 0u;
-        uint64_t ab = 0u;
-        if ((sret && arg_count < 1u) || !shim_read_int_arg(it, args, arg_count, &idx, 64u, &ab)) {
-            pir_interp_fail(it, PIR_INTERP_ERR, "%s arity", name);
-            return true;
-        }
-        double da = 0.0; memcpy(&da, &ab, 8u);
-        uint32_t ru = 0u;
-        if (name[5] == 'u') {
-            ru = (isnan(da) || da < 0.0) ? 0u : (da >= 4294967296.0 ? UINT32_MAX : (uint32_t)da);
-        } else {
-            ru = isnan(da) ? 0u : (da <= -2147483648.0 ? (uint32_t)INT32_MIN : (da >= 2147483648.0 ? (uint32_t)INT32_MAX : (uint32_t)(int32_t)da));
-        }
-        if (sret) shim_write_u32_ret(it, args[0].ptr, ru);
-        else      pir_val_set_u64(out_ret, ret_ty, ru);
-        return true;
-    }
-    if (strcmp(name, "__fixsfdi") == 0 || strcmp(name, "__fixunssfdi") == 0) {
-        bool sret = shim_is_void_ret(ret_ty);
-        uint32_t idx = sret ? 1u : 0u;
-        uint64_t ab = 0u;
-        if ((sret && arg_count < 1u) || !shim_read_int_arg(it, args, arg_count, &idx, 32u, &ab)) {
-            pir_interp_fail(it, PIR_INTERP_ERR, "%s arity", name);
-            return true;
-        }
-        uint32_t au = (uint32_t)ab;
-        float fa = 0.0f; memcpy(&fa, &au, 4u);
-        uint64_t ru = 0u;
-        if (name[5] == 'u') {
-            ru = (isnan(fa) || fa < 0.0f) ? 0u : (fa >= 18446744073709551616.0f ? UINT64_MAX : (uint64_t)fa);
-        } else {
-            ru = isnan(fa) ? 0u : (fa <= -9223372036854775808.0f ? (uint64_t)INT64_MIN : (fa >= 9223372036854775808.0f ? (uint64_t)INT64_MAX : (uint64_t)(int64_t)fa));
-        }
-        if (sret) shim_write_u64_ret(it, args[0].ptr, ru);
-        else      pir_val_set_u64(out_ret, ret_ty, ru);
-        return true;
-    }
-    if (strcmp(name, "__fixdfdi") == 0 || strcmp(name, "__fixunsdfdi") == 0) {
-        bool sret = shim_is_void_ret(ret_ty);
-        uint32_t idx = sret ? 1u : 0u;
-        uint64_t ab = 0u;
-        if ((sret && arg_count < 1u) || !shim_read_int_arg(it, args, arg_count, &idx, 64u, &ab)) {
-            pir_interp_fail(it, PIR_INTERP_ERR, "%s arity", name);
-            return true;
-        }
-        double da = 0.0; memcpy(&da, &ab, 8u);
-        uint64_t ru = 0u;
-        if (name[5] == 'u') {
-            ru = (isnan(da) || da < 0.0) ? 0u : (da >= 18446744073709551616.0 ? UINT64_MAX : (uint64_t)da);
-        } else {
-            ru = isnan(da) ? 0u : (da <= -9223372036854775808.0 ? (uint64_t)INT64_MIN : (da >= 9223372036854775808.0 ? (uint64_t)INT64_MAX : (uint64_t)(int64_t)da));
-        }
-        if (sret) shim_write_u64_ret(it, args[0].ptr, ru);
-        else      pir_val_set_u64(out_ret, ret_ty, ru);
-        return true;
     }
     return false;
 }
@@ -1448,6 +1390,164 @@ static bool shim_try_pir_os(PirInterp *it, const char *name,
     return false;
 }
 
+static uint64_t shim_apply_rmw_u64(PirRmwOp op, uint64_t oldv, uint64_t rhs) {
+    switch (op) {
+        case PIR_RMW_ADD:  return oldv + rhs;
+        case PIR_RMW_SUB:  return oldv - rhs;
+        case PIR_RMW_AND:  return oldv & rhs;
+        case PIR_RMW_OR:   return oldv | rhs;
+        case PIR_RMW_XOR:  return oldv ^ rhs;
+        case PIR_RMW_XCHG: return rhs;
+        case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
+        case PIR_RMW_MAX_S: case PIR_RMW_MAX_U:
+            return oldv;
+    }
+    return oldv;
+}
+
+static uint64_t shim_decode_atomic_val(const PirInterp *it, const PirVal *args,
+                                       uint32_t bytes, bool is_quad16) {
+    if (bytes == 4u) {
+        return (uint64_t)(uint16_t)pir_val_get_u64(&args[0]) |
+               ((uint64_t)(uint16_t)pir_val_get_u64(&args[1]) << 16u);
+    }
+    if (is_quad16) return shim_quad16_u64(it, args);
+    return (uint64_t)(uint32_t)pir_val_get_u64(&args[0]) |
+           ((uint64_t)(uint32_t)pir_val_get_u64(&args[1]) << 32u);
+}
+
+static bool shim_pir_atomic(PirInterp *it, const char *name, const PirVal *args,
+                            uint32_t arg_count, PirType ret_ty, PirVal *out_ret, uint32_t mib) {
+    if (strncmp(name, "__pir_atomic_", 13) != 0) return false;
+    const char *op_s = name + 13;
+    const char *us   = strchr(op_s, '_');
+    if (!us) return false;
+    uint32_t bytes = (strcmp(us + 1, "4") == 0) ? 4u
+                   : (strcmp(us + 1, "8") == 0) ? 8u
+                   : (strcmp(us + 1, "16") == 0 ? 16u : 0u);
+    if (bytes == 0u) return false;
+    size_t op_len = (size_t)(us - op_s);
+    uint32_t al_mem = (bytes == 8u && mib != 16u) ? 8u : 1u;
+    uint32_t al_out = (bytes == 8u && mib != 16u) ? 4u : 1u;
+
+    if (op_len == 4u && memcmp(op_s, "load", 4u) == 0 &&
+        (bytes == 16u ? arg_count >= 2u : arg_count == 2u)) {
+        uint8_t buf[16];
+        if (pir_interp_mem_read(it, args[0].ptr, buf, bytes, al_mem)) {
+            pir_interp_mem_write(it, args[1].ptr, buf, bytes, al_out);
+        }
+        return true;
+    }
+    if (op_len == 5u && memcmp(op_s, "store", 5u) == 0) {
+        if (bytes == 16u && arg_count >= 2u) {
+            uint8_t buf[16];
+            if (pir_interp_mem_read(it, args[1].ptr, buf, 16u, 1u)) {
+                pir_interp_mem_write(it, args[0].ptr, buf, 16u, 1u);
+            }
+            return true;
+        }
+        if (bytes < 16u && (arg_count == 3u || (bytes == 8u && arg_count == 5u))) {
+            uint64_t v = shim_decode_atomic_val(it, &args[1], bytes, arg_count == 5u);
+            uint8_t buf[8];
+            if (bytes == 4u) shim_encode_u32(it, buf, (uint32_t)v);
+            else             shim_encode_u64(it, buf, v);
+            pir_interp_mem_write(it, args[0].ptr, buf, bytes, al_mem);
+            return true;
+        }
+        return false;
+    }
+    if (op_len == 3u && memcmp(op_s, "rmw", 3u) == 0) {
+        if (bytes == 16u && arg_count >= 4u) {
+            uint32_t ai = 0u;
+            uint64_t op64 = 0u;
+            if (shim_read_int_arg(it, args, arg_count, &ai, 32u, &op64) && ai + 3u <= arg_count) {
+                PirPtr dst_p = args[ai++].ptr;
+                PirPtr val_p = args[ai++].ptr;
+                PirPtr out_p = args[ai++].ptr;
+                uint8_t ob[16], vb[16];
+                if (pir_interp_mem_read(it, dst_p, ob, 16u, 1u) &&
+                    pir_interp_mem_read(it, val_p, vb, 16u, 1u)) {
+                    pir_interp_mem_write(it, out_p, ob, 16u, 1u);
+                    bool be = shim_is_be(it);
+                    uint64_t olo = shim_decode_u64(it, be ? ob + 8 : ob);
+                    uint64_t ohi = shim_decode_u64(it, be ? ob : ob + 8);
+                    uint64_t vlo = shim_decode_u64(it, be ? vb + 8 : vb);
+                    uint64_t vhi = shim_decode_u64(it, be ? vb : vb + 8);
+                    uint64_t nlo = olo, nhi = ohi;
+                    switch ((PirRmwOp)(uint32_t)op64) {
+                        case PIR_RMW_ADD:  nlo = olo + vlo; nhi = ohi + vhi + (nlo < olo ? 1u : 0u); break;
+                        case PIR_RMW_SUB:  nlo = olo - vlo; nhi = ohi - vhi - (olo < vlo ? 1u : 0u); break;
+                        case PIR_RMW_AND:  nlo = olo & vlo; nhi = ohi & vhi; break;
+                        case PIR_RMW_OR:   nlo = olo | vlo; nhi = ohi | vhi; break;
+                        case PIR_RMW_XOR:  nlo = olo ^ vlo; nhi = ohi ^ vhi; break;
+                        case PIR_RMW_XCHG: nlo = vlo;       nhi = vhi;       break;
+                        case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
+                        case PIR_RMW_MAX_S: case PIR_RMW_MAX_U: break;
+                    }
+                    uint8_t nb[16];
+                    shim_encode_u64(it, be ? nb + 8 : nb, nlo);
+                    shim_encode_u64(it, be ? nb : nb + 8, nhi);
+                    pir_interp_mem_write(it, dst_p, nb, 16u, 1u);
+                }
+            }
+            return true;
+        }
+        if (bytes < 16u && (arg_count == 5u || (bytes == 8u && arg_count == 8u))) {
+            uint8_t buf[8];
+            if (pir_interp_mem_read(it, args[0].ptr, buf, bytes, al_mem)) {
+                uint64_t oldv = (bytes == 4u) ? (uint64_t)shim_decode_u32(it, buf)
+                                              : shim_decode_u64(it, buf);
+                pir_interp_mem_write(it, args[1].ptr, buf, bytes, al_out);
+                bool quad = (arg_count == 8u);
+                uint32_t op = quad ? shim_pair_u32(it, &args[2], &args[3])
+                                   : (uint32_t)pir_val_get_u64(&args[2]);
+                uint64_t rhs = shim_decode_atomic_val(it, &args[quad ? 4u : 3u], bytes, quad);
+                uint64_t nv = shim_apply_rmw_u64((PirRmwOp)op, oldv, rhs);
+                if (bytes == 4u) shim_encode_u32(it, buf, (uint32_t)nv);
+                else             shim_encode_u64(it, buf, nv);
+                pir_interp_mem_write(it, args[0].ptr, buf, bytes, al_mem);
+            }
+            return true;
+        }
+        return false;
+    }
+    if (op_len == 7u && memcmp(op_s, "cmpxchg", 7u) == 0) {
+        if (bytes == 16u && arg_count >= 4u) {
+            uint8_t ob[16], eb[16], db[16];
+            if (pir_interp_mem_read(it, args[0].ptr, ob, 16u, 1u) &&
+                pir_interp_mem_read(it, args[1].ptr, eb, 16u, 1u) &&
+                pir_interp_mem_read(it, args[2].ptr, db, 16u, 1u)) {
+                pir_interp_mem_write(it, args[3].ptr, ob, 16u, 1u);
+                bool eq = (memcmp(ob, eb, 16u) == 0);
+                if (eq) pir_interp_mem_write(it, args[0].ptr, db, 16u, 1u);
+                pir_val_set_u64(out_ret, ret_ty, eq ? 1u : 0u);
+            }
+            return true;
+        }
+        if (bytes < 16u && (arg_count == 6u || (bytes == 8u && arg_count == 10u))) {
+            uint8_t buf[8];
+            if (pir_interp_mem_read(it, args[0].ptr, buf, bytes, al_mem)) {
+                uint64_t oldv = (bytes == 4u) ? (uint64_t)shim_decode_u32(it, buf)
+                                              : shim_decode_u64(it, buf);
+                pir_interp_mem_write(it, args[1].ptr, buf, bytes, al_out);
+                bool quad = (arg_count == 10u);
+                uint64_t expv = shim_decode_atomic_val(it, &args[2], bytes, quad);
+                uint64_t newv = shim_decode_atomic_val(it, &args[quad ? 6u : 4u], bytes, quad);
+                bool eq = (oldv == expv);
+                if (eq) {
+                    if (bytes == 4u) shim_encode_u32(it, buf, (uint32_t)newv);
+                    else             shim_encode_u64(it, buf, newv);
+                    pir_interp_mem_write(it, args[0].ptr, buf, bytes, al_mem);
+                }
+                pir_val_set_u64(out_ret, ret_ty, eq ? 1u : 0u);
+            }
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
 bool pir_interp_try_shim(PirInterp *it, const char *name,
                          const PirVal *args, uint32_t arg_count,
                          PirType ret_ty, PirVal *out_ret) {
@@ -1806,194 +1906,7 @@ bool pir_interp_try_shim(PirInterp *it, const char *name,
         shim_di3(it, name, args, arg_count);
         return true;
     }
-    if (strcmp(name, "__pir_atomic_load_4") == 0 && arg_count == 2u) {
-        uint8_t buf[4];
-        if (pir_interp_mem_read(it, args[0].ptr, buf, 4u, 1u)) {
-            pir_interp_mem_write(it, args[1].ptr, buf, 4u, 1u);
-        }
-        return true;
-    }
-    if (strcmp(name, "__pir_atomic_store_4") == 0 && arg_count == 3u) {
-        uint32_t v = (uint32_t)(uint16_t)pir_val_get_u64(&args[1]) |
-                     ((uint32_t)(uint16_t)pir_val_get_u64(&args[2]) << 16u);
-        uint8_t buf[4];
-        shim_encode_u32(it, buf, v);
-        pir_interp_mem_write(it, args[0].ptr, buf, 4u, 1u);
-        return true;
-    }
-    if (strcmp(name, "__pir_atomic_rmw_4") == 0 && arg_count == 5u) {
-        uint8_t buf[4];
-        if (pir_interp_mem_read(it, args[0].ptr, buf, 4u, 1u)) {
-            uint32_t oldv = shim_decode_u32(it, buf);
-            pir_interp_mem_write(it, args[1].ptr, buf, 4u, 1u);
-            uint32_t op = (uint32_t)pir_val_get_u64(&args[2]);
-            uint32_t rhs = (uint32_t)(uint16_t)pir_val_get_u64(&args[3]) |
-                           ((uint32_t)(uint16_t)pir_val_get_u64(&args[4]) << 16u);
-            uint32_t nv = oldv;
-            switch ((PirRmwOp)op) {
-                case PIR_RMW_ADD:  nv = oldv + rhs; break;
-                case PIR_RMW_SUB:  nv = oldv - rhs; break;
-                case PIR_RMW_AND:  nv = oldv & rhs; break;
-                case PIR_RMW_OR:   nv = oldv | rhs; break;
-                case PIR_RMW_XOR:  nv = oldv ^ rhs; break;
-                case PIR_RMW_XCHG: nv = rhs;        break;
-                case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
-                case PIR_RMW_MAX_S: case PIR_RMW_MAX_U: break;
-            }
-            shim_encode_u32(it, buf, nv);
-            pir_interp_mem_write(it, args[0].ptr, buf, 4u, 1u);
-        }
-        return true;
-    }
-    if (strcmp(name, "__pir_atomic_cmpxchg_4") == 0 && arg_count == 6u) {
-        uint8_t buf[4];
-        if (pir_interp_mem_read(it, args[0].ptr, buf, 4u, 1u)) {
-            uint32_t oldv = shim_decode_u32(it, buf);
-            pir_interp_mem_write(it, args[1].ptr, buf, 4u, 1u);
-            uint32_t expv = (uint32_t)(uint16_t)pir_val_get_u64(&args[2]) |
-                            ((uint32_t)(uint16_t)pir_val_get_u64(&args[3]) << 16u);
-            uint32_t newv = (uint32_t)(uint16_t)pir_val_get_u64(&args[4]) |
-                            ((uint32_t)(uint16_t)pir_val_get_u64(&args[5]) << 16u);
-            bool eq = (oldv == expv);
-            if (eq) {
-                shim_encode_u32(it, buf, newv);
-                pir_interp_mem_write(it, args[0].ptr, buf, 4u, 1u);
-            }
-            pir_val_set_u64(out_ret, ret_ty, eq ? 1u : 0u);
-        }
-        return true;
-    }
-    if (strcmp(name, "__pir_atomic_load_8") == 0 && arg_count == 2u) {
-        uint8_t buf[8];
-        uint32_t al = (mib == 16u) ? 1u : 8u;
-        if (pir_interp_mem_read(it, args[0].ptr, buf, 8u, al)) {
-            pir_interp_mem_write(it, args[1].ptr, buf, 8u, (mib == 16u) ? 1u : 4u);
-        }
-        return true;
-    }
-    if (strcmp(name, "__pir_atomic_store_8") == 0 && (arg_count == 3u || arg_count == 5u)) {
-        uint64_t v = (arg_count == 3u)
-                     ? ((uint64_t)(uint32_t)pir_val_get_u64(&args[1]) |
-                        ((uint64_t)(uint32_t)pir_val_get_u64(&args[2]) << 32u))
-                     : shim_quad16_u64(it, &args[1]);
-        uint8_t buf[8];
-        shim_encode_u64(it, buf, v);
-        pir_interp_mem_write(it, args[0].ptr, buf, 8u, (mib == 16u) ? 1u : 8u);
-        return true;
-    }
-    if (strcmp(name, "__pir_atomic_rmw_8") == 0 && (arg_count == 5u || arg_count == 8u)) {
-        uint8_t buf[8];
-        uint32_t al = (mib == 16u) ? 1u : 8u;
-        if (pir_interp_mem_read(it, args[0].ptr, buf, 8u, al)) {
-            uint64_t oldv = shim_decode_u64(it, buf);
-            pir_interp_mem_write(it, args[1].ptr, buf, 8u, (mib == 16u) ? 1u : 4u);
-            uint32_t op = (arg_count == 5u) ? (uint32_t)pir_val_get_u64(&args[2])
-                                            : shim_pair_u32(it, &args[2], &args[3]);
-            uint64_t rhs = (arg_count == 5u)
-                           ? ((uint64_t)(uint32_t)pir_val_get_u64(&args[3]) |
-                              ((uint64_t)(uint32_t)pir_val_get_u64(&args[4]) << 32u))
-                           : shim_quad16_u64(it, &args[4]);
-            uint64_t nv = oldv;
-            switch ((PirRmwOp)op) {
-                case PIR_RMW_ADD:  nv = oldv + rhs; break;
-                case PIR_RMW_SUB:  nv = oldv - rhs; break;
-                case PIR_RMW_AND:  nv = oldv & rhs; break;
-                case PIR_RMW_OR:   nv = oldv | rhs; break;
-                case PIR_RMW_XOR:  nv = oldv ^ rhs; break;
-                case PIR_RMW_XCHG: nv = rhs;        break;
-                case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
-                case PIR_RMW_MAX_S: case PIR_RMW_MAX_U: break;
-            }
-            shim_encode_u64(it, buf, nv);
-            pir_interp_mem_write(it, args[0].ptr, buf, 8u, al);
-        }
-        return true;
-    }
-    if (strcmp(name, "__pir_atomic_cmpxchg_8") == 0 && (arg_count == 6u || arg_count == 10u)) {
-        uint8_t buf[8];
-        uint32_t al = (mib == 16u) ? 1u : 8u;
-        if (pir_interp_mem_read(it, args[0].ptr, buf, 8u, al)) {
-            uint64_t oldv = shim_decode_u64(it, buf);
-            pir_interp_mem_write(it, args[1].ptr, buf, 8u, (mib == 16u) ? 1u : 4u);
-            uint64_t expv = (arg_count == 6u)
-                            ? ((uint64_t)(uint32_t)pir_val_get_u64(&args[2]) |
-                               ((uint64_t)(uint32_t)pir_val_get_u64(&args[3]) << 32u))
-                            : shim_quad16_u64(it, &args[2]);
-            uint64_t newv = (arg_count == 6u)
-                            ? ((uint64_t)(uint32_t)pir_val_get_u64(&args[4]) |
-                               ((uint64_t)(uint32_t)pir_val_get_u64(&args[5]) << 32u))
-                            : shim_quad16_u64(it, &args[6]);
-            bool eq = (oldv == expv);
-            if (eq) {
-                shim_encode_u64(it, buf, newv);
-                pir_interp_mem_write(it, args[0].ptr, buf, 8u, al);
-            }
-            pir_val_set_u64(out_ret, ret_ty, eq ? 1u : 0u);
-        }
-        return true;
-    }
-    /* Portable 128-bit atomic runtime helpers (__pir_atomic_*_16). */
-    if (strcmp(name, "__pir_atomic_load_16") == 0 && arg_count >= 2u) {
-        uint8_t buf[16];
-        if (pir_interp_mem_read(it, args[0].ptr, buf, 16u, 1u)) {
-            pir_interp_mem_write(it, args[1].ptr, buf, 16u, 1u);
-        }
-        return true;
-    }
-    if (strcmp(name, "__pir_atomic_store_16") == 0 && arg_count >= 2u) {
-        uint8_t buf[16];
-        if (pir_interp_mem_read(it, args[1].ptr, buf, 16u, 1u)) {
-            pir_interp_mem_write(it, args[0].ptr, buf, 16u, 1u);
-        }
-        return true;
-    }
-    if (strcmp(name, "__pir_atomic_rmw_16") == 0 && arg_count >= 4u) {
-        uint32_t ai = 0u;
-        uint64_t op64 = 0u;
-        if (shim_read_int_arg(it, args, arg_count, &ai, 32u, &op64) && ai + 3u <= arg_count) {
-            PirPtr dst_p = args[ai++].ptr;
-            PirPtr val_p = args[ai++].ptr;
-            PirPtr out_p = args[ai++].ptr;
-            uint8_t ob[16], vb[16];
-            if (pir_interp_mem_read(it, dst_p, ob, 16u, 1u) &&
-                pir_interp_mem_read(it, val_p, vb, 16u, 1u)) {
-                pir_interp_mem_write(it, out_p, ob, 16u, 1u);
-                bool be = shim_is_be(it);
-                uint64_t olo = shim_decode_u64(it, be ? ob + 8 : ob);
-                uint64_t ohi = shim_decode_u64(it, be ? ob : ob + 8);
-                uint64_t vlo = shim_decode_u64(it, be ? vb + 8 : vb);
-                uint64_t vhi = shim_decode_u64(it, be ? vb : vb + 8);
-                uint64_t nlo = olo, nhi = ohi;
-                switch ((PirRmwOp)(uint32_t)op64) {
-                    case PIR_RMW_ADD:  nlo = olo + vlo; nhi = ohi + vhi + (nlo < olo ? 1u : 0u); break;
-                    case PIR_RMW_SUB:  nlo = olo - vlo; nhi = ohi - vhi - (olo < vlo ? 1u : 0u); break;
-                    case PIR_RMW_AND:  nlo = olo & vlo; nhi = ohi & vhi; break;
-                    case PIR_RMW_OR:   nlo = olo | vlo; nhi = ohi | vhi; break;
-                    case PIR_RMW_XOR:  nlo = olo ^ vlo; nhi = ohi ^ vhi; break;
-                    case PIR_RMW_XCHG: nlo = vlo;       nhi = vhi;       break;
-                    case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
-                    case PIR_RMW_MAX_S: case PIR_RMW_MAX_U: break;
-                }
-                uint8_t nb[16];
-                shim_encode_u64(it, be ? nb + 8 : nb, nlo);
-                shim_encode_u64(it, be ? nb : nb + 8, nhi);
-                pir_interp_mem_write(it, dst_p, nb, 16u, 1u);
-            }
-        }
-        return true;
-    }
-    if (strcmp(name, "__pir_atomic_cmpxchg_16") == 0 && arg_count >= 4u) {
-        uint8_t ob[16], eb[16], db[16];
-        if (pir_interp_mem_read(it, args[0].ptr, ob, 16u, 1u) &&
-            pir_interp_mem_read(it, args[1].ptr, eb, 16u, 1u) &&
-            pir_interp_mem_read(it, args[2].ptr, db, 16u, 1u)) {
-            pir_interp_mem_write(it, args[3].ptr, ob, 16u, 1u);
-            bool eq = (memcmp(ob, eb, 16u) == 0);
-            if (eq) {
-                pir_interp_mem_write(it, args[0].ptr, db, 16u, 1u);
-            }
-            pir_val_set_u64(out_ret, ret_ty, eq ? 1u : 0u);
-        }
+    if (shim_pir_atomic(it, name, args, arg_count, ret_ty, out_ret, mib)) {
         return true;
     }
     /* Standard C99 libm FP math shims (works on native FP & soft-float 16/32/64-bit targets). */

@@ -26,6 +26,7 @@ extern SD16     pir_ret_sd16(SD16 x);
 extern S16      pir_ret_s16(S16 x);
 extern S24      pir_ret_s24(S24 x);
 extern int64_t  pir_sum_va(int32_t n, ...);
+extern int64_t  pir_big_frame_s7(int64_t x);
 
 int64_t c_sum10(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e,
                 int64_t f, int64_t g, int64_t h, int64_t i, int64_t j) {
@@ -71,5 +72,13 @@ int c_run_checks_from_c(void) {
     S24 r24 = pir_ret_s24((S24){10, 20, 30});
     if (r24.a != 11u || r24.b != 22u || r24.c != 33u) return 8;
     if (pir_sum_va(1, 2, 3.0, (S1){7}, (S16){100, 200}) != 313) return 9;
+    {
+        register int64_t s7_canary asm("$23") = 0x123456789ABCDEF0LL;
+        asm volatile("" : "+r"(s7_canary));
+        int64_t bf = pir_big_frame_s7(42);
+        asm volatile("" : "+r"(s7_canary));
+        if (s7_canary != 0x123456789ABCDEF0LL) return 10;
+        if (bf != 2232) return 11;
+    }
     return 0;
 }

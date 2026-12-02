@@ -1837,6 +1837,19 @@ static void lower_pcopy_bundle(const MFunc *mf, const ArchRegDesc *desc,
                 }
             }
             if (!dst_is_read) {
+#ifdef PIR_VERIFY_ALL
+                if (copies[i].dst.kind == PC_LOC_SLOT && copies[i].src.kind == PC_LOC_SLOT) {
+                    MPReg stmp = (copies[i].dst.rclass == MREG_CLASS_GP) ? slot_gp : slot_fp;
+                    for (uint32_t j = 0u; j < ncopies; ++j) {
+                        if ((copies[j].dst.kind == PC_LOC_REG && copies[j].dst.preg == stmp) ||
+                            (!copies[j].done && copies[j].src.kind == PC_LOC_REG && copies[j].src.preg == stmp)) {
+                            fprintf(stderr, "regalloc: MI_PCOPY slot copy clobbers pinned/live reg %u\n",
+                                    (unsigned)stmp);
+                            abort();
+                        }
+                    }
+                }
+#endif
                 emit_pcloc_move(out, copies[i].dst, copies[i].src,
                                 slot_gp, slot_fp, loc);
                 copies[i].done = true;
@@ -1856,6 +1869,16 @@ static void lower_pcopy_bundle(const MFunc *mf, const ArchRegDesc *desc,
             tmp.byte_size = old_src.byte_size;
             tmp.preg      = (old_src.rclass == MREG_CLASS_GP) ? cyc_gp : cyc_fp;
 
+#ifdef PIR_VERIFY_ALL
+            for (uint32_t j = 0u; j < ncopies; ++j) {
+                if ((copies[j].dst.kind == PC_LOC_REG && copies[j].dst.preg == tmp.preg) ||
+                    (!copies[j].done && copies[j].src.kind == PC_LOC_REG && copies[j].src.preg == tmp.preg)) {
+                    fprintf(stderr, "regalloc: MI_PCOPY cycle break clobbers pinned/live reg %u\n",
+                            (unsigned)tmp.preg);
+                    abort();
+                }
+            }
+#endif
             emit_pcloc_move(out, tmp, old_src, slot_gp, slot_fp, loc);
             for (uint32_t j = 0u; j < ncopies; ++j) {
                 if (!copies[j].done && pcloc_eq(copies[j].src, old_src)) {
@@ -2372,6 +2395,7 @@ static bool t2_ra_inst_may_clobber_scratch(const MInst *mi, bool small_gp_frame,
             if (mi->op_count == 2u) return false;
             return !(mi->op_count == 3u && mi->ops[2].kind == MOP_IMM &&
                      mi->ops[2].u.imm >= 0 && mi->ops[2].u.imm <= 1024);
+        case MI_INARG_ADDR:
         case MI_LOAD_INARG:
             return !(small_gp_frame && mi->ops[0].kind == MOP_PREG && mi->ops[0].u.preg < 32u &&
                      mi->ops[1].kind == MOP_IMM && mi->ops[1].u.imm >= 0 && mi->ops[1].u.imm <= 1024);
@@ -2431,6 +2455,57 @@ static bool t2_ra_inst_may_clobber_scratch(const MInst *mi, bool small_gp_frame,
                    mi->ops[0].u.preg == mi->ops[1].u.preg;
         case MI_T2_BC:
             return mi->aux_id == 2u; /* signed 64-bit sbcs.w r12 clobbers r12 */
+        default:
+            return false;
+    }
+}
+
+static bool minst_invalidates_spill_cache(const MInst *mi, PirArch arch) {
+    if (mi->is_call) return true;
+    switch ((unsigned)mi->op) {
+        case MI_X64_CALL: case MI_X64_CALL_IND: case MI_X64_TLS_ADDR:
+        case MI_X64_MOV_RSP: case MI_X64_SWITCH_TBL:
+        case MI_RV32_CALL: case MI_RV32_CALL_IND: case MI_RV32_TLS_ADDR:
+        case MI_RV32_ATOMIC_RMW: case MI_RV32_ATOMIC_CAS: case MI_RV32_SWITCH_TBL:
+        case MI_T2_CALL: case MI_T2_CALL_IND:
+        case MI_T2_ATOMIC_RMW: case MI_T2_ATOMIC_CAS: case MI_T2_SWITCH_TBL:
+        case MI_T2_BITOP: case MI_T2_LOAD_IMM_FP:
+        case MI_T2_FCVT_I2F: case MI_T2_FCVT_F2I: case MI_T2_PACK_S2:
+        case MI_PPC_CALL: case MI_PPC_CALL_IND: case MI_PPC_TLS_ADDR:
+        case MI_PPC_ATOMIC_RMW: case MI_PPC_ATOMIC_CAS: case MI_PPC_SWITCH_TBL:
+        case MI_PPC_LOAD_IMM_FP:
+        case MI_AVR_CALL: case MI_AVR_ICALL:
+        case MI_AVR_ATOMIC_RMW: case MI_AVR_ATOMIC_CAS: case MI_AVR_SWITCH_TBL:
+        case MI_COPY_OUTARG_MEM: case MI_VA_START:
+        case MI_CALL_ADJ_DOWN: case MI_CALL_ADJ_UP:
+            return true;
+        case MI_RV32_LOAD_IMM_F64:
+            return (arch == PIR_ARCH_X86_64 || arch == PIR_ARCH_I386);
+        case MI_RV32_FCVT_W_F: case MI_RV32_FCVT_WU_F:
+        case MI_RV32_FCVT_F_W: case MI_RV32_FCVT_F_WU:
+            return (arch == PIR_ARCH_MIPS32 || arch == PIR_ARCH_MIPS64);
+        default:
+            return false;
+    }
+}
+
+static bool minst_clobbers_scratches(const MInst *mi, PirArch arch,
+                                     bool t2_small_gp_frame, bool t2_small_fp_frame) {
+    if (arch == PIR_ARCH_X86_64 || arch == PIR_ARCH_I386) return false;
+    if (arch == PIR_ARCH_THUMB2) {
+        return t2_ra_inst_may_clobber_scratch(mi, t2_small_gp_frame, t2_small_fp_frame);
+    }
+    switch ((unsigned)mi->op) {
+        case MI_LOAD_SLOT: case MI_STORE_SLOT: case MI_FRAME_ADDR:
+        case MI_LOAD_INARG: case MI_INARG_ADDR: case MI_STORE_OUTARG:
+        case MI_RV32_LOAD_IMM_F64:
+        case MI_T2_LD: case MI_T2_ST: case MI_T2_VLD: case MI_T2_VST:
+        case MI_T2_ADDI: case MI_T2_ANDI: case MI_T2_ORI: case MI_T2_XORI:
+        case MI_AVR_LD: case MI_AVR_ST: case MI_AVR_LI: case MI_AVR_SYM_ADDR:
+        case MI_AVR_ADDI: case MI_AVR_SUB: case MI_AVR_MUL: case MI_AVR_MUL_WIDE:
+        case MI_AVR_ANDI: case MI_AVR_ORI: case MI_AVR_XORI:
+        case MI_AVR_SHL: case MI_AVR_SHR: case MI_AVR_SAR: case MI_AVR_ADJ_SP:
+            return true;
         default:
             return false;
     }
@@ -2736,107 +2811,12 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
             }
         }
 
-        /* x86-64 / i386 intra-block spill-slot store-to-reload forwarding: eliminates back-to-back
-         * `mov [rbp/ebp-X], reg; mov reg, [rbp/ebp-X]` STLF stalls on non-address-taken spill slots. */
-        if (mf->target && (mf->target->arch == PIR_ARCH_X86_64 ||
-                           mf->target->arch == PIR_ARCH_I386)) {
-            struct { bool valid; uint32_t slot_id; MPReg reg; uint8_t width; } sc[2];
-            memset(sc, 0, sizeof(sc));
-            uint32_t sc_next = 0u;
-            for (uint32_t i = 0u; i < out.len; ++i) {
-                MInst *mi = &out.data[i];
-                if (mi->op == MI_LOAD_SLOT && mi->op_count == 2u && !mi->is_signed &&
-                    mi->ops[0].kind == MOP_PREG && mi->ops[1].kind == MOP_SLOT &&
-                    mi->ops[1].u.slot_id < mf->slots.len &&
-                    mf->slots.data[mi->ops[1].u.slot_id].is_spill) {
-                    uint32_t sid = mi->ops[1].u.slot_id;
-                    MPReg dst = mi->ops[0].u.preg;
-                    bool hit = false;
-                    for (uint32_t e = 0u; e < 2u; ++e) {
-                        if (sc[e].valid && sc[e].slot_id == sid && sc[e].width == mi->width) {
-                            if (sc[e].reg == dst) {
-                                mi->op = MI_NOP;
-                                mi->op_count = 0u;
-                            } else if (x64_is_fp_preg(dst) == x64_is_fp_preg(sc[e].reg)) {
-                                MPReg src = sc[e].reg;
-                                *mi = minst_make_2(MI_COPY, mi->width, mi->loc_idx,
-                                    mop_preg_def(dst), mop_preg_use(src));
-                                /* Also track dst holding sid; invalidate any old entry for dst. */
-                                for (uint32_t u = 0u; u < 2u; ++u) {
-                                    if (sc[u].valid && sc[u].reg == dst) sc[u].valid = false;
-                                }
-                            }
-                            hit = true;
-                            break;
-                        }
-                    }
-                    if (hit) continue;
-                    /* Normal load populates cache for dst holding sid. */
-                    for (uint32_t u = 0u; u < 2u; ++u) {
-                        if (sc[u].valid && sc[u].reg == dst) sc[u].valid = false;
-                    }
-                    sc[sc_next].valid   = true;
-                    sc[sc_next].slot_id = sid;
-                    sc[sc_next].reg     = dst;
-                    sc[sc_next].width   = mi->width;
-                    sc_next ^= 1u;
-                    continue;
-                }
-                if (mi->op == MI_STORE_SLOT && mi->op_count == 2u &&
-                    mi->ops[0].kind == MOP_PREG && mi->ops[1].kind == MOP_SLOT &&
-                    mi->ops[1].u.slot_id < mf->slots.len &&
-                    mf->slots.data[mi->ops[1].u.slot_id].is_spill) {
-                    uint32_t sid = mi->ops[1].u.slot_id;
-                    MPReg src = mi->ops[0].u.preg;
-                    uint32_t tgt = UINT32_MAX;
-                    for (uint32_t u = 0u; u < 2u; ++u) {
-                        if (sc[u].valid && sc[u].slot_id == sid) { tgt = u; break; }
-                    }
-                    if (tgt == UINT32_MAX) {
-                        tgt = sc_next;
-                        sc_next ^= 1u;
-                    }
-                    sc[tgt].valid   = true;
-                    sc[tgt].slot_id = sid;
-                    sc[tgt].reg     = src;
-                    sc[tgt].width   = mi->width;
-                    continue;
-                }
-                if (mi->is_call || mi->op == MI_X64_CALL || mi->op == MI_X64_CALL_IND ||
-                    mi->op == MI_X64_TLS_ADDR || mi->op == MI_X64_MOV_RSP ||
-                    mi->op == MI_X64_SWITCH_TBL || mi->op == MI_COPY_OUTARG_MEM ||
-                    mi->op == MI_VA_START || mi->op == MI_CALL_ADJ_DOWN ||
-                    mi->op == MI_CALL_ADJ_UP || mi->op == MI_RV32_LOAD_IMM_F64) {
-                    sc[0].valid = false;
-                    sc[1].valid = false;
-                    continue;
-                }
-                /* Invalidate any cache entry whose register is defined/modified. */
-                for (uint8_t k = 0u; k < mi->op_count; ++k) {
-                    if (mi->ops[k].kind == MOP_PREG && mi->ops[k].is_def) {
-                        MPReg dp = mi->ops[k].u.preg;
-                        for (uint32_t u = 0u; u < 2u; ++u) {
-                            if (sc[u].valid && sc[u].reg == dp) sc[u].valid = false;
-                        }
-                    }
-                }
-            }
-        }
-
-        /* Intra-block spill-slot store-to-reload forwarding for RISC / embedded / legacy backends. */
-        if (mf->target && (mf->target->arch == PIR_ARCH_RV32 || mf->target->arch == PIR_ARCH_RV64 ||
-                           mf->target->arch == PIR_ARCH_LOONGARCH64 ||
-                           mf->target->arch == PIR_ARCH_THUMB2 || mf->target->arch == PIR_ARCH_ARM32 ||
-                           mf->target->arch == PIR_ARCH_THUMB1 ||
-                           mf->target->arch == PIR_ARCH_PPC32 || mf->target->arch == PIR_ARCH_PPC64 ||
-                           mf->target->arch == PIR_ARCH_MIPS32 || mf->target->arch == PIR_ARCH_MIPS64 ||
-                           mf->target->arch == PIR_ARCH_S390X ||
-                           mf->target->arch == PIR_ARCH_SPARC32 || mf->target->arch == PIR_ARCH_SPARC64 ||
-                           mf->target->arch == PIR_ARCH_M68K || mf->target->arch == PIR_ARCH_XTENSA ||
-                           mf->target->arch == PIR_ARCH_MSP430 || mf->target->arch == PIR_ARCH_AVR ||
-                           mf->target->arch == PIR_ARCH_PIC18 || mf->target->arch == PIR_ARCH_PIC16 ||
-                           mf->target->arch == PIR_ARCH_I8051)) {
+        /* Unified intra-block spill-slot store-to-reload forwarding cache: eliminates
+         * redundant spill reloads (and x86 STLF stalls) on non-address-taken spill slots. */
+        if (mf->target && mf->target->arch != PIR_ARCH_ARM64 &&
+            mf->target->arch != PIR_ARCH_UNKNOWN && mf->target->arch != PIR_ARCH_CUSTOM) {
             PirArch fw_arch = mf->target->arch;
+            bool is_x86 = (fw_arch == PIR_ARCH_X86_64 || fw_arch == PIR_ARCH_I386);
             struct { bool valid; uint32_t slot_id; MPReg reg; uint8_t width; } sc[2];
             memset(sc, 0, sizeof(sc));
             uint32_t sc_next = 0u;
@@ -2851,10 +2831,12 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                     bool hit = false;
                     for (uint32_t e = 0u; e < 2u; ++e) {
                         if (sc[e].valid && sc[e].slot_id == sid && sc[e].width == mi->width) {
+                            bool same_rc = is_x86 ? (x64_is_fp_preg(dst) == x64_is_fp_preg(sc[e].reg))
+                                                  : ((dst >= 32u) == (sc[e].reg >= 32u));
                             if (sc[e].reg == dst) {
                                 mi->op = MI_NOP;
                                 mi->op_count = 0u;
-                            } else if ((dst >= 32u) == (sc[e].reg >= 32u)) {
+                            } else if (same_rc) {
                                 MPReg src = sc[e].reg;
                                 *mi = minst_make_2(MI_COPY, mi->width, mi->loc_idx,
                                     mop_preg_def(dst), mop_preg_use(src));
@@ -2867,13 +2849,13 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                         }
                     }
                     if (hit) continue;
-                    /* Large-offset MI_LOAD_SLOT in frame lowering may clobber GP scratches. */
-                    bool t2_safe_ld = (fw_arch == PIR_ARCH_THUMB2 &&
-                                       ((dst < 32u) ? t2_small_gp_frame : t2_small_fp_frame));
+                    /* Large-offset MI_LOAD_SLOT in RISC frame lowering may clobber GP scratches. */
+                    bool safe_ld = is_x86 || (fw_arch == PIR_ARCH_THUMB2 &&
+                                              ((dst < 32u) ? t2_small_gp_frame : t2_small_fp_frame));
                     for (uint32_t u = 0u; u < 2u; ++u) {
                         if (sc[u].valid &&
                             (sc[u].reg == dst ||
-                             (!t2_safe_ld &&
+                             (!safe_ld &&
                               (sc[u].reg == GP_SCRATCH[0] || sc[u].reg == GP_SCRATCH[1] ||
                                sc[u].reg == GP_SCRATCH[2])))) {
                             sc[u].valid = false;
@@ -2892,10 +2874,9 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                     mf->slots.data[mi->ops[1].u.slot_id].is_spill) {
                     uint32_t sid = mi->ops[1].u.slot_id;
                     MPReg src = mi->ops[0].u.preg;
-                    /* Large-offset MI_STORE_SLOT may clobber GP scratches (other than src). */
-                    bool t2_safe_st = (fw_arch == PIR_ARCH_THUMB2 &&
-                                       ((src < 32u) ? t2_small_gp_frame : t2_small_fp_frame));
-                    if (!t2_safe_st) {
+                    bool safe_st = is_x86 || (fw_arch == PIR_ARCH_THUMB2 &&
+                                              ((src < 32u) ? t2_small_gp_frame : t2_small_fp_frame));
+                    if (!safe_st) {
                         for (uint32_t u = 0u; u < 2u; ++u) {
                             if (sc[u].valid && sc[u].reg != src &&
                                 (sc[u].reg == GP_SCRATCH[0] || sc[u].reg == GP_SCRATCH[1] ||
@@ -2918,52 +2899,12 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                     sc[tgt].width   = mi->width;
                     continue;
                 }
-                if (mi->is_call || mi->op == MI_RV32_CALL || mi->op == MI_RV32_CALL_IND ||
-                    mi->op == MI_RV32_TLS_ADDR || mi->op == MI_RV32_ATOMIC_RMW ||
-                    mi->op == MI_RV32_ATOMIC_CAS || mi->op == MI_RV32_SWITCH_TBL ||
-                    mi->op == MI_T2_CALL || mi->op == MI_T2_CALL_IND ||
-                    mi->op == MI_T2_ATOMIC_RMW || mi->op == MI_T2_ATOMIC_CAS ||
-                    mi->op == MI_T2_SWITCH_TBL || mi->op == MI_T2_BITOP ||
-                    mi->op == MI_T2_LOAD_IMM_FP || mi->op == MI_T2_FCVT_I2F ||
-                    mi->op == MI_T2_FCVT_F2I || mi->op == MI_T2_PACK_S2 ||
-                    mi->op == MI_PPC_CALL || mi->op == MI_PPC_CALL_IND ||
-                    mi->op == MI_PPC_TLS_ADDR || mi->op == MI_PPC_ATOMIC_RMW ||
-                    mi->op == MI_PPC_ATOMIC_CAS || mi->op == MI_PPC_SWITCH_TBL ||
-                    mi->op == MI_PPC_LOAD_IMM_FP ||
-                    mi->op == MI_AVR_CALL || mi->op == MI_AVR_ICALL ||
-                    mi->op == MI_AVR_ATOMIC_RMW || mi->op == MI_AVR_ATOMIC_CAS ||
-                    mi->op == MI_AVR_SWITCH_TBL ||
-                    ((fw_arch == PIR_ARCH_MIPS32 || fw_arch == PIR_ARCH_MIPS64) &&
-                     (mi->op == MI_RV32_FCVT_W_F || mi->op == MI_RV32_FCVT_WU_F ||
-                      mi->op == MI_RV32_FCVT_F_W || mi->op == MI_RV32_FCVT_F_WU)) ||
-                    mi->op == MI_COPY_OUTARG_MEM || mi->op == MI_VA_START ||
-                    mi->op == MI_CALL_ADJ_DOWN || mi->op == MI_CALL_ADJ_UP) {
+                if (minst_invalidates_spill_cache(mi, fw_arch)) {
                     sc[0].valid = false;
                     sc[1].valid = false;
                     continue;
                 }
-                /* Pseudo/large-offset ops may clobber GP scratches during frame/asm lowering. */
-                bool clobbers_gp_sc = false;
-                if (fw_arch == PIR_ARCH_THUMB2) {
-                    clobbers_gp_sc = t2_ra_inst_may_clobber_scratch(mi, t2_small_gp_frame, t2_small_fp_frame);
-                } else if (mi->op == MI_LOAD_SLOT || mi->op == MI_STORE_SLOT ||
-                           mi->op == MI_FRAME_ADDR || mi->op == MI_LOAD_INARG ||
-                           mi->op == MI_STORE_OUTARG || mi->op == MI_RV32_LOAD_IMM_F64 ||
-                           mi->op == MI_T2_LD || mi->op == MI_T2_ST ||
-                           mi->op == MI_T2_VLD || mi->op == MI_T2_VST ||
-                           mi->op == MI_T2_ADDI || mi->op == MI_T2_ANDI ||
-                           mi->op == MI_T2_ORI || mi->op == MI_T2_XORI ||
-                           mi->op == MI_AVR_LD || mi->op == MI_AVR_ST ||
-                           mi->op == MI_AVR_LI || mi->op == MI_AVR_SYM_ADDR ||
-                           mi->op == MI_AVR_ADDI || mi->op == MI_AVR_SUB ||
-                           mi->op == MI_AVR_MUL || mi->op == MI_AVR_MUL_WIDE ||
-                           mi->op == MI_AVR_ANDI || mi->op == MI_AVR_ORI ||
-                           mi->op == MI_AVR_XORI || mi->op == MI_AVR_SHL ||
-                           mi->op == MI_AVR_SHR || mi->op == MI_AVR_SAR ||
-                           mi->op == MI_AVR_ADJ_SP) {
-                    clobbers_gp_sc = true;
-                }
-                if (clobbers_gp_sc) {
+                if (minst_clobbers_scratches(mi, fw_arch, t2_small_gp_frame, t2_small_fp_frame)) {
                     for (uint32_t u = 0u; u < 2u; ++u) {
                         if (sc[u].valid &&
                             (sc[u].reg == GP_SCRATCH[0] || sc[u].reg == GP_SCRATCH[1] ||

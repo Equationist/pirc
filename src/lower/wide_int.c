@@ -581,25 +581,50 @@ static PirValueId emit_carry_op(WideCtx *ctx, PirOpcode op, PirOperand a, PirOpe
     return ins.results[0];
 }
 
+static void emit_wide_addsub_pair(WideCtx *ctx, bool is_add,
+                                  PirOperand alo, PirOperand ahi,
+                                  PirOperand blo, PirOperand bhi,
+                                  PirValueId rlo_preset, PirValueId rhi_preset,
+                                  PirValueId *out_lo, PirValueId *out_hi,
+                                  PirValueId *out_ovf_u) {
+    PirType th = ctx->thalf;
+    PirType t8 = ctx->t8;
+    PirOpcode op = is_add ? PIR_OP_ADD : PIR_OP_SUB;
+    PirValueId lo = w_bin(ctx, op, th, PIR_FLAG_WRAP, alo, blo, rlo_preset);
+    PirValueId c0 = is_add
+        ? w_bin(ctx, PIR_OP_CMP_LT_U, th, 0u, pir_op_val(lo, th), alo, PIR_INVALID_ID)
+        : w_bin(ctx, PIR_OP_CMP_LT_U, th, 0u, alo, blo, PIR_INVALID_ID);
+    PirValueId c_ext = w_un(ctx, PIR_OP_ZEXT, th, pir_op_val(c0, t8), PIR_INVALID_ID);
+    PirValueId h0    = w_bin(ctx, op, th, PIR_FLAG_WRAP, ahi, bhi, PIR_INVALID_ID);
+    PirValueId hi    = w_bin(ctx, op, th, PIR_FLAG_WRAP, pir_op_val(h0, th), pir_op_val(c_ext, th), rhi_preset);
+    if (out_lo) *out_lo = lo;
+    if (out_hi) *out_hi = hi;
+    if (out_ovf_u) {
+        PirValueId o1 = is_add
+            ? w_bin(ctx, PIR_OP_CMP_LT_U, th, 0u, pir_op_val(h0, th), ahi, PIR_INVALID_ID)
+            : w_bin(ctx, PIR_OP_CMP_LT_U, th, 0u, ahi, bhi, PIR_INVALID_ID);
+        PirValueId o2 = is_add
+            ? w_bin(ctx, PIR_OP_CMP_LT_U, th, 0u, pir_op_val(hi, th), pir_op_val(h0, th), PIR_INVALID_ID)
+            : w_bin(ctx, PIR_OP_CMP_LT_U, th, 0u, pir_op_val(h0, th), pir_op_val(c_ext, th), PIR_INVALID_ID);
+        *out_ovf_u = w_bin(ctx, PIR_OP_OR, t8, 0u, pir_op_val(o1, t8), pir_op_val(o2, t8), PIR_INVALID_ID);
+    }
+}
+
 static void emit_neg_wide(WideCtx *ctx, PirOperand lo, PirOperand hi,
                           PirValueId *out_lo, PirValueId *out_hi) {
     PirType th = ctx->thalf;
     PirType t8 = ctx->t8;
+    PirOperand zero = pir_op_imm_i(0u, false, th);
     if (ctx->spec->kind == WIDE_KIND_I128) {
         PirValueId bw = PIR_INVALID_ID;
-        *out_lo = emit_carry_op(ctx, PIR_OP_SUB_BORROW, pir_op_imm_i(0u, false, th), lo,
+        *out_lo = emit_carry_op(ctx, PIR_OP_SUB_BORROW, zero, lo,
                                 pir_op_imm_i(0u, false, t8), PIR_INVALID_ID, PIR_INVALID_ID, &bw);
-        *out_hi = emit_carry_op(ctx, PIR_OP_SUB_BORROW, pir_op_imm_i(0u, false, th), hi,
+        *out_hi = emit_carry_op(ctx, PIR_OP_SUB_BORROW, zero, hi,
                                 pir_op_val(bw, t8), PIR_INVALID_ID, PIR_INVALID_ID, NULL);
         return;
     }
-    PirValueId nlo  = w_bin(ctx, PIR_OP_SUB, th, PIR_FLAG_WRAP, pir_op_imm_i(0u, false, th), lo, PIR_INVALID_ID);
-    PirValueId bw   = w_bin(ctx, PIR_OP_CMP_NE, th, 0u, lo, pir_op_imm_i(0u, false, th), PIR_INVALID_ID);
-    PirValueId bwh  = w_un(ctx, PIR_OP_ZEXT, th, pir_op_val(bw, t8), PIR_INVALID_ID);
-    PirValueId h0   = w_bin(ctx, PIR_OP_SUB, th, PIR_FLAG_WRAP, pir_op_imm_i(0u, false, th), hi, PIR_INVALID_ID);
-    PirValueId nhi  = w_bin(ctx, PIR_OP_SUB, th, PIR_FLAG_WRAP, pir_op_val(h0, th), pir_op_val(bwh, th), PIR_INVALID_ID);
-    *out_lo = nlo;
-    *out_hi = nhi;
+    emit_wide_addsub_pair(ctx, false, zero, zero, lo, hi,
+                          PIR_INVALID_ID, PIR_INVALID_ID, out_lo, out_hi, NULL);
 }
 
 static PirValueId emit_signed_addsub_ovf(WideCtx *ctx, bool is_add, PirOperand ahi,
@@ -613,7 +638,6 @@ static PirValueId emit_signed_addsub_ovf(WideCtx *ctx, bool is_add, PirOperand a
 
 static void emit_add_sub_wide(WideCtx *ctx, const PirInst *copy,
                               PirValueId rlo, PirValueId rhi) {
-    PirType th = ctx->thalf;
     PirType t8 = ctx->t8;
     PirOperand alo, ahi, blo, bhi;
     operand_to_pair(ctx->spec, &copy->operands[0], ctx->map, &alo, &ahi);
@@ -648,30 +672,11 @@ static void emit_add_sub_wide(WideCtx *ctx, const PirInst *copy,
     }
 
     /* Post-optional_ops path (i64 & i32): explicit carry/borrow via CMP_LT_U. */
-    PirValueId h0;
-    PirValueId c_ext;
-    if (is_add) {
-        w_bin(ctx, PIR_OP_ADD, th, PIR_FLAG_WRAP, alo, blo, rlo);
-        PirValueId c0 = w_bin(ctx, PIR_OP_CMP_LT_U, th, 0u, pir_op_val(rlo, th), alo, PIR_INVALID_ID);
-        c_ext = w_un(ctx, PIR_OP_ZEXT, th, pir_op_val(c0, t8), PIR_INVALID_ID);
-        h0    = w_bin(ctx, PIR_OP_ADD, th, PIR_FLAG_WRAP, ahi, bhi, PIR_INVALID_ID);
-        w_bin(ctx, PIR_OP_ADD, th, PIR_FLAG_WRAP, pir_op_val(h0, th), pir_op_val(c_ext, th), rhi);
-    } else {
-        PirValueId b0 = w_bin(ctx, PIR_OP_CMP_LT_U, th, 0u, alo, blo, PIR_INVALID_ID);
-        w_bin(ctx, PIR_OP_SUB, th, PIR_FLAG_WRAP, alo, blo, rlo);
-        c_ext = w_un(ctx, PIR_OP_ZEXT, th, pir_op_val(b0, t8), PIR_INVALID_ID);
-        h0    = w_bin(ctx, PIR_OP_SUB, th, PIR_FLAG_WRAP, ahi, bhi, PIR_INVALID_ID);
-        w_bin(ctx, PIR_OP_SUB, th, PIR_FLAG_WRAP, pir_op_val(h0, th), pir_op_val(c_ext, th), rhi);
-    }
-
+    PirValueId ovf_u = PIR_INVALID_ID;
+    emit_wide_addsub_pair(ctx, is_add, alo, ahi, blo, bhi, rlo, rhi, NULL, NULL,
+                          (copy->flags & PIR_FLAG_TRAP_U) ? &ovf_u : NULL);
     if (copy->flags & PIR_FLAG_TRAP_U) {
-        PirValueId o1 = is_add
-            ? w_bin(ctx, PIR_OP_CMP_LT_U, th, 0u, pir_op_val(h0, th), ahi, PIR_INVALID_ID)
-            : w_bin(ctx, PIR_OP_CMP_LT_U, th, 0u, ahi, bhi, PIR_INVALID_ID);
-        PirValueId o2 = is_add
-            ? w_bin(ctx, PIR_OP_CMP_LT_U, th, 0u, pir_op_val(rhi, th), pir_op_val(h0, th), PIR_INVALID_ID)
-            : w_bin(ctx, PIR_OP_CMP_LT_U, th, 0u, pir_op_val(h0, th), pir_op_val(c_ext, th), PIR_INVALID_ID);
-        w_trap_if(ctx, w_bin(ctx, PIR_OP_OR, t8, 0u, pir_op_val(o1, t8), pir_op_val(o2, t8), PIR_INVALID_ID));
+        w_trap_if(ctx, ovf_u);
     } else if (copy->flags & PIR_FLAG_TRAP_S) {
         w_trap_if(ctx, emit_signed_addsub_ovf(ctx, is_add, ahi, bhi, rhi, PIR_INVALID_ID));
     }
@@ -744,32 +749,10 @@ static void emit_mul_half_wide_u(WideCtx *ctx, PirOperand a, PirOperand b,
         }
     }
 
-    PirValueId a0 = w_bin(ctx, PIR_OP_AND, th, 0u, a, mq, PIR_INVALID_ID);
-    PirValueId a1 = w_bin(ctx, PIR_OP_SHR, th, PIR_FLAG_MASK, a, sq, PIR_INVALID_ID);
-    PirValueId b0 = w_bin(ctx, PIR_OP_AND, th, 0u, b, mq, PIR_INVALID_ID);
-    PirValueId b1 = w_bin(ctx, PIR_OP_SHR, th, PIR_FLAG_MASK, b, sq, PIR_INVALID_ID);
-
-    PirValueId p00 = w_bin(ctx, PIR_OP_MUL, th, 0u, pir_op_val(a0, th), pir_op_val(b0, th), PIR_INVALID_ID);
-    PirValueId p01 = w_bin(ctx, PIR_OP_MUL, th, 0u, pir_op_val(a0, th), pir_op_val(b1, th), PIR_INVALID_ID);
-    PirValueId p10 = w_bin(ctx, PIR_OP_MUL, th, 0u, pir_op_val(a1, th), pir_op_val(b0, th), PIR_INVALID_ID);
-    PirValueId p11 = w_bin(ctx, PIR_OP_MUL, th, 0u, pir_op_val(a1, th), pir_op_val(b1, th), PIR_INVALID_ID);
-
-    PirValueId p00_hi = w_bin(ctx, PIR_OP_SHR, th, PIR_FLAG_MASK, pir_op_val(p00, th), sq, PIR_INVALID_ID);
-    PirValueId p01_lo = w_bin(ctx, PIR_OP_AND, th, 0u, pir_op_val(p01, th), mq, PIR_INVALID_ID);
-    PirValueId p10_lo = w_bin(ctx, PIR_OP_AND, th, 0u, pir_op_val(p10, th), mq, PIR_INVALID_ID);
-    PirValueId mid0   = w_bin(ctx, PIR_OP_ADD, th, 0u, pir_op_val(p00_hi, th), pir_op_val(p01_lo, th), PIR_INVALID_ID);
-    PirValueId mid    = w_bin(ctx, PIR_OP_ADD, th, 0u, pir_op_val(mid0, th), pir_op_val(p10_lo, th), PIR_INVALID_ID);
-
-    PirValueId p00_lo = w_bin(ctx, PIR_OP_AND, th, 0u, pir_op_val(p00, th), mq, PIR_INVALID_ID);
-    PirValueId mid_sh = w_bin(ctx, PIR_OP_SHL, th, PIR_FLAG_MASK, pir_op_val(mid, th), sq, PIR_INVALID_ID);
-    *out_lo = w_bin(ctx, PIR_OP_OR, th, 0u, pir_op_val(p00_lo, th), pir_op_val(mid_sh, th), rlo_preset);
-
-    PirValueId p01_hi = w_bin(ctx, PIR_OP_SHR, th, PIR_FLAG_MASK, pir_op_val(p01, th), sq, PIR_INVALID_ID);
-    PirValueId p10_hi = w_bin(ctx, PIR_OP_SHR, th, PIR_FLAG_MASK, pir_op_val(p10, th), sq, PIR_INVALID_ID);
-    PirValueId mid_hi = w_bin(ctx, PIR_OP_SHR, th, PIR_FLAG_MASK, pir_op_val(mid, th), sq, PIR_INVALID_ID);
-    PirValueId h0     = w_bin(ctx, PIR_OP_ADD, th, 0u, pir_op_val(p11, th), pir_op_val(p01_hi, th), PIR_INVALID_ID);
-    PirValueId h1     = w_bin(ctx, PIR_OP_ADD, th, 0u, pir_op_val(h0, th), pir_op_val(p10_hi, th), PIR_INVALID_ID);
-    *out_hi = w_bin(ctx, PIR_OP_ADD, th, 0u, pir_op_val(h1, th), pir_op_val(mid_hi, th), PIR_INVALID_ID);
+    pir_lower_emit_schoolbook_mul_u(ctx->mod, ctx->fn, ctx->blk, ctx->out,
+                                    th, ctx->spec->half_bits, a, b,
+                                    rlo_preset, PIR_INVALID_ID, out_lo, out_hi,
+                                    ctx->ln, ctx->lc);
 }
 
 static PirValueId emit_mul_ovf_u(WideCtx *ctx, PirOperand alo, PirOperand ahi,
@@ -985,17 +968,13 @@ static void emit_mul_wide_split(WideCtx *ctx, const PirInst *copy,
         PirValueId c2l   = w_sel(ctx, th, pir_op_val(b_neg, t8), alo, pir_op_imm_i(0u, false, th), PIR_INVALID_ID);
         PirValueId c2h   = w_sel(ctx, th, pir_op_val(b_neg, t8), ahi, pir_op_imm_i(0u, false, th), PIR_INVALID_ID);
 
-        PirValueId bw1  = w_bin(ctx, PIR_OP_CMP_LT_U, th, 0u, pir_op_val(u_r1lo, th), pir_op_val(c1l, th), PIR_INVALID_ID);
-        PirValueId bw1h = w_un(ctx, PIR_OP_ZEXT, th, pir_op_val(bw1, t8), PIR_INVALID_ID);
-        PirValueId s1l  = w_bin(ctx, PIR_OP_SUB, th, PIR_FLAG_WRAP, pir_op_val(u_r1lo, th), pir_op_val(c1l, th), PIR_INVALID_ID);
-        PirValueId s1h0 = w_bin(ctx, PIR_OP_SUB, th, PIR_FLAG_WRAP, pir_op_val(u_r1hi, th), pir_op_val(c1h, th), PIR_INVALID_ID);
-        PirValueId s1h  = w_bin(ctx, PIR_OP_SUB, th, PIR_FLAG_WRAP, pir_op_val(s1h0, th), pir_op_val(bw1h, th), PIR_INVALID_ID);
-
-        PirValueId bw2  = w_bin(ctx, PIR_OP_CMP_LT_U, th, 0u, pir_op_val(s1l, th), pir_op_val(c2l, th), PIR_INVALID_ID);
-        PirValueId bw2h = w_un(ctx, PIR_OP_ZEXT, th, pir_op_val(bw2, t8), PIR_INVALID_ID);
-        w_bin(ctx, PIR_OP_SUB, th, PIR_FLAG_WRAP, pir_op_val(s1l, th), pir_op_val(c2l, th), r1lo);
-        PirValueId s2h0 = w_bin(ctx, PIR_OP_SUB, th, PIR_FLAG_WRAP, pir_op_val(s1h, th), pir_op_val(c2h, th), PIR_INVALID_ID);
-        w_bin(ctx, PIR_OP_SUB, th, PIR_FLAG_WRAP, pir_op_val(s2h0, th), pir_op_val(bw2h, th), r1hi);
+        PirValueId s1l = PIR_INVALID_ID, s1h = PIR_INVALID_ID;
+        emit_wide_addsub_pair(ctx, false, pir_op_val(u_r1lo, th), pir_op_val(u_r1hi, th),
+                              pir_op_val(c1l, th), pir_op_val(c1h, th),
+                              PIR_INVALID_ID, PIR_INVALID_ID, &s1l, &s1h, NULL);
+        emit_wide_addsub_pair(ctx, false, pir_op_val(s1l, th), pir_op_val(s1h, th),
+                              pir_op_val(c2l, th), pir_op_val(c2h, th),
+                              r1lo, r1hi, NULL, NULL, NULL);
     }
 }
 

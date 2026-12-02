@@ -82,8 +82,8 @@ typedef struct {
     uint8_t  *inst_fused;
     uint8_t  *load_signed_ext;
 
-    /* Demand-width, range, rotr32, test-imm, div+rem pairing, and loop-SR metadata. */
-    uint8_t    *val_demand_bytes;
+    /* Demand-bits, range, rotr32, test-imm, div+rem pairing, and loop-SR metadata. */
+    uint32_t   *val_demanded;
     uint8_t    *val_nonneg;
     uint8_t    *or_rotr_sh;
     PirValueId *or_rotr_src;
@@ -680,12 +680,11 @@ static void emit_call_inst(I386ISelCtx *c, const PirInst *inst) {
             rvals[k] = new_gp(c);
             emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(rvals[k]), mop_preg_use(RET_GP[k])));
         }
-        uint64_t cur_off = 0u;
+        uint64_t offs[8];
+        pir_isel_compute_multi_ret_offsets(&cabi_ret, 4u, offs);
         for (uint32_t k = 0u; k < cabi_ret.reg_count && k < 2u; ++k) {
-            uint64_t roff = cabi_ret.has_reg_offsets ? cabi_ret.reg_offsets[k] : cur_off;
-            cur_off = roff + 4u;
             MInst st = minst_make_3(MI_X64_MOV_MR, 4u, loc,
-                mop_vreg_use(rvals[k]), mop_vreg_use(multi_buf), mop_imm((int64_t)roff));
+                mop_vreg_use(rvals[k]), mop_vreg_use(multi_buf), mop_imm((int64_t)offs[k]));
             emit(c, st);
         }
     } else if (inst->results[0] != PIR_INVALID_ID) {
@@ -1739,8 +1738,8 @@ static void select_inst(I386ISelCtx *c, uint32_t cur_blk, uint32_t inst_idx, con
             MVReg dst  = c->val_vreg[inst->results[0]];
             uint8_t sw = i386_val_width(inst->operands[0].type);
             MVReg src  = mat_op(c, &inst->operands[0], loc);
-            if (c->val_demand_bytes && inst->results[0] < c->fn->values.len &&
-                c->val_demand_bytes[inst->results[0]] <= sw) {
+            if (sw < 4u &&
+                pir_isel_demanded_within_bytes(c->val_demanded, c->fn->values.len, inst->results[0], sw)) {
                 emit_copy(c, dst, src, 4u, loc);
                 return;
             }
@@ -2214,13 +2213,12 @@ static void select_inst(I386ISelCtx *c, uint32_t cur_blk, uint32_t inst_idx, con
             if (c->fn->cabi_ret.kind == PIR_CABI_RET_MULTI_REG) {
                 /* Load i64 (2 x i32) into eax:edx. */
                 static const MPReg RET_GP[2] = { X64_RAX, X64_RDX };
-                uint64_t cur_off = 0u;
+                uint64_t offs[8];
+                pir_isel_compute_multi_ret_offsets(&c->fn->cabi_ret, 4u, offs);
                 for (uint32_t k = 0u; k < c->fn->cabi_ret.reg_count && k < 2u; ++k) {
-                    uint64_t roff = c->fn->cabi_ret.has_reg_offsets ? c->fn->cabi_ret.reg_offsets[k] : cur_off;
-                    cur_off = roff + 4u;
                     MVReg tmp = new_gp(c);
                     emit(c, minst_make_3(MI_X64_MOV_RM, 4u, loc,
-                        mop_vreg_def(tmp), mop_vreg_use(c->multi_ret_vreg), mop_imm((int64_t)roff)));
+                        mop_vreg_def(tmp), mop_vreg_use(c->multi_ret_vreg), mop_imm((int64_t)offs[k])));
                     emit(c, minst_make_2(MI_COPY, 4u, loc, mop_preg_def(RET_GP[k]), mop_vreg_use(tmp)));
                 }
                 emit(c, minst_make_2(MI_X64_RET, 0u, loc, mop_preg_use(X64_RAX), mop_preg_use(X64_RDX)));
@@ -2292,21 +2290,14 @@ static void select_inst(I386ISelCtx *c, uint32_t cur_blk, uint32_t inst_idx, con
  * Entry Point: pir_i386_isel_func
  * ========================================================================= */
 
-static void i386_demand_add(uint8_t *dem, uint32_t nv, const PirOperand *op, uint8_t need, bool *changed) {
-    if (op->kind == PIR_OPER_VAL && op->u.val < nv && need > dem[op->u.val]) {
-        dem[op->u.val] = need;
-        *changed = true;
-    }
-}
-
 static void i386_analyze_demand_and_ranges(I386ISelCtx *c) {
     const PirFunction *fn = c->fn;
     uint32_t nv = fn->values.len;
     uint32_t nb = fn->blocks.len;
 
-    c->val_demand_bytes = (uint8_t *)calloc((size_t)nv + 1u, sizeof(uint8_t));
-    c->val_nonneg       = (uint8_t *)calloc((size_t)nv + 1u, sizeof(uint8_t));
-    if (!c->val_demand_bytes || !c->val_nonneg) abort();
+    c->val_demanded = (uint32_t *)calloc((size_t)nv + 1u, sizeof(uint32_t));
+    c->val_nonneg   = (uint8_t *)calloc((size_t)nv + 1u, sizeof(uint8_t));
+    if (!c->val_demanded || !c->val_nonneg) abort();
 
     for (uint32_t b = 0u; b < nb; ++b) {
         const PirBlock *blk = &fn->blocks.data[b];
@@ -2358,128 +2349,7 @@ static void i386_analyze_demand_and_ranges(I386ISelCtx *c) {
         }
     }
 
-    bool changed = true;
-    for (uint32_t iter = 0u; iter < 16u && changed; ++iter) {
-        changed = false;
-        for (uint32_t b = 0u; b < nb; ++b) {
-            const PirBlock *blk = &fn->blocks.data[b];
-            for (uint32_t j = blk->insts.len; j-- > 0u; ) {
-                PirInstId iid = blk->insts.data[j];
-                const PirInst *inst = &fn->insts.data[iid];
-                uint8_t d = (inst->results[0] != PIR_INVALID_ID && inst->results[0] < nv)
-                            ? c->val_demand_bytes[inst->results[0]] : 4u;
-                uint8_t w = i386_val_width(inst->ty);
-
-                switch ((unsigned)inst->op) {
-                    case PIR_OP_STORE:
-                    case PIR_OP_ATOMIC_STORE:
-                        i386_demand_add(c->val_demand_bytes, nv, &inst->operands[0], w, &changed);
-                        i386_demand_add(c->val_demand_bytes, nv, &inst->operands[1], 4u, &changed);
-                        break;
-                    case PIR_OP_LOAD:
-                    case PIR_OP_ATOMIC_LOAD:
-                        i386_demand_add(c->val_demand_bytes, nv, &inst->operands[0], 4u, &changed);
-                        break;
-                    case PIR_OP_TRUNC: {
-                        uint8_t need = (d < w) ? d : w;
-                        i386_demand_add(c->val_demand_bytes, nv, &inst->operands[0], need, &changed);
-                        break;
-                    }
-                    case PIR_OP_ZEXT:
-                    case PIR_OP_SEXT: {
-                        uint8_t sw = i386_val_width(inst->operands[0].type);
-                        uint8_t need = (d < sw) ? d : sw;
-                        i386_demand_add(c->val_demand_bytes, nv, &inst->operands[0], need, &changed);
-                        break;
-                    }
-                    case PIR_OP_ADD:
-                    case PIR_OP_SUB:
-                    case PIR_OP_MUL: {
-                        bool trap = ((inst->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u);
-                        uint8_t need = trap ? w : ((d < w) ? d : w);
-                        i386_demand_add(c->val_demand_bytes, nv, &inst->operands[0], need, &changed);
-                        i386_demand_add(c->val_demand_bytes, nv, &inst->operands[1], need, &changed);
-                        break;
-                    }
-                    case PIR_OP_AND: {
-                        uint8_t need = (d < w) ? d : w;
-                        uint32_t m = 0u;
-                        if (i386_eval_const_u32(c, &inst->operands[1], &m) ||
-                            i386_eval_const_u32(c, &inst->operands[0], &m)) {
-                            if (m <= 0xFFu && need > 1u) need = 1u;
-                            else if (m <= 0xFFFFu && need > 2u) need = 2u;
-                        }
-                        i386_demand_add(c->val_demand_bytes, nv, &inst->operands[0], need, &changed);
-                        i386_demand_add(c->val_demand_bytes, nv, &inst->operands[1], need, &changed);
-                        break;
-                    }
-                    case PIR_OP_OR:
-                    case PIR_OP_XOR: {
-                        uint8_t need = (d < w) ? d : w;
-                        i386_demand_add(c->val_demand_bytes, nv, &inst->operands[0], need, &changed);
-                        i386_demand_add(c->val_demand_bytes, nv, &inst->operands[1], need, &changed);
-                        break;
-                    }
-                    case PIR_OP_SHL: {
-                        uint8_t need = (d < w) ? d : w;
-                        i386_demand_add(c->val_demand_bytes, nv, &inst->operands[0], need, &changed);
-                        i386_demand_add(c->val_demand_bytes, nv, &inst->operands[1], 4u, &changed);
-                        break;
-                    }
-                    case PIR_OP_SELECT:
-                        i386_demand_add(c->val_demand_bytes, nv, &inst->operands[0], 1u, &changed);
-                        i386_demand_add(c->val_demand_bytes, nv, &inst->operands[1], d, &changed);
-                        i386_demand_add(c->val_demand_bytes, nv, &inst->operands[2], d, &changed);
-                        break;
-                    case PIR_OP_RET:
-                        if (inst->operand_count >= 1u) {
-                            uint8_t rw = i386_val_width(fn->ret_type);
-                            bool need_ext = (rw < 4u &&
-                                ((fn->attrs & (PIR_FATTR_RET_SIGNEXT | PIR_FATTR_RET_ZEROEXT)) != 0u));
-                            i386_demand_add(c->val_demand_bytes, nv, &inst->operands[0],
-                                            need_ext ? rw : 4u, &changed);
-                        }
-                        break;
-                    case PIR_OP_JMP:
-                    case PIR_OP_BR:
-                    case PIR_OP_SWITCH: {
-                        if (inst->op == PIR_OP_BR) {
-                            i386_demand_add(c->val_demand_bytes, nv, &inst->operands[0], 1u, &changed);
-                        } else if (inst->op == PIR_OP_SWITCH) {
-                            i386_demand_add(c->val_demand_bytes, nv, &inst->operands[0], w, &changed);
-                        }
-                        uint32_t nt = (inst->op == PIR_OP_BR) ? 2u : 1u;
-                        for (uint32_t t = 0u; t < nt; ++t) {
-                            const PirBranchTarget *bt = &inst->targets[t];
-                            if (bt->target >= nb) continue;
-                            const PirBlock *tb = &fn->blocks.data[bt->target];
-                            for (uint32_t a = 0u; a < bt->arg_count && a < tb->params.len; ++a) {
-                                PirValueId pv = tb->params.data[a];
-                                uint8_t pd = (pv < nv) ? c->val_demand_bytes[pv] : 4u;
-                                i386_demand_add(c->val_demand_bytes, nv, &bt->args[a], pd, &changed);
-                            }
-                        }
-                        for (uint32_t k = 0u; k < inst->switch_case_count; ++k) {
-                            const PirBranchTarget *bt = &inst->switch_cases[k].target;
-                            if (bt->target >= nb) continue;
-                            const PirBlock *tb = &fn->blocks.data[bt->target];
-                            for (uint32_t a = 0u; a < bt->arg_count && a < tb->params.len; ++a) {
-                                PirValueId pv = tb->params.data[a];
-                                uint8_t pd = (pv < nv) ? c->val_demand_bytes[pv] : 4u;
-                                i386_demand_add(c->val_demand_bytes, nv, &bt->args[a], pd, &changed);
-                            }
-                        }
-                        break;
-                    }
-                    default:
-                        for (uint32_t k = 0u; k < inst->operand_count; ++k) {
-                            i386_demand_add(c->val_demand_bytes, nv, &inst->operands[k], 4u, &changed);
-                        }
-                        break;
-                }
-            }
-        }
-    }
+    pir_isel_compute_demanded_bits32(fn, NULL, NULL, c->val_demanded);
 }
 
 static bool i386_is_loop_inv_op(const I386ISelCtx *c, const PirOperand *op, uint32_t loop_blk) {
@@ -3005,8 +2875,9 @@ bool pir_i386_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
                     const PirInst *kn = &fn->insts.data[ki];
                     if (kn->op == want && !ctx.inst_fused[ki] &&
                         i386_val_width(kn->ty) == i386_val_width(in->ty) &&
-                        (kn->flags & (PIR_FLAG_UNSAFE | PIR_FLAG_WRAP)) ==
-                        (in->flags & (PIR_FLAG_UNSAFE | PIR_FLAG_WRAP)) &&
+                        pir_isel_div_rem_flags_compat(
+                            in->op == PIR_OP_DIV_S || in->op == PIR_OP_REM_S,
+                            in->flags, kn->flags) &&
                         i386_ops_same_val_or_imm(&kn->operands[0], &in->operands[0]) &&
                         i386_ops_same_val_or_imm(&kn->operands[1], &in->operands[1])) {
                         ctx.div_pair_iid[ii] = ki;
@@ -3153,7 +3024,7 @@ bool pir_i386_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
     free(ctx.val_uses);
     free(ctx.inst_fused);
     free(ctx.load_signed_ext);
-    free(ctx.val_demand_bytes);
+    free(ctx.val_demanded);
     free(ctx.val_nonneg);
     free(ctx.or_rotr_sh);
     free(ctx.or_rotr_src);

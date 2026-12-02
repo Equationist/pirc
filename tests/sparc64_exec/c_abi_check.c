@@ -24,6 +24,10 @@ typedef struct { double a; double b; } D16;
 typedef struct { char tag; double d; int32_t k; } Mix24;
 typedef struct { int64_t a; int64_t b; int64_t c; int64_t d; } S32;
 typedef struct { int64_t a; int64_t b; int64_t c; int64_t d; int64_t e; } S40;
+typedef struct { int32_t a; float b; } MixIF;
+typedef struct { float a; int32_t b; } MixFI;
+typedef struct { float a; double b; } MixFD;
+typedef struct { float a; } F1;
 
 /* --- C callees invoked by PIR --- */
 
@@ -38,6 +42,11 @@ D16     c_ret_d16(D16 d);
 Mix24   c_ret_mix24(Mix24 m);
 S32     c_ret_s32(S32 s);
 S40     c_ret_s40(S40 s);
+MixIF   c_ret_mixif(MixIF m);
+MixFI   c_ret_mixfi(MixFI m);
+MixFD   c_ret_mixfd(MixFD m);
+F1      c_ret_f1(F1 f);
+MixIF   c_ret_mixif_slot6(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, MixIF m);
 int64_t c_variadic_mix(int32_t tag, ...);
 
 float c_mix9(int32_t a, float b, double c, int32_t d, float e, double f,
@@ -54,6 +63,14 @@ D16 c_ret_d16(D16 d) { D16 r = { d.a * 2.0, d.b + 3.5 }; return r; }
 Mix24 c_ret_mix24(Mix24 m) { Mix24 r = { (char)(m.tag + 1), m.d + 2.5, m.k * 3 + 7 }; return r; }
 S32 c_ret_s32(S32 s) { S32 r = { s.a + 1, s.b + 2, s.c + 3, s.d + 4 }; return r; }
 S40 c_ret_s40(S40 s) { S40 r = { s.a + 10, s.b + 20, s.c + 30, s.d + 40, s.e + 50 }; return r; }
+MixIF c_ret_mixif(MixIF m) { MixIF r = { m.a + 7, m.b + 1.5f }; return r; }
+MixFI c_ret_mixfi(MixFI m) { MixFI r = { m.a + 2.5f, m.b - 9 }; return r; }
+MixFD c_ret_mixfd(MixFD m) { MixFD r = { m.a + 1.5f, m.b + 2.5 }; return r; }
+F1 c_ret_f1(F1 f) { F1 r = { f.a + 3.0f }; return r; }
+MixIF c_ret_mixif_slot6(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, MixIF m) {
+    MixIF r = { m.a + (int32_t)(a + b + c + d + e + f), m.b + 0.5f };
+    return r;
+}
 
 int64_t c_variadic_mix(int32_t tag, ...) {
     va_list ap;
@@ -77,6 +94,11 @@ extern F8      pir_ret_f8(F8 f);
 extern Mix24   pir_ret_mix24(Mix24 m);
 extern S32     pir_ret_s32(S32 s);
 extern S40     pir_ret_s40(S40 s);
+extern MixIF   pir_ret_mixif(MixIF m);
+extern MixFI   pir_ret_mixfi(MixFI m);
+extern MixFD   pir_ret_mixfd(MixFD m);
+extern F1      pir_ret_f1(F1 f);
+extern MixIF   pir_ret_mixif_slot6(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, MixIF m);
 extern int64_t pir_variadic_sum(int32_t tag, ...);
 
 int32_t run_c_calls_pir(void);
@@ -101,6 +123,21 @@ int32_t run_c_calls_pir(void) {
 
     int64_t vr = pir_variadic_sum(9, (int32_t)12, 34.0, 4000000000LL, (int32_t)100, (int64_t)50, (int32_t)25);
     if (vr != 4000000230LL) return 7;
+
+    MixIF mif = pir_ret_mixif((MixIF){ -10, 2.5f });
+    if (mif.a != -3 || mif.b != 4.0f) return 8;
+
+    MixFI mfi = pir_ret_mixfi((MixFI){ 1.5f, 20 });
+    if (mfi.a != 4.0f || mfi.b != 11) return 9;
+
+    MixFD mfd = pir_ret_mixfd((MixFD){ 2.5f, 10.5 });
+    if (mfd.a != 4.0f || mfd.b != 13.0) return 10;
+
+    F1 f1 = pir_ret_f1((F1){ 4.5f });
+    if (f1.a != 7.5f) return 11;
+
+    MixIF ms6 = pir_ret_mixif_slot6(1, 2, 3, 4, 5, 6, (MixIF){ 100, 3.5f });
+    if (ms6.a != 121 || ms6.b != 4.0f) return 12;
 
     return 0;
 }

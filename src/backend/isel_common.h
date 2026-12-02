@@ -74,6 +74,35 @@ MCond pir_isel_icmp_to_mcond(PirOpcode op);
 MCond pir_isel_fcmp_to_mcond(PirOpcode op, uint32_t *out_unord);
 
 /* =========================================================================
+ * Pre-Pass Analysis: Pure-DCE, Demanded-Bits (32-bit), & DIV/REM Pairing
+ * ========================================================================= */
+
+/* True if `inst` is pure and non-trapping so ISel pre-pass DCE may skip it when unused. */
+bool pir_isel_is_pure_dce_op(const PirInst *inst);
+
+/* Convergent backward 32-bit demanded-bits analysis.
+ * Writes demanded bitmask per value in [0, fn->values.len) into `out_demanded`.
+ * `val_alias` (optional) maps aliased values; `inst_skip` (optional) skips dead/aliased insts.
+ * Falls back conservatively to 0xFFFFFFFFu for all values if the safety cap is exceeded. */
+void pir_isel_compute_demanded_bits32(const PirFunction *fn,
+                                      const PirValueId *val_alias,
+                                      const uint8_t *inst_skip,
+                                      uint32_t *out_demanded);
+
+static inline bool pir_isel_demanded_within_bytes(const uint32_t *val_demanded,
+                                                  uint32_t nv, PirValueId v,
+                                                  uint8_t byte_width) {
+    if (!val_demanded || v >= nv) return false;
+    if (byte_width >= 4u) return true;
+    uint32_t wmask = (byte_width == 1u) ? 0xFFu : (byte_width == 2u) ? 0xFFFFu : 0xFFFFFFFFu;
+    return (val_demanded[v] & ~wmask) == 0u;
+}
+
+/* True if an earlier DIV (`div_flags`) enforced at least as strong trap guards
+ * (div-by-zero and signed INT_MIN/-1 overflow) as a later REM (`rem_flags`). */
+bool pir_isel_div_rem_flags_compat(bool is_signed, uint32_t div_flags, uint32_t rem_flags);
+
+/* =========================================================================
  * Call Signature & Multi-Return Helpers
  * ========================================================================= */
 

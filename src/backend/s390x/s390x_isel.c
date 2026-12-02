@@ -505,6 +505,83 @@ static void isel_subword_atomic_cas(S390xISelCtx *c, MVReg old_r, MVReg ok_r,
     c->cur_mblk = b_done;
 }
 
+static void emit_bc_trap(S390xISelCtx *c, MVReg a, MVReg b, MCond cond, uint32_t loc) {
+    uint32_t b_trap = mfunc_new_block(c->mf, "trap");
+    uint32_t b_ok   = mfunc_new_block(c->mf, "trap_ok");
+    emit(c, minst_make_4(MI_T2_BC, 8u, loc,
+        mop_vreg_use(a), mop_vreg_use(b), mop_cond(cond), mop_block(b_trap)));
+    emit(c, minst_make_1(MI_T2_B, 8u, loc, mop_block(b_ok)));
+    mfunc_add_edge(c->mf, c->cur_mblk, b_trap);
+    mfunc_add_edge(c->mf, c->cur_mblk, b_ok);
+    c->cur_mblk = b_trap;
+    MInst tr = minst_make(MI_T2_TRAP, 8u, loc);
+    emit(c, tr);
+    c->cur_mblk = b_ok;
+}
+
+static void emit_bci_trap(S390xISelCtx *c, MVReg a, int64_t imm, MCond cond, uint32_t loc) {
+    uint32_t b_trap = mfunc_new_block(c->mf, "trap");
+    uint32_t b_ok   = mfunc_new_block(c->mf, "trap_ok");
+    emit(c, minst_make_4(MI_T2_BCI, 8u, loc,
+        mop_vreg_use(a), mop_imm(imm), mop_cond(cond), mop_block(b_trap)));
+    emit(c, minst_make_1(MI_T2_B, 8u, loc, mop_block(b_ok)));
+    mfunc_add_edge(c->mf, c->cur_mblk, b_trap);
+    mfunc_add_edge(c->mf, c->cur_mblk, b_ok);
+    c->cur_mblk = b_trap;
+    MInst tr = minst_make(MI_T2_TRAP, 8u, loc);
+    emit(c, tr);
+    c->cur_mblk = b_ok;
+}
+
+static void emit_arith_trap(S390xISelCtx *c, PirOpcode op, MVReg dst,
+                            const PirOperand *op0, const PirOperand *op1,
+                            uint8_t w, bool is_signed, uint32_t loc) {
+    MVReg a = mat_ext(c, op0, w, is_signed, loc);
+    MVReg b = mat_ext(c, op1, w, is_signed, loc);
+
+    if (w == 8u && op == PIR_OP_MUL) {
+        MVReg hi = new_gp(c);
+        MInst mw = minst_make(MI_T2_MUL, 8u, loc);
+        mw.aux_id   = is_signed ? 2u : 1u; /* 1=umul128, 2=smul128 */
+        mw.op_count = 4u;
+        mw.ops[0]   = mop_vreg_def_ec(dst);
+        mw.ops[1]   = mop_vreg_def_ec(hi);
+        mw.ops[2]   = mop_vreg_use(a);
+        mw.ops[3]   = mop_vreg_use(b);
+        emit(c, mw);
+        if (is_signed) {
+            MVReg sgn = new_gp(c);
+            emit(c, minst_make_3(MI_T2_ASRI, 8u, loc, mop_vreg_def(sgn), mop_vreg_use(dst), mop_imm(63)));
+            emit_bc_trap(c, hi, sgn, MCOND_NE, loc);
+        } else {
+            emit_bci_trap(c, hi, 0, MCOND_NE, loc);
+        }
+        return;
+    }
+
+    MOpcode mop = (op == PIR_OP_ADD) ? MI_T2_ADD
+                : (op == PIR_OP_SUB) ? MI_T2_SUB : MI_T2_MUL;
+    emit_bin_rr(c, mop, dst, a, b, loc);
+
+    if (w < 8u) {
+        MVReg chk = new_gp(c);
+        emit_ext(c, chk, dst, w, is_signed, loc);
+        emit_bc_trap(c, dst, chk, MCOND_NE, loc);
+        return;
+    }
+    if (!is_signed) {
+        if (op == PIR_OP_ADD) emit_bc_trap(c, dst, a, MCOND_CC, loc);
+        else                  emit_bc_trap(c, a, b, MCOND_CC, loc);
+        return;
+    }
+    bool is_add = (op == PIR_OP_ADD);
+    MVReg x1 = new_gp(c), x2 = new_gp(c), x3 = new_gp(c);
+    emit_bin_rr(c, MI_T2_XOR, x1, is_add ? dst : a, is_add ? a : b, loc);
+    emit_bin_rr(c, MI_T2_XOR, x2, is_add ? dst : a, is_add ? b : dst, loc);
+    emit_bin_rr(c, MI_T2_AND, x3, x1, x2, loc);
+    emit_bci_trap(c, x3, 0, MCOND_LT, loc);
+}
+
 static void emit_s390_load(S390xISelCtx *c, MVReg dst, const PirOperand *ptr_op,
                            uint8_t w, bool is_fp, bool is_signed, uint32_t loc) {
     uint32_t slot = UINT32_MAX;
@@ -628,6 +705,12 @@ static void isel_inst(S390xISelCtx *c, const PirInst *inst) {
         case PIR_OP_ADD: case PIR_OP_SUB: case PIR_OP_MUL:
         case PIR_OP_AND: case PIR_OP_OR:  case PIR_OP_XOR: {
             MVReg dst = c->val_vreg[inst->results[0]];
+            if ((inst->op == PIR_OP_ADD || inst->op == PIR_OP_SUB || inst->op == PIR_OP_MUL) &&
+                (inst->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u) {
+                emit_arith_trap(c, inst->op, dst, &inst->operands[0], &inst->operands[1],
+                                w, (inst->flags & PIR_FLAG_TRAP_S) != 0u, loc);
+                break;
+            }
             if (inst->op == PIR_OP_SUB && inst->operands[0].kind == PIR_OPER_IMM_INT &&
                 pir_isel_eval_imm_u64(&inst->operands[0]) == 0u) {
                 MVReg b = mat_op(c, &inst->operands[1], loc);
@@ -713,15 +796,31 @@ static void isel_inst(S390xISelCtx *c, const PirInst *inst) {
             MVReg a = (inst->op == PIR_OP_SHR) ? mat_ext(c, &inst->operands[0], w, false, loc)
                     : (inst->op == PIR_OP_SAR) ? mat_ext(c, &inst->operands[0], w, true, loc)
                                                : mat_op(c, &inst->operands[0], loc);
-            uint64_t mask = (w == 1u) ? 7u : (w == 2u) ? 15u : (w == 4u) ? 31u : 63u;
+            uint32_t bits = (uint32_t)w * 8u;
+            uint64_t mask = (uint64_t)(bits - 1u);
             if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
-                uint64_t sh = pir_isel_eval_imm_u64(&inst->operands[1]) & mask;
+                uint64_t raw = pir_isel_eval_imm_u64(&inst->operands[1]);
+                if (w == 1u) raw &= 0xFFu;
+                else if (w == 2u) raw &= 0xFFFFu;
+                else if (w == 4u) raw &= 0xFFFFFFFFu;
+                if ((inst->flags & PIR_FLAG_TRAP) != 0u && raw >= bits) {
+                    MInst tr = minst_make(MI_T2_TRAP, 8u, loc);
+                    emit(c, tr);
+                    emit_li(c, dst, 0u, loc);
+                    break;
+                }
+                uint64_t sh = raw & mask;
                 MOpcode mop = (inst->op == PIR_OP_SHL) ? MI_T2_SHLI
                             : (inst->op == PIR_OP_SHR) ? MI_T2_LSRI : MI_T2_ASRI;
                 emit(c, minst_make_3(mop, 8u, loc, mop_vreg_def(dst), mop_vreg_use(a), mop_imm((int64_t)sh)));
                 break;
             }
-            MVReg b = mat_op(c, &inst->operands[1], loc);
+            MVReg b = ((inst->flags & PIR_FLAG_TRAP) != 0u)
+                    ? mat_ext(c, &inst->operands[1], w, false, loc)
+                    : mat_op(c, &inst->operands[1], loc);
+            if ((inst->flags & PIR_FLAG_TRAP) != 0u) {
+                emit_bci_trap(c, b, (int64_t)bits, MCOND_CS, loc);
+            }
             MVReg cnt = b;
             if (w < 8u) {
                 cnt = new_gp(c);
@@ -740,6 +839,20 @@ static void isel_inst(S390xISelCtx *c, const PirInst *inst) {
             MVReg dst = c->val_vreg[inst->results[0]];
             MVReg a = mat_ext(c, &inst->operands[0], w, is_s, loc);
             MVReg b = mat_ext(c, &inst->operands[1], w, is_s, loc);
+            if (is_s && (inst->flags & (PIR_FLAG_WRAP | PIR_FLAG_UNSAFE)) == 0u) {
+                uint64_t min_u = (w == 1u) ? (uint64_t)(int64_t)INT8_MIN
+                               : (w == 2u) ? (uint64_t)(int64_t)INT16_MIN
+                               : (w == 4u) ? (uint64_t)(int64_t)INT32_MIN
+                                           : (uint64_t)INT64_MIN;
+                MVReg cmin = new_gp(c), cm1 = new_gp(c);
+                MVReg d1 = new_gp(c), d2 = new_gp(c), both = new_gp(c);
+                emit_li(c, cmin, min_u, loc);
+                emit_li(c, cm1, UINT64_MAX, loc);
+                emit_bin_rr(c, MI_T2_XOR, d1, a, cmin, loc);
+                emit_bin_rr(c, MI_T2_XOR, d2, b, cm1, loc);
+                emit_bin_rr(c, MI_T2_OR, both, d1, d2, loc);
+                emit_bci_trap(c, both, 0, MCOND_EQ, loc);
+            }
             MInst dv = minst_make(MI_T2_DIV, 8u, loc);
             dv.is_signed = is_s;
             dv.aux_id    = is_rem ? 1u : 0u; /* dsgr/dlgr yields rem in %r0, quot in %r1 */

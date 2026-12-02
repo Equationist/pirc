@@ -233,14 +233,6 @@ uint64_t pir_field_offset(const PirModule *mod, const PirTargetSpec *target,
     return off;
 }
 
-static PirValueId ptr_op_to_val(PirModule *mod, PirFunction *fn, PirBlockId blk_id,
-                                PirInstIdVec *out, PirOperand op, uint32_t ln, uint32_t lc) {
-    if (op.kind == PIR_OPER_VAL) return op.u.val;
-    PirOpcode cop = (op.kind == PIR_OPER_SYM) ? PIR_OP_ADDR : PIR_OP_CONST;
-    return pir_lower_emit_un(mod, fn, blk_id, out, cop, pir_type_scalar(PIR_SCALAR_PTR),
-                             op, ln, lc, PIR_INVALID_ID);
-}
-
 static PirOperand normalize_mem_len(PirModule *mod, const PirTargetSpec *target,
                                     PirFunction *fn, PirBlockId blk_id, PirInstIdVec *out,
                                     PirOperand len, PirType idx_ty, uint32_t ln, uint32_t lc) {
@@ -408,7 +400,7 @@ static bool lower_mem_intrinsic(PirModule *mod, const PirTargetSpec *target,
                                    ? (UINT64_C(0) - src.u.imm_int.lo)
                                    : src.u.imm_int.lo);
         uint64_t rep64 = (uint64_t)byte_v * 0x0101010101010101ULL;
-        PirValueId dst_v = ptr_op_to_val(mod, fn, blk_id, out, dst, ln, lc);
+        PirValueId dst_v = pir_lower_ptr_op_to_val(mod, fn, blk_id, out, dst, ln, lc);
         uint64_t off = 0u;
         while (off < total) {
             uint32_t csz = 1u;

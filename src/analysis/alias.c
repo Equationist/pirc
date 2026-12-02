@@ -7,6 +7,8 @@
 
 #include <string.h>
 
+#include "opt/opt.h"
+
 static uint64_t gcd_u64(uint64_t a, uint64_t b) {
     while (b != 0u) {
         uint64_t t = a % b;
@@ -14,33 +16,6 @@ static uint64_t gcd_u64(uint64_t a, uint64_t b) {
         b = t;
     }
     return a;
-}
-
-static int64_t imm_to_i64(const PirOperand *c) {
-    uint64_t v = c->u.imm_int.is_negative ? (UINT64_C(0) - c->u.imm_int.lo)
-                                          : c->u.imm_int.lo;
-    if (c->type.kind == PIR_TYPE_SCALAR) {
-        if (c->type.u.scalar == PIR_SCALAR_I16) return (int64_t)(int16_t)(uint16_t)v;
-        if (c->type.u.scalar == PIR_SCALAR_I32) return (int64_t)(int32_t)(uint32_t)v;
-    }
-    return (int64_t)v;
-}
-
-static bool get_const_i64(const PirFunction *fn, PirOperand op, int64_t *out) {
-    if (op.kind == PIR_OPER_IMM_INT) {
-        *out = imm_to_i64(&op);
-        return true;
-    }
-    if (op.kind == PIR_OPER_VAL && op.u.val < fn->values.len) {
-        PirInstId did = fn->values.data[op.u.val].def_inst;
-        if (did != PIR_INVALID_ID && fn->insts.data[did].op == PIR_OP_CONST &&
-            fn->insts.data[did].operand_count == 1u &&
-            fn->insts.data[did].operands[0].kind == PIR_OPER_IMM_INT) {
-            *out = imm_to_i64(&fn->insts.data[did].operands[0]);
-            return true;
-        }
-    }
-    return false;
 }
 
 /* Extract constant byte stride factor for a variable ptr_add offset (e.g. mul(idx, 56) or shl(idx, 3)).
@@ -53,8 +28,8 @@ static uint64_t extract_var_stride(const PirFunction *fn, PirOperand off_op, boo
     const PirInst *ins = &fn->insts.data[did];
     if (ins->op == PIR_OP_MUL && ins->operand_count == 2u) {
         int64_t c = 0;
-        bool found = (get_const_i64(fn, ins->operands[0], &c) && c > 1 && c <= 65536) ||
-                     (get_const_i64(fn, ins->operands[1], &c) && c > 1 && c <= 65536);
+        bool found = (pir_op_const_i64(fn, ins->operands[0], &c) && c > 1 && c <= 65536) ||
+                     (pir_op_const_i64(fn, ins->operands[1], &c) && c > 1 && c <= 65536);
         if (found) {
             uint64_t u = (uint64_t)c;
             if (inbounds && (ins->flags & PIR_FLAG_UNSAFE_S) != 0u) {
@@ -66,7 +41,7 @@ static uint64_t extract_var_stride(const PirFunction *fn, PirOperand off_op, boo
     } else if (ins->op == PIR_OP_SHL && ins->operand_count == 2u) {
         int64_t sh = 0;
         uint32_t bits = pir_type_bits(ins->ty, 8u);
-        if (bits > 0u && get_const_i64(fn, ins->operands[1], &sh)) {
+        if (bits > 0u && pir_op_const_i64(fn, ins->operands[1], &sh)) {
             if ((ins->flags & (PIR_FLAG_TRAP | PIR_FLAG_UNSAFE)) == 0u) {
                 sh = (int64_t)((uint64_t)sh & (uint64_t)(bits - 1u));
             }
@@ -163,7 +138,7 @@ PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr
                 }
             }
             int64_t d = 0;
-            if (get_const_i64(fn, ins->operands[1], &d)) {
+            if (pir_op_const_i64(fn, ins->operands[1], &d)) {
                 if (ptr_bytes < 8u && !all_inbounds) {
                     info.offset = (ptr_bytes == 2u)
                                   ? (int64_t)(int16_t)((uint16_t)info.offset + (uint16_t)d)

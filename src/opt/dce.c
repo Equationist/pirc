@@ -104,17 +104,12 @@ void pir_opt_dce(PirModule *mod, PirFunction *fn) {
                 for (uint32_t k = 0u; k < ins->operand_count; ++k) {
                     if (ins->operands[k].kind == PIR_OPER_VAL) mark_val(&ctx, ins->operands[k].u.val);
                 }
-                for (uint32_t t = 0u; t < 2u; ++t) {
-                    for (uint32_t k = 0u; k < ins->targets[t].arg_count; ++k) {
-                        if (ins->targets[t].args[k].kind == PIR_OPER_VAL) {
-                            mark_val(&ctx, ins->targets[t].args[k].u.val);
-                        }
-                    }
-                }
-                for (uint32_t c = 0u; c < ins->switch_case_count; ++c) {
-                    for (uint32_t k = 0u; k < ins->switch_cases[c].target.arg_count; ++k) {
-                        if (ins->switch_cases[c].target.args[k].kind == PIR_OPER_VAL) {
-                            mark_val(&ctx, ins->switch_cases[c].target.args[k].u.val);
+                uint32_t nt = pir_inst_target_count(ins);
+                for (uint32_t ti = 0u; ti < nt; ++ti) {
+                    const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
+                    for (uint32_t k = 0u; k < bt->arg_count; ++k) {
+                        if (bt->args[k].kind == PIR_OPER_VAL) {
+                            mark_val(&ctx, bt->args[k].u.val);
                         }
                     }
                 }
@@ -149,10 +144,9 @@ void pir_opt_dce(PirModule *mod, PirFunction *fn) {
                 const PirBlock *pb = &fn->blocks.data[p];
                 if (pb->insts.len == 0u) continue;
                 const PirInst *term = &fn->insts.data[pb->insts.data[pb->insts.len - 1u]];
-                mark_edge_arg(&ctx, &term->targets[0], db, pidx);
-                mark_edge_arg(&ctx, &term->targets[1], db, pidx);
-                for (uint32_t c = 0u; c < term->switch_case_count; ++c) {
-                    mark_edge_arg(&ctx, &term->switch_cases[c].target, db, pidx);
+                uint32_t nt = pir_inst_target_count(term);
+                for (uint32_t ti = 0u; ti < nt; ++ti) {
+                    mark_edge_arg(&ctx, pir_inst_target_const(term, ti), db, pidx);
                 }
             }
         }
@@ -175,10 +169,7 @@ void pir_opt_dce(PirModule *mod, PirFunction *fn) {
                     bool is_fn_param = (vd->def_block == PIR_INVALID_ID);
                     bool def_alive   = is_fn_param || ctx.val_live[v];
                     if (!def_alive) {
-                        PirType ty = vd->type;
-                        memset(&ins->operands[0], 0, sizeof(ins->operands[0]));
-                        ins->operands[0].kind = PIR_OPER_UNDEF;
-                        ins->operands[0].type = ty;
+                        pir_dbg_value_set_undef(ins, vd->type);
                     }
                 }
             }
@@ -238,17 +229,10 @@ void pir_opt_dce(PirModule *mod, PirFunction *fn) {
         const PirBlock *blk = &fn->blocks.data[b];
         if (blk->insts.len == 0u) continue;
         PirInst *term = &fn->insts.data[blk->insts.data[blk->insts.len - 1u]];
-        if (term->op == PIR_OP_JMP) {
-            compact_target_args(mod, &term->targets[0], ctx.val_live, cfg.reachable, orig_params, nblks);
-        } else if (term->op == PIR_OP_BR) {
-            compact_target_args(mod, &term->targets[0], ctx.val_live, cfg.reachable, orig_params, nblks);
-            compact_target_args(mod, &term->targets[1], ctx.val_live, cfg.reachable, orig_params, nblks);
-        } else if (term->op == PIR_OP_SWITCH) {
-            compact_target_args(mod, &term->targets[0], ctx.val_live, cfg.reachable, orig_params, nblks);
-            for (uint32_t c = 0u; c < term->switch_case_count; ++c) {
-                compact_target_args(mod, &term->switch_cases[c].target,
-                                    ctx.val_live, cfg.reachable, orig_params, nblks);
-            }
+        uint32_t nt = pir_inst_target_count(term);
+        for (uint32_t ti = 0u; ti < nt; ++ti) {
+            compact_target_args(mod, pir_inst_target(term, ti),
+                                ctx.val_live, cfg.reachable, orig_params, nblks);
         }
     }
 

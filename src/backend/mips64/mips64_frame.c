@@ -197,7 +197,7 @@ bool pir_mips64_frame_lower(MFunc *mf, PirDiag *diag) {
                 MPReg src = ins.ops[0].u.preg;
                 int64_t extra = (ins.op_count >= 3u && ins.ops[2].kind == MOP_IMM) ? ins.ops[2].u.imm : 0;
                 int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset + extra;
-                MPReg atmp = (src == MIPS_SCRATCH_GP1) ? MIPS_SCRATCH_GP2 : MIPS_SCRATCH_GP1;
+                MPReg atmp = (src == MIPS_SCRATCH_GP1) ? MIPS_T8 : MIPS_SCRATCH_GP1;
                 emit_mem_at_off(&out, false, src, base_reg, off, ins.width, false, atmp, loc);
                 continue;
             }
@@ -216,13 +216,13 @@ bool pir_mips64_frame_lower(MFunc *mf, PirDiag *diag) {
             if (ins.op == MI_STORE_OUTARG) {
                 MPReg src = ins.ops[0].u.preg;
                 int64_t off = ins.ops[1].u.imm;
-                MPReg atmp = (src == MIPS_SCRATCH_GP1) ? MIPS_SCRATCH_GP2 : MIPS_SCRATCH_GP1;
+                MPReg atmp = (src == MIPS_SCRATCH_GP1) ? MIPS_T8 : MIPS_SCRATCH_GP1;
                 emit_mem_at_off(&out, false, src, MIPS_SP, off, ins.width, false, atmp, loc);
                 continue;
             }
             if (ins.op == MI_VA_START) {
                 MPReg ap_ptr = ins.ops[0].u.preg;
-                MPReg atmp = (ap_ptr == MIPS_SCRATCH_GP1) ? MIPS_SCRATCH_GP2 : MIPS_SCRATCH_GP1;
+                MPReg atmp = (ap_ptr == MIPS_SCRATCH_GP1) ? MIPS_T8 : MIPS_SCRATCH_GP1;
                 int64_t va_off = (mf->va_fixed_gp < 8u)
                                  ? -(int64_t)((8u - mf->va_fixed_gp) * 8u)
                                  : (int64_t)mf->va_fixed_stack_bytes;

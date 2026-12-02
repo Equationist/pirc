@@ -62,6 +62,13 @@ bool       pir_operand_is_proven_bool_i8(const PirFunction *fn, PirOperand op);
 bool       pir_operand_eq_exact(PirOperand a, PirOperand b);
 bool       pir_op_const_int_op(const PirFunction *fn, PirOperand op, PirOperand *imm_out);
 bool       pir_op_const_int(const PirFunction *fn, PirOperand op, uint64_t *out);
+bool       pir_op_const_i64(const PirFunction *fn, PirOperand op, int64_t *out);
+PirValueId pir_emit_materialize_op(PirModule *mod, PirFunction *fn,
+                                   PirBlockId bid, PirInstIdVec *out_insts,
+                                   PirValueId dst_val, const char *prefix,
+                                   PirType ty, PirOperand op,
+                                   uint32_t src_line, uint32_t loc_idx);
+void       pir_dbg_value_set_undef(PirInst *ins, PirType ty);
 PirValueId pir_val_alias_resolve(PirValueId *alias, uint32_t nvals, PirValueId v);
 void       pir_ops_resolve_alias(PirValueId *alias, uint32_t nvals, PirOperand *ops, uint32_t n);
 void       pir_fn_apply_val_alias(PirFunction *fn, PirValueId *alias, uint32_t nvals);

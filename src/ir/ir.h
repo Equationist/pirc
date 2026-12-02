@@ -1042,6 +1042,62 @@ static inline bool pir_type_eq(PirType a, PirType b) {
     return false;
 }
 
+static inline bool pir_cabi_ret_eq(const PirCabiRetInfo *a, const PirCabiRetInfo *b) {
+    if (a->kind != b->kind) return false;
+    if (a->kind == PIR_CABI_RET_NONE) return true;
+    if (a->agg_size != b->agg_size || a->agg_align != b->agg_align) return false;
+    if (a->kind == PIR_CABI_RET_MULTI_REG) {
+        if (a->reg_count != b->reg_count || a->has_reg_offsets != b->has_reg_offsets) return false;
+        for (uint32_t r = 0u; r < a->reg_count && r < 8u; ++r) {
+            if (!pir_type_eq(a->regs[r], b->regs[r])) return false;
+            if (a->has_reg_offsets && a->reg_offsets[r] != b->reg_offsets[r]) return false;
+        }
+    }
+    return true;
+}
+
+static inline bool pir_param_abi_eq(const PirParamDecl *a, const PirParamDecl *b) {
+    if (!pir_type_eq(a->type, b->type) || a->abi_kind != b->abi_kind) return false;
+    if (a->abi_kind != PIR_PARAM_NORMAL && !pir_type_eq(a->abi_type, b->abi_type)) return false;
+    return a->abi_stack_align == b->abi_stack_align &&
+           a->abi_byval_size  == b->abi_byval_size  &&
+           a->abi_byval_align == b->abi_byval_align &&
+           a->abi_force_stack == b->abi_force_stack &&
+           a->abi_group_words == b->abi_group_words;
+}
+
+static inline bool pir_call_arg_abi_matches_param(const PirOperand *arg, const PirParamDecl *p) {
+    return arg->call_byval_size  == p->abi_byval_size  &&
+           arg->call_byval_align == p->abi_byval_align &&
+           arg->call_stack_align == p->abi_stack_align &&
+           arg->call_force_stack == p->abi_force_stack &&
+           (arg->call_group_words == 0u || arg->call_group_words == p->abi_group_words);
+}
+
+static inline uint32_t pir_inst_target_count(const PirInst *ins) {
+    if (ins->op == PIR_OP_JMP) return 1u;
+    if (ins->op == PIR_OP_BR || ins->op == PIR_OP_INVOKE ||
+        ins->op == PIR_OP_INVOKE_INDIRECT) {
+        return 2u;
+    }
+    if (ins->op == PIR_OP_SWITCH) return 1u + ins->switch_case_count;
+    return 0u;
+}
+
+static inline PirBranchTarget *pir_inst_target(PirInst *ins, uint32_t idx) {
+    if (ins->op == PIR_OP_SWITCH) {
+        return (idx == 0u) ? &ins->targets[0] : &ins->switch_cases[idx - 1u].target;
+    }
+    return &ins->targets[idx];
+}
+
+static inline const PirBranchTarget *pir_inst_target_const(const PirInst *ins, uint32_t idx) {
+    if (ins->op == PIR_OP_SWITCH) {
+        return (idx == 0u) ? &ins->targets[0] : &ins->switch_cases[idx - 1u].target;
+    }
+    return &ins->targets[idx];
+}
+
 static inline bool pir_scalar_is_int(PirScalarType s) {
     switch (s) {
         case PIR_SCALAR_I8:

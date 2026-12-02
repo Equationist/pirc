@@ -14,39 +14,11 @@ static void expand_mul_wide_64(PirModule *mod, PirFunction *fn, PirBlockId blk, 
                                bool is_signed, PirOperand a, PirOperand b,
                                PirValueId rlo, PirValueId rhi, uint32_t ln, uint32_t lc) {
     PirType t64 = pir_type_scalar(PIR_SCALAR_I64);
-    PirOperand m32 = pir_op_imm_i(0xFFFFFFFFu, false, t64);
-    PirOperand s32 = pir_op_imm_i(32u, false, t64);
-
-    PirValueId a0 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_AND, t64, 0u, a, m32, ln, lc, PIR_INVALID_ID);
-    PirValueId a1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, t64, PIR_FLAG_MASK, a, s32, ln, lc, PIR_INVALID_ID);
-    PirValueId b0 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_AND, t64, 0u, b, m32, ln, lc, PIR_INVALID_ID);
-    PirValueId b1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, t64, PIR_FLAG_MASK, b, s32, ln, lc, PIR_INVALID_ID);
-
-    PirValueId p00 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_MUL, t64, 0u, pir_op_val(a0, t64), pir_op_val(b0, t64), ln, lc, PIR_INVALID_ID);
-    PirValueId p01 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_MUL, t64, 0u, pir_op_val(a0, t64), pir_op_val(b1, t64), ln, lc, PIR_INVALID_ID);
-    PirValueId p10 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_MUL, t64, 0u, pir_op_val(a1, t64), pir_op_val(b0, t64), ln, lc, PIR_INVALID_ID);
-    PirValueId p11 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_MUL, t64, 0u, pir_op_val(a1, t64), pir_op_val(b1, t64), ln, lc, PIR_INVALID_ID);
-
-    PirValueId p00_hi = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, t64, PIR_FLAG_MASK, pir_op_val(p00, t64), s32, ln, lc, PIR_INVALID_ID);
-    PirValueId p01_lo = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_AND, t64, 0u, pir_op_val(p01, t64), m32, ln, lc, PIR_INVALID_ID);
-    PirValueId p10_lo = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_AND, t64, 0u, pir_op_val(p10, t64), m32, ln, lc, PIR_INVALID_ID);
-    PirValueId mid0   = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_ADD, t64, 0u, pir_op_val(p00_hi, t64), pir_op_val(p01_lo, t64), ln, lc, PIR_INVALID_ID);
-    PirValueId mid    = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_ADD, t64, 0u, pir_op_val(mid0, t64), pir_op_val(p10_lo, t64), ln, lc, PIR_INVALID_ID);
-
-    PirValueId p00_lo = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_AND, t64, 0u, pir_op_val(p00, t64), m32, ln, lc, PIR_INVALID_ID);
-    PirValueId mid_sh = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHL, t64, PIR_FLAG_MASK, pir_op_val(mid, t64), s32, ln, lc, PIR_INVALID_ID);
-    pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_OR, t64, 0u, pir_op_val(p00_lo, t64), pir_op_val(mid_sh, t64), ln, lc, rlo);
-
-    PirValueId p01_hi = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, t64, PIR_FLAG_MASK, pir_op_val(p01, t64), s32, ln, lc, PIR_INVALID_ID);
-    PirValueId p10_hi = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, t64, PIR_FLAG_MASK, pir_op_val(p10, t64), s32, ln, lc, PIR_INVALID_ID);
-    PirValueId mid_hi = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, t64, PIR_FLAG_MASK, pir_op_val(mid, t64), s32, ln, lc, PIR_INVALID_ID);
-    PirValueId h0 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_ADD, t64, 0u, pir_op_val(p11, t64), pir_op_val(p01_hi, t64), ln, lc, PIR_INVALID_ID);
-    PirValueId h1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_ADD, t64, 0u, pir_op_val(h0, t64), pir_op_val(p10_hi, t64), ln, lc, PIR_INVALID_ID);
-
-    if (!is_signed) {
-        pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_ADD, t64, 0u, pir_op_val(h1, t64), pir_op_val(mid_hi, t64), ln, lc, rhi);
-    } else {
-        PirValueId hu  = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_ADD, t64, 0u, pir_op_val(h1, t64), pir_op_val(mid_hi, t64), ln, lc, PIR_INVALID_ID);
+    PirValueId hu = PIR_INVALID_ID;
+    pir_lower_emit_schoolbook_mul_u(mod, fn, blk, out, t64, 64u, a, b,
+                                    rlo, is_signed ? PIR_INVALID_ID : rhi,
+                                    NULL, &hu, ln, lc);
+    if (is_signed) {
         PirValueId sa  = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SAR, t64, PIR_FLAG_MASK, a, pir_op_imm_i(63u, false, t64), ln, lc, PIR_INVALID_ID);
         PirValueId sb  = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SAR, t64, PIR_FLAG_MASK, b, pir_op_imm_i(63u, false, t64), ln, lc, PIR_INVALID_ID);
         PirValueId ca  = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_AND, t64, 0u, pir_op_val(sa, t64), b, ln, lc, PIR_INVALID_ID);
@@ -477,22 +449,23 @@ static bool expand_scalar_universal(PirModule *mod, const PirTargetSpec *target,
         return true;
     }
 
-    /* Scalar f16: fabs clears sign bit directly; other FP ops promote via f32. */
+    /* Scalar f16: fabs clears sign bit directly; fma promotes via f64 to avoid
+     * double-rounding (f16->f64->fma.f64->fptrunc.f16 uses round-to-odd); other FP ops promote via f32. */
     PirType t8 = pir_type_scalar(PIR_SCALAR_I8);
     if (ty.kind == PIR_TYPE_SCALAR && ty.u.scalar == PIR_SCALAR_F16 && op != PIR_OP_FABS) {
-        PirType tf32 = pir_type_scalar(PIR_SCALAR_F32);
+        PirType promo_ty = pir_type_scalar((op == PIR_OP_FMA) ? PIR_SCALAR_F64 : PIR_SCALAR_F32);
         PirOperand wops[3];
         for (uint32_t k = 0u; k < op_cnt && k < 3u; ++k) {
-            PirValueId w = pir_lower_emit_un(mod, fn, blk, out, PIR_OP_FPEXT, tf32, ops[k], ln, lc, PIR_INVALID_ID);
-            wops[k] = pir_op_val(w, tf32);
+            PirValueId w = pir_lower_emit_un(mod, fn, blk, out, PIR_OP_FPEXT, promo_ty, ops[k], ln, lc, PIR_INVALID_ID);
+            wops[k] = pir_op_val(w, promo_ty);
         }
-        PirValueId r32 = pir_fn_new_val(mod, fn, "f16u", tf32, blk, PIR_INVALID_ID, 0u);
-        if (!expand_scalar_universal(mod, target, fi, blk, out, op, tf32, flags,
-                                     wops, op_cnt, ln, lc, r32, diag)) {
+        PirValueId r_promo = pir_fn_new_val(mod, fn, "f16u", promo_ty, blk, PIR_INVALID_ID, 0u);
+        if (!expand_scalar_universal(mod, target, fi, blk, out, op, promo_ty, flags,
+                                     wops, op_cnt, ln, lc, r_promo, diag)) {
             return false;
         }
         fn = &mod->funcs.data[fi];
-        pir_lower_emit_un(mod, fn, blk, out, PIR_OP_FPTRUNC, ty, pir_op_val(r32, tf32), ln, lc, dst);
+        pir_lower_emit_un(mod, fn, blk, out, PIR_OP_FPTRUNC, ty, pir_op_val(r_promo, promo_ty), ln, lc, dst);
         return true;
     }
 

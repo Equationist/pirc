@@ -321,6 +321,249 @@ uint64_t pir_isel_compute_multi_ret_offsets(const PirCabiRetInfo *cr,
 }
 
 /* =========================================================================
+ * Pre-Pass Analysis: Pure-DCE, Demanded-Bits (32-bit), & DIV/REM Pairing
+ * ========================================================================= */
+
+bool pir_isel_is_pure_dce_op(const PirInst *inst) {
+    switch ((unsigned)inst->op) {
+        case PIR_OP_TRUNC:
+        case PIR_OP_ZEXT:
+        case PIR_OP_SEXT:
+        case PIR_OP_PTR_ADD:
+            return true;
+        case PIR_OP_SHL:
+            return (inst->flags & (PIR_FLAG_TRAP | PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) == 0u;
+        case PIR_OP_ADD:
+        case PIR_OP_SUB:
+        case PIR_OP_MUL:
+            return (inst->flags & (PIR_FLAG_TRAP | PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) == 0u;
+        default:
+            return false;
+    }
+}
+
+bool pir_isel_div_rem_flags_compat(bool is_signed, uint32_t div_flags, uint32_t rem_flags) {
+    bool div_div0_trap = (div_flags & PIR_FLAG_UNSAFE) == 0u;
+    bool rem_div0_trap = (rem_flags & PIR_FLAG_UNSAFE) == 0u;
+    if (rem_div0_trap && !div_div0_trap) return false;
+    if (is_signed) {
+        bool div_ovf_trap = (div_flags & (PIR_FLAG_WRAP | PIR_FLAG_UNSAFE)) == 0u;
+        bool rem_ovf_trap = (rem_flags & (PIR_FLAG_WRAP | PIR_FLAG_UNSAFE)) == 0u;
+        if (rem_ovf_trap && !div_ovf_trap) return false;
+    }
+    return true;
+}
+
+static PirValueId isel_canon_val(const PirValueId *alias, uint32_t nv, PirValueId v) {
+    if (!alias || v >= nv) return v;
+    while (alias[v] != v && alias[v] < nv) v = alias[v];
+    return v;
+}
+
+static bool isel_eval_const_u32_fn(const PirFunction *fn, const PirValueId *alias,
+                                   const PirOperand *op, uint32_t *out) {
+    if (op->kind == PIR_OPER_IMM_INT) {
+        *out = pir_isel_eval_imm_u32(op);
+        return true;
+    }
+    if (op->kind == PIR_OPER_VAL && op->u.val < fn->values.len) {
+        PirValueId v = isel_canon_val(alias, fn->values.len, op->u.val);
+        PirInstId did = fn->values.data[v].def_inst;
+        if (did != PIR_INVALID_ID && did < fn->insts.len) {
+            const PirInst *d = &fn->insts.data[did];
+            if (d->op == PIR_OP_CONST && d->operand_count >= 1u &&
+                d->operands[0].kind == PIR_OPER_IMM_INT) {
+                *out = pir_isel_eval_imm_u32(&d->operands[0]);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static uint32_t isel_demanded_carry_mask(uint32_t m) {
+    if (m == 0u) return 0u;
+    m |= m >> 1u;
+    m |= m >> 2u;
+    m |= m >> 4u;
+    m |= m >> 8u;
+    m |= m >> 16u;
+    return m;
+}
+
+static uint32_t isel_width_mask32(PirType ty) {
+    uint8_t w = isel_scalar_bytes(ty, 4u);
+    if (w == 1u) return 0xFFu;
+    if (w == 2u) return 0xFFFFu;
+    return 0xFFFFFFFFu;
+}
+
+static void isel_propagate_bt_demand(const PirFunction *fn, const PirValueId *alias,
+                                     const PirBranchTarget *bt, uint32_t *dem, bool *changed) {
+    if (bt->target >= fn->blocks.len) return;
+    const PirBlock *tb = &fn->blocks.data[bt->target];
+    uint32_t nv = fn->values.len;
+    for (uint32_t a = 0u; a < bt->arg_count && a < tb->params.len; ++a) {
+        if (bt->args[a].kind == PIR_OPER_VAL && bt->args[a].u.val < nv) {
+            PirValueId pv = isel_canon_val(alias, nv, tb->params.data[a]);
+            PirValueId av = isel_canon_val(alias, nv, bt->args[a].u.val);
+            uint32_t pd = (pv < nv) ? dem[pv] : 0xFFFFFFFFu;
+            if ((dem[av] | pd) != dem[av]) {
+                dem[av] |= pd;
+                *changed = true;
+            }
+        }
+    }
+}
+
+void pir_isel_compute_demanded_bits32(const PirFunction *fn,
+                                      const PirValueId *val_alias,
+                                      const uint8_t *inst_skip,
+                                      uint32_t *out_demanded) {
+    uint32_t nv = fn->values.len;
+    uint32_t nb = fn->blocks.len;
+    if (nv == 0u) return;
+    memset(out_demanded, 0, (size_t)nv * sizeof(uint32_t));
+    if (nb == 0u) return;
+
+    uint32_t max_iters = (nb < 64u) ? 256u : (nb * 4u + 64u);
+    if (max_iters > 4096u) max_iters = 4096u;
+    bool converged = false;
+
+    for (uint32_t iter = 0u; iter < max_iters; ++iter) {
+        bool changed = false;
+        bool rev = ((iter & 1u) == 0u);
+        for (uint32_t bi = 0u; bi < nb; ++bi) {
+            uint32_t b = rev ? (nb - 1u - bi) : bi;
+            const PirBlock *blk = &fn->blocks.data[b];
+            for (uint32_t j = blk->insts.len; j > 0u; --j) {
+                PirInstId iid = blk->insts.data[j - 1u];
+                if (inst_skip && inst_skip[iid]) continue;
+                const PirInst *inst = &fn->insts.data[iid];
+
+                uint32_t dm = 0xFFFFFFFFu;
+                if (inst->results[0] != PIR_INVALID_ID && inst->results[0] < nv) {
+                    PirValueId rv0 = isel_canon_val(val_alias, nv, inst->results[0]);
+                    dm = out_demanded[rv0];
+                    if (inst->results[1] != PIR_INVALID_ID && inst->results[1] < nv) {
+                        PirValueId rv1 = isel_canon_val(val_alias, nv, inst->results[1]);
+                        dm |= out_demanded[rv1];
+                    }
+                }
+
+                uint32_t nt = (inst->op == PIR_OP_BR) ? 2u
+                            : (inst->op == PIR_OP_JMP || inst->op == PIR_OP_SWITCH) ? 1u : 0u;
+                for (uint32_t t = 0u; t < nt; ++t) {
+                    isel_propagate_bt_demand(fn, val_alias, &inst->targets[t], out_demanded, &changed);
+                }
+                for (uint32_t k = 0u; k < inst->switch_case_count; ++k) {
+                    isel_propagate_bt_demand(fn, val_alias, &inst->switch_cases[k].target, out_demanded, &changed);
+                }
+
+                uint32_t op_dm[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+                switch ((unsigned)inst->op) {
+                    case PIR_OP_TRUNC:
+                        op_dm[0] = dm & isel_width_mask32(inst->ty);
+                        break;
+                    case PIR_OP_ZEXT:
+                        op_dm[0] = dm & isel_width_mask32(inst->operands[0].type);
+                        break;
+                    case PIR_OP_SEXT: {
+                        uint32_t wm = isel_width_mask32(inst->operands[0].type);
+                        op_dm[0] = ((dm & ~wm) == 0u) ? (dm & wm) : wm;
+                        break;
+                    }
+                    case PIR_OP_ADD:
+                    case PIR_OP_SUB:
+                    case PIR_OP_MUL:
+                        if ((inst->flags & (PIR_FLAG_TRAP | PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) == 0u) {
+                            uint32_t cm = isel_demanded_carry_mask(dm);
+                            op_dm[0] = cm;
+                            op_dm[1] = cm;
+                        }
+                        break;
+                    case PIR_OP_AND: {
+                        uint32_t k0 = 0u, k1 = 0u;
+                        bool h0 = isel_eval_const_u32_fn(fn, val_alias, &inst->operands[0], &k0);
+                        bool h1 = isel_eval_const_u32_fn(fn, val_alias, &inst->operands[1], &k1);
+                        op_dm[0] = h1 ? (dm & k1) : dm;
+                        op_dm[1] = h0 ? (dm & k0) : dm;
+                        break;
+                    }
+                    case PIR_OP_OR:
+                    case PIR_OP_XOR:
+                        op_dm[0] = dm;
+                        op_dm[1] = dm;
+                        break;
+                    case PIR_OP_SHL:
+                        if ((inst->flags & (PIR_FLAG_TRAP | PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) == 0u) {
+                            uint32_t bits = (uint32_t)isel_scalar_bytes(inst->ty, 4u) * 8u;
+                            uint32_t sh = 0u;
+                            if (isel_eval_const_u32_fn(fn, val_alias, &inst->operands[1], &sh) &&
+                                sh < bits && sh < 32u) {
+                                op_dm[0] = dm >> sh;
+                            } else {
+                                op_dm[0] = isel_demanded_carry_mask(dm);
+                            }
+                        }
+                        break;
+                    case PIR_OP_SELECT:
+                        op_dm[0] = 0xFFFFFFFFu;
+                        if (!pir_isel_is_fp_type(inst->ty)) {
+                            op_dm[1] = dm;
+                            op_dm[2] = dm;
+                        }
+                        break;
+                    case PIR_OP_STORE:
+                    case PIR_OP_ATOMIC_STORE:
+                        if (!pir_isel_is_fp_type(inst->ty)) {
+                            op_dm[0] = isel_width_mask32(inst->ty);
+                        }
+                        op_dm[1] = 0xFFFFFFFFu;
+                        break;
+                    case PIR_OP_RET:
+                        if (inst->operand_count == 1u &&
+                            (fn->attrs & (PIR_FATTR_RET_SIGNEXT | PIR_FATTR_RET_ZEROEXT)) != 0u) {
+                            PirType rty = pir_fn_ret_type(fn, 0u);
+                            if (rty.kind == PIR_TYPE_SCALAR &&
+                                (rty.u.scalar == PIR_SCALAR_I8 || rty.u.scalar == PIR_SCALAR_I16)) {
+                                op_dm[0] = (rty.u.scalar == PIR_SCALAR_I8) ? 0xFFu : 0xFFFFu;
+                            }
+                        }
+                        break;
+                    default:
+                        break;
+                }
+
+                for (uint32_t k = 0u; k < inst->operand_count; ++k) {
+                    if (inst->operands[k].kind == PIR_OPER_VAL && inst->operands[k].u.val < nv) {
+                        PirValueId ov = isel_canon_val(val_alias, nv, inst->operands[k].u.val);
+                        uint32_t d = (k < 4u) ? op_dm[k] : 0xFFFFFFFFu;
+                        if ((out_demanded[ov] | d) != out_demanded[ov]) {
+                            out_demanded[ov] |= d;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!changed) {
+            converged = true;
+            break;
+        }
+    }
+
+    if (!converged) {
+        for (uint32_t v = 0u; v < nv; ++v) out_demanded[v] = 0xFFFFFFFFu;
+    } else if (val_alias) {
+        for (uint32_t v = 0u; v < nv; ++v) {
+            PirValueId cv = isel_canon_val(val_alias, nv, v);
+            if (cv != v) out_demanded[v] = out_demanded[cv];
+        }
+    }
+}
+
+/* =========================================================================
  * Symbol Metadata Lookup
  * ========================================================================= */
 

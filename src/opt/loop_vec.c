@@ -61,27 +61,11 @@ static bool op_is_imm_u64(PirOperand op, uint64_t *out) {
     return true;
 }
 
-static bool lv_small_imm_to_i64(const PirOperand *c, int64_t *out) {
-    if (c->u.imm_int.hi != 0u) return false;
-    int64_t v;
-    if (c->type.kind == PIR_TYPE_SCALAR && c->type.u.scalar == PIR_SCALAR_I32 &&
-        !c->u.imm_int.is_negative) {
-        v = (int64_t)(int32_t)(uint32_t)c->u.imm_int.lo;
-    } else if (c->u.imm_int.is_negative) {
-        if (c->u.imm_int.lo > 1048576u) return false;
-        v = -(int64_t)c->u.imm_int.lo;
-    } else {
-        if (c->u.imm_int.lo > 1048576u) return false;
-        v = (int64_t)c->u.imm_int.lo;
-    }
-    if (v < -1048576 || v > 1048576) return false;
+static bool op_is_imm_i64(const PirFunction *fn, PirOperand op, int64_t *out) {
+    int64_t v = 0;
+    if (!pir_op_const_i64(fn, op, &v) || v < -1048576 || v > 1048576) return false;
     *out = v;
     return true;
-}
-
-static bool op_is_imm_i64(const PirFunction *fn, PirOperand op, int64_t *out) {
-    PirOperand imm;
-    return pir_op_const_int_op(fn, op, &imm) && lv_small_imm_to_i64(&imm, out);
 }
 
 static bool operand_outside_loop(const PirFunction *fn, const PirLoop *loop, PirOperand op) {
@@ -385,20 +369,13 @@ static bool check_no_external_uses(const PirFunction *fn, PirBlockId body_bid, c
                     return false;
                 }
             }
-            for (uint32_t t = 0u; t < 2u; ++t) {
-                for (uint32_t k = 0u; k < ins->targets[t].arg_count; ++k) {
-                    if (ins->targets[t].args[k].kind == PIR_OPER_VAL &&
-                        ins->targets[t].args[k].u.val < fn->values.len &&
-                        in_body[ins->targets[t].args[k].u.val]) {
-                        return false;
-                    }
-                }
-            }
-            for (uint32_t c = 0u; c < ins->switch_case_count; ++c) {
-                for (uint32_t k = 0u; k < ins->switch_cases[c].target.arg_count; ++k) {
-                    if (ins->switch_cases[c].target.args[k].kind == PIR_OPER_VAL &&
-                        ins->switch_cases[c].target.args[k].u.val < fn->values.len &&
-                        in_body[ins->switch_cases[c].target.args[k].u.val]) {
+            uint32_t nt = pir_inst_target_count(ins);
+            for (uint32_t ti = 0u; ti < nt; ++ti) {
+                const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
+                for (uint32_t k = 0u; k < bt->arg_count; ++k) {
+                    if (bt->args[k].kind == PIR_OPER_VAL &&
+                        bt->args[k].u.val < fn->values.len &&
+                        in_body[bt->args[k].u.val]) {
                         return false;
                     }
                 }

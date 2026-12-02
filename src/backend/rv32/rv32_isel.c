@@ -469,14 +469,6 @@ static bool rv32_is_pow2_bit(uint32_t v, uint32_t *out_bit) {
     return true;
 }
 
-static uint32_t rv32_demanded_carry_mask(uint32_t m) {
-    if (m == 0u) return 0u;
-    if ((m & 0x80000000u) != 0u) return 0xFFFFFFFFu;
-    uint32_t b = 31u;
-    while (b > 0u && ((m & (1u << b)) == 0u)) b--;
-    return (1u << (b + 1u)) - 1u;
-}
-
 static bool rv32_match_bittest_select(const Rv32ISelCtx *c, uint32_t blk_id, const PirInst *sel,
                                       PirInstId *out_cmp, PirInstId *out_and,
                                       PirOperand *out_src, uint32_t *out_bit) {
@@ -933,10 +925,7 @@ static void rv32_analyze_fusion(Rv32ISelCtx *c) {
             const PirInst *inst = &fn->insts.data[iid];
             if (inst->results[0] == PIR_INVALID_ID || inst->results[0] >= nv) continue;
             if (c->val_uses[rv32_canon_val(alias, inst->results[0])] > 0u) continue;
-            if (inst->op == PIR_OP_TRUNC || inst->op == PIR_OP_ZEXT || inst->op == PIR_OP_SEXT ||
-                inst->op == PIR_OP_SHL || inst->op == PIR_OP_PTR_ADD ||
-                ((inst->op == PIR_OP_ADD || inst->op == PIR_OP_SUB) &&
-                 !(inst->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)))) {
+            if (pir_isel_is_pure_dce_op(inst)) {
                 c->inst_fused[iid] = 1u;
                 any = true;
             }
@@ -956,137 +945,7 @@ static void rv32_analyze_fusion(Rv32ISelCtx *c) {
     }
 
     /* Pass 1d: Demanded-bits backward fixed-point to elide dead subword SEXT/ZEXT. */
-    for (uint32_t iter = 0u; iter < 16u; ++iter) {
-        bool changed = false;
-        for (uint32_t b = 0u; b < nb; ++b) {
-            const PirBlock *blk = &fn->blocks.data[b];
-            for (uint32_t j = blk->insts.len; j > 0u; --j) {
-                PirInstId iid = blk->insts.data[j - 1u];
-                if (c->inst_fused[iid]) continue;
-                const PirInst *inst = &fn->insts.data[iid];
-                uint32_t dm = (inst->results[0] != PIR_INVALID_ID && inst->results[0] < nv)
-                              ? c->val_demanded[inst->results[0]] : 0xFFFFFFFFu;
-
-                /* Propagate block parameter demands across terminator edges. */
-                uint32_t nt = (inst->op == PIR_OP_BR) ? 2u
-                            : (inst->op == PIR_OP_JMP || inst->op == PIR_OP_SWITCH) ? 1u : 0u;
-                for (uint32_t t = 0u; t < nt; ++t) {
-                    const PirBlock *tb = &fn->blocks.data[inst->targets[t].target];
-                    for (uint32_t a = 0u; a < inst->targets[t].arg_count && a < tb->params.len; ++a) {
-                        if (inst->targets[t].args[a].kind == PIR_OPER_VAL) {
-                            PirValueId av = rv32_canon_val(alias, inst->targets[t].args[a].u.val);
-                            uint32_t pd = c->val_demanded[tb->params.data[a]];
-                            if ((c->val_demanded[av] | pd) != c->val_demanded[av]) {
-                                c->val_demanded[av] |= pd;
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-                for (uint32_t k = 0u; k < inst->switch_case_count; ++k) {
-                    const PirBranchTarget *bt = &inst->switch_cases[k].target;
-                    const PirBlock *tb = &fn->blocks.data[bt->target];
-                    for (uint32_t a = 0u; a < bt->arg_count && a < tb->params.len; ++a) {
-                        if (bt->args[a].kind == PIR_OPER_VAL) {
-                            PirValueId av = rv32_canon_val(alias, bt->args[a].u.val);
-                            uint32_t pd = c->val_demanded[tb->params.data[a]];
-                            if ((c->val_demanded[av] | pd) != c->val_demanded[av]) {
-                                c->val_demanded[av] |= pd;
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-
-                uint32_t op_dm[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
-                switch ((unsigned)inst->op) {
-                    case PIR_OP_TRUNC: {
-                        uint8_t dw = rv32_mem_bytes(inst->ty);
-                        uint32_t wmask = (dw == 1u) ? 0xFFu : (dw == 2u) ? 0xFFFFu : 0xFFFFFFFFu;
-                        op_dm[0] = dm & wmask;
-                        break;
-                    }
-                    case PIR_OP_ZEXT: {
-                        uint8_t sw = rv32_mem_bytes(inst->operands[0].type);
-                        uint32_t wmask = (sw == 1u) ? 0xFFu : (sw == 2u) ? 0xFFFFu : 0xFFFFFFFFu;
-                        op_dm[0] = dm & wmask;
-                        break;
-                    }
-                    case PIR_OP_SEXT: {
-                        uint8_t sw = rv32_mem_bytes(inst->operands[0].type);
-                        uint32_t wmask = (sw == 1u) ? 0xFFu : (sw == 2u) ? 0xFFFFu : 0xFFFFFFFFu;
-                        op_dm[0] = ((dm & ~wmask) == 0u) ? (dm & wmask) : wmask;
-                        break;
-                    }
-                    case PIR_OP_ADD:
-                    case PIR_OP_SUB:
-                    case PIR_OP_MUL:
-                        if (!(inst->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U))) {
-                            uint32_t cm = rv32_demanded_carry_mask(dm);
-                            op_dm[0] = cm;
-                            op_dm[1] = cm;
-                        }
-                        break;
-                    case PIR_OP_AND: {
-                        uint32_t k0 = 0u, k1 = 0u;
-                        bool h0 = rv32_eval_const_u32(c, &inst->operands[0], &k0);
-                        bool h1 = rv32_eval_const_u32(c, &inst->operands[1], &k1);
-                        op_dm[0] = h1 ? (dm & k1) : dm;
-                        op_dm[1] = h0 ? (dm & k0) : dm;
-                        break;
-                    }
-                    case PIR_OP_OR:
-                    case PIR_OP_XOR:
-                        op_dm[0] = dm;
-                        op_dm[1] = dm;
-                        break;
-                    case PIR_OP_SHL:
-                        if (!(inst->flags & PIR_FLAG_TRAP)) {
-                            uint32_t sh = 0u;
-                            if (rv32_eval_const_u32(c, &inst->operands[1], &sh) && sh < 32u) {
-                                op_dm[0] = dm >> sh;
-                            }
-                        }
-                        break;
-                    case PIR_OP_SELECT:
-                        op_dm[0] = 0xFFFFFFFFu;
-                        op_dm[1] = dm;
-                        op_dm[2] = dm;
-                        break;
-                    case PIR_OP_STORE: {
-                        uint8_t sw = rv32_mem_bytes(inst->ty);
-                        op_dm[0] = (sw == 1u) ? 0xFFu : (sw == 2u) ? 0xFFFFu : 0xFFFFFFFFu;
-                        op_dm[1] = 0xFFFFFFFFu;
-                        break;
-                    }
-                    case PIR_OP_RET:
-                        if (inst->operand_count == 1u &&
-                            (fn->attrs & (PIR_FATTR_RET_SIGNEXT | PIR_FATTR_RET_ZEROEXT)) != 0u) {
-                            PirType rty = pir_fn_ret_type(fn, 0u);
-                            if (rty.kind == PIR_TYPE_SCALAR &&
-                                (rty.u.scalar == PIR_SCALAR_I8 || rty.u.scalar == PIR_SCALAR_I16)) {
-                                op_dm[0] = (rty.u.scalar == PIR_SCALAR_I8) ? 0xFFu : 0xFFFFu;
-                            }
-                        }
-                        break;
-                    default:
-                        break;
-                }
-
-                for (uint32_t k = 0u; k < inst->operand_count; ++k) {
-                    if (inst->operands[k].kind == PIR_OPER_VAL && inst->operands[k].u.val < nv) {
-                        PirValueId ov = rv32_canon_val(alias, inst->operands[k].u.val);
-                        uint32_t d = (k < 4u) ? op_dm[k] : 0xFFFFFFFFu;
-                        if ((c->val_demanded[ov] | d) != c->val_demanded[ov]) {
-                            c->val_demanded[ov] |= d;
-                            changed = true;
-                        }
-                    }
-                }
-            }
-        }
-        if (!changed) break;
-    }
+    pir_isel_compute_demanded_bits32(fn, alias, c->inst_fused, c->val_demanded);
 
     for (uint32_t iid = 0u; iid < ni; ++iid) {
         if (c->inst_fused[iid]) continue;
@@ -1252,9 +1111,7 @@ static void rv32_analyze_fusion(Rv32ISelCtx *c) {
                          (di->operands[1].kind == PIR_OPER_IMM_INT &&
                           pir_isel_eval_imm_u32(&di->operands[1]) == pir_isel_eval_imm_u32(&inst->operands[1])))) {
                         /* Only reuse if DIV already enforced at least as strong trap guards as REM. */
-                        bool rem_needs_trap = !(inst->flags & PIR_FLAG_UNSAFE);
-                        bool div_has_trap   = !(di->flags & PIR_FLAG_UNSAFE);
-                        if (!rem_needs_trap || div_has_trap) {
+                        if (pir_isel_div_rem_flags_compat(inst->op == PIR_OP_REM_S, di->flags, inst->flags)) {
                             c->div_for_rem[iid] = diid;
                             break;
                         }

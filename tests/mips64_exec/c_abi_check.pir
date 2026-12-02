@@ -6,6 +6,7 @@ type @SF8  = { f32, f32 }
 type @SD16 = { f64, f64 }
 type @S16  = { i64, i64 }
 type @S24  = { i64, i64, i64 }
+type @Buf40k = [40000 x i8]
 
 extern func @c_sum10(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64, %g: i64, %h: i64, %i: i64, %j: i64) -> i64 cc "c" nounwind
 extern func @c_mix_args(%a: i32, %b: f64, %c: f32, %d: i32, %e: f64) -> f64 cc "c" nounwind
@@ -181,6 +182,70 @@ export func @pir_sum_va(%n: i32, ...) -> i64 cc "c" nounwind {
     %s3 = add.i64 %s2, %v16a [wrap]
     %s4 = add.i64 %s3, %v16b [wrap]
     ret %s4
+}
+
+func @bf_noop(%x: i64) -> i64 cc "c" nounwind {
+.entry:
+    ret %x
+}
+
+export func @pir_big_frame_s7(%x: i64) -> i64 cc "c" nounwind {
+.entry:
+    %buf = alloca @Buf40k, align 8
+    store.i64 %x, %buf, align 8
+    %v0 = call @bf_noop(100)
+    %v1 = call @bf_noop(101)
+    %v2 = call @bf_noop(102)
+    %v3 = call @bf_noop(103)
+    %v4 = call @bf_noop(104)
+    %v5 = call @bf_noop(105)
+    %v6 = call @bf_noop(106)
+    %v7 = call @bf_noop(107)
+    %v8 = call @bf_noop(108)
+    %v9 = call @bf_noop(109)
+    %v10 = call @bf_noop(110)
+    %v11 = call @bf_noop(111)
+    %v12 = call @bf_noop(112)
+    %v13 = call @bf_noop(113)
+    %v14 = call @bf_noop(114)
+    %v15 = call @bf_noop(115)
+    %v16 = call @bf_noop(116)
+    %v17 = call @bf_noop(117)
+    %v18 = call @bf_noop(118)
+    %v19 = call @bf_noop(119)
+    jmp .lp(0, %v0, %v1, %v2, %v3, %v4, %v5, %v6, %v7, %v8, %v9, %v10, %v11, %v12, %v13, %v14, %v15, %v16, %v17, %v18, %v19)
+
+.lp(%i: i64, %p0: i64, %p1: i64, %p2: i64, %p3: i64, %p4: i64, %p5: i64, %p6: i64, %p7: i64, %p8: i64, %p9: i64, %p10: i64, %p11: i64, %p12: i64, %p13: i64, %p14: i64, %p15: i64, %p16: i64, %p17: i64, %p18: i64, %p19: i64):
+    %done = cmp_ge_s.i64 %i, 2
+    br %done, .exit, .body
+
+.body:
+    %ni = add.i64 %i, 1 [wrap]
+    jmp .lp(%ni, %p1, %p2, %p3, %p4, %p5, %p6, %p7, %p8, %p9, %p10, %p11, %p12, %p13, %p14, %p15, %p16, %p17, %p18, %p19, %p0)
+
+.exit:
+    %ld = load.i64 %buf, align 8
+    %s0 = add.i64 %p0, %p1 [wrap]
+    %s1 = add.i64 %p2, %p3 [wrap]
+    %s2 = add.i64 %p4, %p5 [wrap]
+    %s3 = add.i64 %p6, %p7 [wrap]
+    %s4 = add.i64 %p8, %p9 [wrap]
+    %s5 = add.i64 %p10, %p11 [wrap]
+    %s6 = add.i64 %p12, %p13 [wrap]
+    %s7 = add.i64 %p14, %p15 [wrap]
+    %s8 = add.i64 %p16, %p17 [wrap]
+    %s9 = add.i64 %p18, %p19 [wrap]
+    %a0 = add.i64 %s0, %s1 [wrap]
+    %a1 = add.i64 %s2, %s3 [wrap]
+    %a2 = add.i64 %s4, %s5 [wrap]
+    %a3 = add.i64 %s6, %s7 [wrap]
+    %a4 = add.i64 %s8, %s9 [wrap]
+    %b0 = add.i64 %a0, %a1 [wrap]
+    %b1 = add.i64 %a2, %a3 [wrap]
+    %b2 = add.i64 %b0, %b1 [wrap]
+    %b3 = add.i64 %b2, %a4 [wrap]
+    %res = add.i64 %b3, %ld [wrap]
+    ret %res
 }
 
 export func @main() -> i32 cc "c" nounwind {
