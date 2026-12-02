@@ -3975,7 +3975,7 @@ int codegen(Obj *prog, FILE *out) {
   /* 1. Handle inline-only functions (same semantics as slimcc x64 codegen). */
   for (Obj *var = prog; var; var = var->next) {
     if (var->is_definition && var->ty->kind == TY_FUNC && !var->is_static && !var->export_fn) {
-      if (var->is_always_inline && opt_fake_always_inline) {
+      if ((var->is_always_inline && opt_fake_always_inline) || var->is_gnu_inline) {
         var->is_static = true;
         continue;
       }
@@ -4113,7 +4113,13 @@ int codegen(Obj *prog, FILE *out) {
   for (Obj *var = prog; var; var = var->next) {
     if (!var->is_live || !var->is_definition || var->ty->kind != TY_FUNC || !var->output)
       continue;
-    fwrite(var->output->buf, 1, var->output->buflen, out);
+    const char *buf = var->output->buf;
+    size_t len = var->output->buflen;
+    if (var->is_static && len > 7 && strncmp(buf, "export ", 7) == 0) {
+      buf += 7;
+      len -= 7;
+    }
+    fwrite(buf, 1, len, out);
   }
 
   if (need_atomic_lock_helpers) {

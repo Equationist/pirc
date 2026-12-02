@@ -139,13 +139,42 @@ void run_assembler(const char *input, const char *output) {
   run_subprocess(arr.data);
 }
 
+void run_host_assembler(const char *input, const char *output, bool preprocess,
+                        StringArray *extra_args) {
+  StringArray arr = {0};
+  strarray_push(&arr, "cc");
+  strarray_push(&arr, "-arch");
+  strarray_push(&arr, is_x64_pir_target() ? "x86_64" : "arm64");
+  if (opt_isysroot && opt_isysroot[0]) {
+    strarray_push(&arr, "-isysroot");
+    strarray_push(&arr, opt_isysroot);
+  }
+  if (preprocess && extra_args) {
+    for (int i = 0; i < extra_args->len; i++)
+      strarray_push(&arr, extra_args->data[i]);
+  }
+  strarray_push(&arr, "-c");
+  strarray_push(&arr, input);
+  strarray_push(&arr, "-o");
+  strarray_push(&arr, output);
+  strarray_push(&arr, NULL);
+  run_subprocess(arr.data);
+}
+
 void run_linker(StringArray *paths, StringArray *inputs, const char *output) {
   StringArray arr = {0};
   strarray_push(&arr, "cc");
   strarray_push(&arr, "-arch");
   strarray_push(&arr, is_x64_pir_target() ? "x86_64" : "arm64");
+  if (opt_isysroot && opt_isysroot[0]) {
+    strarray_push(&arr, "-isysroot");
+    strarray_push(&arr, opt_isysroot);
+  }
   strarray_push(&arr, "-o");
   strarray_push(&arr, output);
+
+  for (int i = 0; i < opt_ld_flags.len; i++)
+    strarray_push(&arr, opt_ld_flags.data[i]);
 
   for (int i = 0; i < paths->len; i++) {
     strarray_push(&arr, "-L");

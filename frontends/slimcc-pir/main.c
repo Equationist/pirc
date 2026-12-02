@@ -3,6 +3,8 @@
 typedef enum {
   FILE_NONE = 0,
   FILE_C,
+  FILE_ASM,
+  FILE_ASM_PP,
   FILE_LDARG,
 } FileType;
 
@@ -57,6 +59,8 @@ const char *opt_isysroot;
 const char *opt_pirc;
 const char *opt_pir_target = "aarch64-apple-darwin";
 int opt_pir_opt_level = 2;
+StringArray opt_ld_flags;
+static StringArray asm_pp_args;
 static bool opt_emit_pir;
 static const char *opt_MF;
 static const char *opt_MT;
@@ -116,14 +120,6 @@ static bool take_arg_s(char **argv, int *i, const char **p, const char *str) {
   return take_arg(argv, i, p, str) || startswith(argv[*i], p, str);
 }
 
-static void comma_arg(const char *arg, StringArray *arr) {
-  arg = strtok(strdup(arg), ",");
-  while (arg) {
-    strarray_push(arr, arg);
-    arg = strtok(NULL, ",");
-  }
-}
-
 void add_include_path(StringArray *arr, const char *path) {
   size_t orig_len = strlen(path);
   size_t len = orig_len;
@@ -146,6 +142,10 @@ void add_include_path(StringArray *arr, const char *path) {
 static FileType parse_opt_x(const char *s) {
   if (!strcmp(s, "c"))
     return FILE_C;
+  if (!strcmp(s, "assembler"))
+    return FILE_ASM;
+  if (!strcmp(s, "assembler-with-cpp"))
+    return FILE_ASM_PP;
   if (!strcmp(s, "none"))
     return FILE_NONE;
   error("<command line>: unknown argument for -x: %s", s);
@@ -429,11 +429,15 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
 
     if (take_arg_s(argv, &i, &arg, "-I")) {
       add_include_path(&include_paths, arg);
+      strarray_push(&asm_pp_args, "-I");
+      strarray_push(&asm_pp_args, arg);
       continue;
     }
 
     if (take_arg_s(argv, &i, &arg, "-isystem")) {
       strarray_push(&isystem, arg);
+      strarray_push(&asm_pp_args, "-isystem");
+      strarray_push(&asm_pp_args, arg);
       continue;
     }
 
@@ -449,11 +453,15 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
 
     if (take_arg_s(argv, &i, &arg, "-D")) {
       macrochange_push(&macrodefs, arg, true);
+      strarray_push(&asm_pp_args, "-D");
+      strarray_push(&asm_pp_args, arg);
       continue;
     }
 
     if (take_arg_s(argv, &i, &arg, "-U")) {
       macrochange_push(&macrodefs, arg, false);
+      strarray_push(&asm_pp_args, "-U");
+      strarray_push(&asm_pp_args, arg);
       continue;
     }
 
@@ -488,17 +496,65 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
     }
 
     if (take_arg_s(argv, &i, &arg, "-l")) {
-      strarray_push(input_args, format("-Wl,-l%s", arg));
+      strarray_push(input_args, format("-l%s", arg));
       continue;
     }
 
     if (take_arg(argv, &i, &arg, "-Xlinker")) {
-      strarray_push(input_args, format("-Wl,%s", arg));
+      strarray_push(input_args, "-Xlinker");
+      strarray_push(input_args, arg);
+      non_input_cnt += 1;
       continue;
     }
 
     if (take_arg_s(argv, &i, &arg, "-z")) {
       strarray_push(input_args, format("-Wl,-z,%s", arg));
+      continue;
+    }
+
+    if (take_arg(argv, &i, &arg, "-arch")) {
+      if (!strcmp(arg, "arm64") || !strcmp(arg, "aarch64"))
+        opt_pir_target = "aarch64-apple-darwin";
+      else if (!strcmp(arg, "x86_64") || !strcmp(arg, "amd64"))
+        opt_pir_target = "x86_64-apple-darwin";
+      else
+        error("unsupported -arch: %s", arg);
+      continue;
+    }
+
+    if (!strcmp(argv[i], "-dynamiclib") ||
+        !strcmp(argv[i], "-bundle") ||
+        !strcmp(argv[i], "-flat_namespace") ||
+        !strcmp(argv[i], "-twolevel_namespace") ||
+        !strcmp(argv[i], "-single_module") ||
+        !strcmp(argv[i], "-keep_private_externs")) {
+      strarray_push(&opt_ld_flags, argv[i]);
+      continue;
+    }
+
+    if (!strcmp(argv[i], "-dead_strip")) {
+      strarray_push(&opt_ld_flags, "-Wl,-dead_strip");
+      continue;
+    }
+
+    if (take_arg(argv, &i, &arg, "-install_name") ||
+        take_arg(argv, &i, &arg, "-compatibility_version") ||
+        take_arg(argv, &i, &arg, "-current_version") ||
+        take_arg(argv, &i, &arg, "-undefined") ||
+        take_arg(argv, &i, &arg, "-framework")) {
+      strarray_push(&opt_ld_flags, argv[i - 1]);
+      strarray_push(&opt_ld_flags, arg);
+      continue;
+    }
+
+    if (take_arg_s(argv, &i, &arg, "-F")) {
+      strarray_push(&opt_ld_flags, "-F");
+      strarray_push(&opt_ld_flags, arg);
+      continue;
+    }
+
+    if (take_arg(argv, &i, &arg, "-rpath")) {
+      strarray_push(&opt_ld_flags, format("-Wl,-rpath,%s", arg));
       continue;
     }
 
@@ -579,12 +635,15 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
         opt_pir_opt_level = 0;
         break;
       case '1':
+      case 'g':
         opt_pir_opt_level = 1;
         break;
+      case '\0':
       case 's':
       case 'z':
       case '2':
       case '3':
+      case 'f':
         opt_pir_opt_level = 2;
         break;
       }
@@ -714,12 +773,16 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
       if (set_true(arg, "pthread", &opt_pthread))
         continue;
 
+      if (!strcmp(arg, "shared")) {
+        strarray_push(&opt_ld_flags, "-shared");
+        continue;
+      }
+
       if (!strcmp(arg, "r") ||
           !strcmp(arg, "rdynamic") ||
           !strcmp(arg, "static") ||
           !strcmp(arg, "static-pie") ||
           !strcmp(arg, "static-libgcc") ||
-          !strcmp(arg, "shared") ||
           !strcmp(arg, "pie") ||
           !strcmp(arg, "nopie") ||
           !strcmp(arg, "no-pie") ||
@@ -750,17 +813,66 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
 
     // These options are ignored for now.
     if (startswith(argv[i], &arg, "-march=") ||
+        startswith(argv[i], &arg, "-mcpu=") ||
+        startswith(argv[i], &arg, "-mtune=") ||
+        startswith(argv[i], &arg, "-mmacosx-version-min=") ||
+        startswith(argv[i], &arg, "-miphoneos-version-min=") ||
+        startswith(argv[i], &arg, "-mbranch-protection=") ||
+        startswith(argv[i], &arg, "-mcmodel=") ||
+        startswith(argv[i], &arg, "-flto") ||
+        startswith(argv[i], &arg, "-fdiagnostics-color") ||
+        startswith(argv[i], &arg, "-fstack-protector") ||
+        startswith(argv[i], &arg, "-ffp-contract=") ||
+        startswith(argv[i], &arg, "-fexcess-precision=") ||
+        startswith(argv[i], &arg, "-fno-builtin-") ||
+        startswith(argv[i], &arg, "-fmacro-prefix-map=") ||
+        startswith(argv[i], &arg, "-ffile-prefix-map=") ||
+        startswith(argv[i], &arg, "-fdebug-prefix-map=") ||
+        startswith(argv[i], &arg, "-ftree-") ||
+        startswith(argv[i], &arg, "-fno-tree-") ||
+        startswith(argv[i], &arg, "-fipa-") ||
+        startswith(argv[i], &arg, "-fno-ipa-") ||
         !strcmp(argv[i], "-fdollars-in-identifiers") ||
         !strcmp(argv[i], "-ffreestanding") ||
-        !strcmp(argv[i], "-ffp-contract=off") ||
+        !strcmp(argv[i], "-ffat-lto-objects") ||
+        !strcmp(argv[i], "-fno-fat-lto-objects") ||
+        !strcmp(argv[i], "-fcolor-diagnostics") ||
+        !strcmp(argv[i], "-fno-color-diagnostics") ||
+        !strcmp(argv[i], "-fcaret-diagnostics") ||
+        !strcmp(argv[i], "-fno-caret-diagnostics") ||
+        !strcmp(argv[i], "-fvisibility-inlines-hidden") ||
+        !strcmp(argv[i], "-fmerge-all-constants") ||
+        !strcmp(argv[i], "-fno-merge-constants") ||
+        !strcmp(argv[i], "-fmath-errno") ||
+        !strcmp(argv[i], "-fno-math-errno") ||
+        !strcmp(argv[i], "-ftrapping-math") ||
+        !strcmp(argv[i], "-fno-trapping-math") ||
+        !strcmp(argv[i], "-frounding-math") ||
+        !strcmp(argv[i], "-fno-rounding-math") ||
+        !strcmp(argv[i], "-fno-semantic-interposition") ||
+        !strcmp(argv[i], "-fident") ||
+        !strcmp(argv[i], "-fno-ident") ||
+        !strcmp(argv[i], "-frecord-gcc-switches") ||
+        !strcmp(argv[i], "-fbuiltin") ||
         !strcmp(argv[i], "-fno-builtin") ||
         !strcmp(argv[i], "-fno-fast-math") ||
         !strcmp(argv[i], "-fno-lto") ||
+        !strcmp(argv[i], "-funwind-tables") ||
         !strcmp(argv[i], "-fno-unwind-tables") ||
+        !strcmp(argv[i], "-fasynchronous-unwind-tables") ||
         !strcmp(argv[i], "-fno-asynchronous-unwind-tables") ||
         !strcmp(argv[i], "-fno-delete-null-pointer-checks") ||
+        !strcmp(argv[i], "-fexceptions") ||
         !strcmp(argv[i], "-fno-exceptions") ||
         !strcmp(argv[i], "-fno-stack-protector") ||
+        !strcmp(argv[i], "-foptimize-sibling-calls") ||
+        !strcmp(argv[i], "-fno-optimize-sibling-calls") ||
+        !strcmp(argv[i], "-finline-functions") ||
+        !strcmp(argv[i], "-fno-inline") ||
+        !strcmp(argv[i], "-fno-inline-functions") ||
+        !strcmp(argv[i], "-fpeel-loops") ||
+        !strcmp(argv[i], "-fsplit-loops") ||
+        !strcmp(argv[i], "-fprefetch-loop-arrays") ||
         !strcmp(argv[i], "-fwrapv") ||
         !strcmp(argv[i], "-m64") ||
         !strcmp(argv[i], "-malign-double") ||
@@ -1186,6 +1298,8 @@ static FileType get_file_type(const char *filename) {
     switch (p[1]) {
     case 'c':
     case 'i': return FILE_C;
+    case 's': return FILE_ASM;
+    case 'S': return FILE_ASM_PP;
     case 'h':
       if (opt_E)
         return FILE_C;
@@ -1230,14 +1344,37 @@ int main(int argc, char **argv) {
     }
 
     const char *arg;
-    if (startswith(input, &arg, "-Wl,")) {
+    if (startswith(input, &arg, "-Wl,") || startswith(input, &arg, "-l")) {
       if (opt_M || opt_E || opt_S || opt_c)
         continue;
-      comma_arg(arg, &ld_args);
+      strarray_push(&ld_args, input);
+      continue;
+    }
+
+    if (!strcmp(input, "-Xlinker")) {
+      const char *val = input_args.data[++i];
+      if (opt_M || opt_E || opt_S || opt_c)
+        continue;
+      strarray_push(&ld_args, "-Xlinker");
+      strarray_push(&ld_args, val);
       continue;
     }
 
     FileType type = opt_x ? opt_x : get_file_type(input);
+
+    if (type == FILE_ASM || type == FILE_ASM_PP) {
+      if (opt_M || opt_E || opt_S)
+        continue;
+      if (opt_c) {
+        run_host_assembler(input, (opt_o ? opt_o : replace_extn(input, ".o")),
+                           type == FILE_ASM_PP, &asm_pp_args);
+        continue;
+      }
+      char *tmp = create_tmpfile();
+      run_host_assembler(input, tmp, type == FILE_ASM_PP, &asm_pp_args);
+      strarray_push(&ld_args, tmp);
+      continue;
+    }
 
     if (type == FILE_LDARG) {
       if (opt_M || opt_E || opt_S || opt_c) {

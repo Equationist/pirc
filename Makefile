@@ -303,6 +303,9 @@ slimcc-pir:
 bootstrap: $(BIN) slimcc-pir
 	PIRC_SRCS="src/main.c $(CORE_SRCS)" sh tests/bootstrap/run_bootstrap.sh
 
+test-slimcc-realworld: $(BIN) slimcc-pir
+	PIRC=./$(BIN) bash tests/slimcc_realworld/run_realworld_tests.sh
+
 # Ada 83 -> PIR frontend (DIANA + diana2pir)
 ada83-pir:
 	$(MAKE) -C frontends/ada83-pir all

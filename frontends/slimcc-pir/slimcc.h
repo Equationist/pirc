@@ -1073,6 +1073,8 @@ void platform_init_cc1(void);
 void platform_stdinc_paths(StringArray *paths);
 void platform_search_dirs(StringArray *paths);
 void run_assembler(const char *input, const char *output);
+void run_host_assembler(const char *input, const char *output, bool preprocess,
+                        StringArray *extra_args);
 void run_linker(StringArray *paths, StringArray *args, const char *output);
 
 //
@@ -1120,6 +1122,7 @@ extern const char *dumpmachine_str;
 extern const char *opt_isysroot;
 extern const char *opt_pirc;
 extern const char *opt_pir_target;
+extern StringArray opt_ld_flags;
 
 static inline bool is_x64_pir_target(void) {
   return opt_pir_target &&
