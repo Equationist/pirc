@@ -283,6 +283,7 @@ void pir_isel_free_func_maps(PirIselFuncMaps *maps) {
 }
 
 static uint8_t isel_scalar_bytes(PirType ty, uint8_t ptr_bytes) {
+    if (ty.kind == PIR_TYPE_VECTOR) return (uint8_t)(pir_vec_bits(ty.u.vec) / 8u);
     if (ty.kind != PIR_TYPE_SCALAR) return ptr_bytes;
     switch (ty.u.scalar) {
         case PIR_SCALAR_I8:   return 1u;

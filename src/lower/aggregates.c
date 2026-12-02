@@ -551,6 +551,21 @@ bool pir_agg_is_pad_only(const PirModule *mod, PirType ty) {
     return r;
 }
 
+typedef struct {
+    uint64_t off;
+    uint64_t size;
+    uint32_t field_idx;
+    uint32_t item_start;
+    uint32_t item_end;
+} AggLayoutInitField;
+
+static int cmp_agg_layout_init(const void *a, const void *b) {
+    const AggLayoutInitField *fa = (const AggLayoutInitField *)a;
+    const AggLayoutInitField *fb = (const AggLayoutInitField *)b;
+    if (fa->off != fb->off) return (fa->off < fb->off) ? -1 : 1;
+    return (fa->field_idx < fb->field_idx) ? -1 : (fa->field_idx > fb->field_idx) ? 1 : 0;
+}
+
 static void pir_agg_init_walk_rec(const PirModule *mod, const PirTargetSpec *target,
                                   PirType ty, const PirGlobalItem *items, uint32_t item_count,
                                   uint32_t *idx, int8_t *pad_cache,
@@ -655,6 +670,55 @@ static void pir_agg_init_walk_rec(const PirModule *mod, const PirTargetSpec *tar
         case PIR_AGG_STRUCT:
         case PIR_AGG_PACKED_STRUCT:
         case PIR_AGG_LAYOUT: {
+            if (ad->kind == PIR_AGG_LAYOUT && vis->emit_implicit_zeros && target) {
+                uint32_t nf = ad->field_count;
+                bool needs_sort = false;
+                uint64_t prev_end = 0u;
+                for (uint32_t f = 0u; f < nf; ++f) {
+                    uint64_t foff = ad->field_offsets ? ad->field_offsets[f] : 0u;
+                    PirTypeLayout fl = pir_type_layout(mod, target, ad->fields[f]);
+                    if (foff < prev_end) {
+                        needs_sort = true;
+                        break;
+                    }
+                    prev_end = foff + fl.size;
+                }
+                if (needs_sort) {
+                    AggLayoutInitField stack_entries[32];
+                    AggLayoutInitField *entries = (nf <= 32u) ? stack_entries
+                                                              : (AggLayoutInitField *)malloc((size_t)nf * sizeof(AggLayoutInitField));
+                    if (!entries) abort();
+                    PirAggInitVisitor noop_vis;
+                    memset(&noop_vis, 0, sizeof(noop_vis));
+                    for (uint32_t f = 0u; f < nf; ++f) {
+                        PirTypeLayout fl = pir_type_layout(mod, target, ad->fields[f]);
+                        entries[f].off        = ad->field_offsets ? ad->field_offsets[f] : 0u;
+                        entries[f].size       = fl.size;
+                        entries[f].field_idx  = f;
+                        entries[f].item_start = *idx;
+                        if (*idx < item_count) {
+                            pir_agg_init_walk_rec(mod, target, ad->fields[f], items, item_count,
+                                                  idx, pad_cache, &noop_vis, NULL, depth + 1u);
+                        }
+                        entries[f].item_end = *idx;
+                    }
+                    if (nf > 1u) qsort(entries, nf, sizeof(AggLayoutInitField), cmp_agg_layout_init);
+                    uint64_t off = 0u;
+                    for (uint32_t k = 0u; k < nf; ++k) {
+                        if (entries[k].off < off) continue;
+                        if (entries[k].off > off && vis->on_gap) vis->on_gap(entries[k].off - off, ctx);
+                        off = entries[k].off;
+                        uint32_t sub_idx = entries[k].item_start;
+                        pir_agg_init_walk_rec(mod, target, ad->fields[entries[k].field_idx],
+                                              items, entries[k].item_end, &sub_idx, pad_cache,
+                                              vis, ctx, depth + 1u);
+                        off += entries[k].size;
+                    }
+                    if (vis->on_gap && ly.size > off) vis->on_gap(ly.size - off, ctx);
+                    if (entries != stack_entries) free(entries);
+                    break;
+                }
+            }
             uint64_t off = 0u;
             for (uint32_t f = 0u; f < ad->field_count; ++f) {
                 if (!vis->emit_implicit_zeros && *idx >= item_count) break;
@@ -752,14 +816,8 @@ static void flatten_on_scalar(PirScalarType sc, const PirGlobalItem *it, uint64_
         if (sc == PIR_SCALAR_F16) {
             uint16_t hb = (uint16_t)(it->float_bits & 0xFFFFu);
             if (it->item_scalar != PIR_SCALAR_F16) {
-                uint32_t fb = it->has_f32_bits ? it->float32_bits : 0u;
-                if (!it->has_f32_bits) {
-                    double dv = 0.0;
-                    memcpy(&dv, &it->float_bits, 8u);
-                    float fv = (float)dv;
-                    memcpy(&fb, &fv, 4u);
-                }
-                hb = pir_f32_to_f16_bits(fb);
+                hb = it->has_f32_bits ? pir_f32_to_f16_bits(it->float32_bits)
+                                      : pir_f64_to_f16_bits(it->float_bits);
             }
             uint8_t buf[2];
             encode_u64_bytes(buf, (uint64_t)hb, 2u, fc->target->is_big_endian);
@@ -801,6 +859,19 @@ static void flatten_on_scalar(PirScalarType sc, const PirGlobalItem *it, uint64_
                 encode_u64_bytes(buf + 8, hi, 8u, false);
             }
             emit_bytes_gitem(fc->mod, fc->out, buf, 16u);
+        } else if (sc == PIR_SCALAR_F16) {
+            uint16_t hb;
+            if (it->int_hi != 0u) {
+                hb = it->int_neg ? (uint16_t)0xFC00u : (uint16_t)0x7C00u;
+            } else {
+                double dv = it->int_neg ? -(double)it->int_lo : (double)it->int_lo;
+                uint64_t db = 0u;
+                memcpy(&db, &dv, 8u);
+                hb = pir_f64_to_f16_bits(db);
+            }
+            uint8_t buf[2];
+            encode_u64_bytes(buf, (uint64_t)hb, 2u, fc->target->is_big_endian);
+            emit_bytes_gitem(fc->mod, fc->out, buf, 2u);
         } else if (sc == PIR_SCALAR_F32) {
             float fv = it->int_neg ? -(float)it->int_lo : (float)it->int_lo;
             uint32_t fb = 0u;
@@ -1063,14 +1134,13 @@ bool pir_lower_aggregates(PirModule *mod, const PirTargetSpec *target, PirDiag *
             } else {
                 GItemVec flat = {0};
                 flatten_agg_global(mod, target, orig_ty, g->items, g->item_count, &flat, pad_cache);
+                if (flat.len == 0u) {
+                    emit_zero_gitem(&flat, 1u);
+                }
                 g->is_braced  = true;
                 g->item_count = flat.len;
-                if (flat.len > 0u) {
-                    g->items = PIR_ARENA_NEW_ARRAY(&mod->arena, PirGlobalItem, flat.len);
-                    memcpy(g->items, flat.data, flat.len * sizeof(PirGlobalItem));
-                } else {
-                    g->items = NULL;
-                }
+                g->items = PIR_ARENA_NEW_ARRAY(&mod->arena, PirGlobalItem, flat.len);
+                memcpy(g->items, flat.data, flat.len * sizeof(PirGlobalItem));
                 PIR_VEC_FREE(&flat);
             }
         }

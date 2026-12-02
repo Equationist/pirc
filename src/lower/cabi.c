@@ -203,6 +203,20 @@ static uint64_t cabi_align_up(uint64_t v, uint32_t al) {
     return (v + m) & ~m;
 }
 
+typedef struct {
+    uint64_t off;
+    uint64_t size;
+    uint32_t idx;
+} CabiLayoutSpan;
+
+static int cmp_cabi_layout_span(const void *a, const void *b) {
+    const CabiLayoutSpan *sa = (const CabiLayoutSpan *)a;
+    const CabiLayoutSpan *sb = (const CabiLayoutSpan *)b;
+    if (sa->off != sb->off) return (sa->off < sb->off) ? -1 : 1;
+    if (sa->size != sb->size) return (sa->size < sb->size) ? -1 : 1;
+    return (sa->idx < sb->idx) ? -1 : (sa->idx > sb->idx) ? 1 : 0;
+}
+
 static bool agg_has_gaps_rec(const PirModule *mod, const PirTargetSpec *target,
                              PirType ty, bool include_unions, int8_t *cache) {
     if (ty.kind != PIR_TYPE_NAMED_AGG || ty.u.agg_id >= mod->agg_types.len) return false;
@@ -216,17 +230,43 @@ static bool agg_has_gaps_rec(const PirModule *mod, const PirTargetSpec *target,
         if (agg->array_len > 0u) {
             PirTypeLayout el = pir_type_layout(mod, target, agg->elem_type);
             PirTypeLayout al = pir_type_layout(mod, target, ty);
-            if (al.size > el.size * agg->array_len) res = true;
+            uint64_t stride = (al.stride > 0u) ? al.stride : el.size;
+            if (stride > el.size || al.size > stride * agg->array_len) res = true;
             else res = agg_has_gaps_rec(mod, target, agg->elem_type, include_unions, cache);
         }
+    } else if (agg->kind == PIR_AGG_LAYOUT) {
+        PirTypeLayout ly = pir_type_layout(mod, target, ty);
+        uint32_t n = agg->field_count;
+        CabiLayoutSpan stack_spans[32];
+        CabiLayoutSpan *spans = (n <= 32u) ? stack_spans
+                                           : (CabiLayoutSpan *)malloc((size_t)n * sizeof(CabiLayoutSpan));
+        if (!spans) abort();
+        for (uint32_t i = 0u; i < n; ++i) {
+            PirTypeLayout fl = pir_type_layout(mod, target, agg->fields[i]);
+            spans[i].off  = agg->field_offsets ? agg->field_offsets[i] : 0u;
+            spans[i].size = fl.size;
+            spans[i].idx  = i;
+        }
+        if (n > 1u) qsort(spans, n, sizeof(CabiLayoutSpan), cmp_cabi_layout_span);
+        uint64_t pos = 0u;
+        for (uint32_t k = 0u; k < n; ++k) {
+            bool overlaps = (k > 0u && spans[k].off < pos) ||
+                            (k + 1u < n && spans[k + 1u].off < spans[k].off + spans[k].size);
+            if (spans[k].off > pos ||
+                (!overlaps && agg_has_gaps_rec(mod, target, agg->fields[spans[k].idx], include_unions, cache))) {
+                res = true;
+                break;
+            }
+            if (spans[k].off + spans[k].size > pos) pos = spans[k].off + spans[k].size;
+        }
+        if (!res && pos < ly.size) res = true;
+        if (spans != stack_spans) free(spans);
     } else {
         PirTypeLayout ly = pir_type_layout(mod, target, ty);
         uint64_t pos = 0u;
         for (uint32_t i = 0u; i < agg->field_count; ++i) {
             PirTypeLayout fl = pir_type_layout(mod, target, agg->fields[i]);
-            uint64_t foff = (agg->kind == PIR_AGG_LAYOUT)
-                            ? (agg->field_offsets ? agg->field_offsets[i] : 0u)
-                            : ((agg->kind == PIR_AGG_STRUCT) ? cabi_align_up(pos, fl.align) : pos);
+            uint64_t foff = (agg->kind == PIR_AGG_STRUCT) ? cabi_align_up(pos, fl.align) : pos;
             if (foff != pos || agg_has_gaps_rec(mod, target, agg->fields[i], include_unions, cache)) {
                 res = true;
                 break;
@@ -277,24 +317,65 @@ static void emit_zero_implicit_gaps_rec(PirModule *mod, const PirTargetSpec *tar
     }
     if (agg->kind == PIR_AGG_ARRAY) {
         PirTypeLayout el = pir_type_layout(mod, target, agg->elem_type);
-        if (agg_has_gaps_rec(mod, target, agg->elem_type, false, gap_cache)) {
+        uint64_t stride = (ly.stride > 0u) ? ly.stride : el.size;
+        bool elem_gaps  = agg_has_gaps_rec(mod, target, agg->elem_type, false, gap_cache);
+        bool stride_gap = (stride > el.size);
+        if (elem_gaps || stride_gap) {
             for (uint64_t i = 0u; i < agg->array_len; ++i) {
-                emit_zero_implicit_gaps_rec(mod, target, fn, blk, out, base, agg->elem_type,
-                                            base_off + i * el.size, idx_ty, ln, lc, gap_cache);
+                uint64_t eoff = base_off + i * stride;
+                if (elem_gaps) {
+                    emit_zero_implicit_gaps_rec(mod, target, fn, blk, out, base, agg->elem_type,
+                                                eoff, idx_ty, ln, lc, gap_cache);
+                }
+                if (stride_gap) {
+                    emit_zero_range(mod, target, fn, blk, out, base,
+                                    eoff + el.size, stride - el.size, idx_ty, ln, lc);
+                }
             }
         }
-        uint64_t used = el.size * agg->array_len;
+        uint64_t used = stride * agg->array_len;
         if (ly.size > used) {
             emit_zero_range(mod, target, fn, blk, out, base, base_off + used, ly.size - used, idx_ty, ln, lc);
         }
         return;
     }
+    if (agg->kind == PIR_AGG_LAYOUT) {
+        uint32_t n = agg->field_count;
+        CabiLayoutSpan stack_spans[32];
+        CabiLayoutSpan *spans = (n <= 32u) ? stack_spans
+                                           : (CabiLayoutSpan *)malloc((size_t)n * sizeof(CabiLayoutSpan));
+        if (!spans) abort();
+        for (uint32_t i = 0u; i < n; ++i) {
+            PirTypeLayout fl = pir_type_layout(mod, target, agg->fields[i]);
+            spans[i].off  = agg->field_offsets ? agg->field_offsets[i] : 0u;
+            spans[i].size = fl.size;
+            spans[i].idx  = i;
+        }
+        if (n > 1u) qsort(spans, n, sizeof(CabiLayoutSpan), cmp_cabi_layout_span);
+        uint64_t pos = 0u;
+        for (uint32_t k = 0u; k < n; ++k) {
+            bool overlaps = (k > 0u && spans[k].off < pos) ||
+                            (k + 1u < n && spans[k + 1u].off < spans[k].off + spans[k].size);
+            if (spans[k].off > pos) {
+                emit_zero_range(mod, target, fn, blk, out, base, base_off + pos, spans[k].off - pos,
+                                idx_ty, ln, lc);
+            }
+            if (!overlaps) {
+                emit_zero_implicit_gaps_rec(mod, target, fn, blk, out, base, agg->fields[spans[k].idx],
+                                            base_off + spans[k].off, idx_ty, ln, lc, gap_cache);
+            }
+            if (spans[k].off + spans[k].size > pos) pos = spans[k].off + spans[k].size;
+        }
+        if (ly.size > pos) {
+            emit_zero_range(mod, target, fn, blk, out, base, base_off + pos, ly.size - pos, idx_ty, ln, lc);
+        }
+        if (spans != stack_spans) free(spans);
+        return;
+    }
     uint64_t pos = 0u;
     for (uint32_t i = 0u; i < agg->field_count; ++i) {
         PirTypeLayout fl = pir_type_layout(mod, target, agg->fields[i]);
-        uint64_t foff = (agg->kind == PIR_AGG_LAYOUT)
-                        ? (agg->field_offsets ? agg->field_offsets[i] : 0u)
-                        : ((agg->kind == PIR_AGG_STRUCT) ? cabi_align_up(pos, fl.align) : pos);
+        uint64_t foff = (agg->kind == PIR_AGG_STRUCT) ? cabi_align_up(pos, fl.align) : pos;
         if (foff > pos) {
             emit_zero_range(mod, target, fn, blk, out, base, base_off + pos, foff - pos, idx_ty, ln, lc);
         }
@@ -746,7 +827,7 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                                                                  ln, lc, entry_allocas);
                     PirInst stv = pir_make_inst(PIR_OP_STORE, arg.type, ln, lc);
                     stv.align = 16u; stv.operand_count = 2u; stv.operands = pir_alloc_ops(mod, 2u);
-                    stv.operands[0] = arg;
+                    stv.operands[0] = clear_call_meta(arg);
                     stv.operands[1] = pir_op_val(slot_v, tptr);
                     pir_fn_append_inst(fn, out, stv);
 
@@ -758,7 +839,9 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                         ld.operands[0] = pir_op_val(lptr, tptr);
                         ld.results[0]  = pir_fn_new_val(mod, fn, "w64va_vw", ti64, blk, PIR_INVALID_ID, 0u);
                         pir_fn_append_inst(fn, out, ld);
-                        PIR_VEC_PUSH(&new_ops, pir_op_val(ld.results[0], ti64));
+                        PirOperand vw_op = pir_op_val(ld.results[0], ti64);
+                        vw_op.has_explicit_type = true;
+                        PIR_VEC_PUSH(&new_ops, vw_op);
                     }
                     continue;
                 }
@@ -774,6 +857,8 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                              pir_vec_bits(arg.type.u.vec) >= 128u)) {
                             arg.call_stack_align = 16u;
                         }
+                    } else if (target->arch == PIR_ARCH_ARM64 && target->os == PIR_OS_WINDOWS) {
+                        /* Win64 ARM64: flat 8B-aligned GP/stack homing for variadic args (no GP pads). */
                     } else {
                         emit_va_reg_pads(&new_ops, &vinfo, gp_pad);
                         apply_call_abi_meta(target, &arg, &vinfo, 0u, false);
@@ -1095,6 +1180,29 @@ static void rewrite_defined_callee(PirModule *mod, const PirTargetSpec *target,
     }
 
     pir_fn_prepend_entry_insts(fn, &prologue);
+
+    /* For direct retbuf: lower any tailcall to call + ret so retbuf_local stays live
+     * and the return register load below runs before returning. */
+    if (direct_retbuf) {
+        PirType tvoid = pir_type_scalar(PIR_SCALAR_VOID);
+        for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+            PirInstIdVec *bi = &fn->blocks.data[b].insts;
+            if (bi->len == 0u) continue;
+            PirInstId tid = bi->data[bi->len - 1u];
+            PirInst copy = fn->insts.data[tid];
+            if (copy.op != PIR_OP_TAILCALL && copy.op != PIR_OP_TAILCALL_INDIRECT) continue;
+            bi->len--; /* pop tailcall */
+            PirInst cl = pir_make_inst(copy.op == PIR_OP_TAILCALL_INDIRECT ? PIR_OP_CALL_INDIRECT : PIR_OP_CALL,
+                                       tvoid, copy.src_line, copy.loc_idx);
+            cl.flags         = copy.flags;
+            cl.sig_id        = copy.sig_id;
+            cl.operand_count = copy.operand_count;
+            cl.operands      = copy.operands;
+            pir_fn_append_inst(fn, bi, cl);
+            PirInst rt = pir_make_inst(PIR_OP_RET, tvoid, copy.src_line, copy.loc_idx);
+            pir_fn_append_inst(fn, bi, rt);
+        }
+    }
 
     /* For direct retbuf: load return register from retbuf_local before every `ret`. */
     if (direct_retbuf && plan->ret_info.reg_count == 1u) {

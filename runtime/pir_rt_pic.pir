@@ -1152,19 +1152,47 @@ export func @ceil(%x: f64) -> f64 cc "c" nounwind {
 
 export func @round(%x: f64) -> f64 cc "c" nounwind {
 .entry:
-    %is_nan = fcmp_une.f64 %x, %x
-    br %is_nan, .ret_x, .do_r
+    %u    = bitcast.i64 %x
+    %es   = shr.i64 %u, 52 [mask]
+    %em   = and.i64 %es, 2047
+    %e16  = trunc.i16 %em
+    %exp  = sub.i16 %e16, 1023 [wrap]
+    %sm   = const.i64 -9223372036854775808
+    %sbit = and.i64 %u, %sm
+    %ge52 = cmp_ge_s.i16 %exp, 52
+    br %ge52, .ret_x, .chk_m1
 .ret_x:
     ret %x
-.do_r:
-    %z0 = const.f64 0.0
-    %lt = fcmp_olt.f64 %x, %z0
-    %hf = const.f64 0.5
-    %mhf = const.f64 -0.5
-    %adj = select.f64 %lt, %mhf, %hf
-    %s = fadd.f64 %x, %adj
-    %r = call @trunc(%s)
-    ret %r
+.chk_m1:
+    %ltm1 = cmp_lt_s.i16 %exp, -1
+    br %ltm1, .ret_sz, .chk_eqm1
+.ret_sz:
+    %sf = bitcast.f64 %sbit
+    ret %sf
+.chk_eqm1:
+    %eqm1 = cmp_eq.i16 %exp, -1
+    br %eqm1, .ret_s1, .normal
+.ret_s1:
+    %p1  = const.i64 4607182418800017408
+    %s1  = or.i64 %sbit, %p1
+    %s1f = bitcast.f64 %s1
+    ret %s1f
+.normal:
+    %sh   = sub.i16 52, %exp [wrap]
+    %sh64 = zext.i64 %sh
+    %one  = const.i64 1
+    %unit = shl.i64 %one, %sh64 [mask]
+    %half = shr.i64 %unit, 1 [mask]
+    %m    = sub.i64 %unit, 1 [wrap]
+    %all1 = const.i64 -1
+    %nm   = xor.i64 %m, %all1
+    %t    = and.i64 %u, %nm
+    %fr   = and.i64 %u, %m
+    %up   = cmp_ge_u.i64 %fr, %half
+    %tu   = add.i64 %t, %unit [wrap]
+    %ru   = select.i64 %up, %tu, %t
+    %rf   = bitcast.f64 %ru
+    ret %rf
 }
 
 export func @truncf(%x: f32) -> f32 cc "c" nounwind {

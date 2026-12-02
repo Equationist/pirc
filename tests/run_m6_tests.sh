@@ -183,7 +183,7 @@ fi
 echo "[M6 gate] Checking --unwind=table PC-range LSDA unwinding on ARM64..."
 cc -c -O2 -fno-omit-frame-pointer runtime/pir_rt.c -o "$TMP_DIR/rt_tw.o"
 TW_OK=1
-for t in tests/hir_m4_exec/06_exc_multiframe_cleanup_resume.pir tests/hir_m4_exec/07_exc_nested_and_loop_lifo.pir tests/hir_m4_exec/08_exc_void_and_indirect_invoke.pir tests/hir_m4_exec/17_v1_m3_multiret_and_attrs.pir; do
+for t in tests/hir_m4_exec/06_exc_multiframe_cleanup_resume.pir tests/hir_m4_exec/07_exc_nested_and_loop_lifo.pir tests/hir_m4_exec/08_exc_void_and_indirect_invoke.pir tests/hir_m4_exec/17_v1_m3_multiret_and_attrs.pir tests/hir_m4_exec/26_exc_table_dom_exec.pir; do
     set +e
     "$BIN" --interp "$t" >/dev/null 2>&1
     tw_exp=$?

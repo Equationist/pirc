@@ -95,20 +95,16 @@ static void dse_promote_readonly_allocas(PirModule *mod, PirFunction *fn, const 
     uint32_t ninsts = fn->insts.len;
     if (nvals == 0u || ninsts == 0u) return;
 
-    /* Quick scan: find if function has any call to memcpy/memmove. */
+    /* Quick scan: find if function has any call to external C memcpy/memmove. */
     bool has_mem_call = false;
     for (uint32_t b = 0u; b < fn->blocks.len && !has_mem_call; ++b) {
         const PirBlock *blk = &fn->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-            if (ins->op == PIR_OP_CALL && ins->operand_count == 4u &&
-                ins->operands[0].kind == PIR_OPER_SYM && ins->operands[0].u.sym.is_func &&
-                ins->operands[0].u.sym.id < mod->funcs.len) {
-                const char *cname = mod->funcs.data[ins->operands[0].u.sym.id].name;
-                if (cname && (strcmp(cname, "memcpy") == 0 || strcmp(cname, "memmove") == 0)) {
-                    has_mem_call = true;
-                    break;
-                }
+            PirStdlibMemKind mk = pir_call_stdlib_mem_kind(mod, ins);
+            if (mk == PIR_STDLIB_MEM_MEMCPY || mk == PIR_STDLIB_MEM_MEMMOVE) {
+                has_mem_call = true;
+                break;
             }
         }
     }
@@ -116,6 +112,7 @@ static void dse_promote_readonly_allocas(PirModule *mod, PirFunction *fn, const 
 
     /* Map every derived pointer value (alloca -> ptr_add/bitcast) back to its root alloca inst. */
     PirInstId *root_alloca = pir_build_alloca_roots(fn, NULL);
+    uint32_t  *use_count   = pir_fn_build_use_counts(fn);
 
     /* Track each alloca's status: 0=unused, 1=has 1 ro-init, 2=invalid/mutated/escaped. */
     uint8_t   *state     = (uint8_t *)calloc(ninsts, sizeof(uint8_t));
@@ -174,12 +171,13 @@ static void dse_promote_readonly_allocas(PirModule *mod, PirFunction *fn, const 
                 /* Only read through pointer operand 0: allowed. */
                 continue;
             }
-            /* Check for exact full-size memcpy/memmove(alloca, @const_global, sz). */
-            if (ins->op == PIR_OP_CALL && ins->operand_count == 4u &&
-                ins->operands[0].kind == PIR_OPER_SYM && ins->operands[0].u.sym.is_func &&
-                ins->operands[0].u.sym.id < mod->funcs.len) {
-                const char *cname = mod->funcs.data[ins->operands[0].u.sym.id].name;
-                if (cname && (strcmp(cname, "memcpy") == 0 || strcmp(cname, "memmove") == 0) &&
+            /* Check for exact full-size external C memcpy/memmove(alloca, @const_global, sz)
+             * whose return value (which aliases the alloca) has no uses. */
+            {
+                PirStdlibMemKind mk = pir_call_stdlib_mem_kind(mod, ins);
+                bool ret_unused = (ins->results[0] == PIR_INVALID_ID ||
+                                   (ins->results[0] < nvals && use_count[ins->results[0]] == 0u));
+                if ((mk == PIR_STDLIB_MEM_MEMCPY || mk == PIR_STDLIB_MEM_MEMMOVE) && ret_unused &&
                     ins->operands[1].kind == PIR_OPER_VAL && ins->operands[1].u.val < nvals) {
                     PirInstId dst_a = root_alloca[ins->operands[1].u.val];
                     if (dst_a != PIR_INVALID_ID &&
@@ -304,6 +302,7 @@ static void dse_promote_readonly_allocas(PirModule *mod, PirFunction *fn, const 
         free(del_inst);
     }
 
+    free(use_count);
     free(root_alloca);
     free(state);
     free(init_call);
@@ -450,9 +449,9 @@ static void dse_process_block(DseCtx *ctx, PirBlockId b, const ActiveLoadVec *pa
                 if ((eff & PIR_EFF_MEM_BARRIER) != 0u) {
                     active.len = 0u;
                     loads.len  = 0u;
-                } else if ((eff & PIR_EFF_MAY_TRAP) != 0u) {
-                    /* Deterministic traps may be observed by signal/trap handlers; do not delete
-                     * preceding stores that must be visible before the trap fires. */
+                } else if ((eff & (PIR_EFF_MAY_TRAP | PIR_EFF_MAY_READ_MEM)) != 0u) {
+                    /* Deterministic traps or memory-reading instructions (e.g. readonly
+                     * nounwind calls) may observe preceding stores. */
                     for (uint32_t k = 0u; k < active.len; ++k) {
                         active.data[k].observed = true;
                     }

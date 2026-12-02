@@ -65,8 +65,10 @@ done
 echo "[M4 gate] Checking exception lowering snapshots in tests/lowering_exceptions/*.pir..."
 for f in tests/lowering_exceptions/*.pir; do
     echo "  EXC $f"
-    "$PIRC" --emit-lir "$f" > build/m4_lir.pir
-    "$PIRC" --verify-lir build/m4_lir.pir
+    extra=$(sed -n 's|^// EXTRA_FLAGS: ||p' "$f" | tr -d '\r' | head -n 1)
+    # shellcheck disable=SC2086
+    "$PIRC" $extra --emit-lir "$f" > build/m4_lir.pir
+    "$PIRC" $extra --verify-lir build/m4_lir.pir
     check_lir_directives "$f" build/m4_lir.pir
 done
 

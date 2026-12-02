@@ -228,10 +228,15 @@ static void emit_cmp_imm_and_cond(FILE *out, MPReg lhs, MPReg avoid_dst, uint16_
             if (bhi == 0u) {
                 fprintf(out, "\tcpc r%u, r1\n", avr_hi_reg(lhs));
             } else {
-                MPReg t = pick_high_tmp(lhs, avoid_dst, MREG_NONE);
-                bool need_push = (t == MREG_NONE);
-                if (need_push) t = (lhs == AVR_Z) ? AVR_X : AVR_Z;
-                uint32_t tr = avr_lo_reg(t);
+                uint32_t tr;
+                bool need_push = false;
+                if (avoid_dst != MREG_NONE && avoid_dst >= AVR_PAIR(8) && avoid_dst != lhs) {
+                    tr = avr_lo_reg(avoid_dst);
+                } else {
+                    MPReg t = (lhs == AVR_Z) ? AVR_X : AVR_Z;
+                    tr = avr_lo_reg(t);
+                    need_push = true;
+                }
                 if (need_push) fprintf(out, "\tpush r%u\n", tr);
                 fprintf(out, "\tldi r%u, %u\n\tcpc r%u, r%u\n", tr, (unsigned)bhi, avr_hi_reg(lhs), tr);
                 if (need_push) fprintf(out, "\tpop r%u\n", tr);
@@ -240,11 +245,18 @@ static void emit_cmp_imm_and_cond(FILE *out, MPReg lhs, MPReg avoid_dst, uint16_
         return;
     }
 
-    /* Low pair (r2..r15) or un-normalized swapped imm: use a free scratch high reg when available. */
-    MPReg t = pick_high_tmp(lhs, avoid_dst, MREG_NONE);
-    bool need_push = (t == MREG_NONE);
-    if (need_push) t = (lhs == AVR_Z) ? AVR_X : AVR_Z;
-    uint32_t tr = avr_lo_reg(t);
+    /* Low pair (r2..r15) or un-normalized swapped imm: borrow dead high avoid_dst if available,
+     * else push/pop a scratch high byte so regalloc's spill-slot cache in X/Z is never clobbered
+     * (push/pop preserve AVR SREG flags). */
+    uint32_t tr;
+    bool need_push = false;
+    if (avoid_dst != MREG_NONE && avoid_dst >= AVR_PAIR(8) && avoid_dst != lhs) {
+        tr = avr_lo_reg(avoid_dst);
+    } else {
+        MPReg t = (lhs == AVR_Z) ? AVR_X : AVR_Z;
+        tr = avr_lo_reg(t);
+        need_push = true;
+    }
     if (need_push) fprintf(out, "\tpush r%u\n", tr);
     if (!ci.swap) {
         if (blo == 0u) {
@@ -413,13 +425,19 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                         fprintf(out, "\tstd Z+%" PRId64 ", r%u\n", disp + 1, avr_hi_reg(s));
                     }
                 } else {
-                    if (w == 2u) fprintf(out, "\tpush r31\n");
-                    fprintf(out, "\tpush r30\n\tmovw r30, r%u\n\tpop r0\n", avr_lo_reg(base));
+                    /* s == Z (r30:r31): preserve both Z and X across the store. */
+                    if (w == 2u) {
+                        fprintf(out, "\tpush r31\n\tpush r30\n\tpush r31\n\tpush r30\n");
+                    } else {
+                        fprintf(out, "\tpush r31\n\tpush r30\n\tpush r30\n");
+                    }
+                    fprintf(out, "\tmovw r30, r%u\n\tpop r0\n", avr_lo_reg(base));
                     if (disp == 0) fprintf(out, "\tst Z, r0\n");
                     else           fprintf(out, "\tstd Z+%" PRId64 ", r0\n", disp);
                     if (w == 2u) {
                         fprintf(out, "\tpop r0\n\tstd Z+%" PRId64 ", r0\n", disp + 1);
                     }
+                    fprintf(out, "\tpop r30\n\tpop r31\n");
                 }
                 return;
             }
@@ -429,9 +447,13 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 if (w == 1u) fprintf(out, "\tst Z, r%u\n", avr_lo_reg(s));
                 else         fprintf(out, "\tst Z+, r%u\n\tst Z, r%u\n", avr_lo_reg(s), avr_hi_reg(s));
             } else {
-                /* s == Z (r30:r31): stage Z via stack/r0 so X (cyc_gp / GP0) is never clobbered. */
-                if (w == 2u) fprintf(out, "\tpush r31\n");
-                fprintf(out, "\tpush r30\n");
+                /* s == Z (r30:r31): stage via stack/r0 and restore Z so neither Z (regalloc
+                 * MI_STORE_SLOT spill-cache src) nor X (cyc_gp / GP0) is clobbered. */
+                if (w == 2u) {
+                    fprintf(out, "\tpush r31\n\tpush r30\n\tpush r31\n\tpush r30\n");
+                } else {
+                    fprintf(out, "\tpush r31\n\tpush r30\n\tpush r30\n");
+                }
                 if (base != AVR_Z) fprintf(out, "\tmovw r30, r%u\n", avr_lo_reg(base));
                 if (disp != 0) emit_add_imm_high_inplace(out, AVR_Z, (uint16_t)disp, 2u);
                 fprintf(out, "\tpop r0\n");
@@ -440,6 +462,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 } else {
                     fprintf(out, "\tst Z+, r0\n\tpop r0\n\tst Z, r0\n");
                 }
+                fprintf(out, "\tpop r30\n\tpop r31\n");
             }
             return;
         }
@@ -980,15 +1003,18 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
 
         case MI_AVR_ATOMIC_LD: {
             MPReg d = ins->ops[0].u.preg, ptr = ins->ops[1].u.preg;
+            bool save_z = (ptr != AVR_Z && d != AVR_Z);
             fprintf(out, "\tin r0, 0x3f\n\tpush r0\n\tcli\n");
+            if (save_z) fprintf(out, "\tpush r31\n\tpush r30\n");
             if (ptr != AVR_Z) fprintf(out, "\tmovw r30, r%u\n", avr_lo_reg(ptr));
             if (ins->width == 1u) {
                 fprintf(out, "\tld r%u, Z\n", avr_lo_reg(d));
             } else if (d == AVR_Z) {
-                fprintf(out, "\tld r0, Z+\n\tld r31, Z\n\tmov r30, r0\n");
+                fprintf(out, "\tld r0, Z\n\tldd r31, Z+1\n\tmov r30, r0\n");
             } else {
-                fprintf(out, "\tld r%u, Z+\n\tld r%u, Z\n", avr_lo_reg(d), avr_hi_reg(d));
+                fprintf(out, "\tld r%u, Z\n\tldd r%u, Z+1\n", avr_lo_reg(d), avr_hi_reg(d));
             }
+            if (save_z) fprintf(out, "\tpop r30\n\tpop r31\n");
             fprintf(out, "\tpop r0\n\tout 0x3f, r0\n");
             return;
         }
@@ -996,14 +1022,20 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         case MI_AVR_ATOMIC_ST: {
             MPReg val = ins->ops[0].u.preg, ptr = ins->ops[1].u.preg;
             fprintf(out, "\tin r0, 0x3f\n\tpush r0\n\tcli\n");
-            if (val != AVR_Z) {
-                if (ptr != AVR_Z) fprintf(out, "\tmovw r30, r%u\n", avr_lo_reg(ptr));
+            if (ptr == AVR_Z) {
                 if (ins->width == 1u) fprintf(out, "\tst Z, r%u\n", avr_lo_reg(val));
-                else                  fprintf(out, "\tst Z+, r%u\n\tst Z, r%u\n", avr_lo_reg(val), avr_hi_reg(val));
+                else                  fprintf(out, "\tst Z, r%u\n\tstd Z+1, r%u\n", avr_lo_reg(val), avr_hi_reg(val));
+            } else if (val != AVR_Z) {
+                fprintf(out, "\tpush r31\n\tpush r30\n\tmovw r30, r%u\n", avr_lo_reg(ptr));
+                if (ins->width == 1u) fprintf(out, "\tst Z, r%u\n", avr_lo_reg(val));
+                else                  fprintf(out, "\tst Z, r%u\n\tstd Z+1, r%u\n", avr_lo_reg(val), avr_hi_reg(val));
+                fprintf(out, "\tpop r30\n\tpop r31\n");
             } else {
+                fprintf(out, "\tpush r27\n\tpush r26\n");
                 if (ptr != AVR_X) fprintf(out, "\tmovw r26, r%u\n", avr_lo_reg(ptr));
                 if (ins->width == 1u) fprintf(out, "\tst X, r30\n");
                 else                  fprintf(out, "\tst X+, r30\n\tst X, r31\n");
+                fprintf(out, "\tpop r26\n\tpop r27\n");
             }
             fprintf(out, "\tpop r0\n\tout 0x3f, r0\n");
             return;
@@ -1045,8 +1077,26 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 case PIR_RMW_XCHG:
                     fprintf(out, "\tmovw r26, r%u\n", avr_lo_reg(val));
                     break;
-                case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
-                case PIR_RMW_MAX_S: case PIR_RMW_MAX_U: break;
+                case PIR_RMW_NAND:
+                    fprintf(out, "\tand r26, r%u\n\tcom r26\n", avr_lo_reg(val));
+                    if (w == 2u) fprintf(out, "\tand r27, r%u\n\tcom r27\n", avr_hi_reg(val));
+                    break;
+                case PIR_RMW_MIN_S:
+                case PIR_RMW_MAX_S:
+                case PIR_RMW_MIN_U:
+                case PIR_RMW_MAX_U: {
+                    uint32_t l_keep = ctx->local_lbl_seq++;
+                    const char *br_keep = ((PirRmwOp)ins->aux_id == PIR_RMW_MIN_S) ? "brlt"
+                                        : ((PirRmwOp)ins->aux_id == PIR_RMW_MAX_S) ? "brge"
+                                        : ((PirRmwOp)ins->aux_id == PIR_RMW_MIN_U) ? "brlo" : "brsh";
+                    fprintf(out, "\tcp r26, r%u\n", avr_lo_reg(val));
+                    if (w == 2u) fprintf(out, "\tcpc r27, r%u\n", avr_hi_reg(val));
+                    fprintf(out, "\t%s %srmw_%u\n", br_keep, lp, l_keep);
+                    if (w == 1u) fprintf(out, "\tmov r26, r%u\n", avr_lo_reg(val));
+                    else         fprintf(out, "\tmovw r26, r%u\n", avr_lo_reg(val));
+                    fprintf(out, "%srmw_%u:\n", lp, l_keep);
+                    break;
+                }
             }
             fprintf(out, "\tmovw r30, r%u\n", avr_lo_reg(ptr));
             if (w == 1u) fprintf(out, "\tst Z, r26\n");
@@ -1190,7 +1240,7 @@ static uint32_t avr_estimate_inst_words(const MInst *ins) {
                 uint32_t base_c = (ins->ops[1].u.preg == AVR_Y || ins->ops[1].u.preg == AVR_Z) ? 0u : 1u;
                 return base_c + w;
             }
-            return 10u;
+            return 14u;
         }
         case MI_AVR_PUSH:        return 2u;
         case MI_AVR_POP:         return 2u;
@@ -1224,11 +1274,11 @@ static uint32_t avr_estimate_inst_words(const MInst *ins) {
         case MI_AVR_ADD_CY:      return 5u;
         case MI_AVR_ZEXT8:       return 2u;
         case MI_AVR_SEXT8:       return 4u;
-        case MI_AVR_CMP_SET:     return (ins->ops[2].kind == MOP_PREG) ? 7u : 10u;
+        case MI_AVR_CMP_SET:     return (ins->ops[2].kind == MOP_PREG) ? 7u : 12u;
         case MI_AVR_SELECT:      return 6u;
-        case MI_AVR_ATOMIC_LD:   return 9u;
-        case MI_AVR_ATOMIC_ST:   return 9u;
-        case MI_AVR_ATOMIC_RMW:  return 16u;
+        case MI_AVR_ATOMIC_LD:   return 13u;
+        case MI_AVR_ATOMIC_ST:   return 13u;
+        case MI_AVR_ATOMIC_RMW:  return 18u;
         case MI_AVR_ATOMIC_CAS:  return 19u;
         case MI_AVR_JMP:         return 2u;
         case MI_AVR_BR_NZ:
@@ -1236,10 +1286,10 @@ static uint32_t avr_estimate_inst_words(const MInst *ins) {
         case MI_AVR_BR_CMP:
             if (ins->ops[1].kind == MOP_PREG) return 5u;
             if ((uint16_t)ins->ops[1].u.imm == 0u) return 5u;
-            return 9u;
+            return 10u;
         case MI_AVR_CALL:        return 2u;
         case MI_AVR_ICALL:       return 2u;
-        case MI_AVR_SWITCH_TBL:  return 20u;
+        case MI_AVR_SWITCH_TBL:  return 22u;
         case MI_AVR_RET:         return 1u;
         case MI_AVR_TRAP:        return 2u;
         default:                 return 8u;
@@ -1349,6 +1399,7 @@ static bool avr_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
                         MPReg ca   = i2->ops[2].u.preg,  cb   = i2->ops[3].u.preg;
                         if (h0_2 == h0 && d_hi == h0 &&
                             ca == d_lo && (cb == a_lo || cb == b_lo) && cb != d_lo &&
+                            h0 != ca && h0 != cb &&
                             d_lo != a_hi && d_lo != b_hi && d_hi != d_lo) {
                             MPReg rhs_lo = (d_lo == b_lo) ? a_lo : b_lo;
                             if (d_lo != a_lo && d_lo != b_lo) {
@@ -1374,7 +1425,9 @@ static bool avr_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
                         MPReg d_hi = i2->ops[0].u.preg,  h0_2 = i2->ops[1].u.preg;
                         MPReg ca   = i2->ops[2].u.preg,  cb   = i2->ops[3].u.preg;
                         if (h0_2 == h0 && d_hi == h0 &&
-                            ca == a_lo && cb == b_lo && a_lo != b_lo && d_lo != b_lo &&
+                            ca == a_lo && cb == b_lo && a_lo != b_lo &&
+                            d_lo != a_lo && d_lo != b_lo &&
+                            h0 != a_lo && h0 != b_lo &&
                             d_lo != a_hi && d_lo != b_hi && d_hi != d_lo &&
                             (d_hi != b_hi || d_hi == a_hi)) {
                             if (d_lo != a_lo) {

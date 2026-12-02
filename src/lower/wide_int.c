@@ -490,7 +490,7 @@ static PirValueId split_wide_signature(PirModule *mod, const PirTargetSpec *targ
     PirType thalf = pir_type_scalar(spec->half_sc);
     PirType tptr  = pir_type_scalar(PIR_SCALAR_PTR);
     PirType tvoid = pir_type_scalar(PIR_SCALAR_VOID);
-    bool swap_be  = (spec->kind != WIDE_KIND_I128) && target->is_big_endian;
+    bool swap_be  = target->is_big_endian;
     bool is_c     = (cc == PIR_CC_C);
 
     PIR_VEC(PirParamDecl) np = {0};
@@ -1174,7 +1174,7 @@ static bool emit_div_rem_wide(WideCtx *ctx, const PirInst *copy,
         bool b_zext = (inf1 & WIDE_INFO_ZEXT) != 0u;
         if (a_zext && b_zext) {
             PirOpcode op16 = is_rem ? PIR_OP_REM_U : PIR_OP_DIV_U;
-            w_bin(ctx, op16, th, copy->flags, alo, blo, rlo);
+            w_bin(ctx, op16, th, copy->flags & ~(uint32_t)PIR_FLAG_WRAP, alo, blo, rlo);
             w_un(ctx, PIR_OP_CONST, th, pir_op_imm_i(0u, false, th), rhi);
             return true;
         }
@@ -1241,6 +1241,8 @@ static bool emit_div_rem_wide(WideCtx *ctx, const PirInst *copy,
     ctx->fn = &ctx->mod->funcs.data[ctx->fi]; /* Re-fetch after potential realloc */
 
     PirValueId obuf = w_alloca(ctx, "div_out", ctx->spec->wide_bytes, ctx->def_al);
+    /* __pir_*ti3 runtime/interpreter helpers take explicit (out, alo, ahi, blo, bhi)
+     * parameters on all targets; __divdi3/__divsi3 take native endianness pairs. */
     bool swap_be = (ctx->spec->kind != WIDE_KIND_I128) && ctx->target->is_big_endian;
     PirInst hc = pir_make_inst(PIR_OP_CALL, ctx->tvoid, ctx->ln, ctx->lc);
     hc.flags         = PIR_FLAG_NOUNWIND;
@@ -1810,7 +1812,7 @@ static bool legalize_wide_func(PirModule *mod, const PirTargetSpec *target,
     ctx.idx_ty        = idx_ty;
     ctx.def_al        = def_al;
 
-    bool swap_call_be = (spec->kind != WIDE_KIND_I128) && target->is_big_endian;
+    bool swap_call_be = target->is_big_endian;
     uint32_t call_out_al = (spec->kind == WIDE_KIND_I128) ? 16u : def_al;
     bool ok = true;
 

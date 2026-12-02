@@ -1187,17 +1187,24 @@ void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
         }
     }
 
+    /* f16 is always legalized to i16 and passed in GP registers, never FP save area. */
+    bool is_hw_fp = (out->load_ty.kind == PIR_TYPE_SCALAR &&
+                     (out->load_ty.u.scalar == PIR_SCALAR_F32 ||
+                      out->load_ty.u.scalar == PIR_SCALAR_F64));
     out->is_hfa = (is_aapcs64_lin && is_buf && !out->is_indirect &&
                    out->abi_valid && out->abi.kind == PIR_ABI_DIRECT && out->abi.fp_used > 0u);
     out->is_fp  = out->is_hfa ||
                   (target->arch == PIR_ARCH_S390X && is_buf && !out->is_indirect &&
                    out->abi_valid && out->abi.kind == PIR_ABI_DIRECT && out->abi.fp_used > 0u) ||
                   (!is_buf && !out->is_indirect &&
-                   (pir_type_is_float(out->load_ty) || out->load_ty.kind == PIR_TYPE_VECTOR));
+                   (is_hw_fp || out->load_ty.kind == PIR_TYPE_VECTOR));
 
+    bool is_win64_a64_v128 = (target->arch == PIR_ARCH_ARM64 && target->os == PIR_OS_WINDOWS &&
+                              out->load_ty.kind == PIR_TYPE_VECTOR &&
+                              pir_vec_bits(out->load_ty.u.vec) == 128u);
     out->split_vec = (!is_buf && out->load_ty.kind == PIR_TYPE_VECTOR &&
                       pir_vec_bits(out->load_ty.u.vec) > target->caps.max_simd_bits &&
-                      !out->is_indirect && !out->force_mem);
+                      !out->is_indirect && !out->force_mem && !is_win64_a64_v128);
 
     uint64_t slot_sz = (target->ptr_bytes == 2u) ? 2u : (target->ptr_bytes == 4u) ? 4u : 8u;
     if (target->arch == PIR_ARCH_AVR && is_buf && !out->is_indirect) {

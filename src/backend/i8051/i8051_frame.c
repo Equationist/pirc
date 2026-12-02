@@ -210,6 +210,7 @@ static void i8051_peephole_block(const MFunc *mf, MBlock *blk, uint16_t live_out
                 ins->ops[0].u.preg == nxt->ops[0].u.preg &&
                 ins->ops[0].u.preg == nxt->ops[1].u.preg) {
                 int16_t sum = (int16_t)((uint16_t)ins->ops[2].u.imm + (uint16_t)nxt->ops[2].u.imm);
+                if (ins->width == 1u) sum = (int16_t)(uint8_t)sum;
                 if (sum == 0) {
                     if (ins->ops[0].u.preg == ins->ops[1].u.preg) {
                         ins->op = MI_NOP;
@@ -632,8 +633,9 @@ bool pir_i8051_frame_lower(MFunc *mf, PirDiag *diag) {
     uint16_t *live_in  = (uint16_t *)calloc(nb, sizeof(uint16_t));
     uint16_t *live_out = (uint16_t *)calloc(nb, sizeof(uint16_t));
     if (!live_in || !live_out) abort();
-    for (uint32_t pass = 0u; pass < 32u; ++pass) {
-        bool changed = false;
+    bool changed = true;
+    while (changed) {
+        changed = false;
         for (uint32_t b = nb; b-- > 0u; ) {
             const MBlock *blk = &mf->blocks.data[b];
             uint16_t lo = 0u;
@@ -653,7 +655,6 @@ bool pir_i8051_frame_lower(MFunc *mf, PirDiag *diag) {
                 changed = true;
             }
         }
-        if (!changed) break;
     }
     for (uint32_t b = 0u; b < nb; ++b) {
         i8051_peephole_block(mf, &mf->blocks.data[b], live_out[b]);

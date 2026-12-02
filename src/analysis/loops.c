@@ -101,10 +101,15 @@ PirBlockId pir_loop_ensure_preheader(PirModule *mod, PirFunction *fn,
     }
     if (out_cnt == 0u) return PIR_INVALID_ID;
 
-    /* Reuse existing outside predecessor if it has a single successor (h). */
+    /* Reuse existing outside predecessor only if it ends in an unconditional JMP to h
+     * (cfg->succs deduplicates multi-edge br/switch targets that may pass different args). */
     if (out_cnt == 1u && cfg->succs[single_out].len == 1u) {
-        loop->preheader = single_out;
-        return single_out;
+        const PirBlock *sblk = &fn->blocks.data[single_out];
+        if (sblk->insts.len > 0u &&
+            fn->insts.data[sblk->insts.data[sblk->insts.len - 1u]].op == PIR_OP_JMP) {
+            loop->preheader = single_out;
+            return single_out;
+        }
     }
 
     /* Insert a dedicated preheader block forwarding header's block parameters. */

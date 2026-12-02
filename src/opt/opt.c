@@ -256,6 +256,55 @@ uint32_t pir_inst_effects(const PirModule *mod, const PirFunction *fn, const Pir
     return eff;
 }
 
+PirStdlibMemKind pir_call_stdlib_mem_kind(const PirModule *mod, const PirInst *ins) {
+    if (!mod || !ins || ins->op != PIR_OP_CALL || ins->operand_count != 4u ||
+        ins->sig_id != PIR_INVALID_ID || ins->results[1] != PIR_INVALID_ID) {
+        return PIR_STDLIB_MEM_NONE;
+    }
+    if (ins->operands[0].kind != PIR_OPER_SYM || !ins->operands[0].u.sym.is_func ||
+        ins->operands[0].u.sym.offset != 0 || ins->operands[0].u.sym.id >= mod->funcs.len) {
+        return PIR_STDLIB_MEM_NONE;
+    }
+    const PirFunction *callee = &mod->funcs.data[ins->operands[0].u.sym.id];
+    if (callee->is_defined || callee->is_weak_extern || callee->cc != PIR_CC_C ||
+        callee->is_variadic || callee->param_count != 3u || !callee->name ||
+        callee->cabi_ret.kind != PIR_CABI_RET_NONE ||
+        (callee->attrs & PIR_FATTR_RETURNS_TWICE) != 0u) {
+        return PIR_STDLIB_MEM_NONE;
+    }
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        if (callee->params[i].abi_kind != PIR_PARAM_NORMAL) return PIR_STDLIB_MEM_NONE;
+    }
+    PirType ptr_ty = pir_type_scalar(PIR_SCALAR_PTR);
+    if (!pir_type_eq(callee->params[0].type, ptr_ty) ||
+        pir_scalar_int_bits(callee->params[2].type) == 0u) {
+        return PIR_STDLIB_MEM_NONE;
+    }
+    uint32_t ret_cnt = pir_fn_ret_count(callee);
+    if (strcmp(callee->name, "memcpy") == 0 || strcmp(callee->name, "memmove") == 0) {
+        if (pir_type_eq(callee->params[1].type, ptr_ty) &&
+            (ret_cnt == 0u || (ret_cnt == 1u && pir_type_eq(callee->ret_type, ptr_ty)))) {
+            return (callee->name[3] == 'c') ? PIR_STDLIB_MEM_MEMCPY : PIR_STDLIB_MEM_MEMMOVE;
+        }
+        return PIR_STDLIB_MEM_NONE;
+    }
+    if (strcmp(callee->name, "memset") == 0) {
+        if (pir_scalar_int_bits(callee->params[1].type) > 0u &&
+            (ret_cnt == 0u || (ret_cnt == 1u && pir_type_eq(callee->ret_type, ptr_ty)))) {
+            return PIR_STDLIB_MEM_MEMSET;
+        }
+        return PIR_STDLIB_MEM_NONE;
+    }
+    if (strcmp(callee->name, "memcmp") == 0) {
+        if (pir_type_eq(callee->params[1].type, ptr_ty) &&
+            ret_cnt == 1u && pir_type_eq(callee->ret_type, pir_type_scalar(PIR_SCALAR_I32))) {
+            return PIR_STDLIB_MEM_MEMCMP;
+        }
+        return PIR_STDLIB_MEM_NONE;
+    }
+    return PIR_STDLIB_MEM_NONE;
+}
+
 bool pir_is_returns_twice_name(const char *cn) {
     if (!cn) return false;
     return strcmp(cn, "__pir_setjmp") == 0 || strcmp(cn, "setjmp") == 0 ||

@@ -602,13 +602,16 @@ static void emit_inst(FILE *out, Pic16AsmCtx *ctx, const PirTargetSpec *target,
         case MI_AVR_SYM_ADDR: {
             MPReg d = ins->ops[0].u.preg;
             const MOperand *sym = &ins->ops[1];
+            int64_t off = sym->u.sym.offset;
             fputs("\tMOVLW lo(", out);
             pir_asm_emit_sym(out, target, sym->u.sym.name, NULL, pic16_needs_sym_quote);
-            if (sym->u.sym.offset != 0) fprintf(out, " + %" PRId64, sym->u.sym.offset);
+            if (off > 0)      fprintf(out, " + %" PRId64, off);
+            else if (off < 0) fprintf(out, " - %" PRIu64, (uint64_t)0u - (uint64_t)off);
             fprintf(out, ")\n\tMOVWF %s\n", rlo(d));
             fputs("\tMOVLW hi(", out);
             pir_asm_emit_sym(out, target, sym->u.sym.name, NULL, pic16_needs_sym_quote);
-            if (sym->u.sym.offset != 0) fprintf(out, " + %" PRId64, sym->u.sym.offset);
+            if (off > 0)      fprintf(out, " + %" PRId64, off);
+            else if (off < 0) fprintf(out, " - %" PRIu64, (uint64_t)0u - (uint64_t)off);
             fprintf(out, ")\n\tMOVWF %s\n", rhi(d));
             return;
         }
@@ -1064,12 +1067,29 @@ static bool pic16_emit_func(PirCodeEmitter *em, const PirModule *mod, const MFun
             only = (int32_t)j;
         }
         if (only >= 0 && blk->insts.data[only].op == MI_AVR_JMP) {
-            redir[b] = blk->insts.data[only].ops[0].u.block_id;
+            uint32_t dst = blk->insts.data[only].ops[0].u.block_id;
+            if (dst < nb && dst != b) redir[b] = dst;
         }
     }
+    /* Break any empty-JMP cycle by pinning one canonical representative per cycle. */
+    uint32_t *vis = nb ? (uint32_t *)calloc(nb, sizeof(uint32_t)) : NULL;
+    if (nb && !vis) abort();
+    for (uint32_t b = 1u; b < nb; ++b) {
+        uint32_t cur = b;
+        while (redir[cur] != cur) {
+            if (vis[cur] == b) {
+                redir[cur] = cur;
+                break;
+            }
+            if (vis[cur] != 0u) break;
+            vis[cur] = b;
+            cur = redir[cur];
+        }
+    }
+    free(vis);
     for (uint32_t b = 0u; b < nb; ++b) {
         uint32_t cur = redir[b];
-        for (uint32_t hop = 0u; hop < nb && redir[cur] != cur; ++hop) cur = redir[cur];
+        while (redir[cur] != cur) cur = redir[cur];
         redir[b] = cur;
     }
     ctx->blk_redir = redir;

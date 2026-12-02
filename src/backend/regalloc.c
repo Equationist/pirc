@@ -1994,6 +1994,15 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
         if (is_callee_saved_gp(desc, s1)) mf->used_callee_gp_mask |= (1u << mreg_num(s1));
         t2_reload_vreg_to(out, mf, remat_ok, remat_inst, v_a, s0, loc);
         t2_reload_vreg_to(out, mf, remat_ok, remat_inst, v_b, s1, loc);
+        if (ins->op == MI_T2_MLA && ins->aux_id == 1u) {
+            /* smlabb multiplies sign-extended low 16 bits of a and b, ignoring upper 16 bits. */
+            MInst ea = minst_make_2(MI_T2_EXT, 2u, loc, mop_preg_def(s0), mop_preg_use(s0));
+            ea.is_signed = true;
+            PIR_VEC_PUSH(out, ea);
+            MInst eb = minst_make_2(MI_T2_EXT, 2u, loc, mop_preg_def(s1), mop_preg_use(s1));
+            eb.is_signed = true;
+            PIR_VEC_PUSH(out, eb);
+        }
         PIR_VEC_PUSH(out, minst_make_3(MI_T2_MUL, 4u, loc,
             mop_preg_def(s0), mop_preg_use(s0), mop_preg_use(s1)));
         t2_reload_vreg_to(out, mf, remat_ok, remat_inst, v_acc, s1, loc);

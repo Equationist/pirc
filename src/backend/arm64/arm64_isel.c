@@ -525,9 +525,18 @@ static bool is_arm64_bitmask_imm(uint64_t val, uint8_t w) {
     return (isum & (isum - 1u)) == 0u;
 }
 
+static uint64_t mask_scalar_u64(PirType ty, uint64_t v) {
+    if (ty.kind == PIR_TYPE_SCALAR) {
+        if (ty.u.scalar == PIR_SCALAR_I8)  return v & 0xFFULL;
+        if (ty.u.scalar == PIR_SCALAR_I16) return v & 0xFFFFULL;
+        if (ty.u.scalar == PIR_SCALAR_I32) return v & 0xFFFFFFFFULL;
+    }
+    return v;
+}
+
 static bool eval_const_int_op(const PirFunction *fn, const PirOperand *op, uint64_t *out) {
     if (op->kind == PIR_OPER_IMM_INT) {
-        *out = pir_isel_eval_imm_u64(op);
+        *out = mask_scalar_u64(op->type, pir_isel_eval_imm_u64(op));
         return true;
     }
     if (op->kind == PIR_OPER_VAL && op->u.val < fn->values.len) {
@@ -536,11 +545,13 @@ static bool eval_const_int_op(const PirFunction *fn, const PirOperand *op, uint6
             const PirInst *d = &fn->insts.data[did];
             if (d->op == PIR_OP_CONST && d->operand_count == 1u &&
                 d->operands[0].kind == PIR_OPER_IMM_INT) {
-                *out = pir_isel_eval_imm_u64(&d->operands[0]);
+                *out = mask_scalar_u64(d->ty, pir_isel_eval_imm_u64(&d->operands[0]));
                 return true;
             }
             if (d->op == PIR_OP_INTTOPTR && d->operand_count == 1u) {
-                return eval_const_int_op(fn, &d->operands[0], out);
+                if (!eval_const_int_op(fn, &d->operands[0], out)) return false;
+                *out = mask_scalar_u64(d->operands[0].type, *out);
+                return true;
             }
         }
     }
@@ -2583,13 +2594,19 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
         case PIR_OP_ADDRSPACECAST: {
             uint64_t cv = 0u;
             if (inst->op == PIR_OP_INTTOPTR && eval_const_int_op(c->fn, &inst->operands[0], &cv)) {
+                cv = mask_scalar_u64(inst->operands[0].type, cv);
                 emit_imm_gp(c, dst0, cv, 8u, loc);
                 return true;
             }
             MVReg src = mat_op(c, &inst->operands[0], loc);
-            uint8_t sw = pir_type_vreg_bytes(inst->operands[0].type);
+            PirType sty = inst->operands[0].type;
+            uint8_t sw = pir_type_vreg_bytes(sty);
             if (sw == 8u) {
                 emit(c, minst_make_2(MI_COPY, 8u, loc, mop_vreg_def(dst0), mop_vreg_use(src)));
+            } else if (inst->op == PIR_OP_INTTOPTR && sty.kind == PIR_TYPE_SCALAR &&
+                       (sty.u.scalar == PIR_SCALAR_I8 || sty.u.scalar == PIR_SCALAR_I16)) {
+                MVReg z = normalize_int(c, src, sty, false, loc);
+                emit(c, minst_make_2(MI_A64_MOV_RR, 4u, loc, mop_vreg_def(dst0), mop_vreg_use(z)));
             } else {
                 emit(c, minst_make_2(MI_A64_MOV_RR, sw, loc, mop_vreg_def(dst0), mop_vreg_use(src)));
             }
@@ -3206,7 +3223,7 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                     emit(c, minst_make_2(MI_COPY, rws[k], loc, mop_preg_def(rregs[k]), mop_vreg_use(rvs[k])));
                 }
                 MInst r = minst_make(MI_A64_RET, (nret == 1u) ? rws[0] : 8u, loc);
-                r.op_count = (uint8_t)(nret <= 8u ? nret : 8u);
+                r.op_count = (uint8_t)(nret <= MINST_MAX_OPS ? nret : MINST_MAX_OPS);
                 for (uint32_t k = 0u; k < r.op_count; ++k) {
                     r.ops[k] = mop_preg_use(rregs[k]);
                 }

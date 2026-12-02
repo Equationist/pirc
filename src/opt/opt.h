@@ -42,10 +42,20 @@ enum {
     PIR_EFF_HAS_UB_FLAG    = 1u << 7  /* Carries [trap*]/[unsafe*]/[nonzero] semantics */
 };
 
+/* Recognized standard C library memory functions (external cc "c", exact signature) */
+typedef enum {
+    PIR_STDLIB_MEM_NONE = 0,
+    PIR_STDLIB_MEM_MEMCPY,
+    PIR_STDLIB_MEM_MEMMOVE,
+    PIR_STDLIB_MEM_MEMSET,
+    PIR_STDLIB_MEM_MEMCMP
+} PirStdlibMemKind;
+
 /* Shared optimizer predicates & utilities */
-bool       pir_op_is_tls_sym(const PirModule *mod, const PirOperand *op);
-uint32_t   pir_inst_effects(const PirModule *mod, const PirFunction *fn, const PirInst *ins);
-bool       pir_is_returns_twice_name(const char *name);
+bool             pir_op_is_tls_sym(const PirModule *mod, const PirOperand *op);
+uint32_t         pir_inst_effects(const PirModule *mod, const PirFunction *fn, const PirInst *ins);
+PirStdlibMemKind pir_call_stdlib_mem_kind(const PirModule *mod, const PirInst *ins);
+bool             pir_is_returns_twice_name(const char *name);
 bool       pir_call_is_returns_twice(const PirModule *mod, const PirInst *ins);
 bool       pir_fn_has_returns_twice(const PirModule *mod, const PirFunction *fn);
 bool       pir_operand_is_proven_bool_i8(const PirFunction *fn, PirOperand op);

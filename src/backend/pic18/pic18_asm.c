@@ -732,13 +732,16 @@ static void emit_inst(FILE *out, Pic18AsmCtx *ctx, const PirTargetSpec *target,
         case MI_AVR_SYM_ADDR: {
             MPReg d = ins->ops[0].u.preg;
             const MOperand *sym = &ins->ops[1];
+            int64_t off = sym->u.sym.offset;
             fputs("\tMOVLW lo(", out);
             pir_asm_emit_sym(out, target, sym->u.sym.name, NULL, pic18_needs_sym_quote);
-            if (sym->u.sym.offset != 0) fprintf(out, " + %" PRId64, sym->u.sym.offset);
+            if (off > 0)      fprintf(out, " + %" PRId64, off);
+            else if (off < 0) fprintf(out, " - %" PRIu64, (uint64_t)0u - (uint64_t)off);
             fprintf(out, ")\n\tMOVWF %s\n", rlo(d));
             fputs("\tMOVLW hi(", out);
             pir_asm_emit_sym(out, target, sym->u.sym.name, NULL, pic18_needs_sym_quote);
-            if (sym->u.sym.offset != 0) fprintf(out, " + %" PRId64, sym->u.sym.offset);
+            if (off > 0)      fprintf(out, " + %" PRId64, off);
+            else if (off < 0) fprintf(out, " - %" PRIu64, (uint64_t)0u - (uint64_t)off);
             fprintf(out, ")\n\tMOVWF %s\n", rhi(d));
             return;
         }
@@ -1181,6 +1184,58 @@ static bool pic18_emit_header(PirCodeEmitter *em, const PirModule *mod, const Pi
     return true;
 }
 
+static uint32_t pic18_est_inst_words(const MInst *ins) {
+    switch ((unsigned)ins->op) {
+        case MI_NOP:             return 0u;
+        case MI_AVR_RET:
+        case MI_AVR_TRAP:        return 1u;
+        case MI_AVR_JMP:
+        case MI_AVR_CALL:        return 2u;
+        case MI_AVR_LI:
+        case MI_AVR_MOV:
+        case MI_COPY:
+        case MI_AVR_SYM_ADDR:
+        case MI_AVR_IN_SP:
+        case MI_AVR_OUT_SP:
+        case MI_AVR_POP:
+        case MI_AVR_ZEXT8:
+        case MI_AVR_SEXT8:       return 4u;
+        case MI_AVR_PUSH:        return 5u;
+        case MI_AVR_ICALL:
+        case MI_AVR_ADJ_SP:      return 6u;
+        case MI_AVR_ADD:
+        case MI_AVR_SUB:
+        case MI_AVR_ADDI:
+        case MI_AVR_AND:
+        case MI_AVR_OR:
+        case MI_AVR_XOR:
+        case MI_AVR_ANDI:
+        case MI_AVR_ORI:
+        case MI_AVR_XORI:
+        case MI_AVR_BR_NZ:
+        case MI_AVR_BR_Z:        return 8u;
+        case MI_AVR_LD:
+        case MI_AVR_ST:
+        case MI_AVR_ATOMIC_LD:
+        case MI_AVR_ATOMIC_ST:   return 12u;
+        case MI_AVR_SELECT:      return 14u;
+        case MI_AVR_BR_CMP:      return 16u;
+        case MI_AVR_CMP_SET:
+        case MI_AVR_SHL:
+        case MI_AVR_SHR:
+        case MI_AVR_SAR:
+        case MI_AVR_SWITCH_TBL:  return 24u;
+        case MI_AVR_SHLI:
+        case MI_AVR_SHRI:
+        case MI_AVR_SARI:        return 26u;
+        case MI_AVR_MUL:         return 32u;
+        case MI_AVR_MUL_WIDE:
+        case MI_AVR_ATOMIC_RMW:  return 48u;
+        case MI_AVR_ATOMIC_CAS:  return 56u;
+        default:                 return 16u;
+    }
+}
+
 static bool pic18_emit_func(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     Pic18AsmCtx *ctx = (Pic18AsmCtx *)em->ctx;
     FILE *out = ctx->base.out;
@@ -1208,24 +1263,44 @@ static bool pic18_emit_func(PirCodeEmitter *em, const PirModule *mod, const MFun
             only = (int32_t)j;
         }
         if (only >= 0 && blk->insts.data[only].op == MI_AVR_JMP) {
-            redir[b] = blk->insts.data[only].ops[0].u.block_id;
+            uint32_t dst = blk->insts.data[only].ops[0].u.block_id;
+            if (dst < nb && dst != b) redir[b] = dst;
         }
     }
+    /* Break any empty-JMP cycle by pinning one canonical representative per cycle. */
+    uint32_t *vis = nb ? (uint32_t *)calloc(nb, sizeof(uint32_t)) : NULL;
+    if (nb && !vis) abort();
+    for (uint32_t b = 1u; b < nb; ++b) {
+        uint32_t cur = b;
+        while (redir[cur] != cur) {
+            if (vis[cur] == b) {
+                redir[cur] = cur;
+                break;
+            }
+            if (vis[cur] != 0u) break;
+            vis[cur] = b;
+            cur = redir[cur];
+        }
+    }
+    free(vis);
     for (uint32_t b = 0u; b < nb; ++b) {
         uint32_t cur = redir[b];
-        for (uint32_t hop = 0u; hop < nb && redir[cur] != cur; ++hop) cur = redir[cur];
+        while (redir[cur] != cur) cur = redir[cur];
         redir[b] = cur;
     }
     ctx->blk_redir = redir;
 
-    /* Estimate total MIR instructions to choose safe 1-word Bcc (+/-128w) & BRA (+/-1024w). */
-    uint32_t total_mir = 0u;
+    /* Estimate upper-bound emitted words to choose safe 1-word Bcc (+/-128w) & BRA (+/-1024w). */
+    uint32_t total_words = 0u;
     for (uint32_t b = 0u; b < nb; ++b) {
         if (b > 0u && redir[b] != b) continue;
-        total_mir += mf->blocks.data[b].insts.len;
+        const MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            total_words += pic18_est_inst_words(&blk->insts.data[j]);
+        }
     }
-    ctx->use_short_br = (total_mir <= 35u);
-    ctx->use_bra      = (total_mir <= 220u);
+    ctx->use_short_br = (total_words <= 116u);
+    ctx->use_bra      = (total_words <= 960u);
 
     for (uint32_t b = 0u; b < nb; ++b) {
         if (b > 0u && redir[b] != b) continue;

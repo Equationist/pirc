@@ -284,8 +284,9 @@ bool pir_abi_aapcs64_param(const PirModule *mod, const PirTargetSpec *target,
     out->regs[0]   = pd->type;
     if (pd->type.kind == PIR_TYPE_SCALAR && pd->type.u.scalar == PIR_SCALAR_I128) {
         /* Linux AAPCS64 requires even GP register pairing (x0:x1, x2:x3, ...);
-         * Darwin ARM64 does NOT insert odd-register padding. */
-        if (target->os != PIR_OS_MACOS && (st->gp_used & 1u) != 0u && st->gp_used < 8u) {
+         * Darwin ARM64 and Windows ARM64 do NOT insert odd-register padding. */
+        if (target->os != PIR_OS_MACOS && target->os != PIR_OS_WINDOWS &&
+            (st->gp_used & 1u) != 0u && st->gp_used < 8u) {
             out->pad_gp_before++;
             st->gp_used++;
         }
@@ -315,7 +316,8 @@ bool pir_abi_aapcs64_param(const PirModule *mod, const PirTargetSpec *target,
         out->fp_used = vfp;
         if (vgp > 0u) st->gp_used = (st->gp_used + vgp < 8u) ? (st->gp_used + vgp) : 8u;
         if (vfp > 0u) st->fp_used = (st->fp_used + vfp < 8u) ? (st->fp_used + vfp) : 8u;
-    } else if (pir_type_is_float(pd->type)) {
+    } else if (pd->type.kind == PIR_TYPE_SCALAR &&
+               (pd->type.u.scalar == PIR_SCALAR_F32 || pd->type.u.scalar == PIR_SCALAR_F64)) {
         out->fp_used = 1u;
         if (st->fp_used < 8u) st->fp_used++;
     } else {

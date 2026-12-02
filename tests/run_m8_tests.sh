@@ -208,5 +208,19 @@ else
     FAIL=$((FAIL + 1))
 fi
 
+cc -arch x86_64 -mavx2 -O2 -c tests/c_abi_conformance/09_avx2_stack_arg_align/c_side.c -o "$TMP_DIR/avx2_align_c.o"
+for opt in -O0 -O2; do
+    "$BIN" --target=x86_64-apple-darwin --caps=avx2 "$opt" -S \
+        tests/c_abi_conformance/09_avx2_stack_arg_align/pir_side.pir -o "$TMP_DIR/avx2_align_${opt#-}.s"
+    cc -arch x86_64 -mavx2 -O2 "$TMP_DIR/avx2_align_${opt#-}.s" "$TMP_DIR/avx2_align_c.o" -o "$TMP_DIR/avx2_align_${opt#-}.exe"
+    if arch -x86_64 "$TMP_DIR/avx2_align_${opt#-}.exe"; then
+        echo "  AVX2 v256 stack arg 32B align ($opt) PASS (exit=0)"
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL: AVX2 v256 stack arg 32B align ($opt) failed"
+        FAIL=$((FAIL + 1))
+    fi
+done
+
 echo "[M8 gate] Summary: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

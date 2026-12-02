@@ -59,6 +59,24 @@ export func @pir_take_s6(%k: i16, %s: byval(@S6)) -> i16 cc "c" nounwind {
     ret %s2
 }
 
+export func @pir_fshr_cs(%a: i16, %b: i16, %c: i16, %d: i16, %e: i16, %f: i16, %g: i16, %h: i16, %i: i16, %j: i16) -> i16 cc "c" nounwind noinline {
+.entry:
+    %sh1 = shr.i16 %i, 3
+    %sh2 = shl.i16 %j, 13
+    %r   = or.i16 %sh1, %sh2
+    %s0  = add.i16 %a, %b [wrap]
+    %s1  = add.i16 %s0, %c [wrap]
+    %s2  = add.i16 %s1, %d [wrap]
+    %s3  = add.i16 %s2, %e [wrap]
+    %s4  = add.i16 %s3, %f [wrap]
+    %s5  = add.i16 %s4, %g [wrap]
+    %s6  = add.i16 %s5, %h [wrap]
+    %s7  = add.i16 %s6, %i [wrap]
+    %s8  = add.i16 %s7, %j [wrap]
+    %s9  = add.i16 %s8, %r [wrap]
+    ret %s9
+}
+
 export func @pir_run_checks() -> i16 cc "c" nounwind {
 .entry:
     %r1 = call @c_sum5(10, 20, 30, 40, 50)

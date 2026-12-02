@@ -144,7 +144,7 @@ static MVReg mat_op(PicISelCtx *c, const PirOperand *op, uint32_t loc) {
         }
         case PIR_OPER_SYM: {
             MVReg dst = new_gp(c);
-            emit_sym_addr(c, dst, op->u.sym.name, 0, loc);
+            emit_sym_addr(c, dst, op->u.sym.name, op->u.sym.offset, loc);
             return dst;
         }
     }
@@ -564,9 +564,11 @@ static void emit_call_inst(PicISelCtx *c, const PirInst *inst) {
     }
     MVReg ind_v = MVREG_NONE;
     if (is_ind) {
-        /* Pin indirect call target in T0 (caller-saved scratch, disjoint from R0..R3). */
+        /* Pin indirect call target in T1 (addr_tmp_gp): disjoint from R0..R3,
+         * pcopy_cyc_gp (T0), and pcopy_slot_gp (T2) so MI_PCOPY cycle-breaking
+         * cannot clobber the call target. */
         ind_v = new_gp(c);
-        c->mf->vregs.data[ind_v].fixed_preg = PIC_T0;
+        c->mf->vregs.data[ind_v].fixed_preg = PIC_T1;
         memset(&reg_ents[nreg], 0, sizeof(MPCopyEntry));
         reg_ents[nreg].dst       = ind_v;
         reg_ents[nreg].src       = ind_target;
@@ -722,7 +724,7 @@ static void pic_isel_inst(PicISelCtx *c, PirInstId iid) {
 
         case PIR_OP_ADDR: {
             MVReg dst = c->val_vreg[inst->results[0]];
-            emit_sym_addr(c, dst, inst->operands[0].u.sym.name, 0, loc);
+            emit_sym_addr(c, dst, inst->operands[0].u.sym.name, inst->operands[0].u.sym.offset, loc);
             return;
         }
 
@@ -1133,12 +1135,18 @@ static void pic_isel_inst(PicISelCtx *c, PirInstId iid) {
         case PIR_OP_SHL:
         case PIR_OP_SHR:
         case PIR_OP_SAR: {
-            MVReg dst = c->val_vreg[inst->results[0]];
-            uint8_t w = pic_val_width(inst->ty);
-            uint16_t mask = (w == 1u) ? 7u : 15u;
-            MVReg lhs = mat_op(c, &inst->operands[0], loc);
+            MVReg dst   = c->val_vreg[inst->results[0]];
+            uint8_t w   = pic_val_width(inst->ty);
+            uint16_t bw = (uint16_t)w * 8u;
+            bool trap_s = ((inst->flags & PIR_FLAG_TRAP) != 0u);
+            MVReg lhs   = mat_op(c, &inst->operands[0], loc);
             if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
-                uint16_t sh = pir_isel_eval_imm_u16(&inst->operands[1]) & mask;
+                uint16_t raw = pic_ext_imm16(&inst->operands[1], w, false);
+                if (trap_s && raw >= bw) {
+                    emit(c, minst_make(MI_AVR_TRAP, 2u, loc));
+                    return;
+                }
+                uint16_t sh = raw & (bw - 1u);
                 if (sh == 0u) {
                     emit_copy(c, dst, lhs, loc);
                 } else {
@@ -1149,7 +1157,10 @@ static void pic_isel_inst(PicISelCtx *c, PirInstId iid) {
                 }
                 return;
             }
-            MVReg rhs = mat_op(c, &inst->operands[1], loc);
+            MVReg rhs = mat_ext16(c, &inst->operands[1], w, false, loc);
+            if (trap_s) {
+                emit_trap_if_cmp_imm(c, rhs, bw, MCOND_CS, 2u, loc);
+            }
             MOpcode op = (inst->op == PIR_OP_SHL) ? MI_AVR_SHL
                        : (inst->op == PIR_OP_SHR) ? MI_AVR_SHR : MI_AVR_SAR;
             emit(c, minst_make_3(op, w, loc,
@@ -1348,7 +1359,8 @@ static void pic_isel_inst(PicISelCtx *c, PirInstId iid) {
 
         case PIR_OP_SWITCH: {
             uint8_t w = pic_val_width(inst->ty);
-            MVReg val = mat_ext16(c, &inst->operands[0], w, false, loc);
+            PirSwitchPlan plan = pir_isel_plan_switch(inst, true, 128u, 4u, 2u);
+            MVReg val = mat_ext16(c, &inst->operands[0], w, plan.use_jtable && plan.use_signed, loc);
             uint32_t def_mb = pir_isel_resolve_edge_target(
                 c->mf, c->fn, c->blk_map, &c->cur_mblk, c->val_vreg, &inst->targets[0],
                 MI_AVR_JMP, loc, mat_op_cb, c);
@@ -1361,14 +1373,14 @@ static void pic_isel_inst(PicISelCtx *c, PirInstId iid) {
                     &inst->switch_cases[k].target, MI_AVR_JMP, loc, mat_op_cb, c);
             }
 
-            PirSwitchPlan plan = pir_isel_plan_switch(inst, false, 128u, 4u, 2u);
             if (plan.use_jtable) {
                 uint32_t jtid = pir_isel_build_jtable(c->mf, inst, &plan, def_mb, case_mbs);
                 MVReg idx_v = val;
                 if (plan.min_val != 0) {
+                    int16_t neg_min = (int16_t)(uint16_t)(0u - (uint16_t)plan.min_val);
                     idx_v = new_gp(c);
                     emit(c, minst_make_3(MI_AVR_ADDI, 2u, loc,
-                        mop_vreg_def(idx_v), mop_vreg_use(val), mop_imm(-plan.min_val)));
+                        mop_vreg_def(idx_v), mop_vreg_use(val), mop_imm((int64_t)neg_min)));
                 }
                 emit(c, minst_make_2(MI_AVR_SWITCH_TBL, 2u, loc,
                     mop_vreg_use(idx_v), mop_jtable(jtid)));

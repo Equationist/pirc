@@ -1168,3 +1168,6 @@ uint64_t __mspabi_srlll(uint64_t x, uint16_t n);
 uint64_t __mspabi_srlll(uint64_t x, uint16_t n){ while (n--) x >>= 1u; return x; }
 int64_t  __mspabi_srall(int64_t x, uint16_t n);
 int64_t  __mspabi_srall(int64_t x, uint16_t n) { while (n--) x >>= 1; return x; }
+
+#define PIR_RT_SOFT_FLOAT 1
+#include "pir_rt_math_a16.h"

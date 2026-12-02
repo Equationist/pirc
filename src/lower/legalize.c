@@ -615,12 +615,24 @@ static bool expand_scalar_universal(PirModule *mod, const PirTargetSpec *target,
         return true;
     }
     if (op == PIR_OP_FMIN || op == PIR_OP_FMAX) {
+        PirType ity = (ty.u.scalar == PIR_SCALAR_F32) ? pir_type_scalar(PIR_SCALAR_I32)
+                                                      : pir_type_scalar(PIR_SCALAR_I64);
         PirValueId a_nan = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_FCMP_UNE, ty, 0u, ops[0], ops[0], ln, lc, PIR_INVALID_ID);
         PirValueId b_nan = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_FCMP_UNE, ty, 0u, ops[1], ops[1], ln, lc, PIR_INVALID_ID);
+        PirValueId a_bi  = pir_lower_emit_un(mod, fn, blk, out, PIR_OP_BITCAST, ity, ops[0], ln, lc, PIR_INVALID_ID);
+        PirValueId b_bi  = pir_lower_emit_un(mod, fn, blk, out, PIR_OP_BITCAST, ity, ops[1], ln, lc, PIR_INVALID_ID);
+        PirValueId eq_bi = pir_lower_emit_bin(mod, fn, blk, out,
+                                              op == PIR_OP_FMIN ? PIR_OP_OR : PIR_OP_AND,
+                                              ity, 0u, pir_op_val(a_bi, ity), pir_op_val(b_bi, ity),
+                                              ln, lc, PIR_INVALID_ID);
+        PirValueId eq_v  = pir_lower_emit_un(mod, fn, blk, out, PIR_OP_BITCAST, ty,
+                                             pir_op_val(eq_bi, ity), ln, lc, PIR_INVALID_ID);
+        PirValueId oeq   = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_FCMP_OEQ, ty, 0u, ops[0], ops[1], ln, lc, PIR_INVALID_ID);
         PirValueId ord   = pir_lower_emit_bin(mod, fn, blk, out,
                                               op == PIR_OP_FMIN ? PIR_OP_FCMP_OLT : PIR_OP_FCMP_OGT,
                                               ty, 0u, ops[0], ops[1], ln, lc, PIR_INVALID_ID);
-        PirValueId r1 = pir_lower_emit_sel(mod, fn, blk, out, ty, pir_op_val(ord, t8), ops[0], ops[1], ln, lc, PIR_INVALID_ID);
+        PirValueId r0 = pir_lower_emit_sel(mod, fn, blk, out, ty, pir_op_val(oeq, t8), pir_op_val(eq_v, ty), ops[1], ln, lc, PIR_INVALID_ID);
+        PirValueId r1 = pir_lower_emit_sel(mod, fn, blk, out, ty, pir_op_val(ord, t8), ops[0], pir_op_val(r0, ty), ln, lc, PIR_INVALID_ID);
         PirValueId r2 = pir_lower_emit_sel(mod, fn, blk, out, ty, pir_op_val(b_nan, t8), ops[0], pir_op_val(r1, ty), ln, lc, PIR_INVALID_ID);
         pir_lower_emit_sel(mod, fn, blk, out, ty, pir_op_val(a_nan, t8), ops[1], pir_op_val(r2, ty), ln, lc, dst);
         return true;

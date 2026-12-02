@@ -1685,7 +1685,7 @@ static bool try_rotate_one_loop(PirModule *mod, PirFunction *fn, const PirCfg *c
                                     n_alu_in_b++;
                                 }
                             } else {
-                                if (!e_single_pred) {
+                                if (!e_single_pred || !pir_dom_dominates(dom, e, ob)) {
                                     escaped = true;
                                     break;
                                 }
@@ -1699,7 +1699,7 @@ static bool try_rotate_one_loop(PirModule *mod, PirFunction *fn, const PirCfg *c
                     if (!escaped && !in_body) {
                         for (uint32_t pk = 0u; pk < nparams; ++pk) {
                             if (pir_inst_uses_val(oins, hb->params.data[pk])) {
-                                if (!e_single_pred) {
+                                if (!e_single_pred || !pir_dom_dominates(dom, e, ob)) {
                                     escaped = true;
                                     break;
                                 }
@@ -1744,7 +1744,7 @@ static bool try_rotate_one_loop(PirModule *mod, PirFunction *fn, const PirCfg *c
                     PIR_VEC_PUSH(&fn->blocks.data[e].params, ep);
                     new_h_eargs[cur_slot++] = pir_op_val(h_params[pk], h_ptys[pk]);
                     for (uint32_t ob = 0u; ob < fn->blocks.len; ++ob) {
-                        if (ob != h && !pir_dom_dominates(dom, b, ob)) {
+                        if (cfg->reachable[ob] && pir_dom_dominates(dom, e, ob)) {
                             replace_val_in_block(fn, ob, h_params[pk], ep);
                         }
                     }
@@ -1757,7 +1757,7 @@ static bool try_rotate_one_loop(PirModule *mod, PirFunction *fn, const PirCfg *c
                     PIR_VEC_PUSH(&fn->blocks.data[e].params, ep);
                     new_h_eargs[cur_slot++] = pir_op_val(h_res[m], rty);
                     for (uint32_t ob = 0u; ob < fn->blocks.len; ++ob) {
-                        if (ob != h && !pir_dom_dominates(dom, b, ob)) {
+                        if (cfg->reachable[ob] && pir_dom_dominates(dom, e, ob)) {
                             replace_val_in_block(fn, ob, h_res[m], ep);
                         }
                     }

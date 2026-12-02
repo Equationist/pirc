@@ -1742,6 +1742,7 @@ static void emit_call_inst(X64ISelCtx *c, const PirInst *inst, uint32_t loc) {
     for (uint32_t i = 0u; i < pass_nargs; ++i) {
         if (!alocs[i].is_reg) {
             uint32_t al = (byval_als[i] > arg_aligns[i]) ? byval_als[i] : arg_aligns[i];
+            if (alocs[i].mem_bytes > al) al = alocs[i].mem_bytes;
             if (al > c->mf->max_out_args_align) {
                 c->mf->max_out_args_align = al;
             }
@@ -1865,17 +1866,18 @@ static void emit_call_inst(X64ISelCtx *c, const PirInst *inst, uint32_t loc) {
             rvs[k] = new_vreg_for_type(c, rt);
             emit(c, minst_make_2(MI_COPY, w, loc, mop_vreg_def(rvs[k]), mop_preg_use(rreg)));
         }
-        uint64_t rem = cabi_ret.agg_size;
-        uint64_t off = 0u;
-        for (uint32_t k = 0u; k < cabi_ret.reg_count && rem > 0u; ++k) {
+        uint64_t offs[8] = {0u};
+        pir_isel_compute_multi_ret_offsets(&cabi_ret, 8u, offs);
+        for (uint32_t k = 0u; k < cabi_ret.reg_count; ++k) {
+            uint64_t off = offs[k];
+            if (off >= cabi_ret.agg_size) continue;
+            uint64_t rem = cabi_ret.agg_size - off;
             PirType rt = cabi_ret.regs[k];
             bool is_fp = (pir_type_rclass(rt) == MREG_CLASS_FP);
             uint8_t mb = pir_type_mem_bytes(rt);
             if (rem >= mb) {
                 emit(c, minst_make_3(is_fp ? MI_X64_MOVX_MR : MI_X64_MOV_MR, mb, loc,
                     mop_vreg_use(rvs[k]), mop_vreg_use(hidden_out_v), mop_imm((int64_t)off)));
-                off += mb;
-                rem -= mb;
             } else {
                 /* Partial trailing register (e.g. 9B/12B struct): store exact remaining bytes.
                  * If the return register is FP/XMM, move its raw bits to GP first so sub-word
@@ -1887,6 +1889,7 @@ static void emit_call_inst(X64ISelCtx *c, const PirInst *inst, uint32_t loc) {
                         mop_vreg_def(gp_tmp), mop_vreg_use(rvs[k])));
                     cur = gp_tmp;
                 }
+                uint64_t cur_off = off;
                 uint64_t cur_shift = 0u;
                 static const uint8_t CHUNKS[3] = { 4u, 2u, 1u };
                 for (uint32_t ci = 0u; ci < 3u && rem > 0u; ++ci) {
@@ -1900,8 +1903,8 @@ static void emit_call_inst(X64ISelCtx *c, const PirInst *inst, uint32_t loc) {
                                 mop_vreg_defuse(sv), mop_imm((int64_t)cur_shift)));
                         }
                         emit(c, minst_make_3(MI_X64_MOV_MR, cw, loc,
-                            mop_vreg_use(sv), mop_vreg_use(hidden_out_v), mop_imm((int64_t)off)));
-                        off       += cw;
+                            mop_vreg_use(sv), mop_vreg_use(hidden_out_v), mop_imm((int64_t)cur_off)));
+                        cur_off   += cw;
                         rem       -= cw;
                         cur_shift += (uint64_t)cw * 8u;
                     }
@@ -3203,9 +3206,14 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
         case PIR_OP_INTTOPTR:
         case PIR_OP_ADDRSPACECAST: {
             MVReg src = mat_op(c, &inst->operands[0], loc);
-            uint8_t sw = pir_type_vreg_bytes(inst->operands[0].type);
+            PirType sty = inst->operands[0].type;
+            uint8_t sw = pir_type_vreg_bytes(sty);
             if (sw == 8u) {
                 emit_copy(c, dst0, src, 8u, loc);
+            } else if (inst->op == PIR_OP_INTTOPTR && sty.kind == PIR_TYPE_SCALAR &&
+                       (sty.u.scalar == PIR_SCALAR_I8 || sty.u.scalar == PIR_SCALAR_I16)) {
+                MVReg z = normalize_int(c, src, sty, false, loc);
+                emit(c, minst_make_2(MI_X64_MOV_RR, 4u, loc, mop_vreg_def(dst0), mop_vreg_use(z)));
             } else {
                 emit(c, minst_make_2(MI_X64_MOV_RR, sw, loc, mop_vreg_def(dst0), mop_vreg_use(src)));
             }
@@ -3838,7 +3846,8 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                 }
                 MVReg rvs[4]   = { MVREG_NONE, MVREG_NONE, MVREG_NONE, MVREG_NONE };
                 MPReg rregs[4] = { MREG_NONE, MREG_NONE, MREG_NONE, MREG_NONE };
-                uint64_t off = 0u;
+                uint64_t offs[8] = {0u};
+                pir_isel_compute_multi_ret_offsets(cr, 8u, offs);
                 uint32_t gp_ri = 0u, fp_ri = 0u;
                 for (uint32_t k = 0u; k < cr->reg_count; ++k) {
                     PirType rt = cr->regs[k];
@@ -3847,8 +3856,7 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                     rvs[k]   = new_vreg_for_type(c, rt);
                     rregs[k] = is_fp ? X64_XMM(fp_ri++) : (gp_ri++ == 0u ? X64_RAX : X64_RDX);
                     emit(c, minst_make_3(is_fp ? MI_X64_MOVX_RM : MI_X64_MOV_RM, mb, loc,
-                        mop_vreg_def(rvs[k]), mop_vreg_use(base), mop_imm((int64_t)off)));
-                    off += mb;
+                        mop_vreg_def(rvs[k]), mop_vreg_use(base), mop_imm((int64_t)offs[k])));
                 }
                 for (uint32_t k = 0u; k < cr->reg_count; ++k) {
                     emit(c, minst_make_2(MI_COPY, pir_type_vreg_bytes(cr->regs[k]), loc,
@@ -4707,11 +4715,13 @@ bool pir_x64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_
         }
 
         if (has_multi_out) {
-            uint64_t reg_bytes = 0u;
+            uint64_t offs[8] = {0u};
+            uint64_t reg_bytes = pir_isel_compute_multi_ret_offsets(&fn->cabi_ret, 8u, offs);
             uint32_t reg_align = 8u;
             for (uint32_t k = 0u; k < fn->cabi_ret.reg_count; ++k) {
                 uint8_t mb = pir_type_mem_bytes(fn->cabi_ret.regs[k]);
-                reg_bytes += mb;
+                uint64_t end = offs[k] + mb;
+                if (end > reg_bytes) reg_bytes = end;
                 if (mb > reg_align) reg_align = mb;
             }
             uint64_t slot_sz = fn->cabi_ret.agg_size > reg_bytes ? fn->cabi_ret.agg_size : reg_bytes;

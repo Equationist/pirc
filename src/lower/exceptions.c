@@ -4,6 +4,8 @@
  */
 
 #include "lower/lower.h"
+#include "analysis/cfg.h"
+#include "analysis/dom.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -386,6 +388,257 @@ static bool lower_exceptions_shadow_stack(PirModule *mod, const PirTargetSpec *t
     return true;
 }
 
+static void tw_mark_non_dom_op(const PirFunction *fn, const PirDom *dom, PirBlockId use_blk,
+                               uint32_t orig_vals, const PirOperand *op, uint8_t *needs_spill) {
+    if (op->kind != PIR_OPER_VAL || op->u.val >= orig_vals) return;
+    PirBlockId def_blk = fn->values.data[op->u.val].def_block;
+    if (def_blk == PIR_INVALID_ID || def_blk == 0u || def_blk == use_blk) return;
+    if (!pir_dom_dominates(dom, def_blk, use_blk)) {
+        needs_spill[op->u.val] = 1u;
+    }
+}
+
+static void tw_collect_op(const PirFunction *fn, const PirDom *dom, PirBlockId u,
+                          uint32_t orig_vals, const uint8_t *needs_spill,
+                          const PirOperand *op, PirValueId *reload_map, PirValueIdVec *uniq_vals) {
+    if (op->kind != PIR_OPER_VAL || op->u.val >= orig_vals || !needs_spill[op->u.val]) return;
+    PirBlockId d = fn->values.data[op->u.val].def_block;
+    if (d != PIR_INVALID_ID && d != 0u && d != u && !pir_dom_dominates(dom, d, u) &&
+        reload_map[op->u.val] == PIR_INVALID_ID) {
+        reload_map[op->u.val] = op->u.val; /* mark queued */
+        PIR_VEC_PUSH(uniq_vals, op->u.val);
+    }
+}
+
+static void tw_collect_block_non_dom(const PirFunction *fn, const PirDom *dom, PirBlockId u,
+                                     uint32_t orig_vals, const uint8_t *needs_spill,
+                                     PirValueId *reload_map, PirValueIdVec *uniq_vals) {
+    const PirInstIdVec *bi = &fn->blocks.data[u].insts;
+    for (uint32_t j = 0u; j < bi->len; ++j) {
+        const PirInst *ins = &fn->insts.data[bi->data[j]];
+        for (uint32_t k = 0u; k < ins->operand_count; ++k) {
+            tw_collect_op(fn, dom, u, orig_vals, needs_spill, &ins->operands[k], reload_map, uniq_vals);
+        }
+        uint32_t nt = (ins->op == PIR_OP_BR) ? 2u
+                    : (ins->op == PIR_OP_JMP || ins->op == PIR_OP_SWITCH) ? 1u : 0u;
+        for (uint32_t t = 0u; t < nt; ++t) {
+            for (uint32_t k = 0u; k < ins->targets[t].arg_count; ++k) {
+                tw_collect_op(fn, dom, u, orig_vals, needs_spill, &ins->targets[t].args[k], reload_map, uniq_vals);
+            }
+        }
+        if (ins->op == PIR_OP_SWITCH) {
+            for (uint32_t c = 0u; c < ins->switch_case_count; ++c) {
+                const PirBranchTarget *ct = &ins->switch_cases[c].target;
+                for (uint32_t k = 0u; k < ct->arg_count; ++k) {
+                    tw_collect_op(fn, dom, u, orig_vals, needs_spill, &ct->args[k], reload_map, uniq_vals);
+                }
+            }
+        }
+    }
+}
+
+static void tw_rewrite_block_ops(PirFunction *fn, PirBlockId u, uint32_t orig_vals,
+                                 const PirValueId *reload_map) {
+    const PirInstIdVec *bi = &fn->blocks.data[u].insts;
+    for (uint32_t j = 0u; j < bi->len; ++j) {
+        PirInst *ins = &fn->insts.data[bi->data[j]];
+        for (uint32_t k = 0u; k < ins->operand_count; ++k) {
+            PirOperand *op = &ins->operands[k];
+            if (op->kind == PIR_OPER_VAL && op->u.val < orig_vals &&
+                reload_map[op->u.val] != PIR_INVALID_ID) {
+                op->u.val = reload_map[op->u.val];
+            }
+        }
+        uint32_t nt = (ins->op == PIR_OP_BR) ? 2u
+                    : (ins->op == PIR_OP_JMP || ins->op == PIR_OP_SWITCH) ? 1u : 0u;
+        for (uint32_t t = 0u; t < nt; ++t) {
+            for (uint32_t k = 0u; k < ins->targets[t].arg_count; ++k) {
+                PirOperand *op = &ins->targets[t].args[k];
+                if (op->kind == PIR_OPER_VAL && op->u.val < orig_vals &&
+                    reload_map[op->u.val] != PIR_INVALID_ID) {
+                    op->u.val = reload_map[op->u.val];
+                }
+            }
+        }
+        if (ins->op == PIR_OP_SWITCH) {
+            for (uint32_t c = 0u; c < ins->switch_case_count; ++c) {
+                PirBranchTarget *ct = &ins->switch_cases[c].target;
+                for (uint32_t k = 0u; k < ct->arg_count; ++k) {
+                    PirOperand *op = &ct->args[k];
+                    if (op->kind == PIR_OPER_VAL && op->u.val < orig_vals &&
+                        reload_map[op->u.val] != PIR_INVALID_ID) {
+                        op->u.val = reload_map[op->u.val];
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* After table-unwind splits block 0 with a dispatch switch directly to landing pads,
+ * SSA values defined outside block 0 no longer statically dominate uses reachable from
+ * landing pads. Spill any such non-dominated value into an entry alloca at its def and
+ * reload it at the start of each non-dominated using block. */
+static void repair_table_unwind_dominance(PirModule *mod, const PirTargetSpec *target,
+                                          PirFunction *fn) {
+    PirCfg cfg;
+    PirDom dom;
+    pir_cfg_build(&cfg, fn);
+    pir_dom_build(&dom, &cfg);
+
+    uint32_t orig_vals = fn->values.len;
+    uint8_t *needs_spill = (uint8_t *)calloc(orig_vals + 1u, 1u);
+    if (!needs_spill) abort();
+
+    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+        const PirInstIdVec *bi = &fn->blocks.data[b].insts;
+        for (uint32_t j = 0u; j < bi->len; ++j) {
+            const PirInst *ins = &fn->insts.data[bi->data[j]];
+            for (uint32_t k = 0u; k < ins->operand_count; ++k) {
+                tw_mark_non_dom_op(fn, &dom, b, orig_vals, &ins->operands[k], needs_spill);
+            }
+            uint32_t nt = (ins->op == PIR_OP_BR) ? 2u
+                        : (ins->op == PIR_OP_JMP || ins->op == PIR_OP_SWITCH) ? 1u : 0u;
+            for (uint32_t t = 0u; t < nt; ++t) {
+                for (uint32_t k = 0u; k < ins->targets[t].arg_count; ++k) {
+                    tw_mark_non_dom_op(fn, &dom, b, orig_vals, &ins->targets[t].args[k], needs_spill);
+                }
+            }
+            if (ins->op == PIR_OP_SWITCH) {
+                for (uint32_t c = 0u; c < ins->switch_case_count; ++c) {
+                    const PirBranchTarget *ct = &ins->switch_cases[c].target;
+                    for (uint32_t k = 0u; k < ct->arg_count; ++k) {
+                        tw_mark_non_dom_op(fn, &dom, b, orig_vals, &ct->args[k], needs_spill);
+                    }
+                }
+            }
+        }
+    }
+
+    bool any = false;
+    for (uint32_t v = 0u; v < orig_vals; ++v) {
+        if (needs_spill[v]) { any = true; break; }
+    }
+    if (!any) {
+        free(needs_spill);
+        pir_dom_destroy(&dom);
+        pir_cfg_destroy(&cfg);
+        return;
+    }
+
+    PirValueId *spill_slot  = (PirValueId *)malloc((orig_vals + 1u) * sizeof(PirValueId));
+    uint32_t   *spill_align = (uint32_t *)calloc(orig_vals + 1u, sizeof(uint32_t));
+    PirValueId *reload_map  = (PirValueId *)malloc((orig_vals + 1u) * sizeof(PirValueId));
+    if (!spill_slot || !spill_align || !reload_map) abort();
+    for (uint32_t v = 0u; v < orig_vals; ++v) {
+        spill_slot[v] = PIR_INVALID_ID;
+        reload_map[v] = PIR_INVALID_ID;
+    }
+
+    /* 1. Emit entry allocas in block 0 for all spilled values. */
+    PirInstIdVec new_allocas = {0};
+    for (uint32_t v = 0u; v < orig_vals; ++v) {
+        if (!needs_spill[v]) continue;
+        PirType vt = fn->values.data[v].type;
+        PirTypeLayout ly = pir_type_layout(mod, target, vt);
+        uint64_t sz = (ly.size > 0u) ? ly.size : 1u;
+        uint32_t al = (ly.align > 0u) ? ly.align : 1u;
+        spill_slot[v]  = pir_fn_emit_entry_alloca(mod, fn, "tw_dom", sz, al,
+                                                  fn->src_line, 0u, &new_allocas);
+        spill_align[v] = al;
+    }
+    pir_fn_prepend_entry_insts(fn, &new_allocas);
+
+    /* 2. Store each spilled value right after its definition in its defining block. */
+    for (uint32_t d = 1u; d < fn->blocks.len; ++d) {
+        bool has_def = false;
+        for (uint32_t p = 0u; p < fn->blocks.data[d].params.len; ++p) {
+            PirValueId pv = fn->blocks.data[d].params.data[p];
+            if (pv < orig_vals && needs_spill[pv]) { has_def = true; break; }
+        }
+        if (!has_def) {
+            const PirInstIdVec *di = &fn->blocks.data[d].insts;
+            for (uint32_t j = 0u; j < di->len && !has_def; ++j) {
+                const PirInst *ins = &fn->insts.data[di->data[j]];
+                uint32_t rc = pir_inst_result_count(ins);
+                for (uint32_t r = 0u; r < rc; ++r) {
+                    PirValueId rv = pir_inst_result(ins, r);
+                    if (rv < orig_vals && needs_spill[rv]) { has_def = true; break; }
+                }
+            }
+        }
+        if (!has_def) continue;
+
+        PirInstIdVec out = {0};
+        uint32_t bln = fn->blocks.data[d].src_line;
+        for (uint32_t p = 0u; p < fn->blocks.data[d].params.len; ++p) {
+            PirValueId pv = fn->blocks.data[d].params.data[p];
+            if (pv < orig_vals && needs_spill[pv]) {
+                PirType vt = fn->values.data[pv].type;
+                exc_emit_store(mod, fn, &out, vt, pir_op_val(pv, vt),
+                               spill_slot[pv], spill_align[pv], bln, 0u);
+            }
+        }
+        uint32_t old_len = fn->blocks.data[d].insts.len;
+        for (uint32_t j = 0u; j < old_len; ++j) {
+            PirInstId iid = fn->blocks.data[d].insts.data[j];
+            PIR_VEC_PUSH(&out, iid);
+            PirInst ins_copy = fn->insts.data[iid];
+            uint32_t rc = pir_inst_result_count(&ins_copy);
+            for (uint32_t r = 0u; r < rc; ++r) {
+                PirValueId rv = pir_inst_result(&ins_copy, r);
+                if (rv < orig_vals && needs_spill[rv]) {
+                    PirType vt = fn->values.data[rv].type;
+                    exc_emit_store(mod, fn, &out, vt, pir_op_val(rv, vt),
+                                   spill_slot[rv], spill_align[rv],
+                                   ins_copy.src_line, ins_copy.loc_idx);
+                }
+            }
+        }
+        PIR_VEC_FREE(&fn->blocks.data[d].insts);
+        fn->blocks.data[d].insts = out;
+    }
+
+    /* 3. Reload each non-dominated spilled value at the start of each using block. */
+    PirValueIdVec uniq_vals = {0};
+    for (uint32_t u = 0u; u < fn->blocks.len; ++u) {
+        uniq_vals.len = 0u;
+        tw_collect_block_non_dom(fn, &dom, u, orig_vals, needs_spill, reload_map, &uniq_vals);
+        if (uniq_vals.len == 0u) continue;
+
+        PirInstIdVec prefix = {0};
+        uint32_t uln = fn->blocks.data[u].src_line;
+        for (uint32_t k = 0u; k < uniq_vals.len; ++k) {
+            PirValueId v = uniq_vals.data[k];
+            PirType vt = fn->values.data[v].type;
+            PirValueId rlv = exc_emit_load(mod, fn, u, &prefix, vt,
+                                           spill_slot[v], spill_align[v], uln, 0u);
+            reload_map[v] = rlv;
+        }
+        tw_rewrite_block_ops(fn, u, orig_vals, reload_map);
+        for (uint32_t k = 0u; k < uniq_vals.len; ++k) {
+            reload_map[uniq_vals.data[k]] = PIR_INVALID_ID;
+        }
+
+        PirInstIdVec combined = {0};
+        for (uint32_t k = 0u; k < prefix.len; ++k) PIR_VEC_PUSH(&combined, prefix.data[k]);
+        for (uint32_t k = 0u; k < fn->blocks.data[u].insts.len; ++k) {
+            PIR_VEC_PUSH(&combined, fn->blocks.data[u].insts.data[k]);
+        }
+        PIR_VEC_FREE(&prefix);
+        PIR_VEC_FREE(&fn->blocks.data[u].insts);
+        fn->blocks.data[u].insts = combined;
+    }
+    PIR_VEC_FREE(&uniq_vals);
+
+    free(reload_map);
+    free(spill_align);
+    free(spill_slot);
+    free(needs_spill);
+    pir_dom_destroy(&dom);
+    pir_cfg_destroy(&cfg);
+}
+
 static bool lower_exceptions_table(PirModule *mod, const PirTargetSpec *target,
                                    PirDiag *diag) {
     (void)diag;
@@ -620,6 +873,8 @@ static bool lower_exceptions_table(PirModule *mod, const PirTargetSpec *target,
         sw.switch_cases = cases;
         sw.switch_case_count = site_idx;
         pir_fn_append_inst(fn, eb, sw);
+
+        repair_table_unwind_dominance(mod, target, fn);
     }
     return true;
 }

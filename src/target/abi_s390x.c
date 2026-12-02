@@ -135,10 +135,16 @@ bool pir_abi_s390x_param(const PirModule *mod, const PirTargetSpec *target,
         out->kind      = PIR_ABI_DIRECT;
         out->reg_count = 1u;
         out->regs[0]   = pd->type;
-        uint32_t rem   = (st->gp_used < 5u) ? (5u - st->gp_used) : 0u;
-        uint32_t used  = (2u < rem) ? 2u : rem;
-        out->gp_used   = used;
-        st->gp_used   += used;
+        if (st->gp_used + 2u <= 5u) {
+            out->gp_used = 2u;
+            st->gp_used += 2u;
+        } else {
+            if (st->gp_used < 5u) {
+                out->pad_gp_before += 5u - st->gp_used;
+                st->gp_used = 5u;
+            }
+            out->gp_used = 0u;
+        }
         return true;
     }
 

@@ -1778,20 +1778,21 @@ static uint32_t i8051_est_inst_bytes(const MFunc *mf, const MInst *ins) {
         case MI_AVR_SELECT:      return (ins->aux_id != 0u) ? 20u : 24u;
         case MI_AVR_MUL:         return (ins->width == 1u) ? 8u : 40u;
         case MI_AVR_MUL_WIDE:    return 140u;
-        case MI_AVR_ADD32:       return 28u;
+        case MI_AVR_ADD32:       return 32u;
         case MI_AVR_SHLI:
         case MI_AVR_SHRI:
         case MI_AVR_SARI: {
             uint8_t w = ins->width;
             uint32_t s = (uint32_t)ins->ops[2].u.imm & ((w == 1u) ? 7u : 15u);
-            if (w == 1u) return 14u;
-            if (s == 0u || s == 8u) return 8u;
+            if (w == 1u) return (ins->op == MI_AVR_SARI) ? 24u : 14u;
+            if (s == 0u || s == 8u) return 10u;
             if (s == 1u) return 12u;
             if (s == 7u && ins->op != MI_AVR_SARI) return 12u;
-            if (s == 6u && ins->op != MI_AVR_SARI) return 22u;
+            if (s == 6u && ins->op != MI_AVR_SARI) return 24u;
             if (s == 4u && ins->op != MI_AVR_SARI) return 22u;
-            if (s == 5u && ins->op != MI_AVR_SARI) return 32u;
-            if (s == 15u || s > 8u) return 18u;
+            if (s == 5u && ins->op != MI_AVR_SARI) return 34u;
+            if (s == 15u) return 18u;
+            if (s > 8u) return (ins->op == MI_AVR_SARI) ? 28u : 18u;
             return 40u;
         }
         case MI_AVR_SHL:

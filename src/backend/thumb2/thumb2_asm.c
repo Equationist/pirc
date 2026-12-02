@@ -313,7 +313,7 @@ static uint64_t t2_inst_max_bytes(const MFunc *mf, const MInst *mi) {
         case MI_T2_SELECT: case MI_T2_FSELECT:
             return 12u;
         case MI_T2_CMP_SET: case MI_T2_CMPI_SET: case MI_T2_CMP_SELECT:
-            return 20u;
+            return 22u;
         case MI_T2_VLD: case MI_T2_VST: {
             int64_t disp = mi->ops[2].u.imm;
             return (disp >= -1020 && disp <= 1020 && (disp & 3) == 0) ? 4u : 24u;

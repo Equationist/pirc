@@ -1022,7 +1022,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
             if (!binfo[j].is_inv_hoist) continue;
             PirInst orig = fn->insts.data[body_iids[j]];
             PirInst hi = orig;
-            hi.operands = pir_alloc_ops(mod, orig.operand_count);
+            hi.operands = orig.operand_count ? pir_alloc_ops(mod, orig.operand_count) : NULL;
             for (uint32_t k = 0u; k < orig.operand_count; ++k) {
                 PirOperand op = orig.operands[k];
                 if (op.kind == PIR_OPER_VAL && op.u.val < orig_nvals && inv_map[op.u.val] != PIR_INVALID_ID) {
@@ -1030,9 +1030,11 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                 }
                 hi.operands[k] = op;
             }
-            PirValueId hv = pir_fn_new_val(mod, fn, "vinv", orig.ty, vpre_bid, PIR_INVALID_ID, 0u);
+            PirType rty = fn->values.data[orig.results[0]].type;
+            PirValueId hv = pir_fn_new_val(mod, fn, "vinv", rty, vpre_bid, PIR_INVALID_ID, 0u);
             hi.results[0] = hv;
             hi.results[1] = PIR_INVALID_ID;
+            pir_inst_clear_spec_flags(&hi);
             pir_fn_append_inst(fn, &fn->blocks.data[vpre_bid].insts, hi);
             inv_map[orig.results[0]] = hv;
         }

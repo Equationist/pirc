@@ -519,16 +519,20 @@ static bool lower_va_arg_reg_save(PirModule *mod, const PirTargetSpec *target,
         ly.oaa_field_off  = 4u;
     } else {
         /* IBM s390x ELF: { __gpr: i64 @0, __fpr: i64 @8, __overflow_arg_area @16, __reg_save_area @24 } */
-        ly.idx_field_off = plan.is_fp ? 8u : 0u;
-        ly.idx_mem_sc    = PIR_SCALAR_I64;
-        ly.work_sc       = PIR_SCALAR_I64;
-        ly.idx_step      = 1u;
-        ly.cmp_op        = PIR_OP_CMP_LT_U;
-        ly.cmp_limit     = plan.is_fp ? 4u : 5u;
-        ly.rsa_field_off = 24u;
-        ly.slot_shift    = 3u;
-        ly.rsa_base_off  = plan.is_fp ? 128u : 16u;
-        ly.oaa_field_off = 16u;
+        uint64_t reg_cnt = (!plan.is_fp && !plan.is_indirect && plan.size > 8u)
+                           ? ((plan.mem_step + 7u) / 8u) : 1u;
+        ly.idx_field_off  = plan.is_fp ? 8u : 0u;
+        ly.idx_mem_sc     = PIR_SCALAR_I64;
+        ly.work_sc        = PIR_SCALAR_I64;
+        ly.idx_step       = reg_cnt;
+        ly.cmp_op         = PIR_OP_CMP_LE_U;
+        ly.cmp_limit      = (plan.is_fp ? 4u : 5u) - reg_cnt;
+        ly.rsa_field_off  = 24u;
+        ly.slot_shift     = 3u;
+        ly.rsa_base_off   = plan.is_fp ? 128u : 16u;
+        ly.exhaust_in_mem = (reg_cnt > 1u);
+        ly.exhaust_val    = 5u;
+        ly.oaa_field_off  = 16u;
     }
     return lower_va_arg_reg_save_diamond(mod, target, fn, b, j, head, inst, &plan, &ly);
 }

@@ -293,10 +293,10 @@ static void emit_trap_if_cmp_imm(I8051ISelCtx *c, MVReg lhs, uint16_t imm, MCond
     c->cur_mblk = b_ok;
 }
 
-static void emit_trap_if_nz(I8051ISelCtx *c, MVReg cond, uint32_t loc) {
+static void emit_trap_if_nz(I8051ISelCtx *c, MVReg cond, uint8_t width, uint32_t loc) {
     uint32_t b_trap = mfunc_new_block(c->mf, NULL);
     uint32_t b_ok   = mfunc_new_block(c->mf, NULL);
-    emit(c, minst_make_2(MI_AVR_BR_NZ, 2u, loc, mop_vreg_use(cond), mop_block(b_trap)));
+    emit(c, minst_make_2(MI_AVR_BR_NZ, width, loc, mop_vreg_use(cond), mop_block(b_trap)));
     emit(c, minst_make_1(MI_AVR_JMP, 2u, loc, mop_block(b_ok)));
     mfunc_add_edge(c->mf, c->cur_mblk, b_trap);
     mfunc_add_edge(c->mf, c->cur_mblk, b_ok);
@@ -337,9 +337,12 @@ static bool i8051_match_and_imm16(const I8051ISelCtx *c, const PirOperand *op, u
 static bool i8051_match_sar15(const I8051ISelCtx *c, const PirOperand *op, PirOperand *out_x) {
     const PirInst *d = i8051_def_of(c, op, PIR_OP_SAR);
     if (!d || i8051_val_width(d->ty) != 2u) return false;
-    if (d->operands[1].kind == PIR_OPER_IMM_INT && (pir_isel_eval_imm_u16(&d->operands[1]) & 15u) == 15u) {
-        *out_x = d->operands[0];
-        return true;
+    if (d->operands[1].kind == PIR_OPER_IMM_INT) {
+        uint16_t raw = pir_isel_eval_imm_u16(&d->operands[1]);
+        if ((d->flags & PIR_FLAG_TRAP) ? (raw == 15u) : ((raw & 15u) == 15u)) {
+            *out_x = d->operands[0];
+            return true;
+        }
     }
     return false;
 }
@@ -991,7 +994,9 @@ static void i8051_analyze_fusion(I8051ISelCtx *c) {
                             const PirInst *ci  = &fn->insts.data[ciid];
                             if (shi->op == PIR_OP_SHL && shi->operands[0].kind == PIR_OPER_VAL &&
                                 shi->operands[1].kind == PIR_OPER_IMM_INT &&
-                                (pir_isel_eval_imm_u16(&shi->operands[1]) & 15u) == 1u &&
+                                ((shi->flags & PIR_FLAG_TRAP)
+                                    ? (pir_isel_eval_imm_u16(&shi->operands[1]) == 1u)
+                                    : ((pir_isel_eval_imm_u16(&shi->operands[1]) & 15u) == 1u)) &&
                                 (ci->op == PIR_OP_CMP_NE || ci->op == PIR_OP_CMP_EQ) &&
                                 ci->operands[0].kind == PIR_OPER_VAL &&
                                 ci->operands[1].kind == PIR_OPER_IMM_INT &&
@@ -1087,6 +1092,12 @@ static void i8051_analyze_fusion(I8051ISelCtx *c) {
             } else if (si->kind == I8051_SYNTH_CMP) {
                 if (si->op0.kind == PIR_OPER_VAL && si->op0.u.val < nv) rem_uses[si->op0.u.val]++;
                 if (si->op1.kind == PIR_OPER_VAL && si->op1.u.val < nv) rem_uses[si->op1.u.val]++;
+            } else if (si->kind == I8051_SYNTH_SEL_ALUI) {
+                if ((si->promo_id & 0x10u) == 0u &&
+                    inst->operands[0].kind == PIR_OPER_VAL && inst->operands[0].u.val < nv) {
+                    rem_uses[inst->operands[0].u.val]++;
+                }
+                if (si->op0.kind == PIR_OPER_VAL && si->op0.u.val < nv) rem_uses[si->op0.u.val]++;
             } else if (c->is_fusion_root[iid]) {
                 PirInstId ciid = c->val_def_inst[inst->operands[0].u.val];
                 const I8051SynthInfo *csi = &c->inst_synth[ciid];
@@ -1149,7 +1160,8 @@ static void i8051_analyze_fusion(I8051ISelCtx *c) {
                 if (c->inst_fused[iid]) continue;
                 const PirInst *inst = &fn->insts.data[iid];
                 const I8051SynthInfo *si = &c->inst_synth[iid];
-                if (si->kind == I8051_SYNTH_PROMO_STORE || si->kind == I8051_SYNTH_PROMO_LOAD) continue;
+                if (si->kind == I8051_SYNTH_PROMO_STORE || si->kind == I8051_SYNTH_PROMO_LOAD ||
+                    si->kind == I8051_SYNTH_UDIVMOD_LEAD) continue;
                 if (si->kind == I8051_SYNTH_NONE && !i8051_inst_is_pure(inst)) continue;
                 if (inst->results[0] == PIR_INVALID_ID || inst->results[1] != PIR_INVALID_ID) continue;
                 if (rem_uses[inst->results[0]] != 0u) continue;
@@ -1158,6 +1170,12 @@ static void i8051_analyze_fusion(I8051ISelCtx *c) {
                 if (si->kind == I8051_SYNTH_CMP) {
                     if (si->op0.kind == PIR_OPER_VAL && rem_uses[si->op0.u.val] > 0u) rem_uses[si->op0.u.val]--;
                     if (si->op1.kind == PIR_OPER_VAL && rem_uses[si->op1.u.val] > 0u) rem_uses[si->op1.u.val]--;
+                } else if (si->kind == I8051_SYNTH_SEL_ALUI) {
+                    if ((si->promo_id & 0x10u) == 0u &&
+                        inst->operands[0].kind == PIR_OPER_VAL && rem_uses[inst->operands[0].u.val] > 0u) {
+                        rem_uses[inst->operands[0].u.val]--;
+                    }
+                    if (si->op0.kind == PIR_OPER_VAL && rem_uses[si->op0.u.val] > 0u) rem_uses[si->op0.u.val]--;
                 } else {
                     for (uint32_t k = 0u; k < inst->operand_count; ++k) {
                         if (inst->operands[k].kind == PIR_OPER_VAL && rem_uses[inst->operands[k].u.val] > 0u) {
@@ -1301,8 +1319,11 @@ static void emit_call_inst(I8051ISelCtx *c, const PirInst *inst) {
     }
     MVReg ind_v = MVREG_NONE;
     if (is_ind) {
+        /* Pin indirect call target in R10 (caller-saved GP, disjoint from R0..R3,
+         * pcopy_cyc_gp=R11, and pcopy_slot_gp=R12) so MI_PCOPY cycle-breaking
+         * cannot clobber the call target. */
         ind_v = new_gp(c);
-        c->mf->vregs.data[ind_v].fixed_preg = I8051_R11;
+        c->mf->vregs.data[ind_v].fixed_preg = I8051_R10;
         memset(&reg_ents[nreg], 0, sizeof(MPCopyEntry));
         reg_ents[nreg].dst       = ind_v;
         reg_ents[nreg].src       = ind_target;
@@ -1397,7 +1418,7 @@ static void isel_div_rem(I8051ISelCtx *c, const PirInst *inst, uint32_t loc) {
             emit(c, minst_make_4(MI_AVR_SELECT, 2u, loc,
                 mop_vreg_def(call_b), mop_vreg_use(is_min_m1), mop_vreg_use(one_r), mop_vreg_use(b)));
         } else {
-            emit_trap_if_nz(c, is_min_m1, loc);
+            emit_trap_if_nz(c, is_min_m1, 1u, loc);
         }
     }
 
@@ -1955,7 +1976,7 @@ static void isel_inst(I8051ISelCtx *c, PirInstId iid, const PirInst *inst) {
                 mw.is_signed = trap_s;
                 emit(c, mw);
                 if (trap_u) {
-                    emit_trap_if_nz(c, dhi, loc);
+                    emit_trap_if_nz(c, dhi, 2u, loc);
                 } else {
                     MVReg sgn = new_gp(c);
                     emit(c, minst_make_3(MI_AVR_SARI, 2u, loc,
@@ -2241,7 +2262,9 @@ static void isel_inst(I8051ISelCtx *c, PirInstId iid, const PirInst *inst) {
 
         case PIR_OP_SWITCH: {
             uint8_t w = i8051_val_width(inst->ty);
-            MVReg val = mat_ext16(c, &inst->operands[0], w, false, loc);
+            /* 8051 JMP @A+DPTR over 3-byte LJMP entries supports up to 85 dense entries (85*3 = 255). */
+            PirSwitchPlan plan = pir_isel_plan_switch(inst, true, 85u, 4u, 2u);
+            MVReg val = mat_ext16(c, &inst->operands[0], w, plan.use_jtable && plan.use_signed, loc);
             uint32_t def_mb = pir_isel_resolve_edge_target(
                 c->mf, c->fn, c->blk_map, &c->cur_mblk, c->val_vreg, &inst->targets[0],
                 MI_AVR_JMP, loc, mat_op_cb, c);
@@ -2254,15 +2277,14 @@ static void isel_inst(I8051ISelCtx *c, PirInstId iid, const PirInst *inst) {
                     &inst->switch_cases[k].target, MI_AVR_JMP, loc, mat_op_cb, c);
             }
 
-            /* 8051 JMP @A+DPTR over 3-byte LJMP entries supports up to 85 dense entries (85*3 = 255). */
-            PirSwitchPlan plan = pir_isel_plan_switch(inst, false, 85u, 4u, 2u);
             if (plan.use_jtable) {
                 uint32_t jtid = pir_isel_build_jtable(c->mf, inst, &plan, def_mb, case_mbs);
                 MVReg idx_v = val;
                 if (plan.min_val != 0) {
+                    int16_t neg_min = (int16_t)(uint16_t)(0u - (uint16_t)plan.min_val);
                     idx_v = new_gp(c);
                     emit(c, minst_make_3(MI_AVR_ADDI, 2u, loc,
-                        mop_vreg_def(idx_v), mop_vreg_use(val), mop_imm(-plan.min_val)));
+                        mop_vreg_def(idx_v), mop_vreg_use(val), mop_imm((int64_t)neg_min)));
                 }
                 emit(c, minst_make_2(MI_AVR_SWITCH_TBL, (w == 1u && plan.min_val == 0) ? 1u : 2u,
                     loc, mop_vreg_use(idx_v), mop_jtable(jtid)));

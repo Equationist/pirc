@@ -169,7 +169,7 @@ static void pic_peephole_block(MBlock *blk) {
             if (ins->op == MI_AVR_LD && nxt->op == MI_AVR_MOV) {
                 MPReg rT = ins->ops[0].u.preg;
                 MPReg rD = nxt->ops[0].u.preg, mv_s = nxt->ops[1].u.preg;
-                if (mv_s == rT &&
+                if (mv_s == rT && rD != PIC_SP && rD != PIC_FP &&
                     (live_after[k] & (uint16_t)(1u << ((uint32_t)rT & 15u))) == 0u) {
                     ins->ops[0].u.preg = rD;
                     nxt->op = MI_NOP;

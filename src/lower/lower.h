@@ -32,6 +32,7 @@ bool pir_lower_aggregates(PirModule *mod, const PirTargetSpec *target, PirDiag *
 bool pir_lower_multiret(PirModule *mod, const PirTargetSpec *target, PirDiag *diag);
 bool pir_lower_universal_ops(PirModule *mod, const PirTargetSpec *target, PirDiag *diag);
 bool pir_legalize_f16(PirModule *mod, const PirTargetSpec *target, PirDiag *diag);
+uint16_t pir_f64_to_f16_bits(uint64_t f64_bits);
 bool pir_legalize_i128(PirModule *mod, const PirTargetSpec *target, PirDiag *diag);
 bool pir_legalize_soft_float(PirModule *mod, const PirTargetSpec *target, PirDiag *diag);
 bool pir_legalize_i64(PirModule *mod, const PirTargetSpec *target, PirDiag *diag);

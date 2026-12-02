@@ -211,6 +211,24 @@ static bool t2_isel_is_mod_imm(uint32_t v) {
     return clz <= 23u && (v & ~(UINT32_C(0xFF000000) >> clz)) == 0u;
 }
 
+static bool arm32_isel_is_imm12(uint32_t v) {
+    for (uint32_t rot = 0u; rot < 32u; rot += 2u) {
+        uint32_t r = (rot == 0u) ? v : ((v << rot) | (v >> (32u - rot)));
+        if (r <= 0xFFu) return true;
+    }
+    return false;
+}
+
+static bool t2_can_inline_cmp_imm(const PirTargetSpec *target, uint32_t imm) {
+    if (target->arch == PIR_ARCH_THUMB2) {
+        return t2_isel_is_mod_imm(imm) || (imm != 0u && t2_isel_is_mod_imm(0u - imm));
+    }
+    if (target->arch == PIR_ARCH_ARM32) {
+        return arm32_isel_is_imm12(imm) || (imm != 0u && arm32_isel_is_imm12(0u - imm));
+    }
+    return true; /* Thumb-1 emit_t1_cmp_imm explicitly avoids d/tv/fv */
+}
+
 static bool t2_op_is_zero_int(const PirOperand *op) {
     return op->kind == PIR_OPER_IMM_INT && pir_isel_eval_imm_u32(op) == 0u;
 }
@@ -743,8 +761,20 @@ static bool t2_can_fuse_cmp_select(const T2ISelCtx *c, const PirInst *sel, const
     /* Thumb-2 regalloc lowers 3/4-spilled-use MI_T2_CMP_SELECT via 2-scratch expansion,
      * so all integer cmp+select patterns (including 4-vreg bsearch updates & subword cmps) fuse! */
     if (c->target->arch == PIR_ARCH_THUMB2) return true;
-    /* ARM32 / Thumb-1: distinct GP vregs used by MI_T2_CMP_SELECT MUST be <= 3. */
-    bool rhs_imm = (cmp->operands[1].kind == PIR_OPER_IMM_INT);
+    /* ARM32 / Thumb-1: distinct GP vregs used by MI_T2_CMP_SELECT MUST be <= 3.
+     * On ARM32, non-imm12 immediates are materialized into a vreg so emit_cmp_imm32
+     * never clobbers spilled tv/fv in r12/r11, so count them as a GP use. */
+    uint8_t cw = t2_val_width(cmp->ty);
+    bool is_s = (cmp->op == PIR_OP_CMP_LT_S || cmp->op == PIR_OP_CMP_LE_S ||
+                 cmp->op == PIR_OP_CMP_GT_S || cmp->op == PIR_OP_CMP_GE_S);
+    bool rhs_imm = false;
+    if (cmp->operands[1].kind == PIR_OPER_IMM_INT) {
+        uint32_t raw = pir_isel_eval_imm_u32(&cmp->operands[1]);
+        uint32_t imm = (cw == 1u) ? (is_s ? (uint32_t)(int32_t)(int8_t)raw  : (raw & 0xFFu))
+                     : (cw == 2u) ? (is_s ? (uint32_t)(int32_t)(int16_t)raw : (raw & 0xFFFFu))
+                                  : raw;
+        rhs_imm = t2_can_inline_cmp_imm(c->target, imm);
+    }
     PirOperand ops[4];
     uint32_t n = 0u;
     ops[n++] = cmp->operands[0];
@@ -752,12 +782,10 @@ static bool t2_can_fuse_cmp_select(const T2ISelCtx *c, const PirInst *sel, const
     ops[n++] = sel->operands[1];
     ops[n++] = sel->operands[2];
     /* If sub-word cmp needs extension into a fresh vreg, conservatively add 1. */
-    uint8_t cw = t2_val_width(cmp->ty);
     if (cw < 4u) {
-        bool is_s = (cmp->op == PIR_OP_CMP_LT_S || cmp->op == PIR_OP_CMP_LE_S ||
-                     cmp->op == PIR_OP_CMP_GT_S || cmp->op == PIR_OP_CMP_GE_S);
         if (is_s || !t2_is_already_zext_subword(c, &cmp->operands[0], cw)) return false;
-        if (!rhs_imm && !t2_is_already_zext_subword(c, &cmp->operands[1], cw)) return false;
+        if (cmp->operands[1].kind != PIR_OPER_IMM_INT &&
+            !t2_is_already_zext_subword(c, &cmp->operands[1], cw)) return false;
     }
     return t2_count_distinct_gp_uses(ops, n) <= 3u;
 }
@@ -2766,7 +2794,6 @@ static void isel_call(T2ISelCtx *c, const PirInst *inst, uint32_t loc) {
 
     for (uint32_t i = 0u; i < nargs; ++i) {
         const PirOperand *aop = &inst->operands[first_arg + i];
-        arg_v[i]  = mat_op(c, aop, loc);
         arg_fp[i] = pir_isel_is_fp_type(aop->type);
         arg_w[i]  = t2_val_width(aop->type);
 
@@ -2787,8 +2814,10 @@ static void isel_call(T2ISelCtx *c, const PirInst *inst, uint32_t loc) {
         if (!arg_fp[i] && arg_w[i] < 4u) {
             bool sext = (callee_params && pi < callee_param_count &&
                          (callee_params[pi].attrs & PIR_PATTR_SIGNEXT) != 0u);
-            arg_v[i] = mat_ext(c, &inst->operands[1u + i], arg_w[i], sext, loc);
+            arg_v[i] = mat_ext(c, aop, arg_w[i], sext, loc);
             arg_w[i] = 4u;
+        } else {
+            arg_v[i] = mat_op(c, aop, loc);
         }
     }
 
@@ -4375,10 +4404,18 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
 
         case PIR_OP_TRUNC:
         case PIR_OP_PTRTOINT:
-        case PIR_OP_INTTOPTR:
         case PIR_OP_ADDRSPACECAST: {
             MVReg dst = c->val_vreg[inst->results[0]];
             MVReg src = mat_op(c, &inst->operands[0], loc);
+            emit_copy(c, dst, src, 4u, loc);
+            return;
+        }
+
+        case PIR_OP_INTTOPTR: {
+            MVReg dst = c->val_vreg[inst->results[0]];
+            uint8_t sw = t2_val_width(inst->operands[0].type);
+            MVReg src = (sw < 4u) ? mat_ext(c, &inst->operands[0], sw, false, loc)
+                                  : mat_op(c, &inst->operands[0], loc);
             emit_copy(c, dst, src, 4u, loc);
             return;
         }
@@ -4633,7 +4670,15 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                     uint32_t imm = (cw == 1u) ? (is_s ? (uint32_t)(int32_t)(int8_t)raw  : (raw & 0xFFu))
                                  : (cw == 2u) ? (is_s ? (uint32_t)(int32_t)(int16_t)raw : (raw & 0xFFFFu))
                                               : raw;
-                    rop = mop_imm((int64_t)(int32_t)imm);
+                    if (t2_can_inline_cmp_imm(c->target, imm)) {
+                        rop = mop_imm((int64_t)(int32_t)imm);
+                    } else {
+                        /* Materialize non-encodable immediates into a vreg so emit_cmp_imm32
+                         * never needs a scratch register that could clobber spilled tv/fv. */
+                        MVReg rv = new_gp(c);
+                        emit_li(c, rv, imm, loc);
+                        rop = mop_vreg_use(rv);
+                    }
                 } else {
                     rop = mop_vreg_use(mat_ext(c, &cmp->operands[1], cw, is_s, loc));
                 }

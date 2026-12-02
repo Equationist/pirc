@@ -589,12 +589,11 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 fprintf(out, "\tswpb %s\n", rname(d));
                 return;
             }
+            /* Always save/restore temp register t so neither callee-saved r9/r10 nor
+             * regalloc's intra-block spill-slot cache in r9/r10/r11 is clobbered. */
             MPReg t = pick_tmp(d, a, b);
-            bool save_t = (t == MREG_NONE);
-            if (save_t) {
-                t = MSP_R12;
-                fprintf(out, "\tpush r12\n");
-            }
+            if (t == MREG_NONE) t = MSP_R12;
+            fprintf(out, "\tpush %s\n", rname(t));
             if (k == 8u) {
                 fprintf(out, "\tmov.b %s, %s\n\tswpb %s\n", rname(b), rname(t), rname(t));
                 if (d != a) fprintf(out, "\tmov %s, %s\n", rname(a), rname(d));
@@ -651,7 +650,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                     fprintf(out, "\trrc %s\n\trrc %s\n", rname(t), rname(d));
                 }
             }
-            if (save_t) fprintf(out, "\tpop r12\n");
+            fprintf(out, "\tpop %s\n", rname(t));
             return;
         }
 
@@ -805,12 +804,44 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 nv = MSP_R12;
                 fprintf(out, "\tpush r12\n");
             }
-            const char *mn = ((PirRmwOp)ins->aux_id == PIR_RMW_ADD) ? "add"
-                           : ((PirRmwOp)ins->aux_id == PIR_RMW_SUB) ? "sub"
-                           : ((PirRmwOp)ins->aux_id == PIR_RMW_AND) ? "and"
-                           : ((PirRmwOp)ins->aux_id == PIR_RMW_OR)  ? "bis" : "xor";
             fprintf(out, "\tmov %s, %s\n", rname(d), rname(nv));
-            fprintf(out, "\t%s %s, %s\n", mn, rname(v), rname(nv));
+            switch ((PirRmwOp)ins->aux_id) {
+                case PIR_RMW_ADD:
+                    fprintf(out, "\tadd %s, %s\n", rname(v), rname(nv));
+                    break;
+                case PIR_RMW_SUB:
+                    fprintf(out, "\tsub %s, %s\n", rname(v), rname(nv));
+                    break;
+                case PIR_RMW_AND:
+                    fprintf(out, "\tand %s, %s\n", rname(v), rname(nv));
+                    break;
+                case PIR_RMW_OR:
+                    fprintf(out, "\tbis %s, %s\n", rname(v), rname(nv));
+                    break;
+                case PIR_RMW_XOR:
+                    fprintf(out, "\txor %s, %s\n", rname(v), rname(nv));
+                    break;
+                case PIR_RMW_NAND:
+                    fprintf(out, "\tand %s, %s\n\tinv %s\n", rname(v), rname(nv), rname(nv));
+                    break;
+                case PIR_RMW_MIN_S:
+                case PIR_RMW_MAX_S:
+                case PIR_RMW_MIN_U:
+                case PIR_RMW_MAX_U: {
+                    uint32_t seq = ctx->local_seq++;
+                    const char *j_keep = ((PirRmwOp)ins->aux_id == PIR_RMW_MIN_S) ? "jl"
+                                       : ((PirRmwOp)ins->aux_id == PIR_RMW_MAX_S) ? "jge"
+                                       : ((PirRmwOp)ins->aux_id == PIR_RMW_MIN_U) ? "jlo" : "jhs";
+                    fprintf(out, "\tcmp%s %s, %s\n", suf, rname(v), rname(nv));
+                    fprintf(out, "\t%s %srmw_%u\n", j_keep, lp, seq);
+                    fprintf(out, "\tmov %s, %s\n", rname(v), rname(nv));
+                    fprintf(out, "%srmw_%u:\n", lp, seq);
+                    break;
+                }
+                case PIR_RMW_XCHG:
+                    fprintf(out, "\tmov %s, %s\n", rname(v), rname(nv));
+                    break;
+            }
             fprintf(out, "\tmov%s %s, 0(%s)\n", suf, rname(nv), rname(p));
             if (save_r12) {
                 fprintf(out, "\tpop r12\n");
@@ -959,12 +990,12 @@ static uint32_t msp_est_inst_bytes(const MFunc *mf, const MInst *ins) {
         case MI_AVR_SHL:
         case MI_AVR_SHR:
         case MI_AVR_SAR:         return 20u;
-        case MI_AVR_FSHR16I:     return 36u;
+        case MI_AVR_FSHR16I:     return 40u;
         case MI_AVR_ADD_CY:      return 8u;
         case MI_AVR_MUL:
         case MI_AVR_ATOMIC_CAS:  return 24u;
-        case MI_AVR_ATOMIC_RMW:  return 28u;
-        case MI_AVR_MUL_WIDE:    return 100u;
+        case MI_AVR_ATOMIC_RMW:  return 32u;
+        case MI_AVR_MUL_WIDE:    return 112u;
         case MI_AVR_SWITCH_TBL: {
             uint32_t jtid = ins->ops[1].u.jtable_id;
             uint32_t nent = (jtid < mf->jtables.len) ? mf->jtables.data[jtid].num_entries : 0u;
@@ -1091,14 +1122,7 @@ static bool msp_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
     blk_off[nb] = cur_off;
     ctx->blk_off = blk_off;
 
-    pir_asm_emit_section_directive(out, mod, target, mf->pir_fn->section,
-                                   PIR_GSEG_DATA, false, false, true);
-    pir_asm_emit_linkage(out, target, mf->pir_fn->linkage, mf->pir_fn->name, msp_needs_sym_quote);
-    fputs("\t.type ", out);
-    pir_asm_emit_sym(out, target, mf->pir_fn->name, NULL, msp_needs_sym_quote);
-    fputs(", @function\n\t.p2align 1\n", out);
-    pir_asm_emit_sym(out, target, mf->pir_fn->name, NULL, msp_needs_sym_quote);
-    fputs(":\n", out);
+    pir_asm_emit_func_prologue(out, mod, target, mf, 1u, "@", msp_needs_sym_quote);
 
     /* Compute inter-block physical register liveness (backward fixed-point over CFG). */
     uint16_t *blk_use = (uint16_t *)calloc((size_t)nb + 1u, sizeof(uint16_t));
@@ -1240,6 +1264,7 @@ static bool msp_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
                                  ((live_after[k2] & (uint16_t)(1u << ((uint32_t)h0 & 15u))) == 0u);
                     if (ins->op == MI_AVR_ADD && !i2->is_signed && h0_2 == h0 && h0_ok &&
                         ca == d_lo && (cb == a_lo || cb == b_lo) && cb != d_lo &&
+                        h0 != ca && h0 != cb &&
                         d_lo != a_hi && d_lo != b_hi && d_hi != d_lo) {
                         if (d_lo == a_lo) {
                             fprintf(out, "\tadd %s, %s\n", rname(b_lo), rname(d_lo));
@@ -1261,10 +1286,17 @@ static bool msp_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
                         continue;
                     }
                     if (ins->op == MI_AVR_SUB && i2->is_signed && h0_2 == h0 && h0_ok &&
-                        ca == a_lo && cb == b_lo && a_lo != b_lo && d_lo != b_lo &&
+                        ca == a_lo && cb == b_lo && a_lo != b_lo &&
+                        d_lo != a_lo && d_lo != b_lo &&
+                        h0 != a_lo && h0 != b_lo &&
                         d_lo != a_hi && d_lo != b_hi && d_hi != d_lo) {
-                        MPReg sub_t = (d_hi == b_hi && d_hi != a_hi) ? pick_tmp(d_hi, a_hi, MREG_NONE) : MSP_R11;
-                        if (sub_t != MREG_NONE) {
+                        bool need_sub_t = (d_hi == b_hi && d_hi != a_hi);
+                        MPReg sub_t = need_sub_t ? pick_tmp(d_hi, a_hi, MREG_NONE) : MSP_R11;
+                        bool sub_t_ok = !need_sub_t ||
+                                        (sub_t != MREG_NONE &&
+                                         (sub_t == MSP_R11 ||
+                                          (mf->used_callee_gp_mask & (1u << sub_t)) != 0u));
+                        if (sub_t_ok) {
                             if (d_lo != a_lo) {
                                 fprintf(out, "\tmov %s, %s\n", rname(a_lo), rname(d_lo));
                             }
@@ -1427,11 +1459,7 @@ static bool msp_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
         free(live_after);
     }
 
-    fputs("\t.size ", out);
-    pir_asm_emit_sym(out, target, mf->pir_fn->name, NULL, msp_needs_sym_quote);
-    fputs(", .-", out);
-    pir_asm_emit_sym(out, target, mf->pir_fn->name, NULL, msp_needs_sym_quote);
-    fputs("\n\n", out);
+    pir_asm_emit_func_epilogue(out, mod, target, mf, msp_needs_sym_quote);
 
     ctx->blk_redir = NULL;
     ctx->blk_off   = NULL;
