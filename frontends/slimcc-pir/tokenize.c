@@ -399,6 +399,7 @@ TokenKind ident_keyword(Token *tok) {
     hashmap_put(&map, "__FUNCTION__", (void *)TK_FUNCTION);
 
     hashmap_put(&map, "__label__", (void *)TK_GNU_label);
+    hashmap_put(&map, "__extension__", (void *)TK_extension);
 
     if (opt_std >= STD_C23)
       hashmap_put(&map, "alignof", (void *)TK_alignof);
@@ -431,6 +432,8 @@ TokenKind ident_keyword(Token *tok) {
     hashmap_put(&map, "short", (void *)TK_short);
     hashmap_put(&map, "int", (void *)TK_int);
     hashmap_put(&map, "long", (void *)TK_long);
+    if (!is_iso_std)
+      hashmap_put(&map, "__int128", (void *)TK_int128);
     hashmap_put(&map, "float", (void *)TK_float);
     hashmap_put(&map, "double", (void *)TK_double);
     if (opt_std >= STD_C99 || !is_iso_std) {

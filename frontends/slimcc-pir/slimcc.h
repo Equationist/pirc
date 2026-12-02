@@ -349,6 +349,7 @@ typedef enum {
   TK_defer,
   TK_FUNCTION,
   TK_GNU_label,
+  TK_extension,
 
   TK_TYPEKW,
   TK_void,
@@ -356,6 +357,7 @@ typedef enum {
   TK_short,
   TK_int,
   TK_long,
+  TK_int128,
   TK_float,
   TK_double,
   TK_Complex,
@@ -539,6 +541,8 @@ struct Obj {
   bool is_always_inline;
   bool is_noinline;
   bool is_noreturn;
+  bool is_constructor;
+  bool is_destructor;
   bool returns_twice;
   bool dont_reuse_stk;
   bool dealloc_vla;
@@ -634,6 +638,11 @@ typedef enum {
   ND_CKD_ARITH,
   ND_THREAD_FENCE,
   ND_UNREACHABLE,
+  ND_TRAP,
+  ND_CLZ,
+  ND_CTZ,
+  ND_POPCNT,
+  ND_BSWAP,
   ND_COMPLEX,
   ND_REAL,
   ND_IMAG,
@@ -853,6 +862,7 @@ typedef enum {
   TY_INT,
   TY_LONG,
   TY_LONGLONG,
+  TY_INT128,
   TY_FLOAT,
   TY_DOUBLE,
   TY_LDOUBLE,
@@ -951,12 +961,14 @@ extern Type *ty_short;
 extern Type *ty_int;
 extern Type *ty_long;
 extern Type *ty_llong;
+extern Type *ty_int128;
 
 extern Type *ty_uchar;
 extern Type *ty_ushort;
 extern Type *ty_uint;
 extern Type *ty_ulong;
 extern Type *ty_ullong;
+extern Type *ty_uint128;
 
 extern Type *ty_float;
 extern Type *ty_double;

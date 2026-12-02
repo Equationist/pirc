@@ -11,12 +11,14 @@ Type *ty_short = &(Type){.kind = TY_SHORT, .size = 2, .align = 2};
 Type *ty_int = &(Type){.kind = TY_INT, .size = 4, .align = 4};
 Type *ty_long = &(Type){.kind = TY_LONG, .size = 8, .align = 8};
 Type *ty_llong = &(Type){.kind = TY_LONGLONG, .size = 8, .align = 8};
+Type *ty_int128 = &(Type){.kind = TY_INT128, .size = 16, .align = 16};
 
 Type *ty_uchar = &(Type){.kind = TY_CHAR, .size = 1, .align = 1, .is_unsigned = true};
 Type *ty_ushort = &(Type){.kind = TY_SHORT, .size = 2, .align = 2, .is_unsigned = true};
 Type *ty_uint = &(Type){.kind = TY_INT, .size = 4, .align = 4, .is_unsigned = true};
 Type *ty_ulong = &(Type){.kind = TY_LONG, .size = 8, .align = 8, .is_unsigned = true};
 Type *ty_ullong = &(Type){.kind = TY_LONGLONG, .size = 8, .align = 8, .is_unsigned = true};
+Type *ty_uint128 = &(Type){.kind = TY_INT128, .size = 16, .align = 16, .is_unsigned = true};
 
 Type *ty_float = &(Type){.kind = TY_FLOAT, .size = 4, .align = 4};
 Type *ty_double = &(Type){.kind = TY_DOUBLE, .size = 8, .align = 8};
@@ -479,7 +481,8 @@ bool is_integer(Type *ty) {
          k == TY_SHORT ||
          k == TY_INT ||
          k == TY_LONG ||
-         k == TY_LONGLONG;
+         k == TY_LONGLONG ||
+         k == TY_INT128;
 }
 
 bool is_int_class(Type *ty) {
@@ -747,6 +750,7 @@ bool is_compatible(Type *t1, Type *t2) {
   case TY_INT:
   case TY_LONG:
   case TY_LONGLONG:
+  case TY_INT128:
     if (t1->is_enum && t2->is_enum) {
       if (!(t1->is_fixed_enum == t2->is_fixed_enum &&
             is_tag_compat(t1, t2) &&
@@ -1065,6 +1069,7 @@ static int int_rank(Type *t) {
   case TY_INT:      return 1;
   case TY_LONG:     return 2;
   case TY_LONGLONG: return 3;
+  case TY_INT128:   return 4;
   }
   internal_error();
 }
@@ -1245,6 +1250,7 @@ static Type *get_common_type(Node **lhs, Node **rhs) {
   case TY_INT:      return ty_uint;
   case TY_LONG:     return ty_ulong;
   case TY_LONGLONG: return ty_ullong;
+  case TY_INT128:   return ty_uint128;
   }
   internal_error();
 }
@@ -1255,6 +1261,7 @@ static Type *unenum(Type *ty) {
     case TY_INT:      return ty->is_unsigned ? ty_uint : ty_int;
     case TY_LONG:     return ty->is_unsigned ? ty_ulong : ty_long;
     case TY_LONGLONG: return ty->is_unsigned ? ty_ullong : ty_llong;
+    case TY_INT128:   return ty->is_unsigned ? ty_uint128 : ty_int128;
     default: {
       ty = copy_type(ty);
       ty->is_enum = false;
@@ -1578,10 +1585,22 @@ void _add_type(Node *node) {
     return;
   case ND_NULL_EXPR:
   case ND_THREAD_FENCE:
-  case ND_UNREACHABLE: {
+  case ND_UNREACHABLE:
+  case ND_TRAP: {
     node->ty = ty_void;
     return;
   }
+  case ND_CLZ:
+  case ND_CTZ:
+  case ND_POPCNT:
+    add_type(node->m.lhs);
+    node->ty = ty_int;
+    return;
+  case ND_BSWAP:
+    add_type(node->m.lhs);
+    if (!node->ty)
+      node->ty = unqual(node->m.lhs->ty);
+    return;
   case ND_POST_INCDEC:
     add_type(node->m.lhs);
     add_type(node->m.rhs);

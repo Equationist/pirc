@@ -328,6 +328,7 @@ static const char *pir_scalar_ty_name(Type *ty) {
   case TY_INT:      return (ty->size == 2) ? "i16" : "i32";
   case TY_LONG:     return (ty->size == 4) ? "i32" : "i64";
   case TY_LONGLONG: return "i64";
+  case TY_INT128:   return "i128";
   case TY_FLOAT:    return "f32";
   case TY_DOUBLE:
   case TY_LDOUBLE:  return "f64";
@@ -1146,6 +1147,7 @@ static int pir_ty_bits(const char *t) {
   if (!strcmp(t, "i32") || !strcmp(t, "f32")) return 32;
   if (!strcmp(t, "ptr")) return pir_ptr_size() * 8;
   if (!strcmp(t, "i64") || !strcmp(t, "f64")) return 64;
+  if (!strcmp(t, "i128")) return 128;
   return 64;
 }
 
@@ -2457,6 +2459,31 @@ static PirVal gen_expr(Node *node) {
     fc->terminated = true;
     return pir_void_val();
 
+  case ND_TRAP:
+    sb_printf(&fc->body_sb, "    trap\n");
+    fc->terminated = true;
+    return pir_void_val();
+
+  case ND_CLZ:
+  case ND_CTZ:
+  case ND_POPCNT:
+  case ND_BSWAP: {
+    PirVal lv = gen_expr(node->m.lhs);
+    ensure_open_block();
+    const char *op = node->kind == ND_CLZ ? "clz"
+                   : node->kind == ND_CTZ ? "ctz"
+                   : node->kind == ND_POPCNT ? "popcnt" : "bswap";
+    int r = new_tid();
+    sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d\n", r, op, lv.ty, lv.id);
+    PirVal res = {r, lv.ty};
+    if (node->kind != ND_BSWAP) {
+      const char *rt = pir_scalar_ty_name(node->ty);
+      if (strcmp(res.ty, rt) != 0)
+        res = emit_cast_val(res, node->m.lhs->ty, node->ty);
+    }
+    return res;
+  }
+
   case ND_NUM: {
     if (is_complex(node->ty)) {
       Type *et = complex_elem_ty(node->ty);
@@ -2517,6 +2544,14 @@ static PirVal gen_expr(Node *node) {
         sb_printf(&fc->body_sb, "    store.i64 %%t%d, %%t%d, align 8\n", cw.id, cp.id);
       }
       PirVal v = {p, "ptr"};
+      return v;
+    }
+    if (node->ty->kind == TY_INT128) {
+      PirVal lo = emit_const_int("i64", (uint64_t)node->num.val);
+      int r = new_tid();
+      sb_printf(&fc->body_sb, "    %%t%d = %s.i128 %%t%d\n",
+                r, node->ty->is_unsigned ? "zext" : "sext", lo.id);
+      PirVal v = {r, "i128"};
       return v;
     }
     return emit_const_int(pir_scalar_ty_name(node->ty), (uint64_t)node->num.val);
@@ -3989,7 +4024,8 @@ int codegen(Obj *prog, FILE *out) {
 
   /* 2. Mark all live globals, functions, and extern references. */
   for (Obj *var = prog; var; var = var->next) {
-    if ((!var->is_static || var->is_used) && (var->is_definition || var->alias_name))
+    if ((!var->is_static || var->is_used || var->is_constructor || var->is_destructor) &&
+        (var->is_definition || var->alias_name))
       mark_live(var);
   }
 
@@ -4010,6 +4046,25 @@ int codegen(Obj *prog, FILE *out) {
     hashmap_put(&emitted_syms, sname, (void *)1);
     if (var->ty->kind != TY_FUNC)
       emit_global_def(&glob_sb, var);
+  }
+
+  /* Emit .init_array / .fini_array entries for GNU constructor/destructor functions */
+  int ctor_idx = 0, dtor_idx = 0;
+  for (Obj *var = prog; var; var = var->next) {
+    if (!var->is_live || !var->is_definition || var->ty->kind != TY_FUNC)
+      continue;
+    if (var->is_constructor) {
+      sb_printf(&glob_sb, "@__pir_ctor_%d = data section \".init_array\" align %d { ptr ",
+                ctor_idx++, pir_ptr_align());
+      sb_emit_sym(&glob_sb, pir_sym_name(var));
+      sb_printf(&glob_sb, " }\n");
+    }
+    if (var->is_destructor) {
+      sb_printf(&glob_sb, "@__pir_dtor_%d = data section \".fini_array\" align %d { ptr ",
+                dtor_idx++, pir_ptr_align());
+      sb_emit_sym(&glob_sb, pir_sym_name(var));
+      sb_printf(&glob_sb, " }\n");
+    }
   }
 
   /* Emit live static local variables BEFORE extern declarations so a static

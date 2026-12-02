@@ -608,7 +608,7 @@ static Macro *new_funclike_macro(char *name, Token **rest, Token *tok) {
     }
     if (is_iso_user_tok(tok) && equal(tok, "__VA_ARGS__"))
       error_tok(tok, "'__VA_ARGS__' cannot be used as a macro parameter name");
-    if (opt_std >= STD_C23 && equal(tok, "__VA_OPT__"))
+    if ((opt_std >= STD_C23 || !is_iso_std) && equal(tok, "__VA_OPT__"))
       error_tok(tok, "'__VA_OPT__' cannot be used as a macro parameter name");
     if (!tok->next->at_bol && tok->next->kind == TK_DOT3) {
       if (is_iso_user_tok(tok))
@@ -699,7 +699,7 @@ static void chk_macro_hash(Macro *m) {
           }
         }
         if (!found && m->has_va_arg &&
-            (equal(nxt, "__VA_ARGS__") || (opt_std >= STD_C23 && equal(nxt, "__VA_OPT__"))))
+            (equal(nxt, "__VA_ARGS__") || ((opt_std >= STD_C23 || !is_iso_std) && equal(nxt, "__VA_OPT__"))))
           found = true;
       }
       if (!found)
@@ -709,7 +709,7 @@ static void chk_macro_hash(Macro *m) {
 }
 
 static void chk_macro_va_opt(Macro *m) {
-  if (opt_std < STD_C23 || !m->has_va_arg)
+  if ((opt_std < STD_C23 && is_iso_std) || !m->has_va_arg)
     return;
   for (Token *t = m->body; t && t->kind != TK_EOF; t = t->next) {
     if (t->kind == TK_IDENT && equal(t, "__VA_OPT__")) {
@@ -945,7 +945,7 @@ static MacroArg *find_arg(Token **rest, Token *tok, MacroContext *ctx) {
     idx++;
   }
 
-  if (opt_std >= STD_C23 && ctx->m->has_va_arg &&
+  if ((opt_std >= STD_C23 || !is_iso_std) && ctx->m->has_va_arg &&
       equal(tok, "__VA_OPT__") && tok->next->kind == TK_LPAREN) {
     MacroArg *arg = arena_malloc(&pp_arena, sizeof(MacroArg));
     arg->tok = read_macro_arg_one(&tok, tok->next->next, true);
@@ -2254,6 +2254,95 @@ static Token *has_builtin_macro(Token *start) {
                 equal(arg, "__builtin_va_end") ||
                 equal(arg, "__builtin_va_arg");
 
+  if (!has_it && !is_iso_std) {
+    has_it = equal(arg, "__builtin_clz") ||
+             equal(arg, "__builtin_clzl") ||
+             equal(arg, "__builtin_clzll") ||
+             equal(arg, "__builtin_ctz") ||
+             equal(arg, "__builtin_ctzl") ||
+             equal(arg, "__builtin_ctzll") ||
+             equal(arg, "__builtin_popcount") ||
+             equal(arg, "__builtin_popcountl") ||
+             equal(arg, "__builtin_popcountll") ||
+             equal(arg, "__builtin_ffs") ||
+             equal(arg, "__builtin_ffsl") ||
+             equal(arg, "__builtin_ffsll") ||
+             equal(arg, "__builtin_parity") ||
+             equal(arg, "__builtin_parityl") ||
+             equal(arg, "__builtin_parityll") ||
+             equal(arg, "__builtin_bswap16") ||
+             equal(arg, "__builtin_bswap32") ||
+             equal(arg, "__builtin_bswap64") ||
+             equal(arg, "__builtin_prefetch") ||
+             equal(arg, "__builtin_trap") ||
+             equal(arg, "__builtin_bzero") ||
+             equal(arg, "__builtin_memcpy") ||
+             equal(arg, "__builtin_memmove") ||
+             equal(arg, "__builtin_memset") ||
+             equal(arg, "__builtin_memcmp") ||
+             equal(arg, "__builtin_strlen") ||
+             equal(arg, "__builtin_strcmp") ||
+             equal(arg, "__builtin_strncmp") ||
+             equal(arg, "__builtin_strcpy") ||
+             equal(arg, "__builtin_strncpy") ||
+             equal(arg, "__builtin_strchr") ||
+             equal(arg, "__builtin_strrchr") ||
+             equal(arg, "__builtin_abs") ||
+             equal(arg, "__builtin_labs") ||
+             equal(arg, "__builtin_llabs") ||
+             equal(arg, "__builtin_fabs") ||
+             equal(arg, "__builtin_fabsf") ||
+             equal(arg, "__builtin_sqrt") ||
+             equal(arg, "__builtin_sqrtf") ||
+             equal(arg, "__builtin_inf") ||
+             equal(arg, "__builtin_inff") ||
+             equal(arg, "__builtin_huge_val") ||
+             equal(arg, "__builtin_huge_valf") ||
+             equal(arg, "__builtin_nan") ||
+             equal(arg, "__builtin_nanf") ||
+             equal(arg, "__atomic_load_n") ||
+             equal(arg, "__atomic_load") ||
+             equal(arg, "__atomic_store_n") ||
+             equal(arg, "__atomic_store") ||
+             equal(arg, "__atomic_exchange_n") ||
+             equal(arg, "__atomic_exchange") ||
+             equal(arg, "__atomic_compare_exchange_n") ||
+             equal(arg, "__atomic_compare_exchange") ||
+             equal(arg, "__atomic_fetch_add") ||
+             equal(arg, "__atomic_fetch_sub") ||
+             equal(arg, "__atomic_fetch_and") ||
+             equal(arg, "__atomic_fetch_or") ||
+             equal(arg, "__atomic_fetch_xor") ||
+             equal(arg, "__atomic_fetch_nand") ||
+             equal(arg, "__atomic_add_fetch") ||
+             equal(arg, "__atomic_sub_fetch") ||
+             equal(arg, "__atomic_and_fetch") ||
+             equal(arg, "__atomic_or_fetch") ||
+             equal(arg, "__atomic_xor_fetch") ||
+             equal(arg, "__atomic_nand_fetch") ||
+             equal(arg, "__atomic_thread_fence") ||
+             equal(arg, "__atomic_signal_fence") ||
+             equal(arg, "__atomic_test_and_set") ||
+             equal(arg, "__atomic_clear") ||
+             equal(arg, "__sync_fetch_and_add") ||
+             equal(arg, "__sync_fetch_and_sub") ||
+             equal(arg, "__sync_fetch_and_or") ||
+             equal(arg, "__sync_fetch_and_and") ||
+             equal(arg, "__sync_fetch_and_xor") ||
+             equal(arg, "__sync_fetch_and_nand") ||
+             equal(arg, "__sync_add_and_fetch") ||
+             equal(arg, "__sync_sub_and_fetch") ||
+             equal(arg, "__sync_or_and_fetch") ||
+             equal(arg, "__sync_and_and_fetch") ||
+             equal(arg, "__sync_xor_and_fetch") ||
+             equal(arg, "__sync_nand_and_fetch") ||
+             equal(arg, "__sync_bool_compare_and_swap") ||
+             equal(arg, "__sync_val_compare_and_swap") ||
+             equal(arg, "__sync_lock_test_and_set") ||
+             equal(arg, "__sync_lock_release") ||
+             equal(arg, "__sync_synchronize");
+  }
+
   return new_bool_int_token(has_it, start, end);
 }
 
@@ -2377,6 +2466,24 @@ void init_macros(void) {
     define_macro("__AARCH64EL__", "1");
   }
   define_macro("__SLIMCC_PIR__", "1");
+
+  if (!is_iso_std) {
+    if (!is_ilp32_pir_target() && !is_ip16_pir_target())
+      define_macro("__SIZEOF_INT128__", "16");
+    define_macro("__ATOMIC_RELAXED", "0");
+    define_macro("__ATOMIC_CONSUME", "1");
+    define_macro("__ATOMIC_ACQUIRE", "2");
+    define_macro("__ATOMIC_RELEASE", "3");
+    define_macro("__ATOMIC_ACQ_REL", "4");
+    define_macro("__ATOMIC_SEQ_CST", "5");
+    define_macro("__GCC_ATOMIC_BOOL_LOCK_FREE", "2");
+    define_macro("__GCC_ATOMIC_CHAR_LOCK_FREE", "2");
+    define_macro("__GCC_ATOMIC_SHORT_LOCK_FREE", "2");
+    define_macro("__GCC_ATOMIC_INT_LOCK_FREE", "2");
+    define_macro("__GCC_ATOMIC_LONG_LOCK_FREE", "2");
+    define_macro("__GCC_ATOMIC_LLONG_LOCK_FREE", "2");
+    define_macro("__GCC_ATOMIC_POINTER_LOCK_FREE", "2");
+  }
 
   add_builtin("__DATE__", date_macro, true);
   add_builtin("__TIME__", time_macro, true);
@@ -2520,6 +2627,10 @@ static bool is_gnu_attr(Token *tok) {
 
     if (opt_fake_always_inline)
       PutAttr("always_inline");
+    if (!is_iso_std) {
+      PutAttr("constructor");
+      PutAttr("destructor");
+    }
   }
   return hashmap_get2(&map, tok->loc, tok->len);
 }
@@ -2574,6 +2685,10 @@ static void filter_attr(Token *tok, Token **lst, bool is_bracket) {
       tok = skip_paren(tok);
     else
       tok = tok->next;
+
+    if (!is_bracket && is_iso_user_tok(tok) &&
+        (equal_ext(tok, "constructor") || equal_ext(tok, "destructor")))
+      error_tok(tok, "'%.*s' attribute is a GNU extension", tok->len, tok->loc);
 
     if (is_supported) {
       Token head = {0};
@@ -2767,17 +2882,17 @@ Token *prepare_parse(Token *tok) {
     bool is_arm64_linux = !is_x64_pir_target() && !is_ilp32_pir_target() &&
                           !is_ip16_pir_target() &&
                           opt_pir_target && strstr(opt_pir_target, "linux") != NULL;
-    const char *builtins_src = is_x64_pir_target()
+    const char *int128_defs = !is_iso_std
+      ? "typedef unsigned __int128 __uint128_t;"
+        "typedef __int128 __int128_t;"
+      : "typedef struct { unsigned long long __lo, __hi; } __attribute__((aligned(16))) __uint128_t;"
+        "typedef struct { unsigned long long __lo, __hi; } __attribute__((aligned(16))) __int128_t;";
+    const char *va_defs = is_x64_pir_target()
       ? "typedef struct { unsigned int gp_offset; unsigned int fp_offset; void *overflow_arg_area; void *reg_save_area; } __builtin_va_list[1];"
-        "typedef struct { unsigned long long __lo, __hi; } __attribute__((aligned(16))) __uint128_t;"
-        "typedef struct { unsigned long long __lo, __hi; } __attribute__((aligned(16))) __int128_t;"
       : is_arm64_linux
       ? "typedef struct __va_list { void *__stack; void *__gr_top; void *__vr_top; int __gr_offs; int __vr_offs; } __builtin_va_list;"
-        "typedef struct { unsigned long long __lo, __hi; } __attribute__((aligned(16))) __uint128_t;"
-        "typedef struct { unsigned long long __lo, __hi; } __attribute__((aligned(16))) __int128_t;"
-      : "typedef char *__builtin_va_list;"
-        "typedef struct { unsigned long long __lo, __hi; } __attribute__((aligned(16))) __uint128_t;"
-        "typedef struct { unsigned long long __lo, __hi; } __attribute__((aligned(16))) __int128_t;";
+      : "typedef char *__builtin_va_list;";
+    char *builtins_src = format("%s%s", va_defs, int128_defs);
     Token *head = tokenize(new_file("slimcc_builtins", builtins_src),
                            NULL, &cur);
 

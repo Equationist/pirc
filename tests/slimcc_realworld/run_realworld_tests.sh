@@ -40,6 +40,7 @@ echo "[slimcc-realworld] Testing macOS SDK headers (default + strict ISO modes).
 cat << 'EOF' > "$TMP/sdk_headers.c"
 #include <TargetConditionals.h>
 #include <arpa/inet.h>
+#include <libkern/OSByteOrder.h>
 #include <signal.h>
 #include <sys/select.h>
 #include <os/lock.h>
@@ -244,6 +245,263 @@ EOF
 run_compile_exec "loop_rot_dom_O0" -O0 "$TMP/loop_rot_dom.c"
 run_compile_exec "loop_rot_dom_O1" -O1 "$TMP/loop_rot_dom.c"
 run_compile_exec "loop_rot_dom_O2" -O2 "$TMP/loop_rot_dom.c"
+
+echo "[slimcc-realworld] Testing GNU extensions (positive in GNU mode, rejected in strict ISO modes)..."
+
+expect_reject_iso() {
+    local name="$1"; local file="$2"
+    local std
+    for std in c99 c17; do
+        if "$SLIMCC" -O2 -std="$std" -c "$file" -o "$TMP/${name}_${std}.o" >/dev/null 2>&1; then
+            fail "${name}_reject_${std} (unexpectedly accepted under -std=${std})"
+            return
+        fi
+    done
+    ok "${name}_rejected_in_strict_iso"
+}
+
+# 1. __extension__ (expression, top-level decl, struct/bitfield member)
+cat << 'EOF' > "$TMP/ext_extension.c"
+__extension__ typedef long long ext_i64;
+struct Bits { __extension__ unsigned int a : 3; __extension__ unsigned int b : 5; };
+int main(void) {
+    __extension__ ext_i64 v = __extension__ ({ ext_i64 x = 40; x + 2; });
+    struct Bits bs = { 5, 17 };
+    return (v == 42 && bs.a == 5 && bs.b == 17) ? 0 : 1;
+}
+EOF
+run_compile_exec "gnu_extension_kw" -O2 "$TMP/ext_extension.c"
+expect_reject_iso "gnu_extension_kw" "$TMP/ext_extension.c"
+
+cat << 'EOF' > "$TMP/ext_extension_expr.c"
+int main(void) { int x = __extension__ 42; return x == 42 ? 0 : 1; }
+EOF
+expect_reject_iso "gnu_extension_expr" "$TMP/ext_extension_expr.c"
+
+# 2. __int128 / unsigned __int128 / __SIZEOF_INT128__
+cat << 'EOF' > "$TMP/ext_int128.c"
+#if !defined(__SIZEOF_INT128__) || __SIZEOF_INT128__ != 16
+#error "__SIZEOF_INT128__ must be 16 in GNU mode"
+#endif
+static __int128 g_neg = -5;
+static unsigned __int128 g_pos = 42;
+__attribute__((noinline))
+unsigned __int128 mul128(unsigned long long a, unsigned long long b) {
+    return (unsigned __int128)a * (unsigned __int128)b;
+}
+int main(void) {
+    __int128 a = 1;
+    a <<= 70;
+    __uint128_t b = (__uint128_t)a >> 70;
+    __uint128_t p = mul128(1000000000000ULL, 1000000000000ULL);
+    unsigned long long q = (unsigned long long)(p / 1000000000000ULL);
+    if (b != 1 || q != 1000000000000ULL) return 1;
+    if (g_neg + 5 != 0 || g_pos != 42) return 2;
+    if (sizeof(__int128) != 16 || _Alignof(__int128) != 16) return 3;
+    return 0;
+}
+EOF
+run_compile_exec "gnu_int128" -O2 "$TMP/ext_int128.c"
+expect_reject_iso "gnu_int128" "$TMP/ext_int128.c"
+
+# Verify __SIZEOF_INT128__ and __ATOMIC_* are NOT defined in strict ISO mode
+cat << 'EOF' > "$TMP/iso_no_gnu_macros.c"
+#ifdef __SIZEOF_INT128__
+#error "__SIZEOF_INT128__ defined in strict ISO mode"
+#endif
+#ifdef __ATOMIC_RELAXED
+#error "__ATOMIC_RELAXED defined in strict ISO mode"
+#endif
+#if __has_builtin(__builtin_clz) || __has_builtin(__builtin_bswap32) || \
+    __has_builtin(__builtin_memcpy) || __has_builtin(__atomic_load_n) || \
+    __has_builtin(__sync_fetch_and_add)
+#error "GNU __has_builtin returned 1 in strict ISO mode"
+#endif
+#if __has_attribute(constructor) || __has_attribute(destructor)
+#error "GNU constructor/destructor __has_attribute returned 1 in strict ISO mode"
+#endif
+int main(void) { return 0; }
+EOF
+run_compile_exec "iso_c99_no_gnu_macros" -O2 -std=c99 "$TMP/iso_no_gnu_macros.c"
+run_compile_exec "iso_c17_no_gnu_macros" -O2 -std=c17 "$TMP/iso_no_gnu_macros.c"
+
+# 3. __VA_OPT__ in GNU17 (allowed) vs strict C99/C17 (not special)
+cat << 'EOF' > "$TMP/ext_va_opt.c"
+#define SUM1(a, ...) sum2(a __VA_OPT__(+) __VA_ARGS__)
+static int sum2(int x) { return x; }
+int main(void) {
+    return (SUM1(42) == 42 && SUM1(40, 2) == 42) ? 0 : 1;
+}
+EOF
+run_compile_exec "gnu_va_opt_gnu17" -O2 -std=gnu17 "$TMP/ext_va_opt.c"
+run_compile_exec "iso_va_opt_c23"   -O2 -std=c23   "$TMP/ext_va_opt.c"
+expect_reject_iso "gnu_va_opt" "$TMP/ext_va_opt.c"
+
+# 4. GNU designated initializer { field: val }
+cat << 'EOF' > "$TMP/ext_gnu_desg.c"
+struct Pair { int a, b; };
+union U { int i; long l; };
+int main(void) {
+    struct Pair p = { b: 40, a: 2 };
+    union U u = { l: 42L };
+    return (p.a + p.b == 42 && u.l == 42L) ? 0 : 1;
+}
+EOF
+run_compile_exec "gnu_designated_init" -O2 "$TMP/ext_gnu_desg.c"
+expect_reject_iso "gnu_designated_init" "$TMP/ext_gnu_desg.c"
+
+# 5. GNU cast to union (union U)expr
+cat << 'EOF' > "$TMP/ext_cast_union.c"
+union U { int i; double d; };
+int main(void) {
+    union U a = (union U)42;
+    union U b = (union U)3.5;
+    return (a.i == 42 && b.d == 3.5) ? 0 : 1;
+}
+EOF
+run_compile_exec "gnu_cast_to_union" -O2 "$TMP/ext_cast_union.c"
+expect_reject_iso "gnu_cast_to_union" "$TMP/ext_cast_union.c"
+
+# 6. __attribute__((constructor)) / __attribute__((destructor))
+cat << 'EOF' > "$TMP/ext_ctor_dtor.c"
+#if !__has_attribute(constructor) || !__has_attribute(destructor)
+#error "constructor/destructor attribute should be reported in GNU mode"
+#endif
+static int state = 0;
+__attribute__((constructor)) static void init_fn(void) { state += 40; }
+__attribute__((constructor(101))) static void init_fn2(void) { state += 2; }
+__attribute__((destructor)) static void fini_fn(void) { (void)state; }
+int main(void) { return state == 42 ? 0 : 1; }
+EOF
+run_compile_exec "gnu_ctor_dtor" -O2 "$TMP/ext_ctor_dtor.c"
+expect_reject_iso "gnu_ctor_dtor" "$TMP/ext_ctor_dtor.c"
+
+# 7. Trivial inline asm barriers & hints
+cat << 'EOF' > "$TMP/ext_inline_asm.c"
+int main(void) {
+    int x = 42;
+    __asm__ __volatile__ ("" ::: "memory");
+    __asm__ __volatile__ ("isb" ::: "memory");
+    __asm__ __volatile__ ("nop");
+    __asm__ __volatile__ ("yield");
+    __asm__ __volatile__ ("prfm pldl1keep, %0" :: "Q"(*(const char *)&x));
+    return x == 42 ? 0 : 1;
+}
+EOF
+run_compile_exec "gnu_inline_asm_barriers_hints" -O2 "$TMP/ext_inline_asm.c"
+expect_reject_iso "gnu_inline_asm_barriers_hints" "$TMP/ext_inline_asm.c"
+
+# 8. Bit-manipulation & bswap builtins (runtime + compile-time constant expr)
+cat << 'EOF' > "$TMP/ext_bit_builtins.c"
+#include <stdint.h>
+#if !__has_builtin(__builtin_clz) || !__has_builtin(__builtin_bswap64)
+#error "bit builtins should be reported by __has_builtin in GNU mode"
+#endif
+enum {
+    C_CLZ = __builtin_clz(1u),
+    C_CTZ = __builtin_ctz(8u),
+    C_POP = __builtin_popcount(0xF0Fu),
+    C_BS16 = __builtin_bswap16(0x1234u),
+    C_BS32 = __builtin_bswap32(0x12345678u),
+};
+static volatile unsigned int vu = 0x00100000u;
+static volatile unsigned long long vull = 0x0123456789ABCDEFULL;
+int main(void) {
+    if (C_CLZ != 31 || C_CTZ != 3 || C_POP != 8 || C_BS16 != 0x3412 || C_BS32 != 0x78563412)
+        return 1;
+    if (__builtin_clz(vu) != 11) return 2;
+    if (__builtin_ctz(vu) != 20) return 3;
+    if (__builtin_popcount(vu | 7u) != 4) return 4;
+    if (__builtin_clzll(1ULL << 60) != 3) return 5;
+    if (__builtin_ctzll(1ULL << 40) != 40) return 6;
+    if (__builtin_popcountll(0xFF00FF00FFULL) != 24) return 7;
+    if (__builtin_ffs(0) != 0 || __builtin_ffs(0x10) != 5) return 8;
+    if (__builtin_ffsll(0) != 0 || __builtin_ffsll(1ULL << 40) != 41) return 9;
+    if (__builtin_parity(0x7u) != 1 || __builtin_parity(0x3u) != 0) return 10;
+    if (__builtin_bswap16(0xABCDu) != 0xCDABu) return 11;
+    if (__builtin_bswap32(0x12345678u) != 0x78563412u) return 12;
+    if (__builtin_bswap64(vull) != 0xEFCDAB8967452301ULL) return 13;
+    return 0;
+}
+EOF
+run_compile_exec "gnu_bit_builtins" -O2 "$TMP/ext_bit_builtins.c"
+expect_reject_iso "gnu_bit_builtins" "$TMP/ext_bit_builtins.c"
+
+# 9. Utility & libc builtins
+cat << 'EOF' > "$TMP/ext_libc_builtins.c"
+int main(void) {
+    char a[16], b[16] = "hello";
+    __builtin_prefetch(b, 0, 3);
+    if (0) __builtin_trap();
+    __builtin_bzero(a, sizeof(a));
+    if (a[0] != 0 || a[15] != 0) return 1;
+    __builtin_memcpy(a, b, 6);
+    if (__builtin_memcmp(a, "hello", 6) != 0) return 2;
+    if (__builtin_strlen(a) != 5) return 3;
+    if (__builtin_strcmp(a, "hello") != 0) return 4;
+    if (__builtin_abs(-42) != 42) return 5;
+    if (__builtin_fabs(-3.25) != 3.25) return 6;
+    double inf = __builtin_inf();
+    double nanv = __builtin_nan("");
+    if (!(inf > 1e300) || (nanv == nanv)) return 7;
+    return 0;
+}
+EOF
+run_compile_exec "gnu_libc_builtins" -O2 "$TMP/ext_libc_builtins.c"
+expect_reject_iso "gnu_libc_builtins" "$TMP/ext_libc_builtins.c"
+
+# 10. GNU/Clang __atomic_* builtins
+cat << 'EOF' > "$TMP/ext_atomic_builtins.c"
+#if !defined(__ATOMIC_RELAXED) || !defined(__ATOMIC_SEQ_CST)
+#error "__ATOMIC_* macros missing in GNU mode"
+#endif
+int main(void) {
+    int x = 10, out = 0, exp = 15;
+    __atomic_store_n(&x, 12, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&x, __ATOMIC_ACQUIRE) != 12) return 1;
+    if (__atomic_fetch_add(&x, 3, __ATOMIC_SEQ_CST) != 12) return 2;
+    if (x != 15) return 3;
+    if (__atomic_add_fetch(&x, 5, __ATOMIC_SEQ_CST) != 20) return 4;
+    if (__atomic_sub_fetch(&x, 5, __ATOMIC_SEQ_CST) != 15) return 5;
+    if (!__atomic_compare_exchange_n(&x, &exp, 42, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) return 6;
+    if (x != 42) return 7;
+    if (__atomic_exchange_n(&x, 99, __ATOMIC_ACQ_REL) != 42) return 8;
+    __atomic_load(&x, &out, __ATOMIC_SEQ_CST);
+    if (out != 99) return 9;
+    int nv = 0x0F;
+    __atomic_store(&x, &nv, __ATOMIC_SEQ_CST);
+    if (__atomic_fetch_nand(&x, 0x03, __ATOMIC_SEQ_CST) != 0x0F) return 10;
+    if (x != ~(0x0F & 0x03)) return 11;
+    unsigned char flag = 0;
+    if (__atomic_test_and_set(&flag, __ATOMIC_ACQUIRE) != 0 || flag != 1) return 12;
+    __atomic_clear(&flag, __ATOMIC_RELEASE);
+    if (flag != 0) return 13;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return 0;
+}
+EOF
+run_compile_exec "gnu_atomic_builtins" -O2 "$TMP/ext_atomic_builtins.c"
+expect_reject_iso "gnu_atomic_builtins" "$TMP/ext_atomic_builtins.c"
+
+# 11. Legacy GCC __sync_* builtins
+cat << 'EOF' > "$TMP/ext_sync_builtins.c"
+int main(void) {
+    int x = 10;
+    if (__sync_fetch_and_add(&x, 5) != 10 || x != 15) return 1;
+    if (__sync_add_and_fetch(&x, 5) != 20 || x != 20) return 2;
+    if (__sync_sub_and_fetch(&x, 2) != 18 || x != 18) return 3;
+    if (!__sync_bool_compare_and_swap(&x, 18, 42) || x != 42) return 4;
+    if (__sync_bool_compare_and_swap(&x, 18, 99) || x != 42) return 5;
+    if (__sync_val_compare_and_swap(&x, 42, 77) != 42 || x != 77) return 6;
+    if (__sync_lock_test_and_set(&x, 1) != 77 || x != 1) return 7;
+    __sync_lock_release(&x);
+    if (x != 0) return 8;
+    __sync_synchronize();
+    return 0;
+}
+EOF
+run_compile_exec "gnu_sync_builtins" -O2 "$TMP/ext_sync_builtins.c"
+expect_reject_iso "gnu_sync_builtins" "$TMP/ext_sync_builtins.c"
 
 echo ""
 echo "[slimcc-realworld] Summary: $PASS passed, $FAIL failed"
