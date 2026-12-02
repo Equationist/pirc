@@ -1293,11 +1293,29 @@ static int cmp_iv_order(const void *pa, const void *pb) {
 }
 
 static uint64_t iv_spill_score(const LiveInterval *iv) {
-    if (iv->is_remat) return 0u;
+    uint64_t w = (uint64_t)iv->spill_weight;
+    if (iv->is_remat) {
+        /* Outside loops, prefer spilling rematerializable values over real vregs;
+         * inside loops, charge half weight so loop-hot sp+imm/sym_addr stay in regs. */
+        if (w <= 8u) return 0u;
+        w >>= 1u;
+    }
     uint32_t s = iv_start(iv);
     uint32_t e = iv_end(iv);
     uint64_t span = (e > s) ? (uint64_t)(e - s) : 1u;
-    uint64_t sc = ((uint64_t)iv->spill_weight << 16u) / (span + 8u);
+    /* Sublinear (sqrt) span penalty: short temporaries (span 1..4) still strongly
+     * beat long same-depth variables (e.g. unrolled SHA-256), while outer-depth
+     * loop-hot variables (POW64 weight) beat short lower-depth temps. */
+    uint64_t r = 1u;
+    if (span > 1u) {
+        uint64_t x = span;
+        r = 1u;
+        while ((r << 1u) * (r << 1u) <= x && r < 65536u) r <<= 1u;
+        r = (r + x / r) >> 1u;
+        r = (r + x / r) >> 1u;
+        if (r == 0u) r = 1u;
+    }
+    uint64_t sc = (w << 16u) / r;
     return sc > 0u ? sc : 1u;
 }
 

@@ -962,7 +962,7 @@ static LocalInfo *register_local(Obj *var, bool is_param) {
   }
 
   if (is_mem_val_ty(var->ty) || var->ty->kind == TY_ARRAY || var->ty->kind == TY_VLA) {
-    if (var->ty->kind == TY_ARRAY && var->ty->size >= 16 && al < 16)
+    if (!is_ilp32_pir_target() && var->ty->kind == TY_ARRAY && var->ty->size >= 16 && al < 16)
       al = 16;
     li->align = al;
     li->slot_id = emit_entry_alloca(li->size, al);
@@ -2678,7 +2678,20 @@ static PirVal gen_expr(Node *node) {
     ensure_open_block();
     int32_t al = li->align > 0 ? li->align : 1;
     int32_t p2 = align_floor_pow2(al);
-    if (node->m.var->ty->size > 0) {
+    /* Skip zero-fill memset if the init sequence is a single full-object copy
+     * from a zero-padded anonymous constant global (INIT_NUM_SEQ / INIT_STR_ARRAY). */
+    bool full_ro_copy = false;
+    if (node->m.lhs && !node->m.lhs->next && node->m.lhs->kind == ND_ASSIGN &&
+        node->m.lhs->m.lhs && node->m.lhs->m.lhs->kind == ND_VAR &&
+        node->m.lhs->m.lhs->m.var == node->m.var &&
+        node->m.lhs->m.lhs->ty->size == node->m.var->ty->size &&
+        node->m.lhs->m.rhs && node->m.lhs->m.rhs->kind == ND_VAR &&
+        node->m.lhs->m.rhs->m.var->is_string_lit &&
+        node->m.lhs->m.rhs->ty->size == node->m.var->ty->size &&
+        !(get_elem(node->m.var->ty)->qual & Q_VOLATILE)) {
+      full_ro_copy = true;
+    }
+    if (!full_ro_copy && node->m.var->ty->size > 0) {
       if (get_elem(node->m.var->ty)->qual & Q_VOLATILE) {
         emit_volatile_mem_chunks(emit_loc_ptr(li->slot_id), pir_void_val(), true,
                                  node->m.var->ty->size, p2, false, true);

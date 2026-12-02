@@ -20,7 +20,7 @@
 typedef struct {
     PirAsmBaseCtx   base;
     const uint32_t *blk_redir;
-    const bool     *blk_skip;
+    bool           *blk_skip;
     uint32_t        cur_blk;
     uint32_t        local_lbl_seq;
 } T2AsmCtx;
@@ -321,7 +321,7 @@ static uint64_t t2_inst_max_bytes(const MFunc *mf, const MInst *mi) {
         case MI_T2_LOAD_IMM_FP: case MI_T2_FCMP_SET:
             return 24u;
         case MI_T2_BITOP:
-            return (mi->aux_id == 4u) ? 96u : 8u;
+            return (mi->aux_id == 4u) ? 96u : (mi->aux_id >= 5u ? 4u : 8u);
         case MI_T2_ATOMIC_RMW: case MI_T2_ATOMIC_CAS:
             return 96u;
         case MI_T2_SWITCH_TBL:
@@ -882,6 +882,14 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 }
             } else if (ins->aux_id == 3u) {
                 fprintf(out, "\trbit %s, %s\n", gp_name(d), gp_name(s));
+            } else if (ins->aux_id == 5u) {
+                uint32_t imm = (uint32_t)ins->ops[2].u.imm;
+                uint32_t lsb = imm & 0xFFu;
+                uint32_t w   = (imm >> 8u) & 0xFFu;
+                fprintf(out, "\tubfx %s, %s, #%u, #%u\n", gp_name(d), gp_name(s), lsb, w);
+            } else if (ins->aux_id == 6u) {
+                uint32_t sat = (uint32_t)ins->ops[2].u.imm;
+                fprintf(out, "\tusat %s, #%u, %s\n", gp_name(d), sat, gp_name(s));
             } else {
                 /* SWAR 32-bit popcount using two temps distinct from d and s. */
                 static const MPReg CANDS[4] = { T2_R12, T2_R11, T2_R10, T2_R0 };
@@ -1542,6 +1550,7 @@ static bool t2_inst_preserves_flags_and_reg(const MInst *mid, MPReg dst) {
         case MI_T2_LD_IDX:
         case MI_T2_ST_IDX:
         case MI_T2_MOV:
+        case MI_T2_EXT:
         case MI_T2_MLA:
         case MI_T2_MLS:
         case MI_T2_VMOV_F:
@@ -1560,6 +1569,24 @@ static bool t2_inst_preserves_flags_and_reg(const MInst *mid, MPReg dst) {
         case MI_T2_FCVT_I2F:
         case MI_T2_FCVT_F2I:
             return true;
+        case MI_T2_BITOP:
+            return mid->aux_id == 5u || mid->aux_id == 6u;
+        case MI_T2_ADDI: {
+            if (mid->aux_id != 0u || mid->op_count < 3u ||
+                mid->ops[0].kind != MOP_PREG || mid->ops[1].kind != MOP_PREG ||
+                mid->ops[2].kind != MOP_IMM) {
+                return false;
+            }
+            MPReg d = mid->ops[0].u.preg, s = mid->ops[1].u.preg;
+            int32_t s32 = (int32_t)mid->ops[2].u.imm;
+            if (s32 == 0) return true;
+            if (s32 < -4095 || s32 > 4095) return false;
+            if (t2_is_lo(d) && t2_is_lo(s)) {
+                if (s32 >= -7 && s32 <= 7) return false;
+                if (d == s && s32 >= -255 && s32 <= 255) return false;
+            }
+            return true;
+        }
         case MI_T2_LD:
         case MI_T2_ST:
             return mid->ops[2].kind == MOP_IMM &&
@@ -1589,15 +1616,77 @@ static uint64_t t2_preg_bit(MPReg r, bool is_wide_fp) {
     return 0u;
 }
 
+static uint64_t t2_live_step_inst(const MInst *ins, uint64_t live) {
+    /* Return regs (r0..r3, s0..s7) + callee-saved (r4..r11, s16..s31) + sp/lr. */
+    const uint64_t ret_live  = UINT64_C(0x6FFF) | (UINT64_C(0xFFFF00FF) << 32u);
+    const uint64_t call_clob = UINT64_C(0x500F) | (UINT64_C(0x0000FFFF) << 32u);
+    const uint64_t call_use  = UINT64_C(0x200F) | (UINT64_C(0x0000FFFF) << 32u);
+    switch ((unsigned)ins->op) {
+        case MI_T2_RET:
+            return live | ret_live;
+        case MI_T2_TRAP:
+            return UINT64_C(0xFFFF) | (UINT64_C(0xFFFFFFFF) << 32u);
+        case MI_T2_POP: {
+            uint32_t m = (uint32_t)ins->ops[0].u.imm;
+            if (m & (1u << 15u)) live |= ret_live;
+            live &= ~(uint64_t)(m & 0xFFFFu);
+            return live | (UINT64_C(1) << 13u);
+        }
+        case MI_T2_PUSH: {
+            uint32_t m = (uint32_t)ins->ops[0].u.imm;
+            return live | (uint64_t)(m & 0xFFFFu) | (UINT64_C(1) << 13u);
+        }
+        case MI_T2_VPOP: {
+            uint32_t first = (uint32_t)ins->ops[0].u.imm;
+            uint32_t cnt   = (uint32_t)ins->ops[1].u.imm;
+            for (uint32_t q = 0u; q < cnt && first + q < 16u; ++q) {
+                live &= ~(UINT64_C(3) << (32u + 2u * (first + q)));
+            }
+            return live | (UINT64_C(1) << 13u);
+        }
+        case MI_T2_VPUSH: {
+            uint32_t first = (uint32_t)ins->ops[0].u.imm;
+            uint32_t cnt   = (uint32_t)ins->ops[1].u.imm;
+            for (uint32_t q = 0u; q < cnt && first + q < 16u; ++q) {
+                live |= (UINT64_C(3) << (32u + 2u * (first + q)));
+            }
+            return live | (UINT64_C(1) << 13u);
+        }
+        case MI_T2_CALL:
+        case MI_T2_CALL_IND:
+            live = (live & ~call_clob) | call_use;
+            if (ins->op == MI_T2_CALL_IND && ins->op_count >= 1u &&
+                ins->ops[0].kind == MOP_PREG) {
+                live |= t2_preg_bit(ins->ops[0].u.preg, false);
+            }
+            return live;
+        case MI_T2_ADJ_SP:
+            return live | (UINT64_C(1) << 13u);
+        default: {
+            bool fp_use_w = (ins->width == 8u || ins->op == MI_T2_FCVT_F2F ||
+                             ins->op == MI_T2_VMOV_D2G || ins->op == MI_T2_UNPACK_S);
+            bool fp_def_w = (ins->width == 8u || ins->op == MI_T2_VMOV_G2D ||
+                             ins->op == MI_T2_PACK_S2);
+            for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                if (ins->ops[k].kind == MOP_PREG && ins->ops[k].is_def && !ins->ops[k].is_use) {
+                    live &= ~t2_preg_bit(ins->ops[k].u.preg, fp_def_w);
+                }
+            }
+            for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                if (ins->ops[k].kind == MOP_PREG && ins->ops[k].is_use) {
+                    live |= t2_preg_bit(ins->ops[k].u.preg, fp_use_w);
+                }
+            }
+            return live;
+        }
+    }
+}
+
 /* Exact conservative backward liveness over physical GP (0..15) and VFP single (32..63) regs. */
 static uint64_t *t2_compute_live_in(const MFunc *mf) {
     uint32_t nb = mf->blocks.len;
     uint64_t *live_in = (uint64_t *)calloc((size_t)nb + 1u, sizeof(uint64_t));
     if (!live_in) abort();
-    /* Return regs (r0..r3, s0..s7) + callee-saved (r4..r11, s16..s31) + sp/lr. */
-    const uint64_t ret_live  = UINT64_C(0x6FFF) | (UINT64_C(0xFFFF00FF) << 32u);
-    const uint64_t call_clob = UINT64_C(0x500F) | (UINT64_C(0x0000FFFF) << 32u);
-    const uint64_t call_use  = UINT64_C(0x200F) | (UINT64_C(0x0000FFFF) << 32u);
 
     bool changed = true;
     while (changed) {
@@ -1610,73 +1699,7 @@ static uint64_t *t2_compute_live_in(const MFunc *mf) {
                 if (sb < nb) live |= live_in[sb];
             }
             for (uint32_t j = blk->insts.len; j-- > 0u; ) {
-                const MInst *ins = &blk->insts.data[j];
-                switch ((unsigned)ins->op) {
-                    case MI_T2_RET:
-                        live |= ret_live;
-                        break;
-                    case MI_T2_TRAP:
-                        live = UINT64_C(0xFFFF) | (UINT64_C(0xFFFFFFFF) << 32u);
-                        break;
-                    case MI_T2_POP: {
-                        uint32_t m = (uint32_t)ins->ops[0].u.imm;
-                        if (m & (1u << 15u)) live |= ret_live;
-                        live &= ~(uint64_t)(m & 0xFFFFu);
-                        live |= (UINT64_C(1) << 13u);
-                        break;
-                    }
-                    case MI_T2_PUSH: {
-                        uint32_t m = (uint32_t)ins->ops[0].u.imm;
-                        live |= (uint64_t)(m & 0xFFFFu) | (UINT64_C(1) << 13u);
-                        break;
-                    }
-                    case MI_T2_VPOP: {
-                        uint32_t first = (uint32_t)ins->ops[0].u.imm;
-                        uint32_t cnt   = (uint32_t)ins->ops[1].u.imm;
-                        for (uint32_t q = 0u; q < cnt && first + q < 16u; ++q) {
-                            live &= ~(UINT64_C(3) << (32u + 2u * (first + q)));
-                        }
-                        live |= (UINT64_C(1) << 13u);
-                        break;
-                    }
-                    case MI_T2_VPUSH: {
-                        uint32_t first = (uint32_t)ins->ops[0].u.imm;
-                        uint32_t cnt   = (uint32_t)ins->ops[1].u.imm;
-                        for (uint32_t q = 0u; q < cnt && first + q < 16u; ++q) {
-                            live |= (UINT64_C(3) << (32u + 2u * (first + q)));
-                        }
-                        live |= (UINT64_C(1) << 13u);
-                        break;
-                    }
-                    case MI_T2_CALL:
-                    case MI_T2_CALL_IND:
-                        live = (live & ~call_clob) | call_use;
-                        if (ins->op == MI_T2_CALL_IND && ins->op_count >= 1u &&
-                            ins->ops[0].kind == MOP_PREG) {
-                            live |= t2_preg_bit(ins->ops[0].u.preg, false);
-                        }
-                        break;
-                    case MI_T2_ADJ_SP:
-                        live |= (UINT64_C(1) << 13u);
-                        break;
-                    default: {
-                        bool fp_use_w = (ins->width == 8u || ins->op == MI_T2_FCVT_F2F ||
-                                         ins->op == MI_T2_VMOV_D2G || ins->op == MI_T2_UNPACK_S);
-                        bool fp_def_w = (ins->width == 8u || ins->op == MI_T2_VMOV_G2D ||
-                                         ins->op == MI_T2_PACK_S2);
-                        for (uint8_t k = 0u; k < ins->op_count; ++k) {
-                            if (ins->ops[k].kind == MOP_PREG && ins->ops[k].is_def && !ins->ops[k].is_use) {
-                                live &= ~t2_preg_bit(ins->ops[k].u.preg, fp_def_w);
-                            }
-                        }
-                        for (uint8_t k = 0u; k < ins->op_count; ++k) {
-                            if (ins->ops[k].kind == MOP_PREG && ins->ops[k].is_use) {
-                                live |= t2_preg_bit(ins->ops[k].u.preg, fp_use_w);
-                            }
-                        }
-                        break;
-                    }
-                }
+                live = t2_live_step_inst(&blk->insts.data[j], live);
             }
             if (live != live_in[b]) {
                 live_in[b] = live;
@@ -1687,8 +1710,102 @@ static uint64_t *t2_compute_live_in(const MFunc *mf) {
     return live_in;
 }
 
-/* Eliminate phi-copy back-edge trampolines:
- *   cmp ...; b<cc> exit; mov*1..4; b loop  ==>  cmp ...; mov*1..4; b<!cc> loop; [b exit]
+/* Try to fold `<alu> tmp, ...` + `MI_T2_CMP_SELECT(dr, lhs, rhs, tmp/dr, dr/tmp, cc)`
+ * into `cmp lhs, rhs; it <eff_cc>; <alu><eff_cc>.w dr, ...` when `tmp` is dead after the select. */
+static bool t2_try_emit_pred_alu_select(FILE *out, const MInst *alu, const MInst *sel,
+                                        uint64_t live_after_sel) {
+    if (sel->op != MI_T2_CMP_SELECT || sel->op_count < 5u) return false;
+    MPReg dr  = sel->ops[0].u.preg;
+    MPReg lhs = sel->ops[1].u.preg;
+    MPReg tr  = sel->ops[3].u.preg;
+    MPReg fr  = sel->ops[4].u.preg;
+    if (dr >= 16u || dr == T2_SP || dr == T2_PC) return false;
+
+    if (alu->op_count < 3u || alu->ops[0].kind != MOP_PREG || alu->ops[1].kind != MOP_PREG) {
+        return false;
+    }
+    MPReg tmp = alu->ops[0].u.preg;
+    if (tmp >= 16u || tmp == T2_SP || tmp == T2_PC || tmp == dr || tmp == lhs) return false;
+    if (sel->ops[2].kind == MOP_PREG) {
+        if (tmp == sel->ops[2].u.preg) return false;
+    } else if (sel->ops[2].kind == MOP_IMM) {
+        uint32_t cv = (uint32_t)sel->ops[2].u.imm;
+        uint32_t neg = (uint32_t)(-(int64_t)(int32_t)cv);
+        if (!t2_is_mod_imm(cv) && !t2_is_mod_imm(neg)) return false;
+    } else {
+        return false;
+    }
+    if ((live_after_sel & (UINT64_C(1) << tmp)) != 0u) return false;
+
+    MCond cc = (MCond)sel->aux_id;
+    MCond eff_cc;
+    if (dr == fr && tr == tmp) {
+        eff_cc = cc;
+    } else if (dr == tr && fr == tmp) {
+        eff_cc = pir_asm_invert_cond(cc);
+    } else {
+        return false;
+    }
+
+    MPReg s1 = alu->ops[1].u.preg;
+    if (s1 >= 16u || s1 == T2_SP || s1 == T2_PC) return false;
+    const char *cs = pir_asm_arm32_cond_str(eff_cc);
+
+    char rhs_buf[32];
+    const char *mn = NULL;
+    switch ((unsigned)alu->op) {
+        case MI_T2_ADD: case MI_T2_SUB:
+        case MI_T2_AND: case MI_T2_OR: case MI_T2_XOR: {
+            if (alu->aux_id != 0u || alu->aux_lane2 != 0u || alu->ops[2].kind != MOP_PREG) return false;
+            MPReg s2 = alu->ops[2].u.preg;
+            if (s2 >= 16u || s2 == T2_SP || s2 == T2_PC) return false;
+            mn = (alu->op == MI_T2_ADD) ? "add" : (alu->op == MI_T2_SUB) ? "sub"
+               : (alu->op == MI_T2_AND) ? "and" : (alu->op == MI_T2_OR)  ? "orr" : "eor";
+            snprintf(rhs_buf, sizeof(rhs_buf), "%s", gp_name(s2));
+            break;
+        }
+        case MI_T2_ANDI: case MI_T2_ORI: case MI_T2_XORI: {
+            if (alu->ops[2].kind != MOP_IMM) return false;
+            uint32_t imm = (uint32_t)alu->ops[2].u.imm;
+            if (!t2_is_mod_imm(imm)) return false;
+            mn = (alu->op == MI_T2_ANDI) ? "and" : (alu->op == MI_T2_ORI) ? "orr" : "eor";
+            snprintf(rhs_buf, sizeof(rhs_buf), "#%u", (unsigned)imm);
+            break;
+        }
+        case MI_T2_ADDI: {
+            if (alu->aux_id != 0u || alu->ops[2].kind != MOP_IMM) return false;
+            int32_t s32 = (int32_t)alu->ops[2].u.imm;
+            if (s32 == 0 || s32 == INT32_MIN) return false;
+            uint32_t mag = (s32 < 0) ? (uint32_t)(-(int64_t)s32) : (uint32_t)s32;
+            if (!t2_is_mod_imm(mag)) return false;
+            mn = (s32 > 0) ? "add" : "sub";
+            snprintf(rhs_buf, sizeof(rhs_buf), "#%u", (unsigned)mag);
+            break;
+        }
+        case MI_T2_SHLI: case MI_T2_LSRI: case MI_T2_ASRI: {
+            if (alu->aux_id != 0u || alu->ops[2].kind != MOP_IMM) return false;
+            uint32_t sh = (uint32_t)alu->ops[2].u.imm & 31u;
+            if (sh == 0u) return false;
+            mn = (alu->op == MI_T2_SHLI) ? "lsl" : (alu->op == MI_T2_LSRI) ? "lsr" : "asr";
+            snprintf(rhs_buf, sizeof(rhs_buf), "#%u", (unsigned)sh);
+            break;
+        }
+        default:
+            return false;
+    }
+
+    if (sel->ops[2].kind == MOP_IMM) {
+        emit_cmp_imm32(out, lhs, (uint32_t)sel->ops[2].u.imm);
+    } else {
+        fprintf(out, "\tcmp %s, %s\n", gp_name(lhs), gp_name(sel->ops[2].u.preg));
+    }
+    fprintf(out, "\tit %s\n\t%s%s.w %s, %s, %s\n",
+            cs, mn, cs, gp_name(dr), gp_name(s1), rhs_buf);
+    return true;
+}
+
+/* Eliminate phi-copy back-edge trampolines (both same-block and single-pred edge-split):
+ *   cmp ...; b<cc> exit; [edge:] mov*1..4; b loop  ==>  cmp ...; mov*1..4; b<!cc> loop; [b exit]
  * Safe because Thumb-2 mov rd,rm and vmov.f32/f64 preserve APSR flags, provided none of the
  * copy dsts are live-in to exit and cmp doesn't clobber any copy src. */
 static bool t2_try_emit_phi_backedge(T2AsmCtx *ctx, const PirModule *mod, const MFunc *mf,
@@ -1713,12 +1830,55 @@ static bool t2_try_emit_phi_backedge(T2AsmCtx *ctx, const PirModule *mod, const 
     }
     if (exit_blk <= b || exit_blk >= mf->blocks.len) return false;
 
+    /* Determine whether the phi-copy trampoline is inline in `blk` (starting at `nxt`)
+     * or in a dedicated single-predecessor edge-split block `edge_blk > b`. */
+    const MBlock *copy_blk = blk;
+    uint32_t copy_start = nxt;
+    uint32_t copy_end_n = ninst;
+    uint32_t edge_blk   = UINT32_MAX;
+    bool consume_nxt_br = false;
+
+    if (nxt == ninst) {
+        if (next_live < mf->blocks.len && next_live > b && next_live != exit_blk &&
+            (!ctx->blk_skip || !ctx->blk_skip[next_live]) &&
+            mf->blocks.data[next_live].preds.len == 1u &&
+            mf->blocks.data[next_live].preds.data[0] == b) {
+            edge_blk = next_live;
+        } else {
+            return false;
+        }
+    } else if (blk->insts.data[nxt].op == MI_T2_B &&
+               blk->insts.data[nxt].op_count >= 1u &&
+               blk->insts.data[nxt].ops[0].kind == MOP_BLOCK) {
+        uint32_t after_nxt = nxt + 1u;
+        while (after_nxt < ninst && skip[after_nxt]) after_nxt++;
+        if (after_nxt == ninst) {
+            uint32_t cand = redir_blk(ctx, blk->insts.data[nxt].ops[0].u.block_id);
+            if (cand < mf->blocks.len && cand > b && cand != exit_blk &&
+                (!ctx->blk_skip || !ctx->blk_skip[cand]) &&
+                mf->blocks.data[cand].preds.len == 1u &&
+                mf->blocks.data[cand].preds.data[0] == b) {
+                edge_blk = cand;
+                consume_nxt_br = true;
+            }
+        }
+    }
+
+    if (edge_blk != UINT32_MAX) {
+        copy_blk   = &mf->blocks.data[edge_blk];
+        copy_start = 0u;
+        copy_end_n = copy_blk->insts.len;
+    }
+
     uint32_t ncopy = 0u;
     uint64_t dst_mask = 0u, use_mask = 0u;
-    uint32_t p = nxt;
-    while (p < ninst) {
-        if (skip[p] || blk->insts.data[p].op == MI_NOP) { p++; continue; }
-        const MInst *ci = &blk->insts.data[p];
+    uint32_t p = copy_start;
+    while (p < copy_end_n) {
+        if ((edge_blk == UINT32_MAX && skip[p]) || copy_blk->insts.data[p].op == MI_NOP) {
+            p++;
+            continue;
+        }
+        const MInst *ci = &copy_blk->insts.data[p];
         bool is_gp_cp = (ci->op == MI_T2_MOV && ci->op_count == 2u &&
                          ci->ops[0].kind == MOP_PREG && ci->ops[1].kind == MOP_PREG &&
                          ci->ops[0].u.preg < 16u && ci->ops[0].u.preg != T2_SP &&
@@ -1736,14 +1896,16 @@ static bool t2_try_emit_phi_backedge(T2AsmCtx *ctx, const PirModule *mod, const 
         }
         p++;
     }
-    if (ncopy == 0u || p >= ninst) return false;
-    const MInst *tail_b = &blk->insts.data[p];
+    if (ncopy == 0u || p >= copy_end_n) return false;
+    const MInst *tail_b = &copy_blk->insts.data[p];
     if (tail_b->op != MI_T2_B || tail_b->op_count < 1u || tail_b->ops[0].kind != MOP_BLOCK) {
         return false;
     }
     uint32_t after_b = p + 1u;
-    while (after_b < ninst && skip[after_b]) after_b++;
-    if (after_b != ninst) return false;
+    while (after_b < copy_end_n && (edge_blk == UINT32_MAX ? skip[after_b] != 0u : copy_blk->insts.data[after_b].op == MI_NOP)) {
+        after_b++;
+    }
+    if (after_b != copy_end_n) return false;
 
     uint32_t loop_blk = redir_blk(ctx, tail_b->ops[0].u.block_id);
     if (loop_blk > b) return false;
@@ -1757,17 +1919,31 @@ static bool t2_try_emit_phi_backedge(T2AsmCtx *ctx, const PirModule *mod, const 
         pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, loc_st, ins->loc_idx);
         t2_emit_cond_cmp(out, ins, &cc);
     }
-    for (uint32_t q = nxt; q < p; ++q) {
-        if (skip[q]) continue;
-        emit_inst(ctx, mf, &blk->insts.data[q]);
-        skip[q] = 1u;
+    for (uint32_t q = copy_start; q < p; ++q) {
+        if (edge_blk == UINT32_MAX && skip[q]) continue;
+        if (copy_blk->insts.data[q].op == MI_NOP) continue;
+        emit_inst(ctx, mf, &copy_blk->insts.data[q]);
+        if (edge_blk == UINT32_MAX) skip[q] = 1u;
     }
     fprintf(out, "\tb%s %sF%u_B%u\n",
             pir_asm_arm32_cond_str(pir_asm_invert_cond(cc)), lp, mf->fn_index, loop_blk);
-    if (exit_blk != next_live) {
+
+    uint32_t fall_blk = next_live;
+    if (edge_blk != UINT32_MAX) {
+        if (ctx->blk_skip) ctx->blk_skip[edge_blk] = true;
+        if (consume_nxt_br) skip[nxt] = 1u;
+        if (edge_blk == next_live) {
+            fall_blk = next_live + 1u;
+            while (fall_blk < mf->blocks.len && ctx->blk_skip && ctx->blk_skip[fall_blk]) {
+                fall_blk++;
+            }
+        }
+    } else {
+        skip[p] = 1u;
+    }
+    if (exit_blk != fall_blk) {
         fprintf(out, "\tb %sF%u_B%u\n", lp, mf->fn_index, exit_blk);
     }
-    skip[p] = 1u;
     return true;
 }
 
@@ -1835,6 +2011,10 @@ static bool t2_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
     uint32_t *blk_redir = NULL;
     bool     *blk_skip  = NULL;
     pir_asm_build_blk_redir(mf, MI_T2_B, &blk_redir, &blk_skip);
+    if (!blk_skip && nb > 0u) {
+        blk_skip = (bool *)calloc((size_t)nb, sizeof(bool));
+        if (!blk_skip) abort();
+    }
     ctx->blk_redir = blk_redir;
     ctx->blk_skip  = blk_skip;
 
@@ -1860,11 +2040,25 @@ static bool t2_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
         uint32_t ninst = blk->insts.len;
         uint8_t skip_buf[256];
         uint8_t *skip = skip_buf;
+        uint64_t live_after_buf[256];
+        uint64_t *live_after = live_after_buf;
         if (ninst > 256u) {
             skip = (uint8_t *)calloc((size_t)ninst, sizeof(uint8_t));
-            if (!skip) abort();
+            live_after = (uint64_t *)malloc((size_t)ninst * sizeof(uint64_t));
+            if (!skip || !live_after) abort();
         } else if (ninst > 0u) {
             memset(skip_buf, 0, (size_t)ninst);
+        }
+        if (ninst > 0u) {
+            uint64_t live = 0u;
+            for (uint32_t s = 0u; s < blk->succs.len; ++s) {
+                uint32_t sb = blk->succs.data[s];
+                if (sb < nb) live |= live_in[sb];
+            }
+            for (uint32_t k = ninst; k-- > 0u; ) {
+                live_after[k] = live;
+                live = t2_live_step_inst(&blk->insts.data[k], live);
+            }
         }
 
         uint32_t elide_br_idx = UINT32_MAX;
@@ -1881,6 +2075,70 @@ static bool t2_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
 
             uint32_t nxt = j + 1u;
             while (nxt < ninst && skip[nxt]) nxt++;
+
+            /* Peephole 0a: Dead pure GP def (LI / MOV / EXT whose dst is dead immediately after). */
+            if ((ins->op == MI_T2_LI || ins->op == MI_T2_MOV || ins->op == MI_T2_EXT) &&
+                ins->op_count >= 1u && ins->ops[0].kind == MOP_PREG) {
+                MPReg dr = ins->ops[0].u.preg;
+                if (dr < 16u && dr != T2_SP && dr != T2_PC &&
+                    (live_after[j] & (UINT64_C(1) << dr)) == 0u) {
+                    continue;
+                }
+            }
+
+            /* Peephole 0b: Dead uxtb rd, rs before byte store strb rd, [...] when rd is dead after. */
+            if (elide_br_idx == UINT32_MAX && ins->op == MI_T2_EXT &&
+                ins->width == 1u && !ins->is_signed && nxt < ninst &&
+                ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_PREG) {
+                MPReg d = ins->ops[0].u.preg, s = ins->ops[1].u.preg;
+                const MInst *st = &blk->insts.data[nxt];
+                if (d < 16u && s < 16u && s != T2_SP && s != T2_PC &&
+                    (st->op == MI_T2_ST || st->op == MI_T2_ST_IDX) && st->width == 1u &&
+                    st->ops[0].u.preg == d && st->ops[1].u.preg != d &&
+                    (st->op == MI_T2_ST || st->ops[2].u.preg != d) &&
+                    (live_after[nxt] & (UINT64_C(1) << d)) == 0u) {
+                    MInst st2 = *st;
+                    st2.ops[0].u.preg = s;
+                    pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, st->loc_idx);
+                    emit_inst(ctx, mf, &st2);
+                    skip[nxt] = 1u;
+                    continue;
+                }
+            }
+
+            /* Peephole 0c: Fold LSLI idx, src, #1..3 into immediately following unshifted LD_IDX/ST_IDX. */
+            if (elide_br_idx == UINT32_MAX && ins->op == MI_T2_SHLI && ins->aux_id == 0u &&
+                nxt < ninst && ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_PREG &&
+                ins->ops[2].kind == MOP_IMM) {
+                MPReg d = ins->ops[0].u.preg, s = ins->ops[1].u.preg;
+                uint32_t sh = (uint32_t)ins->ops[2].u.imm & 31u;
+                const MInst *mem = &blk->insts.data[nxt];
+                if (sh >= 1u && sh <= 3u && d < 16u && s < 16u &&
+                    s != T2_SP && s != T2_PC &&
+                    (mem->op == MI_T2_LD_IDX || mem->op == MI_T2_ST_IDX) &&
+                    mem->op_count >= 4u && mem->ops[3].kind == MOP_IMM &&
+                    mem->ops[3].u.imm == 0 && mem->ops[2].u.preg == d &&
+                    mem->ops[1].u.preg != d &&
+                    (mem->op == MI_T2_LD_IDX || mem->ops[0].u.preg != d) &&
+                    ((live_after[nxt] & (UINT64_C(1) << d)) == 0u ||
+                     (mem->op == MI_T2_LD_IDX && mem->ops[0].u.preg == d))) {
+                    MInst mem2 = *mem;
+                    mem2.ops[2].u.preg = s;
+                    mem2.ops[3].u.imm  = (int64_t)sh;
+                    pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, mem->loc_idx);
+                    emit_inst(ctx, mf, &mem2);
+                    skip[nxt] = 1u;
+                    continue;
+                }
+            }
+
+            /* Peephole 0d: Predicated ALU inside IT block for `<alu> tmp, ...; CMP_SELECT(dr, ..., tmp/dr)`. */
+            if (elide_br_idx == UINT32_MAX && nxt < ninst &&
+                blk->insts.data[nxt].op == MI_T2_CMP_SELECT &&
+                t2_try_emit_pred_alu_select(out, ins, &blk->insts.data[nxt], live_after[nxt])) {
+                skip[nxt] = 1u;
+                continue;
+            }
 
             if (j == elide_br_idx) {
                 /* Deferred branch whose cmp #0 was elided by an earlier flag-setting adds/subs. */
@@ -2151,8 +2409,8 @@ static bool t2_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
             }
 
             /* Phi-copy back-edge trampoline elimination (1..4 flag-preserving mov/vmov copies). */
-            if (nxt < ninst && t2_try_emit_phi_backedge(ctx, mod, mf, blk, b, next_live, live_in,
-                                                        j, nxt, skip, &loc_st, false, MCOND_EQ, 0u)) {
+            if (t2_try_emit_phi_backedge(ctx, mod, mf, blk, b, next_live, live_in,
+                                         j, nxt, skip, &loc_st, false, MCOND_EQ, 0u)) {
                 continue;
             }
 
@@ -2213,6 +2471,7 @@ static bool t2_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
         }
 
         if (skip != skip_buf) free(skip);
+        if (live_after != live_after_buf) free(live_after);
     }
 
     pir_asm_emit_func_epilogue(out, mod, target, mf, pir_asm_arm32_needs_sym_quote);

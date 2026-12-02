@@ -261,6 +261,8 @@ PirAliasResult pir_alias_query(const PirFunction *fn,
     if (a.kind == PIR_PTR_ALLOCA && b.kind == PIR_PTR_ALLOCA) return PIR_ALIAS_NO;
     if ((a.kind == PIR_PTR_ALLOCA && b.kind == PIR_PTR_GLOBAL) ||
         (a.kind == PIR_PTR_GLOBAL && b.kind == PIR_PTR_ALLOCA)) return PIR_ALIAS_NO;
+    if ((a.kind == PIR_PTR_ALLOCA && b.kind == PIR_PTR_PARAM) ||
+        (a.kind == PIR_PTR_PARAM && b.kind == PIR_PTR_ALLOCA)) return PIR_ALIAS_NO;
     if (a.kind == PIR_PTR_GLOBAL && b.kind == PIR_PTR_GLOBAL) return PIR_ALIAS_NO;
 
     /* noalias parameter cannot alias any other base object (alloca, global, other param). */
