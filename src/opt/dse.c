@@ -115,37 +115,7 @@ static void dse_promote_readonly_allocas(PirModule *mod, PirFunction *fn, const 
     if (!has_mem_call) return;
 
     /* Map every derived pointer value (alloca -> ptr_add/bitcast) back to its root alloca inst. */
-    PirInstId *root_alloca = (PirInstId *)malloc(nvals * sizeof(PirInstId));
-    if (!root_alloca) abort();
-    for (uint32_t v = 0u; v < nvals; ++v) root_alloca[v] = PIR_INVALID_ID;
-    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
-        const PirBlock *blk = &fn->blocks.data[b];
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            PirInstId iid = blk->insts.data[j];
-            const PirInst *ins = &fn->insts.data[iid];
-            if (ins->op == PIR_OP_ALLOCA_PTR && ins->results[0] < nvals) {
-                root_alloca[ins->results[0]] = iid;
-            }
-        }
-    }
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
-            const PirBlock *blk = &fn->blocks.data[b];
-            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-                const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-                if ((ins->op == PIR_OP_PTR_ADD || ins->op == PIR_OP_BITCAST) &&
-                    ins->results[0] < nvals && root_alloca[ins->results[0]] == PIR_INVALID_ID &&
-                    ins->operand_count >= 1u && ins->operands[0].kind == PIR_OPER_VAL &&
-                    ins->operands[0].u.val < nvals &&
-                    root_alloca[ins->operands[0].u.val] != PIR_INVALID_ID) {
-                    root_alloca[ins->results[0]] = root_alloca[ins->operands[0].u.val];
-                    changed = true;
-                }
-            }
-        }
-    }
+    PirInstId *root_alloca = pir_build_alloca_roots(fn, NULL);
 
     /* Track each alloca's status: 0=unused, 1=has 1 ro-init, 2=invalid/mutated/escaped. */
     uint8_t   *state     = (uint8_t *)calloc(ninsts, sizeof(uint8_t));
@@ -215,21 +185,10 @@ static void dse_promote_readonly_allocas(PirModule *mod, PirFunction *fn, const 
                     if (dst_a != PIR_INVALID_ID &&
                         fn->insts.data[dst_a].results[0] == ins->operands[1].u.val) {
                         uint64_t cpy_len = 0u;
-                        bool has_len = false;
-                        PirOperand len_op = ins->operands[3];
-                        if (len_op.kind == PIR_OPER_IMM_INT && !len_op.u.imm_int.is_negative) {
-                            cpy_len = len_op.u.imm_int.lo;
-                            has_len = true;
-                        } else if (len_op.kind == PIR_OPER_VAL && len_op.u.val < nvals) {
-                            PirInstId ldid = fn->values.data[len_op.u.val].def_inst;
-                            if (ldid != PIR_INVALID_ID && fn->insts.data[ldid].op == PIR_OP_CONST &&
-                                fn->insts.data[ldid].operand_count == 1u &&
-                                fn->insts.data[ldid].operands[0].kind == PIR_OPER_IMM_INT &&
-                                !fn->insts.data[ldid].operands[0].u.imm_int.is_negative) {
-                                cpy_len = fn->insts.data[ldid].operands[0].u.imm_int.lo;
-                                has_len = true;
-                            }
-                        }
+                        PirOperand len_imm;
+                        bool has_len = pir_op_const_int_op(fn, ins->operands[3], &len_imm) &&
+                                       !len_imm.u.imm_int.is_negative;
+                        if (has_len) cpy_len = len_imm.u.imm_int.lo;
                         PirOperand src_op = ins->operands[2];
                         PirOperand sym_op;
                         memset(&sym_op, 0, sizeof(sym_op));

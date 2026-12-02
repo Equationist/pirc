@@ -54,29 +54,8 @@ typedef struct {
     PirInstIdVec   entry_zeros; /* Deferred zero consts to prepend to entry block */
 } RenameCtx;
 
-static PirValueId resolve_val(RenameCtx *ctx, PirValueId v) {
-    PirValueId root = v;
-    uint32_t steps = 0u;
-    while (root < ctx->orig_nvals && ctx->val_remap[root] != PIR_INVALID_ID &&
-           steps < ctx->orig_nvals) {
-        root = ctx->val_remap[root];
-        steps++;
-    }
-    PirValueId cur = v;
-    while (cur != root && cur < ctx->orig_nvals && ctx->val_remap[cur] != PIR_INVALID_ID) {
-        PirValueId next = ctx->val_remap[cur];
-        ctx->val_remap[cur] = root;
-        cur = next;
-    }
-    return root;
-}
-
 static void remap_ops(RenameCtx *ctx, PirOperand *ops, uint32_t n) {
-    for (uint32_t i = 0u; i < n; ++i) {
-        if (ops[i].kind == PIR_OPER_VAL) {
-            ops[i].u.val = resolve_val(ctx, ops[i].u.val);
-        }
-    }
+    pir_ops_resolve_alias(ctx->val_remap, ctx->orig_nvals, ops, n);
 }
 
 static PirValueId get_or_make_zero(RenameCtx *ctx, uint32_t s) {
@@ -942,19 +921,7 @@ void pir_opt_mem2reg(PirModule *mod, PirFunction *fn, const PirTargetSpec *targe
     pir_fn_prepend_entry_insts(fn, &rctx.entry_zeros);
 
     /* Final sweep to ensure all backedge / cross-block references resolve through val_remap. */
-    for (uint32_t b = 0u; b < nblks; ++b) {
-        const PirBlock *blk = &fn->blocks.data[b];
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-            remap_ops(&rctx, ins->operands, ins->operand_count);
-            remap_ops(&rctx, ins->targets[0].args, ins->targets[0].arg_count);
-            remap_ops(&rctx, ins->targets[1].args, ins->targets[1].arg_count);
-            for (uint32_t c = 0u; c < ins->switch_case_count; ++c) {
-                remap_ops(&rctx, ins->switch_cases[c].target.args,
-                          ins->switch_cases[c].target.arg_count);
-            }
-        }
-    }
+    pir_fn_apply_val_alias(fn, rctx.val_remap, rctx.orig_nvals);
 
     for (uint32_t s = 0u; s < nslots; ++s) PIR_VEC_FREE(&stacks[s]);
     free(stacks);

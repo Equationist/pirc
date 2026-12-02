@@ -26,7 +26,7 @@ void pir_opt_gvn(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 void pir_opt_licm(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 void pir_opt_dse(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 void pir_opt_dce(PirModule *mod, PirFunction *fn);
-void pir_opt_loop_vec(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
+bool pir_opt_loop_vec(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 void pir_opt_loop_rotate(PirModule *mod, PirFunction *fn);
 void pir_opt_narrow_i32_to_i16(PirModule *mod, const PirTargetSpec *target);
 
@@ -58,5 +58,14 @@ void       pir_ops_resolve_alias(PirValueId *alias, uint32_t nvals, PirOperand *
 void       pir_fn_apply_val_alias(PirFunction *fn, PirValueId *alias, uint32_t nvals);
 void       pir_inst_clear_spec_flags(PirInst *ins);
 uint32_t   pir_mod_find_func(const PirModule *mod, const PirOperand *sym_op);
+uint32_t   pir_scalar_int_bits(PirType ty);
+uint64_t   pir_mask_bits(uint32_t bits);
+int64_t    pir_sext_bits(uint64_t v, uint32_t bits);
+bool       pir_cmp_invert(PirOpcode op, PirOpcode *out);
+bool       pir_cmp_swap(PirOpcode op, PirOpcode *out);
+bool       pir_eval_int_cmp_u64(PirOpcode op, uint64_t a, uint64_t b, uint32_t bits, uint64_t *out);
+bool       pir_inst_uses_val(const PirInst *ins, PirValueId v);
+uint32_t  *pir_fn_build_use_counts(const PirFunction *fn);
+PirInstId *pir_build_alloca_roots(const PirFunction *fn, bool *has_any_out);
 
 #endif /* PIR_OPT_OPT_H */
