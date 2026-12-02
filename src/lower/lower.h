@@ -93,5 +93,37 @@ PirValueId pir_emit_ptr_add_const(PirModule *mod, PirFunction *fn, PirBlockId b,
 PirValueId pir_emit_align_ptr(PirModule *mod, PirFunction *fn, PirBlockId b,
                               PirInstIdVec *out, PirValueId ptr_val, uint64_t align,
                               const PirTargetSpec *target, uint32_t ln, uint32_t lc);
+PirValueId pir_emit_align_ptr_into(PirModule *mod, PirFunction *fn, PirBlockId b,
+                                   PirInstIdVec *out, PirValueId ptr_val, uint64_t align,
+                                   const PirTargetSpec *target, uint32_t ln, uint32_t lc,
+                                   PirValueId preset_res);
+
+/* Shared lowering IR builders & CFG helpers */
+typedef struct {
+    PirValueId from;
+    PirValueId to;
+} PirAliasPair;
+
+PirValueId pir_lower_emit_bin(PirModule *mod, PirFunction *fn, PirBlockId b,
+                              PirInstIdVec *out, PirOpcode op, PirType ty, uint32_t flags,
+                              PirOperand lhs, PirOperand rhs, uint32_t ln, uint32_t lc,
+                              PirValueId preset_res);
+PirValueId pir_lower_emit_un(PirModule *mod, PirFunction *fn, PirBlockId b,
+                             PirInstIdVec *out, PirOpcode op, PirType ty,
+                             PirOperand src, uint32_t ln, uint32_t lc,
+                             PirValueId preset_res);
+PirValueId pir_lower_emit_sel(PirModule *mod, PirFunction *fn, PirBlockId b,
+                              PirInstIdVec *out, PirType ty, PirOperand cond,
+                              PirOperand tv, PirOperand fv, uint32_t ln, uint32_t lc,
+                              PirValueId preset_res);
+PirValueId pir_lower_ensure_val(PirModule *mod, PirFunction *fn, PirBlockId b,
+                                PirInstIdVec *out, PirOperand op, PirType ty,
+                                uint32_t ln, uint32_t lc);
+void       pir_lower_emit_trap_if(PirModule *mod, PirFunction *fn, PirBlockId b,
+                                  PirInstIdVec *out, PirValueId cond_i8,
+                                  uint32_t ln, uint32_t lc);
+void       pir_lower_apply_alias_pairs(PirFunction *fn, const PirAliasPair *pairs, uint32_t count);
+PirBlockId pir_lower_split_block_tail(PirModule *mod, PirFunction *fn, PirBlockId b,
+                                      uint32_t tail_start, const char *prefix, uint32_t ln);
 
 #endif /* PIR_LOWER_LOWER_H */

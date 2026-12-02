@@ -18,7 +18,7 @@ TARGET_SRCS   := src/target/target.c src/target/abi_sysv_x64.c src/target/abi_aa
 ANALYSIS_SRCS := src/analysis/cfg.c src/analysis/dom.c src/analysis/loops.c src/analysis/alias.c
 IR_SRCS       := src/ir/lexer.c src/ir/parser.c src/ir/printer.c src/ir/verify.c
 LOWER_SRCS    := src/lower/lower.c src/lower/exceptions.c src/lower/varargs.c src/lower/cabi.c \
-                 src/lower/aggregates.c src/lower/i128.c src/lower/soft_float.c src/lower/i64.c src/lower/i32.c src/lower/simd.c src/lower/legalize.c
+                 src/lower/aggregates.c src/lower/wide_int.c src/lower/soft_float.c src/lower/simd.c src/lower/legalize.c
 OPT_SRCS      := src/opt/opt.c src/opt/inline.c src/opt/simplify_cfg.c src/opt/mem2reg.c src/opt/gvn.c \
                  src/opt/licm.c src/opt/dse.c src/opt/dce.c src/opt/loop_vec.c
 INTERP_SRCS   := src/interp/interp.c src/interp/runtime_shims.c

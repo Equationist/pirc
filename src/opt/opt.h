@@ -28,7 +28,6 @@ void pir_opt_dse(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 void pir_opt_dce(PirModule *mod, PirFunction *fn);
 bool pir_opt_loop_vec(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 void pir_opt_loop_rotate(PirModule *mod, PirFunction *fn);
-void pir_opt_narrow_i32_to_i16(PirModule *mod, const PirTargetSpec *target);
 
 /* Centralized instruction effect flags (single source of truth for all opt passes) */
 enum {
