@@ -390,6 +390,13 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
             snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
             execlp(cross_cc, cross_cc, target_flag,
                    "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
+#if defined(__linux__) && defined(__aarch64__)
+        } else if (target && target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_ARM64) {
+            execlp("cc", "cc", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
+#elif defined(__linux__) && defined(__x86_64__)
+        } else if (target && target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_X86_64) {
+            execlp("cc", "cc", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
+#endif
         } else if (target && target->triple) {
             char target_flag[128];
             snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);

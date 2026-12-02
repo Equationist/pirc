@@ -2412,7 +2412,8 @@ void init_macros(void) {
   define_macro("__STDC__", "1");
 
   define_macro("__C99_MACRO_WITH_VA_ARGS", "1");
-  define_macro("__USER_LABEL_PREFIX__", "_");
+  define_macro("__USER_LABEL_PREFIX__",
+               (opt_pir_target && strstr(opt_pir_target, "darwin")) ? "_" : "");
 
   define_macro("__unix", "1");
   define_macro("__unix__", "1");
@@ -2429,8 +2430,6 @@ void init_macros(void) {
     define_macro("__x86_64", "1");
     define_macro("__amd64__", "1");
     define_macro("__amd64", "1");
-    define_macro("__SSE__", "1");
-    define_macro("__SSE2__", "1");
     define_macro("__LITTLE_ENDIAN__", "1");
   } else if (is_ilp32_pir_target()) {
     const char *t = opt_pir_target;

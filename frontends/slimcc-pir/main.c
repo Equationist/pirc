@@ -61,7 +61,17 @@ const char *default_as = "pirc";
 const char *dumpmachine_str;
 const char *opt_isysroot;
 const char *opt_pirc;
+#if defined(__APPLE__) && defined(__aarch64__)
 const char *opt_pir_target = "aarch64-apple-darwin";
+#elif defined(__APPLE__) && defined(__x86_64__)
+const char *opt_pir_target = "x86_64-apple-darwin";
+#elif defined(__aarch64__)
+const char *opt_pir_target = "aarch64-unknown-linux-gnu";
+#elif defined(__x86_64__)
+const char *opt_pir_target = "x86_64-unknown-linux-gnu";
+#else
+const char *opt_pir_target = "aarch64-apple-darwin";
+#endif
 int opt_pir_opt_level = 2;
 StringArray opt_ld_flags;
 static StringArray asm_pp_args;
@@ -793,6 +803,16 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
         strarray_push(&opt_ld_flags, "-shared");
         continue;
       }
+
+#ifndef __APPLE__
+      if (!strcmp(arg, "rdynamic") ||
+          !strcmp(arg, "static") ||
+          !strcmp(arg, "pie") ||
+          !strcmp(arg, "no-pie")) {
+        strarray_push(&opt_ld_flags, argv[i]);
+        continue;
+      }
+#endif
 
       if (!strcmp(arg, "r") ||
           !strcmp(arg, "rdynamic") ||
