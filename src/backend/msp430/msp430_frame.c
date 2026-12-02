@@ -53,6 +53,180 @@ static void msp_mark_if_cs(MFunc *mf, MPReg r) {
     }
 }
 
+static uint16_t msp_inst_reads(const MInst *ins) {
+    if (ins->op == MI_NOP) return 0u;
+    uint16_t mask = 0u;
+    for (uint8_t k = 0u; k < ins->op_count; ++k) {
+        if (ins->ops[k].kind == MOP_PREG && ins->ops[k].is_use) {
+            mask |= (uint16_t)(1u << ((uint32_t)ins->ops[k].u.preg & 15u));
+        }
+    }
+    switch ((unsigned)ins->op) {
+        case MI_AVR_CALL:
+        case MI_AVR_ICALL:
+            mask |= (uint16_t)((1u << MSP_R12) | (1u << MSP_R13) | (1u << MSP_R14) |
+                               (1u << MSP_R15) | (1u << MSP_SP));
+            break;
+        case MI_AVR_RET:
+            mask |= 0xF7F2u; /* SP, FP, r5..r10, r12..r15 */
+            break;
+        case MI_AVR_PUSH:
+        case MI_AVR_POP:
+        case MI_AVR_ADJ_SP:
+        case MI_AVR_IN_SP:
+            mask |= (uint16_t)(1u << MSP_SP);
+            break;
+        case MI_AVR_TRAP:
+            mask = 0xFFFFu;
+            break;
+        default:
+            break;
+    }
+    return mask;
+}
+
+static uint16_t msp_inst_writes(const MInst *ins) {
+    if (ins->op == MI_NOP) return 0u;
+    uint16_t mask = 0u;
+    for (uint8_t k = 0u; k < ins->op_count; ++k) {
+        if (ins->ops[k].kind == MOP_PREG && ins->ops[k].is_def) {
+            mask |= (uint16_t)(1u << ((uint32_t)ins->ops[k].u.preg & 15u));
+        }
+    }
+    switch ((unsigned)ins->op) {
+        case MI_AVR_CALL:
+        case MI_AVR_ICALL:
+            mask |= (uint16_t)((1u << MSP_R11) | (1u << MSP_R12) | (1u << MSP_R13) |
+                               (1u << MSP_R14) | (1u << MSP_R15));
+            break;
+        case MI_AVR_OUT_SP:
+        case MI_AVR_ADJ_SP:
+            mask |= (uint16_t)(1u << MSP_SP);
+            break;
+        default:
+            break;
+    }
+    return mask;
+}
+
+static bool msp_is_pure_reg_def(MOpcode op) {
+    switch ((unsigned)op) {
+        case MI_AVR_LI: case MI_AVR_MOV: case MI_AVR_SYM_ADDR:
+        case MI_AVR_ADD: case MI_AVR_SUB: case MI_AVR_ADDI:
+        case MI_AVR_AND: case MI_AVR_ANDI: case MI_AVR_OR: case MI_AVR_ORI:
+        case MI_AVR_XOR: case MI_AVR_XORI:
+        case MI_AVR_SHLI: case MI_AVR_SHRI: case MI_AVR_SARI:
+        case MI_AVR_ZEXT8: case MI_AVR_SEXT8:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void msp_peephole_block(MBlock *blk) {
+    uint32_t n = blk->insts.len;
+    if (n == 0u) return;
+    uint16_t *live_after = (uint16_t *)malloc((size_t)n * sizeof(uint16_t));
+    if (!live_after) abort();
+
+    for (uint32_t iter = 0u; iter < 3u; ++iter) {
+        bool changed = false;
+        /* Regalloc scratches r9, r10, r11 are never live across block boundaries. */
+        uint16_t live = (uint16_t)(0xFFFFu & ~((1u << MSP_R9) | (1u << MSP_R10) | (1u << MSP_R11)));
+        for (uint32_t j = n; j-- > 0u; ) {
+            const MInst *ins = &blk->insts.data[j];
+            live_after[j] = live;
+            if (ins->op == MI_NOP) continue;
+            uint16_t w = msp_inst_writes(ins);
+            uint16_t r = msp_inst_reads(ins);
+            live = (uint16_t)((live & (uint16_t)~w) | r);
+        }
+
+        for (uint32_t j = 0u; j < n; ++j) {
+            MInst *ins = &blk->insts.data[j];
+            if (ins->op == MI_NOP) continue;
+
+            /* Eliminate pure register writes whose destination is dead before next read. */
+            if (msp_is_pure_reg_def(ins->op) && ins->op_count >= 1u &&
+                ins->ops[0].kind == MOP_PREG && ins->ops[0].is_def) {
+                MPReg d = ins->ops[0].u.preg;
+                if (d != MSP_SP && (live_after[j] & (uint16_t)(1u << ((uint32_t)d & 15u))) == 0u) {
+                    ins->op = MI_NOP;
+                    changed = true;
+                    continue;
+                }
+            }
+
+            /* Find next non-NOP instruction. */
+            uint32_t k = j + 1u;
+            while (k < n && blk->insts.data[k].op == MI_NOP) k++;
+            if (k >= n) continue;
+            MInst *nxt = &blk->insts.data[k];
+
+            /* Pattern 1: MOV rT, rS; ST rT, disp(rB) with rT dead -> ST rS, disp(rB). */
+            if (ins->op == MI_AVR_MOV && nxt->op == MI_AVR_ST) {
+                MPReg rT = ins->ops[0].u.preg, rS = ins->ops[1].u.preg;
+                MPReg st_s = nxt->ops[0].u.preg, st_b = nxt->ops[1].u.preg;
+                if (st_s == rT && st_b != rT &&
+                    (live_after[k] & (uint16_t)(1u << ((uint32_t)rT & 15u))) == 0u &&
+                    (nxt->width == 1u || nxt->aux_width != 1u)) {
+                    nxt->ops[0].u.preg = rS;
+                    ins->op = MI_NOP;
+                    changed = true;
+                    continue;
+                }
+            }
+
+            /* Pattern 2: LD rT, disp(rB); MOV rD, rT with rT dead -> LD rD, disp(rB). */
+            if (ins->op == MI_AVR_LD && nxt->op == MI_AVR_MOV &&
+                (ins->width == 1u || ins->aux_width != 1u)) {
+                MPReg rT = ins->ops[0].u.preg;
+                MPReg rD = nxt->ops[0].u.preg, mv_s = nxt->ops[1].u.preg;
+                if (mv_s == rT &&
+                    (live_after[k] & (uint16_t)(1u << ((uint32_t)rT & 15u))) == 0u) {
+                    ins->ops[0].u.preg = rD;
+                    nxt->op = MI_NOP;
+                    changed = true;
+                    continue;
+                }
+            }
+
+            /* Pattern 3: ADDI rD, rA, imm1; ADDI rD, rD, imm2 -> ADDI rD, rA, imm1+imm2. */
+            if (ins->op == MI_AVR_ADDI && nxt->op == MI_AVR_ADDI &&
+                ins->ops[0].u.preg == nxt->ops[0].u.preg &&
+                ins->ops[0].u.preg == nxt->ops[1].u.preg) {
+                int16_t sum = (int16_t)((uint16_t)ins->ops[2].u.imm + (uint16_t)nxt->ops[2].u.imm);
+                if (sum == 0) {
+                    if (ins->ops[0].u.preg == ins->ops[1].u.preg) {
+                        ins->op = MI_NOP;
+                    } else {
+                        ins->op = MI_AVR_MOV;
+                        ins->op_count = 2u;
+                    }
+                } else {
+                    ins->ops[2].u.imm = (int64_t)sum;
+                }
+                nxt->op = MI_NOP;
+                changed = true;
+                continue;
+            }
+
+            /* Pattern 4: MOV rD, rA; ZEXT8 rD, rD -> ZEXT8 rD, rA (single mov.b rA, rD). */
+            if (ins->op == MI_AVR_MOV && nxt->op == MI_AVR_ZEXT8 &&
+                ins->ops[0].u.preg == nxt->ops[0].u.preg &&
+                ins->ops[0].u.preg == nxt->ops[1].u.preg) {
+                nxt->ops[1].u.preg = ins->ops[1].u.preg;
+                ins->op = MI_NOP;
+                changed = true;
+                continue;
+            }
+        }
+        if (!changed) break;
+    }
+
+    free(live_after);
+}
+
 bool pir_msp430_frame_lower(MFunc *mf, PirDiag *diag) {
     (void)diag;
     if (mf->blocks.len == 0u) return true;
@@ -338,6 +512,7 @@ bool pir_msp430_frame_lower(MFunc *mf, PirDiag *diag) {
 
         PIR_VEC_FREE(&blk->insts);
         blk->insts = out;
+        msp_peephole_block(blk);
     }
 
     return true;

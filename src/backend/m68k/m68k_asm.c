@@ -65,6 +65,28 @@ static inline uint32_t m68k_pool_add(PirConstPool *pool, uint8_t width, uint64_t
     return pir_const_pool_add(pool, bits, width);
 }
 
+static MCond m68k_invert_cond(MCond cc) {
+    switch (cc) {
+        case MCOND_EQ: return MCOND_NE;
+        case MCOND_NE: return MCOND_EQ;
+        case MCOND_LT: return MCOND_GE;
+        case MCOND_GE: return MCOND_LT;
+        case MCOND_LE: return MCOND_GT;
+        case MCOND_GT: return MCOND_LE;
+        case MCOND_CC: return MCOND_CS;
+        case MCOND_CS: return MCOND_CC;
+        case MCOND_HI: return MCOND_LS;
+        case MCOND_LS: return MCOND_HI;
+        case MCOND_MI: return MCOND_PL;
+        case MCOND_PL: return MCOND_MI;
+        case MCOND_VS: return MCOND_VC;
+        case MCOND_VC: return MCOND_VS;
+        case MCOND_P:  return MCOND_NP;
+        case MCOND_NP: return MCOND_P;
+    }
+    return MCOND_NE;
+}
+
 static void emit_movem_reglist(FILE *out, uint32_t mask, bool is_fp) {
     bool first = true;
     for (uint32_t r = 0u; r < 8u; ++r) {
@@ -74,6 +96,14 @@ static void emit_movem_reglist(FILE *out, uint32_t mask, bool is_fp) {
         if (is_fp) fprintf(out, "%%fp%u", r);
         else fprintf(out, "%%d%u", r);
     }
+    if (!is_fp) {
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            if ((mask & (1u << (8u + r))) == 0u) continue;
+            if (!first) fputc('/', out);
+            first = false;
+            fprintf(out, "%%a%u", r);
+        }
+    }
 }
 
 typedef struct {
@@ -81,6 +111,8 @@ typedef struct {
     PirConstPool    pool;
     const uint32_t *blk_redir;
     uint32_t        lbl_seq;
+    MPReg           cc_reg;     /* D-reg whose value currently determines N/Z flags (or MREG_NONE) */
+    bool            cc_v_zero;  /* true iff V flag is guaranteed 0 (safe for lt/le/gt/ge) */
 } M68kAsmCtx;
 
 static inline uint32_t m68k_redir(const M68kAsmCtx *ctx, uint32_t bid) {
@@ -221,7 +253,9 @@ static void emit_inst_m68k(M68kAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_T2_LI: {
             MPReg d = ins->ops[0].u.preg;
             int64_t v = (int64_t)(int32_t)(uint32_t)ins->ops[1].u.imm;
-            if (!m68k_is_a_reg(d) && v >= -128 && v <= 127) {
+            if (m68k_is_a_reg(d)) {
+                fprintf(out, "    movea.l #%" PRId64 ", %s\n", v, m68k_reg_name(d));
+            } else if (v >= -128 && v <= 127) {
                 fprintf(out, "    moveq #%" PRId64 ", %s\n", v, m68k_reg_name(d));
             } else {
                 fprintf(out, "    move.l #%" PRId64 ", %s\n", v, m68k_reg_name(d));
@@ -260,17 +294,25 @@ static void emit_inst_m68k(M68kAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             MPReg d = ins->ops[0].u.preg;
             MPReg base = ins->ops[1].u.preg;
             int64_t disp = ins->ops[2].u.imm;
+            bool post_inc = ((ins->aux_id & 1u) != 0u && m68k_is_a_reg(base) && disp == 0);
+            bool no_ext   = ((ins->aux_id & 2u) != 0u);
             const char *dn = m68k_reg_name(d);
             char ea[48];
-            emit_mem_ea(out, base, disp, ea, sizeof(ea));
-            if (ins->width == 1u) {
-                if (!ins->is_signed) fprintf(out, "    moveq #0, %s\n", dn);
+            if (post_inc) {
+                snprintf(ea, sizeof(ea), "(%s)+", m68k_reg_name(base));
+            } else {
+                emit_mem_ea(out, base, disp, ea, sizeof(ea));
+            }
+            if (m68k_is_a_reg(d)) {
+                fprintf(out, "    movea.l %s, %s\n", ea, dn);
+            } else if (ins->width == 1u) {
+                if (!ins->is_signed && !no_ext) fprintf(out, "    moveq #0, %s\n", dn);
                 fprintf(out, "    move.b %s, %s\n", ea, dn);
-                if (ins->is_signed) fprintf(out, "    extb.l %s\n", dn);
+                if (ins->is_signed && !no_ext) fprintf(out, "    extb.l %s\n", dn);
             } else if (ins->width == 2u) {
-                if (!ins->is_signed) fprintf(out, "    moveq #0, %s\n", dn);
+                if (!ins->is_signed && !no_ext) fprintf(out, "    moveq #0, %s\n", dn);
                 fprintf(out, "    move.w %s, %s\n", ea, dn);
-                if (ins->is_signed) fprintf(out, "    ext.l %s\n", dn);
+                if (ins->is_signed && !no_ext) fprintf(out, "    ext.l %s\n", dn);
             } else {
                 fprintf(out, "    move.l %s, %s\n", ea, dn);
             }
@@ -280,9 +322,14 @@ static void emit_inst_m68k(M68kAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_T2_ST: {
             MPReg base = ins->ops[1].u.preg;
             int64_t disp = ins->ops[2].u.imm;
+            bool post_inc = ((ins->aux_id & 1u) != 0u && m68k_is_a_reg(base) && disp == 0);
             const char *sfx = m68k_size_sfx(ins->width);
             char ea[48];
-            emit_mem_ea(out, base, disp, ea, sizeof(ea));
+            if (post_inc) {
+                snprintf(ea, sizeof(ea), "(%s)+", m68k_reg_name(base));
+            } else {
+                emit_mem_ea(out, base, disp, ea, sizeof(ea));
+            }
             if (ins->ops[0].kind == MOP_IMM) {
                 int64_t v = (ins->width == 1u) ? (int64_t)(uint8_t)ins->ops[0].u.imm
                           : (ins->width == 2u) ? (int64_t)(uint16_t)ins->ops[0].u.imm
@@ -300,24 +347,30 @@ static void emit_inst_m68k(M68kAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             MPReg idx  = ins->ops[2].u.preg;
             uint32_t sh = (uint32_t)ins->ops[3].u.imm & 3u;
             uint32_t sc = 1u << sh;
+            bool no_ext = ((ins->aux_id & 2u) != 0u);
             const char *in = m68k_reg_name(idx);
             const char *dn = m68k_reg_name(d);
-            fprintf(out, "    movea.l %s, %%a0\n", m68k_reg_name(base));
+            const char *an = "%a0";
+            if (m68k_is_a_reg(base)) {
+                an = m68k_reg_name(base);
+            } else {
+                fprintf(out, "    movea.l %s, %%a0\n", m68k_reg_name(base));
+            }
             if (m68k_is_fp_preg(d)) {
                 const char *sfx = (ins->width == 8u) ? "d" : "s";
-                fprintf(out, "    fmove.%s 0(%%a0,%s.l*%u), %s\n", sfx, in, sc, dn);
+                fprintf(out, "    fmove.%s 0(%s,%s.l*%u), %s\n", sfx, an, in, sc, dn);
             } else if (ins->width == 1u) {
-                if (!ins->is_signed && d != idx) fprintf(out, "    moveq #0, %s\n", dn);
-                fprintf(out, "    move.b 0(%%a0,%s.l*%u), %s\n", in, sc, dn);
-                if (ins->is_signed) fprintf(out, "    extb.l %s\n", dn);
-                else if (d == idx)  fprintf(out, "    and.l #255, %s\n", dn);
+                if (!ins->is_signed && !no_ext && d != idx) fprintf(out, "    moveq #0, %s\n", dn);
+                fprintf(out, "    move.b 0(%s,%s.l*%u), %s\n", an, in, sc, dn);
+                if (ins->is_signed && !no_ext) fprintf(out, "    extb.l %s\n", dn);
+                else if (!ins->is_signed && !no_ext && d == idx) fprintf(out, "    and.l #255, %s\n", dn);
             } else if (ins->width == 2u) {
-                if (!ins->is_signed && d != idx) fprintf(out, "    moveq #0, %s\n", dn);
-                fprintf(out, "    move.w 0(%%a0,%s.l*%u), %s\n", in, sc, dn);
-                if (ins->is_signed) fprintf(out, "    ext.l %s\n", dn);
-                else if (d == idx)  fprintf(out, "    and.l #65535, %s\n", dn);
+                if (!ins->is_signed && !no_ext && d != idx) fprintf(out, "    moveq #0, %s\n", dn);
+                fprintf(out, "    move.w 0(%s,%s.l*%u), %s\n", an, in, sc, dn);
+                if (ins->is_signed && !no_ext) fprintf(out, "    ext.l %s\n", dn);
+                else if (!ins->is_signed && !no_ext && d == idx) fprintf(out, "    and.l #65535, %s\n", dn);
             } else {
-                fprintf(out, "    move.l 0(%%a0,%s.l*%u), %s\n", in, sc, dn);
+                fprintf(out, "    move.l 0(%s,%s.l*%u), %s\n", an, in, sc, dn);
             }
             break;
         }
@@ -328,21 +381,26 @@ static void emit_inst_m68k(M68kAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t sh = (uint32_t)ins->ops[3].u.imm & 3u;
             uint32_t sc = 1u << sh;
             const char *in = m68k_reg_name(idx);
-            fprintf(out, "    movea.l %s, %%a0\n", m68k_reg_name(base));
+            const char *an = "%a0";
+            if (m68k_is_a_reg(base)) {
+                an = m68k_reg_name(base);
+            } else {
+                fprintf(out, "    movea.l %s, %%a0\n", m68k_reg_name(base));
+            }
             if (ins->ops[0].kind == MOP_IMM) {
                 const char *sfx = m68k_size_sfx(ins->width);
                 int64_t v = (ins->width == 1u) ? (int64_t)(uint8_t)ins->ops[0].u.imm
                           : (ins->width == 2u) ? (int64_t)(uint16_t)ins->ops[0].u.imm
                                                : (int64_t)(int32_t)(uint32_t)ins->ops[0].u.imm;
-                fprintf(out, "    move.%s #%" PRId64 ", 0(%%a0,%s.l*%u)\n", sfx, v, in, sc);
+                fprintf(out, "    move.%s #%" PRId64 ", 0(%s,%s.l*%u)\n", sfx, v, an, in, sc);
             } else {
                 MPReg s = ins->ops[0].u.preg;
                 if (m68k_is_fp_preg(s)) {
                     const char *sfx = (ins->width == 8u) ? "d" : "s";
-                    fprintf(out, "    fmove.%s %s, 0(%%a0,%s.l*%u)\n", sfx, m68k_reg_name(s), in, sc);
+                    fprintf(out, "    fmove.%s %s, 0(%s,%s.l*%u)\n", sfx, m68k_reg_name(s), an, in, sc);
                 } else {
                     const char *sfx = m68k_size_sfx(ins->width);
-                    fprintf(out, "    move.%s %s, 0(%%a0,%s.l*%u)\n", sfx, m68k_reg_name(s), in, sc);
+                    fprintf(out, "    move.%s %s, 0(%s,%s.l*%u)\n", sfx, m68k_reg_name(s), an, in, sc);
                 }
             }
             break;
@@ -444,9 +502,24 @@ static void emit_inst_m68k(M68kAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             break;
         }
 
-        case MI_T2_ADD:
-            emit_gp_binop(out, "add.l", ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg, true, true);
+        case MI_T2_ADD: {
+            MPReg d = ins->ops[0].u.preg;
+            MPReg l = ins->ops[1].u.preg;
+            MPReg r = ins->ops[2].u.preg;
+            if (m68k_is_a_reg(d)) {
+                if (d == l) {
+                    fprintf(out, "    adda.l %s, %s\n", m68k_reg_name(r), m68k_reg_name(d));
+                } else if (d == r) {
+                    fprintf(out, "    adda.l %s, %s\n", m68k_reg_name(l), m68k_reg_name(d));
+                } else {
+                    fprintf(out, "    movea.l %s, %s\n", m68k_reg_name(l), m68k_reg_name(d));
+                    fprintf(out, "    adda.l %s, %s\n", m68k_reg_name(r), m68k_reg_name(d));
+                }
+            } else {
+                emit_gp_binop(out, "add.l", d, l, r, true, true);
+            }
             break;
+        }
 
         case MI_T2_ADDI: {
             MPReg d = ins->ops[0].u.preg;
@@ -608,7 +681,10 @@ static void emit_inst_m68k(M68kAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             int64_t imm = (int64_t)(int32_t)(uint32_t)ins->ops[2].u.imm;
             MCond cc    = ins->ops[3].u.cond;
             if (imm == 0) {
-                fprintf(out, "    tst.l %s\n", m68k_reg_name(lhs));
+                bool can_elide = (ctx->cc_reg == lhs) &&
+                                 (cc == MCOND_EQ || cc == MCOND_NE || cc == MCOND_MI || cc == MCOND_PL ||
+                                  (ctx->cc_v_zero && (cc == MCOND_LT || cc == MCOND_LE || cc == MCOND_GT || cc == MCOND_GE)));
+                if (!can_elide) fprintf(out, "    tst.l %s\n", m68k_reg_name(lhs));
             } else {
                 fprintf(out, "    cmp.l #%" PRId64 ", %s\n", imm, m68k_reg_name(lhs));
             }
@@ -622,15 +698,40 @@ static void emit_inst_m68k(M68kAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             MPReg cond = ins->ops[1].u.preg;
             MPReg tv   = ins->ops[2].u.preg;
             MPReg fv   = ins->ops[3].u.preg;
-            uint32_t l_false = (*lbl_seq)++;
-            uint32_t l_done  = (*lbl_seq)++;
-            fprintf(out, "    tst.l %s\n", m68k_reg_name(cond));
-            fprintf(out, "    beq .L%u_s%u\n", func_id, l_false);
-            if (d != tv) fprintf(out, "    move.l %s, %s\n", m68k_reg_name(tv), m68k_reg_name(d));
-            fprintf(out, "    bra .L%u_s%u\n", func_id, l_done);
-            fprintf(out, ".L%u_s%u:\n", func_id, l_false);
-            if (d != fv) fprintf(out, "    move.l %s, %s\n", m68k_reg_name(fv), m68k_reg_name(d));
-            fprintf(out, ".L%u_s%u:\n", func_id, l_done);
+            if (tv == fv) {
+                if (d != tv) fprintf(out, "    move.l %s, %s\n", m68k_reg_name(tv), m68k_reg_name(d));
+                break;
+            }
+            if (d == tv) {
+                uint32_t l_done = (*lbl_seq)++;
+                if (ctx->cc_reg != cond) fprintf(out, "    tst.l %s\n", m68k_reg_name(cond));
+                fprintf(out, "    bne .L%u_s%u\n", func_id, l_done);
+                fprintf(out, "    move.l %s, %s\n", m68k_reg_name(fv), m68k_reg_name(d));
+                fprintf(out, ".L%u_s%u:\n", func_id, l_done);
+            } else if (d == fv) {
+                uint32_t l_done = (*lbl_seq)++;
+                if (ctx->cc_reg != cond) fprintf(out, "    tst.l %s\n", m68k_reg_name(cond));
+                fprintf(out, "    beq .L%u_s%u\n", func_id, l_done);
+                fprintf(out, "    move.l %s, %s\n", m68k_reg_name(tv), m68k_reg_name(d));
+                fprintf(out, ".L%u_s%u:\n", func_id, l_done);
+            } else if (d != cond) {
+                uint32_t l_done = (*lbl_seq)++;
+                fprintf(out, "    move.l %s, %s\n", m68k_reg_name(fv), m68k_reg_name(d));
+                fprintf(out, "    tst.l %s\n", m68k_reg_name(cond));
+                fprintf(out, "    beq .L%u_s%u\n", func_id, l_done);
+                fprintf(out, "    move.l %s, %s\n", m68k_reg_name(tv), m68k_reg_name(d));
+                fprintf(out, ".L%u_s%u:\n", func_id, l_done);
+            } else {
+                uint32_t l_false = (*lbl_seq)++;
+                uint32_t l_done  = (*lbl_seq)++;
+                if (ctx->cc_reg != cond) fprintf(out, "    tst.l %s\n", m68k_reg_name(cond));
+                fprintf(out, "    beq .L%u_s%u\n", func_id, l_false);
+                fprintf(out, "    move.l %s, %s\n", m68k_reg_name(tv), m68k_reg_name(d));
+                fprintf(out, "    bra .L%u_s%u\n", func_id, l_done);
+                fprintf(out, ".L%u_s%u:\n", func_id, l_false);
+                fprintf(out, "    move.l %s, %s\n", m68k_reg_name(fv), m68k_reg_name(d));
+                fprintf(out, ".L%u_s%u:\n", func_id, l_done);
+            }
             break;
         }
 
@@ -997,7 +1098,10 @@ static void emit_inst_m68k(M68kAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             MCond cc    = ins->ops[2].u.cond;
             uint32_t dst = m68k_redir(ctx, ins->ops[3].u.block_id);
             if (imm == 0) {
-                fprintf(out, "    tst.l %s\n", m68k_reg_name(lhs));
+                bool can_elide = (ctx->cc_reg == lhs) &&
+                                 (cc == MCOND_EQ || cc == MCOND_NE || cc == MCOND_MI || cc == MCOND_PL ||
+                                  (ctx->cc_v_zero && (cc == MCOND_LT || cc == MCOND_LE || cc == MCOND_GT || cc == MCOND_GE)));
+                if (!can_elide) fprintf(out, "    tst.l %s\n", m68k_reg_name(lhs));
             } else {
                 fprintf(out, "    cmp.l #%" PRId64 ", %s\n", imm, m68k_reg_name(lhs));
             }
@@ -1020,12 +1124,16 @@ static void emit_inst_m68k(M68kAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_T2_BR_NZ:
-            fprintf(out, "    tst.l %s\n", m68k_reg_name(ins->ops[0].u.preg));
+            if (ctx->cc_reg != ins->ops[0].u.preg) {
+                fprintf(out, "    tst.l %s\n", m68k_reg_name(ins->ops[0].u.preg));
+            }
             fprintf(out, "    bne %sBB%u_%u\n", lp, func_id, m68k_redir(ctx, ins->ops[1].u.block_id));
             break;
 
         case MI_T2_BR_Z:
-            fprintf(out, "    tst.l %s\n", m68k_reg_name(ins->ops[0].u.preg));
+            if (ctx->cc_reg != ins->ops[0].u.preg) {
+                fprintf(out, "    tst.l %s\n", m68k_reg_name(ins->ops[0].u.preg));
+            }
             fprintf(out, "    beq %sBB%u_%u\n", lp, func_id, m68k_redir(ctx, ins->ops[1].u.block_id));
             break;
 
@@ -1064,8 +1172,191 @@ static void emit_inst_m68k(M68kAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
     }
 }
 
-static void emit_inst_m68k_cb(void *vctx, const MFunc *mf, const MInst *ins) {
-    emit_inst_m68k((M68kAsmCtx *)vctx, mf, ins);
+static void m68k_update_cc(M68kAsmCtx *ctx, const MInst *ins) {
+    switch ((int)ins->op) {
+        case MI_NOP:
+            return;
+        case MI_T2_LI:
+        case MI_T2_MOV: {
+            MPReg d = ins->ops[0].u.preg;
+            if (!m68k_is_a_reg(d) && !m68k_is_fp_preg(d)) {
+                if (ins->op == MI_T2_MOV && ins->ops[1].u.preg == d) return; /* emitted nothing */
+                ctx->cc_reg    = d;
+                ctx->cc_v_zero = true;
+            }
+            /* Note: movea.l does NOT alter condition codes on M68k! */
+            return;
+        }
+        case MI_T2_LD: {
+            MPReg d = ins->ops[0].u.preg;
+            if (m68k_is_a_reg(d)) return; /* movea.l doesn't modify CCR */
+            if (ins->width == 4u || (ins->is_signed && (ins->aux_id & 2u) == 0u)) {
+                ctx->cc_reg    = d;
+                ctx->cc_v_zero = true;
+            } else {
+                /* Subword unsigned move.b/move.w sets CCR from byte/word, not full 32-bit! */
+                ctx->cc_reg    = MREG_NONE;
+                ctx->cc_v_zero = false;
+            }
+            return;
+        }
+        case MI_T2_AND: case MI_T2_ANDI:
+        case MI_T2_OR:  case MI_T2_ORI:
+        case MI_T2_XOR: case MI_T2_XORI:
+        case MI_T2_EXT:
+        case MI_T2_CMP_SET: case MI_T2_CMPI_SET: {
+            MPReg d = ins->ops[0].u.preg;
+            if (!m68k_is_a_reg(d)) {
+                ctx->cc_reg    = d;
+                ctx->cc_v_zero = true;
+            } else {
+                ctx->cc_reg    = MREG_NONE;
+                ctx->cc_v_zero = false;
+            }
+            return;
+        }
+        case MI_T2_ADD: case MI_T2_SUB: {
+            MPReg d = ins->ops[0].u.preg;
+            if (m68k_is_a_reg(d)) return; /* adda.l does not modify CCR */
+            ctx->cc_reg    = d;
+            ctx->cc_v_zero = false;
+            return;
+        }
+        case MI_T2_ADDI: {
+            MPReg d = ins->ops[0].u.preg;
+            MPReg s = ins->ops[1].u.preg;
+            int64_t imm = (int64_t)(int32_t)(uint32_t)ins->ops[2].u.imm;
+            if (m68k_is_a_reg(d)) return; /* lea/adda.l/movea.l do not modify CCR */
+            if (m68k_is_a_reg(s) && imm != 0 && imm >= -32768 && imm <= 32767) {
+                ctx->cc_reg    = d;
+                ctx->cc_v_zero = true; /* ends with move.l %a0, d */
+                return;
+            }
+            if (imm == 0 && d == s) return; /* emitted nothing */
+            ctx->cc_reg    = d;
+            ctx->cc_v_zero = (imm == 0) || (ins->aux_id == 1u);
+            return;
+        }
+        case MI_T2_ST:
+        case MI_T2_ST_IDX:
+            /* move.{b,w,l} to memory modifies CCR (from stored width, not necessarily 32-bit)! */
+            ctx->cc_reg    = MREG_NONE;
+            ctx->cc_v_zero = false;
+            return;
+        case MI_T2_ADJ_SP:
+            /* lea/adda.l to %sp does not modify CCR */
+            return;
+        default:
+            ctx->cc_reg    = MREG_NONE;
+            ctx->cc_v_zero = false;
+            return;
+    }
+}
+
+static bool m68k_is_scratch_d_asm(MPReg r) {
+    return r == M68K_D5 || r == M68K_D6 || r == M68K_D7;
+}
+
+static bool m68k_asm_scratch_dead_after(const MBlock *blk, uint32_t pos, MPReg r) {
+    if (!m68k_is_scratch_d_asm(r)) return false;
+    for (uint32_t k = pos + 1u; k < blk->insts.len; ++k) {
+        const MInst *ins = &blk->insts.data[k];
+        if (ins->op == MI_NOP) continue;
+        for (uint8_t o = 0u; o < ins->op_count; ++o) {
+            if (ins->ops[o].kind == MOP_PREG && ins->ops[o].is_use && ins->ops[o].u.preg == r) {
+                return false;
+            }
+        }
+        for (uint8_t o = 0u; o < ins->op_count; ++o) {
+            if (ins->ops[o].kind == MOP_PREG && ins->ops[o].is_def && ins->ops[o].u.preg == r) {
+                return true;
+            }
+        }
+    }
+    return true;
+}
+
+/* Try to fold `MI_T2_LD(4, scratch, %a6/%sp, disp)` directly into the immediately following inst! */
+static bool m68k_try_fold_mem_pair(M68kAsmCtx *ctx, const MFunc *mf, const MBlock *blk,
+                                   uint32_t j, const MInst *ld, const MInst *nx) {
+    FILE *out = ctx->base.out;
+    const char *lp = pir_asm_lbl_pfx(ctx->base.target);
+    uint32_t func_id = mf->fn_index;
+
+    if (ld->op != MI_T2_LD || ld->width != 4u || (ld->aux_id & 1u) != 0u) return false;
+    MPReg sc   = ld->ops[0].u.preg;
+    MPReg base = ld->ops[1].u.preg;
+    int64_t disp = ld->ops[2].u.imm;
+    if (!m68k_is_scratch_d_asm(sc) || !m68k_is_a_reg(base)) return false;
+    if (disp < -32768 || disp > 32767) return false;
+
+    char ea[48];
+    if (disp == 0) snprintf(ea, sizeof(ea), "(%s)", m68k_reg_name(base));
+    else           snprintf(ea, sizeof(ea), "%" PRId64 "(%s)", disp, m68k_reg_name(base));
+
+    /* Case 1: `move.l d16(%a6), %d7; move.w 0(%a0,...)/move.w (%a0)` where nx uses %d7 as base! */
+    if ((nx->op == MI_T2_LD || nx->op == MI_T2_ST ||
+         nx->op == MI_T2_LD_IDX || nx->op == MI_T2_ST_IDX) &&
+        nx->ops[1].kind == MOP_PREG && nx->ops[1].u.preg == sc &&
+        !(nx->op == MI_T2_ST && nx->ops[0].kind == MOP_PREG && nx->ops[0].u.preg == sc) &&
+        !(nx->op == MI_T2_ST_IDX && nx->ops[0].kind == MOP_PREG && nx->ops[0].u.preg == sc) &&
+        !((nx->op == MI_T2_LD_IDX || nx->op == MI_T2_ST_IDX) &&
+          nx->ops[2].kind == MOP_PREG && nx->ops[2].u.preg == sc) &&
+        (((nx->op == MI_T2_LD || nx->op == MI_T2_LD_IDX) && nx->ops[0].u.preg == sc) ||
+         m68k_asm_scratch_dead_after(blk, j + 1u, sc))) {
+        fprintf(out, "    movea.l %s, %%a0\n", ea);
+        MInst folded = *nx;
+        folded.ops[1] = mop_preg_use(M68K_A0);
+        emit_inst_m68k(ctx, mf, &folded);
+        m68k_update_cc(ctx, &folded);
+        return true;
+    }
+
+    /* Case 2: `move.l d16(%a6), %d7; add/sub/and/or/mul %d7, %dN` (in-place on %dN) -> direct mem op! */
+    if ((nx->op == MI_T2_ADD || nx->op == MI_T2_SUB || nx->op == MI_T2_AND ||
+         nx->op == MI_T2_OR  || nx->op == MI_T2_MUL) &&
+        m68k_asm_scratch_dead_after(blk, j + 1u, sc)) {
+        MPReg d = nx->ops[0].u.preg;
+        MPReg l = nx->ops[1].u.preg;
+        MPReg r = nx->ops[2].u.preg;
+        if (!m68k_is_a_reg(d) && d != sc) {
+            bool is_comm = (nx->op != MI_T2_SUB);
+            if ((d == l && r == sc) || (is_comm && d == r && l == sc)) {
+                const char *mn = (nx->op == MI_T2_ADD) ? "add.l"
+                               : (nx->op == MI_T2_SUB) ? "sub.l"
+                               : (nx->op == MI_T2_AND) ? "and.l"
+                               : (nx->op == MI_T2_OR)  ? "or.l" : "muls.l";
+                fprintf(out, "    %s %s, %s\n", mn, ea, m68k_reg_name(d));
+                ctx->cc_reg    = (nx->op == MI_T2_MUL) ? MREG_NONE : d;
+                ctx->cc_v_zero = (nx->op == MI_T2_AND || nx->op == MI_T2_OR);
+                return true;
+            }
+        }
+    }
+
+    /* Case 3: `move.l d16(%a6), %d7; cmp.l %d7, %dN; b<cc>` -> `cmp.l d16(%a6), %dN; b<cc>`! */
+    if (nx->op == MI_T2_BC && nx->ops[1].u.preg == sc && nx->ops[0].u.preg != sc &&
+        !m68k_is_a_reg(nx->ops[0].u.preg) && m68k_asm_scratch_dead_after(blk, j + 1u, sc)) {
+        fprintf(out, "    cmp.l %s, %s\n", ea, m68k_reg_name(nx->ops[0].u.preg));
+        fprintf(out, "    b%s %sBB%u_%u\n", m68k_cond_cc(nx->ops[2].u.cond), lp, func_id,
+                m68k_redir(ctx, nx->ops[3].u.block_id));
+        ctx->cc_reg    = MREG_NONE;
+        ctx->cc_v_zero = false;
+        return true;
+    }
+
+    /* Case 4: `move.l d16(%a6), %d7; tst.l %d7; beq/bne` -> `tst.l d16(%a6); beq/bne`! */
+    if ((nx->op == MI_T2_BR_Z || nx->op == MI_T2_BR_NZ) &&
+        nx->ops[0].u.preg == sc && m68k_asm_scratch_dead_after(blk, j + 1u, sc)) {
+        fprintf(out, "    tst.l %s\n", ea);
+        fprintf(out, "    %s %sBB%u_%u\n", (nx->op == MI_T2_BR_Z) ? "beq" : "bne",
+                lp, func_id, m68k_redir(ctx, nx->ops[1].u.block_id));
+        ctx->cc_reg    = MREG_NONE;
+        ctx->cc_v_zero = false;
+        return true;
+    }
+
+    return false;
 }
 
 static bool m68k_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
@@ -1093,8 +1384,97 @@ static bool m68k_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
     pir_asm_emit_sym(out, target, fn->name, NULL, NULL);
     fputs(":\n", out);
 
-    pir_asm_emit_blocks(out, mod, target, mf, blk_redir, blk_skip, MI_T2_B, true,
-                        emit_inst_m68k_cb, ctx);
+    uint32_t nb = mf->blocks.len;
+    PirDwarfLocState loc_st = { 0u, false };
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (b > 0u && blk_skip && blk_skip[b]) continue;
+        const MBlock *blk = &mf->blocks.data[b];
+        if (b > 0u) fprintf(out, "%sBB%u_%u:\n", lp, func_id, b);
+        ctx->cc_reg    = MREG_NONE;
+        ctx->cc_v_zero = false;
+
+        uint32_t next_live = b + 1u;
+        while (next_live < nb && blk_skip && blk_skip[next_live]) next_live++;
+
+        /* Find last two non-NOP instructions for branch inversion / fallthrough elision. */
+        uint32_t last_idx = UINT32_MAX, prev_idx = UINT32_MAX;
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            if (blk->insts.data[j].op == MI_NOP) continue;
+            prev_idx = last_idx;
+            last_idx = j;
+        }
+
+        bool invert_pair = false;
+        MInst inv_br;
+        uint32_t inv_fall_tgt = UINT32_MAX;
+        memset(&inv_br, 0, sizeof(inv_br));
+        if (prev_idx != UINT32_MAX && last_idx != UINT32_MAX &&
+            blk->insts.data[last_idx].op == MI_T2_B) {
+            const MInst *cbr = &blk->insts.data[prev_idx];
+            uint32_t f_tgt = m68k_redir(ctx, blk->insts.data[last_idx].ops[0].u.block_id);
+            uint32_t t_tgt = UINT32_MAX;
+            if (cbr->op == MI_T2_BC || cbr->op == MI_T2_BCI) {
+                t_tgt = m68k_redir(ctx, cbr->ops[3].u.block_id);
+            } else if (cbr->op == MI_T2_BR_Z || cbr->op == MI_T2_BR_NZ) {
+                t_tgt = m68k_redir(ctx, cbr->ops[1].u.block_id);
+            }
+            /* Invert when t_tgt is fallthrough OR f_tgt is a loop backedge while t_tgt is forward exit! */
+            if (t_tgt != UINT32_MAX &&
+                (t_tgt == next_live || (f_tgt <= b && t_tgt > b))) {
+                invert_pair = true;
+                inv_br = *cbr;
+                inv_fall_tgt = t_tgt;
+                if (inv_br.op == MI_T2_BC || inv_br.op == MI_T2_BCI) {
+                    inv_br.ops[2] = mop_cond(m68k_invert_cond(inv_br.ops[2].u.cond));
+                    inv_br.ops[3] = mop_block(f_tgt);
+                } else if (inv_br.op == MI_T2_BR_Z) {
+                    inv_br.op     = MI_T2_BR_NZ;
+                    inv_br.ops[1] = mop_block(f_tgt);
+                } else if (inv_br.op == MI_T2_BR_NZ) {
+                    inv_br.op     = MI_T2_BR_Z;
+                    inv_br.ops[1] = mop_block(f_tgt);
+                }
+            }
+        }
+
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const MInst *ins = &blk->insts.data[j];
+            if (ins->op == MI_NOP) continue;
+            pir_asm_emit_dwarf_loc(out, mod, fn, &loc_st, ins->loc_idx);
+
+            if (invert_pair && j == prev_idx) {
+                emit_inst_m68k(ctx, mf, &inv_br);
+                m68k_update_cc(ctx, &inv_br);
+                continue;
+            }
+            if (invert_pair && j == last_idx) {
+                if (inv_fall_tgt != next_live) {
+                    fprintf(out, "    bra %sBB%u_%u\n", lp, func_id, inv_fall_tgt);
+                }
+                continue;
+            }
+
+            /* Fallthrough elision on trailing unconditional branch. */
+            if (j == last_idx && ins->op == MI_T2_B &&
+                m68k_redir(ctx, ins->ops[0].u.block_id) == next_live) {
+                continue;
+            }
+
+            /* Try memory-operand folding with the next non-NOP instruction. */
+            uint32_t nj = j + 1u;
+            while (nj < blk->insts.len && blk->insts.data[nj].op == MI_NOP) nj++;
+            if (nj < blk->insts.len) {
+                const MInst *nx_eff = (invert_pair && nj == prev_idx) ? &inv_br : &blk->insts.data[nj];
+                if (m68k_try_fold_mem_pair(ctx, mf, blk, j, ins, nx_eff)) {
+                    j = nj;
+                    continue;
+                }
+            }
+
+            emit_inst_m68k(ctx, mf, ins);
+            m68k_update_cc(ctx, ins);
+        }
+    }
 
     fputs(".size ", out);
     pir_asm_emit_sym(out, target, fn->name, NULL, NULL);

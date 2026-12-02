@@ -1206,11 +1206,301 @@ static void emit_inst_sparc32(void *vctx, const MFunc *mf, const MInst *ins) {
     }
 }
 
+static uint64_t sparc32_asm_preg_bits(MPReg p, uint8_t width) {
+    if (p == SPARC_G0 || p >= 64u) return 0u;
+    uint64_t m = UINT64_C(1) << p;
+    if (p >= 32u && width == 8u && p + 1u < 64u) {
+        m |= UINT64_C(1) << (p + 1u);
+    }
+    return m;
+}
+
+static void sparc32_asm_rw_masks(const MInst *ins, uint64_t *out_rd, uint64_t *out_wr) {
+    uint64_t rd = 0u, wr = 0u;
+    for (uint32_t k = 0u; k < ins->op_count; ++k) {
+        if (ins->ops[k].kind == MOP_PREG) {
+            uint64_t bits = sparc32_asm_preg_bits(ins->ops[k].u.preg, ins->width);
+            if (ins->ops[k].is_use) rd |= bits;
+            if (ins->ops[k].is_def) wr |= bits;
+        }
+    }
+    switch ((unsigned)ins->op) {
+        case MI_T2_DIV: case MI_T2_MUL_WIDE: case MI_T2_ADJ_SP:
+        case MI_T2_ATOMIC_RMW: case MI_T2_ATOMIC_CAS: case MI_T2_SWITCH_TBL:
+        case MI_T2_LOAD_IMM_FP: case MI_T2_FCVT_I2F: case MI_T2_FCVT_F2I:
+            wr |= (UINT64_C(0xF) << 1u);
+            break;
+        default:
+            break;
+    }
+    *out_rd = rd;
+    *out_wr = wr;
+}
+
+static bool sparc32_asm_is_mem_op(const MInst *ins) {
+    switch ((unsigned)ins->op) {
+        case MI_T2_LD: case MI_T2_ST: case MI_T2_VLD: case MI_T2_VST:
+        case MI_T2_ATOMIC_LD: case MI_T2_ATOMIC_ST:
+        case MI_T2_ATOMIC_RMW: case MI_T2_ATOMIC_CAS:
+        case MI_T2_VMOV_G2S: case MI_T2_VMOV_S2G:
+        case MI_T2_VMOV_G2D: case MI_T2_VMOV_D2G:
+        case MI_T2_DMB: case MI_VA_START:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool sparc32_asm_is_barrier(const MInst *ins) {
+    if (ins->is_call) return true;
+    switch ((unsigned)ins->op) {
+        case MI_T2_B: case MI_T2_BC: case MI_T2_BCI:
+        case MI_T2_FBC: case MI_T2_BR_Z: case MI_T2_BR_NZ:
+        case MI_T2_CALL: case MI_T2_CALL_IND: case MI_T2_RET:
+        case MI_T2_TRAP: case MI_T2_PUSH: case MI_T2_ADJ_SP:
+        case MI_T2_SWITCH_TBL: case MI_T2_DMB:
+        case MI_T2_ATOMIC_LD: case MI_T2_ATOMIC_ST:
+        case MI_T2_ATOMIC_RMW: case MI_T2_ATOMIC_CAS:
+        case MI_T2_CMP_SET: case MI_T2_CMPI_SET: case MI_T2_FCMP_SET:
+        case MI_T2_SELECT: case MI_T2_CMP_SELECT: case MI_T2_FSELECT:
+        case MI_T2_DIV: case MI_T2_MUL_WIDE:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/* Returns true iff `ins` emits EXACTLY 1 SPARCv8 instruction and does NOT modify %icc or %g1..%g4. */
+static bool sparc32_is_single_ds_insn(const MInst *ins) {
+    switch ((unsigned)ins->op) {
+        case MI_T2_MOV:
+            return ins->op_count >= 2u && ins->ops[0].kind == MOP_PREG &&
+                   ins->ops[1].kind == MOP_PREG && ins->ops[0].u.preg != ins->ops[1].u.preg;
+        case MI_T2_LI: {
+            if (ins->op_count < 2u || ins->ops[0].kind != MOP_PREG) return false;
+            uint32_t u = (uint32_t)ins->ops[1].u.imm;
+            int32_t sv = (int32_t)u;
+            return (sv >= -4096 && sv <= 4095) || ((u & 0x3FFu) == 0u);
+        }
+        case MI_T2_ADD: case MI_T2_AND: case MI_T2_OR: case MI_T2_XOR: case MI_T2_NEG:
+        case MI_T2_SHL: case MI_T2_LSR: case MI_T2_ASR:
+        case MI_T2_SHLI: case MI_T2_LSRI: case MI_T2_ASRI:
+            return true;
+        case MI_T2_ADDI: {
+            int64_t imm = (int64_t)(int32_t)(uint32_t)ins->ops[2].u.imm;
+            if (imm == 0) {
+                return ins->ops[0].u.preg != ins->ops[1].u.preg;
+            }
+            return fits_simm13(imm);
+        }
+        case MI_T2_SUB:
+        case MI_T2_MUL:
+            if (ins->ops[2].kind == MOP_IMM) {
+                return fits_simm13((int64_t)(int32_t)(uint32_t)ins->ops[2].u.imm);
+            }
+            return true;
+        case MI_T2_ANDI:
+        case MI_T2_ORI:
+        case MI_T2_XORI:
+            return fits_simm13((int64_t)(int32_t)(uint32_t)ins->ops[2].u.imm);
+        case MI_T2_EXT:
+            return (ins->width == 1u && !ins->is_signed);
+        case MI_T2_LD:
+        case MI_T2_ST: {
+            bool unaligned = (ins->aux_width > 0u && ins->aux_width < ins->width);
+            return !unaligned && fits_simm13(ins->ops[2].u.imm);
+        }
+        case MI_T2_FADD: case MI_T2_FSUB: case MI_T2_FMUL: case MI_T2_FDIV:
+        case MI_T2_FCVT_F2F:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool sparc32_is_idx_load_pair(const MInst *a, const MInst *ld) {
+    if (a->op != MI_T2_ADD || ld->op != MI_T2_LD) return false;
+    if (a->op_count < 3u || ld->op_count < 3u) return false;
+    if (a->ops[0].kind != MOP_PREG || a->ops[1].kind != MOP_PREG || a->ops[2].kind != MOP_PREG) return false;
+    if (ld->ops[0].kind != MOP_PREG || ld->ops[1].kind != MOP_PREG || ld->ops[2].kind != MOP_IMM) return false;
+    bool unaligned = (ld->aux_width > 0u && ld->aux_width < ld->width);
+    if (unaligned || ld->ops[2].u.imm != 0) return false;
+    MPReg tmp = a->ops[0].u.preg;
+    if (tmp == SPARC_G0) return false;
+    return ld->ops[0].u.preg == tmp && ld->ops[1].u.preg == tmp;
+}
+
+static void sparc32_emit_blocks_opt(Sparc32AsmCtx *ctx, const PirModule *mod,
+                                    const MFunc *mf, const uint32_t *blk_redir,
+                                    const bool *blk_skip) {
+    FILE *out = ctx->base.out;
+    const PirTargetSpec *target = ctx->base.target;
+    const char *lp = pir_asm_lbl_pfx(target);
+    uint32_t func_id = mf->fn_index;
+    uint32_t nb = mf->blocks.len;
+    PirDwarfLocState loc_st = {0};
+
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (b > 0u && blk_skip[b]) continue;
+        const MBlock *mb = &mf->blocks.data[b];
+        if (b > 0u) {
+            fprintf(out, "%sBB%u_%u:\n", lp, func_id, b);
+        }
+        uint32_t next_live = b + 1u;
+        while (next_live < nb && blk_skip[next_live]) next_live++;
+
+        uint32_t n = mb->insts.len;
+        if (n == 0u) continue;
+
+        /* Pre-scan: indexed load pairs and branch/call delay-slot fillings. */
+        int32_t *ds_idx      = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+        uint8_t *ds_consumed = (uint8_t *)calloc((size_t)n, sizeof(uint8_t));
+        uint8_t *idx_ld_src  = (uint8_t *)calloc((size_t)n, sizeof(uint8_t));
+        uint8_t *idx_ld_dst  = (uint8_t *)calloc((size_t)n, sizeof(uint8_t));
+        if (!ds_idx || !ds_consumed || !idx_ld_src || !idx_ld_dst) abort();
+        for (uint32_t j = 0u; j < n; ++j) ds_idx[j] = -1;
+
+        for (uint32_t j = 0u; j + 1u < n; ++j) {
+            if (sparc32_is_idx_load_pair(&mb->insts.data[j], &mb->insts.data[j + 1u])) {
+                idx_ld_src[j]      = 1u;
+                idx_ld_dst[j + 1u] = 1u;
+                j++;
+            }
+        }
+
+        for (uint32_t j = 0u; j < n; ++j) {
+            const MInst *ins = &mb->insts.data[j];
+            if (j == n - 1u && ins->op == MI_T2_B &&
+                blk_redir[ins->ops[0].u.block_id] == next_live) {
+                continue; /* Fallthrough elided */
+            }
+            bool is_br = (ins->op == MI_T2_B || ins->op == MI_T2_BC ||
+                          ins->op == MI_T2_BR_Z || ins->op == MI_T2_BR_NZ ||
+                          (ins->op == MI_T2_BCI &&
+                           fits_simm13((int64_t)(int32_t)(uint32_t)ins->ops[1].u.imm)));
+            bool is_cl = ((ins->op == MI_T2_CALL || ins->op == MI_T2_CALL_IND) && ins->aux_id == 0u);
+            if (!is_br && !is_cl) continue;
+
+            uint64_t br_rd = 0u, br_wr = 0u;
+            sparc32_asm_rw_masks(ins, &br_rd, &br_wr);
+            if (is_cl) {
+                br_rd |= (UINT64_C(1) << SPARC_O7);
+                br_wr |= (UINT64_C(1) << SPARC_O7);
+            }
+
+            /* Search backward up to 3 slots for a valid independent single-insn delay-slot filler. */
+            for (uint32_t dist = 1u; dist <= 3u && j >= dist; ++dist) {
+                uint32_t ci = j - dist;
+                if (ds_consumed[ci] || idx_ld_src[ci] || idx_ld_dst[ci]) continue;
+                const MInst *cand = &mb->insts.data[ci];
+                if (cand->op == MI_NOP) continue;
+                if (sparc32_asm_is_barrier(cand)) break;
+                if (!sparc32_is_single_ds_insn(cand)) continue;
+                uint64_t crd = 0u, cwr = 0u;
+                sparc32_asm_rw_masks(cand, &crd, &cwr);
+                if ((cwr & (UINT64_C(1) << SPARC_SP)) != 0u) continue;
+                if ((cwr & (UINT64_C(1) << SPARC_I(6u))) != 0u) continue;
+                if ((cwr & (UINT64_C(0xF) << 1u)) != 0u) continue;
+                if ((cwr & br_rd) != 0u) continue;
+                if (is_cl && ((crd & (UINT64_C(1) << SPARC_O7)) != 0u ||
+                              (cwr & (UINT64_C(1) << SPARC_O7)) != 0u)) continue;
+
+                bool ok = true;
+                bool cand_mem = sparc32_asm_is_mem_op(cand);
+                for (uint32_t m = ci + 1u; m < j; ++m) {
+                    if (ds_consumed[m]) continue;
+                    const MInst *mid = &mb->insts.data[m];
+                    if (mid->op == MI_NOP) continue;
+                    if (sparc32_asm_is_barrier(mid)) { ok = false; break; }
+                    if (cand_mem && sparc32_asm_is_mem_op(mid)) { ok = false; break; }
+                    uint64_t mrd = 0u, mwr = 0u;
+                    sparc32_asm_rw_masks(mid, &mrd, &mwr);
+                    if ((cwr & mrd) != 0u || (crd & mwr) != 0u || (cwr & mwr) != 0u) {
+                        ok = false; break;
+                    }
+                }
+                if (ok) {
+                    ds_idx[j] = (int32_t)ci;
+                    ds_consumed[ci] = 1u;
+                    break;
+                }
+            }
+        }
+
+        for (uint32_t j = 0u; j < n; ++j) {
+            if (ds_consumed[j] || idx_ld_src[j]) continue;
+            const MInst *ins = &mb->insts.data[j];
+            if (j == n - 1u && ins->op == MI_T2_B &&
+                blk_redir[ins->ops[0].u.block_id] == next_live) {
+                continue;
+            }
+            pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, ins->loc_idx);
+            if (idx_ld_dst[j]) {
+                const MInst *add = &mb->insts.data[j - 1u];
+                const char *mn = (ins->width == 1u) ? (ins->is_signed ? "ldsb" : "ldub")
+                               : (ins->width == 2u) ? (ins->is_signed ? "ldsh" : "lduh")
+                                                    : "ld";
+                fprintf(out, "\t%s [%s+%s], %s\n", mn,
+                        sparc_reg_name(add->ops[1].u.preg),
+                        sparc_reg_name(add->ops[2].u.preg),
+                        sparc_reg_name(ins->ops[0].u.preg));
+                continue;
+            }
+            if (ds_idx[j] >= 0) {
+                const MInst *ds = &mb->insts.data[(uint32_t)ds_idx[j]];
+                switch ((int)ins->op) {
+                    case MI_T2_B:
+                        fprintf(out, "\tba %sBB%u_%u\n", lp, func_id, redir_blk(ctx, ins->ops[0].u.block_id));
+                        break;
+                    case MI_T2_BC:
+                        fprintf(out, "\tcmp %s, %s\n",
+                                sparc_reg_name(ins->ops[0].u.preg), sparc_reg_name(ins->ops[1].u.preg));
+                        fprintf(out, "\tb%s %sBB%u_%u\n",
+                                sparc_cond_cc(ins->ops[2].u.cond), lp, func_id,
+                                redir_blk(ctx, ins->ops[3].u.block_id));
+                        break;
+                    case MI_T2_BCI:
+                        fprintf(out, "\tcmp %s, %" PRId64 "\n",
+                                sparc_reg_name(ins->ops[0].u.preg),
+                                (int64_t)(int32_t)(uint32_t)ins->ops[1].u.imm);
+                        fprintf(out, "\tb%s %sBB%u_%u\n",
+                                sparc_cond_cc(ins->ops[2].u.cond), lp, func_id,
+                                redir_blk(ctx, ins->ops[3].u.block_id));
+                        break;
+                    case MI_T2_BR_Z:
+                        fprintf(out, "\tcmp %s, 0\n", sparc_reg_name(ins->ops[0].u.preg));
+                        fprintf(out, "\tbe %sBB%u_%u\n", lp, func_id, redir_blk(ctx, ins->ops[1].u.block_id));
+                        break;
+                    case MI_T2_BR_NZ:
+                        fprintf(out, "\tcmp %s, 0\n", sparc_reg_name(ins->ops[0].u.preg));
+                        fprintf(out, "\tbne %sBB%u_%u\n", lp, func_id, redir_blk(ctx, ins->ops[1].u.block_id));
+                        break;
+                    case MI_T2_CALL:
+                        fprintf(out, "\tcall %s\n", ins->ops[0].u.sym.name);
+                        break;
+                    case MI_T2_CALL_IND:
+                        fprintf(out, "\tcall %s\n", sparc_reg_name(ins->ops[0].u.preg));
+                        break;
+                    default:
+                        break;
+                }
+                emit_inst_sparc32(ctx, mf, ds);
+                continue;
+            }
+            emit_inst_sparc32(ctx, mf, ins);
+        }
+
+        free(ds_idx);
+        free(ds_consumed);
+        free(idx_ld_src);
+        free(idx_ld_dst);
+    }
+}
+
 static bool sparc32_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     Sparc32AsmCtx *ctx = (Sparc32AsmCtx *)em->ctx;
     FILE *out = ctx->base.out;
     const PirTargetSpec *target = ctx->base.target;
-    const PirFunction *fn = mf->pir_fn;
     uint32_t func_id = mf->fn_index;
     const char *lp = pir_asm_lbl_pfx(target);
 
@@ -1221,24 +1511,9 @@ static bool sparc32_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     ctx->pool      = (PirConstPool){0};
     ctx->lbl_seq   = 0u;
 
-    pir_asm_emit_section_directive(out, mod, target, fn->section,
-                                   PIR_GSEG_DATA, false, false, true);
-    fprintf(out, "\t.p2align 2\n");
-    pir_asm_emit_linkage(out, target, fn->linkage, fn->name, NULL);
-    fputs("\t.type ", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, NULL);
-    fputs(", @function\n", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, NULL);
-    fputs(":\n", out);
-
-    pir_asm_emit_blocks(out, mod, target, mf, blk_redir, blk_skip, MI_T2_B, true,
-                        emit_inst_sparc32, ctx);
-
-    fputs("\t.size ", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, NULL);
-    fputs(", .-", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, NULL);
-    fputs("\n\n", out);
+    pir_asm_emit_func_prologue(out, mod, target, mf, 2u, "@", NULL);
+    sparc32_emit_blocks_opt(ctx, mod, mf, blk_redir, blk_skip);
+    pir_asm_emit_func_epilogue(out, mod, target, mf, NULL);
 
     if (ctx->pool.len > 0u || mf->jtables.len > 0u) {
         fprintf(out, "\t.section .rodata\n");

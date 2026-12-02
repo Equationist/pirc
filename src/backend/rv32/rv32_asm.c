@@ -464,18 +464,20 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             const MJTable *jt = &mf->jtables.data[jt_id];
             const char *rv = gp_name(ins->ops[0].u.preg);
             uint32_t def_b = redir_blk(ctx, ins->ops[2].u.block_id);
-            if (jt->min_val == 0) {
-                fprintf(out, "\tmv t5, %s\n", rv);
-            } else if (jt->min_val >= -2047 && jt->min_val <= 2048) {
-                fprintf(out, "\taddi t5, %s, %" PRId64 "\n", rv, -jt->min_val);
-            } else {
-                fprintf(out, "\tli t6, %" PRId64 "\n", jt->min_val);
-                fprintf(out, "\tsub t5, %s, t6\n", rv);
+            const char *idx_r = rv;
+            if (jt->min_val != 0) {
+                idx_r = "t5";
+                if (jt->min_val >= -2047 && jt->min_val <= 2048) {
+                    fprintf(out, "\taddi t5, %s, %" PRId64 "\n", rv, -jt->min_val);
+                } else {
+                    fprintf(out, "\tli t6, %" PRId64 "\n", jt->min_val);
+                    fprintf(out, "\tsub t5, %s, t6\n", rv);
+                }
             }
             fprintf(out, "\tli t6, %u\n", jt->num_entries);
-            emit_bcc(ctx, mf, MCOND_CS, "t5", "t6", def_b);
+            emit_bcc(ctx, mf, MCOND_CS, idx_r, "t6", def_b);
             fprintf(out, "\tlla t6, %sJT%u_%u\n", lp, mf->fn_index, jt_id);
-            fprintf(out, "\tslli t5, t5, 2\n");
+            fprintf(out, "\tslli t5, %s, 2\n", idx_r);
             fprintf(out, "\tadd t5, t6, t5\n");
             fprintf(out, "\tlw t5, 0(t5)\n");
             fprintf(out, "\tadd t5, t6, t5\n");
