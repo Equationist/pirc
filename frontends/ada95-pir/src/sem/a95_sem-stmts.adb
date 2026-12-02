@@ -52,6 +52,30 @@ package body A95_Sem.Stmts is
       return Nil_Node_Id;
    end First_Real_Stmt;
 
+   -- RM 9.5.2(14), 9.7.1(10): Return enclosing task declaration if directly inside
+   -- a task body (not separated by a nested subprogram/package/protected/entry body).
+   function Enclosing_Task_Body (S : Sem_Context) return Node_Id is
+   begin
+      for I in reverse 1 .. Natural (S.Scopes.Length) loop
+         case S.Scopes (I).Kind is
+            when SK_Task =>
+               return S.Scopes (I).Owner_Node;
+            when SK_Subprogram | SK_Package_Vis | SK_Package_Priv |
+                 SK_Package_Body | SK_Protected | SK_Entry =>
+               return Nil_Node_Id;
+            when others =>
+               null;
+         end case;
+      end loop;
+      return Nil_Node_Id;
+   end Enclosing_Task_Body;
+
+   procedure Analyze_Stmt_Seq
+     (S                 : in out Sem_Context;
+      Stmts             : List_Slice;
+      Err_Node          : Node_Id;
+      Require_Non_Empty : Boolean := True);
+
    -- Resolve a dotted or simple name node to its target defining name
    function Resolve_Entity_Def (S : Sem_Context; Name_Node : Node_Id) return Node_Id is
       Rec : Node_Rec;
@@ -788,6 +812,228 @@ package body A95_Sem.Stmts is
       end if;
    end Eval_Discrete_Range_Bounds;
 
+   -- RM 4.9(26): Generic formal types and types derived from them are non-static
+   function Is_Formal_Discrete_Type (T : Node_Id) return Boolean is
+      FT : constant Node_Id := Full_Type_Decl (T);
+      RT : constant Node_Id := Root_Type_Decl (T);
+   begin
+      if not Node_Valid (FT) then
+         return False;
+      end if;
+      if Get_Node (FT).Decl_Kind = A_Formal_Type_Declaration then
+         return True;
+      end if;
+      if Node_Valid (RT) and then Get_Node (RT).Decl_Kind = A_Formal_Type_Declaration then
+         return True;
+      end if;
+      return False;
+   end Is_Formal_Discrete_Type;
+
+   -- Extract static [Lo .. Hi] from an already-resolved discrete range or range
+   -- constraint node (without re-resolving or emitting errors).
+   procedure Try_Extract_Static_Range_Node
+     (S         : in out Sem_Context;
+      Rng       : Node_Id;
+      Lo        : out Big_Int;
+      Hi        : out Big_Int;
+      Is_Static : out Boolean)
+   is
+      RRec     : Node_Rec;
+      Ok1, Ok2 : Boolean := False;
+   begin
+      Lo        := Zero;
+      Hi        := Zero;
+      Is_Static := False;
+      if not Node_Valid (Rng) then
+         return;
+      end if;
+
+      RRec := Get_Node (Rng);
+      if RRec.Elem_Kind = A_Definition
+        and then RRec.Def_Kind in A_Discrete_Range | A_Discrete_Subtype_Definition | A_Constraint
+      then
+         if RRec.Disc_Range_Kind = A_Discrete_Simple_Expression_Range
+           or else RRec.Constraint_Kind = A_Simple_Expression_Range
+         then
+            declare
+               SV_Lo : constant Static_Val := Eval_Static (S, RRec.C1);
+               SV_Hi : constant Static_Val := Eval_Static (S, RRec.C2);
+            begin
+               Lo := Static_Val_To_Big (SV_Lo, Ok1);
+               Hi := Static_Val_To_Big (SV_Hi, Ok2);
+               Is_Static := Ok1 and then Ok2;
+               return;
+            end;
+
+         elsif RRec.Disc_Range_Kind = A_Discrete_Subtype_Indication then
+            declare
+               Mark_T : Node_Id := RRec.Sem_Type;
+               Full_M : Node_Id;
+               Mark_St : Boolean := False;
+            begin
+               if not Node_Valid (Mark_T) and then Node_Valid (RRec.C1) then
+                  Mark_T := Get_Node (RRec.C1).Sem_Type;
+               end if;
+               if not Node_Valid (Mark_T) or else Is_Formal_Discrete_Type (Mark_T) then
+                  return;
+               end if;
+               Full_M := Full_Type_Decl (Mark_T);
+               Mark_St :=
+                 Get_Node (Mark_T).Is_Static_Subtype
+                 or else (Node_Valid (Full_M) and then Get_Node (Full_M).Is_Static_Subtype);
+               if not Mark_St then
+                  return;
+               end if;
+               if Node_Valid (RRec.C2) then
+                  Try_Extract_Static_Range_Node (S, RRec.C2, Lo, Hi, Is_Static);
+               else
+                  Get_Discrete_Bounds (S, Mark_T, Lo, Hi, Is_Static);
+               end if;
+               return;
+            end;
+
+         elsif RRec.Disc_Range_Kind = A_Discrete_Range_Attribute_Reference
+           or else RRec.Constraint_Kind = A_Range_Attribute_Reference
+         then
+            if Has_Sem (Rng) then
+               declare
+                  Info : constant Sem_Info_Rec := Get_Sem (S, Rng);
+               begin
+                  if Info.Has_Static_Lo and then Info.Has_Static_Hi then
+                     Lo := Static_Val_To_Big (Info.Static_Lo, Ok1);
+                     Hi := Static_Val_To_Big (Info.Static_Hi, Ok2);
+                     Is_Static := Ok1 and then Ok2;
+                     return;
+                  end if;
+               end;
+            end if;
+            if Node_Valid (RRec.C3) and then Has_Sem (RRec.C3) then
+               declare
+                  Info : constant Sem_Info_Rec := Get_Sem (S, RRec.C3);
+               begin
+                  if Info.Has_Static_Lo and then Info.Has_Static_Hi then
+                     Lo := Static_Val_To_Big (Info.Static_Lo, Ok1);
+                     Hi := Static_Val_To_Big (Info.Static_Hi, Ok2);
+                     Is_Static := Ok1 and then Ok2;
+                     return;
+                  end if;
+               end;
+            end if;
+            return;
+         end if;
+      end if;
+
+      if Has_Sem (Rng) then
+         declare
+            Info : constant Sem_Info_Rec := Get_Sem (S, Rng);
+         begin
+            if Info.Has_Static_Lo and then Info.Has_Static_Hi then
+               Lo := Static_Val_To_Big (Info.Static_Lo, Ok1);
+               Hi := Static_Val_To_Big (Info.Static_Hi, Ok2);
+               Is_Static := Ok1 and then Ok2;
+            end if;
+         end;
+      end if;
+   end Try_Extract_Static_Range_Node;
+
+   -- RM 5.4(7) + 4.9(26): Extract static nominal subtype bounds for a case
+   -- selecting expression, handling inline constrained object/constant/component
+   -- declarations (`I : Integer range 1 .. 5;`) and `for` loop parameters
+   -- (`for K in 1 .. 5 loop`, `for K in Sub range L .. R loop`, `for K in Arr'Range`).
+   procedure Extract_Nominal_Static_Bounds
+     (S           : in out Sem_Context;
+      Sel_Expr    : Node_Id;
+      Sel_T       : Node_Id;
+      Sub_Static  : out Boolean;
+      Exp_Lo      : out Big_Int;
+      Exp_Hi      : out Big_Int;
+      Has_Exp_Rng : out Boolean)
+   is
+      C1_Rec : constant Node_Rec := Get_Node (Sel_Expr);
+      Decl   : Node_Id := Nil_Node_Id;
+   begin
+      Sub_Static  := False;
+      Exp_Lo      := Zero;
+      Exp_Hi      := Zero;
+      Has_Exp_Rng := False;
+
+      if Is_Formal_Discrete_Type (Sel_T) then
+         return;
+      end if;
+
+      -- Locate denoted declaration for identifier / selected component names
+      if C1_Rec.Elem_Kind = An_Expression then
+         if C1_Rec.Expr_Kind = An_Identifier then
+            Decl := C1_Rec.Sem_Decl;
+            if not Node_Valid (Decl) and then Node_Valid (C1_Rec.Sem_Def) then
+               Decl := Decl_Of_Def_Name (C1_Rec.Sem_Def);
+            end if;
+         elsif C1_Rec.Expr_Kind = A_Selected_Component and then Node_Valid (C1_Rec.C2) then
+            declare
+               S2 : constant Node_Rec := Get_Node (C1_Rec.C2);
+            begin
+               Decl := S2.Sem_Decl;
+               if not Node_Valid (Decl) and then Node_Valid (S2.Sem_Def) then
+                  Decl := Decl_Of_Def_Name (S2.Sem_Def);
+               end if;
+            end;
+         end if;
+      end if;
+
+      if Node_Valid (Decl) and then Get_Node (Decl).Elem_Kind = A_Declaration then
+         declare
+            DR : constant Node_Rec := Get_Node (Decl);
+         begin
+            -- Case 1: `for` loop parameter (RM 5.5(4))
+            if DR.Decl_Kind = A_Loop_Parameter_Specification then
+               if Node_Valid (DR.C1) then
+                  Try_Extract_Static_Range_Node (S, DR.C1, Exp_Lo, Exp_Hi, Sub_Static);
+                  Has_Exp_Rng := Sub_Static;
+               end if;
+               return;
+            end if;
+
+            -- Case 2: Variable / constant / component with inline subtype constraint
+            if DR.Decl_Kind in
+                 A_Variable_Declaration | A_Constant_Declaration | A_Component_Declaration
+              and then Node_Valid (DR.C1)
+              and then Get_Node (DR.C1).Elem_Kind = A_Definition
+              and then Get_Node (DR.C1).Def_Kind = A_Subtype_Indication
+              and then Node_Valid (Get_Node (DR.C1).C2)
+            then
+               declare
+                  Full_Sel : constant Node_Id := Full_Type_Decl (Sel_T);
+                  Mark_St  : constant Boolean :=
+                    Get_Node (Sel_T).Is_Static_Subtype
+                    or else (Node_Valid (Full_Sel)
+                             and then Get_Node (Full_Sel).Is_Static_Subtype);
+               begin
+                  if Mark_St then
+                     Try_Extract_Static_Range_Node
+                       (S, Get_Node (DR.C1).C2, Exp_Lo, Exp_Hi, Sub_Static);
+                     Has_Exp_Rng := Sub_Static;
+                  end if;
+               end;
+               return;
+            end if;
+         end;
+      end if;
+
+      -- Case 3: Standard named/qualified/converted static subtype
+      Sub_Static := Get_Node (Sel_T).Is_Static_Subtype;
+      if not Sub_Static and then Has_Sem (Sel_T) then
+         declare
+            Info : constant Sem_Info_Rec := Get_Sem (S, Sel_T);
+         begin
+            Sub_Static := (Info.Has_Static_Lo and then Info.Has_Static_Hi)
+              or else Info.Has_Modulus;
+         end;
+      end if;
+      if Sub_Static then
+         Get_Discrete_Bounds (S, Sel_T, Exp_Lo, Exp_Hi, Has_Exp_Rng);
+      end if;
+   end Extract_Nominal_Static_Bounds;
+
    -- =========================================================================
    -- Specific Statement Analyzers
    -- =========================================================================
@@ -832,9 +1078,9 @@ package body A95_Sem.Stmts is
                   case PR.Path_Kind is
                      when An_If_Path | An_Elsif_Path =>
                         Resolve_Condition (S, PR.C1);
-                        Analyze_Stmt_List (S, PR.L1);
+                        Analyze_Stmt_Seq (S, PR.L1, Err_Node => P, Require_Non_Empty => True);
                      when An_Else_Path =>
-                        Analyze_Stmt_List (S, PR.L1);
+                        Analyze_Stmt_Seq (S, PR.L1, Err_Node => P, Require_Non_Empty => True);
                      when others =>
                         null;
                   end case;
@@ -885,22 +1131,13 @@ package body A95_Sem.Stmts is
             end if;
 
             if Use_Sub_Rng and then not Is_Universal_Int (S, Sel_T) then
-               Sub_Static := Get_Node (Sel_T).Is_Static_Subtype;
-               if not Sub_Static and then Has_Sem (Sel_T) then
-                  declare
-                     Info : constant Sem_Info_Rec := Get_Sem (S, Sel_T);
-                  begin
-                     Sub_Static := (Info.Has_Static_Lo and then Info.Has_Static_Hi)
-                       or else Info.Has_Modulus;
-                  end;
-               end if;
+               Extract_Nominal_Static_Bounds
+                 (S, Rec.C1, Sel_T, Sub_Static, Exp_Lo, Exp_Hi, Has_Exp_Rng);
             else
                Sub_Static := False;
             end if;
 
-            if Sub_Static then
-               Get_Discrete_Bounds (S, Sel_T, Exp_Lo, Exp_Hi, Has_Exp_Rng);
-            elsif not Is_Universal_Int (S, Sel_T) then
+            if not Sub_Static and then not Is_Universal_Int (S, Sel_T) then
                -- Non-static nominal subtype or non-name expression (e.g. parenthesized (X)):
                -- must cover the base subtype range (RM 5.4(7)) or have an 'others' choice.
                declare
@@ -1091,7 +1328,7 @@ package body A95_Sem.Stmts is
                         end loop;
                      end;
 
-                     Analyze_Stmt_List (S, PR.L2);
+                     Analyze_Stmt_Seq (S, PR.L2, Err_Node => P, Require_Non_Empty => True);
                   end if;
                end;
             end if;
@@ -1172,7 +1409,7 @@ package body A95_Sem.Stmts is
       end if;
 
       S.Loop_Stack.Append ((Loop_Node => Stmt, Name_Id => L_Name));
-      Analyze_Stmt_List (S, Rec.L1);
+      Analyze_Stmt_Seq (S, Rec.L1, Err_Node => Stmt, Require_Non_Empty => True);
       S.Loop_Stack.Delete_Last;
 
       Pop_Scope (S);
@@ -1196,7 +1433,7 @@ package body A95_Sem.Stmts is
 
       A95_Sem.Decls.Analyze_Decl_List (S, Rec.L1, Is_Private => False);
       A95_Sem.Decls.Check_Completions (S, Rec.L1);
-      Analyze_Stmt_List (S, Rec.L2);
+      Analyze_Stmt_Seq (S, Rec.L2, Err_Node => Stmt, Require_Non_Empty => True);
       Analyze_Handlers (S, Rec.L3);
 
       Pop_Scope (S);
@@ -1503,18 +1740,7 @@ package body A95_Sem.Stmts is
       Saved_Loops : Loop_Ctx_Vecs.Vector;
    begin
       -- Verify directly inside a task body (not inside a nested subprogram/package)
-      for I in reverse 1 .. Natural (S.Scopes.Length) loop
-         case S.Scopes (I).Kind is
-            when SK_Task =>
-               Task_Node := S.Scopes (I).Owner_Node;
-               exit;
-            when SK_Subprogram | SK_Package_Vis | SK_Package_Priv |
-                 SK_Package_Body | SK_Protected | SK_Entry =>
-               exit;
-            when others =>
-               null;
-         end case;
-      end loop;
+      Task_Node := Enclosing_Task_Body (S);
 
       if not Node_Valid (Task_Node) then
          Sem_Error
@@ -1688,7 +1914,8 @@ package body A95_Sem.Stmts is
              Parent_Prot    => Nil_Node_Id,
              Parent_Task    => Task_Node));
 
-         Analyze_Stmt_List (S, Rec.L2);
+         Analyze_Stmt_Seq
+           (S, Rec.L2, Err_Node => Stmt, Require_Non_Empty => List_Length (Rec.L3) > 0);
          Analyze_Handlers (S, Rec.L3);
 
          S.Subp_Stack.Delete_Last;
@@ -1916,6 +2143,12 @@ package body A95_Sem.Stmts is
    begin
       case Rec.Stmt_Kind is
          when A_Selective_Accept_Statement =>
+            if not Node_Valid (Enclosing_Task_Body (S)) then
+               Sem_Error
+                 (S, Stmt,
+                  "selective accept statement is only allowed directly inside a task body (RM 9.7.1(10))");
+            end if;
+
             for I in 1 .. List_Length (Rec.L1) loop
                declare
                   P : constant Node_Id := List_Item (Rec.L1, I);
@@ -1924,6 +2157,7 @@ package body A95_Sem.Stmts is
                      declare
                         PR  : constant Node_Rec := Get_Node (P);
                         Fst : constant Node_Id  := First_Real_Stmt (PR.L1);
+                        Is_Term_Branch : Boolean := False;
                      begin
                         if PR.Path_Kind in A_Select_Path | An_Or_Path then
                            if Node_Valid (PR.C1) then
@@ -1941,17 +2175,41 @@ package body A95_Sem.Stmts is
                                          (S, Fst,
                                           "selective accept can have at most one terminate alternative (RM 9.7.1)");
                                     end if;
-                                    Has_Terminate := True;
+                                    Has_Terminate  := True;
+                                    Is_Term_Branch := True;
                                  when others =>
                                     Sem_Error
                                       (S, Fst,
                                        "selective accept alternative must start with accept, delay, or terminate (RM 9.7.1)");
                               end case;
                            end if;
-                           Analyze_Stmt_List (S, PR.L1);
+
+                           if Is_Term_Branch then
+                              -- RM 9.7.1(3): terminate_alternative cannot have trailing statements
+                              for J in 1 .. List_Length (PR.L1) loop
+                                 declare
+                                    Item : constant Node_Id := List_Item (PR.L1, J);
+                                 begin
+                                    if Node_Valid (Item) then
+                                       if Get_Node (Item).Elem_Kind = A_Pragma then
+                                          A95_Sem.Decls.Analyze_Pragma (S, Item);
+                                       elsif Item /= Fst
+                                         and then Get_Node (Item).Elem_Kind = A_Statement
+                                       then
+                                          Sem_Error
+                                            (S, Item,
+                                             "terminate alternative cannot be followed by other statements (RM 9.7.1(3))");
+                                          Analyze_Stmt (S, Item);
+                                       end if;
+                                    end if;
+                                 end;
+                              end loop;
+                           else
+                              Analyze_Stmt_Seq (S, PR.L1, Err_Node => P, Require_Non_Empty => True);
+                           end if;
                         elsif PR.Path_Kind = An_Else_Path then
                            Has_Else := True;
-                           Analyze_Stmt_List (S, PR.L1);
+                           Analyze_Stmt_Seq (S, PR.L1, Err_Node => P, Require_Non_Empty => True);
                         end if;
                      end;
                   end if;
@@ -1984,15 +2242,26 @@ package body A95_Sem.Stmts is
                         PR  : constant Node_Rec := Get_Node (P);
                         Fst : constant Node_Id  := First_Real_Stmt (PR.L1);
                      begin
-                        if PR.Path_Kind = An_Or_Path and then Node_Valid (Fst)
+                        if Node_Valid (PR.C1) then
+                           Sem_Error
+                             (S, PR.C1,
+                              "guard is not allowed in timed entry call (RM 9.7.3)");
+                        end if;
+                        Analyze_Stmt_Seq (S, PR.L1, Err_Node => P, Require_Non_Empty => True);
+                        if PR.Path_Kind = A_Select_Path and then Node_Valid (Fst)
+                          and then Get_Node (Fst).Stmt_Kind /= An_Entry_Call_Statement
+                        then
+                           Sem_Error
+                             (S, Fst,
+                              "timed entry call 'select' branch must begin with an entry call statement (RM 9.7.3)");
+                        elsif PR.Path_Kind = An_Or_Path and then Node_Valid (Fst)
                           and then Get_Node (Fst).Stmt_Kind not in
                             A_Delay_Relative_Statement | A_Delay_Until_Statement
                         then
                            Sem_Error
                              (S, Fst,
-                              "timed entry call 'or' branch must begin with a delay statement (RM 9.7.2)");
+                              "timed entry call 'or' branch must begin with a delay statement (RM 9.7.3)");
                         end if;
-                        Analyze_Stmt_List (S, PR.L1);
                      end;
                   end if;
                end;
@@ -2004,7 +2273,24 @@ package body A95_Sem.Stmts is
                   P : constant Node_Id := List_Item (Rec.L1, I);
                begin
                   if Node_Valid (P) then
-                     Analyze_Stmt_List (S, Get_Node (P).L1);
+                     declare
+                        PR  : constant Node_Rec := Get_Node (P);
+                        Fst : constant Node_Id  := First_Real_Stmt (PR.L1);
+                     begin
+                        if Node_Valid (PR.C1) then
+                           Sem_Error
+                             (S, PR.C1,
+                              "guard is not allowed in conditional entry call (RM 9.7.2)");
+                        end if;
+                        Analyze_Stmt_Seq (S, PR.L1, Err_Node => P, Require_Non_Empty => True);
+                        if PR.Path_Kind = A_Select_Path and then Node_Valid (Fst)
+                          and then Get_Node (Fst).Stmt_Kind /= An_Entry_Call_Statement
+                        then
+                           Sem_Error
+                             (S, Fst,
+                              "conditional entry call 'select' branch must begin with an entry call statement (RM 9.7.2)");
+                        end if;
+                     end;
                   end if;
                end;
             end loop;
@@ -2019,16 +2305,21 @@ package body A95_Sem.Stmts is
                         PR  : constant Node_Rec := Get_Node (P);
                         Fst : constant Node_Id  := First_Real_Stmt (PR.L1);
                      begin
+                        if Node_Valid (PR.C1) then
+                           Sem_Error
+                             (S, PR.C1,
+                              "guard is not allowed in asynchronous select (RM 9.7.4)");
+                        end if;
+                        Analyze_Stmt_Seq (S, PR.L1, Err_Node => P, Require_Non_Empty => True);
                         if PR.Path_Kind = A_Select_Path and then Node_Valid (Fst)
                           and then Get_Node (Fst).Stmt_Kind not in
-                            An_Entry_Call_Statement | A_Procedure_Call_Statement |
+                            An_Entry_Call_Statement |
                             A_Delay_Relative_Statement | A_Delay_Until_Statement
                         then
                            Sem_Error
                              (S, Fst,
                               "asynchronous select triggering statement must be an entry call or delay (RM 9.7.4)");
                         end if;
-                        Analyze_Stmt_List (S, PR.L1);
                      end;
                   end if;
                end;
@@ -2247,8 +2538,21 @@ package body A95_Sem.Stmts is
    -- Public Entry Points
    -- =========================================================================
 
-   procedure Analyze_Stmt_List (S : in out Sem_Context; Stmts : List_Slice) is
+   procedure Analyze_Stmt_Seq
+     (S                 : in out Sem_Context;
+      Stmts             : List_Slice;
+      Err_Node          : Node_Id;
+      Require_Non_Empty : Boolean := True)
+   is
    begin
+      if Require_Non_Empty and then not Node_Valid (First_Real_Stmt (Stmts)) then
+         if Node_Valid (Err_Node) then
+            Sem_Error
+              (S, Err_Node,
+               "sequence of statements cannot be empty; use 'null;' (RM 5.1(2))");
+         end if;
+      end if;
+
       -- Pass 1: Pre-register all statement labels in this sequence so forward gotos resolve
       for I in 1 .. List_Length (Stmts) loop
          declare
@@ -2280,6 +2584,30 @@ package body A95_Sem.Stmts is
       for I in 1 .. List_Length (Stmts) loop
          Analyze_Stmt (S, List_Item (Stmts, I));
       end loop;
+   end Analyze_Stmt_Seq;
+
+   procedure Analyze_Stmt_List (S : in out Sem_Context; Stmts : List_Slice) is
+      Err_N   : Node_Id := Nil_Node_Id;
+      Req_Non : Boolean := False;
+   begin
+      if not S.Scopes.Is_Empty then
+         declare
+            Sc : constant Scope_Rec := S.Scopes.Last_Element;
+         begin
+            if Node_Valid (Sc.Owner_Node) and then not Get_Node (Sc.Owner_Node).Is_Part_Of_Implicit then
+               if Sc.Kind in SK_Subprogram | SK_Task | SK_Entry then
+                  Err_N   := Sc.Owner_Node;
+                  Req_Non := True;
+               elsif Sc.Kind = SK_Package_Body
+                 and then List_Length (Get_Node (Sc.Owner_Node).L4) > 0
+               then
+                  Err_N   := Sc.Owner_Node;
+                  Req_Non := True;
+               end if;
+            end if;
+         end;
+      end if;
+      Analyze_Stmt_Seq (S, Stmts, Err_Node => Err_N, Require_Non_Empty => Req_Non);
    end Analyze_Stmt_List;
 
    procedure Analyze_Stmt (S : in out Sem_Context; Stmt : Node_Id) is
@@ -2300,8 +2628,13 @@ package body A95_Sem.Stmts is
       end if;
 
       case Rec.Stmt_Kind is
-         when Not_A_Statement | A_Null_Statement | A_Terminate_Alternative_Statement =>
+         when Not_A_Statement | A_Null_Statement =>
             null;
+
+         when A_Terminate_Alternative_Statement =>
+            Sem_Error
+              (S, Stmt,
+               "'terminate' alternative is only allowed directly inside a selective accept statement (RM 9.7.1)");
 
          when An_Assignment_Statement =>
             Analyze_Assignment (S, Stmt);
@@ -2470,7 +2803,7 @@ package body A95_Sem.Stmts is
                      end if;
 
                      S.In_Handler := True;
-                     Analyze_Stmt_List (S, HRec.L2);
+                     Analyze_Stmt_Seq (S, HRec.L2, Err_Node => H, Require_Non_Empty => True);
                      S.In_Handler := Prev_In_Handler;
 
                      Pop_Scope (S);

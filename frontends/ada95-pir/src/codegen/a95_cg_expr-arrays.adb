@@ -582,6 +582,40 @@ package body A95_CG_Expr.Arrays is
                               Last_Reg  := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Hi_R), To_String (Pir_T), Is_U));
                               return;
                            end;
+                        -- Derived array type with index constraint: `type T is new Parent (Lo .. Hi);`
+                        elsif VR.Def_Kind = A_Type_Definition
+                          and then VR.Type_Kind = A_Derived_Type_Definition
+                          and then Node_Valid (VR.C1)
+                          and then Get_Node (VR.C1).Def_Kind = A_Subtype_Indication
+                          and then Node_Valid (Get_Node (VR.C1).C2)
+                          and then Get_Node (Get_Node (VR.C1).C2).Constraint_Kind = An_Index_Constraint
+                          and then Dim <= List_Length (Get_Node (Get_Node (VR.C1).C2).L1)
+                        then
+                           declare
+                              Rng : constant Node_Id := List_Item (Get_Node (Get_Node (VR.C1).C2).L1, Dim);
+                              Pir_T, Lo_R, Hi_R : Unbounded_String;
+                              Idx_T   : constant Node_Id := TI.Dims (Dim).Idx_Type;
+                              Has_Rep : constant Boolean :=
+                                (Node_Valid (Idx_T) and then Get_Type_Info (Ctx, Idx_T).Has_Enum_Rep);
+                              Is_U    : constant Boolean :=
+                                (if Has_Rep then False
+                                 elsif Node_Valid (Idx_T) then Get_Type_Info (Ctx, Idx_T).Is_Unsigned
+                                 else False);
+                           begin
+                              if Ctx.Dyn_Sub_Lo.Contains (Rng) and then Ctx.Dyn_Sub_Hi.Contains (Rng) then
+                                 First_Reg := Ctx.Dyn_Sub_Lo.Element (Rng);
+                                 Last_Reg  := Ctx.Dyn_Sub_Hi.Element (Rng);
+                                 return;
+                              end if;
+                              Emit_Discrete_Range (Ctx, Rng, Pir_T, Lo_R, Hi_R);
+                              if Has_Rep then
+                                 Lo_R := To_Unbounded_String (Emit_Enum_Rep_To_Pos (Ctx, To_String (Lo_R), To_String (Pir_T), Idx_T));
+                                 Hi_R := To_Unbounded_String (Emit_Enum_Rep_To_Pos (Ctx, To_String (Hi_R), To_String (Pir_T), Idx_T));
+                              end if;
+                              First_Reg := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Lo_R), To_String (Pir_T), Is_U));
+                              Last_Reg  := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Hi_R), To_String (Pir_T), Is_U));
+                              return;
+                           end;
                         -- Ordinary Constrained_Array_Definition with dynamic discrete subtype definitions
                         elsif VR.Def_Kind = A_Type_Definition
                           and then VR.Type_Kind = A_Constrained_Array_Definition

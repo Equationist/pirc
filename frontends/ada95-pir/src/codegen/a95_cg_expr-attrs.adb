@@ -745,6 +745,171 @@ package body A95_CG_Expr.Attrs is
       Res      : Expr_Val;
       Pfx_T    : Node_Id;
       Is_Ty    : constant Boolean := Is_Type_Prefix (Pfx, Pfx_T);
+      Is_Base_Pfx : constant Boolean :=
+        Node_Valid (Pfx)
+        and then Get_Node (Pfx).Elem_Kind = An_Expression
+        and then Get_Node (Pfx).Expr_Kind = An_Attribute_Reference
+        and then Get_Node (Pfx).Attr_Kind = A_Base_Attribute;
+
+      -- Emit the UNCONSTRAINED base-type bounds of scalar type T (RM 3.4(6), 3.5):
+      -- ignores subtype constraints AND derived-type first-subtype constraints!
+      procedure Emit_Unconstrained_Base_Bounds
+        (T        : Node_Id;
+         Pir_Ty   : out Unbounded_String;
+         Low_Reg  : out Unbounded_String;
+         High_Reg : out Unbounded_String)
+      is
+         TI : constant Type_Info := Get_Type_Info (Ctx, T);
+         PT : constant String    := (if Length (TI.Pir_Type) > 0 then To_String (TI.Pir_Type) else "i32");
+         function Emit_U64_Local (Val : Unsigned_64; P : String; Pfx_S : String) return String is
+            R : constant String := Pir_Emit.Next_Reg (Ctx.E, Pfx_S);
+            S : constant String := Unsigned_64'Image (Val);
+            T : constant String := (if S'Length > 0 and then S (S'First) = ' ' then S (S'First + 1 .. S'Last) else S);
+         begin
+            Pir_Emit.Emit_Inst (Ctx.E, R & " = const." & P & " " & T);
+            return R;
+         end Emit_U64_Local;
+
+         function SMin_Local (B : Natural) return Integer_64 is
+         begin
+            case B is
+               when 8  => return -128;
+               when 16 => return -32_768;
+               when 32 => return -2_147_483_648;
+               when others => return Integer_64'First;
+            end case;
+         end SMin_Local;
+
+         function SMax_Local (B : Natural) return Integer_64 is
+         begin
+            case B is
+               when 8  => return 127;
+               when 16 => return 32_767;
+               when 32 => return 2_147_483_647;
+               when others => return Integer_64'Last;
+            end case;
+         end SMax_Local;
+      begin
+         Pir_Ty   := To_Unbounded_String (PT);
+         Low_Reg  := Null_Unbounded_String;
+         High_Reg := Null_Unbounded_String;
+         if not Node_Valid (T) or else TI.Kind /= TK_Scalar then
+            return;
+         end if;
+
+         if Is_Enumeration (T) then
+            declare
+               Root_T : constant Node_Id := Full_Type_Decl (Root_Type_Decl (T));
+               RT_Use : constant Node_Id := (if Node_Valid (Root_T) then Root_T else T);
+            begin
+               if TI.Has_Enum_Rep then
+                  declare
+                     RTDef : constant Node_Id := (if Node_Valid (RT_Use) then Get_Node (RT_Use).C2 else Nil_Node_Id);
+                  begin
+                     if Node_Valid (RTDef) and then Get_Node (RTDef).Def_Kind = A_Type_Definition
+                       and then Get_Node (RTDef).Type_Kind = An_Enumeration_Type_Definition
+                     then
+                        declare
+                           N : constant Natural := List_Length (Get_Node (RTDef).L1);
+                        begin
+                           if N > 0 then
+                              Low_Reg  := To_Unbounded_String
+                                (Emit_Enum_Pos_To_Rep (Ctx, Emit_Int_Const (Ctx, 0, "i64", "ep0"), "i64", T));
+                              High_Reg := To_Unbounded_String
+                                (Emit_Enum_Pos_To_Rep (Ctx, Emit_Int_Const (Ctx, Integer_64 (N - 1), "i64", "epn"), "i64", T));
+                           else
+                              Low_Reg  := To_Unbounded_String (Emit_Int_Const (Ctx, 0, PT, "blo"));
+                              High_Reg := To_Unbounded_String (Emit_Int_Const (Ctx, 0, PT, "bhi"));
+                           end if;
+                           return;
+                        end;
+                     end if;
+                  end;
+               end if;
+               Emit_Type_Bounds (Ctx, RT_Use, Pir_Ty, Low_Reg, High_Reg);
+               return;
+            end;
+         elsif TI.Is_Modular then
+            Low_Reg := To_Unbounded_String (Emit_U64_Local (0, PT, "bmlo"));
+            if TI.Modulus_U64 = 0 then
+               High_Reg := To_Unbounded_String (Emit_U64_Local (Unsigned_64'Last, PT, "bmhi"));
+            else
+               High_Reg := To_Unbounded_String (Emit_U64_Local (TI.Modulus_U64 - 1, PT, "bmhi"));
+            end if;
+            return;
+         elsif TI.Is_Float then
+            if PT = "f32" then
+               Low_Reg  := To_Unbounded_String (Emit_Float_Const (Ctx, -3.402823466E+38, "f32", "bflo"));
+               High_Reg := To_Unbounded_String (Emit_Float_Const (Ctx,  3.402823466E+38, "f32", "bfhi"));
+            else
+               Low_Reg  := To_Unbounded_String (Emit_Float_Const (Ctx, -1.7976931348623157E+308, "f64", "bflo"));
+               High_Reg := To_Unbounded_String (Emit_Float_Const (Ctx,  1.7976931348623157E+308, "f64", "bfhi"));
+            end if;
+            return;
+         else
+            declare
+               Bits : constant Natural := Int_Bits_Of_Pir (PT);
+            begin
+               if TI.Is_Unsigned then
+                  Low_Reg := To_Unbounded_String (Emit_U64_Local (0, PT, "bulo"));
+                  if Bits >= 64 then
+                     High_Reg := To_Unbounded_String (Emit_U64_Local (Unsigned_64'Last, PT, "buhi"));
+                  else
+                     High_Reg := To_Unbounded_String (Emit_U64_Local (Shift_Left (Unsigned_64 (1), Bits) - 1, PT, "buhi"));
+                  end if;
+               else
+                  Low_Reg  := To_Unbounded_String (Emit_Int_Const (Ctx, SMin_Local (Bits), PT, "bslo"));
+                  High_Reg := To_Unbounded_String (Emit_Int_Const (Ctx, SMax_Local (Bits), PT, "bshi"));
+               end if;
+               return;
+            end;
+         end if;
+      end Emit_Unconstrained_Base_Bounds;
+
+      procedure Emit_Base_Range_Check (Val_R : String; Val_Pir : String; T : Node_Id; Src_Uns : Boolean := False) is
+         TI  : constant Type_Info := Get_Type_Info (Ctx, T);
+         BTy, BLo, BHi : Unbounded_String;
+      begin
+         if not Ctx.Enable_Checks or else Pir_Emit.Is_Terminated (Ctx.E) or else TI.Kind /= TK_Scalar then
+            return;
+         end if;
+         Emit_Unconstrained_Base_Bounds (T, BTy, BLo, BHi);
+         if Length (BLo) = 0 or else Length (BHi) = 0 or else TI.Is_Float then
+            return;
+         end if;
+         declare
+            V64 : constant String := Emit_Widen_To_I64 (Ctx, Val_R, Val_Pir, Src_Uns);
+            L64 : constant String := Emit_Widen_To_I64 (Ctx, To_String (BLo), To_String (BTy), TI.Is_Unsigned);
+            H64 : constant String := Emit_Widen_To_I64 (Ctx, To_String (BHi), To_String (BTy), TI.Is_Unsigned);
+            Bad : constant String := Pir_Emit.Next_Reg (Ctx.E, "brcb");
+            BL  : constant String := Pir_Emit.Next_Reg (Ctx.E, "brcl");
+            BH  : constant String := Pir_Emit.Next_Reg (Ctx.E, "brch");
+         begin
+            if TI.Is_Unsigned and then Src_Uns then
+               Pir_Emit.Emit_Inst (Ctx.E, BL & " = cmp_lt_u.i64 " & V64 & ", " & L64);
+               Pir_Emit.Emit_Inst (Ctx.E, BH & " = cmp_gt_u.i64 " & V64 & ", " & H64);
+            elsif TI.Is_Unsigned and then not Src_Uns then
+               -- Signed source to unsigned base: negative is always out of range
+               declare
+                  Neg : constant String := Pir_Emit.Next_Reg (Ctx.E, "brcn");
+                  B1  : constant String := Pir_Emit.Next_Reg (Ctx.E, "brc1");
+               begin
+                  Pir_Emit.Emit_Inst (Ctx.E, Neg & " = cmp_lt_s.i64 " & V64 & ", 0");
+                  Pir_Emit.Emit_Inst (Ctx.E, BL  & " = cmp_lt_u.i64 " & V64 & ", " & L64);
+                  Pir_Emit.Emit_Inst (Ctx.E, BH  & " = cmp_gt_u.i64 " & V64 & ", " & H64);
+                  Pir_Emit.Emit_Inst (Ctx.E, B1  & " = or.i8 " & Neg & ", " & BL);
+                  Pir_Emit.Emit_Inst (Ctx.E, Bad & " = or.i8 " & B1 & ", " & BH);
+                  Emit_Check_Fail_If (Ctx, Bad, Constraint_Error_Tag (Ctx));
+                  return;
+               end;
+            else
+               Pir_Emit.Emit_Inst (Ctx.E, BL & " = cmp_lt_s.i64 " & V64 & ", " & L64);
+               Pir_Emit.Emit_Inst (Ctx.E, BH & " = cmp_gt_s.i64 " & V64 & ", " & H64);
+            end if;
+            Pir_Emit.Emit_Inst (Ctx.E, Bad & " = or.i8 " & BL & ", " & BH);
+            Emit_Check_Fail_If (Ctx, Bad, Constraint_Error_Tag (Ctx));
+         end;
+      end Emit_Base_Range_Check;
    begin
       -- Handle 'Mod (Ada 2005 / modular attribute) by name check too
       if Attr_Low = "mod" then
@@ -807,7 +972,11 @@ package body A95_CG_Expr.Attrs is
                            RP  : constant String := Pick_Res_Pir_Type (Ctx, Node, Target_Type, To_String (TI.Pir_Type));
                            Raw : Unbounded_String;
                         begin
-                           Emit_Type_Bounds (Ctx, Pfx_T, BTy, Lo, Hi);
+                           if Is_Base_Pfx then
+                              Emit_Unconstrained_Base_Bounds (Pfx_T, BTy, Lo, Hi);
+                           else
+                              Emit_Type_Bounds (Ctx, Pfx_T, BTy, Lo, Hi);
+                           end if;
                            Raw := (if AK = A_First_Attribute then Lo else Hi);
                            Res.Kind     := EK_Scalar;
                            Res.Ada_Type := (if Node_Valid (Res_T) then Res_T else Pfx_T);
@@ -968,16 +1137,15 @@ package body A95_CG_Expr.Attrs is
                   Res.Reg := To_Unbounded_String
                     (Emit_Enum_Pos_To_Rep (Ctx, To_String (AV.Reg), To_String (AV.Pir_Type), Base_T));
                else
-                  -- RM 3.5.5(6): S'Val checks against S'Base (not subtype S!)
-                  Res.Reg := To_Unbounded_String
-                    (Emit_Typed_Scalar_Convert
-                       (Ctx         => Ctx,
-                        Val_Reg     => To_String (AV.Reg),
-                        Src_Type    => AV.Ada_Type,
-                        Src_Pir     => To_String (AV.Pir_Type),
-                        Dst_Type    => Base_T,
-                        Dst_Pir     => PT,
-                        Check_Range => True));
+                  -- RM 3.5.5(6): S'Val checks against S'Base (unconstrained base range), NOT subtype S!
+                  declare
+                     Src_Uns : constant Boolean :=
+                       Node_Valid (AV.Ada_Type) and then Get_Type_Info (Ctx, AV.Ada_Type).Is_Unsigned;
+                  begin
+                     Emit_Base_Range_Check (To_String (AV.Reg), To_String (AV.Pir_Type), Base_T, Src_Uns);
+                     Res.Reg := To_Unbounded_String
+                       (Emit_Int_Convert (Ctx, To_String (AV.Reg), To_String (AV.Pir_Type), PT, Src_Uns));
+                  end;
                end if;
                return Res;
             end;
@@ -1121,7 +1289,7 @@ package body A95_CG_Expr.Attrs is
                               Hi  : Unbounded_String;
                               Bad : constant String := Pir_Emit.Next_Reg (Ctx.E, "sbad");
                            begin
-                              Emit_Type_Bounds (Ctx, Base_T, BTy, Lo, Hi);
+                              Emit_Unconstrained_Base_Bounds (Base_T, BTy, Lo, Hi);
                               if Is_Succ and then Length (Hi) > 0 then
                                  Pir_Emit.Emit_Inst (Ctx.E, Bad & " = cmp_ge_u." & PT & " " & VR & ", " & To_String (Hi));
                                  Emit_Check_Fail_If (Ctx, Bad, Constraint_Error_Tag (Ctx));
@@ -1386,7 +1554,7 @@ package body A95_CG_Expr.Attrs is
                   begin
                      Emit_Call_Or_Invoke (Ctx, "@__ada_val_i64", To_String (SP) & ", " & To_String (SL), "i64", RI);
                      -- RM 3.5(52): S'Value returns S'Base and checks S'Base bounds (not subtype S!)
-                     Emit_Range_Check (Ctx, To_String (RI), "i64", Base_T);
+                     Emit_Base_Range_Check (To_String (RI), "i64", Base_T, Src_Uns => False);
                      Res.Reg := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (RI), "i64", PT, DTI.Is_Unsigned));
                      return Res;
                   end;
@@ -1420,7 +1588,7 @@ package body A95_CG_Expr.Attrs is
                   declare
                      Got_Static : Boolean := False;
                   begin
-                     if Ctx.Sem /= null and then Has_Sem (DT) then
+                     if not Is_Base_Pfx and then Ctx.Sem /= null and then Has_Sem (DT) then
                         declare
                            SI : constant Sem_Info_Rec := Get_Sem (Ctx.Sem.all, DT);
                         begin
@@ -1580,7 +1748,11 @@ package body A95_CG_Expr.Attrs is
                                  end;
                               end Emit_Int_Width_I64;
                            begin
-                              Emit_Type_Bounds (Ctx, DT, BTy, Lo_R, Hi_R);
+                              if Is_Base_Pfx then
+                                 Emit_Unconstrained_Base_Bounds (DT, BTy, Lo_R, Hi_R);
+                              else
+                                 Emit_Type_Bounds (Ctx, DT, BTy, Lo_R, Hi_R);
+                              end if;
                               if Length (Lo_R) > 0 and then Length (Hi_R) > 0 then
                                  declare
                                     Lo64    : constant String := Emit_Widen_To_I64 (Ctx, To_String (Lo_R), To_String (BTy), DTI.Is_Unsigned);
@@ -2464,7 +2636,23 @@ package body A95_CG_Expr.Attrs is
                end if;
                case AK is
                   when A_Digits_Attribute =>
-                     if Sub_SI.Digits_Val > 0 then
+                     if Is_Base_Pfx and then Node_Valid (DT) then
+                        declare
+                           Root_T : constant Node_Id := Full_Type_Decl (Root_Type_Decl (DT));
+                           Root_SI : constant Sem_Info_Rec :=
+                             (if Ctx.Sem /= null and then Node_Valid (Root_T) and then Has_Sem (Root_T)
+                              then Get_Sem (Ctx.Sem.all, Root_T)
+                              else (others => <>));
+                        begin
+                           if Root_SI.Digits_Val > 0 then
+                              Val := Integer_64 (Root_SI.Digits_Val);
+                           elsif SI.Digits_Val > 0 then
+                              Val := Integer_64 (SI.Digits_Val);
+                           else
+                              Val := (if Is_F32 then 6 else 15);
+                           end if;
+                        end;
+                     elsif Sub_SI.Digits_Val > 0 then
                         Val := Integer_64 (Sub_SI.Digits_Val);
                      elsif SI.Digits_Val > 0 then
                         Val := Integer_64 (SI.Digits_Val);
@@ -2519,12 +2707,26 @@ package body A95_CG_Expr.Attrs is
                         end if;
                      elsif AK = A_Small_Attribute then
                         if Is_Floating_Point (DT) then
-                           return Emit_F64_Attr_Val
-                             (Ctx,
-                              (if To_String (Get_Type_Info (Ctx, DT).Pir_Type) = "f32"
-                               then 1.1754943508222875E-38
-                               else 2.2250738585072014E-308),
-                              Res_T, Target_Type, "rf");
+                           declare
+                              use A95_Univ;
+                              Is_F32 : constant Boolean := (To_String (Get_Type_Info (Ctx, DT).Pir_Type) = "f32");
+                              Digs   : constant Positive :=
+                                (if Sub_SI.Digits_Val > 0 then Sub_SI.Digits_Val
+                                 elsif SI.Digits_Val > 0 then SI.Digits_Val
+                                 elsif Is_F32 then 6
+                                 else 15);
+                              Ten_D  : constant Big_Int := From_I64 (10) ** Digs;
+                              M_Bits : Positive := 1;
+                              B_Mant : Positive;
+                           begin
+                              while (From_I64 (2) ** M_Bits) <= Ten_D loop
+                                 M_Bits := M_Bits + 1;
+                              end loop;
+                              B_Mant := M_Bits + 1;
+                              return Emit_Real_Attr_Val
+                                (Ctx, Make_Real (One, From_I64 (2) ** (4 * B_Mant + 1)),
+                                 Res_T, Target_Type, "rf");
+                           end;
                         elsif Sub_SI.Has_Small then
                            return Emit_Real_Attr_Val (Ctx, Sub_SI.Small_Val, Res_T, Target_Type, "rf");
                         elsif SI.Has_Small then
@@ -3081,8 +3283,14 @@ package body A95_CG_Expr.Attrs is
                DT : constant Node_Id := (if Is_Ty then Pfx_T else Get_Node (Pfx).Sem_Type);
                Is_Fix_Safe_Large : constant Boolean :=
                  Attr_Low = "safe_large" and then Node_Valid (DT) and then Is_Fixed_Point (DT);
+               Is_Flt_Model_Attr : constant Boolean :=
+                 (Attr_Low = "mantissa" or else Attr_Low = "emax" or else Attr_Low = "epsilon"
+                  or else Attr_Low = "small" or else Attr_Low = "large")
+                 and then Node_Valid (DT) and then Is_Floating_Point (DT);
             begin
-               if not Is_Fix_Safe_Large and then Ctx.Sem /= null and then Has_Sem (Node) then
+               if not Is_Fix_Safe_Large and then not Is_Flt_Model_Attr
+                 and then Ctx.Sem /= null and then Has_Sem (Node)
+               then
                   declare
                      SI : constant Sem_Info_Rec := Get_Sem (Ctx.Sem.all, Node);
                      RP : constant String := Pick_Res_Pir_Type (Ctx, Node, Target_Type, "i64");
@@ -3109,21 +3317,46 @@ package body A95_CG_Expr.Attrs is
                   end;
                end if;
 
-               -- Direct computation for Ada 83 obsolescent real attributes (matching Eval_Obsolescent_Real_Attr)
+               -- Direct computation for Ada 83 obsolescent real attributes (RM 3.5.7 / 3.5.8)
                if Node_Valid (DT) and then Attr_Low'Length > 0 then
                   if Is_Floating_Point (DT) then
                      declare
+                        use A95_Univ;
                         Is_F32 : constant Boolean := (To_String (Get_Type_Info (Ctx, DT).Pir_Type) = "f32");
                         RP_I   : constant String  := Pick_Res_Pir_Type (Ctx, Node, Target_Type, "i32");
+                        Sub_SI : constant Sem_Info_Rec :=
+                          (if Ctx.Sem /= null and then Has_Sem (DT) then Get_Sem (Ctx.Sem.all, DT) else (others => <>));
+                        Real_SI : constant Sem_Info_Rec :=
+                          (if Ctx.Sem /= null then Find_Real_Sem (Ctx, DT) else (others => <>));
+                        Digs   : constant Positive :=
+                          (if Sub_SI.Digits_Val > 0 then Sub_SI.Digits_Val
+                           elsif Real_SI.Digits_Val > 0 then Real_SI.Digits_Val
+                           elsif Is_F32 then 6
+                           else 15);
+                        Ten_D  : constant Big_Int := From_I64 (10) ** Digs;
+                        M_Bits : Positive := 1;
+                        B_Mant : Positive;
                      begin
+                        while (From_I64 (2) ** M_Bits) <= Ten_D loop
+                           M_Bits := M_Bits + 1;
+                        end loop;
+                        B_Mant := M_Bits + 1;
+
                         if Attr_Low = "mantissa" then
                            Res.Kind     := EK_Scalar;
                            Res.Ada_Type := (if Node_Valid (Res_T) then Res_T else Int_T);
                            Res.Pir_Type := To_Unbounded_String (RP_I);
                            Res.Align    := Natural'Max (1, Int_Bits_Of_Pir (RP_I) / 8);
-                           Res.Reg      := To_Unbounded_String (Emit_Int_Const (Ctx, (if Is_F32 then 24 else 53), RP_I, "om"));
+                           Res.Reg      := To_Unbounded_String (Emit_Int_Const (Ctx, Integer_64 (B_Mant), RP_I, "om"));
                            return Res;
-                        elsif Attr_Low = "emax" or else Attr_Low = "safe_emax" then
+                        elsif Attr_Low = "emax" then
+                           Res.Kind     := EK_Scalar;
+                           Res.Ada_Type := (if Node_Valid (Res_T) then Res_T else Int_T);
+                           Res.Pir_Type := To_Unbounded_String (RP_I);
+                           Res.Align    := Natural'Max (1, Int_Bits_Of_Pir (RP_I) / 8);
+                           Res.Reg      := To_Unbounded_String (Emit_Int_Const (Ctx, Integer_64 (4 * B_Mant), RP_I, "oe"));
+                           return Res;
+                        elsif Attr_Low = "safe_emax" then
                            Res.Kind     := EK_Scalar;
                            Res.Ada_Type := (if Node_Valid (Res_T) then Res_T else Int_T);
                            Res.Pir_Type := To_Unbounded_String (RP_I);
@@ -3131,14 +3364,23 @@ package body A95_CG_Expr.Attrs is
                            Res.Reg      := To_Unbounded_String (Emit_Int_Const (Ctx, (if Is_F32 then 128 else 1024), RP_I, "oe"));
                            return Res;
                         elsif Attr_Low = "epsilon" then
-                           return Emit_F64_Attr_Val
-                             (Ctx, (if Is_F32 then 1.1920928955078125E-07 else 2.2204460492503131E-16),
+                           return Emit_Real_Attr_Val
+                             (Ctx, Make_Real (One, From_I64 (2) ** (B_Mant - 1)),
                               Res_T, Target_Type, "oep");
-                        elsif Attr_Low = "small" or else Attr_Low = "safe_small" then
+                        elsif Attr_Low = "small" then
+                           return Emit_Real_Attr_Val
+                             (Ctx, Make_Real (One, From_I64 (2) ** (4 * B_Mant + 1)),
+                              Res_T, Target_Type, "osm");
+                        elsif Attr_Low = "safe_small" then
                            return Emit_F64_Attr_Val
                              (Ctx, (if Is_F32 then 1.1754943508222875E-38 else 2.2250738585072014E-308),
                               Res_T, Target_Type, "osm");
-                        elsif Attr_Low = "large" or else Attr_Low = "safe_large" then
+                        elsif Attr_Low = "large" then
+                           return Emit_Real_Attr_Val
+                             (Ctx,
+                              From_Big_Int (((From_I64 (2) ** B_Mant) - One) * (From_I64 (2) ** (3 * B_Mant))),
+                              Res_T, Target_Type, "olg");
+                        elsif Attr_Low = "safe_large" then
                            return Emit_F64_Attr_Val
                              (Ctx, (if Is_F32 then 3.4028234663852886E+38 else 1.7976931348623157E+308),
                               Res_T, Target_Type, "olg");

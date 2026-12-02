@@ -144,6 +144,146 @@ package body A95_Sem.Generics is
       return Cur;
    end Unwind_Package_Renaming;
 
+   -- RM 12.3(19): True if Gen_Spec is currently being instantiated or we are
+   -- inside Gen_Spec's own generic declaration, body, or active instantiation.
+   function Is_Enclosing_Generic
+     (S        : Sem_Context;
+      Gen_Spec : Node_Id) return Boolean
+   is
+      function Matches_Gen (Candidate : Node_Id) return Boolean is
+         Cur : Node_Id := Candidate;
+      begin
+         for Step in 1 .. 16 loop
+            exit when not Node_Valid (Cur);
+            if Cur = Gen_Spec then
+               return True;
+            end if;
+            declare
+               CR : constant Node_Rec := Get_Node (Cur);
+            begin
+               if CR.Is_Part_Of_Instance
+                 and then Node_Valid (CR.Sem_Inst_From)
+                 and then CR.Sem_Inst_From /= Cur
+               then
+                  Cur := CR.Sem_Inst_From;
+               else
+                  exit;
+               end if;
+            end;
+         end loop;
+         return False;
+      end Matches_Gen;
+   begin
+      if not Node_Valid (Gen_Spec) then
+         return False;
+      end if;
+
+      -- 1. Check active generic instantiation cycle set (walking Sem_Inst_From too)
+      declare
+         Cur : Node_Id := Gen_Spec;
+      begin
+         for Step in 1 .. 16 loop
+            exit when not Node_Valid (Cur);
+            if S.Active_Gen_Insts.Contains (Cur) then
+               return True;
+            end if;
+            declare
+               CR : constant Node_Rec := Get_Node (Cur);
+            begin
+               if CR.Is_Part_Of_Instance
+                 and then Node_Valid (CR.Sem_Inst_From)
+                 and then CR.Sem_Inst_From /= Cur
+               then
+                  Cur := CR.Sem_Inst_From;
+               else
+                  exit;
+               end if;
+            end;
+         end loop;
+      end;
+
+      -- 2. Check enclosing scopes for Gen_Spec itself, its body, or an active instance of it
+      for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+         declare
+            Own : constant Node_Id := S.Scopes.Element (I).Owner_Node;
+         begin
+            if Node_Valid (Own) then
+               if Matches_Gen (Own) then
+                  return True;
+               end if;
+               declare
+                  ORec : constant Node_Rec := Get_Node (Own);
+                  Spec : Node_Id := ORec.Sem_Decl;
+               begin
+                  if Node_Valid (Spec)
+                    and then Get_Node (Spec).Decl_Kind in A_Body_Stub
+                    and then Node_Valid (Get_Node (Spec).Sem_Decl)
+                  then
+                     Spec := Get_Node (Spec).Sem_Decl;
+                  end if;
+                  if Node_Valid (Spec) and then Matches_Gen (Spec) then
+                     return True;
+                  end if;
+               end;
+            end if;
+         end;
+      end loop;
+
+      return False;
+   end Is_Enclosing_Generic;
+
+   -- RM 7.4, 13.14(16): True if expression tree references a deferred constant
+   -- whose completing full constant declaration has not yet been analyzed.
+   function Expr_Has_Uncompleted_Deferred_Const
+     (N     : Node_Id;
+      Depth : Natural := 0) return Boolean
+   is
+      NR : Node_Rec;
+   begin
+      if not Node_Valid (N) or else Depth > 64 then
+         return False;
+      end if;
+      NR := Get_Node (N);
+      if NR.Elem_Kind = An_Expression
+        and then Node_Valid (NR.Sem_Decl)
+        and then Get_Node (NR.Sem_Decl).Decl_Kind = A_Deferred_Constant_Declaration
+      then
+         declare
+            DC_Decl : constant Node_Id := NR.Sem_Decl;
+            DC_Def  : constant Node_Id := NR.Sem_Def;
+         begin
+            if Node_Valid (DC_Def) and then Node_Valid (Get_Node (DC_Def).Sem_Body) then
+               null;
+            elsif List_Length (Get_Node (DC_Decl).L1) <= 1
+              and then Node_Valid (Get_Node (DC_Decl).Sem_Body)
+            then
+               null;
+            else
+               return True;
+            end if;
+         end;
+      end if;
+
+      if Expr_Has_Uncompleted_Deferred_Const (NR.C1, Depth + 1)
+        or else Expr_Has_Uncompleted_Deferred_Const (NR.C2, Depth + 1)
+        or else Expr_Has_Uncompleted_Deferred_Const (NR.C3, Depth + 1)
+      then
+         return True;
+      end if;
+
+      for I in 1 .. List_Length (NR.L1) loop
+         if Expr_Has_Uncompleted_Deferred_Const (List_Item (NR.L1, I), Depth + 1) then
+            return True;
+         end if;
+      end loop;
+      for I in 1 .. List_Length (NR.L2) loop
+         if Expr_Has_Uncompleted_Deferred_Const (List_Item (NR.L2, I), Depth + 1) then
+            return True;
+         end if;
+      end loop;
+      return False;
+   end Expr_Has_Uncompleted_Deferred_Const;
+
    function Resolve_Name_Candidates
      (S         : Sem_Context;
       Name_Node : Node_Id) return Node_Vecs.Vector
@@ -1145,6 +1285,11 @@ package body A95_Sem.Generics is
       Formal_Names : Node_Vecs.Vector;
       Formal_Decls : Node_Vecs.Vector;
    begin
+      if Is_Enclosing_Generic (S, Gen_P) then
+         Sem_Error (S, Item, "circular generic instantiation (RM 12.3(19))");
+         return;
+      end if;
+
       for I in 1 .. List_Length (Formals) loop
          declare
             F : constant Node_Id := List_Item (Formals, I);
@@ -1389,7 +1534,9 @@ package body A95_Sem.Generics is
             end;
 
             Push_Scope (S, SK_Generic, Owner => Item, Bump_Acc => False);
-            Open_Template_Ancestors (S, Gen_P, Nil_Node_Id);
+            S.Active_Gen_Insts.Include (Gen_P);
+            begin
+               Open_Template_Ancestors (S, Gen_P, Nil_Node_Id);
 
             for K in 1 .. Num_Formals loop
                declare
@@ -1524,9 +1671,18 @@ package body A95_Sem.Generics is
                Add_Owner_Sym (S, Cloned_Spec, FDef, Is_Private => False);
             end loop;
 
+            S.Active_Gen_Insts.Exclude (Gen_P);
             Pop_Scope (S);
             S.In_Generic_Decl := Prev_In_Gen;
             S.In_Private_Part := Prev_Priv;
+            exception
+               when others =>
+                  S.Active_Gen_Insts.Exclude (Gen_P);
+                  Pop_Scope (S);
+                  S.In_Generic_Decl := Prev_In_Gen;
+                  S.In_Private_Part := Prev_Priv;
+                  raise;
+            end;
 
             Rec.Sem_Decl  := Gen_P;
             Rec.Sem_Extra := Cloned_Spec;
@@ -1959,6 +2115,23 @@ package body A95_Sem.Generics is
                                  Reject_Formal_Constraint (S, VR.C1);
                                  VR.Sem_Type := Resolve_Subtype_Indication (S, VR.C1);
                                  Set_Node (Rec.C2, VR);
+                                 if Node_Valid (VR.Sem_Type) then
+                                    declare
+                                       DF : constant Node_Id := Full_Type_Decl (VR.Sem_Type);
+                                    begin
+                                       if Node_Valid (DF)
+                                         and then Get_Node (DF).Decl_Kind in
+                                           An_Incomplete_Type_Declaration
+                                           | A_Private_Type_Declaration
+                                           | A_Private_Extension_Declaration
+                                         and then not Node_Valid (Get_Node (DF).Sem_Body)
+                                       then
+                                          Sem_Error
+                                            (S, VR.C1,
+                                             "designated subtype of formal access type cannot be an uncompleted private or incomplete type (RM 3.10.1, 12.5.4)");
+                                       end if;
+                                    end;
+                                 end if;
                               end if;
                               Rec.Is_All      := (VR.Access_Type_Kind = An_Access_To_Variable);
                               Rec.Is_Constant := (VR.Access_Type_Kind = An_Access_To_Constant);
@@ -2166,6 +2339,10 @@ package body A95_Sem.Generics is
             "uncompleted incomplete type cannot be used as generic actual type (RM 3.10.1)");
          return;
       end if;
+
+      -- RM 13.14(10,16): Instantiation freezes actual subtype mark (and its
+      -- component subtypes), rejecting uncompleted private types before completion.
+      Freeze_Type (S, Act_T, Act_Node);
 
       if not Node_Valid (FR.C2) then
          return;
@@ -2624,6 +2801,20 @@ package body A95_Sem.Generics is
 
             S.In_Private_Part := Prev_Priv;
             A95_Sem.Decls.Check_Completions (S, Rec.L2);
+            -- RM 3.10.1(4): Incomplete types in private part may be completed in body
+            for I in 1 .. List_Length (Rec.L3) loop
+               declare
+                  It : constant Node_Id := List_Item (Rec.L3, I);
+               begin
+                  if Node_Valid (It)
+                    and then Get_Node (It).Elem_Kind = A_Declaration
+                    and then Get_Node (It).Decl_Kind = An_Incomplete_Type_Declaration
+                    and then not Node_Valid (Get_Node (It).Sem_Body)
+                  then
+                     S.Taft_Incomplete.Include (It, Decl);
+                  end if;
+               end;
+            end loop;
             A95_Sem.Decls.Check_Completions (S, Rec.L3);
             Save_Owner_Syms (S, Decl, Is_Private => True);
             Save_Owner_Syms (S, Decl, Is_All => True);
@@ -2654,10 +2845,11 @@ package body A95_Sem.Generics is
    -- instantiation (used both eagerly in Analyze_Generic_Instantiation and lazily
    -- in Complete_Pending_Instantiations when the generic body arrives later).
    procedure Clone_And_Analyze_Inst_Body
-     (S         : in out Sem_Context;
-      Inst_Decl : Node_Id;
-      Gen_Spec  : Node_Id;
-      Gen_Body  : Node_Id)
+     (S               : in out Sem_Context;
+      Inst_Decl       : Node_Id;
+      Gen_Spec        : Node_Id;
+      Gen_Body        : Node_Id;
+      Already_Guarded : Boolean := False)
    is
       Rec         : Node_Rec;
       Inst_Def    : Node_Id;
@@ -2681,110 +2873,131 @@ package body A95_Sem.Generics is
          return;
       end if;
 
-      Cloned_Body := Clone_Subtree
-        (Root      => Gen_Body,
-         Dest_Unit => Rec.Unit,
-         New_Par   => Inst_Decl,
-         Node_Map  => Node_Map,
-         Mark_Inst => True);
-      Reset_Cloned_Semantics (Cloned_Body);
+      if not Already_Guarded and then Is_Enclosing_Generic (S, Gen_Spec) then
+         Sem_Error (S, Inst_Decl, "circular generic instantiation (RM 12.3(19))");
+         return;
+      end if;
 
-      declare
-         CBR      : Node_Rec := Get_Node (Cloned_Body);
-         Body_Def : constant Node_Id := First_Def_Name (Cloned_Body);
+      if not Already_Guarded then
+         S.Active_Gen_Insts.Include (Gen_Spec);
+      end if;
+
       begin
-         CBR.Sem_Decl            := Cloned_Spec;
-         CBR.Is_Part_Of_Instance := True;
-         CBR.Sem_Inst_From       := Gen_Body;
-         Set_Node (Cloned_Body, CBR);
-         if Node_Valid (Body_Def) and then Node_Valid (Inst_Def) then
-            declare
-               BDR : Node_Rec := Get_Node (Body_Def);
-            begin
-               BDR.Name := Simple_Name (Inst_Def);
-               Set_Node (Body_Def, BDR);
-            end;
-         end if;
-      end;
+         Cloned_Body := Clone_Subtree
+           (Root      => Gen_Body,
+            Dest_Unit => Rec.Unit,
+            New_Par   => Inst_Decl,
+            Node_Map  => Node_Map,
+            Mark_Inst => True);
+         Reset_Cloned_Semantics (Cloned_Body);
 
-      Rec.Sem_Body := Cloned_Body;
-      Set_Node (Inst_Decl, Rec);
-
-      Info := Get_Sem (S, Inst_Decl);
-
-      Push_Scope (S, SK_Unit_Env, Owner => Nil_Node_Id, Bump_Acc => False);
-      Open_Template_Ancestors
-        (S,
-         Gen_Spec        => Gen_Spec,
-         Inst_Parent_Pkg => Info.Inst_Parent_Pkg,
-         Gen_Body        => Gen_Body,
-         Include_Body    => True);
-
-      Push_Scope (S, SK_Generic, Owner => Inst_Decl, Bump_Acc => False);
-
-      -- Re-enter formal aliases, use-type clauses, and derived primitives
-      for FDef of Info.Formal_Alias_Defs loop
          declare
-            AD : constant Node_Id := Decl_Of_Def_Name (FDef);
+            CBR      : Node_Rec := Get_Node (Cloned_Body);
+            Body_Def : constant Node_Id := First_Def_Name (Cloned_Body);
          begin
-            if Node_Valid (AD) then
+            CBR.Sem_Decl            := Cloned_Spec;
+            CBR.Is_Part_Of_Instance := True;
+            CBR.Sem_Inst_From       := Gen_Body;
+            Set_Node (Cloned_Body, CBR);
+            if Node_Valid (Body_Def) and then Node_Valid (Inst_Def) then
                declare
-                  AR      : constant Node_Rec := Get_Node (AD);
-                  Allow_O : constant Boolean  :=
-                    AR.Decl_Kind in
-                      A_Procedure_Renaming_Declaration
-                      | A_Function_Renaming_Declaration
-                      | A_Function_Declaration
-                      | A_Procedure_Declaration;
+                  BDR : Node_Rec := Get_Node (Body_Def);
                begin
-                  Enter_Decl (S, FDef, Allow_Over => Allow_O, Check_Homo => False);
-                  if AR.Decl_Kind = A_Subtype_Declaration and then Node_Valid (AR.Sem_Type) then
-                     Add_Use_Type (S, AR.Sem_Type);
-                     if Node_Valid (AR.Sem_Inst_From)
-                       and then Node_Valid (Get_Node (AR.Sem_Inst_From).C2)
-                       and then Get_Node (Get_Node (AR.Sem_Inst_From).C2).Formal_Type_Kind =
-                         A_Formal_Derived_Type_Definition
-                     then
-                        Enter_Actual_Derived_Primitives (S, AR.Sem_Type);
-                     end if;
-                  end if;
+                  BDR.Name := Simple_Name (Inst_Def);
+                  Set_Node (Body_Def, BDR);
                end;
             end if;
          end;
-      end loop;
 
-      -- Ensure instance spec name is directly visible for recursive calls / self-references
-      if Node_Valid (First_Def_Name (Cloned_Spec)) then
-         Enter_Decl (S, First_Def_Name (Cloned_Spec), Allow_Over => True, Check_Homo => False);
-      end if;
+         Rec.Sem_Body := Cloned_Body;
+         Set_Node (Inst_Decl, Rec);
 
-      declare
-         Prev_In_Gen_D : constant Boolean := S.In_Generic_Decl;
-         Prev_In_Gen_B : constant Boolean := S.In_Generic_Body;
-         Prev_In_Priv  : constant Boolean := S.In_Private_Part;
-      begin
-         S.In_Generic_Decl := False;
-         S.In_Generic_Body := False;
-         S.In_Private_Part := False;
+         Info := Get_Sem (S, Inst_Decl);
 
-         case Rec.Decl_Kind is
-            when A_Package_Instantiation =>
-               A95_Sem.Decls.Analyze_Package_Body (S, Cloned_Body);
+         Push_Scope (S, SK_Unit_Env, Owner => Nil_Node_Id, Bump_Acc => False);
+         Open_Template_Ancestors
+           (S,
+            Gen_Spec        => Gen_Spec,
+            Inst_Parent_Pkg => Info.Inst_Parent_Pkg,
+            Gen_Body        => Gen_Body,
+            Include_Body    => True);
 
-            when A_Procedure_Instantiation | A_Function_Instantiation =>
-               A95_Sem.Decls.Analyze_Subp_Body (S, Cloned_Body);
+         Push_Scope (S, SK_Generic, Owner => Inst_Decl, Bump_Acc => False);
 
-            when others =>
-               null;
-         end case;
+         -- Re-enter formal aliases, use-type clauses, and derived primitives
+         for FDef of Info.Formal_Alias_Defs loop
+            declare
+               AD : constant Node_Id := Decl_Of_Def_Name (FDef);
+            begin
+               if Node_Valid (AD) then
+                  declare
+                     AR      : constant Node_Rec := Get_Node (AD);
+                     Allow_O : constant Boolean  :=
+                       AR.Decl_Kind in
+                         A_Procedure_Renaming_Declaration
+                         | A_Function_Renaming_Declaration
+                         | A_Function_Declaration
+                         | A_Procedure_Declaration;
+                  begin
+                     Enter_Decl (S, FDef, Allow_Over => Allow_O, Check_Homo => False);
+                     if AR.Decl_Kind = A_Subtype_Declaration and then Node_Valid (AR.Sem_Type) then
+                        Add_Use_Type (S, AR.Sem_Type);
+                        if Node_Valid (AR.Sem_Inst_From)
+                          and then Node_Valid (Get_Node (AR.Sem_Inst_From).C2)
+                          and then Get_Node (Get_Node (AR.Sem_Inst_From).C2).Formal_Type_Kind =
+                            A_Formal_Derived_Type_Definition
+                        then
+                           Enter_Actual_Derived_Primitives (S, AR.Sem_Type);
+                        end if;
+                     end if;
+                  end;
+               end if;
+            end;
+         end loop;
 
-         S.In_Generic_Decl := Prev_In_Gen_D;
-         S.In_Generic_Body := Prev_In_Gen_B;
-         S.In_Private_Part := Prev_In_Priv;
+         -- Ensure instance spec name is directly visible for recursive calls / self-references
+         if Node_Valid (First_Def_Name (Cloned_Spec)) then
+            Enter_Decl (S, First_Def_Name (Cloned_Spec), Allow_Over => True, Check_Homo => False);
+         end if;
+
+         declare
+            Prev_In_Gen_D : constant Boolean := S.In_Generic_Decl;
+            Prev_In_Gen_B : constant Boolean := S.In_Generic_Body;
+            Prev_In_Priv  : constant Boolean := S.In_Private_Part;
+         begin
+            S.In_Generic_Decl := False;
+            S.In_Generic_Body := False;
+            S.In_Private_Part := False;
+
+            case Rec.Decl_Kind is
+               when A_Package_Instantiation =>
+                  A95_Sem.Decls.Analyze_Package_Body (S, Cloned_Body);
+
+               when A_Procedure_Instantiation | A_Function_Instantiation =>
+                  A95_Sem.Decls.Analyze_Subp_Body (S, Cloned_Body);
+
+               when others =>
+                  null;
+            end case;
+
+            S.In_Generic_Decl := Prev_In_Gen_D;
+            S.In_Generic_Body := Prev_In_Gen_B;
+            S.In_Private_Part := Prev_In_Priv;
+         end;
+
+         Pop_Scope (S);
+         Pop_Scope (S);
+
+         if not Already_Guarded then
+            S.Active_Gen_Insts.Exclude (Gen_Spec);
+         end if;
+      exception
+         when others =>
+            if not Already_Guarded then
+               S.Active_Gen_Insts.Exclude (Gen_Spec);
+            end if;
+            raise;
       end;
-
-      Pop_Scope (S);
-      Pop_Scope (S);
    end Clone_And_Analyze_Inst_Body;
 
    procedure Analyze_Generic_Instantiation (S : in out Sem_Context; Inst_Decl : Node_Id) is
@@ -2869,7 +3082,15 @@ package body A95_Sem.Generics is
          end if;
       end;
 
-      -- Find generic body (via Generic_Bodies map, Sem_Body, or library unit loader)
+      -- RM 12.3(19): Reject self-instantiation or circular generic instantiation
+      if Is_Enclosing_Generic (S, Gen_Spec) then
+         Sem_Error (S, Inst_Decl, "circular generic instantiation (RM 12.3(19))");
+         return;
+      end if;
+
+      S.Active_Gen_Insts.Include (Gen_Spec);
+      begin
+         -- Find generic body (via Generic_Bodies map, Sem_Body, or library unit loader)
       declare
          Pos : constant Node_Node_Maps.Cursor := S.Generic_Bodies.Find (Gen_Spec);
       begin
@@ -3120,6 +3341,11 @@ package body A95_Sem.Generics is
                                           Sem_Error
                                             (S, Act,
                                              "actual for 'in' formal object type mismatch (RM 12.4)");
+                                       end if;
+                                       if Expr_Has_Uncompleted_Deferred_Const (Act) then
+                                          Sem_Error
+                                            (S, Act,
+                                             "cannot use deferred constant before its full declaration (RM 7.4, 13.14(16))");
                                        end if;
                                     end;
                                  end if;
@@ -3871,12 +4097,20 @@ package body A95_Sem.Generics is
                -- Step 6: Clone & analyze generic body now, or defer until body arrives
                -- ===============================================================
                if Node_Valid (Gen_Body) then
-                  Clone_And_Analyze_Inst_Body (S, Inst_Decl, Gen_Spec, Gen_Body);
+                  Clone_And_Analyze_Inst_Body
+                    (S, Inst_Decl, Gen_Spec, Gen_Body, Already_Guarded => True);
                else
                   S.Pending_Insts.Append (Inst_Decl);
                end if;
             end;
          end;
+      end;
+
+         S.Active_Gen_Insts.Exclude (Gen_Spec);
+      exception
+         when others =>
+            S.Active_Gen_Insts.Exclude (Gen_Spec);
+            raise;
       end;
    end Analyze_Generic_Instantiation;
 

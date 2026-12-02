@@ -248,9 +248,11 @@ package A95_Sem is
       Generic_Bodies  : Node_Node_Maps.Map; -- generic spec decl -> generic body decl
       Pkg_Bodies      : Node_Node_Maps.Map; -- pkg spec decl -> pkg body decl
       Subp_Bodies     : Node_Node_Maps.Map; -- subp spec decl -> subp body decl
-      Subunit_Map     : Node_Node_Maps.Map; -- body stub -> subunit decl
-      Pending_Insts   : Node_Vecs.Vector;   -- generic instantiations awaiting generic body
-      Next_Anon_Id    : Natural := 1;
+      Subunit_Map      : Node_Node_Maps.Map; -- body stub -> subunit decl
+      Pending_Insts    : Node_Vecs.Vector;   -- generic instantiations awaiting generic body
+      Active_Gen_Insts : Node_Sets.Set;      -- cycle guard for circular generic instantiations (RM 12.3(19))
+      Taft_Incomplete  : Node_Node_Maps.Map; -- private-part incomplete type -> enclosing package spec (RM 3.10.1(4))
+      Next_Anon_Id     : Natural := 1;
    end record;
 
    -- Lifecycle & top-level entry points

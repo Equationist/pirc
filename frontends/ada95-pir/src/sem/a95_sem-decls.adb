@@ -412,12 +412,89 @@ package body A95_Sem.Decls is
 
    -- View-aware limitedness check (RM 7.5(2,7)): inside a package's private part
    -- or body (or child private/body, or generic package private part), a private
-   -- type whose full view is visible takes its limitedness from the full view.
-   function Is_Limited_In_View (S : Sem_Context; T : Node_Id) return Boolean is
+   -- type (or composite type declared in that package) whose full/component view
+   -- is visible takes its limitedness from the full view.
+   function Is_Limited_In_View_Impl
+     (S     : Sem_Context;
+      T     : Node_Id;
+      Depth : Natural) return Boolean
+   is
       Cur  : Node_Id := T;
       Base : Node_Id;
       Full : Node_Id;
+
+      function Can_See_Pkg_Priv_Or_Body (Owner_Pkg : Node_Id) return Boolean is
+      begin
+         if not Node_Valid (Owner_Pkg) then
+            return False;
+         end if;
+         if Can_See_Private_Part (S, Owner_Pkg) then
+            return True;
+         end if;
+         for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+            declare
+               Sc     : constant Scope_Rec := S.Scopes.Element (I);
+               Sc_Own : Node_Id := Sc.Owner_Node;
+            begin
+               if Sc.Kind = SK_Package_Body
+                 and then Node_Valid (Sc_Own)
+                 and then Get_Node (Sc_Own).Decl_Kind = A_Package_Body_Declaration
+                 and then Node_Valid (Get_Node (Sc_Own).Sem_Decl)
+               then
+                  Sc_Own := Get_Node (Sc_Own).Sem_Decl;
+               end if;
+               if Sc_Own = Owner_Pkg
+                 and then (Sc.Kind = SK_Package_Body
+                           or else (S.In_Private_Part and then Sc.Kind = SK_Generic))
+               then
+                  return True;
+               end if;
+            end;
+         end loop;
+         return False;
+      end Can_See_Pkg_Priv_Or_Body;
+
+      function Rec_Slice_Limited_In_View (Items : List_Slice) return Boolean is
+      begin
+         for I in 1 .. List_Length (Items) loop
+            declare
+               It : constant Node_Id := List_Item (Items, I);
+            begin
+               if Node_Valid (It) then
+                  declare
+                     IR : constant Node_Rec := Get_Node (It);
+                  begin
+                     if IR.Elem_Kind = A_Declaration
+                       and then IR.Decl_Kind = A_Component_Declaration
+                       and then Node_Valid (IR.Sem_Type)
+                       and then Is_Limited_In_View_Impl (S, IR.Sem_Type, Depth + 1)
+                     then
+                        return True;
+                     elsif IR.Elem_Kind = A_Definition
+                       and then IR.Def_Kind = A_Variant_Part
+                     then
+                        for V in 1 .. List_Length (IR.L1) loop
+                           declare
+                              Var : constant Node_Id := List_Item (IR.L1, V);
+                           begin
+                              if Node_Valid (Var)
+                                and then Rec_Slice_Limited_In_View (Get_Node (Var).L2)
+                              then
+                                 return True;
+                              end if;
+                           end;
+                        end loop;
+                     end if;
+                  end;
+               end if;
+            end;
+         end loop;
+         return False;
+      end Rec_Slice_Limited_In_View;
    begin
+      if Depth > 16 then
+         return False;
+      end if;
       for Step in 1 .. 16 loop
          if not Node_Valid (Cur) then
             return False;
@@ -430,43 +507,35 @@ package body A95_Sem.Decls is
            and then Get_Node (Base).Decl_Kind in
              A_Private_Type_Declaration | A_Private_Extension_Declaration
          then
-            declare
-               Owner_Pkg : constant Node_Id := Get_Node (Base).Parent;
-               Can_See   : Boolean := False;
-            begin
-               if Node_Valid (Owner_Pkg) then
-                  Can_See := Can_See_Private_Part (S, Owner_Pkg);
-                  if not Can_See then
-                     for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
-                        declare
-                           Sc     : constant Scope_Rec := S.Scopes.Element (I);
-                           Sc_Own : Node_Id := Sc.Owner_Node;
-                        begin
-                           if Sc.Kind = SK_Package_Body
-                             and then Node_Valid (Sc_Own)
-                             and then Get_Node (Sc_Own).Decl_Kind = A_Package_Body_Declaration
-                             and then Node_Valid (Get_Node (Sc_Own).Sem_Decl)
-                           then
-                              Sc_Own := Get_Node (Sc_Own).Sem_Decl;
-                           end if;
-                           if Sc_Own = Owner_Pkg
-                             and then (Sc.Kind = SK_Package_Body
-                                       or else (S.In_Private_Part and then Sc.Kind = SK_Generic))
-                           then
-                              Can_See := True;
-                              exit;
-                           end if;
-                        end;
-                     end loop;
-                  end if;
+            if Can_See_Pkg_Priv_Or_Body (Get_Node (Base).Parent) then
+               Full := Full_Type_Decl (Base);
+               if Node_Valid (Full) and then Full /= Base then
+                  Cur := Full;
+               else
+                  return Is_Limited (Cur);
                end if;
-               if Can_See then
-                  Full := Full_Type_Decl (Base);
-                  if Node_Valid (Full) and then Full /= Base then
-                     Cur := Full;
-                  else
-                     return Is_Limited (Cur);
-                  end if;
+            else
+               return Is_Limited (Cur);
+            end if;
+         elsif Node_Valid (Base)
+           and then Get_Node (Base).Decl_Kind = An_Ordinary_Type_Declaration
+           and then Node_Valid (Get_Node (Base).C2)
+           and then Get_Node (Get_Node (Base).C2).Def_Kind = A_Type_Definition
+           and then Can_See_Pkg_Priv_Or_Body (Get_Node (Base).Parent)
+         then
+            declare
+               VR : constant Node_Rec := Get_Node (Get_Node (Base).C2);
+            begin
+               if VR.Type_Kind in
+                 An_Unconstrained_Array_Definition | A_Constrained_Array_Definition
+               then
+                  return Is_Limited_In_View_Impl (S, Array_Component_Type (Base), Depth + 1);
+               elsif VR.Type_Kind = A_Record_Type_Definition
+                 and then not Trait_Is_Limited (VR.Trait_Kind)
+                 and then Node_Valid (VR.C1)
+                 and then Get_Node (VR.C1).Def_Kind = A_Record_Definition
+               then
+                  return Rec_Slice_Limited_In_View (Get_Node (VR.C1).L1);
                else
                   return Is_Limited (Cur);
                end if;
@@ -476,7 +545,10 @@ package body A95_Sem.Decls is
          end if;
       end loop;
       return Is_Limited (Cur);
-   end Is_Limited_In_View;
+   end Is_Limited_In_View_Impl;
+
+   function Is_Limited_In_View (S : Sem_Context; T : Node_Id) return Boolean is
+     (Is_Limited_In_View_Impl (S, T, 0));
 
    -- Saturating 64-bit integer arithmetic & alignment/size helpers (RM 13.3)
    function Sat_Add (A, B : Integer_64) return Integer_64 is
@@ -1045,13 +1117,24 @@ package body A95_Sem.Decls is
                   return 0;
                end if;
                declare
-                  Lo_M : constant Big_Int := Ceil_To_Int (Lo_R / Sm_Val);
-                  Hi_M : constant Big_Int := Floor_To_Int (Hi_R / Sm_Val);
+                  Lo_M  : constant Big_Int := Ceil_To_Int (Lo_R / Sm_Val);
+                  Hi_M  : constant Big_Int := Floor_To_Int (Hi_R / Sm_Val);
+                  Hi_Q  : constant Univ_Real := Hi_R / Sm_Val;
                begin
                   if Lo_M > Hi_M then
                      return 0;
                   elsif not Is_Neg (Lo_M) then
-                     return Unsigned_Bits (Hi_M);
+                     if not Is_Decimal_Fixed (S, Cur)
+                       and then Hi_M > Zero
+                       and then Hi_Q.Den = One
+                       and then Unsigned_Bits (Hi_M - One) < Unsigned_Bits (Hi_M)
+                     then
+                        -- RM 3.5.9(13): ordinary fixed-point high bound 2**N * small
+                        -- may be excluded, so 0 .. (2**N - 1) * small fits in N bits.
+                        return Unsigned_Bits (Hi_M - One);
+                     else
+                        return Unsigned_Bits (Hi_M);
+                     end if;
                   elsif Hi_M > Zero and then Hi_M = -Lo_M
                     and then Signed_Bits (Lo_M, Hi_M - One) < Signed_Bits (Lo_M, Hi_M)
                   then
@@ -2108,6 +2191,46 @@ package body A95_Sem.Decls is
    is
       PR : Node_Rec := Get_Node (Prev_Decl);
       FR : Node_Rec := Get_Node (Full_Decl);
+
+      -- RM 7.3(10): Walk unconstrained derived type chain to detect indefinite full view
+      function Is_Indefinite_Full_View (T : Node_Id) return Boolean is
+         Cur : Node_Id := T;
+      begin
+         for Step in 1 .. 16 loop
+            exit when not Node_Valid (Cur);
+            if Is_Indefinite (Cur) then
+               return True;
+            end if;
+            declare
+               CR : constant Node_Rec := Get_Node (Cur);
+               V  : constant Node_Id  := CR.C2;
+            begin
+               if CR.Decl_Kind = An_Ordinary_Type_Declaration
+                 and then Node_Valid (V)
+                 and then Get_Node (V).Def_Kind = A_Type_Definition
+                 and then Get_Node (V).Type_Kind = A_Derived_Type_Definition
+               then
+                  declare
+                     VR  : constant Node_Rec := Get_Node (V);
+                     Has_Constr : constant Boolean :=
+                       Node_Valid (VR.C1)
+                       and then Get_Node (VR.C1).Def_Kind = A_Subtype_Indication
+                       and then Node_Valid (Get_Node (VR.C1).C2);
+                  begin
+                     if Has_Constr or else not Node_Valid (VR.Sem_Type)
+                       or else VR.Sem_Type = Cur
+                     then
+                        exit;
+                     end if;
+                     Cur := VR.Sem_Type;
+                  end;
+               else
+                  exit;
+               end if;
+            end;
+         end loop;
+         return False;
+      end Is_Indefinite_Full_View;
    begin
       -- Link both directions
       PR.Sem_Body := Full_Decl;
@@ -2119,7 +2242,7 @@ package body A95_Sem.Decls is
               (S, Full_Decl,
                "full view of a tagged private type must be tagged (RM 7.3(7))");
          end if;
-         if not PR.Is_Limited and then FR.Is_Limited then
+         if not PR.Is_Limited and then (FR.Is_Limited or else Is_Limited_In_View (S, Full_Decl)) then
             Sem_Error
               (S, Full_Decl,
                "full view of a non-limited private type cannot be limited (RM 7.3(7))");
@@ -2129,13 +2252,19 @@ package body A95_Sem.Decls is
               (S, Full_Decl,
                "full view cannot be abstract when partial view is not abstract (RM 3.9.3(2))");
          end if;
+         -- RM 7.3(10): Partial view without discriminant part requires a definite full view
+         if not Node_Valid (PR.C1) and then Is_Indefinite_Full_View (Full_Decl) then
+            Sem_Error
+              (S, Full_Decl,
+               "full view of private type without discriminants must be a definite subtype (RM 7.3(10))");
+         end if;
       elsif PR.Decl_Kind = A_Private_Extension_Declaration then
          if not FR.Is_Tagged then
             Sem_Error
               (S, Full_Decl,
                "full view of a private extension must be a tagged type (RM 7.3(8))");
          end if;
-         if not PR.Is_Limited and then FR.Is_Limited then
+         if not PR.Is_Limited and then (FR.Is_Limited or else Is_Limited_In_View (S, Full_Decl)) then
             Sem_Error
               (S, Full_Decl,
                "full view of a non-limited private extension cannot be limited (RM 7.3)");
@@ -2160,6 +2289,7 @@ package body A95_Sem.Decls is
       end if;
 
       -- Verify known discriminant conformance if partial view had a known discriminant part
+      -- (RM 7.3(12), 3.10.1(4), 6.3.1(18))
       if Node_Valid (PR.C1)
         and then Get_Node (PR.C1).Def_Kind = A_Known_Discriminant_Part
       then
@@ -2173,6 +2303,63 @@ package body A95_Sem.Decls is
             Sem_Error
               (S, Full_Decl,
                "discriminant count of full view does not match partial view (RM 7.3(7))");
+         else
+            declare
+               P_Names : Node_Vecs.Vector;
+               P_Specs : Node_Vecs.Vector;
+               F_Names : Node_Vecs.Vector;
+               F_Specs : Node_Vecs.Vector;
+            begin
+               for I in 1 .. List_Length (Get_Node (PR.C1).L1) loop
+                  declare
+                     DS : constant Node_Id := List_Item (Get_Node (PR.C1).L1, I);
+                  begin
+                     if Node_Valid (DS) then
+                        for J in 1 .. List_Length (Get_Node (DS).L1) loop
+                           P_Names.Append (List_Item (Get_Node (DS).L1, J));
+                           P_Specs.Append (DS);
+                        end loop;
+                     end if;
+                  end;
+               end loop;
+               for I in 1 .. List_Length (Get_Node (FR.C1).L1) loop
+                  declare
+                     DS : constant Node_Id := List_Item (Get_Node (FR.C1).L1, I);
+                  begin
+                     if Node_Valid (DS) then
+                        for J in 1 .. List_Length (Get_Node (DS).L1) loop
+                           F_Names.Append (List_Item (Get_Node (DS).L1, J));
+                           F_Specs.Append (DS);
+                        end loop;
+                     end if;
+                  end;
+               end loop;
+               for K in P_Names.First_Index .. P_Names.Last_Index loop
+                  exit when K > F_Names.Last_Index;
+                  declare
+                     PN : constant Node_Id  := P_Names.Element (K);
+                     FN : constant Node_Id  := F_Names.Element (K);
+                     PS : constant Node_Rec := Get_Node (P_Specs.Element (K));
+                     FS : constant Node_Rec := Get_Node (F_Specs.Element (K));
+                  begin
+                     if not Same_Name (Simple_Name (PN), Simple_Name (FN)) then
+                        Sem_Error
+                          (S, FN,
+                           "discriminant name does not conform to partial view (RM 7.3(12), 6.3.1(18))");
+                     elsif Node_Valid (PS.Sem_Type) and then Node_Valid (FS.Sem_Type)
+                       and then not Subtypes_Statically_Match (S, PS.Sem_Type, FS.Sem_Type)
+                     then
+                        Sem_Error
+                          (S, FN,
+                           "discriminant subtype does not statically match partial view (RM 7.3(12))");
+                     elsif Node_Valid (PS.C2) /= Node_Valid (FS.C2) then
+                        Sem_Error
+                          (S, FN,
+                           "discriminant default expression presence does not conform to partial view (RM 7.3(12))");
+                     end if;
+                  end;
+               end loop;
+            end;
          end if;
       end if;
 
@@ -3449,6 +3636,13 @@ package body A95_Sem.Decls is
                               then
                                  return True;
                               end if;
+                           when An_Incomplete_Type_Declaration =>
+                              -- RM 3.10.1(4): Taft Amendment incomplete type in private part requires body
+                              if not Node_Valid (IR.Sem_Body)
+                                and then S.Taft_Incomplete.Contains (Item)
+                              then
+                                 return True;
+                              end if;
                            when others =>
                               null;
                         end case;
@@ -3537,6 +3731,21 @@ package body A95_Sem.Decls is
 
       S.In_Private_Part := Prev_Priv;
       Check_Completions (S, Rec.L2);
+      -- RM 3.10.1(4): Incomplete types declared in a package's private part may be
+      -- completed in the corresponding package body (Taft Amendment).
+      for I in 1 .. List_Length (Rec.L3) loop
+         declare
+            It : constant Node_Id := List_Item (Rec.L3, I);
+         begin
+            if Node_Valid (It)
+              and then Get_Node (It).Elem_Kind = A_Declaration
+              and then Get_Node (It).Decl_Kind = An_Incomplete_Type_Declaration
+              and then not Node_Valid (Get_Node (It).Sem_Body)
+            then
+               S.Taft_Incomplete.Include (It, Decl);
+            end if;
+         end;
+      end loop;
       Check_Completions (S, Rec.L3);
       Save_Owner_Syms (S, Decl, Is_Private => True);
       Save_Owner_Syms (S, Decl, Is_All => True);
@@ -3661,6 +3870,28 @@ package body A95_Sem.Decls is
 
       Analyze_Decl_List (S, Rec.L2, Is_Private => False);
       Check_Completions (S, Rec.L2);
+      -- RM 3.10.1(4): Verify every Taft Amendment incomplete type declared in Spec's
+      -- private part has been completed in this package body.
+      if Node_Valid (Spec) then
+         declare
+            Cur : Node_Node_Maps.Cursor := S.Taft_Incomplete.First;
+         begin
+            while Node_Node_Maps.Has_Element (Cur) loop
+               if Node_Node_Maps.Element (Cur) = Spec then
+                  declare
+                     Inc_D : constant Node_Id := Node_Node_Maps.Key (Cur);
+                  begin
+                     if not Node_Valid (Get_Node (Inc_D).Sem_Body) then
+                        Sem_Error
+                          (S, Inc_D,
+                           "incomplete type declared in private part has no completing full declaration in package body (RM 3.10.1(4))");
+                     end if;
+                  end;
+               end if;
+               Node_Node_Maps.Next (Cur);
+            end loop;
+         end;
+      end if;
       -- Also verify nested packages declared in Spec.L2 / Spec.L3 got bodies (RM 7.2(4))
       if Node_Valid (Spec) then
          declare
@@ -3739,7 +3970,12 @@ package body A95_Sem.Decls is
       Check_Operator_Profile (S, Decl);
 
       if Node_Valid (Def) and then not Already_In_Current_Scope (S, Def) then
-         Enter_Decl (S, Def, Allow_Over => False, Check_Homo => True);
+         -- RM 8.3(26), 12.3(18): Homographs created by generic instantiation of distinct
+         -- formal types with the same actual type are legal inside the instance.
+         Enter_Decl
+           (S, Def,
+            Allow_Over => Rec.Is_Part_Of_Instance,
+            Check_Homo => not Rec.Is_Part_Of_Instance);
       end if;
 
       -- Register as primitive operation if declared in a package spec with a tagged type
@@ -3805,8 +4041,10 @@ package body A95_Sem.Decls is
       -- Match prior specification in current scope (or generic subprogram spec)
       if not Node_Valid (Spec) and then Node_Valid (Def) then
          declare
-            Cands : constant Node_Vecs.Vector :=
+            Cands     : constant Node_Vecs.Vector :=
               Lookup_Current_Scope (S, Simple_Name (Def));
+            Best_Open : Node_Id := Nil_Node_Id;
+            Best_Any  : Node_Id := Nil_Node_Id;
          begin
             for C of Cands loop
                declare
@@ -3816,7 +4054,11 @@ package body A95_Sem.Decls is
                     and then not Get_Node (CD).Is_Part_Of_Implicit
                   then
                      declare
-                        CK : constant Declaration_Kinds := Get_Node (CD).Decl_Kind;
+                        CK       : constant Declaration_Kinds := Get_Node (CD).Decl_Kind;
+                        Cur_Body : constant Node_Id := Get_Node (CD).Sem_Body;
+                        Is_Open  : constant Boolean :=
+                          not Node_Valid (Cur_Body)
+                          or else Get_Node (Cur_Body).Decl_Kind in A_Body_Stub;
                      begin
                         if (not Is_Func
                             and then CK in A_Procedure_Declaration | A_Generic_Procedure_Declaration)
@@ -3825,14 +4067,23 @@ package body A95_Sem.Decls is
                                                   A_Generic_Function_Declaration)
                         then
                            if Profiles_Conform (S, CD, Decl, Conf_Type) then
-                              Spec := CD;
-                              exit;
+                              if Is_Open and then Profiles_Conform (S, CD, Decl, Conf_Full) then
+                                 Spec := CD;
+                                 exit;
+                              elsif Is_Open and then not Node_Valid (Best_Open) then
+                                 Best_Open := CD;
+                              elsif not Node_Valid (Best_Any) then
+                                 Best_Any := CD;
+                              end if;
                            end if;
                         end if;
                      end;
                   end if;
                end;
             end loop;
+            if not Node_Valid (Spec) then
+               Spec := (if Node_Valid (Best_Open) then Best_Open else Best_Any);
+            end if;
          end;
       end if;
 
@@ -3870,7 +4121,32 @@ package body A95_Sem.Decls is
       else
          -- Standalone body acts as its own declaration
          if Node_Valid (Def) and then not Already_In_Current_Scope (S, Def) then
-            Enter_Decl (S, Def, Allow_Over => False, Check_Homo => True);
+            declare
+               Skip_Inst_Homo : Boolean := False;
+            begin
+               -- RM 8.3(26), 12.3(18): Inside a generic instance body, two distinct
+               -- local subprograms over different formal types may become homographs
+               -- when instantiated with the same actual type. Do not reject as a
+               -- homograph error, and avoid adding a duplicate local homograph entry.
+               if Rec.Is_Part_Of_Instance then
+                  for Prev_Def of Lookup_Current_Scope (S, Simple_Name (Def)) loop
+                     declare
+                        Prev_Decl : constant Node_Id := Decl_Of_Def_Name (Prev_Def);
+                     begin
+                        if Node_Valid (Prev_Decl)
+                          and then not Get_Node (Prev_Decl).Is_Part_Of_Implicit
+                          and then Profiles_Conform (S, Prev_Decl, Decl, Conf_Type)
+                        then
+                           Skip_Inst_Homo := True;
+                           exit;
+                        end if;
+                     end;
+                  end loop;
+               end if;
+               if not Skip_Inst_Homo then
+                  Enter_Decl (S, Def, Allow_Over => False, Check_Homo => True);
+               end if;
+            end;
          end if;
          if Is_Func then
             Synthesize_Implicit_Neq (S, Decl);
@@ -3992,6 +4268,27 @@ package body A95_Sem.Decls is
                Enter_In_Scope  => False);
 
          when A_Private_Type_Declaration =>
+            -- RM 7.3(4): Private type declarations are only allowed in the visible part
+            -- of a package or generic package specification.
+            declare
+               In_Pkg_Vis : Boolean := (Current_Scope_Kind (S) = SK_Package_Vis);
+            begin
+               if not In_Pkg_Vis
+                 and then Current_Scope_Kind (S) = SK_Generic
+                 and then not S.In_Private_Part
+                 and then not S.Scopes.Is_Empty
+                 and then Node_Valid (S.Scopes.Last_Element.Owner_Node)
+                 and then Get_Node (S.Scopes.Last_Element.Owner_Node).Decl_Kind =
+                   A_Generic_Package_Declaration
+               then
+                  In_Pkg_Vis := True;
+               end if;
+               if not In_Pkg_Vis then
+                  Sem_Error
+                    (S, Decl,
+                     "private type declaration is only allowed in the visible part of a package specification (RM 7.3(4))");
+               end if;
+            end;
             if Node_Valid (Rec.C2) then
                declare
                   VR : constant Node_Rec := Get_Node (Rec.C2);
@@ -4019,6 +4316,27 @@ package body A95_Sem.Decls is
             Need_Predef_Ops := True;
 
          when A_Private_Extension_Declaration =>
+            -- RM 7.3(4): Private extension declarations are only allowed in the visible part
+            -- of a package or generic package specification.
+            declare
+               In_Pkg_Vis : Boolean := (Current_Scope_Kind (S) = SK_Package_Vis);
+            begin
+               if not In_Pkg_Vis
+                 and then Current_Scope_Kind (S) = SK_Generic
+                 and then not S.In_Private_Part
+                 and then not S.Scopes.Is_Empty
+                 and then Node_Valid (S.Scopes.Last_Element.Owner_Node)
+                 and then Get_Node (S.Scopes.Last_Element.Owner_Node).Decl_Kind =
+                   A_Generic_Package_Declaration
+               then
+                  In_Pkg_Vis := True;
+               end if;
+               if not In_Pkg_Vis then
+                  Sem_Error
+                    (S, Decl,
+                     "private extension declaration is only allowed in the visible part of a package specification (RM 7.3(4))");
+               end if;
+            end;
             if Node_Valid (Rec.C2) then
                declare
                   VR       : Node_Rec := Get_Node (Rec.C2);
@@ -4096,8 +4414,13 @@ package body A95_Sem.Decls is
                            begin
                               if Node_Valid (LDef) then
                                  declare
+                                    -- RM 3.5.1(4), 2.5(3): Character literals are case-sensitive
+                                    -- ('A' /= 'a'), whereas enumeration identifiers are case-insensitive.
                                     LNm  : constant Name_Id :=
-                                      Intern_Lower (Name_Text (Get_Node (LDef).Name));
+                                      (if Get_Node (LDef).Def_Name_Kind =
+                                         A_Defining_Character_Literal
+                                       then Get_Node (LDef).Name
+                                       else Intern_Lower (Name_Text (Get_Node (LDef).Name)));
                                     LDR  : Node_Rec := Get_Node (LDef);
                                     LSR  : Node_Rec := Get_Node (LSpec);
                                     LInf : Sem_Info_Rec;
@@ -4445,12 +4768,16 @@ package body A95_Sem.Decls is
                               Sem_Error
                                 (S, VR.C1,
                                  "cannot derive from an incomplete type (RM 3.10.1)");
-                           elsif (Is_Ext or else Is_Tagged (Parent_T))
-                             and then S.Cur_Acc_Level > Get_Node (Base_Type_Decl (Parent_T)).Sem_Acc_Level
-                           then
-                              Sem_Error
-                                (S, Decl,
-                                 "type extension cannot be declared at a deeper accessibility level than its parent type (RM 3.9.1(3))");
+                           else
+                              -- RM 13.14(12,16): Derived type definition freezes parent subtype
+                              Freeze_Type (S, Parent_T, Decl);
+                              if (Is_Ext or else Is_Tagged (Parent_T))
+                                and then S.Cur_Acc_Level > Get_Node (Base_Type_Decl (Parent_T)).Sem_Acc_Level
+                              then
+                                 Sem_Error
+                                   (S, Decl,
+                                    "type extension cannot be declared at a deeper accessibility level than its parent type (RM 3.9.1(3))");
+                              end if;
                            end if;
                            Rec.Sem_Root_Type := Root_Type_Decl (Parent_T);
                            VR.Sem_Type       := Parent_T;
@@ -4469,7 +4796,7 @@ package body A95_Sem.Decls is
                              VR.Is_Abstract or else Trait_Is_Abstract (VR.Trait_Kind);
                            Rec.Is_Limited  :=
                              VR.Is_Limited or else Trait_Is_Limited (VR.Trait_Kind)
-                             or else (Node_Valid (Parent_T) and then Is_Limited (Parent_T));
+                             or else (Node_Valid (Parent_T) and then Is_Limited_In_View (S, Parent_T));
                            Set_Node (Decl, Rec);
 
                            Analyze_Discriminants
@@ -4511,7 +4838,7 @@ package body A95_Sem.Decls is
                                  "discriminant part is not allowed on derived scalar, array, or access type (RM 3.7(2))");
                            end if;
                            if Node_Valid (Parent_T) then
-                              Rec.Is_Limited := Is_Limited (Parent_T);
+                              Rec.Is_Limited := Is_Limited_In_View (S, Parent_T);
                               -- Copy numeric / range metadata from parent, clearing per-type rep
                               -- clause containers so derived types can override rep clauses (RM 13.6)
                               -- while inheriting parent rep via Find_Comp_Clause / Has_Enum_Rep_Val.
@@ -4986,6 +5313,54 @@ package body A95_Sem.Decls is
 
             declare
                Init_T : constant Node_Id := Resolve_Expr (S, Rec.C2, Expected_T => Obj_T);
+
+               function Has_Uncompleted_Deferred_Const
+                 (N     : Node_Id;
+                  Depth : Natural := 0) return Boolean
+               is
+                  NR : Node_Rec;
+               begin
+                  if not Node_Valid (N) or else Depth > 64 then
+                     return False;
+                  end if;
+                  NR := Get_Node (N);
+                  if NR.Elem_Kind = An_Expression
+                    and then Node_Valid (NR.Sem_Decl)
+                    and then Get_Node (NR.Sem_Decl).Decl_Kind = A_Deferred_Constant_Declaration
+                  then
+                     declare
+                        DC_Decl : constant Node_Id := NR.Sem_Decl;
+                        DC_Def  : constant Node_Id := NR.Sem_Def;
+                     begin
+                        if Node_Valid (DC_Def) and then Node_Valid (Get_Node (DC_Def).Sem_Body) then
+                           null;
+                        elsif List_Length (Get_Node (DC_Decl).L1) <= 1
+                          and then Node_Valid (Get_Node (DC_Decl).Sem_Body)
+                        then
+                           null;
+                        else
+                           return True;
+                        end if;
+                     end;
+                  end if;
+                  if Has_Uncompleted_Deferred_Const (NR.C1, Depth + 1)
+                    or else Has_Uncompleted_Deferred_Const (NR.C2, Depth + 1)
+                    or else Has_Uncompleted_Deferred_Const (NR.C3, Depth + 1)
+                  then
+                     return True;
+                  end if;
+                  for K in 1 .. List_Length (NR.L1) loop
+                     if Has_Uncompleted_Deferred_Const (List_Item (NR.L1, K), Depth + 1) then
+                        return True;
+                     end if;
+                  end loop;
+                  for K in 1 .. List_Length (NR.L2) loop
+                     if Has_Uncompleted_Deferred_Const (List_Item (NR.L2, K), Depth + 1) then
+                        return True;
+                     end if;
+                  end loop;
+                  return False;
+               end Has_Uncompleted_Deferred_Const;
             begin
                if Node_Valid (Obj_T) and then Node_Valid (Init_T)
                  and then not Types_Match (S, Init_T, Obj_T)
@@ -4993,6 +5368,11 @@ package body A95_Sem.Decls is
                   Sem_Error
                     (S, Rec.C2,
                      "initialization expression type does not match object subtype (RM 3.3.1)");
+               end if;
+               if Has_Uncompleted_Deferred_Const (Rec.C2) then
+                  Sem_Error
+                    (S, Rec.C2,
+                     "cannot use deferred constant before its full declaration (RM 7.4, 13.14(16))");
                end if;
             end;
 
@@ -5748,6 +6128,9 @@ package body A95_Sem.Decls is
                      Sub_T := Resolve_Subtype_Indication (S, Rec.C1);
                   else
                      Sub_T := Resolve_Subtype_Mark (S, Rec.C1);
+                  end if;
+                  if Node_Valid (Sub_T) then
+                     Freeze_Type (S, Sub_T, Decl);
                   end if;
                end if;
 
@@ -7643,7 +8026,9 @@ package body A95_Sem.Decls is
                begin
                   case Rec.Decl_Kind is
                      when An_Incomplete_Type_Declaration =>
-                        if not Node_Valid (Rec.Sem_Body) then
+                        if not Node_Valid (Rec.Sem_Body)
+                          and then not S.Taft_Incomplete.Contains (Item)
+                        then
                            Sem_Error
                              (S, Item,
                               "incomplete type declaration has no completing full declaration (RM 3.10.1)");

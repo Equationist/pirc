@@ -207,8 +207,11 @@ package body A95_CG_Stmt is
       if Is_Array (FT) then
          return Type_Has_Tasks (Array_Component_Type (FT), Depth + 1);
       end if;
+      -- RM 9.3(2): Objects of an access-to-task type do NOT depend on the master
+      -- where the variable is declared; allocated tasks depend on the master where
+      -- the access type declaration itself is elaborated (handled in Decl_List_Has_Tasks).
       if Is_Access_To_Object (FT) then
-         return Type_Has_Tasks (Designated_Type (FT), Depth + 1);
+         return False;
       end if;
       FT := Full_Type_Decl (Base_Type_Decl (FT));
       if not Node_Valid (FT) then
@@ -220,8 +223,11 @@ package body A95_CG_Stmt is
       if Is_Array (FT) then
          return Type_Has_Tasks (Array_Component_Type (FT), Depth + 1);
       end if;
+      -- RM 9.3(2): Objects of an access-to-task type do NOT depend on the master
+      -- where the variable is declared; allocated tasks depend on the master where
+      -- the access type declaration itself is elaborated (handled in Decl_List_Has_Tasks).
       if Is_Access_To_Object (FT) then
-         return Type_Has_Tasks (Designated_Type (FT), Depth + 1);
+         return False;
       end if;
       if Is_Record (FT) and then Get_Node (FT).Elem_Kind = A_Declaration then
          declare
@@ -1031,13 +1037,24 @@ package body A95_CG_Stmt is
          return True;
       elsif R.Elem_Kind in An_Association | An_Expression then
          return True;
-      elsif R.Elem_Kind = A_Declaration and then R.Decl_Kind = A_Subtype_Declaration then
+      elsif R.Elem_Kind = A_Declaration
+        and then (R.Decl_Kind = A_Subtype_Declaration
+                  or else (R.Decl_Kind = An_Ordinary_Type_Declaration
+                           and then Node_Valid (R.C2)
+                           and then Get_Node (R.C2).Def_Kind = A_Type_Definition
+                           and then Get_Node (R.C2).Type_Kind = A_Derived_Type_Definition))
+      then
          return True;
       elsif R.Elem_Kind = A_Defining_Name then
          declare
             D : constant Node_Id := Decl_Of_Def_Name (K);
          begin
-            return Node_Valid (D) and then Get_Node (D).Decl_Kind = A_Subtype_Declaration;
+            return Node_Valid (D)
+              and then (Get_Node (D).Decl_Kind = A_Subtype_Declaration
+                        or else (Get_Node (D).Decl_Kind = An_Ordinary_Type_Declaration
+                                 and then Node_Valid (Get_Node (D).C2)
+                                 and then Get_Node (Get_Node (D).C2).Def_Kind = A_Type_Definition
+                                 and then Get_Node (Get_Node (D).C2).Type_Kind = A_Derived_Type_Definition));
          end;
       end if;
       return False;
@@ -1333,6 +1350,48 @@ package body A95_CG_Stmt is
                            end;
                         end if;
                      elsif CK in An_Index_Constraint | A_Discriminant_Constraint then
+                        declare
+                           Items : constant List_Slice := Get_Node (Constr).L1;
+                        begin
+                           for CI in 1 .. List_Length (Items) loop
+                              declare
+                                 Item_N : constant Node_Id := List_Item (Items, CI);
+                              begin
+                                 Add_Frame_Slot (Item_N);
+                                 if Bind_Vars and then Node_Valid (Item_N) and then not Ctx.Vars.Contains (Item_N) then
+                                    declare
+                                       BVI : Var_Info;
+                                    begin
+                                       BVI.Kind          := VK_Local_Alloca;
+                                       BVI.Pir_Type      := To_Unbounded_String ("i64");
+                                       BVI.Align         := 8;
+                                       BVI.Owner_Subp    := Can_Subp;
+                                       BVI.Captured_Slot := Slot_Map.Element (Item_N);
+                                       Ctx.Vars.Include (Item_N, BVI);
+                                       Ctx.Dyn_Sub_Lo.Include (Item_N, To_Unbounded_String ("__captured"));
+                                       Ctx.Dyn_Sub_Hi.Include (Item_N, To_Unbounded_String ("__captured"));
+                                    end;
+                                 end if;
+                              end;
+                           end loop;
+                        end;
+                     end if;
+                  end;
+               elsif Node_Valid (DR.C2)
+                 and then Get_Node (DR.C2).Def_Kind = A_Type_Definition
+                 and then Get_Node (DR.C2).Type_Kind = A_Derived_Type_Definition
+                 and then Node_Valid (Get_Node (DR.C2).C1)
+                 and then Get_Node (Get_Node (DR.C2).C1).Def_Kind = A_Subtype_Indication
+                 and then Node_Valid (Get_Node (Get_Node (DR.C2).C1).C2)
+               then
+                  declare
+                     DDN    : constant Node_Id := First_Def_Name (D);
+                     Par_S  : constant Node_Id := Get_Node (DR.C2).C1;
+                     Constr : constant Node_Id := Get_Node (Par_S).C2;
+                     CK     : constant Constraint_Kinds := Get_Node (Constr).Constraint_Kind;
+                  begin
+                     Add_Frame_Slot (DDN, D);
+                     if CK in An_Index_Constraint | A_Discriminant_Constraint then
                         declare
                            Items : constant List_Slice := Get_Node (Constr).L1;
                         begin

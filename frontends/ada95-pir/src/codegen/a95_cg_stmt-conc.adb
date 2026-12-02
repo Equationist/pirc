@@ -1124,16 +1124,34 @@ package body A95_CG_Stmt.Conc is
          return Pfx;
       end if;
       PR := Get_Node (Pfx);
-      if PR.Elem_Kind /= An_Expression or else PR.Expr_Kind /= An_Identifier
+      if PR.Elem_Kind /= An_Expression
+        or else PR.Expr_Kind not in An_Identifier | A_Selected_Component
         or else Node_Valid (PR.Sem_Def) or else Node_Valid (PR.Sem_Decl)
       then
          return Pfx;
       end if;
+      if PR.Expr_Kind = A_Selected_Component then
+         if not Node_Valid (PR.C2) or else Node_Valid (Get_Node (PR.C2).Sem_Def)
+           or else Node_Valid (Get_Node (PR.C2).Sem_Decl)
+         then
+            return Pfx;
+         end if;
+      end if;
 
       declare
-         Want_Name : constant String := To_Lower (Name_Text (PR.Name));
+         Is_Sel    : constant Boolean := (PR.Expr_Kind = A_Selected_Component);
+         Want_Name : constant String :=
+           To_Lower (Name_Text (if Is_Sel then Get_Node (PR.C2).Name else PR.Name));
+         Pkg_Hint  : constant String :=
+           (if Is_Sel and then Node_Valid (PR.C1)
+              and then Get_Node (PR.C1).Elem_Kind = An_Expression
+              and then Get_Node (PR.C1).Expr_Kind = An_Identifier
+            then To_Lower (Name_Text (Get_Node (PR.C1).Name))
+            else "");
          Best_Key  : Node_Id := Nil_Node_Id;
          Best_Rank : Natural := 0;
+         Best_Subp : Node_Id := Nil_Node_Id;
+         Best_SRk  : Natural := 0;
 
          function Subp_Is_Enclosing (Owner : Node_Id) return Boolean is
             Cur : Node_Id := Ctx.Cur_Subp_Node;
@@ -1170,6 +1188,31 @@ package body A95_CG_Stmt.Conc is
             return Resolve_Task_Decl (T) = Owner_Decl
               or else Resolve_Prot_Decl (T) = Owner_Decl;
          end Type_Matches_Owner;
+
+         function Parent_Matches_Hint (Decl_N : Node_Id) return Boolean is
+            Cur : Node_Id := (if Node_Valid (Decl_N) then Get_Node (Decl_N).Parent else Nil_Node_Id);
+         begin
+            if Pkg_Hint'Length = 0 then
+               return False;
+            end if;
+            for Step in 1 .. 4 loop
+               exit when not Node_Valid (Cur);
+               declare
+                  CR  : constant Node_Rec := Get_Node (Cur);
+                  PDN : constant Node_Id  := First_Def_Name (Cur);
+               begin
+                  if CR.Elem_Kind = A_Declaration
+                    and then CR.Decl_Kind in A_Package_Declaration | A_Package_Body_Declaration
+                    and then Node_Valid (PDN)
+                    and then To_Lower (Name_Text (Get_Node (PDN).Name)) = Pkg_Hint
+                  then
+                     return True;
+                  end if;
+                  Cur := CR.Parent;
+               end;
+            end loop;
+            return False;
+         end Parent_Matches_Hint;
       begin
          for C in Ctx.Vars.Iterate loop
             declare
@@ -1185,6 +1228,8 @@ package body A95_CG_Stmt.Conc is
                if KNm = Want_Name and then Subp_Is_Enclosing (VI.Owner_Subp) then
                   declare
                      Rank : Natural := 1;
+                     KDcl : constant Node_Id :=
+                       (if KR.Elem_Kind = A_Defining_Name then Decl_Of_Def_Name (K) else K);
                   begin
                      if Node_Valid (VI.Owner_Subp) then
                         Rank := Rank + 2;
@@ -1195,6 +1240,9 @@ package body A95_CG_Stmt.Conc is
                      if KR.Elem_Kind = A_Defining_Name then
                         Rank := Rank + 1;
                      end if;
+                     if Parent_Matches_Hint (KDcl) then
+                        Rank := Rank + 8;
+                     end if;
                      if Rank > Best_Rank then
                         Best_Rank := Rank;
                         Best_Key  := K;
@@ -1204,7 +1252,56 @@ package body A95_CG_Stmt.Conc is
             end;
          end loop;
 
-         if Node_Valid (Best_Key) then
+         -- Also search parameterless functions returning the task/protected type
+         -- (e.g. `PROCEDURE FUNC1 RENAMES FUNC.FUNC.Q;` where `FUNC.FUNC` is a function call!)
+         for C in Ctx.Subps.Iterate loop
+            declare
+               K  : constant Node_Id := Subp_Maps.Key (C);
+               SI : constant Subp_Info := Subp_Maps.Element (C);
+            begin
+               if SI.Is_Function and then Node_Valid (SI.Decl_Node)
+                 and then List_Length (Get_Node (SI.Decl_Node).L2) = 0
+                 and then Type_Matches_Owner (SI.Ret_Type)
+                 and then Subp_Is_Enclosing (SI.Parent_Subp)
+               then
+                  declare
+                     DN  : constant Node_Id := First_Def_Name (SI.Decl_Node);
+                     KNm : constant String :=
+                       (if Node_Valid (DN) then To_Lower (Name_Text (Get_Node (DN).Name)) else "");
+                     Rk  : Natural := 4;
+                  begin
+                     if KNm = Want_Name then
+                        if Parent_Matches_Hint (SI.Decl_Node) then
+                           Rk := Rk + 8;
+                        end if;
+                        if Node_Valid (SI.Parent_Subp) then
+                           Rk := Rk + 2;
+                        end if;
+                        if Rk > Best_SRk then
+                           Best_SRk  := Rk;
+                           Best_Subp := K;
+                        end if;
+                     end if;
+                  end;
+               end if;
+            end;
+         end loop;
+
+         if Best_SRk > Best_Rank and then Node_Valid (Best_Subp) then
+            declare
+               SI  : constant Subp_Info := Ctx.Subps.Element (Best_Subp);
+               Def : constant Node_Id := First_Def_Name (SI.Decl_Node);
+               N   : constant Node_Id := New_Node (PR.Unit, An_Expression);
+               NR  : Node_Rec := PR;
+            begin
+               NR.Id       := N;
+               NR.Sem_Def  := (if Node_Valid (Def) then Def else SI.Decl_Node);
+               NR.Sem_Decl := SI.Decl_Node;
+               NR.Sem_Type := SI.Ret_Type;
+               Set_Node (N, NR);
+               return N;
+            end;
+         elsif Node_Valid (Best_Key) then
             declare
                VI  : constant Var_Info := Ctx.Vars.Element (Best_Key);
                Def : constant Node_Id :=

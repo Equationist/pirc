@@ -1337,6 +1337,8 @@ package body A95_Sem is
       S.Subp_Bodies.Clear;
       S.Subunit_Map.Clear;
       S.Pending_Insts.Clear;
+      S.Active_Gen_Insts.Clear;
+      S.Taft_Incomplete.Clear;
       S.Next_Anon_Id    := 1;
 
       -- 1. Create Standard compilation unit and package declaration
@@ -3240,6 +3242,68 @@ package body A95_Sem is
             when others =>
                A95_Sem.Decls.Analyze_Decl (S, Decl, Is_Private => URec.Is_Private_Unit);
          end case;
+
+         -- 5a. RM 10.1.4(4), 8.3(26): Root library units are declared directly in
+         --     Standard; reject collisions / homographs with predefined declarations
+         --     in Standard (while permitting overloadable subprograms with distinct
+         --     profiles, e.g. `procedure False (I : Integer)` per c86001e).
+         if U /= S.Std.Std_Unit
+           and then not Is_Subunit
+           and then not Has_Dot
+           and then not (Is_Lib_Body and then Unit_Valid (Spec_U) and then Spec_U /= U)
+           and then not S.Scopes.Is_Empty
+         then
+            declare
+               Std_Decls : constant Name_Nodes_Maps.Map := S.Scopes.First_Element.Decls;
+               Key       : constant Name_Id := Intern_Lower (Full_Str);
+               Pos       : constant Name_Nodes_Maps.Cursor := Std_Decls.Find (Key);
+               New_Over  : constant Boolean :=
+                 Get_Node (Decl).Decl_Kind in
+                   A_Procedure_Declaration | A_Function_Declaration |
+                   A_Procedure_Body_Declaration | A_Function_Body_Declaration |
+                   A_Procedure_Renaming_Declaration | A_Function_Renaming_Declaration |
+                   A_Procedure_Instantiation | A_Function_Instantiation;
+               Check_D   : constant Node_Id :=
+                 (if Get_Node (Decl).Decl_Kind in
+                    A_Procedure_Instantiation | A_Function_Instantiation
+                    and then Node_Valid (Get_Node (Decl).Sem_Decl)
+                  then Get_Node (Decl).Sem_Decl
+                  else Decl);
+               New_Is_Bool_Zero_Func : constant Boolean :=
+                 Get_Node (Check_D).Decl_Kind in
+                   A_Function_Declaration | A_Function_Body_Declaration |
+                   A_Function_Renaming_Declaration
+                 and then List_Length (Get_Node (Check_D).L2) = 0
+                 and then Node_Valid (Get_Node (Check_D).Sem_Type)
+                 and then Get_Node (Get_Node (Check_D).Sem_Type).Sem_Base_Type =
+                   S.Std.Boolean_Decl;
+            begin
+               if Name_Nodes_Maps.Has_Element (Pos) then
+                  for Existing_Def of Name_Nodes_Maps.Element (Pos) loop
+                     declare
+                        Existing_Decl : constant Node_Id := Decl_Of_Def_Name (Existing_Def);
+                        Existing_Over : constant Boolean :=
+                          Node_Valid (Existing_Decl)
+                          and then Get_Node (Existing_Decl).Decl_Kind in
+                            An_Enumeration_Literal_Specification | A_Function_Declaration;
+                     begin
+                        if not New_Over
+                          or else not Existing_Over
+                          or else (Get_Node (Existing_Decl).Decl_Kind =
+                                     An_Enumeration_Literal_Specification
+                                   and then New_Is_Bool_Zero_Func)
+                        then
+                           Sem_Error
+                             (S, Decl,
+                              "library unit '" & Full_Str
+                              & "' conflicts with predefined declaration in Standard (RM 8.3(26), 10.1.4(4))");
+                           exit;
+                        end if;
+                     end;
+                  end loop;
+               end if;
+            end;
+         end if;
 
          -- 5b. If this subunit completes a generic body stub, register it in Generic_Bodies
          --     and complete any deferred instantiations waiting on it (RM 10.1.3, 12.3).

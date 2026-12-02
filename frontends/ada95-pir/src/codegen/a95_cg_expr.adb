@@ -1047,20 +1047,57 @@ package body A95_CG_Expr is
       if TI.Is_Float then
          declare
             R : constant Node_Rec := Get_Node (Sub_Type);
-            Has_Constraint : Boolean := False;
+            Has_Constraint : Boolean := Ctx.Dyn_Sub_Lo.Contains (Sub_Type);
          begin
-            if Ctx.Sem /= null and then Has_Sem (Sub_Type) then
+            if not Has_Constraint and then Ctx.Sem /= null and then Has_Sem (Sub_Type) then
                declare
                   SI : constant Sem_Info_Rec := Get_Sem (Ctx.Sem.all, Sub_Type);
                begin
                   Has_Constraint := SI.Has_Static_Lo and then SI.Has_Static_Hi;
                end;
             end if;
-            if not Has_Constraint and then R.Decl_Kind = A_Subtype_Declaration
+            if not Has_Constraint and then R.Elem_Kind = A_Definition
+              and then R.Def_Kind = A_Subtype_Indication
+              and then Node_Valid (R.C2)
+            then
+               Has_Constraint := True;
+            elsif not Has_Constraint and then R.Elem_Kind = A_Declaration
+              and then R.Decl_Kind = A_Subtype_Declaration
               and then Node_Valid (R.C2) and then Get_Node (R.C2).Def_Kind = A_Subtype_Indication
               and then Node_Valid (Get_Node (R.C2).C2)
             then
                Has_Constraint := True;
+            elsif not Has_Constraint and then R.Elem_Kind = A_Declaration
+              and then R.Decl_Kind = An_Ordinary_Type_Declaration
+              and then Node_Valid (R.C2) and then Get_Node (R.C2).Def_Kind = A_Type_Definition
+            then
+               declare
+                  TDR : constant Node_Rec := Get_Node (R.C2);
+               begin
+                  if TDR.Type_Kind = A_Floating_Point_Definition and then Node_Valid (TDR.C2) then
+                     Has_Constraint := True;
+                  elsif TDR.Type_Kind = A_Derived_Type_Definition and then Node_Valid (TDR.C1) then
+                     if Get_Node (TDR.C1).Def_Kind = A_Subtype_Indication
+                       and then Node_Valid (Get_Node (TDR.C1).C2)
+                     then
+                        Has_Constraint := True;
+                     else
+                        declare
+                           Par_T : constant Node_Id := Resolve_Mark_Type (TDR.C1);
+                        begin
+                           if Node_Valid (Par_T) and then Par_T /= Sub_Type then
+                              if Ctx.Dyn_Sub_Lo.Contains (Par_T) then
+                                 Has_Constraint := True;
+                              elsif Ctx.Sem /= null and then Has_Sem (Par_T) then
+                                 Has_Constraint :=
+                                   Get_Sem (Ctx.Sem.all, Par_T).Has_Static_Lo
+                                   and then Get_Sem (Ctx.Sem.all, Par_T).Has_Static_Hi;
+                              end if;
+                           end if;
+                        end;
+                     end if;
+                  end if;
+               end;
             end if;
             if not Has_Constraint then
                return;
@@ -2318,12 +2355,65 @@ package body A95_CG_Expr is
                            end;
                         end if;
                         declare
-                           Par_T : constant Node_Id := Resolve_Mark_Type (TDR.C1);
+                           Par_Sub : constant Node_Id := TDR.C1;
                         begin
-                           if Node_Valid (Par_T) and then Par_T /= Full_T then
-                              Emit_Type_Bounds (Ctx, Par_T, Pir_Ty, Low_Reg, High_Reg);
-                              return;
+                           if Node_Valid (Par_Sub)
+                             and then Get_Node (Par_Sub).Def_Kind = A_Subtype_Indication
+                             and then Node_Valid (Get_Node (Par_Sub).C2)
+                           then
+                              declare
+                                 Constr  : constant Node_Id := Get_Node (Par_Sub).C2;
+                                 CK      : constant Asis.Constraint_Kinds := Get_Node (Constr).Constraint_Kind;
+                                 Rng_Con : Node_Id := Nil_Node_Id;
+                              begin
+                                 if CK in A_Simple_Expression_Range | A_Range_Attribute_Reference then
+                                    Rng_Con := Constr;
+                                 elsif CK in A_Digits_Constraint | A_Delta_Constraint
+                                   and then Node_Valid (Get_Node (Constr).C2)
+                                   and then Get_Node (Get_Node (Constr).C2).Constraint_Kind in
+                                     A_Simple_Expression_Range | A_Range_Attribute_Reference
+                                 then
+                                    Rng_Con := Get_Node (Constr).C2;
+                                 end if;
+                                 if Node_Valid (Rng_Con) then
+                                    if TI.Is_Float and then Get_Node (Rng_Con).Constraint_Kind = A_Simple_Expression_Range then
+                                       declare
+                                          Rng   : constant Node_Rec := Get_Node (Rng_Con);
+                                          Par_T : constant Node_Id  := Resolve_Mark_Type (Get_Node (Par_Sub).C1);
+                                          LV    : constant Expr_Val := Emit_Expr (Ctx, Rng.C1, Par_T);
+                                          HV    : constant Expr_Val := Emit_Expr (Ctx, Rng.C2, Par_T);
+                                       begin
+                                          Low_Reg  := To_Unbounded_String
+                                            (Emit_Typed_Scalar_Convert (Ctx, To_String (LV.Reg), LV.Ada_Type, To_String (LV.Pir_Type),
+                                               Par_T, PT, Check_Range => False));
+                                          High_Reg := To_Unbounded_String
+                                            (Emit_Typed_Scalar_Convert (Ctx, To_String (HV.Reg), HV.Ada_Type, To_String (HV.Pir_Type),
+                                               Par_T, PT, Check_Range => False));
+                                          return;
+                                       end;
+                                    else
+                                       declare
+                                          RTy, RLo, RHi : Unbounded_String;
+                                       begin
+                                          Emit_Discrete_Range (Ctx, Rng_Con, RTy, RLo, RHi);
+                                          if Length (RLo) > 0 and then Length (RHi) > 0 then
+                                             Low_Reg  := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (RLo), To_String (RTy), PT, TI.Is_Unsigned));
+                                             High_Reg := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (RHi), To_String (RTy), PT, TI.Is_Unsigned));
+                                             return;
+                                          end if;
+                                       end;
+                                    end if;
+                                 end if;
+                              end;
                            end if;
+                           declare
+                              Par_T : constant Node_Id := Resolve_Mark_Type (Par_Sub);
+                           begin
+                              if Node_Valid (Par_T) and then Par_T /= Full_T then
+                                 Emit_Type_Bounds (Ctx, Par_T, Pir_Ty, Low_Reg, High_Reg);
+                                 return;
+                              end if;
+                           end;
                         end;
 
                      when others =>
@@ -3297,8 +3387,14 @@ package body A95_CG_Expr is
 
                -- Evaluate both operands
                declare
-                  LV  : constant Expr_Val := Emit_Expr (Ctx, E1, Op_T_Hint);
-                  RV  : constant Expr_Val := Emit_Expr (Ctx, E2, (if Op in A_Multiply_Operator | A_Divide_Operator and then HTI.Is_Fixed then Nil_Node_Id else Op_T_Hint));
+                  Is_Fix_MulDiv : constant Boolean :=
+                    Op in A_Multiply_Operator | A_Divide_Operator and then HTI.Is_Fixed;
+                  T1_Int : constant Boolean :=
+                    Node_Valid (T1) and then (Is_Integer (T1) or else Is_Universal_Int (Ctx.Sem.all, T1));
+                  T2_Int : constant Boolean :=
+                    Node_Valid (T2) and then (Is_Integer (T2) or else Is_Universal_Int (Ctx.Sem.all, T2));
+                  LV  : constant Expr_Val := Emit_Expr (Ctx, E1, (if Is_Fix_MulDiv and then T1_Int then Nil_Node_Id else Op_T_Hint));
+                  RV  : constant Expr_Val := Emit_Expr (Ctx, E2, (if Is_Fix_MulDiv and then T2_Int then Nil_Node_Id else Op_T_Hint));
                   LTI : constant Type_Info := Get_Type_Info (Ctx, LV.Ada_Type);
                   RTI : constant Type_Info := Get_Type_Info (Ctx, RV.Ada_Type);
                begin
@@ -6169,7 +6265,23 @@ package body A95_CG_Expr is
                      end loop;
                   end;
                end if;
-               Res          := V;
+               Res := V;
+               if QTI.Kind = TK_Unconstrained_Array
+                 and then V.Kind in EK_Addr | EK_Slice
+                 and then Length (Res.First_Regs (1)) = 0
+               then
+                  declare
+                     ND : constant Positive :=
+                       (if V.NDims > 0 then V.NDims
+                        elsif QTI.NDims > 0 then QTI.NDims
+                        else 1);
+                  begin
+                     Res.NDims := ND;
+                     for D in 1 .. ND loop
+                        A95_CG_Expr.Arrays.Get_Array_Dim_Bounds (Ctx, V, D, Res.First_Regs (D), Res.Last_Regs (D));
+                     end loop;
+                  end;
+               end if;
                Res.Ada_Type := QT;
                return Res;
             end;

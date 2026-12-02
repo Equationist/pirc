@@ -837,6 +837,155 @@ package body A95_CG_Expr.Composite is
       return Nil_Node_Id;
    end Component_Subtype_Indication;
 
+   -- RM 3.7.2(3), 4.3.1(17): Check compatibility of a discriminant-dependent
+   -- constrained access component subtype (e.g. `AP : Small_Arr_Ptr (1 .. N)`,
+   -- `IP : Inner_Ptr (M => N)`) against the designated type's index/discriminant
+   -- subtype even when the component value is null!
+   -- Caller must have the enclosing record's discriminants bound in Ctx.Vars.
+   procedure Emit_Check_Access_Comp_Compat
+     (Ctx  : in out Context;
+      Comp : Comp_Entry)
+   is
+      Comp_Sub : Node_Id;
+      Constr   : Node_Id;
+      CK       : Asis.Constraint_Kinds;
+      Des_T    : Node_Id;
+   begin
+      if not Ctx.Enable_Checks or else Is_Terminated (Ctx.E)
+        or else not Node_Valid (Comp.Comp_Type)
+        or else not Is_Access (Comp.Comp_Type)
+      then
+         return;
+      end if;
+      Comp_Sub := Component_Subtype_Indication (Comp);
+      if not Node_Valid (Comp_Sub) then
+         return;
+      end if;
+      Constr := Get_Node (Comp_Sub).C2;
+      if not Node_Valid (Constr) then
+         return;
+      end if;
+      CK    := Get_Node (Constr).Constraint_Kind;
+      Des_T := Designated_Type (Comp.Comp_Type);
+      if not Node_Valid (Des_T) then
+         return;
+      end if;
+
+      if CK = An_Index_Constraint then
+         declare
+            CR : constant Node_Rec := Get_Node (Constr);
+            ND : constant Natural  := Natural'Min (Max_Array_Dims, List_Length (CR.L1));
+         begin
+            for D in 1 .. ND loop
+               declare
+                  Rng_N : constant Node_Id := List_Item (CR.L1, D);
+               begin
+                  if not Ctx.Vars.Contains (Rng_N) then
+                     declare
+                        Idx_T : constant Node_Id := Array_Index_Type (Des_T, D);
+                        Is_U  : constant Boolean :=
+                          (Node_Valid (Idx_T) and then Get_Type_Info (Ctx, Idx_T).Is_Unsigned
+                           and then not Get_Type_Info (Ctx, Idx_T).Has_Enum_Rep);
+                        RPir, RLo, RHi : Unbounded_String;
+                     begin
+                        Emit_Discrete_Range (Ctx, Rng_N, RPir, RLo, RHi);
+                        if Node_Valid (Idx_T) and then Length (RLo) > 0 and then Length (RHi) > 0 then
+                           declare
+                              L64      : constant String := Emit_Widen_To_I64 (Ctx, To_String (RLo), To_String (RPir), Is_U);
+                              H64      : constant String := Emit_Widen_To_I64 (Ctx, To_String (RHi), To_String (RPir), Is_U);
+                              Non_Null : constant String := Next_Reg (Ctx.E, "acnn");
+                              Chk_L    : constant String := Next_Label (Ctx.E, "acc_ck");
+                              Dn_L     : constant String := Next_Label (Ctx.E, "acc_ok");
+                           begin
+                              if Is_U then
+                                 Emit_Inst (Ctx.E, Non_Null & " = cmp_le_u.i64 " & L64 & ", " & H64);
+                              else
+                                 Emit_Inst (Ctx.E, Non_Null & " = cmp_le_s.i64 " & L64 & ", " & H64);
+                              end if;
+                              Emit_Term (Ctx.E, "br " & Non_Null & ", " & Chk_L & ", " & Dn_L);
+                              Emit_Label (Ctx.E, Chk_L);
+                              Emit_Range_Check (Ctx, To_String (RLo), To_String (RPir), Idx_T);
+                              Emit_Range_Check (Ctx, To_String (RHi), To_String (RPir), Idx_T);
+                              Emit_Term (Ctx.E, "jmp " & Dn_L);
+                              Emit_Label (Ctx.E, Dn_L);
+                           end;
+                        end if;
+                     end;
+                  end if;
+               end;
+            end loop;
+         end;
+      elsif CK = A_Discriminant_Constraint then
+         declare
+            CR     : constant Node_Rec := Get_Node (Constr);
+            Comps  : Comp_Vecs.Vector;
+            DComps : Comp_Vecs.Vector;
+         begin
+            Collect_Record_Components (Ctx, Des_T, Comps);
+            for C of Comps loop
+               if C.Is_Disc then
+                  DComps.Append (C);
+               end if;
+            end loop;
+
+            for K in 1 .. List_Length (CR.L1) loop
+               declare
+                  Assoc_N : constant Node_Id := List_Item (CR.L1, K);
+               begin
+                  if not Ctx.Vars.Contains (Assoc_N) then
+                     declare
+                        AR     : constant Node_Rec := Get_Node (Assoc_N);
+                        Expr_N : constant Node_Id  :=
+                          (if AR.Elem_Kind = An_Association then AR.C2 else Assoc_N);
+                        D_Idx  : Natural := 0;
+                     begin
+                        if AR.Elem_Kind = An_Association
+                          and then (List_Length (AR.L1) >= 1 or else Node_Valid (AR.C1))
+                        then
+                           declare
+                              Sel_N : constant Node_Id :=
+                                (if List_Length (AR.L1) >= 1 then List_Item (AR.L1, 1) else AR.C1);
+                              Want  : constant String := To_Lower (Name_Text (Get_Node (Sel_N).Name));
+                           begin
+                              for DI in 1 .. Natural (DComps.Length) loop
+                                 if Node_Valid (DComps.Element (DI).Def_Node)
+                                   and then To_Lower (Name_Text (Get_Node (DComps.Element (DI).Def_Node).Name)) = Want
+                                 then
+                                    D_Idx := DI;
+                                    exit;
+                                 end if;
+                              end loop;
+                           end;
+                        elsif K <= Natural (DComps.Length) then
+                           D_Idx := K;
+                        end if;
+
+                        if D_Idx > 0 then
+                           declare
+                              D_Type : constant Node_Id   := DComps.Element (D_Idx).Comp_Type;
+                              DTI    : constant Type_Info := Get_Type_Info (Ctx, D_Type);
+                              EV     : constant Expr_Val  := Emit_Expr (Ctx, Expr_N, D_Type);
+                              Unused : constant String    := Emit_Typed_Scalar_Convert
+                                (Ctx         => Ctx,
+                                 Val_Reg     => To_String (EV.Reg),
+                                 Src_Type    => EV.Ada_Type,
+                                 Src_Pir     => To_String (EV.Pir_Type),
+                                 Dst_Type    => D_Type,
+                                 Dst_Pir     => To_String (DTI.Pir_Type),
+                                 Check_Range => True);
+                              pragma Unreferenced (Unused);
+                           begin
+                              null;
+                           end;
+                        end if;
+                     end;
+                  end if;
+               end;
+            end loop;
+         end;
+      end if;
+   end Emit_Check_Access_Comp_Compat;
+
    procedure Store_Expr_Into_Component
      (Ctx       : in out Context;
       Rec_Ptr   : String;
@@ -2079,34 +2228,46 @@ package body A95_CG_Expr.Composite is
                               end if;
                            end loop;
 
-                           if CR.Constraint_Kind = An_Index_Constraint then
+                            if CR.Constraint_Kind = An_Index_Constraint then
                               declare
                                  ND : constant Natural := Natural'Min (Max_Array_Dims, List_Length (CR.L1));
                               begin
                                  Res.NDims := ND;
                                  for D in 1 .. ND loop
                                     declare
-                                       Rng_N   : constant Node_Id := List_Item (CR.L1, D);
-                                       RPir    : Unbounded_String;
-                                       RLo     : Unbounded_String;
-                                       RHi     : Unbounded_String;
-                                       Des_T   : constant Node_Id := Designated_Type (Comp_Type);
-                                       Idx_T   : constant Node_Id :=
-                                         (if Node_Valid (Des_T) then Array_Index_Type (Des_T, D) else Nil_Node_Id);
-                                       Idx_Uns : constant Boolean :=
-                                         (Node_Valid (Idx_T) and then Get_Type_Info (Ctx, Idx_T).Is_Unsigned
-                                          and then not Get_Type_Info (Ctx, Idx_T).Has_Enum_Rep);
+                                       Rng_N : constant Node_Id := List_Item (CR.L1, D);
                                     begin
-                                       Emit_Discrete_Range (Ctx, Rng_N, RPir, RLo, RHi);
-                                       if Length (RLo) > 0 and then Length (RHi) > 0 then
+                                       -- Non-discriminant constraints frozen at type elaboration live in Ctx.Vars:
+                                       -- NEVER re-evaluate them on component selection (RM 3.8(10))!
+                                       if Ctx.Vars.Contains (Rng_N) then
+                                          if Ctx.Dyn_Sub_Lo.Contains (Rng_N) and then Ctx.Dyn_Sub_Hi.Contains (Rng_N) then
+                                             Res.First_Regs (D) := Ctx.Dyn_Sub_Lo.Element (Rng_N);
+                                             Res.Last_Regs (D)  := Ctx.Dyn_Sub_Hi.Element (Rng_N);
+                                          end if;
+                                       else
                                           declare
-                                             L64 : constant String := Emit_Widen_To_I64 (Ctx, To_String (RLo), To_String (RPir), Idx_Uns);
-                                             H64 : constant String := Emit_Widen_To_I64 (Ctx, To_String (RHi), To_String (RPir), Idx_Uns);
+                                             RPir    : Unbounded_String;
+                                             RLo     : Unbounded_String;
+                                             RHi     : Unbounded_String;
+                                             Des_T   : constant Node_Id := Designated_Type (Comp_Type);
+                                             Idx_T   : constant Node_Id :=
+                                               (if Node_Valid (Des_T) then Array_Index_Type (Des_T, D) else Nil_Node_Id);
+                                             Idx_Uns : constant Boolean :=
+                                               (Node_Valid (Idx_T) and then Get_Type_Info (Ctx, Idx_T).Is_Unsigned
+                                                and then not Get_Type_Info (Ctx, Idx_T).Has_Enum_Rep);
                                           begin
-                                             Res.First_Regs (D) := To_Unbounded_String (L64);
-                                             Res.Last_Regs (D)  := To_Unbounded_String (H64);
-                                             Ctx.Dyn_Sub_Lo.Include (Rng_N, To_Unbounded_String (L64));
-                                             Ctx.Dyn_Sub_Hi.Include (Rng_N, To_Unbounded_String (H64));
+                                             Emit_Discrete_Range (Ctx, Rng_N, RPir, RLo, RHi);
+                                             if Length (RLo) > 0 and then Length (RHi) > 0 then
+                                                declare
+                                                   L64 : constant String := Emit_Widen_To_I64 (Ctx, To_String (RLo), To_String (RPir), Idx_Uns);
+                                                   H64 : constant String := Emit_Widen_To_I64 (Ctx, To_String (RHi), To_String (RPir), Idx_Uns);
+                                                begin
+                                                   Res.First_Regs (D) := To_Unbounded_String (L64);
+                                                   Res.Last_Regs (D)  := To_Unbounded_String (H64);
+                                                   Ctx.Dyn_Sub_Lo.Include (Rng_N, To_Unbounded_String (L64));
+                                                   Ctx.Dyn_Sub_Hi.Include (Rng_N, To_Unbounded_String (H64));
+                                                end;
+                                             end if;
                                           end;
                                        end if;
                                     end;
@@ -2120,16 +2281,25 @@ package body A95_CG_Expr.Composite is
                                  for D in 1 .. ND loop
                                     declare
                                        Assoc_N : constant Node_Id  := List_Item (CR.L1, D);
-                                       AR      : constant Node_Rec := Get_Node (Assoc_N);
-                                       Expr_N  : constant Node_Id  :=
-                                         (if AR.Elem_Kind = An_Association then AR.C2 else Assoc_N);
-                                       EV      : constant Expr_Val := Emit_Expr (Ctx, Expr_N);
-                                       ETI     : constant Type_Info := Get_Type_Info (Ctx, EV.Ada_Type);
-                                       V64     : constant String   :=
-                                         Emit_Widen_To_I64 (Ctx, To_String (EV.Reg), To_String (EV.Pir_Type), ETI.Is_Unsigned);
                                     begin
-                                       Res.First_Regs (D) := To_Unbounded_String (V64);
-                                       Ctx.Dyn_Sub_Lo.Include (Assoc_N, To_Unbounded_String (V64));
+                                       if Ctx.Vars.Contains (Assoc_N) then
+                                          if Ctx.Dyn_Sub_Lo.Contains (Assoc_N) then
+                                             Res.First_Regs (D) := Ctx.Dyn_Sub_Lo.Element (Assoc_N);
+                                          end if;
+                                       else
+                                          declare
+                                             AR     : constant Node_Rec := Get_Node (Assoc_N);
+                                             Expr_N : constant Node_Id  :=
+                                               (if AR.Elem_Kind = An_Association then AR.C2 else Assoc_N);
+                                             EV     : constant Expr_Val := Emit_Expr (Ctx, Expr_N);
+                                             ETI    : constant Type_Info := Get_Type_Info (Ctx, EV.Ada_Type);
+                                             V64    : constant String   :=
+                                               Emit_Widen_To_I64 (Ctx, To_String (EV.Reg), To_String (EV.Pir_Type), ETI.Is_Unsigned);
+                                          begin
+                                             Res.First_Regs (D) := To_Unbounded_String (V64);
+                                             Ctx.Dyn_Sub_Lo.Include (Assoc_N, To_Unbounded_String (V64));
+                                          end;
+                                       end if;
                                     end;
                                  end loop;
                               end;
@@ -2534,6 +2704,80 @@ package body A95_CG_Expr.Composite is
       Collect_Record_Components (Ctx, Rec_T, Comps);
       Populate_Record_Assocs (Ctx, Tmp_Ptr, Rec_T, Rec.L1, Comps, Comps);
 
+      -- RM 4.3.1(17), 3.7.2(3): Check discriminant-dependent constrained access
+      -- component subtype compatibility even when aggregate supplies null!
+      if Ctx.Enable_Checks and then not Is_Terminated (Ctx.E) then
+         declare
+            Has_Disc_Acc : Boolean := False;
+         begin
+            for C of Comps loop
+               if not C.Is_Disc and then not C.In_Variant
+                 and then Node_Valid (C.Comp_Type) and then Is_Access (C.Comp_Type)
+                 and then Node_Valid (Component_Subtype_Indication (C))
+               then
+                  Has_Disc_Acc := True;
+                  exit;
+               end if;
+            end loop;
+            if Has_Disc_Acc then
+               declare
+                  type Saved_D_Rec is record
+                     Key      : Node_Id := Nil_Node_Id;
+                     Had_Prev : Boolean := False;
+                     Prev_Val : Var_Info;
+                  end record;
+                  package Saved_D_Vecs is new Ada.Containers.Vectors (Positive, Saved_D_Rec);
+                  Saved_D : Saved_D_Vecs.Vector;
+               begin
+                  for C of Comps loop
+                     if C.Is_Disc and then Node_Valid (C.Def_Node) then
+                        declare
+                           DF  : Boolean;
+                           DFE : Field_Entry;
+                        begin
+                           Lookup_Field (Ctx, Rec_T, C.Def_Node, DF, DFE);
+                           if DF then
+                              declare
+                                 DTI  : constant Type_Info := Get_Type_Info (Ctx, C.Comp_Type);
+                                 DP   : constant String    := Emit_Field_Addr (Ctx, Tmp_Ptr, DFE.Byte_Offset);
+                                 ValR : constant String    := Emit_Load_Scalar_Field (Ctx, DP, DFE, DTI, C.Comp_Type);
+                                 VI   : Var_Info;
+                                 SE   : Saved_D_Rec;
+                              begin
+                                 VI.Kind     := VK_Param_Val;
+                                 VI.Pir_Name := To_Unbounded_String (ValR);
+                                 VI.Pir_Type := DTI.Pir_Type;
+                                 VI.Ada_Type := C.Comp_Type;
+                                 VI.Align    := Safe_Align (DTI.Align);
+                                 SE.Key      := C.Def_Node;
+                                 if Ctx.Vars.Contains (C.Def_Node) then
+                                    SE.Had_Prev := True;
+                                    SE.Prev_Val := Ctx.Vars.Element (C.Def_Node);
+                                 end if;
+                                 Saved_D.Append (SE);
+                                 Ctx.Vars.Include (C.Def_Node, VI);
+                              end;
+                           end if;
+                        end;
+                     end if;
+                  end loop;
+                  for C of Comps loop
+                     if not C.Is_Disc and then not C.In_Variant then
+                        Emit_Check_Access_Comp_Compat (Ctx, C);
+                     end if;
+                  end loop;
+                  for SE of Saved_D loop
+                     if SE.Had_Prev then
+                        Ctx.Vars.Include (SE.Key, SE.Prev_Val);
+                     else
+                        Ctx.Vars.Exclude (SE.Key);
+                     end if;
+                  end loop;
+               end;
+            end if;
+         end;
+      end if;
+
       Res.Kind     := EK_Addr;
       Res.Reg      := To_Unbounded_String (Tmp_Ptr);
       Res.Pir_Type := To_Unbounded_String ("ptr");
@@ -2637,6 +2881,33 @@ package body A95_CG_Expr.Composite is
                   or else (Is_Unconstrained (Des_T) and then Is_Array (Des_T)));
       Res      : Expr_Val;
 
+      -- RM 9.3(2)-(3): Temporarily bind Ctx.Cur_Master_Reg to the master of
+      -- the access type Acc_T (NOT the enclosing subprogram/block executing `new`).
+      procedure Enter_Acc_Master (Saved : out Unbounded_String) is
+         Acc_Decl : constant Node_Id :=
+           (if Node_Valid (Acc_T) then Full_Type_Decl (Base_Type_Decl (Acc_T)) else Nil_Node_Id);
+      begin
+         Saved := Ctx.Cur_Master_Reg;
+         if Node_Valid (Acc_Decl) and then Ctx.Vars.Contains (Acc_Decl)
+           and then Ctx.Vars.Element (Acc_Decl).Kind = VK_Global_Ptr
+         then
+            declare
+               MSym : constant String := To_String (Ctx.Vars.Element (Acc_Decl).Pir_Name);
+               MA   : constant String := Next_Reg (Ctx.E, "ama");
+               MV   : constant String := Next_Reg (Ctx.E, "amv");
+            begin
+               if MSym'Length > 0 then
+                  Emit_Inst (Ctx.E, MA & " = addr " & MSym);
+                  Emit_Inst (Ctx.E, MV & " = load.ptr " & MA & ", align 8");
+                  Ctx.Cur_Master_Reg := To_Unbounded_String (MV);
+               end if;
+            end;
+         elsif Node_Valid (Acc_Decl) and then Is_Access_To_Object (Acc_Decl) then
+            -- Library-level access type: tasks depend on the environment master
+            Ctx.Cur_Master_Reg := Null_Unbounded_String;
+         end if;
+      end Enter_Acc_Master;
+
       procedure Emit_Default_Init_Array_Loop
         (Base_Ptr     : String;
          Tot_Elems    : String;
@@ -2707,7 +2978,10 @@ package body A95_CG_Expr.Composite is
 
             declare
                Alloc_TI : constant Type_Info := Get_Type_Info (Ctx, Alloc_T);
-               Init_Val : constant Expr_Val  := Emit_Expr (Ctx, QR.C2, Alloc_T);
+               Init_Val : constant Expr_Val  :=
+                 (if QR.Elem_Kind = An_Expression and then QR.Expr_Kind = A_Qualified_Expression
+                  then Emit_Expr (Ctx, Qual, Alloc_T)
+                  else Emit_Expr (Ctx, QR.C2, Alloc_T));
             begin
                if Des_Is_Uncon_Arr or else Alloc_TI.Kind = TK_Unconstrained_Array then
                   -- Heap-allocate array data + pack @__ada_arr_desc
@@ -2915,8 +3189,14 @@ package body A95_CG_Expr.Composite is
                      Emit_Inst (Ctx.E, Alloc_Sz & " = max_s.i64 " & To_String (Tot_B) & ", 1");
                      Emit_Call_Or_Invoke (Ctx, "@__ada_alloc_aligned", Alloc_Sz & ", " & Img (Elem_Al), "ptr", Data_Ptr);
                      Emit_Guarded_Memset_Zero (Ctx, To_String (Data_Ptr), To_String (Tot_B), Elem_Al);
-                     Emit_Default_Init_Array_Loop
-                       (To_String (Data_Ptr), To_String (Tot_E), Elem_T, Elem_TI, Act_Tasks => True, Skip_Fin_Reg => True);
+                     declare
+                        Saved_M : Unbounded_String;
+                     begin
+                        Enter_Acc_Master (Saved_M);
+                        Emit_Default_Init_Array_Loop
+                          (To_String (Data_Ptr), To_String (Tot_E), Elem_T, Elem_TI, Act_Tasks => True, Skip_Fin_Reg => True);
+                        Ctx.Cur_Master_Reg := Saved_M;
+                     end;
 
                      if Des_Is_Uncon_Arr then
                         declare
@@ -2942,10 +3222,14 @@ package body A95_CG_Expr.Composite is
                elsif Alloc_TI.Kind = TK_Task or else Is_Task_Type (Alloc_T) then
                   declare
                      Heap_Ptr : Unbounded_String;
-                     TH       : constant String := A95_CG_Stmt.Conc.Emit_Create_Task (Ctx, Alloc_T, Activate_Now => True);
+                     Saved_M  : Unbounded_String;
+                     TH       : Unbounded_String;
                   begin
+                     Enter_Acc_Master (Saved_M);
+                     TH := To_Unbounded_String (A95_CG_Stmt.Conc.Emit_Create_Task (Ctx, Alloc_T, Activate_Now => True));
+                     Ctx.Cur_Master_Reg := Saved_M;
                      Emit_Call_Or_Invoke (Ctx, "@__ada_alloc_aligned", "8, 8", "ptr", Heap_Ptr);
-                     Emit_Inst (Ctx.E, "store.ptr " & TH & ", " & To_String (Heap_Ptr) & ", align 8");
+                     Emit_Inst (Ctx.E, "store.ptr " & To_String (TH) & ", " & To_String (Heap_Ptr) & ", align 8");
                      Res.Reg := Heap_Ptr;
                      return Res;
                   end;
@@ -3156,13 +3440,19 @@ package body A95_CG_Expr.Composite is
                      end if;
 
                      if Alloc_TI.Kind /= TK_Scalar then
-                        Emit_Default_Init_Impl
-                          (Ctx            => Ctx,
-                           Dst_Ptr        => To_String (Heap_Ptr),
-                           Dst_Type       => Alloc_T,
-                           Activate_Tasks => True,
-                           Skip_Fin_Reg   => True,
-                           Skip_Discs     => Has_DC);
+                        declare
+                           Saved_M : Unbounded_String;
+                        begin
+                           Enter_Acc_Master (Saved_M);
+                           Emit_Default_Init_Impl
+                             (Ctx            => Ctx,
+                              Dst_Ptr        => To_String (Heap_Ptr),
+                              Dst_Type       => Alloc_T,
+                              Activate_Tasks => True,
+                              Skip_Fin_Reg   => True,
+                              Skip_Discs     => Has_DC);
+                           Ctx.Cur_Master_Reg := Saved_M;
+                        end;
                      end if;
 
                      if Has_Controlled_Parts (Ctx, Alloc_T) then
@@ -3337,6 +3627,29 @@ package body A95_CG_Expr.Composite is
                            Emit_Discrete_Range (Ctx, Rng, Pir_T, Lo_R, Hi_R);
                            Firsts (D) := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Lo_R), To_String (Pir_T), Is_U));
                            Lasts (D)  := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Hi_R), To_String (Pir_T), Is_U));
+                           -- RM 3.7.2(3), 3.6.1(7): Non-null discriminant-dependent array component
+                           -- bounds must belong to the array's index subtype!
+                           if Ctx.Enable_Checks and then Node_Valid (Idx_T)
+                             and then Length (Lo_R) > 0 and then Length (Hi_R) > 0
+                           then
+                              declare
+                                 Non_Null : constant String := Next_Reg (Ctx.E, "cdann");
+                                 Chk_L    : constant String := Next_Label (Ctx.E, "cda_ck");
+                                 Dn_L     : constant String := Next_Label (Ctx.E, "cda_ok");
+                              begin
+                                 if Is_U then
+                                    Emit_Inst (Ctx.E, Non_Null & " = cmp_le_u.i64 " & To_String (Firsts (D)) & ", " & To_String (Lasts (D)));
+                                 else
+                                    Emit_Inst (Ctx.E, Non_Null & " = cmp_le_s.i64 " & To_String (Firsts (D)) & ", " & To_String (Lasts (D)));
+                                 end if;
+                                 Emit_Term (Ctx.E, "br " & Non_Null & ", " & Chk_L & ", " & Dn_L);
+                                 Emit_Label (Ctx.E, Chk_L);
+                                 Emit_Range_Check (Ctx, To_String (Lo_R), To_String (Pir_T), Idx_T);
+                                 Emit_Range_Check (Ctx, To_String (Hi_R), To_String (Pir_T), Idx_T);
+                                 Emit_Term (Ctx.E, "jmp " & Dn_L);
+                                 Emit_Label (Ctx.E, Dn_L);
+                              end;
+                           end if;
                         end;
                      else
                         declare
@@ -3386,6 +3699,9 @@ package body A95_CG_Expr.Composite is
             procedure Init_Single_Comp (C : Comp_Entry) is
                Comp_TI : constant Type_Info := Get_Type_Info (Ctx, C.Comp_Type);
             begin
+               if not C.Is_Disc then
+                  Emit_Check_Access_Comp_Compat (Ctx, C);
+               end if;
                if Node_Valid (C.Default_Expr) then
                   Store_Expr_Into_Component (Ctx, Dst_Ptr, Dst_Type, C, C.Default_Expr);
                elsif Comp_TI.Kind = TK_Unconstrained_Array

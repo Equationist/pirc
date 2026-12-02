@@ -1017,6 +1017,7 @@ package body A95_Parser.Stmts is
      (P     : in out Parse_State;
       Stmts : out Asis.Store.Node_Vecs.Vector)
    is
+      Real_Count : Natural := 0;
    begin
       Stmts.Clear;
       while not Is_Statement_Terminator (Cur_Kind (P)) loop
@@ -1027,6 +1028,7 @@ package body A95_Parser.Stmts is
             if Cur_Kind (P) = Tok_Pragma then
                Item := Parse_Pragma (P);
             else
+               Real_Count := Real_Count + 1;
                Item := Parse_Statement (P);
             end if;
 
@@ -1040,6 +1042,12 @@ package body A95_Parser.Stmts is
             end if;
          end;
       end loop;
+
+      -- RM 5.1(2): sequence_of_statements ::= statement {statement}
+      -- A pragma is not a statement; at least one real statement is required.
+      if Real_Count = 0 then
+         Error_Cur (P, "expected at least one statement");
+      end if;
    end Parse_Statements;
 
    function Parse_Statement (P : in out Parse_State) return Node_Id is
@@ -1160,6 +1168,7 @@ package body A95_Parser.Stmts is
      (P        : in out Parse_State;
       Handlers : out Asis.Store.Node_Vecs.Vector)
    is
+      Has_Handler : Boolean := False;
    begin
       Handlers.Clear;
 
@@ -1175,6 +1184,7 @@ package body A95_Parser.Stmts is
       end loop;
 
       while Cur_Kind (P) = Tok_When loop
+         Has_Handler := True;
          declare
             H_Start      : constant Source_Span := Cur (P).Span;
             Choice_Param : Node_Id := Nil_Node_Id;
@@ -1245,6 +1255,11 @@ package body A95_Parser.Stmts is
             Handlers.Append (Handler_Id);
          end;
       end loop;
+
+      -- RM 11.2(2): exception exception_handler {exception_handler}
+      if not Has_Handler then
+         Error_Cur (P, "expected at least one 'when' exception handler");
+      end if;
    end Parse_Exception_Handlers;
 
    function Parse_Rep_Clause (P : in out Parse_State) return Node_Id is
