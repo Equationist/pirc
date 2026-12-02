@@ -1,0 +1,128 @@
+-- B392010.A
+--
+--                             Grant of Unlimited Rights
+--
+--     Under contracts F33600-87-D-0337, F33600-84-D-0280, MDA903-79-C-0687 and
+--     F08630-91-C-0015, the U.S. Government obtained unlimited rights in the
+--     software and documentation contained herein.  Unlimited rights are
+--     defined in DFAR 252.227-7013(a)(19).  By making this public release,
+--     the Government intends to confer upon all recipients unlimited rights
+--     equal to those held by the Government.  These rights include rights to
+--     use, duplicate, release or disclose the released technical data and
+--     computer software in whole or in part, in any manner and for any purpose
+--     whatsoever, and to have or permit others to do so.
+--
+--                                    DISCLAIMER
+--
+--     ALL MATERIALS OR INFORMATION HEREIN RELEASED, MADE AVAILABLE OR
+--     DISCLOSED ARE AS IS.  THE GOVERNMENT MAKES NO EXPRESS OR IMPLIED
+--     WARRANTY AS TO ANY MATTER WHATSOVER, INCLUDING THE CONDITIONS OF THE
+--     SOFTWARE, DOCUMENTATION OR OTHER INFORMATION RELEASED, MADE AVAILABLE
+--     OR DISCLOSED, OR THE OWNERSHIP, MERCHANTABILITY, OR FITNESS FOR A
+--     PARTICULAR PURPOSE OF SAID MATERIAL.
+--*
+--
+-- OBJECTIVE
+--     Check that a primitive operation of two tagged types is
+--     illegal, even when the types are not known to be tagged at the
+--     place where the operation is declared. This was confirmed by
+--     AI-00183.
+--
+-- TEST DESCRIPTION
+--     We first try the obvious case where the types *are* known to be tagged.
+--     Then we try a case of private types, which turn out to be tagged.
+--     Finally, we try a case of stt-incomplete types which turn out to be
+--     tagged when completed in the package body.
+--
+-- CHANGE HISTORY:
+--      29 JUN 1999   RAD   Initial Version
+--      21 SEP 1999   RLB   Repaired as suggested by RAD.
+--
+-- PASS/FAIL CRITERIA:
+--      The errors marked "ERROR:" in B392010_1.P0 and B392010_1.P1 must be
+--      detected. In addition, either the specification or body of B392010_1.P2
+--      must be rejected.
+--
+--!
+
+package B392010_1 is
+end B392010_1;
+
+package B392010_1.P0 is
+    type T1 is tagged null record;
+    type T2 is tagged null record;
+    procedure Primitive_Proc (X1 : T1; X2 : T2); -- ERROR:
+        -- Violates 3.9.2(12).
+    function Primitive_Func (X1 : T1) return T2; -- ERROR:
+        -- Violates 3.9.2(12).
+end B392010_1.P0;
+
+package body B392010_1.P0 is -- OPTIONAL ERROR:
+
+    procedure Primitive_Proc (X1 : T1; X2 : T2) is
+    begin
+        null;
+    end Primitive_Proc;
+
+    function Primitive_Func (X1 : T1) return T2 is
+    begin
+        return Primitive_Func(X1);
+    end Primitive_Func;
+
+end B392010_1.P0;
+
+package B392010_1.P1 is
+    type T1 is private;
+    type T2 is private;
+    procedure Primitive_Proc (X1 : T1; X2 : T2); -- ERROR:
+        -- Violates 3.9.2(12).
+    function Primitive_Func (X1 : T1) return T2; -- ERROR:
+        -- Violates 3.9.2(12).
+private
+    type T1 is tagged null record;
+    type T2 is tagged null record;
+end B392010_1.P1;
+
+package body B392010_1.P1 is -- OPTIONAL ERROR:
+
+    procedure Primitive_Proc (X1 : T1; X2 : T2) is
+    begin
+        null;
+    end Primitive_Proc;
+
+    function Primitive_Func (X1 : T1) return T2 is
+    begin
+        return Primitive_Func(X1);
+    end Primitive_Func;
+
+end B392010_1.P1;
+
+package B392010_1.P2 is
+private
+    type T1;
+    type T2;
+    procedure Primitive_Proc (X1 : access T1; X2 : access T2); -- ERROR:
+        -- Violates 3.9.2(12). NOTE: This error may be detected in the body.
+
+    -- Note that a similar function case cannot be created, because there is
+    -- no "access" result type (that is, "return access T2" is not legal Ada 95).
+end B392010_1.P2;
+
+package body B392010_1.P2 is -- OPTIONAL ERROR: (But see note above)
+
+    procedure Primitive_Proc (X1 : access T1; X2 : access T2) is
+    begin
+        null;
+    end Primitive_Proc;
+
+    type T1 is tagged null record;
+    type T2 is tagged null record;
+end B392010_1.P2;
+
+with B392010_1.P0; -- OPTIONAL ERROR:
+with B392010_1.P1; -- OPTIONAL ERROR:
+with B392010_1.P2; -- OPTIONAL ERROR:
+procedure B392010 is
+begin
+    null;
+end B392010;

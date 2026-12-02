@@ -378,11 +378,21 @@ package body A95_Parser.Decls is
                                 and then To_Lower (Name_Text (Peek (P, Off + 1).Text)) = "range")
                      then
                         Has_Range := True;
+                     elsif Peek_Kind (P, Off + 1) = Tok_Ident
+                       and then (To_Lower (Name_Text (Peek (P, Off + 1).Text)) = "base"
+                                 or else To_Lower (Name_Text (Peek (P, Off + 1).Text)) = "class")
+                     then
+                        -- Subtype mark attributes ('Base, 'Class) are not value expressions
+                        null;
+                     else
+                        -- Any other attribute reference ('First, 'Last, 'Length, 'Access, etc.)
+                        -- or qualified expression is a value expression, not a subtype mark
+                        Has_Expr_Tok := True;
                      end if;
-                  when Tok_Arrow | Tok_Bar =>
+                  when Tok_Arrow | Tok_Bar | Tok_In =>
                      Has_Disc_Tok := True;
                   when Tok_Int_Lit | Tok_Real_Lit | Tok_Char_Lit | Tok_String_Lit
-                     | Tok_Null | Tok_Plus | Tok_Minus | Tok_Star | Tok_Slash
+                     | Tok_Null | Tok_All | Tok_Plus | Tok_Minus | Tok_Star | Tok_Slash
                      | Tok_Mod | Tok_Rem | Tok_Star_Star | Tok_Ampersand
                      | Tok_And | Tok_Or | Tok_Xor | Tok_Not | Tok_Abs
                      | Tok_EQ | Tok_NE | Tok_LT | Tok_LE | Tok_GT | Tok_GE
@@ -396,9 +406,11 @@ package body A95_Parser.Decls is
          end;
       end loop;
 
-      if Has_Range then
+      if Has_Disc_Tok then
+         return False;
+      elsif Has_Range then
          return True;
-      elsif Has_Disc_Tok or else Has_Expr_Tok then
+      elsif Has_Expr_Tok then
          return False;
       else
          -- Plain subtype mark list such as Arr (Index_Subtype)
@@ -875,7 +887,17 @@ package body A95_Parser.Decls is
                   Spec_Rec : Node_Rec;
                begin
                   Expect (P, Tok_Colon, "in discriminant specification");
-                  Is_Acc := Match (P, Tok_Access);
+                  if Cur_Kind (P) = Tok_Not
+                    and then Peek_Kind (P, 1) = Tok_Null
+                    and then Peek_Kind (P, 2) = Tok_Access
+                  then
+                     Advance (P); -- not
+                     Advance (P); -- null
+                     Advance (P); -- access
+                     Is_Acc := True;
+                  else
+                     Is_Acc := Match (P, Tok_Access);
+                  end if;
                   Mark   := A95_Parser.Exprs.Parse_Subtype_Mark (P);
                   if Match (P, Tok_Assign) then
                      Def_Expr := A95_Parser.Exprs.Parse_Expression (P);
@@ -914,11 +936,12 @@ package body A95_Parser.Decls is
       Items : out Node_Vecs.Vector);
 
    function Parse_Variant_Part (P : in out Parse_State) return Node_Id is
-      Start_S  : constant Source_Span := Cur (P).Span;
-      Disc_N   : Node_Id;
-      Variants : Node_Vecs.Vector;
-      N        : Node_Id;
-      Rec      : Node_Rec;
+      Start_S     : constant Source_Span := Cur (P).Span;
+      Disc_N      : Node_Id;
+      Variants    : Node_Vecs.Vector;
+      Has_Variant : Boolean := False;
+      N           : Node_Id;
+      Rec         : Node_Rec;
    begin
       Expect (P, Tok_Case);
       if Cur_Kind (P) = Tok_Ident then
@@ -935,6 +958,7 @@ package body A95_Parser.Decls is
          if Cur_Kind (P) = Tok_Pragma then
             Variants.Append (Parse_Pragma (P));
          else
+            Has_Variant := True;
             declare
                V_Start : constant Source_Span := Cur (P).Span;
                Choices : Node_Vecs.Vector;
@@ -958,6 +982,10 @@ package body A95_Parser.Decls is
          end if;
       end loop;
 
+      if not Has_Variant then
+         Error_Cur (P, "variant part must contain at least one variant");
+      end if;
+
       Expect (P, Tok_End, "closing variant part");
       Expect (P, Tok_Case, "closing variant part");
       Expect (P, Tok_Semicolon, "after variant part");
@@ -976,6 +1004,7 @@ package body A95_Parser.Decls is
      (P     : in out Parse_State;
       Items : out Node_Vecs.Vector)
    is
+      Has_Item : Boolean := False;
    begin
       Items.Clear;
 
@@ -985,6 +1014,7 @@ package body A95_Parser.Decls is
          begin
             case Cur_Kind (P) is
                when Tok_Null =>
+                  Has_Item := True;
                   declare
                      N_Start : constant Source_Span := Cur (P).Span;
                      Null_N  : Node_Id;
@@ -1001,15 +1031,18 @@ package body A95_Parser.Decls is
                   end;
 
                when Tok_Case =>
+                  Has_Item := True;
                   Items.Append (Parse_Variant_Part (P));
 
                when Tok_Pragma =>
                   Items.Append (Parse_Pragma (P));
 
                when Tok_For =>
+                  Has_Item := True;
                   Items.Append (A95_Parser.Stmts.Parse_Rep_Clause (P));
 
                when Tok_Ident =>
+                  Has_Item := True;
                   Items.Append (Parse_Component_Declaration (P));
 
                when others =>
@@ -1025,6 +1058,11 @@ package body A95_Parser.Decls is
             end if;
          end;
       end loop;
+
+      if not Has_Item then
+         Error_Cur
+           (P, "record component list must contain a component, variant part, or 'null;'");
+      end if;
    end Parse_Component_List;
 
    function Parse_Record_Definition (P : in out Parse_State) return Node_Id is
@@ -1584,7 +1622,16 @@ package body A95_Parser.Decls is
                PRec     : Node_Rec;
             begin
                Expect (P, Tok_Colon, "in parameter specification");
-               if Match (P, Tok_Access) then
+               if Cur_Kind (P) = Tok_Not
+                 and then Peek_Kind (P, 1) = Tok_Null
+                 and then Peek_Kind (P, 2) = Tok_Access
+               then
+                  Advance (P); -- not
+                  Advance (P); -- null
+                  Advance (P); -- access
+                  Is_Acc := True;
+                  Mode   := A_Default_In_Mode;
+               elsif Match (P, Tok_Access) then
                   Is_Acc := True;
                   Mode   := A_Default_In_Mode;
                else

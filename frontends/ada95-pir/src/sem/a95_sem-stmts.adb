@@ -145,14 +145,64 @@ package body A95_Sem.Stmts is
       return Nil_Node_Id;
    end Resolve_Entity_Def;
 
-   -- View-aware limitedness check (RM 7.5(2,7)): inside a package's private part
+   -- View-aware limitedness check (RM 7.5(2-7)): inside a package's private part
    -- or body (or child private/body, or generic package private part), a private
-   -- type whose full view is visible takes its limitedness from the full view.
-   function Is_Limited_In_View (S : Sem_Context; T : Node_Id) return Boolean is
+   -- type (or composite type containing it) whose full view is visible takes its
+   -- limitedness from the full view.
+   function Is_Limited_In_View_Impl
+     (S     : Sem_Context;
+      T     : Node_Id;
+      Depth : Natural) return Boolean
+   is
       Cur  : Node_Id := T;
       Base : Node_Id;
       Full : Node_Id;
+
+      function Trait_Has_Lim (Tr : Trait_Kinds) return Boolean is
+        (Tr in A_Limited_Trait | A_Limited_Private_Trait |
+               An_Abstract_Limited_Trait | An_Abstract_Limited_Private_Trait);
+
+      function Rec_Slice_Limited_In_View (Items : List_Slice) return Boolean is
+      begin
+         for I in 1 .. List_Length (Items) loop
+            declare
+               It : constant Node_Id := List_Item (Items, I);
+            begin
+               if Node_Valid (It) then
+                  declare
+                     IR : constant Node_Rec := Get_Node (It);
+                  begin
+                     if IR.Elem_Kind = A_Declaration
+                       and then IR.Decl_Kind = A_Component_Declaration
+                       and then Node_Valid (IR.Sem_Type)
+                       and then Is_Limited_In_View_Impl (S, IR.Sem_Type, Depth + 1)
+                     then
+                        return True;
+                     elsif IR.Elem_Kind = A_Definition
+                       and then IR.Def_Kind = A_Variant_Part
+                     then
+                        for V in 1 .. List_Length (IR.L1) loop
+                           declare
+                              Var : constant Node_Id := List_Item (IR.L1, V);
+                           begin
+                              if Node_Valid (Var)
+                                and then Rec_Slice_Limited_In_View (Get_Node (Var).L2)
+                              then
+                                 return True;
+                              end if;
+                           end;
+                        end loop;
+                     end if;
+                  end;
+               end if;
+            end;
+         end loop;
+         return False;
+      end Rec_Slice_Limited_In_View;
    begin
+      if Depth > 16 then
+         return False;
+      end if;
       for Step in 1 .. 16 loop
          if not Node_Valid (Cur) then
             return False;
@@ -206,12 +256,81 @@ package body A95_Sem.Stmts is
                   return Is_Limited (Cur);
                end if;
             end;
+         elsif Node_Valid (Base)
+           and then Get_Node (Base).Decl_Kind = An_Ordinary_Type_Declaration
+           and then Node_Valid (Get_Node (Base).C2)
+           and then Get_Node (Get_Node (Base).C2).Def_Kind = A_Type_Definition
+         then
+            declare
+               VR : constant Node_Rec := Get_Node (Get_Node (Base).C2);
+            begin
+               if VR.Type_Kind in
+                 An_Unconstrained_Array_Definition | A_Constrained_Array_Definition
+               then
+                  -- RM 7.3.1(3): An array type that was limited at its declaration site
+                  -- only becomes nonlimited within its own immediate declarative region.
+                  if Get_Node (Base).Is_Limited then
+                     declare
+                        Own    : constant Node_Id := Get_Node (Base).Parent;
+                        In_Reg : Boolean := False;
+                     begin
+                        if Node_Valid (Own) then
+                           for Sc of S.Scopes loop
+                              if Sc.Owner_Node = Own
+                                or else (Node_Valid (Sc.Owner_Node)
+                                         and then (Get_Node (Sc.Owner_Node).Sem_Decl = Own
+                                                   or else Get_Node (Sc.Owner_Node).Sem_Body = Own))
+                              then
+                                 In_Reg := True;
+                                 exit;
+                              end if;
+                           end loop;
+                        end if;
+                        if not In_Reg then
+                           return True;
+                        end if;
+                     end;
+                  end if;
+                  return Is_Limited_In_View_Impl (S, Array_Component_Type (Base), Depth + 1);
+               elsif VR.Type_Kind in
+                 A_Record_Type_Definition | A_Tagged_Record_Type_Definition
+                 and then not Trait_Has_Lim (VR.Trait_Kind)
+                 and then Node_Valid (VR.C1)
+                 and then Get_Node (VR.C1).Def_Kind = A_Record_Definition
+               then
+                  return Rec_Slice_Limited_In_View (Get_Node (VR.C1).L1);
+               elsif VR.Type_Kind = A_Derived_Record_Extension_Definition
+                 and then not Trait_Has_Lim (VR.Trait_Kind)
+               then
+                  if Node_Valid (VR.Sem_Type)
+                    and then Is_Limited_In_View_Impl (S, VR.Sem_Type, Depth + 1)
+                  then
+                     return True;
+                  end if;
+                  if Node_Valid (VR.C2)
+                    and then Get_Node (VR.C2).Def_Kind = A_Record_Definition
+                  then
+                     return Rec_Slice_Limited_In_View (Get_Node (VR.C2).L1);
+                  end if;
+                  return False;
+               elsif VR.Type_Kind = A_Derived_Type_Definition
+                 and then not Trait_Has_Lim (VR.Trait_Kind)
+                 and then Node_Valid (VR.Sem_Type)
+               then
+                  return Is_Limited_In_View_Impl (S, VR.Sem_Type, Depth + 1);
+               else
+                  return Is_Limited (Cur);
+               end if;
+            end;
          else
             return Is_Limited (Cur);
          end if;
       end loop;
       return Is_Limited (Cur);
-   end Is_Limited_In_View;
+   end Is_Limited_In_View_Impl;
+
+   function Is_Limited_In_View (S : Sem_Context; T : Node_Id) return Boolean is
+     (Is_Limited_In_View_Impl (S, T, 0));
 
    -- Resolve an exception name and unwind renamings to both the base exception
    -- declaration and the base defining identifier (distinguishing E1, E2 : exception)
@@ -232,9 +351,91 @@ package body A95_Sem.Stmts is
          return False;
       end if;
 
-      Def := Resolve_Entity_Def (S, Name_Node);
-      if Node_Valid (Def) then
-         Decl := Decl_Of_Def_Name (Def);
+      -- RM 12.3(11, 18): Inside a generic instantiation, an exception name that
+      -- resolved in the generic template to an exception declared outside the
+      -- generic template keeps denoting that outer exception, even if a local
+      -- homograph exception exists at the instantiation site (cc3007a).
+      declare
+         NR : constant Node_Rec := Get_Node (Name_Node);
+      begin
+         if NR.Is_Part_Of_Instance and then Node_Valid (NR.Sem_Inst_From) then
+            declare
+               Orig_R   : constant Node_Rec := Get_Node (NR.Sem_Inst_From);
+               Orig_Def : constant Node_Id  := Orig_R.Sem_Def;
+               Orig_D   : constant Node_Id  :=
+                 (if Node_Valid (Orig_R.Sem_Decl) then Orig_R.Sem_Decl
+                  elsif Node_Valid (Orig_Def) then Decl_Of_Def_Name (Orig_Def)
+                  else Nil_Node_Id);
+               In_Tmpl  : Boolean := False;
+            begin
+               if Node_Valid (Orig_D)
+                 and then Get_Node (Orig_D).Elem_Kind = A_Declaration
+                 and then Get_Node (Orig_D).Decl_Kind in
+                   An_Exception_Declaration | An_Exception_Renaming_Declaration
+               then
+                  declare
+                     Cur_P : Node_Id := Orig_D;
+                  begin
+                     for Step in 1 .. 64 loop
+                        exit when not Node_Valid (Cur_P);
+                        declare
+                           CPR : constant Node_Rec := Get_Node (Cur_P);
+                        begin
+                           if CPR.Elem_Kind = A_Declaration
+                             and then (CPR.Decl_Kind in A_Generic_Declaration
+                                       or else (Node_Valid (CPR.Sem_Decl)
+                                                and then Get_Node (CPR.Sem_Decl).Decl_Kind in
+                                                  A_Generic_Declaration))
+                           then
+                              In_Tmpl := True;
+                              exit;
+                           end if;
+                        end;
+                        for Sc of S.Scopes loop
+                           if Node_Valid (Sc.Owner_Node) then
+                              declare
+                                 ORec : constant Node_Rec := Get_Node (Sc.Owner_Node);
+                                 Tmpl : Node_Id := Nil_Node_Id;
+                              begin
+                                 if ORec.Is_Part_Of_Instance and then Node_Valid (ORec.Sem_Inst_From) then
+                                    Tmpl := ORec.Sem_Inst_From;
+                                 elsif ORec.Decl_Kind in
+                                   A_Package_Instantiation
+                                   | A_Procedure_Instantiation
+                                   | A_Function_Instantiation
+                                   and then Node_Valid (ORec.Sem_Extra)
+                                 then
+                                    Tmpl := Get_Node (ORec.Sem_Extra).Sem_Inst_From;
+                                 end if;
+                                 if Node_Valid (Tmpl)
+                                   and then (Cur_P = Tmpl
+                                             or else Cur_P = Get_Node (Tmpl).Sem_Body
+                                             or else Cur_P = Get_Node (Tmpl).Sem_Decl)
+                                 then
+                                    In_Tmpl := True;
+                                    exit;
+                                 end if;
+                              end;
+                           end if;
+                        end loop;
+                        exit when In_Tmpl;
+                        Cur_P := Get_Node (Cur_P).Parent;
+                     end loop;
+                  end;
+                  if not In_Tmpl then
+                     Decl := Orig_D;
+                     Def  := (if Node_Valid (Orig_Def) then Orig_Def else First_Def_Name (Orig_D));
+                  end if;
+               end if;
+            end;
+         end if;
+      end;
+
+      if not Node_Valid (Decl) then
+         Def := Resolve_Entity_Def (S, Name_Node);
+         if Node_Valid (Def) then
+            Decl := Decl_Of_Def_Name (Def);
+         end if;
       end if;
 
       if not Node_Valid (Decl) then
@@ -1020,18 +1221,30 @@ package body A95_Sem.Stmts is
       end if;
 
       -- Case 3: Standard named/qualified/converted static subtype
-      Sub_Static := Get_Node (Sel_T).Is_Static_Subtype;
-      if not Sub_Static and then Has_Sem (Sel_T) then
-         declare
-            Info : constant Sem_Info_Rec := Get_Sem (S, Sel_T);
-         begin
-            Sub_Static := (Info.Has_Static_Lo and then Info.Has_Static_Hi)
-              or else Info.Has_Modulus;
-         end;
-      end if;
-      if Sub_Static then
-         Get_Discrete_Bounds (S, Sel_T, Exp_Lo, Exp_Hi, Has_Exp_Rng);
-      end if;
+      declare
+         Eff_T : Node_Id := Sel_T;
+      begin
+         -- RM 7.3(5), 5.4: Unwrap a private type whose full view is visible here
+         if Node_Valid (Eff_T)
+           and then Get_Node (Eff_T).Decl_Kind in
+             A_Private_Type_Declaration | A_Private_Extension_Declaration
+           and then Can_See_Private_Part (S, Get_Node (Eff_T).Parent)
+         then
+            Eff_T := Full_Type_Decl (Eff_T);
+         end if;
+         Sub_Static := Get_Node (Eff_T).Is_Static_Subtype;
+         if not Sub_Static and then Has_Sem (Eff_T) then
+            declare
+               Info : constant Sem_Info_Rec := Get_Sem (S, Eff_T);
+            begin
+               Sub_Static := (Info.Has_Static_Lo and then Info.Has_Static_Hi)
+                 or else Info.Has_Modulus;
+            end;
+         end if;
+         if Sub_Static then
+            Get_Discrete_Bounds (S, Eff_T, Exp_Lo, Exp_Hi, Has_Exp_Rng);
+         end if;
+      end;
    end Extract_Nominal_Static_Bounds;
 
    -- =========================================================================
@@ -1240,6 +1453,14 @@ package body A95_Sem.Stmts is
                                             (S, Ch,
                                              "case statement range choice must be static (RM 5.4)");
                                        else
+                                          if Has_Exp_Rng and then Sub_Static
+                                            and then Lo <= Hi
+                                            and then (Lo < Exp_Lo or else Hi > Exp_Hi)
+                                          then
+                                             Sem_Error
+                                               (S, Ch,
+                                                "case choice is outside the range of the static selector subtype (RM 5.4(9))");
+                                          end if;
                                           Add_Case_Interval (S, Intervals, Lo, Hi, Ch);
                                        end if;
                                     end;
@@ -1287,6 +1508,14 @@ package body A95_Sem.Stmts is
                                                            (S, Ch,
                                                             "case subtype choice must be static (RM 5.4)");
                                                       else
+                                                         if Has_Exp_Rng and then Sub_Static
+                                                           and then Lo <= Hi
+                                                           and then (Lo < Exp_Lo or else Hi > Exp_Hi)
+                                                         then
+                                                            Sem_Error
+                                                              (S, Ch,
+                                                               "case subtype choice is outside the range of the static selector subtype (RM 5.4(9))");
+                                                         end if;
                                                          Add_Case_Interval (S, Intervals, Lo, Hi, Ch);
                                                       end if;
                                                    end if;
@@ -1316,6 +1545,13 @@ package body A95_Sem.Stmts is
                                                      (S, Ch,
                                                       "case choice expression must be static (RM 5.4)");
                                                 else
+                                                   if Has_Exp_Rng and then Sub_Static
+                                                     and then (Val < Exp_Lo or else Val > Exp_Hi)
+                                                   then
+                                                      Sem_Error
+                                                        (S, Ch,
+                                                         "case choice is outside the range of the static selector subtype (RM 5.4(9))");
+                                                   end if;
                                                    Add_Case_Interval (S, Intervals, Val, Val, Ch);
                                                 end if;
                                              end if;
@@ -1758,17 +1994,19 @@ package body A95_Sem.Stmts is
             if Node_Valid (P) then
                PR := Get_Node (P);
                PT := Resolve_Subtype_Mark (S, PR.C1);
-               PR.Sem_Type    := PT;
-               PR.Is_Constant := (PR.Mode_Kind in A_Default_In_Mode | An_In_Mode);
+               PR.Sem_Type      := PT;
+               PR.Sem_Acc_Level := S.Cur_Acc_Level + 1;
+               PR.Is_Constant   := (PR.Mode_Kind in A_Default_In_Mode | An_In_Mode);
                Set_Node (P, PR);
                for J in 1 .. List_Length (PR.L1) loop
                   declare
                      DN : constant Node_Id := List_Item (PR.L1, J);
                      DR : Node_Rec := Get_Node (DN);
                   begin
-                     DR.Sem_Type    := PT;
-                     DR.Sem_Decl    := P;
-                     DR.Is_Constant := PR.Is_Constant;
+                     DR.Sem_Type      := PT;
+                     DR.Sem_Decl      := P;
+                     DR.Sem_Acc_Level := S.Cur_Acc_Level + 1;
+                     DR.Is_Constant   := PR.Is_Constant;
                      Set_Node (DN, DR);
                   end;
                end loop;
@@ -2051,6 +2289,78 @@ package body A95_Sem.Stmts is
       if not Node_Valid (Target_Ent) then
          Sem_Error (S, Rec.C1, "requeue target must denote an entry (RM 9.5.4)");
          return;
+      end if;
+
+      -- RM 9.5.4(6): If the requeue target is an entry of an object (Obj.Entry),
+      -- the accessibility level of the target object shall not be statically deeper
+      -- than the innermost enclosing task body or protected body, unless the target
+      -- is a formal parameter of the innermost enclosing accept statement or entry body.
+      if Node_Valid (Target_N)
+        and then Get_Node (Target_N).Elem_Kind = An_Expression
+        and then Get_Node (Target_N).Expr_Kind = A_Selected_Component
+        and then Node_Valid (Get_Node (Target_N).C1)
+      then
+         declare
+            Obj_Expr  : constant Node_Id  := Get_Node (Target_N).C1;
+            Obj_R     : constant Node_Rec := Get_Node (Obj_Expr);
+            Obj_Decl  : constant Node_Id  :=
+              (if Node_Valid (Obj_R.Sem_Decl) then Obj_R.Sem_Decl
+               elsif Node_Valid (Obj_R.Sem_Def) then Decl_Of_Def_Name (Obj_R.Sem_Def)
+               else Nil_Node_Id);
+            Inner_Sub : constant Node_Id  := S.Subp_Stack.Last_Element.Subp_Node;
+            Is_Inner_Param : Boolean := False;
+            Encl_Body_Lvl  : Natural := 0;
+            Found_Body     : Boolean := False;
+         begin
+            -- Check if Obj_Expr is a formal parameter of the innermost accept/entry body
+            if Node_Valid (Obj_Decl) and then Node_Valid (Inner_Sub)
+              and then Get_Node (Obj_Decl).Decl_Kind = A_Parameter_Specification
+            then
+               declare
+                  IR   : constant Node_Rec := Get_Node (Inner_Sub);
+                  P_Ls : constant List_Slice :=
+                    (if IR.Elem_Kind = A_Statement and then IR.Stmt_Kind = An_Accept_Statement
+                     then IR.L1
+                     else IR.L2);
+               begin
+                  for PI in 1 .. List_Length (P_Ls) loop
+                     if List_Item (P_Ls, PI) = Obj_Decl then
+                        Is_Inner_Param := True;
+                        exit;
+                     end if;
+                  end loop;
+               end;
+            end if;
+
+            if not Is_Inner_Param and then Node_Valid (Obj_Decl) then
+               for SI in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+                  declare
+                     Sc : constant Scope_Rec := S.Scopes.Element (SI);
+                  begin
+                     if Sc.Kind in SK_Task | SK_Protected then
+                        Encl_Body_Lvl := Sc.Acc_Level;
+                        Found_Body    := True;
+                        exit;
+                     end if;
+                  end;
+               end loop;
+
+               if Found_Body then
+                  declare
+                     Obj_T : constant Node_Id := Obj_R.Sem_Type;
+                  begin
+                     -- Pointer dereference has dynamic accessibility check; check direct objects
+                     if not (Node_Valid (Obj_T) and then Is_Access (Obj_T))
+                       and then Accessibility_Level (Obj_Decl) > Encl_Body_Lvl
+                     then
+                        Sem_Error
+                          (S, Obj_Expr,
+                           "requeue target object is statically deeper than enclosing entry or accept (RM 9.5.4(6))");
+                     end if;
+                  end;
+               end if;
+            end if;
+         end;
       end if;
 
       -- Check entry family index if applicable
@@ -2386,14 +2696,35 @@ package body A95_Sem.Stmts is
          return;
       end if;
 
+      -- RM 5.1(12), 5.6(4): Implicit declarations of statement labels belong to
+      -- the innermost enclosing body or block_statement (NOT loops, exception handlers,
+      -- or accept statements).
+      -- RM 8.3(18): A label cannot be hidden by an enclosing loop parameter in the
+      -- same enclosing block/body.
       Body_Idx := S.Scopes.Last_Index;
       for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
-         if S.Scopes.Element (I).Kind in
-           SK_Subprogram | SK_Package_Body | SK_Task | SK_Entry | SK_Accept
-         then
-            Body_Idx := I;
-            exit;
-         end if;
+         declare
+            Sc : constant Scope_Rec := S.Scopes.Element (I);
+         begin
+            if Sc.Kind in SK_Subprogram | SK_Package_Body | SK_Task | SK_Entry
+              or else (Sc.Kind = SK_Block
+                       and then Node_Valid (Sc.Owner_Node)
+                       and then Get_Node (Sc.Owner_Node).Elem_Kind = A_Statement
+                       and then Get_Node (Sc.Owner_Node).Stmt_Kind = A_Block_Statement)
+            then
+               Body_Idx := I;
+               exit;
+            elsif Sc.Kind = SK_Loop
+              and then Sc.Decls.Contains (Key_Id)
+            then
+               Sem_Error
+                 (S, Lbl,
+                  "statement label '"
+                  & Name_Text (Get_Node (Lbl).Name)
+                  & "' cannot have the same identifier as an enclosing loop parameter (RM 5.1(12), 8.3(18))");
+               return;
+            end if;
+         end;
       end loop;
 
       declare
@@ -2743,7 +3074,6 @@ package body A95_Sem.Stmts is
                                     declare
                                        Base_Exc : Node_Id;
                                        Base_Def : Node_Id;
-                                       pragma Unreferenced (Base_Exc);
                                     begin
                                        if Resolve_Exception_Name (S, Ch, Base_Exc, Base_Def)
                                          and then Node_Valid (Base_Def)
@@ -2755,6 +3085,65 @@ package body A95_Sem.Stmts is
                                           else
                                              Seen_Excs.Include (Base_Def);
                                           end if;
+                                          -- RM 11.2(8): Exception choice cannot denote an exception
+                                          -- declared in a generic formal package.
+                                          declare
+                                             Cur_P   : Node_Id := Base_Exc;
+                                             Is_Inst : constant Boolean :=
+                                               Node_Valid (Base_Exc)
+                                               and then Get_Node (Base_Exc).Is_Part_Of_Instance;
+                                          begin
+                                             for Step in 1 .. 64 loop
+                                                exit when not Node_Valid (Cur_P);
+                                                declare
+                                                   CPR : constant Node_Rec := Get_Node (Cur_P);
+                                                begin
+                                                   if CPR.Elem_Kind = A_Declaration
+                                                     and then CPR.Decl_Kind in
+                                                       A_Formal_Package_Declaration
+                                                       | A_Formal_Package_Declaration_With_Box
+                                                   then
+                                                      Sem_Error
+                                                        (S, Ch,
+                                                         "exception choice cannot denote an exception declared in a generic formal package (RM 11.2(8))");
+                                                      exit;
+                                                   elsif CPR.Elem_Kind = A_Declaration
+                                                     and then CPR.Decl_Kind = A_Generic_Package_Declaration
+                                                     and then not Is_Inst
+                                                   then
+                                                      -- Uninstantiated generic package declaration: legal only
+                                                      -- if it is an enclosing scope of this handler (current unit).
+                                                      declare
+                                                         In_Scope : Boolean := False;
+                                                      begin
+                                                         for SI in S.Scopes.First_Index .. S.Scopes.Last_Index loop
+                                                            declare
+                                                               Own : constant Node_Id :=
+                                                                 S.Scopes.Constant_Reference (SI).Owner_Node;
+                                                            begin
+                                                               if Node_Valid (Own)
+                                                                 and then (Own = Cur_P
+                                                                           or else Get_Node (Own).Sem_Decl = Cur_P)
+                                                               then
+                                                                  In_Scope := True;
+                                                                  exit;
+                                                               end if;
+                                                            end;
+                                                         end loop;
+                                                         if not In_Scope then
+                                                            Sem_Error
+                                                              (S, Ch,
+                                                               "exception choice cannot denote an exception declared in a generic formal package (RM 11.2(8))");
+                                                            exit;
+                                                         end if;
+                                                      end;
+                                                   end if;
+                                                   exit when not Node_Valid (CPR.Parent)
+                                                     or else CPR.Parent = Cur_P;
+                                                   Cur_P := CPR.Parent;
+                                                end;
+                                             end loop;
+                                          end;
                                        end if;
                                     end;
                                  end if;

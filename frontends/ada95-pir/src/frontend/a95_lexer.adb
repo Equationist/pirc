@@ -733,35 +733,53 @@ package body A95_Lexer is
          end;
       end Lex_Number;
 
-      procedure Lex_String_Lit is
+      procedure Lex_String_Lit (Delim : Character := '"') is
          Start_Pos  : constant Positive := Pos;
          Start_Col  : constant Positive := Col;
          Terminated : Boolean := False;
          Bad_Char   : Boolean := False;
+         Has_Quote  : Boolean := False;
+         Norm       : Unbounded_String;
       begin
-         Advance; -- consume opening '"'
+         if Delim = '%' then
+            Append (Norm, '"');
+         end if;
+
+         Advance; -- consume opening '"' or '%'
          while not At_EOF loop
             declare
                C : constant Character := Peek;
             begin
                if C = ASCII.LF or else C = ASCII.CR then
                   exit;
-               elsif C = '"' then
-                  Advance; -- consume '"'
-                  if not At_EOF and then Peek = '"' then
-                     Advance; -- doubled quote escape ""
+               elsif C = Delim then
+                  Advance; -- consume '"' or '%'
+                  if not At_EOF and then Peek = Delim then
+                     Advance; -- doubled delimiter escape "" or %%
+                     if Delim = '%' then
+                        Append (Norm, '%');
+                     end if;
                   else
                      Terminated := True;
                      exit;
                   end if;
                else
-                  if not Is_Graphic (C) then
+                  if Delim = '%' and then C = '"' then
+                     Has_Quote := True;
+                  elsif not Is_Graphic (C) then
                      Bad_Char := True;
+                  end if;
+                  if Delim = '%' then
+                     Append (Norm, C);
                   end if;
                   Advance;
                end if;
             end;
          end loop;
+
+         if Delim = '%' then
+            Append (Norm, '"');
+         end if;
 
          declare
             End_Col : constant Positive := Col - 1;
@@ -770,11 +788,18 @@ package body A95_Lexer is
                First_Col  => Start_Col,
                Last_Line  => Line,
                Last_Col   => End_Col);
-            Raw     : constant String := Content (Start_Pos .. Pos - 1);
+            Raw     : constant String :=
+              (if Delim = '%' then To_String (Norm)
+               else Content (Start_Pos .. Pos - 1));
          begin
             if not Terminated then
                A95_Diag.Error
                  (Diags, Source_File, Span, "unterminated string literal");
+            end if;
+            if Has_Quote then
+               A95_Diag.Error
+                 (Diags, Source_File, Span,
+                  "quotation mark not allowed in '%'-delimited string literal");
             end if;
             if Bad_Char then
                A95_Diag.Error
@@ -814,6 +839,40 @@ package body A95_Lexer is
             then
                Advance;
 
+            -- Legacy MS-DOS end-of-file marker (Ctrl-Z, 16#1A#) at end of source
+            elsif C = ASCII.SUB then
+               declare
+                  Only_Trailing : Boolean := True;
+               begin
+                  for K in Pos + 1 .. Last loop
+                     if Content (K) /= ASCII.SUB
+                       and then Content (K) /= ASCII.CR
+                       and then Content (K) /= ASCII.LF
+                       and then Content (K) /= ' '
+                       and then Content (K) /= ASCII.HT
+                     then
+                        Only_Trailing := False;
+                        exit;
+                     end if;
+                  end loop;
+                  if Only_Trailing then
+                     exit;
+                  else
+                     declare
+                        S_Col : constant Positive := Col;
+                     begin
+                        Advance;
+                        A95_Diag.Error
+                          (Diags, Source_File,
+                           (Line, S_Col, Line, S_Col),
+                           "illegal character '" & C & "'");
+                        Emit
+                          (Tok_Error, S_Col, S_Col,
+                           Asis.Store.Intern ((1 => C)));
+                     end;
+                  end if;
+               end;
+
             -- Comments: -- to end of line (RM 2.7)
             elsif C = '-' and then Has_Chars (2) and then Peek (1) = '-' then
                Advance (2);
@@ -832,9 +891,9 @@ package body A95_Lexer is
             elsif Is_Digit (C) then
                Lex_Number;
 
-            -- String literals
-            elsif C = '"' then
-               Lex_String_Lit;
+            -- String literals (including RM J.2 '%'-delimited string literals)
+            elsif C = '"' or else C = '%' then
+               Lex_String_Lit (C);
 
             -- Tick vs Character literal (exact RM 2.2 / 2.5 rule)
             elsif C = ''' then
@@ -975,7 +1034,7 @@ package body A95_Lexer is
                         Advance;
                         Emit (Tok_Semicolon, S_Col, S_Col);
 
-                     when '|' =>
+                     when '|' | '!' =>
                         Advance;
                         Emit (Tok_Bar, S_Col, S_Col);
 

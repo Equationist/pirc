@@ -12,6 +12,7 @@ with A95_Sem.Decls;
 with A95_Sem.Exprs;
 with A95_Sem.Generics;
 with A95_Sem.Scopes;
+with A95_Sem.Types;
 with Asis; use Asis;
 
 package body A95_Sem is
@@ -2359,9 +2360,29 @@ package body A95_Sem is
                return Nil_Node_Id;
             end if;
             declare
-               Found : constant Node_Vecs.Vector :=
+               Found : Node_Vecs.Vector :=
                  Scopes.Lookup_Selected (S, Pref_Decl, Sel_Name, Include_Priv => False);
             begin
+               -- Also allow resolving private library child units in context clauses
+               -- (e.g. `pragma Elaborate (Parent.Private_Child);` per RM 10.2.1(20)).
+               if Found.Is_Empty then
+                  declare
+                     Priv_Found : constant Node_Vecs.Vector :=
+                       Scopes.Lookup_Selected (S, Pref_Decl, Sel_Name, Include_Priv => True);
+                  begin
+                     for Cand of Priv_Found loop
+                        declare
+                           CD : constant Node_Id := Decl_Of_Def_Name (Cand);
+                        begin
+                           if Node_Valid (CD) and then Unit_Valid (Get_Node (CD).Unit)
+                             and then Get_Unit (Get_Node (CD).Unit).Unit_Decl = CD
+                           then
+                              Found.Append (Cand);
+                           end if;
+                        end;
+                     end loop;
+                  end;
+               end if;
                if not Found.Is_Empty then
                   declare
                      Def  : constant Node_Id := Found.First_Element;
@@ -2443,7 +2464,9 @@ package body A95_Sem is
       Clauses    : List_Slice;
       Is_Replay  : Boolean := False)
    is
-      Withed_Low : Str_Vecs.Vector;
+      Withed_Low        : Str_Vecs.Vector;
+      Pending_Use_Pkgs  : Node_Vecs.Vector;
+      Pending_Use_Types : Node_Vecs.Vector;
    begin
       for I in 1 .. List_Length (Clauses) loop
          declare
@@ -2557,7 +2580,9 @@ package body A95_Sem is
                                       | A_Formal_Package_Declaration
                                       | A_Formal_Package_Declaration_With_Box
                                     then
-                                       Scopes.Add_Use_Package (S, Pkg);
+                                       -- RM 8.4(7), 10.1.2(6): A use_clause in a context_clause
+                                       -- does not make names visible within the same context_clause.
+                                       Pending_Use_Pkgs.Append (Pkg);
                                     elsif not Is_Replay then
                                        Sem_Error
                                          (S, UN,
@@ -2586,7 +2611,7 @@ package body A95_Sem is
                                     T := A95_Sem.Exprs.Resolve_Subtype_Mark (S, TN);
                                  end if;
                                  if Node_Valid (T) then
-                                    Scopes.Add_Use_Type (S, T);
+                                    Pending_Use_Types.Append (T);
                                  elsif not Is_Replay then
                                     Sem_Error
                                       (S, TN,
@@ -2602,6 +2627,44 @@ package body A95_Sem is
                      end case;
 
                   elsif CRec.Elem_Kind = A_Pragma and then not Is_Replay then
+                     -- RM 10.1.5(8): Configuration pragmas must appear before the first
+                     -- compilation unit of a compilation.
+                     declare
+                        PN : constant String :=
+                          (if CRec.Name /= Nil_Name_Id
+                           then To_Lower (Name_Text (CRec.Name))
+                           else "");
+                        Is_Cfg : constant Boolean :=
+                          (PN = "suppress" and then List_Length (CRec.L1) = 1)
+                          or else PN = "restrictions"
+                          or else PN = "normalize_scalars"
+                          or else PN = "locking_policy"
+                          or else PN = "queuing_policy"
+                          or else PN = "task_dispatching_policy"
+                          or else PN = "reviewable";
+                     begin
+                        if Is_Cfg and then Unit_Valid (Target_U) then
+                           declare
+                              Cur_File : constant Unbounded_String :=
+                                Get_Unit (Target_U).Source_File;
+                           begin
+                              if Length (Cur_File) > 0 then
+                                 for PU in Unit_Id (1) .. Target_U - 1 loop
+                                    if Unit_Valid (PU)
+                                      and then Get_Unit (PU).Source_File = Cur_File
+                                      and then Node_Valid (Get_Unit (PU).Unit_Decl)
+                                    then
+                                       Sem_Error
+                                         (S, Cl,
+                                          "configuration pragma '" & PN
+                                          & "' must appear before the first compilation unit (RM 10.1.5(8))");
+                                       exit;
+                                    end if;
+                                 end loop;
+                              end if;
+                           end;
+                        end if;
+                     end;
                      if CRec.Pragma_Kind in An_Elaborate_Pragma | An_Elaborate_All_Pragma then
                         for J in 1 .. List_Length (CRec.L1) loop
                            declare
@@ -2658,6 +2721,13 @@ package body A95_Sem is
                end;
             end if;
          end;
+      end loop;
+
+      for Pkg of Pending_Use_Pkgs loop
+         Scopes.Add_Use_Package (S, Pkg);
+      end loop;
+      for T of Pending_Use_Types loop
+         Scopes.Add_Use_Type (S, T);
       end loop;
    end Process_Context_Clauses;
 
@@ -2765,6 +2835,36 @@ package body A95_Sem is
       if not Node_Valid (Decl) then
          return;
       end if;
+
+      -- RM 10.1.1(4-5), 10.1.3(3): Library subprogram or subunit cannot have an
+      -- operator symbol as its defining program unit name.
+      declare
+         DR   : constant Node_Rec := Get_Node (Decl);
+         UDef : constant Node_Id  := First_Def_Name (Decl);
+      begin
+         if DR.Elem_Kind = A_Declaration
+           and then DR.Decl_Kind in
+             A_Procedure_Declaration | A_Function_Declaration |
+             A_Procedure_Body_Declaration | A_Function_Body_Declaration |
+             A_Procedure_Renaming_Declaration | A_Function_Renaming_Declaration
+           and then Node_Valid (UDef)
+         then
+            declare
+               UDR : constant Node_Rec := Get_Node (UDef);
+               Is_Op_Name : constant Boolean :=
+                 UDR.Def_Name_Kind = A_Defining_Operator_Symbol
+                 or else (UDR.Def_Name_Kind = A_Defining_Expanded_Name
+                          and then Node_Valid (UDR.C2)
+                          and then Get_Node (UDR.C2).Def_Name_Kind = A_Defining_Operator_Symbol);
+            begin
+               if Is_Op_Name then
+                  Sem_Error
+                    (S, UDef,
+                     "library unit or subunit cannot have an operator symbol as its designator (RM 10.1.1(5), 10.1.3(3))");
+               end if;
+            end;
+         end if;
+      end;
 
       if S.Analyzed_Units.Contains (Decl) then
          Cache_Well_Known_Std_Handles (S, U);
@@ -2903,15 +3003,37 @@ package body A95_Sem is
                Need_Priv         : constant Boolean :=
                  URec.Is_Private_Unit or else (Is_Lib_Body and then Has_Separate_Spec);
             begin
+               -- First ensure all ancestor units exist so we can compute per-ancestor
+               -- private visibility (RM 10.1.1(12): a public child of a private child
+               -- sees the private parts of ancestors above the private child).
+               for K in Chain.First_Index .. Chain.Last_Index - 1 loop
+                  declare
+                     Anc_Str : constant String  := To_String (Chain.Element (K));
+                     Anc_U   : constant Unit_Id :=
+                       Ensure_Library_Unit (S, Anc_Str, Want_Body => False);
+                  begin
+                     Anc_Units.Append (Anc_U);
+                  end;
+               end loop;
+
                -- Ancestors are Chain (1 .. Last - 1)
                for K in Chain.First_Index .. Chain.Last_Index - 1 loop
                   declare
-                     Anc_Str  : constant String  := To_String (Chain.Element (K));
-                     Anc_U    : constant Unit_Id :=
-                       Ensure_Library_Unit (S, Anc_Str, Want_Body => False);
-                     Anc_Decl : Node_Id;
+                     Anc_Str       : constant String  := To_String (Chain.Element (K));
+                     Anc_U         : constant Unit_Id := Anc_Units.Element (K);
+                     Anc_Decl      : Node_Id;
+                     Anc_Need_Priv : Boolean := Need_Priv;
                   begin
-                     Anc_Units.Append (Anc_U);
+                     if not Anc_Need_Priv then
+                        for M in K + 1 .. Chain.Last_Index - 1 loop
+                           if Unit_Valid (Anc_Units.Element (M))
+                             and then Get_Unit (Anc_Units.Element (M)).Is_Private_Unit
+                           then
+                              Anc_Need_Priv := True;
+                              exit;
+                           end if;
+                        end loop;
+                     end if;
                      if Unit_Valid (Anc_U) then
                         Anc_Decl := Get_Unit (Anc_U).Unit_Decl;
                         Add_Unit_Supporter (U, Anc_U);
@@ -2943,10 +3065,10 @@ package body A95_Sem is
                         if Node_Valid (Anc_Decl) then
                            Scopes.Push_Scope
                              (S,
-                              Kind     => (if Need_Priv then SK_Package_Priv else SK_Package_Vis),
+                              Kind     => (if Anc_Need_Priv then SK_Package_Priv else SK_Package_Vis),
                               Owner    => Anc_Decl,
                               Bump_Acc => False);
-                           Scopes.Open_Owner_Symbols (S, Anc_Decl, Include_Priv => Need_Priv);
+                           Scopes.Open_Owner_Symbols (S, Anc_Decl, Include_Priv => Anc_Need_Priv);
 
                            -- Immediate parent link & child registration
                            if K = Chain.Last_Index - 1 then
@@ -2995,11 +3117,47 @@ package body A95_Sem is
                Spec_Decl : constant Node_Id := Get_Unit (Spec_U).Unit_Decl;
             begin
                if Node_Valid (Spec_Decl) then
-                  Scopes.Enter_Decl
-                    (S,
-                     First_Def_Name (Spec_Decl),
-                     Allow_Over => True,
-                     Check_Homo => False);
+                  declare
+                     BK : constant Declaration_Kinds := Get_Node (URec.Unit_Decl).Decl_Kind;
+                     SK : constant Declaration_Kinds := Get_Node (Spec_Decl).Decl_Kind;
+                  begin
+                     -- RM 10.1.4(3-4): A library subprogram body completes a prior library
+                     -- subprogram (or generic subprogram) declaration; if the prior unit was
+                     -- an instantiation or body, the new body replaces it as standalone.
+                     if BK in A_Procedure_Body_Declaration | A_Function_Body_Declaration then
+                        if SK in A_Procedure_Declaration | A_Function_Declaration
+                          | A_Generic_Procedure_Declaration | A_Generic_Function_Declaration
+                        then
+                           Scopes.Enter_Decl
+                             (S,
+                              First_Def_Name (Spec_Decl),
+                              Allow_Over => True,
+                              Check_Homo => False);
+                           if (BK = A_Procedure_Body_Declaration
+                               and then SK not in A_Procedure_Declaration | A_Generic_Procedure_Declaration)
+                             or else (BK = A_Function_Body_Declaration
+                                      and then SK not in A_Function_Declaration | A_Generic_Function_Declaration)
+                           then
+                              Sem_Error
+                                (S, URec.Unit_Decl,
+                                 "library subprogram body kind does not match its specification (RM 10.1.4(3))");
+                           else
+                              declare
+                                 UDR : Node_Rec := Get_Node (URec.Unit_Decl);
+                              begin
+                                 UDR.Sem_Decl := Spec_Decl;
+                                 Set_Node (URec.Unit_Decl, UDR);
+                              end;
+                           end if;
+                        end if;
+                     else
+                        Scopes.Enter_Decl
+                          (S,
+                           First_Def_Name (Spec_Decl),
+                           Allow_Over => True,
+                           Check_Homo => False);
+                     end if;
+                  end;
                end if;
             end;
          end if;
@@ -3131,7 +3289,61 @@ package body A95_Sem is
                      end loop;
 
                      -- 4b. Open each ancestor's spec and body declarative regions
-                     --     in outermost-to-innermost order (RM 10.1.3(10))
+                     --     in outermost-to-innermost order (RM 10.1.3(10)), replaying
+                     --     declarative-part use / use type clauses up to the stub.
+                     declare
+                        procedure Replay_Decl_Use_Clauses
+                          (Items   : List_Slice;
+                           Stop_At : Node_Id := Nil_Node_Id)
+                        is
+                        begin
+                           for UI in 1 .. List_Length (Items) loop
+                              declare
+                                 It : constant Node_Id := List_Item (Items, UI);
+                              begin
+                                 exit when Node_Valid (Stop_At) and then It = Stop_At;
+                                 if Node_Valid (It) and then Get_Node (It).Elem_Kind = A_Clause then
+                                    declare
+                                       CR : constant Node_Rec := Get_Node (It);
+                                    begin
+                                       if CR.Clause_Kind = A_Use_Package_Clause then
+                                          for J in 1 .. List_Length (CR.L1) loop
+                                             declare
+                                                Nm  : constant Node_Id := List_Item (CR.L1, J);
+                                                Pkg : Node_Id := Nil_Node_Id;
+                                             begin
+                                                if Node_Valid (Nm) then
+                                                   Pkg := Get_Node (Nm).Sem_Decl;
+                                                   if Node_Valid (Pkg) then
+                                                      Scopes.Add_Use_Package (S, Pkg);
+                                                   end if;
+                                                end if;
+                                             end;
+                                          end loop;
+                                       elsif CR.Clause_Kind = A_Use_Type_Clause then
+                                          for J in 1 .. List_Length (CR.L1) loop
+                                             declare
+                                                Mark : constant Node_Id := List_Item (CR.L1, J);
+                                                TD   : Node_Id := Nil_Node_Id;
+                                             begin
+                                                if Node_Valid (Mark) then
+                                                   TD := Get_Node (Mark).Sem_Type;
+                                                   if not Node_Valid (TD) then
+                                                      TD := Get_Node (Mark).Sem_Decl;
+                                                   end if;
+                                                   if Node_Valid (TD) then
+                                                      Scopes.Add_Use_Type (S, TD);
+                                                   end if;
+                                                end if;
+                                             end;
+                                          end loop;
+                                       end if;
+                                    end;
+                                 end if;
+                              end;
+                           end loop;
+                        end Replay_Decl_Use_Clauses;
+                     begin
                      for Idx in reverse Anc_Units.First_Index .. Anc_Units.Last_Index loop
                         declare
                            Anc_U     : constant Unit_Id  := Anc_Units.Element (Idx);
@@ -3156,26 +3368,60 @@ package body A95_Sem is
                            if Node_Valid (Spec_Decl) then
                               declare
                                  SK : constant Scope_Kind := Scope_Kind_For_Decl (Spec_Decl);
+                                 SR : constant Node_Rec   := Get_Node (Spec_Decl);
                               begin
                                  Scopes.Push_Scope (S, SK, Owner => Spec_Decl, Bump_Acc => False);
                                  Scopes.Open_Owner_Symbols (S, Spec_Decl, Include_Priv => True);
+                                 if SR.Decl_Kind in
+                                   A_Package_Declaration | A_Generic_Package_Declaration
+                                 then
+                                    Replay_Decl_Use_Clauses (SR.L2);
+                                    Replay_Decl_Use_Clauses (SR.L3);
+                                 end if;
                               end;
                            end if;
 
                            if Node_Valid (Anc_Decl) and then Anc_Decl /= Spec_Decl then
                               declare
-                                 BK : constant Scope_Kind := Scope_Kind_For_Decl (Anc_Decl);
+                                 BK        : constant Scope_Kind := Scope_Kind_For_Decl (Anc_Decl);
+                                 Sym_Owner : Node_Id := Anc_Decl;
+                                 Stub_N    : Node_Id := Nil_Node_Id;
+                                 AR        : constant Node_Rec := Get_Node (Anc_Decl);
                               begin
+                                 -- RM 10.1.3(10): For the immediate parent body of a subunit,
+                                 -- only declarations visible at the body stub are visible in
+                                 -- the subunit (not declarations appearing after the stub).
+                                 if Idx = Anc_Units.First_Index and then Node_Valid (Par_Decl) then
+                                    declare
+                                       Sub_Def : constant Node_Id := First_Def_Name (Decl);
+                                    begin
+                                       if Node_Valid (Sub_Def) then
+                                          Stub_N := Find_Matching_Stub
+                                            (Par_Decl, URec.Kind, Get_Node (Sub_Def).Name);
+                                       end if;
+                                       if Node_Valid (Stub_N) and then S.All_Syms.Contains (Stub_N) then
+                                          Sym_Owner := Stub_N;
+                                       end if;
+                                    end;
+                                 end if;
                                  Scopes.Push_Scope
                                    (S,
                                     BK,
                                     Owner    => Anc_Decl,
                                     Bump_Acc => (BK in SK_Subprogram | SK_Task));
-                                 Scopes.Open_Owner_Symbols (S, Anc_Decl, Include_Priv => True);
+                                 Scopes.Open_Owner_Symbols (S, Sym_Owner, Include_Priv => True);
+                                 if AR.Decl_Kind in
+                                   A_Procedure_Body_Declaration | A_Function_Body_Declaration
+                                   | A_Package_Body_Declaration | A_Task_Body_Declaration
+                                   | A_Protected_Body_Declaration
+                                 then
+                                    Replay_Decl_Use_Clauses (AR.L3, Stop_At => Stub_N);
+                                 end if;
                               end;
                            end if;
                         end;
                      end loop;
+                     end;
 
                      -- 4c. Locate matching body stub in immediate parent and link stub <-> subunit
                      if Node_Valid (Par_Decl) then
@@ -3305,6 +3551,49 @@ package body A95_Sem is
             end;
          end if;
 
+         -- 5a2. RM 10.1.1(15): A child library subprogram shall not override a primitive
+         --      subprogram (explicit or inherited) of a type declared in its parent package.
+         if not Is_Subunit
+           and then not (Is_Lib_Body and then Unit_Valid (Spec_U) and then Spec_U /= U)
+           and then Get_Node (Decl).Decl_Kind in
+             A_Procedure_Declaration | A_Function_Declaration
+             | A_Procedure_Body_Declaration | A_Function_Body_Declaration
+           and then Unit_Valid (URec.Parent_Unit)
+         then
+            declare
+               Par_D : constant Node_Id := Get_Unit (URec.Parent_Unit).Unit_Decl;
+               Def_N : constant Node_Id := First_Def_Name (Decl);
+            begin
+               if Node_Valid (Par_D) and then Node_Valid (Def_N) then
+                  declare
+                     Child_Nm : constant Name_Id :=
+                       (if Get_Node (Def_N).Def_Name_Kind = A_Defining_Expanded_Name
+                          and then Node_Valid (Get_Node (Def_N).C2)
+                        then Get_Node (Get_Node (Def_N).C2).Name
+                        else Get_Node (Def_N).Name);
+                  begin
+                     for Prev_Def of Scopes.Lookup_Selected
+                       (S, Par_D, Child_Nm, Include_Priv => URec.Is_Private_Unit)
+                     loop
+                        declare
+                           Prev_D : constant Node_Id := Decl_Of_Def_Name (Prev_Def);
+                        begin
+                           if Node_Valid (Prev_D) and then Prev_D /= Decl
+                             and then A95_Sem.Types.Profiles_Conform
+                               (S, Prev_D, Decl, A95_Sem.Types.Conf_Type)
+                           then
+                              Sem_Error
+                                (S, Decl,
+                                 "child subprogram cannot override a primitive subprogram of parent package (RM 10.1.1(15))");
+                              exit;
+                           end if;
+                        end;
+                     end loop;
+                  end;
+               end if;
+            end;
+         end if;
+
          -- 5b. If this subunit completes a generic body stub, register it in Generic_Bodies
          --     and complete any deferred instantiations waiting on it (RM 10.1.3, 12.3).
          if Is_Subunit then
@@ -3338,12 +3627,45 @@ package body A95_Sem is
 
          -- 6. Analyze trailing compilation pragmas
          for I in 1 .. List_Length (URec.Comp_Pragmas) loop
-            A95_Sem.Decls.Analyze_Pragma (S, List_Item (URec.Comp_Pragmas, I));
+            declare
+               CP : constant Node_Id := List_Item (URec.Comp_Pragmas, I);
+               PN : constant String  :=
+                 (if Node_Valid (CP) and then Get_Node (CP).Name /= Nil_Name_Id
+                  then To_Lower (Name_Text (Get_Node (CP).Name))
+                  else "");
+            begin
+               -- RM 10.1.5(8): Configuration pragmas cannot follow a compilation unit
+               if (PN = "suppress" and then List_Length (Get_Node (CP).L1) = 1)
+                 or else PN = "restrictions"
+                 or else PN = "normalize_scalars"
+                 or else PN = "locking_policy"
+                 or else PN = "queuing_policy"
+                 or else PN = "task_dispatching_policy"
+                 or else PN = "reviewable"
+               then
+                  Sem_Error
+                    (S, CP,
+                     "configuration pragma '" & PN
+                     & "' must appear before the first compilation unit (RM 10.1.5(8))");
+               else
+                  A95_Sem.Decls.Analyze_Pragma (S, CP);
+               end if;
+            end;
          end loop;
 
-         -- 6b. Verify pragma Pure / Preelaborate legality rules (RM 10.2.1(11, 16, 17))
+         -- 6b. Verify pragma Pure / Preelaborate legality rules (RM 10.2.1(5-17))
          URec := Get_Unit (U);
-         if URec.Is_Pure or else URec.Is_Preelaborate then
+         declare
+            Unit_Is_Preelab : constant Boolean :=
+              URec.Is_Preelaborate
+              or else (Unit_Valid (Spec_U) and then Spec_U /= U
+                       and then Get_Unit (Spec_U).Is_Preelaborate);
+            Unit_Is_Pure    : constant Boolean :=
+              URec.Is_Pure
+              or else (Unit_Valid (Spec_U) and then Spec_U /= U
+                       and then Get_Unit (Spec_U).Is_Pure);
+         begin
+         if Unit_Is_Pure or else Unit_Is_Preelab then
             declare
                procedure Check_Pure_Decls (Sl : List_Slice) is
                begin
@@ -3376,16 +3698,372 @@ package body A95_Sem is
                   end loop;
                end Check_Pure_Decls;
 
+               -- RM 10.2.1(5-10): Preelaborability checks for expressions & declarations
+               function Is_Opaque_Priv_Here (T : Node_Id; Unit_Owner : Node_Id) return Boolean is
+                  BT : constant Node_Id := A95_Sem.Types.Base_Type_Decl (T);
+                  BR : Node_Rec;
+               begin
+                  if not Node_Valid (BT) then
+                     return False;
+                  end if;
+                  BR := Get_Node (BT);
+                  if BR.Decl_Kind = A_Formal_Type_Declaration
+                    and then Node_Valid (BR.C2)
+                    and then Get_Node (BR.C2).Formal_Type_Kind in
+                      A_Formal_Private_Type_Definition
+                      | A_Formal_Tagged_Private_Type_Definition
+                      | A_Formal_Derived_Type_Definition
+                  then
+                     return BR.Is_Private
+                       or else Get_Node (BR.C2).Formal_Type_Kind in
+                         A_Formal_Private_Type_Definition
+                         | A_Formal_Tagged_Private_Type_Definition;
+                  end if;
+                  if BR.Decl_Kind in
+                    A_Private_Type_Declaration | A_Private_Extension_Declaration
+                  then
+                     -- Full view is visible only if declared in the same library unit
+                     if Node_Valid (Unit_Owner)
+                       and then (BR.Parent = Unit_Owner
+                                 or else (Node_Valid (Get_Node (Unit_Owner).Sem_Decl)
+                                          and then BR.Parent = Get_Node (Unit_Owner).Sem_Decl))
+                     then
+                        return False;
+                     end if;
+                     return True;
+                  end if;
+                  return False;
+               end Is_Opaque_Priv_Here;
+
+               procedure Check_Preelab_Expr
+                 (E          : Node_Id;
+                  Unit_Owner : Node_Id;
+                  In_Attr_P  : Boolean := False;
+                  Depth      : Natural := 0)
+               is
+                  ER : Node_Rec;
+               begin
+                  if not Node_Valid (E) or else Depth > 40 then
+                     return;
+                  end if;
+                  ER := Get_Node (E);
+                  if ER.Elem_Kind = A_Definition then
+                     Check_Preelab_Expr (ER.C1, Unit_Owner, False, Depth + 1);
+                     Check_Preelab_Expr (ER.C2, Unit_Owner, False, Depth + 1);
+                     for I in 1 .. List_Length (ER.L1) loop
+                        Check_Preelab_Expr (List_Item (ER.L1, I), Unit_Owner, False, Depth + 1);
+                     end loop;
+                     return;
+                  elsif ER.Elem_Kind = An_Association then
+                     Check_Preelab_Expr (ER.C2, Unit_Owner, False, Depth + 1);
+                     return;
+                  elsif ER.Elem_Kind /= An_Expression then
+                     return;
+                  end if;
+
+                  -- Static expressions are always preelaborable (RM 10.2.1(7))
+                  if ER.Is_Static_Expr then
+                     return;
+                  end if;
+
+                  case ER.Expr_Kind is
+                     when A_Function_Call =>
+                        if not ER.Is_Predefined then
+                           declare
+                              FD : Node_Id := ER.Sem_Decl;
+                           begin
+                              for Step in 1 .. 8 loop
+                                 exit when not Node_Valid (FD);
+                                 if Get_Node (FD).Decl_Kind = A_Function_Renaming_Declaration
+                                   and then Node_Valid (Get_Node (FD).Sem_Decl)
+                                 then
+                                    FD := Get_Node (FD).Sem_Decl;
+                                 else
+                                    exit;
+                                 end if;
+                              end loop;
+                              if not Node_Valid (FD)
+                                or else not Get_Node (FD).Is_Predefined
+                              then
+                                 Sem_Error
+                                   (S, E,
+                                    "non-static function call is not allowed in preelaborated unit (RM 10.2.1(7))");
+                                 return;
+                              end if;
+                           end;
+                        end if;
+                        for I in 1 .. List_Length (ER.L1) loop
+                           Check_Preelab_Expr (List_Item (ER.L1, I), Unit_Owner, False, Depth + 1);
+                        end loop;
+
+                     when An_Attribute_Reference =>
+                        -- RM 10.2.1(8): Attribute reference on an object (e.g. 'Access, 'Address) is allowed
+                        Check_Preelab_Expr (ER.C1, Unit_Owner, In_Attr_P => True, Depth => Depth + 1);
+                        for I in 1 .. List_Length (ER.L1) loop
+                           Check_Preelab_Expr (List_Item (ER.L1, I), Unit_Owner, False, Depth + 1);
+                        end loop;
+
+                     when An_Identifier | A_Selected_Component =>
+                        declare
+                           D : constant Node_Id :=
+                             (if Node_Valid (ER.Sem_Decl) then ER.Sem_Decl
+                              elsif Node_Valid (ER.Sem_Def) then Decl_Of_Def_Name (ER.Sem_Def)
+                              else Nil_Node_Id);
+                        begin
+                           if Node_Valid (D) then
+                              declare
+                                 DR2 : constant Node_Rec := Get_Node (D);
+                              begin
+                                 if DR2.Decl_Kind in
+                                   A_Function_Declaration | A_Function_Body_Declaration
+                                   | A_Function_Renaming_Declaration | A_Formal_Function_Declaration
+                                 then
+                                    if not DR2.Is_Predefined then
+                                       Sem_Error
+                                         (S, E,
+                                          "non-static function call is not allowed in preelaborated unit (RM 10.2.1(7))");
+                                       return;
+                                    end if;
+                                 elsif DR2.Decl_Kind in
+                                   A_Variable_Declaration | A_Constant_Declaration
+                                   | A_Deferred_Constant_Declaration | A_Formal_Object_Declaration
+                                   | An_Object_Renaming_Declaration | A_Parameter_Specification
+                                 then
+                                    if not In_Attr_P then
+                                       Sem_Error
+                                         (S, E,
+                                          "non-static object reference is not allowed in preelaborated unit (RM 10.2.1(8))");
+                                       return;
+                                    end if;
+                                 end if;
+                              end;
+                           end if;
+                        end;
+                        if ER.Expr_Kind = A_Selected_Component then
+                           Check_Preelab_Expr (ER.C1, Unit_Owner, In_Attr_P => In_Attr_P, Depth => Depth + 1);
+                        end if;
+
+                     when An_Extension_Aggregate =>
+                        -- RM 10.2.1(9): Ancestor subtype mark cannot be controlled or opaque private
+                        if Node_Valid (ER.C1) then
+                           declare
+                              AT_N : constant Node_Id := Get_Node (ER.C1).Sem_Type;
+                           begin
+                              if Node_Valid (AT_N)
+                                and then ((Has_Sem (A95_Sem.Types.Full_Type_Decl (AT_N))
+                                           and then (Get_Sem (S, A95_Sem.Types.Full_Type_Decl (AT_N)).Is_Controlled
+                                                     or else Get_Sem (S, A95_Sem.Types.Full_Type_Decl (AT_N)).Is_Lim_Ctrl))
+                                          or else Is_Opaque_Priv_Here (AT_N, Unit_Owner))
+                              then
+                                 Sem_Error
+                                   (S, ER.C1,
+                                    "extension aggregate ancestor subtype is not preelaborable (RM 10.2.1(9))");
+                              end if;
+                           end;
+                        end if;
+                        for I in 1 .. List_Length (ER.L1) loop
+                           Check_Preelab_Expr (List_Item (ER.L1, I), Unit_Owner, False, Depth + 1);
+                        end loop;
+
+                     when others =>
+                        Check_Preelab_Expr (ER.C1, Unit_Owner, False, Depth + 1);
+                        Check_Preelab_Expr (ER.C2, Unit_Owner, False, Depth + 1);
+                        Check_Preelab_Expr (ER.C3, Unit_Owner, False, Depth + 1);
+                        for I in 1 .. List_Length (ER.L1) loop
+                           Check_Preelab_Expr (List_Item (ER.L1, I), Unit_Owner, False, Depth + 1);
+                        end loop;
+                  end case;
+               end Check_Preelab_Expr;
+
+               function Type_Bad_For_Default_Preelab
+                 (T          : Node_Id;
+                  Unit_Owner : Node_Id;
+                  Err_N      : Node_Id;
+                  Depth      : Natural := 0) return Boolean
+               is
+                  FT : Node_Id;
+               begin
+                  if not Node_Valid (T) or else Depth > 24 then
+                     return False;
+                  end if;
+                  FT := A95_Sem.Types.Full_Type_Decl (T);
+                  if Node_Valid (FT)
+                    and then Get_Node (FT).Decl_Kind in
+                      A_Task_Type_Declaration | A_Single_Task_Declaration
+                  then
+                     Sem_Error
+                       (S, Err_N,
+                        "object of task type is not allowed in preelaborated unit (RM 10.2.1(9))");
+                     return True;
+                  end if;
+                  if Is_Opaque_Priv_Here (T, Unit_Owner) then
+                     Sem_Error
+                       (S, Err_N,
+                        "default-initialized object of private type is not allowed in preelaborated unit (RM 10.2.1(9))");
+                     return True;
+                  end if;
+                  if not Node_Valid (FT) then
+                     return False;
+                  end if;
+                  if Has_Sem (FT)
+                    and then (Get_Sem (S, FT).Is_Controlled or else Get_Sem (S, FT).Is_Lim_Ctrl)
+                  then
+                     Sem_Error
+                       (S, Err_N,
+                        "default-initialized controlled object is not allowed in preelaborated unit (RM 10.2.1(9))");
+                     return True;
+                  end if;
+                  if A95_Sem.Types.Is_Array (FT) then
+                     return Type_Bad_For_Default_Preelab
+                       (A95_Sem.Types.Array_Component_Type (FT), Unit_Owner, Err_N, Depth + 1);
+                  elsif A95_Sem.Types.Is_Record (FT) then
+                     declare
+                        FR : constant Node_Rec := Get_Node (FT);
+                        Def_N : constant Node_Id := FR.C2;
+                     begin
+                        if Node_Valid (Def_N) then
+                           declare
+                              DFR : constant Node_Rec := Get_Node (Def_N);
+                              -- Check ancestor if record extension
+                           begin
+                              if DFR.Type_Kind = A_Derived_Record_Extension_Definition
+                                and then Node_Valid (DFR.Sem_Type)
+                              then
+                                 if Type_Bad_For_Default_Preelab
+                                   (DFR.Sem_Type, Unit_Owner, Err_N, Depth + 1)
+                                 then
+                                    return True;
+                                 end if;
+                              end if;
+                              declare
+                                 Rec_Def : constant Node_Id :=
+                                   (if DFR.Type_Kind = A_Derived_Record_Extension_Definition
+                                    then DFR.C2
+                                    elsif DFR.Type_Kind in
+                                      A_Record_Type_Definition | A_Tagged_Record_Type_Definition
+                                    then DFR.C1
+                                    else Nil_Node_Id);
+                              begin
+                                 if Node_Valid (Rec_Def) then
+                                    for CI in 1 .. List_Length (Get_Node (Rec_Def).L1) loop
+                                       declare
+                                          Comp : constant Node_Id :=
+                                            List_Item (Get_Node (Rec_Def).L1, CI);
+                                       begin
+                                          if Node_Valid (Comp)
+                                            and then Get_Node (Comp).Decl_Kind = A_Component_Declaration
+                                          then
+                                             declare
+                                                CR : constant Node_Rec := Get_Node (Comp);
+                                             begin
+                                                if Node_Valid (CR.C2) then
+                                                   Check_Preelab_Expr (CR.C2, Unit_Owner);
+                                                elsif Type_Bad_For_Default_Preelab
+                                                  (CR.Sem_Type, Unit_Owner, Err_N, Depth + 1)
+                                                then
+                                                   return True;
+                                                end if;
+                                             end;
+                                          end if;
+                                       end;
+                                    end loop;
+                                 end if;
+                              end;
+                           end;
+                        end if;
+                     end;
+                  end if;
+                  return False;
+               end Type_Bad_For_Default_Preelab;
+
+               procedure Check_Preelab_Decls
+                 (Sl         : List_Slice;
+                  Unit_Owner : Node_Id)
+               is
+               begin
+                  for I in 1 .. List_Length (Sl) loop
+                     declare
+                        Item : constant Node_Id := List_Item (Sl, I);
+                     begin
+                        if Node_Valid (Item) then
+                           declare
+                              IR : constant Node_Rec := Get_Node (Item);
+                           begin
+                              if IR.Elem_Kind = A_Declaration then
+                                 case IR.Decl_Kind is
+                                    when A_Variable_Declaration | A_Constant_Declaration =>
+                                       if Node_Valid (IR.C2) then
+                                          Check_Preelab_Expr (IR.C2, Unit_Owner);
+                                       else
+                                          declare
+                                             Ign : constant Boolean :=
+                                               Type_Bad_For_Default_Preelab
+                                                 (IR.Sem_Type, Unit_Owner, Item);
+                                             pragma Unreferenced (Ign);
+                                          begin
+                                             null;
+                                          end;
+                                       end if;
+
+                                    when A_Package_Declaration =>
+                                       Check_Preelab_Decls (IR.L2, Item);
+                                       Check_Preelab_Decls (IR.L3, Item);
+
+                                    when A_Package_Body_Declaration =>
+                                       Check_Preelab_Decls (IR.L2, Item);
+                                       for SI in 1 .. List_Length (IR.L4) loop
+                                          declare
+                                             St : constant Node_Id := List_Item (IR.L4, SI);
+                                          begin
+                                             if Node_Valid (St)
+                                               and then Get_Node (St).Stmt_Kind /= A_Null_Statement
+                                             then
+                                                Sem_Error
+                                                  (S, St,
+                                                   "non-null statement not allowed in preelaborated package body (RM 10.2.1(6))");
+                                             end if;
+                                          end;
+                                       end loop;
+
+                                    when A_Package_Instantiation =>
+                                       if Node_Valid (IR.Sem_Decl) then
+                                          declare
+                                             CS : constant Node_Rec := Get_Node (IR.Sem_Decl);
+                                          begin
+                                             Check_Preelab_Decls (CS.L2, IR.Sem_Decl);
+                                             Check_Preelab_Decls (CS.L3, IR.Sem_Decl);
+                                          end;
+                                       end if;
+
+                                    when A_Subtype_Declaration =>
+                                       if Node_Valid (IR.C2)
+                                         and then Node_Valid (Get_Node (IR.C2).C2)
+                                       then
+                                          Check_Preelab_Expr (Get_Node (IR.C2).C2, Unit_Owner);
+                                       end if;
+
+                                    when others =>
+                                       null;
+                                 end case;
+                              end if;
+                           end;
+                        end if;
+                     end;
+                  end loop;
+               end Check_Preelab_Decls;
+
                DR : constant Node_Rec := Get_Node (Decl);
             begin
-               if URec.Is_Pure then
+               if Unit_Is_Pure then
                   for Sup_U of URec.Supporters loop
                      if Unit_Valid (Sup_U)
                        and then Sup_U /= S.Std.Std_Unit
                        and then Sup_U /= U
                        and then Sup_U /= URec.Corresp_Decl
                      then
-                        if not Get_Unit (Sup_U).Is_Pure then
+                        if not Get_Unit (Sup_U).Is_Pure
+                          and then To_Lower (To_String (Get_Unit (Sup_U).Full_Name)) /= "system"
+                        then
                            Sem_Error
                              (S, Decl,
                               "pure unit '" & Full_Str
@@ -3406,7 +4084,7 @@ package body A95_Sem is
                         null;
                   end case;
 
-               elsif URec.Is_Preelaborate then
+               elsif Unit_Is_Preelab then
                   for Sup_U of URec.Supporters loop
                      if Unit_Valid (Sup_U)
                        and then Sup_U /= S.Std.Std_Unit
@@ -3425,15 +4103,121 @@ package body A95_Sem is
                         end if;
                      end if;
                   end loop;
+
+                  -- RM 10.2.1(10): Generic declarations have no elaboration effect, so
+                  -- only check non-generic package specs, package bodies (including
+                  -- generic bodies), and preelaborated package instantiations.
+                  -- Skip predefined Ada/System/Interfaces RTL units (their internal
+                  -- implementation may use Controlled types with pragma Preelaborate).
+                  declare
+                     Low_FN : constant String := To_Lower (Full_Str);
+                     Is_RTL : constant Boolean :=
+                       (Low_FN'Length >= 4 and then Low_FN (Low_FN'First .. Low_FN'First + 3) = "ada.")
+                       or else (Low_FN'Length >= 7 and then Low_FN (Low_FN'First .. Low_FN'First + 6) = "system.")
+                       or else (Low_FN'Length >= 11 and then Low_FN (Low_FN'First .. Low_FN'First + 10) = "interfaces.");
+                  begin
+                  if not Is_RTL then
+                  case DR.Decl_Kind is
+                     when A_Package_Declaration =>
+                        Check_Preelab_Decls (DR.L2, Decl);
+                        Check_Preelab_Decls (DR.L3, Decl);
+                     when A_Package_Body_Declaration =>
+                        Check_Preelab_Decls (DR.L2, Decl);
+                        for SI in 1 .. List_Length (DR.L4) loop
+                           declare
+                              St : constant Node_Id := List_Item (DR.L4, SI);
+                           begin
+                              if Node_Valid (St)
+                                and then Get_Node (St).Stmt_Kind /= A_Null_Statement
+                              then
+                                 Sem_Error
+                                   (S, St,
+                                    "non-null statement not allowed in preelaborated package body (RM 10.2.1(6))");
+                              end if;
+                           end;
+                        end loop;
+                     when A_Package_Instantiation =>
+                        if Node_Valid (DR.Sem_Decl) then
+                           declare
+                              CS : constant Node_Rec := Get_Node (DR.Sem_Decl);
+                           begin
+                              Check_Preelab_Decls (CS.L2, DR.Sem_Decl);
+                              Check_Preelab_Decls (CS.L3, DR.Sem_Decl);
+                           end;
+                        end if;
+                     when others =>
+                        null;
+                  end case;
+                  end if;
+                  end;
                end if;
             end;
          end if;
+         end;
 
          -- 7. Record completion and cache well-known runtime handles
          S.Analyzed_Units.Include (Decl);
          Cache_Well_Known_Std_Handles (S, U);
 
          Restore_State;
+
+         -- 8. RM 10.1.3, 12.3: If this unit contained a generic body stub (`is separate;`)
+         --    and deferred instantiations are waiting for its subunit, load the subunit now
+         --    that this unit is no longer in S.Loading_Units (e.g. ca2009c).
+         if not S.Pending_Insts.Is_Empty then
+            declare
+               Idx : Positive := 1;
+            begin
+               while Idx <= Natural (S.Pending_Insts.Length) loop
+                  declare
+                     Inst : constant Node_Id := S.Pending_Insts.Element (Idx);
+                  begin
+                     if Node_Valid (Inst) then
+                        declare
+                           IR       : constant Node_Rec := Get_Node (Inst);
+                           Gen_Spec : constant Node_Id  :=
+                             (if not Node_Valid (IR.Sem_Body) and then Node_Valid (IR.Sem_Decl)
+                              then Get_Node (IR.Sem_Decl).Sem_Inst_From
+                              else Nil_Node_Id);
+                           Gen_Body : Node_Id := Nil_Node_Id;
+                        begin
+                           if Node_Valid (Gen_Spec) then
+                              if S.Generic_Bodies.Contains (Gen_Spec) then
+                                 Gen_Body := S.Generic_Bodies.Element (Gen_Spec);
+                              elsif Node_Valid (Get_Node (Gen_Spec).Sem_Body) then
+                                 Gen_Body := Get_Node (Gen_Spec).Sem_Body;
+                              end if;
+                              if Node_Valid (Gen_Body)
+                                and then Get_Node (Gen_Body).Decl_Kind in A_Body_Stub
+                                and then Get_Node (Gen_Body).Unit = U
+                              then
+                                 declare
+                                    Stub_Def : constant Node_Id := First_Def_Name (Gen_Body);
+                                 begin
+                                    if Node_Valid (Stub_Def)
+                                      and then Get_Node (Stub_Def).Name /= Nil_Name_Id
+                                    then
+                                       declare
+                                          Sub_Name : constant String :=
+                                            Full_Str & "."
+                                            & Name_Text (Get_Node (Stub_Def).Name);
+                                          Sub_U    : constant Unit_Id :=
+                                            Ensure_Library_Unit (S, Sub_Name, Want_Body => True);
+                                          pragma Unreferenced (Sub_U);
+                                       begin
+                                          null;
+                                       end;
+                                    end if;
+                                 end;
+                              end if;
+                           end if;
+                        end;
+                     end if;
+                  end;
+                  Idx := Idx + 1;
+               end loop;
+            end;
+         end if;
       exception
          when others =>
             Restore_State;

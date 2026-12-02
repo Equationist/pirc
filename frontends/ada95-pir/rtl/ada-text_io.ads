@@ -10,7 +10,7 @@ package Ada.Text_IO is
    subtype Positive_Count is Count range 1 .. Count'Last;
    Unbounded : constant Count := 0;
 
-   subtype Field       is Integer range 0 .. 255;
+   subtype Field       is Integer range 0 .. 2_147_483_647;
    subtype Number_Base is Integer range 2 .. 16;
 
    type Type_Set is (Lower_Case, Upper_Case);
@@ -47,6 +47,15 @@ package Ada.Text_IO is
    function Current_Input   return File_Type;
    function Current_Output  return File_Type;
    function Current_Error   return File_Type;
+
+   type File_Access is access constant File_Type;
+
+   function Standard_Input  return File_Access;
+   function Standard_Output return File_Access;
+   function Standard_Error  return File_Access;
+   function Current_Input   return File_Access;
+   function Current_Output  return File_Access;
+   function Current_Error   return File_Access;
 
    procedure Flush (File : in File_Type);
    procedure Flush;
@@ -95,6 +104,8 @@ package Ada.Text_IO is
    procedure Look_Ahead (Item : out Character; End_Of_Line : out Boolean);
    procedure Get_Immediate (File : in File_Type; Item : out Character);
    procedure Get_Immediate (Item : out Character);
+   procedure Get_Immediate (File : in File_Type; Item : out Character; Available : out Boolean);
+   procedure Get_Immediate (Item : out Character; Available : out Boolean);
 
    procedure Get (File : in File_Type; Item : out String);
    procedure Get (Item : out String);

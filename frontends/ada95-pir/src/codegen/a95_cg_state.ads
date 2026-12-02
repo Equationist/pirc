@@ -82,6 +82,11 @@ package A95_CG_State is
       In_Variant          : Boolean := False;
    end record;
 
+   -- True when a record component of an unconstrained/dynamic array subtype is
+   -- laid out inline as flat element bytes by a record representation clause
+   -- (RM 13.5.1), rather than as an inline @AdaArrDesc heap descriptor.
+   function Field_Is_Inline_Array (FE : Field_Entry; CTI : Type_Info) return Boolean;
+
    -- Key = (Rec_Type_Node << 32) | Comp_Def_Node
    function Pair_Hash (K : Unsigned_64) return Ada.Containers.Hash_Type;
    function Make_Pair_Key (A, B : Node_Id) return Unsigned_64;

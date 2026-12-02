@@ -210,6 +210,11 @@ run_case "multi_streams" \
     "$TDIR/multi/reg_stream.adb" \
     "$TDIR/multi/multi_streams_main.adb"
 
+run_case "multi_acats_ops" \
+    "$TDIR/multi/reg_acats_ops.ads" \
+    "$TDIR/multi/reg_acats_ops.adb" \
+    "$TDIR/multi/multi_acats_main.adb"
+
 echo "=== [4/4] Ada 95 Negative Legality Tests ==="
 for f in "$TDIR"/neg/*.ada; do
     base="$(basename "$f" .ada)"

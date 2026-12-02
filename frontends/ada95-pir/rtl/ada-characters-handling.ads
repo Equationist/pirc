@@ -9,6 +9,7 @@ package Ada.Characters.Handling is
    function Is_Upper   (Item : in Character) return Boolean;
    function Is_Basic   (Item : in Character) return Boolean;
    function Is_Digit   (Item : in Character) return Boolean;
+   function Is_Decimal_Digit (Item : in Character) return Boolean renames Is_Digit;
    function Is_Hexadecimal_Digit (Item : in Character) return Boolean;
    function Is_Alphanumeric (Item : in Character) return Boolean;
    function Is_Special (Item : in Character) return Boolean;

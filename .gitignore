@@ -61,3 +61,7 @@ a.out
 !frontends/diana/frontend/*/src/*.a
 !frontends/diana/misc/*.a
 !frontends/diana/source/*.a
+
+# ACATS 2.6 Ada 95 test sources use .A extension (do not ignore as C static archives)
+!tests/acats26/**/*.A
+!tests/acats26/**/*.a

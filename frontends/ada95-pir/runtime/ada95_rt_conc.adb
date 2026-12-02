@@ -18,7 +18,8 @@ package body Ada95_Rt_Conc is
 
    EXC_OCC_SIZE : constant := 272;
 
-   -- TLS slots (0..4 owned by Ada95_Rt_Sys; 8..15 owned by Ada95_Rt_Conc)
+   -- TLS slots (0..4 owned by Ada95_Rt_Sys; 7..15 owned by Ada95_Rt_Conc)
+   TLS_ABORT_DEFER : constant := 7;  -- nesting depth of abort-deferred operations (RM 9.8)
    TLS_REQ_ACTIVE  : constant := 8;
    TLS_REQ_TARGET  : constant := 9;
    TLS_REQ_IDX     : constant := 10;
@@ -28,16 +29,24 @@ package body Ada95_Rt_Conc is
    TLS_MAIN_WAKE   : constant := 14; -- lazy { mtx, cv } for main thread (Task_Self = 0)
    TLS_EXC_SCRATCH : constant := 15; -- lazy 272-byte scratch buffer for Ada_Pir_Raise_Occ
 
-   -- Unified Call_Node Layout (312 bytes) for both task & protected entry queues:
+   -- Unified Call_Node Layout (344 bytes) for both task & protected entry queues:
    --   off   0: next       (i64)
    --   off   8: params     (i64 / pkt ptr)
    --   off  16: done       (i32: 0=queued, 1=accepted, 2=done_ok, 3=done_exc,
-   --                             4=requeued, 5=aborted/target_dead, 6=caller_aborted)
+   --                             4=requeued, 5=aborted/target_dead, 6=caller_aborted,
+   --                             7=prot_prog_err, 8=cancelled_cond)
    --   off  20: req_kind   (i32: 0=task, 1=protected)
    --   off  24: req_target (i64)
    --   off  32: req_idx    (i32)
    --   off  36: req_abort  (i32)
    --   off  40: exc_occ    (272 bytes: 40..311)
+   --   off 312: atc_ptr    (i64: optional ATC frame ptr for immediate trigger notification)
+   --   off 320: abortable  (i32: 1=abortable, 0=requeued without abort)
+   --   off 324: call_mode  (i32: 0=uncond, 1=cond, 2=timed)
+   --   off 328: deadline   (i64: monotonic deadline ns for timed calls)
+   --   off 336: req_ack    (i32: synchronous requeue handshake ack)
+   --   off 340: pad        (i32)
+   --   off 344: req_node   (i64: pre-enqueued target Call_Node for FIFO Prot->Task requeue)
    CN_OFF_NEXT       : constant := 0;
    CN_OFF_PARAMS     : constant := 8;
    CN_OFF_DONE       : constant := 16;
@@ -46,7 +55,13 @@ package body Ada95_Rt_Conc is
    CN_OFF_REQ_IDX    : constant := 32;
    CN_OFF_REQ_ABORT  : constant := 36;
    CN_OFF_EXC        : constant := 40;
-   CN_SIZE           : constant := 312;
+   CN_OFF_ATC        : constant := 312;
+   CN_OFF_ABORTABLE  : constant := 320;
+   CN_OFF_CALL_MODE  : constant := 324;
+   CN_OFF_DEADLINE   : constant := 328;
+   CN_OFF_REQ_ACK    : constant := 336;
+   CN_OFF_REQ_NODE   : constant := 344;
+   CN_SIZE           : constant := 352;
 
    CALL_QUEUED          : constant := 0;
    CALL_ACCEPTED        : constant := 1;
@@ -55,8 +70,10 @@ package body Ada95_Rt_Conc is
    CALL_REQUEUED        : constant := 4;
    CALL_ABORTED         : constant := 5;
    CALL_CANCELLED_ABORT : constant := 6;
+   CALL_PROT_PROG_ERR   : constant := 7;
+   CALL_CANCELLED_COND  : constant := 8;
 
-   -- Protected Object Header Layout (64 bytes):
+   -- Protected Object Header Layout (80 bytes):
    --   off  0: mtx          (i64)
    --   off  8: cv           (i64)
    --   off 16: obj_ptr      (i64)
@@ -66,15 +83,20 @@ package body Ada95_Rt_Conc is
    --   off 40: body_tbl     (i64 -> [num_entries x ptr])
    --   off 48: queue_heads  (i64 -> [num_entries x ptr])
    --   off 56: queue_counts (i64 -> [num_entries x i32])
-   PROT_OFF_MTX    : constant := 0;
-   PROT_OFF_CV     : constant := 8;
-   PROT_OFF_OBJ    : constant := 16;
-   PROT_OFF_NE     : constant := 24;
-   PROT_OFF_BTBL   : constant := 32;
-   PROT_OFF_BODYT  : constant := 40;
-   PROT_OFF_QH     : constant := 48;
-   PROT_OFF_QC     : constant := 56;
-   PROT_SIZE       : constant := 64;
+   --   off 64: waiters      (i32: active threads waiting on cv)
+   --   off 68: finalized    (i32: 1 once Prot_Destroy begins)
+   --   off 72: pad2         (i64)
+   PROT_OFF_MTX       : constant := 0;
+   PROT_OFF_CV        : constant := 8;
+   PROT_OFF_OBJ       : constant := 16;
+   PROT_OFF_NE        : constant := 24;
+   PROT_OFF_BTBL      : constant := 32;
+   PROT_OFF_BODYT     : constant := 40;
+   PROT_OFF_QH        : constant := 48;
+   PROT_OFF_QC        : constant := 56;
+   PROT_OFF_WAITERS   : constant := 64;
+   PROT_OFF_FINALIZED : constant := 68;
+   PROT_SIZE          : constant := 80;
 
    -- Task Entry Queue Header (24 bytes per entry):
    --   off  0: head  (i64)
@@ -86,7 +108,7 @@ package body Ada95_Rt_Conc is
    EQ_OFF_COUNT : constant := 16;
    EQ_SIZE      : constant := 24;
 
-   -- Master Record Layout (48 bytes):
+   -- Master Record Layout (64 bytes):
    --   off  0: mtx              (i64)
    --   off  8: cv               (i64)
    --   off 16: task_head        (i64)
@@ -95,7 +117,9 @@ package body Ada95_Rt_Conc is
    --   off 32: term_wait_count  (i32)
    --   off 36: master_completed (i32)
    --   off 40: should_terminate (i32)
-   --   off 44: pad              (i32)
+   --   off 44: activated        (i32: 1 once Master_Activate has run on this master)
+   --   off 48: parent_task      (i64: owning task TCB, or 0 for env/main)
+   --   off 56: next_child_mst   (i64: next sibling master in parent_task's list)
    MST_OFF_MTX         : constant := 0;
    MST_OFF_CV          : constant := 8;
    MST_OFF_TASK_HEAD   : constant := 16;
@@ -104,9 +128,12 @@ package body Ada95_Rt_Conc is
    MST_OFF_TERM_WAIT   : constant := 32;
    MST_OFF_COMPLETED_M : constant := 36;
    MST_OFF_SHOULD_TERM : constant := 40;
-   MST_SIZE            : constant := 48;
+   MST_OFF_ACTIVATED   : constant := 44;
+   MST_OFF_PARENT_TASK : constant := 48;
+   MST_OFF_NEXT_CHILD  : constant := 56;
+   MST_SIZE            : constant := 64;
 
-   -- Task Control Block (TCB, 144 bytes):
+   -- Task Control Block (TCB, 160 bytes):
    --   off   0: mtx           (i64)
    --   off   8: cv            (i64)
    --   off  16: body_fn       (i64, always /= 0 for real tasks)
@@ -129,7 +156,12 @@ package body Ada95_Rt_Conc is
    --   off 116: cur_call_idx  (i32)
    --   off 120: cur_call_tgt  (i64)
    --   off 128: cur_call_node (i64)
-   --   off 136: pad           (i64)
+   --   off 136: child_mst     (i64: head of active child masters created by this task)
+   --   off 144: cur_call_abt  (i32: 1=abortable, 0=abort-deferred requeue)
+   --   off 148: in_mst_leave  (i32: 1 while blocked in Master_Leave)
+   --   off 152: body_done     (i32: atomic 1 once task body completed, waiting for dependents)
+   --   off 156: pad           (i32)
+   --   off 160: elab_flag     (i64: optional ptr to local task type ABE flag byte)
    TCB_OFF_MTX           : constant := 0;
    TCB_OFF_CV            : constant := 8;
    TCB_OFF_BODY_FN       : constant := 16;
@@ -152,24 +184,32 @@ package body Ada95_Rt_Conc is
    TCB_OFF_CUR_CALL_IDX  : constant := 116;
    TCB_OFF_CUR_CALL_TGT  : constant := 120;
    TCB_OFF_CUR_CALL_NODE : constant := 128;
-   TCB_SIZE              : constant := 144;
+   TCB_OFF_CHILD_MST     : constant := 136;
+   TCB_OFF_CUR_CALL_ABT  : constant := 144;
+   TCB_OFF_IN_MST_LEAVE  : constant := 148;
+   TCB_OFF_BODY_DONE     : constant := 152;
+   TCB_OFF_ELAB_FLAG     : constant := 160;
+   TCB_SIZE              : constant := 168;
 
-   -- Cooperative ATC Frame Layout (96 bytes):
-   --   off  0: wake_mtx  (i64)
-   --   off  8: wake_cv   (i64)
-   --   off 16: zero_fn   (i64: ALWAYS 0, distinguishes ATC helper from TCB in Task_Trampoline)
-   --   off 24: magic     (i64: ATC_MAGIC)
-   --   off 32: prev      (i64: previous frame on TLS_ATC_TOP stack)
-   --   off 40: deadline  (i64: monotonic deadline ns for delay-ATC)
-   --   off 48: kind      (i32: 0=delay, 1=entry)
-   --   off 52: triggered (i32: atomic 0/1)
-   --   off 56: cancelled (i32: atomic 0/1)
-   --   off 60: tgt_kind  (i32: 0=task, 1=prot)
-   --   off 64: target    (i64)
-   --   off 72: entry_idx (i32)
-   --   off 76: pad       (i32)
-   --   off 80: pkt       (i64)
-   --   off 88: thread    (i64)
+   -- Cooperative ATC Frame Layout (376 bytes):
+   --   off   0: wake_mtx  (i64)
+   --   off   8: wake_cv   (i64)
+   --   off  16: zero_fn   (i64: ALWAYS 0, distinguishes ATC helper from TCB in Task_Trampoline)
+   --   off  24: magic     (i64: ATC_MAGIC)
+   --   off  32: prev      (i64: previous frame on TLS_ATC_TOP stack)
+   --   off  40: deadline  (i64: monotonic deadline ns for delay-ATC)
+   --   off  48: kind      (i32: 0=delay, 1=entry)
+   --   off  52: triggered (i32: atomic 0/1)
+   --   off  56: cancelled (i32: atomic 0/1)
+   --   off  60: tgt_kind  (i32: 0=task, 1=prot)
+   --   off  64: target    (i64)
+   --   off  72: entry_idx (i32)
+   --   off  76: pad       (i32)
+   --   off  80: pkt       (i64)
+   --   off  88: thread    (i64)
+   --   off  96: exc_kind  (i32: 0=none, 1=occ, 2=tasking_error, 3=program_error)
+   --   off 100: queued    (i32: atomic 0/1: set once initial entry call is queued/resolved)
+   --   off 104: exc_occ   (272 bytes: 104..375)
    ATC_OFF_WAKE_MTX  : constant := 0;
    ATC_OFF_WAKE_CV   : constant := 8;
    ATC_OFF_ZERO_FN   : constant := 16;
@@ -184,15 +224,24 @@ package body Ada95_Rt_Conc is
    ATC_OFF_ENTRY_IDX : constant := 72;
    ATC_OFF_PKT       : constant := 80;
    ATC_OFF_THREAD    : constant := 88;
-   ATC_SIZE          : constant := 96;
+   ATC_OFF_EXC_KIND  : constant := 96;
+   ATC_OFF_QUEUED    : constant := 100;
+   ATC_OFF_EXC       : constant := 104;
+   ATC_SIZE          : constant := 376;
    ATC_MAGIC         : constant := 1096041299;
 
-   -- Private imports for PIR atomic helpers (already defined in ada95_rt_pir.pir)
+   -- Private imports for PIR atomic & stack-guard helpers
    function Atomic_Load_I32 (Addr : Long_Integer) return Integer;
    pragma Import (C, Atomic_Load_I32, "ada_pir_atomic_load_i32");
 
    procedure Atomic_Store_I32 (Addr : Long_Integer; Val : Integer);
    pragma Import (C, Atomic_Store_I32, "ada_pir_atomic_store_i32");
+
+   function Pir_Os_Stack_Guard_Install return Long_Integer;
+   pragma Import (C, Pir_Os_Stack_Guard_Install, "__pir_os_stack_guard_install");
+
+   procedure Pir_Os_Stack_Guard_Uninstall (Token : Long_Integer);
+   pragma Import (C, Pir_Os_Stack_Guard_Uninstall, "__pir_os_stack_guard_uninstall");
 
    -- Lazily initialized global environment master for library-level tasks
    Env_Master_Ptr : Long_Integer := 0;
@@ -230,6 +279,55 @@ package body Ada95_Rt_Conc is
       return W;
    end Get_Thread_Wake_Rec;
 
+   procedure Defer_Abort_Push is
+      D : constant Long_Integer := Ada_Pir_Tls_Get (TLS_ABORT_DEFER);
+   begin
+      Ada_Pir_Tls_Set (TLS_ABORT_DEFER, D + 1);
+   end Defer_Abort_Push;
+
+   procedure Defer_Abort_Pop is
+      D : constant Long_Integer := Ada_Pir_Tls_Get (TLS_ABORT_DEFER);
+   begin
+      if D > 0 then
+         Ada_Pir_Tls_Set (TLS_ABORT_DEFER, D - 1);
+      end if;
+   end Defer_Abort_Pop;
+
+   -- Exported abort deferral entry points for RM 9.8(5)-(11) controlled operations
+   procedure Abort_Defer;
+   pragma Export (C, Abort_Defer, "__ada_abort_defer");
+
+   procedure Abort_Undefer;
+   pragma Export (C, Abort_Undefer, "__ada_abort_undefer");
+
+   procedure Abort_Defer is
+   begin
+      Defer_Abort_Push;
+   end Abort_Defer;
+
+   procedure Abort_Undefer is
+   begin
+      Defer_Abort_Pop;
+   end Abort_Undefer;
+
+   -- Immediately notify an ATC frame attached to a completing Call_Node (eliminates
+   -- the race where a proxied protected entry completes before Atc_Entry_Worker wakes up).
+   procedure Notify_Node_Atc (Node : Long_Integer; Exc_Kind : Integer) is
+      Atc : Long_Integer;
+   begin
+      if Node = 0 then
+         return;
+      end if;
+      Atc := Ada_Pir_Load_I64 (Node + CN_OFF_ATC);
+      if Atc /= 0 then
+         if Exc_Kind = 1 then
+            Ada_Pir_Memcpy (Atc + ATC_OFF_EXC, Node + CN_OFF_EXC, EXC_OCC_SIZE);
+         end if;
+         Ada_Pir_Store_I32 (Atc + ATC_OFF_EXC_KIND, Exc_Kind);
+         Atomic_Store_I32 (Atc + ATC_OFF_TRIGGERED, 1);
+      end if;
+   end Notify_Node_Atc;
+
    function Alloc_Call_Node (Params : Long_Integer) return Long_Integer is
       Node : constant Long_Integer := Alloc_Addr (CN_SIZE);
    begin
@@ -240,15 +338,24 @@ package body Ada95_Rt_Conc is
       Ada_Pir_Store_I64 (Node + CN_OFF_REQ_TARGET, 0);
       Ada_Pir_Store_I32 (Node + CN_OFF_REQ_IDX, 0);
       Ada_Pir_Store_I32 (Node + CN_OFF_REQ_ABORT, 0);
+      Ada_Pir_Store_I64 (Node + CN_OFF_ATC, 0);
+      Ada_Pir_Store_I32 (Node + CN_OFF_ABORTABLE, 1);
+      Ada_Pir_Store_I32 (Node + CN_OFF_CALL_MODE, 0);
+      Ada_Pir_Store_I64 (Node + CN_OFF_DEADLINE, 0);
+      Ada_Pir_Store_I32 (Node + CN_OFF_REQ_ACK, 0);
+      Ada_Pir_Store_I64 (Node + CN_OFF_REQ_NODE, 0);
       return Node;
    end Alloc_Call_Node;
 
-   -- Forward declaration for cross-kind requeue dispatcher
-   procedure Do_Call_Loop
-     (Init_Kind   : Integer;
-      Init_Target : Long_Integer;
-      Init_Idx    : Integer;
-      Params      : Long_Integer);
+   -- Forward declaration for unified cross-kind entry call + requeue dispatcher
+   function Do_Call_Loop_Ex
+     (Init_Kind      : Integer;
+      Init_Target    : Long_Integer;
+      Init_Idx       : Integer;
+      Params         : Long_Integer;
+      Init_Mode      : Integer;
+      Init_Deadline  : Long_Integer;
+      Init_Abortable : Boolean) return Integer;
 
    -- =========================================================================
    -- Task Entry Queue & Open-Entry Helpers (caller must hold Task.Mtx)
@@ -394,6 +501,7 @@ package body Ada95_Rt_Conc is
       Ada_Pir_Store_I32 (Self + TCB_OFF_CUR_CALL_IDX, 0);
       Ada_Pir_Store_I64 (Self + TCB_OFF_CUR_CALL_TGT, 0);
       Ada_Pir_Store_I64 (Self + TCB_OFF_CUR_CALL_NODE, 0);
+      Ada_Pir_Store_I32 (Self + TCB_OFF_CUR_CALL_ABT, 0);
       Pir_Os_Mutex_Unlock (SMtx);
    end Clear_Self_Cur_Call;
 
@@ -417,43 +525,20 @@ package body Ada95_Rt_Conc is
       end if;
       QH := Pir_Os_Calloc (Long_Integer (NE), 8);
       QC := Pir_Os_Calloc (Long_Integer (NE), 4);
-      Ada_Pir_Store_I64 (H + PROT_OFF_MTX,   Pir_Os_Mutex_New (1));
-      Ada_Pir_Store_I64 (H + PROT_OFF_CV,    Pir_Os_Cond_New);
-      Ada_Pir_Store_I64 (H + PROT_OFF_OBJ,   Obj_Ptr);
-      Ada_Pir_Store_I32 (H + PROT_OFF_NE,    Num_Entries);
-      Ada_Pir_Store_I32 (H + 28,             0);
-      Ada_Pir_Store_I64 (H + PROT_OFF_BTBL,  Barrier_Tbl);
-      Ada_Pir_Store_I64 (H + PROT_OFF_BODYT, Body_Tbl);
-      Ada_Pir_Store_I64 (H + PROT_OFF_QH,    QH);
-      Ada_Pir_Store_I64 (H + PROT_OFF_QC,    QC);
+      Ada_Pir_Store_I64 (H + PROT_OFF_MTX,       Pir_Os_Mutex_New (1));
+      Ada_Pir_Store_I64 (H + PROT_OFF_CV,        Pir_Os_Cond_New);
+      Ada_Pir_Store_I64 (H + PROT_OFF_OBJ,       Obj_Ptr);
+      Ada_Pir_Store_I32 (H + PROT_OFF_NE,        Num_Entries);
+      Ada_Pir_Store_I32 (H + 28,                 0);
+      Ada_Pir_Store_I64 (H + PROT_OFF_BTBL,      Barrier_Tbl);
+      Ada_Pir_Store_I64 (H + PROT_OFF_BODYT,     Body_Tbl);
+      Ada_Pir_Store_I64 (H + PROT_OFF_QH,        QH);
+      Ada_Pir_Store_I64 (H + PROT_OFF_QC,        QC);
+      Ada_Pir_Store_I32 (H + PROT_OFF_WAITERS,   0);
+      Ada_Pir_Store_I32 (H + PROT_OFF_FINALIZED, 0);
+      Ada_Pir_Store_I64 (H + 72,                 0);
       return H;
    end Prot_Create;
-
-   procedure Prot_Destroy (Hdr : Long_Integer) is
-   begin
-      if Hdr = 0 then
-         return;
-      end if;
-      Pir_Os_Cond_Free (Ada_Pir_Load_I64 (Hdr + PROT_OFF_CV));
-      Pir_Os_Mutex_Free (Ada_Pir_Load_I64 (Hdr + PROT_OFF_MTX));
-      Free_Addr (Ada_Pir_Load_I64 (Hdr + PROT_OFF_QH));
-      Free_Addr (Ada_Pir_Load_I64 (Hdr + PROT_OFF_QC));
-      Free_Addr (Hdr);
-   end Prot_Destroy;
-
-   procedure Prot_Lock (Hdr : Long_Integer) is
-   begin
-      if Hdr /= 0 then
-         Pir_Os_Mutex_Lock (Ada_Pir_Load_I64 (Hdr + PROT_OFF_MTX));
-      end if;
-   end Prot_Lock;
-
-   procedure Prot_Unlock (Hdr : Long_Integer) is
-   begin
-      if Hdr /= 0 then
-         Pir_Os_Mutex_Unlock (Ada_Pir_Load_I64 (Hdr + PROT_OFF_MTX));
-      end if;
-   end Prot_Unlock;
 
    procedure Enqueue_Prot_Node (Hdr : Long_Integer; EIdx : Integer; Node : Long_Integer) is
       QH  : constant Long_Integer := Ada_Pir_Load_I64 (Hdr + PROT_OFF_QH);
@@ -519,10 +604,146 @@ package body Ada95_Rt_Conc is
       return False;
    end Remove_Prot_Node;
 
+   -- Cancel every queued caller across all entries with Program_Error (RM 9.4(20), 9.5.3(7)).
+   -- Caller MUST hold Hdr.Mtx.
+   procedure Fail_All_Prot_Queues_Locked (Hdr : Long_Integer) is
+      NE   : constant Integer := Ada_Pir_Load_I32 (Hdr + PROT_OFF_NE);
+      Cv   : constant Long_Integer := Ada_Pir_Load_I64 (Hdr + PROT_OFF_CV);
+      Node : Long_Integer;
+   begin
+      for I in 0 .. NE - 1 loop
+         loop
+            Node := Dequeue_Prot_Node (Hdr, I);
+            exit when Node = 0;
+            Ada_Pir_Store_I32 (Node + CN_OFF_DONE, CALL_PROT_PROG_ERR);
+            Notify_Node_Atc (Node, 3);
+         end loop;
+      end loop;
+      Pir_Os_Cond_Broadcast (Cv);
+   end Fail_All_Prot_Queues_Locked;
+
+   procedure Prot_Destroy (Hdr : Long_Integer) is
+      Mtx : Long_Integer;
+      Cv  : Long_Integer;
+   begin
+      if Hdr = 0 then
+         return;
+      end if;
+      Mtx := Ada_Pir_Load_I64 (Hdr + PROT_OFF_MTX);
+      Cv  := Ada_Pir_Load_I64 (Hdr + PROT_OFF_CV);
+      Pir_Os_Mutex_Lock (Mtx);
+      Ada_Pir_Store_I32 (Hdr + PROT_OFF_FINALIZED, 1);
+      Fail_All_Prot_Queues_Locked (Hdr);
+      while Ada_Pir_Load_I32 (Hdr + PROT_OFF_WAITERS) > 0 loop
+         Pir_Os_Cond_Wait (Cv, Mtx);
+      end loop;
+      Pir_Os_Mutex_Unlock (Mtx);
+      Pir_Os_Cond_Free (Cv);
+      Pir_Os_Mutex_Free (Mtx);
+      Free_Addr (Ada_Pir_Load_I64 (Hdr + PROT_OFF_QH));
+      Free_Addr (Ada_Pir_Load_I64 (Hdr + PROT_OFF_QC));
+      Free_Addr (Hdr);
+   end Prot_Destroy;
+
+   -- Finalizer callback registered by Emit_Init_Protected on the scope Fin_List (RM 9.4(20))
+   procedure Prot_Fin_Obj (Obj_Ptr : Long_Integer);
+   pragma Export (C, Prot_Fin_Obj, "__ada_prot_fin_obj");
+
+   procedure Prot_Fin_Obj (Obj_Ptr : Long_Integer) is
+      Hdr : Long_Integer;
+   begin
+      if Obj_Ptr = 0 then
+         return;
+      end if;
+      Hdr := Ada_Pir_Load_I64 (Obj_Ptr);
+      if Hdr /= 0 then
+         Ada_Pir_Store_I64 (Obj_Ptr, 0);
+         Prot_Destroy (Hdr);
+      end if;
+   end Prot_Fin_Obj;
+
+   procedure Prot_Lock (Hdr : Long_Integer) is
+   begin
+      if Hdr /= 0 then
+         Pir_Os_Mutex_Lock (Ada_Pir_Load_I64 (Hdr + PROT_OFF_MTX));
+         Defer_Abort_Push;
+      end if;
+   end Prot_Lock;
+
+   procedure Prot_Unlock (Hdr : Long_Integer) is
+   begin
+      if Hdr /= 0 then
+         Defer_Abort_Pop;
+         Pir_Os_Mutex_Unlock (Ada_Pir_Load_I64 (Hdr + PROT_OFF_MTX));
+      end if;
+   end Prot_Unlock;
+
+   -- Evaluate barrier while abort-deferred: returns 0=false, 1=true, 2=exception raised
+   function Eval_Prot_Barrier_Locked
+     (BFn  : Long_Integer;
+      Obj  : Long_Integer;
+      EIdx : Integer) return Integer
+   is
+      Res : Integer;
+   begin
+      if BFn = 0 then
+         return 1;
+      end if;
+      Defer_Abort_Push;
+      Res := Ada_Pir_Call_Prot_Barrier_Idx (BFn, Obj, EIdx);
+      Defer_Abort_Pop;
+      return Res;
+   end Eval_Prot_Barrier_Locked;
+
+   -- Synchronously pre-enqueue a Call_Node onto a target task's entry queue while still
+   -- inside a protected action (strict Prot.Mtx -> Task.Mtx lock order; preserves exact
+   -- FIFO requeue order across consecutive proxy executions — RM 9.5.4(7)).
+   function Pre_Enqueue_Task_Requeue
+     (T_Tgt     : Long_Integer;
+      T_Idx     : Integer;
+      Params    : Long_Integer;
+      T_Abt     : Integer;
+      Call_Mode : Integer;
+      Deadline  : Long_Integer) return Long_Integer
+   is
+      TMtx : constant Long_Integer := Ada_Pir_Load_I64 (T_Tgt + TCB_OFF_MTX);
+      TCv  : constant Long_Integer := Ada_Pir_Load_I64 (T_Tgt + TCB_OFF_CV);
+      TN   : constant Long_Integer := Alloc_Call_Node (Params);
+      Eff_M : Integer := Call_Mode;
+   begin
+      Ada_Pir_Store_I32 (TN + CN_OFF_ABORTABLE, T_Abt);
+      if T_Abt = 0 then
+         Eff_M := 0;
+      end if;
+      Ada_Pir_Store_I32 (TN + CN_OFF_CALL_MODE, Eff_M);
+      Ada_Pir_Store_I64 (TN + CN_OFF_DEADLINE, Deadline);
+
+      Pir_Os_Mutex_Lock (TMtx);
+      if Ada_Pir_Load_I32 (T_Tgt + TCB_OFF_STATE) >= 2
+        or else Atomic_Load_I32 (T_Tgt + TCB_OFF_ABNORMAL) /= 0
+        or else Atomic_Load_I32 (T_Tgt + TCB_OFF_BODY_DONE) /= 0
+      then
+         Ada_Pir_Store_I32 (TN + CN_OFF_DONE, CALL_ABORTED);
+      elsif Eff_M = 1
+        and then (not Is_Entry_Open (T_Tgt, T_Idx)
+                  or else Task_Queue_Count_Locked (T_Tgt, T_Idx) > 0)
+      then
+         Ada_Pir_Store_I32 (TN + CN_OFF_DONE, CALL_CANCELLED_COND);
+      else
+         if Eff_M = 1 then
+            Clear_Open_Entries (T_Tgt);
+         end if;
+         Task_Queue_Enqueue (T_Tgt, T_Idx, TN);
+         Pir_Os_Cond_Broadcast (TCv);
+      end if;
+      Pir_Os_Mutex_Unlock (TMtx);
+      return TN;
+   end Pre_Enqueue_Task_Requeue;
+
    -- Service all open non-empty entry queues while mutex is held (proxy execution).
-   -- Exceptions raised inside a proxied entry body are trapped into Node.exc_occ and
-   -- delivered to the waiting caller without propagating into the servicing task.
-   procedure Service_Prot_Queues (Hdr : Long_Integer) is
+   -- Returns True iff evaluating a barrier propagated an exception (in which case
+   -- all queued callers across all entries have already been woken with Program_Error).
+   function Service_Prot_Queues (Hdr : Long_Integer) return Boolean is
       NE    : constant Integer := Ada_Pir_Load_I32 (Hdr + PROT_OFF_NE);
       Obj   : constant Long_Integer := Ada_Pir_Load_I64 (Hdr + PROT_OFF_OBJ);
       BTbl  : constant Long_Integer := Ada_Pir_Load_I64 (Hdr + PROT_OFF_BTBL);
@@ -533,6 +754,7 @@ package body Ada95_Rt_Conc is
       BFn   : Long_Integer;
       EFn   : Long_Integer;
       Node  : Long_Integer;
+      BR    : Integer;
       Rc    : Integer;
    begin
       while Again loop
@@ -540,7 +762,11 @@ package body Ada95_Rt_Conc is
          for I in 0 .. NE - 1 loop
             if Ada_Pir_Load_I32 (QC + Long_Integer (I) * 4) > 0 then
                BFn := Ada_Pir_Load_I64 (BTbl + Long_Integer (I) * 8);
-               if BFn = 0 or else Ada_Pir_Call_Prot_Barrier_Idx (BFn, Obj, I) /= 0 then
+               BR  := Eval_Prot_Barrier_Locked (BFn, Obj, I);
+               if BR = 2 then
+                  Fail_All_Prot_Queues_Locked (Hdr);
+                  return True;
+               elsif BR /= 0 then
                   Node := Dequeue_Prot_Node (Hdr, I);
                   if Node /= 0 then
                      Ada_Pir_Store_I32 (Node + CN_OFF_DONE, CALL_ACCEPTED);
@@ -548,13 +774,16 @@ package body Ada95_Rt_Conc is
                      EFn := Ada_Pir_Load_I64 (BodyT + Long_Integer (I) * 8);
                      Rc := 0;
                      if EFn /= 0 then
+                        Defer_Abort_Push;
                         Rc := Ada_Pir_Call_Prot_Entry_Idx
                           (EFn, Obj, Ada_Pir_Load_I64 (Node + CN_OFF_PARAMS), I, Node + CN_OFF_EXC);
+                        Defer_Abort_Pop;
                      end if;
                      if Rc /= 0 then
                         -- Exception occurrence was copied directly into Node + CN_OFF_EXC
                         Ada_Pir_Tls_Set (TLS_REQ_ACTIVE, 0);
                         Ada_Pir_Store_I32 (Node + CN_OFF_DONE, CALL_DONE_EXC);
+                        Notify_Node_Atc (Node, 1);
                         Pir_Os_Cond_Broadcast (Cv);
                      elsif Ada_Pir_Tls_Get (TLS_REQ_ACTIVE) /= 0 then
                         declare
@@ -565,19 +794,63 @@ package body Ada95_Rt_Conc is
                         begin
                            Ada_Pir_Tls_Set (TLS_REQ_ACTIVE, 0);
                            if T_Kind = 1 and then T_Tgt = Hdr then
-                              Ada_Pir_Store_I32 (Node + CN_OFF_DONE, CALL_QUEUED);
-                              Enqueue_Prot_Node (Hdr, T_Idx, Node);
+                              if T_Abt /= 0 and then Ada_Pir_Load_I32 (Node + CN_OFF_CALL_MODE) = 1 then
+                                 declare
+                                    TBFn : constant Long_Integer := Ada_Pir_Load_I64 (BTbl + Long_Integer (T_Idx) * 8);
+                                    TBR  : Integer := 0;
+                                 begin
+                                    if Ada_Pir_Load_I32 (QC + Long_Integer (T_Idx) * 4) = 0 then
+                                       TBR := Eval_Prot_Barrier_Locked (TBFn, Obj, T_Idx);
+                                       if TBR = 2 then
+                                          Ada_Pir_Store_I32 (Node + CN_OFF_DONE, CALL_PROT_PROG_ERR);
+                                          Notify_Node_Atc (Node, 3);
+                                          Fail_All_Prot_Queues_Locked (Hdr);
+                                          return True;
+                                       end if;
+                                    end if;
+                                    if TBR = 0 then
+                                       Ada_Pir_Store_I32 (Node + CN_OFF_DONE, CALL_CANCELLED_COND);
+                                       Pir_Os_Cond_Broadcast (Cv);
+                                    else
+                                       Ada_Pir_Store_I32 (Node + CN_OFF_ABORTABLE, T_Abt);
+                                       Ada_Pir_Store_I32 (Node + CN_OFF_DONE, CALL_QUEUED);
+                                       Enqueue_Prot_Node (Hdr, T_Idx, Node);
+                                    end if;
+                                 end;
+                              else
+                                 Ada_Pir_Store_I32 (Node + CN_OFF_ABORTABLE, T_Abt);
+                                 if T_Abt = 0 then
+                                    Ada_Pir_Store_I32 (Node + CN_OFF_CALL_MODE, 0);
+                                 end if;
+                                 Ada_Pir_Store_I32 (Node + CN_OFF_DONE, CALL_QUEUED);
+                                 Enqueue_Prot_Node (Hdr, T_Idx, Node);
+                              end if;
                            else
                               Ada_Pir_Store_I32 (Node + CN_OFF_REQ_KIND, T_Kind);
                               Ada_Pir_Store_I64 (Node + CN_OFF_REQ_TARGET, T_Tgt);
                               Ada_Pir_Store_I32 (Node + CN_OFF_REQ_IDX, T_Idx);
                               Ada_Pir_Store_I32 (Node + CN_OFF_REQ_ABORT, T_Abt);
+                              if T_Kind = 0 and then T_Tgt /= 0
+                                and then Ada_Pir_Load_I64 (Node + CN_OFF_ATC) = 0
+                              then
+                                 Ada_Pir_Store_I64
+                                   (Node + CN_OFF_REQ_NODE,
+                                    Pre_Enqueue_Task_Requeue
+                                      (T_Tgt, T_Idx,
+                                       Ada_Pir_Load_I64 (Node + CN_OFF_PARAMS),
+                                       T_Abt,
+                                       Ada_Pir_Load_I32 (Node + CN_OFF_CALL_MODE),
+                                       Ada_Pir_Load_I64 (Node + CN_OFF_DEADLINE)));
+                              else
+                                 Ada_Pir_Store_I64 (Node + CN_OFF_REQ_NODE, 0);
+                              end if;
                               Ada_Pir_Store_I32 (Node + CN_OFF_DONE, CALL_REQUEUED);
                               Pir_Os_Cond_Broadcast (Cv);
                            end if;
                         end;
                      else
                         Ada_Pir_Store_I32 (Node + CN_OFF_DONE, CALL_DONE_OK);
+                        Notify_Node_Atc (Node, 0);
                         Pir_Os_Cond_Broadcast (Cv);
                      end if;
                      Again := True;
@@ -587,281 +860,42 @@ package body Ada95_Rt_Conc is
             end if;
          end loop;
       end loop;
+      return False;
    end Service_Prot_Queues;
 
    procedure Prot_Unlock_And_Service (Hdr : Long_Integer) is
+      Bar_Exc : Boolean;
+      pragma Unreferenced (Bar_Exc);
    begin
       if Hdr /= 0 then
-         Service_Prot_Queues (Hdr);
+         Bar_Exc := Service_Prot_Queues (Hdr);
+         Defer_Abort_Pop;
          Pir_Os_Mutex_Unlock (Ada_Pir_Load_I64 (Hdr + PROT_OFF_MTX));
       end if;
    end Prot_Unlock_And_Service;
 
-   -- Wait for a queued protected call node to finish (Mtx must be held on entry;
-   -- Mtx is ALWAYS unlocked and Node is ALWAYS freed on return).
-   -- If requeued externally, delegates to Do_Call_Loop.
-   procedure Finish_Prot_Node_Locked (Hdr : Long_Integer; Node : Long_Integer; Pkt : Long_Integer) is
-      Mtx  : constant Long_Integer := Ada_Pir_Load_I64 (Hdr + PROT_OFF_MTX);
-      Cv   : constant Long_Integer := Ada_Pir_Load_I64 (Hdr + PROT_OFF_CV);
-      Self : constant Long_Integer := Ada_Pir_Tls_Get (TLS_CURRENT_TASK);
-      St   : Integer;
-   begin
-      while Ada_Pir_Load_I32 (Node + CN_OFF_DONE) <= CALL_ACCEPTED loop
-         Pir_Os_Cond_Wait (Cv, Mtx);
-      end loop;
-      St := Ada_Pir_Load_I32 (Node + CN_OFF_DONE);
-      if St = CALL_DONE_EXC then
-         declare
-            Scratch : constant Long_Integer := Get_Tls_Exc_Scratch;
-         begin
-            Ada_Pir_Memcpy (Scratch, Node + CN_OFF_EXC, EXC_OCC_SIZE);
-            Free_Addr (Node);
-            Pir_Os_Mutex_Unlock (Mtx);
-            Clear_Self_Cur_Call (Self);
-            Ada_Pir_Raise_Occ (Scratch);
-         end;
-      elsif St = CALL_CANCELLED_ABORT then
-         Free_Addr (Node);
-         Pir_Os_Mutex_Unlock (Mtx);
-         Clear_Self_Cur_Call (Self);
-         Ada_Pir_Raise_Id (EXC_ABORT_SIGNAL);
-      elsif St = CALL_REQUEUED then
-         declare
-            N_Kind : constant Integer := Ada_Pir_Load_I32 (Node + CN_OFF_REQ_KIND);
-            N_Tgt  : constant Long_Integer := Ada_Pir_Load_I64 (Node + CN_OFF_REQ_TARGET);
-            N_Idx  : constant Integer := Ada_Pir_Load_I32 (Node + CN_OFF_REQ_IDX);
-         begin
-            Free_Addr (Node);
-            Pir_Os_Mutex_Unlock (Mtx);
-            Clear_Self_Cur_Call (Self);
-            Do_Call_Loop (N_Kind, N_Tgt, N_Idx, Pkt);
-         end;
-      else
-         Free_Addr (Node);
-         Pir_Os_Mutex_Unlock (Mtx);
-         Clear_Self_Cur_Call (Self);
-      end if;
-   end Finish_Prot_Node_Locked;
-
    procedure Prot_Entry_Call (Hdr : Long_Integer; Entry_Idx : Integer; Pkt : Long_Integer) is
+      Unused : Integer;
+      pragma Unreferenced (Unused);
    begin
-      Do_Call_Loop (1, Hdr, Entry_Idx, Pkt);
+      Unused := Do_Call_Loop_Ex (1, Hdr, Entry_Idx, Pkt, 0, 0, True);
    end Prot_Entry_Call;
 
    function Prot_Entry_Call_Cond (Hdr : Long_Integer; Entry_Idx : Integer; Pkt : Long_Integer) return Integer is
-      Mtx   : Long_Integer;
-      Obj   : Long_Integer;
-      BTbl  : Long_Integer;
-      BodyT : Long_Integer;
-      QC    : Long_Integer;
-      BFn   : Long_Integer;
-      EFn   : Long_Integer;
-      Exc_B : Long_Integer;
-      Rc    : Integer;
    begin
-      if Hdr = 0 then
-         Ada_Pir_Raise_Id (EXC_PROGRAM_ERROR);
-      end if;
-      Mtx   := Ada_Pir_Load_I64 (Hdr + PROT_OFF_MTX);
-      Obj   := Ada_Pir_Load_I64 (Hdr + PROT_OFF_OBJ);
-      BTbl  := Ada_Pir_Load_I64 (Hdr + PROT_OFF_BTBL);
-      BodyT := Ada_Pir_Load_I64 (Hdr + PROT_OFF_BODYT);
-      QC    := Ada_Pir_Load_I64 (Hdr + PROT_OFF_QC);
-
-      Pir_Os_Mutex_Lock (Mtx);
-      BFn := Ada_Pir_Load_I64 (BTbl + Long_Integer (Entry_Idx) * 8);
-      if Ada_Pir_Load_I32 (QC + Long_Integer (Entry_Idx) * 4) = 0
-        and then (BFn = 0 or else Ada_Pir_Call_Prot_Barrier_Idx (BFn, Obj, Entry_Idx) /= 0)
-      then
-         Ada_Pir_Tls_Set (TLS_REQ_ACTIVE, 0);
-         EFn := Ada_Pir_Load_I64 (BodyT + Long_Integer (Entry_Idx) * 8);
-         Rc := 0;
-         Exc_B := Alloc_Addr (EXC_OCC_SIZE);
-         if EFn /= 0 then
-            Rc := Ada_Pir_Call_Prot_Entry_Idx (EFn, Obj, Pkt, Entry_Idx, Exc_B);
-         end if;
-         if Rc /= 0 then
-            Ada_Pir_Tls_Set (TLS_REQ_ACTIVE, 0);
-            Service_Prot_Queues (Hdr);
-            Pir_Os_Mutex_Unlock (Mtx);
-            declare
-               Scratch : constant Long_Integer := Get_Tls_Exc_Scratch;
-            begin
-               Ada_Pir_Memcpy (Scratch, Exc_B, EXC_OCC_SIZE);
-               Free_Addr (Exc_B);
-               Ada_Pir_Raise_Occ (Scratch);
-            end;
-         end if;
-         Free_Addr (Exc_B);
-         if Ada_Pir_Tls_Get (TLS_REQ_ACTIVE) /= 0 then
-            declare
-               T_Kind : constant Integer := Integer (Ada_Pir_Tls_Get (TLS_REQ_KIND));
-               T_Tgt  : constant Long_Integer := Ada_Pir_Tls_Get (TLS_REQ_TARGET);
-               T_Idx  : constant Integer := Integer (Ada_Pir_Tls_Get (TLS_REQ_IDX));
-               Node   : Long_Integer;
-            begin
-               Ada_Pir_Tls_Set (TLS_REQ_ACTIVE, 0);
-               if T_Kind = 1 and then T_Tgt = Hdr then
-                  Node := Alloc_Call_Node (Pkt);
-                  Enqueue_Prot_Node (Hdr, T_Idx, Node);
-                  Service_Prot_Queues (Hdr);
-                  Finish_Prot_Node_Locked (Hdr, Node, Pkt);
-               else
-                  Service_Prot_Queues (Hdr);
-                  Pir_Os_Mutex_Unlock (Mtx);
-                  Do_Call_Loop (T_Kind, T_Tgt, T_Idx, Pkt);
-               end if;
-               return 1;
-            end;
-         end if;
-         Service_Prot_Queues (Hdr);
-         Pir_Os_Mutex_Unlock (Mtx);
-         return 1;
-      end if;
-      Pir_Os_Mutex_Unlock (Mtx);
-      return 0;
+      return Do_Call_Loop_Ex (1, Hdr, Entry_Idx, Pkt, 1, 0, True);
    end Prot_Entry_Call_Cond;
 
    function Prot_Entry_Call_Timed
      (Hdr       : Long_Integer;
       Entry_Idx : Integer;
       Pkt       : Long_Integer;
-      Delay_Ns  : Long_Integer) return Integer
-   is
-      Mtx      : Long_Integer;
-      Cv       : Long_Integer;
-      Obj      : Long_Integer;
-      BTbl     : Long_Integer;
-      BodyT    : Long_Integer;
-      QC       : Long_Integer;
-      BFn      : Long_Integer;
-      EFn      : Long_Integer;
-      Exc_B    : Long_Integer;
-      Node     : Long_Integer;
-      Self     : Long_Integer;
-      Deadline : Long_Integer;
-      Now      : Long_Integer;
-      Rem_Ns   : Long_Integer;
-      Rc       : Integer;
-      Removed  : Boolean;
-      pragma Unreferenced (Removed);
+      Delay_Ns  : Long_Integer) return Integer is
    begin
       if Delay_Ns <= 0 then
-         return Prot_Entry_Call_Cond (Hdr, Entry_Idx, Pkt);
+         return Do_Call_Loop_Ex (1, Hdr, Entry_Idx, Pkt, 1, 0, True);
       end if;
-      if Hdr = 0 then
-         Ada_Pir_Raise_Id (EXC_PROGRAM_ERROR);
-      end if;
-
-      Self     := Ada_Pir_Tls_Get (TLS_CURRENT_TASK);
-      Deadline := Pir_Os_Clock_Mono_Ns + Delay_Ns;
-      Mtx      := Ada_Pir_Load_I64 (Hdr + PROT_OFF_MTX);
-      Cv       := Ada_Pir_Load_I64 (Hdr + PROT_OFF_CV);
-      Obj      := Ada_Pir_Load_I64 (Hdr + PROT_OFF_OBJ);
-      BTbl     := Ada_Pir_Load_I64 (Hdr + PROT_OFF_BTBL);
-      BodyT    := Ada_Pir_Load_I64 (Hdr + PROT_OFF_BODYT);
-      QC       := Ada_Pir_Load_I64 (Hdr + PROT_OFF_QC);
-
-      Pir_Os_Mutex_Lock (Mtx);
-      BFn := Ada_Pir_Load_I64 (BTbl + Long_Integer (Entry_Idx) * 8);
-      if Ada_Pir_Load_I32 (QC + Long_Integer (Entry_Idx) * 4) = 0
-        and then (BFn = 0 or else Ada_Pir_Call_Prot_Barrier_Idx (BFn, Obj, Entry_Idx) /= 0)
-      then
-         Ada_Pir_Tls_Set (TLS_REQ_ACTIVE, 0);
-         EFn := Ada_Pir_Load_I64 (BodyT + Long_Integer (Entry_Idx) * 8);
-         Rc := 0;
-         Exc_B := Alloc_Addr (EXC_OCC_SIZE);
-         if EFn /= 0 then
-            Rc := Ada_Pir_Call_Prot_Entry_Idx (EFn, Obj, Pkt, Entry_Idx, Exc_B);
-         end if;
-         if Rc /= 0 then
-            Ada_Pir_Tls_Set (TLS_REQ_ACTIVE, 0);
-            Service_Prot_Queues (Hdr);
-            Pir_Os_Mutex_Unlock (Mtx);
-            declare
-               Scratch : constant Long_Integer := Get_Tls_Exc_Scratch;
-            begin
-               Ada_Pir_Memcpy (Scratch, Exc_B, EXC_OCC_SIZE);
-               Free_Addr (Exc_B);
-               Ada_Pir_Raise_Occ (Scratch);
-            end;
-         end if;
-         Free_Addr (Exc_B);
-         if Ada_Pir_Tls_Get (TLS_REQ_ACTIVE) /= 0 then
-            declare
-               T_Kind : constant Integer := Integer (Ada_Pir_Tls_Get (TLS_REQ_KIND));
-               T_Tgt  : constant Long_Integer := Ada_Pir_Tls_Get (TLS_REQ_TARGET);
-               T_Idx  : constant Integer := Integer (Ada_Pir_Tls_Get (TLS_REQ_IDX));
-            begin
-               Ada_Pir_Tls_Set (TLS_REQ_ACTIVE, 0);
-               if T_Kind = 1 and then T_Tgt = Hdr then
-                  Node := Alloc_Call_Node (Pkt);
-                  Enqueue_Prot_Node (Hdr, T_Idx, Node);
-                  Service_Prot_Queues (Hdr);
-                  Finish_Prot_Node_Locked (Hdr, Node, Pkt);
-               else
-                  Service_Prot_Queues (Hdr);
-                  Pir_Os_Mutex_Unlock (Mtx);
-                  Do_Call_Loop (T_Kind, T_Tgt, T_Idx, Pkt);
-               end if;
-               return 1;
-            end;
-         end if;
-         Service_Prot_Queues (Hdr);
-         Pir_Os_Mutex_Unlock (Mtx);
-         return 1;
-      end if;
-
-      Node := Alloc_Call_Node (Pkt);
-      if Self /= 0 then
-         declare
-            SMtx : constant Long_Integer := Ada_Pir_Load_I64 (Self + TCB_OFF_MTX);
-         begin
-            Pir_Os_Mutex_Lock (SMtx);
-            if Atomic_Load_I32 (Self + TCB_OFF_ABNORMAL) /= 0 then
-               Pir_Os_Mutex_Unlock (SMtx);
-               Pir_Os_Mutex_Unlock (Mtx);
-               Free_Addr (Node);
-               Ada_Pir_Raise_Id (EXC_ABORT_SIGNAL);
-            end if;
-            Ada_Pir_Store_I32 (Self + TCB_OFF_CUR_CALL_KIND, 2);
-            Ada_Pir_Store_I32 (Self + TCB_OFF_CUR_CALL_IDX, Entry_Idx);
-            Ada_Pir_Store_I64 (Self + TCB_OFF_CUR_CALL_TGT, Hdr);
-            Ada_Pir_Store_I64 (Self + TCB_OFF_CUR_CALL_NODE, Node);
-            Pir_Os_Mutex_Unlock (SMtx);
-         end;
-      end if;
-
-      Enqueue_Prot_Node (Hdr, Entry_Idx, Node);
-      -- Re-evaluate barriers right after enqueue to support E'Count barriers
-      Service_Prot_Queues (Hdr);
-
-      while Ada_Pir_Load_I32 (Node + CN_OFF_DONE) = CALL_QUEUED loop
-         Now := Pir_Os_Clock_Mono_Ns;
-         Rem_Ns := Deadline - Now;
-         if Rem_Ns <= 0 then
-            Removed := Remove_Prot_Node (Hdr, Entry_Idx, Node);
-            Pir_Os_Mutex_Unlock (Mtx);
-            Clear_Self_Cur_Call (Self);
-            Free_Addr (Node);
-            return 0;
-         end if;
-         Rc := Pir_Os_Cond_Timedwait_Ns (Cv, Mtx, Rem_Ns);
-         if Rc = PIR_ERR_TIMEDOUT
-           and then Ada_Pir_Load_I32 (Node + CN_OFF_DONE) = CALL_QUEUED
-           and then Pir_Os_Clock_Mono_Ns >= Deadline
-         then
-            Removed := Remove_Prot_Node (Hdr, Entry_Idx, Node);
-            Pir_Os_Mutex_Unlock (Mtx);
-            Clear_Self_Cur_Call (Self);
-            Free_Addr (Node);
-            return 0;
-         end if;
-      end loop;
-
-      -- Accepted/serviced just in time; finish waiting & handle result/requeue/exc
-      Finish_Prot_Node_Locked (Hdr, Node, Pkt);
-      return 1;
+      return Do_Call_Loop_Ex (1, Hdr, Entry_Idx, Pkt, 2, Pir_Os_Clock_Mono_Ns + Delay_Ns, True);
    end Prot_Entry_Call_Timed;
 
    function Prot_Entry_Count (Hdr : Long_Integer; Entry_Idx : Integer) return Integer is
@@ -898,75 +932,162 @@ package body Ada95_Rt_Conc is
    end Prot_Requeue;
 
    -- =========================================================================
-   -- Unified Entry Call + Requeue Dispatcher (Task <-> Protected)
+   -- Unified Entry Call + Requeue Dispatcher (Task <-> Protected, Uncond/Cond/Timed)
    -- =========================================================================
 
-   procedure Do_Call_Loop
-     (Init_Kind   : Integer;
-      Init_Target : Long_Integer;
-      Init_Idx    : Integer;
-      Params      : Long_Integer)
+   function Do_Call_Loop_Ex
+     (Init_Kind      : Integer;
+      Init_Target    : Long_Integer;
+      Init_Idx       : Integer;
+      Params         : Long_Integer;
+      Init_Mode      : Integer;
+      Init_Deadline  : Long_Integer;
+      Init_Abortable : Boolean) return Integer
    is
-      Cur_Kind : Integer := Init_Kind;
-      Cur_Tgt  : Long_Integer := Init_Target;
-      Cur_Idx  : Integer := Init_Idx;
-      Self     : constant Long_Integer := Ada_Pir_Tls_Get (TLS_CURRENT_TASK);
+      Cur_Kind  : Integer := Init_Kind;
+      Cur_Tgt   : Long_Integer := Init_Target;
+      Cur_Idx   : Integer := Init_Idx;
+      Cur_Mode  : Integer := Init_Mode;
+      Cur_DL    : constant Long_Integer := Init_Deadline;
+      Abortable : Boolean := Init_Abortable;
+      Self      : constant Long_Integer := Ada_Pir_Tls_Get (TLS_CURRENT_TASK);
+      Ack_Mtx   : Long_Integer := 0;
+      Ack_Cv    : Long_Integer := 0;
+      Ack_Node  : Long_Integer := 0;
+      Pre_Node  : Long_Integer := 0;
+
+      procedure Send_Req_Ack is
+      begin
+         if Ack_Node /= 0 then
+            Pir_Os_Mutex_Lock (Ack_Mtx);
+            Ada_Pir_Store_I32 (Ack_Node + CN_OFF_REQ_ACK, 1);
+            Pir_Os_Cond_Broadcast (Ack_Cv);
+            Pir_Os_Mutex_Unlock (Ack_Mtx);
+            Ack_Mtx  := 0;
+            Ack_Cv   := 0;
+            Ack_Node := 0;
+         end if;
+      end Send_Req_Ack;
    begin
       loop
          if Cur_Kind = 0 then
-            -- Task entry call
+            -- Task entry call (unconditional, conditional, or timed)
             if Cur_Tgt = 0 then
+               Send_Req_Ack;
                Ada_Pir_Raise_Id (EXC_TASKING_ERROR);
             end if;
             declare
                Mtx     : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + TCB_OFF_MTX);
                Cv      : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + TCB_OFF_CV);
-               Node    : constant Long_Integer := Alloc_Call_Node (Params);
+               Was_Pre : constant Boolean := (Pre_Node /= 0);
+               Node    : Long_Integer;
                St      : Integer;
+               Now     : Long_Integer;
+               Rem_Ns  : Long_Integer;
+               Rc      : Integer;
                Removed : Boolean;
                pragma Unreferenced (Removed);
             begin
+               if Was_Pre then
+                  Node     := Pre_Node;
+                  Pre_Node := 0;
+               else
+                  Node := Alloc_Call_Node (Params);
+                  if Abortable then
+                     Ada_Pir_Store_I32 (Node + CN_OFF_ABORTABLE, 1);
+                  else
+                     Ada_Pir_Store_I32 (Node + CN_OFF_ABORTABLE, 0);
+                  end if;
+                  Ada_Pir_Store_I32 (Node + CN_OFF_CALL_MODE, Cur_Mode);
+                  Ada_Pir_Store_I64 (Node + CN_OFF_DEADLINE, Cur_DL);
+               end if;
+
                if Self /= 0 then
                   declare
                      SMtx : constant Long_Integer := Ada_Pir_Load_I64 (Self + TCB_OFF_MTX);
                   begin
                      Pir_Os_Mutex_Lock (SMtx);
-                     if Atomic_Load_I32 (Self + TCB_OFF_ABNORMAL) /= 0 then
+                     if not Was_Pre
+                       and then Abortable
+                       and then Ada_Pir_Tls_Get (TLS_ABORT_DEFER) = 0
+                       and then Atomic_Load_I32 (Self + TCB_OFF_ABNORMAL) /= 0
+                     then
                         Pir_Os_Mutex_Unlock (SMtx);
                         Free_Addr (Node);
+                        Send_Req_Ack;
                         Ada_Pir_Raise_Id (EXC_ABORT_SIGNAL);
                      end if;
                      Ada_Pir_Store_I32 (Self + TCB_OFF_CUR_CALL_KIND, 1);
                      Ada_Pir_Store_I32 (Self + TCB_OFF_CUR_CALL_IDX, Cur_Idx);
                      Ada_Pir_Store_I64 (Self + TCB_OFF_CUR_CALL_TGT, Cur_Tgt);
                      Ada_Pir_Store_I64 (Self + TCB_OFF_CUR_CALL_NODE, Node);
+                     if Abortable then
+                        Ada_Pir_Store_I32 (Self + TCB_OFF_CUR_CALL_ABT, 1);
+                     else
+                        Ada_Pir_Store_I32 (Self + TCB_OFF_CUR_CALL_ABT, 0);
+                     end if;
                      Pir_Os_Mutex_Unlock (SMtx);
                   end;
                end if;
 
                Pir_Os_Mutex_Lock (Mtx);
-               if Ada_Pir_Load_I32 (Cur_Tgt + TCB_OFF_STATE) >= 2
-                 or else Atomic_Load_I32 (Cur_Tgt + TCB_OFF_ABNORMAL) /= 0
-               then
-                  Pir_Os_Mutex_Unlock (Mtx);
-                  Clear_Self_Cur_Call (Self);
-                  Free_Addr (Node);
-                  Ada_Pir_Raise_Id (EXC_TASKING_ERROR);
-               end if;
-
-               Task_Queue_Enqueue (Cur_Tgt, Cur_Idx, Node);
-               -- Re-check caller abort after enqueueing (closes race with Task_Abort)
-               if Self /= 0 and then Atomic_Load_I32 (Self + TCB_OFF_ABNORMAL) /= 0 then
-                  Removed := Task_Queue_Remove (Cur_Tgt, Cur_Idx, Node);
-                  Pir_Os_Mutex_Unlock (Mtx);
-                  Clear_Self_Cur_Call (Self);
-                  Free_Addr (Node);
-                  Ada_Pir_Raise_Id (EXC_ABORT_SIGNAL);
-               end if;
-
-               Pir_Os_Cond_Broadcast (Cv);
-               while Ada_Pir_Load_I32 (Node + CN_OFF_DONE) <= CALL_ACCEPTED loop
+               if not Was_Pre then
                   if Ada_Pir_Load_I32 (Cur_Tgt + TCB_OFF_STATE) >= 2
+                    or else Atomic_Load_I32 (Cur_Tgt + TCB_OFF_ABNORMAL) /= 0
+                    or else Atomic_Load_I32 (Cur_Tgt + TCB_OFF_BODY_DONE) /= 0
+                  then
+                     Pir_Os_Mutex_Unlock (Mtx);
+                     Clear_Self_Cur_Call (Self);
+                     Free_Addr (Node);
+                     Send_Req_Ack;
+                     Ada_Pir_Raise_Id (EXC_TASKING_ERROR);
+                  end if;
+
+                  if Cur_Mode = 1 then
+                     -- Conditional entry call: must be immediately open with empty queue
+                     if not Is_Entry_Open (Cur_Tgt, Cur_Idx)
+                       or else Task_Queue_Count_Locked (Cur_Tgt, Cur_Idx) > 0
+                     then
+                        Pir_Os_Mutex_Unlock (Mtx);
+                        Clear_Self_Cur_Call (Self);
+                        Free_Addr (Node);
+                        Send_Req_Ack;
+                        Atc_Check;
+                        return 0;
+                     end if;
+                     Clear_Open_Entries (Cur_Tgt);
+                  end if;
+
+                  Task_Queue_Enqueue (Cur_Tgt, Cur_Idx, Node);
+               end if;
+               -- Re-check caller abort after enqueueing (only when abortable and still queued)
+               if Abortable
+                 and then Self /= 0
+                 and then Ada_Pir_Tls_Get (TLS_ABORT_DEFER) = 0
+                 and then Atomic_Load_I32 (Self + TCB_OFF_ABNORMAL) /= 0
+                 and then Ada_Pir_Load_I32 (Node + CN_OFF_DONE) = CALL_QUEUED
+               then
+                  if Task_Queue_Remove (Cur_Tgt, Cur_Idx, Node) then
+                     Pir_Os_Mutex_Unlock (Mtx);
+                     Clear_Self_Cur_Call (Self);
+                     Free_Addr (Node);
+                     Send_Req_Ack;
+                     Ada_Pir_Raise_Id (EXC_ABORT_SIGNAL);
+                  end if;
+               end if;
+
+               if not Was_Pre then
+                  Pir_Os_Cond_Broadcast (Cv);
+               end if;
+               if Ack_Node /= 0 then
+                  Pir_Os_Mutex_Unlock (Mtx);
+                  Send_Req_Ack;
+                  Pir_Os_Mutex_Lock (Mtx);
+               end if;
+
+               while Ada_Pir_Load_I32 (Node + CN_OFF_DONE) <= CALL_ACCEPTED loop
+                  if (Ada_Pir_Load_I32 (Cur_Tgt + TCB_OFF_STATE) >= 2
+                      or else Atomic_Load_I32 (Cur_Tgt + TCB_OFF_BODY_DONE) /= 0)
                     and then Ada_Pir_Load_I32 (Node + CN_OFF_DONE) <= CALL_ACCEPTED
                   then
                      if Ada_Pir_Load_I32 (Node + CN_OFF_DONE) = CALL_QUEUED then
@@ -975,7 +1096,34 @@ package body Ada95_Rt_Conc is
                      Ada_Pir_Store_I32 (Node + CN_OFF_DONE, CALL_ABORTED);
                      exit;
                   end if;
-                  Pir_Os_Cond_Wait (Cv, Mtx);
+                  if Ada_Pir_Load_I32 (Node + CN_OFF_DONE) = CALL_QUEUED
+                    and then Ada_Pir_Load_I32 (Node + CN_OFF_CALL_MODE) = 2
+                  then
+                     Now    := Pir_Os_Clock_Mono_Ns;
+                     Rem_Ns := Ada_Pir_Load_I64 (Node + CN_OFF_DEADLINE) - Now;
+                     if Rem_Ns <= 0 then
+                        Removed := Task_Queue_Remove (Cur_Tgt, Cur_Idx, Node);
+                        Pir_Os_Mutex_Unlock (Mtx);
+                        Clear_Self_Cur_Call (Self);
+                        Free_Addr (Node);
+                        Atc_Check;
+                        return 0;
+                     end if;
+                     Rc := Pir_Os_Cond_Timedwait_Ns (Cv, Mtx, Rem_Ns);
+                     if Rc = PIR_ERR_TIMEDOUT
+                       and then Ada_Pir_Load_I32 (Node + CN_OFF_DONE) = CALL_QUEUED
+                       and then Pir_Os_Clock_Mono_Ns >= Ada_Pir_Load_I64 (Node + CN_OFF_DEADLINE)
+                     then
+                        Removed := Task_Queue_Remove (Cur_Tgt, Cur_Idx, Node);
+                        Pir_Os_Mutex_Unlock (Mtx);
+                        Clear_Self_Cur_Call (Self);
+                        Free_Addr (Node);
+                        Atc_Check;
+                        return 0;
+                     end if;
+                  else
+                     Pir_Os_Cond_Wait (Cv, Mtx);
+                  end if;
                end loop;
 
                St := Ada_Pir_Load_I32 (Node + CN_OFF_DONE);
@@ -999,57 +1147,107 @@ package body Ada95_Rt_Conc is
                   Clear_Self_Cur_Call (Self);
                   Free_Addr (Node);
                   Ada_Pir_Raise_Id (EXC_ABORT_SIGNAL);
-               elsif St = CALL_REQUEUED then
-                  Cur_Kind := Ada_Pir_Load_I32 (Node + CN_OFF_REQ_KIND);
-                  Cur_Tgt  := Ada_Pir_Load_I64 (Node + CN_OFF_REQ_TARGET);
-                  Cur_Idx  := Ada_Pir_Load_I32 (Node + CN_OFF_REQ_IDX);
+               elsif St = CALL_CANCELLED_COND then
                   Pir_Os_Mutex_Unlock (Mtx);
                   Clear_Self_Cur_Call (Self);
                   Free_Addr (Node);
+                  Atc_Check;
+                  return 0;
+               elsif St = CALL_REQUEUED then
+                  declare
+                     Req_Abt : constant Integer := Ada_Pir_Load_I32 (Node + CN_OFF_REQ_ABORT);
+                  begin
+                     Cur_Kind := Ada_Pir_Load_I32 (Node + CN_OFF_REQ_KIND);
+                     Cur_Tgt  := Ada_Pir_Load_I64 (Node + CN_OFF_REQ_TARGET);
+                     Cur_Idx  := Ada_Pir_Load_I32 (Node + CN_OFF_REQ_IDX);
+                     if Req_Abt /= 0 then
+                        Abortable := True;
+                     else
+                        Abortable := False;
+                        Cur_Mode  := 0;
+                     end if;
+                     -- Keep Node alive for Accept_End_Requeue synchronous handshake;
+                     -- Accept_End_Requeue will free Node after Send_Req_Ack!
+                     Ack_Mtx  := Mtx;
+                     Ack_Cv   := Cv;
+                     Ack_Node := Node;
+                     Pir_Os_Mutex_Unlock (Mtx);
+                     Clear_Self_Cur_Call (Self);
+                  end;
                else
                   Pir_Os_Mutex_Unlock (Mtx);
                   Clear_Self_Cur_Call (Self);
                   Free_Addr (Node);
-                  return;
+                  Atc_Check;
+                  return 1;
                end if;
             end;
          else
-            -- Protected entry call
+            -- Protected entry call (unconditional, conditional, or timed)
             if Cur_Tgt = 0 then
+               Send_Req_Ack;
                Ada_Pir_Raise_Id (EXC_PROGRAM_ERROR);
             end if;
             declare
-               Mtx   : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + PROT_OFF_MTX);
-               Cv    : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + PROT_OFF_CV);
-               Obj   : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + PROT_OFF_OBJ);
-               BTbl  : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + PROT_OFF_BTBL);
-               BodyT : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + PROT_OFF_BODYT);
-               QC    : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + PROT_OFF_QC);
-               BFn   : Long_Integer;
-               EFn   : Long_Integer;
-               Exc_B : Long_Integer;
-               Node  : Long_Integer;
-               St    : Integer;
-               Rc    : Integer;
+               Mtx          : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + PROT_OFF_MTX);
+               Cv           : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + PROT_OFF_CV);
+               Obj          : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + PROT_OFF_OBJ);
+               BTbl         : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + PROT_OFF_BTBL);
+               BodyT        : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + PROT_OFF_BODYT);
+               QC           : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + PROT_OFF_QC);
+               BFn          : Long_Integer;
+               EFn          : Long_Integer;
+               Exc_B        : Long_Integer;
+               Node         : Long_Integer;
+               St           : Integer;
+               BR           : Integer;
+               Rc           : Integer;
+               Now          : Long_Integer;
+               Rem_Ns       : Long_Integer;
+               Bar_Exc      : Boolean;
+               Removed      : Boolean;
                Do_Wait_Node : Boolean := False;
                Wait_Idx     : Integer := Cur_Idx;
+               pragma Unreferenced (Removed);
             begin
                Pir_Os_Mutex_Lock (Mtx);
-               BFn := Ada_Pir_Load_I64 (BTbl + Long_Integer (Cur_Idx) * 8);
-               if Ada_Pir_Load_I32 (QC + Long_Integer (Cur_Idx) * 4) = 0
-                 and then (BFn = 0 or else Ada_Pir_Call_Prot_Barrier_Idx (BFn, Obj, Cur_Idx) /= 0)
-               then
+               if Ada_Pir_Load_I32 (Cur_Tgt + PROT_OFF_FINALIZED) /= 0 then
+                  Pir_Os_Mutex_Unlock (Mtx);
+                  Send_Req_Ack;
+                  Ada_Pir_Raise_Id (EXC_PROGRAM_ERROR);
+               end if;
+
+               BR := 0;
+               if Ada_Pir_Load_I32 (QC + Long_Integer (Cur_Idx) * 4) = 0 then
+                  BFn := Ada_Pir_Load_I64 (BTbl + Long_Integer (Cur_Idx) * 8);
+                  BR  := Eval_Prot_Barrier_Locked (BFn, Obj, Cur_Idx);
+                  if BR = 2 then
+                     Fail_All_Prot_Queues_Locked (Cur_Tgt);
+                     Pir_Os_Mutex_Unlock (Mtx);
+                     Send_Req_Ack;
+                     Ada_Pir_Raise_Id (EXC_PROGRAM_ERROR);
+                  end if;
+               end if;
+
+               if BR /= 0 then
                   Ada_Pir_Tls_Set (TLS_REQ_ACTIVE, 0);
                   EFn := Ada_Pir_Load_I64 (BodyT + Long_Integer (Cur_Idx) * 8);
                   Rc := 0;
                   Exc_B := Alloc_Addr (EXC_OCC_SIZE);
                   if EFn /= 0 then
+                     Defer_Abort_Push;
                      Rc := Ada_Pir_Call_Prot_Entry_Idx (EFn, Obj, Params, Cur_Idx, Exc_B);
+                     Defer_Abort_Pop;
                   end if;
                   if Rc /= 0 then
                      Ada_Pir_Tls_Set (TLS_REQ_ACTIVE, 0);
-                     Service_Prot_Queues (Cur_Tgt);
+                     Bar_Exc := Service_Prot_Queues (Cur_Tgt);
                      Pir_Os_Mutex_Unlock (Mtx);
+                     Send_Req_Ack;
+                     if Bar_Exc then
+                        Free_Addr (Exc_B);
+                        Ada_Pir_Raise_Id (EXC_PROGRAM_ERROR);
+                     end if;
                      declare
                         Scratch : constant Long_Integer := Get_Tls_Exc_Scratch;
                      begin
@@ -1064,58 +1262,171 @@ package body Ada95_Rt_Conc is
                         T_Kind : constant Integer := Integer (Ada_Pir_Tls_Get (TLS_REQ_KIND));
                         T_Tgt  : constant Long_Integer := Ada_Pir_Tls_Get (TLS_REQ_TARGET);
                         T_Idx  : constant Integer := Integer (Ada_Pir_Tls_Get (TLS_REQ_IDX));
+                        T_Abt  : constant Integer := Integer (Ada_Pir_Tls_Get (TLS_REQ_ABORT));
                      begin
                         Ada_Pir_Tls_Set (TLS_REQ_ACTIVE, 0);
+                        if T_Abt /= 0 then
+                           Abortable := True;
+                        else
+                           Abortable := False;
+                           Cur_Mode  := 0;
+                        end if;
                         if T_Kind = 1 and then T_Tgt = Cur_Tgt then
                            -- Internal requeue stays inside protected action
+                           if Cur_Mode = 1 then
+                              -- Conditional requeue with abort on same PO: check immediate openness
+                              declare
+                                 TBFn : constant Long_Integer := Ada_Pir_Load_I64 (BTbl + Long_Integer (T_Idx) * 8);
+                                 TBR  : Integer := 0;
+                              begin
+                                 if Ada_Pir_Load_I32 (QC + Long_Integer (T_Idx) * 4) = 0 then
+                                    TBR := Eval_Prot_Barrier_Locked (TBFn, Obj, T_Idx);
+                                    if TBR = 2 then
+                                       Fail_All_Prot_Queues_Locked (Cur_Tgt);
+                                       Pir_Os_Mutex_Unlock (Mtx);
+                                       Send_Req_Ack;
+                                       Ada_Pir_Raise_Id (EXC_PROGRAM_ERROR);
+                                    end if;
+                                 end if;
+                                 if TBR = 0 then
+                                    Bar_Exc := Service_Prot_Queues (Cur_Tgt);
+                                    Pir_Os_Mutex_Unlock (Mtx);
+                                    Send_Req_Ack;
+                                    if Bar_Exc then
+                                       Ada_Pir_Raise_Id (EXC_PROGRAM_ERROR);
+                                    end if;
+                                    Atc_Check;
+                                    return 0;
+                                 end if;
+                              end;
+                           end if;
                            Do_Wait_Node := True;
-                           Wait_Idx := T_Idx;
+                           Wait_Idx     := T_Idx;
                         else
-                           Service_Prot_Queues (Cur_Tgt);
+                           if T_Kind = 0 and then T_Tgt /= 0 then
+                              Pre_Node := Pre_Enqueue_Task_Requeue
+                                (T_Tgt, T_Idx, Params, T_Abt, Cur_Mode, Cur_DL);
+                           else
+                              Pre_Node := 0;
+                           end if;
+                           Bar_Exc := Service_Prot_Queues (Cur_Tgt);
                            Pir_Os_Mutex_Unlock (Mtx);
+                           Send_Req_Ack;
+                           if Bar_Exc then
+                              Ada_Pir_Raise_Id (EXC_PROGRAM_ERROR);
+                           end if;
                            Cur_Kind := T_Kind;
                            Cur_Tgt  := T_Tgt;
                            Cur_Idx  := T_Idx;
                         end if;
                      end;
                   else
-                     Service_Prot_Queues (Cur_Tgt);
+                     Bar_Exc := Service_Prot_Queues (Cur_Tgt);
                      Pir_Os_Mutex_Unlock (Mtx);
-                     return;
+                     Send_Req_Ack;
+                     if Bar_Exc then
+                        Ada_Pir_Raise_Id (EXC_PROGRAM_ERROR);
+                     end if;
+                     Atc_Check;
+                     return 1;
                   end if;
+               elsif Cur_Mode = 1 then
+                  -- Conditional protected entry call: barrier closed or queue non-empty
+                  Pir_Os_Mutex_Unlock (Mtx);
+                  Send_Req_Ack;
+                  Atc_Check;
+                  return 0;
                else
                   Do_Wait_Node := True;
-                  Wait_Idx := Cur_Idx;
+                  Wait_Idx     := Cur_Idx;
                end if;
 
                if Do_Wait_Node then
                   Node := Alloc_Call_Node (Params);
+                  if Abortable then
+                     Ada_Pir_Store_I32 (Node + CN_OFF_ABORTABLE, 1);
+                  else
+                     Ada_Pir_Store_I32 (Node + CN_OFF_ABORTABLE, 0);
+                  end if;
+                  Ada_Pir_Store_I32 (Node + CN_OFF_CALL_MODE, Cur_Mode);
+                  Ada_Pir_Store_I64 (Node + CN_OFF_DEADLINE, Cur_DL);
+
                   if Self /= 0 then
                      declare
                         SMtx : constant Long_Integer := Ada_Pir_Load_I64 (Self + TCB_OFF_MTX);
                      begin
                         Pir_Os_Mutex_Lock (SMtx);
-                        if Atomic_Load_I32 (Self + TCB_OFF_ABNORMAL) /= 0 then
+                        if Abortable
+                          and then Ada_Pir_Tls_Get (TLS_ABORT_DEFER) = 0
+                          and then Atomic_Load_I32 (Self + TCB_OFF_ABNORMAL) /= 0
+                        then
                            Pir_Os_Mutex_Unlock (SMtx);
                            Pir_Os_Mutex_Unlock (Mtx);
                            Free_Addr (Node);
+                           Send_Req_Ack;
                            Ada_Pir_Raise_Id (EXC_ABORT_SIGNAL);
                         end if;
                         Ada_Pir_Store_I32 (Self + TCB_OFF_CUR_CALL_KIND, 2);
                         Ada_Pir_Store_I32 (Self + TCB_OFF_CUR_CALL_IDX, Wait_Idx);
                         Ada_Pir_Store_I64 (Self + TCB_OFF_CUR_CALL_TGT, Cur_Tgt);
                         Ada_Pir_Store_I64 (Self + TCB_OFF_CUR_CALL_NODE, Node);
+                        if Abortable then
+                           Ada_Pir_Store_I32 (Self + TCB_OFF_CUR_CALL_ABT, 1);
+                        else
+                           Ada_Pir_Store_I32 (Self + TCB_OFF_CUR_CALL_ABT, 0);
+                        end if;
                         Pir_Os_Mutex_Unlock (SMtx);
                      end;
                   end if;
 
                   Enqueue_Prot_Node (Cur_Tgt, Wait_Idx, Node);
                   -- Re-evaluate barriers right after enqueue to support E'Count barriers
-                  Service_Prot_Queues (Cur_Tgt);
+                  Bar_Exc := Service_Prot_Queues (Cur_Tgt);
+                  pragma Unreferenced (Bar_Exc);
+
+                  Ada_Pir_Store_I32
+                    (Cur_Tgt + PROT_OFF_WAITERS,
+                     Ada_Pir_Load_I32 (Cur_Tgt + PROT_OFF_WAITERS) + 1);
+
+                  if Ack_Node /= 0 then
+                     Pir_Os_Mutex_Unlock (Mtx);
+                     Send_Req_Ack;
+                     Pir_Os_Mutex_Lock (Mtx);
+                  end if;
 
                   while Ada_Pir_Load_I32 (Node + CN_OFF_DONE) <= CALL_ACCEPTED loop
-                     Pir_Os_Cond_Wait (Cv, Mtx);
+                     if Ada_Pir_Load_I32 (Node + CN_OFF_DONE) = CALL_QUEUED
+                       and then Ada_Pir_Load_I32 (Node + CN_OFF_CALL_MODE) = 2
+                     then
+                        Now    := Pir_Os_Clock_Mono_Ns;
+                        Rem_Ns := Ada_Pir_Load_I64 (Node + CN_OFF_DEADLINE) - Now;
+                        if Rem_Ns <= 0 then
+                           Removed := Remove_Prot_Node (Cur_Tgt, Wait_Idx, Node);
+                           Ada_Pir_Store_I32 (Node + CN_OFF_DONE, CALL_CANCELLED_COND);
+                           exit;
+                        end if;
+                        Rc := Pir_Os_Cond_Timedwait_Ns (Cv, Mtx, Rem_Ns);
+                        if Rc = PIR_ERR_TIMEDOUT
+                          and then Ada_Pir_Load_I32 (Node + CN_OFF_DONE) = CALL_QUEUED
+                          and then Pir_Os_Clock_Mono_Ns >= Ada_Pir_Load_I64 (Node + CN_OFF_DEADLINE)
+                        then
+                           Removed := Remove_Prot_Node (Cur_Tgt, Wait_Idx, Node);
+                           Ada_Pir_Store_I32 (Node + CN_OFF_DONE, CALL_CANCELLED_COND);
+                           exit;
+                        end if;
+                     else
+                        Pir_Os_Cond_Wait (Cv, Mtx);
+                     end if;
                   end loop;
+
+                  declare
+                     Rem_W : constant Integer := Ada_Pir_Load_I32 (Cur_Tgt + PROT_OFF_WAITERS) - 1;
+                  begin
+                     Ada_Pir_Store_I32 (Cur_Tgt + PROT_OFF_WAITERS, Rem_W);
+                     if Rem_W = 0 and then Ada_Pir_Load_I32 (Cur_Tgt + PROT_OFF_FINALIZED) /= 0 then
+                        Pir_Os_Cond_Broadcast (Cv);
+                     end if;
+                  end;
 
                   St := Ada_Pir_Load_I32 (Node + CN_OFF_DONE);
                   if St = CALL_DONE_EXC then
@@ -1128,76 +1439,114 @@ package body Ada95_Rt_Conc is
                         Clear_Self_Cur_Call (Self);
                         Ada_Pir_Raise_Occ (Scratch);
                      end;
+                  elsif St = CALL_PROT_PROG_ERR then
+                     Free_Addr (Node);
+                     Pir_Os_Mutex_Unlock (Mtx);
+                     Clear_Self_Cur_Call (Self);
+                     Ada_Pir_Raise_Id (EXC_PROGRAM_ERROR);
                   elsif St = CALL_CANCELLED_ABORT then
                      Free_Addr (Node);
                      Pir_Os_Mutex_Unlock (Mtx);
                      Clear_Self_Cur_Call (Self);
                      Ada_Pir_Raise_Id (EXC_ABORT_SIGNAL);
-                  elsif St = CALL_REQUEUED then
-                     Cur_Kind := Ada_Pir_Load_I32 (Node + CN_OFF_REQ_KIND);
-                     Cur_Tgt  := Ada_Pir_Load_I64 (Node + CN_OFF_REQ_TARGET);
-                     Cur_Idx  := Ada_Pir_Load_I32 (Node + CN_OFF_REQ_IDX);
+                  elsif St = CALL_CANCELLED_COND then
                      Free_Addr (Node);
                      Pir_Os_Mutex_Unlock (Mtx);
                      Clear_Self_Cur_Call (Self);
+                     Atc_Check;
+                     return 0;
+                  elsif St = CALL_REQUEUED then
+                     declare
+                        Req_Abt : constant Integer := Ada_Pir_Load_I32 (Node + CN_OFF_REQ_ABORT);
+                     begin
+                        Cur_Kind := Ada_Pir_Load_I32 (Node + CN_OFF_REQ_KIND);
+                        Cur_Tgt  := Ada_Pir_Load_I64 (Node + CN_OFF_REQ_TARGET);
+                        Cur_Idx  := Ada_Pir_Load_I32 (Node + CN_OFF_REQ_IDX);
+                        Pre_Node := Ada_Pir_Load_I64 (Node + CN_OFF_REQ_NODE);
+                        if Req_Abt /= 0 then
+                           Abortable := True;
+                        else
+                           Abortable := False;
+                           Cur_Mode  := 0;
+                        end if;
+                        Free_Addr (Node);
+                        Pir_Os_Mutex_Unlock (Mtx);
+                        Clear_Self_Cur_Call (Self);
+                     end;
                   else
                      Free_Addr (Node);
                      Pir_Os_Mutex_Unlock (Mtx);
                      Clear_Self_Cur_Call (Self);
-                     return;
+                     Atc_Check;
+                     return 1;
                   end if;
                end if;
             end;
          end if;
       end loop;
-   end Do_Call_Loop;
+   end Do_Call_Loop_Ex;
 
    -- =========================================================================
    -- Masters, Tasks & Quiescence Termination (RM 9.2, 9.3, 9.7.1, 9.8)
-   -- Strict lock order: Master.Mtx -> Task.Mtx (NEVER reversed!)
+   -- Strict top-down lock order: Master.Mtx -> Task.Mtx -> Child_Master.Mtx -> ...
    -- =========================================================================
 
-   -- Caller MUST hold Master.Mtx (and NO Task.Mtx).
-   -- Checks whether the master has completed and every dependent task is either
-   -- terminated or waiting at an open terminate alternative; if so, wakes them.
-   procedure Master_Check_Quiescence_Locked (M : Long_Integer) is
-      Total     : constant Integer := Ada_Pir_Load_I32 (M + MST_OFF_TOTAL);
-      Completed : constant Integer := Ada_Pir_Load_I32 (M + MST_OFF_COMPLETED);
-      Term_Wait : constant Integer := Ada_Pir_Load_I32 (M + MST_OFF_TERM_WAIT);
-      U         : Long_Integer;
-      UMtx      : Long_Integer;
-      UCv       : Long_Integer;
-      All_Quiet : Boolean := True;
+   -- Recursively verify that every task in M (and all transitive child masters)
+   -- is either terminated, waiting at an open terminate alternative, or waiting in
+   -- Master_Leave for its own completed child masters. Caller holds M.Mtx.
+   function Subtree_Is_Quiet_Locked (M : Long_Integer) return Boolean is
+      U     : Long_Integer := Ada_Pir_Load_I64 (M + MST_OFF_TASK_HEAD);
+      UMtx  : Long_Integer;
+      St    : Integer;
+      AtT   : Integer;
+      InML  : Integer;
+      CM    : Long_Integer;
+      CMMtx : Long_Integer;
+      Ok    : Boolean;
    begin
-      if Ada_Pir_Load_I32 (M + MST_OFF_COMPLETED_M) = 0 then
-         return;
-      end if;
-      if Ada_Pir_Load_I32 (M + MST_OFF_SHOULD_TERM) /= 0 then
-         return;
-      end if;
-      if Completed + Term_Wait < Total then
-         return;
-      end if;
-
-      -- Verify each dependent task under its own lock (Master.Mtx -> U.Mtx)
-      U := Ada_Pir_Load_I64 (M + MST_OFF_TASK_HEAD);
       while U /= 0 loop
          UMtx := Ada_Pir_Load_I64 (U + TCB_OFF_MTX);
          Pir_Os_Mutex_Lock (UMtx);
-         if Ada_Pir_Load_I32 (U + TCB_OFF_STATE) < 2
-           and then Ada_Pir_Load_I32 (U + TCB_OFF_AT_TERM) = 0
-         then
-            All_Quiet := False;
+         St   := Ada_Pir_Load_I32 (U + TCB_OFF_STATE);
+         AtT  := Ada_Pir_Load_I32 (U + TCB_OFF_AT_TERM);
+         InML := Ada_Pir_Load_I32 (U + TCB_OFF_IN_MST_LEAVE);
+         Ok   := True;
+         if St < 2 then
+            if AtT = 0 and then InML = 0 then
+               Ok := False;
+            else
+               CM := Ada_Pir_Load_I64 (U + TCB_OFF_CHILD_MST);
+               while CM /= 0 loop
+                  CMMtx := Ada_Pir_Load_I64 (CM + MST_OFF_MTX);
+                  Pir_Os_Mutex_Lock (CMMtx);
+                  if not Subtree_Is_Quiet_Locked (CM) then
+                     Ok := False;
+                  end if;
+                  Pir_Os_Mutex_Unlock (CMMtx);
+                  exit when not Ok;
+                  CM := Ada_Pir_Load_I64 (CM + MST_OFF_NEXT_CHILD);
+               end loop;
+            end if;
          end if;
          Pir_Os_Mutex_Unlock (UMtx);
-         if not All_Quiet then
-            return;
+         if not Ok then
+            return False;
          end if;
          U := Ada_Pir_Load_I64 (U + TCB_OFF_NEXT_IN_MST);
       end loop;
+      return True;
+   end Subtree_Is_Quiet_Locked;
 
+   -- Recursively wake all tasks waiting at open terminate alternatives in M and its
+   -- descendant masters. Caller holds M.Mtx.
+   procedure Wake_Subtree_Terminate_Locked (M : Long_Integer) is
+      U     : Long_Integer := Ada_Pir_Load_I64 (M + MST_OFF_TASK_HEAD);
+      UMtx  : Long_Integer;
+      UCv   : Long_Integer;
+      CM    : Long_Integer;
+      CMMtx : Long_Integer;
+   begin
       Ada_Pir_Store_I32 (M + MST_OFF_SHOULD_TERM, 1);
-      U := Ada_Pir_Load_I64 (M + MST_OFF_TASK_HEAD);
       while U /= 0 loop
          UMtx := Ada_Pir_Load_I64 (U + TCB_OFF_MTX);
          UCv  := Ada_Pir_Load_I64 (U + TCB_OFF_CV);
@@ -1206,13 +1555,80 @@ package body Ada95_Rt_Conc is
             Ada_Pir_Store_I32 (U + TCB_OFF_TERM_NOW, 1);
             Pir_Os_Cond_Broadcast (UCv);
          end if;
+         CM := Ada_Pir_Load_I64 (U + TCB_OFF_CHILD_MST);
+         while CM /= 0 loop
+            CMMtx := Ada_Pir_Load_I64 (CM + MST_OFF_MTX);
+            Pir_Os_Mutex_Lock (CMMtx);
+            Wake_Subtree_Terminate_Locked (CM);
+            Pir_Os_Mutex_Unlock (CMMtx);
+            CM := Ada_Pir_Load_I64 (CM + MST_OFF_NEXT_CHILD);
+         end loop;
          Pir_Os_Mutex_Unlock (UMtx);
          U := Ada_Pir_Load_I64 (U + TCB_OFF_NEXT_IN_MST);
       end loop;
+   end Wake_Subtree_Terminate_Locked;
+
+   -- Caller MUST hold Master.Mtx (and NO Task.Mtx).
+   -- Checks whether the master has completed and every dependent task (including
+   -- transitive dependents in nested masters) is quiet; if so, wakes terminate alts.
+   procedure Master_Check_Quiescence_Locked (M : Long_Integer) is
+   begin
+      if Ada_Pir_Load_I32 (M + MST_OFF_COMPLETED_M) = 0 then
+         return;
+      end if;
+      if Ada_Pir_Load_I32 (M + MST_OFF_SHOULD_TERM) /= 0 then
+         return;
+      end if;
+      if not Subtree_Is_Quiet_Locked (M) then
+         return;
+      end if;
+      Wake_Subtree_Terminate_Locked (M);
    end Master_Check_Quiescence_Locked;
 
+   -- Walk ancestor masters upward (holding NO locks between steps!) and re-check quiescence
+   -- on any completed ancestor master (RM 9.3(6) nested master termination).
+   procedure Check_Ancestor_Masters_Quiescence (Start_M : Long_Integer) is
+      Cur_M : Long_Integer := Start_M;
+      PT    : Long_Integer;
+      Anc_M : Long_Integer;
+      AMtx  : Long_Integer;
+      ACv   : Long_Integer;
+   begin
+      while Cur_M /= 0 loop
+         PT := Ada_Pir_Load_I64 (Cur_M + MST_OFF_PARENT_TASK);
+         exit when PT = 0;
+         Anc_M := Ada_Pir_Load_I64 (PT + TCB_OFF_MASTER);
+         exit when Anc_M = 0;
+         AMtx := Ada_Pir_Load_I64 (Anc_M + MST_OFF_MTX);
+         ACv  := Ada_Pir_Load_I64 (Anc_M + MST_OFF_CV);
+         Pir_Os_Mutex_Lock (AMtx);
+         Master_Check_Quiescence_Locked (Anc_M);
+         Pir_Os_Cond_Broadcast (ACv);
+         Pir_Os_Mutex_Unlock (AMtx);
+         Cur_M := Anc_M;
+      end loop;
+   end Check_Ancestor_Masters_Quiescence;
+
+   -- Wake all callers currently queued on T's entries with Tasking_Error.
+   -- Caller MUST hold T.Mtx.
+   procedure Fail_Task_Entry_Queues_Locked (T : Long_Integer) is
+      Alloc_NE : constant Integer := Ada_Pir_Load_I32 (T + TCB_OFF_ALLOC_NE);
+      Node     : Long_Integer;
+   begin
+      for I in 0 .. Alloc_NE - 1 loop
+         loop
+            Node := Task_Queue_Dequeue (T, I);
+            exit when Node = 0;
+            Ada_Pir_Store_I32 (Node + CN_OFF_DONE, CALL_ABORTED);
+            Notify_Node_Atc (Node, 2);
+         end loop;
+      end loop;
+   end Fail_Task_Entry_Queues_Locked;
+
    function Master_Enter return Long_Integer is
-      M : constant Long_Integer := Alloc_Addr (MST_SIZE);
+      M    : constant Long_Integer := Alloc_Addr (MST_SIZE);
+      Self : constant Long_Integer := Ada_Pir_Tls_Get (TLS_CURRENT_TASK);
+      SMtx : Long_Integer;
    begin
       Ada_Pir_Store_I64 (M + MST_OFF_MTX,         Pir_Os_Mutex_New (0));
       Ada_Pir_Store_I64 (M + MST_OFF_CV,          Pir_Os_Cond_New);
@@ -1222,7 +1638,16 @@ package body Ada95_Rt_Conc is
       Ada_Pir_Store_I32 (M + MST_OFF_TERM_WAIT,   0);
       Ada_Pir_Store_I32 (M + MST_OFF_COMPLETED_M, 0);
       Ada_Pir_Store_I32 (M + MST_OFF_SHOULD_TERM, 0);
-      Ada_Pir_Store_I32 (M + 44,                  0);
+      Ada_Pir_Store_I32 (M + MST_OFF_ACTIVATED,   0);
+      Ada_Pir_Store_I64 (M + MST_OFF_PARENT_TASK, Self);
+      Ada_Pir_Store_I64 (M + MST_OFF_NEXT_CHILD,  0);
+      if Self /= 0 then
+         SMtx := Ada_Pir_Load_I64 (Self + TCB_OFF_MTX);
+         Pir_Os_Mutex_Lock (SMtx);
+         Ada_Pir_Store_I64 (M + MST_OFF_NEXT_CHILD, Ada_Pir_Load_I64 (Self + TCB_OFF_CHILD_MST));
+         Ada_Pir_Store_I64 (Self + TCB_OFF_CHILD_MST, M);
+         Pir_Os_Mutex_Unlock (SMtx);
+      end if;
       return M;
    end Master_Enter;
 
@@ -1288,6 +1713,89 @@ package body Ada95_Rt_Conc is
       return Ada_Pir_Load_I64 (Task_Ptr + TCB_OFF_DISC);
    end Task_Disc;
 
+   -- Record optional local task-type ABE flag address on TCB (checked at activation, RM 9.2(4))
+   procedure Task_Set_Elab_Flag (T : Long_Integer; Flag_Ptr : Long_Integer);
+   pragma Export (C, Task_Set_Elab_Flag, "__ada_task_set_elab_flag");
+
+   procedure Task_Set_Elab_Flag (T : Long_Integer; Flag_Ptr : Long_Integer) is
+   begin
+      if T /= 0 then
+         Ada_Pir_Store_I64 (T + TCB_OFF_ELAB_FLAG, Flag_Ptr);
+      end if;
+   end Task_Set_Elab_Flag;
+
+   -- Activate a single task (used by allocators `new T` and library-level single tasks
+   -- so sibling tasks in the same master whose declarative part has not yet finished
+   -- are NOT prematurely activated — RM 9.2(3)-(5)!).
+   procedure Task_Activate_One (T : Long_Integer);
+   pragma Export (C, Task_Activate_One, "__ada_task_activate");
+
+   procedure Task_Activate_One (T : Long_Integer) is
+      TM     : Long_Integer;
+      TCv    : Long_Integer;
+      Thr    : Long_Integer;
+      Flag_P : Long_Integer;
+      Master : Long_Integer := 0;
+      Failed : Boolean := False;
+      Is_ABE : Boolean := False;
+   begin
+      if T = 0 then
+         return;
+      end if;
+      TM  := Ada_Pir_Load_I64 (T + TCB_OFF_MTX);
+      TCv := Ada_Pir_Load_I64 (T + TCB_OFF_CV);
+      Pir_Os_Mutex_Lock (TM);
+      if Ada_Pir_Load_I32 (T + TCB_OFF_STATE) = 0 then
+         if Atomic_Load_I32 (T + TCB_OFF_ABNORMAL) = 0 then
+            Flag_P := Ada_Pir_Load_I64 (T + TCB_OFF_ELAB_FLAG);
+            if Flag_P /= 0 and then Ada_Pir_Load_U8 (Flag_P) = 0 then
+               -- RM 9.2(4): Task body not yet elaborated -> terminate & raise Program_Error
+               Atomic_Store_I32 (T + TCB_OFF_STATE, 2);
+               Ada_Pir_Store_I32 (T + TCB_OFF_ACTIVATED, 1);
+               Fail_Task_Entry_Queues_Locked (T);
+               Master := Ada_Pir_Load_I64 (T + TCB_OFF_MASTER);
+               Is_ABE := True;
+               Pir_Os_Cond_Broadcast (TCv);
+            else
+               Ada_Pir_Store_I32 (T + TCB_OFF_STATE, 1);
+               Thr := Pir_Os_Thread_Spawn (Ada_Pir_Task_Trampoline_Addr, T, 0, 0);
+               Ada_Pir_Store_I64 (T + TCB_OFF_THREAD, Thr);
+            end if;
+         end if;
+      end if;
+      if Is_ABE then
+         Pir_Os_Mutex_Unlock (TM);
+         if Master /= 0 then
+            declare
+               MMtx : constant Long_Integer := Ada_Pir_Load_I64 (Master + MST_OFF_MTX);
+               MCv  : constant Long_Integer := Ada_Pir_Load_I64 (Master + MST_OFF_CV);
+            begin
+               Pir_Os_Mutex_Lock (MMtx);
+               Ada_Pir_Store_I32
+                 (Master + MST_OFF_COMPLETED,
+                  Ada_Pir_Load_I32 (Master + MST_OFF_COMPLETED) + 1);
+               Master_Check_Quiescence_Locked (Master);
+               Pir_Os_Cond_Broadcast (MCv);
+               Pir_Os_Mutex_Unlock (MMtx);
+            end;
+            Check_Ancestor_Masters_Quiescence (Master);
+         end if;
+         Ada_Pir_Raise_Id (EXC_PROGRAM_ERROR);
+      end if;
+      while Ada_Pir_Load_I32 (T + TCB_OFF_ACTIVATED) = 0
+        and then Ada_Pir_Load_I32 (T + TCB_OFF_STATE) < 2
+      loop
+         Pir_Os_Cond_Wait (TCv, TM);
+      end loop;
+      if Ada_Pir_Load_I32 (T + TCB_OFF_ACT_FAILED) /= 0 then
+         Failed := True;
+      end if;
+      Pir_Os_Mutex_Unlock (TM);
+      if Failed then
+         Ada_Pir_Raise_Id (EXC_TASKING_ERROR);
+      end if;
+   end Task_Activate_One;
+
    procedure Master_Activate (Master : Long_Integer) is
       Mtx        : Long_Integer;
       Head       : Long_Integer;
@@ -1295,22 +1803,41 @@ package body Ada95_Rt_Conc is
       TM         : Long_Integer;
       TCv        : Long_Integer;
       Thr        : Long_Integer;
+      Flag_P     : Long_Integer;
       Any_Failed : Boolean := False;
+      Any_ABE    : Boolean := False;
    begin
       if Master = 0 then
          return;
       end if;
       Mtx := Ada_Pir_Load_I64 (Master + MST_OFF_MTX);
       Pir_Os_Mutex_Lock (Mtx);
+      Ada_Pir_Store_I32 (Master + MST_OFF_ACTIVATED, 1);
       Head := Ada_Pir_Load_I64 (Master + MST_OFF_TASK_HEAD);
       T := Head;
       while T /= 0 loop
-         TM := Ada_Pir_Load_I64 (T + TCB_OFF_MTX);
+         TM  := Ada_Pir_Load_I64 (T + TCB_OFF_MTX);
+         TCv := Ada_Pir_Load_I64 (T + TCB_OFF_CV);
          Pir_Os_Mutex_Lock (TM);
-         if Ada_Pir_Load_I32 (T + TCB_OFF_STATE) = 0 then
-            Ada_Pir_Store_I32 (T + TCB_OFF_STATE, 1);
-            Thr := Pir_Os_Thread_Spawn (Ada_Pir_Task_Trampoline_Addr, T, 0, 0);
-            Ada_Pir_Store_I64 (T + TCB_OFF_THREAD, Thr);
+         if Ada_Pir_Load_I32 (T + TCB_OFF_STATE) = 0
+           and then Atomic_Load_I32 (T + TCB_OFF_ABNORMAL) = 0
+         then
+            Flag_P := Ada_Pir_Load_I64 (T + TCB_OFF_ELAB_FLAG);
+            if Flag_P /= 0 and then Ada_Pir_Load_U8 (Flag_P) = 0 then
+               -- RM 9.2(4): Task body not yet elaborated -> terminate & raise Program_Error
+               Atomic_Store_I32 (T + TCB_OFF_STATE, 2);
+               Ada_Pir_Store_I32 (T + TCB_OFF_ACTIVATED, 1);
+               Fail_Task_Entry_Queues_Locked (T);
+               Pir_Os_Cond_Broadcast (TCv);
+               Ada_Pir_Store_I32
+                 (Master + MST_OFF_COMPLETED,
+                  Ada_Pir_Load_I32 (Master + MST_OFF_COMPLETED) + 1);
+               Any_ABE := True;
+            else
+               Ada_Pir_Store_I32 (T + TCB_OFF_STATE, 1);
+               Thr := Pir_Os_Thread_Spawn (Ada_Pir_Task_Trampoline_Addr, T, 0, 0);
+               Ada_Pir_Store_I64 (T + TCB_OFF_THREAD, Thr);
+            end if;
          end if;
          Pir_Os_Mutex_Unlock (TM);
          T := Ada_Pir_Load_I64 (T + TCB_OFF_NEXT_IN_MST);
@@ -1337,43 +1864,73 @@ package body Ada95_Rt_Conc is
          T := Ada_Pir_Load_I64 (T + TCB_OFF_NEXT_IN_MST);
       end loop;
 
-      if Any_Failed then
+      if Any_ABE then
+         Ada_Pir_Raise_Id (EXC_PROGRAM_ERROR);
+      elsif Any_Failed then
          Ada_Pir_Raise_Id (EXC_TASKING_ERROR);
       end if;
    end Master_Activate;
 
    procedure Master_Leave (Master : Long_Integer) is
-      Mtx : Long_Integer;
-      MCv : Long_Integer;
-      T   : Long_Integer;
-      Nxt : Long_Integer;
-      TM  : Long_Integer;
-      Thr : Long_Integer;
-      Rc  : Integer;
+      Mtx         : Long_Integer;
+      MCv         : Long_Integer;
+      Parent_Task : Long_Integer;
+      T           : Long_Integer;
+      Nxt         : Long_Integer;
+      TM          : Long_Integer;
+      TCv         : Long_Integer;
+      Thr         : Long_Integer;
+      Rc          : Integer;
       pragma Unreferenced (Rc);
    begin
       if Master = 0 then
          return;
       end if;
-      Mtx := Ada_Pir_Load_I64 (Master + MST_OFF_MTX);
-      MCv := Ada_Pir_Load_I64 (Master + MST_OFF_CV);
+      Mtx         := Ada_Pir_Load_I64 (Master + MST_OFF_MTX);
+      MCv         := Ada_Pir_Load_I64 (Master + MST_OFF_CV);
+      Parent_Task := Ada_Pir_Load_I64 (Master + MST_OFF_PARENT_TASK);
+
+      if Parent_Task /= 0 then
+         declare
+            PMtx : constant Long_Integer := Ada_Pir_Load_I64 (Parent_Task + TCB_OFF_MTX);
+         begin
+            Pir_Os_Mutex_Lock (PMtx);
+            Ada_Pir_Store_I32 (Parent_Task + TCB_OFF_IN_MST_LEAVE, 1);
+            Pir_Os_Mutex_Unlock (PMtx);
+         end;
+      end if;
 
       Pir_Os_Mutex_Lock (Mtx);
       Ada_Pir_Store_I32 (Master + MST_OFF_COMPLETED_M, 1);
 
-      -- Mark any never-activated tasks (e.g. exception before Master_Activate) as terminated
-      T := Ada_Pir_Load_I64 (Master + MST_OFF_TASK_HEAD);
-      while T /= 0 loop
-         TM := Ada_Pir_Load_I64 (T + TCB_OFF_MTX);
-         Pir_Os_Mutex_Lock (TM);
-         if Ada_Pir_Load_I32 (T + TCB_OFF_STATE) = 0 then
-            Ada_Pir_Store_I32 (T + TCB_OFF_STATE, 2);
-            Ada_Pir_Store_I32 (T + TCB_OFF_ACTIVATED, 1);
-            Ada_Pir_Store_I32 (Master + MST_OFF_COMPLETED, Ada_Pir_Load_I32 (Master + MST_OFF_COMPLETED) + 1);
-         end if;
-         Pir_Os_Mutex_Unlock (TM);
-         T := Ada_Pir_Load_I64 (T + TCB_OFF_NEXT_IN_MST);
-      end loop;
+      -- Mark any never-activated tasks (exception during declarative part BEFORE
+      -- Master_Activate ran) as terminated and wake queued callers with Tasking_Error
+      -- (RM 9.2(5), 9.3). Do NOT kill state=0 tasks once Master_Activate has run, as
+      -- active dependent tasks may concurrently be between Task_Create and Task_Activate_One!
+      if Ada_Pir_Load_I32 (Master + MST_OFF_ACTIVATED) = 0 then
+         T := Ada_Pir_Load_I64 (Master + MST_OFF_TASK_HEAD);
+         while T /= 0 loop
+            TM  := Ada_Pir_Load_I64 (T + TCB_OFF_MTX);
+            TCv := Ada_Pir_Load_I64 (T + TCB_OFF_CV);
+            Pir_Os_Mutex_Lock (TM);
+            if Ada_Pir_Load_I32 (T + TCB_OFF_STATE) = 0 then
+               Atomic_Store_I32 (T + TCB_OFF_STATE, 2);
+               Ada_Pir_Store_I32 (T + TCB_OFF_ACTIVATED, 1);
+               Fail_Task_Entry_Queues_Locked (T);
+               Pir_Os_Cond_Broadcast (TCv);
+               Ada_Pir_Store_I32 (Master + MST_OFF_COMPLETED, Ada_Pir_Load_I32 (Master + MST_OFF_COMPLETED) + 1);
+            end if;
+            Pir_Os_Mutex_Unlock (TM);
+            T := Ada_Pir_Load_I64 (T + TCB_OFF_NEXT_IN_MST);
+         end loop;
+      end if;
+
+      -- Check ancestor masters if this task just entered Master_Leave
+      if Parent_Task /= 0 then
+         Pir_Os_Mutex_Unlock (Mtx);
+         Check_Ancestor_Masters_Quiescence (Master);
+         Pir_Os_Mutex_Lock (Mtx);
+      end if;
 
       -- Wait for all dependent tasks to complete (triggering terminate alternatives on quiescence)
       while Ada_Pir_Load_I32 (Master + MST_OFF_COMPLETED) < Ada_Pir_Load_I32 (Master + MST_OFF_TOTAL) loop
@@ -1401,6 +1958,32 @@ package body Ada95_Rt_Conc is
          T := Nxt;
       end loop;
 
+      -- Unlink Master from Parent_Task's child_mst list and clear in_mst_leave
+      if Parent_Task /= 0 then
+         declare
+            PMtx : constant Long_Integer := Ada_Pir_Load_I64 (Parent_Task + TCB_OFF_MTX);
+            Prev : Long_Integer := 0;
+            Cur  : Long_Integer;
+         begin
+            Pir_Os_Mutex_Lock (PMtx);
+            Ada_Pir_Store_I32 (Parent_Task + TCB_OFF_IN_MST_LEAVE, 0);
+            Cur := Ada_Pir_Load_I64 (Parent_Task + TCB_OFF_CHILD_MST);
+            while Cur /= 0 loop
+               if Cur = Master then
+                  if Prev = 0 then
+                     Ada_Pir_Store_I64 (Parent_Task + TCB_OFF_CHILD_MST, Ada_Pir_Load_I64 (Cur + MST_OFF_NEXT_CHILD));
+                  else
+                     Ada_Pir_Store_I64 (Prev + MST_OFF_NEXT_CHILD, Ada_Pir_Load_I64 (Cur + MST_OFF_NEXT_CHILD));
+                  end if;
+                  exit;
+               end if;
+               Prev := Cur;
+               Cur  := Ada_Pir_Load_I64 (Cur + MST_OFF_NEXT_CHILD);
+            end loop;
+            Pir_Os_Mutex_Unlock (PMtx);
+         end;
+      end if;
+
       Pir_Os_Cond_Free (MCv);
       Pir_Os_Mutex_Free (Mtx);
       Free_Addr (Master);
@@ -1421,13 +2004,34 @@ package body Ada95_Rt_Conc is
       Pir_Os_Mutex_Unlock (Mtx);
    end Task_Activated;
 
+   -- Mark task body completed BEFORE waiting for dependent tasks in Master_Leave
+   -- (RM 9.3(5), 9.5.3(7), 9.9(2)-(3): completed-but-unterminated task is NOT callable,
+   -- NOT yet terminated, and all calls to its entries raise Tasking_Error).
+   procedure Task_Body_Completed (Self : Long_Integer);
+   pragma Export (C, Task_Body_Completed, "__ada_task_body_completed");
+
+   procedure Task_Body_Completed (Self : Long_Integer) is
+      Mtx : Long_Integer;
+      Cv  : Long_Integer;
+   begin
+      if Self = 0 then
+         return;
+      end if;
+      Mtx := Ada_Pir_Load_I64 (Self + TCB_OFF_MTX);
+      Cv  := Ada_Pir_Load_I64 (Self + TCB_OFF_CV);
+      Pir_Os_Mutex_Lock (Mtx);
+      Atomic_Store_I32 (Self + TCB_OFF_BODY_DONE, 1);
+      Clear_Open_Entries (Self);
+      Fail_Task_Entry_Queues_Locked (Self);
+      Pir_Os_Cond_Broadcast (Cv);
+      Pir_Os_Mutex_Unlock (Mtx);
+   end Task_Body_Completed;
+
    procedure Task_Completed (Self : Long_Integer) is
       Mtx         : Long_Integer;
       Cv          : Long_Integer;
       Master      : Long_Integer;
       Was_At_Term : Integer;
-      Alloc_NE    : Integer;
-      Node        : Long_Integer;
    begin
       if Self = 0 then
          return;
@@ -1450,20 +2054,13 @@ package body Ada95_Rt_Conc is
       Clear_Open_Entries (Self);
 
       -- Wake all callers still queued on any entry with Tasking_Error (CALL_ABORTED)
-      Alloc_NE := Ada_Pir_Load_I32 (Self + TCB_OFF_ALLOC_NE);
-      for I in 0 .. Alloc_NE - 1 loop
-         loop
-            Node := Task_Queue_Dequeue (Self, I);
-            exit when Node = 0;
-            Ada_Pir_Store_I32 (Node + CN_OFF_DONE, CALL_ABORTED);
-         end loop;
-      end loop;
+      Fail_Task_Entry_Queues_Locked (Self);
 
       Master := Ada_Pir_Load_I64 (Self + TCB_OFF_MASTER);
       Pir_Os_Cond_Broadcast (Cv);
       Pir_Os_Mutex_Unlock (Mtx);
 
-      -- Notify owning master (strictly AFTER releasing Self.Mtx!)
+      -- Notify owning master and ancestor masters (strictly AFTER releasing Self.Mtx!)
       if Master /= 0 then
          declare
             MMtx : constant Long_Integer := Ada_Pir_Load_I64 (Master + MST_OFF_MTX);
@@ -1484,16 +2081,57 @@ package body Ada95_Rt_Conc is
             Pir_Os_Cond_Broadcast (MCv);
             Pir_Os_Mutex_Unlock (MMtx);
          end;
+         Check_Ancestor_Masters_Quiescence (Master);
       end if;
    end Task_Completed;
 
+   -- Recursively mark all descendant tasks in T's child masters abnormal (RM 9.8(4)).
+   -- Caller MUST hold T.Mtx (strict top-down order: T.Mtx -> CM.Mtx -> CT.Mtx -> ...).
+   procedure Abort_Descendants_Locked (T : Long_Integer) is
+      CM    : Long_Integer := Ada_Pir_Load_I64 (T + TCB_OFF_CHILD_MST);
+      CMMtx : Long_Integer;
+      CMCv  : Long_Integer;
+      CT    : Long_Integer;
+      CTMtx : Long_Integer;
+      CTCv  : Long_Integer;
+   begin
+      while CM /= 0 loop
+         CMMtx := Ada_Pir_Load_I64 (CM + MST_OFF_MTX);
+         CMCv  := Ada_Pir_Load_I64 (CM + MST_OFF_CV);
+         Pir_Os_Mutex_Lock (CMMtx);
+         CT := Ada_Pir_Load_I64 (CM + MST_OFF_TASK_HEAD);
+         while CT /= 0 loop
+            CTMtx := Ada_Pir_Load_I64 (CT + TCB_OFF_MTX);
+            CTCv  := Ada_Pir_Load_I64 (CT + TCB_OFF_CV);
+            Pir_Os_Mutex_Lock (CTMtx);
+            Atomic_Store_I32 (CT + TCB_OFF_ABNORMAL, 1);
+            if Ada_Pir_Load_I32 (CT + TCB_OFF_STATE) = 0 then
+               Atomic_Store_I32 (CT + TCB_OFF_STATE, 2);
+               Ada_Pir_Store_I32 (CT + TCB_OFF_ACTIVATED, 1);
+               Fail_Task_Entry_Queues_Locked (CT);
+               Ada_Pir_Store_I32 (CM + MST_OFF_COMPLETED, Ada_Pir_Load_I32 (CM + MST_OFF_COMPLETED) + 1);
+            end if;
+            Pir_Os_Cond_Broadcast (CTCv);
+            Abort_Descendants_Locked (CT);
+            Pir_Os_Mutex_Unlock (CTMtx);
+            CT := Ada_Pir_Load_I64 (CT + TCB_OFF_NEXT_IN_MST);
+         end loop;
+         Pir_Os_Cond_Broadcast (CMCv);
+         Pir_Os_Mutex_Unlock (CMMtx);
+         CM := Ada_Pir_Load_I64 (CM + MST_OFF_NEXT_CHILD);
+      end loop;
+   end Abort_Descendants_Locked;
+
    procedure Task_Abort (Task_Ptr : Long_Integer) is
-      Mtx   : Long_Integer;
-      Cv    : Long_Integer;
-      CK    : Integer;
-      CIdx  : Integer;
-      CTgt  : Long_Integer;
-      CNode : Long_Integer;
+      Mtx         : Long_Integer;
+      Cv          : Long_Integer;
+      CK          : Integer;
+      CIdx        : Integer;
+      CTgt        : Long_Integer;
+      CNode       : Long_Integer;
+      CAbt        : Integer;
+      Master      : Long_Integer := 0;
+      Was_Unact   : Boolean := False;
    begin
       if Task_Ptr = 0 then
          return;
@@ -1502,33 +2140,71 @@ package body Ada95_Rt_Conc is
       Cv  := Ada_Pir_Load_I64 (Task_Ptr + TCB_OFF_CV);
       Pir_Os_Mutex_Lock (Mtx);
       Atomic_Store_I32 (Task_Ptr + TCB_OFF_ABNORMAL, 1);
+
+      -- RM 9.8(15): Aborting a task before it is activated immediately terminates it!
+      if Ada_Pir_Load_I32 (Task_Ptr + TCB_OFF_STATE) = 0 then
+         Atomic_Store_I32 (Task_Ptr + TCB_OFF_STATE, 2);
+         Ada_Pir_Store_I32 (Task_Ptr + TCB_OFF_ACTIVATED, 1);
+         Fail_Task_Entry_Queues_Locked (Task_Ptr);
+         Master    := Ada_Pir_Load_I64 (Task_Ptr + TCB_OFF_MASTER);
+         Was_Unact := True;
+         Pir_Os_Cond_Broadcast (Cv);
+         Pir_Os_Mutex_Unlock (Mtx);
+         if Master /= 0 then
+            declare
+               MMtx : constant Long_Integer := Ada_Pir_Load_I64 (Master + MST_OFF_MTX);
+               MCv  : constant Long_Integer := Ada_Pir_Load_I64 (Master + MST_OFF_CV);
+            begin
+               Pir_Os_Mutex_Lock (MMtx);
+               Ada_Pir_Store_I32
+                 (Master + MST_OFF_COMPLETED,
+                  Ada_Pir_Load_I32 (Master + MST_OFF_COMPLETED) + 1);
+               Master_Check_Quiescence_Locked (Master);
+               Pir_Os_Cond_Broadcast (MCv);
+               Pir_Os_Mutex_Unlock (MMtx);
+            end;
+            Check_Ancestor_Masters_Quiescence (Master);
+         end if;
+         return;
+      end if;
+
       CK    := Ada_Pir_Load_I32 (Task_Ptr + TCB_OFF_CUR_CALL_KIND);
       CIdx  := Ada_Pir_Load_I32 (Task_Ptr + TCB_OFF_CUR_CALL_IDX);
       CTgt  := Ada_Pir_Load_I64 (Task_Ptr + TCB_OFF_CUR_CALL_TGT);
       CNode := Ada_Pir_Load_I64 (Task_Ptr + TCB_OFF_CUR_CALL_NODE);
+      CAbt  := Ada_Pir_Load_I32 (Task_Ptr + TCB_OFF_CUR_CALL_ABT);
       Pir_Os_Cond_Broadcast (Cv);
+      -- RM 9.8(4): Aborting a task also aborts all tasks that depend on it
+      Abort_Descendants_Locked (Task_Ptr);
       Pir_Os_Mutex_Unlock (Mtx);
 
-      -- Cancel any currently queued entry call (strictly after releasing Task_Ptr.Mtx)
-      if CK = 1 and then CTgt /= 0 and then CNode /= 0 then
+      pragma Unreferenced (Was_Unact);
+
+      -- Cancel any currently queued abortable entry call (strictly after releasing Task_Ptr.Mtx)
+      -- Do NOT cancel calls requeued without abort (CAbt = 0, RM 9.5.4(11) / 9.8(12))!
+      if CAbt /= 0 and then CK = 1 and then CTgt /= 0 and then CNode /= 0 then
          declare
             TMtx : constant Long_Integer := Ada_Pir_Load_I64 (CTgt + TCB_OFF_MTX);
             TCv  : constant Long_Integer := Ada_Pir_Load_I64 (CTgt + TCB_OFF_CV);
          begin
             Pir_Os_Mutex_Lock (TMtx);
-            if Task_Queue_Remove (CTgt, CIdx, CNode) then
+            if Ada_Pir_Load_I32 (CNode + CN_OFF_ABORTABLE) /= 0
+              and then Task_Queue_Remove (CTgt, CIdx, CNode)
+            then
                Ada_Pir_Store_I32 (CNode + CN_OFF_DONE, CALL_CANCELLED_ABORT);
                Pir_Os_Cond_Broadcast (TCv);
             end if;
             Pir_Os_Mutex_Unlock (TMtx);
          end;
-      elsif CK = 2 and then CTgt /= 0 and then CNode /= 0 then
+      elsif CAbt /= 0 and then CK = 2 and then CTgt /= 0 and then CNode /= 0 then
          declare
             PMtx : constant Long_Integer := Ada_Pir_Load_I64 (CTgt + PROT_OFF_MTX);
             PCv  : constant Long_Integer := Ada_Pir_Load_I64 (CTgt + PROT_OFF_CV);
          begin
             Pir_Os_Mutex_Lock (PMtx);
-            if Remove_Prot_Node (CTgt, CIdx, CNode) then
+            if Ada_Pir_Load_I32 (CNode + CN_OFF_ABORTABLE) /= 0
+              and then Remove_Prot_Node (CTgt, CIdx, CNode)
+            then
                Ada_Pir_Store_I32 (CNode + CN_OFF_DONE, CALL_CANCELLED_ABORT);
                Pir_Os_Cond_Broadcast (PCv);
             end if;
@@ -1549,6 +2225,7 @@ package body Ada95_Rt_Conc is
       end if;
       if Atomic_Load_I32 (Task_Ptr + TCB_OFF_STATE) < 2
         and then Atomic_Load_I32 (Task_Ptr + TCB_OFF_ABNORMAL) = 0
+        and then Atomic_Load_I32 (Task_Ptr + TCB_OFF_BODY_DONE) = 0
       then
          return 1;
       end if;
@@ -1585,243 +2262,27 @@ package body Ada95_Rt_Conc is
    -- =========================================================================
 
    procedure Entry_Call (Target : Long_Integer; Entry_Idx : Integer; Params : Long_Integer) is
+      Unused : Integer;
+      pragma Unreferenced (Unused);
    begin
-      Do_Call_Loop (0, Target, Entry_Idx, Params);
+      Unused := Do_Call_Loop_Ex (0, Target, Entry_Idx, Params, 0, 0, True);
    end Entry_Call;
 
    function Entry_Call_Cond (Target : Long_Integer; Entry_Idx : Integer; Params : Long_Integer) return Integer is
-      Mtx     : Long_Integer;
-      Cv      : Long_Integer;
-      Node    : Long_Integer;
-      St      : Integer;
-      Removed : Boolean;
-      pragma Unreferenced (Removed);
    begin
-      if Target = 0 then
-         Ada_Pir_Raise_Id (EXC_TASKING_ERROR);
-      end if;
-      Mtx := Ada_Pir_Load_I64 (Target + TCB_OFF_MTX);
-      Cv  := Ada_Pir_Load_I64 (Target + TCB_OFF_CV);
-
-      Pir_Os_Mutex_Lock (Mtx);
-      if Ada_Pir_Load_I32 (Target + TCB_OFF_STATE) >= 2
-        or else Atomic_Load_I32 (Target + TCB_OFF_ABNORMAL) /= 0
-      then
-         Pir_Os_Mutex_Unlock (Mtx);
-         Ada_Pir_Raise_Id (EXC_TASKING_ERROR);
-      end if;
-
-      if not Is_Entry_Open (Target, Entry_Idx)
-        or else Task_Queue_Count_Locked (Target, Entry_Idx) > 0
-      then
-         Pir_Os_Mutex_Unlock (Mtx);
-         return 0;
-      end if;
-
-      -- Atomically claim Target's open accept under the same lock
-      Clear_Open_Entries (Target);
-      Node := Alloc_Call_Node (Params);
-      Task_Queue_Enqueue (Target, Entry_Idx, Node);
-      Pir_Os_Cond_Broadcast (Cv);
-
-      while Ada_Pir_Load_I32 (Node + CN_OFF_DONE) <= CALL_ACCEPTED loop
-         if Ada_Pir_Load_I32 (Target + TCB_OFF_STATE) >= 2
-           and then Ada_Pir_Load_I32 (Node + CN_OFF_DONE) <= CALL_ACCEPTED
-         then
-            if Ada_Pir_Load_I32 (Node + CN_OFF_DONE) = CALL_QUEUED then
-               Removed := Task_Queue_Remove (Target, Entry_Idx, Node);
-            end if;
-            Ada_Pir_Store_I32 (Node + CN_OFF_DONE, CALL_ABORTED);
-            exit;
-         end if;
-         Pir_Os_Cond_Wait (Cv, Mtx);
-      end loop;
-
-      St := Ada_Pir_Load_I32 (Node + CN_OFF_DONE);
-      if St = CALL_DONE_EXC then
-         declare
-            Scratch : constant Long_Integer := Get_Tls_Exc_Scratch;
-         begin
-            Ada_Pir_Memcpy (Scratch, Node + CN_OFF_EXC, EXC_OCC_SIZE);
-            Pir_Os_Mutex_Unlock (Mtx);
-            Free_Addr (Node);
-            Ada_Pir_Raise_Occ (Scratch);
-         end;
-      elsif St = CALL_ABORTED then
-         Pir_Os_Mutex_Unlock (Mtx);
-         Free_Addr (Node);
-         Ada_Pir_Raise_Id (EXC_TASKING_ERROR);
-      elsif St = CALL_CANCELLED_ABORT then
-         Pir_Os_Mutex_Unlock (Mtx);
-         Free_Addr (Node);
-         Ada_Pir_Raise_Id (EXC_ABORT_SIGNAL);
-      elsif St = CALL_REQUEUED then
-         declare
-            N_Kind : constant Integer := Ada_Pir_Load_I32 (Node + CN_OFF_REQ_KIND);
-            N_Tgt  : constant Long_Integer := Ada_Pir_Load_I64 (Node + CN_OFF_REQ_TARGET);
-            N_Idx  : constant Integer := Ada_Pir_Load_I32 (Node + CN_OFF_REQ_IDX);
-         begin
-            Pir_Os_Mutex_Unlock (Mtx);
-            Free_Addr (Node);
-            Do_Call_Loop (N_Kind, N_Tgt, N_Idx, Params);
-            return 1;
-         end;
-      else
-         Pir_Os_Mutex_Unlock (Mtx);
-         Free_Addr (Node);
-         return 1;
-      end if;
-      return 1;
+      return Do_Call_Loop_Ex (0, Target, Entry_Idx, Params, 1, 0, True);
    end Entry_Call_Cond;
 
    function Entry_Call_Timed
      (Target    : Long_Integer;
       Entry_Idx : Integer;
       Params    : Long_Integer;
-      Delay_Ns  : Long_Integer) return Integer
-   is
-      Mtx      : Long_Integer;
-      Cv       : Long_Integer;
-      Node     : Long_Integer;
-      Self     : Long_Integer;
-      Deadline : Long_Integer;
-      Now      : Long_Integer;
-      Rem_Ns   : Long_Integer;
-      Rc       : Integer;
-      St       : Integer;
-      Removed  : Boolean;
-      pragma Unreferenced (Removed);
+      Delay_Ns  : Long_Integer) return Integer is
    begin
       if Delay_Ns <= 0 then
-         return Entry_Call_Cond (Target, Entry_Idx, Params);
+         return Do_Call_Loop_Ex (0, Target, Entry_Idx, Params, 1, 0, True);
       end if;
-      if Target = 0 then
-         Ada_Pir_Raise_Id (EXC_TASKING_ERROR);
-      end if;
-
-      Self     := Ada_Pir_Tls_Get (TLS_CURRENT_TASK);
-      Deadline := Pir_Os_Clock_Mono_Ns + Delay_Ns;
-      Mtx      := Ada_Pir_Load_I64 (Target + TCB_OFF_MTX);
-      Cv       := Ada_Pir_Load_I64 (Target + TCB_OFF_CV);
-      Node     := Alloc_Call_Node (Params);
-
-      if Self /= 0 then
-         declare
-            SMtx : constant Long_Integer := Ada_Pir_Load_I64 (Self + TCB_OFF_MTX);
-         begin
-            Pir_Os_Mutex_Lock (SMtx);
-            if Atomic_Load_I32 (Self + TCB_OFF_ABNORMAL) /= 0 then
-               Pir_Os_Mutex_Unlock (SMtx);
-               Free_Addr (Node);
-               Ada_Pir_Raise_Id (EXC_ABORT_SIGNAL);
-            end if;
-            Ada_Pir_Store_I32 (Self + TCB_OFF_CUR_CALL_KIND, 1);
-            Ada_Pir_Store_I32 (Self + TCB_OFF_CUR_CALL_IDX, Entry_Idx);
-            Ada_Pir_Store_I64 (Self + TCB_OFF_CUR_CALL_TGT, Target);
-            Ada_Pir_Store_I64 (Self + TCB_OFF_CUR_CALL_NODE, Node);
-            Pir_Os_Mutex_Unlock (SMtx);
-         end;
-      end if;
-
-      Pir_Os_Mutex_Lock (Mtx);
-      if Ada_Pir_Load_I32 (Target + TCB_OFF_STATE) >= 2
-        or else Atomic_Load_I32 (Target + TCB_OFF_ABNORMAL) /= 0
-      then
-         Pir_Os_Mutex_Unlock (Mtx);
-         Clear_Self_Cur_Call (Self);
-         Free_Addr (Node);
-         Ada_Pir_Raise_Id (EXC_TASKING_ERROR);
-      end if;
-
-      Task_Queue_Enqueue (Target, Entry_Idx, Node);
-      if Self /= 0 and then Atomic_Load_I32 (Self + TCB_OFF_ABNORMAL) /= 0 then
-         Removed := Task_Queue_Remove (Target, Entry_Idx, Node);
-         Pir_Os_Mutex_Unlock (Mtx);
-         Clear_Self_Cur_Call (Self);
-         Free_Addr (Node);
-         Ada_Pir_Raise_Id (EXC_ABORT_SIGNAL);
-      end if;
-
-      Pir_Os_Cond_Broadcast (Cv);
-
-      -- Timed wait while still queued (not yet accepted)
-      while Ada_Pir_Load_I32 (Node + CN_OFF_DONE) = CALL_QUEUED loop
-         if Ada_Pir_Load_I32 (Target + TCB_OFF_STATE) >= 2 then
-            Removed := Task_Queue_Remove (Target, Entry_Idx, Node);
-            Ada_Pir_Store_I32 (Node + CN_OFF_DONE, CALL_ABORTED);
-            exit;
-         end if;
-         Now := Pir_Os_Clock_Mono_Ns;
-         Rem_Ns := Deadline - Now;
-         if Rem_Ns <= 0 then
-            Removed := Task_Queue_Remove (Target, Entry_Idx, Node);
-            Pir_Os_Mutex_Unlock (Mtx);
-            Clear_Self_Cur_Call (Self);
-            Free_Addr (Node);
-            return 0;
-         end if;
-         Rc := Pir_Os_Cond_Timedwait_Ns (Cv, Mtx, Rem_Ns);
-         if Rc = PIR_ERR_TIMEDOUT
-           and then Ada_Pir_Load_I32 (Node + CN_OFF_DONE) = CALL_QUEUED
-           and then Pir_Os_Clock_Mono_Ns >= Deadline
-         then
-            Removed := Task_Queue_Remove (Target, Entry_Idx, Node);
-            Pir_Os_Mutex_Unlock (Mtx);
-            Clear_Self_Cur_Call (Self);
-            Free_Addr (Node);
-            return 0;
-         end if;
-      end loop;
-
-      -- Accepted just in time: wait until rendezvous finishes
-      while Ada_Pir_Load_I32 (Node + CN_OFF_DONE) = CALL_ACCEPTED loop
-         if Ada_Pir_Load_I32 (Target + TCB_OFF_STATE) >= 2 then
-            Ada_Pir_Store_I32 (Node + CN_OFF_DONE, CALL_ABORTED);
-            exit;
-         end if;
-         Pir_Os_Cond_Wait (Cv, Mtx);
-      end loop;
-
-      St := Ada_Pir_Load_I32 (Node + CN_OFF_DONE);
-      if St = CALL_DONE_EXC then
-         declare
-            Scratch : constant Long_Integer := Get_Tls_Exc_Scratch;
-         begin
-            Ada_Pir_Memcpy (Scratch, Node + CN_OFF_EXC, EXC_OCC_SIZE);
-            Pir_Os_Mutex_Unlock (Mtx);
-            Clear_Self_Cur_Call (Self);
-            Free_Addr (Node);
-            Ada_Pir_Raise_Occ (Scratch);
-         end;
-      elsif St = CALL_ABORTED then
-         Pir_Os_Mutex_Unlock (Mtx);
-         Clear_Self_Cur_Call (Self);
-         Free_Addr (Node);
-         Ada_Pir_Raise_Id (EXC_TASKING_ERROR);
-      elsif St = CALL_CANCELLED_ABORT then
-         Pir_Os_Mutex_Unlock (Mtx);
-         Clear_Self_Cur_Call (Self);
-         Free_Addr (Node);
-         Ada_Pir_Raise_Id (EXC_ABORT_SIGNAL);
-      elsif St = CALL_REQUEUED then
-         declare
-            N_Kind : constant Integer := Ada_Pir_Load_I32 (Node + CN_OFF_REQ_KIND);
-            N_Tgt  : constant Long_Integer := Ada_Pir_Load_I64 (Node + CN_OFF_REQ_TARGET);
-            N_Idx  : constant Integer := Ada_Pir_Load_I32 (Node + CN_OFF_REQ_IDX);
-         begin
-            Pir_Os_Mutex_Unlock (Mtx);
-            Clear_Self_Cur_Call (Self);
-            Free_Addr (Node);
-            Do_Call_Loop (N_Kind, N_Tgt, N_Idx, Params);
-            return 1;
-         end;
-      else
-         Pir_Os_Mutex_Unlock (Mtx);
-         Clear_Self_Cur_Call (Self);
-         Free_Addr (Node);
-         return 1;
-      end if;
-      return 1;
+      return Do_Call_Loop_Ex (0, Target, Entry_Idx, Params, 2, Pir_Os_Clock_Mono_Ns + Delay_Ns, True);
    end Entry_Call_Timed;
 
    function Accept_Begin (Self : Long_Integer; Entry_Idx : Integer; Params_Out : Long_Integer) return Long_Integer is
@@ -1839,10 +2300,11 @@ package body Ada95_Rt_Conc is
    begin
       Pir_Os_Mutex_Lock (Mtx);
       loop
-         Hit    := (Atomic_Load_I32 (Self + TCB_OFF_ABNORMAL) /= 0);
+         Hit    := (Ada_Pir_Tls_Get (TLS_ABORT_DEFER) = 0
+                    and then Atomic_Load_I32 (Self + TCB_OFF_ABNORMAL) /= 0);
          Has_DL := False;
          Min_DL := 0;
-         if not Hit then
+         if not Hit and then Ada_Pir_Tls_Get (TLS_ABORT_DEFER) = 0 then
             F := Ada_Pir_Tls_Get (TLS_ATC_TOP);
             if F /= 0 then
                Now := Pir_Os_Clock_Mono_Ns;
@@ -1893,8 +2355,9 @@ package body Ada95_Rt_Conc is
    end Accept_Begin;
 
    procedure Accept_End (Self : Long_Integer; Call_Ptr : Long_Integer; Raised_Exc : Long_Integer) is
-      Mtx : Long_Integer;
-      Cv  : Long_Integer;
+      Mtx        : Long_Integer;
+      Cv         : Long_Integer;
+      Is_Aborted : Boolean := False;
    begin
       if Self = 0 or else Call_Ptr = 0 then
          return;
@@ -1902,11 +2365,26 @@ package body Ada95_Rt_Conc is
       Mtx := Ada_Pir_Load_I64 (Self + TCB_OFF_MTX);
       Cv  := Ada_Pir_Load_I64 (Self + TCB_OFF_CV);
       Pir_Os_Mutex_Lock (Mtx);
-      if Raised_Exc /= 0 then
+      -- RM 9.5.2(25) & 9.8(15): If acceptor became abnormal during rendezvous or
+      -- aborted out of accept body, propagate Tasking_Error to caller!
+      if Atomic_Load_I32 (Self + TCB_OFF_ABNORMAL) /= 0 then
+         Is_Aborted := True;
+      elsif Raised_Exc /= 0
+        and then Ada_Pir_Load_I64 (Raised_Exc) = Ada_Pir_Exc_Tag (EXC_ABORT_SIGNAL)
+      then
+         Is_Aborted := True;
+      end if;
+
+      if Is_Aborted then
+         Ada_Pir_Store_I32 (Call_Ptr + CN_OFF_DONE, CALL_ABORTED);
+         Notify_Node_Atc (Call_Ptr, 2);
+      elsif Raised_Exc /= 0 then
          Ada_Pir_Memcpy (Call_Ptr + CN_OFF_EXC, Raised_Exc, EXC_OCC_SIZE);
          Ada_Pir_Store_I32 (Call_Ptr + CN_OFF_DONE, CALL_DONE_EXC);
+         Notify_Node_Atc (Call_Ptr, 1);
       else
          Ada_Pir_Store_I32 (Call_Ptr + CN_OFF_DONE, CALL_DONE_OK);
+         Notify_Node_Atc (Call_Ptr, 0);
       end if;
       Pir_Os_Cond_Broadcast (Cv);
       Pir_Os_Mutex_Unlock (Mtx);
@@ -1919,8 +2397,9 @@ package body Ada95_Rt_Conc is
       Target_Idx     : Integer;
       With_Abort     : Integer)
    is
-      Mtx : Long_Integer;
-      Cv  : Long_Integer;
+      Mtx    : Long_Integer;
+      Cv     : Long_Integer;
+      Is_Atc : Boolean;
    begin
       if Self = 0 or else Call_Ptr = 0 then
          return;
@@ -1928,12 +2407,47 @@ package body Ada95_Rt_Conc is
       Mtx := Ada_Pir_Load_I64 (Self + TCB_OFF_MTX);
       Cv  := Ada_Pir_Load_I64 (Self + TCB_OFF_CV);
       Pir_Os_Mutex_Lock (Mtx);
+
+      -- Fast synchronous path: requeue onto the SAME task (RM 9.5.4)!
+      -- Enqueues directly at tail of Target_Idx before returning so E'Count and
+      -- FIFO order are immediately exact with zero race!
+      if Target_Kind = 0 and then Target_Handle = Self then
+         if With_Abort /= 0 and then Ada_Pir_Load_I32 (Call_Ptr + CN_OFF_CALL_MODE) = 1 then
+            -- Conditional entry call requeued with abort to own task: task is executing
+            -- accept so no entry is immediately open -> cancel call!
+            Ada_Pir_Store_I32 (Call_Ptr + CN_OFF_DONE, CALL_CANCELLED_COND);
+         else
+            Ada_Pir_Store_I32 (Call_Ptr + CN_OFF_ABORTABLE, With_Abort);
+            if With_Abort = 0 then
+               Ada_Pir_Store_I32 (Call_Ptr + CN_OFF_CALL_MODE, 0);
+            end if;
+            Ada_Pir_Store_I32 (Call_Ptr + CN_OFF_DONE, CALL_QUEUED);
+            Task_Queue_Enqueue (Self, Target_Idx, Call_Ptr);
+         end if;
+         Pir_Os_Cond_Broadcast (Cv);
+         Pir_Os_Mutex_Unlock (Mtx);
+         return;
+      end if;
+
+      Is_Atc := (Ada_Pir_Load_I64 (Call_Ptr + CN_OFF_ATC) /= 0);
       Ada_Pir_Store_I32 (Call_Ptr + CN_OFF_REQ_KIND, Target_Kind);
       Ada_Pir_Store_I64 (Call_Ptr + CN_OFF_REQ_TARGET, Target_Handle);
       Ada_Pir_Store_I32 (Call_Ptr + CN_OFF_REQ_IDX, Target_Idx);
       Ada_Pir_Store_I32 (Call_Ptr + CN_OFF_REQ_ABORT, With_Abort);
+      Ada_Pir_Store_I32 (Call_Ptr + CN_OFF_REQ_ACK, 0);
       Ada_Pir_Store_I32 (Call_Ptr + CN_OFF_DONE, CALL_REQUEUED);
       Pir_Os_Cond_Broadcast (Cv);
+
+      -- Synchronous handshake for normal callers: wait until caller has enqueued on
+      -- Target_Handle (or resolved immediate/conditional outcome) before returning!
+      if not Is_Atc then
+         while Ada_Pir_Load_I32 (Call_Ptr + CN_OFF_REQ_ACK) = 0 loop
+            Pir_Os_Cond_Wait (Cv, Mtx);
+         end loop;
+         Pir_Os_Mutex_Unlock (Mtx);
+         Free_Addr (Call_Ptr);
+         return;
+      end if;
       Pir_Os_Mutex_Unlock (Mtx);
    end Accept_End_Requeue;
 
@@ -2000,8 +2514,10 @@ package body Ada95_Rt_Conc is
 
       Pir_Os_Mutex_Lock (Mtx);
       loop
-         -- Check abort first
-         if Atomic_Load_I32 (Self + TCB_OFF_ABNORMAL) /= 0 then
+         -- Check abort first (unless abort-deferred)
+         if Ada_Pir_Tls_Get (TLS_ABORT_DEFER) = 0
+           and then Atomic_Load_I32 (Self + TCB_OFF_ABNORMAL) /= 0
+         then
             Need_Dec := (Ada_Pir_Load_I32 (Self + TCB_OFF_AT_TERM) /= 0);
             Ada_Pir_Store_I32 (Self + TCB_OFF_AT_TERM, 0);
             Clear_Open_Entries (Self);
@@ -2130,6 +2646,9 @@ package body Ada95_Rt_Conc is
                      Pir_Os_Cond_Broadcast (MCv);
                   end if;
                   Pir_Os_Mutex_Unlock (MMtx);
+                  if not Has_Caller then
+                     Check_Ancestor_Masters_Quiescence (Master);
+                  end if;
                end;
                Pir_Os_Mutex_Lock (Mtx);
             else
@@ -2146,7 +2665,8 @@ package body Ada95_Rt_Conc is
    -- =========================================================================
 
    -- Helper worker executed by a spawned thread for entry-triggered ATC.
-   -- Directly queues a Call_Node so Atc_Leave can cancel it cleanly without hanging.
+   -- Directly queues a Call_Node with CN_OFF_ATC set so completion immediately
+   -- marks Atc.triggered = 1 and records any exception for Atc_Leave.
    procedure Atc_Entry_Worker (Atc : Long_Integer) is
       Wake_Mtx : constant Long_Integer := Ada_Pir_Load_I64 (Atc + ATC_OFF_WAKE_MTX);
       Wake_Cv  : constant Long_Integer := Ada_Pir_Load_I64 (Atc + ATC_OFF_WAKE_CV);
@@ -2156,11 +2676,28 @@ package body Ada95_Rt_Conc is
       Pkt      : constant Long_Integer := Ada_Pir_Load_I64 (Atc + ATC_OFF_PKT);
       Accepted : Boolean := False;
       Done     : Boolean := False;
+      Sent_Q   : Boolean := False;
       Removed  : Boolean;
       pragma Unreferenced (Removed);
+
+      procedure Signal_Queued is
+      begin
+         if not Sent_Q then
+            Sent_Q := True;
+            Pir_Os_Mutex_Lock (Wake_Mtx);
+            Atomic_Store_I32 (Atc + ATC_OFF_QUEUED, 1);
+            Pir_Os_Cond_Broadcast (Wake_Cv);
+            Pir_Os_Mutex_Unlock (Wake_Mtx);
+         end if;
+      end Signal_Queued;
    begin
       while not Done loop
          if Cur_Tgt = 0 then
+            if Cur_Kind = 0 then
+               Ada_Pir_Store_I32 (Atc + ATC_OFF_EXC_KIND, 2);
+            else
+               Ada_Pir_Store_I32 (Atc + ATC_OFF_EXC_KIND, 3);
+            end if;
             Done := True;
             exit;
          end if;
@@ -2175,19 +2712,28 @@ package body Ada95_Rt_Conc is
                Pir_Os_Mutex_Lock (TMtx);
                if not Accepted and then Atomic_Load_I32 (Atc + ATC_OFF_CANCELLED) /= 0 then
                   Pir_Os_Mutex_Unlock (TMtx);
+                  Signal_Queued;
                   return;
                end if;
                if Ada_Pir_Load_I32 (Cur_Tgt + TCB_OFF_STATE) >= 2
                  or else Atomic_Load_I32 (Cur_Tgt + TCB_OFF_ABNORMAL) /= 0
+                 or else Atomic_Load_I32 (Cur_Tgt + TCB_OFF_BODY_DONE) /= 0
                then
+                  Ada_Pir_Store_I32 (Atc + ATC_OFF_EXC_KIND, 2);
                   Pir_Os_Mutex_Unlock (TMtx);
                   Done := True;
                   exit;
                end if;
 
                Node := Alloc_Call_Node (Pkt);
+               Ada_Pir_Store_I64 (Node + CN_OFF_ATC, Atc);
                Task_Queue_Enqueue (Cur_Tgt, Cur_Idx, Node);
                Pir_Os_Cond_Broadcast (TCv);
+               if not Sent_Q then
+                  Pir_Os_Mutex_Unlock (TMtx);
+                  Signal_Queued;
+                  Pir_Os_Mutex_Lock (TMtx);
+               end if;
 
                while Ada_Pir_Load_I32 (Node + CN_OFF_DONE) <= CALL_ACCEPTED loop
                   if Ada_Pir_Load_I32 (Node + CN_OFF_DONE) = CALL_QUEUED
@@ -2199,13 +2745,15 @@ package body Ada95_Rt_Conc is
                      Free_Addr (Node);
                      return;
                   end if;
-                  if Ada_Pir_Load_I32 (Cur_Tgt + TCB_OFF_STATE) >= 2
+                  if (Ada_Pir_Load_I32 (Cur_Tgt + TCB_OFF_STATE) >= 2
+                      or else Atomic_Load_I32 (Cur_Tgt + TCB_OFF_BODY_DONE) /= 0)
                     and then Ada_Pir_Load_I32 (Node + CN_OFF_DONE) <= CALL_ACCEPTED
                   then
                      if Ada_Pir_Load_I32 (Node + CN_OFF_DONE) = CALL_QUEUED then
                         Removed := Task_Queue_Remove (Cur_Tgt, Cur_Idx, Node);
                      end if;
                      Ada_Pir_Store_I32 (Node + CN_OFF_DONE, CALL_ABORTED);
+                     Notify_Node_Atc (Node, 2);
                      exit;
                   end if;
                   Pir_Os_Cond_Wait (TCv, TMtx);
@@ -2221,6 +2769,12 @@ package body Ada95_Rt_Conc is
                   Pir_Os_Mutex_Unlock (TMtx);
                   Free_Addr (Node);
                else
+                  if St = CALL_DONE_EXC then
+                     Ada_Pir_Memcpy (Atc + ATC_OFF_EXC, Node + CN_OFF_EXC, EXC_OCC_SIZE);
+                     Ada_Pir_Store_I32 (Atc + ATC_OFF_EXC_KIND, 1);
+                  elsif St = CALL_ABORTED then
+                     Ada_Pir_Store_I32 (Atc + ATC_OFF_EXC_KIND, 2);
+                  end if;
                   Pir_Os_Mutex_Unlock (TMtx);
                   Free_Addr (Node);
                   Done := True;
@@ -2228,89 +2782,153 @@ package body Ada95_Rt_Conc is
             end;
          else
             declare
-               PMtx  : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + PROT_OFF_MTX);
-               PCv   : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + PROT_OFF_CV);
-               Obj   : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + PROT_OFF_OBJ);
-               BTbl  : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + PROT_OFF_BTBL);
-               BodyT : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + PROT_OFF_BODYT);
-               QC    : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + PROT_OFF_QC);
-               BFn   : Long_Integer;
-               EFn   : Long_Integer;
-               Exc_B : Long_Integer;
-               Node  : Long_Integer;
-               Rc    : Integer;
-               St    : Integer;
+               PMtx     : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + PROT_OFF_MTX);
+               PCv      : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + PROT_OFF_CV);
+               Obj      : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + PROT_OFF_OBJ);
+               BTbl     : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + PROT_OFF_BTBL);
+               BodyT    : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + PROT_OFF_BODYT);
+               QC       : constant Long_Integer := Ada_Pir_Load_I64 (Cur_Tgt + PROT_OFF_QC);
+               BFn      : Long_Integer;
+               EFn      : Long_Integer;
+               Exc_B    : Long_Integer;
+               Node     : Long_Integer;
+               BR       : Integer;
+               Rc       : Integer;
+               St       : Integer;
+               Bar_Exc  : Boolean;
                Do_Queue : Boolean := False;
                Q_Idx    : Integer := Cur_Idx;
             begin
                Pir_Os_Mutex_Lock (PMtx);
                if not Accepted and then Atomic_Load_I32 (Atc + ATC_OFF_CANCELLED) /= 0 then
                   Pir_Os_Mutex_Unlock (PMtx);
+                  Signal_Queued;
                   return;
                end if;
-               BFn := Ada_Pir_Load_I64 (BTbl + Long_Integer (Cur_Idx) * 8);
-               if Ada_Pir_Load_I32 (QC + Long_Integer (Cur_Idx) * 4) = 0
-                 and then (BFn = 0 or else Ada_Pir_Call_Prot_Barrier_Idx (BFn, Obj, Cur_Idx) /= 0)
-               then
+               if Ada_Pir_Load_I32 (Cur_Tgt + PROT_OFF_FINALIZED) /= 0 then
+                  Ada_Pir_Store_I32 (Atc + ATC_OFF_EXC_KIND, 3);
+                  Pir_Os_Mutex_Unlock (PMtx);
+                  Done := True;
+                  exit;
+               end if;
+
+               BR := 0;
+               if Ada_Pir_Load_I32 (QC + Long_Integer (Cur_Idx) * 4) = 0 then
+                  BFn := Ada_Pir_Load_I64 (BTbl + Long_Integer (Cur_Idx) * 8);
+                  BR  := Eval_Prot_Barrier_Locked (BFn, Obj, Cur_Idx);
+                  if BR = 2 then
+                     Fail_All_Prot_Queues_Locked (Cur_Tgt);
+                     Ada_Pir_Store_I32 (Atc + ATC_OFF_EXC_KIND, 3);
+                     Pir_Os_Mutex_Unlock (PMtx);
+                     Done := True;
+                     exit;
+                  end if;
+               end if;
+
+               if BR /= 0 then
                   Accepted := True;
                   Ada_Pir_Tls_Set (TLS_REQ_ACTIVE, 0);
                   EFn := Ada_Pir_Load_I64 (BodyT + Long_Integer (Cur_Idx) * 8);
                   Rc := 0;
                   Exc_B := Alloc_Addr (EXC_OCC_SIZE);
                   if EFn /= 0 then
+                     Defer_Abort_Push;
                      Rc := Ada_Pir_Call_Prot_Entry_Idx (EFn, Obj, Pkt, Cur_Idx, Exc_B);
+                     Defer_Abort_Pop;
                   end if;
-                  Free_Addr (Exc_B);
                   if Rc /= 0 then
+                     Ada_Pir_Memcpy (Atc + ATC_OFF_EXC, Exc_B, EXC_OCC_SIZE);
+                     Ada_Pir_Store_I32 (Atc + ATC_OFF_EXC_KIND, 1);
+                     Free_Addr (Exc_B);
                      Ada_Pir_Tls_Set (TLS_REQ_ACTIVE, 0);
-                     Service_Prot_Queues (Cur_Tgt);
+                     Bar_Exc := Service_Prot_Queues (Cur_Tgt);
+                     if Bar_Exc then
+                        Ada_Pir_Store_I32 (Atc + ATC_OFF_EXC_KIND, 3);
+                     end if;
                      Pir_Os_Mutex_Unlock (PMtx);
                      Done := True;
-                  elsif Ada_Pir_Tls_Get (TLS_REQ_ACTIVE) /= 0 then
-                     declare
-                        T_Kind : constant Integer := Integer (Ada_Pir_Tls_Get (TLS_REQ_KIND));
-                        T_Tgt  : constant Long_Integer := Ada_Pir_Tls_Get (TLS_REQ_TARGET);
-                        T_Idx  : constant Integer := Integer (Ada_Pir_Tls_Get (TLS_REQ_IDX));
-                     begin
-                        Ada_Pir_Tls_Set (TLS_REQ_ACTIVE, 0);
-                        if T_Kind = 1 and then T_Tgt = Cur_Tgt then
-                           Do_Queue := True;
-                           Q_Idx := T_Idx;
-                        else
-                           Service_Prot_Queues (Cur_Tgt);
-                           Pir_Os_Mutex_Unlock (PMtx);
-                           Cur_Kind := T_Kind;
-                           Cur_Tgt  := T_Tgt;
-                           Cur_Idx  := T_Idx;
-                           Ada_Pir_Store_I64 (Atc + ATC_OFF_TARGET, Cur_Tgt);
-                        end if;
-                     end;
                   else
-                     Service_Prot_Queues (Cur_Tgt);
-                     Pir_Os_Mutex_Unlock (PMtx);
-                     Done := True;
+                     Free_Addr (Exc_B);
+                     if Ada_Pir_Tls_Get (TLS_REQ_ACTIVE) /= 0 then
+                        declare
+                           T_Kind : constant Integer := Integer (Ada_Pir_Tls_Get (TLS_REQ_KIND));
+                           T_Tgt  : constant Long_Integer := Ada_Pir_Tls_Get (TLS_REQ_TARGET);
+                           T_Idx  : constant Integer := Integer (Ada_Pir_Tls_Get (TLS_REQ_IDX));
+                        begin
+                           Ada_Pir_Tls_Set (TLS_REQ_ACTIVE, 0);
+                           if T_Kind = 1 and then T_Tgt = Cur_Tgt then
+                              Do_Queue := True;
+                              Q_Idx    := T_Idx;
+                           else
+                              Bar_Exc := Service_Prot_Queues (Cur_Tgt);
+                              Pir_Os_Mutex_Unlock (PMtx);
+                              if Bar_Exc then
+                                 Ada_Pir_Store_I32 (Atc + ATC_OFF_EXC_KIND, 3);
+                                 Done := True;
+                              else
+                                 Cur_Kind := T_Kind;
+                                 Cur_Tgt  := T_Tgt;
+                                 Cur_Idx  := T_Idx;
+                                 Ada_Pir_Store_I64 (Atc + ATC_OFF_TARGET, Cur_Tgt);
+                              end if;
+                           end if;
+                        end;
+                     else
+                        Bar_Exc := Service_Prot_Queues (Cur_Tgt);
+                        if Bar_Exc then
+                           Ada_Pir_Store_I32 (Atc + ATC_OFF_EXC_KIND, 3);
+                        end if;
+                        Pir_Os_Mutex_Unlock (PMtx);
+                        Done := True;
+                     end if;
                   end if;
                else
                   Do_Queue := True;
-                  Q_Idx := Cur_Idx;
+                  Q_Idx    := Cur_Idx;
                end if;
 
                if Do_Queue then
                   Node := Alloc_Call_Node (Pkt);
+                  Ada_Pir_Store_I64 (Node + CN_OFF_ATC, Atc);
                   Enqueue_Prot_Node (Cur_Tgt, Q_Idx, Node);
-                  Service_Prot_Queues (Cur_Tgt);
+                  Bar_Exc := Service_Prot_Queues (Cur_Tgt);
+                  pragma Unreferenced (Bar_Exc);
+                  Ada_Pir_Store_I32
+                    (Cur_Tgt + PROT_OFF_WAITERS,
+                     Ada_Pir_Load_I32 (Cur_Tgt + PROT_OFF_WAITERS) + 1);
+                  if not Sent_Q then
+                     Pir_Os_Mutex_Unlock (PMtx);
+                     Signal_Queued;
+                     Pir_Os_Mutex_Lock (PMtx);
+                  end if;
                   while Ada_Pir_Load_I32 (Node + CN_OFF_DONE) <= CALL_ACCEPTED loop
                      if Ada_Pir_Load_I32 (Node + CN_OFF_DONE) = CALL_QUEUED
                        and then not Accepted
                        and then Atomic_Load_I32 (Atc + ATC_OFF_CANCELLED) /= 0
                      then
                         Removed := Remove_Prot_Node (Cur_Tgt, Q_Idx, Node);
+                        declare
+                           Rem_W : constant Integer := Ada_Pir_Load_I32 (Cur_Tgt + PROT_OFF_WAITERS) - 1;
+                        begin
+                           Ada_Pir_Store_I32 (Cur_Tgt + PROT_OFF_WAITERS, Rem_W);
+                           if Rem_W = 0 and then Ada_Pir_Load_I32 (Cur_Tgt + PROT_OFF_FINALIZED) /= 0 then
+                              Pir_Os_Cond_Broadcast (PCv);
+                           end if;
+                        end;
                         Pir_Os_Mutex_Unlock (PMtx);
                         Free_Addr (Node);
                         return;
                      end if;
                      Pir_Os_Cond_Wait (PCv, PMtx);
                   end loop;
+                  declare
+                     Rem_W : constant Integer := Ada_Pir_Load_I32 (Cur_Tgt + PROT_OFF_WAITERS) - 1;
+                  begin
+                     Ada_Pir_Store_I32 (Cur_Tgt + PROT_OFF_WAITERS, Rem_W);
+                     if Rem_W = 0 and then Ada_Pir_Load_I32 (Cur_Tgt + PROT_OFF_FINALIZED) /= 0 then
+                        Pir_Os_Cond_Broadcast (PCv);
+                     end if;
+                  end;
                   Accepted := True;
                   St := Ada_Pir_Load_I32 (Node + CN_OFF_DONE);
                   if St = CALL_REQUEUED then
@@ -2321,6 +2939,12 @@ package body Ada95_Rt_Conc is
                      Pir_Os_Mutex_Unlock (PMtx);
                      Free_Addr (Node);
                   else
+                     if St = CALL_DONE_EXC then
+                        Ada_Pir_Memcpy (Atc + ATC_OFF_EXC, Node + CN_OFF_EXC, EXC_OCC_SIZE);
+                        Ada_Pir_Store_I32 (Atc + ATC_OFF_EXC_KIND, 1);
+                     elsif St = CALL_PROT_PROG_ERR then
+                        Ada_Pir_Store_I32 (Atc + ATC_OFF_EXC_KIND, 3);
+                     end if;
                      Pir_Os_Mutex_Unlock (PMtx);
                      Free_Addr (Node);
                      Done := True;
@@ -2332,6 +2956,7 @@ package body Ada95_Rt_Conc is
 
       -- Triggered! Wake owner thread immediately
       Pir_Os_Mutex_Lock (Wake_Mtx);
+      Atomic_Store_I32 (Atc + ATC_OFF_QUEUED, 1);
       Atomic_Store_I32 (Atc + ATC_OFF_TRIGGERED, 1);
       Pir_Os_Cond_Broadcast (Wake_Cv);
       Pir_Os_Mutex_Unlock (Wake_Mtx);
@@ -2341,16 +2966,24 @@ package body Ada95_Rt_Conc is
    pragma Export (C, Task_Trampoline, "__ada95_task_trampoline");
 
    procedure Task_Trampoline (Arg : Long_Integer) is
-      Fn  : constant Long_Integer := Ada_Pir_Load_I64 (Arg + TCB_OFF_BODY_FN);
-      Env : constant Long_Integer := Ada_Pir_Load_I64 (Arg + TCB_OFF_ENV);
+      Fn        : constant Long_Integer := Ada_Pir_Load_I64 (Arg + TCB_OFF_BODY_FN);
+      Env       : constant Long_Integer := Ada_Pir_Load_I64 (Arg + TCB_OFF_ENV);
+      Guard_Tok : Long_Integer;
    begin
       if Fn = 0 and then Env = ATC_MAGIC then
          Atc_Entry_Worker (Arg);
          return;
       end if;
+      Guard_Tok := Pir_Os_Stack_Guard_Install;
       Ada_Pir_Tls_Set (TLS_CURRENT_TASK, Arg);
-      Ada_Pir_Call_Task_Body (Fn, Env, Arg);
+      begin
+         Ada_Pir_Call_Task_Body (Fn, Env, Arg);
+      exception
+         when others =>
+            null;
+      end;
       Task_Completed (Arg);
+      Pir_Os_Stack_Guard_Uninstall (Guard_Tok);
    end Task_Trampoline;
 
    procedure Atc_Check is
@@ -2359,6 +2992,9 @@ package body Ada95_Rt_Conc is
       Now  : Long_Integer;
       Hit  : Boolean := False;
    begin
+      if Ada_Pir_Tls_Get (TLS_ABORT_DEFER) > 0 then
+         return;
+      end if;
       if Self /= 0 and then Atomic_Load_I32 (Self + TCB_OFF_ABNORMAL) /= 0 then
          Ada_Pir_Raise_Id (EXC_ABORT_SIGNAL);
       end if;
@@ -2404,28 +3040,30 @@ package body Ada95_Rt_Conc is
          Hit := False;
          Target := Deadline_Ns;
 
-         if Self /= 0 and then Atomic_Load_I32 (Self + TCB_OFF_ABNORMAL) /= 0 then
-            Hit := True;
-         end if;
+         if Ada_Pir_Tls_Get (TLS_ABORT_DEFER) = 0 then
+            if Self /= 0 and then Atomic_Load_I32 (Self + TCB_OFF_ABNORMAL) /= 0 then
+               Hit := True;
+            end if;
 
-         if not Hit then
-            F := Ada_Pir_Tls_Get (TLS_ATC_TOP);
-            while F /= 0 loop
-               if Atomic_Load_I32 (F + ATC_OFF_TRIGGERED) /= 0 then
-                  Hit := True;
-                  exit;
-               elsif Ada_Pir_Load_I32 (F + ATC_OFF_KIND) = 0 then
-                  DL := Ada_Pir_Load_I64 (F + ATC_OFF_DEADLINE);
-                  if Now >= DL then
-                     Atomic_Store_I32 (F + ATC_OFF_TRIGGERED, 1);
+            if not Hit then
+               F := Ada_Pir_Tls_Get (TLS_ATC_TOP);
+               while F /= 0 loop
+                  if Atomic_Load_I32 (F + ATC_OFF_TRIGGERED) /= 0 then
                      Hit := True;
                      exit;
-                  elsif DL < Target then
-                     Target := DL;
+                  elsif Ada_Pir_Load_I32 (F + ATC_OFF_KIND) = 0 then
+                     DL := Ada_Pir_Load_I64 (F + ATC_OFF_DEADLINE);
+                     if Now >= DL then
+                        Atomic_Store_I32 (F + ATC_OFF_TRIGGERED, 1);
+                        Hit := True;
+                        exit;
+                     elsif DL < Target then
+                        Target := DL;
+                     end if;
                   end if;
-               end if;
-               F := Ada_Pir_Load_I64 (F + ATC_OFF_PREV);
-            end loop;
+                  F := Ada_Pir_Load_I64 (F + ATC_OFF_PREV);
+               end loop;
+            end if;
          end if;
 
          if Hit then
@@ -2516,21 +3154,30 @@ package body Ada95_Rt_Conc is
 
       Thr := Pir_Os_Thread_Spawn (Ada_Pir_Task_Trampoline_Addr, Atc, 0, 0);
       Ada_Pir_Store_I64 (Atc + ATC_OFF_THREAD, Thr);
+
+      -- RM 9.7.4(6): Wait until the triggering entry call is actually queued (or
+      -- completed/triggered) BEFORE returning to execute the abortable part!
+      declare
+         WMtx : constant Long_Integer := Ada_Pir_Load_I64 (Wake_Rec);
+         WCv  : constant Long_Integer := Ada_Pir_Load_I64 (Wake_Rec + 8);
+      begin
+         Pir_Os_Mutex_Lock (WMtx);
+         while Atomic_Load_I32 (Atc + ATC_OFF_QUEUED) = 0 loop
+            Pir_Os_Cond_Wait (WCv, WMtx);
+         end loop;
+         Pir_Os_Mutex_Unlock (WMtx);
+      end;
       return Atc;
    end Atc_Entry_Enter;
 
-   function Atc_Leave (Atc : Long_Integer) return Integer is
+   procedure Atc_Cleanup_Common (Atc : Long_Integer; Trig : out Integer; Exc_K : out Integer) is
       Prev : Long_Integer;
       Kind : Integer;
       Tgt  : Long_Integer;
       Thr  : Long_Integer;
-      Trig : Integer;
       Rc   : Integer;
       pragma Unreferenced (Rc);
    begin
-      if Atc = 0 then
-         return 0;
-      end if;
       Prev := Ada_Pir_Load_I64 (Atc + ATC_OFF_PREV);
       Ada_Pir_Tls_Set (TLS_ATC_TOP, Prev);
 
@@ -2555,7 +3202,53 @@ package body Ada95_Rt_Conc is
          end if;
       end if;
 
-      Trig := Atomic_Load_I32 (Atc + ATC_OFF_TRIGGERED);
+      Trig  := Atomic_Load_I32 (Atc + ATC_OFF_TRIGGERED);
+      Exc_K := Ada_Pir_Load_I32 (Atc + ATC_OFF_EXC_KIND);
+   end Atc_Cleanup_Common;
+
+   -- Cancel ATC frame without propagating trigger exceptions (used when another exception
+   -- already escaped from the abortable part).
+   procedure Atc_Cancel (Atc : Long_Integer);
+   pragma Export (C, Atc_Cancel, "__ada_atc_cancel");
+
+   procedure Atc_Cancel (Atc : Long_Integer) is
+      Trig  : Integer;
+      Exc_K : Integer;
+      pragma Warnings (Off, Trig);
+      pragma Warnings (Off, Exc_K);
+   begin
+      if Atc = 0 then
+         return;
+      end if;
+      Atc_Cleanup_Common (Atc, Trig, Exc_K);
+      Free_Addr (Atc);
+   end Atc_Cancel;
+
+   function Atc_Leave (Atc : Long_Integer) return Integer is
+      Trig  : Integer;
+      Exc_K : Integer;
+   begin
+      if Atc = 0 then
+         return 0;
+      end if;
+      Atc_Cleanup_Common (Atc, Trig, Exc_K);
+      if Trig /= 0 and then Exc_K /= 0 then
+         if Exc_K = 1 then
+            declare
+               Scratch : constant Long_Integer := Get_Tls_Exc_Scratch;
+            begin
+               Ada_Pir_Memcpy (Scratch, Atc + ATC_OFF_EXC, EXC_OCC_SIZE);
+               Free_Addr (Atc);
+               Ada_Pir_Raise_Occ (Scratch);
+            end;
+         elsif Exc_K = 2 then
+            Free_Addr (Atc);
+            Ada_Pir_Raise_Id (EXC_TASKING_ERROR);
+         else
+            Free_Addr (Atc);
+            Ada_Pir_Raise_Id (EXC_PROGRAM_ERROR);
+         end if;
+      end if;
       Free_Addr (Atc);
       if Trig /= 0 then
          return 1;

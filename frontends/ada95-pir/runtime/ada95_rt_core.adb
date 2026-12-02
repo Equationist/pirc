@@ -18,6 +18,12 @@ package body Ada95_Rt_Core is
    --   off  0: next_node (i64)
    --   off  8: obj_ptr   (i64)
    --   off 16: fin_fn    (i64)
+   -- TLS slots private to Ada95_Rt_Core (0..4 in Ada95_Rt_Sys, 7..15 in Ada95_Rt_Conc):
+   TLS_FIN_FREE    : constant := 5;
+   TLS_ABORT_DEFER : constant := 7;  -- matches Ada95_Rt_Conc.TLS_ABORT_DEFER (RM 9.8(5)/(11))
+
+   function Ada_Pir_Tls_Occ_Addr return Long_Integer;
+   pragma Import (C, Ada_Pir_Tls_Occ_Addr, "ada_pir_tls_occ_addr");
 
    -- Tag registry (simple fixed-capacity array protected by spin/mutex)
    Max_Tags : constant := 2048;
@@ -515,14 +521,6 @@ package body Ada95_Rt_Core is
       return Pos;
    end Img_Fixed;
 
-   function Hex_Digit_Byte (N : Integer) return Integer is
-   begin
-      if N < 10 then
-         return N + 48;
-      end if;
-      return (N - 10) + 65;
-   end Hex_Digit_Byte;
-
    function Write_C2 (Buf : Long_Integer; A, B : Integer) return Integer is
    begin
       Ada_Pir_Store_U8 (Buf, A);
@@ -538,50 +536,102 @@ package body Ada95_Rt_Core is
       return 3;
    end Write_C3;
 
+   function Write_C4 (Buf : Long_Integer; A, B, C, D : Integer) return Integer is
+   begin
+      Ada_Pir_Store_U8 (Buf, A);
+      Ada_Pir_Store_U8 (Buf + 1, B);
+      Ada_Pir_Store_U8 (Buf + 2, C);
+      Ada_Pir_Store_U8 (Buf + 3, D);
+      return 4;
+   end Write_C4;
+
+   function Write_Reserved (Buf : Long_Integer; D1, D2, D3 : Integer) return Integer is
+   begin
+      Ada_Pir_Store_U8 (Buf, 82);      -- R
+      Ada_Pir_Store_U8 (Buf + 1, 69);  -- E
+      Ada_Pir_Store_U8 (Buf + 2, 83);  -- S
+      Ada_Pir_Store_U8 (Buf + 3, 69);  -- E
+      Ada_Pir_Store_U8 (Buf + 4, 82);  -- R
+      Ada_Pir_Store_U8 (Buf + 5, 86);  -- V
+      Ada_Pir_Store_U8 (Buf + 6, 69);  -- E
+      Ada_Pir_Store_U8 (Buf + 7, 68);  -- D
+      Ada_Pir_Store_U8 (Buf + 8, 95);  -- _
+      Ada_Pir_Store_U8 (Buf + 9, D1);
+      Ada_Pir_Store_U8 (Buf + 10, D2);
+      Ada_Pir_Store_U8 (Buf + 11, D3);
+      return 12;
+   end Write_Reserved;
+
    function Img_Char (C : Integer; Buf : Long_Integer) return Integer is
    begin
       case C is
-         when 0   => return Write_C3 (Buf, 78, 85, 76); -- NUL
-         when 1   => return Write_C3 (Buf, 83, 79, 72); -- SOH
-         when 2   => return Write_C3 (Buf, 83, 84, 88); -- STX
-         when 3   => return Write_C3 (Buf, 69, 84, 88); -- ETX
-         when 4   => return Write_C3 (Buf, 69, 79, 84); -- EOT
-         when 5   => return Write_C3 (Buf, 69, 78, 81); -- ENQ
-         when 6   => return Write_C3 (Buf, 65, 67, 75); -- ACK
-         when 7   => return Write_C3 (Buf, 66, 69, 76); -- BEL
-         when 8   => return Write_C2 (Buf, 66, 83);     -- BS
-         when 9   => return Write_C2 (Buf, 72, 84);     -- HT
-         when 10  => return Write_C2 (Buf, 76, 70);     -- LF
-         when 11  => return Write_C2 (Buf, 86, 84);     -- VT
-         when 12  => return Write_C2 (Buf, 70, 70);     -- FF
-         when 13  => return Write_C2 (Buf, 67, 82);     -- CR
-         when 14  => return Write_C2 (Buf, 83, 79);     -- SO
-         when 15  => return Write_C2 (Buf, 83, 73);     -- SI
-         when 16  => return Write_C3 (Buf, 68, 76, 69); -- DLE
-         when 17  => return Write_C3 (Buf, 68, 67, 49); -- DC1
-         when 18  => return Write_C3 (Buf, 68, 67, 50); -- DC2
-         when 19  => return Write_C3 (Buf, 68, 67, 51); -- DC3
-         when 20  => return Write_C3 (Buf, 68, 67, 52); -- DC4
-         when 21  => return Write_C3 (Buf, 78, 65, 75); -- NAK
-         when 22  => return Write_C3 (Buf, 83, 89, 78); -- SYN
-         when 23  => return Write_C3 (Buf, 69, 84, 66); -- ETB
-         when 24  => return Write_C3 (Buf, 67, 65, 78); -- CAN
-         when 25  => return Write_C2 (Buf, 69, 77);     -- EM
-         when 26  => return Write_C3 (Buf, 83, 85, 66); -- SUB
-         when 27  => return Write_C3 (Buf, 69, 83, 67); -- ESC
-         when 28  => return Write_C2 (Buf, 70, 83);     -- FS
-         when 29  => return Write_C2 (Buf, 71, 83);     -- GS
-         when 30  => return Write_C2 (Buf, 82, 83);     -- RS
-         when 31  => return Write_C2 (Buf, 85, 83);     -- US
-         when 127 => return Write_C3 (Buf, 68, 69, 76); -- DEL
-         when 128 .. 159 =>
-            Ada_Pir_Store_U8 (Buf, 72);     -- 'H'
-            Ada_Pir_Store_U8 (Buf + 1, 69); -- 'E'
-            Ada_Pir_Store_U8 (Buf + 2, 88); -- 'X'
-            Ada_Pir_Store_U8 (Buf + 3, 95); -- '_'
-            Ada_Pir_Store_U8 (Buf + 4, Hex_Digit_Byte (C / 16));
-            Ada_Pir_Store_U8 (Buf + 5, Hex_Digit_Byte (C mod 16));
-            return 6;
+         when 0     => return Write_C3 (Buf, 78, 85, 76); -- NUL
+         when 1     => return Write_C3 (Buf, 83, 79, 72); -- SOH
+         when 2     => return Write_C3 (Buf, 83, 84, 88); -- STX
+         when 3     => return Write_C3 (Buf, 69, 84, 88); -- ETX
+         when 4     => return Write_C3 (Buf, 69, 79, 84); -- EOT
+         when 5     => return Write_C3 (Buf, 69, 78, 81); -- ENQ
+         when 6     => return Write_C3 (Buf, 65, 67, 75); -- ACK
+         when 7     => return Write_C3 (Buf, 66, 69, 76); -- BEL
+         when 8     => return Write_C2 (Buf, 66, 83);     -- BS
+         when 9     => return Write_C2 (Buf, 72, 84);     -- HT
+         when 10    => return Write_C2 (Buf, 76, 70);     -- LF
+         when 11    => return Write_C2 (Buf, 86, 84);     -- VT
+         when 12    => return Write_C2 (Buf, 70, 70);     -- FF
+         when 13    => return Write_C2 (Buf, 67, 82);     -- CR
+         when 14    => return Write_C2 (Buf, 83, 79);     -- SO
+         when 15    => return Write_C2 (Buf, 83, 73);     -- SI
+         when 16    => return Write_C3 (Buf, 68, 76, 69); -- DLE
+         when 17    => return Write_C3 (Buf, 68, 67, 49); -- DC1
+         when 18    => return Write_C3 (Buf, 68, 67, 50); -- DC2
+         when 19    => return Write_C3 (Buf, 68, 67, 51); -- DC3
+         when 20    => return Write_C3 (Buf, 68, 67, 52); -- DC4
+         when 21    => return Write_C3 (Buf, 78, 65, 75); -- NAK
+         when 22    => return Write_C3 (Buf, 83, 89, 78); -- SYN
+         when 23    => return Write_C3 (Buf, 69, 84, 66); -- ETB
+         when 24    => return Write_C3 (Buf, 67, 65, 78); -- CAN
+         when 25    => return Write_C2 (Buf, 69, 77);     -- EM
+         when 26    => return Write_C3 (Buf, 83, 85, 66); -- SUB
+         when 27    => return Write_C3 (Buf, 69, 83, 67); -- ESC
+         when 28    => return Write_C2 (Buf, 70, 83);     -- FS
+         when 29    => return Write_C2 (Buf, 71, 83);     -- GS
+         when 30    => return Write_C2 (Buf, 82, 83);     -- RS
+         when 31    => return Write_C2 (Buf, 85, 83);     -- US
+         when 127   => return Write_C3 (Buf, 68, 69, 76); -- DEL
+         when 128   => return Write_Reserved (Buf, 49, 50, 56); -- RESERVED_128
+         when 129   => return Write_Reserved (Buf, 49, 50, 57); -- RESERVED_129
+         when 130   => return Write_C3 (Buf, 66, 80, 72); -- BPH
+         when 131   => return Write_C3 (Buf, 78, 66, 72); -- NBH
+         when 132   => return Write_Reserved (Buf, 49, 51, 50); -- RESERVED_132
+         when 133   => return Write_C3 (Buf, 78, 69, 76); -- NEL
+         when 134   => return Write_C3 (Buf, 83, 83, 65); -- SSA
+         when 135   => return Write_C3 (Buf, 69, 83, 65); -- ESA
+         when 136   => return Write_C3 (Buf, 72, 84, 83); -- HTS
+         when 137   => return Write_C3 (Buf, 72, 84, 74); -- HTJ
+         when 138   => return Write_C3 (Buf, 86, 84, 83); -- VTS
+         when 139   => return Write_C3 (Buf, 80, 76, 68); -- PLD
+         when 140   => return Write_C3 (Buf, 80, 76, 85); -- PLU
+         when 141   => return Write_C2 (Buf, 82, 73);     -- RI
+         when 142   => return Write_C3 (Buf, 83, 83, 50); -- SS2
+         when 143   => return Write_C3 (Buf, 83, 83, 51); -- SS3
+         when 144   => return Write_C3 (Buf, 68, 67, 83); -- DCS
+         when 145   => return Write_C3 (Buf, 80, 85, 49); -- PU1
+         when 146   => return Write_C3 (Buf, 80, 85, 50); -- PU2
+         when 147   => return Write_C3 (Buf, 83, 84, 83); -- STS
+         when 148   => return Write_C3 (Buf, 67, 67, 72); -- CCH
+         when 149   => return Write_C2 (Buf, 77, 87);     -- MW
+         when 150   => return Write_C3 (Buf, 83, 80, 65); -- SPA
+         when 151   => return Write_C3 (Buf, 69, 80, 65); -- EPA
+         when 152   => return Write_C3 (Buf, 83, 79, 83); -- SOS
+         when 153   => return Write_Reserved (Buf, 49, 53, 51); -- RESERVED_153
+         when 154   => return Write_C3 (Buf, 83, 67, 73); -- SCI
+         when 155   => return Write_C3 (Buf, 67, 83, 73); -- CSI
+         when 156   => return Write_C2 (Buf, 83, 84);     -- ST
+         when 157   => return Write_C3 (Buf, 79, 83, 67); -- OSC
+         when 158   => return Write_C2 (Buf, 80, 77);     -- PM
+         when 159   => return Write_C3 (Buf, 65, 80, 67); -- APC
+         when 65534 => return Write_C4 (Buf, 70, 70, 70, 69); -- FFFE
+         when 65535 => return Write_C4 (Buf, 70, 70, 70, 70); -- FFFF
          when others =>
             Ada_Pir_Store_U8 (Buf, 39);
             Ada_Pir_Store_U8 (Buf + 1, C);
@@ -613,8 +663,7 @@ package body Ada95_Rt_Core is
       Lo : Integer := 0;
       Hi : Integer := Len - 1;
       N  : Integer;
-      C0, C1, C2 : Integer;
-      H1, H2 : Integer;
+      C0, C1, C2, C3 : Integer;
    begin
       while Lo <= Hi and then Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo)) = 32 loop
          Lo := Lo + 1;
@@ -659,34 +708,82 @@ package body Ada95_Rt_Core is
          elsif C0 = 83 and then C1 = 85 and then C2 = 66 then return 26;  -- SUB
          elsif C0 = 69 and then C1 = 83 and then C2 = 67 then return 27;  -- ESC
          elsif C0 = 68 and then C1 = 69 and then C2 = 76 then return 127; -- DEL
+         elsif C0 = 66 and then C1 = 80 and then C2 = 72 then return 130; -- BPH
+         elsif C0 = 78 and then C1 = 66 and then C2 = 72 then return 131; -- NBH
+         elsif C0 = 78 and then C1 = 69 and then C2 = 76 then return 133; -- NEL
+         elsif C0 = 83 and then C1 = 83 and then C2 = 65 then return 134; -- SSA
+         elsif C0 = 69 and then C1 = 83 and then C2 = 65 then return 135; -- ESA
+         elsif C0 = 72 and then C1 = 84 and then C2 = 83 then return 136; -- HTS
+         elsif C0 = 72 and then C1 = 84 and then C2 = 74 then return 137; -- HTJ
+         elsif C0 = 86 and then C1 = 84 and then C2 = 83 then return 138; -- VTS
+         elsif C0 = 80 and then C1 = 76 and then C2 = 68 then return 139; -- PLD
+         elsif C0 = 80 and then C1 = 76 and then C2 = 85 then return 140; -- PLU
+         elsif C0 = 83 and then C1 = 83 and then C2 = 50 then return 142; -- SS2
+         elsif C0 = 83 and then C1 = 83 and then C2 = 51 then return 143; -- SS3
+         elsif C0 = 68 and then C1 = 67 and then C2 = 83 then return 144; -- DCS
+         elsif C0 = 80 and then C1 = 85 and then C2 = 49 then return 145; -- PU1
+         elsif C0 = 80 and then C1 = 85 and then C2 = 50 then return 146; -- PU2
+         elsif C0 = 83 and then C1 = 84 and then C2 = 83 then return 147; -- STS
+         elsif C0 = 67 and then C1 = 67 and then C2 = 72 then return 148; -- CCH
+         elsif C0 = 83 and then C1 = 80 and then C2 = 65 then return 150; -- SPA
+         elsif C0 = 69 and then C1 = 80 and then C2 = 65 then return 151; -- EPA
+         elsif C0 = 83 and then C1 = 79 and then C2 = 83 then return 152; -- SOS
+         elsif C0 = 83 and then C1 = 67 and then C2 = 73 then return 154; -- SCI
+         elsif C0 = 67 and then C1 = 83 and then C2 = 73 then return 155; -- CSI
+         elsif C0 = 79 and then C1 = 83 and then C2 = 67 then return 157; -- OSC
+         elsif C0 = 65 and then C1 = 80 and then C2 = 67 then return 159; -- APC
          end if;
       elsif N = 2 then
          C0 := Upper_Byte (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo)));
          C1 := Upper_Byte (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 1)));
-         if    C0 = 66 and then C1 = 83 then return 8;  -- BS
-         elsif C0 = 72 and then C1 = 84 then return 9;  -- HT
-         elsif C0 = 76 and then C1 = 70 then return 10; -- LF
-         elsif C0 = 86 and then C1 = 84 then return 11; -- VT
-         elsif C0 = 70 and then C1 = 70 then return 12; -- FF
-         elsif C0 = 67 and then C1 = 82 then return 13; -- CR
-         elsif C0 = 83 and then C1 = 79 then return 14; -- SO
-         elsif C0 = 83 and then C1 = 73 then return 15; -- SI
-         elsif C0 = 69 and then C1 = 77 then return 25; -- EM
-         elsif C0 = 70 and then C1 = 83 then return 28; -- FS
-         elsif C0 = 71 and then C1 = 83 then return 29; -- GS
-         elsif C0 = 82 and then C1 = 83 then return 30; -- RS
-         elsif C0 = 85 and then C1 = 83 then return 31; -- US
+         if    C0 = 66 and then C1 = 83 then return 8;   -- BS
+         elsif C0 = 72 and then C1 = 84 then return 9;   -- HT
+         elsif C0 = 76 and then C1 = 70 then return 10;  -- LF
+         elsif C0 = 86 and then C1 = 84 then return 11;  -- VT
+         elsif C0 = 70 and then C1 = 70 then return 12;  -- FF
+         elsif C0 = 67 and then C1 = 82 then return 13;  -- CR
+         elsif C0 = 83 and then C1 = 79 then return 14;  -- SO
+         elsif C0 = 83 and then C1 = 73 then return 15;  -- SI
+         elsif C0 = 69 and then C1 = 77 then return 25;  -- EM
+         elsif C0 = 70 and then C1 = 83 then return 28;  -- FS
+         elsif C0 = 71 and then C1 = 83 then return 29;  -- GS
+         elsif C0 = 82 and then C1 = 83 then return 30;  -- RS
+         elsif C0 = 85 and then C1 = 83 then return 31;  -- US
+         elsif C0 = 82 and then C1 = 73 then return 141; -- RI
+         elsif C0 = 77 and then C1 = 87 then return 149; -- MW
+         elsif C0 = 83 and then C1 = 84 then return 156; -- ST
+         elsif C0 = 80 and then C1 = 77 then return 158; -- PM
          end if;
-      elsif N = 6 then
-         if Upper_Byte (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo))) = 72
+      elsif N = 4 then
+         C0 := Upper_Byte (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo)));
+         C1 := Upper_Byte (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 1)));
+         C2 := Upper_Byte (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 2)));
+         C3 := Upper_Byte (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 3)));
+         if C0 = 70 and then C1 = 70 and then C2 = 70 then
+            if C3 = 69 then
+               return 65534; -- FFFE
+            elsif C3 = 70 then
+               return 65535; -- FFFF
+            end if;
+         end if;
+      elsif N = 12 then
+         if Upper_Byte (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo))) = 82
            and then Upper_Byte (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 1))) = 69
-           and then Upper_Byte (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 2))) = 88
-           and then Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 3)) = 95
+           and then Upper_Byte (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 2))) = 83
+           and then Upper_Byte (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 3))) = 69
+           and then Upper_Byte (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 4))) = 82
+           and then Upper_Byte (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 5))) = 86
+           and then Upper_Byte (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 6))) = 69
+           and then Upper_Byte (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 7))) = 68
+           and then Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 8)) = 95
          then
-            H1 := Hex_Val (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 4)));
-            H2 := Hex_Val (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 5)));
-            if H1 >= 8 and then H1 <= 9 and then H2 >= 0 and then H2 <= 15 then
-               return H1 * 16 + H2;
+            C0 := Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 9));
+            C1 := Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 10));
+            C2 := Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 11));
+            if    C0 = 49 and then C1 = 50 and then C2 = 56 then return 128; -- RESERVED_128
+            elsif C0 = 49 and then C1 = 50 and then C2 = 57 then return 129; -- RESERVED_129
+            elsif C0 = 49 and then C1 = 51 and then C2 = 50 then return 132; -- RESERVED_132
+            elsif C0 = 49 and then C1 = 53 and then C2 = 51 then return 153; -- RESERVED_153
             end if;
          end if;
       end if;
@@ -961,13 +1058,14 @@ package body Ada95_Rt_Core is
    end Val_F64;
 
    function Val_Enum (Ptr_A : Long_Integer; Len : Integer; Tbl : Long_Integer; Cnt : Integer) return Integer is
-      Lo : Integer := 0;
-      Hi : Integer := Len - 1;
-      N  : Integer;
-      Ep : Long_Integer;
-      EL : Integer;
-      Eq : Boolean;
-      C1, C2 : Integer;
+      Lo          : Integer := 0;
+      Hi          : Integer := Len - 1;
+      N           : Integer;
+      Ep          : Long_Integer;
+      EL          : Integer;
+      Eq          : Boolean;
+      Is_Char_Lit : Boolean;
+      C1, C2      : Integer;
    begin
       while Lo <= Hi and then Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo)) = 32 loop
          Lo := Lo + 1;
@@ -976,6 +1074,12 @@ package body Ada95_Rt_Core is
          Hi := Hi - 1;
       end loop;
       N := Hi - Lo + 1;
+      if N <= 0 then
+         Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+      end if;
+      Is_Char_Lit := (N = 3
+                      and then Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo)) = 39
+                      and then Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Hi)) = 39);
       for K in 0 .. Cnt - 1 loop
          Ep := Ada_Pir_Load_I64 (Tbl + Long_Integer (K) * 8);
          EL := Cstr_Len (Ep);
@@ -984,9 +1088,16 @@ package body Ada95_Rt_Core is
             for J in 0 .. N - 1 loop
                C1 := Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + J));
                C2 := Ada_Pir_Load_U8 (Ep + Long_Integer (J));
-               if Upper_Byte (C1) /= Upper_Byte (C2) then
-                  Eq := False;
-                  exit;
+               if Is_Char_Lit then
+                  if C1 /= C2 then
+                     Eq := False;
+                     exit;
+                  end if;
+               else
+                  if Upper_Byte (C1) /= Upper_Byte (C2) then
+                     Eq := False;
+                     exit;
+                  end if;
                end if;
             end loop;
             if Eq then
@@ -1268,9 +1379,14 @@ package body Ada95_Rt_Core is
    -- =========================================================================
 
    function Fin_Enter return Long_Integer is
-      Lst  : constant Long_Integer := Alloc (24);
+      Lst  : Long_Integer := Ada_Pir_Tls_Get (TLS_FIN_FREE);
       Head : constant Long_Integer := Ada_Pir_Tls_Get (TLS_FIN_HEAD);
    begin
+      if Lst /= 0 then
+         Ada_Pir_Tls_Set (TLS_FIN_FREE, Ada_Pir_Load_I64 (Lst));
+      else
+         Lst := Alloc (24);
+      end if;
       Ada_Pir_Store_I64 (Lst, Head);
       Ada_Pir_Store_I64 (Lst + 8, 0);
       Ada_Pir_Store_I64 (Lst + 16, 0);
@@ -1333,17 +1449,39 @@ package body Ada95_Rt_Core is
       end loop;
    end Fin_Unregister;
 
-   procedure Fin_Leave (Scope_Mark : Long_Integer) is
-      Cur   : Long_Integer;
-      Nxt   : Long_Integer;
-      Obj   : Long_Integer;
-      Fn    : Long_Integer;
-      PrevL : Long_Integer;
-      NextL : Long_Integer;
+   procedure Invoke_Finalizer (Fn : Long_Integer; Obj : Long_Integer) is
    begin
-      if Scope_Mark = 0 then
-         return;
-      end if;
+      Ada_Pir_Call_Finalizer (Fn, Obj);
+   end Invoke_Finalizer;
+
+   -- Slow path for Fin_Leave when at least one controlled object is registered.
+   -- Separated from Fin_Leave so empty-scope unwinding keeps a tiny leaf-sized
+   -- stack frame (cannot double-fault during stack-overflow unwinding) and never
+   -- calls libc free().
+   procedure Fin_Leave_Run (Scope_Mark : Long_Integer) is
+      type Occ_Words is array (0 .. 33) of Long_Integer;
+      Saved_Occ : Occ_Words;
+      Occ_Addr  : constant Long_Integer := Ada_Pir_Tls_Occ_Addr;
+      Cur       : Long_Integer;
+      Nxt       : Long_Integer;
+      Obj       : Long_Integer;
+      Fn        : Long_Integer;
+      PrevL     : Long_Integer;
+      NextL     : Long_Integer;
+      Prev_D    : Long_Integer;
+      Had_Exc   : Boolean := False;
+   begin
+      -- Preserve thread's active Exception_Occurrence across finalizers in case a
+      -- finalizer internally raises and handles an exception while another exception
+      -- is unwinding through this scope.
+      for K in 0 .. 33 loop
+         Saved_Occ (K) := Ada_Pir_Load_I64 (Occ_Addr + Long_Integer (K) * 8);
+      end loop;
+
+      -- RM 9.8(5)/(11): Finalization of controlled objects is abort-deferred.
+      Prev_D := Ada_Pir_Tls_Get (TLS_ABORT_DEFER);
+      Ada_Pir_Tls_Set (TLS_ABORT_DEFER, Prev_D + 1);
+
       Cur := Ada_Pir_Load_I64 (Scope_Mark + 16);
       while Cur /= 0 loop
          Nxt := Ada_Pir_Load_I64 (Cur);
@@ -1351,9 +1489,15 @@ package body Ada95_Rt_Core is
          Fn  := Ada_Pir_Load_I64 (Cur + 16);
          Ada_Pir_Store_I64 (Scope_Mark + 16, Nxt);
          Free (Cur);
-         Ada_Pir_Call_Finalizer (Fn, Obj);
+         begin
+            Invoke_Finalizer (Fn, Obj);
+         exception
+            when others =>
+               Had_Exc := True;
+         end;
          Cur := Ada_Pir_Load_I64 (Scope_Mark + 16);
       end loop;
+
       NextL := Ada_Pir_Load_I64 (Scope_Mark);
       PrevL := Ada_Pir_Load_I64 (Scope_Mark + 8);
       if PrevL /= 0 then
@@ -1364,7 +1508,43 @@ package body Ada95_Rt_Core is
       if NextL /= 0 then
          Ada_Pir_Store_I64 (NextL + 8, PrevL);
       end if;
-      Free (Scope_Mark);
+      Ada_Pir_Store_I64 (Scope_Mark, Ada_Pir_Tls_Get (TLS_FIN_FREE));
+      Ada_Pir_Tls_Set (TLS_FIN_FREE, Scope_Mark);
+
+      Ada_Pir_Tls_Set (TLS_ABORT_DEFER, Prev_D);
+
+      if Had_Exc then
+         Ada_Pir_Raise_Id (EXC_PROGRAM_ERROR);
+      end if;
+
+      for K in 0 .. 33 loop
+         Ada_Pir_Store_I64 (Occ_Addr + Long_Integer (K) * 8, Saved_Occ (K));
+      end loop;
+   end Fin_Leave_Run;
+
+   procedure Fin_Leave (Scope_Mark : Long_Integer) is
+      PrevL : Long_Integer;
+      NextL : Long_Integer;
+   begin
+      if Scope_Mark = 0 then
+         return;
+      end if;
+      if Ada_Pir_Load_I64 (Scope_Mark + 16) /= 0 then
+         Fin_Leave_Run (Scope_Mark);
+         return;
+      end if;
+      NextL := Ada_Pir_Load_I64 (Scope_Mark);
+      PrevL := Ada_Pir_Load_I64 (Scope_Mark + 8);
+      if PrevL /= 0 then
+         Ada_Pir_Store_I64 (PrevL, NextL);
+      elsif Ada_Pir_Tls_Get (TLS_FIN_HEAD) = Scope_Mark then
+         Ada_Pir_Tls_Set (TLS_FIN_HEAD, NextL);
+      end if;
+      if NextL /= 0 then
+         Ada_Pir_Store_I64 (NextL + 8, PrevL);
+      end if;
+      Ada_Pir_Store_I64 (Scope_Mark, Ada_Pir_Tls_Get (TLS_FIN_FREE));
+      Ada_Pir_Tls_Set (TLS_FIN_FREE, Scope_Mark);
    end Fin_Leave;
 
    -- =========================================================================

@@ -105,6 +105,8 @@ export @__ada_exc_pattern_error     = data align 1 { "ADA.STRINGS.PATTERN_ERROR"
 export @__ada_exc_translation_error = data align 1 { "ADA.STRINGS.TRANSLATION_ERROR", 0 }
 export @__ada_exc_terminator_error  = data align 1 { "INTERFACES.C.TERMINATOR_ERROR", 0 }
 export @__ada_exc_abort             = data align 1 { "__ADA_ABORT_SIGNAL", 0 }
+export @__ada_exc_dereference_error = data align 1 { "INTERFACES.C.STRINGS.DEREFERENCE_ERROR", 0 }
+export @__ada_exc_pointer_error     = data align 1 { "INTERFACES.C.POINTERS.POINTER_ERROR", 0 }
 
 @__ada_exc_tbl = data align 8 {
     ptr @__ada_exc_constraint_error,
@@ -128,7 +130,9 @@ export @__ada_exc_abort             = data align 1 { "__ADA_ABORT_SIGNAL", 0 }
     ptr @__ada_exc_pattern_error,
     ptr @__ada_exc_translation_error,
     ptr @__ada_exc_terminator_error,
-    ptr @__ada_exc_abort
+    ptr @__ada_exc_abort,
+    ptr @__ada_exc_dereference_error,
+    ptr @__ada_exc_pointer_error
 }
 
 @__ada_raised_pfx  = data align 1 { "raised " }
@@ -139,6 +143,17 @@ export @__ada_exc_abort             = data align 1 { "__ADA_ABORT_SIGNAL", 0 }
 // Thread-local active Exception_Occurrence + runtime TLS slots
 @__ada_tls_occ   = tls @AdaExcOcc = zeroinit, align 8
 @__ada_tls_slots = tls [16 x i64] = zeroinit, align 8
+
+// Immutable static occurrences (272 bytes = sizeof(@AdaExcOcc)) so stack-overflow
+// signal delivery and abort unwinding never alias the mutable @__ada_tls_occ buffer.
+@__ada_stk_ovf_occ = data align 8 {
+    ptr @__ada_exc_storage_error,
+    zeroinit 264
+}
+@__ada_abort_occ = data align 8 {
+    ptr @__ada_exc_abort,
+    zeroinit 264
+}
 
 // Saved argv/argc globals for Ada.Command_Line
 export @__ada_argc = global i32 = 0, align 4
@@ -159,6 +174,15 @@ export func @__ada_set_cmd_args(%argc: i32, %argv: ptr) -> void cc "c" {
 
 export func @__ada_raise_msg(%id: ptr, %msg: ptr, %len: i32) -> void cc "c" noreturn {
 .entry:
+    %abt_id = addr @__ada_exc_abort
+    %is_abt = cmp_eq.ptr %id, %abt_id
+    br %is_abt, .raise_abt, .raise_normal
+.raise_abt:
+    %aocc = addr @__ada_abort_occ
+    call @__pir_unwind_resume(%aocc)
+    call @__pir_os_abort()
+    unreachable
+.raise_normal:
     %occ = addr @__ada_tls_occ
     %idp = field_ptr @AdaExcOcc, %occ, 0
     store.ptr %id, %idp, align 8
@@ -199,7 +223,24 @@ export func @__ada_reraise_occ(%occ: ptr) -> void cc "c" {
 .chk_id:
     %id = load.ptr %occ, align 8
     %id_null = cmp_eq.ptr %id, 0
-    br %id_null, .ret_clean, .copy
+    br %id_null, .ret_clean, .chk_abt
+.chk_abt:
+    %abt_id = addr @__ada_exc_abort
+    %is_abt = cmp_eq.ptr %id, %abt_id
+    br %is_abt, .do_abt, .chk_stk
+.do_abt:
+    %aocc = addr @__ada_abort_occ
+    call @__pir_unwind_resume(%aocc)
+    call @__pir_os_abort()
+    unreachable
+.chk_stk:
+    %socc = addr @__ada_stk_ovf_occ
+    %is_stk = cmp_eq.ptr %occ, %socc
+    br %is_stk, .do_stk, .copy
+.do_stk:
+    call @__pir_unwind_resume(%socc)
+    call @__pir_os_abort()
+    unreachable
 .ret_clean:
     ret
 .copy:
@@ -302,18 +343,23 @@ export func @__ada_unhandled_exception(%exn: ptr) -> void cc "c" noreturn {
 
 export func @__pir_rt_early_init() -> void cc "c" {
 .entry:
-    %occ = addr @__ada_tls_occ
-    %st = addr @__ada_exc_storage_error
-    store.ptr %st, %occ, align 8
+    %occ = addr @__ada_stk_ovf_occ
     call @__pir_os_set_stack_overflow_tag(%occ)
     %tok = call @__pir_os_stack_guard_install()
     ret
 }
 
+export func @ada_pir_tls_occ_addr() -> i64 cc "c" {
+.entry:
+    %p = addr @__ada_tls_occ
+    %r = ptrtoint.i64 %p
+    ret %r
+}
+
 export func @ada_pir_exc_tag(%id: i32) -> i64 cc "c" {
 .entry:
     %lo = cmp_lt_s.i32 %id, 0
-    %hi = cmp_gt_s.i32 %id, 21
+    %hi = cmp_gt_s.i32 %id, 23
     %bad = or.i8 %lo, %hi
     %safe = select.i32 %bad, 2, %id
     %tbl = addr @__ada_exc_tbl
@@ -588,7 +634,10 @@ export func @ada_pir_call_task_body(%fn: i64, %env: i64, %self: i64) -> void cc 
     %fp = inttoptr.ptr %fn
     %ep = inttoptr.ptr %env
     %sp = inttoptr.ptr %self
-    call_indirect @AdaTaskBodySig, %fp(%ep, %sp)
+    invoke_indirect @AdaTaskBodySig, %fp(%ep, %sp) then .ok unwind .caught(exn)
+.caught(%exn: ptr):
+    jmp .ok
+.ok:
     ret
 }
 

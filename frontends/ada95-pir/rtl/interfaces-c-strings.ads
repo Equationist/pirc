@@ -6,6 +6,8 @@ package Interfaces.C.Strings is
 
    type chars_ptr is private;
 
+   type chars_ptr_array is array (size_t range <>) of aliased chars_ptr;
+
    Null_Ptr : constant chars_ptr;
 
    function To_Chars_Ptr

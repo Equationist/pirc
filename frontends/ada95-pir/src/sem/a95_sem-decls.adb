@@ -139,6 +139,81 @@ package body A95_Sem.Decls is
                     (S, Owner, Get_Node (Rec.C2).Name, Include_Priv => Inc_Priv);
                end;
             end if;
+
+            -- RM 4.1.3(13): Expanded name whose prefix denotes an enclosing construct
+            -- (block statement, subprogram body, task body, loop, accept statement).
+            declare
+               Sel_Key : constant Name_Id := Intern_Lower (Name_Text (Get_Node (Rec.C2).Name));
+               Pfx_Low : constant Name_Id :=
+                 (if Get_Node (Rec.C1).Expr_Kind = An_Identifier
+                  then Intern_Lower (Name_Text (Get_Node (Rec.C1).Name))
+                  else Nil_Name_Id);
+            begin
+               if Sel_Key /= Nil_Name_Id then
+                  for PC of Pref_Cands loop
+                     declare
+                        P_Own : constant Node_Id := Get_Node (PC).Parent;
+                     begin
+                        for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+                           declare
+                              Sc : constant Scope_Rec := S.Scopes.Element (I);
+                           begin
+                              if Node_Valid (Sc.Owner_Node)
+                                and then (Sc.Owner_Node = P_Own
+                                          or else Get_Node (Sc.Owner_Node).Sem_Decl = P_Own)
+                              then
+                                 declare
+                                    Pos : constant Name_Nodes_Maps.Cursor := Sc.Decls.Find (Sel_Key);
+                                 begin
+                                    if Name_Nodes_Maps.Has_Element (Pos) then
+                                       return Name_Nodes_Maps.Element (Pos);
+                                    end if;
+                                 end;
+                              end if;
+                           end;
+                        end loop;
+                     end;
+                  end loop;
+                  -- Also match enclosing named block/loop/subprogram directly by name
+                  if Pfx_Low /= Nil_Name_Id then
+                     for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+                        declare
+                           Sc : constant Scope_Rec := S.Scopes.Element (I);
+                        begin
+                           if Node_Valid (Sc.Owner_Node) then
+                              declare
+                                 ORec : constant Node_Rec := Get_Node (Sc.Owner_Node);
+                                 ONm  : Name_Id := Nil_Name_Id;
+                              begin
+                                 if ORec.Elem_Kind = A_Statement and then Node_Valid (ORec.C1)
+                                   and then Get_Node (ORec.C1).Elem_Kind = A_Defining_Name
+                                 then
+                                    ONm := Intern_Lower (Name_Text (Get_Node (ORec.C1).Name));
+                                 elsif ORec.Elem_Kind = A_Declaration then
+                                    declare
+                                       FD : constant Node_Id := First_Def_Name (Sc.Owner_Node);
+                                    begin
+                                       if Node_Valid (FD) then
+                                          ONm := Intern_Lower (Name_Text (Simple_Name (FD)));
+                                       end if;
+                                    end;
+                                 end if;
+                                 if ONm = Pfx_Low then
+                                    declare
+                                       Pos : constant Name_Nodes_Maps.Cursor := Sc.Decls.Find (Sel_Key);
+                                    begin
+                                       if Name_Nodes_Maps.Has_Element (Pos) then
+                                          return Name_Nodes_Maps.Element (Pos);
+                                       end if;
+                                    end;
+                                 end if;
+                              end;
+                           end if;
+                        end;
+                     end loop;
+                  end if;
+               end if;
+            end;
          end;
       end if;
 
@@ -306,6 +381,7 @@ package body A95_Sem.Decls is
       Set_Node (Def, DefR);
 
       TDR.Decl_Kind           := An_Ordinary_Type_Declaration;
+      TDR.Decl_Origin         := An_Implicit_Predefined_Declaration;
       TDR.C2                  := Def;
       TDR.Sem_Type            := TD;
       TDR.Sem_Base_Type       := TD;
@@ -325,7 +401,16 @@ package body A95_Sem.Decls is
       Is_Function    : Boolean;
       Enter_In_Scope : Boolean)
    is
+      Pushed_Tmp : Boolean := False;
    begin
+      -- RM 8.3(12,15,17): Earlier formal parameters in the same formal_part hide
+      -- outer homographs from subsequent parameter specifications (e.g. default
+      -- expressions and subtype marks).
+      if not Enter_In_Scope and then List_Length (Params) > 1 then
+         Push_Scope (S, SK_Subprogram, Owner => Nil_Node_Id, Bump_Acc => False);
+         Pushed_Tmp := True;
+      end if;
+
       for I in 1 .. List_Length (Params) loop
          declare
             P : constant Node_Id := List_Item (Params, I);
@@ -357,8 +442,45 @@ package body A95_Sem.Decls is
                         declare
                            Def_T : constant Node_Id :=
                              Resolve_Expr (S, PR.C2, Expected_T => PT);
+
+                           function Expr_Refs_Same_Formal_Part (N : Node_Id; Depth : Natural) return Boolean is
+                              NR : Node_Rec;
+                           begin
+                              if not Node_Valid (N) or else Depth > 32 then
+                                 return False;
+                              end if;
+                              NR := Get_Node (N);
+                              if Node_Valid (NR.Sem_Decl) then
+                                 for K in 1 .. I loop
+                                    if List_Item (Params, K) = NR.Sem_Decl then
+                                       return True;
+                                    end if;
+                                 end loop;
+                              end if;
+                              if Expr_Refs_Same_Formal_Part (NR.C1, Depth + 1)
+                                or else Expr_Refs_Same_Formal_Part (NR.C2, Depth + 1)
+                                or else Expr_Refs_Same_Formal_Part (NR.C3, Depth + 1)
+                              then
+                                 return True;
+                              end if;
+                              for LI in 1 .. List_Length (NR.L1) loop
+                                 if Expr_Refs_Same_Formal_Part (List_Item (NR.L1, LI), Depth + 1) then
+                                    return True;
+                                 end if;
+                              end loop;
+                              for LI in 1 .. List_Length (NR.L2) loop
+                                 if Expr_Refs_Same_Formal_Part (List_Item (NR.L2, LI), Depth + 1) then
+                                    return True;
+                                 end if;
+                              end loop;
+                              return False;
+                           end Expr_Refs_Same_Formal_Part;
                         begin
-                           if Node_Valid (PT) and then Node_Valid (Def_T)
+                           if Expr_Refs_Same_Formal_Part (PR.C2, 0) then
+                              Sem_Error
+                                (S, PR.C2,
+                                 "default expression cannot reference another formal parameter of the same formal part (RM 6.1(21), 8.3(17))");
+                           elsif Node_Valid (PT) and then Node_Valid (Def_T)
                              and then not Types_Match (S, Def_T, PT)
                            then
                               Sem_Error
@@ -384,7 +506,7 @@ package body A95_Sem.Decls is
                         DR.Sem_Acc_Level := S.Cur_Acc_Level;
                         DR.Is_Constant   := PR.Is_Constant;
                         Set_Node (DN, DR);
-                        if Enter_In_Scope then
+                        if Enter_In_Scope or else Pushed_Tmp then
                            Enter_Decl (S, DN, Allow_Over => False, Check_Homo => True);
                         end if;
                      end;
@@ -393,6 +515,10 @@ package body A95_Sem.Decls is
             end if;
          end;
       end loop;
+
+      if Pushed_Tmp then
+         Pop_Scope (S);
+      end if;
    end Analyze_Param_Profile;
 
    function Count_Params (Params : List_Slice) return Natural is
@@ -521,7 +647,6 @@ package body A95_Sem.Decls is
            and then Get_Node (Base).Decl_Kind = An_Ordinary_Type_Declaration
            and then Node_Valid (Get_Node (Base).C2)
            and then Get_Node (Get_Node (Base).C2).Def_Kind = A_Type_Definition
-           and then Can_See_Pkg_Priv_Or_Body (Get_Node (Base).Parent)
          then
             declare
                VR : constant Node_Rec := Get_Node (Get_Node (Base).C2);
@@ -529,13 +654,57 @@ package body A95_Sem.Decls is
                if VR.Type_Kind in
                  An_Unconstrained_Array_Definition | A_Constrained_Array_Definition
                then
+                  -- RM 7.3.1(3): An array type that was limited at its declaration site
+                  -- only becomes nonlimited within its own immediate declarative region.
+                  if Get_Node (Base).Is_Limited then
+                     declare
+                        Own    : constant Node_Id := Get_Node (Base).Parent;
+                        In_Reg : Boolean := False;
+                     begin
+                        if Node_Valid (Own) then
+                           for Sc of S.Scopes loop
+                              if Sc.Owner_Node = Own
+                                or else (Node_Valid (Sc.Owner_Node)
+                                         and then (Get_Node (Sc.Owner_Node).Sem_Decl = Own
+                                                   or else Get_Node (Sc.Owner_Node).Sem_Body = Own))
+                              then
+                                 In_Reg := True;
+                                 exit;
+                              end if;
+                           end loop;
+                        end if;
+                        if not In_Reg then
+                           return True;
+                        end if;
+                     end;
+                  end if;
                   return Is_Limited_In_View_Impl (S, Array_Component_Type (Base), Depth + 1);
-               elsif VR.Type_Kind = A_Record_Type_Definition
+               elsif VR.Type_Kind in
+                 A_Record_Type_Definition | A_Tagged_Record_Type_Definition
                  and then not Trait_Is_Limited (VR.Trait_Kind)
                  and then Node_Valid (VR.C1)
                  and then Get_Node (VR.C1).Def_Kind = A_Record_Definition
                then
                   return Rec_Slice_Limited_In_View (Get_Node (VR.C1).L1);
+               elsif VR.Type_Kind = A_Derived_Record_Extension_Definition
+                 and then not Trait_Is_Limited (VR.Trait_Kind)
+               then
+                  if Node_Valid (VR.Sem_Type)
+                    and then Is_Limited_In_View_Impl (S, VR.Sem_Type, Depth + 1)
+                  then
+                     return True;
+                  end if;
+                  if Node_Valid (VR.C2)
+                    and then Get_Node (VR.C2).Def_Kind = A_Record_Definition
+                  then
+                     return Rec_Slice_Limited_In_View (Get_Node (VR.C2).L1);
+                  end if;
+                  return False;
+               elsif VR.Type_Kind = A_Derived_Type_Definition
+                 and then not Trait_Is_Limited (VR.Trait_Kind)
+                 and then Node_Valid (VR.Sem_Type)
+               then
+                  return Is_Limited_In_View_Impl (S, VR.Sem_Type, Depth + 1);
                else
                   return Is_Limited (Cur);
                end if;
@@ -549,6 +718,83 @@ package body A95_Sem.Decls is
 
    function Is_Limited_In_View (S : Sem_Context; T : Node_Id) return Boolean is
      (Is_Limited_In_View_Impl (S, T, 0));
+
+   -- True when the current scope is a package or generic package specification
+   -- (visible or private part), where primitive operations are declared (RM 3.2.3).
+   function In_Package_Spec_Scope (S : Sem_Context) return Boolean is
+      K : constant Scope_Kind := Current_Scope_Kind (S);
+   begin
+      if K in SK_Package_Vis | SK_Package_Priv then
+         return True;
+      elsif K = SK_Generic
+        and then not S.Scopes.Is_Empty
+        and then Node_Valid (S.Scopes.Last_Element.Owner_Node)
+        and then Get_Node (S.Scopes.Last_Element.Owner_Node).Decl_Kind =
+          A_Generic_Package_Declaration
+      then
+         return True;
+      end if;
+      return False;
+   end In_Package_Spec_Scope;
+
+   -- View-aware indefiniteness check (RM 3.3(23), 7.3): inside a package's private
+   -- part/body or private descendant, a private type with unknown discriminants `(<>)`
+   -- takes its definiteness from its visible full view.
+   function Is_Indefinite_In_View (S : Sem_Context; T : Node_Id) return Boolean is
+      Base : Node_Id;
+      Full : Node_Id;
+   begin
+      if not Node_Valid (T) then
+         return False;
+      end if;
+      if Is_Class_Wide (T) then
+         return True;
+      end if;
+      Base := Base_Type_Decl (T);
+      if Node_Valid (Base)
+        and then Get_Node (Base).Decl_Kind in
+          A_Private_Type_Declaration | A_Private_Extension_Declaration
+      then
+         declare
+            Owner_Pkg : constant Node_Id := Get_Node (Base).Parent;
+            Can_See   : Boolean := False;
+         begin
+            if Node_Valid (Owner_Pkg) then
+               Can_See := Can_See_Private_Part (S, Owner_Pkg);
+               if not Can_See then
+                  for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+                     declare
+                        Sc     : constant Scope_Rec := S.Scopes.Element (I);
+                        Sc_Own : Node_Id := Sc.Owner_Node;
+                     begin
+                        if Sc.Kind = SK_Package_Body
+                          and then Node_Valid (Sc_Own)
+                          and then Get_Node (Sc_Own).Decl_Kind = A_Package_Body_Declaration
+                          and then Node_Valid (Get_Node (Sc_Own).Sem_Decl)
+                        then
+                           Sc_Own := Get_Node (Sc_Own).Sem_Decl;
+                        end if;
+                        if Sc_Own = Owner_Pkg
+                          and then (Sc.Kind = SK_Package_Body
+                                    or else (S.In_Private_Part and then Sc.Kind = SK_Generic))
+                        then
+                           Can_See := True;
+                           exit;
+                        end if;
+                     end;
+                  end loop;
+               end if;
+            end if;
+            if Can_See then
+               Full := Full_Type_Decl (Base);
+               if Node_Valid (Full) and then Full /= Base then
+                  return Is_Indefinite (Full);
+               end if;
+            end if;
+         end;
+      end if;
+      return Is_Indefinite (T);
+   end Is_Indefinite_In_View;
 
    -- Saturating 64-bit integer arithmetic & alignment/size helpers (RM 13.3)
    function Sat_Add (A, B : Integer_64) return Integer_64 is
@@ -951,6 +1197,38 @@ package body A95_Sem.Decls is
          return 0;
       end if;
 
+      -- RM 13.3(55), 13.5.1(13): Handle constrained component subtype indication
+      -- (e.g. `I : Integer range 0 .. 127`) using its static range bounds.
+      if Get_Node (Cur).Elem_Kind = A_Definition
+        and then Get_Node (Cur).Def_Kind = A_Subtype_Indication
+      then
+         declare
+            SR : constant Node_Rec := Get_Node (Cur);
+         begin
+            if Node_Valid (SR.C2) then
+               declare
+                  Ok        : Boolean;
+                  Lo_V, Hi_V : Big_Int;
+               begin
+                  Extract_Static_Discrete_Range (SR.C2, Ok, Lo_V, Hi_V);
+                  if Ok then
+                     if Lo_V > Hi_V then
+                        return 0;
+                     elsif Is_Neg (Lo_V) then
+                        return Signed_Bits (Lo_V, Hi_V);
+                     else
+                        return Unsigned_Bits (Hi_V);
+                     end if;
+                  end if;
+               end;
+            end if;
+            Cur := SR.Sem_Type;
+            if not Node_Valid (Cur) then
+               return 0;
+            end if;
+         end;
+      end if;
+
       -- When queried as a component of an enclosing composite, respect an explicit user 'Size
       if Respect_Own_Size and then Has_Explicit_Size (S, Cur) then
          declare
@@ -1165,6 +1443,11 @@ package body A95_Sem.Decls is
          return 0;
       end if;
 
+      if Is_Access (Cur) then
+         -- RM 13.3(55): Access types require at least pointer width (64 bits on 64-bit targets)
+         return 64;
+      end if;
+
       if Is_Array (Cur) then
          declare
             Idx_List  : List_Slice := Empty_Slice;
@@ -1334,8 +1617,10 @@ package body A95_Sem.Decls is
          NDR.Is_Implicit_Neq     := True;
          Set_Node (Neq_Decl, NDR);
 
-         Eq_Rec.Sem_Extra := Neq_Decl;
-         Set_Node (Eq_Decl, Eq_Rec);
+         if Eq_Rec.Decl_Kind /= A_Function_Renaming_Declaration then
+            Eq_Rec.Sem_Extra := Neq_Decl;
+            Set_Node (Eq_Decl, Eq_Rec);
+         end if;
 
          -- Enter Neq_Def in current scope, replacing any predefined/implicit "/=" homograph
          if not Name_Nodes_Maps.Has_Element (Pos) then
@@ -1379,7 +1664,7 @@ package body A95_Sem.Decls is
             end;
          end if;
 
-         if Current_Scope_Kind (S) in SK_Package_Vis | SK_Package_Priv then
+         if In_Package_Spec_Scope (S) then
             Register_Primitive_Op (S, Neq_Decl);
          end if;
       end;
@@ -1467,6 +1752,7 @@ package body A95_Sem.Decls is
       DPR         : Node_Rec;
       Has_Default : Boolean := False;
       Has_No_Def  : Boolean := False;
+      Pushed_Tmp  : Boolean := False;
    begin
       if not Node_Valid (Disc_Part) then
          return;
@@ -1474,6 +1760,13 @@ package body A95_Sem.Decls is
       DPR := Get_Node (Disc_Part);
       if DPR.Def_Kind /= A_Known_Discriminant_Part then
          return;
+      end if;
+
+      -- RM 8.3(12,15,17): Earlier discriminants in the same known_discriminant_part
+      -- hide outer homographs from subsequent discriminant specifications.
+      if not Enter_In_Scope and then List_Length (DPR.L1) > 1 then
+         Push_Scope (S, SK_Record, Owner => Nil_Node_Id, Bump_Acc => False);
+         Pushed_Tmp := True;
       end if;
 
       for I in 1 .. List_Length (DPR.L1) loop
@@ -1538,7 +1831,7 @@ package body A95_Sem.Decls is
                      DR.Sem_Decl    := DS;
                      DR.Is_Constant := True;
                      Set_Node (DN, DR);
-                     if Enter_In_Scope then
+                     if Enter_In_Scope or else Pushed_Tmp then
                         Enter_Decl (S, DN, Allow_Over => False, Check_Homo => True);
                      end if;
                   end;
@@ -1546,6 +1839,10 @@ package body A95_Sem.Decls is
             end if;
          end;
       end loop;
+
+      if Pushed_Tmp then
+         Pop_Scope (S);
+      end if;
 
       if Has_Default and then Has_No_Def then
          Sem_Error
@@ -1598,6 +1895,161 @@ package body A95_Sem.Decls is
       VPR         : constant Node_Rec := Get_Node (VP_Node);
       Disc_T      : Node_Id := Nil_Node_Id;
       Seen_Others : Boolean := False;
+
+      type Choice_Span is record
+         Lo : Big_Int;
+         Hi : Big_Int;
+      end record;
+      package Span_Vecs is new Ada.Containers.Vectors (Positive, Choice_Span);
+
+      Spans        : Span_Vecs.Vector;
+      Has_Req_Rng  : Boolean := False;
+      Is_Stat_Sub  : Boolean := False;
+      Req_Lo       : Big_Int := Zero;
+      Req_Hi       : Big_Int := Zero;
+      Choice_Valid : Boolean := True;
+
+      function Static_Val_To_Ord (SV : Static_Val; Ok : out Boolean) return Big_Int is
+      begin
+         if SV.Kind = SV_Int then
+            Ok := True;
+            return SV.Int_Val;
+         elsif SV.Kind = SV_Enum then
+            Ok := True;
+            return From_I64 (SV.Enum_Pos);
+         else
+            Ok := False;
+            return Zero;
+         end if;
+      end Static_Val_To_Ord;
+
+      procedure Record_Span (Ch_Node : Node_Id; Lo, Hi : Big_Int) is
+      begin
+         if Lo > Hi then
+            return; -- Null range
+         end if;
+         if Is_Stat_Sub and then Has_Req_Rng
+           and then (Lo < Req_Lo or else Hi > Req_Hi)
+         then
+            Sem_Error
+              (S, Ch_Node,
+               "variant choice outside range of static discriminant subtype (RM 3.8.1(15))");
+         end if;
+         for Prev of Spans loop
+            if Lo <= Prev.Hi and then Hi >= Prev.Lo then
+               Sem_Error
+                 (S, Ch_Node,
+                  "duplicate or overlapping choice in variant part (RM 3.8.1(15))");
+               exit;
+            end if;
+         end loop;
+         Spans.Append ((Lo => Lo, Hi => Hi));
+      end Record_Span;
+
+      procedure Extract_Type_Ord_Bounds
+        (T      : Node_Id;
+         Lo, Hi : out Big_Int;
+         Ok     : out Boolean)
+      is
+         Info : Sem_Info_Rec;
+         Ok1, Ok2 : Boolean;
+      begin
+         Lo := Zero;
+         Hi := Zero;
+         Ok := False;
+         if not Node_Valid (T) then
+            return;
+         end if;
+         if not Has_Sem (T) or else not Get_Sem (S, T).Has_Static_Lo then
+            Compute_Static_Bounds (S, T);
+         end if;
+         if Has_Sem (T) then
+            Info := Get_Sem (S, T);
+            if Info.Has_Static_Lo and then Info.Has_Static_Hi then
+               Lo := Static_Val_To_Ord (Info.Static_Lo, Ok1);
+               Hi := Static_Val_To_Ord (Info.Static_Hi, Ok2);
+               Ok := Ok1 and then Ok2;
+               return;
+            end if;
+         end if;
+         -- Fallback for unconstrained Character / Wide_Character / enumeration base types
+         declare
+            FT : constant Node_Id := Full_Type_Decl (T);
+            RT : constant Node_Id := Root_Type_Decl (T);
+         begin
+            if Node_Valid (S.Std.Character_Decl)
+              and then (FT = S.Std.Character_Decl or else RT = S.Std.Character_Decl)
+            then
+               Lo := Zero;
+               Hi := From_I64 (255);
+               Ok := True;
+            elsif Node_Valid (S.Std.Wide_Char_Decl)
+              and then (FT = S.Std.Wide_Char_Decl or else RT = S.Std.Wide_Char_Decl)
+            then
+               Lo := Zero;
+               Hi := From_I64 (65535);
+               Ok := True;
+            elsif Node_Valid (RT) and then Node_Valid (Get_Node (RT).C2)
+              and then Get_Node (Get_Node (RT).C2).Type_Kind = An_Enumeration_Type_Definition
+            then
+               declare
+                  Cnt : constant Natural := List_Length (Get_Node (Get_Node (RT).C2).L1);
+               begin
+                  if Cnt > 0 then
+                     Lo := Zero;
+                     Hi := From_I64 (Integer_64 (Cnt - 1));
+                     Ok := True;
+                  end if;
+               end;
+            end if;
+         end;
+      end Extract_Type_Ord_Bounds;
+
+      procedure Extract_Range_Ord_Bounds
+        (Rng    : Node_Id;
+         Lo, Hi : out Big_Int;
+         Ok     : out Boolean)
+      is
+         RR       : constant Node_Rec := Get_Node (Rng);
+         Ok1, Ok2 : Boolean;
+      begin
+         Lo := Zero;
+         Hi := Zero;
+         Ok := False;
+         if RR.Elem_Kind = A_Definition and then RR.Def_Kind = A_Discrete_Range then
+            if RR.Disc_Range_Kind = A_Discrete_Simple_Expression_Range then
+               Lo := Static_Val_To_Ord (Eval_Static (S, RR.C1), Ok1);
+               Hi := Static_Val_To_Ord (Eval_Static (S, RR.C2), Ok2);
+               Ok := Ok1 and then Ok2;
+            elsif RR.Disc_Range_Kind = A_Discrete_Subtype_Indication then
+               if Node_Valid (RR.C2) then
+                  Extract_Range_Ord_Bounds (RR.C2, Lo, Hi, Ok);
+               elsif Node_Valid (RR.Sem_Type) then
+                  Extract_Type_Ord_Bounds (RR.Sem_Type, Lo, Hi, Ok);
+               end if;
+            elsif RR.Disc_Range_Kind = A_Discrete_Range_Attribute_Reference
+              and then Node_Valid (RR.Sem_Type)
+            then
+               Extract_Type_Ord_Bounds (RR.Sem_Type, Lo, Hi, Ok);
+            end if;
+         elsif RR.Elem_Kind = A_Definition and then RR.Def_Kind = A_Constraint
+           and then RR.Constraint_Kind = A_Simple_Expression_Range
+         then
+            Lo := Static_Val_To_Ord (Eval_Static (S, RR.C1), Ok1);
+            Hi := Static_Val_To_Ord (Eval_Static (S, RR.C2), Ok2);
+            Ok := Ok1 and then Ok2;
+         elsif RR.Elem_Kind = A_Definition and then RR.Def_Kind = A_Discrete_Subtype_Definition then
+            if RR.Disc_Range_Kind = A_Discrete_Simple_Expression_Range then
+               Lo := Static_Val_To_Ord (Eval_Static (S, RR.C1), Ok1);
+               Hi := Static_Val_To_Ord (Eval_Static (S, RR.C2), Ok2);
+               Ok := Ok1 and then Ok2;
+            elsif Node_Valid (RR.C2) then
+               Extract_Range_Ord_Bounds (RR.C2, Lo, Hi, Ok);
+            elsif Node_Valid (RR.Sem_Type) then
+               Extract_Type_Ord_Bounds (RR.Sem_Type, Lo, Hi, Ok);
+            end if;
+         end if;
+      end Extract_Range_Ord_Bounds;
    begin
       -- Resolve discriminant direct name in the enclosing SK_Record scope
       if Node_Valid (VPR.C1) then
@@ -1634,6 +2086,45 @@ package body A95_Sem.Decls is
                end;
             end if;
          end;
+      end if;
+
+      -- Determine required coverage range per RM 3.8.1(15-16):
+      -- static discriminant subtype -> subtype's own range;
+      -- non-static discriminant subtype -> base subtype's range (if known static).
+      if Node_Valid (Disc_T) and then Is_Discrete (Disc_T) then
+         if not Has_Sem (Disc_T) or else not Get_Sem (S, Disc_T).Has_Static_Lo then
+            Compute_Static_Bounds (S, Disc_T);
+         end if;
+         Is_Stat_Sub := Get_Node (Disc_T).Is_Static_Subtype;
+         if Is_Stat_Sub then
+            Extract_Type_Ord_Bounds (Disc_T, Req_Lo, Req_Hi, Has_Req_Rng);
+         else
+            declare
+               BT : constant Node_Id := Base_Type_Decl (Disc_T);
+               RT : constant Node_Id := Root_Type_Decl (Disc_T);
+            begin
+               if Node_Valid (RT) and then Node_Valid (S.Std.Character_Decl)
+                 and then RT = S.Std.Character_Decl
+               then
+                  -- Base type of Character (and types derived from Character) is 0..255
+                  Req_Lo := Zero;
+                  Req_Hi := From_I64 (255);
+                  Has_Req_Rng := True;
+               elsif Node_Valid (RT) and then Node_Valid (S.Std.Wide_Char_Decl)
+                 and then RT = S.Std.Wide_Char_Decl
+               then
+                  Req_Lo := Zero;
+                  Req_Hi := From_I64 (65535);
+                  Has_Req_Rng := True;
+               elsif Node_Valid (BT) and then Get_Node (BT).Decl_Kind /= A_Formal_Type_Declaration then
+                  if Is_Enumeration (Disc_T) and then Node_Valid (RT) then
+                     Extract_Type_Ord_Bounds (RT, Req_Lo, Req_Hi, Has_Req_Rng);
+                  else
+                     Extract_Type_Ord_Bounds (BT, Req_Lo, Req_Hi, Has_Req_Rng);
+                  end if;
+               end if;
+            end;
+         end if;
       end if;
 
       -- Analyze each variant
@@ -1676,25 +2167,109 @@ package body A95_Sem.Decls is
                                     Ignored : constant Node_Id :=
                                       Resolve_Range (S, Ch, Expected_T => Disc_T);
                                     pragma Unreferenced (Ignored);
+                                    RLo, RHi : Big_Int;
+                                    ROk      : Boolean;
                                  begin
-                                    null;
+                                    Extract_Range_Ord_Bounds (Ch, RLo, RHi, ROk);
+                                    if ROk then
+                                       Record_Span (Ch, RLo, RHi);
+                                    else
+                                       Choice_Valid := False;
+                                    end if;
                                  end;
                               else
+                                 -- RM 3.8.1(5): A discrete_choice may be a discrete subtype_mark (e.g. `when SN =>`).
                                  declare
-                                    Ch_T : constant Node_Id :=
-                                      Resolve_Expr (S, Ch, Expected_T => Disc_T);
-                                    SV   : constant Static_Val := Eval_Static (S, Ch);
+                                    Sub_Mark_T : Node_Id := Nil_Node_Id;
                                  begin
-                                    if Node_Valid (Disc_T) and then Node_Valid (Ch_T)
-                                      and then not Types_Match (S, Ch_T, Disc_T)
+                                    if Get_Node (Ch).Elem_Kind = An_Expression
+                                      and then Get_Node (Ch).Expr_Kind in
+                                        An_Identifier | A_Selected_Component
                                     then
-                                       Sem_Error
-                                         (S, Ch,
-                                          "variant choice type does not match discriminant (RM 3.8.1)");
-                                    elsif SV.Kind not in SV_Int | SV_Enum then
-                                       Sem_Error
-                                         (S, Ch,
-                                          "variant choice must be static (RM 3.8.1)");
+                                       declare
+                                          Cands : constant Node_Vecs.Vector :=
+                                            Resolve_Name_Candidates (S, Ch);
+                                       begin
+                                          for C of Cands loop
+                                             declare
+                                                CD : constant Node_Id := Decl_Of_Def_Name (C);
+                                             begin
+                                                if Node_Valid (CD)
+                                                  and then Get_Node (CD).Decl_Kind in
+                                                    An_Ordinary_Type_Declaration
+                                                    | A_Subtype_Declaration
+                                                    | A_Private_Type_Declaration
+                                                    | A_Formal_Type_Declaration
+                                                then
+                                                   Sub_Mark_T := CD;
+                                                   exit;
+                                                end if;
+                                             end;
+                                          end loop;
+                                       end;
+                                    end if;
+
+                                    if Node_Valid (Sub_Mark_T) then
+                                       declare
+                                          ST : constant Node_Id := Resolve_Subtype_Mark (S, Ch);
+                                       begin
+                                          if Node_Valid (Disc_T) and then Node_Valid (ST)
+                                            and then not Types_Match (S, ST, Disc_T)
+                                          then
+                                             Sem_Error
+                                               (S, Ch,
+                                                "variant choice subtype does not match discriminant (RM 3.8.1)");
+                                          elsif Node_Valid (ST)
+                                            and then not Get_Node (ST).Is_Static_Subtype
+                                            and then not Get_Node (Full_Type_Decl (ST)).Is_Static_Subtype
+                                          then
+                                             Sem_Error
+                                               (S, Ch,
+                                                "variant choice subtype must be static (RM 3.8.1(8))");
+                                             Choice_Valid := False;
+                                          elsif Node_Valid (ST) then
+                                             declare
+                                                SLo, SHi : Big_Int;
+                                                SOk      : Boolean;
+                                             begin
+                                                Extract_Type_Ord_Bounds (ST, SLo, SHi, SOk);
+                                                if SOk then
+                                                   Record_Span (Ch, SLo, SHi);
+                                                else
+                                                   Choice_Valid := False;
+                                                end if;
+                                             end;
+                                          end if;
+                                       end;
+                                    else
+                                       declare
+                                          Ch_T : constant Node_Id :=
+                                            Resolve_Expr (S, Ch, Expected_T => Disc_T);
+                                          SV   : constant Static_Val := Eval_Static (S, Ch);
+                                          VOrd : Big_Int;
+                                          VOk  : Boolean;
+                                       begin
+                                          if Node_Valid (Disc_T) and then Node_Valid (Ch_T)
+                                            and then not Types_Match (S, Ch_T, Disc_T)
+                                          then
+                                             Sem_Error
+                                               (S, Ch,
+                                                "variant choice type does not match discriminant (RM 3.8.1)");
+                                             Choice_Valid := False;
+                                          elsif SV.Kind not in SV_Int | SV_Enum then
+                                             Sem_Error
+                                               (S, Ch,
+                                                "variant choice must be static (RM 3.8.1)");
+                                             Choice_Valid := False;
+                                          else
+                                             VOrd := Static_Val_To_Ord (SV, VOk);
+                                             if VOk then
+                                                Record_Span (Ch, VOrd, VOrd);
+                                             else
+                                                Choice_Valid := False;
+                                             end if;
+                                          end if;
+                                       end;
                                     end if;
                                  end;
                               end if;
@@ -1708,6 +2283,60 @@ package body A95_Sem.Decls is
             end if;
          end;
       end loop;
+
+      -- RM 3.8.1(15-16): Verify complete coverage when 'others' is omitted
+      if not Seen_Others and then Choice_Valid and then Node_Valid (Disc_T)
+        and then Is_Discrete (Disc_T)
+      then
+         if Has_Req_Rng then
+            if Req_Lo <= Req_Hi then
+               -- Sort spans by Lo and verify contiguous coverage of [Req_Lo .. Req_Hi]
+               declare
+                  N : constant Natural := Natural (Spans.Length);
+               begin
+                  for I in 2 .. N loop
+                     declare
+                        Key : constant Choice_Span := Spans.Element (I);
+                        J   : Integer := I - 1;
+                     begin
+                        while J >= 1 and then Spans.Element (J).Lo > Key.Lo loop
+                           Spans.Replace_Element (J + 1, Spans.Element (J));
+                           J := J - 1;
+                        end loop;
+                        Spans.Replace_Element (J + 1, Key);
+                     end;
+                  end loop;
+
+                  declare
+                     Need    : Big_Int := Req_Lo;
+                     Covered : Boolean := False;
+                  begin
+                     for Sp of Spans loop
+                        if Sp.Hi >= Need then
+                           if Sp.Lo > Need then
+                              exit; -- Gap found!
+                           end if;
+                           if Sp.Hi >= Req_Hi then
+                              Covered := True;
+                              exit;
+                           end if;
+                           Need := Sp.Hi + One;
+                        end if;
+                     end loop;
+                     if not Covered then
+                        Sem_Error
+                          (S, VP_Node,
+                           "variant part does not cover all values of discriminant; 'others' required (RM 3.8.1(15-16))");
+                     end if;
+                  end;
+               end;
+            end if;
+         elsif Get_Node (Base_Type_Decl (Disc_T)).Decl_Kind = A_Formal_Type_Declaration then
+            Sem_Error
+              (S, VP_Node,
+               "variant part on generic formal discrete discriminant requires 'others' (RM 3.8.1(16))");
+         end if;
+      end if;
    end Analyze_Variant_Part;
 
    function Is_Current_Scope_Decl
@@ -2005,6 +2634,17 @@ package body A95_Sem.Decls is
                  (S, Comp_Decl,
                   "component of limited type is only allowed in a limited or untagged record or protected type (RM 7.5)");
             end if;
+         elsif not Allow_Limited
+           and then Node_Valid (CR.C1)
+           and then (Get_Node (CR.C1).Is_Aliased
+                     or else Get_Node (CR.C1).Trait_Kind = An_Aliased_Trait)
+           and then Is_Unconstrained (Comp_T)
+           and then not Has_Inline_Constr
+         then
+            -- RM 3.8(12), 3.6(11): Aliased component of nonlimited composite must be constrained
+            Sem_Error
+              (S, Comp_Decl,
+               "aliased component of nonlimited record type must have a constrained subtype (RM 3.8(12))");
          end if;
       end if;
 
@@ -2127,6 +2767,17 @@ package body A95_Sem.Decls is
             Sem_Error
               (S, VRec.C1,
                "array component cannot be of an incomplete type (RM 3.10.1)");
+         elsif not Is_Limited_In_View (S, Comp_T)
+           and then Node_Valid (VRec.C1)
+           and then (Get_Node (VRec.C1).Is_Aliased
+                     or else Get_Node (VRec.C1).Trait_Kind = An_Aliased_Trait)
+           and then Is_Unconstrained (Comp_T)
+           and then not Has_Inline_Constr
+         then
+            -- RM 3.6(11): Aliased array component of nonlimited type must be constrained
+            Sem_Error
+              (S, VRec.C1,
+               "aliased array component of nonlimited type must have a constrained subtype (RM 3.6(11))");
          end if;
          if Is_Limited_In_View (S, Comp_T) then
             Is_Limited_Out := True;
@@ -2371,22 +3022,28 @@ package body A95_Sem.Decls is
          P_Info : Sem_Info_Rec := Get_Sem (S, Prev_Decl);
          F_Info : Sem_Info_Rec := Get_Sem (S, Full_Decl);
       begin
-         -- Merge any primitives already registered on Prev_Decl (from visible part) into Full_Decl
-         for Prim of P_Info.Primitives loop
-            declare
-               Found : Boolean := False;
-            begin
-               for FP of F_Info.Primitives loop
-                  if FP = Prim then
-                     Found := True;
-                     exit;
+         -- For private extensions, Inherit_Primitives already merged & synced visible-part
+         -- overrides and new primitives against the full view's parent; do not re-append.
+         if not (PR.Decl_Kind = A_Private_Extension_Declaration
+                 and then not F_Info.Primitives.Is_Empty)
+         then
+            -- Merge any primitives already registered on Prev_Decl (from visible part) into Full_Decl
+            for Prim of P_Info.Primitives loop
+               declare
+                  Found : Boolean := False;
+               begin
+                  for FP of F_Info.Primitives loop
+                     if FP = Prim then
+                        Found := True;
+                        exit;
+                     end if;
+                  end loop;
+                  if not Found then
+                     F_Info.Primitives.Append (Prim);
                   end if;
-               end loop;
-               if not Found then
-                  F_Info.Primitives.Append (Prim);
-               end if;
-            end;
-         end loop;
+               end;
+            end loop;
+         end if;
 
          -- Mirror merged primitive list & tagged metadata back onto Prev_Decl
          P_Info.Primitives    := F_Info.Primitives;
@@ -2396,6 +3053,48 @@ package body A95_Sem.Decls is
          P_Info.Is_Lim_Ctrl   := P_Info.Is_Lim_Ctrl or else F_Info.Is_Lim_Ctrl;
          F_Info.Is_Controlled := P_Info.Is_Controlled;
          F_Info.Is_Lim_Ctrl   := P_Info.Is_Lim_Ctrl;
+
+         -- Propagate operational and representation clauses specified on the partial view
+         -- before its completion (RM 13.1(10), 13.13.2, 13.3(55)).
+         if Node_Valid (P_Info.Stream_Read) and then not Node_Valid (F_Info.Stream_Read) then
+            F_Info.Stream_Read := P_Info.Stream_Read;
+         elsif Node_Valid (F_Info.Stream_Read) and then not Node_Valid (P_Info.Stream_Read) then
+            P_Info.Stream_Read := F_Info.Stream_Read;
+         end if;
+         if Node_Valid (P_Info.Stream_Write) and then not Node_Valid (F_Info.Stream_Write) then
+            F_Info.Stream_Write := P_Info.Stream_Write;
+         elsif Node_Valid (F_Info.Stream_Write) and then not Node_Valid (P_Info.Stream_Write) then
+            P_Info.Stream_Write := F_Info.Stream_Write;
+         end if;
+         if Node_Valid (P_Info.Stream_Input) and then not Node_Valid (F_Info.Stream_Input) then
+            F_Info.Stream_Input := P_Info.Stream_Input;
+         elsif Node_Valid (F_Info.Stream_Input) and then not Node_Valid (P_Info.Stream_Input) then
+            P_Info.Stream_Input := F_Info.Stream_Input;
+         end if;
+         if Node_Valid (P_Info.Stream_Output) and then not Node_Valid (F_Info.Stream_Output) then
+            F_Info.Stream_Output := P_Info.Stream_Output;
+         elsif Node_Valid (F_Info.Stream_Output) and then not Node_Valid (P_Info.Stream_Output) then
+            P_Info.Stream_Output := F_Info.Stream_Output;
+         end if;
+         if P_Info.Has_Ext_Tag and then not F_Info.Has_Ext_Tag then
+            F_Info.Has_Ext_Tag := True;
+            F_Info.Ext_Tag_Str := P_Info.Ext_Tag_Str;
+         elsif F_Info.Has_Ext_Tag and then not P_Info.Has_Ext_Tag then
+            P_Info.Has_Ext_Tag := True;
+            P_Info.Ext_Tag_Str := F_Info.Ext_Tag_Str;
+         end if;
+         if P_Info.Has_Align and then not F_Info.Has_Align then
+            F_Info.Has_Align   := True;
+            F_Info.Align_Bytes := P_Info.Align_Bytes;
+         end if;
+         if P_Info.Has_Comp_Size and then not F_Info.Has_Comp_Size then
+            F_Info.Has_Comp_Size  := True;
+            F_Info.Comp_Size_Bits := P_Info.Comp_Size_Bits;
+         end if;
+         if P_Info.Has_Storage_Sz and then not F_Info.Has_Storage_Sz then
+            F_Info.Has_Storage_Sz  := True;
+            F_Info.Storage_Sz_Expr := P_Info.Storage_Sz_Expr;
+         end if;
 
          -- If partial view had a 'Size clause, propagate & verify full type fits (RM 13.3(55))
          if P_Info.Has_Size then
@@ -2423,6 +3122,88 @@ package body A95_Sem.Decls is
 
    -- Check if an expression refers to a variant subcomponent of an unconstrained variable (RM 8.5.1(5))
    function Depends_On_Mutable_Discriminant (Expr : Node_Id) return Boolean is
+      -- True if AST subtree N (e.g. a component's subtype constraint) references any discriminant
+      function Subtree_Has_Discrim (N : Node_Id; Depth : Natural := 0) return Boolean is
+         NR : Node_Rec;
+      begin
+         if not Node_Valid (N) or else Depth > 32 then
+            return False;
+         end if;
+         NR := Get_Node (N);
+         if NR.Elem_Kind = An_Expression and then NR.Expr_Kind = An_Identifier then
+            declare
+               D : constant Node_Id :=
+                 (if Node_Valid (NR.Sem_Decl) then NR.Sem_Decl
+                  elsif Node_Valid (NR.Sem_Def) then Decl_Of_Def_Name (NR.Sem_Def)
+                  else Nil_Node_Id);
+            begin
+               if Node_Valid (D) and then Get_Node (D).Decl_Kind = A_Discriminant_Specification then
+                  return True;
+               end if;
+            end;
+         end if;
+         if Subtree_Has_Discrim (NR.C1, Depth + 1)
+           or else Subtree_Has_Discrim (NR.C2, Depth + 1)
+           or else Subtree_Has_Discrim (NR.C3, Depth + 1)
+         then
+            return True;
+         end if;
+         for I in 1 .. List_Length (NR.L1) loop
+            if Subtree_Has_Discrim (List_Item (NR.L1, I), Depth + 1) then
+               return True;
+            end if;
+         end loop;
+         for I in 1 .. List_Length (NR.L2) loop
+            if Subtree_Has_Discrim (List_Item (NR.L2, I), Depth + 1) then
+               return True;
+            end if;
+         end loop;
+         return False;
+      end Subtree_Has_Discrim;
+
+      function Comp_Depends_On_Discrim (CDecl : Node_Id) return Boolean is
+         CDR : Node_Rec;
+      begin
+         if not Node_Valid (CDecl)
+           or else Get_Node (CDecl).Decl_Kind /= A_Component_Declaration
+         then
+            return False;
+         end if;
+         CDR := Get_Node (CDecl);
+         -- 1. Component is declared inside a variant (RM 3.7(21))
+         if Node_Valid (CDR.Parent) and then Get_Node (CDR.Parent).Def_Kind = A_Variant then
+            return True;
+         end if;
+         -- 2. Component's subtype indication has a constraint depending on a discriminant
+         --    (e.g. `F2 : R0 (D);` or `F3 : A0 (1 .. D);` — RM 3.7(19-20)).
+         if Node_Valid (CDR.C1) then
+            declare
+               CD : constant Node_Rec := Get_Node (CDR.C1);
+               SI : Node_Id := CDR.C1;
+            begin
+               if CD.Def_Kind = A_Component_Definition and then Node_Valid (CD.C1) then
+                  SI := CD.C1;
+               end if;
+               if Node_Valid (SI) and then Get_Node (SI).Def_Kind = A_Subtype_Indication
+                 and then Node_Valid (Get_Node (SI).C2)
+               then
+                  if Subtree_Has_Discrim (Get_Node (SI).C2) then
+                     return True;
+                  end if;
+               elsif Node_Valid (SI) and then Get_Node (SI).Def_Kind = A_Type_Definition
+                 and then Get_Node (SI).Type_Kind = A_Constrained_Array_Definition
+               then
+                  for I in 1 .. List_Length (Get_Node (SI).L1) loop
+                     if Subtree_Has_Discrim (List_Item (Get_Node (SI).L1, I)) then
+                        return True;
+                     end if;
+                  end loop;
+               end if;
+            end;
+         end if;
+         return False;
+      end Comp_Depends_On_Discrim;
+
       Cur : Node_Id := Expr;
    begin
       for Step in 1 .. 64 loop
@@ -2432,28 +3213,35 @@ package body A95_Sem.Decls is
          begin
             exit when CR.Elem_Kind /= An_Expression;
             if CR.Expr_Kind = A_Selected_Component then
-               -- Check if the selected component lives inside an A_Variant
                if Node_Valid (CR.C2) and then Node_Valid (Get_Node (CR.C2).Sem_Def) then
                   declare
                      CDecl : constant Node_Id := Decl_Of_Def_Name (Get_Node (CR.C2).Sem_Def);
                   begin
-                     if Node_Valid (CDecl)
-                       and then Get_Node (CDecl).Decl_Kind = A_Component_Declaration
-                       and then Node_Valid (Get_Node (CDecl).Parent)
-                       and then Get_Node (Get_Node (CDecl).Parent).Def_Kind = A_Variant
-                     then
-                        -- Variant component! Check if prefix record object is unconstrained & non-constant
+                     if Comp_Depends_On_Discrim (CDecl) then
+                        -- Discriminant-dependent component! Check if prefix record object is
+                        -- unconstrained & non-constant (or a generic formal `in out` object
+                        -- whose base type has defaulted discriminants, RM 8.5.1(5), 12.4(9)).
                         if Node_Valid (CR.C1) then
                            declare
                               Pref_T : constant Node_Id := Get_Node (CR.C1).Sem_Type;
                               Pref_R : constant Node_Rec := Get_Node (CR.C1);
+                              Pref_D : constant Node_Id :=
+                                (if Node_Valid (Pref_R.Sem_Decl) then Pref_R.Sem_Decl
+                                 elsif Node_Valid (Pref_R.Sem_Def)
+                                 then Decl_Of_Def_Name (Pref_R.Sem_Def)
+                                 else Nil_Node_Id);
+                              Is_Formal_In_Out : constant Boolean :=
+                                Node_Valid (Pref_D)
+                                and then Get_Node (Pref_D).Decl_Kind = A_Formal_Object_Declaration
+                                and then Get_Node (Pref_D).Mode_Kind = An_In_Out_Mode;
                               Is_Constrained_Or_Const : Boolean :=
-                                Pref_R.Is_Constrained_Obj
-                                or else Pref_R.Is_Constant
-                                or else Pref_R.Is_Aliased
-                                or else Is_Constant_Object_Name (CR.C1);
+                                (not Is_Formal_In_Out)
+                                and then (Pref_R.Is_Constrained_Obj
+                                          or else Pref_R.Is_Constant
+                                          or else Pref_R.Is_Aliased
+                                          or else Is_Constant_Object_Name (CR.C1));
                            begin
-                              if not Is_Constrained_Or_Const then
+                              if not Is_Formal_In_Out and then not Is_Constrained_Or_Const then
                                  if Node_Valid (Pref_R.Sem_Def)
                                    and then (Get_Node (Pref_R.Sem_Def).Is_Constrained_Obj
                                              or else Get_Node (Pref_R.Sem_Def).Is_Constant
@@ -2486,8 +3274,15 @@ package body A95_Sem.Decls is
                                     end;
                                  end if;
                               end if;
-                              if Node_Valid (Pref_T)
+                              if Is_Formal_In_Out
+                                and then Node_Valid (Pref_T)
+                                and then Is_Unconstrained (Base_Type_Decl (Pref_T))
+                                and then not Is_Indefinite (Base_Type_Decl (Pref_T))
+                              then
+                                 return True;
+                              elsif Node_Valid (Pref_T)
                                 and then Is_Unconstrained (Pref_T)
+                                and then not Is_Indefinite (Pref_T)
                                 and then not Is_Constrained_Or_Const
                               then
                                  return True;
@@ -2707,6 +3502,40 @@ package body A95_Sem.Decls is
       end if;
 
       Analyze_Param_Profile (S, Rec.L2, Is_Function => False, Enter_In_Scope => False);
+      -- RM 8.3(26): Check for duplicate formal parameter names in entry declaration
+      declare
+         Seen_P : Node_Vecs.Vector;
+      begin
+         for I in 1 .. List_Length (Rec.L2) loop
+            declare
+               P : constant Node_Id := List_Item (Rec.L2, I);
+            begin
+               if Node_Valid (P) then
+                  for J in 1 .. List_Length (Get_Node (P).L1) loop
+                     declare
+                        DN  : constant Node_Id := List_Item (Get_Node (P).L1, J);
+                        Dup : Boolean := False;
+                     begin
+                        for Prev of Seen_P loop
+                           if Same_Name (Simple_Name (Prev), Simple_Name (DN)) then
+                              Dup := True;
+                              exit;
+                           end if;
+                        end loop;
+                        if Dup then
+                           Sem_Error
+                             (S, DN,
+                              "duplicate formal parameter '" & Name_Text (Simple_Name (DN))
+                              & "' in entry declaration (RM 8.3(26))");
+                        else
+                           Seen_P.Append (DN);
+                        end if;
+                     end;
+                  end loop;
+               end if;
+            end;
+         end loop;
+      end;
       Rec.Sem_Acc_Level := S.Cur_Acc_Level;
       Set_Node (Decl, Rec);
 
@@ -2949,6 +3778,51 @@ package body A95_Sem.Decls is
       then
          Push_Scope (S, SK_Subprogram, Owner => Owner, Bump_Acc => True);
          Open_Owner_Symbols (S, Spec, Include_Priv => True);
+         -- RM 8.4(5), 12.7: Re-apply use / use type clauses from the generic formal part
+         for I in 1 .. List_Length (Get_Node (Spec).L5) loop
+            declare
+               It : constant Node_Id := List_Item (Get_Node (Spec).L5, I);
+            begin
+               if Node_Valid (It) and then Get_Node (It).Elem_Kind = A_Clause then
+                  declare
+                     CR : constant Node_Rec := Get_Node (It);
+                  begin
+                     if CR.Clause_Kind = A_Use_Package_Clause then
+                        for J in 1 .. List_Length (CR.L1) loop
+                           declare
+                              Nm  : constant Node_Id := List_Item (CR.L1, J);
+                              Pkg : Node_Id := Nil_Node_Id;
+                           begin
+                              if Node_Valid (Nm) then
+                                 Pkg := Get_Node (Nm).Sem_Decl;
+                                 if Node_Valid (Pkg) then
+                                    Add_Use_Package (S, Pkg);
+                                 end if;
+                              end if;
+                           end;
+                        end loop;
+                     elsif CR.Clause_Kind = A_Use_Type_Clause then
+                        for J in 1 .. List_Length (CR.L1) loop
+                           declare
+                              Mark : constant Node_Id := List_Item (CR.L1, J);
+                              TD   : Node_Id := Nil_Node_Id;
+                           begin
+                              if Node_Valid (Mark) then
+                                 TD := Get_Node (Mark).Sem_Type;
+                                 if not Node_Valid (TD) then
+                                    TD := Get_Node (Mark).Sem_Decl;
+                                 end if;
+                                 if Node_Valid (TD) then
+                                    Add_Use_Type (S, TD);
+                                 end if;
+                              end if;
+                           end;
+                        end loop;
+                     end if;
+                  end;
+               end if;
+            end;
+         end loop;
          Pushed := True;
       end if;
    end Open_Generic_Subp_Spec_If_Present;
@@ -2957,6 +3831,16 @@ package body A95_Sem.Decls is
       Rec : Node_Rec := Get_Node (Decl);
       Def : constant Node_Id := First_Def_Name (Decl);
    begin
+      -- RM 10.1.3(3): Subprogram body stub cannot have an operator symbol as its designator
+      if Rec.Decl_Kind in A_Procedure_Body_Stub | A_Function_Body_Stub
+        and then Node_Valid (Def)
+        and then Get_Node (Def).Def_Name_Kind = A_Defining_Operator_Symbol
+      then
+         Sem_Error
+           (S, Def,
+            "subprogram body stub cannot have an operator symbol as its designator (RM 10.1.3(3))");
+      end if;
+
       -- RM 10.1.3(3): A body_stub shall appear immediately within the
       -- declarative_part of a compilation unit body (library body or subunit).
       if not Rec.Is_Part_Of_Instance and then not S.Scopes.Is_Empty then
@@ -3108,7 +3992,18 @@ package body A95_Sem.Decls is
                         then
                            CD := Full_Type_Decl (CD);
                         end if;
-                        if Node_Valid (CD) then
+                        if Node_Valid (CD)
+                          and then ((Rec.Decl_Kind = A_Package_Body_Stub
+                                     and then Get_Node (CD).Decl_Kind in
+                                       A_Package_Declaration | A_Generic_Package_Declaration)
+                                    or else (Rec.Decl_Kind = A_Task_Body_Stub
+                                             and then Get_Node (CD).Decl_Kind in
+                                               A_Task_Type_Declaration | A_Single_Task_Declaration)
+                                    or else (Rec.Decl_Kind = A_Protected_Body_Stub
+                                             and then Get_Node (CD).Decl_Kind in
+                                               A_Protected_Type_Declaration
+                                               | A_Single_Protected_Declaration))
+                        then
                            declare
                               SR : Node_Rec := Get_Node (CD);
                            begin
@@ -3123,10 +4018,19 @@ package body A95_Sem.Decls is
                   end loop;
                end;
             end if;
+            if not Node_Valid (Rec.Sem_Decl) then
+               Sem_Error
+                 (S, Decl,
+                  "body stub has no matching specification (RM 10.1.3(3))");
+            end if;
 
          when others =>
             null;
       end case;
+
+      -- RM 10.1.3(10): Save snapshot of declarations visible at the body stub so
+      -- the subunit does not see declarations appearing later in the parent body.
+      Save_Owner_Syms (S, Decl, Is_All => True);
 
       -- If a subunit was already registered in Subunit_Map, analyze it now in this scope.
       -- For a cloned body stub inside a generic instantiation, locate the template stub's
@@ -3158,6 +4062,7 @@ package body A95_Sem.Decls is
             NR.Sem_Root_Type := Nil_Node_Id;
             NR.Sem_Extra     := Nil_Node_Id;
             NR.Sem_Tag_Slot  := -1;
+            NR.Sem_Acc_Level := 0;
             NR.Sem_Info      := Nil_Sem_Id;
             NR.Is_Frozen     := False;
             if NR.Elem_Kind = A_Definition then
@@ -3341,7 +4246,79 @@ package body A95_Sem.Decls is
       end if;
 
       for I in 1 .. List_Length (Items) loop
-         Analyze_Decl (S, List_Item (Items, I), Is_Private => Is_Private);
+         declare
+            Item : constant Node_Id := List_Item (Items, I);
+         begin
+            Analyze_Decl (S, Item, Is_Private => Is_Private);
+
+            -- RM 13.14(3): A noninstance proper_body (or body stub) freezes all
+            -- entities declared before it in the same declarative_part.
+            if Node_Valid (Item)
+              and then not S.In_Generic_Decl
+              and then not S.In_Generic_Body
+              and then not S.Scopes.Is_Empty
+              and then S.Scopes.Last_Element.Kind not in SK_Package_Vis | SK_Package_Priv
+            then
+               declare
+                  IR : constant Node_Rec := Get_Node (Item);
+                  Is_Proper_Body : constant Boolean :=
+                    IR.Elem_Kind = A_Declaration
+                    and then not IR.Is_Part_Of_Instance
+                    and then IR.Decl_Kind in
+                      A_Procedure_Body_Declaration
+                      | A_Function_Body_Declaration
+                      | A_Package_Body_Declaration
+                      | A_Task_Body_Declaration
+                      | A_Protected_Body_Declaration
+                      | A_Body_Stub
+                    and then not (Node_Valid (IR.Sem_Decl)
+                                  and then Get_Node (IR.Sem_Decl).Decl_Kind in
+                                    A_Generic_Declaration);
+               begin
+                  if Is_Proper_Body then
+                     declare
+                        Decls_Copy : constant Name_Nodes_Maps.Map :=
+                          S.Scopes.Last_Element.Decls;
+                        Pos : Name_Nodes_Maps.Cursor := Decls_Copy.First;
+                     begin
+                        while Name_Nodes_Maps.Has_Element (Pos) loop
+                           for D of Name_Nodes_Maps.Element (Pos) loop
+                              declare
+                                 DD : constant Node_Id := Decl_Of_Def_Name (D);
+                              begin
+                                 if Node_Valid (DD) and then DD /= Item then
+                                    if Get_Node (DD).Decl_Kind in
+                                      An_Ordinary_Type_Declaration
+                                      | A_Subtype_Declaration
+                                      | A_Private_Type_Declaration
+                                      | A_Private_Extension_Declaration
+                                      | A_Task_Type_Declaration
+                                      | A_Protected_Type_Declaration
+                                    then
+                                       Freeze_Type (S, DD, Item);
+                                    elsif Get_Node (DD).Decl_Kind in
+                                      A_Variable_Declaration | A_Constant_Declaration
+                                    then
+                                       declare
+                                          DR : Node_Rec := Get_Node (DD);
+                                          FR : Node_Rec := Get_Node (D);
+                                       begin
+                                          DR.Is_Frozen := True;
+                                          Set_Node (DD, DR);
+                                          FR.Is_Frozen := True;
+                                          Set_Node (D, FR);
+                                       end;
+                                    end if;
+                                 end if;
+                              end;
+                           end loop;
+                           Name_Nodes_Maps.Next (Pos);
+                        end loop;
+                     end;
+                  end if;
+               end;
+            end if;
+         end;
       end loop;
 
       S.In_Private_Part := Prev_Priv;
@@ -3664,12 +4641,148 @@ package body A95_Sem.Decls is
       return List_Requires_Body (Rec.L2) or else List_Requires_Body (Rec.L3);
    end Package_Requires_Body;
 
+   -- RM 7.3.1(3-5): When an ancestor package's private part becomes visible (at
+   -- the beginning of a public child package's private part or a package body),
+   -- implicitly declare any inherited primitives of tagged types from Decl_List
+   -- whose parent primitive is now visible and not yet declared in this region.
+   procedure Reveal_Hidden_Inherited_Primitives
+     (S         : in out Sem_Context;
+      Decl_List : List_Slice)
+   is
+      function Map_Has_Def (M : Name_Nodes_Maps.Map; Def : Node_Id) return Boolean is
+         Key : Name_Id;
+         Pos : Name_Nodes_Maps.Cursor;
+      begin
+         if not Node_Valid (Def) or else Get_Node (Def).Name = Nil_Name_Id then
+            return False;
+         end if;
+         Key := Intern_Lower (Name_Text (Get_Node (Def).Name));
+         Pos := M.Find (Key);
+         if not Name_Nodes_Maps.Has_Element (Pos) then
+            return False;
+         end if;
+         for D of Name_Nodes_Maps.Element (Pos) loop
+            if D = Def then
+               return True;
+            end if;
+         end loop;
+         return False;
+      end Map_Has_Def;
+
+      function Parent_Op_Visible_Now (Op : Node_Id) return Boolean is
+         ORec   : Node_Rec;
+         Pkg    : Node_Id;
+         Op_Def : Node_Id;
+      begin
+         if not Node_Valid (Op) then
+            return False;
+         end if;
+         ORec := Get_Node (Op);
+         Pkg  := ORec.Parent;
+         if Node_Valid (Pkg) and then Get_Node (Pkg).Elem_Kind = A_Definition then
+            Pkg := Get_Node (Pkg).Parent;
+         end if;
+         if Node_Valid (Pkg)
+           and then Get_Node (Pkg).Elem_Kind = A_Declaration
+           and then Get_Node (Pkg).Decl_Kind in
+             An_Ordinary_Type_Declaration | A_Private_Extension_Declaration
+             | A_Private_Type_Declaration | A_Formal_Type_Declaration
+         then
+            Pkg := Get_Node (Pkg).Parent;
+         end if;
+         if ORec.Is_Predefined
+           or else not Node_Valid (Pkg)
+           or else Pkg = S.Std.Std_Pkg
+           or else Get_Node (Pkg).Decl_Kind not in
+             A_Package_Declaration | A_Generic_Package_Declaration | A_Package_Instantiation
+         then
+            return True;
+         end if;
+         Op_Def := First_Def_Name (Op);
+         if S.Vis_Syms.Contains (Pkg)
+           and then Map_Has_Def (S.Vis_Syms.Element (Pkg), Op_Def)
+         then
+            return True;
+         end if;
+         if S.Priv_Syms.Contains (Pkg)
+           and then Map_Has_Def (S.Priv_Syms.Element (Pkg), Op_Def)
+           and then Can_See_Private_Part (S, Pkg)
+         then
+            return True;
+         end if;
+         for SI in S.Scopes.First_Index .. S.Scopes.Last_Index loop
+            declare
+               Sc : constant Scope_Rec := S.Scopes.Element (SI);
+            begin
+               if Sc.Owner_Node = Pkg
+                 and then Sc.Kind in SK_Package_Vis | SK_Package_Priv | SK_Generic
+                 and then Map_Has_Def (Sc.Decls, Op_Def)
+               then
+                  if Sc.Kind /= SK_Package_Priv or else Can_See_Private_Part (S, Pkg) then
+                     return True;
+                  end if;
+               end if;
+            end;
+         end loop;
+         return False;
+      end Parent_Op_Visible_Now;
+   begin
+      if S.Scopes.Is_Empty then
+         return;
+      end if;
+      for I in 1 .. List_Length (Decl_List) loop
+         declare
+            It : constant Node_Id := List_Item (Decl_List, I);
+         begin
+            if Node_Valid (It)
+              and then Get_Node (It).Elem_Kind = A_Declaration
+              and then Get_Node (It).Decl_Kind in
+                An_Ordinary_Type_Declaration | A_Private_Extension_Declaration
+              and then Is_Tagged (It)
+              and then Has_Sem (It)
+            then
+               declare
+                  Prims : constant Node_Vecs.Vector := Get_Sem (S, It).Primitives;
+               begin
+                  for Prim of Prims loop
+                     if Node_Valid (Prim) and then Get_Node (Prim).Is_Part_Of_Inherited then
+                        declare
+                           PDef  : constant Node_Id := First_Def_Name (Prim);
+                           ParOp : constant Node_Id :=
+                             (if Node_Valid (Get_Node (Prim).Sem_Extra)
+                              then Get_Node (Prim).Sem_Extra
+                              else Get_Node (Prim).Sem_Decl);
+                        begin
+                           if Node_Valid (PDef)
+                             and then Node_Valid (ParOp)
+                             and then Parent_Op_Visible_Now (ParOp)
+                             and then not Already_In_Current_Scope (S, PDef)
+                           then
+                              Enter_Decl (S, PDef, Allow_Over => True, Check_Homo => False);
+                           end if;
+                        end;
+                     end if;
+                  end loop;
+               end;
+            end if;
+         end;
+      end loop;
+   end Reveal_Hidden_Inherited_Primitives;
+
    procedure Analyze_Package_Decl (S : in out Sem_Context; Decl : Node_Id) is
       Rec       : constant Node_Rec := Get_Node (Decl);
       Def       : constant Node_Id  := First_Def_Name (Decl);
       Prev_Priv : constant Boolean  := S.In_Private_Part;
    begin
-      if Node_Valid (Def) and then not Already_In_Current_Scope (S, Def) then
+      -- RM 12.3(13): For an instantiated package spec, the instance name is entered
+      -- in the enclosing scope (outside the formal scope) so it does not shadow a
+      -- generic formal parameter with the same name as the instance.
+      if Node_Valid (Def)
+        and then not Already_In_Current_Scope (S, Def)
+        and then not (Rec.Is_Part_Of_Instance
+                      and then Node_Valid (Rec.Parent)
+                      and then Get_Node (Rec.Parent).Decl_Kind = A_Package_Instantiation)
+      then
          Enter_Decl (S, Def, Allow_Over => False, Check_Homo => True);
       end if;
 
@@ -3726,6 +4839,7 @@ package body A95_Sem.Decls is
          end if;
 
          S.In_Private_Part := True;
+         Reveal_Hidden_Inherited_Primitives (S, Rec.L2);
          Analyze_Decl_List (S, Rec.L3, Is_Private => True);
       end if;
 
@@ -3747,6 +4861,46 @@ package body A95_Sem.Decls is
          end;
       end loop;
       Check_Completions (S, Rec.L3);
+      -- RM 13.14(3): The end of a library package declaration freezes entities
+      -- declared within it (skipping incomplete Taft-amendment types and generics).
+      if not S.In_Generic_Decl
+        and then Unit_Valid (Rec.Unit)
+        and then Get_Unit (Rec.Unit).Unit_Decl = Decl
+      then
+         declare
+            Decls_Copy : constant Name_Nodes_Maps.Map :=
+              S.Scopes.Last_Element.Decls;
+            Pos        : Name_Nodes_Maps.Cursor := Decls_Copy.First;
+         begin
+            while Name_Nodes_Maps.Has_Element (Pos) loop
+               for D of Name_Nodes_Maps.Element (Pos) loop
+                  declare
+                     DD : constant Node_Id := Decl_Of_Def_Name (D);
+                  begin
+                     if Node_Valid (DD) then
+                        declare
+                           DR : constant Node_Rec := Get_Node (DD);
+                        begin
+                           if DR.Decl_Kind in
+                                An_Ordinary_Type_Declaration
+                                | A_Subtype_Declaration
+                                | A_Task_Type_Declaration
+                                | A_Protected_Type_Declaration
+                             or else (DR.Decl_Kind in
+                                        A_Private_Type_Declaration
+                                        | A_Private_Extension_Declaration
+                                      and then Node_Valid (DR.Sem_Body))
+                           then
+                              Freeze_Type (S, DD, Decl);
+                           end if;
+                        end;
+                     end if;
+                  end;
+               end loop;
+               Name_Nodes_Maps.Next (Pos);
+            end loop;
+         end;
+      end if;
       Save_Owner_Syms (S, Decl, Is_Private => True);
       Save_Owner_Syms (S, Decl, Is_All => True);
 
@@ -3810,6 +4964,7 @@ package body A95_Sem.Decls is
       Prev_In_Gen_B   : constant Boolean := S.In_Generic_Body;
       Prev_In_Handler : constant Boolean := S.In_Handler;
       Saved_Loops     : Loop_Ctx_Vecs.Vector;
+      Saved_Subps     : Subp_Ctx_Vecs.Vector;
    begin
       if not Node_Valid (Spec) and then Node_Valid (Def) then
          declare
@@ -3833,6 +4988,23 @@ package body A95_Sem.Decls is
       end if;
 
       if Node_Valid (Spec) then
+         -- RM 7.2(4): A library package body is allowed only if the specification requires a body
+         -- (or pragma Elaborate_Body applies to it). Subunits of local packages are allowed.
+         if not Node_Valid (Rec.Parent)
+           and then not Node_Valid (Get_Node (Spec).Parent)
+           and then (not Unit_Valid (Rec.Unit) or else Get_Unit (Rec.Unit).Kind not in A_Subunit)
+           and then not Rec.Is_Part_Of_Instance
+           and then Get_Node (Spec).Decl_Kind in
+             A_Package_Declaration | A_Generic_Package_Declaration
+           and then not Package_Requires_Body (S, Spec)
+           and then not (Unit_Valid (Get_Node (Spec).Unit)
+                         and then (Get_Unit (Get_Node (Spec).Unit).Has_Elab_Body
+                                   or else Get_Unit (Get_Node (Spec).Unit).Is_Body_Req))
+         then
+            Sem_Error
+              (S, Decl,
+               "library package body is not allowed when specification does not require a body (RM 7.2(4))");
+         end if;
          declare
             SR : Node_Rec := Get_Node (Spec);
          begin
@@ -3848,10 +5020,16 @@ package body A95_Sem.Decls is
          end;
          Rec.Sem_Decl := Spec;
          Set_Node (Decl, Rec);
+      elsif not Rec.Is_Part_Of_Instance then
+         Sem_Error
+           (S, Decl,
+            "package body has no matching package specification (RM 7.2(4))");
       end if;
 
       Saved_Loops  := S.Loop_Stack;
       S.Loop_Stack.Clear;
+      Saved_Subps  := S.Subp_Stack;
+      S.Subp_Stack.Clear;
       S.In_Handler := False;
       Push_Scope (S, SK_Package_Body, Owner => Decl, Bump_Acc => False);
 
@@ -3865,6 +5043,8 @@ package body A95_Sem.Decls is
             end if;
             Replay_Use_Clauses (S, SR.L2);
             Replay_Use_Clauses (S, SR.L3);
+            Reveal_Hidden_Inherited_Primitives (S, SR.L2);
+            Reveal_Hidden_Inherited_Primitives (S, SR.L3);
          end;
       end if;
 
@@ -3904,14 +5084,36 @@ package body A95_Sem.Decls is
                   begin
                      if Node_Valid (It)
                        and then Get_Node (It).Elem_Kind = A_Declaration
-                       and then ((Get_Node (It).Decl_Kind = A_Package_Declaration
-                                  and then not S.Pkg_Bodies.Contains (It))
-                                 or else (Get_Node (It).Decl_Kind = A_Generic_Package_Declaration
-                                          and then not S.Generic_Bodies.Contains (It)))
-                       and then not Node_Valid (Get_Node (It).Sem_Body)
-                       and then Package_Requires_Body (S, It)
                      then
-                        Sem_Error (S, It, "package requires a body (RM 7.2(4))");
+                        declare
+                           IR : constant Node_Rec := Get_Node (It);
+                        begin
+                           if ((IR.Decl_Kind = A_Package_Declaration
+                                and then not S.Pkg_Bodies.Contains (It))
+                               or else (IR.Decl_Kind = A_Generic_Package_Declaration
+                                        and then not S.Generic_Bodies.Contains (It)))
+                             and then not Node_Valid (IR.Sem_Body)
+                             and then Package_Requires_Body (S, It)
+                           then
+                              Sem_Error (S, It, "package requires a body (RM 7.2(4))");
+                           elsif IR.Decl_Kind in
+                               A_Procedure_Declaration
+                             | A_Function_Declaration
+                             | A_Generic_Procedure_Declaration
+                             | A_Generic_Function_Declaration
+                             and then not IR.Is_Abstract
+                             and then not IR.Is_Part_Of_Implicit
+                             and then not Get_Sem (S, It).Is_Imported
+                             and then not Node_Valid (IR.Sem_Body)
+                             and then not S.Subp_Bodies.Contains (It)
+                             and then not S.Generic_Bodies.Contains (It)
+                           then
+                              -- RM 3.11.1(6): Subprogram / generic subprogram declared in package spec requires body
+                              Sem_Error
+                                (S, It,
+                                 "subprogram declaration requires a completing body (RM 3.11.1(6))");
+                           end if;
+                        end;
                      end if;
                   end;
                end loop;
@@ -3927,6 +5129,7 @@ package body A95_Sem.Decls is
 
       Pop_Scope (S);
       S.In_Handler      := Prev_In_Handler;
+      S.Subp_Stack      := Saved_Subps;
       S.Loop_Stack      := Saved_Loops;
       S.In_Generic_Body := Prev_In_Gen_B;
 
@@ -3979,8 +5182,200 @@ package body A95_Sem.Decls is
       end if;
 
       -- Register as primitive operation if declared in a package spec with a tagged type
-      if Current_Scope_Kind (S) in SK_Package_Vis | SK_Package_Priv then
+      if In_Package_Spec_Scope (S) then
          Register_Primitive_Op (S, Decl);
+         -- RM 3.9.2(5): A default_expression for a controlling formal parameter
+         -- of a dispatching operation must be tag-indeterminate, and a controlling
+         -- access parameter shall not have a default_expression.
+         declare
+            function Same_Reg_Decl (T_Decl, Sub_D : Node_Id) return Boolean is
+               TP : constant Node_Id := Get_Node (T_Decl).Parent;
+               SP : constant Node_Id := Get_Node (Sub_D).Parent;
+            begin
+               return (not Node_Valid (TP) and then not Node_Valid (SP))
+                 or else (Node_Valid (TP) and then TP = SP);
+            end Same_Reg_Decl;
+
+            function Is_Ctrl_Subp_Of (Sub_D : Node_Id; Tag_F : Node_Id) return Boolean is
+               SR : constant Node_Rec := Get_Node (Sub_D);
+               RT : constant Node_Id := SR.Sem_Type;
+            begin
+               if Node_Valid (RT) and then not Is_Class_Wide (RT)
+                 and then Full_Type_Decl (Base_Type_Decl (RT)) = Tag_F
+                 and then Same_Reg_Decl (Base_Type_Decl (RT), Sub_D)
+               then
+                  return True;
+               end if;
+               for PI in 1 .. List_Length (SR.L2) loop
+                  declare
+                     PN : constant Node_Id := List_Item (SR.L2, PI);
+                     PT : Node_Id := (if Node_Valid (PN) then Get_Node (PN).Sem_Type else Nil_Node_Id);
+                  begin
+                     if Node_Valid (PN) and then Get_Node (PN).Trait_Kind = An_Access_Definition_Trait
+                       and then Node_Valid (PT) and then Is_Access (PT)
+                     then
+                        PT := Designated_Type (PT);
+                     end if;
+                     if Node_Valid (PT) and then not Is_Class_Wide (PT)
+                       and then Full_Type_Decl (Base_Type_Decl (PT)) = Tag_F
+                       and then Same_Reg_Decl (Base_Type_Decl (PT), Sub_D)
+                     then
+                        return True;
+                     end if;
+                  end;
+               end loop;
+               return False;
+            end Is_Ctrl_Subp_Of;
+
+            function Is_Tag_Indeterminate (E : Node_Id; Tag_F : Node_Id; Depth : Natural := 0) return Boolean is
+               ER : Node_Rec;
+            begin
+               if not Node_Valid (E) or else Depth > 32 then
+                  return False;
+               end if;
+               ER := Get_Node (E);
+               if ER.Elem_Kind /= An_Expression then
+                  return False;
+               end if;
+               if ER.Expr_Kind = A_Parenthesized_Expression then
+                  return Is_Tag_Indeterminate (ER.C1, Tag_F, Depth + 1);
+               elsif ER.Expr_Kind = A_Function_Call then
+                  declare
+                     FD : constant Node_Id := ER.Sem_Decl;
+                  begin
+                     if not Node_Valid (FD) then
+                        return False;
+                     end if;
+                     -- Must be a function with a controlling result of Tag_F
+                     declare
+                        FRet : constant Node_Id := Get_Node (FD).Sem_Type;
+                     begin
+                        if not Node_Valid (FRet) or else Is_Class_Wide (FRet)
+                          or else Full_Type_Decl (Base_Type_Decl (FRet)) /= Tag_F
+                          or else not Same_Reg_Decl (Base_Type_Decl (FRet), FD)
+                        then
+                           return False;
+                        end if;
+                     end;
+                     -- Every controlling actual operand must also be tag-indeterminate
+                     declare
+                        FR    : constant Node_Rec := Get_Node (FD);
+                        F_Idx : Natural := 0;
+                        Flat_Ctrl : array (1 .. 64) of Boolean := (others => False);
+                        Flat_Name : array (1 .. 64) of Name_Id := (others => Nil_Name_Id);
+                     begin
+                        for PI in 1 .. List_Length (FR.L2) loop
+                           declare
+                              PN : constant Node_Id := List_Item (FR.L2, PI);
+                              PT : Node_Id := (if Node_Valid (PN) then Get_Node (PN).Sem_Type else Nil_Node_Id);
+                              Is_C : Boolean := False;
+                           begin
+                              if Node_Valid (PN) then
+                                 if Get_Node (PN).Trait_Kind = An_Access_Definition_Trait
+                                   and then Node_Valid (PT) and then Is_Access (PT)
+                                 then
+                                    PT := Designated_Type (PT);
+                                 end if;
+                                 Is_C := Node_Valid (PT) and then not Is_Class_Wide (PT)
+                                   and then Full_Type_Decl (Base_Type_Decl (PT)) = Tag_F
+                                   and then Same_Reg_Decl (Base_Type_Decl (PT), FD);
+                                 for PJ in 1 .. List_Length (Get_Node (PN).L1) loop
+                                    if F_Idx < 64 then
+                                       F_Idx := F_Idx + 1;
+                                       Flat_Ctrl (F_Idx) := Is_C;
+                                       Flat_Name (F_Idx) := Get_Node (List_Item (Get_Node (PN).L1, PJ)).Name;
+                                    end if;
+                                 end loop;
+                              end if;
+                           end;
+                        end loop;
+                        for AI in 1 .. List_Length (ER.L1) loop
+                           declare
+                              Assoc : constant Node_Id := List_Item (ER.L1, AI);
+                              AR    : constant Node_Rec := Get_Node (Assoc);
+                              Pos   : Natural := AI;
+                           begin
+                              if Node_Valid (AR.C1) then
+                                 Pos := 0;
+                                 declare
+                                    AL : constant String := To_Lower (Name_Text (Get_Node (AR.C1).Name));
+                                 begin
+                                    for K in 1 .. F_Idx loop
+                                       if Flat_Name (K) /= Nil_Name_Id
+                                         and then To_Lower (Name_Text (Flat_Name (K))) = AL
+                                       then
+                                          Pos := K;
+                                          exit;
+                                       end if;
+                                    end loop;
+                                 end;
+                              end if;
+                              if Pos in 1 .. F_Idx and then Flat_Ctrl (Pos) then
+                                 if not Is_Tag_Indeterminate (AR.C2, Tag_F, Depth + 1) then
+                                    return False;
+                                 end if;
+                              end if;
+                           end;
+                        end loop;
+                        return True;
+                     end;
+                  end;
+               elsif ER.Expr_Kind = An_Identifier then
+                  -- Parameterless function call written as an identifier (e.g. No_Parm)
+                  declare
+                     FD : constant Node_Id := ER.Sem_Decl;
+                  begin
+                     if Node_Valid (FD)
+                       and then Get_Node (FD).Decl_Kind in
+                         A_Function_Declaration | A_Function_Body_Declaration | A_Function_Renaming_Declaration
+                       and then Is_Ctrl_Subp_Of (FD, Tag_F)
+                     then
+                        return True;
+                     end if;
+                  end;
+               end if;
+               return False;
+            end Is_Tag_Indeterminate;
+         begin
+            for PI in 1 .. List_Length (Rec.L2) loop
+               declare
+                  PN : constant Node_Id := List_Item (Rec.L2, PI);
+               begin
+                  if Node_Valid (PN) and then Node_Valid (Get_Node (PN).C2) then
+                     declare
+                        PR     : constant Node_Rec := Get_Node (PN);
+                        Is_Acc : constant Boolean := (PR.Trait_Kind = An_Access_Definition_Trait);
+                        PT     : Node_Id := PR.Sem_Type;
+                     begin
+                        if Is_Acc and then Node_Valid (PT) and then Is_Access (PT) then
+                           PT := Designated_Type (PT);
+                        end if;
+                        if Node_Valid (PT) and then not Is_Class_Wide (PT) then
+                           declare
+                              BT : constant Node_Id := Base_Type_Decl (PT);
+                              FT : constant Node_Id := Full_Type_Decl (BT);
+                           begin
+                              if Node_Valid (BT) and then Is_Tagged (BT)
+                                and then Get_Node (BT).Decl_Kind /= A_Formal_Type_Declaration
+                                and then Same_Reg_Decl (BT, Decl)
+                              then
+                                 if Is_Acc then
+                                    Sem_Error
+                                      (S, PR.C2,
+                                       "controlling access parameter cannot have a default expression (RM 3.9.2(5))");
+                                 elsif not Is_Tag_Indeterminate (PR.C2, FT) then
+                                    Sem_Error
+                                      (S, PR.C2,
+                                       "default expression for controlling formal parameter must be tag-indeterminate (RM 3.9.2(5))");
+                                 end if;
+                              end if;
+                           end;
+                        end if;
+                     end;
+                  end if;
+               end;
+            end loop;
+         end;
       end if;
 
       -- RM 6.6(6): Explicit "=" returning Boolean implicitly declares "/="
@@ -4039,50 +5434,71 @@ package body A95_Sem.Decls is
       Check_Operator_Profile (S, Decl);
 
       -- Match prior specification in current scope (or generic subprogram spec)
+      if not Node_Valid (Spec)
+        and then Node_Valid (Rec.Sem_Decl)
+        and then not Node_Valid (Rec.Parent)
+      then
+         Spec := Rec.Sem_Decl;
+      end if;
+
       if not Node_Valid (Spec) and then Node_Valid (Def) then
          declare
+            Tmpl_Has_Origin : constant Boolean :=
+              Rec.Is_Part_Of_Instance and then Node_Valid (Rec.Sem_Inst_From);
+            Tmpl_Spec       : constant Node_Id :=
+              (if Tmpl_Has_Origin then Get_Node (Rec.Sem_Inst_From).Sem_Decl else Nil_Node_Id);
             Cands     : constant Node_Vecs.Vector :=
               Lookup_Current_Scope (S, Simple_Name (Def));
             Best_Open : Node_Id := Nil_Node_Id;
             Best_Any  : Node_Id := Nil_Node_Id;
          begin
-            for C of Cands loop
-               declare
-                  CD : constant Node_Id := Decl_Of_Def_Name (C);
-               begin
-                  if Node_Valid (CD) and then CD /= Decl
-                    and then not Get_Node (CD).Is_Part_Of_Implicit
-                  then
-                     declare
-                        CK       : constant Declaration_Kinds := Get_Node (CD).Decl_Kind;
-                        Cur_Body : constant Node_Id := Get_Node (CD).Sem_Body;
-                        Is_Open  : constant Boolean :=
-                          not Node_Valid (Cur_Body)
-                          or else Get_Node (Cur_Body).Decl_Kind in A_Body_Stub;
-                     begin
-                        if (not Is_Func
-                            and then CK in A_Procedure_Declaration | A_Generic_Procedure_Declaration)
-                          or else (Is_Func
-                                   and then CK in A_Function_Declaration |
-                                                  A_Generic_Function_Declaration)
-                        then
-                           if Profiles_Conform (S, CD, Decl, Conf_Type) then
-                              if Is_Open and then Profiles_Conform (S, CD, Decl, Conf_Full) then
+            -- RM 12.3(18): A standalone subprogram body inside a generic body remains
+            -- standalone in an instantiation even if its substituted profile becomes a
+            -- homograph of a subprogram specification in the instantiated package spec.
+            if not (Tmpl_Has_Origin and then not Node_Valid (Tmpl_Spec)) then
+               for C of Cands loop
+                  declare
+                     CD : constant Node_Id := Decl_Of_Def_Name (C);
+                  begin
+                     if Node_Valid (CD) and then CD /= Decl
+                       and then not Get_Node (CD).Is_Part_Of_Implicit
+                     then
+                        declare
+                           CK       : constant Declaration_Kinds := Get_Node (CD).Decl_Kind;
+                           Cur_Body : constant Node_Id := Get_Node (CD).Sem_Body;
+                           Is_Open  : constant Boolean :=
+                             not Node_Valid (Cur_Body)
+                             or else Get_Node (Cur_Body).Decl_Kind in A_Body_Stub;
+                        begin
+                           if (not Is_Func
+                               and then CK in A_Procedure_Declaration | A_Generic_Procedure_Declaration)
+                             or else (Is_Func
+                                      and then CK in A_Function_Declaration |
+                                                     A_Generic_Function_Declaration)
+                           then
+                              if Tmpl_Has_Origin and then Node_Valid (Tmpl_Spec)
+                                and then Get_Node (CD).Sem_Inst_From = Tmpl_Spec
+                              then
                                  Spec := CD;
                                  exit;
-                              elsif Is_Open and then not Node_Valid (Best_Open) then
-                                 Best_Open := CD;
-                              elsif not Node_Valid (Best_Any) then
-                                 Best_Any := CD;
+                              elsif Profiles_Conform (S, CD, Decl, Conf_Type) then
+                                 if Is_Open and then Profiles_Conform (S, CD, Decl, Conf_Full) then
+                                    Spec := CD;
+                                    exit;
+                                 elsif Is_Open and then not Node_Valid (Best_Open) then
+                                    Best_Open := CD;
+                                 elsif not Node_Valid (Best_Any) then
+                                    Best_Any := CD;
+                                 end if;
                               end if;
                            end if;
-                        end if;
-                     end;
-                  end if;
-               end;
-            end loop;
-            if not Node_Valid (Spec) then
-               Spec := (if Node_Valid (Best_Open) then Best_Open else Best_Any);
+                        end;
+                     end if;
+                  end;
+               end loop;
+               if not Node_Valid (Spec) then
+                  Spec := (if Node_Valid (Best_Open) then Best_Open else Best_Any);
+               end if;
             end if;
          end;
       end if;
@@ -4120,37 +5536,92 @@ package body A95_Sem.Decls is
          Set_Node (Decl, Rec);
       else
          -- Standalone body acts as its own declaration
+         -- RM 13.14(16), 3.9.2(12): Cannot override an inherited primitive operation
+         -- of a tagged type after that tagged type has been frozen.
+         if Node_Valid (Def) and then not Rec.Is_Part_Of_Instance then
+            for Prev_Def of Lookup_Current_Scope (S, Simple_Name (Def)) loop
+               declare
+                  Prev_Decl : constant Node_Id := Decl_Of_Def_Name (Prev_Def);
+               begin
+                  if Node_Valid (Prev_Decl)
+                    and then Get_Node (Prev_Decl).Is_Part_Of_Inherited
+                    and then Profiles_Conform (S, Prev_Decl, Decl, Conf_Type)
+                  then
+                     for PI in 1 .. List_Length (Rec.L2) loop
+                        declare
+                           PN : constant Node_Id := List_Item (Rec.L2, PI);
+                           PT : Node_Id := (if Node_Valid (PN) then Get_Node (PN).Sem_Type else Nil_Node_Id);
+                        begin
+                           if Node_Valid (PN) and then Get_Node (PN).Trait_Kind = An_Access_Definition_Trait
+                             and then Node_Valid (PT) and then Is_Access (PT)
+                           then
+                              PT := Designated_Type (PT);
+                           end if;
+                           if Node_Valid (PT) and then not Is_Class_Wide (PT) then
+                              declare
+                                 BT : constant Node_Id := Base_Type_Decl (PT);
+                              begin
+                                 if Node_Valid (BT) and then Is_Tagged (BT)
+                                   and then Get_Node (BT).Parent = Rec.Parent
+                                   and then (Get_Node (BT).Is_Frozen
+                                             or else Get_Node (Full_Type_Decl (BT)).Is_Frozen)
+                                 then
+                                    Sem_Error
+                                      (S, Decl,
+                                       "primitive operation cannot be declared after tagged type is frozen (RM 13.14(16))");
+                                    exit;
+                                 end if;
+                              end;
+                           end if;
+                        end;
+                     end loop;
+                     if Is_Func and then Node_Valid (Ret_T) and then not Is_Class_Wide (Ret_T) then
+                        declare
+                           BT : constant Node_Id := Base_Type_Decl (Ret_T);
+                        begin
+                           if Node_Valid (BT) and then Is_Tagged (BT)
+                             and then Get_Node (BT).Parent = Rec.Parent
+                             and then (Get_Node (BT).Is_Frozen
+                                       or else Get_Node (Full_Type_Decl (BT)).Is_Frozen)
+                           then
+                              Sem_Error
+                                (S, Decl,
+                                 "primitive operation cannot be declared after tagged type is frozen (RM 13.14(16))");
+                           end if;
+                        end;
+                     end if;
+                     exit;
+                  end if;
+               end;
+            end loop;
+         end if;
          if Node_Valid (Def) and then not Already_In_Current_Scope (S, Def) then
-            declare
-               Skip_Inst_Homo : Boolean := False;
-            begin
-               -- RM 8.3(26), 12.3(18): Inside a generic instance body, two distinct
-               -- local subprograms over different formal types may become homographs
-               -- when instantiated with the same actual type. Do not reject as a
-               -- homograph error, and avoid adding a duplicate local homograph entry.
-               if Rec.Is_Part_Of_Instance then
-                  for Prev_Def of Lookup_Current_Scope (S, Simple_Name (Def)) loop
-                     declare
-                        Prev_Decl : constant Node_Id := Decl_Of_Def_Name (Prev_Def);
-                     begin
-                        if Node_Valid (Prev_Decl)
-                          and then not Get_Node (Prev_Decl).Is_Part_Of_Implicit
-                          and then Profiles_Conform (S, Prev_Decl, Decl, Conf_Type)
-                        then
-                           Skip_Inst_Homo := True;
-                           exit;
-                        end if;
-                     end;
-                  end loop;
-               end if;
-               if not Skip_Inst_Homo then
-                  Enter_Decl (S, Def, Allow_Over => False, Check_Homo => True);
-               end if;
-            end;
+            -- RM 8.3(26), 12.3(18): Inside a generic instance body, two distinct
+            -- local subprograms over different formal types may become homographs
+            -- when instantiated with the same actual type. Enter the standalone
+            -- body without rejecting it as a homograph so template-bound calls
+            -- (Resolve_Call_Stmt / Filter_And_Prefer_Interps) can resolve to it.
+            Enter_Decl
+              (S, Def,
+               Allow_Over => Rec.Is_Part_Of_Instance,
+               Check_Homo => not Rec.Is_Part_Of_Instance);
          end if;
          if Is_Func then
             Synthesize_Implicit_Neq (S, Decl);
          end if;
+      end if;
+
+      -- RM 8.6(17), 12.3: Within an instantiated generic subprogram body whose
+      -- instance name differs from the generic template name, make the template
+      -- name denote the instantiated body (current instance) in the enclosing
+      -- SK_Generic scope so recursive calls bind to the substituted profile.
+      if Rec.Is_Part_Of_Instance
+        and then Node_Valid (Def)
+        and then Node_Valid (Spec)
+        and then Node_Valid (First_Def_Name (Spec))
+        and then not Same_Name (Simple_Name (Def), Simple_Name (First_Def_Name (Spec)))
+      then
+         Enter_Decl (S, Def, Allow_Over => True, Check_Homo => False);
       end if;
 
       if not Pushed_Early then
@@ -4200,6 +5671,15 @@ package body A95_Sem.Decls is
       A95_Sem.Stmts.Analyze_Stmt_List (S, Rec.L4);
       A95_Sem.Stmts.Analyze_Handlers (S, Rec.L5);
       Save_Owner_Syms (S, Decl, Is_All => True);
+
+      -- RM 6.5(5): In Ada 95, a function body shall contain at least one return statement
+      if Is_Func and then not S.Subp_Stack.Is_Empty
+        and then not S.Subp_Stack.Last_Element.Has_Return
+      then
+         Sem_Error
+           (S, Decl,
+            "function body must contain at least one return statement (RM 6.5(5))");
+      end if;
 
       S.Subp_Stack.Delete_Last;
       Pop_Scope (S);
@@ -4481,25 +5961,40 @@ package body A95_Sem.Decls is
                         if Node_Valid (Rng) then
                            declare
                               RR : constant Node_Rec := Get_Node (Rng);
-                              Lo : constant Big_Int :=
-                                Require_Static_Int (S, RR.C1, "signed integer lower bound");
-                              Hi : constant Big_Int :=
-                                Require_Static_Int (S, RR.C2, "signed integer upper bound");
                            begin
-                              if not Fits_I64 (Lo) or else not Fits_I64 (Hi) then
+                              -- RM 3.5.4(3): signed_integer_type_definition requires
+                              -- `range static_simple_expression .. static_simple_expression`,
+                              -- never a range_attribute_reference like `A'Range`.
+                              if RR.Constraint_Kind = A_Range_Attribute_Reference
+                                or else not Node_Valid (RR.C1)
+                                or else not Node_Valid (RR.C2)
+                              then
                                  Sem_Error
                                    (S, Rng,
-                                    "signed integer range exceeds 64-bit bounds (RM 3.5.4)");
+                                    "signed integer type definition requires an explicit 'lo .. hi' range, not a range attribute (RM 3.5.4(3))");
+                              else
+                                 declare
+                                    Lo : constant Big_Int :=
+                                      Require_Static_Int (S, RR.C1, "signed integer lower bound");
+                                    Hi : constant Big_Int :=
+                                      Require_Static_Int (S, RR.C2, "signed integer upper bound");
+                                 begin
+                                    if not Fits_I64 (Lo) or else not Fits_I64 (Hi) then
+                                       Sem_Error
+                                         (S, Rng,
+                                          "signed integer range exceeds 64-bit bounds (RM 3.5.4)");
+                                    end if;
+                                    Info.Has_Static_Lo := True;
+                                    Info.Has_Static_Hi := True;
+                                    Info.Static_Lo     := Make_SV_Int (Lo);
+                                    Info.Static_Hi     := Make_SV_Int (Hi);
+                                 end;
                               end if;
-                              Info.Has_Static_Lo := True;
-                              Info.Has_Static_Hi := True;
-                              Info.Static_Lo     := Make_SV_Int (Lo);
-                              Info.Static_Hi     := Make_SV_Int (Hi);
-                              Put_Sem (S, Decl, Info);
                            end;
                         end if;
                         Rec.Is_Static_Subtype := True;
                         Set_Node (Decl, Rec);
+                        Put_Sem (S, Decl, Info);
                         Compute_Static_Bounds (S, Decl);
                         Need_Predef_Ops := True;
                      end;
@@ -4551,20 +6046,32 @@ package body A95_Sem.Decls is
                         if Node_Valid (VR.C2) then
                            declare
                               RR : constant Node_Rec := Get_Node (VR.C2);
-                              Lo : constant Univ_Real :=
-                                Require_Static_Real (S, RR.C1, "floating-point lower bound");
-                              Hi : constant Univ_Real :=
-                                Require_Static_Real (S, RR.C2, "floating-point upper bound");
                            begin
-                              Info.Has_Static_Lo := True;
-                              Info.Has_Static_Hi := True;
-                              Info.Static_Lo     := Make_SV_Real (Lo);
-                              Info.Static_Hi     := Make_SV_Real (Hi);
+                              if RR.Constraint_Kind = A_Range_Attribute_Reference
+                                or else not Node_Valid (RR.C1)
+                                or else not Node_Valid (RR.C2)
+                              then
+                                 Sem_Error
+                                   (S, VR.C2,
+                                    "floating-point range specification requires 'lo .. hi' bounds (RM 3.5.7(3))");
+                              else
+                                 declare
+                                    Lo : constant Univ_Real :=
+                                      Require_Static_Real (S, RR.C1, "floating-point lower bound");
+                                    Hi : constant Univ_Real :=
+                                      Require_Static_Real (S, RR.C2, "floating-point upper bound");
+                                 begin
+                                    Info.Has_Static_Lo := True;
+                                    Info.Has_Static_Hi := True;
+                                    Info.Static_Lo     := Make_SV_Real (Lo);
+                                    Info.Static_Hi     := Make_SV_Real (Hi);
+                                 end;
+                              end if;
                            end;
                         end if;
-                        Put_Sem (S, Decl, Info);
                         Rec.Is_Static_Subtype := True;
                         Set_Node (Decl, Rec);
+                        Put_Sem (S, Decl, Info);
                         Compute_Static_Bounds (S, Decl);
                         Need_Predef_Ops := True;
                      end;
@@ -4594,20 +6101,46 @@ package body A95_Sem.Decls is
                         else
                            declare
                               RR : constant Node_Rec := Get_Node (VR.C2);
-                              Lo : constant Univ_Real :=
-                                Require_Static_Real (S, RR.C1, "fixed-point lower bound");
-                              Hi : constant Univ_Real :=
-                                Require_Static_Real (S, RR.C2, "fixed-point upper bound");
                            begin
-                              Info.Has_Static_Lo := True;
-                              Info.Has_Static_Hi := True;
-                              Info.Static_Lo     := Make_SV_Real (Lo);
-                              Info.Static_Hi     := Make_SV_Real (Hi);
+                              if RR.Constraint_Kind = A_Range_Attribute_Reference
+                                or else not Node_Valid (RR.C1)
+                                or else not Node_Valid (RR.C2)
+                              then
+                                 Sem_Error
+                                   (S, VR.C2,
+                                    "ordinary fixed-point range specification requires 'lo .. hi' bounds (RM 3.5.9(4))");
+                              else
+                                 declare
+                                    Lo : constant Univ_Real :=
+                                      Require_Static_Real (S, RR.C1, "fixed-point lower bound");
+                                    Hi : constant Univ_Real :=
+                                      Require_Static_Real (S, RR.C2, "fixed-point upper bound");
+                                 begin
+                                    Info.Has_Static_Lo := True;
+                                    Info.Has_Static_Hi := True;
+                                    Info.Static_Lo     := Make_SV_Real (Lo);
+                                    Info.Static_Hi     := Make_SV_Real (Hi);
+                                    -- RM 3.5.9(8,13), 13.7(12): Range must fit within
+                                    -- System.Max_Mantissa (63) bits at the type's default small.
+                                    if Info.Has_Small and then Lo <= Hi then
+                                       declare
+                                          Limit : constant Univ_Real :=
+                                            From_Big_Int (From_I64 (2) ** 63) * Info.Small_Val;
+                                       begin
+                                          if Lo < (-Limit) or else Hi > Limit then
+                                             Sem_Error
+                                               (S, VR.C2,
+                                                "ordinary fixed-point type requires more than System.Max_Mantissa (63) bits (RM 3.5.9(8))");
+                                          end if;
+                                       end;
+                                    end if;
+                                 end;
+                              end if;
                            end;
                         end if;
-                        Put_Sem (S, Decl, Info);
                         Rec.Is_Static_Subtype := True;
                         Set_Node (Decl, Rec);
+                        Put_Sem (S, Decl, Info);
                         Compute_Static_Bounds (S, Decl);
                         Need_Predef_Ops := True;
                      end;
@@ -4750,13 +6283,34 @@ package body A95_Sem.Decls is
 
                   when A_Derived_Type_Definition | A_Derived_Record_Extension_Definition =>
                      declare
-                        Parent_T     : Node_Id := Nil_Node_Id;
-                        Is_Ext       : constant Boolean :=
+                        Parent_T        : Node_Id := Nil_Node_Id;
+                        Is_Ext          : constant Boolean :=
                           (VR.Type_Kind = A_Derived_Record_Extension_Definition);
-                        Has_Lim_Comp : Boolean := False;
+                        Has_Lim_Comp    : Boolean := False;
+                        Discs_Analyzed  : Boolean := False;
+                        Has_Known_Discs : constant Boolean :=
+                          Node_Valid (Rec.C1)
+                          and then Get_Node (Rec.C1).Def_Kind = A_Known_Discriminant_Part;
                      begin
+                        -- RM 3.7(9), 3.4(7): Known discriminants of a derived type are in scope
+                        -- within its parent_subtype_indication (e.g. `type T (D : M) is new P (D)`).
+                        if Has_Known_Discs then
+                           Analyze_Discriminants
+                             (S, Rec.C1,
+                              Is_Tagged_Type  => Is_Ext,
+                              Is_Limited_Type => True,
+                              Enter_In_Scope  => False);
+                           Discs_Analyzed := True;
+                           Push_Scope (S, SK_Record, Owner => Decl, Bump_Acc => False);
+                           Enter_Discriminants_In_Scope (S, Rec.C1);
+                        end if;
+
                         if Node_Valid (VR.C1) then
                            Parent_T := Resolve_Subtype_Indication (S, VR.C1);
+                        end if;
+
+                        if Has_Known_Discs then
+                           Pop_Scope (S);
                         end if;
 
                         if Node_Valid (Parent_T) then
@@ -4769,8 +6323,136 @@ package body A95_Sem.Decls is
                                 (S, VR.C1,
                                  "cannot derive from an incomplete type (RM 3.10.1)");
                            else
-                              -- RM 13.14(12,16): Derived type definition freezes parent subtype
-                              Freeze_Type (S, Parent_T, Decl);
+                              -- RM 13.14(15): Declaring a derived type does NOT freeze
+                              -- its parent subtype; freezing the derived type later freezes
+                              -- its parent (handled inside Freeze_Type).
+                              -- RM 7.3(5), 13.14(17): An untagged derived type cannot be
+                              -- derived from an uncompleted private type (or composite type
+                              -- containing one) before the private type's full declaration.
+                              if not Is_Ext then
+                                 declare
+                                    function Has_Uncompleted_Priv
+                                      (T : Node_Id; Depth : Natural) return Boolean
+                                    is
+                                       BT, FT : Node_Id;
+                                    begin
+                                       if not Node_Valid (T) or else Depth > 24 then
+                                          return False;
+                                       end if;
+                                       BT := Base_Type_Decl (T);
+                                       if not Node_Valid (BT) then
+                                          return False;
+                                       end if;
+                                       if Get_Node (BT).Decl_Kind in
+                                         A_Private_Type_Declaration | A_Private_Extension_Declaration
+                                         and then not Node_Valid (Get_Node (BT).Sem_Body)
+                                       then
+                                          return True;
+                                       end if;
+                                       FT := Full_Type_Decl (BT);
+                                       if not Node_Valid (FT) then
+                                          return False;
+                                       end if;
+                                       if Get_Node (FT).Decl_Kind in
+                                         A_Private_Type_Declaration | A_Private_Extension_Declaration
+                                         and then not Node_Valid (Get_Node (FT).Sem_Body)
+                                       then
+                                          return True;
+                                       end if;
+                                       if Is_Array (FT) then
+                                          return Has_Uncompleted_Priv (Array_Component_Type (FT), Depth + 1);
+                                       elsif Is_Record (FT) then
+                                          declare
+                                             function Slice_Has_Uncompleted
+                                               (Items : List_Slice) return Boolean
+                                             is
+                                             begin
+                                                for I in 1 .. List_Length (Items) loop
+                                                   declare
+                                                      Item : constant Node_Id := List_Item (Items, I);
+                                                   begin
+                                                      if Node_Valid (Item) then
+                                                         declare
+                                                            IR : constant Node_Rec := Get_Node (Item);
+                                                         begin
+                                                            if IR.Elem_Kind = A_Declaration
+                                                              and then IR.Decl_Kind = A_Component_Declaration
+                                                            then
+                                                               declare
+                                                                  CT : Node_Id := IR.Sem_Type;
+                                                               begin
+                                                                  if not Node_Valid (CT) and then Node_Valid (IR.C1) then
+                                                                     CT := Get_Node (IR.C1).Sem_Type;
+                                                                  end if;
+                                                                  if Has_Uncompleted_Priv (CT, Depth + 1) then
+                                                                     return True;
+                                                                  end if;
+                                                               end;
+                                                            elsif IR.Elem_Kind = A_Definition
+                                                              and then IR.Def_Kind = A_Variant_Part
+                                                            then
+                                                               for V in 1 .. List_Length (IR.L1) loop
+                                                                  declare
+                                                                     Var : constant Node_Id := List_Item (IR.L1, V);
+                                                                  begin
+                                                                     if Node_Valid (Var)
+                                                                       and then Slice_Has_Uncompleted (Get_Node (Var).L2)
+                                                                     then
+                                                                        return True;
+                                                                     end if;
+                                                                  end;
+                                                               end loop;
+                                                            end if;
+                                                         end;
+                                                      end if;
+                                                   end;
+                                                end loop;
+                                                return False;
+                                             end Slice_Has_Uncompleted;
+
+                                             Def_N : constant Node_Id := Get_Node (FT).C2;
+                                             Rec_N : Node_Id := Nil_Node_Id;
+                                          begin
+                                             if Node_Valid (Def_N) then
+                                                declare
+                                                   DR : constant Node_Rec := Get_Node (Def_N);
+                                                begin
+                                                   if DR.Type_Kind = A_Record_Type_Definition then
+                                                      Rec_N := DR.C1;
+                                                   elsif DR.Type_Kind = A_Derived_Record_Extension_Definition then
+                                                      if Node_Valid (DR.Sem_Type)
+                                                        and then Has_Uncompleted_Priv (DR.Sem_Type, Depth + 1)
+                                                      then
+                                                         return True;
+                                                      end if;
+                                                      Rec_N := DR.C2;
+                                                   elsif DR.Type_Kind = A_Derived_Type_Definition then
+                                                      if Node_Valid (DR.Sem_Type)
+                                                        and then Has_Uncompleted_Priv (DR.Sem_Type, Depth + 1)
+                                                      then
+                                                         return True;
+                                                      end if;
+                                                   end if;
+                                                end;
+                                             end if;
+                                             if Node_Valid (Rec_N)
+                                               and then Get_Node (Rec_N).Def_Kind = A_Record_Definition
+                                               and then Slice_Has_Uncompleted (Get_Node (Rec_N).L1)
+                                             then
+                                                return True;
+                                             end if;
+                                          end;
+                                       end if;
+                                       return False;
+                                    end Has_Uncompleted_Priv;
+                                 begin
+                                    if Has_Uncompleted_Priv (Parent_T, 0) then
+                                       Sem_Error
+                                         (S, VR.C1,
+                                          "cannot derive untagged type from uncompleted private type (RM 7.3(5), 13.14(17))");
+                                    end if;
+                                 end;
+                              end if;
                               if (Is_Ext or else Is_Tagged (Parent_T))
                                 and then S.Cur_Acc_Level > Get_Node (Base_Type_Decl (Parent_T)).Sem_Acc_Level
                               then
@@ -4783,6 +6465,234 @@ package body A95_Sem.Decls is
                            VR.Sem_Type       := Parent_T;
                            VR.Sem_Root_Type  := Rec.Sem_Root_Type;
                            Set_Node (View, VR);
+
+                           -- RM 3.7(14-16): Derived type with known_discriminant_part
+                           if Has_Known_Discs
+                             and then not Is_Scalar (Parent_T)
+                             and then not Is_Array (Parent_T)
+                             and then not Is_Access (Parent_T)
+                           then
+                              declare
+                                 Constr : constant Node_Id :=
+                                   (if Node_Valid (VR.C1)
+                                      and then Get_Node (VR.C1).Def_Kind = A_Subtype_Indication
+                                    then Get_Node (VR.C1).C2
+                                    else Nil_Node_Id);
+                                 New_Disc_Defs  : Node_Vecs.Vector;
+                                 New_Disc_Types : Node_Vecs.Vector;
+                                 Par_Disc_Defs  : Node_Vecs.Vector;
+                                 Par_Disc_Types : Node_Vecs.Vector;
+
+                                 function Scalar_Statically_Compatible
+                                   (Sub1, Sub2 : Node_Id) return Boolean
+                                 is
+                                    S1_Static, S2_Static : Boolean;
+                                 begin
+                                    if not Node_Valid (Sub1) or else not Node_Valid (Sub2) then
+                                       return True;
+                                    end if;
+                                    if Subtypes_Statically_Match (S, Sub1, Sub2) then
+                                       return True;
+                                    end if;
+                                    if not Is_Scalar (Sub1) or else not Is_Scalar (Sub2) then
+                                       return True;
+                                    end if;
+                                    if not Has_Sem (Sub1) or else not Get_Sem (S, Sub1).Has_Static_Lo then
+                                       Compute_Static_Bounds (S, Sub1);
+                                    end if;
+                                    if not Has_Sem (Sub2) or else not Get_Sem (S, Sub2).Has_Static_Lo then
+                                       Compute_Static_Bounds (S, Sub2);
+                                    end if;
+                                    S1_Static := Get_Node (Sub1).Is_Static_Subtype;
+                                    S2_Static := Get_Node (Sub2).Is_Static_Subtype;
+                                    if not S1_Static or else not S2_Static then
+                                       return False;
+                                    end if;
+                                    declare
+                                       I1 : constant Sem_Info_Rec := Get_Sem (S, Sub1);
+                                       I2 : constant Sem_Info_Rec := Get_Sem (S, Sub2);
+                                    begin
+                                       if not (I1.Has_Static_Lo and then I1.Has_Static_Hi
+                                               and then I2.Has_Static_Lo and then I2.Has_Static_Hi)
+                                       then
+                                          return False;
+                                       end if;
+                                       if I1.Static_Lo.Kind = SV_Int
+                                         and then I2.Static_Lo.Kind = SV_Int
+                                       then
+                                          if I1.Static_Lo.Int_Val > I1.Static_Hi.Int_Val then
+                                             return True; -- null range
+                                          end if;
+                                          return I1.Static_Lo.Int_Val >= I2.Static_Lo.Int_Val
+                                            and then I1.Static_Hi.Int_Val <= I2.Static_Hi.Int_Val;
+                                       elsif I1.Static_Lo.Kind = SV_Enum
+                                         and then I2.Static_Lo.Kind = SV_Enum
+                                       then
+                                          if I1.Static_Lo.Enum_Pos > I1.Static_Hi.Enum_Pos then
+                                             return True; -- null range
+                                          end if;
+                                          return I1.Static_Lo.Enum_Pos >= I2.Static_Lo.Enum_Pos
+                                            and then I1.Static_Hi.Enum_Pos <= I2.Static_Hi.Enum_Pos;
+                                       end if;
+                                       return True;
+                                    end;
+                                 end Scalar_Statically_Compatible;
+
+                                 -- Collect parent type's known discriminants
+                                 procedure Collect_Par_Discs (T_N : Node_Id) is
+                                    Cur : Node_Id := Full_Type_Decl (T_N);
+                                 begin
+                                    for Step in 1 .. 16 loop
+                                       exit when not Node_Valid (Cur);
+                                       declare
+                                          CR : constant Node_Rec := Get_Node (Cur);
+                                       begin
+                                          if Node_Valid (CR.C1)
+                                            and then Get_Node (CR.C1).Def_Kind = A_Known_Discriminant_Part
+                                          then
+                                             declare
+                                                DL : constant List_Slice := Get_Node (CR.C1).L1;
+                                             begin
+                                                for I in 1 .. List_Length (DL) loop
+                                                   declare
+                                                      DS : constant Node_Id := List_Item (DL, I);
+                                                      DT : constant Node_Id := Get_Node (DS).Sem_Type;
+                                                   begin
+                                                      for J in 1 .. List_Length (Get_Node (DS).L1) loop
+                                                         Par_Disc_Defs.Append (List_Item (Get_Node (DS).L1, J));
+                                                         Par_Disc_Types.Append (DT);
+                                                      end loop;
+                                                   end;
+                                                end loop;
+                                             end;
+                                             return;
+                                          end if;
+                                          if CR.Decl_Kind = An_Ordinary_Type_Declaration
+                                            and then Node_Valid (CR.C2)
+                                            and then Get_Node (CR.C2).Def_Kind = A_Type_Definition
+                                            and then Get_Node (CR.C2).Type_Kind in
+                                              A_Derived_Type_Definition | A_Derived_Record_Extension_Definition
+                                            and then Node_Valid (Get_Node (CR.C2).Sem_Type)
+                                          then
+                                             Cur := Full_Type_Decl (Get_Node (CR.C2).Sem_Type);
+                                          else
+                                             exit;
+                                          end if;
+                                       end;
+                                    end loop;
+                                 end Collect_Par_Discs;
+                              begin
+                                 -- Collect new type's known discriminants
+                                 declare
+                                    DL : constant List_Slice := Get_Node (Rec.C1).L1;
+                                 begin
+                                    for I in 1 .. List_Length (DL) loop
+                                       declare
+                                          DS : constant Node_Id := List_Item (DL, I);
+                                          DT : constant Node_Id := Get_Node (DS).Sem_Type;
+                                       begin
+                                          for J in 1 .. List_Length (Get_Node (DS).L1) loop
+                                             New_Disc_Defs.Append (List_Item (Get_Node (DS).L1, J));
+                                             New_Disc_Types.Append (DT);
+                                          end loop;
+                                       end;
+                                    end loop;
+                                 end;
+                                 Collect_Par_Discs (Parent_T);
+
+                                 -- RM 3.7(15): If parent subtype is unconstrained, must supply constraint
+                                 if not Node_Valid (Constr) and then Is_Unconstrained (Parent_T) then
+                                    Sem_Error
+                                      (S, Decl,
+                                       "parent subtype must be constrained for derived type with known discriminant part (RM 3.7(15))");
+                                 end if;
+
+                                 -- Check constraint usage & static compatibility (RM 3.7(14, 16))
+                                 declare
+                                    Num_ND : constant Natural := Natural (New_Disc_Defs.Length);
+                                    Used   : array (1 .. Num_ND) of Boolean := (others => False);
+                                    Pos_I  : Natural := 0;
+                                 begin
+                                    if Node_Valid (Constr)
+                                      and then Get_Node (Constr).Constraint_Kind = A_Discriminant_Constraint
+                                    then
+                                       declare
+                                          AL : constant List_Slice := Get_Node (Constr).L1;
+                                       begin
+                                          for I in 1 .. List_Length (AL) loop
+                                             declare
+                                                A_N  : constant Node_Id := List_Item (AL, I);
+                                                AR   : constant Node_Rec := Get_Node (A_N);
+                                                Val  : constant Node_Id := AR.C2;
+                                                New_Idx : Natural := 0;
+                                             begin
+                                                if Node_Valid (Val)
+                                                  and then Get_Node (Val).Elem_Kind = An_Expression
+                                                  and then Get_Node (Val).Expr_Kind = An_Identifier
+                                                  and then Node_Valid (Get_Node (Val).Sem_Def)
+                                                then
+                                                   for K in 1 .. Num_ND loop
+                                                      if New_Disc_Defs.Element (K) = Get_Node (Val).Sem_Def then
+                                                         New_Idx := K;
+                                                         Used (K) := True;
+                                                         exit;
+                                                      end if;
+                                                   end loop;
+                                                end if;
+
+                                                if List_Length (AR.L1) = 0 then
+                                                   Pos_I := Pos_I + 1;
+                                                   if New_Idx > 0
+                                                     and then Pos_I <= Natural (Par_Disc_Types.Length)
+                                                   then
+                                                      if not Scalar_Statically_Compatible
+                                                        (New_Disc_Types.Element (New_Idx),
+                                                         Par_Disc_Types.Element (Pos_I))
+                                                      then
+                                                         Sem_Error
+                                                           (S, Val,
+                                                            "discriminant subtype is not statically compatible with parent discriminant subtype (RM 3.7(14))");
+                                                      end if;
+                                                   end if;
+                                                elsif New_Idx > 0 then
+                                                   for J in 1 .. List_Length (AR.L1) loop
+                                                      declare
+                                                         Sel_L : constant Name_Id :=
+                                                           Intern_Lower (Name_Text (Simple_Name (List_Item (AR.L1, J))));
+                                                      begin
+                                                         for P in 1 .. Natural (Par_Disc_Defs.Length) loop
+                                                            if Intern_Lower (Name_Text (Simple_Name (Par_Disc_Defs.Element (P)))) = Sel_L then
+                                                               if not Scalar_Statically_Compatible
+                                                                 (New_Disc_Types.Element (New_Idx),
+                                                                  Par_Disc_Types.Element (P))
+                                                               then
+                                                                  Sem_Error
+                                                                    (S, Val,
+                                                                     "discriminant subtype is not statically compatible with parent discriminant subtype (RM 3.7(14))");
+                                                               end if;
+                                                               exit;
+                                                            end if;
+                                                         end loop;
+                                                      end;
+                                                   end loop;
+                                                end if;
+                                             end;
+                                          end loop;
+                                       end;
+                                    end if;
+
+                                    if not Is_Ext and then not Is_Tagged (Parent_T) then
+                                       for K in 1 .. Num_ND loop
+                                          if not Used (K) then
+                                             Sem_Error
+                                               (S, New_Disc_Defs.Element (K),
+                                                "discriminant of untagged derived type must be used to constrain a parent discriminant (RM 3.7(16))");
+                                          end if;
+                                       end loop;
+                                    end if;
+                                 end;
+                              end;
+                           end if;
                         end if;
 
                         if Is_Ext then
@@ -4790,6 +6700,44 @@ package body A95_Sem.Decls is
                               Sem_Error
                                 (S, VR.C1,
                                  "record extension requires a tagged parent type (RM 3.4(5))");
+                           end if;
+                           -- RM 3.9.1(3): Type extension in a generic body cannot extend
+                           -- a parent type declared outside that generic body.
+                           if S.In_Generic_Body and then Node_Valid (Parent_T) then
+                              declare
+                                 Par_B      : constant Node_Id := Base_Type_Decl (Parent_T);
+                                 Par_Owner  : constant Node_Id :=
+                                   (if Node_Valid (Par_B) then Get_Node (Par_B).Parent
+                                    else Nil_Node_Id);
+                                 Inside_Gen : Boolean := False;
+                              begin
+                                 for SI in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+                                    declare
+                                       Sc : constant Scope_Rec := S.Scopes.Element (SI);
+                                    begin
+                                       if Node_Valid (Sc.Owner_Node)
+                                         and then Sc.Owner_Node = Par_Owner
+                                       then
+                                          Inside_Gen := True;
+                                          exit;
+                                       end if;
+                                       -- Stop at the enclosing generic body boundary
+                                       if Node_Valid (Sc.Owner_Node)
+                                         and then Get_Node (Sc.Owner_Node).Elem_Kind = A_Declaration
+                                         and then Node_Valid (Get_Node (Sc.Owner_Node).Sem_Decl)
+                                         and then Get_Node (Get_Node (Sc.Owner_Node).Sem_Decl).Decl_Kind in
+                                           A_Generic_Declaration
+                                       then
+                                          exit;
+                                       end if;
+                                    end;
+                                 end loop;
+                                 if not Inside_Gen then
+                                    Sem_Error
+                                      (S, Decl,
+                                       "type extension in a generic body cannot extend a parent type declared outside that body (RM 3.9.1(3))");
+                                 end if;
+                              end;
                            end if;
                            Rec.Is_Tagged   := True;
                            Rec.Is_Abstract :=
@@ -4799,15 +6747,92 @@ package body A95_Sem.Decls is
                              or else (Node_Valid (Parent_T) and then Is_Limited_In_View (S, Parent_T));
                            Set_Node (Decl, Rec);
 
-                           Analyze_Discriminants
-                             (S, Rec.C1,
-                              Is_Tagged_Type  => True,
-                              Is_Limited_Type => Rec.Is_Limited,
-                              Enter_In_Scope  => False);
+                           if not Discs_Analyzed then
+                              Analyze_Discriminants
+                                (S, Rec.C1,
+                                 Is_Tagged_Type  => True,
+                                 Is_Limited_Type => Rec.Is_Limited,
+                                 Enter_In_Scope  => False);
+                           elsif not Rec.Is_Limited and then Has_Known_Discs then
+                              for DI in 1 .. List_Length (Get_Node (Rec.C1).L1) loop
+                                 declare
+                                    DS : constant Node_Id := List_Item (Get_Node (Rec.C1).L1, DI);
+                                 begin
+                                    if Node_Valid (DS)
+                                      and then Get_Node (DS).Trait_Kind = An_Access_Definition_Trait
+                                    then
+                                       Sem_Error
+                                         (S, DS,
+                                          "access discriminant is only allowed for a limited type (RM 3.7(9))");
+                                    end if;
+                                 end;
+                              end loop;
+                           end if;
 
                            Push_Scope (S, SK_Record, Owner => Decl, Bump_Acc => False);
                            if Node_Valid (Parent_T) then
-                              Open_Owner_Symbols (S, Full_Type_Decl (Parent_T), Include_Priv => True);
+                              -- RM 7.3(10): Only inherit components of Parent_T that are visible
+                              -- here (do NOT expose non-visible private extension components of
+                              -- another package, allowing the extension to declare components
+                              -- with the same name).
+                              -- RM 3.4(10), 3.7(18): If this record extension declares a new
+                              -- known discriminant part, parent discriminants are constrained
+                              -- and replaced rather than inherited.
+                              declare
+                                 Has_New_Discs : constant Boolean :=
+                                   Node_Valid (Rec.C1)
+                                   and then Get_Node (Rec.C1).Def_Kind = A_Known_Discriminant_Part;
+                                 Vis_Par : Node_Id := Parent_T;
+                              begin
+                                 -- Walk up if Parent_T is a private view whose private part is NOT visible here
+                                 if Is_Private_View (Parent_T) then
+                                    declare
+                                       PT_Pkg : constant Node_Id := Get_Node (Parent_T).Parent;
+                                    begin
+                                       if Can_See_Private_Part (S, PT_Pkg) then
+                                          Vis_Par := Full_Type_Decl (Parent_T);
+                                       else
+                                          Vis_Par := Parent_T;
+                                       end if;
+                                    end;
+                                 else
+                                    Vis_Par := Full_Type_Decl (Parent_T);
+                                 end if;
+                                 if Node_Valid (Vis_Par) then
+                                    Open_Owner_Symbols (S, Vis_Par, Include_Priv => False);
+                                    if Has_New_Discs then
+                                       -- Remove inherited discriminants replaced by new discriminant part
+                                       declare
+                                          Cur_Sc : Scope_Rec := S.Scopes.Last_Element;
+                                          New_Map : Name_Nodes_Maps.Map;
+                                          Pos     : Name_Nodes_Maps.Cursor := Cur_Sc.Decls.First;
+                                       begin
+                                          while Name_Nodes_Maps.Has_Element (Pos) loop
+                                             declare
+                                                K   : constant Name_Id := Name_Nodes_Maps.Key (Pos);
+                                                Vec : constant Node_Vecs.Vector :=
+                                                  Name_Nodes_Maps.Element (Pos);
+                                                Filtered_V : Node_Vecs.Vector;
+                                             begin
+                                                for D of Vec loop
+                                                   if Get_Node (Decl_Of_Def_Name (D)).Decl_Kind /=
+                                                     A_Discriminant_Specification
+                                                   then
+                                                      Filtered_V.Append (D);
+                                                   end if;
+                                                end loop;
+                                                if not Filtered_V.Is_Empty then
+                                                   New_Map.Insert (K, Filtered_V);
+                                                end if;
+                                             end;
+                                             Name_Nodes_Maps.Next (Pos);
+                                          end loop;
+                                          Cur_Sc.Decls := New_Map;
+                                          S.Scopes.Replace_Element (S.Scopes.Last_Index, Cur_Sc);
+                                       end;
+                                    end if;
+                                 end if;
+                              end;
                            end if;
                            Enter_Discriminants_In_Scope (S, Rec.C1);
                            if Node_Valid (VR.C2)
@@ -4859,15 +6884,48 @@ package body A95_Sem.Decls is
                                 (S, Full_Type_Decl (Parent_T), Decl, Copy_Priv => True);
                            end if;
                            Set_Node (Decl, Rec);
-                           Analyze_Discriminants
-                             (S, Rec.C1,
-                              Is_Tagged_Type  => False,
-                              Is_Limited_Type => Rec.Is_Limited,
-                              Enter_In_Scope  => False);
+                           if not Discs_Analyzed then
+                              Analyze_Discriminants
+                                (S, Rec.C1,
+                                 Is_Tagged_Type  => False,
+                                 Is_Limited_Type => Rec.Is_Limited,
+                                 Enter_In_Scope  => False);
+                           elsif not Rec.Is_Limited and then Has_Known_Discs then
+                              for DI in 1 .. List_Length (Get_Node (Rec.C1).L1) loop
+                                 declare
+                                    DS : constant Node_Id := List_Item (Get_Node (Rec.C1).L1, DI);
+                                 begin
+                                    if Node_Valid (DS)
+                                      and then Get_Node (DS).Trait_Kind = An_Access_Definition_Trait
+                                    then
+                                       Sem_Error
+                                         (S, DS,
+                                          "access discriminant is only allowed for a limited type (RM 3.7(9))");
+                                    end if;
+                                 end;
+                              end loop;
+                           end if;
                            Compute_Static_Bounds (S, Decl);
                         end if;
 
                         if Node_Valid (Parent_T) then
+                           -- If completing a private extension, pre-link partial <-> full view
+                           -- before Inherit_Primitives so it merges visible-part overrides cleanly.
+                           if Node_Valid (Prev_Decl)
+                             and then Get_Node (Prev_Decl).Decl_Kind =
+                               A_Private_Extension_Declaration
+                           then
+                              declare
+                                 PR_Link : Node_Rec := Get_Node (Prev_Decl);
+                              begin
+                                 PR_Link.Sem_Body := Decl;
+                                 Set_Node (Prev_Decl, PR_Link);
+                                 Rec := Get_Node (Decl);
+                                 Rec.Sem_Decl := Prev_Decl;
+                                 Set_Node (Decl, Rec);
+                              end;
+                           end if;
+
                            Inherit_Primitives (S, Decl, Parent_T);
                            -- Propagate Controlled / Limited_Controlled marker
                            if Is_Controlled_Type (S, Parent_T) then
@@ -5146,11 +7204,14 @@ package body A95_Sem.Decls is
       Rec : Node_Rec := Get_Node (Decl);
    begin
       -- Named numbers (RM 3.3.2)
+      -- RM 3.3.2(3-6): The static_expression is expected to be of ANY numeric type;
+      -- the named number denotes universal_integer if the expression has an integer
+      -- type, and universal_real if the expression has a real type.
       if Rec.Decl_Kind in An_Integer_Number_Declaration | A_Real_Number_Declaration then
          declare
-            Is_Int_Num : constant Boolean := (Rec.Decl_Kind = An_Integer_Number_Declaration);
-            Exp_T      : constant Node_Id :=
-              (if Is_Int_Num then S.Std.Univ_Int_Decl else S.Std.Univ_Real_Decl);
+            Expr_T     : Node_Id := Nil_Node_Id;
+            Is_Int_Num : Boolean := (Rec.Decl_Kind = An_Integer_Number_Declaration);
+            Num_T      : Node_Id := Nil_Node_Id;
             SV         : Static_Val;
             Info       : Sem_Info_Rec;
          begin
@@ -5159,25 +7220,39 @@ package body A95_Sem.Decls is
                return;
             end if;
 
-            declare
-               Ignored : constant Node_Id := Resolve_Expr (S, Rec.C2, Expected_T => Exp_T);
-               pragma Unreferenced (Ignored);
-            begin
-               null;
-            end;
+            Expr_T := Resolve_Expr (S, Rec.C2, Expected_T => Nil_Node_Id);
+            SV     := Eval_Static (S, Rec.C2);
 
-            SV := Eval_Static (S, Rec.C2);
-            if Is_Int_Num and then SV.Kind /= SV_Int then
+            if Node_Valid (Expr_T)
+              and then (Is_Integer (Expr_T) or else Is_Universal_Int (S, Expr_T))
+            then
+               Is_Int_Num    := True;
+               Rec.Decl_Kind := An_Integer_Number_Declaration;
+               Num_T         := S.Std.Univ_Int_Decl;
+               if SV.Kind /= SV_Int then
+                  Sem_Error
+                    (S, Rec.C2,
+                     "integer number declaration requires a static integer expression (RM 3.3.2)");
+               end if;
+            elsif Node_Valid (Expr_T)
+              and then (Is_Real (Expr_T) or else Is_Universal_Real (S, Expr_T))
+            then
+               Is_Int_Num    := False;
+               Rec.Decl_Kind := A_Real_Number_Declaration;
+               Num_T         := S.Std.Univ_Real_Decl;
+               if SV.Kind /= SV_Real then
+                  Sem_Error
+                    (S, Rec.C2,
+                     "real number declaration requires a static real expression (RM 3.3.2)");
+               end if;
+            else
+               Num_T := (if Is_Int_Num then S.Std.Univ_Int_Decl else S.Std.Univ_Real_Decl);
                Sem_Error
                  (S, Rec.C2,
-                  "integer number declaration requires a static integer expression (RM 3.3.2)");
-            elsif not Is_Int_Num and then SV.Kind /= SV_Real then
-               Sem_Error
-                 (S, Rec.C2,
-                  "real number declaration requires a static real expression (RM 3.3.2)");
+                  "number declaration requires a static numeric expression (RM 3.3.2)");
             end if;
 
-            Rec.Sem_Type       := Exp_T;
+            Rec.Sem_Type       := Num_T;
             Rec.Is_Constant    := True;
             Rec.Is_Static_Expr := (SV.Kind in SV_Int | SV_Real);
             Set_Node (Decl, Rec);
@@ -5191,7 +7266,7 @@ package body A95_Sem.Decls is
                   DN : constant Node_Id := List_Item (Rec.L1, I);
                   DR : Node_Rec := Get_Node (DN);
                begin
-                  DR.Sem_Type       := Exp_T;
+                  DR.Sem_Type       := Num_T;
                   DR.Sem_Decl       := Decl;
                   DR.Is_Constant    := True;
                   DR.Is_Static_Expr := Rec.Is_Static_Expr;
@@ -5235,6 +7310,8 @@ package body A95_Sem.Decls is
                   ATR.Is_Limited          := Lim_Arr;
                   ATR.Is_Part_Of_Implicit := True;
                   Set_Node (Anon_T, ATR);
+                  -- RM 3.3.1(9), 4.5.3(3): Anonymous array object types have predefined array ops
+                  Create_Predefined_Ops (S, Anon_T);
                   Obj_T := Anon_T;
                end;
             else
@@ -5293,7 +7370,7 @@ package body A95_Sem.Decls is
          -- RM 3.3.1(9): Object of indefinite subtype requires a constraint or initializer
          if not Is_Def_C
            and then Node_Valid (Obj_T)
-           and then Is_Indefinite (Obj_T)
+           and then Is_Indefinite_In_View (S, Obj_T)
            and then not Has_Inline_Constr
            and then not Node_Valid (Rec.C2)
          then
@@ -5656,8 +7733,6 @@ package body A95_Sem.Decls is
 
                      Enter_Decl (S, CI_Def, Allow_Over => True, Check_Homo => False);
                   end;
-               elsif not Already_In_Current_Scope (S, Spec_Def) then
-                  Enter_Decl (S, Spec_Def, Allow_Over => True, Check_Homo => False);
                end if;
             end if;
          end;
@@ -6535,40 +8610,147 @@ package body A95_Sem.Decls is
                                     end;
                                  end loop;
                               end;
-                           elsif EK in A_Selected_Component | An_Indexed_Component then
+                           elsif EK = An_Explicit_Dereference then
+                              -- RM 8.5.4(3): Subprogram renaming an explicit dereference of an
+                              -- access-to-subprogram value (e.g. `renames G_Pointer.all;`).
                               declare
-                                 Ignored : constant Node_Id :=
-                                   Resolve_Name (S, Rec.C2, Allow_Subp => True);
-                                 pragma Unreferenced (Ignored);
-                                 Cand_T  : constant Node_Id := Get_Node (Rec.C2).Sem_Decl;
+                                 DR    : Node_Rec := Get_Node (Rec.C2);
+                                 Pfx_T : constant Node_Id := Resolve_Expr (S, DR.C1);
                               begin
-                                 if Node_Valid (Cand_T) then
-                                    declare
-                                       CK : constant Declaration_Kinds := Get_Node (Cand_T).Decl_Kind;
-                                    begin
-                                       if ((not Is_Func
-                                            and then CK in A_Procedure_Declaration |
-                                                           A_Procedure_Body_Declaration |
-                                                           A_Procedure_Renaming_Declaration |
-                                                           A_Procedure_Instantiation |
-                                                           A_Formal_Procedure_Declaration |
-                                                           An_Entry_Declaration
-                                            and then (CK /= An_Entry_Declaration
-                                                      or else not Node_Valid (Get_Node (Cand_T).C1)))
-                                           or else (Is_Func
-                                                    and then CK in A_Function_Declaration |
-                                                                   A_Function_Body_Declaration |
-                                                                   A_Function_Renaming_Declaration |
-                                                                   A_Function_Instantiation |
-                                                                   A_Formal_Function_Declaration))
-                                         and then Profiles_Conform (S, Decl, Cand_T, Req_Conf)
-                                       then
-                                          Target := Cand_T;
-                                          T_Def  := Get_Node (Rec.C2).Sem_Def;
-                                       end if;
-                                    end;
+                                 if Node_Valid (Pfx_T) and then Is_Access_To_Subprogram (Pfx_T)
+                                   and then Profiles_Conform (S, Decl, Pfx_T, Req_Conf)
+                                 then
+                                    DR.Sem_Type := Pfx_T;
+                                    DR.Sem_Decl := Pfx_T;
+                                    Set_Node (Rec.C2, DR);
+                                    Target := Pfx_T;
+                                    T_Def  := First_Def_Name (Pfx_T);
                                  end if;
                               end;
+                           elsif EK in A_Selected_Component | An_Indexed_Component then
+                              -- RM 8.5.4(3), 8.6(20): If prefix of `P.E` is an overloaded
+                              -- parameterless function returning task/protected types, search
+                              -- all overloads of P for a conforming entry/subprogram E first.
+                              if EK = A_Selected_Component
+                                and then Node_Valid (Get_Node (Rec.C2).C1)
+                                and then Node_Valid (Get_Node (Rec.C2).C2)
+                              then
+                                 declare
+                                    SR      : constant Node_Rec := Get_Node (Rec.C2);
+                                    Sel_Key : constant Name_Id :=
+                                      Intern_Lower (Name_Text (Get_Node (SR.C2).Name));
+                                    P_Cands : constant Node_Vecs.Vector :=
+                                      Resolve_Name_Candidates (S, SR.C1);
+                                 begin
+                                    if Sel_Key /= Nil_Name_Id and then Natural (P_Cands.Length) > 1 then
+                                       for PC of P_Cands loop
+                                          declare
+                                             PD : constant Node_Id := Decl_Of_Def_Name (PC);
+                                             RT : Node_Id := Nil_Node_Id;
+                                          begin
+                                             if Node_Valid (PD)
+                                               and then Get_Node (PD).Decl_Kind in
+                                                   A_Function_Declaration
+                                                 | A_Function_Body_Declaration
+                                                 | A_Function_Renaming_Declaration
+                                                 | A_Function_Instantiation
+                                                 | A_Formal_Function_Declaration
+                                               and then List_Length (Get_Node (PD).L2) = 0
+                                             then
+                                                RT := Get_Node (PD).Sem_Type;
+                                                if Node_Valid (RT) and then Is_Access_To_Object (RT) then
+                                                   RT := Designated_Type (RT);
+                                                end if;
+                                                if Node_Valid (RT) then
+                                                   declare
+                                                      FT : constant Node_Id := Full_Type_Decl (RT);
+                                                      Ms : constant Node_Vecs.Vector :=
+                                                        Lookup_Selected (S, FT, Sel_Key, Include_Priv => False);
+                                                   begin
+                                                      for M of Ms loop
+                                                         declare
+                                                            MD : constant Node_Id := Decl_Of_Def_Name (M);
+                                                            MK : constant Declaration_Kinds :=
+                                                              (if Node_Valid (MD) then Get_Node (MD).Decl_Kind
+                                                               else Not_A_Declaration);
+                                                         begin
+                                                            if Node_Valid (MD)
+                                                              and then ((not Is_Func
+                                                                         and then MK in A_Procedure_Declaration |
+                                                                                        A_Procedure_Body_Declaration |
+                                                                                        A_Procedure_Renaming_Declaration |
+                                                                                        An_Entry_Declaration
+                                                                         and then (MK /= An_Entry_Declaration
+                                                                                   or else not Node_Valid (Get_Node (MD).C1)))
+                                                                        or else (Is_Func
+                                                                                 and then MK in A_Function_Declaration |
+                                                                                                A_Function_Body_Declaration |
+                                                                                                A_Function_Renaming_Declaration))
+                                                              and then Profiles_Conform (S, Decl, MD, Req_Conf)
+                                                            then
+                                                               declare
+                                                                  PR  : Node_Rec := Get_Node (SR.C1);
+                                                                  S2R : Node_Rec := Get_Node (SR.C2);
+                                                               begin
+                                                                  PR.Sem_Def  := PC;
+                                                                  PR.Sem_Decl := PD;
+                                                                  PR.Sem_Type := Get_Node (PD).Sem_Type;
+                                                                  Set_Node (SR.C1, PR);
+                                                                  S2R.Sem_Def  := M;
+                                                                  S2R.Sem_Decl := MD;
+                                                                  Set_Node (SR.C2, S2R);
+                                                               end;
+                                                               Target := MD;
+                                                               T_Def  := M;
+                                                               exit;
+                                                            end if;
+                                                         end;
+                                                      end loop;
+                                                   end;
+                                                end if;
+                                             end if;
+                                             exit when Node_Valid (Target);
+                                          end;
+                                       end loop;
+                                    end if;
+                                 end;
+                              end if;
+
+                              if not Node_Valid (Target) then
+                                 declare
+                                    Ignored : constant Node_Id :=
+                                      Resolve_Name (S, Rec.C2, Allow_Subp => True);
+                                    pragma Unreferenced (Ignored);
+                                    Cand_T  : constant Node_Id := Get_Node (Rec.C2).Sem_Decl;
+                                 begin
+                                    if Node_Valid (Cand_T) then
+                                       declare
+                                          CK : constant Declaration_Kinds := Get_Node (Cand_T).Decl_Kind;
+                                       begin
+                                          if ((not Is_Func
+                                               and then CK in A_Procedure_Declaration |
+                                                              A_Procedure_Body_Declaration |
+                                                              A_Procedure_Renaming_Declaration |
+                                                              A_Procedure_Instantiation |
+                                                              A_Formal_Procedure_Declaration |
+                                                              An_Entry_Declaration
+                                               and then (CK /= An_Entry_Declaration
+                                                         or else not Node_Valid (Get_Node (Cand_T).C1)))
+                                              or else (Is_Func
+                                                       and then CK in A_Function_Declaration |
+                                                                      A_Function_Body_Declaration |
+                                                                      A_Function_Renaming_Declaration |
+                                                                      A_Function_Instantiation |
+                                                                      A_Formal_Function_Declaration))
+                                            and then Profiles_Conform (S, Decl, Cand_T, Req_Conf)
+                                          then
+                                             Target := Cand_T;
+                                             T_Def  := Get_Node (Rec.C2).Sem_Def;
+                                          end if;
+                                       end;
+                                    end if;
+                                 end;
+                              end if;
                            end if;
                         end;
                      end if;
@@ -6603,6 +8785,110 @@ package body A95_Sem.Decls is
                         Rec.Sem_Extra := Target;
                         Rec.Sem_Decl  := (if Node_Valid (Spec) then Spec else Nil_Node_Id);
                         Set_Node (Decl, Rec);
+
+                        -- RM 4.3.3(11), 8.5.4(7): For a default expression of a parameter in a
+                        -- subprogram renaming, the applicable index constraint of an array
+                        -- aggregate with 'others' comes from the RENAMED subprogram's formal
+                        -- parameter subtype (not the renaming's own nominal subtype mark).
+                        declare
+                           function Agg_Has_Others (E : Node_Id) return Boolean is
+                              ER : Node_Rec;
+                           begin
+                              if not Node_Valid (E) then
+                                 return False;
+                              end if;
+                              ER := Get_Node (E);
+                              if ER.Elem_Kind /= An_Expression then
+                                 return False;
+                              end if;
+                              if ER.Expr_Kind = A_Parenthesized_Expression then
+                                 return Agg_Has_Others (ER.C1);
+                              end if;
+                              if ER.Expr_Kind in
+                                A_Positional_Array_Aggregate | A_Named_Array_Aggregate
+                              then
+                                 for AI in 1 .. List_Length (ER.L1) loop
+                                    declare
+                                       Assoc : constant Node_Id := List_Item (ER.L1, AI);
+                                    begin
+                                       if Node_Valid (Assoc) then
+                                          for CI in 1 .. List_Length (Get_Node (Assoc).L1) loop
+                                             declare
+                                                Ch : constant Node_Id :=
+                                                  List_Item (Get_Node (Assoc).L1, CI);
+                                             begin
+                                                if Node_Valid (Ch)
+                                                  and then Get_Node (Ch).Def_Kind = An_Others_Choice
+                                                then
+                                                   return True;
+                                                end if;
+                                             end;
+                                          end loop;
+                                       end if;
+                                    end;
+                                 end loop;
+                              end if;
+                              return False;
+                           end Agg_Has_Others;
+
+                           T_Subp   : Node_Id := Target;
+                           T_Params : Node_Vecs.Vector;
+                           R_Idx    : Natural := 0;
+                        begin
+                           if Node_Valid (T_Subp)
+                             and then Get_Node (T_Subp).Decl_Kind in
+                               A_Procedure_Instantiation | A_Function_Instantiation
+                             and then Node_Valid (Get_Node (T_Subp).Sem_Decl)
+                           then
+                              T_Subp := Get_Node (T_Subp).Sem_Decl;
+                           end if;
+                           if Node_Valid (T_Subp) and then Get_Node (T_Subp).Elem_Kind = A_Declaration then
+                              declare
+                                 TL : constant List_Slice := Get_Node (T_Subp).L2;
+                              begin
+                                 for TI in 1 .. List_Length (TL) loop
+                                    declare
+                                       TP  : constant Node_Id := List_Item (TL, TI);
+                                       CNT : constant Natural :=
+                                         (if Node_Valid (TP) then Natural'Max (1, List_Length (Get_Node (TP).L1))
+                                          else 0);
+                                    begin
+                                       for K in 1 .. CNT loop
+                                          T_Params.Append (Get_Node (TP).Sem_Type);
+                                       end loop;
+                                    end;
+                                 end loop;
+                              end;
+                           end if;
+
+                           for RI in 1 .. List_Length (Rec.L2) loop
+                              declare
+                                 RP  : constant Node_Id := List_Item (Rec.L2, RI);
+                                 RPR : Node_Rec;
+                                 CNT : Natural;
+                              begin
+                                 if Node_Valid (RP) then
+                                    RPR := Get_Node (RP);
+                                    CNT := Natural'Max (1, List_Length (RPR.L1));
+                                    for K in 1 .. CNT loop
+                                       R_Idx := R_Idx + 1;
+                                       if Node_Valid (RPR.C2)
+                                         and then Agg_Has_Others (RPR.C2)
+                                         and then R_Idx <= Natural (T_Params.Length)
+                                         and then Node_Valid (T_Params.Element (R_Idx))
+                                         and then Is_Array (T_Params.Element (R_Idx))
+                                         and then Is_Unconstrained (T_Params.Element (R_Idx))
+                                       then
+                                          Sem_Error
+                                            (S, RPR.C2,
+                                             "'others' choice in parameter default of subprogram renaming requires constrained target parameter subtype (RM 4.3.3(11), 8.5.4(7))");
+                                          exit;
+                                       end if;
+                                    end loop;
+                                 end if;
+                              end;
+                           end loop;
+                        end;
                      end if;
                   end;
                elsif Node_Valid (Spec) then
@@ -6641,8 +8927,11 @@ package body A95_Sem.Decls is
                   if Node_Valid (Def) and then not Already_In_Current_Scope (S, Def) then
                      Enter_Decl (S, Def, Allow_Over => False, Check_Homo => True);
                   end if;
-                  if Current_Scope_Kind (S) in SK_Package_Vis | SK_Package_Priv then
+                  if In_Package_Spec_Scope (S) then
                      Register_Primitive_Op (S, Decl);
+                  end if;
+                  if Is_Func then
+                     Synthesize_Implicit_Neq (S, Decl);
                   end if;
                end if;
             end;
@@ -6688,6 +8977,86 @@ package body A95_Sem.Decls is
                      end;
                   end loop;
 
+                  -- RM 10.1.1(18-19), 8.5.5(4): A generic child of a generic package may
+                  -- only be renamed within the declarative region of its parent generic
+                  -- (or via an instance / formal package of that parent).
+                  if Node_Valid (Targ) then
+                     declare
+                        Real_T : Node_Id := Targ;
+                     begin
+                        for Step in 1 .. 16 loop
+                           exit when not Node_Valid (Real_T);
+                           if Get_Node (Real_T).Decl_Kind in
+                             A_Generic_Package_Renaming_Declaration
+                             | A_Generic_Procedure_Renaming_Declaration
+                             | A_Generic_Function_Renaming_Declaration
+                             and then Node_Valid (Get_Node (Real_T).Sem_Decl)
+                           then
+                              Real_T := Get_Node (Real_T).Sem_Decl;
+                           else
+                              exit;
+                           end if;
+                        end loop;
+                        if Node_Valid (Real_T) and then Unit_Valid (Get_Node (Real_T).Unit) then
+                           declare
+                              Par_U : constant Unit_Id := Get_Unit (Get_Node (Real_T).Unit).Parent_Unit;
+                              Par_D : constant Node_Id :=
+                                (if Unit_Valid (Par_U) then Get_Unit (Par_U).Unit_Decl else Nil_Node_Id);
+                           begin
+                              if Node_Valid (Par_D)
+                                and then Get_Node (Par_D).Decl_Kind = A_Generic_Package_Declaration
+                              then
+                                 declare
+                                    In_Par_Or_Inst : Boolean := False;
+                                 begin
+                                    -- Check if prefix in Rec.C2 is an instance or formal package
+                                    if Get_Node (Rec.C2).Expr_Kind = A_Selected_Component
+                                      and then Node_Valid (Get_Node (Rec.C2).C1)
+                                    then
+                                       for PC of Resolve_Name_Candidates (S, Get_Node (Rec.C2).C1) loop
+                                          declare
+                                             PD : constant Node_Id := Decl_Of_Def_Name (PC);
+                                          begin
+                                             if Node_Valid (PD)
+                                               and then Get_Node (PD).Decl_Kind in
+                                                 A_Package_Instantiation
+                                                 | A_Formal_Package_Declaration
+                                                 | A_Formal_Package_Declaration_With_Box
+                                                 | A_Package_Renaming_Declaration
+                                             then
+                                                In_Par_Or_Inst := True;
+                                                exit;
+                                             end if;
+                                          end;
+                                       end loop;
+                                    end if;
+                                    if not In_Par_Or_Inst then
+                                       for SI in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+                                          declare
+                                             Own : constant Node_Id := S.Scopes.Element (SI).Owner_Node;
+                                          begin
+                                             if Node_Valid (Own)
+                                               and then (Own = Par_D
+                                                         or else Get_Node (Own).Sem_Decl = Par_D)
+                                             then
+                                                In_Par_Or_Inst := True;
+                                                exit;
+                                             end if;
+                                          end;
+                                       end loop;
+                                    end if;
+                                    if not In_Par_Or_Inst then
+                                       Sem_Error
+                                         (S, Rec.C2,
+                                          "generic child of generic package can only be renamed within its parent generic or via an instance of it (RM 10.1.1(18))");
+                                    end if;
+                                 end;
+                              end if;
+                           end;
+                        end if;
+                     end;
+                  end if;
+
                   if not Node_Valid (Targ) then
                      Sem_Error
                        (S, Rec.C2,
@@ -6715,21 +9084,70 @@ package body A95_Sem.Decls is
         (Name_Node : Node_Id;
          Ent_Def   : out Node_Id) return Node_Id
       is
-         Cands : Node_Vecs.Vector;
+         Cands     : Node_Vecs.Vector;
+         Lookup_N  : Node_Id := Name_Node;
+         Cur_Scope : Scope_Rec;
       begin
          Ent_Def := Nil_Node_Id;
-         if not Node_Valid (Name_Node) then
+         if not Node_Valid (Name_Node) or else S.Scopes.Is_Empty then
             return Nil_Node_Id;
          end if;
-         Cands := Lookup_Current_Scope (S, Simple_Name (Name_Node));
-         if Cands.Is_Empty then
-            Cands := Resolve_Name_Candidates (S, Name_Node);
+
+         -- RM 13.1(2): local_name in a representation clause must be a direct_name
+         -- (or direct_name'Class for stream attributes), never an expanded name P.X.
+         if Get_Node (Name_Node).Elem_Kind = An_Expression
+           and then Get_Node (Name_Node).Expr_Kind = A_Selected_Component
+         then
+            Sem_Error
+              (S, Name_Node,
+               "representation clause requires a direct local name, not an expanded name (RM 13.1(2))");
+            return Nil_Node_Id;
          end if;
+
+         if Get_Node (Name_Node).Elem_Kind = An_Expression
+           and then Get_Node (Name_Node).Expr_Kind = An_Attribute_Reference
+           and then Get_Node (Name_Node).Attr_Kind = A_Class_Attribute
+           and then Node_Valid (Get_Node (Name_Node).C1)
+         then
+            Lookup_N := Get_Node (Name_Node).C1;
+            if Get_Node (Lookup_N).Expr_Kind = A_Selected_Component then
+               Sem_Error
+                 (S, Name_Node,
+                  "representation clause requires a direct local name, not an expanded name (RM 13.1(2))");
+               return Nil_Node_Id;
+            end if;
+         end if;
+
+         -- RM 13.1(6): Entity must be declared in the immediately enclosing
+         -- declarative_part, package_specification, task_definition, or protected_definition.
+         Cur_Scope := S.Scopes.Last_Element;
+         Cands := Lookup_Current_Scope (S, Simple_Name (Lookup_N));
+
+         -- Package visible and private parts are the same package_specification (RM 13.1(6))
+         if Cands.Is_Empty
+           and then Cur_Scope.Kind = SK_Package_Priv
+           and then S.Scopes.Last_Index > S.Scopes.First_Index
+         then
+            declare
+               Vis_Sc : constant Scope_Rec := S.Scopes.Element (S.Scopes.Last_Index - 1);
+               VPos   : Name_Nodes_Maps.Cursor;
+            begin
+               if Vis_Sc.Kind = SK_Package_Vis
+                 and then Vis_Sc.Owner_Node = Cur_Scope.Owner_Node
+               then
+                  VPos := Vis_Sc.Decls.Find (Intern_Lower (Name_Text (Simple_Name (Lookup_N))));
+                  if Name_Nodes_Maps.Has_Element (VPos) then
+                     Cands := Name_Nodes_Maps.Element (VPos);
+                  end if;
+               end if;
+            end;
+         end if;
+
          if Cands.Is_Empty then
             Sem_Error
               (S, Name_Node,
-               "entity '" & Name_Text (Simple_Name (Name_Node))
-               & "' not found for representation clause (RM 13.1)");
+               "entity '" & Name_Text (Simple_Name (Lookup_N))
+               & "' must be declared in the same declarative part or specification for representation clause (RM 13.1(6))");
             return Nil_Node_Id;
          end if;
          declare
@@ -6737,6 +9155,33 @@ package body A95_Sem.Decls is
             Decl : constant Node_Id := Decl_Of_Def_Name (Def);
             NR   : Node_Rec := Get_Node (Name_Node);
          begin
+            -- RM 13.1(6), J.7.1(2): Inside a task body (or package body), a rep clause
+            -- cannot apply to an entry/entity declared in the corresponding specification.
+            if Node_Valid (Decl) then
+               if Cur_Scope.Kind = SK_Task
+                 and then Get_Node (Decl).Decl_Kind = An_Entry_Declaration
+                 and then Node_Valid (Rec.Parent)
+                 and then Get_Node (Rec.Parent).Elem_Kind = A_Declaration
+                 and then Get_Node (Rec.Parent).Decl_Kind = A_Task_Body_Declaration
+               then
+                  Sem_Error
+                    (S, Clause,
+                     "address clause for an entry cannot appear in a task body (RM 13.1(6), J.7.1(2))");
+                  return Nil_Node_Id;
+               elsif Cur_Scope.Kind = SK_Package_Body
+                 and then Node_Valid (Cur_Scope.Owner_Node)
+                 and then Get_Node (Decl).Parent /= Cur_Scope.Owner_Node
+                 and then not (Get_Node (Decl).Decl_Kind = An_Incomplete_Type_Declaration
+                               and then Node_Valid (Get_Node (Decl).Sem_Body)
+                               and then Get_Node (Get_Node (Decl).Sem_Body).Parent = Cur_Scope.Owner_Node)
+               then
+                  Sem_Error
+                    (S, Clause,
+                     "representation clause for entity declared in package specification cannot appear in package body (RM 13.1(6))");
+                  return Nil_Node_Id;
+               end if;
+            end if;
+
             NR.Sem_Def  := Def;
             NR.Sem_Decl := Decl;
             Set_Node (Name_Node, NR);
@@ -7040,13 +9485,23 @@ package body A95_Sem.Decls is
                   if not Check_Type_Rep_Legality (Ent_Decl, Is_Type_Related => True) then
                      return;
                   end if;
+                  if Def_Info.Has_Small then
+                     Sem_Error
+                       (S, Clause,
+                        "duplicate 'Small representation clause (RM 13.1(10))");
+                  end if;
                   if not Is_Fixed_Point (Ent_Decl) then
                      Sem_Error (S, AR.C1, "'Small applies only to fixed-point types (RM 13.3)");
                   else
                      declare
                         R : constant Univ_Real := Require_Static_Real (S, Rec.C2, "'Small");
                      begin
-                        if R <= Real_Zero then
+                        -- RM 13.14(4): Expression in rep clause freezes referenced types first
+                        if Is_Entity_Frozen (Ent_Decl, Ent_Def) then
+                           Sem_Error
+                             (S, Clause,
+                              "representation clause expression freezes the type it specifies (RM 13.14(4))");
+                        elsif R <= Real_Zero then
                            Sem_Error (S, Rec.C2, "'Small must be positive (RM 13.3)");
                         elsif Info.Has_Delta and then R > Info.Delta_Val then
                            Sem_Error (S, Rec.C2, "'Small cannot exceed type's delta (RM 13.3(51))");
@@ -7072,10 +9527,31 @@ package body A95_Sem.Decls is
                        (S, Clause,
                         "duplicate 'Storage_Size representation clause (RM 13.1(10))");
                   end if;
+                  -- RM 13.3(61): 'Storage_Size cannot be specified for a derived access type
+                  if Is_Access (Ent_Decl) then
+                     declare
+                        FT : constant Node_Id := Full_Type_Decl (Ent_Decl);
+                     begin
+                        if Node_Valid (FT) and then Node_Valid (Get_Node (FT).C2)
+                          and then Get_Node (Get_Node (FT).C2).Type_Kind = A_Derived_Type_Definition
+                        then
+                           Sem_Error
+                             (S, Clause,
+                              "'Storage_Size cannot be specified for a derived access type (RM 13.3(61))");
+                        end if;
+                     end;
+                  end if;
                   declare
-                     T : constant Node_Id := Resolve_Expr (S, Rec.C2);
+                     T : constant Node_Id :=
+                       Resolve_Expr
+                         (S, Rec.C2,
+                          Expected_T => S.Std.Root_Int_Decl,
+                          Any_Class  => True);
                   begin
-                     if Node_Valid (T) and then not Is_Integer (T) then
+                     if Node_Valid (T)
+                       and then not Is_Integer (T)
+                       and then not Is_Universal_Int (S, T)
+                     then
                         Sem_Error (S, Rec.C2, "'Storage_Size expression must be an integer type");
                      end if;
                      Info.Has_Storage_Sz      := True;
@@ -7128,14 +9604,107 @@ package body A95_Sem.Decls is
                elsif Attr_Name = "read" or else Attr_Name = "write"
                  or else Attr_Name = "input" or else Attr_Name = "output"
                then
+                  -- RM 13.13.2(36): Disambiguate overloaded stream subprograms by profile
+                  -- (for Read/Write/Output: 2nd param matches Ent_Decl; for Input: return type matches).
                   declare
-                     Ignored : constant Node_Id :=
-                       Resolve_Name (S, Rec.C2, Allow_Subp => True);
-                     pragma Unreferenced (Ignored);
-                     Subp : Node_Id := Get_Node (Rec.C2).Sem_Decl;
+                     Cands     : constant Node_Vecs.Vector :=
+                       Resolve_Name_Candidates (S, Rec.C2);
+                     Win_Def   : Node_Id := Nil_Node_Id;
+                     Subp      : Node_Id := Nil_Node_Id;
+                     Want_Func : constant Boolean := (Attr_Name = "input");
+                     Target_B  : constant Node_Id := Base_Type_Decl (Ent_Decl);
                   begin
-                     if not Node_Valid (Subp) and then Node_Valid (Get_Node (Rec.C2).Sem_Def) then
-                        Subp := Decl_Of_Def_Name (Get_Node (Rec.C2).Sem_Def);
+                     for C of Cands loop
+                        declare
+                           CD : constant Node_Id := Decl_Of_Def_Name (C);
+                        begin
+                           if Node_Valid (CD) then
+                              declare
+                                 CDR : constant Node_Rec := Get_Node (CD);
+                              begin
+                                 if Want_Func
+                                   and then CDR.Decl_Kind in
+                                     A_Function_Declaration | A_Function_Body_Declaration
+                                     | A_Function_Renaming_Declaration | A_Function_Instantiation
+                                 then
+                                    declare
+                                       RT : constant Node_Id :=
+                                         (if CDR.Decl_Kind = A_Function_Instantiation
+                                            and then Node_Valid (CDR.Sem_Decl)
+                                          then Get_Node (CDR.Sem_Decl).Sem_Type
+                                          else CDR.Sem_Type);
+                                    begin
+                                       if Node_Valid (RT)
+                                         and then Base_Type_Decl (RT) = Target_B
+                                       then
+                                          Win_Def := C;
+                                          Subp    := CD;
+                                          exit;
+                                       end if;
+                                    end;
+                                 elsif not Want_Func
+                                   and then CDR.Decl_Kind in
+                                     A_Procedure_Declaration | A_Procedure_Body_Declaration
+                                     | A_Procedure_Renaming_Declaration | A_Procedure_Instantiation
+                                 then
+                                    declare
+                                       PL : constant List_Slice :=
+                                         (if CDR.Decl_Kind = A_Procedure_Instantiation
+                                            and then Node_Valid (CDR.Sem_Decl)
+                                          then Get_Node (CDR.Sem_Decl).L2
+                                          else CDR.L2);
+                                       P_Cnt : Natural := 0;
+                                       P2_T  : Node_Id := Nil_Node_Id;
+                                    begin
+                                       for PI in 1 .. List_Length (PL) loop
+                                          declare
+                                             PN : constant Node_Id := List_Item (PL, PI);
+                                             N_Cnt : constant Natural :=
+                                               Natural'Max (1, List_Length (Get_Node (PN).L1));
+                                          begin
+                                             for PJ in 1 .. N_Cnt loop
+                                                P_Cnt := P_Cnt + 1;
+                                                if P_Cnt = 2 then
+                                                   P2_T := Get_Node (PN).Sem_Type;
+                                                end if;
+                                             end loop;
+                                          end;
+                                       end loop;
+                                       if P_Cnt = 2 and then Node_Valid (P2_T)
+                                         and then Base_Type_Decl (P2_T) = Target_B
+                                       then
+                                          Win_Def := C;
+                                          Subp    := CD;
+                                          exit;
+                                       end if;
+                                    end;
+                                 end if;
+                              end;
+                           end if;
+                        end;
+                     end loop;
+
+                     if Node_Valid (Subp) then
+                        declare
+                           CR2 : Node_Rec := Get_Node (Rec.C2);
+                        begin
+                           CR2.Sem_Def  := Win_Def;
+                           CR2.Sem_Decl := Subp;
+                           Set_Node (Rec.C2, CR2);
+                        end;
+                     else
+                        declare
+                           Ignored : constant Node_Id :=
+                             Resolve_Name (S, Rec.C2, Allow_Subp => True);
+                           pragma Unreferenced (Ignored);
+                        begin
+                           Subp := Get_Node (Rec.C2).Sem_Decl;
+                           if not Node_Valid (Subp)
+                             and then Node_Valid (Get_Node (Rec.C2).Sem_Def)
+                           then
+                              Subp := Decl_Of_Def_Name (Get_Node (Rec.C2).Sem_Def);
+                           end if;
+                        end;
                      end if;
                      if Attr_Name = "read" then
                         if Node_Valid (Info.Stream_Read) then
@@ -7160,7 +9729,7 @@ package body A95_Sem.Decls is
                      end if;
                   end;
 
-               else
+               elsif Attr_Name = "storage_pool" or else Attr_Name = "bit_order" then
                   if Node_Valid (Rec.C2) then
                      declare
                         Ignored : constant Node_Id := Resolve_Expr (S, Rec.C2);
@@ -7169,6 +9738,12 @@ package body A95_Sem.Decls is
                         null;
                      end;
                   end if;
+
+               else
+                  Sem_Error
+                    (S, Attr_Node,
+                     "attribute '" & Attr_Name
+                     & "' cannot be specified in an attribute definition clause (RM 13.3(5))");
                end if;
 
                Put_Entity_And_Full_Sem (Ent_Decl, Info);
@@ -7599,9 +10174,19 @@ package body A95_Sem.Decls is
                                              else Hi64 - Lo64 + 1);
                                           VPar      : constant Node_Id :=
                                             Enclosing_Variant (CDecl);
+                                          Comp_Sub  : constant Node_Id :=
+                                            (if Node_Valid (CDecl)
+                                               and then Get_Node (CDecl).Decl_Kind = A_Component_Declaration
+                                               and then Node_Valid (Get_Node (CDecl).C1)
+                                               and then Node_Valid (Get_Node (Get_Node (CDecl).C1).C1)
+                                               and then Get_Node (Get_Node (Get_Node (CDecl).C1).C1).Def_Kind =
+                                                 A_Subtype_Indication
+                                               and then Node_Valid (Get_Node (Get_Node (Get_Node (CDecl).C1).C1).C2)
+                                             then Get_Node (Get_Node (CDecl).C1).C1
+                                             else Get_Node (CDef).Sem_Type);
                                           Min_Bits  : constant Integer_64 :=
                                             Min_Type_Size_Bits
-                                              (S, Get_Node (CDef).Sem_Type,
+                                              (S, Comp_Sub,
                                                Respect_Own_Size => True);
                                        begin
                                           if Min_Bits > 0 and then Bit_Width < Min_Bits then
@@ -7660,6 +10245,14 @@ package body A95_Sem.Decls is
                pragma Unreferenced (Ignored);
             begin
                if Node_Valid (Ent_Decl) then
+                  -- RM J.7.1(2): Address clause cannot be specified for an entry family
+                  if Get_Node (Ent_Decl).Decl_Kind = An_Entry_Declaration
+                    and then Node_Valid (Get_Node (Ent_Decl).C1)
+                  then
+                     Sem_Error
+                       (S, Clause,
+                        "address clause cannot be specified for an entry family (RM J.7.1(2))");
+                  end if;
                   if Is_Entity_Frozen (Ent_Decl, Ent_Def) then
                      Sem_Error
                        (S, Clause,
@@ -7867,6 +10460,14 @@ package body A95_Sem.Decls is
                      Info : Sem_Info_Rec;
                   begin
                      if Node_Valid (D) then
+                        if Get_Node (D).Is_Frozen
+                          or else Get_Node (C).Is_Frozen
+                        then
+                           Sem_Error
+                             (S, Prag,
+                              "representation pragma '" & PName
+                              & "' cannot be applied after entity is frozen (RM 13.1(9), B.1(38))");
+                        end if;
                         Info := Get_Sem (S, D);
                         Info.Convention := Conv;
                         if PName = "import" then
@@ -7939,9 +10540,70 @@ package body A95_Sem.Decls is
       elsif PName = "pure" or else PName = "preelaborate" or else PName = "elaborate_body" then
          declare
             Unit_Arg : constant Node_Id := Get_Arg (1);
+            Cands    : Node_Vecs.Vector;
+            Cur_SK   : constant Scope_Kind := Current_Scope_Kind (S);
          begin
             if Node_Valid (Unit_Arg) then
-               Record_Pragma_Entity_Ref (Unit_Arg, Resolve_Pragma_Entity_Cands (Unit_Arg));
+               Cands := Resolve_Pragma_Entity_Cands (Unit_Arg);
+               Record_Pragma_Entity_Ref (Unit_Arg, Cands);
+            end if;
+
+            -- RM 10.1.5(7), 10.2.1(4,15,24): Library unit pragmas are only allowed
+            -- immediately within the visible part of a library package/generic spec
+            -- (before any non-pragma declarations) or as a compilation pragma after
+            -- a library unit declaration — never in a private part or package body.
+            if not Rec.Is_Part_Of_Instance then
+               if S.In_Private_Part or else Cur_SK = SK_Package_Body then
+                  Sem_Error
+                    (S, Prag,
+                     "library unit pragma '" & PName
+                     & "' is not allowed in a private part or package body (RM 10.1.5(7))");
+               elsif Cur_SK = SK_Package_Vis and then Node_Valid (Rec.Parent) then
+                  declare
+                     Par_R : constant Node_Rec := Get_Node (Rec.Parent);
+                  begin
+                     if Par_R.Elem_Kind = A_Declaration
+                       and then Par_R.Decl_Kind in
+                         A_Package_Declaration | A_Generic_Package_Declaration
+                     then
+                        -- Must appear before any non-pragma declaration in visible part
+                        for K in 1 .. List_Length (Par_R.L2) loop
+                           declare
+                              It : constant Node_Id := List_Item (Par_R.L2, K);
+                           begin
+                              exit when It = Prag;
+                              if Node_Valid (It) and then Get_Node (It).Elem_Kind /= A_Pragma then
+                                 Sem_Error
+                                   (S, Prag,
+                                    "library unit pragma '" & PName
+                                    & "' must appear at the start of the visible part (RM 10.1.5(7))");
+                                 exit;
+                              end if;
+                           end;
+                        end loop;
+                        -- If an argument is given, it must denote the enclosing library unit
+                        if Node_Valid (Unit_Arg) and then Unit_Valid (S.Cur_Unit) then
+                           declare
+                              UR_Decl  : constant Node_Id := Get_Unit (S.Cur_Unit).Unit_Decl;
+                              Matches  : Boolean := False;
+                           begin
+                              for C of Cands loop
+                                 if Decl_Of_Def_Name (C) = UR_Decl then
+                                    Matches := True;
+                                    exit;
+                                 end if;
+                              end loop;
+                              if not Matches then
+                                 Sem_Error
+                                   (S, Unit_Arg,
+                                    "argument of library unit pragma '" & PName
+                                    & "' must denote the enclosing library unit (RM 10.1.5(7))");
+                              end if;
+                           end;
+                        end if;
+                     end if;
+                  end;
+               end if;
             end if;
          end;
          if Unit_Valid (S.Cur_Unit) and then not Rec.Is_Part_Of_Instance then

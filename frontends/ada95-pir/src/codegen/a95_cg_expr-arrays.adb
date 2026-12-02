@@ -509,146 +509,211 @@ package body A95_CG_Expr.Arrays is
                   return;
                end if;
 
-               -- Dynamic constrained array subtype: inspect subtype indication index constraint
+               -- Dynamic constrained array subtype: walk subtypes / generic formals / derived types
+               -- to find the index constraint or constrained array definition (e.g. Unchecked_Conversion
+               -- Target formal subtype aliasing a dynamic packed BIT_ARRAY_TYPE!).
                declare
-                  T_Rec : constant Node_Rec := Get_Node (Arr.Ada_Type);
-                  View  : constant Node_Id  :=
-                    (if T_Rec.Elem_Kind = A_Definition and then T_Rec.Def_Kind = A_Type_Definition
-                     then Arr.Ada_Type
-                     else T_Rec.C2);
-               begin
-                  if Node_Valid (View) then
+                  function Resolve_Type_Ref (M : Node_Id) return Node_Id is
+                     N : Node_Id := M;
+                  begin
+                     if not Node_Valid (N) then
+                        return Nil_Node_Id;
+                     end if;
+                     if Get_Node (N).Elem_Kind = A_Definition and then Get_Node (N).Def_Kind = A_Subtype_Indication then
+                        if Node_Valid (Get_Node (N).Sem_Type) then
+                           return Get_Node (N).Sem_Type;
+                        end if;
+                        N := Get_Node (N).C1;
+                     end if;
+                     if not Node_Valid (N) then
+                        return Nil_Node_Id;
+                     end if;
                      declare
-                        VR : constant Node_Rec := Get_Node (View);
+                        NR : constant Node_Rec := Get_Node (N);
                      begin
-                        -- Direct An_Index_Constraint (when Arr.Ada_Type is an inline A_Subtype_Indication)
-                        if VR.Def_Kind = A_Constraint
-                          and then VR.Constraint_Kind = An_Index_Constraint
-                          and then Dim <= List_Length (VR.L1)
+                        if NR.Elem_Kind = A_Declaration then
+                           return N;
+                        elsif Node_Valid (NR.Sem_Type) then
+                           return NR.Sem_Type;
+                        elsif Node_Valid (NR.Sem_Def) then
+                           return Decl_Of_Def_Name (NR.Sem_Def);
+                        elsif NR.Elem_Kind = An_Expression and then NR.Expr_Kind = A_Selected_Component
+                          and then Node_Valid (NR.C2)
                         then
-                           declare
-                              Rng : constant Node_Id := List_Item (VR.L1, Dim);
-                              Pir_T, Lo_R, Hi_R : Unbounded_String;
-                              Idx_T   : constant Node_Id := TI.Dims (Dim).Idx_Type;
-                              Has_Rep : constant Boolean :=
-                                (Node_Valid (Idx_T) and then Get_Type_Info (Ctx, Idx_T).Has_Enum_Rep);
-                              Is_U    : constant Boolean :=
-                                (if Has_Rep then False
-                                 elsif Node_Valid (Idx_T) then Get_Type_Info (Ctx, Idx_T).Is_Unsigned
-                                 else False);
-                           begin
-                              if Ctx.Dyn_Sub_Lo.Contains (Rng) and then Ctx.Dyn_Sub_Hi.Contains (Rng) then
-                                 First_Reg := Ctx.Dyn_Sub_Lo.Element (Rng);
-                                 Last_Reg  := Ctx.Dyn_Sub_Hi.Element (Rng);
-                                 return;
-                              end if;
-                              Emit_Discrete_Range (Ctx, Rng, Pir_T, Lo_R, Hi_R);
-                              if Has_Rep then
-                                 Lo_R := To_Unbounded_String (Emit_Enum_Rep_To_Pos (Ctx, To_String (Lo_R), To_String (Pir_T), Idx_T));
-                                 Hi_R := To_Unbounded_String (Emit_Enum_Rep_To_Pos (Ctx, To_String (Hi_R), To_String (Pir_T), Idx_T));
-                              end if;
-                              First_Reg := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Lo_R), To_String (Pir_T), Is_U));
-                              Last_Reg  := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Hi_R), To_String (Pir_T), Is_U));
-                              return;
-                           end;
-                        -- Subtype_Declaration with Subtype_Indication + An_Index_Constraint
-                        elsif VR.Def_Kind = A_Subtype_Indication
-                          and then Node_Valid (VR.C2)
-                          and then Get_Node (VR.C2).Constraint_Kind = An_Index_Constraint
-                          and then Dim <= List_Length (Get_Node (VR.C2).L1)
-                        then
-                           declare
-                              Rng : constant Node_Id := List_Item (Get_Node (VR.C2).L1, Dim);
-                              Pir_T, Lo_R, Hi_R : Unbounded_String;
-                              Idx_T   : constant Node_Id := TI.Dims (Dim).Idx_Type;
-                              Has_Rep : constant Boolean :=
-                                (Node_Valid (Idx_T) and then Get_Type_Info (Ctx, Idx_T).Has_Enum_Rep);
-                              Is_U    : constant Boolean :=
-                                (if Has_Rep then False
-                                 elsif Node_Valid (Idx_T) then Get_Type_Info (Ctx, Idx_T).Is_Unsigned
-                                 else False);
-                           begin
-                              if Ctx.Dyn_Sub_Lo.Contains (Rng) and then Ctx.Dyn_Sub_Hi.Contains (Rng) then
-                                 First_Reg := Ctx.Dyn_Sub_Lo.Element (Rng);
-                                 Last_Reg  := Ctx.Dyn_Sub_Hi.Element (Rng);
-                                 return;
-                              end if;
-                              Emit_Discrete_Range (Ctx, Rng, Pir_T, Lo_R, Hi_R);
-                              if Has_Rep then
-                                 Lo_R := To_Unbounded_String (Emit_Enum_Rep_To_Pos (Ctx, To_String (Lo_R), To_String (Pir_T), Idx_T));
-                                 Hi_R := To_Unbounded_String (Emit_Enum_Rep_To_Pos (Ctx, To_String (Hi_R), To_String (Pir_T), Idx_T));
-                              end if;
-                              First_Reg := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Lo_R), To_String (Pir_T), Is_U));
-                              Last_Reg  := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Hi_R), To_String (Pir_T), Is_U));
-                              return;
-                           end;
-                        -- Derived array type with index constraint: `type T is new Parent (Lo .. Hi);`
-                        elsif VR.Def_Kind = A_Type_Definition
-                          and then VR.Type_Kind = A_Derived_Type_Definition
-                          and then Node_Valid (VR.C1)
-                          and then Get_Node (VR.C1).Def_Kind = A_Subtype_Indication
-                          and then Node_Valid (Get_Node (VR.C1).C2)
-                          and then Get_Node (Get_Node (VR.C1).C2).Constraint_Kind = An_Index_Constraint
-                          and then Dim <= List_Length (Get_Node (Get_Node (VR.C1).C2).L1)
-                        then
-                           declare
-                              Rng : constant Node_Id := List_Item (Get_Node (Get_Node (VR.C1).C2).L1, Dim);
-                              Pir_T, Lo_R, Hi_R : Unbounded_String;
-                              Idx_T   : constant Node_Id := TI.Dims (Dim).Idx_Type;
-                              Has_Rep : constant Boolean :=
-                                (Node_Valid (Idx_T) and then Get_Type_Info (Ctx, Idx_T).Has_Enum_Rep);
-                              Is_U    : constant Boolean :=
-                                (if Has_Rep then False
-                                 elsif Node_Valid (Idx_T) then Get_Type_Info (Ctx, Idx_T).Is_Unsigned
-                                 else False);
-                           begin
-                              if Ctx.Dyn_Sub_Lo.Contains (Rng) and then Ctx.Dyn_Sub_Hi.Contains (Rng) then
-                                 First_Reg := Ctx.Dyn_Sub_Lo.Element (Rng);
-                                 Last_Reg  := Ctx.Dyn_Sub_Hi.Element (Rng);
-                                 return;
-                              end if;
-                              Emit_Discrete_Range (Ctx, Rng, Pir_T, Lo_R, Hi_R);
-                              if Has_Rep then
-                                 Lo_R := To_Unbounded_String (Emit_Enum_Rep_To_Pos (Ctx, To_String (Lo_R), To_String (Pir_T), Idx_T));
-                                 Hi_R := To_Unbounded_String (Emit_Enum_Rep_To_Pos (Ctx, To_String (Hi_R), To_String (Pir_T), Idx_T));
-                              end if;
-                              First_Reg := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Lo_R), To_String (Pir_T), Is_U));
-                              Last_Reg  := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Hi_R), To_String (Pir_T), Is_U));
-                              return;
-                           end;
-                        -- Ordinary Constrained_Array_Definition with dynamic discrete subtype definitions
-                        elsif VR.Def_Kind = A_Type_Definition
-                          and then VR.Type_Kind = A_Constrained_Array_Definition
-                          and then Dim <= List_Length (VR.L1)
-                        then
-                           declare
-                              Rng : constant Node_Id := List_Item (VR.L1, Dim);
-                              Pir_T, Lo_R, Hi_R : Unbounded_String;
-                              Idx_T   : constant Node_Id := TI.Dims (Dim).Idx_Type;
-                              Has_Rep : constant Boolean :=
-                                (Node_Valid (Idx_T) and then Get_Type_Info (Ctx, Idx_T).Has_Enum_Rep);
-                              Is_U    : constant Boolean :=
-                                (if Has_Rep then False
-                                 elsif Node_Valid (Idx_T) then Get_Type_Info (Ctx, Idx_T).Is_Unsigned
-                                 else False);
-                           begin
-                              if Ctx.Dyn_Sub_Lo.Contains (Rng) and then Ctx.Dyn_Sub_Hi.Contains (Rng) then
-                                 First_Reg := Ctx.Dyn_Sub_Lo.Element (Rng);
-                                 Last_Reg  := Ctx.Dyn_Sub_Hi.Element (Rng);
-                                 return;
-                              end if;
-                              Emit_Discrete_Range (Ctx, Rng, Pir_T, Lo_R, Hi_R);
-                              if Has_Rep then
-                                 Lo_R := To_Unbounded_String (Emit_Enum_Rep_To_Pos (Ctx, To_String (Lo_R), To_String (Pir_T), Idx_T));
-                                 Hi_R := To_Unbounded_String (Emit_Enum_Rep_To_Pos (Ctx, To_String (Hi_R), To_String (Pir_T), Idx_T));
-                              end if;
-                              First_Reg := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Lo_R), To_String (Pir_T), Is_U));
-                              Last_Reg  := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Hi_R), To_String (Pir_T), Is_U));
-                              return;
-                           end;
+                           if Node_Valid (Get_Node (NR.C2).Sem_Type) then
+                              return Get_Node (NR.C2).Sem_Type;
+                           elsif Node_Valid (Get_Node (NR.C2).Sem_Def) then
+                              return Decl_Of_Def_Name (Get_Node (NR.C2).Sem_Def);
+                           end if;
                         end if;
                      end;
-                  end if;
+                     return Nil_Node_Id;
+                  end Resolve_Type_Ref;
+
+                  Cur_T : Node_Id := Arr.Ada_Type;
+               begin
+                  for Step in 1 .. 16 loop
+                     exit when not Node_Valid (Cur_T);
+                     declare
+                        T_Rec : constant Node_Rec := Get_Node (Cur_T);
+                        View  : constant Node_Id  :=
+                          (if T_Rec.Elem_Kind = A_Definition and then T_Rec.Def_Kind = A_Type_Definition
+                           then Cur_T
+                           else T_Rec.C2);
+                        Next_T : Node_Id := Nil_Node_Id;
+                     begin
+                        if Node_Valid (View) then
+                           declare
+                              VR : constant Node_Rec := Get_Node (View);
+                           begin
+                              -- Direct An_Index_Constraint (when Cur_T is an inline A_Subtype_Indication)
+                              if VR.Def_Kind = A_Constraint
+                                and then VR.Constraint_Kind = An_Index_Constraint
+                                and then Dim <= List_Length (VR.L1)
+                              then
+                                 declare
+                                    Rng : constant Node_Id := List_Item (VR.L1, Dim);
+                                    Pir_T, Lo_R, Hi_R : Unbounded_String;
+                                    Idx_T   : constant Node_Id := TI.Dims (Dim).Idx_Type;
+                                    Has_Rep : constant Boolean :=
+                                      (Node_Valid (Idx_T) and then Get_Type_Info (Ctx, Idx_T).Has_Enum_Rep);
+                                    Is_U    : constant Boolean :=
+                                      (if Has_Rep then False
+                                       elsif Node_Valid (Idx_T) then Get_Type_Info (Ctx, Idx_T).Is_Unsigned
+                                       else False);
+                                 begin
+                                    if Ctx.Dyn_Sub_Lo.Contains (Rng) and then Ctx.Dyn_Sub_Hi.Contains (Rng) then
+                                       First_Reg := Ctx.Dyn_Sub_Lo.Element (Rng);
+                                       Last_Reg  := Ctx.Dyn_Sub_Hi.Element (Rng);
+                                       return;
+                                    end if;
+                                    Emit_Discrete_Range (Ctx, Rng, Pir_T, Lo_R, Hi_R);
+                                    if Has_Rep then
+                                       Lo_R := To_Unbounded_String (Emit_Enum_Rep_To_Pos (Ctx, To_String (Lo_R), To_String (Pir_T), Idx_T));
+                                       Hi_R := To_Unbounded_String (Emit_Enum_Rep_To_Pos (Ctx, To_String (Hi_R), To_String (Pir_T), Idx_T));
+                                    end if;
+                                    First_Reg := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Lo_R), To_String (Pir_T), Is_U));
+                                    Last_Reg  := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Hi_R), To_String (Pir_T), Is_U));
+                                    return;
+                                 end;
+                              -- Subtype_Declaration with Subtype_Indication + An_Index_Constraint
+                              elsif VR.Def_Kind = A_Subtype_Indication
+                                and then Node_Valid (VR.C2)
+                                and then Get_Node (VR.C2).Constraint_Kind = An_Index_Constraint
+                                and then Dim <= List_Length (Get_Node (VR.C2).L1)
+                              then
+                                 declare
+                                    Rng : constant Node_Id := List_Item (Get_Node (VR.C2).L1, Dim);
+                                    Pir_T, Lo_R, Hi_R : Unbounded_String;
+                                    Idx_T   : constant Node_Id := TI.Dims (Dim).Idx_Type;
+                                    Has_Rep : constant Boolean :=
+                                      (Node_Valid (Idx_T) and then Get_Type_Info (Ctx, Idx_T).Has_Enum_Rep);
+                                    Is_U    : constant Boolean :=
+                                      (if Has_Rep then False
+                                       elsif Node_Valid (Idx_T) then Get_Type_Info (Ctx, Idx_T).Is_Unsigned
+                                       else False);
+                                 begin
+                                    if Ctx.Dyn_Sub_Lo.Contains (Rng) and then Ctx.Dyn_Sub_Hi.Contains (Rng) then
+                                       First_Reg := Ctx.Dyn_Sub_Lo.Element (Rng);
+                                       Last_Reg  := Ctx.Dyn_Sub_Hi.Element (Rng);
+                                       return;
+                                    end if;
+                                    Emit_Discrete_Range (Ctx, Rng, Pir_T, Lo_R, Hi_R);
+                                    if Has_Rep then
+                                       Lo_R := To_Unbounded_String (Emit_Enum_Rep_To_Pos (Ctx, To_String (Lo_R), To_String (Pir_T), Idx_T));
+                                       Hi_R := To_Unbounded_String (Emit_Enum_Rep_To_Pos (Ctx, To_String (Hi_R), To_String (Pir_T), Idx_T));
+                                    end if;
+                                    First_Reg := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Lo_R), To_String (Pir_T), Is_U));
+                                    Last_Reg  := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Hi_R), To_String (Pir_T), Is_U));
+                                    return;
+                                 end;
+                              -- Derived array type with index constraint: `type T is new Parent (Lo .. Hi);`
+                              elsif VR.Def_Kind = A_Type_Definition
+                                and then VR.Type_Kind = A_Derived_Type_Definition
+                                and then Node_Valid (VR.C1)
+                                and then Get_Node (VR.C1).Def_Kind = A_Subtype_Indication
+                                and then Node_Valid (Get_Node (VR.C1).C2)
+                                and then Get_Node (Get_Node (VR.C1).C2).Constraint_Kind = An_Index_Constraint
+                                and then Dim <= List_Length (Get_Node (Get_Node (VR.C1).C2).L1)
+                              then
+                                 declare
+                                    Rng : constant Node_Id := List_Item (Get_Node (Get_Node (VR.C1).C2).L1, Dim);
+                                    Pir_T, Lo_R, Hi_R : Unbounded_String;
+                                    Idx_T   : constant Node_Id := TI.Dims (Dim).Idx_Type;
+                                    Has_Rep : constant Boolean :=
+                                      (Node_Valid (Idx_T) and then Get_Type_Info (Ctx, Idx_T).Has_Enum_Rep);
+                                    Is_U    : constant Boolean :=
+                                      (if Has_Rep then False
+                                       elsif Node_Valid (Idx_T) then Get_Type_Info (Ctx, Idx_T).Is_Unsigned
+                                       else False);
+                                 begin
+                                    if Ctx.Dyn_Sub_Lo.Contains (Rng) and then Ctx.Dyn_Sub_Hi.Contains (Rng) then
+                                       First_Reg := Ctx.Dyn_Sub_Lo.Element (Rng);
+                                       Last_Reg  := Ctx.Dyn_Sub_Hi.Element (Rng);
+                                       return;
+                                    end if;
+                                    Emit_Discrete_Range (Ctx, Rng, Pir_T, Lo_R, Hi_R);
+                                    if Has_Rep then
+                                       Lo_R := To_Unbounded_String (Emit_Enum_Rep_To_Pos (Ctx, To_String (Lo_R), To_String (Pir_T), Idx_T));
+                                       Hi_R := To_Unbounded_String (Emit_Enum_Rep_To_Pos (Ctx, To_String (Hi_R), To_String (Pir_T), Idx_T));
+                                    end if;
+                                    First_Reg := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Lo_R), To_String (Pir_T), Is_U));
+                                    Last_Reg  := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Hi_R), To_String (Pir_T), Is_U));
+                                    return;
+                                 end;
+                              -- Ordinary Constrained_Array_Definition with dynamic discrete subtype definitions
+                              elsif VR.Def_Kind = A_Type_Definition
+                                and then VR.Type_Kind = A_Constrained_Array_Definition
+                                and then Dim <= List_Length (VR.L1)
+                              then
+                                 declare
+                                    Rng : constant Node_Id := List_Item (VR.L1, Dim);
+                                    Pir_T, Lo_R, Hi_R : Unbounded_String;
+                                    Idx_T   : constant Node_Id := TI.Dims (Dim).Idx_Type;
+                                    Has_Rep : constant Boolean :=
+                                      (Node_Valid (Idx_T) and then Get_Type_Info (Ctx, Idx_T).Has_Enum_Rep);
+                                    Is_U    : constant Boolean :=
+                                      (if Has_Rep then False
+                                       elsif Node_Valid (Idx_T) then Get_Type_Info (Ctx, Idx_T).Is_Unsigned
+                                       else False);
+                                 begin
+                                    if Ctx.Dyn_Sub_Lo.Contains (Rng) and then Ctx.Dyn_Sub_Hi.Contains (Rng) then
+                                       First_Reg := Ctx.Dyn_Sub_Lo.Element (Rng);
+                                       Last_Reg  := Ctx.Dyn_Sub_Hi.Element (Rng);
+                                       return;
+                                    end if;
+                                    Emit_Discrete_Range (Ctx, Rng, Pir_T, Lo_R, Hi_R);
+                                    if Has_Rep then
+                                       Lo_R := To_Unbounded_String (Emit_Enum_Rep_To_Pos (Ctx, To_String (Lo_R), To_String (Pir_T), Idx_T));
+                                       Hi_R := To_Unbounded_String (Emit_Enum_Rep_To_Pos (Ctx, To_String (Hi_R), To_String (Pir_T), Idx_T));
+                                    end if;
+                                    First_Reg := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Lo_R), To_String (Pir_T), Is_U));
+                                    Last_Reg  := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Hi_R), To_String (Pir_T), Is_U));
+                                    return;
+                                 end;
+                              elsif VR.Def_Kind = A_Subtype_Indication and then Node_Valid (VR.C1) then
+                                 Next_T := Resolve_Type_Ref (VR.C1);
+                              elsif VR.Def_Kind = A_Type_Definition
+                                and then VR.Type_Kind = A_Derived_Type_Definition
+                                and then Node_Valid (VR.C1)
+                              then
+                                 Next_T := Resolve_Type_Ref (VR.C1);
+                              end if;
+                           end;
+                        end if;
+                        if not Node_Valid (Next_T) then
+                           if T_Rec.Elem_Kind = A_Definition and then T_Rec.Def_Kind = A_Subtype_Indication
+                             and then Node_Valid (T_Rec.C1)
+                           then
+                              Next_T := Resolve_Type_Ref (T_Rec.C1);
+                           elsif Full_Type_Decl (Cur_T) /= Cur_T then
+                              Next_T := Full_Type_Decl (Cur_T);
+                           end if;
+                        end if;
+                        exit when not Node_Valid (Next_T) or else Next_T = Cur_T;
+                        Cur_T := Next_T;
+                     end;
+                  end loop;
                end;
 
                -- Fallback to Idx_Type bounds
@@ -787,7 +852,13 @@ package body A95_CG_Expr.Arrays is
       Arr_Type  : constant Node_Id   := (if Node_Valid (Arr_Val.Ada_Type) then Arr_Val.Ada_Type else Get_Node (Rec.C1).Sem_Type);
       Arr_TI    : constant Type_Info := Get_Type_Info (Ctx, Arr_Type);
       Elem_Type : constant Node_Id   :=
-        (if Node_Valid (Rec.Sem_Type) then Rec.Sem_Type else Array_Component_Type (Arr_Type));
+        (if Node_Valid (Arr_TI.Elem_Type)
+            and then Get_Node (Arr_TI.Elem_Type).Elem_Kind = A_Definition
+            and then Get_Node (Arr_TI.Elem_Type).Def_Kind = A_Subtype_Indication
+            and then Node_Valid (Get_Node (Arr_TI.Elem_Type).C2)
+         then Arr_TI.Elem_Type
+         elsif Node_Valid (Rec.Sem_Type) then Rec.Sem_Type
+         else Array_Component_Type (Arr_Type));
       Elem_TI   : constant Type_Info := Get_Type_Info (Ctx, Elem_Type);
       N_Idx     : constant Natural   := List_Length (Rec.L1);
       Lin_Idx   : Unbounded_String;
@@ -1074,16 +1145,51 @@ package body A95_CG_Expr.Arrays is
         (if Node_Valid (Target_Type) then Target_Type
          elsif Node_Valid (Rec.Sem_Type) then Rec.Sem_Type
          else Ctx.Sem.Std.String_Decl);
+      Arr_TI   : constant Type_Info := Get_Type_Info (Ctx, Arr_T);
       Elem_T   : constant Node_Id   :=
-        (if Node_Valid (Arr_T) then Array_Component_Type (Arr_T) else Ctx.Sem.Std.Character_Decl);
+        (if Node_Valid (Arr_TI.Elem_Type)
+            and then Get_Node (Arr_TI.Elem_Type).Elem_Kind = A_Definition
+            and then Get_Node (Arr_TI.Elem_Type).Def_Kind = A_Subtype_Indication
+            and then Node_Valid (Get_Node (Arr_TI.Elem_Type).C2)
+         then Arr_TI.Elem_Type
+         elsif Node_Valid (Arr_T) then Array_Component_Type (Arr_T)
+         else Ctx.Sem.Std.Character_Decl);
       Elem_TI  : constant Type_Info := Get_Type_Info (Ctx, Elem_T);
       Elem_Sz  : constant Natural   := Elem_Storage_Size (Elem_TI);
       Sym_Id   : constant Natural   := Next_Sym_Id (Ctx.E);
       Sym_Name : constant String    := "@__ada_str_" & Img (Sym_Id);
       Ptr_Reg  : constant String    := Next_Reg (Ctx.E, "strp");
-      First_64 : constant String    := Emit_Index_Subtype_First_I64 (Ctx, Arr_T, 1);
+      function Compute_Str_First_I64 return String is
+      begin
+         -- RM 4.2(9) & 4.3.3(24): For a constrained array subtype (including dynamic ones
+         -- like `type TA51 is array (Integer range Ident_Int(11)..Ident_Int(10)) of Character`),
+         -- the lower bound is the subtype's actual First bound, NOT Integer'First!
+         if Node_Valid (Arr_T) and then Arr_TI.Kind = TK_Constrained_Array and then Arr_TI.NDims >= 1 then
+            declare
+               Dummy : Expr_Val;
+               Lo, Hi : Unbounded_String;
+            begin
+               Dummy.Ada_Type := Arr_T;
+               Dummy.NDims    := Arr_TI.NDims;
+               Get_Array_Dim_Bounds (Ctx, Dummy, 1, Lo, Hi);
+               if Length (Lo) > 0 then
+                  return To_String (Lo);
+               end if;
+            end;
+         end if;
+         return Emit_Index_Subtype_First_I64 (Ctx, Arr_T, 1);
+      end Compute_Str_First_I64;
+
+      First_64 : constant String    := Compute_Str_First_I64;
       Last_64  : constant String    := Next_Reg (Ctx.E, "slast");
       Res      : Expr_Val;
+      Is_Slice_Assign_RHS : constant Boolean :=
+        Node_Valid (Rec.Parent)
+        and then Get_Node (Rec.Parent).Elem_Kind = A_Statement
+        and then Asis."=" (Get_Node (Rec.Parent).Stmt_Kind, Asis.An_Assignment_Statement)
+        and then Get_Node (Rec.Parent).C2 = Node
+        and then Node_Valid (Get_Node (Rec.Parent).C1)
+        and then Get_Node (Get_Node (Rec.Parent).C1).Expr_Kind = A_Slice;
    begin
       if Elem_Sz <= 1 and then not Elem_TI.Has_Enum_Rep and then
         (not Node_Valid (Elem_T)
@@ -1113,6 +1219,120 @@ package body A95_CG_Expr.Arrays is
       end if;
 
       Emit_Inst (Ctx.E, Ptr_Reg & " = addr " & Sym_Name);
+
+      -- RM 4.2(9) & AI95-00138: For a null string literal, upper bound is Index_Subtype'Pred(First).
+      -- If Index_Subtype'First = Index_Base_Type'First (e.g. modular 0, or enum/int base min), raise Constraint_Error.
+      -- Skip when assigned to a slice of an unconstrained array (RM 4.3.3(10): the slice supplies the applicable index constraint).
+      if Ctx.Enable_Checks and then Len = 0 and then Node_Valid (Arr_T)
+        and then not (Is_Slice_Assign_RHS and then Arr_TI.Kind = TK_Unconstrained_Array)
+      then
+         declare
+            Idx_T  : constant Node_Id   := Array_Index_Type (Arr_T, 1);
+            Idx_TI : constant Type_Info := Get_Type_Info (Ctx, Idx_T);
+         begin
+            if Node_Valid (Idx_T) and then Idx_TI.Kind = TK_Scalar then
+               declare
+                  Bad_Null : constant String := Next_Reg (Ctx.E, "snb");
+               begin
+                  if Idx_TI.Is_Modular then
+                     Emit_Inst (Ctx.E, Bad_Null & " = cmp_eq.i64 " & First_64 & ", 0");
+                     Emit_Check_Fail_If (Ctx, Bad_Null, Constraint_Error_Tag (Ctx));
+                  elsif Is_Enumeration (Idx_T) then
+                     declare
+                        Base_Min : constant String :=
+                          (if Idx_TI.Has_Enum_Rep
+                           then Emit_Enum_Pos_To_Rep (Ctx, Emit_Int_Const (Ctx, 0, "i64", "sb0"), "i64", Idx_T)
+                           else Emit_Int_Const (Ctx, 0, "i64", "sb0"));
+                        BM64 : constant String :=
+                          Emit_Widen_To_I64 (Ctx, Base_Min,
+                            (if Idx_TI.Has_Enum_Rep then To_String (Idx_TI.Pir_Type) else "i64"),
+                            Idx_TI.Is_Unsigned);
+                     begin
+                        Emit_Inst (Ctx.E, Bad_Null & " = cmp_le_s.i64 " & First_64 & ", " & BM64);
+                        Emit_Check_Fail_If (Ctx, Bad_Null, Constraint_Error_Tag (Ctx));
+                     end;
+                  else
+                     declare
+                        Bits : constant Natural := Int_Bits_Of_Pir (To_String (Idx_TI.Pir_Type));
+                        MinV : constant Integer_64 :=
+                          (if Bits = 8 then -128
+                           elsif Bits = 16 then -32_768
+                           elsif Bits = 32 then -2_147_483_648
+                           else Integer_64'First);
+                        MinC : constant String := Emit_Int_Const (Ctx, MinV, "i64", "sbm");
+                     begin
+                        Emit_Inst (Ctx.E, Bad_Null & " = cmp_le_s.i64 " & First_64 & ", " & MinC);
+                        Emit_Check_Fail_If (Ctx, Bad_Null, Constraint_Error_Tag (Ctx));
+                     end;
+                  end if;
+               end;
+            end if;
+         end;
+      end if;
+
+      -- RM 4.2(10): Per-character component subtype range check for constrained/dynamic character subtypes
+      if Ctx.Enable_Checks and then Len > 0 and then Node_Valid (Elem_T)
+        and then Elem_TI.Kind = TK_Scalar
+        and then Elem_T /= Ctx.Sem.Std.Character_Decl
+        and then Elem_T /= Ctx.Sem.Std.Wide_Char_Decl
+      then
+         declare
+            BTy : Unbounded_String;
+            Lo  : Unbounded_String;
+            Hi  : Unbounded_String;
+         begin
+            Emit_Type_Bounds (Ctx, Elem_T, BTy, Lo, Hi);
+            if Length (Lo) > 0 and then Length (Hi) > 0 then
+               declare
+                  Elem_Pir : constant String   := Elem_Storage_Pir_Type (Ctx, Elem_TI);
+                  Al       : constant Positive := Safe_Align (Elem_Storage_Align (Elem_TI));
+                  BT       : constant String   := To_String (BTy);
+                  Lp       : constant String   := Next_Label (Ctx.E, "sc_lp");
+                  Bd       : constant String   := Next_Label (Ctx.E, "sc_bd");
+                  Dn       : constant String   := Next_Label (Ctx.E, "sc_dn");
+                  Idx      : constant String   := Next_Reg (Ctx.E, "sci");
+                  Cnd      : constant String   := Next_Reg (Ctx.E, "scc");
+                  Off      : constant String   := Next_Reg (Ctx.E, "sco");
+                  EP       : constant String   := Next_Reg (Ctx.E, "scp");
+                  Val      : constant String   := Next_Reg (Ctx.E, "scv");
+                  CL       : constant String   := Next_Reg (Ctx.E, "scl");
+                  CH       : constant String   := Next_Reg (Ctx.E, "sch");
+                  Bad      : constant String   := Next_Reg (Ctx.E, "scb");
+                  Nxt      : constant String   := Next_Reg (Ctx.E, "scn");
+                  Step     : constant Natural  := Natural'Max (1, Elem_Sz);
+               begin
+                  Emit_Term (Ctx.E, "jmp " & Lp & "(0)");
+                  Emit_Label (Ctx.E, Lp, Idx & ": i64");
+                  Emit_Inst (Ctx.E, Cnd & " = cmp_lt_s.i64 " & Idx & ", " & Img (Len));
+                  Emit_Term (Ctx.E, "br " & Cnd & ", " & Bd & ", " & Dn);
+                  Emit_Label (Ctx.E, Bd);
+                  if Step = 1 then
+                     Emit_Inst (Ctx.E, EP & " = ptr_add.i64 " & Ptr_Reg & ", " & Idx);
+                  else
+                     Emit_Inst (Ctx.E, Off & " = mul.i64 " & Idx & ", " & Img (Step));
+                     Emit_Inst (Ctx.E, EP  & " = ptr_add.i64 " & Ptr_Reg & ", " & Off);
+                  end if;
+                  Emit_Inst (Ctx.E, Val & " = load." & Elem_Pir & " " & EP & ", align " & Img (Al));
+                  declare
+                     VC : constant String := Emit_Int_Convert (Ctx, Val, Elem_Pir, BT, Elem_TI.Is_Unsigned);
+                  begin
+                     if Elem_TI.Is_Unsigned then
+                        Emit_Inst (Ctx.E, CL & " = cmp_lt_u." & BT & " " & VC & ", " & To_String (Lo));
+                        Emit_Inst (Ctx.E, CH & " = cmp_gt_u." & BT & " " & VC & ", " & To_String (Hi));
+                     else
+                        Emit_Inst (Ctx.E, CL & " = cmp_lt_s." & BT & " " & VC & ", " & To_String (Lo));
+                        Emit_Inst (Ctx.E, CH & " = cmp_gt_s." & BT & " " & VC & ", " & To_String (Hi));
+                     end if;
+                  end;
+                  Emit_Inst (Ctx.E, Bad & " = or.i8 " & CL & ", " & CH);
+                  Emit_Check_Fail_If (Ctx, Bad, Constraint_Error_Tag (Ctx));
+                  Emit_Inst (Ctx.E, Nxt & " = add.i64 " & Idx & ", 1");
+                  Emit_Term (Ctx.E, "jmp " & Lp & "(" & Nxt & ")");
+                  Emit_Label (Ctx.E, Dn);
+               end;
+            end if;
+         end;
+      end if;
 
       -- Last = First + Len - 1 (for Len = 0, Last = First - 1 -> empty range)
       declare
@@ -1161,7 +1381,13 @@ package body A95_CG_Expr.Arrays is
         (if Arr_TI.NDims > 0 then Arr_TI.NDims
          elsif Node_Valid (Eff_Type) and then Array_Dimensions (Eff_Type) > 0 then Array_Dimensions (Eff_Type)
          else 1);
-      Elem_T   : constant Node_Id   := Array_Component_Type (Eff_Type);
+      Elem_T   : constant Node_Id   :=
+        (if Node_Valid (Arr_TI.Elem_Type)
+            and then Get_Node (Arr_TI.Elem_Type).Elem_Kind = A_Definition
+            and then Get_Node (Arr_TI.Elem_Type).Def_Kind = A_Subtype_Indication
+            and then Node_Valid (Get_Node (Arr_TI.Elem_Type).C2)
+         then Arr_TI.Elem_Type
+         else Array_Component_Type (Eff_Type));
       Elem_TI  : constant Type_Info := Get_Type_Info (Ctx, Elem_T);
       Elem_Sz  : constant Natural   :=
         (if Arr_TI.Comp_Stride > 0 then Arr_TI.Comp_Stride else Elem_Storage_Size (Elem_TI));
@@ -1172,7 +1398,8 @@ package body A95_CG_Expr.Arrays is
       Base_Ptr : Unbounded_String;
       Tot_E    : Unbounded_String;
       Tot_B    : Unbounded_String;
-      Slid_Named : Boolean := False;
+      Slid_Named   : Boolean := False;
+      Dim_Is_Named : array (1 .. Max_Array_Dims) of Boolean := (others => False);
 
       -- Cache of pre-evaluated choice bounds (RM 4.3.3 / LRM 4.3.2(8): evaluate
       -- all choices across multi-dimensional aggregates once, before values).
@@ -1214,20 +1441,13 @@ package body A95_CG_Expr.Arrays is
             declare
                As_R : constant Node_Rec := Get_Node (List_Item (Assocs, I));
                CLen : constant Natural  := List_Length (As_R.L1);
-               Single_Non_Range : Boolean := (CLen = 0);
             begin
                if CLen > 0 then
-                  Single_Non_Range := (CLen = 1);
                   for J in 1 .. CLen loop
                      declare
                         Ch : constant Node_Id := List_Item (As_R.L1, J);
                      begin
-                        if Get_Node (Ch).Def_Kind = An_Others_Choice then
-                           Single_Non_Range := False;
-                        else
-                           if Is_Choice_Range_Node (Ch) then
-                              Single_Non_Range := False;
-                           end if;
+                        if Get_Node (Ch).Def_Kind /= An_Others_Choice then
                            declare
                               Already : Boolean := False;
                               CLo, CHi : Unbounded_String;
@@ -1251,7 +1471,7 @@ package body A95_CG_Expr.Arrays is
                      end;
                   end loop;
                end if;
-               if Dim < ND and then Single_Non_Range and then Node_Valid (As_R.C2) then
+               if Dim < ND and then Node_Valid (As_R.C2) then
                   declare
                      VR : constant Node_Rec := Get_Node (As_R.C2);
                   begin
@@ -1387,7 +1607,13 @@ package body A95_CG_Expr.Arrays is
 
          if Num_Pos > 0 and then not Has_Ch and then not Has_Oth then
             declare
-               F64 : constant String := Emit_Index_Subtype_First_I64 (Ctx, Eff_Type, Dim);
+               Idx_Base_Arr : constant Node_Id :=
+                 (if not Node_Valid (Target_Type)
+                     and then Node_Valid (Eff_Type)
+                     and then Get_Type_Info (Ctx, Root_Type_Decl (Eff_Type)).Kind = TK_Unconstrained_Array
+                  then Root_Type_Decl (Eff_Type)
+                  else Eff_Type);
+               F64 : constant String := Emit_Index_Subtype_First_I64 (Ctx, Idx_Base_Arr, Dim);
                L64 : constant String := Next_Reg (Ctx.E, "aghi");
             begin
                Emit_Inst (Ctx.E, L64 & " = add.i64 " & F64 & ", " & Img (Long_Long_Integer (Num_Pos) - 1));
@@ -1680,6 +1906,41 @@ package body A95_CG_Expr.Arrays is
       begin
          if Dim < ND then
             if VR.Expr_Kind in A_Positional_Array_Aggregate | A_Named_Array_Aggregate then
+               -- RM 4.3.3(27): Sub-aggregate bounds must match the inner dimension's bounds!
+               if Ctx.Enable_Checks then
+                  declare
+                     Is_Named_Sub : constant Boolean := Agg_Is_Named_No_Others (Val_Node);
+                     Pos_Sub_Cnt  : constant Natural := Agg_Positional_Count_No_Others (Val_Node);
+                  begin
+                     if Is_Named_Sub then
+                        declare
+                           Sub_Lo, Sub_Hi : Unbounded_String;
+                           Ne_Lo : constant String := Next_Reg (Ctx.E, "sbnl");
+                           Ne_Hi : constant String := Next_Reg (Ctx.E, "sbnh");
+                           Bad   : constant String := Next_Reg (Ctx.E, "sbbd");
+                        begin
+                           Infer_Dim_Bounds (Val_Node, Dim + 1, Sub_Lo, Sub_Hi);
+                           Emit_Inst (Ctx.E, Ne_Lo & " = cmp_ne.i64 " & To_String (Sub_Lo) & ", " & To_String (Firsts (Dim + 1)));
+                           Emit_Inst (Ctx.E, Ne_Hi & " = cmp_ne.i64 " & To_String (Sub_Hi) & ", " & To_String (Lasts (Dim + 1)));
+                           Emit_Inst (Ctx.E, Bad   & " = or.i8 " & Ne_Lo & ", " & Ne_Hi);
+                           Emit_Check_Fail_If (Ctx, Bad, Constraint_Error_Tag (Ctx));
+                        end;
+                     elsif Pos_Sub_Cnt > 0 and then Dim_Is_Named (Dim + 1) then
+                        declare
+                           Sub_Lo, Sub_Hi : Unbounded_String;
+                           Ne_Lo : constant String := Next_Reg (Ctx.E, "spnl");
+                           Ne_Hi : constant String := Next_Reg (Ctx.E, "spnh");
+                           Bad   : constant String := Next_Reg (Ctx.E, "spbd");
+                        begin
+                           Infer_Dim_Bounds (Val_Node, Dim + 1, Sub_Lo, Sub_Hi);
+                           Emit_Inst (Ctx.E, Ne_Lo & " = cmp_ne.i64 " & To_String (Sub_Lo) & ", " & To_String (Firsts (Dim + 1)));
+                           Emit_Inst (Ctx.E, Ne_Hi & " = cmp_ne.i64 " & To_String (Sub_Hi) & ", " & To_String (Lasts (Dim + 1)));
+                           Emit_Inst (Ctx.E, Bad   & " = or.i8 " & Ne_Lo & ", " & Ne_Hi);
+                           Emit_Check_Fail_If (Ctx, Bad, Constraint_Error_Tag (Ctx));
+                        end;
+                     end if;
+                  end;
+               end if;
                Populate_Dim (Val_Node, Dim + 1, Lin_Off);
             elsif VR.Expr_Kind = A_String_Literal and then Dim + 1 = ND then
                declare
@@ -1755,7 +2016,11 @@ package body A95_CG_Expr.Arrays is
                Pos_Mismatch : Boolean := False;
             begin
                if Pos_Cnt > 0 and then Arr_TI.Kind = TK_Constrained_Array and then D <= Arr_TI.NDims then
-                  if Arr_TI.Dims (D).Is_Static then
+                  if not Node_Valid (Target_Type) then
+                     -- RM 4.3.3(10, 24): No applicable index constraint (e.g. operand of =, /=, in):
+                     -- positional aggregate takes its own bounds from index subtype's First + Pos_Cnt - 1!
+                     Pos_Mismatch := True;
+                  elsif Arr_TI.Dims (D).Is_Static then
                      declare
                         Tgt_Len : constant Integer_64 :=
                           (if Arr_TI.Dims (D).Last >= Arr_TI.Dims (D).First
@@ -1764,8 +2029,6 @@ package body A95_CG_Expr.Arrays is
                      begin
                         Pos_Mismatch := (Integer_64 (Pos_Cnt) /= Tgt_Len);
                      end;
-                  else
-                     Pos_Mismatch := True;
                   end if;
                end if;
 
@@ -1774,8 +2037,29 @@ package body A95_CG_Expr.Arrays is
                then
                   -- RM 4.3.3(24,28): Named or positional aggregate without others has its own
                   -- bounds (so slice assignments like B13(0..4) := (T,F,T,T,F) and sliding work!)
+                  if Agg_Is_Named_No_Others (Cur_Agg) then
+                     Dim_Is_Named (D) := True;
+                  end if;
                   Infer_Dim_Bounds (Cur_Agg, D, Firsts (D), Lasts (D));
                   Slid_Named := True;
+               elsif Pos_Cnt > 0
+                 and then Arr_TI.Kind = TK_Constrained_Array
+                 and then D <= Arr_TI.NDims
+                 and then not Arr_TI.Dims (D).Is_Static
+               then
+                  -- RM 4.3.3(24): Positional aggregate with dynamic constrained target takes lower
+                  -- bound from target subtype and upper bound = First + Pos_Cnt - 1!
+                  declare
+                     Dummy   : Expr_Val;
+                     Ign_Hi  : Unbounded_String;
+                     Pos_Hi  : constant String := Next_Reg (Ctx.E, "apdyn");
+                  begin
+                     Dummy.Ada_Type := Eff_Type;
+                     Dummy.NDims    := ND;
+                     Get_Array_Dim_Bounds (Ctx, Dummy, D, Firsts (D), Ign_Hi);
+                     Emit_Inst (Ctx.E, Pos_Hi & " = add.i64 " & To_String (Firsts (D)) & ", " & Img (Long_Long_Integer (Pos_Cnt) - 1));
+                     Lasts (D) := To_Unbounded_String (Pos_Hi);
+                  end;
                elsif Arr_TI.Kind = TK_Constrained_Array and then D <= Arr_TI.NDims then
                   declare
                      Dummy : Expr_Val;
@@ -1813,6 +2097,61 @@ package body A95_CG_Expr.Arrays is
             end if;
          end loop;
       end;
+
+      -- RM 4.3.3(28): For EVERY non-null dimension D of an array aggregate (independently,
+      -- even if another dimension is null!), both Firsts(D) and Lasts(D) must belong to
+      -- the index subtype of the base array type!
+      if Ctx.Enable_Checks and then Node_Valid (Eff_Type) then
+         declare
+            Root_A : constant Node_Id := Full_Type_Decl (Root_Type_Decl (Eff_Type));
+            Idx_Src : constant Node_Id := (if Node_Valid (Root_A) then Root_A else Eff_Type);
+         begin
+            for D in 1 .. ND loop
+               declare
+                  Idx_T : constant Node_Id := Array_Index_Type (Idx_Src, D);
+               begin
+                  if Node_Valid (Idx_T) then
+                     declare
+                        IPir, ILo, IHi : Unbounded_String;
+                        ITI     : constant Type_Info := Get_Type_Info (Ctx, Idx_T);
+                        Idx_Lo  : Unbounded_String;
+                        Idx_Hi  : Unbounded_String;
+                        Use_Uns : Boolean := False;
+                     begin
+                        Emit_Type_Bounds (Ctx, Idx_T, IPir, ILo, IHi);
+                        if Length (ILo) > 0 and then Length (IHi) > 0 then
+                           if ITI.Has_Enum_Rep then
+                              ILo := To_Unbounded_String (Emit_Enum_Rep_To_Pos (Ctx, To_String (ILo), To_String (IPir), Idx_T));
+                              IHi := To_Unbounded_String (Emit_Enum_Rep_To_Pos (Ctx, To_String (IHi), To_String (IPir), Idx_T));
+                              Idx_Lo := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (ILo), To_String (IPir), False));
+                              Idx_Hi := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (IHi), To_String (IPir), False));
+                           else
+                              Idx_Lo := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (ILo), To_String (IPir), ITI.Is_Unsigned));
+                              Idx_Hi := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (IHi), To_String (IPir), ITI.Is_Unsigned));
+                              Use_Uns := ITI.Is_Unsigned and then Int_Bits_Of_Pir (To_String (ITI.Pir_Type)) = 64;
+                           end if;
+                           declare
+                              Sfx    : constant String := (if Use_Uns then "_u.i64 " else "_s.i64 ");
+                              NonNul : constant String := Next_Reg (Ctx.E, "adnn");
+                              LoBad  : constant String := Next_Reg (Ctx.E, "adlb");
+                              HiBad  : constant String := Next_Reg (Ctx.E, "adhb");
+                              OrBad  : constant String := Next_Reg (Ctx.E, "adob");
+                              Fail   : constant String := Next_Reg (Ctx.E, "adfl");
+                           begin
+                              Emit_Inst (Ctx.E, NonNul & " = cmp_le" & Sfx & To_String (Firsts (D)) & ", " & To_String (Lasts (D)));
+                              Emit_Inst (Ctx.E, LoBad  & " = cmp_lt" & Sfx & To_String (Firsts (D)) & ", " & To_String (Idx_Lo));
+                              Emit_Inst (Ctx.E, HiBad  & " = cmp_gt" & Sfx & To_String (Lasts (D)) & ", " & To_String (Idx_Hi));
+                              Emit_Inst (Ctx.E, OrBad  & " = or.i8 " & LoBad & ", " & HiBad);
+                              Emit_Inst (Ctx.E, Fail   & " = and.i8 " & NonNul & ", " & OrBad);
+                              Emit_Check_Fail_If (Ctx, Fail, Constraint_Error_Tag (Ctx));
+                           end;
+                        end if;
+                     end;
+                  end if;
+               end;
+            end loop;
+         end;
+      end if;
 
       -- Step 2: Compute row-major strides for dimensions 1 .. ND
       Strides (ND) := To_Unbounded_String (Emit_Int_Const (Ctx, 1, "i64", "strd"));
@@ -1916,7 +2255,13 @@ package body A95_CG_Expr.Arrays is
          elsif Node_Valid (R_Type) and then Is_Array (R_Type) then R_Type
          else Res_Type);
       Res_TI  : constant Type_Info := Get_Type_Info (Ctx, Eff_T);
-      Elem_T  : constant Node_Id   := Array_Component_Type (Eff_T);
+      Elem_T  : constant Node_Id   :=
+        (if Node_Valid (Res_TI.Elem_Type)
+            and then Get_Node (Res_TI.Elem_Type).Elem_Kind = A_Definition
+            and then Get_Node (Res_TI.Elem_Type).Def_Kind = A_Subtype_Indication
+            and then Node_Valid (Get_Node (Res_TI.Elem_Type).C2)
+         then Res_TI.Elem_Type
+         else Array_Component_Type (Eff_T));
       Elem_TI : constant Type_Info := Get_Type_Info (Ctx, Elem_T);
       Elem_Sz : constant Natural   := Elem_Storage_Size (Elem_TI);
       Elem_Al : constant Positive  := Safe_Align (Elem_Storage_Align (Elem_TI));
@@ -1932,23 +2277,36 @@ package body A95_CG_Expr.Arrays is
          return Full_Type_Decl (Base_Type_Decl (Op_T)) = Full_Type_Decl (Base_Type_Decl (Eff_T));
       end Operand_Is_Array;
 
+      -- Determine the unconstrained base array type (for derived constrained subtypes like
+      -- `type T is new Parent (5 .. 7);`, T'Base is unconstrained with Parent's index subtype!).
+      Raw_Base_T : constant Node_Id := Full_Type_Decl (Base_Type_Decl (Eff_T));
+      Root_Arr_T : constant Node_Id := Full_Type_Decl (Root_Type_Decl (Eff_T));
+      Op_Base_T  : constant Node_Id :=
+        (if Node_Valid (Root_Arr_T)
+           and then Get_Type_Info (Ctx, Root_Arr_T).Kind = TK_Unconstrained_Array
+         then Root_Arr_T
+         elsif Node_Valid (Raw_Base_T) then Raw_Base_T
+         else Eff_T);
+
       L_Is_Arr : constant Boolean := Operand_Is_Array (L_Type);
       R_Is_Arr : constant Boolean := Operand_Is_Array (R_Type);
       LV       : constant Expr_Val :=
-        Emit_Expr (Ctx, Left, (if L_Is_Arr then Eff_T else Elem_T));
+        Emit_Expr (Ctx, Left, (if L_Is_Arr then Op_Base_T else Elem_T));
       RV       : constant Expr_Val :=
-        Emit_Expr (Ctx, Right, (if R_Is_Arr then Eff_T else Elem_T));
+        Emit_Expr (Ctx, Right, (if R_Is_Arr then Op_Base_T else Elem_T));
 
       L_Lo, L_Hi : Unbounded_String;
       R_Lo, R_Hi : Unbounded_String;
       L_Len      : Unbounded_String;
       R_Len      : Unbounded_String;
+      L_Non_Emp  : Unbounded_String;
       Tot_Len    : constant String := Next_Reg (Ctx.E, "clen");
       Tot_Bytes  : constant String := Next_Reg (Ctx.E, "cbyt");
       Alloc_Sz   : constant String := Next_Reg (Ctx.E, "casz");
       Res_Ptr    : Unbounded_String;
       Res_First  : Unbounded_String;
-      Res_Last   : constant String := Next_Reg (Ctx.E, "clst");
+      Res_Last_0 : constant String := Next_Reg (Ctx.E, "clst0");
+      Res_Last   : Unbounded_String;
       Sum_FL     : constant String := Next_Reg (Ctx.E, "cfl");
       Res        : Expr_Val;
    begin
@@ -1966,35 +2324,45 @@ package body A95_CG_Expr.Arrays is
          R_Len := To_Unbounded_String (Emit_Int_Const (Ctx, 1, "i64", "rlen"));
       end if;
 
-      -- Result lower bound (Ada 83 LRM 4.5.3(4-5) / ACVC C45345C):
+      -- Result lower bound (RM 4.5.3(5)):
       -- If Left is an array and non-null, lower bound is Left'First;
-      -- otherwise if Right is an array, result is Right (lower bound Right'First),
-      -- else Index_Subtype'First.
+      -- if Left is a null array and Right is an array, result is Right (both First AND Last!);
+      -- else Index_Subtype'First of Op_Base_T.
       if L_Is_Arr then
          declare
             L_Non_Empty : constant String := Next_Reg (Ctx.E, "clne");
             Fallback_Lo : constant String :=
-              (if R_Is_Arr then To_String (R_Lo) else Emit_Index_Subtype_First_I64 (Ctx, Eff_T, 1));
+              (if R_Is_Arr then To_String (R_Lo) else Emit_Index_Subtype_First_I64 (Ctx, Op_Base_T, 1));
             F_Reg       : constant String := Next_Reg (Ctx.E, "cfst");
          begin
             Emit_Inst (Ctx.E, L_Non_Empty & " = cmp_gt_s.i64 " & To_String (L_Len) & ", 0");
             Emit_Inst (Ctx.E, F_Reg & " = select.i64 " & L_Non_Empty & ", " & To_String (L_Lo) & ", " & Fallback_Lo);
+            L_Non_Emp := To_Unbounded_String (L_Non_Empty);
             Res_First := To_Unbounded_String (F_Reg);
          end;
       else
-         Res_First := To_Unbounded_String (Emit_Index_Subtype_First_I64 (Ctx, Eff_T, 1));
+         Res_First := To_Unbounded_String (Emit_Index_Subtype_First_I64 (Ctx, Op_Base_T, 1));
       end if;
 
       Emit_Inst (Ctx.E, Tot_Len & " = add.i64 " & To_String (L_Len) & ", " & To_String (R_Len));
       Emit_Inst (Ctx.E, Sum_FL & " = add.i64 " & To_String (Res_First) & ", " & Tot_Len);
-      Emit_Inst (Ctx.E, Res_Last & " = sub.i64 " & Sum_FL & ", 1");
+      Emit_Inst (Ctx.E, Res_Last_0 & " = sub.i64 " & Sum_FL & ", 1");
+      if L_Is_Arr and then R_Is_Arr and then Length (L_Non_Emp) > 0 then
+         declare
+            Sel_L : constant String := Next_Reg (Ctx.E, "clst");
+         begin
+            Emit_Inst (Ctx.E, Sel_L & " = select.i64 " & To_String (L_Non_Emp) & ", " & Res_Last_0 & ", " & To_String (R_Hi));
+            Res_Last := To_Unbounded_String (Sel_L);
+         end;
+      else
+         Res_Last := To_Unbounded_String (Res_Last_0);
+      end if;
 
       -- RM 4.5.3(5,7) / ACVC C45345C: When result is non-null, both bounds must belong
       -- to the index subtype of the base array type (else Constraint_Error).
-      if Ctx.Enable_Checks and then Node_Valid (Eff_T) then
+      if Ctx.Enable_Checks and then Node_Valid (Op_Base_T) then
          declare
-            Raw_Base : constant Node_Id   := Full_Type_Decl (Base_Type_Decl (Eff_T));
-            Base_T   : constant Node_Id   := (if Node_Valid (Raw_Base) then Raw_Base else Eff_T);
+            Base_T   : constant Node_Id   := Op_Base_T;
             Base_TI  : constant Type_Info := Get_Type_Info (Ctx, Base_T);
             Idx_Lo   : Unbounded_String;
             Idx_Hi   : Unbounded_String;
@@ -2056,8 +2424,8 @@ package body A95_CG_Expr.Arrays is
                begin
                   Emit_Inst (Ctx.E, Non_Null & " = cmp_gt_s.i64 " & Tot_Len & ", 0");
                   Emit_Inst (Ctx.E, Lo_Bad   & " = cmp_lt" & Sfx & To_String (Res_First) & ", " & To_String (Idx_Lo));
-                  Emit_Inst (Ctx.E, Hi_Bad   & " = cmp_gt" & Sfx & Res_Last & ", " & To_String (Idx_Hi));
-                  Emit_Inst (Ctx.E, Wrap_Bad & " = cmp_lt" & Sfx & Res_Last & ", " & To_String (Res_First));
+                  Emit_Inst (Ctx.E, Hi_Bad   & " = cmp_gt" & Sfx & To_String (Res_Last) & ", " & To_String (Idx_Hi));
+                  Emit_Inst (Ctx.E, Wrap_Bad & " = cmp_lt" & Sfx & To_String (Res_Last) & ", " & To_String (Res_First));
                   Emit_Inst (Ctx.E, B1       & " = or.i8 " & Lo_Bad & ", " & Hi_Bad);
                   Emit_Inst (Ctx.E, B2       & " = or.i8 " & B1 & ", " & Wrap_Bad);
                   Emit_Inst (Ctx.E, Fail_C   & " = and.i8 " & Non_Null & ", " & B2);
@@ -2146,7 +2514,7 @@ package body A95_CG_Expr.Arrays is
          Res.Align          := 1;
          Res.NDims          := 1;
          Res.First_Regs (1) := Res_First;
-         Res.Last_Regs (1)  := To_Unbounded_String (Res_Last);
+         Res.Last_Regs (1)  := Res_Last;
          Res.Is_Bit_Packed  := True;
          return Res;
       end if;
@@ -2251,7 +2619,7 @@ package body A95_CG_Expr.Arrays is
       Res.Align          := Elem_Al;
       Res.NDims          := 1;
       Res.First_Regs (1) := Res_First;
-      Res.Last_Regs (1)  := To_Unbounded_String (Res_Last);
+      Res.Last_Regs (1)  := Res_Last;
       return Res;
    end Emit_Array_Concat;
 
@@ -2271,7 +2639,13 @@ package body A95_CG_Expr.Arrays is
         (if LV.NDims > 0 then LV.NDims
          elsif Arr_TI.NDims > 0 then Arr_TI.NDims
          else 1);
-      Elem_T   : constant Node_Id   := Array_Component_Type (Arr_T);
+      Elem_T   : constant Node_Id   :=
+        (if Node_Valid (Arr_TI.Elem_Type)
+            and then Get_Node (Arr_TI.Elem_Type).Elem_Kind = A_Definition
+            and then Get_Node (Arr_TI.Elem_Type).Def_Kind = A_Subtype_Indication
+            and then Node_Valid (Get_Node (Arr_TI.Elem_Type).C2)
+         then Arr_TI.Elem_Type
+         else Array_Component_Type (Arr_T));
       Elem_TI  : constant Type_Info := Get_Type_Info (Ctx, Elem_T);
       Res_Slot : constant String    := Next_Reg (Ctx.E, "aeq_res");
       IV_Slot  : constant String    := Next_Reg (Ctx.E, "aeq_iv");
@@ -2288,8 +2662,9 @@ package body A95_CG_Expr.Arrays is
       Emit_Entry_Alloca (Ctx.E, IV_Slot & " = alloca.ptr 8, align 8");
       Emit_Inst (Ctx.E, "store.i8 1, " & Res_Slot & ", align 1");
 
-      -- Verify all dimension lengths match
-      for D in 1 .. ND loop
+      -- Verify all dimension lengths match (RM 4.5.2(24): any two null arrays are equal
+      -- even if their per-dimension lengths differ, e.g. (2, 3, 0) vs (3, 0, 2)!)
+      if ND = 1 then
          declare
             R_Lo, R_Hi : Unbounded_String;
             L_Len      : Unbounded_String;
@@ -2297,15 +2672,57 @@ package body A95_CG_Expr.Arrays is
             Eq_D       : constant String := Next_Reg (Ctx.E, "leq");
             Ok_D       : constant String := Next_Label (Ctx.E, "aeq_dok");
          begin
-            Get_Array_Dim_Bounds (Ctx, LV, D, L_Firsts (D), L_Lasts (D));
-            Get_Array_Dim_Bounds (Ctx, RV, D, R_Lo, R_Hi);
-            L_Len := To_Unbounded_String (Emit_Dim_Len_I64 (Ctx, To_String (L_Firsts (D)), To_String (L_Lasts (D))));
+            Get_Array_Dim_Bounds (Ctx, LV, 1, L_Firsts (1), L_Lasts (1));
+            Get_Array_Dim_Bounds (Ctx, RV, 1, R_Lo, R_Hi);
+            L_Len := To_Unbounded_String (Emit_Dim_Len_I64 (Ctx, To_String (L_Firsts (1)), To_String (L_Lasts (1))));
             R_Len := To_Unbounded_String (Emit_Dim_Len_I64 (Ctx, To_String (R_Lo), To_String (R_Hi)));
             Emit_Inst (Ctx.E, Eq_D & " = cmp_eq.i64 " & To_String (L_Len) & ", " & To_String (R_Len));
             Emit_Term (Ctx.E, "br " & Eq_D & ", " & Ok_D & ", " & Fail_Lbl);
             Emit_Label (Ctx.E, Ok_D);
          end;
-      end loop;
+      else
+         declare
+            All_Eq   : Unbounded_String := To_Unbounded_String (Emit_Int_Const (Ctx, 1, "i8", "ae1"));
+            L_Tot    : Unbounded_String := To_Unbounded_String (Emit_Int_Const (Ctx, 1, "i64", "lt1"));
+            R_Tot    : Unbounded_String := To_Unbounded_String (Emit_Int_Const (Ctx, 1, "i64", "rt1"));
+            L_Null   : constant String := Next_Reg (Ctx.E, "lnul");
+            R_Null   : constant String := Next_Reg (Ctx.E, "rnul");
+            Both_Nul : constant String := Next_Reg (Ctx.E, "bnul");
+            Chk_Eq_L : constant String := Next_Label (Ctx.E, "aeq_chk");
+            Ok_D     : constant String := Next_Label (Ctx.E, "aeq_dok");
+         begin
+            for D in 1 .. ND loop
+               declare
+                  R_Lo, R_Hi : Unbounded_String;
+                  L_Len      : Unbounded_String;
+                  R_Len      : Unbounded_String;
+                  Eq_D       : constant String := Next_Reg (Ctx.E, "leq");
+                  Nxt_Eq     : constant String := Next_Reg (Ctx.E, "aen");
+                  NL_Tot     : constant String := Next_Reg (Ctx.E, "ltn");
+                  NR_Tot     : constant String := Next_Reg (Ctx.E, "rtn");
+               begin
+                  Get_Array_Dim_Bounds (Ctx, LV, D, L_Firsts (D), L_Lasts (D));
+                  Get_Array_Dim_Bounds (Ctx, RV, D, R_Lo, R_Hi);
+                  L_Len := To_Unbounded_String (Emit_Dim_Len_I64 (Ctx, To_String (L_Firsts (D)), To_String (L_Lasts (D))));
+                  R_Len := To_Unbounded_String (Emit_Dim_Len_I64 (Ctx, To_String (R_Lo), To_String (R_Hi)));
+                  Emit_Inst (Ctx.E, Eq_D   & " = cmp_eq.i64 " & To_String (L_Len) & ", " & To_String (R_Len));
+                  Emit_Inst (Ctx.E, Nxt_Eq & " = and.i8 " & To_String (All_Eq) & ", " & Eq_D);
+                  Emit_Inst (Ctx.E, NL_Tot & " = mul.i64 " & To_String (L_Tot) & ", " & To_String (L_Len));
+                  Emit_Inst (Ctx.E, NR_Tot & " = mul.i64 " & To_String (R_Tot) & ", " & To_String (R_Len));
+                  All_Eq := To_Unbounded_String (Nxt_Eq);
+                  L_Tot  := To_Unbounded_String (NL_Tot);
+                  R_Tot  := To_Unbounded_String (NR_Tot);
+               end;
+            end loop;
+            Emit_Inst (Ctx.E, L_Null   & " = cmp_eq.i64 " & To_String (L_Tot) & ", 0");
+            Emit_Inst (Ctx.E, R_Null   & " = cmp_eq.i64 " & To_String (R_Tot) & ", 0");
+            Emit_Inst (Ctx.E, Both_Nul & " = and.i8 " & L_Null & ", " & R_Null);
+            Emit_Term (Ctx.E, "br " & Both_Nul & ", " & Done_Lbl & ", " & Chk_Eq_L);
+            Emit_Label (Ctx.E, Chk_Eq_L);
+            Emit_Term (Ctx.E, "br " & To_String (All_Eq) & ", " & Ok_D & ", " & Fail_Lbl);
+            Emit_Label (Ctx.E, Ok_D);
+         end;
+      end if;
 
       Emit_Array_Byte_Size (Ctx, L_Firsts, L_Lasts, ND, Elem_Storage_Size (Elem_TI), Tot_E, Tot_B);
       Emit_Inst (Ctx.E, "store.i64 0, " & IV_Slot & ", align 8");

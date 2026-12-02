@@ -9,6 +9,7 @@
 
 with A95_CG_Expr.Arrays;
 with A95_CG_Expr.Call;
+with A95_CG_Expr.Composite;
 with A95_Sem;
 with A95_Sem.Types;
 with A95_Univ;
@@ -191,31 +192,69 @@ package body A95_CG_Expr.Attrs is
    end Is_Exception_Prefix;
 
    function Attr_Dim_Index (Ctx : Context; Args : List_Slice) return Positive is
-      DExpr : constant Node_Id := Attr_Arg_Expr (Args, 1);
-   begin
-      if not Node_Valid (DExpr) then
-         return 1;
-      end if;
-      if Ctx.Sem /= null and then Has_Sem (DExpr) then
+      function Eval_Dim_Node (E : Node_Id; Depth : Natural := 0) return Natural is
+      begin
+         if not Node_Valid (E) or else Depth > 16 then
+            return 0;
+         end if;
+         if Ctx.Sem /= null and then Has_Sem (E) then
+            declare
+               SI : constant Sem_Info_Rec := Get_Sem (Ctx.Sem.all, E);
+            begin
+               if SI.Has_Static_Val and then SI.Static_Val.Kind = A95_Univ.SV_Int
+                 and then A95_Univ.Fits_I64 (SI.Static_Val.Int_Val)
+               then
+                  return Natural (Integer_64'Max (1, A95_Univ.To_I64 (SI.Static_Val.Int_Val)));
+               end if;
+            end;
+         end if;
          declare
-            SI : constant Sem_Info_Rec := Get_Sem (Ctx.Sem.all, DExpr);
+            ER : constant Node_Rec := Get_Node (E);
+            BI : A95_Univ.Big_Int;
+            Ok : Boolean;
          begin
-            if SI.Has_Static_Val and then SI.Static_Val.Kind = A95_Univ.SV_Int
-              and then A95_Univ.Fits_I64 (SI.Static_Val.Int_Val)
-            then
-               return Positive (Integer_64'Max (1, A95_Univ.To_I64 (SI.Static_Val.Int_Val)));
+            if ER.Elem_Kind = An_Expression then
+               if ER.Expr_Kind = A_Parenthesized_Expression then
+                  return Eval_Dim_Node (ER.C1, Depth + 1);
+               elsif ER.Expr_Kind = An_Identifier and then Node_Valid (ER.Sem_Def) then
+                  declare
+                     Decl : constant Node_Id := Decl_Of_Def_Name (ER.Sem_Def);
+                  begin
+                     if Node_Valid (Decl) then
+                        if Ctx.Sem /= null and then Has_Sem (Decl) then
+                           declare
+                              DSI : constant Sem_Info_Rec := Get_Sem (Ctx.Sem.all, Decl);
+                           begin
+                              if DSI.Has_Static_Val and then DSI.Static_Val.Kind = A95_Univ.SV_Int
+                                and then A95_Univ.Fits_I64 (DSI.Static_Val.Int_Val)
+                              then
+                                 return Natural (Integer_64'Max (1, A95_Univ.To_I64 (DSI.Static_Val.Int_Val)));
+                              end if;
+                           end;
+                        end if;
+                        if Get_Node (Decl).Decl_Kind in An_Integer_Number_Declaration | A_Constant_Declaration
+                          and then Node_Valid (Get_Node (Decl).C2)
+                        then
+                           return Eval_Dim_Node (Get_Node (Decl).C2, Depth + 1);
+                        end if;
+                     end if;
+                  end;
+               end if;
+            end if;
+            A95_Univ.Parse_Ada_Int (Name_Text (ER.Name), BI, Ok);
+            if Ok and then A95_Univ.Fits_I64 (BI) then
+               return Natural (Integer_64'Max (1, A95_Univ.To_I64 (BI)));
             end if;
          end;
+         return 0;
+      end Eval_Dim_Node;
+
+      DExpr : constant Node_Id := Attr_Arg_Expr (Args, 1);
+      Res_D : constant Natural := Eval_Dim_Node (DExpr);
+   begin
+      if Res_D >= 1 then
+         return Positive (Res_D);
       end if;
-      declare
-         BI : A95_Univ.Big_Int;
-         Ok : Boolean;
-      begin
-         A95_Univ.Parse_Ada_Int (Name_Text (Get_Node (DExpr).Name), BI, Ok);
-         if Ok and then A95_Univ.Fits_I64 (BI) then
-            return Positive (Integer_64'Max (1, A95_Univ.To_I64 (BI)));
-         end if;
-      end;
       return 1;
    end Attr_Dim_Index;
 
@@ -363,6 +402,636 @@ package body A95_CG_Expr.Attrs is
       end loop;
       return To_String (Cur_Ptr);
    end Compute_Static_Link_For_Parent;
+
+   function Stream_Has_Defaulted_Discs (T : Node_Id) return Boolean is
+      Full_T : Node_Id;
+   begin
+      if not Node_Valid (T) or else Is_Class_Wide (T) or else not Is_Unconstrained (T) then
+         return False;
+      end if;
+      Full_T := Full_Type_Decl (Base_Type_Decl (T));
+      if not Node_Valid (Full_T) then
+         return False;
+      end if;
+      declare
+         TR : constant Node_Rec := Get_Node (Full_T);
+      begin
+         if Node_Valid (TR.C1) and then Get_Node (TR.C1).Def_Kind = A_Known_Discriminant_Part then
+            declare
+               Discs : constant List_Slice := Get_Node (TR.C1).L1;
+            begin
+               if List_Length (Discs) > 0 then
+                  return Node_Valid (Get_Node (List_Item (Discs, 1)).C2);
+               end if;
+            end;
+         end if;
+      end;
+      return False;
+   end Stream_Has_Defaulted_Discs;
+
+   function Stream_SL_Prefix (Ctx : in out Context; Info : Subp_Info) return String is
+   begin
+      if Info.Needs_SL and then not Info.Is_C_Import then
+         return Compute_Static_Link_For_Parent (Ctx, Info.Parent_Subp) & ", ";
+      end if;
+      return "";
+   end Stream_SL_Prefix;
+
+   function Stream_Access_Param_Args (Info : Subp_Info; S_Ptr : String) return String is
+   begin
+      if not Info.Is_C_Import
+        and then Node_Valid (Info.Decl_Node)
+        and then List_Length (Get_Node (Info.Decl_Node).L2) >= 1
+        and then Asis."="
+          (Get_Node (List_Item (Get_Node (Info.Decl_Node).L2, 1)).Trait_Kind,
+           Asis.An_Access_Definition_Trait)
+      then
+         return S_Ptr & ", 0";
+      end if;
+      return S_Ptr;
+   end Stream_Access_Param_Args;
+
+   function Resolve_Attr_Mark_Type (Mark : Node_Id) return Node_Id is
+      T : Node_Id;
+   begin
+      if not Node_Valid (Mark) then
+         return Nil_Node_Id;
+      end if;
+      if Is_Type_Prefix (Mark, T) then
+         return T;
+      end if;
+      if Node_Valid (Get_Node (Mark).Sem_Type) then
+         return Get_Node (Mark).Sem_Type;
+      end if;
+      if Node_Valid (Get_Node (Mark).Sem_Decl) then
+         return Get_Node (Mark).Sem_Decl;
+      end if;
+      return Nil_Node_Id;
+   end Resolve_Attr_Mark_Type;
+
+   function Stream_Read_Item_Suffix (Ctx : in out Context; Info : Subp_Info) return String is
+   begin
+      if not Info.Is_C_Import
+        and then Node_Valid (Info.Decl_Node)
+        and then List_Length (Get_Node (Info.Decl_Node).L2) >= 2
+      then
+         declare
+            PS  : constant Node_Id  := List_Item (Get_Node (Info.Decl_Node).L2, 2);
+            PSR : constant Node_Rec := Get_Node (PS);
+            PT  : constant Node_Id  := Resolve_Attr_Mark_Type (PSR.C1);
+            PTI : constant Type_Info := Get_Type_Info (Ctx, PT);
+         begin
+            if Asis."/=" (PSR.Trait_Kind, Asis.An_Access_Definition_Trait)
+              and then PSR.Mode_Kind in Asis.An_Out_Mode | Asis.An_In_Out_Mode
+              and then PTI.Kind = TK_Record
+              and then Stream_Has_Defaulted_Discs (PT)
+            then
+               return ", 0";
+            end if;
+         end;
+      end if;
+      return "";
+   end Stream_Read_Item_Suffix;
+
+   -- RM 13.13.2(9)/(22): Find a user-defined stream attribute override on T,
+   -- walking untagged derived-type parents (A_Derived_Type_Definition) for inheritance.
+   function Find_Stream_Override
+     (Ctx : Context;
+      T   : Node_Id;
+      AK  : Asis.Attribute_Kinds) return Node_Id
+   is
+      Cur : Node_Id := (if Node_Valid (T) then Full_Type_Decl (Base_Type_Decl (T)) else Nil_Node_Id);
+   begin
+      if Ctx.Sem = null then
+         return Nil_Node_Id;
+      end if;
+      for Step in 1 .. 16 loop
+         exit when not Node_Valid (Cur);
+         if Has_Sem (Cur) then
+            declare
+               SI  : constant Sem_Info_Rec := Get_Sem (Ctx.Sem.all, Cur);
+               Sub : constant Node_Id :=
+                 (case AK is
+                     when An_Input_Attribute  => SI.Stream_Input,
+                     when An_Output_Attribute => SI.Stream_Output,
+                     when A_Read_Attribute    => SI.Stream_Read,
+                     when A_Write_Attribute   => SI.Stream_Write,
+                     when others              => Nil_Node_Id);
+            begin
+               if Node_Valid (Sub) then
+                  return Sub;
+               end if;
+            end;
+         end if;
+         -- Walk untagged derived type parent only (tagged record extensions do not inherit stream ops)
+         declare
+            CR   : constant Node_Rec := Get_Node (Cur);
+            TDef : constant Node_Id  := CR.C2;
+         begin
+            if Node_Valid (TDef)
+              and then Get_Node (TDef).Def_Kind = A_Type_Definition
+              and then Get_Node (TDef).Type_Kind = A_Derived_Type_Definition
+              and then Node_Valid (Get_Node (TDef).C1)
+            then
+               declare
+                  P_Sub : constant Node_Id := Get_Node (TDef).C1;
+                  PT    : Node_Id := Get_Node (P_Sub).Sem_Type;
+                  NF    : Node_Id;
+               begin
+                  if not Node_Valid (PT) and then Get_Node (P_Sub).Def_Kind = A_Subtype_Indication
+                    and then Node_Valid (Get_Node (P_Sub).C1)
+                  then
+                     PT := Resolve_Attr_Mark_Type (Get_Node (P_Sub).C1);
+                  elsif not Node_Valid (PT) then
+                     PT := Resolve_Attr_Mark_Type (P_Sub);
+                  end if;
+                  NF := (if Node_Valid (PT) then Full_Type_Decl (Base_Type_Decl (PT)) else Nil_Node_Id);
+                  if Node_Valid (NF) and then NF /= Cur then
+                     Cur := NF;
+                  else
+                     exit;
+                  end if;
+               end;
+            else
+               exit;
+            end if;
+         end;
+      end loop;
+      return Nil_Node_Id;
+   end Find_Stream_Override;
+
+   -- RM 13.13.2(9)/(25), RM 3.4(27): When an untagged derived record type with a new
+   -- discriminant part (e.g. `type Derived2 (D : Int) is new Parent (D1 => D, D2 => D, B => False)`)
+   -- inherits `Parent'Input`, the inherited function populates `Parent`'s discriminants at their
+   -- prefix offsets but leaves `Derived2`'s own discriminant field(s) uninitialized. Propagate
+   -- parent discriminant values into derived discriminant fields and check fixed/shared constraints.
+   procedure Sync_Derived_Discs_From_Parent
+     (Ctx     : in out Context;
+      Buf_Ptr : String;
+      Rec_T   : Node_Id)
+   is
+      Full_Rec : constant Node_Id := (if Node_Valid (Rec_T) then Full_Type_Decl (Base_Type_Decl (Rec_T)) else Nil_Node_Id);
+      type Node_Buf is array (1 .. 16) of Node_Id;
+      Chain     : Node_Buf := (others => Nil_Node_Id);
+      Par_Chain : Node_Buf := (others => Nil_Node_Id);
+      Chain_Len : Natural := 0;
+
+      function Resolve_Derived_Parent (T : Node_Id) return Node_Id is
+         TR   : constant Node_Rec := Get_Node (T);
+         TDef : constant Node_Id  := TR.C2;
+      begin
+         if Node_Valid (TDef)
+           and then Get_Node (TDef).Def_Kind = A_Type_Definition
+           and then Get_Node (TDef).Type_Kind = A_Derived_Type_Definition
+           and then Node_Valid (Get_Node (TDef).C1)
+         then
+            declare
+               P_Sub : constant Node_Id := Get_Node (TDef).C1;
+               PT    : Node_Id := Get_Node (P_Sub).Sem_Type;
+               NF    : Node_Id;
+            begin
+               if not Node_Valid (PT) and then Get_Node (P_Sub).Def_Kind = A_Subtype_Indication
+                 and then Node_Valid (Get_Node (P_Sub).C1)
+               then
+                  PT := Resolve_Attr_Mark_Type (Get_Node (P_Sub).C1);
+               elsif not Node_Valid (PT) then
+                  PT := Resolve_Attr_Mark_Type (P_Sub);
+               end if;
+               NF := (if Node_Valid (PT) then Full_Type_Decl (Base_Type_Decl (PT)) else Nil_Node_Id);
+               if Node_Valid (NF) and then NF /= T then
+                  return NF;
+               end if;
+            end;
+         end if;
+         return Nil_Node_Id;
+      end Resolve_Derived_Parent;
+
+      procedure Collect_Visible_Discs
+        (T      : Node_Id;
+         Defs   : out Node_Buf;
+         Types  : out Node_Buf;
+         Count  : out Natural)
+      is
+         Cur : Node_Id := T;
+      begin
+         Defs  := (others => Nil_Node_Id);
+         Types := (others => Nil_Node_Id);
+         Count := 0;
+         for Step in 1 .. 16 loop
+            exit when not Node_Valid (Cur);
+            declare
+               CR : constant Node_Rec := Get_Node (Cur);
+            begin
+               if Node_Valid (CR.C1) and then Get_Node (CR.C1).Def_Kind = A_Known_Discriminant_Part then
+                  declare
+                     DL : constant List_Slice := Get_Node (CR.C1).L1;
+                  begin
+                     for I in 1 .. List_Length (DL) loop
+                        declare
+                           DS  : constant Node_Id  := List_Item (DL, I);
+                           DSR : constant Node_Rec := Get_Node (DS);
+                           DT  : Node_Id           := DSR.Sem_Type;
+                        begin
+                           if not Node_Valid (DT) and then Node_Valid (DSR.C1) then
+                              DT := Resolve_Attr_Mark_Type (DSR.C1);
+                           end if;
+                           for K in 1 .. List_Length (DSR.L1) loop
+                              if Count < Defs'Last then
+                                 Count := Count + 1;
+                                 Defs (Count)  := List_Item (DSR.L1, K);
+                                 Types (Count) :=
+                                   (if Node_Valid (Get_Node (Defs (Count)).Sem_Type)
+                                    then Get_Node (Defs (Count)).Sem_Type
+                                    else DT);
+                              end if;
+                           end loop;
+                        end;
+                     end loop;
+                  end;
+                  return;
+               end if;
+               Cur := Resolve_Derived_Parent (Cur);
+            end;
+         end loop;
+      end Collect_Visible_Discs;
+
+      function Find_Field (T1, T2, Def_N : Node_Id; FE : out Field_Entry) return Boolean is
+         K1 : Unsigned_64;
+         K2 : Unsigned_64;
+         K3 : Unsigned_64;
+      begin
+         FE := (others => <>);
+         if not Node_Valid (Def_N) then
+            return False;
+         end if;
+         if Node_Valid (Full_Rec) then
+            K1 := Make_Pair_Key (Full_Rec, Def_N);
+            if Ctx.Fields.Contains (K1) then
+               FE := Ctx.Fields.Element (K1);
+               return True;
+            end if;
+         end if;
+         if Node_Valid (T1) then
+            K2 := Make_Pair_Key (T1, Def_N);
+            if Ctx.Fields.Contains (K2) then
+               FE := Ctx.Fields.Element (K2);
+               return True;
+            end if;
+         end if;
+         if Node_Valid (T2) then
+            K3 := Make_Pair_Key (T2, Def_N);
+            if Ctx.Fields.Contains (K3) then
+               FE := Ctx.Fields.Element (K3);
+               return True;
+            end if;
+         end if;
+         return False;
+      end Find_Field;
+
+      function Field_Ptr (Off : Natural) return String is
+      begin
+         if Off = 0 then
+            return Buf_Ptr;
+         else
+            declare
+               R : constant String := Pir_Emit.Next_Reg (Ctx.E, "sdfp");
+            begin
+               Pir_Emit.Emit_Inst (Ctx.E, R & " = ptr_add.i64 " & Buf_Ptr & ", " & Pir_Emit.Img (Off));
+               return R;
+            end;
+         end if;
+      end Field_Ptr;
+
+      Cur : Node_Id := Full_Rec;
+   begin
+      if Ctx.Sem = null or else not Node_Valid (Full_Rec) then
+         return;
+      end if;
+      -- Collect untagged derivation chain up to the ancestor declaring Stream_Input
+      for Step in 1 .. 16 loop
+         exit when not Node_Valid (Cur);
+         if Has_Sem (Cur) and then Node_Valid (Get_Sem (Ctx.Sem.all, Cur).Stream_Input) then
+            exit;
+         end if;
+         declare
+            PT : constant Node_Id := Resolve_Derived_Parent (Cur);
+         begin
+            exit when not Node_Valid (PT);
+            Chain_Len := Chain_Len + 1;
+            Chain (Chain_Len)     := Cur;
+            Par_Chain (Chain_Len) := PT;
+            Cur := PT;
+         end;
+      end loop;
+
+      -- Walk parent-to-child so each derived level sees its parent's populated discriminants
+      for Step in reverse 1 .. Chain_Len loop
+         declare
+            D_Rec : constant Node_Id  := Chain (Step);
+            P_Rec : constant Node_Id  := Par_Chain (Step);
+            DR    : constant Node_Rec := Get_Node (D_Rec);
+            TDef  : constant Node_Id  := DR.C2;
+            P_Sub : constant Node_Id  := (if Node_Valid (TDef) then Get_Node (TDef).C1 else Nil_Node_Id);
+         begin
+            if Node_Valid (DR.C1) and then Get_Node (DR.C1).Def_Kind = A_Known_Discriminant_Part
+              and then Node_Valid (P_Sub) and then Get_Node (P_Sub).Def_Kind = A_Subtype_Indication
+              and then Node_Valid (Get_Node (P_Sub).C2)
+              and then Asis."=" (Get_Node (Get_Node (P_Sub).C2).Constraint_Kind, Asis.A_Discriminant_Constraint)
+            then
+               declare
+                  Dummy_TI  : constant Type_Info := Get_Type_Info (Ctx, D_Rec);
+                  pragma Unreferenced (Dummy_TI);
+                  Own_Defs  : Node_Buf;
+                  Own_Types : Node_Buf;
+                  Own_Cnt   : Natural := 0;
+                  Par_Defs  : Node_Buf;
+                  Par_Types : Node_Buf;
+                  Par_Cnt   : Natural := 0;
+                  Written   : array (1 .. 16) of Boolean := (others => False);
+                  Own_I64   : array (1 .. 16) of Unbounded_String;
+                  Assocs    : constant List_Slice := Get_Node (Get_Node (P_Sub).C2).L1;
+                  Pos_K     : Natural := 0;
+
+                  procedure Sync_One (PD_Idx : Positive; Expr_N : Node_Id) is
+                     P_Def : constant Node_Id := Par_Defs (PD_Idx);
+                     P_T   : constant Node_Id := Par_Types (PD_Idx);
+                     P_TI  : constant Type_Info := Get_Type_Info (Ctx, P_T);
+                     P_FE  : Field_Entry;
+                  begin
+                     if not Node_Valid (P_Def) or else not Node_Valid (Expr_N)
+                       or else not Find_Field (D_Rec, P_Rec, P_Def, P_FE)
+                     then
+                        return;
+                     end if;
+                     declare
+                        SP     : constant String  := Elem_Storage_Pir_Type (Ctx, P_TI);
+                        P_Al   : constant Positive := Natural'Max (1, Elem_Storage_Align (P_TI));
+                        Raw    : constant String  := Pir_Emit.Next_Reg (Ctx.E, "sdpv");
+                        Val_R  : Unbounded_String;
+                        Val64  : Unbounded_String;
+                        ER     : constant Node_Rec := Get_Node (Expr_N);
+                        Own_I  : Natural := 0;
+                     begin
+                        Pir_Emit.Emit_Inst (Ctx.E, Raw & " = load." & SP & " " & Field_Ptr (P_FE.Byte_Offset) & ", align " & Pir_Emit.Img (P_Al));
+                        if SP /= To_String (P_TI.Pir_Type) then
+                           Val_R := To_Unbounded_String (Emit_Int_Convert (Ctx, Raw, SP, To_String (P_TI.Pir_Type), P_TI.Is_Unsigned));
+                        else
+                           Val_R := To_Unbounded_String (Raw);
+                        end if;
+                        Val64 := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Val_R), To_String (P_TI.Pir_Type), P_TI.Is_Unsigned));
+
+                        if ER.Elem_Kind = An_Expression and then ER.Expr_Kind = An_Identifier then
+                           declare
+                              Nm : constant String := To_Lower (Name_Text (ER.Name));
+                           begin
+                              for OI in 1 .. Own_Cnt loop
+                                 if (Node_Valid (ER.Sem_Def) and then ER.Sem_Def = Own_Defs (OI))
+                                   or else To_Lower (Name_Text (Get_Node (Own_Defs (OI)).Name)) = Nm
+                                 then
+                                    Own_I := OI;
+                                    exit;
+                                 end if;
+                              end loop;
+                           end;
+                        end if;
+
+                        if Own_I > 0 then
+                           if not Written (Own_I) then
+                              declare
+                                 O_T  : constant Node_Id   := Own_Types (Own_I);
+                                 O_TI : constant Type_Info := Get_Type_Info (Ctx, O_T);
+                                 O_FE : Field_Entry;
+                              begin
+                                 if Find_Field (D_Rec, P_Rec, Own_Defs (Own_I), O_FE) then
+                                    declare
+                                       Conv  : constant String :=
+                                         Emit_Typed_Scalar_Convert
+                                           (Ctx, To_String (Val_R), P_T, To_String (P_TI.Pir_Type),
+                                            O_T, To_String (O_TI.Pir_Type), Check_Range => Ctx.Enable_Checks);
+                                       O_SP  : constant String   := Elem_Storage_Pir_Type (Ctx, O_TI);
+                                       O_Al  : constant Positive := Natural'Max (1, Elem_Storage_Align (O_TI));
+                                       St_V  : constant String   :=
+                                         (if O_SP /= To_String (O_TI.Pir_Type)
+                                          then Emit_Int_Convert (Ctx, Conv, To_String (O_TI.Pir_Type), O_SP, O_TI.Is_Unsigned)
+                                          else Conv);
+                                    begin
+                                       Pir_Emit.Emit_Inst
+                                         (Ctx.E, "store." & O_SP & " " & St_V & ", "
+                                          & Field_Ptr (O_FE.Byte_Offset) & ", align " & Pir_Emit.Img (O_Al));
+                                       Written (Own_I) := True;
+                                       Own_I64 (Own_I) :=
+                                         To_Unbounded_String (Emit_Widen_To_I64 (Ctx, Conv, To_String (O_TI.Pir_Type), O_TI.Is_Unsigned));
+                                    end;
+                                 end if;
+                              end;
+                           elsif Ctx.Enable_Checks then
+                              declare
+                                 Neq : constant String := Pir_Emit.Next_Reg (Ctx.E, "sdne");
+                              begin
+                                 Pir_Emit.Emit_Inst (Ctx.E, Neq & " = cmp_ne.i64 " & To_String (Val64) & ", " & To_String (Own_I64 (Own_I)));
+                                 Emit_Check_Fail_If (Ctx, Neq, Constraint_Error_Tag (Ctx));
+                              end;
+                           end if;
+                        elsif Ctx.Enable_Checks then
+                           declare
+                              EV    : constant Expr_Val := Emit_Expr (Ctx, Expr_N, P_T);
+                              Exp64 : constant String   :=
+                                Emit_Widen_To_I64 (Ctx, To_String (EV.Reg), To_String (EV.Pir_Type), P_TI.Is_Unsigned);
+                              Neq   : constant String   := Pir_Emit.Next_Reg (Ctx.E, "sdne");
+                           begin
+                              Pir_Emit.Emit_Inst (Ctx.E, Neq & " = cmp_ne.i64 " & To_String (Val64) & ", " & Exp64);
+                              Emit_Check_Fail_If (Ctx, Neq, Constraint_Error_Tag (Ctx));
+                           end;
+                        end if;
+                     end;
+                  end Sync_One;
+               begin
+                  Collect_Visible_Discs (D_Rec, Own_Defs, Own_Types, Own_Cnt);
+                  Collect_Visible_Discs (P_Rec, Par_Defs, Par_Types, Par_Cnt);
+                  for I in 1 .. List_Length (Assocs) loop
+                     declare
+                        A_N    : constant Node_Id  := List_Item (Assocs, I);
+                        A_R    : constant Node_Rec := Get_Node (A_N);
+                        Expr_N : constant Node_Id  := (if A_R.Elem_Kind = An_Association then A_R.C2 else A_N);
+                     begin
+                        if A_R.Elem_Kind = An_Association and then List_Length (A_R.L1) > 0 then
+                           for S in 1 .. List_Length (A_R.L1) loop
+                              declare
+                                 Want : constant String := To_Lower (Name_Text (Get_Node (List_Item (A_R.L1, S)).Name));
+                              begin
+                                 for PI in 1 .. Par_Cnt loop
+                                    if To_Lower (Name_Text (Get_Node (Par_Defs (PI)).Name)) = Want then
+                                       Sync_One (PI, Expr_N);
+                                       exit;
+                                    end if;
+                                 end loop;
+                              end;
+                           end loop;
+                        else
+                           Pos_K := Pos_K + 1;
+                           if Pos_K <= Par_Cnt then
+                              Sync_One (Pos_K, Expr_N);
+                           end if;
+                        end if;
+                     end;
+                  end loop;
+               end;
+            end if;
+         end;
+      end loop;
+   end Sync_Derived_Discs_From_Parent;
+
+   -- Resolve a stream attribute subprogram, following renaming-as-body inside generic
+   -- instantiations (where Emit_Decl_Item aliases the renaming node in Ctx.Subps) and
+   -- unwrapping subprogram renamings.
+   function Resolve_Stream_Subp (Ctx : in out Context; Subp_D : Node_Id) return Subp_Info is
+      Cur : Node_Id := Subp_D;
+   begin
+      for Step in 1 .. 16 loop
+         exit when not Node_Valid (Cur);
+         declare
+            CR : constant Node_Rec := Get_Node (Cur);
+         begin
+            if CR.Elem_Kind = A_Declaration
+              and then CR.Decl_Kind in A_Procedure_Declaration | A_Function_Declaration
+              and then Node_Valid (CR.Sem_Body)
+              and then Get_Node (CR.Sem_Body).Elem_Kind = A_Declaration
+              and then Get_Node (CR.Sem_Body).Decl_Kind in
+                A_Procedure_Renaming_Declaration | A_Function_Renaming_Declaration
+              and then Get_Node (CR.Sem_Body).Is_Part_Of_Instance
+            then
+               Cur := CR.Sem_Body;
+            elsif CR.Elem_Kind = A_Declaration
+              and then CR.Decl_Kind in
+                A_Procedure_Renaming_Declaration | A_Function_Renaming_Declaration
+              and then not Ctx.Subps.Contains (Cur)
+              and then Node_Valid (CR.C2)
+            then
+               declare
+                  T  : Node_Id := CR.C2;
+                  TR : constant Node_Rec := Get_Node (T);
+               begin
+                  if Node_Valid (TR.Sem_Decl) then
+                     T := TR.Sem_Decl;
+                  elsif Node_Valid (TR.Sem_Def) then
+                     T := Decl_Of_Def_Name (TR.Sem_Def);
+                  elsif TR.Expr_Kind = A_Selected_Component and then Node_Valid (TR.C2) then
+                     if Node_Valid (Get_Node (TR.C2).Sem_Decl) then
+                        T := Get_Node (TR.C2).Sem_Decl;
+                     elsif Node_Valid (Get_Node (TR.C2).Sem_Def) then
+                        T := Decl_Of_Def_Name (Get_Node (TR.C2).Sem_Def);
+                     end if;
+                  end if;
+                  if Node_Valid (T) and then T /= Cur then
+                     Cur := T;
+                  else
+                     exit;
+                  end if;
+               end;
+            else
+               exit;
+            end if;
+         end;
+      end loop;
+      return Resolve_Or_Register_Subp (Ctx, Cur);
+   end Resolve_Stream_Subp;
+
+   function Find_Storage_Pool_Expr (Acc_T : Node_Id) return Node_Id is
+      Cur : Node_Id := (if Node_Valid (Acc_T) then Full_Type_Decl (Base_Type_Decl (Acc_T)) else Nil_Node_Id);
+
+      function Scan_Slice (L : List_Slice; Target : Node_Id) return Node_Id is
+         T_Full : constant Node_Id := Full_Type_Decl (Base_Type_Decl (Target));
+      begin
+         for I in 1 .. List_Length (L) loop
+            declare
+               It : constant Node_Id  := List_Item (L, I);
+               IR : constant Node_Rec := Get_Node (It);
+            begin
+               if IR.Elem_Kind = A_Clause
+                 and then Asis."=" (IR.Clause_Kind, Asis.A_Representation_Clause)
+                 and then Asis."=" (IR.Rep_Clause_Kind, Asis.An_Attribute_Definition_Clause)
+                 and then Node_Valid (IR.C1)
+                 and then Get_Node (IR.C1).Expr_Kind = An_Attribute_Reference
+                 and then Get_Node (IR.C1).Attr_Kind = A_Storage_Pool_Attribute
+                 and then Node_Valid (IR.C2)
+               then
+                  declare
+                     Pfx_N  : constant Node_Id := Get_Node (IR.C1).C1;
+                     Pfx_T  : constant Node_Id := Resolve_Attr_Mark_Type (Pfx_N);
+                     P_Full : constant Node_Id :=
+                       (if Node_Valid (Pfx_T) then Full_Type_Decl (Base_Type_Decl (Pfx_T)) else Nil_Node_Id);
+                  begin
+                     if P_Full = T_Full or else Pfx_T = Target then
+                        return IR.C2;
+                     end if;
+                  end;
+               end if;
+            end;
+         end loop;
+         return Nil_Node_Id;
+      end Scan_Slice;
+   begin
+      for Step in 1 .. 16 loop
+         exit when not Node_Valid (Cur);
+         declare
+            Par : constant Node_Id := Get_Node (Cur).Parent;
+            Res : Node_Id := Nil_Node_Id;
+         begin
+            if Node_Valid (Par) then
+               declare
+                  PR : constant Node_Rec := Get_Node (Par);
+               begin
+                  Res := Scan_Slice (PR.L1, Cur);
+                  if not Node_Valid (Res) then
+                     Res := Scan_Slice (PR.L2, Cur);
+                  end if;
+                  if not Node_Valid (Res) then
+                     Res := Scan_Slice (PR.L3, Cur);
+                  end if;
+                  if not Node_Valid (Res) then
+                     Res := Scan_Slice (PR.L4, Cur);
+                  end if;
+                  if Node_Valid (Res) then
+                     return Res;
+                  end if;
+               end;
+            end if;
+         end;
+         -- RM 13.11(15): Derived access type inherits parent's storage pool unless specified
+         declare
+            C2 : constant Node_Id := Get_Node (Cur).C2;
+         begin
+            if Node_Valid (C2)
+              and then Get_Node (C2).Elem_Kind = A_Definition
+              and then Get_Node (C2).Def_Kind = A_Type_Definition
+              and then Get_Node (C2).Type_Kind = A_Derived_Type_Definition
+              and then Node_Valid (Get_Node (C2).C1)
+            then
+               declare
+                  Sub : Node_Id := Get_Node (C2).C1;
+               begin
+                  if Get_Node (Sub).Elem_Kind = A_Definition
+                    and then Get_Node (Sub).Def_Kind = A_Subtype_Indication
+                    and then Node_Valid (Get_Node (Sub).C1)
+                  then
+                     Sub := Get_Node (Sub).C1;
+                  end if;
+                  declare
+                     Nxt : constant Node_Id := Resolve_Attr_Mark_Type (Sub);
+                     NF  : constant Node_Id :=
+                       (if Node_Valid (Nxt) then Full_Type_Decl (Base_Type_Decl (Nxt)) else Nil_Node_Id);
+                  begin
+                     exit when not Node_Valid (NF) or else NF = Cur;
+                     Cur := NF;
+                  end;
+               end;
+            else
+               exit;
+            end if;
+         end;
+      end loop;
+      return Nil_Node_Id;
+   end Find_Storage_Pool_Expr;
 
    function Is_Std_Character_Type (Ctx : Context; T : Node_Id) return Boolean is
       FT : constant Node_Id := Full_Type_Decl (Base_Type_Decl (T));
@@ -706,16 +1375,22 @@ package body A95_CG_Expr.Attrs is
       Is_Output : Boolean);
 
    procedure Emit_Stream_Read_Type
-     (Ctx     : in out Context;
-      S_Ptr   : String;
-      Dst_Ptr : String;
-      T       : Node_Id);
+     (Ctx           : in out Context;
+      S_Ptr         : String;
+      Dst_Ptr       : String;
+      T             : Node_Id;
+      Include_Discs : Boolean := False);
 
    procedure Emit_Stream_Read_Raw
      (Ctx     : in out Context;
       S_Ptr   : String;
       Dst_Ptr : String;
       Len_I64 : String);
+
+   function Emit_Class_Wide_Stream_Input
+     (Ctx     : in out Context;
+      S_Ptr   : String;
+      CW_Type : Node_Id) return Expr_Val;
 
    -- =========================================================================
    -- Main Attribute Evaluator
@@ -1490,6 +2165,191 @@ package body A95_CG_Expr.Attrs is
                Res.Pir_Type := To_Unbounded_String (PT);
                Res.Align    := DTI.Align;
 
+               -- RM 3.5(40-55): 'Wide_Value receives a Wide_String (16-bit elements).
+               -- For Wide_Character'Wide_Value, handle graphic wide character literals
+               -- 'X' (including codepoints > 255) directly; otherwise narrow Wide_String
+               -- to 8-bit String on secondary stack (raising Constraint_Error if > 255).
+               if AK = A_Wide_Value_Attribute then
+                  declare
+                     SL64  : constant String := Emit_Widen_To_I64 (Ctx, To_String (SL), "i32", False);
+                     Is_WC : constant Boolean := Is_Std_Character_Type (Ctx, DT) and then DTI.Byte_Size = 2;
+                     WC_Ok : constant String := Pir_Emit.Next_Label (Ctx.E, "wv_wcg");
+                     WC_NR : constant String := Pir_Emit.Next_Label (Ctx.E, "wv_nrw");
+                     WC_Dn : constant String := Pir_Emit.Next_Label (Ctx.E, "wv_dn");
+                     WC_Av : constant String := Pir_Emit.Next_Reg (Ctx.E, "wv_res");
+                  begin
+                     if Is_WC then
+                        declare
+                           Lo_V   : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvl");
+                           Hi_V   : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvh");
+                           L1_H   : constant String := Pir_Emit.Next_Label (Ctx.E, "wvlh");
+                           L1_B   : constant String := Pir_Emit.Next_Label (Ctx.E, "wvlb");
+                           L1_E   : constant String := Pir_Emit.Next_Label (Ctx.E, "wvle");
+                           L2_H   : constant String := Pir_Emit.Next_Label (Ctx.E, "wvhh");
+                           L2_B   : constant String := Pir_Emit.Next_Label (Ctx.E, "wvhb");
+                           L2_E   : constant String := Pir_Emit.Next_Label (Ctx.E, "wvhe");
+                           Cur_L  : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvcl");
+                           Cur_H  : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvch");
+                           Cnd1   : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvc1");
+                           P1     : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvp1");
+                           Ch1    : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvch1");
+                           Sp1    : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvsp1");
+                           Nx1    : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvn1");
+                           L1_N   : constant String := Pir_Emit.Next_Label (Ctx.E, "wvln");
+                           Cnd2   : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvc2");
+                           HSub   : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvhs");
+                           P2     : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvp2");
+                           Ch2    : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvch2");
+                           Sp2    : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvsp2");
+                           L2_N   : constant String := Pir_Emit.Next_Label (Ctx.E, "wvhn");
+                           TLen   : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvtl");
+                           Is3    : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvis3");
+                           QChk   : constant String := Pir_Emit.Next_Label (Ctx.E, "wvqc");
+                           QP1    : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvqp1");
+                           QP2    : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvqp2");
+                           QC1    : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvqc1");
+                           QC2    : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvqc2");
+                           Q1Ok   : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvq1");
+                           Q2Ok   : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvq2");
+                           QBoth  : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvqb");
+                           LoP1   : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvlp1");
+                           LoP2   : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvlp2");
+                           MP     : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvmp");
+                           Mid    : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvmid");
+                           B_Lt32 : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvlt");
+                           B_Ge7F : constant String := Pir_Emit.Next_Reg (Ctx.E, "wv7f");
+                           B_Le9F : constant String := Pir_Emit.Next_Reg (Ctx.E, "wv9f");
+                           B_C1   : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvc1r");
+                           B_FFFE : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvfe");
+                           B_Bad1 : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvb1");
+                           B_Bad  : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvbd");
+                        begin
+                           Pir_Emit.Emit_Entry_Alloca (Ctx.E, Lo_V & " = alloca i64, align 8");
+                           Pir_Emit.Emit_Entry_Alloca (Ctx.E, Hi_V & " = alloca i64, align 8");
+                           Pir_Emit.Emit_Entry_Alloca (Ctx.E, WC_Av & " = alloca i16, align 2");
+                           Pir_Emit.Emit_Inst (Ctx.E, "store.i64 0, " & Lo_V & ", align 8");
+                           Pir_Emit.Emit_Inst (Ctx.E, "store.i64 " & SL64 & ", " & Hi_V & ", align 8");
+                           Pir_Emit.Emit_Term (Ctx.E, "jmp " & L1_H);
+                           Pir_Emit.Emit_Label (Ctx.E, L1_H);
+                           Pir_Emit.Emit_Inst (Ctx.E, Cur_L & " = load.i64 " & Lo_V & ", align 8");
+                           Pir_Emit.Emit_Inst (Ctx.E, Cnd1 & " = cmp_lt_s.i64 " & Cur_L & ", " & SL64);
+                           Pir_Emit.Emit_Term (Ctx.E, "br " & Cnd1 & ", " & L1_B & ", " & L1_E);
+                           Pir_Emit.Emit_Label (Ctx.E, L1_B);
+                           Pir_Emit.Emit_Inst (Ctx.E, P1 & " = elem_ptr i16, " & To_String (SP) & ", " & Cur_L);
+                           Pir_Emit.Emit_Inst (Ctx.E, Ch1 & " = load.i16 " & P1 & ", align 2");
+                           Pir_Emit.Emit_Inst (Ctx.E, Sp1 & " = cmp_eq.i16 " & Ch1 & ", 32");
+                           Pir_Emit.Emit_Term (Ctx.E, "br " & Sp1 & ", " & L1_N & ", " & L1_E);
+                           Pir_Emit.Emit_Label (Ctx.E, L1_N);
+                           Pir_Emit.Emit_Inst (Ctx.E, Nx1 & " = add.i64 " & Cur_L & ", 1");
+                           Pir_Emit.Emit_Inst (Ctx.E, "store.i64 " & Nx1 & ", " & Lo_V & ", align 8");
+                           Pir_Emit.Emit_Term (Ctx.E, "jmp " & L1_H);
+                           Pir_Emit.Emit_Label (Ctx.E, L1_E);
+                           Pir_Emit.Emit_Term (Ctx.E, "jmp " & L2_H);
+                           Pir_Emit.Emit_Label (Ctx.E, L2_H);
+                           Pir_Emit.Emit_Inst (Ctx.E, Cur_H & " = load.i64 " & Hi_V & ", align 8");
+                           Pir_Emit.Emit_Inst (Ctx.E, Cnd2 & " = cmp_gt_s.i64 " & Cur_H & ", " & Cur_L);
+                           Pir_Emit.Emit_Term (Ctx.E, "br " & Cnd2 & ", " & L2_B & ", " & L2_E);
+                           Pir_Emit.Emit_Label (Ctx.E, L2_B);
+                           Pir_Emit.Emit_Inst (Ctx.E, HSub & " = sub.i64 " & Cur_H & ", 1");
+                           Pir_Emit.Emit_Inst (Ctx.E, P2 & " = elem_ptr i16, " & To_String (SP) & ", " & HSub);
+                           Pir_Emit.Emit_Inst (Ctx.E, Ch2 & " = load.i16 " & P2 & ", align 2");
+                           Pir_Emit.Emit_Inst (Ctx.E, Sp2 & " = cmp_eq.i16 " & Ch2 & ", 32");
+                           Pir_Emit.Emit_Term (Ctx.E, "br " & Sp2 & ", " & L2_N & ", " & L2_E);
+                           Pir_Emit.Emit_Label (Ctx.E, L2_N);
+                           Pir_Emit.Emit_Inst (Ctx.E, "store.i64 " & HSub & ", " & Hi_V & ", align 8");
+                           Pir_Emit.Emit_Term (Ctx.E, "jmp " & L2_H);
+                           Pir_Emit.Emit_Label (Ctx.E, L2_E);
+                           Pir_Emit.Emit_Inst (Ctx.E, TLen & " = sub.i64 " & Cur_H & ", " & Cur_L);
+                           Pir_Emit.Emit_Inst (Ctx.E, Is3 & " = cmp_eq.i64 " & TLen & ", 3");
+                           Pir_Emit.Emit_Term (Ctx.E, "br " & Is3 & ", " & QChk & ", " & WC_NR);
+                           Pir_Emit.Emit_Label (Ctx.E, QChk);
+                           Pir_Emit.Emit_Inst (Ctx.E, LoP1 & " = add.i64 " & Cur_L & ", 1");
+                           Pir_Emit.Emit_Inst (Ctx.E, LoP2 & " = add.i64 " & Cur_L & ", 2");
+                           Pir_Emit.Emit_Inst (Ctx.E, QP1 & " = elem_ptr i16, " & To_String (SP) & ", " & Cur_L);
+                           Pir_Emit.Emit_Inst (Ctx.E, QP2 & " = elem_ptr i16, " & To_String (SP) & ", " & LoP2);
+                           Pir_Emit.Emit_Inst (Ctx.E, QC1 & " = load.i16 " & QP1 & ", align 2");
+                           Pir_Emit.Emit_Inst (Ctx.E, QC2 & " = load.i16 " & QP2 & ", align 2");
+                           Pir_Emit.Emit_Inst (Ctx.E, Q1Ok & " = cmp_eq.i16 " & QC1 & ", 39");
+                           Pir_Emit.Emit_Inst (Ctx.E, Q2Ok & " = cmp_eq.i16 " & QC2 & ", 39");
+                           Pir_Emit.Emit_Inst (Ctx.E, QBoth & " = and.i8 " & Q1Ok & ", " & Q2Ok);
+                           Pir_Emit.Emit_Term (Ctx.E, "br " & QBoth & ", " & WC_Ok & ", " & WC_NR);
+                           Pir_Emit.Emit_Label (Ctx.E, WC_Ok);
+                           Pir_Emit.Emit_Inst (Ctx.E, MP & " = elem_ptr i16, " & To_String (SP) & ", " & LoP1);
+                           Pir_Emit.Emit_Inst (Ctx.E, Mid & " = load.i16 " & MP & ", align 2");
+                           Pir_Emit.Emit_Inst (Ctx.E, B_Lt32 & " = cmp_lt_u.i16 " & Mid & ", 32");
+                           Pir_Emit.Emit_Inst (Ctx.E, B_Ge7F & " = cmp_ge_u.i16 " & Mid & ", 127");
+                           Pir_Emit.Emit_Inst (Ctx.E, B_Le9F & " = cmp_le_u.i16 " & Mid & ", 159");
+                           Pir_Emit.Emit_Inst (Ctx.E, B_C1 & " = and.i8 " & B_Ge7F & ", " & B_Le9F);
+                           Pir_Emit.Emit_Inst (Ctx.E, B_FFFE & " = cmp_ge_u.i16 " & Mid & ", 65534");
+                           Pir_Emit.Emit_Inst (Ctx.E, B_Bad1 & " = or.i8 " & B_Lt32 & ", " & B_C1);
+                           Pir_Emit.Emit_Inst (Ctx.E, B_Bad & " = or.i8 " & B_Bad1 & ", " & B_FFFE);
+                           Emit_Check_Fail_If (Ctx, B_Bad, Constraint_Error_Tag (Ctx));
+                           Pir_Emit.Emit_Inst (Ctx.E, "store.i16 " & Mid & ", " & WC_Av & ", align 2");
+                           Pir_Emit.Emit_Term (Ctx.E, "jmp " & WC_Dn);
+                           Pir_Emit.Emit_Label (Ctx.E, WC_NR);
+                        end;
+                     end if;
+
+                     -- Narrow Wide_String (i16 elements) -> 8-bit String buffer
+                     declare
+                        NSz  : constant String := Pir_Emit.Next_Reg (Ctx.E, "wnsz");
+                        NBuf : Unbounded_String;
+                        IV   : constant String := Pir_Emit.Next_Reg (Ctx.E, "wniv");
+                        LH   : constant String := Pir_Emit.Next_Label (Ctx.E, "wn_h");
+                        LB   : constant String := Pir_Emit.Next_Label (Ctx.E, "wn_b");
+                        LE   : constant String := Pir_Emit.Next_Label (Ctx.E, "wn_e");
+                        Idx  : constant String := Pir_Emit.Next_Reg (Ctx.E, "wni");
+                        Cnd  : constant String := Pir_Emit.Next_Reg (Ctx.E, "wnc");
+                        WP   : constant String := Pir_Emit.Next_Reg (Ctx.E, "wnwp");
+                        W16  : constant String := Pir_Emit.Next_Reg (Ctx.E, "wn16");
+                        HiB  : constant String := Pir_Emit.Next_Reg (Ctx.E, "wnhi");
+                        B8   : constant String := Pir_Emit.Next_Reg (Ctx.E, "wn8");
+                        DP   : constant String := Pir_Emit.Next_Reg (Ctx.E, "wndp");
+                        Nxt  : constant String := Pir_Emit.Next_Reg (Ctx.E, "wnnx");
+                     begin
+                        Pir_Emit.Emit_Entry_Alloca (Ctx.E, IV & " = alloca i64, align 8");
+                        Pir_Emit.Emit_Inst (Ctx.E, NSz & " = max_s.i64 " & SL64 & ", 1");
+                        Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", NSz & ", 1", "ptr", NBuf, Nounwind => True);
+                        Pir_Emit.Emit_Inst (Ctx.E, "store.i64 0, " & IV & ", align 8");
+                        Pir_Emit.Emit_Term (Ctx.E, "jmp " & LH);
+                        Pir_Emit.Emit_Label (Ctx.E, LH);
+                        Pir_Emit.Emit_Inst (Ctx.E, Idx & " = load.i64 " & IV & ", align 8");
+                        Pir_Emit.Emit_Inst (Ctx.E, Cnd & " = cmp_lt_s.i64 " & Idx & ", " & SL64);
+                        Pir_Emit.Emit_Term (Ctx.E, "br " & Cnd & ", " & LB & ", " & LE);
+                        Pir_Emit.Emit_Label (Ctx.E, LB);
+                        Pir_Emit.Emit_Inst (Ctx.E, WP & " = elem_ptr i16, " & To_String (SP) & ", " & Idx);
+                        Pir_Emit.Emit_Inst (Ctx.E, W16 & " = load.i16 " & WP & ", align 2");
+                        Pir_Emit.Emit_Inst (Ctx.E, HiB & " = cmp_gt_u.i16 " & W16 & ", 255");
+                        Emit_Check_Fail_If (Ctx, HiB, Constraint_Error_Tag (Ctx));
+                        Pir_Emit.Emit_Inst (Ctx.E, B8 & " = trunc.i8 " & W16);
+                        Pir_Emit.Emit_Inst (Ctx.E, DP & " = ptr_add.i64 " & To_String (NBuf) & ", " & Idx);
+                        Pir_Emit.Emit_Inst (Ctx.E, "store.i8 " & B8 & ", " & DP & ", align 1");
+                        Pir_Emit.Emit_Inst (Ctx.E, Nxt & " = add.i64 " & Idx & ", 1");
+                        Pir_Emit.Emit_Inst (Ctx.E, "store.i64 " & Nxt & ", " & IV & ", align 8");
+                        Pir_Emit.Emit_Term (Ctx.E, "jmp " & LH);
+                        Pir_Emit.Emit_Label (Ctx.E, LE);
+                        SP := NBuf;
+                     end;
+
+                     if Is_WC then
+                        declare
+                           R32 : Unbounded_String;
+                           R16 : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvr16");
+                           Fin : constant String := Pir_Emit.Next_Reg (Ctx.E, "wvfin");
+                        begin
+                           Emit_Call_Or_Invoke (Ctx, "@__ada_val_char", To_String (SP) & ", " & To_String (SL), "i32", R32);
+                           Pir_Emit.Emit_Inst (Ctx.E, R16 & " = trunc.i16 " & To_String (R32));
+                           Pir_Emit.Emit_Inst (Ctx.E, "store.i16 " & R16 & ", " & WC_Av & ", align 2");
+                           Pir_Emit.Emit_Term (Ctx.E, "jmp " & WC_Dn);
+                           Pir_Emit.Emit_Label (Ctx.E, WC_Dn);
+                           Pir_Emit.Emit_Inst (Ctx.E, Fin & " = load.i16 " & WC_Av & ", align 2");
+                           Res.Reg := To_Unbounded_String (Fin);
+                           return Res;
+                        end;
+                     end if;
+                  end;
+               end if;
+
                if Is_Std_Character_Type (Ctx, DT) then
                   declare
                      R32 : Unbounded_String;
@@ -1605,14 +2465,37 @@ package body A95_CG_Expr.Attrs is
                                     if Lo_P > Hi_P then
                                        W := 0;
                                     elsif Is_Std_Character_Type (Ctx, DT) then
-                                       -- Printable chars have width 3 ('X'); control chars like NBSP/RESERVED have larger width
-                                       if Lo_P >= 32 and then Hi_P <= 126 then
-                                          W := 3;
-                                       elsif Hi_P >= 128 and then Lo_P <= 159 then
-                                          W := 12;
-                                       else
-                                          W := 4;
-                                       end if;
+                                       -- Exact RM A.1(35) Character'Image lengths for Lo_P .. Hi_P
+                                       declare
+                                          function Char_Img_Width (P : Integer_64) return Integer_64 is
+                                          begin
+                                             case P is
+                                                when 0 .. 7 | 16 .. 24 | 26 .. 27 | 127 =>
+                                                   return 3; -- NUL..BEL, DLE..CAN, SUB, ESC, DEL
+                                                when 8 .. 15 | 25 | 28 .. 31 =>
+                                                   return 2; -- BS..SI, EM, FS..US
+                                                when 128 | 129 | 132 | 153 =>
+                                                   return 12; -- RESERVED_128, RESERVED_129, RESERVED_132, RESERVED_153
+                                                when 141 | 149 | 156 | 158 =>
+                                                   return 2; -- RI, MW, ST, PM
+                                                when 130 .. 131 | 133 .. 140 | 142 .. 148 | 150 .. 152
+                                                   | 154 .. 155 | 157 | 159 =>
+                                                   return 3; -- BPH, NBH, NEL, ..., APC
+                                                when others =>
+                                                   return 3; -- graphic character 'c'
+                                             end case;
+                                          end Char_Img_Width;
+                                          Max_W : Integer_64 := 0;
+                                          CW    : Integer_64;
+                                       begin
+                                          for P in Integer_64'Max (0, Lo_P) .. Integer_64'Min (255, Hi_P) loop
+                                             CW := Char_Img_Width (P);
+                                             if CW > Max_W then
+                                                Max_W := CW;
+                                             end if;
+                                          end loop;
+                                          W := Max_W;
+                                       end;
                                     else
                                        declare
                                           Full_T : constant Node_Id := Full_Type_Decl (Root_Type_Decl (DT));
@@ -1779,6 +2662,115 @@ package body A95_CG_Expr.Attrs is
                                  end;
                               end if;
                            end;
+                        elsif Is_Enumeration (DT) and then not Is_Base_Pfx then
+                           -- RM 3.5(39): Dynamic enumeration subtype 'Width (evaluated from subtype bounds!)
+                           declare
+                              BTy, Lo_R, Hi_R : Unbounded_String;
+                              Full_T          : constant Node_Id := Full_Type_Decl (Root_Type_Decl (DT));
+                              TDef            : constant Node_Id :=
+                                (if Node_Valid (Full_T) then Get_Node (Full_T).C2 else Nil_Node_Id);
+                           begin
+                              Emit_Type_Bounds (Ctx, DT, BTy, Lo_R, Hi_R);
+                              if Length (Lo_R) > 0 and then Length (Hi_R) > 0 then
+                                 declare
+                                    Lo64    : constant String := Emit_Widen_To_I64 (Ctx, To_String (Lo_R), To_String (BTy), DTI.Is_Unsigned);
+                                    Hi64    : constant String := Emit_Widen_To_I64 (Ctx, To_String (Hi_R), To_String (BTy), DTI.Is_Unsigned);
+                                    Is_Null : constant String := Pir_Emit.Next_Reg (Ctx.E, "ewnl");
+                                 begin
+                                    Pir_Emit.Emit_Inst (Ctx.E, Is_Null & " = cmp_gt_s.i64 " & Lo64 & ", " & Hi64);
+                                    if Full_T = Ctx.Sem.Std.Boolean_Decl then
+                                       declare
+                                          Has_F : constant String := Pir_Emit.Next_Reg (Ctx.E, "ewbf");
+                                          BW    : constant String := Pir_Emit.Next_Reg (Ctx.E, "ewbw");
+                                          Fin_W : constant String := Pir_Emit.Next_Reg (Ctx.E, "ewfn");
+                                       begin
+                                          Pir_Emit.Emit_Inst (Ctx.E, Has_F & " = cmp_eq.i64 " & Lo64 & ", 0");
+                                          Pir_Emit.Emit_Inst (Ctx.E, BW & " = select.i64 " & Has_F & ", 5, 4");
+                                          Pir_Emit.Emit_Inst (Ctx.E, Fin_W & " = select.i64 " & Is_Null & ", 0, " & BW);
+                                          Res.Kind     := EK_Scalar;
+                                          Res.Ada_Type := (if Node_Valid (Res_T) then Res_T else Int_T);
+                                          Res.Pir_Type := To_Unbounded_String (RP);
+                                          Res.Align    := Natural'Max (1, Int_Bits_Of_Pir (RP) / 8);
+                                          Res.Reg      := To_Unbounded_String (Emit_Int_Convert (Ctx, Fin_W, "i64", RP, False));
+                                          return Res;
+                                       end;
+                                    elsif Node_Valid (TDef) and then Get_Node (TDef).Type_Kind = An_Enumeration_Type_Definition then
+                                       declare
+                                          Lits : constant List_Slice := Get_Node (TDef).L1;
+                                          Cnt  : constant Natural := List_Length (Lits);
+                                       begin
+                                          if Cnt > 0 then
+                                             declare
+                                                Tbl_Sym : constant String := "@__ada_ew_" & Pir_Emit.Img (Pir_Emit.Next_Sym_Id (Ctx.E));
+                                                Tbl_Def : Unbounded_String :=
+                                                  To_Unbounded_String (Tbl_Sym & " = data [" & Pir_Emit.Img (Cnt) & " x i32] = { ");
+                                                Tbl_A   : constant String := Pir_Emit.Next_Reg (Ctx.E, "ewta");
+                                                IV_P    : constant String := Pir_Emit.Next_Reg (Ctx.E, "ewiv");
+                                                Mx_P    : constant String := Pir_Emit.Next_Reg (Ctx.E, "ewmp");
+                                                Hdr_L   : constant String := Pir_Emit.Next_Label (Ctx.E, "ew_h");
+                                                Bdy_L   : constant String := Pir_Emit.Next_Label (Ctx.E, "ew_b");
+                                                End_L   : constant String := Pir_Emit.Next_Label (Ctx.E, "ew_e");
+                                                Cur_I   : constant String := Pir_Emit.Next_Reg (Ctx.E, "ewi");
+                                                Cond    : constant String := Pir_Emit.Next_Reg (Ctx.E, "ewc");
+                                                EP      : constant String := Pir_Emit.Next_Reg (Ctx.E, "ewep");
+                                                EL      : constant String := Pir_Emit.Next_Reg (Ctx.E, "ewel");
+                                                EL64    : constant String := Pir_Emit.Next_Reg (Ctx.E, "ewl6");
+                                                Cur_M   : constant String := Pir_Emit.Next_Reg (Ctx.E, "ewcm");
+                                                Nxt_M   : constant String := Pir_Emit.Next_Reg (Ctx.E, "ewnm");
+                                                Nxt_I   : constant String := Pir_Emit.Next_Reg (Ctx.E, "ewni");
+                                                Out_M   : constant String := Pir_Emit.Next_Reg (Ctx.E, "ewom");
+                                                Fin_W   : constant String := Pir_Emit.Next_Reg (Ctx.E, "ewfn");
+                                             begin
+                                                for I in 1 .. Cnt loop
+                                                   declare
+                                                      DN : constant Node_Id := First_Def_Name (List_Item (Lits, I));
+                                                      L  : constant Natural :=
+                                                        (if Node_Valid (DN) then Name_Text (Get_Node (DN).Name)'Length else 0);
+                                                   begin
+                                                      if I > 1 then
+                                                         Append (Tbl_Def, ", ");
+                                                      end if;
+                                                      Append (Tbl_Def, "i32 " & Pir_Emit.Img (L));
+                                                   end;
+                                                end loop;
+                                                Append (Tbl_Def, " }, align 4");
+                                                Pir_Emit.Add_Global_Decl (Ctx.E, Tbl_Sym, To_String (Tbl_Def));
+                                                Pir_Emit.Emit_Entry_Alloca (Ctx.E, IV_P & " = alloca.ptr 8, align 8");
+                                                Pir_Emit.Emit_Entry_Alloca (Ctx.E, Mx_P & " = alloca.ptr 8, align 8");
+                                                Pir_Emit.Emit_Inst (Ctx.E, Tbl_A & " = addr " & Tbl_Sym);
+                                                Pir_Emit.Emit_Inst (Ctx.E, "store.i64 " & Lo64 & ", " & IV_P & ", align 8");
+                                                Pir_Emit.Emit_Inst (Ctx.E, "store.i64 0, " & Mx_P & ", align 8");
+                                                Pir_Emit.Emit_Term (Ctx.E, "jmp " & Hdr_L);
+                                                Pir_Emit.Emit_Label (Ctx.E, Hdr_L);
+                                                Pir_Emit.Emit_Inst (Ctx.E, Cur_I & " = load.i64 " & IV_P & ", align 8");
+                                                Pir_Emit.Emit_Inst (Ctx.E, Cond & " = cmp_le_s.i64 " & Cur_I & ", " & Hi64);
+                                                Pir_Emit.Emit_Term (Ctx.E, "br " & Cond & ", " & Bdy_L & ", " & End_L);
+                                                Pir_Emit.Emit_Label (Ctx.E, Bdy_L);
+                                                Pir_Emit.Emit_Inst (Ctx.E, EP & " = elem_ptr i32, " & Tbl_A & ", " & Cur_I);
+                                                Pir_Emit.Emit_Inst (Ctx.E, EL & " = load.i32 " & EP & ", align 4");
+                                                Pir_Emit.Emit_Inst (Ctx.E, EL64 & " = sext.i64 " & EL);
+                                                Pir_Emit.Emit_Inst (Ctx.E, Cur_M & " = load.i64 " & Mx_P & ", align 8");
+                                                Pir_Emit.Emit_Inst (Ctx.E, Nxt_M & " = max_s.i64 " & Cur_M & ", " & EL64);
+                                                Pir_Emit.Emit_Inst (Ctx.E, "store.i64 " & Nxt_M & ", " & Mx_P & ", align 8");
+                                                Pir_Emit.Emit_Inst (Ctx.E, Nxt_I & " = add.i64 " & Cur_I & ", 1");
+                                                Pir_Emit.Emit_Inst (Ctx.E, "store.i64 " & Nxt_I & ", " & IV_P & ", align 8");
+                                                Pir_Emit.Emit_Term (Ctx.E, "jmp " & Hdr_L);
+                                                Pir_Emit.Emit_Label (Ctx.E, End_L);
+                                                Pir_Emit.Emit_Inst (Ctx.E, Out_M & " = load.i64 " & Mx_P & ", align 8");
+                                                Pir_Emit.Emit_Inst (Ctx.E, Fin_W & " = select.i64 " & Is_Null & ", 0, " & Out_M);
+                                                Res.Kind     := EK_Scalar;
+                                                Res.Ada_Type := (if Node_Valid (Res_T) then Res_T else Int_T);
+                                                Res.Pir_Type := To_Unbounded_String (RP);
+                                                Res.Align    := Natural'Max (1, Int_Bits_Of_Pir (RP) / 8);
+                                                Res.Reg      := To_Unbounded_String (Emit_Int_Convert (Ctx, Fin_W, "i64", RP, False));
+                                                return Res;
+                                             end;
+                                          end if;
+                                       end;
+                                    end if;
+                                 end;
+                              end if;
+                           end;
                         end if;
 
                         if Is_Std_Character_Type (Ctx, DT) then
@@ -1881,8 +2873,326 @@ package body A95_CG_Expr.Attrs is
          when An_Access_Attribute | An_Unchecked_Access_Attribute =>
             declare
                Subp_Decl : Node_Id;
+
+               -- RM 3.10.2(29),(32): Single-owner dynamic / generic-instance accessibility check
+               -- for X'Access targeting a named access type Tgt_T (NOT anonymous access parameters,
+               -- access discriminants, universal_access, or 'Unchecked_Access).
+               procedure Emit_Access_Attr_Check (Is_Subp : Boolean; S_Decl : Node_Id) is
+                  function Is_Anon_Or_Univ_Acc (T : Node_Id) return Boolean is
+                     B : Node_Id;
+                  begin
+                     if not Node_Valid (T) then
+                        return True;
+                     end if;
+                     if Asis."=" (Get_Node (T).Trait_Kind, Asis.An_Access_Definition_Trait)
+                       or else (Get_Node (T).Elem_Kind = A_Declaration
+                                and then Get_Node (T).Decl_Kind in
+                                  A_Parameter_Specification | A_Discriminant_Specification)
+                     then
+                        return True;
+                     end if;
+                     B := Base_Type_Decl (T);
+                     if not Node_Valid (B) then
+                        return True;
+                     end if;
+                     if Ctx.Sem /= null and then Is_Universal_Access (Ctx.Sem.all, B) then
+                        return True;
+                     end if;
+                     return Is_Access_To_Object (B)
+                       and then Get_Node (B).Is_Part_Of_Implicit
+                       and then List_Length (Get_Node (B).L1) = 0;
+                  end Is_Anon_Or_Univ_Acc;
+
+                  Tgt_T : constant Node_Id :=
+                    (if Node_Valid (Target_Type) and then Is_Access (Target_Type) then Target_Type
+                     elsif Node_Valid (Res_T) and then Is_Access (Res_T) then Res_T
+                     else Nil_Node_Id);
+                  Tgt_Base       : Node_Id;
+                  Check_Obj_Node : Node_Id := Pfx;
+               begin
+                  if AK /= An_Access_Attribute
+                    or else not Ctx.Enable_Checks
+                    or else Pir_Emit.Is_Terminated (Ctx.E)
+                    or else not Node_Valid (Tgt_T)
+                  then
+                     return;
+                  end if;
+                  -- Skip anonymous access types (access parameters / access discriminants) and universal_access
+                  if Is_Anon_Or_Univ_Acc (Tgt_T) then
+                     return;
+                  end if;
+                  Tgt_Base := Full_Type_Decl (Base_Type_Decl (Tgt_T));
+                  if not Node_Valid (Tgt_Base)
+                    or else Get_Node (Tgt_Base).Elem_Kind /= A_Declaration
+                    or else Get_Node (Tgt_Base).Decl_Kind not in
+                      An_Ordinary_Type_Declaration | A_Formal_Type_Declaration
+                  then
+                     return;
+                  end if;
+
+                  if Is_Subp then
+                     -- RM 3.10.2(18): Protected subprogram P.Op'Access has the accessibility level of P
+                     if Get_Node (Pfx).Expr_Kind = A_Selected_Component
+                       and then Node_Valid (Get_Node (Pfx).C1)
+                       and then Node_Valid (Get_Node (Get_Node (Pfx).C1).Sem_Type)
+                       and then Get_Type_Info (Ctx, Get_Node (Get_Node (Pfx).C1).Sem_Type).Kind = TK_Protected
+                     then
+                        Check_Obj_Node := Get_Node (Pfx).C1;
+                     else
+                        -- RM 3.10.2(18),(32): Unwrap subprogram renamings (and generic renaming-as-body)
+                        -- to determine the accessibility level of the renamed subprogram view.
+                        declare
+                           Eff_Subp : Node_Id := S_Decl;
+                           Subp_Lvl : Natural := 0;
+                           Attr_Hit : Boolean := False;
+                        begin
+                           for Hop in 1 .. 16 loop
+                              exit when not Node_Valid (Eff_Subp);
+                              declare
+                                 ER : constant Node_Rec := Get_Node (Eff_Subp);
+                              begin
+                                 if ER.Elem_Kind = A_Declaration
+                                   and then ER.Decl_Kind in
+                                     A_Procedure_Renaming_Declaration | A_Function_Renaming_Declaration
+                                 then
+                                    if Node_Valid (ER.Sem_Extra) and then ER.Sem_Extra /= Eff_Subp then
+                                       Eff_Subp := ER.Sem_Extra;
+                                    elsif Node_Valid (ER.C2) then
+                                       declare
+                                          T  : Node_Id := ER.C2;
+                                          TR : constant Node_Rec := Get_Node (T);
+                                          AT_Node : Node_Id;
+                                       begin
+                                          if TR.Elem_Kind = An_Expression
+                                            and then TR.Expr_Kind = An_Attribute_Reference
+                                          then
+                                             if Is_Type_Prefix (TR.C1, AT_Node) then
+                                                Subp_Lvl := Accessibility_Level (AT_Node);
+                                             else
+                                                Subp_Lvl := 0;
+                                             end if;
+                                             Attr_Hit := True;
+                                             exit;
+                                          end if;
+                                          if Node_Valid (TR.Sem_Decl) then
+                                             T := TR.Sem_Decl;
+                                          elsif Node_Valid (TR.Sem_Def) then
+                                             T := Decl_Of_Def_Name (TR.Sem_Def);
+                                          elsif TR.Expr_Kind = A_Selected_Component and then Node_Valid (TR.C2) then
+                                             if Node_Valid (Get_Node (TR.C2).Sem_Decl) then
+                                                T := Get_Node (TR.C2).Sem_Decl;
+                                             elsif Node_Valid (Get_Node (TR.C2).Sem_Def) then
+                                                T := Decl_Of_Def_Name (Get_Node (TR.C2).Sem_Def);
+                                             end if;
+                                          end if;
+                                          if Node_Valid (T) and then T /= Eff_Subp then
+                                             Eff_Subp := T;
+                                          else
+                                             exit;
+                                          end if;
+                                       end;
+                                    else
+                                       exit;
+                                    end if;
+                                 elsif ER.Elem_Kind = A_Declaration
+                                   and then ER.Decl_Kind in A_Procedure_Declaration | A_Function_Declaration
+                                   and then Node_Valid (ER.Sem_Body)
+                                   and then Get_Node (ER.Sem_Body).Elem_Kind = A_Declaration
+                                   and then Get_Node (ER.Sem_Body).Decl_Kind in
+                                     A_Procedure_Renaming_Declaration | A_Function_Renaming_Declaration
+                                   and then Get_Node (ER.Sem_Body).Is_Part_Of_Instance
+                                   and then ER.Sem_Body /= Eff_Subp
+                                 then
+                                    Eff_Subp := ER.Sem_Body;
+                                 else
+                                    exit;
+                                 end if;
+                              end;
+                           end loop;
+
+                           if not Attr_Hit and then Node_Valid (Eff_Subp) then
+                              Subp_Lvl := Accessibility_Level (Eff_Subp);
+                           end if;
+                           if Subp_Lvl > Accessibility_Level (Tgt_Base) then
+                              Emit_Check_Fail_If (Ctx, Emit_Int_Const (Ctx, 1, "i8", "sacc"), Program_Error_Tag (Ctx));
+                           end if;
+                        end;
+                        return;
+                     end if;
+                  end if;
+
+                  -- Check if Check_Obj_Node is a dereference (or renaming/component/element of a dereference)
+                  -- of a named access type (RM 3.10.2(9)) OR an anonymous access parameter carrying
+                  -- a dynamic accessibility level register (RM 3.10.2(13)).
+                  declare
+                     Cur               : Node_Id := Check_Obj_Node;
+                     Dyn_Reg           : Unbounded_String;
+                     Found_Dyn         : Boolean := False;
+                     Found_Named_Deref : Boolean := False;
+                     Named_Deref_Lvl   : Natural := 0;
+                     Used_Deref        : Boolean := False;
+                  begin
+                     for Ren_Step in 1 .. 8 loop
+                        while Node_Valid (Cur) and then Get_Node (Cur).Elem_Kind = An_Expression loop
+                           declare
+                              CR : constant Node_Rec := Get_Node (Cur);
+                           begin
+                              if CR.Expr_Kind = A_Parenthesized_Expression and then Node_Valid (CR.C1) then
+                                 Cur := CR.C1;
+                              elsif CR.Expr_Kind = A_Type_Conversion and then Node_Valid (CR.C2) then
+                                 Cur := CR.C2;
+                              elsif CR.Expr_Kind in An_Indexed_Component | A_Slice and then Node_Valid (CR.C1) then
+                                 declare
+                                    PT : constant Node_Id := Get_Node (CR.C1).Sem_Type;
+                                 begin
+                                    if Node_Valid (PT) and then Is_Access (PT) then
+                                       if not Is_Anon_Or_Univ_Acc (PT) then
+                                          Found_Named_Deref := True;
+                                          Named_Deref_Lvl   := Accessibility_Level (Base_Type_Decl (PT));
+                                          exit;
+                                       end if;
+                                       Used_Deref := True;
+                                    end if;
+                                    Cur := CR.C1;
+                                 end;
+                              elsif CR.Expr_Kind = A_Selected_Component and then Node_Valid (CR.C1) then
+                                 declare
+                                    P1_Def : constant Node_Id := Prefix_Def_Node (CR.C1);
+                                    PD     : constant Node_Id :=
+                                      (if Node_Valid (Get_Node (CR.C1).Sem_Decl) then Get_Node (CR.C1).Sem_Decl
+                                       elsif Node_Valid (P1_Def) then Decl_Of_Def_Name (P1_Def)
+                                       else Nil_Node_Id);
+                                    PT     : constant Node_Id := Get_Node (CR.C1).Sem_Type;
+                                 begin
+                                    exit when Node_Valid (PD)
+                                      and then Get_Node (PD).Decl_Kind in
+                                        A_Package_Declaration | A_Package_Renaming_Declaration | A_Package_Instantiation;
+                                    if Node_Valid (PT) and then Is_Access (PT) then
+                                       if not Is_Anon_Or_Univ_Acc (PT) then
+                                          Found_Named_Deref := True;
+                                          Named_Deref_Lvl   := Accessibility_Level (Base_Type_Decl (PT));
+                                          exit;
+                                       end if;
+                                       Used_Deref := True;
+                                    end if;
+                                    Cur := CR.C1;
+                                 end;
+                              elsif CR.Expr_Kind = An_Explicit_Dereference and then Node_Valid (CR.C1) then
+                                 declare
+                                    PT : constant Node_Id := Get_Node (CR.C1).Sem_Type;
+                                 begin
+                                    if Node_Valid (PT) and then Is_Access (PT) and then not Is_Anon_Or_Univ_Acc (PT) then
+                                       Found_Named_Deref := True;
+                                       Named_Deref_Lvl   := Accessibility_Level (Base_Type_Decl (PT));
+                                       exit;
+                                    end if;
+                                    Used_Deref := True;
+                                    Cur := CR.C1;
+                                 end;
+                              else
+                                 exit;
+                              end if;
+                           end;
+                        end loop;
+
+                        exit when Found_Named_Deref;
+
+                        declare
+                           Def : constant Node_Id := Prefix_Def_Node (Cur);
+                        begin
+                           if Used_Deref and then Node_Valid (Def) and then Ctx.Vars.Contains (Def) then
+                              declare
+                                 SVI : constant Var_Info := Ctx.Vars.Element (Def);
+                              begin
+                                 if Length (SVI.Acc_Level_Reg) > 0 then
+                                    Dyn_Reg   := SVI.Acc_Level_Reg;
+                                    Found_Dyn := True;
+                                    exit;
+                                 end if;
+                              end;
+                           end if;
+                           if Node_Valid (Def) then
+                              declare
+                                 Decl_N : constant Node_Id := Decl_Of_Def_Name (Def);
+                              begin
+                                 if Node_Valid (Decl_N)
+                                   and then Get_Node (Decl_N).Elem_Kind = A_Declaration
+                                   and then Get_Node (Decl_N).Decl_Kind = An_Object_Renaming_Declaration
+                                   and then Node_Valid (Get_Node (Decl_N).C2)
+                                 then
+                                    Cur := Get_Node (Decl_N).C2;
+                                 else
+                                    exit;
+                                 end if;
+                              end;
+                           else
+                              exit;
+                           end if;
+                        end;
+                     end loop;
+
+                     if Found_Named_Deref then
+                        if Named_Deref_Lvl > Accessibility_Level (Tgt_Base) then
+                           Emit_Check_Fail_If (Ctx, Emit_Int_Const (Ctx, 1, "i8", "accf"), Program_Error_Tag (Ctx));
+                        end if;
+                     elsif Found_Dyn then
+                        -- RM 3.10.2(29): A named access type declared locally inside the
+                        -- current subprogram always has dynamic level >= any access parameter.
+                        declare
+                           Is_Local_To_Cur : Boolean := False;
+                           Walk : Node_Id := Get_Node (Tgt_Base).Parent;
+                        begin
+                           if Node_Valid (Ctx.Cur_Subp_Node) then
+                              for Step in 1 .. 32 loop
+                                 exit when not Node_Valid (Walk);
+                                 if Walk = Ctx.Cur_Subp_Node then
+                                    Is_Local_To_Cur := True;
+                                    exit;
+                                 end if;
+                                 declare
+                                    WR : constant Node_Rec := Get_Node (Walk);
+                                 begin
+                                    if WR.Elem_Kind = A_Declaration
+                                      and then WR.Decl_Kind in A_Procedure_Body_Declaration
+                                                             | A_Function_Body_Declaration
+                                                             | A_Task_Body_Declaration
+                                                             | A_Protected_Body_Declaration
+                                    then
+                                       exit;
+                                    end if;
+                                    Walk := WR.Parent;
+                                 end;
+                              end loop;
+                           end if;
+                           if not Is_Local_To_Cur then
+                              declare
+                                 Tgt_Lvl  : constant Natural := Accessibility_Level (Tgt_Base);
+                                 Tgt_C    : constant String  := Emit_Int_Const (Ctx, Integer_64 (Tgt_Lvl), "i32", "tlvl");
+                                 Too_Deep : constant String  := Pir_Emit.Next_Reg (Ctx.E, "adep");
+                              begin
+                                 Pir_Emit.Emit_Inst (Ctx.E, Too_Deep & " = cmp_gt_s.i32 " & To_String (Dyn_Reg) & ", " & Tgt_C);
+                                 Emit_Check_Fail_If (Ctx, Too_Deep, Program_Error_Tag (Ctx));
+                              end;
+                           end if;
+                        end;
+                     else
+                        -- Static accessibility check (required at run time in generic instance bodies, RM 3.10.2(29))
+                        declare
+                           Cur_Def  : constant Node_Id := Prefix_Def_Node (Cur);
+                           Obj_Lvl  : constant Natural :=
+                             (if Node_Valid (Cur_Def) then Accessibility_Level (Cur_Def)
+                              else Accessibility_Level (Check_Obj_Node));
+                        begin
+                           if Obj_Lvl > Accessibility_Level (Tgt_Base) then
+                              Emit_Check_Fail_If (Ctx, Emit_Int_Const (Ctx, 1, "i8", "accf"), Program_Error_Tag (Ctx));
+                           end if;
+                        end;
+                     end if;
+                  end;
+               end Emit_Access_Attr_Check;
             begin
                if Is_Subp_Prefix (Pfx, Subp_Decl) then
+                  Emit_Access_Attr_Check (Is_Subp => True, S_Decl => Subp_Decl);
                   -- Access-to-subprogram: fat pointer { thunk_ptr, sl_ptr }
                   declare
                      Info    : constant Subp_Info := Resolve_Or_Register_Subp (Ctx, Subp_Decl);
@@ -1921,7 +3231,8 @@ package body A95_CG_Expr.Attrs is
                      return Res;
                   end;
                else
-                  -- Access-to-object: return address of aliased object (or descriptor for unconstrained array)
+                  Emit_Access_Attr_Check (Is_Subp => False, S_Decl => Nil_Node_Id);
+                  -- Access-to-object: return address of aliased object (or heap descriptor for unconstrained array)
                   declare
                      LV    : constant Expr_Val := Emit_LValue (Ctx, Pfx);
                      Des_T : constant Node_Id := (if Node_Valid (Res_T) then Designated_Type (Res_T) else Nil_Node_Id);
@@ -1929,15 +3240,15 @@ package body A95_CG_Expr.Attrs is
                   begin
                      if LV.Kind = EK_Slice and then DTI.Kind = TK_Unconstrained_Array then
                         declare
-                           ND   : constant Natural := Positive'Max (1, LV.NDims);
-                           DTy  : constant String := Get_Arr_Desc_Type (Ctx, ND);
-                           Desc : constant String := Pir_Emit.Next_Reg (Ctx.E, "ad");
+                           ND      : constant Natural := Positive'Max (1, LV.NDims);
+                           Desc_Sz : constant Natural := 8 + 16 * ND;
+                           Desc    : Unbounded_String;
                         begin
-                           Pir_Emit.Emit_Entry_Alloca (Ctx.E, Desc & " = alloca " & DTy & ", align 8");
+                           Emit_Call_Or_Invoke (Ctx, "@__ada_alloc_aligned", Pir_Emit.Img (Desc_Sz) & ", 8", "ptr", Desc);
                            A95_CG_Expr.Arrays.Emit_Store_Arr_Desc
-                             (Ctx, Desc, To_String (LV.Reg), LV.First_Regs, LV.Last_Regs, ND);
+                             (Ctx, To_String (Desc), To_String (LV.Reg), LV.First_Regs, LV.Last_Regs, ND);
                            Res.Kind     := EK_Scalar;
-                           Res.Reg      := To_Unbounded_String (Desc);
+                           Res.Reg      := Desc;
                            Res.Ada_Type := Res_T;
                            Res.Pir_Type := To_Unbounded_String ("ptr");
                            Res.Align    := 8;
@@ -1965,6 +3276,35 @@ package body A95_CG_Expr.Attrs is
                Ptr_R     : Unbounded_String;
             begin
                if Is_Subp_Prefix (Pfx, Subp_Decl) then
+                  -- RM 13.3(12): If the subprogram has an explicit `for S'Address use Expr;`,
+                  -- evaluate and return Expr directly.
+                  if Ctx.Sem /= null then
+                     declare
+                        Addr_E : Node_Id := Nil_Node_Id;
+                        Def_N  : constant Node_Id := Prefix_Def_Node (Pfx);
+                     begin
+                        if Has_Sem (Subp_Decl) and then Get_Sem (Ctx.Sem.all, Subp_Decl).Has_Address then
+                           Addr_E := Get_Sem (Ctx.Sem.all, Subp_Decl).Address_Expr;
+                        elsif Node_Valid (Def_N) and then Has_Sem (Def_N)
+                          and then Get_Sem (Ctx.Sem.all, Def_N).Has_Address
+                        then
+                           Addr_E := Get_Sem (Ctx.Sem.all, Def_N).Address_Expr;
+                        end if;
+                        if Node_Valid (Addr_E) then
+                           declare
+                              AV : constant Expr_Val := Emit_Expr (Ctx, Addr_E, Res_T);
+                           begin
+                              Res.Kind     := EK_Scalar;
+                              Res.Ada_Type := Res_T;
+                              Res.Pir_Type := To_Unbounded_String (RP);
+                              Res.Align    := 8;
+                              Res.Reg      := To_Unbounded_String
+                                (Emit_Int_Convert (Ctx, To_String (AV.Reg), To_String (AV.Pir_Type), RP, True));
+                              return Res;
+                           end;
+                        end if;
+                     end;
+                  end if;
                   if Is_Intrinsic_Generic_Inst (Subp_Decl) then
                      declare
                         Mng  : constant String := Mangle_Name (Ctx, Subp_Decl, "istub");
@@ -1972,7 +3312,7 @@ package body A95_CG_Expr.Attrs is
                         A    : constant String := Pir_Emit.Next_Reg (Ctx.E, "fa");
                      begin
                         if not Pir_Emit.Has_Symbol (Ctx.E, Sym) then
-                           Pir_Emit.Add_Data_Decl (Ctx.E, Sym, Sym & " = data align 8 { i64 0 }");
+                           Pir_Emit.Add_Global_Decl (Ctx.E, Sym, Sym & " = global [4096 x i8] = zeroinit, align 16");
                         end if;
                         Pir_Emit.Emit_Inst (Ctx.E, A & " = addr " & Sym);
                         Ptr_R := To_Unbounded_String (A);
@@ -1998,7 +3338,7 @@ package body A95_CG_Expr.Attrs is
                         A    : constant String := Pir_Emit.Next_Reg (Ctx.E, "fa");
                      begin
                         if not Pir_Emit.Has_Symbol (Ctx.E, Sym) then
-                           Pir_Emit.Add_Data_Decl (Ctx.E, Sym, Sym & " = data align 8 { i64 0 }");
+                           Pir_Emit.Add_Global_Decl (Ctx.E, Sym, Sym & " = global [4096 x i8] = zeroinit, align 16");
                         end if;
                         Pir_Emit.Emit_Inst (Ctx.E, A & " = addr " & Sym);
                         Ptr_R := To_Unbounded_String (A);
@@ -2056,11 +3396,138 @@ package body A95_CG_Expr.Attrs is
                         end if;
                      end;
                   end if;
-                  if Node_Valid (Target_N) and then Has_Sem (Target_N) then
-                     SI := Get_Sem (Ctx.Sem.all, Target_N);
-                  elsif Node_Valid (Target_N) and then Has_Sem (Full_Type_Decl (Target_N)) then
-                     SI := Get_Sem (Ctx.Sem.all, Full_Type_Decl (Target_N));
-                  end if;
+                  -- Walk subtype & derived-type chains to inherit 'Size, 'Alignment,
+                  -- 'Component_Size, 'Storage_Size, and pragma Pack (RM 13.1(15), 13.3(55)).
+                  declare
+                     Is_Packed_Flag : Boolean := False;
+
+                     procedure Merge_Rep_Sem (Dst : in out Sem_Info_Rec; N : Node_Id) is
+                        Cand : Sem_Info_Rec;
+                     begin
+                        if not Node_Valid (N) then
+                           return;
+                        end if;
+                        if Get_Node (N).Is_Packed then
+                           Is_Packed_Flag := True;
+                        end if;
+                        if not Has_Sem (N) then
+                           return;
+                        end if;
+                        Cand := Get_Sem (Ctx.Sem.all, N);
+                        if not Dst.Has_Size and then Cand.Has_Size then
+                           Dst.Has_Size  := True;
+                           Dst.Size_Bits := Cand.Size_Bits;
+                        end if;
+                        if not Dst.Has_Align and then Cand.Has_Align then
+                           Dst.Has_Align   := True;
+                           Dst.Align_Bytes := Cand.Align_Bytes;
+                        end if;
+                        if not Dst.Has_Comp_Size and then Cand.Has_Comp_Size then
+                           Dst.Has_Comp_Size  := True;
+                           Dst.Comp_Size_Bits := Cand.Comp_Size_Bits;
+                        end if;
+                        if not Dst.Has_Storage_Sz and then Cand.Has_Storage_Sz then
+                           Dst.Has_Storage_Sz  := True;
+                           Dst.Storage_Sz_Expr := Cand.Storage_Sz_Expr;
+                        end if;
+                     end Merge_Rep_Sem;
+
+                     function Resolve_Mark_Attr (M : Node_Id) return Node_Id is
+                     begin
+                        if not Node_Valid (M) then
+                           return Nil_Node_Id;
+                        elsif Node_Valid (Get_Node (M).Sem_Type) then
+                           return Get_Node (M).Sem_Type;
+                        elsif Node_Valid (Get_Node (M).Sem_Def) then
+                           return Decl_Of_Def_Name (Get_Node (M).Sem_Def);
+                        elsif Get_Node (M).Expr_Kind = A_Selected_Component
+                          and then Node_Valid (Get_Node (M).C2)
+                        then
+                           return Resolve_Mark_Attr (Get_Node (M).C2);
+                        end if;
+                        return Nil_Node_Id;
+                     end Resolve_Mark_Attr;
+
+                     Probe : Node_Id := Target_N;
+                  begin
+                     for Step in 1 .. 16 loop
+                        exit when not Node_Valid (Probe);
+                        Merge_Rep_Sem (SI, Probe);
+                        declare
+                           FT : constant Node_Id := Full_Type_Decl (Probe);
+                        begin
+                           if Node_Valid (FT) and then FT /= Probe then
+                              Merge_Rep_Sem (SI, FT);
+                           end if;
+                           declare
+                              Cur_N  : constant Node_Id := (if Node_Valid (FT) then FT else Probe);
+                              CR     : constant Node_Rec := Get_Node (Cur_N);
+                              Next_N : Node_Id := Nil_Node_Id;
+                           begin
+                              if CR.Elem_Kind = A_Declaration and then CR.Decl_Kind = A_Subtype_Declaration
+                                and then Node_Valid (CR.C2)
+                                and then Get_Node (CR.C2).Def_Kind = A_Subtype_Indication
+                                and then Node_Valid (Get_Node (CR.C2).C1)
+                              then
+                                 Next_N := Resolve_Mark_Attr (Get_Node (CR.C2).C1);
+                              elsif CR.Elem_Kind = A_Definition and then CR.Def_Kind = A_Subtype_Indication
+                                and then Node_Valid (CR.C1)
+                              then
+                                 Next_N := Resolve_Mark_Attr (CR.C1);
+                              elsif CR.Elem_Kind = A_Declaration and then Node_Valid (CR.C2)
+                                and then Get_Node (CR.C2).Def_Kind = A_Type_Definition
+                                and then Get_Node (CR.C2).Type_Kind in
+                                  A_Derived_Type_Definition | A_Derived_Record_Extension_Definition
+                                and then Node_Valid (Get_Node (CR.C2).C1)
+                              then
+                                 declare
+                                    PSub : constant Node_Id := Get_Node (CR.C2).C1;
+                                    Mark : constant Node_Id :=
+                                      (if Get_Node (PSub).Def_Kind = A_Subtype_Indication then Get_Node (PSub).C1 else PSub);
+                                 begin
+                                    Next_N := Resolve_Mark_Attr (Mark);
+                                 end;
+                              end if;
+                              exit when not Node_Valid (Next_N) or else Next_N = Probe or else Next_N = Cur_N;
+                              Probe := Next_N;
+                           end;
+                        end;
+                     end loop;
+                     if Is_Packed_Flag and then not SI.Has_Comp_Size and then not TI.Is_Bit_Packed
+                       and then AK = A_Component_Size_Attribute and then Node_Valid (TI.Elem_Type)
+                     then
+                        -- RM 13.2 / C.2: Packed array honors component explicit 'Size when narrower than stride
+                        declare
+                           EP    : Node_Id := TI.Elem_Type;
+                           E_Sz  : Integer_64 := 0;
+                           Str_B : constant Integer_64 :=
+                             (if TI.Comp_Stride > 0 then Integer_64 (TI.Comp_Stride) * 8
+                              else Integer_64 (Elem_Storage_Size (Get_Type_Info (Ctx, TI.Elem_Type))) * 8);
+                        begin
+                           for Step in 1 .. 8 loop
+                              exit when not Node_Valid (EP);
+                              if Has_Sem (EP) and then Get_Sem (Ctx.Sem.all, EP).Has_Size then
+                                 E_Sz := Get_Sem (Ctx.Sem.all, EP).Size_Bits;
+                                 exit;
+                              end if;
+                              declare
+                                 EFT : constant Node_Id := Full_Type_Decl (EP);
+                              begin
+                                 if Node_Valid (EFT) and then Has_Sem (EFT) and then Get_Sem (Ctx.Sem.all, EFT).Has_Size then
+                                    E_Sz := Get_Sem (Ctx.Sem.all, EFT).Size_Bits;
+                                    exit;
+                                 end if;
+                                 exit when not Node_Valid (EFT) or else EFT = EP;
+                                 EP := EFT;
+                              end;
+                           end loop;
+                           if E_Sz > 0 and then E_Sz < Str_B then
+                              SI.Has_Comp_Size  := True;
+                              SI.Comp_Size_Bits := E_Sz;
+                           end if;
+                        end;
+                     end if;
+                  end;
                end if;
 
                case AK is
@@ -2068,7 +3535,46 @@ package body A95_CG_Expr.Attrs is
                      declare
                         Has_Bf_Size : Boolean := False;
                         Bf_Bits     : Integer_64 := 0;
+
+                        -- RM 4.1.4(11): Evaluating X'Size must evaluate the prefix X when
+                        -- X is a function call, 'Input attribute call, allocator, or name
+                        -- built on one (e.g. `Deriv.Nt8'Input (S'Access)'Size`).
+                        function Prefix_Needs_Eval (N : Node_Id; Depth : Natural := 0) return Boolean is
+                           NR : Node_Rec;
+                        begin
+                           if not Node_Valid (N) or else Depth > 24 then
+                              return False;
+                           end if;
+                           NR := Get_Node (N);
+                           if NR.Elem_Kind /= An_Expression then
+                              return False;
+                           end if;
+                           case NR.Expr_Kind is
+                              when A_Function_Call | An_Allocation_From_Subtype | An_Allocation_From_Qualified_Expression =>
+                                 return True;
+                              when An_Attribute_Reference =>
+                                 return NR.Attr_Kind = An_Input_Attribute
+                                   or else Prefix_Needs_Eval (NR.C1, Depth + 1);
+                              when A_Parenthesized_Expression | A_Selected_Component | An_Indexed_Component
+                                 | A_Slice | An_Explicit_Dereference | A_Type_Conversion | A_Qualified_Expression =>
+                                 return Prefix_Needs_Eval (NR.C1, Depth + 1);
+                              when others =>
+                                 return False;
+                           end case;
+                        end Prefix_Needs_Eval;
                      begin
+                        if not Is_Ty and then Prefix_Needs_Eval (Pfx)
+                          and then not (TI.Kind = TK_Unconstrained_Array
+                                        or else (TI.Kind = TK_Constrained_Array and then TI.Is_Dynamic))
+                        then
+                           declare
+                              Ignored_Pfx : constant Expr_Val := Emit_Expr (Ctx, Pfx);
+                              pragma Unreferenced (Ignored_Pfx);
+                           begin
+                              null;
+                           end;
+                        end if;
+
                         if not Is_Ty and then not Obj_SI.Has_Size then
                            declare
                               Cur   : Node_Id := Pfx;
@@ -2080,6 +3586,49 @@ package body A95_CG_Expr.Attrs is
                                  then
                                     Cur := Get_Node (Cur).C1;
                                     Depth := Depth + 1;
+                                 elsif Get_Node (Cur).Expr_Kind = An_Indexed_Component
+                                   and then Node_Valid (Get_Node (Cur).C1)
+                                 then
+                                    -- RM 13.3(42): Array component A(I)'Size reflects explicit
+                                    -- Component_Size (or bit-packing / Comp_Stride) of the array type!
+                                    declare
+                                       Arr_Raw : Node_Id := Get_Node (Get_Node (Cur).C1).Sem_Type;
+                                       Arr_TI  : constant Type_Info :=
+                                         (if Node_Valid (Arr_Raw) then Get_Type_Info (Ctx, Arr_Raw) else (others => <>));
+                                    begin
+                                       if Ctx.Sem /= null and then Node_Valid (Arr_Raw) then
+                                          for AStep in 1 .. 8 loop
+                                             exit when not Node_Valid (Arr_Raw);
+                                             if Has_Sem (Arr_Raw) and then Get_Sem (Ctx.Sem.all, Arr_Raw).Has_Comp_Size then
+                                                Has_Bf_Size := True;
+                                                Bf_Bits     := Get_Sem (Ctx.Sem.all, Arr_Raw).Comp_Size_Bits;
+                                                exit;
+                                             end if;
+                                             declare
+                                                ANxt : constant Node_Id := Base_Type_Decl (Arr_Raw);
+                                                AFT  : constant Node_Id := Full_Type_Decl (Arr_Raw);
+                                             begin
+                                                if Node_Valid (AFT) and then AFT /= Arr_Raw then
+                                                   Arr_Raw := AFT;
+                                                elsif Node_Valid (ANxt) and then ANxt /= Arr_Raw then
+                                                   Arr_Raw := ANxt;
+                                                else
+                                                   exit;
+                                                end if;
+                                             end;
+                                          end loop;
+                                       end if;
+                                       if not Has_Bf_Size then
+                                          if Arr_TI.Is_Bit_Packed then
+                                             Has_Bf_Size := True;
+                                             Bf_Bits     := 1;
+                                          elsif Arr_TI.Comp_Stride > 0 then
+                                             Has_Bf_Size := True;
+                                             Bf_Bits     := Integer_64 (Arr_TI.Comp_Stride) * 8;
+                                          end if;
+                                       end if;
+                                    end;
+                                    exit;
                                  elsif Get_Node (Cur).Expr_Kind = A_Selected_Component
                                    and then Node_Valid (Get_Node (Cur).C1)
                                    and then Node_Valid (Get_Node (Cur).C2)
@@ -2205,7 +3754,88 @@ package body A95_CG_Expr.Attrs is
                               end if;
                            end;
                         else
+                           -- RM 13.3(55): For a subtype prefix T'Size of an enumeration type with
+                           -- an enumeration representation clause (or >256 literals) and no explicit
+                           -- 'Size clause, match Default_Type_Size_Bits in a95_sem!
                            Val := Integer_64 (Elem_Storage_Size (TI)) * 8;
+                           if Is_Ty and then Ctx.Sem /= null and then Node_Valid (Target_N)
+                             and then Is_Enumeration (Target_N)
+                           then
+                              declare
+                                 BT     : constant Node_Id := Base_Type_Decl (Target_N);
+                                 Root_T : constant Node_Id := Full_Type_Decl (Root_Type_Decl (BT));
+                                 BT_F   : constant Node_Id := Full_Type_Decl (BT);
+                                 Has_TV : constant Boolean :=
+                                   Node_Valid (BT_F) and then Has_Sem (BT_F)
+                                   and then not Get_Sem (Ctx.Sem.all, BT_F).Enum_Rep_Vals.Is_Empty;
+                              begin
+                                 if Node_Valid (Root_T) and then Node_Valid (Get_Node (Root_T).C2)
+                                   and then Get_Node (Get_Node (Root_T).C2).Def_Kind = A_Type_Definition
+                                   and then Get_Node (Get_Node (Root_T).C2).Type_Kind = An_Enumeration_Type_Definition
+                                 then
+                                    declare
+                                       Lits   : constant List_Slice := Get_Node (Get_Node (Root_T).C2).L1;
+                                       Count  : constant Natural := List_Length (Lits);
+                                       Min_C  : Integer_64 := 0;
+                                       Max_C  : Integer_64 := 0;
+                                       First  : Boolean := True;
+                                       Has_Rp : Boolean := False;
+                                    begin
+                                       for K in 1 .. Count loop
+                                          declare
+                                             LD : constant Node_Id := First_Def_Name (List_Item (Lits, K));
+                                             V  : Integer_64 := Integer_64 (K - 1);
+                                          begin
+                                             if Has_TV
+                                               and then K <= Natural (Get_Sem (Ctx.Sem.all, BT_F).Enum_Rep_Vals.Length)
+                                             then
+                                                V := Get_Sem (Ctx.Sem.all, BT_F).Enum_Rep_Vals.Element (K);
+                                                Has_Rp := True;
+                                             elsif Node_Valid (LD) and then Has_Sem (LD)
+                                               and then Get_Sem (Ctx.Sem.all, LD).Has_Enum_Rep
+                                             then
+                                                V := Get_Sem (Ctx.Sem.all, LD).Enum_Rep_Val;
+                                                Has_Rp := True;
+                                             end if;
+                                             if First then
+                                                Min_C := V;
+                                                Max_C := V;
+                                                First := False;
+                                             else
+                                                if V < Min_C then
+                                                   Min_C := V;
+                                                end if;
+                                                if V > Max_C then
+                                                   Max_C := V;
+                                                end if;
+                                             end if;
+                                          end;
+                                       end loop;
+                                       if Has_Rp or else Count > 256 then
+                                          declare
+                                             Bits : Integer_64 := 1;
+                                          begin
+                                             if Min_C >= 0 then
+                                                while Bits < 63 and then (Integer_64 (2) ** Natural (Bits)) <= Max_C loop
+                                                   Bits := Bits + 1;
+                                                end loop;
+                                             else
+                                                while Bits < 63 loop
+                                                   declare
+                                                      Half : constant Integer_64 := Integer_64 (2) ** Natural (Bits - 1);
+                                                   begin
+                                                      exit when Min_C >= -Half and then Max_C < Half;
+                                                   end;
+                                                   Bits := Bits + 1;
+                                                end loop;
+                                             end if;
+                                             Val := Bits;
+                                          end;
+                                       end if;
+                                    end;
+                                 end if;
+                              end;
+                           end if;
                         end if;
                      end;
                   when An_Alignment_Attribute =>
@@ -2240,20 +3870,161 @@ package body A95_CG_Expr.Attrs is
                            then
                               Val := A95_Univ.To_I64 (SSI.Static_Val.Int_Val);
                            else
+                              -- RM 13.1(15): Evaluate non-static 'Storage_Size expression at most once
+                              -- (shared by a parent type and any derived types inheriting the clause!).
                               declare
-                                 SV : constant Expr_Val := Emit_Expr (Ctx, SI.Storage_Sz_Expr);
+                                 Tag    : constant String := Pir_Emit.Img (Natural (SI.Storage_Sz_Expr));
+                                 Flg_S  : constant String := "@__ada_ssz_f_" & Tag;
+                                 Val_S  : constant String := "@__ada_ssz_v_" & Tag;
+                                 FA     : constant String := Pir_Emit.Next_Reg (Ctx.E, "ssfa");
+                                 FV     : constant String := Pir_Emit.Next_Reg (Ctx.E, "ssfv");
+                                 VA     : constant String := Pir_Emit.Next_Reg (Ctx.E, "ssva");
+                                 L_Eval : constant String := Pir_Emit.Next_Label (Ctx.E, "ss_ev");
+                                 L_Done : constant String := Pir_Emit.Next_Label (Ctx.E, "ss_dn");
+                                 V64    : constant String := Pir_Emit.Next_Reg (Ctx.E, "ssv");
                               begin
+                                 Pir_Emit.Add_Global_Decl (Ctx.E, Flg_S, Flg_S & " = global i8 = 0, align 1");
+                                 Pir_Emit.Add_Global_Decl (Ctx.E, Val_S, Val_S & " = global i64 = 0, align 8");
+                                 Pir_Emit.Emit_Inst (Ctx.E, FA & " = addr " & Flg_S);
+                                 Pir_Emit.Emit_Inst (Ctx.E, FV & " = load.i8 " & FA & ", align 1");
+                                 Pir_Emit.Emit_Term (Ctx.E, "br " & FV & ", " & L_Done & ", " & L_Eval);
+                                 Pir_Emit.Emit_Label (Ctx.E, L_Eval);
+                                 declare
+                                    SV : constant Expr_Val := Emit_Expr (Ctx, SI.Storage_Sz_Expr);
+                                    W64 : constant String := Emit_Widen_To_I64 (Ctx, To_String (SV.Reg), To_String (SV.Pir_Type), False);
+                                    VA2 : constant String := Pir_Emit.Next_Reg (Ctx.E, "ssva2");
+                                    FA2 : constant String := Pir_Emit.Next_Reg (Ctx.E, "ssfa2");
+                                 begin
+                                    Pir_Emit.Emit_Inst (Ctx.E, VA2 & " = addr " & Val_S);
+                                    Pir_Emit.Emit_Inst (Ctx.E, "store.i64 " & W64 & ", " & VA2 & ", align 8");
+                                    Pir_Emit.Emit_Inst (Ctx.E, FA2 & " = addr " & Flg_S);
+                                    Pir_Emit.Emit_Inst (Ctx.E, "store.i8 1, " & FA2 & ", align 1");
+                                 end;
+                                 Pir_Emit.Emit_Term (Ctx.E, "jmp " & L_Done);
+                                 Pir_Emit.Emit_Label (Ctx.E, L_Done);
+                                 Pir_Emit.Emit_Inst (Ctx.E, VA & " = addr " & Val_S);
+                                 Pir_Emit.Emit_Inst (Ctx.E, V64 & " = load.i64 " & VA & ", align 8");
                                  Res.Kind     := EK_Scalar;
                                  Res.Ada_Type := (if Node_Valid (Res_T) then Res_T else Int_T);
                                  Res.Pir_Type := To_Unbounded_String (RP);
                                  Res.Align    := Natural'Max (1, Int_Bits_Of_Pir (RP) / 8);
-                                 Res.Reg      := To_Unbounded_String
-                                   (Emit_Int_Convert (Ctx, To_String (SV.Reg), To_String (SV.Pir_Type), RP, False));
+                                 Res.Reg      := To_Unbounded_String (Emit_Int_Convert (Ctx, V64, "i64", RP, False));
                                  return Res;
                               end;
                            end if;
                         end;
                      else
+                        -- RM 13.11(15): If a user-defined 'Storage_Pool is associated with the access type,
+                        -- T'Storage_Size calls Storage_Size (T'Storage_Pool).
+                        declare
+                           Pool_E : constant Node_Id := Find_Storage_Pool_Expr (Target_N);
+                        begin
+                           if Node_Valid (Pool_E) then
+                              declare
+                                 PV : constant Expr_Val := Emit_LValue (Ctx, Pool_E);
+                                 function Find_Pool_SS_Subp (Pool_T : Node_Id) return Node_Id is
+                                    Cur : Node_Id := (if Node_Valid (Pool_T) then Full_Type_Decl (Base_Type_Decl (Pool_T)) else Nil_Node_Id);
+                                    function Scan_L (L : List_Slice; Spec_T : Node_Id) return Node_Id is
+                                    begin
+                                       for I in 1 .. List_Length (L) loop
+                                          declare
+                                             PD : constant Node_Id  := List_Item (L, I);
+                                             PR : constant Node_Rec := Get_Node (PD);
+                                          begin
+                                             if PR.Elem_Kind = A_Declaration
+                                               and then PR.Decl_Kind in A_Function_Declaration | A_Function_Body_Declaration | A_Function_Renaming_Declaration
+                                             then
+                                                declare
+                                                   DN : constant Node_Id := First_Def_Name (PD);
+                                                begin
+                                                   if Node_Valid (DN) and then To_Lower (Name_Text (Get_Node (DN).Name)) = "storage_size"
+                                                     and then List_Length (PR.L2) = 1
+                                                   then
+                                                      declare
+                                                         PS  : constant Node_Id := List_Item (PR.L2, 1);
+                                                         PT  : constant Node_Id := Resolve_Attr_Mark_Type (Get_Node (PS).C1);
+                                                         PFT : constant Node_Id :=
+                                                           (if Node_Valid (PT) then Full_Type_Decl (Base_Type_Decl (PT)) else Nil_Node_Id);
+                                                      begin
+                                                         if PFT = Spec_T then
+                                                            return PD;
+                                                         end if;
+                                                      end;
+                                                   end if;
+                                                end;
+                                             end if;
+                                          end;
+                                       end loop;
+                                       return Nil_Node_Id;
+                                    end Scan_L;
+                                 begin
+                                    for Step in 1 .. 16 loop
+                                       exit when not Node_Valid (Cur);
+                                       declare
+                                          Par : constant Node_Id := Get_Node (Cur).Parent;
+                                          Hit : Node_Id := Nil_Node_Id;
+                                       begin
+                                          if Node_Valid (Par) then
+                                             declare
+                                                PR : constant Node_Rec := Get_Node (Par);
+                                             begin
+                                                Hit := Scan_L (PR.L1, Cur);
+                                                if not Node_Valid (Hit) then
+                                                   Hit := Scan_L (PR.L2, Cur);
+                                                end if;
+                                                if not Node_Valid (Hit) then
+                                                   Hit := Scan_L (PR.L3, Cur);
+                                                end if;
+                                                if Node_Valid (Hit) then
+                                                   return Hit;
+                                                end if;
+                                             end;
+                                          end if;
+                                       end;
+                                       declare
+                                          C2 : constant Node_Id := Get_Node (Cur).C2;
+                                       begin
+                                          if Node_Valid (C2) and then Get_Node (C2).Def_Kind = A_Type_Definition
+                                            and then Get_Node (C2).Type_Kind = A_Derived_Record_Extension_Definition
+                                            and then Node_Valid (Get_Node (C2).C1)
+                                          then
+                                             declare
+                                                PT : constant Node_Id := Resolve_Attr_Mark_Type (Get_Node (C2).C1);
+                                                NF : constant Node_Id :=
+                                                  (if Node_Valid (PT) then Full_Type_Decl (Base_Type_Decl (PT)) else Nil_Node_Id);
+                                             begin
+                                                exit when not Node_Valid (NF) or else NF = Cur;
+                                                Cur := NF;
+                                             end;
+                                          else
+                                             exit;
+                                          end if;
+                                       end;
+                                    end loop;
+                                    return Nil_Node_Id;
+                                 end Find_Pool_SS_Subp;
+                                 SS_Sub : constant Node_Id :=
+                                   (if Node_Valid (PV.Ada_Type) then Find_Pool_SS_Subp (PV.Ada_Type) else Nil_Node_Id);
+                              begin
+                                 if Node_Valid (SS_Sub) and then Length (PV.Reg) > 0 then
+                                    declare
+                                       SInfo  : constant Subp_Info := Resolve_Or_Register_Subp (Ctx, SS_Sub);
+                                       SL_Pfx : constant String    := Stream_SL_Prefix (Ctx, SInfo);
+                                       Ret_R  : Unbounded_String;
+                                    begin
+                                       Ensure_Extern_Subp (Ctx, SInfo);
+                                       Emit_Call_Or_Invoke (Ctx, To_String (SInfo.Pir_Name), SL_Pfx & To_String (PV.Reg), "i64", Ret_R);
+                                       Res.Kind     := EK_Scalar;
+                                       Res.Ada_Type := (if Node_Valid (Res_T) then Res_T else Int_T);
+                                       Res.Pir_Type := To_Unbounded_String (RP);
+                                       Res.Align    := Natural'Max (1, Int_Bits_Of_Pir (RP) / 8);
+                                       Res.Reg      := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (Ret_R), "i64", RP, False));
+                                       return Res;
+                                    end;
+                                 end if;
+                              end;
+                           end if;
+                        end;
                         Val := 65536;
                      end if;
                   when others =>
@@ -2266,6 +4037,42 @@ package body A95_CG_Expr.Attrs is
                Res.Align    := Natural'Max (1, Int_Bits_Of_Pir (RP) / 8);
                Res.Reg      := To_Unbounded_String (Emit_Int_Const (Ctx, Val, RP, "sz"));
                return Res;
+            end;
+
+         when A_Storage_Pool_Attribute =>
+            declare
+               Acc_T     : constant Node_Id := (if Is_Ty then Pfx_T else Get_Node (Pfx).Sem_Type);
+               Pool_Expr : constant Node_Id := Find_Storage_Pool_Expr (Acc_T);
+            begin
+               if Node_Valid (Pool_Expr) then
+                  declare
+                     PV : constant Expr_Val := Emit_LValue (Ctx, Pool_Expr);
+                  begin
+                     Res.Kind     := EK_Addr;
+                     Res.Reg      := PV.Reg;
+                     Res.Ada_Type := Res_T;
+                     Res.Pir_Type := To_Unbounded_String ("ptr");
+                     Res.Align    := 8;
+                     return Res;
+                  end;
+               else
+                  declare
+                     Base_T : constant Node_Id :=
+                       (if Node_Valid (Acc_T) then Full_Type_Decl (Base_Type_Decl (Acc_T)) else Nil_Node_Id);
+                     Sym    : constant String :=
+                       "@__ada_defpool_" & Pir_Emit.Img (Natural (Base_T));
+                     Addr_R : constant String := Pir_Emit.Next_Reg (Ctx.E, "sp");
+                  begin
+                     Pir_Emit.Add_Global_Decl (Ctx.E, Sym, Sym & " = global i64 = 0, align 8");
+                     Pir_Emit.Emit_Inst (Ctx.E, Addr_R & " = addr " & Sym);
+                     Res.Kind     := EK_Addr;
+                     Res.Reg      := To_Unbounded_String (Addr_R);
+                     Res.Ada_Type := Res_T;
+                     Res.Pir_Type := To_Unbounded_String ("ptr");
+                     Res.Align    := 8;
+                     return Res;
+                  end;
+               end if;
             end;
 
          when A_Position_Attribute | A_First_Bit_Attribute | A_Last_Bit_Attribute =>
@@ -2662,9 +4469,98 @@ package body A95_CG_Expr.Attrs is
                   when A_Scale_Attribute =>
                      Val := Integer_64 (if Sub_SI.Scale_Val /= 0 then Sub_SI.Scale_Val else SI.Scale_Val);
                   when A_Fore_Attribute =>
-                     Val := 2;
+                     -- RM 3.5.10(4): Minimum characters before decimal point (sign/space + integer digits, >= 2).
+                     -- Handles both static and dynamic fixed-point subtype bounds and T'Base'Fore!
+                     declare
+                        Eff_DT  : constant Node_Id :=
+                          (if Is_Base_Pfx and then Node_Valid (DT) then Root_Type_Decl (DT) else DT);
+                        BTy     : Unbounded_String;
+                        Lo, Hi  : Unbounded_String;
+                     begin
+                        if Node_Valid (Eff_DT) and then Get_Type_Info (Ctx, Eff_DT).Is_Fixed then
+                           Emit_Type_Bounds (Ctx, Eff_DT, BTy, Lo, Hi);
+                           if Length (Lo) > 0 and then Length (Hi) > 0 then
+                              declare
+                                 Sm_F   : constant IEEE_Float_64 := Attr_Fixed_Small_F64 (Ctx, Eff_DT);
+                                 Lo_F   : constant String := Pir_Emit.Next_Reg (Ctx.E, "flo");
+                                 Hi_F   : constant String := Pir_Emit.Next_Reg (Ctx.E, "fhi");
+                                 Z_F    : constant String := Emit_Float_Const (Ctx, 0.0, "f64", "fz");
+                                 Lo_Neg : constant String := Pir_Emit.Next_Reg (Ctx.E, "fln");
+                                 Hi_Neg : constant String := Pir_Emit.Next_Reg (Ctx.E, "fhn");
+                                 Lo_N   : constant String := Pir_Emit.Next_Reg (Ctx.E, "flm");
+                                 Hi_N   : constant String := Pir_Emit.Next_Reg (Ctx.E, "fhm");
+                                 A_Lo   : constant String := Pir_Emit.Next_Reg (Ctx.E, "fal");
+                                 A_Hi   : constant String := Pir_Emit.Next_Reg (Ctx.E, "fah");
+                                 Gt_Lh  : constant String := Pir_Emit.Next_Reg (Ctx.E, "fgt");
+                                 M_Raw  : constant String := Pir_Emit.Next_Reg (Ctx.E, "fmr");
+                                 Is_Nul : constant String := Pir_Emit.Next_Reg (Ctx.E, "fnl");
+                                 M_Val  : constant String := Pir_Emit.Next_Reg (Ctx.E, "fmv");
+                                 Sm_R   : constant String := Emit_Float_Const (Ctx, Sm_F, "f64", "fsm");
+                                 M_Real : constant String := Pir_Emit.Next_Reg (Ctx.E, "fmr2");
+                                 Ten_R  : constant String := Emit_Float_Const (Ctx, 10.0, "f64", "f10");
+                                 F_Slot : constant String := Pir_Emit.Next_Reg (Ctx.E, "fres");
+                                 T_Slot : constant String := Pir_Emit.Next_Reg (Ctx.E, "fthr");
+                                 Hdr_L  : constant String := Pir_Emit.Next_Label (Ctx.E, "fore_h");
+                                 Bdy_L  : constant String := Pir_Emit.Next_Label (Ctx.E, "fore_b");
+                                 End_L  : constant String := Pir_Emit.Next_Label (Ctx.E, "fore_e");
+                                 Cur_F  : constant String := Pir_Emit.Next_Reg (Ctx.E, "fcf");
+                                 Cur_T  : constant String := Pir_Emit.Next_Reg (Ctx.E, "fct");
+                                 Ge_T   : constant String := Pir_Emit.Next_Reg (Ctx.E, "fge");
+                                 Lt_M   : constant String := Pir_Emit.Next_Reg (Ctx.E, "flm2");
+                                 Go     : constant String := Pir_Emit.Next_Reg (Ctx.E, "fgo");
+                                 Nxt_F  : constant String := Pir_Emit.Next_Reg (Ctx.E, "fnf");
+                                 Nxt_T  : constant String := Pir_Emit.Next_Reg (Ctx.E, "fnt");
+                                 Out_64 : constant String := Pir_Emit.Next_Reg (Ctx.E, "fout");
+                              begin
+                                 Pir_Emit.Emit_Entry_Alloca (Ctx.E, F_Slot & " = alloca i64, align 8");
+                                 Pir_Emit.Emit_Entry_Alloca (Ctx.E, T_Slot & " = alloca f64, align 8");
+                                 Pir_Emit.Emit_Inst (Ctx.E, Lo_F & " = sitofp.f64 " & To_String (Lo));
+                                 Pir_Emit.Emit_Inst (Ctx.E, Hi_F & " = sitofp.f64 " & To_String (Hi));
+                                 Pir_Emit.Emit_Inst (Ctx.E, Lo_Neg & " = fcmp_olt.f64 " & Lo_F & ", " & Z_F);
+                                 Pir_Emit.Emit_Inst (Ctx.E, Lo_N & " = fneg.f64 " & Lo_F);
+                                 Pir_Emit.Emit_Inst (Ctx.E, A_Lo & " = select.f64 " & Lo_Neg & ", " & Lo_N & ", " & Lo_F);
+                                 Pir_Emit.Emit_Inst (Ctx.E, Hi_Neg & " = fcmp_olt.f64 " & Hi_F & ", " & Z_F);
+                                 Pir_Emit.Emit_Inst (Ctx.E, Hi_N & " = fneg.f64 " & Hi_F);
+                                 Pir_Emit.Emit_Inst (Ctx.E, A_Hi & " = select.f64 " & Hi_Neg & ", " & Hi_N & ", " & Hi_F);
+                                 Pir_Emit.Emit_Inst (Ctx.E, Gt_Lh & " = fcmp_ogt.f64 " & A_Lo & ", " & A_Hi);
+                                 Pir_Emit.Emit_Inst (Ctx.E, M_Raw & " = select.f64 " & Gt_Lh & ", " & A_Lo & ", " & A_Hi);
+                                 Pir_Emit.Emit_Inst (Ctx.E, Is_Nul & " = cmp_gt_s." & To_String (BTy) & " " & To_String (Lo) & ", " & To_String (Hi));
+                                 Pir_Emit.Emit_Inst (Ctx.E, M_Val & " = select.f64 " & Is_Nul & ", " & Z_F & ", " & M_Raw);
+                                 Pir_Emit.Emit_Inst (Ctx.E, M_Real & " = fmul.f64 " & M_Val & ", " & Sm_R);
+                                 Pir_Emit.Emit_Inst (Ctx.E, "store.i64 2, " & F_Slot & ", align 8");
+                                 Pir_Emit.Emit_Inst (Ctx.E, "store.f64 " & Ten_R & ", " & T_Slot & ", align 8");
+                                 Pir_Emit.Emit_Term (Ctx.E, "jmp " & Hdr_L);
+
+                                 Pir_Emit.Emit_Label (Ctx.E, Hdr_L);
+                                 Pir_Emit.Emit_Inst (Ctx.E, Cur_F & " = load.i64 " & F_Slot & ", align 8");
+                                 Pir_Emit.Emit_Inst (Ctx.E, Cur_T & " = load.f64 " & T_Slot & ", align 8");
+                                 Pir_Emit.Emit_Inst (Ctx.E, Ge_T & " = fcmp_oge.f64 " & M_Real & ", " & Cur_T);
+                                 Pir_Emit.Emit_Inst (Ctx.E, Lt_M & " = cmp_lt_s.i64 " & Cur_F & ", 25");
+                                 Pir_Emit.Emit_Inst (Ctx.E, Go & " = and.i8 " & Ge_T & ", " & Lt_M);
+                                 Pir_Emit.Emit_Term (Ctx.E, "br " & Go & ", " & Bdy_L & ", " & End_L);
+
+                                 Pir_Emit.Emit_Label (Ctx.E, Bdy_L);
+                                 Pir_Emit.Emit_Inst (Ctx.E, Nxt_F & " = add.i64 " & Cur_F & ", 1");
+                                 Pir_Emit.Emit_Inst (Ctx.E, Nxt_T & " = fmul.f64 " & Cur_T & ", " & Ten_R);
+                                 Pir_Emit.Emit_Inst (Ctx.E, "store.i64 " & Nxt_F & ", " & F_Slot & ", align 8");
+                                 Pir_Emit.Emit_Inst (Ctx.E, "store.f64 " & Nxt_T & ", " & T_Slot & ", align 8");
+                                 Pir_Emit.Emit_Term (Ctx.E, "jmp " & Hdr_L);
+
+                                 Pir_Emit.Emit_Label (Ctx.E, End_L);
+                                 Pir_Emit.Emit_Inst (Ctx.E, Out_64 & " = load.i64 " & F_Slot & ", align 8");
+                                 Res.Kind     := EK_Scalar;
+                                 Res.Ada_Type := (if Node_Valid (Res_T) then Res_T else Int_T);
+                                 Res.Pir_Type := To_Unbounded_String (RP);
+                                 Res.Align    := Natural'Max (1, Int_Bits_Of_Pir (RP) / 8);
+                                 Res.Reg      := To_Unbounded_String (Emit_Int_Convert (Ctx, Out_64, "i64", RP, False));
+                                 return Res;
+                              end;
+                           end if;
+                        end if;
+                        Val := 2;
+                     end;
                   when An_Aft_Attribute =>
-                     Val := Integer_64 (Attr_Fixed_Aft (Ctx, DT));
+                     Val := Integer_64 (Attr_Fixed_Aft (Ctx, (if Is_Base_Pfx and then Node_Valid (DT) then Root_Type_Decl (DT) else DT)));
                   when A_Machine_Radix_Attribute =>
                      Val := 2;
                   when A_Machine_Mantissa_Attribute | A_Model_Mantissa_Attribute =>
@@ -2684,12 +4580,25 @@ package body A95_CG_Expr.Attrs is
                return Res;
             end;
 
-         when A_Delta_Attribute | A_Small_Attribute | A_Model_Small_Attribute | A_Model_Epsilon_Attribute =>
+         when A_Delta_Attribute | A_Small_Attribute | A_Model_Small_Attribute | A_Model_Epsilon_Attribute
+            | A_Safe_First_Attribute | A_Safe_Last_Attribute =>
             declare
                DT     : constant Node_Id := (if Is_Ty then Pfx_T else Get_Node (Pfx).Sem_Type);
                Def_UR : constant A95_Univ.Univ_Real :=
                  A95_Univ.Make_Real (A95_Univ.One, A95_Univ.From_I64 (1_000_000_000));
             begin
+               if AK = A_Safe_First_Attribute or else AK = A_Safe_Last_Attribute then
+                  declare
+                     Is_F32 : constant Boolean :=
+                       Node_Valid (DT) and then To_String (Get_Type_Info (Ctx, DT).Pir_Type) = "f32";
+                     Mag    : constant IEEE_Float_64 :=
+                       (if Is_F32 then 3.4028234663852886E+38 else 1.7976931348623157E+308);
+                     FV     : constant IEEE_Float_64 :=
+                       (if AK = A_Safe_First_Attribute then -Mag else Mag);
+                  begin
+                     return Emit_F64_Attr_Val (Ctx, FV, Res_T, Target_Type, "sf");
+                  end;
+               end if;
                if Ctx.Sem /= null and then Node_Valid (DT) then
                   declare
                      SI     : Sem_Info_Rec;
@@ -2700,6 +4609,15 @@ package body A95_CG_Expr.Attrs is
                         Sub_SI := Get_Sem (Ctx.Sem.all, DT);
                      end if;
                      if AK = A_Delta_Attribute then
+                        if Is_Base_Pfx then
+                           declare
+                              Base_SI : constant Sem_Info_Rec := Find_Real_Sem (Ctx, Root_Type_Decl (DT));
+                           begin
+                              if Base_SI.Has_Delta then
+                                 return Emit_Real_Attr_Val (Ctx, Base_SI.Delta_Val, Res_T, Target_Type, "rf");
+                              end if;
+                           end;
+                        end if;
                         if Sub_SI.Has_Delta then
                            return Emit_Real_Attr_Val (Ctx, Sub_SI.Delta_Val, Res_T, Target_Type, "rf");
                         elsif SI.Has_Delta then
@@ -2814,6 +4732,59 @@ package body A95_CG_Expr.Attrs is
                      end;
                   end if;
                   Pir_Emit.Emit_Inst (Ctx.E, Ok & " = and.i8 " & C1 & ", " & C2);
+                  -- RM 13.9.2(3): For enumeration types with non-contiguous representation clauses
+                  -- (Has_Enum_Rep), X'Valid is True iff X is in range AND matches an actual rep code!
+                  if XTI.Has_Enum_Rep and then Ctx.Sem /= null and then Node_Valid (XV.Ada_Type) then
+                     declare
+                        BT     : constant Node_Id := Base_Type_Decl (XV.Ada_Type);
+                        Root_T : constant Node_Id := Full_Type_Decl (Root_Type_Decl (BT));
+                        BT_F   : constant Node_Id := Full_Type_Decl (BT);
+                        Has_TV : constant Boolean :=
+                          Node_Valid (BT_F) and then Has_Sem (BT_F)
+                          and then not Get_Sem (Ctx.Sem.all, BT_F).Enum_Rep_Vals.Is_Empty;
+                     begin
+                        if Node_Valid (Root_T) and then Node_Valid (Get_Node (Root_T).C2)
+                          and then Get_Node (Get_Node (Root_T).C2).Def_Kind = A_Type_Definition
+                          and then Get_Node (Get_Node (Root_T).C2).Type_Kind = An_Enumeration_Type_Definition
+                        then
+                           declare
+                              Lits   : constant List_Slice := Get_Node (Get_Node (Root_T).C2).L1;
+                              Count  : constant Natural := List_Length (Lits);
+                              Hit    : Unbounded_String := To_Unbounded_String (Emit_Int_Const (Ctx, 0, "i8", "vh0"));
+                              Fin    : constant String := Pir_Emit.Next_Reg (Ctx.E, "vok");
+                           begin
+                              for K in 1 .. Count loop
+                                 declare
+                                    LD : constant Node_Id := First_Def_Name (List_Item (Lits, K));
+                                    V  : Integer_64 := Integer_64 (K - 1);
+                                 begin
+                                    if Has_TV
+                                      and then K <= Natural (Get_Sem (Ctx.Sem.all, BT_F).Enum_Rep_Vals.Length)
+                                    then
+                                       V := Get_Sem (Ctx.Sem.all, BT_F).Enum_Rep_Vals.Element (K);
+                                    elsif Node_Valid (LD) and then Has_Sem (LD)
+                                      and then Get_Sem (Ctx.Sem.all, LD).Has_Enum_Rep
+                                    then
+                                       V := Get_Sem (Ctx.Sem.all, LD).Enum_Rep_Val;
+                                    end if;
+                                    declare
+                                       RC : constant String := Emit_Int_Const (Ctx, V, PT, "vrc");
+                                       Eq : constant String := Pir_Emit.Next_Reg (Ctx.E, "veq");
+                                       NH : constant String := Pir_Emit.Next_Reg (Ctx.E, "vh");
+                                    begin
+                                       Pir_Emit.Emit_Inst (Ctx.E, Eq & " = cmp_eq." & PT & " " & To_String (XV.Reg) & ", " & RC);
+                                       Pir_Emit.Emit_Inst (Ctx.E, NH & " = or.i8 " & To_String (Hit) & ", " & Eq);
+                                       Hit := To_Unbounded_String (NH);
+                                    end;
+                                 end;
+                              end loop;
+                              Pir_Emit.Emit_Inst (Ctx.E, Fin & " = and.i8 " & Ok & ", " & To_String (Hit));
+                              Res.Reg := To_Unbounded_String (Fin);
+                              return Res;
+                           end;
+                        end if;
+                     end;
+                  end if;
                   Res.Reg := To_Unbounded_String (Ok);
                   return Res;
                end;
@@ -2864,60 +4835,189 @@ package body A95_CG_Expr.Attrs is
 
          when A_Count_Attribute =>
             declare
-               RP   : constant String := Pick_Res_Pir_Type (Ctx, Node, Target_Type, "i32");
-               EDef : Node_Id := Prefix_Def_Node (Pfx);
-               Idx_Reg : Unbounded_String := To_Unbounded_String ("0");
-               Call_R  : Unbounded_String;
+               RP       : constant String := Pick_Res_Pir_Type (Ctx, Node, Target_Type, "i32");
+               Pfx_Rec  : constant Node_Rec := Get_Node (Pfx);
+               Ent_Pfx  : Node_Id := Pfx;
+               Idx_Node : Node_Id := Nil_Node_Id;
+               EDef     : Node_Id;
+               EDecl    : Node_Id := Nil_Node_Id;
+               Call_R   : Unbounded_String;
+
+               function Load_I64_Sym (Sym : String; Pfx_Tag : String) return String is
+                  Addr_R : constant String := Pir_Emit.Next_Reg (Ctx.E, Pfx_Tag & "a");
+                  Val_R  : constant String := Pir_Emit.Next_Reg (Ctx.E, Pfx_Tag);
+               begin
+                  Pir_Emit.Emit_Inst (Ctx.E, Addr_R & " = addr " & Sym);
+                  Pir_Emit.Emit_Inst (Ctx.E, Val_R & " = load.i64 " & Addr_R & ", align 8");
+                  return Val_R;
+               end Load_I64_Sym;
+
+               function Is_Disc_Expr (E : Node_Id) return Boolean is
+                  ER : Node_Rec;
+                  D  : Node_Id;
+               begin
+                  if not Node_Valid (E) then
+                     return False;
+                  end if;
+                  ER := Get_Node (E);
+                  if ER.Elem_Kind = An_Expression and then ER.Expr_Kind = An_Identifier
+                    and then Node_Valid (ER.Sem_Def)
+                  then
+                     D := Decl_Of_Def_Name (ER.Sem_Def);
+                     return Node_Valid (D) and then Get_Node (D).Decl_Kind = A_Discriminant_Specification;
+                  end if;
+                  return False;
+               end Is_Disc_Expr;
             begin
-               -- Handle entry family E(I)'Count
-               if Get_Node (Pfx).Expr_Kind = An_Indexed_Component then
-                  EDef := Prefix_Def_Node (Get_Node (Pfx).C1);
-                  if List_Length (Get_Node (Pfx).L1) >= 1 then
+               -- Handle entry family E(I)'Count (parsed as An_Indexed_Component OR A_Function_Call!)
+               if Pfx_Rec.Expr_Kind in An_Indexed_Component | A_Function_Call
+                 and then Node_Valid (Pfx_Rec.C1)
+               then
+                  Ent_Pfx := Pfx_Rec.C1;
+                  if List_Length (Pfx_Rec.L1) >= 1 then
                      declare
-                        IV : constant Expr_Val := Emit_Expr (Ctx, List_Item (Get_Node (Pfx).L1, 1));
+                        Arg : constant Node_Id := List_Item (Pfx_Rec.L1, 1);
                      begin
-                        Idx_Reg := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (IV.Reg), To_String (IV.Pir_Type), "i32", False));
+                        if Get_Node (Arg).Elem_Kind = An_Association and then Node_Valid (Get_Node (Arg).C2) then
+                           Idx_Node := Get_Node (Arg).C2;
+                        else
+                           Idx_Node := Arg;
+                        end if;
                      end;
                   end if;
                end if;
 
-               declare
-                  EDecl : constant Node_Id := (if Node_Valid (EDef) then Decl_Of_Def_Name (EDef) else Nil_Node_Id);
-               begin
-                  if Node_Valid (EDecl) and then Ctx.Entries.Contains (EDecl) then
-                     declare
-                        EI : constant Entry_CG_Info := Ctx.Entries.Element (EDecl);
-                        Final_Idx : Unbounded_String;
-                     begin
-                        if EI.Is_Family then
-                           declare
-                              Base_C : constant String := Emit_Int_Const (Ctx, Integer_64 (EI.Base_Idx) - EI.Fam_Lo, "i32", "eb");
-                              Sum    : constant String := Pir_Emit.Next_Reg (Ctx.E, "ei");
-                           begin
-                              Pir_Emit.Emit_Inst (Ctx.E, Sum & " = add.i32 " & To_String (Idx_Reg) & ", " & Base_C);
-                              Final_Idx := To_Unbounded_String (Sum);
-                           end;
-                        else
-                           Final_Idx := To_Unbounded_String (Emit_Int_Const (Ctx, Integer_64 (EI.Base_Idx), "i32", "ei"));
-                        end if;
+               EDef := Prefix_Def_Node (Ent_Pfx);
+               if Node_Valid (EDef) then
+                  declare
+                     D1 : constant Node_Id := Decl_Of_Def_Name (EDef);
+                  begin
+                     if Node_Valid (D1) and then Ctx.Entries.Contains (D1) then
+                        EDecl := D1;
+                     elsif Ctx.Entries.Contains (EDef) then
+                        EDecl := EDef;
+                     end if;
+                  end;
+               end if;
+               if not Node_Valid (EDecl) and then Node_Valid (Get_Node (Ent_Pfx).Sem_Decl)
+                 and then Ctx.Entries.Contains (Get_Node (Ent_Pfx).Sem_Decl)
+               then
+                  EDecl := Get_Node (Ent_Pfx).Sem_Decl;
+               end if;
 
-                        if EI.Is_Protected and then Length (Ctx.Cur_Prot_Reg) > 0 then
-                           declare
-                              Hdr : constant String := Pir_Emit.Next_Reg (Ctx.E, "ph");
-                           begin
-                              Pir_Emit.Emit_Inst (Ctx.E, Hdr & " = load.ptr " & To_String (Ctx.Cur_Prot_Reg) & ", align 8");
-                              Emit_Call_Or_Invoke (Ctx, "@__ada_prot_entry_count", Hdr & ", " & To_String (Final_Idx), "i32", Call_R, Nounwind => True);
-                           end;
-                        elsif Length (Ctx.Cur_Task_Reg) > 0 then
-                           Emit_Call_Or_Invoke (Ctx, "@__ada_entry_count", To_String (Ctx.Cur_Task_Reg) & ", " & To_String (Final_Idx), "i32", Call_R, Nounwind => True);
-                        else
-                           Call_R := To_Unbounded_String (Emit_Int_Const (Ctx, 0, "i32", "z"));
-                        end if;
-                     end;
-                  else
-                     Call_R := To_Unbounded_String (Emit_Int_Const (Ctx, 0, "i32", "z"));
-                  end if;
-               end;
+               if Node_Valid (EDecl) and then Ctx.Entries.Contains (EDecl) then
+                  declare
+                     EI        : constant Entry_CG_Info := Ctx.Entries.Element (EDecl);
+                     Base_Sym  : constant String := Mangle_Name (Ctx, EDecl, "ada_efbs");
+                     Has_DBase : constant Boolean := Pir_Emit.Has_Symbol (Ctx.E, Base_Sym);
+                     Final_Idx : Unbounded_String;
+                  begin
+                     if EI.Is_Family and then Node_Valid (Idx_Node) then
+                        declare
+                           IV      : constant Expr_Val := Emit_Expr (Ctx, Idx_Node);
+                           Idx_Uns : constant Boolean :=
+                             (if Node_Valid (IV.Ada_Type) then Get_Type_Info (Ctx, IV.Ada_Type).Is_Unsigned else False);
+                           I64     : constant String := Emit_Widen_To_I64 (Ctx, To_String (IV.Reg), To_String (IV.Pir_Type), Idx_Uns);
+                           Lo_Sym  : constant String := Mangle_Name (Ctx, EDecl, "ada_eflo");
+                           Hi_Sym  : constant String := Mangle_Name (Ctx, EDecl, "ada_efhi");
+                           Fam_N   : constant Node_Id := Get_Node (EDecl).C1;
+                           Lo_Expr : constant Node_Id :=
+                             (if Node_Valid (Fam_N)
+                                 and then Get_Node (Fam_N).Elem_Kind = A_Definition
+                                 and then Get_Node (Fam_N).Def_Kind = A_Discrete_Subtype_Definition
+                                 and then Asis."=" (Get_Node (Fam_N).Disc_Range_Kind, Asis.A_Discrete_Simple_Expression_Range)
+                              then Get_Node (Fam_N).C1 else Nil_Node_Id);
+                           Hi_Expr : constant Node_Id :=
+                             (if Node_Valid (Fam_N)
+                                 and then Get_Node (Fam_N).Elem_Kind = A_Definition
+                                 and then Get_Node (Fam_N).Def_Kind = A_Discrete_Subtype_Definition
+                                 and then Asis."=" (Get_Node (Fam_N).Disc_Range_Kind, Asis.A_Discrete_Simple_Expression_Range)
+                              then Get_Node (Fam_N).C2 else Nil_Node_Id);
+                           LoR     : Unbounded_String;
+                           HiR     : Unbounded_String;
+                           Off     : constant String := Pir_Emit.Next_Reg (Ctx.E, "efof");
+                           Sum     : constant String := Pir_Emit.Next_Reg (Ctx.E, "efsm");
+                           R32     : constant String := Pir_Emit.Next_Reg (Ctx.E, "ef32");
+                        begin
+                           if Is_Disc_Expr (Lo_Expr) then
+                              declare
+                                 LV : constant Expr_Val := Emit_Expr (Ctx, Lo_Expr);
+                              begin
+                                 LoR := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (LV.Reg), To_String (LV.Pir_Type), False));
+                              end;
+                           elsif Pir_Emit.Has_Symbol (Ctx.E, Lo_Sym) then
+                              LoR := To_Unbounded_String (Load_I64_Sym (Lo_Sym, "eflo"));
+                           else
+                              LoR := To_Unbounded_String (Emit_Int_Const (Ctx, EI.Fam_Lo, "i64", "eflo"));
+                           end if;
+
+                           if Is_Disc_Expr (Hi_Expr) then
+                              declare
+                                 HV : constant Expr_Val := Emit_Expr (Ctx, Hi_Expr);
+                              begin
+                                 HiR := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (HV.Reg), To_String (HV.Pir_Type), False));
+                              end;
+                           elsif Pir_Emit.Has_Symbol (Ctx.E, Hi_Sym) then
+                              HiR := To_Unbounded_String (Load_I64_Sym (Hi_Sym, "efhi"));
+                           else
+                              HiR := To_Unbounded_String (Emit_Int_Const (Ctx, EI.Fam_Hi, "i64", "efhi"));
+                           end if;
+
+                           -- RM 9.9 / 9.5.2: Entry family index out of bounds raises Constraint_Error!
+                           if Ctx.Enable_Checks then
+                              declare
+                                 BLo : constant String := Pir_Emit.Next_Reg (Ctx.E, "efbl");
+                                 BHi : constant String := Pir_Emit.Next_Reg (Ctx.E, "efbh");
+                                 Bad : constant String := Pir_Emit.Next_Reg (Ctx.E, "efbd");
+                              begin
+                                 Pir_Emit.Emit_Inst (Ctx.E, BLo & " = cmp_lt_s.i64 " & I64 & ", " & To_String (LoR));
+                                 Pir_Emit.Emit_Inst (Ctx.E, BHi & " = cmp_gt_s.i64 " & I64 & ", " & To_String (HiR));
+                                 Pir_Emit.Emit_Inst (Ctx.E, Bad & " = or.i8 " & BLo & ", " & BHi);
+                                 Emit_Check_Fail_If (Ctx, Bad, Constraint_Error_Tag (Ctx));
+                              end;
+                           end if;
+
+                           Pir_Emit.Emit_Inst (Ctx.E, Off & " = sub.i64 " & I64 & ", " & To_String (LoR));
+                           if Has_DBase then
+                              declare
+                                 B64 : constant String := Load_I64_Sym (Base_Sym, "efbs");
+                              begin
+                                 Pir_Emit.Emit_Inst (Ctx.E, Sum & " = add.i64 " & Off & ", " & B64);
+                              end;
+                           else
+                              Pir_Emit.Emit_Inst (Ctx.E, Sum & " = add.i64 " & Off & ", " & Pir_Emit.Img (EI.Base_Idx));
+                           end if;
+                           Pir_Emit.Emit_Inst (Ctx.E, R32 & " = trunc.i32 " & Sum);
+                           Final_Idx := To_Unbounded_String (R32);
+                        end;
+                     elsif Has_DBase then
+                        declare
+                           B64 : constant String := Load_I64_Sym (Base_Sym, "efbs");
+                           R32 : constant String := Pir_Emit.Next_Reg (Ctx.E, "ef32");
+                        begin
+                           Pir_Emit.Emit_Inst (Ctx.E, R32 & " = trunc.i32 " & B64);
+                           Final_Idx := To_Unbounded_String (R32);
+                        end;
+                     else
+                        Final_Idx := To_Unbounded_String (Emit_Int_Const (Ctx, Integer_64 (EI.Base_Idx), "i32", "ei"));
+                     end if;
+
+                     if EI.Is_Protected and then Length (Ctx.Cur_Prot_Reg) > 0 then
+                        declare
+                           Hdr : constant String := Pir_Emit.Next_Reg (Ctx.E, "ph");
+                        begin
+                           Pir_Emit.Emit_Inst (Ctx.E, Hdr & " = load.ptr " & To_String (Ctx.Cur_Prot_Reg) & ", align 8");
+                           Emit_Call_Or_Invoke (Ctx, "@__ada_prot_entry_count", Hdr & ", " & To_String (Final_Idx), "i32", Call_R, Nounwind => True);
+                        end;
+                     elsif Length (Ctx.Cur_Task_Reg) > 0 then
+                        Emit_Call_Or_Invoke (Ctx, "@__ada_entry_count", To_String (Ctx.Cur_Task_Reg) & ", " & To_String (Final_Idx), "i32", Call_R, Nounwind => True);
+                     else
+                        Call_R := To_Unbounded_String (Emit_Int_Const (Ctx, 0, "i32", "z"));
+                     end if;
+                  end;
+               else
+                  Call_R := To_Unbounded_String (Emit_Int_Const (Ctx, 0, "i32", "z"));
+               end if;
 
                Res.Kind     := EK_Scalar;
                Res.Ada_Type := (if Node_Valid (Res_T) then Res_T else Int_T);
@@ -3126,46 +5226,71 @@ package body A95_CG_Expr.Attrs is
                DTI        : constant Type_Info := Get_Type_Info (Ctx, DT);
                Stream_Arg : constant Node_Id := Attr_Arg_Expr (Args, 1);
             begin
-               -- Check user stream override first
-               if Ctx.Sem /= null and then Node_Valid (DT) and then Has_Sem (Full_Type_Decl (DT)) then
+               -- Class-wide T'Class'Input (RM 13.13.2(34))
+               if DTI.Kind = TK_Class_Wide or else (Node_Valid (DT) and then Is_Class_Wide (DT)) then
                   declare
-                     SI : constant Sem_Info_Rec := Get_Sem (Ctx.Sem.all, Full_Type_Decl (DT));
+                     SV    : constant Expr_Val := Emit_Expr (Ctx, Stream_Arg);
+                     S_Ptr : constant String   := To_String (SV.Reg);
                   begin
-                     if Node_Valid (SI.Stream_Input) then
-                        declare
-                           Info   : constant Subp_Info := Resolve_Or_Register_Subp (Ctx, SI.Stream_Input);
-                           SV     : constant Expr_Val := Emit_Expr (Ctx, Stream_Arg);
-                           Call_R : Unbounded_String;
-                        begin
-                           Ensure_Extern_Subp (Ctx, Info);
-                           if Info.Ret_Composite then
-                              declare
-                                 Buf : constant String := Pir_Emit.Next_Reg (Ctx.E, "sin");
-                              begin
-                                 Pir_Emit.Emit_Entry_Alloca
-                                   (Ctx.E, Buf & " = alloca " & Elem_Storage_Pir_Type (Ctx, DTI)
-                                    & ", align " & Pir_Emit.Img (Elem_Storage_Align (DTI)));
-                                 Emit_Call_Or_Invoke (Ctx, To_String (Info.Pir_Name), Buf & ", " & To_String (SV.Reg), "void", Call_R);
-                                 Res.Kind     := EK_Addr;
-                                 Res.Reg      := To_Unbounded_String (Buf);
-                                 Res.Ada_Type := DT;
-                                 Res.Pir_Type := DTI.Pir_Type;
-                                 Res.Align    := Elem_Storage_Align (DTI);
-                                 return Res;
-                              end;
-                           else
-                              Emit_Call_Or_Invoke (Ctx, To_String (Info.Pir_Name), To_String (SV.Reg), To_String (DTI.Pir_Type), Call_R);
-                              Res.Kind     := EK_Scalar;
-                              Res.Reg      := Call_R;
-                              Res.Ada_Type := DT;
-                              Res.Pir_Type := DTI.Pir_Type;
-                              Res.Align    := DTI.Align;
-                              return Res;
-                           end if;
-                        end;
-                     end if;
+                     Emit_Null_Check (Ctx, S_Ptr);
+                     return Emit_Class_Wide_Stream_Input (Ctx, S_Ptr, DT);
                   end;
                end if;
+
+               -- Check user stream override first (including inherited overrides on untagged derived types)
+               declare
+                  In_Sub : constant Node_Id := Find_Stream_Override (Ctx, DT, An_Input_Attribute);
+               begin
+                  if Node_Valid (In_Sub) then
+                     declare
+                        Info   : constant Subp_Info := Resolve_Stream_Subp (Ctx, In_Sub);
+                        SV     : constant Expr_Val := Emit_Expr (Ctx, Stream_Arg);
+                        SL_Pfx : constant String := Stream_SL_Prefix (Ctx, Info);
+                        S_Args : constant String := Stream_Access_Param_Args (Info, To_String (SV.Reg));
+                        Call_R : Unbounded_String;
+                     begin
+                        Ensure_Extern_Subp (Ctx, Info);
+                        if Info.Ret_Uncon_Arr or else DTI.Kind = TK_Unconstrained_Array then
+                           declare
+                              ND   : constant Positive := Positive'Max (1, DTI.NDims);
+                              DTy  : constant String   := Get_Arr_Desc_Type (Ctx, ND);
+                              Buf  : constant String   := Pir_Emit.Next_Reg (Ctx.E, "sin");
+                           begin
+                              Pir_Emit.Emit_Entry_Alloca (Ctx.E, Buf & " = alloca " & DTy & ", align 8");
+                              Emit_Call_Or_Invoke (Ctx, To_String (Info.Pir_Name), SL_Pfx & Buf & ", " & S_Args, "void", Call_R);
+                              A95_CG_Expr.Arrays.Emit_Unpack_Arr_Desc (Ctx, Buf, DT, Res);
+                              return Res;
+                           end;
+                        elsif Info.Ret_Composite then
+                           declare
+                              Buf : constant String := Pir_Emit.Next_Reg (Ctx.E, "sin");
+                           begin
+                              Pir_Emit.Emit_Entry_Alloca
+                                (Ctx.E, Buf & " = alloca " & Elem_Storage_Pir_Type (Ctx, DTI)
+                                 & ", align " & Pir_Emit.Img (Elem_Storage_Align (DTI)));
+                              Emit_Call_Or_Invoke (Ctx, To_String (Info.Pir_Name), SL_Pfx & Buf & ", " & S_Args, "void", Call_R);
+                              if DTI.Kind = TK_Record then
+                                 Sync_Derived_Discs_From_Parent (Ctx, Buf, DT);
+                              end if;
+                              Res.Kind     := EK_Addr;
+                              Res.Reg      := To_Unbounded_String (Buf);
+                              Res.Ada_Type := DT;
+                              Res.Pir_Type := DTI.Pir_Type;
+                              Res.Align    := Elem_Storage_Align (DTI);
+                              return Res;
+                           end;
+                        else
+                           Emit_Call_Or_Invoke (Ctx, To_String (Info.Pir_Name), SL_Pfx & S_Args, To_String (DTI.Pir_Type), Call_R);
+                           Res.Kind     := EK_Scalar;
+                           Res.Reg      := Call_R;
+                           Res.Ada_Type := DT;
+                           Res.Pir_Type := DTI.Pir_Type;
+                           Res.Align    := DTI.Align;
+                           return Res;
+                        end if;
+                     end;
+                  end if;
+               end;
 
                -- Default T'Input (RM 13.13.2(22-27))
                declare
@@ -3189,6 +5314,9 @@ package body A95_CG_Expr.Attrs is
                         Alloc_S : constant String := Pir_Emit.Next_Reg (Ctx.E, "siasz");
                         Buf     : Unbounded_String;
                         Eight   : constant String := Emit_Int_Const (Ctx, 8, "i64", "e8");
+                        Need_Lp : constant Boolean :=
+                          Elem_TI.Kind in TK_Record | TK_Constrained_Array | TK_Unconstrained_Array
+                          or else Node_Valid (Find_Stream_Override (Ctx, Elem_T, A_Read_Attribute));
                      begin
                         for D in 1 .. ND loop
                            declare
@@ -3212,19 +5340,44 @@ package body A95_CG_Expr.Attrs is
                         Pir_Emit.Emit_Inst (Ctx.E, Alloc_S & " = max_s.i64 " & To_String (Tot_B) & ", 1");
                         Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", Alloc_S & ", " & Pir_Emit.Img (Elem_Al), "ptr", Buf, Nounwind => True);
 
-                        -- Guarded read of element bytes
-                        declare
-                           Has_B : constant String := Pir_Emit.Next_Reg (Ctx.E, "sihb");
-                           Do_L  : constant String := Pir_Emit.Next_Label (Ctx.E, "sir_do");
-                           Dn_L  : constant String := Pir_Emit.Next_Label (Ctx.E, "sir_dn");
-                        begin
-                           Pir_Emit.Emit_Inst (Ctx.E, Has_B & " = cmp_gt_s.i64 " & To_String (Tot_B) & ", 0");
-                           Pir_Emit.Emit_Term (Ctx.E, "br " & Has_B & ", " & Do_L & ", " & Dn_L);
-                           Pir_Emit.Emit_Label (Ctx.E, Do_L);
-                           Emit_Stream_Read_Raw (Ctx, S_Ptr, To_String (Buf), To_String (Tot_B));
-                           Pir_Emit.Emit_Term (Ctx.E, "jmp " & Dn_L);
-                           Pir_Emit.Emit_Label (Ctx.E, Dn_L);
-                        end;
+                        if Need_Lp then
+                           declare
+                              Lp  : constant String := Pir_Emit.Next_Label (Ctx.E, "siu_lp");
+                              Bd  : constant String := Pir_Emit.Next_Label (Ctx.E, "siu_bd");
+                              Dn  : constant String := Pir_Emit.Next_Label (Ctx.E, "siu_dn");
+                              Idx : constant String := Pir_Emit.Next_Reg (Ctx.E, "siui");
+                              Cnd : constant String := Pir_Emit.Next_Reg (Ctx.E, "siuc");
+                              Off : constant String := Pir_Emit.Next_Reg (Ctx.E, "siuo");
+                              EP  : constant String := Pir_Emit.Next_Reg (Ctx.E, "siup");
+                              Nxt : constant String := Pir_Emit.Next_Reg (Ctx.E, "siun");
+                           begin
+                              Pir_Emit.Emit_Term (Ctx.E, "jmp " & Lp & "(0)");
+                              Pir_Emit.Emit_Label (Ctx.E, Lp, Idx & ": i64");
+                              Pir_Emit.Emit_Inst (Ctx.E, Cnd & " = cmp_lt_s.i64 " & Idx & ", " & To_String (Tot_E));
+                              Pir_Emit.Emit_Term (Ctx.E, "br " & Cnd & ", " & Bd & ", " & Dn);
+                              Pir_Emit.Emit_Label (Ctx.E, Bd);
+                              Pir_Emit.Emit_Inst (Ctx.E, Off & " = mul.i64 " & Idx & ", " & Pir_Emit.Img (Natural'Max (1, Elem_Sz)));
+                              Pir_Emit.Emit_Inst (Ctx.E, EP  & " = ptr_add.i64 " & To_String (Buf) & ", " & Off);
+                              Emit_Stream_Read_Type (Ctx, S_Ptr, EP, Elem_T);
+                              Pir_Emit.Emit_Inst (Ctx.E, Nxt & " = add.i64 " & Idx & ", 1");
+                              Pir_Emit.Emit_Term (Ctx.E, "jmp " & Lp & "(" & Nxt & ")");
+                              Pir_Emit.Emit_Label (Ctx.E, Dn);
+                           end;
+                        else
+                           -- Guarded read of element bytes
+                           declare
+                              Has_B : constant String := Pir_Emit.Next_Reg (Ctx.E, "sihb");
+                              Do_L  : constant String := Pir_Emit.Next_Label (Ctx.E, "sir_do");
+                              Dn_L  : constant String := Pir_Emit.Next_Label (Ctx.E, "sir_dn");
+                           begin
+                              Pir_Emit.Emit_Inst (Ctx.E, Has_B & " = cmp_gt_s.i64 " & To_String (Tot_B) & ", 0");
+                              Pir_Emit.Emit_Term (Ctx.E, "br " & Has_B & ", " & Do_L & ", " & Dn_L);
+                              Pir_Emit.Emit_Label (Ctx.E, Do_L);
+                              Emit_Stream_Read_Raw (Ctx, S_Ptr, To_String (Buf), To_String (Tot_B));
+                              Pir_Emit.Emit_Term (Ctx.E, "jmp " & Dn_L);
+                              Pir_Emit.Emit_Label (Ctx.E, Dn_L);
+                           end;
+                        end if;
 
                         Res.Kind       := EK_Slice;
                         Res.Reg        := Buf;
@@ -3247,7 +5400,16 @@ package body A95_CG_Expr.Attrs is
                         Pir_Emit.Emit_Inst
                           (Ctx.E, "memset " & Tmp & ", 0, " & Pir_Emit.Img (Elem_Storage_Size (DTI))
                            & ", align " & Pir_Emit.Img (Aln));
-                        Emit_Stream_Read_Type (Ctx, S_Ptr, Tmp, DT);
+                        if DTI.Is_Tagged or else (Node_Valid (DT) and then Is_Tagged (DT)) then
+                           declare
+                              TSym : constant String := Ensure_Tag_Descriptor (Ctx, Full_Type_Decl (Base_Type_Decl (DT)));
+                              TReg : constant String := Pir_Emit.Next_Reg (Ctx.E, "sitg");
+                           begin
+                              Pir_Emit.Emit_Inst (Ctx.E, TReg & " = addr " & TSym);
+                              Pir_Emit.Emit_Inst (Ctx.E, "store.ptr " & TReg & ", " & Tmp & ", align 8");
+                           end;
+                        end if;
+                        Emit_Stream_Read_Type (Ctx, S_Ptr, Tmp, DT, Include_Discs => True);
                         if DTI.Kind = TK_Scalar then
                            declare
                               LV : constant String := Pir_Emit.Next_Reg (Ctx.E, "siv");
@@ -3547,6 +5709,7 @@ package body A95_CG_Expr.Attrs is
    begin
       Pir_Emit.Emit_Entry_Alloca (Ctx.E, Desc & " = alloca " & Desc_T & ", align 8");
       Pir_Emit.Emit_Entry_Alloca (Ctx.E, Last_A & " = alloca i64, align 8");
+      Pir_Emit.Emit_Inst (Ctx.E, "store.i64 " & Len_I64 & ", " & Last_A & ", align 8");
       Firsts (1) := To_Unbounded_String (Emit_Int_Const (Ctx, 1, "i64", "sf"));
       Lasts (1)  := To_Unbounded_String (Len_I64);
       A95_CG_Expr.Arrays.Emit_Store_Arr_Desc (Ctx, Desc, Dst_Ptr, Firsts, Lasts, 1);
@@ -3556,65 +5719,471 @@ package body A95_CG_Expr.Attrs is
       Pir_Emit.Emit_Inst (Ctx.E, FP_P & " = elem_ptr ptr, " & To_String (VT_R) & ", 0");
       Pir_Emit.Emit_Inst (Ctx.E, Fn_R & " = load.ptr " & FP_P & ", align 8");
       Emit_Indirect_Call_Or_Invoke (Ctx, "@AdaStreamReadSig", Fn_R, S_Ptr & ", " & Desc & ", " & Last_A, "void", Dummy);
+      -- RM 13.13.2(36): raise End_Error if fewer than Len_I64 stream elements were read
+      declare
+         Got_L : constant String := Pir_Emit.Next_Reg (Ctx.E, "srl");
+         Short : constant String := Pir_Emit.Next_Reg (Ctx.E, "srs");
+      begin
+         Pir_Emit.Emit_Inst (Ctx.E, Got_L & " = load.i64 " & Last_A & ", align 8");
+         Pir_Emit.Emit_Inst (Ctx.E, Short & " = cmp_lt_s.i64 " & Got_L & ", " & Len_I64);
+         Emit_Check_Fail_If (Ctx, Short, "@__ada_exc_end_error");
+      end;
    end Emit_Stream_Read_Raw;
 
-   procedure Emit_Stream_Rec_Fields
+   -- Bitfield extraction helper for streaming records with record rep clauses (RM 13.5.1)
+   function Is_Stream_Bitfield (FE : Field_Entry; CTI : Type_Info) return Boolean is
+   begin
+      return FE.Bit_Size > 0
+        and then (FE.Bit_Offset > 0 or else FE.Bit_Size < Elem_Storage_Size (CTI) * 8);
+   end Is_Stream_Bitfield;
+
+   function Emit_Load_Bitfield_Stream
      (Ctx      : in out Context;
-      S_Ptr    : String;
-      Rec_Ptr  : String;
-      Rec_T    : Node_Id;
-      Is_Write : Boolean)
+      Base_Ptr : String;
+      FE       : Field_Entry;
+      CTI      : Type_Info) return String
+   is
+      Span_B  : constant Natural :=
+        (if FE.Field_Size > 0 then FE.Field_Size
+         else (FE.Bit_Offset + FE.Bit_Size + 7) / 8);
+      Raw64   : Unbounded_String := To_Unbounded_String (Emit_Int_Const (Ctx, 0, "i64", "sbf0"));
+      Shifted : Unbounded_String;
+      Masked  : Unbounded_String;
+      Dst_Pir : constant String := Elem_Storage_Pir_Type (Ctx, CTI);
+   begin
+      for B in 0 .. Natural'Min (7, Natural'Max (1, Span_B) - 1) loop
+         declare
+            BP  : constant String := Pir_Emit.Next_Reg (Ctx.E, "sbfp");
+            BV  : constant String := Pir_Emit.Next_Reg (Ctx.E, "sbfb");
+            BZ  : constant String := Pir_Emit.Next_Reg (Ctx.E, "sbfz");
+            BS  : constant String := Pir_Emit.Next_Reg (Ctx.E, "sbfs");
+            BO  : constant String := Pir_Emit.Next_Reg (Ctx.E, "sbfo");
+         begin
+            if B = 0 then
+               Pir_Emit.Emit_Inst (Ctx.E, BV & " = load.i8 " & Base_Ptr & ", align 1");
+            else
+               Pir_Emit.Emit_Inst (Ctx.E, BP & " = ptr_add.i64 " & Base_Ptr & ", " & Pir_Emit.Img (B));
+               Pir_Emit.Emit_Inst (Ctx.E, BV & " = load.i8 " & BP & ", align 1");
+            end if;
+            Pir_Emit.Emit_Inst (Ctx.E, BZ & " = zext.i64 " & BV);
+            if B > 0 then
+               Pir_Emit.Emit_Inst (Ctx.E, BS & " = shl.i64 " & BZ & ", " & Pir_Emit.Img (B * 8));
+               Pir_Emit.Emit_Inst (Ctx.E, BO & " = or.i64 " & To_String (Raw64) & ", " & BS);
+            else
+               Pir_Emit.Emit_Inst (Ctx.E, BO & " = or.i64 " & To_String (Raw64) & ", " & BZ);
+            end if;
+            Raw64 := To_Unbounded_String (BO);
+         end;
+      end loop;
+
+      if FE.Bit_Offset > 0 then
+         declare
+            SR : constant String := Pir_Emit.Next_Reg (Ctx.E, "sbfr");
+         begin
+            Pir_Emit.Emit_Inst (Ctx.E, SR & " = shr.i64 " & To_String (Raw64) & ", " & Pir_Emit.Img (FE.Bit_Offset));
+            Shifted := To_Unbounded_String (SR);
+         end;
+      else
+         Shifted := Raw64;
+      end if;
+
+      if FE.Bit_Size < 64 then
+         declare
+            MVal : constant Unsigned_64 := Shift_Left (Unsigned_64 (1), FE.Bit_Size) - 1;
+            MC   : constant String := Emit_Int_Const (Ctx, Integer_64 (MVal), "i64", "sbfm");
+            MR   : constant String := Pir_Emit.Next_Reg (Ctx.E, "sbfa");
+         begin
+            Pir_Emit.Emit_Inst (Ctx.E, MR & " = and.i64 " & To_String (Shifted) & ", " & MC);
+            Masked := To_Unbounded_String (MR);
+            if not CTI.Is_Unsigned and then FE.Bit_Size < 64 then
+               declare
+                  Sht : constant Natural := 64 - FE.Bit_Size;
+                  SL  : constant String  := Pir_Emit.Next_Reg (Ctx.E, "sbfsl");
+                  SA  : constant String  := Pir_Emit.Next_Reg (Ctx.E, "sbfsa");
+               begin
+                  Pir_Emit.Emit_Inst (Ctx.E, SL & " = shl.i64 " & To_String (Masked) & ", " & Pir_Emit.Img (Sht));
+                  Pir_Emit.Emit_Inst (Ctx.E, SA & " = sar.i64 " & SL & ", " & Pir_Emit.Img (Sht));
+                  Masked := To_Unbounded_String (SA);
+               end;
+            end if;
+         end;
+      else
+         Masked := Shifted;
+      end if;
+
+      return Emit_Int_Convert (Ctx, To_String (Masked), "i64", Dst_Pir, CTI.Is_Unsigned);
+   end Emit_Load_Bitfield_Stream;
+
+   -- Collect all visible concrete (non-abstract, non-generic-template) tagged types
+   -- deriving from Root_T (including Root_T itself if non-abstract) for class-wide streaming.
+   procedure Collect_Concrete_Tagged_Descendants
+     (Root_T   : Node_Id;
+      Out_List : in out Node_Vecs.Vector)
+   is
+      Root_Full : constant Node_Id :=
+        (if Node_Valid (Root_T) then Full_Type_Decl (Base_Type_Decl (Specific_Type_Of (Root_T))) else Nil_Node_Id);
+
+      function In_Generic_Template (N : Node_Id) return Boolean is
+         Cur : Node_Id := Get_Node (N).Parent;
+      begin
+         for Step in 1 .. 64 loop
+            exit when not Node_Valid (Cur);
+            declare
+               CR : constant Node_Rec := Get_Node (Cur);
+            begin
+               if CR.Elem_Kind = A_Declaration
+                 and then CR.Decl_Kind in
+                   A_Generic_Package_Declaration | A_Generic_Procedure_Declaration | A_Generic_Function_Declaration
+                 and then not CR.Is_Part_Of_Instance
+               then
+                  return True;
+               end if;
+               Cur := CR.Parent;
+            end;
+         end loop;
+         return False;
+      end In_Generic_Template;
+
+      function Parent_Tagged_Decl (T : Node_Id) return Node_Id is
+         TD : constant Node_Id := (if Node_Valid (T) then Get_Node (T).C2 else Nil_Node_Id);
+      begin
+         if Node_Valid (TD)
+           and then Get_Node (TD).Def_Kind = A_Type_Definition
+           and then Get_Node (TD).Type_Kind = A_Derived_Record_Extension_Definition
+           and then Node_Valid (Get_Node (TD).C1)
+         then
+            declare
+               P_N : constant Node_Id := Get_Node (TD).C1;
+               PT  : Node_Id := Get_Node (P_N).Sem_Type;
+            begin
+               if not Node_Valid (PT) and then Get_Node (P_N).Def_Kind = A_Subtype_Indication
+                 and then Node_Valid (Get_Node (P_N).C1)
+               then
+                  PT := Resolve_Attr_Mark_Type (Get_Node (P_N).C1);
+               elsif not Node_Valid (PT) then
+                  PT := Resolve_Attr_Mark_Type (P_N);
+               end if;
+               if Node_Valid (PT) then
+                  return Full_Type_Decl (Base_Type_Decl (PT));
+               end if;
+            end;
+         end if;
+         return Nil_Node_Id;
+      end Parent_Tagged_Decl;
+
+      function Is_Descendant_Of_Root (Cand : Node_Id) return Boolean is
+         Cur : Node_Id := Cand;
+      begin
+         for Step in 1 .. 32 loop
+            exit when not Node_Valid (Cur);
+            if Cur = Root_Full then
+               return True;
+            end if;
+            declare
+               P : constant Node_Id := Parent_Tagged_Decl (Cur);
+            begin
+               exit when not Node_Valid (P) or else P = Cur;
+               Cur := P;
+            end;
+         end loop;
+         return False;
+      end Is_Descendant_Of_Root;
+   begin
+      if not Node_Valid (Root_Full) then
+         return;
+      end if;
+      for I in 1 .. Node_Count loop
+         declare
+            N  : constant Node_Id  := Node_Id (I);
+            NR : constant Node_Rec := Get_Node (N);
+         begin
+            if NR.Elem_Kind = A_Declaration
+              and then NR.Decl_Kind = An_Ordinary_Type_Declaration
+              and then not NR.Is_Abstract
+              and then Node_Valid (NR.C2)
+              and then Get_Node (NR.C2).Def_Kind = A_Type_Definition
+              and then Get_Node (NR.C2).Type_Kind in
+                A_Tagged_Record_Type_Definition | A_Derived_Record_Extension_Definition
+              and then not In_Generic_Template (N)
+              and then Is_Descendant_Of_Root (N)
+            then
+               Out_List.Append (N);
+            end if;
+         end;
+      end loop;
+   end Collect_Concrete_Tagged_Descendants;
+
+   -- RM 13.13.2(31)/(12): T'Class'Output (with External_Tag) and T'Class'Write
+   procedure Emit_Class_Wide_Stream_Write
+     (Ctx       : in out Context;
+      S_Ptr     : String;
+      Item_Val  : Expr_Val;
+      CW_Type   : Node_Id;
+      Is_Output : Boolean)
+   is
+      Obj_Tag : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwot");
+      Descs   : Node_Vecs.Vector;
+      Done_L  : constant String := Pir_Emit.Next_Label (Ctx.E, "cwso_dn");
+   begin
+      Pir_Emit.Emit_Inst (Ctx.E, Obj_Tag & " = load.ptr " & To_String (Item_Val.Reg) & ", align 8");
+
+      if Is_Output then
+         -- RM 13.13.2(31): String'Output (Stream, External_Tag (Item'Tag))
+         declare
+            Ext_CS : Unbounded_String;
+            Len32  : Unbounded_String;
+            Len64  : Unbounded_String;
+            One64  : constant String := Emit_Int_Const (Ctx, 1, "i64", "cwf");
+            Eight  : constant String := Emit_Int_Const (Ctx, 8, "i64", "cwe8");
+            FA     : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwfa");
+            LA     : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwla");
+            Has_B  : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwhb");
+            Do_L   : constant String := Pir_Emit.Next_Label (Ctx.E, "cwst_do");
+            End_L  : constant String := Pir_Emit.Next_Label (Ctx.E, "cwst_dn");
+         begin
+            Emit_Call_Or_Invoke (Ctx, "@__ada_tag_external_tag", Obj_Tag, "ptr", Ext_CS, Nounwind => True);
+            Emit_Call_Or_Invoke (Ctx, "@__ada_cstr_len", To_String (Ext_CS), "i32", Len32, Nounwind => True);
+            Len64 := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Len32), "i32", False));
+            Pir_Emit.Emit_Entry_Alloca (Ctx.E, FA & " = alloca i64, align 8");
+            Pir_Emit.Emit_Entry_Alloca (Ctx.E, LA & " = alloca i64, align 8");
+            Pir_Emit.Emit_Inst (Ctx.E, "store.i64 " & One64 & ", " & FA & ", align 8");
+            Pir_Emit.Emit_Inst (Ctx.E, "store.i64 " & To_String (Len64) & ", " & LA & ", align 8");
+            Emit_Stream_Write_Raw (Ctx, S_Ptr, FA, Eight);
+            Emit_Stream_Write_Raw (Ctx, S_Ptr, LA, Eight);
+            Pir_Emit.Emit_Inst (Ctx.E, Has_B & " = cmp_gt_s.i64 " & To_String (Len64) & ", 0");
+            Pir_Emit.Emit_Term (Ctx.E, "br " & Has_B & ", " & Do_L & ", " & End_L);
+            Pir_Emit.Emit_Label (Ctx.E, Do_L);
+            Emit_Stream_Write_Raw (Ctx, S_Ptr, To_String (Ext_CS), To_String (Len64));
+            Pir_Emit.Emit_Term (Ctx.E, "jmp " & End_L);
+            Pir_Emit.Emit_Label (Ctx.E, End_L);
+         end;
+      end if;
+
+      -- Dispatch on Obj_Tag across concrete descendants
+      Collect_Concrete_Tagged_Descendants (CW_Type, Descs);
+      for D_T of Descs loop
+         declare
+            TSym  : constant String := Ensure_Tag_Descriptor (Ctx, D_T);
+            TAddr : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwta");
+            Eq    : constant String := Pir_Emit.Next_Reg (Ctx.E, "cweq");
+            Hit_L : constant String := Pir_Emit.Next_Label (Ctx.E, "cwo_h");
+            Nxt_L : constant String := Pir_Emit.Next_Label (Ctx.E, "cwo_n");
+            DV    : Expr_Val        := Item_Val;
+         begin
+            Pir_Emit.Emit_Inst (Ctx.E, TAddr & " = addr " & TSym);
+            Pir_Emit.Emit_Inst (Ctx.E, Eq & " = cmp_eq.ptr " & Obj_Tag & ", " & TAddr);
+            Pir_Emit.Emit_Term (Ctx.E, "br " & Eq & ", " & Hit_L & ", " & Nxt_L);
+            Pir_Emit.Emit_Label (Ctx.E, Hit_L);
+            DV.Kind     := EK_Addr;
+            DV.Ada_Type := D_T;
+            DV.Pir_Type := To_Unbounded_String ("ptr");
+            Emit_Stream_Write_Type (Ctx, S_Ptr, DV, D_T, Is_Output => Is_Output);
+            Pir_Emit.Emit_Term (Ctx.E, "jmp " & Done_L);
+            Pir_Emit.Emit_Label (Ctx.E, Nxt_L);
+         end;
+      end loop;
+
+      -- Fallback for externally-defined descendants: write payload bytes after _tag
+      declare
+         Dyn_Sz : Unbounded_String;
+         Pay_Sz : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwps");
+         Has_P  : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwhp");
+         Pay_P  : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwpp");
+         Do_L   : constant String := Pir_Emit.Next_Label (Ctx.E, "cwof_do");
+      begin
+         Emit_Call_Or_Invoke (Ctx, "@__ada_tag_size", Obj_Tag, "i64", Dyn_Sz, Nounwind => True);
+         Pir_Emit.Emit_Inst (Ctx.E, Pay_Sz & " = sub.i64 " & To_String (Dyn_Sz) & ", 8");
+         Pir_Emit.Emit_Inst (Ctx.E, Has_P & " = cmp_gt_s.i64 " & Pay_Sz & ", 0");
+         Pir_Emit.Emit_Term (Ctx.E, "br " & Has_P & ", " & Do_L & ", " & Done_L);
+         Pir_Emit.Emit_Label (Ctx.E, Do_L);
+         Pir_Emit.Emit_Inst (Ctx.E, Pay_P & " = ptr_add.i64 " & To_String (Item_Val.Reg) & ", 8");
+         Emit_Stream_Write_Raw (Ctx, S_Ptr, Pay_P, Pay_Sz);
+         Pir_Emit.Emit_Term (Ctx.E, "jmp " & Done_L);
+      end;
+
+      Pir_Emit.Emit_Label (Ctx.E, Done_L);
+   end Emit_Class_Wide_Stream_Write;
+
+   -- RM 13.13.2(34): T'Class'Input (read External_Tag, Internal_Tag, tag check, dispatch T'Input)
+   function Emit_Class_Wide_Stream_Input
+     (Ctx     : in out Context;
+      S_Ptr   : String;
+      CW_Type : Node_Id) return Expr_Val
+   is
+      Res       : Expr_Val;
+      Eight     : constant String := Emit_Int_Const (Ctx, 8, "i64", "cwi8");
+      FA        : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwifa");
+      LA        : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwila");
+      FV        : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwif");
+      LV        : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwil");
+      Diff      : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwidf");
+      Raw_L     : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwirl");
+      Len64     : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwiln");
+      Alloc_S   : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwias");
+      Str_Buf   : Unbounded_String;
+      Has_B     : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwihb");
+      Rd_L      : constant String := Pir_Emit.Next_Label (Ctx.E, "cwir_do");
+      Rd_Dn     : constant String := Pir_Emit.Next_Label (Ctx.E, "cwir_dn");
+      Len32     : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwil32");
+      Obj_Tag   : Unbounded_String;
+      Is_Null   : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwinl");
+      Root_Sym  : constant String := Ensure_Tag_Descriptor (Ctx, Full_Type_Decl (Base_Type_Decl (Specific_Type_Of (CW_Type))));
+      Root_Tag  : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwirt");
+      Is_Desc   : Unbounded_String;
+      Not_Desc  : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwind");
+      Dyn_Sz    : Unbounded_String;
+      Obj_Alloc : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwioa");
+      Obj_Buf   : Unbounded_String;
+      Descs     : Node_Vecs.Vector;
+      Done_L    : constant String := Pir_Emit.Next_Label (Ctx.E, "cwsi_dn");
+   begin
+      -- 1. Read External_Tag string in String'Output format (First: i64, Last: i64, bytes)
+      Pir_Emit.Emit_Entry_Alloca (Ctx.E, FA & " = alloca i64, align 8");
+      Pir_Emit.Emit_Entry_Alloca (Ctx.E, LA & " = alloca i64, align 8");
+      Emit_Stream_Read_Raw (Ctx, S_Ptr, FA, Eight);
+      Emit_Stream_Read_Raw (Ctx, S_Ptr, LA, Eight);
+      Pir_Emit.Emit_Inst (Ctx.E, FV & " = load.i64 " & FA & ", align 8");
+      Pir_Emit.Emit_Inst (Ctx.E, LV & " = load.i64 " & LA & ", align 8");
+      Pir_Emit.Emit_Inst (Ctx.E, Diff & " = sub.i64 " & LV & ", " & FV);
+      Pir_Emit.Emit_Inst (Ctx.E, Raw_L & " = add.i64 " & Diff & ", 1");
+      Pir_Emit.Emit_Inst (Ctx.E, Len64 & " = max_s.i64 " & Raw_L & ", 0");
+      Pir_Emit.Emit_Inst (Ctx.E, Alloc_S & " = max_s.i64 " & Len64 & ", 1");
+      Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", Alloc_S & ", 1", "ptr", Str_Buf, Nounwind => True);
+      Pir_Emit.Emit_Inst (Ctx.E, Has_B & " = cmp_gt_s.i64 " & Len64 & ", 0");
+      Pir_Emit.Emit_Term (Ctx.E, "br " & Has_B & ", " & Rd_L & ", " & Rd_Dn);
+      Pir_Emit.Emit_Label (Ctx.E, Rd_L);
+      Emit_Stream_Read_Raw (Ctx, S_Ptr, To_String (Str_Buf), Len64);
+      Pir_Emit.Emit_Term (Ctx.E, "jmp " & Rd_Dn);
+      Pir_Emit.Emit_Label (Ctx.E, Rd_Dn);
+
+      -- 2. Resolve tag via @__ada_tag_lookup_external & check descendant of CW_Type
+      Pir_Emit.Emit_Inst (Ctx.E, Len32 & " = trunc.i32 " & Len64);
+      Emit_Call_Or_Invoke (Ctx, "@__ada_tag_lookup_external", To_String (Str_Buf) & ", " & Len32, "ptr", Obj_Tag);
+      Pir_Emit.Emit_Inst (Ctx.E, Is_Null & " = cmp_eq.ptr " & To_String (Obj_Tag) & ", null");
+      Emit_Check_Fail_If (Ctx, Is_Null, "@__ada_exc_tag_error");
+      Pir_Emit.Emit_Inst (Ctx.E, Root_Tag & " = addr " & Root_Sym);
+      Emit_Call_Or_Invoke (Ctx, "@__ada_tag_is_descendant", To_String (Obj_Tag) & ", " & Root_Tag, "i8", Is_Desc, Nounwind => True);
+      Pir_Emit.Emit_Inst (Ctx.E, Not_Desc & " = cmp_eq.i8 " & To_String (Is_Desc) & ", 0");
+      Emit_Check_Fail_If (Ctx, Not_Desc, "@__ada_exc_tag_error");
+
+      -- 3. Allocate concrete object buffer on secondary stack & store _tag
+      Emit_Call_Or_Invoke (Ctx, "@__ada_tag_size", To_String (Obj_Tag), "i64", Dyn_Sz, Nounwind => True);
+      Pir_Emit.Emit_Inst (Ctx.E, Obj_Alloc & " = max_s.i64 " & To_String (Dyn_Sz) & ", 8");
+      Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", Obj_Alloc & ", 8", "ptr", Obj_Buf, Nounwind => True);
+      declare
+         Dummy_M : Unbounded_String;
+      begin
+         Pir_Emit.Add_Extern_Func (Ctx.E, "@memset", "extern func @memset(%dst: ptr, %c: i32, %n: i64) -> ptr cc ""c""");
+         Emit_Call_Or_Invoke (Ctx, "@memset", To_String (Obj_Buf) & ", 0, " & Obj_Alloc, "ptr", Dummy_M, Nounwind => True);
+      end;
+      Pir_Emit.Emit_Inst (Ctx.E, "store.ptr " & To_String (Obj_Tag) & ", " & To_String (Obj_Buf) & ", align 8");
+
+      -- 4. Dispatch on Obj_Tag across concrete descendants to read discriminants & components
+      Collect_Concrete_Tagged_Descendants (CW_Type, Descs);
+      for D_T of Descs loop
+         declare
+            TSym  : constant String := Ensure_Tag_Descriptor (Ctx, D_T);
+            TAddr : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwita");
+            Eq    : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwieq");
+            Hit_L : constant String := Pir_Emit.Next_Label (Ctx.E, "cwi_h");
+            Nxt_L : constant String := Pir_Emit.Next_Label (Ctx.E, "cwi_n");
+            In_S  : constant Node_Id := Find_Stream_Override (Ctx, D_T, An_Input_Attribute);
+         begin
+            Pir_Emit.Emit_Inst (Ctx.E, TAddr & " = addr " & TSym);
+            Pir_Emit.Emit_Inst (Ctx.E, Eq & " = cmp_eq.ptr " & To_String (Obj_Tag) & ", " & TAddr);
+            Pir_Emit.Emit_Term (Ctx.E, "br " & Eq & ", " & Hit_L & ", " & Nxt_L);
+            Pir_Emit.Emit_Label (Ctx.E, Hit_L);
+            if Node_Valid (In_S) then
+               declare
+                  Info   : constant Subp_Info := Resolve_Stream_Subp (Ctx, In_S);
+                  SL_Pfx : constant String := Stream_SL_Prefix (Ctx, Info);
+                  S_Args : constant String := Stream_Access_Param_Args (Info, S_Ptr);
+                  Call_R : Unbounded_String;
+               begin
+                  Ensure_Extern_Subp (Ctx, Info);
+                  Emit_Call_Or_Invoke (Ctx, To_String (Info.Pir_Name), SL_Pfx & To_String (Obj_Buf) & ", " & S_Args, "void", Call_R);
+               end;
+            else
+               Emit_Stream_Read_Type (Ctx, S_Ptr, To_String (Obj_Buf), D_T, Include_Discs => True);
+            end if;
+            Pir_Emit.Emit_Inst (Ctx.E, "store.ptr " & TAddr & ", " & To_String (Obj_Buf) & ", align 8");
+            Pir_Emit.Emit_Term (Ctx.E, "jmp " & Done_L);
+            Pir_Emit.Emit_Label (Ctx.E, Nxt_L);
+         end;
+      end loop;
+
+      -- Fallback for externally-defined descendants: read payload bytes after _tag
+      declare
+         Pay_Sz : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwips");
+         Has_P  : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwihp");
+         Pay_P  : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwipp");
+         Do_L   : constant String := Pir_Emit.Next_Label (Ctx.E, "cwif_do");
+      begin
+         Pir_Emit.Emit_Inst (Ctx.E, Pay_Sz & " = sub.i64 " & To_String (Dyn_Sz) & ", 8");
+         Pir_Emit.Emit_Inst (Ctx.E, Has_P & " = cmp_gt_s.i64 " & Pay_Sz & ", 0");
+         Pir_Emit.Emit_Term (Ctx.E, "br " & Has_P & ", " & Do_L & ", " & Done_L);
+         Pir_Emit.Emit_Label (Ctx.E, Do_L);
+         Pir_Emit.Emit_Inst (Ctx.E, Pay_P & " = ptr_add.i64 " & To_String (Obj_Buf) & ", 8");
+         Emit_Stream_Read_Raw (Ctx, S_Ptr, Pay_P, Pay_Sz);
+         Pir_Emit.Emit_Term (Ctx.E, "jmp " & Done_L);
+      end;
+
+      Pir_Emit.Emit_Label (Ctx.E, Done_L);
+      Res.Kind     := EK_Addr;
+      Res.Reg      := Obj_Buf;
+      Res.Ada_Type := CW_Type;
+      Res.Pir_Type := To_Unbounded_String ("ptr");
+      Res.Align    := 8;
+      return Res;
+   end Emit_Class_Wide_Stream_Input;
+
+   -- RM 13.13.2(14): T'Class'Read (dispatch on Dst_Ptr's existing tag)
+   procedure Emit_Class_Wide_Stream_Read
+     (Ctx     : in out Context;
+      S_Ptr   : String;
+      Dst_Ptr : String;
+      CW_Type : Node_Id)
+   is
+      Obj_Tag : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwrt");
+      Descs   : Node_Vecs.Vector;
+      Done_L  : constant String := Pir_Emit.Next_Label (Ctx.E, "cwsr_dn");
+   begin
+      Pir_Emit.Emit_Inst (Ctx.E, Obj_Tag & " = load.ptr " & Dst_Ptr & ", align 8");
+      Collect_Concrete_Tagged_Descendants (CW_Type, Descs);
+      for D_T of Descs loop
+         declare
+            TSym  : constant String := Ensure_Tag_Descriptor (Ctx, D_T);
+            TAddr : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwrta");
+            Eq    : constant String := Pir_Emit.Next_Reg (Ctx.E, "cwreq");
+            Hit_L : constant String := Pir_Emit.Next_Label (Ctx.E, "cwr_h");
+            Nxt_L : constant String := Pir_Emit.Next_Label (Ctx.E, "cwr_n");
+         begin
+            Pir_Emit.Emit_Inst (Ctx.E, TAddr & " = addr " & TSym);
+            Pir_Emit.Emit_Inst (Ctx.E, Eq & " = cmp_eq.ptr " & Obj_Tag & ", " & TAddr);
+            Pir_Emit.Emit_Term (Ctx.E, "br " & Eq & ", " & Hit_L & ", " & Nxt_L);
+            Pir_Emit.Emit_Label (Ctx.E, Hit_L);
+            Emit_Stream_Read_Type (Ctx, S_Ptr, Dst_Ptr, D_T, Include_Discs => False);
+            Pir_Emit.Emit_Term (Ctx.E, "jmp " & Done_L);
+            Pir_Emit.Emit_Label (Ctx.E, Nxt_L);
+         end;
+      end loop;
+      Pir_Emit.Emit_Term (Ctx.E, "jmp " & Done_L);
+      Pir_Emit.Emit_Label (Ctx.E, Done_L);
+   end Emit_Class_Wide_Stream_Read;
+
+   procedure Emit_Stream_Rec_Fields
+     (Ctx           : in out Context;
+      S_Ptr         : String;
+      Rec_Ptr       : String;
+      Rec_T         : Node_Id;
+      Is_Write      : Boolean;
+      Include_Discs : Boolean := False)
    is
       Full_T : constant Node_Id := Full_Type_Decl (Base_Type_Decl (Rec_T));
       TR     : constant Node_Rec := (if Node_Valid (Full_T) then Get_Node (Full_T) else (others => <>));
       TDef   : constant Node_Id := TR.C2;
       Dummy_TI : constant Type_Info := Get_Type_Info (Ctx, Full_T);
       pragma Unreferenced (Dummy_TI);
-
-      procedure Handle_Field (Def_N : Node_Id; Comp_T : Node_Id) is
-         Key : constant Unsigned_64 := Make_Pair_Key (Full_T, Def_N);
-      begin
-         if not Ctx.Fields.Contains (Key) or else not Node_Valid (Comp_T) then
-            return;
-         end if;
-         declare
-            FE  : constant Field_Entry := Ctx.Fields.Element (Key);
-            FP  : constant String := Pir_Emit.Next_Reg (Ctx.E, "sfp");
-            CTI : constant Type_Info := Get_Type_Info (Ctx, Comp_T);
-         begin
-            Pir_Emit.Emit_Inst (Ctx.E, FP & " = ptr_add.i64 " & Rec_Ptr & ", " & Pir_Emit.Img (FE.Byte_Offset));
-            if Is_Write then
-               declare
-                  CV : Expr_Val;
-               begin
-                  if CTI.Kind = TK_Scalar then
-                     declare
-                        SP  : constant String := Elem_Storage_Pir_Type (Ctx, CTI);
-                        Aln : constant Positive := Natural'Max (1, Elem_Storage_Align (CTI));
-                        LD  : constant String := Pir_Emit.Next_Reg (Ctx.E, "sfv");
-                     begin
-                        Pir_Emit.Emit_Inst (Ctx.E, LD & " = load." & SP & " " & FP & ", align " & Pir_Emit.Img (Aln));
-                        CV.Kind     := EK_Scalar;
-                        CV.Reg      := To_Unbounded_String (LD);
-                        CV.Pir_Type := To_Unbounded_String (SP);
-                        CV.Ada_Type := Comp_T;
-                        CV.Align    := Aln;
-                     end;
-                  else
-                     CV.Kind     := EK_Addr;
-                     CV.Reg      := To_Unbounded_String (FP);
-                     CV.Pir_Type := To_Unbounded_String ("ptr");
-                     CV.Ada_Type := Comp_T;
-                     CV.Align    := Natural'Max (1, Elem_Storage_Align (CTI));
-                     CV.NDims    := CTI.NDims;
-                  end if;
-                  Emit_Stream_Write_Type (Ctx, S_Ptr, CV, Comp_T, Is_Output => False);
-               end;
-            else
-               Emit_Stream_Read_Type (Ctx, S_Ptr, FP, Comp_T);
-            end if;
-         end;
-      end Handle_Field;
 
       function Resolve_Comp_Type (Comp_Decl : Node_Id) return Node_Id is
          CR : constant Node_Rec := Get_Node (Comp_Decl);
@@ -3654,50 +6223,745 @@ package body A95_CG_Expr.Attrs is
          end if;
          return Nil_Node_Id;
       end Resolve_Comp_Type;
+
+      function Comp_Sub_Ind (Comp_Decl : Node_Id) return Node_Id is
+         CR : constant Node_Rec := (if Node_Valid (Comp_Decl) then Get_Node (Comp_Decl) else (others => <>));
+      begin
+         if Node_Valid (CR.C1) then
+            declare
+               C1R : constant Node_Rec := Get_Node (CR.C1);
+            begin
+               if C1R.Def_Kind = A_Component_Definition and then Node_Valid (C1R.C1)
+                 and then Get_Node (C1R.C1).Def_Kind = A_Subtype_Indication
+               then
+                  return C1R.C1;
+               elsif C1R.Def_Kind = A_Subtype_Indication then
+                  return CR.C1;
+               end if;
+            end;
+         end if;
+         return Nil_Node_Id;
+      end Comp_Sub_Ind;
+
+      function Load_Rec_Scalar_Field
+        (Owner_T : Node_Id;
+         Def_N   : Node_Id;
+         Comp_T  : Node_Id) return String
+      is
+         Key : constant Unsigned_64 := Make_Pair_Key (Owner_T, Def_N);
+         FE  : constant Field_Entry := Ctx.Fields.Element (Key);
+         CTI : constant Type_Info   := Get_Type_Info (Ctx, Comp_T);
+         FP  : constant String      := Pir_Emit.Next_Reg (Ctx.E, "srfp");
+      begin
+         Pir_Emit.Emit_Inst (Ctx.E, FP & " = ptr_add.i64 " & Rec_Ptr & ", " & Pir_Emit.Img (FE.Byte_Offset));
+         if Is_Stream_Bitfield (FE, CTI) then
+            return Emit_Load_Bitfield_Stream (Ctx, FP, FE, CTI);
+         else
+            declare
+               SP  : constant String   := Elem_Storage_Pir_Type (Ctx, CTI);
+               Aln : constant Positive :=
+                 (if FE.Has_Explicit_Offset then 1 else Natural'Max (1, Elem_Storage_Align (CTI)));
+               LD  : constant String   := Pir_Emit.Next_Reg (Ctx.E, "srfv");
+            begin
+               Pir_Emit.Emit_Inst (Ctx.E, LD & " = load." & SP & " " & FP & ", align " & Pir_Emit.Img (Aln));
+               return LD;
+            end;
+         end if;
+      end Load_Rec_Scalar_Field;
+
+      procedure Store_Rec_Scalar_Field
+        (Owner_T : Node_Id;
+         Def_N   : Node_Id;
+         Comp_T  : Node_Id;
+         Val_Reg : String)
+      is
+         Key : constant Unsigned_64 := Make_Pair_Key (Owner_T, Def_N);
+         FE  : constant Field_Entry := Ctx.Fields.Element (Key);
+         CTI : constant Type_Info   := Get_Type_Info (Ctx, Comp_T);
+         FP  : constant String      := Pir_Emit.Next_Reg (Ctx.E, "swfp");
+         SP  : constant String      := Elem_Storage_Pir_Type (Ctx, CTI);
+      begin
+         Pir_Emit.Emit_Inst (Ctx.E, FP & " = ptr_add.i64 " & Rec_Ptr & ", " & Pir_Emit.Img (FE.Byte_Offset));
+         if Is_Stream_Bitfield (FE, CTI) then
+            declare
+               Span_B : constant Natural :=
+                 (if FE.Field_Size > 0 then FE.Field_Size
+                  else (FE.Bit_Offset + FE.Bit_Size + 7) / 8);
+            begin
+               A95_CG_Expr.Composite.Emit_Store_Bitfield
+                 (Ctx, FP, Val_Reg, SP, Span_B, FE.Bit_Offset, FE.Bit_Size);
+            end;
+         else
+            declare
+               Aln : constant Positive :=
+                 (if FE.Has_Explicit_Offset then 1 else Natural'Max (1, Elem_Storage_Align (CTI)));
+            begin
+               Pir_Emit.Emit_Inst (Ctx.E, "store." & SP & " " & Val_Reg & ", " & FP & ", align " & Pir_Emit.Img (Aln));
+            end;
+         end if;
+      end Store_Rec_Scalar_Field;
+
+      -- Bind discriminants of Owner_T (loaded from Rec_Ptr) into Ctx.Vars
+      procedure Bind_Discs_Of (Owner_T : Node_Id; Added : in out Node_Vecs.Vector) is
+         OR_N : constant Node_Rec := (if Node_Valid (Owner_T) then Get_Node (Owner_T) else (others => <>));
+      begin
+         if Node_Valid (OR_N.C1) and then Get_Node (OR_N.C1).Def_Kind = A_Known_Discriminant_Part then
+            for I in 1 .. List_Length (Get_Node (OR_N.C1).L1) loop
+               declare
+                  DS  : constant Node_Id  := List_Item (Get_Node (OR_N.C1).L1, I);
+                  DSR : constant Node_Rec := Get_Node (DS);
+                  DT  : constant Node_Id  := Resolve_Comp_Type (DS);
+                  DTI : constant Type_Info := Get_Type_Info (Ctx, DT);
+               begin
+                  for J in 1 .. List_Length (DSR.L1) loop
+                     declare
+                        DDN  : constant Node_Id     := List_Item (DSR.L1, J);
+                        DKey : constant Unsigned_64 := Make_Pair_Key (Full_T, DDN);
+                        PKey : constant Unsigned_64 := Make_Pair_Key (Owner_T, DDN);
+                        Use_T : constant Node_Id    := (if Ctx.Fields.Contains (DKey) then Full_T else Owner_T);
+                     begin
+                        if (Ctx.Fields.Contains (DKey) or else Ctx.Fields.Contains (PKey))
+                          and then not Ctx.Vars.Contains (DDN)
+                        then
+                           declare
+                              SP  : constant String   := Elem_Storage_Pir_Type (Ctx, DTI);
+                              DAl : constant Positive := Natural'Max (1, Elem_Storage_Align (DTI));
+                              DV  : constant String   := Load_Rec_Scalar_Field (Use_T, DDN, DT);
+                              VI  : Var_Info;
+                           begin
+                              VI.Kind     := VK_Param_Val;
+                              VI.Pir_Name := To_Unbounded_String (DV);
+                              VI.Pir_Type := To_Unbounded_String (SP);
+                              VI.Ada_Type := DT;
+                              VI.Align    := DAl;
+                              Ctx.Vars.Include (DDN, VI);
+                              Added.Append (DDN);
+                           end;
+                        end if;
+                     end;
+                  end loop;
+               end;
+            end loop;
+         end if;
+      end Bind_Discs_Of;
+
+      -- For T'Input on a record extension (e.g. Derived1'Input / Derived2'Input):
+      -- propagate any parent discriminant constraints from `new Parent (D1 => D, ...)`
+      -- into Rec_Ptr, and allocate inline @AdaArrDesc buffers for parent discriminant-dependent
+      -- arrays (e.g. `S : Str (D1 .. D2)`) before calling Parent'Read!
+      procedure Prepare_Extension_Parent_For_Input (Cur_Ext : Node_Id; Par_T : Node_Id) is
+         P_Full : constant Node_Id := Full_Type_Decl (Base_Type_Decl (Par_T));
+         Added  : Node_Vecs.Vector;
+         P_TD   : constant Node_Id := Get_Node (Cur_Ext).C2;
+
+         procedure Alloc_Dyn_Arr_Comps (Owner_T : Node_Id) is
+            OR_N : constant Node_Rec := (if Node_Valid (Owner_T) then Get_Node (Owner_T) else (others => <>));
+            OTD  : constant Node_Id  := OR_N.C2;
+            RD   : Node_Id := Nil_Node_Id;
+         begin
+            if not Node_Valid (Owner_T) or else not Node_Valid (OTD) then
+               return;
+            end if;
+            if Get_Node (OTD).Def_Kind = A_Type_Definition then
+               case Get_Node (OTD).Type_Kind is
+                  when A_Record_Type_Definition | A_Tagged_Record_Type_Definition =>
+                     RD := Get_Node (OTD).C1;
+                  when A_Derived_Record_Extension_Definition =>
+                     if Node_Valid (Get_Node (OTD).C1) then
+                        declare
+                           GP : constant Node_Id := Resolve_Attr_Mark_Type (Get_Node (OTD).C1);
+                        begin
+                           if Node_Valid (GP) and then Full_Type_Decl (Base_Type_Decl (GP)) /= Owner_T then
+                              Alloc_Dyn_Arr_Comps (Full_Type_Decl (Base_Type_Decl (GP)));
+                           end if;
+                        end;
+                     end if;
+                     RD := Get_Node (OTD).C2;
+                  when others =>
+                     null;
+               end case;
+            end if;
+            if Node_Valid (RD) and then Get_Node (RD).Def_Kind = A_Record_Definition then
+               for I in 1 .. List_Length (Get_Node (RD).L1) loop
+                  declare
+                     It : constant Node_Id  := List_Item (Get_Node (RD).L1, I);
+                     IR : constant Node_Rec := Get_Node (It);
+                  begin
+                     if IR.Elem_Kind = A_Declaration and then IR.Decl_Kind = A_Component_Declaration then
+                        declare
+                           CT    : constant Node_Id   := Resolve_Comp_Type (It);
+                           CTI   : constant Type_Info := (if Node_Valid (CT) then Get_Type_Info (Ctx, CT) else (others => <>));
+                           Sub_N : constant Node_Id   := Comp_Sub_Ind (It);
+                        begin
+                           if Node_Valid (CT)
+                             and then (CTI.Kind = TK_Unconstrained_Array
+                                       or else (CTI.Kind = TK_Constrained_Array and then CTI.Is_Dynamic))
+                             and then Node_Valid (Sub_N)
+                             and then Node_Valid (Get_Node (Sub_N).C2)
+                             and then Asis."=" (Get_Node (Get_Node (Sub_N).C2).Constraint_Kind, Asis.An_Index_Constraint)
+                           then
+                              declare
+                                 ND      : constant Positive  := Positive'Max (1, CTI.NDims);
+                                 Elem_T  : constant Node_Id   := Array_Component_Type (CT);
+                                 Elem_TI : constant Type_Info := Get_Type_Info (Ctx, Elem_T);
+                                 Elem_Sz : constant Natural   := Elem_Storage_Size (Elem_TI);
+                                 Elem_Al : constant Positive  := Natural'Max (1, Elem_Storage_Align (Elem_TI));
+                                 IC_L    : constant List_Slice := Get_Node (Get_Node (Sub_N).C2).L1;
+                              begin
+                                 for J in 1 .. List_Length (IR.L1) loop
+                                    declare
+                                       CN   : constant Node_Id     := List_Item (IR.L1, J);
+                                       Key  : constant Unsigned_64 := Make_Pair_Key (Full_T, CN);
+                                       PKey : constant Unsigned_64 := Make_Pair_Key (Owner_T, CN);
+                                    begin
+                                       if Ctx.Fields.Contains (Key) or else Ctx.Fields.Contains (PKey) then
+                                          declare
+                                             FE     : constant Field_Entry :=
+                                               (if Ctx.Fields.Contains (Key) then Ctx.Fields.Element (Key)
+                                                else Ctx.Fields.Element (PKey));
+                                             FP     : constant String := Pir_Emit.Next_Reg (Ctx.E, "spfp");
+                                             Firsts : Str_Array;
+                                             Lasts  : Str_Array;
+                                             Tot_E  : Unbounded_String;
+                                             Tot_B  : Unbounded_String;
+                                             ASz    : constant String := Pir_Emit.Next_Reg (Ctx.E, "spas");
+                                             Data_P : Unbounded_String;
+                                          begin
+                                             Pir_Emit.Emit_Inst (Ctx.E, FP & " = ptr_add.i64 " & Rec_Ptr & ", " & Pir_Emit.Img (FE.Byte_Offset));
+                                             for D in 1 .. Positive'Min (ND, List_Length (IC_L)) loop
+                                                declare
+                                                   Rng   : constant Node_Id := List_Item (IC_L, D);
+                                                   Idx_T : constant Node_Id := Array_Index_Type (CT, D);
+                                                   Is_U  : constant Boolean :=
+                                                     (if Node_Valid (Idx_T) then Get_Type_Info (Ctx, Idx_T).Is_Unsigned else False);
+                                                   Pir_T, Lo_R, Hi_R : Unbounded_String;
+                                                begin
+                                                   Emit_Discrete_Range (Ctx, Rng, Pir_T, Lo_R, Hi_R);
+                                                   Firsts (D) := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Lo_R), To_String (Pir_T), Is_U));
+                                                   Lasts (D)  := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Hi_R), To_String (Pir_T), Is_U));
+                                                end;
+                                             end loop;
+                                             A95_CG_Expr.Arrays.Emit_Array_Byte_Size (Ctx, Firsts, Lasts, ND, Elem_Sz, Tot_E, Tot_B);
+                                             Pir_Emit.Emit_Inst (Ctx.E, ASz & " = max_s.i64 " & To_String (Tot_B) & ", 1");
+                                             Emit_Call_Or_Invoke (Ctx, "@__ada_alloc_aligned", ASz & ", " & Pir_Emit.Img (Elem_Al), "ptr", Data_P);
+                                             A95_CG_Expr.Arrays.Emit_Store_Arr_Desc (Ctx, FP, To_String (Data_P), Firsts, Lasts, ND);
+                                          end;
+                                       end if;
+                                    end;
+                                 end loop;
+                              end;
+                           end if;
+                        end;
+                     end if;
+                  end;
+               end loop;
+            end if;
+         end Alloc_Dyn_Arr_Comps;
+      begin
+         if not Node_Valid (P_Full) then
+            return;
+         end if;
+         -- 1. Bind Cur_Ext's own discriminants (already read into Rec_Ptr)
+         Bind_Discs_Of (Cur_Ext, Added);
+         -- 2. Propagate parent discriminant constraints (e.g. `new Parent (D1 => D, D2 => D, B => False)`)
+         if Node_Valid (P_TD)
+           and then Get_Node (P_TD).Def_Kind = A_Type_Definition
+           and then Get_Node (P_TD).Type_Kind = A_Derived_Record_Extension_Definition
+           and then Node_Valid (Get_Node (P_TD).C1)
+           and then Get_Node (Get_Node (P_TD).C1).Def_Kind = A_Subtype_Indication
+           and then Node_Valid (Get_Node (Get_Node (P_TD).C1).C2)
+           and then Asis."=" (Get_Node (Get_Node (Get_Node (P_TD).C1).C2).Constraint_Kind, Asis.A_Discriminant_Constraint)
+         then
+            declare
+               P_TR   : constant Node_Rec   := Get_Node (P_Full);
+               DC_L   : constant List_Slice := Get_Node (Get_Node (Get_Node (P_TD).C1).C2).L1;
+               P_Defs : Node_Vecs.Vector;
+               P_Typs : Node_Vecs.Vector;
+               Pos_K  : Natural := 0;
+            begin
+               if Node_Valid (P_TR.C1) and then Get_Node (P_TR.C1).Def_Kind = A_Known_Discriminant_Part then
+                  for I in 1 .. List_Length (Get_Node (P_TR.C1).L1) loop
+                     declare
+                        DS  : constant Node_Id  := List_Item (Get_Node (P_TR.C1).L1, I);
+                        DSR : constant Node_Rec := Get_Node (DS);
+                        DT  : constant Node_Id  := Resolve_Comp_Type (DS);
+                     begin
+                        for J in 1 .. List_Length (DSR.L1) loop
+                           P_Defs.Append (List_Item (DSR.L1, J));
+                           P_Typs.Append (DT);
+                        end loop;
+                     end;
+                  end loop;
+               end if;
+               for I in 1 .. List_Length (DC_L) loop
+                  declare
+                     A_N    : constant Node_Id  := List_Item (DC_L, I);
+                     A_R    : constant Node_Rec := Get_Node (A_N);
+                     Expr_N : constant Node_Id  := (if A_R.Elem_Kind = An_Association then A_R.C2 else A_N);
+                     procedure Set_Par_Disc (Idx : Positive) is
+                        PDN   : constant Node_Id   := P_Defs.Element (Idx);
+                        PDT   : constant Node_Id   := P_Typs.Element (Idx);
+                        PDTI  : constant Type_Info := Get_Type_Info (Ctx, PDT);
+                        SP    : constant String    := Elem_Storage_Pir_Type (Ctx, PDTI);
+                        EV    : constant Expr_Val  := Emit_Expr (Ctx, Expr_N, PDT);
+                        Conv  : constant String    :=
+                          Emit_Typed_Scalar_Convert
+                            (Ctx, To_String (EV.Reg), EV.Ada_Type, To_String (EV.Pir_Type),
+                             PDT, SP, Check_Range => Ctx.Enable_Checks);
+                        Use_T : constant Node_Id :=
+                          (if Ctx.Fields.Contains (Make_Pair_Key (Full_T, PDN)) then Full_T else P_Full);
+                        VI    : Var_Info;
+                     begin
+                        if Ctx.Fields.Contains (Make_Pair_Key (Use_T, PDN)) then
+                           Store_Rec_Scalar_Field (Use_T, PDN, PDT, Conv);
+                        end if;
+                        if not Ctx.Vars.Contains (PDN) then
+                           Added.Append (PDN);
+                        end if;
+                        VI.Kind     := VK_Param_Val;
+                        VI.Pir_Name := To_Unbounded_String (Conv);
+                        VI.Pir_Type := To_Unbounded_String (SP);
+                        VI.Ada_Type := PDT;
+                        VI.Align    := Natural'Max (1, Elem_Storage_Align (PDTI));
+                        Ctx.Vars.Include (PDN, VI);
+                     end Set_Par_Disc;
+                  begin
+                     if A_R.Elem_Kind = An_Association and then List_Length (A_R.L1) > 0 then
+                        for S in 1 .. List_Length (A_R.L1) loop
+                           declare
+                              Want : constant String := To_Lower (Name_Text (Get_Node (List_Item (A_R.L1, S)).Name));
+                           begin
+                              for K in 1 .. Natural (P_Defs.Length) loop
+                                 if To_Lower (Name_Text (Get_Node (P_Defs.Element (K)).Name)) = Want then
+                                    Set_Par_Disc (K);
+                                    exit;
+                                 end if;
+                              end loop;
+                           end;
+                        end loop;
+                     else
+                        Pos_K := Pos_K + 1;
+                        if Pos_K <= Natural (P_Defs.Length) then
+                           Set_Par_Disc (Pos_K);
+                        end if;
+                     end if;
+                  end;
+               end loop;
+            end;
+         else
+            -- Inherited discriminants (no constraint on parent): bind P_Full's discriminants from Rec_Ptr
+            Bind_Discs_Of (P_Full, Added);
+         end if;
+
+         -- 3. Allocate inline @AdaArrDesc backing arrays for P_Full's discriminant-dependent arrays
+         Alloc_Dyn_Arr_Comps (P_Full);
+
+         for K of Added loop
+            Ctx.Vars.Exclude (K);
+         end loop;
+      end Prepare_Extension_Parent_For_Input;
+
+      procedure Handle_Field (Def_N : Node_Id; Comp_T : Node_Id; Comp_Decl : Node_Id := Nil_Node_Id) is
+         Key : constant Unsigned_64 := Make_Pair_Key (Full_T, Def_N);
+      begin
+         if not Ctx.Fields.Contains (Key) or else not Node_Valid (Comp_T) then
+            return;
+         end if;
+         declare
+            FE  : constant Field_Entry := Ctx.Fields.Element (Key);
+            FP  : constant String := Pir_Emit.Next_Reg (Ctx.E, "sfp");
+            CTI : constant Type_Info := Get_Type_Info (Ctx, Comp_T);
+         begin
+            Pir_Emit.Emit_Inst (Ctx.E, FP & " = ptr_add.i64 " & Rec_Ptr & ", " & Pir_Emit.Img (FE.Byte_Offset));
+            -- Inline @AdaArrDesc component (e.g. discriminant-dependent `C2 : String (1 .. D)`):
+            -- stream ONLY element bytes (no bounds, RM 13.13.2(9))!
+            -- If laid out inline by a record rep clause (RM 13.5.1), stream FE.Field_Size
+            -- flat bytes directly at FP without any heap descriptor.
+            if Field_Is_Inline_Array (FE, CTI) then
+               if FE.Field_Size > 0 then
+                  declare
+                     Sz_R : constant String := Emit_Int_Const (Ctx, Integer_64 (FE.Field_Size), "i64", "sfib");
+                  begin
+                     if Is_Write then
+                        Emit_Stream_Write_Raw (Ctx, S_Ptr, FP, Sz_R);
+                     else
+                        Emit_Stream_Read_Raw (Ctx, S_Ptr, FP, Sz_R);
+                     end if;
+                  end;
+               end if;
+               return;
+            end if;
+
+            if CTI.Kind = TK_Unconstrained_Array
+              or else (CTI.Kind = TK_Constrained_Array and then CTI.Is_Dynamic)
+            then
+               declare
+                  ND      : constant Positive := Positive'Max (1, CTI.NDims);
+                  Elem_T  : constant Node_Id  := Array_Component_Type (Comp_T);
+                  Elem_TI : constant Type_Info := Get_Type_Info (Ctx, Elem_T);
+                  Elem_Sz : constant Natural  := Elem_Storage_Size (Elem_TI);
+                  Elem_Al : constant Positive := Natural'Max (1, Elem_Storage_Align (Elem_TI));
+                  Unp     : Expr_Val;
+                  Firsts  : Str_Array;
+                  Lasts   : Str_Array;
+                  Data_P  : Unbounded_String;
+                  Tot_E   : Unbounded_String;
+                  Tot_B   : Unbounded_String;
+                  Has_B   : constant String := Pir_Emit.Next_Reg (Ctx.E, "sfb");
+                  Do_L    : constant String := Pir_Emit.Next_Label (Ctx.E, "sfa_do");
+                  Dn_L    : constant String := Pir_Emit.Next_Label (Ctx.E, "sfa_dn");
+               begin
+                  if not Is_Write and then Include_Discs then
+                     -- T'Input on freshly zeroed record: compute bounds from inline index constraint
+                     -- with already-read discriminants bound in Ctx.Vars, allocate buffer & store desc!
+                     declare
+                        Sub_N : constant Node_Id := Comp_Sub_Ind (Comp_Decl);
+                        Added : Node_Vecs.Vector;
+                     begin
+                        Bind_Discs_Of (Full_T, Added);
+                        if Node_Valid (Sub_N) and then Node_Valid (Get_Node (Sub_N).C2)
+                          and then Asis."=" (Get_Node (Get_Node (Sub_N).C2).Constraint_Kind, Asis.An_Index_Constraint)
+                        then
+                           declare
+                              IC_L : constant List_Slice := Get_Node (Get_Node (Sub_N).C2).L1;
+                           begin
+                              for D in 1 .. Positive'Min (ND, List_Length (IC_L)) loop
+                                 declare
+                                    Rng   : constant Node_Id := List_Item (IC_L, D);
+                                    Idx_T : constant Node_Id := Array_Index_Type (Comp_T, D);
+                                    Is_U  : constant Boolean :=
+                                      (if Node_Valid (Idx_T) then Get_Type_Info (Ctx, Idx_T).Is_Unsigned else False);
+                                    Pir_T, Lo_R, Hi_R : Unbounded_String;
+                                 begin
+                                    Emit_Discrete_Range (Ctx, Rng, Pir_T, Lo_R, Hi_R);
+                                    Firsts (D) := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Lo_R), To_String (Pir_T), Is_U));
+                                    Lasts (D)  := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Hi_R), To_String (Pir_T), Is_U));
+                                 end;
+                              end loop;
+                           end;
+                        else
+                           for D in 1 .. ND loop
+                              Firsts (D) := To_Unbounded_String (Emit_Int_Const (Ctx, 1, "i64", "sf1"));
+                              Lasts (D)  := To_Unbounded_String (Emit_Int_Const (Ctx, 0, "i64", "sf0"));
+                           end loop;
+                        end if;
+                        for K of Added loop
+                           Ctx.Vars.Exclude (K);
+                        end loop;
+                     end;
+                     A95_CG_Expr.Arrays.Emit_Array_Byte_Size (Ctx, Firsts, Lasts, ND, Elem_Sz, Tot_E, Tot_B);
+                     declare
+                        ASz : constant String := Pir_Emit.Next_Reg (Ctx.E, "sfas");
+                     begin
+                        Pir_Emit.Emit_Inst (Ctx.E, ASz & " = max_s.i64 " & To_String (Tot_B) & ", 1");
+                        Emit_Call_Or_Invoke (Ctx, "@__ada_alloc_aligned", ASz & ", " & Pir_Emit.Img (Elem_Al), "ptr", Data_P);
+                        A95_CG_Expr.Arrays.Emit_Store_Arr_Desc (Ctx, FP, To_String (Data_P), Firsts, Lasts, ND);
+                     end;
+                  else
+                     A95_CG_Expr.Arrays.Emit_Unpack_Arr_Desc (Ctx, FP, Comp_T, Unp);
+                     Data_P := Unp.Reg;
+                     Firsts := Unp.First_Regs;
+                     Lasts  := Unp.Last_Regs;
+                     A95_CG_Expr.Arrays.Emit_Array_Byte_Size (Ctx, Firsts, Lasts, ND, Elem_Sz, Tot_E, Tot_B);
+                  end if;
+                  Pir_Emit.Emit_Inst (Ctx.E, Has_B & " = cmp_gt_s.i64 " & To_String (Tot_B) & ", 0");
+                  Pir_Emit.Emit_Term (Ctx.E, "br " & Has_B & ", " & Do_L & ", " & Dn_L);
+                  Pir_Emit.Emit_Label (Ctx.E, Do_L);
+                  if Is_Write then
+                     Emit_Stream_Write_Raw (Ctx, S_Ptr, To_String (Data_P), To_String (Tot_B));
+                  else
+                     Emit_Stream_Read_Raw (Ctx, S_Ptr, To_String (Data_P), To_String (Tot_B));
+                  end if;
+                  Pir_Emit.Emit_Term (Ctx.E, "jmp " & Dn_L);
+                  Pir_Emit.Emit_Label (Ctx.E, Dn_L);
+                  return;
+               end;
+            end if;
+
+            if Is_Write then
+               declare
+                  CV : Expr_Val;
+               begin
+                  if CTI.Kind = TK_Scalar then
+                     declare
+                        SP  : constant String   := Elem_Storage_Pir_Type (Ctx, CTI);
+                        Aln : constant Positive := Natural'Max (1, Elem_Storage_Align (CTI));
+                        LD  : constant String   := Load_Rec_Scalar_Field (Full_T, Def_N, Comp_T);
+                     begin
+                        CV.Kind     := EK_Scalar;
+                        CV.Reg      := To_Unbounded_String (LD);
+                        CV.Pir_Type := To_Unbounded_String (SP);
+                        CV.Ada_Type := Comp_T;
+                        CV.Align    := Aln;
+                     end;
+                  else
+                     CV.Kind     := EK_Addr;
+                     CV.Reg      := To_Unbounded_String (FP);
+                     CV.Pir_Type := To_Unbounded_String ("ptr");
+                     CV.Ada_Type := Comp_T;
+                     CV.Align    := Natural'Max (1, Elem_Storage_Align (CTI));
+                     CV.NDims    := CTI.NDims;
+                  end if;
+                  Emit_Stream_Write_Type (Ctx, S_Ptr, CV, Comp_T, Is_Output => False);
+               end;
+            else
+               if CTI.Kind = TK_Scalar and then Is_Stream_Bitfield (FE, CTI) then
+                  declare
+                     SP  : constant String   := Elem_Storage_Pir_Type (Ctx, CTI);
+                     Aln : constant Positive := Natural'Max (1, Elem_Storage_Align (CTI));
+                     Tmp : constant String   := Pir_Emit.Next_Reg (Ctx.E, "sbft");
+                     Val : constant String   := Pir_Emit.Next_Reg (Ctx.E, "sbfv");
+                  begin
+                     Pir_Emit.Emit_Entry_Alloca (Ctx.E, Tmp & " = alloca " & SP & ", align " & Pir_Emit.Img (Aln));
+                     Emit_Stream_Read_Type (Ctx, S_Ptr, Tmp, Comp_T);
+                     Pir_Emit.Emit_Inst (Ctx.E, Val & " = load." & SP & " " & Tmp & ", align " & Pir_Emit.Img (Aln));
+                     Store_Rec_Scalar_Field (Full_T, Def_N, Comp_T, Val);
+                  end;
+               else
+                  Emit_Stream_Read_Type (Ctx, S_Ptr, FP, Comp_T);
+               end if;
+            end if;
+         end;
+      end Handle_Field;
+
+      procedure Stream_Discs_Of (Owner_T : Node_Id; Only_Explicit_Or_All : Boolean) is
+         OR_N : constant Node_Rec := (if Node_Valid (Owner_T) then Get_Node (Owner_T) else (others => <>));
+      begin
+         if Node_Valid (OR_N.C1) and then Get_Node (OR_N.C1).Def_Kind = A_Known_Discriminant_Part then
+            for I in 1 .. List_Length (Get_Node (OR_N.C1).L1) loop
+               declare
+                  DS  : constant Node_Id  := List_Item (Get_Node (OR_N.C1).L1, I);
+                  DSR : constant Node_Rec := Get_Node (DS);
+                  DT  : constant Node_Id  := Resolve_Comp_Type (DS);
+               begin
+                  for J in 1 .. List_Length (DSR.L1) loop
+                     declare
+                        DDN : constant Node_Id     := List_Item (DSR.L1, J);
+                        Key : constant Unsigned_64 := Make_Pair_Key (Full_T, DDN);
+                     begin
+                        if not Only_Explicit_Or_All
+                          or else (Ctx.Fields.Contains (Key) and then Ctx.Fields.Element (Key).Has_Explicit_Offset)
+                        then
+                           Handle_Field (DDN, DT, Comp_Decl => DS);
+                        end if;
+                     end;
+                  end loop;
+               end;
+            end loop;
+         end if;
+      end Stream_Discs_Of;
+
+      procedure Stream_Comp_List (Items : List_Slice) is
+      begin
+         for I in 1 .. List_Length (Items) loop
+            declare
+               It : constant Node_Id  := List_Item (Items, I);
+               IR : constant Node_Rec := Get_Node (It);
+            begin
+               if IR.Elem_Kind = A_Declaration and then IR.Decl_Kind = A_Component_Declaration then
+                  declare
+                     CT : constant Node_Id := Resolve_Comp_Type (It);
+                  begin
+                     for J in 1 .. List_Length (IR.L1) loop
+                        Handle_Field (List_Item (IR.L1, J), CT, Comp_Decl => It);
+                     end loop;
+                  end;
+               elsif IR.Elem_Kind = A_Definition and then IR.Def_Kind = A_Variant_Part then
+                  declare
+                     D_Name : constant Node_Id := IR.C1;
+                     D_Def  : constant Node_Id := (if Node_Valid (D_Name) then Get_Node (D_Name).Sem_Def else Nil_Node_Id);
+                     D_Decl : constant Node_Id := (if Node_Valid (D_Def) then Decl_Of_Def_Name (D_Def) else Nil_Node_Id);
+                     D_Type : constant Node_Id := (if Node_Valid (D_Decl) then Resolve_Comp_Type (D_Decl) else Nil_Node_Id);
+                     D_Key  : constant Unsigned_64 := (if Node_Valid (D_Def) then Make_Pair_Key (Full_T, D_Def) else 0);
+                  begin
+                     if Node_Valid (D_Def) and then Ctx.Fields.Contains (D_Key) and then Node_Valid (D_Type) then
+                        declare
+                           DTI    : constant Type_Info := Get_Type_Info (Ctx, D_Type);
+                           SP     : constant String    := Elem_Storage_Pir_Type (Ctx, DTI);
+                           DVal   : constant String    := Load_Rec_Scalar_Field (Full_T, D_Def, D_Type);
+                           D64    : constant String    := Emit_Widen_To_I64 (Ctx, DVal, SP, DTI.Is_Unsigned);
+                           End_L  : constant String    := Pir_Emit.Next_Label (Ctx.E, "svp_end");
+                        begin
+                           for V in 1 .. List_Length (IR.L1) loop
+                              declare
+                                 Var_N   : constant Node_Id  := List_Item (IR.L1, V);
+                                 Var_R   : constant Node_Rec := Get_Node (Var_N);
+                                 Hit_L   : constant String   := Pir_Emit.Next_Label (Ctx.E, "sv_hit");
+                                 Nxt_L   : constant String   := Pir_Emit.Next_Label (Ctx.E, "sv_nxt");
+                                 Is_Oth  : Boolean := False;
+                                 Match_R : Unbounded_String := To_Unbounded_String (Emit_Int_Const (Ctx, 0, "i8", "svm"));
+                              begin
+                                 for K in 1 .. List_Length (Var_R.L1) loop
+                                    declare
+                                       Ch  : constant Node_Id  := List_Item (Var_R.L1, K);
+                                       ChR : constant Node_Rec := Get_Node (Ch);
+                                    begin
+                                       if ChR.Elem_Kind = A_Definition and then ChR.Def_Kind = An_Others_Choice then
+                                          Is_Oth := True;
+                                          exit;
+                                       elsif ChR.Elem_Kind = A_Definition
+                                         and then ChR.Def_Kind in A_Discrete_Range | A_Discrete_Subtype_Definition
+                                       then
+                                          declare
+                                             Pir_T, Lo_R, Hi_R : Unbounded_String;
+                                             Lo64, Hi64        : Unbounded_String;
+                                             Ge_R : constant String := Pir_Emit.Next_Reg (Ctx.E, "svge");
+                                             Le_R : constant String := Pir_Emit.Next_Reg (Ctx.E, "svle");
+                                             In_R : constant String := Pir_Emit.Next_Reg (Ctx.E, "svin");
+                                             Or_R : constant String := Pir_Emit.Next_Reg (Ctx.E, "svor");
+                                          begin
+                                             Emit_Discrete_Range (Ctx, Ch, Pir_T, Lo_R, Hi_R);
+                                             Lo64 := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Lo_R), To_String (Pir_T), DTI.Is_Unsigned));
+                                             Hi64 := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Hi_R), To_String (Pir_T), DTI.Is_Unsigned));
+                                             Pir_Emit.Emit_Inst (Ctx.E, Ge_R & " = cmp_ge_s.i64 " & D64 & ", " & To_String (Lo64));
+                                             Pir_Emit.Emit_Inst (Ctx.E, Le_R & " = cmp_le_s.i64 " & D64 & ", " & To_String (Hi64));
+                                             Pir_Emit.Emit_Inst (Ctx.E, In_R & " = and.i8 " & Ge_R & ", " & Le_R);
+                                             Pir_Emit.Emit_Inst (Ctx.E, Or_R & " = or.i8 " & To_String (Match_R) & ", " & In_R);
+                                             Match_R := To_Unbounded_String (Or_R);
+                                          end;
+                                       else
+                                          declare
+                                             CV   : constant Expr_Val := Emit_Expr (Ctx, Ch, D_Type);
+                                             C64  : constant String := Emit_Widen_To_I64 (Ctx, To_String (CV.Reg), To_String (CV.Pir_Type), DTI.Is_Unsigned);
+                                             Eq_R : constant String := Pir_Emit.Next_Reg (Ctx.E, "sveq");
+                                             Or_R : constant String := Pir_Emit.Next_Reg (Ctx.E, "svor");
+                                          begin
+                                             Pir_Emit.Emit_Inst (Ctx.E, Eq_R & " = cmp_eq.i64 " & D64 & ", " & C64);
+                                             Pir_Emit.Emit_Inst (Ctx.E, Or_R & " = or.i8 " & To_String (Match_R) & ", " & Eq_R);
+                                             Match_R := To_Unbounded_String (Or_R);
+                                          end;
+                                       end if;
+                                    end;
+                                 end loop;
+                                 if Is_Oth then
+                                    Pir_Emit.Emit_Term (Ctx.E, "jmp " & Hit_L);
+                                 else
+                                    Pir_Emit.Emit_Term (Ctx.E, "br " & To_String (Match_R) & ", " & Hit_L & ", " & Nxt_L);
+                                 end if;
+                                 Pir_Emit.Emit_Label (Ctx.E, Hit_L);
+                                 Stream_Comp_List (Var_R.L2);
+                                 Pir_Emit.Emit_Term (Ctx.E, "jmp " & End_L);
+                                 Pir_Emit.Emit_Label (Ctx.E, Nxt_L);
+                              end;
+                           end loop;
+                           Pir_Emit.Emit_Term (Ctx.E, "jmp " & End_L);
+                           Pir_Emit.Emit_Label (Ctx.E, End_L);
+                        end;
+                     end if;
+                  end;
+               end if;
+            end;
+         end loop;
+      end Stream_Comp_List;
+
+      Is_Record_Ext : constant Boolean :=
+        Node_Valid (TDef)
+        and then Get_Node (TDef).Def_Kind = A_Type_Definition
+        and then Get_Node (TDef).Type_Kind = A_Derived_Record_Extension_Definition
+        and then Node_Valid (Get_Node (TDef).C1);
    begin
       if not Node_Valid (Full_T) then
          return;
       end if;
 
-      -- Ancestor fields for record extension
-      if Node_Valid (TDef) and then Get_Node (TDef).Def_Kind = A_Type_Definition
-        and then Get_Node (TDef).Type_Kind = A_Derived_Record_Extension_Definition
-        and then Node_Valid (Get_Node (TDef).C1)
-      then
+      if Is_Record_Ext then
+         -- RM 13.13.2(9/1), (25/1): For a type extension:
+         -- 1. If Include_Discs ('Output/'Input), stream the extension's own discriminants
+         --    (or inherited parent discriminants if unconstrained and no own discriminant part) FIRST.
+         -- 2. Call Parent'Write / Parent'Read (NOT Parent'Output / Parent'Input!) for the parent part,
+         --    so any user-defined Parent'Write / Parent'Read override IS invoked!
+         -- 3. Stream the extension's own components.
          declare
-            P_Node : constant Node_Id := Get_Node (TDef).C1;
-            PT     : Node_Id := Get_Node (P_Node).Sem_Type;
+            P_Node       : constant Node_Id := Get_Node (TDef).C1;
+            PT           : Node_Id          := Get_Node (P_Node).Sem_Type;
+            Has_Own_Disc : constant Boolean :=
+              Node_Valid (TR.C1) and then Get_Node (TR.C1).Def_Kind = A_Known_Discriminant_Part;
+            Par_Constrained : constant Boolean :=
+              Get_Node (P_Node).Def_Kind = A_Subtype_Indication
+              and then Node_Valid (Get_Node (P_Node).C2)
+              and then Asis."=" (Get_Node (Get_Node (P_Node).C2).Constraint_Kind, Asis.A_Discriminant_Constraint);
          begin
             if not Node_Valid (PT) and then Get_Node (P_Node).Def_Kind = A_Subtype_Indication
               and then Node_Valid (Get_Node (P_Node).C1)
             then
-               PT := Get_Node (Get_Node (P_Node).C1).Sem_Type;
-               if not Node_Valid (PT) and then Node_Valid (Get_Node (Get_Node (P_Node).C1).Sem_Def) then
-                  PT := Decl_Of_Def_Name (Get_Node (Get_Node (P_Node).C1).Sem_Def);
+               PT := Resolve_Attr_Mark_Type (Get_Node (P_Node).C1);
+            elsif not Node_Valid (PT) then
+               PT := Resolve_Attr_Mark_Type (P_Node);
+            end if;
+
+            if Include_Discs then
+               if Has_Own_Disc then
+                  Stream_Discs_Of (Full_T, Only_Explicit_Or_All => False);
+               elsif not Par_Constrained and then Node_Valid (PT) then
+                  -- Inherit parent's discriminants: walk up to find the nearest ancestor declaring them
+                  declare
+                     Anc : Node_Id := Full_Type_Decl (Base_Type_Decl (PT));
+                  begin
+                     for Step in 1 .. 16 loop
+                        exit when not Node_Valid (Anc);
+                        if Node_Valid (Get_Node (Anc).C1)
+                          and then Get_Node (Get_Node (Anc).C1).Def_Kind = A_Known_Discriminant_Part
+                        then
+                           Stream_Discs_Of (Anc, Only_Explicit_Or_All => False);
+                           exit;
+                        end if;
+                        declare
+                           ATD : constant Node_Id := Get_Node (Anc).C2;
+                        begin
+                           if Node_Valid (ATD) and then Get_Node (ATD).Def_Kind = A_Type_Definition
+                             and then Get_Node (ATD).Type_Kind = A_Derived_Record_Extension_Definition
+                             and then Node_Valid (Get_Node (ATD).C1)
+                           then
+                              declare
+                                 NP : constant Node_Id := Resolve_Attr_Mark_Type (Get_Node (ATD).C1);
+                                 NF : constant Node_Id :=
+                                   (if Node_Valid (NP) then Full_Type_Decl (Base_Type_Decl (NP)) else Nil_Node_Id);
+                              begin
+                                 exit when not Node_Valid (NF) or else NF = Anc;
+                                 Anc := NF;
+                              end;
+                           else
+                              exit;
+                           end if;
+                        end;
+                     end loop;
+                  end;
+               end if;
+               if not Is_Write and then Node_Valid (PT) then
+                  Prepare_Extension_Parent_For_Input (Full_T, PT);
+               end if;
+            elsif Has_Own_Disc and then Stream_Has_Defaulted_Discs (Full_T) then
+               Stream_Discs_Of (Full_T, Only_Explicit_Or_All => False);
+            end if;
+
+            if Node_Valid (PT) and then Full_Type_Decl (Base_Type_Decl (PT)) /= Full_T then
+               if Is_Write then
+                  declare
+                     PV : Expr_Val;
+                  begin
+                     PV.Kind     := EK_Addr;
+                     PV.Reg      := To_Unbounded_String (Rec_Ptr);
+                     PV.Pir_Type := To_Unbounded_String ("ptr");
+                     PV.Ada_Type := PT;
+                     PV.Align    := 8;
+                     Emit_Stream_Write_Type (Ctx, S_Ptr, PV, PT, Is_Output => False);
+                  end;
+               else
+                  Emit_Stream_Read_Type (Ctx, S_Ptr, Rec_Ptr, PT, Include_Discs => False);
                end if;
             end if;
-            if Node_Valid (PT) and then Full_Type_Decl (PT) /= Full_T then
-               Emit_Stream_Rec_Fields (Ctx, S_Ptr, Rec_Ptr, PT, Is_Write);
-            end if;
          end;
+      else
+         -- Non-extension record: RM 13.13.2(9)/(22): stream discriminants if Include_Discs
+         -- ('Output/'Input), defaulted discriminants, or explicit component rep clause (CXACA01).
+         if Include_Discs or else Stream_Has_Defaulted_Discs (Full_T) then
+            Stream_Discs_Of (Full_T, Only_Explicit_Or_All => False);
+         else
+            Stream_Discs_Of (Full_T, Only_Explicit_Or_All => True);
+         end if;
       end if;
 
-      -- Known discriminants (when writing/reading whole record)
-      if Node_Valid (TR.C1) and then Get_Node (TR.C1).Def_Kind = A_Known_Discriminant_Part then
-         for I in 1 .. List_Length (Get_Node (TR.C1).L1) loop
-            declare
-               DS  : constant Node_Id  := List_Item (Get_Node (TR.C1).L1, I);
-               DSR : constant Node_Rec := Get_Node (DS);
-               DT  : constant Node_Id  := Resolve_Comp_Type (DS);
-            begin
-               for J in 1 .. List_Length (DSR.L1) loop
-                  Handle_Field (List_Item (DSR.L1, J), DT);
-               end loop;
-            end;
-         end loop;
-      end if;
-
-      -- Own record components
+      -- Own record components & variant parts
       declare
          RD : Node_Id := Nil_Node_Id;
       begin
@@ -3712,22 +6976,7 @@ package body A95_CG_Expr.Attrs is
             end case;
          end if;
          if Node_Valid (RD) and then Get_Node (RD).Def_Kind = A_Record_Definition then
-            for I in 1 .. List_Length (Get_Node (RD).L1) loop
-               declare
-                  It : constant Node_Id  := List_Item (Get_Node (RD).L1, I);
-                  IR : constant Node_Rec := Get_Node (It);
-               begin
-                  if IR.Elem_Kind = A_Declaration and then IR.Decl_Kind = A_Component_Declaration then
-                     declare
-                        CT : constant Node_Id := Resolve_Comp_Type (It);
-                     begin
-                        for J in 1 .. List_Length (IR.L1) loop
-                           Handle_Field (List_Item (IR.L1, J), CT);
-                        end loop;
-                     end;
-                  end if;
-               end;
-            end loop;
+            Stream_Comp_List (Get_Node (RD).L1);
          end if;
       end;
    end Emit_Stream_Rec_Fields;
@@ -3741,36 +6990,53 @@ package body A95_CG_Expr.Attrs is
    is
       TI : constant Type_Info := Get_Type_Info (Ctx, T);
    begin
-      -- 1. Check user stream override on T
-      if Ctx.Sem /= null and then Node_Valid (T) and then Has_Sem (Full_Type_Decl (T)) then
-         declare
-            SI       : constant Sem_Info_Rec := Get_Sem (Ctx.Sem.all, Full_Type_Decl (T));
-            Override : constant Node_Id := (if Is_Output then SI.Stream_Output else SI.Stream_Write);
-         begin
-            if Node_Valid (Override) then
-               declare
-                  Info     : constant Subp_Info := Resolve_Or_Register_Subp (Ctx, Override);
-                  S_Args   : constant String :=
-                    (if List_Length (Get_Node (Info.Decl_Node).L2) >= 1
-                        and then Asis."="
-                          (Get_Node (List_Item (Get_Node (Info.Decl_Node).L2, 1)).Trait_Kind,
-                           Asis.An_Access_Definition_Trait)
-                     then S_Ptr & ", 0"
-                     else S_Ptr);
-                  Dummy    : Unbounded_String;
-               begin
-                  Ensure_Extern_Subp (Ctx, Info);
-                  Emit_Call_Or_Invoke
-                    (Ctx, To_String (Info.Pir_Name),
-                     S_Args & ", " & To_String (Item_Val.Reg),
-                     "void", Dummy);
-                  return;
-               end;
-            end if;
-         end;
+      -- 0. Class-wide T'Class'Output / T'Class'Write (RM 13.13.2(31)/(12))
+      if TI.Kind = TK_Class_Wide or else (Node_Valid (T) and then Is_Class_Wide (T)) then
+         Emit_Class_Wide_Stream_Write (Ctx, S_Ptr, Item_Val, T, Is_Output => Is_Output);
+         return;
       end if;
 
-      -- 2. Unconstrained array (e.g. String): write bounds on 'Output, then element bytes
+      -- 1. Check user stream override on T (including inherited overrides on untagged derived types)
+      declare
+         Override : constant Node_Id :=
+           Find_Stream_Override (Ctx, T, (if Is_Output then An_Output_Attribute else A_Write_Attribute));
+      begin
+         if Node_Valid (Override) then
+            declare
+               Info     : constant Subp_Info := Resolve_Stream_Subp (Ctx, Override);
+               SL_Pfx   : constant String := Stream_SL_Prefix (Ctx, Info);
+               S_Args   : constant String := Stream_Access_Param_Args (Info, S_Ptr);
+               Arg_Reg  : Unbounded_String := Item_Val.Reg;
+               Dummy    : Unbounded_String;
+            begin
+               Ensure_Extern_Subp (Ctx, Info);
+               -- Unconstrained array formal parameter expects an @AdaArrDesc<ND> pointer!
+               if TI.Kind = TK_Unconstrained_Array then
+                  declare
+                     ND     : constant Positive := Positive'Max (1, (if Item_Val.NDims > 0 then Item_Val.NDims else TI.NDims));
+                     DTy    : constant String   := Get_Arr_Desc_Type (Ctx, ND);
+                     Desc   : constant String   := Pir_Emit.Next_Reg (Ctx.E, "swad");
+                     Firsts : Str_Array;
+                     Lasts  : Str_Array;
+                  begin
+                     for D in 1 .. ND loop
+                        A95_CG_Expr.Arrays.Get_Array_Dim_Bounds (Ctx, Item_Val, D, Firsts (D), Lasts (D));
+                     end loop;
+                     Pir_Emit.Emit_Entry_Alloca (Ctx.E, Desc & " = alloca " & DTy & ", align 8");
+                     A95_CG_Expr.Arrays.Emit_Store_Arr_Desc (Ctx, Desc, To_String (Item_Val.Reg), Firsts, Lasts, ND);
+                     Arg_Reg := To_Unbounded_String (Desc);
+                  end;
+               end if;
+               Emit_Call_Or_Invoke
+                 (Ctx, To_String (Info.Pir_Name),
+                  SL_Pfx & S_Args & ", " & To_String (Arg_Reg),
+                  "void", Dummy);
+               return;
+            end;
+         end if;
+      end;
+
+      -- 2. Unconstrained array (e.g. String): write bounds on 'Output, then elements
       if TI.Kind = TK_Unconstrained_Array then
          declare
             ND      : constant Positive := Positive'Max (1, (if Item_Val.NDims > 0 then Item_Val.NDims else TI.NDims));
@@ -3782,6 +7048,9 @@ package body A95_CG_Expr.Attrs is
             Tot_E   : Unbounded_String;
             Tot_B   : Unbounded_String;
             Eight   : constant String := Emit_Int_Const (Ctx, 8, "i64", "e8");
+            Need_Lp : constant Boolean :=
+              Elem_TI.Kind in TK_Record | TK_Constrained_Array | TK_Unconstrained_Array
+              or else Node_Valid (Find_Stream_Override (Ctx, Elem_T, A_Write_Attribute));
          begin
             for D in 1 .. ND loop
                A95_CG_Expr.Arrays.Get_Array_Dim_Bounds (Ctx, Item_Val, D, Firsts (D), Lasts (D));
@@ -3801,26 +7070,166 @@ package body A95_CG_Expr.Attrs is
             end loop;
 
             A95_CG_Expr.Arrays.Emit_Array_Byte_Size (Ctx, Firsts, Lasts, ND, Elem_Sz, Tot_E, Tot_B);
-            declare
-               Has_B : constant String := Pir_Emit.Next_Reg (Ctx.E, "sohb");
-               Do_L  : constant String := Pir_Emit.Next_Label (Ctx.E, "sow_do");
-               Dn_L  : constant String := Pir_Emit.Next_Label (Ctx.E, "sow_dn");
-            begin
-               Pir_Emit.Emit_Inst (Ctx.E, Has_B & " = cmp_gt_s.i64 " & To_String (Tot_B) & ", 0");
-               Pir_Emit.Emit_Term (Ctx.E, "br " & Has_B & ", " & Do_L & ", " & Dn_L);
-               Pir_Emit.Emit_Label (Ctx.E, Do_L);
-               Emit_Stream_Write_Raw (Ctx, S_Ptr, To_String (Item_Val.Reg), To_String (Tot_B));
-               Pir_Emit.Emit_Term (Ctx.E, "jmp " & Dn_L);
-               Pir_Emit.Emit_Label (Ctx.E, Dn_L);
-            end;
+            if Need_Lp then
+               declare
+                  ESz : constant Natural := Natural'Max (1, Elem_Sz);
+                  Lp  : constant String  := Pir_Emit.Next_Label (Ctx.E, "suw_lp");
+                  Bd  : constant String  := Pir_Emit.Next_Label (Ctx.E, "suw_bd");
+                  Dn  : constant String  := Pir_Emit.Next_Label (Ctx.E, "suw_dn");
+                  Idx : constant String  := Pir_Emit.Next_Reg (Ctx.E, "suwi");
+                  Cnd : constant String  := Pir_Emit.Next_Reg (Ctx.E, "suwc");
+                  Off : constant String  := Pir_Emit.Next_Reg (Ctx.E, "suwo");
+                  EP  : constant String  := Pir_Emit.Next_Reg (Ctx.E, "suwp");
+                  Nxt : constant String  := Pir_Emit.Next_Reg (Ctx.E, "suwn");
+                  EV  : Expr_Val;
+               begin
+                  Pir_Emit.Emit_Term (Ctx.E, "jmp " & Lp & "(0)");
+                  Pir_Emit.Emit_Label (Ctx.E, Lp, Idx & ": i64");
+                  Pir_Emit.Emit_Inst (Ctx.E, Cnd & " = cmp_lt_s.i64 " & Idx & ", " & To_String (Tot_E));
+                  Pir_Emit.Emit_Term (Ctx.E, "br " & Cnd & ", " & Bd & ", " & Dn);
+                  Pir_Emit.Emit_Label (Ctx.E, Bd);
+                  Pir_Emit.Emit_Inst (Ctx.E, Off & " = mul.i64 " & Idx & ", " & Pir_Emit.Img (ESz));
+                  Pir_Emit.Emit_Inst (Ctx.E, EP  & " = ptr_add.i64 " & To_String (Item_Val.Reg) & ", " & Off);
+                  if Elem_TI.Kind = TK_Scalar then
+                     declare
+                        SP  : constant String   := Elem_Storage_Pir_Type (Ctx, Elem_TI);
+                        Aln : constant Positive := Natural'Max (1, Elem_Storage_Align (Elem_TI));
+                        LD  : constant String   := Pir_Emit.Next_Reg (Ctx.E, "suwv");
+                     begin
+                        Pir_Emit.Emit_Inst (Ctx.E, LD & " = load." & SP & " " & EP & ", align " & Pir_Emit.Img (Aln));
+                        EV.Kind := EK_Scalar; EV.Ada_Type := Elem_T; EV.Pir_Type := To_Unbounded_String (SP);
+                        EV.Align := Aln; EV.Reg := To_Unbounded_String (LD);
+                     end;
+                  else
+                     EV.Kind := EK_Addr; EV.Ada_Type := Elem_T; EV.Pir_Type := To_Unbounded_String ("ptr");
+                     EV.Align := Natural'Max (1, Elem_TI.Align); EV.Reg := To_Unbounded_String (EP);
+                  end if;
+                  Emit_Stream_Write_Type (Ctx, S_Ptr, EV, Elem_T, Is_Output => False);
+                  Pir_Emit.Emit_Inst (Ctx.E, Nxt & " = add.i64 " & Idx & ", 1");
+                  Pir_Emit.Emit_Term (Ctx.E, "jmp " & Lp & "(" & Nxt & ")");
+                  Pir_Emit.Emit_Label (Ctx.E, Dn);
+               end;
+            else
+               declare
+                  Has_B : constant String := Pir_Emit.Next_Reg (Ctx.E, "sohb");
+                  Do_L  : constant String := Pir_Emit.Next_Label (Ctx.E, "sow_do");
+                  Dn_L  : constant String := Pir_Emit.Next_Label (Ctx.E, "sow_dn");
+               begin
+                  Pir_Emit.Emit_Inst (Ctx.E, Has_B & " = cmp_gt_s.i64 " & To_String (Tot_B) & ", 0");
+                  Pir_Emit.Emit_Term (Ctx.E, "br " & Has_B & ", " & Do_L & ", " & Dn_L);
+                  Pir_Emit.Emit_Label (Ctx.E, Do_L);
+                  Emit_Stream_Write_Raw (Ctx, S_Ptr, To_String (Item_Val.Reg), To_String (Tot_B));
+                  Pir_Emit.Emit_Term (Ctx.E, "jmp " & Dn_L);
+                  Pir_Emit.Emit_Label (Ctx.E, Dn_L);
+               end;
+            end if;
             return;
          end;
       end if;
 
-      -- 3. Record: recurse per component (honors component type 'Write overrides!)
+      -- 3. Record: check Unbounded_String / Unbounded_Wide_String first, else recurse per component
       if TI.Kind = TK_Record then
-         Emit_Stream_Rec_Fields (Ctx, S_Ptr, To_String (Item_Val.Reg), T, Is_Write => True);
+         declare
+            FT  : constant Node_Id := (if Node_Valid (T) then Full_Type_Decl (Base_Type_Decl (T)) else Nil_Node_Id);
+            DN  : constant Node_Id := (if Node_Valid (FT) then First_Def_Name (FT) else Nil_Node_Id);
+            U   : constant Unit_Id := (if Node_Valid (FT) then Get_Node (FT).Unit else Nil_Unit_Id);
+            TNm : constant String :=
+              (if Node_Valid (DN) and then Unit_Valid (U)
+               then To_Upper (To_String (Get_Unit (U).Full_Name) & "." & Name_Text (Get_Node (DN).Name))
+               else "");
+         begin
+            if TNm = "ADA.STRINGS.UNBOUNDED.UNBOUNDED_STRING"
+              or else TNm = "ADA.STRINGS.WIDE_UNBOUNDED.UNBOUNDED_WIDE_STRING"
+            then
+               declare
+                  Is_W : constant Boolean := (TNm = "ADA.STRINGS.WIDE_UNBOUNDED.UNBOUNDED_WIDE_STRING");
+                  DPA  : constant String := Pir_Emit.Next_Reg (Ctx.E, "usda");
+                  LPA  : constant String := Pir_Emit.Next_Reg (Ctx.E, "usla");
+                  DP   : constant String := Pir_Emit.Next_Reg (Ctx.E, "usd");
+                  L32  : constant String := Pir_Emit.Next_Reg (Ctx.E, "usl");
+                  Four : constant String := Emit_Int_Const (Ctx, 4, "i64", "e4");
+                  HasB : constant String := Pir_Emit.Next_Reg (Ctx.E, "ushb");
+                  DoL  : constant String := Pir_Emit.Next_Label (Ctx.E, "usw_do");
+                  DnL  : constant String := Pir_Emit.Next_Label (Ctx.E, "usw_dn");
+               begin
+                  Pir_Emit.Emit_Inst (Ctx.E, DPA & " = ptr_add.i64 " & To_String (Item_Val.Reg) & ", 8");
+                  Pir_Emit.Emit_Inst (Ctx.E, LPA & " = ptr_add.i64 " & To_String (Item_Val.Reg) & ", 16");
+                  Pir_Emit.Emit_Inst (Ctx.E, DP  & " = load.ptr " & DPA & ", align 8");
+                  Pir_Emit.Emit_Inst (Ctx.E, L32 & " = load.i32 " & LPA & ", align 4");
+                  Emit_Stream_Write_Raw (Ctx, S_Ptr, LPA, Four);
+                  declare
+                     L64  : constant String := Emit_Widen_To_I64 (Ctx, L32, "i32", False);
+                     BLen : constant String := (if Is_W then Pir_Emit.Next_Reg (Ctx.E, "uswb") else L64);
+                  begin
+                     if Is_W then
+                        Pir_Emit.Emit_Inst (Ctx.E, BLen & " = shl.i64 " & L64 & ", 1");
+                     end if;
+                     Pir_Emit.Emit_Inst (Ctx.E, HasB & " = cmp_gt_s.i64 " & BLen & ", 0");
+                     Pir_Emit.Emit_Term (Ctx.E, "br " & HasB & ", " & DoL & ", " & DnL);
+                     Pir_Emit.Emit_Label (Ctx.E, DoL);
+                     Emit_Stream_Write_Raw (Ctx, S_Ptr, DP, BLen);
+                     Pir_Emit.Emit_Term (Ctx.E, "jmp " & DnL);
+                     Pir_Emit.Emit_Label (Ctx.E, DnL);
+                  end;
+                  return;
+               end;
+            end if;
+         end;
+         Emit_Stream_Rec_Fields (Ctx, S_Ptr, To_String (Item_Val.Reg), T, Is_Write => True, Include_Discs => Is_Output);
          return;
+      end if;
+
+      -- 3b. Constrained array of records / nested arrays / overridden elements: loop elements
+      if TI.Kind = TK_Constrained_Array and then not TI.Is_Dynamic then
+         declare
+            Elem_T  : constant Node_Id := Array_Component_Type (T);
+            Elem_TI : constant Type_Info := Get_Type_Info (Ctx, Elem_T);
+         begin
+            if Elem_TI.Kind in TK_Record | TK_Constrained_Array | TK_Unconstrained_Array
+              or else Node_Valid (Find_Stream_Override (Ctx, Elem_T, A_Write_Attribute))
+            then
+               declare
+                  ESz   : constant Natural := Natural'Max (1, Elem_Storage_Size (Elem_TI));
+                  Total : constant Natural := (if ESz > 0 then TI.Byte_Size / ESz else 0);
+                  Lp    : constant String := Pir_Emit.Next_Label (Ctx.E, "saw_lp");
+                  Bd    : constant String := Pir_Emit.Next_Label (Ctx.E, "saw_bd");
+                  Dn    : constant String := Pir_Emit.Next_Label (Ctx.E, "saw_dn");
+                  Idx   : constant String := Pir_Emit.Next_Reg (Ctx.E, "sawi");
+                  Cnd   : constant String := Pir_Emit.Next_Reg (Ctx.E, "sawc");
+                  Off   : constant String := Pir_Emit.Next_Reg (Ctx.E, "sawo");
+                  EP    : constant String := Pir_Emit.Next_Reg (Ctx.E, "sawp");
+                  Nxt   : constant String := Pir_Emit.Next_Reg (Ctx.E, "sawn");
+                  EV    : Expr_Val;
+               begin
+                  Pir_Emit.Emit_Term (Ctx.E, "jmp " & Lp & "(0)");
+                  Pir_Emit.Emit_Label (Ctx.E, Lp, Idx & ": i64");
+                  Pir_Emit.Emit_Inst (Ctx.E, Cnd & " = cmp_lt_s.i64 " & Idx & ", " & Pir_Emit.Img (Total));
+                  Pir_Emit.Emit_Term (Ctx.E, "br " & Cnd & ", " & Bd & ", " & Dn);
+                  Pir_Emit.Emit_Label (Ctx.E, Bd);
+                  Pir_Emit.Emit_Inst (Ctx.E, Off & " = mul.i64 " & Idx & ", " & Pir_Emit.Img (ESz));
+                  Pir_Emit.Emit_Inst (Ctx.E, EP  & " = ptr_add.i64 " & To_String (Item_Val.Reg) & ", " & Off);
+                  if Elem_TI.Kind = TK_Scalar then
+                     declare
+                        SP  : constant String   := Elem_Storage_Pir_Type (Ctx, Elem_TI);
+                        Aln : constant Positive := Natural'Max (1, Elem_Storage_Align (Elem_TI));
+                        LD  : constant String   := Pir_Emit.Next_Reg (Ctx.E, "sawv");
+                     begin
+                        Pir_Emit.Emit_Inst (Ctx.E, LD & " = load." & SP & " " & EP & ", align " & Pir_Emit.Img (Aln));
+                        EV.Kind := EK_Scalar; EV.Ada_Type := Elem_T; EV.Pir_Type := To_Unbounded_String (SP);
+                        EV.Align := Aln; EV.Reg := To_Unbounded_String (LD);
+                     end;
+                  else
+                     EV.Kind := EK_Addr; EV.Ada_Type := Elem_T; EV.Pir_Type := To_Unbounded_String ("ptr");
+                     EV.Align := Natural'Max (1, Elem_TI.Align); EV.Reg := To_Unbounded_String (EP);
+                  end if;
+                  Emit_Stream_Write_Type (Ctx, S_Ptr, EV, Elem_T, Is_Output => False);
+                  Pir_Emit.Emit_Inst (Ctx.E, Nxt & " = add.i64 " & Idx & ", 1");
+                  Pir_Emit.Emit_Term (Ctx.E, "jmp " & Lp & "(" & Nxt & ")");
+                  Pir_Emit.Emit_Label (Ctx.E, Dn);
+                  return;
+               end;
+            end if;
+         end;
       end if;
 
       -- 4. Scalar / constrained array raw write
@@ -3846,42 +7255,137 @@ package body A95_CG_Expr.Attrs is
    end Emit_Stream_Write_Type;
 
    procedure Emit_Stream_Read_Type
-     (Ctx     : in out Context;
-      S_Ptr   : String;
-      Dst_Ptr : String;
-      T       : Node_Id)
+     (Ctx           : in out Context;
+      S_Ptr         : String;
+      Dst_Ptr       : String;
+      T             : Node_Id;
+      Include_Discs : Boolean := False)
    is
       TI : constant Type_Info := Get_Type_Info (Ctx, T);
    begin
-      -- 1. Check user stream override on T
-      if Ctx.Sem /= null and then Node_Valid (T) and then Has_Sem (Full_Type_Decl (T)) then
+      -- 0. Class-wide T'Class'Read (RM 13.13.2(14))
+      if TI.Kind = TK_Class_Wide or else (Node_Valid (T) and then Is_Class_Wide (T)) then
+         Emit_Class_Wide_Stream_Read (Ctx, S_Ptr, Dst_Ptr, T);
+         return;
+      end if;
+
+      -- 1. Check user stream override on T (only for T'Read when Include_Discs is False,
+      -- or when T has no non-defaulted discriminants; RM 13.13.2(22))
+      declare
+         Read_Sub : constant Node_Id := Find_Stream_Override (Ctx, T, A_Read_Attribute);
+         Need_Discs_Before_Read : constant Boolean :=
+           Include_Discs and then TI.Kind = TK_Record
+           and then Is_Unconstrained (T) and then not Stream_Has_Defaulted_Discs (T);
+      begin
+         if Node_Valid (Read_Sub) and then not Need_Discs_Before_Read then
+            declare
+               Info     : constant Subp_Info := Resolve_Stream_Subp (Ctx, Read_Sub);
+               SL_Pfx   : constant String := Stream_SL_Prefix (Ctx, Info);
+               S_Args   : constant String := Stream_Access_Param_Args (Info, S_Ptr);
+               Item_Sfx : constant String := Stream_Read_Item_Suffix (Ctx, Info);
+               Dummy    : Unbounded_String;
+            begin
+               Ensure_Extern_Subp (Ctx, Info);
+               Emit_Call_Or_Invoke (Ctx, To_String (Info.Pir_Name), SL_Pfx & S_Args & ", " & Dst_Ptr & Item_Sfx, "void", Dummy);
+               return;
+            end;
+         end if;
+      end;
+
+      -- 2. Record: check Unbounded_String / Unbounded_Wide_String first, else recurse per component
+      if TI.Kind = TK_Record then
          declare
-            SI : constant Sem_Info_Rec := Get_Sem (Ctx.Sem.all, Full_Type_Decl (T));
+            FT  : constant Node_Id := (if Node_Valid (T) then Full_Type_Decl (Base_Type_Decl (T)) else Nil_Node_Id);
+            DN  : constant Node_Id := (if Node_Valid (FT) then First_Def_Name (FT) else Nil_Node_Id);
+            U   : constant Unit_Id := (if Node_Valid (FT) then Get_Node (FT).Unit else Nil_Unit_Id);
+            TNm : constant String :=
+              (if Node_Valid (DN) and then Unit_Valid (U)
+               then To_Upper (To_String (Get_Unit (U).Full_Name) & "." & Name_Text (Get_Node (DN).Name))
+               else "");
          begin
-            if Node_Valid (SI.Stream_Read) then
+            if TNm = "ADA.STRINGS.UNBOUNDED.UNBOUNDED_STRING"
+              or else TNm = "ADA.STRINGS.WIDE_UNBOUNDED.UNBOUNDED_WIDE_STRING"
+            then
                declare
-                  Info     : constant Subp_Info := Resolve_Or_Register_Subp (Ctx, SI.Stream_Read);
-                  S_Args   : constant String :=
-                    (if List_Length (Get_Node (Info.Decl_Node).L2) >= 1
-                        and then Asis."="
-                          (Get_Node (List_Item (Get_Node (Info.Decl_Node).L2, 1)).Trait_Kind,
-                           Asis.An_Access_Definition_Trait)
-                     then S_Ptr & ", 0"
-                     else S_Ptr);
-                  Dummy    : Unbounded_String;
+                  Is_W : constant Boolean := (TNm = "ADA.STRINGS.WIDE_UNBOUNDED.UNBOUNDED_WIDE_STRING");
+                  DPA  : constant String := Pir_Emit.Next_Reg (Ctx.E, "usrda");
+                  LPA  : constant String := Pir_Emit.Next_Reg (Ctx.E, "usrla");
+                  CPA  : constant String := Pir_Emit.Next_Reg (Ctx.E, "usrca");
+                  L32  : constant String := Pir_Emit.Next_Reg (Ctx.E, "usrl");
+                  Four : constant String := Emit_Int_Const (Ctx, 4, "i64", "er4");
+                  Mem  : Unbounded_String;
+                  HasB : constant String := Pir_Emit.Next_Reg (Ctx.E, "usrhb");
+                  DoL  : constant String := Pir_Emit.Next_Label (Ctx.E, "usr_do");
+                  DnL  : constant String := Pir_Emit.Next_Label (Ctx.E, "usr_dn");
                begin
-                  Ensure_Extern_Subp (Ctx, Info);
-                  Emit_Call_Or_Invoke (Ctx, To_String (Info.Pir_Name), S_Args & ", " & Dst_Ptr, "void", Dummy);
+                  Pir_Emit.Emit_Inst (Ctx.E, DPA & " = ptr_add.i64 " & Dst_Ptr & ", 8");
+                  Pir_Emit.Emit_Inst (Ctx.E, LPA & " = ptr_add.i64 " & Dst_Ptr & ", 16");
+                  Pir_Emit.Emit_Inst (Ctx.E, CPA & " = ptr_add.i64 " & Dst_Ptr & ", 20");
+                  Emit_Stream_Read_Raw (Ctx, S_Ptr, LPA, Four);
+                  Pir_Emit.Emit_Inst (Ctx.E, L32 & " = load.i32 " & LPA & ", align 4");
+                  declare
+                     L64  : constant String := Emit_Widen_To_I64 (Ctx, L32, "i32", False);
+                     BLen : constant String := (if Is_W then Pir_Emit.Next_Reg (Ctx.E, "usrwb") else L64);
+                     ASz  : constant String := Pir_Emit.Next_Reg (Ctx.E, "usras");
+                  begin
+                     if Is_W then
+                        Pir_Emit.Emit_Inst (Ctx.E, BLen & " = shl.i64 " & L64 & ", 1");
+                     end if;
+                     Pir_Emit.Emit_Inst (Ctx.E, ASz & " = max_s.i64 " & BLen & ", 1");
+                     Emit_Call_Or_Invoke (Ctx, "@__ada_alloc", ASz, "ptr", Mem, Nounwind => True);
+                     Pir_Emit.Emit_Inst (Ctx.E, "store.ptr " & To_String (Mem) & ", " & DPA & ", align 8");
+                     Pir_Emit.Emit_Inst (Ctx.E, "store.i32 " & L32 & ", " & CPA & ", align 4");
+                     Pir_Emit.Emit_Inst (Ctx.E, HasB & " = cmp_gt_s.i64 " & BLen & ", 0");
+                     Pir_Emit.Emit_Term (Ctx.E, "br " & HasB & ", " & DoL & ", " & DnL);
+                     Pir_Emit.Emit_Label (Ctx.E, DoL);
+                     Emit_Stream_Read_Raw (Ctx, S_Ptr, To_String (Mem), BLen);
+                     Pir_Emit.Emit_Term (Ctx.E, "jmp " & DnL);
+                     Pir_Emit.Emit_Label (Ctx.E, DnL);
+                  end;
                   return;
                end;
             end if;
          end;
+         Emit_Stream_Rec_Fields (Ctx, S_Ptr, Dst_Ptr, T, Is_Write => False, Include_Discs => Include_Discs);
+         return;
       end if;
 
-      -- 2. Record: recurse per component (honors component type 'Read overrides!)
-      if TI.Kind = TK_Record then
-         Emit_Stream_Rec_Fields (Ctx, S_Ptr, Dst_Ptr, T, Is_Write => False);
-         return;
+      -- 2b. Constrained array of records / nested arrays / overridden elements: loop elements
+      if TI.Kind = TK_Constrained_Array and then not TI.Is_Dynamic then
+         declare
+            Elem_T  : constant Node_Id := Array_Component_Type (T);
+            Elem_TI : constant Type_Info := Get_Type_Info (Ctx, Elem_T);
+         begin
+            if Elem_TI.Kind in TK_Record | TK_Constrained_Array | TK_Unconstrained_Array
+              or else Node_Valid (Find_Stream_Override (Ctx, Elem_T, A_Read_Attribute))
+            then
+               declare
+                  ESz   : constant Natural := Natural'Max (1, Elem_Storage_Size (Elem_TI));
+                  Total : constant Natural := (if ESz > 0 then TI.Byte_Size / ESz else 0);
+                  Lp    : constant String := Pir_Emit.Next_Label (Ctx.E, "sar_lp");
+                  Bd    : constant String := Pir_Emit.Next_Label (Ctx.E, "sar_bd");
+                  Dn    : constant String := Pir_Emit.Next_Label (Ctx.E, "sar_dn");
+                  Idx   : constant String := Pir_Emit.Next_Reg (Ctx.E, "sari");
+                  Cnd   : constant String := Pir_Emit.Next_Reg (Ctx.E, "sarc");
+                  Off   : constant String := Pir_Emit.Next_Reg (Ctx.E, "saro");
+                  EP    : constant String := Pir_Emit.Next_Reg (Ctx.E, "sarp");
+                  Nxt   : constant String := Pir_Emit.Next_Reg (Ctx.E, "sarn");
+               begin
+                  Pir_Emit.Emit_Term (Ctx.E, "jmp " & Lp & "(0)");
+                  Pir_Emit.Emit_Label (Ctx.E, Lp, Idx & ": i64");
+                  Pir_Emit.Emit_Inst (Ctx.E, Cnd & " = cmp_lt_s.i64 " & Idx & ", " & Pir_Emit.Img (Total));
+                  Pir_Emit.Emit_Term (Ctx.E, "br " & Cnd & ", " & Bd & ", " & Dn);
+                  Pir_Emit.Emit_Label (Ctx.E, Bd);
+                  Pir_Emit.Emit_Inst (Ctx.E, Off & " = mul.i64 " & Idx & ", " & Pir_Emit.Img (ESz));
+                  Pir_Emit.Emit_Inst (Ctx.E, EP  & " = ptr_add.i64 " & Dst_Ptr & ", " & Off);
+                  Emit_Stream_Read_Type (Ctx, S_Ptr, EP, Elem_T);
+                  Pir_Emit.Emit_Inst (Ctx.E, Nxt & " = add.i64 " & Idx & ", 1");
+                  Pir_Emit.Emit_Term (Ctx.E, "jmp " & Lp & "(" & Nxt & ")");
+                  Pir_Emit.Emit_Label (Ctx.E, Dn);
+                  return;
+               end;
+            end if;
+         end;
       end if;
 
       -- 3. Scalar / constrained array raw read
@@ -3926,14 +7430,61 @@ package body A95_CG_Expr.Attrs is
             begin
                if LV.Kind = EK_Slice and then Get_Type_Info (Ctx, Eff_T).Kind = TK_Unconstrained_Array then
                   declare
-                     ND      : constant Positive := Positive'Max (1, LV.NDims);
-                     Elem_T  : constant Node_Id  := Array_Component_Type (Eff_T);
-                     Elem_Sz : constant Natural  := Elem_Storage_Size (Get_Type_Info (Ctx, Elem_T));
+                     ND      : constant Positive  := Positive'Max (1, LV.NDims);
+                     Elem_T  : constant Node_Id   := Array_Component_Type (Eff_T);
+                     Elem_TI : constant Type_Info := Get_Type_Info (Ctx, Elem_T);
+                     Elem_Sz : constant Natural   := Elem_Storage_Size (Elem_TI);
                      Tot_E   : Unbounded_String;
                      Tot_B   : Unbounded_String;
+                     Read_Ov : constant Node_Id   := Find_Stream_Override (Ctx, Eff_T, A_Read_Attribute);
+                     Need_Lp : constant Boolean   :=
+                       Elem_TI.Kind in TK_Record | TK_Constrained_Array | TK_Unconstrained_Array
+                       or else Node_Valid (Find_Stream_Override (Ctx, Elem_T, A_Read_Attribute));
                   begin
-                     A95_CG_Expr.Arrays.Emit_Array_Byte_Size (Ctx, LV.First_Regs, LV.Last_Regs, ND, Elem_Sz, Tot_E, Tot_B);
-                     Emit_Stream_Read_Raw (Ctx, S_Ptr, To_String (LV.Reg), To_String (Tot_B));
+                     if Node_Valid (Read_Ov) then
+                        declare
+                           Info     : constant Subp_Info := Resolve_Stream_Subp (Ctx, Read_Ov);
+                           SL_Pfx   : constant String    := Stream_SL_Prefix (Ctx, Info);
+                           S_Args   : constant String    := Stream_Access_Param_Args (Info, S_Ptr);
+                           DTy      : constant String    := Get_Arr_Desc_Type (Ctx, ND);
+                           Desc     : constant String    := Pir_Emit.Next_Reg (Ctx.E, "srad");
+                           Dummy    : Unbounded_String;
+                        begin
+                           Ensure_Extern_Subp (Ctx, Info);
+                           Pir_Emit.Emit_Entry_Alloca (Ctx.E, Desc & " = alloca " & DTy & ", align 8");
+                           A95_CG_Expr.Arrays.Emit_Store_Arr_Desc (Ctx, Desc, To_String (LV.Reg), LV.First_Regs, LV.Last_Regs, ND);
+                           Emit_Call_Or_Invoke (Ctx, To_String (Info.Pir_Name), SL_Pfx & S_Args & ", " & Desc, "void", Dummy);
+                        end;
+                     else
+                        A95_CG_Expr.Arrays.Emit_Array_Byte_Size (Ctx, LV.First_Regs, LV.Last_Regs, ND, Elem_Sz, Tot_E, Tot_B);
+                        if Need_Lp then
+                           declare
+                              ESz : constant Natural := Natural'Max (1, Elem_Sz);
+                              Lp  : constant String  := Pir_Emit.Next_Label (Ctx.E, "sur_lp");
+                              Bd  : constant String  := Pir_Emit.Next_Label (Ctx.E, "sur_bd");
+                              Dn  : constant String  := Pir_Emit.Next_Label (Ctx.E, "sur_dn");
+                              Idx : constant String  := Pir_Emit.Next_Reg (Ctx.E, "suri");
+                              Cnd : constant String  := Pir_Emit.Next_Reg (Ctx.E, "surc");
+                              Off : constant String  := Pir_Emit.Next_Reg (Ctx.E, "suro");
+                              EP  : constant String  := Pir_Emit.Next_Reg (Ctx.E, "surp");
+                              Nxt : constant String  := Pir_Emit.Next_Reg (Ctx.E, "surn");
+                           begin
+                              Pir_Emit.Emit_Term (Ctx.E, "jmp " & Lp & "(0)");
+                              Pir_Emit.Emit_Label (Ctx.E, Lp, Idx & ": i64");
+                              Pir_Emit.Emit_Inst (Ctx.E, Cnd & " = cmp_lt_s.i64 " & Idx & ", " & To_String (Tot_E));
+                              Pir_Emit.Emit_Term (Ctx.E, "br " & Cnd & ", " & Bd & ", " & Dn);
+                              Pir_Emit.Emit_Label (Ctx.E, Bd);
+                              Pir_Emit.Emit_Inst (Ctx.E, Off & " = mul.i64 " & Idx & ", " & Pir_Emit.Img (ESz));
+                              Pir_Emit.Emit_Inst (Ctx.E, EP  & " = ptr_add.i64 " & To_String (LV.Reg) & ", " & Off);
+                              Emit_Stream_Read_Type (Ctx, S_Ptr, EP, Elem_T);
+                              Pir_Emit.Emit_Inst (Ctx.E, Nxt & " = add.i64 " & Idx & ", 1");
+                              Pir_Emit.Emit_Term (Ctx.E, "jmp " & Lp & "(" & Nxt & ")");
+                              Pir_Emit.Emit_Label (Ctx.E, Dn);
+                           end;
+                        else
+                           Emit_Stream_Read_Raw (Ctx, S_Ptr, To_String (LV.Reg), To_String (Tot_B));
+                        end if;
+                     end if;
                   end;
                else
                   Emit_Stream_Read_Type (Ctx, S_Ptr, To_String (LV.Reg), Eff_T);

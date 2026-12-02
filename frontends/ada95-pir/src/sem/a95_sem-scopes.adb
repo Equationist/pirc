@@ -71,10 +71,10 @@ package body A95_Sem.Scopes is
       end if;
       Rec := Get_Node (Def_Name);
       if Rec.Elem_Kind = A_Defining_Name then
-         if Rec.Name /= Nil_Name_Id then
-            return Norm_Key_Id (Rec.Name);
-         elsif Rec.Def_Name_Kind = A_Defining_Expanded_Name and then Node_Valid (Rec.C2) then
+         if Rec.Def_Name_Kind = A_Defining_Expanded_Name and then Node_Valid (Rec.C2) then
             return Norm_Key_Id (Get_Node (Rec.C2).Name);
+         elsif Rec.Name /= Nil_Name_Id then
+            return Norm_Key_Id (Rec.Name);
          end if;
       elsif Rec.Elem_Kind = A_Declaration then
          declare
@@ -95,6 +95,15 @@ package body A95_Sem.Scopes is
          return False;
       end if;
       Rec := Get_Node (Decl);
+      -- Synthesized generic formal subprogram aliases represent explicit generic
+      -- formal declarations (RM 12.6, 8.3(10)), not implicit/inherited operations.
+      if Rec.Is_Part_Of_Instance
+        and then Node_Valid (Rec.Sem_Inst_From)
+        and then Get_Node (Rec.Sem_Inst_From).Decl_Kind in
+          A_Formal_Procedure_Declaration | A_Formal_Function_Declaration
+      then
+         return False;
+      end if;
       return Rec.Is_Part_Of_Implicit
         or else Rec.Is_Part_Of_Inherited
         or else Rec.Decl_Origin /= An_Explicit_Declaration;
@@ -294,35 +303,51 @@ package body A95_Sem.Scopes is
       if Is_Enum_Lit_Decl (DA) and then Is_Enum_Lit_Decl (DB) then
          declare
             TA : constant Node_Id :=
-              A95_Sem.Types.Base_Type_Decl (Get_Node (DA).Sem_Type);
+              A95_Sem.Types.Full_Type_Decl (A95_Sem.Types.Base_Type_Decl (Get_Node (DA).Sem_Type));
             TB : constant Node_Id :=
-              A95_Sem.Types.Base_Type_Decl (Get_Node (DB).Sem_Type);
+              A95_Sem.Types.Full_Type_Decl (A95_Sem.Types.Base_Type_Decl (Get_Node (DB).Sem_Type));
          begin
             return Node_Valid (TA) and then TA = TB;
          end;
       elsif Is_Enum_Lit_Decl (DA) and then Is_Function_Like (DB) then
-         if List_Length (Get_Node (DB).L2) /= 0 then
-            return False;
-         end if;
          declare
-            TA : constant Node_Id :=
-              A95_Sem.Types.Base_Type_Decl (Get_Node (DA).Sem_Type);
-            TB : constant Node_Id :=
-              A95_Sem.Types.Base_Type_Decl (Get_Node (DB).Sem_Type);
+            FB : constant Node_Id :=
+              (if Get_Node (DB).Decl_Kind = A_Function_Instantiation
+                 and then Node_Valid (Get_Node (DB).Sem_Decl)
+               then Get_Node (DB).Sem_Decl
+               else DB);
          begin
-            return Node_Valid (TA) and then TA = TB;
+            if List_Length (Get_Node (FB).L2) /= 0 then
+               return False;
+            end if;
+            declare
+               TA : constant Node_Id :=
+                 A95_Sem.Types.Full_Type_Decl (A95_Sem.Types.Base_Type_Decl (Get_Node (DA).Sem_Type));
+               TB : constant Node_Id :=
+                 A95_Sem.Types.Full_Type_Decl (A95_Sem.Types.Base_Type_Decl (Get_Node (FB).Sem_Type));
+            begin
+               return Node_Valid (TA) and then TA = TB;
+            end;
          end;
       elsif Is_Function_Like (DA) and then Is_Enum_Lit_Decl (DB) then
-         if List_Length (Get_Node (DA).L2) /= 0 then
-            return False;
-         end if;
          declare
-            TA : constant Node_Id :=
-              A95_Sem.Types.Base_Type_Decl (Get_Node (DA).Sem_Type);
-            TB : constant Node_Id :=
-              A95_Sem.Types.Base_Type_Decl (Get_Node (DB).Sem_Type);
+            FA : constant Node_Id :=
+              (if Get_Node (DA).Decl_Kind = A_Function_Instantiation
+                 and then Node_Valid (Get_Node (DA).Sem_Decl)
+               then Get_Node (DA).Sem_Decl
+               else DA);
          begin
-            return Node_Valid (TA) and then TA = TB;
+            if List_Length (Get_Node (FA).L2) /= 0 then
+               return False;
+            end if;
+            declare
+               TA : constant Node_Id :=
+                 A95_Sem.Types.Full_Type_Decl (A95_Sem.Types.Base_Type_Decl (Get_Node (FA).Sem_Type));
+               TB : constant Node_Id :=
+                 A95_Sem.Types.Full_Type_Decl (A95_Sem.Types.Base_Type_Decl (Get_Node (DB).Sem_Type));
+            begin
+               return Node_Valid (TA) and then TA = TB;
+            end;
          end;
       elsif Is_Enum_Lit_Decl (DA) or else Is_Enum_Lit_Decl (DB) then
          return False;
@@ -373,8 +398,29 @@ package body A95_Sem.Scopes is
                      M.Replace_Element (Pos, Vec);
                      return;
                   elsif Is_Legal_Completion (Prev_Decl, New_Decl) then
-                     -- Body completing spec: keep spec in symbol table
-                     return;
+                     declare
+                        Prev_Over_Subp : constant Boolean :=
+                          Node_Valid (Prev_Decl)
+                          and then Get_Node (Prev_Decl).Decl_Kind in
+                            A_Procedure_Declaration | A_Generic_Procedure_Declaration
+                            | A_Function_Declaration | A_Generic_Function_Declaration
+                            | An_Entry_Declaration
+                            | A_Procedure_Body_Stub | A_Function_Body_Stub;
+                     begin
+                        -- RM 8.3(10), 8.5.4: For overloadable subprogram/entry specs, only
+                        -- suppress New_Decl when Prev_Decl is explicit and New_Decl actually
+                        -- completes Prev_Decl (never drop an explicit renaming-as-declaration
+                        -- or distinct overload, e.g. c83031a).
+                        if not Prev_Over_Subp
+                          or else (not Is_Implicit_Decl (Prev_Decl)
+                                   and then Node_Valid (New_Decl)
+                                   and then (Get_Node (New_Decl).Sem_Decl = Prev_Decl
+                                             or else Get_Node (Prev_Decl).Sem_Body = New_Decl))
+                        then
+                           -- Body completing spec: keep spec in symbol table
+                           return;
+                        end if;
+                     end;
                   end if;
                end;
             end loop;
@@ -671,9 +717,12 @@ package body A95_Sem.Scopes is
             | A_Function_Body_Stub
             | A_Formal_Procedure_Declaration
             | A_Formal_Function_Declaration
-            | An_Entry_Declaration
             | An_Entry_Body_Declaration =>
             return True;
+
+         when An_Entry_Declaration =>
+            -- RM 8.3(7), 9.5.2: Single entries are overloadable; entry families are NOT.
+            return not Node_Valid (Get_Node (Decl).C1);
 
          when others =>
             return False;
@@ -738,6 +787,36 @@ package body A95_Sem.Scopes is
 
       Last_Idx := S.Scopes.Last_Index;
 
+      -- RM 8.1(10), 8.3(10): Package visible part and private part belong to the
+      -- same declarative region. An implicit declaration (e.g. derived enum literal
+      -- or inherited op) in the private part is overridden (not declared) if an
+      -- explicit homograph was already declared in the visible part of the same package.
+      if New_Over and then New_Impl
+        and then S.Scopes.Element (Last_Idx).Kind = SK_Package_Priv
+        and then Last_Idx > S.Scopes.First_Index
+      then
+         declare
+            Vis_Sc : constant Scope_Rec := S.Scopes.Element (Last_Idx - 1);
+            VPos   : Name_Nodes_Maps.Cursor;
+         begin
+            if Vis_Sc.Kind = SK_Package_Vis
+              and then Vis_Sc.Owner_Node = S.Scopes.Element (Last_Idx).Owner_Node
+            then
+               VPos := Vis_Sc.Decls.Find (Key_Id);
+               if Name_Nodes_Maps.Has_Element (VPos) then
+                  for Prev_Def of Name_Nodes_Maps.Element (VPos) loop
+                     if Is_Overloadable (Prev_Def)
+                       and then not Is_Implicit_Decl (Decl_Of_Def_Name (Prev_Def))
+                       and then Are_Homographs (S, Prev_Def, Key)
+                     then
+                        return;
+                     end if;
+                  end loop;
+               end if;
+            end if;
+         end;
+      end if;
+
       declare
          Sc  : Scope_Rec := S.Scopes.Element (Last_Idx);
          Pos : constant Name_Nodes_Maps.Cursor := Sc.Decls.Find (Key_Id);
@@ -758,6 +837,42 @@ package body A95_Sem.Scopes is
          begin
             if Contains_Node (Vec, Key) then
                return;
+            end if;
+
+            if not Check_Homo and then New_Over then
+               if not New_Impl then
+                  -- Even inside a generic instance (where explicit homographs from
+                  -- distinct formal types are allowed per RM 12.3(18)), an explicit
+                  -- subprogram declaration still overrides an implicit/inherited
+                  -- homograph in the same declarative region (RM 8.3(10)).
+                  for I in Vec.First_Index .. Vec.Last_Index loop
+                     declare
+                        Prev_Def  : constant Node_Id := Vec.Element (I);
+                        Prev_Decl : constant Node_Id := Decl_Of_Def_Name (Prev_Def);
+                     begin
+                        if Is_Overloadable (Prev_Def)
+                          and then Is_Implicit_Decl (Prev_Decl)
+                          and then Are_Homographs (S, Prev_Def, Key)
+                        then
+                           Vec.Replace_Element (I, Key);
+                           Sc.Decls.Replace_Element (Pos, Vec);
+                           S.Scopes.Replace_Element (Last_Idx, Sc);
+                           return;
+                        end if;
+                     end;
+                  end loop;
+               else
+                  -- Implicit declaration (e.g. derived enum literal) is not declared
+                  -- if an explicit homograph already exists in the same scope (RM 8.3(10)).
+                  for Prev_Def of Vec loop
+                     if Is_Overloadable (Prev_Def)
+                       and then not Is_Implicit_Decl (Decl_Of_Def_Name (Prev_Def))
+                       and then Are_Homographs (S, Prev_Def, Key)
+                     then
+                        return;
+                     end if;
+                  end loop;
+               end if;
             end if;
 
             if Check_Homo then
@@ -878,6 +993,27 @@ package body A95_Sem.Scopes is
          Merge_Owner_Map (S.Vis_Syms, Owner, Tmp, Replace_Views => True);
       end if;
       Merge_Owner_Map (S.All_Syms, Owner, Tmp, Replace_Views => True);
+
+      -- If Owner is a package instantiation (e.g. library-level parent instance `P_Inst`
+      -- having a child instantiation `P_Inst.Child_Inst`), also register the child symbol
+      -- on the instance's cloned package spec (`Sem_Decl`) so selected lookups via either
+      -- the instantiation node or its cloned spec find it (RM 10.1.1(9)).
+      if Get_Node (Owner).Elem_Kind = A_Declaration
+        and then Get_Node (Owner).Decl_Kind = A_Package_Instantiation
+        and then Node_Valid (Get_Node (Owner).Sem_Decl)
+        and then Get_Node (Owner).Sem_Decl /= Owner
+      then
+         declare
+            Spec_Own : constant Node_Id := Get_Node (Owner).Sem_Decl;
+         begin
+            if Is_Private then
+               Merge_Owner_Map (S.Priv_Syms, Spec_Own, Tmp, Replace_Views => True);
+            else
+               Merge_Owner_Map (S.Vis_Syms, Spec_Own, Tmp, Replace_Views => True);
+            end if;
+            Merge_Owner_Map (S.All_Syms, Spec_Own, Tmp, Replace_Views => True);
+         end;
+      end if;
    end Add_Owner_Sym;
 
    procedure Open_Owner_Symbols
@@ -1005,16 +1141,65 @@ package body A95_Sem.Scopes is
             then
                return True;
             end if;
+
+            -- RM 12.3(11), 7.3: Inside a generic instance body (or private part),
+            -- private views visible where the generic template body was declared
+            -- remain visible in the instance.
+            if Node_Valid (Sc.Owner_Node)
+              and then Get_Node (Sc.Owner_Node).Is_Part_Of_Instance
+              and then Node_Valid (Get_Node (Sc.Owner_Node).Sem_Inst_From)
+            then
+               declare
+                  Tmpl : Node_Id := Get_Node (Sc.Owner_Node).Sem_Inst_From;
+                  TU   : constant Unit_Id := Get_Node (Tmpl).Unit;
+               begin
+                  for Step in 1 .. 32 loop
+                     exit when not Node_Valid (Tmpl);
+                     declare
+                        TR : constant Node_Rec := Get_Node (Tmpl);
+                     begin
+                        if TR.Elem_Kind = A_Declaration
+                          and then TR.Decl_Kind = A_Package_Body_Declaration
+                          and then Resolve_Owner (S, Tmpl) = Target
+                        then
+                           return True;
+                        end if;
+                        exit when not Node_Valid (TR.Parent) or else TR.Parent = Tmpl;
+                        Tmpl := TR.Parent;
+                     end;
+                  end loop;
+
+                  Target_U := Get_Node (Target).Unit;
+                  if Unit_Valid (Target_U)
+                    and then Unit_Valid (TU)
+                    and then TU /= Target_U
+                    and then Is_Descendant_Unit (TU, Target_U)
+                  then
+                     declare
+                        TURec : constant Unit_Rec := Get_Unit (TU);
+                     begin
+                        if TURec.Is_Private_Unit
+                          or else TURec.Kind in A_Library_Unit_Body | A_Subunit
+                        then
+                           return True;
+                        end if;
+                     end;
+                  end if;
+               end;
+            end if;
          end;
       end loop;
 
       -- Child unit / subunit rule (RM 7.3, 8.2, 10.1.1(12)):
-      -- Private part of ancestor package is visible in:
+      -- Private part of an ancestor library package is visible in:
       --   * a private descendant (visible part, private part, or body)
       --   * the body or subunit of any descendant
       --   * the private part of a public descendant
+      -- Only applies when Target IS the library unit declaration of Target_U,
+      -- NOT to unrelated nested packages declared inside Target_U!
       Target_U := Get_Node (Target).Unit;
       if Unit_Valid (Target_U)
+        and then Resolve_Owner (S, Get_Unit (Target_U).Unit_Decl) = Target
         and then Unit_Valid (S.Cur_Unit)
         and then S.Cur_Unit /= Target_U
         and then Is_Descendant_Unit (S.Cur_Unit, Target_U)
@@ -1024,8 +1209,27 @@ package body A95_Sem.Scopes is
             Has_Separate_Spec : constant Boolean :=
               Unit_Valid (Cur_URec.Corresp_Decl)
               and then Cur_URec.Corresp_Decl /= S.Cur_Unit;
+            Is_Priv_Desc      : Boolean := Cur_URec.Is_Private_Unit;
+            Walk_U            : Unit_Id := S.Cur_Unit;
          begin
-            if Cur_URec.Is_Private_Unit
+            -- RM 10.1.1(12): Any descendant of a private child of Target_U is
+            -- itself a private descendant of Target_U (even if public itself).
+            if not Is_Priv_Desc then
+               for Step in 1 .. 64 loop
+                  exit when not Unit_Valid (Walk_U) or else Walk_U = Target_U;
+                  if Get_Unit (Walk_U).Is_Private_Unit then
+                     Is_Priv_Desc := True;
+                     exit;
+                  end if;
+                  declare
+                     P : constant Unit_Id := Get_Unit (Walk_U).Parent_Unit;
+                  begin
+                     exit when P = Walk_U;
+                     Walk_U := P;
+                  end;
+               end loop;
+            end if;
+            if Is_Priv_Desc
               or else Cur_URec.Kind in A_Subunit
               or else (Cur_URec.Kind in A_Library_Unit_Body and then Has_Separate_Spec)
             then
@@ -1056,6 +1260,47 @@ package body A95_Sem.Scopes is
             end if;
          end;
       end if;
+
+      -- RM 7.3(5), 10.1.1(12), 12.3(11): Inside the private part or body of an
+      -- instantiated generic child unit, the private part of the parent instance
+      -- (and parent generic template) is visible.
+      declare
+         Target_Tmpl_U : Unit_Id := Nil_Unit_Id;
+      begin
+         if Get_Node (Target).Is_Part_Of_Instance
+           and then Node_Valid (Get_Node (Target).Sem_Inst_From)
+         then
+            Target_Tmpl_U := Get_Node (Get_Node (Target).Sem_Inst_From).Unit;
+         end if;
+
+         for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+            declare
+               Sc : constant Scope_Rec := S.Scopes.Element (I);
+            begin
+               if Sc.Kind in SK_Package_Body | SK_Package_Priv | SK_Subprogram
+                 and then Node_Valid (Sc.Owner_Node)
+                 and then Get_Node (Sc.Owner_Node).Is_Part_Of_Instance
+               then
+                  declare
+                     Inst_U : constant Unit_Id := Get_Node (Sc.Owner_Node).Unit;
+                     Tmpl_N : constant Node_Id := Get_Node (Sc.Owner_Node).Sem_Inst_From;
+                     Tmpl_U : constant Unit_Id :=
+                       (if Node_Valid (Tmpl_N) then Get_Node (Tmpl_N).Unit else Nil_Unit_Id);
+                  begin
+                     if (Unit_Valid (Target_U) and then Unit_Valid (Inst_U)
+                         and then Is_Descendant_Unit (Inst_U, Target_U))
+                       or else (Unit_Valid (Target_Tmpl_U) and then Unit_Valid (Tmpl_U)
+                                and then Is_Descendant_Unit (Tmpl_U, Target_Tmpl_U))
+                       or else (Unit_Valid (Target_U) and then Unit_Valid (Tmpl_U)
+                                and then Is_Descendant_Unit (Tmpl_U, Target_U))
+                     then
+                        return True;
+                     end if;
+                  end;
+               end if;
+            end;
+         end loop;
+      end;
 
       return False;
    end Can_See_Private_Part;
@@ -1139,7 +1384,7 @@ package body A95_Sem.Scopes is
          declare
             SR : constant Node_Rec := Get_Node (Sc_Owner);
          begin
-            if SR.Elem_Kind = A_Declaration then
+            if SR.Elem_Kind in A_Declaration | A_Statement then
                if Node_Valid (SR.Sem_Decl)
                  and then (SR.Sem_Decl = Real_Owner or else SR.Sem_Decl = Owner)
                then
@@ -1147,6 +1392,21 @@ package body A95_Sem.Scopes is
                end if;
                if Node_Valid (SR.Sem_Body)
                  and then (SR.Sem_Body = Real_Owner or else SR.Sem_Body = Owner)
+               then
+                  return True;
+               end if;
+               if Node_Valid (SR.Sem_Inst_From)
+                 and then (SR.Sem_Inst_From = Real_Owner or else SR.Sem_Inst_From = Owner
+                           or else (Node_Valid (Get_Node (SR.Sem_Inst_From).Sem_Decl)
+                                    and then (Get_Node (SR.Sem_Inst_From).Sem_Decl = Real_Owner
+                                              or else Get_Node (SR.Sem_Inst_From).Sem_Decl = Owner)))
+               then
+                  return True;
+               end if;
+               if Node_Valid (SR.Sem_Decl)
+                 and then Node_Valid (Get_Node (SR.Sem_Decl).Sem_Inst_From)
+                 and then (Get_Node (SR.Sem_Decl).Sem_Inst_From = Real_Owner
+                           or else Get_Node (SR.Sem_Decl).Sem_Inst_From = Owner)
                then
                   return True;
                end if;
@@ -1177,7 +1437,13 @@ package body A95_Sem.Scopes is
          declare
             Sc : constant Scope_Rec := S.Scopes.Element (I);
          begin
-            if Same_Enclosing_Region (Sc.Owner_Node) then
+            -- RM 10.1.1(12): Library units are declared in the declarative region of Standard,
+            -- so `Standard.Lib_Unit` resolves to withed/current library units in SK_Unit_Env.
+            -- Never match SK_Unit_Env via Same_Enclosing_Region (its Owner_Node is the unit's
+            -- root decl, which must not shadow nested declarations with the same name).
+            if (Same_Enclosing_Region (Sc.Owner_Node) and then Sc.Kind /= SK_Unit_Env)
+              or else (Real_Owner = S.Std.Std_Pkg and then Sc.Kind = SK_Unit_Env)
+            then
                if Eff_Priv or else Sc.Kind not in SK_Package_Priv | SK_Package_Body then
                   declare
                      Pos : constant Name_Nodes_Maps.Cursor := Sc.Decls.Find (Key);
@@ -1280,6 +1546,50 @@ package body A95_Sem.Scopes is
       Has_Direct   : Boolean := False;
       Direct_Count : Natural := 0;
 
+      -- RM 8.6(17): Within a generic subprogram body (or its instantiation), its
+      -- own name denotes the current instance (an overloadable subprogram).
+      function Is_Overloadable_In_Ctx (Def : Node_Id) return Boolean is
+         Decl : Node_Id;
+      begin
+         if Is_Overloadable (Def) then
+            return True;
+         end if;
+         Decl := Decl_Of_Def_Name (Def);
+         if Node_Valid (Decl)
+           and then Get_Node (Decl).Decl_Kind in
+             A_Generic_Procedure_Declaration | A_Generic_Function_Declaration
+         then
+            for SC of S.Subp_Stack loop
+               if Node_Valid (SC.Subp_Node) then
+                  if SC.Subp_Node = Decl then
+                     return True;
+                  end if;
+                  declare
+                     Cur : Node_Id := Get_Node (SC.Subp_Node).Sem_Decl;
+                  begin
+                     for Hop in 1 .. 4 loop
+                        exit when not Node_Valid (Cur);
+                        if Cur = Decl then
+                           return True;
+                        end if;
+                        Cur := Get_Node (Cur).Sem_Decl;
+                     end loop;
+                  end;
+                  declare
+                     Inst_F : constant Node_Id := Get_Node (SC.Subp_Node).Sem_Inst_From;
+                  begin
+                     if Node_Valid (Inst_F)
+                       and then (Inst_F = Decl or else Get_Node (Inst_F).Sem_Decl = Decl)
+                     then
+                        return True;
+                     end if;
+                  end;
+               end if;
+            end loop;
+         end if;
+         return False;
+      end Is_Overloadable_In_Ctx;
+
       -- True if Cand is already in Result, or is hidden by a directly visible
       -- homograph from Pass 1 (RM 8.3(12), RM 8.4(10)).
       -- Note: two homographs from different use-clauses do NOT hide each other;
@@ -1297,11 +1607,30 @@ package body A95_Sem.Scopes is
                   return True;
                end if;
                if I <= Limit_Cnt then
-                  if not Is_Overloadable (Existing) then
+                  if not Is_Overloadable_In_Ctx (Existing) then
                      return True;
                   end if;
-                  if Is_Overloadable (Cand) and then Are_Homographs (S, Existing, Cand) then
-                     return True;
+                  if Is_Overloadable_In_Ctx (Cand) then
+                     if Are_Homographs (S, Existing, Cand) then
+                        return True;
+                     end if;
+                     -- RM 8.6(17): Within an instantiated generic subprogram body, the
+                     -- current-instance entry hides the enclosing generic template decl
+                     -- while leaving outer non-homographs visible (c83030a, c83030c).
+                     declare
+                        Ex_Decl : constant Node_Id := Decl_Of_Def_Name (Existing);
+                        C_Decl  : constant Node_Id := Decl_Of_Def_Name (Cand);
+                     begin
+                        if Node_Valid (Ex_Decl) and then Node_Valid (C_Decl)
+                          and then Get_Node (C_Decl).Decl_Kind in
+                            A_Generic_Procedure_Declaration | A_Generic_Function_Declaration
+                          and then (Get_Node (Ex_Decl).Sem_Inst_From = C_Decl
+                                    or else (Node_Valid (Get_Node (Ex_Decl).Sem_Decl)
+                                             and then Get_Node (Get_Node (Ex_Decl).Sem_Decl).Sem_Inst_From = C_Decl))
+                        then
+                           return True;
+                        end if;
+                     end;
                   end if;
                end if;
             end;
@@ -1339,7 +1668,7 @@ package body A95_Sem.Scopes is
                begin
                   if not Found.Is_Empty then
                      declare
-                        First_Over : constant Boolean := Is_Overloadable (Found.First_Element);
+                        First_Over : constant Boolean := Is_Overloadable_In_Ctx (Found.First_Element);
                      begin
                         if not First_Over then
                            if not Has_Direct then
@@ -1353,13 +1682,67 @@ package body A95_Sem.Scopes is
                            end if;
                         else
                            Has_Direct := True;
-                           for Cand of Found loop
-                              if Is_Overloadable (Cand)
-                                and then not Hidden_By_Direct (Cand, Natural (Result.Length))
-                              then
-                                 Result.Append (Cand);
-                              end if;
-                           end loop;
+                           declare
+                              Prev_Len : constant Natural := Natural (Result.Length);
+                           begin
+                              for Cand of Found loop
+                                 if Is_Overloadable_In_Ctx (Cand)
+                                   and then not Hidden_By_Direct (Cand, Prev_Len)
+                                 then
+                                    declare
+                                       C_Decl  : constant Node_Id := Decl_Of_Def_Name (Cand);
+                                       C_Impl  : constant Boolean :=
+                                         Node_Valid (C_Decl)
+                                         and then (Get_Node (C_Decl).Is_Predefined
+                                                   or else Is_Implicit_Decl (C_Decl));
+                                       Handled : Boolean := False;
+                                    begin
+                                       for K in Result.First_Index + Prev_Len .. Result.Last_Index loop
+                                          declare
+                                             Ex      : constant Node_Id := Result.Element (K);
+                                             Ex_Decl : constant Node_Id := Decl_Of_Def_Name (Ex);
+                                             Ex_Impl : constant Boolean :=
+                                               Node_Valid (Ex_Decl)
+                                               and then (Get_Node (Ex_Decl).Is_Predefined
+                                                         or else Is_Implicit_Decl (Ex_Decl));
+                                          begin
+                                             if Ex = Cand then
+                                                Handled := True;
+                                                exit;
+                                             elsif Are_Homographs (S, Ex, Cand) then
+                                                -- RM 8.3(12): Within the same declarative region, an explicit
+                                                -- homograph hides an implicit/predefined/inherited one, and a
+                                                -- derived subprogram hides an inherited enumeration literal.
+                                                if Ex_Impl and then not C_Impl then
+                                                   Result.Replace_Element (K, Cand);
+                                                   Handled := True;
+                                                   exit;
+                                                elsif not Ex_Impl and then C_Impl then
+                                                   Handled := True;
+                                                   exit;
+                                                elsif Ex_Impl and then C_Impl then
+                                                   if Is_Enum_Lit_Decl (Ex_Decl)
+                                                     and then Is_Function_Like (C_Decl)
+                                                   then
+                                                      Result.Replace_Element (K, Cand);
+                                                   elsif Get_Node (Ex_Decl).Is_Predefined
+                                                     and then not Get_Node (C_Decl).Is_Predefined
+                                                   then
+                                                      Result.Replace_Element (K, Cand);
+                                                   end if;
+                                                   Handled := True;
+                                                   exit;
+                                                end if;
+                                             end if;
+                                          end;
+                                       end loop;
+                                       if not Handled then
+                                          Result.Append (Cand);
+                                       end if;
+                                    end;
+                                 end if;
+                              end loop;
+                           end;
                         end if;
                      end;
                   end if;
@@ -1389,7 +1772,7 @@ package body A95_Sem.Scopes is
                      for Cand of Matches loop
                         if not Contains_Node (Use_Cands, Cand) then
                            Use_Cands.Append (Cand);
-                           if not Is_Overloadable (Cand) then
+                           if not Is_Overloadable_In_Ctx (Cand) then
                               Has_Non_Over := True;
                            end if;
                         end if;

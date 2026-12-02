@@ -5,6 +5,7 @@
 -- LRM Chapter 10 Binder (dependency checking, cycle detection,
 -- topological elaboration order, and binder_main.pir emission).
 
+with Ada.Command_Line;
 with Ada.Containers.Hashed_Maps;
 with Ada.Containers.Hashed_Sets;
 with Ada.Containers.Vectors;
@@ -15,6 +16,7 @@ with Ada.Strings.Maps.Constants;
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
 with Ada.Strings.Unbounded.Hash;
 with Ada.Text_IO;
+with GNAT.OS_Lib;
 with Asis; use Asis;
 with Asis.Store; use Asis.Store;
 with A95_Parser;
@@ -118,6 +120,9 @@ package body A95_Lib is
       or else (Spec_K = "a_generic_package" and then Body_K = "a_generic_package_body")
       or else (Spec_K = "a_generic_procedure" and then Body_K = "a_generic_procedure_body")
       or else (Spec_K = "a_generic_function" and then Body_K = "a_generic_function_body"));
+
+   function Is_Subunit_Kind (K : String) return Boolean is
+     (Ada.Strings.Fixed.Index (K, "subunit") > 0);
 
    function Has_Import_Pragma (Slice : List_Slice) return Boolean is
    begin
@@ -567,6 +572,52 @@ package body A95_Lib is
                      end if;
                      if Node_Valid (Gen_N) and then Unit_Valid (Get_Node (Gen_N).Unit) then
                         Add_Inst_Unit (To_String (Get_Unit (Get_Node (Gen_N).Unit).Full_Name));
+                        -- RM 10.1.4(10), CA2009C: If this unit instantiates a local generic
+                        -- package whose body is a separate subunit not yet compiled into -L
+                        -- (so Sem_Body is still Nil), record "#<subunit>" in Inst_Units so
+                        -- Bind_Library auto-recompiles this unit once the subunit arrives.
+                        -- Generic subprogram subunits (procedure/function body stubs) emit
+                        -- their deferred instantiations directly in the subunit's own object
+                        -- file (Emit_Deferred_Generic_Subunit_Insts), so recompiling the
+                        -- parent would produce duplicate symbols (CA2009F).
+                        if Get_Node (Gen_N).Unit = U
+                          and then not Node_Valid (NR.Sem_Body)
+                          and then Node_Valid (Get_Node (Gen_N).Sem_Body)
+                          and then Get_Node (Get_Node (Gen_N).Sem_Body).Decl_Kind =
+                            A_Package_Body_Stub
+                        then
+                           declare
+                              Stub_N : constant Node_Id := Get_Node (Gen_N).Sem_Body;
+                              Stub_S : constant String  := To_Low (A95_Parser.Dotted_Name_Of (Stub_N));
+                              Chain  : Str_Vecs.Vector;
+                              Cur    : Node_Id := Get_Node (Stub_N).Parent;
+                              Sub_M  : Unbounded_String;
+                           begin
+                              if Stub_S'Length > 0 then
+                                 while Node_Valid (Cur) and then Cur /= URec.Unit_Decl loop
+                                    if Get_Node (Cur).Elem_Kind = A_Declaration then
+                                       declare
+                                          CN : constant String := To_Low (A95_Parser.Dotted_Name_Of (Cur));
+                                       begin
+                                          if CN'Length > 0 then
+                                             Chain.Append (To_Unbounded_String (CN));
+                                          end if;
+                                       end;
+                                    end if;
+                                    Cur := Get_Node (Cur).Parent;
+                                 end loop;
+                                 Sub_M := To_Unbounded_String ("#" & To_String (Self_Low));
+                                 for CI in reverse Chain.First_Index .. Chain.Last_Index loop
+                                    Append (Sub_M, "." & To_String (Chain.Element (CI)));
+                                 end loop;
+                                 Append (Sub_M, "." & Stub_S);
+                                 if not Seen_Inst.Contains (Sub_M) then
+                                    Seen_Inst.Include (Sub_M);
+                                    New_Rec.Inst_Units.Append (Sub_M);
+                                 end if;
+                              end if;
+                           end;
+                        end if;
                      end if;
                   end;
                end if;
@@ -635,14 +686,18 @@ package body A95_Lib is
 
       Load_Index (Lib_Dir, Recs);
       declare
-         Max_Seq   : Natural := 0;
-         Replacing : Boolean := False;
+         New_Is_Sub : constant Boolean := Is_Subunit_Kind (To_String (New_Rec.Kind_Str));
+         Max_Seq    : Natural := 0;
+         Replacing  : Boolean := False;
       begin
          for R of Recs loop
             if R.Gen_Seq > Max_Seq then
                Max_Seq := R.Gen_Seq;
             end if;
-            if R.Full_Name = New_Rec.Full_Name and then R.Is_Body = New_Rec.Is_Body then
+            if R.Full_Name = New_Rec.Full_Name
+              and then R.Is_Body = New_Rec.Is_Body
+              and then Is_Subunit_Kind (To_String (R.Kind_Str)) = New_Is_Sub
+            then
                Replacing := True;
             end if;
          end loop;
@@ -651,54 +706,60 @@ package body A95_Lib is
          end if;
          New_Rec.Gen_Seq    := Batch_Seq;
          New_Rec.Recomp_Seq := (if Replacing then Batch_Seq else 0);
-      end;
 
-      -- Drop incompatible opposite-half records (e.g., package spec replaced by
-      -- body-only subprogram) while keeping compatible halves so Bind_Library can
-      -- detect obsolete bodies (RM 10.1.4(5)).
-      declare
-         Idx : Positive := 1;
-      begin
-         while Idx <= Natural (Recs.Length) loop
+         -- Drop incompatible opposite-half records (e.g., package spec replaced by
+         -- body-only subprogram) while keeping compatible halves so Bind_Library can
+         -- detect obsolete bodies (RM 10.1.4(5)), and keeping library units separate
+         -- from subunits with the same expanded name so Bind_Library can enforce
+         -- RM 10.2(19) per-partition (allowing CA20002 while rejecting LA20001).
+         if not New_Is_Sub then
             declare
-               Cur_R : constant Idx_Record := Recs.Element (Idx);
+               Idx : Positive := 1;
             begin
-               if Cur_R.Full_Name = New_Rec.Full_Name
-                 and then Cur_R.Is_Body /= New_Rec.Is_Body
-               then
+               while Idx <= Natural (Recs.Length) loop
                   declare
-                     Compat : constant Boolean :=
-                       (if New_Rec.Is_Body
-                        then Spec_Body_Kinds_Match
-                               (To_String (Cur_R.Kind_Str), To_String (New_Rec.Kind_Str))
-                        else Spec_Body_Kinds_Match
-                               (To_String (New_Rec.Kind_Str), To_String (Cur_R.Kind_Str)));
+                     Cur_R : constant Idx_Record := Recs.Element (Idx);
                   begin
-                     if not Compat then
-                        Recs.Delete (Idx);
+                     if Cur_R.Full_Name = New_Rec.Full_Name
+                       and then Cur_R.Is_Body /= New_Rec.Is_Body
+                       and then not Is_Subunit_Kind (To_String (Cur_R.Kind_Str))
+                     then
+                        declare
+                           Compat : constant Boolean :=
+                             (if New_Rec.Is_Body
+                              then Spec_Body_Kinds_Match
+                                     (To_String (Cur_R.Kind_Str), To_String (New_Rec.Kind_Str))
+                              else Spec_Body_Kinds_Match
+                                     (To_String (New_Rec.Kind_Str), To_String (Cur_R.Kind_Str)));
+                        begin
+                           if not Compat then
+                              Recs.Delete (Idx);
+                           else
+                              Idx := Idx + 1;
+                           end if;
+                        end;
                      else
                         Idx := Idx + 1;
                      end if;
                   end;
-               else
-                  Idx := Idx + 1;
-               end if;
+               end loop;
             end;
-         end loop;
-      end;
-
-      for I in 1 .. Natural (Recs.Length) loop
-         if Recs.Element (I).Full_Name = New_Rec.Full_Name
-           and then Recs.Element (I).Is_Body = New_Rec.Is_Body
-         then
-            Recs.Replace_Element (I, New_Rec);
-            Replaced := True;
-            exit;
          end if;
-      end loop;
-      if not Replaced then
-         Recs.Append (New_Rec);
-      end if;
+
+         for I in 1 .. Natural (Recs.Length) loop
+            if Recs.Element (I).Full_Name = New_Rec.Full_Name
+              and then Recs.Element (I).Is_Body = New_Rec.Is_Body
+              and then Is_Subunit_Kind (To_String (Recs.Element (I).Kind_Str)) = New_Is_Sub
+            then
+               Recs.Replace_Element (I, New_Rec);
+               Replaced := True;
+               exit;
+            end if;
+         end loop;
+         if not Replaced then
+            Recs.Append (New_Rec);
+         end if;
+      end;
 
       Save_Index (Lib_Dir, Recs);
    end Record_Unit;
@@ -724,6 +785,41 @@ package body A95_Lib is
    -- Bind_Library: Closure, Validation, Topological Elaboration, Binder PIR
    -- =========================================================================
 
+   function Resolve_Driver_Path return String is
+      Cmd : constant String := Ada.Command_Line.Command_Name;
+      Exe : Unbounded_String;
+   begin
+      if Ada.Strings.Fixed.Index (Cmd, "/") > 0 then
+         Exe := To_Unbounded_String (Ada.Directories.Full_Name (Cmd));
+      else
+         declare
+            use type GNAT.OS_Lib.String_Access;
+            Found : GNAT.OS_Lib.String_Access := GNAT.OS_Lib.Locate_Exec_On_Path (Cmd);
+         begin
+            if Found /= null then
+               Exe := To_Unbounded_String (Found.all);
+               GNAT.OS_Lib.Free (Found);
+            end if;
+         end;
+      end if;
+
+      if Length (Exe) > 0 then
+         declare
+            Bin_Dir  : constant String := Ada.Directories.Containing_Directory (To_String (Exe));
+            Root_Dir : constant String := Ada.Directories.Containing_Directory (Bin_Dir);
+            Cand     : constant String := Root_Dir & "/ada95-pir";
+         begin
+            if Ada.Directories.Exists (Cand) then
+               return Cand;
+            end if;
+         exception
+            when others =>
+               null;
+         end;
+      end if;
+      return "";
+   end Resolve_Driver_Path;
+
    procedure Bind_Library
      (Lib_Dir       : String;
       Main_Unit     : String;
@@ -732,454 +828,704 @@ package body A95_Lib is
       Objs_Out_Path : String;
       Success       : out Boolean)
    is
-      Recs : Idx_Vecs.Vector;
+      procedure Bind_Library_Internal (Allow_Recompile : Boolean) is
+         Recs : Idx_Vecs.Vector;
 
-      function Node_Key (Name : String; Is_Body : Boolean) return Unbounded_String is
-        (To_Unbounded_String (To_Low (Name) & (if Is_Body then "#B" else "#S")));
+         function Node_Key (Name : String; Is_Body : Boolean) return Unbounded_String is
+           (To_Unbounded_String (To_Low (Name) & (if Is_Body then "#B" else "#S")));
 
-      package Key_Idx_Maps is new Ada.Containers.Hashed_Maps
-        (Key_Type        => Unbounded_String,
-         Element_Type    => Positive,
-         Hash            => Ada.Strings.Unbounded.Hash,
-         Equivalent_Keys => "=");
+         function Subunit_Key (Name : String) return Unbounded_String is
+           (To_Unbounded_String (To_Low (Name) & "#U"));
 
-      package Seq_Maps is new Ada.Containers.Hashed_Maps
-        (Key_Type        => Unbounded_String,
-         Element_Type    => Natural,
-         Hash            => Ada.Strings.Unbounded.Hash,
-         Equivalent_Keys => "=");
+         function Rec_Key (R : Idx_Record) return Unbounded_String is
+           (if Is_Subunit_Kind (To_String (R.Kind_Str))
+            then Subunit_Key (To_String (R.Full_Name))
+            else Node_Key (To_String (R.Full_Name), R.Is_Body));
 
-      Key_To_Idx : Key_Idx_Maps.Map;
-      Spec_Time  : Seq_Maps.Map;
+         package Key_Idx_Maps is new Ada.Containers.Hashed_Maps
+           (Key_Type        => Unbounded_String,
+            Element_Type    => Positive,
+            Hash            => Ada.Strings.Unbounded.Hash,
+            Equivalent_Keys => "=");
 
-      function Is_Pkg_Spec_Kind (K : String) return Boolean is
-        (K = "a_package" or else K = "a_package_instance");
+         package Seq_Maps is new Ada.Containers.Hashed_Maps
+           (Key_Type        => Unbounded_String,
+            Element_Type    => Natural,
+            Hash            => Ada.Strings.Unbounded.Hash,
+            Equivalent_Keys => "=");
 
-      -- RM 10.1.3(10): package body subunits elaborate at the place of their
-      -- body_stub inside the parent body (not independently in binder_main),
-      -- and generic package body subunits emit no runtime elab function.
-      function Is_Pkg_Body_Kind (K : String) return Boolean is
-        (K = "a_package_body");
+         Key_To_Idx : Key_Idx_Maps.Map;
+         Spec_Time  : Seq_Maps.Map;
 
-      function Is_Subp_Spec_Kind (K : String) return Boolean is
-        (K = "a_procedure" or else K = "a_function");
+         function Is_Pkg_Spec_Kind (K : String) return Boolean is
+           (K = "a_package" or else K = "a_package_instance");
 
-      function Is_Subp_Body_Kind (K : String) return Boolean is
-        (K = "a_procedure_body" or else K = "a_function_body");
+         -- RM 10.1.3(10): package body subunits elaborate at the place of their
+         -- body_stub inside the parent body (not independently in binder_main),
+         -- and generic package body subunits emit no runtime elab function.
+         function Is_Pkg_Body_Kind (K : String) return Boolean is
+           (K = "a_package_body");
 
-      function Is_Subunit_Kind (K : String) return Boolean is
-        (Ada.Strings.Fixed.Index (K, "subunit") > 0);
+         function Is_Subp_Spec_Kind (K : String) return Boolean is
+           (K = "a_procedure" or else K = "a_function");
 
-      function Is_Generic_Kind (K : String) return Boolean is
-        (K = "a_generic_package"
-         or else K = "a_generic_procedure"
-         or else K = "a_generic_function"
-         or else K = "a_generic_package_body"
-         or else K = "a_generic_procedure_body"
-         or else K = "a_generic_function_body"
-         or else K = "a_generic_package_renaming"
-         or else K = "a_generic_procedure_renaming"
-         or else K = "a_generic_function_renaming");
+         function Is_Subp_Body_Kind (K : String) return Boolean is
+           (K = "a_procedure_body" or else K = "a_function_body");
 
-      function Is_Generic_Rec (R : Idx_Record) return Boolean is
-         K : constant String := To_String (R.Kind_Str);
-      begin
-         if Is_Generic_Kind (K) then
-            return True;
-         end if;
-         if R.Is_Body then
-            declare
-               SK : constant Unbounded_String := Node_Key (To_String (R.Full_Name), False);
-            begin
-               if Key_To_Idx.Contains (SK) then
-                  return Is_Generic_Kind
-                    (To_String (Recs.Element (Key_To_Idx.Element (SK)).Kind_Str));
-               end if;
-            end;
-         end if;
-         return False;
-      end Is_Generic_Rec;
+         function Is_Generic_Kind (K : String) return Boolean is
+           (K = "a_generic_package"
+            or else K = "a_generic_procedure"
+            or else K = "a_generic_function"
+            or else K = "a_generic_package_body"
+            or else K = "a_generic_procedure_body"
+            or else K = "a_generic_function_body"
+            or else K = "a_generic_package_renaming"
+            or else K = "a_generic_procedure_renaming"
+            or else K = "a_generic_function_renaming");
 
-      function Is_Main_Candidate (R : Idx_Record) return Boolean is
-         K : constant String := To_String (R.Kind_Str);
-      begin
-         if Is_Generic_Rec (R) then
-            return False;
-         end if;
-         if K = "a_procedure_body" then
-            if R.Has_Can_Be_Main then
-               return R.Can_Be_Main;
+         function Is_Generic_Rec (R : Idx_Record) return Boolean is
+            K : constant String := To_String (R.Kind_Str);
+         begin
+            if Is_Generic_Kind (K) then
+               return True;
             end if;
-            return True;
-         end if;
-         return K = "a_procedure_instance";
-      end Is_Main_Candidate;
+            if R.Is_Body and then not Is_Subunit_Kind (K) then
+               declare
+                  SK : constant Unbounded_String := Node_Key (To_String (R.Full_Name), False);
+               begin
+                  if Key_To_Idx.Contains (SK) then
+                     return Is_Generic_Kind
+                       (To_String (Recs.Element (Key_To_Idx.Element (SK)).Kind_Str));
+                  end if;
+               end;
+            end if;
+            return False;
+         end Is_Generic_Rec;
 
-      function Generic_Body_Or_Subunit_Newer
-        (GName   : String;
-         Ref_Seq : Natural) return Boolean
-      is
-         BK : constant Unbounded_String := Node_Key (GName, True);
-         Seen : Str_Sets.Set;
+         function Is_Main_Candidate (R : Idx_Record) return Boolean is
+            K : constant String := To_String (R.Kind_Str);
+         begin
+            if Is_Generic_Rec (R) then
+               return False;
+            end if;
+            if K = "a_procedure_body" then
+               if R.Has_Can_Be_Main then
+                  return R.Can_Be_Main;
+               end if;
+               return True;
+            end if;
+            return K = "a_procedure_instance";
+         end Is_Main_Candidate;
 
-         function Subunits_Newer (Idx : Positive) return Boolean is
+         function Generic_Body_Or_Subunit_Newer
+           (GName   : String;
+            Ref_Seq : Natural) return Boolean
+         is
+            BK   : constant Unbounded_String := Node_Key (GName, True);
+            Seen : Str_Sets.Set;
+
+            function Subunits_Newer (Idx : Positive) return Boolean is
+               R : constant Idx_Record := Recs.Element (Idx);
+            begin
+               for Sub_U of R.Req_Subunits loop
+                  if not Seen.Contains (Sub_U) then
+                     Seen.Include (Sub_U);
+                     declare
+                        SUK : constant Unbounded_String := Subunit_Key (To_String (Sub_U));
+                     begin
+                        if Key_To_Idx.Contains (SUK) then
+                           declare
+                              SIdx : constant Positive := Key_To_Idx.Element (SUK);
+                           begin
+                              if Recs.Element (SIdx).Gen_Seq > Ref_Seq
+                                or else Subunits_Newer (SIdx)
+                              then
+                                 return True;
+                              end if;
+                           end;
+                        end if;
+                     end;
+                  end if;
+               end loop;
+               return False;
+            end Subunits_Newer;
+         begin
+            if Key_To_Idx.Contains (BK) then
+               declare
+                  BIdx : constant Positive := Key_To_Idx.Element (BK);
+               begin
+                  if Recs.Element (BIdx).Gen_Seq > Ref_Seq then
+                     return True;
+                  end if;
+                  if Subunits_Newer (BIdx) then
+                     return True;
+                  end if;
+               end;
+            end if;
+            return False;
+         end Generic_Body_Or_Subunit_Newer;
+
+         function Generic_Chain_Newer
+           (GName    : String;
+            Ref_Seq  : Natural;
+            Seen_Gen : in out Str_Sets.Set) return Boolean
+         is
+            GU : constant Unbounded_String := To_Unbounded_String (To_Low (GName));
+            SK : constant Unbounded_String := Node_Key (GName, False);
+            BK : constant Unbounded_String := Node_Key (GName, True);
+         begin
+            if Is_Predefined_Unit (GName) or else Seen_Gen.Contains (GU) then
+               return False;
+            end if;
+            Seen_Gen.Include (GU);
+            -- Local generic body stub marker ("#<subunit_full_name>"): stale if the
+            -- subunit was compiled into the library after this instantiator unit.
+            if GName'Length > 1 and then GName (GName'First) = '#' then
+               declare
+                  SUK : constant Unbounded_String :=
+                    Subunit_Key (GName (GName'First + 1 .. GName'Last));
+               begin
+                  if Key_To_Idx.Contains (SUK)
+                    and then Recs.Element (Key_To_Idx.Element (SUK)).Gen_Seq > Ref_Seq
+                  then
+                     return True;
+                  end if;
+               end;
+               return False;
+            end if;
+            if Generic_Body_Or_Subunit_Newer (GName, Ref_Seq) then
+               return True;
+            end if;
+            if Key_To_Idx.Contains (SK) then
+               for Sub_G of Recs.Element (Key_To_Idx.Element (SK)).Inst_Units loop
+                  if Generic_Chain_Newer (To_String (Sub_G), Ref_Seq, Seen_Gen) then
+                     return True;
+                  end if;
+               end loop;
+            end if;
+            if Key_To_Idx.Contains (BK) then
+               for Sub_G of Recs.Element (Key_To_Idx.Element (BK)).Inst_Units loop
+                  if Generic_Chain_Newer (To_String (Sub_G), Ref_Seq, Seen_Gen) then
+                     return True;
+                  end if;
+               end loop;
+            end if;
+            return False;
+         end Generic_Chain_Newer;
+
+         Chosen_Main : Unbounded_String := To_Unbounded_String (To_Low (Main_Unit));
+         Main_Idx    : Natural := 0;
+
+         package Nat_Vecs is new Ada.Containers.Vectors (Positive, Positive);
+         Needed_Keys : Str_Sets.Set;
+         Worklist    : Nat_Vecs.Vector;
+
+         procedure Fail (Msg : String) is
+         begin
+            Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada95_bind: " & Msg);
+            Success := False;
+         end Fail;
+
+         procedure Enqueue_Idx (Idx : Positive) is
             R : constant Idx_Record := Recs.Element (Idx);
+            K : constant Unbounded_String := Rec_Key (R);
          begin
-            for Sub_U of R.Req_Subunits loop
-               if not Seen.Contains (Sub_U) then
-                  Seen.Include (Sub_U);
-                  declare
-                     SBK : constant Unbounded_String := Node_Key (To_String (Sub_U), True);
-                  begin
-                     if Key_To_Idx.Contains (SBK) then
-                        declare
-                           SIdx : constant Positive := Key_To_Idx.Element (SBK);
-                        begin
-                           if Recs.Element (SIdx).Gen_Seq > Ref_Seq
-                             or else Subunits_Newer (SIdx)
-                           then
-                              return True;
-                           end if;
-                        end;
-                     end if;
-                  end;
-               end if;
-            end loop;
-            return False;
-         end Subunits_Newer;
-      begin
-         if Key_To_Idx.Contains (BK) then
-            declare
-               BIdx : constant Positive := Key_To_Idx.Element (BK);
-            begin
-               if Recs.Element (BIdx).Gen_Seq > Ref_Seq then
-                  return True;
-               end if;
-               if Subunits_Newer (BIdx) then
-                  return True;
-               end if;
-            end;
-         end if;
-         return False;
-      end Generic_Body_Or_Subunit_Newer;
-
-      Chosen_Main : Unbounded_String := To_Unbounded_String (To_Low (Main_Unit));
-      Main_Idx    : Natural := 0;
-
-      package Nat_Vecs is new Ada.Containers.Vectors (Positive, Positive);
-      Needed_Keys : Str_Sets.Set;
-      Worklist    : Nat_Vecs.Vector;
-
-      procedure Fail (Msg : String) is
-      begin
-         Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada95_bind: " & Msg);
-         Success := False;
-      end Fail;
-
-      procedure Enqueue_Idx (Idx : Positive) is
-         R : constant Idx_Record := Recs.Element (Idx);
-         K : constant Unbounded_String := Node_Key (To_String (R.Full_Name), R.Is_Body);
-      begin
-         if not Needed_Keys.Contains (K) then
-            Needed_Keys.Include (K);
-            Worklist.Append (Idx);
-         end if;
-      end Enqueue_Idx;
-
-   begin
-      Success := False;
-      Load_Index (Lib_Dir, Recs);
-
-      if Recs.Is_Empty then
-         Fail ("no compiled units found in " & Idx_File_Path (Lib_Dir));
-         return;
-      end if;
-
-      for I in 1 .. Natural (Recs.Length) loop
-         declare
-            R : constant Idx_Record := Recs.Element (I);
-         begin
-            Key_To_Idx.Include (Node_Key (To_String (R.Full_Name), R.Is_Body), I);
-         end;
-      end loop;
-
-      -- Build Spec_Time map (RM 10.1.4(5)): track Recomp_Seq so only genuinely
-      -- recompiled supporters (not first-time compilations in any order) mark
-      -- earlier-compiled dependents obsolete.
-      for I in 1 .. Natural (Recs.Length) loop
-         declare
-            R : constant Idx_Record := Recs.Element (I);
-         begin
-            if not R.Is_Body then
-               Spec_Time.Include (R.Full_Name, R.Recomp_Seq);
-            elsif Is_Subp_Body_Kind (To_String (R.Kind_Str))
-              and then not Key_To_Idx.Contains (Node_Key (To_String (R.Full_Name), False))
-            then
-               Spec_Time.Include (R.Full_Name, R.Recomp_Seq);
+            if not Needed_Keys.Contains (K) then
+               Needed_Keys.Include (K);
+               Worklist.Append (Idx);
             end if;
-         end;
-      end loop;
+         end Enqueue_Idx;
 
-      -- Drop obsolete OPTIONAL package bodies (RM 10.1.4(5), ACVC ca3006c/d/e)
-      -- so stale optional bodies do not cause false errors or stale elaboration.
-      declare
-         Dropped : array (1 .. Natural (Recs.Length)) of Boolean := (others => False);
       begin
+         Success := False;
+         Load_Index (Lib_Dir, Recs);
+
+         if Recs.Is_Empty then
+            Fail ("no compiled units found in " & Idx_File_Path (Lib_Dir));
+            return;
+         end if;
+
          for I in 1 .. Natural (Recs.Length) loop
             declare
                R : constant Idx_Record := Recs.Element (I);
-               K : constant String := To_String (R.Kind_Str);
             begin
-               if R.Is_Body
-                 and then R.Gen_Seq > 0
-                 and then (K = "a_package_body" or else K = "a_generic_package_body")
+               Key_To_Idx.Include (Rec_Key (R), I);
+            end;
+         end loop;
+
+         -- Build Spec_Time map (RM 10.1.4(5)): track Recomp_Seq so only genuinely
+         -- recompiled supporters (not first-time compilations in any order) mark
+         -- earlier-compiled dependents obsolete.
+         for I in 1 .. Natural (Recs.Length) loop
+            declare
+               R : constant Idx_Record := Recs.Element (I);
+            begin
+               if not R.Is_Body then
+                  Spec_Time.Include (R.Full_Name, R.Recomp_Seq);
+               elsif Is_Subp_Body_Kind (To_String (R.Kind_Str))
+                 and then not Key_To_Idx.Contains (Node_Key (To_String (R.Full_Name), False))
                then
-                  declare
-                     SK : constant Unbounded_String := Node_Key (To_String (R.Full_Name), False);
-                  begin
-                     if Key_To_Idx.Contains (SK) then
-                        declare
-                           SP  : constant Idx_Record := Recs.Element (Key_To_Idx.Element (SK));
-                           Obs : Boolean := False;
-                        begin
-                           if not SP.Is_Body_Req and then not SP.Has_Elab_Body then
-                              if SP.Gen_Seq > R.Gen_Seq then
-                                 Obs := True;
+                  Spec_Time.Include (R.Full_Name, R.Recomp_Seq);
+               end if;
+            end;
+         end loop;
+
+         -- Drop obsolete OPTIONAL package bodies (RM 10.1.4(5), ACVC ca3006c/d/e)
+         -- so stale optional bodies do not cause false errors or stale elaboration.
+         declare
+            Dropped : array (1 .. Natural (Recs.Length)) of Boolean := (others => False);
+         begin
+            for I in 1 .. Natural (Recs.Length) loop
+               declare
+                  R : constant Idx_Record := Recs.Element (I);
+                  K : constant String := To_String (R.Kind_Str);
+               begin
+                  if R.Is_Body
+                    and then R.Gen_Seq > 0
+                    and then (K = "a_package_body" or else K = "a_generic_package_body")
+                  then
+                     declare
+                        SK : constant Unbounded_String := Node_Key (To_String (R.Full_Name), False);
+                     begin
+                        if Key_To_Idx.Contains (SK) then
+                           declare
+                              SP  : constant Idx_Record := Recs.Element (Key_To_Idx.Element (SK));
+                              Obs : Boolean := False;
+                           begin
+                              if not SP.Is_Body_Req and then not SP.Has_Elab_Body then
+                                 if SP.Gen_Seq > R.Gen_Seq then
+                                    Obs := True;
+                                 end if;
+                                 if not Obs then
+                                    for Sup_U of R.Supporters loop
+                                       if not Is_Predefined_Unit (To_String (Sup_U))
+                                         and then Spec_Time.Contains (Sup_U)
+                                         and then Spec_Time.Element (Sup_U) > R.Gen_Seq
+                                       then
+                                          Obs := True;
+                                          exit;
+                                       end if;
+                                    end loop;
+                                 end if;
+                                 if Obs then
+                                    Dropped (I) := True;
+                                    Key_To_Idx.Exclude (Node_Key (To_String (R.Full_Name), True));
+                                 end if;
                               end if;
-                              if not Obs then
-                                 for Sup_U of R.Supporters loop
-                                    if not Is_Predefined_Unit (To_String (Sup_U))
-                                      and then Spec_Time.Contains (Sup_U)
-                                      and then Spec_Time.Element (Sup_U) > R.Gen_Seq
+                           end;
+                        end if;
+                     end;
+                  end if;
+               end;
+            end loop;
+
+            -- Locate and validate main unit (RM 10.2(29))
+            if Length (Chosen_Main) = 0 then
+               for I in 1 .. Natural (Recs.Length) loop
+                  if not Dropped (I) and then Is_Main_Candidate (Recs.Element (I)) then
+                     Main_Idx    := I;
+                     Chosen_Main := Recs.Element (I).Full_Name;
+                  end if;
+               end loop;
+               if Main_Idx = 0 then
+                  Fail ("no main library procedure found in library");
+                  return;
+               end if;
+            else
+               declare
+                  BK : constant Unbounded_String := Node_Key (To_String (Chosen_Main), True);
+                  SK : constant Unbounded_String := Node_Key (To_String (Chosen_Main), False);
+               begin
+                  if Key_To_Idx.Contains (BK) then
+                     Main_Idx := Key_To_Idx.Element (BK);
+                  elsif Key_To_Idx.Contains (SK) then
+                     Main_Idx := Key_To_Idx.Element (SK);
+                  else
+                     Fail ("main unit '" & To_String (Chosen_Main) & "' not found in library");
+                     return;
+                  end if;
+                  if not Is_Main_Candidate (Recs.Element (Main_Idx)) then
+                     Fail ("'" & To_String (Chosen_Main) & "' is not a valid main library procedure");
+                     return;
+                  end if;
+               end;
+            end if;
+         end;
+
+         -- Compute transitive closure of needed units + validate missing/obsolete
+         -- bodies, subunits, and supporters (RM 10.1.4, 10.2)
+         Enqueue_Idx (Main_Idx);
+         declare
+            WPos : Positive := 1;
+         begin
+            while WPos <= Natural (Worklist.Length) loop
+               declare
+                  Idx      : constant Positive := Worklist.Element (WPos);
+                  R        : constant Idx_Record := Recs.Element (Idx);
+                  R_Is_Sub : constant Boolean := Is_Subunit_Kind (To_String (R.Kind_Str));
+               begin
+                  -- Link spec <-> body for library units (never across library unit / subunit boundary)
+                  if R_Is_Sub then
+                     null;
+                  elsif R.Is_Body then
+                     declare
+                        SK : constant Unbounded_String := Node_Key (To_String (R.Full_Name), False);
+                     begin
+                        if Key_To_Idx.Contains (SK) then
+                           declare
+                              SIdx : constant Positive := Key_To_Idx.Element (SK);
+                           begin
+                              if R.Gen_Seq > 0 and then Recs.Element (SIdx).Gen_Seq > R.Gen_Seq then
+                                 Fail ("obsolete body for unit '" & To_String (R.Full_Name) & "'");
+                                 return;
+                              end if;
+                              Enqueue_Idx (SIdx);
+                           end;
+                        end if;
+                     end;
+                  else
+                     -- If spec, pull in corresponding library body if present, or error if body required
+                     declare
+                        BK          : constant Unbounded_String := Node_Key (To_String (R.Full_Name), True);
+                        K           : constant String := To_String (R.Kind_Str);
+                        Body_Needed : constant Boolean :=
+                          R.Has_Elab_Body
+                          or else R.Is_Body_Req
+                          or else K = "a_generic_procedure"
+                          or else K = "a_generic_function"
+                          or else (R.Gen_Seq = 0 and then Is_Subp_Spec_Kind (K));
+                     begin
+                        if Key_To_Idx.Contains (BK) then
+                           declare
+                              BIdx : constant Positive := Key_To_Idx.Element (BK);
+                           begin
+                              if Recs.Element (BIdx).Gen_Seq > 0
+                                and then R.Gen_Seq > Recs.Element (BIdx).Gen_Seq
+                              then
+                                 Fail ("obsolete body for unit '" & To_String (R.Full_Name) & "'");
+                                 return;
+                              end if;
+                              Enqueue_Idx (BIdx);
+                           end;
+                        elsif Body_Needed then
+                           Fail ("missing body for unit '" & To_String (R.Full_Name) & "'");
+                           return;
+                        end if;
+                     end;
+                  end if;
+
+                  -- Validate and enqueue every required subunit declared via body_stub (RM 10.2(6))
+                  for Sub_U of R.Req_Subunits loop
+                     declare
+                        Sub_Name : constant String := To_String (Sub_U);
+                        Sub_UK   : constant Unbounded_String := Subunit_Key (Sub_Name);
+                     begin
+                        if not Key_To_Idx.Contains (Sub_UK) then
+                           Fail ("missing subunit '" & Sub_Name
+                                 & "' required by '" & To_String (R.Full_Name) & "'");
+                           return;
+                        else
+                           declare
+                              Sub_Idx : constant Positive := Key_To_Idx.Element (Sub_UK);
+                              Sub_R   : constant Idx_Record := Recs.Element (Sub_Idx);
+                           begin
+                              if Sub_R.Gen_Seq > 0 and then R.Gen_Seq > Sub_R.Gen_Seq then
+                                 Fail ("obsolete subunit '" & Sub_Name
+                                       & "' required by '" & To_String (R.Full_Name) & "'");
+                                 return;
+                              end if;
+                              Enqueue_Idx (Sub_Idx);
+                           end;
+                        end if;
+                     end;
+                  end loop;
+
+                  -- Pull in all non-predefined supporters and check supporter obsolescence (RM 10.1.4(5))
+                  for Sup_U of R.Supporters loop
+                     declare
+                        Sup : constant String := To_String (Sup_U);
+                     begin
+                        if not Is_Predefined_Unit (Sup) then
+                           declare
+                              SK : constant Unbounded_String := Node_Key (Sup, False);
+                              BK : constant Unbounded_String := Node_Key (Sup, True);
+                              UK : constant Unbounded_String := Subunit_Key (Sup);
+                              Is_Sub_Anc : constant Boolean :=
+                                R_Is_Sub and then Has_Prefix (To_String (R.Full_Name), Sup & ".");
+                           begin
+                              if Is_Sub_Anc then
+                                 if Key_To_Idx.Contains (UK) then
+                                    Enqueue_Idx (Key_To_Idx.Element (UK));
+                                 elsif Key_To_Idx.Contains (BK) then
+                                    Enqueue_Idx (Key_To_Idx.Element (BK));
+                                 elsif Key_To_Idx.Contains (SK) then
+                                    Enqueue_Idx (Key_To_Idx.Element (SK));
+                                 else
+                                    Fail ("missing supporter unit '" & Sup & "' required by '" &
+                                          To_String (R.Full_Name) & "'");
+                                    return;
+                                 end if;
+                              elsif Key_To_Idx.Contains (SK) then
+                                 Enqueue_Idx (Key_To_Idx.Element (SK));
+                                 if Key_To_Idx.Contains (BK) then
+                                    Enqueue_Idx (Key_To_Idx.Element (BK));
+                                 end if;
+                              elsif Key_To_Idx.Contains (BK) then
+                                 Enqueue_Idx (Key_To_Idx.Element (BK));
+                              else
+                                 Fail ("missing supporter unit '" & Sup & "' required by '" &
+                                       To_String (R.Full_Name) & "'");
+                                 return;
+                              end if;
+
+                              if R.Gen_Seq > 0 then
+                                 if Spec_Time.Contains (Sup_U)
+                                   and then Spec_Time.Element (Sup_U) > R.Gen_Seq
+                                 then
+                                    Fail ("obsolete unit '" & To_String (R.Full_Name)
+                                          & "' (supporter '" & Sup & "' was recompiled)");
+                                    return;
+                                 end if;
+                                 if Is_Sub_Anc then
+                                    if Key_To_Idx.Contains (UK)
+                                      and then Recs.Element (Key_To_Idx.Element (UK)).Gen_Seq > R.Gen_Seq
                                     then
-                                       Obs := True;
-                                       exit;
+                                       Fail ("obsolete subunit '" & To_String (R.Full_Name)
+                                             & "' (parent '" & Sup & "' was recompiled)");
+                                       return;
+                                    elsif Key_To_Idx.Contains (BK)
+                                      and then Recs.Element (Key_To_Idx.Element (BK)).Gen_Seq > R.Gen_Seq
+                                    then
+                                       Fail ("obsolete subunit '" & To_String (R.Full_Name)
+                                             & "' (parent '" & Sup & "' was recompiled)");
+                                       return;
                                     end if;
-                                 end loop;
+                                 end if;
                               end if;
-                              if not Obs then
-                                 for Inst_U of R.Inst_Units loop
-                                    if Generic_Body_Or_Subunit_Newer (To_String (Inst_U), R.Gen_Seq) then
-                                       Obs := True;
-                                       exit;
-                                    end if;
-                                 end loop;
+                           end;
+                        end if;
+                     end;
+                  end loop;
+
+                  -- Legacy UNITS.IDX fallback (Gen_Seq = 0): pull in subunits by name prefix
+                  if R.Gen_Seq = 0 then
+                     declare
+                        Pfx : constant String := To_String (R.Full_Name) & ".";
+                     begin
+                        for J in 1 .. Natural (Recs.Length) loop
+                           declare
+                              RJ : constant Idx_Record := Recs.Element (J);
+                           begin
+                              if Has_Prefix (To_String (RJ.Full_Name), Pfx)
+                                and then Is_Subunit_Kind (To_String (RJ.Kind_Str))
+                              then
+                                 Enqueue_Idx (J);
                               end if;
-                              if Obs then
-                                 Dropped (I) := True;
-                                 Key_To_Idx.Exclude (Node_Key (To_String (R.Full_Name), True));
-                              end if;
-                           end if;
-                        end;
+                           end;
+                        end loop;
+                     end;
+                  end if;
+               end;
+               WPos := WPos + 1;
+            end loop;
+         end;
+
+         -- RM 10.2(19): A partition shall not contain two different compilation
+         -- units with the same expanded name (e.g., a child library unit and a
+         -- subunit of its parent with the same expanded name).
+         for Idx of Worklist loop
+            declare
+               R : constant Idx_Record := Recs.Element (Idx);
+            begin
+               if Is_Subunit_Kind (To_String (R.Kind_Str)) then
+                  declare
+                     SN : constant String := To_String (R.Full_Name);
+                  begin
+                     if Needed_Keys.Contains (Node_Key (SN, False))
+                       or else Needed_Keys.Contains (Node_Key (SN, True))
+                     then
+                        Fail ("partition contains two units with the same expanded name '"
+                              & SN & "' (RM 10.2(19))");
+                        return;
                      end if;
                   end;
                end if;
             end;
          end loop;
 
-         -- Locate and validate main unit (RM 10.2(29))
-         if Length (Chosen_Main) = 0 then
-            for I in 1 .. Natural (Recs.Length) loop
-               if not Dropped (I) and then Is_Main_Candidate (Recs.Element (I)) then
-                  Main_Idx    := I;
-                  Chosen_Main := Recs.Element (I).Full_Name;
+         -- RM 10.1.4(10) / AI-00077: Replacing a generic body (without replacing
+         -- its spec or invalidating its subunits) is legal and must take effect
+         -- in instantiations without requiring manual recompilation. Recompile
+         -- any affected instantiator source files cleanly before binding.
+         declare
+            Stale_Files : Str_Sets.Set;
+            File_Min_Seq : Seq_Maps.Map;
+
+            procedure Mark_File (Src : Unbounded_String; Seq : Natural) is
+            begin
+               if Length (Src) = 0 then
+                  return;
                end if;
+               if not Stale_Files.Contains (Src) then
+                  Stale_Files.Include (Src);
+                  File_Min_Seq.Include (Src, Seq);
+               elsif Seq < File_Min_Seq.Element (Src) then
+                  File_Min_Seq.Replace (Src, Seq);
+               end if;
+            end Mark_File;
+         begin
+            for Idx of Worklist loop
+               declare
+                  R : constant Idx_Record := Recs.Element (Idx);
+               begin
+                  if R.Gen_Seq > 0 then
+                     for Inst_U of R.Inst_Units loop
+                        declare
+                           Seen_G : Str_Sets.Set;
+                        begin
+                           if Generic_Chain_Newer (To_String (Inst_U), R.Gen_Seq, Seen_G) then
+                              Mark_File (R.Source_File, R.Gen_Seq);
+                              exit;
+                           end if;
+                        end;
+                     end loop;
+                  end if;
+               end;
             end loop;
-            if Main_Idx = 0 then
-               Fail ("no main library procedure found in library");
-               return;
-            end if;
-         else
-            declare
-               BK : constant Unbounded_String := Node_Key (To_String (Chosen_Main), True);
-               SK : constant Unbounded_String := Node_Key (To_String (Chosen_Main), False);
-            begin
-               if Key_To_Idx.Contains (BK) then
-                  Main_Idx := Key_To_Idx.Element (BK);
-               elsif Key_To_Idx.Contains (SK) then
-                  Main_Idx := Key_To_Idx.Element (SK);
-               else
-                  Fail ("main unit '" & To_String (Chosen_Main) & "' not found in library");
+
+            if not Stale_Files.Is_Empty then
+               if not Allow_Recompile then
+                  Fail ("stale generic instantiation remained after automatic recompilation");
                   return;
                end if;
-               if not Is_Main_Candidate (Recs.Element (Main_Idx)) then
-                  Fail ("'" & To_String (Chosen_Main) & "' is not a valid main library procedure");
-                  return;
-               end if;
-            end;
-         end if;
-      end;
 
-      -- Compute transitive closure of needed units + validate missing/obsolete
-      -- bodies, subunits, supporters, and generic instantiations (RM 10.1.4, 10.2)
-      Enqueue_Idx (Main_Idx);
-      declare
-         WPos : Positive := 1;
-      begin
-         while WPos <= Natural (Worklist.Length) loop
-            declare
-               Idx : constant Positive := Worklist.Element (WPos);
-               R   : constant Idx_Record := Recs.Element (Idx);
-            begin
-               -- If body, ensure corresponding spec (if any) is included and newer-body consistent
-               if R.Is_Body then
-                  declare
-                     SK : constant Unbounded_String := Node_Key (To_String (R.Full_Name), False);
-                  begin
-                     if Key_To_Idx.Contains (SK) then
-                        declare
-                           SIdx : constant Positive := Key_To_Idx.Element (SK);
-                        begin
-                           if R.Gen_Seq > 0 and then Recs.Element (SIdx).Gen_Seq > R.Gen_Seq then
-                              Fail ("obsolete body for unit '" & To_String (R.Full_Name) & "'");
-                              return;
-                           end if;
-                           Enqueue_Idx (SIdx);
-                        end;
-                     end if;
-                  end;
-               else
-                  -- If spec, pull in corresponding body if present, or error if body required
-                  declare
-                     BK          : constant Unbounded_String := Node_Key (To_String (R.Full_Name), True);
-                     K           : constant String := To_String (R.Kind_Str);
-                     Body_Needed : constant Boolean :=
-                       R.Has_Elab_Body
-                       or else R.Is_Body_Req
-                       or else K = "a_generic_procedure"
-                       or else K = "a_generic_function"
-                       or else (R.Gen_Seq = 0 and then Is_Subp_Spec_Kind (K));
-                  begin
-                     if Key_To_Idx.Contains (BK) then
-                        declare
-                           BIdx : constant Positive := Key_To_Idx.Element (BK);
-                        begin
-                           if Recs.Element (BIdx).Gen_Seq > 0
-                             and then R.Gen_Seq > Recs.Element (BIdx).Gen_Seq
-                           then
-                              Fail ("obsolete body for unit '" & To_String (R.Full_Name) & "'");
-                              return;
-                           end if;
-                           Enqueue_Idx (BIdx);
-                        end;
-                     elsif Body_Needed then
-                        Fail ("missing body for unit '" & To_String (R.Full_Name) & "'");
-                        return;
-                     end if;
-                  end;
-               end if;
-
-               -- Validate and enqueue every required subunit declared via body_stub (RM 10.2(6))
-               for Sub_U of R.Req_Subunits loop
-                  declare
-                     Sub_Name : constant String := To_String (Sub_U);
-                     Sub_BK   : constant Unbounded_String := Node_Key (Sub_Name, True);
-                  begin
-                     if not Key_To_Idx.Contains (Sub_BK) then
-                        Fail ("missing subunit '" & Sub_Name
-                              & "' required by '" & To_String (R.Full_Name) & "'");
-                        return;
-                     else
-                        declare
-                           Sub_Idx : constant Positive := Key_To_Idx.Element (Sub_BK);
-                           Sub_R   : constant Idx_Record := Recs.Element (Sub_Idx);
-                        begin
-                           if Sub_R.Gen_Seq > 0 and then R.Gen_Seq > Sub_R.Gen_Seq then
-                              Fail ("obsolete subunit '" & Sub_Name
-                                    & "' required by '" & To_String (R.Full_Name) & "'");
-                              return;
-                           end if;
-                           Enqueue_Idx (Sub_Idx);
-                        end;
-                     end if;
-                  end;
-               end loop;
-
-               -- Pull in all non-predefined supporters and check supporter obsolescence (RM 10.1.4(5))
-               for Sup_U of R.Supporters loop
-                  declare
-                     Sup : constant String := To_String (Sup_U);
-                  begin
-                     if not Is_Predefined_Unit (Sup) then
-                        declare
-                           SK : constant Unbounded_String := Node_Key (Sup, False);
-                           BK : constant Unbounded_String := Node_Key (Sup, True);
-                        begin
-                           if Key_To_Idx.Contains (SK) then
-                              Enqueue_Idx (Key_To_Idx.Element (SK));
-                              if Key_To_Idx.Contains (BK) then
-                                 Enqueue_Idx (Key_To_Idx.Element (BK));
-                              end if;
-                           elsif Key_To_Idx.Contains (BK) then
-                              Enqueue_Idx (Key_To_Idx.Element (BK));
-                           else
-                              Fail ("missing supporter unit '" & Sup & "' required by '" &
-                                    To_String (R.Full_Name) & "'");
-                              return;
-                           end if;
-
-                           if R.Gen_Seq > 0 then
-                              if Spec_Time.Contains (Sup_U)
-                                and then Spec_Time.Element (Sup_U) > R.Gen_Seq
-                              then
-                                 Fail ("obsolete unit '" & To_String (R.Full_Name)
-                                       & "' (supporter '" & Sup & "' was recompiled)");
-                                 return;
-                              end if;
-                              if Is_Subunit_Kind (To_String (R.Kind_Str))
-                                and then Has_Prefix (To_String (R.Full_Name), Sup & ".")
-                                and then Key_To_Idx.Contains (BK)
-                                and then Recs.Element (Key_To_Idx.Element (BK)).Gen_Seq > R.Gen_Seq
-                              then
-                                 Fail ("obsolete subunit '" & To_String (R.Full_Name)
-                                       & "' (parent '" & Sup & "' was recompiled)");
-                                 return;
-                              end if;
-                           end if;
-                        end;
-                     end if;
-                  end;
-               end loop;
-
-               -- Check obsolescence against instantiated generic bodies / generic subunits
-               if R.Gen_Seq > 0 then
-                  for Inst_U of R.Inst_Units loop
+               -- Close over Worklist units depending on specs in Stale_Files so
+               -- recompiling a multi-unit source file does not orphan dependents.
+               declare
+                  Changed : Boolean := True;
+               begin
+                  while Changed loop
+                     Changed := False;
                      declare
-                        GName : constant String := To_String (Inst_U);
+                        Recomp_Specs : Str_Sets.Set;
                      begin
-                        if not Is_Predefined_Unit (GName)
-                          and then Generic_Body_Or_Subunit_Newer (GName, R.Gen_Seq)
-                        then
-                           Fail ("obsolete unit '" & To_String (R.Full_Name)
-                                 & "' (instantiated generic '" & GName & "' was recompiled)");
+                        for Idx of Worklist loop
+                           declare
+                              R : constant Idx_Record := Recs.Element (Idx);
+                           begin
+                              if Stale_Files.Contains (R.Source_File) then
+                                 if not R.Is_Body
+                                   or else (Is_Subp_Body_Kind (To_String (R.Kind_Str))
+                                            and then not Key_To_Idx.Contains
+                                              (Node_Key (To_String (R.Full_Name), False)))
+                                 then
+                                    Recomp_Specs.Include (R.Full_Name);
+                                 end if;
+                                 -- Recompiling a parent body/subprogram requires recompiling
+                                 -- its subunits afterward so they do not become obsolete.
+                                 for Sub_U of R.Req_Subunits loop
+                                    declare
+                                       SUK : constant Unbounded_String :=
+                                         Subunit_Key (To_String (Sub_U));
+                                    begin
+                                       if Key_To_Idx.Contains (SUK) then
+                                          declare
+                                             Sub_R : constant Idx_Record :=
+                                               Recs.Element (Key_To_Idx.Element (SUK));
+                                          begin
+                                             if Length (Sub_R.Source_File) > 0
+                                               and then not Stale_Files.Contains (Sub_R.Source_File)
+                                             then
+                                                Mark_File (Sub_R.Source_File, Sub_R.Gen_Seq);
+                                                Changed := True;
+                                             end if;
+                                          end;
+                                       end if;
+                                    end;
+                                 end loop;
+                              end if;
+                           end;
+                        end loop;
+
+                        for Idx of Worklist loop
+                           declare
+                              R : constant Idx_Record := Recs.Element (Idx);
+                           begin
+                              if Length (R.Source_File) > 0
+                                and then not Stale_Files.Contains (R.Source_File)
+                              then
+                                 for Sup_U of R.Supporters loop
+                                    if Recomp_Specs.Contains (Sup_U) then
+                                       Mark_File (R.Source_File, R.Gen_Seq);
+                                       Changed := True;
+                                       exit;
+                                    end if;
+                                 end loop;
+                              end if;
+                           end;
+                        end loop;
+                     end;
+                  end loop;
+               end;
+
+               declare
+                  Driver  : constant String := Resolve_Driver_Path;
+                  Ordered : Str_Vecs.Vector;
+               begin
+                  if Driver'Length = 0 then
+                     Fail ("cannot locate ada95-pir driver to recompile stale generic instantiation");
+                     return;
+                  end if;
+
+                  for SF of Stale_Files loop
+                     if Ada.Directories.Exists (To_String (SF)) then
+                        Ordered.Append (SF);
+                     end if;
+                  end loop;
+
+                  -- Insertion-sort stale files by earliest Gen_Seq so dependency order is preserved
+                  for I in 2 .. Natural (Ordered.Length) loop
+                     declare
+                        Key_F : constant Unbounded_String := Ordered.Element (I);
+                        Key_S : constant Natural := File_Min_Seq.Element (Key_F);
+                        J     : Natural := I - 1;
+                     begin
+                        while J >= 1 and then File_Min_Seq.Element (Ordered.Element (J)) > Key_S loop
+                           Ordered.Replace_Element (J + 1, Ordered.Element (J));
+                           J := J - 1;
+                        end loop;
+                        Ordered.Replace_Element (J + 1, Key_F);
+                     end;
+                  end loop;
+
+                  for SF of Ordered loop
+                     declare
+                        A1 : aliased String := "-L";
+                        A2 : aliased String := Lib_Dir;
+                        A3 : aliased String := "--target=" & Target_Triple;
+                        A4 : aliased String := "-c";
+                        A5 : aliased String := To_String (SF);
+                        Args : constant GNAT.OS_Lib.Argument_List :=
+                          (A1'Unchecked_Access,
+                           A2'Unchecked_Access,
+                           A3'Unchecked_Access,
+                           A4'Unchecked_Access,
+                           A5'Unchecked_Access);
+                        RC : constant Integer := GNAT.OS_Lib.Spawn (Driver, Args);
+                     begin
+                        if RC /= 0 then
+                           Fail ("failed to recompile '" & To_String (SF)
+                                 & "' after generic body update");
                            return;
                         end if;
                      end;
                   end loop;
-               end if;
+               end;
 
-               -- Legacy UNITS.IDX fallback (Gen_Seq = 0): pull in subunits by name prefix
-               if R.Gen_Seq = 0 then
-                  declare
-                     Pfx : constant String := To_String (R.Full_Name) & ".";
-                  begin
-                     for J in 1 .. Natural (Recs.Length) loop
-                        declare
-                           RJ : constant Idx_Record := Recs.Element (J);
-                        begin
-                           if Has_Prefix (To_String (RJ.Full_Name), Pfx)
-                             and then Ada.Strings.Fixed.Index (To_String (RJ.Kind_Str), "subunit") > 0
-                           then
-                              Enqueue_Idx (J);
-                           end if;
-                        end;
-                     end loop;
-                  end;
-               end if;
-            end;
-            WPos := WPos + 1;
-         end loop;
-      end;
+               Bind_Library_Internal (Allow_Recompile => False);
+               return;
+            end if;
+         end;
 
       -- Propagate subunit Elaborate/Elaborate_All/non-ancestor Supporters onto their
       -- owning library unit body (RM 10.2(9)): subunits elaborate at the place of
@@ -1329,8 +1675,8 @@ package body A95_Lib is
 
             Colors (Idx) := Gray;
 
-            -- Spec must elaborate before its own body
-            if R.Is_Body then
+            -- Spec must elaborate before its own body (library units only)
+            if R.Is_Body and then not Is_Subunit_Kind (To_String (R.Kind_Str)) then
                declare
                   SK : constant Unbounded_String := Node_Key (To_String (R.Full_Name), False);
                begin
@@ -1351,9 +1697,16 @@ package body A95_Lib is
                begin
                   if Dot > SN'First then
                      declare
-                        PBK : constant Unbounded_String := Node_Key (SN (SN'First .. Dot - 1), True);
+                        PName : constant String := SN (SN'First .. Dot - 1);
+                        PUK   : constant Unbounded_String := Subunit_Key (PName);
+                        PBK   : constant Unbounded_String := Node_Key (PName, True);
                      begin
-                        if Key_To_Idx.Contains (PBK) and then Key_To_Idx.Element (PBK) /= Idx then
+                        if Key_To_Idx.Contains (PUK) and then Key_To_Idx.Element (PUK) /= Idx then
+                           Visit (Key_To_Idx.Element (PUK));
+                           if Cycle then
+                              return;
+                           end if;
+                        elsif Key_To_Idx.Contains (PBK) and then Key_To_Idx.Element (PBK) /= Idx then
                            Visit (Key_To_Idx.Element (PBK));
                            if Cycle then
                               return;
@@ -1563,7 +1916,10 @@ package body A95_Lib is
          end if;
       end;
 
-      Success := True;
+         Success := True;
+      end Bind_Library_Internal;
+   begin
+      Bind_Library_Internal (Allow_Recompile => True);
    end Bind_Library;
 
 end A95_Lib;
