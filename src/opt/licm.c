@@ -1696,15 +1696,23 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
             free(alias);
 
             /* Case B: if no other load in lp may alias ptr AND exit is unique and all exits
-             * happen from header (where acc_v holds the latest value) or after st, sink store! */
+             * happen from header (where acc_v holds the pre-store value if sb != header, or
+             * the post-store operand holds the latest value if sb == header), sink store! */
             if (can_sink_this) {
-                bool exit_val_is_acc = true;
+                bool exit_val_known = true;
                 for (uint32_t pi = 0u; pi < cfg->preds[unique_exit].len; ++pi) {
                     PirBlockId ep = cfg->preds[unique_exit].data[pi];
-                    if (ep != lp->header) { exit_val_is_acc = false; break; }
+                    if (ep != lp->header) { exit_val_known = false; break; }
                 }
-                if (exit_val_is_acc) {
-                    /* Remove st_id from sb and insert store(acc_v, ptr) at start of unique_exit. */
+                if (exit_val_known) {
+                    /* Re-read stored operand after pir_fn_apply_val_alias in case it referenced
+                     * a replaced load. If the store lives in lp->header, it executes BEFORE
+                     * the header's exit branch, so unique_exit must receive the stored value
+                     * rather than the pre-store header parameter acc_v. */
+                    PirOperand exit_val = (sb == lp->header)
+                                        ? fn->insts.data[st_id].operands[0]
+                                        : pir_op_val(acc_v, sty);
+                    /* Remove st_id from sb and insert store(exit_val, ptr) at start of unique_exit. */
                     PirBlock *sblk_mut = &fn->blocks.data[sb];
                     for (uint32_t k = 0u; k < sblk_mut->insts.len; ++k) {
                         if (sblk_mut->insts.data[k] == st_id) {
@@ -1716,7 +1724,7 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
                     exit_st.align         = salign;
                     exit_st.operand_count = 2u;
                     exit_st.operands      = pir_alloc_ops(mod, 2u);
-                    exit_st.operands[0]   = pir_op_val(acc_v, sty);
+                    exit_st.operands[0]   = exit_val;
                     exit_st.operands[1]   = ptr;
                     licm_insert_at(fn, unique_exit, 0u, exit_st);
                 }

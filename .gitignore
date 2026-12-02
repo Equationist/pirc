@@ -35,6 +35,10 @@ a.out
 /frontends/zig-pir/.zig-cache/
 /frontends/zig-pir/zig-out/
 
+# Frontends: blaise-pir build outputs & fetched upstream Blaise
+/frontends/blaise-pir/bin/
+/frontends/blaise-pir/build/
+
 # Frontends: diana (vendored) build outputs
 /frontends/diana/bin/
 /frontends/diana/obj/

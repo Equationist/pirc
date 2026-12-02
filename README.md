@@ -13,7 +13,9 @@
 - **Frontends:**
   - `frontends/slimcc-pir/`: PIR HIR C frontend adapted from [`slimcc`](https://github.com/fuhsnn/slimcc) with 3-stage self-hosting bootstrap support.
   - `frontends/ada83-pir/`: Ada 83 → DIANA → PIR frontend (`diana2pir` + C99 runtime) using the vendored [`diana`](https://github.com/reznikmm/diana) Ada 83 frontend in `frontends/diana/`.
+  - `frontends/ada95-pir/`: Clean-room Ada 95 (ISO/IEC 8652:1995) → ASIS 2.0 (ISO/IEC 15291:1999) → PIR frontend (`ada95c`, `ada95_bind`, `ada95-pir` driver, predefined RTL specs, and pure-Ada 95 + PIR PAL runtime).
   - `frontends/zig-pir/`: Zero-upstream-edits Zig AIR → PIR backend (`zig-pir`) linking directly against an unmodified upstream Zig compiler frontend.
+  - `frontends/blaise-pir/`: Zero-upstream-edits Blaise `ICodeGen` → PIR backend (`blaise-pir`) linking directly against an unmodified, self-hosted upstream [Blaise](https://github.com/graemeg/blaise) compiler frontend.
 
 ## Quick Start
 
@@ -35,9 +37,17 @@ make bootstrap
 make ada83-pir
 make test-ada83
 
+# Build Ada 95 -> ASIS 2.0 -> PIR frontend and run Ada 95 conformance tests (requires GNAT/gprbuild)
+make ada95-pir
+make test-ada95
+
 # Build Zig AIR -> PIR backend and run Zig tests (syncs read-only with upstream Zig)
 make zig-pir
 make test-zig
+
+# Bootstrap Blaise, build Blaise ICodeGen -> PIR backend, and run differential tests
+make blaise-pir
+make test-blaise
 ```
 
 ## Repository Layout
@@ -49,8 +59,10 @@ make test-zig
 - `runtime/` — Minimal native shadow-stack exception runtime (`pir_rt.c`)
 - `frontends/slimcc-pir/` — C → PIR frontend (adapted from `slimcc`)
 - `frontends/ada83-pir/` — Ada 83 → PIR frontend (`diana2pir`) and runtime
+- `frontends/ada95-pir/` — Ada 95 → ASIS 2.0 → PIR frontend (`ada95c`, `ada95_bind`, `ada95-pir`), RTL specs, and pure-Ada 95 runtime
 - `frontends/diana/` — Vendored upstream DIANA Ada 83 frontend
 - `frontends/zig-pir/` — Zero-upstream-edits Zig AIR → PIR backend (`zig-pir`)
+- `frontends/blaise-pir/` — Zero-upstream-edits Blaise `ICodeGen` → PIR backend (`blaise-pir`) and portable C99/PIR runtime
 - `tests/` — Unit, round-trip, negative verifier, interpreter, lowering, optimization, C ABI conformance, bootstrap, Ada 83, and benchmark suites
 
 ## Licensing
