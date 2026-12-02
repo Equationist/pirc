@@ -422,3 +422,5 @@ void exit(int code) {
 void abort(void) {
     _pir_ppc32_exit(132);
 }
+
+#include "pir_rt_math_a16.h"

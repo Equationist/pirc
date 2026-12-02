@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include "ir/ir.h"
+#include "target/target.h"
 
 #define PIR_ABI_MAX_REGS 8u
 
@@ -66,6 +67,23 @@ bool     pir_abi_is_pad_only_agg(const PirModule *mod, PirType ty);
 uint32_t pir_abi_natural_align(const PirModule *mod, const PirTargetSpec *target, PirType ty);
 void     pir_abi_vec_param_regs(const PirTargetSpec *target, PirVecType vt,
                                 uint32_t *out_gp, uint32_t *out_fp);
+
+typedef struct {
+    PirType  base_ty;
+    uint32_t count;
+    uint64_t offsets[PIR_ABI_MAX_REGS];
+} PirAbiHfaInfo;
+
+bool     pir_abi_walk_hfa(const PirModule *mod, const PirTargetSpec *target,
+                          PirType agg_ty, uint32_t max_elems,
+                          bool allow_vec, bool allow_union, bool reject_packed,
+                          PirAbiHfaInfo *out);
+
+/* Shared 16-bit MCU ABI classifier (MSP430, PIC18/PIC16, i8051) */
+bool     pir_abi_mcu16_param(const PirModule *mod, const PirTargetSpec *target,
+                             const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out);
+bool     pir_abi_mcu16_retbuf(const PirModule *mod, const PirTargetSpec *target,
+                              PirType agg_ty, PirAbiArgInfo *out);
 
 /* Classify a C ABI parameter (normal, byval, or i128) and update reg state. */
 bool pir_abi_classify_param(const PirModule *mod, const PirTargetSpec *target,

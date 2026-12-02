@@ -1291,12 +1291,14 @@ static void plan_call_args(const PirTargetSpec *target,
             continue;
         }
 
-        if (is_win64 && is_va_arg) {
-            /* Windows ARM64: ALL variadic arguments (including floats) pass in GP x0..x7 then 8B stack slots. */
+        if (is_win64 && is_variadic) {
+            /* Windows ARM64: ALL parameters of variadic functions (both fixed and variadic,
+             * including floats/vectors) pass in GP x0..x7 then 8B stack slots; no v0..v7. */
             if (gp < 8u && mb <= 8u) {
                 locs[i].is_reg = true;
                 locs[i].preg   = A64_GP(gp++);
             } else {
+                gp = 8u; /* Once spilled to stack, keep all subsequent args contiguous on stack */
                 uint64_t al = 8u;
                 uint64_t sz = (mb > 8u) ? pir_frame_align_up_u64(mb, 8u) : 8u;
                 st_off = pir_frame_align_up_u64(st_off, al);
@@ -1355,8 +1357,10 @@ static void emit_call_inst(ISelCtx *c, const PirInst *inst, uint32_t loc) {
 
     c->mf->has_calls = true;
 
-    /* Native compiler-rt adapter for 5-arg (__out, alo, ahi, blo, bhi) __pir_*ti3 -> host __*ti3 */
-    const char *host_ti3 = (!is_ind && inst->operands[0].kind == PIR_OPER_SYM)
+    /* Native compiler-rt adapter for 5-arg (__out, alo, ahi, blo, bhi) __pir_*ti3 -> host __*ti3.
+     * On Windows ARM64 (MSVC), compiler-rt __*ti3 helpers do not exist; use standard 5-arg PIR libcall. */
+    const char *host_ti3 = (c->target->os != PIR_OS_WINDOWS && !is_ind &&
+                            inst->operands[0].kind == PIR_OPER_SYM)
                            ? ti3_host_libcall(inst->operands[0].u.sym.name) : NULL;
     if (host_ti3 != NULL && nargs == 5u &&
         inst->results[0] == PIR_INVALID_ID) {
@@ -3781,7 +3785,7 @@ bool pir_arm64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
             }
             uint64_t in_stack = 0u;
             uint32_t gp_used = 0u, fp_used = 0u;
-            plan_call_args(target, ptys, paligns, n_in, false, n_in,
+            plan_call_args(target, ptys, paligns, n_in, out_mf->is_variadic, n_in,
                            plocs, &in_stack, &gp_used, &fp_used);
             out_mf->va_fixed_gp          = gp_used;
             out_mf->va_fixed_fp          = fp_used;
@@ -3792,9 +3796,17 @@ bool pir_arm64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
                 PirValueId pv = fn->params[i + p_skip].val_id;
                 if (pv == PIR_INVALID_ID || !plocs[i].is_reg) continue;
                 MVReg dst = ctx.val_vreg[pv];
-                out_mf->vregs.data[dst].hint_preg = plocs[i].preg;
-                emit(&ctx, minst_make_2(MI_COPY, pir_type_vreg_bytes(ptys[i]), entry_loc,
-                    mop_vreg_def(dst), mop_preg_use(plocs[i].preg)));
+                bool dst_is_fp = (pir_type_rclass(ptys[i]) == MREG_CLASS_FP);
+                bool src_is_fp = a64_is_fp_preg(plocs[i].preg);
+                uint8_t w = pir_type_vreg_bytes(ptys[i]);
+                if (dst_is_fp && !src_is_fp) {
+                    emit(&ctx, minst_make_2(MI_A64_FMOV_G2F, w, entry_loc,
+                        mop_vreg_def(dst), mop_preg_use(plocs[i].preg)));
+                } else {
+                    out_mf->vregs.data[dst].hint_preg = plocs[i].preg;
+                    emit(&ctx, minst_make_2(MI_COPY, w, entry_loc,
+                        mop_vreg_def(dst), mop_preg_use(plocs[i].preg)));
+                }
             }
             for (uint32_t i = 0u; i < n_in; ++i) {
                 PirValueId pv = fn->params[i + p_skip].val_id;

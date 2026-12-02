@@ -325,18 +325,17 @@ uint64_t pir_isel_compute_multi_ret_offsets(const PirCabiRetInfo *cr,
  * ========================================================================= */
 
 bool pir_isel_is_pure_dce_op(const PirInst *inst) {
+    if (pir_isel_inst_can_trap(inst)) return false;
     switch ((unsigned)inst->op) {
         case PIR_OP_TRUNC:
         case PIR_OP_ZEXT:
         case PIR_OP_SEXT:
         case PIR_OP_PTR_ADD:
-            return true;
         case PIR_OP_SHL:
-            return (inst->flags & (PIR_FLAG_TRAP | PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) == 0u;
         case PIR_OP_ADD:
         case PIR_OP_SUB:
         case PIR_OP_MUL:
-            return (inst->flags & (PIR_FLAG_TRAP | PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) == 0u;
+            return true;
         default:
             return false;
     }
@@ -1057,5 +1056,591 @@ void pir_a64_emit_mov_imm(MInstVec *out, MOperand dst_def, MOperand dst_defuse,
             k.aux_width = (uint8_t)(i * 16u);
             PIR_VEC_PUSH(out, k);
         }
+    }
+}
+
+/* =========================================================================
+ * Shared 32-bit Pre-RA MIR Counted-Loop Strength Reduction (RV32/MIPS32/SPARC32)
+ * ========================================================================= */
+
+static bool lsr32_is_branch_op(const PirMirLsr32Ops *ops, MOpcode op) {
+    if (op == ops->op_j || op == ops->op_bcc) return true;
+    if (ops->op_bci   != MI_NOP && op == ops->op_bci)   return true;
+    if (ops->op_br_z  != MI_NOP && op == ops->op_br_z)  return true;
+    if (ops->op_br_nz != MI_NOP && op == ops->op_br_nz) return true;
+    return false;
+}
+
+static bool lsr32_mblk_is_copy_tramp(const MBlock *blk, MOpcode op_j, uint32_t target_blk) {
+    if (blk->insts.len == 0u) return false;
+    const MInst *last = &blk->insts.data[blk->insts.len - 1u];
+    if (last->op != op_j || last->op_count < 1u ||
+        last->ops[0].kind != MOP_BLOCK || last->ops[0].u.block_id != target_blk) {
+        return false;
+    }
+    for (uint32_t i = 0u; i + 1u < blk->insts.len; ++i) {
+        MOpcode op = blk->insts.data[i].op;
+        if (op != MI_PCOPY && op != MI_COPY && op != MI_NOP) return false;
+    }
+    return true;
+}
+
+static bool lsr32_vreg_in_block_uses(const MFunc *mf, uint32_t bid, MVReg v, uint32_t skip_idx,
+                                     MVReg excl_pcopy_dst) {
+    const MBlock *blk = &mf->blocks.data[bid];
+    for (uint32_t i = 0u; i < blk->insts.len; ++i) {
+        if (i == skip_idx) continue;
+        const MInst *ins = &blk->insts.data[i];
+        if (ins->op == MI_NOP) continue;
+        if (ins->op == MI_PCOPY) {
+            const MPCopyBundle *pb = &mf->pcopies.data[ins->aux_id];
+            for (uint32_t e = 0u; e < pb->count; ++e) {
+                if (excl_pcopy_dst != MVREG_NONE && pb->entries[e].dst == excl_pcopy_dst) continue;
+                if (!pb->entries[e].src_is_imm && pb->entries[e].src == v) return true;
+            }
+            continue;
+        }
+        for (uint32_t k = 0u; k < ins->op_count; ++k) {
+            if (ins->ops[k].kind == MOP_VREG && ins->ops[k].is_use && ins->ops[k].u.vreg == v) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool lsr32_vreg_used_outside(const MFunc *mf, MVReg v, uint32_t b1, uint32_t b2) {
+    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+        if (b == b1 || b == b2) continue;
+        if (lsr32_vreg_in_block_uses(mf, b, v, UINT32_MAX, MVREG_NONE)) return true;
+    }
+    return false;
+}
+
+static bool lsr32_is_zero_vreg(const MFunc *mf, MOpcode op_li, MVReg v, const uint32_t *def_cnt) {
+    if (v >= mf->vregs.len || def_cnt[v] != 1u) return false;
+    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+        const MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t i = 0u; i < blk->insts.len; ++i) {
+            const MInst *ins = &blk->insts.data[i];
+            if (ins->op == op_li && ins->op_count >= 2u &&
+                ins->ops[0].kind == MOP_VREG && ins->ops[0].u.vreg == v &&
+                ins->ops[1].kind == MOP_IMM && ins->ops[1].u.imm == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool lsr32_is_eq_zero_flag(const MFunc *mf, const PirMirLsr32Ops *ops,
+                                  MVReg flag, MVReg target, const uint32_t *def_cnt) {
+    if (flag >= mf->vregs.len || def_cnt[flag] != 1u) return false;
+    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+        const MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t i = 0u; i < blk->insts.len; ++i) {
+            const MInst *ins = &blk->insts.data[i];
+            if (ops->op_seqz != MI_NOP && ins->op == ops->op_seqz && ins->op_count >= 2u &&
+                ins->ops[0].kind == MOP_VREG && ins->ops[0].u.vreg == flag &&
+                ins->ops[1].kind == MOP_VREG && ins->ops[1].u.vreg == target) {
+                return true;
+            }
+            if (ops->op_cmpi_set != MI_NOP && ins->op == ops->op_cmpi_set && ins->op_count >= 4u &&
+                ins->ops[0].kind == MOP_VREG && ins->ops[0].u.vreg == flag &&
+                ins->ops[1].kind == MOP_VREG && ins->ops[1].u.vreg == target &&
+                ins->ops[2].kind == MOP_IMM && ins->ops[2].u.imm == 0 &&
+                ins->ops[3].kind == MOP_COND && ins->ops[3].u.cond == MCOND_EQ) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool lsr32_guard_proves_nonzero(const MFunc *mf, const PirMirLsr32Ops *ops,
+                                       uint32_t pre_blk, MVReg limit, const uint32_t *def_cnt) {
+    uint32_t cur = pre_blk;
+    for (uint32_t step = 0u; step < 3u; ++step) {
+        const MBlock *cb = &mf->blocks.data[cur];
+        if (cb->preds.len != 1u) return false;
+        uint32_t g = cb->preds.data[0];
+        if (g >= mf->blocks.len || g == cur) return false;
+        const MBlock *gb = &mf->blocks.data[g];
+        if (gb->insts.len >= 2u) {
+            const MInst *br  = &gb->insts.data[gb->insts.len - 2u];
+            const MInst *jmp = &gb->insts.data[gb->insts.len - 1u];
+            if (jmp->op == ops->op_j && jmp->op_count >= 1u) {
+                uint32_t fb = jmp->ops[0].u.block_id;
+                if (ops->zero_preg != MREG_NONE && br->op == ops->op_bcc && br->op_count >= 4u) {
+                    MCond cc = br->ops[ops->bcc_cond_op].u.cond;
+                    uint32_t tb = br->ops[3].u.block_id;
+                    bool rhs_zero = (br->ops[ops->bcc_rhs_op].kind == MOP_PREG &&
+                                     br->ops[ops->bcc_rhs_op].u.preg == ops->zero_preg);
+                    if (rhs_zero && br->ops[ops->bcc_lhs_op].kind == MOP_VREG) {
+                        MVReg lhs = br->ops[ops->bcc_lhs_op].u.vreg;
+                        if (lhs == limit) {
+                            if (cc == MCOND_EQ && fb == cur && tb != cur) return true;
+                            if (cc == MCOND_NE && tb == cur && fb != cur) return true;
+                        }
+                        if (lsr32_is_eq_zero_flag(mf, ops, lhs, limit, def_cnt)) {
+                            if (cc == MCOND_NE && fb == cur && tb != cur) return true;
+                            if (cc == MCOND_EQ && tb == cur && fb != cur) return true;
+                        }
+                    }
+                } else if (ops->op_br_z != MI_NOP &&
+                           (br->op == ops->op_br_z || br->op == ops->op_br_nz) &&
+                           br->op_count >= 2u && br->ops[0].kind == MOP_VREG) {
+                    MVReg lhs = br->ops[0].u.vreg;
+                    uint32_t tb = br->ops[1].u.block_id;
+                    if (lhs == limit) {
+                        if (br->op == ops->op_br_z  && fb == cur && tb != cur) return true;
+                        if (br->op == ops->op_br_nz && tb == cur && fb != cur) return true;
+                    }
+                    if (lsr32_is_eq_zero_flag(mf, ops, lhs, limit, def_cnt)) {
+                        if (br->op == ops->op_br_nz && fb == cur && tb != cur) return true;
+                        if (br->op == ops->op_br_z  && tb == cur && fb != cur) return true;
+                    }
+                } else if (ops->op_bci != MI_NOP && br->op == ops->op_bci && br->op_count >= 4u &&
+                           br->ops[0].kind == MOP_VREG && br->ops[0].u.vreg == limit &&
+                           br->ops[1].kind == MOP_IMM && br->ops[1].u.imm == 0) {
+                    MCond cc = br->ops[2].u.cond;
+                    uint32_t tb = br->ops[3].u.block_id;
+                    if ((cc == MCOND_EQ || cc == MCOND_LE) && fb == cur && tb != cur) return true;
+                    if ((cc == MCOND_NE || cc == MCOND_GT || cc == MCOND_HI) &&
+                        tb == cur && fb != cur) return true;
+                }
+            }
+        }
+        cur = g;
+    }
+    return false;
+}
+
+static void lsr32_insert_before_tail(const PirMirLsr32Ops *ops, MBlock *blk, MInst ins,
+                                     bool skip_pcopy) {
+    uint32_t pos = blk->insts.len;
+    while (pos > 0u) {
+        MOpcode op = blk->insts.data[pos - 1u].op;
+        if (lsr32_is_branch_op(ops, op) || (skip_pcopy && op == MI_PCOPY)) pos--;
+        else break;
+    }
+    PIR_VEC_PUSH(&blk->insts, ins);
+    for (uint32_t k = blk->insts.len - 1u; k > pos; --k) {
+        blk->insts.data[k] = blk->insts.data[k - 1u];
+    }
+    blk->insts.data[pos] = ins;
+}
+
+static void lsr32_append_pcopy(MFunc *mf, const PirMirLsr32Ops *ops, MBlock *blk,
+                               const MPCopyEntry *extra, uint32_t n_extra, MVReg remove_dst) {
+    uint32_t pc_idx = UINT32_MAX;
+    uint32_t scan = blk->insts.len;
+    while (scan > 0u) {
+        scan--;
+        MOpcode op = blk->insts.data[scan].op;
+        if (op == MI_NOP || op == ops->op_j) continue;
+        if (op == MI_PCOPY) pc_idx = scan;
+        break;
+    }
+    if (pc_idx != UINT32_MAX) {
+        const MPCopyBundle *old_pb = &mf->pcopies.data[blk->insts.data[pc_idx].aux_id];
+        uint32_t cap = old_pb->count + n_extra;
+        MPCopyEntry *ents = (MPCopyEntry *)calloc(cap ? cap : 1u, sizeof(MPCopyEntry));
+        if (!ents) abort();
+        uint32_t cnt = 0u;
+        for (uint32_t e = 0u; e < old_pb->count; ++e) {
+            if (remove_dst != MVREG_NONE && old_pb->entries[e].dst == remove_dst) continue;
+            ents[cnt++] = old_pb->entries[e];
+        }
+        for (uint32_t e = 0u; e < n_extra; ++e) ents[cnt++] = extra[e];
+        if (cnt == 0u) blk->insts.data[pc_idx].op = MI_NOP;
+        else blk->insts.data[pc_idx].aux_id = mfunc_add_pcopy(mf, ents, cnt);
+        free(ents);
+        return;
+    }
+    if (n_extra > 0u) {
+        uint32_t pid = mfunc_add_pcopy(mf, extra, n_extra);
+        MInst pc = minst_make(MI_PCOPY, 0u, 0u);
+        pc.aux_id = pid;
+        lsr32_insert_before_tail(ops, blk, pc, false);
+    }
+}
+
+void pir_mir_opt_lsr32(MFunc *mf, const PirMirLsr32Ops *ops,
+                       const uint8_t *vreg_u16_bounded, uint32_t init_vregs) {
+    uint32_t nb = mf->blocks.len;
+    if (nb < 2u || !ops) return;
+
+    for (uint32_t h = 1u; h < nb; ++h) {
+        MBlock *hb = &mf->blocks.data[h];
+        if (hb->preds.len != 2u || hb->insts.len < 4u) continue;
+
+        /* Identify Pre and Latch (single-pred copy trampoline back to h). */
+        uint32_t pre = UINT32_MAX, latch = UINT32_MAX;
+        for (uint32_t p = 0u; p < 2u; ++p) {
+            uint32_t pid = hb->preds.data[p];
+            if (pid >= nb) continue;
+            const MBlock *pb = &mf->blocks.data[pid];
+            if (pid != h && pb->preds.len == 1u && pb->preds.data[0] == h &&
+                pb->succs.len == 1u && pb->succs.data[0] == h &&
+                lsr32_mblk_is_copy_tramp(pb, ops->op_j, h)) {
+                latch = pid;
+            } else if (pid != h && pb->succs.len == 1u && pb->succs.data[0] == h) {
+                const MInst *last = pb->insts.len > 0u ? &pb->insts.data[pb->insts.len - 1u] : NULL;
+                if (last && last->op == ops->op_j && last->op_count >= 1u &&
+                    last->ops[0].kind == MOP_BLOCK && last->ops[0].u.block_id == h) {
+                    pre = pid;
+                }
+            }
+        }
+        if (pre == UINT32_MAX || latch == UINT32_MAX) continue;
+
+        /* Reject loops containing calls or switch tables. */
+        bool ok_body = true;
+        for (uint32_t i = 0u; i < hb->insts.len; ++i) {
+            if (hb->insts.data[i].is_call || hb->insts.data[i].op == ops->op_switch_tbl) {
+                ok_body = false;
+                break;
+            }
+        }
+        if (!ok_body) continue;
+
+        uint32_t nv = mf->vregs.len;
+        uint32_t *def_cnt     = (uint32_t *)calloc((size_t)nv + 1u, sizeof(uint32_t));
+        uint8_t  *def_in_loop = (uint8_t *)calloc((size_t)nv + 1u, sizeof(uint8_t));
+        if (!def_cnt || !def_in_loop) abort();
+
+        for (uint32_t b = 0u; b < nb; ++b) {
+            const MBlock *blk = &mf->blocks.data[b];
+            bool in_lp = (b == h || b == latch);
+            for (uint32_t i = 0u; i < blk->insts.len; ++i) {
+                const MInst *ins = &blk->insts.data[i];
+                if (ins->op == MI_NOP) continue;
+                if (ins->op == MI_PCOPY) {
+                    const MPCopyBundle *pb = &mf->pcopies.data[ins->aux_id];
+                    for (uint32_t e = 0u; e < pb->count; ++e) {
+                        if (pb->entries[e].dst < nv) {
+                            def_cnt[pb->entries[e].dst]++;
+                            if (in_lp) def_in_loop[pb->entries[e].dst] = 1u;
+                        }
+                    }
+                    continue;
+                }
+                for (uint32_t k = 0u; k < ins->op_count; ++k) {
+                    if (ins->ops[k].kind == MOP_VREG && ins->ops[k].is_def &&
+                        ins->ops[k].u.vreg < nv) {
+                        def_cnt[ins->ops[k].u.vreg]++;
+                        if (in_lp) def_in_loop[ins->ops[k].u.vreg] = 1u;
+                    }
+                }
+            }
+        }
+
+        /* Find IV: initialized to 0 in Pre, updated by iv_next = ADDI iv, 1 in H, copied in Latch. */
+        MVReg iv = MVREG_NONE, iv_next = MVREG_NONE;
+        uint32_t iv_add_idx = UINT32_MAX;
+        const MBlock *lb     = &mf->blocks.data[latch];
+        const MBlock *pb_blk = &mf->blocks.data[pre];
+        for (uint32_t i = 0u; i < hb->insts.len && iv == MVREG_NONE; ++i) {
+            const MInst *ins = &hb->insts.data[i];
+            if (ins->op != ops->op_addi || ins->op_count < 3u) continue;
+            if (ins->ops[0].kind != MOP_VREG || ins->ops[1].kind != MOP_VREG ||
+                ins->ops[2].kind != MOP_IMM || ins->ops[2].u.imm != 1) continue;
+            MVReg cand_next = ins->ops[0].u.vreg;
+            MVReg cand_iv   = ins->ops[1].u.vreg;
+            if (cand_iv >= nv || cand_next >= nv ||
+                def_cnt[cand_iv] != 2u || def_cnt[cand_next] != 1u) continue;
+
+            bool latch_ok = false;
+            for (uint32_t li = 0u; li < lb->insts.len; ++li) {
+                const MInst *lins = &lb->insts.data[li];
+                if (lins->op == MI_PCOPY) {
+                    const MPCopyBundle *pc = &mf->pcopies.data[lins->aux_id];
+                    for (uint32_t e = 0u; e < pc->count; ++e) {
+                        if (pc->entries[e].dst == cand_iv && !pc->entries[e].src_is_imm &&
+                            pc->entries[e].src == cand_next) {
+                            latch_ok = true;
+                        }
+                    }
+                }
+            }
+            if (!latch_ok) continue;
+
+            bool pre_ok = false;
+            for (uint32_t pi = 0u; pi < pb_blk->insts.len; ++pi) {
+                const MInst *pins = &pb_blk->insts.data[pi];
+                if (pins->op == MI_PCOPY) {
+                    const MPCopyBundle *pc = &mf->pcopies.data[pins->aux_id];
+                    for (uint32_t e = 0u; e < pc->count; ++e) {
+                        if (pc->entries[e].dst == cand_iv) {
+                            if ((pc->entries[e].src_is_imm && pc->entries[e].imm_bits == 0u) ||
+                                (!pc->entries[e].src_is_imm &&
+                                 lsr32_is_zero_vreg(mf, ops->op_li, pc->entries[e].src, def_cnt))) {
+                                pre_ok = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!pre_ok) continue;
+            iv = cand_iv;
+            iv_next = cand_next;
+            iv_add_idx = i;
+        }
+
+        if (iv == MVREG_NONE) {
+            free(def_cnt);
+            free(def_in_loop);
+            continue;
+        }
+
+        /* Collect derived address expressions in H to strength-reduce. */
+        typedef struct {
+            MVReg    base;
+            MVReg    stride;      /* MVREG_NONE if constant step (1 << sh) */
+            uint32_t sh;
+            uint32_t add_idx;
+            uint32_t shl_idx;     /* UINT32_MAX if none */
+            uint32_t mul_idx;     /* UINT32_MAX if none */
+            MVReg    addr_vreg;
+            MVReg    p_vreg;
+            MVReg    p_next_vreg;
+            MVReg    stride_bytes_vreg;
+        } LsrCand32;
+
+        LsrCand32 cands[8];
+        uint32_t ncands = 0u;
+
+        for (uint32_t i = 0u; i < hb->insts.len && ncands < 8u; ++i) {
+            const MInst *add = &hb->insts.data[i];
+            if (add->op != ops->op_add || add->op_count < 3u) continue;
+            if (add->ops[0].kind != MOP_VREG || add->ops[1].kind != MOP_VREG ||
+                add->ops[2].kind != MOP_VREG) continue;
+            MVReg addr = add->ops[0].u.vreg;
+            MVReg op1  = add->ops[1].u.vreg;
+            MVReg op2  = add->ops[2].u.vreg;
+            if (addr >= nv || def_cnt[addr] != 1u) continue;
+
+            for (uint32_t side = 0u; side < 2u; ++side) {
+                MVReg base = (side == 0u) ? op1 : op2;
+                MVReg off  = (side == 0u) ? op2 : op1;
+                if (base >= nv || def_in_loop[base]) continue;
+
+                /* Direct ADD base, iv (sh = 0). */
+                if (off == iv) {
+                    cands[ncands++] = (LsrCand32){ base, MVREG_NONE, 0u, i, UINT32_MAX, UINT32_MAX,
+                                                   addr, MVREG_NONE, MVREG_NONE, MVREG_NONE };
+                    break;
+                }
+                if (off >= nv || def_cnt[off] != 1u) continue;
+
+                uint32_t off_idx = UINT32_MAX;
+                for (uint32_t k = 0u; k < i; ++k) {
+                    const MInst *d = &hb->insts.data[k];
+                    if (d->op != MI_NOP && d->op_count > 0u &&
+                        d->ops[0].kind == MOP_VREG && d->ops[0].is_def && d->ops[0].u.vreg == off) {
+                        off_idx = k;
+                        break;
+                    }
+                }
+                if (off_idx == UINT32_MAX) continue;
+                const MInst *oi = &hb->insts.data[off_idx];
+
+                /* Pattern A: off = SLLI iv, sh (1..3). */
+                if (oi->op == ops->op_slli && oi->ops[1].kind == MOP_VREG && oi->ops[1].u.vreg == iv &&
+                    oi->ops[2].kind == MOP_IMM && oi->ops[2].u.imm >= 1 && oi->ops[2].u.imm <= 3) {
+                    cands[ncands++] = (LsrCand32){ base, MVREG_NONE, (uint32_t)oi->ops[2].u.imm,
+                                                   i, off_idx, UINT32_MAX,
+                                                   addr, MVREG_NONE, MVREG_NONE, MVREG_NONE };
+                    break;
+                }
+
+                /* Pattern B: off = SLLI (MUL iv, stride), sh OR off = MUL iv, stride. */
+                uint32_t sh = 0u, shl_idx = UINT32_MAX, mul_idx = UINT32_MAX;
+                MVReg mul_v = off;
+                if (oi->op == ops->op_slli && oi->ops[1].kind == MOP_VREG &&
+                    oi->ops[2].kind == MOP_IMM && oi->ops[2].u.imm >= 1 && oi->ops[2].u.imm <= 3) {
+                    sh = (uint32_t)oi->ops[2].u.imm;
+                    shl_idx = off_idx;
+                    mul_v = oi->ops[1].u.vreg;
+                }
+                if (mul_v < nv && def_cnt[mul_v] == 1u) {
+                    uint32_t mul_lim = (shl_idx != UINT32_MAX) ? shl_idx : i;
+                    for (uint32_t k = 0u; k < mul_lim; ++k) {
+                        const MInst *mi = &hb->insts.data[k];
+                        if (mi->op == ops->op_mul && mi->op_count >= 3u &&
+                            mi->ops[0].kind == MOP_VREG && mi->ops[0].u.vreg == mul_v &&
+                            mi->ops[1].kind == MOP_VREG && mi->ops[2].kind == MOP_VREG) {
+                            MVReg m1 = mi->ops[1].u.vreg, m2 = mi->ops[2].u.vreg;
+                            if (m1 == iv && m2 < nv && !def_in_loop[m2]) {
+                                mul_idx = k;
+                                cands[ncands++] = (LsrCand32){ base, m2, sh, i, shl_idx, mul_idx,
+                                                               addr, MVREG_NONE, MVREG_NONE, MVREG_NONE };
+                                break;
+                            }
+                            if (m2 == iv && m1 < nv && !def_in_loop[m1]) {
+                                mul_idx = k;
+                                cands[ncands++] = (LsrCand32){ base, m1, sh, i, shl_idx, mul_idx,
+                                                               addr, MVREG_NONE, MVREG_NONE, MVREG_NONE };
+                                break;
+                            }
+                        }
+                    }
+                    if (mul_idx != UINT32_MAX) break;
+                }
+            }
+        }
+
+        if (ncands == 0u) {
+            free(def_cnt);
+            free(def_in_loop);
+            continue;
+        }
+
+        /* Apply pointer IV promotion for every candidate. */
+        MPCopyEntry pre_extras[8];
+        MPCopyEntry latch_extras[8];
+        for (uint32_t ci = 0u; ci < ncands; ++ci) {
+            LsrCand32 *lc = &cands[ci];
+            lc->p_vreg      = mfunc_new_vreg(mf, MREG_CLASS_GP, 4u);
+            lc->p_next_vreg = mfunc_new_vreg(mf, MREG_CLASS_GP, 4u);
+            uint32_t loc = hb->insts.data[lc->add_idx].loc_idx;
+
+            if (lc->stride != MVREG_NONE) {
+                if (lc->sh > 0u) {
+                    lc->stride_bytes_vreg = mfunc_new_vreg(mf, MREG_CLASS_GP, 4u);
+                    lsr32_insert_before_tail(ops, &mf->blocks.data[pre],
+                        minst_make_3(ops->op_slli, 4u, loc,
+                            mop_vreg_def(lc->stride_bytes_vreg),
+                            mop_vreg_use(lc->stride), mop_imm((int64_t)lc->sh)), true);
+                } else {
+                    lc->stride_bytes_vreg = lc->stride;
+                }
+            }
+
+            /* Replace uses of addr_vreg directly in H only if NOT used outside H (including Latch!). */
+            if (!lsr32_vreg_used_outside(mf, lc->addr_vreg, h, UINT32_MAX)) {
+                for (uint32_t k = lc->add_idx + 1u; k < hb->insts.len; ++k) {
+                    MInst *ui = &hb->insts.data[k];
+                    if (ui->op == MI_NOP) continue;
+                    for (uint32_t opi = 0u; opi < ui->op_count; ++opi) {
+                        if (ui->ops[opi].kind == MOP_VREG && ui->ops[opi].is_use &&
+                            !ui->ops[opi].is_def && ui->ops[opi].u.vreg == lc->addr_vreg) {
+                            ui->ops[opi].u.vreg = lc->p_vreg;
+                        }
+                    }
+                }
+                hb->insts.data[lc->add_idx].op = MI_NOP;
+            } else {
+                hb->insts.data[lc->add_idx] = minst_make_2(MI_COPY, 4u, loc,
+                    mop_vreg_def(lc->addr_vreg), mop_vreg_use(lc->p_vreg));
+            }
+
+            /* Emit pointer step before loop branch in H. */
+            if (lc->stride != MVREG_NONE) {
+                lsr32_insert_before_tail(ops, hb, minst_make_3(ops->op_add, 4u, loc,
+                    mop_vreg_def(lc->p_next_vreg), mop_vreg_use(lc->p_vreg),
+                    mop_vreg_use(lc->stride_bytes_vreg)), false);
+            } else {
+                lsr32_insert_before_tail(ops, hb, minst_make_3(ops->op_addi, 4u, loc,
+                    mop_vreg_def(lc->p_next_vreg), mop_vreg_use(lc->p_vreg),
+                    mop_imm((int64_t)(1u << lc->sh))), false);
+            }
+
+            pre_extras[ci] = (MPCopyEntry){
+                .dst = lc->p_vreg, .src_is_imm = false, .src = lc->base,
+                .imm_bits = 0u, .rclass = MREG_CLASS_GP, .byte_size = 4u
+            };
+            latch_extras[ci] = (MPCopyEntry){
+                .dst = lc->p_vreg, .src_is_imm = false, .src = lc->p_next_vreg,
+                .imm_bits = 0u, .rclass = MREG_CLASS_GP, .byte_size = 4u
+            };
+        }
+
+        /* Clean up now-dead SLLI / MUL instructions in H (must not be read by Latch!). */
+        for (uint32_t ci = 0u; ci < ncands; ++ci) {
+            if (cands[ci].shl_idx != UINT32_MAX && hb->insts.data[cands[ci].shl_idx].op != MI_NOP) {
+                MVReg sv = hb->insts.data[cands[ci].shl_idx].ops[0].u.vreg;
+                if (!lsr32_vreg_in_block_uses(mf, h, sv, UINT32_MAX, MVREG_NONE) &&
+                    !lsr32_vreg_used_outside(mf, sv, h, UINT32_MAX)) {
+                    hb->insts.data[cands[ci].shl_idx].op = MI_NOP;
+                }
+            }
+            if (cands[ci].mul_idx != UINT32_MAX && hb->insts.data[cands[ci].mul_idx].op != MI_NOP) {
+                MVReg mv = hb->insts.data[cands[ci].mul_idx].ops[0].u.vreg;
+                if (!lsr32_vreg_in_block_uses(mf, h, mv, UINT32_MAX, MVREG_NONE) &&
+                    !lsr32_vreg_used_outside(mf, mv, h, UINT32_MAX)) {
+                    hb->insts.data[cands[ci].mul_idx].op = MI_NOP;
+                }
+            }
+        }
+
+        /* Case 3: End-pointer IV elimination if iv/iv_next are only used for loop termination! */
+        MVReg elim_iv = MVREG_NONE;
+        if (hb->insts.len >= 2u) {
+            MInst *bcc = &hb->insts.data[hb->insts.len - 2u];
+            MInst *jmp = &hb->insts.data[hb->insts.len - 1u];
+            uint8_t lhs_op  = ops->bcc_lhs_op;
+            uint8_t rhs_op  = ops->bcc_rhs_op;
+            uint8_t cond_op = ops->bcc_cond_op;
+            if (bcc->op == ops->op_bcc && jmp->op == ops->op_j &&
+                bcc->op_count >= 4u && bcc->ops[lhs_op].kind == MOP_VREG &&
+                bcc->ops[rhs_op].kind == MOP_VREG && bcc->ops[lhs_op].u.vreg == iv_next) {
+                MCond cc    = bcc->ops[cond_op].u.cond;
+                MVReg limit = bcc->ops[rhs_op].u.vreg;
+                bool ge_exit = ((cc == MCOND_GE || cc == MCOND_CS) && jmp->ops[0].u.block_id == latch);
+                bool lt_cont = ((cc == MCOND_LT || cc == MCOND_CC) && bcc->ops[3].u.block_id == latch);
+                if ((ge_exit || lt_cont) && limit < init_vregs && limit < nv &&
+                    !def_in_loop[limit] && vreg_u16_bounded && vreg_u16_bounded[limit] &&
+                    !lsr32_vreg_in_block_uses(mf, h, iv, iv_add_idx, MVREG_NONE) &&
+                    !lsr32_vreg_used_outside(mf, iv, h, UINT32_MAX) &&
+                    !lsr32_vreg_in_block_uses(mf, h, iv_next, hb->insts.len - 2u, MVREG_NONE) &&
+                    !lsr32_vreg_used_outside(mf, iv_next, h, latch) &&
+                    !lsr32_vreg_in_block_uses(mf, latch, iv_next, UINT32_MAX, iv) &&
+                    lsr32_guard_proves_nonzero(mf, ops, pre, limit, def_cnt)) {
+                    for (uint32_t ci = 0u; ci < ncands; ++ci) {
+                        if (cands[ci].stride == MVREG_NONE) {
+                            MVReg lim_bytes = limit;
+                            if (cands[ci].sh > 0u) {
+                                MVReg reused = MVREG_NONE;
+                                for (uint32_t cj = 0u; cj < ncands; ++cj) {
+                                    if (cands[cj].stride == limit && cands[cj].sh == cands[ci].sh &&
+                                        cands[cj].stride_bytes_vreg != MVREG_NONE) {
+                                        reused = cands[cj].stride_bytes_vreg;
+                                        break;
+                                    }
+                                }
+                                if (reused != MVREG_NONE) {
+                                    lim_bytes = reused;
+                                } else {
+                                    lim_bytes = mfunc_new_vreg(mf, MREG_CLASS_GP, 4u);
+                                    lsr32_insert_before_tail(ops, &mf->blocks.data[pre],
+                                        minst_make_3(ops->op_slli, 4u, bcc->loc_idx,
+                                            mop_vreg_def(lim_bytes), mop_vreg_use(limit),
+                                            mop_imm((int64_t)cands[ci].sh)), true);
+                                }
+                            }
+                            MVReg end_p = mfunc_new_vreg(mf, MREG_CLASS_GP, 4u);
+                            lsr32_insert_before_tail(ops, &mf->blocks.data[pre],
+                                minst_make_3(ops->op_add, 4u, bcc->loc_idx,
+                                    mop_vreg_def(end_p), mop_vreg_use(cands[ci].base),
+                                    mop_vreg_use(lim_bytes)), true);
+                            bcc->ops[cond_op].u.cond = ge_exit ? MCOND_EQ : MCOND_NE;
+                            bcc->ops[lhs_op] = mop_vreg_use(cands[ci].p_next_vreg);
+                            bcc->ops[rhs_op] = mop_vreg_use(end_p);
+                            hb->insts.data[iv_add_idx].op = MI_NOP;
+                            elim_iv = iv;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        lsr32_append_pcopy(mf, ops, &mf->blocks.data[pre], pre_extras, ncands, elim_iv);
+        lsr32_append_pcopy(mf, ops, &mf->blocks.data[latch], latch_extras, ncands, elim_iv);
+
+        free(def_cnt);
+        free(def_in_loop);
     }
 }

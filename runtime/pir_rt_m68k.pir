@@ -918,3 +918,291 @@ export func @abort() -> void cc "c" noreturn {
     call @_pir_m68k_exit(132)
     trap
 }
+
+// =========================================================================
+// IEEE-754 Math Libcalls (sqrt/fma/trunc/floor/ceil/round for f32 & f64)
+// =========================================================================
+
+export func @fma(%a: f64, %b: f64, %c: f64) -> f64 cc "c" nounwind {
+.entry:
+    %p = fmul.f64 %a, %b
+    %r = fadd.f64 %p, %c
+    ret %r
+}
+
+export func @fmaf(%a: f32, %b: f32, %c: f32) -> f32 cc "c" nounwind {
+.entry:
+    %ad = fpext.f64 %a
+    %bd = fpext.f64 %b
+    %cd = fpext.f64 %c
+    %p  = fmul.f64 %ad, %bd
+    %s  = fadd.f64 %p, %cd
+    %r  = fptrunc.f32 %s
+    ret %r
+}
+
+export func @sqrt(%x: f64) -> f64 cc "c" nounwind {
+.entry:
+    %is_nan = fcmp_une.f64 %x, %x
+    br %is_nan, .ret_x, .chk_zero
+.chk_zero:
+    %z0 = const.f64 0.0
+    %eq0 = fcmp_oeq.f64 %x, %z0
+    br %eq0, .ret_x, .chk_neg
+.chk_neg:
+    %lt0 = fcmp_olt.f64 %x, %z0
+    br %lt0, .ret_nan, .chk_inf
+.chk_inf:
+    %bits = bitcast.i64 %x
+    %infb = const.i64 0x7ff0000000000000
+    %is_inf = cmp_eq.i64 %bits, %infb
+    br %is_inf, .ret_x, .newton_init
+.ret_nan:
+    %nanv = const.f64 nan
+    ret %nanv
+.ret_x:
+    ret %x
+.newton_init:
+    %h0 = shr.i64 %bits, 1 [mask]
+    %bias = const.i64 0x1ff8000000000000
+    %g0b = add.i64 %h0, %bias [wrap]
+    %g0 = bitcast.f64 %g0b
+    jmp .nloop(0, %g0)
+.nloop(%i: i32, %g: f64):
+    %done = cmp_ge_s.i32 %i, 8
+    br %done, .ndone, .nstep
+.nstep:
+    %q  = fdiv.f64 %x, %g
+    %s  = fadd.f64 %g, %q
+    %hf = const.f64 0.5
+    %gn = fmul.f64 %s, %hf
+    %ni = add.i32 %i, 1 [wrap]
+    jmp .nloop(%ni, %gn)
+.ndone:
+    ret %g
+}
+
+export func @sqrtf(%x: f32) -> f32 cc "c" nounwind {
+.entry:
+    %d = fpext.f64 %x
+    %s = call @sqrt(%d)
+    %r = fptrunc.f32 %s
+    ret %r
+}
+
+export func @trunc(%x: f64) -> f64 cc "c" nounwind {
+.entry:
+    %b   = bitcast.i64 %x
+    %e0  = shr.i64 %b, 52 [mask]
+    %exp = and.i64 %e0, 2047
+    %e_i = trunc.i32 %exp
+    %unb = sub.i32 %e_i, 1023 [wrap]
+    %lt0 = cmp_lt_s.i32 %unb, 0
+    br %lt0, .ret_sz, .chk_big
+.ret_sz:
+    %smask = const.i64 0x8000000000000000
+    %sb = and.i64 %b, %smask
+    %sz = bitcast.f64 %sb
+    ret %sz
+.chk_big:
+    %ge52 = cmp_ge_s.i32 %unb, 52
+    br %ge52, .ret_x, .mask_frac
+.ret_x:
+    ret %x
+.mask_frac:
+    %fb  = sub.i32 52, %unb [wrap]
+    %fb6 = zext.i64 %fb
+    %one = const.i64 1
+    %sh  = shl.i64 %one, %fb6 [mask]
+    %fm  = sub.i64 %sh, 1 [wrap]
+    %all = const.i64 -1
+    %km  = xor.i64 %fm, %all
+    %rb  = and.i64 %b, %km
+    %rf  = bitcast.f64 %rb
+    ret %rf
+}
+
+export func @floor(%x: f64) -> f64 cc "c" nounwind {
+.entry:
+    %t = call @trunc(%x)
+    %lt = fcmp_olt.f64 %x, %t
+    br %lt, .sub1, .done
+.sub1:
+    %one = const.f64 1.0
+    %r = fsub.f64 %t, %one
+    ret %r
+.done:
+    ret %t
+}
+
+export func @ceil(%x: f64) -> f64 cc "c" nounwind {
+.entry:
+    %t = call @trunc(%x)
+    %gt = fcmp_ogt.f64 %x, %t
+    br %gt, .add1, .done
+.add1:
+    %one = const.f64 1.0
+    %r = fadd.f64 %t, %one
+    ret %r
+.done:
+    ret %t
+}
+
+export func @round(%x: f64) -> f64 cc "c" nounwind {
+.entry:
+    %u    = bitcast.i64 %x
+    %es   = shr.i64 %u, 52 [mask]
+    %em   = and.i64 %es, 2047
+    %e32  = trunc.i32 %em
+    %exp  = sub.i32 %e32, 1023 [wrap]
+    %sm   = const.i64 -9223372036854775808
+    %sbit = and.i64 %u, %sm
+    %ge52 = cmp_ge_s.i32 %exp, 52
+    br %ge52, .ret_x, .chk_m1
+.ret_x:
+    ret %x
+.chk_m1:
+    %ltm1 = cmp_lt_s.i32 %exp, -1
+    br %ltm1, .ret_sz, .chk_eqm1
+.ret_sz:
+    %sf = bitcast.f64 %sbit
+    ret %sf
+.chk_eqm1:
+    %eqm1 = cmp_eq.i32 %exp, -1
+    br %eqm1, .ret_s1, .normal
+.ret_s1:
+    %p1  = const.i64 4607182418800017408
+    %s1  = or.i64 %sbit, %p1
+    %s1f = bitcast.f64 %s1
+    ret %s1f
+.normal:
+    %sh   = sub.i32 52, %exp [wrap]
+    %sh64 = zext.i64 %sh
+    %one  = const.i64 1
+    %unit = shl.i64 %one, %sh64 [mask]
+    %half = shr.i64 %unit, 1 [mask]
+    %m    = sub.i64 %unit, 1 [wrap]
+    %all1 = const.i64 -1
+    %nm   = xor.i64 %m, %all1
+    %t    = and.i64 %u, %nm
+    %fr   = and.i64 %u, %m
+    %up   = cmp_ge_u.i64 %fr, %half
+    %tu   = add.i64 %t, %unit [wrap]
+    %ru   = select.i64 %up, %tu, %t
+    %rf   = bitcast.f64 %ru
+    ret %rf
+}
+
+export func @truncf(%x: f32) -> f32 cc "c" nounwind {
+.entry:
+    %d = fpext.f64 %x
+    %t = call @trunc(%d)
+    %r = fptrunc.f32 %t
+    ret %r
+}
+
+export func @floorf(%x: f32) -> f32 cc "c" nounwind {
+.entry:
+    %d = fpext.f64 %x
+    %t = call @floor(%d)
+    %r = fptrunc.f32 %t
+    ret %r
+}
+
+export func @ceilf(%x: f32) -> f32 cc "c" nounwind {
+.entry:
+    %d = fpext.f64 %x
+    %t = call @ceil(%d)
+    %r = fptrunc.f32 %t
+    ret %r
+}
+
+export func @roundf(%x: f32) -> f32 cc "c" nounwind {
+.entry:
+    %d = fpext.f64 %x
+    %t = call @round(%d)
+    %r = fptrunc.f32 %t
+    ret %r
+}
+
+// =========================================================================
+// 128-bit Atomic Helpers (Big-Endian: word 0 = hi, word 1 = lo)
+// =========================================================================
+
+export func @__pir_atomic_load_16(%p: ptr, %out: ptr, %ord: i32) -> void cc "c" nounwind {
+.entry:
+    call @memcpy(%out, %p, 16)
+    ret
+}
+
+export func @__pir_atomic_store_16(%p: ptr, %val: ptr, %ord: i32) -> void cc "c" nounwind {
+.entry:
+    call @memcpy(%p, %val, 16)
+    ret
+}
+
+export func @__pir_atomic_rmw_16(%op: i32, %p: ptr, %val: ptr, %out: ptr, %ord: i32) -> void cc "c" nounwind {
+.entry:
+    %o0 = load.i64 %p, align 4
+    %p8 = ptr_add.i32 %p, 8
+    %o1 = load.i64 %p8, align 4
+    %v0 = load.i64 %val, align 4
+    %val8 = ptr_add.i32 %val, 8
+    %v1 = load.i64 %val8, align 4
+    store.i64 %o0, %out, align 4
+    %out8 = ptr_add.i32 %out, 8
+    store.i64 %o1, %out8, align 4
+    switch.i32 %op, default .done(%o0, %o1) [
+        0 -> .op_add,
+        1 -> .op_sub,
+        2 -> .op_and,
+        3 -> .op_or,
+        4 -> .op_xor,
+        5 -> .op_xchg
+    ]
+.op_add:
+    %a1 = add.i64 %o1, %v1 [wrap]
+    %c1 = cmp_lt_u.i64 %a1, %o1
+    %c64 = zext.i64 %c1
+    %a0a = add.i64 %o0, %v0 [wrap]
+    %a0 = add.i64 %a0a, %c64 [wrap]
+    jmp .done(%a0, %a1)
+.op_sub:
+    %s1 = sub.i64 %o1, %v1 [wrap]
+    %b1 = cmp_lt_u.i64 %o1, %v1
+    %b64 = zext.i64 %b1
+    %s0a = sub.i64 %o0, %v0 [wrap]
+    %s0 = sub.i64 %s0a, %b64 [wrap]
+    jmp .done(%s0, %s1)
+.op_and:
+    %n0 = and.i64 %o0, %v0
+    %n1 = and.i64 %o1, %v1
+    jmp .done(%n0, %n1)
+.op_or:
+    %r0 = or.i64 %o0, %v0
+    %r1 = or.i64 %o1, %v1
+    jmp .done(%r0, %r1)
+.op_xor:
+    %x0 = xor.i64 %o0, %v0
+    %x1 = xor.i64 %o1, %v1
+    jmp .done(%x0, %x1)
+.op_xchg:
+    jmp .done(%v0, %v1)
+.done(%w0: i64, %w1: i64):
+    store.i64 %w0, %p, align 4
+    store.i64 %w1, %p8, align 4
+    ret
+}
+
+export func @__pir_atomic_cmpxchg_16(%p: ptr, %exp: ptr, %des: ptr, %out: ptr, %so: i32, %fo: i32) -> i8 cc "c" nounwind {
+.entry:
+    call @memcpy(%out, %p, 16)
+    %c = call @memcmp(%p, %exp, 16)
+    %eq = cmp_eq.i32 %c, 0
+    br %eq, .do_store, .fail
+.do_store:
+    call @memcpy(%p, %des, 16)
+    ret 1
+.fail:
+    ret 0
+}

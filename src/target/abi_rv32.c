@@ -45,12 +45,6 @@ typedef struct {
     uint32_t gp_cnt;
 } Rv32FpStructWalk;
 
-static uint64_t rv32_align_up(uint64_t v, uint32_t al) {
-    if (al <= 1u) return v;
-    uint64_t m = (uint64_t)al - 1u;
-    return (v + m) & ~m;
-}
-
 static void walk_rv32_fp_struct(const PirModule *mod, const PirTargetSpec *target,
                                 PirType ty, uint64_t base_off, Rv32FpStructWalk *w) {
     if (!w->valid) return;
@@ -116,7 +110,7 @@ static void walk_rv32_fp_struct(const PirModule *mod, const PirTargetSpec *targe
         PirTypeLayout fl = pir_type_layout(mod, target, agg->fields[i]);
         uint64_t foff = (agg->kind == PIR_AGG_LAYOUT)
                         ? (agg->field_offsets ? agg->field_offsets[i] : 0u)
-                        : (is_packed ? pos : rv32_align_up(pos, fl.align));
+                        : (is_packed ? pos : pir_abi_align_up(pos, fl.align));
         walk_rv32_fp_struct(mod, target, agg->fields[i], base_off + foff, w);
         pos = foff + fl.size;
     }

@@ -461,9 +461,26 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_T2_SYM_ADDR: {
-            const char *d = gp_name(ins->ops[0].u.preg);
+            MPReg rd = ins->ops[0].u.preg;
+            const char *d = gp_name(rd);
             const char *sname = ins->ops[1].u.sym.name;
             int64_t off = ins->ops[1].u.sym.offset;
+            if (ins->ops[1].u.sym.is_tls && target->os == PIR_OS_LINUX) {
+                MPReg tp = pick_tmp(rd, T2_SP);
+                uint32_t seq = ctx->local_lbl_seq++;
+                fprintf(out, "\tmrc p15, 0, %s, c13, c0, 3\n", gp_name(tp));
+                fprintf(out, "\tldr %s, %stls_%u\n", d, lp, seq);
+                fprintf(out, "\tb %stls_end_%u\n", lp, seq);
+                fprintf(out, "\t.p2align 2\n");
+                fprintf(out, "%stls_%u:\n", lp, seq);
+                fputs("\t.word ", out);
+                pir_asm_emit_sym(out, target, sname, NULL, pir_asm_arm32_needs_sym_quote);
+                fputs("(TPOFF)\n", out);
+                fprintf(out, "%stls_end_%u:\n", lp, seq);
+                fprintf(out, "\tadd %s, %s, %s\n", d, gp_name(tp), d);
+                if (off != 0) emit_add_imm32(out, rd, rd, off);
+                return;
+            }
             fprintf(out, "\tmovw %s, :lower16:", d);
             pir_asm_emit_sym(out, target, sname, NULL, pir_asm_arm32_needs_sym_quote);
             if (off > 0) fprintf(out, "+%" PRId64, off);

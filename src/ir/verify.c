@@ -602,6 +602,21 @@ static PirType ptr_op_expect(const PirFunction *fn, const PirOperand *op) {
     return is_ptr_type(op->type) ? op->type : pir_type_scalar(PIR_SCALAR_PTR);
 }
 
+static void check_ptr_result_addrspace(Verifier *v, const PirFunction *fn,
+                                       const PirInst *inst, PirType base_ty,
+                                       const char *opname) {
+    if (inst->results[0] == PIR_INVALID_ID || inst->results[0] >= fn->values.len) return;
+    PirType rty = fn->values.data[inst->results[0]].type;
+    if (!is_ptr_type(rty) || rty.addrspace != base_ty.addrspace) {
+        char b1[64], b2[64];
+        pir_diag_error(v->diag, inst->src_line, 0u,
+                       "%s result type must preserve base pointer address space (expected %s, got %s)",
+                       opname,
+                       type_str(v->mod, base_ty, b1, sizeof(b1)),
+                       type_str(v->mod, rty, b2, sizeof(b2)));
+    }
+}
+
 static uint32_t popcount_u32(uint32_t x) {
     uint32_t c = 0u;
     while (x) { c += (x & 1u); x >>= 1u; }
@@ -1791,8 +1806,10 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             check_result_count(v, inst, 1u);
             check_op_count(v, inst, 1u);
             if (inst->operand_count == 1u) {
-                check_operand_kind_and_type(v, fn, &inst->operands[0], ptr_op_expect(fn, &inst->operands[0]),
+                PirType base_ty = ptr_op_expect(fn, &inst->operands[0]);
+                check_operand_kind_and_type(v, fn, &inst->operands[0], base_ty,
                                             inst->src_line, "field_ptr");
+                check_ptr_result_addrspace(v, fn, inst, base_ty, "field_ptr");
             }
             if (inst->aux_type.kind != PIR_TYPE_NAMED_AGG ||
                 inst->aux_type.u.agg_id >= v->mod->agg_types.len) {
@@ -1820,8 +1837,10 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 pir_diag_error(v->diag, inst->src_line, 0u, "elem_ptr element type cannot be void");
             }
             if (inst->operand_count == 2u) {
-                check_operand_kind_and_type(v, fn, &inst->operands[0], ptr_op_expect(fn, &inst->operands[0]),
+                PirType base_ty = ptr_op_expect(fn, &inst->operands[0]);
+                check_operand_kind_and_type(v, fn, &inst->operands[0], base_ty,
                                             inst->src_line, "elem_ptr");
+                check_ptr_result_addrspace(v, fn, inst, base_ty, "elem_ptr");
                 if (!is_idx_int(v->target, inst->operands[1].type)) {
                     pir_diag_error(v->diag, inst->src_line, 0u, "elem_ptr requires (ptr, i32|i64|iptr)");
                 } else {
@@ -1840,9 +1859,11 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 check_lir_type(v, inst->ty, inst->src_line, "ptr_add");
             }
             if (inst->operand_count == 2u) {
-                check_operand_kind_and_type(v, fn, &inst->operands[0], ptr_op_expect(fn, &inst->operands[0]),
+                PirType base_ty = ptr_op_expect(fn, &inst->operands[0]);
+                check_operand_kind_and_type(v, fn, &inst->operands[0], base_ty,
                                             inst->src_line, "ptr_add");
                 check_operand_kind_and_type(v, fn, &inst->operands[1], inst->ty, inst->src_line, "ptr_add");
+                check_ptr_result_addrspace(v, fn, inst, base_ty, "ptr_add");
             }
             break;
 
@@ -3443,8 +3464,14 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
     }
 
     /* Validate all module-level debug records (PIR.md §7.1). */
+    PirSymSet dbg_names;
+    pir_symset_init(&dbg_names, mod->dbg_recs.len > 16u ? mod->dbg_recs.len : 16u);
     for (uint32_t i = 0u; i < mod->dbg_recs.len; ++i) {
         const PirDbgRec *r = &mod->dbg_recs.data[i];
+        if (r->id_name && !pir_symset_insert(&dbg_names, r->id_name)) {
+            pir_diag_error(diag, r->src_line, 0u,
+                           "duplicate debug record '!%s'", r->id_name);
+        }
         if (r->kind == PIR_DBG_NONE) {
             pir_diag_error(diag, r->src_line, 0u,
                            "undefined debug metadata reference '!%s'", r->id_name ? r->id_name : "?");
@@ -3455,20 +3482,47 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
             case PIR_DBG_CU:
             case PIR_DBG_BASE:
                 break;
-            case PIR_DBG_NAMESPACE:
+            case PIR_DBG_NAMESPACE: {
                 if (r->u.ns.parent >= mod->dbg_recs.len ||
                     (mod->dbg_recs.data[r->u.ns.parent].kind != PIR_DBG_CU &&
                      mod->dbg_recs.data[r->u.ns.parent].kind != PIR_DBG_NAMESPACE)) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_namespace '!%s' invalid parent scope", r->id_name);
+                } else {
+                    PirDbgId cur = r->u.ns.parent;
+                    uint32_t hops = 0u;
+                    while (cur < mod->dbg_recs.len && mod->dbg_recs.data[cur].kind == PIR_DBG_NAMESPACE) {
+                        if (++hops > mod->dbg_recs.len) {
+                            pir_diag_error(diag, r->src_line, 0u,
+                                           "dbg_namespace '!%s' has cyclic parent chain", r->id_name);
+                            break;
+                        }
+                        cur = mod->dbg_recs.data[cur].u.ns.parent;
+                    }
                 }
                 if (!has_file_id(mod, r->u.ns.file)) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_namespace '!%s' undeclared file id %u", r->id_name, r->u.ns.file);
                 }
                 break;
+            }
             case PIR_DBG_FUNC: {
                 PirDbgKind sk = (r->u.func.scope < mod->dbg_recs.len) ? mod->dbg_recs.data[r->u.func.scope].kind : PIR_DBG_NONE;
                 if (sk != PIR_DBG_CU && sk != PIR_DBG_NAMESPACE && sk != PIR_DBG_FUNC && sk != PIR_DBG_SCOPE) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_func '!%s' invalid scope", r->id_name);
+                } else {
+                    PirDbgId cur = r->u.func.scope;
+                    uint32_t hops = 0u;
+                    while (cur < mod->dbg_recs.len) {
+                        PirDbgKind ck = mod->dbg_recs.data[cur].kind;
+                        if (ck != PIR_DBG_SCOPE && ck != PIR_DBG_NAMESPACE && ck != PIR_DBG_FUNC) break;
+                        if (++hops > mod->dbg_recs.len) {
+                            pir_diag_error(diag, r->src_line, 0u,
+                                           "dbg_func '!%s' has cyclic scope chain", r->id_name);
+                            break;
+                        }
+                        cur = (ck == PIR_DBG_SCOPE) ? mod->dbg_recs.data[cur].u.scope.parent
+                            : (ck == PIR_DBG_NAMESPACE) ? mod->dbg_recs.data[cur].u.ns.parent
+                            : mod->dbg_recs.data[cur].u.func.scope;
+                    }
                 }
                 if (r->u.func.type_id >= mod->dbg_recs.len || mod->dbg_recs.data[r->u.func.type_id].kind != PIR_DBG_FUNC_TYPE) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_func '!%s' type must reference dbg_func_type", r->id_name);
@@ -3482,6 +3536,21 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
                 PirDbgKind pk = (r->u.scope.parent < mod->dbg_recs.len) ? mod->dbg_recs.data[r->u.scope.parent].kind : PIR_DBG_NONE;
                 if (pk != PIR_DBG_CU && pk != PIR_DBG_NAMESPACE && pk != PIR_DBG_FUNC && pk != PIR_DBG_SCOPE) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_scope '!%s' invalid parent scope", r->id_name);
+                } else {
+                    PirDbgId cur = r->u.scope.parent;
+                    uint32_t hops = 0u;
+                    while (cur < mod->dbg_recs.len) {
+                        PirDbgKind ck = mod->dbg_recs.data[cur].kind;
+                        if (ck != PIR_DBG_SCOPE && ck != PIR_DBG_NAMESPACE && ck != PIR_DBG_FUNC) break;
+                        if (++hops > mod->dbg_recs.len) {
+                            pir_diag_error(diag, r->src_line, 0u,
+                                           "dbg_scope '!%s' has cyclic parent chain", r->id_name);
+                            break;
+                        }
+                        cur = (ck == PIR_DBG_SCOPE) ? mod->dbg_recs.data[cur].u.scope.parent
+                            : (ck == PIR_DBG_NAMESPACE) ? mod->dbg_recs.data[cur].u.ns.parent
+                            : mod->dbg_recs.data[cur].u.func.scope;
+                    }
                 }
                 if (!has_file_id(mod, r->u.scope.file)) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_scope '!%s' undeclared file id %u", r->id_name, r->u.scope.file);
@@ -3517,6 +3586,18 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
                     PirDbgKind bk = (r->u.derived.base < mod->dbg_recs.len) ? mod->dbg_recs.data[r->u.derived.base].kind : PIR_DBG_NONE;
                     if (bk < PIR_DBG_BASE || bk > PIR_DBG_FUNC_TYPE) {
                         pir_diag_error(diag, r->src_line, 0u, "dbg_derived '!%s' base must be a debug type", r->id_name);
+                    } else {
+                        PirDbgId cur = r->u.derived.base;
+                        uint32_t hops = 0u;
+                        while (cur != PIR_INVALID_ID && cur < mod->dbg_recs.len &&
+                               mod->dbg_recs.data[cur].kind == PIR_DBG_DERIVED) {
+                            if (++hops > mod->dbg_recs.len) {
+                                pir_diag_error(diag, r->src_line, 0u,
+                                               "dbg_derived '!%s' has cyclic base chain", r->id_name);
+                                break;
+                            }
+                            cur = mod->dbg_recs.data[cur].u.derived.base;
+                        }
                     }
                 }
                 break;
@@ -3610,6 +3691,7 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
             }
         }
     }
+    pir_symset_destroy(&dbg_names);
 
     /* Aliases: unique name, non-extern linkage, target must be a defined symbol in this module. */
     for (uint32_t i = 0u; i < mod->aliases.len; ++i) {

@@ -346,3 +346,5 @@ void _pir_ppc64_exit(int code) {
 
 void exit(int code) { _pir_ppc64_exit(code); }
 void abort(void)    { _pir_ppc64_exit(134); }
+
+#include "pir_rt_math_a16.h"

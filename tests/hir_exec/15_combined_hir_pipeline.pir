@@ -4,7 +4,7 @@
 // EXPECT_RET: 95
 target "x86_64-unknown-linux-gnu"
 
-type @Record = { i8, i128, v4i32 }
+type @Record = layout(size 48, align 16) { @0: i8, @16: i128, @32: v4i32 }
 type @Table = [2 x @Record]
 
 export func @main() -> i32 cc "c" nounwind {

@@ -37,12 +37,6 @@
 
 #include <string.h>
 
-static uint64_t m64_align_up(uint64_t v, uint32_t al) {
-    if (al <= 1u) return v;
-    uint64_t m = (uint64_t)al - 1u;
-    return (v + m) & ~m;
-}
-
 typedef struct {
     bool     only_fp;
     uint32_t fp_count;
@@ -104,7 +98,7 @@ static void walk_m64_agg(const PirModule *mod, const PirTargetSpec *target,
         PirTypeLayout fl = pir_type_layout(mod, target, agg->fields[i]);
         uint64_t foff = (agg->kind == PIR_AGG_LAYOUT)
                         ? (agg->field_offsets ? agg->field_offsets[i] : 0u)
-                        : (packed ? pos : m64_align_up(pos, fl.align));
+                        : (packed ? pos : pir_abi_align_up(pos, fl.align));
         walk_m64_agg(mod, target, agg->fields[i], base_off + foff, packed, w);
         pos = foff + fl.size;
     }

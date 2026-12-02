@@ -82,33 +82,7 @@ static bool build_plan(const PirModule *mod, const PirTargetSpec *target,
             st.gp_used += plan->ret_info.gp_used;
         }
         start_p = 1u;
-    } else if (target->arch == PIR_ARCH_X86_64 && target->os != PIR_OS_WINDOWS &&
-               ret_type.kind == PIR_TYPE_VECTOR) {
-        uint16_t vbits = pir_vec_bits(ret_type.u.vec);
-        uint16_t mbits = target->caps.max_simd_bits;
-        /* Match simd.c:set_simd_sret_cabi: oversized vector returns lowered to sret_rax
-         * prepend a hidden ptr parameter in rdi, consuming 1 GP register before params. */
-        if (vbits > mbits && !(mbits == 128u && vbits == 256u)) {
-            st.gp_used += 1u;
-        }
-    } else if ((target->arch == PIR_ARCH_RV32 || target->arch == PIR_ARCH_PPC32 ||
-                target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430 ||
-                target->arch == PIR_ARCH_PIC18 || target->arch == PIR_ARCH_PIC16 ||
-                target->arch == PIR_ARCH_I8051 ||
-                target->arch == PIR_ARCH_M68K || target->arch == PIR_ARCH_SPARC32 ||
-                target->arch == PIR_ARCH_MIPS32 ||
-                target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1 ||
-                target->arch == PIR_ARCH_ARM32 || target->arch == PIR_ARCH_XTENSA) &&
-               ((ret_type.kind == PIR_TYPE_SCALAR && ret_type.u.scalar == PIR_SCALAR_I128) ||
-                ret_type.kind == PIR_TYPE_VECTOR)) {
-        /* Match i128.c & simd.c: 32-bit/16-bit targets prepend a hidden sret ptr for i128/vectors. */
-        st.gp_used += 1u;
-    } else if ((target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_LOONGARCH64 ||
-                target->arch == PIR_ARCH_SPARC64 ||
-                target->arch == PIR_ARCH_MIPS64 || target->arch == PIR_ARCH_PPC64 ||
-                target->arch == PIR_ARCH_S390X) &&
-               ret_type.kind == PIR_TYPE_VECTOR) {
-        /* Match simd.c: 64-bit targets with max_simd_bits==0 prepend hidden sret ptr for vector returns. */
+    } else if (pir_abi_ret_uses_hidden_sret(target, ret_type)) {
         st.gp_used += 1u;
     }
 

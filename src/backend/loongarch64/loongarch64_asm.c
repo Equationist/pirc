@@ -13,16 +13,18 @@
 
 #include "backend/asm_common.h"
 #include "backend/backend.h"
+#include "backend/isel_common.h"
 
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 
 typedef struct {
-    PirAsmBaseCtx   base;
-    const uint32_t *blk_redir;
-    bool            need_branch_relax;
-    uint32_t        local_lbl_seq;
+    PirAsmBaseCtx    base;
+    const PirModule *mod;
+    const uint32_t  *blk_redir;
+    bool             need_branch_relax;
+    uint32_t         local_lbl_seq;
 } La64AsmCtx;
 
 static bool la64_needs_sym_quote(const char *name) {
@@ -85,7 +87,9 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         case MI_RV32_SYM_ADDR: {
             const char *d = gp_name(ins->ops[0].u.preg);
             int64_t off = ins->ops[1].u.sym.offset;
-            fputs("\tla.local ", out); fputs(d, out); fputs(", ", out);
+            PirSymMeta sm = pir_isel_lookup_sym(ctx->mod, ins->ops[1].u.sym.name);
+            fputs(sm.use_got ? "\tla.global " : "\tla.local ", out);
+            fputs(d, out); fputs(", ", out);
             pir_asm_emit_sym(out, target, ins->ops[1].u.sym.name, NULL, la64_needs_sym_quote);
             fputc('\n', out);
             if (off != 0) {
@@ -389,12 +393,14 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                     fprintf(out, "\tftintrz.w.%c $ft12, %s\n\tmovfr2gr.s %s, $ft12\n", fsuf, fs, rd);
                 }
             } else if (ins->aux_width == 4u) {
-                /* Saturating float -> u32 via signed i64 + branchless clamp [0, 0xFFFFFFFF]. */
+                /* Saturating float -> u32 via signed i64 + branchless clamp [0, 0xFFFFFFFF],
+                 * then sign-extend 32->64 so rv64_frame.c's sext32_known invariant holds! */
                 fprintf(out, "\tftintrz.l.%c $ft12, %s\n\tmovfr2gr.d %s, $ft12\n", fsuf, fs, rd);
                 fprintf(out, "\tslt $t7, %s, $zero\n\tmasknez %s, %s, $t7\n", rd, rd, rd);
                 fprintf(out, "\tli.d $t7, 4294967295\n\tsltu $t8, $t7, %s\n", rd);
                 fprintf(out, "\tmasknez %s, %s, $t8\n\tmaskeqz $t7, $t7, $t8\n\tor %s, %s, $t7\n",
                         rd, rd, rd, rd);
+                fprintf(out, "\taddi.w %s, %s, 0\n", rd, rd);
             } else {
                 /* Saturating float -> u64: handle <=0/NaN -> 0, >=2^64 -> UINT64_MAX, >=2^63 -> sub 2^63 + xor MSB. */
                 uint32_t seq = ctx->local_lbl_seq++;
@@ -605,7 +611,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                         lp, mf->fn_index, redir_blk(ctx, jt->targets[k]),
                         lp, mf->fn_index, jtid);
             }
-            pir_asm_emit_section_directive(out, NULL, target, mf->pir_fn->section,
+            pir_asm_emit_section_directive(out, ctx->mod, target, mf->pir_fn->section,
                                            PIR_GSEG_DATA, false, false, true);
             return;
         }
@@ -644,12 +650,14 @@ static bool la64_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
     uint32_t *blk_redir = NULL;
     bool     *blk_skip  = NULL;
     pir_asm_build_blk_redir(mf, MI_RV32_J, &blk_redir, &blk_skip);
+    ctx->mod       = mod;
     ctx->blk_redir = blk_redir;
 
     pir_asm_emit_func_prologue(out, mod, target, mf, 2u, "@", la64_needs_sym_quote);
     pir_asm_emit_blocks(out, mod, target, mf, blk_redir, blk_skip, MI_RV32_J, false, emit_inst, ctx);
     pir_asm_emit_func_epilogue(out, mod, target, mf, la64_needs_sym_quote);
 
+    ctx->mod       = NULL;
     ctx->blk_redir = NULL;
     free(blk_redir);
     free(blk_skip);

@@ -63,6 +63,7 @@ bool       pir_operand_eq_exact(PirOperand a, PirOperand b);
 bool       pir_op_const_int_op(const PirFunction *fn, PirOperand op, PirOperand *imm_out);
 bool       pir_op_const_int(const PirFunction *fn, PirOperand op, uint64_t *out);
 bool       pir_op_const_i64(const PirFunction *fn, PirOperand op, int64_t *out);
+void       pir_init_materialize_inst(PirModule *mod, PirInst *dst, PirType ty, PirOperand op);
 PirValueId pir_emit_materialize_op(PirModule *mod, PirFunction *fn,
                                    PirBlockId bid, PirInstIdVec *out_insts,
                                    PirValueId dst_val, const char *prefix,

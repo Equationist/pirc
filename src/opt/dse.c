@@ -391,13 +391,7 @@ static void dse_process_block(DseCtx *ctx, PirBlockId b, const ActiveLoadVec *pa
                                 ctx->alias[ins->results[0]] = pir_val_alias_resolve(ctx->alias, ctx->nvals, as->val.u.val);
                                 dead[j] = true;
                             } else {
-                                PirOpcode cop = (as->val.kind == PIR_OPER_SYM) ? PIR_OP_ADDR : PIR_OP_CONST;
-                                ins->op            = cop;
-                                ins->flags         = PIR_FLAG_NONE;
-                                ins->align         = 0u;
-                                ins->operands      = pir_alloc_ops(ctx->mod, 1u);
-                                ins->operands[0]   = as->val;
-                                ins->operand_count = 1u;
+                                pir_init_materialize_inst(ctx->mod, ins, ins->ty, as->val);
                             }
                             forwarded = true;
                             break;

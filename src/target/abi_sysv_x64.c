@@ -41,12 +41,6 @@ static SysvClass merge_cls(SysvClass a, SysvClass b) {
     return EB_SSEUP;
 }
 
-static uint64_t sysv_align_up(uint64_t v, uint32_t al) {
-    if (al <= 1u) return v;
-    uint64_t m = (uint64_t)al - 1u;
-    return (v + m) & ~m;
-}
-
 static void walk_sysv(const PirModule *mod, const PirTargetSpec *target,
                       PirType ty, uint64_t base_off, SysvAggWalk *w,
                       uint16_t *seen_off) {
@@ -149,7 +143,7 @@ static void walk_sysv(const PirModule *mod, const PirTargetSpec *target,
             PirTypeLayout fl = pir_type_layout(mod, target, agg->fields[i]);
             uint64_t foff = (agg->kind == PIR_AGG_LAYOUT)
                             ? (agg->field_offsets ? agg->field_offsets[i] : 0u)
-                            : ((agg->kind == PIR_AGG_STRUCT) ? sysv_align_up(pos, fl.align) : pos);
+                            : ((agg->kind == PIR_AGG_STRUCT) ? pir_abi_align_up(pos, fl.align) : pos);
             walk_sysv(mod, target, agg->fields[i], base_off + foff, w, seen_off);
             pos = foff + fl.size;
         }

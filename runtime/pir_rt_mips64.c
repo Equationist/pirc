@@ -288,3 +288,6 @@ double fabs(double x) { return x < 0.0 ? -x : x; }
 float  fabsf(float x) { return x < 0.0f ? -x : x; }
 double sqrt(double x) { double r; __asm__("sqrt.d %0, %1" : "=f"(r) : "f"(x)); return r; }
 float  sqrtf(float x) { float  r; __asm__("sqrt.s %0, %1" : "=f"(r) : "f"(x)); return r; }
+
+#define PIR_RT_HAS_SQRT 1
+#include "pir_rt_math_a16.h"

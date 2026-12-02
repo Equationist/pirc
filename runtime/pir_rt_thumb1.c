@@ -1157,3 +1157,6 @@ int printf(const char *fmt, ...) {
 
 void exit(int code) { __pir_t2_exit(code & 0xFF); }
 void abort(void)    { __pir_t2_exit(132); }
+
+#define PIR_RT_SOFT_FLOAT 1
+#include "pir_rt_math_a16.h"

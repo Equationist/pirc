@@ -968,8 +968,7 @@ static PirInstId gvn_insert_inst_before(GvnCtx *ctx, PirBlockId b, uint32_t *j_i
 static bool gvn_extract_range_bound(GvnCtx *ctx, const PirInst *c,
                                     PirOperand *x_out, PirType *ty_out, uint32_t *bits_out,
                                     uint64_t *bound_out, bool *is_lo_out, bool *is_signed_out) {
-    if (c->operand_count != 2u || c->ty.kind != PIR_TYPE_SCALAR ||
-        c->ty.u.scalar == PIR_SCALAR_IPTR) return false;
+    if (c->operand_count != 2u || c->ty.kind != PIR_TYPE_SCALAR) return false;
     uint32_t xb = pir_scalar_int_bits(c->ty);
     if (xb != 8u && xb != 16u && xb != 32u && xb != 64u) return false;
 
@@ -1057,241 +1056,232 @@ static void gvn_rewrite_bool_not(GvnCtx *ctx, PirInst *ins, PirValueId bv) {
     ins->operands[1] = make_canon_imm(0u, 8u, i8_ty);
 }
 
-static bool try_simplify_identity(GvnCtx *ctx, PirBlockId blk_id, uint32_t *j_io, PirInstId iid) {
-    PirInst *ins = &ctx->fn->insts.data[iid];
-    PirValueId res = ins->results[0];
-    if (res == PIR_INVALID_ID || ins->results[1] != PIR_INVALID_ID) return false;
-    PirType i8_ty = pir_type_scalar(PIR_SCALAR_I8);
+/* Redundant trunc(zext(x)) / trunc(sext(x)) -> x, zext(trunc(x)) -> x, and sext -> zext. */
+static bool gvn_fold_cast(GvnCtx *ctx, PirInst *ins, PirValueId res) {
+    if (ins->operand_count != 1u || ins->operands[0].kind != PIR_OPER_VAL ||
+        ins->ty.kind != PIR_TYPE_SCALAR) {
+        return false;
+    }
+    uint32_t dst_bits = pir_scalar_int_bits(ins->ty);
+    uint32_t src_bits = pir_scalar_int_bits(ins->operands[0].type);
+    PirValueId sv = ins->operands[0].u.val;
+    if (dst_bits == 0u || sv >= ctx->nvals) return false;
 
-    /* Redundant trunc(zext(x)) / trunc(sext(x)) -> x, zext(trunc(x)) -> x, and sext -> zext. */
-    if ((ins->op == PIR_OP_TRUNC || ins->op == PIR_OP_ZEXT || ins->op == PIR_OP_SEXT) &&
-        ins->operand_count == 1u && ins->operands[0].kind == PIR_OPER_VAL &&
-        ins->ty.kind == PIR_TYPE_SCALAR) {
-        uint32_t dst_bits = pir_scalar_int_bits(ins->ty);
-        uint32_t src_bits = pir_scalar_int_bits(ins->operands[0].type);
-        PirValueId sv = ins->operands[0].u.val;
-        if (dst_bits > 0u && sv < ctx->nvals) {
-            PirInstId did = ctx->fn->values.data[sv].def_inst;
-            if (did != PIR_INVALID_ID) {
-                const PirInst *d = &ctx->fn->insts.data[did];
-                if (ins->op == PIR_OP_TRUNC &&
-                    (d->op == PIR_OP_ZEXT || d->op == PIR_OP_SEXT) &&
-                    d->operand_count == 1u && d->operands[0].kind == PIR_OPER_VAL &&
-                    pir_type_eq(d->operands[0].type, ins->ty)) {
-                    ctx->alias[res] = resolve_alias(ctx, d->operands[0].u.val);
-                    return true;
-                }
-                /* trunc.iN(and.iM(x, C)) -> trunc.iN(x) when C preserves all low N bits. */
-                if (ins->op == PIR_OP_TRUNC && d->op == PIR_OP_AND && d->operand_count == 2u) {
-                    uint32_t sbits = pir_scalar_int_bits(d->ty);
-                    uint64_t dmask = pir_mask_bits(dst_bits);
-                    uint64_t mc = 0u;
-                    if (sbits > dst_bits) {
-                        if (get_int_const(ctx, d->operands[1], sbits, &mc) &&
-                            (mc & dmask) == dmask && d->operands[0].kind == PIR_OPER_VAL) {
-                            ins->operands[0] = d->operands[0];
-                            ins->operands[0].u.val = resolve_alias(ctx, ins->operands[0].u.val);
-                            return false;
-                        }
-                        if (get_int_const(ctx, d->operands[0], sbits, &mc) &&
-                            (mc & dmask) == dmask && d->operands[1].kind == PIR_OPER_VAL) {
-                            ins->operands[0] = d->operands[1];
-                            ins->operands[0].u.val = resolve_alias(ctx, ins->operands[0].u.val);
-                            return false;
-                        }
-                    }
-                }
-                if (ins->op == PIR_OP_ZEXT && d->op == PIR_OP_TRUNC &&
-                    d->operand_count == 1u && d->operands[0].kind == PIR_OPER_VAL &&
-                    pir_type_eq(d->operands[0].type, ins->ty)) {
-                    uint32_t mid_bits = pir_scalar_int_bits(d->ty);
-                    PirValueId xv = resolve_alias(ctx, d->operands[0].u.val);
-                    if (mid_bits > 0u && mid_bits < dst_bits && xv < ctx->nvals) {
-                        uint64_t mid_mask = pir_mask_bits(mid_bits);
-                        uint64_t dst_mask = pir_mask_bits(dst_bits);
-                        uint64_t kz = gvn_known_zero_bits_op(ctx, d->operands[0], dst_bits, 0);
-                        if (((~mid_mask) & dst_mask & (~kz)) == 0u) {
-                            ctx->alias[res] = xv;
-                            return true;
-                        }
-                    }
-                }
-                /* sext(x) -> zext(x) when x is provably non-negative (MSB known 0). */
-                if (ins->op == PIR_OP_SEXT && src_bits > 0u && src_bits < dst_bits &&
-                    (gvn_is_known_nonneg(ctx, d, src_bits) ||
-                     ((gvn_known_zero_bits_op(ctx, ins->operands[0], src_bits, 0) >> (src_bits - 1u)) & 1u) != 0u)) {
-                    ins->op = PIR_OP_ZEXT;
-                    return false;
-                }
+    PirInstId did = ctx->fn->values.data[sv].def_inst;
+    if (did == PIR_INVALID_ID) return false;
+    const PirInst *d = &ctx->fn->insts.data[did];
+
+    if (ins->op == PIR_OP_TRUNC &&
+        (d->op == PIR_OP_ZEXT || d->op == PIR_OP_SEXT) &&
+        d->operand_count == 1u && d->operands[0].kind == PIR_OPER_VAL &&
+        pir_type_eq(d->operands[0].type, ins->ty)) {
+        ctx->alias[res] = resolve_alias(ctx, d->operands[0].u.val);
+        return true;
+    }
+    /* trunc.iN(and.iM(x, C)) -> trunc.iN(x) when C preserves all low N bits. */
+    if (ins->op == PIR_OP_TRUNC && d->op == PIR_OP_AND && d->operand_count == 2u) {
+        uint32_t sbits = pir_scalar_int_bits(d->ty);
+        uint64_t dmask = pir_mask_bits(dst_bits);
+        uint64_t mc = 0u;
+        if (sbits > dst_bits) {
+            if (get_int_const(ctx, d->operands[1], sbits, &mc) &&
+                (mc & dmask) == dmask && d->operands[0].kind == PIR_OPER_VAL) {
+                ins->operands[0] = d->operands[0];
+                ins->operands[0].u.val = resolve_alias(ctx, ins->operands[0].u.val);
+                return false;
+            }
+            if (get_int_const(ctx, d->operands[0], sbits, &mc) &&
+                (mc & dmask) == dmask && d->operands[1].kind == PIR_OPER_VAL) {
+                ins->operands[0] = d->operands[1];
+                ins->operands[0].u.val = resolve_alias(ctx, ins->operands[0].u.val);
+                return false;
             }
         }
     }
+    if (ins->op == PIR_OP_ZEXT && d->op == PIR_OP_TRUNC &&
+        d->operand_count == 1u && d->operands[0].kind == PIR_OPER_VAL &&
+        pir_type_eq(d->operands[0].type, ins->ty)) {
+        uint32_t mid_bits = pir_scalar_int_bits(d->ty);
+        PirValueId xv = resolve_alias(ctx, d->operands[0].u.val);
+        if (mid_bits > 0u && mid_bits < dst_bits && xv < ctx->nvals) {
+            uint64_t mid_mask = pir_mask_bits(mid_bits);
+            uint64_t dst_mask = pir_mask_bits(dst_bits);
+            uint64_t kz = gvn_known_zero_bits_op(ctx, d->operands[0], dst_bits, 0);
+            if (((~mid_mask) & dst_mask & (~kz)) == 0u) {
+                ctx->alias[res] = xv;
+                return true;
+            }
+        }
+    }
+    /* sext(x) -> zext(x) when x is provably non-negative (MSB known 0). */
+    if (ins->op == PIR_OP_SEXT && src_bits > 0u && src_bits < dst_bits &&
+        (gvn_is_known_nonneg(ctx, d, src_bits) ||
+         ((gvn_known_zero_bits_op(ctx, ins->operands[0], src_bits, 0) >> (src_bits - 1u)) & 1u) != 0u)) {
+        ins->op = PIR_OP_ZEXT;
+        return false;
+    }
+    return false;
+}
+
+/* Signed/unsigned-zero, known-bounds, cmp(select), and boolean cmp_eq/cmp_ne folds. */
+static bool gvn_fold_cmp(GvnCtx *ctx, PirInst *ins, PirValueId res) {
+    if (ins->operand_count != 2u || ins->ty.kind != PIR_TYPE_SCALAR) return false;
+    uint32_t cbits = pir_scalar_int_bits(ins->ty);
+    if (cbits == 0u) return false;
+    PirType i8_ty = pir_type_scalar(PIR_SCALAR_I8);
 
     /* Signed-zero compare folding for provably non-negative operands (MSB known 0). */
     if ((ins->op == PIR_OP_CMP_LT_S || ins->op == PIR_OP_CMP_LE_S ||
-         ins->op == PIR_OP_CMP_GT_S || ins->op == PIR_OP_CMP_GE_S) &&
-        ins->operand_count == 2u && ins->ty.kind == PIR_TYPE_SCALAR &&
-        ins->ty.u.scalar != PIR_SCALAR_IPTR) {
-        uint32_t cbits = pir_scalar_int_bits(ins->ty);
-        if (cbits > 1u) {
-            uint64_t sign_bit = UINT64_C(1) << (cbits - 1u);
-            uint64_t zc = 0u;
-            if (get_int_const(ctx, ins->operands[1], cbits, &zc) && zc == 0u &&
-                (gvn_known_zero_bits_op(ctx, ins->operands[0], cbits, 0) & sign_bit) != 0u) {
-                if (ins->op == PIR_OP_CMP_LT_S) { rewrite_to_const_int(ctx, ins, 0u, i8_ty); return true; }
-                if (ins->op == PIR_OP_CMP_GE_S) { rewrite_to_const_int(ctx, ins, 1u, i8_ty); return true; }
-                ins->op = (ins->op == PIR_OP_CMP_LE_S) ? PIR_OP_CMP_EQ : PIR_OP_CMP_NE;
-            } else if (get_int_const(ctx, ins->operands[0], cbits, &zc) && zc == 0u &&
-                       (gvn_known_zero_bits_op(ctx, ins->operands[1], cbits, 0) & sign_bit) != 0u) {
-                if (ins->op == PIR_OP_CMP_GT_S) { rewrite_to_const_int(ctx, ins, 0u, i8_ty); return true; }
-                if (ins->op == PIR_OP_CMP_LE_S) { rewrite_to_const_int(ctx, ins, 1u, i8_ty); return true; }
-                ins->op = (ins->op == PIR_OP_CMP_GE_S) ? PIR_OP_CMP_EQ : PIR_OP_CMP_NE;
-            }
+         ins->op == PIR_OP_CMP_GT_S || ins->op == PIR_OP_CMP_GE_S) && cbits > 1u) {
+        uint64_t sign_bit = UINT64_C(1) << (cbits - 1u);
+        uint64_t zc = 0u;
+        if (get_int_const(ctx, ins->operands[1], cbits, &zc) && zc == 0u &&
+            (gvn_known_zero_bits_op(ctx, ins->operands[0], cbits, 0) & sign_bit) != 0u) {
+            if (ins->op == PIR_OP_CMP_LT_S) { rewrite_to_const_int(ctx, ins, 0u, i8_ty); return true; }
+            if (ins->op == PIR_OP_CMP_GE_S) { rewrite_to_const_int(ctx, ins, 1u, i8_ty); return true; }
+            ins->op = (ins->op == PIR_OP_CMP_LE_S) ? PIR_OP_CMP_EQ : PIR_OP_CMP_NE;
+        } else if (get_int_const(ctx, ins->operands[0], cbits, &zc) && zc == 0u &&
+                   (gvn_known_zero_bits_op(ctx, ins->operands[1], cbits, 0) & sign_bit) != 0u) {
+            if (ins->op == PIR_OP_CMP_GT_S) { rewrite_to_const_int(ctx, ins, 0u, i8_ty); return true; }
+            if (ins->op == PIR_OP_CMP_LE_S) { rewrite_to_const_int(ctx, ins, 1u, i8_ty); return true; }
+            ins->op = (ins->op == PIR_OP_CMP_GE_S) ? PIR_OP_CMP_EQ : PIR_OP_CMP_NE;
         }
     }
 
     /* Unsigned-zero and known-bounds compare folding. */
-    if ((ins->op == PIR_OP_CMP_LT_U || ins->op == PIR_OP_CMP_LE_U ||
-         ins->op == PIR_OP_CMP_GT_U || ins->op == PIR_OP_CMP_GE_U) &&
-        ins->operand_count == 2u && ins->ty.kind == PIR_TYPE_SCALAR) {
-        uint32_t cbits = pir_scalar_int_bits(ins->ty);
-        if (cbits > 0u) {
-            uint64_t ua = 0u, ub = 0u;
-            bool has_ua = get_int_const(ctx, ins->operands[0], cbits, &ua);
-            bool has_ub = get_int_const(ctx, ins->operands[1], cbits, &ub);
-            if (has_ub && ub == 0u) {
-                if (ins->op == PIR_OP_CMP_LT_U) { rewrite_to_const_int(ctx, ins, 0u, i8_ty); return true; }
-                if (ins->op == PIR_OP_CMP_GE_U) { rewrite_to_const_int(ctx, ins, 1u, i8_ty); return true; }
-                ins->op = (ins->op == PIR_OP_CMP_LE_U) ? PIR_OP_CMP_EQ : PIR_OP_CMP_NE;
-            } else if (has_ua && ua == 0u) {
-                if (ins->op == PIR_OP_CMP_GT_U) { rewrite_to_const_int(ctx, ins, 0u, i8_ty); return true; }
-                if (ins->op == PIR_OP_CMP_LE_U) { rewrite_to_const_int(ctx, ins, 1u, i8_ty); return true; }
-                ins->op = (ins->op == PIR_OP_CMP_GE_U) ? PIR_OP_CMP_EQ : PIR_OP_CMP_NE;
-            } else if (ins->ty.u.scalar != PIR_SCALAR_IPTR) {
-                uint64_t cmask = pir_mask_bits(cbits);
-                if (has_ub) {
-                    uint64_t max_u = (~gvn_known_zero_bits_op(ctx, ins->operands[0], cbits, 0)) & cmask;
-                    if (max_u < ub) {
-                        uint64_t fv = (ins->op == PIR_OP_CMP_LT_U || ins->op == PIR_OP_CMP_LE_U) ? 1u : 0u;
-                        rewrite_to_const_int(ctx, ins, fv, i8_ty);
-                        return true;
-                    }
-                    if (max_u <= ub && (ins->op == PIR_OP_CMP_LE_U || ins->op == PIR_OP_CMP_GT_U)) {
-                        rewrite_to_const_int(ctx, ins, (ins->op == PIR_OP_CMP_LE_U) ? 1u : 0u, i8_ty);
-                        return true;
-                    }
-                } else if (has_ua) {
-                    uint64_t max_u = (~gvn_known_zero_bits_op(ctx, ins->operands[1], cbits, 0)) & cmask;
-                    if (max_u < ua) {
-                        uint64_t fv = (ins->op == PIR_OP_CMP_GT_U || ins->op == PIR_OP_CMP_GE_U) ? 1u : 0u;
-                        rewrite_to_const_int(ctx, ins, fv, i8_ty);
-                        return true;
-                    }
-                    if (max_u <= ua && (ins->op == PIR_OP_CMP_GE_U || ins->op == PIR_OP_CMP_LT_U)) {
-                        rewrite_to_const_int(ctx, ins, (ins->op == PIR_OP_CMP_GE_U) ? 1u : 0u, i8_ty);
-                        return true;
-                    }
+    if (ins->op == PIR_OP_CMP_LT_U || ins->op == PIR_OP_CMP_LE_U ||
+        ins->op == PIR_OP_CMP_GT_U || ins->op == PIR_OP_CMP_GE_U) {
+        uint64_t ua = 0u, ub = 0u;
+        bool has_ua = get_int_const(ctx, ins->operands[0], cbits, &ua);
+        bool has_ub = get_int_const(ctx, ins->operands[1], cbits, &ub);
+        if (has_ub && ub == 0u) {
+            if (ins->op == PIR_OP_CMP_LT_U) { rewrite_to_const_int(ctx, ins, 0u, i8_ty); return true; }
+            if (ins->op == PIR_OP_CMP_GE_U) { rewrite_to_const_int(ctx, ins, 1u, i8_ty); return true; }
+            ins->op = (ins->op == PIR_OP_CMP_LE_U) ? PIR_OP_CMP_EQ : PIR_OP_CMP_NE;
+        } else if (has_ua && ua == 0u) {
+            if (ins->op == PIR_OP_CMP_GT_U) { rewrite_to_const_int(ctx, ins, 0u, i8_ty); return true; }
+            if (ins->op == PIR_OP_CMP_LE_U) { rewrite_to_const_int(ctx, ins, 1u, i8_ty); return true; }
+            ins->op = (ins->op == PIR_OP_CMP_GE_U) ? PIR_OP_CMP_EQ : PIR_OP_CMP_NE;
+        } else {
+            uint64_t cmask = pir_mask_bits(cbits);
+            if (has_ub) {
+                uint64_t max_u = (~gvn_known_zero_bits_op(ctx, ins->operands[0], cbits, 0)) & cmask;
+                if (max_u < ub) {
+                    uint64_t fv = (ins->op == PIR_OP_CMP_LT_U || ins->op == PIR_OP_CMP_LE_U) ? 1u : 0u;
+                    rewrite_to_const_int(ctx, ins, fv, i8_ty);
+                    return true;
+                }
+                if (max_u <= ub && (ins->op == PIR_OP_CMP_LE_U || ins->op == PIR_OP_CMP_GT_U)) {
+                    rewrite_to_const_int(ctx, ins, (ins->op == PIR_OP_CMP_LE_U) ? 1u : 0u, i8_ty);
+                    return true;
+                }
+            } else if (has_ua) {
+                uint64_t max_u = (~gvn_known_zero_bits_op(ctx, ins->operands[1], cbits, 0)) & cmask;
+                if (max_u < ua) {
+                    uint64_t fv = (ins->op == PIR_OP_CMP_GT_U || ins->op == PIR_OP_CMP_GE_U) ? 1u : 0u;
+                    rewrite_to_const_int(ctx, ins, fv, i8_ty);
+                    return true;
+                }
+                if (max_u <= ua && (ins->op == PIR_OP_CMP_GE_U || ins->op == PIR_OP_CMP_LT_U)) {
+                    rewrite_to_const_int(ctx, ins, (ins->op == PIR_OP_CMP_GE_U) ? 1u : 0u, i8_ty);
+                    return true;
                 }
             }
         }
     }
 
     /* Fold cmp(select(c, K1, K2), K) and 3-way cmp(select(c1, K1, select(c2, K2, K3)), K). */
-    if (ins->op >= PIR_OP_CMP_EQ && ins->op <= PIR_OP_CMP_GE_U &&
-        ins->operand_count == 2u && ins->ty.kind == PIR_TYPE_SCALAR) {
-        uint32_t cbits = pir_scalar_int_bits(ins->ty);
-        if (cbits > 0u) {
-            PirOpcode cmp_op = ins->op;
-            PirOperand sel_op;
-            uint64_t rhs_k = 0u;
-            bool ok_cmp = false;
-            if (ins->operands[0].kind == PIR_OPER_VAL && get_int_const(ctx, ins->operands[1], cbits, &rhs_k)) {
-                sel_op = ins->operands[0];
+    {
+        PirOpcode cmp_op = ins->op;
+        PirOperand sel_op;
+        uint64_t rhs_k = 0u;
+        bool ok_cmp = false;
+        if (ins->operands[0].kind == PIR_OPER_VAL && get_int_const(ctx, ins->operands[1], cbits, &rhs_k)) {
+            sel_op = ins->operands[0];
+            ok_cmp = true;
+        } else if (ins->operands[1].kind == PIR_OPER_VAL && get_int_const(ctx, ins->operands[0], cbits, &rhs_k)) {
+            PirOpcode sw;
+            if (pir_cmp_swap(cmp_op, &sw)) {
+                cmp_op = sw;
+                sel_op = ins->operands[1];
                 ok_cmp = true;
-            } else if (ins->operands[1].kind == PIR_OPER_VAL && get_int_const(ctx, ins->operands[0], cbits, &rhs_k)) {
-                PirOpcode sw;
-                if (pir_cmp_swap(cmp_op, &sw)) {
-                    cmp_op = sw;
-                    sel_op = ins->operands[1];
-                    ok_cmp = true;
-                }
             }
-            if (ok_cmp && sel_op.u.val < ctx->fn->values.len) {
-                PirValueId sv = resolve_alias(ctx, sel_op.u.val);
-                PirInstId sdid = ctx->fn->values.data[sv].def_inst;
-                if (sdid != PIR_INVALID_ID && sdid < ctx->fn->insts.len &&
-                    ctx->fn->insts.data[sdid].op == PIR_OP_SELECT &&
-                    ctx->fn->insts.data[sdid].operand_count == 3u) {
-                    const PirInst *sel = &ctx->fn->insts.data[sdid];
-                    PirOperand c1_op = sel->operands[0];
-                    if (c1_op.kind == PIR_OPER_VAL) c1_op.u.val = resolve_alias(ctx, c1_op.u.val);
-                    bool c1_bool = (c1_op.kind == PIR_OPER_VAL && c1_op.u.val < ctx->fn->values.len &&
-                                    pir_type_eq(ctx->fn->values.data[c1_op.u.val].type, i8_ty) &&
-                                    ((~gvn_known_zero_bits_op(ctx, c1_op, 8u, 0)) & 0xFFu) <= 1u);
-                    uint64_t k1 = 0u, k2 = 0u;
-                    bool has_k1 = get_int_const(ctx, sel->operands[1], cbits, &k1);
-                    bool has_k2 = get_int_const(ctx, sel->operands[2], cbits, &k2);
-                    if (c1_bool && has_k1 && has_k2) {
-                        uint64_t r1 = 0u, r2 = 0u;
-                        if (pir_eval_int_cmp_u64(cmp_op, k1, rhs_k, cbits, &r1) &&
-                            pir_eval_int_cmp_u64(cmp_op, k2, rhs_k, cbits, &r2)) {
-                            if (r1 == r2) {
-                                rewrite_to_const_int(ctx, ins, r1, i8_ty);
-                                return true;
-                            }
-                            if (r1 == 1u && r2 == 0u) {
-                                ctx->alias[res] = c1_op.u.val;
-                                return true;
-                            }
-                            if (r1 == 0u && r2 == 1u) {
-                                gvn_rewrite_bool_not(ctx, ins, c1_op.u.val);
-                                return false;
-                            }
+        }
+        if (ok_cmp && sel_op.u.val < ctx->fn->values.len) {
+            PirValueId sv = resolve_alias(ctx, sel_op.u.val);
+            PirInstId sdid = ctx->fn->values.data[sv].def_inst;
+            if (sdid != PIR_INVALID_ID && sdid < ctx->fn->insts.len &&
+                ctx->fn->insts.data[sdid].op == PIR_OP_SELECT &&
+                ctx->fn->insts.data[sdid].operand_count == 3u) {
+                const PirInst *sel = &ctx->fn->insts.data[sdid];
+                PirOperand c1_op = sel->operands[0];
+                if (c1_op.kind == PIR_OPER_VAL) c1_op.u.val = resolve_alias(ctx, c1_op.u.val);
+                bool c1_bool = (c1_op.kind == PIR_OPER_VAL && c1_op.u.val < ctx->fn->values.len &&
+                                pir_type_eq(ctx->fn->values.data[c1_op.u.val].type, i8_ty) &&
+                                ((~gvn_known_zero_bits_op(ctx, c1_op, 8u, 0)) & 0xFFu) <= 1u);
+                uint64_t k1 = 0u, k2 = 0u;
+                bool has_k1 = get_int_const(ctx, sel->operands[1], cbits, &k1);
+                bool has_k2 = get_int_const(ctx, sel->operands[2], cbits, &k2);
+                if (c1_bool && has_k1 && has_k2) {
+                    uint64_t r1 = 0u, r2 = 0u;
+                    if (pir_eval_int_cmp_u64(cmp_op, k1, rhs_k, cbits, &r1) &&
+                        pir_eval_int_cmp_u64(cmp_op, k2, rhs_k, cbits, &r2)) {
+                        if (r1 == r2) {
+                            rewrite_to_const_int(ctx, ins, r1, i8_ty);
+                            return true;
                         }
-                    } else if (c1_bool && has_k1 && sel->operands[2].kind == PIR_OPER_VAL) {
-                        PirValueId s2v = resolve_alias(ctx, sel->operands[2].u.val);
-                        PirInstId s2did = (s2v < ctx->fn->values.len) ? ctx->fn->values.data[s2v].def_inst : PIR_INVALID_ID;
-                        if (s2did != PIR_INVALID_ID && s2did < ctx->fn->insts.len &&
-                            ctx->fn->insts.data[s2did].op == PIR_OP_SELECT &&
-                            ctx->fn->insts.data[s2did].operand_count == 3u) {
-                            const PirInst *sel2 = &ctx->fn->insts.data[s2did];
-                            PirOperand c2_op = sel2->operands[0];
-                            if (c2_op.kind == PIR_OPER_VAL) c2_op.u.val = resolve_alias(ctx, c2_op.u.val);
-                            bool c2_bool = (c2_op.kind == PIR_OPER_VAL && c2_op.u.val < ctx->fn->values.len &&
-                                            pir_type_eq(ctx->fn->values.data[c2_op.u.val].type, i8_ty) &&
-                                            ((~gvn_known_zero_bits_op(ctx, c2_op, 8u, 0)) & 0xFFu) <= 1u);
-                            uint64_t k2a = 0u, k2b = 0u, r1 = 0u, r2a = 0u, r2b = 0u;
-                            if (c2_bool &&
-                                get_int_const(ctx, sel2->operands[1], cbits, &k2a) &&
-                                get_int_const(ctx, sel2->operands[2], cbits, &k2b) &&
-                                pir_eval_int_cmp_u64(cmp_op, k1, rhs_k, cbits, &r1) &&
-                                pir_eval_int_cmp_u64(cmp_op, k2a, rhs_k, cbits, &r2a) &&
-                                pir_eval_int_cmp_u64(cmp_op, k2b, rhs_k, cbits, &r2b)) {
-                                PirValueId pick_v = PIR_INVALID_ID;
-                                bool invert_pick = false;
-                                if (r2a == r2b) {
-                                    if (r1 == r2a) { rewrite_to_const_int(ctx, ins, r1, i8_ty); return true; }
-                                    pick_v = c1_op.u.val;
-                                    invert_pick = (r1 == 0u);
-                                } else {
-                                    PirInstId c1d = ctx->fn->values.data[c1_op.u.val].def_inst;
-                                    PirInstId c2d = ctx->fn->values.data[c2_op.u.val].def_inst;
-                                    if (c1d != PIR_INVALID_ID && c2d != PIR_INVALID_ID &&
-                                        gvn_cmps_mutually_exclusive(&ctx->fn->insts.data[c1d], &ctx->fn->insts.data[c2d])) {
-                                        if (r1 == r2b) {
-                                            pick_v = c2_op.u.val;
-                                            invert_pick = (r2a == 0u);
-                                        }
+                        if (r1 == 1u && r2 == 0u) {
+                            ctx->alias[res] = c1_op.u.val;
+                            return true;
+                        }
+                        if (r1 == 0u && r2 == 1u) {
+                            gvn_rewrite_bool_not(ctx, ins, c1_op.u.val);
+                            return false;
+                        }
+                    }
+                } else if (c1_bool && has_k1 && sel->operands[2].kind == PIR_OPER_VAL) {
+                    PirValueId s2v = resolve_alias(ctx, sel->operands[2].u.val);
+                    PirInstId s2did = (s2v < ctx->fn->values.len) ? ctx->fn->values.data[s2v].def_inst : PIR_INVALID_ID;
+                    if (s2did != PIR_INVALID_ID && s2did < ctx->fn->insts.len &&
+                        ctx->fn->insts.data[s2did].op == PIR_OP_SELECT &&
+                        ctx->fn->insts.data[s2did].operand_count == 3u) {
+                        const PirInst *sel2 = &ctx->fn->insts.data[s2did];
+                        PirOperand c2_op = sel2->operands[0];
+                        if (c2_op.kind == PIR_OPER_VAL) c2_op.u.val = resolve_alias(ctx, c2_op.u.val);
+                        bool c2_bool = (c2_op.kind == PIR_OPER_VAL && c2_op.u.val < ctx->fn->values.len &&
+                                        pir_type_eq(ctx->fn->values.data[c2_op.u.val].type, i8_ty) &&
+                                        ((~gvn_known_zero_bits_op(ctx, c2_op, 8u, 0)) & 0xFFu) <= 1u);
+                        uint64_t k2a = 0u, k2b = 0u, r1 = 0u, r2a = 0u, r2b = 0u;
+                        if (c2_bool &&
+                            get_int_const(ctx, sel2->operands[1], cbits, &k2a) &&
+                            get_int_const(ctx, sel2->operands[2], cbits, &k2b) &&
+                            pir_eval_int_cmp_u64(cmp_op, k1, rhs_k, cbits, &r1) &&
+                            pir_eval_int_cmp_u64(cmp_op, k2a, rhs_k, cbits, &r2a) &&
+                            pir_eval_int_cmp_u64(cmp_op, k2b, rhs_k, cbits, &r2b)) {
+                            PirValueId pick_v = PIR_INVALID_ID;
+                            bool invert_pick = false;
+                            if (r2a == r2b) {
+                                if (r1 == r2a) { rewrite_to_const_int(ctx, ins, r1, i8_ty); return true; }
+                                pick_v = c1_op.u.val;
+                                invert_pick = (r1 == 0u);
+                            } else {
+                                PirInstId c1d = ctx->fn->values.data[c1_op.u.val].def_inst;
+                                PirInstId c2d = ctx->fn->values.data[c2_op.u.val].def_inst;
+                                if (c1d != PIR_INVALID_ID && c2d != PIR_INVALID_ID &&
+                                    gvn_cmps_mutually_exclusive(&ctx->fn->insts.data[c1d], &ctx->fn->insts.data[c2d])) {
+                                    if (r1 == r2b) {
+                                        pick_v = c2_op.u.val;
+                                        invert_pick = (r2a == 0u);
                                     }
                                 }
-                                if (pick_v != PIR_INVALID_ID) {
-                                    if (!invert_pick) {
-                                        ctx->alias[res] = pick_v;
-                                        return true;
-                                    }
-                                    gvn_rewrite_bool_not(ctx, ins, pick_v);
-                                    return false;
+                            }
+                            if (pick_v != PIR_INVALID_ID) {
+                                if (!invert_pick) {
+                                    ctx->alias[res] = pick_v;
+                                    return true;
                                 }
+                                gvn_rewrite_bool_not(ctx, ins, pick_v);
+                                return false;
                             }
                         }
                     }
@@ -1301,197 +1291,198 @@ static bool try_simplify_identity(GvnCtx *ctx, PirBlockId blk_id, uint32_t *j_io
     }
 
     /* Fold cmp_ne/cmp_eq with 0/1 boolean operands and single-bit tests. */
-    if ((ins->op == PIR_OP_CMP_NE || ins->op == PIR_OP_CMP_EQ) &&
-        ins->operand_count == 2u && ins->ty.kind == PIR_TYPE_SCALAR) {
-        uint32_t cbits = pir_scalar_int_bits(ins->ty);
-        if (cbits > 0u) {
-            uint64_t zc = 0u;
-            PirOperand var_op;
-            bool has_zero = false;
-            bool has_one  = false;
-            if (get_int_const(ctx, ins->operands[1], cbits, &zc) &&
-                ins->operands[0].kind == PIR_OPER_VAL) {
-                var_op = ins->operands[0];
-                has_zero = (zc == 0u);
-                has_one  = (zc == 1u);
-            } else if (get_int_const(ctx, ins->operands[0], cbits, &zc) &&
-                       ins->operands[1].kind == PIR_OPER_VAL) {
-                var_op = ins->operands[1];
-                has_zero = (zc == 0u);
-                has_one  = (zc == 1u);
+    if (ins->op == PIR_OP_CMP_NE || ins->op == PIR_OP_CMP_EQ) {
+        uint64_t zc = 0u;
+        PirOperand var_op;
+        bool has_zero = false;
+        bool has_one  = false;
+        if (get_int_const(ctx, ins->operands[1], cbits, &zc) &&
+            ins->operands[0].kind == PIR_OPER_VAL) {
+            var_op = ins->operands[0];
+            has_zero = (zc == 0u);
+            has_one  = (zc == 1u);
+        } else if (get_int_const(ctx, ins->operands[0], cbits, &zc) &&
+                   ins->operands[1].kind == PIR_OPER_VAL) {
+            var_op = ins->operands[1];
+            has_zero = (zc == 0u);
+            has_one  = (zc == 1u);
+        }
+        if ((ins->op == PIR_OP_CMP_NE && has_zero) || (ins->op == PIR_OP_CMP_EQ && has_one)) {
+            if (pir_type_eq(ins->ty, i8_ty) &&
+                ((~gvn_known_zero_bits_op(ctx, var_op, 8u, 0)) & 0xFFu) <= 1u) {
+                ctx->alias[res] = var_op.u.val;
+                return true;
             }
-            if ((ins->op == PIR_OP_CMP_NE && has_zero) || (ins->op == PIR_OP_CMP_EQ && has_one)) {
-                if (pir_type_eq(ins->ty, i8_ty) &&
-                    ((~gvn_known_zero_bits_op(ctx, var_op, 8u, 0)) & 0xFFu) <= 1u) {
-                    ctx->alias[res] = var_op.u.val;
-                    return true;
-                }
-                if (var_op.u.val < ctx->nvals) {
-                    PirInstId zdid = ctx->fn->values.data[var_op.u.val].def_inst;
-                    if (zdid != PIR_INVALID_ID) {
-                        const PirInst *zins = &ctx->fn->insts.data[zdid];
-                        if (zins->op == PIR_OP_ZEXT && zins->operand_count == 1u &&
-                            zins->operands[0].kind == PIR_OPER_VAL) {
-                            PirValueId inner = resolve_alias(ctx, zins->operands[0].u.val);
-                            if (inner < ctx->fn->values.len &&
-                                pir_type_eq(ctx->fn->values.data[inner].type, i8_ty) &&
-                                ((~gvn_known_zero_bits_op(ctx, pir_op_val(inner, i8_ty), 8u, 0)) & 0xFFu) <= 1u) {
-                                ctx->alias[res] = inner;
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-            if (has_zero) {
-                PirValueId bv = var_op.u.val;
-                if (bv < ctx->nvals) {
-                    PirInstId did = ctx->fn->values.data[bv].def_inst;
-                    if (did != PIR_INVALID_ID) {
-                        const PirInst *dins = &ctx->fn->insts.data[did];
-                        /* Unwrap zext/sext from a 0/1 boolean comparison result */
-                        if ((dins->op == PIR_OP_ZEXT || dins->op == PIR_OP_SEXT) &&
-                            dins->operand_count == 1u && dins->operands[0].kind == PIR_OPER_VAL) {
-                            PirValueId inner = resolve_alias(ctx, dins->operands[0].u.val);
-                            if (inner < ctx->nvals) {
-                                PirInstId idid = ctx->fn->values.data[inner].def_inst;
-                                if (idid != PIR_INVALID_ID &&
-                                    ctx->fn->insts.data[idid].ty.kind == PIR_TYPE_SCALAR &&
-                                    is_bool_producing_op(ctx->fn->insts.data[idid].op)) {
-                                    bv = inner;
-                                    did = idid;
-                                    dins = &ctx->fn->insts.data[did];
-                                }
-                            }
-                        }
-                        if (dins->ty.kind == PIR_TYPE_SCALAR && is_bool_producing_op(dins->op)) {
-                            if (ins->op == PIR_OP_CMP_NE) {
-                                ctx->alias[res] = bv;
-                                return true;
-                            }
-                            if (gvn_rewrite_inverted_cmp(ins, dins)) {
-                                return false;
-                            }
+            if (var_op.u.val < ctx->nvals) {
+                PirInstId zdid = ctx->fn->values.data[var_op.u.val].def_inst;
+                if (zdid != PIR_INVALID_ID) {
+                    const PirInst *zins = &ctx->fn->insts.data[zdid];
+                    if (zins->op == PIR_OP_ZEXT && zins->operand_count == 1u &&
+                        zins->operands[0].kind == PIR_OPER_VAL) {
+                        PirValueId inner = resolve_alias(ctx, zins->operands[0].u.val);
+                        if (inner < ctx->fn->values.len &&
+                            pir_type_eq(ctx->fn->values.data[inner].type, i8_ty) &&
+                            ((~gvn_known_zero_bits_op(ctx, pir_op_val(inner, i8_ty), 8u, 0)) & 0xFFu) <= 1u) {
+                            ctx->alias[res] = inner;
+                            return true;
                         }
                     }
                 }
             }
         }
-    }
-
-    /* select cond, t, f */
-    if (ins->op == PIR_OP_SELECT && ins->operand_count == 3u) {
-        uint64_t cv = 0u;
-        PirOperand chosen;
-        bool has_chosen = false;
-        if (get_int_const(ctx, ins->operands[0], 8u, &cv) && cv <= 1u) {
-            chosen = (cv != 0u) ? ins->operands[1] : ins->operands[2];
-            has_chosen = true;
-        } else if (pir_operand_eq_exact(ins->operands[1], ins->operands[2]) &&
-                   pir_operand_is_proven_bool_i8(ctx->fn, ins->operands[0])) {
-            chosen = ins->operands[1];
-            has_chosen = true;
-        }
-        if (has_chosen) {
-            if (chosen.kind == PIR_OPER_VAL) {
-                ctx->alias[res] = chosen.u.val;
-                return true;
-            } else if (chosen.kind == PIR_OPER_IMM_INT) {
-                uint32_t sbits = pir_scalar_int_bits(ins->ty);
-                if (sbits == 0u) return false;
-                uint64_t v = (chosen.u.imm_int.is_negative ? (0u - chosen.u.imm_int.lo) : chosen.u.imm_int.lo)
-                             & pir_mask_bits(sbits);
-                rewrite_to_const_int(ctx, ins, v, ins->ty);
-                return true;
-            }
-        }
-        /* select.iN cond, 1, 0 -> cond (same type) or zext.iN(cond) (wider int)
-         * when cond is proven {0, 1}. */
-        uint32_t sbits = pir_scalar_int_bits(ins->ty);
-        if (sbits > 0u && ins->operands[0].kind == PIR_OPER_VAL &&
-            ins->operands[0].u.val < ctx->fn->values.len) {
-            PirType cty = ctx->fn->values.data[ins->operands[0].u.val].type;
-            uint32_t cbits = pir_scalar_int_bits(cty);
-            uint64_t c1 = 0u, c2 = 0u;
-            if (cbits > 0u &&
-                get_int_const(ctx, ins->operands[1], sbits, &c1) && c1 == 1u &&
-                get_int_const(ctx, ins->operands[2], sbits, &c2) && c2 == 0u &&
-                ((~gvn_known_zero_bits_op(ctx, ins->operands[0], cbits, 0)) & pir_mask_bits(cbits)) <= 1u) {
-                if (pir_type_eq(cty, ins->ty)) {
-                    ctx->alias[res] = ins->operands[0].u.val;
-                    return true;
-                }
-                if (sbits > cbits && ins->ty.u.scalar != PIR_SCALAR_IPTR &&
-                    cty.u.scalar != PIR_SCALAR_IPTR) {
-                    PirOperand cop = ins->operands[0];
-                    cop.type = cty;
-                    ins->op            = PIR_OP_ZEXT;
-                    ins->flags         = PIR_FLAG_NONE;
-                    ins->operands[0]   = cop;
-                    ins->operand_count = 1u;
-                    return false;
-                }
-            }
-        }
-        return false;
-    }
-
-    /* ptr_add p, 0 -> p and ptr_add(ptr_add(base, c1), c2) -> ptr_add(base, c1+c2)
-     * (on 64-bit targets, since 16/32-bit ptr_add wraps non-canonical 64-bit sym offsets). */
-    if (ins->op == PIR_OP_PTR_ADD && ins->operand_count == 2u &&
-        ctx->target->ptr_bytes == 8u) {
-        uint32_t pbits = pir_scalar_int_bits(ins->ty);
-        if (pbits == 0u) pbits = (uint32_t)ctx->target->ptr_bytes * 8u;
-        uint64_t off = 0u;
-        if (ins->operands[0].kind == PIR_OPER_VAL &&
-            get_int_const(ctx, ins->operands[1], pbits, &off)) {
-            if (off == 0u && (ins->flags & PIR_FLAG_INBOUNDS) == 0u) {
-                ctx->alias[res] = ins->operands[0].u.val;
-                return true;
-            }
-            PirValueId bv = ins->operands[0].u.val;
+        if (has_zero) {
+            PirValueId bv = var_op.u.val;
             if (bv < ctx->nvals) {
                 PirInstId did = ctx->fn->values.data[bv].def_inst;
                 if (did != PIR_INVALID_ID) {
-                    const PirInst *d = &ctx->fn->insts.data[did];
-                    uint64_t c1 = 0u;
-                    if (d->op == PIR_OP_PTR_ADD && d->operand_count == 2u &&
-                        d->operands[0].kind == PIR_OPER_VAL &&
-                        pir_type_eq(d->ty, ins->ty) &&
-                        get_int_const(ctx, d->operands[1], pbits, &c1)) {
-                        int64_t s1  = pir_sext_bits(c1, pbits);
-                        int64_t s2  = pir_sext_bits(off, pbits);
-                        int64_t sum = (int64_t)((uint64_t)s1 + (uint64_t)s2);
-                        bool same_sign = ((s1 >= 0 && s2 >= 0) || (s1 <= 0 && s2 <= 0));
-                        bool keep_ib = ((ins->flags & PIR_FLAG_INBOUNDS) != 0u &&
-                                        (d->flags & PIR_FLAG_INBOUNDS) != 0u && same_sign);
-                        if (sum == 0 && !keep_ib && (ins->flags & PIR_FLAG_INBOUNDS) == 0u &&
-                            (d->flags & PIR_FLAG_INBOUNDS) == 0u) {
-                            ctx->alias[res] = resolve_alias(ctx, d->operands[0].u.val);
+                    const PirInst *dins = &ctx->fn->insts.data[did];
+                    /* Unwrap zext/sext from a 0/1 boolean comparison result */
+                    if ((dins->op == PIR_OP_ZEXT || dins->op == PIR_OP_SEXT) &&
+                        dins->operand_count == 1u && dins->operands[0].kind == PIR_OPER_VAL) {
+                        PirValueId inner = resolve_alias(ctx, dins->operands[0].u.val);
+                        if (inner < ctx->nvals) {
+                            PirInstId idid = ctx->fn->values.data[inner].def_inst;
+                            if (idid != PIR_INVALID_ID &&
+                                ctx->fn->insts.data[idid].ty.kind == PIR_TYPE_SCALAR &&
+                                is_bool_producing_op(ctx->fn->insts.data[idid].op)) {
+                                bv = inner;
+                                did = idid;
+                                dins = &ctx->fn->insts.data[did];
+                            }
+                        }
+                    }
+                    if (dins->ty.kind == PIR_TYPE_SCALAR && is_bool_producing_op(dins->op)) {
+                        if (ins->op == PIR_OP_CMP_NE) {
+                            ctx->alias[res] = bv;
                             return true;
                         }
-                        if (sum >= -256 && sum <= 32760) {
-                            ins->operands[0] = d->operands[0];
-                            ins->operands[0].u.val = resolve_alias(ctx, ins->operands[0].u.val);
-                            if (sum < 0) {
-                                ins->operands[1] = pir_op_imm_i((uint64_t)(-sum), true, ins->operands[1].type);
-                            } else {
-                                ins->operands[1] = pir_op_imm_i((uint64_t)sum, false, ins->operands[1].type);
-                            }
-                            if (!keep_ib) ins->flags &= ~(uint32_t)PIR_FLAG_INBOUNDS;
+                        if (gvn_rewrite_inverted_cmp(ins, dins)) {
                             return false;
                         }
                     }
                 }
             }
         }
+    }
+    return false;
+}
+
+/* select cond, t, f identities and select cond, 1, 0 -> cond / zext(cond). */
+static bool gvn_fold_select(GvnCtx *ctx, PirInst *ins, PirValueId res) {
+    if (ins->operand_count != 3u) return false;
+    uint64_t cv = 0u;
+    PirOperand chosen;
+    bool has_chosen = false;
+    if (get_int_const(ctx, ins->operands[0], 8u, &cv) && cv <= 1u) {
+        chosen = (cv != 0u) ? ins->operands[1] : ins->operands[2];
+        has_chosen = true;
+    } else if (pir_operand_eq_exact(ins->operands[1], ins->operands[2]) &&
+               pir_operand_is_proven_bool_i8(ctx->fn, ins->operands[0])) {
+        chosen = ins->operands[1];
+        has_chosen = true;
+    }
+    if (has_chosen) {
+        if (chosen.kind == PIR_OPER_VAL) {
+            ctx->alias[res] = chosen.u.val;
+            return true;
+        }
+        if (chosen.kind == PIR_OPER_IMM_INT) {
+            uint32_t sbits = pir_scalar_int_bits(ins->ty);
+            if (sbits == 0u) return false;
+            uint64_t v = (chosen.u.imm_int.is_negative ? (0u - chosen.u.imm_int.lo) : chosen.u.imm_int.lo)
+                         & pir_mask_bits(sbits);
+            rewrite_to_const_int(ctx, ins, v, ins->ty);
+            return true;
+        }
+    }
+    /* select.iN cond, 1, 0 -> cond (same type) or zext.iN(cond) (wider int)
+     * when cond is proven {0, 1}. */
+    uint32_t sbits = pir_scalar_int_bits(ins->ty);
+    if (sbits > 0u && ins->operands[0].kind == PIR_OPER_VAL &&
+        ins->operands[0].u.val < ctx->fn->values.len) {
+        PirType cty = ctx->fn->values.data[ins->operands[0].u.val].type;
+        uint32_t cbits = pir_scalar_int_bits(cty);
+        uint64_t c1 = 0u, c2 = 0u;
+        if (cbits > 0u &&
+            get_int_const(ctx, ins->operands[1], sbits, &c1) && c1 == 1u &&
+            get_int_const(ctx, ins->operands[2], sbits, &c2) && c2 == 0u &&
+            ((~gvn_known_zero_bits_op(ctx, ins->operands[0], cbits, 0)) & pir_mask_bits(cbits)) <= 1u) {
+            if (pir_type_eq(cty, ins->ty)) {
+                ctx->alias[res] = ins->operands[0].u.val;
+                return true;
+            }
+            if (sbits > cbits) {
+                PirOperand cop = ins->operands[0];
+                cop.type = cty;
+                ins->op            = PIR_OP_ZEXT;
+                ins->flags         = PIR_FLAG_NONE;
+                ins->operands[0]   = cop;
+                ins->operand_count = 1u;
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
+/* ptr_add p, 0 -> p and ptr_add(ptr_add(base, c1), c2) -> ptr_add(base, c1+c2)
+ * (on 64-bit targets, since 16/32-bit ptr_add wraps non-canonical 64-bit sym offsets). */
+static bool gvn_fold_ptr_add(GvnCtx *ctx, PirInst *ins, PirValueId res) {
+    if (ins->operand_count != 2u || ctx->target->ptr_bytes != 8u) return false;
+    uint32_t pbits = pir_scalar_int_bits(ins->ty);
+    if (pbits == 0u) pbits = (uint32_t)ctx->target->ptr_bytes * 8u;
+    uint64_t off = 0u;
+    if (ins->operands[0].kind != PIR_OPER_VAL ||
+        !get_int_const(ctx, ins->operands[1], pbits, &off)) {
         return false;
     }
+    if (off == 0u && (ins->flags & PIR_FLAG_INBOUNDS) == 0u) {
+        ctx->alias[res] = ins->operands[0].u.val;
+        return true;
+    }
+    PirValueId bv = ins->operands[0].u.val;
+    if (bv >= ctx->nvals) return false;
+    PirInstId did = ctx->fn->values.data[bv].def_inst;
+    if (did == PIR_INVALID_ID) return false;
+    const PirInst *d = &ctx->fn->insts.data[did];
+    uint64_t c1 = 0u;
+    if (d->op == PIR_OP_PTR_ADD && d->operand_count == 2u &&
+        d->operands[0].kind == PIR_OPER_VAL &&
+        pir_type_eq(d->ty, ins->ty) &&
+        get_int_const(ctx, d->operands[1], pbits, &c1)) {
+        int64_t s1  = pir_sext_bits(c1, pbits);
+        int64_t s2  = pir_sext_bits(off, pbits);
+        int64_t sum = (int64_t)((uint64_t)s1 + (uint64_t)s2);
+        bool same_sign = ((s1 >= 0 && s2 >= 0) || (s1 <= 0 && s2 <= 0));
+        bool keep_ib = ((ins->flags & PIR_FLAG_INBOUNDS) != 0u &&
+                        (d->flags & PIR_FLAG_INBOUNDS) != 0u && same_sign);
+        if (sum == 0 && !keep_ib && (ins->flags & PIR_FLAG_INBOUNDS) == 0u &&
+            (d->flags & PIR_FLAG_INBOUNDS) == 0u) {
+            ctx->alias[res] = resolve_alias(ctx, d->operands[0].u.val);
+            return true;
+        }
+        if (sum >= -256 && sum <= 32760) {
+            ins->operands[0] = d->operands[0];
+            ins->operands[0].u.val = resolve_alias(ctx, ins->operands[0].u.val);
+            if (sum < 0) {
+                ins->operands[1] = pir_op_imm_i((uint64_t)(-sum), true, ins->operands[1].type);
+            } else {
+                ins->operands[1] = pir_op_imm_i((uint64_t)sum, false, ins->operands[1].type);
+            }
+            if (!keep_ib) ins->flags &= ~(uint32_t)PIR_FLAG_INBOUNDS;
+            return false;
+        }
+    }
+    return false;
+}
 
-    /* Exact sitofp(const_int) -> const_float */
-    if (ins->op == PIR_OP_SITOFP && ins->operand_count == 1u &&
-        ins->ty.kind == PIR_TYPE_SCALAR &&
-        (ins->ty.u.scalar == PIR_SCALAR_F32 || ins->ty.u.scalar == PIR_SCALAR_F64)) {
+/* Exact sitofp(const_int) -> const_float and IEEE-754 exact fdiv(x, +/-2^k) -> fmul. */
+static bool gvn_fold_float(GvnCtx *ctx, PirInst *ins) {
+    if (ins->ty.kind != PIR_TYPE_SCALAR ||
+        (ins->ty.u.scalar != PIR_SCALAR_F32 && ins->ty.u.scalar != PIR_SCALAR_F64)) {
+        return false;
+    }
+    if (ins->op == PIR_OP_SITOFP && ins->operand_count == 1u) {
         uint32_t sbits = pir_scalar_int_bits(ins->operands[0].type);
         uint64_t a = 0u;
         if (sbits > 0u && get_int_const(ctx, ins->operands[0], sbits, &a)) {
@@ -1502,21 +1493,16 @@ static bool try_simplify_identity(GvnCtx *ctx, PirBlockId blk_id, uint32_t *j_io
                 memcpy(&fb, &d, sizeof(fb));
                 rewrite_to_const_float(ctx, ins, fb, ins->ty);
                 return true;
-            } else {
-                float f = (float)sa;
-                uint32_t fb32 = 0u;
-                memcpy(&fb32, &f, sizeof(fb32));
-                rewrite_to_const_float(ctx, ins, (uint64_t)fb32, ins->ty);
-                return true;
             }
+            float f = (float)sa;
+            uint32_t fb32 = 0u;
+            memcpy(&fb32, &f, sizeof(fb32));
+            rewrite_to_const_float(ctx, ins, (uint64_t)fb32, ins->ty);
+            return true;
         }
         return false;
     }
-
-    /* IEEE-754 exact fdiv(x, +/-2^k) -> fmul(x, +/-2^-k) when both 2^k and 2^-k are normal. */
-    if (ins->op == PIR_OP_FDIV && ins->operand_count == 2u &&
-        ins->ty.kind == PIR_TYPE_SCALAR &&
-        (ins->ty.u.scalar == PIR_SCALAR_F32 || ins->ty.u.scalar == PIR_SCALAR_F64)) {
+    if (ins->op == PIR_OP_FDIV && ins->operand_count == 2u) {
         uint64_t fb = 0u;
         if (get_float_const(ctx, ins->operands[1], ins->ty.u.scalar, &fb)) {
             if (ins->ty.u.scalar == PIR_SCALAR_F64) {
@@ -1542,9 +1528,122 @@ static bool try_simplify_identity(GvnCtx *ctx, PirBlockId blk_id, uint32_t *j_io
                 }
             }
         }
+    }
+    return false;
+}
+
+/* Range-check fold: (x >= lo) & (x <= hi) -> (unsigned)(x - lo) <= (hi - lo).
+ * Returns true if `iid` was rewritten in place (which may have grown fn->insts). */
+static bool gvn_fold_range_and(GvnCtx *ctx, PirBlockId blk_id, uint32_t *j_io,
+                               PirInstId iid, PirOperand a, PirOperand b) {
+    if (a.kind != PIR_OPER_VAL || b.kind != PIR_OPER_VAL ||
+        a.u.val >= ctx->fn->values.len || b.u.val >= ctx->fn->values.len) {
+        return false;
+    }
+    PirType i8_ty = pir_type_scalar(PIR_SCALAR_I8);
+    PirInst *ins = &ctx->fn->insts.data[iid];
+    bool is_i8_and = pir_type_eq(ins->ty, i8_ty);
+    PirInstId da_id = ctx->fn->values.data[a.u.val].def_inst;
+    PirInstId db_id = ctx->fn->values.data[b.u.val].def_inst;
+    if (!is_i8_and && da_id != PIR_INVALID_ID && db_id != PIR_INVALID_ID) {
+        const PirInst *za = &ctx->fn->insts.data[da_id];
+        const PirInst *zb = &ctx->fn->insts.data[db_id];
+        if (za->op == PIR_OP_ZEXT && zb->op == PIR_OP_ZEXT &&
+            za->operand_count == 1u && zb->operand_count == 1u &&
+            za->operands[0].kind == PIR_OPER_VAL && zb->operands[0].kind == PIR_OPER_VAL) {
+            PirValueId ua = resolve_alias(ctx, za->operands[0].u.val);
+            PirValueId ub = resolve_alias(ctx, zb->operands[0].u.val);
+            da_id = (ua < ctx->fn->values.len && pir_type_eq(ctx->fn->values.data[ua].type, i8_ty))
+                    ? ctx->fn->values.data[ua].def_inst : PIR_INVALID_ID;
+            db_id = (ub < ctx->fn->values.len && pir_type_eq(ctx->fn->values.data[ub].type, i8_ty))
+                    ? ctx->fn->values.data[ub].def_inst : PIR_INVALID_ID;
+        } else {
+            da_id = PIR_INVALID_ID;
+        }
+    }
+    if (da_id == PIR_INVALID_ID || db_id == PIR_INVALID_ID) return false;
+
+    PirOperand x0, x1;
+    PirType t0, t1;
+    uint32_t xb0 = 0u, xb1 = 0u;
+    uint64_t b0 = 0u, b1 = 0u;
+    bool lo0 = false, lo1 = false, s0 = false, s1 = false;
+    if (!gvn_extract_range_bound(ctx, &ctx->fn->insts.data[da_id], &x0, &t0, &xb0, &b0, &lo0, &s0) ||
+        !gvn_extract_range_bound(ctx, &ctx->fn->insts.data[db_id], &x1, &t1, &xb1, &b1, &lo1, &s1) ||
+        x0.u.val != x1.u.val || !pir_type_eq(t0, t1) || s0 != s1 || lo0 == lo1) {
         return false;
     }
 
+    uint64_t lo_u = lo0 ? b0 : b1;
+    uint64_t hi_u = lo0 ? b1 : b0;
+    uint64_t xm = pir_mask_bits(xb0);
+    bool ordered = s0 ? (pir_sext_bits(lo_u, xb0) <= pir_sext_bits(hi_u, xb0)) : (lo_u <= hi_u);
+    uint64_t span = (hi_u - lo_u) & xm;
+    if (!ordered || span >= xm) return false;
+
+    uint32_t sline = ins->src_line, sloc = ins->loc_idx;
+    PirOpcode cmp_op = PIR_OP_CMP_LE_U;
+    PirOperand cmp_lhs = x0;
+    uint64_t cmp_rhs = span;
+    if (span == 0u) {
+        cmp_op = PIR_OP_CMP_EQ;
+        cmp_rhs = lo_u;
+    } else if (lo_u != 0u) {
+        uint64_t neg_lo = (0u - lo_u) & xm;
+        bool use_add = (lo_u > 4095u && neg_lo >= 1u && neg_lo <= 4095u);
+        PirOpcode dop = use_add ? PIR_OP_ADD : PIR_OP_SUB;
+        PirOperand dops[2] = { x0, make_canon_imm(use_add ? neg_lo : lo_u, xb0, t0) };
+        PirOperand dcanon[2] = { dops[0], dops[1] };
+        if (use_add && op_less(dcanon[1], dcanon[0])) {
+            PirOperand t = dcanon[0]; dcanon[0] = dcanon[1]; dcanon[1] = t;
+        }
+        PirInst dp = pir_make_inst(dop, t0, sline, sloc);
+        dp.flags = PIR_FLAG_WRAP;
+        dp.operand_count = 2u;
+        PirValueId dv = gvn_lookup_expr(ctx, &dp, dcanon);
+        if (dv == PIR_INVALID_ID) {
+            dv = pir_fn_new_val(ctx->mod, ctx->fn, "rng", t0, blk_id, PIR_INVALID_ID, 0u);
+            gvn_grow_vals(ctx);
+            dp.operands    = pir_alloc_ops(ctx->mod, 2u);
+            dp.operands[0] = dops[0];
+            dp.operands[1] = dops[1];
+            dp.results[0]  = dv;
+            gvn_insert_inst_before(ctx, blk_id, j_io, dp);
+            gvn_insert_entry(ctx, &dp, dcanon, dv);
+        }
+        cmp_lhs = pir_op_val(dv, t0);
+    }
+    if (is_i8_and) {
+        ins = &ctx->fn->insts.data[iid];
+        ins->op          = cmp_op;
+        ins->ty          = t0;
+        ins->flags       = PIR_FLAG_NONE;
+        ins->operands[0] = cmp_lhs;
+        ins->operands[1] = make_canon_imm(cmp_rhs, xb0, t0);
+        return true;
+    }
+    PirValueId rv = pir_fn_new_val(ctx->mod, ctx->fn, "rngc", i8_ty, blk_id, PIR_INVALID_ID, 0u);
+    gvn_grow_vals(ctx);
+    PirInst rc = pir_make_inst(cmp_op, t0, sline, sloc);
+    rc.operand_count = 2u;
+    rc.operands      = pir_alloc_ops(ctx->mod, 2u);
+    rc.operands[0]   = cmp_lhs;
+    rc.operands[1]   = make_canon_imm(cmp_rhs, xb0, t0);
+    rc.results[0]    = rv;
+    gvn_insert_inst_before(ctx, blk_id, j_io, rc);
+    ins = &ctx->fn->insts.data[iid];
+    ins->op            = PIR_OP_ZEXT;
+    ins->flags         = PIR_FLAG_NONE;
+    ins->operands      = pir_alloc_ops(ctx->mod, 1u);
+    ins->operands[0]   = pir_op_val(rv, i8_ty);
+    ins->operand_count = 1u;
+    return true;
+}
+
+/* Integer binary identities, rotate idiom, mask elimination, and strength reduction. */
+static bool gvn_fold_arith_sr(GvnCtx *ctx, PirBlockId blk_id, uint32_t *j_io,
+                              PirInstId iid, PirValueId res) {
+    PirInst *ins = &ctx->fn->insts.data[iid];
     uint32_t bits = pir_scalar_int_bits(ins->ty);
     if (bits == 0u || ins->operand_count != 2u) return false;
 
@@ -1634,104 +1733,8 @@ static bool try_simplify_identity(GvnCtx *ctx, PirBlockId blk_id, uint32_t *j_io
             rewrite_to_const_int(ctx, ins, 0u, ins->ty);
             return true;
         }
-        /* Range-check fold: (x >= lo) & (x <= hi) -> (unsigned)(x - lo) <= (hi - lo). */
-        if (ins->ty.u.scalar != PIR_SCALAR_IPTR &&
-            a.kind == PIR_OPER_VAL && b.kind == PIR_OPER_VAL &&
-            a.u.val < ctx->fn->values.len && b.u.val < ctx->fn->values.len) {
-            bool is_i8_and = pir_type_eq(ins->ty, i8_ty);
-            PirInstId da_id = ctx->fn->values.data[a.u.val].def_inst;
-            PirInstId db_id = ctx->fn->values.data[b.u.val].def_inst;
-            if (!is_i8_and && da_id != PIR_INVALID_ID && db_id != PIR_INVALID_ID) {
-                const PirInst *za = &ctx->fn->insts.data[da_id];
-                const PirInst *zb = &ctx->fn->insts.data[db_id];
-                if (za->op == PIR_OP_ZEXT && zb->op == PIR_OP_ZEXT &&
-                    za->operand_count == 1u && zb->operand_count == 1u &&
-                    za->operands[0].kind == PIR_OPER_VAL && zb->operands[0].kind == PIR_OPER_VAL) {
-                    PirValueId ua = resolve_alias(ctx, za->operands[0].u.val);
-                    PirValueId ub = resolve_alias(ctx, zb->operands[0].u.val);
-                    da_id = (ua < ctx->fn->values.len && pir_type_eq(ctx->fn->values.data[ua].type, i8_ty))
-                            ? ctx->fn->values.data[ua].def_inst : PIR_INVALID_ID;
-                    db_id = (ub < ctx->fn->values.len && pir_type_eq(ctx->fn->values.data[ub].type, i8_ty))
-                            ? ctx->fn->values.data[ub].def_inst : PIR_INVALID_ID;
-                } else {
-                    da_id = PIR_INVALID_ID;
-                }
-            }
-            if (da_id != PIR_INVALID_ID && db_id != PIR_INVALID_ID) {
-                PirOperand x0, x1;
-                PirType t0, t1;
-                uint32_t xb0 = 0u, xb1 = 0u;
-                uint64_t b0 = 0u, b1 = 0u;
-                bool lo0 = false, lo1 = false, s0 = false, s1 = false;
-                if (gvn_extract_range_bound(ctx, &ctx->fn->insts.data[da_id], &x0, &t0, &xb0, &b0, &lo0, &s0) &&
-                    gvn_extract_range_bound(ctx, &ctx->fn->insts.data[db_id], &x1, &t1, &xb1, &b1, &lo1, &s1) &&
-                    x0.u.val == x1.u.val && pir_type_eq(t0, t1) && s0 == s1 && lo0 != lo1) {
-                    uint64_t lo_u = lo0 ? b0 : b1;
-                    uint64_t hi_u = lo0 ? b1 : b0;
-                    uint64_t xm = pir_mask_bits(xb0);
-                    bool ordered = s0 ? (pir_sext_bits(lo_u, xb0) <= pir_sext_bits(hi_u, xb0)) : (lo_u <= hi_u);
-                    uint64_t span = (hi_u - lo_u) & xm;
-                    if (ordered && span < xm) {
-                        uint32_t sline = ins->src_line, sloc = ins->loc_idx;
-                        PirOpcode cmp_op = PIR_OP_CMP_LE_U;
-                        PirOperand cmp_lhs = x0;
-                        uint64_t cmp_rhs = span;
-                        if (span == 0u) {
-                            cmp_op = PIR_OP_CMP_EQ;
-                            cmp_rhs = lo_u;
-                        } else if (lo_u != 0u) {
-                            uint64_t neg_lo = (0u - lo_u) & xm;
-                            bool use_add = (lo_u > 4095u && neg_lo >= 1u && neg_lo <= 4095u);
-                            PirOpcode dop = use_add ? PIR_OP_ADD : PIR_OP_SUB;
-                            PirOperand dops[2] = { x0, make_canon_imm(use_add ? neg_lo : lo_u, xb0, t0) };
-                            PirOperand dcanon[2] = { dops[0], dops[1] };
-                            if (use_add && op_less(dcanon[1], dcanon[0])) {
-                                PirOperand t = dcanon[0]; dcanon[0] = dcanon[1]; dcanon[1] = t;
-                            }
-                            PirInst dp = pir_make_inst(dop, t0, sline, sloc);
-                            dp.flags = PIR_FLAG_WRAP;
-                            dp.operand_count = 2u;
-                            PirValueId dv = gvn_lookup_expr(ctx, &dp, dcanon);
-                            if (dv == PIR_INVALID_ID) {
-                                dv = pir_fn_new_val(ctx->mod, ctx->fn, "rng", t0, blk_id, PIR_INVALID_ID, 0u);
-                                gvn_grow_vals(ctx);
-                                dp.operands    = pir_alloc_ops(ctx->mod, 2u);
-                                dp.operands[0] = dops[0];
-                                dp.operands[1] = dops[1];
-                                dp.results[0]  = dv;
-                                gvn_insert_inst_before(ctx, blk_id, j_io, dp);
-                                gvn_insert_entry(ctx, &dp, dcanon, dv);
-                            }
-                            cmp_lhs = pir_op_val(dv, t0);
-                        }
-                        if (is_i8_and) {
-                            ins = &ctx->fn->insts.data[iid];
-                            ins->op          = cmp_op;
-                            ins->ty          = t0;
-                            ins->flags       = PIR_FLAG_NONE;
-                            ins->operands[0] = cmp_lhs;
-                            ins->operands[1] = make_canon_imm(cmp_rhs, xb0, t0);
-                            return false;
-                        }
-                        PirValueId rv = pir_fn_new_val(ctx->mod, ctx->fn, "rngc", i8_ty, blk_id, PIR_INVALID_ID, 0u);
-                        gvn_grow_vals(ctx);
-                        PirInst rc = pir_make_inst(cmp_op, t0, sline, sloc);
-                        rc.operand_count = 2u;
-                        rc.operands      = pir_alloc_ops(ctx->mod, 2u);
-                        rc.operands[0]   = cmp_lhs;
-                        rc.operands[1]   = make_canon_imm(cmp_rhs, xb0, t0);
-                        rc.results[0]    = rv;
-                        gvn_insert_inst_before(ctx, blk_id, j_io, rc);
-                        ins = &ctx->fn->insts.data[iid];
-                        ins->op            = PIR_OP_ZEXT;
-                        ins->flags         = PIR_FLAG_NONE;
-                        ins->operands      = pir_alloc_ops(ctx->mod, 1u);
-                        ins->operands[0]   = pir_op_val(rv, i8_ty);
-                        ins->operand_count = 1u;
-                        return false;
-                    }
-                }
-            }
+        if (gvn_fold_range_and(ctx, blk_id, j_io, iid, a, b)) {
+            return false;
         }
         /* Redundant mask elimination via known-zero-bits analysis:
          * if every bit cleared by mval is already known zero in vop, replace with vop;
@@ -1847,6 +1850,29 @@ static bool try_simplify_identity(GvnCtx *ctx, PirBlockId blk_id, uint32_t *j_io
         }
     }
     return false;
+}
+
+static bool try_simplify_identity(GvnCtx *ctx, PirBlockId blk_id, uint32_t *j_io, PirInstId iid) {
+    PirInst *ins = &ctx->fn->insts.data[iid];
+    PirValueId res = ins->results[0];
+    if (res == PIR_INVALID_ID || ins->results[1] != PIR_INVALID_ID) return false;
+
+    if (ins->op == PIR_OP_TRUNC || ins->op == PIR_OP_ZEXT || ins->op == PIR_OP_SEXT) {
+        return gvn_fold_cast(ctx, ins, res);
+    }
+    if (ins->op >= PIR_OP_CMP_EQ && ins->op <= PIR_OP_CMP_GE_U) {
+        return gvn_fold_cmp(ctx, ins, res);
+    }
+    if (ins->op == PIR_OP_SELECT) {
+        return gvn_fold_select(ctx, ins, res);
+    }
+    if (ins->op == PIR_OP_PTR_ADD) {
+        return gvn_fold_ptr_add(ctx, ins, res);
+    }
+    if (ins->op == PIR_OP_SITOFP || ins->op == PIR_OP_FDIV) {
+        return gvn_fold_float(ctx, ins);
+    }
+    return gvn_fold_arith_sr(ctx, blk_id, j_io, iid, res);
 }
 
 static bool entry_matches(const GvnEntry *e, const PirInst *ins, const PirOperand *canon_ops) {

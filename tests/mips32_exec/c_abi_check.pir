@@ -156,6 +156,63 @@ export func @pir_sum_va(%n: i32, ...) -> i32 cc "c" nounwind {
     ret %s5
 }
 
+// T4-1 regression: >32KB stack frame with high register pressure forcing spills
+// through large-offset MI_STORE_SLOT; must not clobber callee-saved $s7 ($23).
+export func @pir_large_frame_s7(%x: i32, %y: i32) -> i32 cc "c" nounwind {
+.entry:
+    %big = alloca [10240 x i32], align 4
+    %p0  = elem_ptr [10240 x i32], %big, 0
+    store.i32 %x, %p0, align 4
+    %v0  = add.i32 %x, 1 [wrap]
+    %v1  = add.i32 %y, 2 [wrap]
+    %v2  = xor.i32 %v0, %v1
+    %v3  = add.i32 %v2, 3 [wrap]
+    %v4  = mul.i32 %v3, 5 [wrap]
+    %v5  = sub.i32 %v4, %v0 [wrap]
+    %v6  = add.i32 %v5, %v1 [wrap]
+    %v7  = xor.i32 %v6, 17
+    %v8  = add.i32 %v7, %v2 [wrap]
+    %v9  = sub.i32 %v8, %v3 [wrap]
+    %v10 = add.i32 %v9, %v4 [wrap]
+    %v11 = xor.i32 %v10, %v5
+    %v12 = add.i32 %v11, %v6 [wrap]
+    %v13 = sub.i32 %v12, %v7 [wrap]
+    %v14 = add.i32 %v13, %v8 [wrap]
+    %v15 = xor.i32 %v14, %v9
+    %v16 = add.i32 %v15, %v10 [wrap]
+    %v17 = sub.i32 %v16, %v11 [wrap]
+    %v18 = add.i32 %v17, %v12 [wrap]
+    %v19 = xor.i32 %v18, %v13
+    %lo, %hi = mul_wide_s.i32 %v18, %v19
+    %lo2, %hi2 = mul_wide_u.i32 %v16, %v17
+    %t0  = add.i32 %v0, %v1 [wrap]
+    %t1  = add.i32 %t0, %v2 [wrap]
+    %t2  = add.i32 %t1, %v3 [wrap]
+    %t3  = add.i32 %t2, %v4 [wrap]
+    %t4  = add.i32 %t3, %v5 [wrap]
+    %t5  = add.i32 %t4, %v6 [wrap]
+    %t6  = add.i32 %t5, %v7 [wrap]
+    %t7  = add.i32 %t6, %v8 [wrap]
+    %t8  = add.i32 %t7, %v9 [wrap]
+    %t9  = add.i32 %t8, %v10 [wrap]
+    %t10 = add.i32 %t9, %v11 [wrap]
+    %t11 = add.i32 %t10, %v12 [wrap]
+    %t12 = add.i32 %t11, %v13 [wrap]
+    %t13 = add.i32 %t12, %v14 [wrap]
+    %t14 = add.i32 %t13, %v15 [wrap]
+    %t15 = add.i32 %t14, %v16 [wrap]
+    %t16 = add.i32 %t15, %v17 [wrap]
+    %t17 = add.i32 %t16, %v18 [wrap]
+    %t18 = add.i32 %t17, %v19 [wrap]
+    %t19 = add.i32 %t18, %lo [wrap]
+    %t20 = add.i32 %t19, %hi [wrap]
+    %t21 = add.i32 %t20, %lo2 [wrap]
+    %t22 = add.i32 %t21, %hi2 [wrap]
+    %l0  = load.i32 %p0, align 4
+    %res = add.i32 %t22, %l0 [wrap]
+    ret %res
+}
+
 export func @main() -> i32 cc "c" nounwind {
 .entry:
     %cr = call @c_run_checks_from_c()

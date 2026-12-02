@@ -321,6 +321,41 @@ bool pir_legalize_optional_ops(PirModule *mod, const PirTargetSpec *target, PirD
                 } else if ((!c->has_ovf_ops || !c->has_add_carry || is_op_wide) &&
                            (copy.op == PIR_OP_ADD_CARRY || copy.op == PIR_OP_SUB_BORROW)) {
                     expand_ovf_or_carry(mod, fn, b, &new_insts, &copy);
+                } else if (!c->has_mul_wide && copy.op == PIR_OP_MUL &&
+                           (copy.flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u &&
+                           copy.ty.kind == PIR_TYPE_SCALAR &&
+                           pir_scalar_bits(copy.ty.u.scalar, target->ptr_bytes) ==
+                               (c->max_int_bits > 0u ? (unsigned)c->max_int_bits : 64u)) {
+                    /* Targets without wide multiply (e.g. Thumb-1, Xtensa, SPARC64, MSP430, PIC16)
+                     * expand full-width trapping multiply via MUL_OVF_{S,U} + trap_if/branch. */
+                    bool is_s = (copy.flags & PIR_FLAG_TRAP_S) != 0u;
+                    PirValueId ovf = pir_fn_new_val(mod, fn, "movf", pir_type_scalar(PIR_SCALAR_I8),
+                                                    b, PIR_INVALID_ID, 0u);
+                    PirInst mo = copy;
+                    mo.op         = is_s ? PIR_OP_MUL_OVF_S : PIR_OP_MUL_OVF_U;
+                    mo.flags      = 0u;
+                    mo.results[0] = copy.results[0];
+                    mo.results[1] = ovf;
+                    expand_ovf_or_carry(mod, fn, b, &new_insts, &mo);
+                    if (c->has_trap_if) {
+                        PirInst tif = pir_make_inst(PIR_OP_TRAP_IF, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
+                        tif.operand_count = 1u; tif.operands = pir_alloc_ops(mod, 1u);
+                        tif.operands[0] = pir_op_val(ovf, pir_type_scalar(PIR_SCALAR_I8));
+                        pir_fn_append_inst(fn, &new_insts, tif);
+                    } else {
+                        PirBlockId trap_blk = pir_fn_new_block(mod, fn, "mt_t", ln);
+                        PirBlockId cont_blk = pir_lower_split_block_tail(mod, fn, b, j + 1u, "mt_c", ln);
+                        PirInst tr = pir_make_inst(PIR_OP_TRAP, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
+                        pir_fn_append_inst(fn, &fn->blocks.data[trap_blk].insts, tr);
+
+                        PirInst br = pir_make_inst(PIR_OP_BR, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
+                        br.operand_count = 1u; br.operands = pir_alloc_ops(mod, 1u);
+                        br.operands[0] = pir_op_val(ovf, pir_type_scalar(PIR_SCALAR_I8));
+                        br.targets[0].target = trap_blk;
+                        br.targets[1].target = cont_blk;
+                        pir_fn_append_inst(fn, &new_insts, br);
+                        break;
+                    }
                 } else if ((!c->has_mul_wide || (narrow_i64 && is_op_i64)) &&
                            (copy.op == PIR_OP_MUL_WIDE_U || copy.op == PIR_OP_MUL_WIDE_S)) {
                     bool is_s = (copy.op == PIR_OP_MUL_WIDE_S);

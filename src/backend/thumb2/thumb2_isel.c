@@ -1672,12 +1672,14 @@ static void t2_analyze_lsr_loops(T2ISelCtx *c) {
                     c->lsr_loops[li].pivs[k].stride_vreg = new_gp(c);
                 }
             }
-            c->inst_fused[add_ii] = 1u;
-            if (tr_ii != PIR_INVALID_ID) c->inst_fused[tr_ii] = 1u;
-            if (zx_ii != PIR_INVALID_ID) c->inst_fused[zx_ii] = 1u;
-            c->inst_fused[cmp_ii] = 1u;
+            /* Use distinct marker 2u for LSR-fused ops so PIR_OP_LOAD/STORE do not mistake
+             * multi-use pointer IV ptr_add ops for base+index folding (which uses marker 1u). */
+            c->inst_fused[add_ii] = 2u;
+            if (tr_ii != PIR_INVALID_ID) c->inst_fused[tr_ii] = 2u;
+            if (zx_ii != PIR_INVALID_ID) c->inst_fused[zx_ii] = 2u;
+            c->inst_fused[cmp_ii] = 2u;
             for (uint32_t f = 0u; f < n_fuse; ++f) {
-                c->inst_fused[fuse_list[f]] = 1u;
+                c->inst_fused[fuse_list[f]] = 2u;
             }
             blk_used[L]        = 1u;
             blk_used[pre_blk]  = 1u;
@@ -3595,7 +3597,7 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                                 emit(c, ld);
                                 return;
                             }
-                        } else if (c->inst_fused && c->inst_fused[piid] &&
+                        } else if (c->inst_fused && c->inst_fused[piid] == 1u &&
                                    pi->op == PIR_OP_PTR_ADD && pi->operands[0].kind == PIR_OPER_VAL &&
                                    pi->operands[1].kind == PIR_OPER_VAL) {
                             const PirOperand *mb, *mi;
@@ -3742,7 +3744,7 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                                     mop_vreg_use(val), mop_vreg_use(base), mop_imm((int64_t)imm)));
                                 return;
                             }
-                        } else if (c->inst_fused && c->inst_fused[piid] &&
+                        } else if (c->inst_fused && c->inst_fused[piid] == 1u &&
                                    pi->op == PIR_OP_PTR_ADD && pi->operands[0].kind == PIR_OPER_VAL &&
                                    pi->operands[1].kind == PIR_OPER_VAL) {
                             const PirOperand *mb, *mi;

@@ -1005,18 +1005,19 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
 
         case MI_T2_SWITCH_TBL: {
             MPReg idx = ins->ops[0].u.preg;
+            MPReg tbl = pick_tmp(idx, idx);
             uint32_t jtid = ins->ops[1].u.jtable_id;
             const MJTable *jt = &mf->jtables.data[jtid];
             uint32_t def_b = redir_blk(ctx, jt->default_blk);
             if (arm32_is_imm12(jt->num_entries)) {
                 fprintf(out, "\tcmp %s, #%u\n", gp_name(idx), jt->num_entries);
             } else {
-                emit_li32(out, T2_R12, jt->num_entries);
-                fprintf(out, "\tcmp %s, r12\n", gp_name(idx));
+                emit_li32(out, tbl, jt->num_entries);
+                fprintf(out, "\tcmp %s, %s\n", gp_name(idx), gp_name(tbl));
             }
             fprintf(out, "\tbhs %sF%u_B%u\n", lp, mf->fn_index, def_b);
-            fprintf(out, "\tadr r12, %sF%u_JT%u\n", lp, mf->fn_index, jtid);
-            fprintf(out, "\tldr pc, [r12, %s, lsl #2]\n", gp_name(idx));
+            fprintf(out, "\tadr %s, %sF%u_JT%u\n", gp_name(tbl), lp, mf->fn_index, jtid);
+            fprintf(out, "\tldr pc, [%s, %s, lsl #2]\n", gp_name(tbl), gp_name(idx));
             fprintf(out, "\t.p2align 2\n");
             fprintf(out, "%sF%u_JT%u:\n", lp, mf->fn_index, jtid);
             for (uint32_t k = 0u; k < jt->num_entries; ++k) {
@@ -1081,9 +1082,11 @@ static uint64_t arm32_ret_live_mask(const MFunc *mf) {
             case PIR_SCALAR_I64:
                 return base | UINT64_C(0x0003);
             case PIR_SCALAR_F16: case PIR_SCALAR_F32:
-                return base | (mf->target->caps.has_hw_fp ? (UINT64_C(1) << 32u) : UINT64_C(0x0001));
+                return base | ((mf->target->caps.has_hw_fp && !mf->is_variadic)
+                               ? (UINT64_C(1) << 32u) : UINT64_C(0x0001));
             case PIR_SCALAR_F64:
-                return base | (mf->target->caps.has_hw_fp ? (UINT64_C(3) << 32u) : UINT64_C(0x0003));
+                return base | ((mf->target->caps.has_hw_fp && !mf->is_variadic)
+                               ? (UINT64_C(3) << 32u) : UINT64_C(0x0003));
             case PIR_SCALAR_I128:
                 return base | UINT64_C(0x000F);
         }
@@ -1909,7 +1912,7 @@ static bool arm32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
                 ins->ops[2].kind == MOP_IMM && ins->ops[2].u.imm == 0) {
                 MPReg rt = ins->ops[0].u.preg, rn = ins->ops[1].u.preg;
                 bool is_ld = (ins->op == MI_T2_LD);
-                if (rn != T2_SP && rn != T2_PC && (!is_ld || rt != rn)) {
+                if (rn != T2_SP && rn != T2_PC && rt != rn) {
                     int64_t lim = (ins->width == 2u || (is_ld && ins->width == 1u && ins->is_signed)) ? 255 : 4095;
                     for (uint32_t k = j + 1u; k < ninst && k <= j + 6u; ++k) {
                         if (skip[k]) continue;

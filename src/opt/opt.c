@@ -390,6 +390,37 @@ bool pir_op_const_i64(const PirFunction *fn, PirOperand op, int64_t *out) {
     return true;
 }
 
+void pir_init_materialize_inst(PirModule *mod, PirInst *dst, PirType ty, PirOperand op) {
+    dst->ty            = ty;
+    dst->flags         = PIR_FLAG_NONE;
+    dst->align         = 0u;
+    dst->operands      = pir_alloc_ops(mod, 1u);
+    dst->operand_count = 1u;
+    if (ty.kind == PIR_TYPE_VECTOR) {
+        PirType ety = pir_type_scalar(pir_vec_elem_scalar(ty.u.vec));
+        dst->op = PIR_OP_SPLAT;
+        if (op.kind == PIR_OPER_UNDEF) {
+            memset(&dst->operands[0], 0, sizeof(dst->operands[0]));
+            dst->operands[0].kind = PIR_OPER_UNDEF;
+            dst->operands[0].type = ety;
+        } else {
+            dst->operands[0] = op;
+            pir_op_strip_call_meta(&dst->operands[0]);
+            dst->operands[0].has_explicit_type = false;
+            dst->operands[0].type = ety;
+        }
+    } else {
+        PirOpcode cop = (op.kind == PIR_OPER_SYM) ? PIR_OP_ADDR : PIR_OP_CONST;
+        dst->op          = cop;
+        dst->operands[0] = op;
+        pir_op_strip_call_meta(&dst->operands[0]);
+        dst->operands[0].has_explicit_type = false;
+        if (cop == PIR_OP_CONST) {
+            dst->operands[0].type = ty;
+        }
+    }
+}
+
 PirValueId pir_emit_materialize_op(PirModule *mod, PirFunction *fn,
                                    PirBlockId bid, PirInstIdVec *out_insts,
                                    PirValueId dst_val, const char *prefix,
@@ -402,34 +433,8 @@ PirValueId pir_emit_materialize_op(PirModule *mod, PirFunction *fn,
         fn->values.data[dst_val].param_index = 0u;
     }
 
-    PirInst ci;
-    if (ty.kind == PIR_TYPE_VECTOR) {
-        PirType ety = pir_type_scalar(pir_vec_elem_scalar(ty.u.vec));
-        ci = pir_make_inst(PIR_OP_SPLAT, ty, src_line, loc_idx);
-        ci.operands      = pir_alloc_ops(mod, 1u);
-        ci.operand_count = 1u;
-        if (op.kind == PIR_OPER_UNDEF) {
-            memset(&ci.operands[0], 0, sizeof(ci.operands[0]));
-            ci.operands[0].kind = PIR_OPER_UNDEF;
-            ci.operands[0].type = ety;
-        } else {
-            ci.operands[0] = op;
-            pir_op_strip_call_meta(&ci.operands[0]);
-            ci.operands[0].has_explicit_type = false;
-            ci.operands[0].type = ety;
-        }
-    } else {
-        PirOpcode cop = (op.kind == PIR_OPER_SYM) ? PIR_OP_ADDR : PIR_OP_CONST;
-        ci = pir_make_inst(cop, ty, src_line, loc_idx);
-        ci.operands      = pir_alloc_ops(mod, 1u);
-        ci.operand_count = 1u;
-        ci.operands[0]   = op;
-        pir_op_strip_call_meta(&ci.operands[0]);
-        ci.operands[0].has_explicit_type = false;
-        if (cop == PIR_OP_CONST) {
-            ci.operands[0].type = ty;
-        }
-    }
+    PirInst ci = pir_make_inst(PIR_OP_CONST, ty, src_line, loc_idx);
+    pir_init_materialize_inst(mod, &ci, ty, op);
     ci.results[0] = dst_val;
     pir_fn_append_inst(fn, out_insts, ci);
     return dst_val;
@@ -546,7 +551,7 @@ uint32_t pir_scalar_int_bits(PirType ty) {
     if (ty.u.scalar == PIR_SCALAR_I8)   return 8u;
     if (ty.u.scalar == PIR_SCALAR_I16)  return 16u;
     if (ty.u.scalar == PIR_SCALAR_I32)  return 32u;
-    if (ty.u.scalar == PIR_SCALAR_I64 || ty.u.scalar == PIR_SCALAR_IPTR) return 64u;
+    if (ty.u.scalar == PIR_SCALAR_I64)  return 64u;
     return 0u;
 }
 

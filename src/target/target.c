@@ -1103,7 +1103,8 @@ uint32_t pir_target_max_native_alloca_align(const PirTargetSpec *target) {
         case PIR_ARCH_THUMB2:
         case PIR_ARCH_THUMB1:
         case PIR_ARCH_ARM32:
-        case PIR_ARCH_SPARC32:  return 8u;
+        case PIR_ARCH_SPARC32:
+        case PIR_ARCH_S390X:    return 8u;
         case PIR_ARCH_X86_64:
         case PIR_ARCH_I386:
         case PIR_ARCH_ARM64:
@@ -1115,7 +1116,6 @@ uint32_t pir_target_max_native_alloca_align(const PirTargetSpec *target) {
         case PIR_ARCH_SPARC64:
         case PIR_ARCH_MIPS32:
         case PIR_ARCH_MIPS64:
-        case PIR_ARCH_S390X:
         case PIR_ARCH_XTENSA:
         case PIR_ARCH_CUSTOM:
         case PIR_ARCH_UNKNOWN:
@@ -1124,8 +1124,341 @@ uint32_t pir_target_max_native_alloca_align(const PirTargetSpec *target) {
     return 16u;
 }
 
-static uint64_t abi_align_up_u64(uint64_t v, uint64_t al) {
-    return (v + al - 1u) & ~(al - 1u);
+uint32_t pir_i128_align(const PirTargetSpec *target) {
+    if (!target) return 16u;
+    if (target->arch == PIR_ARCH_AVR) return 1u;
+    if (target->arch == PIR_ARCH_MSP430 || target->arch == PIR_ARCH_PIC18 ||
+        target->arch == PIR_ARCH_PIC16  || target->arch == PIR_ARCH_I8051) {
+        return 2u;
+    }
+    if (target->arch == PIR_ARCH_S390X) return 8u;
+    return 16u;
+}
+
+bool pir_abi_ret_uses_hidden_sret(const PirTargetSpec *target, PirType ret_type) {
+    if (!target) return false;
+    if (ret_type.kind == PIR_TYPE_SCALAR && ret_type.u.scalar == PIR_SCALAR_I128) {
+        if (target->arch == PIR_ARCH_X86_64 && target->os == PIR_OS_WINDOWS) return true;
+        return target->ptr_bytes <= 4u || target->arch == PIR_ARCH_S390X;
+    }
+    if (ret_type.kind == PIR_TYPE_VECTOR) {
+        uint16_t vbits = pir_vec_bits(ret_type.u.vec);
+        uint16_t mbits = target->caps.max_simd_bits;
+        if (vbits <= mbits) return false;
+        if (target->arch == PIR_ARCH_ARM64) return false; /* ARM64 sret uses x8, not x0..x7 */
+        if (target->arch == PIR_ARCH_X86_64 && target->os != PIR_OS_WINDOWS &&
+            mbits == 128u && vbits == 256u) {
+            return false; /* SysV x64 without AVX returns 256-bit vectors in (xmm0, xmm1) */
+        }
+        return true;
+    }
+    return false;
+}
+
+uint64_t pir_abi_align_up(uint64_t v, uint32_t al) {
+    if (al <= 1u) return v;
+    uint64_t m = (uint64_t)al - 1u;
+    return (v + m) & ~m;
+}
+
+typedef struct {
+    uint32_t max_elems;
+    bool     allow_vec;
+    bool     allow_union;
+    bool     reject_packed;
+} HfaCfg;
+
+typedef struct {
+    bool     valid;
+    bool     has_base;
+    PirType  base_ty;
+    uint32_t count;
+    uint32_t req_align;
+    uint64_t offsets[PIR_ABI_MAX_REGS];
+} HfaWalkState;
+
+static bool hfa_is_leaf(const PirTargetSpec *target, const HfaCfg *cfg, PirType ty) {
+    if (ty.kind == PIR_TYPE_SCALAR) {
+        return ty.u.scalar == PIR_SCALAR_F32 || ty.u.scalar == PIR_SCALAR_F64;
+    }
+    if (cfg->allow_vec && ty.kind == PIR_TYPE_VECTOR) {
+        uint16_t b = pir_vec_bits(ty.u.vec);
+        return (b == 64u || b == 128u) && b <= target->caps.max_simd_bits;
+    }
+    return false;
+}
+
+static bool hfa_leaf_compat(const HfaCfg *cfg, PirType a, PirType b) {
+    if (pir_type_eq(a, b)) return true;
+    if (cfg->allow_vec && a.kind == PIR_TYPE_VECTOR && b.kind == PIR_TYPE_VECTOR) {
+        return pir_vec_bits(a.u.vec) == pir_vec_bits(b.u.vec);
+    }
+    return false;
+}
+
+static bool hfa_is_zero_len_array(const PirModule *mod, PirType ty) {
+    if (ty.kind != PIR_TYPE_NAMED_AGG || ty.u.agg_id >= mod->agg_types.len) return false;
+    const PirAggDef *agg = &mod->agg_types.data[ty.u.agg_id];
+    return agg->kind == PIR_AGG_ARRAY && agg->array_len == 0u;
+}
+
+static void hfa_walk_rec(const PirModule *mod, const PirTargetSpec *target,
+                         const HfaCfg *cfg, PirType ty, uint64_t base_off,
+                         bool in_packed, uint32_t depth, HfaWalkState *w) {
+    if (!w->valid) return;
+    if (depth > 256u) { w->valid = false; return; }
+    if (ty.kind != PIR_TYPE_NAMED_AGG) {
+        if (ty.kind == PIR_TYPE_SCALAR && ty.u.scalar == PIR_SCALAR_VOID) return;
+        if ((cfg->reject_packed && in_packed) || !hfa_is_leaf(target, cfg, ty)) {
+            w->valid = false;
+            return;
+        }
+        PirTypeLayout ly = pir_type_layout(mod, target, ty);
+        if (ly.align > 1u && (base_off % ly.align) != 0u) {
+            w->valid = false;
+            return;
+        }
+        if (!w->has_base) {
+            w->has_base = true;
+            w->base_ty  = ty;
+        } else if (!hfa_leaf_compat(cfg, w->base_ty, ty)) {
+            w->valid = false;
+            return;
+        }
+        if (ly.align > w->req_align) w->req_align = ly.align;
+        if (w->count >= cfg->max_elems || w->count >= PIR_ABI_MAX_REGS) {
+            w->valid = false;
+            return;
+        }
+        w->offsets[w->count++] = base_off;
+        return;
+    }
+
+    uint32_t aid = ty.u.agg_id;
+    if (aid >= mod->agg_types.len) { w->valid = false; return; }
+    const PirAggDef *agg = &mod->agg_types.data[aid];
+    if (agg->kind == PIR_AGG_ARRAY) {
+        PirTypeLayout al = pir_type_layout(mod, target, ty);
+        PirTypeLayout el = pir_type_layout(mod, target, agg->elem_type);
+        if (agg->array_len == 0u || el.size == 0u || agg->array_len > (uint64_t)cfg->max_elems) {
+            w->valid = false;
+            return;
+        }
+        uint64_t stride = (al.stride > 0u) ? al.stride : el.size;
+        for (uint64_t i = 0u; i < agg->array_len && w->valid; ++i) {
+            hfa_walk_rec(mod, target, cfg, agg->elem_type, base_off + i * stride,
+                         in_packed, depth + 1u, w);
+        }
+        return;
+    }
+    if (agg->kind == PIR_AGG_UNION) {
+        if (!cfg->allow_union || agg->field_count == 0u) {
+            w->valid = false;
+            return;
+        }
+        uint32_t max_cnt = 0u;
+        bool has_any = false;
+        PirType u_base = pir_type_scalar(PIR_SCALAR_VOID);
+        bool u_has_base = false;
+        uint32_t u_align = 1u;
+        for (uint32_t i = 0u; i < agg->field_count && w->valid; ++i) {
+            PirType fty = agg->fields[i];
+            if (hfa_is_zero_len_array(mod, fty)) { w->valid = false; return; }
+            if (pir_abi_is_pad_only_agg(mod, fty)) continue;
+            has_any = true;
+            HfaWalkState mw;
+            memset(&mw, 0, sizeof(mw));
+            mw.valid     = true;
+            mw.base_ty   = pir_type_scalar(PIR_SCALAR_VOID);
+            mw.req_align = 1u;
+            hfa_walk_rec(mod, target, cfg, fty, 0u, in_packed, depth + 1u, &mw);
+            if (!mw.valid || !mw.has_base || mw.count < 1u || mw.count > cfg->max_elems) {
+                w->valid = false;
+                return;
+            }
+            PirTypeLayout ml = pir_type_layout(mod, target, fty);
+            PirTypeLayout bl = pir_type_layout(mod, target, mw.base_ty);
+            if (ml.size != bl.size * (uint64_t)mw.count) {
+                w->valid = false;
+                return;
+            }
+            for (uint32_t k = 0u; k < mw.count; ++k) {
+                if (mw.offsets[k] != (uint64_t)k * bl.size) {
+                    w->valid = false;
+                    return;
+                }
+            }
+            if (!u_has_base) {
+                u_has_base = true;
+                u_base     = mw.base_ty;
+            } else if (!hfa_leaf_compat(cfg, u_base, mw.base_ty)) {
+                w->valid = false;
+                return;
+            }
+            if (mw.req_align > u_align) u_align = mw.req_align;
+            if (mw.count > max_cnt) max_cnt = mw.count;
+        }
+        if (!has_any || !u_has_base || (u_align > 1u && (base_off % u_align) != 0u)) {
+            w->valid = false;
+            return;
+        }
+        if (!w->has_base) {
+            w->has_base = true;
+            w->base_ty  = u_base;
+        } else if (!hfa_leaf_compat(cfg, w->base_ty, u_base)) {
+            w->valid = false;
+            return;
+        }
+        if (u_align > w->req_align) w->req_align = u_align;
+        if (w->count + max_cnt > cfg->max_elems || w->count + max_cnt > PIR_ABI_MAX_REGS) {
+            w->valid = false;
+            return;
+        }
+        PirTypeLayout bl = pir_type_layout(mod, target, u_base);
+        for (uint32_t k = 0u; k < max_cnt; ++k) {
+            w->offsets[w->count++] = base_off + (uint64_t)k * bl.size;
+        }
+        return;
+    }
+
+    bool packed = in_packed || (agg->kind == PIR_AGG_PACKED_STRUCT);
+    if (cfg->reject_packed && packed) {
+        w->valid = false;
+        return;
+    }
+    uint64_t pos = 0u;
+    for (uint32_t i = 0u; i < agg->field_count && w->valid; ++i) {
+        PirType fty = agg->fields[i];
+        PirTypeLayout fl = pir_type_layout(mod, target, fty);
+        uint64_t foff = (agg->kind == PIR_AGG_LAYOUT)
+                        ? (agg->field_offsets ? agg->field_offsets[i] : 0u)
+                        : (packed ? pos : pir_abi_align_up(pos, fl.align));
+        if (hfa_is_zero_len_array(mod, fty)) {
+            w->valid = false;
+            return;
+        }
+        if (!pir_abi_is_pad_only_agg(mod, fty)) {
+            hfa_walk_rec(mod, target, cfg, fty, base_off + foff, packed, depth + 1u, w);
+        }
+        pos = foff + fl.size;
+    }
+}
+
+bool pir_abi_walk_hfa(const PirModule *mod, const PirTargetSpec *target,
+                      PirType agg_ty, uint32_t max_elems,
+                      bool allow_vec, bool allow_union, bool reject_packed,
+                      PirAbiHfaInfo *out) {
+    if (out) memset(out, 0, sizeof(*out));
+    PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
+    if (ly.size == 0u || pir_abi_is_pad_only_agg(mod, agg_ty)) return false;
+
+    HfaCfg cfg = { max_elems, allow_vec, allow_union, reject_packed };
+    HfaWalkState w;
+    memset(&w, 0, sizeof(w));
+    w.valid     = true;
+    w.base_ty   = pir_type_scalar(PIR_SCALAR_VOID);
+    w.req_align = 1u;
+    hfa_walk_rec(mod, target, &cfg, agg_ty, 0u, false, 0u, &w);
+    if (!w.valid || !w.has_base || w.count < 1u || w.count > max_elems) return false;
+
+    PirTypeLayout bl = pir_type_layout(mod, target, w.base_ty);
+    if (bl.size == 0u || ly.size != bl.size * (uint64_t)w.count) return false;
+    for (uint32_t k = 0u; k < w.count; ++k) {
+        if (w.offsets[k] != (uint64_t)k * bl.size) return false;
+    }
+    if (out) {
+        out->base_ty = w.base_ty;
+        out->count   = w.count;
+        for (uint32_t k = 0u; k < w.count; ++k) out->offsets[k] = w.offsets[k];
+    }
+    return true;
+}
+
+bool pir_abi_mcu16_param(const PirModule *mod, const PirTargetSpec *target,
+                         const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out) {
+    memset(out, 0, sizeof(*out));
+    if (pd->abi_kind == PIR_PARAM_BYVAL) {
+        PirTypeLayout ly = pir_type_layout(mod, target, pd->abi_type);
+        if (ly.size == 0u) {
+            out->kind      = PIR_ABI_DIRECT;
+            out->reg_count = 0u;
+            return true;
+        }
+        out->kind              = PIR_ABI_INDIRECT;
+        out->stack_byval_size  = ly.size;
+        out->stack_byval_align = 2u;
+        return true;
+    }
+
+    PirType ty = pd->type;
+    if (ty.kind == PIR_TYPE_SCALAR) {
+        switch (ty.u.scalar) {
+            case PIR_SCALAR_I128:
+                out->kind    = PIR_ABI_INDIRECT;
+                out->gp_used = (st->gp_used < 4u) ? 1u : 0u;
+                if (st->gp_used < 4u) st->gp_used++;
+                return true;
+
+            case PIR_SCALAR_I64:
+            case PIR_SCALAR_F64:
+                out->kind      = PIR_ABI_DIRECT;
+                out->reg_count = 1u;
+                out->regs[0]   = ty;
+                if (st->gp_used < 4u) {
+                    uint32_t take = (4u - st->gp_used >= 4u) ? 4u : (4u - st->gp_used);
+                    out->gp_used = take;
+                    st->gp_used += take;
+                }
+                return true;
+
+            case PIR_SCALAR_I32:
+            case PIR_SCALAR_F32:
+                out->kind      = PIR_ABI_DIRECT;
+                out->reg_count = 1u;
+                out->regs[0]   = ty;
+                if (st->gp_used < 4u) {
+                    uint32_t take = (4u - st->gp_used >= 2u) ? 2u : (4u - st->gp_used);
+                    out->gp_used = take;
+                    st->gp_used += take;
+                }
+                return true;
+
+            case PIR_SCALAR_I8:
+            case PIR_SCALAR_I16:
+            case PIR_SCALAR_PTR:
+            case PIR_SCALAR_IPTR:
+            case PIR_SCALAR_F16:
+            case PIR_SCALAR_VALIST:
+            case PIR_SCALAR_VOID:
+                out->kind      = PIR_ABI_DIRECT;
+                out->reg_count = 1u;
+                out->regs[0]   = ty;
+                if (st->gp_used < 4u) {
+                    out->gp_used = 1u;
+                    st->gp_used++;
+                }
+                return true;
+        }
+    }
+
+    out->kind    = PIR_ABI_INDIRECT;
+    out->gp_used = (st->gp_used < 4u) ? 1u : 0u;
+    if (st->gp_used < 4u) st->gp_used++;
+    return true;
+}
+
+bool pir_abi_mcu16_retbuf(const PirModule *mod, const PirTargetSpec *target,
+                          PirType agg_ty, PirAbiArgInfo *out) {
+    memset(out, 0, sizeof(*out));
+    PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
+    if (ly.size == 0u) {
+        out->kind      = PIR_ABI_DIRECT;
+        out->reg_count = 0u;
+        return true;
+    }
+    out->kind    = PIR_ABI_INDIRECT;
+    out->gp_used = 1u;
+    return true;
 }
 
 void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
@@ -1213,7 +1546,7 @@ void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
     } else {
         out->mem_step = out->is_indirect
                         ? slot_sz
-                        : abi_align_up_u64(out->size > 0u ? out->size : slot_sz, slot_sz);
+                        : pir_abi_align_up(out->size > 0u ? out->size : slot_sz, (uint32_t)slot_sz);
     }
 
     out->mem_align = (target->arch == PIR_ARCH_AVR) ? 1u : slot_sz;

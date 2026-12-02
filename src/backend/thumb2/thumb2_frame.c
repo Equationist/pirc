@@ -91,6 +91,8 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
                     (ins->op == MI_T2_BITOP && ins->aux_id == 4u) ||
                     ins->op == MI_T2_SWITCH_TBL || ins->op == MI_T2_MUL_WIDE ||
                     ins->op == MI_VA_START ||
+                    (ins->op == MI_T2_SYM_ADDR && ins->op_count >= 2u &&
+                     ins->ops[1].kind == MOP_SYM && ins->ops[1].u.sym.is_tls) ||
                     ins->op == MI_T2_LD || ins->op == MI_T2_ST ||
                     ins->op == MI_T2_VLD || ins->op == MI_T2_VST ||
                     ins->op == MI_LOAD_SLOT || ins->op == MI_STORE_SLOT ||
@@ -113,6 +115,18 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
                             mf->used_callee_gp_mask |= (1u << 10u); /* pick_tmp 3rd-reg fallback (ARM32) */
                         }
                     }
+                }
+            }
+        }
+    } else {
+        /* Thumb-1 MI_VA_START lowering uses T2_SCRATCH_GP1 (r11) when ap == T2_SCRATCH_GP0 (r12). */
+        for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+            const MBlock *blk = &mf->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const MInst *ins = &blk->insts.data[j];
+                if (ins->op == MI_VA_START && ins->op_count >= 1u &&
+                    ins->ops[0].kind == MOP_PREG && ins->ops[0].u.preg == T2_SCRATCH_GP0) {
+                    mf->used_callee_gp_mask |= (1u << 11u);
                 }
             }
         }
@@ -193,27 +207,44 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
     uint64_t fp_saved_bytes = (uint64_t)fp_cnt * 8u;
 
     bool is_t2 = (mf->target->arch == PIR_ARCH_THUMB2);
+    bool is_t1 = (mf->target->arch == PIR_ARCH_THUMB1);
     bool need_lr = mf->has_calls || use_fp ||
                    (is_t2 && (mf->used_callee_gp_mask & (1u << 14u)) != 0u);
     uint32_t gp_mask = (mf->used_callee_gp_mask & (is_t2 ? 0x0FF0u : 0x0F70u)) |
                        (use_fp ? (1u << 7u) : 0u) |
                        (need_lr ? (1u << 14u) : 0u);
+    uint64_t gp_pad_bytes = 0u;
     if (gp_mask != 0u && (pir_frame_popcount_u32(gp_mask) & 1u) != 0u) {
-        /* Keep stack 8-byte aligned by including one extra callee-saved low reg (r4..r7 preferred
-         * so push/pop stays 16-bit!). */
-        static const uint32_t PAD_CANDS_T2[]    = { 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 3u };
-        static const uint32_t PAD_CANDS_OTHER[] = { 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 3u };
-        const uint32_t *cands = is_t2 ? PAD_CANDS_T2 : PAD_CANDS_OTHER;
-        size_t ncands = is_t2 ? (sizeof(PAD_CANDS_T2) / sizeof(PAD_CANDS_T2[0]))
-                              : (sizeof(PAD_CANDS_OTHER) / sizeof(PAD_CANDS_OTHER[0]));
+        /* Keep stack 8-byte aligned by including one extra non-return reg (r4..r7 preferred
+         * so push/pop stays 16-bit!). On ARM32/Thumb-2, r12 is always a safe caller-saved pad
+         * reg so r3 is never clobbered. On Thumb-1, never pick r3 if it may hold a return value
+         * (e.g. i128 / multi-ret); fall back to an explicit 4-byte SP pad instead. */
+        static const uint32_t PAD_CANDS_ARM_T2[] = { 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u };
+        static const uint32_t PAD_CANDS_T1[]     = { 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u };
+        const uint32_t *cands = is_t1 ? PAD_CANDS_T1 : PAD_CANDS_ARM_T2;
+        size_t ncands = is_t1 ? (sizeof(PAD_CANDS_T1) / sizeof(PAD_CANDS_T1[0]))
+                              : (sizeof(PAD_CANDS_ARM_T2) / sizeof(PAD_CANDS_ARM_T2[0]));
+        bool padded = false;
         for (size_t k = 0u; k < ncands; ++k) {
             if ((gp_mask & (1u << cands[k])) == 0u) {
                 gp_mask |= (1u << cands[k]);
+                padded = true;
                 break;
             }
         }
+        if (!padded) {
+            bool r3_may_be_ret = (!mf->pir_fn || mf->pir_fn->ret_count >= 2u ||
+                                  mf->pir_fn->cabi_ret.kind != PIR_CABI_RET_NONE ||
+                                  mf->pir_fn->ret_type.kind != PIR_TYPE_SCALAR ||
+                                  mf->pir_fn->ret_type.u.scalar == PIR_SCALAR_I128);
+            if (!r3_may_be_ret) {
+                gp_mask |= (1u << 3u);
+            } else {
+                gp_pad_bytes = 4u;
+            }
+        }
     }
-    uint64_t gp_saved_bytes = (uint64_t)pir_frame_popcount_u32(gp_mask) * 4u;
+    uint64_t gp_saved_bytes = (uint64_t)pir_frame_popcount_u32(gp_mask) * 4u + gp_pad_bytes;
     uint64_t va_save_bytes  = mf->is_variadic ? 16u : 0u;
 
     /* Offset from frame_base (r7 if use_fp, else sp) to caller's first outgoing stack argument. */
@@ -247,6 +278,9 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
                     PIR_VEC_PUSH(&out, minst_make_2(MI_T2_VPUSH, 8u, 0u,
                         mop_imm((int64_t)fp_first), mop_imm((int64_t)fp_cnt)));
                 }
+            }
+            if (gp_pad_bytes > 0u) {
+                PIR_VEC_PUSH(&out, minst_make_1(MI_T2_ADJ_SP, 4u, 0u, mop_imm(-(int64_t)gp_pad_bytes)));
             }
             if (use_fp) {
                 PIR_VEC_PUSH(&out, minst_make_2(MI_T2_MOV, 4u, 0u,
@@ -329,6 +363,9 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
                     }
                 } else if (total_local > 0u) {
                     PIR_VEC_PUSH(&out, minst_make_1(MI_T2_ADJ_SP, 4u, loc, mop_imm((int64_t)total_local)));
+                }
+                if (gp_pad_bytes > 0u) {
+                    PIR_VEC_PUSH(&out, minst_make_1(MI_T2_ADJ_SP, 4u, loc, mop_imm((int64_t)gp_pad_bytes)));
                 }
                 if (mf->is_variadic) {
                     if (gp_mask != 0u) {

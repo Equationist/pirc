@@ -23,7 +23,7 @@
  *             (right-justified in big-endian register/stack slot).
  *       * All other sizes (3, 5, 6, 7, or > 8 bytes):
  *           - PIR_ABI_INDIRECT: caller copies to temp alloca and passes pointer in 1 GP reg.
- *   - i128: passed in 2 GP slots / hidden sret return (handled by i128.c).
+ *   - i128: passed indirectly via pointer in 1 GP reg / stack; returned via hidden sret pointer in %r2.
  *   - Vectors: > 16B indirect via pointer in 1 GP reg; <= 16B direct.
  */
 
@@ -132,18 +132,11 @@ bool pir_abi_s390x_param(const PirModule *mod, const PirTargetSpec *target,
     }
 
     if (pd->type.kind == PIR_TYPE_SCALAR && pd->type.u.scalar == PIR_SCALAR_I128) {
-        out->kind      = PIR_ABI_DIRECT;
-        out->reg_count = 1u;
-        out->regs[0]   = pd->type;
-        if (st->gp_used + 2u <= 5u) {
-            out->gp_used = 2u;
-            st->gp_used += 2u;
-        } else {
-            if (st->gp_used < 5u) {
-                out->pad_gp_before += 5u - st->gp_used;
-                st->gp_used = 5u;
-            }
-            out->gp_used = 0u;
+        /* SystemZ ELF ABI: __int128 is passed indirectly via hidden pointer in 1 GP reg (or stack). */
+        out->kind = PIR_ABI_INDIRECT;
+        if (st->gp_used < 5u) {
+            out->gp_used = 1u;
+            st->gp_used += 1u;
         }
         return true;
     }

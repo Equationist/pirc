@@ -4,6 +4,7 @@
  */
 
 #include "lower/lower.h"
+#include "target/target.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -49,7 +50,7 @@ static PirTypeLayout pir_type_layout_rec(const PirModule *mod, const PirTargetSp
                 case PIR_SCALAR_F32:    res.size = 4u; res.align = 4u; break;
                 case PIR_SCALAR_I64:
                 case PIR_SCALAR_F64:    res.size = 8u; res.align = 8u; break;
-                case PIR_SCALAR_I128:   res.size = 16u; res.align = 16u; break;
+                case PIR_SCALAR_I128:   res.size = 16u; res.align = pir_i128_align(target); break;
                 case PIR_SCALAR_IPTR:
                 case PIR_SCALAR_PTR:
                     res.size  = target->ptr_bytes;
@@ -76,7 +77,7 @@ static PirTypeLayout pir_type_layout_rec(const PirModule *mod, const PirTargetSp
         case PIR_TYPE_VECTOR: {
             uint32_t b = (uint32_t)(pir_vec_bits(ty.u.vec) / 8u);
             res.size  = b;
-            res.align = b;
+            res.align = (target->arch == PIR_ARCH_S390X && b > 8u) ? 8u : b;
             return res;
         }
         case PIR_TYPE_NAMED_AGG: {

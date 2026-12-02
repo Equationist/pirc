@@ -672,3 +672,6 @@ void __pir_unwind_resume(void *exn) {
     f->exn = exn;
     __pir_longjmp(f->jb, 1);
 }
+
+#define PIR_RT_HAS_SQRT 1
+#include "pir_rt_math_a16.h"

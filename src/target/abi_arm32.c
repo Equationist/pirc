@@ -26,122 +26,19 @@
 
 #include "target/abi.h"
 
-#include <stdlib.h>
 #include <string.h>
 
 #include "lower/lower.h"
 
 #define ARM32_VFP_SPILLED_BIT (1u << 16u)
 
-typedef struct {
-    bool     valid;
-    bool     has_base;
-    PirType  base_ty;
-    uint32_t count;
-    uint32_t req_align;
-} Arm32HfaWalk;
-
-static uint64_t arm32_align_up(uint64_t v, uint32_t al) {
-    if (al <= 1u) return v;
-    uint64_t m = (uint64_t)al - 1u;
-    return (v + m) & ~m;
-}
-
-static bool arm32_is_hfa_leaf(PirType ty) {
-    return ty.kind == PIR_TYPE_SCALAR &&
-           (ty.u.scalar == PIR_SCALAR_F32 || ty.u.scalar == PIR_SCALAR_F64);
-}
-
-static void arm32_walk_hfa(const PirModule *mod, const PirTargetSpec *target,
-                           PirType ty, uint64_t base_off, Arm32HfaWalk *w) {
-    if (!w->valid) return;
-    if (ty.kind != PIR_TYPE_NAMED_AGG) {
-        if (!arm32_is_hfa_leaf(ty)) { w->valid = false; return; }
-        PirTypeLayout ly = pir_type_layout(mod, target, ty);
-        if (ly.align > 1u && (base_off % ly.align) != 0u) { w->valid = false; return; }
-        if (!w->has_base) {
-            w->has_base = true;
-            w->base_ty  = ty;
-        } else if (!pir_type_eq(w->base_ty, ty)) {
-            w->valid = false;
-            return;
-        }
-        if (ly.align > w->req_align) w->req_align = ly.align;
-        w->count++;
-        if (w->count > 4u) w->valid = false;
-        return;
-    }
-
-    uint32_t aid = ty.u.agg_id;
-    if (aid >= mod->agg_types.len) { w->valid = false; return; }
-    const PirAggDef *agg = &mod->agg_types.data[aid];
-    if (agg->kind == PIR_AGG_ARRAY) {
-        PirTypeLayout el = pir_type_layout(mod, target, agg->elem_type);
-        if (el.size == 0u || agg->array_len == 0u || agg->array_len > 4u) {
-            w->valid = false;
-        } else {
-            for (uint64_t i = 0u; i < agg->array_len && w->valid; ++i) {
-                arm32_walk_hfa(mod, target, agg->elem_type, base_off + i * el.size, w);
-            }
-        }
-    } else if (agg->kind == PIR_AGG_UNION) {
-        if (agg->field_count == 0u) { w->valid = false; return; }
-        uint32_t max_cnt = 0u;
-        bool has_any = false;
-        for (uint32_t i = 0u; i < agg->field_count && w->valid; ++i) {
-            if (pir_abi_is_pad_only_agg(mod, agg->fields[i])) continue;
-            has_any = true;
-            Arm32HfaWalk mw = { true, false, pir_type_scalar(PIR_SCALAR_VOID), 0u, 1u };
-            arm32_walk_hfa(mod, target, agg->fields[i], 0u, &mw);
-            if (!mw.valid || !mw.has_base || mw.count < 1u || mw.count > 4u) {
-                w->valid = false;
-                return;
-            }
-            PirTypeLayout ml = pir_type_layout(mod, target, agg->fields[i]);
-            PirTypeLayout bl = pir_type_layout(mod, target, mw.base_ty);
-            if (ml.size != bl.size * (uint64_t)mw.count) {
-                w->valid = false;
-                return;
-            }
-            if (!w->has_base) {
-                w->has_base = true;
-                w->base_ty  = mw.base_ty;
-            } else if (!pir_type_eq(w->base_ty, mw.base_ty)) {
-                w->valid = false;
-                return;
-            }
-            if (mw.req_align > w->req_align) w->req_align = mw.req_align;
-            if (mw.count > max_cnt) max_cnt = mw.count;
-        }
-        if (!has_any || w->count + max_cnt > 4u) w->valid = false;
-        else w->count += max_cnt;
-    } else {
-        bool is_packed = (agg->kind == PIR_AGG_PACKED_STRUCT);
-        uint64_t pos = 0u;
-        for (uint32_t i = 0u; i < agg->field_count && w->valid; ++i) {
-            PirTypeLayout fl = pir_type_layout(mod, target, agg->fields[i]);
-            uint64_t foff = (agg->kind == PIR_AGG_LAYOUT)
-                            ? (agg->field_offsets ? agg->field_offsets[i] : 0u)
-                            : (is_packed ? pos : arm32_align_up(pos, fl.align));
-            if (!pir_abi_is_pad_only_agg(mod, agg->fields[i])) {
-                arm32_walk_hfa(mod, target, agg->fields[i], base_off + foff, w);
-            }
-            pos = foff + fl.size;
-        }
-    }
-}
-
 static bool arm32_detect_hfa(const PirModule *mod, const PirTargetSpec *target,
                              PirType agg_ty, PirType *out_base, uint32_t *out_cnt) {
     if (!target->caps.has_hw_fp) return false;
-    Arm32HfaWalk w = { true, false, pir_type_scalar(PIR_SCALAR_VOID), 0u, 1u };
-    arm32_walk_hfa(mod, target, agg_ty, 0u, &w);
-    if (!w.valid || !w.has_base || w.count < 1u || w.count > 4u) return false;
-    PirTypeLayout total = pir_type_layout(mod, target, agg_ty);
-    PirTypeLayout elem  = pir_type_layout(mod, target, w.base_ty);
-    if (total.size != elem.size * (uint64_t)w.count) return false;
-    *out_base = w.base_ty;
-    *out_cnt  = w.count;
+    PirAbiHfaInfo hfa;
+    if (!pir_abi_walk_hfa(mod, target, agg_ty, 4u, false, true, false, &hfa)) return false;
+    *out_base = hfa.base_ty;
+    *out_cnt  = hfa.count;
     return true;
 }
 

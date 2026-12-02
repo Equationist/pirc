@@ -332,3 +332,5 @@ int printf(const char *fmt, ...) {
 
 void exit(int code) { __pir_arm32_exit(code & 0xFF); }
 void abort(void) { __pir_arm32_exit(132); }
+
+#include "pir_rt_math_a16.h"

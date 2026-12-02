@@ -434,17 +434,19 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                 if (mf->has_alloca_dyn) {
                     if (need_vla_out_realign) {
                         uint64_t bytes = pir_frame_align_up_u64((uint64_t)ins.ops[0].u.imm, (uint64_t)out_al);
+                        int call_probe = (bytes >= 4096u) ? 2 : 0;
                         MInst gsp = minst_make(MI_X64_MOV_RSP, 8u, loc);
                         gsp.aux_id = 0u; gsp.op_count = 1u; gsp.ops[0] = mop_preg_def(X64_SCRATCH_GP0);
                         PIR_VEC_PUSH(&out, gsp);
                         emit_x64_mem(&out, false, X64_SCRATCH_GP0, X64_RBP, vla_out_sp_off,
                                      8u, false, X64_SCRATCH_GP1, loc);
-                        emit_x64_sp_adjust(&out, true, bytes, 0, win_chkstk_sym, loc);
+                        emit_x64_sp_adjust(&out, true, bytes, call_probe, win_chkstk_sym, loc);
                         PIR_VEC_PUSH(&out, minst_make_2(MI_X64_AND_RI, 8u, loc,
                             mop_preg_defuse(X64_RSP), mop_imm(-(int64_t)out_al)));
                     } else {
                         uint64_t bytes = pir_frame_align_up_u64((uint64_t)ins.ops[0].u.imm, 16u);
-                        emit_x64_sp_adjust(&out, true, bytes, 0, win_chkstk_sym, loc);
+                        int call_probe = (bytes >= 4096u) ? 2 : 0;
+                        emit_x64_sp_adjust(&out, true, bytes, call_probe, win_chkstk_sym, loc);
                     }
                 }
                 continue;

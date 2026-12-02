@@ -416,6 +416,7 @@ static void emit_load(T1AsmCtx *ctx, MPReg dst, MPReg base, int64_t disp,
         emit_add_imm32(ctx, t, base, (base == T2_SP && need_push) ? (disp + 4) : disp);
         emit_ld_lo(ctx, dst, t, 0, width, is_signed);
         if (need_push) emit_pop_mask(ctx, reg_bit(t));
+        if (ctx->last_z_reg == t) inv_flags(ctx);
         return;
     }
 
@@ -663,14 +664,15 @@ static void emit_binop_rr(T1AsmCtx *ctx, const char *mn, bool is_3op, bool commu
     if (save_mask != 0u) emit_pop_mask(ctx, save_mask);
 }
 
-/* Conservative byte distance from current block to target block. */
+/* Conservative byte distance from current block to target block, including pending .ltorg slack. */
 static uint32_t est_branch_dist(const T1AsmCtx *ctx, uint32_t tb) {
     if (!ctx->blk_off || !ctx->blk_size) return 99999u;
     uint32_t cb = ctx->cur_blk;
+    uint32_t ltorg_slack = ctx->lit_count * 4u + 16u;
     if (tb > cb) {
-        return ctx->blk_off[tb] - ctx->blk_off[cb];
+        return (ctx->blk_off[tb] - ctx->blk_off[cb]) + ltorg_slack;
     }
-    return (ctx->blk_off[cb] + ctx->blk_size[cb]) - ctx->blk_off[tb];
+    return ((ctx->blk_off[cb] + ctx->blk_size[cb]) - ctx->blk_off[tb]) + ltorg_slack;
 }
 
 /* Emit unconditional branch to block label (direct 16-bit b within +-1700B, else far bx r12). */
@@ -1877,67 +1879,72 @@ static uint32_t t1_max_inst_bytes(const T1AsmCtx *ctx, const MFunc *mf, const MI
             uint32_t core = (v <= 255u) ? 2u : (v >= 0xFFFFFF00u) ? 4u : 8u;
             return is_lo(ins->ops[0].u.preg) ? core : (core + 6u);
         }
-        case MI_T2_SYM_ADDR: return 14u;
+        case MI_T2_SYM_ADDR: return 22u;
         case MI_T2_LD: case MI_T2_ST: {
             MPReg r = ins->ops[0].u.preg, b = ins->ops[1].u.preg;
             int64_t d = ins->ops[2].u.imm;
             if (ctx->has_fixed_fp && b == T2_FP_REG) {
                 int64_t sd = d + (int64_t)mf->local_frame_size;
                 if (ins->width == 4u && sd >= 0 && sd <= 1016 && (sd & 3) == 0) {
-                    return is_lo(r) ? 2u : 8u;
+                    return is_lo(r) ? 2u : 10u;
                 }
             }
             if (b == T2_SP && ins->width == 4u && d >= 0 && d <= 1016 && (d & 3) == 0) {
-                return is_lo(r) ? 2u : 8u;
+                return is_lo(r) ? 2u : 10u;
             }
-            if (is_lo(r) && is_lo(b) && d >= 0 && d <= 31) return 4u;
-            return 16u;
+            if (is_lo(r) && is_lo(b) && d >= 0 && !ins->is_signed &&
+                ((ins->width == 4u && d <= 124 && (d & 3) == 0) ||
+                 (ins->width == 2u && d <= 62  && (d & 1) == 0) ||
+                 (ins->width == 1u && d <= 31))) {
+                return 2u;
+            }
+            return 26u;
         }
         case MI_T2_LD_IDX: case MI_T2_ST_IDX:
             return (is_lo(ins->ops[0].u.preg) && is_lo(ins->ops[1].u.preg) && is_lo(ins->ops[2].u.preg))
-                   ? 2u : 12u;
-        case MI_T2_PUSH: case MI_T2_POP: return 14u;
+                   ? 2u : 16u;
+        case MI_T2_PUSH: case MI_T2_POP: return 26u;
         case MI_T2_ADJ_SP: {
             int32_t s32 = (int32_t)ins->ops[0].u.imm;
             if (s32 >= -508 && s32 <= 508 && ((s32 < 0 ? -s32 : s32) & 3) == 0) return 2u;
-            return 16u;
+            return 20u;
         }
         case MI_T2_ADD: case MI_T2_SUB:
             return (is_lo(ins->ops[0].u.preg) && is_lo(ins->ops[1].u.preg) && is_lo(ins->ops[2].u.preg))
-                   ? 2u : 10u;
+                   ? 2u : 16u;
         case MI_T2_MUL: case MI_T2_AND: case MI_T2_OR: case MI_T2_XOR:
         case MI_T2_SHL: case MI_T2_LSR: case MI_T2_ASR:
             return (is_lo(ins->ops[0].u.preg) && is_lo(ins->ops[1].u.preg) && is_lo(ins->ops[2].u.preg))
-                   ? 4u : 12u;
+                   ? 4u : 18u;
         case MI_T2_ADDI:
             return (is_lo(ins->ops[0].u.preg) && is_lo(ins->ops[1].u.preg) &&
-                    ins->ops[2].u.imm >= -7 && ins->ops[2].u.imm <= 7) ? 2u : 12u;
+                    ins->ops[2].u.imm >= -7 && ins->ops[2].u.imm <= 7) ? 2u : 20u;
         case MI_T2_ANDI: case MI_T2_ORI: case MI_T2_XORI:
             return (is_lo(ins->ops[0].u.preg) && is_lo(ins->ops[1].u.preg) &&
                     ins->op == MI_T2_ANDI &&
-                    (ins->ops[2].u.imm == 0xFF || ins->ops[2].u.imm == 0xFFFF)) ? 2u : 14u;
+                    (ins->ops[2].u.imm == 0xFF || ins->ops[2].u.imm == 0xFFFF)) ? 2u : 22u;
         case MI_T2_SHLI: case MI_T2_LSRI: case MI_T2_ASRI:
         case MI_T2_EXT: case MI_T2_NEG:
-            return (is_lo(ins->ops[0].u.preg) && is_lo(ins->ops[1].u.preg)) ? 2u : 10u;
-        case MI_T2_CMP_SET: case MI_T2_CMPI_SET: return 18u;
-        case MI_T2_SELECT: case MI_T2_CMP_SELECT: return 14u;
-        case MI_T2_B: return 4u;
+            return (is_lo(ins->ops[0].u.preg) && is_lo(ins->ops[1].u.preg)) ? 2u : 14u;
+        case MI_T2_CMP_SET: case MI_T2_CMPI_SET: return 24u;
+        case MI_T2_SELECT: case MI_T2_CMP_SELECT: return 24u;
+        case MI_T2_B: return 14u;
         case MI_T2_BC: case MI_T2_BCI: case MI_T2_BR_Z: case MI_T2_BR_NZ:
-            return is_lo(ins->ops[0].u.preg) ? 8u : 14u;
-        case MI_T2_TST_BR: return 14u;
+            return 28u;
+        case MI_T2_TST_BR: return 30u;
         case MI_T2_CALL: return 4u;
         case MI_T2_CALL_IND: case MI_T2_RET: return 2u;
         case MI_T2_TRAP: return 4u;
         case MI_T2_SWITCH_TBL: {
             const MJTable *jt = &mf->jtables.data[ins->ops[1].u.jtable_id];
-            return 36u + jt->num_entries * 4u;
+            return 48u + jt->num_entries * 4u;
         }
         case MI_T2_DMB: return 4u;
-        case MI_T2_ATOMIC_LD: return 20u;
-        case MI_T2_ATOMIC_ST: return 24u;
-        case MI_T2_ATOMIC_RMW: return 32u;
-        case MI_T2_ATOMIC_CAS: return 40u;
-        default: return 16u;
+        case MI_T2_ATOMIC_LD: return 24u;
+        case MI_T2_ATOMIC_ST: return 28u;
+        case MI_T2_ATOMIC_RMW: return 36u;
+        case MI_T2_ATOMIC_CAS: return 44u;
+        default: return 24u;
     }
 }
 
@@ -2035,8 +2042,8 @@ static bool t1_try_emit_phi_backedge(T1AsmCtx *ctx, const PirModule *mod, const 
     if (loop_blk > b) return false;
     if ((dst_mask & live_in[exit_blk]) != 0u) return false;
 
-    /* Ensure emit_cond_cmp cannot clobber any register read by the copies. */
-    ctx->cur_live_after |= use_mask;
+    /* Ensure emit_cond_cmp and far branch stubs cannot clobber phi source or destination regs. */
+    ctx->cur_live_after |= use_mask | dst_mask;
     pir_asm_emit_dwarf_loc(ctx->base.out, mod, mf->pir_fn, loc_st, ins->loc_idx);
     MCond cc = MCOND_EQ;
     emit_cond_cmp(ctx, ins, &cc);
@@ -2069,6 +2076,7 @@ static bool t1_try_emit_phi_backedge(T1AsmCtx *ctx, const PirModule *mod, const 
     if (exit_blk != fall_blk) {
         emit_branch_blk(ctx, mf, exit_blk);
     }
+    maybe_flush_ltorg(ctx, exit_blk != fall_blk);
     return true;
 }
 
@@ -2812,7 +2820,7 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                                 emit_branch_blk(ctx, mf, t_true);
                             }
                             skip[nxt_idx] = 1u;
-                            maybe_flush_ltorg(ctx, true);
+                            maybe_flush_ltorg(ctx, t_true != next_live);
                             continue;
                         }
                     }

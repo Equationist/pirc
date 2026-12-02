@@ -13,6 +13,7 @@
  */
 
 #include "lower/lower.h"
+#include "target/target.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -418,22 +419,14 @@ static void expand_cabi_ret_i32(PirCabiRetInfo *cr) {
 static void apply_cabi_ret_split(const PirTargetSpec *target, const WideIntSpec *spec,
                                  PirCabiRetInfo *cr) {
     PirType thalf = pir_type_scalar(spec->half_sc);
-    if (spec->kind == WIDE_KIND_I128) {
-        if (target->arch == PIR_ARCH_X86_64 && target->os == PIR_OS_WINDOWS) {
-            cr->kind      = PIR_CABI_RET_SRET_RAX;
-            cr->reg_count = 0u;
-            cr->agg_size  = 0u;
-            cr->agg_align = 0u;
-            return;
-        }
-        if (target->ptr_bytes <= 4u || target->arch == PIR_ARCH_S390X) {
-            /* 16/32-bit targets & s390x: 16B i128 returned via hidden sret pointer (param 0). */
-            cr->kind      = PIR_CABI_RET_NONE;
-            cr->reg_count = 0u;
-            cr->agg_size  = 0u;
-            cr->agg_align = 0u;
-            return;
-        }
+    if (spec->kind == WIDE_KIND_I128 &&
+        pir_abi_ret_uses_hidden_sret(target, pir_type_scalar(PIR_SCALAR_I128))) {
+        cr->kind      = (target->arch == PIR_ARCH_X86_64 && target->os == PIR_OS_WINDOWS)
+                        ? PIR_CABI_RET_SRET_RAX : PIR_CABI_RET_NONE;
+        cr->reg_count = 0u;
+        cr->agg_size  = 0u;
+        cr->agg_align = 0u;
+        return;
     }
     cr->kind      = PIR_CABI_RET_MULTI_REG;
     cr->reg_count = 2u;

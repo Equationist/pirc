@@ -2316,7 +2316,7 @@ static void ppc32_analyze_lsr_loops(PpcISelCtx *c) {
             uint32_t add_ii = PIR_INVALID_ID, tr_ii = PIR_INVALID_ID, zx_ii = PIR_INVALID_ID;
             uint32_t wrap_max = 0x7FFFFFFFu;
             const PirInst *ni = &fn->insts.data[iv_next_ii];
-            if (ni->op == PIR_OP_ADD && !(ni->flags & PIR_FLAG_TRAP)) {
+            if (ni->op == PIR_OP_ADD && !pir_isel_inst_can_trap(ni)) {
                 uint32_t step = 0u;
                 if ((ppc32_op_is_val(&ni->operands[0], iv_val) &&
                      ppc32_eval_const_u32(c, &ni->operands[1], &step) && step == 1u) ||
@@ -2337,7 +2337,7 @@ static void ppc32_analyze_lsr_loops(PpcISelCtx *c) {
                         if (ai != PIR_INVALID_ID && c->val_def_blk[av] == L && c->val_uses[av] == 1u) {
                             const PirInst *ad = &fn->insts.data[ai];
                             uint32_t step = 0u;
-                            if (ad->op == PIR_OP_ADD && !(ad->flags & PIR_FLAG_TRAP) &&
+                            if (ad->op == PIR_OP_ADD && !pir_isel_inst_can_trap(ad) &&
                                 ((ppc32_op_is_val(&ad->operands[0], iv_val) &&
                                   ppc32_eval_const_u32(c, &ad->operands[1], &step) && step == 1u) ||
                                  (ppc32_op_is_val(&ad->operands[1], iv_val) &&
@@ -2457,7 +2457,7 @@ static void ppc32_analyze_lsr_loops(PpcISelCtx *c) {
                     p->const_step    = 1;
                     p->mem_inst      = PIR_INVALID_ID;
                     if (n_fuse < 24u) fuse_list[n_fuse++] = ii;
-                } else if (in->op == PIR_OP_SHL && !(in->flags & PIR_FLAG_TRAP) &&
+                } else if (in->op == PIR_OP_SHL && !pir_isel_inst_can_trap(in) &&
                            ppc32_op_is_val(&in->operands[0], iv_val) &&
                            in->operands[1].kind == PIR_OPER_IMM_INT) {
                     uint32_t sh = pir_isel_eval_imm_u32(&in->operands[1]);
@@ -2490,7 +2490,7 @@ static void ppc32_analyze_lsr_loops(PpcISelCtx *c) {
                     }
                     if (sh_seen != c->val_uses[sh_v]) all_ok = false;
                     if (n_fuse < 24u) fuse_list[n_fuse++] = ii;
-                } else if (in->op == PIR_OP_MUL && !(in->flags & PIR_FLAG_TRAP)) {
+                } else if (in->op == PIR_OP_MUL && !pir_isel_inst_can_trap(in)) {
                     const PirOperand *str_op = ppc32_op_is_val(&in->operands[0], iv_val)
                                                ? &in->operands[1] : &in->operands[0];
                     if (str_op->kind == PIR_OPER_VAL && c->val_def_blk[str_op->u.val] == L) {
@@ -2518,7 +2518,7 @@ static void ppc32_analyze_lsr_loops(PpcISelCtx *c) {
                                 p->stride_sh     = 0u;
                                 p->mem_inst      = PIR_INVALID_ID;
                                 if (n_fuse < 24u) fuse_list[n_fuse++] = ii2;
-                            } else if (in2->op == PIR_OP_SHL && !(in2->flags & PIR_FLAG_TRAP) &&
+                            } else if (in2->op == PIR_OP_SHL && !pir_isel_inst_can_trap(in2) &&
                                        k2 == 0u && in2->operands[1].kind == PIR_OPER_IMM_INT) {
                                 uint32_t sh = pir_isel_eval_imm_u32(&in2->operands[1]);
                                 if (sh < 1u || sh > 3u) { all_ok = false; break; }

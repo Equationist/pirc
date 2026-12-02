@@ -263,6 +263,14 @@ static PirBranchTarget clone_target(PirModule *mod, const PirBranchTarget *src,
     return dst;
 }
 
+static bool dbg_rec_name_exists(const PirModule *mod, const char *name) {
+    for (uint32_t i = 0u; i < mod->dbg_recs.len; ++i) {
+        const char *existing = mod->dbg_recs.data[i].id_name;
+        if (existing && strcmp(existing, name) == 0) return true;
+    }
+    return false;
+}
+
 static void inline_call_site(PirModule *mod, PirFunction *caller,
                              PirBlockId caller_bid, uint32_t call_pos,
                              const PirFunction *callee, const PirCfg *ccfg) {
@@ -293,8 +301,11 @@ static void inline_call_site(PirModule *mod, PirFunction *caller,
         PirDbgId cscope = (cloc->scope_id != PIR_INVALID_ID) ? cloc->scope_id : caller->dbg_id;
         if (cscope != PIR_INVALID_ID) {
             PirDbgId call_dloc = mod->dbg_recs.len;
+            uint32_t loc_seq = call_dloc;
             char name_buf[32];
-            snprintf(name_buf, sizeof(name_buf), "inl_loc_%u", call_dloc);
+            do {
+                snprintf(name_buf, sizeof(name_buf), "inl_loc_%u", loc_seq++);
+            } while (dbg_rec_name_exists(mod, name_buf));
             PirDbgRec lr;
             memset(&lr, 0, sizeof(lr));
             lr.id_name          = pir_arena_strdup(&mod->arena, name_buf);

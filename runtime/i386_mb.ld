@@ -56,8 +56,8 @@ SECTIONS {
         __bss_end = .;
     } :load
 
-    . = ALIGN(16);
-    __heap_start = .;
+    /* Place heap at 2 MiB (above QEMU Multiboot info/cmdline appended after .bss). */
+    __heap_start = 0x00200000;
     __heap_end = 0x01000000 - 0x40000; /* Reserve 256 KiB for stack */
     _stack_top = 0x01000000;
 }

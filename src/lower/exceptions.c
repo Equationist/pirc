@@ -742,6 +742,7 @@ static bool lower_exceptions_table(PirModule *mod, const PirTargetSpec *target,
         /* First load old_head at entry (we'll finish entry block right after spilling unwind args). */
         PirValueId ah0   = exc_emit_addr(mod, fn, 0u, eb, EXC_HEAD_NAME, fline, 0u);
         PirValueId old_h = exc_emit_load(mod, fn, 0u, eb, tptr, ah0, pb, fline, 0u);
+        PirInstIdVec spill_allocas = {0};
 
         /* Rewrite all blocks (starting from 1, since block 0 is entry setup). */
         for (uint32_t b = 1u; b < orig_blocks; ++b) {
@@ -764,7 +765,7 @@ static bool lower_exceptions_table(PirModule *mod, const PirTargetSpec *target,
                     cl.operands = copy.operands;
                     bind_invoke_call_results(mod, fn, b, &cl, fn->ret_type, fn->ret_types, fn_rc);
                     pir_fn_append_inst(fn, bi, cl);
-                    copy = pir_make_inst(PIR_OP_RET, tvoid, ln, lc);
+                    copy = pir_make_inst(PIR_OP_RET, fn_rc > 0u ? fn->ret_type : tvoid, ln, lc);
                     if (fn_rc > 0u) {
                         copy.operand_count = fn_rc;
                         copy.operands = pir_alloc_ops(mod, fn_rc);
@@ -817,7 +818,7 @@ static bool lower_exceptions_table(PirModule *mod, const PirTargetSpec *target,
                         PirTypeLayout ly = pir_type_layout(mod, target, vt);
                         uint32_t sp_al = ly.align > 0u ? ly.align : 1u;
                         PirValueId spv = pir_fn_emit_entry_alloca(mod, fn, "tw_sp", ly.size, sp_al,
-                                                                  fline, 0u, &fn->blocks.data[0].insts);
+                                                                  fline, 0u, &spill_allocas);
                         exc_emit_store(mod, fn, bi, vt, ao, spv, sp_al, ln, lc);
                         PirValueId rlv = exc_emit_load(mod, fn, lpad_blk, &fn->blocks.data[lpad_blk].insts,
                                                        vt, spv, sp_al, ln, lc);
@@ -839,6 +840,9 @@ static bool lower_exceptions_table(PirModule *mod, const PirTargetSpec *target,
             cases[lpad_id - 1u].case_lo       = (uint64_t)lpad_id;
             cases[lpad_id - 1u].target.target = lpad_blk;
         }
+
+        /* Prepend unwind spill allocas at start of entry block 0 before non-alloca setup insts. */
+        pir_fn_prepend_entry_insts(fn, &spill_allocas);
 
         /* Complete entry block 0: tag prev|1, store lsda ptr, push frame, single setjmp, switch! */
         eb = &fn->blocks.data[0].insts;

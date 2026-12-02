@@ -373,7 +373,8 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
             if (ins.op == MI_CALL_ADJ_DOWN) {
                 if (mf->has_alloca_dyn) {
                     uint64_t bytes = pir_frame_align_up_u64((uint64_t)ins.ops[0].u.imm, 16u);
-                    emit_sp_adjust(&out, true, bytes, 0, loc);
+                    int call_probe = (bytes >= 4096u) ? 2 : 0;
+                    emit_sp_adjust(&out, true, bytes, call_probe, loc);
                 }
                 continue;
             }

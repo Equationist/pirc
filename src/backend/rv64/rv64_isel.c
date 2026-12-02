@@ -1978,9 +1978,7 @@ static void rv64_analyze_fusion(Rv64ISelCtx *c) {
                           rv64_canon_val(alias, di->operands[1].u.val) == rv64_canon_val(alias, inst->operands[1].u.val)) ||
                          (di->operands[1].kind == PIR_OPER_IMM_INT &&
                           pir_isel_eval_imm_u64(&di->operands[1]) == pir_isel_eval_imm_u64(&inst->operands[1])))) {
-                        bool rem_needs_trap = !(inst->flags & PIR_FLAG_UNSAFE);
-                        bool div_has_trap   = !(di->flags & PIR_FLAG_UNSAFE);
-                        if (!rem_needs_trap || div_has_trap) {
+                        if (pir_isel_div_rem_flags_compat(inst->op == PIR_OP_REM_S, di->flags, inst->flags)) {
                             c->div_for_rem[iid] = diid;
                             break;
                         }
@@ -2426,13 +2424,15 @@ static void isel_div_rem(Rv64ISelCtx *c, PirInstId iid, const PirInst *inst, uin
     /* Same-block DIV + REM CSE: rem = a - q * b (4c MUL+SUB vs 16c DIV!). */
     if (is_rem && c->div_for_rem && c->div_for_rem[iid] != PIR_INVALID_ID) {
         const PirInst *di = &c->fn->insts.data[c->div_for_rem[iid]];
-        MVReg q = c->val_vreg[di->results[0]];
-        MVReg a = (w < 4u) ? mat_ext(c, &inst->operands[0], w, is_s, loc) : mat_op(c, &inst->operands[0], loc);
-        MVReg b = (w < 4u) ? mat_ext(c, &inst->operands[1], w, is_s, loc) : mat_op(c, &inst->operands[1], loc);
-        MVReg prod = new_gp(c);
-        emit(c, minst_make_3(MI_RV32_MUL, opw, loc, mop_vreg_def(prod), mop_vreg_use(q), mop_vreg_use(b)));
-        emit(c, minst_make_3(MI_RV32_SUB, opw, loc, mop_vreg_def(dst), mop_vreg_use(a), mop_vreg_use(prod)));
-        return;
+        if (pir_isel_div_rem_flags_compat(is_s, di->flags, inst->flags)) {
+            MVReg q = c->val_vreg[di->results[0]];
+            MVReg a = (w < 4u) ? mat_ext(c, &inst->operands[0], w, is_s, loc) : mat_op(c, &inst->operands[0], loc);
+            MVReg b = (w < 4u) ? mat_ext(c, &inst->operands[1], w, is_s, loc) : mat_op(c, &inst->operands[1], loc);
+            MVReg prod = new_gp(c);
+            emit(c, minst_make_3(MI_RV32_MUL, opw, loc, mop_vreg_def(prod), mop_vreg_use(q), mop_vreg_use(b)));
+            emit(c, minst_make_3(MI_RV32_SUB, opw, loc, mop_vreg_def(dst), mop_vreg_use(a), mop_vreg_use(prod)));
+            return;
+        }
     }
 
     /* Power-of-2 constant divisor strength reduction. */
@@ -3836,6 +3836,29 @@ static bool rv64_vreg_in_block_uses(const MFunc *mf, uint32_t bid, MVReg v, uint
     return false;
 }
 
+static bool rv64_vreg_used_in_latch(const MFunc *mf, uint32_t latch, MVReg v,
+                                    MVReg excl_pcopy_dst) {
+    const MBlock *blk = &mf->blocks.data[latch];
+    for (uint32_t i = 0u; i < blk->insts.len; ++i) {
+        const MInst *ins = &blk->insts.data[i];
+        if (ins->op == MI_NOP) continue;
+        if (ins->op == MI_PCOPY) {
+            const MPCopyBundle *pb = &mf->pcopies.data[ins->aux_id];
+            for (uint32_t e = 0u; e < pb->count; ++e) {
+                if (excl_pcopy_dst != MVREG_NONE && pb->entries[e].dst == excl_pcopy_dst) continue;
+                if (!pb->entries[e].src_is_imm && pb->entries[e].src == v) return true;
+            }
+            continue;
+        }
+        for (uint32_t k = 0u; k < ins->op_count; ++k) {
+            if (ins->ops[k].kind == MOP_VREG && ins->ops[k].is_use && ins->ops[k].u.vreg == v) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool rv64_vreg_used_outside(const MFunc *mf, MVReg v, uint32_t b1, uint32_t b2) {
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         if (b == b1 || b == b2) continue;
@@ -4292,7 +4315,7 @@ static void rv64_opt_lsr(MFunc *mf, const uint8_t *vreg_sext32, const uint8_t *v
             MVReg op1  = add->ops[1].u.vreg;
             MVReg op2  = add->ops[2].u.vreg;
             if (addr >= nv || def_cnt[addr] != 1u) continue;
-            if (rv64_vreg_used_outside(mf, addr, h, latch)) continue;
+            if (rv64_vreg_used_outside(mf, addr, h, UINT32_MAX)) continue;
 
             /* Verify addr is genuinely used ONLY as a memory base address (LD/ST/FLD/FST). */
             bool only_mem_addr = true;
@@ -4520,7 +4543,7 @@ static void rv64_opt_lsr(MFunc *mf, const uint8_t *vreg_sext32, const uint8_t *v
                 MVReg dv = ins->ops[0].u.vreg;
                 if (dv >= nv || def_cnt[dv] != 1u) continue;
                 if (!rv64_vreg_in_block_uses(mf, h, dv, UINT32_MAX, true) &&
-                    !rv64_vreg_used_outside(mf, dv, h, latch)) {
+                    !rv64_vreg_used_outside(mf, dv, h, UINT32_MAX)) {
                     ins->op = MI_NOP;
                     any = true;
                 }
@@ -4548,9 +4571,10 @@ static void rv64_opt_lsr(MFunc *mf, const uint8_t *vreg_sext32, const uint8_t *v
                 if ((ge_exit || lt_cont) && limit < nv && !def_in_loop[limit] && lim_sext32 &&
                     (!is_unsigned_cmp || lim_nonneg) &&
                     !rv64_vreg_in_block_uses(mf, h, iv, iv_add_idx, true) &&
-                    !rv64_vreg_used_outside(mf, iv, h, latch) &&
+                    !rv64_vreg_used_outside(mf, iv, h, UINT32_MAX) &&
                     !rv64_vreg_in_block_uses(mf, h, iv_next, hb->insts.len - 2u, true) &&
                     !rv64_vreg_used_outside(mf, iv_next, h, latch) &&
+                    !rv64_vreg_used_in_latch(mf, latch, iv_next, iv) &&
                     rv64_guard_proves_pos(mf, pre, limit, def_cnt, lim_nonneg)) {
                     for (uint32_t ci = 0u; ci < ncands; ++ci) {
                         if (cands[ci].stride == MVREG_NONE) {

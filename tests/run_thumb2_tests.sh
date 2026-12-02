@@ -221,6 +221,31 @@ else
     FAIL=$((FAIL + 1))
 fi
 
+echo "[THUMB2 gate] Checking Thumb-2 Linux TLS (TPIDRURW + TPOFF) codegen..."
+cat > "$TMP_DIR/t2_linux_tls.pir" << 'EOF'
+target "thumbv7-unknown-linux-gnueabihf"
+@t_var = tls i32 = 42, align 4
+export func @get_tls() -> i32 noinline nounwind {
+.entry:
+    %p = addr @t_var
+    %v = load.i32 %p, align 4
+    ret %v
+}
+EOF
+for opt in -O0 -O2; do
+    tls_s="$TMP_DIR/t2_linux_tls_${opt}.s"
+    tls_o="$TMP_DIR/t2_linux_tls_${opt}.o"
+    if "$PIRC" --target=thumbv7-unknown-linux-gnueabihf "$opt" -S "$TMP_DIR/t2_linux_tls.pir" -o "$tls_s" 2>"$TMP_DIR/err.txt" && \
+       grep -q "mrc p15, 0," "$tls_s" && grep -q "(TPOFF)" "$tls_s" && \
+       "$T2_CC" --target=thumbv7-unknown-linux-gnueabihf -c "$tls_s" -o "$tls_o" 2>"$TMP_DIR/err.txt"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL: Thumb-2 Linux TLS ($opt) check failed:"
+        cat "$TMP_DIR/err.txt"
+        FAIL=$((FAIL + 1))
+    fi
+done
+
 echo "[THUMB2 gate] Checking byte-identical deterministic Thumb-2 assembly emission..."
 "$PIRC" --target="$TARGET" -O2 -S tests/thumb2_exec/01_thumb2_aapcs_vfp_comprehensive.pir -o "$TMP_DIR/det1.s"
 "$PIRC" --target="$TARGET" -O2 -S tests/thumb2_exec/01_thumb2_aapcs_vfp_comprehensive.pir -o "$TMP_DIR/det2.s"

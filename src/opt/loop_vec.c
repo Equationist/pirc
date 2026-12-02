@@ -76,16 +76,15 @@ static bool operand_outside_loop(const PirFunction *fn, const PirLoop *loop, Pir
     return db < loop->num_blocks && !loop->in_loop[db];
 }
 
-static bool is_vectorizable_elem_type(PirType ty, uint32_t *out_bytes, uint32_t *out_vf,
-                                      PirVecType *out_vty) {
+static bool is_vectorizable_elem_type(PirType ty, uint32_t *out_bytes, uint32_t *out_vf) {
     if (ty.kind != PIR_TYPE_SCALAR) return false;
     switch (ty.u.scalar) {
-        case PIR_SCALAR_I8:  *out_bytes = 1u; *out_vf = 16u; *out_vty = PIR_VEC_V16I8; return true;
-        case PIR_SCALAR_I16: *out_bytes = 2u; *out_vf = 8u;  *out_vty = PIR_VEC_V8I16; return true;
-        case PIR_SCALAR_F32: *out_bytes = 4u; *out_vf = 4u;  *out_vty = PIR_VEC_V4F32; return true;
-        case PIR_SCALAR_I32: *out_bytes = 4u; *out_vf = 4u;  *out_vty = PIR_VEC_V4I32; return true;
-        case PIR_SCALAR_F64: *out_bytes = 8u; *out_vf = 2u;  *out_vty = PIR_VEC_V2F64; return true;
-        case PIR_SCALAR_I64: *out_bytes = 8u; *out_vf = 2u;  *out_vty = PIR_VEC_V2I64; return true;
+        case PIR_SCALAR_I8:  *out_bytes = 1u; *out_vf = 16u; return true;
+        case PIR_SCALAR_I16: *out_bytes = 2u; *out_vf = 8u;  return true;
+        case PIR_SCALAR_F32: *out_bytes = 4u; *out_vf = 4u;  return true;
+        case PIR_SCALAR_I32: *out_bytes = 4u; *out_vf = 4u;  return true;
+        case PIR_SCALAR_F64: *out_bytes = 8u; *out_vf = 2u;  return true;
+        case PIR_SCALAR_I64: *out_bytes = 8u; *out_vf = 2u;  return true;
         case PIR_SCALAR_VOID:
         case PIR_SCALAR_I128:
         case PIR_SCALAR_IPTR:
@@ -95,6 +94,20 @@ static bool is_vectorizable_elem_type(PirType ty, uint32_t *out_bytes, uint32_t 
             return false;
     }
     return false;
+}
+
+static PirType base_ptr_type_of(const PirModule *mod, const PirFunction *fn, PirOperand op) {
+    if (op.kind == PIR_OPER_VAL && op.u.val < fn->values.len) {
+        PirType vt = fn->values.data[op.u.val].type;
+        if (vt.kind == PIR_TYPE_SCALAR && vt.u.scalar == PIR_SCALAR_PTR) return vt;
+    }
+    if (op.kind == PIR_OPER_SYM && !op.u.sym.is_func && op.u.sym.id < mod->globals.len) {
+        return pir_type_ptr_as(mod->globals.data[op.u.sym.id].addrspace);
+    }
+    if (op.type.kind == PIR_TYPE_SCALAR && op.type.u.scalar == PIR_SCALAR_PTR) {
+        return op.type;
+    }
+    return pir_type_scalar(PIR_SCALAR_PTR);
 }
 
 static PirVecType vec_type_for_scalar_lane(PirScalarType sc, uint32_t vf) {
@@ -522,7 +535,6 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
     if (nb > 64u) return false; /* keep codegen tight & predictable */
 
     uint32_t elem_bytes = 0u, vf = 0u;
-    PirVecType dummy_vt = PIR_VEC_V4F32;
     uint32_t store_cnt = 0u, load_cnt = 0u;
     MemAccessDesc store_descs[16];
     MemAccessDesc load_descs[16];
@@ -553,8 +565,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
         if (ins->op == PIR_OP_LOAD || ins->op == PIR_OP_STORE) {
             if ((ins->flags & PIR_FLAG_VOLATILE) != 0u) { legal = false; break; }
             uint32_t eb = 0u, lvf = 0u;
-            PirVecType lvt;
-            if (!is_vectorizable_elem_type(ins->ty, &eb, &lvf, &lvt)) { legal = false; break; }
+            if (!is_vectorizable_elem_type(ins->ty, &eb, &lvf)) { legal = false; break; }
             PirOperand pop = (ins->op == PIR_OP_LOAD) ? ins->operands[0] : ins->operands[1];
             PirOperand base;
             int64_t delta = 0;
@@ -568,7 +579,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                 continue;
             }
             if (elem_bytes == 0u) {
-                elem_bytes = eb; vf = lvf; dummy_vt = lvt;
+                elem_bytes = eb; vf = lvf;
             } else if (elem_bytes != eb) {
                 legal = false; break;
             }
@@ -708,7 +719,6 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
      *                 and fall through to original scalar header(.header(%viv))!
      * ===================================================================== */
     {
-        (void)dummy_vt;
         /* Target-register-budget aware interleave/unroll factor to avoid SIMD register spills. */
         uint32_t avail_vregs = (target->arch == PIR_ARCH_ARM64) ? 24u
                              : (target->arch == PIR_ARCH_X86_64) ? 14u : 12u;
@@ -765,7 +775,6 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
          * against MAX_VAL overflow), then check (iv_init < excl_limit) && ((unsigned)(excl_limit - iv_init) >= step). */
         PirType i8_ty  = pir_type_scalar(PIR_SCALAR_I8);
         PirType i64_ty = pir_type_scalar(PIR_SCALAR_I64);
-        PirType ptr_ty = pir_type_scalar(PIR_SCALAR_PTR);
 
         PirOperand excl_limit = limit_op;
         PirValueId c_ok = PIR_INVALID_ID;
@@ -983,6 +992,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
         /* Cache `(base + delta*elem_bytes) + voff` once per unique (base, delta) pair! */
         MemAccessDesc uniq_bases[32];
         PirValueId base_ptrs[32];
+        PirType    base_ptr_tys[32];
         uint32_t nuniq_bases = 0u;
 
         /* Snapshot body instruction IDs (vectorizing appends new insts to fn->insts). */
@@ -1039,11 +1049,12 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                     }
                 }
                 if (bi == nuniq_bases) {
+                    PirType bptr_ty = base_ptr_type_of(mod, fn, binfo[j].mem_base);
                     PirOperand eff_base = binfo[j].mem_base;
                     if (binfo[j].mem_delta != 0) {
                         /* Pre-adjust base once in vpre_bid for non-zero-based indexing (e.g. Ada 1-based)! */
                         int64_t byte_delta = binfo[j].mem_delta * (int64_t)elem_bytes;
-                        PirValueId ab = pir_fn_new_val(mod, fn, "vab", ptr_ty, vpre_bid, PIR_INVALID_ID, 0u);
+                        PirValueId ab = pir_fn_new_val(mod, fn, "vab", bptr_ty, vpre_bid, PIR_INVALID_ID, 0u);
                         PirInst pab = pir_make_inst(PIR_OP_PTR_ADD, i64_ty, sline, 0u);
                         pab.operands = pir_alloc_ops(mod, 2u);
                         pab.operands[0] = binfo[j].mem_base;
@@ -1053,9 +1064,9 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                         pab.operand_count = 2u;
                         pab.results[0] = ab;
                         pir_fn_append_inst(fn, &fn->blocks.data[vpre_bid].insts, pab);
-                        eff_base = pir_op_val(ab, ptr_ty);
+                        eff_base = pir_op_val(ab, bptr_ty);
                     }
-                    PirValueId bp = pir_fn_new_val(mod, fn, "vbp", ptr_ty, vbody_bid, PIR_INVALID_ID, 0u);
+                    PirValueId bp = pir_fn_new_val(mod, fn, "vbp", bptr_ty, vbody_bid, PIR_INVALID_ID, 0u);
                     PirInst pa = pir_make_inst(PIR_OP_PTR_ADD, i64_ty, orig.src_line, orig.loc_idx);
                     /* Never fabricate [inbounds]: base may have been pre-shifted out of bounds
                      * (e.g. negative mem_delta or caller-provided pre-shifted base + positive offset). */
@@ -1069,18 +1080,20 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                     uniq_bases[bi].base  = binfo[j].mem_base;
                     uniq_bases[bi].delta = binfo[j].mem_delta;
                     base_ptrs[bi]        = bp;
+                    base_ptr_tys[bi]     = bptr_ty;
                     nuniq_bases++;
                 }
 
+                PirType bptr_ty = base_ptr_tys[bi];
                 PirType vty = pir_type_vec(vec_type_for_scalar_lane(orig.ty.u.scalar, vf));
                 for (uint32_t u = 0u; u < unroll; ++u) {
                     PirValueId mem_ptr = base_ptrs[bi];
                     if (u > 0u) {
-                        PirValueId bp2 = pir_fn_new_val(mod, fn, "vbp", ptr_ty, vbody_bid, PIR_INVALID_ID, 0u);
+                        PirValueId bp2 = pir_fn_new_val(mod, fn, "vbp", bptr_ty, vbody_bid, PIR_INVALID_ID, 0u);
                         PirInst pa2 = pir_make_inst(PIR_OP_PTR_ADD, i64_ty, orig.src_line, orig.loc_idx);
                         pa2.flags = PIR_FLAG_NONE;
                         pa2.operands = pir_alloc_ops(mod, 2u);
-                        pa2.operands[0] = pir_op_val(mem_ptr, ptr_ty);
+                        pa2.operands[0] = pir_op_val(mem_ptr, bptr_ty);
                         pa2.operands[1] = pir_op_imm_i((uint64_t)(u * vec_bytes), false, i64_ty);
                         pa2.operand_count = 2u;
                         pa2.results[0] = bp2;
@@ -1092,7 +1105,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                         PirInst ld = pir_make_inst(PIR_OP_LOAD, vty, orig.src_line, orig.loc_idx);
                         ld.align = orig.align;
                         ld.operands = pir_alloc_ops(mod, 1u);
-                        ld.operands[0] = pir_op_val(mem_ptr, ptr_ty);
+                        ld.operands[0] = pir_op_val(mem_ptr, bptr_ty);
                         ld.operand_count = 1u;
                         ld.results[0] = rv;
                         pir_fn_append_inst(fn, &fn->blocks.data[vbody_bid].insts, ld);
@@ -1112,7 +1125,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                         st.align = orig.align;
                         st.operands = pir_alloc_ops(mod, 2u);
                         st.operands[0] = pir_op_val(vsv, vty);
-                        st.operands[1] = pir_op_val(mem_ptr, ptr_ty);
+                        st.operands[1] = pir_op_val(mem_ptr, bptr_ty);
                         st.operand_count = 2u;
                         pir_fn_append_inst(fn, &fn->blocks.data[vbody_bid].insts, st);
                     }

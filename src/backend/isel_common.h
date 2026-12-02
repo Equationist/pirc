@@ -77,6 +77,24 @@ MCond pir_isel_fcmp_to_mcond(PirOpcode op, uint32_t *out_unord);
  * Pre-Pass Analysis: Pure-DCE, Demanded-Bits (32-bit), & DIV/REM Pairing
  * ========================================================================= */
 
+/* True if `inst` may trap at runtime (explicit trap flags or trapping DIV/REM/TRAP). */
+static inline bool pir_isel_inst_can_trap(const PirInst *inst) {
+    if ((inst->flags & (PIR_FLAG_TRAP | PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u) {
+        return true;
+    }
+    switch ((unsigned)inst->op) {
+        case PIR_OP_DIV_S:
+        case PIR_OP_DIV_U:
+        case PIR_OP_REM_S:
+        case PIR_OP_REM_U:
+            return (inst->flags & PIR_FLAG_UNSAFE) == 0u;
+        case PIR_OP_TRAP:
+            return true;
+        default:
+            return false;
+    }
+}
+
 /* True if `inst` is pure and non-trapping so ISel pre-pass DCE may skip it when unused. */
 bool pir_isel_is_pure_dce_op(const PirInst *inst);
 
@@ -240,5 +258,32 @@ bool pir_frame_lower_sparc(MFunc *mf, bool is_64);
 /* Shared ARM64 movz/movn + movk immediate materialization (works for vregs or pregs). */
 void pir_a64_emit_mov_imm(MInstVec *out, MOperand dst_def, MOperand dst_defuse,
                           uint64_t val, uint8_t width, uint32_t loc);
+
+/* =========================================================================
+ * Shared 32-bit Pre-RA MIR Counted-Loop Strength Reduction (RV32/MIPS32/SPARC32)
+ * ========================================================================= */
+
+typedef struct {
+    MOpcode op_j;          /* Unconditional jump (MI_RV32_J or MI_T2_B) */
+    MOpcode op_bcc;        /* Reg-reg conditional branch (MI_RV32_BCC or MI_T2_BC) */
+    MOpcode op_bci;        /* Reg-imm conditional branch (MI_T2_BCI or MI_NOP) */
+    MOpcode op_br_z;       /* Branch-if-zero (MI_T2_BR_Z or MI_NOP) */
+    MOpcode op_br_nz;      /* Branch-if-nonzero (MI_T2_BR_NZ or MI_NOP) */
+    MOpcode op_switch_tbl; /* Switch jump table (MI_RV32_SWITCH_TBL or MI_T2_SWITCH_TBL) */
+    MOpcode op_li;         /* Load immediate (MI_RV32_LI or MI_T2_LI) */
+    MOpcode op_add;        /* 32-bit reg+reg add (MI_RV32_ADD or MI_T2_ADD) */
+    MOpcode op_addi;       /* 32-bit reg+imm add (MI_RV32_ADDI or MI_T2_ADDI) */
+    MOpcode op_slli;       /* 32-bit shift-left imm (MI_RV32_SLLI or MI_T2_SHLI) */
+    MOpcode op_mul;        /* 32-bit reg*reg mul (MI_RV32_MUL or MI_T2_MUL) */
+    MOpcode op_seqz;       /* Set-if-zero (MI_RV32_SEQZ or MI_NOP) */
+    MOpcode op_cmpi_set;   /* Compare-imm-and-set (MI_T2_CMPI_SET or MI_NOP) */
+    MPReg   zero_preg;     /* Hardwired zero preg for op_bcc guard (RV32_ZERO/MIPS_ZERO/MREG_NONE) */
+    uint8_t bcc_cond_op;   /* Operand index of MCond in op_bcc (0 for RV32/MIPS32, 2 for SPARC32) */
+    uint8_t bcc_lhs_op;    /* Operand index of LHS vreg in op_bcc (1 for RV32/MIPS32, 0 for SPARC32) */
+    uint8_t bcc_rhs_op;    /* Operand index of RHS vreg in op_bcc (2 for RV32/MIPS32, 1 for SPARC32) */
+} PirMirLsr32Ops;
+
+void pir_mir_opt_lsr32(MFunc *mf, const PirMirLsr32Ops *ops,
+                       const uint8_t *vreg_u16_bounded, uint32_t init_vregs);
 
 #endif /* PIR_BACKEND_ISEL_COMMON_H */

@@ -122,13 +122,17 @@ uint64_t trunc(uint64_t x);
 uint64_t floor(uint64_t x);
 uint64_t ceil(uint64_t x);
 uint64_t round(uint64_t x);
+#ifndef PIR_RT_HAS_SQRT
 uint64_t sqrt(uint64_t x);
+#endif
 uint64_t fma(uint64_t a, uint64_t b, uint64_t c);
 uint32_t truncf(uint32_t x);
 uint32_t floorf(uint32_t x);
 uint32_t ceilf(uint32_t x);
 uint32_t roundf(uint32_t x);
+#ifndef PIR_RT_HAS_SQRT
 uint32_t sqrtf(uint32_t x);
+#endif
 uint32_t fmaf(uint32_t a, uint32_t b, uint32_t c);
 
 uint64_t trunc(uint64_t x) { return pir_ieee_trunc64(x); }
@@ -136,6 +140,7 @@ uint64_t floor(uint64_t x) { return pir_ieee_floor64(x); }
 uint64_t ceil(uint64_t x)  { return pir_ieee_ceil64(x); }
 uint64_t round(uint64_t x) { return pir_ieee_round64(x); }
 
+#ifndef PIR_RT_HAS_SQRT
 uint64_t sqrt(uint64_t u) {
     if ((u & UINT64_C(0x7FFFFFFFFFFFFFFF)) == 0u) return u;
     if ((u >> 63u) != 0u) return UINT64_C(0x7FF8000000000000);
@@ -150,6 +155,7 @@ uint64_t sqrt(uint64_t u) {
     }
     return g;
 }
+#endif
 
 uint64_t fma(uint64_t a, uint64_t b, uint64_t c) {
     return __adddf3(__muldf3(a, b), c);
@@ -159,7 +165,9 @@ uint32_t truncf(uint32_t x) { return pir_ieee_trunc32(x); }
 uint32_t floorf(uint32_t x) { return pir_ieee_floor32(x); }
 uint32_t ceilf(uint32_t x)  { return pir_ieee_ceil32(x); }
 uint32_t roundf(uint32_t x) { return pir_ieee_round32(x); }
+#ifndef PIR_RT_HAS_SQRT
 uint32_t sqrtf(uint32_t x)  { return __truncdfsf2(sqrt(__extendsfdf2(x))); }
+#endif
 uint32_t fmaf(uint32_t a, uint32_t b, uint32_t c) {
     return __truncdfsf2(__adddf3(__muldf3(__extendsfdf2(a), __extendsfdf2(b)), __extendsfdf2(c)));
 }
@@ -194,13 +202,17 @@ double trunc(double x);
 double floor(double x);
 double ceil(double x);
 double round(double x);
+#ifndef PIR_RT_HAS_SQRT
 double sqrt(double x);
+#endif
 double fma(double a, double b, double c);
 float  truncf(float x);
 float  floorf(float x);
 float  ceilf(float x);
 float  roundf(float x);
+#ifndef PIR_RT_HAS_SQRT
 float  sqrtf(float x);
+#endif
 float  fmaf(float a, float b, float c);
 
 double trunc(double x) { return pir_rt_u64_to_f64(pir_ieee_trunc64(pir_rt_f64_to_u64(x))); }
@@ -208,6 +220,7 @@ double floor(double x) { return pir_rt_u64_to_f64(pir_ieee_floor64(pir_rt_f64_to
 double ceil(double x)  { return pir_rt_u64_to_f64(pir_ieee_ceil64(pir_rt_f64_to_u64(x))); }
 double round(double x) { return pir_rt_u64_to_f64(pir_ieee_round64(pir_rt_f64_to_u64(x))); }
 
+#ifndef PIR_RT_HAS_SQRT
 double sqrt(double x) {
     uint64_t u = pir_rt_f64_to_u64(x);
     if ((u & UINT64_C(0x7FFFFFFFFFFFFFFF)) == 0u) return x;
@@ -219,6 +232,7 @@ double sqrt(double x) {
     for (int i = 0; i < 8; ++i) g = 0.5 * (g + x / g);
     return g;
 }
+#endif
 
 double fma(double a, double b, double c) { return a * b + c; }
 
@@ -226,7 +240,9 @@ float truncf(float x) { return pir_rt_u32_to_f32(pir_ieee_trunc32(pir_rt_f32_to_
 float floorf(float x) { return pir_rt_u32_to_f32(pir_ieee_floor32(pir_rt_f32_to_u32(x))); }
 float ceilf(float x)  { return pir_rt_u32_to_f32(pir_ieee_ceil32(pir_rt_f32_to_u32(x))); }
 float roundf(float x) { return pir_rt_u32_to_f32(pir_ieee_round32(pir_rt_f32_to_u32(x))); }
+#ifndef PIR_RT_HAS_SQRT
 float sqrtf(float x)  { return (float)sqrt((double)x); }
+#endif
 float fmaf(float a, float b, float c) { return (float)((double)a * (double)b + (double)c); }
 
 #endif /* PIR_RT_SOFT_FLOAT */
@@ -254,8 +270,13 @@ void __pir_atomic_rmw_16(int32_t op, void *ptr, const void *val, void *out, int3
     memcpy(v, val, 16u);
     memcpy(out, o, 16u);
     n[0] = o[0]; n[1] = o[1];
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    if (op == 0)      { n[1] = o[1] + v[1]; n[0] = o[0] + v[0] + (n[1] < o[1] ? 1u : 0u); }
+    else if (op == 1) { n[1] = o[1] - v[1]; n[0] = o[0] - v[0] - (o[1] < v[1] ? 1u : 0u); }
+#else
     if (op == 0)      { n[0] = o[0] + v[0]; n[1] = o[1] + v[1] + (n[0] < o[0] ? 1u : 0u); }
     else if (op == 1) { n[0] = o[0] - v[0]; n[1] = o[1] - v[1] - (o[0] < v[0] ? 1u : 0u); }
+#endif
     else if (op == 2) { n[0] = o[0] & v[0]; n[1] = o[1] & v[1]; }
     else if (op == 3) { n[0] = o[0] | v[0]; n[1] = o[1] | v[1]; }
     else if (op == 4) { n[0] = o[0] ^ v[0]; n[1] = o[1] ^ v[1]; }

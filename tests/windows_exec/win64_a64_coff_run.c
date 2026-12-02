@@ -80,6 +80,35 @@ static unsigned __int128 w_a64_udivti3(unsigned __int128 a, unsigned __int128 b)
 static __int128 w_a64_modti3(__int128 a, __int128 b) { return a % b; }
 static unsigned __int128 w_a64_umodti3(unsigned __int128 a, unsigned __int128 b) { return a % b; }
 
+static void w_a64_pir_udivti3(uint64_t *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi) {
+    unsigned __int128 a = ((unsigned __int128)ahi << 64u) | alo;
+    unsigned __int128 b = ((unsigned __int128)bhi << 64u) | blo;
+    unsigned __int128 q = a / b;
+    out[0] = (uint64_t)q;
+    out[1] = (uint64_t)(q >> 64u);
+}
+static void w_a64_pir_divti3(uint64_t *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi) {
+    __int128 a = (__int128)(((unsigned __int128)ahi << 64u) | alo);
+    __int128 b = (__int128)(((unsigned __int128)bhi << 64u) | blo);
+    __int128 q = a / b;
+    out[0] = (uint64_t)(unsigned __int128)q;
+    out[1] = (uint64_t)((unsigned __int128)q >> 64u);
+}
+static void w_a64_pir_umodti3(uint64_t *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi) {
+    unsigned __int128 a = ((unsigned __int128)ahi << 64u) | alo;
+    unsigned __int128 b = ((unsigned __int128)bhi << 64u) | blo;
+    unsigned __int128 r = a % b;
+    out[0] = (uint64_t)r;
+    out[1] = (uint64_t)(r >> 64u);
+}
+static void w_a64_pir_modti3(uint64_t *out, uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi) {
+    __int128 a = (__int128)(((unsigned __int128)ahi << 64u) | alo);
+    __int128 b = (__int128)(((unsigned __int128)bhi << 64u) | blo);
+    __int128 r = a % b;
+    out[0] = (uint64_t)(unsigned __int128)r;
+    out[1] = (uint64_t)((unsigned __int128)r >> 64u);
+}
+
 static void __attribute__((naked)) w_a64_setjmp(void) {
     __asm__ volatile(
         "stp x19, x20, [x0, #0]\n"
@@ -231,10 +260,10 @@ static const HostShim HOST_SHIMS[] = {
     { "__udivti3", (void *)w_a64_udivti3, true },
     { "__modti3", (void *)w_a64_modti3, true },
     { "__umodti3", (void *)w_a64_umodti3, true },
-    { "__pir_divti3", (void *)w_a64_divti3, true },
-    { "__pir_udivti3", (void *)w_a64_udivti3, true },
-    { "__pir_modti3", (void *)w_a64_modti3, true },
-    { "__pir_umodti3", (void *)w_a64_umodti3, true },
+    { "__pir_divti3", (void *)w_a64_pir_divti3, true },
+    { "__pir_udivti3", (void *)w_a64_pir_udivti3, true },
+    { "__pir_modti3", (void *)w_a64_pir_modti3, true },
+    { "__pir_umodti3", (void *)w_a64_pir_umodti3, true },
     { "__pir_atomic_load_16", (void *)w_a64_atomic_load_16, true },
     { "__pir_atomic_store_16", (void *)w_a64_atomic_store_16, true },
     { "__pir_atomic_rmw_16", (void *)w_a64_atomic_rmw_16, true },

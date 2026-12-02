@@ -9,7 +9,8 @@ type @SD8 = { f64 }
 type @SF8 = { f32, f32 }
 type @S8  = { i64 }
 type @S16 = { i64, i64 }
-type @S24 = { i64, i64, i64 }
+type @S24   = { i64, i64, i64 }
+type @SI128 = { i8, i128 }
 
 extern func @c_sum10(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 cc "c"
 extern func @c_mix_args(i32, f64, f32, i32, f64, f32, f64, i64) -> f64 cc "c"
@@ -21,6 +22,12 @@ extern func @c_ret_sf8(retbuf(@SF8), i32, byval(@SF8), i64) -> void cc "c"
 extern func @c_ret_s16(retbuf(@S16), byval(@S16)) -> void cc "c"
 extern func @c_ret_s24(retbuf(@S24), byval(@S24)) -> void cc "c"
 extern func @c_sum_va(i32, ...) -> i64 cc "c"
+extern func @c_ret_i128(i128) -> i128 cc "c"
+extern func @c_i128_after4(i64, i64, i64, i64, i128, i64) -> i64 cc "c"
+extern func @c_ret_i128_3gp(i64, i64, i64, i128) -> i128 cc "c"
+extern func @c_i128_stack(i64, i64, i64, i64, i64, i128, i64) -> i64 cc "c"
+extern func @c_va_i128(i32, ...) -> i64 cc "c"
+extern func @c_si128_check(ptr) -> i64 cc "c"
 extern func @c_run_checks_from_c() -> i32 cc "c"
 
 export func @pir_sum10(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64, %g: i64, %h: i64, %i: i64, %j: i64) -> i64 cc "c" nounwind {
@@ -210,6 +217,84 @@ export func @pir_sum_va(%n: i32, ...) -> i64 cc "c" nounwind {
     ret %r6
 }
 
+export func @pir_ret_i128(%x: i128) -> i128 cc "c" nounwind {
+.entry:
+    %hi = shl.i128 1, 64 [mask]
+    %d  = or.i128 %hi, 5
+    %r  = add.i128 %x, %d [wrap]
+    ret %r
+}
+
+export func @pir_i128_after4(%a: i64, %b: i64, %c: i64, %d: i64, %x: i128, %tail: i64) -> i64 cc "c" nounwind {
+.entry:
+    %lo  = trunc.i64 %x
+    %xh  = shr.i128 %x, 64 [mask]
+    %hi  = trunc.i64 %xh
+    %s0  = add.i64 %a, %b [wrap]
+    %s1  = add.i64 %s0, %c [wrap]
+    %s2  = add.i64 %s1, %d [wrap]
+    %s3  = add.i64 %s2, %lo [wrap]
+    %s4  = add.i64 %s3, %hi [wrap]
+    %s5  = add.i64 %s4, %tail [wrap]
+    ret %s5
+}
+
+export func @pir_ret_i128_3gp(%a: i64, %b: i64, %c: i64, %x: i128) -> i128 cc "c" nounwind {
+.entry:
+    %s0  = add.i64 %a, %b [wrap]
+    %s1  = add.i64 %s0, %c [wrap]
+    %s1w = sext.i128 %s1
+    %r   = add.i128 %x, %s1w [wrap]
+    ret %r
+}
+
+export func @pir_i128_stack(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %x: i128, %tail: i64) -> i64 cc "c" nounwind {
+.entry:
+    %lo  = trunc.i64 %x
+    %xh  = shr.i128 %x, 64 [mask]
+    %hi  = trunc.i64 %xh
+    %s0  = add.i64 %a, %b [wrap]
+    %s1  = add.i64 %s0, %c [wrap]
+    %s2  = add.i64 %s1, %d [wrap]
+    %s3  = add.i64 %s2, %e [wrap]
+    %s4  = add.i64 %s3, %lo [wrap]
+    %s5  = add.i64 %s4, %hi [wrap]
+    %s6  = add.i64 %s5, %tail [wrap]
+    ret %s6
+}
+
+export func @pir_va_i128(%n: i32, ...) -> i64 cc "c" nounwind {
+.entry:
+    %ap   = alloca va_list
+    va_start %ap
+    %x    = va_arg.i128 %ap
+    %tail = va_arg.i64 %ap
+    va_end %ap
+    %n64  = sext.i64 %n
+    %lo   = trunc.i64 %x
+    %xh   = shr.i128 %x, 64 [mask]
+    %hi   = trunc.i64 %xh
+    %s0   = add.i64 %n64, %lo [wrap]
+    %s1   = add.i64 %s0, %hi [wrap]
+    %s2   = add.i64 %s1, %tail [wrap]
+    ret %s2
+}
+
+export func @pir_si128_check(%p: ptr) -> i64 cc "c" nounwind {
+.entry:
+    %pt  = field_ptr @SI128, %p, 0
+    %pv  = field_ptr @SI128, %p, 1
+    %tag = load.i8 %pt, align 1
+    %val = load.i128 %pv, align 8
+    %t64 = zext.i64 %tag
+    %lo  = trunc.i64 %val
+    %vh  = shr.i128 %val, 64 [mask]
+    %hi  = trunc.i64 %vh
+    %s0  = add.i64 %t64, %lo [wrap]
+    %s1  = add.i64 %s0, %hi [wrap]
+    ret %s1
+}
+
 export func @main() -> i32 cc "c" nounwind {
 .entry:
     // Part A: C calling PIR
@@ -366,8 +451,64 @@ export func @main() -> i32 cc "c" nounwind {
     store.i64 200, %pvs16_1, align 8
     %vr = call @c_sum_va(1, 2: i32, 3.0: f64, %vs1: byval(@S1), %vs8: byval(@S8), %vs16: byval(@S16))
     %ok10 = cmp_eq.i64 %vr, 363
-    br %ok10, .done, .f20
+    br %ok10, .p11, .f20
 .f20: ret 20
+
+.p11:
+    // PIR calling Clang SystemZ ELF __int128 functions
+    %vhi  = shl.i128 7, 64 [mask]
+    %v128 = or.i128 %vhi, 99
+    %cr1  = call @c_ret_i128(%v128)
+    %cr1l = trunc.i64 %cr1
+    %cr1h1 = shr.i128 %cr1, 64 [mask]
+    %cr1h = trunc.i64 %cr1h1
+    %ok11a = cmp_eq.i64 %cr1l, 104
+    %ok11b = cmp_eq.i64 %cr1h, 8
+    %ok11  = and.i8 %ok11a, %ok11b
+    br %ok11, .p12, .f31
+.f31: ret 31
+
+.p12:
+    %ca4 = call @c_i128_after4(1, 2, 3, 4, %v128, 50)
+    %ok12 = cmp_eq.i64 %ca4, 166
+    br %ok12, .p13, .f32
+.f32: ret 32
+
+.p13:
+    %c3g  = call @c_ret_i128_3gp(10, 20, 30, %v128)
+    %c3gl = trunc.i64 %c3g
+    %c3gh1 = shr.i128 %c3g, 64 [mask]
+    %c3gh = trunc.i64 %c3gh1
+    %ok13a = cmp_eq.i64 %c3gl, 159
+    %ok13b = cmp_eq.i64 %c3gh, 7
+    %ok13  = and.i8 %ok13a, %ok13b
+    br %ok13, .p14, .f33
+.f33: ret 33
+
+.p14:
+    %cstk = call @c_i128_stack(1, 2, 3, 4, 5, %v128, 50)
+    %ok14 = cmp_eq.i64 %cstk, 171
+    br %ok14, .p15, .f34
+.f34: ret 34
+
+.p15:
+    %cva = call @c_va_i128(5, %v128: i128, 200: i64)
+    %ok15 = cmp_eq.i64 %cva, 311
+    br %ok15, .p16, .f35
+.f35: ret 35
+
+.p16:
+    %si = alloca @SI128
+    %sit = field_ptr @SI128, %si, 0
+    %siv = field_ptr @SI128, %si, 1
+    store.i8 9, %sit, align 1
+    %svh = shl.i128 3, 64 [mask]
+    %sv  = or.i128 %svh, 40
+    store.i128 %sv, %siv, align 8
+    %csi = call @c_si128_check(%si)
+    %ok16 = cmp_eq.i64 %csi, 52
+    br %ok16, .done, .f36
+.f36: ret 36
 
 .done:
     ret 0

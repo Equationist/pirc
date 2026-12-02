@@ -101,6 +101,42 @@ for opt in -O0 -O2; do
         "tests/windows_exec/01_win64_comprehensive.pir" 0 "win_a64_msvc_${opt}" ""
     run_live_one "aarch64-w64-mingw32" "$([ $HAVE_A64_RUN -eq 1 ] && echo "$A64_RUN" || true)" "$opt" \
         "tests/windows_exec/01_win64_comprehensive.pir" 0 "win_a64_mingw_${opt}" ""
+
+    # B5 regression: Win64 x86-64 AVX2 256-bit vectors live across calls (ymm6..ymm15 upper 128b volatile)
+    avx_obj="$TMPDIR_W/win_x64_avx2_live_${opt}.obj"
+    if PIRC_WIN_CC="$WIN_CC" "$PIRC" --target=x86_64-pc-windows-msvc --caps=avx2 "$opt" -c \
+            tests/windows_exec/02_win64_x64_avx2_live_call.pir -o "$avx_obj" 2>"$TMPDIR_W/err.txt"; then
+        if [ $HAVE_X64_RUN -eq 1 ]; then
+            if "$X64_RUN" "$avx_obj" >"$TMPDIR_W/out.txt" 2>"$TMPDIR_W/rerr.txt"; then
+                PASS=$((PASS + 1))
+            else
+                echo "FAIL [x86_64-pc-windows-msvc --caps=avx2 $opt] 02_win64_x64_avx2_live_call.pir"
+                cat "$TMPDIR_W/rerr.txt"
+                FAIL=$((FAIL + 1))
+            fi
+        else
+            PASS=$((PASS + 1))
+        fi
+    else
+        echo "FAIL [x86_64-pc-windows-msvc --caps=avx2 $opt] compile: 02_win64_x64_avx2_live_call.pir"
+        cat "$TMPDIR_W/err.txt"
+        FAIL=$((FAIL + 1))
+    fi
+
+    # B6 + B11 regression: Win64 ARM64 variadic 9 f64 fixed params + i128 div/rem via __pir_*ti3 (no __divti3)
+    run_live_one "aarch64-pc-windows-msvc" "$([ $HAVE_A64_RUN -eq 1 ] && echo "$A64_RUN" || true)" "$opt" \
+        "tests/windows_exec/03_win64_arm64_va_fp_and_div128.pir" 0 "win_a64_va_div128_${opt}" ""
+    div_s="$TMPDIR_W/win_a64_div128_${opt}.s"
+    if "$PIRC" --target=aarch64-pc-windows-msvc "$opt" -S \
+            tests/windows_exec/03_win64_arm64_va_fp_and_div128.pir -o "$div_s" 2>"$TMPDIR_W/err.txt" && \
+       grep -q "bl __pir_divti3" "$div_s" && grep -q "bl __pir_udivti3" "$div_s" && \
+       grep -q "bl __pir_modti3" "$div_s" && grep -q "bl __pir_umodti3" "$div_s" && \
+       ! grep -qE "bl __(u?div|u?mod)ti3" "$div_s"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [aarch64-pc-windows-msvc $opt] expected __pir_*ti3 and no __divti3/__modti3"
+        FAIL=$((FAIL + 1))
+    fi
 done
 
 # 2. Bidirectional Clang MSVC (-O2) <-> pirc Win64 C ABI conformance (x86_64 AND aarch64!)

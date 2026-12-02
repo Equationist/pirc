@@ -347,3 +347,5 @@ void _pir_s390x_exit(int code) {
 
 void exit(int code) { _pir_s390x_exit(code); }
 void abort(void)    { _pir_s390x_exit(134); }
+
+#include "pir_rt_math_a16.h"

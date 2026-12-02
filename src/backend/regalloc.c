@@ -405,8 +405,8 @@ typedef struct {
     MOpcode      g2f_op;
 
     uint8_t      min_spill_size;
-    uint8_t      fixed_spill_align;     /* 0 => natural alignment (== spill size) */
-    bool         vec128_clobbers_cs_fp; /* AAPCS64 d8..d15 only preserve low 64 bits */
+    uint8_t      fixed_spill_align;         /* 0 => natural alignment (== spill size) */
+    uint8_t      cs_fp_max_preserved_bytes; /* Max FP reg bytes preserved across calls (8=AAPCS64/FP64, 16=Win64 x64, 0=none) */
 } ArchRegDesc;
 
 static const ArchRegDesc DESC_ARM64 = {
@@ -419,7 +419,7 @@ static const ArchRegDesc DESC_ARM64 = {
     { A64_SCRATCH_FP0, A64_SCRATCH_FP1, A64_SCRATCH_FP2 },
     A64_SCRATCH_GP1, A64_SCRATCH_GP0, A64_SCRATCH_GP2, A64_SCRATCH_FP2, A64_SCRATCH_FP1,
     IMM_LOAD_A64, MI_NOP, FP_IMM_G2F, MI_NOP, MI_A64_FMOV_G2F,
-    4u, 0u, true
+    4u, 0u, 8u
 };
 
 static const ArchRegDesc DESC_X64_SYSV = {
@@ -433,7 +433,7 @@ static const ArchRegDesc DESC_X64_SYSV = {
     { X64_SCRATCH_FP1, X64_SCRATCH_FP2, MREG_NONE },
     X64_SCRATCH_GP1, X64_SCRATCH_GP1, X64_SCRATCH_GP0, X64_SCRATCH_FP2, X64_SCRATCH_FP1,
     IMM_LOAD_OP_U32_OR_64, MI_X64_MOV_RI, FP_IMM_DIRECT, MI_X64_MOVX_RI, MI_NOP,
-    4u, 0u, false
+    4u, 0u, 0u
 };
 
 static const ArchRegDesc DESC_X64_WIN = {
@@ -447,7 +447,7 @@ static const ArchRegDesc DESC_X64_WIN = {
     { X64_SCRATCH_FP1, X64_SCRATCH_FP2, MREG_NONE },
     X64_SCRATCH_GP1, X64_SCRATCH_GP1, X64_SCRATCH_GP0, X64_SCRATCH_FP2, X64_SCRATCH_FP1,
     IMM_LOAD_OP_U32_OR_64, MI_X64_MOV_RI, FP_IMM_DIRECT, MI_X64_MOVX_RI, MI_NOP,
-    4u, 0u, false
+    4u, 0u, 16u
 };
 
 static const ArchRegDesc DESC_I386 = {
@@ -460,7 +460,7 @@ static const ArchRegDesc DESC_I386 = {
     { I386_SCRATCH_FP0, I386_SCRATCH_FP1, I386_SCRATCH_FP2 },
     I386_SCRATCH_GP1, I386_SCRATCH_GP0, I386_SCRATCH_GP1, I386_SCRATCH_FP2, I386_SCRATCH_FP1,
     IMM_LOAD_OP_U32, MI_X64_MOV_RI, FP_IMM_DIRECT, MI_RV32_LOAD_IMM_F64, MI_NOP,
-    4u, 0u, false
+    4u, 0u, 0u
 };
 
 static const ArchRegDesc DESC_RV32 = {
@@ -474,7 +474,7 @@ static const ArchRegDesc DESC_RV32 = {
     { RV32_SCRATCH_FP0, RV32_SCRATCH_FP1, RV32_SCRATCH_FP2 },
     RV32_SCRATCH_GP1, RV32_SCRATCH_GP0, RV32_SCRATCH_GP2, RV32_SCRATCH_FP2, RV32_SCRATCH_FP1,
     IMM_LOAD_OP_SEXT32, MI_RV32_LI, FP_IMM_DIRECT_F64_ONLY, MI_RV32_LOAD_IMM_F64, MI_RV32_FMV_W_X,
-    4u, 0u, false
+    4u, 0u, 8u
 };
 
 static const ArchRegDesc DESC_RV64 = {
@@ -488,7 +488,7 @@ static const ArchRegDesc DESC_RV64 = {
     { RV32_SCRATCH_FP0, RV32_SCRATCH_FP1, RV32_SCRATCH_FP2 },
     RV32_SCRATCH_GP1, RV32_SCRATCH_GP0, RV32_SCRATCH_GP2, RV32_SCRATCH_FP2, RV32_SCRATCH_FP1,
     IMM_LOAD_OP_SEXT32_64, MI_RV32_LI, FP_IMM_G2F, MI_NOP, MI_RV32_FMV_W_X,
-    4u, 0u, false
+    4u, 0u, 8u
 };
 
 static const ArchRegDesc DESC_LOONGARCH64 = {
@@ -502,7 +502,7 @@ static const ArchRegDesc DESC_LOONGARCH64 = {
     { RV32_SCRATCH_FP0, RV32_SCRATCH_FP1, RV32_SCRATCH_FP2 },
     RV32_SCRATCH_GP1, RV32_SCRATCH_GP0, RV32_SCRATCH_GP2, RV32_SCRATCH_FP2, RV32_SCRATCH_FP1,
     IMM_LOAD_OP_SEXT32_64, MI_RV32_LI, FP_IMM_G2F, MI_NOP, MI_RV32_FMV_W_X,
-    4u, 0u, false
+    4u, 0u, 8u
 };
 
 static const ArchRegDesc DESC_PPC32 = {
@@ -515,7 +515,7 @@ static const ArchRegDesc DESC_PPC32 = {
     { PPC_SCRATCH_FP0, PPC_SCRATCH_FP1, PPC_SCRATCH_FP2 },
     PPC_SCRATCH_GP1, PPC_SCRATCH_GP0, PPC_SCRATCH_GP1, PPC_SCRATCH_FP2, PPC_SCRATCH_FP1,
     IMM_LOAD_OP_SEXT32, MI_PPC_LI, FP_IMM_DIRECT, MI_PPC_LOAD_IMM_FP, MI_NOP,
-    4u, 0u, false
+    4u, 0u, 8u
 };
 
 static const ArchRegDesc DESC_PPC64 = {
@@ -528,7 +528,7 @@ static const ArchRegDesc DESC_PPC64 = {
     { PPC64_SCRATCH_FP0, PPC64_SCRATCH_FP1, PPC64_SCRATCH_FP2 },
     PPC_SCRATCH_GP1, PPC_SCRATCH_GP0, PPC_SCRATCH_GP1, PPC64_SCRATCH_FP2, PPC64_SCRATCH_FP1,
     IMM_LOAD_OP_SEXT32_64, MI_PPC_LI, FP_IMM_DIRECT, MI_PPC_LOAD_IMM_FP, MI_NOP,
-    4u, 0u, false
+    4u, 0u, 8u
 };
 
 static const ArchRegDesc DESC_AVR = {
@@ -541,7 +541,7 @@ static const ArchRegDesc DESC_AVR = {
     { MREG_NONE, MREG_NONE, MREG_NONE },
     AVR_SCRATCH_GP1, AVR_SCRATCH_GP0, AVR_SCRATCH_GP1, MREG_NONE, MREG_NONE,
     IMM_LOAD_OP_U16, MI_AVR_LI, FP_IMM_G2F, MI_NOP, MI_NOP,
-    2u, 1u, false
+    2u, 1u, 0u
 };
 
 static const ArchRegDesc DESC_MSP430 = {
@@ -554,7 +554,7 @@ static const ArchRegDesc DESC_MSP430 = {
     { MREG_NONE, MREG_NONE, MREG_NONE },
     MSP_SCRATCH_GP1, MSP_SCRATCH_GP0, MSP_SCRATCH_GP1, MREG_NONE, MREG_NONE,
     IMM_LOAD_OP_U16, MI_AVR_LI, FP_IMM_G2F, MI_NOP, MI_NOP,
-    2u, 2u, false
+    2u, 2u, 0u
 };
 
 static const ArchRegDesc DESC_M68K = {
@@ -568,7 +568,7 @@ static const ArchRegDesc DESC_M68K = {
     { M68K_SCRATCH_FP0, M68K_SCRATCH_FP1, M68K_SCRATCH_FP2 },
     M68K_SCRATCH_GP1, M68K_SCRATCH_GP0, M68K_SCRATCH_GP1, M68K_SCRATCH_FP2, M68K_SCRATCH_FP1,
     IMM_LOAD_OP_SEXT32, MI_T2_LI, FP_IMM_DIRECT, MI_T2_LOAD_IMM_FP, MI_NOP,
-    4u, 0u, false
+    4u, 0u, 8u
 };
 
 static const ArchRegDesc DESC_SPARC32 = {
@@ -582,7 +582,7 @@ static const ArchRegDesc DESC_SPARC32 = {
     { SPARC_SCRATCH_FP0, SPARC_SCRATCH_FP1, SPARC_SCRATCH_FP2 },
     SPARC_SCRATCH_GP1, SPARC_SCRATCH_GP0, SPARC_SCRATCH_GP1, SPARC_SCRATCH_FP2, SPARC_SCRATCH_FP1,
     IMM_LOAD_OP_SEXT32, MI_T2_LI, FP_IMM_DIRECT, MI_T2_LOAD_IMM_FP, MI_NOP,
-    4u, 0u, false
+    4u, 0u, 0u
 };
 
 static const ArchRegDesc DESC_SPARC64 = {
@@ -596,7 +596,7 @@ static const ArchRegDesc DESC_SPARC64 = {
     { SPARC_SCRATCH_FP0, SPARC_SCRATCH_FP1, SPARC_SCRATCH_FP2 },
     SPARC_SCRATCH_GP1, SPARC_SCRATCH_GP0, SPARC_SCRATCH_GP1, SPARC_SCRATCH_FP2, SPARC_SCRATCH_FP1,
     IMM_LOAD_OP_SEXT32_64, MI_T2_LI, FP_IMM_DIRECT, MI_T2_LOAD_IMM_FP, MI_NOP,
-    4u, 0u, false
+    4u, 0u, 0u
 };
 
 static const ArchRegDesc DESC_MIPS32 = {
@@ -610,7 +610,7 @@ static const ArchRegDesc DESC_MIPS32 = {
     { MIPS_SCRATCH_FP0, MIPS_SCRATCH_FP1, MIPS_SCRATCH_FP2 },
     MIPS_SCRATCH_GP1, MIPS_SCRATCH_GP0, MIPS_SCRATCH_GP1, MIPS_SCRATCH_FP2, MIPS_SCRATCH_FP1,
     IMM_LOAD_OP_SEXT32, MI_RV32_LI, FP_IMM_DIRECT_F64_ONLY, MI_RV32_LOAD_IMM_F64, MI_RV32_FMV_W_X,
-    4u, 0u, false
+    4u, 0u, 8u
 };
 
 static const ArchRegDesc DESC_MIPS64 = {
@@ -624,7 +624,7 @@ static const ArchRegDesc DESC_MIPS64 = {
     { MIPS64_SCRATCH_FP0, MIPS64_SCRATCH_FP1, MIPS64_SCRATCH_FP2 },
     MIPS_SCRATCH_GP1, MIPS_SCRATCH_GP0, MIPS_SCRATCH_GP1, MIPS64_SCRATCH_FP2, MIPS64_SCRATCH_FP1,
     IMM_LOAD_OP_SEXT32_64, MI_RV32_LI, FP_IMM_G2F, MI_NOP, MI_RV32_FMV_W_X,
-    4u, 0u, false
+    4u, 0u, 8u
 };
 
 static const ArchRegDesc DESC_S390X = {
@@ -637,7 +637,7 @@ static const ArchRegDesc DESC_S390X = {
     { S390_SCRATCH_FP0, S390_SCRATCH_FP1, S390_SCRATCH_FP2 },
     S390_SCRATCH_GP1, S390_SCRATCH_GP0, S390_SCRATCH_GP1, S390_SCRATCH_FP2, S390_SCRATCH_FP1,
     IMM_LOAD_OP_SEXT32_64, MI_T2_LI, FP_IMM_DIRECT, MI_T2_LOAD_IMM_FP, MI_NOP,
-    4u, 0u, false
+    4u, 0u, 8u
 };
 
 static const ArchRegDesc DESC_THUMB2 = {
@@ -651,7 +651,7 @@ static const ArchRegDesc DESC_THUMB2 = {
     { T2_SCRATCH_FP0, T2_SCRATCH_FP1, T2_SCRATCH_FP2 },
     T2_SCRATCH_GP0, T2_SCRATCH_GP0, T2_SCRATCH_GP1, T2_SCRATCH_FP2, T2_SCRATCH_FP1,
     IMM_LOAD_OP_SEXT32, MI_T2_LI, FP_IMM_DIRECT, MI_T2_LOAD_IMM_FP, MI_NOP,
-    4u, 0u, false
+    4u, 0u, 8u
 };
 
 static const ArchRegDesc DESC_ARM32 = {
@@ -664,7 +664,7 @@ static const ArchRegDesc DESC_ARM32 = {
     { T2_SCRATCH_FP0, T2_SCRATCH_FP1, T2_SCRATCH_FP2 },
     T2_SCRATCH_GP0, T2_SCRATCH_GP1, T2_SCRATCH_GP2, T2_SCRATCH_FP2, T2_SCRATCH_FP1,
     IMM_LOAD_OP_SEXT32, MI_T2_LI, FP_IMM_DIRECT, MI_T2_LOAD_IMM_FP, MI_NOP,
-    4u, 0u, false
+    4u, 0u, 8u
 };
 
 static const ArchRegDesc DESC_THUMB1 = {
@@ -677,7 +677,7 @@ static const ArchRegDesc DESC_THUMB1 = {
     { MREG_NONE, MREG_NONE, MREG_NONE },
     T2_SCRATCH_GP0, T2_SCRATCH_GP1, T2_SCRATCH_GP2, MREG_NONE, MREG_NONE,
     IMM_LOAD_OP_SEXT32, MI_T2_LI, FP_IMM_DIRECT, MI_T2_LOAD_IMM_FP, MI_NOP,
-    4u, 0u, false
+    4u, 0u, 0u
 };
 
 static const ArchRegDesc DESC_XTENSA = {
@@ -690,7 +690,7 @@ static const ArchRegDesc DESC_XTENSA = {
     { MREG_NONE, MREG_NONE, MREG_NONE },
     XT_SCRATCH_GP1, XT_SCRATCH_GP0, XT_SCRATCH_GP2, MREG_NONE, MREG_NONE,
     IMM_LOAD_OP_SEXT32, MI_RV32_LI, FP_IMM_G2F, MI_NOP, MI_NOP,
-    4u, 0u, false
+    4u, 0u, 0u
 };
 
 static const ArchRegDesc DESC_PIC = {
@@ -703,7 +703,7 @@ static const ArchRegDesc DESC_PIC = {
     { MREG_NONE, MREG_NONE, MREG_NONE },
     PIC_SCRATCH_GP1, PIC_SCRATCH_GP0, PIC_SCRATCH_GP2, MREG_NONE, MREG_NONE,
     IMM_LOAD_OP_U16, MI_AVR_LI, FP_IMM_G2F, MI_NOP, MI_NOP,
-    2u, 2u, false
+    2u, 2u, 0u
 };
 
 static const ArchRegDesc DESC_I8051 = {
@@ -716,7 +716,7 @@ static const ArchRegDesc DESC_I8051 = {
     { MREG_NONE, MREG_NONE, MREG_NONE },
     I8051_SCRATCH_GP1, I8051_SCRATCH_GP0, I8051_SCRATCH_GP1, MREG_NONE, MREG_NONE,
     IMM_LOAD_OP_U16, MI_AVR_LI, FP_IMM_G2F, MI_NOP, MI_NOP,
-    2u, 2u, false
+    2u, 2u, 0u
 };
 
 static const ArchRegDesc *get_arch_reg_desc(const PirTargetSpec *target) {
@@ -1494,16 +1494,18 @@ static void run_linear_scan_class(MFunc *mf, MRegClass rc, const uint32_t *blk_w
                 if (inter < free_until[p]) free_until[p] = inter;
             }
         }
-        bool is_128_vec = (rc == MREG_CLASS_FP && cur->byte_size == 16u);
-        uint32_t call_inter = is_128_vec ? iv_next_intersect(cur, call_iv) : UINT32_MAX;
+        bool wide_cs_fp_clob = (rc == MREG_CLASS_FP &&
+                                desc->callee_saved_fp_mask != 0u &&
+                                cur->byte_size > desc->cs_fp_max_preserved_bytes);
+        uint32_t call_inter = wide_cs_fp_clob ? iv_next_intersect(cur, call_iv) : UINT32_MAX;
 
         for (uint32_t pi = 0u; pi < pool_len; ++pi) {
             MPReg p = pool[pi];
             uint32_t inter = iv_next_intersect(cur, &fixed_ivs[p]);
             if (inter < free_until[p]) free_until[p] = inter;
-            /* On AAPCS64, d8..d15 only preserve low 64 bits across calls!
-             * 128-bit NEON vectors CANNOT survive calls in v8..v15. */
-            if (is_128_vec && desc->vec128_clobbers_cs_fp && is_callee_saved_fp(desc, p) && call_inter < free_until[p]) {
+            /* Callee-saved FP regs only preserve cs_fp_max_preserved_bytes across calls
+             * (e.g. AAPCS64 d8..d15 = 8B -> 16B NEON clobbered; Win64 xmm6..xmm15 = 16B -> 32B AVX2 clobbered). */
+            if (wide_cs_fp_clob && is_callee_saved_fp(desc, p) && call_inter < free_until[p]) {
                 free_until[p] = call_inter;
             }
         }
@@ -1571,7 +1573,7 @@ static void run_linear_scan_class(MFunc *mf, MRegClass rc, const uint32_t *blk_w
             }
             /* Verify p has no fixed/inactive conflict with cur */
             if (iv_next_intersect(cur, &fixed_ivs[p]) < cur_e) continue;
-            if (is_128_vec && desc->vec128_clobbers_cs_fp && is_callee_saved_fp(desc, p) && call_inter < cur_e) continue;
+            if (wide_cs_fp_clob && is_callee_saved_fp(desc, p) && call_inter < cur_e) continue;
             bool clash = false;
             for (uint32_t k = 0u; k < ninactive; ++k) {
                 if (v_ivs[inactive[k]].assigned == p &&
@@ -1636,8 +1638,10 @@ static void run_linear_scan_class(MFunc *mf, MRegClass rc, const uint32_t *blk_w
                     }
                 }
 
-                bool is_128_vec = (rc == MREG_CLASS_FP && viv->byte_size == 16u);
-                uint32_t call_inter = is_128_vec ? iv_next_intersect(viv, call_iv) : UINT32_MAX;
+                bool wide_cs_fp_clob = (rc == MREG_CLASS_FP &&
+                                        desc->callee_saved_fp_mask != 0u &&
+                                        viv->byte_size > desc->cs_fp_max_preserved_bytes);
+                uint32_t call_inter = wide_cs_fp_clob ? iv_next_intersect(viv, call_iv) : UINT32_MAX;
 
                 MPReg best_p = MREG_NONE;
                 uint64_t best_score = cur_score;
@@ -1656,7 +1660,7 @@ static void run_linear_scan_class(MFunc *mf, MRegClass rc, const uint32_t *blk_w
 
                     /* Verify cand_p is 100% conflict-free for v. */
                     if (iv_next_intersect(viv, &fixed_ivs[cand_p]) != UINT32_MAX) continue;
-                    if (is_128_vec && desc->vec128_clobbers_cs_fp &&
+                    if (wide_cs_fp_clob &&
                         is_callee_saved_fp(desc, cand_p) && call_inter != UINT32_MAX) {
                         continue;
                     }
@@ -2455,6 +2459,8 @@ static bool t2_ra_inst_may_clobber_scratch(const MInst *mi, bool small_gp_frame,
                    mi->ops[0].u.preg == mi->ops[1].u.preg;
         case MI_T2_BC:
             return mi->aux_id == 2u; /* signed 64-bit sbcs.w r12 clobbers r12 */
+        case MI_T2_SYM_ADDR:
+            return mi->op_count >= 2u && mi->ops[1].kind == MOP_SYM && mi->ops[1].u.sym.is_tls;
         default:
             return false;
     }
@@ -2498,7 +2504,7 @@ static bool minst_clobbers_scratches(const MInst *mi, PirArch arch,
     switch ((unsigned)mi->op) {
         case MI_LOAD_SLOT: case MI_STORE_SLOT: case MI_FRAME_ADDR:
         case MI_LOAD_INARG: case MI_INARG_ADDR: case MI_STORE_OUTARG:
-        case MI_RV32_LOAD_IMM_F64:
+        case MI_RV32_LOAD_IMM_F64: case MI_RV32_SYM_ADDR:
         case MI_T2_LD: case MI_T2_ST: case MI_T2_VLD: case MI_T2_VST:
         case MI_T2_ADDI: case MI_T2_ANDI: case MI_T2_ORI: case MI_T2_XORI:
         case MI_AVR_LD: case MI_AVR_ST: case MI_AVR_LI: case MI_AVR_SYM_ADDR:

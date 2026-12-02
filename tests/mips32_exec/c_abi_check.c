@@ -23,6 +23,7 @@ extern uint32_t pir_take_s1_s3_s20(S1 s1, S3 s3, S20 s20);
 extern S8       pir_make_s8(int32_t a, double d);
 extern S1       pir_make_s1(double d);
 extern int32_t  pir_sum_va(int32_t n, ...);
+extern int32_t  pir_large_frame_s7(int32_t x, int32_t y);
 
 /* Implemented in C (called by PIR) */
 int32_t c_sum6(int32_t a, int32_t b, int32_t c, int32_t d, int32_t e, int32_t f) {
@@ -88,5 +89,14 @@ int c_run_checks_from_c(void) {
     if (r_s1.a != 42u) return 7;
     S8 va_s8 = { 300, 400 };
     if (pir_sum_va(1, 2, 3.0, 4LL, s1, va_s8) != (1 + 2 + 3 + 4 + 7 + 300 + 400)) return 8;
+    {
+        /* T4-1 regression: large-frame spill (>32KB) must preserve callee-saved $s7 ($23). */
+        register int32_t s7_val __asm__("$23") = 0x5A;
+        __asm__ volatile("" : "+r"(s7_val));
+        volatile int32_t lf = pir_large_frame_s7(10, 20);
+        __asm__ volatile("" : "+r"(s7_val));
+        (void)lf;
+        if (s7_val != 0x5A) return 9;
+    }
     return 0;
 }
