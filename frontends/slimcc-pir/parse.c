@@ -44,6 +44,7 @@ typedef struct {
   bool is_noreturn;
   bool is_constructor;
   bool is_destructor;
+  bool is_transparent_union;
   bool has_noreturn_kw;
   bool is_returns_twice;
   bool is_used;
@@ -1020,6 +1021,7 @@ static void tyspec_attr(Token *tok, VarAttr *attr, TokenKind kind) {
   bool_attr(tok, kind, "noreturn", &attr->is_noreturn);
   bool_attr(tok, kind, "constructor", &attr->is_constructor);
   bool_attr(tok, kind, "destructor", &attr->is_destructor);
+  bool_attr(tok, kind, "transparent_union", &attr->is_transparent_union);
   bool_attr(tok, kind, "returns_twice", &attr->is_returns_twice);
   bool_attr(tok, kind, "used", &attr->is_used);
   str_attr(tok, kind, "alias", &attr->alias);
@@ -6665,9 +6667,14 @@ static Type *struct_ty_tag(TypeKind kind, Token *tag, Type *tag_ty) {
 }
 
 static Type *struct_union_decl(Token **rest, Token *tok, TypeKind kind) {
+  Token *start_tok = tok;
   bool is_packed = false;
   bool_attr(tok, TK_ATTR, "packed", &is_packed);
   bool_attr(tok, TK_BATTR, "packed", &is_packed);
+
+  bool is_transparent = false;
+  bool_attr(tok, TK_ATTR, "transparent_union", &is_transparent);
+  bool_attr(tok, TK_BATTR, "transparent_union", &is_transparent);
 
   int alt_align = 0;
   attr_aligned(tok, TK_ATTR, &alt_align);
@@ -6724,7 +6731,15 @@ static Type *struct_union_decl(Token **rest, Token *tok, TypeKind kind) {
 
   attr_aligned(tok, TK_ATTR, &alt_align);
   bool_attr(tok, TK_ATTR, "packed", &is_packed);
+  bool_attr(tok, TK_ATTR, "transparent_union", &is_transparent);
   *rest = tok;
+
+  if (is_transparent) {
+    if (is_iso_user_tok(start_tok))
+      error_tok(start_tok, "'transparent_union' attribute is a GNU extension");
+    if (kind == TY_UNION)
+      ty->is_transparent_union = true;
+  }
 
   int pack_align = is_packed ? 1 : cur_pack_align;
 
@@ -6964,6 +6979,24 @@ static Node *postfix(Node *node, Token **rest, Token *tok) {
 static Node *funcall(Token **rest, Token *tok, Node *fn) {
   Type *ty = get_func_ty(fn);
 
+  // Redirect direct calls to global extern `realloc` to macOS platform_fix
+  // `__slimcc_realloc` when in scope (avoids a `#define realloc(...)` macro
+  // that would break struct member allocator hooks such as `alloc.realloc`).
+  if (fnctx && fn->kind == ND_VAR && fn->m.var->kind == OBJ_GLOBAL &&
+      !fn->m.var->is_static && !fn->m.var->is_definition &&
+      !strcmp(fn->m.var->name, "realloc") &&
+      strcmp(fnctx->fn->name, "__slimcc_realloc") != 0 &&
+      strcmp(fnctx->fn->name, "realloc") != 0) {
+    Scope *gsc = scope;
+    while (gsc->parent)
+      gsc = gsc->parent;
+    VarScope *shim = hashmap_get2(&gsc->vars, "__slimcc_realloc", 16);
+    if (shim && shim->var && shim->var->ty->kind == TY_FUNC) {
+      fn = new_var_node(shim->var, fn->tok);
+      ty = get_func_ty(fn);
+    }
+  }
+
   if (fnctx && fn->kind == ND_VAR && fn->m.var->returns_twice)
     fnctx->fn->dont_reuse_stk = true;
 
@@ -6980,6 +7013,57 @@ static Node *funcall(Token **rest, Token *tok, Node *fn) {
 
     bool is_fixed = (param != NULL);
     if (param) {
+      if (param->ty->kind == TY_UNION && param->ty->is_transparent_union &&
+          !is_compatible(param->ty, arg->ty)) {
+        Type *arg_ty = ptr_decay(arg->ty);
+        if (arg_ty->kind == TY_FUNC)
+          arg_ty = pointer_to(arg_ty);
+        Member *match = NULL;
+        for (Member *m = param->ty->members; m; m = m->next) {
+          if (is_compatible(unqual(m->ty), unqual(arg_ty))) {
+            match = m;
+            break;
+          }
+        }
+        if (!match && is_null_ptr_constant(arg)) {
+          for (Member *m = param->ty->members; m; m = m->next) {
+            if (is_ptr(m->ty)) {
+              match = m;
+              break;
+            }
+          }
+        }
+        if (!match && arg_ty->kind == TY_PTR) {
+          for (Member *m = param->ty->members; m; m = m->next) {
+            if (m->ty->kind == TY_PTR &&
+                (arg_ty->base->kind == TY_VOID ||
+                 m->ty->base->kind == TY_VOID ||
+                 is_compatible(unqual(m->ty->base), unqual(arg_ty->base)))) {
+              match = m;
+              break;
+            }
+          }
+        }
+        if (match) {
+          if (fnctx) {
+            Obj *tmp = new_lvar2(unqual(param->ty), decl_scope());
+            tmp->is_compound_lit = true;
+            Node *mem = new_unary(ND_MEMBER, new_var_node(tmp, arg->tok), arg->tok);
+            mem->m.member = match;
+            mem->ty = match->ty;
+            Node *asgn = new_binary(ND_ASSIGN, mem, assign_cast(match->ty, arg), arg->tok);
+            Node *init_seq = new_node(ND_INIT_SEQ, arg->tok);
+            init_seq->m.var = tmp;
+            init_seq->m.lhs = asgn;
+            init_seq->ty = ty_void;
+            arg = new_binary(ND_COMMA, init_seq, new_var_node(tmp, arg->tok), arg->tok);
+            arg->is_nonlval = true;
+            add_type(arg);
+          } else {
+            arg = new_cast(arg, param->ty);
+          }
+        }
+      }
       arg = assign_cast(param->ty, arg);
 
       param = param->param_next;
@@ -8046,7 +8130,7 @@ static Node *builtin_functions(Token **rest, Token *tok) {
     return node;
   }
 
-  if (!is_iso_user_tok(tok))
+  if (!is_strict_iso_user_tok(tok))
     return gnu_builtin_functions(rest, tok);
 
   return NULL;
@@ -8232,6 +8316,17 @@ static Node *parse_typedef(Token **rest, Token *tok, Type *basety, VarAttr *attr
     int align = 0;
     validate_decl_attrs(attr, DECL_CTX_TYPEDEF, name);
     aligned_attr(name, tok, attr, &align);
+
+    bool is_transparent = attr->is_transparent_union;
+    DeclAttr(bool_attr, "transparent_union", &is_transparent);
+    if (is_transparent) {
+      if (is_iso_user_tok(name))
+        error_tok(name, "'transparent_union' attribute is a GNU extension");
+      if (ty->kind == TY_UNION) {
+        ty->is_transparent_union = true;
+        unqual(ty)->is_transparent_union = true;
+      }
+    }
 
     HashEntry *ent = hashmap_get_or_insert(&decl_scope()->vars, name->loc, name->len);
     VarScope *vsc = ent->val;

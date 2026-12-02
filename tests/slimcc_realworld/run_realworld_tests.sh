@@ -246,18 +246,45 @@ run_compile_exec "loop_rot_dom_O0" -O0 "$TMP/loop_rot_dom.c"
 run_compile_exec "loop_rot_dom_O1" -O1 "$TMP/loop_rot_dom.c"
 run_compile_exec "loop_rot_dom_O2" -O2 "$TMP/loop_rot_dom.c"
 
-echo "[slimcc-realworld] Testing GNU extensions (positive in GNU mode, rejected in strict ISO modes)..."
+echo "[slimcc-realworld] Testing GNU extensions (GNU mode vs std-based mode vs strict std-based mode)..."
 
+# Non-ISO GNU syntax/extensions must be rejected in BOTH std-based (-std=c99/c11/c17)
+# and strict std-based (-std=c17 -pedantic-errors, -fstrict-iso) modes.
 expect_reject_iso() {
     local name="$1"; local file="$2"
     local std
-    for std in c99 c17; do
+    for std in c99 c11 c17; do
         if "$SLIMCC" -O2 -std="$std" -c "$file" -o "$TMP/${name}_${std}.o" >/dev/null 2>&1; then
             fail "${name}_reject_${std} (unexpectedly accepted under -std=${std})"
             return
         fi
     done
-    ok "${name}_rejected_in_strict_iso"
+    if "$SLIMCC" -O2 -std=c17 -pedantic-errors -c "$file" -o "$TMP/${name}_strict.o" >/dev/null 2>&1; then
+        fail "${name}_reject_strict_iso (unexpectedly accepted under -std=c17 -pedantic-errors)"
+        return
+    fi
+    if "$SLIMCC" -O2 -fstrict-iso -c "$file" -o "$TMP/${name}_fstrict.o" >/dev/null 2>&1; then
+        fail "${name}_reject_fstrict_iso (unexpectedly accepted under -fstrict-iso)"
+        return
+    fi
+    ok "${name}_rejected_in_iso_and_strict"
+}
+
+# GCC/Clang-compatible reserved __-prefixed builtins (__builtin_*, __atomic_*, __sync_*)
+# are allowed in std-based mode (-std=c11/c17) AND rejected in strict std-based mode
+# (-std=c* -pedantic / -pedantic-errors / -fstrict-iso).
+expect_std_ok_strict_reject() {
+    local name="$1"; local file="$2"
+    run_compile_exec "${name}_std_c11" -O2 -std=c11 "$file"
+    local flags
+    for flags in "-std=c99 -pedantic-errors" "-std=c11 -pedantic" "-std=c17 -pedantic-errors" "-fstrict-iso"; do
+        # shellcheck disable=SC2086
+        if "$SLIMCC" -O2 $flags -c "$file" -o "$TMP/${name}_strict.o" >/dev/null 2>&1; then
+            fail "${name}_reject_strict (unexpectedly accepted under ${flags})"
+            return
+        fi
+    done
+    ok "${name}_rejected_in_strict_std"
 }
 
 # 1. __extension__ (expression, top-level decl, struct/bitfield member)
@@ -304,7 +331,24 @@ EOF
 run_compile_exec "gnu_int128" -O2 "$TMP/ext_int128.c"
 expect_reject_iso "gnu_int128" "$TMP/ext_int128.c"
 
-# Verify __SIZEOF_INT128__ and __ATOMIC_* are NOT defined in strict ISO mode
+# Verify macros/feature queries in std-based mode (-std=c11) vs strict std-based mode
+cat << 'EOF' > "$TMP/std_mode_macros.c"
+#ifdef __SIZEOF_INT128__
+#error "__SIZEOF_INT128__ must not be defined in -std=c11"
+#endif
+#if __has_attribute(constructor) || __has_attribute(destructor) || __has_attribute(transparent_union)
+#error "GNU attributes must not be reported in -std=c11"
+#endif
+#ifndef __ATOMIC_RELAXED
+#error "__ATOMIC_RELAXED should be defined in GCC/Clang-compatible -std=c11"
+#endif
+#if !__has_builtin(__builtin_clz) || !__has_builtin(__atomic_load_n) || !__has_builtin(__sync_fetch_and_add)
+#error "Reserved builtins should be reported by __has_builtin in -std=c11"
+#endif
+int main(void) { return 0; }
+EOF
+run_compile_exec "std_c11_macros" -O2 -std=c11 "$TMP/std_mode_macros.c"
+
 cat << 'EOF' > "$TMP/iso_no_gnu_macros.c"
 #ifdef __SIZEOF_INT128__
 #error "__SIZEOF_INT128__ defined in strict ISO mode"
@@ -317,13 +361,14 @@ cat << 'EOF' > "$TMP/iso_no_gnu_macros.c"
     __has_builtin(__sync_fetch_and_add)
 #error "GNU __has_builtin returned 1 in strict ISO mode"
 #endif
-#if __has_attribute(constructor) || __has_attribute(destructor)
-#error "GNU constructor/destructor __has_attribute returned 1 in strict ISO mode"
+#if __has_attribute(constructor) || __has_attribute(destructor) || __has_attribute(transparent_union)
+#error "GNU constructor/destructor/transparent_union __has_attribute returned 1 in strict ISO mode"
 #endif
 int main(void) { return 0; }
 EOF
-run_compile_exec "iso_c99_no_gnu_macros" -O2 -std=c99 "$TMP/iso_no_gnu_macros.c"
-run_compile_exec "iso_c17_no_gnu_macros" -O2 -std=c17 "$TMP/iso_no_gnu_macros.c"
+run_compile_exec "strict_c99_no_gnu_macros" -O2 -std=c99 -pedantic-errors "$TMP/iso_no_gnu_macros.c"
+run_compile_exec "strict_c17_no_gnu_macros" -O2 -std=c17 -pedantic-errors "$TMP/iso_no_gnu_macros.c"
+run_compile_exec "strict_fstrict_no_gnu_macros" -O2 -fstrict-iso "$TMP/iso_no_gnu_macros.c"
 
 # 3. __VA_OPT__ in GNU17 (allowed) vs strict C99/C17 (not special)
 cat << 'EOF' > "$TMP/ext_va_opt.c"
@@ -425,7 +470,7 @@ int main(void) {
 }
 EOF
 run_compile_exec "gnu_bit_builtins" -O2 "$TMP/ext_bit_builtins.c"
-expect_reject_iso "gnu_bit_builtins" "$TMP/ext_bit_builtins.c"
+expect_std_ok_strict_reject "gnu_bit_builtins" "$TMP/ext_bit_builtins.c"
 
 # 9. Utility & libc builtins
 cat << 'EOF' > "$TMP/ext_libc_builtins.c"
@@ -448,7 +493,7 @@ int main(void) {
 }
 EOF
 run_compile_exec "gnu_libc_builtins" -O2 "$TMP/ext_libc_builtins.c"
-expect_reject_iso "gnu_libc_builtins" "$TMP/ext_libc_builtins.c"
+expect_std_ok_strict_reject "gnu_libc_builtins" "$TMP/ext_libc_builtins.c"
 
 # 10. GNU/Clang __atomic_* builtins
 cat << 'EOF' > "$TMP/ext_atomic_builtins.c"
@@ -481,7 +526,7 @@ int main(void) {
 }
 EOF
 run_compile_exec "gnu_atomic_builtins" -O2 "$TMP/ext_atomic_builtins.c"
-expect_reject_iso "gnu_atomic_builtins" "$TMP/ext_atomic_builtins.c"
+expect_std_ok_strict_reject "gnu_atomic_builtins" "$TMP/ext_atomic_builtins.c"
 
 # 11. Legacy GCC __sync_* builtins
 cat << 'EOF' > "$TMP/ext_sync_builtins.c"
@@ -501,7 +546,122 @@ int main(void) {
 }
 EOF
 run_compile_exec "gnu_sync_builtins" -O2 "$TMP/ext_sync_builtins.c"
-expect_reject_iso "gnu_sync_builtins" "$TMP/ext_sync_builtins.c"
+expect_std_ok_strict_reject "gnu_sync_builtins" "$TMP/ext_sync_builtins.c"
+
+# 12. stdlib.h realloc shim must NOT clobber struct members or local identifiers
+cat << 'EOF' > "$TMP/realloc_member.c"
+#include <stdlib.h>
+#include <stddef.h>
+
+typedef struct {
+    void *ctx;
+    void *(*realloc)(void *ctx, void *ptr, size_t old_sz, size_t new_sz);
+} CustomAlloc;
+
+static void *my_realloc4(void *ctx, void *ptr, size_t old_sz, size_t new_sz) {
+    (void)old_sz;
+    int *calls = (int *)ctx;
+    (*calls)++;
+    return realloc(ptr, new_sz);
+}
+
+int main(void) {
+    int calls = 0;
+    CustomAlloc alc = { &calls, my_realloc4 };
+    char *p = (char *)alc.realloc(alc.ctx, NULL, 0, 32);
+    if (!p || calls != 1) return 1;
+    p[0] = 42;
+    p = (char *)alc.realloc(alc.ctx, p, 32, 64);
+    if (!p || p[0] != 42 || calls != 2) return 2;
+    /* Direct 0-length realloc still frees and returns NULL */
+    void *z = realloc(p, 0);
+    if (z != NULL) return 3;
+    /* Local variable named realloc must work too */
+    int realloc = 7;
+    if (realloc != 7) return 4;
+    return 0;
+}
+EOF
+run_compile_exec "stdlib_realloc_member_gnu" -O2 "$TMP/realloc_member.c"
+run_compile_exec "stdlib_realloc_member_c17_strict" -O2 -std=c17 -pedantic-errors "$TMP/realloc_member.c"
+
+# 13. __attribute__((transparent_union)) (all placements + runtime + ISO rejection)
+cat << 'EOF' > "$TMP/ext_transparent_union.c"
+#include <stddef.h>
+#if !__has_attribute(transparent_union)
+#error "transparent_union should be reported in GNU mode"
+#endif
+
+typedef union {
+    int *ip;
+    long *lp;
+    const char *cp;
+} TransPtr __attribute__((__transparent_union__));
+
+union __attribute__((transparent_union)) TransVal {
+    int *ip;
+    void *vp;
+};
+
+static int read_int(TransPtr u) { return u.ip ? *u.ip : -1; }
+static long read_long(TransPtr u) { return u.lp ? *u.lp : -2L; }
+static char read_ch(TransPtr u) { return u.cp ? u.cp[0] : '?'; }
+static int read_val(union TransVal u) { return u.ip ? *u.ip : 99; }
+
+int main(void) {
+    int a = 42;
+    long b = 1000L;
+    const char *s = "Z";
+    if (read_int(&a) != 42) return 1;
+    if (read_long(&b) != 1000L) return 2;
+    if (read_ch(s) != 'Z') return 3;
+    if (read_int(NULL) != -1) return 4;
+    if (read_val(&a) != 42) return 5;
+    if (read_val((void *)&a) != 42) return 6;
+    if (read_val(0) != 99) return 7;
+    return 0;
+}
+EOF
+run_compile_exec "gnu_transparent_union" -O2 "$TMP/ext_transparent_union.c"
+expect_reject_iso "gnu_transparent_union" "$TMP/ext_transparent_union.c"
+
+# 14. macOS <dispatch/dispatch.h> (system-header transparent_union works in all modes)
+cat << 'EOF' > "$TMP/macos_dispatch.c"
+#include <dispatch/dispatch.h>
+int main(void) {
+    dispatch_queue_t q = dispatch_queue_create("com.pirc.test", NULL);
+    if (!q) return 1;
+    dispatch_release(q);
+    return 0;
+}
+EOF
+run_compile_exec "macos_dispatch_gnu" -O2 "$TMP/macos_dispatch.c"
+run_compile_exec "macos_dispatch_c17_strict" -O2 -std=c17 -pedantic-errors "$TMP/macos_dispatch.c"
+
+# 15. macOS Framework header resolution (-F custom framework + SDK CoreFoundation/SystemConfiguration)
+mkdir -p "$TMP/fw/FakeFW.framework/Headers"
+cat << 'EOF' > "$TMP/fw/FakeFW.framework/Headers/FakeFW.h"
+#define FAKE_FW_VALUE 42
+EOF
+cat << 'EOF' > "$TMP/framework_hdrs.c"
+#if !__has_include(<FakeFW/FakeFW.h>)
+#error "__has_include failed for -F framework header"
+#endif
+#if !__has_include(<CoreFoundation/CoreFoundation.h>)
+#error "__has_include failed for SDK CoreFoundation framework"
+#endif
+#include <FakeFW/FakeFW.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <SystemConfiguration/SCNetworkConfiguration.h>
+int main(void) {
+    CFByteOrder bo = CFByteOrderGetCurrent();
+    if (FAKE_FW_VALUE != 42) return 1;
+    if (bo != CFByteOrderLittleEndian && bo != CFByteOrderBigEndian) return 2;
+    return 0;
+}
+EOF
+run_compile_exec "macos_framework_headers" -O2 -F "$TMP/fw" "$TMP/framework_hdrs.c" -framework CoreFoundation -framework SystemConfiguration
+run_compile_exec "macos_framework_headers_c17_strict" -O2 -std=c17 -pedantic-errors -F "$TMP/fw" "$TMP/framework_hdrs.c" -framework CoreFoundation -framework SystemConfiguration
 
 echo ""
 echo "[slimcc-realworld] Summary: $PASS passed, $FAIL failed"

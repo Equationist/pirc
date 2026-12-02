@@ -923,6 +923,7 @@ struct Type {
   bool is_flexible;
   bool is_constructing;
   bool has_const_member;
+  bool is_transparent_union;
 
   // Function type
   Scope *scopes;
@@ -1106,6 +1107,8 @@ void add_include_path(StringArray *arr, const char *s);
 extern char *argv0;
 extern StringArray include_paths;
 extern StringArray iquote_paths;
+extern StringArray framework_paths;
+extern StringArray sys_framework_paths;
 extern StringArray display_files;
 extern bool opt_E;
 extern bool opt_dM;
@@ -1117,9 +1120,19 @@ extern bool opt_g;
 extern bool opt_werror;
 extern StdVer opt_std;
 extern bool is_iso_std;
+extern bool opt_pedantic;
+extern bool opt_strict_iso;
+
+static inline bool is_strict_iso_std(void) {
+  return opt_strict_iso || (is_iso_std && opt_pedantic);
+}
 
 static inline bool is_iso_user_tok(const Token *tok) {
   return is_iso_std && (!tok || !tok->file || !tok->file->is_syshdr);
+}
+
+static inline bool is_strict_iso_user_tok(const Token *tok) {
+  return is_strict_iso_std() && (!tok || !tok->file || !tok->file->is_syshdr);
 }
 extern bool opt_fdefer_ts;
 extern bool opt_short_enums;

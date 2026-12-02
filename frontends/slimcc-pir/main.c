@@ -21,6 +21,8 @@ typedef struct {
 
 StringArray include_paths;
 StringArray iquote_paths;
+StringArray framework_paths;
+StringArray sys_framework_paths;
 StringArray display_files;
 static int opt_fpic;
 static int opt_fpie;
@@ -29,6 +31,8 @@ bool opt_g;
 bool opt_werror;
 StdVer opt_std = STD_C17;
 bool is_iso_std;
+bool opt_pedantic;
+bool opt_strict_iso;
 bool opt_fdefer_ts;
 bool opt_short_enums;
 bool opt_gnu_keywords;
@@ -73,6 +77,7 @@ static StringArray tmpfiles;
 static const char *tmp_folder;
 static MacroChangeArr macrodefs;
 static int incl_cnt;
+static int fw_user_cnt;
 
 static bool is_fork_child;
 char *argv0;
@@ -325,6 +330,10 @@ static void build_incl_paths(const char *opt_B, bool opt_nostdinc, StringArray *
 
   for (int i = 0; i < sysincl_paths.len; i++)
     strarray_push(&include_paths, sysincl_paths.data[i]);
+
+  fw_user_cnt = framework_paths.len;
+  for (int i = 0; i < sys_framework_paths.len; i++)
+    strarray_push(&framework_paths, sys_framework_paths.data[i]);
 }
 
 static void build_ld_paths(const char *opt_B, StringArray *paths) {
@@ -550,6 +559,12 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
     if (take_arg_s(argv, &i, &arg, "-F")) {
       strarray_push(&opt_ld_flags, "-F");
       strarray_push(&opt_ld_flags, arg);
+      add_include_path(&framework_paths, arg);
+      continue;
+    }
+
+    if (take_arg(argv, &i, &arg, "-iframework")) {
+      add_include_path(&sys_framework_paths, arg);
       continue;
     }
 
@@ -700,7 +715,8 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
       bool b = !startswith(arg, &arg, "no-");
 
       if (set_bool(arg, b, "short-enums", &opt_short_enums) ||
-          set_bool(arg, b, "gnu89-inline", &opt_gnu89_inline))
+          set_bool(arg, b, "gnu89-inline", &opt_gnu89_inline) ||
+          set_bool(arg, b, "strict-iso", &opt_strict_iso))
         continue;
 
       if (set_bool(arg, b, "ms-anon-struct", &opt_ms_anon_struct) ||
@@ -878,15 +894,22 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
         !strcmp(argv[i], "-malign-double") ||
         !strcmp(argv[i], "-mfpmath=sse") ||
         !strcmp(argv[i], "-mno-red-zone") ||
-        !strcmp(argv[i], "-pedantic") ||
-        !strcmp(argv[i], "--pedantic") ||
-        !strcmp(argv[i], "-pedantic-errors") ||
-        !strcmp(argv[i], "--pedantic-errors") ||
         !strcmp(argv[i], "-w"))
       continue;
 
+    if (!strcmp(argv[i], "-pedantic") ||
+        !strcmp(argv[i], "--pedantic") ||
+        !strcmp(argv[i], "-pedantic-errors") ||
+        !strcmp(argv[i], "--pedantic-errors")) {
+      opt_pedantic = true;
+      continue;
+    }
+
     error("unknown argument: %s", argv[i]);
   }
+
+  if (opt_strict_iso)
+    is_iso_std = true;
 
   if (!opt_E && opt_dM)
     error("option -dM without -E not supported");
@@ -1172,7 +1195,9 @@ static void print_tokens(Token *tok, FILE *out) {
 }
 
 bool in_sysincl_path(int idx) {
-  return idx >= incl_cnt;
+  if (idx < include_paths.len)
+    return idx >= incl_cnt;
+  return (idx - include_paths.len) >= fw_user_cnt;
 }
 
 bool ignore_missing_dep(const char *path, const char *filename, Token *tok) {

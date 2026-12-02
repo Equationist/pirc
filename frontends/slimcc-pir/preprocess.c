@@ -1451,6 +1451,39 @@ static const char *search_include_paths2(const char *filename, const char *dir,
     if (file_exists(pathbuf))
       return noalloc ? (void *)1 : arena_strdup(&cc1_arena, pathbuf);
   }
+
+  // macOS framework header search: #include <Framework/Header.h>
+  // -> <fw_dir>/Framework.framework/Headers/Header.h
+  const char *slash = strchr(filename, '/');
+  if (slash && slash > filename && slash[1] != '\0') {
+    size_t fw_len = (size_t)(slash - filename);
+    const char *hdr = slash + 1;
+
+    // Also check sub-frameworks when included from inside an umbrella .framework
+    if (dir && *idx <= include_paths.len) {
+      const char *fw_marker = strstr(dir, ".framework/");
+      if (fw_marker) {
+        size_t umb_len = (size_t)(fw_marker - dir) + strlen(".framework");
+        if (PATH_MAX > snprintf(pathbuf, PATH_MAX, "%.*s/Frameworks/%.*s.framework/Headers/%s",
+                                (int)umb_len, dir, (int)fw_len, filename, hdr) &&
+            file_exists(pathbuf)) {
+          *idx = include_paths.len + framework_paths.len;
+          return noalloc ? (void *)1 : arena_strdup(&cc1_arena, pathbuf);
+        }
+      }
+    }
+
+    int fw_start = *idx > include_paths.len ? *idx - include_paths.len : 0;
+    for (int i = fw_start; i < framework_paths.len; i++) {
+      if (PATH_MAX <= snprintf(pathbuf, PATH_MAX, "%s/%.*s.framework/Headers/%s",
+                               framework_paths.data[i], (int)fw_len, filename, hdr))
+        continue;
+      if (file_exists(pathbuf)) {
+        *idx = include_paths.len + i;
+        return noalloc ? (void *)1 : arena_strdup(&cc1_arena, pathbuf);
+      }
+    }
+  }
   return NULL;
 }
 
@@ -2254,7 +2287,7 @@ static Token *has_builtin_macro(Token *start) {
                 equal(arg, "__builtin_va_end") ||
                 equal(arg, "__builtin_va_arg");
 
-  if (!has_it && !is_iso_std) {
+  if (!has_it && !is_strict_iso_std()) {
     has_it = equal(arg, "__builtin_clz") ||
              equal(arg, "__builtin_clzl") ||
              equal(arg, "__builtin_clzll") ||
@@ -2470,6 +2503,9 @@ void init_macros(void) {
   if (!is_iso_std) {
     if (!is_ilp32_pir_target() && !is_ip16_pir_target())
       define_macro("__SIZEOF_INT128__", "16");
+  }
+
+  if (!is_strict_iso_std()) {
     define_macro("__ATOMIC_RELAXED", "0");
     define_macro("__ATOMIC_CONSUME", "1");
     define_macro("__ATOMIC_ACQUIRE", "2");
@@ -2630,6 +2666,7 @@ static bool is_gnu_attr(Token *tok) {
     if (!is_iso_std) {
       PutAttr("constructor");
       PutAttr("destructor");
+      PutAttr("transparent_union");
     }
   }
   return hashmap_get2(&map, tok->loc, tok->len);
@@ -2678,7 +2715,8 @@ static void filter_attr(Token *tok, Token **lst, bool is_bracket) {
     if (is_bracket)
       is_supported = supported_c_attr(&tok, tok);
     else
-      is_supported = is_supported_attr(tok);
+      is_supported = is_supported_attr(tok) ||
+                     (!is_iso_user_tok(tok) && equal_ext(tok, "transparent_union"));
 
     Token *start = tok;
     if (consume_tk(&tok, tok->next, TK_LPAREN))
@@ -2686,9 +2724,11 @@ static void filter_attr(Token *tok, Token **lst, bool is_bracket) {
     else
       tok = tok->next;
 
-    if (!is_bracket && is_iso_user_tok(tok) &&
-        (equal_ext(tok, "constructor") || equal_ext(tok, "destructor")))
-      error_tok(tok, "'%.*s' attribute is a GNU extension", tok->len, tok->loc);
+    if (!is_bracket && is_iso_user_tok(start) &&
+        (equal_ext(start, "constructor") ||
+         equal_ext(start, "destructor") ||
+         equal_ext(start, "transparent_union")))
+      error_tok(start, "'%.*s' attribute is a GNU extension", start->len, start->loc);
 
     if (is_supported) {
       Token head = {0};

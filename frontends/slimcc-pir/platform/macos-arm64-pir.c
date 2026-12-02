@@ -112,10 +112,25 @@ void platform_stdinc_paths(StringArray *paths) {
   add_include_path(paths, format("%s/include", hdr_dir));
 
   const char *sdk = resolve_sdkroot();
-  if (sdk)
+  if (sdk) {
     add_include_path(paths, format("%s/usr/include", sdk));
-  else
+    static const char *const fw_subdirs[] = {
+      "System/Library/Frameworks",
+      "System/Library/SubFrameworks",
+      "Library/Frameworks",
+    };
+    for (size_t i = 0; i < sizeof(fw_subdirs) / sizeof(fw_subdirs[0]); i++) {
+      char *fw = format("%s/%s", sdk, fw_subdirs[i]);
+      if (file_exists(fw))
+        add_include_path(&sys_framework_paths, fw);
+    }
+  } else {
     add_include_path(paths, "/usr/include");
+    if (file_exists("/System/Library/Frameworks"))
+      add_include_path(&sys_framework_paths, "/System/Library/Frameworks");
+    if (file_exists("/Library/Frameworks"))
+      add_include_path(&sys_framework_paths, "/Library/Frameworks");
+  }
 }
 
 void platform_search_dirs(StringArray *paths) {
