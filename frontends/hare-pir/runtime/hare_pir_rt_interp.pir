@@ -1,0 +1,153 @@
+// Copyright (c) 2026 Ummon Karpe
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// Lightweight pure-PIR v1.0.0 runtime for `hare-pir --interp` (`pirc --interp`).
+
+extern func @malloc(i64) -> ptr cc "c"
+extern func @realloc(ptr, i64) -> ptr cc "c"
+extern func @free(ptr) -> void cc "c"
+extern func @memcmp(ptr, ptr, i64) -> i32 cc "c"
+extern func @abort() -> void cc "c"
+
+export func @"rt.abort"(%path: ptr, %line: i64, %col: i64, %msg: byval(@__hare_str)) -> void cc "c" {
+.entry:
+    call @abort()
+    trap
+}
+
+export func @"rt.abort_fixed"(%path: ptr, %line: i64, %col: i64, %reason: i64) -> void cc "c" {
+.entry:
+    call @abort()
+    trap
+}
+
+export func @"rt.malloc"(%n: i64) -> ptr cc "c" {
+.entry:
+    %is_zero = cmp_eq.i64 %n, 0
+    %sz = select.i64 %is_zero, 1, %n
+    %p = call @malloc(%sz)
+    ret %p
+}
+
+export func @"rt.free"(%p: ptr) -> void cc "c" {
+.entry:
+    call @free(%p)
+    ret
+}
+
+export func @"rt.memcpy"(%dst: ptr, %src: ptr, %n: i64) -> void cc "c" {
+.entry:
+    memcpy %dst, %src, %n, align 1
+    ret
+}
+
+export func @"rt.memmove"(%dst: ptr, %src: ptr, %n: i64) -> void cc "c" {
+.entry:
+    memmove %dst, %src, %n, align 1
+    ret
+}
+
+export func @"rt.memset"(%dst: ptr, %val: i8 zeroext, %n: i64) -> void cc "c" {
+.entry:
+    memset %dst, %val, %n, align 1
+    ret
+}
+
+export func @"rt.strcmp"(%a: byval(@__hare_str), %b: byval(@__hare_str)) -> i8 cc "c" zeroext {
+.entry:
+    %al_p = ptr_add.i64 %a, 8
+    %bl_p = ptr_add.i64 %b, 8
+    %alen = load.i64 %al_p, align 8
+    %blen = load.i64 %bl_p, align 8
+    %len_eq = cmp_eq.i64 %alen, %blen
+    br %len_eq, .check_zero, .ret_false
+.check_zero:
+    %is_z = cmp_eq.i64 %alen, 0
+    br %is_z, .ret_true, .do_cmp
+.do_cmp:
+    %ad = load.ptr %a, align 8
+    %bd = load.ptr %b, align 8
+    %rc = call @memcmp(%ad, %bd, %alen)
+    %eq = cmp_eq.i32 %rc, 0
+    ret %eq
+.ret_true:
+    ret 1
+.ret_false:
+    ret 0
+}
+
+export func @"rt.ensure"(%s: ptr, %membsz: i64) -> i8 cc "c" zeroext {
+.entry:
+    %len_p = ptr_add.i64 %s, 8
+    %cap_p = ptr_add.i64 %s, 16
+    %len = load.i64 %len_p, align 8
+    %cap0 = load.i64 %cap_p, align 8
+    %ok0 = cmp_ge_u.i64 %cap0, %len
+    br %ok0, .ret_ok, .grow_loop(%cap0)
+.grow_loop(%cap: i64):
+    %done = cmp_ge_u.i64 %cap, %len
+    br %done, .do_realloc(%cap), .step(%cap)
+.step(%c: i64):
+    %cz = cmp_eq.i64 %c, 0
+    %dbl = shl.i64 %c, 1
+    %nc = select.i64 %cz, %len, %dbl
+    jmp .grow_loop(%nc)
+.do_realloc(%newcap: i64):
+    store.i64 %newcap, %cap_p, align 8
+    %bytes = mul.i64 %newcap, %membsz
+    %bz = cmp_eq.i64 %bytes, 0
+    br %bz, .free_empty, .call_realloc(%bytes)
+.free_empty:
+    %old0 = load.ptr %s, align 8
+    call @free(%old0)
+    store.ptr null, %s, align 8
+    ret 1
+.call_realloc(%nb: i64):
+    %old = load.ptr %s, align 8
+    %nd = call @realloc(%old, %nb)
+    %isnull = cmp_eq.ptr %nd, null
+    br %isnull, .ret_fail, .save_ptr(%nd)
+.save_ptr(%p: ptr):
+    store.ptr %p, %s, align 8
+    ret 1
+.ret_ok:
+    ret 1
+.ret_fail:
+    ret 0
+}
+
+export func @"rt.unensure"(%s: ptr, %membsz: i64) -> void cc "c" {
+.entry:
+    %len_p = ptr_add.i64 %s, 8
+    %cap_p = ptr_add.i64 %s, 16
+    %len = load.i64 %len_p, align 8
+    %cap0 = load.i64 %cap_p, align 8
+    jmp .shrink_loop(%cap0)
+.shrink_loop(%cap: i64):
+    %gt = cmp_gt_u.i64 %cap, %len
+    br %gt, .halve(%cap), .finish(%cap)
+.halve(%c: i64):
+    %hc = shr.i64 %c, 1
+    jmp .shrink_loop(%hc)
+.finish(%c2: i64):
+    %nc = shl.i64 %c2, 1
+    store.i64 %nc, %cap_p, align 8
+    %bytes = mul.i64 %nc, %membsz
+    %bz = cmp_eq.i64 %bytes, 0
+    br %bz, .free_empty, .do_realloc(%bytes)
+.free_empty:
+    %old0 = load.ptr %s, align 8
+    call @free(%old0)
+    store.ptr null, %s, align 8
+    ret
+.do_realloc(%nb: i64):
+    %old = load.ptr %s, align 8
+    %nd = call @realloc(%old, %nb)
+    %nn = cmp_ne.ptr %nd, null
+    br %nn, .save_ptr(%nd), .done
+.save_ptr(%p: ptr):
+    store.ptr %p, %s, align 8
+    ret
+.done:
+    ret
+}
