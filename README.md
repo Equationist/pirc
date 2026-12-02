@@ -16,6 +16,7 @@
   - `frontends/ada95-pir/`: Clean-room Ada 95 (ISO/IEC 8652:1995) → ASIS 2.0 (ISO/IEC 15291:1999) → PIR frontend (`ada95c`, `ada95_bind`, `ada95-pir` driver, predefined RTL specs, and pure-Ada 95 + PIR PAL runtime).
   - `frontends/zig-pir/`: Zero-upstream-edits Zig AIR → PIR backend (`zig-pir`) linking directly against an unmodified upstream Zig compiler frontend.
   - `frontends/blaise-pir/`: Zero-upstream-edits Blaise `ICodeGen` → PIR backend (`blaise-pir`) linking directly against an unmodified, self-hosted upstream [Blaise](https://github.com/graemeg/blaise) compiler frontend.
+  - `frontends/c3-pir/`: Zero-upstream-edits C3 → PIR backend (`c3-pir`) linking directly against an unmodified upstream [`c3lang/c3c`](https://github.com/c3lang/c3c) pure-C11 compiler frontend.
 
 ## Quick Start
 
@@ -48,6 +49,10 @@ make test-zig
 # Bootstrap Blaise, build Blaise ICodeGen -> PIR backend, and run differential tests
 make blaise-pir
 make test-blaise
+
+# Build C3 -> PIR backend (links read-only against upstream c3c) and run differential tests
+make c3-pir
+make test-c3
 ```
 
 ## Repository Layout
@@ -63,6 +68,7 @@ make test-blaise
 - `frontends/diana/` — Vendored upstream DIANA Ada 83 frontend
 - `frontends/zig-pir/` — Zero-upstream-edits Zig AIR → PIR backend (`zig-pir`)
 - `frontends/blaise-pir/` — Zero-upstream-edits Blaise `ICodeGen` → PIR backend (`blaise-pir`) and portable C99/PIR runtime
+- `frontends/c3-pir/` — Zero-upstream-edits C3 → PIR backend (`c3-pir`) linking against unmodified upstream `c3c`
 - `tests/` — Unit, round-trip, negative verifier, interpreter, lowering, optimization, C ABI conformance, bootstrap, Ada 83, and benchmark suites
 
 ## Licensing

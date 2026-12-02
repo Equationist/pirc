@@ -1,0 +1,1752 @@
+/*
+ * Copyright (c) 2026 Ummon Karpe
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+#include "pir_internal.h"
+
+/* =========================================================================
+ * SSA & Memory Emission Helpers
+ * ========================================================================= */
+
+int pir_new_reg(PirFunc *f)
+{
+	return ++f->next_reg;
+}
+
+int pir_new_lbl(PirFunc *f)
+{
+	return ++f->next_lbl;
+}
+
+void pir_emit_label(PirFunc *f, int lbl)
+{
+	if (!lbl) return;
+	if (f->block_live)
+	{
+		pir_buf_printf(&f->body_buf, "    jmp .L%d\n", lbl);
+	}
+	pir_buf_printf(&f->body_buf, ".L%d:\n", lbl);
+	f->block_live = true;
+}
+
+void pir_emit_jmp(PirFunc *f, int lbl)
+{
+	if (!f->block_live || !lbl) return;
+	pir_buf_printf(&f->body_buf, "    jmp .L%d\n", lbl);
+	f->block_live = false;
+}
+
+void pir_emit_br(PirFunc *f, int cond_reg, int true_lbl, int false_lbl)
+{
+	if (!f->block_live) return;
+	pir_buf_printf(&f->body_buf, "    br %%v%d, .L%d, .L%d\n", cond_reg, true_lbl, false_lbl);
+	f->block_live = false;
+}
+
+int pir_alloca_bytes(PirFunc *f, size_t bytes, size_t align)
+{
+	if (align == 0) align = 1;
+	int r = pir_new_reg(f);
+	pir_buf_printf(&f->alloca_buf, "    %%v%d = alloca.ptr %zu, align %zu\n", r, bytes, align);
+	return r;
+}
+
+int pir_alloca_type(PirFunc *f, Type *t, size_t align_override)
+{
+	t = pir_lower_type(t);
+	size_t align = align_override ? align_override : pir_type_align(t);
+	if (align == 0) align = 1;
+	if (pir_type_is_zst(t))
+	{
+		return pir_alloca_bytes(f, 0, align);
+	}
+	int r = pir_new_reg(f);
+	if (pir_type_is_aggregate(t))
+	{
+		const char *aname = pir_agg_type_name(f->ctx, t);
+		pir_buf_printf(&f->alloca_buf, "    %%v%d = alloca @%s, align %zu\n", r, aname, align);
+	}
+	else
+	{
+		pir_buf_printf(&f->alloca_buf, "    %%v%d = alloca %s, align %zu\n",
+		               r, pir_scalar_type_str(f->ctx, t), align);
+	}
+	return r;
+}
+
+void pir_emit_zero_mem(PirFunc *f, int ptr_reg, size_t bytes, size_t align)
+{
+	if (!f->block_live || bytes == 0) return;
+	if (align == 0) align = 1;
+	pir_buf_printf(&f->body_buf, "    memset %%v%d, 0, %zu, align %zu\n", ptr_reg, bytes, align);
+}
+
+void pir_emit_memcpy(PirFunc *f, int dst_reg, int src_reg, size_t bytes, size_t align)
+{
+	if (!f->block_live || bytes == 0) return;
+	if (align == 0) align = 1;
+	pir_buf_printf(&f->body_buf, "    memcpy %%v%d, %%v%d, %zu, align %zu\n", dst_reg, src_reg, bytes, align);
+}
+
+int pir_emit_ptr_offset(PirFunc *f, int base_reg, int64_t byte_offset)
+{
+	if (byte_offset == 0) return base_reg;
+	int r = pir_new_reg(f);
+	pir_buf_printf(&f->body_buf, "    %%v%d = ptr_add.%s %%v%d, %" PRId64 "\n",
+	               r, f->ctx->iptr_ty, base_reg, byte_offset);
+	return r;
+}
+
+int pir_emit_ptr_add_reg(PirFunc *f, int base_reg, int byte_off_reg)
+{
+	int r = pir_new_reg(f);
+	pir_buf_printf(&f->body_buf, "    %%v%d = ptr_add.%s %%v%d, %%v%d\n",
+	               r, f->ctx->iptr_ty, base_reg, byte_off_reg);
+	return r;
+}
+
+int pir_emit_load_scalar(PirFunc *f, int ptr_reg, Type *t, size_t align_override)
+{
+	t = pir_lower_type(t);
+	size_t align = align_override ? align_override : pir_type_align(t);
+	if (align == 0) align = 1;
+	int r = pir_new_reg(f);
+	pir_buf_printf(&f->body_buf, "    %%v%d = load.%s %%v%d, align %zu\n",
+	               r, pir_scalar_type_str(f->ctx, t), ptr_reg, align);
+	return r;
+}
+
+void pir_emit_store_scalar(PirFunc *f, int val_reg, int ptr_reg, Type *t, size_t align_override)
+{
+	if (!f->block_live) return;
+	t = pir_lower_type(t);
+	size_t align = align_override ? align_override : pir_type_align(t);
+	if (align == 0) align = 1;
+	pir_buf_printf(&f->body_buf, "    store.%s %%v%d, %%v%d, align %zu\n",
+	               pir_scalar_type_str(f->ctx, t), val_reg, ptr_reg, align);
+}
+
+/* =========================================================================
+ * Current Fault TLS Access
+ * ========================================================================= */
+
+int pir_load_current_fault(PirFunc *f)
+{
+	int p = pir_new_reg(f);
+	int r = pir_new_reg(f);
+	pir_buf_printf(&f->body_buf, "    %%v%d = addr @__c3_current_fault\n", p);
+	pir_buf_printf(&f->body_buf, "    %%v%d = load.ptr %%v%d, align %d\n", r, p, f->ctx->ptr_align);
+	return r;
+}
+
+void pir_store_current_fault(PirFunc *f, int fault_reg)
+{
+	if (!f->block_live) return;
+	int p = pir_new_reg(f);
+	pir_buf_printf(&f->body_buf, "    %%v%d = addr @__c3_current_fault\n", p);
+	pir_buf_printf(&f->body_buf, "    store.ptr %%v%d, %%v%d, align %d\n", fault_reg, p, f->ctx->ptr_align);
+}
+
+void pir_clear_current_fault(PirFunc *f)
+{
+	if (!f->block_live) return;
+	int p = pir_new_reg(f);
+	pir_buf_printf(&f->body_buf, "    %%v%d = addr @__c3_current_fault\n", p);
+	pir_buf_printf(&f->body_buf, "    store.ptr null, %%v%d, align %d\n", p, f->ctx->ptr_align);
+}
+
+static int load_val_fault(PirFunc *f, PirVal v)
+{
+	if (v.fault_reg == 0) return 0;
+	if (v.fault_is_addr)
+	{
+		return pir_emit_load_scalar(f, v.fault_reg, type_fault, (size_t)f->ctx->ptr_align);
+	}
+	return v.fault_reg;
+}
+
+/* =========================================================================
+ * Value Materialization, Coercion & Assignment
+ * ========================================================================= */
+
+PirVal pir_rvalue(PirFunc *f, PirVal v)
+{
+	if (v.reg == 0 || !v.is_addr) return v;
+	Type *t = pir_lower_type(v.type);
+	if (pir_type_is_zst(t) || pir_type_is_aggregate(t))
+	{
+		/* Aggregates always stay as memory pointers in PIR */
+		return v;
+	}
+	int loaded = pir_emit_load_scalar(f, v.reg, t, 0);
+	v.reg     = loaded;
+	v.is_addr = false;
+	return v;
+}
+
+PirVal pir_to_addr(PirFunc *f, PirVal v)
+{
+	if (v.reg != 0 && v.is_addr) return v;
+	Type *t = pir_lower_type(v.type);
+	if (pir_type_is_zst(t)) t = type_int;
+	int slot = pir_alloca_type(f, t, 0);
+	if (v.reg != 0)
+	{
+		pir_store_value_to_slot(f, slot, t, v);
+	}
+	else
+	{
+		pir_emit_zero_mem(f, slot, pir_type_size(t), pir_type_align(t));
+	}
+	v.reg     = slot;
+	v.is_addr = true;
+	v.type    = t;
+	return v;
+}
+
+int pir_to_bool_i8(PirFunc *f, PirVal v)
+{
+	if (v.reg == 0)
+	{
+		int r = pir_new_reg(f);
+		pir_buf_printf(&f->body_buf, "    %%v%d = const.i8 0\n", r);
+		return r;
+	}
+	Type *t = pir_lower_type(v.type);
+	if (t->type_kind == TYPE_SLICE)
+	{
+		PirVal a = pir_to_addr(f, v);
+		int lp   = pir_emit_ptr_offset(f, a.reg, f->ctx->ptr_bytes);
+		int len  = pir_new_reg(f);
+		int res  = pir_new_reg(f);
+		pir_buf_printf(&f->body_buf, "    %%v%d = load.%s %%v%d, align %d\n",
+		               len, f->ctx->iptr_ty, lp, f->ctx->ptr_align);
+		pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ne.%s %%v%d, 0\n",
+		               res, f->ctx->iptr_ty, len);
+		return res;
+	}
+	if (pir_type_is_any(t))
+	{
+		PirVal a = pir_to_addr(f, v);
+		int p    = pir_emit_load_scalar(f, a.reg, type_voidptr, (size_t)f->ctx->ptr_align);
+		int res  = pir_new_reg(f);
+		pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ne.ptr %%v%d, null\n", res, p);
+		return res;
+	}
+	v = pir_rvalue(f, v);
+	if (t->type_kind == TYPE_BOOL)
+	{
+		int res = pir_new_reg(f);
+		pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ne.i8 %%v%d, 0\n", res, v.reg);
+		return res;
+	}
+	if (pir_type_is_ptr_like(t))
+	{
+		int res = pir_new_reg(f);
+		pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ne.ptr %%v%d, null\n", res, v.reg);
+		return res;
+	}
+	if (pir_type_is_scalar_float(t))
+	{
+		int res = pir_new_reg(f);
+		pir_buf_printf(&f->body_buf, "    %%v%d = fcmp_une.%s %%v%d, %s\n",
+		               res, pir_scalar_type_str(f->ctx, t), v.reg, pir_zero_scalar_lit(f->ctx, t));
+		return res;
+	}
+	if (pir_type_is_scalar_int(t))
+	{
+		int res = pir_new_reg(f);
+		pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ne.%s %%v%d, 0\n",
+		               res, pir_scalar_type_str(f->ctx, t), v.reg);
+		return res;
+	}
+	int res = pir_new_reg(f);
+	pir_buf_printf(&f->body_buf, "    %%v%d = const.i8 1\n", res);
+	return res;
+}
+
+static int scalar_bits(PirContext *ctx, Type *t)
+{
+	t = pir_lower_type(t);
+	switch (t->type_kind)
+	{
+		case TYPE_BOOL:
+		case TYPE_I8:
+		case TYPE_U8:   return 8;
+		case TYPE_I16:
+		case TYPE_U16:
+		case TYPE_F16:  return 16;
+		case TYPE_I32:
+		case TYPE_U32:
+		case TYPE_BF16:
+		case TYPE_F32:  return 32;
+		case TYPE_I64:
+		case TYPE_U64:
+		case TYPE_F64:
+		case TYPE_F128: return 64;
+		case TYPE_I128:
+		case TYPE_U128: return 128;
+		case TYPE_POINTER:
+		case TYPE_FUNC_PTR:
+		case TYPE_ANYFAULT:
+		case TYPE_TYPEID:
+			return ctx->ptr_bytes * 8;
+		default:
+			return 32;
+	}
+}
+
+PirVal pir_coerce_scalar(PirFunc *f, PirVal v, Type *dst_type)
+{
+	dst_type = pir_lower_type(dst_type);
+	if (pir_type_is_zst(dst_type)) return pir_val_void();
+
+	if (v.reg == 0)
+	{
+		int r = pir_new_reg(f);
+		pir_buf_printf(&f->body_buf, "    %%v%d = const.%s %s\n",
+		               r, pir_scalar_type_str(f->ctx, dst_type), pir_zero_scalar_lit(f->ctx, dst_type));
+		return (PirVal){ .reg = r, .type = dst_type, .is_addr = false };
+	}
+
+	Type *src_type = pir_valid_type(v.type) ? pir_lower_type(v.type) : dst_type;
+
+	/* Aggregate -> pointer / bool special conversions */
+	if (pir_type_is_aggregate(src_type))
+	{
+		if (dst_type->type_kind == TYPE_BOOL)
+		{
+			return (PirVal){ .reg = pir_to_bool_i8(f, v), .type = type_bool, .is_addr = false };
+		}
+		if (pir_type_is_ptr_like(dst_type))
+		{
+			PirVal a = pir_to_addr(f, v);
+			if (src_type->type_kind == TYPE_SLICE || pir_type_is_any(src_type))
+			{
+				int p = pir_emit_load_scalar(f, a.reg, type_voidptr, (size_t)f->ctx->ptr_align);
+				return (PirVal){ .reg = p, .type = dst_type, .is_addr = false };
+			}
+			if (pir_type_is_vec_or_arr(src_type))
+			{
+				return (PirVal){ .reg = a.reg, .type = dst_type, .is_addr = false };
+			}
+			int p = pir_emit_load_scalar(f, a.reg, type_voidptr, (size_t)f->ctx->ptr_align);
+			return (PirVal){ .reg = p, .type = dst_type, .is_addr = false };
+		}
+		if (pir_type_size(src_type) == pir_type_size(dst_type))
+		{
+			PirVal a = pir_to_addr(f, v);
+			int r = pir_emit_load_scalar(f, a.reg, dst_type, 1);
+			return (PirVal){ .reg = r, .type = dst_type, .is_addr = false };
+		}
+		int r = pir_new_reg(f);
+		pir_buf_printf(&f->body_buf, "    %%v%d = const.%s %s\n",
+		               r, pir_scalar_type_str(f->ctx, dst_type), pir_zero_scalar_lit(f->ctx, dst_type));
+		return (PirVal){ .reg = r, .type = dst_type, .is_addr = false };
+	}
+
+	v = pir_rvalue(f, v);
+
+	if (dst_type->type_kind == TYPE_BOOL && src_type->type_kind != TYPE_BOOL)
+	{
+		return (PirVal){ .reg = pir_to_bool_i8(f, v), .type = type_bool, .is_addr = false };
+	}
+
+	const char *src_s = pir_scalar_type_str(f->ctx, src_type);
+	const char *dst_s = pir_scalar_type_str(f->ctx, dst_type);
+	if (strcmp(src_s, dst_s) == 0)
+	{
+		v.type = dst_type;
+		return v;
+	}
+
+	int r = pir_new_reg(f);
+	bool s_int = pir_type_is_scalar_int(src_type);
+	bool d_int = pir_type_is_scalar_int(dst_type);
+	bool s_flt = pir_type_is_scalar_float(src_type);
+	bool d_flt = pir_type_is_scalar_float(dst_type);
+	bool s_ptr = pir_type_is_ptr_like(src_type);
+	bool d_ptr = pir_type_is_ptr_like(dst_type);
+
+	if (s_int && d_int)
+	{
+		int sb = scalar_bits(f->ctx, src_type);
+		int db = scalar_bits(f->ctx, dst_type);
+		if (db < sb)
+		{
+			pir_buf_printf(&f->body_buf, "    %%v%d = trunc.%s %%v%d\n", r, dst_s, v.reg);
+		}
+		else if (type_is_signed(src_type))
+		{
+			pir_buf_printf(&f->body_buf, "    %%v%d = sext.%s %%v%d\n", r, dst_s, v.reg);
+		}
+		else
+		{
+			pir_buf_printf(&f->body_buf, "    %%v%d = zext.%s %%v%d\n", r, dst_s, v.reg);
+		}
+	}
+	else if (s_flt && d_flt)
+	{
+		int sb = scalar_bits(f->ctx, src_type);
+		int db = scalar_bits(f->ctx, dst_type);
+		if (db > sb)
+		{
+			pir_buf_printf(&f->body_buf, "    %%v%d = fpext.%s %%v%d\n", r, dst_s, v.reg);
+		}
+		else
+		{
+			pir_buf_printf(&f->body_buf, "    %%v%d = fptrunc.%s %%v%d\n", r, dst_s, v.reg);
+		}
+	}
+	else if (s_int && d_flt)
+	{
+		const char *op = type_is_signed(src_type) ? "sitofp" : "uitofp";
+		pir_buf_printf(&f->body_buf, "    %%v%d = %s.%s %%v%d\n", r, op, dst_s, v.reg);
+	}
+	else if (s_flt && d_int)
+	{
+		const char *op = type_is_signed(dst_type) ? "fptosi" : "fptoui";
+		pir_buf_printf(&f->body_buf, "    %%v%d = %s.%s %%v%d\n", r, op, dst_s, v.reg);
+	}
+	else if (s_ptr && d_int)
+	{
+		pir_buf_printf(&f->body_buf, "    %%v%d = ptrtoint.%s %%v%d\n", r, dst_s, v.reg);
+	}
+	else if (s_int && d_ptr)
+	{
+		pir_buf_printf(&f->body_buf, "    %%v%d = inttoptr.ptr %%v%d\n", r, v.reg);
+	}
+	else
+	{
+		pir_buf_printf(&f->body_buf, "    %%v%d = const.%s %s\n",
+		               r, dst_s, pir_zero_scalar_lit(f->ctx, dst_type));
+	}
+	return (PirVal){ .reg = r, .type = dst_type, .is_addr = false, .fault_reg = v.fault_reg, .fault_is_addr = v.fault_is_addr };
+}
+
+void pir_store_value_to_slot(PirFunc *f, int dst_ptr, Type *dst_type, PirVal src)
+{
+	if (!f->block_live) return;
+	dst_type = pir_lower_type(dst_type);
+	if (pir_type_is_zst(dst_type)) return;
+
+	if (src.reg == 0)
+	{
+		pir_emit_zero_mem(f, dst_ptr, pir_type_size(dst_type), pir_type_align(dst_type));
+		return;
+	}
+
+	Type *src_type = pir_valid_type(src.type) ? pir_lower_type(src.type) : dst_type;
+
+	if (pir_type_is_aggregate(dst_type))
+	{
+		/* Special case: slice <- array or pointer-to-array */
+		if (dst_type->type_kind == TYPE_SLICE && pir_type_is_vec_or_arr(src_type))
+		{
+			PirVal a = pir_to_addr(f, src);
+			pir_emit_store_scalar(f, a.reg, dst_ptr, type_voidptr, (size_t)f->ctx->ptr_align);
+			int len_r = pir_new_reg(f);
+			pir_buf_printf(&f->body_buf, "    %%v%d = const.%s %llu\n",
+			               len_r, f->ctx->iptr_ty, (unsigned long long)src_type->array.len);
+			int lp = pir_emit_ptr_offset(f, dst_ptr, f->ctx->ptr_bytes);
+			pir_buf_printf(&f->body_buf, "    store.%s %%v%d, %%v%d, align %d\n",
+			               f->ctx->iptr_ty, len_r, lp, f->ctx->ptr_align);
+			return;
+		}
+		if (dst_type->type_kind == TYPE_SLICE && src_type->type_kind == TYPE_POINTER &&
+		    pir_valid_type(src_type->pointer) && pir_type_is_vec_or_arr(src_type->pointer))
+		{
+			PirVal rv = pir_rvalue(f, src);
+			pir_emit_store_scalar(f, rv.reg, dst_ptr, type_voidptr, (size_t)f->ctx->ptr_align);
+			int len_r = pir_new_reg(f);
+			pir_buf_printf(&f->body_buf, "    %%v%d = const.%s %llu\n",
+			               len_r, f->ctx->iptr_ty, (unsigned long long)src_type->pointer->array.len);
+			int lp = pir_emit_ptr_offset(f, dst_ptr, f->ctx->ptr_bytes);
+			pir_buf_printf(&f->body_buf, "    store.%s %%v%d, %%v%d, align %d\n",
+			               f->ctx->iptr_ty, len_r, lp, f->ctx->ptr_align);
+			return;
+		}
+		/* Special case: any/interface <- pointer or value */
+		if (pir_type_is_any(dst_type) && !pir_type_is_any(src_type))
+		{
+			int ptr_r = 0;
+			Type *tid_type = src_type;
+			if (src_type->type_kind == TYPE_POINTER && pir_valid_type(src_type->pointer))
+			{
+				PirVal rv = pir_rvalue(f, src);
+				ptr_r     = rv.reg;
+				tid_type  = src_type->pointer;
+			}
+			else
+			{
+				PirVal a = pir_to_addr(f, src);
+				ptr_r    = a.reg;
+				tid_type = src_type;
+			}
+			const char *tsym = pir_typeid_sym(f->ctx, tid_type);
+			int tid_r = pir_new_reg(f);
+			pir_buf_printf(&f->body_buf, "    %%v%d = addr ", tid_r);
+			pir_emit_sym(&f->body_buf, tsym);
+			pir_buf_append_char(&f->body_buf, '\n');
+			pir_emit_store_scalar(f, ptr_r, dst_ptr, type_voidptr, (size_t)f->ctx->ptr_align);
+			int tp = pir_emit_ptr_offset(f, dst_ptr, f->ctx->ptr_bytes);
+			pir_emit_store_scalar(f, tid_r, tp, type_typeid, (size_t)f->ctx->ptr_align);
+			return;
+		}
+		PirVal a = pir_to_addr(f, src);
+		size_t dsz = pir_type_size(dst_type);
+		size_t ssz = pir_type_size(src_type);
+		size_t csz = (ssz > 0 && ssz < dsz) ? ssz : dsz;
+		if (csz < dsz) pir_emit_zero_mem(f, dst_ptr, dsz, 1);
+		pir_emit_memcpy(f, dst_ptr, a.reg, csz, 1);
+		return;
+	}
+
+	PirVal sv = pir_coerce_scalar(f, src, dst_type);
+	pir_emit_store_scalar(f, sv.reg, dst_ptr, dst_type, 0);
+}
+
+/* =========================================================================
+ * Local Variable Management
+ * ========================================================================= */
+
+PirLocalInfo *pir_get_or_create_local(PirFunc *f, Decl *decl)
+{
+	if (!decl) return NULL;
+	decl = pir_decl_unwrap(decl);
+	PirLocalInfo *info = (PirLocalInfo *)htable_get(&f->locals, decl);
+	if (info) return info;
+
+	info = (PirLocalInfo *)calloc(1, sizeof(PirLocalInfo));
+	info->decl = decl;
+	info->type = pir_decl_type(decl);
+	if (pir_type_is_zst(info->type)) info->type = type_int;
+
+	if (decl->decl_kind == DECL_VAR && (decl->var.is_static || (decl->var.kind == VARDECL_CONST && pir_can_static_init(decl->var.init_expr))))
+	{
+		info->static_global_name = pir_static_local_sym(f->ctx, decl);
+	}
+	else
+	{
+		size_t align = decl->alignment ? (size_t)decl->alignment : pir_type_align(info->type);
+		info->slot_reg = pir_alloca_type(f, info->type, align);
+		if (decl->decl_kind == DECL_VAR && IS_OPTIONAL(decl))
+		{
+			info->fault_slot_reg = pir_alloca_type(f, type_fault, (size_t)f->ctx->ptr_align);
+		}
+	}
+
+	htable_set(&f->locals, decl, info);
+	return info;
+}
+
+void pir_emit_local_decl(PirFunc *f, Decl *decl, PirVal *out)
+{
+	if (!decl || !f->block_live) return;
+	if (pir_is_file_global(decl))
+	{
+		if (out)
+		{
+			int gp = pir_new_reg(f);
+			pir_buf_printf(&f->body_buf, "    %%v%d = addr ", gp);
+			pir_emit_sym(&f->body_buf, pir_decl_sym(f->ctx, decl));
+			pir_buf_append_char(&f->body_buf, '\n');
+			*out = (PirVal){ .reg = gp, .type = pir_decl_type(decl), .is_addr = true };
+		}
+		return;
+	}
+
+	PirLocalInfo *info = pir_get_or_create_local(f, decl);
+	if (info->static_global_name)
+	{
+		if (out)
+		{
+			int gp = pir_new_reg(f);
+			pir_buf_printf(&f->body_buf, "    %%v%d = addr ", gp);
+			pir_emit_sym(&f->body_buf, info->static_global_name);
+			pir_buf_append_char(&f->body_buf, '\n');
+			*out = (PirVal){ .reg = gp, .type = info->type, .is_addr = true };
+		}
+		return;
+	}
+
+	if (decl->var.init_expr)
+	{
+		PirVal init_val = pir_val_void();
+		pir_emit_expr(f, decl->var.init_expr, &init_val);
+		if (!f->block_live) return;
+		if (init_val.reg != 0 && !pir_type_is_zst(init_val.type))
+		{
+			pir_store_value_to_slot(f, info->slot_reg, info->type, init_val);
+		}
+		else if (!decl->var.no_init)
+		{
+			pir_emit_zero_mem(f, info->slot_reg, pir_type_size(info->type), pir_type_align(info->type));
+		}
+		if (info->fault_slot_reg)
+		{
+			int freg = load_val_fault(f, init_val);
+			if (freg == 0 && (init_val.type && (init_val.type->type_kind == TYPE_ANYFAULT || init_val.type == type_fault)))
+			{
+				PirVal rv = pir_rvalue(f, init_val);
+				freg = rv.reg;
+			}
+			else if (freg == 0 && type_is_optional(decl->var.init_expr->type))
+			{
+				freg = pir_load_current_fault(f);
+			}
+			if (freg != 0)
+			{
+				pir_emit_store_scalar(f, freg, info->fault_slot_reg, type_fault, (size_t)f->ctx->ptr_align);
+			}
+			else
+			{
+				pir_buf_printf(&f->body_buf, "    store.ptr null, %%v%d, align %d\n",
+				               info->fault_slot_reg, f->ctx->ptr_align);
+			}
+			pir_clear_current_fault(f);
+		}
+	}
+	else if (!decl->var.no_init)
+	{
+		pir_emit_zero_mem(f, info->slot_reg, pir_type_size(info->type), pir_type_align(info->type));
+		if (info->fault_slot_reg)
+		{
+			pir_buf_printf(&f->body_buf, "    store.ptr null, %%v%d, align %d\n",
+			               info->fault_slot_reg, f->ctx->ptr_align);
+		}
+	}
+
+	if (out)
+	{
+		*out = (PirVal){
+			.reg = info->slot_reg,
+			.type = info->type,
+			.is_addr = true,
+			.fault_reg = info->fault_slot_reg,
+			.fault_is_addr = (info->fault_slot_reg != 0),
+		};
+	}
+}
+
+/* =========================================================================
+ * Panic & Return / Fault Helpers
+ * ========================================================================= */
+
+void pir_emit_panic(PirFunc *f, const char *message, SourceLocId loc)
+{
+	if (!f->block_live) return;
+	(void)message;
+	(void)loc;
+	/* In PIR, trap immediately aborts cleanly in both --interp and native codegen */
+	pir_buf_append(&f->body_buf, "    trap\n");
+	f->block_live = false;
+}
+
+static void emit_main_fini_if_needed(PirFunc *f)
+{
+	if (f->sym_name && strcmp(f->sym_name, "main") == 0)
+	{
+		pir_buf_append(&f->body_buf, "    call @__c3_fini_runtime()\n");
+	}
+}
+
+static void emit_zero_return(PirFunc *f)
+{
+	if (!f->block_live) return;
+	emit_main_fini_if_needed(f);
+	if (f->ret_is_retbuf)
+	{
+		pir_emit_zero_mem(f, f->retbuf_reg, pir_type_size(f->ret_lowered), pir_type_align(f->ret_lowered));
+		pir_buf_append(&f->body_buf, "    ret\n");
+	}
+	else if (pir_type_is_zst(f->ret_lowered))
+	{
+		pir_buf_append(&f->body_buf, "    ret\n");
+	}
+	else
+	{
+		pir_buf_printf(&f->body_buf, "    ret %s\n", pir_zero_scalar_lit(f->ctx, f->ret_lowered));
+	}
+	f->block_live = false;
+}
+
+void pir_emit_check_fault_and_return(PirFunc *f, Expr *rethrow_expr)
+{
+	if (!f->block_live) return;
+	if (rethrow_expr && rethrow_expr->rethrow_expr.in_block && *rethrow_expr->rethrow_expr.in_block)
+	{
+		BlockExit *exit = *rethrow_expr->rethrow_expr.in_block;
+		int blbl        = (int)(uintptr_t)exit->block_return_exit;
+		int bfault      = (int)(uintptr_t)exit->block_error_var;
+		if (bfault != 0)
+		{
+			int cf = pir_load_current_fault(f);
+			pir_emit_store_scalar(f, cf, bfault, type_fault, (size_t)f->ctx->ptr_align);
+		}
+		pir_emit_jmp(f, blbl);
+		return;
+	}
+
+	if (f->ret_lowered->type_kind == TYPE_ANYFAULT || f->ret_lowered == type_fault)
+	{
+		int cf = pir_load_current_fault(f);
+		emit_main_fini_if_needed(f);
+		pir_buf_printf(&f->body_buf, "    ret %%v%d\n", cf);
+		f->block_live = false;
+		return;
+	}
+	emit_zero_return(f);
+}
+
+static void emit_defer_and_fault_cleanup(PirFunc *f, int saved_fault_reg, AstId cleanup, AstId cleanup_fail)
+{
+	if (saved_fault_reg != 0 && cleanup_fail)
+	{
+		int is_err = pir_new_reg(f);
+		pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ne.ptr %%v%d, null\n", is_err, saved_fault_reg);
+		int l_fail = pir_new_lbl(f);
+		int l_ok   = pir_new_lbl(f);
+		int l_end  = pir_new_lbl(f);
+		pir_emit_br(f, is_err, l_fail, l_ok);
+
+		pir_emit_label(f, l_fail);
+		pir_emit_stmt_chain(f, cleanup_fail);
+		pir_emit_jmp(f, l_end);
+
+		pir_emit_label(f, l_ok);
+		if (cleanup) pir_emit_stmt_chain(f, cleanup);
+		pir_emit_jmp(f, l_end);
+
+		pir_emit_label(f, l_end);
+	}
+	else if (cleanup)
+	{
+		pir_emit_stmt_chain(f, cleanup);
+	}
+	if (saved_fault_reg != 0)
+	{
+		pir_store_current_fault(f, saved_fault_reg);
+	}
+}
+
+/* =========================================================================
+ * Statements: If, For, Foreach, Switch, Return, BlockExit, Break, Continue
+ * ========================================================================= */
+
+static void emit_if_stmt(PirFunc *f, Ast *stmt)
+{
+	AstIfStmt *ifs  = &stmt->if_stmt;
+	ExprId cond_id  = ifs->cond;
+	AstId then_body = ifs->then_body;
+	AstId else_body = ifs->else_body;
+	Decl *label     = declptrzero(ifs->flow.label);
+	bool has_break  = ifs->flow.has_break;
+
+	int break_lbl = (label || has_break) ? pir_new_lbl(f) : 0;
+	if (label) label->label.break_target = (void *)(uintptr_t)break_lbl;
+	ifs->codegen.break_block = (void *)(uintptr_t)break_lbl;
+
+	PirVal cond_v = pir_val_void();
+	if (cond_id) pir_emit_expr(f, exprptr(cond_id), &cond_v);
+	if (!f->block_live) return;
+
+	int cond_i8   = pir_to_bool_i8(f, cond_v);
+	int then_lbl  = pir_new_lbl(f);
+	int else_lbl  = else_body ? pir_new_lbl(f) : 0;
+	int merge_lbl = pir_new_lbl(f);
+
+	pir_emit_br(f, cond_i8, then_lbl, else_lbl ? else_lbl : merge_lbl);
+
+	pir_emit_label(f, then_lbl);
+	if (then_body) pir_emit_stmt(f, astptr(then_body));
+	bool then_live = f->block_live;
+	if (then_live) pir_emit_jmp(f, merge_lbl);
+
+	bool else_live = false;
+	if (else_lbl)
+	{
+		pir_emit_label(f, else_lbl);
+		pir_emit_stmt(f, astptr(else_body));
+		else_live = f->block_live;
+		if (else_live) pir_emit_jmp(f, merge_lbl);
+	}
+	else
+	{
+		else_live = true;
+	}
+
+	if (then_live || else_live)
+	{
+		pir_emit_label(f, merge_lbl);
+	}
+	if (break_lbl)
+	{
+		pir_emit_label(f, break_lbl);
+	}
+}
+
+static void emit_for_stmt(PirFunc *f, Ast *stmt)
+{
+	AstForStmt *fs  = &stmt->for_stmt;
+	ExprId init_id  = fs->init;
+	ExprId cond_id  = fs->cond;
+	ExprId incr_id  = fs->incr;
+	AstId body_id   = fs->body;
+	bool skip_first = stmt->flow.skip_first;
+
+	int l_cond = pir_new_lbl(f);
+	int l_body = pir_new_lbl(f);
+	int l_cont = pir_new_lbl(f);
+	int l_exit = pir_new_lbl(f);
+
+	int old_break  = f->break_lbl;
+	int old_cont   = f->continue_lbl;
+	f->break_lbl    = l_exit;
+	f->continue_lbl = l_cont;
+
+	fs->codegen.continue_block = (void *)(uintptr_t)l_cont;
+	fs->codegen.exit_block     = (void *)(uintptr_t)l_exit;
+	Decl *label = declptrzero(fs->flow.label);
+	if (label)
+	{
+		label->label.break_target    = (void *)(uintptr_t)l_exit;
+		label->label.continue_target = (void *)(uintptr_t)l_cont;
+	}
+
+	if (init_id) pir_emit_ignored_expr(f, exprptr(init_id));
+	if (!f->block_live)
+	{
+		f->break_lbl    = old_break;
+		f->continue_lbl = old_cont;
+		return;
+	}
+
+	pir_emit_jmp(f, skip_first ? l_body : l_cond);
+
+	pir_emit_label(f, l_cond);
+	if (cond_id)
+	{
+		PirVal cv = pir_val_void();
+		pir_emit_expr(f, exprptr(cond_id), &cv);
+		if (f->block_live)
+		{
+			int ci8 = pir_to_bool_i8(f, cv);
+			pir_emit_br(f, ci8, l_body, l_exit);
+		}
+	}
+	else
+	{
+		pir_emit_jmp(f, l_body);
+	}
+
+	pir_emit_label(f, l_body);
+	if (body_id) pir_emit_stmt(f, astptr(body_id));
+	if (f->block_live) pir_emit_jmp(f, l_cont);
+
+	pir_emit_label(f, l_cont);
+	if (incr_id) pir_emit_ignored_expr(f, exprptr(incr_id));
+	if (f->block_live) pir_emit_jmp(f, l_cond);
+
+	pir_emit_label(f, l_exit);
+	f->break_lbl    = old_break;
+	f->continue_lbl = old_cont;
+}
+
+static void emit_foreach_stmt(PirFunc *f, Ast *stmt)
+{
+	AstForeachStmt *fe = &stmt->foreach_stmt;
+	Expr *enum_expr    = exprptrzero(fe->enumeration);
+	if (!enum_expr) return;
+
+	PirVal ev = pir_val_void();
+	pir_emit_expr(f, enum_expr, &ev);
+	if (!f->block_live || ev.reg == 0) return;
+
+	Type *et = pir_valid_type(ev.type) ? pir_lower_type(ev.type) : pir_expr_type(enum_expr);
+	Type *elem_t = type_char;
+	int base_ptr_reg = 0;
+	int len_reg      = 0;
+
+	if (et->type_kind == TYPE_SLICE)
+	{
+		elem_t = pir_lower_type(et->array.base);
+		PirVal a = pir_to_addr(f, ev);
+		base_ptr_reg = pir_emit_load_scalar(f, a.reg, type_voidptr, (size_t)f->ctx->ptr_align);
+		int lp       = pir_emit_ptr_offset(f, a.reg, f->ctx->ptr_bytes);
+		len_reg      = pir_new_reg(f);
+		pir_buf_printf(&f->body_buf, "    %%v%d = load.%s %%v%d, align %d\n",
+		               len_reg, f->ctx->iptr_ty, lp, f->ctx->ptr_align);
+	}
+	else if (pir_type_is_vec_or_arr(et))
+	{
+		elem_t = pir_lower_type(et->array.base);
+		PirVal a = pir_to_addr(f, ev);
+		base_ptr_reg = a.reg;
+		len_reg      = pir_new_reg(f);
+		pir_buf_printf(&f->body_buf, "    %%v%d = const.%s %llu\n",
+		               len_reg, f->ctx->iptr_ty, (unsigned long long)et->array.len);
+	}
+	else if (et->type_kind == TYPE_POINTER && pir_valid_type(et->pointer) && pir_type_is_vec_or_arr(et->pointer))
+	{
+		Type *pt = pir_lower_type(et->pointer);
+		elem_t = pir_lower_type(pt->array.base);
+		PirVal rv = pir_rvalue(f, ev);
+		base_ptr_reg = rv.reg;
+		len_reg      = pir_new_reg(f);
+		pir_buf_printf(&f->body_buf, "    %%v%d = const.%s %llu\n",
+		               len_reg, f->ctx->iptr_ty, (unsigned long long)pt->array.len);
+	}
+	else
+	{
+		return;
+	}
+
+	Decl *idx_decl  = declptrzero(fe->index);
+	Decl *var_decl  = declptrzero(fe->variable);
+	AstId body_id   = fe->body;
+	bool is_rev     = fe->is_reverse;
+	bool val_by_ref = fe->value_by_ref;
+
+	int idx_slot = pir_alloca_type(f, type_usz, (size_t)f->ctx->ptr_align);
+	if (is_rev)
+	{
+		pir_buf_printf(&f->body_buf, "    store.%s %%v%d, %%v%d, align %d\n",
+		               f->ctx->iptr_ty, len_reg, idx_slot, f->ctx->ptr_align);
+	}
+	else
+	{
+		pir_buf_printf(&f->body_buf, "    store.%s 0, %%v%d, align %d\n",
+		               f->ctx->iptr_ty, idx_slot, f->ctx->ptr_align);
+	}
+
+	int l_cond = pir_new_lbl(f);
+	int l_body = pir_new_lbl(f);
+	int l_cont = pir_new_lbl(f);
+	int l_exit = pir_new_lbl(f);
+
+	int old_break  = f->break_lbl;
+	int old_cont   = f->continue_lbl;
+	f->break_lbl    = l_exit;
+	f->continue_lbl = l_cont;
+
+	stmt->for_stmt.codegen.continue_block = (void *)(uintptr_t)l_cont;
+	stmt->for_stmt.codegen.exit_block     = (void *)(uintptr_t)l_exit;
+	Decl *label = declptrzero(fe->flow.label);
+	if (label)
+	{
+		label->label.break_target    = (void *)(uintptr_t)l_exit;
+		label->label.continue_target = (void *)(uintptr_t)l_cont;
+	}
+
+	pir_emit_jmp(f, l_cond);
+	pir_emit_label(f, l_cond);
+	int cur_idx = pir_new_reg(f);
+	pir_buf_printf(&f->body_buf, "    %%v%d = load.%s %%v%d, align %d\n",
+	               cur_idx, f->ctx->iptr_ty, idx_slot, f->ctx->ptr_align);
+	int ok = pir_new_reg(f);
+	if (is_rev)
+	{
+		pir_buf_printf(&f->body_buf, "    %%v%d = cmp_gt_u.%s %%v%d, 0\n", ok, f->ctx->iptr_ty, cur_idx);
+	}
+	else
+	{
+		pir_buf_printf(&f->body_buf, "    %%v%d = cmp_lt_u.%s %%v%d, %%v%d\n", ok, f->ctx->iptr_ty, cur_idx, len_reg);
+	}
+	pir_emit_br(f, ok, l_body, l_exit);
+
+	pir_emit_label(f, l_body);
+	int elem_idx = cur_idx;
+	if (is_rev)
+	{
+		elem_idx = pir_new_reg(f);
+		pir_buf_printf(&f->body_buf, "    %%v%d = sub.%s %%v%d, 1\n", elem_idx, f->ctx->iptr_ty, cur_idx);
+		pir_buf_printf(&f->body_buf, "    store.%s %%v%d, %%v%d, align %d\n",
+		               f->ctx->iptr_ty, elem_idx, idx_slot, f->ctx->ptr_align);
+	}
+
+	if (idx_decl)
+	{
+		PirLocalInfo *li = pir_get_or_create_local(f, idx_decl);
+		PirVal iv = { .reg = elem_idx, .type = type_usz, .is_addr = false };
+		pir_store_value_to_slot(f, li->slot_reg, li->type, iv);
+	}
+
+	if (var_decl)
+	{
+		PirLocalInfo *li = pir_get_or_create_local(f, var_decl);
+		size_t esz = pir_type_size(elem_t);
+		int off_r  = pir_new_reg(f);
+		pir_buf_printf(&f->body_buf, "    %%v%d = mul.%s %%v%d, %zu\n", off_r, f->ctx->iptr_ty, elem_idx, esz);
+		int ep = pir_emit_ptr_add_reg(f, base_ptr_reg, off_r);
+		if (val_by_ref)
+		{
+			pir_emit_store_scalar(f, ep, li->slot_reg, type_voidptr, (size_t)f->ctx->ptr_align);
+		}
+		else
+		{
+			PirVal elv = { .reg = ep, .type = elem_t, .is_addr = true };
+			pir_store_value_to_slot(f, li->slot_reg, li->type, elv);
+		}
+	}
+
+	if (body_id) pir_emit_stmt(f, astptr(body_id));
+	if (f->block_live) pir_emit_jmp(f, l_cont);
+
+	pir_emit_label(f, l_cont);
+	if (!is_rev)
+	{
+		int next_idx = pir_new_reg(f);
+		int ld_i     = pir_new_reg(f);
+		pir_buf_printf(&f->body_buf, "    %%v%d = load.%s %%v%d, align %d\n",
+		               ld_i, f->ctx->iptr_ty, idx_slot, f->ctx->ptr_align);
+		pir_buf_printf(&f->body_buf, "    %%v%d = add.%s %%v%d, 1\n", next_idx, f->ctx->iptr_ty, ld_i);
+		pir_buf_printf(&f->body_buf, "    store.%s %%v%d, %%v%d, align %d\n",
+		               f->ctx->iptr_ty, next_idx, idx_slot, f->ctx->ptr_align);
+	}
+	pir_emit_jmp(f, l_cond);
+
+	pir_emit_label(f, l_exit);
+	f->break_lbl    = old_break;
+	f->continue_lbl = old_cont;
+}
+
+static bool extract_const_case_i64(Expr *e, int64_t *out)
+{
+	if (!e || e->expr_kind != EXPR_CONST) return false;
+	switch (e->const_expr.const_kind)
+	{
+		case CONST_INTEGER: *out = int_to_i64(e->const_expr.ixx); return true;
+		case CONST_ENUM:    *out = (int64_t)e->const_expr.enum_val->enum_constant.inner_ordinal; return true;
+		case CONST_BOOL:    *out = e->const_expr.b ? 1 : 0; return true;
+		default:            return false;
+	}
+}
+
+static bool is_pir_native_switch(AstSwitchStmt *sw, ExprId cond_id)
+{
+	if (!cond_id) return false;
+	Type *ct = pir_expr_type(exprptr(cond_id));
+	if (!pir_type_is_scalar_int(ct) || ct->type_kind == TYPE_BOOL ||
+	    ct->type_kind == TYPE_I128 || ct->type_kind == TYPE_U128)
+	{
+		return false;
+	}
+	FOREACH(Ast *, cs, sw->cases)
+	{
+		if (!cs->case_stmt.expr) continue;
+		int64_t v1 = 0, v2 = 0;
+		if (!extract_const_case_i64(exprptr(cs->case_stmt.expr), &v1)) return false;
+		if (cs->case_stmt.to_expr)
+		{
+			if (!extract_const_case_i64(exprptr(cs->case_stmt.to_expr), &v2)) return false;
+			if (v2 < v1) return false;
+		}
+	}
+	return true;
+}
+
+static void emit_switch_stmt(PirFunc *f, Ast *stmt)
+{
+	AstSwitchStmt *sw = &stmt->switch_stmt;
+	ExprId cond_id    = sw->cond;
+	Ast **cases       = sw->cases;
+	int case_count    = vec_size(cases);
+
+	int old_break  = f->break_lbl;
+	int l_exit     = pir_new_lbl(f);
+	f->break_lbl   = l_exit;
+	sw->codegen.exit_block = (void *)(uintptr_t)l_exit;
+	Decl *label = declptrzero(sw->flow.label);
+	if (label) label->label.break_target = (void *)(uintptr_t)l_exit;
+
+	Ast *default_case = NULL;
+	FOREACH(Ast *, cs, cases)
+	{
+		if (!cs->case_stmt.expr)
+		{
+			default_case = cs;
+			break;
+		}
+	}
+
+	/* Assign labels to case bodies (empty cases fall through to next non-empty case) */
+	int default_lbl = l_exit;
+	for (int i = 0; i < case_count; i++)
+	{
+		Ast *cs = cases[i];
+		if (cs->case_stmt.body)
+		{
+			int lbl = pir_new_lbl(f);
+			cs->case_stmt.backend_block = (void *)(uintptr_t)lbl;
+			if (cs == default_case) default_lbl = lbl;
+		}
+		else
+		{
+			cs->case_stmt.backend_block = NULL;
+		}
+	}
+	int next_lbl = l_exit;
+	for (int i = case_count - 1; i >= 0; i--)
+	{
+		Ast *cs = cases[i];
+		if (cs->case_stmt.backend_block)
+		{
+			next_lbl = (int)(uintptr_t)cs->case_stmt.backend_block;
+		}
+		else
+		{
+			cs->case_stmt.backend_block = (void *)(uintptr_t)next_lbl;
+			if (cs == default_case) default_lbl = next_lbl;
+		}
+	}
+
+	bool has_cond      = (cond_id != 0);
+	Type *cond_type    = NULL;
+	bool is_type_sw    = false;
+	int cond_slot      = 0;
+
+	if (has_cond)
+	{
+		Expr *ce   = exprptr(cond_id);
+		cond_type  = pir_expr_type(ce);
+		is_type_sw = (ce->type && pir_unwrap_alias(ce->type)->canonical == type_typeid);
+		cond_slot  = pir_alloca_type(f, cond_type, 0);
+		PirVal cv  = pir_val_void();
+		pir_emit_expr(f, ce, &cv);
+		if (!f->block_live)
+		{
+			f->break_lbl = old_break;
+			return;
+		}
+		pir_store_value_to_slot(f, cond_slot, cond_type, cv);
+	}
+
+	int l_retry = pir_new_lbl(f);
+	sw->codegen.retry.block = (void *)(uintptr_t)l_retry;
+	sw->codegen.retry.var   = (void *)(uintptr_t)cond_slot;
+
+	pir_emit_jmp(f, l_retry);
+	pir_emit_label(f, l_retry);
+
+	if (is_pir_native_switch(sw, cond_id))
+	{
+		int cv_reg = pir_emit_load_scalar(f, cond_slot, cond_type, 0);
+		pir_buf_printf(&f->body_buf, "    switch.%s %%v%d, default .L%d [\n",
+		               pir_scalar_type_str(f->ctx, cond_type), cv_reg, default_lbl);
+		bool first = true;
+		for (int i = 0; i < case_count; i++)
+		{
+			Ast *cs = cases[i];
+			if (!cs->case_stmt.expr) continue;
+			int target = (int)(uintptr_t)cs->case_stmt.backend_block;
+			int64_t lo = 0, hi = 0;
+			extract_const_case_i64(exprptr(cs->case_stmt.expr), &lo);
+			if (!first) pir_buf_append(&f->body_buf, ",\n");
+			first = false;
+			if (cs->case_stmt.to_expr)
+			{
+				extract_const_case_i64(exprptr(cs->case_stmt.to_expr), &hi);
+				pir_buf_printf(&f->body_buf, "        %" PRId64 "..%" PRId64 " -> .L%d", lo, hi, target);
+			}
+			else
+			{
+				pir_buf_printf(&f->body_buf, "        %" PRId64 " -> .L%d", lo, target);
+			}
+		}
+		pir_buf_append(&f->body_buf, "\n    ]\n");
+		f->block_live = false;
+	}
+	else
+	{
+		for (int i = 0; i < case_count; i++)
+		{
+			Ast *cs = cases[i];
+			if (!cs->case_stmt.expr) continue;
+			int target = (int)(uintptr_t)cs->case_stmt.backend_block;
+			int l_next = pir_new_lbl(f);
+
+			PirVal case_v = pir_val_void();
+			pir_emit_expr(f, exprptr(cs->case_stmt.expr), &case_v);
+			if (!f->block_live) break;
+
+			int matched_i8 = 0;
+			if (!has_cond)
+			{
+				matched_i8 = pir_to_bool_i8(f, case_v);
+			}
+			else if (is_type_sw)
+			{
+				f->ctx->need_type_matches = true;
+				int cv_r = pir_emit_load_scalar(f, cond_slot, type_typeid, (size_t)f->ctx->ptr_align);
+				PirVal c2 = pir_coerce_scalar(f, case_v, type_typeid);
+				matched_i8 = pir_new_reg(f);
+				pir_buf_printf(&f->body_buf, "    %%v%d = call @__c3_type_matches(%%v%d, %%v%d)\n",
+				               matched_i8, cv_r, c2.reg);
+			}
+			else if (cs->case_stmt.to_expr)
+			{
+				PirVal to_v = pir_val_void();
+				pir_emit_expr(f, exprptr(cs->case_stmt.to_expr), &to_v);
+				int cv_r    = pir_emit_load_scalar(f, cond_slot, cond_type, 0);
+				PirVal lo_v = pir_coerce_scalar(f, case_v, cond_type);
+				PirVal hi_v = pir_coerce_scalar(f, to_v, cond_type);
+				const char *ts = pir_scalar_type_str(f->ctx, cond_type);
+				const char *ge = pir_type_is_scalar_float(cond_type) ? "fcmp_oge"
+				               : (type_is_signed(cond_type) ? "cmp_ge_s" : "cmp_ge_u");
+				const char *le = pir_type_is_scalar_float(cond_type) ? "fcmp_ole"
+				               : (type_is_signed(cond_type) ? "cmp_le_s" : "cmp_le_u");
+				int r1 = pir_new_reg(f);
+				int r2 = pir_new_reg(f);
+				matched_i8 = pir_new_reg(f);
+				pir_buf_printf(&f->body_buf, "    %%v%d = %s.%s %%v%d, %%v%d\n", r1, ge, ts, cv_r, lo_v.reg);
+				pir_buf_printf(&f->body_buf, "    %%v%d = %s.%s %%v%d, %%v%d\n", r2, le, ts, cv_r, hi_v.reg);
+				pir_buf_printf(&f->body_buf, "    %%v%d = and.i8 %%v%d, %%v%d\n", matched_i8, r1, r2);
+			}
+			else if (cond_type->type_kind == TYPE_SLICE)
+			{
+				f->ctx->need_slice_eq = true;
+				PirVal ca = pir_to_addr(f, case_v);
+				size_t esz = pir_type_size(cond_type->array.base);
+				matched_i8 = pir_new_reg(f);
+				pir_buf_printf(&f->body_buf, "    %%v%d = call @__c3_slice_eq(%%v%d, %%v%d, %zu)\n",
+				               matched_i8, cond_slot, ca.reg, esz ? esz : 1);
+			}
+			else if (pir_type_is_aggregate(cond_type))
+			{
+				char msig[128];
+				snprintf(msig, sizeof(msig), "(%%p0: ptr, %%p1: ptr, %%p2: %s) -> i32 cc \"c\"", f->ctx->iptr_ty);
+				pir_ensure_extern_c_func(f->ctx, "memcmp", msig);
+				PirVal ca = pir_to_addr(f, case_v);
+				int rc = pir_new_reg(f);
+				matched_i8 = pir_new_reg(f);
+				pir_buf_printf(&f->body_buf, "    %%v%d = call @memcmp(%%v%d, %%v%d, %zu)\n",
+				               rc, cond_slot, ca.reg, pir_type_size(cond_type));
+				pir_buf_printf(&f->body_buf, "    %%v%d = cmp_eq.i32 %%v%d, 0\n", matched_i8, rc);
+			}
+			else
+			{
+				int cv_r = pir_emit_load_scalar(f, cond_slot, cond_type, 0);
+				PirVal c2 = pir_coerce_scalar(f, case_v, cond_type);
+				matched_i8 = pir_new_reg(f);
+				if (pir_type_is_scalar_float(cond_type))
+				{
+					pir_buf_printf(&f->body_buf, "    %%v%d = fcmp_oeq.%s %%v%d, %%v%d\n",
+					               matched_i8, pir_scalar_type_str(f->ctx, cond_type), cv_r, c2.reg);
+				}
+				else
+				{
+					pir_buf_printf(&f->body_buf, "    %%v%d = cmp_eq.%s %%v%d, %%v%d\n",
+					               matched_i8, pir_scalar_type_str(f->ctx, cond_type), cv_r, c2.reg);
+				}
+			}
+
+			pir_emit_br(f, matched_i8, target, l_next);
+			pir_emit_label(f, l_next);
+		}
+		pir_emit_jmp(f, default_lbl);
+	}
+
+	/* Emit case bodies */
+	for (int i = 0; i < case_count; i++)
+	{
+		Ast *cs = cases[i];
+		if (!cs->case_stmt.body) continue;
+		int blbl = (int)(uintptr_t)cs->case_stmt.backend_block;
+		pir_emit_label(f, blbl);
+		pir_emit_stmt(f, cs->case_stmt.body);
+		if (f->block_live) pir_emit_jmp(f, l_exit);
+	}
+
+	pir_emit_label(f, l_exit);
+	f->break_lbl = old_break;
+}
+
+static void emit_nextcase_stmt(PirFunc *f, Ast *stmt)
+{
+	if (!f->block_live) return;
+	Ast *parent = astptr(stmt->nextcase_stmt.switch_stmt);
+	if (!stmt->nextcase_stmt.is_expr)
+	{
+		if (stmt->nextcase_stmt.defer_id) pir_emit_stmt_chain(f, stmt->nextcase_stmt.defer_id);
+		Ast *target_case = parent->switch_stmt.cases[stmt->nextcase_stmt.case_number];
+		int target_lbl   = (int)(uintptr_t)target_case->case_stmt.backend_block;
+		pir_emit_jmp(f, target_lbl);
+		return;
+	}
+
+	PirVal nv = pir_val_void();
+	pir_emit_expr(f, stmt->nextcase_stmt.nextcase_value, &nv);
+	if (!f->block_live) return;
+
+	int cond_slot = (int)(uintptr_t)parent->switch_stmt.codegen.retry.var;
+	int retry_lbl = (int)(uintptr_t)parent->switch_stmt.codegen.retry.block;
+	Type *ct = parent->switch_stmt.cond ? pir_expr_type(exprptr(parent->switch_stmt.cond)) : nv.type;
+	pir_store_value_to_slot(f, cond_slot, ct, nv);
+	if (stmt->nextcase_stmt.defer_id) pir_emit_stmt_chain(f, stmt->nextcase_stmt.defer_id);
+	pir_emit_jmp(f, retry_lbl);
+}
+
+static void emit_return_stmt(PirFunc *f, Ast *stmt)
+{
+	if (!f->block_live) return;
+
+	PirVal ret_val = pir_val_void();
+	bool has_ret   = false;
+	if (stmt->return_stmt.expr)
+	{
+		pir_emit_expr(f, stmt->return_stmt.expr, &ret_val);
+		if (!f->block_live) return;
+		has_ret   = true;
+		f->retval = ret_val;
+	}
+
+	int saved_fault = 0;
+	if (f->ret_is_optional)
+	{
+		if (stmt->return_stmt.expr && type_is_optional(stmt->return_stmt.expr->type))
+		{
+			saved_fault = load_val_fault(f, ret_val);
+			if (saved_fault == 0) saved_fault = pir_load_current_fault(f);
+		}
+		else if (has_ret && ret_val.type && (ret_val.type->type_kind == TYPE_ANYFAULT || ret_val.type == type_fault))
+		{
+			PirVal rv = pir_rvalue(f, ret_val);
+			saved_fault = rv.reg;
+		}
+		else
+		{
+			saved_fault = pir_new_reg(f);
+			pir_buf_printf(&f->body_buf, "    %%v%d = const.ptr null\n", saved_fault);
+		}
+	}
+
+	/* Save return value across defer cleanup if needed */
+	int saved_ret_slot = 0;
+	if (has_ret && !pir_type_is_zst(f->ret_lowered) &&
+	    (stmt->return_stmt.cleanup || stmt->return_stmt.cleanup_fail))
+	{
+		if (f->ret_is_retbuf)
+		{
+			pir_store_value_to_slot(f, f->retbuf_reg, f->ret_lowered, ret_val);
+		}
+		else if (!(f->ret_lowered->type_kind == TYPE_ANYFAULT || f->ret_lowered == type_fault))
+		{
+			saved_ret_slot = pir_alloca_type(f, f->ret_lowered, 0);
+			pir_store_value_to_slot(f, saved_ret_slot, f->ret_lowered, ret_val);
+		}
+	}
+
+	emit_defer_and_fault_cleanup(f, f->ret_is_optional ? saved_fault : 0,
+	                             stmt->return_stmt.cleanup, stmt->return_stmt.cleanup_fail);
+	if (!f->block_live) return;
+
+	emit_main_fini_if_needed(f);
+
+	if (f->ret_is_retbuf)
+	{
+		if (has_ret && !stmt->return_stmt.cleanup && !stmt->return_stmt.cleanup_fail)
+		{
+			pir_store_value_to_slot(f, f->retbuf_reg, f->ret_lowered, ret_val);
+		}
+		else if (!has_ret)
+		{
+			pir_emit_zero_mem(f, f->retbuf_reg, pir_type_size(f->ret_lowered), pir_type_align(f->ret_lowered));
+		}
+		pir_buf_append(&f->body_buf, "    ret\n");
+		f->block_live = false;
+		return;
+	}
+
+	if (pir_type_is_zst(f->ret_lowered))
+	{
+		pir_buf_append(&f->body_buf, "    ret\n");
+		f->block_live = false;
+		return;
+	}
+
+	if (f->ret_lowered->type_kind == TYPE_ANYFAULT || f->ret_lowered == type_fault)
+	{
+		if (f->ret_is_optional && saved_fault != 0)
+		{
+			pir_buf_printf(&f->body_buf, "    ret %%v%d\n", saved_fault);
+		}
+		else if (has_ret && ret_val.reg != 0)
+		{
+			PirVal rv = pir_coerce_scalar(f, ret_val, type_fault);
+			pir_buf_printf(&f->body_buf, "    ret %%v%d\n", rv.reg);
+		}
+		else
+		{
+			pir_buf_append(&f->body_buf, "    ret null\n");
+		}
+		f->block_live = false;
+		return;
+	}
+
+	if (!has_ret || ret_val.reg == 0 ||
+	    (ret_val.type && (ret_val.type->type_kind == TYPE_ANYFAULT || ret_val.type == type_fault)))
+	{
+		pir_buf_printf(&f->body_buf, "    ret %s\n", pir_zero_scalar_lit(f->ctx, f->ret_lowered));
+		f->block_live = false;
+		return;
+	}
+
+	if (saved_ret_slot != 0)
+	{
+		int r = pir_emit_load_scalar(f, saved_ret_slot, f->ret_lowered, 0);
+		pir_buf_printf(&f->body_buf, "    ret %%v%d\n", r);
+	}
+	else
+	{
+		PirVal rv = pir_coerce_scalar(f, ret_val, f->ret_lowered);
+		pir_buf_printf(&f->body_buf, "    ret %%v%d\n", rv.reg);
+	}
+	f->block_live = false;
+}
+
+static void emit_block_exit_stmt(PirFunc *f, Ast *stmt)
+{
+	if (!f->block_live) return;
+
+	PirVal ret_val = pir_val_void();
+	bool has_ret   = (stmt->return_stmt.expr != NULL);
+	if (has_ret)
+	{
+		pir_emit_expr(f, stmt->return_stmt.expr, &ret_val);
+		if (!f->block_live) return;
+		f->retval = ret_val;
+	}
+
+	int target_slot  = f->macro_ret_slot;
+	int target_fault = f->macro_fault_slot;
+	int exit_lbl     = f->macro_exit_lbl;
+	Type *target_ty  = f->macro_ret_type;
+
+	if (stmt->return_stmt.block_exit_ref && *stmt->return_stmt.block_exit_ref)
+	{
+		BlockExit *exit = *stmt->return_stmt.block_exit_ref;
+		int bret        = (int)(uintptr_t)exit->block_return_out;
+		int blbl        = (int)(uintptr_t)exit->block_return_exit;
+		int bfault      = (int)(uintptr_t)exit->block_error_var;
+		Type *btype     = (Type *)exit->block_optional_exit;
+		if (blbl)
+		{
+			exit_lbl     = blbl;
+			target_slot  = bret;
+			target_fault = bfault;
+		}
+		if (btype) target_ty = btype;
+	}
+
+	int saved_fault = 0;
+	if (has_ret)
+	{
+		if (target_fault != 0)
+		{
+			if (ret_val.type && (ret_val.type->type_kind == TYPE_ANYFAULT || ret_val.type == type_fault))
+			{
+				PirVal rv = pir_rvalue(f, ret_val);
+				saved_fault = rv.reg;
+			}
+			else if (ret_val.fault_reg != 0)
+			{
+				saved_fault = load_val_fault(f, ret_val);
+				if (target_slot && target_ty) pir_store_value_to_slot(f, target_slot, target_ty, ret_val);
+			}
+			else if (stmt->return_stmt.expr && type_is_optional(stmt->return_stmt.expr->type))
+			{
+				saved_fault = pir_load_current_fault(f);
+				if (target_slot && target_ty) pir_store_value_to_slot(f, target_slot, target_ty, ret_val);
+			}
+			else
+			{
+				saved_fault = pir_new_reg(f);
+				pir_buf_printf(&f->body_buf, "    %%v%d = const.ptr null\n", saved_fault);
+				if (target_slot && target_ty) pir_store_value_to_slot(f, target_slot, target_ty, ret_val);
+			}
+			pir_emit_store_scalar(f, saved_fault, target_fault, type_fault, (size_t)f->ctx->ptr_align);
+		}
+		else if (target_slot && target_ty)
+		{
+			pir_store_value_to_slot(f, target_slot, target_ty, ret_val);
+		}
+	}
+	else if (target_fault != 0)
+	{
+		pir_buf_printf(&f->body_buf, "    store.ptr null, %%v%d, align %d\n", target_fault, f->ctx->ptr_align);
+	}
+
+	emit_defer_and_fault_cleanup(f, saved_fault, stmt->return_stmt.cleanup, stmt->return_stmt.cleanup_fail);
+	if (exit_lbl) pir_emit_jmp(f, exit_lbl);
+	f->block_live = false;
+}
+
+void pir_emit_stmt(PirFunc *f, Ast *stmt)
+{
+	if (!stmt || !f->block_live) return;
+	pir_emit_loc(f, stmt->loc);
+
+	switch (stmt->ast_kind)
+	{
+		case AST_POISONED:
+			return;
+		case AST_COMPOUND_STMT:
+			pir_emit_stmt_chain(f, stmt->compound_stmt.first_stmt);
+			return;
+		case AST_CT_COMPOUND_STMT:
+			pir_emit_stmt_chain(f, stmt->ct_compound_stmt);
+			return;
+		case AST_DECLARE_STMT:
+			pir_emit_local_decl(f, stmt->declare_stmt, NULL);
+			return;
+		case AST_DECLS_STMT:
+		{
+			FOREACH(Decl *, d, stmt->decls_stmt)
+			{
+				if (d) pir_emit_local_decl(f, d, NULL);
+			}
+			return;
+		}
+		case AST_EXPR_STMT:
+			pir_emit_ignored_expr(f, stmt->expr_stmt);
+			return;
+		case AST_IF_STMT:
+			emit_if_stmt(f, stmt);
+			return;
+		case AST_FOR_STMT:
+			emit_for_stmt(f, stmt);
+			return;
+		case AST_FOREACH_STMT:
+			emit_foreach_stmt(f, stmt);
+			return;
+		case AST_SWITCH_STMT:
+			emit_switch_stmt(f, stmt);
+			return;
+		case AST_NEXTCASE_STMT:
+			emit_nextcase_stmt(f, stmt);
+			return;
+		case AST_RETURN_STMT:
+			emit_return_stmt(f, stmt);
+			return;
+		case AST_BLOCK_EXIT_STMT:
+			emit_block_exit_stmt(f, stmt);
+			return;
+		case AST_BREAK_STMT:
+		{
+			if (stmt->contbreak_stmt.defers) pir_emit_stmt_chain(f, stmt->contbreak_stmt.defers);
+			Ast *target = stmt->contbreak_stmt.ast ? astptrzero(stmt->contbreak_stmt.ast) : NULL;
+			int lbl = 0;
+			if (target)
+			{
+				if (target->ast_kind == AST_FOR_STMT || target->ast_kind == AST_FOREACH_STMT)
+					lbl = (int)(uintptr_t)target->for_stmt.codegen.exit_block;
+				else if (target->ast_kind == AST_IF_STMT)
+					lbl = (int)(uintptr_t)target->if_stmt.codegen.break_block;
+				else if (target->ast_kind == AST_SWITCH_STMT)
+					lbl = (int)(uintptr_t)target->switch_stmt.codegen.exit_block;
+			}
+			pir_emit_jmp(f, lbl ? lbl : f->break_lbl);
+			return;
+		}
+		case AST_CONTINUE_STMT:
+		{
+			if (stmt->contbreak_stmt.defers) pir_emit_stmt_chain(f, stmt->contbreak_stmt.defers);
+			Ast *target = stmt->contbreak_stmt.ast ? astptrzero(stmt->contbreak_stmt.ast) : NULL;
+			int lbl = 0;
+			if (target && (target->ast_kind == AST_FOR_STMT || target->ast_kind == AST_FOREACH_STMT))
+			{
+				lbl = (int)(uintptr_t)target->for_stmt.codegen.continue_block;
+			}
+			pir_emit_jmp(f, lbl ? lbl : f->continue_lbl);
+			return;
+		}
+		case AST_ASSERT_STMT:
+			if (compile_asserts())
+			{
+				Expr *ae = exprptr(stmt->assert_stmt.expr);
+				PirVal cv = pir_val_void();
+				pir_emit_expr(f, ae, &cv);
+				if (!f->block_live) return;
+				int ci8 = pir_to_bool_i8(f, cv);
+				int inv = pir_new_reg(f);
+				pir_buf_printf(&f->body_buf, "    %%v%d = cmp_eq.i8 %%v%d, 0\n", inv, ci8);
+				pir_buf_printf(&f->body_buf, "    trap_if %%v%d\n", inv);
+			}
+			return;
+		case AST_ASM_BLOCK_STMT:
+			fprintf(stderr, "c3-pir: error: inline `asm` blocks are not supported by PIR v1.0.0 (docs/PIR.md §1.3)\n");
+			g_pir_bridge.had_error = true;
+			return;
+		case AST_NOP_STMT:
+		case AST_DEFER_STMT:
+			return;
+		default:
+			return;
+	}
+}
+
+void pir_emit_stmt_chain(PirFunc *f, AstId current)
+{
+	while (current)
+	{
+		Ast *stmt = ast_next(&current);
+		if (!f->block_live) continue;
+		pir_emit_stmt(f, stmt);
+	}
+}
+
+/* =========================================================================
+ * Function Definition Emission
+ * ========================================================================= */
+
+static const char *small_int_attr(Type *t)
+{
+	t = pir_lower_type(t);
+	switch (t->type_kind)
+	{
+		case TYPE_I8:
+		case TYPE_I16: return " signext";
+		case TYPE_BOOL:
+		case TYPE_U8:
+		case TYPE_U16: return " zeroext";
+		default:       return "";
+	}
+}
+
+void pir_emit_function_def(PirContext *ctx, Decl *fn)
+{
+	if (!fn || fn->decl_kind != DECL_FUNC || fn->is_extern || !fn->func_decl.body) return;
+
+	Signature *sig  = &fn->func_decl.signature;
+	Type *orig_ret  = typeget(sig->rtype);
+	if (!pir_valid_type(orig_ret)) orig_ret = type_void;
+	Type *low_ret   = pir_lower_type(orig_ret);
+	bool is_opt_ret = type_is_optional(orig_ret);
+	bool is_retbuf  = pir_type_is_aggregate(low_ret) && !pir_type_is_zst(low_ret);
+
+	const char *sym = pir_decl_sym(ctx, fn);
+
+	PirFunc f;
+	memset(&f, 0, sizeof(f));
+	f.ctx             = ctx;
+	f.decl            = fn;
+	f.sym_name        = sym;
+	f.ret_type        = orig_ret;
+	f.ret_lowered     = low_ret;
+	f.ret_is_optional = is_opt_ret;
+	f.ret_is_retbuf   = is_retbuf;
+	f.block_live      = true;
+	f.last_dbg_file   = -1;
+	pir_buf_init(&f.alloca_buf);
+	pir_buf_init(&f.body_buf);
+	htable_init(&f.locals, 256);
+
+	/* Build function header */
+	PirBuf hdr;
+	pir_buf_init(&hdr);
+	bool is_main = (strcmp(sym, "main") == 0);
+	if (fn->is_weak) pir_buf_append(&hdr, "weak ");
+	else if (is_main || fn->is_export || fn->visibility == VISIBLE_PUBLIC) pir_buf_append(&hdr, "export ");
+	pir_buf_append(&hdr, "func ");
+	pir_emit_sym(&hdr, sym);
+	pir_buf_append_char(&hdr, '(');
+
+	int emitted_params = 0;
+	if (is_retbuf)
+	{
+		f.retbuf_reg = pir_new_reg(&f);
+		pir_buf_printf(&hdr, "%%v%d: retbuf(@%s)", f.retbuf_reg, pir_agg_type_name(ctx, low_ret));
+		emitted_params++;
+	}
+
+	int pcount = vec_size(sig->params);
+	for (int i = 0; i < pcount; i++)
+	{
+		Decl *pd  = sig->params[i];
+		Type *pt  = pir_decl_type(pd);
+		if (pir_type_is_zst(pt))
+		{
+			/* Still create a dummy local slot if referenced */
+			if (pd) pir_get_or_create_local(&f, pd);
+			continue;
+		}
+		if (emitted_params > 0) pir_buf_append(&hdr, ", ");
+		int preg = pir_new_reg(&f);
+		if (pir_type_is_aggregate(pt))
+		{
+			pir_buf_printf(&hdr, "%%v%d: byval(@%s)", preg, pir_agg_type_name(ctx, pt));
+		}
+		else
+		{
+			pir_buf_printf(&hdr, "%%v%d: %s%s", preg, pir_scalar_type_str(ctx, pt), small_int_attr(pt));
+		}
+		emitted_params++;
+
+		if (pd)
+		{
+			PirLocalInfo *li = pir_get_or_create_local(&f, pd);
+			if (pir_type_is_aggregate(pt))
+			{
+				pir_emit_memcpy(&f, li->slot_reg, preg, pir_type_size(pt), pir_type_align(pt));
+			}
+			else
+			{
+				pir_emit_store_scalar(&f, preg, li->slot_reg, pt, 0);
+			}
+			if (li->fault_slot_reg)
+			{
+				pir_buf_printf(&f.body_buf, "    store.ptr null, %%v%d, align %d\n",
+				               li->fault_slot_reg, ctx->ptr_align);
+			}
+		}
+	}
+
+	if (sig->variadic == VARIADIC_RAW)
+	{
+		if (emitted_params > 0) pir_buf_append(&hdr, ", ");
+		pir_buf_append(&hdr, "...");
+	}
+
+	pir_buf_append(&hdr, ") -> ");
+	if (is_retbuf || pir_type_is_zst(low_ret))
+	{
+		pir_buf_append(&hdr, "void cc \"c\"");
+	}
+	else
+	{
+		pir_buf_printf(&hdr, "%s cc \"c\"%s", pir_scalar_type_str(ctx, low_ret), small_int_attr(low_ret));
+	}
+	if (fn->func_decl.signature.attrs.noreturn) pir_buf_append(&hdr, " noreturn");
+	if (fn->func_decl.attr_noinline) pir_buf_append(&hdr, " noinline");
+	if (fn->func_decl.attr_inline)   pir_buf_append(&hdr, " inline");
+	if (fn->attrs_resolved && fn->attrs_resolved->section)
+	{
+		pir_buf_append(&hdr, " section ");
+		pir_emit_quoted_bytes(&hdr, (const uint8_t *)fn->attrs_resolved->section, strlen(fn->attrs_resolved->section));
+	}
+	pir_buf_append(&hdr, " {\n.entry:\n");
+
+	if (is_main)
+	{
+		pir_buf_append(&f.body_buf, "    call @__c3_init_runtime()\n");
+	}
+
+	pir_emit_stmt(&f, astptrzero(fn->func_decl.body));
+
+	if (f.block_live)
+	{
+		if (f.ret_is_optional) pir_clear_current_fault(&f);
+		emit_zero_return(&f);
+	}
+
+	pir_buf_append_n(&ctx->funcs_buf, hdr.data, hdr.len);
+	if (f.alloca_buf.len > 0) pir_buf_append_n(&ctx->funcs_buf, f.alloca_buf.data, f.alloca_buf.len);
+	if (f.body_buf.len > 0)   pir_buf_append_n(&ctx->funcs_buf, f.body_buf.data, f.body_buf.len);
+	pir_buf_append(&ctx->funcs_buf, "}\n\n");
+
+	pir_buf_free(&hdr);
+	pir_buf_free(&f.alloca_buf);
+	pir_buf_free(&f.body_buf);
+}

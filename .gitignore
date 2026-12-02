@@ -43,6 +43,10 @@ a.out
 /frontends/hare-pir/bin/
 /frontends/hare-pir/build/
 
+# Frontends: c3-pir build outputs & fetched upstream c3c
+/frontends/c3-pir/bin/
+/frontends/c3-pir/build/
+
 # Frontends: diana (vendored) build outputs
 /frontends/diana/bin/
 /frontends/diana/obj/
