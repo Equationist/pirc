@@ -1,0 +1,1565 @@
+-- Copyright (c) 2026 Ummon Karpe
+-- SPDX-License-Identifier: BSD-3-Clause
+--
+-- Pure Ada 95 Core Runtime Implementation over PIR PAL + ada95_rt_pir.pir.
+
+with Ada95_Rt_Sys; use Ada95_Rt_Sys;
+
+package body Ada95_Rt_Core is
+
+   -- Secondary stack chunk layout (48-byte header + payload):
+   --   off  0: prev_chunk (i64)
+   --   off  8: capacity   (i64)
+   --   off 16: used       (i64)
+   SS_HDR_SIZE     : constant := 24;
+   SS_DEFAULT_CAP  : constant := 65536;
+
+   -- Finalization node layout (24 bytes):
+   --   off  0: next_node (i64)
+   --   off  8: obj_ptr   (i64)
+   --   off 16: fin_fn    (i64)
+
+   -- Tag registry (simple fixed-capacity array protected by spin/mutex)
+   Max_Tags : constant := 2048;
+   type Tag_Arr is array (1 .. Max_Tags) of Long_Integer;
+   Reg_Tags  : Tag_Arr := (others => 0);
+   Reg_Count : Integer := 0;
+
+   -- Saved exit status & PRNG nonce
+   Exit_Code  : Integer := 0;
+   Rand_Nonce : Long_Integer := 0;
+
+   MAX_I64    : constant := 9223372036854775807;
+
+   type U64 is mod 2**64;
+
+   function I64_To_U64 (V : Long_Integer) return U64 is
+   begin
+      if V >= 0 then
+         return U64 (V);
+      else
+         return U64 ((V + MAX_I64) + 1) + 9223372036854775808;
+      end if;
+   end I64_To_U64;
+
+   function U64_To_I64 (U : U64) return Long_Integer is
+   begin
+      if U <= 9223372036854775807 then
+         return Long_Integer (U);
+      else
+         return Long_Integer (U - 9223372036854775808) - MAX_I64 - 1;
+      end if;
+   end U64_To_I64;
+
+   -- Unix epoch (1970-01-01) minus Ada epoch (1901-01-01) in seconds:
+   -- 69 years = 17 leap years (1904..1968) -> 69*365 + 17 = 25202 days
+   ADA_TO_UNIX_DAYS : constant := 25202;
+   NS_PER_SEC       : constant := 1_000_000_000;
+   NS_PER_DAY       : constant := 86_400 * NS_PER_SEC;
+
+   function Is_Leap (Y : Integer) return Boolean is
+   begin
+      return (Y mod 4 = 0) and then ((Y mod 100 /= 0) or else (Y mod 400 = 0));
+   end Is_Leap;
+
+   function Days_In_Month (Y, M : Integer) return Integer is
+   begin
+      case M is
+         when 1 | 3 | 5 | 7 | 8 | 10 | 12 => return 31;
+         when 4 | 6 | 9 | 11              => return 30;
+         when 2 =>
+            if Is_Leap (Y) then
+               return 29;
+            else
+               return 28;
+            end if;
+         when others => return 0;
+      end case;
+   end Days_In_Month;
+
+   function Alloc_Addr (Bytes : Long_Integer) return Long_Integer is
+   begin
+      return Alloc (Bytes);
+   end Alloc_Addr;
+
+   procedure Free_Addr (P : Long_Integer) is
+   begin
+      Free (P);
+   end Free_Addr;
+
+   function Cstr_Len_Addr (S : Long_Integer) return Integer is
+   begin
+      return Cstr_Len (S);
+   end Cstr_Len_Addr;
+
+   function Img_I64_Addr (Val : Long_Integer; Buf : Long_Integer) return Integer is
+   begin
+      return Img_I64 (Val, Buf);
+   end Img_I64_Addr;
+
+   function Img_U64_Addr (Val : Long_Integer; Buf : Long_Integer) return Integer is
+   begin
+      return Img_U64 (Val, Buf);
+   end Img_U64_Addr;
+
+   function Img_F64_Addr (Val : Long_Float; Buf : Long_Integer) return Integer is
+   begin
+      return Img_F64 (Val, Buf);
+   end Img_F64_Addr;
+
+   function Img_F64_Prec_Addr (Val : Long_Float; Digs : Integer; Buf : Long_Integer) return Integer is
+   begin
+      return Img_F64_Prec (Val, Digs, Buf);
+   end Img_F64_Prec_Addr;
+
+   function Img_Fixed_Addr (Val : Long_Float; Aft : Integer; Buf : Long_Integer) return Integer is
+   begin
+      return Img_Fixed (Val, Aft, Buf);
+   end Img_Fixed_Addr;
+
+   function Val_I64_Addr (Ptr_A : Long_Integer; Len : Integer) return Long_Integer is
+   begin
+      return Val_I64 (Ptr_A, Len);
+   end Val_I64_Addr;
+
+   function Val_F64_Addr (Ptr_A : Long_Integer; Len : Integer) return Long_Float is
+   begin
+      return Val_F64 (Ptr_A, Len);
+   end Val_F64_Addr;
+
+   -- =========================================================================
+   -- Heap & Secondary Stack
+   -- =========================================================================
+
+   function Alloc (Bytes : Long_Integer) return Long_Integer is
+      Sz : Long_Integer := Bytes;
+      P  : Long_Integer;
+   begin
+      if Sz <= 0 then
+         Sz := 1;
+      end if;
+      P := Pir_Os_Alloc (Sz);
+      if P = 0 then
+         Ada_Pir_Raise_Id (EXC_STORAGE_ERROR);
+      end if;
+      return P;
+   end Alloc;
+
+   function Alloc_Aligned (Bytes : Long_Integer; Align : Long_Integer) return Long_Integer is
+      A  : Long_Integer := 16;
+      Sz : Long_Integer := Bytes;
+      P  : Long_Integer;
+   begin
+      if Align <= 16 then
+         return Alloc (Bytes);
+      end if;
+      -- Round alignment up to a power of 2 >= 16 and size up to a multiple of A (C11 aligned_alloc)
+      while A < Align and then A < 16777216 loop
+         A := A * 2;
+      end loop;
+      if Sz <= 0 then
+         Sz := A;
+      else
+         Sz := ((Sz + A - 1) / A) * A;
+      end if;
+      P := C_Aligned_Alloc (A, Sz);
+      if P = 0 then
+         Ada_Pir_Raise_Id (EXC_STORAGE_ERROR);
+      end if;
+      return P;
+   end Alloc_Aligned;
+
+   procedure Free (P : Long_Integer) is
+   begin
+      if P /= 0 then
+         Pir_Os_Free (P);
+      end if;
+   end Free;
+
+   function Ss_Mark return Long_Integer is
+      Cur : constant Long_Integer := Ada_Pir_Tls_Get (TLS_SS_CUR);
+   begin
+      if Cur = 0 then
+         return 0;
+      end if;
+      return Ada_Pir_Load_I64 (Cur + 16);
+   end Ss_Mark;
+
+   function Ss_Alloc (Bytes : Long_Integer; Align : Long_Integer) return Long_Integer is
+      Cur   : Long_Integer := Ada_Pir_Tls_Get (TLS_SS_CUR);
+      A     : Long_Integer := Align;
+      Sz    : Long_Integer := Bytes;
+      Cap   : Long_Integer;
+      Used  : Long_Integer;
+      Off   : Long_Integer;
+      NChunk : Long_Integer;
+   begin
+      if A < 8 then
+         A := 8;
+      end if;
+      if Sz < 1 then
+         Sz := 1;
+      end if;
+      if Cur = 0 then
+         Cap := SS_DEFAULT_CAP;
+         if Sz + A > Cap then
+            Cap := Sz + A + 1024;
+         end if;
+         Cur := Alloc (SS_HDR_SIZE + Cap);
+         Ada_Pir_Store_I64 (Cur, 0);
+         Ada_Pir_Store_I64 (Cur + 8, Cap);
+         Ada_Pir_Store_I64 (Cur + 16, 0);
+         Ada_Pir_Tls_Set (TLS_SS_CUR, Cur);
+      end if;
+      Cap  := Ada_Pir_Load_I64 (Cur + 8);
+      Used := Ada_Pir_Load_I64 (Cur + 16);
+      Off  := ((Used + A - 1) / A) * A;
+      if Off + Sz > Cap then
+         -- Grow secondary stack by pushing a new chunk
+         Cap := SS_DEFAULT_CAP;
+         if Sz + A > Cap then
+            Cap := Sz + A + 1024;
+         end if;
+         NChunk := Alloc (SS_HDR_SIZE + Cap);
+         Ada_Pir_Store_I64 (NChunk, Cur);
+         Ada_Pir_Store_I64 (NChunk + 8, Cap);
+         Ada_Pir_Store_I64 (NChunk + 16, Sz);
+         Ada_Pir_Tls_Set (TLS_SS_CUR, NChunk);
+         return NChunk + SS_HDR_SIZE;
+      end if;
+      Ada_Pir_Store_I64 (Cur + 16, Off + Sz);
+      return Cur + SS_HDR_SIZE + Off;
+   end Ss_Alloc;
+
+   procedure Ss_Release (Mark : Long_Integer) is
+      Cur : constant Long_Integer := Ada_Pir_Tls_Get (TLS_SS_CUR);
+   begin
+      if Cur /= 0 and then Mark >= 0 then
+         if Mark <= Ada_Pir_Load_I64 (Cur + 8) then
+            Ada_Pir_Store_I64 (Cur + 16, Mark);
+         end if;
+      end if;
+   end Ss_Release;
+
+   -- =========================================================================
+   -- C-String, 'Image, 'Value
+   -- =========================================================================
+
+   function Cstr_Len (S : Long_Integer) return Integer is
+      N : Integer := 0;
+   begin
+      if S = 0 then
+         return 0;
+      end if;
+      while Ada_Pir_Load_U8 (S + Long_Integer (N)) /= 0 loop
+         N := N + 1;
+      end loop;
+      return N;
+   end Cstr_Len;
+
+   function Img_I64 (Val : Long_Integer; Buf : Long_Integer) return Integer is
+      Tmp : array (1 .. 32) of Integer;
+      Len : Integer := 0;
+      Pos : Integer := 0;
+      V   : Long_Integer := Val;
+      D   : Integer;
+   begin
+      if V >= 0 then
+         Ada_Pir_Store_U8 (Buf, 32); -- leading space for non-negative Ada 'Image
+         Pos := 1;
+         if V = 0 then
+            Ada_Pir_Store_U8 (Buf + 1, 48);
+            return 2;
+         end if;
+         while V > 0 loop
+            Len := Len + 1;
+            Tmp (Len) := Integer (V mod 10) + 48;
+            V := V / 10;
+         end loop;
+      else
+         Ada_Pir_Store_U8 (Buf, 45); -- '-'
+         Pos := 1;
+         while V < 0 loop
+            Len := Len + 1;
+            D := Integer (-(V rem 10));
+            Tmp (Len) := D + 48;
+            V := V / 10;
+         end loop;
+      end if;
+      while Len > 0 loop
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), Tmp (Len));
+         Pos := Pos + 1;
+         Len := Len - 1;
+      end loop;
+      return Pos;
+   end Img_I64;
+
+   function Img_U64 (Val : Long_Integer; Buf : Long_Integer) return Integer is
+      Tmp  : array (1 .. 32) of Integer;
+      Len  : Integer := 0;
+      Pos  : Integer := 1;
+      V    : Long_Integer := Val;
+      V_Lo : Long_Integer;
+      Q    : Long_Integer;
+      R    : Integer;
+   begin
+      Ada_Pir_Store_U8 (Buf, 32); -- leading space for Ada 'Image
+      if V = 0 then
+         Ada_Pir_Store_U8 (Buf + 1, 48);
+         return 2;
+      end if;
+      if V < 0 then
+         -- unsigned(Val) = V_Lo + 2**63, where 2**63 = 922337203685477580 * 10 + 8
+         V_Lo := (V + MAX_I64) + 1;
+         Q := (V_Lo / 10) + 922337203685477580;
+         R := Integer (V_Lo mod 10) + 8;
+         if R >= 10 then
+            Q := Q + 1;
+            R := R - 10;
+         end if;
+         Len := 1;
+         Tmp (1) := R + 48;
+         V := Q;
+      end if;
+      while V > 0 loop
+         Len := Len + 1;
+         Tmp (Len) := Integer (V mod 10) + 48;
+         V := V / 10;
+      end loop;
+      while Len > 0 loop
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), Tmp (Len));
+         Pos := Pos + 1;
+         Len := Len - 1;
+      end loop;
+      return Pos;
+   end Img_U64;
+
+   function Img_F64_Prec (Val : Long_Float; Digs : Integer; Buf : Long_Integer) return Integer is
+      Pos      : Integer := 1;
+      X        : Long_Float := Val;
+      Exp      : Integer := 0;
+      Aft      : Integer := Digs - 1;
+      Digs_Arr : array (0 .. 20) of Integer;
+      Dig      : Integer;
+      Carry    : Integer;
+      K        : Integer;
+      I        : Integer;
+   begin
+      if Aft < 1 then
+         Aft := 1;
+      elsif Aft > 17 then
+         Aft := 17;
+      end if;
+      if X < 0.0 then
+         Ada_Pir_Store_U8 (Buf, 45); -- '-'
+         X := -X;
+      else
+         Ada_Pir_Store_U8 (Buf, 32); -- ' '
+      end if;
+      if X = 0.0 then
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 48); -- '0'
+         Pos := Pos + 1;
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 46); -- '.'
+         Pos := Pos + 1;
+         for J in 1 .. Aft loop
+            Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 48);
+            Pos := Pos + 1;
+         end loop;
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 69); -- 'E'
+         Pos := Pos + 1;
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 43); -- '+'
+         Pos := Pos + 1;
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 48);
+         Pos := Pos + 1;
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 48);
+         Pos := Pos + 1;
+         return Pos;
+      end if;
+      while X >= 10.0 and then Exp < 400 loop
+         X := X / 10.0;
+         Exp := Exp + 1;
+      end loop;
+      while X < 1.0 and then Exp > -400 loop
+         X := X * 10.0;
+         Exp := Exp - 1;
+      end loop;
+      for J in 0 .. Aft + 1 loop
+         Dig := Integer (Long_Float'Truncation (X));
+         if Dig < 0 then
+            Dig := 0;
+         elsif Dig > 9 then
+            Dig := 9;
+         end if;
+         Digs_Arr (J) := Dig;
+         X := (X - Long_Float (Dig)) * 10.0;
+      end loop;
+      if Digs_Arr (Aft + 1) >= 5 then
+         Carry := 1;
+         K := Aft;
+         while K >= 0 and then Carry > 0 loop
+            Digs_Arr (K) := Digs_Arr (K) + Carry;
+            if Digs_Arr (K) >= 10 then
+               Digs_Arr (K) := 0;
+               Carry := 1;
+            else
+               Carry := 0;
+            end if;
+            K := K - 1;
+         end loop;
+         if Carry > 0 then
+            Digs_Arr (0) := 1;
+            for J in 1 .. Aft loop
+               Digs_Arr (J) := 0;
+            end loop;
+            Exp := Exp + 1;
+         end if;
+      end if;
+      Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), Digs_Arr (0) + 48);
+      Pos := Pos + 1;
+      Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 46); -- '.'
+      Pos := Pos + 1;
+      for J in 1 .. Aft loop
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), Digs_Arr (J) + 48);
+         Pos := Pos + 1;
+      end loop;
+      Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 69); -- 'E'
+      Pos := Pos + 1;
+      if Exp < 0 then
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 45);
+         Exp := -Exp;
+      else
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 43);
+      end if;
+      Pos := Pos + 1;
+      if Exp >= 100 then
+         I := Exp / 100;
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), I + 48);
+         Pos := Pos + 1;
+         Exp := Exp mod 100;
+      end if;
+      Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), (Exp / 10) + 48);
+      Pos := Pos + 1;
+      Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), (Exp mod 10) + 48);
+      Pos := Pos + 1;
+      return Pos;
+   end Img_F64_Prec;
+
+   function Img_F64 (Val : Long_Float; Buf : Long_Integer) return Integer is
+   begin
+      return Img_F64_Prec (Val, 7, Buf);
+   end Img_F64;
+
+   function Img_Fixed (Val : Long_Float; Aft : Integer; Buf : Long_Integer) return Integer is
+      A     : Integer := Aft;
+      Pos   : Integer := 1;
+      X     : Long_Float := Val;
+      Half  : Long_Float := 0.5;
+      Int_P : Long_Integer;
+      Frac  : Long_Float;
+      Tmp   : array (1 .. 32) of Integer;
+      ILen  : Integer := 0;
+      Dig   : Integer;
+   begin
+      if A < 1 then
+         A := 1;
+      elsif A > 15 then
+         A := 15;
+      end if;
+      if X < 0.0 then
+         Ada_Pir_Store_U8 (Buf, 45); -- '-'
+         X := -X;
+      else
+         Ada_Pir_Store_U8 (Buf, 32); -- ' '
+      end if;
+      for K in 1 .. A loop
+         Half := Half * 0.1;
+      end loop;
+      X := X + Half;
+      if X >= 9.0e18 then
+         return Img_F64_Prec (Val, A + 1, Buf);
+      end if;
+      Int_P := Ada_Pir_Fptosi_I64 (Long_Float'Truncation (X));
+      Frac := X - Long_Float (Int_P);
+      if Frac < 0.0 then
+         Frac := 0.0;
+      end if;
+      if Int_P = 0 then
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 48);
+         Pos := Pos + 1;
+      else
+         while Int_P > 0 loop
+            ILen := ILen + 1;
+            Tmp (ILen) := Integer (Int_P mod 10) + 48;
+            Int_P := Int_P / 10;
+         end loop;
+         while ILen > 0 loop
+            Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), Tmp (ILen));
+            Pos := Pos + 1;
+            ILen := ILen - 1;
+         end loop;
+      end if;
+      Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), 46); -- '.'
+      Pos := Pos + 1;
+      for K in 1 .. A loop
+         Frac := Frac * 10.0;
+         Dig := Integer (Long_Float'Truncation (Frac));
+         if Dig < 0 then
+            Dig := 0;
+         elsif Dig > 9 then
+            Dig := 9;
+         end if;
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos), Dig + 48);
+         Pos := Pos + 1;
+         Frac := Frac - Long_Float (Dig);
+      end loop;
+      return Pos;
+   end Img_Fixed;
+
+   function Hex_Digit_Byte (N : Integer) return Integer is
+   begin
+      if N < 10 then
+         return N + 48;
+      end if;
+      return (N - 10) + 65;
+   end Hex_Digit_Byte;
+
+   function Write_C2 (Buf : Long_Integer; A, B : Integer) return Integer is
+   begin
+      Ada_Pir_Store_U8 (Buf, A);
+      Ada_Pir_Store_U8 (Buf + 1, B);
+      return 2;
+   end Write_C2;
+
+   function Write_C3 (Buf : Long_Integer; A, B, C : Integer) return Integer is
+   begin
+      Ada_Pir_Store_U8 (Buf, A);
+      Ada_Pir_Store_U8 (Buf + 1, B);
+      Ada_Pir_Store_U8 (Buf + 2, C);
+      return 3;
+   end Write_C3;
+
+   function Img_Char (C : Integer; Buf : Long_Integer) return Integer is
+   begin
+      case C is
+         when 0   => return Write_C3 (Buf, 78, 85, 76); -- NUL
+         when 1   => return Write_C3 (Buf, 83, 79, 72); -- SOH
+         when 2   => return Write_C3 (Buf, 83, 84, 88); -- STX
+         when 3   => return Write_C3 (Buf, 69, 84, 88); -- ETX
+         when 4   => return Write_C3 (Buf, 69, 79, 84); -- EOT
+         when 5   => return Write_C3 (Buf, 69, 78, 81); -- ENQ
+         when 6   => return Write_C3 (Buf, 65, 67, 75); -- ACK
+         when 7   => return Write_C3 (Buf, 66, 69, 76); -- BEL
+         when 8   => return Write_C2 (Buf, 66, 83);     -- BS
+         when 9   => return Write_C2 (Buf, 72, 84);     -- HT
+         when 10  => return Write_C2 (Buf, 76, 70);     -- LF
+         when 11  => return Write_C2 (Buf, 86, 84);     -- VT
+         when 12  => return Write_C2 (Buf, 70, 70);     -- FF
+         when 13  => return Write_C2 (Buf, 67, 82);     -- CR
+         when 14  => return Write_C2 (Buf, 83, 79);     -- SO
+         when 15  => return Write_C2 (Buf, 83, 73);     -- SI
+         when 16  => return Write_C3 (Buf, 68, 76, 69); -- DLE
+         when 17  => return Write_C3 (Buf, 68, 67, 49); -- DC1
+         when 18  => return Write_C3 (Buf, 68, 67, 50); -- DC2
+         when 19  => return Write_C3 (Buf, 68, 67, 51); -- DC3
+         when 20  => return Write_C3 (Buf, 68, 67, 52); -- DC4
+         when 21  => return Write_C3 (Buf, 78, 65, 75); -- NAK
+         when 22  => return Write_C3 (Buf, 83, 89, 78); -- SYN
+         when 23  => return Write_C3 (Buf, 69, 84, 66); -- ETB
+         when 24  => return Write_C3 (Buf, 67, 65, 78); -- CAN
+         when 25  => return Write_C2 (Buf, 69, 77);     -- EM
+         when 26  => return Write_C3 (Buf, 83, 85, 66); -- SUB
+         when 27  => return Write_C3 (Buf, 69, 83, 67); -- ESC
+         when 28  => return Write_C2 (Buf, 70, 83);     -- FS
+         when 29  => return Write_C2 (Buf, 71, 83);     -- GS
+         when 30  => return Write_C2 (Buf, 82, 83);     -- RS
+         when 31  => return Write_C2 (Buf, 85, 83);     -- US
+         when 127 => return Write_C3 (Buf, 68, 69, 76); -- DEL
+         when 128 .. 159 =>
+            Ada_Pir_Store_U8 (Buf, 72);     -- 'H'
+            Ada_Pir_Store_U8 (Buf + 1, 69); -- 'E'
+            Ada_Pir_Store_U8 (Buf + 2, 88); -- 'X'
+            Ada_Pir_Store_U8 (Buf + 3, 95); -- '_'
+            Ada_Pir_Store_U8 (Buf + 4, Hex_Digit_Byte (C / 16));
+            Ada_Pir_Store_U8 (Buf + 5, Hex_Digit_Byte (C mod 16));
+            return 6;
+         when others =>
+            Ada_Pir_Store_U8 (Buf, 39);
+            Ada_Pir_Store_U8 (Buf + 1, C);
+            Ada_Pir_Store_U8 (Buf + 2, 39);
+            return 3;
+      end case;
+   end Img_Char;
+
+   function Upper_Byte (C : Integer) return Integer is
+   begin
+      if C >= 97 and then C <= 122 then
+         return C - 32;
+      end if;
+      return C;
+   end Upper_Byte;
+
+   function Hex_Val (C : Integer) return Integer is
+      U : constant Integer := Upper_Byte (C);
+   begin
+      if U >= 48 and then U <= 57 then
+         return U - 48;
+      elsif U >= 65 and then U <= 70 then
+         return U - 65 + 10;
+      end if;
+      return -1;
+   end Hex_Val;
+
+   function Val_Char (Ptr_A : Long_Integer; Len : Integer) return Integer is
+      Lo : Integer := 0;
+      Hi : Integer := Len - 1;
+      N  : Integer;
+      C0, C1, C2 : Integer;
+      H1, H2 : Integer;
+   begin
+      while Lo <= Hi and then Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo)) = 32 loop
+         Lo := Lo + 1;
+      end loop;
+      while Hi >= Lo and then Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Hi)) = 32 loop
+         Hi := Hi - 1;
+      end loop;
+      N := Hi - Lo + 1;
+      if N <= 0 then
+         Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+      end if;
+      if N = 3 then
+         C0 := Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo));
+         C1 := Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 1));
+         C2 := Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 2));
+         if C0 = 39 and then C2 = 39 then
+            if (C1 >= 32 and then C1 <= 126) or else (C1 >= 160 and then C1 <= 255) then
+               return C1;
+            end if;
+            Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+         end if;
+         C0 := Upper_Byte (C0);
+         C1 := Upper_Byte (C1);
+         C2 := Upper_Byte (C2);
+         if    C0 = 78 and then C1 = 85 and then C2 = 76 then return 0;   -- NUL
+         elsif C0 = 83 and then C1 = 79 and then C2 = 72 then return 1;   -- SOH
+         elsif C0 = 83 and then C1 = 84 and then C2 = 88 then return 2;   -- STX
+         elsif C0 = 69 and then C1 = 84 and then C2 = 88 then return 3;   -- ETX
+         elsif C0 = 69 and then C1 = 79 and then C2 = 84 then return 4;   -- EOT
+         elsif C0 = 69 and then C1 = 78 and then C2 = 81 then return 5;   -- ENQ
+         elsif C0 = 65 and then C1 = 67 and then C2 = 75 then return 6;   -- ACK
+         elsif C0 = 66 and then C1 = 69 and then C2 = 76 then return 7;   -- BEL
+         elsif C0 = 68 and then C1 = 76 and then C2 = 69 then return 16;  -- DLE
+         elsif C0 = 68 and then C1 = 67 and then C2 = 49 then return 17;  -- DC1
+         elsif C0 = 68 and then C1 = 67 and then C2 = 50 then return 18;  -- DC2
+         elsif C0 = 68 and then C1 = 67 and then C2 = 51 then return 19;  -- DC3
+         elsif C0 = 68 and then C1 = 67 and then C2 = 52 then return 20;  -- DC4
+         elsif C0 = 78 and then C1 = 65 and then C2 = 75 then return 21;  -- NAK
+         elsif C0 = 83 and then C1 = 89 and then C2 = 78 then return 22;  -- SYN
+         elsif C0 = 69 and then C1 = 84 and then C2 = 66 then return 23;  -- ETB
+         elsif C0 = 67 and then C1 = 65 and then C2 = 78 then return 24;  -- CAN
+         elsif C0 = 83 and then C1 = 85 and then C2 = 66 then return 26;  -- SUB
+         elsif C0 = 69 and then C1 = 83 and then C2 = 67 then return 27;  -- ESC
+         elsif C0 = 68 and then C1 = 69 and then C2 = 76 then return 127; -- DEL
+         end if;
+      elsif N = 2 then
+         C0 := Upper_Byte (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo)));
+         C1 := Upper_Byte (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 1)));
+         if    C0 = 66 and then C1 = 83 then return 8;  -- BS
+         elsif C0 = 72 and then C1 = 84 then return 9;  -- HT
+         elsif C0 = 76 and then C1 = 70 then return 10; -- LF
+         elsif C0 = 86 and then C1 = 84 then return 11; -- VT
+         elsif C0 = 70 and then C1 = 70 then return 12; -- FF
+         elsif C0 = 67 and then C1 = 82 then return 13; -- CR
+         elsif C0 = 83 and then C1 = 79 then return 14; -- SO
+         elsif C0 = 83 and then C1 = 73 then return 15; -- SI
+         elsif C0 = 69 and then C1 = 77 then return 25; -- EM
+         elsif C0 = 70 and then C1 = 83 then return 28; -- FS
+         elsif C0 = 71 and then C1 = 83 then return 29; -- GS
+         elsif C0 = 82 and then C1 = 83 then return 30; -- RS
+         elsif C0 = 85 and then C1 = 83 then return 31; -- US
+         end if;
+      elsif N = 6 then
+         if Upper_Byte (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo))) = 72
+           and then Upper_Byte (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 1))) = 69
+           and then Upper_Byte (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 2))) = 88
+           and then Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 3)) = 95
+         then
+            H1 := Hex_Val (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 4)));
+            H2 := Hex_Val (Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + 5)));
+            if H1 >= 8 and then H1 <= 9 and then H2 >= 0 and then H2 <= 15 then
+               return H1 * 16 + H2;
+            end if;
+         end if;
+      end if;
+      Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+      return 0;
+   end Val_Char;
+
+   function Val_I64 (Ptr_A : Long_Integer; Len : Integer) return Long_Integer is
+      I          : Integer := 0;
+      Neg        : Boolean := False;
+      Limit      : Long_Integer;
+      Acc        : Long_Integer := 0;
+      Base       : Long_Integer := 10;
+      Delim      : Integer := 0;
+      Ch         : Integer;
+      D          : Integer;
+      Got        : Boolean := False;
+      Prev_Under : Boolean := False;
+      Exp        : Integer := 0;
+      Got_Exp    : Boolean := False;
+   begin
+      while I < Len and then Ada_Pir_Load_U8 (Ptr_A + Long_Integer (I)) = 32 loop
+         I := I + 1;
+      end loop;
+      if I < Len then
+         Ch := Ada_Pir_Load_U8 (Ptr_A + Long_Integer (I));
+         if Ch = 45 then
+            Neg := True;
+            I := I + 1;
+         elsif Ch = 43 then
+            I := I + 1;
+         end if;
+      end if;
+      if Neg then
+         Limit := (-Long_Integer (MAX_I64)) - 1;
+      else
+         Limit := -Long_Integer (MAX_I64);
+      end if;
+      -- Parse initial decimal digits (either full integer or base of based literal)
+      while I < Len loop
+         Ch := Ada_Pir_Load_U8 (Ptr_A + Long_Integer (I));
+         if Ch >= 48 and then Ch <= 57 then
+            D := Ch - 48;
+            if Acc < (Limit + Long_Integer (D)) / 10 then
+               Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+            end if;
+            Acc := Acc * 10 - Long_Integer (D);
+            Got := True;
+            Prev_Under := False;
+         elsif Ch = 95 then
+            if not Got or else Prev_Under then
+               Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+            end if;
+            Prev_Under := True;
+         else
+            exit;
+         end if;
+         I := I + 1;
+      end loop;
+      if not Got or else Prev_Under then
+         Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+      end if;
+      -- Check for based literal: B#digits# or B:digits:
+      if I < Len then
+         Ch := Ada_Pir_Load_U8 (Ptr_A + Long_Integer (I));
+         if Ch = 35 or else Ch = 58 then
+            Delim := Ch;
+            Base := -Acc;
+            if Base < 2 or else Base > 16 then
+               Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+            end if;
+            I := I + 1;
+            Acc := 0;
+            Got := False;
+            Prev_Under := False;
+            while I < Len loop
+               Ch := Ada_Pir_Load_U8 (Ptr_A + Long_Integer (I));
+               if Ch = Delim then
+                  exit;
+               elsif Ch = 95 then
+                  if not Got or else Prev_Under then
+                     Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+                  end if;
+                  Prev_Under := True;
+               else
+                  D := Hex_Val (Ch);
+                  if D < 0 or else Long_Integer (D) >= Base then
+                     Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+                  end if;
+                  if Acc < (Limit + Long_Integer (D)) / Base then
+                     Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+                  end if;
+                  Acc := Acc * Base - Long_Integer (D);
+                  Got := True;
+                  Prev_Under := False;
+               end if;
+               I := I + 1;
+            end loop;
+            if not Got or else Prev_Under or else I >= Len or else Ada_Pir_Load_U8 (Ptr_A + Long_Integer (I)) /= Delim then
+               Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+            end if;
+            I := I + 1;
+         end if;
+      end if;
+      -- Optional positive integer exponent: E[+]digits
+      if I < Len then
+         Ch := Ada_Pir_Load_U8 (Ptr_A + Long_Integer (I));
+         if Ch = 69 or else Ch = 101 then
+            I := I + 1;
+            if I < Len and then Ada_Pir_Load_U8 (Ptr_A + Long_Integer (I)) = 43 then
+               I := I + 1;
+            end if;
+            Prev_Under := False;
+            while I < Len loop
+               Ch := Ada_Pir_Load_U8 (Ptr_A + Long_Integer (I));
+               if Ch >= 48 and then Ch <= 57 then
+                  Got_Exp := True;
+                  Prev_Under := False;
+                  if Exp < 1000 then
+                     Exp := Exp * 10 + (Ch - 48);
+                  end if;
+               elsif Ch = 95 then
+                  if not Got_Exp or else Prev_Under then
+                     Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+                  end if;
+                  Prev_Under := True;
+               else
+                  exit;
+               end if;
+               I := I + 1;
+            end loop;
+            if not Got_Exp or else Prev_Under then
+               Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+            end if;
+            if Acc /= 0 then
+               if Exp > 64 then
+                  Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+               end if;
+               for K in 1 .. Exp loop
+                  if Acc < Limit / Base then
+                     Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+                  end if;
+                  Acc := Acc * Base;
+               end loop;
+            end if;
+         end if;
+      end if;
+      -- Skip trailing spaces; reject any trailing junk
+      while I < Len and then Ada_Pir_Load_U8 (Ptr_A + Long_Integer (I)) = 32 loop
+         I := I + 1;
+      end loop;
+      if I < Len then
+         Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+      end if;
+      if Neg then
+         return Acc;
+      end if;
+      return -Acc;
+   end Val_I64;
+
+   function Val_F64 (Ptr_A : Long_Integer; Len : Integer) return Long_Float is
+      I          : Integer := 0;
+      Neg        : Boolean := False;
+      Res        : Long_Float := 0.0;
+      Scale      : Long_Float := 0.1;
+      In_Fr      : Boolean := False;
+      Got        : Boolean := False;
+      Got_Fr     : Boolean := False;
+      Prev_Under : Boolean := False;
+      Exp        : Integer := 0;
+      ENeg       : Boolean := False;
+      Got_Exp    : Boolean := False;
+      Ch         : Integer;
+   begin
+      while I < Len and then Ada_Pir_Load_U8 (Ptr_A + Long_Integer (I)) = 32 loop
+         I := I + 1;
+      end loop;
+      if I < Len then
+         Ch := Ada_Pir_Load_U8 (Ptr_A + Long_Integer (I));
+         if Ch = 45 then
+            Neg := True;
+            I := I + 1;
+         elsif Ch = 43 then
+            I := I + 1;
+         end if;
+      end if;
+      while I < Len loop
+         Ch := Ada_Pir_Load_U8 (Ptr_A + Long_Integer (I));
+         if Ch >= 48 and then Ch <= 57 then
+            Got := True;
+            Prev_Under := False;
+            if not In_Fr then
+               Res := Res * 10.0 + Long_Float (Ch - 48);
+            else
+               Got_Fr := True;
+               Res := Res + Long_Float (Ch - 48) * Scale;
+               Scale := Scale * 0.1;
+            end if;
+         elsif Ch = 46 and then not In_Fr then
+            if Prev_Under then
+               Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+            end if;
+            In_Fr := True;
+            Prev_Under := False;
+         elsif Ch = 95 then
+            if (not In_Fr and then not Got) or else (In_Fr and then not Got_Fr) or else Prev_Under then
+               Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+            end if;
+            Prev_Under := True;
+         elsif Ch = 69 or else Ch = 101 then
+            if not Got or else Prev_Under then
+               Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+            end if;
+            I := I + 1;
+            if I < Len then
+               Ch := Ada_Pir_Load_U8 (Ptr_A + Long_Integer (I));
+               if Ch = 45 then
+                  ENeg := True;
+                  I := I + 1;
+               elsif Ch = 43 then
+                  I := I + 1;
+               end if;
+            end if;
+            Prev_Under := False;
+            while I < Len loop
+               Ch := Ada_Pir_Load_U8 (Ptr_A + Long_Integer (I));
+               if Ch >= 48 and then Ch <= 57 then
+                  Got_Exp := True;
+                  Prev_Under := False;
+                  if Exp < 10000 then
+                     Exp := Exp * 10 + (Ch - 48);
+                  end if;
+               elsif Ch = 95 then
+                  if not Got_Exp or else Prev_Under then
+                     Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+                  end if;
+                  Prev_Under := True;
+               elsif Ch = 32 then
+                  exit;
+               else
+                  Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+               end if;
+               I := I + 1;
+            end loop;
+            if not Got_Exp or else Prev_Under then
+               Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+            end if;
+            exit;
+         elsif Ch = 32 then
+            exit;
+         else
+            Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+         end if;
+         I := I + 1;
+      end loop;
+      while I < Len and then Ada_Pir_Load_U8 (Ptr_A + Long_Integer (I)) = 32 loop
+         I := I + 1;
+      end loop;
+      if not Got or else Prev_Under or else I < Len then
+         Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+      end if;
+      if ENeg then
+         Exp := -Exp;
+      end if;
+      if Exp /= 0 then
+         Res := Res * Fpow_F64 (10.0, Exp);
+      end if;
+      if Neg then
+         Res := -Res;
+      end if;
+      return Res;
+   end Val_F64;
+
+   function Val_Enum (Ptr_A : Long_Integer; Len : Integer; Tbl : Long_Integer; Cnt : Integer) return Integer is
+      Lo : Integer := 0;
+      Hi : Integer := Len - 1;
+      N  : Integer;
+      Ep : Long_Integer;
+      EL : Integer;
+      Eq : Boolean;
+      C1, C2 : Integer;
+   begin
+      while Lo <= Hi and then Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo)) = 32 loop
+         Lo := Lo + 1;
+      end loop;
+      while Hi >= Lo and then Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Hi)) = 32 loop
+         Hi := Hi - 1;
+      end loop;
+      N := Hi - Lo + 1;
+      for K in 0 .. Cnt - 1 loop
+         Ep := Ada_Pir_Load_I64 (Tbl + Long_Integer (K) * 8);
+         EL := Cstr_Len (Ep);
+         if EL = N then
+            Eq := True;
+            for J in 0 .. N - 1 loop
+               C1 := Ada_Pir_Load_U8 (Ptr_A + Long_Integer (Lo + J));
+               C2 := Ada_Pir_Load_U8 (Ep + Long_Integer (J));
+               if Upper_Byte (C1) /= Upper_Byte (C2) then
+                  Eq := False;
+                  exit;
+               end if;
+            end loop;
+            if Eq then
+               return K;
+            end if;
+         end if;
+      end loop;
+      Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+      return 0;
+   end Val_Enum;
+
+   -- =========================================================================
+   -- Exponentiation & Rounding
+   -- =========================================================================
+
+   function Mul_Checked_I64 (A : Long_Integer; B : Long_Integer) return Long_Integer is
+      Min_V : constant Long_Integer := (-Long_Integer (MAX_I64)) - 1;
+      UA    : Long_Integer;
+      UB    : Long_Integer;
+   begin
+      if A = 0 or else B = 0 then
+         return 0;
+      end if;
+      if A = 1 then
+         return B;
+      end if;
+      if B = 1 then
+         return A;
+      end if;
+      if A = -1 then
+         if B = Min_V then
+            Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+         end if;
+         return -B;
+      end if;
+      if B = -1 then
+         if A = Min_V then
+            Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+         end if;
+         return -A;
+      end if;
+      if A = Min_V or else B = Min_V then
+         Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+      end if;
+      if (A > 0 and then B > 0) or else (A < 0 and then B < 0) then
+         if A < 0 then UA := -A; else UA := A; end if;
+         if B < 0 then UB := -B; else UB := B; end if;
+         if UA > Long_Integer (MAX_I64) / UB then
+            Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+         end if;
+      else
+         if A > 0 then
+            if A > Min_V / B then
+               Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+            end if;
+         else
+            if B > Min_V / A then
+               Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+            end if;
+         end if;
+      end if;
+      return A * B;
+   end Mul_Checked_I64;
+
+   function Ipow_I64 (Base : Long_Integer; Exp : Integer; Checked : Integer) return Long_Integer is
+      E   : Integer := Exp;
+      B   : Long_Integer := Base;
+      Res : Long_Integer := 1;
+   begin
+      if E < 0 then
+         Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+      end if;
+      while E > 0 loop
+         if (E mod 2) /= 0 then
+            if Checked /= 0 then
+               Res := Mul_Checked_I64 (Res, B);
+            else
+               Res := Res * B;
+            end if;
+         end if;
+         E := E / 2;
+         if E > 0 then
+            if Checked /= 0 then
+               B := Mul_Checked_I64 (B, B);
+            else
+               B := B * B;
+            end if;
+         end if;
+      end loop;
+      return Res;
+   end Ipow_I64;
+
+   function Mul_Mod_U64 (X : U64; Y : U64; M : U64) return U64 is
+      Acc : U64 := 0;
+      A   : U64 := X mod M;
+      B2  : U64 := Y mod M;
+   begin
+      if M <= 3_000_000_000 then
+         return (A * B2) mod M;
+      end if;
+      while B2 > 0 loop
+         if (B2 mod 2) /= 0 then
+            if Acc >= M - A then
+               Acc := Acc - (M - A);
+            else
+               Acc := Acc + A;
+            end if;
+         end if;
+         if A >= M - A then
+            A := A - (M - A);
+         else
+            A := A + A;
+         end if;
+         B2 := B2 / 2;
+      end loop;
+      return Acc;
+   end Mul_Mod_U64;
+
+   function Mpow_U64 (Base : Long_Integer; Exp : Integer; Modulus : Long_Integer) return Long_Integer is
+      E   : Integer := Exp;
+      B   : U64;
+      M   : U64;
+      Res : U64 := 1;
+   begin
+      if E < 0 then
+         Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+      end if;
+      if Modulus = 1 then
+         return 0;
+      end if;
+      if Modulus = 0 then
+         -- Modulus = 2**64 (wrapping binary exponentiation)
+         B := I64_To_U64 (Base);
+         while E > 0 loop
+            if (E mod 2) /= 0 then
+               Res := Res * B;
+            end if;
+            E := E / 2;
+            if E > 0 then
+               B := B * B;
+            end if;
+         end loop;
+         return U64_To_I64 (Res);
+      end if;
+      M := I64_To_U64 (Modulus);
+      B := I64_To_U64 (Base) mod M;
+      Res := 1 mod M;
+      while E > 0 loop
+         if (E mod 2) /= 0 then
+            Res := Mul_Mod_U64 (Res, B, M);
+         end if;
+         E := E / 2;
+         if E > 0 then
+            B := Mul_Mod_U64 (B, B, M);
+         end if;
+      end loop;
+      return U64_To_I64 (Res);
+   end Mpow_U64;
+
+   function Fpow_F64 (Base : Long_Float; Exp : Integer) return Long_Float is
+      Neg : constant Boolean := Exp < 0;
+      E   : Integer := Exp;
+      B   : Long_Float := Base;
+      Res : Long_Float := 1.0;
+   begin
+      if Neg then
+         E := -Exp;
+      end if;
+      while E > 0 loop
+         if (E mod 2) /= 0 then
+            Res := Res * B;
+         end if;
+         E := E / 2;
+         if E > 0 then
+            B := B * B;
+         end if;
+      end loop;
+      if Neg then
+         return 1.0 / Res;
+      end if;
+      return Res;
+   end Fpow_F64;
+
+   function F64_To_I64_Round (X : Long_Float; Lo : Long_Integer; Hi : Long_Integer; Chk : Integer) return Long_Integer is
+      V : Long_Integer;
+   begin
+      if X >= 0.0 then
+         V := Ada_Pir_Fptosi_I64 (Long_Float'Truncation (X + 0.5));
+      else
+         V := Ada_Pir_Fptosi_I64 (Long_Float'Truncation (X - 0.5));
+      end if;
+      if Chk /= 0 and then (V < Lo or else V > Hi) then
+         Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+      end if;
+      return V;
+   end F64_To_I64_Round;
+
+   -- =========================================================================
+   -- Calendar & Real_Time
+   -- =========================================================================
+
+   function Clock_Ns return Long_Integer is
+   begin
+      return Pir_Os_Clock_Wall_Ns + ADA_TO_UNIX_DAYS * NS_PER_DAY;
+   end Clock_Ns;
+
+   function Mono_Clock_Ns return Long_Integer is
+   begin
+      return Pir_Os_Clock_Mono_Ns;
+   end Mono_Clock_Ns;
+
+   function Cal_Time_Of (Year, Month, Day : Integer; Sec_Ns : Long_Integer) return Long_Integer is
+      Days : Long_Integer := 0;
+   begin
+      if Year < 1901 or else Year > 2099 or else Month < 1 or else Month > 12
+        or else Day < 1 or else Day > Days_In_Month (Year, Month)
+        or else Sec_Ns < 0 or else Sec_Ns > NS_PER_DAY
+      then
+         Ada_Pir_Raise_Id (EXC_TIME_ERROR);
+      end if;
+      for Y in 1901 .. Year - 1 loop
+         if Is_Leap (Y) then
+            Days := Days + 366;
+         else
+            Days := Days + 365;
+         end if;
+      end loop;
+      for M in 1 .. Month - 1 loop
+         Days := Days + Long_Integer (Days_In_Month (Year, M));
+      end loop;
+      Days := Days + Long_Integer (Day - 1);
+      return Days * NS_PER_DAY + Sec_Ns;
+   end Cal_Time_Of;
+
+   procedure Cal_Split (Date_Ns : Long_Integer; Y_Out, M_Out, D_Out, S_Out : Long_Integer) is
+      Days : Long_Integer := Date_Ns / NS_PER_DAY;
+      Sec  : Long_Integer := Date_Ns rem NS_PER_DAY;
+      Y    : Integer := 1901;
+      M    : Integer := 1;
+      YD   : Long_Integer;
+      MD   : Long_Integer;
+   begin
+      if Sec < 0 then
+         Sec := Sec + NS_PER_DAY;
+         Days := Days - 1;
+      end if;
+      while Y < 2099 loop
+         if Is_Leap (Y) then
+            YD := 366;
+         else
+            YD := 365;
+         end if;
+         exit when Days < YD;
+         Days := Days - YD;
+         Y := Y + 1;
+      end loop;
+      while M < 12 loop
+         MD := Long_Integer (Days_In_Month (Y, M));
+         exit when Days < MD;
+         Days := Days - MD;
+         M := M + 1;
+      end loop;
+      Ada_Pir_Store_I32 (Y_Out, Y);
+      Ada_Pir_Store_I32 (M_Out, M);
+      Ada_Pir_Store_I32 (D_Out, Integer (Days) + 1);
+      Ada_Pir_Store_I64 (S_Out, Sec);
+   end Cal_Split;
+
+   -- =========================================================================
+   -- Ada.Finalization Scope & Collection Chains (RM 7.6.1)
+   --
+   -- Each Fin_Enter allocates an independent 24-byte Fin_List header:
+   --   offset 0:  next_list (ptr)
+   --   offset 8:  prev_list (ptr)
+   --   offset 16: head_node (ptr) -> LIFO chain of { next(0), obj(8), fn(16) }
+   -- Active Fin_Lists are doubly-linked from TLS_FIN_HEAD so Fin_Unregister
+   -- can unlink freed heap objects from any collection, while Fin_Leave ONLY
+   -- finalizes nodes belonging to its own Scope_Mark list!
+   -- =========================================================================
+
+   function Fin_Enter return Long_Integer is
+      Lst  : constant Long_Integer := Alloc (24);
+      Head : constant Long_Integer := Ada_Pir_Tls_Get (TLS_FIN_HEAD);
+   begin
+      Ada_Pir_Store_I64 (Lst, Head);
+      Ada_Pir_Store_I64 (Lst + 8, 0);
+      Ada_Pir_Store_I64 (Lst + 16, 0);
+      if Head /= 0 then
+         Ada_Pir_Store_I64 (Head + 8, Lst);
+      end if;
+      Ada_Pir_Tls_Set (TLS_FIN_HEAD, Lst);
+      return Lst;
+   end Fin_Enter;
+
+   procedure Fin_Register (Scope_Mark : Long_Integer; Obj_Ptr : Long_Integer; Fin_Fn : Long_Integer) is
+      Node : Long_Integer;
+      Lst  : Long_Integer := Scope_Mark;
+      Head : Long_Integer;
+   begin
+      if Obj_Ptr = 0 or else Fin_Fn = 0 then
+         return;
+      end if;
+      if Lst = 0 then
+         Lst := Ada_Pir_Tls_Get (TLS_FIN_HEAD);
+      end if;
+      if Lst = 0 then
+         return;
+      end if;
+      Head := Ada_Pir_Load_I64 (Lst + 16);
+      Node := Alloc (24);
+      Ada_Pir_Store_I64 (Node, Head);
+      Ada_Pir_Store_I64 (Node + 8, Obj_Ptr);
+      Ada_Pir_Store_I64 (Node + 16, Fin_Fn);
+      Ada_Pir_Store_I64 (Lst + 16, Node);
+   end Fin_Register;
+
+   procedure Fin_Unregister (Obj_Ptr : Long_Integer) is
+      Lst  : Long_Integer := Ada_Pir_Tls_Get (TLS_FIN_HEAD);
+      Prev : Long_Integer;
+      Cur  : Long_Integer;
+      Nxt  : Long_Integer;
+   begin
+      if Obj_Ptr = 0 then
+         return;
+      end if;
+      while Lst /= 0 loop
+         Prev := 0;
+         Cur  := Ada_Pir_Load_I64 (Lst + 16);
+         while Cur /= 0 loop
+            Nxt := Ada_Pir_Load_I64 (Cur);
+            if Ada_Pir_Load_I64 (Cur + 8) = Obj_Ptr then
+               if Prev = 0 then
+                  Ada_Pir_Store_I64 (Lst + 16, Nxt);
+               else
+                  Ada_Pir_Store_I64 (Prev, Nxt);
+               end if;
+               Free (Cur);
+            else
+               Prev := Cur;
+            end if;
+            Cur := Nxt;
+         end loop;
+         Lst := Ada_Pir_Load_I64 (Lst);
+      end loop;
+   end Fin_Unregister;
+
+   procedure Fin_Leave (Scope_Mark : Long_Integer) is
+      Cur   : Long_Integer;
+      Nxt   : Long_Integer;
+      Obj   : Long_Integer;
+      Fn    : Long_Integer;
+      PrevL : Long_Integer;
+      NextL : Long_Integer;
+   begin
+      if Scope_Mark = 0 then
+         return;
+      end if;
+      Cur := Ada_Pir_Load_I64 (Scope_Mark + 16);
+      while Cur /= 0 loop
+         Nxt := Ada_Pir_Load_I64 (Cur);
+         Obj := Ada_Pir_Load_I64 (Cur + 8);
+         Fn  := Ada_Pir_Load_I64 (Cur + 16);
+         Ada_Pir_Store_I64 (Scope_Mark + 16, Nxt);
+         Free (Cur);
+         Ada_Pir_Call_Finalizer (Fn, Obj);
+         Cur := Ada_Pir_Load_I64 (Scope_Mark + 16);
+      end loop;
+      NextL := Ada_Pir_Load_I64 (Scope_Mark);
+      PrevL := Ada_Pir_Load_I64 (Scope_Mark + 8);
+      if PrevL /= 0 then
+         Ada_Pir_Store_I64 (PrevL, NextL);
+      elsif Ada_Pir_Tls_Get (TLS_FIN_HEAD) = Scope_Mark then
+         Ada_Pir_Tls_Set (TLS_FIN_HEAD, NextL);
+      end if;
+      if NextL /= 0 then
+         Ada_Pir_Store_I64 (NextL + 8, PrevL);
+      end if;
+      Free (Scope_Mark);
+   end Fin_Leave;
+
+   -- =========================================================================
+   -- Ada.Exceptions Information Formatting
+   -- =========================================================================
+
+   function Exc_Info (Occ : Long_Integer; Buf : Long_Integer) return Integer is
+      Id      : Long_Integer;
+      NLen    : Integer;
+      Msg_Len : Integer;
+      Pos     : Integer := 0;
+   begin
+      if Occ = 0 or else Buf = 0 then
+         return 0;
+      end if;
+      Id := Ada_Pir_Load_I64 (Occ);
+      if Id = 0 then
+         return 0;
+      end if;
+      -- "Exception name: " (16 bytes)
+      Ada_Pir_Store_U8 (Buf + 0,  69);  -- E
+      Ada_Pir_Store_U8 (Buf + 1,  120); -- x
+      Ada_Pir_Store_U8 (Buf + 2,  99);  -- c
+      Ada_Pir_Store_U8 (Buf + 3,  101); -- e
+      Ada_Pir_Store_U8 (Buf + 4,  112); -- p
+      Ada_Pir_Store_U8 (Buf + 5,  116); -- t
+      Ada_Pir_Store_U8 (Buf + 6,  105); -- i
+      Ada_Pir_Store_U8 (Buf + 7,  111); -- o
+      Ada_Pir_Store_U8 (Buf + 8,  110); -- n
+      Ada_Pir_Store_U8 (Buf + 9,  32);  -- ' '
+      Ada_Pir_Store_U8 (Buf + 10, 110); -- n
+      Ada_Pir_Store_U8 (Buf + 11, 97);  -- a
+      Ada_Pir_Store_U8 (Buf + 12, 109); -- m
+      Ada_Pir_Store_U8 (Buf + 13, 101); -- e
+      Ada_Pir_Store_U8 (Buf + 14, 58);  -- :
+      Ada_Pir_Store_U8 (Buf + 15, 32);  -- ' '
+      Pos := 16;
+      NLen := Cstr_Len (Id);
+      if NLen > 0 then
+         Ada_Pir_Memcpy (Buf + Long_Integer (Pos), Id, Long_Integer (NLen));
+         Pos := Pos + NLen;
+      end if;
+      Msg_Len := Ada_Pir_Load_I32 (Occ + 8);
+      if Msg_Len > 255 then
+         Msg_Len := 255;
+      end if;
+      if Msg_Len > 0 then
+         -- LF & "Message: " (10 bytes)
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos + 0), 10);  -- LF
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos + 1), 77);  -- M
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos + 2), 101); -- e
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos + 3), 115); -- s
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos + 4), 115); -- s
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos + 5), 97);  -- a
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos + 6), 103); -- g
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos + 7), 101); -- e
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos + 8), 58);  -- :
+         Ada_Pir_Store_U8 (Buf + Long_Integer (Pos + 9), 32);  -- ' '
+         Pos := Pos + 10;
+         Ada_Pir_Memcpy (Buf + Long_Integer (Pos), Occ + 16, Long_Integer (Msg_Len));
+         Pos := Pos + Msg_Len;
+      end if;
+      return Pos;
+   end Exc_Info;
+
+   -- =========================================================================
+   -- Ada.Numerics Random Number Generator (xorshift64*)
+   -- =========================================================================
+
+   procedure Rand_Reset (Gen : Long_Integer; Seed : Integer; Has_Seed : Integer) is
+      S : U64;
+   begin
+      if Gen = 0 then
+         return;
+      end if;
+      if Has_Seed /= 0 then
+         S := I64_To_U64 (Long_Integer (Seed));
+         S := (S + 11400714819323198485) * 6364136223846793005 + 1442695040888963407;
+      else
+         Rand_Nonce := Rand_Nonce + 1;
+         S := I64_To_U64 (Pir_Os_Clock_Mono_Ns) xor (I64_To_U64 (Rand_Nonce) * 6364136223846793005 + 1442695040888963407);
+      end if;
+      if S = 0 then
+         S := 88172645463325252;
+      end if;
+      Ada_Pir_Store_I64 (Gen, U64_To_I64 (S));
+   end Rand_Reset;
+
+   function Rand_Next_U64 (Gen : Long_Integer) return Long_Integer is
+      X : U64 := 88172645463325252;
+   begin
+      if Gen /= 0 then
+         X := I64_To_U64 (Ada_Pir_Load_I64 (Gen));
+         if X = 0 then
+            X := 88172645463325252;
+         end if;
+      end if;
+      X := X xor (X * 8192);
+      X := X xor (X / 131072);
+      X := X xor (X * 32);
+      if Gen /= 0 then
+         Ada_Pir_Store_I64 (Gen, U64_To_I64 (X));
+      end if;
+      return U64_To_I64 (X * 2685821657736338717);
+   end Rand_Next_U64;
+
+   function Rand_Next_F64 (Gen : Long_Integer) return Long_Float is
+      U     : constant U64 := I64_To_U64 (Rand_Next_U64 (Gen));
+      Top53 : constant Long_Integer := Long_Integer (U / 2048);
+   begin
+      return Long_Float (Top53) / 9007199254740992.0;
+   end Rand_Next_F64;
+
+   -- =========================================================================
+   -- Ada.Tags External Tag Registry (RM 3.9)
+   -- =========================================================================
+
+   procedure Tag_Register (Tag_Ptr : Long_Integer) is
+   begin
+      if Tag_Ptr = 0 then
+         return;
+      end if;
+      for I in 1 .. Reg_Count loop
+         if Reg_Tags (I) = Tag_Ptr then
+            return;
+         end if;
+      end loop;
+      if Reg_Count < Max_Tags then
+         Reg_Count := Reg_Count + 1;
+         Reg_Tags (Reg_Count) := Tag_Ptr;
+      end if;
+   end Tag_Register;
+
+   function Tag_Lookup_External (Ext_Ptr : Long_Integer; Ext_Len : Integer) return Long_Integer is
+      TP  : Long_Integer;
+      EP  : Long_Integer;
+      EL  : Integer;
+      Eq  : Boolean;
+   begin
+      for I in 1 .. Reg_Count loop
+         TP := Reg_Tags (I);
+         EP := Ada_Pir_Load_I64 (TP); -- offset 0 of @AdaTagRec = external_tag C string
+         EL := Cstr_Len (EP);
+         if EL = Ext_Len then
+            Eq := True;
+            for J in 0 .. Ext_Len - 1 loop
+               if Ada_Pir_Load_U8 (Ext_Ptr + Long_Integer (J)) /= Ada_Pir_Load_U8 (EP + Long_Integer (J)) then
+                  Eq := False;
+                  exit;
+               end if;
+            end loop;
+            if Eq then
+               return TP;
+            end if;
+         end if;
+      end loop;
+      Ada_Pir_Raise_Id (EXC_TAG_ERROR);
+      return 0;
+   end Tag_Lookup_External;
+
+   -- =========================================================================
+   -- Ada.Command_Line
+   -- =========================================================================
+
+   -- Accessed via PIR globals @__ada_argc / @__ada_argv
+   Argc_Global : Integer;
+   pragma Import (C, Argc_Global, "__ada_argc");
+
+   Argv_Global : Long_Integer;
+   pragma Import (C, Argv_Global, "__ada_argv");
+
+   function Cmd_Arg_Count return Integer is
+   begin
+      if Argc_Global <= 1 then
+         return 0;
+      end if;
+      return Argc_Global - 1;
+   end Cmd_Arg_Count;
+
+   function Cmd_Arg_Ptr (Idx : Integer) return Long_Integer is
+   begin
+      if Idx < 0 or else Idx >= Argc_Global or else Argv_Global = 0 then
+         Ada_Pir_Raise_Id (EXC_CONSTRAINT_ERROR);
+      end if;
+      return Ada_Pir_Load_I64 (Argv_Global + Long_Integer (Idx) * 8);
+   end Cmd_Arg_Ptr;
+
+   procedure Cmd_Set_Exit_Status (Code : Integer) is
+   begin
+      Exit_Code := Code;
+   end Cmd_Set_Exit_Status;
+
+   function Cmd_Get_Exit_Status return Integer is
+   begin
+      return Exit_Code;
+   end Cmd_Get_Exit_Status;
+
+end Ada95_Rt_Core;

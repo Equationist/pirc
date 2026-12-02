@@ -1,0 +1,5340 @@
+-- Copyright (c) 2026 Ummon Karpe
+-- SPDX-License-Identifier: BSD-3-Clause
+--
+-- Ada 95 (ISO/IEC 8652:1995) type system: classification, subtypes,
+-- derived/tagged types, class-wide T'Class, primitive dispatch tables,
+-- abstract rules, controlled types, freezing (RM 13.14), conformance
+-- (RM 6.3.1), accessibility levels (RM 3.10.2), predefined operators
+-- (RM 4.5), and static scalar bounds (RM 4.9).
+
+with Ada.Containers.Vectors;
+with Asis;
+with A95_Univ;
+with A95_Sem.Scopes;
+with A95_Sem.Exprs;
+
+package body A95_Sem.Types is
+
+   use Asis;
+   use A95_Univ;
+
+   Max_Walk : constant Positive := 64;
+
+   -- =========================================================================
+   -- Internal Helpers: Name, AST Resolution & Unwinding
+   -- =========================================================================
+
+   function Same_Ident (A, B : Name_Id) return Boolean is
+   begin
+      if A = Nil_Name_Id or else B = Nil_Name_Id then
+         return False;
+      end if;
+      if A = B then
+         return True;
+      end if;
+      return To_Lower (Name_Text (A)) = To_Lower (Name_Text (B));
+   end Same_Ident;
+
+   function Decl_Name_Id (Decl : Node_Id) return Name_Id is
+      Def : Node_Id;
+      Rec : Node_Rec;
+   begin
+      if not Node_Valid (Decl) then
+         return Nil_Name_Id;
+      end if;
+      Def := First_Def_Name (Decl);
+      if Node_Valid (Def) then
+         Rec := Get_Node (Def);
+         if Rec.Def_Name_Kind = A_Defining_Expanded_Name
+           and then Node_Valid (Rec.C2)
+         then
+            return Get_Node (Rec.C2).Name;
+         end if;
+         return Rec.Name;
+      end if;
+      return Get_Node (Decl).Name;
+   end Decl_Name_Id;
+
+   function Decl_Name_Str (Decl : Node_Id) return String is
+      Nm : constant Name_Id := Decl_Name_Id (Decl);
+   begin
+      if Nm = Nil_Name_Id then
+         return "<anonymous>";
+      end if;
+      return Name_Text (Nm);
+   end Decl_Name_Str;
+
+   -- Normalize a defining name, expression, or subtype indication to a type/subtype decl
+   function Resolve_Type_Node (N : Node_Id) return Node_Id is
+      Cur : Node_Id := N;
+      Rec : Node_Rec;
+   begin
+      for Step in 1 .. 16 loop
+         if not Node_Valid (Cur) then
+            return Nil_Node_Id;
+         end if;
+         Rec := Get_Node (Cur);
+         case Rec.Elem_Kind is
+            when A_Declaration =>
+               return Cur;
+
+            when A_Defining_Name =>
+               declare
+                  D : constant Node_Id := Decl_Of_Def_Name (Cur);
+               begin
+                  if Node_Valid (D) and then D /= Cur then
+                     Cur := D;
+                  else
+                     return Nil_Node_Id;
+                  end if;
+               end;
+
+            when A_Definition =>
+               if Node_Valid (Rec.Sem_Type) and then Rec.Sem_Type /= Cur then
+                  Cur := Rec.Sem_Type;
+               elsif Rec.Def_Kind = A_Subtype_Indication
+                 and then Node_Valid (Rec.C1)
+               then
+                  Cur := Rec.C1;
+               elsif Rec.Def_Kind = A_Component_Definition
+                 and then Node_Valid (Rec.C1)
+               then
+                  Cur := Rec.C1;
+               elsif Rec.Def_Kind in A_Discrete_Subtype_Definition | A_Discrete_Range
+                 and then Rec.Disc_Range_Kind = A_Discrete_Subtype_Indication
+                 and then Node_Valid (Rec.C1)
+               then
+                  Cur := Rec.C1;
+               elsif Node_Valid (Rec.Sem_Decl) and then Rec.Sem_Decl /= Cur then
+                  Cur := Rec.Sem_Decl;
+               else
+                  return Nil_Node_Id;
+               end if;
+
+            when An_Expression =>
+               if Node_Valid (Rec.Sem_Type)
+                 and then Rec.Sem_Type /= Cur
+                 and then Get_Node (Rec.Sem_Type).Elem_Kind = A_Declaration
+               then
+                  return Rec.Sem_Type;
+               elsif Node_Valid (Rec.Sem_Decl)
+                 and then Rec.Sem_Decl /= Cur
+                 and then Get_Node (Rec.Sem_Decl).Elem_Kind = A_Declaration
+               then
+                  return Rec.Sem_Decl;
+               elsif Node_Valid (Rec.Sem_Def) then
+                  Cur := Decl_Of_Def_Name (Rec.Sem_Def);
+               elsif Rec.Expr_Kind = A_Selected_Component
+                 and then Node_Valid (Rec.C2)
+               then
+                  Cur := Rec.C2;
+               elsif Rec.Expr_Kind = An_Attribute_Reference
+                 and then Node_Valid (Rec.C1)
+               then
+                  Cur := Rec.C1;
+               else
+                  return Nil_Node_Id;
+               end if;
+
+            when others =>
+               return Nil_Node_Id;
+         end case;
+      end loop;
+      return Nil_Node_Id;
+   end Resolve_Type_Node;
+
+   -- Follow one subtype declaration step to its parent subtype/type decl
+   function Unwind_One_Subtype (Sub_Decl : Node_Id) return Node_Id is
+      Rec  : Node_Rec;
+      View : Node_Id;
+      Res  : Node_Id := Nil_Node_Id;
+   begin
+      if not Node_Valid (Sub_Decl) then
+         return Nil_Node_Id;
+      end if;
+      Rec := Get_Node (Sub_Decl);
+      if Rec.Elem_Kind /= A_Declaration
+        or else Rec.Decl_Kind /= A_Subtype_Declaration
+      then
+         return Sub_Decl;
+      end if;
+
+      View := Rec.C2;
+      if Node_Valid (View) then
+         declare
+            VR : constant Node_Rec := Get_Node (View);
+         begin
+            if VR.Def_Kind = A_Subtype_Indication and then Node_Valid (VR.C1) then
+               Res := Resolve_Type_Node (VR.C1);
+            end if;
+            if not Node_Valid (Res) and then Node_Valid (VR.Sem_Type) then
+               Res := Resolve_Type_Node (VR.Sem_Type);
+            end if;
+         end;
+      end if;
+
+      if not Node_Valid (Res)
+        and then Node_Valid (Rec.Sem_Type)
+        and then Rec.Sem_Type /= Sub_Decl
+      then
+         Res := Resolve_Type_Node (Rec.Sem_Type);
+      end if;
+
+      if not Node_Valid (Res)
+        and then Node_Valid (Rec.Sem_Base_Type)
+        and then Rec.Sem_Base_Type /= Sub_Decl
+      then
+         Res := Resolve_Type_Node (Rec.Sem_Base_Type);
+      end if;
+
+      if Node_Valid (Res) and then Res /= Sub_Decl then
+         return Res;
+      end if;
+      return Nil_Node_Id;
+   end Unwind_One_Subtype;
+
+   -- Follow one partial view (incomplete/private/private-extension) to its completion
+   function Unwind_One_Completion (T_Decl : Node_Id) return Node_Id is
+      Rec : Node_Rec;
+   begin
+      if not Node_Valid (T_Decl) then
+         return Nil_Node_Id;
+      end if;
+      Rec := Get_Node (T_Decl);
+      if Rec.Elem_Kind = A_Declaration
+        and then Rec.Decl_Kind in
+          An_Incomplete_Type_Declaration |
+          A_Private_Type_Declaration |
+          A_Private_Extension_Declaration
+      then
+         if Node_Valid (Rec.Sem_Body) and then Rec.Sem_Body /= T_Decl then
+            return Resolve_Type_Node (Rec.Sem_Body);
+         end if;
+         if Node_Valid (Rec.Sem_Decl) and then Rec.Sem_Decl /= T_Decl then
+            return Resolve_Type_Node (Rec.Sem_Decl);
+         end if;
+      end if;
+      return Nil_Node_Id;
+   end Unwind_One_Completion;
+
+   -- Resolve immediate parent subtype/type of a derived / private-ext / formal-derived decl
+   function Immediate_Parent_Type (T_Decl : Node_Id) return Node_Id is
+      Rec : Node_Rec;
+      Def : Node_Id;
+      DR  : Node_Rec;
+      Res : Node_Id := Nil_Node_Id;
+   begin
+      if not Node_Valid (T_Decl) then
+         return Nil_Node_Id;
+      end if;
+      Rec := Get_Node (T_Decl);
+      if Rec.Elem_Kind /= A_Declaration then
+         return Nil_Node_Id;
+      end if;
+
+      Def := Rec.C2;
+      if Node_Valid (Def) then
+         DR := Get_Node (Def);
+         if (DR.Def_Kind = A_Type_Definition
+             and then DR.Type_Kind in
+               A_Derived_Type_Definition | A_Derived_Record_Extension_Definition)
+           or else DR.Def_Kind = A_Private_Extension_Definition
+           or else (DR.Def_Kind = A_Formal_Type_Definition
+                    and then DR.Formal_Type_Kind = A_Formal_Derived_Type_Definition)
+         then
+            if Node_Valid (DR.C1) then
+               Res := Resolve_Type_Node (DR.C1);
+            end if;
+            if not Node_Valid (Res) and then Node_Valid (DR.Sem_Type) then
+               Res := Resolve_Type_Node (DR.Sem_Type);
+            end if;
+            if not Node_Valid (Res) and then Node_Valid (DR.Sem_Base_Type) then
+               Res := Resolve_Type_Node (DR.Sem_Base_Type);
+            end if;
+            if not Node_Valid (Res) and then Node_Valid (DR.Sem_Decl) then
+               Res := Resolve_Type_Node (DR.Sem_Decl);
+            end if;
+         end if;
+      end if;
+
+      if not Node_Valid (Res)
+        and then Node_Valid (Rec.Sem_Base_Type)
+        and then Rec.Sem_Base_Type /= T_Decl
+        and then Rec.Decl_Kind /= A_Subtype_Declaration
+        and then not Rec.Is_Class_Wide
+      then
+         Res := Resolve_Type_Node (Rec.Sem_Base_Type);
+      end if;
+
+      if Node_Valid (Res) and then Res /= T_Decl then
+         return Res;
+      end if;
+      return Nil_Node_Id;
+   end Immediate_Parent_Type;
+
+   function Is_Derived_Decl (T_Decl : Node_Id) return Boolean is
+      Rec : Node_Rec;
+      Def : Node_Id;
+      DR  : Node_Rec;
+   begin
+      if not Node_Valid (T_Decl) then
+         return False;
+      end if;
+      Rec := Get_Node (T_Decl);
+      if Rec.Elem_Kind /= A_Declaration then
+         return False;
+      end if;
+      if Rec.Decl_Kind = A_Private_Extension_Declaration then
+         return True;
+      end if;
+      Def := Rec.C2;
+      if not Node_Valid (Def) then
+         return False;
+      end if;
+      DR := Get_Node (Def);
+      return (DR.Def_Kind = A_Type_Definition
+              and then DR.Type_Kind in
+                A_Derived_Type_Definition | A_Derived_Record_Extension_Definition)
+        or else DR.Def_Kind = A_Private_Extension_Definition
+        or else (DR.Def_Kind = A_Formal_Type_Definition
+                 and then DR.Formal_Type_Kind = A_Formal_Derived_Type_Definition);
+   end Is_Derived_Decl;
+
+   function Trait_Has_Abstract (Tr : Trait_Kinds) return Boolean is
+     (Tr in An_Abstract_Trait |
+            An_Abstract_Private_Trait |
+            An_Abstract_Limited_Trait |
+            An_Abstract_Limited_Private_Trait);
+
+   function Trait_Has_Limited (Tr : Trait_Kinds) return Boolean is
+     (Tr in A_Limited_Trait |
+            A_Limited_Private_Trait |
+            An_Abstract_Limited_Trait |
+            An_Abstract_Limited_Private_Trait);
+
+   -- Find underlying array definition node (walking full view & derived chains)
+   function Find_Array_Def (T : Node_Id) return Node_Id is
+      Cur : Node_Id := Full_Type_Decl (T);
+   begin
+      for Step in 1 .. Max_Walk loop
+         exit when not Node_Valid (Cur);
+         declare
+            Rec : constant Node_Rec := Get_Node (Cur);
+            Def : constant Node_Id  := Rec.C2;
+         begin
+            if Node_Valid (Def) then
+               declare
+                  DR : constant Node_Rec := Get_Node (Def);
+               begin
+                  if (DR.Def_Kind = A_Type_Definition
+                      and then DR.Type_Kind in
+                        An_Unconstrained_Array_Definition |
+                        A_Constrained_Array_Definition)
+                    or else (DR.Def_Kind = A_Formal_Type_Definition
+                             and then DR.Formal_Type_Kind in
+                               A_Formal_Unconstrained_Array_Definition |
+                               A_Formal_Constrained_Array_Definition)
+                  then
+                     return Def;
+                  end if;
+               end;
+            end if;
+            declare
+               Par : constant Node_Id := Immediate_Parent_Type (Cur);
+               Nxt : Node_Id;
+            begin
+               exit when not Node_Valid (Par);
+               Nxt := Full_Type_Decl (Par);
+               exit when not Node_Valid (Nxt) or else Nxt = Cur;
+               Cur := Nxt;
+            end;
+         end;
+      end loop;
+      return Nil_Node_Id;
+   end Find_Array_Def;
+
+   -- Find underlying access type definition node
+   function Find_Access_Def (T : Node_Id) return Node_Id is
+      Cur : Node_Id := Full_Type_Decl (T);
+   begin
+      for Step in 1 .. Max_Walk loop
+         exit when not Node_Valid (Cur);
+         declare
+            Rec : constant Node_Rec := Get_Node (Cur);
+            Def : constant Node_Id  := Rec.C2;
+         begin
+            if Node_Valid (Def) then
+               declare
+                  DR : constant Node_Rec := Get_Node (Def);
+               begin
+                  if (DR.Def_Kind = A_Type_Definition
+                      and then DR.Type_Kind = An_Access_Type_Definition)
+                    or else (DR.Def_Kind = A_Formal_Type_Definition
+                             and then DR.Formal_Type_Kind =
+                               A_Formal_Access_Type_Definition)
+                  then
+                     return Def;
+                  end if;
+               end;
+            end if;
+            declare
+               Par : constant Node_Id := Immediate_Parent_Type (Cur);
+               Nxt : Node_Id;
+            begin
+               exit when not Node_Valid (Par);
+               Nxt := Full_Type_Decl (Par);
+               exit when not Node_Valid (Nxt) or else Nxt = Cur;
+               Cur := Nxt;
+            end;
+         end;
+      end loop;
+      return Nil_Node_Id;
+   end Find_Access_Def;
+
+   -- Find the private partner of a full type decl, or full partner of a private decl
+   function Partner_View (T_Decl : Node_Id) return Node_Id is
+      Rec : Node_Rec;
+   begin
+      if not Node_Valid (T_Decl) then
+         return Nil_Node_Id;
+      end if;
+      Rec := Get_Node (T_Decl);
+      if Rec.Decl_Kind in
+        An_Incomplete_Type_Declaration |
+        A_Private_Type_Declaration |
+        A_Private_Extension_Declaration
+      then
+         if Node_Valid (Rec.Sem_Body) and then Rec.Sem_Body /= T_Decl then
+            return Rec.Sem_Body;
+         end if;
+      elsif Rec.Decl_Kind in A_Full_Type_Declaration then
+         if Node_Valid (Rec.Sem_Decl)
+           and then Rec.Sem_Decl /= T_Decl
+           and then Get_Node (Rec.Sem_Decl).Decl_Kind in
+             An_Incomplete_Type_Declaration |
+             A_Private_Type_Declaration |
+             A_Private_Extension_Declaration
+         then
+            return Rec.Sem_Decl;
+         end if;
+      end if;
+      return Nil_Node_Id;
+   end Partner_View;
+
+   -- =========================================================================
+   -- Type Unwrapping Functions
+   -- =========================================================================
+
+   function Full_Type_Decl (T : Node_Id) return Node_Id is
+      Cur : Node_Id := Resolve_Type_Node (T);
+   begin
+      for Step in 1 .. Max_Walk loop
+         exit when not Node_Valid (Cur);
+         declare
+            Rec  : constant Node_Rec := Get_Node (Cur);
+            Next : Node_Id := Nil_Node_Id;
+         begin
+            if Rec.Elem_Kind /= A_Declaration then
+               exit;
+            end if;
+            if Rec.Decl_Kind = A_Subtype_Declaration then
+               Next := Unwind_One_Subtype (Cur);
+            elsif Rec.Decl_Kind in
+              An_Incomplete_Type_Declaration |
+              A_Private_Type_Declaration |
+              A_Private_Extension_Declaration
+            then
+               Next := Unwind_One_Completion (Cur);
+            else
+               exit;
+            end if;
+            exit when not Node_Valid (Next) or else Next = Cur;
+            Cur := Next;
+         end;
+      end loop;
+      return Cur;
+   end Full_Type_Decl;
+
+   function Base_Type_Decl (T : Node_Id) return Node_Id is
+      Cur : Node_Id := Resolve_Type_Node (T);
+   begin
+      for Step in 1 .. Max_Walk loop
+         exit when not Node_Valid (Cur);
+         declare
+            Rec  : constant Node_Rec := Get_Node (Cur);
+            Next : Node_Id := Nil_Node_Id;
+         begin
+            if Rec.Elem_Kind /= A_Declaration then
+               exit;
+            end if;
+            --  Stop at class-wide subtype nodes: T'Class is its own base type
+            if Rec.Is_Class_Wide then
+               exit;
+            end if;
+            if Rec.Decl_Kind = A_Subtype_Declaration then
+               Next := Unwind_One_Subtype (Cur);
+               exit when not Node_Valid (Next) or else Next = Cur;
+               Cur := Next;
+            else
+               exit;
+            end if;
+         end;
+      end loop;
+      return Cur;
+   end Base_Type_Decl;
+
+   function Root_Type_Decl (T : Node_Id) return Node_Id is
+      Cur : Node_Id := Resolve_Type_Node (T);
+   begin
+      if not Node_Valid (Cur) then
+         return Nil_Node_Id;
+      end if;
+
+      --  For class-wide types, root starts from the specific type
+      if Is_Class_Wide (Cur) then
+         Cur := Specific_Type_Of (Cur);
+      end if;
+
+      for Step in 1 .. Max_Walk loop
+         exit when not Node_Valid (Cur);
+         Cur := Full_Type_Decl (Cur);
+         exit when not Node_Valid (Cur);
+         declare
+            Rec  : constant Node_Rec := Get_Node (Cur);
+            Next : Node_Id := Nil_Node_Id;
+         begin
+            if Node_Valid (Rec.Sem_Root_Type)
+              and then Rec.Sem_Root_Type /= Cur
+            then
+               Next := Resolve_Type_Node (Rec.Sem_Root_Type);
+            end if;
+
+            if not Node_Valid (Next) or else Next = Cur then
+               if Is_Derived_Decl (Cur) then
+                  Next := Immediate_Parent_Type (Cur);
+               end if;
+            end if;
+
+            exit when not Node_Valid (Next) or else Next = Cur;
+            Cur := Next;
+         end;
+      end loop;
+      return Cur;
+   end Root_Type_Decl;
+
+   function First_Subtype_Decl (T : Node_Id) return Node_Id is
+   begin
+      return Base_Type_Decl (T);
+   end First_Subtype_Decl;
+
+   -- =========================================================================
+   -- Type Category Predicates (RM 3.2)
+   -- =========================================================================
+
+   function Is_Class_Wide (T : Node_Id) return Boolean is
+      Cur : Node_Id := Resolve_Type_Node (T);
+   begin
+      for Step in 1 .. Max_Walk loop
+         exit when not Node_Valid (Cur);
+         declare
+            Rec  : constant Node_Rec := Get_Node (Cur);
+            Next : Node_Id;
+         begin
+            if Rec.Is_Class_Wide then
+               return True;
+            end if;
+            if Rec.Elem_Kind = A_Declaration
+              and then Rec.Decl_Kind = A_Subtype_Declaration
+            then
+               Next := Unwind_One_Subtype (Cur);
+               exit when not Node_Valid (Next) or else Next = Cur;
+               Cur := Next;
+            else
+               exit;
+            end if;
+         end;
+      end loop;
+      return False;
+   end Is_Class_Wide;
+
+   function Is_Enumeration (T : Node_Id) return Boolean is
+      R   : constant Node_Id := Root_Type_Decl (T);
+      Rec : Node_Rec;
+      Def : Node_Id;
+   begin
+      if not Node_Valid (R) then
+         return False;
+      end if;
+      Rec := Get_Node (R);
+      if Rec.Decl_Kind = An_Ordinary_Type_Declaration then
+         Def := Rec.C2;
+         if Node_Valid (Def) then
+            return Get_Node (Def).Def_Kind = A_Type_Definition
+              and then Get_Node (Def).Type_Kind = An_Enumeration_Type_Definition;
+         end if;
+      end if;
+      return False;
+   end Is_Enumeration;
+
+   function Is_Character_Type (S : Sem_Context; T : Node_Id) return Boolean is
+      R   : constant Node_Id := Root_Type_Decl (T);
+      Rec : Node_Rec;
+      Def : Node_Id;
+   begin
+      if not Node_Valid (R) then
+         return False;
+      end if;
+      if (Node_Valid (S.Std.Character_Decl)
+          and then R = Full_Type_Decl (S.Std.Character_Decl))
+        or else (Node_Valid (S.Std.Wide_Char_Decl)
+                 and then R = Full_Type_Decl (S.Std.Wide_Char_Decl))
+      then
+         return True;
+      end if;
+      Rec := Get_Node (R);
+      if Rec.Decl_Kind = An_Ordinary_Type_Declaration and then Node_Valid (Rec.C2) then
+         Def := Rec.C2;
+         if Get_Node (Def).Def_Kind = A_Type_Definition
+           and then Get_Node (Def).Type_Kind = An_Enumeration_Type_Definition
+         then
+            declare
+               Lits : constant List_Slice := Get_Node (Def).L1;
+            begin
+               for I in 1 .. List_Length (Lits) loop
+                  declare
+                     Lit_Spec : constant Node_Id := List_Item (Lits, I);
+                     Def_N    : constant Node_Id := First_Def_Name (Lit_Spec);
+                  begin
+                     if Node_Valid (Def_N)
+                       and then Get_Node (Def_N).Def_Name_Kind =
+                         A_Defining_Character_Literal
+                     then
+                        return True;
+                     end if;
+                  end;
+               end loop;
+            end;
+         end if;
+      end if;
+      return False;
+   end Is_Character_Type;
+
+   function Is_Boolean_Type (S : Sem_Context; T : Node_Id) return Boolean is
+      R : constant Node_Id := Root_Type_Decl (T);
+   begin
+      if not Node_Valid (R) or else not Node_Valid (S.Std.Boolean_Decl) then
+         return False;
+      end if;
+      return R = Full_Type_Decl (S.Std.Boolean_Decl);
+   end Is_Boolean_Type;
+
+   function Is_Signed_Integer (T : Node_Id) return Boolean is
+      R   : constant Node_Id := Root_Type_Decl (T);
+      Rec : Node_Rec;
+      DR  : Node_Rec;
+   begin
+      if not Node_Valid (R) then
+         return False;
+      end if;
+      Rec := Get_Node (R);
+      if not Node_Valid (Rec.C2) then
+         return False;
+      end if;
+      DR := Get_Node (Rec.C2);
+      if DR.Def_Kind = A_Type_Definition then
+         if DR.Type_Kind = A_Signed_Integer_Type_Definition then
+            return True;
+         elsif DR.Type_Kind = A_Root_Type_Definition then
+            return DR.Root_Type_Kind in
+              A_Root_Integer_Definition | A_Universal_Integer_Definition;
+         end if;
+      elsif DR.Def_Kind = A_Formal_Type_Definition then
+         return DR.Formal_Type_Kind = A_Formal_Signed_Integer_Type_Definition;
+      end if;
+      return False;
+   end Is_Signed_Integer;
+
+   function Is_Modular_Integer (T : Node_Id) return Boolean is
+      R   : constant Node_Id := Root_Type_Decl (T);
+      Rec : Node_Rec;
+      DR  : Node_Rec;
+   begin
+      if not Node_Valid (R) then
+         return False;
+      end if;
+      Rec := Get_Node (R);
+      if not Node_Valid (Rec.C2) then
+         return False;
+      end if;
+      DR := Get_Node (Rec.C2);
+      if DR.Def_Kind = A_Type_Definition then
+         return DR.Type_Kind = A_Modular_Type_Definition;
+      elsif DR.Def_Kind = A_Formal_Type_Definition then
+         return DR.Formal_Type_Kind = A_Formal_Modular_Type_Definition;
+      end if;
+      return False;
+   end Is_Modular_Integer;
+
+   function Is_Integer (T : Node_Id) return Boolean is
+     (Is_Signed_Integer (T) or else Is_Modular_Integer (T));
+
+   function Is_Discrete (T : Node_Id) return Boolean is
+      R   : constant Node_Id := Root_Type_Decl (T);
+      Rec : Node_Rec;
+   begin
+      if Is_Enumeration (T) or else Is_Integer (T) then
+         return True;
+      end if;
+      if Node_Valid (R) then
+         Rec := Get_Node (R);
+         if Rec.Decl_Kind = A_Formal_Type_Declaration
+           and then Node_Valid (Rec.C2)
+           and then Get_Node (Rec.C2).Def_Kind = A_Formal_Type_Definition
+           and then Get_Node (Rec.C2).Formal_Type_Kind =
+             A_Formal_Discrete_Type_Definition
+         then
+            return True;
+         end if;
+      end if;
+      return False;
+   end Is_Discrete;
+
+   function Is_Floating_Point (T : Node_Id) return Boolean is
+      R   : constant Node_Id := Root_Type_Decl (T);
+      Rec : Node_Rec;
+      DR  : Node_Rec;
+   begin
+      if not Node_Valid (R) then
+         return False;
+      end if;
+      Rec := Get_Node (R);
+      if not Node_Valid (Rec.C2) then
+         return False;
+      end if;
+      DR := Get_Node (Rec.C2);
+      if DR.Def_Kind = A_Type_Definition then
+         return DR.Type_Kind = A_Floating_Point_Definition;
+      elsif DR.Def_Kind = A_Formal_Type_Definition then
+         return DR.Formal_Type_Kind = A_Formal_Floating_Point_Definition;
+      end if;
+      return False;
+   end Is_Floating_Point;
+
+   function Is_Fixed_Point (T : Node_Id) return Boolean is
+      R   : constant Node_Id := Root_Type_Decl (T);
+      Rec : Node_Rec;
+      DR  : Node_Rec;
+   begin
+      if not Node_Valid (R) then
+         return False;
+      end if;
+      Rec := Get_Node (R);
+      if not Node_Valid (Rec.C2) then
+         return False;
+      end if;
+      DR := Get_Node (Rec.C2);
+      if DR.Def_Kind = A_Type_Definition then
+         if DR.Type_Kind in
+           An_Ordinary_Fixed_Point_Definition | A_Decimal_Fixed_Point_Definition
+         then
+            return True;
+         elsif DR.Type_Kind = A_Root_Type_Definition then
+            return DR.Root_Type_Kind = A_Universal_Fixed_Definition;
+         end if;
+      elsif DR.Def_Kind = A_Formal_Type_Definition then
+         return DR.Formal_Type_Kind in
+           A_Formal_Ordinary_Fixed_Point_Definition |
+           A_Formal_Decimal_Fixed_Point_Definition;
+      end if;
+      return False;
+   end Is_Fixed_Point;
+
+   function Is_Decimal_Fixed (S : Sem_Context; T : Node_Id) return Boolean is
+      R   : constant Node_Id := Root_Type_Decl (T);
+      Rec : Node_Rec;
+      DR  : Node_Rec;
+   begin
+      if not Node_Valid (R) then
+         return False;
+      end if;
+      if Has_Sem (R) and then Get_Sem (S, R).Is_Decimal then
+         return True;
+      end if;
+      Rec := Get_Node (R);
+      if not Node_Valid (Rec.C2) then
+         return False;
+      end if;
+      DR := Get_Node (Rec.C2);
+      if DR.Def_Kind = A_Type_Definition then
+         return DR.Type_Kind = A_Decimal_Fixed_Point_Definition;
+      elsif DR.Def_Kind = A_Formal_Type_Definition then
+         return DR.Formal_Type_Kind = A_Formal_Decimal_Fixed_Point_Definition;
+      end if;
+      return False;
+   end Is_Decimal_Fixed;
+
+   function Is_Real (T : Node_Id) return Boolean is
+      R   : constant Node_Id := Root_Type_Decl (T);
+      Rec : Node_Rec;
+      DR  : Node_Rec;
+   begin
+      if Is_Floating_Point (T) or else Is_Fixed_Point (T) then
+         return True;
+      end if;
+      if Node_Valid (R) then
+         Rec := Get_Node (R);
+         if Node_Valid (Rec.C2) then
+            DR := Get_Node (Rec.C2);
+            if DR.Def_Kind = A_Type_Definition
+              and then DR.Type_Kind = A_Root_Type_Definition
+              and then DR.Root_Type_Kind in
+                A_Root_Real_Definition |
+                A_Universal_Real_Definition |
+                A_Universal_Fixed_Definition
+            then
+               return True;
+            end if;
+         end if;
+      end if;
+      return False;
+   end Is_Real;
+
+   function Is_Universal_Int (S : Sem_Context; T : Node_Id) return Boolean is
+      F : constant Node_Id := Full_Type_Decl (T);
+   begin
+      if not Node_Valid (F) then
+         return False;
+      end if;
+      if Node_Valid (S.Std.Univ_Int_Decl) and then F = S.Std.Univ_Int_Decl then
+         return True;
+      end if;
+      declare
+         Rec : constant Node_Rec := Get_Node (F);
+      begin
+         return Node_Valid (Rec.C2)
+           and then Get_Node (Rec.C2).Def_Kind = A_Type_Definition
+           and then Get_Node (Rec.C2).Type_Kind = A_Root_Type_Definition
+           and then Get_Node (Rec.C2).Root_Type_Kind =
+             A_Universal_Integer_Definition;
+      end;
+   end Is_Universal_Int;
+
+   function Is_Universal_Real (S : Sem_Context; T : Node_Id) return Boolean is
+      F : constant Node_Id := Full_Type_Decl (T);
+   begin
+      if not Node_Valid (F) then
+         return False;
+      end if;
+      if Node_Valid (S.Std.Univ_Real_Decl) and then F = S.Std.Univ_Real_Decl then
+         return True;
+      end if;
+      declare
+         Rec : constant Node_Rec := Get_Node (F);
+      begin
+         return Node_Valid (Rec.C2)
+           and then Get_Node (Rec.C2).Def_Kind = A_Type_Definition
+           and then Get_Node (Rec.C2).Type_Kind = A_Root_Type_Definition
+           and then Get_Node (Rec.C2).Root_Type_Kind =
+             A_Universal_Real_Definition;
+      end;
+   end Is_Universal_Real;
+
+   function Is_Universal_Fixed (S : Sem_Context; T : Node_Id) return Boolean is
+      F : constant Node_Id := Full_Type_Decl (T);
+   begin
+      if not Node_Valid (F) then
+         return False;
+      end if;
+      if Node_Valid (S.Std.Univ_Fixed_Decl) and then F = S.Std.Univ_Fixed_Decl then
+         return True;
+      end if;
+      declare
+         Rec : constant Node_Rec := Get_Node (F);
+      begin
+         return Node_Valid (Rec.C2)
+           and then Get_Node (Rec.C2).Def_Kind = A_Type_Definition
+           and then Get_Node (Rec.C2).Type_Kind = A_Root_Type_Definition
+           and then Get_Node (Rec.C2).Root_Type_Kind =
+             A_Universal_Fixed_Definition;
+      end;
+   end Is_Universal_Fixed;
+
+   function Is_Universal_Access (S : Sem_Context; T : Node_Id) return Boolean is
+      F : constant Node_Id := Full_Type_Decl (T);
+   begin
+      if not Node_Valid (F) then
+         return False;
+      end if;
+      if Node_Valid (S.Std.Univ_Access_Decl)
+        and then F = S.Std.Univ_Access_Decl
+      then
+         return True;
+      end if;
+      return To_Lower (Decl_Name_Str (F)) = "universal_access";
+   end Is_Universal_Access;
+
+   function Is_Universal (S : Sem_Context; T : Node_Id) return Boolean is
+     (Is_Universal_Int (S, T)
+      or else Is_Universal_Real (S, T)
+      or else Is_Universal_Fixed (S, T)
+      or else Is_Universal_Access (S, T));
+
+   function Is_Numeric (T : Node_Id) return Boolean is
+     (Is_Integer (T) or else Is_Real (T));
+
+   function Is_Scalar (T : Node_Id) return Boolean is
+     (Is_Discrete (T) or else Is_Real (T));
+
+   function Is_Access (T : Node_Id) return Boolean is
+      F : Node_Id;
+   begin
+      if Node_Valid (Find_Access_Def (T)) then
+         return True;
+      end if;
+      F := Full_Type_Decl (T);
+      if Node_Valid (F)
+        and then To_Lower (Decl_Name_Str (F)) = "universal_access"
+      then
+         return True;
+      end if;
+      return False;
+   end Is_Access;
+
+   function Is_Access_To_Object (T : Node_Id) return Boolean is
+      Def : constant Node_Id := Find_Access_Def (T);
+   begin
+      if Node_Valid (Def) then
+         return Get_Node (Def).Access_Type_Kind in Access_To_Object_Definition;
+      end if;
+      return False;
+   end Is_Access_To_Object;
+
+   function Is_General_Access (T : Node_Id) return Boolean is
+      Def : constant Node_Id := Find_Access_Def (T);
+   begin
+      if Node_Valid (Def) then
+         return Get_Node (Def).Access_Type_Kind in
+           An_Access_To_Variable | An_Access_To_Constant;
+      end if;
+      return False;
+   end Is_General_Access;
+
+   function Is_Access_Constant (T : Node_Id) return Boolean is
+      Def : constant Node_Id := Find_Access_Def (T);
+   begin
+      if Node_Valid (Def) then
+         return Get_Node (Def).Access_Type_Kind = An_Access_To_Constant;
+      end if;
+      return False;
+   end Is_Access_Constant;
+
+   function Is_Access_To_Subprogram (T : Node_Id) return Boolean is
+      Def : constant Node_Id := Find_Access_Def (T);
+   begin
+      if Node_Valid (Def) then
+         return Get_Node (Def).Access_Type_Kind in Access_To_Subprogram_Definition;
+      end if;
+      return False;
+   end Is_Access_To_Subprogram;
+
+   function Is_Elementary (T : Node_Id) return Boolean is
+     (Is_Scalar (T) or else Is_Access (T));
+
+   function Is_Array (T : Node_Id) return Boolean is
+     (Node_Valid (Find_Array_Def (T)));
+
+   function Is_String_Type (S : Sem_Context; T : Node_Id) return Boolean is
+   begin
+      if not Is_Array (T) or else Array_Dimensions (T) /= 1 then
+         return False;
+      end if;
+      return Is_Character_Type (S, Array_Component_Type (T));
+   end Is_String_Type;
+
+   function Is_Record (T : Node_Id) return Boolean is
+      Cur : Node_Id := Full_Type_Decl (T);
+   begin
+      for Step in 1 .. Max_Walk loop
+         exit when not Node_Valid (Cur);
+         declare
+            Rec : constant Node_Rec := Get_Node (Cur);
+            Def : constant Node_Id  := Rec.C2;
+         begin
+            if Node_Valid (Def) then
+               declare
+                  DR : constant Node_Rec := Get_Node (Def);
+               begin
+                  if DR.Def_Kind = A_Type_Definition
+                    and then DR.Type_Kind in
+                      A_Record_Type_Definition |
+                      A_Tagged_Record_Type_Definition |
+                      A_Derived_Record_Extension_Definition
+                  then
+                     return True;
+                  end if;
+               end;
+            end if;
+            declare
+               Par : constant Node_Id := Immediate_Parent_Type (Cur);
+               Nxt : Node_Id;
+            begin
+               exit when not Node_Valid (Par);
+               Nxt := Full_Type_Decl (Par);
+               exit when not Node_Valid (Nxt) or else Nxt = Cur;
+               Cur := Nxt;
+            end;
+         end;
+      end loop;
+      return False;
+   end Is_Record;
+
+   function Is_Tagged (T : Node_Id) return Boolean is
+      Cur : Node_Id := Resolve_Type_Node (T);
+   begin
+      if not Node_Valid (Cur) then
+         return False;
+      end if;
+      if Is_Class_Wide (Cur) then
+         return True;
+      end if;
+
+      Cur := Base_Type_Decl (Cur);
+      for Step in 1 .. Max_Walk loop
+         exit when not Node_Valid (Cur);
+         declare
+            Rec : constant Node_Rec := Get_Node (Cur);
+            Def : constant Node_Id  := Rec.C2;
+         begin
+            if Rec.Is_Tagged or else Rec.Is_Class_Wide then
+               return True;
+            end if;
+            if Rec.Decl_Kind = A_Private_Extension_Declaration then
+               return True;
+            end if;
+            if Node_Valid (Def) then
+               declare
+                  DR : constant Node_Rec := Get_Node (Def);
+               begin
+                  if DR.Is_Tagged then
+                     return True;
+                  end if;
+                  if DR.Def_Kind in
+                    A_Tagged_Private_Type_Definition |
+                    A_Private_Extension_Definition
+                  then
+                     return True;
+                  end if;
+                  if DR.Def_Kind = A_Type_Definition
+                    and then DR.Type_Kind in
+                      A_Tagged_Record_Type_Definition |
+                      A_Derived_Record_Extension_Definition
+                  then
+                     return True;
+                  end if;
+                  if DR.Def_Kind = A_Formal_Type_Definition
+                    and then DR.Formal_Type_Kind =
+                      A_Formal_Tagged_Private_Type_Definition
+                  then
+                     return True;
+                  end if;
+               end;
+            end if;
+
+            --  Check completion if partial view
+            declare
+               Comp : constant Node_Id := Unwind_One_Completion (Cur);
+               Par  : Node_Id;
+            begin
+               if Node_Valid (Comp) and then Comp /= Cur then
+                  Cur := Comp;
+               else
+                  Par := Immediate_Parent_Type (Cur);
+                  exit when not Node_Valid (Par);
+                  Cur := Base_Type_Decl (Par);
+               end if;
+            end;
+         end;
+      end loop;
+      return False;
+   end Is_Tagged;
+
+   function Is_Abstract_Type (T : Node_Id) return Boolean is
+      Base : Node_Id;
+      Full : Node_Id;
+
+      function Node_Marked_Abstract (N : Node_Id) return Boolean is
+         Rec : Node_Rec;
+         Def : Node_Id;
+      begin
+         if not Node_Valid (N) then
+            return False;
+         end if;
+         Rec := Get_Node (N);
+         if Rec.Is_Abstract or else Trait_Has_Abstract (Rec.Trait_Kind) then
+            return True;
+         end if;
+         Def := Rec.C2;
+         if Node_Valid (Def) then
+            declare
+               DR : constant Node_Rec := Get_Node (Def);
+            begin
+               if DR.Is_Abstract or else Trait_Has_Abstract (DR.Trait_Kind) then
+                  return True;
+               end if;
+            end;
+         end if;
+         return False;
+      end Node_Marked_Abstract;
+   begin
+      if not Node_Valid (T) or else Is_Class_Wide (T) then
+         return False;
+      end if;
+      Base := Base_Type_Decl (T);
+      if Node_Marked_Abstract (Base) then
+         return True;
+      end if;
+      --  If Base is an incomplete type view, check its full view
+      if Node_Valid (Base)
+        and then Get_Node (Base).Decl_Kind = An_Incomplete_Type_Declaration
+      then
+         Full := Full_Type_Decl (Base);
+         if Node_Valid (Full) and then Full /= Base then
+            return Node_Marked_Abstract (Full);
+         end if;
+      end if;
+      return False;
+   end Is_Abstract_Type;
+
+   function Is_Task_Type (T : Node_Id) return Boolean is
+      R : constant Node_Id := Root_Type_Decl (T);
+   begin
+      if not Node_Valid (R) then
+         return False;
+      end if;
+      return Get_Node (R).Decl_Kind in
+        A_Task_Type_Declaration | A_Single_Task_Declaration;
+   end Is_Task_Type;
+
+   function Is_Protected_Type (T : Node_Id) return Boolean is
+      R : constant Node_Id := Root_Type_Decl (T);
+   begin
+      if not Node_Valid (R) then
+         return False;
+      end if;
+      return Get_Node (R).Decl_Kind in
+        A_Protected_Type_Declaration | A_Single_Protected_Declaration;
+   end Is_Protected_Type;
+
+   function Is_Private_View (T : Node_Id) return Boolean is
+      Base : constant Node_Id := Base_Type_Decl (T);
+      Rec  : Node_Rec;
+   begin
+      if not Node_Valid (Base) then
+         return False;
+      end if;
+      Rec := Get_Node (Base);
+      if Rec.Decl_Kind in
+        A_Private_Type_Declaration | A_Private_Extension_Declaration
+      then
+         return True;
+      end if;
+      if Rec.Decl_Kind = A_Formal_Type_Declaration
+        and then Node_Valid (Rec.C2)
+        and then Get_Node (Rec.C2).Def_Kind = A_Formal_Type_Definition
+        and then Get_Node (Rec.C2).Formal_Type_Kind in
+          A_Formal_Private_Type_Definition |
+          A_Formal_Tagged_Private_Type_Definition
+      then
+         return True;
+      end if;
+      return False;
+   end Is_Private_View;
+
+   function Is_Incomplete (T : Node_Id) return Boolean is
+      Base : constant Node_Id := Base_Type_Decl (T);
+   begin
+      if not Node_Valid (Base) then
+         return False;
+      end if;
+      if Get_Node (Base).Decl_Kind /= An_Incomplete_Type_Declaration then
+         return False;
+      end if;
+      if Node_Valid (Get_Node (Base).Sem_Body) then
+         return False;
+      end if;
+      declare
+         Full : constant Node_Id := Full_Type_Decl (Base);
+      begin
+         if Node_Valid (Full) and then Full /= Base then
+            return False;
+         end if;
+      end;
+      return True;
+   end Is_Incomplete;
+
+   function Is_Composite (T : Node_Id) return Boolean is
+     (Is_Array (T)
+      or else Is_Record (T)
+      or else Is_Task_Type (T)
+      or else Is_Protected_Type (T)
+      or else Is_Tagged (T));
+
+   -- Helper to check record components recursively with a predicate
+   function Record_Def_Has_Limited (Rec_Def : Node_Id; Depth : Natural) return Boolean;
+
+   function Is_Limited_Impl (T : Node_Id; Depth : Natural) return Boolean is
+      Base : Node_Id;
+      Cur  : Node_Id;
+
+      function Node_Marked_Limited (N : Node_Id) return Boolean is
+         Rec : Node_Rec;
+         Def : Node_Id;
+      begin
+         if not Node_Valid (N) then
+            return False;
+         end if;
+         Rec := Get_Node (N);
+         if Rec.Is_Limited or else Trait_Has_Limited (Rec.Trait_Kind) then
+            return True;
+         end if;
+         Def := Rec.C2;
+         if Node_Valid (Def) then
+            declare
+               DR : constant Node_Rec := Get_Node (Def);
+            begin
+               if DR.Is_Limited or else Trait_Has_Limited (DR.Trait_Kind) then
+                  return True;
+               end if;
+            end;
+         end if;
+         return False;
+      end Node_Marked_Limited;
+   begin
+      if not Node_Valid (T) or else Depth > 32 then
+         return False;
+      end if;
+
+      Base := Base_Type_Decl (T);
+      if Is_Class_Wide (Base) then
+         Base := Specific_Type_Of (Base);
+      end if;
+      if not Node_Valid (Base) then
+         return False;
+      end if;
+
+      --  Check view itself (handles limited private even if full view is non-limited)
+      if Node_Marked_Limited (Base) then
+         return True;
+      end if;
+
+      --  Task and protected types are always limited (RM 7.5(3))
+      if Is_Task_Type (Base) or else Is_Protected_Type (Base) then
+         return True;
+      end if;
+
+      --  Walk full view and derived ancestors
+      Cur := Full_Type_Decl (Base);
+      for Step in 1 .. Max_Walk loop
+         exit when not Node_Valid (Cur);
+         if Node_Marked_Limited (Cur) then
+            return True;
+         end if;
+         declare
+            Rec : constant Node_Rec := Get_Node (Cur);
+            Def : constant Node_Id  := Rec.C2;
+         begin
+            if Node_Valid (Def) then
+               declare
+                  DR : constant Node_Rec := Get_Node (Def);
+               begin
+                  if DR.Def_Kind = A_Type_Definition then
+                     case DR.Type_Kind is
+                        when An_Unconstrained_Array_Definition |
+                             A_Constrained_Array_Definition =>
+                           return Is_Limited_Impl
+                             (Array_Component_Type (Cur), Depth + 1);
+
+                        when A_Record_Type_Definition |
+                             A_Tagged_Record_Type_Definition =>
+                           if Record_Def_Has_Limited (DR.C1, Depth + 1) then
+                              return True;
+                           end if;
+
+                        when A_Derived_Record_Extension_Definition =>
+                           if Record_Def_Has_Limited (DR.C2, Depth + 1) then
+                              return True;
+                           end if;
+
+                        when others =>
+                           null;
+                     end case;
+                  elsif DR.Def_Kind = A_Formal_Type_Definition
+                    and then DR.Formal_Type_Kind in
+                      A_Formal_Unconstrained_Array_Definition |
+                      A_Formal_Constrained_Array_Definition
+                  then
+                     return Is_Limited_Impl
+                       (Array_Component_Type (Cur), Depth + 1);
+                  end if;
+               end;
+            end if;
+
+            declare
+               Par : constant Node_Id := Immediate_Parent_Type (Cur);
+               Nxt : Node_Id;
+            begin
+               exit when not Node_Valid (Par);
+               if Node_Marked_Limited (Base_Type_Decl (Par)) then
+                  return True;
+               end if;
+               Nxt := Full_Type_Decl (Par);
+               exit when not Node_Valid (Nxt) or else Nxt = Cur;
+               Cur := Nxt;
+            end;
+         end;
+      end loop;
+      return False;
+   end Is_Limited_Impl;
+
+   function Record_Def_Has_Limited (Rec_Def : Node_Id; Depth : Natural) return Boolean is
+      DR : Node_Rec;
+
+      function Slice_Has_Limited (Items : List_Slice) return Boolean is
+      begin
+         for I in 1 .. List_Length (Items) loop
+            declare
+               Item : constant Node_Id := List_Item (Items, I);
+            begin
+               if Node_Valid (Item) then
+                  declare
+                     IR : constant Node_Rec := Get_Node (Item);
+                  begin
+                     if IR.Elem_Kind = A_Declaration
+                       and then IR.Decl_Kind = A_Component_Declaration
+                     then
+                        declare
+                           CT : Node_Id := IR.Sem_Type;
+                        begin
+                           if not Node_Valid (CT) then
+                              CT := Resolve_Type_Node (IR.C1);
+                           end if;
+                           if Is_Limited_Impl (CT, Depth + 1) then
+                              return True;
+                           end if;
+                        end;
+                     elsif IR.Elem_Kind = A_Definition
+                       and then IR.Def_Kind = A_Variant_Part
+                     then
+                        for V in 1 .. List_Length (IR.L1) loop
+                           declare
+                              Var : constant Node_Id := List_Item (IR.L1, V);
+                           begin
+                              if Node_Valid (Var)
+                                and then Slice_Has_Limited (Get_Node (Var).L2)
+                              then
+                                 return True;
+                              end if;
+                           end;
+                        end loop;
+                     end if;
+                  end;
+               end if;
+            end;
+         end loop;
+         return False;
+      end Slice_Has_Limited;
+   begin
+      if not Node_Valid (Rec_Def) or else Depth > 32 then
+         return False;
+      end if;
+      DR := Get_Node (Rec_Def);
+      if DR.Def_Kind = A_Record_Definition then
+         return Slice_Has_Limited (DR.L1);
+      end if;
+      return False;
+   end Record_Def_Has_Limited;
+
+   function Is_Limited (T : Node_Id) return Boolean is
+     (Is_Limited_Impl (T, 0));
+
+   -- Helper: does subtype chain from T up to Base carry an index/discriminant constraint?
+   function Has_Composite_Constraint_In_Chain (T : Node_Id) return Boolean is
+      Cur : Node_Id := Resolve_Type_Node (T);
+   begin
+      for Step in 1 .. Max_Walk loop
+         exit when not Node_Valid (Cur);
+         declare
+            Rec : constant Node_Rec := Get_Node (Cur);
+         begin
+            if Rec.Is_Class_Wide then
+               return False;
+            end if;
+            if Rec.Decl_Kind = A_Subtype_Declaration then
+               if Node_Valid (Rec.C2)
+                 and then Get_Node (Rec.C2).Def_Kind = A_Subtype_Indication
+                 and then Node_Valid (Get_Node (Rec.C2).C2)
+               then
+                  declare
+                     CK : constant Constraint_Kinds :=
+                       Get_Node (Get_Node (Rec.C2).C2).Constraint_Kind;
+                  begin
+                     if CK in An_Index_Constraint | A_Discriminant_Constraint then
+                        return True;
+                     end if;
+                  end;
+               end if;
+               declare
+                  Next : constant Node_Id := Unwind_One_Subtype (Cur);
+               begin
+                  exit when not Node_Valid (Next) or else Next = Cur;
+                  Cur := Next;
+               end;
+            elsif Is_Derived_Decl (Cur) then
+               --  Check if derived parent subtype indication constrains the type
+               if Node_Valid (Rec.C2)
+                 and then Node_Valid (Get_Node (Rec.C2).C1)
+                 and then Get_Node (Get_Node (Rec.C2).C1).Def_Kind =
+                   A_Subtype_Indication
+                 and then Node_Valid (Get_Node (Get_Node (Rec.C2).C1).C2)
+               then
+                  declare
+                     CK : constant Constraint_Kinds :=
+                       Get_Node (Get_Node (Get_Node (Rec.C2).C1).C2).Constraint_Kind;
+                  begin
+                     if CK in An_Index_Constraint | A_Discriminant_Constraint then
+                        return True;
+                     end if;
+                  end;
+               end if;
+               declare
+                  Par : constant Node_Id := Immediate_Parent_Type (Cur);
+               begin
+                  exit when not Node_Valid (Par) or else Par = Cur;
+                  Cur := Par;
+               end;
+            else
+               exit;
+            end if;
+         end;
+      end loop;
+      return False;
+   end Has_Composite_Constraint_In_Chain;
+
+   function Discriminant_Part_Of (T : Node_Id) return Node_Id is
+      Base : constant Node_Id := Base_Type_Decl (T);
+      Full : constant Node_Id := Full_Type_Decl (T);
+   begin
+      if Node_Valid (Base) and then Node_Valid (Get_Node (Base).C1) then
+         if Get_Node (Get_Node (Base).C1).Def_Kind in
+           A_Known_Discriminant_Part | An_Unknown_Discriminant_Part
+         then
+            return Get_Node (Base).C1;
+         end if;
+      end if;
+      if Node_Valid (Full) and then Node_Valid (Get_Node (Full).C1) then
+         if Get_Node (Get_Node (Full).C1).Def_Kind in
+           A_Known_Discriminant_Part | An_Unknown_Discriminant_Part
+         then
+            return Get_Node (Full).C1;
+         end if;
+      end if;
+      return Nil_Node_Id;
+   end Discriminant_Part_Of;
+
+   function Is_Unconstrained (T : Node_Id) return Boolean is
+      Arr_Def : Node_Id;
+      Disc    : Node_Id;
+   begin
+      if not Node_Valid (T) then
+         return False;
+      end if;
+      if Is_Class_Wide (T) then
+         return True;
+      end if;
+      if Has_Composite_Constraint_In_Chain (T) then
+         return False;
+      end if;
+
+      Arr_Def := Find_Array_Def (T);
+      if Node_Valid (Arr_Def) then
+         declare
+            DR : constant Node_Rec := Get_Node (Arr_Def);
+         begin
+            return (DR.Def_Kind = A_Type_Definition
+                    and then DR.Type_Kind = An_Unconstrained_Array_Definition)
+              or else (DR.Def_Kind = A_Formal_Type_Definition
+                       and then DR.Formal_Type_Kind =
+                         A_Formal_Unconstrained_Array_Definition);
+         end;
+      end if;
+
+      Disc := Discriminant_Part_Of (T);
+      if Node_Valid (Disc) then
+         return Get_Node (Disc).Def_Kind in
+           A_Known_Discriminant_Part | An_Unknown_Discriminant_Part;
+      end if;
+
+      return False;
+   end Is_Unconstrained;
+
+   function Is_Indefinite (T : Node_Id) return Boolean is
+      Arr_Def : Node_Id;
+      Disc    : Node_Id;
+   begin
+      if not Node_Valid (T) then
+         return False;
+      end if;
+      if Is_Class_Wide (T) then
+         return True;
+      end if;
+      if Has_Composite_Constraint_In_Chain (T) then
+         return False;
+      end if;
+
+      Arr_Def := Find_Array_Def (T);
+      if Node_Valid (Arr_Def) then
+         declare
+            DR : constant Node_Rec := Get_Node (Arr_Def);
+         begin
+            return (DR.Def_Kind = A_Type_Definition
+                    and then DR.Type_Kind = An_Unconstrained_Array_Definition)
+              or else (DR.Def_Kind = A_Formal_Type_Definition
+                       and then DR.Formal_Type_Kind =
+                         A_Formal_Unconstrained_Array_Definition);
+         end;
+      end if;
+
+      Disc := Discriminant_Part_Of (T);
+      if Node_Valid (Disc) then
+         declare
+            DR : constant Node_Rec := Get_Node (Disc);
+         begin
+            if DR.Def_Kind = An_Unknown_Discriminant_Part then
+               return True;
+            elsif DR.Def_Kind = A_Known_Discriminant_Part then
+               --  RM 3.3(23): indefinite iff discriminants have no defaults
+               for I in 1 .. List_Length (DR.L1) loop
+                  declare
+                     Spec : constant Node_Id := List_Item (DR.L1, I);
+                  begin
+                     if Node_Valid (Spec)
+                       and then not Node_Valid (Get_Node (Spec).C2)
+                     then
+                        return True;
+                     end if;
+                  end;
+               end loop;
+               return False;
+            end if;
+         end;
+      end if;
+
+      return False;
+   end Is_Indefinite;
+
+   function Record_Def_Has_Controlled
+     (S       : Sem_Context;
+      Rec_Def : Node_Id;
+      Depth   : Natural) return Boolean;
+
+   function Is_Controlled_Impl
+     (S     : Sem_Context;
+      T     : Node_Id;
+      Depth : Natural) return Boolean
+   is
+      Full : Node_Id;
+      Cur  : Node_Id;
+   begin
+      if not Node_Valid (T) or else Depth > 32 then
+         return False;
+      end if;
+      Full := Full_Type_Decl (Specific_Type_Of (T));
+      if not Node_Valid (Full) then
+         return False;
+      end if;
+
+      if Has_Sem (Full) then
+         declare
+            Info : constant Sem_Info_Rec := Get_Sem (S, Full);
+         begin
+            if Info.Is_Controlled or else Info.Is_Lim_Ctrl then
+               return True;
+            end if;
+         end;
+      end if;
+
+      if (Node_Valid (S.Std.Ada_Controlled)
+          and then Is_Ancestor_Of (S.Std.Ada_Controlled, Full))
+        or else (Node_Valid (S.Std.Ada_Lim_Ctrl)
+                 and then Is_Ancestor_Of (S.Std.Ada_Lim_Ctrl, Full))
+      then
+         return True;
+      end if;
+
+      if Is_Array (Full) then
+         return Is_Controlled_Impl (S, Array_Component_Type (Full), Depth + 1);
+      end if;
+
+      Cur := Full;
+      for Step in 1 .. Max_Walk loop
+         exit when not Node_Valid (Cur);
+         declare
+            Rec : constant Node_Rec := Get_Node (Cur);
+            Def : constant Node_Id  := Rec.C2;
+         begin
+            if Node_Valid (Def) then
+               declare
+                  DR : constant Node_Rec := Get_Node (Def);
+               begin
+                  if DR.Def_Kind = A_Type_Definition then
+                     if DR.Type_Kind in
+                       A_Record_Type_Definition | A_Tagged_Record_Type_Definition
+                     then
+                        if Record_Def_Has_Controlled (S, DR.C1, Depth + 1) then
+                           return True;
+                        end if;
+                     elsif DR.Type_Kind = A_Derived_Record_Extension_Definition then
+                        if Record_Def_Has_Controlled (S, DR.C2, Depth + 1) then
+                           return True;
+                        end if;
+                     end if;
+                  end if;
+               end;
+            end if;
+            declare
+               Par : constant Node_Id := Immediate_Parent_Type (Cur);
+               Nxt : Node_Id;
+            begin
+               exit when not Node_Valid (Par);
+               Nxt := Full_Type_Decl (Par);
+               exit when not Node_Valid (Nxt) or else Nxt = Cur;
+               Cur := Nxt;
+            end;
+         end;
+      end loop;
+      return False;
+   end Is_Controlled_Impl;
+
+   function Record_Def_Has_Controlled
+     (S       : Sem_Context;
+      Rec_Def : Node_Id;
+      Depth   : Natural) return Boolean
+   is
+      DR : Node_Rec;
+
+      function Slice_Has_Controlled (Items : List_Slice) return Boolean is
+      begin
+         for I in 1 .. List_Length (Items) loop
+            declare
+               Item : constant Node_Id := List_Item (Items, I);
+            begin
+               if Node_Valid (Item) then
+                  declare
+                     IR : constant Node_Rec := Get_Node (Item);
+                  begin
+                     if IR.Elem_Kind = A_Declaration
+                       and then IR.Decl_Kind = A_Component_Declaration
+                     then
+                        declare
+                           CT : Node_Id := IR.Sem_Type;
+                        begin
+                           if not Node_Valid (CT) then
+                              CT := Resolve_Type_Node (IR.C1);
+                           end if;
+                           if Is_Controlled_Impl (S, CT, Depth + 1) then
+                              return True;
+                           end if;
+                        end;
+                     elsif IR.Elem_Kind = A_Definition
+                       and then IR.Def_Kind = A_Variant_Part
+                     then
+                        for V in 1 .. List_Length (IR.L1) loop
+                           declare
+                              Var : constant Node_Id := List_Item (IR.L1, V);
+                           begin
+                              if Node_Valid (Var)
+                                and then Slice_Has_Controlled (Get_Node (Var).L2)
+                              then
+                                 return True;
+                              end if;
+                           end;
+                        end loop;
+                     end if;
+                  end;
+               end if;
+            end;
+         end loop;
+         return False;
+      end Slice_Has_Controlled;
+   begin
+      if not Node_Valid (Rec_Def) or else Depth > 32 then
+         return False;
+      end if;
+      DR := Get_Node (Rec_Def);
+      if DR.Def_Kind = A_Record_Definition then
+         return Slice_Has_Controlled (DR.L1);
+      end if;
+      return False;
+   end Record_Def_Has_Controlled;
+
+   function Is_Controlled_Type (S : Sem_Context; T : Node_Id) return Boolean is
+     (Is_Controlled_Impl (S, T, 0));
+
+   function Record_Def_Has_By_Ref
+     (S       : Sem_Context;
+      Rec_Def : Node_Id;
+      Depth   : Natural) return Boolean;
+
+   function Is_By_Reference_Impl
+     (S     : Sem_Context;
+      T     : Node_Id;
+      Depth : Natural) return Boolean
+   is
+      Full : Node_Id;
+      Cur  : Node_Id;
+   begin
+      if not Node_Valid (T) or else Depth > 32 then
+         return False;
+      end if;
+      if Is_Tagged (T)
+        or else Is_Task_Type (T)
+        or else Is_Protected_Type (T)
+        or else Is_Limited (T)
+        or else Is_Controlled_Impl (S, T, Depth + 1)
+      then
+         return True;
+      end if;
+
+      Full := Full_Type_Decl (T);
+      if not Node_Valid (Full) then
+         return False;
+      end if;
+
+      if Get_Node (Full).Is_Volatile or else Get_Node (Full).Is_Atomic then
+         return True;
+      end if;
+
+      if Is_Array (Full) then
+         return Is_By_Reference_Impl (S, Array_Component_Type (Full), Depth + 1);
+      end if;
+
+      Cur := Full;
+      for Step in 1 .. Max_Walk loop
+         exit when not Node_Valid (Cur);
+         declare
+            Rec : constant Node_Rec := Get_Node (Cur);
+            Def : constant Node_Id  := Rec.C2;
+         begin
+            if Node_Valid (Def) then
+               declare
+                  DR : constant Node_Rec := Get_Node (Def);
+               begin
+                  if DR.Def_Kind = A_Type_Definition then
+                     if DR.Type_Kind in
+                       A_Record_Type_Definition | A_Tagged_Record_Type_Definition
+                     then
+                        if Record_Def_Has_By_Ref (S, DR.C1, Depth + 1) then
+                           return True;
+                        end if;
+                     elsif DR.Type_Kind = A_Derived_Record_Extension_Definition then
+                        if Record_Def_Has_By_Ref (S, DR.C2, Depth + 1) then
+                           return True;
+                        end if;
+                     end if;
+                  end if;
+               end;
+            end if;
+            declare
+               Par : constant Node_Id := Immediate_Parent_Type (Cur);
+               Nxt : Node_Id;
+            begin
+               exit when not Node_Valid (Par);
+               Nxt := Full_Type_Decl (Par);
+               exit when not Node_Valid (Nxt) or else Nxt = Cur;
+               Cur := Nxt;
+            end;
+         end;
+      end loop;
+      return False;
+   end Is_By_Reference_Impl;
+
+   function Record_Def_Has_By_Ref
+     (S       : Sem_Context;
+      Rec_Def : Node_Id;
+      Depth   : Natural) return Boolean
+   is
+      DR : Node_Rec;
+
+      function Slice_Has_By_Ref (Items : List_Slice) return Boolean is
+      begin
+         for I in 1 .. List_Length (Items) loop
+            declare
+               Item : constant Node_Id := List_Item (Items, I);
+            begin
+               if Node_Valid (Item) then
+                  declare
+                     IR : constant Node_Rec := Get_Node (Item);
+                  begin
+                     if IR.Elem_Kind = A_Declaration
+                       and then IR.Decl_Kind = A_Component_Declaration
+                     then
+                        declare
+                           CT : Node_Id := IR.Sem_Type;
+                        begin
+                           if not Node_Valid (CT) then
+                              CT := Resolve_Type_Node (IR.C1);
+                           end if;
+                           if Is_By_Reference_Impl (S, CT, Depth + 1) then
+                              return True;
+                           end if;
+                        end;
+                     elsif IR.Elem_Kind = A_Definition
+                       and then IR.Def_Kind = A_Variant_Part
+                     then
+                        for V in 1 .. List_Length (IR.L1) loop
+                           declare
+                              Var : constant Node_Id := List_Item (IR.L1, V);
+                           begin
+                              if Node_Valid (Var)
+                                and then Slice_Has_By_Ref (Get_Node (Var).L2)
+                              then
+                                 return True;
+                              end if;
+                           end;
+                        end loop;
+                     end if;
+                  end;
+               end if;
+            end;
+         end loop;
+         return False;
+      end Slice_Has_By_Ref;
+   begin
+      if not Node_Valid (Rec_Def) or else Depth > 32 then
+         return False;
+      end if;
+      DR := Get_Node (Rec_Def);
+      if DR.Def_Kind = A_Record_Definition then
+         return Slice_Has_By_Ref (DR.L1);
+      end if;
+      return False;
+   end Record_Def_Has_By_Ref;
+
+   function Is_By_Reference (S : Sem_Context; T : Node_Id) return Boolean is
+     (Is_By_Reference_Impl (S, T, 0));
+
+   -- =========================================================================
+   -- Array & Access Component/Designated Type Extraction
+   -- =========================================================================
+
+   function Array_Dimensions (T : Node_Id) return Natural is
+      Def : constant Node_Id := Find_Array_Def (T);
+   begin
+      if not Node_Valid (Def) then
+         return 0;
+      end if;
+      return List_Length (Get_Node (Def).L1);
+   end Array_Dimensions;
+
+   function Array_Component_Type (T : Node_Id) return Node_Id is
+      Def  : constant Node_Id := Find_Array_Def (T);
+      Comp : Node_Id;
+   begin
+      if not Node_Valid (Def) then
+         return Nil_Node_Id;
+      end if;
+      Comp := Get_Node (Def).C1;
+      if not Node_Valid (Comp) then
+         return Nil_Node_Id;
+      end if;
+      if Node_Valid (Get_Node (Comp).Sem_Type) then
+         return Resolve_Type_Node (Get_Node (Comp).Sem_Type);
+      end if;
+      return Resolve_Type_Node (Comp);
+   end Array_Component_Type;
+
+   function Array_Index_Type (T : Node_Id; Dim : Positive) return Node_Id is
+      Def  : constant Node_Id := Find_Array_Def (T);
+      Idx  : Node_Id;
+      IR   : Node_Rec;
+      Res  : Node_Id := Nil_Node_Id;
+   begin
+      if not Node_Valid (Def) then
+         return Nil_Node_Id;
+      end if;
+      if Dim > List_Length (Get_Node (Def).L1) then
+         return Nil_Node_Id;
+      end if;
+      Idx := List_Item (Get_Node (Def).L1, Dim);
+      if not Node_Valid (Idx) then
+         return Nil_Node_Id;
+      end if;
+      IR := Get_Node (Idx);
+      if Node_Valid (IR.Sem_Type) then
+         return Resolve_Type_Node (IR.Sem_Type);
+      end if;
+      if IR.Elem_Kind = A_Definition
+        and then IR.Def_Kind in A_Discrete_Subtype_Definition | A_Discrete_Range
+      then
+         case IR.Disc_Range_Kind is
+            when A_Discrete_Subtype_Indication =>
+               Res := Resolve_Type_Node (IR.C1);
+            when A_Discrete_Simple_Expression_Range =>
+               if Node_Valid (IR.C1) and then Node_Valid (Get_Node (IR.C1).Sem_Type) then
+                  Res := Resolve_Type_Node (Get_Node (IR.C1).Sem_Type);
+               elsif Node_Valid (IR.C2) and then Node_Valid (Get_Node (IR.C2).Sem_Type) then
+                  Res := Resolve_Type_Node (Get_Node (IR.C2).Sem_Type);
+               end if;
+            when A_Discrete_Range_Attribute_Reference =>
+               if Node_Valid (IR.C3) then
+                  Res := Resolve_Type_Node (IR.C3);
+               end if;
+            when Not_A_Discrete_Range =>
+               Res := Resolve_Type_Node (Idx);
+         end case;
+         return Res;
+      end if;
+      return Resolve_Type_Node (Idx);
+   end Array_Index_Type;
+
+   function Designated_Type (T : Node_Id) return Node_Id is
+      Def : constant Node_Id := Find_Access_Def (T);
+      DR  : Node_Rec;
+   begin
+      if not Node_Valid (Def) then
+         return Nil_Node_Id;
+      end if;
+      DR := Get_Node (Def);
+      if DR.Access_Type_Kind not in Access_To_Object_Definition then
+         return Nil_Node_Id;
+      end if;
+      if Node_Valid (DR.C1) then
+         declare
+            Sub_Ind : constant Node_Id := DR.C1;
+            SR      : constant Node_Rec := Get_Node (Sub_Ind);
+         begin
+            if Node_Valid (SR.Sem_Type) then
+               return Resolve_Type_Node (SR.Sem_Type);
+            end if;
+            return Resolve_Type_Node (Sub_Ind);
+         end;
+      end if;
+      if Node_Valid (DR.Sem_Type) then
+         return Resolve_Type_Node (DR.Sem_Type);
+      end if;
+      return Nil_Node_Id;
+   end Designated_Type;
+
+   -- =========================================================================
+   -- Tagged & Class-Wide Relationships (RM 3.4.1, 3.9)
+   -- =========================================================================
+
+   function Make_Class_Wide_Type
+     (S          : in out Sem_Context;
+      Specific_T : Node_Id) return Node_Id
+   is
+      pragma Unreferenced (S);
+      Norm : constant Node_Id := Resolve_Type_Node (Specific_T);
+      Base : Node_Id;
+      Full : Node_Id;
+      CW   : Node_Id;
+      DefN : Node_Id;
+      BR   : Node_Rec;
+      FR   : Node_Rec;
+      CR   : Node_Rec;
+      DR   : Node_Rec;
+   begin
+      if not Node_Valid (Norm) then
+         return Nil_Node_Id;
+      end if;
+      if Is_Class_Wide (Norm) then
+         return Base_Type_Decl (Norm);
+      end if;
+
+      Base := Base_Type_Decl (Norm);
+      Full := Full_Type_Decl (Base);
+      if not Node_Valid (Base) then
+         return Nil_Node_Id;
+      end if;
+
+      --  Check cached class-wide node on Base or Full
+      BR := Get_Node (Base);
+      if Node_Valid (BR.Sem_Extra)
+        and then Get_Node (BR.Sem_Extra).Is_Class_Wide
+      then
+         return BR.Sem_Extra;
+      end if;
+
+      if Node_Valid (Full) and then Full /= Base then
+         FR := Get_Node (Full);
+         if Node_Valid (FR.Sem_Extra)
+           and then Get_Node (FR.Sem_Extra).Is_Class_Wide
+         then
+            if not Node_Valid (BR.Sem_Extra) then
+               BR.Sem_Extra := FR.Sem_Extra;
+               Set_Node (Base, BR);
+            end if;
+            return FR.Sem_Extra;
+         end if;
+      end if;
+
+      --  Create new implicit class-wide subtype declaration node
+      CW   := New_Node (BR.Unit, A_Declaration, BR.Span);
+      DefN := New_Node (BR.Unit, A_Defining_Name, BR.Span);
+
+      DR := Get_Node (DefN);
+      DR.Def_Name_Kind      := A_Defining_Identifier;
+      DR.Name               := Intern (Decl_Name_Str (Base) & "'Class");
+      DR.Parent             := CW;
+      DR.Sem_Decl           := CW;
+      DR.Sem_Type           := CW;
+      DR.Is_Part_Of_Implicit := True;
+      Set_Node (DefN, DR);
+
+      CR := Get_Node (CW);
+      CR.Decl_Kind           := A_Subtype_Declaration;
+      CR.Decl_Origin         := An_Implicit_Predefined_Declaration;
+      CR.Parent              := BR.Parent;
+      CR.L1                  := Make_List_1 (DefN, Parent => CW);
+      CR.Sem_Base_Type       := Base;
+      CR.Sem_Type            := Base;
+      CR.Sem_Root_Type       := Root_Type_Decl (Base);
+      CR.Sem_Acc_Level       := BR.Sem_Acc_Level;
+      CR.Is_Part_Of_Implicit := True;
+      CR.Is_Class_Wide       := True;
+      CR.Is_Tagged           := True;
+      CR.Is_Limited          := Is_Limited (Base);
+      CR.Is_Abstract         := False;
+      CR.Is_Frozen           := BR.Is_Frozen;
+      Set_Node (CW, CR);
+
+      --  Cache on Base and Full (if not already occupied)
+      if not Node_Valid (BR.Sem_Extra) then
+         BR.Sem_Extra := CW;
+         Set_Node (Base, BR);
+      end if;
+      if Node_Valid (Full) and then Full /= Base then
+         FR := Get_Node (Full);
+         if not Node_Valid (FR.Sem_Extra) then
+            FR.Sem_Extra := CW;
+            Set_Node (Full, FR);
+         end if;
+      end if;
+
+      return CW;
+   end Make_Class_Wide_Type;
+
+   function Specific_Type_Of (T : Node_Id) return Node_Id is
+      Cur : Node_Id := Resolve_Type_Node (T);
+   begin
+      if not Node_Valid (Cur) then
+         return Nil_Node_Id;
+      end if;
+
+      for Step in 1 .. Max_Walk loop
+         exit when not Node_Valid (Cur);
+         declare
+            Rec : constant Node_Rec := Get_Node (Cur);
+         begin
+            if Rec.Is_Class_Wide then
+               if Node_Valid (Rec.Sem_Base_Type)
+                 and then Rec.Sem_Base_Type /= Cur
+               then
+                  return Base_Type_Decl (Rec.Sem_Base_Type);
+               elsif Node_Valid (Rec.Sem_Type) and then Rec.Sem_Type /= Cur then
+                  return Base_Type_Decl (Rec.Sem_Type);
+               end if;
+               return Cur;
+            end if;
+            if Rec.Decl_Kind = A_Subtype_Declaration then
+               declare
+                  Next : constant Node_Id := Unwind_One_Subtype (Cur);
+               begin
+                  exit when not Node_Valid (Next) or else Next = Cur;
+                  Cur := Next;
+               end;
+            else
+               exit;
+            end if;
+         end;
+      end loop;
+      return Base_Type_Decl (Cur);
+   end Specific_Type_Of;
+
+   function Is_Ancestor_Of
+     (Ancestor   : Node_Id;
+      Descendant : Node_Id) return Boolean
+   is
+      A_Spec : constant Node_Id := Specific_Type_Of (Ancestor);
+      A_Base : constant Node_Id := Base_Type_Decl (A_Spec);
+      A_Full : constant Node_Id := Full_Type_Decl (A_Spec);
+      Cur    : Node_Id := Specific_Type_Of (Descendant);
+   begin
+      if not Node_Valid (A_Spec) or else not Node_Valid (Cur) then
+         return False;
+      end if;
+
+      for Step in 1 .. Max_Walk loop
+         exit when not Node_Valid (Cur);
+         declare
+            C_Base : constant Node_Id := Base_Type_Decl (Cur);
+            C_Full : constant Node_Id := Full_Type_Decl (C_Base);
+            Next   : Node_Id := Nil_Node_Id;
+         begin
+            if Cur = Ancestor
+              or else C_Base = A_Base
+              or else C_Base = A_Full
+              or else (Node_Valid (C_Full)
+                       and then (C_Full = A_Base or else C_Full = A_Full))
+            then
+               return True;
+            end if;
+
+            --  Walk derived / private-extension parent chain
+            Next := Immediate_Parent_Type (C_Full);
+            if not Node_Valid (Next) and then C_Base /= C_Full then
+               Next := Immediate_Parent_Type (C_Base);
+            end if;
+            exit when not Node_Valid (Next)
+              or else Next = Cur
+              or else Next = C_Base
+              or else Next = C_Full;
+            Cur := Specific_Type_Of (Next);
+         end;
+      end loop;
+      return False;
+   end Is_Ancestor_Of;
+
+   function Is_Anon_Access_Type (S : Sem_Context; T : Node_Id) return Boolean is
+      B : constant Node_Id := Base_Type_Decl (T);
+   begin
+      if not Node_Valid (B) or else Is_Universal_Access (S, B) then
+         return False;
+      end if;
+      return Is_Access_To_Object (B)
+        and then Get_Node (B).Is_Part_Of_Implicit
+        and then Get_Node (B).Decl_Origin = An_Implicit_Predefined_Declaration;
+   end Is_Anon_Access_Type;
+
+   function Types_Match
+     (S          : Sem_Context;
+      Actual_T   : Node_Id;
+      Expected_T : Node_Id) return Boolean
+   is
+      A : constant Node_Id := Resolve_Type_Node (Actual_T);
+      E : constant Node_Id := Resolve_Type_Node (Expected_T);
+   begin
+      if not Node_Valid (A) or else not Node_Valid (E) then
+         return False;
+      end if;
+      if A = E then
+         return True;
+      end if;
+
+      --  Universal types (RM 8.6(25-29))
+      if Is_Universal_Int (S, A) and then Is_Integer (E) then
+         return True;
+      end if;
+      if Is_Universal_Int (S, E) and then Is_Integer (A) then
+         return True;
+      end if;
+      if Is_Universal_Real (S, A) and then Is_Real (E) then
+         return True;
+      end if;
+      if Is_Universal_Real (S, E) and then Is_Real (A) then
+         return True;
+      end if;
+      if Is_Universal_Fixed (S, A) and then Is_Fixed_Point (E) then
+         return True;
+      end if;
+      if Is_Universal_Fixed (S, E) and then Is_Fixed_Point (A) then
+         return True;
+      end if;
+      if Is_Universal_Access (S, A) and then Is_Access (E) then
+         return True;
+      end if;
+      if Is_Universal_Access (S, E) and then Is_Access (A) then
+         return True;
+      end if;
+
+      --  Class-wide matching (RM 3.4.1(10), 8.6(23))
+      if Is_Class_Wide (E) then
+         if Is_Tagged (A) then
+            return Is_Ancestor_Of (Specific_Type_Of (E), Specific_Type_Of (A));
+         end if;
+         return False;
+      end if;
+      if Is_Class_Wide (A) then
+         return False;
+      end if;
+
+      --  Same base type / subtype / private-full view matching
+      declare
+         AB : constant Node_Id := Base_Type_Decl (A);
+         EB : constant Node_Id := Base_Type_Decl (E);
+         AF : constant Node_Id := Full_Type_Decl (AB);
+         EF : constant Node_Id := Full_Type_Decl (EB);
+      begin
+         if AB = EB then
+            return True;
+         end if;
+         if Node_Valid (AF) and then AF = EF then
+            return True;
+         end if;
+      end;
+
+      --  Implicit conversion from named general/pool access to anonymous access parameter
+      if Is_Anon_Access_Type (S, E) and then Is_Access_To_Object (A) then
+         if Is_Access_Constant (A) and then not Is_Access_Constant (E) then
+            return False;
+         end if;
+         return Types_Match (S, Designated_Type (A), Designated_Type (E));
+      end if;
+
+      return False;
+   end Types_Match;
+
+   function Is_Convertible
+     (S      : Sem_Context;
+      From_T : Node_Id;
+      To_T   : Node_Id) return Boolean
+   is
+      F : constant Node_Id := Resolve_Type_Node (From_T);
+      T : constant Node_Id := Resolve_Type_Node (To_T);
+   begin
+      if not Node_Valid (F) or else not Node_Valid (T) then
+         return False;
+      end if;
+
+      --  Same type or directly matching types (subtypes, views, universals)
+      if Types_Match (S, F, T) or else Types_Match (S, T, F) then
+         return True;
+      end if;
+
+      --  Numeric-to-numeric (RM 4.6(9))
+      if Is_Numeric (F) and then Is_Numeric (T) then
+         return True;
+      end if;
+
+      --  Array-to-array (RM 4.6(10-12))
+      if Is_Array (F) and then Is_Array (T) then
+         declare
+            D_F : constant Natural := Array_Dimensions (F);
+            D_T : constant Natural := Array_Dimensions (T);
+         begin
+            if D_F > 0 and then D_F = D_T then
+               declare
+                  Idx_Ok : Boolean := True;
+               begin
+                  for D in 1 .. D_F loop
+                     if not Is_Convertible
+                       (S, Array_Index_Type (F, D), Array_Index_Type (T, D))
+                     then
+                        Idx_Ok := False;
+                        exit;
+                     end if;
+                  end loop;
+                  if Idx_Ok
+                    and then Subtypes_Statically_Match
+                      (S, Array_Component_Type (F), Array_Component_Type (T))
+                  then
+                     return True;
+                  end if;
+               end;
+            end if;
+         end;
+         --  Same-root derived array types also convert (RM 4.6(21))
+         declare
+            RF : constant Node_Id := Root_Type_Decl (F);
+            RT : constant Node_Id := Root_Type_Decl (T);
+         begin
+            if Node_Valid (RF) and then RF = RT then
+               return True;
+            end if;
+         end;
+         return False;
+      end if;
+
+      --  Access-to-object conversion (RM 4.6(13-17))
+      if Is_Access_To_Object (F) and then Is_Access_To_Object (T) then
+         if Is_Universal_Access (S, F) or else Is_Universal_Access (S, T) then
+            return True;
+         end if;
+         --  Same-root derived access types (RM 4.6(21))
+         declare
+            RF : constant Node_Id := Root_Type_Decl (F);
+            RT : constant Node_Id := Root_Type_Decl (T);
+         begin
+            if Node_Valid (RF) and then RF = RT then
+               return True;
+            end if;
+         end;
+         --  Cannot convert access-to-constant to access-to-variable (RM 4.6(15))
+         if Is_Access_Constant (F) and then not Is_Access_Constant (T) then
+            return False;
+         end if;
+         --  Target must be a general access type (or anonymous access) (RM 4.6(14))
+         if not Is_General_Access (T) and then not Is_Anon_Access_Type (S, T) then
+            return False;
+         end if;
+         declare
+            DF : constant Node_Id := Designated_Type (F);
+            DT : constant Node_Id := Designated_Type (T);
+         begin
+            if not Node_Valid (DF) or else not Node_Valid (DT) then
+               return False;
+            end if;
+            --  Tagged designated types: upcast or downcast along derivation hierarchy
+            if Is_Tagged (DF) and then Is_Tagged (DT) then
+               return Is_Ancestor_Of (Specific_Type_Of (DT), Specific_Type_Of (DF))
+                 or else Is_Ancestor_Of (Specific_Type_Of (DF), Specific_Type_Of (DT));
+            end if;
+            --  Same designated type (or convertible array types)
+            if Full_Type_Decl (DF) = Full_Type_Decl (DT) then
+               return True;
+            end if;
+            if Is_Array (DF) and then Is_Array (DT) then
+               return Is_Convertible (S, DF, DT);
+            end if;
+            return False;
+         end;
+      end if;
+
+      --  Access-to-subprogram conversion (RM 4.6(18-20))
+      if Is_Access_To_Subprogram (F) and then Is_Access_To_Subprogram (T) then
+         if Is_Universal_Access (S, F) or else Is_Universal_Access (S, T) then
+            return True;
+         end if;
+         declare
+            RF : constant Node_Id := Root_Type_Decl (F);
+            RT : constant Node_Id := Root_Type_Decl (T);
+         begin
+            if Node_Valid (RF) and then RF = RT then
+               return True;
+            end if;
+         end;
+         declare
+            DF : constant Node_Id := Find_Access_Def (F);
+            DT : constant Node_Id := Find_Access_Def (T);
+         begin
+            if Node_Valid (DF) and then Node_Valid (DT) then
+               --  Protected vs non-protected must match
+               if Get_Node (DF).Access_Type_Kind /= Get_Node (DT).Access_Type_Kind then
+                  return False;
+               end if;
+               return Profiles_Conform (S, DF, DT, Conf_Subtype);
+            end if;
+         end;
+         return False;
+      end if;
+
+      --  Tagged types (RM 4.6(21-24))
+      if Is_Tagged (F) and then Is_Tagged (T) then
+         declare
+            SF : constant Node_Id := Specific_Type_Of (F);
+            ST : constant Node_Id := Specific_Type_Of (T);
+         begin
+            --  Upward conversion (descendant -> ancestor, specific or class-wide)
+            if Is_Ancestor_Of (ST, SF) then
+               return True;
+            end if;
+            --  Downward conversion from class-wide (Ancestor'Class -> Descendant['Class])
+            if Is_Class_Wide (F) and then Is_Ancestor_Of (SF, ST) then
+               return True;
+            end if;
+            return False;
+         end;
+      end if;
+
+      --  Non-tagged same-root derived types (RM 4.6(21))
+      if not Is_Tagged (F) and then not Is_Tagged (T) then
+         declare
+            RF : constant Node_Id := Root_Type_Decl (F);
+            RT : constant Node_Id := Root_Type_Decl (T);
+         begin
+            if Node_Valid (RF) and then RF = RT then
+               return True;
+            end if;
+         end;
+      end if;
+
+      return False;
+   end Is_Convertible;
+
+   -- =========================================================================
+   -- Subtype Static Matching (RM 4.9.1) & Subprogram Conformance (RM 6.3.1)
+   -- =========================================================================
+
+   function Static_Vals_Equal (A, B : Static_Val) return Boolean is
+   begin
+      if A.Kind /= B.Kind or else A.Kind = SV_None then
+         return False;
+      end if;
+      case A.Kind is
+         when SV_Int =>
+            return A.Int_Val = B.Int_Val;
+         when SV_Real =>
+            return A.Real_Val = B.Real_Val;
+         when SV_Enum =>
+            return A.Enum_Pos = B.Enum_Pos;
+         when SV_String =>
+            return A.Str_Val = B.Str_Val;
+         when SV_Null =>
+            return True;
+         when SV_None =>
+            return False;
+      end case;
+   end Static_Vals_Equal;
+
+   function Is_Null_Static_Range (Lo, Hi : Static_Val) return Boolean is
+   begin
+      if Lo.Kind /= Hi.Kind or else Lo.Kind = SV_None then
+         return False;
+      end if;
+      case Lo.Kind is
+         when SV_Int =>
+            return Lo.Int_Val > Hi.Int_Val;
+         when SV_Real =>
+            return Lo.Real_Val > Hi.Real_Val;
+         when SV_Enum =>
+            return Lo.Enum_Pos > Hi.Enum_Pos;
+         when others =>
+            return False;
+      end case;
+   end Is_Null_Static_Range;
+
+   -- Unwind unconstrained subtype declarations (subtype S is T;)
+   function Unwind_Unconstrained_Subtypes (T : Node_Id) return Node_Id is
+      Cur : Node_Id := Resolve_Type_Node (T);
+   begin
+      for Step in 1 .. Max_Walk loop
+         exit when not Node_Valid (Cur);
+         declare
+            Rec : constant Node_Rec := Get_Node (Cur);
+         begin
+            if Rec.Is_Class_Wide or else Rec.Decl_Kind /= A_Subtype_Declaration then
+               exit;
+            end if;
+            --  Stop if this subtype declaration introduces a constraint
+            if Node_Valid (Rec.C2)
+              and then Get_Node (Rec.C2).Def_Kind = A_Subtype_Indication
+              and then Node_Valid (Get_Node (Rec.C2).C2)
+            then
+               exit;
+            end if;
+            declare
+               Next : constant Node_Id := Unwind_One_Subtype (Cur);
+            begin
+               exit when not Node_Valid (Next) or else Next = Cur;
+               Cur := Next;
+            end;
+         end;
+      end loop;
+      return Cur;
+   end Unwind_Unconstrained_Subtypes;
+
+   function Subtypes_Statically_Match
+     (S      : Sem_Context;
+      T1, T2 : Node_Id) return Boolean
+   is
+      S1 : constant Node_Id := Unwind_Unconstrained_Subtypes (T1);
+      S2 : constant Node_Id := Unwind_Unconstrained_Subtypes (T2);
+   begin
+      if not Node_Valid (S1) or else not Node_Valid (S2) then
+         return False;
+      end if;
+      if S1 = S2 then
+         return True;
+      end if;
+
+      --  Class-wide status must agree
+      if Is_Class_Wide (S1) /= Is_Class_Wide (S2) then
+         return False;
+      end if;
+      if Is_Class_Wide (S1) then
+         return Full_Type_Decl (Specific_Type_Of (S1)) =
+           Full_Type_Decl (Specific_Type_Of (S2));
+      end if;
+
+      --  Underlying type must be identical
+      declare
+         F1 : constant Node_Id := Full_Type_Decl (S1);
+         F2 : constant Node_Id := Full_Type_Decl (S2);
+      begin
+         if not Node_Valid (F1) or else F1 /= F2 then
+            return False;
+         end if;
+      end;
+
+      --  Private view and its own full view statically match
+      if Base_Type_Decl (S1) = S1 and then Base_Type_Decl (S2) = S2 then
+         return True;
+      end if;
+
+      --  Static scalar subtypes (RM 4.9.1(1-2))
+      if Is_Scalar (S1) then
+         if Has_Sem (S1) and then Has_Sem (S2) then
+            declare
+               I1 : constant Sem_Info_Rec := Get_Sem (S, S1);
+               I2 : constant Sem_Info_Rec := Get_Sem (S, S2);
+            begin
+               if I1.Has_Static_Lo and then I1.Has_Static_Hi
+                 and then I2.Has_Static_Lo and then I2.Has_Static_Hi
+               then
+                  --  Check digits/delta accuracy if real
+                  if I1.Digits_Val /= I2.Digits_Val then
+                     return False;
+                  end if;
+                  if I1.Has_Delta /= I2.Has_Delta
+                    or else (I1.Has_Delta and then I1.Delta_Val /= I2.Delta_Val)
+                  then
+                     return False;
+                  end if;
+                  if Is_Null_Static_Range (I1.Static_Lo, I1.Static_Hi)
+                    and then Is_Null_Static_Range (I2.Static_Lo, I2.Static_Hi)
+                  then
+                     return True;
+                  end if;
+                  return Static_Vals_Equal (I1.Static_Lo, I2.Static_Lo)
+                    and then Static_Vals_Equal (I1.Static_Hi, I2.Static_Hi);
+               end if;
+            end;
+         end if;
+         return False;
+      end if;
+
+      --  Non-scalar constrained subtypes: check index constraints if both static
+      if Is_Array (S1) then
+         declare
+            R1 : constant Node_Rec := Get_Node (S1);
+            R2 : constant Node_Rec := Get_Node (S2);
+            C1 : Node_Id := Nil_Node_Id;
+            C2 : Node_Id := Nil_Node_Id;
+         begin
+            if R1.Decl_Kind = A_Subtype_Declaration and then Node_Valid (R1.C2) then
+               C1 := Get_Node (R1.C2).C2;
+            end if;
+            if R2.Decl_Kind = A_Subtype_Declaration and then Node_Valid (R2.C2) then
+               C2 := Get_Node (R2.C2).C2;
+            end if;
+            if not Node_Valid (C1) and then not Node_Valid (C2) then
+               return True;
+            end if;
+            if Node_Valid (C1) and then Node_Valid (C2)
+              and then Get_Node (C1).Constraint_Kind = An_Index_Constraint
+              and then Get_Node (C2).Constraint_Kind = An_Index_Constraint
+            then
+               declare
+                  L1 : constant List_Slice := Get_Node (C1).L1;
+                  L2 : constant List_Slice := Get_Node (C2).L1;
+               begin
+                  if List_Length (L1) /= List_Length (L2) then
+                     return False;
+                  end if;
+                  for D in 1 .. List_Length (L1) loop
+                     declare
+                        D1 : constant Node_Id := List_Item (L1, D);
+                        D2 : constant Node_Id := List_Item (L2, D);
+                     begin
+                        if not (Has_Sem (D1) and then Has_Sem (D2)) then
+                           return False;
+                        end if;
+                        declare
+                           I1 : constant Sem_Info_Rec := Get_Sem (S, D1);
+                           I2 : constant Sem_Info_Rec := Get_Sem (S, D2);
+                        begin
+                           if not (I1.Has_Static_Lo and then I1.Has_Static_Hi
+                                   and then I2.Has_Static_Lo
+                                   and then I2.Has_Static_Hi)
+                           then
+                              return False;
+                           end if;
+                           if Is_Null_Static_Range (I1.Static_Lo, I1.Static_Hi)
+                             and then Is_Null_Static_Range (I2.Static_Lo, I2.Static_Hi)
+                           then
+                              null;
+                           elsif not (Static_Vals_Equal (I1.Static_Lo, I2.Static_Lo)
+                                      and then Static_Vals_Equal
+                                        (I1.Static_Hi, I2.Static_Hi))
+                           then
+                              return False;
+                           end if;
+                        end;
+                     end;
+                  end loop;
+                  return True;
+               end;
+            end if;
+         end;
+      end if;
+
+      --  Both unconstrained of the same base type
+      if not Has_Composite_Constraint_In_Chain (S1)
+        and then not Has_Composite_Constraint_In_Chain (S2)
+      then
+         return True;
+      end if;
+
+      return False;
+   end Subtypes_Statically_Match;
+
+   -- Parameter profile extraction for Profiles_Conform (RM 6.3.1)
+   type Flat_Param is record
+      Name         : Name_Id    := Nil_Name_Id;
+      Mode         : Mode_Kinds := An_In_Mode;
+      Is_Access    : Boolean    := False;
+      Param_Type   : Node_Id    := Nil_Node_Id;
+      Has_Default  : Boolean    := False;
+      Default_Expr : Node_Id    := Nil_Node_Id;
+   end record;
+
+   package Flat_Param_Vecs is new Ada.Containers.Vectors (Positive, Flat_Param);
+
+   function Normalize_Mode (M : Mode_Kinds) return Mode_Kinds is
+   begin
+      if M = A_Default_In_Mode or else M = Not_A_Mode then
+         return An_In_Mode;
+      end if;
+      return M;
+   end Normalize_Mode;
+
+   procedure Extract_Profile
+     (Node       : Node_Id;
+      Valid      : out Boolean;
+      Is_Func    : out Boolean;
+      Params     : out Flat_Param_Vecs.Vector;
+      Ret_Type   : out Node_Id)
+   is
+      Rec        : Node_Rec;
+      Param_List : List_Slice := Empty_Slice;
+      Ret_Mark   : Node_Id := Nil_Node_Id;
+   begin
+      Valid    := False;
+      Is_Func  := False;
+      Ret_Type := Nil_Node_Id;
+      Params.Clear;
+
+      if not Node_Valid (Node) then
+         return;
+      end if;
+      Rec := Get_Node (Node);
+
+      if Rec.Elem_Kind = A_Declaration then
+         case Rec.Decl_Kind is
+            when A_Procedure_Declaration |
+                 A_Procedure_Body_Declaration |
+                 A_Procedure_Body_Stub |
+                 A_Procedure_Renaming_Declaration |
+                 A_Generic_Procedure_Declaration |
+                 A_Formal_Procedure_Declaration |
+                 An_Entry_Declaration |
+                 An_Entry_Body_Declaration =>
+               Valid      := True;
+               Is_Func    := False;
+               Param_List := Rec.L2;
+
+            when A_Function_Declaration |
+                 A_Function_Body_Declaration |
+                 A_Function_Body_Stub |
+                 A_Function_Renaming_Declaration |
+                 A_Generic_Function_Declaration |
+                 A_Formal_Function_Declaration =>
+               Valid      := True;
+               Is_Func    := True;
+               Param_List := Rec.L2;
+               Ret_Mark   := Rec.C1;
+
+            when An_Ordinary_Type_Declaration |
+                 A_Formal_Type_Declaration |
+                 A_Subtype_Declaration =>
+               declare
+                  FT : constant Node_Id := Full_Type_Decl (Node);
+                  VD : constant Node_Id :=
+                    (if Node_Valid (FT) then Get_Node (FT).C2 else Nil_Node_Id);
+               begin
+                  if Node_Valid (VD) and then Get_Node (VD).Elem_Kind = A_Definition then
+                     Extract_Profile (VD, Valid, Is_Func, Params, Ret_Type);
+                  end if;
+                  return;
+               end;
+
+            when others =>
+               return;
+         end case;
+      elsif Rec.Elem_Kind = A_Definition
+        and then ((Rec.Def_Kind = A_Type_Definition
+                   and then Rec.Type_Kind = An_Access_Type_Definition)
+                  or else (Rec.Def_Kind = A_Formal_Type_Definition
+                           and then Rec.Formal_Type_Kind =
+                             A_Formal_Access_Type_Definition))
+        and then Rec.Access_Type_Kind in Access_To_Subprogram_Definition
+      then
+         Valid      := True;
+         Is_Func    := Rec.Access_Type_Kind in
+           An_Access_To_Function | An_Access_To_Protected_Function;
+         Param_List := Rec.L1;
+         Ret_Mark   := Rec.C3;
+      else
+         return;
+      end if;
+
+      --  Flatten parameter specifications (A, B : T -> two entries)
+      for I in 1 .. List_Length (Param_List) loop
+         declare
+            P_Node : constant Node_Id := List_Item (Param_List, I);
+         begin
+            if Node_Valid (P_Node) then
+               declare
+                  PR     : constant Node_Rec := Get_Node (P_Node);
+                  Is_Acc : constant Boolean :=
+                    PR.Trait_Kind = An_Access_Definition_Trait;
+                  PT     : Node_Id := Nil_Node_Id;
+                  N_Cnt  : constant Natural := List_Length (PR.L1);
+               begin
+                  if Is_Acc then
+                     if Node_Valid (PR.C1) then
+                        PT := Resolve_Type_Node (PR.C1);
+                     end if;
+                     if not Node_Valid (PT) and then Node_Valid (PR.Sem_Type) then
+                        if Is_Access_To_Object (PR.Sem_Type) then
+                           PT := Designated_Type (PR.Sem_Type);
+                        else
+                           PT := Resolve_Type_Node (PR.Sem_Type);
+                        end if;
+                     end if;
+                  else
+                     if Node_Valid (PR.Sem_Type) then
+                        PT := Resolve_Type_Node (PR.Sem_Type);
+                     end if;
+                     if not Node_Valid (PT) and then Node_Valid (PR.C1) then
+                        PT := Resolve_Type_Node (PR.C1);
+                     end if;
+                  end if;
+
+                  if N_Cnt = 0 then
+                     Params.Append
+                       ((Name         => PR.Name,
+                         Mode         => Normalize_Mode (PR.Mode_Kind),
+                         Is_Access    => Is_Acc,
+                         Param_Type   => PT,
+                         Has_Default  => Node_Valid (PR.C2),
+                         Default_Expr => PR.C2));
+                  else
+                     for J in 1 .. N_Cnt loop
+                        declare
+                           DN : constant Node_Id := List_Item (PR.L1, J);
+                        begin
+                           Params.Append
+                             ((Name         => Get_Node (DN).Name,
+                               Mode         => Normalize_Mode (PR.Mode_Kind),
+                               Is_Access    => Is_Acc,
+                               Param_Type   => PT,
+                               Has_Default  => Node_Valid (PR.C2),
+                               Default_Expr => PR.C2));
+                        end;
+                     end loop;
+                  end if;
+               end;
+            end if;
+         end;
+      end loop;
+
+      if Is_Func then
+         if Node_Valid (Ret_Mark) then
+            Ret_Type := Resolve_Type_Node (Ret_Mark);
+         end if;
+         if not Node_Valid (Ret_Type) and then Node_Valid (Rec.Sem_Type) then
+            Ret_Type := Resolve_Type_Node (Rec.Sem_Type);
+         end if;
+      end if;
+   end Extract_Profile;
+
+   function Same_Type_For_Conf (T1, T2 : Node_Id) return Boolean is
+   begin
+      if not Node_Valid (T1) or else not Node_Valid (T2) then
+         return False;
+      end if;
+      if Is_Class_Wide (T1) /= Is_Class_Wide (T2) then
+         return False;
+      end if;
+      return Full_Type_Decl (Specific_Type_Of (T1)) =
+        Full_Type_Decl (Specific_Type_Of (T2));
+   end Same_Type_For_Conf;
+
+   -- RM 6.3.1(19-24): Full conformance of default expressions
+   function Exprs_Fully_Conform
+     (S      : Sem_Context;
+      E1, E2 : Node_Id;
+      Depth  : Natural := 0) return Boolean
+   is
+      R1, R2 : Node_Rec;
+
+      function Resolved_Entity (R : Node_Rec) return Node_Id is
+      begin
+         if Node_Valid (R.Sem_Def) then
+            return R.Sem_Def;
+         elsif Node_Valid (R.Sem_Decl) then
+            return R.Sem_Decl;
+         end if;
+         return Nil_Node_Id;
+      end Resolved_Entity;
+
+      -- True for direct names and expanded names (prefix denotes a scope/package/enclosing
+      -- declarative region, NOT an object — RM 6.3.1(21-22)).
+      function Is_Direct_Or_Expanded_Name (R : Node_Rec) return Boolean is
+      begin
+         if R.Elem_Kind /= An_Expression then
+            return False;
+         end if;
+         if R.Expr_Kind in
+           An_Identifier | An_Enumeration_Literal | An_Operator_Symbol
+         then
+            return True;
+         end if;
+         if R.Expr_Kind = A_Selected_Component and then Node_Valid (R.C1) then
+            declare
+               PR : constant Node_Rec := Get_Node (R.C1);
+               PD : Node_Id := PR.Sem_Decl;
+            begin
+               if not Node_Valid (PD) and then Node_Valid (PR.Sem_Def) then
+                  PD := Decl_Of_Def_Name (PR.Sem_Def);
+               end if;
+               if Node_Valid (PD) then
+                  declare
+                     PDR : constant Node_Rec := Get_Node (PD);
+                  begin
+                     if PDR.Elem_Kind = A_Statement then
+                        return True;
+                     elsif PDR.Elem_Kind = A_Declaration then
+                        return PDR.Decl_Kind in
+                          A_Package_Declaration
+                          | A_Package_Body_Declaration
+                          | A_Package_Renaming_Declaration
+                          | A_Package_Instantiation
+                          | A_Formal_Package_Declaration
+                          | A_Formal_Package_Declaration_With_Box
+                          | A_Generic_Package_Declaration
+                          | A_Generic_Package_Renaming_Declaration
+                          | A_Procedure_Declaration
+                          | A_Function_Declaration
+                          | A_Procedure_Body_Declaration
+                          | A_Function_Body_Declaration
+                          | A_Generic_Procedure_Declaration
+                          | A_Generic_Function_Declaration
+                          | A_Task_Type_Declaration
+                          | A_Task_Body_Declaration
+                          | A_Protected_Type_Declaration
+                          | A_Protected_Body_Declaration;
+                     end if;
+                  end;
+               end if;
+            end;
+         end if;
+         return False;
+      end Is_Direct_Or_Expanded_Name;
+   begin
+      if Depth > 64 then
+         return False;
+      end if;
+      if not Node_Valid (E1) and then not Node_Valid (E2) then
+         return True;
+      end if;
+      if not Node_Valid (E1) or else not Node_Valid (E2) then
+         return False;
+      end if;
+      if E1 = E2 then
+         return True;
+      end if;
+
+      R1 := Get_Node (E1);
+      R2 := Get_Node (E2);
+
+      --  Direct name vs expanded name denoting the same declaration (RM 6.3.1(21))
+      if Is_Direct_Or_Expanded_Name (R1)
+        and then Is_Direct_Or_Expanded_Name (R2)
+      then
+         declare
+            D1 : constant Node_Id := Resolved_Entity (R1);
+            D2 : constant Node_Id := Resolved_Entity (R2);
+         begin
+            if Node_Valid (D1) and then Node_Valid (D2) then
+               return D1 = D2;
+            end if;
+         end;
+      end if;
+
+      if R1.Elem_Kind /= R2.Elem_Kind then
+         return False;
+      end if;
+
+      if R1.Elem_Kind = An_Expression then
+         if R1.Expr_Kind /= R2.Expr_Kind then
+            return False;
+         end if;
+         case R1.Expr_Kind is
+            when An_Integer_Literal =>
+               declare
+                  V1, V2 : Big_Int;
+                  Ok1, Ok2 : Boolean;
+               begin
+                  Parse_Ada_Int (Name_Text (R1.Name), V1, Ok1);
+                  Parse_Ada_Int (Name_Text (R2.Name), V2, Ok2);
+                  if Ok1 and then Ok2 then
+                     return V1 = V2;
+                  end if;
+                  return Name_Text (R1.Name) = Name_Text (R2.Name);
+               end;
+
+            when A_Real_Literal =>
+               declare
+                  V1, V2 : Univ_Real;
+                  Ok1, Ok2 : Boolean;
+               begin
+                  Parse_Ada_Real (Name_Text (R1.Name), V1, Ok1);
+                  Parse_Ada_Real (Name_Text (R2.Name), V2, Ok2);
+                  if Ok1 and then Ok2 then
+                     return V1 = V2;
+                  end if;
+                  return Name_Text (R1.Name) = Name_Text (R2.Name);
+               end;
+
+            when A_String_Literal | A_Character_Literal =>
+               return Name_Text (R1.Name) = Name_Text (R2.Name);
+
+            when A_Null_Literal =>
+               return True;
+
+            when An_Identifier | An_Enumeration_Literal | An_Operator_Symbol =>
+               return Same_Ident (R1.Name, R2.Name);
+
+            when A_Parenthesized_Expression | An_Explicit_Dereference =>
+               return Exprs_Fully_Conform (S, R1.C1, R2.C1, Depth + 1);
+
+            when A_Selected_Component |
+                 A_Slice |
+                 An_And_Then_Short_Circuit |
+                 An_Or_Else_Short_Circuit |
+                 An_In_Range_Membership_Test |
+                 A_Not_In_Range_Membership_Test |
+                 An_In_Type_Membership_Test |
+                 A_Not_In_Type_Membership_Test |
+                 A_Type_Conversion |
+                 A_Qualified_Expression =>
+               return Exprs_Fully_Conform (S, R1.C1, R2.C1, Depth + 1)
+                 and then Exprs_Fully_Conform (S, R1.C2, R2.C2, Depth + 1);
+
+            when A_Function_Call | An_Indexed_Component =>
+               if not Exprs_Fully_Conform (S, R1.C1, R2.C1, Depth + 1) then
+                  return False;
+               end if;
+               if List_Length (R1.L1) /= List_Length (R2.L1) then
+                  return False;
+               end if;
+               for I in 1 .. List_Length (R1.L1) loop
+                  if not Exprs_Fully_Conform
+                    (S, List_Item (R1.L1, I), List_Item (R2.L1, I), Depth + 1)
+                  then
+                     return False;
+                  end if;
+               end loop;
+               return True;
+
+            when An_Attribute_Reference =>
+               if R1.Attr_Kind /= R2.Attr_Kind then
+                  return False;
+               end if;
+               if not Exprs_Fully_Conform (S, R1.C1, R2.C1, Depth + 1) then
+                  return False;
+               end if;
+               if List_Length (R1.L1) /= List_Length (R2.L1) then
+                  return False;
+               end if;
+               for I in 1 .. List_Length (R1.L1) loop
+                  if not Exprs_Fully_Conform
+                    (S, List_Item (R1.L1, I), List_Item (R2.L1, I), Depth + 1)
+                  then
+                     return False;
+                  end if;
+               end loop;
+               return True;
+
+            when A_Record_Aggregate |
+                 An_Extension_Aggregate |
+                 A_Positional_Array_Aggregate |
+                 A_Named_Array_Aggregate =>
+               if not Exprs_Fully_Conform (S, R1.C1, R2.C1, Depth + 1) then
+                  return False;
+               end if;
+               if List_Length (R1.L1) /= List_Length (R2.L1) then
+                  return False;
+               end if;
+               for I in 1 .. List_Length (R1.L1) loop
+                  if not Exprs_Fully_Conform
+                    (S, List_Item (R1.L1, I), List_Item (R2.L1, I), Depth + 1)
+                  then
+                     return False;
+                  end if;
+               end loop;
+               return True;
+
+            when An_Allocation_From_Subtype |
+                 An_Allocation_From_Qualified_Expression =>
+               return Exprs_Fully_Conform (S, R1.C1, R2.C1, Depth + 1);
+
+            when Not_An_Expression =>
+               return False;
+         end case;
+      elsif R1.Elem_Kind = An_Association then
+         if R1.Assoc_Kind /= R2.Assoc_Kind then
+            return False;
+         end if;
+         if not Exprs_Fully_Conform (S, R1.C1, R2.C1, Depth + 1)
+           or else not Exprs_Fully_Conform (S, R1.C2, R2.C2, Depth + 1)
+         then
+            return False;
+         end if;
+         if List_Length (R1.L1) /= List_Length (R2.L1) then
+            return False;
+         end if;
+         for I in 1 .. List_Length (R1.L1) loop
+            if not Exprs_Fully_Conform
+              (S, List_Item (R1.L1, I), List_Item (R2.L1, I), Depth + 1)
+            then
+               return False;
+            end if;
+         end loop;
+         return True;
+      elsif R1.Elem_Kind = A_Definition then
+         if R1.Def_Kind /= R2.Def_Kind then
+            return False;
+         end if;
+         if R1.Def_Kind = An_Others_Choice then
+            return True;
+         end if;
+         return Exprs_Fully_Conform (S, R1.C1, R2.C1, Depth + 1)
+           and then Exprs_Fully_Conform (S, R1.C2, R2.C2, Depth + 1)
+           and then Exprs_Fully_Conform (S, R1.C3, R2.C3, Depth + 1);
+      end if;
+
+      return False;
+   end Exprs_Fully_Conform;
+
+   function Profiles_Conform
+     (S     : Sem_Context;
+      Sub1  : Node_Id;
+      Sub2  : Node_Id;
+      Level : Conformance_Level) return Boolean
+   is
+      V1, V2     : Boolean;
+      F1, F2     : Boolean;
+      P1, P2     : Flat_Param_Vecs.Vector;
+      Ret1, Ret2 : Node_Id;
+   begin
+      Extract_Profile (Sub1, V1, F1, P1, Ret1);
+      Extract_Profile (Sub2, V2, F2, P2, Ret2);
+
+      if not V1 or else not V2 then
+         return False;
+      end if;
+      if F1 /= F2 then
+         return False;
+      end if;
+      if Natural (P1.Length) /= Natural (P2.Length) then
+         return False;
+      end if;
+
+      --  Check each formal parameter
+      for I in 1 .. Natural (P1.Length) loop
+         declare
+            A : constant Flat_Param := P1 (I);
+            B : constant Flat_Param := P2 (I);
+         begin
+            --  Conf_Type: accessness and base type match
+            if A.Is_Access /= B.Is_Access then
+               return False;
+            end if;
+            if not Same_Type_For_Conf (A.Param_Type, B.Param_Type) then
+               return False;
+            end if;
+
+            --  Conf_Mode: modes must match
+            if Level >= Conf_Mode then
+               if A.Mode /= B.Mode then
+                  return False;
+               end if;
+            end if;
+
+            --  Conf_Subtype: subtypes must statically match
+            if Level >= Conf_Subtype then
+               if not Subtypes_Statically_Match (S, A.Param_Type, B.Param_Type) then
+                  return False;
+               end if;
+            end if;
+
+            --  Conf_Full: parameter names and default expressions must conform
+            if Level = Conf_Full then
+               if not Same_Ident (A.Name, B.Name) then
+                  return False;
+               end if;
+               if A.Has_Default /= B.Has_Default then
+                  return False;
+               end if;
+               if A.Has_Default
+                 and then not Exprs_Fully_Conform (S, A.Default_Expr, B.Default_Expr)
+               then
+                  return False;
+               end if;
+            end if;
+         end;
+      end loop;
+
+      --  Check function return profile
+      if F1 then
+         if not Same_Type_For_Conf (Ret1, Ret2) then
+            return False;
+         end if;
+         if Level >= Conf_Subtype then
+            if not Subtypes_Statically_Match (S, Ret1, Ret2) then
+               return False;
+            end if;
+         end if;
+      end if;
+
+      return True;
+   end Profiles_Conform;
+
+   -- =========================================================================
+   -- Tagged Primitive Operations (RM 3.9.2 - 3.9.3)
+   -- =========================================================================
+
+   function Make_Type_Ref_Expr
+     (Unit     : Unit_Id;
+      Span     : Source_Span;
+      Type_D   : Node_Id;
+      Par_Node : Node_Id) return Node_Id
+   is
+      N   : constant Node_Id := New_Node (Unit, An_Expression, Span);
+      Rec : Node_Rec := Get_Node (N);
+   begin
+      Rec.Expr_Kind           := An_Identifier;
+      Rec.Name                := Decl_Name_Id (Type_D);
+      Rec.Parent              := Par_Node;
+      Rec.Sem_Decl            := Type_D;
+      Rec.Sem_Def             := First_Def_Name (Type_D);
+      Rec.Sem_Type            := Type_D;
+      Rec.Is_Part_Of_Implicit := True;
+      Set_Node (N, Rec);
+      return N;
+   end Make_Type_Ref_Expr;
+
+   function Is_Non_Null_Extension (Derived_T : Node_Id) return Boolean is
+      Full : constant Node_Id := Full_Type_Decl (Derived_T);
+      Def  : Node_Id;
+      DR   : Node_Rec;
+   begin
+      if not Node_Valid (Full) then
+         return False;
+      end if;
+      --  An uncompleted private extension is treated conservatively
+      if Get_Node (Full).Decl_Kind = A_Private_Extension_Declaration then
+         return True;
+      end if;
+      Def := Get_Node (Full).C2;
+      if not Node_Valid (Def) then
+         return False;
+      end if;
+      DR := Get_Node (Def);
+      if DR.Def_Kind = A_Type_Definition
+        and then DR.Type_Kind = A_Derived_Record_Extension_Definition
+      then
+         declare
+            Rec_Part : constant Node_Id := DR.C2;
+         begin
+            if not Node_Valid (Rec_Part) then
+               return False;
+            end if;
+            declare
+               RR : constant Node_Rec := Get_Node (Rec_Part);
+            begin
+               if RR.Def_Kind = A_Null_Record_Definition then
+                  return False;
+               elsif RR.Def_Kind = A_Record_Definition then
+                  for I in 1 .. List_Length (RR.L1) loop
+                     declare
+                        Item : constant Node_Id := List_Item (RR.L1, I);
+                     begin
+                        if Node_Valid (Item)
+                          and then Get_Node (Item).Elem_Kind /= A_Pragma
+                          and then not (Get_Node (Item).Elem_Kind = A_Definition
+                                        and then Get_Node (Item).Def_Kind =
+                                          A_Null_Component)
+                        then
+                           return True;
+                        end if;
+                     end;
+                  end loop;
+                  return False;
+               end if;
+            end;
+         end;
+      end if;
+      return False;
+   end Is_Non_Null_Extension;
+
+   procedure Sync_Tagged_Sem_Info
+     (S    : in out Sem_Context;
+      T    : Node_Id;
+      Info : Sem_Info_Rec)
+   is
+      Partner : constant Node_Id := Partner_View (T);
+   begin
+      Put_Sem (S, T, Info);
+      if Node_Valid (Partner) and then Partner /= T then
+         declare
+            P_Info : Sem_Info_Rec := Get_Sem (S, Partner);
+         begin
+            P_Info.Parent_Tagged := Info.Parent_Tagged;
+            P_Info.Tag_Depth     := Info.Tag_Depth;
+            P_Info.Primitives    := Info.Primitives;
+            P_Info.Is_Controlled := Info.Is_Controlled;
+            P_Info.Is_Lim_Ctrl   := Info.Is_Lim_Ctrl;
+            Put_Sem (S, Partner, P_Info);
+         end;
+      end if;
+   end Sync_Tagged_Sem_Info;
+
+   procedure Inherit_Primitives
+     (S         : in out Sem_Context;
+      Derived_T : Node_Id;
+      Parent_T  : Node_Id)
+   is
+      D_Base : constant Node_Id := Base_Type_Decl (Derived_T);
+      P_Base : constant Node_Id := Base_Type_Decl (Parent_T);
+      P_Full : constant Node_Id := Full_Type_Decl (P_Base);
+      P_Info : Sem_Info_Rec;
+      D_Info : Sem_Info_Rec;
+      DR     : Node_Rec;
+      Parent_Ops   : Node_Vecs.Vector;
+      Inh_V        : Node_Vecs.Vector;
+      Inh_Lits     : Node_Vecs.Vector;
+      Non_Null_Ext : Boolean;
+      Is_Tag_Der   : Boolean;
+
+      function Op_Has_Type (Op_Decl : Node_Id; Target_B, Target_F : Node_Id) return Boolean is
+         ORec : constant Node_Rec := Get_Node (Op_Decl);
+         function Match_T (T : Node_Id) return Boolean is
+            RT : Node_Id;
+         begin
+            if not Node_Valid (T) or else Is_Class_Wide (T) then
+               return False;
+            end if;
+            RT := Resolve_Type_Node (T);
+            if not Node_Valid (RT) or else Is_Class_Wide (RT) then
+               return False;
+            end if;
+            return Base_Type_Decl (RT) = Target_B
+              or else Full_Type_Decl (RT) = Target_F;
+         end Match_T;
+      begin
+         if ORec.Decl_Kind in
+           A_Function_Declaration | A_Function_Renaming_Declaration
+         then
+            if Match_T (ORec.Sem_Type) or else Match_T (ORec.C1) then
+               return True;
+            end if;
+         end if;
+         for J in 1 .. List_Length (ORec.L2) loop
+            declare
+               P : constant Node_Id := List_Item (ORec.L2, J);
+            begin
+               if Node_Valid (P) then
+                  if Match_T (Get_Node (P).Sem_Type)
+                    or else Match_T (Get_Node (P).C1)
+                  then
+                     return True;
+                  end if;
+               end if;
+            end;
+         end loop;
+         return False;
+      end Op_Has_Type;
+
+      procedure Collect_Map_Ops (M : Name_Nodes_Maps.Map) is
+         Cur : Name_Nodes_Maps.Cursor := M.First;
+      begin
+         while Name_Nodes_Maps.Has_Element (Cur) loop
+            for Def of Name_Nodes_Maps.Element (Cur) loop
+               declare
+                  Op : constant Node_Id := Decl_Of_Def_Name (Def);
+               begin
+                  if Node_Valid (Op)
+                    and then not Get_Node (Op).Is_Predefined
+                    and then Get_Node (Op).Decl_Kind in
+                      A_Procedure_Declaration | A_Function_Declaration |
+                      A_Procedure_Renaming_Declaration | A_Function_Renaming_Declaration
+                    and then Op_Has_Type (Op, P_Base, P_Full)
+                    and then not Parent_Ops.Contains (Op)
+                  then
+                     Parent_Ops.Append (Op);
+                  end if;
+               end;
+            end loop;
+            Name_Nodes_Maps.Next (Cur);
+         end loop;
+      end Collect_Map_Ops;
+   begin
+      if not Node_Valid (D_Base) or else not Node_Valid (P_Base) then
+         return;
+      end if;
+
+      DR := Get_Node (D_Base);
+      if not Node_Valid (DR.Sem_Base_Type) then
+         DR.Sem_Base_Type := P_Base;
+         Set_Node (D_Base, DR);
+      end if;
+
+      Is_Tag_Der := Is_Tagged (D_Base) or else Is_Tagged (P_Base);
+
+      --  Fetch parent's Sem_Info (prefer whichever view holds primitives)
+      P_Info := Get_Sem (S, P_Base);
+      if P_Info.Primitives.Is_Empty
+        and then Node_Valid (P_Full)
+        and then P_Full /= P_Base
+      then
+         P_Info := Get_Sem (S, P_Full);
+      end if;
+
+      Parent_Ops := P_Info.Primitives;
+
+      --  For untagged derived types declared outside Standard, also inherit
+      --  explicit primitive subprograms from the parent type's declaring package (RM 3.4(17)).
+      if not Is_Tag_Der and then Parent_Ops.Is_Empty then
+         declare
+            P_Pkg : constant Node_Id := Get_Node (P_Base).Parent;
+         begin
+            if Node_Valid (P_Pkg)
+              and then P_Pkg /= S.Std.Std_Pkg
+              and then Get_Node (P_Pkg).Decl_Kind in
+                A_Package_Declaration | A_Generic_Package_Declaration | A_Package_Instantiation
+            then
+               if S.Vis_Syms.Contains (P_Pkg) then
+                  Collect_Map_Ops (S.Vis_Syms.Element (P_Pkg));
+               end if;
+               if A95_Sem.Scopes.Can_See_Private_Part (S, P_Pkg)
+                 and then S.Priv_Syms.Contains (P_Pkg)
+               then
+                  Collect_Map_Ops (S.Priv_Syms.Element (P_Pkg));
+               end if;
+               --  If P_Pkg is currently open on the scope stack, check its active decls
+               for SI in S.Scopes.First_Index .. S.Scopes.Last_Index loop
+                  if S.Scopes.Element (SI).Owner_Node = P_Pkg
+                    and then S.Scopes.Element (SI).Kind in SK_Package_Vis | SK_Package_Priv
+                  then
+                     Collect_Map_Ops (S.Scopes.Element (SI).Decls);
+                  end if;
+               end loop;
+            end if;
+         end;
+      end if;
+
+      D_Info := Get_Sem (S, D_Base);
+      if Is_Tag_Der then
+         D_Info.Parent_Tagged := P_Base;
+         D_Info.Tag_Depth     := P_Info.Tag_Depth + 1;
+         D_Info.Primitives.Clear;
+      end if;
+      if P_Info.Is_Controlled
+        or else (Node_Valid (S.Std.Ada_Controlled)
+                 and then Is_Ancestor_Of (S.Std.Ada_Controlled, P_Base))
+      then
+         D_Info.Is_Controlled := True;
+      end if;
+      if P_Info.Is_Lim_Ctrl
+        or else (Node_Valid (S.Std.Ada_Lim_Ctrl)
+                 and then Is_Ancestor_Of (S.Std.Ada_Lim_Ctrl, P_Base))
+      then
+         D_Info.Is_Lim_Ctrl := True;
+      end if;
+
+      Non_Null_Ext := Is_Non_Null_Extension (D_Base);
+
+      --  RM 3.4(16): Derived enumeration types inherit all enumeration literals
+      --  (both identifiers and character literals) of the parent enumeration type.
+      if Node_Valid (P_Full)
+        and then Is_Enumeration (P_Full)
+        and then Node_Valid (DR.C2)
+        and then List_Length (Get_Node (DR.C2).L3) = 0
+      then
+         declare
+            Root_E      : constant Node_Id := Root_Type_Decl (P_Full);
+            Src_Lits    : List_Slice := Empty_Slice;
+            Is_Std_Char : constant Boolean :=
+              Node_Valid (S.Std.Character_Decl)
+              and then Node_Valid (Root_E)
+              and then Root_E = Full_Type_Decl (S.Std.Character_Decl);
+         begin
+            if Node_Valid (Get_Node (P_Full).C2) then
+               declare
+                  PDR : constant Node_Rec := Get_Node (Get_Node (P_Full).C2);
+               begin
+                  if PDR.Def_Kind = A_Type_Definition then
+                     if PDR.Type_Kind = An_Enumeration_Type_Definition then
+                        Src_Lits := PDR.L1;
+                     elsif PDR.Type_Kind = A_Derived_Type_Definition
+                       and then List_Length (PDR.L3) > 0
+                     then
+                        Src_Lits := PDR.L3;
+                     end if;
+                  end if;
+               end;
+            end if;
+            if List_Length (Src_Lits) = 0
+              and then Node_Valid (Root_E)
+              and then Node_Valid (Get_Node (Root_E).C2)
+              and then Get_Node (Get_Node (Root_E).C2).Type_Kind =
+                An_Enumeration_Type_Definition
+            then
+               Src_Lits := Get_Node (Get_Node (Root_E).C2).L1;
+            end if;
+
+            for LI in 1 .. List_Length (Src_Lits) loop
+               declare
+                  Orig_Spec : constant Node_Id := List_Item (Src_Lits, LI);
+                  Orig_Def  : constant Node_Id := First_Def_Name (Orig_Spec);
+               begin
+                  if Node_Valid (Orig_Spec)
+                    and then Node_Valid (Orig_Def)
+                    and then Get_Node (Orig_Spec).Decl_Kind =
+                      An_Enumeration_Literal_Specification
+                  then
+                     declare
+                        OSR      : constant Node_Rec := Get_Node (Orig_Spec);
+                        ODR      : constant Node_Rec := Get_Node (Orig_Def);
+                        New_Spec : constant Node_Id  :=
+                          New_Node (DR.Unit, A_Declaration, DR.Span);
+                        New_Def  : constant Node_Id  :=
+                          New_Node (DR.Unit, A_Defining_Name, DR.Span);
+                        NSR      : Node_Rec := Get_Node (New_Spec);
+                        NDR      : Node_Rec := Get_Node (New_Def);
+                        Pos_V    : constant Integer :=
+                          (if OSR.Sem_Tag_Slot >= 0 then OSR.Sem_Tag_Slot
+                           else LI - 1);
+                        LInfo    : Sem_Info_Rec;
+                     begin
+                        NDR.Def_Name_Kind        := ODR.Def_Name_Kind;
+                        NDR.Name                 := ODR.Name;
+                        NDR.Parent               := New_Spec;
+                        NDR.Sem_Decl             := New_Spec;
+                        NDR.Sem_Type             := D_Base;
+                        NDR.Sem_Tag_Slot         := Pos_V;
+                        NDR.Is_Static_Expr       := True;
+                        NDR.Is_Part_Of_Implicit  := True;
+                        NDR.Is_Part_Of_Inherited := True;
+                        Set_Node (New_Def, NDR);
+
+                        NSR.Decl_Kind            := An_Enumeration_Literal_Specification;
+                        NSR.Decl_Origin          := An_Implicit_Inherited_Declaration;
+                        NSR.Name                 := ODR.Name;
+                        NSR.Parent               := DR.C2;
+                        NSR.L1                   := Make_List_1 (New_Def, Parent => New_Spec);
+                        NSR.Sem_Type             := D_Base;
+                        NSR.Sem_Decl             := Orig_Spec;
+                        NSR.Sem_Extra            := Orig_Spec;
+                        NSR.Sem_Tag_Slot         := Pos_V;
+                        NSR.Is_Static_Expr       := True;
+                        NSR.Is_Part_Of_Implicit  := True;
+                        NSR.Is_Part_Of_Inherited := True;
+                        Set_Node (New_Spec, NSR);
+
+                        if Has_Sem (Orig_Def) then
+                           LInfo := Get_Sem (S, Orig_Def);
+                        elsif Has_Sem (Orig_Spec) then
+                           LInfo := Get_Sem (S, Orig_Spec);
+                        else
+                           LInfo.Has_Static_Val := True;
+                           LInfo.Static_Val     := Make_SV_Enum (Integer_64 (Pos_V));
+                        end if;
+                        Put_Sem (S, New_Spec, LInfo);
+                        Put_Sem (S, New_Def, LInfo);
+
+                        Inh_Lits.Append (New_Spec);
+
+                        if not S.Scopes.Is_Empty
+                          and then (not Is_Std_Char
+                                    or else ODR.Def_Name_Kind =
+                                      A_Defining_Character_Literal)
+                        then
+                           A95_Sem.Scopes.Enter_Decl
+                             (S, New_Def, Allow_Over => True, Check_Homo => False);
+                        end if;
+                     end;
+                  end if;
+               end;
+            end loop;
+         end;
+      end if;
+
+      for Idx in 1 .. Natural (Parent_Ops.Length) loop
+         declare
+            Parent_Op : constant Node_Id := Parent_Ops (Idx);
+            PR        : Node_Rec;
+            Inh_Op    : Node_Id;
+            IR        : Node_Rec;
+            Is_Fn     : Boolean;
+            Has_Ctrl_Res : Boolean := False;
+            Orig_Def  : Node_Id;
+            New_Def   : Node_Id;
+            NDR       : Node_Rec;
+            New_Params : Node_Vecs.Vector;
+         begin
+            if Node_Valid (Parent_Op) then
+               PR := Get_Node (Parent_Op);
+               Is_Fn := PR.Decl_Kind in
+                 A_Function_Declaration |
+                 A_Function_Body_Declaration |
+                 A_Function_Body_Stub |
+                 A_Function_Renaming_Declaration |
+                 A_Formal_Function_Declaration;
+
+               Inh_Op := New_Node (DR.Unit, A_Declaration, DR.Span);
+               IR     := Get_Node (Inh_Op);
+               if Is_Fn then
+                  IR.Decl_Kind := A_Function_Declaration;
+               else
+                  IR.Decl_Kind := A_Procedure_Declaration;
+               end if;
+               IR.Decl_Origin          := An_Implicit_Inherited_Declaration;
+               IR.Parent               := DR.Parent;
+               IR.Sem_Decl             := Parent_Op;
+               IR.Sem_Extra            := Parent_Op;
+               IR.Sem_Tag_Slot         := (if Is_Tag_Der then Idx - 1 else -1);
+               IR.Sem_Acc_Level        := DR.Sem_Acc_Level;
+               IR.Is_Part_Of_Implicit  := True;
+               IR.Is_Part_Of_Inherited := True;
+               IR.Is_Implicit_Neq      := PR.Is_Implicit_Neq;
+
+               --  Clone defining name
+               Orig_Def := First_Def_Name (Parent_Op);
+               New_Def  := New_Node (DR.Unit, A_Defining_Name, DR.Span);
+               NDR      := Get_Node (New_Def);
+               if Node_Valid (Orig_Def) then
+                  NDR.Def_Name_Kind := Get_Node (Orig_Def).Def_Name_Kind;
+                  NDR.Name          := Get_Node (Orig_Def).Name;
+                  NDR.Op_Kind       := Get_Node (Orig_Def).Op_Kind;
+               else
+                  NDR.Def_Name_Kind := A_Defining_Identifier;
+                  NDR.Name          := PR.Name;
+               end if;
+               NDR.Parent               := Inh_Op;
+               NDR.Sem_Decl             := Inh_Op;
+               NDR.Sem_Extra            := Parent_Op;
+               NDR.Sem_Tag_Slot         := Idx - 1;
+               NDR.Is_Part_Of_Implicit  := True;
+               NDR.Is_Part_Of_Inherited := True;
+               NDR.Is_Implicit_Neq      := PR.Is_Implicit_Neq;
+               Set_Node (New_Def, NDR);
+               IR.L1 := Make_List_1 (New_Def, Parent => Inh_Op);
+
+               --  Clone parameter profile, substituting controlling Parent_T -> Derived_T
+               for J in 1 .. List_Length (PR.L2) loop
+                  declare
+                     Orig_P  : constant Node_Id  := List_Item (PR.L2, J);
+                     OPR     : constant Node_Rec := Get_Node (Orig_P);
+                     New_P   : constant Node_Id  :=
+                       New_Node (DR.Unit, A_Declaration, DR.Span);
+                     NPR     : Node_Rec := Get_Node (New_P);
+                     P_Names : Node_Vecs.Vector;
+                     Is_Acc  : constant Boolean :=
+                       OPR.Trait_Kind = An_Access_Definition_Trait;
+                     Orig_T  : Node_Id := Nil_Node_Id;
+                     Subst_T : Node_Id;
+                  begin
+                     if Is_Acc then
+                        if Node_Valid (OPR.C1) then
+                           Orig_T := Resolve_Type_Node (OPR.C1);
+                        end if;
+                        if not Node_Valid (Orig_T) and then Node_Valid (OPR.Sem_Type) then
+                           if Is_Access_To_Object (OPR.Sem_Type) then
+                              Orig_T := Designated_Type (OPR.Sem_Type);
+                           else
+                              Orig_T := Resolve_Type_Node (OPR.Sem_Type);
+                           end if;
+                        end if;
+                     else
+                        if Node_Valid (OPR.Sem_Type) then
+                           Orig_T := Resolve_Type_Node (OPR.Sem_Type);
+                        end if;
+                        if not Node_Valid (Orig_T) and then Node_Valid (OPR.C1) then
+                           Orig_T := Resolve_Type_Node (OPR.C1);
+                        end if;
+                     end if;
+
+                     if Node_Valid (Orig_T)
+                       and then not Is_Class_Wide (Orig_T)
+                       and then Full_Type_Decl (Orig_T) = P_Full
+                     then
+                        Subst_T := D_Base;
+                     else
+                        Subst_T := Orig_T;
+                     end if;
+
+                     for K in 1 .. List_Length (OPR.L1) loop
+                        declare
+                           ON : constant Node_Id := List_Item (OPR.L1, K);
+                           NN : constant Node_Id :=
+                             New_Node (DR.Unit, A_Defining_Name, DR.Span);
+                           NR : Node_Rec := Get_Node (NN);
+                        begin
+                           NR.Def_Name_Kind        := A_Defining_Identifier;
+                           NR.Name                 := Get_Node (ON).Name;
+                           NR.Parent               := New_P;
+                           NR.Sem_Decl             := New_P;
+                           NR.Sem_Type             := Subst_T;
+                           NR.Is_Part_Of_Implicit  := True;
+                           NR.Is_Part_Of_Inherited := True;
+                           Set_Node (NN, NR);
+                           P_Names.Append (NN);
+                        end;
+                     end loop;
+
+                     NPR.Decl_Kind            := A_Parameter_Specification;
+                     NPR.Decl_Origin          := An_Implicit_Inherited_Declaration;
+                     NPR.Mode_Kind            := OPR.Mode_Kind;
+                     NPR.Trait_Kind           := OPR.Trait_Kind;
+                     NPR.Parent               := Inh_Op;
+                     NPR.L1                   := Make_List (P_Names, Parent => New_P);
+                     if Node_Valid (Subst_T) then
+                        NPR.C1 := Make_Type_Ref_Expr (DR.Unit, DR.Span, Subst_T, New_P);
+                     end if;
+                     NPR.C2                   := OPR.C2;
+                     NPR.Sem_Type             := Subst_T;
+                     NPR.Is_Part_Of_Implicit  := True;
+                     NPR.Is_Part_Of_Inherited := True;
+                     Set_Node (New_P, NPR);
+                     New_Params.Append (New_P);
+                  end;
+               end loop;
+               IR.L2 := Make_List (New_Params, Parent => Inh_Op);
+
+               --  Clone function return profile, substituting controlling result
+               if Is_Fn then
+                  declare
+                     Orig_Ret : Node_Id := Nil_Node_Id;
+                     Subst_R  : Node_Id;
+                  begin
+                     if Node_Valid (PR.C1) then
+                        Orig_Ret := Resolve_Type_Node (PR.C1);
+                     end if;
+                     if not Node_Valid (Orig_Ret) and then Node_Valid (PR.Sem_Type) then
+                        Orig_Ret := Resolve_Type_Node (PR.Sem_Type);
+                     end if;
+
+                     if Node_Valid (Orig_Ret)
+                       and then not Is_Class_Wide (Orig_Ret)
+                       and then Full_Type_Decl (Orig_Ret) = P_Full
+                     then
+                        Has_Ctrl_Res := True;
+                        Subst_R      := D_Base;
+                     else
+                        Subst_R := Orig_Ret;
+                     end if;
+
+                     if Node_Valid (Subst_R) then
+                        IR.C1       := Make_Type_Ref_Expr
+                          (DR.Unit, DR.Span, Subst_R, Inh_Op);
+                        IR.Sem_Type := Subst_R;
+                     end if;
+                  end;
+               end if;
+
+               --  RM 3.9.3(4): abstract if parent op was abstract, or if function
+               --  with controlling result is inherited by a non-null record extension
+               if PR.Is_Abstract
+                 or else Trait_Has_Abstract (PR.Trait_Kind)
+                 or else (Has_Ctrl_Res and then Non_Null_Ext)
+               then
+                  IR.Is_Abstract := True;
+                  IR.Trait_Kind  := An_Abstract_Trait;
+               end if;
+
+               Set_Node (Inh_Op, IR);
+               if Is_Tag_Der then
+                  D_Info.Primitives.Append (Inh_Op);
+               end if;
+               Inh_V.Append (Inh_Op);
+
+               --  Enter inherited subprogram into current scope so it is visible
+               if not S.Scopes.Is_Empty then
+                  A95_Sem.Scopes.Enter_Decl
+                    (S, New_Def, Allow_Over => True, Check_Homo => True);
+               end if;
+            end if;
+         end;
+      end loop;
+
+      if Is_Tag_Der then
+         Sync_Tagged_Sem_Info (S, D_Base, D_Info);
+      else
+         Put_Sem (S, D_Base, D_Info);
+      end if;
+
+      --  Record inherited literals in L3 and inherited subprograms in L4 for ASIS queries
+      if Node_Valid (DR.C2)
+        and then (not Inh_Lits.Is_Empty or else not Inh_V.Is_Empty)
+      then
+         declare
+            Def_Rec : Node_Rec := Get_Node (DR.C2);
+         begin
+            if not Inh_Lits.Is_Empty then
+               Def_Rec.L3 := Make_List (Inh_Lits, Parent => DR.C2);
+            end if;
+            if not Inh_V.Is_Empty then
+               Def_Rec.L4 := Make_List (Inh_V, Parent => DR.C2);
+            end if;
+            Set_Node (DR.C2, Def_Rec);
+         end;
+      end if;
+   end Inherit_Primitives;
+
+   function Same_Decl_Region (Type_Decl, Subp_Decl : Node_Id) return Boolean is
+      T_Par : constant Node_Id := Get_Node (Type_Decl).Parent;
+      S_Par : constant Node_Id := Get_Node (Subp_Decl).Parent;
+      Part  : Node_Id;
+   begin
+      if Node_Valid (T_Par) and then Node_Valid (S_Par) then
+         if T_Par = S_Par then
+            return True;
+         end if;
+         Part := Partner_View (Type_Decl);
+         if Node_Valid (Part) and then Get_Node (Part).Parent = S_Par then
+            return True;
+         end if;
+         return False;
+      end if;
+      if not Node_Valid (T_Par) and then not Node_Valid (S_Par) then
+         return Get_Node (Type_Decl).Unit = Get_Node (Subp_Decl).Unit;
+      end if;
+      return False;
+   end Same_Decl_Region;
+
+   procedure Register_Primitive_Op
+     (S         : in out Sem_Context;
+      Subp_Decl : Node_Id)
+   is
+      SR       : Node_Rec;
+      Ctrl_T   : Node_Id := Nil_Node_Id;
+      Ctrl_Ful : Node_Id := Nil_Node_Id;
+
+      procedure Check_Controlling (Cand_T : Node_Id; Conflict : out Boolean) is
+         Base_C : Node_Id;
+         Full_C : Node_Id;
+      begin
+         Conflict := False;
+         if not Node_Valid (Cand_T) then
+            return;
+         end if;
+         --  Class-wide types are NOT controlling (RM 3.9.2(2))
+         if Is_Class_Wide (Cand_T) then
+            return;
+         end if;
+         Base_C := Base_Type_Decl (Cand_T);
+         if not Node_Valid (Base_C) or else not Is_Tagged (Base_C) then
+            return;
+         end if;
+         if not Same_Decl_Region (Base_C, Subp_Decl) then
+            return;
+         end if;
+         Full_C := Full_Type_Decl (Base_C);
+         if not Node_Valid (Ctrl_T) then
+            Ctrl_T   := Base_C;
+            Ctrl_Ful := Full_C;
+         elsif Full_C /= Ctrl_Ful then
+            Conflict := True;
+         end if;
+      end Check_Controlling;
+
+      Conflict : Boolean := False;
+   begin
+      if not Node_Valid (Subp_Decl) then
+         return;
+      end if;
+      SR := Get_Node (Subp_Decl);
+      if SR.Elem_Kind /= A_Declaration then
+         return;
+      end if;
+
+      --  Only subprogram specs, renamings, or bodies acting as specs can be primitives
+      case SR.Decl_Kind is
+         when A_Procedure_Declaration |
+              A_Function_Declaration |
+              A_Procedure_Renaming_Declaration |
+              A_Function_Renaming_Declaration =>
+            null;
+
+         when A_Procedure_Body_Declaration | A_Function_Body_Declaration =>
+            --  Body completing an explicit spec: inherit its slot and return
+            if Node_Valid (SR.Sem_Decl) and then SR.Sem_Decl /= Subp_Decl then
+               SR.Sem_Tag_Slot := Get_Node (SR.Sem_Decl).Sem_Tag_Slot;
+               Set_Node (Subp_Decl, SR);
+               return;
+            end if;
+
+         when others =>
+            return;
+      end case;
+
+      --  Ignore implicit inherited wrappers (already placed in vtable by Inherit_Primitives)
+      if SR.Is_Part_Of_Inherited then
+         return;
+      end if;
+
+      --  Scan formal parameters for controlling tagged types
+      for I in 1 .. List_Length (SR.L2) loop
+         declare
+            P_Node : constant Node_Id := List_Item (SR.L2, I);
+         begin
+            if Node_Valid (P_Node) then
+               declare
+                  PR     : constant Node_Rec := Get_Node (P_Node);
+                  Is_Acc : constant Boolean  :=
+                    PR.Trait_Kind = An_Access_Definition_Trait;
+                  PT     : Node_Id := Nil_Node_Id;
+               begin
+                  if Is_Acc then
+                     if Node_Valid (PR.C1) then
+                        PT := Resolve_Type_Node (PR.C1);
+                     end if;
+                     if not Node_Valid (PT) and then Node_Valid (PR.Sem_Type) then
+                        if Is_Access_To_Object (PR.Sem_Type) then
+                           PT := Designated_Type (PR.Sem_Type);
+                        else
+                           PT := Resolve_Type_Node (PR.Sem_Type);
+                        end if;
+                     end if;
+                  else
+                     if Node_Valid (PR.Sem_Type) then
+                        PT := Resolve_Type_Node (PR.Sem_Type);
+                     end if;
+                     if not Node_Valid (PT) and then Node_Valid (PR.C1) then
+                        PT := Resolve_Type_Node (PR.C1);
+                     end if;
+                  end if;
+                  Check_Controlling (PT, Conflict);
+                  if Conflict then
+                     Sem_Error
+                       (S, Subp_Decl,
+                        "subprogram cannot be a dispatching operation of two "
+                        & "distinct tagged types (RM 3.9.2(12))");
+                     return;
+                  end if;
+               end;
+            end if;
+         end;
+      end loop;
+
+      --  Scan function return profile for controlling result
+      if SR.Decl_Kind in
+        A_Function_Declaration |
+        A_Function_Body_Declaration |
+        A_Function_Renaming_Declaration
+      then
+         declare
+            Ret_T : Node_Id := Nil_Node_Id;
+         begin
+            if Node_Valid (SR.C1) then
+               Ret_T := Resolve_Type_Node (SR.C1);
+            end if;
+            if not Node_Valid (Ret_T) and then Node_Valid (SR.Sem_Type) then
+               Ret_T := Resolve_Type_Node (SR.Sem_Type);
+            end if;
+            Check_Controlling (Ret_T, Conflict);
+            if Conflict then
+               Sem_Error
+                 (S, Subp_Decl,
+                  "subprogram cannot be a dispatching operation of two "
+                  & "distinct tagged types (RM 3.9.2(12))");
+               return;
+            end if;
+         end;
+      end if;
+
+      if not Node_Valid (Ctrl_T) then
+         return;
+      end if;
+
+      --  RM 13.14(16): cannot declare primitive operation after type is frozen
+      if Get_Node (Ctrl_T).Is_Frozen
+        or else (Node_Valid (Ctrl_Ful) and then Get_Node (Ctrl_Ful).Is_Frozen)
+      then
+         Sem_Error
+           (S, Subp_Decl,
+            "cannot declare primitive operation after tagged type '"
+            & Decl_Name_Str (Ctrl_T) & "' is frozen (RM 13.14)");
+         return;
+      end if;
+
+      --  RM 3.9.3(3): abstract primitive requires an abstract tagged type
+      if (SR.Is_Abstract or else Trait_Has_Abstract (SR.Trait_Kind))
+        and then not Is_Abstract_Type (Ctrl_T)
+      then
+         Sem_Error
+           (S, Subp_Decl,
+            "abstract primitive operation '" & Decl_Name_Str (Subp_Decl)
+            & "' requires an abstract tagged type (RM 3.9.3(3))");
+      end if;
+
+      declare
+         Info    : Sem_Info_Rec := Get_Sem (S, Ctrl_T);
+         Subp_Nm : constant Name_Id := Decl_Name_Id (Subp_Decl);
+         Def_N   : constant Node_Id := First_Def_Name (Subp_Decl);
+      begin
+         if Info.Primitives.Is_Empty
+           and then Node_Valid (Ctrl_Ful)
+           and then Ctrl_Ful /= Ctrl_T
+         then
+            Info := Get_Sem (S, Ctrl_Ful);
+         end if;
+
+         --  Check if Subp_Decl overrides an inherited (or predefined) primitive slot
+         for Idx in 1 .. Natural (Info.Primitives.Length) loop
+            declare
+               Existing : constant Node_Id := Info.Primitives (Idx);
+            begin
+               if Node_Valid (Existing)
+                 and then Existing /= Subp_Decl
+                 and then (Get_Node (Existing).Is_Part_Of_Inherited
+                           or else Get_Node (Existing).Is_Predefined)
+                 and then Same_Ident (Decl_Name_Id (Existing), Subp_Nm)
+                 and then Profiles_Conform (S, Subp_Decl, Existing, Conf_Type)
+               then
+                  --  RM 6.3.1 / 3.9.2(10): overriding must be subtype-conformant
+                  if not Profiles_Conform (S, Subp_Decl, Existing, Conf_Subtype) then
+                     Sem_Error
+                       (S, Subp_Decl,
+                        "overriding primitive operation '"
+                        & Decl_Name_Str (Subp_Decl)
+                        & "' must be subtype-conformant with inherited "
+                        & "operation (RM 6.3.1)");
+                  end if;
+
+                  Info.Primitives (Idx) := Subp_Decl;
+                  SR.Sem_Tag_Slot := Idx - 1;
+                  Set_Node (Subp_Decl, SR);
+                  if Node_Valid (Def_N) then
+                     declare
+                        DR : Node_Rec := Get_Node (Def_N);
+                     begin
+                        DR.Sem_Tag_Slot := Idx - 1;
+                        Set_Node (Def_N, DR);
+                     end;
+                  end if;
+                  Sync_Tagged_Sem_Info (S, Ctrl_T, Info);
+                  return;
+               end if;
+            end;
+         end loop;
+
+         --  New dispatching slot
+         declare
+            Slot : constant Natural := Natural (Info.Primitives.Length);
+         begin
+            Info.Primitives.Append (Subp_Decl);
+            SR.Sem_Tag_Slot := Slot;
+            Set_Node (Subp_Decl, SR);
+            if Node_Valid (Def_N) then
+               declare
+                  DR : Node_Rec := Get_Node (Def_N);
+               begin
+                  DR.Sem_Tag_Slot := Slot;
+                  Set_Node (Def_N, DR);
+               end;
+            end if;
+            Sync_Tagged_Sem_Info (S, Ctrl_T, Info);
+         end;
+      end;
+   end Register_Primitive_Op;
+
+   procedure Check_Abstract_Completeness
+     (S         : in out Sem_Context;
+      Type_Decl : Node_Id)
+   is
+      Base : Node_Id;
+      Full : Node_Id;
+      Info : Sem_Info_Rec;
+   begin
+      if not Node_Valid (Type_Decl) then
+         return;
+      end if;
+      Base := Base_Type_Decl (Type_Decl);
+      if not Node_Valid (Base)
+        or else Is_Class_Wide (Base)
+        or else not Is_Tagged (Base)
+      then
+         return;
+      end if;
+      if Is_Abstract_Type (Base) then
+         return;
+      end if;
+
+      --  Uncompleted private type/extension: wait until full view freezes
+      if Get_Node (Base).Decl_Kind in
+        A_Private_Type_Declaration | A_Private_Extension_Declaration
+        and then not Node_Valid (Unwind_One_Completion (Base))
+      then
+         return;
+      end if;
+
+      Full := Full_Type_Decl (Base);
+      if not Node_Valid (Full) or else Is_Abstract_Type (Full) then
+         return;
+      end if;
+
+      Info := Get_Sem (S, Full);
+      if Info.Primitives.Is_Empty and then Base /= Full then
+         Info := Get_Sem (S, Base);
+      end if;
+
+      for Idx in 1 .. Natural (Info.Primitives.Length) loop
+         declare
+            Op : constant Node_Id := Info.Primitives (Idx);
+         begin
+            if Node_Valid (Op) then
+               declare
+                  ORec : constant Node_Rec := Get_Node (Op);
+               begin
+                  if ORec.Is_Abstract
+                    or else Trait_Has_Abstract (ORec.Trait_Kind)
+                  then
+                     Sem_Error
+                       (S, Type_Decl,
+                        "non-abstract tagged type '" & Decl_Name_Str (Full)
+                        & "' must override abstract primitive operation '"
+                        & Decl_Name_Str (Op) & "' (RM 3.9.3(4))");
+                  end if;
+               end;
+            end if;
+         end;
+      end loop;
+   end Check_Abstract_Completeness;
+
+   -- =========================================================================
+   -- Freezing (RM 13.14)
+   -- =========================================================================
+
+   procedure Freeze_Record_Components
+     (S       : in out Sem_Context;
+      Rec_Def : Node_Id;
+      Cause   : Node_Id)
+   is
+      DR : Node_Rec;
+
+      procedure Freeze_Slice (Items : List_Slice) is
+      begin
+         for I in 1 .. List_Length (Items) loop
+            declare
+               Item : constant Node_Id := List_Item (Items, I);
+            begin
+               if Node_Valid (Item) then
+                  declare
+                     IR : constant Node_Rec := Get_Node (Item);
+                  begin
+                     if IR.Elem_Kind = A_Declaration
+                       and then IR.Decl_Kind = A_Component_Declaration
+                     then
+                        declare
+                           CT : Node_Id := IR.Sem_Type;
+                        begin
+                           if not Node_Valid (CT) then
+                              CT := Resolve_Type_Node (IR.C1);
+                           end if;
+                           if Node_Valid (CT) then
+                              Freeze_Type (S, CT, Cause);
+                           end if;
+                        end;
+                     elsif IR.Elem_Kind = A_Definition
+                       and then IR.Def_Kind = A_Variant_Part
+                     then
+                        for V in 1 .. List_Length (IR.L1) loop
+                           declare
+                              Var : constant Node_Id := List_Item (IR.L1, V);
+                           begin
+                              if Node_Valid (Var) then
+                                 Freeze_Slice (Get_Node (Var).L2);
+                              end if;
+                           end;
+                        end loop;
+                     end if;
+                  end;
+               end if;
+            end;
+         end loop;
+      end Freeze_Slice;
+   begin
+      if not Node_Valid (Rec_Def) then
+         return;
+      end if;
+      DR := Get_Node (Rec_Def);
+      if DR.Def_Kind = A_Record_Definition then
+         Freeze_Slice (DR.L1);
+      end if;
+   end Freeze_Record_Components;
+
+   procedure Freeze_Type
+     (S     : in out Sem_Context;
+      T     : Node_Id;
+      Cause : Node_Id)
+   is
+      Norm : constant Node_Id := Resolve_Type_Node (T);
+      Base : Node_Id;
+      Full : Node_Id;
+
+      procedure Mark_Frozen (N : Node_Id) is
+         Rec : Node_Rec;
+      begin
+         if Node_Valid (N) then
+            Rec := Get_Node (N);
+            if not Rec.Is_Frozen then
+               Rec.Is_Frozen := True;
+               Set_Node (N, Rec);
+            end if;
+         end if;
+      end Mark_Frozen;
+   begin
+      if not Node_Valid (Norm) then
+         return;
+      end if;
+
+      if Is_Class_Wide (Norm) then
+         Mark_Frozen (Norm);
+         Freeze_Type (S, Specific_Type_Of (Norm), Cause);
+         return;
+      end if;
+
+      Base := Base_Type_Decl (Norm);
+      Full := Full_Type_Decl (Base);
+
+      if not Node_Valid (Base) then
+         return;
+      end if;
+
+      --  RM 13.14(17): A type shall be completely defined before it is frozen.
+      if not Node_Valid (Full)
+        or else (Get_Node (Full).Decl_Kind in
+                   An_Incomplete_Type_Declaration
+                   | A_Private_Type_Declaration
+                   | A_Private_Extension_Declaration
+                 and then not Node_Valid (Get_Node (Full).Sem_Body))
+      then
+         Sem_Error
+           (S,
+            (if Node_Valid (Cause) then Cause else Norm),
+            "type '" & Decl_Name_Str (Base)
+            & "' cannot be frozen before its full declaration (RM 13.14(17))");
+         return;
+      end if;
+
+      --  Already frozen (cycle guard for recursive types)
+      if Get_Node (Base).Is_Frozen
+        and then (not Node_Valid (Full) or else Get_Node (Full).Is_Frozen)
+      then
+         Mark_Frozen (Norm);
+         return;
+      end if;
+
+      Mark_Frozen (Norm);
+      Mark_Frozen (Base);
+      if Node_Valid (Full) then
+         Mark_Frozen (Full);
+      end if;
+
+      --  Mark cached class-wide type frozen if present
+      declare
+         Extra : constant Node_Id := Get_Node (Base).Sem_Extra;
+      begin
+         if Node_Valid (Extra) and then Get_Node (Extra).Is_Class_Wide then
+            Mark_Frozen (Extra);
+         end if;
+      end;
+
+      --  RM 13.14(15): freezing a derived type freezes its parent type;
+      --  freezing a composite type freezes its component and index types.
+      --  (Note: freezing an access type does NOT freeze its designated type!)
+      if Node_Valid (Full) then
+         if Is_Derived_Decl (Full) then
+            declare
+               Par : constant Node_Id := Immediate_Parent_Type (Full);
+            begin
+               if Node_Valid (Par) then
+                  Freeze_Type (S, Par, Cause);
+               end if;
+            end;
+         end if;
+
+         if Is_Array (Full) then
+            declare
+               CT : constant Node_Id := Array_Component_Type (Full);
+            begin
+               if Node_Valid (CT) then
+                  Freeze_Type (S, CT, Cause);
+               end if;
+            end;
+            for D in 1 .. Array_Dimensions (Full) loop
+               declare
+                  IT : constant Node_Id := Array_Index_Type (Full, D);
+               begin
+                  if Node_Valid (IT) then
+                     Freeze_Type (S, IT, Cause);
+                  end if;
+               end;
+            end loop;
+         elsif Is_Record (Full) then
+            declare
+               Def : constant Node_Id := Get_Node (Full).C2;
+            begin
+               if Node_Valid (Def) then
+                  declare
+                     DR : constant Node_Rec := Get_Node (Def);
+                  begin
+                     if DR.Def_Kind = A_Type_Definition then
+                        if DR.Type_Kind in
+                          A_Record_Type_Definition | A_Tagged_Record_Type_Definition
+                        then
+                           Freeze_Record_Components (S, DR.C1, Cause);
+                        elsif DR.Type_Kind =
+                          A_Derived_Record_Extension_Definition
+                        then
+                           Freeze_Record_Components (S, DR.C2, Cause);
+                        end if;
+                     end if;
+                  end;
+               end if;
+            end;
+         end if;
+
+         --  Check abstract completeness at freeze point (RM 3.9.3(4))
+         if Is_Tagged (Full) then
+            Check_Abstract_Completeness (S, Full);
+         end if;
+      end if;
+   end Freeze_Type;
+
+   -- =========================================================================
+   -- Accessibility Level (RM 3.10.2)
+   -- =========================================================================
+
+   function Accessibility_Level (N : Node_Id) return Natural is
+      Rec   : Node_Rec;
+      Cur   : Node_Id;
+      Level : Natural := 0;
+   begin
+      if not Node_Valid (N) then
+         return 0;
+      end if;
+      Rec := Get_Node (N);
+
+      if Rec.Elem_Kind = An_Expression then
+         case Rec.Expr_Kind is
+            when An_Explicit_Dereference =>
+               --  RM 3.10.2(11): level of P.all is level of P's access type
+               if Node_Valid (Rec.C1)
+                 and then Node_Valid (Get_Node (Rec.C1).Sem_Type)
+               then
+                  return Accessibility_Level
+                    (Base_Type_Decl (Get_Node (Rec.C1).Sem_Type));
+               end if;
+
+            when A_Selected_Component =>
+               --  Expanded name Pkg.X vs component selection Rec.Field
+               if Node_Valid (Rec.C1) then
+                  declare
+                     Pref_D : constant Node_Id := Get_Node (Rec.C1).Sem_Decl;
+                     Pref_T : constant Node_Id := Get_Node (Rec.C1).Sem_Type;
+                  begin
+                     if Node_Valid (Pref_D)
+                       and then Get_Node (Pref_D).Decl_Kind in
+                         A_Package_Declaration |
+                         A_Package_Renaming_Declaration |
+                         A_Package_Instantiation
+                     then
+                        if Node_Valid (Rec.Sem_Decl) then
+                           return Accessibility_Level (Rec.Sem_Decl);
+                        elsif Node_Valid (Rec.Sem_Def) then
+                           return Accessibility_Level (Decl_Of_Def_Name (Rec.Sem_Def));
+                        end if;
+                     elsif Node_Valid (Pref_T) and then Is_Access (Pref_T) then
+                        --  Implicit dereference Ptr.Field
+                        return Accessibility_Level (Base_Type_Decl (Pref_T));
+                     else
+                        return Accessibility_Level (Rec.C1);
+                     end if;
+                  end;
+               end if;
+
+            when An_Indexed_Component | A_Slice =>
+               if Node_Valid (Rec.C1) then
+                  declare
+                     Pref_T : constant Node_Id := Get_Node (Rec.C1).Sem_Type;
+                  begin
+                     if Node_Valid (Pref_T) and then Is_Access (Pref_T) then
+                        return Accessibility_Level (Base_Type_Decl (Pref_T));
+                     end if;
+                     return Accessibility_Level (Rec.C1);
+                  end;
+               end if;
+
+            when A_Parenthesized_Expression =>
+               if Node_Valid (Rec.C1) then
+                  return Accessibility_Level (Rec.C1);
+               end if;
+
+            when A_Type_Conversion =>
+               if Node_Valid (Rec.C2) then
+                  return Accessibility_Level (Rec.C2);
+               end if;
+
+            when others =>
+               if Node_Valid (Rec.Sem_Decl) then
+                  return Accessibility_Level (Rec.Sem_Decl);
+               elsif Node_Valid (Rec.Sem_Def) then
+                  return Accessibility_Level (Decl_Of_Def_Name (Rec.Sem_Def));
+               end if;
+         end case;
+      elsif Rec.Elem_Kind = A_Defining_Name then
+         declare
+            D : constant Node_Id := Decl_Of_Def_Name (N);
+         begin
+            if Node_Valid (D) and then D /= N then
+               return Accessibility_Level (D);
+            end if;
+         end;
+      end if;
+
+      --  Use recorded Sem_Acc_Level when explicitly populated
+      if Rec.Sem_Acc_Level > 0 then
+         return Rec.Sem_Acc_Level;
+      end if;
+
+      --  Otherwise compute static nesting depth of enclosing dynamic masters
+      Cur := Rec.Parent;
+      for Step in 1 .. 128 loop
+         exit when not Node_Valid (Cur);
+         declare
+            CR : constant Node_Rec := Get_Node (Cur);
+         begin
+            if CR.Elem_Kind = A_Declaration
+              and then CR.Decl_Kind in
+                A_Procedure_Body_Declaration |
+                A_Function_Body_Declaration |
+                A_Task_Body_Declaration |
+                An_Entry_Body_Declaration
+            then
+               Level := Level + 1;
+            elsif CR.Elem_Kind = A_Statement
+              and then CR.Stmt_Kind in A_Block_Statement | An_Accept_Statement
+            then
+               Level := Level + 1;
+            end if;
+            Cur := CR.Parent;
+         end;
+      end loop;
+
+      --  Access parameters have deeper dynamic accessibility level (RM 3.10.2(13))
+      if Rec.Elem_Kind = A_Declaration
+        and then Rec.Decl_Kind = A_Parameter_Specification
+        and then Rec.Trait_Kind = An_Access_Definition_Trait
+      then
+         Level := Level + 1;
+      end if;
+
+      return Level;
+   end Accessibility_Level;
+
+   -- =========================================================================
+   -- Predefined Operators (RM 4.5)
+   -- =========================================================================
+
+   -- Detect circular non-access composite/derived type definitions (RM 3.2.1 / 3.11.1)
+   procedure Check_Circular_Type_Def
+     (S         : in out Sem_Context;
+      Type_Decl : Node_Id)
+   is
+      Start_Full : constant Node_Id := Full_Type_Decl (Type_Decl);
+      Visited    : Node_Sets.Set;
+      Cycle      : Boolean := False;
+
+      procedure Walk_Dep (Dep : Node_Id);
+      procedure Walk_Type (Cur_In : Node_Id);
+
+      procedure Walk_Record_Slice (Items : List_Slice) is
+      begin
+         for I in 1 .. List_Length (Items) loop
+            exit when Cycle;
+            declare
+               Item : constant Node_Id := List_Item (Items, I);
+            begin
+               if Node_Valid (Item) then
+                  declare
+                     IR : constant Node_Rec := Get_Node (Item);
+                  begin
+                     if IR.Elem_Kind = A_Declaration
+                       and then IR.Decl_Kind = A_Component_Declaration
+                     then
+                        declare
+                           CT : Node_Id := IR.Sem_Type;
+                        begin
+                           if not Node_Valid (CT) then
+                              CT := Resolve_Type_Node (IR.C1);
+                           end if;
+                           if Node_Valid (CT) then
+                              Walk_Dep (CT);
+                           end if;
+                        end;
+                     elsif IR.Elem_Kind = A_Definition
+                       and then IR.Def_Kind = A_Variant_Part
+                     then
+                        for V in 1 .. List_Length (IR.L1) loop
+                           exit when Cycle;
+                           declare
+                              Var : constant Node_Id := List_Item (IR.L1, V);
+                           begin
+                              if Node_Valid (Var) then
+                                 Walk_Record_Slice (Get_Node (Var).L2);
+                              end if;
+                           end;
+                        end loop;
+                     end if;
+                  end;
+               end if;
+            end;
+         end loop;
+      end Walk_Record_Slice;
+
+      procedure Walk_Dep (Dep : Node_Id) is
+         Dep_Full : constant Node_Id := Full_Type_Decl (Dep);
+      begin
+         if Cycle or else not Node_Valid (Dep_Full) then
+            return;
+         end if;
+         if Is_Access (Dep_Full) or else Is_Incomplete (Dep_Full) then
+            return;
+         end if;
+         if Dep_Full = Start_Full then
+            Cycle := True;
+            return;
+         end if;
+         if not Visited.Contains (Dep_Full) then
+            Visited.Include (Dep_Full);
+            Walk_Type (Dep_Full);
+         end if;
+      end Walk_Dep;
+
+      procedure Walk_Type (Cur_In : Node_Id) is
+         Cur : constant Node_Id := Full_Type_Decl (Cur_In);
+      begin
+         if Cycle or else not Node_Valid (Cur) then
+            return;
+         end if;
+         if Is_Access (Cur) or else Is_Incomplete (Cur) or else Is_Private_View (Cur) then
+            return;
+         end if;
+
+         if Is_Derived_Decl (Cur) then
+            declare
+               Par : constant Node_Id := Immediate_Parent_Type (Cur);
+            begin
+               if Node_Valid (Par) then
+                  Walk_Dep (Par);
+                  if Cycle then
+                     return;
+                  end if;
+               end if;
+            end;
+         end if;
+
+         if Is_Array (Cur) then
+            declare
+               CT : constant Node_Id := Array_Component_Type (Cur);
+            begin
+               if Node_Valid (CT) then
+                  Walk_Dep (CT);
+                  if Cycle then
+                     return;
+                  end if;
+               end if;
+            end;
+         elsif Is_Record (Cur) then
+            declare
+               Def : constant Node_Id := Get_Node (Cur).C2;
+            begin
+               if Node_Valid (Def) then
+                  declare
+                     DR : constant Node_Rec := Get_Node (Def);
+                  begin
+                     if DR.Def_Kind = A_Type_Definition then
+                        if DR.Type_Kind in
+                          A_Record_Type_Definition | A_Tagged_Record_Type_Definition
+                          and then Node_Valid (DR.C1)
+                          and then Get_Node (DR.C1).Def_Kind = A_Record_Definition
+                        then
+                           Walk_Record_Slice (Get_Node (DR.C1).L1);
+                        elsif DR.Type_Kind = A_Derived_Record_Extension_Definition
+                          and then Node_Valid (DR.C2)
+                          and then Get_Node (DR.C2).Def_Kind = A_Record_Definition
+                        then
+                           Walk_Record_Slice (Get_Node (DR.C2).L1);
+                        end if;
+                     end if;
+                  end;
+               end if;
+            end;
+         end if;
+      end Walk_Type;
+   begin
+      if not Node_Valid (Start_Full)
+        or else Get_Node (Start_Full).Decl_Kind /= An_Ordinary_Type_Declaration
+        or else Is_Access (Start_Full)
+      then
+         return;
+      end if;
+
+      if not (Is_Array (Start_Full)
+              or else Is_Record (Start_Full)
+              or else Is_Derived_Decl (Start_Full))
+      then
+         return;
+      end if;
+
+      Walk_Type (Start_Full);
+      if Cycle then
+         Sem_Error
+           (S, Start_Full,
+            "circular type definition involving '"
+            & Decl_Name_Str (Start_Full) & "' (RM 3.2.1)");
+      end if;
+   end Check_Circular_Type_Def;
+
+   procedure Create_Predefined_Ops
+     (S         : in out Sem_Context;
+      Type_Decl : Node_Id)
+   is
+      T      : Node_Id;
+      TR     : Node_Rec;
+      Def_N  : Node_Id;
+      Bool_T : Node_Id;
+      Int_T  : Node_Id;
+      Ops    : Node_Vecs.Vector;
+
+      procedure Add_Op
+        (Op_Img : String;
+         Op_K   : Operator_Kinds;
+         P1_T   : Node_Id;
+         P2_T   : Node_Id; -- Nil_Node_Id for unary
+         Ret_T  : Node_Id)
+      is
+         Fn     : Node_Id;
+         FR     : Node_Rec;
+         Def_Op : Node_Id;
+         DR     : Node_Rec;
+         Params : Node_Vecs.Vector;
+
+         function Make_Param (Nm : String; PT : Node_Id) return Node_Id is
+            P   : constant Node_Id := New_Node (TR.Unit, A_Declaration, TR.Span);
+            PR  : Node_Rec := Get_Node (P);
+            DN  : constant Node_Id := New_Node (TR.Unit, A_Defining_Name, TR.Span);
+            DNR : Node_Rec := Get_Node (DN);
+         begin
+            DNR.Def_Name_Kind       := A_Defining_Identifier;
+            DNR.Name                := Intern (Nm);
+            DNR.Parent              := P;
+            DNR.Sem_Decl            := P;
+            DNR.Sem_Type            := PT;
+            DNR.Is_Part_Of_Implicit := True;
+            DNR.Is_Predefined       := True;
+            Set_Node (DN, DNR);
+
+            PR.Decl_Kind           := A_Parameter_Specification;
+            PR.Decl_Origin         := An_Implicit_Predefined_Declaration;
+            PR.Mode_Kind           := An_In_Mode;
+            PR.Parent              := Fn;
+            PR.L1                  := Make_List_1 (DN, Parent => P);
+            PR.C1                  := Make_Type_Ref_Expr (TR.Unit, TR.Span, PT, P);
+            PR.Sem_Type            := PT;
+            PR.Is_Part_Of_Implicit := True;
+            PR.Is_Predefined       := True;
+            Set_Node (P, PR);
+            return P;
+         end Make_Param;
+      begin
+         if not Node_Valid (P1_T) or else not Node_Valid (Ret_T) then
+            return;
+         end if;
+
+         Fn     := New_Node (TR.Unit, A_Declaration, TR.Span);
+         Def_Op := New_Node (TR.Unit, A_Defining_Name, TR.Span);
+
+         DR := Get_Node (Def_Op);
+         DR.Def_Name_Kind       := A_Defining_Operator_Symbol;
+         DR.Op_Kind             := Op_K;
+         DR.Name                := Intern ("""" & Op_Img & """");
+         DR.Parent              := Fn;
+         DR.Sem_Decl            := Fn;
+         DR.Sem_Type            := Ret_T;
+         DR.Is_Part_Of_Implicit := True;
+         DR.Is_Predefined       := True;
+         Set_Node (Def_Op, DR);
+
+         if Node_Valid (P2_T) then
+            Params.Append (Make_Param ("Left", P1_T));
+            Params.Append (Make_Param ("Right", P2_T));
+         else
+            Params.Append (Make_Param ("Right", P1_T));
+         end if;
+
+         FR := Get_Node (Fn);
+         FR.Decl_Kind           := A_Function_Declaration;
+         FR.Decl_Origin         := An_Implicit_Predefined_Declaration;
+         FR.Parent              := TR.Parent;
+         FR.L1                  := Make_List_1 (Def_Op, Parent => Fn);
+         FR.L2                  := Make_List (Params, Parent => Fn);
+         FR.C1                  := Make_Type_Ref_Expr (TR.Unit, TR.Span, Ret_T, Fn);
+         FR.Sem_Type            := Ret_T;
+         FR.Sem_Acc_Level       := TR.Sem_Acc_Level;
+         FR.Is_Part_Of_Implicit := True;
+         FR.Is_Predefined       := True;
+         Set_Node (Fn, FR);
+
+         Ops.Append (Fn);
+
+         if not S.Scopes.Is_Empty then
+            A95_Sem.Scopes.Enter_Decl
+              (S, Def_Op, Allow_Over => True, Check_Homo => True);
+         end if;
+      end Add_Op;
+   begin
+      if not Node_Valid (Type_Decl) then
+         return;
+      end if;
+
+      Check_Circular_Type_Def (S, Type_Decl);
+
+      T  := Base_Type_Decl (Type_Decl);
+      TR := Get_Node (T);
+
+      --  Predefined ops are declared only for type declarations, not subtypes or incomplete views
+      if TR.Elem_Kind /= A_Declaration
+        or else TR.Decl_Kind in
+          A_Subtype_Declaration | An_Incomplete_Type_Declaration
+      then
+         return;
+      end if;
+
+      --  Avoid recreating operators if already attached to type definition L5
+      Def_N := TR.C2;
+      if Node_Valid (Def_N) and then List_Length (Get_Node (Def_N).L5) > 0 then
+         return;
+      end if;
+
+      Bool_T := S.Std.Boolean_Decl;
+      if not Node_Valid (Bool_T) and then To_Lower (Decl_Name_Str (T)) = "boolean" then
+         Bool_T := T;
+      end if;
+      Int_T := S.Std.Integer_Decl;
+      if not Node_Valid (Int_T) and then To_Lower (Decl_Name_Str (T)) = "integer" then
+         Int_T := T;
+      end if;
+
+      --  1. Equality operators "=" and "/=" for all non-limited types (RM 4.5.2)
+      --     (Skip if a non-limited partial view already declared "=" and "/=" in scope)
+      declare
+         Part : constant Node_Id := Partner_View (T);
+         Has_Part_Eq : constant Boolean :=
+           Node_Valid (Part)
+           and then Get_Node (Part).Decl_Kind in
+             A_Private_Type_Declaration | A_Private_Extension_Declaration
+           and then not Is_Limited (Part)
+           and then Node_Valid (Get_Node (Part).C2)
+           and then List_Length (Get_Node (Get_Node (Part).C2).L5) > 0;
+      begin
+         if not Is_Limited (T)
+           and then Node_Valid (Bool_T)
+           and then not Has_Part_Eq
+         then
+            Add_Op ("=",  An_Equal_Operator,    T, T, Bool_T);
+            Add_Op ("/=", A_Not_Equal_Operator, T, T, Bool_T);
+         end if;
+      end;
+
+      --  2. Ordering relational operators for scalar & 1D discrete array types (RM 4.5.2)
+      if Node_Valid (Bool_T)
+        and then (Is_Scalar (T)
+                  or else (Is_Array (T)
+                           and then Array_Dimensions (T) = 1
+                           and then Is_Discrete (Array_Component_Type (T))))
+      then
+         Add_Op ("<",  A_Less_Than_Operator,             T, T, Bool_T);
+         Add_Op ("<=", A_Less_Than_Or_Equal_Operator,    T, T, Bool_T);
+         Add_Op (">",  A_Greater_Than_Operator,          T, T, Bool_T);
+         Add_Op (">=", A_Greater_Than_Or_Equal_Operator, T, T, Bool_T);
+      end if;
+
+      --  3. Logical / bitwise operators for Boolean, modular, & 1D Boolean arrays (RM 4.5.1, 4.5.6)
+      if Is_Boolean_Type (S, T)
+        or else Is_Modular_Integer (T)
+        or else (Is_Array (T)
+                 and then Array_Dimensions (T) = 1
+                 and then Is_Boolean_Type (S, Array_Component_Type (T)))
+      then
+         Add_Op ("and", An_And_Operator, T, T, T);
+         Add_Op ("or",  An_Or_Operator,  T, T, T);
+         Add_Op ("xor", An_Xor_Operator, T, T, T);
+         Add_Op ("not", A_Not_Operator,  T, Nil_Node_Id, T);
+      end if;
+
+      --  4. Arithmetic operators for numeric types (RM 4.5.3 - 4.5.6)
+      if Is_Numeric (T) then
+         Add_Op ("+",   A_Plus_Operator,        T, T, T);
+         Add_Op ("-",   A_Minus_Operator,       T, T, T);
+         Add_Op ("+",   A_Unary_Plus_Operator,  T, Nil_Node_Id, T);
+         Add_Op ("-",   A_Unary_Minus_Operator, T, Nil_Node_Id, T);
+         Add_Op ("abs", An_Abs_Operator,        T, Nil_Node_Id, T);
+
+         if Is_Integer (T) then
+            Add_Op ("*",   A_Multiply_Operator, T, T, T);
+            Add_Op ("/",   A_Divide_Operator,   T, T, T);
+            Add_Op ("rem", A_Rem_Operator,      T, T, T);
+            Add_Op ("mod", A_Mod_Operator,      T, T, T);
+            if Node_Valid (Int_T) then
+               Add_Op ("**", An_Exponentiate_Operator, T, Int_T, T);
+            end if;
+         elsif Is_Floating_Point (T)
+           or else Is_Universal_Real (S, T)
+           or else (Node_Valid (S.Std.Root_Real_Decl)
+                    and then T = S.Std.Root_Real_Decl)
+         then
+            Add_Op ("*", A_Multiply_Operator, T, T, T);
+            Add_Op ("/", A_Divide_Operator,   T, T, T);
+            if Node_Valid (Int_T) then
+               Add_Op ("**", An_Exponentiate_Operator, T, Int_T, T);
+            end if;
+         elsif Is_Fixed_Point (T) and then not Is_Universal_Fixed (S, T) then
+            if Node_Valid (Int_T) then
+               Add_Op ("*", A_Multiply_Operator, T, Int_T, T);
+               Add_Op ("*", A_Multiply_Operator, Int_T, T, T);
+               Add_Op ("/", A_Divide_Operator,   T, Int_T, T);
+            end if;
+            if Node_Valid (S.Std.Univ_Fixed_Decl) then
+               Add_Op ("*", A_Multiply_Operator, T, T, S.Std.Univ_Fixed_Decl);
+               Add_Op ("/", A_Divide_Operator,   T, T, S.Std.Univ_Fixed_Decl);
+            end if;
+         end if;
+      end if;
+
+      --  5. Concatenation "&" for 1D array types (RM 4.5.3(4))
+      if Is_Array (T) and then Array_Dimensions (T) = 1 then
+         declare
+            Comp_T : constant Node_Id := Array_Component_Type (T);
+         begin
+            Add_Op ("&", A_Concatenate_Operator, T, T, T);
+            if Node_Valid (Comp_T) then
+               Add_Op ("&", A_Concatenate_Operator, T, Comp_T, T);
+               Add_Op ("&", A_Concatenate_Operator, Comp_T, T, T);
+               Add_Op ("&", A_Concatenate_Operator, Comp_T, Comp_T, T);
+            end if;
+         end;
+      end if;
+
+      --  Attach predefined operator list to type definition L5 for ASIS queries
+      if Node_Valid (Def_N) and then not Ops.Is_Empty then
+         declare
+            Def_Rec : Node_Rec := Get_Node (Def_N);
+         begin
+            Def_Rec.L5 := Make_List (Ops, Parent => Def_N);
+            Set_Node (Def_N, Def_Rec);
+         end;
+      end if;
+   end Create_Predefined_Ops;
+
+   -- =========================================================================
+   -- Static Scalar Bounds Computation (RM 4.9)
+   -- =========================================================================
+
+   function Coerce_Real_SV (V : Static_Val) return Static_Val is
+   begin
+      if V.Kind = SV_Int then
+         return Make_SV_Real (From_Big_Int (V.Int_Val));
+      end if;
+      return V;
+   end Coerce_Real_SV;
+
+   -- Compute power-of-2 Small <= Delta (RM 3.5.9(8))
+   function Default_Binary_Small (Delta_V : Univ_Real) return Univ_Real is
+      Two   : constant Univ_Real := From_I64_Real (2);
+      Half  : constant Univ_Real := Make_Real (One, From_I64 (2));
+      Small : Univ_Real := Real_One;
+   begin
+      if Is_Zero (Delta_V) or else Is_Neg (Delta_V) then
+         return Real_One;
+      end if;
+      if Delta_V >= Real_One then
+         for I in 1 .. 256 loop
+            exit when Small * Two > Delta_V;
+            Small := Small * Two;
+         end loop;
+      else
+         for I in 1 .. 256 loop
+            exit when Small <= Delta_V;
+            Small := Small * Half;
+         end loop;
+      end if;
+      return Small;
+   end Default_Binary_Small;
+
+   -- Compute decimal scale such that Delta = 10**(-Scale)
+   function Compute_Decimal_Scale (Delta_V : Univ_Real) return Integer is
+      Ten   : constant Univ_Real := From_I64_Real (10);
+      Tenth : constant Univ_Real := Make_Real (One, From_I64 (10));
+      Cur   : Univ_Real := Real_One;
+      Scale : Integer := 0;
+   begin
+      if Is_Zero (Delta_V) or else Is_Neg (Delta_V) then
+         return 0;
+      end if;
+      if Delta_V < Real_One then
+         for I in 1 .. 64 loop
+            exit when Cur <= Delta_V;
+            Cur   := Cur * Tenth;
+            Scale := Scale + 1;
+         end loop;
+      elsif Delta_V > Real_One then
+         for I in 1 .. 64 loop
+            exit when Cur >= Delta_V;
+            Cur   := Cur * Ten;
+            Scale := Scale - 1;
+         end loop;
+      end if;
+      return Scale;
+   end Compute_Decimal_Scale;
+
+   procedure Eval_Range_Into
+     (S         : in out Sem_Context;
+      Rng_Node  : Node_Id;
+      As_Real   : Boolean;
+      Info      : in out Sem_Info_Rec;
+      Is_Static : out Boolean)
+   is
+      RR : Node_Rec;
+   begin
+      Is_Static := False;
+      Info.Has_Static_Lo := False;
+      Info.Has_Static_Hi := False;
+      if not Node_Valid (Rng_Node) then
+         return;
+      end if;
+      RR := Get_Node (Rng_Node);
+
+      if (RR.Def_Kind = A_Constraint
+          and then RR.Constraint_Kind = A_Simple_Expression_Range)
+        or else (RR.Def_Kind in A_Discrete_Subtype_Definition | A_Discrete_Range
+                 and then RR.Disc_Range_Kind = A_Discrete_Simple_Expression_Range)
+      then
+         declare
+            Lo_V : Static_Val := A95_Sem.Exprs.Eval_Static (S, RR.C1);
+            Hi_V : Static_Val := A95_Sem.Exprs.Eval_Static (S, RR.C2);
+         begin
+            if As_Real then
+               Lo_V := Coerce_Real_SV (Lo_V);
+               Hi_V := Coerce_Real_SV (Hi_V);
+            end if;
+            if Lo_V.Kind /= SV_None and then Hi_V.Kind /= SV_None then
+               Info.Has_Static_Lo := True;
+               Info.Static_Lo     := Lo_V;
+               Info.Has_Static_Hi := True;
+               Info.Static_Hi     := Hi_V;
+               Is_Static          := True;
+            else
+               Info.Has_Static_Lo := False;
+               Info.Has_Static_Hi := False;
+               Is_Static          := False;
+            end if;
+         end;
+      elsif (RR.Def_Kind = A_Constraint
+             and then RR.Constraint_Kind = A_Range_Attribute_Reference)
+        or else (RR.Def_Kind in A_Discrete_Subtype_Definition | A_Discrete_Range
+                 and then RR.Disc_Range_Kind =
+                   A_Discrete_Range_Attribute_Reference)
+      then
+         declare
+            Attr : constant Node_Id := RR.C3;
+            Pref : Node_Id;
+            PT   : Node_Id;
+         begin
+            if Node_Valid (Attr) then
+               Pref := Get_Node (Attr).C1;
+               PT   := Resolve_Type_Node (Pref);
+               if Node_Valid (PT) and then Has_Sem (PT) then
+                  declare
+                     PI : constant Sem_Info_Rec := Get_Sem (S, PT);
+                  begin
+                     if PI.Has_Static_Lo and then PI.Has_Static_Hi then
+                        Info.Has_Static_Lo := True;
+                        Info.Has_Static_Hi := True;
+                        Info.Static_Lo     := PI.Static_Lo;
+                        Info.Static_Hi     := PI.Static_Hi;
+                        Is_Static          := True;
+                     end if;
+                  end;
+               end if;
+            end if;
+         end;
+      end if;
+   end Eval_Range_Into;
+
+   procedure Copy_Scalar_Sem (From_Info : Sem_Info_Rec; To_Info : in out Sem_Info_Rec) is
+   begin
+      if From_Info.Has_Static_Lo then
+         To_Info.Has_Static_Lo := True;
+         To_Info.Static_Lo     := From_Info.Static_Lo;
+      end if;
+      if From_Info.Has_Static_Hi then
+         To_Info.Has_Static_Hi := True;
+         To_Info.Static_Hi     := From_Info.Static_Hi;
+      end if;
+      if From_Info.Has_Modulus then
+         To_Info.Has_Modulus := True;
+         To_Info.Modulus     := From_Info.Modulus;
+      end if;
+      if From_Info.Digits_Val > 0 then
+         To_Info.Digits_Val := From_Info.Digits_Val;
+      end if;
+      if From_Info.Has_Delta then
+         To_Info.Has_Delta := True;
+         To_Info.Delta_Val := From_Info.Delta_Val;
+      end if;
+      if From_Info.Has_Small then
+         To_Info.Has_Small := True;
+         To_Info.Small_Val := From_Info.Small_Val;
+      end if;
+      if From_Info.Is_Decimal then
+         To_Info.Is_Decimal := True;
+         To_Info.Scale_Val  := From_Info.Scale_Val;
+      end if;
+   end Copy_Scalar_Sem;
+
+   procedure Compute_Static_Bounds
+     (S         : in out Sem_Context;
+      Type_Decl : Node_Id)
+   is
+      Rec       : Node_Rec;
+      Info      : Sem_Info_Rec;
+      Is_Static : Boolean := False;
+   begin
+      if not Node_Valid (Type_Decl) then
+         return;
+      end if;
+      Rec := Get_Node (Type_Decl);
+      if Rec.Elem_Kind /= A_Declaration or else Rec.Is_Class_Wide then
+         return;
+      end if;
+
+      Info := Get_Sem (S, Type_Decl);
+
+      if Rec.Decl_Kind = An_Ordinary_Type_Declaration and then Node_Valid (Rec.C2) then
+         declare
+            DR : constant Node_Rec := Get_Node (Rec.C2);
+         begin
+            if DR.Def_Kind = A_Type_Definition then
+               case DR.Type_Kind is
+                  when An_Enumeration_Type_Definition =>
+                     declare
+                        Cnt : constant Natural := List_Length (DR.L1);
+                     begin
+                        if Cnt > 0 then
+                           Info.Has_Static_Lo := True;
+                           Info.Has_Static_Hi := True;
+                           Info.Static_Lo     := Make_SV_Enum (0);
+                           Info.Static_Hi     := Make_SV_Enum (Integer_64 (Cnt - 1));
+                           Rec.Is_Static_Subtype := True;
+                        elsif Node_Valid (S.Std.Character_Decl)
+                          and then Type_Decl = S.Std.Character_Decl
+                        then
+                           Info.Has_Static_Lo := True;
+                           Info.Has_Static_Hi := True;
+                           Info.Static_Lo     := Make_SV_Enum (0);
+                           Info.Static_Hi     := Make_SV_Enum (255);
+                           Rec.Is_Static_Subtype := True;
+                        elsif Node_Valid (S.Std.Wide_Char_Decl)
+                          and then Type_Decl = S.Std.Wide_Char_Decl
+                        then
+                           Info.Has_Static_Lo := True;
+                           Info.Has_Static_Hi := True;
+                           Info.Static_Lo     := Make_SV_Enum (0);
+                           Info.Static_Hi     := Make_SV_Enum (65535);
+                           Rec.Is_Static_Subtype := True;
+                        end if;
+                     end;
+
+                  when A_Signed_Integer_Type_Definition =>
+                     declare
+                        Rng : constant Node_Id :=
+                          (if Node_Valid (DR.C1) then DR.C1 else DR.C2);
+                     begin
+                        if Node_Valid (Rng) then
+                           Eval_Range_Into
+                             (S, Rng, As_Real => False, Info => Info,
+                              Is_Static => Is_Static);
+                           Rec.Is_Static_Subtype := Is_Static;
+                        end if;
+                     end;
+
+                  when A_Modular_Type_Definition =>
+                     declare
+                        Mod_V : Static_Val;
+                     begin
+                        if not Info.Has_Modulus and then Node_Valid (DR.C1) then
+                           Mod_V := A95_Sem.Exprs.Eval_Static (S, DR.C1);
+                           if Mod_V.Kind = SV_Int and then Mod_V.Int_Val > Zero then
+                              Info.Has_Modulus := True;
+                              Info.Modulus     := Mod_V.Int_Val;
+                           end if;
+                        end if;
+                        if Info.Has_Modulus and then Info.Modulus > Zero then
+                           Info.Has_Static_Lo := True;
+                           Info.Has_Static_Hi := True;
+                           Info.Static_Lo     := Make_SV_Int (Zero);
+                           Info.Static_Hi     := Make_SV_Int (Info.Modulus - One);
+                           Rec.Is_Static_Subtype := True;
+                        end if;
+                     end;
+
+                  when A_Floating_Point_Definition =>
+                     if Info.Digits_Val = 0 and then Node_Valid (DR.C1) then
+                        declare
+                           DV : constant Static_Val :=
+                             A95_Sem.Exprs.Eval_Static (S, DR.C1);
+                        begin
+                           if DV.Kind = SV_Int
+                             and then Fits_I64 (DV.Int_Val)
+                             and then To_I64 (DV.Int_Val) > 0
+                           then
+                              Info.Digits_Val := Natural (To_I64 (DV.Int_Val));
+                           end if;
+                        end;
+                     end if;
+                     if Node_Valid (DR.C2) then
+                        Eval_Range_Into
+                          (S, DR.C2, As_Real => True, Info => Info,
+                           Is_Static => Is_Static);
+                        Rec.Is_Static_Subtype := Is_Static;
+                     else
+                        if not (Info.Has_Static_Lo and then Info.Has_Static_Hi) then
+                           declare
+                              Max_F : constant IEEE_Float_64 :=
+                                (if Info.Digits_Val > 0 and then Info.Digits_Val <= 6
+                                 then 3.4028234663852886E+38
+                                 else 1.7976931348623157E+308);
+                              Max_R : constant Univ_Real := From_F64 (Max_F);
+                           begin
+                              Info.Has_Static_Lo := True;
+                              Info.Has_Static_Hi := True;
+                              Info.Static_Lo     := Make_SV_Real (-Max_R);
+                              Info.Static_Hi     := Make_SV_Real (Max_R);
+                           end;
+                        end if;
+                        Rec.Is_Static_Subtype := True;
+                     end if;
+
+                  when An_Ordinary_Fixed_Point_Definition =>
+                     if not Info.Has_Delta and then Node_Valid (DR.C1) then
+                        declare
+                           DV : constant Static_Val :=
+                             Coerce_Real_SV (A95_Sem.Exprs.Eval_Static (S, DR.C1));
+                        begin
+                           if DV.Kind = SV_Real and then DV.Real_Val > Real_Zero then
+                              Info.Has_Delta := True;
+                              Info.Delta_Val := DV.Real_Val;
+                           end if;
+                        end;
+                     end if;
+                     if Info.Has_Delta and then not Info.Has_Small then
+                        Info.Has_Small := True;
+                        Info.Small_Val := Default_Binary_Small (Info.Delta_Val);
+                     end if;
+                     if Node_Valid (DR.C2) then
+                        Eval_Range_Into
+                          (S, DR.C2, As_Real => True, Info => Info,
+                           Is_Static => Is_Static);
+                        Rec.Is_Static_Subtype := Is_Static;
+                     end if;
+
+                  when A_Decimal_Fixed_Point_Definition =>
+                     Info.Is_Decimal := True;
+                     if not Info.Has_Delta and then Node_Valid (DR.C1) then
+                        declare
+                           DV : constant Static_Val :=
+                             Coerce_Real_SV (A95_Sem.Exprs.Eval_Static (S, DR.C1));
+                        begin
+                           if DV.Kind = SV_Real and then DV.Real_Val > Real_Zero then
+                              Info.Has_Delta := True;
+                              Info.Delta_Val := DV.Real_Val;
+                           end if;
+                        end;
+                     end if;
+                     if Info.Has_Delta then
+                        if not Info.Has_Small then
+                           Info.Has_Small := True;
+                           Info.Small_Val := Info.Delta_Val;
+                        end if;
+                        Info.Scale_Val := Compute_Decimal_Scale (Info.Delta_Val);
+                     end if;
+
+                     --  Digits expression may be in C3 or C2 (when An_Expression)
+                     declare
+                        Dig_N : Node_Id := Nil_Node_Id;
+                        Rng_N : Node_Id := Nil_Node_Id;
+                     begin
+                        if Node_Valid (DR.C3)
+                          and then Get_Node (DR.C3).Elem_Kind = An_Expression
+                        then
+                           Dig_N := DR.C3;
+                           if Node_Valid (DR.C2)
+                             and then Get_Node (DR.C2).Elem_Kind = A_Definition
+                           then
+                              Rng_N := DR.C2;
+                           end if;
+                        elsif Node_Valid (DR.C2)
+                          and then Get_Node (DR.C2).Elem_Kind = An_Expression
+                        then
+                           Dig_N := DR.C2;
+                           if Node_Valid (DR.C3)
+                             and then Get_Node (DR.C3).Elem_Kind = A_Definition
+                           then
+                              Rng_N := DR.C3;
+                           end if;
+                        end if;
+
+                        if Info.Digits_Val = 0 and then Node_Valid (Dig_N) then
+                           declare
+                              DV : constant Static_Val :=
+                                A95_Sem.Exprs.Eval_Static (S, Dig_N);
+                           begin
+                              if DV.Kind = SV_Int
+                                and then Fits_I64 (DV.Int_Val)
+                                and then To_I64 (DV.Int_Val) > 0
+                              then
+                                 Info.Digits_Val := Natural (To_I64 (DV.Int_Val));
+                              end if;
+                           end;
+                        end if;
+
+                        if Node_Valid (Rng_N) then
+                           Eval_Range_Into
+                             (S, Rng_N, As_Real => True, Info => Info,
+                              Is_Static => Is_Static);
+                           Rec.Is_Static_Subtype := Is_Static;
+                        elsif Info.Has_Delta and then Info.Digits_Val > 0 then
+                           --  RM 3.5.9(10): default range +/-(10**Digits - 1) * Delta
+                           declare
+                              Max_Mant : constant Big_Int :=
+                                (From_I64 (10) ** Info.Digits_Val) - One;
+                              Max_R    : constant Univ_Real :=
+                                From_Big_Int (Max_Mant) * Info.Delta_Val;
+                           begin
+                              Info.Has_Static_Lo := True;
+                              Info.Has_Static_Hi := True;
+                              Info.Static_Lo     := Make_SV_Real (-Max_R);
+                              Info.Static_Hi     := Make_SV_Real (Max_R);
+                              Rec.Is_Static_Subtype := True;
+                           end;
+                        end if;
+                     end;
+
+                  when A_Derived_Type_Definition =>
+                     declare
+                        Par_T : constant Node_Id := Immediate_Parent_Type (Type_Decl);
+                        SI    : constant Node_Id := DR.C1;
+                     begin
+                        if Node_Valid (Par_T) then
+                           if Has_Sem (Par_T) then
+                              Copy_Scalar_Sem (Get_Sem (S, Par_T), Info);
+                           end if;
+                           Rec.Is_Static_Subtype := Get_Node (Par_T).Is_Static_Subtype;
+                        end if;
+                        if Node_Valid (SI)
+                          and then Get_Node (SI).Def_Kind = A_Subtype_Indication
+                          and then Node_Valid (Get_Node (SI).C2)
+                        then
+                           declare
+                              Constr : constant Node_Id  := Get_Node (SI).C2;
+                              CR     : constant Node_Rec := Get_Node (Constr);
+                           begin
+                              if CR.Constraint_Kind in
+                                A_Simple_Expression_Range |
+                                A_Range_Attribute_Reference
+                              then
+                                 Eval_Range_Into
+                                   (S, Constr, As_Real => Is_Real (Type_Decl),
+                                    Info => Info, Is_Static => Is_Static);
+                                 Rec.Is_Static_Subtype :=
+                                   Is_Static
+                                   and then (not Node_Valid (Par_T)
+                                             or else Get_Node (Par_T).Is_Static_Subtype);
+                                 if not Rec.Is_Static_Subtype then
+                                    Info.Has_Static_Lo := False;
+                                    Info.Has_Static_Hi := False;
+                                 end if;
+                              elsif CR.Constraint_Kind = A_Digits_Constraint then
+                                 declare
+                                    DV : constant Static_Val :=
+                                      A95_Sem.Exprs.Eval_Static (S, CR.C1);
+                                 begin
+                                    if DV.Kind = SV_Int
+                                      and then Fits_I64 (DV.Int_Val)
+                                      and then To_I64 (DV.Int_Val) > 0
+                                    then
+                                       Info.Digits_Val :=
+                                         Natural (To_I64 (DV.Int_Val));
+                                    end if;
+                                 end;
+                                 if Node_Valid (CR.C2) then
+                                    Eval_Range_Into
+                                      (S, CR.C2, As_Real => True,
+                                       Info => Info, Is_Static => Is_Static);
+                                    Rec.Is_Static_Subtype := Is_Static;
+                                 end if;
+                              elsif CR.Constraint_Kind = A_Delta_Constraint then
+                                 declare
+                                    DV : constant Static_Val :=
+                                      Coerce_Real_SV
+                                        (A95_Sem.Exprs.Eval_Static (S, CR.C1));
+                                 begin
+                                    if DV.Kind = SV_Real
+                                      and then DV.Real_Val > Real_Zero
+                                    then
+                                       Info.Has_Delta := True;
+                                       Info.Delta_Val := DV.Real_Val;
+                                    end if;
+                                 end;
+                                 if Node_Valid (CR.C2) then
+                                    Eval_Range_Into
+                                      (S, CR.C2, As_Real => True,
+                                       Info => Info, Is_Static => Is_Static);
+                                    Rec.Is_Static_Subtype := Is_Static;
+                                 end if;
+                              end if;
+                           end;
+                        end if;
+                     end;
+
+                  when others =>
+                     return;
+               end case;
+            end if;
+         end;
+
+      elsif Rec.Decl_Kind = A_Subtype_Declaration then
+         declare
+            Par_T : Node_Id := Unwind_One_Subtype (Type_Decl);
+            View  : constant Node_Id := Rec.C2;
+         begin
+            --  RM 4.9(26), 7.3(5): If parent is a private type whose full view
+            --  is visible here, unwrap to the full view so subtypes of completed
+            --  private scalar types retain staticness and static bounds.
+            if Node_Valid (Par_T)
+              and then Get_Node (Par_T).Decl_Kind in
+                A_Private_Type_Declaration | A_Private_Extension_Declaration
+            then
+               declare
+                  Full_P : constant Node_Id := Full_Type_Decl (Par_T);
+                  Pkg_P  : constant Node_Id := Get_Node (Par_T).Parent;
+               begin
+                  if Node_Valid (Full_P)
+                    and then Full_P /= Par_T
+                    and then (not Node_Valid (Pkg_P)
+                              or else A95_Sem.Scopes.Can_See_Private_Part (S, Pkg_P))
+                  then
+                     Par_T := Full_P;
+                  end if;
+               end;
+            end if;
+
+            if Node_Valid (Par_T) then
+               if Has_Sem (Par_T) then
+                  Copy_Scalar_Sem (Get_Sem (S, Par_T), Info);
+               end if;
+               Rec.Is_Static_Subtype := Get_Node (Par_T).Is_Static_Subtype;
+            end if;
+
+            if Node_Valid (View)
+              and then Get_Node (View).Def_Kind = A_Subtype_Indication
+              and then Node_Valid (Get_Node (View).C2)
+            then
+               declare
+                  Constr : constant Node_Id  := Get_Node (View).C2;
+                  CR     : constant Node_Rec := Get_Node (Constr);
+               begin
+                  case CR.Constraint_Kind is
+                     when A_Simple_Expression_Range |
+                          A_Range_Attribute_Reference =>
+                        Eval_Range_Into
+                          (S, Constr, As_Real => Is_Real (Type_Decl),
+                           Info => Info, Is_Static => Is_Static);
+                        Rec.Is_Static_Subtype :=
+                          Is_Static
+                          and then (not Node_Valid (Par_T)
+                                    or else Get_Node (Par_T).Is_Static_Subtype);
+                        if not Rec.Is_Static_Subtype then
+                           Info.Has_Static_Lo := False;
+                           Info.Has_Static_Hi := False;
+                        end if;
+
+                     when A_Digits_Constraint =>
+                        declare
+                           DV : constant Static_Val :=
+                             A95_Sem.Exprs.Eval_Static (S, CR.C1);
+                        begin
+                           if DV.Kind = SV_Int
+                             and then Fits_I64 (DV.Int_Val)
+                             and then To_I64 (DV.Int_Val) > 0
+                           then
+                              Info.Digits_Val := Natural (To_I64 (DV.Int_Val));
+                           end if;
+                        end;
+                        if Node_Valid (CR.C2) then
+                           Eval_Range_Into
+                             (S, CR.C2, As_Real => True,
+                              Info => Info, Is_Static => Is_Static);
+                           Rec.Is_Static_Subtype := Is_Static;
+                        end if;
+
+                     when A_Delta_Constraint =>
+                        declare
+                           DV : constant Static_Val :=
+                             Coerce_Real_SV (A95_Sem.Exprs.Eval_Static (S, CR.C1));
+                        begin
+                           if DV.Kind = SV_Real and then DV.Real_Val > Real_Zero then
+                              Info.Has_Delta := True;
+                              Info.Delta_Val := DV.Real_Val;
+                           end if;
+                        end;
+                        if Node_Valid (CR.C2) then
+                           Eval_Range_Into
+                             (S, CR.C2, As_Real => True,
+                              Info => Info, Is_Static => Is_Static);
+                           Rec.Is_Static_Subtype := Is_Static;
+                        end if;
+
+                     when others =>
+                        Rec.Is_Static_Subtype := False;
+                  end case;
+               end;
+            end if;
+         end;
+      else
+         return;
+      end if;
+
+      Set_Node (Type_Decl, Rec);
+      Put_Sem (S, Type_Decl, Info);
+   end Compute_Static_Bounds;
+
+end A95_Sem.Types;

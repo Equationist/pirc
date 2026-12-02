@@ -1,0 +1,1038 @@
+-- Copyright (c) 2026 Ummon Karpe
+-- SPDX-License-Identifier: BSD-3-Clause
+--
+-- Ada 95 Program Library Index (UNITS.IDX), unit source caching, and
+-- LRM Chapter 10 Binder (dependency checking, cycle detection,
+-- topological elaboration order, and binder_main.pir emission).
+
+with Ada.Containers.Hashed_Maps;
+with Ada.Containers.Hashed_Sets;
+with Ada.Containers.Vectors;
+with Ada.Directories;
+with Ada.Strings;
+with Ada.Strings.Fixed;
+with Ada.Strings.Maps.Constants;
+with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
+with Ada.Strings.Unbounded.Hash;
+with Ada.Text_IO;
+with Asis; use Asis;
+with Asis.Store; use Asis.Store;
+with A95_Parser;
+with Pir_Emit;
+
+package body A95_Lib is
+
+   -- =========================================================================
+   -- String & Formatting Helpers
+   -- =========================================================================
+
+   function To_Low (S : String) return String is
+     (Ada.Strings.Fixed.Translate (S, Ada.Strings.Maps.Constants.Lower_Case_Map));
+
+   function Has_Prefix (S, Prefix : String) return Boolean is
+     (S'Length >= Prefix'Length
+      and then S (S'First .. S'First + Prefix'Length - 1) = Prefix);
+
+   function Sanitize_Unit_Name (S : String) return String is
+      Res : String := To_Low (S);
+   begin
+      for I in Res'Range loop
+         if not (Res (I) in 'a' .. 'z' | '0' .. '9' | '_') then
+            Res (I) := '_';
+         end if;
+      end loop;
+      return Res;
+   end Sanitize_Unit_Name;
+
+   function Is_Predefined_Unit (Name_Low : String) return Boolean is
+      L : constant String := To_Low (Name_Low);
+   begin
+      if L = "standard"
+        or else L = "ada"
+        or else L = "system"
+        or else L = "interfaces"
+        or else Has_Prefix (L, "ada.")
+        or else Has_Prefix (L, "system.")
+        or else Has_Prefix (L, "interfaces.")
+      then
+         return True;
+      end if;
+      -- Ada 83 compatibility library unit renamings (RM J.1)
+      return L = "text_io"
+        or else L = "wide_text_io"
+        or else L = "io_exceptions"
+        or else L = "calendar"
+        or else L = "sequential_io"
+        or else L = "direct_io"
+        or else L = "unchecked_conversion"
+        or else L = "unchecked_deallocation"
+        or else L = "machine_code"
+        or else L = "integer_text_io"
+        or else L = "float_text_io";
+   end Is_Predefined_Unit;
+
+   -- =========================================================================
+   -- UNITS.IDX Record Format:
+   --   UNIT|full_name|kind|is_body|source_file|obj_path|supporters_csv|has_elab_body|elab_csv|elab_all_csv|is_body_req
+   -- =========================================================================
+
+   package Str_Vecs is new Ada.Containers.Vectors (Positive, Unbounded_String);
+
+   package Str_Sets is new Ada.Containers.Hashed_Sets
+     (Element_Type        => Unbounded_String,
+      Hash                => Ada.Strings.Unbounded.Hash,
+      Equivalent_Elements => "=");
+
+   type Idx_Record is record
+      Full_Name      : Unbounded_String;
+      Kind_Str       : Unbounded_String;
+      Is_Body        : Boolean := False;
+      Source_File    : Unbounded_String;
+      Obj_Path       : Unbounded_String;
+      Supporters     : Str_Vecs.Vector;
+      Has_Elab_Body  : Boolean := False;
+      Is_Body_Req    : Boolean := False;
+      Elab_Units     : Str_Vecs.Vector;
+      Elab_All_Units : Str_Vecs.Vector;
+   end record;
+
+   package Idx_Vecs is new Ada.Containers.Vectors (Positive, Idx_Record);
+
+   function Join_CSV (V : Str_Vecs.Vector) return String is
+      Buf : Unbounded_String;
+   begin
+      for I in 1 .. Natural (V.Length) loop
+         if I > 1 then
+            Append (Buf, ",");
+         end if;
+         Append (Buf, V.Element (I));
+      end loop;
+      return To_String (Buf);
+   end Join_CSV;
+
+   procedure Split_CSV (S : String; Out_Vec : out Str_Vecs.Vector) is
+      Pos : Positive := S'First;
+   begin
+      Out_Vec.Clear;
+      if S'Length = 0 then
+         return;
+      end if;
+      while Pos <= S'Last loop
+         declare
+            Com : constant Natural := Ada.Strings.Fixed.Index (S, ",", From => Pos);
+            End_P : constant Natural := (if Com > 0 then Com - 1 else S'Last);
+            Item  : constant String := Ada.Strings.Fixed.Trim (S (Pos .. End_P), Ada.Strings.Both);
+         begin
+            if Item'Length > 0 then
+               Out_Vec.Append (To_Unbounded_String (To_Low (Item)));
+            end if;
+            exit when Com = 0;
+            Pos := Com + 1;
+         end;
+      end loop;
+   end Split_CSV;
+
+   procedure Split_Pipe (Line : String; Fields : out Str_Vecs.Vector) is
+      Pos : Positive := Line'First;
+   begin
+      Fields.Clear;
+      loop
+         declare
+            Bar   : constant Natural :=
+              (if Pos <= Line'Last then Ada.Strings.Fixed.Index (Line, "|", From => Pos) else 0);
+            End_P : constant Natural := (if Bar > 0 then Bar - 1 else Line'Last);
+         begin
+            if Pos <= Line'Last then
+               Fields.Append (To_Unbounded_String (Line (Pos .. End_P)));
+            else
+               Fields.Append (Null_Unbounded_String);
+            end if;
+            exit when Bar = 0;
+            Pos := Bar + 1;
+         end;
+      end loop;
+   end Split_Pipe;
+
+   function Idx_File_Path (Lib_Dir : String) return String is
+     ((if Lib_Dir'Length > 0 then Lib_Dir else ".") & "/UNITS.IDX");
+
+   procedure Load_Index (Lib_Dir : String; Recs : out Idx_Vecs.Vector) is
+      Path : constant String := Idx_File_Path (Lib_Dir);
+      F    : Ada.Text_IO.File_Type;
+   begin
+      Recs.Clear;
+      if not Ada.Directories.Exists (Path) then
+         return;
+      end if;
+      Ada.Text_IO.Open (F, Ada.Text_IO.In_File, Path);
+      while not Ada.Text_IO.End_Of_File (F) loop
+         declare
+            Line   : constant String := Ada.Text_IO.Get_Line (F);
+            Fields : Str_Vecs.Vector;
+         begin
+            if Has_Prefix (Line, "UNIT|") then
+               Split_Pipe (Line, Fields);
+               if Natural (Fields.Length) >= 8 then
+                  declare
+                     R : Idx_Record;
+                  begin
+                     R.Full_Name     := To_Unbounded_String (To_Low (To_String (Fields.Element (2))));
+                     R.Kind_Str      := To_Unbounded_String (To_Low (To_String (Fields.Element (3))));
+                     R.Is_Body       := To_String (Fields.Element (4)) = "1";
+                     R.Source_File   := Fields.Element (5);
+                     R.Obj_Path      := Fields.Element (6);
+                     Split_CSV (To_String (Fields.Element (7)), R.Supporters);
+                     R.Has_Elab_Body := To_String (Fields.Element (8)) = "1";
+                     if Natural (Fields.Length) >= 9 then
+                        Split_CSV (To_String (Fields.Element (9)), R.Elab_Units);
+                     end if;
+                     if Natural (Fields.Length) >= 10 then
+                        Split_CSV (To_String (Fields.Element (10)), R.Elab_All_Units);
+                     end if;
+                     if Natural (Fields.Length) >= 11 then
+                        R.Is_Body_Req := To_String (Fields.Element (11)) = "1";
+                     end if;
+                     Recs.Append (R);
+                  end;
+               end if;
+            end if;
+         end;
+      end loop;
+      Ada.Text_IO.Close (F);
+   exception
+      when others =>
+         if Ada.Text_IO.Is_Open (F) then
+            Ada.Text_IO.Close (F);
+         end if;
+         raise;
+   end Load_Index;
+
+   procedure Save_Index (Lib_Dir : String; Recs : Idx_Vecs.Vector) is
+      Path : constant String := Idx_File_Path (Lib_Dir);
+      F    : Ada.Text_IO.File_Type;
+   begin
+      if Lib_Dir'Length > 0 and then not Ada.Directories.Exists (Lib_Dir) then
+         Ada.Directories.Create_Path (Lib_Dir);
+      end if;
+      Ada.Text_IO.Create (F, Ada.Text_IO.Out_File, Path);
+      for R of Recs loop
+         Ada.Text_IO.Put_Line
+           (F,
+            "UNIT|" & To_String (R.Full_Name)
+            & "|" & To_String (R.Kind_Str)
+            & "|" & (if R.Is_Body then "1" else "0")
+            & "|" & To_String (R.Source_File)
+            & "|" & To_String (R.Obj_Path)
+            & "|" & Join_CSV (R.Supporters)
+            & "|" & (if R.Has_Elab_Body then "1" else "0")
+            & "|" & Join_CSV (R.Elab_Units)
+            & "|" & Join_CSV (R.Elab_All_Units)
+            & "|" & (if R.Is_Body_Req then "1" else "0"));
+      end loop;
+      Ada.Text_IO.Close (F);
+   exception
+      when others =>
+         if Ada.Text_IO.Is_Open (F) then
+            Ada.Text_IO.Close (F);
+         end if;
+         raise;
+   end Save_Index;
+
+   -- =========================================================================
+   -- Record_Unit & Find_Recorded_Source
+   -- =========================================================================
+
+   procedure Record_Unit
+     (U        : Unit_Id;
+      Obj_Path : String;
+      Lib_Dir  : String)
+   is
+      URec     : Unit_Rec;
+      Recs     : Idx_Vecs.Vector;
+      New_Rec  : Idx_Record;
+      Seen_Sup : Str_Sets.Set;
+      Self_Low : Unbounded_String;
+      Replaced : Boolean := False;
+
+      procedure Add_Sup (Name : String) is
+         L : constant String := To_Low (Ada.Strings.Fixed.Trim (Name, Ada.Strings.Both));
+         U_L : Unbounded_String;
+      begin
+         if L'Length = 0 or else L = To_String (Self_Low) then
+            return;
+         end if;
+         U_L := To_Unbounded_String (L);
+         if not Seen_Sup.Contains (U_L) then
+            Seen_Sup.Include (U_L);
+            New_Rec.Supporters.Append (U_L);
+         end if;
+      end Add_Sup;
+   begin
+      if not Unit_Valid (U) then
+         return;
+      end if;
+
+      URec := Get_Unit (U);
+      Self_Low := To_Unbounded_String (To_Low (To_String (URec.Full_Name)));
+      if Length (Self_Low) = 0 then
+         return;
+      end if;
+
+      New_Rec.Full_Name     := Self_Low;
+      declare
+         Decl_For_Gen : Node_Id :=
+           (if Node_Valid (URec.Unit_Decl)
+            then Get_Node (URec.Unit_Decl).Sem_Decl
+            else Nil_Node_Id);
+      begin
+         if Node_Valid (Decl_For_Gen)
+           and then Get_Node (Decl_For_Gen).Decl_Kind in
+             A_Package_Body_Stub | A_Procedure_Body_Stub | A_Function_Body_Stub
+           and then Node_Valid (Get_Node (Decl_For_Gen).Sem_Decl)
+         then
+            Decl_For_Gen := Get_Node (Decl_For_Gen).Sem_Decl;
+         end if;
+         declare
+            Is_Generic_Unit : constant Boolean :=
+              URec.Kind in A_Generic_Package | A_Generic_Procedure | A_Generic_Function
+                         | A_Generic_Package_Renaming | A_Generic_Procedure_Renaming
+                         | A_Generic_Function_Renaming
+              or else (Unit_Valid (URec.Corresp_Decl)
+                       and then Get_Unit (URec.Corresp_Decl).Kind in
+                         A_Generic_Package | A_Generic_Procedure | A_Generic_Function)
+              or else (Node_Valid (Decl_For_Gen)
+                       and then Get_Node (Decl_For_Gen).Decl_Kind in
+                         A_Generic_Package_Declaration
+                         | A_Generic_Procedure_Declaration
+                         | A_Generic_Function_Declaration);
+         begin
+            if Is_Generic_Unit and then URec.Kind = A_Package_Body then
+               New_Rec.Kind_Str := To_Unbounded_String ("a_generic_package_body");
+            elsif Is_Generic_Unit and then URec.Kind = A_Procedure_Body then
+               New_Rec.Kind_Str := To_Unbounded_String ("a_generic_procedure_body");
+            elsif Is_Generic_Unit and then URec.Kind = A_Function_Body then
+               New_Rec.Kind_Str := To_Unbounded_String ("a_generic_function_body");
+            else
+               New_Rec.Kind_Str := To_Unbounded_String (To_Low (Unit_Kinds'Image (URec.Kind)));
+            end if;
+            New_Rec.Is_Body       := URec.Kind in A_Library_Unit_Body | A_Subunit;
+            New_Rec.Source_File   := URec.Source_File;
+            New_Rec.Obj_Path      := To_Unbounded_String (Obj_Path);
+            New_Rec.Has_Elab_Body :=
+              (if Is_Generic_Unit then False else URec.Has_Elab_Body);
+            New_Rec.Is_Body_Req :=
+              (if Is_Generic_Unit then False else URec.Is_Body_Req);
+         end;
+      end;
+
+      for EU of URec.Elab_Units loop
+         declare
+            L : constant String := To_Low (Ada.Strings.Fixed.Trim (To_String (EU), Ada.Strings.Both));
+         begin
+            if L'Length > 0 then
+               New_Rec.Elab_Units.Append (To_Unbounded_String (L));
+            end if;
+         end;
+      end loop;
+
+      for EU of URec.Elab_All_Units loop
+         declare
+            L : constant String := To_Low (Ada.Strings.Fixed.Trim (To_String (EU), Ada.Strings.Both));
+         begin
+            if L'Length > 0 then
+               New_Rec.Elab_All_Units.Append (To_Unbounded_String (L));
+            end if;
+         end;
+      end loop;
+
+      -- Collect supporters from Unit_Rec.Supporters, Parent_Unit, Separate_Parent, and With clauses
+      for Sup_Id of URec.Supporters loop
+         if Unit_Valid (Sup_Id) then
+            Add_Sup (To_String (Get_Unit (Sup_Id).Full_Name));
+         end if;
+      end loop;
+
+      if Unit_Valid (URec.Parent_Unit) then
+         Add_Sup (To_String (Get_Unit (URec.Parent_Unit).Full_Name));
+      end if;
+
+      if Length (URec.Separate_Parent) > 0 then
+         Add_Sup (To_String (URec.Separate_Parent));
+      end if;
+
+      -- Also scan syntactic with clauses in case semantic Supporters missed any
+      for I in 1 .. List_Length (URec.Context_Clauses) loop
+         declare
+            C    : constant Node_Id := List_Item (URec.Context_Clauses, I);
+            CRec : constant Node_Rec := Get_Node (C);
+         begin
+            if CRec.Elem_Kind = A_Clause and then CRec.Clause_Kind = A_With_Clause then
+               for J in 1 .. List_Length (CRec.L1) loop
+                  Add_Sup (A95_Parser.Dotted_Name_Of (List_Item (CRec.L1, J)));
+               end loop;
+            end if;
+         end;
+      end loop;
+
+      -- Child unit implicitly depends on its parent unit (A.B depends on A)
+      declare
+         SN  : constant String := To_String (Self_Low);
+         Dot : constant Natural := Ada.Strings.Fixed.Index (SN, ".", Ada.Strings.Backward);
+      begin
+         if Dot > SN'First then
+            Add_Sup (SN (SN'First .. Dot - 1));
+         end if;
+      end;
+
+      Load_Index (Lib_Dir, Recs);
+      for I in 1 .. Natural (Recs.Length) loop
+         if Recs.Element (I).Full_Name = New_Rec.Full_Name
+           and then Recs.Element (I).Is_Body = New_Rec.Is_Body
+         then
+            Recs.Replace_Element (I, New_Rec);
+            Replaced := True;
+            exit;
+         end if;
+      end loop;
+      if not Replaced then
+         Recs.Append (New_Rec);
+      end if;
+
+      Save_Index (Lib_Dir, Recs);
+   end Record_Unit;
+
+   function Find_Recorded_Source
+     (Lib_Dir   : String;
+      Unit_Name : String;
+      Want_Body : Boolean := False) return String
+   is
+      Recs   : Idx_Vecs.Vector;
+      Target : constant Unbounded_String := To_Unbounded_String (To_Low (Unit_Name));
+   begin
+      Load_Index (Lib_Dir, Recs);
+      for R of Recs loop
+         if R.Full_Name = Target and then R.Is_Body = Want_Body then
+            return To_String (R.Source_File);
+         end if;
+      end loop;
+      return "";
+   end Find_Recorded_Source;
+
+   -- =========================================================================
+   -- Bind_Library: Closure, Validation, Topological Elaboration, Binder PIR
+   -- =========================================================================
+
+   procedure Bind_Library
+     (Lib_Dir       : String;
+      Main_Unit     : String;
+      Target_Triple : String;
+      Pir_Out_Path  : String;
+      Objs_Out_Path : String;
+      Success       : out Boolean)
+   is
+      Recs : Idx_Vecs.Vector;
+
+      function Node_Key (Name : String; Is_Body : Boolean) return Unbounded_String is
+        (To_Unbounded_String (To_Low (Name) & (if Is_Body then "#B" else "#S")));
+
+      package Key_Idx_Maps is new Ada.Containers.Hashed_Maps
+        (Key_Type        => Unbounded_String,
+         Element_Type    => Positive,
+         Hash            => Ada.Strings.Unbounded.Hash,
+         Equivalent_Keys => "=");
+
+      Key_To_Idx : Key_Idx_Maps.Map;
+
+      function Is_Pkg_Spec_Kind (K : String) return Boolean is
+        (K = "a_package" or else K = "a_package_instance");
+
+      -- RM 10.1.3(10): package body subunits elaborate at the place of their
+      -- body_stub inside the parent body (not independently in binder_main),
+      -- and generic package body subunits emit no runtime elab function.
+      function Is_Pkg_Body_Kind (K : String) return Boolean is
+        (K = "a_package_body");
+
+      function Is_Subp_Spec_Kind (K : String) return Boolean is
+        (K = "a_procedure" or else K = "a_function");
+
+      function Is_Subp_Body_Kind (K : String) return Boolean is
+        (K = "a_procedure_body" or else K = "a_function_body");
+
+      function Is_Subunit_Kind (K : String) return Boolean is
+        (Ada.Strings.Fixed.Index (K, "subunit") > 0);
+
+      function Is_Generic_Kind (K : String) return Boolean is
+        (K = "a_generic_package"
+         or else K = "a_generic_procedure"
+         or else K = "a_generic_function"
+         or else K = "a_generic_package_body"
+         or else K = "a_generic_procedure_body"
+         or else K = "a_generic_function_body"
+         or else K = "a_generic_package_renaming"
+         or else K = "a_generic_procedure_renaming"
+         or else K = "a_generic_function_renaming");
+
+      function Is_Generic_Rec (R : Idx_Record) return Boolean is
+         K : constant String := To_String (R.Kind_Str);
+      begin
+         if Is_Generic_Kind (K) then
+            return True;
+         end if;
+         if R.Is_Body then
+            declare
+               SK : constant Unbounded_String := Node_Key (To_String (R.Full_Name), False);
+            begin
+               if Key_To_Idx.Contains (SK) then
+                  return Is_Generic_Kind
+                    (To_String (Recs.Element (Key_To_Idx.Element (SK)).Kind_Str));
+               end if;
+            end;
+         end if;
+         return False;
+      end Is_Generic_Rec;
+
+      function Is_Main_Candidate (R : Idx_Record) return Boolean is
+         K : constant String := To_String (R.Kind_Str);
+      begin
+         return not Is_Generic_Rec (R)
+           and then (K = "a_procedure_body" or else K = "a_procedure_instance");
+      end Is_Main_Candidate;
+
+      Chosen_Main : Unbounded_String := To_Unbounded_String (To_Low (Main_Unit));
+      Main_Idx    : Natural := 0;
+
+      package Nat_Vecs is new Ada.Containers.Vectors (Positive, Positive);
+      Needed_Keys : Str_Sets.Set;
+      Worklist    : Nat_Vecs.Vector;
+
+      procedure Fail (Msg : String) is
+      begin
+         Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada95_bind: " & Msg);
+         Success := False;
+      end Fail;
+
+      procedure Enqueue_Idx (Idx : Positive) is
+         R : constant Idx_Record := Recs.Element (Idx);
+         K : constant Unbounded_String := Node_Key (To_String (R.Full_Name), R.Is_Body);
+      begin
+         if not Needed_Keys.Contains (K) then
+            Needed_Keys.Include (K);
+            Worklist.Append (Idx);
+         end if;
+      end Enqueue_Idx;
+
+   begin
+      Success := False;
+      Load_Index (Lib_Dir, Recs);
+
+      if Recs.Is_Empty then
+         Fail ("no compiled units found in " & Idx_File_Path (Lib_Dir));
+         return;
+      end if;
+
+      for I in 1 .. Natural (Recs.Length) loop
+         declare
+            R : constant Idx_Record := Recs.Element (I);
+         begin
+            Key_To_Idx.Include (Node_Key (To_String (R.Full_Name), R.Is_Body), I);
+         end;
+      end loop;
+
+      -- Locate main unit
+      if Length (Chosen_Main) = 0 then
+         for I in 1 .. Natural (Recs.Length) loop
+            if Is_Main_Candidate (Recs.Element (I)) then
+               Main_Idx    := I;
+               Chosen_Main := Recs.Element (I).Full_Name;
+            end if;
+         end loop;
+         if Main_Idx = 0 then
+            Fail ("no main library procedure found in library");
+            return;
+         end if;
+      else
+         declare
+            BK : constant Unbounded_String := Node_Key (To_String (Chosen_Main), True);
+            SK : constant Unbounded_String := Node_Key (To_String (Chosen_Main), False);
+         begin
+            if Key_To_Idx.Contains (BK) then
+               Main_Idx := Key_To_Idx.Element (BK);
+            elsif Key_To_Idx.Contains (SK) then
+               Main_Idx := Key_To_Idx.Element (SK);
+            else
+               Fail ("main unit '" & To_String (Chosen_Main) & "' not found in library");
+               return;
+            end if;
+         end;
+      end if;
+
+      -- Compute transitive closure of needed units + validate missing supporters/bodies
+      Enqueue_Idx (Main_Idx);
+      declare
+         WPos : Positive := 1;
+      begin
+         while WPos <= Natural (Worklist.Length) loop
+            declare
+               Idx : constant Positive := Worklist.Element (WPos);
+               R   : constant Idx_Record := Recs.Element (Idx);
+            begin
+               -- If body, ensure corresponding spec (if any) is included
+               if R.Is_Body then
+                  declare
+                     SK : constant Unbounded_String := Node_Key (To_String (R.Full_Name), False);
+                  begin
+                     if Key_To_Idx.Contains (SK) then
+                        Enqueue_Idx (Key_To_Idx.Element (SK));
+                     end if;
+                  end;
+               else
+                  -- If spec, pull in corresponding body if present, or error if body required
+                  declare
+                     BK : constant Unbounded_String := Node_Key (To_String (R.Full_Name), True);
+                     K  : constant String := To_String (R.Kind_Str);
+                  begin
+                     if Key_To_Idx.Contains (BK) then
+                        Enqueue_Idx (Key_To_Idx.Element (BK));
+                     elsif (R.Has_Elab_Body or else R.Is_Body_Req or else Is_Subp_Spec_Kind (K))
+                       and then not Is_Generic_Kind (K)
+                     then
+                        Fail ("missing body for unit '" & To_String (R.Full_Name) & "'");
+                        return;
+                     end if;
+                  end;
+               end if;
+
+               -- Pull in all non-predefined supporters
+               for Sup_U of R.Supporters loop
+                  declare
+                     Sup : constant String := To_String (Sup_U);
+                  begin
+                     if not Is_Predefined_Unit (Sup) then
+                        declare
+                           SK : constant Unbounded_String := Node_Key (Sup, False);
+                           BK : constant Unbounded_String := Node_Key (Sup, True);
+                        begin
+                           if Key_To_Idx.Contains (SK) then
+                              Enqueue_Idx (Key_To_Idx.Element (SK));
+                              if Key_To_Idx.Contains (BK) then
+                                 Enqueue_Idx (Key_To_Idx.Element (BK));
+                              end if;
+                           elsif Key_To_Idx.Contains (BK) then
+                              Enqueue_Idx (Key_To_Idx.Element (BK));
+                           else
+                              Fail ("missing supporter unit '" & Sup & "' required by '" &
+                                    To_String (R.Full_Name) & "'");
+                              return;
+                           end if;
+                        end;
+                     end if;
+                  end;
+               end loop;
+
+               -- Pull in any subunits whose full name starts with "<unit>."
+               declare
+                  Pfx : constant String := To_String (R.Full_Name) & ".";
+               begin
+                  for J in 1 .. Natural (Recs.Length) loop
+                     declare
+                        RJ : constant Idx_Record := Recs.Element (J);
+                     begin
+                        if Has_Prefix (To_String (RJ.Full_Name), Pfx)
+                          and then Ada.Strings.Fixed.Index (To_String (RJ.Kind_Str), "subunit") > 0
+                        then
+                           Enqueue_Idx (J);
+                        end if;
+                     end;
+                  end loop;
+               end;
+            end;
+            WPos := WPos + 1;
+         end loop;
+      end;
+
+      -- Propagate subunit Elaborate/Elaborate_All/non-ancestor Supporters onto their
+      -- owning library unit body (RM 10.2(9)): subunits elaborate at the place of
+      -- their stub inside the parent body.
+      for Idx of Worklist loop
+         declare
+            R : constant Idx_Record := Recs.Element (Idx);
+         begin
+            if Is_Subunit_Kind (To_String (R.Kind_Str)) then
+               declare
+                  Sub_Name : constant String := To_String (R.Full_Name);
+                  Cur_Name : Unbounded_String := R.Full_Name;
+                  Par_Idx  : Natural := 0;
+               begin
+                  loop
+                     declare
+                        S   : constant String := To_String (Cur_Name);
+                        Dot : constant Natural := Ada.Strings.Fixed.Index (S, ".", Ada.Strings.Backward);
+                     begin
+                        exit when Dot <= S'First;
+                        Cur_Name := To_Unbounded_String (S (S'First .. Dot - 1));
+                        declare
+                           BK : constant Unbounded_String := Node_Key (To_String (Cur_Name), True);
+                        begin
+                           if Key_To_Idx.Contains (BK) then
+                              declare
+                                 Cand : constant Positive := Key_To_Idx.Element (BK);
+                              begin
+                                 if not Is_Subunit_Kind (To_String (Recs.Element (Cand).Kind_Str)) then
+                                    Par_Idx := Cand;
+                                    exit;
+                                 end if;
+                              end;
+                           end if;
+                        end;
+                     end;
+                  end loop;
+
+                  if Par_Idx > 0 then
+                     declare
+                        PR : Idx_Record := Recs.Element (Par_Idx);
+
+                        function Vec_Contains (V : Str_Vecs.Vector; Item : Unbounded_String) return Boolean is
+                        begin
+                           for E of V loop
+                              if E = Item then
+                                 return True;
+                              end if;
+                           end loop;
+                           return False;
+                        end Vec_Contains;
+                     begin
+                        for EU of R.Elab_Units loop
+                           if not Vec_Contains (PR.Elab_Units, EU) then
+                              PR.Elab_Units.Append (EU);
+                           end if;
+                        end loop;
+                        for EU of R.Elab_All_Units loop
+                           if not Vec_Contains (PR.Elab_All_Units, EU) then
+                              PR.Elab_All_Units.Append (EU);
+                           end if;
+                        end loop;
+                        for Sup_U of R.Supporters loop
+                           declare
+                              Sup : constant String := To_String (Sup_U);
+                           begin
+                              if Sup /= Sub_Name
+                                and then not Has_Prefix (Sub_Name, Sup & ".")
+                                and then not Vec_Contains (PR.Supporters, Sup_U)
+                              then
+                                 PR.Supporters.Append (Sup_U);
+                              end if;
+                           end;
+                        end loop;
+                        Recs.Replace_Element (Par_Idx, PR);
+                     end;
+                  end if;
+               end;
+            end if;
+         end;
+      end loop;
+
+      -- Topological elaboration order with 3-color DFS cycle detection
+      declare
+         type Color_Kind is (White, Gray, Black);
+         Colors : array (1 .. Natural (Recs.Length)) of Color_Kind := (others => White);
+         Order  : Nat_Vecs.Vector;
+         Cycle  : Boolean := False;
+
+         procedure Visit (Idx : Positive) is
+            R : constant Idx_Record := Recs.Element (Idx);
+
+            procedure Visit_Elab_All (Target_Name : String; Seen : in out Str_Sets.Set) is
+               Low_T : constant String := To_Low (Target_Name);
+               U_Key : constant Unbounded_String := To_Unbounded_String (Low_T);
+               SK    : constant Unbounded_String := Node_Key (Low_T, False);
+               BK    : constant Unbounded_String := Node_Key (Low_T, True);
+            begin
+               if Cycle or else Is_Predefined_Unit (Low_T) or else Seen.Contains (U_Key) then
+                  return;
+               end if;
+               Seen.Include (U_Key);
+
+               if Key_To_Idx.Contains (SK) then
+                  declare
+                     SIdx : constant Positive := Key_To_Idx.Element (SK);
+                  begin
+                     for Sup of Recs.Element (SIdx).Supporters loop
+                        Visit_Elab_All (To_String (Sup), Seen);
+                        if Cycle then
+                           return;
+                        end if;
+                     end loop;
+                     Visit (SIdx);
+                     if Cycle then
+                        return;
+                     end if;
+                  end;
+               end if;
+
+               if Key_To_Idx.Contains (BK) then
+                  declare
+                     BIdx : constant Positive := Key_To_Idx.Element (BK);
+                  begin
+                     for Sup of Recs.Element (BIdx).Supporters loop
+                        Visit_Elab_All (To_String (Sup), Seen);
+                        if Cycle then
+                           return;
+                        end if;
+                     end loop;
+                     Visit (BIdx);
+                     if Cycle then
+                        return;
+                     end if;
+                  end;
+               end if;
+            end Visit_Elab_All;
+         begin
+            if Cycle or else Colors (Idx) = Black then
+               return;
+            end if;
+            if Colors (Idx) = Gray then
+               Fail ("elaboration circularity detected involving unit '" & To_String (R.Full_Name) & "'");
+               Cycle := True;
+               return;
+            end if;
+
+            Colors (Idx) := Gray;
+
+            -- Spec must elaborate before its own body
+            if R.Is_Body then
+               declare
+                  SK : constant Unbounded_String := Node_Key (To_String (R.Full_Name), False);
+               begin
+                  if Key_To_Idx.Contains (SK) then
+                     Visit (Key_To_Idx.Element (SK));
+                     if Cycle then
+                        return;
+                     end if;
+                  end if;
+               end;
+            end if;
+
+            -- Subunit belongs to its parent body: visit parent body first
+            if Is_Subunit_Kind (To_String (R.Kind_Str)) then
+               declare
+                  SN  : constant String := To_String (R.Full_Name);
+                  Dot : constant Natural := Ada.Strings.Fixed.Index (SN, ".", Ada.Strings.Backward);
+               begin
+                  if Dot > SN'First then
+                     declare
+                        PBK : constant Unbounded_String := Node_Key (SN (SN'First .. Dot - 1), True);
+                     begin
+                        if Key_To_Idx.Contains (PBK) and then Key_To_Idx.Element (PBK) /= Idx then
+                           Visit (Key_To_Idx.Element (PBK));
+                           if Cycle then
+                              return;
+                           end if;
+                        end if;
+                     end;
+                  end if;
+               end;
+            end if;
+
+            -- Supporters must elaborate before dependents
+            for Sup_U of R.Supporters loop
+               declare
+                  Sup : constant String := To_String (Sup_U);
+               begin
+                  if not Is_Predefined_Unit (Sup) then
+                     declare
+                        SK : constant Unbounded_String := Node_Key (Sup, False);
+                        BK : constant Unbounded_String := Node_Key (Sup, True);
+                     begin
+                        if Key_To_Idx.Contains (SK) then
+                           declare
+                              SIdx : constant Positive := Key_To_Idx.Element (SK);
+                           begin
+                              Visit (SIdx);
+                              if Cycle then
+                                 return;
+                              end if;
+                              -- If supporter has Elaborate_Body, elaborate its body before dependent too
+                              if Recs.Element (SIdx).Has_Elab_Body
+                                and then not Is_Generic_Rec (Recs.Element (SIdx))
+                                and then Key_To_Idx.Contains (BK)
+                              then
+                                 if Key_To_Idx.Element (BK) /= Idx then
+                                    Visit (Key_To_Idx.Element (BK));
+                                    if Cycle then
+                                       return;
+                                    end if;
+                                 end if;
+                              end if;
+                           end;
+                        elsif Key_To_Idx.Contains (BK) then
+                           if Key_To_Idx.Element (BK) /= Idx then
+                              Visit (Key_To_Idx.Element (BK));
+                              if Cycle then
+                                 return;
+                              end if;
+                           end if;
+                        end if;
+                     end;
+                  end if;
+               end;
+            end loop;
+
+            -- pragma Elaborate (U): target unit body must elaborate before dependent (RM 10.2.1(25))
+            for EU of R.Elab_Units loop
+               declare
+                  Target : constant String := To_Low (To_String (EU));
+               begin
+                  if not Is_Predefined_Unit (Target) then
+                     declare
+                        SK : constant Unbounded_String := Node_Key (Target, False);
+                        BK : constant Unbounded_String := Node_Key (Target, True);
+                     begin
+                        if Key_To_Idx.Contains (SK) then
+                           Visit (Key_To_Idx.Element (SK));
+                           if Cycle then
+                              return;
+                           end if;
+                        end if;
+                        if Key_To_Idx.Contains (BK) then
+                           Visit (Key_To_Idx.Element (BK));
+                           if Cycle then
+                              return;
+                           end if;
+                        end if;
+                     end;
+                  end if;
+               end;
+            end loop;
+
+            -- pragma Elaborate_All (U): target and transitive supporters must elaborate before dependent (RM 10.2.1(27))
+            for EU of R.Elab_All_Units loop
+               declare
+                  Seen : Str_Sets.Set;
+               begin
+                  Visit_Elab_All (To_String (EU), Seen);
+                  if Cycle then
+                     return;
+                  end if;
+               end;
+            end loop;
+
+            Colors (Idx) := Black;
+            Order.Append (Idx);
+         end Visit;
+      begin
+         for Idx of Worklist loop
+            Visit (Idx);
+            if Cycle then
+               return;
+            end if;
+         end loop;
+
+         -- Write live .o paths to Objs_Out_Path
+         if Objs_Out_Path'Length > 0 then
+            declare
+               OF_File  : Ada.Text_IO.File_Type;
+               Seen_Obj : Str_Sets.Set;
+            begin
+               Ada.Text_IO.Create (OF_File, Ada.Text_IO.Out_File, Objs_Out_Path);
+               for Idx of Order loop
+                  declare
+                     Obj : constant Unbounded_String := Recs.Element (Idx).Obj_Path;
+                  begin
+                     if Length (Obj) > 0 and then not Seen_Obj.Contains (Obj) then
+                        Seen_Obj.Include (Obj);
+                        Ada.Text_IO.Put_Line (OF_File, To_String (Obj));
+                     end if;
+                  end;
+               end loop;
+               Ada.Text_IO.Close (OF_File);
+            exception
+               when others =>
+                  if Ada.Text_IO.Is_Open (OF_File) then
+                     Ada.Text_IO.Close (OF_File);
+                  end if;
+                  Fail ("failed to write objects file: " & Objs_Out_Path);
+                  return;
+            end;
+         end if;
+
+         -- Emit binder_main.pir
+         if Pir_Out_Path'Length > 0 then
+            declare
+               E        : Pir_Emit.Emitter;
+               Saved    : Pir_Emit.Func_Buffer;
+               Main_Sym : constant String := "@__ada_main_" & Sanitize_Unit_Name (To_String (Chosen_Main));
+               Step_No  : Natural := 0;
+            begin
+               Pir_Emit.Init (E, Target_Triple);
+               Pir_Emit.Add_Extern_Func (E, "@__pir_rt_early_init",
+                 "extern func @__pir_rt_early_init() -> void cc ""c""");
+               Pir_Emit.Add_Extern_Func (E, "@__ada_set_cmd_args",
+                 "extern func @__ada_set_cmd_args(%argc: i32, %argv: ptr) -> void cc ""c""");
+               Pir_Emit.Add_Extern_Func (E, "@__ada_cmd_get_exit_status",
+                 "extern func @__ada_cmd_get_exit_status() -> i32 cc ""c""");
+               Pir_Emit.Add_Extern_Func (E, "@__ada_unhandled_exception",
+                 "extern func @__ada_unhandled_exception(%exn: ptr) -> void cc ""c"" noreturn");
+               Pir_Emit.Add_Extern_Func (E, Main_Sym,
+                 "extern func " & Main_Sym & "() -> void cc ""c""");
+
+               Pir_Emit.Begin_Func (E, Saved, "export func @main(%argc: i32, %argv: ptr) -> i32 cc ""c""");
+               Pir_Emit.Emit_Inst (E, "call @__pir_rt_early_init()");
+               Pir_Emit.Emit_Inst (E, "call @__ada_set_cmd_args(%argc, %argv)");
+
+               for Idx of Order loop
+                  declare
+                     R   : constant Idx_Record := Recs.Element (Idx);
+                     K   : constant String := To_String (R.Kind_Str);
+                     San : constant String := Sanitize_Unit_Name (To_String (R.Full_Name));
+                  begin
+                     if not Is_Generic_Rec (R) then
+                        if Is_Pkg_Spec_Kind (K) then
+                           Step_No := Step_No + 1;
+                           declare
+                              Sym  : constant String := "@__ada_elab_spec_" & San;
+                              NxtL : constant String := ".el_" & Pir_Emit.Img (Step_No);
+                           begin
+                              Pir_Emit.Add_Extern_Func (E, Sym, "extern func " & Sym & "() -> void cc ""c""");
+                              Pir_Emit.Emit_Term (E, "invoke " & Sym & "() then " & NxtL & " unwind .unhandled(exn)");
+                              Pir_Emit.Emit_Label (E, NxtL);
+                           end;
+                        elsif Is_Pkg_Body_Kind (K)
+                          or else (Is_Subp_Body_Kind (K)
+                                   and then Key_To_Idx.Contains (Node_Key (To_String (R.Full_Name), False)))
+                        then
+                           Step_No := Step_No + 1;
+                           declare
+                              Sym  : constant String := "@__ada_elab_body_" & San;
+                              NxtL : constant String := ".el_" & Pir_Emit.Img (Step_No);
+                           begin
+                              Pir_Emit.Add_Extern_Func (E, Sym, "extern func " & Sym & "() -> void cc ""c""");
+                              Pir_Emit.Emit_Term (E, "invoke " & Sym & "() then " & NxtL & " unwind .unhandled(exn)");
+                              Pir_Emit.Emit_Label (E, NxtL);
+                           end;
+                        end if;
+                     end if;
+                  end;
+               end loop;
+
+               Pir_Emit.Emit_Term (E, "invoke " & Main_Sym & "() then .done unwind .unhandled(exn)");
+               Pir_Emit.Emit_Label (E, ".done");
+               Pir_Emit.Emit_Inst (E, "%rc = call @__ada_cmd_get_exit_status()");
+               Pir_Emit.Emit_Term (E, "ret %rc");
+               Pir_Emit.Emit_Label (E, ".unhandled", "%exn: ptr");
+               Pir_Emit.Emit_Inst (E, "call @__ada_unhandled_exception(%exn)");
+               Pir_Emit.Emit_Term (E, "unreachable");
+               Pir_Emit.End_Func (E, Saved);
+
+               Pir_Emit.Write_Module (E, Pir_Out_Path);
+            exception
+               when others =>
+                  Fail ("failed to write binder PIR: " & Pir_Out_Path);
+                  return;
+            end;
+         end if;
+      end;
+
+      Success := True;
+   end Bind_Library;
+
+end A95_Lib;
