@@ -14,6 +14,7 @@ with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
 with Interfaces; use Interfaces;
 with A95_Ids; use A95_Ids;
 with A95_Sem;
+with A95_Univ;
 with Asis.Store;
 with Pir_Emit;
 
@@ -292,12 +293,17 @@ package A95_CG_State is
       Dyn_Sub_Lo    : Node_Str_Maps.Map;
       Dyn_Sub_Hi    : Node_Str_Maps.Map;
       Acc_Collections : Node_Str_Maps.Map;
+      Pending_Stream_Thunks : Asis.Store.Node_Vecs.Vector;
+      Emitted_Stream_Thunks : Node_Sets.Set;
+      Pending_Ctrl_Thunks   : Asis.Store.Node_Vecs.Vector;
+      Emitted_Ctrl_Thunks   : Node_Sets.Set;
 
       -- Current subprogram / task / protected state
       Cur_Subp_Node  : Node_Id := Nil_Node_Id;
       Cur_Ret_Type   : Node_Id := Nil_Node_Id;
       Cur_Ret_Comp   : Boolean := False;
       Cur_Ret_Uncon  : Boolean := False;
+      Cur_Ret_By_Ref : Boolean := False;
       Cur_Ret_Ptr    : Unbounded_String;
       Cur_Frame_Reg  : Unbounded_String;
       Cur_Frame_Type : Unbounded_String;
@@ -320,6 +326,7 @@ package A95_CG_State is
       Cur_Ret_Type   : Node_Id := Nil_Node_Id;
       Cur_Ret_Comp   : Boolean := False;
       Cur_Ret_Uncon  : Boolean := False;
+      Cur_Ret_By_Ref : Boolean := False;
       Cur_Ret_Ptr    : Unbounded_String;
       Cur_Frame_Reg  : Unbounded_String;
       Cur_Frame_Type : Unbounded_String;
@@ -368,6 +375,14 @@ package A95_CG_State is
      (Ctx   : in out Context;
       T     : Node_Id;
       Depth : Natural := 0) return Boolean;
+   function Is_Return_By_Ref_Type
+     (Ctx   : in out Context;
+      T     : Node_Id;
+      Depth : Natural := 0) return Boolean;
+   function Get_Fixed_Small_UR (Ctx : Context; T : Node_Id) return A95_Univ.Univ_Real;
+   function Get_Fixed_Small_F64 (Ctx : Context; T : Node_Id) return IEEE_Float_64;
+   function Get_Fixed_Inv_Small_F64 (Ctx : Context; T : Node_Id) return IEEE_Float_64;
+   function Is_Unbounded_String_Type (T : Node_Id; Is_Wide : out Boolean) return Boolean;
    function Find_Storage_Pool_Expr (Acc_T : Node_Id) return Node_Id;
    function Find_Pool_Subp
      (Ctx           : in out Context;
@@ -383,6 +398,8 @@ package A95_CG_State is
       Pos_Idx   : Positive) return Natural;
 
    -- Tagged type descriptors & vtables
+   function Tag_Stream_Thunk_Sym (Ctx : Context; Spec_T : Node_Id; Kind : String) return String;
+   function Tag_Ctrl_Thunk_Sym (Ctx : Context; Spec_T : Node_Id; Kind : String) return String;
    function Ensure_Tag_Descriptor (Ctx : in out Context; Type_Decl : Node_Id) return String;
    function Ensure_Latin1_To_Basic_Table (Ctx : in out Context) return String;
 
@@ -435,6 +452,12 @@ package A95_CG_State is
    procedure Emit_Guarded_Memset_Zero
      (Ctx      : in out Context;
       Dst_Ptr  : String;
+      Byte_Len : String;
+      Align    : Positive := 1);
+   procedure Emit_Guarded_Memcpy
+     (Ctx      : in out Context;
+      Dst_Ptr  : String;
+      Src_Ptr  : String;
       Byte_Len : String;
       Align    : Positive := 1);
 

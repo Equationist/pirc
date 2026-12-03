@@ -32,7 +32,7 @@ package Pir_Emit is
 
    procedure End_Func
      (E     : in out Emitter;
-      Saved : in out Func_Buffer);
+      Saved : Func_Buffer);
 
    function Next_Reg    (E : in out Emitter; Prefix : String := "t") return String;
    function Next_Label  (E : in out Emitter; Prefix : String := "L") return String;
@@ -45,7 +45,6 @@ package Pir_Emit is
    procedure Emit_Label   (E : in out Emitter; Label : String; Params : String := "");
    procedure Emit_Inst    (E : in out Emitter; Line : String);
    procedure Emit_Term    (E : in out Emitter; Line : String);
-   procedure Emit_Comment (E : in out Emitter; Text : String);
 
    function Is_Terminated (E : Emitter) return Boolean;
 

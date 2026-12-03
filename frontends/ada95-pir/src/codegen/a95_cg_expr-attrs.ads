@@ -20,4 +20,7 @@ package A95_CG_Expr.Attrs is
       Enum_T  : Node_Id;
       Out_Cnt : out Natural) return String;
 
+   -- Emit deferred @AdaTagRec class-wide stream thunks (slots 8..11)
+   procedure Emit_Pending_Stream_Thunks (Ctx : in out Context);
+
 end A95_CG_Expr.Attrs;

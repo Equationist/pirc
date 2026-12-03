@@ -3,7 +3,6 @@
 --
 -- ISO/IEC 15291:1999 (ASIS 2.0) Asis.Text implementation.
 
-with Ada.Strings.Fixed;
 with Ada.Strings.Wide_Unbounded;
 with Asis.Errors;
 with Asis.Exceptions;
@@ -54,11 +53,6 @@ package body Asis.Text is
       end if;
       return U;
    end Resolve_Unit;
-
-   function Trim_Img (S : String) return String is
-   begin
-      return Ada.Strings.Fixed.Trim (S, Ada.Strings.Both);
-   end Trim_Img;
 
    --  Returns the 1-based index of the first '-' of an Ada comment ("--")
    --  outside string literals and character literals, or 0 if no comment.

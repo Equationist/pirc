@@ -17,4 +17,7 @@ package A95_Sem.Generics is
       Gen_Spec : Node_Id;
       Gen_Body : Node_Id);
 
+   -- Clear semantic decoration fields on a freshly cloned AST subtree before re-analysis.
+   procedure Reset_Cloned_Semantics (Root : Node_Id);
+
 end A95_Sem.Generics;

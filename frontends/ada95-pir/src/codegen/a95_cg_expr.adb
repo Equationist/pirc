@@ -99,75 +99,6 @@ package body A95_CG_Expr is
       end if;
    end Pick_Type;
 
-   function Get_Fixed_Small_UR (Ctx : Context; T : Node_Id) return A95_Univ.Univ_Real is
-      Cur : Node_Id := T;
-   begin
-      if not Node_Valid (T) then
-         return A95_Univ.Make_Real (A95_Univ.One, A95_Univ.From_I64 (1_000_000_000));
-      end if;
-      if Ctx.Sem /= null and then Base_Type_Decl (T) = Ctx.Sem.Std.Duration_Decl then
-         return A95_Univ.Make_Real (A95_Univ.One, A95_Univ.From_I64 (1_000_000_000));
-      end if;
-      for Step in 1 .. 16 loop
-         exit when not Node_Valid (Cur);
-         if Ctx.Sem /= null and then Has_Sem (Cur) then
-            declare
-               SI : constant Sem_Info_Rec := Get_Sem (Ctx.Sem.all, Cur);
-            begin
-               if SI.Has_Small then
-                  return SI.Small_Val;
-               elsif SI.Has_Delta then
-                  return SI.Delta_Val;
-               end if;
-            end;
-         end if;
-         declare
-            FT : constant Node_Id := Full_Type_Decl (Cur);
-         begin
-            if Ctx.Sem /= null and then Node_Valid (FT) and then FT /= Cur and then Has_Sem (FT) then
-               declare
-                  SI : constant Sem_Info_Rec := Get_Sem (Ctx.Sem.all, FT);
-               begin
-                  if SI.Has_Small then
-                     return SI.Small_Val;
-                  elsif SI.Has_Delta then
-                     return SI.Delta_Val;
-                  end if;
-               end;
-            end if;
-            declare
-               CR  : constant Node_Rec := Get_Node (Cur);
-               FR  : constant Node_Rec := (if Node_Valid (FT) then Get_Node (FT) else CR);
-               Nxt : Node_Id := Nil_Node_Id;
-            begin
-               if CR.Elem_Kind = A_Definition and then CR.Def_Kind = A_Subtype_Indication then
-                  Nxt := Resolve_Type_Mark (CR.C1);
-               elsif CR.Elem_Kind = A_Declaration and then CR.Decl_Kind = A_Subtype_Declaration
-                 and then Node_Valid (CR.C2)
-               then
-                  Nxt := Resolve_Type_Mark (CR.C2);
-               elsif Node_Valid (FR.C2)
-                 and then Get_Node (FR.C2).Def_Kind = A_Type_Definition
-                 and then Get_Node (FR.C2).Type_Kind = A_Derived_Type_Definition
-                 and then Node_Valid (Get_Node (FR.C2).C1)
-               then
-                  Nxt := Resolve_Type_Mark (Get_Node (FR.C2).C1);
-               elsif Node_Valid (FT) and then Base_Type_Decl (FT) /= Cur and then Base_Type_Decl (FT) /= FT then
-                  Nxt := Base_Type_Decl (FT);
-               end if;
-               exit when not Node_Valid (Nxt) or else Nxt = Cur;
-               Cur := Nxt;
-            end;
-         end;
-      end loop;
-      return A95_Univ.Make_Real (A95_Univ.One, A95_Univ.From_I64 (1_000_000_000));
-   end Get_Fixed_Small_UR;
-
-   function Get_Fixed_Small_F64 (Ctx : Context; T : Node_Id) return IEEE_Float_64 is
-   begin
-      return A95_Univ.To_F64 (Get_Fixed_Small_UR (Ctx, T));
-   end Get_Fixed_Small_F64;
-
    function Signed_Min_For_Bits (Bits : Natural) return Integer_64 is
    begin
       case Bits is
@@ -217,7 +148,9 @@ package body A95_CG_Expr is
          return;
       end if;
       declare
-         BI : constant Big_Int := Round_To_Int (UR / Sm);
+         -- RM 4.9(38)/4.6(32): Machine_Rounds is False for fixed-point types
+         -- and decimal fixed-point truncates toward zero.
+         BI : constant Big_Int := Trunc_To_Int (UR / Sm);
       begin
          if Fits_I64 (BI) then
             declare
@@ -1728,7 +1661,7 @@ package body A95_CG_Expr is
                                           Pir_Emit.Emit_Inst (Ctx.E, B & " = load.i8 " & FP & ", align 1");
                                           Pir_Emit.Emit_Inst (Ctx.E, Raw64 & " = zext.i64 " & B);
                                        end;
-                                    elsif Eff_Span <= 2 then
+                                    elsif Eff_Span = 2 then
                                        declare
                                           H : constant String := Pir_Emit.Next_Reg (Ctx.E, "dbh");
                                        begin
@@ -1965,6 +1898,114 @@ package body A95_CG_Expr is
       end;
    end Emit_Scale_I128_To_I64;
 
+   -- Exact IEEE-754 f64 -> i64 (or u64) round-to-nearest, half away from zero (RM 4.6(33)):
+   -- Uses trunc(X) + exact fractional part F = X - trunc(X) so Pred(0.5) rounds to 0
+   -- without double-rounding in (X + 0.5).
+   function Emit_F64_To_I64_Round_Away
+     (Ctx             : in out Context;
+      X_F64           : String;
+      Check_Overflow  : Boolean;
+      Dst_Unsigned_64 : Boolean := False) return String
+   is
+      Tr     : Unbounded_String;
+      Frac   : constant String := Pir_Emit.Next_Reg (Ctx.E, "rfr");
+      Half   : constant String := Emit_Float_Const (Ctx, 0.5, "f64", "rhf");
+      NHalf  : constant String := Emit_Float_Const (Ctx, -0.5, "f64", "rnh");
+      OneF   : constant String := Emit_Float_Const (Ctx, 1.0, "f64", "r1");
+      NOneF  : constant String := Emit_Float_Const (Ctx, -1.0, "f64", "rn1");
+      ZeroF  : constant String := Emit_Float_Const (Ctx, 0.0, "f64", "r0");
+      Ge_H   : constant String := Pir_Emit.Next_Reg (Ctx.E, "rge");
+      Le_NH  : constant String := Pir_Emit.Next_Reg (Ctx.E, "rle");
+      Adj1   : constant String := Pir_Emit.Next_Reg (Ctx.E, "ra1");
+      Adj    : constant String := Pir_Emit.Next_Reg (Ctx.E, "radj");
+      Rnd    : constant String := Pir_Emit.Next_Reg (Ctx.E, "rrnd");
+      I64R   : constant String := Pir_Emit.Next_Reg (Ctx.E, "ri64");
+   begin
+      Emit_Call_Or_Invoke (Ctx, "@__ada_f64_trunc", X_F64, "f64", Tr, Nounwind => True);
+      Pir_Emit.Emit_Inst (Ctx.E, Frac & " = fsub.f64 " & X_F64 & ", " & To_String (Tr));
+      Pir_Emit.Emit_Inst (Ctx.E, Ge_H & " = fcmp_oge.f64 " & Frac & ", " & Half);
+      Pir_Emit.Emit_Inst (Ctx.E, Le_NH & " = fcmp_ole.f64 " & Frac & ", " & NHalf);
+      Pir_Emit.Emit_Inst (Ctx.E, Adj1 & " = select.f64 " & Le_NH & ", " & NOneF & ", " & ZeroF);
+      Pir_Emit.Emit_Inst (Ctx.E, Adj & " = select.f64 " & Ge_H & ", " & OneF & ", " & Adj1);
+      Pir_Emit.Emit_Inst (Ctx.E, Rnd & " = fadd.f64 " & To_String (Tr) & ", " & Adj);
+      if Ctx.Enable_Checks and then Check_Overflow then
+         declare
+            MinF : constant String := Emit_Float_Const
+              (Ctx, (if Dst_Unsigned_64 then 0.0 else -9.223372036854775808E+18), "f64", "rlo");
+            MaxF : constant String := Emit_Float_Const
+              (Ctx, (if Dst_Unsigned_64 then 1.8446744073709551616E+19 else 9.223372036854775808E+18), "f64", "rhi");
+            CLo  : constant String := Pir_Emit.Next_Reg (Ctx.E, "rcl");
+            CHi  : constant String := Pir_Emit.Next_Reg (Ctx.E, "rch");
+            Bad  : constant String := Pir_Emit.Next_Reg (Ctx.E, "rcb");
+         begin
+            Pir_Emit.Emit_Inst (Ctx.E, CLo & " = fcmp_ult.f64 " & Rnd & ", " & MinF);
+            Pir_Emit.Emit_Inst (Ctx.E, CHi & " = fcmp_uge.f64 " & Rnd & ", " & MaxF);
+            Pir_Emit.Emit_Inst (Ctx.E, Bad & " = or.i8 " & CLo & ", " & CHi);
+            Emit_Check_Fail_If (Ctx, Bad, Constraint_Error_Tag (Ctx));
+         end;
+      end if;
+      Pir_Emit.Emit_Inst
+        (Ctx.E, I64R & (if Dst_Unsigned_64 then " = fptoui.i64 " else " = fptosi.i64 ") & Rnd);
+      return I64R;
+   end Emit_F64_To_I64_Round_Away;
+
+   -- Check that a signed i64 value fits in a narrower signed integer PIR type before truncation.
+   procedure Emit_Signed_Narrow_Check (Ctx : in out Context; Val_64 : String; Dst_Pir : String) is
+      Bits : constant Natural := Int_Bits_Of_Pir (Dst_Pir);
+   begin
+      if Ctx.Enable_Checks and then Bits < 64 then
+         declare
+            LoC : constant String := Emit_Int_Const (Ctx, Signed_Min_For_Bits (Bits), "i64", "nlo");
+            HiC : constant String := Emit_Int_Const (Ctx, Signed_Max_For_Bits (Bits), "i64", "nhi");
+            BLo : constant String := Pir_Emit.Next_Reg (Ctx.E, "nbl");
+            BHi : constant String := Pir_Emit.Next_Reg (Ctx.E, "nbh");
+            Bad : constant String := Pir_Emit.Next_Reg (Ctx.E, "nbd");
+         begin
+            Pir_Emit.Emit_Inst (Ctx.E, BLo & " = cmp_lt_s.i64 " & Val_64 & ", " & LoC);
+            Pir_Emit.Emit_Inst (Ctx.E, BHi & " = cmp_gt_s.i64 " & Val_64 & ", " & HiC);
+            Pir_Emit.Emit_Inst (Ctx.E, Bad & " = or.i8 " & BLo & ", " & BHi);
+            Emit_Check_Fail_If (Ctx, Bad, Constraint_Error_Tag (Ctx));
+         end;
+      end if;
+   end Emit_Signed_Narrow_Check;
+
+   -- RM 4.6(32), A.5.4(3): Convert scaled f64 to fixed-point target integer representation
+   -- by truncating toward zero (consistent with S'Machine_Rounds = False for fixed-point).
+   function Emit_Scaled_F64_To_Fixed
+     (Ctx            : in out Context;
+      Scaled_F64     : String;
+      Dst_Type       : Node_Id;
+      Dst_Pir        : String;
+      Check_Range    : Boolean;
+      Check_Overflow : Boolean := True) return String
+   is
+      Tr   : Unbounded_String;
+      I64R : constant String := Pir_Emit.Next_Reg (Ctx.E, "dtr");
+   begin
+      Emit_Call_Or_Invoke (Ctx, "@__ada_f64_trunc", Scaled_F64, "f64", Tr, Nounwind => True);
+      if Ctx.Enable_Checks and then Check_Overflow then
+         declare
+            MinF : constant String := Emit_Float_Const (Ctx, -9.223372036854775808E+18, "f64", "dlo");
+            MaxF : constant String := Emit_Float_Const (Ctx,  9.223372036854775808E+18, "f64", "dhi");
+            CLo  : constant String := Pir_Emit.Next_Reg (Ctx.E, "dcl");
+            CHi  : constant String := Pir_Emit.Next_Reg (Ctx.E, "dch");
+            Bad  : constant String := Pir_Emit.Next_Reg (Ctx.E, "dcb");
+         begin
+            Pir_Emit.Emit_Inst (Ctx.E, CLo & " = fcmp_ult.f64 " & To_String (Tr) & ", " & MinF);
+            Pir_Emit.Emit_Inst (Ctx.E, CHi & " = fcmp_uge.f64 " & To_String (Tr) & ", " & MaxF);
+            Pir_Emit.Emit_Inst (Ctx.E, Bad & " = or.i8 " & CLo & ", " & CHi);
+            Emit_Check_Fail_If (Ctx, Bad, Constraint_Error_Tag (Ctx));
+         end;
+      end if;
+      Pir_Emit.Emit_Inst (Ctx.E, I64R & " = fptosi.i64 " & To_String (Tr));
+      if Check_Range then
+         Emit_Range_Check (Ctx, I64R, "i64", Dst_Type);
+      elsif Check_Overflow then
+         Emit_Signed_Narrow_Check (Ctx, I64R, Dst_Pir);
+      end if;
+      return Emit_Int_Convert (Ctx, I64R, "i64", Dst_Pir, False);
+   end Emit_Scaled_F64_To_Fixed;
+
    function Emit_Typed_Scalar_Convert
      (Ctx         : in out Context;
       Val_Reg     : String;
@@ -1980,97 +2021,6 @@ package body A95_CG_Expr is
         Src_Pir = "f32" or else Src_Pir = "f64";
       Dst_Is_Flt : constant Boolean :=
         Dst_Pir = "f32" or else Dst_Pir = "f64";
-
-      -- Exact IEEE-754 f64 -> i64 round-to-nearest, half away from zero (RM 4.6(33)):
-      -- Uses trunc(X) + exact fractional part F = X - trunc(X) so Pred(0.5) rounds to 0
-      -- without double-rounding in (X + 0.5).
-      function Emit_F64_To_I64_Round_Away
-        (X_F64          : String;
-         Check_Overflow : Boolean) return String
-      is
-         Tr     : Unbounded_String;
-         Frac   : constant String := Pir_Emit.Next_Reg (Ctx.E, "rfr");
-         Half   : constant String := Emit_Float_Const (Ctx, 0.5, "f64", "rhf");
-         NHalf  : constant String := Emit_Float_Const (Ctx, -0.5, "f64", "rnh");
-         OneF   : constant String := Emit_Float_Const (Ctx, 1.0, "f64", "r1");
-         NOneF  : constant String := Emit_Float_Const (Ctx, -1.0, "f64", "rn1");
-         ZeroF  : constant String := Emit_Float_Const (Ctx, 0.0, "f64", "r0");
-         Ge_H   : constant String := Pir_Emit.Next_Reg (Ctx.E, "rge");
-         Le_NH  : constant String := Pir_Emit.Next_Reg (Ctx.E, "rle");
-         Adj1   : constant String := Pir_Emit.Next_Reg (Ctx.E, "ra1");
-         Adj    : constant String := Pir_Emit.Next_Reg (Ctx.E, "radj");
-         Rnd    : constant String := Pir_Emit.Next_Reg (Ctx.E, "rrnd");
-         I64R   : constant String := Pir_Emit.Next_Reg (Ctx.E, "ri64");
-      begin
-         Emit_Call_Or_Invoke (Ctx, "@__ada_f64_trunc", X_F64, "f64", Tr, Nounwind => True);
-         Pir_Emit.Emit_Inst (Ctx.E, Frac & " = fsub.f64 " & X_F64 & ", " & To_String (Tr));
-         Pir_Emit.Emit_Inst (Ctx.E, Ge_H & " = fcmp_oge.f64 " & Frac & ", " & Half);
-         Pir_Emit.Emit_Inst (Ctx.E, Le_NH & " = fcmp_ole.f64 " & Frac & ", " & NHalf);
-         Pir_Emit.Emit_Inst (Ctx.E, Adj1 & " = select.f64 " & Le_NH & ", " & NOneF & ", " & ZeroF);
-         Pir_Emit.Emit_Inst (Ctx.E, Adj & " = select.f64 " & Ge_H & ", " & OneF & ", " & Adj1);
-         Pir_Emit.Emit_Inst (Ctx.E, Rnd & " = fadd.f64 " & To_String (Tr) & ", " & Adj);
-         if Ctx.Enable_Checks and then Check_Overflow then
-            declare
-               MinF : constant String := Emit_Float_Const (Ctx, -9.223372036854775808E+18, "f64", "rlo");
-               MaxF : constant String := Emit_Float_Const (Ctx,  9.223372036854775808E+18, "f64", "rhi");
-               CLo  : constant String := Pir_Emit.Next_Reg (Ctx.E, "rcl");
-               CHi  : constant String := Pir_Emit.Next_Reg (Ctx.E, "rch");
-               Bad  : constant String := Pir_Emit.Next_Reg (Ctx.E, "rcb");
-            begin
-               Pir_Emit.Emit_Inst (Ctx.E, CLo & " = fcmp_ult.f64 " & Rnd & ", " & MinF);
-               Pir_Emit.Emit_Inst (Ctx.E, CHi & " = fcmp_uge.f64 " & Rnd & ", " & MaxF);
-               Pir_Emit.Emit_Inst (Ctx.E, Bad & " = or.i8 " & CLo & ", " & CHi);
-               Emit_Check_Fail_If (Ctx, Bad, Constraint_Error_Tag (Ctx));
-            end;
-         end if;
-         Pir_Emit.Emit_Inst (Ctx.E, I64R & " = fptosi.i64 " & Rnd);
-         return I64R;
-      end Emit_F64_To_I64_Round_Away;
-
-      -- RM 4.6(32-33): Convert scaled f64 to fixed-point target integer representation
-      -- (truncating toward zero for decimal fixed, rounding half-away for ordinary fixed).
-      function Emit_Scaled_F64_To_Fixed
-        (Scaled_F64 : String;
-         Is_Dec     : Boolean) return String
-      is
-         R64 : Unbounded_String;
-      begin
-         if Is_Dec then
-            -- RM 4.6(32): conversion to decimal fixed-point truncates toward zero
-            declare
-               Tr   : Unbounded_String;
-               I64R : constant String := Pir_Emit.Next_Reg (Ctx.E, "dtr");
-            begin
-               Emit_Call_Or_Invoke (Ctx, "@__ada_f64_trunc", Scaled_F64, "f64", Tr, Nounwind => True);
-               if Ctx.Enable_Checks and then Check_Range then
-                  declare
-                     MinF : constant String := Emit_Float_Const (Ctx, -9.223372036854775E+18, "f64", "dlo");
-                     MaxF : constant String := Emit_Float_Const (Ctx,  9.223372036854775E+18, "f64", "dhi");
-                     CLo  : constant String := Pir_Emit.Next_Reg (Ctx.E, "dcl");
-                     CHi  : constant String := Pir_Emit.Next_Reg (Ctx.E, "dch");
-                     Bad  : constant String := Pir_Emit.Next_Reg (Ctx.E, "dcb");
-                  begin
-                     Pir_Emit.Emit_Inst (Ctx.E, CLo & " = fcmp_ult.f64 " & To_String (Tr) & ", " & MinF);
-                     Pir_Emit.Emit_Inst (Ctx.E, CHi & " = fcmp_uge.f64 " & To_String (Tr) & ", " & MaxF);
-                     Pir_Emit.Emit_Inst (Ctx.E, Bad & " = or.i8 " & CLo & ", " & CHi);
-                     Emit_Check_Fail_If (Ctx, Bad, Constraint_Error_Tag (Ctx));
-                  end;
-               end if;
-               Pir_Emit.Emit_Inst (Ctx.E, I64R & " = fptosi.i64 " & To_String (Tr));
-               R64 := To_Unbounded_String (I64R);
-            end;
-         else
-            R64 := To_Unbounded_String (Emit_F64_To_I64_Round_Away (Scaled_F64, Check_Range));
-         end if;
-         declare
-            Res : constant String := Emit_Int_Convert (Ctx, To_String (R64), "i64", Dst_Pir, False);
-         begin
-            if Check_Range then
-               Emit_Range_Check (Ctx, Res, Dst_Pir, Dst_Type);
-            end if;
-            return Res;
-         end;
-      end Emit_Scaled_F64_To_Fixed;
    begin
       if Val_Reg'Length = 0 or else Src_Pir'Length = 0 then
          return Emit_Int_Convert (Ctx, Val_Reg, Src_Pir, Dst_Pir, DTI.Is_Unsigned);
@@ -2139,9 +2089,8 @@ package body A95_CG_Expr is
       -- Float -> Fixed
       if Src_Is_Flt and then DTI.Is_Fixed then
          declare
-            Is_Dec : constant Boolean := (Ctx.Sem /= null and then Is_Decimal_Fixed (Ctx.Sem.all, Dst_Type));
             F64 : Unbounded_String := To_Unbounded_String (Val_Reg);
-            Inv : constant IEEE_Float_64 := 1.0 / Get_Fixed_Small_F64 (Ctx, Dst_Type);
+            Inv : constant IEEE_Float_64 := Get_Fixed_Inv_Small_F64 (Ctx, Dst_Type);
             IC  : constant String := Emit_Float_Const (Ctx, Inv, "f64", "ism");
             Sc  : constant String := Pir_Emit.Next_Reg (Ctx.E, "fsc");
          begin
@@ -2154,7 +2103,7 @@ package body A95_CG_Expr is
                end;
             end if;
             Pir_Emit.Emit_Inst (Ctx.E, Sc & " = fmul.f64 " & To_String (F64) & ", " & IC);
-            return Emit_Scaled_F64_To_Fixed (Sc, Is_Dec);
+            return Emit_Scaled_F64_To_Fixed (Ctx, Sc, Dst_Type, Dst_Pir, Check_Range, Check_Range);
          end;
       end if;
 
@@ -2168,12 +2117,14 @@ package body A95_CG_Expr is
          begin
             if A95_Univ."=" (Sm_SU, Sm_DU) then
                declare
-                  Res : constant String := Emit_Int_Convert (Ctx, Val_Reg, Src_Pir, Dst_Pir, False);
+                  Src64 : constant String := Emit_Widen_To_I64 (Ctx, Val_Reg, Src_Pir, False);
                begin
                   if Check_Range then
-                     Emit_Range_Check (Ctx, Res, Dst_Pir, Dst_Type);
+                     Emit_Range_Check (Ctx, Src64, "i64", Dst_Type);
+                  else
+                     Emit_Signed_Narrow_Check (Ctx, Src64, Dst_Pir);
                   end if;
-                  return Res;
+                  return Emit_Int_Convert (Ctx, Src64, "i64", Dst_Pir, False);
                end;
             elsif A95_Univ.Fits_I64 (Rat_U.Num) and then A95_Univ.Fits_I64 (Rat_U.Den)
               and then A95_Univ.To_I64 (Rat_U.Num) > 0 and then A95_Univ.To_I64 (Rat_U.Den) > 0
@@ -2191,12 +2142,13 @@ package body A95_CG_Expr is
                         Den             => A95_Univ.To_I64 (Rat_U.Den),
                         Round_Half_Away => not Is_Dec,
                         Check_Overflow  => Check_Range);
-                     Res : constant String := Emit_Int_Convert (Ctx, R64, "i64", Dst_Pir, False);
                   begin
                      if Check_Range then
-                        Emit_Range_Check (Ctx, Res, Dst_Pir, Dst_Type);
+                        Emit_Range_Check (Ctx, R64, "i64", Dst_Type);
+                     else
+                        Emit_Signed_Narrow_Check (Ctx, R64, Dst_Pir);
                      end if;
-                     return Res;
+                     return Emit_Int_Convert (Ctx, R64, "i64", Dst_Pir, False);
                   end;
                end;
             else
@@ -2210,7 +2162,7 @@ package body A95_CG_Expr is
                begin
                   Pir_Emit.Emit_Inst (Ctx.E, F64 & " = sitofp.f64 " & I64);
                   Pir_Emit.Emit_Inst (Ctx.E, Sc & " = fmul.f64 " & F64 & ", " & Rat);
-                  return Emit_Scaled_F64_To_Fixed (Sc, Is_Dec);
+                  return Emit_Scaled_F64_To_Fixed (Ctx, Sc, Dst_Type, Dst_Pir, Check_Range, Check_Range);
                end;
             end if;
          end;
@@ -2239,23 +2191,24 @@ package body A95_CG_Expr is
                         Den             => A95_Univ.To_I64 (Inv_U.Den),
                         Round_Half_Away => not Is_Dec,
                         Check_Overflow  => Check_Range);
-                     Res : constant String := Emit_Int_Convert (Ctx, R64, "i64", Dst_Pir, False);
                   begin
                      if Check_Range then
-                        Emit_Range_Check (Ctx, Res, Dst_Pir, Dst_Type);
+                        Emit_Range_Check (Ctx, R64, "i64", Dst_Type);
+                     else
+                        Emit_Signed_Narrow_Check (Ctx, R64, Dst_Pir);
                      end if;
-                     return Res;
+                     return Emit_Int_Convert (Ctx, R64, "i64", Dst_Pir, False);
                   end;
                end;
             end if;
             declare
                F64 : constant String := Pir_Emit.Next_Reg (Ctx.E, "i2f");
-               Inv : constant String := Emit_Float_Const (Ctx, 1.0 / A95_Univ.To_F64 (Sm_DU), "f64", "ism");
+               Inv : constant String := Emit_Float_Const (Ctx, A95_Univ.To_F64 (Inv_U), "f64", "ism");
                Sc  : constant String := Pir_Emit.Next_Reg (Ctx.E, "fsc");
             begin
                Pir_Emit.Emit_Inst (Ctx.E, F64 & " = " & (if STI.Is_Unsigned then "uitofp.f64 " else "sitofp.f64 ") & I64);
                Pir_Emit.Emit_Inst (Ctx.E, Sc & " = fmul.f64 " & F64 & ", " & Inv);
-               return Emit_Scaled_F64_To_Fixed (Sc, Is_Dec);
+               return Emit_Scaled_F64_To_Fixed (Ctx, Sc, Dst_Type, Dst_Pir, Check_Range, Check_Range);
             end;
          end;
       end if;
@@ -2292,14 +2245,15 @@ package body A95_CG_Expr is
                end;
             end if;
             declare
-               F64 : constant String := Pir_Emit.Next_Reg (Ctx.E, "fx");
-               Sm  : constant String := Emit_Float_Const (Ctx, A95_Univ.To_F64 (Sm_SU), "f64", "sm");
-               Sc  : constant String := Pir_Emit.Next_Reg (Ctx.E, "fsc");
-               R64 : Unbounded_String;
+               F64     : constant String := Pir_Emit.Next_Reg (Ctx.E, "fx");
+               Sm      : constant String := Emit_Float_Const (Ctx, A95_Univ.To_F64 (Sm_SU), "f64", "sm");
+               Sc      : constant String := Pir_Emit.Next_Reg (Ctx.E, "fsc");
+               Dst_U64 : constant Boolean := DTI.Is_Unsigned and then Int_Bits_Of_Pir (Dst_Pir) = 64;
+               R64     : Unbounded_String;
             begin
                Pir_Emit.Emit_Inst (Ctx.E, F64 & " = sitofp.f64 " & I64);
                Pir_Emit.Emit_Inst (Ctx.E, Sc & " = fmul.f64 " & F64 & ", " & Sm);
-               R64 := To_Unbounded_String (Emit_F64_To_I64_Round_Away (Sc, Check_Range));
+               R64 := To_Unbounded_String (Emit_F64_To_I64_Round_Away (Ctx, Sc, Check_Range, Dst_Unsigned_64 => Dst_U64));
                if Check_Range then
                   Emit_Range_Check (Ctx, To_String (R64), "i64", Dst_Type);
                end if;
@@ -2325,8 +2279,9 @@ package body A95_CG_Expr is
       -- Float -> Int/Mod (RM 4.6(33): round to nearest, half away from zero)
       if Src_Is_Flt and then not Dst_Is_Flt then
          declare
-            F64 : Unbounded_String := To_Unbounded_String (Val_Reg);
-            R64 : Unbounded_String;
+            Dst_U64 : constant Boolean := DTI.Is_Unsigned and then Int_Bits_Of_Pir (Dst_Pir) = 64;
+            F64     : Unbounded_String := To_Unbounded_String (Val_Reg);
+            R64     : Unbounded_String;
          begin
             if Src_Pir = "f32" then
                declare
@@ -2336,9 +2291,10 @@ package body A95_CG_Expr is
                   F64 := To_Unbounded_String (E64);
                end;
             end if;
-            R64 := To_Unbounded_String (Emit_F64_To_I64_Round_Away (To_String (F64), Check_Range));
+            R64 := To_Unbounded_String
+              (Emit_F64_To_I64_Round_Away (Ctx, To_String (F64), Check_Range, Dst_Unsigned_64 => Dst_U64));
             if Check_Range then
-               if DTI.Is_Modular then
+               if DTI.Is_Modular and then not Dst_U64 then
                   declare
                      Neg : constant String := Pir_Emit.Next_Reg (Ctx.E, "mneg");
                   begin
@@ -3811,44 +3767,24 @@ package body A95_CG_Expr is
                         declare
                            L_Is_Uns : constant Boolean :=
                              LTI.Is_Unsigned and then To_String (LV.Pir_Type) = To_String (LTI.Pir_Type);
-                           B64 : constant String := Emit_Widen_To_I64 (Ctx, To_String (LV.Reg), To_String (LV.Pir_Type), L_Is_Uns);
-                           Chk : constant String := Emit_Int_Const (Ctx, (if Ctx.Enable_Checks then 1 else 0), "i32", "ck");
+                           B64      : constant String := Emit_Widen_To_I64 (Ctx, To_String (LV.Reg), To_String (LV.Pir_Type), L_Is_Uns);
+                           Chk      : constant String := Emit_Int_Const (Ctx, (if Ctx.Enable_Checks then 1 else 0), "i32", "ck");
+                           -- RM 4.5.6(11): Signed "**" uses the signed base range (i32 for < 32-bit
+                           -- 'Size-packed non-negative signed integers), never an unsigned range.
+                           Arith_PT : constant String :=
+                             (if LTI.Is_Unsigned
+                              then (if Int_Bits_Of_Pir (To_String (LTI.Pir_Type)) < 32 then "i32" else "i64")
+                              else To_String (LTI.Pir_Type));
+                           Bits     : constant Natural := Int_Bits_Of_Pir (Arith_PT);
                         begin
                            Emit_Call_Or_Invoke (Ctx, "@__ada_ipow_i64", B64 & ", " & Exp32 & ", " & Chk, "i64", Call_R);
-                           if Ctx.Enable_Checks then
-                              -- RM 4.5.6(11): Integer "**" checks overflow against LT'Base
-                              -- (the unconstrained hardware base range), NOT the constrained first subtype!
-                              declare
-                                 Bits : constant Natural := Int_Bits_Of_Pir (To_String (LTI.Pir_Type));
-                              begin
-                                 if Bits < 64 then
-                                    declare
-                                       Lo_V : constant Integer_64 :=
-                                         (if LTI.Is_Unsigned then 0 else Signed_Min_For_Bits (Bits));
-                                       Hi_V : constant Integer_64 :=
-                                         (if LTI.Is_Unsigned
-                                          then Integer_64 (Unsigned_Max_For_Bits (Bits))
-                                          else Signed_Max_For_Bits (Bits));
-                                       LoC  : constant String := Emit_Int_Const (Ctx, Lo_V, "i64", "plo");
-                                       HiC  : constant String := Emit_Int_Const (Ctx, Hi_V, "i64", "phi");
-                                       BLo  : constant String := Pir_Emit.Next_Reg (Ctx.E, "pbl");
-                                       BHi  : constant String := Pir_Emit.Next_Reg (Ctx.E, "pbh");
-                                       Bad  : constant String := Pir_Emit.Next_Reg (Ctx.E, "pbd");
-                                    begin
-                                       Pir_Emit.Emit_Inst (Ctx.E, BLo & " = cmp_lt_s.i64 " & To_String (Call_R) & ", " & LoC);
-                                       Pir_Emit.Emit_Inst (Ctx.E, BHi & " = cmp_gt_s.i64 " & To_String (Call_R) & ", " & HiC);
-                                       Pir_Emit.Emit_Inst (Ctx.E, Bad & " = or.i8 " & BLo & ", " & BHi);
-                                       Emit_Check_Fail_If (Ctx, Bad, Constraint_Error_Tag (Ctx));
-                                    end;
-                                 end if;
-                              end;
-                           end if;
+                           Emit_Signed_Narrow_Check (Ctx, To_String (Call_R), Arith_PT);
                            Res.Kind     := EK_Scalar;
                            Res.Ada_Type := LT;
-                           Res.Pir_Type := LTI.Pir_Type;
-                           Res.Align    := LTI.Align;
+                           Res.Pir_Type := To_Unbounded_String (Arith_PT);
+                           Res.Align    := (if LTI.Is_Unsigned then Natural'Max (1, Bits / 8) else LTI.Align);
                            Res.Reg      := To_Unbounded_String
-                             (Emit_Int_Convert (Ctx, To_String (Call_R), "i64", To_String (LTI.Pir_Type), LTI.Is_Unsigned));
+                             (Emit_Int_Convert (Ctx, To_String (Call_R), "i64", Arith_PT, False));
                            return Res;
                         end;
                      end if;
@@ -4151,6 +4087,7 @@ package body A95_CG_Expr is
                                     Out64 := To_Unbounded_String (D);
                                  end;
                               end if;
+                              Emit_Signed_Narrow_Check (Ctx, To_String (Out64), OT_Pir);
                               Res.Kind     := EK_Scalar;
                               Res.Ada_Type := Out_T;
                               Res.Pir_Type := To_Unbounded_String (OT_Pir);
@@ -4165,6 +4102,7 @@ package body A95_CG_Expr is
                               R64   : constant String := Emit_Widen_To_I64 (Ctx, To_String (RV.Reg), R_Pir, False);
                               Out64 : constant String := Emit_Checked_Signed_Arith (Ctx, "mul", "i64", L64, R64);
                            begin
+                              Emit_Signed_Narrow_Check (Ctx, Out64, OT_Pir);
                               Res.Kind     := EK_Scalar;
                               Res.Ada_Type := Out_T;
                               Res.Pir_Type := To_Unbounded_String (OT_Pir);
@@ -4243,6 +4181,7 @@ package body A95_CG_Expr is
                                                    Check_Overflow  => True));
                                           end;
                                        end if;
+                                       Emit_Signed_Narrow_Check (Ctx, To_String (Out64), OT_Pir);
                                        Res.Kind     := EK_Scalar;
                                        Res.Ada_Type := Out_T;
                                        Res.Pir_Type := To_Unbounded_String (OT_Pir);
@@ -4360,17 +4299,17 @@ package body A95_CG_Expr is
 
                               if OTI.Is_Fixed then
                                  declare
-                                    SOi    : constant String := Emit_Float_Const (Ctx, 1.0 / Get_Fixed_Small_F64 (Ctx, Out_T), "f64", "soi");
+                                    SOi    : constant String := Emit_Float_Const (Ctx, Get_Fixed_Inv_Small_F64 (Ctx, Out_T), "f64", "soi");
                                     Scaled : constant String := Pir_Emit.Next_Reg (Ctx.E, "fxo");
-                                    Out64  : constant String := Pir_Emit.Next_Reg (Ctx.E, "fxi");
                                  begin
                                     Pir_Emit.Emit_Inst (Ctx.E, Scaled & " = fmul.f64 " & Comb & ", " & SOi);
-                                    Pir_Emit.Emit_Inst (Ctx.E, Out64 & " = fptosi.i64 " & Scaled);
                                     Res.Kind     := EK_Scalar;
                                     Res.Ada_Type := Out_T;
                                     Res.Pir_Type := To_Unbounded_String (OT_Pir);
                                     Res.Align    := OTI.Align;
-                                    Res.Reg      := To_Unbounded_String (Emit_Int_Convert (Ctx, Out64, "i64", OT_Pir, False));
+                                    Res.Reg      := To_Unbounded_String
+                                      (Emit_Scaled_F64_To_Fixed
+                                         (Ctx, Scaled, Out_T, OT_Pir, Check_Range => False, Check_Overflow => True));
                                     return Res;
                                  end;
                               else
@@ -7350,6 +7289,7 @@ package body A95_CG_Expr is
                                     Pir_Emit.Emit_Inst (Ctx.E, Is_Null & " = cmp_eq.ptr " & To_String (V.Reg) & ", null");
                                     Pir_Emit.Emit_Term (Ctx.E, "br " & Is_Null & ", " & Done_L & ", " & Chk_L);
                                     Pir_Emit.Emit_Label (Ctx.E, Chk_L);
+                                    -- RM 4.6(42),(50): tag must be covered by or descended from target designated type
                                     Emit_Tag_Check (Ctx, To_String (V.Reg), Dst_Spec, Exact => False);
                                     if not Pir_Emit.Is_Terminated (Ctx.E) then
                                        Pir_Emit.Emit_Term (Ctx.E, "jmp " & Done_L);
@@ -7640,6 +7580,10 @@ package body A95_CG_Expr is
                end if;
                if QTI.Is_Tagged and then not Is_Class_Wide (QT) and then Is_Class_Wide (V.Ada_Type) then
                   Emit_Tag_Check (Ctx, To_String (V.Reg), QT, Exact => True);
+               elsif Is_Class_Wide (QT) and then Is_Class_Wide (V.Ada_Type)
+                 and then not Is_Ancestor_Of (Specific_Type_Of (QT), Specific_Type_Of (V.Ada_Type))
+               then
+                  Emit_Tag_Check (Ctx, To_String (V.Reg), Specific_Type_Of (QT), Exact => False);
                end if;
                if QTI.Kind = TK_Record and then V.Kind = EK_Addr and then Ctx.Enable_Checks then
                   Emit_Record_Disc_Check (Ctx, To_String (V.Reg), QT);
@@ -7884,6 +7828,9 @@ package body A95_CG_Expr is
                              or else not Is_Ancestor_Of (Dst_Spec, Src_Spec)
                            then
                               Emit_Tag_Check (Ctx, To_String (LV.Reg), Dst_Spec, Exact => False);
+                           end if;
+                           if not Is_Class_Wide (Dst_T) then
+                              Emit_Record_Disc_Check (Ctx, To_String (LV.Reg), Dst_T);
                            end if;
                         end;
                         LV.Ada_Type := Dst_T;

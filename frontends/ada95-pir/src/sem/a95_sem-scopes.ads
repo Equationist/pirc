@@ -4,9 +4,6 @@
 -- Ada 95 Chapter 8 scopes, visibility, use/use type, child unit visibility,
 -- homograph detection, and overloading symbol tables.
 
-with A95_Ids; use A95_Ids;
-with Asis.Store; use Asis.Store;
-
 package A95_Sem.Scopes is
 
    procedure Push_Scope
@@ -88,5 +85,18 @@ package A95_Sem.Scopes is
 
    -- Check whether private part of Pkg_Decl is currently visible (same package, body, or child unit)
    function Can_See_Private_Part (S : Sem_Context; Pkg_Decl : Node_Id) return Boolean;
+
+   -- Resolve a simple or dotted name node to its target defining name(s).
+   -- The 2-parameter overload defaults to Allow_String_Op => False,
+   -- Allow_Enclosing_Scope => True.
+   function Resolve_Name_Candidates
+     (S         : Sem_Context;
+      Name_Node : Node_Id) return Node_Vecs.Vector;
+
+   function Resolve_Name_Candidates
+     (S                     : Sem_Context;
+      Name_Node             : Node_Id;
+      Allow_String_Op       : Boolean;
+      Allow_Enclosing_Scope : Boolean := True) return Node_Vecs.Vector;
 
 end A95_Sem.Scopes;

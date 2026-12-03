@@ -3,9 +3,6 @@
 --
 -- Ada 95 Chapter 5, 9, and 11 statement and exception handler legality checking.
 
-with A95_Ids; use A95_Ids;
-with Asis.Store; use Asis.Store;
-
 package A95_Sem.Stmts is
 
    procedure Analyze_Stmt_List (S : in out Sem_Context; Stmts : List_Slice);

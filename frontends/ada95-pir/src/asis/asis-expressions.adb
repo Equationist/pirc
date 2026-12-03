@@ -12,44 +12,6 @@ package body Asis.Expressions is
    -- Internal Helpers
    -- =========================================================================
 
-   function Fetch_Expression (E : Asis.Element; Query : Wide_String) return Node_Rec is
-      N : constant Node_Id := Elem_Node (E);
-   begin
-      if not Node_Valid (N) then
-         Raise_Inappropriate_Element (Query);
-      end if;
-
-      declare
-         Rec : constant Node_Rec := Get_Node (N);
-      begin
-         if Rec.Elem_Kind /= An_Expression
-           or else Rec.Expr_Kind = Not_An_Expression
-         then
-            Raise_Inappropriate_Element (Query);
-         end if;
-         return Rec;
-      end;
-   end Fetch_Expression;
-
-   function Fetch_Association (E : Asis.Element; Query : Wide_String) return Node_Rec is
-      N : constant Node_Id := Elem_Node (E);
-   begin
-      if not Node_Valid (N) then
-         Raise_Inappropriate_Element (Query);
-      end if;
-
-      declare
-         Rec : constant Node_Rec := Get_Node (N);
-      begin
-         if Rec.Elem_Kind /= An_Association
-           or else Rec.Assoc_Kind = Not_An_Association
-         then
-            Raise_Inappropriate_Element (Query);
-         end if;
-         return Rec;
-      end;
-   end Fetch_Association;
-
    function Make_Unowned_List_1 (N : Node_Id) return List_Slice is
       Orig_Parent : constant Node_Id :=
         (if Node_Valid (N) then Get_Node (N).Parent else Nil_Node_Id);
@@ -803,7 +765,7 @@ package body Asis.Expressions is
    is
       N   : constant Node_Id := Elem_Node (Expression);
       Rec : constant Node_Rec :=
-        Fetch_Expression (Expression, "Asis.Expressions.Corresponding_Expression_Type");
+        Fetch_Node (Expression, An_Expression, "Asis.Expressions.Corresponding_Expression_Type");
    begin
       if Rec.Is_Class_Wide or else Is_Attribute_Designator (N, Rec) then
          return Nil_Element;
@@ -848,7 +810,7 @@ package body Asis.Expressions is
 
    function Value_Image (Expression : in Asis.Expression) return Wide_String is
       Rec : constant Node_Rec :=
-        Fetch_Expression (Expression, "Asis.Expressions.Value_Image");
+        Fetch_Node (Expression, An_Expression, "Asis.Expressions.Value_Image");
    begin
       case Rec.Expr_Kind is
          when An_Integer_Literal | A_Real_Literal | A_String_Literal =>
@@ -864,7 +826,7 @@ package body Asis.Expressions is
 
    function Name_Image (Expression : in Asis.Expression) return Program_Text is
       Rec : constant Node_Rec :=
-        Fetch_Expression (Expression, "Asis.Expressions.Name_Image");
+        Fetch_Node (Expression, An_Expression, "Asis.Expressions.Name_Image");
    begin
       case Rec.Expr_Kind is
          when An_Identifier
@@ -963,7 +925,7 @@ package body Asis.Expressions is
    is
       N   : constant Node_Id := Elem_Node (Reference);
       Rec : constant Node_Rec :=
-        Fetch_Expression (Reference, "Asis.Expressions.Corresponding_Name_Definition");
+        Fetch_Node (Reference, An_Expression, "Asis.Expressions.Corresponding_Name_Definition");
    begin
       case Rec.Expr_Kind is
          when An_Identifier
@@ -1019,7 +981,7 @@ package body Asis.Expressions is
    is
       N   : constant Node_Id := Elem_Node (Reference);
       Rec : constant Node_Rec :=
-        Fetch_Expression (Reference, "Asis.Expressions.Corresponding_Name_Definition_List");
+        Fetch_Node (Reference, An_Expression, "Asis.Expressions.Corresponding_Name_Definition_List");
    begin
       case Rec.Expr_Kind is
          when An_Identifier
@@ -1087,7 +1049,7 @@ package body Asis.Expressions is
 
    function Prefix (Expression : in Asis.Expression) return Asis.Expression is
       Rec : constant Node_Rec :=
-        Fetch_Expression (Expression, "Asis.Expressions.Prefix");
+        Fetch_Node (Expression, An_Expression, "Asis.Expressions.Prefix");
    begin
       case Rec.Expr_Kind is
          when An_Explicit_Dereference
@@ -1111,7 +1073,7 @@ package body Asis.Expressions is
                                return Asis.Expression_List
    is
       Rec : constant Node_Rec :=
-        Fetch_Expression (Expression, "Asis.Expressions.Index_Expressions");
+        Fetch_Node (Expression, An_Expression, "Asis.Expressions.Index_Expressions");
    begin
       if Rec.Expr_Kind /= An_Indexed_Component then
          Raise_Inappropriate_Element ("Asis.Expressions.Index_Expressions");
@@ -1127,7 +1089,7 @@ package body Asis.Expressions is
                          return Asis.Discrete_Range
    is
       Rec : constant Node_Rec :=
-        Fetch_Expression (Expression, "Asis.Expressions.Slice_Range");
+        Fetch_Node (Expression, An_Expression, "Asis.Expressions.Slice_Range");
    begin
       if Rec.Expr_Kind /= A_Slice then
          Raise_Inappropriate_Element ("Asis.Expressions.Slice_Range");
@@ -1143,7 +1105,7 @@ package body Asis.Expressions is
                       return Asis.Expression
    is
       Rec : constant Node_Rec :=
-        Fetch_Expression (Expression, "Asis.Expressions.Selector");
+        Fetch_Node (Expression, An_Expression, "Asis.Expressions.Selector");
    begin
       if Rec.Expr_Kind /= A_Selected_Component then
          Raise_Inappropriate_Element ("Asis.Expressions.Selector");
@@ -1160,7 +1122,7 @@ package body Asis.Expressions is
             return Asis.Expression
    is
       Rec : constant Node_Rec :=
-        Fetch_Expression (Expression, "Asis.Expressions.Attribute_Designator_Identifier");
+        Fetch_Node (Expression, An_Expression, "Asis.Expressions.Attribute_Designator_Identifier");
    begin
       if Rec.Expr_Kind /= An_Attribute_Reference then
          Raise_Inappropriate_Element ("Asis.Expressions.Attribute_Designator_Identifier");
@@ -1177,7 +1139,7 @@ package body Asis.Expressions is
             return Asis.Expression_List
    is
       Rec : constant Node_Rec :=
-        Fetch_Expression (Expression, "Asis.Expressions.Attribute_Designator_Expressions");
+        Fetch_Node (Expression, An_Expression, "Asis.Expressions.Attribute_Designator_Expressions");
    begin
       if Rec.Expr_Kind /= An_Attribute_Reference then
          Raise_Inappropriate_Element ("Asis.Expressions.Attribute_Designator_Expressions");
@@ -1207,7 +1169,7 @@ package body Asis.Expressions is
                   return Asis.Association_List
    is
       Rec : constant Node_Rec :=
-        Fetch_Expression (Expression, "Asis.Expressions.Record_Component_Associations");
+        Fetch_Node (Expression, An_Expression, "Asis.Expressions.Record_Component_Associations");
    begin
       case Rec.Expr_Kind is
          when A_Record_Aggregate | An_Extension_Aggregate =>
@@ -1229,7 +1191,7 @@ package body Asis.Expressions is
                               return Asis.Expression
    is
       Rec : constant Node_Rec :=
-        Fetch_Expression (Expression, "Asis.Expressions.Extension_Aggregate_Expression");
+        Fetch_Node (Expression, An_Expression, "Asis.Expressions.Extension_Aggregate_Expression");
    begin
       if Rec.Expr_Kind /= An_Extension_Aggregate then
          Raise_Inappropriate_Element ("Asis.Expressions.Extension_Aggregate_Expression");
@@ -1246,7 +1208,7 @@ package body Asis.Expressions is
                   return Asis.Association_List
    is
       Rec : constant Node_Rec :=
-        Fetch_Expression (Expression, "Asis.Expressions.Array_Component_Associations");
+        Fetch_Node (Expression, An_Expression, "Asis.Expressions.Array_Component_Associations");
    begin
       case Rec.Expr_Kind is
          when A_Positional_Array_Aggregate | A_Named_Array_Aggregate =>
@@ -1265,7 +1227,7 @@ package body Asis.Expressions is
             return Asis.Expression_List
    is
       Rec : constant Node_Rec :=
-        Fetch_Association (Association, "Asis.Expressions.Array_Component_Choices");
+        Fetch_Node (Association, An_Association, "Asis.Expressions.Array_Component_Choices");
    begin
       if Rec.Assoc_Kind /= An_Array_Component_Association then
          Raise_Inappropriate_Element ("Asis.Expressions.Array_Component_Choices");
@@ -1282,7 +1244,7 @@ package body Asis.Expressions is
             return Asis.Expression_List
    is
       Rec : constant Node_Rec :=
-        Fetch_Association (Association, "Asis.Expressions.Record_Component_Choices");
+        Fetch_Node (Association, An_Association, "Asis.Expressions.Record_Component_Choices");
    begin
       if Rec.Assoc_Kind /= A_Record_Component_Association then
          Raise_Inappropriate_Element ("Asis.Expressions.Record_Component_Choices");
@@ -1298,7 +1260,7 @@ package body Asis.Expressions is
                                   return Asis.Expression
    is
       Rec : constant Node_Rec :=
-        Fetch_Association (Association, "Asis.Expressions.Component_Expression");
+        Fetch_Node (Association, An_Association, "Asis.Expressions.Component_Expression");
    begin
       case Rec.Assoc_Kind is
          when A_Record_Component_Association | An_Array_Component_Association =>
@@ -1316,7 +1278,7 @@ package body Asis.Expressions is
                               return Asis.Element
    is
       Rec : constant Node_Rec :=
-        Fetch_Association (Association, "Asis.Expressions.Formal_Parameter");
+        Fetch_Node (Association, An_Association, "Asis.Expressions.Formal_Parameter");
    begin
       case Rec.Assoc_Kind is
          when A_Parameter_Association
@@ -1337,7 +1299,7 @@ package body Asis.Expressions is
                               return Asis.Expression
    is
       Rec : constant Node_Rec :=
-        Fetch_Association (Association, "Asis.Expressions.Actual_Parameter");
+        Fetch_Node (Association, An_Association, "Asis.Expressions.Actual_Parameter");
    begin
       case Rec.Assoc_Kind is
          when A_Parameter_Association
@@ -1359,7 +1321,7 @@ package body Asis.Expressions is
                return Asis.Expression_List
    is
       Rec : constant Node_Rec :=
-        Fetch_Association (Association, "Asis.Expressions.Discriminant_Selector_Names");
+        Fetch_Node (Association, An_Association, "Asis.Expressions.Discriminant_Selector_Names");
    begin
       if Rec.Assoc_Kind /= A_Discriminant_Association then
          Raise_Inappropriate_Element ("Asis.Expressions.Discriminant_Selector_Names");
@@ -1376,7 +1338,7 @@ package body Asis.Expressions is
                return Asis.Expression
    is
       Rec : constant Node_Rec :=
-        Fetch_Association (Association, "Asis.Expressions.Discriminant_Expression");
+        Fetch_Node (Association, An_Association, "Asis.Expressions.Discriminant_Expression");
    begin
       if Rec.Assoc_Kind /= A_Discriminant_Association then
          Raise_Inappropriate_Element ("Asis.Expressions.Discriminant_Expression");
@@ -1450,7 +1412,7 @@ package body Asis.Expressions is
                                       return Asis.Expression
    is
       Rec : constant Node_Rec :=
-        Fetch_Expression (Expression, "Asis.Expressions.Expression_Parenthesized");
+        Fetch_Node (Expression, An_Expression, "Asis.Expressions.Expression_Parenthesized");
    begin
       if Rec.Expr_Kind /= A_Parenthesized_Expression then
          Raise_Inappropriate_Element ("Asis.Expressions.Expression_Parenthesized");
@@ -1488,7 +1450,7 @@ package body Asis.Expressions is
             return Asis.Declaration
    is
       Rec : constant Node_Rec :=
-        Fetch_Expression (Expression, "Asis.Expressions.Corresponding_Called_Function");
+        Fetch_Node (Expression, An_Expression, "Asis.Expressions.Corresponding_Called_Function");
    begin
       if Rec.Expr_Kind /= A_Function_Call then
          Raise_Inappropriate_Element ("Asis.Expressions.Corresponding_Called_Function");
@@ -1505,7 +1467,7 @@ package body Asis.Expressions is
                                       return Asis.Association_List
    is
       Rec : constant Node_Rec :=
-        Fetch_Expression (Expression, "Asis.Expressions.Function_Call_Parameters");
+        Fetch_Node (Expression, An_Expression, "Asis.Expressions.Function_Call_Parameters");
    begin
       if Rec.Expr_Kind /= A_Function_Call then
          Raise_Inappropriate_Element ("Asis.Expressions.Function_Call_Parameters");
@@ -1539,8 +1501,7 @@ package body Asis.Expressions is
                return Asis.Expression
    is
       Rec : constant Node_Rec :=
-        Fetch_Expression
-          (Expression, "Asis.Expressions.Short_Circuit_Operation_Left_Expression");
+        Fetch_Node (Expression, An_Expression, "Asis.Expressions.Short_Circuit_Operation_Left_Expression");
    begin
       case Rec.Expr_Kind is
          when An_And_Then_Short_Circuit | An_Or_Else_Short_Circuit =>
@@ -1560,8 +1521,7 @@ package body Asis.Expressions is
                return Asis.Expression
    is
       Rec : constant Node_Rec :=
-        Fetch_Expression
-          (Expression, "Asis.Expressions.Short_Circuit_Operation_Right_Expression");
+        Fetch_Node (Expression, An_Expression, "Asis.Expressions.Short_Circuit_Operation_Right_Expression");
    begin
       case Rec.Expr_Kind is
          when An_And_Then_Short_Circuit | An_Or_Else_Short_Circuit =>
@@ -1580,7 +1540,7 @@ package body Asis.Expressions is
                                         return Asis.Expression
    is
       Rec : constant Node_Rec :=
-        Fetch_Expression (Expression, "Asis.Expressions.Membership_Test_Expression");
+        Fetch_Node (Expression, An_Expression, "Asis.Expressions.Membership_Test_Expression");
    begin
       case Rec.Expr_Kind is
          when An_In_Range_Membership_Test
@@ -1603,7 +1563,7 @@ package body Asis.Expressions is
                return Asis.Range_Constraint
    is
       Rec : constant Node_Rec :=
-        Fetch_Expression (Expression, "Asis.Expressions.Membership_Test_Range");
+        Fetch_Node (Expression, An_Expression, "Asis.Expressions.Membership_Test_Range");
    begin
       case Rec.Expr_Kind is
          when An_In_Range_Membership_Test | A_Not_In_Range_Membership_Test =>
@@ -1622,7 +1582,7 @@ package body Asis.Expressions is
                return Asis.Expression
    is
       Rec : constant Node_Rec :=
-        Fetch_Expression (Expression, "Asis.Expressions.Membership_Test_Subtype_Mark");
+        Fetch_Node (Expression, An_Expression, "Asis.Expressions.Membership_Test_Subtype_Mark");
    begin
       case Rec.Expr_Kind is
          when An_In_Type_Membership_Test | A_Not_In_Type_Membership_Test =>
@@ -1641,8 +1601,7 @@ package body Asis.Expressions is
                    return Asis.Expression
    is
       Rec : constant Node_Rec :=
-        Fetch_Expression
-          (Expression, "Asis.Expressions.Converted_Or_Qualified_Subtype_Mark");
+        Fetch_Node (Expression, An_Expression, "Asis.Expressions.Converted_Or_Qualified_Subtype_Mark");
    begin
       case Rec.Expr_Kind is
          when A_Type_Conversion | A_Qualified_Expression =>
@@ -1662,8 +1621,7 @@ package body Asis.Expressions is
                    return Asis.Expression
    is
       Rec : constant Node_Rec :=
-        Fetch_Expression
-          (Expression, "Asis.Expressions.Converted_Or_Qualified_Expression");
+        Fetch_Node (Expression, An_Expression, "Asis.Expressions.Converted_Or_Qualified_Expression");
    begin
       case Rec.Expr_Kind is
          when A_Type_Conversion | A_Qualified_Expression =>
@@ -1682,7 +1640,7 @@ package body Asis.Expressions is
                                           return Asis.Subtype_Indication
    is
       Rec : constant Node_Rec :=
-        Fetch_Expression (Expression, "Asis.Expressions.Allocator_Subtype_Indication");
+        Fetch_Node (Expression, An_Expression, "Asis.Expressions.Allocator_Subtype_Indication");
    begin
       if Rec.Expr_Kind /= An_Allocation_From_Subtype then
          Raise_Inappropriate_Element ("Asis.Expressions.Allocator_Subtype_Indication");
@@ -1698,7 +1656,7 @@ package body Asis.Expressions is
                                             return Asis.Expression
    is
       Rec : constant Node_Rec :=
-        Fetch_Expression (Expression, "Asis.Expressions.Allocator_Qualified_Expression");
+        Fetch_Node (Expression, An_Expression, "Asis.Expressions.Allocator_Qualified_Expression");
    begin
       if Rec.Expr_Kind /= An_Allocation_From_Qualified_Expression then
          Raise_Inappropriate_Element ("Asis.Expressions.Allocator_Qualified_Expression");

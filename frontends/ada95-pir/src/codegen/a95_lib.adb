@@ -1628,6 +1628,10 @@ package body A95_Lib is
                end if;
                Seen.Include (U_Key);
 
+               -- RM 10.2.1(26-27): Recursively visit all supporters (spec + body) of
+               -- BOTH SIdx and BIdx before calling Visit (SIdx) / Visit (BIdx), so a
+               -- target with pragma Elaborate_Body does not elaborate its body before
+               -- its body's supporters' bodies have elaborated.
                if Key_To_Idx.Contains (SK) then
                   declare
                      SIdx : constant Positive := Key_To_Idx.Element (SK);
@@ -1638,10 +1642,6 @@ package body A95_Lib is
                            return;
                         end if;
                      end loop;
-                     Visit (SIdx);
-                     if Cycle then
-                        return;
-                     end if;
                   end;
                end if;
 
@@ -1655,11 +1655,21 @@ package body A95_Lib is
                            return;
                         end if;
                      end loop;
-                     Visit (BIdx);
-                     if Cycle then
-                        return;
-                     end if;
                   end;
+               end if;
+
+               if Key_To_Idx.Contains (SK) then
+                  Visit (Key_To_Idx.Element (SK));
+                  if Cycle then
+                     return;
+                  end if;
+               end if;
+
+               if Key_To_Idx.Contains (BK) then
+                  Visit (Key_To_Idx.Element (BK));
+                  if Cycle then
+                     return;
+                  end if;
                end if;
             end Visit_Elab_All;
             procedure Visit_Unit_Deps
@@ -2062,7 +2072,10 @@ package body A95_Lib is
                      San : constant String := Sanitize_Unit_Name (To_String (R.Full_Name));
                   begin
                      if not Is_Generic_Rec (R) then
-                        if Is_Pkg_Spec_Kind (K) then
+                        if Is_Pkg_Spec_Kind (K)
+                          or else K = "a_procedure_instance"
+                          or else K = "a_function_instance"
+                        then
                            Step_No := Step_No + 1;
                            declare
                               Sym  : constant String := "@__ada_elab_spec_" & San;

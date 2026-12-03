@@ -5,9 +5,6 @@
 -- syntactic ASIS node reclassification (Call vs Index vs Slice vs Conversion),
 -- aggregates, attributes, dispatching calls (RM 3.9.2), and static evaluation (RM 4.9).
 
-with A95_Ids; use A95_Ids;
-with A95_Univ;
-
 package A95_Sem.Exprs is
 
    -- Analyze & resolve an expression with an optional expected type (Nil = any valid type).

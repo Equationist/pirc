@@ -6,6 +6,9 @@
 
 with Ada.Characters.Conversions;
 with Ada.Characters.Handling;
+with Ada.Containers.Indefinite_Hashed_Maps;
+with Ada.Strings.Fixed;
+with Ada.Strings.Hash;
 with Ada.Text_IO;
 with Asis.Errors;
 with Asis.Exceptions;
@@ -740,6 +743,47 @@ package body Asis.Store is
          Diagnosis => Query & Detail);
       raise Asis.Exceptions.ASIS_Inappropriate_Element;
    end Raise_Inappropriate_Element;
+
+   function Fetch_Node
+     (E        : Element;
+      Expected : Element_Kinds;
+      Query    : Wide_String) return Node_Rec
+   is
+      N : constant Node_Id := Elem_Node (E);
+   begin
+      if not Node_Valid (N) then
+         Raise_Inappropriate_Element (Query);
+      end if;
+
+      declare
+         Rec : constant Node_Rec := Get_Node (N);
+         Ok  : Boolean := Rec.Elem_Kind = Expected;
+      begin
+         if Ok then
+            case Expected is
+               when An_Expression =>
+                  Ok := Rec.Expr_Kind /= Not_An_Expression;
+               when An_Association =>
+                  Ok := Rec.Assoc_Kind /= Not_An_Association;
+               when A_Statement =>
+                  Ok := Rec.Stmt_Kind /= Not_A_Statement;
+               when A_Path =>
+                  Ok := Rec.Path_Kind /= Not_A_Path;
+               when others =>
+                  null;
+            end case;
+         end if;
+         if not Ok then
+            Raise_Inappropriate_Element (Query);
+         end if;
+         return Rec;
+      end;
+   end Fetch_Node;
+
+   function Trim_Img (S : String) return String is
+   begin
+      return Ada.Strings.Fixed.Trim (S, Ada.Strings.Both);
+   end Trim_Img;
 
    function Filter_List_Elems
      (S               : List_Slice;

@@ -24,6 +24,8 @@ extern func @__pir_os_exit(%code: i32) -> void cc "c" noreturn
 extern func @__pir_os_abort() -> void cc "c" noreturn
 extern func @__pir_os_set_stack_overflow_tag(%tag: ptr) -> void cc "c"
 extern func @__pir_os_stack_guard_install() -> ptr cc "c"
+extern func @__pir_os_mutex_new(%rec: i32) -> ptr cc "c"
+extern func @__pir_os_mutex_free(%m: ptr) -> void cc "c"
 
 // libm elementary functions (linked via -lm)
 extern func @sin(%x: f64) -> f64 cc "c"
@@ -70,7 +72,13 @@ type @AdaExcOcc = { ptr, i32, i32, [256 x i8] }
 //  32: type_size     (i64)
 //  40: ancestors     (ptr -> [depth+1 x ptr])
 //  48: vtable        (ptr -> [num_prims x ptr])
-type @AdaTagRec = { ptr, ptr, ptr, i32, i32, i64, ptr, ptr }
+//  56: stream_write  (ptr)
+//  64: stream_read   (ptr)
+//  72: stream_output (ptr)
+//  80: stream_input  (ptr)
+//  88: deep_adjust   (ptr)
+//  96: deep_finalize (ptr)
+type @AdaTagRec = { ptr, ptr, ptr, i32, i32, i64, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr }
 
 sig @AdaTaskBodySig       = (ptr, ptr) -> void cc "c"
 sig @AdaFinalizerSig      = (ptr) -> void cc "c"
@@ -156,6 +164,9 @@ export @__ada_exc_pointer_error     = data align 1 { "INTERFACES.C.POINTERS.POIN
 // Saved argv/argc globals for Ada.Command_Line
 export @__ada_argc = global i32 = 0, align 4
 export @__ada_argv = global ptr = null, align 8
+
+// Lazily initialized global runtime mutexes (0=Tags, 1=IO, 2=Conc)
+@__ada_rt_mutexes = global [4 x i64] = zeroinit, align 8
 
 // =========================================================================
 // Exception Raise, Occurrence Helpers & Unhandled Exception Handler
@@ -430,6 +441,13 @@ export func @__ada_tag_vtable(%tag: ptr) -> ptr cc "c" {
 
 export func @__ada_tag_expanded_name(%tag: ptr) -> ptr cc "c" {
 .entry:
+    %is_null = cmp_eq.ptr %tag, 0
+    br %is_null, .raise_te, .ok
+.raise_te:
+    %te = addr @__ada_exc_tag_error
+    call @__ada_raise(%te)
+    unreachable
+.ok:
     %np = field_ptr @AdaTagRec, %tag, 1
     %nm = load.ptr %np, align 8
     ret %nm
@@ -437,21 +455,41 @@ export func @__ada_tag_expanded_name(%tag: ptr) -> ptr cc "c" {
 
 export func @__ada_tag_external_tag(%tag: ptr) -> ptr cc "c" {
 .entry:
+    %is_null = cmp_eq.ptr %tag, 0
+    br %is_null, .raise_te, .ok
+.raise_te:
+    %te = addr @__ada_exc_tag_error
+    call @__ada_raise(%te)
+    unreachable
+.ok:
     %ep = field_ptr @AdaTagRec, %tag, 0
     %ex = load.ptr %ep, align 8
     ret %ex
 }
 
-export func @__ada_tag_parent(%tag: ptr) -> ptr cc "c" {
-.entry:
-    %pp = field_ptr @AdaTagRec, %tag, 2
-    %par = load.ptr %pp, align 8
-    ret %par
-}
-
 // =========================================================================
 // Atomics, TLS, Raw Memory, Bitwise & Exact i128 Primitives
 // =========================================================================
+
+export func @ada_pir_get_rt_mutex(%slot: i32, %rec: i32) -> i64 cc "c" {
+.entry:
+    %tbl = addr @__ada_rt_mutexes
+    %idx = sext.i64 %slot
+    %ep = elem_ptr i64, %tbl, %idx
+    %cur = atomic_load.i64 %ep [acquire]
+    %has = cmp_ne.i64 %cur, 0
+    br %has, .ret_cur(%cur), .init
+.ret_cur(%res: i64):
+    ret %res
+.init:
+    %mp = call @__pir_os_mutex_new(%rec)
+    %mi = ptrtoint.i64 %mp
+    %old, %ok = atomic_cmpxchg.i64 %ep, 0, %mi [acq_rel, acquire]
+    br %ok, .ret_cur(%mi), .lost(%mp, %old)
+.lost(%dup: ptr, %winner: i64):
+    call @__pir_os_mutex_free(%dup)
+    ret %winner
+}
 
 export func @ada_pir_atomic_load_i32(%addr: i64) -> i32 cc "c" {
 .entry:
@@ -803,6 +841,7 @@ export func @__ada_f64_ldexp(%x: f64, %n: i32) -> f64 cc "c" {
 
 export func @__ada_f64_leading_part(%x: f64, %digs: i32) -> f64 cc "c" {
 .entry:
+    %ep = alloca i32, align 4
     %bad = cmp_le_s.i32 %digs, 0
     br %bad, .raise_ce, .chk_zero
 .raise_ce:
@@ -814,15 +853,34 @@ export func @__ada_f64_leading_part(%x: f64, %digs: i32) -> f64 cc "c" {
     br %is_z, .ret_same, .chk_full
 .chk_full:
     %full = cmp_ge_s.i32 %digs, 53
-    br %full, .ret_same, .do_mask
+    br %full, .ret_same, .chk_exp
 .ret_same:
     ret %x
-.do_mask:
+.chk_exp:
+    %bits = bitcast.i64 %x
+    %exp_raw = shr.i64 %bits, 52
+    %exp = and.i64 %exp_raw, 2047
+    %is_inf_nan = cmp_eq.i64 %exp, 2047
+    br %is_inf_nan, .ret_same, .chk_sub
+.chk_sub:
+    %is_sub = cmp_eq.i64 %exp, 0
+    br %is_sub, .do_sub, .do_mask(%bits)
+.do_sub:
+    %frac = call @frexp(%x, %ep)
+    %e = load.i32 %ep, align 4
+    %fbits = bitcast.i64 %frac
+    %sh32s = sub.i32 53, %digs
+    %sh64s = sext.i64 %sh32s
+    %masks = shl.i64 -1, %sh64s
+    %fmasked = and.i64 %fbits, %masks
+    %fres = bitcast.f64 %fmasked
+    %sres = call @ldexp(%fres, %e)
+    ret %sres
+.do_mask(%nbits: i64):
     %sh32 = sub.i32 53, %digs
     %sh64 = sext.i64 %sh32
     %mask = shl.i64 -1, %sh64
-    %bits = bitcast.i64 %x
-    %masked = and.i64 %bits, %mask
+    %masked = and.i64 %nbits, %mask
     %res = bitcast.f64 %masked
     ret %res
 }

@@ -13,18 +13,6 @@ package body Asis.Definitions is
    -- Internal Helpers
    -- =========================================================================
 
-   function Get_Def_Node
-     (Def        : Asis.Element;
-      Query_Name : Wide_String) return Node_Id
-   is
-      N : constant Node_Id := Elem_Node (Def);
-   begin
-      if not Node_Valid (N) or else Get_Node (N).Elem_Kind /= A_Definition then
-         Raise_Inappropriate_Element (Query_Name);
-      end if;
-      return N;
-   end Get_Def_Node;
-
    function Resolve_Parent_Subtype (Type_Def_Node : Node_Id) return Node_Id is
       Rec       : constant Node_Rec := Get_Node (Type_Def_Node);
       Parent_SI : constant Node_Id  := Rec.C1;
@@ -268,7 +256,7 @@ package body Asis.Definitions is
      (Type_Definition : in Asis.Type_Definition) return Asis.Declaration_List
    is
       N      : constant Node_Id  :=
-        Get_Def_Node (Type_Definition, "Corresponding_Type_Operators");
+        Fetch_Node (Type_Definition, A_Definition, "Corresponding_Type_Operators").Id;
       Rec    : constant Node_Rec := Get_Node (N);
       Result : Node_Vecs.Vector;
    begin
@@ -346,7 +334,7 @@ package body Asis.Definitions is
      return Asis.Subtype_Indication
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Type_Definition, "Parent_Subtype_Indication");
+        Fetch_Node (Type_Definition, A_Definition, "Parent_Subtype_Indication").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind /= A_Type_Definition
@@ -366,7 +354,7 @@ package body Asis.Definitions is
                               return Asis.Definition
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Type_Definition, "Record_Definition");
+        Fetch_Node (Type_Definition, A_Definition, "Record_Definition").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind /= A_Type_Definition then
@@ -391,7 +379,7 @@ package body Asis.Definitions is
      (Definition : in Asis.Definition) return Asis.Declaration_List
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Definition, "Implicit_Inherited_Declarations");
+        Fetch_Node (Definition, A_Definition, "Implicit_Inherited_Declarations").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if not ((Rec.Def_Kind = A_Type_Definition
@@ -416,7 +404,7 @@ package body Asis.Definitions is
      (Definition : in Asis.Definition) return Asis.Declaration_List
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Definition, "Implicit_Inherited_Subprograms");
+        Fetch_Node (Definition, A_Definition, "Implicit_Inherited_Subprograms").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if not ((Rec.Def_Kind = A_Type_Definition
@@ -441,7 +429,7 @@ package body Asis.Definitions is
      (Type_Definition : in Asis.Type_Definition) return Asis.Declaration
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Type_Definition, "Corresponding_Parent_Subtype");
+        Fetch_Node (Type_Definition, A_Definition, "Corresponding_Parent_Subtype").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind /= A_Type_Definition
@@ -461,7 +449,7 @@ package body Asis.Definitions is
      (Type_Definition : in Asis.Type_Definition) return Asis.Declaration
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Type_Definition, "Corresponding_Root_Type");
+        Fetch_Node (Type_Definition, A_Definition, "Corresponding_Root_Type").Id;
       Rec : constant Node_Rec := Get_Node (N);
       Cur : Node_Id;
    begin
@@ -521,7 +509,7 @@ package body Asis.Definitions is
      (Type_Definition : in Asis.Type_Definition) return Asis.Declaration
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Type_Definition, "Corresponding_Type_Structure");
+        Fetch_Node (Type_Definition, A_Definition, "Corresponding_Type_Structure").Id;
       Rec : constant Node_Rec := Get_Node (N);
       Cur : Node_Id;
    begin
@@ -568,7 +556,7 @@ package body Asis.Definitions is
      (Type_Definition : in Asis.Type_Definition) return Asis.Declaration_List
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Type_Definition, "Enumeration_Literal_Declarations");
+        Fetch_Node (Type_Definition, A_Definition, "Enumeration_Literal_Declarations").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind /= A_Type_Definition
@@ -587,7 +575,7 @@ package body Asis.Definitions is
      (Type_Definition : in Asis.Type_Definition) return Asis.Range_Constraint
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Type_Definition, "Integer_Constraint");
+        Fetch_Node (Type_Definition, A_Definition, "Integer_Constraint").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind /= A_Type_Definition
@@ -609,7 +597,7 @@ package body Asis.Definitions is
      (Type_Definition : in Asis.Type_Definition) return Asis.Expression
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Type_Definition, "Mod_Static_Expression");
+        Fetch_Node (Type_Definition, A_Definition, "Mod_Static_Expression").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind /= A_Type_Definition
@@ -627,7 +615,7 @@ package body Asis.Definitions is
    function Digits_Expression (Definition : in Asis.Definition)
                               return Asis.Expression
    is
-      N   : constant Node_Id  := Get_Def_Node (Definition, "Digits_Expression");
+      N   : constant Node_Id  := Fetch_Node (Definition, A_Definition, "Digits_Expression").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind = A_Type_Definition then
@@ -660,7 +648,7 @@ package body Asis.Definitions is
    function Delta_Expression (Definition : in Asis.Definition)
                              return Asis.Expression
    is
-      N   : constant Node_Id  := Get_Def_Node (Definition, "Delta_Expression");
+      N   : constant Node_Id  := Fetch_Node (Definition, A_Definition, "Delta_Expression").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if (Rec.Def_Kind = A_Type_Definition
@@ -683,7 +671,7 @@ package body Asis.Definitions is
      (Definition : in Asis.Definition) return Asis.Range_Constraint
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Definition, "Real_Range_Constraint");
+        Fetch_Node (Definition, A_Definition, "Real_Range_Constraint").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind = A_Type_Definition then
@@ -719,7 +707,7 @@ package body Asis.Definitions is
      (Type_Definition : in Asis.Type_Definition) return Asis.Expression_List
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Type_Definition, "Index_Subtype_Definitions");
+        Fetch_Node (Type_Definition, A_Definition, "Index_Subtype_Definitions").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if (Rec.Def_Kind = A_Type_Definition
@@ -741,7 +729,7 @@ package body Asis.Definitions is
      (Type_Definition : in Asis.Type_Definition) return Asis.Definition_List
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Type_Definition, "Discrete_Subtype_Definitions");
+        Fetch_Node (Type_Definition, A_Definition, "Discrete_Subtype_Definitions").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if (Rec.Def_Kind = A_Type_Definition
@@ -764,7 +752,7 @@ package body Asis.Definitions is
      return Asis.Component_Definition
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Type_Definition, "Array_Component_Definition");
+        Fetch_Node (Type_Definition, A_Definition, "Array_Component_Definition").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if (Rec.Def_Kind = A_Type_Definition
@@ -789,7 +777,7 @@ package body Asis.Definitions is
      return Asis.Subtype_Indication
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Type_Definition, "Access_To_Object_Definition");
+        Fetch_Node (Type_Definition, A_Definition, "Access_To_Object_Definition").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if not Is_Access_Def_Node (Rec)
@@ -812,7 +800,7 @@ package body Asis.Definitions is
      return Asis.Parameter_Specification_List
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Type_Definition, "Access_To_Subprogram_Parameter_Profile");
+        Fetch_Node (Type_Definition, A_Definition, "Access_To_Subprogram_Parameter_Profile").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if not Is_Access_Def_Node (Rec)
@@ -835,7 +823,7 @@ package body Asis.Definitions is
      (Type_Definition : in Asis.Type_Definition) return Asis.Expression
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Type_Definition, "Access_To_Function_Result_Profile");
+        Fetch_Node (Type_Definition, A_Definition, "Access_To_Function_Result_Profile").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if not Is_Access_Def_Node (Rec)
@@ -854,7 +842,7 @@ package body Asis.Definitions is
    function Subtype_Mark (Definition : in Asis.Definition)
                          return Asis.Expression
    is
-      N   : constant Node_Id  := Get_Def_Node (Definition, "Subtype_Mark");
+      N   : constant Node_Id  := Fetch_Node (Definition, A_Definition, "Subtype_Mark").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind = A_Subtype_Indication
@@ -884,7 +872,7 @@ package body Asis.Definitions is
                                return Asis.Constraint
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Definition, "Subtype_Constraint");
+        Fetch_Node (Definition, A_Definition, "Subtype_Constraint").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind = A_Subtype_Indication
@@ -903,7 +891,7 @@ package body Asis.Definitions is
    function Lower_Bound (Constraint : in Asis.Range_Constraint)
                         return Asis.Expression
    is
-      N   : constant Node_Id  := Get_Def_Node (Constraint, "Lower_Bound");
+      N   : constant Node_Id  := Fetch_Node (Constraint, A_Definition, "Lower_Bound").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if (Rec.Def_Kind = A_Constraint
@@ -924,7 +912,7 @@ package body Asis.Definitions is
    function Upper_Bound (Constraint : in Asis.Range_Constraint)
                         return Asis.Expression
    is
-      N   : constant Node_Id  := Get_Def_Node (Constraint, "Upper_Bound");
+      N   : constant Node_Id  := Fetch_Node (Constraint, A_Definition, "Upper_Bound").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if (Rec.Def_Kind = A_Constraint
@@ -945,7 +933,7 @@ package body Asis.Definitions is
    function Range_Attribute (Constraint : in Asis.Range_Constraint)
                             return Asis.Expression
    is
-      N   : constant Node_Id  := Get_Def_Node (Constraint, "Range_Attribute");
+      N   : constant Node_Id  := Fetch_Node (Constraint, A_Definition, "Range_Attribute").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if (Rec.Def_Kind = A_Constraint
@@ -966,7 +954,7 @@ package body Asis.Definitions is
    function Discrete_Ranges (Constraint : in Asis.Constraint)
                             return Asis.Discrete_Range_List
    is
-      N   : constant Node_Id  := Get_Def_Node (Constraint, "Discrete_Ranges");
+      N   : constant Node_Id  := Fetch_Node (Constraint, A_Definition, "Discrete_Ranges").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind /= A_Constraint
@@ -987,7 +975,7 @@ package body Asis.Definitions is
      return Asis.Discriminant_Association_List
    is
       N   : constant Node_Id :=
-        Get_Def_Node (Constraint, "Discriminant_Associations");
+        Fetch_Node (Constraint, A_Definition, "Discriminant_Associations").Id;
       Rec : Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind /= A_Constraint
@@ -1164,7 +1152,7 @@ package body Asis.Definitions is
      return Asis.Subtype_Indication
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Component_Definition, "Component_Subtype_Indication");
+        Fetch_Node (Component_Definition, A_Definition, "Component_Subtype_Indication").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind /= A_Component_Definition then
@@ -1180,7 +1168,7 @@ package body Asis.Definitions is
    function Discriminants (Definition : in Asis.Definition)
                           return Asis.Discriminant_Specification_List
    is
-      N   : constant Node_Id  := Get_Def_Node (Definition, "Discriminants");
+      N   : constant Node_Id  := Fetch_Node (Definition, A_Definition, "Discriminants").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind /= A_Known_Discriminant_Part then
@@ -1198,7 +1186,7 @@ package body Asis.Definitions is
       Include_Pragmas : in Boolean := False) return Asis.Record_Component_List
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Definition, "Record_Components");
+        Fetch_Node (Definition, A_Definition, "Record_Components").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind = A_Record_Definition then
@@ -1217,7 +1205,7 @@ package body Asis.Definitions is
      (Definition : in Asis.Definition) return Asis.Record_Component_List
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Definition, "Implicit_Components");
+        Fetch_Node (Definition, A_Definition, "Implicit_Components").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind not in A_Record_Definition | A_Variant then
@@ -1234,7 +1222,7 @@ package body Asis.Definitions is
      (Variant_Part : in Asis.Record_Component) return Asis.Name
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Variant_Part, "Discriminant_Direct_Name");
+        Fetch_Node (Variant_Part, A_Definition, "Discriminant_Direct_Name").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind /= A_Variant_Part then
@@ -1251,7 +1239,7 @@ package body Asis.Definitions is
      (Variant_Part    : in Asis.Record_Component;
       Include_Pragmas : in Boolean := False) return Asis.Variant_List
    is
-      N   : constant Node_Id  := Get_Def_Node (Variant_Part, "Variants");
+      N   : constant Node_Id  := Fetch_Node (Variant_Part, A_Definition, "Variants").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind /= A_Variant_Part then
@@ -1267,7 +1255,7 @@ package body Asis.Definitions is
    function Variant_Choices (Variant : in Asis.Variant)
                             return Asis.Element_List
    is
-      N   : constant Node_Id  := Get_Def_Node (Variant, "Variant_Choices");
+      N   : constant Node_Id  := Fetch_Node (Variant, A_Definition, "Variant_Choices").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind /= A_Variant then
@@ -1284,7 +1272,7 @@ package body Asis.Definitions is
      (Definition : in Asis.Definition) return Asis.Subtype_Indication
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Definition, "Ancestor_Subtype_Indication");
+        Fetch_Node (Definition, A_Definition, "Ancestor_Subtype_Indication").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind /= A_Private_Extension_Definition then
@@ -1302,7 +1290,7 @@ package body Asis.Definitions is
       Include_Pragmas : in Boolean := False) return Asis.Declarative_Item_List
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Definition, "Visible_Part_Items");
+        Fetch_Node (Definition, A_Definition, "Visible_Part_Items").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind not in A_Task_Definition | A_Protected_Definition then
@@ -1320,7 +1308,7 @@ package body Asis.Definitions is
       Include_Pragmas : in Boolean := False) return Asis.Declarative_Item_List
    is
       N   : constant Node_Id  :=
-        Get_Def_Node (Definition, "Private_Part_Items");
+        Fetch_Node (Definition, A_Definition, "Private_Part_Items").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind not in A_Task_Definition | A_Protected_Definition then

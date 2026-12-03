@@ -10,6 +10,7 @@ package Ada95_Rt_Core is
    -- Internal Ada-ABI helpers shared across runtime units (avoids PIR ptr/i64 extern collision)
    function Alloc_Addr (Bytes : Long_Integer) return Long_Integer;
    procedure Free_Addr (P : Long_Integer);
+   function Ss_Alloc_Addr (Bytes : Long_Integer; Align : Long_Integer) return Long_Integer;
    function Cstr_Len_Addr (S : Long_Integer) return Integer;
    function Img_I64_Addr (Val : Long_Integer; Buf : Long_Integer) return Integer;
    function Img_U64_Addr (Val : Long_Integer; Buf : Long_Integer) return Integer;
@@ -39,6 +40,9 @@ package Ada95_Rt_Core is
    -- 'Image, 'Value, 'Width, and C-string length
    function Cstr_Len (S : Long_Integer) return Integer;
    pragma Export (C, Cstr_Len, "__ada_cstr_len");
+
+   function Cstr_Nlen (S : Long_Integer; Max_Len : Long_Integer) return Long_Integer;
+   pragma Export (C, Cstr_Nlen, "__ada_cstr_nlen");
 
    function Img_I64 (Val : Long_Integer; Buf : Long_Integer) return Integer;
    pragma Export (C, Img_I64, "__ada_img_i64");
@@ -112,6 +116,9 @@ package Ada95_Rt_Core is
    -- Ada.Exceptions formatting
    function Exc_Info (Occ : Long_Integer; Buf : Long_Integer) return Integer;
    pragma Export (C, Exc_Info, "__ada_exc_info");
+
+   function Exc_Info_Ss (Occ : Long_Integer; Out_Len : Long_Integer) return Long_Integer;
+   pragma Export (C, Exc_Info_Ss, "__ada_exc_info_ss");
 
    -- Ada.Numerics random number generator (xorshift64*)
    procedure Rand_Reset (Gen : Long_Integer; Seed : Integer; Has_Seed : Integer);

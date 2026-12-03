@@ -4,10 +4,6 @@
 -- Ada 95 expressions, names, aggregates, attributes, qualified expressions,
 -- allocators, and discrete ranges parser.
 
-with A95_Ids; use A95_Ids;
-with Asis;
-with Asis.Store;
-
 package A95_Parser.Exprs is
 
    -- Full Ada 95 expression hierarchy (RM 4.4)

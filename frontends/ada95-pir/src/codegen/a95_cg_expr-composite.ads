@@ -35,10 +35,23 @@ package A95_CG_Expr.Composite is
       Register_Fin  : Boolean := False;
       Register_Deep : Boolean := False);
    procedure Emit_Controlled_Adjust (Ctx : in out Context; Obj_Ptr : String; Obj_Type : Node_Id);
+   procedure Emit_Deep_Adjust
+     (Ctx          : in out Context;
+      Obj_Ptr      : String;
+      Obj_Type     : Node_Id;
+      Register_Fin : Boolean := False);
    procedure Emit_Register_Finalizer (Ctx : in out Context; Obj_Ptr : String; Obj_Type : Node_Id);
    procedure Emit_Deep_Finalize (Ctx : in out Context; Obj_Ptr : String; Obj_Type : Node_Id);
+   procedure Emit_Pending_Ctrl_Thunks (Ctx : in out Context);
 
-   -- Bitfield store helper (RM 13.5.1)
+   -- Bitfield load/store helpers (RM 13.5.1)
+   function Emit_Load_Bitfield
+     (Ctx       : in out Context;
+      F_Ptr     : String;
+      FE        : Field_Entry;
+      Comp_TI   : Type_Info;
+      Comp_Type : Node_Id := Nil_Node_Id) return String;
+
    procedure Emit_Store_Bitfield
      (Ctx        : in out Context;
       Base_Ptr   : String;

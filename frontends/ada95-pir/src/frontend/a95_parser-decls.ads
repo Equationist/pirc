@@ -4,9 +4,6 @@
 -- Ada 95 declarations, types, subtypes, packages, subprograms, tasks,
 -- protected units, and generic declarations parser.
 
-with A95_Ids; use A95_Ids;
-with Asis.Store;
-
 package A95_Parser.Decls is
 
    -- Parse a declarative_part up to a terminator (begin, end, private, is, etc.)

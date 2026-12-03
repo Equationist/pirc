@@ -143,7 +143,7 @@ package body Pir_Emit is
 
    procedure End_Func
      (E     : in out Emitter;
-      Saved : in out Func_Buffer)
+      Saved : Func_Buffer)
    is
       Hdr    : constant String := To_String (E.Cur.Header);
       At_Pos : constant Natural := Ada.Strings.Fixed.Index (Hdr, "@");
@@ -235,15 +235,6 @@ package body Pir_Emit is
       Emit_Inst (E, Line);
       E.Cur.Terminated := True;
    end Emit_Term;
-
-   procedure Emit_Comment (E : in out Emitter; Text : String) is
-   begin
-      if E.Cur.In_Entry then
-         Append (E.Cur.Entry_Body, "    // " & Text & NL);
-      else
-         Append (E.Cur.Rest_Body, "    // " & Text & NL);
-      end if;
-   end Emit_Comment;
 
    function Is_Terminated (E : Emitter) return Boolean is
    begin

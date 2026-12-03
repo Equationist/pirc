@@ -3,7 +3,6 @@
 --
 -- ISO/IEC 15291:1999 (ASIS 2.0) Asis.Ids implementation.
 
-with Ada.Strings.Fixed;
 with Interfaces;
 with Asis.Errors;
 with Asis.Exceptions;
@@ -16,11 +15,6 @@ package body Asis.Ids is
    use Asis.Errors;
    use Asis.Exceptions;
    use Asis.Store;
-
-   function Trim_Img (S : String) return String is
-   begin
-      return Ada.Strings.Fixed.Trim (S, Ada.Strings.Both);
-   end Trim_Img;
 
    -- =========================================================================
    -- 21.2 Hash

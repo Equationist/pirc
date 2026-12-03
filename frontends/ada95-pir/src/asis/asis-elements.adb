@@ -3,7 +3,6 @@
 --
 -- ISO/IEC 15291:1999 (ASIS 2.0) Asis.Elements implementation.
 
-with Ada.Strings.Fixed;
 with Ada.Strings.Wide_Unbounded;
 with Interfaces;
 with A95_Ids;
@@ -38,11 +37,6 @@ package body Asis.Elements is
          Diagnosis => To_Wide (Msg));
       raise ASIS_Inappropriate_Context;
    end Raise_Inappropriate_Context;
-
-   function Trim_Img (S : String) return String is
-   begin
-      return Ada.Strings.Fixed.Trim (S, Ada.Strings.Both);
-   end Trim_Img;
 
    function Slice_To_Elems
      (Ctx             : Context_Id;

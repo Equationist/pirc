@@ -261,7 +261,18 @@ run_case "multi_w1_ctrl" \
     "$TDIR/multi/w1_ctrl.adb" \
     "$TDIR/multi/multi_w1_ctrl_main.adb"
 
+run_case "multi_w2_cw_rbr" \
+    "$TDIR/multi/w2_rbr_root.ads" \
+    "$TDIR/multi/w2_rbr_root.adb" \
+    "$TDIR/multi/w2_rbr_ext.ads" \
+    "$TDIR/multi/w2_rbr_ext.adb" \
+    "$TDIR/multi/w2_rbr_gproc.ads" \
+    "$TDIR/multi/w2_rbr_gproc.adb" \
+    "$TDIR/multi/w2_rbr_inst.ads" \
+    "$TDIR/multi/multi_w2_cw_rbr_main.adb"
+
 run_iso_case "strict_iso_w1" "$TDIR/strict_iso_w1.ada"
+run_iso_case "strict_iso_w2" "$TDIR/strict_iso_w2.ada"
 
 echo "=== [4/4] Ada 95 Negative Legality Tests ==="
 for f in "$TDIR"/neg/*.ada; do

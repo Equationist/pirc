@@ -53,6 +53,11 @@ package Ada95_Rt_Sys is
    TLS_CURRENT_TASK : constant := 1;
    TLS_FIN_HEAD     : constant := 3;
 
+   -- Global runtime mutex slots (ada_pir_get_rt_mutex)
+   RT_MTX_TAGS : constant := 0;
+   RT_MTX_IO   : constant := 1;
+   RT_MTX_CONC : constant := 2;
+
    -- PIR PAL imports
    function Pir_Os_Alloc (Size : Long_Integer) return Long_Integer;
    pragma Import (C, Pir_Os_Alloc, "__pir_os_alloc");
@@ -190,5 +195,14 @@ package Ada95_Rt_Sys is
 
    function Ada_Pir_Fptosi_I64 (X : Long_Float) return Long_Integer;
    pragma Import (C, Ada_Pir_Fptosi_I64, "ada_pir_fptosi_i64");
+
+   function Ada_F64_Round (X : Long_Float) return Long_Float;
+   pragma Import (C, Ada_F64_Round, "__ada_f64_round");
+
+   function Ada_Pir_Tls_Occ_Addr return Long_Integer;
+   pragma Import (C, Ada_Pir_Tls_Occ_Addr, "ada_pir_tls_occ_addr");
+
+   function Ada_Pir_Get_Rt_Mutex (Slot : Integer; Rec : Integer) return Long_Integer;
+   pragma Import (C, Ada_Pir_Get_Rt_Mutex, "ada_pir_get_rt_mutex");
 
 end Ada95_Rt_Sys;

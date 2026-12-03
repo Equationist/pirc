@@ -3,7 +3,6 @@
 --
 -- ISO/IEC 15291:1999 ASIS 2.0 implementation: Asis.Clauses.
 
-with A95_Ids;             use A95_Ids;
 with Asis.Store;          use Asis.Store;
 
 package body Asis.Clauses is
@@ -12,23 +11,6 @@ package body Asis.Clauses is
    -- Internal Helpers
    -- =========================================================================
 
-   function Fetch_Clause (E : Asis.Element; Query : Wide_String) return Node_Rec is
-      N : constant Node_Id := Elem_Node (E);
-   begin
-      if not Node_Valid (N) then
-         Raise_Inappropriate_Element (Query);
-      end if;
-
-      declare
-         Rec : constant Node_Rec := Get_Node (N);
-      begin
-         if Rec.Elem_Kind /= A_Clause then
-            Raise_Inappropriate_Element (Query);
-         end if;
-         return Rec;
-      end;
-   end Fetch_Clause;
-
    -- =========================================================================
    -- 19.1 function Clause_Names
    -- =========================================================================
@@ -36,7 +18,7 @@ package body Asis.Clauses is
    function Clause_Names (Clause : in Asis.Element)
                           return Asis.Name_List
    is
-      Rec : constant Node_Rec := Fetch_Clause (Clause, "Asis.Clauses.Clause_Names");
+      Rec : constant Node_Rec := Fetch_Node (Clause, A_Clause, "Asis.Clauses.Clause_Names");
    begin
       case Rec.Clause_Kind is
          when A_Use_Package_Clause | A_Use_Type_Clause | A_With_Clause =>
@@ -54,7 +36,7 @@ package body Asis.Clauses is
                                         return Asis.Name
    is
       Rec : constant Node_Rec :=
-        Fetch_Clause (Clause, "Asis.Clauses.Representation_Clause_Name");
+        Fetch_Node (Clause, A_Clause, "Asis.Clauses.Representation_Clause_Name");
    begin
       case Rec.Clause_Kind is
          when A_Representation_Clause | A_Component_Clause =>
@@ -73,7 +55,7 @@ package body Asis.Clauses is
                 return Asis.Expression
    is
       Rec : constant Node_Rec :=
-        Fetch_Clause (Clause, "Asis.Clauses.Representation_Clause_Expression");
+        Fetch_Node (Clause, A_Clause, "Asis.Clauses.Representation_Clause_Expression");
    begin
       if Rec.Clause_Kind /= A_Representation_Clause then
          Raise_Inappropriate_Element ("Asis.Clauses.Representation_Clause_Expression");
@@ -98,7 +80,7 @@ package body Asis.Clauses is
                                    return Asis.Expression
    is
       Rec : constant Node_Rec :=
-        Fetch_Clause (Clause, "Asis.Clauses.Mod_Clause_Expression");
+        Fetch_Node (Clause, A_Clause, "Asis.Clauses.Mod_Clause_Expression");
    begin
       if Rec.Clause_Kind /= A_Representation_Clause
         or else Rec.Rep_Clause_Kind /= A_Record_Representation_Clause
@@ -117,7 +99,7 @@ package body Asis.Clauses is
                                return Asis.Component_Clause_List
    is
       Rec : constant Node_Rec :=
-        Fetch_Clause (Clause, "Asis.Clauses.Component_Clauses");
+        Fetch_Node (Clause, A_Clause, "Asis.Clauses.Component_Clauses");
    begin
       if Rec.Clause_Kind /= A_Representation_Clause
         or else Rec.Rep_Clause_Kind /= A_Record_Representation_Clause
@@ -135,7 +117,7 @@ package body Asis.Clauses is
                                        return Asis.Expression
    is
       Rec : constant Node_Rec :=
-        Fetch_Clause (Clause, "Asis.Clauses.Component_Clause_Position");
+        Fetch_Node (Clause, A_Clause, "Asis.Clauses.Component_Clause_Position");
    begin
       if Rec.Clause_Kind /= A_Component_Clause then
          Raise_Inappropriate_Element ("Asis.Clauses.Component_Clause_Position");
@@ -151,7 +133,7 @@ package body Asis.Clauses is
                                     return Asis.Discrete_Range
    is
       Rec : constant Node_Rec :=
-        Fetch_Clause (Clause, "Asis.Clauses.Component_Clause_Range");
+        Fetch_Node (Clause, A_Clause, "Asis.Clauses.Component_Clause_Range");
    begin
       if Rec.Clause_Kind /= A_Component_Clause then
          Raise_Inappropriate_Element ("Asis.Clauses.Component_Clause_Range");

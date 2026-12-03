@@ -163,133 +163,6 @@ package body A95_Sem.Generics is
       return False;
    end Is_Enclosing_Generic;
 
-   function Resolve_Name_Candidates
-     (S         : Sem_Context;
-      Name_Node : Node_Id) return Node_Vecs.Vector
-   is
-      Empty : Node_Vecs.Vector;
-      Rec   : Node_Rec;
-   begin
-      if not Node_Valid (Name_Node) then
-         return Empty;
-      end if;
-      Rec := Get_Node (Name_Node);
-      if Rec.Elem_Kind /= An_Expression then
-         return Empty;
-      end if;
-
-      if Rec.Expr_Kind in An_Identifier | An_Operator_Symbol |
-                          A_Character_Literal | An_Enumeration_Literal |
-                          A_String_Literal
-      then
-         return Lookup_Direct (S, Rec.Name);
-      elsif Rec.Expr_Kind = A_Selected_Component
-        and then Node_Valid (Rec.C1)
-        and then Node_Valid (Rec.C2)
-      then
-         declare
-            Pref_Cands : constant Node_Vecs.Vector := Resolve_Name_Candidates (S, Rec.C1);
-            Owner      : Node_Id := Nil_Node_Id;
-            Raw_Pkg    : Node_Id := Nil_Node_Id;
-         begin
-            for PC of Pref_Cands loop
-               declare
-                  PD : constant Node_Id := Decl_Of_Def_Name (PC);
-               begin
-                  if Node_Valid (PD) then
-                     declare
-                        PR : constant Node_Rec := Get_Node (PD);
-                     begin
-                        if PR.Decl_Kind in
-                          A_Package_Declaration | A_Package_Body_Declaration |
-                          A_Generic_Package_Declaration
-                        then
-                           Owner   := PD;
-                           Raw_Pkg := PD;
-                           exit;
-                        elsif PR.Decl_Kind in
-                          A_Package_Renaming_Declaration | A_Package_Instantiation |
-                          A_Formal_Package_Declaration |
-                          A_Formal_Package_Declaration_With_Box
-                        then
-                           Raw_Pkg := PD;
-                           if Node_Valid (PR.Sem_Extra) then
-                              Owner := PR.Sem_Extra;
-                           elsif Node_Valid (PR.Sem_Decl) then
-                              Owner := PR.Sem_Decl;
-                           else
-                              Owner := PD;
-                           end if;
-                           exit;
-                        elsif PR.Decl_Kind in
-                          A_Single_Task_Declaration | A_Single_Protected_Declaration
-                        then
-                           -- RM 12.6(5): single task / protected object prefix for entry actual
-                           Owner := PD;
-                           exit;
-                        elsif PR.Decl_Kind in
-                          A_Variable_Declaration | A_Constant_Declaration |
-                          A_Parameter_Specification | An_Object_Renaming_Declaration |
-                          A_Formal_Object_Declaration | A_Component_Declaration
-                        then
-                           -- RM 12.6(5): task / protected object (or access to one) prefix
-                           declare
-                              Obj_T : Node_Id := PR.Sem_Type;
-                           begin
-                              if Node_Valid (Obj_T) and then Is_Access_To_Object (Obj_T) then
-                                 Obj_T := Designated_Type (Obj_T);
-                              end if;
-                              if Node_Valid (Obj_T)
-                                and then (Is_Task_Type (Obj_T) or else Is_Protected_Type (Obj_T))
-                              then
-                                 Owner := Full_Type_Decl (Obj_T);
-                                 exit;
-                              end if;
-                           end;
-                        end if;
-                     end;
-                  end if;
-               end;
-            end loop;
-
-            if Node_Valid (Owner) then
-               declare
-                  Sel_Nm   : constant Name_Id := Get_Node (Rec.C2).Name;
-                  Inc_Priv : constant Boolean := Can_See_Private_Part (S, Owner);
-                  Found    : Node_Vecs.Vector :=
-                    Lookup_Selected (S, Owner, Sel_Nm, Include_Priv => Inc_Priv);
-               begin
-                  -- Generic child of a generic parent: I_GP.Child looks up Child in GP
-                  if Found.Is_Empty and then Node_Valid (Raw_Pkg) then
-                     declare
-                        Unw : constant Node_Id := Unwind_Package_Renaming (Raw_Pkg);
-                     begin
-                        if Node_Valid (Unw)
-                          and then Get_Node (Unw).Decl_Kind = A_Package_Instantiation
-                          and then Node_Valid (Get_Node (Unw).C1)
-                        then
-                           declare
-                              Gen_Tmpl : constant Node_Id :=
-                                Unwind_Generic_Renaming
-                                  (Get_Node (Get_Node (Unw).C1).Sem_Decl);
-                           begin
-                              if Node_Valid (Gen_Tmpl) then
-                                 Found := Lookup_Selected
-                                   (S, Gen_Tmpl, Sel_Nm,
-                                    Include_Priv => Can_See_Private_Part (S, Gen_Tmpl));
-                              end if;
-                           end;
-                        end if;
-                     end;
-                  end if;
-                  return Found;
-               end;
-            end if;
-         end;
-      end if;
-      return Empty;
-   end Resolve_Name_Candidates;
-
    -- Substitute a type Node_Id through Formal_To_Actual map if it refers to an earlier formal type
    function Subst_Type
      (T          : Node_Id;
@@ -566,7 +439,10 @@ package body A95_Sem.Generics is
                               declare
                                  UN    : constant Node_Id := List_Item (CRec.L1, J);
                                  Cands : constant Node_Vecs.Vector :=
-                                   Resolve_Name_Candidates (S, UN);
+                                   Resolve_Name_Candidates
+                                     (S, UN,
+                                      Allow_String_Op       => True,
+                                      Allow_Enclosing_Scope => False);
                               begin
                                  for C of Cands loop
                                     declare
@@ -593,7 +469,10 @@ package body A95_Sem.Generics is
                               declare
                                  TN    : constant Node_Id := List_Item (CRec.L1, J);
                                  Cands : constant Node_Vecs.Vector :=
-                                   Resolve_Name_Candidates (S, TN);
+                                   Resolve_Name_Candidates
+                                     (S, TN,
+                                      Allow_String_Op       => True,
+                                      Allow_Enclosing_Scope => False);
                               begin
                                  for C of Cands loop
                                     declare
@@ -898,7 +777,8 @@ package body A95_Sem.Generics is
                            Pkg   : Node_Id := Nil_Node_Id;
                         begin
                            if Node_Valid (Nm) then
-                              Cands := Resolve_Name_Candidates (S, Nm);
+                              Cands := Resolve_Name_Candidates
+                                (S, Nm, Allow_String_Op => True, Allow_Enclosing_Scope => False);
                               for C of Cands loop
                                  declare
                                     CD : constant Node_Id :=
@@ -933,7 +813,8 @@ package body A95_Sem.Generics is
                            TD    : Node_Id := Nil_Node_Id;
                         begin
                            if Node_Valid (Mark) then
-                              Cands := Resolve_Name_Candidates (S, Mark);
+                              Cands := Resolve_Name_Candidates
+                                (S, Mark, Allow_String_Op => True, Allow_Enclosing_Scope => False);
                               for C of Cands loop
                                  declare
                                     CD : constant Node_Id := Decl_Of_Def_Name (C);
@@ -1251,42 +1132,12 @@ package body A95_Sem.Generics is
                                       Subst_Formal_Param_T (Designated_Type (PT));
                                  begin
                                     if Node_Valid (Desig) then
+                                       PT := Make_Anon_Access_Type (S, FR.Unit, FR.Span, Desig);
                                        declare
-                                          Anon_T : constant Node_Id :=
-                                            New_Node (FR.Unit, A_Declaration, FR.Span);
-                                          ATR    : Node_Rec := Get_Node (Anon_T);
-                                          ATD    : constant Node_Id :=
-                                            New_Node (FR.Unit, A_Definition, FR.Span);
-                                          ATDR   : Node_Rec := Get_Node (ATD);
-                                          SI     : constant Node_Id :=
-                                            New_Node (FR.Unit, A_Definition, FR.Span);
-                                          SIR    : Node_Rec := Get_Node (SI);
+                                          ATR : Node_Rec := Get_Node (PT);
                                        begin
-                                          SIR.Def_Kind             := A_Subtype_Indication;
-                                          SIR.Sem_Type             := Desig;
-                                          SIR.Parent               := ATD;
-                                          SIR.Is_Part_Of_Implicit  := True;
-                                          Set_Node (SI, SIR);
-
-                                          ATDR.Def_Kind            := A_Type_Definition;
-                                          ATDR.Type_Kind           := An_Access_Type_Definition;
-                                          ATDR.Access_Type_Kind    := An_Access_To_Variable;
-                                          ATDR.C1                  := SI;
-                                          ATDR.Parent              := Anon_T;
-                                          ATDR.Sem_Type            := Desig;
-                                          ATDR.Is_Part_Of_Implicit := True;
-                                          Set_Node (ATD, ATDR);
-
-                                          ATR.Decl_Kind            := An_Ordinary_Type_Declaration;
-                                          ATR.Parent               := NP;
-                                          ATR.C2                   := ATD;
-                                          ATR.Sem_Type             := Anon_T;
-                                          ATR.Sem_Base_Type        := Anon_T;
-                                          ATR.Sem_Root_Type        := Anon_T;
-                                          ATR.Is_All               := True;
-                                          ATR.Is_Part_Of_Implicit  := True;
-                                          Set_Node (Anon_T, ATR);
-                                          PT := Anon_T;
+                                          ATR.Parent := NP;
+                                          Set_Node (PT, ATR);
                                        end;
                                     end if;
                                  end;
@@ -1488,52 +1339,36 @@ package body A95_Sem.Generics is
          Sp    : constant Source_Span := Get_Node (Base_Act).Span;
          Op_D  : constant Node_Id := New_Node (U, A_Declaration, Sp);
          Op_N  : constant Node_Id := New_Node (U, A_Defining_Name, Sp);
-         P1    : constant Node_Id := New_Node (U, A_Declaration, Sp);
-         P1_N  : constant Node_Id := New_Node (U, A_Defining_Name, Sp);
-         P2    : constant Node_Id := New_Node (U, A_Declaration, Sp);
-         P2_N  : constant Node_Id := New_Node (U, A_Defining_Name, Sp);
          PList : Node_Vecs.Vector;
          ODR   : Node_Rec := Get_Node (Op_D);
          ONR   : Node_Rec := Get_Node (Op_N);
-         P1R   : Node_Rec := Get_Node (P1);
-         P1NR  : Node_Rec := Get_Node (P1_N);
-         P2R   : Node_Rec := Get_Node (P2);
-         P2NR  : Node_Rec := Get_Node (P2_N);
+
+         function Make_Param (P_Name : String) return Node_Id is
+            P   : constant Node_Id := New_Node (U, A_Declaration, Sp);
+            PN  : constant Node_Id := New_Node (U, A_Defining_Name, Sp);
+            PR  : Node_Rec := Get_Node (P);
+            PNR : Node_Rec := Get_Node (PN);
+         begin
+            PNR.Def_Name_Kind       := A_Defining_Identifier;
+            PNR.Name                := Intern (P_Name);
+            PNR.Parent              := P;
+            PNR.Sem_Decl            := P;
+            PNR.Sem_Type            := Base_Act;
+            PNR.Is_Part_Of_Implicit := True;
+            Set_Node (PN, PNR);
+
+            PR.Decl_Kind           := A_Parameter_Specification;
+            PR.Mode_Kind           := A_Default_In_Mode;
+            PR.Parent              := Op_D;
+            PR.L1                  := Make_List_1 (PN, Parent => P);
+            PR.Sem_Type            := Base_Act;
+            PR.Is_Part_Of_Implicit := True;
+            Set_Node (P, PR);
+            return P;
+         end Make_Param;
       begin
-         P1NR.Def_Name_Kind       := A_Defining_Identifier;
-         P1NR.Name                := Intern ("Left");
-         P1NR.Parent              := P1;
-         P1NR.Sem_Decl            := P1;
-         P1NR.Sem_Type            := Base_Act;
-         P1NR.Is_Part_Of_Implicit := True;
-         Set_Node (P1_N, P1NR);
-
-         P1R.Decl_Kind           := A_Parameter_Specification;
-         P1R.Mode_Kind           := A_Default_In_Mode;
-         P1R.Parent              := Op_D;
-         P1R.L1                  := Make_List_1 (P1_N, Parent => P1);
-         P1R.Sem_Type            := Base_Act;
-         P1R.Is_Part_Of_Implicit := True;
-         Set_Node (P1, P1R);
-
-         P2NR.Def_Name_Kind       := A_Defining_Identifier;
-         P2NR.Name                := Intern ("Right");
-         P2NR.Parent              := P2;
-         P2NR.Sem_Decl            := P2;
-         P2NR.Sem_Type            := Base_Act;
-         P2NR.Is_Part_Of_Implicit := True;
-         Set_Node (P2_N, P2NR);
-
-         P2R.Decl_Kind           := A_Parameter_Specification;
-         P2R.Mode_Kind           := A_Default_In_Mode;
-         P2R.Parent              := Op_D;
-         P2R.L1                  := Make_List_1 (P2_N, Parent => P2);
-         P2R.Sem_Type            := Base_Act;
-         P2R.Is_Part_Of_Implicit := True;
-         Set_Node (P2, P2R);
-
-         PList.Append (P1);
-         PList.Append (P2);
+         PList.Append (Make_Param ("Left"));
+         PList.Append (Make_Param ("Right"));
 
          ONR.Def_Name_Kind        := A_Defining_Operator_Symbol;
          ONR.Op_Kind              := Op_K;
@@ -1834,6 +1669,65 @@ package body A95_Sem.Generics is
       return True;
    end Subp_Matches_Formal;
 
+   -- RM 12.6(6), 8.6(25): Resolve formal subprogram candidates using type
+   -- conformance for overload resolution and mode conformance as legality check.
+   procedure Resolve_Formal_Subp_Cands
+     (S           : Sem_Context;
+      FD          : Node_Id;
+      Cands       : Node_Vecs.Vector;
+      Actual_Map  : Node_Node_Maps.Map;
+      Target_Subp : out Node_Id;
+      Win_Cand    : out Node_Id;
+      Match_Cnt   : out Natural)
+   is
+      Type_Cnt : Natural := 0;
+      First_TC : Node_Id := Nil_Node_Id;
+   begin
+      Target_Subp := Nil_Node_Id;
+      Win_Cand    := Nil_Node_Id;
+      Match_Cnt   := 0;
+
+      for C of Cands loop
+         declare
+            CD : constant Node_Id := Decl_Of_Def_Name (C);
+         begin
+            if Node_Valid (CD)
+              and then Subp_Matches_Formal (S, FD, CD, Actual_Map, Check_Mode => False)
+            then
+               if CD /= First_TC
+                 and then (not Node_Valid (First_TC)
+                           or else (Get_Node (CD).Sem_Decl /= First_TC
+                                    and then Get_Node (First_TC).Sem_Decl /= CD))
+               then
+                  Type_Cnt := Type_Cnt + 1;
+                  if Type_Cnt = 1 then
+                     First_TC := CD;
+                  end if;
+               end if;
+            end if;
+            if Node_Valid (CD)
+              and then Subp_Matches_Formal (S, FD, CD, Actual_Map)
+            then
+               if CD /= Target_Subp
+                 and then (not Node_Valid (Target_Subp)
+                           or else (Get_Node (CD).Sem_Decl /= Target_Subp
+                                    and then Get_Node (Target_Subp).Sem_Decl /= CD))
+               then
+                  Match_Cnt := Match_Cnt + 1;
+                  if Match_Cnt = 1 then
+                     Target_Subp := CD;
+                     Win_Cand    := C;
+                  end if;
+               end if;
+            end if;
+         end;
+      end loop;
+
+      if Type_Cnt > 1 then
+         Match_Cnt := Type_Cnt;
+      end if;
+   end Resolve_Formal_Subp_Cands;
+
    -- RM 12.6(4,10): Validate an attribute reference (e.g. T'Succ, T'Image, T'Read)
    -- as a formal subprogram actual or explicit name default.
    function Attr_Subp_Matches_Formal
@@ -1846,7 +1740,6 @@ package body A95_Sem.Generics is
    is
       FR    : constant Node_Rec := Get_Node (Formal_D);
       AR    : constant Node_Rec := Get_Node (Attr_Node);
-      AK    : constant Attribute_Kinds := AR.Attr_Kind;
       Is_Fn : constant Boolean := (FR.Decl_Kind = A_Formal_Function_Declaration);
       F_Ps  : constant Param_Info_Vecs.Vector :=
         Param_Infos_Of_Slice (FR.L2, Actual_Map, Apply_Sub => Apply_Sub);
@@ -1855,6 +1748,7 @@ package body A95_Sem.Generics is
            (if Apply_Sub then Subst_Type (FR.Sem_Type, Actual_Map) else FR.Sem_Type)
          else Nil_Node_Id);
       Pfx_T : Node_Id := Nil_Node_Id;
+      Profs : Profile_Param_Vecs.Vector;
    begin
       Out_Pfx_T := Nil_Node_Id;
       if AR.Elem_Kind /= An_Expression or else AR.Expr_Kind /= An_Attribute_Reference then
@@ -1874,82 +1768,738 @@ package body A95_Sem.Generics is
       end if;
       Out_Pfx_T := Pfx_T;
 
-      if Is_Fn then
-         case AK is
-            when A_Succ_Attribute | A_Pred_Attribute
-               | A_Floor_Attribute | A_Ceiling_Attribute
-               | A_Rounding_Attribute | A_Truncation_Attribute
-               | A_Machine_Attribute | A_Model_Attribute
-            =>
-               return Natural (F_Ps.Length) = 1
-                 and then F_Ps (1).Mode = An_In_Mode
-                 and then Types_Match (S, Pfx_T, F_Ps (1).P_Type)
-                 and then Types_Match (S, Pfx_T, F_Ret);
-            when A_Min_Attribute | A_Max_Attribute
-               | A_Remainder_Attribute | An_Adjacent_Attribute
-               | A_Copy_Sign_Attribute
-            =>
-               return Natural (F_Ps.Length) = 2
-                 and then F_Ps (1).Mode = An_In_Mode
-                 and then F_Ps (2).Mode = An_In_Mode
-                 and then Types_Match (S, Pfx_T, F_Ps (1).P_Type)
-                 and then Types_Match (S, Pfx_T, F_Ps (2).P_Type)
-                 and then Types_Match (S, Pfx_T, F_Ret);
-            when An_Image_Attribute =>
-               return Natural (F_Ps.Length) = 1
-                 and then F_Ps (1).Mode = An_In_Mode
-                 and then Types_Match (S, Pfx_T, F_Ps (1).P_Type)
-                 and then Base_Type_Decl (F_Ret) = S.Std.String_Decl;
-            when A_Wide_Image_Attribute =>
-               return Natural (F_Ps.Length) = 1
-                 and then F_Ps (1).Mode = An_In_Mode
-                 and then Types_Match (S, Pfx_T, F_Ps (1).P_Type)
-                 and then Base_Type_Decl (F_Ret) = S.Std.Wide_String_Decl;
-            when A_Value_Attribute =>
-               return Natural (F_Ps.Length) = 1
-                 and then F_Ps (1).Mode = An_In_Mode
-                 and then Base_Type_Decl (F_Ps (1).P_Type) = S.Std.String_Decl
-                 and then Types_Match (S, Pfx_T, F_Ret);
-            when A_Wide_Value_Attribute =>
-               return Natural (F_Ps.Length) = 1
-                 and then F_Ps (1).Mode = An_In_Mode
-                 and then Base_Type_Decl (F_Ps (1).P_Type) = S.Std.Wide_String_Decl
-                 and then Types_Match (S, Pfx_T, F_Ret);
-            when A_Pos_Attribute =>
-               return Natural (F_Ps.Length) = 1
-                 and then F_Ps (1).Mode = An_In_Mode
-                 and then Types_Match (S, Pfx_T, F_Ps (1).P_Type)
-                 and then (Is_Integer (F_Ret) or else Is_Universal_Int (S, F_Ret));
-            when A_Val_Attribute =>
-               return Natural (F_Ps.Length) = 1
-                 and then F_Ps (1).Mode = An_In_Mode
-                 and then (Is_Integer (F_Ps (1).P_Type)
-                           or else Is_Universal_Int (S, F_Ps (1).P_Type))
-                 and then Types_Match (S, Pfx_T, F_Ret);
-            when An_Input_Attribute =>
-               return Natural (F_Ps.Length) = 1
-                 and then F_Ps (1).Is_Acc
-                 and then Types_Match (S, Pfx_T, F_Ret);
-            when others =>
-               return False;
-         end case;
-      else
-         case AK is
-            when A_Read_Attribute =>
-               return Natural (F_Ps.Length) = 2
-                 and then F_Ps (1).Is_Acc
-                 and then F_Ps (2).Mode = An_Out_Mode
-                 and then Types_Match (S, Pfx_T, F_Ps (2).P_Type);
-            when A_Write_Attribute | An_Output_Attribute =>
-               return Natural (F_Ps.Length) = 2
-                 and then F_Ps (1).Is_Acc
-                 and then F_Ps (2).Mode = An_In_Mode
-                 and then Types_Match (S, Pfx_T, F_Ps (2).P_Type);
-            when others =>
-               return False;
-         end case;
-      end if;
+      for PI of F_Ps loop
+         Profs.Append
+           ((Param_Type => PI.P_Type,
+             Mode       => PI.Mode,
+             Is_Access  => PI.Is_Acc));
+      end loop;
+
+      return Attr_Profile_Conforms
+        (S        => S,
+         Attr_K   => AR.Attr_Kind,
+         Pfx_T    => Pfx_T,
+         Is_Func  => Is_Fn,
+         Params   => Profs,
+         Ret_T    => F_Ret,
+         Req_Conf => Conf_Mode);
    end Attr_Subp_Matches_Formal;
+
+   -- RM 12.7(5-8, 10): Resolve & validate an actual package for a generic formal
+   -- package (used both in generic instantiations and nested formal package specs).
+   procedure Resolve_And_Validate_Formal_Pkg_Actual
+     (S          : in out Sem_Context;
+      FD         : Node_Id;
+      FN         : Node_Id;
+      Act        : Node_Id;
+      Actual_Map : in out Node_Node_Maps.Map;
+      Act_Pkg    : out Node_Id)
+   is
+      FR    : constant Node_Rec := Get_Node (FD);
+      Cands : constant Node_Vecs.Vector :=
+        Resolve_Name_Candidates
+          (S, Act, Allow_String_Op => True, Allow_Enclosing_Scope => False);
+   begin
+      Act_Pkg := Nil_Node_Id;
+
+      for C of Cands loop
+         declare
+            CD : constant Node_Id := Unwind_Package_Renaming (Decl_Of_Def_Name (C));
+         begin
+            if Node_Valid (CD)
+              and then Get_Node (CD).Decl_Kind in
+                A_Package_Instantiation |
+                A_Formal_Package_Declaration |
+                A_Formal_Package_Declaration_With_Box
+            then
+               Act_Pkg := CD;
+               declare
+                  AR : Node_Rec := Get_Node (Act);
+               begin
+                  AR.Sem_Def  := C;
+                  AR.Sem_Decl := CD;
+                  Set_Node (Act, AR);
+               end;
+               exit;
+            end if;
+         end;
+      end loop;
+
+      if not Node_Valid (Act_Pkg) then
+         Sem_Error
+           (S, Act,
+            "actual for formal package must be an instance of the expected generic package (RM 12.7)");
+         return;
+      end if;
+
+      -- Verify actual is an instance of the same generic template
+      declare
+         Want_Gen : constant Node_Id := FR.Sem_Decl;
+         Act_Gen  : Node_Id := Nil_Node_Id;
+      begin
+         if Node_Valid (Get_Node (Act_Pkg).C1) then
+            Act_Gen := Unwind_Generic_Renaming
+              (Get_Node (Get_Node (Act_Pkg).C1).Sem_Decl);
+         end if;
+         if Node_Valid (Want_Gen) and then Node_Valid (Act_Gen)
+           and then Act_Gen /= Want_Gen
+         then
+            Sem_Error
+              (S, Act,
+               "actual package is not an instance of the required generic package (RM 12.7(5))");
+         elsif FR.Decl_Kind = A_Formal_Package_Declaration
+           and then Get_Node (Act_Pkg).Decl_Kind = A_Formal_Package_Declaration_With_Box
+           and then Node_Valid (Want_Gen)
+           and then List_Length (Get_Node (Want_Gen).L5) > 0
+         then
+            Sem_Error
+              (S, Act,
+               "formal package with (<>) cannot match formal package with explicit actuals (RM 12.7(6))");
+         elsif FR.Decl_Kind = A_Formal_Package_Declaration
+           and then Node_Valid (Want_Gen)
+           and then Has_Sem (Act_Pkg)
+         then
+            -- RM 12.7(6-8): Verify all formal package actuals (explicit AND
+            -- defaulted!) match Act_Pkg's Inst_Actuals.
+            declare
+               AP_Info  : constant Sem_Info_Rec := Get_Sem (S, Act_Pkg);
+               FP_Info  : constant Sem_Info_Rec := Get_Sem (S, FD);
+               GP_Names : Node_Vecs.Vector;
+               GP_Decls : Node_Vecs.Vector;
+
+               function Unwind_Entity_Decl (N : Node_Id) return Node_Id is
+                  Cur : Node_Id := N;
+               begin
+                  for Step in 1 .. 16 loop
+                     exit when not Node_Valid (Cur);
+                     declare
+                        CR : constant Node_Rec := Get_Node (Cur);
+                     begin
+                        if CR.Elem_Kind = An_Expression then
+                           if Node_Valid (CR.Sem_Decl) then
+                              Cur := CR.Sem_Decl;
+                           elsif Node_Valid (CR.Sem_Def) then
+                              Cur := Decl_Of_Def_Name (CR.Sem_Def);
+                           else
+                              return Nil_Node_Id;
+                           end if;
+                        elsif CR.Elem_Kind = A_Declaration
+                          and then CR.Decl_Kind in
+                            An_Object_Renaming_Declaration
+                            | A_Procedure_Renaming_Declaration
+                            | A_Function_Renaming_Declaration
+                            | A_Package_Renaming_Declaration
+                          and then Node_Valid (CR.C2)
+                        then
+                           Cur := CR.C2;
+                        else
+                           return Cur;
+                        end if;
+                     end;
+                  end loop;
+                  return Cur;
+               end Unwind_Entity_Decl;
+
+               function Same_Entity_Or_Inst (A, B : Node_Id) return Boolean is
+               begin
+                  return Node_Valid (A) and then Node_Valid (B)
+                    and then (A = B
+                              or else (Get_Node (B).Is_Part_Of_Instance
+                                       and then Get_Node (B).Sem_Inst_From = A)
+                              or else (Get_Node (A).Is_Part_Of_Instance
+                                       and then Get_Node (A).Sem_Inst_From = B));
+               end Same_Entity_Or_Inst;
+
+               -- Distinguish formal type aliases from distinct (<>) formal packages
+               -- that instantiate the same generic template (RM 12.7(6)).
+               function Box_Formal_Type_Alias (T : Node_Id) return Node_Id is
+                  Cur : Node_Id := T;
+               begin
+                  for Step in 1 .. 32 loop
+                     exit when not Node_Valid (Cur);
+                     declare
+                        CR : constant Node_Rec := Get_Node (Cur);
+                     begin
+                        if CR.Decl_Kind = A_Subtype_Declaration then
+                           if CR.Is_Part_Of_Instance
+                             and then Node_Valid (CR.Sem_Inst_From)
+                             and then CR.Sem_Type = CR.Sem_Inst_From
+                           then
+                              return Cur;
+                           end if;
+                           if Node_Valid (CR.C2)
+                             and then Get_Node (CR.C2).Def_Kind = A_Subtype_Indication
+                             and then Node_Valid (Get_Node (CR.C2).C2)
+                           then
+                              return Nil_Node_Id;
+                           end if;
+                           exit when not Node_Valid (CR.Sem_Type) or else CR.Sem_Type = Cur;
+                           Cur := CR.Sem_Type;
+                        else
+                           exit;
+                        end if;
+                     end;
+                  end loop;
+                  return Nil_Node_Id;
+               end Box_Formal_Type_Alias;
+            begin
+               Collect_Formal_Params (Get_Node (Want_Gen).L5, GP_Names, GP_Decls);
+               declare
+                  Num_GP   : constant Natural := Natural (GP_Names.Length);
+                  Expl_Act : Node_Id_Array (1 .. Num_GP) := (others => Nil_Node_Id);
+                  Has_Expl : Boolean_Array (1 .. Num_GP) := (others => False);
+                  Pos_AI   : Natural := 0;
+               begin
+                  for AI in 1 .. List_Length (FR.L2) loop
+                     declare
+                        FA  : constant Node_Id  := List_Item (FR.L2, AI);
+                        FAR : constant Node_Rec := Get_Node (FA);
+                     begin
+                        if not Node_Valid (FAR.C1) then
+                           Pos_AI := Pos_AI + 1;
+                           if Pos_AI <= Num_GP then
+                              Expl_Act (Pos_AI) := FAR.C2;
+                              Has_Expl (Pos_AI) := True;
+                           end if;
+                        else
+                           for GI in 1 .. Num_GP loop
+                              if Same_Name
+                                (Simple_Name (GP_Names (GI)), Simple_Name (FAR.C1))
+                              then
+                                 Expl_Act (GI) := FAR.C2;
+                                 Has_Expl (GI) := True;
+                                 exit;
+                              end if;
+                           end loop;
+                        end if;
+                     end;
+                  end loop;
+
+                  for GI in 1 .. Num_GP loop
+                     declare
+                        GP_N     : constant Node_Id := GP_Names (GI);
+                        FP_F     : constant Node_Id := GP_Decls (GI);
+                        FP_FK    : constant Declaration_Kinds := Get_Node (FP_F).Decl_Kind;
+                        Act_Key  : constant Node_Id :=
+                          (if AP_Info.Inst_Actuals.Contains (GP_N) then GP_N
+                           elsif AP_Info.Inst_Actuals.Contains (FP_F) then FP_F
+                           else Nil_Node_Id);
+                        FP_Act_N : Node_Id :=
+                          (if Has_Expl (GI) then Expl_Act (GI)
+                           elsif FP_Info.Inst_Actuals.Contains (GP_N)
+                           then FP_Info.Inst_Actuals.Element (GP_N)
+                           elsif FP_Info.Inst_Actuals.Contains (FP_F)
+                           then FP_Info.Inst_Actuals.Element (FP_F)
+                           else Nil_Node_Id);
+                     begin
+                        if Node_Valid (Act_Key) then
+                           if FP_FK = A_Formal_Type_Declaration
+                             and then Node_Valid (FP_Act_N)
+                           then
+                              declare
+                                 Raw_Exp : constant Node_Id :=
+                                   (if Get_Node (FP_Act_N).Elem_Kind = A_Declaration
+                                    then FP_Act_N
+                                    elsif Node_Valid (Get_Node (FP_Act_N).Sem_Type)
+                                    then Get_Node (FP_Act_N).Sem_Type
+                                    elsif Node_Valid (Get_Node (FP_Act_N).Sem_Decl)
+                                    then Get_Node (FP_Act_N).Sem_Decl
+                                    else Resolve_Subtype_Mark (S, FP_Act_N));
+                                 Exp_T   : constant Node_Id :=
+                                   Subst_Type (Raw_Exp, Actual_Map);
+                                 Got_T   : constant Node_Id :=
+                                   AP_Info.Inst_Actuals.Element (Act_Key);
+                                 Exp_Box : constant Node_Id := Box_Formal_Type_Alias (Exp_T);
+                                 Got_Box : constant Node_Id := Box_Formal_Type_Alias (Got_T);
+                              begin
+                                 if Node_Valid (Exp_T) and then Node_Valid (Got_T)
+                                   and then (((Node_Valid (Exp_Box) or else Node_Valid (Got_Box))
+                                              and then Exp_Box /= Got_Box)
+                                             or else not Subtypes_Statically_Match
+                                               (S, Exp_T, Got_T))
+                                 then
+                                    Sem_Error
+                                      (S, Act,
+                                       "formal package actual type does not statically match instance actual (RM 12.7(6))");
+                                 end if;
+                              end;
+                           elsif FP_FK = A_Formal_Object_Declaration then
+                              if not Node_Valid (FP_Act_N)
+                                and then Node_Valid (Get_Node (FP_F).C2)
+                              then
+                                 FP_Act_N := Get_Node (FP_F).C2;
+                              end if;
+                              if Node_Valid (FP_Act_N) then
+                                 declare
+                                    FP_Act   : Node_Id := FP_Act_N;
+                                    Inst_Act : constant Node_Id :=
+                                      AP_Info.Inst_Actuals.Element (Act_Key);
+                                    Raw_D    : constant Node_Id := Unwind_Entity_Decl (FP_Act);
+                                 begin
+                                    if Node_Valid (Raw_D) and then Actual_Map.Contains (Raw_D) then
+                                       FP_Act := Actual_Map.Element (Raw_D);
+                                    end if;
+                                    if Get_Node (FP_F).Mode_Kind = An_In_Out_Mode then
+                                       if not Same_Entity_Or_Inst
+                                         (Unwind_Entity_Decl (FP_Act),
+                                          Unwind_Entity_Decl (Inst_Act))
+                                       then
+                                          Sem_Error
+                                            (S, Act,
+                                             "formal package 'in out' actual object does not match instance actual (RM 12.7(6))");
+                                       end if;
+                                    else
+                                       declare
+                                          V1      : constant Static_Val := Eval_Static (S, FP_Act);
+                                          V2      : constant Static_Val := Eval_Static (S, Inst_Act);
+                                          Matched : Boolean := False;
+                                       begin
+                                          if V1.Kind = SV_Null or else V2.Kind = SV_Null then
+                                             Matched :=
+                                               (V1.Kind = SV_Null and then V2.Kind = SV_Null);
+                                          elsif V1.Kind /= SV_None or else V2.Kind /= SV_None then
+                                             Matched := Static_Vals_Equal (V1, V2);
+                                          else
+                                             Matched := Same_Entity_Or_Inst
+                                               (Unwind_Entity_Decl (FP_Act),
+                                                Unwind_Entity_Decl (Inst_Act));
+                                          end if;
+                                          if not Matched then
+                                             Sem_Error
+                                               (S, Act,
+                                                "formal package 'in' actual expression does not match instance actual (RM 12.7(6-8))");
+                                          end if;
+                                       end;
+                                    end if;
+                                 end;
+                              end if;
+                           elsif FP_FK in
+                             A_Formal_Procedure_Declaration | A_Formal_Function_Declaration
+                           then
+                              if Node_Valid (FP_Act_N) then
+                                 declare
+                                    FP_S     : Node_Id := Unwind_Entity_Decl (FP_Act_N);
+                                    Inst_S   : constant Node_Id :=
+                                      Unwind_Entity_Decl (AP_Info.Inst_Actuals.Element (Act_Key));
+                                    FP_S_Par : Node_Id := Nil_Node_Id;
+                                 begin
+                                    if Node_Valid (FP_S) and then Actual_Map.Contains (FP_S) then
+                                       FP_S := Unwind_Entity_Decl (Actual_Map.Element (FP_S));
+                                    end if;
+                                    -- Skip rejecting if defaulted FP_S is an
+                                    -- unsubstituted op of Want_Gen's own formal type.
+                                    if Node_Valid (FP_S) then
+                                       FP_S_Par := Get_Node (FP_S).Parent;
+                                       if Node_Valid (FP_S_Par)
+                                         and then Get_Node (FP_S_Par).Elem_Kind = A_Definition
+                                       then
+                                          FP_S_Par := Get_Node (FP_S_Par).Parent;
+                                       end if;
+                                    end if;
+                                    if Node_Valid (FP_S) and then Node_Valid (Inst_S)
+                                      and then not (not Has_Expl (GI)
+                                                    and then Node_Valid (FP_S_Par)
+                                                    and then Get_Node (FP_S_Par).Decl_Kind =
+                                                      A_Formal_Type_Declaration)
+                                      and then not Same_Entity_Or_Inst (FP_S, Inst_S)
+                                    then
+                                       Sem_Error
+                                         (S, Act,
+                                          "formal package actual subprogram does not match instance actual (RM 12.7(6))");
+                                    end if;
+                                 end;
+                              end if;
+                           elsif FP_FK in
+                             A_Formal_Package_Declaration | A_Formal_Package_Declaration_With_Box
+                           then
+                              if Node_Valid (FP_Act_N) then
+                                 declare
+                                    FP_P   : Node_Id := Unwind_Entity_Decl (FP_Act_N);
+                                    Inst_P : constant Node_Id :=
+                                      Unwind_Entity_Decl (AP_Info.Inst_Actuals.Element (Act_Key));
+                                 begin
+                                    if Node_Valid (FP_P) and then Actual_Map.Contains (FP_P) then
+                                       FP_P := Unwind_Entity_Decl (Actual_Map.Element (FP_P));
+                                    end if;
+                                    if Node_Valid (FP_P) and then Node_Valid (Inst_P)
+                                      and then not Same_Entity_Or_Inst (FP_P, Inst_P)
+                                    then
+                                       Sem_Error
+                                         (S, Act,
+                                          "formal package actual package does not match instance actual (RM 12.7(6))");
+                                    end if;
+                                 end;
+                              end if;
+                           end if;
+                        end if;
+                     end;
+                  end loop;
+               end;
+            end;
+         end if;
+      end;
+
+      Actual_Map.Include (FD, Act_Pkg);
+      Actual_Map.Include (FN, Act_Pkg);
+      -- Merge formal package instance actuals so subsequent formals
+      -- referencing H.Elem substitute to Act_Elem (RM 12.7(10)).
+      if Has_Sem (Act_Pkg) then
+         declare
+            Act_Info : constant Sem_Info_Rec := Get_Sem (S, Act_Pkg);
+         begin
+            -- Also bind FD's own formal aliases directly so multiple formal packages
+            -- of the same generic template do not clobber each other's substitutions.
+            if Has_Sem (FD) then
+               for FDef of Get_Sem (S, FD).Formal_Alias_Defs loop
+                  declare
+                     FDecl : constant Node_Id := Decl_Of_Def_Name (FDef);
+                     Orig  : constant Node_Id :=
+                       (if Node_Valid (FDecl) then Get_Node (FDecl).Sem_Inst_From
+                        else Nil_Node_Id);
+                  begin
+                     if Node_Valid (Orig) and then Act_Info.Inst_Actuals.Contains (Orig) then
+                        Actual_Map.Include (FDecl, Act_Info.Inst_Actuals.Element (Orig));
+                        Actual_Map.Include (FDef, Act_Info.Inst_Actuals.Element (Orig));
+                     end if;
+                  end;
+               end loop;
+            end if;
+            Merge_Actual_Map (Actual_Map, Act_Info.Inst_Actuals);
+         end;
+      end if;
+   end Resolve_And_Validate_Formal_Pkg_Actual;
+
+   -- Create formal-to-actual alias declarations in the active SK_Generic scope
+   -- (shared by Instantiate_Formal_Package_Spec and Analyze_Generic_Instantiation).
+   procedure Bind_Formal_Aliases
+     (S                 : in out Sem_Context;
+      Owner_Decl        : Node_Id;
+      Formal_Names      : Node_Vecs.Vector;
+      Formal_Decls      : Node_Vecs.Vector;
+      Has_Actual        : Boolean_Array;
+      Resolved_Act      : Node_Id_Array;
+      Act_Expr_N        : Node_Id_Array;
+      Actual_Map        : in out Node_Node_Maps.Map;
+      Formal_Alias_Defs : out Node_Vecs.Vector;
+      Formal_Objs       : out Node_Vecs.Vector;
+      Is_Full_Inst      : Boolean)
+   is
+      ORec      : constant Node_Rec := Get_Node (Owner_Decl);
+      Is_Box_FP : constant Boolean :=
+        (not Is_Full_Inst) and then ORec.Decl_Kind = A_Formal_Package_Declaration_With_Box;
+   begin
+      Formal_Alias_Defs.Clear;
+      Formal_Objs.Clear;
+
+      for K in 1 .. Natural (Formal_Names.Length) loop
+         declare
+            FD    : constant Node_Id  := Formal_Decls (K);
+            FN    : constant Node_Id  := Formal_Names (K);
+            FR    : constant Node_Rec := Get_Node (FD);
+            Act_D : constant Node_Id  := Resolved_Act (K);
+            Alias : constant Node_Id  := New_Node (ORec.Unit, A_Declaration, ORec.Span);
+            ADef  : constant Node_Id  := New_Node (ORec.Unit, A_Defining_Name, ORec.Span);
+            AR    : Node_Rec := Get_Node (Alias);
+            ADR   : Node_Rec := Get_Node (ADef);
+         begin
+            ADR.Def_Name_Kind       := Get_Node (FN).Def_Name_Kind;
+            ADR.Op_Kind             := Get_Node (FN).Op_Kind;
+            ADR.Name                := Simple_Name (FN);
+            ADR.Parent              := Alias;
+            ADR.Sem_Decl            := Alias;
+            ADR.Is_Part_Of_Implicit := True;
+            ADR.Is_Part_Of_Instance := True;
+            ADR.Sem_Inst_From       := FN;
+
+            AR.Parent               := Owner_Decl;
+            AR.L1                   := Make_List_1 (ADef, Parent => Alias);
+            AR.Is_Part_Of_Implicit  := True;
+            AR.Is_Part_Of_Instance  := True;
+            AR.Sem_Inst_From        := FD;
+
+            case FR.Decl_Kind is
+               when A_Formal_Type_Declaration =>
+                  AR.Decl_Kind := A_Subtype_Declaration;
+                  if Node_Valid (Act_D) then
+                     declare
+                        SI  : constant Node_Id := New_Node (ORec.Unit, A_Definition, ORec.Span);
+                        SIR : Node_Rec := Get_Node (SI);
+                     begin
+                        SIR.Def_Kind            := A_Subtype_Indication;
+                        SIR.C1                  := Act_Expr_N (K);
+                        SIR.Sem_Type            := Act_D;
+                        SIR.Parent              := Alias;
+                        SIR.Is_Part_Of_Implicit := True;
+                        SIR.Is_Part_Of_Instance := True;
+                        Set_Node (SI, SIR);
+                        AR.C2 := SI;
+                     end;
+                     AR.Sem_Type      := Act_D;
+                     AR.Sem_Base_Type := Base_Type_Decl (Act_D);
+                     AR.Sem_Root_Type := Root_Type_Decl (Act_D);
+                     AR.Is_Tagged     := Is_Tagged (Act_D);
+                     AR.Is_Limited    := Is_Limited (Act_D);
+                     AR.Is_Abstract   := Is_Abstract_Type (Act_D);
+                     AR.Is_Class_Wide := Is_Class_Wide (Act_D);
+                     if Is_Full_Inst then
+                        -- RM 4.9(26): Formal scalar type instantiated with a static
+                        -- actual subtype becomes a static subtype in the instance.
+                        if Is_Scalar (Act_D) and then not Has_Sem (Act_D) then
+                           Compute_Static_Bounds (S, Act_D);
+                        end if;
+                        AR.Is_Static_Subtype := Get_Node (Act_D).Is_Static_Subtype;
+                     end if;
+                     ADR.Sem_Type := Alias;
+                     Set_Node (Alias, AR);
+                     Set_Node (ADef, ADR);
+                     if Has_Sem (Act_D) then
+                        Put_Sem (S, Alias, Get_Sem (S, Act_D));
+                     end if;
+                     Copy_Owner_Syms (S, Full_Type_Decl (Act_D), Alias, Copy_Priv => True);
+                     Add_Use_Type (S, Act_D);
+                     if Node_Valid (FR.C2) then
+                        if Get_Node (FR.C2).Formal_Type_Kind =
+                          A_Formal_Derived_Type_Definition
+                        then
+                           Enter_Actual_Derived_Primitives (S, Act_D, FD, Actual_Map);
+                        elsif Is_Full_Inst
+                          and then Get_Node (FR.C2).Formal_Type_Kind in
+                            A_Formal_Private_Type_Definition
+                            | A_Formal_Tagged_Private_Type_Definition
+                          and then not Is_Limited (FD)
+                        then
+                           Enter_Actual_Primitive_Eq (S, Act_D);
+                        end if;
+                     end if;
+                  else
+                     Set_Node (Alias, AR);
+                     Set_Node (ADef, ADR);
+                  end if;
+                  Enter_Decl (S, ADef, Allow_Over => False, Check_Homo => False);
+                  Formal_Alias_Defs.Append (ADef);
+
+               when A_Formal_Object_Declaration =>
+                  declare
+                     Exp_T  : constant Node_Id := Subst_Type (FR.Sem_Type, Actual_Map);
+                     Is_C   : constant Boolean :=
+                       (FR.Mode_Kind in A_Default_In_Mode | An_In_Mode);
+                     Init_N : Node_Id := Act_Expr_N (K);
+                  begin
+                     if Is_Full_Inst and then Is_C
+                       and then not Has_Actual (K) and then Node_Valid (FR.C2)
+                     then
+                        -- Clone and re-resolve template default in SK_Generic so earlier
+                        -- formals bind to their aliases.
+                        declare
+                           Def_Map    : Node_Node_Maps.Map;
+                           Cloned_Def : constant Node_Id :=
+                             Clone_Subtree
+                               (Root      => FR.C2,
+                                Dest_Unit => ORec.Unit,
+                                New_Par   => Alias,
+                                Node_Map  => Def_Map,
+                                Mark_Inst => True);
+                           Ignored    : Node_Id;
+                        begin
+                           Reset_Cloned_Semantics (Cloned_Def);
+                           Ignored := Resolve_Expr (S, Cloned_Def, Expected_T => Exp_T);
+                           pragma Unreferenced (Ignored);
+                           Init_N := Cloned_Def;
+                        end;
+                     end if;
+
+                     AR.Decl_Kind    :=
+                       (if Is_C then A_Constant_Declaration
+                        else An_Object_Renaming_Declaration);
+                     AR.C2           := Init_N;
+                     AR.Sem_Type     := Exp_T;
+                     AR.Sem_Decl     := Act_D;
+                     AR.Is_Constant  := Is_C;
+                     ADR.Sem_Type    := Exp_T;
+                     ADR.Is_Constant := Is_C;
+                     if Is_Full_Inst then
+                        -- RM 3.10(9), 12.4(9): generic formal object of a tagged type is aliased
+                        if Node_Valid (Exp_T) and then Is_Tagged (Exp_T) then
+                           AR.Is_Aliased  := True;
+                           ADR.Is_Aliased := True;
+                        end if;
+                        if Is_C and then Node_Valid (Init_N) then
+                           if not Has_Sem (Init_N) then
+                              declare
+                                 Ign_SV : constant Static_Val := Eval_Static (S, Init_N);
+                                 pragma Unreferenced (Ign_SV);
+                              begin
+                                 null;
+                              end;
+                           end if;
+                           if Has_Sem (Init_N) then
+                              Put_Sem (S, Alias, Get_Sem (S, Init_N));
+                              Put_Sem (S, ADef, Get_Sem (S, Init_N));
+                              AR.Is_Static_Expr  := Get_Node (Init_N).Is_Static_Expr;
+                              ADR.Is_Static_Expr := AR.Is_Static_Expr;
+                           end if;
+                        end if;
+                     end if;
+                     Set_Node (Alias, AR);
+                     Set_Node (ADef, ADR);
+                     Enter_Decl (S, ADef, Allow_Over => False, Check_Homo => False);
+                     Formal_Alias_Defs.Append (ADef);
+                     if Is_Full_Inst then
+                        Formal_Objs.Append (Alias);
+                     end if;
+                  end;
+
+               when A_Formal_Procedure_Declaration | A_Formal_Function_Declaration =>
+                  if FR.Decl_Kind = A_Formal_Function_Declaration then
+                     AR.Decl_Kind := A_Function_Renaming_Declaration;
+                     AR.Sem_Type  := Subst_Type (FR.Sem_Type, Actual_Map);
+                  else
+                     AR.Decl_Kind := A_Procedure_Renaming_Declaration;
+                  end if;
+                  AR.Sem_Decl := Act_D;
+                  if Is_Full_Inst then
+                     -- RM 12.6(8), 12.3(13): Formal subprogram alias keeps the formal's
+                     -- own parameter names and defaults, with formal types substituted.
+                     declare
+                        P_Map  : Node_Node_Maps.Map;
+                        New_Ps : Node_Vecs.Vector;
+                     begin
+                        for PI in 1 .. List_Length (FR.L2) loop
+                           declare
+                              OP : constant Node_Id := List_Item (FR.L2, PI);
+                              NP : constant Node_Id :=
+                                Clone_Subtree (OP, ORec.Unit, Alias, P_Map);
+                              PR : Node_Rec := Get_Node (NP);
+                              ST : constant Node_Id := Subst_Type (PR.Sem_Type, Actual_Map);
+                           begin
+                              PR.Sem_Type := ST;
+                              Set_Node (NP, PR);
+                              if Node_Valid (PR.C1) and then Node_Valid (ST) then
+                                 declare
+                                    C1R : Node_Rec := Get_Node (PR.C1);
+                                 begin
+                                    C1R.Sem_Type := ST;
+                                    C1R.Sem_Decl := ST;
+                                    Set_Node (PR.C1, C1R);
+                                 end;
+                              end if;
+                              if Node_Valid (PR.C2) then
+                                 declare
+                                    Dummy_DT : constant Node_Id :=
+                                      Resolve_Expr (S, PR.C2, Expected_T => ST);
+                                    pragma Unreferenced (Dummy_DT);
+                                 begin
+                                    null;
+                                 end;
+                              end if;
+                              for PJ in 1 .. List_Length (PR.L1) loop
+                                 declare
+                                    PN  : constant Node_Id := List_Item (PR.L1, PJ);
+                                    PNR : Node_Rec := Get_Node (PN);
+                                 begin
+                                    PNR.Sem_Type := ST;
+                                    PNR.Sem_Decl := NP;
+                                    Set_Node (PN, PNR);
+                                 end;
+                              end loop;
+                              New_Ps.Append (NP);
+                           end;
+                        end loop;
+                        AR.L2 := Make_List (New_Ps, Parent => Alias);
+                     end;
+                     AR.C1 := FR.C1;
+                     if Node_Valid (Act_Expr_N (K))
+                       and then Get_Node (Act_Expr_N (K)).Elem_Kind = An_Expression
+                       and then Get_Node (Act_Expr_N (K)).Expr_Kind = An_Attribute_Reference
+                     then
+                        AR.C2 := Act_Expr_N (K);
+                     elsif Node_Valid (Act_D) then
+                        declare
+                           Src_Subp : Node_Id := Act_D;
+                        begin
+                           if Get_Node (Act_D).Decl_Kind in
+                             A_Procedure_Instantiation | A_Function_Instantiation
+                             and then Node_Valid (Get_Node (Act_D).Sem_Decl)
+                           then
+                              Src_Subp := Get_Node (Act_D).Sem_Decl;
+                           end if;
+                           if Get_Node (Act_D).Decl_Kind = An_Entry_Declaration
+                             and then Node_Valid (Act_Expr_N (K))
+                           then
+                              AR.C2 := Act_Expr_N (K);
+                           end if;
+                           if not Node_Valid (AR.Sem_Type) then
+                              AR.Sem_Type := Get_Node (Src_Subp).Sem_Type;
+                           end if;
+                        end;
+                     end if;
+                  elsif Node_Valid (Act_D) then
+                     AR.L2 := Get_Node (Act_D).L2;
+                     AR.C1 := Get_Node (Act_D).C1;
+                     if not Node_Valid (AR.Sem_Type) then
+                        AR.Sem_Type := Get_Node (Act_D).Sem_Type;
+                     end if;
+                  end if;
+                  ADR.Sem_Type := AR.Sem_Type;
+                  Set_Node (Alias, AR);
+                  Set_Node (ADef, ADR);
+                  Enter_Decl (S, ADef, Allow_Over => True, Check_Homo => False);
+                  Formal_Alias_Defs.Append (ADef);
+                  if Is_Full_Inst and then FR.Decl_Kind = A_Formal_Function_Declaration then
+                     declare
+                        Neq_Def : Node_Id;
+                     begin
+                        A95_Sem.Decls.Synthesize_Implicit_Neq
+                          (S, Alias, Neq_Def, Allow_Implicit => True);
+                        if Node_Valid (Neq_Def) then
+                           Formal_Alias_Defs.Append (Neq_Def);
+                        end if;
+                     end;
+                  end if;
+
+               when A_Formal_Package_Declaration |
+                    A_Formal_Package_Declaration_With_Box =>
+                  AR.Decl_Kind := A_Package_Renaming_Declaration;
+                  AR.Sem_Decl  := Act_D;
+                  Set_Node (Alias, AR);
+                  Set_Node (ADef, ADR);
+                  -- RM 12.7(10): Only a formal package with (<>) exposes the
+                  -- template's formal parameters as visible declarations.
+                  if Node_Valid (Act_D)
+                    and then FR.Decl_Kind = A_Formal_Package_Declaration_With_Box
+                    and then Has_Sem (Act_D)
+                    and then not Get_Sem (S, Act_D).Formal_Alias_Defs.Is_Empty
+                  then
+                     Copy_Owner_Syms (S, Act_D, Alias, Copy_Priv => True);
+                     for FDef of Get_Sem (S, Act_D).Formal_Alias_Defs loop
+                        Add_Owner_Sym (S, Alias, FDef, Is_Private => False);
+                     end loop;
+                  end if;
+                  Enter_Decl (S, ADef, Allow_Over => False, Check_Homo => False);
+                  Formal_Alias_Defs.Append (ADef);
+
+               when others =>
+                  null;
+            end case;
+
+            -- RM 12.7(6): Record formal alias bindings in Inst_Actuals for (<>)
+            -- formal packages so passing them to formal packages with explicit
+            -- actuals checks against the box package's own formal aliases.
+            if Is_Box_FP and then not Has_Actual (K)
+              and then FR.Decl_Kind in
+                A_Formal_Type_Declaration
+                | A_Formal_Object_Declaration
+                | A_Formal_Procedure_Declaration
+                | A_Formal_Function_Declaration
+                | A_Formal_Package_Declaration
+                | A_Formal_Package_Declaration_With_Box
+            then
+               Actual_Map.Include (FD, Alias);
+               Actual_Map.Include (FN, Alias);
+            end if;
+         end;
+      end loop;
+   end Bind_Formal_Aliases;
 
    -- Forward declaration so formal package spec instantiation can validate actuals
    procedure Validate_Formal_Type_Actual
@@ -2030,7 +2580,10 @@ package body A95_Sem.Generics is
                      declare
                         Exp_T : constant Node_Id := Subst_Type (FR.Sem_Type, Actual_Map);
                      begin
-                        if not Has_Actual (K) and then Node_Valid (FR.C2) then
+                        if not Has_Actual (K)
+                          and then Rec.Decl_Kind /= A_Formal_Package_Declaration_With_Box
+                          and then Node_Valid (FR.C2)
+                        then
                            Act := FR.C2;
                         end if;
                         Act_Expr_N (K) := Act;
@@ -2056,6 +2609,8 @@ package body A95_Sem.Generics is
                            end if;
                            Actual_Map.Include (FD, Resolved_Act (K));
                            Actual_Map.Include (FN, Resolved_Act (K));
+                        elsif Rec.Decl_Kind = A_Formal_Package_Declaration_With_Box then
+                           Resolved_Act (K) := FD;
                         end if;
                      end;
 
@@ -2066,7 +2621,9 @@ package body A95_Sem.Generics is
                      begin
                         if Has_Actual (K) and then Node_Valid (Act) then
                            Act_Expr_N (K) := Act;
-                           for C of Resolve_Name_Candidates (S, Act) loop
+                           for C of Resolve_Name_Candidates
+                             (S, Act, Allow_String_Op => True, Allow_Enclosing_Scope => False)
+                           loop
                               declare
                                  CD : constant Node_Id := Decl_Of_Def_Name (C);
                               begin
@@ -2088,6 +2645,8 @@ package body A95_Sem.Generics is
                                  Set_Node (Act, AR);
                               end;
                            end if;
+                        elsif Rec.Decl_Kind = A_Formal_Package_Declaration_With_Box then
+                           Target_Subp := FD;
                         elsif FR.Default_Kind = A_Name_Default and then Node_Valid (FR.C2) then
                            Act_Expr_N (K) := FR.C2;
                            Target_Subp    := Get_Node (FR.C2).Sem_Decl;
@@ -2106,7 +2665,9 @@ package body A95_Sem.Generics is
                            end loop;
                         end if;
                         Resolved_Act (K) := Target_Subp;
-                        if Node_Valid (Target_Subp) then
+                        if Node_Valid (Target_Subp)
+                          and then Rec.Decl_Kind /= A_Formal_Package_Declaration_With_Box
+                        then
                            Actual_Map.Include (FD, Target_Subp);
                            Actual_Map.Include (FN, Target_Subp);
                         end if;
@@ -2116,31 +2677,15 @@ package body A95_Sem.Generics is
                        A_Formal_Package_Declaration_With_Box =>
                      if Has_Actual (K) and then Node_Valid (Act) then
                         Act_Expr_N (K) := Act;
-                        for C of Resolve_Name_Candidates (S, Act) loop
-                           declare
-                              CD : constant Node_Id :=
-                                Unwind_Package_Renaming (Decl_Of_Def_Name (C));
-                           begin
-                              if Node_Valid (CD)
-                                and then Get_Node (CD).Decl_Kind in
-                                  A_Package_Instantiation |
-                                  A_Formal_Package_Declaration |
-                                  A_Formal_Package_Declaration_With_Box
-                              then
-                                 Resolved_Act (K) := CD;
-                                 declare
-                                    AR : Node_Rec := Get_Node (Act);
-                                 begin
-                                    AR.Sem_Def  := C;
-                                    AR.Sem_Decl := CD;
-                                    Set_Node (Act, AR);
-                                 end;
-                                 Actual_Map.Include (FD, CD);
-                                 Actual_Map.Include (FN, CD);
-                                 exit;
-                              end if;
-                           end;
-                        end loop;
+                        Resolve_And_Validate_Formal_Pkg_Actual
+                          (S, FD, FN, Act, Actual_Map, Resolved_Act (K));
+                     elsif Rec.Decl_Kind = A_Formal_Package_Declaration_With_Box then
+                        Resolved_Act (K) := FD;
+                     else
+                        Sem_Error
+                          (S, Item,
+                           "missing actual for formal package '"
+                           & Name_Text (Simple_Name (FN)) & "' in formal package (RM 12.7)");
                      end if;
 
                   when others =>
@@ -2180,142 +2725,25 @@ package body A95_Sem.Generics is
                Open_Template_Ancestors (S, Gen_P, Inst_Par_Pkg);
                Push_Scope (S, SK_Generic, Owner => Item, Bump_Acc => False);
 
-            for K in 1 .. Num_Formals loop
                declare
-                  FD    : constant Node_Id  := Formal_Decls (K);
-                  FN    : constant Node_Id  := Formal_Names (K);
-                  FR    : constant Node_Rec := Get_Node (FD);
-                  Act_D : constant Node_Id  := Resolved_Act (K);
-                  Alias : constant Node_Id  := New_Node (Rec.Unit, A_Declaration, Rec.Span);
-                  ADef  : constant Node_Id  := New_Node (Rec.Unit, A_Defining_Name, Rec.Span);
-                  AR    : Node_Rec := Get_Node (Alias);
-                  ADR   : Node_Rec := Get_Node (ADef);
+                  Ignored_Objs : Node_Vecs.Vector;
                begin
-                  ADR.Def_Name_Kind       := Get_Node (FN).Def_Name_Kind;
-                  ADR.Op_Kind             := Get_Node (FN).Op_Kind;
-                  ADR.Name                := Simple_Name (FN);
-                  ADR.Parent              := Alias;
-                  ADR.Sem_Decl            := Alias;
-                  ADR.Is_Part_Of_Implicit := True;
-                  ADR.Is_Part_Of_Instance := True;
-                  ADR.Sem_Inst_From       := FN;
-
-                  AR.Parent               := Item;
-                  AR.L1                   := Make_List_1 (ADef, Parent => Alias);
-                  AR.Is_Part_Of_Implicit  := True;
-                  AR.Is_Part_Of_Instance  := True;
-                  AR.Sem_Inst_From        := FD;
-
-                  case FR.Decl_Kind is
-                     when A_Formal_Type_Declaration =>
-                        AR.Decl_Kind := A_Subtype_Declaration;
-                        if Node_Valid (Act_D) then
-                           declare
-                              SI  : constant Node_Id := New_Node (Rec.Unit, A_Definition, Rec.Span);
-                              SIR : Node_Rec := Get_Node (SI);
-                           begin
-                              SIR.Def_Kind            := A_Subtype_Indication;
-                              SIR.C1                  := Act_Expr_N (K);
-                              SIR.Sem_Type            := Act_D;
-                              SIR.Parent              := Alias;
-                              SIR.Is_Part_Of_Implicit := True;
-                              SIR.Is_Part_Of_Instance := True;
-                              Set_Node (SI, SIR);
-                              AR.C2 := SI;
-                           end;
-                           AR.Sem_Type      := Act_D;
-                           AR.Sem_Base_Type := Base_Type_Decl (Act_D);
-                           AR.Sem_Root_Type := Root_Type_Decl (Act_D);
-                           AR.Is_Tagged     := Is_Tagged (Act_D);
-                           AR.Is_Limited    := Is_Limited (Act_D);
-                           AR.Is_Abstract   := Is_Abstract_Type (Act_D);
-                           AR.Is_Class_Wide := Is_Class_Wide (Act_D);
-                           ADR.Sem_Type     := Alias;
-                           if Has_Sem (Act_D) then
-                              Put_Sem (S, Alias, Get_Sem (S, Act_D));
-                           end if;
-                           Copy_Owner_Syms (S, Full_Type_Decl (Act_D), Alias, Copy_Priv => True);
-                           Add_Use_Type (S, Act_D);
-                           if Node_Valid (FR.C2)
-                             and then Get_Node (FR.C2).Formal_Type_Kind =
-                               A_Formal_Derived_Type_Definition
-                           then
-                              Enter_Actual_Derived_Primitives (S, Act_D, FD, Actual_Map);
-                           end if;
-                        end if;
-                        Set_Node (Alias, AR);
-                        Set_Node (ADef, ADR);
-                        Enter_Decl (S, ADef, Allow_Over => False, Check_Homo => False);
-                        Formal_Alias_Defs.Append (ADef);
-
-                     when A_Formal_Object_Declaration =>
-                        declare
-                           Exp_T : constant Node_Id := Subst_Type (FR.Sem_Type, Actual_Map);
-                           Is_C  : constant Boolean :=
-                             (FR.Mode_Kind in A_Default_In_Mode | An_In_Mode);
-                        begin
-                           AR.Decl_Kind    :=
-                             (if Is_C then A_Constant_Declaration
-                              else An_Object_Renaming_Declaration);
-                           AR.C2           := Act_Expr_N (K);
-                           AR.Sem_Type     := Exp_T;
-                           AR.Sem_Decl     := Act_D;
-                           AR.Is_Constant  := Is_C;
-                           ADR.Sem_Type    := Exp_T;
-                           ADR.Is_Constant := Is_C;
-                           Set_Node (Alias, AR);
-                           Set_Node (ADef, ADR);
-                           Enter_Decl (S, ADef, Allow_Over => False, Check_Homo => False);
-                           Formal_Alias_Defs.Append (ADef);
-                        end;
-
-                     when A_Formal_Procedure_Declaration | A_Formal_Function_Declaration =>
-                        if FR.Decl_Kind = A_Formal_Function_Declaration then
-                           AR.Decl_Kind := A_Function_Renaming_Declaration;
-                           AR.Sem_Type  := Subst_Type (FR.Sem_Type, Actual_Map);
-                        else
-                           AR.Decl_Kind := A_Procedure_Renaming_Declaration;
-                        end if;
-                        AR.Sem_Decl := Act_D;
-                        if Node_Valid (Act_D) then
-                           AR.L2 := Get_Node (Act_D).L2;
-                           AR.C1 := Get_Node (Act_D).C1;
-                           if not Node_Valid (AR.Sem_Type) then
-                              AR.Sem_Type := Get_Node (Act_D).Sem_Type;
-                           end if;
-                        end if;
-                        ADR.Sem_Type := AR.Sem_Type;
-                        Set_Node (Alias, AR);
-                        Set_Node (ADef, ADR);
-                        Enter_Decl (S, ADef, Allow_Over => True, Check_Homo => False);
-                        Formal_Alias_Defs.Append (ADef);
-
-                     when A_Formal_Package_Declaration |
-                          A_Formal_Package_Declaration_With_Box =>
-                        AR.Decl_Kind := A_Package_Renaming_Declaration;
-                        AR.Sem_Decl  := Act_D;
-                        Set_Node (Alias, AR);
-                        Set_Node (ADef, ADR);
-                        if Node_Valid (Act_D)
-                          and then FR.Decl_Kind = A_Formal_Package_Declaration_With_Box
-                          and then Has_Sem (Act_D)
-                          and then not Get_Sem (S, Act_D).Formal_Alias_Defs.Is_Empty
-                        then
-                           Copy_Owner_Syms (S, Act_D, Alias, Copy_Priv => True);
-                           for FDef of Get_Sem (S, Act_D).Formal_Alias_Defs loop
-                              Add_Owner_Sym (S, Alias, FDef, Is_Private => False);
-                           end loop;
-                        end if;
-                        Enter_Decl (S, ADef, Allow_Over => False, Check_Homo => False);
-                        Formal_Alias_Defs.Append (ADef);
-
-                     when others =>
-                        null;
-                  end case;
+                  Bind_Formal_Aliases
+                    (S                 => S,
+                     Owner_Decl        => Item,
+                     Formal_Names      => Formal_Names,
+                     Formal_Decls      => Formal_Decls,
+                     Has_Actual        => Has_Actual,
+                     Resolved_Act      => Resolved_Act,
+                     Act_Expr_N        => Act_Expr_N,
+                     Actual_Map        => Actual_Map,
+                     Formal_Alias_Defs => Formal_Alias_Defs,
+                     Formal_Objs       => Ignored_Objs,
+                     Is_Full_Inst      => False);
+                  pragma Unreferenced (Ignored_Objs);
                end;
-            end loop;
 
-            Replay_Formal_Use_Clauses (S, Gen_P);
+               Replay_Formal_Use_Clauses (S, Gen_P);
             A95_Sem.Decls.Analyze_Package_Decl (S, Cloned_Spec);
             -- RM 12.7(10): Expose template formals only for formal packages with (<>).
             if Rec.Decl_Kind = A_Formal_Package_Declaration_With_Box then
@@ -2650,6 +3078,13 @@ package body A95_Sem.Generics is
                            Analyze_Formal_Discriminants (S, Item, Rec.C1, Rec.Is_Limited);
 
                         when A_Formal_Derived_Type_Definition =>
+                           if Node_Valid (Rec.C1)
+                             and then Get_Node (Rec.C1).Def_Kind = A_Known_Discriminant_Part
+                           then
+                              Sem_Error
+                                (S, Rec.C1,
+                                 "formal derived type cannot have a known discriminant part (RM 12.5.1(3))");
+                           end if;
                            declare
                               Anc_T            : Node_Id := Nil_Node_Id;
                               Has_With_Private : constant Boolean :=
@@ -2986,52 +3421,14 @@ package body A95_Sem.Generics is
                      else
                         declare
                            Cands     : constant Node_Vecs.Vector :=
-                             Resolve_Name_Candidates (S, Rec.C2);
+                             Resolve_Name_Candidates
+                               (S, Rec.C2, Allow_String_Op => True, Allow_Enclosing_Scope => False);
                            Matched_C : Node_Id := Nil_Node_Id;
                            Matched_D : Node_Id := Nil_Node_Id;
                            Match_Cnt : Natural := 0;
-                           Type_Cnt  : Natural := 0;
-                           First_TC  : Node_Id := Nil_Node_Id;
                         begin
-                           for C of Cands loop
-                              declare
-                                 CD : constant Node_Id := Decl_Of_Def_Name (C);
-                              begin
-                                 if Node_Valid (CD)
-                                   and then Subp_Matches_Formal
-                                     (S, Item, CD, Empty_Map, Check_Mode => False)
-                                 then
-                                    if CD /= First_TC
-                                      and then (not Node_Valid (First_TC)
-                                                or else (Get_Node (CD).Sem_Decl /= First_TC
-                                                         and then Get_Node (First_TC).Sem_Decl /= CD))
-                                    then
-                                       Type_Cnt := Type_Cnt + 1;
-                                       if Type_Cnt = 1 then
-                                          First_TC := CD;
-                                       end if;
-                                    end if;
-                                 end if;
-                                 if Node_Valid (CD)
-                                   and then Subp_Matches_Formal (S, Item, CD, Empty_Map)
-                                 then
-                                    if CD /= Matched_D
-                                      and then (not Node_Valid (Matched_D)
-                                                or else (Get_Node (CD).Sem_Decl /= Matched_D
-                                                         and then Get_Node (Matched_D).Sem_Decl /= CD))
-                                    then
-                                       Match_Cnt := Match_Cnt + 1;
-                                       if Match_Cnt = 1 then
-                                          Matched_C := C;
-                                          Matched_D := CD;
-                                       end if;
-                                    end if;
-                                 end if;
-                              end;
-                           end loop;
-                           if Type_Cnt > 1 then
-                              Match_Cnt := Type_Cnt;
-                           end if;
+                           Resolve_Formal_Subp_Cands
+                             (S, Item, Cands, Empty_Map, Matched_D, Matched_C, Match_Cnt);
 
                            if Match_Cnt > 1 then
                               Sem_Error
@@ -3081,14 +3478,19 @@ package body A95_Sem.Generics is
          when A_Formal_Package_Declaration | A_Formal_Package_Declaration_With_Box =>
             declare
                Def          : constant Node_Id := First_Def_Name (Item);
-               Cands        : constant Node_Vecs.Vector := Resolve_Name_Candidates (S, Rec.C1);
+               Cands        : constant Node_Vecs.Vector :=
+                 Resolve_Name_Candidates
+                   (S, Rec.C1, Allow_String_Op => True, Allow_Enclosing_Scope => False);
                Gen_P        : Node_Id := Nil_Node_Id;
                Inst_Par_Pkg : Node_Id := Nil_Node_Id;
             begin
                if Node_Valid (Rec.C1) and then Get_Node (Rec.C1).Expr_Kind = A_Selected_Component
                  and then Node_Valid (Get_Node (Rec.C1).C1)
                then
-                  for PC of Resolve_Name_Candidates (S, Get_Node (Rec.C1).C1) loop
+                  for PC of Resolve_Name_Candidates
+                    (S, Get_Node (Rec.C1).C1,
+                     Allow_String_Op => True, Allow_Enclosing_Scope => False)
+                  loop
                      declare
                         PD : constant Node_Id := Unwind_Package_Renaming (Decl_Of_Def_Name (PC));
                      begin
@@ -3214,6 +3616,141 @@ package body A95_Sem.Generics is
                "actual array component subtype does not statically match formal component subtype (RM 12.5.3(7))");
          end if;
       end Check_Formal_Array_Component;
+
+      -- RM 12.5.1(7): Known discriminant part on formal private or formal derived
+      -- type requires an unconstrained actual with the same discriminant count and
+      -- statically matching discriminant subtypes.
+      procedure Check_Known_Discriminant_Part is
+         function Collect_Disc_Types
+           (DP       : Node_Id;
+            Do_Subst : Boolean) return Node_Vecs.Vector
+         is
+            Res : Node_Vecs.Vector;
+         begin
+            if not Node_Valid (DP)
+              or else Get_Node (DP).Def_Kind /= A_Known_Discriminant_Part
+            then
+               return Res;
+            end if;
+            for I in 1 .. List_Length (Get_Node (DP).L1) loop
+               declare
+                  DS  : constant Node_Id  := List_Item (Get_Node (DP).L1, I);
+                  DSR : constant Node_Rec := Get_Node (DS);
+                  DT  : Node_Id := DSR.Sem_Type;
+               begin
+                  if Do_Subst then
+                     DT := Subst_Type (DT, Actual_Map);
+                  end if;
+                  for J in 1 .. List_Length (DSR.L1) loop
+                     Res.Append (DT);
+                  end loop;
+               end;
+            end loop;
+            return Res;
+         end Collect_Disc_Types;
+
+         function Find_Actual_Disc_Part (T : Node_Id) return Node_Id is
+            Cur : Node_Id := T;
+         begin
+            for Step in 1 .. 32 loop
+               exit when not Node_Valid (Cur);
+               declare
+                  CR : constant Node_Rec := Get_Node (Cur);
+               begin
+                  if Node_Valid (CR.C1)
+                    and then Get_Node (CR.C1).Def_Kind = A_Known_Discriminant_Part
+                  then
+                     return CR.C1;
+                  end if;
+                  if CR.Decl_Kind = A_Subtype_Declaration then
+                     if Node_Valid (CR.C2)
+                       and then Get_Node (CR.C2).Def_Kind = A_Subtype_Indication
+                       and then Node_Valid (Get_Node (CR.C2).C2)
+                     then
+                        -- Constrained subtype hides discriminants
+                        return Nil_Node_Id;
+                     end if;
+                     declare
+                        Next : constant Node_Id := Base_Type_Decl (Cur);
+                     begin
+                        exit when not Node_Valid (Next) or else Next = Cur;
+                        Cur := Next;
+                     end;
+                  elsif CR.Decl_Kind = An_Ordinary_Type_Declaration
+                    and then Node_Valid (CR.C2)
+                    and then Get_Node (CR.C2).Type_Kind in
+                      A_Derived_Type_Definition | A_Derived_Record_Extension_Definition
+                  then
+                     if Node_Valid (Get_Node (CR.C2).C1)
+                       and then Get_Node (Get_Node (CR.C2).C1).Def_Kind = A_Subtype_Indication
+                       and then Node_Valid (Get_Node (Get_Node (CR.C2).C1).C2)
+                     then
+                        -- Derived type constrained its parent's discriminants
+                        return Nil_Node_Id;
+                     end if;
+                     declare
+                        Par : constant Node_Id := Get_Node (CR.C2).Sem_Type;
+                     begin
+                        exit when not Node_Valid (Par) or else Par = Cur;
+                        Cur := Par;
+                     end;
+                  elsif CR.Decl_Kind = A_Formal_Type_Declaration
+                    and then Node_Valid (CR.C2)
+                    and then Get_Node (CR.C2).Formal_Type_Kind =
+                      A_Formal_Derived_Type_Definition
+                  then
+                     declare
+                        Par : constant Node_Id := Get_Node (CR.C2).Sem_Type;
+                     begin
+                        exit when not Node_Valid (Par) or else Par = Cur;
+                        Cur := Par;
+                     end;
+                  elsif CR.Decl_Kind in
+                    A_Private_Type_Declaration | A_Private_Extension_Declaration
+                  then
+                     declare
+                        Full : constant Node_Id := Full_Type_Decl (Cur);
+                     begin
+                        exit when not Node_Valid (Full) or else Full = Cur;
+                        Cur := Full;
+                     end;
+                  else
+                     exit;
+                  end if;
+               end;
+            end loop;
+            return Nil_Node_Id;
+         end Find_Actual_Disc_Part;
+
+         F_Discs : constant Node_Vecs.Vector :=
+           Collect_Disc_Types (FR.C1, Do_Subst => True);
+         Act_DP  : constant Node_Id := Find_Actual_Disc_Part (Act_T);
+         A_Discs : constant Node_Vecs.Vector :=
+           Collect_Disc_Types (Act_DP, Do_Subst => False);
+      begin
+         if not Is_Unconstrained (Act_T) then
+            Sem_Error
+              (S, Act_Node,
+               "actual for formal type with known discriminant part must be unconstrained (RM 12.5.1(7))");
+         elsif Natural (F_Discs.Length) /= Natural (A_Discs.Length) then
+            Sem_Error
+              (S, Act_Node,
+               "actual type discriminant count does not match formal type (RM 12.5.1(7))");
+         else
+            for DI in 1 .. Natural (F_Discs.Length) loop
+               if Node_Valid (F_Discs.Element (DI))
+                 and then Node_Valid (A_Discs.Element (DI))
+                 and then not Subtypes_Statically_Match
+                   (S, A_Discs.Element (DI), F_Discs.Element (DI))
+               then
+                  Sem_Error
+                    (S, Act_Node,
+                     "actual discriminant subtype does not statically match formal discriminant subtype (RM 12.5.1(7))");
+                  exit;
+               end if;
+            end loop;
+         end if;
+      end Check_Known_Discriminant_Part;
    begin
       if not Node_Valid (Act_T) then
          Sem_Error (S, Act_Node, "generic actual for formal type must be a valid subtype mark");
@@ -3268,126 +3805,7 @@ package body A95_Sem.Generics is
             if Node_Valid (FR.C1)
               and then Get_Node (FR.C1).Def_Kind = A_Known_Discriminant_Part
             then
-               declare
-                  function Collect_Disc_Types
-                    (DP       : Node_Id;
-                     Do_Subst : Boolean) return Node_Vecs.Vector
-                  is
-                     Res : Node_Vecs.Vector;
-                  begin
-                     if not Node_Valid (DP)
-                       or else Get_Node (DP).Def_Kind /= A_Known_Discriminant_Part
-                     then
-                        return Res;
-                     end if;
-                     for I in 1 .. List_Length (Get_Node (DP).L1) loop
-                        declare
-                           DS  : constant Node_Id  := List_Item (Get_Node (DP).L1, I);
-                           DSR : constant Node_Rec := Get_Node (DS);
-                           DT  : Node_Id := DSR.Sem_Type;
-                        begin
-                           if Do_Subst then
-                              DT := Subst_Type (DT, Actual_Map);
-                           end if;
-                           for J in 1 .. List_Length (DSR.L1) loop
-                              Res.Append (DT);
-                           end loop;
-                        end;
-                     end loop;
-                     return Res;
-                  end Collect_Disc_Types;
-
-                  function Find_Actual_Disc_Part (T : Node_Id) return Node_Id is
-                     Cur : Node_Id := T;
-                  begin
-                     for Step in 1 .. 32 loop
-                        exit when not Node_Valid (Cur);
-                        declare
-                           CR : constant Node_Rec := Get_Node (Cur);
-                        begin
-                           if Node_Valid (CR.C1)
-                             and then Get_Node (CR.C1).Def_Kind = A_Known_Discriminant_Part
-                           then
-                              return CR.C1;
-                           end if;
-                           if CR.Decl_Kind = A_Subtype_Declaration then
-                              if Node_Valid (CR.C2)
-                                and then Get_Node (CR.C2).Def_Kind = A_Subtype_Indication
-                                and then Node_Valid (Get_Node (CR.C2).C2)
-                              then
-                                 -- Constrained subtype hides discriminants
-                                 return Nil_Node_Id;
-                              end if;
-                              declare
-                                 Next : constant Node_Id := Base_Type_Decl (Cur);
-                              begin
-                                 exit when not Node_Valid (Next) or else Next = Cur;
-                                 Cur := Next;
-                              end;
-                           elsif CR.Decl_Kind = An_Ordinary_Type_Declaration
-                             and then Node_Valid (CR.C2)
-                             and then Get_Node (CR.C2).Type_Kind in
-                               A_Derived_Type_Definition | A_Derived_Record_Extension_Definition
-                           then
-                              if Node_Valid (Get_Node (CR.C2).C1)
-                                and then Get_Node (Get_Node (CR.C2).C1).Def_Kind = A_Subtype_Indication
-                                and then Node_Valid (Get_Node (Get_Node (CR.C2).C1).C2)
-                              then
-                                 -- Derived type constrained its parent's discriminants
-                                 return Nil_Node_Id;
-                              end if;
-                              declare
-                                 Par : constant Node_Id := Get_Node (CR.C2).Sem_Type;
-                              begin
-                                 exit when not Node_Valid (Par) or else Par = Cur;
-                                 Cur := Par;
-                              end;
-                           elsif CR.Decl_Kind in
-                             A_Private_Type_Declaration | A_Private_Extension_Declaration
-                           then
-                              declare
-                                 Full : constant Node_Id := Full_Type_Decl (Cur);
-                              begin
-                                 exit when not Node_Valid (Full) or else Full = Cur;
-                                 Cur := Full;
-                              end;
-                           else
-                              exit;
-                           end if;
-                        end;
-                     end loop;
-                     return Nil_Node_Id;
-                  end Find_Actual_Disc_Part;
-
-                  F_Discs : constant Node_Vecs.Vector :=
-                    Collect_Disc_Types (FR.C1, Do_Subst => True);
-                  Act_DP  : constant Node_Id := Find_Actual_Disc_Part (Act_T);
-                  A_Discs : constant Node_Vecs.Vector :=
-                    Collect_Disc_Types (Act_DP, Do_Subst => False);
-               begin
-                  if not Is_Unconstrained (Act_T) then
-                     Sem_Error
-                       (S, Act_Node,
-                        "actual for formal type with known discriminant part must be unconstrained (RM 12.5.1(7))");
-                  elsif Natural (F_Discs.Length) /= Natural (A_Discs.Length) then
-                     Sem_Error
-                       (S, Act_Node,
-                        "actual type discriminant count does not match formal type (RM 12.5.1(7))");
-                  else
-                     for DI in 1 .. Natural (F_Discs.Length) loop
-                        if Node_Valid (F_Discs.Element (DI))
-                          and then Node_Valid (A_Discs.Element (DI))
-                          and then not Subtypes_Statically_Match
-                            (S, A_Discs.Element (DI), F_Discs.Element (DI))
-                        then
-                           Sem_Error
-                             (S, Act_Node,
-                              "actual discriminant subtype does not statically match formal discriminant subtype (RM 12.5.1(7))");
-                           exit;
-                        end if;
-                     end loop;
-                  end if;
-               end;
+               Check_Known_Discriminant_Part;
             end if;
 
          when A_Formal_Derived_Type_Definition =>
@@ -3413,6 +3831,12 @@ package body A95_Sem.Generics is
                   Sem_Error
                     (S, Act_Node,
                      "abstract actual type cannot match non-abstract formal derived type (RM 12.5.1)");
+               end if;
+               -- RM 12.5.1(7): Formal derived type with known discriminant part
+               if Node_Valid (FR.C1)
+                 and then Get_Node (FR.C1).Def_Kind = A_Known_Discriminant_Part
+               then
+                  Check_Known_Discriminant_Part;
                end if;
                -- RM 12.5.1(6): Definite formal derived subtype requires definite actual
                -- (if the formal derived type has an indefinite ancestor subtype, it is
@@ -4233,7 +4657,10 @@ package body A95_Sem.Generics is
            and then Get_Node (Rec.C1).Expr_Kind = A_Selected_Component
            and then Node_Valid (Get_Node (Rec.C1).C1)
          then
-            for PC of Resolve_Name_Candidates (S, Get_Node (Rec.C1).C1) loop
+            for PC of Resolve_Name_Candidates
+              (S, Get_Node (Rec.C1).C1,
+               Allow_String_Op => True, Allow_Enclosing_Scope => False)
+            loop
                declare
                   PD : constant Node_Id := Unwind_Package_Renaming (Decl_Of_Def_Name (PC));
                begin
@@ -4248,7 +4675,9 @@ package body A95_Sem.Generics is
          end if;
 
          declare
-            Cands : constant Node_Vecs.Vector := Resolve_Name_Candidates (S, Rec.C1);
+            Cands : constant Node_Vecs.Vector :=
+              Resolve_Name_Candidates
+                (S, Rec.C1, Allow_String_Op => True, Allow_Enclosing_Scope => False);
          begin
             for C of Cands loop
                declare
@@ -4693,55 +5122,14 @@ package body A95_Sem.Generics is
                                     end if;
                                  end;
                               else
-                                 declare
-                                    Cands    : constant Node_Vecs.Vector :=
-                                      Resolve_Name_Candidates (S, Act);
-                                    Type_Cnt : Natural := 0;
-                                    First_TC : Node_Id := Nil_Node_Id;
-                                 begin
-                                    -- RM 12.6(6), 8.6(25): Overload resolution of the actual
-                                    -- subprogram uses type conformance (ignoring parameter modes);
-                                    -- mode conformance is a legality rule checked after resolution.
-                                    for C of Cands loop
-                                       declare
-                                          CD : constant Node_Id := Decl_Of_Def_Name (C);
-                                       begin
-                                          if Node_Valid (CD)
-                                            and then Subp_Matches_Formal
-                                              (S, FD, CD, Actual_Map, Check_Mode => False)
-                                          then
-                                             if CD /= First_TC
-                                               and then (not Node_Valid (First_TC)
-                                                         or else (Get_Node (CD).Sem_Decl /= First_TC
-                                                                  and then Get_Node (First_TC).Sem_Decl /= CD))
-                                             then
-                                                Type_Cnt := Type_Cnt + 1;
-                                                if Type_Cnt = 1 then
-                                                   First_TC := CD;
-                                                end if;
-                                             end if;
-                                          end if;
-                                          if Node_Valid (CD)
-                                            and then Subp_Matches_Formal (S, FD, CD, Actual_Map)
-                                          then
-                                             if CD /= Target_Subp
-                                               and then (not Node_Valid (Target_Subp)
-                                                         or else (Get_Node (CD).Sem_Decl /= Target_Subp
-                                                                  and then Get_Node (Target_Subp).Sem_Decl /= CD))
-                                             then
-                                                Match_Cnt := Match_Cnt + 1;
-                                                if Match_Cnt = 1 then
-                                                   Target_Subp := CD;
-                                                   Win_Cand    := C;
-                                                end if;
-                                             end if;
-                                          end if;
-                                       end;
-                                    end loop;
-                                    if Type_Cnt > 1 then
-                                       Match_Cnt := Type_Cnt;
-                                    end if;
-                                 end;
+                                 Resolve_Formal_Subp_Cands
+                                   (S, FD,
+                                    Resolve_Name_Candidates
+                                      (S, Act,
+                                       Allow_String_Op       => True,
+                                       Allow_Enclosing_Scope => False),
+                                    Actual_Map,
+                                    Target_Subp, Win_Cand, Match_Cnt);
 
                                  if Match_Cnt = 1 and then Node_Valid (Target_Subp) then
                                     declare
@@ -4766,7 +5154,10 @@ package body A95_Sem.Generics is
                                           then
                                              declare
                                                 PCands : constant Node_Vecs.Vector :=
-                                                  Resolve_Name_Candidates (S, AR.C1);
+                                                  Resolve_Name_Candidates
+                                                    (S, AR.C1,
+                                                     Allow_String_Op       => True,
+                                                     Allow_Enclosing_Scope => False);
                                              begin
                                                 if not PCands.Is_Empty then
                                                    declare
@@ -4892,51 +5283,14 @@ package body A95_Sem.Generics is
                                     -- Only re-resolve FR.C2 in instantiation scope when it did NOT
                                     -- resolve to an operation of a formal type (RM 12.6(10)).
                                     if not Node_Valid (Target_Subp) and then not Cached_Is_FormT then
-                                       declare
-                                          Cands    : constant Node_Vecs.Vector :=
-                                            Resolve_Name_Candidates (S, FR.C2);
-                                          Type_Cnt : Natural := 0;
-                                          First_TC : Node_Id := Nil_Node_Id;
-                                       begin
-                                          for C of Cands loop
-                                             declare
-                                                CD : constant Node_Id := Decl_Of_Def_Name (C);
-                                             begin
-                                                if Node_Valid (CD)
-                                                  and then Subp_Matches_Formal
-                                                    (S, FD, CD, Actual_Map, Check_Mode => False)
-                                                then
-                                                   if CD /= First_TC
-                                                     and then (not Node_Valid (First_TC)
-                                                               or else (Get_Node (CD).Sem_Decl /= First_TC
-                                                                        and then Get_Node (First_TC).Sem_Decl /= CD))
-                                                   then
-                                                      Type_Cnt := Type_Cnt + 1;
-                                                      if Type_Cnt = 1 then
-                                                         First_TC := CD;
-                                                      end if;
-                                                   end if;
-                                                end if;
-                                                if Node_Valid (CD)
-                                                  and then Subp_Matches_Formal (S, FD, CD, Actual_Map)
-                                                then
-                                                   if CD /= Target_Subp
-                                                     and then (not Node_Valid (Target_Subp)
-                                                               or else (Get_Node (CD).Sem_Decl /= Target_Subp
-                                                                        and then Get_Node (Target_Subp).Sem_Decl /= CD))
-                                                   then
-                                                      Match_Cnt := Match_Cnt + 1;
-                                                      if Match_Cnt = 1 then
-                                                         Target_Subp := CD;
-                                                      end if;
-                                                   end if;
-                                                end if;
-                                             end;
-                                          end loop;
-                                          if Type_Cnt > 1 then
-                                             Match_Cnt := Type_Cnt;
-                                          end if;
-                                       end;
+                                       Resolve_Formal_Subp_Cands
+                                         (S, FD,
+                                          Resolve_Name_Candidates
+                                            (S, FR.C2,
+                                             Allow_String_Op       => True,
+                                             Allow_Enclosing_Scope => False),
+                                          Actual_Map,
+                                          Target_Subp, Win_Cand, Match_Cnt);
                                     end if;
 
                                     -- If default resolved in generic to a predefined/primitive op of a
@@ -5080,51 +5434,11 @@ package body A95_Sem.Generics is
 
                            elsif FR.Default_Kind = A_Box_Default then
                               -- RM 12.6(10): box default resolves visible subp with same name at instantiation
-                              declare
-                                 Cands    : constant Node_Vecs.Vector :=
-                                   Lookup_Direct (S, Simple_Name (FN));
-                                 Type_Cnt : Natural := 0;
-                                 First_TC : Node_Id := Nil_Node_Id;
-                              begin
-                                 for C of Cands loop
-                                    declare
-                                       CD : constant Node_Id := Decl_Of_Def_Name (C);
-                                    begin
-                                       if Node_Valid (CD)
-                                         and then Subp_Matches_Formal
-                                           (S, FD, CD, Actual_Map, Check_Mode => False)
-                                       then
-                                          if CD /= First_TC
-                                            and then (not Node_Valid (First_TC)
-                                                      or else (Get_Node (CD).Sem_Decl /= First_TC
-                                                               and then Get_Node (First_TC).Sem_Decl /= CD))
-                                          then
-                                             Type_Cnt := Type_Cnt + 1;
-                                             if Type_Cnt = 1 then
-                                                First_TC := CD;
-                                             end if;
-                                          end if;
-                                       end if;
-                                       if Node_Valid (CD)
-                                         and then Subp_Matches_Formal (S, FD, CD, Actual_Map)
-                                       then
-                                          if CD /= Target_Subp
-                                            and then (not Node_Valid (Target_Subp)
-                                                      or else (Get_Node (CD).Sem_Decl /= Target_Subp
-                                                               and then Get_Node (Target_Subp).Sem_Decl /= CD))
-                                          then
-                                             Match_Cnt := Match_Cnt + 1;
-                                             if Match_Cnt = 1 then
-                                                Target_Subp := CD;
-                                             end if;
-                                          end if;
-                                       end if;
-                                    end;
-                                 end loop;
-                                 if Type_Cnt > 1 then
-                                    Match_Cnt := Type_Cnt;
-                                 end if;
-                              end;
+                              Resolve_Formal_Subp_Cands
+                                (S, FD,
+                                 Lookup_Direct (S, Simple_Name (FN)),
+                                 Actual_Map,
+                                 Target_Subp, Win_Cand, Match_Cnt);
                               if Match_Cnt > 1 then
                                  Sem_Error
                                    (S, Inst_Decl,
@@ -5166,398 +5480,8 @@ package body A95_Sem.Generics is
                               & Name_Text (Simple_Name (FN)) & "' (RM 12.7)");
                         else
                            Act_Expr_N (K) := Act;
-                           declare
-                              Cands   : constant Node_Vecs.Vector :=
-                                Resolve_Name_Candidates (S, Act);
-                              Act_Pkg : Node_Id := Nil_Node_Id;
-                           begin
-                              for C of Cands loop
-                                 declare
-                                    CD : constant Node_Id :=
-                                      Unwind_Package_Renaming (Decl_Of_Def_Name (C));
-                                 begin
-                                    if Node_Valid (CD)
-                                      and then Get_Node (CD).Decl_Kind in
-                                        A_Package_Instantiation |
-                                        A_Formal_Package_Declaration |
-                                        A_Formal_Package_Declaration_With_Box
-                                    then
-                                       Act_Pkg := CD;
-                                       declare
-                                          AR : Node_Rec := Get_Node (Act);
-                                       begin
-                                          AR.Sem_Def  := C;
-                                          AR.Sem_Decl := CD;
-                                          Set_Node (Act, AR);
-                                       end;
-                                       exit;
-                                    end if;
-                                 end;
-                              end loop;
-
-                              if not Node_Valid (Act_Pkg) then
-                                 Sem_Error
-                                   (S, Act,
-                                    "actual for formal package must be an instance of the expected generic package (RM 12.7)");
-                              else
-                                 -- Verify actual is an instance of the same generic template
-                                 declare
-                                    Want_Gen : constant Node_Id := FR.Sem_Decl;
-                                    Act_Gen  : Node_Id := Nil_Node_Id;
-                                 begin
-                                    if Node_Valid (Get_Node (Act_Pkg).C1) then
-                                       Act_Gen := Unwind_Generic_Renaming
-                                         (Get_Node (Get_Node (Act_Pkg).C1).Sem_Decl);
-                                    end if;
-                                    if Node_Valid (Want_Gen) and then Node_Valid (Act_Gen)
-                                      and then Act_Gen /= Want_Gen
-                                    then
-                                       Sem_Error
-                                         (S, Act,
-                                          "actual package is not an instance of the required generic package (RM 12.7(5))");
-                                    elsif FR.Decl_Kind = A_Formal_Package_Declaration
-                                      and then Node_Valid (Want_Gen)
-                                      and then Has_Sem (Act_Pkg)
-                                    then
-                                       -- RM 12.7(6-8): Verify all formal package actuals (explicit AND
-                                       -- defaulted!) match Act_Pkg's Inst_Actuals.
-                                       declare
-                                          AP_Info  : constant Sem_Info_Rec := Get_Sem (S, Act_Pkg);
-                                          FP_Info  : constant Sem_Info_Rec := Get_Sem (S, FD);
-                                          GP_Names : Node_Vecs.Vector;
-                                          GP_Decls : Node_Vecs.Vector;
-
-                                          function Unwind_Obj_Decl (N : Node_Id) return Node_Id is
-                                             Cur : Node_Id := N;
-                                          begin
-                                             for Step in 1 .. 16 loop
-                                                exit when not Node_Valid (Cur);
-                                                declare
-                                                   CR : constant Node_Rec := Get_Node (Cur);
-                                                begin
-                                                   if CR.Elem_Kind = An_Expression then
-                                                      if Node_Valid (CR.Sem_Decl) then
-                                                         Cur := CR.Sem_Decl;
-                                                      elsif Node_Valid (CR.Sem_Def) then
-                                                         Cur := Decl_Of_Def_Name (CR.Sem_Def);
-                                                      else
-                                                         return Nil_Node_Id;
-                                                      end if;
-                                                   elsif CR.Elem_Kind = A_Declaration
-                                                     and then CR.Decl_Kind = An_Object_Renaming_Declaration
-                                                     and then Node_Valid (CR.C2)
-                                                   then
-                                                      Cur := CR.C2;
-                                                   else
-                                                      return Cur;
-                                                   end if;
-                                                end;
-                                             end loop;
-                                             return Cur;
-                                          end Unwind_Obj_Decl;
-
-                                          function Unwind_Subp_Decl (N : Node_Id) return Node_Id is
-                                             Cur : Node_Id := N;
-                                          begin
-                                             for Step in 1 .. 16 loop
-                                                exit when not Node_Valid (Cur);
-                                                declare
-                                                   CR : constant Node_Rec := Get_Node (Cur);
-                                                begin
-                                                   if CR.Elem_Kind = An_Expression then
-                                                      if Node_Valid (CR.Sem_Decl) then
-                                                         Cur := CR.Sem_Decl;
-                                                      elsif Node_Valid (CR.Sem_Def) then
-                                                         Cur := Decl_Of_Def_Name (CR.Sem_Def);
-                                                      else
-                                                         return Nil_Node_Id;
-                                                      end if;
-                                                   elsif CR.Elem_Kind = A_Declaration
-                                                     and then CR.Decl_Kind in
-                                                       A_Procedure_Renaming_Declaration
-                                                       | A_Function_Renaming_Declaration
-                                                     and then Node_Valid (CR.C2)
-                                                   then
-                                                      Cur := CR.C2;
-                                                   else
-                                                      return Cur;
-                                                   end if;
-                                                end;
-                                             end loop;
-                                             return Cur;
-                                          end Unwind_Subp_Decl;
-
-                                          function Unwind_Pkg_Decl (N : Node_Id) return Node_Id is
-                                             Cur : Node_Id := N;
-                                          begin
-                                             for Step in 1 .. 16 loop
-                                                exit when not Node_Valid (Cur);
-                                                declare
-                                                   CR : constant Node_Rec := Get_Node (Cur);
-                                                begin
-                                                   if CR.Elem_Kind = An_Expression then
-                                                      if Node_Valid (CR.Sem_Decl) then
-                                                         Cur := CR.Sem_Decl;
-                                                      elsif Node_Valid (CR.Sem_Def) then
-                                                         Cur := Decl_Of_Def_Name (CR.Sem_Def);
-                                                      else
-                                                         return Nil_Node_Id;
-                                                      end if;
-                                                   elsif CR.Elem_Kind = A_Declaration
-                                                     and then CR.Decl_Kind = A_Package_Renaming_Declaration
-                                                     and then Node_Valid (CR.C2)
-                                                   then
-                                                      Cur := CR.C2;
-                                                   else
-                                                      return Cur;
-                                                   end if;
-                                                end;
-                                             end loop;
-                                             return Cur;
-                                          end Unwind_Pkg_Decl;
-
-                                          function Same_Entity_Or_Inst (A, B : Node_Id) return Boolean is
-                                          begin
-                                             return Node_Valid (A) and then Node_Valid (B)
-                                               and then (A = B
-                                                         or else (Get_Node (B).Is_Part_Of_Instance
-                                                                  and then Get_Node (B).Sem_Inst_From = A)
-                                                         or else (Get_Node (A).Is_Part_Of_Instance
-                                                                  and then Get_Node (A).Sem_Inst_From = B));
-                                          end Same_Entity_Or_Inst;
-                                       begin
-                                          Collect_Formal_Params
-                                            (Get_Node (Want_Gen).L5, GP_Names, GP_Decls);
-                                          declare
-                                             Num_GP   : constant Natural := Natural (GP_Names.Length);
-                                             Expl_Act : Node_Id_Array (1 .. Num_GP) :=
-                                               (others => Nil_Node_Id);
-                                             Has_Expl : Boolean_Array (1 .. Num_GP) :=
-                                               (others => False);
-                                             Pos_AI   : Natural := 0;
-                                          begin
-                                             for AI in 1 .. List_Length (FR.L2) loop
-                                                declare
-                                                   FA  : constant Node_Id  := List_Item (FR.L2, AI);
-                                                   FAR : constant Node_Rec := Get_Node (FA);
-                                                begin
-                                                   if not Node_Valid (FAR.C1) then
-                                                      Pos_AI := Pos_AI + 1;
-                                                      if Pos_AI <= Num_GP then
-                                                         Expl_Act (Pos_AI) := FAR.C2;
-                                                         Has_Expl (Pos_AI) := True;
-                                                      end if;
-                                                   else
-                                                      for GI in 1 .. Num_GP loop
-                                                         if Same_Name
-                                                           (Simple_Name (GP_Names (GI)),
-                                                            Simple_Name (FAR.C1))
-                                                         then
-                                                            Expl_Act (GI) := FAR.C2;
-                                                            Has_Expl (GI) := True;
-                                                            exit;
-                                                         end if;
-                                                      end loop;
-                                                   end if;
-                                                end;
-                                             end loop;
-
-                                             for GI in 1 .. Num_GP loop
-                                                declare
-                                                   GP_N    : constant Node_Id := GP_Names (GI);
-                                                   FP_F    : constant Node_Id := GP_Decls (GI);
-                                                   FP_FK   : constant Declaration_Kinds :=
-                                                     Get_Node (FP_F).Decl_Kind;
-                                                   Act_Key : constant Node_Id :=
-                                                     (if AP_Info.Inst_Actuals.Contains (GP_N) then GP_N
-                                                      elsif AP_Info.Inst_Actuals.Contains (FP_F) then FP_F
-                                                      else Nil_Node_Id);
-                                                   FP_Act_N : Node_Id :=
-                                                     (if Has_Expl (GI) then Expl_Act (GI)
-                                                      elsif FP_Info.Inst_Actuals.Contains (GP_N)
-                                                      then FP_Info.Inst_Actuals.Element (GP_N)
-                                                      elsif FP_Info.Inst_Actuals.Contains (FP_F)
-                                                      then FP_Info.Inst_Actuals.Element (FP_F)
-                                                      else Nil_Node_Id);
-                                                begin
-                                                   if Node_Valid (Act_Key) then
-                                                      if FP_FK = A_Formal_Type_Declaration
-                                                        and then Node_Valid (FP_Act_N)
-                                                      then
-                                                         declare
-                                                            Raw_Exp : constant Node_Id :=
-                                                              (if Get_Node (FP_Act_N).Elem_Kind = A_Declaration
-                                                               then FP_Act_N
-                                                               elsif Node_Valid (Get_Node (FP_Act_N).Sem_Type)
-                                                               then Get_Node (FP_Act_N).Sem_Type
-                                                               elsif Node_Valid (Get_Node (FP_Act_N).Sem_Decl)
-                                                               then Get_Node (FP_Act_N).Sem_Decl
-                                                               else Resolve_Subtype_Mark (S, FP_Act_N));
-                                                            Exp_T : constant Node_Id :=
-                                                              Subst_Type (Raw_Exp, Actual_Map);
-                                                            Got_T : constant Node_Id :=
-                                                              AP_Info.Inst_Actuals.Element (Act_Key);
-                                                         begin
-                                                            if Node_Valid (Exp_T)
-                                                              and then Node_Valid (Got_T)
-                                                              and then not Subtypes_Statically_Match
-                                                                (S, Exp_T, Got_T)
-                                                            then
-                                                               Sem_Error
-                                                                 (S, Act,
-                                                                  "formal package actual type does not statically match instance actual (RM 12.7(6))");
-                                                            end if;
-                                                         end;
-                                                      elsif FP_FK = A_Formal_Object_Declaration then
-                                                         if not Node_Valid (FP_Act_N)
-                                                           and then Node_Valid (Get_Node (FP_F).C2)
-                                                         then
-                                                            FP_Act_N := Get_Node (FP_F).C2;
-                                                         end if;
-                                                         if Node_Valid (FP_Act_N) then
-                                                            declare
-                                                               FP_Act   : Node_Id := FP_Act_N;
-                                                               Inst_Act : constant Node_Id :=
-                                                                 AP_Info.Inst_Actuals.Element (Act_Key);
-                                                               Raw_D    : constant Node_Id :=
-                                                                 Unwind_Obj_Decl (FP_Act);
-                                                            begin
-                                                               if Node_Valid (Raw_D)
-                                                                 and then Actual_Map.Contains (Raw_D)
-                                                               then
-                                                                  FP_Act := Actual_Map.Element (Raw_D);
-                                                               end if;
-                                                               if Get_Node (FP_F).Mode_Kind = An_In_Out_Mode then
-                                                                  declare
-                                                                     D1 : constant Node_Id :=
-                                                                       Unwind_Obj_Decl (FP_Act);
-                                                                     D2 : constant Node_Id :=
-                                                                       Unwind_Obj_Decl (Inst_Act);
-                                                                  begin
-                                                                     if not Same_Entity_Or_Inst (D1, D2) then
-                                                                        Sem_Error
-                                                                          (S, Act,
-                                                                           "formal package 'in out' actual object does not match instance actual (RM 12.7(6))");
-                                                                     end if;
-                                                                  end;
-                                                               else
-                                                                  declare
-                                                                     V1      : constant Static_Val :=
-                                                                       Eval_Static (S, FP_Act);
-                                                                     V2      : constant Static_Val :=
-                                                                       Eval_Static (S, Inst_Act);
-                                                                     Matched : Boolean := False;
-                                                                  begin
-                                                                     if V1.Kind = SV_Null
-                                                                       or else V2.Kind = SV_Null
-                                                                     then
-                                                                        Matched :=
-                                                                          (V1.Kind = SV_Null
-                                                                           and then V2.Kind = SV_Null);
-                                                                     elsif V1.Kind /= SV_None
-                                                                       or else V2.Kind /= SV_None
-                                                                     then
-                                                                        Matched := Static_Vals_Equal (V1, V2);
-                                                                     else
-                                                                        Matched := Same_Entity_Or_Inst
-                                                                          (Unwind_Obj_Decl (FP_Act),
-                                                                           Unwind_Obj_Decl (Inst_Act));
-                                                                     end if;
-                                                                     if not Matched then
-                                                                        Sem_Error
-                                                                          (S, Act,
-                                                                           "formal package 'in' actual expression does not match instance actual (RM 12.7(6-8))");
-                                                                     end if;
-                                                                  end;
-                                                               end if;
-                                                            end;
-                                                         end if;
-                                                      elsif FP_FK in
-                                                        A_Formal_Procedure_Declaration
-                                                        | A_Formal_Function_Declaration
-                                                      then
-                                                         if Node_Valid (FP_Act_N) then
-                                                            declare
-                                                               FP_S   : Node_Id := Unwind_Subp_Decl (FP_Act_N);
-                                                               Inst_S : constant Node_Id :=
-                                                                 Unwind_Subp_Decl
-                                                                   (AP_Info.Inst_Actuals.Element (Act_Key));
-                                                               FP_S_Par : Node_Id := Nil_Node_Id;
-                                                            begin
-                                                               if Node_Valid (FP_S)
-                                                                 and then Actual_Map.Contains (FP_S)
-                                                               then
-                                                                  FP_S := Unwind_Subp_Decl
-                                                                    (Actual_Map.Element (FP_S));
-                                                               end if;
-                                                               -- Skip rejecting if defaulted FP_S is an
-                                                               -- unsubstituted op of Want_Gen's own formal type.
-                                                               if Node_Valid (FP_S) then
-                                                                  FP_S_Par := Get_Node (FP_S).Parent;
-                                                                  if Node_Valid (FP_S_Par)
-                                                                    and then Get_Node (FP_S_Par).Elem_Kind =
-                                                                      A_Definition
-                                                                  then
-                                                                     FP_S_Par := Get_Node (FP_S_Par).Parent;
-                                                                  end if;
-                                                               end if;
-                                                               if Node_Valid (FP_S) and then Node_Valid (Inst_S)
-                                                                 and then not (not Has_Expl (GI)
-                                                                               and then Node_Valid (FP_S_Par)
-                                                                               and then Get_Node (FP_S_Par).Decl_Kind =
-                                                                                 A_Formal_Type_Declaration)
-                                                                 and then not Same_Entity_Or_Inst (FP_S, Inst_S)
-                                                               then
-                                                                  Sem_Error
-                                                                    (S, Act,
-                                                                     "formal package actual subprogram does not match instance actual (RM 12.7(6))");
-                                                               end if;
-                                                            end;
-                                                         end if;
-                                                      elsif FP_FK in
-                                                        A_Formal_Package_Declaration
-                                                        | A_Formal_Package_Declaration_With_Box
-                                                      then
-                                                         if Node_Valid (FP_Act_N) then
-                                                            declare
-                                                               FP_P   : Node_Id := Unwind_Pkg_Decl (FP_Act_N);
-                                                               Inst_P : constant Node_Id :=
-                                                                 Unwind_Pkg_Decl
-                                                                   (AP_Info.Inst_Actuals.Element (Act_Key));
-                                                            begin
-                                                               if Node_Valid (FP_P)
-                                                                 and then Actual_Map.Contains (FP_P)
-                                                               then
-                                                                  FP_P := Unwind_Pkg_Decl
-                                                                    (Actual_Map.Element (FP_P));
-                                                               end if;
-                                                               if Node_Valid (FP_P) and then Node_Valid (Inst_P)
-                                                                 and then not Same_Entity_Or_Inst (FP_P, Inst_P)
-                                                               then
-                                                                  Sem_Error
-                                                                    (S, Act,
-                                                                     "formal package actual package does not match instance actual (RM 12.7(6))");
-                                                               end if;
-                                                            end;
-                                                         end if;
-                                                      end if;
-                                                   end if;
-                                                end;
-                                             end loop;
-                                          end;
-                                       end;
-                                    end if;
-                                 end;
-                                 Resolved_Act (K) := Act_Pkg;
-                                 Actual_Map.Include (FD, Act_Pkg);
-                                 Actual_Map.Include (FN, Act_Pkg);
-                                 -- Merge formal package instance actuals so subsequent formals
-                                 -- referencing H.Elem substitute to Act_Elem (RM 12.7(10)).
-                                 if Has_Sem (Act_Pkg) then
-                                    Merge_Actual_Map (Actual_Map, Get_Sem (S, Act_Pkg).Inst_Actuals);
-                                 end if;
-                              end if;
-                           end;
+                           Resolve_And_Validate_Formal_Pkg_Actual
+                             (S, FD, FN, Act, Actual_Map, Resolved_Act (K));
                         end if;
 
                      when others =>
@@ -5640,288 +5564,18 @@ package body A95_Sem.Generics is
                   Formal_Alias_Defs : Node_Vecs.Vector;
                   Formal_Objs       : Node_Vecs.Vector;
                begin
-                  for K in 1 .. Num_Formals loop
-                     declare
-                        FD    : constant Node_Id  := Formal_Decls (K);
-                        FN    : constant Node_Id  := Formal_Names (K);
-                        FR    : constant Node_Rec := Get_Node (FD);
-                        Act_D : constant Node_Id  := Resolved_Act (K);
-                        Alias : constant Node_Id  := New_Node (Rec.Unit, A_Declaration, Rec.Span);
-                        ADef  : constant Node_Id  := New_Node (Rec.Unit, A_Defining_Name, Rec.Span);
-                        AR    : Node_Rec := Get_Node (Alias);
-                        ADR   : Node_Rec := Get_Node (ADef);
-                     begin
-                        ADR.Def_Name_Kind       := Get_Node (FN).Def_Name_Kind;
-                        ADR.Op_Kind             := Get_Node (FN).Op_Kind;
-                        ADR.Name                := Simple_Name (FN);
-                        ADR.Parent              := Alias;
-                        ADR.Sem_Decl            := Alias;
-                        ADR.Is_Part_Of_Implicit := True;
-                        ADR.Is_Part_Of_Instance := True;
-                        ADR.Sem_Inst_From       := FN;
-
-                        AR.Parent               := Inst_Decl;
-                        AR.L1                   := Make_List_1 (ADef, Parent => Alias);
-                        AR.Is_Part_Of_Implicit  := True;
-                        AR.Is_Part_Of_Instance  := True;
-                        AR.Sem_Inst_From        := FD;
-
-                        case FR.Decl_Kind is
-                           when A_Formal_Type_Declaration =>
-                              AR.Decl_Kind := A_Subtype_Declaration;
-                              if Node_Valid (Act_D) then
-                                 -- Build synthetic subtype indication so Unwind_One_Subtype works
-                                 declare
-                                    SI  : constant Node_Id :=
-                                      New_Node (Rec.Unit, A_Definition, Rec.Span);
-                                    SIR : Node_Rec := Get_Node (SI);
-                                 begin
-                                    SIR.Def_Kind            := A_Subtype_Indication;
-                                    SIR.C1                  := Act_Expr_N (K);
-                                    SIR.Sem_Type            := Act_D;
-                                    SIR.Parent              := Alias;
-                                    SIR.Is_Part_Of_Implicit := True;
-                                    SIR.Is_Part_Of_Instance := True;
-                                    Set_Node (SI, SIR);
-                                    AR.C2 := SI;
-                                 end;
-                                 AR.Sem_Type          := Act_D;
-                                 AR.Sem_Base_Type     := Base_Type_Decl (Act_D);
-                                 AR.Sem_Root_Type     := Root_Type_Decl (Act_D);
-                                 AR.Is_Tagged         := Is_Tagged (Act_D);
-                                 AR.Is_Limited        := Is_Limited (Act_D);
-                                 AR.Is_Abstract       := Is_Abstract_Type (Act_D);
-                                 AR.Is_Class_Wide     := Is_Class_Wide (Act_D);
-                                 -- RM 4.9(26): Formal scalar type instantiated with a static
-                                 -- actual subtype becomes a static subtype in the instance.
-                                 if Is_Scalar (Act_D) and then not Has_Sem (Act_D) then
-                                    Compute_Static_Bounds (S, Act_D);
-                                 end if;
-                                 AR.Is_Static_Subtype := Get_Node (Act_D).Is_Static_Subtype;
-                                 ADR.Sem_Type         := Alias;
-                                 Set_Node (Alias, AR);
-                                 Set_Node (ADef, ADR);
-                                 if Has_Sem (Act_D) then
-                                    Put_Sem (S, Alias, Get_Sem (S, Act_D));
-                                 end if;
-                                 Copy_Owner_Syms (S, Full_Type_Decl (Act_D), Alias, Copy_Priv => True);
-                                 Add_Use_Type (S, Act_D);
-                                 -- RM 12.5.1(21): For formal derived types, expose Act_D's
-                                 -- primitive operations in the instantiation scope.
-                                 if Node_Valid (FR.C2) then
-                                    if Get_Node (FR.C2).Formal_Type_Kind =
-                                      A_Formal_Derived_Type_Definition
-                                    then
-                                       Enter_Actual_Derived_Primitives (S, Act_D, FD, Actual_Map);
-                                    elsif Get_Node (FR.C2).Formal_Type_Kind in
-                                      A_Formal_Private_Type_Definition
-                                      | A_Formal_Tagged_Private_Type_Definition
-                                      and then not Is_Limited (FD)
-                                    then
-                                       Enter_Actual_Primitive_Eq (S, Act_D);
-                                    end if;
-                                 end if;
-                              else
-                                 Set_Node (Alias, AR);
-                                 Set_Node (ADef, ADR);
-                              end if;
-                              Enter_Decl (S, ADef, Allow_Over => False, Check_Homo => False);
-                              Formal_Alias_Defs.Append (ADef);
-
-                           when A_Formal_Object_Declaration =>
-                              declare
-                                 Exp_T    : constant Node_Id := Subst_Type (FR.Sem_Type, Actual_Map);
-                                 Is_C     : constant Boolean :=
-                                   (FR.Mode_Kind in A_Default_In_Mode | An_In_Mode);
-                                 Init_N   : Node_Id := Act_Expr_N (K);
-                              begin
-                                 -- If using default expression from generic template, clone and
-                                 -- re-resolve in SK_Generic so earlier formals bind to aliases.
-                                 if Is_C and then not Has_Actual (K) and then Node_Valid (FR.C2) then
-                                    declare
-                                       Def_Map : Node_Node_Maps.Map;
-                                       Cloned_Def : constant Node_Id :=
-                                         Clone_Subtree
-                                           (Root      => FR.C2,
-                                            Dest_Unit => Rec.Unit,
-                                            New_Par   => Alias,
-                                            Node_Map  => Def_Map,
-                                            Mark_Inst => True);
-                                       Ignored : Node_Id;
-                                    begin
-                                       Reset_Cloned_Semantics (Cloned_Def);
-                                       Ignored := Resolve_Expr (S, Cloned_Def, Expected_T => Exp_T);
-                                       pragma Unreferenced (Ignored);
-                                       Init_N := Cloned_Def;
-                                    end;
-                                 end if;
-
-                                 if Is_C then
-                                    AR.Decl_Kind := A_Constant_Declaration;
-                                 else
-                                    AR.Decl_Kind := An_Object_Renaming_Declaration;
-                                 end if;
-                                 AR.C2           := Init_N;
-                                 AR.Sem_Type     := Exp_T;
-                                 AR.Sem_Decl     := Act_D;
-                                 AR.Is_Constant  := Is_C;
-                                 -- RM 3.10(9), 12.4(9): generic formal object of a tagged type is aliased
-                                 if Node_Valid (Exp_T) and then Is_Tagged (Exp_T) then
-                                    AR.Is_Aliased  := True;
-                                    ADR.Is_Aliased := True;
-                                 end if;
-                                 ADR.Sem_Type    := Exp_T;
-                                 ADR.Is_Constant := Is_C;
-                                 if Is_C and then Node_Valid (Init_N) then
-                                    if not Has_Sem (Init_N) then
-                                       declare
-                                          Ign_SV : constant Static_Val := Eval_Static (S, Init_N);
-                                          pragma Unreferenced (Ign_SV);
-                                       begin
-                                          null;
-                                       end;
-                                    end if;
-                                    if Has_Sem (Init_N) then
-                                       Put_Sem (S, Alias, Get_Sem (S, Init_N));
-                                       Put_Sem (S, ADef, Get_Sem (S, Init_N));
-                                       AR.Is_Static_Expr  := Get_Node (Init_N).Is_Static_Expr;
-                                       ADR.Is_Static_Expr := AR.Is_Static_Expr;
-                                    end if;
-                                 end if;
-                                 Set_Node (Alias, AR);
-                                 Set_Node (ADef, ADR);
-                                 Enter_Decl (S, ADef, Allow_Over => False, Check_Homo => False);
-                                 Formal_Alias_Defs.Append (ADef);
-                                 Formal_Objs.Append (Alias);
-                              end;
-
-                           when A_Formal_Procedure_Declaration | A_Formal_Function_Declaration =>
-                              if FR.Decl_Kind = A_Formal_Function_Declaration then
-                                 AR.Decl_Kind := A_Function_Renaming_Declaration;
-                                 AR.Sem_Type  := Subst_Type (FR.Sem_Type, Actual_Map);
-                              else
-                                 AR.Decl_Kind := A_Procedure_Renaming_Declaration;
-                              end if;
-                              AR.Is_Part_Of_Instance := True;
-                              AR.Sem_Decl := Act_D;
-                              -- RM 12.6(8), 12.3(13): Formal subprogram alias keeps the formal's
-                              -- own parameter names and defaults, with formal types substituted.
-                              declare
-                                 P_Map  : Node_Node_Maps.Map;
-                                 New_Ps : Node_Vecs.Vector;
-                              begin
-                                 for PI in 1 .. List_Length (FR.L2) loop
-                                    declare
-                                       OP : constant Node_Id := List_Item (FR.L2, PI);
-                                       NP : constant Node_Id :=
-                                         Clone_Subtree (OP, Rec.Unit, Alias, P_Map);
-                                       PR : Node_Rec := Get_Node (NP);
-                                       ST : constant Node_Id := Subst_Type (PR.Sem_Type, Actual_Map);
-                                    begin
-                                       PR.Sem_Type := ST;
-                                       Set_Node (NP, PR);
-                                       if Node_Valid (PR.C1) and then Node_Valid (ST) then
-                                          declare
-                                             C1R : Node_Rec := Get_Node (PR.C1);
-                                          begin
-                                             C1R.Sem_Type := ST;
-                                             C1R.Sem_Decl := ST;
-                                             Set_Node (PR.C1, C1R);
-                                          end;
-                                       end if;
-                                       if Node_Valid (PR.C2) then
-                                          declare
-                                             Dummy_DT : constant Node_Id :=
-                                               Resolve_Expr (S, PR.C2, Expected_T => ST);
-                                             pragma Unreferenced (Dummy_DT);
-                                          begin
-                                             null;
-                                          end;
-                                       end if;
-                                       for PJ in 1 .. List_Length (PR.L1) loop
-                                          declare
-                                             PN  : constant Node_Id := List_Item (PR.L1, PJ);
-                                             PNR : Node_Rec := Get_Node (PN);
-                                          begin
-                                             PNR.Sem_Type := ST;
-                                             PNR.Sem_Decl := NP;
-                                             Set_Node (PN, PNR);
-                                          end;
-                                       end loop;
-                                       New_Ps.Append (NP);
-                                    end;
-                                 end loop;
-                                 AR.L2 := Make_List (New_Ps, Parent => Alias);
-                              end;
-                              AR.C1 := FR.C1;
-                              if Node_Valid (Act_Expr_N (K))
-                                and then Get_Node (Act_Expr_N (K)).Elem_Kind = An_Expression
-                                and then Get_Node (Act_Expr_N (K)).Expr_Kind = An_Attribute_Reference
-                              then
-                                 AR.C2 := Act_Expr_N (K);
-                              elsif Node_Valid (Act_D) then
-                                 declare
-                                    Src_Subp : Node_Id := Act_D;
-                                 begin
-                                    if Get_Node (Act_D).Decl_Kind in
-                                      A_Procedure_Instantiation | A_Function_Instantiation
-                                      and then Node_Valid (Get_Node (Act_D).Sem_Decl)
-                                    then
-                                       Src_Subp := Get_Node (Act_D).Sem_Decl;
-                                    end if;
-                                    if Get_Node (Act_D).Decl_Kind = An_Entry_Declaration
-                                      and then Node_Valid (Act_Expr_N (K))
-                                    then
-                                       AR.C2 := Act_Expr_N (K);
-                                    end if;
-                                    if not Node_Valid (AR.Sem_Type) then
-                                       AR.Sem_Type := Get_Node (Src_Subp).Sem_Type;
-                                    end if;
-                                 end;
-                              end if;
-                              ADR.Sem_Type := AR.Sem_Type;
-                              Set_Node (Alias, AR);
-                              Set_Node (ADef, ADR);
-                              Enter_Decl (S, ADef, Allow_Over => True, Check_Homo => False);
-                              Formal_Alias_Defs.Append (ADef);
-                              if FR.Decl_Kind = A_Formal_Function_Declaration then
-                                 declare
-                                    Neq_Def : Node_Id;
-                                 begin
-                                    A95_Sem.Decls.Synthesize_Implicit_Neq
-                                      (S, Alias, Neq_Def, Allow_Implicit => True);
-                                    if Node_Valid (Neq_Def) then
-                                       Formal_Alias_Defs.Append (Neq_Def);
-                                    end if;
-                                 end;
-                              end if;
-
-                           when A_Formal_Package_Declaration |
-                                A_Formal_Package_Declaration_With_Box =>
-                              AR.Decl_Kind := A_Package_Renaming_Declaration;
-                              AR.Sem_Decl  := Act_D;
-                              Set_Node (Alias, AR);
-                              Set_Node (ADef, ADR);
-                              -- RM 12.7(10): Only a formal package with (<>) exposes the
-                              -- template's formal parameters as visible declarations.
-                              if Node_Valid (Act_D)
-                                and then FR.Decl_Kind = A_Formal_Package_Declaration_With_Box
-                                and then Has_Sem (Act_D)
-                                and then not Get_Sem (S, Act_D).Formal_Alias_Defs.Is_Empty
-                              then
-                                 Copy_Owner_Syms (S, Act_D, Alias, Copy_Priv => True);
-                                 for FDef of Get_Sem (S, Act_D).Formal_Alias_Defs loop
-                                    Add_Owner_Sym (S, Alias, FDef, Is_Private => False);
-                                 end loop;
-                              end if;
-                              Enter_Decl (S, ADef, Allow_Over => False, Check_Homo => False);
-                              Formal_Alias_Defs.Append (ADef);
-
-                           when others =>
-                              null;
-                        end case;
-                     end;
-                  end loop;
+                  Bind_Formal_Aliases
+                    (S                 => S,
+                     Owner_Decl        => Inst_Decl,
+                     Formal_Names      => Formal_Names,
+                     Formal_Decls      => Formal_Decls,
+                     Has_Actual        => Has_Actual,
+                     Resolved_Act      => Resolved_Act,
+                     Act_Expr_N        => Act_Expr_N,
+                     Actual_Map        => Actual_Map,
+                     Formal_Alias_Defs => Formal_Alias_Defs,
+                     Formal_Objs       => Formal_Objs,
+                     Is_Full_Inst      => True);
 
                   -- Save formal alias & object metadata on Inst_Decl (for codegen & deferred bodies)
                   declare

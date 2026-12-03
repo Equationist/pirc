@@ -42,6 +42,21 @@ package Ada95_Rt_Conc is
    function Task_Self return Long_Integer;
    pragma Export (C, Task_Self, "__ada_task_self");
 
+   function Task_Current_Id return Long_Integer;
+   pragma Export (C, Task_Current_Id, "__ada_task_current_id");
+
+   function Task_Id_Terminated (Task_Ptr : Long_Integer) return Boolean;
+   pragma Export (C, Task_Id_Terminated, "__ada_task_id_terminated");
+
+   function Task_Id_Callable (Task_Ptr : Long_Integer) return Boolean;
+   pragma Export (C, Task_Id_Callable, "__ada_task_id_callable");
+
+   procedure Task_Id_Abort (Task_Ptr : Long_Integer);
+   pragma Export (C, Task_Id_Abort, "__ada_task_id_abort");
+
+   function Task_Id_Image (Task_Ptr : Long_Integer; Out_Len : Long_Integer) return Long_Integer;
+   pragma Export (C, Task_Id_Image, "__ada_task_id_image");
+
    function Task_Callable (Task_Ptr : Long_Integer) return Integer;
    pragma Export (C, Task_Callable, "__ada_task_callable");
 
@@ -103,9 +118,6 @@ package Ada95_Rt_Conc is
       Barrier_Tbl : Long_Integer;
       Body_Tbl    : Long_Integer) return Long_Integer;
    pragma Export (C, Prot_Create, "__ada_prot_create");
-
-   procedure Prot_Destroy (Hdr : Long_Integer);
-   pragma Export (C, Prot_Destroy, "__ada_prot_destroy");
 
    procedure Prot_Lock (Hdr : Long_Integer);
    pragma Export (C, Prot_Lock, "__ada_prot_lock");

@@ -483,7 +483,7 @@ package body A95_CG_Stmt.Decls is
                               Emit_Inst (Ctx.E, B & " = load.i8 " & To_String (FP) & ", align 1");
                               Emit_Inst (Ctx.E, Raw64 & " = zext.i64 " & B);
                            end;
-                        elsif Eff_Span <= 2 then
+                        elsif Eff_Span = 2 then
                            declare
                               H : constant String := Next_Reg (Ctx.E, "odbh");
                            begin
@@ -2627,19 +2627,7 @@ package body A95_CG_Stmt.Decls is
                                  TI.Elem_Type, ESz, EAl, Has_Src => True,
                                  Is_Agg_Init => A95_CG_Expr.Composite.Is_Pure_Aggregate_Expr (Ctx, Init_Expr));
                            else
-                              declare
-                                 Has_B : constant String := Next_Reg (Ctx.E, "ahb");
-                                 L_Cp  : constant String := Next_Label (Ctx.E, "acp");
-                                 L_Dn  : constant String := Next_Label (Ctx.E, "adn");
-                              begin
-                                 Emit_Inst (Ctx.E, Has_B & " = cmp_gt_s.i64 " & To_String (Bytes_R) & ", 0");
-                                 Emit_Term (Ctx.E, "br " & Has_B & ", " & L_Cp & ", " & L_Dn);
-                                 Emit_Label (Ctx.E, L_Cp);
-                                 Emit_Inst (Ctx.E, "memcpy " & To_String (Buf_Ptr) & ", " & To_String (IV.Reg) &
-                                   ", " & To_String (Bytes_R) & ", align " & Img (EAl));
-                                 Emit_Term (Ctx.E, "jmp " & L_Dn);
-                                 Emit_Label (Ctx.E, L_Dn);
-                              end;
+                              Emit_Guarded_Memcpy (Ctx, To_String (Buf_Ptr), To_String (IV.Reg), To_String (Bytes_R), EAl);
                            end if;
                            A95_CG_Expr.Arrays.Emit_Store_Arr_Desc
                              (Ctx, To_String (Desc), To_String (Buf_Ptr), Firsts, Lasts, ND);
@@ -2693,10 +2681,13 @@ package body A95_CG_Stmt.Decls is
                            Emit_Inst (Ctx.E, "memcpy " & To_String (Buf_R) & ", " & To_String (IV.Reg) &
                              ", " & To_String (Sz_R) & ", align 8");
                            Emit_Inst (Ctx.E, "store.ptr " & To_String (Buf_R) & ", " & To_String (Slot_Ptr) & ", align 8");
-                           if TI.Is_Controlled or else Is_Controlled_Type (Ctx.Sem.all, Obj_Type) then
-                              if not A95_CG_Expr.Composite.Is_Pure_Aggregate_Expr (Ctx, Init_Expr) then
-                                 A95_CG_Expr.Composite.Emit_Controlled_Adjust (Ctx, To_String (Buf_R), Obj_Type);
-                              end if;
+                           -- RM 7.6(9.1), 7.6.1(3,16): Always dispatch via Emit_Deep_Adjust /
+                           -- Emit_Register_Finalizer so concrete extensions with controlled
+                           -- components are adjusted/finalized and Adjust exceptions become Program_Error!
+                           if not A95_CG_Expr.Composite.Is_Pure_Aggregate_Expr (Ctx, Init_Expr) then
+                              A95_CG_Expr.Composite.Emit_Deep_Adjust
+                                (Ctx, To_String (Buf_R), Obj_Type, Register_Fin => True);
+                           else
                               A95_CG_Expr.Composite.Emit_Register_Finalizer (Ctx, To_String (Buf_R), Obj_Type);
                            end if;
                         end;
@@ -2900,19 +2891,8 @@ package body A95_CG_Stmt.Decls is
                                           TI.Elem_Type, ESz, EAl, Has_Src => True,
                                           Is_Agg_Init => A95_CG_Expr.Composite.Is_Pure_Aggregate_Expr (Ctx, Init_Expr));
                                     else
-                                       declare
-                                          Has_B : constant String := Next_Reg (Ctx.E, "ahb");
-                                          L_Cp  : constant String := Next_Label (Ctx.E, "acp");
-                                          L_Dn  : constant String := Next_Label (Ctx.E, "adn");
-                                       begin
-                                          Emit_Inst (Ctx.E, Has_B & " = cmp_gt_s.i64 " & To_String (Bytes_R) & ", 0");
-                                          Emit_Term (Ctx.E, "br " & Has_B & ", " & L_Cp & ", " & L_Dn);
-                                          Emit_Label (Ctx.E, L_Cp);
-                                          Emit_Inst (Ctx.E, "memcpy " & To_String (Buf_Ptr) & ", " & To_String (IV.Reg) &
-                                            ", " & To_String (Bytes_R) & ", align " & Img (EAl));
-                                          Emit_Term (Ctx.E, "jmp " & L_Dn);
-                                          Emit_Label (Ctx.E, L_Dn);
-                                       end;
+                                       Emit_Guarded_Memcpy
+                                         (Ctx, To_String (Buf_Ptr), To_String (IV.Reg), To_String (Bytes_R), EAl);
                                     end if;
                                  end;
                               end;
@@ -3388,7 +3368,9 @@ package body A95_CG_Stmt.Decls is
                   declare
                      Des_T : constant Node_Id := Designated_Type (Decl);
                   begin
-                     if Node_Valid (Des_T) and then Type_Has_Controlled_Parts (Ctx, Des_T) then
+                     if Node_Valid (Des_T)
+                       and then (Type_Has_Controlled_Parts (Ctx, Des_T) or else Is_Class_Wide (Des_T))
+                     then
                         declare
                            Col_Fin : Unbounded_String;
                            DN      : constant Node_Id := First_Def_Name (Decl);
@@ -5145,94 +5127,6 @@ package body A95_CG_Stmt.Decls is
                   then Rec.Sem_Decl
                   else Nil_Node_Id);
 
-               function Var_Type_Has_Task (T : Node_Id; Depth : Natural := 0) return Boolean;
-
-               function Comps_Have_Task (Items : List_Slice; Depth : Natural) return Boolean is
-               begin
-                  for CI in 1 .. List_Length (Items) loop
-                     declare
-                        C  : constant Node_Id := List_Item (Items, CI);
-                        CR : constant Node_Rec := Get_Node (C);
-                     begin
-                        if CR.Elem_Kind = A_Declaration and then CR.Decl_Kind = A_Component_Declaration then
-                           declare
-                              CT : constant Node_Id :=
-                                (if Node_Valid (CR.Sem_Type) then CR.Sem_Type else Resolve_Type_Mark (CR.C1));
-                           begin
-                              if Node_Valid (CT) and then Var_Type_Has_Task (CT, Depth + 1) then
-                                 return True;
-                              end if;
-                           end;
-                        elsif CR.Elem_Kind = A_Definition and then CR.Def_Kind = A_Variant_Part then
-                           for VI in 1 .. List_Length (CR.L1) loop
-                              if Comps_Have_Task (Get_Node (List_Item (CR.L1, VI)).L2, Depth + 1) then
-                                 return True;
-                              end if;
-                           end loop;
-                        end if;
-                     end;
-                  end loop;
-                  return False;
-               end Comps_Have_Task;
-
-               function Var_Type_Has_Task (T : Node_Id; Depth : Natural := 0) return Boolean is
-                  FT : Node_Id;
-               begin
-                  if not Node_Valid (T) or else Depth > 8 then
-                     return False;
-                  end if;
-                  FT := Full_Type_Decl (Base_Type_Decl (T));
-                  if not Node_Valid (FT) then
-                     return False;
-                  end if;
-                  if Is_Task_Type (FT) then
-                     return True;
-                  elsif Is_Array (FT) then
-                     return Var_Type_Has_Task (Array_Component_Type (FT), Depth + 1);
-                  elsif Is_Record (FT) then
-                     declare
-                        TDef : constant Node_Id := Get_Node (FT).C2;
-                     begin
-                        if Node_Valid (TDef) and then Get_Node (TDef).Def_Kind = A_Type_Definition then
-                           declare
-                              TDR     : constant Node_Rec := Get_Node (TDef);
-                              Rec_Def : Node_Id := Nil_Node_Id;
-                           begin
-                              case TDR.Type_Kind is
-                                 when A_Record_Type_Definition | A_Tagged_Record_Type_Definition =>
-                                    Rec_Def := TDR.C1;
-                                 when A_Derived_Record_Extension_Definition =>
-                                    declare
-                                       Par_T : constant Node_Id := Resolve_Type_Mark (TDR.C1);
-                                    begin
-                                       if Node_Valid (Par_T) and then Par_T /= FT
-                                         and then Var_Type_Has_Task (Par_T, Depth + 1)
-                                       then
-                                          return True;
-                                       end if;
-                                    end;
-                                    Rec_Def := TDR.C2;
-                                 when A_Derived_Type_Definition =>
-                                    declare
-                                       Par_T : constant Node_Id := Resolve_Type_Mark (TDR.C1);
-                                    begin
-                                       if Node_Valid (Par_T) and then Par_T /= FT then
-                                          return Var_Type_Has_Task (Par_T, Depth + 1);
-                                       end if;
-                                    end;
-                                 when others =>
-                                    null;
-                              end case;
-                              if Node_Valid (Rec_Def) and then Get_Node (Rec_Def).Def_Kind = A_Record_Definition then
-                                 return Comps_Have_Task (Get_Node (Rec_Def).L1, Depth + 1);
-                              end if;
-                           end;
-                        end if;
-                     end;
-                  end if;
-                  return False;
-               end Var_Type_Has_Task;
-
                function List_Has_Pkg_Tasks (Items : List_Slice) return Boolean is
                begin
                   for I in 1 .. List_Length (Items) loop
@@ -5245,7 +5139,7 @@ package body A95_CG_Stmt.Decls is
                               when A_Single_Task_Declaration =>
                                  return True;
                               when A_Variable_Declaration =>
-                                 if Node_Valid (DR.Sem_Type) and then Var_Type_Has_Task (DR.Sem_Type) then
+                                 if Node_Valid (DR.Sem_Type) and then Type_Has_Tasks (Ctx, DR.Sem_Type) then
                                     return True;
                                  end if;
                               when A_Package_Declaration =>
@@ -5278,36 +5172,6 @@ package body A95_CG_Stmt.Decls is
                   return False;
                end List_Has_Pkg_Tasks;
 
-               function Type_Has_Local_Task_ABE (T : Node_Id; Depth : Natural := 0) return Boolean;
-
-               function Comps_Have_Local_ABE (Items : List_Slice; Depth : Natural) return Boolean is
-               begin
-                  for CI in 1 .. List_Length (Items) loop
-                     declare
-                        C  : constant Node_Id := List_Item (Items, CI);
-                        CR : constant Node_Rec := Get_Node (C);
-                     begin
-                        if CR.Elem_Kind = A_Declaration and then CR.Decl_Kind = A_Component_Declaration then
-                           declare
-                              CT : constant Node_Id :=
-                                (if Node_Valid (CR.Sem_Type) then CR.Sem_Type else Resolve_Type_Mark (CR.C1));
-                           begin
-                              if Node_Valid (CT) and then Type_Has_Local_Task_ABE (CT, Depth + 1) then
-                                 return True;
-                              end if;
-                           end;
-                        elsif CR.Elem_Kind = A_Definition and then CR.Def_Kind = A_Variant_Part then
-                           for VI in 1 .. List_Length (CR.L1) loop
-                              if Comps_Have_Local_ABE (Get_Node (List_Item (CR.L1, VI)).L2, Depth + 1) then
-                                 return True;
-                              end if;
-                           end loop;
-                        end if;
-                     end;
-                  end loop;
-                  return False;
-               end Comps_Have_Local_ABE;
-
                function Is_Local_Task_Type (FT : Node_Id) return Boolean is
                   Cur : Node_Id := FT;
                begin
@@ -5336,20 +5200,49 @@ package body A95_CG_Stmt.Decls is
                   return False;
                end Is_Local_Task_Type;
 
-               function Type_Has_Local_Task_ABE (T : Node_Id; Depth : Natural := 0) return Boolean is
+               generic
+                  with procedure On_Local_Task (FT : Node_Id);
+               procedure Walk_Local_Task_ABE (T : Node_Id; Depth : Natural := 0);
+
+               procedure Walk_Local_Task_ABE (T : Node_Id; Depth : Natural := 0) is
+                  procedure Walk_Comps (Items : List_Slice; D : Natural) is
+                  begin
+                     for CI in 1 .. List_Length (Items) loop
+                        declare
+                           C  : constant Node_Id := List_Item (Items, CI);
+                           CR : constant Node_Rec := Get_Node (C);
+                        begin
+                           if CR.Elem_Kind = A_Declaration and then CR.Decl_Kind = A_Component_Declaration then
+                              declare
+                                 CT : constant Node_Id :=
+                                   (if Node_Valid (CR.Sem_Type) then CR.Sem_Type else Resolve_Type_Mark (CR.C1));
+                              begin
+                                 if Node_Valid (CT) then
+                                    Walk_Local_Task_ABE (CT, D + 1);
+                                 end if;
+                              end;
+                           elsif CR.Elem_Kind = A_Definition and then CR.Def_Kind = A_Variant_Part then
+                              for VI in 1 .. List_Length (CR.L1) loop
+                                 Walk_Comps (Get_Node (List_Item (CR.L1, VI)).L2, D + 1);
+                              end loop;
+                           end if;
+                        end;
+                     end loop;
+                  end Walk_Comps;
+
                   FT : Node_Id;
                begin
                   if not Ctx.Enable_Checks or else not Node_Valid (T) or else Depth > 8 then
-                     return False;
+                     return;
                   end if;
                   FT := Full_Type_Decl (Base_Type_Decl (T));
                   if not Node_Valid (FT) then
-                     return False;
+                     return;
                   end if;
                   if Is_Local_Task_Type (FT) then
-                     return True;
+                     On_Local_Task (FT);
                   elsif Is_Array (FT) then
-                     return Type_Has_Local_Task_ABE (Array_Component_Type (FT), Depth + 1);
+                     Walk_Local_Task_ABE (Array_Component_Type (FT), Depth + 1);
                   elsif Is_Record (FT) then
                      declare
                         TDef : constant Node_Id := Get_Node (FT).C2;
@@ -5366,10 +5259,8 @@ package body A95_CG_Stmt.Decls is
                                     declare
                                        Par_T : constant Node_Id := Resolve_Type_Mark (TDR.C1);
                                     begin
-                                       if Node_Valid (Par_T) and then Par_T /= FT
-                                         and then Type_Has_Local_Task_ABE (Par_T, Depth + 1)
-                                       then
-                                          return True;
+                                       if Node_Valid (Par_T) and then Par_T /= FT then
+                                          Walk_Local_Task_ABE (Par_T, Depth + 1);
                                        end if;
                                     end;
                                     Rec_Def := TDR.C2;
@@ -5378,116 +5269,61 @@ package body A95_CG_Stmt.Decls is
                                        Par_T : constant Node_Id := Resolve_Type_Mark (TDR.C1);
                                     begin
                                        if Node_Valid (Par_T) and then Par_T /= FT then
-                                          return Type_Has_Local_Task_ABE (Par_T, Depth + 1);
+                                          Walk_Local_Task_ABE (Par_T, Depth + 1);
                                        end if;
                                     end;
                                  when others =>
                                     null;
                               end case;
                               if Node_Valid (Rec_Def) and then Get_Node (Rec_Def).Def_Kind = A_Record_Definition then
-                                 return Comps_Have_Local_ABE (Get_Node (Rec_Def).L1, Depth + 1);
+                                 Walk_Comps (Get_Node (Rec_Def).L1, Depth + 1);
                               end if;
                            end;
                         end if;
                      end;
                   end if;
-                  return False;
+               end Walk_Local_Task_ABE;
+
+               function Type_Has_Local_Task_ABE (T : Node_Id) return Boolean is
+                  Found : Boolean := False;
+
+                  procedure Mark (FT : Node_Id) is
+                     pragma Unreferenced (FT);
+                  begin
+                     Found := True;
+                  end Mark;
+
+                  procedure Scan is new Walk_Local_Task_ABE (Mark);
+               begin
+                  Scan (T);
+                  return Found;
                end Type_Has_Local_Task_ABE;
 
-               procedure Emit_Check_Type_ABE (T : Node_Id; Flag_Slot : String; Depth : Natural := 0);
+               procedure Emit_Check_Type_ABE (T : Node_Id; Flag_Slot : String) is
+                  procedure Emit_One (FT : Node_Id) is
+                     FSym : constant String := Mangle_Name (Ctx, FT, "ada_tef");
+                     FA   : constant String := Next_Reg (Ctx.E, "paba");
+                     FV   : constant String := Next_Reg (Ctx.E, "pabv");
+                     Zero : constant String := Next_Reg (Ctx.E, "pabz");
+                     OldF : constant String := Next_Reg (Ctx.E, "pabo");
+                     NewF : constant String := Next_Reg (Ctx.E, "pabn");
+                  begin
+                     if Is_Terminated (Ctx.E) then
+                        return;
+                     end if;
+                     Add_Global_Decl (Ctx.E, FSym, FSym & " = global i8 = 0, align 1");
+                     Emit_Inst (Ctx.E, FA & " = addr " & FSym);
+                     Emit_Inst (Ctx.E, FV & " = load.i8 " & FA & ", align 1");
+                     Emit_Inst (Ctx.E, Zero & " = cmp_eq.i8 " & FV & ", 0");
+                     Emit_Inst (Ctx.E, OldF & " = load.i8 " & Flag_Slot & ", align 1");
+                     Emit_Inst (Ctx.E, NewF & " = or.i8 " & OldF & ", " & Zero);
+                     Emit_Inst (Ctx.E, "store.i8 " & NewF & ", " & Flag_Slot & ", align 1");
+                  end Emit_One;
 
-               procedure Emit_Check_Comps_ABE (Items : List_Slice; Flag_Slot : String; Depth : Natural) is
+                  procedure Emit_All is new Walk_Local_Task_ABE (Emit_One);
                begin
-                  for CI in 1 .. List_Length (Items) loop
-                     declare
-                        C  : constant Node_Id := List_Item (Items, CI);
-                        CR : constant Node_Rec := Get_Node (C);
-                     begin
-                        if CR.Elem_Kind = A_Declaration and then CR.Decl_Kind = A_Component_Declaration then
-                           declare
-                              CT : constant Node_Id :=
-                                (if Node_Valid (CR.Sem_Type) then CR.Sem_Type else Resolve_Type_Mark (CR.C1));
-                           begin
-                              if Node_Valid (CT) and then Type_Has_Local_Task_ABE (CT, Depth + 1) then
-                                 Emit_Check_Type_ABE (CT, Flag_Slot, Depth + 1);
-                              end if;
-                           end;
-                        elsif CR.Elem_Kind = A_Definition and then CR.Def_Kind = A_Variant_Part then
-                           for VI in 1 .. List_Length (CR.L1) loop
-                              Emit_Check_Comps_ABE (Get_Node (List_Item (CR.L1, VI)).L2, Flag_Slot, Depth + 1);
-                           end loop;
-                        end if;
-                     end;
-                  end loop;
-               end Emit_Check_Comps_ABE;
-
-               procedure Emit_Check_Type_ABE (T : Node_Id; Flag_Slot : String; Depth : Natural := 0) is
-                  FT : Node_Id;
-               begin
-                  if not Ctx.Enable_Checks or else not Node_Valid (T) or else Depth > 8 or else Is_Terminated (Ctx.E) then
-                     return;
-                  end if;
-                  FT := Full_Type_Decl (Base_Type_Decl (T));
-                  if not Node_Valid (FT) then
-                     return;
-                  end if;
-                  if Is_Local_Task_Type (FT) then
-                     declare
-                        FSym : constant String := Mangle_Name (Ctx, FT, "ada_tef");
-                        FA   : constant String := Next_Reg (Ctx.E, "paba");
-                        FV   : constant String := Next_Reg (Ctx.E, "pabv");
-                        Zero : constant String := Next_Reg (Ctx.E, "pabz");
-                        OldF : constant String := Next_Reg (Ctx.E, "pabo");
-                        NewF : constant String := Next_Reg (Ctx.E, "pabn");
-                     begin
-                        Add_Global_Decl (Ctx.E, FSym, FSym & " = global i8 = 0, align 1");
-                        Emit_Inst (Ctx.E, FA & " = addr " & FSym);
-                        Emit_Inst (Ctx.E, FV & " = load.i8 " & FA & ", align 1");
-                        Emit_Inst (Ctx.E, Zero & " = cmp_eq.i8 " & FV & ", 0");
-                        Emit_Inst (Ctx.E, OldF & " = load.i8 " & Flag_Slot & ", align 1");
-                        Emit_Inst (Ctx.E, NewF & " = or.i8 " & OldF & ", " & Zero);
-                        Emit_Inst (Ctx.E, "store.i8 " & NewF & ", " & Flag_Slot & ", align 1");
-                     end;
-                  elsif Is_Array (FT) then
-                     Emit_Check_Type_ABE (Array_Component_Type (FT), Flag_Slot, Depth + 1);
-                  elsif Is_Record (FT) then
-                     declare
-                        TDef : constant Node_Id := Get_Node (FT).C2;
-                     begin
-                        if Node_Valid (TDef) and then Get_Node (TDef).Def_Kind = A_Type_Definition then
-                           declare
-                              TDR     : constant Node_Rec := Get_Node (TDef);
-                              Rec_Def : Node_Id := Nil_Node_Id;
-                           begin
-                              case TDR.Type_Kind is
-                                 when A_Record_Type_Definition | A_Tagged_Record_Type_Definition =>
-                                    Rec_Def := TDR.C1;
-                                 when A_Derived_Record_Extension_Definition =>
-                                    declare
-                                       Par_T : constant Node_Id := Resolve_Type_Mark (TDR.C1);
-                                    begin
-                                       if Node_Valid (Par_T) and then Par_T /= FT then
-                                          Emit_Check_Type_ABE (Par_T, Flag_Slot, Depth + 1);
-                                       end if;
-                                    end;
-                                    Rec_Def := TDR.C2;
-                                 when A_Derived_Type_Definition =>
-                                    declare
-                                       Par_T : constant Node_Id := Resolve_Type_Mark (TDR.C1);
-                                    begin
-                                       if Node_Valid (Par_T) and then Par_T /= FT then
-                                          Emit_Check_Type_ABE (Par_T, Flag_Slot, Depth + 1);
-                                       end if;
-                                    end;
-                                 when others =>
-                                    null;
-                              end case;
-                              if Node_Valid (Rec_Def) and then Get_Node (Rec_Def).Def_Kind = A_Record_Definition then
-                                 Emit_Check_Comps_ABE (Get_Node (Rec_Def).L1, Flag_Slot, Depth + 1);
-                              end if;
-                           end;
-                        end if;
-                     end;
+                  if not Is_Terminated (Ctx.E) then
+                     Emit_All (T);
                   end if;
                end Emit_Check_Type_ABE;
 
@@ -5548,7 +5384,7 @@ package body A95_CG_Stmt.Decls is
                               CT : constant Node_Id :=
                                 (if Node_Valid (CR.Sem_Type) then CR.Sem_Type else Resolve_Type_Mark (CR.C1));
                            begin
-                              if Node_Valid (CT) and then Var_Type_Has_Task (CT, Depth + 1) then
+                              if Node_Valid (CT) and then Type_Has_Tasks (Ctx, CT) then
                                  for J in 1 .. List_Length (CR.L1) loop
                                     declare
                                        CDN : constant Node_Id := List_Item (CR.L1, J);
@@ -5631,7 +5467,7 @@ package body A95_CG_Stmt.Decls is
                                     Par_T : constant Node_Id := Resolve_Type_Mark (TDR.C1);
                                  begin
                                     if Node_Valid (Par_T) and then Par_T /= FT
-                                      and then Var_Type_Has_Task (Par_T, Depth + 1)
+                                      and then Type_Has_Tasks (Ctx, Par_T)
                                     then
                                        Emit_Tasks_In_Obj (Obj_Ptr, Par_T, Do_Abort, False, Depth + 1);
                                     end if;
@@ -5655,7 +5491,7 @@ package body A95_CG_Stmt.Decls is
                      end if;
                   elsif TI.Kind in TK_Constrained_Array | TK_Unconstrained_Array
                     and then Node_Valid (TI.Elem_Type)
-                    and then Var_Type_Has_Task (TI.Elem_Type, Depth + 1)
+                    and then Type_Has_Tasks (Ctx, TI.Elem_Type)
                   then
                      declare
                         ETI      : constant Type_Info := Get_Type_Info (Ctx, TI.Elem_Type);
@@ -5802,7 +5638,7 @@ package body A95_CG_Stmt.Decls is
                                     end if;
                                  end;
                               when A_Variable_Declaration =>
-                                 if Node_Valid (DR.Sem_Type) and then Var_Type_Has_Task (DR.Sem_Type) then
+                                 if Node_Valid (DR.Sem_Type) and then Type_Has_Tasks (Ctx, DR.Sem_Type) then
                                     for J in 1 .. List_Length (DR.L1) loop
                                        exit when Is_Terminated (Ctx.E);
                                        declare
@@ -5872,8 +5708,6 @@ package body A95_CG_Stmt.Decls is
                procedure Emit_Pkg_Task_Activation is
                   Has_ABE_Checks : Boolean := False;
                begin
-                  Add_Extern_Func (Ctx.E, "@__ada_task_activate",
-                    "extern func @__ada_task_activate(%t: ptr) -> void cc ""c""");
                   if Ctx.Enable_Checks then
                      declare
                         function List_Has_ABE (Items : List_Slice) return Boolean is

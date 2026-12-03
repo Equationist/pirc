@@ -160,18 +160,13 @@
 
 with Ada.Calendar;
 with Ada.Containers.Hashed_Maps;
-with Ada.Containers.Indefinite_Hashed_Maps;
 with Ada.Containers.Vectors;
-with Ada.Strings.Hash;
 with Ada.Strings.Unbounded;
-with Ada.Strings.Wide_Unbounded;
-with Interfaces;
 with A95_Ids; use A95_Ids;
 
 package Asis.Store is
 
    use Ada.Strings.Unbounded;
-   use Ada.Strings.Wide_Unbounded;
 
    -- =========================================================================
    -- Node Record (Compact Arena Entry)
@@ -455,6 +450,13 @@ package Asis.Store is
      (Query  : Wide_String;
       Detail : Wide_String := ": inappropriate element")
      with No_Return;
+
+   function Fetch_Node
+     (E        : Element;
+      Expected : Element_Kinds;
+      Query    : Wide_String) return Node_Rec;
+
+   function Trim_Img (S : String) return String;
 
    function Filter_List_Elems
      (S               : List_Slice;

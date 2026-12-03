@@ -19,6 +19,7 @@ with A95_Sem.Types; use A95_Sem.Types;
 with A95_Univ; use type A95_Univ.Static_Val_Kind;
 with A95_CG_Expr; use A95_CG_Expr;
 with A95_CG_Expr.Arrays;
+with A95_CG_Expr.Call;
 with A95_CG_Expr.Composite;
 with A95_CG_Stmt.Decls;
 with Pir_Emit; use Pir_Emit;
@@ -131,12 +132,14 @@ package body A95_CG_Stmt.Conc is
    -- =========================================================================
 
    function Is_Monotonic_Time_Type (Ada_T : Node_Id) return Boolean is
+      BT : constant Node_Id := (if Node_Valid (Ada_T) then Base_Type_Decl (Ada_T) else Nil_Node_Id);
+      T  : constant Node_Id := (if Node_Valid (BT) then BT else Ada_T);
    begin
-      if not Node_Valid (Ada_T) then
+      if not Node_Valid (T) then
          return False;
       end if;
       declare
-         U : constant Unit_Id := Get_Node (Ada_T).Unit;
+         U : constant Unit_Id := Get_Node (T).Unit;
       begin
          if Unit_Valid (U) then
             declare
@@ -1713,262 +1716,6 @@ package body A95_CG_Stmt.Conc is
    end record;
    package Out_Copyback_Vecs is new Ada.Containers.Vectors (Natural, Out_Copyback);
 
-   procedure Peel_Entry_View_Conversions
-     (Act_E      : Node_Id;
-      Inner_E    : out Node_Id;
-      Conv_Types : out Node_Vecs.Vector)
-   is
-      Cur : Node_Id := Act_E;
-   begin
-      Conv_Types.Clear;
-      while Node_Valid (Cur) loop
-         declare
-            R : constant Node_Rec := Get_Node (Cur);
-         begin
-            if R.Elem_Kind = An_Expression and then R.Expr_Kind = A_Parenthesized_Expression then
-               Cur := R.C1;
-            elsif R.Elem_Kind = An_Expression and then R.Expr_Kind = A_Type_Conversion then
-               declare
-                  Tgt_T : constant Node_Id := Resolve_Type_Mark (R.C1);
-               begin
-                  if Node_Valid (Tgt_T) then
-                     Conv_Types.Append (Tgt_T);
-                  elsif Node_Valid (R.Sem_Type) then
-                     Conv_Types.Append (R.Sem_Type);
-                  end if;
-               end;
-               Cur := R.C2;
-            else
-               exit;
-            end if;
-         end;
-      end loop;
-      Inner_E := Cur;
-   end Peel_Entry_View_Conversions;
-
-   function Emit_Entry_Load_Scalar_LV
-     (Ctx : in out A95_CG_State.Context;
-      LV  : Expr_Val;
-      LTI : Type_Info) return String
-   is
-      LPir : constant String :=
-        (if Length (LTI.Pir_Type) > 0 then To_String (LTI.Pir_Type) else To_String (LV.Pir_Type));
-   begin
-      if LV.Is_Bit_Packed and then Length (LV.Bit_Idx_Reg) > 0 then
-         declare
-            Byte_Idx : constant String := Next_Reg (Ctx.E, "ebidx");
-            Bit_Off  : constant String := Next_Reg (Ctx.E, "eboff");
-            Bit_Off8 : constant String := Next_Reg (Ctx.E, "ebo8");
-            Bp       : constant String := Next_Reg (Ctx.E, "ebptr");
-            Bv       : constant String := Next_Reg (Ctx.E, "ebval");
-            Sh       : constant String := Next_Reg (Ctx.E, "ebsh");
-            Bit      : constant String := Next_Reg (Ctx.E, "ebit");
-         begin
-            Emit_Inst (Ctx.E, Byte_Idx & " = shr.i64 " & To_String (LV.Bit_Idx_Reg) & ", 3");
-            Emit_Inst (Ctx.E, Bit_Off & " = and.i64 " & To_String (LV.Bit_Idx_Reg) & ", 7");
-            Emit_Inst (Ctx.E, Bit_Off8 & " = trunc.i8 " & Bit_Off);
-            Emit_Inst (Ctx.E, Bp & " = ptr_add.i64 " & To_String (LV.Reg) & ", " & Byte_Idx);
-            Emit_Inst (Ctx.E, Bv & " = load.i8 " & Bp & ", align 1");
-            Emit_Inst (Ctx.E, Sh & " = shr.i8 " & Bv & ", " & Bit_Off8);
-            Emit_Inst (Ctx.E, Bit & " = and.i8 " & Sh & ", 1");
-            if LPir = "i8" then
-               return Bit;
-            else
-               return Emit_Int_Convert (Ctx, Bit, "i8", LPir, True);
-            end if;
-         end;
-      elsif LV.Is_Bitfield then
-         declare
-            Eff_Bits : constant Natural :=
-              (if LV.Bit_Size >= 64 then 64 elsif LV.Bit_Size = 0 then 1 else LV.Bit_Size);
-            Mask     : constant Unsigned_64 :=
-              (if Eff_Bits >= 64 then Unsigned_64'Last else Shift_Left (Unsigned_64 (1), Eff_Bits) - 1);
-            Mask_I64 : constant Integer_64 :=
-              (if Eff_Bits >= 64 then -1 else Integer_64 (Mask));
-            Msk_R    : constant String := Emit_Int_Const (Ctx, Mask_I64, "i64", "ebfm");
-            Eff_Span : constant Natural :=
-              Natural'Max (LV.Field_Span_Bytes, (LV.Bit_Off + Eff_Bits + 7) / 8);
-            Val64    : Unbounded_String;
-            Need_Sxt : Boolean := not LTI.Is_Unsigned and then not LTI.Is_Float;
-         begin
-            if Need_Sxt and then Ctx.Sem /= null and then Node_Valid (LV.Ada_Type) and then Has_Sem (LV.Ada_Type) then
-               declare
-                  SI : constant Sem_Info_Rec := Get_Sem (Ctx.Sem.all, LV.Ada_Type);
-               begin
-                  if SI.Has_Static_Lo then
-                     if SI.Static_Lo.Kind = A95_Univ.SV_Int and then A95_Univ.Fits_I64 (SI.Static_Lo.Int_Val) then
-                        Need_Sxt := A95_Univ.To_I64 (SI.Static_Lo.Int_Val) < 0;
-                     elsif SI.Static_Lo.Kind = A95_Univ.SV_Enum then
-                        Need_Sxt := False;
-                     end if;
-                  end if;
-               end;
-            end if;
-
-            if Eff_Span > 8 and then LV.Bit_Off > 0 then
-               declare
-                  Lo64 : constant String := Next_Reg (Ctx.E, "ebfl64");
-                  Hi_P : constant String := Next_Reg (Ctx.E, "ebfhp");
-                  Hi_B : constant String := Next_Reg (Ctx.E, "ebfhb");
-                  Hi64 : constant String := Next_Reg (Ctx.E, "ebfh64");
-                  Sh_L : constant String := Next_Reg (Ctx.E, "ebfsl");
-                  Sh_H : constant String := Next_Reg (Ctx.E, "ebfsh");
-                  Comb : constant String := Next_Reg (Ctx.E, "ebfcb");
-                  V_M  : constant String := Next_Reg (Ctx.E, "ebfv");
-               begin
-                  Emit_Inst (Ctx.E, Lo64 & " = load.i64 " & To_String (LV.Reg) & ", align 1");
-                  Emit_Inst (Ctx.E, Hi_P & " = ptr_add.i64 " & To_String (LV.Reg) & ", 8");
-                  Emit_Inst (Ctx.E, Hi_B & " = load.i8 " & Hi_P & ", align 1");
-                  Emit_Inst (Ctx.E, Hi64 & " = zext.i64 " & Hi_B);
-                  Emit_Inst (Ctx.E, Sh_L & " = shr.i64 " & Lo64 & ", " & Img (LV.Bit_Off));
-                  Emit_Inst (Ctx.E, Sh_H & " = shl.i64 " & Hi64 & ", " & Img (64 - LV.Bit_Off));
-                  Emit_Inst (Ctx.E, Comb & " = or.i64 " & Sh_L & ", " & Sh_H);
-                  if Eff_Bits < 64 then
-                     Emit_Inst (Ctx.E, V_M & " = and.i64 " & Comb & ", " & Msk_R);
-                     Val64 := To_Unbounded_String (V_M);
-                  else
-                     Val64 := To_Unbounded_String (Comb);
-                  end if;
-               end;
-            else
-               declare
-                  Raw64 : constant String := Next_Reg (Ctx.E, "ebfr");
-                  Sh    : constant String := Next_Reg (Ctx.E, "ebfsh");
-                  V_M   : constant String := Next_Reg (Ctx.E, "ebfv");
-               begin
-                  if Eff_Span <= 1 then
-                     declare
-                        B : constant String := Next_Reg (Ctx.E, "ebfb");
-                     begin
-                        Emit_Inst (Ctx.E, B & " = load.i8 " & To_String (LV.Reg) & ", align 1");
-                        Emit_Inst (Ctx.E, Raw64 & " = zext.i64 " & B);
-                     end;
-                  elsif Eff_Span <= 2 then
-                     declare
-                        H : constant String := Next_Reg (Ctx.E, "ebfh");
-                     begin
-                        Emit_Inst (Ctx.E, H & " = load.i16 " & To_String (LV.Reg) & ", align 1");
-                        Emit_Inst (Ctx.E, Raw64 & " = zext.i64 " & H);
-                     end;
-                  elsif Eff_Span <= 4 then
-                     declare
-                        W : constant String := Next_Reg (Ctx.E, "ebfw");
-                     begin
-                        Emit_Inst (Ctx.E, W & " = load.i32 " & To_String (LV.Reg) & ", align 1");
-                        Emit_Inst (Ctx.E, Raw64 & " = zext.i64 " & W);
-                     end;
-                  else
-                     Emit_Inst (Ctx.E, Raw64 & " = load.i64 " & To_String (LV.Reg) & ", align 1");
-                  end if;
-                  if LV.Bit_Off > 0 then
-                     Emit_Inst (Ctx.E, Sh & " = shr.i64 " & Raw64 & ", " & Img (LV.Bit_Off));
-                  else
-                     Emit_Inst (Ctx.E, Sh & " = add.i64 " & Raw64 & ", 0");
-                  end if;
-                  if Eff_Bits < 64 then
-                     Emit_Inst (Ctx.E, V_M & " = and.i64 " & Sh & ", " & Msk_R);
-                     Val64 := To_Unbounded_String (V_M);
-                  else
-                     Val64 := To_Unbounded_String (Sh);
-                  end if;
-               end;
-            end if;
-
-            if LTI.Is_Float then
-               declare
-                  BC : constant String := Next_Reg (Ctx.E, "ebff");
-               begin
-                  if LPir = "f32" then
-                     declare
-                        I32 : constant String := Next_Reg (Ctx.E, "ebfi32");
-                     begin
-                        Emit_Inst (Ctx.E, I32 & " = trunc.i32 " & To_String (Val64));
-                        Emit_Inst (Ctx.E, BC & " = bitcast.f32 " & I32);
-                     end;
-                  else
-                     Emit_Inst (Ctx.E, BC & " = bitcast.f64 " & To_String (Val64));
-                  end if;
-                  return BC;
-               end;
-            end if;
-
-            if Eff_Bits < 64 and then Need_Sxt then
-               declare
-                  S_Amt : constant Natural := 64 - Eff_Bits;
-                  Sl    : constant String := Next_Reg (Ctx.E, "ebfsl");
-                  Sr    : constant String := Next_Reg (Ctx.E, "ebfsr");
-               begin
-                  Emit_Inst (Ctx.E, Sl & " = shl.i64 " & To_String (Val64) & ", " & Img (S_Amt));
-                  Emit_Inst (Ctx.E, Sr & " = sar.i64 " & Sl & ", " & Img (S_Amt));
-                  Val64 := To_Unbounded_String (Sr);
-               end;
-            end if;
-            return Emit_Int_Convert (Ctx, To_String (Val64), "i64", LPir, LTI.Is_Unsigned);
-         end;
-      else
-         declare
-            OldV : constant String := Next_Reg (Ctx.E, "epio");
-            Aln  : constant Natural :=
-              Natural'Max (1, Natural'Min (Natural'Max (1, LV.Align), Natural'Max (1, LTI.Align)));
-         begin
-            Emit_Inst (Ctx.E, OldV & " = load." & LPir & " " & To_String (LV.Reg) & ", align " & Img (Aln));
-            return OldV;
-         end;
-      end if;
-   end Emit_Entry_Load_Scalar_LV;
-
-   procedure Emit_Entry_Store_Scalar_LV
-     (Ctx     : in out A95_CG_State.Context;
-      CB      : Out_Copyback;
-      Val_Reg : String)
-   is
-      Dst_Pir : constant String := To_String (CB.Dst_Pir);
-   begin
-      if CB.Is_Bit_Packed and then Length (CB.Bit_Idx_Reg) > 0 then
-         declare
-            Bit_I8   : constant String :=
-              (if Dst_Pir = "i8" then Val_Reg else Emit_Int_Convert (Ctx, Val_Reg, Dst_Pir, "i8", True));
-            Byte_Idx : constant String := Next_Reg (Ctx.E, "ebidx");
-            B_Off    : constant String := Next_Reg (Ctx.E, "eboff");
-            B_Off8   : constant String := Next_Reg (Ctx.E, "ebo8");
-            Bp       : constant String := Next_Reg (Ctx.E, "ebptr");
-            Old_B    : constant String := Next_Reg (Ctx.E, "ebold");
-            Mask     : constant String := Next_Reg (Ctx.E, "ebmsk");
-            Inv_Mask : constant String := Next_Reg (Ctx.E, "ebimsk");
-            Cleared  : constant String := Next_Reg (Ctx.E, "ebclr");
-            Clean_V  : constant String := Next_Reg (Ctx.E, "ebv1");
-            Sh_V     : constant String := Next_Reg (Ctx.E, "ebshv");
-            New_B    : constant String := Next_Reg (Ctx.E, "ebnew");
-         begin
-            Emit_Inst (Ctx.E, Byte_Idx & " = shr.i64 " & To_String (CB.Bit_Idx_Reg) & ", 3");
-            Emit_Inst (Ctx.E, B_Off & " = and.i64 " & To_String (CB.Bit_Idx_Reg) & ", 7");
-            Emit_Inst (Ctx.E, B_Off8 & " = trunc.i8 " & B_Off);
-            Emit_Inst (Ctx.E, Bp & " = ptr_add.i64 " & To_String (CB.LVal_Ptr) & ", " & Byte_Idx);
-            Emit_Inst (Ctx.E, Old_B & " = load.i8 " & Bp & ", align 1");
-            Emit_Inst (Ctx.E, Mask & " = shl.i8 1, " & B_Off8);
-            Emit_Inst (Ctx.E, Inv_Mask & " = not.i8 " & Mask);
-            Emit_Inst (Ctx.E, Cleared & " = and.i8 " & Old_B & ", " & Inv_Mask);
-            Emit_Inst (Ctx.E, Clean_V & " = and.i8 " & Bit_I8 & ", 1");
-            Emit_Inst (Ctx.E, Sh_V & " = shl.i8 " & Clean_V & ", " & B_Off8);
-            Emit_Inst (Ctx.E, New_B & " = or.i8 " & Cleared & ", " & Sh_V);
-            Emit_Inst (Ctx.E, "store.i8 " & New_B & ", " & Bp & ", align 1");
-         end;
-      elsif CB.Is_Bitfield then
-         A95_CG_Expr.Composite.Emit_Store_Bitfield
-           (Ctx        => Ctx,
-            Base_Ptr   => To_String (CB.LVal_Ptr),
-            Val_Reg    => Val_Reg,
-            Val_Pir    => Dst_Pir,
-            Span_Bytes => CB.Field_Span_Bytes,
-            Bit_Off    => CB.Bit_Off,
-            Bit_Size   => CB.Bit_Size);
-      else
-         Emit_Inst
-           (Ctx.E, "store." & Dst_Pir & " " & Val_Reg & ", " & To_String (CB.LVal_Ptr) &
-            ", align " & Img (Natural'Max (1, CB.Dst_Align)));
-      end if;
-   end Emit_Entry_Store_Scalar_LV;
-
    function Pack_Entry_Args
      (Ctx        : in out A95_CG_State.Context;
       Entry_Decl : Node_Id;
@@ -2137,7 +1884,7 @@ package body A95_CG_Stmt.Conc is
                      begin
                         -- RM 13.6: Untagged record view conversion (change of representation) on out / in out
                         if Is_Out_Or_InOut (Mode) and then TI.Kind = TK_Record and then not TI.Is_Tagged then
-                           Peel_Entry_View_Conversions (Act, Inner_Act, Conv_Chain);
+                           A95_CG_Expr.Call.Peel_View_Conversions (Act, Inner_Act, Conv_Chain);
                            if not Conv_Chain.Is_Empty then
                               declare
                                  LV : constant Expr_Val := Emit_LValue (Ctx, Inner_Act);
@@ -2343,7 +2090,7 @@ package body A95_CG_Stmt.Conc is
                         Inner_Act  : Node_Id;
                         Conv_Chain : Node_Vecs.Vector;
                      begin
-                        Peel_Entry_View_Conversions (Act, Inner_Act, Conv_Chain);
+                        A95_CG_Expr.Call.Peel_View_Conversions (Act, Inner_Act, Conv_Chain);
                         declare
                            LV     : constant Expr_Val  := Emit_LValue (Ctx, Inner_Act);
                            LTI    : constant Type_Info := Get_Type_Info (Ctx, LV.Ada_Type);
@@ -2359,7 +2106,7 @@ package body A95_CG_Stmt.Conc is
                            if Mode = An_In_Out_Mode then
                               declare
                                  Cur_V   : Unbounded_String :=
-                                   To_Unbounded_String (Emit_Entry_Load_Scalar_LV (Ctx, LV, LTI));
+                                   To_Unbounded_String (A95_CG_Expr.Call.Emit_Load_Scalar_From_LValue (Ctx, LV, LTI));
                                  Cur_T   : Node_Id          := LV.Ada_Type;
                                  Cur_Pir : Unbounded_String := LPir;
                               begin
@@ -2489,7 +2236,18 @@ package body A95_CG_Stmt.Conc is
                     (Ctx, To_String (Cur_V), Cur_T, To_String (Cur_Pir),
                      CB.Dst_Type, To_String (CB.Dst_Pir), Check_Range => Ctx.Enable_Checks);
                begin
-                  Emit_Entry_Store_Scalar_LV (Ctx, CB, Val);
+                  A95_CG_Expr.Call.Emit_Store_Scalar_To_LValue
+                    (Ctx           => Ctx,
+                     Dst_Addr      => To_String (CB.LVal_Ptr),
+                     Dst_Pir       => To_String (CB.Dst_Pir),
+                     Dst_Aln       => CB.Dst_Align,
+                     Val_Reg       => Val,
+                     Is_Bitfield   => CB.Is_Bitfield,
+                     Bit_Off       => CB.Bit_Off,
+                     Bit_Size      => CB.Bit_Size,
+                     Span_Bytes    => CB.Field_Span_Bytes,
+                     Is_Bit_Packed => CB.Is_Bit_Packed,
+                     Bit_Idx_Reg   => To_String (CB.Bit_Idx_Reg));
                end;
             end;
          end if;
@@ -3460,9 +3218,6 @@ package body A95_CG_Stmt.Conc is
 
       Ctx.Handlers.Delete_Last;
 
-      Add_Extern_Func (Ctx.E, "@__ada_task_body_completed",
-        "extern func @__ada_task_body_completed(%self: ptr) -> void cc ""c""");
-
       -- Unhandled exception in task -> mark body completed BEFORE waiting for dependents (RM 9.3(5))
       Emit_Label (Ctx.E, To_String (L_Unw), "%texn: ptr");
       Emit_Call_Or_Invoke (Ctx, "@__ada_task_body_completed", "%__self", Nounwind => True);
@@ -3622,8 +3377,6 @@ package body A95_CG_Stmt.Conc is
          declare
             FA : constant String := Next_Reg (Ctx.E, "tefp");
          begin
-            Add_Extern_Func (Ctx.E, "@__ada_task_set_elab_flag",
-              "extern func @__ada_task_set_elab_flag(%t: ptr, %f: ptr) -> void cc ""c""");
             Emit_Inst (Ctx.E, FA & " = addr " & To_String (Task_Elab_Flags.Element (TDecl)));
             Emit_Call_Or_Invoke (Ctx, "@__ada_task_set_elab_flag",
               To_String (TH_Reg) & ", " & FA, Nounwind => True);
@@ -3631,8 +3384,6 @@ package body A95_CG_Stmt.Conc is
       end if;
 
       if Activate_Now and then Length (TH_Reg) > 0 then
-         Add_Extern_Func (Ctx.E, "@__ada_task_activate",
-           "extern func @__ada_task_activate(%t: ptr) -> void cc ""c""");
          Emit_Call_Or_Invoke (Ctx, "@__ada_task_activate", To_String (TH_Reg));
       end if;
 
@@ -3933,7 +3684,7 @@ package body A95_CG_Stmt.Conc is
 
          if not Is_Func or else SI.Ret_Composite then
             Ret_Pir := To_Unbounded_String ("void");
-         elsif SI.Ret_Uncon_Arr or else SI.Ret_ClassWide then
+         elsif SI.Ret_Uncon_Arr or else SI.Ret_ClassWide or else SI.Ret_By_Ref then
             Ret_Pir := To_Unbounded_String ("ptr");
          else
             Ret_Pir := Get_Type_Info (Ctx, SI.Ret_Type).Pir_Type;
@@ -3978,12 +3729,13 @@ package body A95_CG_Stmt.Conc is
               "func " & Int_Sym & "(" & To_String (Params) & ") -> " & To_String (Ret_Pir) & " cc ""c""");
          end if;
 
-         Ctx.Cur_Subp_Node := Subp_Body;
-         Ctx.Cur_Is_Func   := Is_Func;
-         Ctx.Cur_Ret_Type  := SI.Ret_Type;
-         Ctx.Cur_Ret_Comp  := SI.Ret_Composite;
-         Ctx.Cur_Ret_Uncon := SI.Ret_Uncon_Arr;
-         Ctx.Cur_Prot_Reg  := To_Unbounded_String ("%__prot");
+         Ctx.Cur_Subp_Node  := Subp_Body;
+         Ctx.Cur_Is_Func    := Is_Func;
+         Ctx.Cur_Ret_Type   := SI.Ret_Type;
+         Ctx.Cur_Ret_Comp   := SI.Ret_Composite;
+         Ctx.Cur_Ret_Uncon  := SI.Ret_Uncon_Arr;
+         Ctx.Cur_Ret_By_Ref := SI.Ret_By_Ref;
+         Ctx.Cur_Prot_Reg   := To_Unbounded_String ("%__prot");
          if SI.Ret_Composite then
             Ctx.Cur_Ret_Ptr := To_Unbounded_String ("%__ret");
          end if;
@@ -4096,7 +3848,7 @@ package body A95_CG_Stmt.Conc is
          if not Is_Terminated (Ctx.E) then
             Emit_Copy_Outs (Ctx);
             Emit_Unwind_To (Ctx, 0);
-            if Is_Func and then not SI.Ret_Composite then
+            if Is_Func then
                Emit_Raise_Tag (Ctx, Program_Error_Tag (Ctx));
             else
                Emit_Term (Ctx.E, "ret");
@@ -4137,7 +3889,7 @@ package body A95_CG_Stmt.Conc is
             Ctx.Handlers.Delete_Last;
             Pop_Cleanup (Ctx, Lock_K);
 
-            Emit_Call_Or_Invoke (Ctx, Unlock_Fn, Hdr_R, Nounwind => True);
+            Emit_Call_Or_Invoke (Ctx, Unlock_Fn, Hdr_R, Nounwind => False);
             if To_String (Ret_Pir) = "void" or else Length (Call_R) = 0 then
                Emit_Term (Ctx.E, "ret");
             else
@@ -4606,8 +4358,6 @@ package body A95_CG_Stmt.Conc is
          declare
             Fn_R : constant String := Next_Reg (Ctx.E, "pfinfn");
          begin
-            Add_Extern_Func (Ctx.E, "@__ada_prot_fin_obj",
-              "extern func @__ada_prot_fin_obj(%obj: ptr) -> void cc ""c""");
             Emit_Inst (Ctx.E, Fn_R & " = addr @__ada_prot_fin_obj");
             Emit_Call_Or_Invoke (Ctx, "@__ada_fin_register",
               To_String (Ctx.Cur_Fin_Reg) & ", " & Obj_Ptr & ", " & Fn_R,
@@ -4976,8 +4726,9 @@ package body A95_CG_Stmt.Conc is
                   Emit_Term (Ctx.E,
                     "switch.i32 " & To_String (Chosen) & ", default " & L_End & " [ " & To_String (Sw_Str) & " ]");
 
-                  -- Terminate alternative chosen
+                  -- Terminate alternative chosen (RM 9.9(2): T'Callable is False during finalization)
                   Emit_Label (Ctx.E, L_Term);
+                  Emit_Call_Or_Invoke (Ctx, "@__ada_task_body_completed", To_String (Self_R), Nounwind => True);
                   Emit_Unwind_To (Ctx, 0);
                   Emit_Call_Or_Invoke (Ctx, "@__ada_task_completed", To_String (Self_R), Nounwind => True);
                   Emit_Term (Ctx.E, "ret");
@@ -5156,11 +4907,16 @@ package body A95_CG_Stmt.Conc is
                      declare
                         Abt_Hit  : Unbounded_String;
                         Abt_HitB : constant String := Next_Reg (Ctx.E, "aahit");
+                        L_Chk    : constant String := Next_Label (Ctx.E, "atc_chk");
                         L_Reabt  : constant String := Next_Label (Ctx.E, "atc_reab");
                      begin
                         Emit_Call_Or_Invoke (Ctx, "@__ada_atc_leave", Atc_Ptr, "i32", Abt_Hit, Nounwind => False);
                         Emit_Inst (Ctx.E, Abt_HitB & " = cmp_ne.i32 " & To_String (Abt_Hit) & ", 0");
-                        Emit_Term (Ctx.E, "br " & Abt_HitB & ", " & L_Trig_Post & ", " & L_Reabt);
+                        Emit_Term (Ctx.E, "br " & Abt_HitB & ", " & L_Chk & ", " & L_Reabt);
+                        Emit_Label (Ctx.E, L_Chk);
+                        -- RM 9.8(15): Check for any concurrent external abort before running trigger body
+                        Emit_Call_Or_Invoke (Ctx, "@__ada_atc_check", "", Nounwind => False);
+                        Emit_Term (Ctx.E, "jmp " & L_Trig_Post);
                         Emit_Label (Ctx.E, L_Reabt);
                         Emit_Raise_Occurrence (Ctx, Atc_Exn);
                      end;
@@ -5168,8 +4924,6 @@ package body A95_CG_Stmt.Conc is
                      -- Other exception escaped: cancel ATC frame without propagating trigger exc and re-raise
                      Emit_Label (Ctx.E, L_Other);
                      Emit_Unwind_To (Ctx, Base_D);
-                     Add_Extern_Func (Ctx.E, "@__ada_atc_cancel",
-                       "extern func @__ada_atc_cancel(%a: ptr) -> void cc ""c""");
                      Emit_Call_Or_Invoke (Ctx, "@__ada_atc_cancel", Atc_Ptr, Nounwind => True);
                      Emit_Raise_Occurrence (Ctx, Atc_Exn);
                   end Emit_ATC_Abortable_Body;
@@ -5209,8 +4963,9 @@ package body A95_CG_Stmt.Conc is
                         Emit_Label (Ctx.E, L_End);
                      end;
                   elsif Node_Valid (Trig_S) then
-                     -- Entry call triggering alternative (RM 9.7.4): pack args once, try cond call,
-                     -- else enter async entry ATC via @__ada_atc_entry_enter
+                     -- Entry call triggering alternative (RM 9.7.4(6), 9.5.4(10-11)):
+                     -- pack args once and invoke @__ada_atc_entry_enter directly (returns null
+                     -- if the entry completed synchronously, skipping the abortable part!).
                      declare
                         TRec       : constant Node_Rec := Get_Node (Trig_S);
                         Target_Ptr : Unbounded_String;
@@ -5222,8 +4977,7 @@ package body A95_CG_Stmt.Conc is
                         Entry_Decl : Node_Id := Nil_Node_Id;
                         Tgt_Kind   : Unbounded_String;
                         Tgt_Handle : Unbounded_String;
-                        Res_I32    : Unbounded_String := To_Unbounded_String ("0");
-                        Cond       : constant String := Next_Reg (Ctx.E, "atc_ok");
+                        Is_Sync    : constant String := Next_Reg (Ctx.E, "atc_sy");
                         Atc_Ptr    : Unbounded_String;
                      begin
                         Resolve_Entry_Call_Target (Ctx, Trig_S, Target_Ptr, EI, Found_EI, Idx_I32, Entry_Decl);
@@ -5240,26 +4994,20 @@ package body A95_CG_Stmt.Conc is
                                  Emit_Inst (Ctx.E, Hdr & " = load.ptr " & To_String (Target_Ptr) & ", align 8");
                                  Tgt_Kind   := To_Unbounded_String ("1");
                                  Tgt_Handle := To_Unbounded_String (Hdr);
-                                 Emit_Call_Or_Invoke (Ctx, "@__ada_prot_entry_call_cond",
-                                   Hdr & ", " & To_String (Idx_I32) & ", " & To_String (Pkt_R),
-                                   "i32", Res_I32);
                               end;
                            else
                               Tgt_Kind   := To_Unbounded_String ("0");
                               Tgt_Handle := Target_Ptr;
-                              Emit_Call_Or_Invoke (Ctx, "@__ada_entry_call_cond",
-                                To_String (Target_Ptr) & ", " & To_String (Idx_I32) & ", " & To_String (Pkt_R),
-                                "i32", Res_I32);
                            end if;
 
-                           Emit_Inst (Ctx.E, Cond & " = cmp_ne.i32 " & To_String (Res_I32) & ", 0");
-                           Emit_Term (Ctx.E, "br " & Cond & ", " & L_Trig & ", " & L_Abt);
-
-                           Emit_Label (Ctx.E, L_Abt);
                            Emit_Call_Or_Invoke (Ctx, "@__ada_atc_entry_enter",
                              To_String (Tgt_Kind) & ", " & To_String (Tgt_Handle) & ", "
                              & To_String (Idx_I32) & ", " & To_String (Pkt_R),
-                             "ptr", Atc_Ptr, Nounwind => True);
+                             "ptr", Atc_Ptr, Nounwind => False);
+                           Emit_Inst (Ctx.E, Is_Sync & " = cmp_eq.ptr " & To_String (Atc_Ptr) & ", null");
+                           Emit_Term (Ctx.E, "br " & Is_Sync & ", " & L_Trig & ", " & L_Abt);
+
+                           Emit_Label (Ctx.E, L_Abt);
                            Emit_ATC_Abortable_Body (To_String (Atc_Ptr), L_Trig, L_End);
 
                            Emit_Label (Ctx.E, L_Trig);

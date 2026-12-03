@@ -587,7 +587,6 @@ package body A95_Sem.Stmts is
    is
       RRec : constant Node_Rec := Get_Node (Rng);
       RT   : constant Node_Id  := Resolve_Range (S, Rng, Expected_T => Expected_T);
-      Ok1, Ok2 : Boolean := False;
    begin
       Lo := Zero;
       Hi := Zero;
@@ -595,102 +594,47 @@ package body A95_Sem.Stmts is
 
       if RRec.Elem_Kind = A_Definition
         and then RRec.Def_Kind in A_Discrete_Range | A_Discrete_Subtype_Definition | A_Constraint
+        and then RRec.Disc_Range_Kind = A_Discrete_Subtype_Indication
       then
-         if RRec.Disc_Range_Kind = A_Discrete_Simple_Expression_Range
-           or else RRec.Constraint_Kind = A_Simple_Expression_Range
+         if Node_Valid (Expected_T) and then Node_Valid (RT)
+           and then not Types_Match (S, RT, Expected_T)
          then
-            declare
-               SV_Lo : constant Static_Val := Eval_Static (S, RRec.C1);
-               SV_Hi : constant Static_Val := Eval_Static (S, RRec.C2);
-            begin
-               Lo := Static_Val_To_Big (SV_Lo, Ok1);
-               Hi := Static_Val_To_Big (SV_Hi, Ok2);
-               Is_Static := Ok1 and then Ok2;
-               return;
-            end;
-         elsif RRec.Disc_Range_Kind = A_Discrete_Subtype_Indication then
-            if Node_Valid (Expected_T) and then Node_Valid (RT)
-              and then not Types_Match (S, RT, Expected_T)
-            then
-               Sem_Error
-                 (S, Rng,
-                  "case choice subtype does not match selector type (RM 5.4)");
-            end if;
-            if Node_Valid (RRec.C2) then
-               Eval_Discrete_Range_Bounds (S, RRec.C2, Expected_T, Lo, Hi, Is_Static);
-               -- RM 3.5(4), 4.9(26, 34-35), 5.4(5): static subtype_indication choice
-               -- must have a static subtype mark and a non-null range must lie within its bounds.
-               if Is_Static and then Node_Valid (RT) then
-                  if Is_Static_Subtype_In_View (S, RT) then
-                     declare
-                        Sub_Lo, Sub_Hi : Big_Int;
-                        Sub_Ok         : Boolean;
-                     begin
-                        Get_Discrete_Type_Bounds (S, RT, Sub_Lo, Sub_Hi, Sub_Ok);
-                        if Sub_Ok and then Lo <= Hi
-                          and then (Lo < Sub_Lo or else Hi > Sub_Hi)
-                        then
-                           Sem_Error
-                             (S, Rng,
-                              "static range constraint is incompatible with subtype bounds (RM 3.5(4), 4.9(35))");
-                        end if;
-                     end;
-                  else
-                     Is_Static := False;
-                  end if;
-               end if;
-               return;
-            elsif Node_Valid (RT) then
+            Sem_Error
+              (S, Rng,
+               "case choice subtype does not match selector type (RM 5.4)");
+         end if;
+         if Node_Valid (RRec.C2) then
+            Eval_Discrete_Range_Bounds (S, RRec.C2, Expected_T, Lo, Hi, Is_Static);
+            -- RM 3.5(4), 4.9(26, 34-35), 5.4(5): static subtype_indication choice
+            -- must have a static subtype mark and a non-null range must lie within its bounds.
+            if Is_Static and then Node_Valid (RT) then
                if Is_Static_Subtype_In_View (S, RT) then
-                  Get_Discrete_Type_Bounds (S, RT, Lo, Hi, Is_Static);
+                  declare
+                     Sub_Lo, Sub_Hi : Big_Int;
+                     Sub_Ok         : Boolean;
+                  begin
+                     Get_Discrete_Type_Bounds (S, RT, Sub_Lo, Sub_Hi, Sub_Ok);
+                     if Sub_Ok and then Lo <= Hi
+                       and then (Lo < Sub_Lo or else Hi > Sub_Hi)
+                     then
+                        Sem_Error
+                          (S, Rng,
+                           "static range constraint is incompatible with subtype bounds (RM 3.5(4), 4.9(35))");
+                     end if;
+                  end;
                else
                   Is_Static := False;
                end if;
-               return;
             end if;
-         elsif RRec.Disc_Range_Kind = A_Discrete_Range_Attribute_Reference
-           or else RRec.Constraint_Kind = A_Range_Attribute_Reference
-         then
-            if Has_Sem (Rng) then
-               declare
-                  Info : constant Sem_Info_Rec := Get_Sem (S, Rng);
-               begin
-                  if Info.Has_Static_Lo and then Info.Has_Static_Hi then
-                     Lo := Static_Val_To_Big (Info.Static_Lo, Ok1);
-                     Hi := Static_Val_To_Big (Info.Static_Hi, Ok2);
-                     Is_Static := Ok1 and then Ok2;
-                     return;
-                  end if;
-               end;
+         elsif Node_Valid (RT) then
+            if Is_Static_Subtype_In_View (S, RT) then
+               Get_Discrete_Type_Bounds (S, RT, Lo, Hi, Is_Static);
             end if;
-            if Node_Valid (RRec.C3) and then Has_Sem (RRec.C3) then
-               declare
-                  Info : constant Sem_Info_Rec := Get_Sem (S, RRec.C3);
-               begin
-                  if Info.Has_Static_Lo and then Info.Has_Static_Hi then
-                     Lo := Static_Val_To_Big (Info.Static_Lo, Ok1);
-                     Hi := Static_Val_To_Big (Info.Static_Hi, Ok2);
-                     Is_Static := Ok1 and then Ok2;
-                     return;
-                  end if;
-               end;
-            end if;
-            -- RM 4.9(26), 5.4(5): Dynamic A'Range is NOT static; do not fall back to base bounds.
-            return;
          end if;
+         return;
       end if;
 
-      if Has_Sem (Rng) then
-         declare
-            Info : constant Sem_Info_Rec := Get_Sem (S, Rng);
-         begin
-            if Info.Has_Static_Lo and then Info.Has_Static_Hi then
-               Lo := Static_Val_To_Big (Info.Static_Lo, Ok1);
-               Hi := Static_Val_To_Big (Info.Static_Hi, Ok2);
-               Is_Static := Ok1 and then Ok2;
-            end if;
-         end;
-      end if;
+      Get_Static_Discrete_Range (S, Rng, Lo, Hi, Is_Static);
    end Eval_Discrete_Range_Bounds;
 
    -- RM 5.4(7) + 4.9(26): Extract static nominal subtype bounds for a case
@@ -1741,11 +1685,15 @@ package body A95_Sem.Stmts is
                   end;
                end loop;
 
-               if Found_Body then
+               if Found_Body
+                 and then not S.In_Generic_Body
+                 and then not S.In_Inst_Body
+               then
                   declare
                      Obj_T : constant Node_Id := Obj_R.Sem_Type;
                   begin
                      -- Pointer dereference has dynamic accessibility check; check direct objects
+                     -- RM 12.3(11): In generic/instance bodies, accessibility is checked dynamically.
                      if not (Node_Valid (Obj_T) and then Is_Access (Obj_T))
                        and then Accessibility_Level (Obj_Decl) > Encl_Body_Lvl
                      then
@@ -1938,7 +1886,9 @@ package body A95_Sem.Stmts is
                   "selective accept cannot combine delay alternative with else part (RM 9.7.1)");
             end if;
 
-         when A_Timed_Entry_Call_Statement =>
+         when A_Timed_Entry_Call_Statement
+            | A_Conditional_Entry_Call_Statement
+            | An_Asynchronous_Select_Statement =>
             for I in 1 .. List_Length (Rec.L1) loop
                declare
                   P : constant Node_Id := List_Item (Rec.L1, I);
@@ -1949,82 +1899,58 @@ package body A95_Sem.Stmts is
                         Fst : constant Node_Id  := First_Real_Stmt (PR.L1);
                      begin
                         if Node_Valid (PR.C1) then
-                           Sem_Error
-                             (S, PR.C1,
-                              "guard is not allowed in timed entry call (RM 9.7.3)");
+                           case Rec.Stmt_Kind is
+                              when A_Timed_Entry_Call_Statement =>
+                                 Sem_Error
+                                   (S, PR.C1,
+                                    "guard is not allowed in timed entry call (RM 9.7.3)");
+                              when A_Conditional_Entry_Call_Statement =>
+                                 Sem_Error
+                                   (S, PR.C1,
+                                    "guard is not allowed in conditional entry call (RM 9.7.2)");
+                              when others =>
+                                 Sem_Error
+                                   (S, PR.C1,
+                                    "guard is not allowed in asynchronous select (RM 9.7.4)");
+                           end case;
                         end if;
                         Analyze_Stmt_Seq (S, PR.L1, Err_Node => P, Require_Non_Empty => True);
-                        if PR.Path_Kind = A_Select_Path and then Node_Valid (Fst)
-                          and then Get_Node (Fst).Stmt_Kind /= An_Entry_Call_Statement
-                        then
-                           Sem_Error
-                             (S, Fst,
-                              "timed entry call 'select' branch must begin with an entry call statement (RM 9.7.3)");
-                        elsif PR.Path_Kind = An_Or_Path and then Node_Valid (Fst)
-                          and then Get_Node (Fst).Stmt_Kind not in
-                            A_Delay_Relative_Statement | A_Delay_Until_Statement
-                        then
-                           Sem_Error
-                             (S, Fst,
-                              "timed entry call 'or' branch must begin with a delay statement (RM 9.7.3)");
-                        end if;
-                     end;
-                  end if;
-               end;
-            end loop;
-
-         when A_Conditional_Entry_Call_Statement =>
-            for I in 1 .. List_Length (Rec.L1) loop
-               declare
-                  P : constant Node_Id := List_Item (Rec.L1, I);
-               begin
-                  if Node_Valid (P) then
-                     declare
-                        PR  : constant Node_Rec := Get_Node (P);
-                        Fst : constant Node_Id  := First_Real_Stmt (PR.L1);
-                     begin
-                        if Node_Valid (PR.C1) then
-                           Sem_Error
-                             (S, PR.C1,
-                              "guard is not allowed in conditional entry call (RM 9.7.2)");
-                        end if;
-                        Analyze_Stmt_Seq (S, PR.L1, Err_Node => P, Require_Non_Empty => True);
-                        if PR.Path_Kind = A_Select_Path and then Node_Valid (Fst)
-                          and then Get_Node (Fst).Stmt_Kind /= An_Entry_Call_Statement
-                        then
-                           Sem_Error
-                             (S, Fst,
-                              "conditional entry call 'select' branch must begin with an entry call statement (RM 9.7.2)");
-                        end if;
-                     end;
-                  end if;
-               end;
-            end loop;
-
-         when An_Asynchronous_Select_Statement =>
-            for I in 1 .. List_Length (Rec.L1) loop
-               declare
-                  P : constant Node_Id := List_Item (Rec.L1, I);
-               begin
-                  if Node_Valid (P) then
-                     declare
-                        PR  : constant Node_Rec := Get_Node (P);
-                        Fst : constant Node_Id  := First_Real_Stmt (PR.L1);
-                     begin
-                        if Node_Valid (PR.C1) then
-                           Sem_Error
-                             (S, PR.C1,
-                              "guard is not allowed in asynchronous select (RM 9.7.4)");
-                        end if;
-                        Analyze_Stmt_Seq (S, PR.L1, Err_Node => P, Require_Non_Empty => True);
-                        if PR.Path_Kind = A_Select_Path and then Node_Valid (Fst)
-                          and then Get_Node (Fst).Stmt_Kind not in
-                            An_Entry_Call_Statement |
-                            A_Delay_Relative_Statement | A_Delay_Until_Statement
-                        then
-                           Sem_Error
-                             (S, Fst,
-                              "asynchronous select triggering statement must be an entry call or delay (RM 9.7.4)");
+                        if Node_Valid (Fst) then
+                           case Rec.Stmt_Kind is
+                              when A_Timed_Entry_Call_Statement =>
+                                 if PR.Path_Kind = A_Select_Path
+                                   and then Get_Node (Fst).Stmt_Kind /= An_Entry_Call_Statement
+                                 then
+                                    Sem_Error
+                                      (S, Fst,
+                                       "timed entry call 'select' branch must begin with an entry call statement (RM 9.7.3)");
+                                 elsif PR.Path_Kind = An_Or_Path
+                                   and then Get_Node (Fst).Stmt_Kind not in
+                                     A_Delay_Relative_Statement | A_Delay_Until_Statement
+                                 then
+                                    Sem_Error
+                                      (S, Fst,
+                                       "timed entry call 'or' branch must begin with a delay statement (RM 9.7.3)");
+                                 end if;
+                              when A_Conditional_Entry_Call_Statement =>
+                                 if PR.Path_Kind = A_Select_Path
+                                   and then Get_Node (Fst).Stmt_Kind /= An_Entry_Call_Statement
+                                 then
+                                    Sem_Error
+                                      (S, Fst,
+                                       "conditional entry call 'select' branch must begin with an entry call statement (RM 9.7.2)");
+                                 end if;
+                              when others =>
+                                 if PR.Path_Kind = A_Select_Path
+                                   and then Get_Node (Fst).Stmt_Kind not in
+                                     An_Entry_Call_Statement
+                                     | A_Delay_Relative_Statement | A_Delay_Until_Statement
+                                 then
+                                    Sem_Error
+                                      (S, Fst,
+                                       "asynchronous select triggering statement must be an entry call or delay (RM 9.7.4)");
+                                 end if;
+                           end case;
                         end if;
                      end;
                   end if;
@@ -2067,12 +1993,12 @@ package body A95_Sem.Stmts is
       else
          declare
             Base_Def : Node_Id;
-            pragma Unreferenced (Base_Def);
          begin
             if Resolve_Exception_Name (S, Rec.C1, Base_Exc, Base_Def) then
                Rec.Sem_Decl := Base_Exc;
                Set_Node (Stmt, Rec);
             end if;
+            pragma Unreferenced (Base_Def);
          end;
       end if;
    end Analyze_Raise;

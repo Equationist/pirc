@@ -279,9 +279,8 @@ package body A95_Parser.Exprs is
       end;
    end Maybe_Refine_Unary_Prefix_Op;
 
-   -- Forward declarations for factored relation/expression continuations
+   -- Forward declaration for factored relation continuation
    function Finish_Relation (P : in out Parse_State; First : Node_Id) return Node_Id;
-   function Finish_Expression (P : in out Parse_State; First_Rel : Node_Id) return Node_Id;
 
    -- =========================================================================
    -- Expression Hierarchy (RM 4.4)
@@ -820,6 +819,22 @@ package body A95_Parser.Exprs is
    function Parse_Name (P : in out Parse_State) return Node_Id is
       Tok    : constant Token := Cur (P);
       Prefix : Node_Id;
+
+      procedure Make_Slice (DR : Node_Id) is
+         Slice : constant Node_Id :=
+           New_Node
+             (P.Unit, An_Expression,
+              Span_From (Node_Span (Prefix), Prev_Span (P)));
+         Rec   : Node_Rec := Get_Node (Slice);
+      begin
+         Rec.Expr_Kind := A_Slice;
+         Rec.C1        := Prefix;
+         Rec.C2        := DR;
+         Set_Node (Slice, Rec);
+         Link_Child (Prefix, Slice);
+         Link_Child (DR, Slice);
+         Prefix := Slice;
+      end Make_Slice;
    begin
       case Tok.Kind is
          when Tok_Ident =>
@@ -1055,74 +1070,29 @@ package body A95_Parser.Exprs is
                      if Cur_Kind (P) = Tok_Dot_Dot then
                         Advance (P); -- '..'
                         declare
-                           Hi    : constant Node_Id := Parse_Simple_Expression (P);
-                           DR    : constant Node_Id :=
+                           Hi : constant Node_Id := Parse_Simple_Expression (P);
+                           DR : constant Node_Id :=
                              Make_Discrete_Simple_Range (P, First_Simple, Hi, For_Subtype => False);
-                           Slice : Node_Id;
                         begin
                            Expect (P, Tok_RParen, "expected ')' after slice range");
-                           Slice :=
-                             New_Node
-                               (P.Unit, An_Expression,
-                                Span_From (Node_Span (Prefix), Prev_Span (P)));
-                           declare
-                              Rec : Node_Rec := Get_Node (Slice);
-                           begin
-                              Rec.Expr_Kind := A_Slice;
-                              Rec.C1        := Prefix;
-                              Rec.C2        := DR;
-                              Set_Node (Slice, Rec);
-                           end;
-                           Link_Child (Prefix, Slice);
-                           Link_Child (DR, Slice);
-                           Prefix := Slice;
+                           Make_Slice (DR);
                         end;
 
                      elsif Cur_Kind (P) = Tok_Range then
                         Advance (P); -- 'range'
                         declare
-                           Rng   : constant Node_Id := Parse_Range (P);
-                           DR    : constant Node_Id :=
+                           Rng : constant Node_Id := Parse_Range (P);
+                           DR  : constant Node_Id :=
                              Make_Discrete_Subtype_Ind (P, First_Simple, Rng, For_Subtype => False);
-                           Slice : Node_Id;
                         begin
                            Expect (P, Tok_RParen, "expected ')' after slice range");
-                           Slice :=
-                             New_Node
-                               (P.Unit, An_Expression,
-                                Span_From (Node_Span (Prefix), Prev_Span (P)));
-                           declare
-                              Rec : Node_Rec := Get_Node (Slice);
-                           begin
-                              Rec.Expr_Kind := A_Slice;
-                              Rec.C1        := Prefix;
-                              Rec.C2        := DR;
-                              Set_Node (Slice, Rec);
-                           end;
-                           Link_Child (Prefix, Slice);
-                           Link_Child (DR, Slice);
-                           Prefix := Slice;
+                           Make_Slice (DR);
                         end;
 
                      elsif Cur_Kind (P) = Tok_RParen and then Is_Range_Attr (First_Simple) then
                         Advance (P); -- ')'
-                        declare
-                           DR    : constant Node_Id :=
-                             Make_Discrete_Attr_Range (P, First_Simple, For_Subtype => False);
-                           Slice : constant Node_Id :=
-                             New_Node
-                               (P.Unit, An_Expression,
-                                Span_From (Node_Span (Prefix), Prev_Span (P)));
-                           Rec   : Node_Rec := Get_Node (Slice);
-                        begin
-                           Rec.Expr_Kind := A_Slice;
-                           Rec.C1        := Prefix;
-                           Rec.C2        := DR;
-                           Set_Node (Slice, Rec);
-                           Link_Child (Prefix, Slice);
-                           Link_Child (DR, Slice);
-                           Prefix := Slice;
-                        end;
+                        Make_Slice
+                          (Make_Discrete_Attr_Range (P, First_Simple, For_Subtype => False));
 
                      else
                         -- Finish first argument expression and parse remaining associations

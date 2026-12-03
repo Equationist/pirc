@@ -6,9 +6,6 @@
 -- controlled types, freezing (RM 13.14), conformance (RM 6.3.1),
 -- and accessibility levels (RM 3.10.2).
 
-with A95_Ids; use A95_Ids;
-with Asis.Store; use Asis.Store;
-
 package A95_Sem.Types is
 
    -- Unwrap subtypes, private/incomplete views, and generic formal views
@@ -61,6 +58,13 @@ package A95_Sem.Types is
    function Is_By_Reference (S : Sem_Context; T : Node_Id) return Boolean;
 
    -- View-aware type predicates (RM 7.3, 7.3.1, 7.5, 4.9)
+   function Decl_Can_See_Private_Of
+     (Decl_Node : Node_Id;
+      Priv_Type : Node_Id) return Boolean;
+   function Comp_Full_View_Visible_For_Composite
+     (S         : Sem_Context;
+      Comp_Decl : Node_Id;
+      Elem_T    : Node_Id) return Boolean;
    function Is_Opaque_Private_In_View (S : Sem_Context; T : Node_Id) return Boolean;
    function Is_Limited_In_View (S : Sem_Context; T : Node_Id) return Boolean;
    function Is_Indefinite_In_View (S : Sem_Context; T : Node_Id) return Boolean;
@@ -96,6 +100,16 @@ package A95_Sem.Types is
    function Is_Convertible (S : Sem_Context; From_T : Node_Id; To_T : Node_Id) return Boolean;
 
    -- Subtype static matching (RM 4.9.1) & subprogram conformance (RM 6.3.1)
+   function Discriminant_Constraints_Statically_Match
+     (S        : Sem_Context;
+      Rec_Type : Node_Id;
+      C1, C2   : Node_Id) return Boolean;
+
+   function Discriminant_Constraints_Statically_Match_Eval
+     (S        : in out Sem_Context;
+      Rec_Type : Node_Id;
+      C1, C2   : Node_Id) return Boolean;
+
    function Subtypes_Statically_Match (S : Sem_Context; T1, T2 : Node_Id) return Boolean;
 
    type Conformance_Level is
@@ -104,11 +118,34 @@ package A95_Sem.Types is
       Conf_Subtype,
       Conf_Full);
 
+   function Exprs_Fully_Conform
+     (E1, E2 : Node_Id;
+      Depth  : Natural := 0) return Boolean;
+
    function Profiles_Conform
      (S     : Sem_Context;
       Sub1  : Node_Id;
       Sub2  : Node_Id;
       Level : Conformance_Level) return Boolean;
+
+   -- Attribute subprogram profile conformance (RM 8.5.4, 12.6, 6.3.1)
+   type Profile_Param_Info is record
+      Param_Type : Node_Id         := Nil_Node_Id;
+      Mode       : Asis.Mode_Kinds := Asis.An_In_Mode;
+      Is_Access  : Boolean         := False;
+   end record;
+
+   package Profile_Param_Vecs is new Ada.Containers.Vectors
+     (Positive, Profile_Param_Info);
+
+   function Attr_Profile_Conforms
+     (S        : Sem_Context;
+      Attr_K   : Asis.Attribute_Kinds;
+      Pfx_T    : Node_Id;
+      Is_Func  : Boolean;
+      Params   : Profile_Param_Vecs.Vector;
+      Ret_T    : Node_Id;
+      Req_Conf : Conformance_Level := Conf_Subtype) return Boolean;
 
    -- Tagged primitive operation registration & inheritance (RM 3.9.2, 3.9.3)
    procedure Inherit_Primitives
@@ -117,8 +154,9 @@ package A95_Sem.Types is
       Parent_T   : Node_Id);
 
    procedure Register_Primitive_Op
-     (S         : in out Sem_Context;
-      Subp_Decl : Node_Id);
+     (S              : in out Sem_Context;
+      Subp_Decl      : Node_Id;
+      Overrides_Only : Boolean := False);
 
    procedure Check_Abstract_Completeness
      (S         : in out Sem_Context;

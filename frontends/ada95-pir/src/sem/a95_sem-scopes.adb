@@ -544,6 +544,13 @@ package body A95_Sem.Scopes is
          return False;
       end if;
 
+      -- RM 8.4(8), 3.2.3(6): Unwind generic function instantiation to its cloned spec
+      if Rec.Decl_Kind = A_Function_Instantiation
+        and then Node_Valid (Rec.Sem_Decl)
+      then
+         Rec := Get_Node (Rec.Sem_Decl);
+      end if;
+
       -- Check return type
       if Matches_Type (Rec.Sem_Type) then
          return True;
@@ -1908,5 +1915,252 @@ package body A95_Sem.Scopes is
 
       return Result;
    end Lookup_Direct;
+
+   function Resolve_Name_Candidates
+     (S                     : Sem_Context;
+      Name_Node             : Node_Id;
+      Allow_String_Op       : Boolean;
+      Allow_Enclosing_Scope : Boolean := True) return Node_Vecs.Vector
+   is
+      Empty : Node_Vecs.Vector;
+      Rec   : Node_Rec;
+   begin
+      if not Node_Valid (Name_Node) then
+         return Empty;
+      end if;
+      Rec := Get_Node (Name_Node);
+      if Rec.Elem_Kind /= An_Expression then
+         return Empty;
+      end if;
+
+      if Rec.Expr_Kind in An_Identifier | An_Operator_Symbol |
+                          A_Character_Literal | An_Enumeration_Literal
+        or else (Allow_String_Op and then Rec.Expr_Kind = A_String_Literal)
+      then
+         return Lookup_Direct (S, Rec.Name);
+      elsif Rec.Expr_Kind = A_Selected_Component
+        and then Node_Valid (Rec.C1)
+        and then Node_Valid (Rec.C2)
+      then
+         declare
+            Pref_Cands : constant Node_Vecs.Vector :=
+              Resolve_Name_Candidates
+                (S, Rec.C1,
+                 Allow_String_Op       => Allow_String_Op,
+                 Allow_Enclosing_Scope => Allow_Enclosing_Scope);
+            Owner   : Node_Id := Nil_Node_Id;
+            Raw_Pkg : Node_Id := Nil_Node_Id;
+         begin
+            for PC of Pref_Cands loop
+               declare
+                  PD : constant Node_Id := Decl_Of_Def_Name (PC);
+               begin
+                  if Node_Valid (PD) then
+                     declare
+                        PR : constant Node_Rec := Get_Node (PD);
+                     begin
+                        if PR.Decl_Kind in
+                          A_Package_Declaration | A_Package_Body_Declaration |
+                          A_Generic_Package_Declaration
+                        then
+                           Owner   := PD;
+                           Raw_Pkg := PD;
+                           exit;
+                        elsif PR.Decl_Kind in
+                          A_Package_Renaming_Declaration | A_Package_Instantiation |
+                          A_Formal_Package_Declaration |
+                          A_Formal_Package_Declaration_With_Box
+                        then
+                           Raw_Pkg := PD;
+                           Owner   := Resolve_Owner (S, PD);
+                           exit;
+                        elsif PR.Decl_Kind in
+                          A_Task_Type_Declaration | A_Single_Task_Declaration |
+                          A_Protected_Type_Declaration | A_Single_Protected_Declaration
+                        then
+                           Owner := PD;
+                           exit;
+                        elsif Node_Valid (PR.Sem_Type) then
+                           Owner := A95_Sem.Types.Full_Type_Decl (PR.Sem_Type);
+                           if A95_Sem.Types.Is_Access (Owner) then
+                              Owner :=
+                                A95_Sem.Types.Full_Type_Decl
+                                  (A95_Sem.Types.Designated_Type (Owner));
+                           end if;
+                           exit;
+                        end if;
+                     end;
+                  end if;
+               end;
+            end loop;
+
+            if Node_Valid (Owner) then
+               declare
+                  Sel_Nm   : constant Name_Id := Get_Node (Rec.C2).Name;
+                  Inc_Priv : constant Boolean := Can_See_Private_Part (S, Owner);
+                  Found    : Node_Vecs.Vector :=
+                    Lookup_Selected (S, Owner, Sel_Nm, Include_Priv => Inc_Priv);
+               begin
+                  -- Generic child of a generic parent: I_GP.Child looks up Child in GP
+                  if Found.Is_Empty and then Node_Valid (Raw_Pkg) then
+                     declare
+                        Unw : Node_Id := Raw_Pkg;
+                     begin
+                        for Step in 1 .. 64 loop
+                           exit when not Node_Valid (Unw);
+                           declare
+                              UR  : constant Node_Rec := Get_Node (Unw);
+                              Nxt : Node_Id := Nil_Node_Id;
+                           begin
+                              if UR.Decl_Kind = A_Package_Renaming_Declaration then
+                                 if Node_Valid (UR.C2)
+                                   and then Node_Valid (Get_Node (UR.C2).Sem_Decl)
+                                 then
+                                    Nxt := Get_Node (UR.C2).Sem_Decl;
+                                 elsif Node_Valid (UR.Sem_Decl) then
+                                    Nxt := UR.Sem_Decl;
+                                 end if;
+                                 exit when not Node_Valid (Nxt) or else Nxt = Unw;
+                                 Unw := Nxt;
+                              elsif UR.Decl_Kind = A_Package_Declaration
+                                and then UR.Is_Part_Of_Instance
+                                and then Node_Valid (UR.Parent)
+                                and then Get_Node (UR.Parent).Decl_Kind = A_Package_Instantiation
+                              then
+                                 Unw := UR.Parent;
+                                 exit;
+                              else
+                                 exit;
+                              end if;
+                           end;
+                        end loop;
+
+                        if Node_Valid (Unw)
+                          and then Get_Node (Unw).Decl_Kind = A_Package_Instantiation
+                          and then Node_Valid (Get_Node (Unw).C1)
+                        then
+                           declare
+                              Gen_Tmpl : Node_Id := Get_Node (Get_Node (Unw).C1).Sem_Decl;
+                           begin
+                              for Step in 1 .. 64 loop
+                                 exit when not Node_Valid (Gen_Tmpl);
+                                 if Get_Node (Gen_Tmpl).Decl_Kind in
+                                   A_Generic_Package_Renaming_Declaration |
+                                   A_Generic_Procedure_Renaming_Declaration |
+                                   A_Generic_Function_Renaming_Declaration
+                                   and then Node_Valid (Get_Node (Gen_Tmpl).Sem_Decl)
+                                   and then Get_Node (Gen_Tmpl).Sem_Decl /= Gen_Tmpl
+                                 then
+                                    Gen_Tmpl := Get_Node (Gen_Tmpl).Sem_Decl;
+                                 else
+                                    exit;
+                                 end if;
+                              end loop;
+                              if Node_Valid (Gen_Tmpl) then
+                                 Found := Lookup_Selected
+                                   (S, Gen_Tmpl, Sel_Nm,
+                                    Include_Priv => Can_See_Private_Part (S, Gen_Tmpl));
+                              end if;
+                           end;
+                        end if;
+                     end;
+                  end if;
+                  if not Found.Is_Empty or else not Allow_Enclosing_Scope then
+                     return Found;
+                  end if;
+               end;
+            end if;
+
+            -- RM 4.1.3(13): Expanded name whose prefix denotes an enclosing construct
+            -- (block statement, subprogram body, task body, loop, accept statement).
+            if Allow_Enclosing_Scope then
+               declare
+                  Sel_Key : constant Name_Id := Intern_Lower (Name_Text (Get_Node (Rec.C2).Name));
+                  Pfx_Low : constant Name_Id :=
+                    (if Get_Node (Rec.C1).Expr_Kind = An_Identifier
+                     then Intern_Lower (Name_Text (Get_Node (Rec.C1).Name))
+                     else Nil_Name_Id);
+               begin
+                  if Sel_Key /= Nil_Name_Id then
+                     for PC of Pref_Cands loop
+                        declare
+                           P_Own : constant Node_Id := Get_Node (PC).Parent;
+                        begin
+                           for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+                              declare
+                                 Sc : constant Scope_Rec := S.Scopes.Element (I);
+                              begin
+                                 if Node_Valid (Sc.Owner_Node)
+                                   and then (Sc.Owner_Node = P_Own
+                                             or else Get_Node (Sc.Owner_Node).Sem_Decl = P_Own)
+                                 then
+                                    declare
+                                       Pos : constant Name_Nodes_Maps.Cursor := Sc.Decls.Find (Sel_Key);
+                                    begin
+                                       if Name_Nodes_Maps.Has_Element (Pos) then
+                                          return Name_Nodes_Maps.Element (Pos);
+                                       end if;
+                                    end;
+                                 end if;
+                              end;
+                           end loop;
+                        end;
+                     end loop;
+
+                     -- Also match enclosing named block/loop/subprogram directly by name
+                     if not Node_Valid (Owner) and then Pfx_Low /= Nil_Name_Id then
+                        for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+                           declare
+                              Sc : constant Scope_Rec := S.Scopes.Element (I);
+                           begin
+                              if Node_Valid (Sc.Owner_Node) then
+                                 declare
+                                    ORec : constant Node_Rec := Get_Node (Sc.Owner_Node);
+                                    ONm  : Name_Id := Nil_Name_Id;
+                                 begin
+                                    if ORec.Elem_Kind = A_Statement and then Node_Valid (ORec.C1)
+                                      and then Get_Node (ORec.C1).Elem_Kind = A_Defining_Name
+                                    then
+                                       ONm := Intern_Lower (Name_Text (Get_Node (ORec.C1).Name));
+                                    elsif ORec.Elem_Kind = A_Declaration then
+                                       declare
+                                          FD : constant Node_Id := First_Def_Name (Sc.Owner_Node);
+                                       begin
+                                          if Node_Valid (FD) then
+                                             ONm := Intern_Lower (Name_Text (Simple_Name (FD)));
+                                          end if;
+                                       end;
+                                    end if;
+                                    if ONm = Pfx_Low then
+                                       declare
+                                          Pos : constant Name_Nodes_Maps.Cursor := Sc.Decls.Find (Sel_Key);
+                                       begin
+                                          if Name_Nodes_Maps.Has_Element (Pos) then
+                                             return Name_Nodes_Maps.Element (Pos);
+                                          end if;
+                                       end;
+                                    end if;
+                                 end;
+                              end if;
+                           end;
+                        end loop;
+                     end if;
+                  end if;
+               end;
+            end if;
+         end;
+      end if;
+
+      return Empty;
+   end Resolve_Name_Candidates;
+
+   function Resolve_Name_Candidates
+     (S         : Sem_Context;
+      Name_Node : Node_Id) return Node_Vecs.Vector
+   is
+   begin
+      return Resolve_Name_Candidates
+        (S, Name_Node, Allow_String_Op => False, Allow_Enclosing_Scope => True);
+   end Resolve_Name_Candidates;
 
 end A95_Sem.Scopes;

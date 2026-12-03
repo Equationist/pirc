@@ -8,11 +8,13 @@ with Asis;
 with Asis.Store; use Asis.Store;
 with A95_Sem; use A95_Sem;
 with A95_Sem.Types; use A95_Sem.Types;
+with A95_Univ;
 with A95_CG_Expr.Composite;
 with Pir_Emit; use Pir_Emit;
 
 package body A95_CG_Expr.Arrays is
 
+   use type A95_Univ.Static_Val_Kind;
    use all type Asis.Element_Kinds;
    use all type Asis.Declaration_Kinds;
    use all type Asis.Definition_Kinds;
@@ -275,25 +277,6 @@ package body A95_CG_Expr.Arrays is
       Emit_Inst (Ctx.E, New_B & " = or.i8 " & Cleared & ", " & Sh_V);
       Emit_Inst (Ctx.E, "store.i8 " & New_B & ", " & Bp & ", align 1");
    end Emit_Write_Bit;
-
-   procedure Emit_Guarded_Memcpy
-     (Ctx     : in out Context;
-      Dst_Ptr : String;
-      Src_Ptr : String;
-      Bytes   : String;
-      Align   : Positive)
-   is
-      Pos_C  : constant String := Next_Reg (Ctx.E, "mcpos");
-      Do_Lbl : constant String := Next_Label (Ctx.E, "mc_do");
-      En_Lbl : constant String := Next_Label (Ctx.E, "mc_end");
-   begin
-      Emit_Inst (Ctx.E, Pos_C & " = cmp_gt_s.i64 " & Bytes & ", 0");
-      Emit_Term (Ctx.E, "br " & Pos_C & ", " & Do_Lbl & ", " & En_Lbl);
-      Emit_Label (Ctx.E, Do_Lbl);
-      Emit_Inst (Ctx.E, "memcpy " & Dst_Ptr & ", " & Src_Ptr & ", " & Bytes & ", align " & Img (Align));
-      Emit_Term (Ctx.E, "jmp " & En_Lbl);
-      Emit_Label (Ctx.E, En_Lbl);
-   end Emit_Guarded_Memcpy;
 
    function Is_Choice_Range_Node (Ch : Node_Id) return Boolean is
       R : constant Node_Rec := Get_Node (Ch);
@@ -1087,6 +1070,87 @@ package body A95_CG_Expr.Arrays is
       end if;
 
       Emit_Inst (Ctx.E, Ptr_Reg & " = addr " & Sym_Name);
+
+      -- RM 4.2(10): Check string literal characters against constrained component subtype
+      if Ctx.Enable_Checks and then Len > 0 and then Node_Valid (Elem_T) then
+         declare
+            Base_E : constant Node_Id := Base_Type_Decl (Elem_T);
+         begin
+            if Node_Valid (Base_E) and then Elem_T /= Base_E then
+               declare
+                  Has_Static : Boolean := False;
+                  Lo_Pos     : Integer_64 := 0;
+                  Hi_Pos     : Integer_64 := 0;
+               begin
+                  if Ctx.Sem /= null and then Has_Sem (Elem_T) then
+                     declare
+                        SI : constant Sem_Info_Rec := Get_Sem (Ctx.Sem.all, Elem_T);
+                     begin
+                        if SI.Has_Static_Lo and then SI.Has_Static_Hi
+                          and then SI.Static_Lo.Kind = A95_Univ.SV_Enum
+                          and then SI.Static_Hi.Kind = A95_Univ.SV_Enum
+                        then
+                           Has_Static := True;
+                           Lo_Pos     := SI.Static_Lo.Enum_Pos;
+                           Hi_Pos     := SI.Static_Hi.Enum_Pos;
+                        end if;
+                     end;
+                  end if;
+                  if Has_Static and then not Elem_TI.Has_Enum_Rep then
+                     declare
+                        Root_E      : constant Node_Id := Root_Type_Decl (Base_E);
+                        Is_Std_Char : constant Boolean :=
+                          Ctx.Sem /= null
+                          and then (Root_E = Ctx.Sem.Std.Character_Decl
+                                    or else Root_E = Ctx.Sem.Std.Wide_Char_Decl);
+                        Out_Of_Rng  : Boolean := False;
+                     begin
+                        for I in Text'Range loop
+                           declare
+                              Pos : constant Integer_64 :=
+                                (if Is_Std_Char
+                                 then Integer_64 (Character'Pos (Text (I)))
+                                 else Lookup_Char_Enum_Pos (Ctx, Elem_T, Text (I)));
+                           begin
+                              if Pos < Lo_Pos or else Pos > Hi_Pos then
+                                 Out_Of_Rng := True;
+                                 exit;
+                              end if;
+                           end;
+                        end loop;
+                        if Out_Of_Rng then
+                           Emit_Check_Fail_If
+                             (Ctx, Emit_Int_Const (Ctx, 1, "i8", "sbad"), Constraint_Error_Tag (Ctx));
+                        end if;
+                     end;
+                  else
+                     declare
+                        Elem_Pir : constant String := To_String (Elem_TI.Pir_Type);
+                        Min_Code : Integer_64 := Integer_64'Last;
+                        Max_Code : Integer_64 := Integer_64'First;
+                     begin
+                        for I in Text'Range loop
+                           declare
+                              C : constant Integer_64 := Lookup_Char_Enum_Pos (Ctx, Elem_T, Text (I));
+                           begin
+                              if C < Min_Code then
+                                 Min_Code := C;
+                              end if;
+                              if C > Max_Code then
+                                 Max_Code := C;
+                              end if;
+                           end;
+                        end loop;
+                        Emit_Range_Check (Ctx, Emit_Int_Const (Ctx, Min_Code, Elem_Pir, "scl"), Elem_Pir, Elem_T);
+                        if Max_Code /= Min_Code then
+                           Emit_Range_Check (Ctx, Emit_Int_Const (Ctx, Max_Code, Elem_Pir, "sch"), Elem_Pir, Elem_T);
+                        end if;
+                     end;
+                  end if;
+               end;
+            end if;
+         end;
+      end if;
 
       -- RM 4.2(9) & AI95-00138: For a null string literal, upper bound is Index_Subtype'Pred(First).
       -- If Index_Subtype'First = Index_Base_Type'First (e.g. modular 0, or enum/int base min), raise Constraint_Error.
@@ -2192,19 +2256,26 @@ package body A95_CG_Expr.Arrays is
          R_Len := To_Unbounded_String (Emit_Int_Const (Ctx, 1, "i64", "rlen"));
       end if;
 
-      -- Result lower bound (RM 4.5.3(5)):
-      -- If Left is an array and non-null, lower bound is Left'First;
-      -- if Left is a null array and Right is an array, result is Right (both First AND Last!);
-      -- else Index_Subtype'First of Op_Base_T.
+      -- Result lower bound (RM 4.5.3(5-6)):
+      -- If Left is a null array and Right is an array, result is Right (both First AND Last!);
+      -- otherwise, for a constrained array type lower bound is Op_Base_T'First,
+      -- and for an unconstrained array type it is Left'First (or Index_Subtype'First if Left is scalar).
       if L_Is_Arr then
          declare
+            Op_Base_Con : constant Boolean :=
+              Node_Valid (Op_Base_T)
+              and then Get_Type_Info (Ctx, Op_Base_T).Kind = TK_Constrained_Array;
             L_Non_Empty : constant String := Next_Reg (Ctx.E, "clne");
+            Non_Emp_Lo  : constant String :=
+              (if Op_Base_Con
+               then Emit_Index_Subtype_First_I64 (Ctx, Op_Base_T, 1)
+               else To_String (L_Lo));
             Fallback_Lo : constant String :=
               (if R_Is_Arr then To_String (R_Lo) else Emit_Index_Subtype_First_I64 (Ctx, Op_Base_T, 1));
             F_Reg       : constant String := Next_Reg (Ctx.E, "cfst");
          begin
             Emit_Inst (Ctx.E, L_Non_Empty & " = cmp_gt_s.i64 " & To_String (L_Len) & ", 0");
-            Emit_Inst (Ctx.E, F_Reg & " = select.i64 " & L_Non_Empty & ", " & To_String (L_Lo) & ", " & Fallback_Lo);
+            Emit_Inst (Ctx.E, F_Reg & " = select.i64 " & L_Non_Empty & ", " & Non_Emp_Lo & ", " & Fallback_Lo);
             L_Non_Emp := To_Unbounded_String (L_Non_Empty);
             Res_First := To_Unbounded_String (F_Reg);
          end;
@@ -2364,6 +2435,9 @@ package body A95_CG_Expr.Arrays is
                   declare
                      B8 : constant String := Emit_Int_Convert (Ctx, To_String (Src_Val.Reg), To_String (Src_Val.Pir_Type), "i8", True);
                   begin
+                     if Ctx.Enable_Checks and then Node_Valid (Elem_T) then
+                        Emit_Range_Check (Ctx, B8, "i8", Elem_T);
+                     end if;
                      Emit_Write_Bit (Ctx, To_String (Res_Ptr), Dst_Off, B8);
                   end;
                end if;
@@ -3085,6 +3159,7 @@ package body A95_CG_Expr.Arrays is
       Res.NDims          := 1;
       Res.First_Regs (1) := L_Lo;
       Res.Last_Regs (1)  := L_Hi;
+      Res.Is_Bit_Packed  := Arr_TI.Is_Bit_Packed;
       return Res;
    end Emit_Array_Logical;
 

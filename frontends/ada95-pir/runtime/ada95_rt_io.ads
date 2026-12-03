@@ -9,6 +9,9 @@ package Ada95_Rt_IO is
    procedure Put_Char (File : Long_Integer; C : Integer);
    pragma Export (C, Put_Char, "__ada_tio_put_char");
 
+   procedure Wput_Char (File : Long_Integer; Ch : Integer);
+   pragma Export (C, Wput_Char, "__ada_wtio_put_char");
+
    procedure Put_Str (File : Long_Integer; Buf : Long_Integer; Len : Long_Integer);
    pragma Export (C, Put_Str, "__ada_tio_put_str");
 
@@ -23,6 +26,9 @@ package Ada95_Rt_IO is
 
    function Get_Char (File : Long_Integer) return Integer;
    pragma Export (C, Get_Char, "__ada_tio_get_char");
+
+   function Wget_Char (File : Long_Integer) return Integer;
+   pragma Export (C, Wget_Char, "__ada_wtio_get_char");
 
    function Get_Line (File : Long_Integer; Buf : Long_Integer; Max_Len : Long_Integer) return Long_Integer;
    pragma Export (C, Get_Line, "__ada_tio_get_line");
@@ -221,12 +227,6 @@ package Ada95_Rt_IO is
       Name_Len : Integer;
       Elem_Sz  : Long_Integer) return Long_Integer;
    pragma Export (C, Dir_Open, "__ada_dir_open");
-
-   function Bin_Create (Mode : Integer; Name : Long_Integer; Name_Len : Integer; Elem_Sz : Long_Integer) return Long_Integer;
-   pragma Export (C, Bin_Create, "__ada_bio_create");
-
-   function Bin_Open (Mode : Integer; Name : Long_Integer; Name_Len : Integer; Elem_Sz : Long_Integer) return Long_Integer;
-   pragma Export (C, Bin_Open, "__ada_bio_open");
 
    procedure Bin_Close (File : Long_Integer);
    pragma Export (C, Bin_Close, "__ada_bio_close");

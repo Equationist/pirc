@@ -4,9 +4,6 @@
 -- Ada 95 statements (Chapter 5, 9, 11), exception handlers, and
 -- Chapter 13 representation clauses parser.
 
-with A95_Ids; use A95_Ids;
-with Asis.Store;
-
 package A95_Parser.Stmts is
 
    -- Parse a sequence_of_statements up to a block terminator (end, else, elsif, when, or, then, exception, etc.)

@@ -29,18 +29,6 @@ package body Asis.Declarations is
       raise Asis.Exceptions.ASIS_Inappropriate_Context;
    end Raise_Inappropriate_Context;
 
-   function Get_Decl_Node
-     (Decl       : Asis.Element;
-      Query_Name : Wide_String) return Node_Id
-   is
-      N : constant Node_Id := Elem_Node (Decl);
-   begin
-      if not Node_Valid (N) or else Get_Node (N).Elem_Kind /= A_Declaration then
-         Raise_Inappropriate_Element (Query_Name);
-      end if;
-      return N;
-   end Get_Decl_Node;
-
    function Validate_Context
      (The_Context : Asis.Context;
       Query_Name  : Wide_String) return Context_Id
@@ -1824,7 +1812,7 @@ package body Asis.Declarations is
    function Names (Declaration : in Asis.Declaration)
                   return Asis.Defining_Name_List
    is
-      N   : constant Node_Id  := Get_Decl_Node (Declaration, "Names");
+      N   : constant Node_Id  := Fetch_Node (Declaration, A_Declaration, "Names").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Decl_Kind = An_Ordinary_Type_Declaration
@@ -2059,7 +2047,7 @@ package body Asis.Declarations is
    function Discriminant_Part (Declaration : in Asis.Declaration)
                               return Asis.Definition
    is
-      N   : constant Node_Id  := Get_Decl_Node (Declaration, "Discriminant_Part");
+      N   : constant Node_Id  := Fetch_Node (Declaration, A_Declaration, "Discriminant_Part").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       case Rec.Decl_Kind is
@@ -2084,7 +2072,7 @@ package body Asis.Declarations is
                                   return Asis.Definition
    is
       N   : constant Node_Id  :=
-        Get_Decl_Node (Declaration, "Type_Declaration_View");
+        Fetch_Node (Declaration, A_Declaration, "Type_Declaration_View").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       case Rec.Decl_Kind is
@@ -2109,7 +2097,7 @@ package body Asis.Declarations is
                                     return Asis.Definition
    is
       N   : constant Node_Id  :=
-        Get_Decl_Node (Declaration, "Object_Declaration_View");
+        Fetch_Node (Declaration, A_Declaration, "Object_Declaration_View").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       case Rec.Decl_Kind is
@@ -2133,7 +2121,7 @@ package body Asis.Declarations is
                                       return Asis.Expression
    is
       N   : constant Node_Id  :=
-        Get_Decl_Node (Declaration, "Initialization_Expression");
+        Fetch_Node (Declaration, A_Declaration, "Initialization_Expression").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       case Rec.Decl_Kind is
@@ -2244,7 +2232,7 @@ package body Asis.Declarations is
                                      return Asis.Expression
    is
       N   : constant Node_Id  :=
-        Get_Decl_Node (Declaration, "Declaration_Subtype_Mark");
+        Fetch_Node (Declaration, A_Declaration, "Declaration_Subtype_Mark").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       case Rec.Decl_Kind is
@@ -2272,7 +2260,7 @@ package body Asis.Declarations is
      (Declaration : in Asis.Declaration) return Asis.Declaration
    is
       N : constant Node_Id :=
-        Get_Decl_Node (Declaration, "Corresponding_Type_Declaration");
+        Fetch_Node (Declaration, A_Declaration, "Corresponding_Type_Declaration").Id;
    begin
       return Corresponding_Type_Decl_Impl (N, Elem_Ctx (Declaration));
    end Corresponding_Type_Declaration;
@@ -2282,7 +2270,7 @@ package body Asis.Declarations is
       The_Context : in Asis.Context) return Asis.Declaration
    is
       N      : constant Node_Id    :=
-        Get_Decl_Node (Declaration, "Corresponding_Type_Declaration");
+        Fetch_Node (Declaration, A_Declaration, "Corresponding_Type_Declaration").Id;
       Ctx_Id : constant Context_Id :=
         Validate_Context (The_Context, "Corresponding_Type_Declaration");
    begin
@@ -2297,7 +2285,7 @@ package body Asis.Declarations is
      (Declaration : in Asis.Declaration) return Asis.Declaration
    is
       N   : constant Node_Id  :=
-        Get_Decl_Node (Declaration, "Corresponding_First_Subtype");
+        Fetch_Node (Declaration, A_Declaration, "Corresponding_First_Subtype").Id;
       Rec : constant Node_Rec := Get_Node (N);
       Cur : Node_Id := N;
    begin
@@ -2336,7 +2324,7 @@ package body Asis.Declarations is
      (Declaration : in Asis.Declaration) return Asis.Declaration
    is
       N   : constant Node_Id  :=
-        Get_Decl_Node (Declaration, "Corresponding_Last_Constraint");
+        Fetch_Node (Declaration, A_Declaration, "Corresponding_Last_Constraint").Id;
       Rec : constant Node_Rec := Get_Node (N);
       Cur : Node_Id;
    begin
@@ -2391,7 +2379,7 @@ package body Asis.Declarations is
      (Declaration : in Asis.Declaration) return Asis.Declaration
    is
       N    : constant Node_Id  :=
-        Get_Decl_Node (Declaration, "Corresponding_Last_Subtype");
+        Fetch_Node (Declaration, A_Declaration, "Corresponding_Last_Subtype").Id;
       Rec  : constant Node_Rec := Get_Node (N);
       Next : Node_Id;
    begin
@@ -2422,7 +2410,7 @@ package body Asis.Declarations is
      (Declaration : in Asis.Declaration) return Asis.Representation_Clause_List
    is
       N   : constant Node_Id  :=
-        Get_Decl_Node (Declaration, "Corresponding_Representation_Clauses");
+        Fetch_Node (Declaration, A_Declaration, "Corresponding_Representation_Clauses").Id;
       Rec : constant Node_Rec := Get_Node (N);
       Res : Node_Vecs.Vector;
    begin
@@ -2471,7 +2459,7 @@ package body Asis.Declarations is
      return Asis.Discrete_Subtype_Definition
    is
       N   : constant Node_Id  :=
-        Get_Decl_Node (Specification, "Specification_Subtype_Definition");
+        Fetch_Node (Specification, A_Declaration, "Specification_Subtype_Definition").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       case Rec.Decl_Kind is
@@ -2491,7 +2479,7 @@ package body Asis.Declarations is
                               return Asis.Parameter_Specification_List
    is
       N   : constant Node_Id  :=
-        Get_Decl_Node (Declaration, "Parameter_Profile");
+        Fetch_Node (Declaration, A_Declaration, "Parameter_Profile").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       case Rec.Decl_Kind is
@@ -2522,7 +2510,7 @@ package body Asis.Declarations is
    function Result_Profile (Declaration : in Asis.Declaration)
                            return Asis.Expression
    is
-      N   : constant Node_Id  := Get_Decl_Node (Declaration, "Result_Profile");
+      N   : constant Node_Id  := Fetch_Node (Declaration, A_Declaration, "Result_Profile").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       case Rec.Decl_Kind is
@@ -2547,7 +2535,7 @@ package body Asis.Declarations is
       Include_Pragmas : in Boolean := False) return Asis.Element_List
    is
       N   : constant Node_Id  :=
-        Get_Decl_Node (Declaration, "Body_Declarative_Items");
+        Fetch_Node (Declaration, A_Declaration, "Body_Declarative_Items").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       case Rec.Decl_Kind is
@@ -2571,7 +2559,7 @@ package body Asis.Declarations is
      (Declaration     : in Asis.Declaration;
       Include_Pragmas : in Boolean := False) return Asis.Statement_List
    is
-      N   : constant Node_Id  := Get_Decl_Node (Declaration, "Body_Statements");
+      N   : constant Node_Id  := Fetch_Node (Declaration, A_Declaration, "Body_Statements").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       case Rec.Decl_Kind is
@@ -2597,7 +2585,7 @@ package body Asis.Declarations is
      return Asis.Exception_Handler_List
    is
       N   : constant Node_Id  :=
-        Get_Decl_Node (Declaration, "Body_Exception_Handlers");
+        Fetch_Node (Declaration, A_Declaration, "Body_Exception_Handlers").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       case Rec.Decl_Kind is
@@ -2621,7 +2609,7 @@ package body Asis.Declarations is
                                  return Asis.Statement
    is
       N   : constant Node_Id :=
-        Get_Decl_Node (Declaration, "Body_Block_Statement");
+        Fetch_Node (Declaration, A_Declaration, "Body_Block_Statement").Id;
       Rec : Node_Rec := Get_Node (N);
       Decls    : List_Slice;
       Stmts    : List_Slice;
@@ -2783,7 +2771,7 @@ package body Asis.Declarations is
      (Declaration : in Asis.Declaration) return Asis.Declaration
    is
       N : constant Node_Id :=
-        Get_Decl_Node (Declaration, "Corresponding_Declaration");
+        Fetch_Node (Declaration, A_Declaration, "Corresponding_Declaration").Id;
    begin
       return Corresponding_Decl_Impl (N, Elem_Ctx (Declaration));
    end Corresponding_Declaration;
@@ -2793,7 +2781,7 @@ package body Asis.Declarations is
       The_Context : in Asis.Context) return Asis.Declaration
    is
       N      : constant Node_Id    :=
-        Get_Decl_Node (Declaration, "Corresponding_Declaration");
+        Fetch_Node (Declaration, A_Declaration, "Corresponding_Declaration").Id;
       Ctx_Id : constant Context_Id :=
         Validate_Context (The_Context, "Corresponding_Declaration");
    begin
@@ -2808,7 +2796,7 @@ package body Asis.Declarations is
                                return Asis.Declaration
    is
       N : constant Node_Id :=
-        Get_Decl_Node (Declaration, "Corresponding_Body");
+        Fetch_Node (Declaration, A_Declaration, "Corresponding_Body").Id;
    begin
       return Corresponding_Body_Impl (N, Elem_Ctx (Declaration));
    end Corresponding_Body;
@@ -2818,7 +2806,7 @@ package body Asis.Declarations is
       The_Context : in Asis.Context) return Asis.Declaration
    is
       N      : constant Node_Id    :=
-        Get_Decl_Node (Declaration, "Corresponding_Body");
+        Fetch_Node (Declaration, A_Declaration, "Corresponding_Body").Id;
       Ctx_Id : constant Context_Id :=
         Validate_Context (The_Context, "Corresponding_Body");
    begin
@@ -2833,7 +2821,7 @@ package body Asis.Declarations is
      (Declaration : in Asis.Declaration) return Asis.Declaration
    is
       N   : constant Node_Id  :=
-        Get_Decl_Node (Declaration, "Corresponding_Subprogram_Derivation");
+        Fetch_Node (Declaration, A_Declaration, "Corresponding_Subprogram_Derivation").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Decl_Kind not in A_Function_Declaration | A_Procedure_Declaration
@@ -2852,7 +2840,7 @@ package body Asis.Declarations is
                                return Asis.Type_Definition
    is
       N   : constant Node_Id  :=
-        Get_Decl_Node (Declaration, "Corresponding_Type");
+        Fetch_Node (Declaration, A_Declaration, "Corresponding_Type").Id;
       Rec : constant Node_Rec := Get_Node (N);
 
       function Extract_Type_Def (Target : Node_Id) return Node_Id is
@@ -2905,7 +2893,7 @@ package body Asis.Declarations is
      (Declaration : in Asis.Declaration) return Asis.Declaration
    is
       N               : constant Node_Id  :=
-        Get_Decl_Node (Declaration, "Corresponding_Equality_Operator");
+        Fetch_Node (Declaration, A_Declaration, "Corresponding_Equality_Operator").Id;
       Rec             : constant Node_Rec := Get_Node (N);
       Is_Explicit_Eq  : Boolean := False;
       Is_Implicit_Neq : Boolean := Rec.Is_Implicit_Neq;
@@ -2969,7 +2957,7 @@ package body Asis.Declarations is
       Include_Pragmas : in Boolean := False) return Asis.Declarative_Item_List
    is
       N   : constant Node_Id  :=
-        Get_Decl_Node (Declaration, "Visible_Part_Declarative_Items");
+        Fetch_Node (Declaration, A_Declaration, "Visible_Part_Declarative_Items").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Decl_Kind not in
@@ -3012,7 +3000,7 @@ package body Asis.Declarations is
       Include_Pragmas : in Boolean := False) return Asis.Declarative_Item_List
    is
       N   : constant Node_Id  :=
-        Get_Decl_Node (Declaration, "Private_Part_Declarative_Items");
+        Fetch_Node (Declaration, A_Declaration, "Private_Part_Declarative_Items").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Decl_Kind not in
@@ -3030,7 +3018,7 @@ package body Asis.Declarations is
    function Renamed_Entity (Declaration : in Asis.Declaration)
                            return Asis.Expression
    is
-      N   : constant Node_Id  := Get_Decl_Node (Declaration, "Renamed_Entity");
+      N   : constant Node_Id  := Fetch_Node (Declaration, A_Declaration, "Renamed_Entity").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Decl_Kind not in A_Renaming_Declaration then
@@ -3047,7 +3035,7 @@ package body Asis.Declarations is
                                       return Asis.Expression
    is
       N        : constant Node_Id  :=
-        Get_Decl_Node (Declaration, "Corresponding_Base_Entity");
+        Fetch_Node (Declaration, A_Declaration, "Corresponding_Base_Entity").Id;
       Rec      : constant Node_Rec := Get_Node (N);
       Cur_Decl : Node_Id := N;
       Cur_Expr : Node_Id := Rec.C2;
@@ -3086,7 +3074,7 @@ package body Asis.Declarations is
       Include_Pragmas : in Boolean := False) return Asis.Declaration_List
    is
       N   : constant Node_Id  :=
-        Get_Decl_Node (Declaration, "Protected_Operation_Items");
+        Fetch_Node (Declaration, A_Declaration, "Protected_Operation_Items").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Decl_Kind /= A_Protected_Body_Declaration then
@@ -3103,7 +3091,7 @@ package body Asis.Declarations is
                                     return Asis.Discrete_Subtype_Definition
    is
       N   : constant Node_Id  :=
-        Get_Decl_Node (Declaration, "Entry_Family_Definition");
+        Fetch_Node (Declaration, A_Declaration, "Entry_Family_Definition").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Decl_Kind /= An_Entry_Declaration then
@@ -3120,7 +3108,7 @@ package body Asis.Declarations is
                                       return Asis.Declaration
    is
       N   : constant Node_Id  :=
-        Get_Decl_Node (Declaration, "Entry_Index_Specification");
+        Fetch_Node (Declaration, A_Declaration, "Entry_Index_Specification").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Decl_Kind /= An_Entry_Body_Declaration then
@@ -3136,7 +3124,7 @@ package body Asis.Declarations is
    function Entry_Barrier (Declaration : in Asis.Declaration)
                           return Asis.Expression
    is
-      N   : constant Node_Id  := Get_Decl_Node (Declaration, "Entry_Barrier");
+      N   : constant Node_Id  := Fetch_Node (Declaration, A_Declaration, "Entry_Barrier").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Decl_Kind /= An_Entry_Body_Declaration then
@@ -3153,7 +3141,7 @@ package body Asis.Declarations is
                                   return Asis.Declaration
    is
       N   : constant Node_Id  :=
-        Get_Decl_Node (Body_Stub, "Corresponding_Subunit");
+        Fetch_Node (Body_Stub, A_Declaration, "Corresponding_Subunit").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Decl_Kind not in A_Body_Stub then
@@ -3167,7 +3155,7 @@ package body Asis.Declarations is
       The_Context : in Asis.Context) return Asis.Declaration
    is
       N      : constant Node_Id    :=
-        Get_Decl_Node (Body_Stub, "Corresponding_Subunit");
+        Fetch_Node (Body_Stub, A_Declaration, "Corresponding_Subunit").Id;
       Rec    : constant Node_Rec   := Get_Node (N);
       Ctx_Id : constant Context_Id :=
         Validate_Context (The_Context, "Corresponding_Subunit");
@@ -3220,7 +3208,7 @@ package body Asis.Declarations is
                                     return Asis.Declaration
    is
       N : constant Node_Id :=
-        Get_Decl_Node (Subunit, "Corresponding_Body_Stub");
+        Fetch_Node (Subunit, A_Declaration, "Corresponding_Body_Stub").Id;
    begin
       if not Is_Subunit (Subunit) then
          Raise_Inappropriate_Element ("Corresponding_Body_Stub");
@@ -3233,7 +3221,7 @@ package body Asis.Declarations is
       The_Context : in Asis.Context) return Asis.Declaration
    is
       N      : constant Node_Id    :=
-        Get_Decl_Node (Subunit, "Corresponding_Body_Stub");
+        Fetch_Node (Subunit, A_Declaration, "Corresponding_Body_Stub").Id;
       Ctx_Id : constant Context_Id :=
         Validate_Context (The_Context, "Corresponding_Body_Stub");
    begin
@@ -3252,7 +3240,7 @@ package body Asis.Declarations is
       Include_Pragmas : in Boolean := False) return Asis.Element_List
    is
       N   : constant Node_Id  :=
-        Get_Decl_Node (Declaration, "Generic_Formal_Part");
+        Fetch_Node (Declaration, A_Declaration, "Generic_Formal_Part").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Decl_Kind not in A_Generic_Declaration then
@@ -3269,7 +3257,7 @@ package body Asis.Declarations is
                               return Asis.Expression
    is
       N   : constant Node_Id  :=
-        Get_Decl_Node (Declaration, "Generic_Unit_Name");
+        Fetch_Node (Declaration, A_Declaration, "Generic_Unit_Name").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       case Rec.Decl_Kind is
@@ -3293,7 +3281,7 @@ package body Asis.Declarations is
       Normalized  : in Boolean := False) return Asis.Association_List
    is
       N   : constant Node_Id :=
-        Get_Decl_Node (Declaration, "Generic_Actual_Part");
+        Fetch_Node (Declaration, A_Declaration, "Generic_Actual_Part").Id;
       Rec : Node_Rec := Get_Node (N);
    begin
       case Rec.Decl_Kind is
@@ -3474,7 +3462,7 @@ package body Asis.Declarations is
      (Declaration : in Asis.Generic_Formal_Parameter) return Asis.Expression
    is
       N   : constant Node_Id  :=
-        Get_Decl_Node (Declaration, "Formal_Subprogram_Default");
+        Fetch_Node (Declaration, A_Declaration, "Formal_Subprogram_Default").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Decl_Kind not in

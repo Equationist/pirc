@@ -932,6 +932,64 @@ package body A95_Sem is
       return N;
    end Make_Std_Real_Lit;
 
+   procedure Finish_Std_Type_Decl
+     (S          : in out Sem_Context;
+      Std_Pkg    : Node_Id;
+      Decl       : Node_Id;
+      Def        : Node_Id;
+      TDef       : Node_Id;
+      Name_Img   : String;
+      Decl_Kind  : Declaration_Kinds := An_Ordinary_Type_Declaration;
+      Base_Decl  : Node_Id := Nil_Node_Id;
+      Is_Static  : Boolean := True;
+      Size_Bits  : Natural := 0;
+      Align_B    : Natural := 0;
+      Extra_Info : Sem_Info_Rec := (others => <>);
+      Put_Info   : Boolean := True;
+      Enter_Name : Boolean := True)
+   is
+      BType : constant Node_Id :=
+        (if Node_Valid (Base_Decl) then Base_Decl else Decl);
+      FRec  : Node_Rec := Get_Node (Def);
+      DRec  : Node_Rec := Get_Node (Decl);
+      Info  : Sem_Info_Rec := Extra_Info;
+   begin
+      FRec.Sem_Type := Decl;
+      FRec.Sem_Decl := Decl;
+      Set_Node (Def, FRec);
+
+      DRec.Parent              := Std_Pkg;
+      DRec.Decl_Kind           := Decl_Kind;
+      DRec.Decl_Origin         := An_Implicit_Predefined_Declaration;
+      DRec.Trait_Kind          := An_Ordinary_Trait;
+      DRec.Name                := Intern (Name_Img);
+      DRec.L1                  := Make_List_1 (Def, Decl);
+      DRec.C2                  := TDef;
+      DRec.Sem_Type            := BType;
+      DRec.Sem_Base_Type       := BType;
+      DRec.Sem_Root_Type       := BType;
+      DRec.Is_Static_Subtype   := Is_Static;
+      DRec.Is_Predefined       := True;
+      DRec.Is_Part_Of_Implicit := True;
+      Set_Node (Decl, DRec);
+
+      if Put_Info then
+         if Size_Bits > 0 then
+            Info.Has_Size  := True;
+            Info.Size_Bits := Integer_64 (Size_Bits);
+         end if;
+         if Align_B > 0 then
+            Info.Has_Align   := True;
+            Info.Align_Bytes := Integer_64 (Align_B);
+         end if;
+         Put_Sem (S, Decl, Info);
+      end if;
+
+      if Enter_Name then
+         Scopes.Enter_Decl (S, Def, Check_Homo => False);
+      end if;
+   end Finish_Std_Type_Decl;
+
    function Make_Std_Root_Type
      (S         : in out Sem_Context;
       U         : Unit_Id;
@@ -944,9 +1002,7 @@ package body A95_Sem is
       Decl : constant Node_Id := New_Node (U, A_Declaration);
       Def  : constant Node_Id := Make_Std_Def_Id (U, Name_Img, Decl);
       TDef : constant Node_Id := New_Node (U, A_Definition);
-      DRec : Node_Rec := Get_Node (Decl);
       TRec : Node_Rec := Get_Node (TDef);
-      FRec : Node_Rec := Get_Node (Def);
       Info : Sem_Info_Rec;
    begin
       TRec.Parent              := Decl;
@@ -958,29 +1014,6 @@ package body A95_Sem is
       TRec.Is_Part_Of_Implicit := True;
       Set_Node (TDef, TRec);
 
-      FRec.Sem_Type := Decl;
-      FRec.Sem_Decl := Decl;
-      Set_Node (Def, FRec);
-
-      DRec.Parent              := Std_Pkg;
-      DRec.Decl_Kind           := An_Ordinary_Type_Declaration;
-      DRec.Decl_Origin         := An_Implicit_Predefined_Declaration;
-      DRec.Trait_Kind          := An_Ordinary_Trait;
-      DRec.Name                := Intern (Name_Img);
-      DRec.L1                  := Make_List_1 (Def, Decl);
-      DRec.C2                  := TDef;
-      DRec.Sem_Type            := Decl;
-      DRec.Sem_Base_Type       := Decl;
-      DRec.Sem_Root_Type       := Decl;
-      DRec.Is_Static_Subtype   := True;
-      DRec.Is_Predefined       := True;
-      DRec.Is_Part_Of_Implicit := True;
-      Set_Node (Decl, DRec);
-
-      Info.Has_Size    := True;
-      Info.Size_Bits   := Integer_64 (Size_Bits);
-      Info.Has_Align   := True;
-      Info.Align_Bytes := Integer_64 (Align_B);
       if RK = A_Root_Integer_Definition then
          Info.Has_Static_Lo := True;
          Info.Has_Static_Hi := True;
@@ -993,7 +1026,18 @@ package body A95_Sem is
          Info.Static_Lo     := A95_Univ.Make_SV_Real (A95_Univ.From_F64 (-1.7976931348623157E+308));
          Info.Static_Hi     := A95_Univ.Make_SV_Real (A95_Univ.From_F64 (1.7976931348623157E+308));
       end if;
-      Put_Sem (S, Decl, Info);
+
+      Finish_Std_Type_Decl
+        (S          => S,
+         Std_Pkg    => Std_Pkg,
+         Decl       => Decl,
+         Def        => Def,
+         TDef       => TDef,
+         Name_Img   => Name_Img,
+         Size_Bits  => Size_Bits,
+         Align_B    => Align_B,
+         Extra_Info => Info,
+         Enter_Name => False);
       return Decl;
    end Make_Std_Root_Type;
 
@@ -1013,10 +1057,8 @@ package body A95_Sem is
       Rng  : constant Node_Id := New_Node (U, A_Definition);
       Lo_N : constant Node_Id := Make_Std_Int_Lit (S, U, A95_Univ.From_I64 (Lo_Val), Rng);
       Hi_N : constant Node_Id := Make_Std_Int_Lit (S, U, A95_Univ.From_I64 (Hi_Val), Rng);
-      DRec : Node_Rec := Get_Node (Decl);
       TRec : Node_Rec := Get_Node (TDef);
       RRec : Node_Rec := Get_Node (Rng);
-      FRec : Node_Rec := Get_Node (Def);
       Info : Sem_Info_Rec;
    begin
       RRec.Parent              := TDef;
@@ -1038,36 +1080,21 @@ package body A95_Sem is
       TRec.Is_Part_Of_Implicit := True;
       Set_Node (TDef, TRec);
 
-      FRec.Sem_Type := Decl;
-      FRec.Sem_Decl := Decl;
-      Set_Node (Def, FRec);
-
-      DRec.Parent              := Std_Pkg;
-      DRec.Decl_Kind           := An_Ordinary_Type_Declaration;
-      DRec.Decl_Origin         := An_Implicit_Predefined_Declaration;
-      DRec.Trait_Kind          := An_Ordinary_Trait;
-      DRec.Name                := Intern (Name_Img);
-      DRec.L1                  := Make_List_1 (Def, Decl);
-      DRec.C2                  := TDef;
-      DRec.Sem_Type            := Decl;
-      DRec.Sem_Base_Type       := Decl;
-      DRec.Sem_Root_Type       := Decl;
-      DRec.Is_Static_Subtype   := True;
-      DRec.Is_Predefined       := True;
-      DRec.Is_Part_Of_Implicit := True;
-      Set_Node (Decl, DRec);
-
       Info.Has_Static_Lo := True;
       Info.Has_Static_Hi := True;
       Info.Static_Lo     := A95_Univ.Make_SV_Int (Lo_Val);
       Info.Static_Hi     := A95_Univ.Make_SV_Int (Hi_Val);
-      Info.Has_Size      := True;
-      Info.Size_Bits     := Integer_64 (Size_Bits);
-      Info.Has_Align     := True;
-      Info.Align_Bytes   := Integer_64 (Align_B);
-      Put_Sem (S, Decl, Info);
 
-      Scopes.Enter_Decl (S, Def, Check_Homo => False);
+      Finish_Std_Type_Decl
+        (S          => S,
+         Std_Pkg    => Std_Pkg,
+         Decl       => Decl,
+         Def        => Def,
+         TDef       => TDef,
+         Name_Img   => Name_Img,
+         Size_Bits  => Size_Bits,
+         Align_B    => Align_B,
+         Extra_Info => Info);
       return Decl;
    end Make_Std_Signed_Int;
 
@@ -1089,10 +1116,8 @@ package body A95_Sem is
       Rng  : constant Node_Id := New_Node (U, A_Definition);
       Lo_N : constant Node_Id := Make_Std_Int_Lit (S, U, A95_Univ.From_I64 (Lo_Val), Rng);
       Hi_N : constant Node_Id := Make_Std_Int_Lit (S, U, A95_Univ.From_I64 (Hi_Val), Rng);
-      DRec : Node_Rec := Get_Node (Decl);
       IRec : Node_Rec := Get_Node (Ind);
       RRec : Node_Rec := Get_Node (Rng);
-      FRec : Node_Rec := Get_Node (Def);
       Info : Sem_Info_Rec;
    begin
       RRec.Parent              := Ind;
@@ -1114,36 +1139,23 @@ package body A95_Sem is
       IRec.Is_Part_Of_Implicit := True;
       Set_Node (Ind, IRec);
 
-      FRec.Sem_Type := Decl;
-      FRec.Sem_Decl := Decl;
-      Set_Node (Def, FRec);
-
-      DRec.Parent              := Std_Pkg;
-      DRec.Decl_Kind           := A_Subtype_Declaration;
-      DRec.Decl_Origin         := An_Implicit_Predefined_Declaration;
-      DRec.Trait_Kind          := An_Ordinary_Trait;
-      DRec.Name                := Intern (Name_Img);
-      DRec.L1                  := Make_List_1 (Def, Decl);
-      DRec.C2                  := Ind;
-      DRec.Sem_Type            := Base_Decl;
-      DRec.Sem_Base_Type       := Base_Decl;
-      DRec.Sem_Root_Type       := Base_Decl;
-      DRec.Is_Static_Subtype   := True;
-      DRec.Is_Predefined       := True;
-      DRec.Is_Part_Of_Implicit := True;
-      Set_Node (Decl, DRec);
-
       Info.Has_Static_Lo := True;
       Info.Has_Static_Hi := True;
       Info.Static_Lo     := A95_Univ.Make_SV_Int (Lo_Val);
       Info.Static_Hi     := A95_Univ.Make_SV_Int (Hi_Val);
-      Info.Has_Size      := True;
-      Info.Size_Bits     := Integer_64 (Size_Bits);
-      Info.Has_Align     := True;
-      Info.Align_Bytes   := Integer_64 (Align_B);
-      Put_Sem (S, Decl, Info);
 
-      Scopes.Enter_Decl (S, Def, Check_Homo => False);
+      Finish_Std_Type_Decl
+        (S          => S,
+         Std_Pkg    => Std_Pkg,
+         Decl       => Decl,
+         Def        => Def,
+         TDef       => Ind,
+         Name_Img   => Name_Img,
+         Decl_Kind  => A_Subtype_Declaration,
+         Base_Decl  => Base_Decl,
+         Size_Bits  => Size_Bits,
+         Align_B    => Align_B,
+         Extra_Info => Info);
       return Decl;
    end Make_Std_Int_Subtype;
 
@@ -1162,9 +1174,7 @@ package body A95_Sem is
       TDef : constant Node_Id := New_Node (U, A_Definition);
       DigN : constant Node_Id :=
         Make_Std_Int_Lit (S, U, A95_Univ.From_I64 (Integer_64 (Digits_V)), TDef);
-      DRec : Node_Rec := Get_Node (Decl);
       TRec : Node_Rec := Get_Node (TDef);
-      FRec : Node_Rec := Get_Node (Def);
       Info : Sem_Info_Rec;
    begin
       TRec.Parent              := Decl;
@@ -1176,42 +1186,28 @@ package body A95_Sem is
       TRec.Is_Part_Of_Implicit := True;
       Set_Node (TDef, TRec);
 
-      FRec.Sem_Type := Decl;
-      FRec.Sem_Decl := Decl;
-      Set_Node (Def, FRec);
-
-      DRec.Parent              := Std_Pkg;
-      DRec.Decl_Kind           := An_Ordinary_Type_Declaration;
-      DRec.Decl_Origin         := An_Implicit_Predefined_Declaration;
-      DRec.Trait_Kind          := An_Ordinary_Trait;
-      DRec.Name                := Intern (Name_Img);
-      DRec.L1                  := Make_List_1 (Def, Decl);
-      DRec.C2                  := TDef;
-      DRec.Sem_Type            := Decl;
-      DRec.Sem_Base_Type       := Decl;
-      DRec.Sem_Root_Type       := Decl;
-      DRec.Is_Static_Subtype   := True;
-      DRec.Is_Predefined       := True;
-      DRec.Is_Part_Of_Implicit := True;
-      Set_Node (Decl, DRec);
-
       Info.Digits_Val    := Digits_V;
       Info.Has_Static_Lo := True;
       Info.Has_Static_Hi := True;
       Info.Static_Lo     := A95_Univ.Make_SV_Real (A95_Univ.From_F64 (-Max_Val));
       Info.Static_Hi     := A95_Univ.Make_SV_Real (A95_Univ.From_F64 (Max_Val));
-      Info.Has_Size      := True;
-      Info.Size_Bits     := Integer_64 (Size_Bits);
-      Info.Has_Align     := True;
-      Info.Align_Bytes   := Integer_64 (Align_B);
-      Put_Sem (S, Decl, Info);
 
-      Scopes.Enter_Decl (S, Def, Check_Homo => False);
+      Finish_Std_Type_Decl
+        (S          => S,
+         Std_Pkg    => Std_Pkg,
+         Decl       => Decl,
+         Def        => Def,
+         TDef       => TDef,
+         Name_Img   => Name_Img,
+         Size_Bits  => Size_Bits,
+         Align_B    => Align_B,
+         Extra_Info => Info);
       return Decl;
    end Make_Std_Float;
 
    function Make_Std_String_Array
-     (U         : Unit_Id;
+     (S         : in out Sem_Context;
+      U         : Unit_Id;
       Std_Pkg   : Node_Id;
       Name_Img  : String;
       Idx_Type  : Node_Id;
@@ -1224,11 +1220,9 @@ package body A95_Sem is
       CDef  : constant Node_Id := New_Node (U, A_Definition);
       CInd  : constant Node_Id := New_Node (U, A_Definition);
       CMark : constant Node_Id := Make_Std_Type_Ref (U, Comp_Type, CInd);
-      DRec  : Node_Rec := Get_Node (Decl);
       TRec  : Node_Rec := Get_Node (TDef);
       CDRec : Node_Rec := Get_Node (CDef);
       CIRec : Node_Rec := Get_Node (CInd);
-      FRec  : Node_Rec := Get_Node (Def);
    begin
       CIRec.Parent              := CDef;
       CIRec.Def_Kind            := A_Subtype_Indication;
@@ -1257,24 +1251,15 @@ package body A95_Sem is
       TRec.Is_Part_Of_Implicit := True;
       Set_Node (TDef, TRec);
 
-      FRec.Sem_Type := Decl;
-      FRec.Sem_Decl := Decl;
-      Set_Node (Def, FRec);
-
-      DRec.Parent              := Std_Pkg;
-      DRec.Decl_Kind           := An_Ordinary_Type_Declaration;
-      DRec.Decl_Origin         := An_Implicit_Predefined_Declaration;
-      DRec.Trait_Kind          := An_Ordinary_Trait;
-      DRec.Name                := Intern (Name_Img);
-      DRec.L1                  := Make_List_1 (Def, Decl);
-      DRec.C2                  := TDef;
-      DRec.Sem_Type            := Decl;
-      DRec.Sem_Base_Type       := Decl;
-      DRec.Sem_Root_Type       := Decl;
-      DRec.Is_Predefined       := True;
-      DRec.Is_Part_Of_Implicit := True;
-      Set_Node (Decl, DRec);
-
+      Finish_Std_Type_Decl
+        (S          => S,
+         Std_Pkg    => Std_Pkg,
+         Decl       => Decl,
+         Def        => Def,
+         TDef       => TDef,
+         Name_Img   => Name_Img,
+         Is_Static  => False,
+         Put_Info   => False);
       return Decl;
    end Make_Std_String_Array;
 
@@ -1309,7 +1294,7 @@ package body A95_Sem is
       return PDecl;
    end Make_Std_Param;
 
-   procedure Add_Std_Bin_Op
+   procedure Add_Std_Op
      (S         : in out Sem_Context;
       U         : Unit_Id;
       Std_Pkg   : Node_Id;
@@ -1322,7 +1307,6 @@ package body A95_Sem is
    is
       FDecl : constant Node_Id := New_Node (U, A_Declaration);
       DefOp : constant Node_Id := New_Node (U, A_Defining_Name);
-      PLeft : constant Node_Id := Make_Std_Param (U, "Left", Left_T, FDecl);
       PRgt  : constant Node_Id := Make_Std_Param (U, "Right", Right_T, FDecl);
       RetM  : constant Node_Id := Make_Std_Type_Ref (U, Ret_T, FDecl);
       ORec  : Node_Rec := Get_Node (DefOp);
@@ -1345,7 +1329,11 @@ package body A95_Sem is
       FRec.Op_Kind             := Op_K;
       FRec.Name                := Intern (Op_Quoted);
       FRec.L1                  := Make_List_1 (DefOp, FDecl);
-      FRec.L2                  := Make_List_2 (PLeft, PRgt, FDecl);
+      if Node_Valid (Left_T) then
+         FRec.L2 := Make_List_2 (Make_Std_Param (U, "Left", Left_T, FDecl), PRgt, FDecl);
+      else
+         FRec.L2 := Make_List_1 (PRgt, FDecl);
+      end if;
       FRec.C1                  := RetM;
       FRec.Sem_Type            := Ret_T;
       FRec.Is_Predefined       := True;
@@ -1354,52 +1342,7 @@ package body A95_Sem is
 
       Std_Decls.Append (FDecl);
       Scopes.Enter_Decl (S, DefOp, Check_Homo => False);
-   end Add_Std_Bin_Op;
-
-   procedure Add_Std_Un_Op
-     (S         : in out Sem_Context;
-      U         : Unit_Id;
-      Std_Pkg   : Node_Id;
-      Std_Decls : in out Node_Vecs.Vector;
-      Op_Quoted : String;
-      Op_K      : Operator_Kinds;
-      Right_T   : Node_Id;
-      Ret_T     : Node_Id)
-   is
-      FDecl : constant Node_Id := New_Node (U, A_Declaration);
-      DefOp : constant Node_Id := New_Node (U, A_Defining_Name);
-      PRgt  : constant Node_Id := Make_Std_Param (U, "Right", Right_T, FDecl);
-      RetM  : constant Node_Id := Make_Std_Type_Ref (U, Ret_T, FDecl);
-      ORec  : Node_Rec := Get_Node (DefOp);
-      FRec  : Node_Rec := Get_Node (FDecl);
-   begin
-      ORec.Parent              := FDecl;
-      ORec.Def_Name_Kind       := A_Defining_Operator_Symbol;
-      ORec.Op_Kind             := Op_K;
-      ORec.Name                := Intern (Op_Quoted);
-      ORec.Sem_Decl            := FDecl;
-      ORec.Sem_Type            := Ret_T;
-      ORec.Is_Predefined       := True;
-      ORec.Is_Part_Of_Implicit := True;
-      Set_Node (DefOp, ORec);
-
-      FRec.Parent              := Std_Pkg;
-      FRec.Decl_Kind           := A_Function_Declaration;
-      FRec.Decl_Origin         := An_Implicit_Predefined_Declaration;
-      FRec.Trait_Kind          := An_Ordinary_Trait;
-      FRec.Op_Kind             := Op_K;
-      FRec.Name                := Intern (Op_Quoted);
-      FRec.L1                  := Make_List_1 (DefOp, FDecl);
-      FRec.L2                  := Make_List_1 (PRgt, FDecl);
-      FRec.C1                  := RetM;
-      FRec.Sem_Type            := Ret_T;
-      FRec.Is_Predefined       := True;
-      FRec.Is_Part_Of_Implicit := True;
-      Set_Node (FDecl, FRec);
-
-      Std_Decls.Append (FDecl);
-      Scopes.Enter_Decl (S, DefOp, Check_Homo => False);
-   end Add_Std_Un_Op;
+   end Add_Std_Op;
 
    procedure Add_Relational_Ops
      (S         : in out Sem_Context;
@@ -1410,12 +1353,12 @@ package body A95_Sem is
       Bool_T    : Node_Id)
    is
    begin
-      Add_Std_Bin_Op (S, U, Std_Pkg, Std_Decls, """=""",  An_Equal_Operator,                T, T, Bool_T);
-      Add_Std_Bin_Op (S, U, Std_Pkg, Std_Decls, """/=""", A_Not_Equal_Operator,             T, T, Bool_T);
-      Add_Std_Bin_Op (S, U, Std_Pkg, Std_Decls, """<""",  A_Less_Than_Operator,             T, T, Bool_T);
-      Add_Std_Bin_Op (S, U, Std_Pkg, Std_Decls, """<=""", A_Less_Than_Or_Equal_Operator,    T, T, Bool_T);
-      Add_Std_Bin_Op (S, U, Std_Pkg, Std_Decls, """>""",  A_Greater_Than_Operator,          T, T, Bool_T);
-      Add_Std_Bin_Op (S, U, Std_Pkg, Std_Decls, """>=""", A_Greater_Than_Or_Equal_Operator, T, T, Bool_T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """=""",  An_Equal_Operator,                T, T, Bool_T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """/=""", A_Not_Equal_Operator,             T, T, Bool_T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """<""",  A_Less_Than_Operator,             T, T, Bool_T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """<=""", A_Less_Than_Or_Equal_Operator,    T, T, Bool_T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """>""",  A_Greater_Than_Operator,          T, T, Bool_T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """>=""", A_Greater_Than_Or_Equal_Operator, T, T, Bool_T);
    end Add_Relational_Ops;
 
    procedure Add_Int_Ops
@@ -1429,16 +1372,16 @@ package body A95_Sem is
    is
    begin
       Add_Relational_Ops (S, U, Std_Pkg, Std_Decls, T, Bool_T);
-      Add_Std_Bin_Op (S, U, Std_Pkg, Std_Decls, """+""",   A_Plus_Operator,          T, T, T);
-      Add_Std_Bin_Op (S, U, Std_Pkg, Std_Decls, """-""",   A_Minus_Operator,         T, T, T);
-      Add_Std_Bin_Op (S, U, Std_Pkg, Std_Decls, """*""",   A_Multiply_Operator,      T, T, T);
-      Add_Std_Bin_Op (S, U, Std_Pkg, Std_Decls, """/""",   A_Divide_Operator,        T, T, T);
-      Add_Std_Bin_Op (S, U, Std_Pkg, Std_Decls, """mod""", A_Mod_Operator,           T, T, T);
-      Add_Std_Bin_Op (S, U, Std_Pkg, Std_Decls, """rem""", A_Rem_Operator,           T, T, T);
-      Add_Std_Bin_Op (S, U, Std_Pkg, Std_Decls, """**""",  An_Exponentiate_Operator, T, Exp_T, T);
-      Add_Std_Un_Op  (S, U, Std_Pkg, Std_Decls, """+""",   A_Unary_Plus_Operator,    T, T);
-      Add_Std_Un_Op  (S, U, Std_Pkg, Std_Decls, """-""",   A_Unary_Minus_Operator,   T, T);
-      Add_Std_Un_Op  (S, U, Std_Pkg, Std_Decls, """abs""", An_Abs_Operator,          T, T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """+""",   A_Plus_Operator,          T,           T,     T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """-""",   A_Minus_Operator,         T,           T,     T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """*""",   A_Multiply_Operator,      T,           T,     T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """/""",   A_Divide_Operator,        T,           T,     T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """mod""", A_Mod_Operator,           T,           T,     T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """rem""", A_Rem_Operator,           T,           T,     T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """**""",  An_Exponentiate_Operator, T,           Exp_T, T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """+""",   A_Unary_Plus_Operator,    Nil_Node_Id, T,     T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """-""",   A_Unary_Minus_Operator,   Nil_Node_Id, T,     T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """abs""", An_Abs_Operator,          Nil_Node_Id, T,     T);
    end Add_Int_Ops;
 
    procedure Add_Float_Ops
@@ -1452,14 +1395,14 @@ package body A95_Sem is
    is
    begin
       Add_Relational_Ops (S, U, Std_Pkg, Std_Decls, T, Bool_T);
-      Add_Std_Bin_Op (S, U, Std_Pkg, Std_Decls, """+""",   A_Plus_Operator,          T, T, T);
-      Add_Std_Bin_Op (S, U, Std_Pkg, Std_Decls, """-""",   A_Minus_Operator,         T, T, T);
-      Add_Std_Bin_Op (S, U, Std_Pkg, Std_Decls, """*""",   A_Multiply_Operator,      T, T, T);
-      Add_Std_Bin_Op (S, U, Std_Pkg, Std_Decls, """/""",   A_Divide_Operator,        T, T, T);
-      Add_Std_Bin_Op (S, U, Std_Pkg, Std_Decls, """**""",  An_Exponentiate_Operator, T, Exp_T, T);
-      Add_Std_Un_Op  (S, U, Std_Pkg, Std_Decls, """+""",   A_Unary_Plus_Operator,    T, T);
-      Add_Std_Un_Op  (S, U, Std_Pkg, Std_Decls, """-""",   A_Unary_Minus_Operator,   T, T);
-      Add_Std_Un_Op  (S, U, Std_Pkg, Std_Decls, """abs""", An_Abs_Operator,          T, T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """+""",   A_Plus_Operator,          T,           T,     T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """-""",   A_Minus_Operator,         T,           T,     T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """*""",   A_Multiply_Operator,      T,           T,     T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """/""",   A_Divide_Operator,        T,           T,     T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """**""",  An_Exponentiate_Operator, T,           Exp_T, T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """+""",   A_Unary_Plus_Operator,    Nil_Node_Id, T,     T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """-""",   A_Unary_Minus_Operator,   Nil_Node_Id, T,     T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """abs""", An_Abs_Operator,          Nil_Node_Id, T,     T);
    end Add_Float_Ops;
 
    procedure Add_String_Ops
@@ -1473,10 +1416,10 @@ package body A95_Sem is
    is
    begin
       Add_Relational_Ops (S, U, Std_Pkg, Std_Decls, Str_T, Bool_T);
-      Add_Std_Bin_Op (S, U, Std_Pkg, Std_Decls, """&""", A_Concatenate_Operator, Str_T,  Str_T,  Str_T);
-      Add_Std_Bin_Op (S, U, Std_Pkg, Std_Decls, """&""", A_Concatenate_Operator, Str_T,  Char_T, Str_T);
-      Add_Std_Bin_Op (S, U, Std_Pkg, Std_Decls, """&""", A_Concatenate_Operator, Char_T, Str_T,  Str_T);
-      Add_Std_Bin_Op (S, U, Std_Pkg, Std_Decls, """&""", A_Concatenate_Operator, Char_T, Char_T, Str_T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """&""", A_Concatenate_Operator, Str_T,  Str_T,  Str_T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """&""", A_Concatenate_Operator, Str_T,  Char_T, Str_T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """&""", A_Concatenate_Operator, Char_T, Str_T,  Str_T);
+      Add_Std_Op (S, U, Std_Pkg, Std_Decls, """&""", A_Concatenate_Operator, Char_T, Char_T, Str_T);
    end Add_String_Ops;
 
    function Make_Std_Exception
@@ -1803,10 +1746,7 @@ package body A95_Sem is
          UA_Decl : constant Node_Id := New_Node (Std_U, A_Declaration);
          UA_Def  : constant Node_Id := Make_Std_Def_Id (Std_U, "universal_access", UA_Decl);
          UA_TDef : constant Node_Id := New_Node (Std_U, A_Definition);
-         DRec    : Node_Rec := Get_Node (UA_Decl);
          TRec    : Node_Rec := Get_Node (UA_TDef);
-         FRec    : Node_Rec := Get_Node (UA_Def);
-         Info    : Sem_Info_Rec;
       begin
          TRec.Parent              := UA_Decl;
          TRec.Def_Kind            := A_Type_Definition;
@@ -1817,29 +1757,17 @@ package body A95_Sem is
          TRec.Is_Part_Of_Implicit := True;
          Set_Node (UA_TDef, TRec);
 
-         FRec.Sem_Type := UA_Decl;
-         FRec.Sem_Decl := UA_Decl;
-         Set_Node (UA_Def, FRec);
-
-         DRec.Parent              := Std_Pkg;
-         DRec.Decl_Kind           := An_Ordinary_Type_Declaration;
-         DRec.Decl_Origin         := An_Implicit_Predefined_Declaration;
-         DRec.Trait_Kind          := An_Ordinary_Trait;
-         DRec.Name                := Intern ("universal_access");
-         DRec.L1                  := Make_List_1 (UA_Def, UA_Decl);
-         DRec.C2                  := UA_TDef;
-         DRec.Sem_Type            := UA_Decl;
-         DRec.Sem_Base_Type       := UA_Decl;
-         DRec.Sem_Root_Type       := UA_Decl;
-         DRec.Is_Predefined       := True;
-         DRec.Is_Part_Of_Implicit := True;
-         Set_Node (UA_Decl, DRec);
-
-         Info.Has_Size    := True;
-         Info.Size_Bits   := 64;
-         Info.Has_Align   := True;
-         Info.Align_Bytes := 8;
-         Put_Sem (S, UA_Decl, Info);
+         Finish_Std_Type_Decl
+           (S          => S,
+            Std_Pkg    => Std_Pkg,
+            Decl       => UA_Decl,
+            Def        => UA_Def,
+            TDef       => UA_TDef,
+            Name_Img   => "universal_access",
+            Is_Static  => False,
+            Size_Bits  => 64,
+            Align_B    => 8,
+            Enter_Name => False);
          S.Std.Univ_Access_Decl := UA_Decl;
       end;
 
@@ -1852,7 +1780,6 @@ package body A95_Sem is
          FDef  : constant Node_Id := New_Node (Std_U, A_Defining_Name);
          TSpec : constant Node_Id := New_Node (Std_U, A_Declaration);
          TDef  : constant Node_Id := New_Node (Std_U, A_Defining_Name);
-         DRec  : Node_Rec := Get_Node (BDecl);
          TRec  : Node_Rec := Get_Node (BTDef);
          BInfo : Sem_Info_Rec;
          LInfo : Sem_Info_Rec;
@@ -1910,40 +1837,21 @@ package body A95_Sem is
          TRec.Is_Part_Of_Implicit := True;
          Set_Node (BTDef, TRec);
 
-         declare
-            BF : Node_Rec := Get_Node (BDef);
-         begin
-            BF.Sem_Type := BDecl;
-            BF.Sem_Decl := BDecl;
-            Set_Node (BDef, BF);
-         end;
-
-         DRec.Parent              := Std_Pkg;
-         DRec.Decl_Kind           := An_Ordinary_Type_Declaration;
-         DRec.Decl_Origin         := An_Implicit_Predefined_Declaration;
-         DRec.Trait_Kind          := An_Ordinary_Trait;
-         DRec.Name                := Intern ("Boolean");
-         DRec.L1                  := Make_List_1 (BDef, BDecl);
-         DRec.C2                  := BTDef;
-         DRec.Sem_Type            := BDecl;
-         DRec.Sem_Base_Type       := BDecl;
-         DRec.Sem_Root_Type       := BDecl;
-         DRec.Is_Static_Subtype   := True;
-         DRec.Is_Predefined       := True;
-         DRec.Is_Part_Of_Implicit := True;
-         Set_Node (BDecl, DRec);
-
          BInfo.Has_Static_Lo := True;
          BInfo.Has_Static_Hi := True;
          BInfo.Static_Lo     := A95_Univ.Make_SV_Enum (0);
          BInfo.Static_Hi     := A95_Univ.Make_SV_Enum (1);
-         BInfo.Has_Size      := True;
-         BInfo.Size_Bits     := 8;
-         BInfo.Has_Align     := True;
-         BInfo.Align_Bytes   := 1;
-         Put_Sem (S, BDecl, BInfo);
 
-         Scopes.Enter_Decl (S, BDef, Check_Homo => False);
+         Finish_Std_Type_Decl
+           (S          => S,
+            Std_Pkg    => Std_Pkg,
+            Decl       => BDecl,
+            Def        => BDef,
+            TDef       => BTDef,
+            Name_Img   => "Boolean",
+            Size_Bits  => 8,
+            Align_B    => 1,
+            Extra_Info => BInfo);
          Std_Decls.Append (BDecl);
 
          S.Std.Boolean_Decl := BDecl;
@@ -1995,7 +1903,6 @@ package body A95_Sem is
          CDef      : constant Node_Id := Make_Std_Def_Id (Std_U, "Character", CDecl);
          CTDef     : constant Node_Id := New_Node (Std_U, A_Definition);
          Lit_Specs : Node_Vecs.Vector;
-         DRec      : Node_Rec := Get_Node (CDecl);
          TRec      : Node_Rec := Get_Node (CTDef);
          CInfo     : Sem_Info_Rec;
       begin
@@ -2063,40 +1970,21 @@ package body A95_Sem is
          TRec.Is_Part_Of_Implicit := True;
          Set_Node (CTDef, TRec);
 
-         declare
-            CF : Node_Rec := Get_Node (CDef);
-         begin
-            CF.Sem_Type := CDecl;
-            CF.Sem_Decl := CDecl;
-            Set_Node (CDef, CF);
-         end;
-
-         DRec.Parent              := Std_Pkg;
-         DRec.Decl_Kind           := An_Ordinary_Type_Declaration;
-         DRec.Decl_Origin         := An_Implicit_Predefined_Declaration;
-         DRec.Trait_Kind          := An_Ordinary_Trait;
-         DRec.Name                := Intern ("Character");
-         DRec.L1                  := Make_List_1 (CDef, CDecl);
-         DRec.C2                  := CTDef;
-         DRec.Sem_Type            := CDecl;
-         DRec.Sem_Base_Type       := CDecl;
-         DRec.Sem_Root_Type       := CDecl;
-         DRec.Is_Static_Subtype   := True;
-         DRec.Is_Predefined       := True;
-         DRec.Is_Part_Of_Implicit := True;
-         Set_Node (CDecl, DRec);
-
          CInfo.Has_Static_Lo := True;
          CInfo.Has_Static_Hi := True;
          CInfo.Static_Lo     := A95_Univ.Make_SV_Enum (0);
          CInfo.Static_Hi     := A95_Univ.Make_SV_Enum (255);
-         CInfo.Has_Size      := True;
-         CInfo.Size_Bits     := 8;
-         CInfo.Has_Align     := True;
-         CInfo.Align_Bytes   := 1;
-         Put_Sem (S, CDecl, CInfo);
 
-         Scopes.Enter_Decl (S, CDef, Check_Homo => False);
+         Finish_Std_Type_Decl
+           (S          => S,
+            Std_Pkg    => Std_Pkg,
+            Decl       => CDecl,
+            Def        => CDef,
+            TDef       => CTDef,
+            Name_Img   => "Character",
+            Size_Bits  => 8,
+            Align_B    => 1,
+            Extra_Info => CInfo);
          Std_Decls.Append (CDecl);
          S.Std.Character_Decl := CDecl;
       end;
@@ -2106,7 +1994,6 @@ package body A95_Sem is
          WDecl : constant Node_Id := New_Node (Std_U, A_Declaration);
          WDef  : constant Node_Id := Make_Std_Def_Id (Std_U, "Wide_Character", WDecl);
          WTDef : constant Node_Id := New_Node (Std_U, A_Definition);
-         DRec  : Node_Rec := Get_Node (WDecl);
          TRec  : Node_Rec := Get_Node (WTDef);
          WInfo : Sem_Info_Rec;
       begin
@@ -2118,53 +2005,32 @@ package body A95_Sem is
          TRec.Is_Part_Of_Implicit := True;
          Set_Node (WTDef, TRec);
 
-         declare
-            WF : Node_Rec := Get_Node (WDef);
-         begin
-            WF.Sem_Type := WDecl;
-            WF.Sem_Decl := WDecl;
-            Set_Node (WDef, WF);
-         end;
-
-         DRec.Parent              := Std_Pkg;
-         DRec.Decl_Kind           := An_Ordinary_Type_Declaration;
-         DRec.Decl_Origin         := An_Implicit_Predefined_Declaration;
-         DRec.Trait_Kind          := An_Ordinary_Trait;
-         DRec.Name                := Intern ("Wide_Character");
-         DRec.L1                  := Make_List_1 (WDef, WDecl);
-         DRec.C2                  := WTDef;
-         DRec.Sem_Type            := WDecl;
-         DRec.Sem_Base_Type       := WDecl;
-         DRec.Sem_Root_Type       := WDecl;
-         DRec.Is_Static_Subtype   := True;
-         DRec.Is_Predefined       := True;
-         DRec.Is_Part_Of_Implicit := True;
-         Set_Node (WDecl, DRec);
-
          WInfo.Has_Static_Lo := True;
          WInfo.Has_Static_Hi := True;
          WInfo.Static_Lo     := A95_Univ.Make_SV_Enum (0);
          WInfo.Static_Hi     := A95_Univ.Make_SV_Enum (65535);
-         WInfo.Has_Size      := True;
-         WInfo.Size_Bits     := 16;
-         WInfo.Has_Align     := True;
-         WInfo.Align_Bytes   := 2;
-         Put_Sem (S, WDecl, WInfo);
 
-         Scopes.Enter_Decl (S, WDef, Check_Homo => False);
+         Finish_Std_Type_Decl
+           (S          => S,
+            Std_Pkg    => Std_Pkg,
+            Decl       => WDecl,
+            Def        => WDef,
+            TDef       => WTDef,
+            Name_Img   => "Wide_Character",
+            Size_Bits  => 16,
+            Align_B    => 2,
+            Extra_Info => WInfo);
          Std_Decls.Append (WDecl);
          S.Std.Wide_Char_Decl := WDecl;
       end;
 
       -- 8. String & Wide_String
       S.Std.String_Decl := Make_Std_String_Array
-        (Std_U, Std_Pkg, "String", S.Std.Positive_Decl, S.Std.Character_Decl);
-      Scopes.Enter_Decl (S, First_Def_Name (S.Std.String_Decl), Check_Homo => False);
+        (S, Std_U, Std_Pkg, "String", S.Std.Positive_Decl, S.Std.Character_Decl);
       Std_Decls.Append (S.Std.String_Decl);
 
       S.Std.Wide_String_Decl := Make_Std_String_Array
-        (Std_U, Std_Pkg, "Wide_String", S.Std.Positive_Decl, S.Std.Wide_Char_Decl);
-      Scopes.Enter_Decl (S, First_Def_Name (S.Std.Wide_String_Decl), Check_Homo => False);
+        (S, Std_U, Std_Pkg, "Wide_String", S.Std.Positive_Decl, S.Std.Wide_Char_Decl);
       Std_Decls.Append (S.Std.Wide_String_Decl);
 
       -- 9. Duration (delta 1.0E-9 range -86400.0 .. 86400.0)
@@ -2180,7 +2046,6 @@ package body A95_Sem is
          Rng     : constant Node_Id := New_Node (Std_U, A_Definition);
          Lo_N    : constant Node_Id := Make_Std_Real_Lit (S, Std_U, "-86400.0", Lo_V, Rng);
          Hi_N    : constant Node_Id := Make_Std_Real_Lit (S, Std_U, "86400.0", Hi_V, Rng);
-         DRec    : Node_Rec := Get_Node (DDecl);
          TRec    : Node_Rec := Get_Node (DTDef);
          RRec    : Node_Rec := Get_Node (Rng);
          DInfo   : Sem_Info_Rec;
@@ -2205,29 +2070,6 @@ package body A95_Sem is
          TRec.Is_Part_Of_Implicit := True;
          Set_Node (DTDef, TRec);
 
-         declare
-            DF : Node_Rec := Get_Node (DDef);
-         begin
-            DF.Sem_Type := DDecl;
-            DF.Sem_Decl := DDecl;
-            Set_Node (DDef, DF);
-         end;
-
-         DRec.Parent              := Std_Pkg;
-         DRec.Decl_Kind           := An_Ordinary_Type_Declaration;
-         DRec.Decl_Origin         := An_Implicit_Predefined_Declaration;
-         DRec.Trait_Kind          := An_Ordinary_Trait;
-         DRec.Name                := Intern ("Duration");
-         DRec.L1                  := Make_List_1 (DDef, DDecl);
-         DRec.C2                  := DTDef;
-         DRec.Sem_Type            := DDecl;
-         DRec.Sem_Base_Type       := DDecl;
-         DRec.Sem_Root_Type       := DDecl;
-         DRec.Is_Static_Subtype   := True;
-         DRec.Is_Predefined       := True;
-         DRec.Is_Part_Of_Implicit := True;
-         Set_Node (DDecl, DRec);
-
          DInfo.Has_Delta     := True;
          DInfo.Delta_Val     := Delta_V;
          DInfo.Has_Small     := True;
@@ -2236,13 +2078,17 @@ package body A95_Sem is
          DInfo.Has_Static_Hi := True;
          DInfo.Static_Lo     := A95_Univ.Make_SV_Real (Lo_V);
          DInfo.Static_Hi     := A95_Univ.Make_SV_Real (Hi_V);
-         DInfo.Has_Size      := True;
-         DInfo.Size_Bits     := 64;
-         DInfo.Has_Align     := True;
-         DInfo.Align_Bytes   := 8;
-         Put_Sem (S, DDecl, DInfo);
 
-         Scopes.Enter_Decl (S, DDef, Check_Homo => False);
+         Finish_Std_Type_Decl
+           (S          => S,
+            Std_Pkg    => Std_Pkg,
+            Decl       => DDecl,
+            Def        => DDef,
+            TDef       => DTDef,
+            Name_Img   => "Duration",
+            Size_Bits  => 64,
+            Align_B    => 8,
+            Extra_Info => DInfo);
          Std_Decls.Append (DDecl);
          S.Std.Duration_Decl := DDecl;
       end;
@@ -2301,10 +2147,10 @@ package body A95_Sem is
       -- 12. Predefined Operators in Standard (RM 4.5, Annex A.1)
       -- Boolean
       Add_Relational_Ops (S, Std_U, Std_Pkg, Std_Decls, S.Std.Boolean_Decl, S.Std.Boolean_Decl);
-      Add_Std_Bin_Op (S, Std_U, Std_Pkg, Std_Decls, """and""", An_And_Operator, S.Std.Boolean_Decl, S.Std.Boolean_Decl, S.Std.Boolean_Decl);
-      Add_Std_Bin_Op (S, Std_U, Std_Pkg, Std_Decls, """or""",  An_Or_Operator,  S.Std.Boolean_Decl, S.Std.Boolean_Decl, S.Std.Boolean_Decl);
-      Add_Std_Bin_Op (S, Std_U, Std_Pkg, Std_Decls, """xor""", An_Xor_Operator, S.Std.Boolean_Decl, S.Std.Boolean_Decl, S.Std.Boolean_Decl);
-      Add_Std_Un_Op  (S, Std_U, Std_Pkg, Std_Decls, """not""", A_Not_Operator,  S.Std.Boolean_Decl, S.Std.Boolean_Decl);
+      Add_Std_Op (S, Std_U, Std_Pkg, Std_Decls, """and""", An_And_Operator, S.Std.Boolean_Decl, S.Std.Boolean_Decl, S.Std.Boolean_Decl);
+      Add_Std_Op (S, Std_U, Std_Pkg, Std_Decls, """or""",  An_Or_Operator,  S.Std.Boolean_Decl, S.Std.Boolean_Decl, S.Std.Boolean_Decl);
+      Add_Std_Op (S, Std_U, Std_Pkg, Std_Decls, """xor""", An_Xor_Operator, S.Std.Boolean_Decl, S.Std.Boolean_Decl, S.Std.Boolean_Decl);
+      Add_Std_Op (S, Std_U, Std_Pkg, Std_Decls, """not""", A_Not_Operator,  Nil_Node_Id,        S.Std.Boolean_Decl, S.Std.Boolean_Decl);
 
       -- Signed integer types + Root_Integer
       Add_Int_Ops (S, Std_U, Std_Pkg, Std_Decls, S.Std.Short_Short_Int, S.Std.Natural_Decl, S.Std.Boolean_Decl);
@@ -2320,22 +2166,22 @@ package body A95_Sem is
       Add_Float_Ops (S, Std_U, Std_Pkg, Std_Decls, S.Std.Root_Real_Decl,  S.Std.Integer_Decl, S.Std.Boolean_Decl);
 
       -- RM 4.5.5(17) mixed root_real * root_integer / root_real / root_integer
-      Add_Std_Bin_Op (S, Std_U, Std_Pkg, Std_Decls, """*""", A_Multiply_Operator, S.Std.Root_Real_Decl, S.Std.Root_Int_Decl,  S.Std.Root_Real_Decl);
-      Add_Std_Bin_Op (S, Std_U, Std_Pkg, Std_Decls, """*""", A_Multiply_Operator, S.Std.Root_Int_Decl,  S.Std.Root_Real_Decl, S.Std.Root_Real_Decl);
-      Add_Std_Bin_Op (S, Std_U, Std_Pkg, Std_Decls, """/""", A_Divide_Operator,   S.Std.Root_Real_Decl, S.Std.Root_Int_Decl,  S.Std.Root_Real_Decl);
+      Add_Std_Op (S, Std_U, Std_Pkg, Std_Decls, """*""", A_Multiply_Operator, S.Std.Root_Real_Decl, S.Std.Root_Int_Decl,  S.Std.Root_Real_Decl);
+      Add_Std_Op (S, Std_U, Std_Pkg, Std_Decls, """*""", A_Multiply_Operator, S.Std.Root_Int_Decl,  S.Std.Root_Real_Decl, S.Std.Root_Real_Decl);
+      Add_Std_Op (S, Std_U, Std_Pkg, Std_Decls, """/""", A_Divide_Operator,   S.Std.Root_Real_Decl, S.Std.Root_Int_Decl,  S.Std.Root_Real_Decl);
 
       -- Duration (ordinary fixed-point) + Universal_Fixed (RM 4.5.5(18-19))
       Add_Relational_Ops (S, Std_U, Std_Pkg, Std_Decls, S.Std.Duration_Decl, S.Std.Boolean_Decl);
-      Add_Std_Bin_Op (S, Std_U, Std_Pkg, Std_Decls, """+""",   A_Plus_Operator,        S.Std.Duration_Decl,   S.Std.Duration_Decl,   S.Std.Duration_Decl);
-      Add_Std_Bin_Op (S, Std_U, Std_Pkg, Std_Decls, """-""",   A_Minus_Operator,       S.Std.Duration_Decl,   S.Std.Duration_Decl,   S.Std.Duration_Decl);
-      Add_Std_Un_Op  (S, Std_U, Std_Pkg, Std_Decls, """+""",   A_Unary_Plus_Operator,  S.Std.Duration_Decl,   S.Std.Duration_Decl);
-      Add_Std_Un_Op  (S, Std_U, Std_Pkg, Std_Decls, """-""",   A_Unary_Minus_Operator, S.Std.Duration_Decl,   S.Std.Duration_Decl);
-      Add_Std_Un_Op  (S, Std_U, Std_Pkg, Std_Decls, """abs""", An_Abs_Operator,        S.Std.Duration_Decl,   S.Std.Duration_Decl);
-      Add_Std_Bin_Op (S, Std_U, Std_Pkg, Std_Decls, """*""",   A_Multiply_Operator,    S.Std.Duration_Decl,   S.Std.Integer_Decl,    S.Std.Duration_Decl);
-      Add_Std_Bin_Op (S, Std_U, Std_Pkg, Std_Decls, """*""",   A_Multiply_Operator,    S.Std.Integer_Decl,    S.Std.Duration_Decl,   S.Std.Duration_Decl);
-      Add_Std_Bin_Op (S, Std_U, Std_Pkg, Std_Decls, """/""",   A_Divide_Operator,      S.Std.Duration_Decl,   S.Std.Integer_Decl,    S.Std.Duration_Decl);
-      Add_Std_Bin_Op (S, Std_U, Std_Pkg, Std_Decls, """*""",   A_Multiply_Operator,    S.Std.Univ_Fixed_Decl, S.Std.Univ_Fixed_Decl, S.Std.Univ_Fixed_Decl);
-      Add_Std_Bin_Op (S, Std_U, Std_Pkg, Std_Decls, """/""",   A_Divide_Operator,      S.Std.Univ_Fixed_Decl, S.Std.Univ_Fixed_Decl, S.Std.Univ_Fixed_Decl);
+      Add_Std_Op (S, Std_U, Std_Pkg, Std_Decls, """+""",   A_Plus_Operator,        S.Std.Duration_Decl,   S.Std.Duration_Decl,   S.Std.Duration_Decl);
+      Add_Std_Op (S, Std_U, Std_Pkg, Std_Decls, """-""",   A_Minus_Operator,       S.Std.Duration_Decl,   S.Std.Duration_Decl,   S.Std.Duration_Decl);
+      Add_Std_Op (S, Std_U, Std_Pkg, Std_Decls, """+""",   A_Unary_Plus_Operator,  Nil_Node_Id,           S.Std.Duration_Decl,   S.Std.Duration_Decl);
+      Add_Std_Op (S, Std_U, Std_Pkg, Std_Decls, """-""",   A_Unary_Minus_Operator, Nil_Node_Id,           S.Std.Duration_Decl,   S.Std.Duration_Decl);
+      Add_Std_Op (S, Std_U, Std_Pkg, Std_Decls, """abs""", An_Abs_Operator,        Nil_Node_Id,           S.Std.Duration_Decl,   S.Std.Duration_Decl);
+      Add_Std_Op (S, Std_U, Std_Pkg, Std_Decls, """*""",   A_Multiply_Operator,    S.Std.Duration_Decl,   S.Std.Integer_Decl,    S.Std.Duration_Decl);
+      Add_Std_Op (S, Std_U, Std_Pkg, Std_Decls, """*""",   A_Multiply_Operator,    S.Std.Integer_Decl,    S.Std.Duration_Decl,   S.Std.Duration_Decl);
+      Add_Std_Op (S, Std_U, Std_Pkg, Std_Decls, """/""",   A_Divide_Operator,      S.Std.Duration_Decl,   S.Std.Integer_Decl,    S.Std.Duration_Decl);
+      Add_Std_Op (S, Std_U, Std_Pkg, Std_Decls, """*""",   A_Multiply_Operator,    S.Std.Univ_Fixed_Decl, S.Std.Univ_Fixed_Decl, S.Std.Univ_Fixed_Decl);
+      Add_Std_Op (S, Std_U, Std_Pkg, Std_Decls, """/""",   A_Divide_Operator,      S.Std.Univ_Fixed_Decl, S.Std.Univ_Fixed_Decl, S.Std.Univ_Fixed_Decl);
 
       -- Character & Wide_Character
       Add_Relational_Ops (S, Std_U, Std_Pkg, Std_Decls, S.Std.Character_Decl, S.Std.Boolean_Decl);
@@ -2346,8 +2192,8 @@ package body A95_Sem is
       Add_String_Ops (S, Std_U, Std_Pkg, Std_Decls, S.Std.Wide_String_Decl, S.Std.Wide_Char_Decl, S.Std.Boolean_Decl);
 
       -- Universal_Access equality
-      Add_Std_Bin_Op (S, Std_U, Std_Pkg, Std_Decls, """=""",  An_Equal_Operator,    S.Std.Univ_Access_Decl, S.Std.Univ_Access_Decl, S.Std.Boolean_Decl);
-      Add_Std_Bin_Op (S, Std_U, Std_Pkg, Std_Decls, """/=""", A_Not_Equal_Operator, S.Std.Univ_Access_Decl, S.Std.Univ_Access_Decl, S.Std.Boolean_Decl);
+      Add_Std_Op (S, Std_U, Std_Pkg, Std_Decls, """=""",  An_Equal_Operator,    S.Std.Univ_Access_Decl, S.Std.Univ_Access_Decl, S.Std.Boolean_Decl);
+      Add_Std_Op (S, Std_U, Std_Pkg, Std_Decls, """/=""", A_Not_Equal_Operator, S.Std.Univ_Access_Decl, S.Std.Univ_Access_Decl, S.Std.Boolean_Decl);
 
       -- 13. Finalize Standard package & compilation unit
       declare
@@ -4248,6 +4094,7 @@ package body A95_Sem is
                   In_Attr_P  : Boolean := False;
                   Depth      : Natural := 0)
                is
+                  use type A95_Univ.Static_Val_Kind;
                   ER : Node_Rec;
                begin
                   if not Node_Valid (E) or else Depth > 40 then
@@ -4257,6 +4104,7 @@ package body A95_Sem is
                   if ER.Elem_Kind = A_Definition then
                      Check_Preelab_Expr (ER.C1, Unit_Owner, False, Depth + 1);
                      Check_Preelab_Expr (ER.C2, Unit_Owner, False, Depth + 1);
+                     Check_Preelab_Expr (ER.C3, Unit_Owner, False, Depth + 1);
                      for I in 1 .. List_Length (ER.L1) loop
                         Check_Preelab_Expr (List_Item (ER.L1, I), Unit_Owner, False, Depth + 1);
                      end loop;
@@ -4270,6 +4118,14 @@ package body A95_Sem is
 
                   -- Static expressions are always preelaborable (RM 10.2.1(7))
                   if ER.Is_Static_Expr then
+                     return;
+                  end if;
+                  if ER.Expr_Kind not in
+                    A_Record_Aggregate | An_Extension_Aggregate
+                    | A_Positional_Array_Aggregate | A_Named_Array_Aggregate
+                    | An_Allocation_From_Subtype | An_Allocation_From_Qualified_Expression
+                    and then A95_Sem.Exprs.Eval_Static (S, E).Kind /= A95_Univ.SV_None
+                  then
                      return;
                   end if;
 
@@ -4483,10 +4339,88 @@ package body A95_Sem is
                   return False;
                end Type_Bad_For_Default_Preelab;
 
+               procedure Check_Preelab_Pkg_Node (Pkg_Node : Node_Id);
+
                procedure Check_Preelab_Decls
                  (Sl         : List_Slice;
                   Unit_Owner : Node_Id)
                is
+                  procedure Check_Sub_Ind_Constraint (Ind : Node_Id) is
+                  begin
+                     if Node_Valid (Ind) then
+                        declare
+                           SIR : constant Node_Rec := Get_Node (Ind);
+                        begin
+                           if SIR.Elem_Kind = A_Definition
+                             and then SIR.Def_Kind = A_Subtype_Indication
+                             and then Node_Valid (SIR.C2)
+                           then
+                              Check_Preelab_Expr (SIR.C2, Unit_Owner);
+                           end if;
+                        end;
+                     end if;
+                  end Check_Sub_Ind_Constraint;
+
+                  procedure Check_Comp_Sub_Constraint (Comp_Def : Node_Id) is
+                  begin
+                     if Node_Valid (Comp_Def) then
+                        declare
+                           CDR : constant Node_Rec := Get_Node (Comp_Def);
+                        begin
+                           if CDR.Elem_Kind = A_Definition
+                             and then CDR.Def_Kind = A_Component_Definition
+                           then
+                              Check_Sub_Ind_Constraint (CDR.C1);
+                           else
+                              Check_Sub_Ind_Constraint (Comp_Def);
+                           end if;
+                        end;
+                     end if;
+                  end Check_Comp_Sub_Constraint;
+
+                  procedure Check_Rec_Comp_Constraints (Rec_Def : Node_Id) is
+                     procedure Walk_Items (Items : List_Slice; D : Natural) is
+                     begin
+                        if D > 24 then
+                           return;
+                        end if;
+                        for CI in 1 .. List_Length (Items) loop
+                           declare
+                              C_Node : constant Node_Id := List_Item (Items, CI);
+                           begin
+                              if Node_Valid (C_Node) then
+                                 declare
+                                    CR : constant Node_Rec := Get_Node (C_Node);
+                                 begin
+                                    if CR.Elem_Kind = A_Declaration
+                                      and then CR.Decl_Kind = A_Component_Declaration
+                                    then
+                                       Check_Comp_Sub_Constraint (CR.C1);
+                                    elsif CR.Elem_Kind = A_Definition
+                                      and then CR.Def_Kind = A_Variant_Part
+                                    then
+                                       for VI in 1 .. List_Length (CR.L1) loop
+                                          declare
+                                             VN : constant Node_Id := List_Item (CR.L1, VI);
+                                          begin
+                                             if Node_Valid (VN) then
+                                                Walk_Items (Get_Node (VN).L2, D + 1);
+                                             end if;
+                                          end;
+                                       end loop;
+                                    end if;
+                                 end;
+                              end if;
+                           end;
+                        end loop;
+                     end Walk_Items;
+                  begin
+                     if Node_Valid (Rec_Def)
+                       and then Get_Node (Rec_Def).Def_Kind = A_Record_Definition
+                     then
+                        Walk_Items (Get_Node (Rec_Def).L1, 0);
+                     end if;
+                  end Check_Rec_Comp_Constraints;
                begin
                   for I in 1 .. List_Length (Sl) loop
                      declare
@@ -4499,6 +4433,22 @@ package body A95_Sem is
                               if IR.Elem_Kind = A_Declaration then
                                  case IR.Decl_Kind is
                                     when A_Variable_Declaration | A_Constant_Declaration =>
+                                       -- RM 10.2.1(5-8): Check subtype constraint or anonymous array bounds
+                                       if Node_Valid (IR.C1) then
+                                          declare
+                                             C1R : constant Node_Rec := Get_Node (IR.C1);
+                                          begin
+                                             if C1R.Elem_Kind = A_Definition
+                                               and then C1R.Def_Kind = A_Subtype_Indication
+                                             then
+                                                Check_Sub_Ind_Constraint (IR.C1);
+                                             elsif C1R.Elem_Kind = A_Definition
+                                               and then C1R.Def_Kind = A_Type_Definition
+                                             then
+                                                Check_Preelab_Expr (IR.C1, Unit_Owner);
+                                             end if;
+                                          end;
+                                       end if;
                                        if Node_Valid (IR.C2) then
                                           Check_Preelab_Expr (IR.C2, Unit_Owner);
                                        else
@@ -4512,42 +4462,67 @@ package body A95_Sem is
                                           end;
                                        end if;
 
-                                    when A_Package_Declaration =>
-                                       Check_Preelab_Decls (IR.L2, Item);
-                                       Check_Preelab_Decls (IR.L3, Item);
-
-                                    when A_Package_Body_Declaration =>
-                                       Check_Preelab_Decls (IR.L2, Item);
-                                       for SI in 1 .. List_Length (IR.L4) loop
+                                    when An_Ordinary_Type_Declaration =>
+                                       -- RM 10.2.1(5-8): Check range/index/discriminant constraints
+                                       -- evaluated during type declaration elaboration
+                                       if Node_Valid (IR.C2) then
                                           declare
-                                             St : constant Node_Id := List_Item (IR.L4, SI);
+                                             TR : constant Node_Rec := Get_Node (IR.C2);
                                           begin
-                                             if Node_Valid (St)
-                                               and then Get_Node (St).Stmt_Kind /= A_Null_Statement
+                                             if TR.Elem_Kind = A_Definition
+                                               and then TR.Def_Kind = A_Type_Definition
                                              then
-                                                Sem_Error
-                                                  (S, St,
-                                                   "non-null statement not allowed in preelaborated package body (RM 10.2.1(6))");
+                                                case TR.Type_Kind is
+                                                   when A_Constrained_Array_Definition =>
+                                                      for AI in 1 .. List_Length (TR.L1) loop
+                                                         Check_Preelab_Expr
+                                                           (List_Item (TR.L1, AI), Unit_Owner);
+                                                      end loop;
+                                                      Check_Comp_Sub_Constraint (TR.C1);
+
+                                                   when An_Unconstrained_Array_Definition =>
+                                                      Check_Comp_Sub_Constraint (TR.C1);
+
+                                                   when A_Derived_Type_Definition =>
+                                                      Check_Sub_Ind_Constraint (TR.C1);
+
+                                                   when A_Derived_Record_Extension_Definition =>
+                                                      Check_Sub_Ind_Constraint (TR.C1);
+                                                      Check_Rec_Comp_Constraints (TR.C2);
+
+                                                   when A_Record_Type_Definition
+                                                      | A_Tagged_Record_Type_Definition =>
+                                                      Check_Rec_Comp_Constraints (TR.C1);
+
+                                                   when An_Access_Type_Definition =>
+                                                      if TR.Access_Type_Kind in
+                                                        Access_To_Object_Definition
+                                                      then
+                                                         Check_Sub_Ind_Constraint (TR.C1);
+                                                      end if;
+
+                                                   when others =>
+                                                      null;
+                                                end case;
                                              end if;
                                           end;
-                                       end loop;
-
-                                    when A_Package_Instantiation =>
-                                       if Node_Valid (IR.Sem_Decl) then
-                                          declare
-                                             CS : constant Node_Rec := Get_Node (IR.Sem_Decl);
-                                          begin
-                                             Check_Preelab_Decls (CS.L2, IR.Sem_Decl);
-                                             Check_Preelab_Decls (CS.L3, IR.Sem_Decl);
-                                          end;
                                        end if;
+
+                                    when A_Private_Extension_Declaration =>
+                                       if Node_Valid (IR.C2)
+                                         and then Get_Node (IR.C2).Def_Kind =
+                                           A_Private_Extension_Definition
+                                       then
+                                          Check_Sub_Ind_Constraint (Get_Node (IR.C2).C1);
+                                       end if;
+
+                                    when A_Package_Declaration
+                                       | A_Package_Body_Declaration
+                                       | A_Package_Instantiation =>
+                                       Check_Preelab_Pkg_Node (Item);
 
                                     when A_Subtype_Declaration =>
-                                       if Node_Valid (IR.C2)
-                                         and then Node_Valid (Get_Node (IR.C2).C2)
-                                       then
-                                          Check_Preelab_Expr (Get_Node (IR.C2).C2, Unit_Owner);
-                                       end if;
+                                       Check_Sub_Ind_Constraint (IR.C2);
 
                                     when others =>
                                        null;
@@ -4558,6 +4533,45 @@ package body A95_Sem is
                      end;
                   end loop;
                end Check_Preelab_Decls;
+
+               procedure Check_Preelab_Pkg_Node (Pkg_Node : Node_Id) is
+                  PR : constant Node_Rec := Get_Node (Pkg_Node);
+               begin
+                  case PR.Decl_Kind is
+                     when A_Package_Declaration =>
+                        Check_Preelab_Decls (PR.L2, Pkg_Node);
+                        Check_Preelab_Decls (PR.L3, Pkg_Node);
+
+                     when A_Package_Body_Declaration =>
+                        Check_Preelab_Decls (PR.L2, Pkg_Node);
+                        for SI in 1 .. List_Length (PR.L4) loop
+                           declare
+                              St : constant Node_Id := List_Item (PR.L4, SI);
+                           begin
+                              if Node_Valid (St)
+                                and then Get_Node (St).Stmt_Kind /= A_Null_Statement
+                              then
+                                 Sem_Error
+                                   (S, St,
+                                    "non-null statement not allowed in preelaborated package body (RM 10.2.1(6))");
+                              end if;
+                           end;
+                        end loop;
+
+                     when A_Package_Instantiation =>
+                        if Node_Valid (PR.Sem_Decl) then
+                           declare
+                              CS : constant Node_Rec := Get_Node (PR.Sem_Decl);
+                           begin
+                              Check_Preelab_Decls (CS.L2, PR.Sem_Decl);
+                              Check_Preelab_Decls (CS.L3, PR.Sem_Decl);
+                           end;
+                        end if;
+
+                     when others =>
+                        null;
+                  end case;
+               end Check_Preelab_Pkg_Node;
 
                DR : constant Node_Rec := Get_Node (Decl);
             begin
@@ -4638,37 +4652,7 @@ package body A95_Sem is
                     or else (Low_FN'Length >= 11 and then Low_FN (Low_FN'First .. Low_FN'First + 10) = "interfaces.");
                begin
                   if not Is_RTL then
-                     case DR.Decl_Kind is
-                        when A_Package_Declaration =>
-                           Check_Preelab_Decls (DR.L2, Decl);
-                           Check_Preelab_Decls (DR.L3, Decl);
-                        when A_Package_Body_Declaration =>
-                           Check_Preelab_Decls (DR.L2, Decl);
-                           for SI in 1 .. List_Length (DR.L4) loop
-                              declare
-                                 St : constant Node_Id := List_Item (DR.L4, SI);
-                              begin
-                                 if Node_Valid (St)
-                                   and then Get_Node (St).Stmt_Kind /= A_Null_Statement
-                                 then
-                                    Sem_Error
-                                      (S, St,
-                                       "non-null statement not allowed in preelaborated package body (RM 10.2.1(6))");
-                                 end if;
-                              end;
-                           end loop;
-                        when A_Package_Instantiation =>
-                           if Node_Valid (DR.Sem_Decl) then
-                              declare
-                                 CS : constant Node_Rec := Get_Node (DR.Sem_Decl);
-                              begin
-                                 Check_Preelab_Decls (CS.L2, DR.Sem_Decl);
-                                 Check_Preelab_Decls (CS.L3, DR.Sem_Decl);
-                              end;
-                           end if;
-                        when others =>
-                           null;
-                     end case;
+                     Check_Preelab_Pkg_Node (Decl);
                   end if;
                end;
             end;

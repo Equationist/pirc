@@ -265,6 +265,37 @@ package body A95_Sem.Exprs is
       return Full_Type_Decl (T1) = Full_Type_Decl (T2);
    end Same_Type_Decl;
 
+   -- True when Own1 and Own2 belong to the same declarative region (spec/body pairs)
+   function Same_Decl_Region (Own1, Own2 : Node_Id) return Boolean is
+      function Canonical_Region (N : Node_Id) return Node_Id is
+         R : constant Node_Rec := Get_Node (N);
+      begin
+         if R.Elem_Kind = A_Declaration
+           and then R.Decl_Kind = A_Package_Body_Declaration
+           and then Node_Valid (R.Sem_Decl)
+         then
+            return R.Sem_Decl;
+         end if;
+         return N;
+      end Canonical_Region;
+   begin
+      if not Node_Valid (Own1) or else not Node_Valid (Own2) then
+         return False;
+      end if;
+      declare
+         C1 : constant Node_Id  := Canonical_Region (Own1);
+         C2 : constant Node_Id  := Canonical_Region (Own2);
+         R1 : constant Node_Rec := Get_Node (C1);
+         R2 : constant Node_Rec := Get_Node (C2);
+      begin
+         return C1 = C2
+           or else (Node_Valid (R1.Sem_Decl) and then R1.Sem_Decl = C2)
+           or else (Node_Valid (R2.Sem_Decl) and then R2.Sem_Decl = C1)
+           or else (Node_Valid (R1.Sem_Body) and then R1.Sem_Body = C2)
+           or else (Node_Valid (R2.Sem_Body) and then R2.Sem_Body = C1);
+      end;
+   end Same_Decl_Region;
+
    -- Search enumeration type T (unwrapping subtypes & derivations) for defining character literal
    function Find_Char_Literal_In_Type
      (T         : Node_Id;
@@ -594,38 +625,6 @@ package body A95_Sem.Exprs is
              | A_Choice_Parameter_Specification;
       end;
    end Is_Object_Decl;
-
-   function Resolve_Pkg_Target (Decl : Node_Id) return Node_Id is
-      Cur : Node_Id := Decl;
-   begin
-      for Depth in 1 .. 16 loop
-         exit when not Node_Valid (Cur);
-         declare
-            R : constant Node_Rec := Get_Node (Cur);
-         begin
-            if R.Elem_Kind /= A_Declaration then
-               exit;
-            end if;
-            if R.Decl_Kind in
-                A_Package_Renaming_Declaration
-              | A_Package_Instantiation
-              | A_Formal_Package_Declaration
-              | A_Formal_Package_Declaration_With_Box
-            then
-               if Node_Valid (R.Sem_Extra) and then R.Sem_Extra /= Cur then
-                  Cur := R.Sem_Extra;
-               elsif Node_Valid (R.Sem_Decl) and then R.Sem_Decl /= Cur then
-                  Cur := R.Sem_Decl;
-               else
-                  exit;
-               end if;
-            else
-               exit;
-            end if;
-         end;
-      end loop;
-      return Cur;
-   end Resolve_Pkg_Target;
 
    function Unwrap_Subp_Target (Decl : Node_Id) return Node_Id is
       Cur : Node_Id := Decl;
@@ -1327,7 +1326,7 @@ package body A95_Sem.Exprs is
                   return True;
                end if;
                for UP of Sc.Used_Pkgs loop
-                  if Resolve_Pkg_Target (UP) = Owner or else UP = Owner then
+                  if Resolve_Owner (S, UP) = Owner or else UP = Owner then
                      return True;
                   end if;
                end loop;
@@ -1371,26 +1370,49 @@ package body A95_Sem.Exprs is
    -- Record Component & Member Lookup Helpers
    -- =========================================================================
 
+   procedure Append_Comp_Decl
+     (S     : Sem_Context;
+      Item  : Node_Id;
+      Comps : in out Comp_Vecs.Vector)
+   is
+      IR        : constant Node_Rec := Get_Node (Item);
+      CT        : constant Node_Id  := Decl_Type (S, Item);
+      Aliased_F : Boolean := IR.Is_Aliased;
+   begin
+      if not Aliased_F and then Node_Valid (IR.C1) then
+         declare
+            CDR : constant Node_Rec := Get_Node (IR.C1);
+         begin
+            Aliased_F := CDR.Is_Aliased
+              or else CDR.Trait_Kind = An_Aliased_Trait;
+         end;
+      end if;
+      for J in 1 .. List_Length (IR.L1) loop
+         declare
+            DN : constant Node_Id := List_Item (IR.L1, J);
+         begin
+            Comps.Append
+              ((Def_Name   => DN,
+                Decl_Node  => Item,
+                Name_Lower => Lower_Name (DN),
+                Comp_Type  => CT,
+                Is_Discrim => False,
+                Is_Aliased => Aliased_F));
+         end;
+      end loop;
+   end Append_Comp_Decl;
+
    procedure Collect_Record_Def_Comps
      (S                : Sem_Context;
       Rec_Def          : Node_Id;
       Include_Variants : Boolean;
       Comps            : in out Comp_Vecs.Vector)
    is
-   begin
-      if not Node_Valid (Rec_Def) then
-         return;
-      end if;
-      declare
-         RDR : constant Node_Rec := Get_Node (Rec_Def);
+      procedure Collect_Items (Items : List_Slice) is
       begin
-         if RDR.Elem_Kind /= A_Definition or else RDR.Def_Kind /= A_Record_Definition then
-            return;
-         end if;
-
-         for I in 1 .. List_Length (RDR.L1) loop
+         for I in 1 .. List_Length (Items) loop
             declare
-               Item : constant Node_Id := List_Item (RDR.L1, I);
+               Item : constant Node_Id := List_Item (Items, I);
             begin
                if Node_Valid (Item) then
                   declare
@@ -1399,32 +1421,7 @@ package body A95_Sem.Exprs is
                      if IR.Elem_Kind = A_Declaration
                        and then IR.Decl_Kind = A_Component_Declaration
                      then
-                        declare
-                           CT       : constant Node_Id := Decl_Type (S, Item);
-                           Aliased_F : Boolean := IR.Is_Aliased;
-                        begin
-                           if not Aliased_F and then Node_Valid (IR.C1) then
-                              declare
-                                 CDR : constant Node_Rec := Get_Node (IR.C1);
-                              begin
-                                 Aliased_F := CDR.Is_Aliased
-                                   or else CDR.Trait_Kind = An_Aliased_Trait;
-                              end;
-                           end if;
-                           for J in 1 .. List_Length (IR.L1) loop
-                              declare
-                                 DN : constant Node_Id := List_Item (IR.L1, J);
-                              begin
-                                 Comps.Append
-                                   ((Def_Name   => DN,
-                                     Decl_Node  => Item,
-                                     Name_Lower => Lower_Name (DN),
-                                     Comp_Type  => CT,
-                                     Is_Discrim => False,
-                                     Is_Aliased => Aliased_F));
-                              end;
-                           end loop;
-                        end;
+                        Append_Comp_Decl (S, Item, Comps);
                      elsif Include_Variants
                        and then IR.Elem_Kind = A_Definition
                        and then IR.Def_Kind = A_Variant_Part
@@ -1434,55 +1431,7 @@ package body A95_Sem.Exprs is
                               V_Node : constant Node_Id := List_Item (IR.L1, V_Idx);
                            begin
                               if Node_Valid (V_Node) then
-                                 declare
-                                    VR : constant Node_Rec := Get_Node (V_Node);
-                                 begin
-                                    for C_Idx in 1 .. List_Length (VR.L2) loop
-                                       declare
-                                          C_Item : constant Node_Id := List_Item (VR.L2, C_Idx);
-                                       begin
-                                          if Node_Valid (C_Item) then
-                                             declare
-                                                CR : constant Node_Rec := Get_Node (C_Item);
-                                             begin
-                                                if CR.Elem_Kind = A_Declaration
-                                                  and then CR.Decl_Kind = A_Component_Declaration
-                                                then
-                                                   declare
-                                                      CT : constant Node_Id :=
-                                                        Decl_Type (S, C_Item);
-                                                      Aliased_F : Boolean := CR.Is_Aliased;
-                                                   begin
-                                                      if not Aliased_F and then Node_Valid (CR.C1) then
-                                                         declare
-                                                            CDR : constant Node_Rec :=
-                                                              Get_Node (CR.C1);
-                                                         begin
-                                                            Aliased_F := CDR.Is_Aliased
-                                                              or else CDR.Trait_Kind = An_Aliased_Trait;
-                                                         end;
-                                                      end if;
-                                                      for J in 1 .. List_Length (CR.L1) loop
-                                                         declare
-                                                            DN : constant Node_Id :=
-                                                              List_Item (CR.L1, J);
-                                                         begin
-                                                            Comps.Append
-                                                              ((Def_Name   => DN,
-                                                                Decl_Node  => C_Item,
-                                                                Name_Lower => Lower_Name (DN),
-                                                                Comp_Type  => CT,
-                                                                Is_Discrim => False,
-                                                                Is_Aliased => Aliased_F));
-                                                         end;
-                                                      end loop;
-                                                   end;
-                                                end if;
-                                             end;
-                                          end if;
-                                       end;
-                                    end loop;
-                                 end;
+                                 Collect_Items (Get_Node (V_Node).L2);
                               end if;
                            end;
                         end loop;
@@ -1491,6 +1440,17 @@ package body A95_Sem.Exprs is
                end if;
             end;
          end loop;
+      end Collect_Items;
+   begin
+      if not Node_Valid (Rec_Def) then
+         return;
+      end if;
+      declare
+         RDR : constant Node_Rec := Get_Node (Rec_Def);
+      begin
+         if RDR.Elem_Kind = A_Definition and then RDR.Def_Kind = A_Record_Definition then
+            Collect_Items (RDR.L1);
+         end if;
       end;
    end Collect_Record_Def_Comps;
 
@@ -1542,99 +1502,6 @@ package body A95_Sem.Exprs is
       end;
       return Nil_Node_Id;
    end Parent_Type_Of_Derived;
-
-   -- RM 7.3(10), 10.1.1(12), AI-00157: True when the declaration site of Child_Decl
-   -- has visibility to the private part of the package declaring Par_Private.
-   function Decl_Can_See_Private_Of
-     (Child_Decl  : Node_Id;
-      Par_Private : Node_Id) return Boolean
-   is
-      function Node_In_Slice (Target : Node_Id; Items : List_Slice) return Boolean is
-      begin
-         for I in 1 .. List_Length (Items) loop
-            if List_Item (Items, I) = Target then
-               return True;
-            end if;
-         end loop;
-         return False;
-      end Node_In_Slice;
-
-      Par_Pkg : Node_Id;
-      Cur     : Node_Id := Child_Decl;
-   begin
-      if not Node_Valid (Child_Decl) or else not Node_Valid (Par_Private) then
-         return False;
-      end if;
-      if Get_Node (Par_Private).Decl_Kind not in
-        A_Private_Type_Declaration | A_Private_Extension_Declaration
-      then
-         return True;
-      end if;
-      Par_Pkg := Get_Node (Par_Private).Parent;
-      if not Node_Valid (Par_Pkg) then
-         return False;
-      end if;
-
-      -- 1. Check lexical ancestry (private part or body of Par_Pkg)
-      for Step in 1 .. 64 loop
-         exit when not Node_Valid (Cur);
-         declare
-            CR : constant Node_Rec := Get_Node (Cur);
-         begin
-            if CR.Parent = Par_Pkg then
-               return Node_In_Slice (Cur, Get_Node (Par_Pkg).L3);
-            end if;
-            if CR.Elem_Kind = A_Declaration
-              and then CR.Decl_Kind = A_Package_Body_Declaration
-              and then (CR.Sem_Decl = Par_Pkg or else CR.Sem_Body = Par_Pkg)
-            then
-               return True;
-            end if;
-            exit when not Node_Valid (CR.Parent) or else CR.Parent = Cur;
-            Cur := CR.Parent;
-         end;
-      end loop;
-
-      -- 2. Check library child unit hierarchy (RM 10.1.1(12))
-      declare
-         Child_U : constant Unit_Id := Get_Node (Child_Decl).Unit;
-         Par_U   : constant Unit_Id := Get_Node (Par_Pkg).Unit;
-      begin
-         if Unit_Valid (Child_U) and then Unit_Valid (Par_U) and then Child_U /= Par_U then
-            declare
-               C_Name : constant String := To_Lower (To_String (Get_Unit (Child_U).Full_Name));
-               P_Name : constant String := To_Lower (To_String (Get_Unit (Par_U).Full_Name));
-            begin
-               if C_Name'Length > P_Name'Length + 1
-                 and then C_Name (C_Name'First .. C_Name'First + P_Name'Length) = P_Name & "."
-               then
-                  declare
-                     CU : constant Unit_Rec := Get_Unit (Child_U);
-                  begin
-                     if CU.Is_Private_Unit or else CU.Kind in A_Library_Unit_Body | A_Subunit then
-                        return True;
-                     end if;
-                     -- Public child package spec: visible only in its private part (L3)
-                     if Node_Valid (CU.Unit_Decl) then
-                        Cur := Child_Decl;
-                        for Step in 1 .. 64 loop
-                           exit when not Node_Valid (Cur);
-                           if Get_Node (Cur).Parent = CU.Unit_Decl then
-                              return Node_In_Slice (Cur, Get_Node (CU.Unit_Decl).L3);
-                           end if;
-                           exit when not Node_Valid (Get_Node (Cur).Parent)
-                             or else Get_Node (Cur).Parent = Cur;
-                           Cur := Get_Node (Cur).Parent;
-                        end loop;
-                     end if;
-                  end;
-               end if;
-            end;
-         end if;
-      end;
-
-      return False;
-   end Decl_Can_See_Private_Of;
 
    procedure Collect_Record_Components
      (S                : Sem_Context;
@@ -2481,28 +2348,6 @@ package body A95_Sem.Exprs is
          return Lower_Name (DN);
       end Def_Lower_Name;
 
-      function Same_Decl_Region (Parent_A, Parent_B : Node_Id) return Boolean is
-         PA : Node_Id := Parent_A;
-         PB : Node_Id := Parent_B;
-      begin
-         if not Node_Valid (PA) or else not Node_Valid (PB) then
-            return False;
-         end if;
-         if Get_Node (PA).Elem_Kind = A_Declaration
-           and then Get_Node (PA).Decl_Kind = A_Package_Body_Declaration
-           and then Node_Valid (Get_Node (PA).Sem_Decl)
-         then
-            PA := Get_Node (PA).Sem_Decl;
-         end if;
-         if Get_Node (PB).Elem_Kind = A_Declaration
-           and then Get_Node (PB).Decl_Kind = A_Package_Body_Declaration
-           and then Node_Valid (Get_Node (PB).Sem_Decl)
-         then
-            PB := Get_Node (PB).Sem_Decl;
-         end if;
-         return PA = PB;
-      end Same_Decl_Region;
-
       function Scope_Matches_Decl (Sc_Owner : Node_Id; D : Node_Id) return Boolean is
          Spec : Node_Id := Sc_Owner;
       begin
@@ -3101,77 +2946,6 @@ package body A95_Sem.Exprs is
 
       return False;
    end Aggregate_Can_Match_Type;
-
-   -- RM 7.3.1(3-5): Additional characteristics of a composite type (nonlimitedness,
-   -- boolean/discrete/character array ops) induced by the full view of a private
-   -- component type become visible only inside the declarative region of the
-   -- composite type (if the full view was not already visible where the composite
-   -- type was declared).
-   function Comp_Full_View_Visible_For_Composite
-     (S         : Sem_Context;
-      Comp_Decl : Node_Id;
-      Elem_T    : Node_Id) return Boolean
-   is
-      EB    : Node_Id;
-      Owner : Node_Id;
-   begin
-      if not Node_Valid (Comp_Decl) or else not Node_Valid (Elem_T) then
-         return True;
-      end if;
-      EB := Base_Type_Decl (Elem_T);
-      if not Node_Valid (EB)
-        or else Get_Node (EB).Decl_Kind not in
-          A_Private_Type_Declaration | A_Private_Extension_Declaration
-      then
-         return True;
-      end if;
-      if Is_Opaque_Private_In_View (S, EB) then
-         return False;
-      end if;
-      if Decl_Can_See_Private_Of (Comp_Decl, EB) then
-         return True;
-      end if;
-      -- RM 7.3.1(3): Full-view operations of a composite type declared while its
-      -- component type was private only become visible if Comp_Decl is declared within
-      -- EB's package declarative region (where EB's completion appears), and we are
-      -- currently inside that package's private part or body.
-      declare
-         EB_Pkg  : constant Node_Id := Get_Node (EB).Parent;
-         In_Pkg  : Boolean := False;
-         Cur_Par : Node_Id := Get_Node (Comp_Decl).Parent;
-      begin
-         if not Node_Valid (EB_Pkg) then
-            return False;
-         end if;
-         for Step in 1 .. 64 loop
-            exit when not Node_Valid (Cur_Par);
-            if Cur_Par = EB_Pkg then
-               In_Pkg := True;
-               exit;
-            end if;
-            exit when not Node_Valid (Get_Node (Cur_Par).Parent)
-              or else Get_Node (Cur_Par).Parent = Cur_Par;
-            Cur_Par := Get_Node (Cur_Par).Parent;
-         end loop;
-         if not In_Pkg then
-            return False;
-         end if;
-         Owner := Get_Node (Comp_Decl).Parent;
-         for Sc of S.Scopes loop
-            if Sc.Owner_Node = Owner
-              or else Sc.Owner_Node = EB_Pkg
-              or else (Node_Valid (Sc.Owner_Node)
-                       and then (Get_Node (Sc.Owner_Node).Sem_Decl = Owner
-                                 or else Get_Node (Sc.Owner_Node).Sem_Body = Owner
-                                 or else Get_Node (Sc.Owner_Node).Sem_Decl = EB_Pkg
-                                 or else Get_Node (Sc.Owner_Node).Sem_Body = EB_Pkg))
-            then
-               return True;
-            end if;
-         end loop;
-         return False;
-      end;
-   end Comp_Full_View_Visible_For_Composite;
 
    -- RM 13.13.2(9, 19, 28, 36): Stream attributes are available for all
    -- nonlimited types, and for limited types only if explicitly specified
@@ -4222,38 +3996,6 @@ package body A95_Sem.Exprs is
    is
       Num_A : constant Natural := List_Length (Args);
 
-      function Is_Root_Real (T : Node_Id) return Boolean is
-        (Node_Valid (S.Std.Root_Real_Decl)
-         and then Base_Type_Decl (T) = S.Std.Root_Real_Decl);
-
-      function Same_Decl_Reg (Own1, Own2 : Node_Id) return Boolean is
-      begin
-         if not Node_Valid (Own1) or else not Node_Valid (Own2) then
-            return False;
-         end if;
-         if Own1 = Own2 then
-            return True;
-         end if;
-         declare
-            R1 : constant Node_Rec := Get_Node (Own1);
-            R2 : constant Node_Rec := Get_Node (Own2);
-         begin
-            if Node_Valid (R1.Sem_Decl) and then R1.Sem_Decl = Own2 then
-               return True;
-            end if;
-            if Node_Valid (R2.Sem_Decl) and then R2.Sem_Decl = Own1 then
-               return True;
-            end if;
-            if Node_Valid (R1.Sem_Body) and then R1.Sem_Body = Own2 then
-               return True;
-            end if;
-            if Node_Valid (R2.Sem_Body) and then R2.Sem_Body = Own1 then
-               return True;
-            end if;
-         end;
-         return False;
-      end Same_Decl_Reg;
-
       -- RM 8.3(12, 15), 3.4(23): A predefined operator is hidden by any visible
       -- explicit or derived homograph declared in the same declarative region
       -- as one of its operand/result types.
@@ -4302,9 +4044,9 @@ package body A95_Sem.Exprs is
                            if Get_Node (F_Decl).Is_Part_Of_Implicit
                              or else (Get_Node (F_Decl).Decl_Kind = A_Function_Renaming_Declaration
                                       and then Get_Node (F_Decl).Is_Part_Of_Instance)
-                             or else (Node_Valid (B1) and then Same_Decl_Reg (F_Own, Get_Node (B1).Parent))
-                             or else (Node_Valid (B2) and then Same_Decl_Reg (F_Own, Get_Node (B2).Parent))
-                             or else (Node_Valid (BR) and then Same_Decl_Reg (F_Own, Get_Node (BR).Parent))
+                             or else (Node_Valid (B1) and then Same_Decl_Region (F_Own, Get_Node (B1).Parent))
+                             or else (Node_Valid (B2) and then Same_Decl_Region (F_Own, Get_Node (B2).Parent))
+                             or else (Node_Valid (BR) and then Same_Decl_Region (F_Own, Get_Node (BR).Parent))
                            then
                               return True;
                            end if;
@@ -4518,8 +4260,7 @@ package body A95_Sem.Exprs is
                            if Node_Valid (CT) and then Predefined_Ops_Visible (S, CT) then
                               if Is_Integer (CT) or else Is_Floating_Point (CT)
                                 or else Is_Universal_Int (S, CT)
-                                or else Is_Universal_Real (S, CT)
-                                or else Is_Root_Real (CT)
+                                or else Is_Root_Real_Type (S, CT)
                               then
                                  Emit_Synth_Op
                                    (CT, CT, CT,
@@ -4563,8 +4304,7 @@ package body A95_Sem.Exprs is
                            if Node_Valid (CT) and then Predefined_Ops_Visible (S, CT) then
                               if Is_Integer (CT) or else Is_Floating_Point (CT)
                                 or else Is_Universal_Int (S, CT)
-                                or else Is_Universal_Real (S, CT)
-                                or else Is_Root_Real (CT)
+                                or else Is_Root_Real_Type (S, CT)
                               then
                                  Emit_Synth_Op
                                    (CT, CT, CT,
@@ -4615,7 +4355,7 @@ package body A95_Sem.Exprs is
                                    (Base_Type_Decl (T1), Base_Type_Decl (T1),
                                     S.Std.Integer_Decl,
                                     Is_Univ => False);
-                              elsif Is_Universal_Real (S, T1) or else Is_Root_Real (T1) then
+                              elsif Is_Root_Real_Type (S, T1) then
                                  -- RM 4.5.6(10): root_real ** Integer'Base returns root_real
                                  -- (non-universal, does NOT implicitly convert to fixed-point)
                                  Emit_Synth_Op
@@ -5994,6 +5734,33 @@ package body A95_Sem.Exprs is
                   PR        : constant Node_Rec := Get_Node (R.C1);
                   Num_A     : constant Natural  := List_Length (R.L1);
                   All_Pos   : Boolean := True;
+
+                  procedure Try_Add_Access_Func_Call
+                    (Pfx_T      : Node_Id;
+                     Impl_Deref : Boolean)
+                  is
+                  begin
+                     if Is_Access_To_Subprogram (Pfx_T) then
+                        declare
+                           Ret_T   : constant Node_Id := Subp_Return_Type (S, Pfx_T);
+                           Formals : Formal_Vecs.Vector;
+                        begin
+                           if Node_Valid (Ret_T) then
+                              Flatten_Formals (S, Subp_Params (Pfx_T), Formals);
+                              if Try_Match_Args_To_Formals (S, R.L1, Formals) then
+                                 Out_I.Append
+                                   ((Kind          => IK_Call,
+                                     Decl_Node     => Pfx_T,
+                                     Prefix_Type   => Pfx_T,
+                                     Result_Type   => Ret_T,
+                                     Is_Impl_Deref => Impl_Deref,
+                                     Is_Class_Wide => Is_Class_Wide (Ret_T),
+                                     others        => <>));
+                              end if;
+                           end if;
+                        end;
+                     end if;
+                  end Try_Add_Access_Func_Call;
                begin
                   for I in 1 .. Num_A loop
                      declare
@@ -6163,24 +5930,6 @@ package body A95_Sem.Exprs is
                                              B2 : constant Node_Id :=
                                                (if Num_A = 2 then Base_Type_Decl (A2_T) else Nil_Node_Id);
                                              BR : constant Node_Id := Base_Type_Decl (Ret_T);
-
-                                             function Same_Reg (O1, O2 : Node_Id) return Boolean is
-                                             begin
-                                                if not Node_Valid (O1) or else not Node_Valid (O2) then
-                                                   return False;
-                                                end if;
-                                                if O1 = O2 then
-                                                   return True;
-                                                end if;
-                                                return (Node_Valid (Get_Node (O1).Sem_Decl)
-                                                        and then Get_Node (O1).Sem_Decl = O2)
-                                                  or else (Node_Valid (Get_Node (O2).Sem_Decl)
-                                                           and then Get_Node (O2).Sem_Decl = O1)
-                                                  or else (Node_Valid (Get_Node (O1).Sem_Body)
-                                                           and then Get_Node (O1).Sem_Body = O2)
-                                                  or else (Node_Valid (Get_Node (O2).Sem_Body)
-                                                           and then Get_Node (O2).Sem_Body = O1);
-                                             end Same_Reg;
                                           begin
                                              for H_Def of Func_Defs loop
                                                 declare
@@ -6208,9 +5957,9 @@ package body A95_Sem.Exprs is
                                                                      or else (Get_Node (H_Decl).Decl_Kind =
                                                                                 A_Function_Renaming_Declaration
                                                                               and then Get_Node (H_Decl).Is_Part_Of_Instance)
-                                                                     or else (Node_Valid (B1) and then Same_Reg (H_Own, Get_Node (B1).Parent))
-                                                                     or else (Node_Valid (B2) and then Same_Reg (H_Own, Get_Node (B2).Parent))
-                                                                     or else (Node_Valid (BR) and then Same_Reg (H_Own, Get_Node (BR).Parent)))
+                                                                     or else (Node_Valid (B1) and then Same_Decl_Region (H_Own, Get_Node (B1).Parent))
+                                                                     or else (Node_Valid (B2) and then Same_Decl_Region (H_Own, Get_Node (B2).Parent))
+                                                                     or else (Node_Valid (BR) and then Same_Decl_Region (H_Own, Get_Node (BR).Parent)))
                                                          then
                                                             Predef_Hid := True;
                                                             exit;
@@ -6389,27 +6138,7 @@ package body A95_Sem.Exprs is
                               end if;
 
                               -- Also access-to-function call via implicit dereference!
-                              if Is_Access_To_Subprogram (PI.Result_Type) then
-                                 declare
-                                    Ret_T   : constant Node_Id :=
-                                      Subp_Return_Type (S, PI.Result_Type);
-                                    Formals : Formal_Vecs.Vector;
-                                 begin
-                                    if Node_Valid (Ret_T) then
-                                       Flatten_Formals (S, Subp_Params (PI.Result_Type), Formals);
-                                       if Try_Match_Args_To_Formals (S, R.L1, Formals) then
-                                          Out_I.Append
-                                            ((Kind          => IK_Call,
-                                              Decl_Node     => PI.Result_Type,
-                                              Prefix_Type   => PI.Result_Type,
-                                              Result_Type   => Ret_T,
-                                              Is_Impl_Deref => True,
-                                              Is_Class_Wide => Is_Class_Wide (Ret_T),
-                                              others        => <>));
-                                       end if;
-                                    end if;
-                                 end;
-                              end if;
+                              Try_Add_Access_Func_Call (PI.Result_Type, Impl_Deref => True);
                            end;
                         end loop;
                      end;
@@ -6420,27 +6149,7 @@ package body A95_Sem.Exprs is
                      begin
                         Collect_Interps (S, R.C1, P_Interps);
                         for PI of P_Interps loop
-                           if Is_Access_To_Subprogram (PI.Result_Type) then
-                              declare
-                                 Ret_T   : constant Node_Id :=
-                                   Subp_Return_Type (S, PI.Result_Type);
-                                 Formals : Formal_Vecs.Vector;
-                              begin
-                                 if Node_Valid (Ret_T) then
-                                    Flatten_Formals (S, Subp_Params (PI.Result_Type), Formals);
-                                    if Try_Match_Args_To_Formals (S, R.L1, Formals) then
-                                       Out_I.Append
-                                         ((Kind          => IK_Call,
-                                           Decl_Node     => PI.Result_Type,
-                                           Prefix_Type   => PI.Result_Type,
-                                           Result_Type   => Ret_T,
-                                           Is_Impl_Deref => True,
-                                           Is_Class_Wide => Is_Class_Wide (Ret_T),
-                                           others        => <>));
-                                    end if;
-                                 end if;
-                              end;
-                           end if;
+                           Try_Add_Access_Func_Call (PI.Result_Type, Impl_Deref => True);
                         end loop;
                      end;
                   end if;
@@ -6455,27 +6164,7 @@ package body A95_Sem.Exprs is
                      begin
                         Collect_Interps (S, PR.C1, P_Interps);
                         for PI of P_Interps loop
-                           if Is_Access_To_Subprogram (PI.Result_Type) then
-                              declare
-                                 Ret_T   : constant Node_Id :=
-                                   Subp_Return_Type (S, PI.Result_Type);
-                                 Formals : Formal_Vecs.Vector;
-                              begin
-                                 if Node_Valid (Ret_T) then
-                                    Flatten_Formals (S, Subp_Params (PI.Result_Type), Formals);
-                                    if Try_Match_Args_To_Formals (S, R.L1, Formals) then
-                                       Out_I.Append
-                                         ((Kind          => IK_Call,
-                                           Decl_Node     => PI.Result_Type,
-                                           Prefix_Type   => PI.Result_Type,
-                                           Result_Type   => Ret_T,
-                                           Is_Impl_Deref => False,
-                                           Is_Class_Wide => Is_Class_Wide (Ret_T),
-                                           others        => <>));
-                                    end if;
-                                 end if;
-                              end;
-                           end if;
+                           Try_Add_Access_Func_Call (PI.Result_Type, Impl_Deref => False);
                         end loop;
                      end;
                   end if;
@@ -7599,32 +7288,7 @@ package body A95_Sem.Exprs is
                               if IR.Elem_Kind = A_Declaration
                                 and then IR.Decl_Kind = A_Component_Declaration
                               then
-                                 declare
-                                    CT        : constant Node_Id := Decl_Type (S, Item);
-                                    Aliased_F : Boolean := IR.Is_Aliased;
-                                 begin
-                                    if not Aliased_F and then Node_Valid (IR.C1) then
-                                       declare
-                                          CDR : constant Node_Rec := Get_Node (IR.C1);
-                                       begin
-                                          Aliased_F := CDR.Is_Aliased
-                                            or else CDR.Trait_Kind = An_Aliased_Trait;
-                                       end;
-                                    end if;
-                                    for J in 1 .. List_Length (IR.L1) loop
-                                       declare
-                                          DN : constant Node_Id := List_Item (IR.L1, J);
-                                       begin
-                                          Active_Comps.Append
-                                            ((Def_Name   => DN,
-                                              Decl_Node  => Item,
-                                              Name_Lower => Lower_Name (DN),
-                                              Comp_Type  => CT,
-                                              Is_Discrim => False,
-                                              Is_Aliased => Aliased_F));
-                                       end;
-                                    end loop;
-                                 end;
+                                 Append_Comp_Decl (S, Item, Active_Comps);
                               elsif IR.Elem_Kind = A_Definition
                                 and then IR.Def_Kind = A_Variant_Part
                               then
@@ -8858,115 +8522,13 @@ package body A95_Sem.Exprs is
                           and then Get_Node (Obj_C).Constraint_Kind = A_Discriminant_Constraint
                           and then Get_Node (Desig_C).Constraint_Kind = A_Discriminant_Constraint
                         then
-                           declare
-                              Comps : Comp_Vecs.Vector;
-                              Discs : Comp_Vecs.Vector;
-                           begin
-                              Collect_Record_Components (S, Desig, Nil_Node_Id, False, Comps);
-                              for C of Comps loop
-                                 if C.Is_Discrim then
-                                    Discs.Append (C);
-                                 end if;
-                              end loop;
-                              if not Discs.Is_Empty then
-                                 declare
-                                    Num_D : constant Positive := Positive (Discs.Length);
-                                    type SV_Arr is array (1 .. Num_D) of Static_Val;
-                                    type Bool_Arr is array (1 .. Num_D) of Boolean;
-
-                                    procedure Extract_Disc_SVs
-                                      (Constr : Node_Id;
-                                       Vals   : out SV_Arr;
-                                       Set_F  : out Bool_Arr;
-                                       All_Ok : out Boolean)
-                                    is
-                                       Empty_SV : Static_Val;
-                                       CL       : constant List_Slice := Get_Node (Constr).L1;
-                                       Pos_Idx  : Natural := 0;
-                                    begin
-                                       Vals   := (others => Empty_SV);
-                                       Set_F  := (others => False);
-                                       All_Ok := True;
-                                       for I in 1 .. List_Length (CL) loop
-                                          declare
-                                             A_Id  : constant Node_Id  := List_Item (CL, I);
-                                             AR    : constant Node_Rec := Get_Node (A_Id);
-                                             Val_N : constant Node_Id  :=
-                                               (if AR.Elem_Kind = An_Association then AR.C2 else A_Id);
-                                             SV    : Static_Val;
-                                          begin
-                                             if not Node_Valid (Val_N) then
-                                                All_Ok := False;
-                                                return;
-                                             end if;
-                                             SV := Eval_Static (S, Val_N);
-                                             if SV.Kind = SV_None then
-                                                All_Ok := False;
-                                                return;
-                                             end if;
-                                             if AR.Elem_Kind /= An_Association
-                                               or else List_Length (AR.L1) = 0
-                                             then
-                                                Pos_Idx := Pos_Idx + 1;
-                                                if Pos_Idx > Num_D then
-                                                   All_Ok := False;
-                                                   return;
-                                                end if;
-                                                Vals (Pos_Idx)  := SV;
-                                                Set_F (Pos_Idx) := True;
-                                             else
-                                                for J in 1 .. List_Length (AR.L1) loop
-                                                   declare
-                                                      Sel_Low : constant Name_Id :=
-                                                        Lower_Name (List_Item (AR.L1, J));
-                                                      Found   : Boolean := False;
-                                                   begin
-                                                      for K in 1 .. Num_D loop
-                                                         if Discs.Element (K).Name_Lower = Sel_Low then
-                                                            Vals (K)  := SV;
-                                                            Set_F (K) := True;
-                                                            Found     := True;
-                                                            exit;
-                                                         end if;
-                                                      end loop;
-                                                      if not Found then
-                                                         All_Ok := False;
-                                                         return;
-                                                      end if;
-                                                   end;
-                                                end loop;
-                                             end if;
-                                          end;
-                                       end loop;
-                                    end Extract_Disc_SVs;
-
-                                    V1, V2   : SV_Arr;
-                                    F1, F2   : Bool_Arr;
-                                    Ok1, Ok2 : Boolean;
-                                    Match    : Boolean := True;
-                                 begin
-                                    Extract_Disc_SVs (Obj_C, V1, F1, Ok1);
-                                    Extract_Disc_SVs (Desig_C, V2, F2, Ok2);
-                                    if not (Ok1 and then Ok2) then
-                                       Match := False;
-                                    else
-                                       for K in 1 .. Num_D loop
-                                          if not (F1 (K) and then F2 (K))
-                                            or else not Static_Vals_Equal (V1 (K), V2 (K))
-                                          then
-                                             Match := False;
-                                             exit;
-                                          end if;
-                                       end loop;
-                                    end if;
-                                    if not Match then
-                                       Sem_Error
-                                         (S, Rec.C1,
-                                          "prefix discriminant constraint does not statically match designated subtype (RM 3.10.2(27))");
-                                    end if;
-                                 end;
-                              end if;
-                           end;
+                           if not Discriminant_Constraints_Statically_Match_Eval
+                             (S, Desig, Obj_C, Desig_C)
+                           then
+                              Sem_Error
+                                (S, Rec.C1,
+                                 "prefix discriminant constraint does not statically match designated subtype (RM 3.10.2(27))");
+                           end if;
                         end if;
                      end if;
                   end;
@@ -8980,7 +8542,8 @@ package body A95_Sem.Exprs is
                Skip_Static_Acc : Boolean :=
                  Is_Unchk
                  or else Is_Synthetic_Anon_Access (S, Acc_T)
-                 or else S.In_Generic_Body;
+                 or else S.In_Generic_Body
+                 or else S.In_Inst_Body;
             begin
                if not Skip_Static_Acc and then Rec.Is_Part_Of_Instance then
                   -- Inside an instance body, accessibility checks are dynamic (RM 12.3(11), 3.10.2(29))
@@ -9237,6 +8800,16 @@ package body A95_Sem.Exprs is
                         "protected subprogram cannot be used with non-protected access-to-subprogram type (RM 3.10.2(32))");
                   end if;
 
+                  -- RM 13.14(4): Evaluating P'Access freezes the denoted subprogram P
+                  if Node_Valid (Win_Decl) and then not Get_Node (Win_Decl).Is_Frozen then
+                     declare
+                        WR : Node_Rec := Get_Node (Win_Decl);
+                     begin
+                        WR.Is_Frozen := True;
+                        Set_Node (Win_Decl, WR);
+                     end;
+                  end if;
+
                   -- RM 3.9.3(11): Abstract subprogram cannot be prefix of 'Access
                   if Get_Node (Win_Decl).Is_Abstract
                     or else (Node_Valid (Eff_Subp) and then Get_Node (Eff_Subp).Is_Abstract)
@@ -9246,19 +8819,23 @@ package body A95_Sem.Exprs is
                         "prefix of 'Access cannot denote an abstract subprogram (RM 3.9.3(11))");
                   end if;
 
-                  -- RM 3.10.2(32), 6.3.1(10-12), B.1(29): Intrinsic & calling convention match
-                  if Subp_Conv = Conv_Intrinsic then
-                     Sem_Error
-                       (S, Rec.C1,
-                        "prefix of 'Access cannot denote an intrinsic subprogram (RM 3.10.2(32))");
-                  elsif Subp_Conv /= Acc_Conv then
-                     Sem_Error
-                       (S, Rec.C1,
-                        "calling convention of subprogram does not match access-to-subprogram type (RM 3.10.2(32), B.1(29))");
+                  -- RM 3.10.2(32), 6.3.1(10-12), B.1(29), 12.3(11): Intrinsic & calling
+                  -- convention match (not rechecked inside generic instance bodies).
+                  if not S.In_Inst_Body then
+                     if Subp_Conv = Conv_Intrinsic then
+                        Sem_Error
+                          (S, Rec.C1,
+                           "prefix of 'Access cannot denote an intrinsic subprogram (RM 3.10.2(32))");
+                     elsif Subp_Conv /= Acc_Conv then
+                        Sem_Error
+                          (S, Rec.C1,
+                           "calling convention of subprogram does not match access-to-subprogram type (RM 3.10.2(32), B.1(29))");
+                     end if;
                   end if;
 
-                  -- Static accessibility check RM 3.10.2(14, 32) & RM 8.5.4(9):
-                  if not Is_Unchk then
+                  -- Static accessibility check RM 3.10.2(14, 32), 8.5.4(9), 12.3(11):
+                  -- Checked in generic bodies (RM 3.10.2(32)), suppressed in instance bodies (RM 12.3(11)).
+                  if not Is_Unchk and then not S.In_Inst_Body then
                      declare
                         Subp_Lvl : Natural;
                         Acc_Lvl  : constant Natural := Accessibility_Level (Acc_T);
@@ -10744,13 +10321,11 @@ package body A95_Sem.Exprs is
                   begin
                      if Node_Valid (X_T) and then Node_Valid (Target_T) then
                         if Is_Tagged (X_T) and then Is_Tagged (Target_T) then
-                           -- RM 4.5.2(2): tagged membership allows class-wide <-> descendant
-                           if not Is_Ancestor_Of
-                                (Specific_Type_Of (X_T), Specific_Type_Of (Target_T))
-                             and then not Is_Ancestor_Of
-                                (Specific_Type_Of (Target_T), Specific_Type_Of (X_T))
+                           -- RM 4.5.2(2), 3.4.1(9): operand type must cover or be covered by tested type
+                           if not Types_Match (S, X_T, Target_T)
+                             and then not Types_Match (S, Target_T, X_T)
                            then
-                              Sem_Error (S, Expr, "unrelated tagged types in membership test");
+                              Sem_Error (S, Expr, "incompatible tagged types in membership test");
                            end if;
                         elsif not Types_Match (S, X_T, Target_T) then
                            Sem_Error (S, Expr, "membership test operand and subtype do not match");
@@ -10814,6 +10389,7 @@ package body A95_Sem.Exprs is
                     and then Get_Node (Get_Node (Rec.C1).C2).Constraint_Kind =
                       A_Discriminant_Constraint
                     and then not S.In_Generic_Body
+                    and then not S.In_Inst_Body
                   then
                      declare
                         DC_List  : constant List_Slice := Get_Node (Get_Node (Rec.C1).C2).L1;
@@ -12320,8 +11896,9 @@ package body A95_Sem.Exprs is
                                           Sm := FSI.Delta_Val;
                                        end if;
                                        if Sm > Real_Zero then
+                                          -- RM 4.9(38): S'Machine_Rounds is False for fixed-point -> truncate
                                           Val := Make_SV_Real
-                                            (From_Big_Int (Round_To_Int (Val.Real_Val / Sm)) * Sm);
+                                            (From_Big_Int (Trunc_To_Int (Val.Real_Val / Sm)) * Sm);
                                        end if;
                                     end;
                                  end if;
@@ -12372,8 +11949,9 @@ package body A95_Sem.Exprs is
                                              Sm := FSI.Delta_Val;
                                           end if;
                                           if Sm > Real_Zero then
+                                             -- RM 4.9(38): S'Machine_Rounds is False for fixed-point -> truncate
                                              Val := Make_SV_Real
-                                               (From_Big_Int (Round_To_Int (Val.Real_Val / Sm)) * Sm);
+                                               (From_Big_Int (Trunc_To_Int (Val.Real_Val / Sm)) * Sm);
                                           end if;
                                        end;
                                     end if;
@@ -12779,9 +12357,33 @@ package body A95_Sem.Exprs is
                                           if RT = S.Std.Character_Decl
                                             or else RT = S.Std.Wide_Char_Decl
                                           then
-                                             -- Non-graphic ASCII names can be up to 3 chars ("NUL", etc.)
-                                             -- and graphic chars "'X'" are 3 chars.
-                                             Max_W := 3;
+                                             -- Exact RM 3.5(39), A.1(35) image lengths matching
+                                             -- A95_CG_Expr.Attrs & Ada95_RT_Core.Img_Char.
+                                             declare
+                                                Lo_P : constant Integer_64 := Info.Static_Lo.Enum_Pos;
+                                                Hi_P : constant Integer_64 := Info.Static_Hi.Enum_Pos;
+                                                function Char_Img_Width (P : Integer_64) return Integer_64 is
+                                                begin
+                                                   case P is
+                                                      when 128 | 129 | 132 | 153 =>
+                                                         return 12; -- RESERVED_128/129/132/153
+                                                      when 8 .. 15 | 25 | 28 .. 31 | 141 | 149 | 156 | 158 =>
+                                                         return 2; -- BS..SI, EM, FS..US, RI, MW, ST, PM
+                                                      when others =>
+                                                         return 3; -- 3-char control or graphic 'c'
+                                                   end case;
+                                                end Char_Img_Width;
+                                             begin
+                                                for P in Integer_64'Max (0, Lo_P) .. Integer_64'Min (255, Hi_P) loop
+                                                   Max_W := Integer_64'Max (Max_W, Char_Img_Width (P));
+                                                end loop;
+                                                if Hi_P >= 256 and then Lo_P <= 65533 then
+                                                   Max_W := Integer_64'Max (Max_W, 3);
+                                                end if;
+                                                if Hi_P >= 65534 then
+                                                   Max_W := Integer_64'Max (Max_W, 4); -- FFFE, FFFF
+                                                end if;
+                                             end;
                                           elsif Node_Valid (RTD)
                                             and then Get_Node (RTD).Type_Kind =
                                               An_Enumeration_Type_Definition
@@ -12885,6 +12487,21 @@ package body A95_Sem.Exprs is
                           (if Node_Valid (Sub_T)
                            then Get_Modulus_If_Modular (S, Sub_T, Has_M)
                            else Zero);
+
+                        procedure Report_Static_Base_Range_Err (Msg : String) is
+                        begin
+                           if In_Unevaluated_Short_Circuit = 0
+                             and then not S.In_Inst_Body
+                             and then Node_Valid (Sub_T)
+                             and then Is_Static_Subtype_In_View (S, Sub_T)
+                             and then not (Get_Node (Sub_T).Is_Part_Of_Instance
+                                           and then Node_Valid (Get_Node (Sub_T).Sem_Inst_From)
+                                           and then Get_Node (Get_Node (Sub_T).Sem_Inst_From).Decl_Kind =
+                                             A_Formal_Type_Declaration)
+                           then
+                              Sem_Error (S, Expr, Msg);
+                           end if;
+                        end Report_Static_Base_Range_Err;
                      begin
                         if AK = A_Pos_Attribute then
                            if A1.Kind = SV_Enum then
@@ -12893,33 +12510,44 @@ package body A95_Sem.Exprs is
                               Val := A1;
                            end if;
                         elsif AK = A_Val_Attribute and then A1.Kind = SV_Int then
-                           if Node_Valid (Sub_T) and then Is_Enumeration (Sub_T)
-                             and then Fits_I64 (A1.Int_Val)
-                           then
-                              declare
-                                 Pos : constant Integer_64 := To_I64 (A1.Int_Val);
-                                 RT  : constant Node_Id := Root_Type_Decl (Sub_T);
-                                 BT  : constant Node_Id := (if Node_Valid (RT) then RT else Sub_T);
-                              begin
-                                 if not Has_Sem (BT) or else not Get_Sem (S, BT).Has_Static_Lo then
-                                    Compute_Static_Bounds (S, BT);
-                                 end if;
+                           if Node_Valid (Sub_T) and then Is_Enumeration (Sub_T) then
+                              if not Fits_I64 (A1.Int_Val) then
+                                 Report_Static_Base_Range_Err
+                                   ("static 'Val argument outside enumeration base range (RM 4.9(35))");
+                              else
                                  declare
-                                    BI : constant Sem_Info_Rec := Get_Sem (S, BT);
+                                    Pos : constant Integer_64 := To_I64 (A1.Int_Val);
+                                    RT  : constant Node_Id := Root_Type_Decl (Sub_T);
+                                    BT  : constant Node_Id := (if Node_Valid (RT) then RT else Sub_T);
                                  begin
-                                    if BI.Has_Static_Lo and then BI.Has_Static_Hi
-                                      and then BI.Static_Lo.Kind = SV_Enum
-                                      and then BI.Static_Hi.Kind = SV_Enum
-                                      and then Pos >= BI.Static_Lo.Enum_Pos
-                                      and then Pos <= BI.Static_Hi.Enum_Pos
-                                    then
-                                       Val := Make_SV_Enum (Pos);
+                                    if not Has_Sem (BT) or else not Get_Sem (S, BT).Has_Static_Lo then
+                                       Compute_Static_Bounds (S, BT);
                                     end if;
+                                    declare
+                                       BI : constant Sem_Info_Rec := Get_Sem (S, BT);
+                                    begin
+                                       if BI.Has_Static_Lo and then BI.Has_Static_Hi
+                                         and then BI.Static_Lo.Kind = SV_Enum
+                                         and then BI.Static_Hi.Kind = SV_Enum
+                                       then
+                                          if Pos >= BI.Static_Lo.Enum_Pos
+                                            and then Pos <= BI.Static_Hi.Enum_Pos
+                                          then
+                                             Val := Make_SV_Enum (Pos);
+                                          else
+                                             Report_Static_Base_Range_Err
+                                               ("static 'Val argument outside enumeration base range (RM 4.9(35))");
+                                          end if;
+                                       end if;
+                                    end;
                                  end;
-                              end;
+                              end if;
                            elsif Node_Valid (Sub_T) and then Has_M then
                               if A1.Int_Val >= Zero and then A1.Int_Val < M then
                                  Val := A1;
+                              else
+                                 Report_Static_Base_Range_Err
+                                   ("static 'Val argument outside modular base range (RM 4.9(35))");
                               end if;
                            elsif Node_Valid (Sub_T) and then Is_Signed_Integer (Sub_T) then
                               declare
@@ -12928,105 +12556,85 @@ package body A95_Sem.Exprs is
                                  Signed_Int_Base_Bounds (S, Sub_T, BLo, BHi);
                                  if A1.Int_Val >= BLo and then A1.Int_Val <= BHi then
                                     Val := A1;
+                                 else
+                                    Report_Static_Base_Range_Err
+                                      ("static 'Val argument outside integer base range (RM 4.9(35))");
                                  end if;
                               end;
                            end if;
-                        elsif AK = A_Succ_Attribute then
-                           if A1.Kind = SV_Int then
-                              if Has_M then
-                                 Val := Make_SV_Int (Apply_Mod (A1.Int_Val + One, M, True));
-                              elsif Node_Valid (Sub_T) and then Is_Signed_Integer (Sub_T) then
+                        elsif AK in A_Succ_Attribute | A_Pred_Attribute then
+                           declare
+                              Step_I : constant Integer_64 :=
+                                (if AK = A_Succ_Attribute then 1 else -1);
+                              Step_B : constant Big_Int :=
+                                (if AK = A_Succ_Attribute then One else -One);
+                           begin
+                              if A1.Kind = SV_Int then
+                                 if Has_M then
+                                    Val := Make_SV_Int (Apply_Mod (A1.Int_Val + Step_B, M, True));
+                                 elsif Node_Valid (Sub_T) and then Is_Signed_Integer (Sub_T) then
+                                    declare
+                                       BLo, BHi : Big_Int;
+                                       NV       : constant Big_Int := A1.Int_Val + Step_B;
+                                    begin
+                                       Signed_Int_Base_Bounds (S, Sub_T, BLo, BHi);
+                                       if NV >= BLo and then NV <= BHi then
+                                          Val := Make_SV_Int (NV);
+                                       else
+                                          Report_Static_Base_Range_Err
+                                            ("static 'Succ/'Pred result outside integer base range (RM 4.9(35))");
+                                       end if;
+                                    end;
+                                 else
+                                    Val := Make_SV_Int (A1.Int_Val + Step_B);
+                                 end if;
+                              elsif A1.Kind = SV_Enum and then Node_Valid (Sub_T) then
                                  declare
-                                    BLo, BHi : Big_Int;
-                                    NV       : constant Big_Int := A1.Int_Val + One;
+                                    NPos : constant Integer_64 := A1.Enum_Pos + Step_I;
+                                    RT   : constant Node_Id := Root_Type_Decl (Sub_T);
+                                    BT   : constant Node_Id := (if Node_Valid (RT) then RT else Sub_T);
                                  begin
-                                    Signed_Int_Base_Bounds (S, Sub_T, BLo, BHi);
-                                    if NV >= BLo and then NV <= BHi then
-                                       Val := Make_SV_Int (NV);
+                                    if not Has_Sem (BT) or else not Get_Sem (S, BT).Has_Static_Lo then
+                                       Compute_Static_Bounds (S, BT);
                                     end if;
+                                    declare
+                                       BI : constant Sem_Info_Rec := Get_Sem (S, BT);
+                                    begin
+                                       if BI.Has_Static_Lo and then BI.Has_Static_Hi
+                                         and then BI.Static_Lo.Kind = SV_Enum
+                                         and then BI.Static_Hi.Kind = SV_Enum
+                                       then
+                                          if NPos >= BI.Static_Lo.Enum_Pos
+                                            and then NPos <= BI.Static_Hi.Enum_Pos
+                                          then
+                                             Val := Make_SV_Enum (NPos);
+                                          else
+                                             Report_Static_Base_Range_Err
+                                               ("static 'Succ/'Pred result outside enumeration base range (RM 4.9(35))");
+                                          end if;
+                                       end if;
+                                    end;
                                  end;
-                              else
-                                 Val := Make_SV_Int (A1.Int_Val + One);
                               end if;
-                           elsif A1.Kind = SV_Enum and then Node_Valid (Sub_T) then
-                              declare
-                                 NPos : constant Integer_64 := A1.Enum_Pos + 1;
-                                 RT   : constant Node_Id := Root_Type_Decl (Sub_T);
-                                 BT   : constant Node_Id := (if Node_Valid (RT) then RT else Sub_T);
-                              begin
-                                 if not Has_Sem (BT) or else not Get_Sem (S, BT).Has_Static_Lo then
-                                    Compute_Static_Bounds (S, BT);
-                                 end if;
-                                 declare
-                                    BI : constant Sem_Info_Rec := Get_Sem (S, BT);
-                                 begin
-                                    if BI.Has_Static_Lo and then BI.Has_Static_Hi
-                                      and then BI.Static_Lo.Kind = SV_Enum
-                                      and then BI.Static_Hi.Kind = SV_Enum
-                                      and then NPos >= BI.Static_Lo.Enum_Pos
-                                      and then NPos <= BI.Static_Hi.Enum_Pos
-                                    then
-                                       Val := Make_SV_Enum (NPos);
-                                    end if;
-                                 end;
-                              end;
-                           end if;
-                        elsif AK = A_Pred_Attribute then
-                           if A1.Kind = SV_Int then
-                              if Has_M then
-                                 Val := Make_SV_Int (Apply_Mod (A1.Int_Val - One, M, True));
-                              elsif Node_Valid (Sub_T) and then Is_Signed_Integer (Sub_T) then
-                                 declare
-                                    BLo, BHi : Big_Int;
-                                    NV       : constant Big_Int := A1.Int_Val - One;
-                                 begin
-                                    Signed_Int_Base_Bounds (S, Sub_T, BLo, BHi);
-                                    if NV >= BLo and then NV <= BHi then
-                                       Val := Make_SV_Int (NV);
-                                    end if;
-                                 end;
-                              else
-                                 Val := Make_SV_Int (A1.Int_Val - One);
+                           end;
+                        elsif AK in A_Min_Attribute | A_Max_Attribute then
+                           declare
+                              Want_Min : constant Boolean := (AK = A_Min_Attribute);
+                           begin
+                              if A1.Kind = SV_Int and then A2.Kind = SV_Int then
+                                 Val := (if (if Want_Min then A1.Int_Val <= A2.Int_Val
+                                             else A1.Int_Val >= A2.Int_Val)
+                                         then A1 else A2);
+                              elsif A1.Kind = SV_Real and then A2.Kind = SV_Real then
+                                 Val := (if (if Want_Min then A1.Real_Val <= A2.Real_Val
+                                             else A1.Real_Val >= A2.Real_Val)
+                                         then A1 else A2);
+                              elsif A1.Kind = SV_Enum and then A2.Kind = SV_Enum then
+                                 Val := (if (if Want_Min then A1.Enum_Pos <= A2.Enum_Pos
+                                             else A1.Enum_Pos >= A2.Enum_Pos)
+                                         then A1 else A2);
                               end if;
-                           elsif A1.Kind = SV_Enum and then Node_Valid (Sub_T) then
-                              declare
-                                 NPos : constant Integer_64 := A1.Enum_Pos - 1;
-                                 RT   : constant Node_Id := Root_Type_Decl (Sub_T);
-                                 BT   : constant Node_Id := (if Node_Valid (RT) then RT else Sub_T);
-                              begin
-                                 if not Has_Sem (BT) or else not Get_Sem (S, BT).Has_Static_Lo then
-                                    Compute_Static_Bounds (S, BT);
-                                 end if;
-                                 declare
-                                    BI : constant Sem_Info_Rec := Get_Sem (S, BT);
-                                 begin
-                                    if BI.Has_Static_Lo and then BI.Has_Static_Hi
-                                      and then BI.Static_Lo.Kind = SV_Enum
-                                      and then BI.Static_Hi.Kind = SV_Enum
-                                      and then NPos >= BI.Static_Lo.Enum_Pos
-                                      and then NPos <= BI.Static_Hi.Enum_Pos
-                                    then
-                                       Val := Make_SV_Enum (NPos);
-                                    end if;
-                                 end;
-                              end;
-                           end if;
-                        elsif AK = A_Min_Attribute then
-                           if A1.Kind = SV_Int and then A2.Kind = SV_Int then
-                              Val := (if A1.Int_Val <= A2.Int_Val then A1 else A2);
-                           elsif A1.Kind = SV_Real and then A2.Kind = SV_Real then
-                              Val := (if A1.Real_Val <= A2.Real_Val then A1 else A2);
-                           elsif A1.Kind = SV_Enum and then A2.Kind = SV_Enum then
-                              Val := (if A1.Enum_Pos <= A2.Enum_Pos then A1 else A2);
-                           end if;
-                        elsif AK = A_Max_Attribute then
-                           if A1.Kind = SV_Int and then A2.Kind = SV_Int then
-                              Val := (if A1.Int_Val >= A2.Int_Val then A1 else A2);
-                           elsif A1.Kind = SV_Real and then A2.Kind = SV_Real then
-                              Val := (if A1.Real_Val >= A2.Real_Val then A1 else A2);
-                           elsif A1.Kind = SV_Enum and then A2.Kind = SV_Enum then
-                              Val := (if A1.Enum_Pos >= A2.Enum_Pos then A1 else A2);
-                           end if;
+                           end;
                         elsif (AK = A_Modulus_Attribute
                                or else (Node_Valid (PR.C2)
                                         and then To_Lower (Name_Text (Get_Node (PR.C2).Name)) = "mod"))
@@ -13077,13 +12685,6 @@ package body A95_Sem.Exprs is
                               end if;
                            end;
                         end loop;
-                        if not Is_Predef
-                          and then Node_Valid (Eff_Decl)
-                          and then Get_Node (Eff_Decl).Is_Predefined
-                        then
-                           Is_Predef := True;
-                           Op_K      := Op_Kind_From_Node (First_Def_Name (Eff_Decl));
-                        end if;
 
                         if Is_Predef then
                            declare
@@ -13125,12 +12726,24 @@ package body A95_Sem.Exprs is
 
                         elsif Num_A = 2 then
                            declare
-                              V1 : constant Static_Val :=
-                                Eval_Static_Inner
-                                  (S, Get_Node (List_Item (R.L1, 1)).C2, Depth + 1);
-                              V2 : constant Static_Val :=
-                                Eval_Static_Inner
-                                  (S, Get_Node (List_Item (R.L1, 2)).C2, Depth + 1);
+                              A1_E : constant Node_Id := Get_Node (List_Item (R.L1, 1)).C2;
+                              A2_E : constant Node_Id := Get_Node (List_Item (R.L1, 2)).C2;
+                              V1   : constant Static_Val :=
+                                Eval_Static_Inner (S, A1_E, Depth + 1);
+                              V2   : constant Static_Val :=
+                                Eval_Static_Inner (S, A2_E, Depth + 1);
+
+                              function Is_Std_Char_Array (T : Node_Id) return Boolean is
+                                 Comp_T : Node_Id;
+                              begin
+                                 if not Node_Valid (T) or else not Is_Array (T) then
+                                    return False;
+                                 end if;
+                                 Comp_T := Array_Component_Type (T);
+                                 return Node_Valid (Comp_T)
+                                   and then Root_Type_Decl (Base_Type_Decl (Comp_T)) =
+                                     S.Std.Character_Decl;
+                              end Is_Std_Char_Array;
                            begin
                               case Op_K is
                                  when A_Plus_Operator =>
@@ -13321,153 +12934,120 @@ package body A95_Sem.Exprs is
                                  =>
                                     declare
                                        Known : Boolean := False;
+                                       Cmp   : Integer := 0;
                                        Res   : Boolean := False;
                                     begin
                                        if V1.Kind = SV_Int and then V2.Kind = SV_Int then
                                           Known := True;
-                                          case Op_K is
-                                             when An_Equal_Operator =>
-                                                Res := V1.Int_Val = V2.Int_Val;
-                                             when A_Not_Equal_Operator =>
-                                                Res := V1.Int_Val /= V2.Int_Val;
-                                             when A_Less_Than_Operator =>
-                                                Res := V1.Int_Val < V2.Int_Val;
-                                             when A_Less_Than_Or_Equal_Operator =>
-                                                Res := V1.Int_Val <= V2.Int_Val;
-                                             when A_Greater_Than_Operator =>
-                                                Res := V1.Int_Val > V2.Int_Val;
-                                             when A_Greater_Than_Or_Equal_Operator =>
-                                                Res := V1.Int_Val >= V2.Int_Val;
-                                             when others =>
-                                                Known := False;
-                                          end case;
+                                          Cmp   := (if V1.Int_Val < V2.Int_Val then -1
+                                                    elsif V1.Int_Val > V2.Int_Val then 1
+                                                    else 0);
                                        elsif V1.Kind = SV_Real and then V2.Kind = SV_Real then
+                                          -- RM 4.9(38), 12.3(11): Static real comparisons are exact,
+                                          -- except inside a generic instance where comparisons on a
+                                          -- formal fixed-point type (e.g. T'Delta /= D) are dynamic in
+                                          -- the template and must convert universal_real to T'Small at
+                                          -- run time.
                                           declare
-                                             R1    : Univ_Real := V1.Real_Val;
-                                             R2    : Univ_Real := V2.Real_Val;
-                                             A1_E  : constant Node_Id :=
-                                               Get_Node (List_Item (R.L1, 1)).C2;
-                                             A2_E  : constant Node_Id :=
-                                               Get_Node (List_Item (R.L1, 2)).C2;
-                                             Fix_T : Node_Id := Nil_Node_Id;
+                                             Inst_Fix : constant Boolean :=
+                                               (S.In_Inst_Body or else R.Is_Part_Of_Instance)
+                                               and then ((Node_Valid (A1_E)
+                                                          and then Node_Valid (Get_Node (A1_E).Sem_Type)
+                                                          and then Is_Fixed_Point (Get_Node (A1_E).Sem_Type)
+                                                          and then not Is_Universal_Real (S, Get_Node (A1_E).Sem_Type))
+                                                         or else (Node_Valid (A2_E)
+                                                                  and then Node_Valid (Get_Node (A2_E).Sem_Type)
+                                                                  and then Is_Fixed_Point (Get_Node (A2_E).Sem_Type)
+                                                                  and then not Is_Universal_Real (S, Get_Node (A2_E).Sem_Type)));
                                           begin
-                                             if Node_Valid (A1_E)
-                                               and then Node_Valid (Get_Node (A1_E).Sem_Type)
-                                               and then Is_Fixed_Point (Get_Node (A1_E).Sem_Type)
-                                               and then not Is_Universal_Real (S, Get_Node (A1_E).Sem_Type)
-                                               and then not Is_Formal_Or_Formal_Derived (Get_Node (A1_E).Sem_Type)
-                                             then
-                                                Fix_T := Get_Node (A1_E).Sem_Type;
-                                             elsif Node_Valid (A2_E)
-                                               and then Node_Valid (Get_Node (A2_E).Sem_Type)
-                                               and then Is_Fixed_Point (Get_Node (A2_E).Sem_Type)
-                                               and then not Is_Universal_Real (S, Get_Node (A2_E).Sem_Type)
-                                               and then not Is_Formal_Or_Formal_Derived (Get_Node (A2_E).Sem_Type)
-                                             then
-                                                Fix_T := Get_Node (A2_E).Sem_Type;
+                                             if not Inst_Fix then
+                                                Known := True;
+                                                Cmp   := (if V1.Real_Val < V2.Real_Val then -1
+                                                          elsif V1.Real_Val > V2.Real_Val then 1
+                                                          else 0);
                                              end if;
-                                             if Node_Valid (Fix_T) then
-                                                declare
-                                                   FSI : constant Sem_Info_Rec :=
-                                                     Find_Real_Sem_Info (S, Fix_T);
-                                                   Sm  : Univ_Real := Real_Zero;
-                                                begin
-                                                   if Base_Type_Decl (Fix_T) = S.Std.Duration_Decl then
-                                                      Sm := Make_Real (One, From_I64 (1_000_000_000));
-                                                   elsif FSI.Has_Small and then FSI.Small_Val > Real_Zero then
-                                                      Sm := FSI.Small_Val;
-                                                   elsif FSI.Has_Delta and then FSI.Delta_Val > Real_Zero then
-                                                      Sm := FSI.Delta_Val;
-                                                   end if;
-                                                   if Sm > Real_Zero then
-                                                      R1 := From_Big_Int (Round_To_Int (R1 / Sm)) * Sm;
-                                                      R2 := From_Big_Int (Round_To_Int (R2 / Sm)) * Sm;
-                                                   end if;
-                                                end;
-                                             end if;
-                                             Known := True;
-                                             case Op_K is
-                                                when An_Equal_Operator =>
-                                                   Res := R1 = R2;
-                                                when A_Not_Equal_Operator =>
-                                                   Res := R1 /= R2;
-                                                when A_Less_Than_Operator =>
-                                                   Res := R1 < R2;
-                                                when A_Less_Than_Or_Equal_Operator =>
-                                                   Res := R1 <= R2;
-                                                when A_Greater_Than_Operator =>
-                                                   Res := R1 > R2;
-                                                when A_Greater_Than_Or_Equal_Operator =>
-                                                   Res := R1 >= R2;
-                                                when others =>
-                                                   Known := False;
-                                             end case;
                                           end;
                                        elsif V1.Kind = SV_Enum and then V2.Kind = SV_Enum then
                                           Known := True;
-                                          case Op_K is
-                                             when An_Equal_Operator =>
-                                                Res := V1.Enum_Pos = V2.Enum_Pos;
-                                             when A_Not_Equal_Operator =>
-                                                Res := V1.Enum_Pos /= V2.Enum_Pos;
-                                             when A_Less_Than_Operator =>
-                                                Res := V1.Enum_Pos < V2.Enum_Pos;
-                                             when A_Less_Than_Or_Equal_Operator =>
-                                                Res := V1.Enum_Pos <= V2.Enum_Pos;
-                                             when A_Greater_Than_Operator =>
-                                                Res := V1.Enum_Pos > V2.Enum_Pos;
-                                             when A_Greater_Than_Or_Equal_Operator =>
-                                                Res := V1.Enum_Pos >= V2.Enum_Pos;
-                                             when others =>
-                                                Known := False;
-                                          end case;
+                                          Cmp   := (if V1.Enum_Pos < V2.Enum_Pos then -1
+                                                    elsif V1.Enum_Pos > V2.Enum_Pos then 1
+                                                    else 0);
                                        elsif V1.Kind = SV_String and then V2.Kind = SV_String then
-                                          Known := True;
                                           declare
-                                             S1 : constant String := To_String (V1.Str_Val);
-                                             S2 : constant String := To_String (V2.Str_Val);
+                                             Op_T : Node_Id :=
+                                               (if Node_Valid (A1_E)
+                                                then Get_Node (A1_E).Sem_Type
+                                                else Nil_Node_Id);
+                                             S1   : constant String := To_String (V1.Str_Val);
+                                             S2   : constant String := To_String (V2.Str_Val);
                                           begin
-                                             case Op_K is
-                                                when An_Equal_Operator => Res := S1 = S2;
-                                                when A_Not_Equal_Operator => Res := S1 /= S2;
-                                                when A_Less_Than_Operator => Res := S1 < S2;
-                                                when A_Less_Than_Or_Equal_Operator => Res := S1 <= S2;
-                                                when A_Greater_Than_Operator => Res := S1 > S2;
-                                                when A_Greater_Than_Or_Equal_Operator => Res := S1 >= S2;
-                                                when others => Known := False;
-                                             end case;
+                                             if not Node_Valid (Op_T) and then Node_Valid (A2_E) then
+                                                Op_T := Get_Node (A2_E).Sem_Type;
+                                             end if;
+                                             -- RM 4.5.2(26): Raw-byte ordering is only valid for
+                                             -- Standard.Character arrays (not custom char enums or Wide_String).
+                                             if Op_K in An_Equal_Operator | A_Not_Equal_Operator
+                                               or else Is_Std_Char_Array (Op_T)
+                                             then
+                                                Known := True;
+                                                Cmp   := (if S1 < S2 then -1
+                                                          elsif S1 > S2 then 1
+                                                          else 0);
+                                             end if;
                                           end;
                                        end if;
                                        if Known then
-                                          Val := Make_SV_Enum (if Res then 1 else 0);
+                                          case Op_K is
+                                             when An_Equal_Operator =>
+                                                Res := Cmp = 0;
+                                             when A_Not_Equal_Operator =>
+                                                Res := Cmp /= 0;
+                                             when A_Less_Than_Operator =>
+                                                Res := Cmp < 0;
+                                             when A_Less_Than_Or_Equal_Operator =>
+                                                Res := Cmp <= 0;
+                                             when A_Greater_Than_Operator =>
+                                                Res := Cmp > 0;
+                                             when A_Greater_Than_Or_Equal_Operator =>
+                                                Res := Cmp >= 0;
+                                             when others =>
+                                                Known := False;
+                                          end case;
+                                          if Known then
+                                             Val := Make_SV_Enum (if Res then 1 else 0);
+                                          end if;
                                        end if;
                                     end;
 
                                  when A_Concatenate_Operator =>
-                                    declare
-                                       S1, S2 : Unbounded_String;
-                                       Ok_C   : Boolean := True;
-                                    begin
-                                       if V1.Kind = SV_String then
-                                          S1 := V1.Str_Val;
-                                       elsif V1.Kind = SV_Enum and then V1.Enum_Pos in 0 .. 255 then
-                                          S1 := To_Unbounded_String
-                                            ((1 => Character'Val (V1.Enum_Pos)));
-                                       else
-                                          Ok_C := False;
-                                       end if;
-                                       if V2.Kind = SV_String then
-                                          S2 := V2.Str_Val;
-                                       elsif V2.Kind = SV_Enum and then V2.Enum_Pos in 0 .. 255 then
-                                          S2 := To_Unbounded_String
-                                            ((1 => Character'Val (V2.Enum_Pos)));
-                                       else
-                                          Ok_C := False;
-                                       end if;
-                                       if Ok_C then
-                                          Val := Make_SV_String (To_String (S1) & To_String (S2));
-                                       end if;
-                                    end;
+                                    -- RM 4.9(18): Raw-byte SV_String folding is only valid for
+                                    -- Standard.Character arrays (not custom char enums or Wide_String).
+                                    if Is_Std_Char_Array (R.Sem_Type) then
+                                       declare
+                                          S1, S2 : Unbounded_String;
+                                          Ok_C   : Boolean := True;
+                                       begin
+                                          if V1.Kind = SV_String then
+                                             S1 := V1.Str_Val;
+                                          elsif V1.Kind = SV_Enum and then V1.Enum_Pos in 0 .. 255 then
+                                             S1 := To_Unbounded_String
+                                               ((1 => Character'Val (V1.Enum_Pos)));
+                                          else
+                                             Ok_C := False;
+                                          end if;
+                                          if V2.Kind = SV_String then
+                                             S2 := V2.Str_Val;
+                                          elsif V2.Kind = SV_Enum and then V2.Enum_Pos in 0 .. 255 then
+                                             S2 := To_Unbounded_String
+                                               ((1 => Character'Val (V2.Enum_Pos)));
+                                          else
+                                             Ok_C := False;
+                                          end if;
+                                          if Ok_C then
+                                             Val := Make_SV_String (To_String (S1) & To_String (S2));
+                                          end if;
+                                       end;
+                                    end if;
 
                                  when others =>
                                     null;

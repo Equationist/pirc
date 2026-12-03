@@ -8,8 +8,7 @@ with Ada.Strings;
 with Ada.Strings.Fixed;
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
 with Interfaces; use Interfaces;
-with Asis; use Asis;
-with Asis.Store; use Asis.Store;
+with Asis.Store; use Asis; use Asis.Store;
 with A95_Sem; use A95_Sem;
 with A95_Sem.Types; use A95_Sem.Types;
 with A95_Univ; use type A95_Univ.Static_Val_Kind;
@@ -221,19 +220,6 @@ package body A95_CG_Stmt is
    procedure Emit_C_Main_Wrapper (Ctx : in out A95_CG_State.Context; Main_Sym : String) is
       Saved : Func_Buffer;
    begin
-      Add_Extern_Func (Ctx.E, "@__pir_rt_early_init",
-        "extern func @__pir_rt_early_init() -> void cc ""c""");
-      Add_Extern_Func (Ctx.E, "@__ada_set_cmd_args",
-        "extern func @__ada_set_cmd_args(%argc: i32, %argv: ptr) -> void cc ""c""");
-      Add_Extern_Func (Ctx.E, "@__ada_cmd_get_exit_status",
-        "extern func @__ada_cmd_get_exit_status() -> i32 cc ""c""");
-      Add_Extern_Func (Ctx.E, "@__ada_unhandled_exception",
-        "extern func @__ada_unhandled_exception(%exn: ptr) -> void cc ""c"" noreturn");
-      Add_Extern_Func (Ctx.E, "@__ada_master_env",
-        "extern func @__ada_master_env() -> ptr cc ""c""");
-      Add_Extern_Func (Ctx.E, "@__ada_master_activate",
-        "extern func @__ada_master_activate(%m: ptr) -> void cc ""c""");
-
       Begin_Func (Ctx.E, Saved, "export func @main(%argc: i32, %argv: ptr) -> i32 cc ""c""");
       Emit_Inst (Ctx.E, "call @__pir_rt_early_init()");
       Emit_Inst (Ctx.E, "call @__ada_set_cmd_args(%argc, %argv)");
@@ -258,10 +244,6 @@ package body A95_CG_Stmt is
       if Sym = Target_Sym then
          return;
       end if;
-      Add_Extern_Func (Ctx.E, "@__ada_master_env",
-        "extern func @__ada_master_env() -> ptr cc ""c""");
-      Add_Extern_Func (Ctx.E, "@__ada_master_activate",
-        "extern func @__ada_master_activate(%m: ptr) -> void cc ""c""");
       Begin_Func (Ctx.E, Saved, "export func " & Sym & "() -> void cc ""c""");
       -- RM 9.2(2), 10.2(25): Activate any deferred library-level tasks before main executes.
       Emit_Inst (Ctx.E, "%envm = call @__ada_master_env() [nounwind]");
@@ -486,7 +468,9 @@ package body A95_CG_Stmt is
                   declare
                      Des_T : constant Node_Id := Designated_Type (D);
                   begin
-                     if Node_Valid (Des_T) and then Type_Has_Controlled_Parts (Ctx, Des_T) then
+                     if Node_Valid (Des_T)
+                       and then (Type_Has_Controlled_Parts (Ctx, Des_T) or else Is_Class_Wide (Des_T))
+                     then
                         declare
                            Col_Fin : Unbounded_String;
                            DN      : constant Node_Id := First_Def_Name (D);
@@ -1383,7 +1367,9 @@ package body A95_CG_Stmt is
                      Des_T : constant Node_Id := Designated_Type (D);
                      ADN   : constant Node_Id := First_Def_Name (D);
                   begin
-                     if Node_Valid (Des_T) and then Type_Has_Controlled_Parts (Ctx, Des_T) then
+                     if Node_Valid (Des_T)
+                       and then (Type_Has_Controlled_Parts (Ctx, Des_T) or else Is_Class_Wide (Des_T))
+                     then
                         Add_Frame_Slot (ADN, D);
                         if Bind_Vars and then not Ctx.Vars.Contains (D) then
                            declare
@@ -1695,7 +1681,7 @@ package body A95_CG_Stmt is
       Pending_Lib_Inst_Init_Sym := Null_Unbounded_String;
       if not SI.Is_Function or else SI.Ret_Composite then
          Ret_Pir := To_Unbounded_String ("void");
-      elsif SI.Ret_Uncon_Arr or else SI.Ret_ClassWide then
+      elsif SI.Ret_Uncon_Arr or else SI.Ret_ClassWide or else SI.Ret_By_Ref then
          Ret_Pir := To_Unbounded_String ("ptr");
       else
          Ret_Pir := Get_Type_Info (Ctx, SI.Ret_Type).Pir_Type;
@@ -1715,11 +1701,12 @@ package body A95_CG_Stmt is
            To_String (Ret_Pir) & " cc " & CC_Str);
       end if;
 
-      Ctx.Cur_Subp_Node := Can_Subp;
-      Ctx.Cur_Is_Func   := SI.Is_Function;
-      Ctx.Cur_Ret_Type  := SI.Ret_Type;
-      Ctx.Cur_Ret_Comp  := SI.Ret_Composite;
-      Ctx.Cur_Ret_Uncon := SI.Ret_Uncon_Arr;
+      Ctx.Cur_Subp_Node  := Can_Subp;
+      Ctx.Cur_Is_Func    := SI.Is_Function;
+      Ctx.Cur_Ret_Type   := SI.Ret_Type;
+      Ctx.Cur_Ret_Comp   := SI.Ret_Composite;
+      Ctx.Cur_Ret_Uncon  := SI.Ret_Uncon_Arr;
+      Ctx.Cur_Ret_By_Ref := SI.Ret_By_Ref;
 
       -- Access-Before-Elaboration check (RM 3.11(14))
       if Ctx.Enable_Checks and then not Is_C and then not Is_Runtime_Unit (Ctx)
@@ -1807,11 +1794,12 @@ package body A95_CG_Stmt is
             Can_Subp       => Can_Subp);
       end;
 
-      -- Prepare static-link capture frame if this subprogram contains nested subprograms/tasks/protected units
-      if not Is_C
-        and then (Decl_List_Has_Nested_Capturers (BRec.L3)
-                  or else Stmts_Have_Nested_Capturers (BRec.L4)
-                  or else Handlers_Have_Nested_Capturers (BRec.L5))
+      -- Prepare static-link capture frame if this subprogram contains nested subprograms/tasks/protected units.
+      -- Note: even C-exported subprograms (which receive no incoming static link) can contain nested
+      -- subprograms that capture their locals/parameters via a local frame with slot 0 = null.
+      if Decl_List_Has_Nested_Capturers (BRec.L3)
+        or else Stmts_Have_Nested_Capturers (BRec.L4)
+        or else Handlers_Have_Nested_Capturers (BRec.L5)
       then
          declare
             Slot_Cnt : Natural := 0;
@@ -2136,10 +2124,6 @@ package body A95_CG_Stmt is
             Fail_V : constant String := Next_Reg (Ctx.E, "cafv");
             Is_F   : constant String := Next_Reg (Ctx.E, "cafb");
          begin
-            Add_Extern_Func (Ctx.E, "@__ada_abort_defer",
-              "extern func @__ada_abort_defer() -> void cc ""c""");
-            Add_Extern_Func (Ctx.E, "@__ada_abort_undefer",
-              "extern func @__ada_abort_undefer() -> void cc ""c""");
             Emit_Entry_Alloca (Ctx.E, Idx_A & " = alloca i64, align 8");
             Emit_Entry_Alloca (Ctx.E, Step_A & " = alloca i64, align 8");
             Emit_Entry_Alloca (Ctx.E, Fail_S & " = alloca i8, align 1");
@@ -3524,96 +3508,6 @@ package body A95_CG_Stmt is
       end if;
    end Emit_Exit_Stmt;
 
-   function Is_Return_By_Ref_Type
-     (Ctx   : in out A95_CG_State.Context;
-      T     : Node_Id;
-      Depth : Natural := 0) return Boolean;
-
-   function Comp_List_Is_Return_By_Ref
-     (Ctx   : in out A95_CG_State.Context;
-      Items : List_Slice;
-      Depth : Natural) return Boolean
-   is
-   begin
-      for I in 1 .. List_Length (Items) loop
-         declare
-            It : constant Node_Id  := List_Item (Items, I);
-            IR : constant Node_Rec := Get_Node (It);
-         begin
-            if IR.Elem_Kind = A_Declaration and then IR.Decl_Kind = A_Component_Declaration then
-               declare
-                  CT : constant Node_Id := Resolve_Type_Mark (IR.C1);
-               begin
-                  if Node_Valid (CT) and then Is_Return_By_Ref_Type (Ctx, CT, Depth + 1) then
-                     return True;
-                  end if;
-               end;
-            elsif IR.Elem_Kind = A_Definition and then IR.Def_Kind = A_Variant_Part then
-               for V in 1 .. List_Length (IR.L1) loop
-                  if Comp_List_Is_Return_By_Ref (Ctx, Get_Node (List_Item (IR.L1, V)).L2, Depth + 1) then
-                     return True;
-                  end if;
-               end loop;
-            end if;
-         end;
-      end loop;
-      return False;
-   end Comp_List_Is_Return_By_Ref;
-
-   function Is_Return_By_Ref_Type
-     (Ctx   : in out A95_CG_State.Context;
-      T     : Node_Id;
-      Depth : Natural := 0) return Boolean
-   is
-      TI     : Type_Info;
-      Full_T : Node_Id;
-   begin
-      if not Node_Valid (T) or else Depth > 16 then
-         return False;
-      end if;
-      TI := Get_Type_Info (Ctx, T);
-      if TI.Kind in TK_Task | TK_Protected then
-         return True;
-      end if;
-      if (TI.Is_Tagged or else Is_Tagged (T)) and then Is_Limited (T) then
-         return True;
-      end if;
-      if TI.Kind in TK_Constrained_Array | TK_Unconstrained_Array then
-         return Node_Valid (TI.Elem_Type) and then Is_Return_By_Ref_Type (Ctx, TI.Elem_Type, Depth + 1);
-      end if;
-      Full_T := Full_Type_Decl (Base_Type_Decl (T));
-      if Node_Valid (Full_T) and then Get_Node (Full_T).Elem_Kind = A_Declaration then
-         declare
-            FR   : constant Node_Rec := Get_Node (Full_T);
-            TDef : constant Node_Id  := FR.C2;
-         begin
-            if Node_Valid (TDef) and then Get_Node (TDef).Def_Kind = A_Type_Definition then
-               declare
-                  TDR : constant Node_Rec := Get_Node (TDef);
-               begin
-                  if TDR.Type_Kind in A_Derived_Type_Definition | A_Derived_Record_Extension_Definition then
-                     declare
-                        Par_T : constant Node_Id := Resolve_Type_Mark (TDR.C1);
-                     begin
-                        if Node_Valid (Par_T) and then Par_T /= Full_T
-                          and then Is_Return_By_Ref_Type (Ctx, Par_T, Depth + 1)
-                        then
-                           return True;
-                        end if;
-                     end;
-                  end if;
-                  if TDR.Type_Kind = A_Record_Type_Definition and then Node_Valid (TDR.C1) then
-                     return Comp_List_Is_Return_By_Ref (Ctx, Get_Node (TDR.C1).L1, Depth + 1);
-                  elsif TDR.Type_Kind = A_Derived_Record_Extension_Definition and then Node_Valid (TDR.C2) then
-                     return Comp_List_Is_Return_By_Ref (Ctx, Get_Node (TDR.C2).L1, Depth + 1);
-                  end if;
-               end;
-            end if;
-         end;
-      end if;
-      return False;
-   end Is_Return_By_Ref_Type;
-
    -- RM 6.5(21): Check if a return-by-reference expression denotes an object view
    -- whose accessibility level is deeper than the master that elaborated Ctx.Cur_Subp_Node.
    function Return_Expr_Deeper_Than_Master
@@ -3829,16 +3723,19 @@ package body A95_CG_Stmt is
               and then Node_Valid (Get_Node (SRec.C1).C1)
               and then Node_Valid (Get_Node (Get_Node (SRec.C1).C1).Sem_Type)
               and then Get_Type_Info (Ctx, Get_Node (Get_Node (SRec.C1).C1).Sem_Type).Kind = TK_Fat_Subp;
-            RV  : constant Expr_Val :=
-              (if Is_Fat_Deref
-               then A95_CG_Expr.Call.Emit_Subp_Call (Ctx, SRec.C1, Is_Func => True)
-               else Emit_Expr (Ctx, SRec.C1, Ctx.Cur_Ret_Type));
             RTI : constant Type_Info := Get_Type_Info (Ctx, Ctx.Cur_Ret_Type);
+            RV  : constant Expr_Val :=
+              (if Is_Fat_Deref then
+                  A95_CG_Expr.Call.Emit_Subp_Call (Ctx, SRec.C1, Is_Func => True)
+               elsif Ctx.Cur_Ret_By_Ref and then RTI.Kind /= TK_Task then
+                  Emit_LValue (Ctx, SRec.C1)
+               else
+                  Emit_Expr (Ctx, SRec.C1, Ctx.Cur_Ret_Type));
          begin
             -- RM 6.5(21): Return-by-reference accessibility check (raises Program_Error)
             if Ctx.Enable_Checks
               and then not Is_Terminated (Ctx.E)
-              and then Is_Return_By_Ref_Type (Ctx, Ctx.Cur_Ret_Type)
+              and then (Ctx.Cur_Ret_By_Ref or else Is_Return_By_Ref_Type (Ctx, Ctx.Cur_Ret_Type))
             then
                if Return_Expr_Deeper_Than_Master (Ctx, SRec.C1) then
                   Emit_Raise_Tag (Ctx, Program_Error_Tag (Ctx));
@@ -3861,6 +3758,55 @@ package body A95_CG_Stmt is
                   end;
                end if;
             end if;
+
+            -- RM 6.5(11-20): Return-by-reference ABI — zero-copy return of live object ptr
+            -- (or live data ptr + bounds in caller descriptor for unconstrained/dynamic RBR arrays).
+            if Ctx.Cur_Ret_By_Ref then
+               if not Ctx.Cur_Ret_Comp then
+                  if RTI.Kind = TK_Constrained_Array and then Ctx.Enable_Checks then
+                     declare
+                        Target_EV : Expr_Val;
+                     begin
+                        Target_EV.Kind     := EK_Addr;
+                        Target_EV.Ada_Type := Ctx.Cur_Ret_Type;
+                        Target_EV.NDims    := RTI.NDims;
+                        A95_CG_Expr.Arrays.Emit_Array_Length_Check (Ctx, Target_EV, RV, RTI.NDims);
+                     end;
+                  end if;
+                  Emit_Copy_Outs (Ctx);
+                  Emit_Unwind_To (Ctx, 0);
+                  Emit_Term (Ctx.E, "ret " & To_String (RV.Reg));
+                  return;
+               else
+                  declare
+                     ND     : constant Natural := Natural'Max (1, (if RV.NDims > 0 then RV.NDims else RTI.NDims));
+                     Firsts : Str_Array;
+                     Lasts  : Str_Array;
+                  begin
+                     if RTI.Kind = TK_Constrained_Array and then Ctx.Enable_Checks then
+                        declare
+                           Target_EV : Expr_Val;
+                        begin
+                           Target_EV.Kind     := EK_Addr;
+                           Target_EV.Reg      := Ctx.Cur_Ret_Ptr;
+                           Target_EV.Ada_Type := Ctx.Cur_Ret_Type;
+                           Target_EV.NDims    := ND;
+                           A95_CG_Expr.Arrays.Emit_Array_Length_Check (Ctx, Target_EV, RV, ND);
+                        end;
+                     end if;
+                     for D in 1 .. ND loop
+                        A95_CG_Expr.Arrays.Get_Array_Dim_Bounds (Ctx, RV, D, Firsts (D), Lasts (D));
+                     end loop;
+                     A95_CG_Expr.Arrays.Emit_Store_Arr_Desc
+                       (Ctx, To_String (Ctx.Cur_Ret_Ptr), To_String (RV.Reg), Firsts, Lasts, ND);
+                     Emit_Copy_Outs (Ctx);
+                     Emit_Unwind_To (Ctx, 0);
+                     Emit_Term (Ctx.E, "ret");
+                     return;
+                  end;
+               end if;
+            end if;
+
             if Ctx.Cur_Ret_Uncon or else RTI.Kind = TK_Unconstrained_Array
               or else (RTI.Kind = TK_Constrained_Array and then RTI.Is_Dynamic)
             then
@@ -3912,19 +3858,7 @@ package body A95_CG_Stmt is
                        (Ctx, To_String (Data_P), To_String (RV.Reg), To_String (Tot_El),
                         RTI.Elem_Type, ESz, EAl, Is_Assign => False);
                   else
-                     declare
-                        Has_B : constant String := Next_Reg (Ctx.E, "rhb");
-                        L_Cp  : constant String := Next_Label (Ctx.E, "rcp");
-                        L_Dn  : constant String := Next_Label (Ctx.E, "rdn");
-                     begin
-                        Emit_Inst (Ctx.E, Has_B & " = cmp_gt_s.i64 " & To_String (Bytes_R) & ", 0");
-                        Emit_Term (Ctx.E, "br " & Has_B & ", " & L_Cp & ", " & L_Dn);
-                        Emit_Label (Ctx.E, L_Cp);
-                        Emit_Inst (Ctx.E, "memcpy " & To_String (Data_P) & ", " & To_String (RV.Reg) &
-                          ", " & To_String (Bytes_R) & ", align " & Img (EAl));
-                        Emit_Term (Ctx.E, "jmp " & L_Dn);
-                        Emit_Label (Ctx.E, L_Dn);
-                     end;
+                     Emit_Guarded_Memcpy (Ctx, To_String (Data_P), To_String (RV.Reg), To_String (Bytes_R), EAl);
                   end if;
                   if Ctx.Cur_Ret_Comp and then Length (Ctx.Cur_Ret_Ptr) > 0 then
                      A95_CG_Expr.Arrays.Emit_Store_Arr_Desc
@@ -3960,11 +3894,10 @@ package body A95_CG_Stmt is
                   Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", To_String (Sz_R) & ", 8", "ptr", Buf_R);
                   Emit_Inst (Ctx.E, "memcpy " & To_String (Buf_R) & ", " & To_String (RV.Reg) &
                     ", " & To_String (Sz_R) & ", align 8");
-                  if RTI.Is_Controlled
-                    or else (Ctx.Sem /= null and then Is_Controlled_Type (Ctx.Sem.all, Ctx.Cur_Ret_Type))
-                  then
-                     A95_CG_Expr.Composite.Emit_Controlled_Adjust (Ctx, To_String (Buf_R), Ctx.Cur_Ret_Type);
-                  end if;
+                  -- RM 7.6(9.1), 7.6.1(16): Deep-adjust class-wide return (handles controlled
+                  -- extensions of non-controlled roots and converts Adjust exceptions to Program_Error).
+                  A95_CG_Expr.Composite.Emit_Deep_Adjust
+                    (Ctx, To_String (Buf_R), Ctx.Cur_Ret_Type, Register_Fin => False);
                   if Ctx.Cur_Ret_Comp and then Length (Ctx.Cur_Ret_Ptr) > 0 then
                      Emit_Inst (Ctx.E, "store.ptr " & To_String (Buf_R) & ", " & To_String (Ctx.Cur_Ret_Ptr) & ", align 8");
                      Emit_Copy_Outs (Ctx);
@@ -5010,6 +4943,27 @@ package body A95_CG_Stmt is
          End_Func (Ctx.E, Saved);
          Restore_Subp_State (Ctx, Snap);
       end Emit_Generic_Body_Elab_Flag;
+
+      procedure Emit_Elab_Guard_Prologue
+        (Guard        : String;
+         Export_Guard : Boolean := False)
+      is
+         GA : constant String := Next_Reg (Ctx.E, "ega");
+         GV : constant String := Next_Reg (Ctx.E, "egv");
+         Dn : constant String := Next_Reg (Ctx.E, "egd");
+      begin
+         Add_Global_Decl
+           (Ctx.E, Guard,
+            (if Export_Guard then "export " else "") & Guard & " = global i8 = 0, align 1");
+         Emit_Inst (Ctx.E, GA & " = addr " & Guard);
+         Emit_Inst (Ctx.E, GV & " = load.i8 " & GA & ", align 1");
+         Emit_Inst (Ctx.E, Dn & " = cmp_ne.i8 " & GV & ", 0");
+         Emit_Term (Ctx.E, "br " & Dn & ", .already, .do_elab");
+         Emit_Label (Ctx.E, ".already");
+         Emit_Term (Ctx.E, "ret");
+         Emit_Label (Ctx.E, ".do_elab");
+         Emit_Inst (Ctx.E, "store.i8 1, " & GA & ", align 1");
+      end Emit_Elab_Guard_Prologue;
    begin
       if not Unit_Valid (U) then
          return;
@@ -5126,24 +5080,9 @@ package body A95_CG_Stmt is
                Saved  : Func_Buffer;
                Snap   : constant Subp_State_Snapshot := Save_Subp_State (Ctx);
             begin
-               Add_Global_Decl (Ctx.E, Guard, Guard & " = global i8 = 0, align 1");
                Reset_Subp_State (Ctx);
                Begin_Func (Ctx.E, Saved, "export func " & ESym & "() -> void cc ""c""");
-
-               declare
-                  GA : constant String := Next_Reg (Ctx.E, "ega");
-                  GV : constant String := Next_Reg (Ctx.E, "egv");
-                  Dn : constant String := Next_Reg (Ctx.E, "egd");
-               begin
-                  Emit_Inst (Ctx.E, GA & " = addr " & Guard);
-                  Emit_Inst (Ctx.E, GV & " = load.i8 " & GA & ", align 1");
-                  Emit_Inst (Ctx.E, Dn & " = cmp_ne.i8 " & GV & ", 0");
-                  Emit_Term (Ctx.E, "br " & Dn & ", .already, .do_elab");
-                  Emit_Label (Ctx.E, ".already");
-                  Emit_Term (Ctx.E, "ret");
-                  Emit_Label (Ctx.E, ".do_elab");
-                  Emit_Inst (Ctx.E, "store.i8 1, " & GA & ", align 1");
-               end;
+               Emit_Elab_Guard_Prologue (Guard, Export_Guard => False);
 
                Reload_Dyn_Sub_Bounds (Ctx, Ctx.Dyn_Sub_Lo, Ctx.Dyn_Sub_Hi);
 
@@ -5188,24 +5127,9 @@ package body A95_CG_Stmt is
                   end if;
                end if;
 
-               Add_Global_Decl (Ctx.E, Guard, "export " & Guard & " = global i8 = 0, align 1");
                Reset_Subp_State (Ctx);
                Begin_Func (Ctx.E, Saved, "export func " & ESym & "() -> void cc ""c""");
-
-               declare
-                  GA : constant String := Next_Reg (Ctx.E, "ega");
-                  GV : constant String := Next_Reg (Ctx.E, "egv");
-                  Dn : constant String := Next_Reg (Ctx.E, "egd");
-               begin
-                  Emit_Inst (Ctx.E, GA & " = addr " & Guard);
-                  Emit_Inst (Ctx.E, GV & " = load.i8 " & GA & ", align 1");
-                  Emit_Inst (Ctx.E, Dn & " = cmp_ne.i8 " & GV & ", 0");
-                  Emit_Term (Ctx.E, "br " & Dn & ", .already, .do_elab");
-                  Emit_Label (Ctx.E, ".already");
-                  Emit_Term (Ctx.E, "ret");
-                  Emit_Label (Ctx.E, ".do_elab");
-                  Emit_Inst (Ctx.E, "store.i8 1, " & GA & ", align 1");
-               end;
+               Emit_Elab_Guard_Prologue (Guard, Export_Guard => True);
 
                Reload_Dyn_Sub_Bounds (Ctx, Ctx.Dyn_Sub_Lo, Ctx.Dyn_Sub_Hi);
 
@@ -5231,8 +5155,6 @@ package body A95_CG_Stmt is
                      L_Skp : constant String := Next_Label (Ctx.E, "lpskp");
                   begin
                      Add_Global_Decl (Ctx.E, Sym, "extern " & Sym & " = global ptr");
-                     Add_Extern_Func (Ctx.E, "@__ada_task_activate",
-                       "extern func @__ada_task_activate(%t: ptr) -> void cc ""c""");
                      Emit_Inst (Ctx.E, GA & " = addr " & Sym);
                      Emit_Inst (Ctx.E, TH & " = load.ptr " & GA & ", align 8");
                      Emit_Inst (Ctx.E, NonN & " = cmp_ne.ptr " & TH & ", null");
@@ -5368,24 +5290,9 @@ package body A95_CG_Stmt is
                Saved : Func_Buffer;
                Snap  : constant Subp_State_Snapshot := Save_Subp_State (Ctx);
             begin
-               Add_Global_Decl (Ctx.E, Guard, Guard & " = global i8 = 0, align 1");
                Reset_Subp_State (Ctx);
                Begin_Func (Ctx.E, Saved, "export func " & ESym & "() -> void cc ""c""");
-
-               declare
-                  GA : constant String := Next_Reg (Ctx.E, "ega");
-                  GV : constant String := Next_Reg (Ctx.E, "egv");
-                  Dn : constant String := Next_Reg (Ctx.E, "egd");
-               begin
-                  Emit_Inst (Ctx.E, GA & " = addr " & Guard);
-                  Emit_Inst (Ctx.E, GV & " = load.i8 " & GA & ", align 1");
-                  Emit_Inst (Ctx.E, Dn & " = cmp_ne.i8 " & GV & ", 0");
-                  Emit_Term (Ctx.E, "br " & Dn & ", .already, .do_elab");
-                  Emit_Label (Ctx.E, ".already");
-                  Emit_Term (Ctx.E, "ret");
-                  Emit_Label (Ctx.E, ".do_elab");
-                  Emit_Inst (Ctx.E, "store.i8 1, " & GA & ", align 1");
-               end;
+               Emit_Elab_Guard_Prologue (Guard, Export_Guard => False);
 
                Reload_Dyn_Sub_Bounds (Ctx, Ctx.Dyn_Sub_Lo, Ctx.Dyn_Sub_Hi);
 
@@ -5428,52 +5335,110 @@ package body A95_CG_Stmt is
             end;
 
          when A_Procedure_Instance | A_Function_Instance =>
-            -- Library generic subprogram instantiation
+            -- RM 12.3(21), 10.2(2): Library generic subprogram instantiation elaboration.
+            -- Export @__ada_elab_spec_<San>() (guarded idempotently) which checks the
+            -- generic body ABE flag and initializes formal objects at library elaboration time.
             declare
                RRec   : constant Node_Rec := Get_Node (Root);
                Body_N : constant Node_Id :=
                  (if Node_Valid (RRec.Sem_Body) then RRec.Sem_Body else RRec.Sem_Decl);
-               Init_S : Unbounded_String := Null_Unbounded_String;
+               ESym   : constant String := "@__ada_elab_spec_" & To_String (San);
+               Guard  : constant String := "@__ada_elabd_spec_" & To_String (San);
+               Saved  : Func_Buffer;
+               Snap   : constant Subp_State_Snapshot := Save_Subp_State (Ctx);
             begin
+               Reset_Subp_State (Ctx);
+               Begin_Func (Ctx.E, Saved, "export func " & ESym & "() -> void cc ""c""");
+               Emit_Elab_Guard_Prologue (Guard, Export_Guard => False);
+               Reload_Dyn_Sub_Bounds (Ctx, Ctx.Dyn_Sub_Lo, Ctx.Dyn_Sub_Hi);
+
+               -- RM 3.11(14), 12.3(18): Check generic body ABE flag
+               if Ctx.Enable_Checks and then not Is_Runtime_Unit (Ctx)
+                 and then not Is_Terminated (Ctx.E) and then Node_Valid (RRec.C1)
+               then
+                  declare
+                     GName    : constant Node_Id := RRec.C1;
+                     Gen_Spec : Node_Id := Get_Node (GName).Sem_Decl;
+                  begin
+                     if not Node_Valid (Gen_Spec) and then Node_Valid (Get_Node (GName).Sem_Def) then
+                        Gen_Spec := Decl_Of_Def_Name (Get_Node (GName).Sem_Def);
+                     elsif not Node_Valid (Gen_Spec)
+                       and then Get_Node (GName).Expr_Kind = A_Selected_Component
+                       and then Node_Valid (Get_Node (GName).C2)
+                     then
+                        Gen_Spec := Get_Node (Get_Node (GName).C2).Sem_Decl;
+                        if not Node_Valid (Gen_Spec)
+                          and then Node_Valid (Get_Node (Get_Node (GName).C2).Sem_Def)
+                        then
+                           Gen_Spec := Decl_Of_Def_Name (Get_Node (Get_Node (GName).C2).Sem_Def);
+                        end if;
+                     end if;
+                     if Node_Valid (Gen_Spec)
+                       and then Get_Node (Gen_Spec).Elem_Kind = A_Declaration
+                       and then Get_Node (Gen_Spec).Decl_Kind in
+                         A_Generic_Procedure_Declaration | A_Generic_Function_Declaration
+                       and then Unit_Valid (Get_Node (Gen_Spec).Unit)
+                       and then (Node_Valid (RRec.Sem_Body)
+                                 or else (Ctx.Sem /= null and then Ctx.Sem.Generic_Bodies.Contains (Gen_Spec))
+                                 or else (Gen_Spec = Get_Unit (Get_Node (Gen_Spec).Unit).Unit_Decl
+                                          and then Unit_Valid (Get_Unit (Get_Node (Gen_Spec).Unit).Corresp_Body)))
+                     then
+                        declare
+                           GUnit      : constant Unit_Id := Get_Node (Gen_Spec).Unit;
+                           Is_Lib_Gen : constant Boolean := Gen_Spec = Get_Unit (GUnit).Unit_Decl;
+                           GSym       : constant String :=
+                             (if Is_Lib_Gen
+                              then "@__ada_elabd_body_" & Sanitize_Unit_Name (To_String (Get_Unit (GUnit).Full_Name))
+                              else "@__ada_elabd_gen_" & Strip_At (Mangle_Name (Ctx, Gen_Spec, "g")));
+                           GA         : constant String := Next_Reg (Ctx.E, "gba");
+                           GV         : constant String := Next_Reg (Ctx.E, "gbv");
+                           Bad        : constant String := Next_Reg (Ctx.E, "gbb");
+                        begin
+                           if GUnit /= Ctx.Cur_Unit and then Get_Unit (GUnit).Kind = A_Package then
+                              declare
+                                 BSym : constant String :=
+                                   "@__ada_elab_body_"
+                                   & Sanitize_Unit_Name (To_String (Get_Unit (GUnit).Full_Name));
+                              begin
+                                 Add_Extern_Func (Ctx.E, BSym,
+                                   "extern func " & BSym & "() -> void cc ""c""");
+                                 Emit_Call_Or_Invoke (Ctx, BSym, "");
+                              end;
+                           end if;
+                           if not Is_Terminated (Ctx.E) then
+                              Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global i8");
+                              Emit_Inst (Ctx.E, GA & " = addr " & GSym);
+                              Emit_Inst (Ctx.E, GV & " = load.i8 " & GA & ", align 1");
+                              Emit_Inst (Ctx.E, Bad & " = cmp_eq.i8 " & GV & ", 0");
+                              Emit_Check_Fail_If (Ctx, Bad, Program_Error_Tag (Ctx));
+                           end if;
+                        end;
+                     end if;
+                  end;
+               end if;
+
+               if Ctx.Sem /= null and then Has_Sem (Root) then
+                  declare
+                     SI_R  : constant Sem_Info_Rec := Get_Sem (Ctx.Sem.all, Root);
+                     FObjs : constant Node_Vecs.Vector := SI_R.Formal_Obj_Decls;
+                  begin
+                     for FI in 1 .. Natural (FObjs.Length) loop
+                        A95_CG_Stmt.Decls.Emit_Decl_Item
+                          (Ctx, FObjs.Element (FI), Is_Global => True, Export_All => False);
+                     end loop;
+                  end;
+               end if;
+               if not Is_Terminated (Ctx.E) then
+                  Emit_Term (Ctx.E, "ret");
+               end if;
+               End_Func (Ctx.E, Saved);
+               Restore_Subp_State (Ctx, Snap);
+
                if Ctx.Sem /= null and then Has_Sem (Root) then
                   declare
                      SI_R   : constant Sem_Info_Rec := Get_Sem (Ctx.Sem.all, Root);
-                     FObjs  : constant Node_Vecs.Vector := SI_R.Formal_Obj_Decls;
                      FAlias : constant Node_Vecs.Vector := SI_R.Formal_Alias_Defs;
                   begin
-                     if not FObjs.Is_Empty then
-                        declare
-                           ISym  : constant String := "@__ada_inst_init_" & To_String (San);
-                           Guard : constant String := "@__ada_inst_inited_" & To_String (San);
-                           Saved : Func_Buffer;
-                           Snap  : constant Subp_State_Snapshot := Save_Subp_State (Ctx);
-                           GA    : constant String := Next_Reg (Ctx.E, "iga");
-                           GV    : constant String := Next_Reg (Ctx.E, "igv");
-                           Dn    : constant String := Next_Reg (Ctx.E, "igd");
-                        begin
-                           Add_Global_Decl (Ctx.E, Guard, Guard & " = global i8 = 0, align 1");
-                           Reset_Subp_State (Ctx);
-                           Begin_Func (Ctx.E, Saved, "func " & ISym & "() -> void cc ""internal""");
-                           Emit_Inst (Ctx.E, GA & " = addr " & Guard);
-                           Emit_Inst (Ctx.E, GV & " = load.i8 " & GA & ", align 1");
-                           Emit_Inst (Ctx.E, Dn & " = cmp_ne.i8 " & GV & ", 0");
-                           Emit_Term (Ctx.E, "br " & Dn & ", .already, .do_init");
-                           Emit_Label (Ctx.E, ".already");
-                           Emit_Term (Ctx.E, "ret");
-                           Emit_Label (Ctx.E, ".do_init");
-                           Emit_Inst (Ctx.E, "store.i8 1, " & GA & ", align 1");
-                           for FI in 1 .. Natural (FObjs.Length) loop
-                              A95_CG_Stmt.Decls.Emit_Decl_Item
-                                (Ctx, FObjs.Element (FI), Is_Global => True, Export_All => False);
-                           end loop;
-                           if not Is_Terminated (Ctx.E) then
-                              Emit_Term (Ctx.E, "ret");
-                           end if;
-                           End_Func (Ctx.E, Saved);
-                           Restore_Subp_State (Ctx, Snap);
-                           Init_S := To_Unbounded_String (ISym);
-                        end;
-                     end if;
                      for FI in 1 .. Natural (FAlias.Length) loop
                         declare
                            AD : constant Node_Id := Decl_Of_Def_Name (FAlias.Element (FI));
@@ -5493,7 +5458,7 @@ package body A95_CG_Stmt is
                   A95_CG_Stmt.Decls.Emit_Decl_Item (Ctx, RRec.Sem_Decl, Is_Global => True, Export_All => True);
                end if;
                if Node_Valid (Body_N) then
-                  Pending_Lib_Inst_Init_Sym := Init_S;
+                  Pending_Lib_Inst_Init_Sym := To_Unbounded_String (ESym);
                   Emit_Subprogram_Body (Ctx, Body_N, Is_Exported => True);
                   Pending_Lib_Inst_Init_Sym := Null_Unbounded_String;
                   if URec.Kind = A_Procedure_Instance and then List_Length (Get_Node (Body_N).L2) = 0 then
@@ -5514,42 +5479,41 @@ package body A95_CG_Stmt is
                Gen_Spec     : Node_Id := Get_Node (Root).Sem_Decl;
                Par_Is_Pkg_B : Boolean := False;
             begin
-               if Subunit_Has_Generic_Ancestor (U) then
-                  return;
-               end if;
-               if Node_Valid (Gen_Spec)
-                 and then Get_Node (Gen_Spec).Decl_Kind in A_Procedure_Body_Stub | A_Function_Body_Stub
-                 and then Node_Valid (Get_Node (Gen_Spec).Sem_Decl)
-               then
-                  Gen_Spec := Get_Node (Gen_Spec).Sem_Decl;
-               end if;
-               Prepare_Subunit_Ancestors (Ctx, U, Par_Is_Pkg_B);
-               if Node_Valid (Gen_Spec)
-                 and then Get_Node (Gen_Spec).Decl_Kind in
-                   A_Generic_Procedure_Declaration | A_Generic_Function_Declaration
-               then
-                  Emit_Deferred_Generic_Subunit_Insts (Ctx, U, Gen_Spec);
-                  return;
-               end if;
-               if Par_Is_Pkg_B and then Ctx.Enable_Checks and then not Is_Runtime_Unit (Ctx) then
-                  declare
-                     SI : Subp_Info := Resolve_Or_Register_Subp (Ctx, Root);
-                  begin
-                     if not SI.Is_C_Export and then not SI.Is_C_Import and then Length (SI.Elab_Flag) = 0 then
+               if not Subunit_Has_Generic_Ancestor (U) then
+                  if Node_Valid (Gen_Spec)
+                    and then Get_Node (Gen_Spec).Decl_Kind in A_Procedure_Body_Stub | A_Function_Body_Stub
+                    and then Node_Valid (Get_Node (Gen_Spec).Sem_Decl)
+                  then
+                     Gen_Spec := Get_Node (Gen_Spec).Sem_Decl;
+                  end if;
+                  Prepare_Subunit_Ancestors (Ctx, U, Par_Is_Pkg_B);
+                  if Node_Valid (Gen_Spec)
+                    and then Get_Node (Gen_Spec).Decl_Kind in
+                      A_Generic_Procedure_Declaration | A_Generic_Function_Declaration
+                  then
+                     Emit_Deferred_Generic_Subunit_Insts (Ctx, U, Gen_Spec);
+                  else
+                     if Par_Is_Pkg_B and then Ctx.Enable_Checks and then not Is_Runtime_Unit (Ctx) then
                         declare
-                           FSym : constant String := "@__ada_elabd_subp_" & Strip_At (To_String (SI.Pir_Name));
+                           SI : Subp_Info := Resolve_Or_Register_Subp (Ctx, Root);
                         begin
-                           Add_Global_Decl (Ctx.E, FSym, "export " & FSym & " = global i8 = 0, align 1");
-                           SI.Elab_Flag := To_Unbounded_String (FSym);
-                           if Node_Valid (SI.Decl_Node) then
-                              Ctx.Subps.Include (SI.Decl_Node, SI);
+                           if not SI.Is_C_Export and then not SI.Is_C_Import and then Length (SI.Elab_Flag) = 0 then
+                              declare
+                                 FSym : constant String := "@__ada_elabd_subp_" & Strip_At (To_String (SI.Pir_Name));
+                              begin
+                                 Add_Global_Decl (Ctx.E, FSym, "export " & FSym & " = global i8 = 0, align 1");
+                                 SI.Elab_Flag := To_Unbounded_String (FSym);
+                                 if Node_Valid (SI.Decl_Node) then
+                                    Ctx.Subps.Include (SI.Decl_Node, SI);
+                                 end if;
+                                 Ctx.Subps.Include (Root, SI);
+                              end;
                            end if;
-                           Ctx.Subps.Include (Root, SI);
                         end;
                      end if;
-                  end;
+                     Emit_Subprogram_Body (Ctx, Root, Is_Exported => True);
+                  end if;
                end if;
-               Emit_Subprogram_Body (Ctx, Root, Is_Exported => True);
             end;
 
          when A_Package_Body_Subunit =>
@@ -5570,136 +5534,132 @@ package body A95_CG_Stmt is
             begin
                if Subunit_Has_Generic_Ancestor (U) then
                   Emit_Noop_Binder_Elab_Body;
-                  return;
-               end if;
-               if Node_Valid (Gen_Spec)
-                 and then Get_Node (Gen_Spec).Decl_Kind = A_Package_Body_Stub
-                 and then Node_Valid (Get_Node (Gen_Spec).Sem_Decl)
-               then
-                  Gen_Spec := Get_Node (Gen_Spec).Sem_Decl;
-               end if;
-               Prepare_Subunit_Ancestors (Ctx, U);
-               if Node_Valid (Gen_Spec)
-                 and then Get_Node (Gen_Spec).Decl_Kind = A_Generic_Package_Declaration
-               then
-                  Emit_Noop_Binder_Elab_Body;
-                  Emit_Deferred_Generic_Subunit_Insts (Ctx, U, Gen_Spec);
-                  return;
-               end if;
-               -- RM 10.1.3(10): package body subunits elaborate ONLY at their stub site
-               -- via @__ada_elab_subu_<San>(%__sl), never prematurely during binder startup.
-               Emit_Noop_Binder_Elab_Body;
-               declare
-                  RRec      : constant Node_Rec := Get_Node (Root);
-                  ESym      : constant String := "@__ada_elab_subu_" & To_String (San);
-                  Guard     : constant String := "@__ada_elabd_body_" & To_String (San);
-                  Has_Encl  : Boolean := False;
-                  Saved     : Func_Buffer;
-                  Snap      : constant Subp_State_Snapshot := Save_Subp_State (Ctx);
-               begin
-                  declare
-                     Cur_U : Unit_Id := U;
-                  begin
-                     for Step in 1 .. 32 loop
-                        declare
-                           CUR : constant Unit_Rec := Get_Unit (Cur_U);
-                        begin
-                           exit when Length (CUR.Separate_Parent) = 0;
-                           declare
-                              PN : constant String := To_String (CUR.Separate_Parent);
-                              PU : Unit_Id := Find_Unit (CUR.Ctx, PN, Want_Body => True);
-                           begin
-                              if not Unit_Valid (PU) then
-                                 PU := Find_Unit (CUR.Ctx, PN, Want_Body => False);
-                              end if;
-                              exit when not Unit_Valid (PU) or else PU = Cur_U;
-                              if Get_Unit (PU).Kind in
-                                A_Procedure_Body | A_Function_Body
-                                | A_Procedure_Body_Subunit | A_Function_Body_Subunit
-                                | A_Task_Body_Subunit
-                              then
-                                 Has_Encl := True;
-                                 exit;
-                              end if;
-                              Cur_U := PU;
-                           end;
-                        end;
-                     end loop;
-                  end;
-                  Reset_Subp_State (Ctx);
-                  Begin_Func (Ctx.E, Saved, "export func " & ESym & "(%__sl: ptr) -> void cc ""c""");
-                  if Has_Encl then
-                     -- Nested inside an enclosing subprogram: bind %__sl to parent frame and
-                     -- elaborate on every invocation of the enclosing subprogram.
-                     Ctx.Cur_Subp_Node := Root;
-                     Ctx.Cur_SL_Reg    := To_Unbounded_String ("%__sl");
+               else
+                  if Node_Valid (Gen_Spec)
+                    and then Get_Node (Gen_Spec).Decl_Kind = A_Package_Body_Stub
+                    and then Node_Valid (Get_Node (Gen_Spec).Sem_Decl)
+                  then
+                     Gen_Spec := Get_Node (Gen_Spec).Sem_Decl;
+                  end if;
+                  Prepare_Subunit_Ancestors (Ctx, U);
+                  if Node_Valid (Gen_Spec)
+                    and then Get_Node (Gen_Spec).Decl_Kind = A_Generic_Package_Declaration
+                  then
+                     Emit_Noop_Binder_Elab_Body;
+                     Emit_Deferred_Generic_Subunit_Insts (Ctx, U, Gen_Spec);
                   else
-                     Add_Global_Decl (Ctx.E, Guard, "export " & Guard & " = global i8 = 0, align 1");
+                     -- RM 10.1.3(10): package body subunits elaborate ONLY at their stub site
+                     -- via @__ada_elab_subu_<San>(%__sl), never prematurely during binder startup.
+                     Emit_Noop_Binder_Elab_Body;
                      declare
-                        GA : constant String := Next_Reg (Ctx.E, "ega");
-                        GV : constant String := Next_Reg (Ctx.E, "egv");
-                        Dn : constant String := Next_Reg (Ctx.E, "egd");
+                        RRec      : constant Node_Rec := Get_Node (Root);
+                        ESym      : constant String := "@__ada_elab_subu_" & To_String (San);
+                        Guard     : constant String := "@__ada_elabd_body_" & To_String (San);
+                        Has_Encl  : Boolean := False;
+                        Saved     : Func_Buffer;
+                        Snap      : constant Subp_State_Snapshot := Save_Subp_State (Ctx);
                      begin
-                        Emit_Inst (Ctx.E, GA & " = addr " & Guard);
-                        Emit_Inst (Ctx.E, GV & " = load.i8 " & GA & ", align 1");
-                        Emit_Inst (Ctx.E, Dn & " = cmp_ne.i8 " & GV & ", 0");
-                        Emit_Term (Ctx.E, "br " & Dn & ", .already, .do_elab");
-                        Emit_Label (Ctx.E, ".already");
-                        Emit_Term (Ctx.E, "ret");
-                        Emit_Label (Ctx.E, ".do_elab");
-                        Emit_Inst (Ctx.E, "store.i8 1, " & GA & ", align 1");
-                     end;
-                     Reload_Dyn_Sub_Bounds (Ctx, Ctx.Dyn_Sub_Lo, Ctx.Dyn_Sub_Hi);
-                  end if;
-                  A95_CG_Stmt.Decls.Emit_Decl_List (Ctx, RRec.L2, Is_Global => True, Export_All => True);
-                  if List_Length (RRec.L3) > 0 and then not Is_Terminated (Ctx.E) then
-                     if List_Length (RRec.L4) > 0 then
                         declare
-                           Hdl_L   : constant String := Next_Label (Ctx.E, "pb_hdl");
-                           After_L : constant String := Next_Label (Ctx.E, "pb_ok");
+                           Cur_U : Unit_Id := U;
                         begin
-                           Ctx.Handlers.Append
-                             ((Handler_Label => To_Unbounded_String (Hdl_L),
-                               Current_Exn   => Null_Unbounded_String,
-                               In_Handler    => False,
-                               Cleanup_Depth => Cleanup_Depth (Ctx)));
-                           Emit_Stmt_List (Ctx, RRec.L3);
-                           if not Is_Terminated (Ctx.E) then
-                              Emit_Term (Ctx.E, "jmp " & After_L);
-                           end if;
-                           Ctx.Handlers.Delete_Last;
-                           Emit_Exception_Handlers (Ctx, RRec.L4, Hdl_L, After_L);
-                           Emit_Label (Ctx.E, After_L);
+                           for Step in 1 .. 32 loop
+                              declare
+                                 CUR : constant Unit_Rec := Get_Unit (Cur_U);
+                              begin
+                                 exit when Length (CUR.Separate_Parent) = 0;
+                                 declare
+                                    PN : constant String := To_String (CUR.Separate_Parent);
+                                    PU : Unit_Id := Find_Unit (CUR.Ctx, PN, Want_Body => True);
+                                 begin
+                                    if not Unit_Valid (PU) then
+                                       PU := Find_Unit (CUR.Ctx, PN, Want_Body => False);
+                                    end if;
+                                    exit when not Unit_Valid (PU) or else PU = Cur_U;
+                                    if Get_Unit (PU).Kind in
+                                      A_Procedure_Body | A_Function_Body
+                                      | A_Procedure_Body_Subunit | A_Function_Body_Subunit
+                                      | A_Task_Body_Subunit
+                                    then
+                                       Has_Encl := True;
+                                       exit;
+                                    end if;
+                                    Cur_U := PU;
+                                 end;
+                              end;
+                           end loop;
                         end;
-                     else
-                        Emit_Stmt_List (Ctx, RRec.L3);
-                     end if;
+                        Reset_Subp_State (Ctx);
+                        Begin_Func (Ctx.E, Saved, "export func " & ESym & "(%__sl: ptr) -> void cc ""c""");
+                        if Has_Encl then
+                           -- Nested inside an enclosing subprogram: bind %__sl to parent frame and
+                           -- elaborate on every invocation of the enclosing subprogram.
+                           Ctx.Cur_Subp_Node := Root;
+                           Ctx.Cur_SL_Reg    := To_Unbounded_String ("%__sl");
+                        else
+                           Emit_Elab_Guard_Prologue (Guard, Export_Guard => True);
+                           Reload_Dyn_Sub_Bounds (Ctx, Ctx.Dyn_Sub_Lo, Ctx.Dyn_Sub_Hi);
+                        end if;
+                        A95_CG_Stmt.Decls.Emit_Decl_List (Ctx, RRec.L2, Is_Global => True, Export_All => True);
+                        if List_Length (RRec.L3) > 0 and then not Is_Terminated (Ctx.E) then
+                           if List_Length (RRec.L4) > 0 then
+                              declare
+                                 Hdl_L   : constant String := Next_Label (Ctx.E, "pb_hdl");
+                                 After_L : constant String := Next_Label (Ctx.E, "pb_ok");
+                              begin
+                                 Ctx.Handlers.Append
+                                   ((Handler_Label => To_Unbounded_String (Hdl_L),
+                                     Current_Exn   => Null_Unbounded_String,
+                                     In_Handler    => False,
+                                     Cleanup_Depth => Cleanup_Depth (Ctx)));
+                                 Emit_Stmt_List (Ctx, RRec.L3);
+                                 if not Is_Terminated (Ctx.E) then
+                                    Emit_Term (Ctx.E, "jmp " & After_L);
+                                 end if;
+                                 Ctx.Handlers.Delete_Last;
+                                 Emit_Exception_Handlers (Ctx, RRec.L4, Hdl_L, After_L);
+                                 Emit_Label (Ctx.E, After_L);
+                              end;
+                           else
+                              Emit_Stmt_List (Ctx, RRec.L3);
+                           end if;
+                        end if;
+                        if not Is_Terminated (Ctx.E) then
+                           Emit_Term (Ctx.E, "ret");
+                        end if;
+                        End_Func (Ctx.E, Saved);
+                        Restore_Subp_State (Ctx, Snap);
+                     end;
                   end if;
-                  if not Is_Terminated (Ctx.E) then
-                     Emit_Term (Ctx.E, "ret");
-                  end if;
-                  End_Func (Ctx.E, Saved);
-                  Restore_Subp_State (Ctx, Snap);
-               end;
+               end if;
             end;
 
          when A_Task_Body_Subunit =>
-            if Subunit_Has_Generic_Ancestor (U) then
-               return;
+            if not Subunit_Has_Generic_Ancestor (U) then
+               Prepare_Subunit_Ancestors (Ctx, U);
+               A95_CG_Stmt.Conc.Emit_Task_Body (Ctx, Root);
             end if;
-            Prepare_Subunit_Ancestors (Ctx, U);
-            A95_CG_Stmt.Conc.Emit_Task_Body (Ctx, Root);
 
          when A_Protected_Body_Subunit =>
-            if Subunit_Has_Generic_Ancestor (U) then
-               return;
+            if not Subunit_Has_Generic_Ancestor (U) then
+               Prepare_Subunit_Ancestors (Ctx, U);
+               A95_CG_Stmt.Conc.Emit_Protected_Body (Ctx, Root);
             end if;
-            Prepare_Subunit_Ancestors (Ctx, U);
-            A95_CG_Stmt.Conc.Emit_Protected_Body (Ctx, Root);
 
          when A_Procedure_Renaming | A_Function_Renaming | A_Package_Renaming =>
             A95_CG_Stmt.Decls.Emit_Decl_Item (Ctx, Root, Is_Global => True, Export_All => True);
       end case;
+
+      -- Emit all deferred cross-unit tagged stream & controlled thunks referenced by @AdaTagRec
+      while not Ctx.Pending_Stream_Thunks.Is_Empty
+        or else not Ctx.Pending_Ctrl_Thunks.Is_Empty
+      loop
+         if not Ctx.Pending_Stream_Thunks.Is_Empty then
+            A95_CG_Expr.Attrs.Emit_Pending_Stream_Thunks (Ctx);
+         end if;
+         if not Ctx.Pending_Ctrl_Thunks.Is_Empty then
+            A95_CG_Expr.Composite.Emit_Pending_Ctrl_Thunks (Ctx);
+         end if;
+      end loop;
    end Emit_Unit;
 
 end A95_CG_Stmt;

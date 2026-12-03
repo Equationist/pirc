@@ -52,6 +52,20 @@ package A95_CG_Expr is
       Dst_Type    : Node_Id;
       Dst_Pir     : String;
       Check_Range : Boolean := True) return String;
+   function Emit_Scale_I128_To_I64
+     (Ctx             : in out Context;
+      Val128          : String;
+      Num             : Integer_64;
+      Den             : Integer_64;
+      Round_Half_Away : Boolean;
+      Check_Overflow  : Boolean;
+      Dst_Unsigned_64 : Boolean := False;
+      Safe_Mul        : Boolean := True) return String;
+   function Emit_F64_To_I64_Round_Away
+     (Ctx             : in out Context;
+      X_F64           : String;
+      Check_Overflow  : Boolean;
+      Dst_Unsigned_64 : Boolean := False) return String;
 
    -- Runtime checks
    procedure Emit_Check_Fail_If (Ctx : in out Context; Cond_Reg : String; Tag : String := "");
