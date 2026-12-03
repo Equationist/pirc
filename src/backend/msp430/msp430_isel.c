@@ -851,7 +851,7 @@ static void msp_promote_allocas(MspISelCtx *c) {
                     p4->operands[0].u.val == p3->results[0] && p4->results[0] != PIR_INVALID_ID) {
                     uint16_t k_add = pir_isel_eval_imm_u16(&p2->operands[1]);
                     uint16_t k_and = pir_isel_eval_imm_u16(&p3->operands[1]);
-                    if ((uint16_t)(~k_add) == k_and) {
+                    if (((uint32_t)k_add ^ (uint32_t)k_and) == 0xFFFFu) {
                         cd->base_val = p4->results[0];
                         cd->chain_insts[1] = i1;
                         cd->chain_insts[2] = i2;
@@ -2511,7 +2511,7 @@ static void isel_inst(MspISelCtx *c, PirInstId iid, const PirInst *inst) {
                     emit(c, minst_make(MI_AVR_TRAP, 2u, loc));
                     return;
                 }
-                uint16_t s = raw & (bw - 1u);
+                uint16_t s = (uint16_t)(raw & (bw - 1u));
                 if (s == 0u) {
                     emit_copy(c, dst, lhs, loc);
                 } else {

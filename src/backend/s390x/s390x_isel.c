@@ -50,7 +50,7 @@ static bool s390_fits_s32(int64_t v) { return v >= -2147483648LL && v <= 2147483
 static uint64_t s390_ext_imm(uint64_t raw, uint8_t w, bool is_signed) {
     if (w == 1u) return is_signed ? (uint64_t)(int64_t)(int8_t)(uint8_t)raw   : (raw & 0xFFu);
     if (w == 2u) return is_signed ? (uint64_t)(int64_t)(int16_t)(uint16_t)raw : (raw & 0xFFFFu);
-    if (w == 4u) return is_signed ? (uint64_t)(int64_t)(int32_t)(uint32_t)raw : (raw & 0xFFFFFFFFULL);
+    if (w == 4u) return is_signed ? (uint64_t)(int64_t)(int32_t)(uint32_t)raw : (raw & (uint64_t)0xFFFFFFFFu);
     return raw;
 }
 
@@ -1295,14 +1295,9 @@ static void isel_inst(S390xISelCtx *c, const PirInst *inst) {
                     emit(c, minst_make_3(MI_T2_ADDI, 8u, loc,
                         mop_vreg_def(idx), mop_vreg_use(val), mop_imm(-plan.min_val)));
                 }
-                if (plan.span <= 0xFFFFFFFFULL) {
-                    emit(c, minst_make_4(MI_T2_BCI, 8u, loc,
-                        mop_vreg_use(idx), mop_imm((int64_t)plan.span), mop_cond(MCOND_CS), mop_block(def_mb)));
-                } else {
-                    MVReg lim = new_gp(c); emit_li(c, lim, plan.span, loc);
-                    emit(c, minst_make_4(MI_T2_BC, 8u, loc,
-                        mop_vreg_use(idx), mop_vreg_use(lim), mop_cond(MCOND_CS), mop_block(def_mb)));
-                }
+                /* plan.span is uint32_t, so it always fits in the 32-bit unsigned immediate. */
+                emit(c, minst_make_4(MI_T2_BCI, 8u, loc,
+                    mop_vreg_use(idx), mop_imm((int64_t)plan.span), mop_cond(MCOND_CS), mop_block(def_mb)));
 
                 emit(c, minst_make_2(MI_T2_SWITCH_TBL, 8u, loc, mop_vreg_use(idx), mop_jtable(jtid)));
 

@@ -602,7 +602,7 @@ static void avr_promote_allocas(AvrISelCtx *c) {
                     p4->operands[0].u.val == p3->results[0] && p4->results[0] != PIR_INVALID_ID) {
                     uint16_t k_add = pir_isel_eval_imm_u16(&p2->operands[1]);
                     uint16_t k_and = pir_isel_eval_imm_u16(&p3->operands[1]);
-                    if ((uint16_t)(~k_add) == k_and) {
+                    if (((uint32_t)k_add ^ (uint32_t)k_and) == 0xFFFFu) {
                         cd->base_val = p4->results[0];
                         cd->chain_insts[1] = i1;
                         cd->chain_insts[2] = i2;

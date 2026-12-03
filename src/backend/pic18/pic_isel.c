@@ -1146,7 +1146,7 @@ static void pic_isel_inst(PicISelCtx *c, PirInstId iid) {
                     emit(c, minst_make(MI_AVR_TRAP, 2u, loc));
                     return;
                 }
-                uint16_t sh = raw & (bw - 1u);
+                uint16_t sh = (uint16_t)(raw & (bw - 1u));
                 if (sh == 0u) {
                     emit_copy(c, dst, lhs, loc);
                 } else {
