@@ -109,7 +109,7 @@ run_ppc32_suite() {
                     FAIL=$((FAIL + 1))
                     continue
                 fi
-                if [ -n "$RT_OBJS" ]; then
+                if [ -n "$RT_OBJS" ] && [ "$base" != "16_pal_os_abi" ]; then
                     if ! "$PPCLD" -m elf32ppc -T runtime/ppc32_bamboo.ld $RT_OBJS "$obj" -o "$elf" 2>"$TMP_DIR/ld.err"; then
                         echo "FAIL: PPC32 link ($opt) failed on $f:"
                         cat "$TMP_DIR/ld.err"

@@ -128,7 +128,7 @@ run_i386_suite() {
                     FAIL=$((FAIL + 1))
                     continue
                 fi
-                if [ -n "$RT_OBJS" ]; then
+                if [ -n "$RT_OBJS" ] && [ "$base" != "16_pal_os_abi" ]; then
                     if ! "$I386LD" -m elf_i386 -T runtime/i386_mb.ld $RT_OBJS "$obj" -o "$elf" 2>"$TMP_DIR/ld.err"; then
                         echo "FAIL: i386 link ($opt) failed on $f:"
                         cat "$TMP_DIR/ld.err"

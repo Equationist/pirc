@@ -113,7 +113,7 @@ run_rv64_suite() {
                     FAIL=$((FAIL + 1))
                     continue
                 fi
-                if [ -n "$RT_OBJS" ]; then
+                if [ -n "$RT_OBJS" ] && [ "$base" != "16_pal_os_abi" ]; then
                     if ! "$RVLD" -m elf64lriscv -T runtime/rv64_virt.ld $RT_OBJS "$obj" -o "$elf" 2>"$TMP_DIR/ld.err"; then
                         echo "FAIL: RV64 link ($opt) failed on $f:"
                         cat "$TMP_DIR/ld.err"

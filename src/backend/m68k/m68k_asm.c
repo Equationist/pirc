@@ -1374,15 +1374,7 @@ static bool m68k_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
     ctx->lbl_seq   = 0u;
     memset(&ctx->pool, 0, sizeof(ctx->pool));
 
-    pir_asm_emit_section_directive(out, mod, target, fn->section,
-                                   PIR_GSEG_DATA, false, false, true);
-    fprintf(out, ".p2align 1\n");
-    pir_asm_emit_linkage(out, target, fn->linkage, fn->name, NULL);
-    fputs(".type ", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, NULL);
-    fputs(", @function\n", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, NULL);
-    fputs(":\n", out);
+    pir_asm_emit_func_prologue(out, mod, target, mf, 1u, "@", NULL);
 
     uint32_t nb = mf->blocks.len;
     PirDwarfLocState loc_st = { 0u, false };
@@ -1476,11 +1468,8 @@ static bool m68k_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
         }
     }
 
-    fputs(".size ", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, NULL);
-    fputs(", .-", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, NULL);
-    fputs("\n\n", out);
+    pir_asm_emit_func_epilogue(out, mod, target, mf, NULL);
+    fputc('\n', out);
 
     /* Emit floating-point literal pool & jump tables into .rodata (big-endian word order). */
     if (ctx->pool.len > 0u || mf->jtables.len > 0u) {

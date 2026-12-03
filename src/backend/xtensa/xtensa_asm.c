@@ -793,14 +793,15 @@ static bool xt_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
     fprintf(out, "\t.p2align 2\n");
     pir_asm_emit_sym(out, target, mf->pir_fn->name, NULL, xt_needs_sym_quote);
     fputs(":\n", out);
+    if (mod->dbg_recs.len > 0u) {
+        fprintf(out, "%sfunc_begin%u:\n", lp, mf->fn_index);
+    }
+    fputs("\t.cfi_startproc\n", out);
     if (ctx->body.len > 0u) {
         fwrite(ctx->body.data, 1u, ctx->body.len, out);
     }
-    fputs("\t.size ", out);
-    pir_asm_emit_sym(out, target, mf->pir_fn->name, NULL, xt_needs_sym_quote);
-    fputs(", .-", out);
-    pir_asm_emit_sym(out, target, mf->pir_fn->name, NULL, xt_needs_sym_quote);
-    fputs("\n\n", out);
+    pir_asm_emit_func_epilogue(out, mod, target, mf, xt_needs_sym_quote);
+    fputc('\n', out);
 
     free_literals(ctx);
     ctx->blk_redir = NULL;

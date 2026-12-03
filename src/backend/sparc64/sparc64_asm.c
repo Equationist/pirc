@@ -1113,7 +1113,6 @@ static bool sparc64_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     Sparc64AsmCtx *ctx = (Sparc64AsmCtx *)em->ctx;
     FILE *out = ctx->base.out;
     const PirTargetSpec *target = ctx->base.target;
-    const PirFunction *fn = mf->pir_fn;
     uint32_t func_id = mf->fn_index;
     const char *lp = pir_asm_lbl_pfx(target);
 
@@ -1124,24 +1123,13 @@ static bool sparc64_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     ctx->pool      = (PirConstPool){0};
     ctx->lbl_seq   = 0u;
 
-    pir_asm_emit_section_directive(out, mod, target, fn->section,
-                                   PIR_GSEG_DATA, false, false, true);
-    fprintf(out, "\t.p2align 2\n");
-    pir_asm_emit_linkage(out, target, fn->linkage, fn->name, pir_asm_quote_leading_dot);
-    fputs("\t.type ", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, pir_asm_quote_leading_dot);
-    fputs(", @function\n", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, pir_asm_quote_leading_dot);
-    fputs(":\n", out);
+    pir_asm_emit_func_prologue(out, mod, target, mf, 2u, "@", pir_asm_quote_leading_dot);
 
     pir_asm_emit_blocks(out, mod, target, mf, blk_redir, blk_skip, MI_T2_B, true,
                         emit_inst_sparc64, ctx);
 
-    fputs("\t.size ", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, pir_asm_quote_leading_dot);
-    fputs(", .-", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, pir_asm_quote_leading_dot);
-    fputs("\n\n", out);
+    pir_asm_emit_func_epilogue(out, mod, target, mf, pir_asm_quote_leading_dot);
+    fputc('\n', out);
 
     if (ctx->pool.len > 0u || mf->jtables.len > 0u) {
         fprintf(out, "\t.section .rodata\n");

@@ -1060,18 +1060,9 @@ static bool s390x_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
     PirAsmBaseCtx *ctx = (PirAsmBaseCtx *)em->ctx;
     FILE *out = ctx->out;
     const PirTargetSpec *target = ctx->target;
-    const PirFunction *fn = mf->pir_fn;
     uint32_t func_id = mf->fn_index;
 
-    pir_asm_emit_section_directive(out, mod, target, fn->section,
-                                   PIR_GSEG_DATA, false, false, true);
-    fprintf(out, "\t.p2align 3\n");
-    pir_asm_emit_linkage(out, target, fn->linkage, fn->name, pir_asm_quote_leading_dot);
-    fputs("\t.type ", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, pir_asm_quote_leading_dot);
-    fputs(", @function\n", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, pir_asm_quote_leading_dot);
-    fputs(":\n", out);
+    pir_asm_emit_func_prologue(out, mod, target, mf, 3u, "@", pir_asm_quote_leading_dot);
 
     PirConstPool  cpool = {0};
     S390SymPool   spool = {0};
@@ -1092,11 +1083,8 @@ static bool s390x_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
 
     pir_asm_emit_blocks(out, mod, target, mf, blk_redir, blk_skip, MI_T2_B, true, emit_inst_s390x, &ec);
 
-    fputs("\t.size ", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, pir_asm_quote_leading_dot);
-    fputs(", .-", out);
-    pir_asm_emit_sym(out, target, fn->name, NULL, pir_asm_quote_leading_dot);
-    fputs("\n\n", out);
+    pir_asm_emit_func_epilogue(out, mod, target, mf, pir_asm_quote_leading_dot);
+    fputc('\n', out);
 
     const char *lp = pir_asm_lbl_pfx(target);
     if (cpool.len > 0u || spool.len > 0u || mf->jtables.len > 0u) {

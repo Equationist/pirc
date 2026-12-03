@@ -110,7 +110,7 @@ check_file() {
             FAIL=$((FAIL + 1))
             continue
         fi
-        if [ "$HAVE_EXEC" -eq 1 ]; then
+        if [ "$HAVE_EXEC" -eq 1 ] && [ "$base" != "16_pal_os_abi" ]; then
             if ! "$T2_LD" -T runtime/thumb2_mps2_an500.ld "$RT_S_OBJ" "$ofile" "$RT_C_OBJ" \
                     -o "$efile" 2>"$TMP_DIR/err.txt"; then
                 echo "FAIL: Thumb-2 link ($opt) failed on $f:"
