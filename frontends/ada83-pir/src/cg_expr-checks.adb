@@ -1361,10 +1361,23 @@ package body Cg_Expr.Checks is
                           (if Scalar_Bits (R) <= 32 and then Val_Pir_Ty = "f64"
                              and then F2_Raw'Valid and then abs F2_Raw <= F32_Max_Val
                            then IEEE_Float_64 (IEEE_Float_32 (F2_Raw)) else F2_Raw);
-                        L_C : constant String := Emit_Float_Const_Safe (Ctx, F1, Val_Pir_Ty, "fllc", Raise_On_Overflow => False);
-                        H_C : constant String := Emit_Float_Const_Safe (Ctx, F2, Val_Pir_Ty, "flhc", Raise_On_Overflow => False);
                      begin
-                        Emit_Float_Bounds_Check (Ctx, Val_Reg, Val_Pir_Ty, L_C, H_C, Tag => Tag);
+                        -- Skip full-IEEE-range checks when width matches (Machine_Overflows = False).
+                        if (Val_Pir_Ty = "f64" and then Scalar_Bits (R) >= 64
+                            and then F1 <= -1.797693134862315E+308
+                            and then F2 >=  1.797693134862315E+308)
+                          or else (Val_Pir_Ty = "f32" and then Scalar_Bits (R) <= 32
+                            and then F1 <= -3.4028234E+38
+                            and then F2 >=  3.4028234E+38)
+                        then
+                           return;
+                        end if;
+                        declare
+                           L_C : constant String := Emit_Float_Const_Safe (Ctx, F1, Val_Pir_Ty, "fllc", Raise_On_Overflow => False);
+                           H_C : constant String := Emit_Float_Const_Safe (Ctx, F2, Val_Pir_Ty, "flhc", Raise_On_Overflow => False);
+                        begin
+                           Emit_Float_Bounds_Check (Ctx, Val_Reg, Val_Pir_Ty, L_C, H_C, Tag => Tag);
+                        end;
                      end;
                   else
                      declare

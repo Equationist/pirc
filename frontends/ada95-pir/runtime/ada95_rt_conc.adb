@@ -2197,6 +2197,9 @@ package body Ada95_Rt_Conc is
          Pir_Os_Mutex_Unlock (Mtx);
          return;
       end if;
+      if Atomic_Load_I32 (Self + TCB_OFF_ABNORMAL) /= 0 then
+         Ada_Pir_Atc_Active_Delta (-1);
+      end if;
       if Ada_Pir_Load_I32 (Self + TCB_OFF_ACTIVATED) = 0 then
          Ada_Pir_Store_I32 (Self + TCB_OFF_ACT_FAILED, 1);
       end if;
@@ -2316,6 +2319,11 @@ package body Ada95_Rt_Conc is
             CTMtx := Ada_Pir_Load_I64 (CT + TCB_OFF_MTX);
             CTCv  := Ada_Pir_Load_I64 (CT + TCB_OFF_CV);
             Pir_Os_Mutex_Lock (CTMtx);
+            if Ada_Pir_Load_I32 (CT + TCB_OFF_STATE) = 1
+              and then Atomic_Load_I32 (CT + TCB_OFF_ABNORMAL) = 0
+            then
+               Ada_Pir_Atc_Active_Delta (1);
+            end if;
             Atomic_Store_I32 (CT + TCB_OFF_ABNORMAL, 1);
             if Ada_Pir_Load_I32 (CT + TCB_OFF_STATE) = 0 then
                -- RM 9.2(5), 9.8(16): pre-activation abort terminates without raising Tasking_Error
@@ -2349,6 +2357,11 @@ package body Ada95_Rt_Conc is
       Mtx := Ada_Pir_Load_I64 (Task_Ptr + TCB_OFF_MTX);
       Cv  := Ada_Pir_Load_I64 (Task_Ptr + TCB_OFF_CV);
       Pir_Os_Mutex_Lock (Mtx);
+      if Ada_Pir_Load_I32 (Task_Ptr + TCB_OFF_STATE) = 1
+        and then Atomic_Load_I32 (Task_Ptr + TCB_OFF_ABNORMAL) = 0
+      then
+         Ada_Pir_Atc_Active_Delta (1);
+      end if;
       Atomic_Store_I32 (Task_Ptr + TCB_OFF_ABNORMAL, 1);
 
       -- RM 9.2(5), 9.8(15-16): Aborting a task before it is activated immediately terminates
@@ -3449,6 +3462,7 @@ package body Ada95_Rt_Conc is
          Ada_Pir_Store_I64 (Atc + ATC_OFF_DEADLINE, Now + Dur_Ns);
          Atomic_Store_I32 (Atc + ATC_OFF_TRIGGERED, 0);
       end if;
+      Ada_Pir_Atc_Active_Delta (1);
       Ada_Pir_Tls_Set (TLS_ATC_TOP, Atc);
       return Atc;
    end Atc_Delay_Enter;
@@ -3496,6 +3510,7 @@ package body Ada95_Rt_Conc is
       function Launch_Queued_Atc (Atc : Long_Integer) return Long_Integer is
          Thr : Long_Integer;
       begin
+         Ada_Pir_Atc_Active_Delta (1);
          Ada_Pir_Tls_Set (TLS_ATC_TOP, Atc);
          Thr := Pir_Os_Thread_Spawn (Ada_Pir_Task_Trampoline_Addr, Atc, 0, 0);
          Ada_Pir_Store_I64 (Atc + ATC_OFF_THREAD, Thr);
@@ -3882,6 +3897,7 @@ package body Ada95_Rt_Conc is
    begin
       Prev := Ada_Pir_Load_I64 (Atc + ATC_OFF_PREV);
       Ada_Pir_Tls_Set (TLS_ATC_TOP, Prev);
+      Ada_Pir_Atc_Active_Delta (-1);
 
       Kind := Ada_Pir_Load_I32 (Atc + ATC_OFF_KIND);
       if Kind = 1 then

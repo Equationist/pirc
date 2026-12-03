@@ -4421,6 +4421,7 @@ package body A95_CG_State is
       Ext_Exc ("@__ada_exc_dereference_error");
       Ext_Exc ("@__ada_exc_pointer_error");
       Pir_Emit.Add_Data_Decl (Ctx.E, "@__ada_exc_abort", "extern @__ada_exc_abort = data [19 x i8]");
+      Pir_Emit.Add_Global_Decl (Ctx.E, "@__ada_atc_active", "extern @__ada_atc_active = global i32");
 
       -- Exceptions, Unwind & Tags (runtime/ada95_rt_pir.pir)
       Ext_F ("@__pir_rt_early_init",     "extern func @__pir_rt_early_init() -> void cc ""c""");
@@ -5865,11 +5866,21 @@ package body A95_CG_State is
                   FP    : constant String := Pir_Emit.Next_Reg (Ctx.E, "cap");
                   LP    : constant String := Pir_Emit.Next_Reg (Ctx.E, "capp");
                begin
-                  Pir_Emit.Emit_Inst
-                    (Ctx.E,
-                     FP & " = field_ptr " & To_String (OInfo.Frame_Type) & ", "
-                     & F_Ptr & ", " & Pir_Emit.Img (V.Captured_Slot));
-                  Pir_Emit.Emit_Inst (Ctx.E, LP & " = load.ptr " & FP & ", align 8");
+                  if F_Ptr = "%__sl" and then To_String (Ctx.Cur_SL_Reg) = "%__sl" then
+                     -- Enclosing frame slot holds an immutable storage address; hoist to entry so
+                     -- inner loops see a loop-invariant base pointer (enabling LICM & SIMD loop_vec).
+                     Pir_Emit.Emit_Entry_Alloca
+                       (Ctx.E,
+                        FP & " = field_ptr " & To_String (OInfo.Frame_Type) & ", "
+                        & F_Ptr & ", " & Pir_Emit.Img (V.Captured_Slot));
+                     Pir_Emit.Emit_Entry_Alloca (Ctx.E, LP & " = load.ptr " & FP & ", align 8");
+                  else
+                     Pir_Emit.Emit_Inst
+                       (Ctx.E,
+                        FP & " = field_ptr " & To_String (OInfo.Frame_Type) & ", "
+                        & F_Ptr & ", " & Pir_Emit.Img (V.Captured_Slot));
+                     Pir_Emit.Emit_Inst (Ctx.E, LP & " = load.ptr " & FP & ", align 8");
+                  end if;
                   if V.Kind = VK_Local_Ptr then
                      declare
                         LP2 : constant String := Pir_Emit.Next_Reg (Ctx.E, "capp2");

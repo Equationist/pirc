@@ -62,6 +62,9 @@ package Ada95_Rt_Sys is
    function Pir_Os_Alloc (Size : Long_Integer) return Long_Integer;
    pragma Import (C, Pir_Os_Alloc, "__pir_os_alloc");
 
+   procedure Ada_Pir_Atc_Active_Delta (D : Integer);
+   pragma Import (C, Ada_Pir_Atc_Active_Delta, "ada_pir_atc_active_delta");
+
    function C_Aligned_Alloc (Align : Long_Integer; Size : Long_Integer) return Long_Integer;
    pragma Import (C, C_Aligned_Alloc, "aligned_alloc");
 

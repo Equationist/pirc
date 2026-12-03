@@ -162,7 +162,13 @@ static bool is_callee_inlineable(const PirModule *mod, const PirFunction *callee
             }
             if (ins->op == PIR_OP_CALL && ins->operand_count >= 1u &&
                 ins->operands[0].kind == PIR_OPER_SYM) {
-                has_call = true;
+                /* Cold noreturn trap/unwind calls never return to the caller and do not
+                 * add hot-path call or caller-saved register pressure overhead. */
+                uint32_t tcid = pir_mod_find_func(mod, &ins->operands[0]);
+                if (tcid >= mod->funcs.len ||
+                    (mod->funcs.data[tcid].attrs & PIR_FATTR_NORETURN) == 0u) {
+                    has_call = true;
+                }
                 /* Never inline returns_twice functions (setjmp / shadow-stack invoke frames / vfork). */
                 if (pir_call_is_returns_twice(mod, ins)) {
                     return false;

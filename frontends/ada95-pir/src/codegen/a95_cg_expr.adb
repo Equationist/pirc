@@ -980,16 +980,40 @@ package body A95_CG_Expr is
       end if;
 
       -- Skip range check if Sub_Type is unconstrained float without explicit range constraint
+      -- (Machine_Overflows = False per RM A.5.3(12) / G.2.1(11); narrowing f64 -> f32 still checks).
       if TI.Is_Float then
          declare
+            BT_S : constant String := To_String (TI.Pir_Type);
+            function Is_Full_IEEE_Bounds (SI : Sem_Info_Rec) return Boolean is
+               Lo_F, Hi_F : IEEE_Float_64;
+            begin
+               if Val_Pir /= BT_S then
+                  return False;
+               end if;
+               if SI.Static_Lo.Kind = A95_Univ.SV_Real
+                 and then SI.Static_Hi.Kind = A95_Univ.SV_Real
+               then
+                  Lo_F := A95_Univ.To_F64 (SI.Static_Lo.Real_Val);
+                  Hi_F := A95_Univ.To_F64 (SI.Static_Hi.Real_Val);
+                  if BT_S = "f64" then
+                     return Lo_F <= -1.797693134862315E+308 and then Hi_F >= 1.797693134862315E+308;
+                  elsif BT_S = "f32" then
+                     return Lo_F <= -3.4028234E+38 and then Hi_F >= 3.4028234E+38;
+                  end if;
+               end if;
+               return False;
+            end Is_Full_IEEE_Bounds;
+
             R : constant Node_Rec := Get_Node (Sub_Type);
-            Has_Constraint : Boolean := Ctx.Dyn_Sub_Lo.Contains (Sub_Type);
+            Has_Constraint : Boolean := Ctx.Dyn_Sub_Lo.Contains (Sub_Type) or else Val_Pir /= BT_S;
          begin
             if not Has_Constraint and then Ctx.Sem /= null and then Has_Sem (Sub_Type) then
                declare
                   SI : constant Sem_Info_Rec := Get_Sem (Ctx.Sem.all, Sub_Type);
                begin
-                  Has_Constraint := SI.Has_Static_Lo and then SI.Has_Static_Hi;
+                  Has_Constraint :=
+                    SI.Has_Static_Lo and then SI.Has_Static_Hi
+                    and then not Is_Full_IEEE_Bounds (SI);
                end;
             end if;
             if not Has_Constraint and then R.Elem_Kind = A_Definition
@@ -1025,9 +1049,13 @@ package body A95_CG_Expr is
                               if Ctx.Dyn_Sub_Lo.Contains (Par_T) then
                                  Has_Constraint := True;
                               elsif Ctx.Sem /= null and then Has_Sem (Par_T) then
-                                 Has_Constraint :=
-                                   Get_Sem (Ctx.Sem.all, Par_T).Has_Static_Lo
-                                   and then Get_Sem (Ctx.Sem.all, Par_T).Has_Static_Hi;
+                                 declare
+                                    PSI : constant Sem_Info_Rec := Get_Sem (Ctx.Sem.all, Par_T);
+                                 begin
+                                    Has_Constraint :=
+                                      PSI.Has_Static_Lo and then PSI.Has_Static_Hi
+                                      and then not Is_Full_IEEE_Bounds (PSI);
+                                 end;
                               end if;
                            end if;
                         end;

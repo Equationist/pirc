@@ -90,6 +90,7 @@ sig @AdaProtEntryIdxSig   = (ptr, ptr, i32, ptr) -> i32 cc "c"
 // =========================================================================
 
 export @__ada_exc_constraint_error = data align 1 { "CONSTRAINT_ERROR", 0 }
+export @__ada_atc_active           = global i32 = 0, align 4
 export @__ada_exc_numeric_error    = data align 1 { "CONSTRAINT_ERROR", 0 }
 export @__ada_exc_program_error    = data align 1 { "PROGRAM_ERROR", 0 }
 export @__ada_exc_storage_error    = data align 1 { "STORAGE_ERROR", 0 }
@@ -502,6 +503,13 @@ export func @ada_pir_atomic_store_i32(%addr: i64, %val: i32) -> void cc "c" {
 .entry:
     %p = inttoptr.ptr %addr
     atomic_store.i32 %val, %p [release]
+    ret
+}
+
+export func @ada_pir_atc_active_delta(%d: i32) -> void cc "c" {
+.entry:
+    %p = addr @__ada_atc_active
+    %old = atomic_rmw.add.i32 %p, %d [acq_rel]
     ret
 }
 

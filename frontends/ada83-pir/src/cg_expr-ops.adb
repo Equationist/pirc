@@ -1262,14 +1262,7 @@ package body Cg_Expr.Ops is
                   end;
                when 16 => -- /
                   if Is_Real then
-                     if Ctx.Enable_Checks then
-                        declare
-                           RZ : constant String := Next_Reg (Ctx.E, "fdz");
-                        begin
-                           Emit_Inst (Ctx.E, RZ & " = fcmp_oeq." & Use_PT & " " & Use_R & ", 0.0");
-                           Emit_Check_Fail_If (Ctx, RZ);
-                        end;
-                     end if;
+                     -- Float'Machine_Overflows = False (RM 4.5.5(11), ACVC C45523A, GNAT -gnato).
                      Emit_Inst (Ctx.E, Out_R & " = fdiv." & Use_PT & " " & Use_L & ", " & Use_R);
                   else
                      if Ctx.Enable_Checks then
