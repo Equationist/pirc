@@ -4,6 +4,9 @@
  */
 
 #include "pir_internal.h"
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <math.h>
 
 PirBridgeConfig g_pir_bridge = {0};
@@ -320,23 +323,148 @@ const char *pir_default_host_triple(void)
 #endif
 }
 
+bool pir_query_target_info(const char *pirc_path, const char *req_triple, PirTargetInfo *out)
+{
+	memset(out, 0, sizeof(*out));
+	out->ptr_bytes = 8;
+
+	int pipefd[2];
+	if (pipe(pipefd) != 0) return false;
+
+	pid_t pid = fork();
+	if (pid < 0)
+	{
+		close(pipefd[0]);
+		close(pipefd[1]);
+		return false;
+	}
+	if (pid == 0)
+	{
+		close(pipefd[0]);
+		dup2(pipefd[1], STDOUT_FILENO);
+		close(pipefd[1]);
+		char tgt_flag[256];
+		char *argv[4];
+		int ac = 0;
+		argv[ac++] = (char *)pirc_path;
+		if (req_triple && req_triple[0])
+		{
+			snprintf(tgt_flag, sizeof(tgt_flag), "--target=%s", req_triple);
+			argv[ac++] = tgt_flag;
+		}
+		argv[ac++] = "--print-target-info";
+		argv[ac] = NULL;
+		execvp(pirc_path, argv);
+		_exit(127);
+	}
+
+	close(pipefd[1]);
+	char buf[4096];
+	size_t total = 0;
+	for (;;)
+	{
+		if (total + 1 >= sizeof(buf)) break;
+		ssize_t n = read(pipefd[0], buf + total, sizeof(buf) - 1 - total);
+		if (n <= 0) break;
+		total += (size_t)n;
+	}
+	close(pipefd[0]);
+	buf[total] = '\0';
+
+	int status = 0;
+	waitpid(pid, &status, 0);
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+	{
+		return false;
+	}
+
+	char *p = buf;
+	while (*p)
+	{
+		char *nl = strchr(p, '\n');
+		if (nl) *nl = '\0';
+		char *eq = strchr(p, '=');
+		if (eq)
+		{
+			*eq = '\0';
+			const char *k = p;
+			const char *v = eq + 1;
+			if (strcmp(k, "triple") == 0) snprintf(out->triple, sizeof(out->triple), "%s", v);
+			else if (strcmp(k, "arch") == 0) snprintf(out->arch, sizeof(out->arch), "%s", v);
+			else if (strcmp(k, "os") == 0) snprintf(out->os, sizeof(out->os), "%s", v);
+			else if (strcmp(k, "abi") == 0) snprintf(out->abi, sizeof(out->abi), "%s", v);
+			else if (strcmp(k, "obj_format") == 0) snprintf(out->obj_format, sizeof(out->obj_format), "%s", v);
+			else if (strcmp(k, "pal") == 0) snprintf(out->pal, sizeof(out->pal), "%s", v);
+			else if (strcmp(k, "ptr_bytes") == 0) out->ptr_bytes = atoi(v);
+			else if (strcmp(k, "endian") == 0) out->is_big_endian = (strcmp(v, "big") == 0);
+		}
+		if (!nl) break;
+		p = nl + 1;
+	}
+	return out->triple[0] != '\0' && out->arch[0] != '\0' && out->os[0] != '\0';
+}
+
+ArchOsTarget pir_target_info_to_arch_os(const PirTargetInfo *info)
+{
+	if (!info || !info->arch[0] || !info->os[0]) return default_target;
+	const char *a = info->arch;
+	const char *o = info->os;
+
+	if (strcmp(a, "wasm32") == 0) return WASM32;
+
+	if (strcmp(o, "macos") == 0)
+	{
+		if (strcmp(a, "aarch64") == 0) return MACOS_AARCH64;
+		if (strcmp(a, "x86_64") == 0)  return MACOS_X64;
+		return MACOS_X64;
+	}
+	if (strcmp(o, "windows") == 0)
+	{
+		if (strcmp(a, "aarch64") == 0) return WINDOWS_AARCH64;
+		if (strcmp(a, "x86_64") == 0 && strcmp(info->abi, "gnu") == 0) return MINGW_X64;
+		return WINDOWS_X64;
+	}
+	if (strcmp(o, "linux") == 0)
+	{
+		if (strcmp(a, "aarch64") == 0) return LINUX_AARCH64;
+		if (strcmp(a, "x86_64") == 0)  return LINUX_X64;
+		if (strcmp(a, "riscv64") == 0) return LINUX_RISCV64;
+		if (strcmp(a, "riscv32") == 0) return LINUX_RISCV32;
+		if (strcmp(a, "i386") == 0)    return LINUX_X86;
+		return info->ptr_bytes <= 4 ? LINUX_X86 : LINUX_X64;
+	}
+	if (strcmp(o, "freebsd") == 0)
+	{
+		return info->ptr_bytes <= 4 ? FREEBSD_X86 : FREEBSD_X64;
+	}
+	if (strcmp(o, "openbsd") == 0)
+	{
+		return info->ptr_bytes <= 4 ? OPENBSD_X86 : OPENBSD_X64;
+	}
+	if (strcmp(o, "netbsd") == 0)
+	{
+		if (strcmp(a, "aarch64") == 0) return NETBSD_AARCH64;
+		return info->ptr_bytes <= 4 ? NETBSD_X86 : NETBSD_X64;
+	}
+	if (strcmp(o, "dragonfly") == 0)
+	{
+		return FREEBSD_X64;
+	}
+	/* baremetal / elf */
+	if (strcmp(a, "aarch64") == 0) return ELF_AARCH64;
+	if (strcmp(a, "x86_64") == 0)  return ELF_X64;
+	if (strcmp(a, "i386") == 0)    return ELF_X86;
+	if (strcmp(a, "riscv64") == 0) return ELF_RISCV64;
+	if (strcmp(a, "riscv32") == 0) return ELF_RISCV32;
+	/* Note: upstream c3c rejects ELF_XTENSA when built with LLVM_AVAILABLE=0;
+	 * ELF_X86 shares the exact 32-bit little-endian ELF data layout. */
+	if (strcmp(a, "avr") == 0 || info->ptr_bytes <= 2) return ELF_AVR;
+	return info->ptr_bytes <= 4 ? ELF_X86 : ELF_X64;
+}
+
 ArchOsTarget pir_target_to_arch_os(const char *triple)
 {
 	if (!triple || !*triple) return default_target;
-	if (strcmp(triple, "aarch64-apple-darwin") == 0 || strcmp(triple, "arm64-apple-darwin") == 0) return MACOS_AARCH64;
-	if (strcmp(triple, "x86_64-apple-darwin") == 0) return MACOS_X64;
-	if (strcmp(triple, "x86_64-unknown-linux-gnu") == 0 || strcmp(triple, "x86_64-linux-gnu") == 0) return LINUX_X64;
-	if (strcmp(triple, "aarch64-unknown-linux-gnu") == 0 || strcmp(triple, "aarch64-linux-gnu") == 0) return LINUX_AARCH64;
-	if (strcmp(triple, "riscv64-unknown-linux-gnu") == 0 || strcmp(triple, "riscv64-linux-gnu") == 0) return LINUX_RISCV64;
-	if (strcmp(triple, "riscv32-unknown-linux-gnu") == 0 || strcmp(triple, "riscv32-linux-gnu") == 0) return LINUX_RISCV32;
-	if (strcmp(triple, "riscv32-unknown-elf") == 0) return ELF_RISCV32;
-	if (strcmp(triple, "x86_64-pc-windows-msvc") == 0 || strcmp(triple, "x86_64-windows-msvc") == 0) return WINDOWS_X64;
-	if (strcmp(triple, "aarch64-pc-windows-msvc") == 0 || strcmp(triple, "aarch64-windows-msvc") == 0) return WINDOWS_AARCH64;
-	if (strcmp(triple, "x86_64-unknown-freebsd") == 0) return FREEBSD_X64;
-	if (strcmp(triple, "x86_64-unknown-openbsd") == 0) return OPENBSD_X64;
-	if (strcmp(triple, "i386-unknown-linux-gnu") == 0 || strcmp(triple, "i686-unknown-linux-gnu") == 0) return LINUX_X86;
-	if (strcmp(triple, "wasm32-unknown-unknown") == 0) return WASM32;
-	if (strcmp(triple, "wasm64-unknown-unknown") == 0) return WASM64;
 	ArchOsTarget parsed = arch_os_target_from_string(triple);
 	return parsed != ARCH_OS_TARGET_DEFAULT ? parsed : default_target;
 }

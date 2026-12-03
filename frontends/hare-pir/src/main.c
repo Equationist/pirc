@@ -81,38 +81,95 @@ usage(const char *argv0)
 		argv0);
 }
 
-static const char *
-default_host_triple(void)
+struct pir_target_info {
+	char triple[128];
+	char arch[32];
+	char os[32];
+	int ptr_bytes;
+	bool is_big_endian;
+};
+
+static bool
+query_pirc_target_info(const char *pirc_path, const char *req_triple,
+                       struct pir_target_info *out)
 {
-#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
-	return "aarch64-apple-darwin";
-#elif defined(__APPLE__) && defined(__x86_64__)
-	return "x86_64-apple-darwin";
-#elif defined(__aarch64__)
-	return "aarch64-unknown-linux-gnu";
-#elif defined(__riscv) && (__riscv_xlen == 64)
-	return "riscv64-unknown-linux-gnu";
-#else
-	return "x86_64-unknown-linux-gnu";
-#endif
+	memset(out, 0, sizeof(*out));
+	out->ptr_bytes = 8;
+
+	int pipefd[2];
+	if (pipe(pipefd) != 0) return false;
+
+	pid_t pid = fork();
+	if (pid < 0) {
+		close(pipefd[0]);
+		close(pipefd[1]);
+		return false;
+	}
+	if (pid == 0) {
+		close(pipefd[0]);
+		dup2(pipefd[1], STDOUT_FILENO);
+		close(pipefd[1]);
+		char tgt_flag[256];
+		char *argv[4];
+		int ac = 0;
+		argv[ac++] = (char *)pirc_path;
+		if (req_triple && req_triple[0]) {
+			snprintf(tgt_flag, sizeof(tgt_flag), "--target=%s", req_triple);
+			argv[ac++] = tgt_flag;
+		}
+		argv[ac++] = "--print-target-info";
+		argv[ac] = NULL;
+		execvp(pirc_path, argv);
+		_exit(127);
+	}
+
+	close(pipefd[1]);
+	char buf[4096];
+	size_t total = 0;
+	for (;;) {
+		if (total + 1 >= sizeof(buf)) break;
+		ssize_t n = read(pipefd[0], buf + total, sizeof(buf) - 1 - total);
+		if (n <= 0) break;
+		total += (size_t)n;
+	}
+	close(pipefd[0]);
+	buf[total] = '\0';
+
+	int status = 0;
+	waitpid(pid, &status, 0);
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		return false;
+	}
+
+	char *p = buf;
+	while (*p) {
+		char *nl = strchr(p, '\n');
+		if (nl) *nl = '\0';
+		char *eq = strchr(p, '=');
+		if (eq) {
+			*eq = '\0';
+			const char *k = p;
+			const char *v = eq + 1;
+			if (strcmp(k, "triple") == 0) snprintf(out->triple, sizeof(out->triple), "%s", v);
+			else if (strcmp(k, "arch") == 0) snprintf(out->arch, sizeof(out->arch), "%s", v);
+			else if (strcmp(k, "os") == 0) snprintf(out->os, sizeof(out->os), "%s", v);
+			else if (strcmp(k, "ptr_bytes") == 0) out->ptr_bytes = atoi(v);
+			else if (strcmp(k, "endian") == 0) out->is_big_endian = (strcmp(v, "big") == 0);
+		}
+		if (!nl) break;
+		p = nl + 1;
+	}
+	return out->triple[0] != '\0' && out->arch[0] != '\0' && out->os[0] != '\0';
 }
 
 static enum arch
-arch_from_triple(const char *triple)
+arch_from_pirc_arch(const char *arch)
 {
-	if (strncmp(triple, "aarch64", 7) == 0 || strncmp(triple, "arm64", 5) == 0) {
-		return AARCH64;
-	}
-	if (strncmp(triple, "x86_64", 6) == 0 || strncmp(triple, "amd64", 5) == 0) {
-		return X86_64;
-	}
-	if (strncmp(triple, "riscv64", 7) == 0) {
-		return RISCV64;
-	}
-	if (strncmp(triple, "ppc64", 5) == 0 || strncmp(triple, "powerpc64", 9) == 0) {
-		return PPC64LE;
-	}
-	/* Default to 64-bit little-endian layout for other 64-bit triples */
+	if (strcmp(arch, "aarch64") == 0) return AARCH64;
+	if (strcmp(arch, "x86_64") == 0) return X86_64;
+	if (strcmp(arch, "riscv64") == 0) return RISCV64;
+	if (strcmp(arch, "powerpc64le") == 0) return PPC64LE;
+	/* Other 64-bit little-endian arches (e.g. loongarch64, mips64el) share LP64 LE layout */
 	return X86_64;
 }
 
@@ -240,9 +297,10 @@ append_file_skip_target(FILE *dst, const char *src_path)
 }
 
 static bool
-ensure_rt_object(const char *frontend_dir, const char *target_triple,
+ensure_rt_object(const char *frontend_dir, const struct pir_target_info *tinfo,
                  char *out_obj, size_t out_sz)
 {
+	const char *target_triple = tinfo->triple;
 	char cache_dir[PATH_MAX];
 	snprintf(cache_dir, sizeof(cache_dir), "%s/build/rt_cache", frontend_dir);
 	mkdir(cache_dir, 0755);
@@ -278,15 +336,15 @@ ensure_rt_object(const char *frontend_dir, const char *target_triple,
 	argv[ac++] = "-std=c99";
 	argv[ac++] = "-O2";
 	argv[ac++] = "-c";
-#ifdef __APPLE__
-	if (strstr(target_triple, "x86_64") != NULL) {
-		argv[ac++] = "-arch";
-		argv[ac++] = "x86_64";
-	} else if (strstr(target_triple, "aarch64") != NULL || strstr(target_triple, "arm64") != NULL) {
-		argv[ac++] = "-arch";
-		argv[ac++] = "arm64";
+	if (strcmp(tinfo->os, "macos") == 0) {
+		if (strcmp(tinfo->arch, "x86_64") == 0) {
+			argv[ac++] = "-arch";
+			argv[ac++] = "x86_64";
+		} else if (strcmp(tinfo->arch, "aarch64") == 0) {
+			argv[ac++] = "-arch";
+			argv[ac++] = "arm64";
+		}
 	}
-#endif
 	argv[ac++] = rt_src;
 	argv[ac++] = "-o";
 	argv[ac++] = out_obj;
@@ -337,7 +395,7 @@ main(int argc, char *argv[])
 	const char *output = NULL;
 	const char *typedefs = NULL;
 	const char *modpath = NULL;
-	const char *target_triple = default_host_triple();
+	const char *target_triple = NULL;
 	const char *explicit_arch = NULL;
 	const char *explicit_pirc = NULL;
 	const char *opt_level = "-O0";
@@ -385,6 +443,9 @@ main(int argc, char *argv[])
 			opt_level = arg;
 		} else if (strncmp(arg, "--target=", 9) == 0) {
 			target_triple = arg + 9;
+		} else if (strcmp(arg, "--target") == 0) {
+			if (++i >= argc) { usage(argv[0]); return EXIT_USER; }
+			target_triple = argv[i];
 		} else if (strncmp(arg, "--pirc=", 7) == 0) {
 			explicit_pirc = arg + 7;
 		} else if (strcmp(arg, "-g") == 0 || strcmp(arg, "--debug") == 0) {
@@ -451,7 +512,28 @@ main(int argc, char *argv[])
 		return EXIT_USER;
 	}
 
-	enum arch target_arch = arch_from_triple(target_triple);
+	/* Resolve paths for pirc and query canonical target info */
+	char frontend_dir[PATH_MAX], repo_root[PATH_MAX], pirc_path[PATH_MAX];
+	resolve_self_dir(argv[0], frontend_dir, sizeof(frontend_dir), repo_root, sizeof(repo_root));
+	resolve_pirc_path(explicit_pirc, repo_root, pirc_path, sizeof(pirc_path));
+
+	struct pir_target_info tinfo;
+	if (!query_pirc_target_info(pirc_path, target_triple, &tinfo)) {
+		fprintf(stderr, "hare-pir: unsupported or invalid target '%s'\n",
+		        target_triple ? target_triple : "<host>");
+		return EXIT_USER;
+	}
+	target_triple = tinfo.triple;
+
+	if (tinfo.ptr_bytes != 8 || tinfo.is_big_endian) {
+		fprintf(stderr, "hare-pir: Hare language requires a 64-bit little-endian target "
+		        "(got '%s': %d-byte pointers, %s-endian)\n",
+		        tinfo.triple, tinfo.ptr_bytes,
+		        tinfo.is_big_endian ? "big" : "little");
+		return EXIT_USER;
+	}
+
+	enum arch target_arch = arch_from_pirc_arch(tinfo.arch);
 	if (explicit_arch && !parse_arch_name(explicit_arch, &target_arch)) {
 		fprintf(stderr, "hare-pir: unsupported Hare architecture '%s'\n", explicit_arch);
 		return EXIT_USER;
@@ -550,11 +632,6 @@ main(int argc, char *argv[])
 		return EXIT_SUCCESS;
 	}
 
-	/* Resolve paths for pirc and runtime */
-	char frontend_dir[PATH_MAX], repo_root[PATH_MAX], pirc_path[PATH_MAX];
-	resolve_self_dir(argv[0], frontend_dir, sizeof(frontend_dir), repo_root, sizeof(repo_root));
-	resolve_pirc_path(explicit_pirc, repo_root, pirc_path, sizeof(pirc_path));
-
 	/* Write emitted PIR to a temporary file */
 	char tmp_pir[PATH_MAX];
 	snprintf(tmp_pir, sizeof(tmp_pir), "/tmp/hare_pir_%ld.pir", (long)getpid());
@@ -629,7 +706,7 @@ main(int argc, char *argv[])
 
 	char rt_obj[PATH_MAX] = {0};
 	if (!no_rt) {
-		if (!ensure_rt_object(frontend_dir, target_triple, rt_obj, sizeof(rt_obj))) {
+		if (!ensure_rt_object(frontend_dir, &tinfo, rt_obj, sizeof(rt_obj))) {
 			unlink(tmp_obj);
 			return 1;
 		}
@@ -642,15 +719,15 @@ main(int argc, char *argv[])
 	char **largv = calloc(nlink_objs + nlink_libs + 16, sizeof(char *));
 	int lac = 0;
 	largv[lac++] = (char *)cc;
-#ifdef __APPLE__
-	if (strstr(target_triple, "x86_64") != NULL) {
-		largv[lac++] = "-arch";
-		largv[lac++] = "x86_64";
-	} else if (strstr(target_triple, "aarch64") != NULL || strstr(target_triple, "arm64") != NULL) {
-		largv[lac++] = "-arch";
-		largv[lac++] = "arm64";
+	if (strcmp(tinfo.os, "macos") == 0) {
+		if (strcmp(tinfo.arch, "x86_64") == 0) {
+			largv[lac++] = "-arch";
+			largv[lac++] = "x86_64";
+		} else if (strcmp(tinfo.arch, "aarch64") == 0) {
+			largv[lac++] = "-arch";
+			largv[lac++] = "arm64";
+		}
 	}
-#endif
 	largv[lac++] = tmp_obj;
 	if (!no_rt && rt_obj[0]) {
 		largv[lac++] = rt_obj;

@@ -29,6 +29,17 @@ type
     omEmitObj
   );
 
+  TPirTargetInfo = record
+    Triple:      string;
+    Arch:        string;
+    OS:          string;
+    Abi:         string;
+    ObjFormat:   string;
+    Pal:         string;
+    PtrBytes:    Int;
+    IsBigEndian: Boolean;
+  end;
+
 function DirOfPath(const APath: string): string;
 var
   I: Int;
@@ -82,7 +93,7 @@ begin
   WriteLn('  -S, --emit-asm         Emit target assembly via pirc');
   WriteLn('  -c                     Emit native object file (.o)');
   WriteLn('  -O0 | -O1 | -O2        Optimization level for pirc (default: -O0)');
-  WriteLn('  --target=<triple>      PIR target triple (default: aarch64-apple-darwin)');
+  WriteLn('  --target=<triple>      PIR target triple (default: pirc host triple)');
   WriteLn('  --unit-path=<dir>      Add unit search directory (repeatable)');
   WriteLn('  -d, --define <sym>     Define conditional compilation symbol');
   WriteLn('  --pirc=<path>          Override pirc binary path (or set $PIRC)');
@@ -120,7 +131,94 @@ begin
   Result := 'pirc';
 end;
 
-function CompileCObjectIfNeeded(const ASrcC, AObjPath, ATriple: string;
+function ResolveCCPath: string;
+var
+  EnvCC: string;
+begin
+  EnvCC := GetEnvironmentVariable('CC');
+  if EnvCC <> '' then Exit(EnvCC);
+  if FileExists('/usr/bin/cc') then Exit('/usr/bin/cc');
+  Result := 'cc';
+end;
+
+function QueryPircTargetInfo(const APircPath, AReqTriple: string;
+                             out AInfo: TPirTargetInfo;
+                             out AErr: string): Boolean;
+var
+  Args, Lines: TStringList;
+  OutText, Line, Val: string;
+  I, RC: Int;
+begin
+  AErr := '';
+  AInfo.Triple := '';
+  AInfo.Arch := '';
+  AInfo.OS := '';
+  AInfo.Abi := '';
+  AInfo.ObjFormat := '';
+  AInfo.Pal := '';
+  AInfo.PtrBytes := 8;
+  AInfo.IsBigEndian := False;
+
+  Args := TStringList.Create();
+  try
+    if AReqTriple <> '' then
+      Args.Add('--target=' + AReqTriple);
+    Args.Add('--print-target-info');
+    RC := RunCmd(APircPath, Args, OutText);
+    if RC <> 0 then
+    begin
+      if OutText <> '' then
+        AErr := 'blaise-pir: ' + Trim(OutText)
+      else
+        AErr := 'blaise-pir: unsupported target ''' + AReqTriple + '''';
+      Exit(False);
+    end;
+  finally
+    Args.Free();
+  end;
+
+  Lines := TStringList.Create();
+  try
+    Lines.Text := OutText;
+    for I := 0 to Lines.Count - 1 do
+    begin
+      Line := Trim(Lines.Strings[I]);
+      if StartsWithStr(Line, 'triple=') then
+        AInfo.Triple := AfterPrefix(Line, 'triple=')
+      else if StartsWithStr(Line, 'arch=') then
+        AInfo.Arch := AfterPrefix(Line, 'arch=')
+      else if StartsWithStr(Line, 'os=') then
+        AInfo.OS := AfterPrefix(Line, 'os=')
+      else if StartsWithStr(Line, 'abi=') then
+        AInfo.Abi := AfterPrefix(Line, 'abi=')
+      else if StartsWithStr(Line, 'obj_format=') then
+        AInfo.ObjFormat := AfterPrefix(Line, 'obj_format=')
+      else if StartsWithStr(Line, 'pal=') then
+        AInfo.Pal := AfterPrefix(Line, 'pal=')
+      else if StartsWithStr(Line, 'ptr_bytes=') then
+      begin
+        Val := AfterPrefix(Line, 'ptr_bytes=');
+        if Val = '2' then AInfo.PtrBytes := 2
+        else if Val = '4' then AInfo.PtrBytes := 4
+        else AInfo.PtrBytes := 8;
+      end
+      else if StartsWithStr(Line, 'endian=') then
+        AInfo.IsBigEndian := (AfterPrefix(Line, 'endian=') = 'big');
+    end;
+  finally
+    Lines.Free();
+  end;
+
+  if (AInfo.Triple = '') or (AInfo.Arch = '') or (AInfo.OS = '') then
+  begin
+    AErr := 'blaise-pir: malformed --print-target-info output from ' + APircPath;
+    Exit(False);
+  end;
+  Result := True;
+end;
+
+function CompileCObjectIfNeeded(const ASrcC, AObjPath: string;
+                                const AInfo: TPirTargetInfo;
                                 out AErr: string): Boolean;
 var
   Args: TStringList;
@@ -135,21 +233,24 @@ begin
   try
     Args.Add('-std=c99');
     Args.Add('-O2');
-    if StartsWithStr(ATriple, 'aarch64-apple-darwin') then
+    if AInfo.OS = 'macos' then
     begin
-      Args.Add('-arch');
-      Args.Add('arm64');
-    end
-    else if StartsWithStr(ATriple, 'x86_64-apple-darwin') then
-    begin
-      Args.Add('-arch');
-      Args.Add('x86_64');
+      if AInfo.Arch = 'aarch64' then
+      begin
+        Args.Add('-arch');
+        Args.Add('arm64');
+      end
+      else if AInfo.Arch = 'x86_64' then
+      begin
+        Args.Add('-arch');
+        Args.Add('x86_64');
+      end;
     end;
     Args.Add('-c');
     Args.Add(ASrcC);
     Args.Add('-o');
     Args.Add(AObjPath);
-    RC := RunCmd('/usr/bin/cc', Args, OutText);
+    RC := RunCmd(ResolveCCPath(), Args, OutText);
     if RC <> 0 then
     begin
       AErr := 'cc failed compiling ' + ASrcC + ': ' + OutText;
@@ -183,11 +284,12 @@ var
   Args: TStringList;
   CmdOut, ErrMsg: string;
   TargetDesc: TTargetDesc;
+  TInfo: TPirTargetInfo;
 begin
   Mode := omExecutable;
   SourceFile := '';
   OutputFile := '';
-  TargetTriple := 'aarch64-apple-darwin';
+  TargetTriple := '';
   OptLevel := '-O0';
   PircPath := '';
   DebugMode := False;
@@ -290,6 +392,13 @@ begin
     FrontendDir := JoinPath(RepoRoot, 'frontends/blaise-pir');
     PircPath := ResolvePircPath(PircPath, RepoRoot);
 
+    if not QueryPircTargetInfo(PircPath, TargetTriple, TInfo, ErrMsg) then
+    begin
+      WriteLn(StdErr, ErrMsg);
+      Halt(1);
+    end;
+    TargetTriple := TInfo.Triple;
+
     { Add source file's own directory and upstream Blaise stdlib to unit search paths }
     NextArg := DirOfPath(ExpandFileName(SourceFile));
     if (NextArg <> '') and (UnitPaths.IndexOf(NextArg) < 0) then
@@ -298,14 +407,18 @@ begin
     if DirectoryExists(StdlibDir) and (UnitPaths.IndexOf(StdlibDir) < 0) then
       UnitPaths.Add(StdlibDir);
 
-    { Seed Blaise target predefines according to target triple }
+    { Seed Blaise target predefines from pirc --print-target-info }
     MakeTarget(osMacOS, cpuArm64, TargetDesc);
-    if Pos('linux', TargetTriple) > 0 then TargetDesc.OS := osLinux
-    else if Pos('freebsd', TargetTriple) > 0 then TargetDesc.OS := osFreeBSD
-    else if Pos('windows', TargetTriple) > 0 then TargetDesc.OS := osWindows
-    else TargetDesc.OS := osMacOS;
-    if (Pos('x86_64', TargetTriple) > 0) or (Pos('amd64', TargetTriple) > 0) then
+    if TInfo.OS = 'linux' then TargetDesc.OS := osLinux
+    else if (TInfo.OS = 'freebsd') or (TInfo.OS = 'openbsd')
+         or (TInfo.OS = 'netbsd') or (TInfo.OS = 'dragonfly') then TargetDesc.OS := osFreeBSD
+    else if TInfo.OS = 'windows' then TargetDesc.OS := osWindows
+    else if TInfo.OS = 'macos' then TargetDesc.OS := osMacOS
+    else TargetDesc.OS := osLinux;
+    if TInfo.Arch = 'x86_64' then
       TargetDesc.CPU := cpuX86_64
+    else if TInfo.PtrBytes <= 4 then
+      TargetDesc.CPU := cpuI386
     else
       TargetDesc.CPU := cpuArm64;
     GTarget := TargetDesc;
@@ -499,6 +612,30 @@ begin
       end;
     end;
 
+    if Mode = omEmitObj then
+    begin
+      if OutputFile = '' then OutputFile := ChangeFileExt(SourceFile, '.o');
+      Args := TStringList.Create();
+      try
+        Args.Add('-c');
+        Args.Add('--target=' + TargetTriple);
+        Args.Add(OptLevel);
+        Args.Add(TmpPir);
+        Args.Add('-o');
+        Args.Add(OutputFile);
+        RC := RunCmd(PircPath, Args, CmdOut);
+        DeleteFile(TmpPir);
+        if RC <> 0 then
+        begin
+          WriteLn(StdErr, 'pirc -c failed (exit ', RC, '): ', CmdOut);
+          Halt(1);
+        end;
+      finally
+        Args.Free();
+      end;
+      Halt(0);
+    end;
+
     { Compile PIR -> target assembly via pirc }
     if (Mode = omEmitAsm) and (OutputFile <> '') then
       TmpAsm := OutputFile;
@@ -538,32 +675,6 @@ begin
       Halt(0);
     end;
 
-    if Mode = omEmitObj then
-    begin
-      if OutputFile = '' then OutputFile := ChangeFileExt(SourceFile, '.o');
-      Args := TStringList.Create();
-      try
-        if StartsWithStr(TargetTriple, 'aarch64-apple-darwin') then
-        begin Args.Add('-arch'); Args.Add('arm64'); end
-        else if StartsWithStr(TargetTriple, 'x86_64-apple-darwin') then
-        begin Args.Add('-arch'); Args.Add('x86_64'); end;
-        Args.Add('-c');
-        Args.Add(TmpAsm);
-        Args.Add('-o');
-        Args.Add(OutputFile);
-        RC := RunCmd('/usr/bin/cc', Args, CmdOut);
-        DeleteFile(TmpAsm);
-        if RC <> 0 then
-        begin
-          WriteLn(StdErr, 'cc -c failed: ', CmdOut);
-          Halt(1);
-        end;
-      finally
-        Args.Free();
-      end;
-      Halt(0);
-    end;
-
     { Native executable link: assemble TmpAsm + link with cached C runtime + pir_rt.c }
     if OutputFile = '' then OutputFile := ChangeFileExt(SourceFile, '');
     RtCacheDir  := JoinPath(FrontendDir, 'build/rt_cache');
@@ -572,13 +683,13 @@ begin
     BlaiseRtObj := JoinPath(RtCacheDir, 'blaise_pir_rt_' + TargetTriple + '.o');
     PirRtObj    := JoinPath(RtCacheDir, 'pir_rt_' + TargetTriple + '.o');
 
-    if not CompileCObjectIfNeeded(BlaiseRtC, BlaiseRtObj, TargetTriple, ErrMsg) then
+    if not CompileCObjectIfNeeded(BlaiseRtC, BlaiseRtObj, TInfo, ErrMsg) then
     begin
       WriteLn(StdErr, ErrMsg);
       DeleteFile(TmpAsm);
       Halt(1);
     end;
-    if not CompileCObjectIfNeeded(PirRtC, PirRtObj, TargetTriple, ErrMsg) then
+    if not CompileCObjectIfNeeded(PirRtC, PirRtObj, TInfo, ErrMsg) then
     begin
       WriteLn(StdErr, ErrMsg);
       DeleteFile(TmpAsm);
@@ -587,10 +698,13 @@ begin
 
     Args := TStringList.Create();
     try
-      if StartsWithStr(TargetTriple, 'aarch64-apple-darwin') then
-      begin Args.Add('-arch'); Args.Add('arm64'); end
-      else if StartsWithStr(TargetTriple, 'x86_64-apple-darwin') then
-      begin Args.Add('-arch'); Args.Add('x86_64'); end;
+      if TInfo.OS = 'macos' then
+      begin
+        if TInfo.Arch = 'aarch64' then
+        begin Args.Add('-arch'); Args.Add('arm64'); end
+        else if TInfo.Arch = 'x86_64' then
+        begin Args.Add('-arch'); Args.Add('x86_64'); end;
+      end;
       Args.Add(TmpAsm);
       Args.Add(BlaiseRtObj);
       Args.Add(PirRtObj);
@@ -600,7 +714,7 @@ begin
           Args.Add('-l' + ExtraLibs.Strings[I]);
       Args.Add('-o');
       Args.Add(OutputFile);
-      RC := RunCmd('/usr/bin/cc', Args, CmdOut);
+      RC := RunCmd(ResolveCCPath(), Args, CmdOut);
       DeleteFile(TmpAsm);
       if RC <> 0 then
       begin

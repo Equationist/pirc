@@ -7,14 +7,255 @@
 #include "target/abi.h"
 #include "lower/lower.h"
 
+#include <ctype.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static PirOs elf_os_from_triple(const char *triple) {
-    if (strstr(triple, "freebsd") != NULL) return PIR_OS_FREEBSD;
-    if (strstr(triple, "openbsd") != NULL) return PIR_OS_OPENBSD;
-    if (strstr(triple, "linux") != NULL)   return PIR_OS_LINUX;
-    return PIR_OS_BAREMETAL;
+#define OS_BIT(o) (1u << (unsigned)(o))
+#define OS_BARE   OS_BIT(PIR_OS_BAREMETAL)
+#define OS_LIN    OS_BIT(PIR_OS_LINUX)
+#define OS_MAC    OS_BIT(PIR_OS_MACOS)
+#define OS_WIN    OS_BIT(PIR_OS_WINDOWS)
+#define OS_FBSD   OS_BIT(PIR_OS_FREEBSD)
+#define OS_OBSD   OS_BIT(PIR_OS_OPENBSD)
+#define OS_NBSD   OS_BIT(PIR_OS_NETBSD)
+#define OS_DFLY   OS_BIT(PIR_OS_DRAGONFLY)
+#define OS_BSDS   (OS_FBSD | OS_OBSD | OS_NBSD)
+
+typedef struct {
+    PirArch  arch;
+    uint32_t valid_os_mask;
+    uint8_t  ptr_bytes;
+    uint8_t  va_list_size;
+    uint8_t  va_list_align;
+    uint16_t max_simd_bits;
+    uint8_t  max_int_bits;
+    bool     is_big_endian;
+    bool     allow_bare_shorthand;
+    bool     has_mul_wide;
+    bool     has_add_carry;
+    bool     has_ovf_ops;
+    bool     has_bitops;
+    bool     has_switch;
+    bool     has_hw_fp;
+    bool     has_hw_div;
+    const char *canon_arch;
+    const char *rt_arch;
+} PirArchDesc;
+
+static const PirArchDesc ARCH_TABLE[] = {
+    /* Tier-1 64-bit */
+    { PIR_ARCH_X86_64, OS_LIN | OS_MAC | OS_WIN | OS_BSDS | OS_DFLY | OS_BARE,
+      8u, 24u, 8u, 128u, 64u, false, false, true, true, true, true, true, true, true,
+      "x86_64", "" },
+    { PIR_ARCH_ARM64,  OS_LIN | OS_MAC | OS_WIN | OS_BSDS | OS_BARE,
+      8u, 32u, 8u, 128u, 64u, false, false, true, true, true, true, true, true, true,
+      "aarch64", "" },
+
+    /* Unix / Workstation 64-bit */
+    { PIR_ARCH_RV64,   OS_LIN | OS_BSDS | OS_BARE,
+      8u, 8u, 8u, 0u, 64u, false, false, true, false, false, false, true, true, true,
+      "riscv64", "runtime/pir_rt_rv64.c" },
+    { PIR_ARCH_PPC64,  OS_LIN | OS_FBSD | OS_OBSD | OS_BARE,
+      8u, 8u, 8u, 0u, 64u, false, true, true, false, false, false, true, true, true,
+      "powerpc64le", "runtime/pir_rt_ppc64.c" },
+    { PIR_ARCH_SPARC64, OS_LIN | OS_BSDS | OS_BARE,
+      8u, 8u, 8u, 0u, 64u, true, true, false, false, false, false, true, true, true,
+      "sparc64", "runtime/pir_rt_sparc64.c" },
+    { PIR_ARCH_MIPS64, OS_LIN | OS_BSDS | OS_BARE,
+      8u, 8u, 8u, 0u, 64u, true, true, true, false, false, false, true, true, true,
+      "mips64", "runtime/pir_rt_mips64.c" },
+    { PIR_ARCH_LOONGARCH64, OS_LIN | OS_OBSD | OS_BARE,
+      8u, 8u, 8u, 0u, 64u, false, true, true, false, false, false, true, true, true,
+      "loongarch64", "runtime/pir_rt_loongarch64.c" },
+    { PIR_ARCH_S390X,  OS_LIN | OS_BARE,
+      8u, 32u, 8u, 0u, 64u, true, true, true, false, false, false, true, true, true,
+      "s390x", "runtime/pir_rt_s390x.c" },
+
+    /* Unix / Embedded 32-bit */
+    { PIR_ARCH_I386,   OS_LIN | OS_BSDS | OS_BARE,
+      4u, 4u, 4u, 0u, 32u, false, false, true, true, true, true, true, true, true,
+      "i386", "runtime/pir_rt_i386.c" },
+    { PIR_ARCH_ARM32,  OS_LIN | OS_BSDS | OS_BARE,
+      4u, 4u, 4u, 0u, 32u, false, false, true, false, false, true, true, true, true,
+      "armv7", "runtime/pir_rt_arm32.c" },
+    { PIR_ARCH_THUMB2, OS_LIN | OS_BARE,
+      4u, 4u, 4u, 0u, 32u, false, false, true, false, false, true, true, false, true,
+      "thumbv7em", "runtime/pir_rt_thumb2.c" },
+    { PIR_ARCH_RV32,   OS_LIN | OS_NBSD | OS_BARE,
+      4u, 4u, 4u, 0u, 32u, false, false, true, false, false, false, true, true, true,
+      "riscv32", "runtime/pir_rt_rv32.c" },
+    { PIR_ARCH_PPC32,  OS_LIN | OS_BSDS | OS_BARE,
+      4u, 12u, 4u, 0u, 32u, true, false, true, false, false, false, true, true, true,
+      "powerpc", "runtime/pir_rt_ppc32.c" },
+    { PIR_ARCH_MIPS32, OS_LIN | OS_FBSD | OS_NBSD | OS_BARE,
+      4u, 4u, 4u, 0u, 32u, true, true, true, false, false, false, true, true, true,
+      "mips", "runtime/pir_rt_mips32.c" },
+    { PIR_ARCH_SPARC32, OS_LIN | OS_NBSD | OS_BARE,
+      4u, 4u, 4u, 0u, 32u, true, true, true, false, false, false, true, true, true,
+      "sparc", "runtime/pir_rt_sparc32.c" },
+    { PIR_ARCH_M68K,   OS_LIN | OS_NBSD | OS_BARE,
+      4u, 4u, 4u, 0u, 32u, true, true, true, false, false, false, true, true, true,
+      "m68k", "runtime/pir_rt_m68k.pir" },
+    { PIR_ARCH_XTENSA, OS_LIN | OS_BARE,
+      4u, 4u, 4u, 0u, 32u, false, true, false, false, false, false, true, false, true,
+      "xtensa", "runtime/pir_rt_xtensa.pir" },
+
+    /* Bare-metal-only MCUs */
+    { PIR_ARCH_THUMB1, OS_BARE,
+      4u, 4u, 4u, 0u, 32u, false, true, false, false, false, false, true, false, false,
+      "thumbv6m", "runtime/pir_rt_thumb1.c" },
+    { PIR_ARCH_AVR,    OS_BARE,
+      2u, 2u, 1u, 0u, 16u, false, true, true, false, false, false, true, false, false,
+      "avr", "runtime/pir_rt_avr.c" },
+    { PIR_ARCH_MSP430, OS_BARE,
+      2u, 2u, 2u, 0u, 16u, false, true, false, false, false, false, true, false, false,
+      "msp430", "runtime/pir_rt_msp430.c" },
+    { PIR_ARCH_PIC18,  OS_BARE,
+      2u, 2u, 2u, 0u, 16u, false, true, true, false, false, false, true, false, false,
+      "pic18", "runtime/pir_rt_pic.pir" },
+    { PIR_ARCH_PIC16,  OS_BARE,
+      2u, 2u, 2u, 0u, 16u, false, true, false, false, false, false, true, false, false,
+      "pic16", "runtime/pir_rt_pic.pir" },
+    { PIR_ARCH_I8051,  OS_BARE,
+      2u, 2u, 2u, 0u, 16u, false, true, true, false, false, false, true, false, false,
+      "i8051", "runtime/pir_rt_i8051.pir" },
+
+    /* Custom / WASM32 */
+    { PIR_ARCH_CUSTOM, OS_BARE,
+      4u, 4u, 4u, 128u, 64u, false, false, true, true, true, true, true, true, true,
+      "wasm32", "" },
+};
+
+static const PirArchDesc *find_arch_desc(PirArch arch) {
+    for (size_t i = 0u; i < sizeof(ARCH_TABLE) / sizeof(ARCH_TABLE[0]); ++i) {
+        if (ARCH_TABLE[i].arch == arch) return &ARCH_TABLE[i];
+    }
+    return NULL;
+}
+
+static bool has_versioned_prefix(const char *s, const char *prefix) {
+    size_t n = strlen(prefix);
+    if (strncmp(s, prefix, n) != 0) return false;
+    if (s[n] == '\0') return true;
+    /* Allow version suffixes like darwin24, freebsd14.1, netbsd10.0, openbsd7.6 */
+    if (!isdigit((unsigned char)s[n])) return false;
+    for (size_t i = n; s[i] != '\0'; ++i) {
+        if (!isdigit((unsigned char)s[i]) && s[i] != '.') return false;
+    }
+    return true;
+}
+
+static bool match_arch_token(const char *tok, PirArch *arch_out, bool *is_le_override) {
+    *is_le_override = false;
+    if (strcmp(tok, "x86_64") == 0 || strcmp(tok, "amd64") == 0) {
+        *arch_out = PIR_ARCH_X86_64; return true;
+    }
+    if (strcmp(tok, "aarch64") == 0 || strcmp(tok, "arm64") == 0) {
+        *arch_out = PIR_ARCH_ARM64; return true;
+    }
+    if (strcmp(tok, "i386") == 0 || strcmp(tok, "i486") == 0 ||
+        strcmp(tok, "i586") == 0 || strcmp(tok, "i686") == 0 ||
+        strcmp(tok, "x86") == 0) {
+        *arch_out = PIR_ARCH_I386; return true;
+    }
+    if (strcmp(tok, "riscv64") == 0) { *arch_out = PIR_ARCH_RV64; return true; }
+    if (strcmp(tok, "riscv32") == 0) { *arch_out = PIR_ARCH_RV32; return true; }
+    if (strcmp(tok, "powerpc64le") == 0 || strcmp(tok, "ppc64le") == 0) {
+        *arch_out = PIR_ARCH_PPC64; return true;
+    }
+    if (strcmp(tok, "powerpc") == 0 || strcmp(tok, "ppc") == 0 || strcmp(tok, "ppc32") == 0) {
+        *arch_out = PIR_ARCH_PPC32; return true;
+    }
+    if (strcmp(tok, "s390x") == 0) { *arch_out = PIR_ARCH_S390X; return true; }
+    if (strcmp(tok, "loongarch64") == 0) { *arch_out = PIR_ARCH_LOONGARCH64; return true; }
+    if (strcmp(tok, "sparc64") == 0 || strcmp(tok, "sparcv9") == 0) {
+        *arch_out = PIR_ARCH_SPARC64; return true;
+    }
+    if (strcmp(tok, "sparc") == 0 || strcmp(tok, "sparcv8") == 0) {
+        *arch_out = PIR_ARCH_SPARC32; return true;
+    }
+    if (strcmp(tok, "mips64") == 0) { *arch_out = PIR_ARCH_MIPS64; return true; }
+    if (strcmp(tok, "mips64el") == 0) {
+        *arch_out = PIR_ARCH_MIPS64; *is_le_override = true; return true;
+    }
+    if (strcmp(tok, "mips") == 0) { *arch_out = PIR_ARCH_MIPS32; return true; }
+    if (strcmp(tok, "mipsel") == 0) {
+        *arch_out = PIR_ARCH_MIPS32; *is_le_override = true; return true;
+    }
+    if (strcmp(tok, "m68k") == 0) { *arch_out = PIR_ARCH_M68K; return true; }
+    if (strcmp(tok, "xtensa") == 0) { *arch_out = PIR_ARCH_XTENSA; return true; }
+    if (strcmp(tok, "armv7") == 0 || strcmp(tok, "armv7a") == 0 || strcmp(tok, "arm") == 0) {
+        *arch_out = PIR_ARCH_ARM32; return true;
+    }
+    if (strcmp(tok, "thumbv7em") == 0 || strcmp(tok, "armv7em") == 0 ||
+        strcmp(tok, "thumbv7m") == 0 || strcmp(tok, "thumbv7") == 0) {
+        *arch_out = PIR_ARCH_THUMB2; return true;
+    }
+    if (strcmp(tok, "thumbv6m") == 0 || strcmp(tok, "armv6m") == 0) {
+        *arch_out = PIR_ARCH_THUMB1; return true;
+    }
+    if (strcmp(tok, "avr") == 0) { *arch_out = PIR_ARCH_AVR; return true; }
+    if (strcmp(tok, "msp430") == 0) { *arch_out = PIR_ARCH_MSP430; return true; }
+    if (strcmp(tok, "pic18") == 0 || strcmp(tok, "pic18f") == 0) {
+        *arch_out = PIR_ARCH_PIC18; return true;
+    }
+    if (strcmp(tok, "pic16") == 0 || strcmp(tok, "pic16f") == 0) {
+        *arch_out = PIR_ARCH_PIC16; return true;
+    }
+    if (strcmp(tok, "i8051") == 0 || strcmp(tok, "mcs51") == 0 || strcmp(tok, "8051") == 0) {
+        *arch_out = PIR_ARCH_I8051; return true;
+    }
+    if (strcmp(tok, "wasm32") == 0) { *arch_out = PIR_ARCH_CUSTOM; return true; }
+    return false;
+}
+
+static bool match_hosted_os_token(const char *tok, PirOs *os_out) {
+    if (strcmp(tok, "linux") == 0)                { *os_out = PIR_OS_LINUX; return true; }
+    if (has_versioned_prefix(tok, "darwin") ||
+        has_versioned_prefix(tok, "macos"))       { *os_out = PIR_OS_MACOS; return true; }
+    if (strcmp(tok, "windows") == 0 ||
+        strcmp(tok, "mingw32") == 0 ||
+        strcmp(tok, "mingw64") == 0)              { *os_out = PIR_OS_WINDOWS; return true; }
+    if (has_versioned_prefix(tok, "freebsd"))     { *os_out = PIR_OS_FREEBSD; return true; }
+    if (has_versioned_prefix(tok, "openbsd"))     { *os_out = PIR_OS_OPENBSD; return true; }
+    if (has_versioned_prefix(tok, "netbsd"))      { *os_out = PIR_OS_NETBSD; return true; }
+    if (has_versioned_prefix(tok, "dragonfly"))   { *os_out = PIR_OS_DRAGONFLY; return true; }
+    return false;
+}
+
+static bool is_baremetal_token(const char *tok) {
+    return strcmp(tok, "elf") == 0 ||
+           strcmp(tok, "eabi") == 0 ||
+           strcmp(tok, "eabihf") == 0 ||
+           strcmp(tok, "freestanding") == 0 ||
+           strcmp(tok, "none") == 0 ||
+           strcmp(tok, "unknown") == 0;
+}
+
+static bool is_valid_env_for_os(PirOs os, const char *env) {
+    if (os == PIR_OS_LINUX) {
+        return strcmp(env, "gnu") == 0 || strcmp(env, "musl") == 0 ||
+               strcmp(env, "gnueabi") == 0 || strcmp(env, "gnueabihf") == 0 ||
+               strcmp(env, "musleabi") == 0 || strcmp(env, "musleabihf") == 0 ||
+               strcmp(env, "gnuabi64") == 0 || strcmp(env, "muslabi64") == 0 ||
+               strcmp(env, "android") == 0 || strcmp(env, "none") == 0;
+    }
+    if (os == PIR_OS_WINDOWS) {
+        return strcmp(env, "msvc") == 0 || strcmp(env, "gnu") == 0 ||
+               strcmp(env, "mingw32") == 0;
+    }
+    if (pir_os_is_bsd(os)) {
+        return strcmp(env, "eabihf") == 0 || strcmp(env, "eabi") == 0 ||
+               strcmp(env, "elf") == 0 || strcmp(env, "gnu") == 0;
+    }
+    if (os == PIR_OS_BAREMETAL) {
+        return strcmp(env, "elf") == 0 || strcmp(env, "eabi") == 0 ||
+               strcmp(env, "eabihf") == 0 || strcmp(env, "unknown") == 0 ||
+               strcmp(env, "none") == 0;
+    }
+    return false;
 }
 
 static void populate_target_abi_flags(PirTargetSpec *out) {
@@ -73,600 +314,290 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
 }
 
 static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out) {
-    if (!triple || !out) {
+    if (!triple || !triple[0] || !out) {
         return false;
     }
     memset(out, 0, sizeof(*out));
     out->triple = triple;
-    out->caps.max_int_bits  = 64u;
-    out->caps.has_mul_wide  = true;
-    out->caps.has_add_carry = true;
-    out->caps.has_ovf_ops   = true;
-    out->caps.has_bitops    = true;
-    out->caps.has_switch    = true;
-    out->caps.has_hw_fp     = true;
-    out->caps.has_hw_div    = true;
 
-    if (strcmp(triple, "x86_64-unknown-linux-gnu") == 0 ||
-        strcmp(triple, "x86_64-linux-gnu") == 0 ||
-        strcmp(triple, "x86_64-unknown-freebsd") == 0 ||
-        strcmp(triple, "amd64-unknown-freebsd") == 0 ||
-        strcmp(triple, "x86_64-freebsd") == 0 ||
-        strcmp(triple, "x86_64-unknown-openbsd") == 0 ||
-        strcmp(triple, "amd64-unknown-openbsd") == 0 ||
-        strcmp(triple, "x86_64-openbsd") == 0 ||
-        strcmp(triple, "x86_64-apple-darwin") == 0) {
-        out->arch           = PIR_ARCH_X86_64;
-        out->os             = strstr(triple, "darwin") ? PIR_OS_MACOS : elf_os_from_triple(triple);
-        out->ptr_bytes      = 8u;
-        out->is_big_endian  = false;
-        out->va_list_size   = 24u;
-        out->va_list_align  = 8u;
-        out->caps.max_simd_bits = 128u;
-        return true;
+    /* Special multi-segment shorthand */
+    PirArch arch = PIR_ARCH_UNKNOWN;
+    bool is_le_override = false;
+    PirOs os = PIR_OS_UNKNOWN;
+    const char *env_tok = NULL;
+    bool has_eabihf = false;
+
+    if (strcmp(triple, "cortex-m0") == 0) {
+        arch = PIR_ARCH_THUMB1;
+        os   = PIR_OS_BAREMETAL;
+    } else {
+        /* Split triple on '-' into up to 4 segments */
+        char buf[128];
+        size_t tlen = strlen(triple);
+        if (tlen >= sizeof(buf)) return false;
+        memcpy(buf, triple, tlen + 1u);
+
+        char *segs[5];
+        int nsegs = 0;
+        char *p = buf;
+        while (nsegs < 5) {
+            segs[nsegs++] = p;
+            char *dash = strchr(p, '-');
+            if (!dash) break;
+            *dash = '\0';
+            p = dash + 1;
+        }
+        if (nsegs > 4) return false;
+        for (int i = 0; i < nsegs; ++i) {
+            if (segs[i][0] == '\0') return false;
+        }
+
+        if (!match_arch_token(segs[0], &arch, &is_le_override)) {
+            return false;
+        }
+
+        const PirArchDesc *desc_chk = find_arch_desc(arch);
+        if (!desc_chk) return false;
+
+        if (nsegs == 1) {
+            if (!desc_chk->allow_bare_shorthand) return false;
+            os = PIR_OS_BAREMETAL;
+        } else {
+            /* Locate hosted OS token in segs[1] or segs[2] */
+            int os_idx = -1;
+            if (match_hosted_os_token(segs[1], &os)) {
+                os_idx = 1;
+            } else if (nsegs >= 3 && match_hosted_os_token(segs[2], &os)) {
+                os_idx = 2;
+            } else if (nsegs == 2 && is_baremetal_token(segs[1])) {
+                os = PIR_OS_BAREMETAL;
+                os_idx = 1;
+            } else if (nsegs == 3 && is_baremetal_token(segs[2])) {
+                os = PIR_OS_BAREMETAL;
+                os_idx = 2;
+            } else if (nsegs == 4 && strcmp(segs[2], "none") == 0 && is_baremetal_token(segs[3])) {
+                os = PIR_OS_BAREMETAL;
+                os_idx = 2;
+            } else {
+                return false;
+            }
+
+            if (os_idx + 1 < nsegs) {
+                if (os_idx + 2 < nsegs) return false;
+                env_tok = segs[os_idx + 1];
+                if (!is_valid_env_for_os(os, env_tok)) return false;
+            }
+            if (os == PIR_OS_BAREMETAL && strcmp(segs[os_idx], "eabihf") == 0) {
+                has_eabihf = true;
+            }
+            if (env_tok && strstr(env_tok, "eabihf") != NULL) {
+                has_eabihf = true;
+            }
+            /* Reject non-wasm32 baremetal "unknown-unknown" */
+            if (arch != PIR_ARCH_CUSTOM && os == PIR_OS_BAREMETAL &&
+                strcmp(segs[os_idx], "unknown") == 0 &&
+                (!env_tok || strcmp(env_tok, "unknown") == 0)) {
+                return false;
+            }
+        }
     }
-    if (strcmp(triple, "x86_64-pc-windows-msvc") == 0 ||
-        strcmp(triple, "x86_64-w64-mingw32") == 0 ||
-        strcmp(triple, "x86_64-pc-windows-gnu") == 0 ||
-        strcmp(triple, "x86_64-windows-msvc") == 0 ||
-        strcmp(triple, "x86_64-windows-gnu") == 0) {
-        out->arch           = PIR_ARCH_X86_64;
-        out->os             = PIR_OS_WINDOWS;
-        out->ptr_bytes      = 8u;
-        out->is_big_endian  = false;
-        out->va_list_size   = 8u;
-        out->va_list_align  = 8u;
-        out->caps.max_simd_bits = 128u;
-        return true;
+
+    const PirArchDesc *desc = find_arch_desc(arch);
+    if (!desc) return false;
+    if ((desc->valid_os_mask & OS_BIT(os)) == 0u) return false;
+
+    out->arch               = desc->arch;
+    out->os                 = os;
+    out->ptr_bytes          = desc->ptr_bytes;
+    out->is_big_endian      = is_le_override ? false : desc->is_big_endian;
+    out->va_list_size       = desc->va_list_size;
+    out->va_list_align      = desc->va_list_align;
+    out->caps.max_simd_bits = desc->max_simd_bits;
+    out->caps.max_int_bits  = desc->max_int_bits;
+    out->caps.has_mul_wide  = desc->has_mul_wide;
+    out->caps.has_add_carry = desc->has_add_carry;
+    out->caps.has_ovf_ops   = desc->has_ovf_ops;
+    out->caps.has_bitops    = desc->has_bitops;
+    out->caps.has_switch    = desc->has_switch;
+    out->caps.has_hw_fp     = desc->has_hw_fp;
+    out->caps.has_hw_div    = desc->has_hw_div;
+
+    /* Per-OS / per-ABI adjustments */
+    if (arch == PIR_ARCH_X86_64 && os == PIR_OS_WINDOWS) {
+        out->va_list_size = 8u;
+    } else if (arch == PIR_ARCH_ARM64 && (os == PIR_OS_MACOS || os == PIR_OS_WINDOWS)) {
+        out->va_list_size = 8u;
+    } else if (arch == PIR_ARCH_ARM32) {
+        out->caps.has_hw_fp = (has_eabihf || pir_os_is_bsd(os));
+    } else if (arch == PIR_ARCH_THUMB2) {
+        out->caps.has_hw_fp = has_eabihf;
     }
-    if (strcmp(triple, "aarch64-pc-windows-msvc") == 0 ||
-        strcmp(triple, "aarch64-w64-mingw32") == 0 ||
-        strcmp(triple, "aarch64-pc-windows-gnu") == 0 ||
-        strcmp(triple, "arm64-pc-windows-msvc") == 0 ||
-        strcmp(triple, "aarch64-windows-msvc") == 0 ||
-        strcmp(triple, "aarch64-windows-gnu") == 0) {
-        out->arch           = PIR_ARCH_ARM64;
-        out->os             = PIR_OS_WINDOWS;
-        out->ptr_bytes      = 8u;
-        out->is_big_endian  = false;
-        out->va_list_size   = 8u;
-        out->va_list_align  = 8u;
-        out->caps.max_simd_bits = 128u;
-        return true;
+
+    return true;
+}
+
+const char *pir_arch_name(PirArch arch, bool is_big_endian, bool is_hf) {
+    if (arch == PIR_ARCH_MIPS64 && !is_big_endian) return "mips64el";
+    if (arch == PIR_ARCH_MIPS32 && !is_big_endian) return "mipsel";
+    if (arch == PIR_ARCH_THUMB2 && !is_hf)         return "thumbv7m";
+    const PirArchDesc *d = find_arch_desc(arch);
+    return d ? d->canon_arch : "unknown";
+}
+
+const char *pir_os_name(PirOs os) {
+    switch (os) {
+    case PIR_OS_LINUX:     return "linux";
+    case PIR_OS_MACOS:     return "macos";
+    case PIR_OS_WINDOWS:   return "windows";
+    case PIR_OS_FREEBSD:   return "freebsd";
+    case PIR_OS_OPENBSD:   return "openbsd";
+    case PIR_OS_NETBSD:    return "netbsd";
+    case PIR_OS_DRAGONFLY: return "dragonfly";
+    case PIR_OS_BAREMETAL: return "baremetal";
+    case PIR_OS_UNKNOWN:   return "unknown";
     }
-    if (strcmp(triple, "aarch64-unknown-linux-gnu") == 0 ||
-        strcmp(triple, "aarch64-linux-gnu") == 0 ||
-        strcmp(triple, "aarch64-unknown-freebsd") == 0 ||
-        strcmp(triple, "arm64-unknown-freebsd") == 0 ||
-        strcmp(triple, "aarch64-freebsd") == 0 ||
-        strcmp(triple, "aarch64-unknown-openbsd") == 0 ||
-        strcmp(triple, "arm64-unknown-openbsd") == 0 ||
-        strcmp(triple, "aarch64-openbsd") == 0) {
-        out->arch           = PIR_ARCH_ARM64;
-        out->os             = elf_os_from_triple(triple);
-        out->ptr_bytes      = 8u;
-        out->is_big_endian  = false;
-        out->va_list_size   = 32u;
-        out->va_list_align  = 8u;
-        out->caps.max_simd_bits = 128u;
-        return true;
+    return "unknown";
+}
+
+const char *pir_target_obj_format_name(const PirTargetSpec *spec) {
+    if (!spec) return "elf";
+    if (spec->os == PIR_OS_MACOS)   return "macho";
+    if (spec->os == PIR_OS_WINDOWS) return "coff";
+    return "elf";
+}
+
+const char *pir_target_pal_name(const PirTargetSpec *spec) {
+    if (!spec) return "baremetal";
+    if (spec->os == PIR_OS_WINDOWS)   return "win32";
+    if (spec->os == PIR_OS_BAREMETAL || spec->os == PIR_OS_UNKNOWN) return "baremetal";
+    return "posix";
+}
+
+static const char *pir_target_abi_name(const PirTargetSpec *spec) {
+    if (!spec) return "elf";
+    if (spec->triple && strstr(spec->triple, "musl") != NULL) {
+        if (spec->arch == PIR_ARCH_ARM32 || spec->arch == PIR_ARCH_THUMB2)
+            return spec->caps.has_hw_fp ? "musleabihf" : "musleabi";
+        return "musl";
     }
-    if (strcmp(triple, "aarch64-apple-darwin") == 0 ||
-        strcmp(triple, "arm64-apple-darwin") == 0) {
-        out->arch           = PIR_ARCH_ARM64;
-        out->os             = PIR_OS_MACOS;
-        out->ptr_bytes      = 8u;
-        out->is_big_endian  = false;
-        out->va_list_size   = 8u;
-        out->va_list_align  = 8u;
-        out->caps.max_simd_bits = 128u;
-        return true;
+    if (spec->os == PIR_OS_LINUX) {
+        if (spec->arch == PIR_ARCH_ARM32 || spec->arch == PIR_ARCH_THUMB2)
+            return spec->caps.has_hw_fp ? "gnueabihf" : "gnueabi";
+        return "gnu";
     }
-    if (strcmp(triple, "riscv32-unknown-elf") == 0 ||
-        strcmp(triple, "riscv32-unknown-linux-gnu") == 0 ||
-        strcmp(triple, "riscv32-linux-gnu") == 0) {
-        out->arch               = PIR_ARCH_RV32;
-        out->os                 = strstr(triple, "linux") ? PIR_OS_LINUX : PIR_OS_BAREMETAL;
-        out->ptr_bytes          = 4u;
-        out->is_big_endian      = false;
-        out->va_list_size       = 4u;
-        out->va_list_align      = 4u;
-        out->caps.max_simd_bits = 0u;
-        out->caps.max_int_bits  = 32u;
-        out->caps.has_mul_wide  = true;  /* RV32M mul + mulh/mulhu (32x32->64) */
-        out->caps.has_add_carry = false; /* Flagless ISA */
-        out->caps.has_ovf_ops   = false; /* Flagless ISA */
-        out->caps.has_bitops    = false; /* Base RV32IMAFD (no Zbb) */
-        out->caps.has_switch    = true;
-        return true;
+    if (spec->os == PIR_OS_MACOS) return "darwin";
+    if (spec->os == PIR_OS_WINDOWS) {
+        if (spec->triple && (strstr(spec->triple, "gnu") != NULL ||
+                             strstr(spec->triple, "mingw") != NULL))
+            return "gnu";
+        return "msvc";
     }
-    if (strcmp(triple, "riscv64-unknown-elf") == 0 ||
-        strcmp(triple, "riscv64-unknown-linux-gnu") == 0 ||
-        strcmp(triple, "riscv64-linux-gnu") == 0 ||
-        strcmp(triple, "riscv64-unknown-freebsd") == 0 ||
-        strcmp(triple, "riscv64-freebsd") == 0 ||
-        strcmp(triple, "riscv64-unknown-openbsd") == 0 ||
-        strcmp(triple, "riscv64-openbsd") == 0) {
-        out->arch               = PIR_ARCH_RV64;
-        out->os                 = elf_os_from_triple(triple);
-        out->ptr_bytes          = 8u;
-        out->is_big_endian      = false;
-        out->va_list_size       = 8u;
-        out->va_list_align      = 8u;
-        out->caps.max_simd_bits = 0u;
-        out->caps.max_int_bits  = 64u;
-        out->caps.has_mul_wide  = true;  /* RV64M mul + mulh/mulhu (64x64->128) */
-        out->caps.has_add_carry = false; /* Flagless ISA */
-        out->caps.has_ovf_ops   = false; /* Flagless ISA */
-        out->caps.has_bitops    = false; /* Base RV64IMAFD (no Zbb) */
-        out->caps.has_switch    = true;
-        return true;
+    if (pir_os_is_bsd(spec->os)) return "bsd";
+    if (spec->arch == PIR_ARCH_ARM32 || spec->arch == PIR_ARCH_THUMB2)
+        return spec->caps.has_hw_fp ? "eabihf" : "eabi";
+    if (spec->arch == PIR_ARCH_THUMB1) return "eabi";
+    if (spec->arch == PIR_ARCH_CUSTOM) return "unknown";
+    return "elf";
+}
+
+void pir_target_canonical_triple(const PirTargetSpec *spec, char *buf, size_t cap) {
+    if (!spec || !buf || cap == 0u) return;
+    const char *an = pir_arch_name(spec->arch, spec->is_big_endian, spec->caps.has_hw_fp);
+    const char *abi = pir_target_abi_name(spec);
+    if (spec->arch == PIR_ARCH_CUSTOM) {
+        snprintf(buf, cap, "wasm32-unknown-unknown");
+    } else if (spec->os == PIR_OS_MACOS) {
+        snprintf(buf, cap, "%s-apple-darwin", an);
+    } else if (spec->os == PIR_OS_WINDOWS) {
+        snprintf(buf, cap, "%s-pc-windows-%s", an, abi);
+    } else if (spec->os == PIR_OS_LINUX) {
+        snprintf(buf, cap, "%s-unknown-linux-%s", an, abi);
+    } else if (pir_os_is_bsd(spec->os)) {
+        snprintf(buf, cap, "%s-unknown-%s", an, pir_os_name(spec->os));
+    } else if (spec->arch == PIR_ARCH_THUMB2 || spec->arch == PIR_ARCH_THUMB1) {
+        snprintf(buf, cap, "%s-none-%s", an, abi);
+    } else if (spec->arch == PIR_ARCH_ARM32) {
+        snprintf(buf, cap, "armv7-none-%s", abi);
+    } else {
+        snprintf(buf, cap, "%s-unknown-elf", an);
     }
-    if (strcmp(triple, "powerpc-unknown-elf") == 0 ||
-        strcmp(triple, "powerpc-unknown-linux-gnu") == 0 ||
-        strcmp(triple, "powerpc-linux-gnu") == 0 ||
-        strcmp(triple, "ppc32-unknown-elf") == 0) {
-        out->arch               = PIR_ARCH_PPC32;
-        out->os                 = strstr(triple, "linux") ? PIR_OS_LINUX : PIR_OS_BAREMETAL;
-        out->ptr_bytes          = 4u;
-        out->is_big_endian      = true;
-        out->va_list_size       = 12u;
-        out->va_list_align      = 4u;
-        out->caps.max_simd_bits = 0u;
-        out->caps.max_int_bits  = 32u;
-        out->caps.has_mul_wide  = true;  /* PPC32 mullw + mulhw/mulhwu (32x32->64) */
-        out->caps.has_add_carry = false;
-        out->caps.has_ovf_ops   = false;
-        out->caps.has_bitops    = false;
-        out->caps.has_switch    = true;
-        return true;
+}
+
+void pir_target_print_info(const PirTargetSpec *spec, FILE *out) {
+    if (!spec || !out) return;
+    char canon[128];
+    pir_target_canonical_triple(spec, canon, sizeof(canon));
+    const PirArchDesc *d = find_arch_desc(spec->arch);
+    uint32_t ptr_align = (spec->arch == PIR_ARCH_AVR) ? 1u : (uint32_t)spec->ptr_bytes;
+    uint32_t c_int_bytes = (spec->ptr_bytes == 2u) ? 2u : 4u;
+    uint32_t c_long_bytes = (spec->ptr_bytes == 8u && spec->os != PIR_OS_WINDOWS) ? 8u : 4u;
+    const char *sym_prefix = (spec->os == PIR_OS_MACOS) ? "_" : "";
+    const char *pal = pir_target_pal_name(spec);
+    const char *rt_pal = (spec->os == PIR_OS_WINDOWS) ? "runtime/pir_os_win32.c"
+                       : (spec->os == PIR_OS_BAREMETAL || spec->os == PIR_OS_UNKNOWN)
+                         ? "runtime/pir_os_bare.c"
+                         : "runtime/pir_os_posix.c";
+
+    fprintf(out, "triple=%s\n", canon);
+    fprintf(out, "input_triple=%s\n", spec->triple ? spec->triple : canon);
+    fprintf(out, "arch=%s\n", pir_arch_name(spec->arch, spec->is_big_endian, spec->caps.has_hw_fp));
+    fprintf(out, "os=%s\n", pir_os_name(spec->os));
+    fprintf(out, "abi=%s\n", pir_target_abi_name(spec));
+    fprintf(out, "obj_format=%s\n", pir_target_obj_format_name(spec));
+    fprintf(out, "pal=%s\n", pal);
+    fprintf(out, "ptr_bytes=%u\n", (unsigned)spec->ptr_bytes);
+    fprintf(out, "ptr_align=%u\n", (unsigned)ptr_align);
+    fprintf(out, "endian=%s\n", spec->is_big_endian ? "big" : "little");
+    fprintf(out, "c_int_bytes=%u\n", (unsigned)c_int_bytes);
+    fprintf(out, "c_long_bytes=%u\n", (unsigned)c_long_bytes);
+    fprintf(out, "va_list_size=%u\n", (unsigned)spec->va_list_size);
+    fprintf(out, "va_list_align=%u\n", (unsigned)spec->va_list_align);
+    fprintf(out, "sym_prefix=%s\n", sym_prefix);
+    fprintf(out, "max_int_bits=%u\n", (unsigned)spec->caps.max_int_bits);
+    fprintf(out, "max_simd_bits=%u\n", (unsigned)spec->caps.max_simd_bits);
+    fprintf(out, "has_hw_fp=%u\n", spec->caps.has_hw_fp ? 1u : 0u);
+    fprintf(out, "has_hw_div=%u\n", spec->caps.has_hw_div ? 1u : 0u);
+    fprintf(out, "rt_pal=%s\n", rt_pal);
+    fprintf(out, "rt_arch=%s\n", (d && d->rt_arch) ? d->rt_arch : "");
+}
+
+void pir_target_list_all(FILE *out) {
+    if (!out) return;
+    static const PirOs ALL_OSES[] = {
+        PIR_OS_LINUX, PIR_OS_MACOS, PIR_OS_WINDOWS,
+        PIR_OS_FREEBSD, PIR_OS_OPENBSD, PIR_OS_NETBSD, PIR_OS_DRAGONFLY,
+        PIR_OS_BAREMETAL
+    };
+    for (size_t i = 0u; i < sizeof(ARCH_TABLE) / sizeof(ARCH_TABLE[0]); ++i) {
+        const PirArchDesc *d = &ARCH_TABLE[i];
+        int variants = (d->arch == PIR_ARCH_MIPS32 || d->arch == PIR_ARCH_MIPS64 ||
+                        d->arch == PIR_ARCH_ARM32  || d->arch == PIR_ARCH_THUMB2) ? 2 : 1;
+        for (int v = 0; v < variants; ++v) {
+            for (size_t j = 0u; j < sizeof(ALL_OSES) / sizeof(ALL_OSES[0]); ++j) {
+                PirOs os = ALL_OSES[j];
+                if ((d->valid_os_mask & OS_BIT(os)) == 0u) continue;
+                /* BSD ARM32 is always hard-float; Linux/baremetal ARM32 has both eabihf & eabi */
+                if (d->arch == PIR_ARCH_ARM32 && pir_os_is_bsd(os) && v == 1) continue;
+                /* Linux Thumb2 is gnueabihf only */
+                if (d->arch == PIR_ARCH_THUMB2 && os == PIR_OS_LINUX && v == 1) continue;
+                PirTargetSpec sp;
+                memset(&sp, 0, sizeof(sp));
+                sp.arch          = d->arch;
+                sp.os            = os;
+                sp.ptr_bytes     = d->ptr_bytes;
+                sp.is_big_endian = ((d->arch == PIR_ARCH_MIPS32 || d->arch == PIR_ARCH_MIPS64) && v == 1)
+                                   ? false : d->is_big_endian;
+                if (d->arch == PIR_ARCH_ARM32 || d->arch == PIR_ARCH_THUMB2) {
+                    sp.caps.has_hw_fp = (v == 0);
+                } else {
+                    sp.caps.has_hw_fp = d->has_hw_fp;
+                }
+                char canon[128];
+                pir_target_canonical_triple(&sp, canon, sizeof(canon));
+                fprintf(out, "%s\n", canon);
+            }
+        }
     }
-    if (strcmp(triple, "powerpc64le-unknown-linux-gnu") == 0 ||
-        strcmp(triple, "powerpc64le-linux-gnu") == 0 ||
-        strcmp(triple, "powerpc64le-unknown-freebsd") == 0 ||
-        strcmp(triple, "ppc64le-unknown-freebsd") == 0 ||
-        strcmp(triple, "powerpc64le-unknown-openbsd") == 0 ||
-        strcmp(triple, "ppc64le-unknown-openbsd") == 0 ||
-        strcmp(triple, "powerpc64le-unknown-elf") == 0 ||
-        strcmp(triple, "powerpc64le-none-elf") == 0 ||
-        strcmp(triple, "ppc64le-unknown-linux-gnu") == 0 ||
-        strcmp(triple, "ppc64le-unknown-elf") == 0 ||
-        strcmp(triple, "powerpc64le") == 0 ||
-        strcmp(triple, "ppc64le") == 0) {
-        out->arch               = PIR_ARCH_PPC64;
-        out->os                 = elf_os_from_triple(triple);
-        out->ptr_bytes          = 8u;
-        out->is_big_endian      = false;
-        out->va_list_size       = 8u;
-        out->va_list_align      = 8u;
-        out->caps.max_simd_bits = 0u;
-        out->caps.max_int_bits  = 64u;
-        out->caps.has_mul_wide  = true;  /* PPC64 mulld + mulhd/mulhdu (64x64->128) */
-        out->caps.has_add_carry = false;
-        out->caps.has_ovf_ops   = false;
-        out->caps.has_bitops    = false;
-        out->caps.has_switch    = true;
-        out->caps.has_hw_fp     = true;  /* POWER8 IEEE-754 hardware FPU (f0..f31) */
-        out->caps.has_hw_div    = true;  /* POWER8 hardware divd/divdu/divw/divwu */
-        return true;
-    }
-    if (strcmp(triple, "s390x-unknown-linux-gnu") == 0 ||
-        strcmp(triple, "s390x-linux-gnu") == 0 ||
-        strcmp(triple, "s390x-unknown-elf") == 0 ||
-        strcmp(triple, "s390x-none-elf") == 0 ||
-        strcmp(triple, "s390x") == 0) {
-        out->arch               = PIR_ARCH_S390X;
-        out->os                 = strstr(triple, "linux") ? PIR_OS_LINUX : PIR_OS_BAREMETAL;
-        out->ptr_bytes          = 8u;
-        out->is_big_endian      = true;
-        out->va_list_size       = 32u;
-        out->va_list_align      = 8u;
-        out->caps.max_simd_bits = 0u;
-        out->caps.max_int_bits  = 64u;
-        out->caps.has_mul_wide  = true;  /* z13 mlgr (64x64->128) */
-        out->caps.has_add_carry = false;
-        out->caps.has_ovf_ops   = false;
-        out->caps.has_bitops    = false;
-        out->caps.has_switch    = true;
-        out->caps.has_hw_fp     = true;  /* z13 IEEE-754 binary FP (%f0..%f15) */
-        out->caps.has_hw_div    = true;  /* z13 dsgr/dlgr 64-bit hardware div/rem */
-        return true;
-    }
-    if (strcmp(triple, "avr-unknown-elf") == 0 ||
-        strcmp(triple, "avr-none-elf") == 0 ||
-        strcmp(triple, "avr") == 0) {
-        out->arch               = PIR_ARCH_AVR;
-        out->os                 = PIR_OS_BAREMETAL;
-        out->ptr_bytes          = 2u;
-        out->is_big_endian      = false;
-        out->va_list_size       = 2u;
-        out->va_list_align      = 1u;
-        out->caps.max_simd_bits = 0u;
-        out->caps.max_int_bits  = 16u;
-        out->caps.has_mul_wide  = true;  /* Hardware 8x8->16 mul builds 16x16->32 mul_wide */
-        out->caps.has_add_carry = false;
-        out->caps.has_ovf_ops   = false;
-        out->caps.has_bitops    = false;
-        out->caps.has_switch    = true;
-        out->caps.has_hw_fp     = false; /* Soft-float legalization (f32->i32, f64->i64) */
-        out->caps.has_hw_div    = false; /* Software 16-bit division helpers */
-        return true;
-    }
-    if (strcmp(triple, "msp430-unknown-elf") == 0 ||
-        strcmp(triple, "msp430-none-elf") == 0 ||
-        strcmp(triple, "msp430") == 0) {
-        out->arch               = PIR_ARCH_MSP430;
-        out->os                 = PIR_OS_BAREMETAL;
-        out->ptr_bytes          = 2u;
-        out->is_big_endian      = false;
-        out->va_list_size       = 2u;
-        out->va_list_align      = 2u;
-        out->caps.max_simd_bits = 0u;
-        out->caps.max_int_bits  = 16u;
-        out->caps.has_mul_wide  = false; /* Baseline MSP430 has no HW MPY; i32.c decomposes mul */
-        out->caps.has_add_carry = false;
-        out->caps.has_ovf_ops   = false;
-        out->caps.has_bitops    = false;
-        out->caps.has_switch    = true;
-        out->caps.has_hw_fp     = false; /* Soft-float legalization (f32->i32, f64->i64) */
-        out->caps.has_hw_div    = false; /* Software 16-bit division helpers */
-        return true;
-    }
-    if (strcmp(triple, "pic18-unknown-elf") == 0 ||
-        strcmp(triple, "pic18f-unknown-elf") == 0 ||
-        strcmp(triple, "pic18-none-elf") == 0 ||
-        strcmp(triple, "pic18") == 0) {
-        out->arch               = PIR_ARCH_PIC18;
-        out->os                 = PIR_OS_BAREMETAL;
-        out->ptr_bytes          = 2u;
-        out->is_big_endian      = false;
-        out->va_list_size       = 2u;
-        out->va_list_align      = 2u;
-        out->caps.max_simd_bits = 0u;
-        out->caps.max_int_bits  = 16u;
-        out->caps.has_mul_wide  = true;  /* Single-cycle 8x8->16 MULWF builds 16x16->32 mul_wide */
-        out->caps.has_add_carry = false;
-        out->caps.has_ovf_ops   = false;
-        out->caps.has_bitops    = false;
-        out->caps.has_switch    = true;
-        out->caps.has_hw_fp     = false; /* Soft-float legalization (f32->i32, f64->i64) */
-        out->caps.has_hw_div    = false; /* Software 16-bit division helpers */
-        return true;
-    }
-    if (strcmp(triple, "pic16-unknown-elf") == 0 ||
-        strcmp(triple, "pic16f-unknown-elf") == 0 ||
-        strcmp(triple, "pic16-none-elf") == 0 ||
-        strcmp(triple, "pic16") == 0) {
-        out->arch               = PIR_ARCH_PIC16;
-        out->os                 = PIR_OS_BAREMETAL;
-        out->ptr_bytes          = 2u;
-        out->is_big_endian      = false;
-        out->va_list_size       = 2u;
-        out->va_list_align      = 2u;
-        out->caps.max_simd_bits = 0u;
-        out->caps.max_int_bits  = 16u;
-        out->caps.has_mul_wide  = false; /* Enhanced Mid-Range PIC16F1xxx has no HW multiplier */
-        out->caps.has_add_carry = false;
-        out->caps.has_ovf_ops   = false;
-        out->caps.has_bitops    = false;
-        out->caps.has_switch    = true;
-        out->caps.has_hw_fp     = false; /* Soft-float legalization (f32->i32, f64->i64) */
-        out->caps.has_hw_div    = false; /* Software 16-bit division helpers */
-        return true;
-    }
-    if (strcmp(triple, "i8051-unknown-elf") == 0 ||
-        strcmp(triple, "mcs51-unknown-elf") == 0 ||
-        strcmp(triple, "8051-unknown-elf") == 0 ||
-        strcmp(triple, "i8051") == 0 ||
-        strcmp(triple, "mcs51") == 0 ||
-        strcmp(triple, "8051") == 0) {
-        out->arch               = PIR_ARCH_I8051;
-        out->os                 = PIR_OS_BAREMETAL;
-        out->ptr_bytes          = 2u;
-        out->is_big_endian      = false;
-        out->va_list_size       = 2u;
-        out->va_list_align      = 2u;
-        out->caps.max_simd_bits = 0u;
-        out->caps.max_int_bits  = 16u;
-        out->caps.has_mul_wide  = true;  /* Hardware 8x8->16 MUL AB builds 16x16->32 mul_wide */
-        out->caps.has_add_carry = false;
-        out->caps.has_ovf_ops   = false;
-        out->caps.has_bitops    = false;
-        out->caps.has_switch    = true;
-        out->caps.has_hw_fp     = false; /* Soft-float legalization (f32->i32, f64->i64) */
-        out->caps.has_hw_div    = false; /* Software 16-bit division helpers (using 8-bit DIV AB fast path) */
-        return true;
-    }
-    if (strcmp(triple, "m68k-unknown-elf") == 0 ||
-        strcmp(triple, "m68k-none-elf") == 0 ||
-        strcmp(triple, "m68k-unknown-linux-gnu") == 0 ||
-        strcmp(triple, "m68k-linux-gnu") == 0 ||
-        strcmp(triple, "m68k") == 0) {
-        out->arch               = PIR_ARCH_M68K;
-        out->os                 = strstr(triple, "linux") ? PIR_OS_LINUX : PIR_OS_BAREMETAL;
-        out->ptr_bytes          = 4u;
-        out->is_big_endian      = true;
-        out->va_list_size       = 4u;
-        out->va_list_align      = 4u;
-        out->caps.max_simd_bits = 0u;
-        out->caps.max_int_bits  = 32u;
-        out->caps.has_mul_wide  = true;  /* M68020+ muls.l / mulu.l (32x32->64) */
-        out->caps.has_add_carry = false;
-        out->caps.has_ovf_ops   = false;
-        out->caps.has_bitops    = false;
-        out->caps.has_switch    = true;
-        out->caps.has_hw_fp     = true;  /* M68040 IEEE-754 hardware FPU (%fp0..%fp7) */
-        out->caps.has_hw_div    = true;  /* M68020+ divsl.l / divul.l (32/32->32q+32r) */
-        return true;
-    }
-    if (strcmp(triple, "sparc-unknown-elf") == 0 ||
-        strcmp(triple, "sparc-none-elf") == 0 ||
-        strcmp(triple, "sparcv8-unknown-elf") == 0 ||
-        strcmp(triple, "sparc-unknown-linux-gnu") == 0 ||
-        strcmp(triple, "sparc-linux-gnu") == 0 ||
-        strcmp(triple, "sparc") == 0) {
-        out->arch               = PIR_ARCH_SPARC32;
-        out->os                 = strstr(triple, "linux") ? PIR_OS_LINUX : PIR_OS_BAREMETAL;
-        out->ptr_bytes          = 4u;
-        out->is_big_endian      = true;
-        out->va_list_size       = 4u;
-        out->va_list_align      = 4u;
-        out->caps.max_simd_bits = 0u;
-        out->caps.max_int_bits  = 32u;
-        out->caps.has_mul_wide  = true;  /* SPARCv8 smul/umul + rd %y (32x32->64) */
-        out->caps.has_add_carry = false;
-        out->caps.has_ovf_ops   = false;
-        out->caps.has_bitops    = false;
-        out->caps.has_switch    = true;
-        out->caps.has_hw_fp     = true;  /* SPARCv8 IEEE-754 FPU (%f0..%f31) */
-        out->caps.has_hw_div    = true;  /* SPARCv8 sdiv/udiv */
-        return true;
-    }
-    if (strcmp(triple, "sparc64-unknown-elf") == 0 ||
-        strcmp(triple, "sparc64-none-elf") == 0 ||
-        strcmp(triple, "sparcv9-unknown-elf") == 0 ||
-        strcmp(triple, "sparc64-unknown-linux-gnu") == 0 ||
-        strcmp(triple, "sparc64-linux-gnu") == 0 ||
-        strcmp(triple, "sparc64-unknown-freebsd") == 0 ||
-        strcmp(triple, "sparc64-unknown-openbsd") == 0 ||
-        strcmp(triple, "sparc64") == 0 ||
-        strcmp(triple, "sparcv9") == 0) {
-        out->arch               = PIR_ARCH_SPARC64;
-        out->os                 = elf_os_from_triple(triple);
-        out->ptr_bytes          = 8u;
-        out->is_big_endian      = true;
-        out->va_list_size       = 8u;
-        out->va_list_align      = 8u;
-        out->caps.max_simd_bits = 0u;
-        out->caps.max_int_bits  = 64u;
-        out->caps.has_mul_wide  = false; /* 64-bit mulx; 128-bit mul lowered via 32-bit halves */
-        out->caps.has_add_carry = false;
-        out->caps.has_ovf_ops   = false;
-        out->caps.has_bitops    = false;
-        out->caps.has_switch    = true;
-        out->caps.has_hw_fp     = true;  /* SPARCv9 IEEE-754 FPU (%f0..%f31) */
-        out->caps.has_hw_div    = true;  /* SPARCv9 sdivx/udivx */
-        return true;
-    }
-    if (strcmp(triple, "mips-unknown-elf") == 0 ||
-        strcmp(triple, "mips-none-elf") == 0 ||
-        strcmp(triple, "mipsel-unknown-elf") == 0 ||
-        strcmp(triple, "mipsel-none-elf") == 0 ||
-        strcmp(triple, "mips-unknown-linux-gnu") == 0 ||
-        strcmp(triple, "mips-linux-gnu") == 0 ||
-        strcmp(triple, "mipsel-unknown-linux-gnu") == 0 ||
-        strcmp(triple, "mipsel-linux-gnu") == 0 ||
-        strcmp(triple, "mips") == 0 ||
-        strcmp(triple, "mipsel") == 0) {
-        out->arch               = PIR_ARCH_MIPS32;
-        out->os                 = strstr(triple, "linux") ? PIR_OS_LINUX : PIR_OS_BAREMETAL;
-        out->ptr_bytes          = 4u;
-        out->is_big_endian      = (strstr(triple, "mipsel") == NULL);
-        out->va_list_size       = 4u;
-        out->va_list_align      = 4u;
-        out->caps.max_simd_bits = 0u;
-        out->caps.max_int_bits  = 32u;
-        out->caps.has_mul_wide  = true;  /* MIPS32r2 mult/multu + mfhi/mflo (32x32->64) */
-        out->caps.has_add_carry = false;
-        out->caps.has_ovf_ops   = false;
-        out->caps.has_bitops    = false;
-        out->caps.has_switch    = true;
-        out->caps.has_hw_fp     = true;  /* MIPS32r2 CP1 IEEE-754 FPU ($f0..$f30 even pairs) */
-        out->caps.has_hw_div    = true;  /* MIPS32r2 div/divu */
-        return true;
-    }
-    if (strcmp(triple, "mips64-unknown-elf") == 0 ||
-        strcmp(triple, "mips64-none-elf") == 0 ||
-        strcmp(triple, "mips64el-unknown-elf") == 0 ||
-        strcmp(triple, "mips64el-none-elf") == 0 ||
-        strcmp(triple, "mips64-unknown-linux-gnu") == 0 ||
-        strcmp(triple, "mips64-linux-gnu") == 0 ||
-        strcmp(triple, "mips64el-unknown-linux-gnu") == 0 ||
-        strcmp(triple, "mips64el-linux-gnu") == 0 ||
-        strcmp(triple, "mips64-unknown-freebsd") == 0 ||
-        strcmp(triple, "mips64el-unknown-freebsd") == 0 ||
-        strcmp(triple, "mips64") == 0 ||
-        strcmp(triple, "mips64el") == 0) {
-        out->arch               = PIR_ARCH_MIPS64;
-        out->os                 = elf_os_from_triple(triple);
-        out->ptr_bytes          = 8u;
-        out->is_big_endian      = (strstr(triple, "mips64el") == NULL);
-        out->va_list_size       = 8u;
-        out->va_list_align      = 8u;
-        out->caps.max_simd_bits = 0u;
-        out->caps.max_int_bits  = 64u;
-        out->caps.has_mul_wide  = true;  /* MIPS64r2 dmult/dmultu + mfhi/mflo (64x64->128) */
-        out->caps.has_add_carry = false;
-        out->caps.has_ovf_ops   = false;
-        out->caps.has_bitops    = false;
-        out->caps.has_switch    = true;
-        out->caps.has_hw_fp     = true;  /* MIPS64r2 CP1 64-bit FPU ($f0..$f31, FR=1) */
-        out->caps.has_hw_div    = true;  /* MIPS64r2 ddiv/ddivu */
-        return true;
-    }
-    if (strcmp(triple, "loongarch64-unknown-elf") == 0 ||
-        strcmp(triple, "loongarch64-none-elf") == 0 ||
-        strcmp(triple, "loongarch64-unknown-linux-gnu") == 0 ||
-        strcmp(triple, "loongarch64-linux-gnu") == 0 ||
-        strcmp(triple, "loongarch64") == 0) {
-        out->arch               = PIR_ARCH_LOONGARCH64;
-        out->os                 = strstr(triple, "linux") ? PIR_OS_LINUX : PIR_OS_BAREMETAL;
-        out->ptr_bytes          = 8u;
-        out->is_big_endian      = false;
-        out->va_list_size       = 8u;
-        out->va_list_align      = 8u;
-        out->caps.max_simd_bits = 0u;
-        out->caps.max_int_bits  = 64u;
-        out->caps.has_mul_wide  = true;  /* LoongArch64 mul.d + mulh.d/mulh.du (64x64->128) */
-        out->caps.has_add_carry = false;
-        out->caps.has_ovf_ops   = false;
-        out->caps.has_bitops    = false;
-        out->caps.has_switch    = true;
-        out->caps.has_hw_fp     = true;  /* LoongArch64 LP64D IEEE-754 FPU ($f0..$f31) */
-        out->caps.has_hw_div    = true;  /* LoongArch64 div.d/div.du/mod.d/mod.du */
-        return true;
-    }
-    if (strcmp(triple, "thumbv7em-none-eabihf") == 0 ||
-        strcmp(triple, "thumbv7em-unknown-eabihf") == 0 ||
-        strcmp(triple, "armv7em-none-eabihf") == 0 ||
-        strcmp(triple, "thumbv7-unknown-linux-gnueabihf") == 0 ||
-        strcmp(triple, "thumbv7em-none-eabi") == 0 ||
-        strcmp(triple, "thumbv7m-none-eabi") == 0) {
-        bool is_hf = (strstr(triple, "eabihf") != NULL);
-        out->arch               = PIR_ARCH_THUMB2;
-        out->os                 = strstr(triple, "linux") ? PIR_OS_LINUX : PIR_OS_BAREMETAL;
-        out->ptr_bytes          = 4u;
-        out->is_big_endian      = false;
-        out->va_list_size       = 4u;
-        out->va_list_align      = 4u;
-        out->caps.max_simd_bits = 0u;
-        out->caps.max_int_bits  = 32u;
-        out->caps.has_mul_wide  = true;  /* Thumb-2 umull / smull (32x32->64) */
-        out->caps.has_add_carry = false;
-        out->caps.has_ovf_ops   = false;
-        out->caps.has_bitops    = true;  /* Thumb-2 clz, rbit, rev, rev16 */
-        out->caps.has_switch    = true;
-        out->caps.has_hw_fp     = is_hf; /* FPv5-D16 hard-float or soft-float */
-        out->caps.has_hw_div    = true;  /* Thumb-2 sdiv / udiv */
-        return true;
-    }
-    if (strcmp(triple, "thumbv6m-none-eabi") == 0 ||
-        strcmp(triple, "thumbv6m-unknown-eabi") == 0 ||
-        strcmp(triple, "armv6m-none-eabi") == 0 ||
-        strcmp(triple, "armv6m-unknown-eabi") == 0 ||
-        strcmp(triple, "cortex-m0") == 0) {
-        out->arch               = PIR_ARCH_THUMB1;
-        out->os                 = PIR_OS_BAREMETAL;
-        out->ptr_bytes          = 4u;
-        out->is_big_endian      = false;
-        out->va_list_size       = 4u;
-        out->va_list_align      = 4u;
-        out->caps.max_simd_bits = 0u;
-        out->caps.max_int_bits  = 32u;
-        out->caps.has_mul_wide  = false; /* ARMv6-M has 32x32->32 muls only */
-        out->caps.has_add_carry = false;
-        out->caps.has_ovf_ops   = false;
-        out->caps.has_bitops    = false; /* ARMv6-M lacks clz / rbit */
-        out->caps.has_switch    = true;
-        out->caps.has_hw_fp     = false; /* Cortex-M0 / M0+ is soft-float */
-        out->caps.has_hw_div    = false; /* ARMv6-M lacks sdiv / udiv */
-        return true;
-    }
-    if (strcmp(triple, "xtensa-esp32-elf") == 0 ||
-        strcmp(triple, "xtensa-unknown-elf") == 0 ||
-        strcmp(triple, "xtensa-none-elf") == 0 ||
-        strcmp(triple, "xtensa-unknown-linux-gnu") == 0 ||
-        strcmp(triple, "xtensa") == 0) {
-        out->arch               = PIR_ARCH_XTENSA;
-        out->os                 = strstr(triple, "linux") ? PIR_OS_LINUX : PIR_OS_BAREMETAL;
-        out->ptr_bytes          = 4u;
-        out->is_big_endian      = false;
-        out->va_list_size       = 4u;
-        out->va_list_align      = 4u;
-        out->caps.max_simd_bits = 0u;
-        out->caps.max_int_bits  = 32u;
-        out->caps.has_mul_wide  = false; /* dc232b / portable Xtensa has 32x32->32 mull */
-        out->caps.has_add_carry = false;
-        out->caps.has_ovf_ops   = false;
-        out->caps.has_bitops    = false;
-        out->caps.has_switch    = true;
-        out->caps.has_hw_fp     = false; /* Portable IEEE-754 soft-float */
-        out->caps.has_hw_div    = true;  /* Xtensa quos / quou / rems / remu */
-        return true;
-    }
-    if (strcmp(triple, "armv7-unknown-eabihf") == 0 ||
-        strcmp(triple, "armv7-none-eabihf") == 0 ||
-        strcmp(triple, "armv7-unknown-linux-gnueabihf") == 0 ||
-        strcmp(triple, "armv7a-unknown-linux-gnueabihf") == 0 ||
-        strcmp(triple, "arm-unknown-linux-gnueabihf") == 0 ||
-        strcmp(triple, "armv7-unknown-freebsd") == 0 ||
-        strcmp(triple, "armv7-unknown-freebsd-eabihf") == 0 ||
-        strcmp(triple, "arm-unknown-freebsd") == 0 ||
-        strcmp(triple, "armv7-unknown-openbsd") == 0 ||
-        strcmp(triple, "arm-unknown-openbsd") == 0 ||
-        strcmp(triple, "armv7-unknown-eabi") == 0 ||
-        strcmp(triple, "armv7-none-eabi") == 0 ||
-        strcmp(triple, "arm-unknown-eabi") == 0 ||
-        strcmp(triple, "arm-none-eabi") == 0 ||
-        strcmp(triple, "armv7-unknown-linux-gnueabi") == 0) {
-        bool is_hf = (strstr(triple, "eabihf") != NULL ||
-                      strstr(triple, "freebsd") != NULL ||
-                      strstr(triple, "openbsd") != NULL);
-        out->arch               = PIR_ARCH_ARM32;
-        out->os                 = elf_os_from_triple(triple);
-        out->ptr_bytes          = 4u;
-        out->is_big_endian      = false;
-        out->va_list_size       = 4u;
-        out->va_list_align      = 4u;
-        out->caps.max_simd_bits = 0u;
-        out->caps.max_int_bits  = 32u;
-        out->caps.has_mul_wide  = true;  /* ARMv7-A umull / smull (32x32->64) */
-        out->caps.has_add_carry = false;
-        out->caps.has_ovf_ops   = false;
-        out->caps.has_bitops    = true;  /* ARMv7-A clz, rbit, rev, rev16 */
-        out->caps.has_switch    = true;
-        out->caps.has_hw_fp     = is_hf; /* VFPv3-D16 hard-float or soft-float */
-        out->caps.has_hw_div    = true;  /* ARMv7-A+idiv sdiv / udiv */
-        return true;
-    }
-    if (strcmp(triple, "i386-unknown-elf") == 0 ||
-        strcmp(triple, "i686-unknown-elf") == 0 ||
-        strcmp(triple, "i386-unknown-linux-gnu") == 0 ||
-        strcmp(triple, "i686-unknown-linux-gnu") == 0 ||
-        strcmp(triple, "i386-linux-gnu") == 0 ||
-        strcmp(triple, "i686-linux-gnu") == 0 ||
-        strcmp(triple, "i386-unknown-freebsd") == 0 ||
-        strcmp(triple, "i686-unknown-freebsd") == 0 ||
-        strcmp(triple, "i386-unknown-openbsd") == 0 ||
-        strcmp(triple, "i686-unknown-openbsd") == 0) {
-        out->arch               = PIR_ARCH_I386;
-        out->os                 = elf_os_from_triple(triple);
-        out->ptr_bytes          = 4u;
-        out->is_big_endian      = false;
-        out->va_list_size       = 4u;
-        out->va_list_align      = 4u;
-        out->caps.max_simd_bits = 0u;    /* Scalarized SIMD; SSE2 used for scalar f32/f64 */
-        out->caps.max_int_bits  = 32u;
-        out->caps.has_mul_wide  = true;  /* x86 32-bit mul / imul -> eax:edx */
-        out->caps.has_add_carry = true;  /* x86 add/adc/sub/sbb */
-        out->caps.has_ovf_ops   = true;  /* x86 jo/jc overflow flags */
-        out->caps.has_bitops    = true;  /* x86 bsr/bsf/bswap */
-        out->caps.has_switch    = true;
-        out->caps.has_hw_fp     = true;  /* SSE2 scalar FP + x87 st(0) C returns */
-        out->caps.has_hw_div    = true;  /* x86 32-bit div / idiv */
-        return true;
-    }
-    if (strcmp(triple, "wasm32-unknown-unknown") == 0) {
-        out->arch           = PIR_ARCH_CUSTOM;
-        out->os             = PIR_OS_BAREMETAL;
-        out->ptr_bytes      = 4u;
-        out->is_big_endian  = false;
-        out->va_list_size   = 4u;
-        out->va_list_align  = 4u;
-        out->caps.max_simd_bits = 128u;
-        return true;
-    }
-    return false;
 }
 
 bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {

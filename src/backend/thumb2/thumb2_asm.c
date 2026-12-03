@@ -465,7 +465,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             const char *d = gp_name(rd);
             const char *sname = ins->ops[1].u.sym.name;
             int64_t off = ins->ops[1].u.sym.offset;
-            if (ins->ops[1].u.sym.is_tls && target->os == PIR_OS_LINUX) {
+            if (ins->ops[1].u.sym.is_tls && pir_os_is_elf_unix(target->os)) {
                 MPReg tp = pick_tmp(rd, T2_SP);
                 uint32_t seq = ctx->local_lbl_seq++;
                 fprintf(out, "\tmrc p15, 0, %s, c13, c0, 3\n", gp_name(tp));

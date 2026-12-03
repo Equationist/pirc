@@ -52,7 +52,21 @@ typedef struct {
 
 extern PirBridgeConfig g_pir_bridge;
 
-/* Target triple mapping */
+/* Target info queried from `pirc --print-target-info` */
+typedef struct {
+	char triple[128];
+	char arch[32];
+	char os[32];
+	char abi[32];
+	char obj_format[16];
+	char pal[16];
+	int ptr_bytes;
+	bool is_big_endian;
+} PirTargetInfo;
+
+/* Target triple querying & mapping */
+bool pir_query_target_info(const char *pirc_path, const char *req_triple, PirTargetInfo *out);
+ArchOsTarget pir_target_info_to_arch_os(const PirTargetInfo *info);
 ArchOsTarget pir_target_to_arch_os(const char *triple);
 const char *pir_default_host_triple(void);
 

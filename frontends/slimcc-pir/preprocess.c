@@ -2412,82 +2412,160 @@ void init_macros(void) {
   define_macro("__STDC__", "1");
 
   define_macro("__C99_MACRO_WITH_VA_ARGS", "1");
-  define_macro("__USER_LABEL_PREFIX__",
-               (opt_pir_target && strstr(opt_pir_target, "darwin")) ? "_" : "");
+  if (pir_tinfo.loaded) {
+    define_macro("__USER_LABEL_PREFIX__", pir_tinfo.sym_prefix);
+  } else {
+    define_macro("__USER_LABEL_PREFIX__",
+                 (opt_pir_target && strstr(opt_pir_target, "darwin")) ? "_" : "");
+  }
 
-  define_macro("__unix", "1");
-  define_macro("__unix__", "1");
+  // Target OS macros driven by pirc --print-target-info (frontend-independent)
+  if (pir_tinfo.loaded) {
+    if (!strcmp(pir_tinfo.obj_format, "elf"))
+      define_macro("__ELF__", "1");
 
-  define_macro("__BYTE_ORDER__", "1234");
+    if (!strcmp(pir_tinfo.os, "linux")) {
+      define_macro("__unix", "1");
+      define_macro("__unix__", "1");
+      define_macro("__linux__", "1");
+      define_macro("__linux", "1");
+      define_macro("__gnu_linux__", "1");
+      if (!is_iso_std) {
+        define_macro("linux", "1");
+        define_macro("unix", "1");
+      }
+    } else if (!strcmp(pir_tinfo.os, "macos")) {
+      define_macro("__unix", "1");
+      define_macro("__unix__", "1");
+      define_macro("__APPLE__", "1");
+      define_macro("__MACH__", "1");
+      define_macro("__APPLE_CC__", "6000");
+    } else if (!strcmp(pir_tinfo.os, "freebsd")) {
+      define_macro("__unix", "1");
+      define_macro("__unix__", "1");
+      define_macro("__FreeBSD__", "14");
+    } else if (!strcmp(pir_tinfo.os, "openbsd")) {
+      define_macro("__unix", "1");
+      define_macro("__unix__", "1");
+      define_macro("__OpenBSD__", "1");
+    } else if (!strcmp(pir_tinfo.os, "netbsd")) {
+      define_macro("__unix", "1");
+      define_macro("__unix__", "1");
+      define_macro("__NetBSD__", "1");
+    } else if (!strcmp(pir_tinfo.os, "dragonfly")) {
+      define_macro("__unix", "1");
+      define_macro("__unix__", "1");
+      define_macro("__DragonFly__", "1");
+    } else if (!strcmp(pir_tinfo.os, "windows")) {
+      define_macro("_WIN32", "1");
+      if (pir_tinfo.ptr_bytes == 8)
+        define_macro("_WIN64", "1");
+    }
+  } else {
+    define_macro("__unix", "1");
+    define_macro("__unix__", "1");
+  }
+
   define_macro("__ORDER_BIG_ENDIAN__", "4321");
   define_macro("__ORDER_LITTLE_ENDIAN__", "1234");
+  if (pir_tinfo.loaded) {
+    if (pir_tinfo.is_big_endian) {
+      define_macro("__BYTE_ORDER__", "4321");
+      define_macro("__BIG_ENDIAN__", "1");
+    } else {
+      define_macro("__BYTE_ORDER__", "1234");
+      define_macro("__LITTLE_ENDIAN__", "1");
+    }
+  } else {
+    define_macro("__BYTE_ORDER__", "1234");
+  }
 
   define_macro("__CHAR_BIT__", "8");
   define_macro("__BITINT_MAXWIDTH__", "65535");
 
-  if (is_x64_pir_target()) {
+  if (pir_tinfo.loaded) {
+    const char *a = pir_tinfo.arch;
+    if (!strcmp(a, "x86_64")) {
+      define_macro("__x86_64__", "1");
+      define_macro("__x86_64", "1");
+      define_macro("__amd64__", "1");
+      define_macro("__amd64", "1");
+    } else if (!strcmp(a, "aarch64")) {
+      define_macro("__aarch64__", "1");
+      define_macro("__arm64__", "1");
+      define_macro("__arm64", "1");
+      define_macro("__ARM_64BIT_STATE", "1");
+      define_macro("__ARM_ARCH", "8");
+      define_macro("__AARCH64EL__", "1");
+    } else if (!strcmp(a, "i386")) {
+      define_macro("__i386__", "1");
+      define_macro("__i386", "1");
+    } else if (!strcmp(a, "riscv64")) {
+      define_macro("__riscv", "1");
+      define_macro("__riscv_xlen", "64");
+    } else if (!strcmp(a, "riscv32")) {
+      define_macro("__riscv", "1");
+      define_macro("__riscv_xlen", "32");
+    } else if (!strcmp(a, "powerpc64le")) {
+      define_macro("__powerpc__", "1");
+      define_macro("__powerpc64__", "1");
+      define_macro("__PPC64__", "1");
+    } else if (!strcmp(a, "powerpc")) {
+      define_macro("__powerpc__", "1");
+      define_macro("__PPC__", "1");
+    } else if (!strcmp(a, "sparc64")) {
+      define_macro("__sparc__", "1");
+      define_macro("__sparc64__", "1");
+      define_macro("__arch64__", "1");
+    } else if (!strcmp(a, "sparc")) {
+      define_macro("__sparc__", "1");
+    } else if (!strcmp(a, "mips64") || !strcmp(a, "mips64el")) {
+      define_macro("__mips__", "1");
+      define_macro("__mips64", "1");
+    } else if (!strcmp(a, "mips") || !strcmp(a, "mipsel")) {
+      define_macro("__mips__", "1");
+    } else if (!strcmp(a, "s390x")) {
+      define_macro("__s390__", "1");
+      define_macro("__s390x__", "1");
+    } else if (!strcmp(a, "loongarch64")) {
+      define_macro("__loongarch__", "1");
+      define_macro("__loongarch64", "1");
+    } else if (!strcmp(a, "m68k")) {
+      define_macro("__m68k__", "1");
+    } else if (!strcmp(a, "xtensa")) {
+      define_macro("__xtensa__", "1");
+    } else if (!strcmp(a, "armv7") || !strcmp(a, "thumbv7em") ||
+               !strcmp(a, "thumbv7m") || !strcmp(a, "thumbv6m")) {
+      define_macro("__arm__", "1");
+      define_macro("__ARMEL__", "1");
+      if (strncmp(a, "thumb", 5) == 0)
+        define_macro("__thumb__", "1");
+      if (strncmp(a, "thumbv7", 7) == 0)
+        define_macro("__thumb2__", "1");
+    } else if (!strcmp(a, "avr")) {
+      define_macro("__AVR__", "1");
+      define_macro("__AVR", "1");
+    } else if (!strcmp(a, "msp430")) {
+      define_macro("__MSP430__", "1");
+    } else if (!strcmp(a, "pic18")) {
+      define_macro("__PIC18__", "1");
+    } else if (!strcmp(a, "pic16")) {
+      define_macro("__PIC16__", "1");
+    } else if (!strcmp(a, "i8051")) {
+      define_macro("__MCS51__", "1");
+    } else if (!strcmp(a, "wasm32")) {
+      define_macro("__wasm32__", "1");
+    }
+  } else if (is_x64_pir_target()) {
     define_macro("__x86_64__", "1");
     define_macro("__x86_64", "1");
     define_macro("__amd64__", "1");
     define_macro("__amd64", "1");
     define_macro("__LITTLE_ENDIAN__", "1");
   } else if (is_ilp32_pir_target()) {
-    const char *t = opt_pir_target;
-    bool is_be = strncmp(t, "powerpc-", 8) == 0 || strncmp(t, "ppc32", 5) == 0 ||
-                 strncmp(t, "sparc-", 6) == 0 || strncmp(t, "sparcv8", 7) == 0 ||
-                 strncmp(t, "sparc32", 7) == 0 || strcmp(t, "sparc") == 0 ||
-                 strncmp(t, "m68k", 4) == 0 ||
-                 strncmp(t, "mips-", 5) == 0 || strcmp(t, "mips") == 0;
-    if (is_be) {
-      define_macro("__BYTE_ORDER__", "4321");
-      define_macro("__BIG_ENDIAN__", "1");
-    } else {
-      define_macro("__LITTLE_ENDIAN__", "1");
-    }
-    if (strncmp(t, "thumb", 5) == 0 || strncmp(t, "armv7", 5) == 0 ||
-        strncmp(t, "armv6", 5) == 0 || strncmp(t, "arm-", 4) == 0 ||
-        strcmp(t, "cortex-m0") == 0) {
-      define_macro("__arm__", "1");
-      define_macro("__ARMEL__", "1");
-      if (strncmp(t, "thumb", 5) == 0 || strcmp(t, "cortex-m0") == 0)
-        define_macro("__thumb__", "1");
-      if (strncmp(t, "thumbv7", 7) == 0 || strncmp(t, "armv7em", 7) == 0)
-        define_macro("__thumb2__", "1");
-    } else if (strncmp(t, "i386", 4) == 0 || strncmp(t, "i686", 4) == 0) {
-      define_macro("__i386__", "1");
-      define_macro("__i386", "1");
-    } else if (strncmp(t, "riscv32", 7) == 0) {
-      define_macro("__riscv", "1");
-      define_macro("__riscv_xlen", "32");
-    } else if (strncmp(t, "mips", 4) == 0) {
-      define_macro("__mips__", "1");
-    } else if (strncmp(t, "powerpc", 7) == 0 || strncmp(t, "ppc32", 5) == 0) {
-      define_macro("__powerpc__", "1");
-    } else if (strncmp(t, "sparc", 5) == 0) {
-      define_macro("__sparc__", "1");
-    } else if (strncmp(t, "m68k", 4) == 0) {
-      define_macro("__m68k__", "1");
-    } else if (strncmp(t, "xtensa", 6) == 0) {
-      define_macro("__xtensa__", "1");
-    } else if (strncmp(t, "wasm32", 6) == 0) {
-      define_macro("__wasm32__", "1");
-    }
-  } else if (is_ip16_pir_target()) {
-    const char *t = opt_pir_target;
     define_macro("__LITTLE_ENDIAN__", "1");
-    if (strncmp(t, "avr", 3) == 0) {
-      define_macro("__AVR__", "1");
-      define_macro("__AVR", "1");
-    } else if (strncmp(t, "msp430", 6) == 0) {
-      define_macro("__MSP430__", "1");
-    } else if (strncmp(t, "pic16", 5) == 0) {
-      define_macro("__PIC16__", "1");
-    } else if (strncmp(t, "pic18", 5) == 0) {
-      define_macro("__PIC18__", "1");
-    } else if (strncmp(t, "i8051", 5) == 0 || strncmp(t, "mcs51", 5) == 0 ||
-               strncmp(t, "8051", 4) == 0) {
-      define_macro("__MCS51__", "1");
-    }
+  } else if (is_ip16_pir_target()) {
+    define_macro("__LITTLE_ENDIAN__", "1");
   } else {
     define_macro("__aarch64__", "1");
     define_macro("__arm64__", "1");
@@ -2500,7 +2578,7 @@ void init_macros(void) {
   define_macro("__SLIMCC_PIR__", "1");
 
   if (!is_iso_std) {
-    if (!is_ilp32_pir_target() && !is_ip16_pir_target())
+    if (pir_ptr_size() == 8)
       define_macro("__SIZEOF_INT128__", "16");
   }
 
@@ -2918,19 +2996,33 @@ Token *preprocess(const char *file, StringArray *incls, StringArray *imacros) {
 Token *prepare_parse(Token *tok) {
   {
     Token *cur;
-    bool is_arm64_linux = !is_x64_pir_target() && !is_ilp32_pir_target() &&
-                          !is_ip16_pir_target() &&
-                          opt_pir_target && strstr(opt_pir_target, "linux") != NULL;
-    const char *int128_defs = !is_iso_std
+    const char *va_defs;
+    if (pir_tinfo.loaded) {
+      if (!strcmp(pir_tinfo.arch, "x86_64") && pir_tinfo.va_list_size == 24)
+        va_defs = "typedef struct { unsigned int gp_offset; unsigned int fp_offset; void *overflow_arg_area; void *reg_save_area; } __builtin_va_list[1];";
+      else if (!strcmp(pir_tinfo.arch, "aarch64") && pir_tinfo.va_list_size == 32)
+        va_defs = "typedef struct __va_list { void *__stack; void *__gr_top; void *__vr_top; int __gr_offs; int __vr_offs; } __builtin_va_list;";
+      else if (!strcmp(pir_tinfo.arch, "s390x") && pir_tinfo.va_list_size == 32)
+        va_defs = "typedef struct __va_list_tag { long __gpr; long __fpr; void *__overflow_arg_area; void *__reg_save_area; } __builtin_va_list[1];";
+      else if (!strcmp(pir_tinfo.arch, "powerpc") && pir_tinfo.va_list_size == 12)
+        va_defs = "typedef struct __va_list_tag { unsigned char gpr; unsigned char fpr; unsigned short reserved; void *overflow_arg_area; void *reg_save_area; } __builtin_va_list[1];";
+      else
+        va_defs = "typedef char *__builtin_va_list;";
+    } else {
+      bool is_arm64_linux = !is_x64_pir_target() && !is_ilp32_pir_target() &&
+                            !is_ip16_pir_target() &&
+                            opt_pir_target && strstr(opt_pir_target, "linux") != NULL;
+      va_defs = is_x64_pir_target()
+        ? "typedef struct { unsigned int gp_offset; unsigned int fp_offset; void *overflow_arg_area; void *reg_save_area; } __builtin_va_list[1];"
+        : is_arm64_linux
+        ? "typedef struct __va_list { void *__stack; void *__gr_top; void *__vr_top; int __gr_offs; int __vr_offs; } __builtin_va_list;"
+        : "typedef char *__builtin_va_list;";
+    }
+    const char *int128_defs = (!is_iso_std && pir_ptr_size() == 8)
       ? "typedef unsigned __int128 __uint128_t;"
         "typedef __int128 __int128_t;"
       : "typedef struct { unsigned long long __lo, __hi; } __attribute__((aligned(16))) __uint128_t;"
         "typedef struct { unsigned long long __lo, __hi; } __attribute__((aligned(16))) __int128_t;";
-    const char *va_defs = is_x64_pir_target()
-      ? "typedef struct { unsigned int gp_offset; unsigned int fp_offset; void *overflow_arg_area; void *reg_save_area; } __builtin_va_list[1];"
-      : is_arm64_linux
-      ? "typedef struct __va_list { void *__stack; void *__gr_top; void *__vr_top; int __gr_offs; int __vr_offs; } __builtin_va_list;"
-      : "typedef char *__builtin_va_list;";
     char *builtins_src = format("%s%s", va_defs, int128_defs);
     Token *head = tokenize(new_file("slimcc_builtins", builtins_src),
                            NULL, &cur);

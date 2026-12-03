@@ -33,22 +33,27 @@ void platform_init_driver(void) {
 }
 
 void platform_init_cc1(void) {
-  define_macro("__ELF__", "1");
-  define_macro("__linux__", "1");
-  define_macro("__linux", "1");
-  define_macro("__gnu_linux__", "1");
-  if (!is_iso_std) {
-    define_macro("linux", "1");
-    define_macro("unix", "1");
+  bool is_target_linux = !pir_tinfo.loaded || strcmp(pir_tinfo.os, "linux") == 0;
+  if (is_target_linux) {
+    define_macro("__ELF__", "1");
+    define_macro("__linux__", "1");
+    define_macro("__linux", "1");
+    define_macro("__gnu_linux__", "1");
+    if (!is_iso_std) {
+      define_macro("linux", "1");
+      define_macro("unix", "1");
+    }
+    define_macro("__PIC__", "2");
+    define_macro("__pic__", "2");
+    define_macro("__NO_INLINE__", "1");
   }
-  define_macro("__PIC__", "2");
-  define_macro("__pic__", "2");
-  define_macro("__NO_INLINE__", "1");
 
   if (is_ip16_pir_target())
     init_ty_ip16();
   else if (is_ilp32_pir_target())
     init_ty_ilp32();
+  else if (is_llp64_pir_target())
+    init_ty_llp64();
   else
     init_ty_lp64();
 }

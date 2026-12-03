@@ -4,8 +4,13 @@
 # Makefile for ada95-pir (Ada 95 -> ASIS 2.0 -> Checker -> PIR frontend + runtime)
 
 ROOT      := $(abspath ../..)
+HOST_OS   := $(shell uname -s)
+ifeq ($(HOST_OS),Darwin)
 SDK_PATH  := $(shell xcrun --show-sdk-path 2>/dev/null || echo /Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk)
 LINKER_FL := -B/usr/bin -Wl,-syslibroot,$(SDK_PATH)
+else
+LINKER_FL :=
+endif
 CC        ?= cc
 CFLAGS    ?= -std=c99 -O2 -Wall -Wextra -Werror
 

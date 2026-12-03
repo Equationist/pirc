@@ -1016,6 +1016,7 @@ int64_t bit_size(Type *ty);
 int64_t bitint_buffer_size(Type *ty);
 int32_t bitfield_footprint(Member *mem);
 void init_ty_lp64(void);
+void init_ty_llp64(void);
 void init_ty_ilp32(void);
 void init_ty_ip16(void);
 Type *copy_type(Type *ty);
@@ -1149,13 +1150,42 @@ extern const char *opt_pirc;
 extern const char *opt_pir_target;
 extern StringArray opt_ld_flags;
 
+typedef struct {
+  bool loaded;
+  char canon_triple[128];
+  char arch[32];
+  char os[32];
+  char abi[32];
+  char obj_format[16];
+  char pal[16];
+  char sym_prefix[8];
+  int  ptr_bytes;
+  int  ptr_align;
+  bool is_big_endian;
+  int  c_int_bytes;
+  int  c_long_bytes;
+  int  va_list_size;
+  int  va_list_align;
+  int  max_int_bits;
+  int  max_simd_bits;
+  bool has_hw_fp;
+  bool has_hw_div;
+} PirTargetInfo;
+
+extern PirTargetInfo pir_tinfo;
+void pir_init_target_info(void);
+
 static inline bool is_x64_pir_target(void) {
+  if (pir_tinfo.loaded)
+    return strcmp(pir_tinfo.arch, "x86_64") == 0;
   return opt_pir_target &&
          (strncmp(opt_pir_target, "x86_64", 6) == 0 ||
           strncmp(opt_pir_target, "amd64", 5) == 0);
 }
 
 static inline bool is_ilp32_pir_target(void) {
+  if (pir_tinfo.loaded)
+    return pir_tinfo.ptr_bytes == 4;
   if (!opt_pir_target)
     return false;
   const char *t = opt_pir_target;
@@ -1182,6 +1212,8 @@ static inline bool is_ilp32_pir_target(void) {
 }
 
 static inline bool is_ip16_pir_target(void) {
+  if (pir_tinfo.loaded)
+    return pir_tinfo.ptr_bytes == 2;
   if (!opt_pir_target)
     return false;
   const char *t = opt_pir_target;
@@ -1194,20 +1226,35 @@ static inline bool is_ip16_pir_target(void) {
          strncmp(t, "8051", 4) == 0;
 }
 
+static inline bool is_llp64_pir_target(void) {
+  if (pir_tinfo.loaded)
+    return pir_tinfo.ptr_bytes == 8 && pir_tinfo.c_long_bytes == 4;
+  return opt_pir_target &&
+         (strstr(opt_pir_target, "windows") != NULL ||
+          strstr(opt_pir_target, "mingw") != NULL);
+}
+
 static inline bool is_avr_pir_target(void) {
+  if (pir_tinfo.loaded)
+    return strcmp(pir_tinfo.arch, "avr") == 0;
   return opt_pir_target && strncmp(opt_pir_target, "avr", 3) == 0;
 }
 
 static inline int pir_ptr_size(void) {
+  if (pir_tinfo.loaded && pir_tinfo.ptr_bytes > 0)
+    return pir_tinfo.ptr_bytes;
   return is_ip16_pir_target() ? 2 : is_ilp32_pir_target() ? 4 : 8;
 }
 
 static inline int pir_ptr_align(void) {
+  if (pir_tinfo.loaded && pir_tinfo.ptr_align > 0)
+    return pir_tinfo.ptr_align;
   return is_avr_pir_target() ? 1 : pir_ptr_size();
 }
 
 static inline const char *pir_ptr_int_ty(void) {
-  return is_ip16_pir_target() ? "i16" : is_ilp32_pir_target() ? "i32" : "i64";
+  int sz = pir_ptr_size();
+  return sz == 2 ? "i16" : sz == 4 ? "i32" : "i64";
 }
 extern int opt_pir_opt_level;
 

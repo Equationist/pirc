@@ -26,7 +26,7 @@ pub const std_options: std.Options = .{
 pub const CliOptions = struct {
     input_path: []const u8 = "",
     output_path: ?[]const u8 = null,
-    target_triple: []const u8 = "aarch64-apple-darwin",
+    target_triple: ?[]const u8 = null,
     zig_lib_dir: ?[]const u8 = null,
     zig_mode: std.lang.Optimize = .fast,
     emit_pir: bool = false,
@@ -40,29 +40,164 @@ pub const CliOptions = struct {
     pirc_path: ?[]const u8 = null,
 };
 
-fn parseTargetToZig(triple: []const u8) !std.Target.Query {
-    const zig_triple: []const u8 = if (mem.eql(u8, triple, "aarch64-apple-darwin") or mem.eql(u8, triple, "arm64-apple-darwin"))
-        "aarch64-macos"
-    else if (mem.eql(u8, triple, "x86_64-apple-darwin"))
-        "x86_64-macos"
-    else if (mem.eql(u8, triple, "x86_64-unknown-linux-gnu") or mem.eql(u8, triple, "x86_64-linux-gnu"))
-        "x86_64-linux-gnu"
-    else if (mem.eql(u8, triple, "aarch64-unknown-linux-gnu") or mem.eql(u8, triple, "aarch64-linux-gnu"))
-        "aarch64-linux-gnu"
-    else if (mem.eql(u8, triple, "x86_64-pc-windows-msvc") or mem.eql(u8, triple, "x86_64-windows-msvc"))
-        "x86_64-windows-msvc"
-    else if (mem.eql(u8, triple, "aarch64-pc-windows-msvc") or mem.eql(u8, triple, "aarch64-windows-msvc"))
-        "aarch64-windows-msvc"
-    else if (mem.eql(u8, triple, "riscv64-unknown-linux-gnu") or mem.eql(u8, triple, "riscv64-linux-gnu"))
-        "riscv64-linux-gnu"
-    else if (mem.eql(u8, triple, "riscv32-unknown-elf") or mem.eql(u8, triple, "riscv32-unknown-linux-gnu"))
-        "riscv32-freestanding"
-    else if (mem.eql(u8, triple, "i386-unknown-linux-gnu") or mem.eql(u8, triple, "i686-unknown-linux-gnu"))
-        "x86-linux-gnu"
-    else
-        triple;
+const PirTargetInfo = struct {
+    triple: []const u8 = "",
+    arch: []const u8 = "",
+    os: []const u8 = "",
+    abi: []const u8 = "",
+    obj_format: []const u8 = "",
+    pal: []const u8 = "",
+};
 
-    var q = try std.Target.Query.parse(.{ .arch_os_abi = zig_triple });
+fn queryPircTargetInfo(
+    arena: mem.Allocator,
+    io: Io,
+    pirc: []const u8,
+    requested_triple: ?[]const u8,
+) !PirTargetInfo {
+    var argv_buf: [3][]const u8 = undefined;
+    var argc: usize = 0;
+    argv_buf[argc] = pirc;
+    argc += 1;
+    if (requested_triple) |t| {
+        argv_buf[argc] = try std.fmt.allocPrint(arena, "--target={s}", .{t});
+        argc += 1;
+    }
+    argv_buf[argc] = "--print-target-info";
+    argc += 1;
+
+    const res = std.process.run(arena, io, .{
+        .argv = argv_buf[0..argc],
+    }) catch |err| {
+        std.process.fatal("zig-pir: failed to invoke '{s}' for target info: {t}", .{ pirc, err });
+    };
+
+    const exit_ok = switch (res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!exit_ok) {
+        if (res.stderr.len > 0) {
+            std.debug.print("{s}", .{res.stderr});
+        } else if (requested_triple) |t| {
+            std.debug.print("zig-pir: unsupported target '{s}'\n", .{t});
+        }
+        std.process.exit(1);
+    }
+
+    var info: PirTargetInfo = .{};
+    var lines = mem.splitScalar(u8, res.stdout, '\n');
+    while (lines.next()) |raw_line| {
+        const line = mem.trimEnd(u8, raw_line, "\r");
+        if (line.len == 0) continue;
+        const eq = mem.indexOfScalar(u8, line, '=') orelse continue;
+        const k = line[0..eq];
+        const v = line[eq + 1 ..];
+        if (mem.eql(u8, k, "triple")) info.triple = v
+        else if (mem.eql(u8, k, "arch")) info.arch = v
+        else if (mem.eql(u8, k, "os")) info.os = v
+        else if (mem.eql(u8, k, "abi")) info.abi = v
+        else if (mem.eql(u8, k, "obj_format")) info.obj_format = v
+        else if (mem.eql(u8, k, "pal")) info.pal = v;
+    }
+    if (info.triple.len == 0 or info.arch.len == 0 or info.os.len == 0) {
+        std.process.fatal("zig-pir: malformed --print-target-info output from '{s}'", .{pirc});
+    }
+    return info;
+}
+
+fn pirInfoToZigQuery(arena: mem.Allocator, info: PirTargetInfo) !std.Target.Query {
+    const zig_arch: []const u8 = if (mem.eql(u8, info.arch, "x86_64"))
+        "x86_64"
+    else if (mem.eql(u8, info.arch, "aarch64"))
+        "aarch64"
+    else if (mem.eql(u8, info.arch, "i386"))
+        "x86"
+    else if (mem.eql(u8, info.arch, "riscv64"))
+        "riscv64"
+    else if (mem.eql(u8, info.arch, "riscv32"))
+        "riscv32"
+    else if (mem.eql(u8, info.arch, "powerpc64le"))
+        "powerpc64le"
+    else if (mem.eql(u8, info.arch, "powerpc"))
+        "powerpc"
+    else if (mem.eql(u8, info.arch, "armv7"))
+        "arm"
+    else if (mem.startsWith(u8, info.arch, "thumb"))
+        "thumb"
+    else if (mem.eql(u8, info.arch, "mips64"))
+        "mips64"
+    else if (mem.eql(u8, info.arch, "mips64el"))
+        "mips64el"
+    else if (mem.eql(u8, info.arch, "mips"))
+        "mips"
+    else if (mem.eql(u8, info.arch, "mipsel"))
+        "mipsel"
+    else if (mem.eql(u8, info.arch, "sparc64"))
+        "sparc64"
+    else if (mem.eql(u8, info.arch, "sparc"))
+        "sparc"
+    else if (mem.eql(u8, info.arch, "s390x"))
+        "s390x"
+    else if (mem.eql(u8, info.arch, "loongarch64"))
+        "loongarch64"
+    else if (mem.eql(u8, info.arch, "m68k"))
+        "m68k"
+    else if (mem.eql(u8, info.arch, "xtensa"))
+        "xtensa"
+    else if (mem.eql(u8, info.arch, "avr"))
+        "avr"
+    else if (mem.eql(u8, info.arch, "msp430"))
+        "msp430"
+    else if (mem.eql(u8, info.arch, "wasm32"))
+        "wasm32"
+    else
+        std.process.fatal("zig-pir: Zig frontend does not support architecture '{s}'", .{info.arch});
+
+    const zig_os: []const u8 = if (mem.eql(u8, info.os, "linux"))
+        "linux"
+    else if (mem.eql(u8, info.os, "macos"))
+        "macos"
+    else if (mem.eql(u8, info.os, "windows"))
+        "windows"
+    else if (mem.eql(u8, info.os, "freebsd"))
+        "freebsd"
+    else if (mem.eql(u8, info.os, "openbsd"))
+        "openbsd"
+    else if (mem.eql(u8, info.os, "netbsd"))
+        "netbsd"
+    else if (mem.eql(u8, info.os, "dragonfly"))
+        "dragonfly"
+    else if (mem.eql(u8, info.os, "baremetal"))
+        "freestanding"
+    else
+        std.process.fatal("zig-pir: Zig frontend does not support OS '{s}'", .{info.os});
+
+    const zig_abi: ?[]const u8 = if (mem.eql(u8, info.os, "linux")) blk: {
+        const is_musl = mem.eql(u8, info.abi, "musl");
+        if (mem.eql(u8, info.arch, "armv7")) {
+            break :blk if (is_musl) "musleabihf" else "gnueabihf";
+        } else if (mem.eql(u8, info.arch, "mips64") or mem.eql(u8, info.arch, "mips64el")) {
+            break :blk if (is_musl) "muslabi64" else "gnuabi64";
+        } else {
+            break :blk if (is_musl) "musl" else "gnu";
+        }
+    } else if (mem.eql(u8, info.os, "windows")) blk: {
+        break :blk if (mem.eql(u8, info.abi, "gnu")) "gnu" else "msvc";
+    } else if (mem.eql(u8, info.os, "baremetal")) blk: {
+        if (mem.startsWith(u8, info.arch, "thumb") or mem.eql(u8, info.arch, "armv7"))
+            break :blk "eabi";
+        break :blk "none";
+    } else null;
+
+    const zig_triple = if (zig_abi) |abi|
+        try std.fmt.allocPrint(arena, "{s}-{s}-{s}", .{ zig_arch, zig_os, abi })
+    else
+        try std.fmt.allocPrint(arena, "{s}-{s}", .{ zig_arch, zig_os });
+
+    var q = std.Target.Query.parse(.{ .arch_os_abi = zig_triple }) catch |err| {
+        std.process.fatal("zig-pir: Zig failed to parse target '{s}' (from '{s}'): {t}", .{ zig_triple, info.triple, err });
+    };
     // Force `.c` object format in the frontend config so Zig never requires LLVM/LLD
     // for any target architecture; we set `emit_bin = .no` so Zig's C backend never runs.
     q.ofmt = .c;
@@ -172,7 +307,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 \\Usage: zig-pir [options] <input.zig>
                 \\  --emit-pir             Emit PIR v0.3.0 HIR text (stdout or -o)
                 \\  --dump-air             Dump legalized Zig AIR to stderr
-                \\  --target=<triple>      PIR target triple (default: aarch64-apple-darwin)
+                \\  --target=<triple>      PIR target triple (default: pirc host triple)
                 \\  --zig-mode=<mode>      Zig optimize mode (Debug|ReleaseSafe|ReleaseFast|ReleaseSmall)
                 \\  --zig-lib=<dir>        Path to upstream Zig lib/ directory
                 \\  --pirc=<path>          Path to pirc binary (or PIRC env var)
@@ -213,7 +348,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     });
     defer dirs.deinit(io);
 
-    const target_query = try parseTargetToZig(opts.target_triple);
+    const tinfo = try queryPircTargetInfo(arena, io, pirc, opts.target_triple);
+    const canonical_triple = tinfo.triple;
+
+    const target_query = try pirInfoToZigQuery(arena, tinfo);
     const resolved_target: Module.ResolvedTarget = .{
         .result = std.zig.resolveTargetQueryOrFatal(io, target_query),
         .is_native_os = false,
@@ -305,7 +443,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const pt: Zcu.PerThread = .{ .zcu = zcu, .tid = tid };
 
     // Initialize PIR module and collect exports.
-    var mod = pm.PirModule.init(gpa, arena, pt, opts.target_triple);
+    var mod = pm.PirModule.init(gpa, arena, pt, canonical_triple);
     defer mod.deinit();
 
     try mod.collectExports();
@@ -358,7 +496,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     try writeFileAll(io, tmp_pir, pir_text);
     defer Io.Dir.cwd().deleteFile(io, tmp_pir) catch {};
 
-    const target_arg = try std.fmt.allocPrint(arena, "--target={s}", .{opts.target_triple});
+    const target_arg = try std.fmt.allocPrint(arena, "--target={s}", .{canonical_triple});
 
     if (opts.verify_hir) {
         const rc = try runSubprocess(io, &.{ pirc, "--verify-hir", tmp_pir });
@@ -397,10 +535,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var link_argv: std.ArrayList([]const u8) = .empty;
     defer link_argv.deinit(gpa);
     try link_argv.append(gpa, "cc");
-    if (mem.eql(u8, opts.target_triple, "aarch64-apple-darwin") or mem.eql(u8, opts.target_triple, "arm64-apple-darwin")) {
-        try link_argv.appendSlice(gpa, &.{ "-arch", "arm64" });
-    } else if (mem.eql(u8, opts.target_triple, "x86_64-apple-darwin")) {
-        try link_argv.appendSlice(gpa, &.{ "-arch", "x86_64" });
+    if (mem.eql(u8, tinfo.os, "macos")) {
+        if (mem.eql(u8, tinfo.arch, "aarch64")) {
+            try link_argv.appendSlice(gpa, &.{ "-arch", "arm64" });
+        } else if (mem.eql(u8, tinfo.arch, "x86_64")) {
+            try link_argv.appendSlice(gpa, &.{ "-arch", "x86_64" });
+        }
     }
     try link_argv.appendSlice(gpa, &.{ tmp_obj, "-o", out_exe, "-lm" });
 

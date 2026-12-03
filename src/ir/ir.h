@@ -823,11 +823,18 @@ typedef enum {
     PIR_OS_WINDOWS,
     PIR_OS_FREEBSD,
     PIR_OS_OPENBSD,
+    PIR_OS_NETBSD,
+    PIR_OS_DRAGONFLY,
     PIR_OS_BAREMETAL
 } PirOs;
 
+static inline bool pir_os_is_bsd(PirOs os) {
+    return os == PIR_OS_FREEBSD || os == PIR_OS_OPENBSD ||
+           os == PIR_OS_NETBSD  || os == PIR_OS_DRAGONFLY;
+}
+
 static inline bool pir_os_is_elf_unix(PirOs os) {
-    return os == PIR_OS_LINUX || os == PIR_OS_FREEBSD || os == PIR_OS_OPENBSD;
+    return os == PIR_OS_LINUX || pir_os_is_bsd(os);
 }
 
 typedef enum {

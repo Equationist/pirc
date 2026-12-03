@@ -316,6 +316,13 @@ test-ada83: $(BIN_SAN)
 bench-ada83: $(BIN)
 	PIRC=./$(BIN) bash tests/benchmarks_ada83/run_ada_benchmarks.sh
 
+# Cross-target Arch x OS matrix gate (all 90 canonical targets)
+test-target-matrix: $(BIN)
+	bash tests/run_target_matrix.sh ./$(BIN)
+
+test-frontend-qemu-matrix: $(BIN)
+	bash tests/run_frontend_qemu_matrix.sh ./$(BIN)
+
 # Ada 95 -> ASIS 2.0 -> PIR frontend (ada95c + ada95_bind + pure-Ada 95 runtime)
 ada95-pir: $(BIN)
 	$(MAKE) -C frontends/ada95-pir all

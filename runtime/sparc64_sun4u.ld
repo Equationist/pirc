@@ -23,12 +23,24 @@ SECTIONS
     }
 
     .data : ALIGN(16) {
-        *(.data .data.* .tdata .tdata.*)
+        *(.data .data.*)
+    }
+
+    .tdata : ALIGN(16) {
+        __tdata_start = .;
+        *(.tdata .tdata.*)
+        __tdata_end = .;
+    }
+
+    .tbss (NOLOAD) : ALIGN(16) {
+        __tbss_start = .;
+        *(.tbss .tbss.*)
+        __tbss_end = .;
     }
 
     .bss (NOLOAD) : ALIGN(16) {
         __bss_start = .;
-        *(.bss .bss.* .tbss .tbss.* COMMON)
+        *(.bss .bss.* COMMON)
         . = ALIGN(16);
         __bss_end = .;
     }

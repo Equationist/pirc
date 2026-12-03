@@ -229,7 +229,7 @@ pub const PirModule = struct {
             .target = target,
             .ptr_bits = ptr_bits,
             .ptr_bytes = ptr_bytes,
-            .ptr_int_ty = if (ptr_bits <= 32) .i32 else .i64,
+            .ptr_int_ty = if (ptr_bits <= 16) .i16 else if (ptr_bits <= 32) .i32 else .i64,
             .endian = target.cpu.arch.endian(),
             .globals_buf = Buf.init(gpa),
             .funcs_buf = Buf.init(gpa),
@@ -786,7 +786,9 @@ pub const PirModule = struct {
                 switch (resolved) {
                     .sym => |s| try db.writeReloc(s.name, s.offset, self.ptr_bytes),
                     .int => |addr| {
-                        if (self.ptr_bytes == 4) {
+                        if (self.ptr_bytes == 2) {
+                            try db.writeInt(u16, @truncate(addr), self.endian);
+                        } else if (self.ptr_bytes == 4) {
                             try db.writeInt(u32, @truncate(addr), self.endian);
                         } else {
                             try db.writeInt(u64, addr, self.endian);
@@ -1105,7 +1107,9 @@ pub const PirModule = struct {
                 const s = ename.toSlice(self.ip);
                 var len_db = DataBuilder.init(self.gpa);
                 defer len_db.deinit();
-                if (self.ptr_bytes == 4) {
+                if (self.ptr_bytes == 2) {
+                    try len_db.writeInt(u16, @intCast(s.len), self.endian);
+                } else if (self.ptr_bytes == 4) {
                     try len_db.writeInt(u32, @intCast(s.len), self.endian);
                 } else {
                     try len_db.writeInt(u64, @intCast(s.len), self.endian);

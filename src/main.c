@@ -106,8 +106,30 @@ static const char *host_default_triple(void) {
     return "aarch64-apple-darwin";
 #elif defined(__APPLE__) && defined(__x86_64__)
     return "x86_64-apple-darwin";
+#elif defined(__FreeBSD__) && defined(__aarch64__)
+    return "aarch64-unknown-freebsd";
+#elif defined(__FreeBSD__) && defined(__x86_64__)
+    return "x86_64-unknown-freebsd";
+#elif defined(__OpenBSD__) && defined(__aarch64__)
+    return "aarch64-unknown-openbsd";
+#elif defined(__OpenBSD__) && defined(__x86_64__)
+    return "x86_64-unknown-openbsd";
+#elif defined(__NetBSD__) && defined(__aarch64__)
+    return "aarch64-unknown-netbsd";
+#elif defined(__NetBSD__) && defined(__x86_64__)
+    return "x86_64-unknown-netbsd";
+#elif defined(__DragonFly__)
+    return "x86_64-unknown-dragonfly";
 #elif defined(__aarch64__)
     return "aarch64-unknown-linux-gnu";
+#elif defined(__riscv) && (__riscv_xlen == 64)
+    return "riscv64-unknown-linux-gnu";
+#elif defined(__powerpc64__) && defined(__LITTLE_ENDIAN__)
+    return "powerpc64le-unknown-linux-gnu";
+#elif defined(__s390x__)
+    return "s390x-unknown-linux-gnu";
+#elif defined(__loongarch64)
+    return "loongarch64-unknown-linux-gnu";
 #else
     return "x86_64-unknown-linux-gnu";
 #endif
@@ -117,6 +139,8 @@ static void print_usage(void) {
     fprintf(stderr,
             "Usage: pirc [options] <input.pir>\n"
             "  --version           Print version\n"
+            "  --print-target-info Print canonical key=value metadata for --target (or host)\n"
+            "  --list-targets      List all supported canonical Arch x OS target triples\n"
             "  --verify-hir        Parse and verify as HIR\n"
             "  --verify-lir        Parse and verify as LIR\n"
             "  --verify-only       Parse and verify (HIR by default, or LIR with --lir)\n"
@@ -200,7 +224,7 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
             }
             char target_flag[128];
             snprintf(target_flag, sizeof(target_flag), "--target=%s",
-                     (target->os == PIR_OS_FREEBSD || target->os == PIR_OS_OPENBSD)
+                     pir_os_is_bsd(target->os)
                      ? target->triple : "powerpc64le-unknown-linux-gnu");
             execlp(ppc_cc, ppc_cc, target_flag, "-mcpu=pwr8",
                    "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
@@ -272,7 +296,7 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
             char target_flag[128];
             snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
             if (target->caps.has_hw_fp) {
-                if (target->os == PIR_OS_FREEBSD || target->os == PIR_OS_OPENBSD) {
+                if (pir_os_is_bsd(target->os)) {
                     execlp(arm_cc, arm_cc, target_flag, "-march=armv7-a", "-mfpu=vfpv3-d16",
                            "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
                 } else {
@@ -375,8 +399,21 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
             snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
             execlp(la_cc, la_cc, target_flag, "-mabi=lp64d", "-fno-pic",
                    "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-        } else if (target && (target->os == PIR_OS_WINDOWS || target->os == PIR_OS_FREEBSD ||
-                              target->os == PIR_OS_OPENBSD)) {
+#if defined(__linux__) && defined(__aarch64__)
+        } else if (target && target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_ARM64) {
+            execlp("cc", "cc", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
+#elif defined(__linux__) && defined(__x86_64__)
+        } else if (target && target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_X86_64) {
+            execlp("cc", "cc", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
+#elif defined(__linux__) && defined(__riscv) && (__riscv_xlen == 64)
+        } else if (target && target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_RV64) {
+            execlp("cc", "cc", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
+#elif defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+        } else if (target && pir_os_is_bsd(target->os)) {
+            execlp("cc", "cc", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
+#endif
+        } else if (target && (target->os == PIR_OS_WINDOWS || pir_os_is_bsd(target->os) ||
+                              target->os == PIR_OS_BAREMETAL)) {
             const char *cross_cc = getenv(target->os == PIR_OS_WINDOWS ? "PIRC_WIN_CC" : "PIRC_BSD_CC");
             if (!cross_cc || !cross_cc[0]) {
                 if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
@@ -390,17 +427,19 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
             snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
             execlp(cross_cc, cross_cc, target_flag,
                    "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-#if defined(__linux__) && defined(__aarch64__)
-        } else if (target && target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_ARM64) {
-            execlp("cc", "cc", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-#elif defined(__linux__) && defined(__x86_64__)
-        } else if (target && target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_X86_64) {
-            execlp("cc", "cc", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-#endif
         } else if (target && target->triple) {
+            const char *cross_cc = "cc";
+#if defined(__APPLE__)
+            if (target->os != PIR_OS_MACOS) {
+                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
+                    cross_cc = "/opt/homebrew/opt/llvm/bin/clang";
+                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
+                    cross_cc = "/usr/local/opt/llvm/bin/clang";
+            }
+#endif
             char target_flag[128];
             snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
-            execlp("cc", "cc", target_flag, "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
+            execlp(cross_cc, cross_cc, target_flag, "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
         } else {
             execlp("cc", "cc", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
         }
@@ -438,6 +477,8 @@ static void dump_module_layout(const PirModule *mod, const PirTargetSpec *target
 
 int main(int argc, char **argv) {
     bool do_version     = false;
+    bool do_print_tinfo = false;
+    bool do_list_tgts   = false;
     bool do_verify      = false;
     bool do_verify_only = false;
     bool want_hir       = false;
@@ -460,6 +501,10 @@ int main(int argc, char **argv) {
         const char *arg = argv[i];
         if (strcmp(arg, "--version") == 0) {
             do_version = true;
+        } else if (strcmp(arg, "--print-target-info") == 0) {
+            do_print_tinfo = true;
+        } else if (strcmp(arg, "--list-targets") == 0) {
+            do_list_tgts = true;
         } else if (strcmp(arg, "-O0") == 0) {
             opt_level = 0;
         } else if (strcmp(arg, "-O1") == 0) {
@@ -545,6 +590,26 @@ int main(int argc, char **argv) {
 
     if (do_version) {
         printf("pirc 1.0.0 (PIR Specification v1.0.0)\n");
+        return 0;
+    }
+
+    if (do_list_tgts) {
+        pir_target_list_all(stdout);
+        return 0;
+    }
+
+    if (do_print_tinfo) {
+        const char *tstr = target_override ? target_override : host_default_triple();
+        PirTargetSpec tspec;
+        if (!pir_target_from_triple(tstr, &tspec)) {
+            fprintf(stderr, "pirc: unsupported target triple '%s'\n", tstr);
+            return 1;
+        }
+        if (caps_profile && !pir_target_apply_caps(&tspec, caps_profile)) {
+            fprintf(stderr, "pirc: unknown caps profile '%s'\n", caps_profile);
+            return 1;
+        }
+        pir_target_print_info(&tspec, stdout);
         return 0;
     }
 

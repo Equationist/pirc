@@ -1,4 +1,5 @@
 #include "slimcc.h"
+#include <fcntl.h>
 
 typedef enum {
   FILE_NONE = 0,
@@ -74,6 +75,105 @@ const char *opt_pir_target = "aarch64-apple-darwin";
 #endif
 int opt_pir_opt_level = 2;
 StringArray opt_ld_flags;
+PirTargetInfo pir_tinfo;
+
+static void copy_field(char *dst, size_t cap, const char *val) {
+  size_t n = strlen(val);
+  if (n >= cap) n = cap - 1;
+  memcpy(dst, val, n);
+  dst[n] = '\0';
+}
+
+void pir_init_target_info(void) {
+  static const char *last_target = NULL;
+  static const char *last_pirc = NULL;
+  const char *pirc_bin = (opt_pirc && opt_pirc[0]) ? opt_pirc : default_as;
+  if (!pirc_bin || !pirc_bin[0])
+    pirc_bin = "pirc";
+  if (pir_tinfo.loaded && last_target == opt_pir_target && last_pirc == pirc_bin)
+    return;
+
+  memset(&pir_tinfo, 0, sizeof(pir_tinfo));
+  last_target = opt_pir_target;
+  last_pirc = pirc_bin;
+
+  int pfd[2];
+  if (pipe(pfd) != 0)
+    return;
+
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(pfd[0]);
+    close(pfd[1]);
+    return;
+  }
+  if (pid == 0) {
+    close(pfd[0]);
+    dup2(pfd[1], STDOUT_FILENO);
+    close(pfd[1]);
+    int devnull = open("/dev/null", O_WRONLY);
+    if (devnull >= 0) {
+      dup2(devnull, STDERR_FILENO);
+      close(devnull);
+    }
+    const char *argv_q[5];
+    int k = 0;
+    argv_q[k++] = pirc_bin;
+    if (opt_pir_target && opt_pir_target[0]) {
+      argv_q[k++] = "--target";
+      argv_q[k++] = opt_pir_target;
+    }
+    argv_q[k++] = "--print-target-info";
+    argv_q[k] = NULL;
+    execvp(pirc_bin, (char *const *)argv_q);
+    _exit(127);
+  }
+
+  close(pfd[1]);
+  FILE *fp = fdopen(pfd[0], "r");
+  char line[256];
+  bool got_arch = false;
+  if (fp) {
+    while (fgets(line, sizeof(line), fp)) {
+      size_t len = strlen(line);
+      while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+        line[--len] = '\0';
+      char *eq = strchr(line, '=');
+      if (!eq) continue;
+      *eq = '\0';
+      const char *key = line;
+      const char *val = eq + 1;
+      if (!strcmp(key, "triple"))             copy_field(pir_tinfo.canon_triple, sizeof(pir_tinfo.canon_triple), val);
+      else if (!strcmp(key, "arch"))          { copy_field(pir_tinfo.arch, sizeof(pir_tinfo.arch), val); got_arch = true; }
+      else if (!strcmp(key, "os"))            copy_field(pir_tinfo.os, sizeof(pir_tinfo.os), val);
+      else if (!strcmp(key, "abi"))           copy_field(pir_tinfo.abi, sizeof(pir_tinfo.abi), val);
+      else if (!strcmp(key, "obj_format"))    copy_field(pir_tinfo.obj_format, sizeof(pir_tinfo.obj_format), val);
+      else if (!strcmp(key, "pal"))           copy_field(pir_tinfo.pal, sizeof(pir_tinfo.pal), val);
+      else if (!strcmp(key, "sym_prefix"))    copy_field(pir_tinfo.sym_prefix, sizeof(pir_tinfo.sym_prefix), val);
+      else if (!strcmp(key, "ptr_bytes"))     pir_tinfo.ptr_bytes = atoi(val);
+      else if (!strcmp(key, "ptr_align"))     pir_tinfo.ptr_align = atoi(val);
+      else if (!strcmp(key, "endian"))        pir_tinfo.is_big_endian = (strcmp(val, "big") == 0);
+      else if (!strcmp(key, "c_int_bytes"))   pir_tinfo.c_int_bytes = atoi(val);
+      else if (!strcmp(key, "c_long_bytes"))  pir_tinfo.c_long_bytes = atoi(val);
+      else if (!strcmp(key, "va_list_size"))  pir_tinfo.va_list_size = atoi(val);
+      else if (!strcmp(key, "va_list_align")) pir_tinfo.va_list_align = atoi(val);
+      else if (!strcmp(key, "max_int_bits"))  pir_tinfo.max_int_bits = atoi(val);
+      else if (!strcmp(key, "max_simd_bits")) pir_tinfo.max_simd_bits = atoi(val);
+      else if (!strcmp(key, "has_hw_fp"))     pir_tinfo.has_hw_fp = (atoi(val) != 0);
+      else if (!strcmp(key, "has_hw_div"))    pir_tinfo.has_hw_div = (atoi(val) != 0);
+    }
+    fclose(fp);
+  } else {
+    close(pfd[0]);
+  }
+  int st = 0;
+  while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+  if (WIFEXITED(st) && WEXITSTATUS(st) == 0 && got_arch) {
+    pir_tinfo.loaded = true;
+    if (pir_tinfo.canon_triple[0])
+      dumpmachine_str = pir_tinfo.canon_triple;
+  }
+}
 static StringArray asm_pp_args;
 static bool opt_emit_pir;
 static const char *opt_MF;
@@ -397,6 +497,7 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
     }
 
     if (!strcmp(argv[i], "-dumpmachine")) {
+      pir_init_target_info();
       if (!dumpmachine_str)
         error("'-dumpmachine' not configured");
       puts(dumpmachine_str);
@@ -945,6 +1046,8 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
     if (file_exists(as_b))
       default_as = as_b;
   }
+
+  pir_init_target_info();
 
   build_incl_paths(opt_B, opt_nostdinc, &isystem, &idirafter);
 

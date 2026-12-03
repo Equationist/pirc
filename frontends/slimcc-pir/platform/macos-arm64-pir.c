@@ -72,24 +72,29 @@ void platform_init_driver(void) {
 }
 
 void platform_init_cc1(void) {
-  define_macro("__APPLE__", "1");
-  define_macro("__MACH__", "1");
-  define_macro("__APPLE_CC__", "6000");
-  define_macro("__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__", "140000");
-  define_macro("__DARWIN_C_LEVEL", "200809L");
-  define_macro("__DYNAMIC__", "1");
-  define_macro("__PIC__", "2");
-  define_macro("__pic__", "2");
-  /* Prevent macOS SDK headers from trying to use clang blocks/availability/inline asm tricks */
-  define_macro("__NO_INLINE__", "1");
-  define_macro("__DARWIN_NO_LONG_LONG", "0");
-  /* macOS 15+ <math.h> unconditionally declares _Float16 prototypes */
-  define_macro("_Float16", "float");
+  bool is_target_macos = !pir_tinfo.loaded || strcmp(pir_tinfo.os, "macos") == 0;
+  if (is_target_macos) {
+    define_macro("__APPLE__", "1");
+    define_macro("__MACH__", "1");
+    define_macro("__APPLE_CC__", "6000");
+    define_macro("__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__", "140000");
+    define_macro("__DARWIN_C_LEVEL", "200809L");
+    define_macro("__DYNAMIC__", "1");
+    define_macro("__PIC__", "2");
+    define_macro("__pic__", "2");
+    /* Prevent macOS SDK headers from trying to use clang blocks/availability/inline asm tricks */
+    define_macro("__NO_INLINE__", "1");
+    define_macro("__DARWIN_NO_LONG_LONG", "0");
+    /* macOS 15+ <math.h> unconditionally declares _Float16 prototypes */
+    define_macro("_Float16", "float");
+  }
 
   if (is_ip16_pir_target())
     init_ty_ip16();
   else if (is_ilp32_pir_target())
     init_ty_ilp32();
+  else if (is_llp64_pir_target())
+    init_ty_llp64();
   else
     init_ty_lp64();
 }

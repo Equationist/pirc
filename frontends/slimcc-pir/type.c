@@ -110,6 +110,66 @@ void init_ty_lp64(void) {
   ety_of_int = ETY_I32;
 }
 
+void init_ty_llp64(void) {
+  ty_nullptr->size = 8; ty_nullptr->align = 8;
+  ty_long->size    = 4; ty_long->align    = 4;
+  ty_ulong->size   = 4; ty_ulong->align   = 4;
+
+  define_macro("_LLP64", "1");
+  define_macro("__LLP64__", "1");
+  define_macro("__SIZEOF_POINTER__", "8");
+
+#ifdef BOOTSTRAP_NO_LDOUBLE
+  define_macro("__SIZEOF_LONG_DOUBLE__", "8");
+#else
+  define_macro("__SIZEOF_LONG_DOUBLE__", "16");
+#endif
+  define_macro("__SIZEOF_DOUBLE__", "8");
+  define_macro("__SIZEOF_FLOAT__", "4");
+  define_macro("__SIZEOF_LONG_LONG__", "8");
+  define_macro("__SIZEOF_LONG__", "4");
+  define_macro("__SIZEOF_INT__", "4");
+  define_macro("__SIZEOF_SHORT__", "2");
+
+  define_macro("__LONG_LONG_MAX__", "0x7fffffffffffffffLL");
+  define_macro("__LONG_MAX__", "0x7fffffffL");
+  define_macro("__INT_MAX__", "0x7fffffff");
+  define_macro("__SHRT_MAX__", "0x7fff");
+  define_macro("__SCHAR_MAX__", "0x7f");
+
+  define_macro("__SIZEOF_SIZE_T__", "8");
+  define_macro("__SIZEOF_PTRDIFF_T__", "8");
+  define_macro("__SIZEOF_WCHAR_T__", "2");
+
+  define_macro("__SIZE_TYPE__", "long long unsigned int");
+  define_macro("__PTRDIFF_TYPE__", "long long int");
+  define_macro("__WCHAR_TYPE__", "short unsigned int");
+
+  define_macro("__INTMAX_TYPE__", "long long int");
+  define_macro("__UINTMAX_TYPE__", "long long unsigned int");
+
+  ty_size_t = ty_ullong;
+  ty_ptrdiff_t = ty_llong;
+  ty_wchar_t = ty_ushort;
+
+  ty_intmax_t = ty_llong;
+  ty_uintmax_t = ty_ullong;
+
+  ty_char16_t = ty_ushort;
+  ty_char32_t = ty_uint;
+
+  enum_ty[ETY_I8] = ty_char;
+  enum_ty[ETY_U8] = ty_uchar;
+  enum_ty[ETY_I16] = ty_short;
+  enum_ty[ETY_U16] = ty_ushort;
+  enum_ty[ETY_I32] = ty_int;
+  enum_ty[ETY_U32] = ty_uint;
+  enum_ty[ETY_I64] = ty_llong;
+  enum_ty[ETY_U64] = ty_ullong;
+
+  ety_of_int = ETY_I32;
+}
+
 void init_ty_ilp32(void) {
   ty_nullptr->size = 4; ty_nullptr->align = 4;
   ty_long->size    = 4; ty_long->align    = 4;

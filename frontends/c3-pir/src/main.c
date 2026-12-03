@@ -35,24 +35,8 @@ static void c3_cleanup(void)
 
 static const char *arch_os_to_c3_flag(ArchOsTarget t)
 {
-	switch (t)
-	{
-		case MACOS_AARCH64:   return "macos-aarch64";
-		case MACOS_X64:       return "macos-x64";
-		case LINUX_X64:       return "linux-x64";
-		case LINUX_AARCH64:   return "linux-aarch64";
-		case LINUX_RISCV64:   return "linux-riscv64";
-		case LINUX_RISCV32:   return "linux-riscv32";
-		case ELF_RISCV32:     return "elf-riscv32";
-		case WINDOWS_X64:     return "windows-x64";
-		case WINDOWS_AARCH64: return "windows-aarch64";
-		case FREEBSD_X64:     return "freebsd-x64";
-		case OPENBSD_X64:     return "openbsd-x64";
-		case LINUX_X86:       return "linux-x86";
-		case WASM32:          return "wasm32";
-		case WASM64:          return "wasm64";
-		default:              return NULL;
-	}
+	if (t >= 0 && t <= ARCH_OS_TARGET_LAST) return arch_os_target[t];
+	return NULL;
 }
 
 static bool path_exists(const char *path)
@@ -165,7 +149,7 @@ static void print_usage(void)
 
 int main(int argc, char *argv[])
 {
-	const char *target_triple = pir_default_host_triple();
+	const char *target_triple = NULL;
 	const char *output_path   = NULL;
 	const char *stdlib_dir    = NULL;
 	const char *pirc_path     = NULL;
@@ -306,6 +290,18 @@ int main(int argc, char *argv[])
 	char *auto_stdlib  = stdlib_dir ? strdup(stdlib_dir) : default_stdlib_dir(self_dir);
 	char *resolved_pirc = pirc_path ? strdup(pirc_path) : default_pirc_path(self_dir);
 
+	PirTargetInfo tinfo;
+	if (!pir_query_target_info(resolved_pirc, target_triple, &tinfo))
+	{
+		fprintf(stderr, "c3-pir: unsupported or invalid target '%s'\n",
+		        target_triple ? target_triple : "<host>");
+		free(self_dir);
+		free(auto_stdlib);
+		free(resolved_pirc);
+		return 1;
+	}
+	target_triple = tinfo.triple;
+
 	/* Configure bridge global state */
 	memset(&g_pir_bridge, 0, sizeof(g_pir_bridge));
 	g_pir_bridge.target_triple  = target_triple;
@@ -332,7 +328,7 @@ int main(int argc, char *argv[])
 		c3_argv[c3_argc++] = "--stdlib";
 		c3_argv[c3_argc++] = auto_stdlib;
 	}
-	ArchOsTarget aot = pir_target_to_arch_os(target_triple);
+	ArchOsTarget aot = pir_target_info_to_arch_os(&tinfo);
 	const char *c3_tgt = arch_os_to_c3_flag(aot);
 	if (c3_tgt)
 	{
@@ -468,18 +464,19 @@ int main(int argc, char *argv[])
 		char *cc_argv[128];
 		int cc_argc = 0;
 		cc_argv[cc_argc++] = "cc";
-#if defined(__APPLE__)
-		if (strcmp(target_triple, "x86_64-apple-darwin") == 0)
+		if (strcmp(tinfo.os, "macos") == 0)
 		{
-			cc_argv[cc_argc++] = "-arch";
-			cc_argv[cc_argc++] = "x86_64";
+			if (strcmp(tinfo.arch, "x86_64") == 0)
+			{
+				cc_argv[cc_argc++] = "-arch";
+				cc_argv[cc_argc++] = "x86_64";
+			}
+			else if (strcmp(tinfo.arch, "aarch64") == 0)
+			{
+				cc_argv[cc_argc++] = "-arch";
+				cc_argv[cc_argc++] = "arm64";
+			}
 		}
-		else if (strcmp(target_triple, "aarch64-apple-darwin") == 0 || strcmp(target_triple, "arm64-apple-darwin") == 0)
-		{
-			cc_argv[cc_argc++] = "-arch";
-			cc_argv[cc_argc++] = "arm64";
-		}
-#endif
 		cc_argv[cc_argc++] = tmp_s;
 		cc_argv[cc_argc++] = "-o";
 		cc_argv[cc_argc++] = (char *)out_bin;

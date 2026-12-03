@@ -22,11 +22,7 @@ ADA95_BIND="$SCRIPT_DIR/bin/ada95_bind"
 RTL_DIR="$SCRIPT_DIR/rtl"
 PIRC="${PIRC:-$ROOT/build/pirc}"
 
-HOST_ARCH="$(uname -m 2>/dev/null || echo arm64)"
-case "$HOST_ARCH" in
-    x86_64|amd64) TARGET="x86_64-apple-darwin" ;;
-    *)            TARGET="aarch64-apple-darwin" ;;
-esac
+TARGET=""
 
 OPT="-O2"
 CHECKS_FLAG="--checks"
@@ -54,7 +50,7 @@ Options:
   --main=<unit>       Specify main library procedure name for binding
   --bind <unit>       Bind and link main library procedure from library (-L)
   -O0 | -O1 | -O2     Optimization level passed to pirc (default: -O2)
-  --target=<triple>   Target triple (aarch64-apple-darwin | x86_64-apple-darwin)
+  --target=<triple>   Target triple (default: pirc host triple)
   --no-checks         Suppress Ada runtime range/index/overflow checks
   --checks            Enable Ada runtime checks (default)
   --check-only        Parse and semantically check only (no codegen)
@@ -103,6 +99,32 @@ done
 if [ ${#SRCS[@]} -eq 0 ] && [ "$BIND_ONLY" -eq 0 ]; then
     usage 1
 fi
+
+# Query canonical target metadata from pirc (single source of truth).
+if [ -n "$TARGET" ]; then
+    PIRC_TINFO="$("$PIRC" --target="$TARGET" --print-target-info)" || exit 1
+else
+    PIRC_TINFO="$("$PIRC" --print-target-info)" || exit 1
+fi
+PIRC_TRIPLE=""
+PIRC_ARCH=""
+PIRC_OS=""
+PIRC_PAL=""
+PIRC_RT_PAL=""
+while IFS='=' read -r _k _v; do
+    case "$_k" in
+        triple) PIRC_TRIPLE="$_v" ;;
+        arch)   PIRC_ARCH="$_v" ;;
+        os)     PIRC_OS="$_v" ;;
+        pal)    PIRC_PAL="$_v" ;;
+        rt_pal) PIRC_RT_PAL="$_v" ;;
+    esac
+done <<< "$PIRC_TINFO"
+if [ -z "$PIRC_TRIPLE" ]; then
+    echo "ada95-pir: failed to query target info from '$PIRC'" >&2
+    exit 1
+fi
+TARGET="$PIRC_TRIPLE"
 
 if [ -n "$LIB_DIR" ]; then
     mkdir -p "$LIB_DIR/objs"
@@ -185,16 +207,44 @@ OBJS+=("$BIND_OBJ")
 
 [ -z "$OUTPUT" ] && OUTPUT="a.out"
 
-case "$TARGET" in
-    aarch64-apple-darwin*) CC_ARCH="arm64";  RT_SFX="arm64" ;;
-    x86_64-apple-darwin*)  CC_ARCH="x86_64"; RT_SFX="x64"   ;;
-    *) echo "ada95-pir: unsupported link target '$TARGET'" >&2; exit 1 ;;
-esac
-
-cc -arch "$CC_ARCH" "${OBJS[@]}" ${EXTRA_LINK[@]+"${EXTRA_LINK[@]}"} \
-    "$SCRIPT_DIR/build/ada95_rt_${RT_SFX}.o" \
-    "$SCRIPT_DIR/build/ada95_io_${RT_SFX}.o" \
-    "$SCRIPT_DIR/build/ada95_conc_${RT_SFX}.o" \
-    "$SCRIPT_DIR/build/pir_rt_${RT_SFX}.o" \
-    "$SCRIPT_DIR/build/pir_os_${RT_SFX}.o" \
-    -lm -lpthread -o "$OUTPUT"
+if [ "$PIRC_OS" = "macos" ] && { [ "$PIRC_ARCH" = "aarch64" ] || [ "$PIRC_ARCH" = "x86_64" ]; }; then
+    if [ "$PIRC_ARCH" = "aarch64" ]; then
+        CC_ARCH="arm64"; RT_SFX="arm64"
+    else
+        CC_ARCH="x86_64"; RT_SFX="x64"
+    fi
+    "${CC:-cc}" -arch "$CC_ARCH" "${OBJS[@]}" ${EXTRA_LINK[@]+"${EXTRA_LINK[@]}"} \
+        "$SCRIPT_DIR/build/ada95_rt_${RT_SFX}.o" \
+        "$SCRIPT_DIR/build/ada95_io_${RT_SFX}.o" \
+        "$SCRIPT_DIR/build/ada95_conc_${RT_SFX}.o" \
+        "$SCRIPT_DIR/build/pir_rt_${RT_SFX}.o" \
+        "$SCRIPT_DIR/build/pir_os_${RT_SFX}.o" \
+        -lm -lpthread -o "$OUTPUT"
+else
+    # Build & cache the pure-Ada 95 + PIR + PAL runtime on demand for non-macOS targets
+    SAFE_TGT="$(printf '%s' "$TARGET" | tr -c 'A-Za-z0-9_' '_')"
+    RT_DIR="$SCRIPT_DIR/build/rt_cache/$SAFE_TGT"
+    mkdir -p "$RT_DIR"
+    if [ ! -f "$RT_DIR/.ready" ]; then
+        rm -rf "$RT_DIR/lib"
+        "$0" --no-checks -O2 --target="$TARGET" -L "$RT_DIR/lib" -c "$SCRIPT_DIR/runtime/ada95_rt_sys.ads"
+        "$0" --no-checks -O2 --target="$TARGET" -L "$RT_DIR/lib" -c "$SCRIPT_DIR/runtime/ada95_rt_core.ads"
+        "$0" --no-checks -O2 --target="$TARGET" -L "$RT_DIR/lib" -c "$SCRIPT_DIR/runtime/ada95_rt_core.adb" -o "$RT_DIR/ada95_rt_core.o"
+        "$0" --no-checks -O2 --target="$TARGET" -L "$RT_DIR/lib" -c "$SCRIPT_DIR/runtime/ada95_rt_io.ads"
+        "$0" --no-checks -O2 --target="$TARGET" -L "$RT_DIR/lib" -c "$SCRIPT_DIR/runtime/ada95_rt_io.adb" -o "$RT_DIR/ada95_rt_io.o"
+        "$0" --no-checks -O2 --target="$TARGET" -L "$RT_DIR/lib" -c "$SCRIPT_DIR/runtime/ada95_rt_conc.ads"
+        "$0" --no-checks -O2 --target="$TARGET" -L "$RT_DIR/lib" -c "$SCRIPT_DIR/runtime/ada95_rt_conc.adb" -o "$RT_DIR/ada95_rt_conc.o"
+        "$PIRC" --target="$TARGET" -O2 -c "$SCRIPT_DIR/runtime/ada95_rt_pir.pir" -o "$RT_DIR/ada95_rt_pir.o"
+        "${CC:-cc}" -std=c99 -O2 -c "$ROOT/runtime/pir_rt.c" -o "$RT_DIR/pir_rt.o"
+        "${CC:-cc}" -std=c99 -O2 -c "$ROOT/$PIRC_RT_PAL" -o "$RT_DIR/pir_os.o"
+        touch "$RT_DIR/.ready"
+    fi
+    "${CC:-cc}" "${OBJS[@]}" ${EXTRA_LINK[@]+"${EXTRA_LINK[@]}"} \
+        "$RT_DIR/ada95_rt_core.o" \
+        "$RT_DIR/ada95_rt_pir.o" \
+        "$RT_DIR/ada95_rt_io.o" \
+        "$RT_DIR/ada95_rt_conc.o" \
+        "$RT_DIR/pir_rt.o" \
+        "$RT_DIR/pir_os.o" \
+        -lm -lpthread -o "$OUTPUT"
+fi
