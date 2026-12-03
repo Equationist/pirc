@@ -591,6 +591,29 @@ typedef enum {
 } MVecArr;
 
 typedef enum {
+    PIR_VCVT_NONE = 0,
+    PIR_VCVT_SEXT_B2H,   /* v8i8  -> v8i16 */
+    PIR_VCVT_SEXT_H2W,   /* v4i16 -> v4i32 */
+    PIR_VCVT_SEXT_W2D,   /* v2i32 -> v2i64 */
+    PIR_VCVT_ZEXT_B2H,   /* v8i8  -> v8i16 */
+    PIR_VCVT_ZEXT_H2W,   /* v4i16 -> v4i32 */
+    PIR_VCVT_ZEXT_W2D,   /* v2i32 -> v2i64 */
+    PIR_VCVT_TRUNC_H2B,  /* v8i16 -> v8i8  */
+    PIR_VCVT_TRUNC_W2H,  /* v4i32 -> v4i16 */
+    PIR_VCVT_TRUNC_D2W,  /* v2i64 -> v2i32 */
+    PIR_VCVT_SITOFP_W2S, /* v4i32 -> v4f32 (or v2i32 -> v2f32) */
+    PIR_VCVT_UITOFP_W2S, /* v4i32 -> v4f32 (or v2i32 -> v2f32) */
+    PIR_VCVT_SITOFP_D2D, /* v2i64 -> v2f64 */
+    PIR_VCVT_UITOFP_D2D, /* v2i64 -> v2f64 */
+    PIR_VCVT_FPTOSI_S2W, /* v4f32 -> v4i32 (or v2f32 -> v2i32) */
+    PIR_VCVT_FPTOUI_S2W, /* v4f32 -> v4i32 (or v2f32 -> v2i32) */
+    PIR_VCVT_FPTOSI_D2D, /* v2f64 -> v2i64 */
+    PIR_VCVT_FPTOUI_D2D, /* v2f64 -> v2i64 */
+    PIR_VCVT_FPEXT_S2D,  /* v2f32 -> v2f64 */
+    PIR_VCVT_FPTRUNC_D2S /* v2f64 -> v2f32 */
+} PirVecCvtKind;
+
+typedef enum {
     MADDR_OFFSET = 0,   /* [base, #imm] */
     MADDR_PRE_INDEX,    /* [base, #imm]! */
     MADDR_POST_INDEX    /* [base], #imm */
@@ -1223,7 +1246,43 @@ typedef enum {
     MI_T2_CALL_IND,         /* blx reg */
     MI_T2_SWITCH_TBL,       /* PC-relative jump table dispatch */
     MI_T2_RET,              /* epilogue marker before frame pass */
-    MI_T2_TRAP              /* bl __pir_t2_trap (exits with code 132) */
+    MI_T2_TRAP,             /* bl __pir_t2_trap (exits with code 132) */
+
+    /* Target-independent 128-bit Vector SIMD MIR opcodes (shared across PPC64 VSX,
+     * s390x z13 VX, LoongArch64 LSX, RV64 RVV, and MIPS64 MSA).
+     * All vector vregs use MREG_CLASS_FP with byte_size == 16u so width == 16u on
+     * MI_COPY / MI_LOAD_SLOT / MI_STORE_SLOT unambiguously denotes a vector reg. */
+    MI_VEC_LD,              /* dst_v, base_gp, imm_disp (width = 8|16, arr = MVecArr) */
+    MI_VEC_ST,              /* src_v, base_gp, imm_disp (width = 8|16, arr = MVecArr) */
+    MI_VEC_ZERO,            /* dst_v (width = 16) */
+    MI_VEC_SPLAT,           /* dst_v, src_gp_or_fp (width = 16, arr, aux_id = is_fp_src) */
+    MI_VEC_EXTRACT,         /* dst_gp_or_fp, src_v, imm_lane (width = 16, arr, is_signed, aux_id = is_fp_dst) */
+    MI_VEC_INSERT,          /* dst_v, src_v, elem_gp_or_fp, imm_lane (width = 16, arr, aux_id = is_fp_src) */
+    MI_VEC_SHUFFLE,         /* dst_v, va, vb, imm_lo8, imm_hi8 (width = 16, arr; 16 byte indices 0..31) */
+    MI_VEC_ADD,             /* dst_v, lhs_v, rhs_v (arr) */
+    MI_VEC_SUB,             /* dst_v, lhs_v, rhs_v (arr) */
+    MI_VEC_MUL,             /* dst_v, lhs_v, rhs_v (arr) */
+    MI_VEC_NEG,             /* dst_v, src_v (arr) */
+    MI_VEC_AND,             /* dst_v, lhs_v, rhs_v (width = 16) */
+    MI_VEC_OR,              /* dst_v, lhs_v, rhs_v (width = 16) */
+    MI_VEC_XOR,             /* dst_v, lhs_v, rhs_v (width = 16) */
+    MI_VEC_SHL,             /* dst_v, lhs_v, rhs_v (arr; masked mod elem_bits) */
+    MI_VEC_SHR,             /* dst_v, lhs_v, rhs_v (arr; logical right shift, masked) */
+    MI_VEC_SAR,             /* dst_v, lhs_v, rhs_v (arr; arithmetic right shift, masked) */
+    MI_VEC_CMP,             /* dst_v, lhs_v, rhs_v, cond (arr; all-1s / all-0s per lane) */
+    MI_VEC_SELECT,          /* dst_v, mask_v, tv_v, fv_v (arr; bit/lane select, mask is all-1s/0s) */
+    MI_VEC_FADD,            /* dst_v, lhs_v, rhs_v (arr = 2S|4S|2D) */
+    MI_VEC_FSUB,            /* dst_v, lhs_v, rhs_v (arr = 2S|4S|2D) */
+    MI_VEC_FMUL,            /* dst_v, lhs_v, rhs_v (arr = 2S|4S|2D) */
+    MI_VEC_FDIV,            /* dst_v, lhs_v, rhs_v (arr = 2S|4S|2D) */
+    MI_VEC_FNEG,            /* dst_v, src_v (arr = 2S|4S|2D) */
+    MI_VEC_FABS,            /* dst_v, src_v (arr = 2S|4S|2D) */
+    MI_VEC_FSQRT,           /* dst_v, src_v (arr = 2S|4S|2D) */
+    MI_VEC_FCMP,            /* dst_v, lhs_v, rhs_v, cond (arr = 2S|4S|2D; aux_id = is_unord) */
+    MI_VEC_CVT,             /* dst_v, src_v (aux_id = PirVecCvtKind, arr = dst arr) */
+    MI_VEC_FROM_GP,         /* dst_v, lo_gp [, hi_gp] (width = 8|16, arr) */
+    MI_VEC_TO_GP,           /* dst_gp, src_v, imm_word (width = 8|16, arr) */
+    MI_VEC_ABI_COPY         /* dst_v or src_v (aux_id = fixed ABI vec reg 0..31, aux_width = 0:abi->v / 1:v->abi) */
 } MOpcode;
 
 /* =========================================================================
@@ -1345,6 +1404,7 @@ typedef struct {
     /* Frame & ABI metadata */
     bool                  has_calls;
     bool                  has_alloca_dyn;
+    bool                  has_vec;
     bool                  is_variadic;
     uint32_t              va_fixed_gp;
     uint32_t              va_fixed_fp;

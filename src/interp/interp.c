@@ -1105,6 +1105,10 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
         uint64_t gp_used = 0u, fp_used = 0u;
         for (uint32_t k = 0u; k < fn->param_count; ++k) {
             PirType pt = fn->params[k].type;
+            if (pt.kind == PIR_TYPE_VECTOR && it->target && it->target->caps.max_simd_bits > 0u) {
+                /* SystemZ z13 Vector ABI: fixed vector args pass in %v24..%v31, not GP/FP regs. */
+                continue;
+            }
             if (pir_type_is_float(pt)) {
                 if (fp_used < 4u) fp_used++;
             } else {
@@ -1112,7 +1116,7 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
             }
         }
         uint32_t rsa_aid = pir_interp_alloc_new(it, 160u, 8u, false, false, false, true);
-        size_t oaa_cap = 64u + (size_t)fr->vararg_count * 16u;
+        size_t oaa_cap = 64u + (size_t)fr->vararg_count * 32u;
         uint32_t oaa_aid = pir_interp_alloc_new(it, oaa_cap, 8u, false, false, false, true);
         if (rsa_aid == 0u || oaa_aid == 0u) return;
         PIR_VEC_PUSH(&fr->stack_allocs, rsa_aid);
@@ -1123,6 +1127,18 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
         size_t oaa_off = 0u;
         for (uint32_t k = 0u; k < fr->vararg_count; ++k) {
             const PirVal *va = &fr->varargs[k];
+            if (va->ty.kind == PIR_TYPE_VECTOR && it->target && it->target->caps.max_simd_bits > 0u) {
+                size_t vsz = (size_t)(pir_vec_bits(va->ty.u.vec) / 8u);
+                if (vsz == 0u || vsz > 32u) vsz = 8u;
+                PirPtr dst = { oaa_aid, (int64_t)oaa_off };
+                uint8_t tmp[32];
+                memset(tmp, 0, sizeof(tmp));
+                memcpy(tmp, va->bytes, vsz);
+                interp_endian_conv(it, tmp, va->ty);
+                pir_interp_mem_write(it, dst, tmp, vsz, 1u);
+                oaa_off += (vsz + 7u) & ~(size_t)7u;
+                continue;
+            }
             bool is_fp  = pir_type_is_float(va->ty);
             if (is_fp) {
                 PirPtr dst;

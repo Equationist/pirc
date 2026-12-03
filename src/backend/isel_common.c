@@ -2247,7 +2247,9 @@ void pir_isel_int_analysis_run(const PirFunction *fn, bool native_32bit_sext,
             if (out->inst_fused[iid]) continue;
             const PirInst *ins = &fn->insts.data[iid];
             if ((ins->op == PIR_OP_ZEXT || ins->op == PIR_OP_SEXT) &&
+                ins->ty.kind == PIR_TYPE_SCALAR &&
                 ins->operand_count == 1u && ins->operands[0].kind == PIR_OPER_VAL &&
+                ins->operands[0].type.kind == PIR_TYPE_SCALAR &&
                 ins->results[0] != PIR_INVALID_ID && ins->results[0] < nv) {
                 PirValueId sv = isel_canon_val(alias, nv, ins->operands[0].u.val);
                 uint8_t sw = isel_scalar_bytes(ins->operands[0].type, 8u);
@@ -2466,5 +2468,490 @@ void pir_mir_post_ra_opt(MFunc *mf, const PirPostRaOps *ops) {
                 jmp->op = MI_NOP;
             }
         }
+    }
+}
+
+/* =========================================================================
+ * Shared Target-Independent 128-bit Vector SIMD ISel Helpers (MI_VEC_*)
+ * ========================================================================= */
+
+void pir_isel_shuffle_mask_u64(PirVecType vt, const uint8_t *lane_mask,
+                               int64_t *out_lo, int64_t *out_hi) {
+    uint8_t lanes = (uint8_t)pir_vec_lanes(vt);
+    uint8_t eb    = (uint8_t)(pir_vec_bits(vt) / (8u * lanes));
+    uint8_t bytes[16];
+    memset(bytes, 0, sizeof(bytes));
+    for (uint8_t l = 0u; l < lanes && (uint32_t)(l * eb) < 16u; ++l) {
+        uint8_t m = lane_mask[l];
+        uint8_t base_byte = (m < lanes) ? (uint8_t)(m * eb) : (uint8_t)(16u + (m - lanes) * eb);
+        for (uint8_t b = 0u; b < eb; ++b) {
+            uint8_t idx = (uint8_t)(l * eb + b);
+            if (idx < 16u) bytes[idx] = (uint8_t)(base_byte + b);
+        }
+    }
+    uint64_t lo = 0u, hi = 0u;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        lo |= ((uint64_t)bytes[i]) << (i * 8u);
+        hi |= ((uint64_t)bytes[i + 8u]) << (i * 8u);
+    }
+    *out_lo = (int64_t)lo;
+    *out_hi = (int64_t)hi;
+}
+
+static void vec_emit(const PirVecIselHooks *h, MInst mi) {
+    mblock_push(&h->mf->blocks.data[h->cur_mblk], mi);
+}
+
+static bool vec_op_is_cmp_mask(const PirFunction *fn, const PirOperand *op) {
+    if (!fn || !op || op->kind != PIR_OPER_VAL || op->u.val >= fn->values.len) return false;
+    PirInstId did = fn->values.data[op->u.val].def_inst;
+    if (did == PIR_INVALID_ID || did >= fn->insts.len) return false;
+    PirOpcode cop = fn->insts.data[did].op;
+    return (cop >= PIR_OP_CMP_EQ && cop <= PIR_OP_CMP_GE_U) ||
+           (cop >= PIR_OP_FCMP_OEQ && cop <= PIR_OP_FCMP_UGE);
+}
+
+static uint8_t vec_scalar_vreg_bytes(PirScalarType sc) {
+    switch ((unsigned)sc) {
+        case PIR_SCALAR_I64:
+        case PIR_SCALAR_F64:
+        case PIR_SCALAR_PTR:
+            return 8u;
+        default:
+            return 4u;
+    }
+}
+
+bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
+                            MVReg dst0, uint32_t loc) {
+    if (!h || !inst) return false;
+    bool dst_is_vec = (inst->ty.kind == PIR_TYPE_VECTOR);
+    bool op0_is_vec = (inst->operand_count >= 1u && inst->operands[0].type.kind == PIR_TYPE_VECTOR);
+    if (!dst_is_vec && !op0_is_vec &&
+        inst->op != PIR_OP_SPLAT && inst->op != PIR_OP_EXTRACT &&
+        inst->op != PIR_OP_INSERT && inst->op != PIR_OP_SHUFFLE) {
+        return false;
+    }
+
+    h->mf->has_vec = true;
+
+    switch ((unsigned)inst->op) {
+        case PIR_OP_CONST:
+            /* Vector undef/zero const */
+            vec_emit(h, minst_make_1(MI_VEC_ZERO, 16u, loc, mop_vreg_def(dst0)));
+            return true;
+
+        case PIR_OP_ADD:
+        case PIR_OP_SUB:
+        case PIR_OP_MUL:
+        case PIR_OP_AND:
+        case PIR_OP_OR:
+        case PIR_OP_XOR:
+        case PIR_OP_SHL:
+        case PIR_OP_SHR:
+        case PIR_OP_SAR:
+        case PIR_OP_FADD:
+        case PIR_OP_FSUB:
+        case PIR_OP_FMUL:
+        case PIR_OP_FDIV: {
+            if (!dst_is_vec) return false;
+            MVecArr arr = pir_isel_vec_to_arr(inst->ty.u.vec);
+            MVReg a = h->mat_op(h->ctx, &inst->operands[0], loc);
+            MVReg b = h->mat_op(h->ctx, &inst->operands[1], loc);
+            MOpcode mop = MI_VEC_ADD;
+            switch ((unsigned)inst->op) {
+                case PIR_OP_ADD:  mop = MI_VEC_ADD;  break;
+                case PIR_OP_SUB:  mop = MI_VEC_SUB;  break;
+                case PIR_OP_MUL:  mop = MI_VEC_MUL;  break;
+                case PIR_OP_AND:  mop = MI_VEC_AND;  break;
+                case PIR_OP_OR:   mop = MI_VEC_OR;   break;
+                case PIR_OP_XOR:  mop = MI_VEC_XOR;  break;
+                case PIR_OP_SHL:  mop = MI_VEC_SHL;  break;
+                case PIR_OP_SHR:  mop = MI_VEC_SHR;  break;
+                case PIR_OP_SAR:  mop = MI_VEC_SAR;  break;
+                case PIR_OP_FADD: mop = MI_VEC_FADD; break;
+                case PIR_OP_FSUB: mop = MI_VEC_FSUB; break;
+                case PIR_OP_FMUL: mop = MI_VEC_FMUL; break;
+                case PIR_OP_FDIV: mop = MI_VEC_FDIV; break;
+                default: break;
+            }
+            MInst mi = minst_make_3(mop, 16u, loc, mop_vreg_def(dst0), mop_vreg_use(a), mop_vreg_use(b));
+            mi.arr = arr;
+            vec_emit(h, mi);
+            return true;
+        }
+
+        case PIR_OP_NEG:
+        case PIR_OP_FNEG:
+        case PIR_OP_FABS:
+        case PIR_OP_FSQRT: {
+            if (!dst_is_vec) return false;
+            MVecArr arr = pir_isel_vec_to_arr(inst->ty.u.vec);
+            MVReg s = h->mat_op(h->ctx, &inst->operands[0], loc);
+            MOpcode mop = (inst->op == PIR_OP_NEG)   ? MI_VEC_NEG
+                        : (inst->op == PIR_OP_FNEG)  ? MI_VEC_FNEG
+                        : (inst->op == PIR_OP_FABS)  ? MI_VEC_FABS
+                        :                              MI_VEC_FSQRT;
+            MInst mi = minst_make_2(mop, 16u, loc, mop_vreg_def(dst0), mop_vreg_use(s));
+            mi.arr = arr;
+            vec_emit(h, mi);
+            return true;
+        }
+
+        case PIR_OP_DIV_S: case PIR_OP_DIV_U:
+        case PIR_OP_REM_S: case PIR_OP_REM_U: {
+            if (!dst_is_vec || !h->emit_scalar_div_rem) return false;
+            PirVecType vt = inst->ty.u.vec;
+            MVecArr arr = pir_isel_vec_to_arr(vt);
+            PirScalarType el = pir_vec_elem_scalar(vt);
+            PirType el_ty = pir_type_scalar(el);
+            uint32_t lanes = pir_vec_lanes(vt);
+            uint8_t ew = vec_scalar_vreg_bytes(el);
+            bool is_s = (inst->op == PIR_OP_DIV_S || inst->op == PIR_OP_REM_S);
+            MVReg va = h->mat_op(h->ctx, &inst->operands[0], loc);
+            MVReg vb = h->mat_op(h->ctx, &inst->operands[1], loc);
+            MVReg acc = MVREG_NONE;
+            for (uint32_t l = 0u; l < lanes; ++l) {
+                MVReg la = mfunc_new_vreg(h->mf, MREG_CLASS_GP, ew);
+                MVReg lb = mfunc_new_vreg(h->mf, MREG_CLASS_GP, ew);
+                MVReg lr = mfunc_new_vreg(h->mf, MREG_CLASS_GP, ew);
+                MInst ea = minst_make_3(MI_VEC_EXTRACT, 16u, loc, mop_vreg_def(la), mop_vreg_use(va), mop_imm((int64_t)l));
+                ea.arr = arr; ea.is_signed = is_s; vec_emit(h, ea);
+                MInst eb = minst_make_3(MI_VEC_EXTRACT, 16u, loc, mop_vreg_def(lb), mop_vreg_use(vb), mop_imm((int64_t)l));
+                eb.arr = arr; eb.is_signed = is_s; vec_emit(h, eb);
+                h->emit_scalar_div_rem(h->ctx, inst->op, el_ty, inst->flags, la, lb, lr, loc);
+                MVReg nxt = (l + 1u == lanes) ? dst0 : mfunc_new_vreg(h->mf, MREG_CLASS_FP, 16u);
+                if (l == 0u) {
+                    MInst sp = minst_make_2(MI_VEC_SPLAT, 16u, loc, mop_vreg_def(nxt), mop_vreg_use(lr));
+                    sp.arr = arr; vec_emit(h, sp);
+                } else {
+                    MInst ii = minst_make_4(MI_VEC_INSERT, 16u, loc, mop_vreg_def(nxt), mop_vreg_use(acc),
+                                            mop_vreg_use(lr), mop_imm((int64_t)l));
+                    ii.arr = arr; vec_emit(h, ii);
+                }
+                acc = nxt;
+            }
+            return true;
+        }
+
+        case PIR_OP_CMP_EQ:   case PIR_OP_CMP_NE:
+        case PIR_OP_CMP_LT_S: case PIR_OP_CMP_LE_S:
+        case PIR_OP_CMP_GT_S: case PIR_OP_CMP_GE_S:
+        case PIR_OP_CMP_LT_U: case PIR_OP_CMP_LE_U:
+        case PIR_OP_CMP_GT_U: case PIR_OP_CMP_GE_U: {
+            if (!dst_is_vec) return false;
+            MVecArr arr = pir_isel_vec_to_arr(inst->operands[0].type.u.vec);
+            MVReg a = h->mat_op(h->ctx, &inst->operands[0], loc);
+            MVReg b = h->mat_op(h->ctx, &inst->operands[1], loc);
+            MCond cc = pir_isel_icmp_to_mcond(inst->op);
+            MInst mi = minst_make_4(MI_VEC_CMP, 16u, loc, mop_vreg_def(dst0),
+                                    mop_vreg_use(a), mop_vreg_use(b), mop_cond(cc));
+            mi.arr = arr;
+            vec_emit(h, mi);
+            return true;
+        }
+
+        case PIR_OP_FCMP_OEQ: case PIR_OP_FCMP_ONE:
+        case PIR_OP_FCMP_OLT: case PIR_OP_FCMP_OLE:
+        case PIR_OP_FCMP_OGT: case PIR_OP_FCMP_OGE:
+        case PIR_OP_FCMP_UEQ: case PIR_OP_FCMP_UNE:
+        case PIR_OP_FCMP_ULT: case PIR_OP_FCMP_ULE:
+        case PIR_OP_FCMP_UGT: case PIR_OP_FCMP_UGE: {
+            if (!dst_is_vec) return false;
+            MVecArr arr = pir_isel_vec_to_arr(inst->operands[0].type.u.vec);
+            MVReg a = h->mat_op(h->ctx, &inst->operands[0], loc);
+            MVReg b = h->mat_op(h->ctx, &inst->operands[1], loc);
+            uint32_t unord = 0u;
+            MCond cc = pir_isel_fcmp_to_mcond(inst->op, &unord);
+            MInst mi = minst_make_4(MI_VEC_FCMP, 16u, loc, mop_vreg_def(dst0),
+                                    mop_vreg_use(a), mop_vreg_use(b), mop_cond(cc));
+            mi.arr = arr;
+            mi.aux_id = unord;
+            vec_emit(h, mi);
+            return true;
+        }
+
+        case PIR_OP_SELECT: {
+            if (!dst_is_vec) return false;
+            MVecArr arr = pir_isel_vec_to_arr(inst->ty.u.vec);
+            MVReg cond = h->mat_op(h->ctx, &inst->operands[0], loc);
+            MVReg tv   = h->mat_op(h->ctx, &inst->operands[1], loc);
+            MVReg fv   = h->mat_op(h->ctx, &inst->operands[2], loc);
+            MVReg mask = cond;
+            if (!vec_op_is_cmp_mask(h->fn, &inst->operands[0])) {
+                MVReg zv = mfunc_new_vreg(h->mf, MREG_CLASS_FP, 16u);
+                vec_emit(h, minst_make_1(MI_VEC_ZERO, 16u, loc, mop_vreg_def(zv)));
+                mask = mfunc_new_vreg(h->mf, MREG_CLASS_FP, 16u);
+                MInst cm = minst_make_4(MI_VEC_CMP, 16u, loc, mop_vreg_def(mask),
+                                        mop_vreg_use(cond), mop_vreg_use(zv), mop_cond(MCOND_NE));
+                cm.arr = pir_isel_vec_to_arr(inst->operands[0].type.u.vec);
+                vec_emit(h, cm);
+            }
+            MInst sel = minst_make_4(MI_VEC_SELECT, 16u, loc, mop_vreg_def(dst0),
+                                     mop_vreg_use(mask), mop_vreg_use(tv), mop_vreg_use(fv));
+            sel.arr = arr;
+            vec_emit(h, sel);
+            return true;
+        }
+
+        case PIR_OP_SEXT:
+        case PIR_OP_ZEXT:
+        case PIR_OP_TRUNC: {
+            if (!dst_is_vec) return false;
+            PirVecType svt = inst->operands[0].type.u.vec;
+            PirVecType dvt = inst->ty.u.vec;
+            uint32_t sb = pir_scalar_bits(pir_vec_elem_scalar(svt), 8u);
+            uint32_t db = pir_scalar_bits(pir_vec_elem_scalar(dvt), 8u);
+            MVReg src = h->mat_op(h->ctx, &inst->operands[0], loc);
+            PirVecCvtKind ck = PIR_VCVT_NONE;
+            if (inst->op == PIR_OP_SEXT) {
+                ck = (sb == 8u && db == 16u) ? PIR_VCVT_SEXT_B2H
+                   : (sb == 16u && db == 32u) ? PIR_VCVT_SEXT_H2W
+                   : (sb == 32u && db == 64u) ? PIR_VCVT_SEXT_W2D : PIR_VCVT_NONE;
+            } else if (inst->op == PIR_OP_ZEXT) {
+                ck = (sb == 8u && db == 16u) ? PIR_VCVT_ZEXT_B2H
+                   : (sb == 16u && db == 32u) ? PIR_VCVT_ZEXT_H2W
+                   : (sb == 32u && db == 64u) ? PIR_VCVT_ZEXT_W2D : PIR_VCVT_NONE;
+            } else {
+                ck = (sb == 16u && db == 8u) ? PIR_VCVT_TRUNC_H2B
+                   : (sb == 32u && db == 16u) ? PIR_VCVT_TRUNC_W2H
+                   : (sb == 64u && db == 32u) ? PIR_VCVT_TRUNC_D2W : PIR_VCVT_NONE;
+            }
+            if (ck != PIR_VCVT_NONE) {
+                MInst cv = minst_make_2(MI_VEC_CVT, 16u, loc, mop_vreg_def(dst0), mop_vreg_use(src));
+                cv.arr = pir_isel_vec_to_arr(dvt);
+                cv.aux_id = (uint32_t)ck;
+                vec_emit(h, cv);
+                return true;
+            }
+            /* Two-step chain (e.g., i8 -> i32 or i64 -> i16 if ever encountered) via extract/insert */
+            MVecArr sarr = pir_isel_vec_to_arr(svt);
+            MVecArr darr = pir_isel_vec_to_arr(dvt);
+            uint32_t lanes = pir_vec_lanes(dvt);
+            MVReg acc = MVREG_NONE;
+            for (uint32_t l = 0u; l < lanes; ++l) {
+                MVReg g = mfunc_new_vreg(h->mf, MREG_CLASS_GP, 8u);
+                MInst ex = minst_make_3(MI_VEC_EXTRACT, 16u, loc, mop_vreg_def(g), mop_vreg_use(src), mop_imm((int64_t)l));
+                ex.arr = sarr; ex.is_signed = (inst->op == PIR_OP_SEXT); vec_emit(h, ex);
+                MVReg nxt = (l + 1u == lanes) ? dst0 : mfunc_new_vreg(h->mf, MREG_CLASS_FP, 16u);
+                if (l == 0u) {
+                    MInst sp = minst_make_2(MI_VEC_SPLAT, 16u, loc, mop_vreg_def(nxt), mop_vreg_use(g));
+                    sp.arr = darr; vec_emit(h, sp);
+                } else {
+                    MInst ii = minst_make_4(MI_VEC_INSERT, 16u, loc, mop_vreg_def(nxt), mop_vreg_use(acc),
+                                            mop_vreg_use(g), mop_imm((int64_t)l));
+                    ii.arr = darr; vec_emit(h, ii);
+                }
+                acc = nxt;
+            }
+            return true;
+        }
+
+        case PIR_OP_FPEXT:
+        case PIR_OP_FPTRUNC: {
+            if (!dst_is_vec) return false;
+            MVReg src = h->mat_op(h->ctx, &inst->operands[0], loc);
+            MInst cv = minst_make_2(MI_VEC_CVT, 16u, loc, mop_vreg_def(dst0), mop_vreg_use(src));
+            cv.arr = pir_isel_vec_to_arr(inst->ty.u.vec);
+            cv.aux_id = (uint32_t)((inst->op == PIR_OP_FPEXT) ? PIR_VCVT_FPEXT_S2D : PIR_VCVT_FPTRUNC_D2S);
+            vec_emit(h, cv);
+            return true;
+        }
+
+        case PIR_OP_SITOFP:
+        case PIR_OP_UITOFP: {
+            if (!dst_is_vec) return false;
+            bool is_s = (inst->op == PIR_OP_SITOFP);
+            PirVecType svt = inst->operands[0].type.u.vec;
+            PirVecType dvt = inst->ty.u.vec;
+            uint32_t sb = pir_scalar_bits(pir_vec_elem_scalar(svt), 8u);
+            uint32_t db = pir_scalar_bits(pir_vec_elem_scalar(dvt), 8u);
+            MVReg src = h->mat_op(h->ctx, &inst->operands[0], loc);
+            if (sb == db && (sb == 32u || sb == 64u)) {
+                MInst cv = minst_make_2(MI_VEC_CVT, 16u, loc, mop_vreg_def(dst0), mop_vreg_use(src));
+                cv.arr = pir_isel_vec_to_arr(dvt);
+                cv.aux_id = (uint32_t)(sb == 32u ? (is_s ? PIR_VCVT_SITOFP_W2S : PIR_VCVT_UITOFP_W2S)
+                                                 : (is_s ? PIR_VCVT_SITOFP_D2D : PIR_VCVT_UITOFP_D2D));
+                vec_emit(h, cv);
+                return true;
+            }
+            if (h->emit_scalar_itofp) {
+                PirType sel_ty = pir_type_scalar(pir_vec_elem_scalar(svt));
+                PirType del_ty = pir_type_scalar(pir_vec_elem_scalar(dvt));
+                MVecArr sarr = pir_isel_vec_to_arr(svt);
+                MVecArr darr = pir_isel_vec_to_arr(dvt);
+                uint32_t lanes = pir_vec_lanes(dvt);
+                uint8_t sw = vec_scalar_vreg_bytes(sel_ty.u.scalar);
+                uint8_t dw = (uint8_t)(db / 8u);
+                MVReg acc = MVREG_NONE;
+                for (uint32_t l = 0u; l < lanes; ++l) {
+                    MVReg ls = mfunc_new_vreg(h->mf, MREG_CLASS_GP, sw);
+                    MVReg ld = mfunc_new_vreg(h->mf, MREG_CLASS_FP, dw);
+                    MInst ex = minst_make_3(MI_VEC_EXTRACT, 16u, loc, mop_vreg_def(ls), mop_vreg_use(src), mop_imm((int64_t)l));
+                    ex.arr = sarr; ex.is_signed = is_s; vec_emit(h, ex);
+                    h->emit_scalar_itofp(h->ctx, is_s, sel_ty, del_ty, ls, ld, loc);
+                    MVReg nxt = (l + 1u == lanes) ? dst0 : mfunc_new_vreg(h->mf, MREG_CLASS_FP, 16u);
+                    if (l == 0u) {
+                        MInst sp = minst_make_2(MI_VEC_SPLAT, 16u, loc, mop_vreg_def(nxt), mop_vreg_use(ld));
+                        sp.arr = darr; sp.aux_id = 1u; vec_emit(h, sp);
+                    } else {
+                        MInst ii = minst_make_4(MI_VEC_INSERT, 16u, loc, mop_vreg_def(nxt), mop_vreg_use(acc),
+                                                mop_vreg_use(ld), mop_imm((int64_t)l));
+                        ii.arr = darr; ii.aux_id = 1u; vec_emit(h, ii);
+                    }
+                    acc = nxt;
+                }
+                return true;
+            }
+            return false;
+        }
+
+        case PIR_OP_FPTOSI:
+        case PIR_OP_FPTOUI: {
+            if (!dst_is_vec) return false;
+            bool is_s = (inst->op == PIR_OP_FPTOSI);
+            PirVecType svt = inst->operands[0].type.u.vec;
+            PirVecType dvt = inst->ty.u.vec;
+            uint32_t sb = pir_scalar_bits(pir_vec_elem_scalar(svt), 8u);
+            uint32_t db = pir_scalar_bits(pir_vec_elem_scalar(dvt), 8u);
+            MVReg src = h->mat_op(h->ctx, &inst->operands[0], loc);
+            if (sb == db && (sb == 32u || sb == 64u) && (inst->flags & PIR_FLAG_UNSAFE) != 0u) {
+                MInst cv = minst_make_2(MI_VEC_CVT, 16u, loc, mop_vreg_def(dst0), mop_vreg_use(src));
+                cv.arr = pir_isel_vec_to_arr(dvt);
+                cv.aux_id = (uint32_t)(sb == 32u ? (is_s ? PIR_VCVT_FPTOSI_S2W : PIR_VCVT_FPTOUI_S2W)
+                                                 : (is_s ? PIR_VCVT_FPTOSI_D2D : PIR_VCVT_FPTOUI_D2D));
+                vec_emit(h, cv);
+                return true;
+            }
+            if (h->emit_scalar_fptoi) {
+                PirType sel_ty = pir_type_scalar(pir_vec_elem_scalar(svt));
+                PirType del_ty = pir_type_scalar(pir_vec_elem_scalar(dvt));
+                MVecArr sarr = pir_isel_vec_to_arr(svt);
+                MVecArr darr = pir_isel_vec_to_arr(dvt);
+                uint32_t lanes = pir_vec_lanes(dvt);
+                uint8_t sw = (uint8_t)(sb / 8u);
+                uint8_t dw = vec_scalar_vreg_bytes(del_ty.u.scalar);
+                MVReg acc = MVREG_NONE;
+                for (uint32_t l = 0u; l < lanes; ++l) {
+                    MVReg ls = mfunc_new_vreg(h->mf, MREG_CLASS_FP, sw);
+                    MVReg ld = mfunc_new_vreg(h->mf, MREG_CLASS_GP, dw);
+                    MInst ex = minst_make_3(MI_VEC_EXTRACT, 16u, loc, mop_vreg_def(ls), mop_vreg_use(src), mop_imm((int64_t)l));
+                    ex.arr = sarr; ex.aux_id = 1u; vec_emit(h, ex);
+                    h->emit_scalar_fptoi(h->ctx, is_s, sel_ty, del_ty, inst->flags, ls, ld, loc);
+                    MVReg nxt = (l + 1u == lanes) ? dst0 : mfunc_new_vreg(h->mf, MREG_CLASS_FP, 16u);
+                    if (l == 0u) {
+                        MInst sp = minst_make_2(MI_VEC_SPLAT, 16u, loc, mop_vreg_def(nxt), mop_vreg_use(ld));
+                        sp.arr = darr; vec_emit(h, sp);
+                    } else {
+                        MInst ii = minst_make_4(MI_VEC_INSERT, 16u, loc, mop_vreg_def(nxt), mop_vreg_use(acc),
+                                                mop_vreg_use(ld), mop_imm((int64_t)l));
+                        ii.arr = darr; vec_emit(h, ii);
+                    }
+                    acc = nxt;
+                }
+                return true;
+            }
+            return false;
+        }
+
+        case PIR_OP_BITCAST: {
+            PirType sty = inst->operands[0].type;
+            MVReg src = h->mat_op(h->ctx, &inst->operands[0], loc);
+            if (dst_is_vec && op0_is_vec) {
+                vec_emit(h, minst_make_2(MI_COPY, 16u, loc, mop_vreg_def(dst0), mop_vreg_use(src)));
+                return true;
+            }
+            if (dst_is_vec && sty.kind == PIR_TYPE_SCALAR) {
+                if (pir_scalar_is_float(sty.u.scalar)) {
+                    MInst sp = minst_make_2(MI_VEC_SPLAT, 16u, loc, mop_vreg_def(dst0), mop_vreg_use(src));
+                    sp.arr = MARR_2D;
+                    sp.aux_id = 1u;
+                    vec_emit(h, sp);
+                } else {
+                    MInst fg = minst_make_2(MI_VEC_FROM_GP, 8u, loc, mop_vreg_def(dst0), mop_vreg_use(src));
+                    fg.arr = pir_isel_vec_to_arr(inst->ty.u.vec);
+                    vec_emit(h, fg);
+                }
+                return true;
+            }
+            if (op0_is_vec && inst->ty.kind == PIR_TYPE_SCALAR) {
+                if (pir_scalar_is_float(inst->ty.u.scalar)) {
+                    MInst ex = minst_make_3(MI_VEC_EXTRACT, 16u, loc, mop_vreg_def(dst0),
+                                            mop_vreg_use(src), mop_imm(0));
+                    ex.arr = MARR_2D;
+                    ex.aux_id = 1u;
+                    vec_emit(h, ex);
+                } else {
+                    MInst tg = minst_make_3(MI_VEC_TO_GP, 8u, loc, mop_vreg_def(dst0),
+                                            mop_vreg_use(src), mop_imm(0));
+                    tg.arr = pir_isel_vec_to_arr(sty.u.vec);
+                    vec_emit(h, tg);
+                }
+                return true;
+            }
+            return false;
+        }
+
+        case PIR_OP_SPLAT: {
+            PirVecType vt = inst->ty.u.vec;
+            MVecArr arr = pir_isel_vec_to_arr(vt);
+            bool is_fp = pir_scalar_is_float(pir_vec_elem_scalar(vt));
+            MVReg s = h->mat_op(h->ctx, &inst->operands[0], loc);
+            MInst sp = minst_make_2(MI_VEC_SPLAT, 16u, loc, mop_vreg_def(dst0), mop_vreg_use(s));
+            sp.arr = arr;
+            sp.aux_id = is_fp ? 1u : 0u;
+            vec_emit(h, sp);
+            return true;
+        }
+
+        case PIR_OP_EXTRACT: {
+            PirVecType vt = inst->ty.u.vec;
+            MVecArr arr = pir_isel_vec_to_arr(vt);
+            bool is_fp = pir_scalar_is_float(pir_vec_elem_scalar(vt));
+            MVReg v = h->mat_op(h->ctx, &inst->operands[0], loc);
+            MInst ex = minst_make_3(MI_VEC_EXTRACT, 16u, loc, mop_vreg_def(dst0),
+                                    mop_vreg_use(v), mop_imm((int64_t)inst->imm_u64));
+            ex.arr = arr;
+            ex.aux_id = is_fp ? 1u : 0u;
+            ex.is_signed = false;
+            vec_emit(h, ex);
+            return true;
+        }
+
+        case PIR_OP_INSERT: {
+            PirVecType vt = inst->ty.u.vec;
+            MVecArr arr = pir_isel_vec_to_arr(vt);
+            bool is_fp = pir_scalar_is_float(pir_vec_elem_scalar(vt));
+            MVReg v = h->mat_op(h->ctx, &inst->operands[0], loc);
+            MVReg s = h->mat_op(h->ctx, &inst->operands[1], loc);
+            MInst ins = minst_make_4(MI_VEC_INSERT, 16u, loc, mop_vreg_def(dst0),
+                                     mop_vreg_use(v), mop_vreg_use(s), mop_imm((int64_t)inst->imm_u64));
+            ins.arr = arr;
+            ins.aux_id = is_fp ? 1u : 0u;
+            vec_emit(h, ins);
+            return true;
+        }
+
+        case PIR_OP_SHUFFLE: {
+            PirVecType vt = inst->ty.u.vec;
+            MVecArr arr = pir_isel_vec_to_arr(vt);
+            MVReg a = h->mat_op(h->ctx, &inst->operands[0], loc);
+            MVReg b = h->mat_op(h->ctx, &inst->operands[1], loc);
+            int64_t lo = 0, hi = 0;
+            pir_isel_shuffle_mask_u64(vt, inst->shuffle_mask, &lo, &hi);
+            MInst sh = minst_make(MI_VEC_SHUFFLE, 16u, loc);
+            sh.arr = arr;
+            sh.op_count = 5u;
+            sh.ops[0] = mop_vreg_def(dst0);
+            sh.ops[1] = mop_vreg_use(a);
+            sh.ops[2] = mop_vreg_use(b);
+            sh.ops[3] = mop_imm(lo);
+            sh.ops[4] = mop_imm(hi);
+            vec_emit(h, sh);
+            return true;
+        }
+
+        default:
+            return false;
     }
 }

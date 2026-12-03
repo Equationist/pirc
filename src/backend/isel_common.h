@@ -361,4 +361,90 @@ typedef struct {
 
 void pir_mir_post_ra_opt(MFunc *mf, const PirPostRaOps *ops);
 
+/* =========================================================================
+ * Shared Target-Independent 128-bit Vector SIMD ISel Helpers (MI_VEC_*)
+ * ========================================================================= */
+
+static inline MVecArr pir_isel_vec_to_arr(PirVecType v) {
+    switch (v) {
+        case PIR_VEC_V8I8:   return MARR_8B;
+        case PIR_VEC_V4I16:  return MARR_4H;
+        case PIR_VEC_V2I32:
+        case PIR_VEC_V2F32:  return MARR_2S;
+        case PIR_VEC_V16I8:  return MARR_16B;
+        case PIR_VEC_V8I16:  return MARR_8H;
+        case PIR_VEC_V4I32:
+        case PIR_VEC_V4F32:  return MARR_4S;
+        case PIR_VEC_V2I64:
+        case PIR_VEC_V2F64:  return MARR_2D;
+        case PIR_VEC_NONE:
+        case PIR_VEC_V32I8:  case PIR_VEC_V16I16: case PIR_VEC_V8I32:
+        case PIR_VEC_V4I64:  case PIR_VEC_V8F32:  case PIR_VEC_V4F64:
+            return MARR_NONE;
+    }
+    return MARR_NONE;
+}
+
+static inline uint8_t pir_isel_vec_arr_elem_bytes(MVecArr arr) {
+    switch (arr) {
+        case MARR_8B:  case MARR_16B: return 1u;
+        case MARR_4H:  case MARR_8H:  return 2u;
+        case MARR_2S:  case MARR_4S:  return 4u;
+        case MARR_2D:                 return 8u;
+        case MARR_NONE:               return 4u;
+    }
+    return 4u;
+}
+
+static inline uint8_t pir_isel_vec_arr_lanes(MVecArr arr) {
+    switch (arr) {
+        case MARR_8B:   return 8u;
+        case MARR_4H:   return 4u;
+        case MARR_2S:   return 2u;
+        case MARR_16B:  return 16u;
+        case MARR_8H:   return 8u;
+        case MARR_4S:   return 4u;
+        case MARR_2D:   return 2u;
+        case MARR_NONE: return 4u;
+    }
+    return 4u;
+}
+
+static inline uint8_t pir_isel_vec_arr_mem_bytes(MVecArr arr) {
+    switch (arr) {
+        case MARR_8B:  case MARR_4H:  case MARR_2S:
+            return 8u;
+        case MARR_16B: case MARR_8H:  case MARR_4S: case MARR_2D: case MARR_NONE:
+            return 16u;
+    }
+    return 16u;
+}
+
+/* Expand lane-level PIR shuffle mask into 16 byte indices (0..31) packed into two 64-bit words. */
+void pir_isel_shuffle_mask_u64(PirVecType vt, const uint8_t *lane_mask,
+                               int64_t *out_lo, int64_t *out_hi);
+
+typedef void (*PirVecScalarDivRemFn)(void *ctx, PirOpcode op, PirType el_ty, uint32_t flags,
+                                     MVReg la, MVReg lb, MVReg dst, uint32_t loc);
+typedef void (*PirVecScalarFptoiFn)(void *ctx, bool is_signed, PirType src_ty, PirType dst_ty,
+                                    uint32_t flags, MVReg src, MVReg dst, uint32_t loc);
+typedef void (*PirVecScalarItofpFn)(void *ctx, bool is_signed, PirType src_ty, PirType dst_ty,
+                                    MVReg src, MVReg dst, uint32_t loc);
+
+typedef struct {
+    MFunc               *mf;
+    const PirFunction   *fn;
+    uint32_t             cur_mblk;
+    void                *ctx;
+    PirIselMatOpFn       mat_op;
+    PirVecScalarDivRemFn emit_scalar_div_rem;
+    PirVecScalarFptoiFn  emit_scalar_fptoi;
+    PirVecScalarItofpFn  emit_scalar_itofp;
+} PirVecIselHooks;
+
+/* Lower any PIR instruction involving PIR_TYPE_VECTOR (except LOAD/STORE/CALL/RET) into MI_VEC_*.
+ * Returns true if handled, false if caller should handle as scalar. */
+bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
+                            MVReg dst0, uint32_t loc);
+
 #endif /* PIR_BACKEND_ISEL_COMMON_H */

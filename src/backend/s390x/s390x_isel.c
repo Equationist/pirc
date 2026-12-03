@@ -116,7 +116,12 @@ static const MPReg S390_ARG_FP[4] = {
     S390_FP(0u), S390_FP(2u), S390_FP(4u), S390_FP(6u)
 };
 
+static const uint8_t S390_ARG_VEC[8] = {
+    24u, 26u, 28u, 30u, 25u, 27u, 29u, 31u
+};
+
 static uint8_t s390_val_width(PirType t) {
+    if (t.kind == PIR_TYPE_VECTOR) return (uint8_t)(pir_vec_bits(t.u.vec) / 8u);
     if (t.kind != PIR_TYPE_SCALAR) return 8u;
     switch (t.u.scalar) {
         case PIR_SCALAR_I8:   return 1u;
@@ -214,6 +219,12 @@ static MVReg mat_op(S390xISelCtx *c, const PirOperand *op, uint32_t loc) {
             return r;
         }
         case PIR_OPER_UNDEF: {
+            if (op->type.kind == PIR_TYPE_VECTOR) {
+                c->mf->has_vec = true;
+                MVReg r = mfunc_new_vreg(c->mf, MREG_CLASS_FP, 16u);
+                emit(c, minst_make_1(MI_VEC_ZERO, 16u, loc, mop_vreg_def(r)));
+                return r;
+            }
             PirOperand z = pir_isel_undef_to_zero_op(op);
             return mat_op(c, &z, loc);
         }
@@ -320,10 +331,16 @@ static void isel_call(S390xISelCtx *c, const PirInst *inst, uint32_t loc) {
             const PirOperand *op = &inst->operands[1u + i];
             const PirParamDecl *pd = (callee_params && i < callee_param_count) ? &callee_params[i] : NULL;
             bool is_va_anon = is_variadic && (i >= callee_param_count);
-            bool fp = pir_isel_is_fp_type(op->type);
+            bool is_vec = (op->type.kind == PIR_TYPE_VECTOR);
+            bool fp = !is_vec && pir_isel_is_fp_type(op->type);
             uint8_t aw = s390_val_width(op->type);
 
+            if (is_vec) c->mf->has_vec = true;
             MVReg v = mat_op(c, op, loc);
+            if (is_vec) {
+                arg_vregs[i] = v;
+                continue;
+            }
             if (is_va_anon && fp && aw == 4u) {
                 /* C default argument promotion: float -> double in variadic position. */
                 MVReg f64r = new_fp(c, 8u);
@@ -351,15 +368,26 @@ static void isel_call(S390xISelCtx *c, const PirInst *inst, uint32_t loc) {
         }
     }
 
-    /* Pass 1: stack overflow args (gp_idx >= 5 or fp_idx >= 4), 8-byte slots at 160(%r15) + off. */
-    uint32_t gp_idx = 0u, fp_idx = 0u;
+    /* Pass 1: stack overflow args (gp_idx >= 5, fp_idx >= 4, vec_idx >= 8, or variadic vec),
+     * in 8-byte (or 16-byte for 128-bit vec) slots at 160(%r15) + off. */
+    uint32_t gp_idx = 0u, fp_idx = 0u, vec_idx = 0u;
     uint64_t stack_off = 0u;
     for (uint32_t i = 0u; i < nargs; ++i) {
         const PirOperand *op = &inst->operands[1u + i];
         bool is_va_anon = is_variadic && (i >= callee_param_count);
-        bool fp = pir_isel_is_fp_type(op->type);
+        bool is_vec = (op->type.kind == PIR_TYPE_VECTOR);
+        bool fp = !is_vec && pir_isel_is_fp_type(op->type);
         uint8_t aw = s390_val_width(op->type);
-        if (fp) {
+        if (is_vec) {
+            /* SystemZ z13 Vector ABI: variadic vector args ALWAYS live in 8B-aligned overflow_arg_area. */
+            if (is_va_anon || vec_idx >= 8u) {
+                uint8_t vw = (aw > 8u) ? 16u : 8u;
+                emit(c, minst_make_2(MI_STORE_OUTARG, vw, loc,
+                    mop_vreg_use(arg_vregs[i]), mop_imm((int64_t)stack_off)));
+                stack_off += vw;
+            }
+            if (!is_va_anon) vec_idx++;
+        } else if (fp) {
             uint8_t fw = (is_va_anon && aw == 4u) ? 8u : aw;
             if (fp_idx >= 4u) {
                 /* f32 on stack occupies low 4 bytes (offset +4) in 8-byte big-endian slot, f64 at +0. */
@@ -381,14 +409,23 @@ static void isel_call(S390xISelCtx *c, const PirInst *inst, uint32_t loc) {
     }
     if (stack_off > c->mf->max_out_args_bytes) c->mf->max_out_args_bytes = stack_off;
 
-    /* Pass 2: pure vreg -> physical arg register copies (%r2..%r6, %f0/%f2/%f4/%f6). */
-    gp_idx = 0u; fp_idx = 0u;
+    /* Pass 2: pure vreg -> physical arg register copies (%r2..%r6, %f0/%f2/%f4/%f6, %v24..%v31). */
+    gp_idx = 0u; fp_idx = 0u; vec_idx = 0u;
     for (uint32_t i = 0u; i < nargs; ++i) {
         const PirOperand *op = &inst->operands[1u + i];
         bool is_va_anon = is_variadic && (i >= callee_param_count);
-        bool fp = pir_isel_is_fp_type(op->type);
+        bool is_vec = (op->type.kind == PIR_TYPE_VECTOR);
+        bool fp = !is_vec && pir_isel_is_fp_type(op->type);
         uint8_t aw = s390_val_width(op->type);
-        if (fp) {
+        if (is_vec) {
+            if (!is_va_anon && vec_idx < 8u) {
+                MInst ac = minst_make_1(MI_VEC_ABI_COPY, 16u, loc, mop_vreg_use(arg_vregs[i]));
+                ac.aux_id    = S390_ARG_VEC[vec_idx];
+                ac.aux_width = 1u; /* vreg -> abi */
+                emit(c, ac);
+            }
+            if (!is_va_anon) vec_idx++;
+        } else if (fp) {
             uint8_t fw = (is_va_anon && aw == 4u) ? 8u : aw;
             if (fp_idx < 4u) {
                 emit_copy_v2p(c, S390_ARG_FP[fp_idx], arg_vregs[i], fw, loc);
@@ -415,7 +452,13 @@ static void isel_call(S390xISelCtx *c, const PirInst *inst, uint32_t loc) {
 
     if (inst->results[0] != PIR_INVALID_ID) {
         MVReg dst = c->val_vreg[inst->results[0]];
-        if (pir_isel_is_fp_type(ret_ty)) {
+        if (ret_ty.kind == PIR_TYPE_VECTOR) {
+            c->mf->has_vec = true;
+            MInst ac = minst_make_1(MI_VEC_ABI_COPY, 16u, loc, mop_vreg_def(dst));
+            ac.aux_id    = 24u;
+            ac.aux_width = 0u; /* abi -> vreg */
+            emit(c, ac);
+        } else if (pir_isel_is_fp_type(ret_ty)) {
             emit_copy_p2v(c, dst, S390_FP(0u), s390_val_width(ret_ty), loc);
         } else {
             emit_copy_p2v(c, dst, S390_R2, 8u, loc);
@@ -657,9 +700,82 @@ static void emit_s390_load(S390xISelCtx *c, MVReg dst, const PirOperand *ptr_op,
     }
 }
 
+static void s390x_vec_scalar_div_rem(void *vctx, PirOpcode op, PirType el_ty, uint32_t flags,
+                                     MVReg la, MVReg lb, MVReg dst, uint32_t loc) {
+    S390xISelCtx *c = (S390xISelCtx *)vctx;
+    bool is_s   = (op == PIR_OP_DIV_S || op == PIR_OP_REM_S);
+    bool is_rem = (op == PIR_OP_REM_S || op == PIR_OP_REM_U);
+    uint8_t ew  = s390_val_width(el_ty);
+    MVReg a = la, b = lb;
+    if (ew < 8u) {
+        a = new_gp(c); emit_ext(c, a, la, ew, is_s, loc);
+        b = new_gp(c); emit_ext(c, b, lb, ew, is_s, loc);
+    }
+    if (is_s && (flags & (PIR_FLAG_WRAP | PIR_FLAG_UNSAFE)) == 0u) {
+        uint64_t min_u = (ew == 1u) ? (uint64_t)(int64_t)INT8_MIN
+                       : (ew == 2u) ? (uint64_t)(int64_t)INT16_MIN
+                       : (ew == 4u) ? (uint64_t)(int64_t)INT32_MIN
+                                    : (uint64_t)INT64_MIN;
+        MVReg cmin = new_gp(c), cm1 = new_gp(c);
+        MVReg d1 = new_gp(c), d2 = new_gp(c), both = new_gp(c);
+        emit_li(c, cmin, min_u, loc);
+        emit_li(c, cm1, UINT64_MAX, loc);
+        emit_bin_rr(c, MI_T2_XOR, d1, a, cmin, loc);
+        emit_bin_rr(c, MI_T2_XOR, d2, b, cm1, loc);
+        emit_bin_rr(c, MI_T2_OR, both, d1, d2, loc);
+        emit_bci_trap(c, both, 0, MCOND_EQ, loc);
+    }
+    MInst dv = minst_make(MI_T2_DIV, 8u, loc);
+    dv.is_signed = is_s;
+    dv.aux_id    = is_rem ? 1u : 0u;
+    dv.op_count  = 3u;
+    dv.ops[0] = mop_vreg_def(dst); dv.ops[1] = mop_vreg_use(a); dv.ops[2] = mop_vreg_use(b);
+    emit(c, dv);
+}
+
+static void s390x_vec_scalar_fptoi(void *vctx, bool is_signed, PirType src_ty, PirType dst_ty,
+                                   uint32_t flags, MVReg src, MVReg dst, uint32_t loc) {
+    S390xISelCtx *c = (S390xISelCtx *)vctx;
+    MInst m = minst_make_2(MI_T2_FCVT_F2I, s390_val_width(dst_ty), loc,
+                           mop_vreg_def(dst), mop_vreg_use(src));
+    m.is_signed = is_signed;
+    m.aux_width = s390_val_width(src_ty);
+    m.aux_id    = (uint32_t)pir_isel_fptoi_mode(flags);
+    emit(c, m);
+}
+
+static void s390x_vec_scalar_itofp(void *vctx, bool is_signed, PirType src_ty, PirType dst_ty,
+                                   MVReg src, MVReg dst, uint32_t loc) {
+    S390xISelCtx *c = (S390xISelCtx *)vctx;
+    uint8_t sw = s390_val_width(src_ty);
+    MVReg a = src;
+    if (sw < 8u) {
+        a = new_gp(c);
+        emit_ext(c, a, src, sw, is_signed, loc);
+    }
+    MInst m = minst_make_2(MI_T2_FCVT_I2F, s390_val_width(dst_ty), loc,
+                           mop_vreg_def(dst), mop_vreg_use(a));
+    m.is_signed = is_signed;
+    m.aux_width = 8u;
+    emit(c, m);
+}
+
 static void isel_inst(S390xISelCtx *c, PirInstId iid, const PirInst *inst) {
     uint32_t loc = inst->loc_idx;
     uint8_t  w   = s390_val_width(inst->ty);
+
+    if (inst->op != PIR_OP_LOAD && inst->op != PIR_OP_STORE &&
+        inst->op != PIR_OP_CALL && inst->op != PIR_OP_CALL_INDIRECT &&
+        inst->op != PIR_OP_RET) {
+        MVReg dst0 = (inst->results[0] != PIR_INVALID_ID) ? c->val_vreg[inst->results[0]] : MVREG_NONE;
+        PirVecIselHooks vh = {
+            c->mf, c->fn, c->cur_mblk, c, mat_op_cb,
+            s390x_vec_scalar_div_rem, s390x_vec_scalar_fptoi, s390x_vec_scalar_itofp
+        };
+        if (pir_isel_emit_vec_inst(&vh, inst, dst0, loc)) {
+            return;
+        }
+    }
 
     switch ((int)inst->op) {
         case PIR_OP_CONST:
@@ -731,6 +847,27 @@ static void isel_inst(S390xISelCtx *c, PirInstId iid, const PirInst *inst) {
 
         case PIR_OP_LOAD: {
             MVReg dst = c->val_vreg[inst->results[0]];
+            if (inst->ty.kind == PIR_TYPE_VECTOR) {
+                c->mf->has_vec = true;
+                MVecArr arr = pir_isel_vec_to_arr(inst->ty.u.vec);
+                uint8_t vw  = pir_isel_vec_arr_mem_bytes(arr);
+                uint32_t slot = UINT32_MAX;
+                MVReg base = MVREG_NONE;
+                int64_t off = 0;
+                s390_resolve_addr(c, &inst->operands[0], &slot, &base, &off, loc);
+                if (slot != UINT32_MAX) {
+                    MInst ld = (off != 0)
+                        ? minst_make_3(MI_LOAD_SLOT, vw, loc, mop_vreg_def(dst), mop_slot(slot), mop_imm(off))
+                        : minst_make_2(MI_LOAD_SLOT, vw, loc, mop_vreg_def(dst), mop_slot(slot));
+                    ld.arr = arr;
+                    emit(c, ld);
+                } else {
+                    MInst ld = minst_make_3(MI_VEC_LD, vw, loc, mop_vreg_def(dst), mop_vreg_use(base), mop_imm(off));
+                    ld.arr = arr;
+                    emit(c, ld);
+                }
+                break;
+            }
             bool is_fp = pir_isel_is_fp_type(inst->ty);
             bool is_signed = (!is_fp && c->ia.load_signed_ext && iid < c->ia.ni &&
                               c->ia.load_signed_ext[iid] != 0u);
@@ -739,6 +876,28 @@ static void isel_inst(S390xISelCtx *c, PirInstId iid, const PirInst *inst) {
         }
 
         case PIR_OP_STORE: {
+            if (inst->operands[0].type.kind == PIR_TYPE_VECTOR) {
+                c->mf->has_vec = true;
+                MVecArr arr = pir_isel_vec_to_arr(inst->operands[0].type.u.vec);
+                uint8_t vw  = pir_isel_vec_arr_mem_bytes(arr);
+                MVReg val = mat_op(c, &inst->operands[0], loc);
+                uint32_t slot = UINT32_MAX;
+                MVReg base = MVREG_NONE;
+                int64_t off = 0;
+                s390_resolve_addr(c, &inst->operands[1], &slot, &base, &off, loc);
+                if (slot != UINT32_MAX) {
+                    MInst st = (off != 0)
+                        ? minst_make_3(MI_STORE_SLOT, vw, loc, mop_vreg_use(val), mop_slot(slot), mop_imm(off))
+                        : minst_make_2(MI_STORE_SLOT, vw, loc, mop_vreg_use(val), mop_slot(slot));
+                    st.arr = arr;
+                    emit(c, st);
+                } else {
+                    MInst st = minst_make_3(MI_VEC_ST, vw, loc, mop_vreg_use(val), mop_vreg_use(base), mop_imm(off));
+                    st.arr = arr;
+                    emit(c, st);
+                }
+                break;
+            }
             uint8_t sw = s390_val_width(inst->operands[0].type);
             MVReg val = mat_op(c, &inst->operands[0], loc);
             bool is_fp = pir_isel_is_fp_type(inst->operands[0].type);
@@ -1432,7 +1591,13 @@ static void isel_inst(S390xISelCtx *c, PirInstId iid, const PirInst *inst) {
             if (inst->operand_count > 0u) {
                 PirType rty = c->fn->ret_type;
                 MVReg rv = mat_op(c, &inst->operands[0], loc);
-                if (pir_isel_is_fp_type(rty)) {
+                if (rty.kind == PIR_TYPE_VECTOR) {
+                    c->mf->has_vec = true;
+                    MInst ac = minst_make_1(MI_VEC_ABI_COPY, 16u, loc, mop_vreg_use(rv));
+                    ac.aux_id    = 24u;
+                    ac.aux_width = 1u; /* vreg -> abi */
+                    emit(c, ac);
+                } else if (pir_isel_is_fp_type(rty)) {
                     emit_copy_v2p(c, S390_FP(0u), rv, s390_val_width(rty), loc);
                 } else {
                     uint8_t rw = s390_val_width(rty);
@@ -1608,10 +1773,12 @@ static void s390_prescan_fusion(S390xISelCtx *c) {
                 }
             }
             if ((ins->op == PIR_OP_SEXT || ins->op == PIR_OP_ZEXT) &&
+                ins->ty.kind == PIR_TYPE_SCALAR &&
                 ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < nv) {
                 PirValueId sv = s390_canon(c, ins->operands[0].u.val);
                 const PirInst *ldef = c->val_def[sv];
-                if (ldef && ldef->op == PIR_OP_LOAD && !pir_isel_is_fp_type(ldef->ty) &&
+                if (ldef && ldef->op == PIR_OP_LOAD &&
+                    ldef->ty.kind == PIR_TYPE_SCALAR && !pir_isel_is_fp_type(ldef->ty) &&
                     c->val_def_blk[sv] == b && c->use_count[sv] == 1u) {
                     bool safe = true;
                     for (uint32_t k = val_def_pos[sv] + 1u; k < j; ++k) {
@@ -1622,7 +1789,8 @@ static void s390_prescan_fusion(S390xISelCtx *c) {
                     }
                 }
             }
-            if (ins->op == PIR_OP_REM_S || ins->op == PIR_OP_REM_U) {
+            if ((ins->op == PIR_OP_REM_S || ins->op == PIR_OP_REM_U) &&
+                ins->ty.kind == PIR_TYPE_SCALAR) {
                 PirOpcode want_div = (ins->op == PIR_OP_REM_S) ? PIR_OP_DIV_S : PIR_OP_DIV_U;
                 uint32_t start = (j > 32u) ? (j - 32u) : 0u;
                 for (uint32_t k = j; k > start; --k) {
@@ -1689,7 +1857,7 @@ static void s390_prescan_fusion(S390xISelCtx *c) {
                     c->skip_inst[(uint32_t)(cdef - fn->insts.data)] = true;
                 }
             }
-            if (ins->op == PIR_OP_SELECT && !pir_isel_is_fp_type(ins->ty) &&
+            if (ins->op == PIR_OP_SELECT && ins->ty.kind == PIR_TYPE_SCALAR && !pir_isel_is_fp_type(ins->ty) &&
                 ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < nv) {
                 PirValueId cv = s390_canon(c, ins->operands[0].u.val);
                 const PirInst *cdef = c->val_def[cv];
@@ -1746,7 +1914,9 @@ static const PirMirLsr32Ops S390X_LSR_OPS = {
 };
 
 static void s390x_vreg_spec(PirType ty, MRegClass *out_rc, uint8_t *out_bytes) {
-    if (pir_isel_is_fp_type(ty)) {
+    if (ty.kind == PIR_TYPE_VECTOR) {
+        *out_rc = MREG_CLASS_FP; *out_bytes = 16u;
+    } else if (pir_isel_is_fp_type(ty)) {
         *out_rc = MREG_CLASS_FP; *out_bytes = s390_val_width(ty);
     } else {
         *out_rc = MREG_CLASS_GP; *out_bytes = 8u;
@@ -1767,6 +1937,23 @@ bool pir_s390x_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
     c.ok     = true;
 
     pir_isel_int_analysis_run(fn, false, &c.ia);
+    /* Guard against scalar int-analysis aliasing/fusing PIR_TYPE_VECTOR SEXT/ZEXT/TRUNC. */
+    if (c.ia.inst_fused) {
+        for (uint32_t iid = 0u; iid < fn->insts.len; ++iid) {
+            const PirInst *ins = &fn->insts.data[iid];
+            if (ins->ty.kind == PIR_TYPE_VECTOR ||
+                (ins->operand_count > 0u && ins->operands[0].type.kind == PIR_TYPE_VECTOR)) {
+                c.ia.inst_fused[iid] = 0u;
+            }
+        }
+    }
+    if (c.ia.val_alias) {
+        for (uint32_t v = 0u; v < fn->values.len; ++v) {
+            if (fn->values.data[v].type.kind == PIR_TYPE_VECTOR) {
+                c.ia.val_alias[v] = v;
+            }
+        }
+    }
 
     PirIselFuncMaps maps;
     pir_isel_init_func_maps(mf, fn, s390x_vreg_spec, true, PIR_ISEL_ALLOCA_BY_VAL, 8u, &maps);
@@ -1787,16 +1974,30 @@ bool pir_s390x_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
 
     c.cur_mblk = c.blk_map[0];
 
-    /* Incoming ABI parameters: independent GP (%r2..%r6) and FP (%f0/%f2/%f4/%f6) counters. */
-    uint32_t gp_idx = 0u, fp_idx = 0u;
+    /* Incoming ABI parameters: independent GP (%r2..%r6), FP (%f0/%f2/%f4/%f6), and VEC (%v24..%v31) counters. */
+    uint32_t gp_idx = 0u, fp_idx = 0u, vec_idx = 0u;
     uint64_t stack_off = 0u;
     for (uint32_t i = 0u; i < fn->param_count; ++i) {
         const PirParamDecl *pd = &fn->params[i];
-        bool fp = pir_isel_is_fp_type(pd->type);
+        bool is_vec = (pd->type.kind == PIR_TYPE_VECTOR);
+        bool fp = !is_vec && pir_isel_is_fp_type(pd->type);
         uint8_t pw = s390_val_width(pd->type);
         MVReg pv = c.val_vreg[pd->val_id];
 
-        if (fp) {
+        if (is_vec) {
+            mf->has_vec = true;
+            if (vec_idx < 8u) {
+                MInst ac = minst_make_1(MI_VEC_ABI_COPY, 16u, 0u, mop_vreg_def(pv));
+                ac.aux_id    = S390_ARG_VEC[vec_idx];
+                ac.aux_width = 0u; /* abi -> vreg */
+                emit(&c, ac);
+            } else {
+                uint8_t vw = (pw > 8u) ? 16u : 8u;
+                emit(&c, minst_make_2(MI_LOAD_INARG, vw, 0u, mop_vreg_def(pv), mop_imm((int64_t)stack_off)));
+                stack_off += vw;
+            }
+            vec_idx++;
+        } else if (fp) {
             if (fp_idx < 4u) {
                 mf->vregs.data[pv].hint_preg = S390_ARG_FP[fp_idx];
                 emit_copy_p2v(&c, pv, S390_ARG_FP[fp_idx], pw, 0u);

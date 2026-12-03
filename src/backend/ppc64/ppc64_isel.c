@@ -236,6 +236,12 @@ static MVReg mat_op(P64Isel *is, const PirOperand *op, PirType hint_ty) {
         }
 
         case PIR_OPER_UNDEF: {
+            if (ty.kind == PIR_TYPE_VECTOR) {
+                is->mf->has_vec = true;
+                MVReg r = mfunc_new_vreg(is->mf, MREG_CLASS_FP, 16u);
+                emit(is, minst_make_1(MI_VEC_ZERO, 16u, is->cur_loc, mop_vreg_def(r)));
+                return r;
+            }
             PirOperand z = pir_isel_undef_to_zero_op(op);
             return mat_op(is, &z, hint_ty);
         }
@@ -987,7 +993,11 @@ static void emit_call(P64Isel *is, const PirInst *inst, bool is_indirect) {
     /* Pass 1: compute total outgoing parameter save area size (in bytes). */
     uint32_t slot = 0u;
     uint32_t fp_i = 0u;
+    uint32_t vec_i = 0u;
     uint64_t out_bytes = 64u;
+    uint32_t fixed_n = is_vararg
+                       ? ((call_multi_ret && csig.fixed_count > 0u) ? (csig.fixed_count - 1u) : csig.fixed_count)
+                       : nargs;
     uint32_t i = 0u;
     while (i < nargs) {
         const PirOperand *op = &inst->operands[arg_start + i];
@@ -1018,6 +1028,15 @@ static void emit_call(P64Isel *is, const PirInst *inst, bool is_indirect) {
             i += gw;
             continue;
         }
+        if (arg_ty[i].kind == PIR_TYPE_VECTOR) {
+            uint8_t vbytes = (uint8_t)(pir_vec_bits(arg_ty[i].u.vec) / 8u);
+            if (vbytes >= 16u && (slot & 1u) != 0u) slot++;
+            vec_i++;
+            slot += (vbytes >= 16u) ? 2u : 1u;
+            if ((uint64_t)slot * 8u > out_bytes) out_bytes = (uint64_t)slot * 8u;
+            i++;
+            continue;
+        }
         if (pir_isel_is_fp_type(arg_ty[i])) fp_i++;
         slot++;
         if ((uint64_t)slot * 8u > out_bytes) out_bytes = (uint64_t)slot * 8u;
@@ -1031,13 +1050,14 @@ static void emit_call(P64Isel *is, const PirInst *inst, bool is_indirect) {
         emit(is, minst_make_1(MI_CALL_ADJ_DOWN, 8u, is->cur_loc, mop_imm((int64_t)out_bytes)));
     }
 
-    /* Pass 2: store stack args and collect GP/FP register args. */
+    /* Pass 2: store stack args and collect GP/FP/VR register args. */
     typedef struct { MPReg preg; MVReg vreg; uint8_t width; } RegArg;
-    RegArg reg_args[32];
+    RegArg reg_args[48];
     uint32_t n_reg_args = 0u;
 
     slot = 0u;
     fp_i = 0u;
+    vec_i = 0u;
     i = 0u;
     while (i < nargs) {
         const PirOperand *op = &inst->operands[arg_start + i];
@@ -1118,6 +1138,51 @@ static void emit_call(P64Isel *is, const PirInst *inst, bool is_indirect) {
             }
             slot += ((uint32_t)gw + 1u) / 2u;
             i += gw;
+            continue;
+        }
+
+        if (arg_ty[i].kind == PIR_TYPE_VECTOR) {
+            is->mf->has_vec = true;
+            uint8_t vbytes = (uint8_t)(pir_vec_bits(arg_ty[i].u.vec) / 8u);
+            MVecArr varr = pir_isel_vec_to_arr(arg_ty[i].u.vec);
+            if (vbytes >= 16u && (slot & 1u) != 0u) slot++;
+            bool is_va_arg = (is_vararg && i >= fixed_n);
+            if (vec_i < 12u) {
+                reg_args[n_reg_args++] = (RegArg){ PPC_FP(2u + vec_i), arg_v[i], 16u };
+            }
+            if (vec_i >= 12u || is_va_arg) {
+                if (vbytes >= 16u) {
+                    emit(is, minst_make_2(MI_STORE_OUTARG, 16u, is->cur_loc,
+                        mop_vreg_use(arg_v[i]), mop_imm((int64_t)((uint64_t)slot * 8u))));
+                    if (is_va_arg && slot < 8u) {
+                        MVReg lo_g = new_gp(is, 8u);
+                        MVReg hi_g = new_gp(is, 8u);
+                        MInst t0 = minst_make_3(MI_VEC_TO_GP, 8u, is->cur_loc,
+                            mop_vreg_def(lo_g), mop_vreg_use(arg_v[i]), mop_imm(0));
+                        t0.arr = varr; emit(is, t0);
+                        MInst t1 = minst_make_3(MI_VEC_TO_GP, 8u, is->cur_loc,
+                            mop_vreg_def(hi_g), mop_vreg_use(arg_v[i]), mop_imm(1));
+                        t1.arr = varr; emit(is, t1);
+                        reg_args[n_reg_args++] = (RegArg){ PPC_GP(3u + slot), lo_g, 8u };
+                        if (slot + 1u < 8u) {
+                            reg_args[n_reg_args++] = (RegArg){ PPC_GP(4u + slot), hi_g, 8u };
+                        }
+                    }
+                } else {
+                    MVReg lo_g = new_gp(is, 8u);
+                    MInst t0 = minst_make_3(MI_VEC_TO_GP, 8u, is->cur_loc,
+                        mop_vreg_def(lo_g), mop_vreg_use(arg_v[i]), mop_imm(0));
+                    t0.arr = varr; emit(is, t0);
+                    if (is_va_arg && slot < 8u) {
+                        reg_args[n_reg_args++] = (RegArg){ PPC_GP(3u + slot), lo_g, 8u };
+                    }
+                    emit(is, minst_make_2(MI_STORE_OUTARG, 8u, is->cur_loc,
+                        mop_vreg_use(lo_g), mop_imm((int64_t)((uint64_t)slot * 8u))));
+                }
+            }
+            vec_i++;
+            slot += (vbytes >= 16u) ? 2u : 1u;
+            i++;
             continue;
         }
 
@@ -1230,7 +1295,10 @@ static void emit_call(P64Isel *is, const PirInst *inst, bool is_indirect) {
         }
     } else if (inst->results[0] != PIR_INVALID_ID) {
         MVReg dst = is->val_vreg[inst->results[0]];
-        if (pir_isel_is_fp_type(inst->ty)) {
+        if (inst->ty.kind == PIR_TYPE_VECTOR) {
+            is->mf->has_vec = true;
+            emit_copy_from_preg(is, dst, PPC_FP(2u), 16u);
+        } else if (pir_isel_is_fp_type(inst->ty)) {
             emit_copy_from_preg(is, dst, PPC_F1, type_width(inst->ty));
         } else {
             emit_copy_from_preg(is, dst, PPC_R3, reg_width(inst->ty));
@@ -1247,6 +1315,207 @@ static MVReg mat_op_cb(void *ctx, const PirOperand *op, uint32_t loc) {
     return mat_op(is, op, op->type);
 }
 
+static void vec_emit_scalar_div_rem(void *ctx, PirOpcode op, PirType el_ty, uint32_t flags,
+                                    MVReg la, MVReg lb, MVReg dst, uint32_t loc) {
+    P64Isel *is = (P64Isel *)ctx;
+    is->cur_loc = loc;
+    uint8_t width = type_width(el_ty);
+    bool is_signed = (op == PIR_OP_DIV_S || op == PIR_OP_REM_S);
+    bool is_rem    = (op == PIR_OP_REM_S || op == PIR_OP_REM_U);
+    uint8_t op_w   = (width == 8u) ? 8u : 4u;
+    bool trap_zero = (flags & PIR_FLAG_UNSAFE) == 0u;
+    bool do_wrap   = (flags & PIR_FLAG_WRAP) != 0u;
+    bool trap_ovf  = is_signed && !do_wrap && ((flags & PIR_FLAG_UNSAFE) == 0u);
+
+    if (trap_zero) {
+        emit(is, minst_make_2(MI_PPC_CMPWI, op_w, loc, mop_vreg_use(lb), mop_imm(0)));
+        emit_bc_trap(is, MCOND_EQ);
+    }
+
+    if (is_signed && (trap_ovf || do_wrap)) {
+        int64_t min_v = (width == 1u) ? -128 : (width == 2u) ? -32768
+                      : (width == 4u) ? -2147483648LL : (-9223372036854775807LL - 1LL);
+        MVReg res       = new_gp(is, op_w);
+        uint32_t b_m1   = new_mblock(is);
+        uint32_t b_ovf  = new_mblock(is);
+        uint32_t b_norm = new_mblock(is);
+        uint32_t b_done = new_mblock(is);
+
+        emit(is, minst_make_2(MI_PPC_CMPWI, op_w, loc, mop_vreg_use(lb), mop_imm(-1)));
+        emit_bc(is, MCOND_EQ, b_m1);
+        emit_b(is, b_norm);
+
+        is->cur_mblk = b_m1;
+        MVReg vmin = new_gp(is, 8u);
+        emit_li(is, vmin, min_v, 8u);
+        emit_int_cmp(is, la, vmin, op_w, false);
+        emit_bc(is, MCOND_EQ, b_ovf);
+        emit_b(is, b_norm);
+
+        is->cur_mblk = b_ovf;
+        if (trap_ovf) {
+            emit_trap(is);
+        } else {
+            emit_li(is, res, is_rem ? 0 : min_v, 8u);
+            emit_b(is, b_done);
+        }
+
+        is->cur_mblk = b_norm;
+        if (is_rem) {
+            MVReg q = new_gp(is, op_w);
+            MVReg p = new_gp(is, op_w);
+            emit_rr(is, MI_PPC_DIVW, q, la, lb, op_w);
+            emit_rr(is, MI_PPC_MULLW, p, q, lb, op_w);
+            emit_rr(is, MI_PPC_SUB, res, la, p, op_w);
+        } else {
+            emit_rr(is, MI_PPC_DIVW, res, la, lb, op_w);
+        }
+        emit_b(is, b_done);
+
+        is->cur_mblk = b_done;
+        emit_copy_v(is, dst, res, op_w);
+        return;
+    }
+
+    if (is_rem) {
+        MVReg q = new_gp(is, op_w);
+        MVReg p = new_gp(is, op_w);
+        emit_rr(is, is_signed ? MI_PPC_DIVW : MI_PPC_DIVWU, q, la, lb, op_w);
+        emit_rr(is, MI_PPC_MULLW, p, q, lb, op_w);
+        emit_rr(is, MI_PPC_SUB, dst, la, p, op_w);
+    } else {
+        emit_rr(is, is_signed ? MI_PPC_DIVW : MI_PPC_DIVWU, dst, la, lb, op_w);
+    }
+}
+
+static void vec_emit_scalar_fptoi(void *ctx, bool is_signed, PirType src_ty, PirType dst_ty,
+                                  uint32_t flags, MVReg src, MVReg dst, uint32_t loc) {
+    (void)src_ty;
+    (void)flags;
+    P64Isel *is = (P64Isel *)ctx;
+    is->cur_loc = loc;
+    uint8_t dst_w = type_width(dst_ty);
+    MVReg ftmp = new_fp(is, 8u);
+    MVReg res  = new_gp(is, 8u);
+    emit_uop(is, MI_PPC_FCTIWZ, ftmp, src, 8u, is_signed ? 4u : 5u);
+    emit_uop(is, MI_PPC_FCTIWZ, res, ftmp, 8u, 7u);
+    if (is_signed) {
+        /* POWER8 fctidz maps NaN -> INT64_MIN; PIR [sat] requires NaN -> 0. */
+        MVReg zv = new_gp(is, 8u);
+        MVReg cl = new_gp(is, 8u);
+        emit_li(is, zv, 0, 8u);
+        emit(is, minst_make_2(MI_PPC_FCMPU, 8u, loc, mop_vreg_use(src), mop_vreg_use(src)));
+        emit_p64_isel_gp(is, cl, zv, res, MCOND_VS, 8u);
+        res = cl;
+    }
+    if (dst_w < 8u) {
+        int64_t lo_i = is_signed ? -(INT64_C(1) << (dst_w * 8u - 1u)) : 0;
+        int64_t hi_i = is_signed ? ((INT64_C(1) << (dst_w * 8u - 1u)) - 1)
+                                 : ((INT64_C(1) << (dst_w * 8u)) - 1);
+        if (is_signed) {
+            MVReg vlo = new_gp(is, 8u);
+            MVReg cl1 = new_gp(is, 8u);
+            emit_li(is, vlo, lo_i, 8u);
+            emit_int_cmp(is, res, vlo, 8u, false);
+            emit_p64_isel_gp(is, cl1, vlo, res, MCOND_LT, 8u);
+            res = cl1;
+        }
+        MVReg vhi = new_gp(is, 8u);
+        MVReg cl2 = new_gp(is, 8u);
+        emit_li(is, vhi, hi_i, 8u);
+        emit_int_cmp(is, res, vhi, 8u, !is_signed);
+        emit_p64_isel_gp(is, cl2, vhi, res, MCOND_GT, 8u);
+        res = cl2;
+    }
+    emit_copy_v(is, dst, res, (dst_w == 8u) ? 8u : 4u);
+}
+
+static void vec_emit_scalar_itofp(void *ctx, bool is_signed, PirType src_ty, PirType dst_ty,
+                                  MVReg src, MVReg dst, uint32_t loc) {
+    (void)src_ty;
+    P64Isel *is = (P64Isel *)ctx;
+    is->cur_loc = loc;
+    uint8_t dst_w = type_width(dst_ty);
+    MVReg ftmp = new_fp(is, 8u);
+    emit_uop(is, MI_PPC_FCTIWZ, ftmp, src, 8u, 6u);
+    uint32_t aux = is_signed ? ((dst_w == 4u) ? 1u : 0u) : ((dst_w == 4u) ? 3u : 2u);
+    emit_uop(is, MI_PPC_FCTIWZ, dst, ftmp, dst_w, aux);
+}
+
+static bool lower_vec_branching_inst(P64Isel *is, const PirInst *inst, MVReg dst) {
+    if (inst->ty.kind != PIR_TYPE_VECTOR) return false;
+    if (inst->op == PIR_OP_DIV_S || inst->op == PIR_OP_DIV_U ||
+        inst->op == PIR_OP_REM_S || inst->op == PIR_OP_REM_U) {
+        is->mf->has_vec = true;
+        PirVecType vt = inst->ty.u.vec;
+        MVecArr arr = pir_isel_vec_to_arr(vt);
+        PirScalarType el = pir_vec_elem_scalar(vt);
+        PirType el_ty = pir_type_scalar(el);
+        uint32_t lanes = pir_vec_lanes(vt);
+        uint8_t ew = reg_width(el_ty);
+        bool is_s = (inst->op == PIR_OP_DIV_S || inst->op == PIR_OP_REM_S);
+        MVReg va = mat_op(is, &inst->operands[0], inst->ty);
+        MVReg vb = mat_op(is, &inst->operands[1], inst->ty);
+        MVReg acc = MVREG_NONE;
+        for (uint32_t l = 0u; l < lanes; ++l) {
+            MVReg la = new_gp(is, ew);
+            MVReg lb = new_gp(is, ew);
+            MVReg lr = new_gp(is, ew);
+            MInst ea = minst_make_3(MI_VEC_EXTRACT, 16u, is->cur_loc, mop_vreg_def(la), mop_vreg_use(va), mop_imm((int64_t)l));
+            ea.arr = arr; ea.is_signed = is_s; emit(is, ea);
+            MInst eb = minst_make_3(MI_VEC_EXTRACT, 16u, is->cur_loc, mop_vreg_def(lb), mop_vreg_use(vb), mop_imm((int64_t)l));
+            eb.arr = arr; eb.is_signed = is_s; emit(is, eb);
+            vec_emit_scalar_div_rem(is, inst->op, el_ty, inst->flags, la, lb, lr, is->cur_loc);
+            MVReg nxt = (l + 1u == lanes) ? dst : mfunc_new_vreg(is->mf, MREG_CLASS_FP, 16u);
+            if (l == 0u) {
+                MInst sp = minst_make_2(MI_VEC_SPLAT, 16u, is->cur_loc, mop_vreg_def(nxt), mop_vreg_use(lr));
+                sp.arr = arr; emit(is, sp);
+            } else {
+                MInst ii = minst_make_4(MI_VEC_INSERT, 16u, is->cur_loc, mop_vreg_def(nxt), mop_vreg_use(acc),
+                                        mop_vreg_use(lr), mop_imm((int64_t)l));
+                ii.arr = arr; emit(is, ii);
+            }
+            acc = nxt;
+        }
+        return true;
+    }
+    if ((inst->op == PIR_OP_FPTOSI || inst->op == PIR_OP_FPTOUI) &&
+        (inst->flags & PIR_FLAG_TRAP) != 0u) {
+        is->mf->has_vec = true;
+        bool is_s = (inst->op == PIR_OP_FPTOSI);
+        PirVecType svt = inst->operands[0].type.u.vec;
+        PirVecType dvt = inst->ty.u.vec;
+        MVecArr sarr = pir_isel_vec_to_arr(svt);
+        MVecArr darr = pir_isel_vec_to_arr(dvt);
+        PirType sel_ty = pir_type_scalar(pir_vec_elem_scalar(svt));
+        PirType del_ty = pir_type_scalar(pir_vec_elem_scalar(dvt));
+        uint32_t lanes = pir_vec_lanes(dvt);
+        uint8_t sw = type_width(sel_ty);
+        uint8_t dw = reg_width(del_ty);
+        MVReg src = mat_op(is, &inst->operands[0], inst->operands[0].type);
+        MVReg acc = MVREG_NONE;
+        for (uint32_t l = 0u; l < lanes; ++l) {
+            MVReg ls = new_fp(is, sw);
+            MVReg ld = new_gp(is, dw);
+            MInst ex = minst_make_3(MI_VEC_EXTRACT, 16u, is->cur_loc, mop_vreg_def(ls), mop_vreg_use(src), mop_imm((int64_t)l));
+            ex.arr = sarr; ex.aux_id = 1u; emit(is, ex);
+            emit_fptoi(is, ld, ls, type_width(del_ty), is_s, false, true);
+            MVReg nxt = (l + 1u == lanes) ? dst : mfunc_new_vreg(is->mf, MREG_CLASS_FP, 16u);
+            if (l == 0u) {
+                MInst sp = minst_make_2(MI_VEC_SPLAT, 16u, is->cur_loc, mop_vreg_def(nxt), mop_vreg_use(ld));
+                sp.arr = darr; emit(is, sp);
+            } else {
+                MInst ii = minst_make_4(MI_VEC_INSERT, 16u, is->cur_loc, mop_vreg_def(nxt), mop_vreg_use(acc),
+                                        mop_vreg_use(ld), mop_imm((int64_t)l));
+                ii.arr = darr; emit(is, ii);
+            }
+            acc = nxt;
+        }
+        return true;
+    }
+    return false;
+}
+
 static void emit_branch_pcopy(P64Isel *is, const PirBranchTarget *bt) {
     pir_isel_emit_branch_pcopy(is->mf, is->fn, is->cur_mblk, is->val_vreg, bt, is->cur_loc, mat_op_cb, is);
 }
@@ -1255,6 +1524,27 @@ static bool lower_inst(P64Isel *is, uint32_t cur_blk, uint32_t inst_idx, const P
     is->cur_loc = inst->loc_idx;
     if (is->inst_fused && is->inst_fused[inst_idx]) return true;
     MVReg dst = (inst->results[0] != PIR_INVALID_ID) ? is->val_vreg[inst->results[0]] : MVREG_NONE;
+
+    if (lower_vec_branching_inst(is, inst, dst)) return true;
+
+    if (inst->op != PIR_OP_LOAD && inst->op != PIR_OP_STORE &&
+        inst->op != PIR_OP_CALL && inst->op != PIR_OP_CALL_INDIRECT &&
+        inst->op != PIR_OP_RET  && inst->op != PIR_OP_ATOMIC_LOAD &&
+        inst->op != PIR_OP_ATOMIC_STORE) {
+        PirVecIselHooks vh;
+        vh.mf                  = is->mf;
+        vh.fn                  = is->fn;
+        vh.cur_mblk            = is->cur_mblk;
+        vh.ctx                 = is;
+        vh.mat_op              = mat_op_cb;
+        vh.emit_scalar_div_rem = NULL;
+        vh.emit_scalar_fptoi   = vec_emit_scalar_fptoi;
+        vh.emit_scalar_itofp   = vec_emit_scalar_itofp;
+        if (pir_isel_emit_vec_inst(&vh, inst, dst, is->cur_loc)) {
+            return true;
+        }
+    }
+
     uint8_t w = type_width(inst->ty);
     uint8_t rw = reg_width(inst->ty);
 
@@ -1796,6 +2086,44 @@ static bool lower_inst(P64Isel *is, uint32_t cur_blk, uint32_t inst_idx, const P
         }
 
         case PIR_OP_LOAD: {
+            if (inst->ty.kind == PIR_TYPE_VECTOR) {
+                is->mf->has_vec = true;
+                MVecArr arr = pir_isel_vec_to_arr(inst->ty.u.vec);
+                uint8_t mb  = pir_isel_vec_arr_mem_bytes(arr);
+                bool is_slot = false;
+                uint32_t sid = UINT32_MAX;
+                MVReg base = MVREG_NONE;
+                int64_t disp = 0;
+                if (p64_resolve_mem_addr(is, &inst->operands[0], cur_blk, &is_slot, &sid, &base, &disp)) {
+                    if (is_slot && mb == 16u) {
+                        emit(is, minst_make_3(MI_LOAD_SLOT, 16u, is->cur_loc,
+                            mop_vreg_def(dst), mop_slot(sid), mop_imm(disp)));
+                        return true;
+                    }
+                    MVReg addr;
+                    if (is_slot) {
+                        addr = new_gp(is, 8u);
+                        emit(is, minst_make_3(MI_FRAME_ADDR, 8u, is->cur_loc,
+                            mop_vreg_def(addr), mop_slot(sid), mop_imm(disp)));
+                    } else if (disp != 0) {
+                        addr = new_gp(is, 8u);
+                        emit_ri(is, MI_PPC_ADDI, addr, base, disp, 8u);
+                    } else {
+                        addr = base;
+                    }
+                    MInst vld = minst_make_3(MI_VEC_LD, mb, is->cur_loc,
+                        mop_vreg_def(dst), mop_vreg_use(addr), mop_imm(0));
+                    vld.arr = arr;
+                    emit(is, vld);
+                    return true;
+                }
+                MVReg ptr = mat_op(is, &inst->operands[0], pir_type_scalar(PIR_SCALAR_PTR));
+                MInst vld = minst_make_3(MI_VEC_LD, mb, is->cur_loc,
+                    mop_vreg_def(dst), mop_vreg_use(ptr), mop_imm(0));
+                vld.arr = arr;
+                emit(is, vld);
+                return true;
+            }
             bool is_fp = pir_isel_is_fp_type(inst->ty);
             bool is_sext = (!is_fp && is->ia.load_signed_ext && inst_idx < is->ia.ni &&
                             is->ia.load_signed_ext[inst_idx] != 0u);
@@ -1821,6 +2149,45 @@ static bool lower_inst(P64Isel *is, uint32_t cur_blk, uint32_t inst_idx, const P
 
         case PIR_OP_STORE: {
             PirType vty = inst->ty;
+            if (vty.kind == PIR_TYPE_VECTOR) {
+                is->mf->has_vec = true;
+                MVecArr arr = pir_isel_vec_to_arr(vty.u.vec);
+                uint8_t mb  = pir_isel_vec_arr_mem_bytes(arr);
+                MVReg val = mat_op(is, &inst->operands[0], vty);
+                bool is_slot = false;
+                uint32_t sid = UINT32_MAX;
+                MVReg base = MVREG_NONE;
+                int64_t disp = 0;
+                if (p64_resolve_mem_addr(is, &inst->operands[1], cur_blk, &is_slot, &sid, &base, &disp)) {
+                    if (is_slot && mb == 16u) {
+                        emit(is, minst_make_3(MI_STORE_SLOT, 16u, is->cur_loc,
+                            mop_vreg_use(val), mop_slot(sid), mop_imm(disp)));
+                        return true;
+                    }
+                    MVReg addr;
+                    if (is_slot) {
+                        addr = new_gp(is, 8u);
+                        emit(is, minst_make_3(MI_FRAME_ADDR, 8u, is->cur_loc,
+                            mop_vreg_def(addr), mop_slot(sid), mop_imm(disp)));
+                    } else if (disp != 0) {
+                        addr = new_gp(is, 8u);
+                        emit_ri(is, MI_PPC_ADDI, addr, base, disp, 8u);
+                    } else {
+                        addr = base;
+                    }
+                    MInst vst = minst_make_3(MI_VEC_ST, mb, is->cur_loc,
+                        mop_vreg_use(val), mop_vreg_use(addr), mop_imm(0));
+                    vst.arr = arr;
+                    emit(is, vst);
+                    return true;
+                }
+                MVReg ptr = mat_op(is, &inst->operands[1], pir_type_scalar(PIR_SCALAR_PTR));
+                MInst vst = minst_make_3(MI_VEC_ST, mb, is->cur_loc,
+                    mop_vreg_use(val), mop_vreg_use(ptr), mop_imm(0));
+                vst.arr = arr;
+                emit(is, vst);
+                return true;
+            }
             uint8_t vw = type_width(vty);
             bool is_fp = pir_isel_is_fp_type(vty);
             MVReg val = mat_op(is, &inst->operands[0], vty);
@@ -2133,7 +2500,11 @@ static bool lower_inst(P64Isel *is, uint32_t cur_blk, uint32_t inst_idx, const P
                 }
             } else if (inst->operand_count > 0u) {
                 PirType rty = is->fn->ret_type;
-                if (pir_isel_is_fp_type(rty)) {
+                if (rty.kind == PIR_TYPE_VECTOR) {
+                    is->mf->has_vec = true;
+                    MVReg v = mat_op(is, &inst->operands[0], rty);
+                    emit_copy_to_preg(is, PPC_FP(2u), v, 16u);
+                } else if (pir_isel_is_fp_type(rty)) {
                     MVReg v = mat_op(is, &inst->operands[0], rty);
                     emit_copy_to_preg(is, PPC_F1, v, type_width(rty));
                 } else {
@@ -2192,6 +2563,8 @@ static bool lower_inst(P64Isel *is, uint32_t cur_blk, uint32_t inst_idx, const P
 static void ppc64_vreg_spec(PirType ty, MRegClass *out_rc, uint8_t *out_bytes) {
     if (ty.kind == PIR_TYPE_SCALAR && ty.u.scalar == PIR_SCALAR_VOID) {
         *out_rc = MREG_CLASS_GP; *out_bytes = 0u;
+    } else if (ty.kind == PIR_TYPE_VECTOR) {
+        *out_rc = MREG_CLASS_FP; *out_bytes = 16u;
     } else if (pir_isel_is_fp_type(ty)) {
         *out_rc = MREG_CLASS_FP; *out_bytes = type_width(ty);
     } else {
@@ -2247,6 +2620,25 @@ bool pir_ppc64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
     uint32_t nvals = fn->values.len;
     uint32_t ninsts = fn->insts.len;
     pir_isel_int_analysis_run(fn, false, &is.ia);
+    /* Guard against scalar int-analysis aliasing/fusing PIR_TYPE_VECTOR ops. */
+    if (is.ia.inst_fused) {
+        for (uint32_t iid = 0u; iid < ninsts; ++iid) {
+            const PirInst *ins = &fn->insts.data[iid];
+            if (ins->ty.kind == PIR_TYPE_VECTOR ||
+                (ins->operand_count > 0u && ins->operands[0].type.kind == PIR_TYPE_VECTOR)) {
+                is.ia.inst_fused[iid] = 0u;
+                if (is.ia.load_signed_ext) is.ia.load_signed_ext[iid] = 0u;
+            }
+        }
+    }
+    if (is.ia.val_alias) {
+        for (uint32_t v = 0u; v < nvals; ++v) {
+            if (fn->values.data[v].type.kind == PIR_TYPE_VECTOR) {
+                is.ia.val_alias[v] = v;
+                if (is.ia.props) is.ia.props[v] = 0u;
+            }
+        }
+    }
     for (uint32_t v = 0u; v < nvals; ++v) {
         PirValueId av = p64_canon_val(&is, v);
         if (av != v) is.val_vreg[v] = is.val_vreg[av];
@@ -2336,7 +2728,7 @@ bool pir_ppc64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
                     }
                 }
             }
-            if ((in->op == PIR_OP_BR || in->op == PIR_OP_SELECT) &&
+            if ((in->op == PIR_OP_BR || (in->op == PIR_OP_SELECT && in->ty.kind != PIR_TYPE_VECTOR)) &&
                 in->operands[0].kind == PIR_OPER_VAL) {
                 PirValueId cv = p64_canon_val(&is, in->operands[0].u.val);
                 uint32_t di = is.val_def_inst[cv];
@@ -2348,7 +2740,8 @@ bool pir_ppc64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
                 }
             }
             /* Same-block DIV + REM fusion: rem = a - q * b. */
-            if (in->op == PIR_OP_REM_S || in->op == PIR_OP_REM_U) {
+            if ((in->op == PIR_OP_REM_S || in->op == PIR_OP_REM_U) &&
+                in->ty.kind == PIR_TYPE_SCALAR) {
                 PirOpcode want_div = (in->op == PIR_OP_REM_S) ? PIR_OP_DIV_S : PIR_OP_DIV_U;
                 uint32_t start = (j > 16u) ? (j - 16u) : 0u;
                 for (uint32_t k = j; k > start; --k) {
@@ -2365,7 +2758,7 @@ bool pir_ppc64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
                 }
             }
             /* 32-bit / 64-bit rotate idiom: (x << k) | (x >> (bits - k)). */
-            if (in->op == PIR_OP_OR &&
+            if (in->op == PIR_OP_OR && in->ty.kind == PIR_TYPE_SCALAR &&
                 in->operands[0].kind == PIR_OPER_VAL && in->operands[1].kind == PIR_OPER_VAL) {
                 uint8_t ow = type_width(in->ty);
                 if (ow == 4u || ow == 8u) {
@@ -2422,6 +2815,7 @@ bool pir_ppc64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
 
     uint32_t slot = 0u;
     uint32_t fp_i = 0u;
+    uint32_t vec_i = 0u;
     uint32_t pi = start_p;
     while (pi < fn->param_count) {
         const PirParamDecl *pd = &fn->params[pi];
@@ -2488,6 +2882,30 @@ bool pir_ppc64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
             }
             slot += (gw + 1u) / 2u;
             pi += gw;
+            continue;
+        }
+
+        if (pd->type.kind == PIR_TYPE_VECTOR) {
+            out_mf->has_vec = true;
+            uint8_t vbytes = (uint8_t)(pir_vec_bits(pd->type.u.vec) / 8u);
+            if (vbytes >= 16u && (slot & 1u) != 0u) slot++;
+            if (vec_i < 12u) {
+                emit_copy_from_preg(&is, pv, PPC_FP(2u + vec_i), 16u);
+            } else if (vbytes >= 16u) {
+                emit(&is, minst_make_2(MI_LOAD_INARG, 16u, 0u,
+                    mop_vreg_def(pv), mop_imm((int64_t)((uint64_t)slot * 8u))));
+            } else {
+                MVReg lo_g = new_gp(&is, 8u);
+                emit(&is, minst_make_2(MI_LOAD_INARG, 8u, 0u,
+                    mop_vreg_def(lo_g), mop_imm((int64_t)((uint64_t)slot * 8u))));
+                MInst fg = minst_make_2(MI_VEC_FROM_GP, 8u, 0u,
+                    mop_vreg_def(pv), mop_vreg_use(lo_g));
+                fg.arr = pir_isel_vec_to_arr(pd->type.u.vec);
+                emit(&is, fg);
+            }
+            vec_i++;
+            slot += (vbytes >= 16u) ? 2u : 1u;
+            pi++;
             continue;
         }
 

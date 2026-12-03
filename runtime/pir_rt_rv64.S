@@ -10,8 +10,9 @@
     .globl _start
     .p2align 2
 _start:
-    /* Enable FPU (mstatus.FS = Dirty = 0x6000) so RV64FD instructions do not trap. */
-    li      t0, 0x6000
+    /* Enable FPU (mstatus.FS = Dirty = 0x6000) and RVV (mstatus.VS = Dirty = 0x0600).
+     * On CPUs without V extension, mstatus.VS is hardwired 0 so setting bit 9..10 is harmless. */
+    li      t0, 0x6600
     csrs    mstatus, t0
 
     /* Install machine trap handler (PIR trap / unimp exits with code 132). */

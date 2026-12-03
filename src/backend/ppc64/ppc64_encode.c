@@ -9,6 +9,7 @@
 
 #include "backend/asm_common.h"
 #include "backend/backend.h"
+#include "backend/isel_common.h"
 #include "obj/obj.h"
 
 #include <stdio.h>
@@ -118,6 +119,34 @@ static uint32_t ppc_i(int32_t delta, bool lk) {
 }
 static uint32_t ppc_b(uint32_t bo, uint32_t bi, int32_t delta) {
     return (16u << 26u) | ((bo & 31u) << 21u) | ((bi & 31u) << 16u) | ((uint32_t)delta & 0xFFFCu);
+}
+static uint32_t ppc_vx(uint32_t vt, uint32_t va, uint32_t vb, uint32_t xo) {
+    return (4u << 26u) | ((vt & 31u) << 21u) | ((va & 31u) << 16u) | ((vb & 31u) << 11u) | (xo & 0x7FFu);
+}
+static uint32_t ppc_va(uint32_t vt, uint32_t va, uint32_t vb, uint32_t vc, uint32_t xo) {
+    return (4u << 26u) | ((vt & 31u) << 21u) | ((va & 31u) << 16u) | ((vb & 31u) << 11u) | ((vc & 31u) << 6u) | (xo & 0x3Fu);
+}
+static uint32_t ppc_xx1(uint32_t xs, uint32_t ra, uint32_t rb, uint32_t xo) {
+    return (31u << 26u) | ((xs & 31u) << 21u) | ((ra & 31u) << 16u) | ((rb & 31u) << 11u)
+         | ((xo & 0x3FFu) << 1u) | ((xs >> 5u) & 1u);
+}
+static uint32_t ppc_xx2(uint32_t xt, uint32_t xb, uint32_t xo) {
+    return (60u << 26u) | ((xt & 31u) << 21u) | ((xb & 31u) << 11u) | ((xo & 0x1FFu) << 2u)
+         | (((xb >> 5u) & 1u) << 1u) | ((xt >> 5u) & 1u);
+}
+static uint32_t ppc_xx3(uint32_t xt, uint32_t xa, uint32_t xb, uint32_t xo) {
+    return (60u << 26u) | ((xt & 31u) << 21u) | ((xa & 31u) << 16u) | ((xb & 31u) << 11u)
+         | ((xo & 0xFFu) << 3u) | (((xa >> 5u) & 1u) << 2u) | (((xb >> 5u) & 1u) << 1u) | ((xt >> 5u) & 1u);
+}
+static uint32_t ppc_xx4(uint32_t xt, uint32_t xa, uint32_t xb, uint32_t xc) {
+    return (60u << 26u) | ((xt & 31u) << 21u) | ((xa & 31u) << 16u) | ((xb & 31u) << 11u) | ((xc & 31u) << 6u)
+         | (3u << 4u) | (((xc >> 5u) & 1u) << 3u) | (((xa >> 5u) & 1u) << 2u) | (((xb >> 5u) & 1u) << 1u) | ((xt >> 5u) & 1u);
+}
+static uint32_t ppc_xxpermdi(uint32_t xt, uint32_t xa, uint32_t xb, uint32_t dm) {
+    return ppc_xx3(xt, xa, xb, 10u | ((dm & 3u) << 5u));
+}
+static uint32_t ppc_xxsldwi(uint32_t xt, uint32_t xa, uint32_t xb, uint32_t shw) {
+    return ppc_xx3(xt, xa, xb, 2u | ((shw & 3u) << 5u));
 }
 
 static void enc_li64(Ppc64EncCtx *ctx, uint32_t rd, int64_t v) {
@@ -558,7 +587,10 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_PPC_FMR: {
             uint32_t d = fp_num(ins->ops[0].u.preg), s = fp_num(ins->ops[1].u.preg);
-            if (d != s) emit32(ctx, ppc_x(63u, d, 0u, s, 72u, 0u));
+            if (d != s) {
+                if (ins->width == 16u) emit32(ctx, ppc_vx(d, s, s, 1156u));
+                else                   emit32(ctx, ppc_x(63u, d, 0u, s, 72u, 0u));
+            }
             return true;
         }
 
@@ -670,6 +702,476 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_PPC_RET:  emit32(ctx, 0x4E800020u); return true;
         case MI_PPC_TRAP: emit32(ctx, 0x7FE00008u); return true;
 
+        /* =================================================================
+         * POWER8 LE 128-bit VMX/VSX Vector SIMD Instructions (MI_VEC_*)
+         * ================================================================= */
+        case MI_VEC_LD: {
+            uint32_t d = fp_num(ins->ops[0].u.preg);
+            uint32_t vd = 32u + d;
+            uint32_t ra = gp_num(ins->ops[1].u.preg);
+            int64_t disp = ins->ops[2].u.imm;
+            if (ins->width == 8u) {
+                if (disp >= -32768 && disp <= 32767) {
+                    emit32(ctx, ppc_d(50u, 0u, ra, (int32_t)disp)); /* lfd 0, disp(ra) */
+                } else {
+                    enc_li64(ctx, 0u, disp);
+                    emit32(ctx, ppc_x(31u, 0u, ra, 0u, 599u, 0u)); /* lfdx 0, ra, 0 */
+                }
+                emit32(ctx, ppc_xxpermdi(vd, 0u, 0u, 0u));
+            } else {
+                if (disp == 0) {
+                    emit32(ctx, ppc_xx1(vd, 0u, ra, 844u)); /* lxvd2x vd, 0, ra */
+                } else {
+                    enc_li64(ctx, 0u, disp);
+                    emit32(ctx, ppc_xx1(vd, ra, 0u, 844u)); /* lxvd2x vd, ra, 0 */
+                }
+                emit32(ctx, ppc_xxpermdi(vd, vd, vd, 2u)); /* xxswapd vd, vd */
+            }
+            return true;
+        }
+
+        case MI_VEC_ST: {
+            uint32_t s = fp_num(ins->ops[0].u.preg);
+            uint32_t vs = 32u + s;
+            uint32_t ra = gp_num(ins->ops[1].u.preg);
+            int64_t disp = ins->ops[2].u.imm;
+            emit32(ctx, ppc_xxpermdi(0u, vs, vs, 2u)); /* xxswapd 0, vs */
+            if (ins->width == 8u) {
+                if (disp >= -32768 && disp <= 32767) {
+                    emit32(ctx, ppc_d(54u, 0u, ra, (int32_t)disp)); /* stfd 0, disp(ra) */
+                } else {
+                    enc_li64(ctx, 0u, disp);
+                    emit32(ctx, ppc_x(31u, 0u, ra, 0u, 727u, 0u)); /* stfdx 0, ra, 0 */
+                }
+            } else {
+                if (disp == 0) {
+                    emit32(ctx, ppc_xx1(0u, 0u, ra, 972u)); /* stxvd2x 0, 0, ra */
+                } else {
+                    enc_li64(ctx, 0u, disp);
+                    emit32(ctx, ppc_xx1(0u, ra, 0u, 972u)); /* stxvd2x 0, ra, 0 */
+                }
+            }
+            return true;
+        }
+
+        case MI_VEC_ZERO: {
+            uint32_t d = fp_num(ins->ops[0].u.preg);
+            emit32(ctx, ppc_vx(d, d, d, 1220u)); /* vxor d, d, d */
+            return true;
+        }
+
+        case MI_VEC_SPLAT: {
+            uint32_t d = fp_num(ins->ops[0].u.preg);
+            uint32_t vd = 32u + d;
+            uint8_t eb = pir_isel_vec_arr_elem_bytes(ins->arr);
+            if (ins->aux_id == 1u) {
+                uint32_t fs = fp_num(ins->ops[1].u.preg);
+                if (eb == 8u) {
+                    emit32(ctx, ppc_xxpermdi(vd, fs, fs, 0u));
+                } else {
+                    emit32(ctx, ppc_xx2(vd, fs, 267u)); /* xscvdpspn vd, fs */
+                    emit32(ctx, ppc_vx(d, 0u, d, 652u)); /* vspltw d, d, 0 */
+                }
+            } else {
+                uint32_t rs = gp_num(ins->ops[1].u.preg);
+                if (eb == 8u) {
+                    emit32(ctx, ppc_xx1(vd, rs, 0u, 179u)); /* mtvsrd vd, rs */
+                    emit32(ctx, ppc_xxpermdi(vd, vd, vd, 0u));
+                } else if (eb == 4u) {
+                    emit32(ctx, ppc_xx1(vd, rs, 0u, 243u)); /* mtvsrwz vd, rs */
+                    emit32(ctx, ppc_vx(d, 1u, d, 652u)); /* vspltw d, d, 1 */
+                } else if (eb == 2u) {
+                    emit32(ctx, ppc_xx1(vd, rs, 0u, 179u)); /* mtvsrd vd, rs */
+                    emit32(ctx, ppc_vx(d, 3u, d, 588u)); /* vsplth d, d, 3 */
+                } else {
+                    emit32(ctx, ppc_xx1(vd, rs, 0u, 179u)); /* mtvsrd vd, rs */
+                    emit32(ctx, ppc_vx(d, 7u, d, 524u)); /* vspltb d, d, 7 */
+                }
+            }
+            return true;
+        }
+
+        case MI_VEC_EXTRACT: {
+            uint32_t s = fp_num(ins->ops[1].u.preg);
+            uint32_t vs = 32u + s;
+            uint32_t lane = (uint32_t)ins->ops[2].u.imm;
+            uint8_t eb = pir_isel_vec_arr_elem_bytes(ins->arr);
+            if (ins->aux_id == 1u) {
+                uint32_t fd = fp_num(ins->ops[0].u.preg);
+                if (eb == 8u) {
+                    emit32(ctx, ppc_xxpermdi(fd, vs, vs, (lane & 1u) ? 0u : 3u));
+                } else {
+                    uint32_t be_w = 3u - (lane & 3u);
+                    emit32(ctx, ppc_vx(0u, be_w, s, 652u)); /* vspltw 0, s, be_w */
+                    emit32(ctx, ppc_xx2(fd, 32u, 331u)); /* xscvspdpn fd, 32 */
+                }
+            } else {
+                uint32_t rd = gp_num(ins->ops[0].u.preg);
+                if (eb == 8u) {
+                    if ((lane & 1u) != 0u) {
+                        emit32(ctx, ppc_xx1(vs, rd, 0u, 51u)); /* mfvsrd rd, vs */
+                    } else {
+                        emit32(ctx, ppc_xxpermdi(0u, vs, vs, 2u)); /* xxswapd 0, vs */
+                        emit32(ctx, ppc_xx1(0u, rd, 0u, 51u)); /* mfvsrd rd, 0 */
+                    }
+                } else if (eb == 4u) {
+                    uint32_t be_w = 3u - (lane & 3u);
+                    emit32(ctx, ppc_vx(0u, be_w, s, 652u)); /* vspltw 0, s, be_w */
+                    emit32(ctx, ppc_xx1(32u, rd, 0u, 115u)); /* mfvsrwz rd, 32 */
+                    if (ins->is_signed) emit32(ctx, ppc_x(31u, rd, rd, 0u, 986u, 0u)); /* extsw */
+                } else if (eb == 2u) {
+                    uint32_t be_h = 7u - (lane & 7u);
+                    emit32(ctx, ppc_vx(0u, be_h, s, 588u)); /* vsplth 0, s, be_h */
+                    emit32(ctx, ppc_xx1(32u, rd, 0u, 51u)); /* mfvsrd rd, 32 */
+                    if (ins->is_signed) emit32(ctx, ppc_x(31u, rd, rd, 0u, 922u, 0u)); /* extsh */
+                    else                emit32(ctx, ppc_md(rd, rd, 0u, 48u, 0u)); /* rldicl rd, rd, 0, 48 */
+                } else {
+                    uint32_t be_b = 15u - (lane & 15u);
+                    emit32(ctx, ppc_vx(0u, be_b, s, 524u)); /* vspltb 0, s, be_b */
+                    emit32(ctx, ppc_xx1(32u, rd, 0u, 51u)); /* mfvsrd rd, 32 */
+                    if (ins->is_signed) emit32(ctx, ppc_x(31u, rd, rd, 0u, 954u, 0u)); /* extsb */
+                    else                emit32(ctx, ppc_md(rd, rd, 0u, 56u, 0u)); /* rldicl rd, rd, 0, 56 */
+                }
+            }
+            return true;
+        }
+
+        case MI_VEC_INSERT: {
+            uint32_t d = fp_num(ins->ops[0].u.preg);
+            uint32_t s = fp_num(ins->ops[1].u.preg);
+            uint32_t vd = 32u + d;
+            uint32_t vs = 32u + s;
+            uint32_t lane = (uint32_t)ins->ops[3].u.imm;
+            uint8_t eb = pir_isel_vec_arr_elem_bytes(ins->arr);
+            if (eb == 8u) {
+                uint32_t nv = 0u;
+                if (ins->aux_id == 1u) {
+                    nv = fp_num(ins->ops[2].u.preg);
+                } else {
+                    emit32(ctx, ppc_xx1(0u, gp_num(ins->ops[2].u.preg), 0u, 179u)); /* mtvsrd 0, rs */
+                }
+                if ((lane & 1u) == 0u) emit32(ctx, ppc_xxpermdi(vd, vs, nv, 0u));
+                else                   emit32(ctx, ppc_xxpermdi(vd, nv, vs, 1u));
+            } else if (ins->aux_id == 1u) {
+                uint32_t fs = fp_num(ins->ops[2].u.preg);
+                emit32(ctx, ppc_xx2(32u, fs, 267u)); /* xscvdpspn 32, fs */
+                emit32(ctx, ppc_vx(0u, 0u, 0u, 652u)); /* vspltw 0, 0, 0 */
+                switch (lane & 3u) {
+                    case 0u:
+                        emit32(ctx, ppc_xx3(0u, vs, 32u, 50u)); /* xxmrglw 0, vs, 32 */
+                        emit32(ctx, ppc_xxpermdi(vd, vs, 0u, 0u));
+                        break;
+                    case 1u:
+                        emit32(ctx, ppc_xx3(0u, 32u, vs, 50u)); /* xxmrglw 0, 32, vs */
+                        emit32(ctx, ppc_xxpermdi(vd, vs, 0u, 1u));
+                        break;
+                    case 2u:
+                        emit32(ctx, ppc_xx3(0u, vs, 32u, 18u)); /* xxmrghw 0, vs, 32 */
+                        emit32(ctx, ppc_xxpermdi(vd, 0u, vs, 1u));
+                        break;
+                    default:
+                        emit32(ctx, ppc_xx3(0u, 32u, vs, 18u)); /* xxmrghw 0, 32, vs */
+                        emit32(ctx, ppc_xxpermdi(vd, 0u, vs, 3u));
+                        break;
+                }
+            } else {
+                uint32_t rs = gp_num(ins->ops[2].u.preg);
+                uint32_t byte_pos = (lane * (uint32_t)eb) & 15u;
+                uint32_t nbits = (uint32_t)eb * 8u;
+                if (byte_pos < 8u) {
+                    uint32_t bit_off = byte_pos * 8u;
+                    uint32_t mb = 64u - bit_off - nbits;
+                    emit32(ctx, ppc_xxpermdi(0u, vs, vs, 2u)); /* xxswapd 0, vs */
+                    emit32(ctx, ppc_xx1(0u, 0u, 0u, 51u)); /* mfvsrd 0, 0 */
+                    emit32(ctx, ppc_md(rs, 0u, bit_off, mb, 3u)); /* rldimi 0, rs, bit_off, mb */
+                    emit32(ctx, ppc_xx1(0u, 0u, 0u, 179u)); /* mtvsrd 0, 0 */
+                    emit32(ctx, ppc_xxpermdi(vd, vs, 0u, 0u));
+                } else {
+                    uint32_t bit_off = (byte_pos - 8u) * 8u;
+                    uint32_t mb = 64u - bit_off - nbits;
+                    emit32(ctx, ppc_xx1(vs, 0u, 0u, 51u)); /* mfvsrd 0, vs */
+                    emit32(ctx, ppc_md(rs, 0u, bit_off, mb, 3u)); /* rldimi 0, rs, bit_off, mb */
+                    emit32(ctx, ppc_xx1(0u, 0u, 0u, 179u)); /* mtvsrd 0, 0 */
+                    emit32(ctx, ppc_xxpermdi(vd, 0u, vs, 1u));
+                }
+            }
+            return true;
+        }
+
+        case MI_VEC_SHUFFLE: {
+            uint32_t d = fp_num(ins->ops[0].u.preg);
+            uint32_t a = fp_num(ins->ops[1].u.preg);
+            uint32_t b = fp_num(ins->ops[2].u.preg);
+            uint64_t lo = (uint64_t)ins->ops[3].u.imm;
+            uint64_t hi = (uint64_t)ins->ops[4].u.imm;
+            uint64_t vm_dw0 = 0u, vm_dw1 = 0u;
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                uint64_t bh = 31u - ((hi >> (k * 8u)) & 31u);
+                uint64_t bl = 31u - ((lo >> (k * 8u)) & 31u);
+                vm_dw0 |= (bh << (k * 8u));
+                vm_dw1 |= (bl << (k * 8u));
+            }
+            enc_li64(ctx, 0u, (int64_t)vm_dw0);
+            emit32(ctx, ppc_xx1(32u, 0u, 0u, 179u)); /* mtvsrd 32, 0 */
+            enc_li64(ctx, 0u, (int64_t)vm_dw1);
+            emit32(ctx, ppc_xx1(0u, 0u, 0u, 179u)); /* mtvsrd 0, 0 */
+            emit32(ctx, ppc_xxpermdi(32u, 32u, 0u, 0u));
+            emit32(ctx, ppc_va(d, b, a, 0u, 43u)); /* vperm d, b, a, 0 */
+            return true;
+        }
+
+        case MI_VEC_ADD:
+        case MI_VEC_SUB: {
+            uint32_t d = fp_num(ins->ops[0].u.preg);
+            uint32_t a = fp_num(ins->ops[1].u.preg);
+            uint32_t b = fp_num(ins->ops[2].u.preg);
+            uint8_t eb = pir_isel_vec_arr_elem_bytes(ins->arr);
+            uint32_t xo = (ins->op == MI_VEC_ADD)
+                ? (eb == 1u ? 0u : eb == 2u ? 64u : eb == 4u ? 128u : 192u)
+                : (eb == 1u ? 1024u : eb == 2u ? 1088u : eb == 4u ? 1152u : 1216u);
+            emit32(ctx, ppc_vx(d, a, b, xo));
+            return true;
+        }
+
+        case MI_VEC_NEG: {
+            uint32_t d = fp_num(ins->ops[0].u.preg);
+            uint32_t s = fp_num(ins->ops[1].u.preg);
+            uint8_t eb = pir_isel_vec_arr_elem_bytes(ins->arr);
+            uint32_t xo = (eb == 1u ? 1024u : eb == 2u ? 1088u : eb == 4u ? 1152u : 1216u);
+            emit32(ctx, ppc_vx(0u, 0u, 0u, 1220u)); /* vxor 0, 0, 0 */
+            emit32(ctx, ppc_vx(d, 0u, s, xo));
+            return true;
+        }
+
+        case MI_VEC_MUL: {
+            uint32_t d = fp_num(ins->ops[0].u.preg);
+            uint32_t a = fp_num(ins->ops[1].u.preg);
+            uint32_t b = fp_num(ins->ops[2].u.preg);
+            uint8_t eb = pir_isel_vec_arr_elem_bytes(ins->arr);
+            if (eb == 4u) {
+                emit32(ctx, ppc_vx(d, a, b, 137u)); /* vmuluwm */
+            } else if (eb == 2u) {
+                emit32(ctx, ppc_vx(0u, 0u, 0u, 1220u)); /* vxor 0, 0, 0 */
+                emit32(ctx, ppc_va(d, a, b, 0u, 34u)); /* vmladduhm */
+            } else if (eb == 1u) {
+                emit32(ctx, ppc_vx(0u, a, b, 520u)); /* vmuleub */
+                emit32(ctx, ppc_vx(d, a, b, 8u)); /* vmuloub */
+                emit32(ctx, ppc_vx(0u, 0u, d, 14u)); /* vpkuhum */
+                emit32(ctx, ppc_xxpermdi(32u + d, 32u, 32u, 2u)); /* xxswapd vd, 32 */
+                emit32(ctx, ppc_vx(d, 0u, d, 12u)); /* vmrghb */
+            } else {
+                uint32_t vd = 32u + d;
+                uint32_t vb = 32u + b;
+                emit32(ctx, ppc_xxsldwi(32u, vb, vb, 1u));
+                emit32(ctx, ppc_vx(0u, a, 0u, 137u)); /* vmuluwm 0, a, 0 */
+                emit32(ctx, ppc_xx3(0u, 32u, 32u, 146u)); /* xxlor 0, 32, 32 */
+                emit32(ctx, ppc_xxsldwi(32u, vb, vb, 3u));
+                emit32(ctx, ppc_vx(0u, a, 0u, 137u)); /* vmuluwm 0, a, 0 */
+                emit32(ctx, ppc_xxsldwi(32u, 32u, 32u, 1u));
+                emit32(ctx, ppc_vx(d, a, b, 136u)); /* vmulouw d, a, b */
+                emit32(ctx, ppc_vx(0u, d, 0u, 128u)); /* vadduwm 0, d, 0 */
+                emit32(ctx, ppc_vx(d, d, d, 1102u)); /* vpkudum d, d, d */
+                emit32(ctx, ppc_xx1(vd, 0u, 0u, 51u)); /* mfvsrd 0, vd */
+                emit32(ctx, ppc_xx3(vd, 0u, 0u, 146u)); /* xxlor vd, 0, 0 */
+                emit32(ctx, ppc_vx(0u, 0u, d, 128u)); /* vadduwm 0, 0, d */
+                emit32(ctx, ppc_xx1(vd, 0u, 0u, 179u)); /* mtvsrd vd, 0 */
+                emit32(ctx, ppc_xx3(vd, vd, vd, 18u)); /* xxmrghw vd, vd, vd */
+                emit32(ctx, ppc_vx(d, 0u, d, 1932u)); /* vmrgew d, 0, d */
+            }
+            return true;
+        }
+
+        case MI_VEC_AND: emit32(ctx, ppc_vx(fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg), fp_num(ins->ops[2].u.preg), 1028u)); return true;
+        case MI_VEC_OR:  emit32(ctx, ppc_vx(fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg), fp_num(ins->ops[2].u.preg), 1156u)); return true;
+        case MI_VEC_XOR: emit32(ctx, ppc_vx(fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg), fp_num(ins->ops[2].u.preg), 1220u)); return true;
+
+        case MI_VEC_SHL:
+        case MI_VEC_SHR:
+        case MI_VEC_SAR: {
+            uint8_t eb = pir_isel_vec_arr_elem_bytes(ins->arr);
+            uint32_t xo = (ins->op == MI_VEC_SHL)
+                ? (eb == 1u ? 260u : eb == 2u ? 324u : eb == 4u ? 388u : 1476u)
+                : (ins->op == MI_VEC_SHR)
+                ? (eb == 1u ? 516u : eb == 2u ? 580u : eb == 4u ? 644u : 1732u)
+                : (eb == 1u ? 772u : eb == 2u ? 836u : eb == 4u ? 900u : 964u);
+            emit32(ctx, ppc_vx(fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg), fp_num(ins->ops[2].u.preg), xo));
+            return true;
+        }
+
+        case MI_VEC_CMP: {
+            uint32_t d = fp_num(ins->ops[0].u.preg);
+            uint32_t a = fp_num(ins->ops[1].u.preg);
+            uint32_t b = fp_num(ins->ops[2].u.preg);
+            MCond cc = ins->ops[3].u.cond;
+            uint8_t eb = pir_isel_vec_arr_elem_bytes(ins->arr);
+            uint32_t eq = (eb == 1u ? 6u   : eb == 2u ? 70u  : eb == 4u ? 134u : 199u);
+            uint32_t gs = (eb == 1u ? 774u : eb == 2u ? 838u : eb == 4u ? 902u : 967u);
+            uint32_t gu = (eb == 1u ? 518u : eb == 2u ? 582u : eb == 4u ? 646u : 711u);
+            switch (cc) {
+                case MCOND_EQ: emit32(ctx, ppc_vx(d, a, b, eq)); break;
+                case MCOND_NE: emit32(ctx, ppc_vx(d, a, b, eq)); emit32(ctx, ppc_vx(d, d, d, 1284u)); break;
+                case MCOND_GT: emit32(ctx, ppc_vx(d, a, b, gs)); break;
+                case MCOND_LT: case MCOND_MI: emit32(ctx, ppc_vx(d, b, a, gs)); break;
+                case MCOND_GE: case MCOND_PL: emit32(ctx, ppc_vx(d, b, a, gs)); emit32(ctx, ppc_vx(d, d, d, 1284u)); break;
+                case MCOND_LE: emit32(ctx, ppc_vx(d, a, b, gs)); emit32(ctx, ppc_vx(d, d, d, 1284u)); break;
+                case MCOND_HI: emit32(ctx, ppc_vx(d, a, b, gu)); break;
+                case MCOND_CC: emit32(ctx, ppc_vx(d, b, a, gu)); break;
+                case MCOND_CS: emit32(ctx, ppc_vx(d, b, a, gu)); emit32(ctx, ppc_vx(d, d, d, 1284u)); break;
+                case MCOND_LS: emit32(ctx, ppc_vx(d, a, b, gu)); emit32(ctx, ppc_vx(d, d, d, 1284u)); break;
+                case MCOND_VS: case MCOND_VC: case MCOND_P: case MCOND_NP:
+                    emit32(ctx, ppc_vx(d, a, b, eq)); break;
+            }
+            return true;
+        }
+
+        case MI_VEC_SELECT: {
+            uint32_t vd = 32u + fp_num(ins->ops[0].u.preg);
+            uint32_t vm = 32u + fp_num(ins->ops[1].u.preg);
+            uint32_t vt = 32u + fp_num(ins->ops[2].u.preg);
+            uint32_t vf = 32u + fp_num(ins->ops[3].u.preg);
+            emit32(ctx, ppc_xx4(vd, vf, vt, vm));
+            return true;
+        }
+
+        case MI_VEC_FADD: case MI_VEC_FSUB: case MI_VEC_FMUL: case MI_VEC_FDIV: {
+            bool dp = (ins->arr == MARR_2D);
+            uint32_t xo = (ins->op == MI_VEC_FADD) ? (dp ? 96u  : 64u)
+                        : (ins->op == MI_VEC_FSUB) ? (dp ? 104u : 72u)
+                        : (ins->op == MI_VEC_FMUL) ? (dp ? 112u : 80u)
+                                                   : (dp ? 120u : 88u);
+            emit32(ctx, ppc_xx3(32u + fp_num(ins->ops[0].u.preg),
+                                32u + fp_num(ins->ops[1].u.preg),
+                                32u + fp_num(ins->ops[2].u.preg), xo));
+            return true;
+        }
+
+        case MI_VEC_FNEG: case MI_VEC_FABS: case MI_VEC_FSQRT: {
+            bool dp = (ins->arr == MARR_2D);
+            uint32_t xo = (ins->op == MI_VEC_FNEG) ? (dp ? 505u : 441u)
+                        : (ins->op == MI_VEC_FABS) ? (dp ? 473u : 409u)
+                                                   : (dp ? 203u : 139u);
+            emit32(ctx, ppc_xx2(32u + fp_num(ins->ops[0].u.preg),
+                                32u + fp_num(ins->ops[1].u.preg), xo));
+            return true;
+        }
+
+        case MI_VEC_FCMP: {
+            uint32_t vd = 32u + fp_num(ins->ops[0].u.preg);
+            uint32_t va = 32u + fp_num(ins->ops[1].u.preg);
+            uint32_t vb = 32u + fp_num(ins->ops[2].u.preg);
+            MCond cc = ins->ops[3].u.cond;
+            bool unord = (ins->aux_id != 0u);
+            bool dp = (ins->arr == MARR_2D);
+            uint32_t eq = dp ? 99u  : 67u;
+            uint32_t gt = dp ? 107u : 75u;
+            uint32_t ge = dp ? 115u : 83u;
+            if (!unord) {
+                switch ((unsigned)cc) {
+                    case MCOND_EQ: emit32(ctx, ppc_xx3(vd, va, vb, eq)); break;
+                    case MCOND_GT: emit32(ctx, ppc_xx3(vd, va, vb, gt)); break;
+                    case MCOND_GE: emit32(ctx, ppc_xx3(vd, va, vb, ge)); break;
+                    case MCOND_LT: emit32(ctx, ppc_xx3(vd, vb, va, gt)); break;
+                    case MCOND_LE: emit32(ctx, ppc_xx3(vd, vb, va, ge)); break;
+                    default: /* ONE */
+                        emit32(ctx, ppc_xx3(0u, va, vb, gt));
+                        emit32(ctx, ppc_xx3(vd, vb, va, gt));
+                        emit32(ctx, ppc_xx3(vd, vd, 0u, 146u)); /* xxlor */
+                        break;
+                }
+            } else {
+                switch ((unsigned)cc) {
+                    case MCOND_NE: emit32(ctx, ppc_xx3(vd, va, vb, eq)); emit32(ctx, ppc_xx3(vd, vd, vd, 162u)); break;
+                    case MCOND_LT: emit32(ctx, ppc_xx3(vd, va, vb, ge)); emit32(ctx, ppc_xx3(vd, vd, vd, 162u)); break;
+                    case MCOND_LE: emit32(ctx, ppc_xx3(vd, va, vb, gt)); emit32(ctx, ppc_xx3(vd, vd, vd, 162u)); break;
+                    case MCOND_GT: emit32(ctx, ppc_xx3(vd, vb, va, ge)); emit32(ctx, ppc_xx3(vd, vd, vd, 162u)); break;
+                    case MCOND_GE: emit32(ctx, ppc_xx3(vd, vb, va, gt)); emit32(ctx, ppc_xx3(vd, vd, vd, 162u)); break;
+                    default: /* UEQ */
+                        emit32(ctx, ppc_xx3(0u, va, vb, gt));
+                        emit32(ctx, ppc_xx3(vd, vb, va, gt));
+                        emit32(ctx, ppc_xx3(vd, vd, 0u, 162u)); /* xxlnor */
+                        break;
+                }
+            }
+            return true;
+        }
+
+        case MI_VEC_CVT: {
+            uint32_t d = fp_num(ins->ops[0].u.preg);
+            uint32_t s = fp_num(ins->ops[1].u.preg);
+            uint32_t vd = 32u + d;
+            uint32_t vs = 32u + s;
+            switch ((PirVecCvtKind)ins->aux_id) {
+                case PIR_VCVT_SEXT_B2H:   emit32(ctx, ppc_vx(d, 0u, s, 654u)); break;
+                case PIR_VCVT_SEXT_H2W:   emit32(ctx, ppc_vx(d, 0u, s, 718u)); break;
+                case PIR_VCVT_SEXT_W2D:   emit32(ctx, ppc_vx(d, 0u, s, 1742u)); break;
+                case PIR_VCVT_ZEXT_B2H:   emit32(ctx, ppc_vx(0u, 0u, 0u, 1220u)); emit32(ctx, ppc_vx(d, 0u, s, 268u)); break;
+                case PIR_VCVT_ZEXT_H2W:   emit32(ctx, ppc_vx(0u, 0u, 0u, 1220u)); emit32(ctx, ppc_vx(d, 0u, s, 332u)); break;
+                case PIR_VCVT_ZEXT_W2D:   emit32(ctx, ppc_vx(0u, 0u, 0u, 1220u)); emit32(ctx, ppc_vx(d, 0u, s, 396u)); break;
+                case PIR_VCVT_TRUNC_H2B:  emit32(ctx, ppc_vx(d, s, s, 14u)); break;
+                case PIR_VCVT_TRUNC_W2H:  emit32(ctx, ppc_vx(d, s, s, 78u)); break;
+                case PIR_VCVT_TRUNC_D2W:  emit32(ctx, ppc_vx(d, s, s, 1102u)); break;
+                case PIR_VCVT_SITOFP_W2S: emit32(ctx, ppc_xx2(vd, vs, 184u)); break;
+                case PIR_VCVT_UITOFP_W2S: emit32(ctx, ppc_xx2(vd, vs, 168u)); break;
+                case PIR_VCVT_SITOFP_D2D: emit32(ctx, ppc_xx2(vd, vs, 504u)); break;
+                case PIR_VCVT_UITOFP_D2D: emit32(ctx, ppc_xx2(vd, vs, 488u)); break;
+                case PIR_VCVT_FPTOSI_S2W: emit32(ctx, ppc_xx2(vd, vs, 152u)); break;
+                case PIR_VCVT_FPTOUI_S2W: emit32(ctx, ppc_xx2(vd, vs, 136u)); break;
+                case PIR_VCVT_FPTOSI_D2D: emit32(ctx, ppc_xx2(vd, vs, 472u)); break;
+                case PIR_VCVT_FPTOUI_D2D: emit32(ctx, ppc_xx2(vd, vs, 456u)); break;
+                case PIR_VCVT_FPEXT_S2D:
+                    emit32(ctx, ppc_xx3(0u, vs, vs, 50u)); /* xxmrglw 0, vs, vs */
+                    emit32(ctx, ppc_xx2(vd, 0u, 457u)); /* xvcvspdp vd, 0 */
+                    break;
+                case PIR_VCVT_FPTRUNC_D2S:
+                    emit32(ctx, ppc_xx2(0u, vs, 393u)); /* xvcvdpsp 0, vs */
+                    emit32(ctx, ppc_xxsldwi(32u, 0u, 0u, 2u));
+                    emit32(ctx, ppc_xx3(0u, 0u, 32u, 18u)); /* xxmrghw 0, 0, 32 */
+                    emit32(ctx, ppc_xxpermdi(vd, 0u, 0u, 0u));
+                    break;
+                case PIR_VCVT_NONE:
+                    break;
+            }
+            return true;
+        }
+
+        case MI_VEC_FROM_GP: {
+            uint32_t vd = 32u + fp_num(ins->ops[0].u.preg);
+            uint32_t rlo = gp_num(ins->ops[1].u.preg);
+            if (ins->op_count >= 3u) {
+                uint32_t rhi = gp_num(ins->ops[2].u.preg);
+                emit32(ctx, ppc_xx1(vd, rhi, 0u, 179u)); /* mtvsrd vd, rhi */
+                emit32(ctx, ppc_xx1(0u, rlo, 0u, 179u)); /* mtvsrd 0, rlo */
+                emit32(ctx, ppc_xxpermdi(vd, vd, 0u, 0u));
+            } else {
+                emit32(ctx, ppc_xx1(0u, rlo, 0u, 179u)); /* mtvsrd 0, rlo */
+                emit32(ctx, ppc_xxpermdi(vd, 0u, 0u, 0u));
+            }
+            return true;
+        }
+
+        case MI_VEC_TO_GP: {
+            uint32_t rd = gp_num(ins->ops[0].u.preg);
+            uint32_t vs = 32u + fp_num(ins->ops[1].u.preg);
+            uint32_t widx = (uint32_t)ins->ops[2].u.imm;
+            if ((widx & 1u) != 0u) {
+                emit32(ctx, ppc_xx1(vs, rd, 0u, 51u)); /* mfvsrd rd, vs */
+            } else {
+                emit32(ctx, ppc_xxpermdi(0u, vs, vs, 2u)); /* xxswapd 0, vs */
+                emit32(ctx, ppc_xx1(0u, rd, 0u, 51u)); /* mfvsrd rd, 0 */
+            }
+            return true;
+        }
+
+        case MI_VEC_ABI_COPY: {
+            uint32_t r = fp_num(ins->ops[0].u.preg);
+            uint32_t abi = ins->aux_id & 31u;
+            if (r != abi) {
+                if (ins->aux_width == 0u) emit32(ctx, ppc_vx(r, abi, abi, 1156u));
+                else                      emit32(ctx, ppc_vx(abi, r, r, 1156u));
+            }
+            return true;
+        }
+
         default:
             return false;
     }
@@ -714,6 +1216,7 @@ static bool ppc64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
             if (op == MI_PPC_ATOMIC_CAS) total_words += 26u;
             else if (op == MI_PPC_ATOMIC_RMW) total_words += 24u;
             else if (op == MI_PPC_SWITCH_TBL) total_words += 22u;
+            else if (op >= MI_VEC_LD && op <= MI_VEC_ABI_COPY) total_words += 16u;
             else total_words += 5u;
         }
     }

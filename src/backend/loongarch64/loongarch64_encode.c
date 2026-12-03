@@ -116,11 +116,28 @@ static void add_fixup(La64EncCtx *ctx, La64FixKind k, uint32_t sec_idx,
 static uint32_t la_3r(uint32_t op, uint32_t rd, uint32_t rj, uint32_t rk) {
     return op | ((rk & 31u) << 10u) | ((rj & 31u) << 5u) | (rd & 31u);
 }
+static uint32_t la_4r(uint32_t op, uint32_t vd, uint32_t vj, uint32_t vk, uint32_t va) {
+    return op | ((va & 31u) << 15u) | ((vk & 31u) << 10u) | ((vj & 31u) << 5u) | (vd & 31u);
+}
 static uint32_t la_2r(uint32_t op, uint32_t rd, uint32_t rj) {
     return op | ((rj & 31u) << 5u) | (rd & 31u);
 }
 static uint32_t la_2ri12(uint32_t op, uint32_t rd, uint32_t rj, int32_t imm12) {
     return op | (((uint32_t)imm12 & 0xFFFu) << 10u) | ((rj & 31u) << 5u) | (rd & 31u);
+}
+static uint32_t la_vori_b(uint32_t vd, uint32_t vj, uint32_t ui8) {
+    return 0x73D40000u | ((ui8 & 0xFFu) << 10u) | ((vj & 31u) << 5u) | (vd & 31u);
+}
+static uint32_t la_vec_elem_idx(MVecArr arr) {
+    uint8_t eb = pir_isel_vec_arr_elem_bytes(arr);
+    if (eb == 1u) return 0u;
+    if (eb == 2u) return 1u;
+    if (eb == 8u) return 3u;
+    return 2u;
+}
+static uint32_t la_vec_lane_mask(uint32_t eidx) {
+    static const uint32_t M[4] = { 15u, 7u, 3u, 1u };
+    return M[eidx & 3u];
 }
 static uint32_t la_1ri20(uint32_t op, uint32_t rd, uint32_t imm20) {
     return op | ((imm20 & 0xFFFFFu) << 5u) | (rd & 31u);
@@ -713,6 +730,312 @@ static bool encode_inst(La64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             emit32(ctx, 0x002A0000u); /* break 0 */
             return true;
 
+        /* ---- LoongArch64 128-bit LSX SIMD ---- */
+        case MI_COPY:
+            if (ins->width == 16u) {
+                uint32_t vd = fp_num(ins->ops[0].u.preg), vs = fp_num(ins->ops[1].u.preg);
+                if (vd != vs) emit32(ctx, la_vori_b(vd, vs, 0u));
+                return true;
+            }
+            return false;
+
+        case MI_VEC_LD: {
+            uint32_t vd = fp_num(ins->ops[0].u.preg);
+            uint32_t base = gp_num(ins->ops[1].u.preg);
+            int64_t disp = ins->ops[2].u.imm;
+            if (disp < -2048 || disp > 2047) {
+                enc_li_d(ctx, LA_T7, disp);
+                emit32(ctx, la_3r(0x00108000u, LA_T7, base, LA_T7));
+                base = LA_T7;
+                disp = 0;
+            }
+            emit32(ctx, la_2ri12((ins->width == 8u) ? 0x2B800000u : 0x2C000000u,
+                                 vd, base, (int32_t)disp));
+            return true;
+        }
+
+        case MI_VEC_ST: {
+            uint32_t vs = fp_num(ins->ops[0].u.preg);
+            uint32_t base = gp_num(ins->ops[1].u.preg);
+            int64_t disp = ins->ops[2].u.imm;
+            if (disp < -2048 || disp > 2047) {
+                enc_li_d(ctx, LA_T7, disp);
+                emit32(ctx, la_3r(0x00108000u, LA_T7, base, LA_T7));
+                base = LA_T7;
+                disp = 0;
+            }
+            emit32(ctx, la_2ri12((ins->width == 8u) ? 0x2BC00000u : 0x2C400000u,
+                                 vs, base, (int32_t)disp));
+            return true;
+        }
+
+        case MI_VEC_ZERO: {
+            uint32_t vd = fp_num(ins->ops[0].u.preg);
+            emit32(ctx, la_3r(0x71270000u, vd, vd, vd)); /* vxor.v vd, vd, vd */
+            return true;
+        }
+
+        case MI_VEC_SPLAT: {
+            uint32_t vd = fp_num(ins->ops[0].u.preg);
+            uint32_t ei = la_vec_elem_idx(ins->arr);
+            if (ins->aux_id != 0u) {
+                uint32_t vs = fp_num(ins->ops[1].u.preg);
+                uint32_t op = (ei == 3u) ? 0x72F7F000u : 0x72F7E000u; /* vreplvei.{d,w} vd, vs, 0 */
+                emit32(ctx, la_2r(op, vd, vs));
+            } else {
+                static const uint32_t OP[4] = { 0x729F0000u, 0x729F0400u, 0x729F0800u, 0x729F0C00u };
+                emit32(ctx, la_2r(OP[ei], vd, gp_num(ins->ops[1].u.preg)));
+            }
+            return true;
+        }
+
+        case MI_VEC_EXTRACT: {
+            uint32_t ei = la_vec_elem_idx(ins->arr);
+            uint32_t lane = (uint32_t)ins->ops[2].u.imm & la_vec_lane_mask(ei);
+            uint32_t vs = fp_num(ins->ops[1].u.preg);
+            if (ins->aux_id != 0u) {
+                uint32_t vd = fp_num(ins->ops[0].u.preg);
+                uint32_t op = (ei == 3u) ? 0x72F7F000u : 0x72F7E000u;
+                emit32(ctx, op | (lane << 10u) | (vs << 5u) | vd);
+            } else {
+                static const uint32_t OP_S[4] = { 0x72EF8000u, 0x72EFC000u, 0x72EFE000u, 0x72EFF000u };
+                static const uint32_t OP_U[4] = { 0x72F38000u, 0x72F3C000u, 0x72F3E000u, 0x72F3F000u };
+                uint32_t rd = gp_num(ins->ops[0].u.preg);
+                uint32_t op = ins->is_signed ? OP_S[ei] : OP_U[ei];
+                emit32(ctx, op | (lane << 10u) | (vs << 5u) | rd);
+            }
+            return true;
+        }
+
+        case MI_VEC_INSERT: {
+            static const uint32_t INS_OP[4] = { 0x72EB8000u, 0x72EBC000u, 0x72EBE000u, 0x72EBF000u };
+            uint32_t vd = fp_num(ins->ops[0].u.preg);
+            uint32_t vs = fp_num(ins->ops[1].u.preg);
+            uint32_t ei = la_vec_elem_idx(ins->arr);
+            uint32_t lane = (uint32_t)ins->ops[3].u.imm & la_vec_lane_mask(ei);
+            if (ins->aux_id != 0u) {
+                uint32_t fe = fp_num(ins->ops[2].u.preg);
+                emit32(ctx, la_2r((ei == 3u) ? 0x0114B800u : 0x0114B400u, LA_T7, fe)); /* movfr2gr.{d,s} */
+                if (vd != vs) emit32(ctx, la_vori_b(vd, vs, 0u));
+                emit32(ctx, INS_OP[(ei == 3u) ? 3u : 2u] | (lane << 10u) | (LA_T7 << 5u) | vd);
+            } else {
+                uint32_t re = gp_num(ins->ops[2].u.preg);
+                if (vd != vs) emit32(ctx, la_vori_b(vd, vs, 0u));
+                emit32(ctx, INS_OP[ei] | (lane << 10u) | (re << 5u) | vd);
+            }
+            return true;
+        }
+
+        case MI_VEC_SHUFFLE: {
+            uint32_t vd = fp_num(ins->ops[0].u.preg);
+            uint32_t va = fp_num(ins->ops[1].u.preg);
+            uint32_t vb = fp_num(ins->ops[2].u.preg);
+            enc_li_d(ctx, LA_T7, ins->ops[3].u.imm);
+            emit32(ctx, 0x72EBF000u | (0u << 10u) | (LA_T7 << 5u) | LA_FT12); /* vinsgr2vr.d $vr20, $t7, 0 */
+            enc_li_d(ctx, LA_T7, ins->ops[4].u.imm);
+            emit32(ctx, 0x72EBF000u | (1u << 10u) | (LA_T7 << 5u) | LA_FT12); /* vinsgr2vr.d $vr20, $t7, 1 */
+            emit32(ctx, la_4r(0x0D500000u, vd, vb, va, LA_FT12));             /* vshuf.b vd, vb, va, $vr20 */
+            return true;
+        }
+
+        case MI_VEC_ADD:
+        case MI_VEC_SUB:
+        case MI_VEC_MUL:
+        case MI_VEC_SHL:
+        case MI_VEC_SHR:
+        case MI_VEC_SAR: {
+            static const uint32_t ADD_OP[4] = { 0x700A0000u, 0x700A8000u, 0x700B0000u, 0x700B8000u };
+            static const uint32_t SUB_OP[4] = { 0x700C0000u, 0x700C8000u, 0x700D0000u, 0x700D8000u };
+            static const uint32_t MUL_OP[4] = { 0x70840000u, 0x70848000u, 0x70850000u, 0x70858000u };
+            static const uint32_t SLL_OP[4] = { 0x70E80000u, 0x70E88000u, 0x70E90000u, 0x70E98000u };
+            static const uint32_t SRL_OP[4] = { 0x70EA0000u, 0x70EA8000u, 0x70EB0000u, 0x70EB8000u };
+            static const uint32_t SRA_OP[4] = { 0x70EC0000u, 0x70EC8000u, 0x70ED0000u, 0x70ED8000u };
+            uint32_t ei = la_vec_elem_idx(ins->arr);
+            const uint32_t *tab = (ins->op == MI_VEC_ADD) ? ADD_OP
+                                : (ins->op == MI_VEC_SUB) ? SUB_OP
+                                : (ins->op == MI_VEC_MUL) ? MUL_OP
+                                : (ins->op == MI_VEC_SHL) ? SLL_OP
+                                : (ins->op == MI_VEC_SHR) ? SRL_OP : SRA_OP;
+            emit32(ctx, la_3r(tab[ei], fp_num(ins->ops[0].u.preg),
+                              fp_num(ins->ops[1].u.preg), fp_num(ins->ops[2].u.preg)));
+            return true;
+        }
+
+        case MI_VEC_NEG: {
+            static const uint32_t NEG_OP[4] = { 0x729C3000u, 0x729C3400u, 0x729C3800u, 0x729C3C00u };
+            emit32(ctx, la_2r(NEG_OP[la_vec_elem_idx(ins->arr)],
+                              fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg)));
+            return true;
+        }
+
+        case MI_VEC_AND:
+            emit32(ctx, la_3r(0x71260000u, fp_num(ins->ops[0].u.preg),
+                              fp_num(ins->ops[1].u.preg), fp_num(ins->ops[2].u.preg)));
+            return true;
+
+        case MI_VEC_OR:
+            emit32(ctx, la_3r(0x71268000u, fp_num(ins->ops[0].u.preg),
+                              fp_num(ins->ops[1].u.preg), fp_num(ins->ops[2].u.preg)));
+            return true;
+
+        case MI_VEC_XOR:
+            emit32(ctx, la_3r(0x71270000u, fp_num(ins->ops[0].u.preg),
+                              fp_num(ins->ops[1].u.preg), fp_num(ins->ops[2].u.preg)));
+            return true;
+
+        case MI_VEC_CMP: {
+            static const uint32_t SEQ_OP[4]  = { 0x70000000u, 0x70008000u, 0x70010000u, 0x70018000u };
+            static const uint32_t SLT_OP[4]  = { 0x70060000u, 0x70068000u, 0x70070000u, 0x70078000u };
+            static const uint32_t SLTU_OP[4] = { 0x70080000u, 0x70088000u, 0x70090000u, 0x70098000u };
+            static const uint32_t SLE_OP[4]  = { 0x70020000u, 0x70028000u, 0x70030000u, 0x70038000u };
+            static const uint32_t SLEU_OP[4] = { 0x70040000u, 0x70048000u, 0x70050000u, 0x70058000u };
+            uint32_t vd = fp_num(ins->ops[0].u.preg);
+            uint32_t va = fp_num(ins->ops[1].u.preg);
+            uint32_t vb = fp_num(ins->ops[2].u.preg);
+            uint32_t ei = la_vec_elem_idx(ins->arr);
+            const uint32_t *tab = SEQ_OP;
+            bool swap = false, invert = false;
+            switch ((unsigned)ins->ops[3].u.cond) {
+                case MCOND_EQ: tab = SEQ_OP; break;
+                case MCOND_NE: tab = SEQ_OP; invert = true; break;
+                case MCOND_LT: tab = SLT_OP; break;
+                case MCOND_LE: tab = SLE_OP; break;
+                case MCOND_GT: tab = SLT_OP; swap = true; break;
+                case MCOND_GE: tab = SLE_OP; swap = true; break;
+                case MCOND_CC: tab = SLTU_OP; break;
+                case MCOND_LS: tab = SLEU_OP; break;
+                case MCOND_HI: tab = SLTU_OP; swap = true; break;
+                case MCOND_CS: tab = SLEU_OP; swap = true; break;
+                default: break;
+            }
+            emit32(ctx, la_3r(tab[ei], vd, swap ? vb : va, swap ? va : vb));
+            if (invert) {
+                emit32(ctx, la_3r(0x71278000u, vd, vd, vd)); /* vnor.v vd, vd, vd */
+            }
+            return true;
+        }
+
+        case MI_VEC_SELECT:
+            /* vbitsel.v vd, vj(fv), vk(tv), va(mask) */
+            emit32(ctx, la_4r(0x0D100000u, fp_num(ins->ops[0].u.preg),
+                              fp_num(ins->ops[3].u.preg), fp_num(ins->ops[2].u.preg),
+                              fp_num(ins->ops[1].u.preg)));
+            return true;
+
+        case MI_VEC_FADD:
+        case MI_VEC_FSUB:
+        case MI_VEC_FMUL:
+        case MI_VEC_FDIV: {
+            bool is_d = (pir_isel_vec_arr_elem_bytes(ins->arr) == 8u);
+            uint32_t op = (ins->op == MI_VEC_FADD) ? (is_d ? 0x71310000u : 0x71308000u)
+                        : (ins->op == MI_VEC_FSUB) ? (is_d ? 0x71330000u : 0x71328000u)
+                        : (ins->op == MI_VEC_FMUL) ? (is_d ? 0x71390000u : 0x71388000u)
+                                                   : (is_d ? 0x713B0000u : 0x713A8000u);
+            emit32(ctx, la_3r(op, fp_num(ins->ops[0].u.preg),
+                              fp_num(ins->ops[1].u.preg), fp_num(ins->ops[2].u.preg)));
+            return true;
+        }
+
+        case MI_VEC_FNEG: {
+            bool is_d = (pir_isel_vec_arr_elem_bytes(ins->arr) == 8u);
+            emit32(ctx, la_2r(is_d ? 0x7319FC00u : 0x7318FC00u,
+                              fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg)));
+            return true;
+        }
+
+        case MI_VEC_FABS: {
+            bool is_d = (pir_isel_vec_arr_elem_bytes(ins->arr) == 8u);
+            emit32(ctx, la_2r(is_d ? 0x7311FC00u : 0x7310FC00u,
+                              fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg)));
+            return true;
+        }
+
+        case MI_VEC_FSQRT: {
+            bool is_d = (pir_isel_vec_arr_elem_bytes(ins->arr) == 8u);
+            emit32(ctx, la_2r(is_d ? 0x729CE800u : 0x729CE400u,
+                              fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg)));
+            return true;
+        }
+
+        case MI_VEC_FCMP: {
+            bool is_d = (pir_isel_vec_arr_elem_bytes(ins->arr) == 8u);
+            uint32_t base = is_d ? 0x0C600000u : 0x0C500000u;
+            uint32_t vd = fp_num(ins->ops[0].u.preg);
+            uint32_t va = fp_num(ins->ops[1].u.preg);
+            uint32_t vb = fp_num(ins->ops[2].u.preg);
+            bool unord = (ins->aux_id != 0u);
+            bool swap = false;
+            uint32_t cond = 0x04u;
+            switch ((unsigned)ins->ops[3].u.cond) {
+                case MCOND_EQ: cond = unord ? 0x0Cu : 0x04u; break;
+                case MCOND_NE: cond = unord ? 0x18u : 0x10u; break;
+                case MCOND_LT: cond = unord ? 0x0Au : 0x02u; break;
+                case MCOND_LE: cond = unord ? 0x0Eu : 0x06u; break;
+                case MCOND_GT: cond = unord ? 0x0Au : 0x02u; swap = true; break;
+                case MCOND_GE: cond = unord ? 0x0Eu : 0x06u; swap = true; break;
+                default: break;
+            }
+            uint32_t vj = swap ? vb : va;
+            uint32_t vk = swap ? va : vb;
+            emit32(ctx, base | (cond << 15u) | (vk << 10u) | (vj << 5u) | vd);
+            return true;
+        }
+
+        case MI_VEC_CVT: {
+            uint32_t vd = fp_num(ins->ops[0].u.preg);
+            uint32_t vs = fp_num(ins->ops[1].u.preg);
+            switch ((PirVecCvtKind)ins->aux_id) {
+                case PIR_VCVT_SEXT_B2H:    emit32(ctx, la_2r(0x73082000u, vd, vs)); break;
+                case PIR_VCVT_SEXT_H2W:    emit32(ctx, la_2r(0x73084000u, vd, vs)); break;
+                case PIR_VCVT_SEXT_W2D:    emit32(ctx, la_2r(0x73088000u, vd, vs)); break;
+                case PIR_VCVT_ZEXT_B2H:    emit32(ctx, la_2r(0x730C2000u, vd, vs)); break;
+                case PIR_VCVT_ZEXT_H2W:    emit32(ctx, la_2r(0x730C4000u, vd, vs)); break;
+                case PIR_VCVT_ZEXT_W2D:    emit32(ctx, la_2r(0x730C8000u, vd, vs)); break;
+                case PIR_VCVT_TRUNC_H2B:   emit32(ctx, la_3r(0x711E0000u, vd, vs, vs)); break;
+                case PIR_VCVT_TRUNC_W2H:   emit32(ctx, la_3r(0x711E8000u, vd, vs, vs)); break;
+                case PIR_VCVT_TRUNC_D2W:   emit32(ctx, la_3r(0x711F0000u, vd, vs, vs)); break;
+                case PIR_VCVT_SITOFP_W2S:  emit32(ctx, la_2r(0x729E0000u, vd, vs)); break;
+                case PIR_VCVT_UITOFP_W2S:  emit32(ctx, la_2r(0x729E0400u, vd, vs)); break;
+                case PIR_VCVT_SITOFP_D2D:  emit32(ctx, la_2r(0x729E0800u, vd, vs)); break;
+                case PIR_VCVT_UITOFP_D2D:  emit32(ctx, la_2r(0x729E0C00u, vd, vs)); break;
+                case PIR_VCVT_FPTOSI_S2W:  emit32(ctx, la_2r(0x729E4800u, vd, vs)); break;
+                case PIR_VCVT_FPTOUI_S2W:  emit32(ctx, la_2r(0x729E7000u, vd, vs)); break;
+                case PIR_VCVT_FPTOSI_D2D:  emit32(ctx, la_2r(0x729E4C00u, vd, vs)); break;
+                case PIR_VCVT_FPTOUI_D2D:  emit32(ctx, la_2r(0x729E7400u, vd, vs)); break;
+                case PIR_VCVT_FPEXT_S2D:   emit32(ctx, la_2r(0x729DF000u, vd, vs)); break;
+                case PIR_VCVT_FPTRUNC_D2S: emit32(ctx, la_3r(0x71468000u, vd, vs, vs)); break;
+                case PIR_VCVT_NONE:        break;
+            }
+            return true;
+        }
+
+        case MI_VEC_FROM_GP: {
+            uint32_t vd = fp_num(ins->ops[0].u.preg);
+            uint32_t rlo = gp_num(ins->ops[1].u.preg);
+            emit32(ctx, la_2r(0x729F0C00u, vd, rlo)); /* vreplgr2vr.d vd, rlo */
+            if (ins->width == 16u && ins->op_count >= 3u) {
+                uint32_t rhi = gp_num(ins->ops[2].u.preg);
+                emit32(ctx, 0x72EBF000u | (1u << 10u) | (rhi << 5u) | vd); /* vinsgr2vr.d vd, rhi, 1 */
+            }
+            return true;
+        }
+
+        case MI_VEC_TO_GP: {
+            uint32_t rd = gp_num(ins->ops[0].u.preg);
+            uint32_t vs = fp_num(ins->ops[1].u.preg);
+            uint32_t w  = (uint32_t)ins->ops[2].u.imm & 1u;
+            emit32(ctx, 0x72EFF000u | (w << 10u) | (vs << 5u) | rd); /* vpickve2gr.d rd, vs, w */
+            return true;
+        }
+
+        case MI_VEC_ABI_COPY: {
+            uint32_t vr = fp_num(ins->ops[0].u.preg);
+            uint32_t av = ins->aux_id & 31u;
+            if (ins->aux_width == 0u) emit32(ctx, la_vori_b(vr, av, 0u));
+            else                      emit32(ctx, la_vori_b(av, vr, 0u));
+            return true;
+        }
+
         default:
             return false;
     }
@@ -745,9 +1068,15 @@ static uint32_t la64_max_inst_words(const MInst *ins) {
         case MI_RV32_FCVT_WU_F:
             return 32u;
         case MI_RV32_SWITCH_TBL:
+        case MI_VEC_SHUFFLE:
             return 12u;
         case MI_RV32_FCVT_F_WU:
             return 10u;
+        case MI_VEC_LD:
+        case MI_VEC_ST:
+            return 6u;
+        case MI_VEC_INSERT:
+            return 3u;
         case MI_RV32_SYM_ADDR: {
             int64_t off = ins->ops[1].u.sym.offset;
             if (off == 0) return 2u;
@@ -770,6 +1099,8 @@ static uint32_t la64_max_inst_words(const MInst *ins) {
         case MI_RV32_FCVT_F_W:
         case MI_RV32_FCVT_W_F:
         case MI_RV32_BCC:
+        case MI_VEC_CMP:
+        case MI_VEC_FROM_GP:
             return 2u;
         default:
             return 1u;

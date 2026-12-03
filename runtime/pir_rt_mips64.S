@@ -38,6 +38,25 @@ _start:
     mtc0   $8, $12
     ehb
 
+    /* If MIPS MSA is present (Config3.MSAP = bit 28), enable Config5.MSAEn (bit 27). */
+    mfc0   $8, $16, 1
+    bgez   $8, .Lno_msa        /* Config1.M (bit 31) == 0 -> no Config2/Config3 */
+    nop
+    mfc0   $8, $16, 2
+    bgez   $8, .Lno_msa        /* Config2.M (bit 31) == 0 -> no Config3 */
+    nop
+    mfc0   $8, $16, 3
+    lui    $9, 0x1000          /* Config3.MSAP (bit 28) */
+    and    $10, $8, $9
+    beq    $10, $0, .Lno_msa
+    nop
+    mfc0   $8, $16, 5
+    lui    $9, 0x0800          /* Config5.MSAEn (bit 27) */
+    or     $8, $8, $9
+    mtc0   $8, $16, 5
+    ehb
+.Lno_msa:
+
     /* Initialize $gp = _gp and 16-byte-aligned $sp */
     lui    $gp, %hi(_gp)
     daddiu $gp, $gp, %lo(_gp)

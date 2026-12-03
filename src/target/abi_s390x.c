@@ -154,6 +154,11 @@ bool pir_abi_s390x_param(const PirModule *mod, const PirTargetSpec *target,
         out->kind      = PIR_ABI_DIRECT;
         out->reg_count = 1u;
         out->regs[0]   = pd->type;
+        if (target->caps.max_simd_bits >= 128u) {
+            /* SystemZ z13 Vector ABI: non-variadic <=16B vectors pass in %v24,%v26,%v28,%v30,
+             * %v25,%v27,%v29,%v31 using an independent VR counter (does not consume GP or FP regs). */
+            return true;
+        }
         uint32_t vgp = 0u, vfp = 0u;
         pir_abi_vec_param_regs(target, pd->type.u.vec, &vgp, &vfp);
         if (vgp > 0u) {

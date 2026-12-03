@@ -34,11 +34,14 @@ static void emit_mem_at_off(MInstVec *out, bool is_load, MPReg reg,
     bool is_fp = mips_is_fp_preg(reg);
     MOpcode op = is_fp ? (is_load ? MI_RV32_FLD : MI_RV32_FST)
                        : (is_load ? MI_RV32_LD  : MI_RV32_ST);
-    uint8_t mw = is_fp ? ((width == 4u) ? 4u : 8u)
+    uint8_t mw = is_fp ? ((width == 16u) ? 16u : (width == 4u) ? 4u : 8u)
                        : ((width == 1u || width == 2u || width == 4u || width == 8u) ? width : 8u);
     MPReg breg = base;
     int64_t disp = off;
-    if (disp < -32768 || disp > 32767) {
+    bool off_ok = (mw == 16u)
+        ? ((disp & 7) == 0 && disp >= -4096 && disp <= 4088)
+        : (disp >= -32768 && disp <= 32767);
+    if (!off_ok) {
         emit_add_off(out, addr_scratch, base, disp, addr_scratch, loc);
         breg = addr_scratch;
         disp = 0;
@@ -223,6 +226,9 @@ bool pir_mips64_frame_lower(MFunc *mf, PirDiag *diag) {
     int64_t cs_gp_off[8];
     int64_t cs_fp_off[8];
 
+    bool save_cs_fp_16 = mf->has_vec || (mf->target && mf->target->caps.max_simd_bits >= 128u);
+    uint8_t cs_fp_w = save_cs_fp_16 ? 16u : 8u;
+
     if (need_frame) {
         if (save_ra) { cur_neg += 8u; ra_off = -(int64_t)cur_neg; }
         if (use_fp)  { cur_neg += 8u; fp_off = -(int64_t)cur_neg; }
@@ -230,8 +236,11 @@ bool pir_mips64_frame_lower(MFunc *mf, PirDiag *diag) {
             cur_neg += 8u;
             cs_gp_off[i] = -(int64_t)cur_neg;
         }
+        if (save_cs_fp_16 && n_cs_fp > 0u) {
+            cur_neg = pir_frame_align_up_u64(cur_neg, 16u);
+        }
         for (uint32_t i = 0u; i < n_cs_fp; ++i) {
-            cur_neg += 8u;
+            cur_neg += cs_fp_w;
             cs_fp_off[i] = -(int64_t)cur_neg;
         }
         pir_frame_layout_slots_neg(mf, &cur_neg, 0, 1u, 16u, 64u);
@@ -278,7 +287,7 @@ bool pir_mips64_frame_lower(MFunc *mf, PirDiag *diag) {
                 emit_mem_at_off(&out, false, cs_gp[i], base_reg, cs_gp_off[i], 8u, false, MIPS_SCRATCH_GP1, 0u);
             }
             for (uint32_t i = 0u; i < n_cs_fp; ++i) {
-                emit_mem_at_off(&out, false, cs_fp[i], base_reg, cs_fp_off[i], 8u, false, MIPS_SCRATCH_GP1, 0u);
+                emit_mem_at_off(&out, false, cs_fp[i], base_reg, cs_fp_off[i], cs_fp_w, false, MIPS_SCRATCH_GP1, 0u);
             }
         }
 
@@ -365,7 +374,7 @@ bool pir_mips64_frame_lower(MFunc *mf, PirDiag *diag) {
                 if (need_frame) {
                     for (uint32_t i = n_cs_fp; i > 0u; --i) {
                         emit_mem_at_off(&out, true, cs_fp[i - 1u], base_reg, cs_fp_off[i - 1u],
-                                        8u, false, MIPS_SCRATCH_GP1, loc);
+                                        cs_fp_w, false, MIPS_SCRATCH_GP1, loc);
                     }
                     for (uint32_t i = n_cs_gp; i > 0u; --i) {
                         emit_mem_at_off(&out, true, cs_gp[i - 1u], base_reg, cs_gp_off[i - 1u],

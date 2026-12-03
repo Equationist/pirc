@@ -32,8 +32,15 @@
 static void emit_slot_load(MInstVec *out, MPReg dst, MPReg base, int64_t off,
                            uint8_t w, bool is_signed, uint32_t loc) {
     if (s390_is_fp_preg(dst)) {
-        PIR_VEC_PUSH(out, minst_make_3(MI_T2_VLD, (w == 8u) ? 8u : 4u, loc,
-            mop_preg_def(dst), mop_preg_use(base), mop_imm(off)));
+        if (w == 16u) {
+            MInst ld = minst_make_3(MI_VEC_LD, 16u, loc,
+                mop_preg_def(dst), mop_preg_use(base), mop_imm(off));
+            ld.arr = MARR_16B;
+            PIR_VEC_PUSH(out, ld);
+        } else {
+            PIR_VEC_PUSH(out, minst_make_3(MI_T2_VLD, (w == 8u) ? 8u : 4u, loc,
+                mop_preg_def(dst), mop_preg_use(base), mop_imm(off)));
+        }
     } else {
         uint8_t lw = (w == 1u || w == 2u || w == 4u || w == 8u) ? w : 8u;
         MInst ld = minst_make_3(MI_T2_LD, lw, loc, mop_preg_def(dst), mop_preg_use(base), mop_imm(off));
@@ -44,8 +51,15 @@ static void emit_slot_load(MInstVec *out, MPReg dst, MPReg base, int64_t off,
 
 static void emit_slot_store(MInstVec *out, MPReg src, MPReg base, int64_t off, uint8_t w, uint32_t loc) {
     if (s390_is_fp_preg(src)) {
-        PIR_VEC_PUSH(out, minst_make_3(MI_T2_VST, (w == 8u) ? 8u : 4u, loc,
-            mop_preg_use(src), mop_preg_use(base), mop_imm(off)));
+        if (w == 16u) {
+            MInst st = minst_make_3(MI_VEC_ST, 16u, loc,
+                mop_preg_use(src), mop_preg_use(base), mop_imm(off));
+            st.arr = MARR_16B;
+            PIR_VEC_PUSH(out, st);
+        } else {
+            PIR_VEC_PUSH(out, minst_make_3(MI_T2_VST, (w == 8u) ? 8u : 4u, loc,
+                mop_preg_use(src), mop_preg_use(base), mop_imm(off)));
+        }
     } else {
         uint8_t sw = (w == 1u || w == 2u || w == 4u || w == 8u) ? w : 8u;
         PIR_VEC_PUSH(out, minst_make_3(MI_T2_ST, sw, loc,
@@ -197,9 +211,14 @@ bool pir_s390x_frame_lower(MFunc *mf, PirDiag *diag) {
                 MPReg d = ins.ops[0].u.preg;
                 MPReg s = ins.ops[1].u.preg;
                 if (d != s) {
-                    MOpcode op = s390_is_fp_preg(d) ? MI_T2_VMOV_F : MI_T2_MOV;
-                    PIR_VEC_PUSH(&out, minst_make_2(op, s390_is_fp_preg(d) ? (ins.width == 8u ? 8u : 4u) : 8u, loc,
-                        mop_preg_def(d), mop_preg_use(s)));
+                    if (s390_is_fp_preg(d)) {
+                        uint8_t fw = (ins.width == 16u) ? 16u : (ins.width == 8u ? 8u : 4u);
+                        PIR_VEC_PUSH(&out, minst_make_2(MI_T2_VMOV_F, fw, loc,
+                            mop_preg_def(d), mop_preg_use(s)));
+                    } else {
+                        PIR_VEC_PUSH(&out, minst_make_2(MI_T2_MOV, 8u, loc,
+                            mop_preg_def(d), mop_preg_use(s)));
+                    }
                 }
             } else if (ins.op == MI_LOAD_SLOT) {
                 MPReg dst = ins.ops[0].u.preg;

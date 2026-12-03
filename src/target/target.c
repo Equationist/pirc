@@ -58,7 +58,7 @@ static const PirArchDesc ARCH_TABLE[] = {
       8u, 8u, 8u, 0u, 64u, false, false, true, false, false, false, true, true, true,
       "riscv64", "runtime/pir_rt_rv64.c" },
     { PIR_ARCH_PPC64,  OS_LIN | OS_FBSD | OS_OBSD | OS_BARE,
-      8u, 8u, 8u, 0u, 64u, false, true, true, false, false, false, true, true, true,
+      8u, 8u, 8u, 128u, 64u, false, true, true, false, false, false, true, true, true,
       "powerpc64le", "runtime/pir_rt_ppc64.c" },
     { PIR_ARCH_SPARC64, OS_LIN | OS_BSDS | OS_BARE,
       8u, 8u, 8u, 0u, 64u, true, true, false, false, false, false, true, true, true,
@@ -67,10 +67,10 @@ static const PirArchDesc ARCH_TABLE[] = {
       8u, 8u, 8u, 0u, 64u, true, true, true, false, false, false, true, true, true,
       "mips64", "runtime/pir_rt_mips64.c" },
     { PIR_ARCH_LOONGARCH64, OS_LIN | OS_OBSD | OS_BARE,
-      8u, 8u, 8u, 0u, 64u, false, true, true, false, false, false, true, true, true,
+      8u, 8u, 8u, 128u, 64u, false, true, true, false, false, false, true, true, true,
       "loongarch64", "runtime/pir_rt_loongarch64.c" },
     { PIR_ARCH_S390X,  OS_LIN | OS_BARE,
-      8u, 32u, 8u, 0u, 64u, true, true, true, false, false, false, true, true, true,
+      8u, 32u, 8u, 128u, 64u, true, true, true, false, false, false, true, true, true,
       "s390x", "runtime/pir_rt_s390x.c" },
 
     /* Unix / Embedded 32-bit */
@@ -627,6 +627,26 @@ bool pir_target_apply_caps(PirTargetSpec *spec, const char *profile) {
         }
         return true;
     }
+    if (strcmp(profile, "rvv") == 0) {
+        if (spec->arch == PIR_ARCH_RV64) spec->caps.max_simd_bits = 128u;
+        return true;
+    }
+    if (strcmp(profile, "msa") == 0) {
+        if (spec->arch == PIR_ARCH_MIPS64) spec->caps.max_simd_bits = 128u;
+        return true;
+    }
+    if (strcmp(profile, "vsx") == 0) {
+        if (spec->arch == PIR_ARCH_PPC64) spec->caps.max_simd_bits = 128u;
+        return true;
+    }
+    if (strcmp(profile, "vx") == 0) {
+        if (spec->arch == PIR_ARCH_S390X) spec->caps.max_simd_bits = 128u;
+        return true;
+    }
+    if (strcmp(profile, "lsx") == 0) {
+        if (spec->arch == PIR_ARCH_LOONGARCH64) spec->caps.max_simd_bits = 128u;
+        return true;
+    }
     if (strcmp(profile, "minimal") == 0) {
         spec->caps.max_simd_bits = 0u;
         spec->caps.has_mul_wide  = false;
@@ -884,6 +904,10 @@ void pir_abi_vec_param_regs(const PirTargetSpec *target, PirVecType vt,
         } else {
             *out_gp = lanes;
         }
+    } else if (target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_LOONGARCH64 ||
+               target->arch == PIR_ARCH_MIPS64) {
+        /* LP64D (RV64/LoongArch64) & N64 (MIPS64): <=128-bit vectors pass in 1 or 2 GP regs. */
+        *out_gp = (bits > 64u) ? 2u : 1u;
     } else if (bits <= max_bits) {
         *out_fp = 1u;
     } else {
@@ -1456,6 +1480,12 @@ void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
         }
     }
 
+    if (target->arch == PIR_ARCH_S390X && !is_buf && out->load_ty.kind == PIR_TYPE_VECTOR &&
+        target->caps.max_simd_bits > 0u) {
+        /* SystemZ z13 Vector ABI: variadic vector args always live in 8B-aligned overflow_arg_area. */
+        out->force_mem = true;
+    }
+
     /* f16 is always legalized to i16 and passed in GP registers, never FP save area. */
     bool is_hw_fp = (out->load_ty.kind == PIR_TYPE_SCALAR &&
                      (out->load_ty.u.scalar == PIR_SCALAR_F32 ||
@@ -1465,7 +1495,7 @@ void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
     out->is_fp  = out->is_hfa ||
                   (target->arch == PIR_ARCH_S390X && is_buf && !out->is_indirect &&
                    out->abi_valid && out->abi.kind == PIR_ABI_DIRECT && out->abi.fp_used > 0u) ||
-                  (!is_buf && !out->is_indirect &&
+                  (!is_buf && !out->is_indirect && !out->force_mem &&
                    (is_hw_fp || out->load_ty.kind == PIR_TYPE_VECTOR));
 
     bool is_win64_a64_v128 = (target->arch == PIR_ARCH_ARM64 && target->os == PIR_OS_WINDOWS &&
@@ -1512,7 +1542,11 @@ void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
         /* 32-bit RISC-V ILP32D, SysV PPC32 & MIPS32 O32: 8B aligned variadic args align cursor to 8 bytes. */
         if (out->align >= 8u) out->mem_align = 8u;
     } else if ((target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_LOONGARCH64) && !out->is_indirect) {
-        /* 64-bit RISC-V / LoongArch64 LP64D: 16B aligned variadic args (i128) align cursor to 16 bytes. */
+        /* 64-bit RISC-V / LoongArch64 LP64D: 16B aligned variadic args (i128/v128) align cursor to 16 bytes. */
+        if (out->align >= 16u) out->mem_align = 16u;
+    } else if ((target->arch == PIR_ARCH_PPC64 || target->arch == PIR_ARCH_MIPS64) && !out->is_indirect &&
+               !is_buf && out->load_ty.kind == PIR_TYPE_VECTOR) {
+        /* PPC64 ELFv2 & MIPS64 N64: 16B variadic vectors align cursor to 16 bytes (i128 stays 8B per cabi.c). */
         if (out->align >= 16u) out->mem_align = 16u;
     }
 

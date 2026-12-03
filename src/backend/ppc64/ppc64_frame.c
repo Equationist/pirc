@@ -64,10 +64,27 @@ static void emit_add_off(MInstVec *out, MPReg dst, MPReg base, int64_t off,
         mop_preg_def(dst), mop_preg_use(base), mop_preg_use(scratch)));
 }
 
+static void emit_vec_mem_at_off(MInstVec *out, bool is_load, MPReg reg,
+                                MPReg base, int64_t off, MPReg addr_scratch, uint32_t loc) {
+    MPReg breg = base;
+    if (off != 0) {
+        emit_add_off(out, addr_scratch, base, off, addr_scratch, loc);
+        breg = addr_scratch;
+    }
+    MInst m = minst_make_3(is_load ? MI_VEC_LD : MI_VEC_ST, 16u, loc,
+        is_load ? mop_preg_def(reg) : mop_preg_use(reg), mop_preg_use(breg), mop_imm(0));
+    m.arr = MARR_16B;
+    PIR_VEC_PUSH(out, m);
+}
+
 static void emit_mem_at_off(MInstVec *out, bool is_load, MPReg reg,
                             MPReg base, int64_t off, uint8_t width, bool is_signed,
                             MPReg addr_scratch, uint32_t loc) {
     bool is_fp = ppc_is_fp_preg(reg);
+    if (is_fp && width == 16u) {
+        emit_vec_mem_at_off(out, is_load, reg, base, off, addr_scratch, loc);
+        return;
+    }
     MOpcode op = is_load ? (is_fp ? MI_PPC_FLD : MI_PPC_LD)
                          : (is_fp ? MI_PPC_FST : MI_PPC_ST);
     bool imm_ok = is_fp ? fits_simm16(off) : fits_ds_imm(off, width, is_signed);
@@ -118,7 +135,6 @@ static bool ppc64_post_ra_is_pure(const MInst *ins) {
         case MI_PPC_EXTSH:
         case MI_PPC_ISEL:
         case MI_PPC_SETCC:
-        case MI_PPC_FMR:
         case MI_PPC_LOAD_IMM_FP:
         case MI_PPC_FADD:
         case MI_PPC_FSUB:
@@ -155,18 +171,34 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
     (void)diag;
     if (mf->blocks.len == 0u) return true;
 
-    /* Scan all instructions so any callee-saved GP (r14..r30) or FP (f14..f31, incl.
-     * PPC64_SCRATCH_FP0..2 = f29..f31 from pcopy/spills) touched is guaranteed saved/restored. */
+    /* Scan all instructions so any callee-saved GP (r14..r30), scalar FP (f14..f31), or
+     * ELFv2 AltiVec VR (v20..v31, incl. PPC64_SCRATCH_FP0..2 = v29..v31) touched is saved/restored. */
+    uint32_t used_callee_vr_mask = 0u;
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const MInst *ins = &blk->insts.data[j];
+            bool is_vec_op = (ins->op >= MI_VEC_LD && ins->op <= MI_VEC_ABI_COPY) ||
+                             (ins->width == 16u);
+            if (is_vec_op) mf->has_vec = true;
+            if (ins->op == MI_VEC_ABI_COPY && ins->aux_width == 1u &&
+                ins->aux_id >= 20u && ins->aux_id <= 31u) {
+                used_callee_vr_mask |= (1u << ins->aux_id);
+            }
             for (uint8_t k = 0u; k < ins->op_count; ++k) {
                 if (ins->ops[k].kind != MOP_PREG) continue;
                 MPReg p = ins->ops[k].u.preg;
                 if (ppc_is_fp_preg(p)) {
                     uint32_t n = ppc_reg_num(p);
-                    if (n >= 14u && n <= 31u) mf->used_callee_fp_mask |= (1u << n);
+                    bool scalar_in_vec = is_vec_op && (
+                        (ins->op == MI_VEC_SPLAT   && ins->aux_id == 1u && k == 1u) ||
+                        (ins->op == MI_VEC_EXTRACT && ins->aux_id == 1u && k == 0u) ||
+                        (ins->op == MI_VEC_INSERT  && ins->aux_id == 1u && k == 2u));
+                    if (is_vec_op && !scalar_in_vec) {
+                        if (n >= 20u && n <= 31u) used_callee_vr_mask |= (1u << n);
+                    } else {
+                        if (n >= 14u && n <= 31u) mf->used_callee_fp_mask |= (1u << n);
+                    }
                 } else {
                     uint32_t n = ppc_reg_num(p);
                     if (n >= 14u && n <= 30u) mf->used_callee_gp_mask |= (1u << n);
@@ -175,7 +207,7 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
         }
     }
 
-    uint64_t est_slots = 512u;
+    uint64_t est_slots = 640u;
     for (uint32_t s = 0u; s < mf->slots.len; ++s) {
         est_slots += mf->slots.data[s].size + 16u;
     }
@@ -199,8 +231,18 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
         }
     }
 
+    MPReg cs_vr[16];
+    uint32_t n_cs_vr = 0u;
+    if (mf->has_vec) {
+        for (uint32_t r = 20u; r <= 31u; ++r) {
+            if ((used_callee_vr_mask & (1u << r)) != 0u) {
+                cs_vr[n_cs_vr++] = PPC_FP(r);
+            }
+        }
+    }
+
     bool need_frame = mf->has_calls || mf->has_alloca_dyn || mf->is_variadic ||
-                      mf->slots.len > 0u || n_cs_gp > 0u || n_cs_fp > 0u ||
+                      mf->slots.len > 0u || n_cs_gp > 0u || n_cs_fp > 0u || n_cs_vr > 0u ||
                       mf->max_out_args_bytes > 0u;
     bool omit_lr = !mf->has_calls;
     bool try_omit_fp = need_frame && !mf->has_alloca_dyn && !mf->is_variadic;
@@ -209,6 +251,7 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
     int64_t  fp_save_off = 0;
     int64_t  cs_gp_off[20];
     int64_t  cs_fp_off[20];
+    int64_t  cs_vr_off[16];
 
     if (need_frame) {
         if (!try_omit_fp) {
@@ -223,6 +266,13 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
         for (uint32_t i = 0u; i < n_cs_fp; ++i) {
             cur_neg += 8u;
             cs_fp_off[i] = -(int64_t)cur_neg;
+        }
+        if (n_cs_vr > 0u) {
+            cur_neg = pir_frame_align_up_u64(cur_neg, 16u);
+            for (uint32_t i = 0u; i < n_cs_vr; ++i) {
+                cur_neg += 16u;
+                cs_vr_off[i] = -(int64_t)cur_neg;
+            }
         }
         /* Small slots (<= 64B) first for simm16 reachability, 4B min align for DS-form ld/std. */
         for (uint32_t pass = 0u; pass < 2u; ++pass) {
@@ -250,6 +300,13 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
         fp_save_off = -8;
         for (uint32_t i = 0u; i < n_cs_gp; ++i) { cur_neg += 8u; cs_gp_off[i] = -(int64_t)cur_neg; }
         for (uint32_t i = 0u; i < n_cs_fp; ++i) { cur_neg += 8u; cs_fp_off[i] = -(int64_t)cur_neg; }
+        if (n_cs_vr > 0u) {
+            cur_neg = pir_frame_align_up_u64(cur_neg, 16u);
+            for (uint32_t i = 0u; i < n_cs_vr; ++i) {
+                cur_neg += 16u;
+                cs_vr_off[i] = -(int64_t)cur_neg;
+            }
+        }
         for (uint32_t pass = 0u; pass < 2u; ++pass) {
             for (uint32_t s = 0u; s < mf->slots.len; ++s) {
                 uint64_t sz = mf->slots.data[s].size;
@@ -311,6 +368,9 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
             }
             for (uint32_t i = 0u; i < n_cs_fp; ++i) {
                 emit_mem_at_off(&out, false, cs_fp[i], base_reg, cs_fp_off[i] + sp_bias, 8u, false, PPC_SCRATCH_GP1, 0u);
+            }
+            for (uint32_t i = 0u; i < n_cs_vr; ++i) {
+                emit_vec_mem_at_off(&out, false, cs_vr[i], base_reg, cs_vr_off[i] + sp_bias, PPC_SCRATCH_GP1, 0u);
             }
         }
 
@@ -429,6 +489,10 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
             }
             if (ins.op == MI_PPC_RET) {
                 if (need_frame) {
+                    for (uint32_t i = n_cs_vr; i > 0u; --i) {
+                        emit_vec_mem_at_off(&out, true, cs_vr[i - 1u], base_reg, cs_vr_off[i - 1u] + sp_bias,
+                                            PPC_SCRATCH_GP1, loc);
+                    }
                     for (uint32_t i = n_cs_fp; i > 0u; --i) {
                         emit_mem_at_off(&out, true, cs_fp[i - 1u], base_reg, cs_fp_off[i - 1u] + sp_bias,
                                         8u, false, PPC_SCRATCH_GP1, loc);

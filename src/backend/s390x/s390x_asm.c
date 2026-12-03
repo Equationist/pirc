@@ -98,6 +98,49 @@ static const char *emit_addr_r1(FILE *out, MPReg base, int64_t disp, int64_t *ou
     return "%r1";
 }
 
+static const char *emit_addr_r1_u12(FILE *out, MPReg base, int64_t disp, int64_t *out_disp) {
+    const char *bn = s390_reg_name(base);
+    if (disp >= 0 && disp <= 4095) {
+        *out_disp = disp;
+        return bn;
+    }
+    if (fits_s20(disp)) {
+        fprintf(out, "\tlay %%r1, %" PRId64 "(%s)\n", disp, bn);
+    } else {
+        emit_li64_reg(out, "%r1", (uint64_t)disp);
+        fprintf(out, "\tagr %%r1, %s\n", bn);
+    }
+    *out_disp = 0;
+    return "%r1";
+}
+
+static uint32_t s390_arr_es(MVecArr arr) {
+    switch (arr) {
+        case MARR_8B: case MARR_16B: return 0u;
+        case MARR_4H: case MARR_8H:  return 1u;
+        case MARR_2S: case MARR_4S:  return 2u;
+        case MARR_2D:                return 3u;
+        case MARR_NONE:              return 2u;
+    }
+    return 2u;
+}
+
+static char s390_es_ch(uint32_t es) {
+    static const char CH[4] = { 'b', 'h', 'f', 'g' };
+    return CH[es & 3u];
+}
+
+static uint64_t s390_bswap64(uint64_t x) {
+    return ((x & UINT64_C(0x00000000000000FF)) << 56u)
+         | ((x & UINT64_C(0x000000000000FF00)) << 40u)
+         | ((x & UINT64_C(0x0000000000FF0000)) << 24u)
+         | ((x & UINT64_C(0x00000000FF000000)) << 8u)
+         | ((x & UINT64_C(0x000000FF00000000)) >> 8u)
+         | ((x & UINT64_C(0x0000FF0000000000)) >> 24u)
+         | ((x & UINT64_C(0x00FF000000000000)) >> 40u)
+         | ((x & UINT64_C(0xFF00000000000000)) >> 56u);
+}
+
 static bool s390_cond_is_unsigned(MCond c) {
     return c == MCOND_CC || c == MCOND_LS || c == MCOND_HI || c == MCOND_CS;
 }
@@ -727,7 +770,13 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
         case MI_T2_VMOV_F: {
             MPReg d = ins->ops[0].u.preg;
             MPReg s = ins->ops[1].u.preg;
-            if (d != s) fprintf(out, "\tldr %s, %s\n", s390_reg_name(d), s390_reg_name(s));
+            if (d != s) {
+                if (ins->width == 16u) {
+                    fprintf(out, "\tvlr %%v%u, %%v%u\n", s390_reg_num(d), s390_reg_num(s));
+                } else {
+                    fprintf(out, "\tldr %s, %s\n", s390_reg_name(d), s390_reg_name(s));
+                }
+            }
             break;
         }
 
@@ -1082,6 +1131,477 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
             }
             fprintf(out, "\tstg %%r0, 16(%s)\n", ap);
             fprintf(out, "\tstg %%r11, 24(%s)\n", ap);
+            break;
+        }
+
+        case MI_VEC_LD: {
+            uint32_t vd = s390_reg_num(ins->ops[0].u.preg);
+            int64_t imm = 0;
+            const char *br = emit_addr_r1_u12(out, ins->ops[1].u.preg, ins->ops[2].u.imm, &imm);
+            if (ins->width == 8u) {
+                fprintf(out, "\tvleg %%v%u, %" PRId64 "(%s), 0\n", vd, imm, br);
+            } else {
+                fprintf(out, "\tvl %%v%u, %" PRId64 "(%s)\n", vd, imm, br);
+            }
+            break;
+        }
+
+        case MI_VEC_ST: {
+            uint32_t vs = s390_reg_num(ins->ops[0].u.preg);
+            int64_t imm = 0;
+            const char *br = emit_addr_r1_u12(out, ins->ops[1].u.preg, ins->ops[2].u.imm, &imm);
+            if (ins->width == 8u) {
+                fprintf(out, "\tvsteg %%v%u, %" PRId64 "(%s), 0\n", vs, imm, br);
+            } else {
+                fprintf(out, "\tvst %%v%u, %" PRId64 "(%s)\n", vs, imm, br);
+            }
+            break;
+        }
+
+        case MI_VEC_ZERO:
+            fprintf(out, "\tvzero %%v%u\n", s390_reg_num(ins->ops[0].u.preg));
+            break;
+
+        case MI_VEC_SPLAT: {
+            uint32_t vd = s390_reg_num(ins->ops[0].u.preg);
+            uint32_t es = s390_arr_es(ins->arr);
+            if (ins->aux_id != 0u) {
+                uint32_t vs = s390_reg_num(ins->ops[1].u.preg);
+                fprintf(out, "\tvrep%c %%v%u, %%v%u, 0\n", (ins->arr == MARR_2D) ? 'g' : 'f', vd, vs);
+            } else {
+                const char *sn = s390_reg_name(ins->ops[1].u.preg);
+                char ch = s390_es_ch(es);
+                fprintf(out, "\tvlvg%c %%v%u, %s, 0\n", ch, vd, sn);
+                fprintf(out, "\tvrep%c %%v%u, %%v%u, 0\n", ch, vd, vd);
+            }
+            break;
+        }
+
+        case MI_VEC_EXTRACT: {
+            uint32_t vs   = s390_reg_num(ins->ops[1].u.preg);
+            uint32_t lane = (uint32_t)ins->ops[2].u.imm;
+            if (ins->aux_id != 0u) {
+                uint32_t vd = s390_reg_num(ins->ops[0].u.preg);
+                if (lane == 0u) {
+                    if (vd != vs) fprintf(out, "\tvlr %%v%u, %%v%u\n", vd, vs);
+                } else {
+                    fprintf(out, "\tvrep%c %%v%u, %%v%u, %u\n",
+                            (ins->arr == MARR_2D) ? 'g' : 'f', vd, vs, lane);
+                }
+            } else {
+                const char *dn = s390_reg_name(ins->ops[0].u.preg);
+                uint32_t es = s390_arr_es(ins->arr);
+                fprintf(out, "\tvlgv%c %s, %%v%u, %u\n", s390_es_ch(es), dn, vs, lane);
+                if (ins->is_signed) {
+                    if (es == 0u)      fprintf(out, "\tlgbr %s, %s\n", dn, dn);
+                    else if (es == 1u) fprintf(out, "\tlghr %s, %s\n", dn, dn);
+                    else if (es == 2u) fprintf(out, "\tlgfr %s, %s\n", dn, dn);
+                }
+            }
+            break;
+        }
+
+        case MI_VEC_INSERT: {
+            uint32_t vd   = s390_reg_num(ins->ops[0].u.preg);
+            uint32_t vs   = s390_reg_num(ins->ops[1].u.preg);
+            uint32_t lane = (uint32_t)ins->ops[3].u.imm;
+            if (ins->aux_id != 0u) {
+                const char *en = s390_reg_name(ins->ops[2].u.preg);
+                fprintf(out, "\tlgdr %%r0, %s\n", en);
+                if (ins->arr != MARR_2D) fprintf(out, "\tsrlg %%r0, %%r0, 32\n");
+                if (vd != vs) fprintf(out, "\tvlr %%v%u, %%v%u\n", vd, vs);
+                fprintf(out, "\tvlvg%c %%v%u, %%r0, %u\n",
+                        (ins->arr == MARR_2D) ? 'g' : 'f', vd, lane);
+            } else {
+                const char *en = s390_reg_name(ins->ops[2].u.preg);
+                uint32_t es = s390_arr_es(ins->arr);
+                if (vd != vs) fprintf(out, "\tvlr %%v%u, %%v%u\n", vd, vs);
+                fprintf(out, "\tvlvg%c %%v%u, %s, %u\n", s390_es_ch(es), vd, en, lane);
+            }
+            break;
+        }
+
+        case MI_VEC_SHUFFLE: {
+            uint32_t vd = s390_reg_num(ins->ops[0].u.preg);
+            uint32_t va = s390_reg_num(ins->ops[1].u.preg);
+            uint32_t vb = s390_reg_num(ins->ops[2].u.preg);
+            uint64_t be_lo = s390_bswap64((uint64_t)ins->ops[3].u.imm);
+            uint64_t be_hi = s390_bswap64((uint64_t)ins->ops[4].u.imm);
+            emit_li64_reg(out, "%r0", be_lo);
+            emit_li64_reg(out, "%r1", be_hi);
+            fprintf(out, "\tvlvgp %%v16, %%r0, %%r1\n");
+            fprintf(out, "\tvperm %%v%u, %%v%u, %%v%u, %%v16\n", vd, va, vb);
+            break;
+        }
+
+        case MI_VEC_ADD:
+        case MI_VEC_SUB: {
+            uint32_t vd = s390_reg_num(ins->ops[0].u.preg);
+            uint32_t va = s390_reg_num(ins->ops[1].u.preg);
+            uint32_t vb = s390_reg_num(ins->ops[2].u.preg);
+            char ch = s390_es_ch(s390_arr_es(ins->arr));
+            fprintf(out, "\tv%c%c %%v%u, %%v%u, %%v%u\n",
+                    (ins->op == MI_VEC_ADD) ? 'a' : 's', ch, vd, va, vb);
+            break;
+        }
+
+        case MI_VEC_MUL: {
+            uint32_t vd = s390_reg_num(ins->ops[0].u.preg);
+            uint32_t va = s390_reg_num(ins->ops[1].u.preg);
+            uint32_t vb = s390_reg_num(ins->ops[2].u.preg);
+            uint32_t es = s390_arr_es(ins->arr);
+            if (es == 0u)      fprintf(out, "\tvmlb %%v%u, %%v%u, %%v%u\n", vd, va, vb);
+            else if (es == 1u) fprintf(out, "\tvmlhw %%v%u, %%v%u, %%v%u\n", vd, va, vb);
+            else if (es == 2u) fprintf(out, "\tvmlf %%v%u, %%v%u, %%v%u\n", vd, va, vb);
+            else {
+                /* z13 has no vmlg: multiply 2 x 64-bit lanes via GP msgr. */
+                fprintf(out, "\tvlgvg %%r0, %%v%u, 0\n", va);
+                fprintf(out, "\tvlgvg %%r1, %%v%u, 0\n", vb);
+                fprintf(out, "\tmsgr %%r0, %%r1\n");
+                fprintf(out, "\tvlvgg %%v16, %%r0, 0\n");
+                fprintf(out, "\tvlgvg %%r0, %%v%u, 1\n", va);
+                fprintf(out, "\tvlgvg %%r1, %%v%u, 1\n", vb);
+                fprintf(out, "\tmsgr %%r0, %%r1\n");
+                fprintf(out, "\tvlvgg %%v16, %%r0, 1\n");
+                fprintf(out, "\tvlr %%v%u, %%v16\n", vd);
+            }
+            break;
+        }
+
+        case MI_VEC_NEG: {
+            uint32_t vd = s390_reg_num(ins->ops[0].u.preg);
+            uint32_t vs = s390_reg_num(ins->ops[1].u.preg);
+            fprintf(out, "\tvlc%c %%v%u, %%v%u\n", s390_es_ch(s390_arr_es(ins->arr)), vd, vs);
+            break;
+        }
+
+        case MI_VEC_AND:
+        case MI_VEC_OR:
+        case MI_VEC_XOR: {
+            uint32_t vd = s390_reg_num(ins->ops[0].u.preg);
+            uint32_t va = s390_reg_num(ins->ops[1].u.preg);
+            uint32_t vb = s390_reg_num(ins->ops[2].u.preg);
+            const char *mn = (ins->op == MI_VEC_AND) ? "vn"
+                           : (ins->op == MI_VEC_OR)  ? "vo" : "vx";
+            fprintf(out, "\t%s %%v%u, %%v%u, %%v%u\n", mn, vd, va, vb);
+            break;
+        }
+
+        case MI_VEC_SHL:
+        case MI_VEC_SHR:
+        case MI_VEC_SAR: {
+            uint32_t vd = s390_reg_num(ins->ops[0].u.preg);
+            uint32_t va = s390_reg_num(ins->ops[1].u.preg);
+            uint32_t vb = s390_reg_num(ins->ops[2].u.preg);
+            const char *mn = (ins->op == MI_VEC_SHL) ? "veslv"
+                           : (ins->op == MI_VEC_SHR) ? "vesrlv" : "vesrav";
+            fprintf(out, "\t%s%c %%v%u, %%v%u, %%v%u\n",
+                    mn, s390_es_ch(s390_arr_es(ins->arr)), vd, va, vb);
+            break;
+        }
+
+        case MI_VEC_CMP: {
+            uint32_t vd = s390_reg_num(ins->ops[0].u.preg);
+            uint32_t va = s390_reg_num(ins->ops[1].u.preg);
+            uint32_t vb = s390_reg_num(ins->ops[2].u.preg);
+            MCond mc    = ins->ops[3].u.cond;
+            char ch     = s390_es_ch(s390_arr_es(ins->arr));
+            switch ((unsigned)mc) {
+                case MCOND_EQ: fprintf(out, "\tvceq%c %%v%u, %%v%u, %%v%u\n", ch, vd, va, vb); break;
+                case MCOND_NE:
+                    fprintf(out, "\tvceq%c %%v16, %%v%u, %%v%u\n", ch, va, vb);
+                    fprintf(out, "\tvno %%v%u, %%v16, %%v16\n", vd);
+                    break;
+                case MCOND_GT: fprintf(out, "\tvch%c %%v%u, %%v%u, %%v%u\n", ch, vd, va, vb); break;
+                case MCOND_LT: fprintf(out, "\tvch%c %%v%u, %%v%u, %%v%u\n", ch, vd, vb, va); break;
+                case MCOND_LE:
+                    fprintf(out, "\tvch%c %%v16, %%v%u, %%v%u\n", ch, va, vb);
+                    fprintf(out, "\tvno %%v%u, %%v16, %%v16\n", vd);
+                    break;
+                case MCOND_GE:
+                    fprintf(out, "\tvch%c %%v16, %%v%u, %%v%u\n", ch, vb, va);
+                    fprintf(out, "\tvno %%v%u, %%v16, %%v16\n", vd);
+                    break;
+                case MCOND_HI: fprintf(out, "\tvchl%c %%v%u, %%v%u, %%v%u\n", ch, vd, va, vb); break;
+                case MCOND_CC: fprintf(out, "\tvchl%c %%v%u, %%v%u, %%v%u\n", ch, vd, vb, va); break;
+                case MCOND_LS:
+                    fprintf(out, "\tvchl%c %%v16, %%v%u, %%v%u\n", ch, va, vb);
+                    fprintf(out, "\tvno %%v%u, %%v16, %%v16\n", vd);
+                    break;
+                case MCOND_CS:
+                    fprintf(out, "\tvchl%c %%v16, %%v%u, %%v%u\n", ch, vb, va);
+                    fprintf(out, "\tvno %%v%u, %%v16, %%v16\n", vd);
+                    break;
+                default:
+                    fprintf(out, "\tvceq%c %%v%u, %%v%u, %%v%u\n", ch, vd, va, vb);
+                    break;
+            }
+            break;
+        }
+
+        case MI_VEC_SELECT: {
+            uint32_t vd = s390_reg_num(ins->ops[0].u.preg);
+            uint32_t vm = s390_reg_num(ins->ops[1].u.preg);
+            uint32_t vt = s390_reg_num(ins->ops[2].u.preg);
+            uint32_t vf = s390_reg_num(ins->ops[3].u.preg);
+            fprintf(out, "\tvsel %%v%u, %%v%u, %%v%u, %%v%u\n", vd, vt, vf, vm);
+            break;
+        }
+
+        case MI_VEC_FADD:
+        case MI_VEC_FSUB:
+        case MI_VEC_FMUL:
+        case MI_VEC_FDIV: {
+            uint32_t vd = s390_reg_num(ins->ops[0].u.preg);
+            uint32_t va = s390_reg_num(ins->ops[1].u.preg);
+            uint32_t vb = s390_reg_num(ins->ops[2].u.preg);
+            if (ins->arr == MARR_2D) {
+                const char *mn = (ins->op == MI_VEC_FADD) ? "vfadb"
+                               : (ins->op == MI_VEC_FSUB) ? "vfsdb"
+                               : (ins->op == MI_VEC_FMUL) ? "vfmdb" : "vfddb";
+                fprintf(out, "\t%s %%v%u, %%v%u, %%v%u\n", mn, vd, va, vb);
+            } else {
+                /* Strict z13: lower v2f32/v4f32 via vrepf + scalar BFP + vmrhf/vmrhg. */
+                const char *smn = (ins->op == MI_VEC_FADD) ? "aebr"
+                                : (ins->op == MI_VEC_FSUB) ? "sebr"
+                                : (ins->op == MI_VEC_FMUL) ? "meebr" : "debr";
+                fprintf(out, "\tvlr %%v16, %%v%u\n", va);
+                fprintf(out, "\tvlr %%v17, %%v%u\n", vb);
+                if (vd != 0u) fprintf(out, "\tvlr %%v18, %%v0\n");
+                if (vd != 1u) fprintf(out, "\tvlr %%v19, %%v1\n");
+                fprintf(out, "\tvrepf %%v0, %%v16, 0\n\tvrepf %%v1, %%v17, 0\n\t%s %%f0, %%f1\n\tvlr %%v20, %%v0\n", smn);
+                fprintf(out, "\tvrepf %%v0, %%v16, 1\n\tvrepf %%v1, %%v17, 1\n\t%s %%f0, %%f1\n\tvmrhf %%v20, %%v20, %%v0\n", smn);
+                if (ins->arr == MARR_4S) {
+                    fprintf(out, "\tvrepf %%v0, %%v16, 2\n\tvrepf %%v1, %%v17, 2\n\t%s %%f0, %%f1\n\tvlr %%v21, %%v0\n", smn);
+                    fprintf(out, "\tvrepf %%v0, %%v16, 3\n\tvrepf %%v1, %%v17, 3\n\t%s %%f0, %%f1\n\tvmrhf %%v21, %%v21, %%v0\n", smn);
+                    fprintf(out, "\tvmrhg %%v20, %%v20, %%v21\n");
+                }
+                if (vd != 0u) fprintf(out, "\tvlr %%v0, %%v18\n");
+                if (vd != 1u) fprintf(out, "\tvlr %%v1, %%v19\n");
+                fprintf(out, "\tvlr %%v%u, %%v20\n", vd);
+            }
+            break;
+        }
+
+        case MI_VEC_FNEG: {
+            uint32_t vd = s390_reg_num(ins->ops[0].u.preg);
+            uint32_t vs = s390_reg_num(ins->ops[1].u.preg);
+            if (ins->arr == MARR_2D) {
+                fprintf(out, "\tvflcdb %%v%u, %%v%u\n", vd, vs);
+            } else {
+                fprintf(out, "\tvgmf %%v16, 0, 0\n");
+                fprintf(out, "\tvx %%v%u, %%v%u, %%v16\n", vd, vs);
+            }
+            break;
+        }
+
+        case MI_VEC_FABS: {
+            uint32_t vd = s390_reg_num(ins->ops[0].u.preg);
+            uint32_t vs = s390_reg_num(ins->ops[1].u.preg);
+            if (ins->arr == MARR_2D) {
+                fprintf(out, "\tvflpdb %%v%u, %%v%u\n", vd, vs);
+            } else {
+                fprintf(out, "\tvgmf %%v16, 1, 31\n");
+                fprintf(out, "\tvn %%v%u, %%v%u, %%v16\n", vd, vs);
+            }
+            break;
+        }
+
+        case MI_VEC_FSQRT: {
+            uint32_t vd = s390_reg_num(ins->ops[0].u.preg);
+            uint32_t vs = s390_reg_num(ins->ops[1].u.preg);
+            if (ins->arr == MARR_2D) {
+                fprintf(out, "\tvfsqdb %%v%u, %%v%u\n", vd, vs);
+            } else {
+                fprintf(out, "\tvlr %%v16, %%v%u\n", vs);
+                if (vd != 0u) fprintf(out, "\tvlr %%v18, %%v0\n");
+                fprintf(out, "\tvrepf %%v0, %%v16, 0\n\tsqebr %%f0, %%f0\n\tvlr %%v20, %%v0\n");
+                fprintf(out, "\tvrepf %%v0, %%v16, 1\n\tsqebr %%f0, %%f0\n\tvmrhf %%v20, %%v20, %%v0\n");
+                if (ins->arr == MARR_4S) {
+                    fprintf(out, "\tvrepf %%v0, %%v16, 2\n\tsqebr %%f0, %%f0\n\tvlr %%v21, %%v0\n");
+                    fprintf(out, "\tvrepf %%v0, %%v16, 3\n\tsqebr %%f0, %%f0\n\tvmrhf %%v21, %%v21, %%v0\n");
+                    fprintf(out, "\tvmrhg %%v20, %%v20, %%v21\n");
+                }
+                if (vd != 0u) fprintf(out, "\tvlr %%v0, %%v18\n");
+                fprintf(out, "\tvlr %%v%u, %%v20\n", vd);
+            }
+            break;
+        }
+
+        case MI_VEC_FCMP: {
+            uint32_t vd = s390_reg_num(ins->ops[0].u.preg);
+            uint32_t va = s390_reg_num(ins->ops[1].u.preg);
+            uint32_t vb = s390_reg_num(ins->ops[2].u.preg);
+            MCond mc    = ins->ops[3].u.cond;
+            bool unord  = (ins->aux_id != 0u);
+            if (ins->arr == MARR_2D) {
+                if (!unord) {
+                    switch ((unsigned)mc) {
+                        case MCOND_EQ: fprintf(out, "\tvfcedb %%v%u, %%v%u, %%v%u\n", vd, va, vb); break;
+                        case MCOND_GT: fprintf(out, "\tvfchdb %%v%u, %%v%u, %%v%u\n", vd, va, vb); break;
+                        case MCOND_GE: fprintf(out, "\tvfchedb %%v%u, %%v%u, %%v%u\n", vd, va, vb); break;
+                        case MCOND_LT: fprintf(out, "\tvfchdb %%v%u, %%v%u, %%v%u\n", vd, vb, va); break;
+                        case MCOND_LE: fprintf(out, "\tvfchedb %%v%u, %%v%u, %%v%u\n", vd, vb, va); break;
+                        case MCOND_NE:
+                            fprintf(out, "\tvfchdb %%v16, %%v%u, %%v%u\n", va, vb);
+                            fprintf(out, "\tvfchdb %%v17, %%v%u, %%v%u\n", vb, va);
+                            fprintf(out, "\tvo %%v%u, %%v16, %%v17\n", vd);
+                            break;
+                        default:
+                            fprintf(out, "\tvfcedb %%v%u, %%v%u, %%v%u\n", vd, va, vb);
+                            break;
+                    }
+                } else {
+                    switch ((unsigned)mc) {
+                        case MCOND_NE:
+                            fprintf(out, "\tvfcedb %%v16, %%v%u, %%v%u\n", va, vb);
+                            fprintf(out, "\tvno %%v%u, %%v16, %%v16\n", vd);
+                            break;
+                        case MCOND_LT:
+                            fprintf(out, "\tvfchedb %%v16, %%v%u, %%v%u\n", va, vb);
+                            fprintf(out, "\tvno %%v%u, %%v16, %%v16\n", vd);
+                            break;
+                        case MCOND_LE:
+                            fprintf(out, "\tvfchdb %%v16, %%v%u, %%v%u\n", va, vb);
+                            fprintf(out, "\tvno %%v%u, %%v16, %%v16\n", vd);
+                            break;
+                        case MCOND_GT:
+                            fprintf(out, "\tvfchedb %%v16, %%v%u, %%v%u\n", vb, va);
+                            fprintf(out, "\tvno %%v%u, %%v16, %%v16\n", vd);
+                            break;
+                        case MCOND_GE:
+                            fprintf(out, "\tvfchdb %%v16, %%v%u, %%v%u\n", vb, va);
+                            fprintf(out, "\tvno %%v%u, %%v16, %%v16\n", vd);
+                            break;
+                        case MCOND_EQ:
+                            fprintf(out, "\tvfchdb %%v16, %%v%u, %%v%u\n", va, vb);
+                            fprintf(out, "\tvfchdb %%v17, %%v%u, %%v%u\n", vb, va);
+                            fprintf(out, "\tvno %%v%u, %%v16, %%v17\n", vd);
+                            break;
+                        default:
+                            fprintf(out, "\tvfcedb %%v16, %%v%u, %%v%u\n", va, vb);
+                            fprintf(out, "\tvno %%v%u, %%v16, %%v16\n", vd);
+                            break;
+                    }
+                }
+            } else {
+                uint32_t m = s390_fp_mask(mc, ins->aux_id);
+                uint32_t nl = (ins->arr == MARR_4S) ? 4u : 2u;
+                fprintf(out, "\tvlr %%v16, %%v%u\n", va);
+                fprintf(out, "\tvlr %%v17, %%v%u\n", vb);
+                if (vd != 0u) fprintf(out, "\tvlr %%v18, %%v0\n");
+                if (vd != 1u) fprintf(out, "\tvlr %%v19, %%v1\n");
+                for (uint32_t l = 0u; l < nl; ++l) {
+                    fprintf(out, "\tvrepf %%v0, %%v16, %u\n", l);
+                    fprintf(out, "\tvrepf %%v1, %%v17, %u\n", l);
+                    fprintf(out, "\tcebr %%f0, %%f1\n");
+                    fprintf(out, "\tlghi %%r0, 0\n");
+                    fprintf(out, "\tlocghi %%r0, -1, %u\n", m);
+                    fprintf(out, "\tvlvgf %%v20, %%r0, %u\n", l);
+                }
+                if (vd != 0u) fprintf(out, "\tvlr %%v0, %%v18\n");
+                if (vd != 1u) fprintf(out, "\tvlr %%v1, %%v19\n");
+                fprintf(out, "\tvlr %%v%u, %%v20\n", vd);
+            }
+            break;
+        }
+
+        case MI_VEC_CVT: {
+            uint32_t vd = s390_reg_num(ins->ops[0].u.preg);
+            uint32_t vs = s390_reg_num(ins->ops[1].u.preg);
+            PirVecCvtKind ck = (PirVecCvtKind)ins->aux_id;
+            switch (ck) {
+                case PIR_VCVT_SEXT_B2H: fprintf(out, "\tvuphb %%v%u, %%v%u\n", vd, vs); break;
+                case PIR_VCVT_SEXT_H2W: fprintf(out, "\tvuphh %%v%u, %%v%u\n", vd, vs); break;
+                case PIR_VCVT_SEXT_W2D: fprintf(out, "\tvuphf %%v%u, %%v%u\n", vd, vs); break;
+                case PIR_VCVT_ZEXT_B2H: fprintf(out, "\tvuplhb %%v%u, %%v%u\n", vd, vs); break;
+                case PIR_VCVT_ZEXT_H2W: fprintf(out, "\tvuplhh %%v%u, %%v%u\n", vd, vs); break;
+                case PIR_VCVT_ZEXT_W2D: fprintf(out, "\tvuplhf %%v%u, %%v%u\n", vd, vs); break;
+                case PIR_VCVT_TRUNC_H2B: fprintf(out, "\tvpkh %%v%u, %%v%u, %%v%u\n", vd, vs, vs); break;
+                case PIR_VCVT_TRUNC_W2H: fprintf(out, "\tvpkf %%v%u, %%v%u, %%v%u\n", vd, vs, vs); break;
+                case PIR_VCVT_TRUNC_D2W: fprintf(out, "\tvpkg %%v%u, %%v%u, %%v%u\n", vd, vs, vs); break;
+                case PIR_VCVT_SITOFP_D2D: fprintf(out, "\tvcdgb %%v%u, %%v%u, 0, 0\n", vd, vs); break;
+                case PIR_VCVT_UITOFP_D2D: fprintf(out, "\tvcdlgb %%v%u, %%v%u, 0, 0\n", vd, vs); break;
+                case PIR_VCVT_FPTOSI_D2D: fprintf(out, "\tvcgdb %%v%u, %%v%u, 0, 5\n", vd, vs); break;
+                case PIR_VCVT_FPTOUI_D2D: fprintf(out, "\tvclgdb %%v%u, %%v%u, 0, 5\n", vd, vs); break;
+                case PIR_VCVT_FPEXT_S2D:
+                    fprintf(out, "\tvmrhf %%v16, %%v%u, %%v%u\n", vs, vs);
+                    fprintf(out, "\tvldeb %%v%u, %%v16\n", vd);
+                    break;
+                case PIR_VCVT_FPTRUNC_D2S:
+                    fprintf(out, "\tvledb %%v16, %%v%u, 0, 0\n", vs);
+                    fprintf(out, "\tvrepf %%v17, %%v16, 2\n");
+                    fprintf(out, "\tvmrhf %%v%u, %%v16, %%v17\n", vd);
+                    break;
+                case PIR_VCVT_SITOFP_W2S:
+                case PIR_VCVT_UITOFP_W2S: {
+                    bool is_s = (ck == PIR_VCVT_SITOFP_W2S);
+                    fprintf(out, "\t%s %%v16, %%v%u\n", is_s ? "vuphf" : "vuplhf", vs);
+                    fprintf(out, "\t%s %%v16, %%v16, 0, 0\n", is_s ? "vcdgb" : "vcdlgb");
+                    fprintf(out, "\tvledb %%v16, %%v16, 0, 0\n");
+                    fprintf(out, "\tvrepf %%v17, %%v16, 2\n");
+                    fprintf(out, "\tvmrhf %%v16, %%v16, %%v17\n");
+                    if (ins->arr == MARR_4S) {
+                        fprintf(out, "\t%s %%v17, %%v%u\n", is_s ? "vuplf" : "vupllf", vs);
+                        fprintf(out, "\t%s %%v17, %%v17, 0, 0\n", is_s ? "vcdgb" : "vcdlgb");
+                        fprintf(out, "\tvledb %%v17, %%v17, 0, 0\n");
+                        fprintf(out, "\tvrepf %%v18, %%v17, 2\n");
+                        fprintf(out, "\tvmrhf %%v17, %%v17, %%v18\n");
+                        fprintf(out, "\tvmrhg %%v%u, %%v16, %%v17\n", vd);
+                    } else {
+                        fprintf(out, "\tvlr %%v%u, %%v16\n", vd);
+                    }
+                    break;
+                }
+                case PIR_VCVT_FPTOSI_S2W:
+                case PIR_VCVT_FPTOUI_S2W: {
+                    bool is_s = (ck == PIR_VCVT_FPTOSI_S2W);
+                    fprintf(out, "\tvmrhf %%v16, %%v%u, %%v%u\n", vs, vs);
+                    fprintf(out, "\tvldeb %%v16, %%v16\n");
+                    fprintf(out, "\t%s %%v16, %%v16, 0, 5\n", is_s ? "vcgdb" : "vclgdb");
+                    if (ins->arr == MARR_4S) {
+                        fprintf(out, "\tvmrlf %%v17, %%v%u, %%v%u\n", vs, vs);
+                        fprintf(out, "\tvldeb %%v17, %%v17\n");
+                        fprintf(out, "\t%s %%v17, %%v17, 0, 5\n", is_s ? "vcgdb" : "vclgdb");
+                        fprintf(out, "\tvpkg %%v%u, %%v16, %%v17\n", vd);
+                    } else {
+                        fprintf(out, "\tvpkg %%v%u, %%v16, %%v16\n", vd);
+                    }
+                    break;
+                }
+                case PIR_VCVT_NONE:
+                    if (vd != vs) fprintf(out, "\tvlr %%v%u, %%v%u\n", vd, vs);
+                    break;
+            }
+            break;
+        }
+
+        case MI_VEC_FROM_GP: {
+            uint32_t vd = s390_reg_num(ins->ops[0].u.preg);
+            if (ins->op_count >= 3u) {
+                fprintf(out, "\tvlvgp %%v%u, %s, %s\n", vd,
+                        s390_reg_name(ins->ops[1].u.preg), s390_reg_name(ins->ops[2].u.preg));
+            } else {
+                fprintf(out, "\tvlvgg %%v%u, %s, 0\n", vd, s390_reg_name(ins->ops[1].u.preg));
+            }
+            break;
+        }
+
+        case MI_VEC_TO_GP:
+            fprintf(out, "\tvlgvg %s, %%v%u, %u\n",
+                    s390_reg_name(ins->ops[0].u.preg),
+                    s390_reg_num(ins->ops[1].u.preg),
+                    (uint32_t)ins->ops[2].u.imm);
+            break;
+
+        case MI_VEC_ABI_COPY: {
+            uint32_t vr  = s390_reg_num(ins->ops[0].u.preg);
+            uint32_t abi = ins->aux_id;
+            if (ins->aux_width == 0u) {
+                fprintf(out, "\tvlr %%v%u, %%v%u\n", vr, abi);
+            } else {
+                fprintf(out, "\tvlr %%v%u, %%v%u\n", abi, vr);
+            }
             break;
         }
 

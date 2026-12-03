@@ -157,6 +157,21 @@ bool pir_abi_ppc64_param(const PirModule *mod, const PirTargetSpec *target,
         out->kind      = PIR_ABI_DIRECT;
         out->reg_count = 1u;
         out->regs[0]   = pd->type;
+        if (target->caps.max_simd_bits >= 128u) {
+            /* ELFv2 VSX/VMX ABI: 8B/16B vectors pass in v2..v13 (up to 12 VRs) and reserve
+             * 1 (8B) or 2 (16B, 16B-aligned) 8-byte slots in the parameter save area. */
+            if (ly.size >= 16u && (st->gp_used & 1u) != 0u) {
+                st->gp_used++;
+            }
+            uint32_t nslots = (ly.size >= 16u) ? 2u : 1u;
+            if (st->fp_used < 12u) {
+                out->fp_used = 1u;
+                st->fp_used += 1u;
+            }
+            st->gp_used += nslots;
+            if (ly.size >= 16u) out->stack_align = 16u;
+            return true;
+        }
         uint32_t vgp = 0u, vfp = 0u;
         pir_abi_vec_param_regs(target, pd->type.u.vec, &vgp, &vfp);
         if (vgp > 0u) {

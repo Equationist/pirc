@@ -161,6 +161,112 @@ static void enc_rie(S390EncCtx *ctx, uint8_t op1, uint32_t r1, uint32_t f3,
     emit48(ctx, hi, lo);
 }
 
+/* ---- z13 Vector Facility (0xE7) 6-Byte Format Encoders ---- */
+
+static uint32_t v_rxb(uint32_t v1, uint32_t v2, uint32_t v3, uint32_t v4) {
+    return (((v1 >> 4u) & 1u) << 3u)
+         | (((v2 >> 4u) & 1u) << 2u)
+         | (((v3 >> 4u) & 1u) << 1u)
+         | (((v4 >> 4u) & 1u));
+}
+
+/* VRX: 0xE7 | V1:4 | X2:4 | B2:4 | D2:12 | M3:4 | RXB:4 | op2:8 */
+static void enc_vrx(S390EncCtx *ctx, uint32_t v1, uint32_t x2, uint32_t b2,
+                    uint32_t d12, uint32_t m3, uint8_t op2) {
+    uint16_t hi = (uint16_t)((0xE7u << 8u) | ((v1 & 15u) << 4u) | (x2 & 15u));
+    uint32_t lo = ((b2 & 15u) << 28u) | ((d12 & 0xFFFu) << 16u) | ((m3 & 15u) << 12u)
+                | (v_rxb(v1, 0u, 0u, 0u) << 8u) | (uint32_t)op2;
+    emit48(ctx, hi, lo);
+}
+
+/* VRR-a: 0xE7 | V1:4 | V2:4 | 0:8 | M5:4 | M4:4 | M3:4 | RXB:4 | op2:8 */
+static void enc_vrr_a(S390EncCtx *ctx, uint32_t v1, uint32_t v2,
+                      uint32_t m3, uint32_t m4, uint32_t m5, uint8_t op2) {
+    uint16_t hi = (uint16_t)((0xE7u << 8u) | ((v1 & 15u) << 4u) | (v2 & 15u));
+    uint32_t lo = ((m5 & 15u) << 20u) | ((m4 & 15u) << 16u) | ((m3 & 15u) << 12u)
+                | (v_rxb(v1, v2, 0u, 0u) << 8u) | (uint32_t)op2;
+    emit48(ctx, hi, lo);
+}
+
+/* VRR-b / VRR-c: 0xE7 | V1:4 | V2:4 | V3:4 | 0:4 | M6:4 | M5:4 | M4:4 | RXB:4 | op2:8 */
+static void enc_vrr_c(S390EncCtx *ctx, uint32_t v1, uint32_t v2, uint32_t v3,
+                      uint32_t m4, uint32_t m5, uint32_t m6, uint8_t op2) {
+    uint16_t hi = (uint16_t)((0xE7u << 8u) | ((v1 & 15u) << 4u) | (v2 & 15u));
+    uint32_t lo = ((v3 & 15u) << 28u) | ((m6 & 15u) << 20u) | ((m5 & 15u) << 16u)
+                | ((m4 & 15u) << 12u) | (v_rxb(v1, v2, v3, 0u) << 8u) | (uint32_t)op2;
+    emit48(ctx, hi, lo);
+}
+
+/* VRR-e (vperm / vsel): 0xE7 | V1:4 | V2:4 | V3:4 | 0:12 | V4:4 | RXB:4 | op2:8 */
+static void enc_vrr_e(S390EncCtx *ctx, uint32_t v1, uint32_t v2, uint32_t v3,
+                      uint32_t v4, uint8_t op2) {
+    uint16_t hi = (uint16_t)((0xE7u << 8u) | ((v1 & 15u) << 4u) | (v2 & 15u));
+    uint32_t lo = ((v3 & 15u) << 28u) | ((v4 & 15u) << 12u)
+                | (v_rxb(v1, v2, v3, v4) << 8u) | (uint32_t)op2;
+    emit48(ctx, hi, lo);
+}
+
+/* VRR-f (vlvgp): 0xE7 | V1:4 | R2:4 | R3:4 | 0:16 | RXB:4 | 0x62 */
+static void enc_vlvgp(S390EncCtx *ctx, uint32_t v1, uint32_t r2, uint32_t r3) {
+    uint16_t hi = (uint16_t)((0xE7u << 8u) | ((v1 & 15u) << 4u) | (r2 & 15u));
+    uint32_t lo = ((r3 & 15u) << 28u) | (v_rxb(v1, 0u, 0u, 0u) << 8u) | 0x62u;
+    emit48(ctx, hi, lo);
+}
+
+/* VRS-b (vlvg): 0xE7 | V1:4 | R3:4 | B2:4(=0) | D2:12 | M4:4 | RXB:4 | 0x22 */
+static void enc_vlvg(S390EncCtx *ctx, uint32_t v1, uint32_t r3, uint32_t idx12, uint32_t m4) {
+    uint16_t hi = (uint16_t)((0xE7u << 8u) | ((v1 & 15u) << 4u) | (r3 & 15u));
+    uint32_t lo = ((idx12 & 0xFFFu) << 16u) | ((m4 & 15u) << 12u)
+                | (v_rxb(v1, 0u, 0u, 0u) << 8u) | 0x22u;
+    emit48(ctx, hi, lo);
+}
+
+/* VRS-c (vlgv): 0xE7 | R1:4 | V3:4 | B2:4(=0) | D2:12 | M4:4 | RXB:4 | 0x21 */
+static void enc_vlgv(S390EncCtx *ctx, uint32_t r1, uint32_t v3, uint32_t idx12, uint32_t m4) {
+    uint16_t hi = (uint16_t)((0xE7u << 8u) | ((r1 & 15u) << 4u) | (v3 & 15u));
+    uint32_t lo = ((idx12 & 0xFFFu) << 16u) | ((m4 & 15u) << 12u)
+                | (v_rxb(0u, v3, 0u, 0u) << 8u) | 0x21u;
+    emit48(ctx, hi, lo);
+}
+
+/* VRI-a / VRI-b (vgbm/vzero/vgm): 0xE7 | V1:4 | 0:4 | imm16 | M3:4 | RXB:4 | op2:8 */
+static void enc_vri_a(S390EncCtx *ctx, uint32_t v1, uint16_t imm16, uint32_t m3, uint8_t op2) {
+    uint16_t hi = (uint16_t)((0xE7u << 8u) | ((v1 & 15u) << 4u));
+    uint32_t lo = ((uint32_t)imm16 << 16u) | ((m3 & 15u) << 12u)
+                | (v_rxb(v1, 0u, 0u, 0u) << 8u) | (uint32_t)op2;
+    emit48(ctx, hi, lo);
+}
+
+/* VRI-c (vrep): 0xE7 | V1:4 | V3:4 | I2:16 | M4:4 | RXB:4 | 0x4D */
+static void enc_vrep(S390EncCtx *ctx, uint32_t v1, uint32_t v3, uint16_t idx16, uint32_t m4) {
+    uint16_t hi = (uint16_t)((0xE7u << 8u) | ((v1 & 15u) << 4u) | (v3 & 15u));
+    uint32_t lo = ((uint32_t)idx16 << 16u) | ((m4 & 15u) << 12u)
+                | (v_rxb(v1, v3, 0u, 0u) << 8u) | 0x4Du;
+    emit48(ctx, hi, lo);
+}
+
+static uint32_t s390_arr_es(MVecArr arr) {
+    switch (arr) {
+        case MARR_8B: case MARR_16B: return 0u;
+        case MARR_4H: case MARR_8H:  return 1u;
+        case MARR_2S: case MARR_4S:  return 2u;
+        case MARR_2D:                return 3u;
+        case MARR_NONE:              return 2u;
+    }
+    return 2u;
+}
+
+static uint64_t s390_bswap64(uint64_t x) {
+    return ((x & UINT64_C(0x00000000000000FF)) << 56u)
+         | ((x & UINT64_C(0x000000000000FF00)) << 40u)
+         | ((x & UINT64_C(0x0000000000FF0000)) << 24u)
+         | ((x & UINT64_C(0x00000000FF000000)) << 8u)
+         | ((x & UINT64_C(0x000000FF00000000)) >> 8u)
+         | ((x & UINT64_C(0x0000FF0000000000)) >> 24u)
+         | ((x & UINT64_C(0x00FF000000000000)) >> 40u)
+         | ((x & UINT64_C(0xFF00000000000000)) >> 56u);
+}
+
 /* ---- PC-Relative & Branch Helpers ---- */
 
 static uint64_t enc_brcl_placeholder(S390EncCtx *ctx, uint32_t mask) {
@@ -321,6 +427,22 @@ static uint32_t enc_addr_r1(S390EncCtx *ctx, MPReg base, int64_t disp, int64_t *
     }
     enc_li64(ctx, Z_R1, (uint64_t)disp);
     enc_rre(ctx, 0xB908u, Z_R1, br);                                    /* agr %r1, br */
+    *out_disp = 0;
+    return Z_R1;
+}
+
+static uint32_t enc_addr_r1_u12(S390EncCtx *ctx, MPReg base, int64_t disp, int64_t *out_disp) {
+    uint32_t br = gp_num(base);
+    if (disp >= 0 && disp <= 4095) {
+        *out_disp = disp;
+        return br;
+    }
+    if (fits_s20(disp)) {
+        enc_rxy_rsy(ctx, 0xE3u, Z_R1, 0u, br, disp, 0x71u);             /* lay %r1, disp(br) */
+    } else {
+        enc_li64(ctx, Z_R1, (uint64_t)disp);
+        enc_rre(ctx, 0xB908u, Z_R1, br);                                /* agr %r1, br */
+    }
     *out_disp = 0;
     return Z_R1;
 }
@@ -891,7 +1013,10 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_T2_VMOV_F: {
             uint32_t d = fp_num(ins->ops[0].u.preg);
             uint32_t s = fp_num(ins->ops[1].u.preg);
-            if (d != s) enc_rr(ctx, 0x28u, d, s);                       /* ldr */
+            if (d != s) {
+                if (ins->width == 16u) enc_vrr_a(ctx, d, s, 0u, 0u, 0u, 0x56u); /* vlr */
+                else                   enc_rr(ctx, 0x28u, d, s);                /* ldr */
+            }
             return true;
         }
 
@@ -1233,6 +1358,469 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             }
             enc_rxy_rsy(ctx, 0xE3u, Z_R0, 0u, ap, 16, 0x24u);           /* stg %r0, 16(ap) */
             enc_rxy_rsy(ctx, 0xE3u, Z_R11, 0u, ap, 24, 0x24u);          /* stg %r11, 24(ap) */
+            return true;
+        }
+
+        case MI_VEC_LD: {
+            uint32_t vd = fp_num(ins->ops[0].u.preg);
+            int64_t imm = 0;
+            uint32_t br = enc_addr_r1_u12(ctx, ins->ops[1].u.preg, ins->ops[2].u.imm, &imm);
+            if (ins->width == 8u) {
+                enc_vrx(ctx, vd, 0u, br, (uint32_t)imm, 0u, 0x02u);             /* vleg vd, imm(br), 0 */
+            } else {
+                enc_vrx(ctx, vd, 0u, br, (uint32_t)imm, 0u, 0x06u);             /* vl vd, imm(br) */
+            }
+            return true;
+        }
+
+        case MI_VEC_ST: {
+            uint32_t vs = fp_num(ins->ops[0].u.preg);
+            int64_t imm = 0;
+            uint32_t br = enc_addr_r1_u12(ctx, ins->ops[1].u.preg, ins->ops[2].u.imm, &imm);
+            if (ins->width == 8u) {
+                enc_vrx(ctx, vs, 0u, br, (uint32_t)imm, 0u, 0x0Au);             /* vsteg vs, imm(br), 0 */
+            } else {
+                enc_vrx(ctx, vs, 0u, br, (uint32_t)imm, 0u, 0x0Eu);             /* vst vs, imm(br) */
+            }
+            return true;
+        }
+
+        case MI_VEC_ZERO:
+            enc_vri_a(ctx, fp_num(ins->ops[0].u.preg), 0u, 0u, 0x44u);          /* vzero */
+            return true;
+
+        case MI_VEC_SPLAT: {
+            uint32_t vd = fp_num(ins->ops[0].u.preg);
+            uint32_t es = s390_arr_es(ins->arr);
+            if (ins->aux_id != 0u) {
+                uint32_t vs = fp_num(ins->ops[1].u.preg);
+                enc_vrep(ctx, vd, vs, 0u, (ins->arr == MARR_2D) ? 3u : 2u);     /* vrepg/vrepf */
+            } else {
+                uint32_t sr = gp_num(ins->ops[1].u.preg);
+                enc_vlvg(ctx, vd, sr, 0u, es);                                  /* vlvg* vd, sr, 0 */
+                enc_vrep(ctx, vd, vd, 0u, es);                                  /* vrep* vd, vd, 0 */
+            }
+            return true;
+        }
+
+        case MI_VEC_EXTRACT: {
+            uint32_t vs   = fp_num(ins->ops[1].u.preg);
+            uint32_t lane = (uint32_t)ins->ops[2].u.imm;
+            if (ins->aux_id != 0u) {
+                uint32_t vd = fp_num(ins->ops[0].u.preg);
+                if (lane == 0u) {
+                    if (vd != vs) enc_vrr_a(ctx, vd, vs, 0u, 0u, 0u, 0x56u);    /* vlr */
+                } else {
+                    enc_vrep(ctx, vd, vs, (uint16_t)lane, (ins->arr == MARR_2D) ? 3u : 2u);
+                }
+            } else {
+                uint32_t dr = gp_num(ins->ops[0].u.preg);
+                uint32_t es = s390_arr_es(ins->arr);
+                enc_vlgv(ctx, dr, vs, lane, es);                                /* vlgv* dr, vs, lane */
+                if (ins->is_signed) {
+                    if (es == 0u)      enc_rre(ctx, 0xB906u, dr, dr);           /* lgbr */
+                    else if (es == 1u) enc_rre(ctx, 0xB907u, dr, dr);           /* lghr */
+                    else if (es == 2u) enc_rre(ctx, 0xB914u, dr, dr);           /* lgfr */
+                }
+            }
+            return true;
+        }
+
+        case MI_VEC_INSERT: {
+            uint32_t vd   = fp_num(ins->ops[0].u.preg);
+            uint32_t vs   = fp_num(ins->ops[1].u.preg);
+            uint32_t lane = (uint32_t)ins->ops[3].u.imm;
+            if (ins->aux_id != 0u) {
+                uint32_t fe = fp_num(ins->ops[2].u.preg);
+                enc_rre(ctx, 0xB3CDu, Z_R0, fe);                                /* lgdr %r0, fe */
+                if (ins->arr != MARR_2D) {
+                    enc_rxy_rsy(ctx, 0xEBu, Z_R0, Z_R0, 0u, 32, 0x0Cu);         /* srlg %r0, %r0, 32 */
+                }
+                if (vd != vs) enc_vrr_a(ctx, vd, vs, 0u, 0u, 0u, 0x56u);        /* vlr */
+                enc_vlvg(ctx, vd, Z_R0, lane, (ins->arr == MARR_2D) ? 3u : 2u); /* vlvgg/vlvgf */
+            } else {
+                uint32_t er = gp_num(ins->ops[2].u.preg);
+                uint32_t es = s390_arr_es(ins->arr);
+                if (vd != vs) enc_vrr_a(ctx, vd, vs, 0u, 0u, 0u, 0x56u);        /* vlr */
+                enc_vlvg(ctx, vd, er, lane, es);                                /* vlvg* */
+            }
+            return true;
+        }
+
+        case MI_VEC_SHUFFLE: {
+            uint32_t vd = fp_num(ins->ops[0].u.preg);
+            uint32_t va = fp_num(ins->ops[1].u.preg);
+            uint32_t vb = fp_num(ins->ops[2].u.preg);
+            uint64_t be_lo = s390_bswap64((uint64_t)ins->ops[3].u.imm);
+            uint64_t be_hi = s390_bswap64((uint64_t)ins->ops[4].u.imm);
+            enc_li64(ctx, Z_R0, be_lo);
+            enc_li64(ctx, Z_R1, be_hi);
+            enc_vlvgp(ctx, 16u, Z_R0, Z_R1);                                    /* vlvgp %v16, %r0, %r1 */
+            enc_vrr_e(ctx, vd, va, vb, 16u, 0x8Cu);                             /* vperm vd, va, vb, %v16 */
+            return true;
+        }
+
+        case MI_VEC_ADD:
+        case MI_VEC_SUB: {
+            uint32_t vd = fp_num(ins->ops[0].u.preg);
+            uint32_t va = fp_num(ins->ops[1].u.preg);
+            uint32_t vb = fp_num(ins->ops[2].u.preg);
+            enc_vrr_c(ctx, vd, va, vb, s390_arr_es(ins->arr), 0u, 0u,
+                      (ins->op == MI_VEC_ADD) ? 0xF3u : 0xF7u);                 /* va* / vs* */
+            return true;
+        }
+
+        case MI_VEC_MUL: {
+            uint32_t vd = fp_num(ins->ops[0].u.preg);
+            uint32_t va = fp_num(ins->ops[1].u.preg);
+            uint32_t vb = fp_num(ins->ops[2].u.preg);
+            uint32_t es = s390_arr_es(ins->arr);
+            if (es < 3u) {
+                enc_vrr_c(ctx, vd, va, vb, es, 0u, 0u, 0xA2u);                  /* vmlb/vmlhw/vmlf */
+            } else {
+                enc_vlgv(ctx, Z_R0, va, 0u, 3u);                                /* vlgvg %r0, va, 0 */
+                enc_vlgv(ctx, Z_R1, vb, 0u, 3u);                                /* vlgvg %r1, vb, 0 */
+                enc_rre(ctx, 0xB90Cu, Z_R0, Z_R1);                              /* msgr %r0, %r1 */
+                enc_vlvg(ctx, 16u, Z_R0, 0u, 3u);                               /* vlvgg %v16, %r0, 0 */
+                enc_vlgv(ctx, Z_R0, va, 1u, 3u);                                /* vlgvg %r0, va, 1 */
+                enc_vlgv(ctx, Z_R1, vb, 1u, 3u);                                /* vlgvg %r1, vb, 1 */
+                enc_rre(ctx, 0xB90Cu, Z_R0, Z_R1);                              /* msgr %r0, %r1 */
+                enc_vlvg(ctx, 16u, Z_R0, 1u, 3u);                               /* vlvgg %v16, %r0, 1 */
+                enc_vrr_a(ctx, vd, 16u, 0u, 0u, 0u, 0x56u);                     /* vlr vd, %v16 */
+            }
+            return true;
+        }
+
+        case MI_VEC_NEG:
+            enc_vrr_a(ctx, fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg),
+                      s390_arr_es(ins->arr), 0u, 0u, 0xDEu);                    /* vlc* */
+            return true;
+
+        case MI_VEC_AND:
+        case MI_VEC_OR:
+        case MI_VEC_XOR: {
+            uint8_t op2 = (ins->op == MI_VEC_AND) ? 0x68u /* vn */
+                        : (ins->op == MI_VEC_OR)  ? 0x6Au /* vo */ : 0x6Du /* vx */;
+            enc_vrr_c(ctx, fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg),
+                      fp_num(ins->ops[2].u.preg), 0u, 0u, 0u, op2);
+            return true;
+        }
+
+        case MI_VEC_SHL:
+        case MI_VEC_SHR:
+        case MI_VEC_SAR: {
+            uint8_t op2 = (ins->op == MI_VEC_SHL) ? 0x70u /* veslv*  */
+                        : (ins->op == MI_VEC_SHR) ? 0x78u /* vesrlv* */ : 0x7Au /* vesrav* */;
+            enc_vrr_c(ctx, fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg),
+                      fp_num(ins->ops[2].u.preg), s390_arr_es(ins->arr), 0u, 0u, op2);
+            return true;
+        }
+
+        case MI_VEC_CMP: {
+            uint32_t vd = fp_num(ins->ops[0].u.preg);
+            uint32_t va = fp_num(ins->ops[1].u.preg);
+            uint32_t vb = fp_num(ins->ops[2].u.preg);
+            MCond mc    = ins->ops[3].u.cond;
+            uint32_t es = s390_arr_es(ins->arr);
+            switch ((unsigned)mc) {
+                case MCOND_EQ: enc_vrr_c(ctx, vd, va, vb, es, 0u, 0u, 0xF8u); break; /* vceq */
+                case MCOND_NE:
+                    enc_vrr_c(ctx, 16u, va, vb, es, 0u, 0u, 0xF8u);
+                    enc_vrr_c(ctx, vd, 16u, 16u, 0u, 0u, 0u, 0x6Bu);                 /* vno */
+                    break;
+                case MCOND_GT: enc_vrr_c(ctx, vd, va, vb, es, 0u, 0u, 0xFBu); break; /* vch */
+                case MCOND_LT: enc_vrr_c(ctx, vd, vb, va, es, 0u, 0u, 0xFBu); break;
+                case MCOND_LE:
+                    enc_vrr_c(ctx, 16u, va, vb, es, 0u, 0u, 0xFBu);
+                    enc_vrr_c(ctx, vd, 16u, 16u, 0u, 0u, 0u, 0x6Bu);
+                    break;
+                case MCOND_GE:
+                    enc_vrr_c(ctx, 16u, vb, va, es, 0u, 0u, 0xFBu);
+                    enc_vrr_c(ctx, vd, 16u, 16u, 0u, 0u, 0u, 0x6Bu);
+                    break;
+                case MCOND_HI: enc_vrr_c(ctx, vd, va, vb, es, 0u, 0u, 0xF9u); break; /* vchl */
+                case MCOND_CC: enc_vrr_c(ctx, vd, vb, va, es, 0u, 0u, 0xF9u); break;
+                case MCOND_LS:
+                    enc_vrr_c(ctx, 16u, va, vb, es, 0u, 0u, 0xF9u);
+                    enc_vrr_c(ctx, vd, 16u, 16u, 0u, 0u, 0u, 0x6Bu);
+                    break;
+                case MCOND_CS:
+                    enc_vrr_c(ctx, 16u, vb, va, es, 0u, 0u, 0xF9u);
+                    enc_vrr_c(ctx, vd, 16u, 16u, 0u, 0u, 0u, 0x6Bu);
+                    break;
+                default:
+                    enc_vrr_c(ctx, vd, va, vb, es, 0u, 0u, 0xF8u);
+                    break;
+            }
+            return true;
+        }
+
+        case MI_VEC_SELECT:
+            enc_vrr_e(ctx, fp_num(ins->ops[0].u.preg), fp_num(ins->ops[2].u.preg),
+                      fp_num(ins->ops[3].u.preg), fp_num(ins->ops[1].u.preg), 0x8Du); /* vsel */
+            return true;
+
+        case MI_VEC_FADD:
+        case MI_VEC_FSUB:
+        case MI_VEC_FMUL:
+        case MI_VEC_FDIV: {
+            uint32_t vd = fp_num(ins->ops[0].u.preg);
+            uint32_t va = fp_num(ins->ops[1].u.preg);
+            uint32_t vb = fp_num(ins->ops[2].u.preg);
+            if (ins->arr == MARR_2D) {
+                uint8_t op2 = (ins->op == MI_VEC_FADD) ? 0xE3u /* vfadb */
+                            : (ins->op == MI_VEC_FSUB) ? 0xE2u /* vfsdb */
+                            : (ins->op == MI_VEC_FMUL) ? 0xE7u /* vfmdb */ : 0xE5u /* vfddb */;
+                enc_vrr_c(ctx, vd, va, vb, 3u, 0u, 0u, op2);
+            } else {
+                uint16_t sop = (ins->op == MI_VEC_FADD) ? 0xB30Au /* aebr  */
+                             : (ins->op == MI_VEC_FSUB) ? 0xB30Bu /* sebr  */
+                             : (ins->op == MI_VEC_FMUL) ? 0xB317u /* meebr */ : 0xB30Du /* debr */;
+                enc_vrr_a(ctx, 16u, va, 0u, 0u, 0u, 0x56u);
+                enc_vrr_a(ctx, 17u, vb, 0u, 0u, 0u, 0x56u);
+                if (vd != 0u) enc_vrr_a(ctx, 18u, 0u, 0u, 0u, 0u, 0x56u);
+                if (vd != 1u) enc_vrr_a(ctx, 19u, 1u, 0u, 0u, 0u, 0x56u);
+                enc_vrep(ctx, 0u, 16u, 0u, 2u); enc_vrep(ctx, 1u, 17u, 0u, 2u);
+                enc_rre(ctx, sop, 0u, 1u);
+                enc_vrr_a(ctx, 20u, 0u, 0u, 0u, 0u, 0x56u);
+                enc_vrep(ctx, 0u, 16u, 1u, 2u); enc_vrep(ctx, 1u, 17u, 1u, 2u);
+                enc_rre(ctx, sop, 0u, 1u);
+                enc_vrr_c(ctx, 20u, 20u, 0u, 2u, 0u, 0u, 0x61u);                /* vmrhf */
+                if (ins->arr == MARR_4S) {
+                    enc_vrep(ctx, 0u, 16u, 2u, 2u); enc_vrep(ctx, 1u, 17u, 2u, 2u);
+                    enc_rre(ctx, sop, 0u, 1u);
+                    enc_vrr_a(ctx, 21u, 0u, 0u, 0u, 0u, 0x56u);
+                    enc_vrep(ctx, 0u, 16u, 3u, 2u); enc_vrep(ctx, 1u, 17u, 3u, 2u);
+                    enc_rre(ctx, sop, 0u, 1u);
+                    enc_vrr_c(ctx, 21u, 21u, 0u, 2u, 0u, 0u, 0x61u);            /* vmrhf */
+                    enc_vrr_c(ctx, 20u, 20u, 21u, 3u, 0u, 0u, 0x61u);           /* vmrhg */
+                }
+                if (vd != 0u) enc_vrr_a(ctx, 0u, 18u, 0u, 0u, 0u, 0x56u);
+                if (vd != 1u) enc_vrr_a(ctx, 1u, 19u, 0u, 0u, 0u, 0x56u);
+                enc_vrr_a(ctx, vd, 20u, 0u, 0u, 0u, 0x56u);
+            }
+            return true;
+        }
+
+        case MI_VEC_FNEG: {
+            uint32_t vd = fp_num(ins->ops[0].u.preg);
+            uint32_t vs = fp_num(ins->ops[1].u.preg);
+            if (ins->arr == MARR_2D) {
+                enc_vrr_a(ctx, vd, vs, 3u, 0u, 0u, 0xCCu);                      /* vflcdb */
+            } else {
+                enc_vri_a(ctx, 16u, 0x0000u, 2u, 0x46u);                        /* vgmf %v16, 0, 0 */
+                enc_vrr_c(ctx, vd, vs, 16u, 0u, 0u, 0u, 0x6Du);                 /* vx */
+            }
+            return true;
+        }
+
+        case MI_VEC_FABS: {
+            uint32_t vd = fp_num(ins->ops[0].u.preg);
+            uint32_t vs = fp_num(ins->ops[1].u.preg);
+            if (ins->arr == MARR_2D) {
+                enc_vrr_a(ctx, vd, vs, 3u, 0u, 2u, 0xCCu);                      /* vflpdb */
+            } else {
+                enc_vri_a(ctx, 16u, 0x011Fu, 2u, 0x46u);                        /* vgmf %v16, 1, 31 */
+                enc_vrr_c(ctx, vd, vs, 16u, 0u, 0u, 0u, 0x68u);                 /* vn */
+            }
+            return true;
+        }
+
+        case MI_VEC_FSQRT: {
+            uint32_t vd = fp_num(ins->ops[0].u.preg);
+            uint32_t vs = fp_num(ins->ops[1].u.preg);
+            if (ins->arr == MARR_2D) {
+                enc_vrr_a(ctx, vd, vs, 3u, 0u, 0u, 0xCEu);                      /* vfsqdb */
+            } else {
+                enc_vrr_a(ctx, 16u, vs, 0u, 0u, 0u, 0x56u);
+                if (vd != 0u) enc_vrr_a(ctx, 18u, 0u, 0u, 0u, 0u, 0x56u);
+                enc_vrep(ctx, 0u, 16u, 0u, 2u); enc_rre(ctx, 0xB314u, 0u, 0u);  /* sqebr */
+                enc_vrr_a(ctx, 20u, 0u, 0u, 0u, 0u, 0x56u);
+                enc_vrep(ctx, 0u, 16u, 1u, 2u); enc_rre(ctx, 0xB314u, 0u, 0u);
+                enc_vrr_c(ctx, 20u, 20u, 0u, 2u, 0u, 0u, 0x61u);                /* vmrhf */
+                if (ins->arr == MARR_4S) {
+                    enc_vrep(ctx, 0u, 16u, 2u, 2u); enc_rre(ctx, 0xB314u, 0u, 0u);
+                    enc_vrr_a(ctx, 21u, 0u, 0u, 0u, 0u, 0x56u);
+                    enc_vrep(ctx, 0u, 16u, 3u, 2u); enc_rre(ctx, 0xB314u, 0u, 0u);
+                    enc_vrr_c(ctx, 21u, 21u, 0u, 2u, 0u, 0u, 0x61u);            /* vmrhf */
+                    enc_vrr_c(ctx, 20u, 20u, 21u, 3u, 0u, 0u, 0x61u);           /* vmrhg */
+                }
+                if (vd != 0u) enc_vrr_a(ctx, 0u, 18u, 0u, 0u, 0u, 0x56u);
+                enc_vrr_a(ctx, vd, 20u, 0u, 0u, 0u, 0x56u);
+            }
+            return true;
+        }
+
+        case MI_VEC_FCMP: {
+            uint32_t vd = fp_num(ins->ops[0].u.preg);
+            uint32_t va = fp_num(ins->ops[1].u.preg);
+            uint32_t vb = fp_num(ins->ops[2].u.preg);
+            MCond mc    = ins->ops[3].u.cond;
+            bool unord  = (ins->aux_id != 0u);
+            if (ins->arr == MARR_2D) {
+                if (!unord) {
+                    switch ((unsigned)mc) {
+                        case MCOND_EQ: enc_vrr_c(ctx, vd, va, vb, 3u, 0u, 0u, 0xE8u); break; /* vfcedb */
+                        case MCOND_GT: enc_vrr_c(ctx, vd, va, vb, 3u, 0u, 0u, 0xEBu); break; /* vfchdb */
+                        case MCOND_GE: enc_vrr_c(ctx, vd, va, vb, 3u, 0u, 0u, 0xEAu); break; /* vfchedb */
+                        case MCOND_LT: enc_vrr_c(ctx, vd, vb, va, 3u, 0u, 0u, 0xEBu); break;
+                        case MCOND_LE: enc_vrr_c(ctx, vd, vb, va, 3u, 0u, 0u, 0xEAu); break;
+                        case MCOND_NE:
+                            enc_vrr_c(ctx, 16u, va, vb, 3u, 0u, 0u, 0xEBu);
+                            enc_vrr_c(ctx, 17u, vb, va, 3u, 0u, 0u, 0xEBu);
+                            enc_vrr_c(ctx, vd, 16u, 17u, 0u, 0u, 0u, 0x6Au);    /* vo */
+                            break;
+                        default:
+                            enc_vrr_c(ctx, vd, va, vb, 3u, 0u, 0u, 0xE8u);
+                            break;
+                    }
+                } else {
+                    switch ((unsigned)mc) {
+                        case MCOND_NE:
+                            enc_vrr_c(ctx, 16u, va, vb, 3u, 0u, 0u, 0xE8u);
+                            enc_vrr_c(ctx, vd, 16u, 16u, 0u, 0u, 0u, 0x6Bu);    /* vno */
+                            break;
+                        case MCOND_LT:
+                            enc_vrr_c(ctx, 16u, va, vb, 3u, 0u, 0u, 0xEAu);
+                            enc_vrr_c(ctx, vd, 16u, 16u, 0u, 0u, 0u, 0x6Bu);
+                            break;
+                        case MCOND_LE:
+                            enc_vrr_c(ctx, 16u, va, vb, 3u, 0u, 0u, 0xEBu);
+                            enc_vrr_c(ctx, vd, 16u, 16u, 0u, 0u, 0u, 0x6Bu);
+                            break;
+                        case MCOND_GT:
+                            enc_vrr_c(ctx, 16u, vb, va, 3u, 0u, 0u, 0xEAu);
+                            enc_vrr_c(ctx, vd, 16u, 16u, 0u, 0u, 0u, 0x6Bu);
+                            break;
+                        case MCOND_GE:
+                            enc_vrr_c(ctx, 16u, vb, va, 3u, 0u, 0u, 0xEBu);
+                            enc_vrr_c(ctx, vd, 16u, 16u, 0u, 0u, 0u, 0x6Bu);
+                            break;
+                        case MCOND_EQ:
+                            enc_vrr_c(ctx, 16u, va, vb, 3u, 0u, 0u, 0xEBu);
+                            enc_vrr_c(ctx, 17u, vb, va, 3u, 0u, 0u, 0xEBu);
+                            enc_vrr_c(ctx, vd, 16u, 17u, 0u, 0u, 0u, 0x6Bu);    /* vno */
+                            break;
+                        default:
+                            enc_vrr_c(ctx, 16u, va, vb, 3u, 0u, 0u, 0xE8u);
+                            enc_vrr_c(ctx, vd, 16u, 16u, 0u, 0u, 0u, 0x6Bu);
+                            break;
+                    }
+                }
+            } else {
+                uint32_t m  = s390_fp_mask(mc, ins->aux_id);
+                uint32_t nl = (ins->arr == MARR_4S) ? 4u : 2u;
+                enc_vrr_a(ctx, 16u, va, 0u, 0u, 0u, 0x56u);
+                enc_vrr_a(ctx, 17u, vb, 0u, 0u, 0u, 0x56u);
+                if (vd != 0u) enc_vrr_a(ctx, 18u, 0u, 0u, 0u, 0u, 0x56u);
+                if (vd != 1u) enc_vrr_a(ctx, 19u, 1u, 0u, 0u, 0u, 0x56u);
+                for (uint32_t l = 0u; l < nl; ++l) {
+                    enc_vrep(ctx, 0u, 16u, (uint16_t)l, 2u);
+                    enc_vrep(ctx, 1u, 17u, (uint16_t)l, 2u);
+                    enc_rre(ctx, 0xB309u, 0u, 1u);                              /* cebr %f0, %f1 */
+                    enc_ri(ctx, 0xA7u, Z_R0, 0x9u, 0u);                         /* lghi %r0, 0 */
+                    enc_rie(ctx, 0xECu, Z_R0, m, 0xFFFFu, 0x46u);               /* locghi %r0, -1, m */
+                    enc_vlvg(ctx, 20u, Z_R0, l, 2u);                            /* vlvgf %v20, %r0, l */
+                }
+                if (vd != 0u) enc_vrr_a(ctx, 0u, 18u, 0u, 0u, 0u, 0x56u);
+                if (vd != 1u) enc_vrr_a(ctx, 1u, 19u, 0u, 0u, 0u, 0x56u);
+                enc_vrr_a(ctx, vd, 20u, 0u, 0u, 0u, 0x56u);
+            }
+            return true;
+        }
+
+        case MI_VEC_CVT: {
+            uint32_t vd = fp_num(ins->ops[0].u.preg);
+            uint32_t vs = fp_num(ins->ops[1].u.preg);
+            PirVecCvtKind ck = (PirVecCvtKind)ins->aux_id;
+            switch (ck) {
+                case PIR_VCVT_SEXT_B2H: enc_vrr_a(ctx, vd, vs, 0u, 0u, 0u, 0xD7u); break; /* vuphb */
+                case PIR_VCVT_SEXT_H2W: enc_vrr_a(ctx, vd, vs, 1u, 0u, 0u, 0xD7u); break; /* vuphh */
+                case PIR_VCVT_SEXT_W2D: enc_vrr_a(ctx, vd, vs, 2u, 0u, 0u, 0xD7u); break; /* vuphf */
+                case PIR_VCVT_ZEXT_B2H: enc_vrr_a(ctx, vd, vs, 0u, 0u, 0u, 0xD5u); break; /* vuplhb */
+                case PIR_VCVT_ZEXT_H2W: enc_vrr_a(ctx, vd, vs, 1u, 0u, 0u, 0xD5u); break; /* vuplhh */
+                case PIR_VCVT_ZEXT_W2D: enc_vrr_a(ctx, vd, vs, 2u, 0u, 0u, 0xD5u); break; /* vuplhf */
+                case PIR_VCVT_TRUNC_H2B: enc_vrr_c(ctx, vd, vs, vs, 1u, 0u, 0u, 0x94u); break; /* vpkh */
+                case PIR_VCVT_TRUNC_W2H: enc_vrr_c(ctx, vd, vs, vs, 2u, 0u, 0u, 0x94u); break; /* vpkf */
+                case PIR_VCVT_TRUNC_D2W: enc_vrr_c(ctx, vd, vs, vs, 3u, 0u, 0u, 0x94u); break; /* vpkg */
+                case PIR_VCVT_SITOFP_D2D: enc_vrr_a(ctx, vd, vs, 3u, 0u, 0u, 0xC3u); break; /* vcdgb */
+                case PIR_VCVT_UITOFP_D2D: enc_vrr_a(ctx, vd, vs, 3u, 0u, 0u, 0xC1u); break; /* vcdlgb */
+                case PIR_VCVT_FPTOSI_D2D: enc_vrr_a(ctx, vd, vs, 3u, 0u, 5u, 0xC2u); break; /* vcgdb */
+                case PIR_VCVT_FPTOUI_D2D: enc_vrr_a(ctx, vd, vs, 3u, 0u, 5u, 0xC0u); break; /* vclgdb */
+                case PIR_VCVT_FPEXT_S2D:
+                    enc_vrr_c(ctx, 16u, vs, vs, 2u, 0u, 0u, 0x61u);             /* vmrhf */
+                    enc_vrr_a(ctx, vd, 16u, 2u, 0u, 0u, 0xC4u);                 /* vldeb */
+                    break;
+                case PIR_VCVT_FPTRUNC_D2S:
+                    enc_vrr_a(ctx, 16u, vs, 3u, 0u, 0u, 0xC5u);                 /* vledb */
+                    enc_vrep(ctx, 17u, 16u, 2u, 2u);                            /* vrepf %v17, %v16, 2 */
+                    enc_vrr_c(ctx, vd, 16u, 17u, 2u, 0u, 0u, 0x61u);            /* vmrhf */
+                    break;
+                case PIR_VCVT_SITOFP_W2S:
+                case PIR_VCVT_UITOFP_W2S: {
+                    bool is_s = (ck == PIR_VCVT_SITOFP_W2S);
+                    uint8_t cvop = is_s ? 0xC3u : 0xC1u;                        /* vcdgb / vcdlgb */
+                    enc_vrr_a(ctx, 16u, vs, 2u, 0u, 0u, is_s ? 0xD7u : 0xD5u);  /* vuphf / vuplhf */
+                    enc_vrr_a(ctx, 16u, 16u, 3u, 0u, 0u, cvop);
+                    enc_vrr_a(ctx, 16u, 16u, 3u, 0u, 0u, 0xC5u);                /* vledb */
+                    enc_vrep(ctx, 17u, 16u, 2u, 2u);
+                    enc_vrr_c(ctx, 16u, 16u, 17u, 2u, 0u, 0u, 0x61u);           /* vmrhf */
+                    if (ins->arr == MARR_4S) {
+                        enc_vrr_a(ctx, 17u, vs, 2u, 0u, 0u, is_s ? 0xD6u : 0xD4u); /* vuplf / vupllf */
+                        enc_vrr_a(ctx, 17u, 17u, 3u, 0u, 0u, cvop);
+                        enc_vrr_a(ctx, 17u, 17u, 3u, 0u, 0u, 0xC5u);            /* vledb */
+                        enc_vrep(ctx, 18u, 17u, 2u, 2u);
+                        enc_vrr_c(ctx, 17u, 17u, 18u, 2u, 0u, 0u, 0x61u);       /* vmrhf */
+                        enc_vrr_c(ctx, vd, 16u, 17u, 3u, 0u, 0u, 0x61u);        /* vmrhg */
+                    } else {
+                        enc_vrr_a(ctx, vd, 16u, 0u, 0u, 0u, 0x56u);             /* vlr */
+                    }
+                    break;
+                }
+                case PIR_VCVT_FPTOSI_S2W:
+                case PIR_VCVT_FPTOUI_S2W: {
+                    bool is_s = (ck == PIR_VCVT_FPTOSI_S2W);
+                    uint8_t cvop = is_s ? 0xC2u : 0xC0u;                        /* vcgdb / vclgdb */
+                    enc_vrr_c(ctx, 16u, vs, vs, 2u, 0u, 0u, 0x61u);             /* vmrhf */
+                    enc_vrr_a(ctx, 16u, 16u, 2u, 0u, 0u, 0xC4u);                /* vldeb */
+                    enc_vrr_a(ctx, 16u, 16u, 3u, 0u, 5u, cvop);
+                    if (ins->arr == MARR_4S) {
+                        enc_vrr_c(ctx, 17u, vs, vs, 2u, 0u, 0u, 0x60u);         /* vmrlf */
+                        enc_vrr_a(ctx, 17u, 17u, 2u, 0u, 0u, 0xC4u);            /* vldeb */
+                        enc_vrr_a(ctx, 17u, 17u, 3u, 0u, 5u, cvop);
+                        enc_vrr_c(ctx, vd, 16u, 17u, 3u, 0u, 0u, 0x94u);        /* vpkg */
+                    } else {
+                        enc_vrr_c(ctx, vd, 16u, 16u, 3u, 0u, 0u, 0x94u);        /* vpkg */
+                    }
+                    break;
+                }
+                case PIR_VCVT_NONE:
+                    if (vd != vs) enc_vrr_a(ctx, vd, vs, 0u, 0u, 0u, 0x56u);
+                    break;
+            }
+            return true;
+        }
+
+        case MI_VEC_FROM_GP: {
+            uint32_t vd = fp_num(ins->ops[0].u.preg);
+            if (ins->op_count >= 3u) {
+                enc_vlvgp(ctx, vd, gp_num(ins->ops[1].u.preg), gp_num(ins->ops[2].u.preg));
+            } else {
+                enc_vlvg(ctx, vd, gp_num(ins->ops[1].u.preg), 0u, 3u);          /* vlvgg vd, r, 0 */
+            }
+            return true;
+        }
+
+        case MI_VEC_TO_GP:
+            enc_vlgv(ctx, gp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg),
+                     (uint32_t)ins->ops[2].u.imm, 3u);                          /* vlgvg */
+            return true;
+
+        case MI_VEC_ABI_COPY: {
+            uint32_t vr  = fp_num(ins->ops[0].u.preg);
+            uint32_t abi = ins->aux_id;
+            if (ins->aux_width == 0u) enc_vrr_a(ctx, vr, abi, 0u, 0u, 0u, 0x56u);
+            else                      enc_vrr_a(ctx, abi, vr, 0u, 0u, 0u, 0x56u);
             return true;
         }
 

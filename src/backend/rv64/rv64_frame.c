@@ -56,6 +56,27 @@ static void emit_mem_at_off(MInstVec *out, bool is_load, MPReg reg,
     PIR_VEC_PUSH(out, m);
 }
 
+static void emit_vec_mem_at_off(MInstVec *out, bool is_load, MPReg reg,
+                                MPReg base, int64_t off, uint8_t width, MVecArr arr,
+                                MPReg addr_scratch, uint32_t loc) {
+    MOpcode op = is_load ? MI_VEC_LD : MI_VEC_ST;
+    MVecArr use_arr = (arr != MARR_NONE) ? arr : ((width == 8u) ? MARR_8B : MARR_16B);
+    if (off >= -2048 && off <= 2047) {
+        MInst m = minst_make_3(op, width, loc,
+                               is_load ? mop_preg_def(reg) : mop_preg_use(reg),
+                               mop_preg_use(base), mop_imm(off));
+        m.arr = use_arr;
+        PIR_VEC_PUSH(out, m);
+        return;
+    }
+    emit_add_off(out, addr_scratch, base, off, addr_scratch, loc);
+    MInst m = minst_make_3(op, width, loc,
+                           is_load ? mop_preg_def(reg) : mop_preg_use(reg),
+                           mop_preg_use(addr_scratch), mop_imm(0));
+    m.arr = use_arr;
+    PIR_VEC_PUSH(out, m);
+}
+
 static void emit_sp_adj(MInstVec *out, int64_t delta, uint32_t loc) {
     if (delta == 0) return;
     emit_add_off(out, RV32_SP, RV32_SP, delta, RV32_SCRATCH_GP1, loc);
@@ -169,7 +190,11 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
             } else if (ins.op == MI_COPY) {
                 MPReg d = ins.ops[0].u.preg, s = ins.ops[1].u.preg;
                 if (d != s) {
-                    if (rv32_is_fp_preg(d)) {
+                    if (ins.width == 16u) {
+                        /* Keep as MI_COPY width 16u for vector register copy
+                         * (vori.b on LoongArch64 LSX, vmv1r.v on RV64 RVV). */
+                        PIR_VEC_PUSH(&out, ins);
+                    } else if (rv32_is_fp_preg(d)) {
                         PIR_VEC_PUSH(&out, minst_make_2(MI_RV32_FMV_RR, ins.width == 4u ? 4u : 8u, loc,
                             mop_preg_def(d), mop_preg_use(s)));
                     } else {
@@ -181,17 +206,25 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                 MPReg dst = ins.ops[0].u.preg;
                 int64_t off = frame_bias + mf->slots.data[ins.ops[1].u.slot_id].fp_offset +
                               ((ins.op_count >= 3u) ? ins.ops[2].u.imm : 0);
-                /* Spill loads (op_count==2) are 8B GP or 4B/8B FP; direct alloca loads carry width/is_signed. */
+                /* Spill loads (op_count==2) are 8B GP or 4B/8B/16B FP/vec; direct alloca loads carry width/is_signed/arr. */
                 bool is_s = (ins.op_count >= 3u) ? ins.is_signed : true;
                 uint8_t w = (ins.op_count >= 3u || rv32_is_fp_preg(dst)) ? ins.width : 8u;
-                emit_mem_at_off(&out, true, dst, frame_base, off, w, is_s, RV32_SCRATCH_GP1, loc);
+                if (w == 16u || ins.arr != MARR_NONE) {
+                    emit_vec_mem_at_off(&out, true, dst, frame_base, off, w, ins.arr, RV32_SCRATCH_GP1, loc);
+                } else {
+                    emit_mem_at_off(&out, true, dst, frame_base, off, w, is_s, RV32_SCRATCH_GP1, loc);
+                }
             } else if (ins.op == MI_STORE_SLOT) {
                 MPReg src = ins.ops[0].u.preg;
                 int64_t off = frame_bias + mf->slots.data[ins.ops[1].u.slot_id].fp_offset +
                               ((ins.op_count >= 3u) ? ins.ops[2].u.imm : 0);
                 uint8_t w = (ins.op_count >= 3u || rv32_is_fp_preg(src)) ? ins.width : 8u;
                 MPReg sc = (src == RV32_SCRATCH_GP1) ? RV32_SCRATCH_GP2 : RV32_SCRATCH_GP1;
-                emit_mem_at_off(&out, false, src, frame_base, off, w, false, sc, loc);
+                if (w == 16u || ins.arr != MARR_NONE) {
+                    emit_vec_mem_at_off(&out, false, src, frame_base, off, w, ins.arr, sc, loc);
+                } else {
+                    emit_mem_at_off(&out, false, src, frame_base, off, w, false, sc, loc);
+                }
             } else if (ins.op == MI_FRAME_ADDR) {
                 MPReg dst = ins.ops[0].u.preg;
                 int64_t off = frame_bias + mf->slots.data[ins.ops[1].u.slot_id].fp_offset +
@@ -199,12 +232,20 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                 emit_add_off(&out, dst, frame_base, off, RV32_SCRATCH_GP1, loc);
             } else if (ins.op == MI_LOAD_INARG) {
                 MPReg dst = ins.ops[0].u.preg;
-                emit_mem_at_off(&out, true, dst, frame_base, frame_bias + ins.ops[1].u.imm,
-                                ins.width, true, RV32_SCRATCH_GP1, loc);
+                int64_t off = frame_bias + ins.ops[1].u.imm;
+                if (ins.width == 16u || ins.arr != MARR_NONE) {
+                    emit_vec_mem_at_off(&out, true, dst, frame_base, off, ins.width, ins.arr, RV32_SCRATCH_GP1, loc);
+                } else {
+                    emit_mem_at_off(&out, true, dst, frame_base, off, ins.width, true, RV32_SCRATCH_GP1, loc);
+                }
             } else if (ins.op == MI_STORE_OUTARG) {
                 MPReg src = ins.ops[0].u.preg;
                 MPReg sc = (src == RV32_SCRATCH_GP1) ? RV32_SCRATCH_GP2 : RV32_SCRATCH_GP1;
-                emit_mem_at_off(&out, false, src, RV32_SP, ins.ops[1].u.imm, ins.width, false, sc, loc);
+                if (ins.width == 16u || ins.arr != MARR_NONE) {
+                    emit_vec_mem_at_off(&out, false, src, RV32_SP, ins.ops[1].u.imm, ins.width, ins.arr, sc, loc);
+                } else {
+                    emit_mem_at_off(&out, false, src, RV32_SP, ins.ops[1].u.imm, ins.width, false, sc, loc);
+                }
             } else if (ins.op == MI_CALL_ADJ_DOWN) {
                 if (mf->has_alloca_dyn) emit_sp_adj(&out, -ins.ops[0].u.imm, loc);
             } else if (ins.op == MI_CALL_ADJ_UP) {
@@ -285,8 +326,8 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
             MInst *ins = &blk->insts.data[j];
             if (ins->op == MI_NOP) continue;
 
-            /* Eliminate self-MV / self-FMV. */
-            if ((ins->op == MI_RV32_MV || ins->op == MI_RV32_FMV_RR) && ins->op_count >= 2u &&
+            /* Eliminate self-MV / self-FMV / self-COPY. */
+            if ((ins->op == MI_RV32_MV || ins->op == MI_RV32_FMV_RR || ins->op == MI_COPY) && ins->op_count >= 2u &&
                 ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_PREG &&
                 ins->ops[0].u.preg == ins->ops[1].u.preg) {
                 ins->op = MI_NOP;
@@ -382,6 +423,13 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                 sext32_known[0] = true;
                 const_known[0]  = true;
                 continue;
+            }
+
+            if (ins->op >= MI_VEC_LD && ins->op <= MI_VEC_ABI_COPY) {
+                for (uint32_t sr = 29u; sr <= 31u; ++sr) {
+                    sext32_known[sr] = false;
+                    const_known[sr]  = false;
+                }
             }
 
             if (ins->op_count > 0u && ins->ops[0].kind == MOP_PREG && ins->ops[0].is_def &&

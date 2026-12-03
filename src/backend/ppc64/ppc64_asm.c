@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "backend/asm_common.h"
+#include "backend/isel_common.h"
 
 typedef struct {
     PirAsmBaseCtx   base;
@@ -513,7 +514,12 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
 
         case MI_PPC_FMR:
             if (ins->ops[0].u.preg != ins->ops[1].u.preg) {
-                fprintf(out, "\tfmr %u, %u\n", fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg));
+                if (ins->width == 16u) {
+                    fprintf(out, "\tvor %u, %u, %u\n",
+                            fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg), fp_num(ins->ops[1].u.preg));
+                } else {
+                    fprintf(out, "\tfmr %u, %u\n", fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg));
+                }
             }
             return;
 
@@ -647,6 +653,482 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             fputs("\ttw 31, 0, 0\n", out);
             return;
 
+        /* =================================================================
+         * POWER8 LE 128-bit VMX/VSX Vector SIMD Instructions (MI_VEC_*)
+         * ================================================================= */
+        case MI_VEC_LD: {
+            unsigned d = fp_num(ins->ops[0].u.preg);
+            unsigned vd = 32u + d;
+            unsigned ra = gp_num(ins->ops[1].u.preg);
+            int64_t disp = ins->ops[2].u.imm;
+            if (ins->width == 8u) {
+                if (disp >= -32768 && disp <= 32767) {
+                    fprintf(out, "\tlfd 0, %" PRId64 "(%u)\n", disp, ra);
+                } else {
+                    emit_li64(out, 0u, disp);
+                    fprintf(out, "\tlfdx 0, %u, 0\n", ra);
+                }
+                fprintf(out, "\txxpermdi %u, 0, 0, 0\n", vd);
+            } else {
+                if (disp == 0) {
+                    fprintf(out, "\tlxvd2x %u, 0, %u\n", vd, ra);
+                } else {
+                    emit_li64(out, 0u, disp);
+                    fprintf(out, "\tlxvd2x %u, %u, 0\n", vd, ra);
+                }
+                fprintf(out, "\txxswapd %u, %u\n", vd, vd);
+            }
+            return;
+        }
+
+        case MI_VEC_ST: {
+            unsigned s = fp_num(ins->ops[0].u.preg);
+            unsigned vs = 32u + s;
+            unsigned ra = gp_num(ins->ops[1].u.preg);
+            int64_t disp = ins->ops[2].u.imm;
+            fprintf(out, "\txxswapd 0, %u\n", vs);
+            if (ins->width == 8u) {
+                if (disp >= -32768 && disp <= 32767) {
+                    fprintf(out, "\tstfd 0, %" PRId64 "(%u)\n", disp, ra);
+                } else {
+                    emit_li64(out, 0u, disp);
+                    fprintf(out, "\tstfdx 0, %u, 0\n", ra);
+                }
+            } else {
+                if (disp == 0) {
+                    fprintf(out, "\tstxvd2x 0, 0, %u\n", ra);
+                } else {
+                    emit_li64(out, 0u, disp);
+                    fprintf(out, "\tstxvd2x 0, %u, 0\n", ra);
+                }
+            }
+            return;
+        }
+
+        case MI_VEC_ZERO: {
+            unsigned d = fp_num(ins->ops[0].u.preg);
+            fprintf(out, "\tvxor %u, %u, %u\n", d, d, d);
+            return;
+        }
+
+        case MI_VEC_SPLAT: {
+            unsigned d = fp_num(ins->ops[0].u.preg);
+            unsigned vd = 32u + d;
+            uint8_t eb = pir_isel_vec_arr_elem_bytes(ins->arr);
+            if (ins->aux_id == 1u) {
+                unsigned fs = fp_num(ins->ops[1].u.preg);
+                if (eb == 8u) {
+                    fprintf(out, "\txxpermdi %u, %u, %u, 0\n", vd, fs, fs);
+                } else {
+                    fprintf(out, "\txscvdpspn %u, %u\n", vd, fs);
+                    fprintf(out, "\tvspltw %u, %u, 0\n", d, d);
+                }
+            } else {
+                unsigned rs = gp_num(ins->ops[1].u.preg);
+                if (eb == 8u) {
+                    fprintf(out, "\tmtvsrd %u, %u\n", vd, rs);
+                    fprintf(out, "\txxpermdi %u, %u, %u, 0\n", vd, vd, vd);
+                } else if (eb == 4u) {
+                    fprintf(out, "\tmtvsrwz %u, %u\n", vd, rs);
+                    fprintf(out, "\tvspltw %u, %u, 1\n", d, d);
+                } else if (eb == 2u) {
+                    fprintf(out, "\tmtvsrd %u, %u\n", vd, rs);
+                    fprintf(out, "\tvsplth %u, %u, 3\n", d, d);
+                } else {
+                    fprintf(out, "\tmtvsrd %u, %u\n", vd, rs);
+                    fprintf(out, "\tvspltb %u, %u, 7\n", d, d);
+                }
+            }
+            return;
+        }
+
+        case MI_VEC_EXTRACT: {
+            unsigned s = fp_num(ins->ops[1].u.preg);
+            unsigned vs = 32u + s;
+            unsigned lane = (unsigned)ins->ops[2].u.imm;
+            uint8_t eb = pir_isel_vec_arr_elem_bytes(ins->arr);
+            if (ins->aux_id == 1u) {
+                unsigned fd = fp_num(ins->ops[0].u.preg);
+                if (eb == 8u) {
+                    fprintf(out, "\txxpermdi %u, %u, %u, %u\n", fd, vs, vs, (lane & 1u) ? 0u : 3u);
+                } else {
+                    unsigned be_w = 3u - (lane & 3u);
+                    fprintf(out, "\tvspltw 0, %u, %u\n", s, be_w);
+                    fprintf(out, "\txscvspdpn %u, 32\n", fd);
+                }
+            } else {
+                unsigned rd = gp_num(ins->ops[0].u.preg);
+                if (eb == 8u) {
+                    if ((lane & 1u) != 0u) {
+                        fprintf(out, "\tmfvsrd %u, %u\n", rd, vs);
+                    } else {
+                        fprintf(out, "\txxswapd 0, %u\n", vs);
+                        fprintf(out, "\tmfvsrd %u, 0\n", rd);
+                    }
+                } else if (eb == 4u) {
+                    unsigned be_w = 3u - (lane & 3u);
+                    fprintf(out, "\tvspltw 0, %u, %u\n", s, be_w);
+                    fprintf(out, "\tmfvsrwz %u, 32\n", rd);
+                    if (ins->is_signed) fprintf(out, "\textsw %u, %u\n", rd, rd);
+                } else if (eb == 2u) {
+                    unsigned be_h = 7u - (lane & 7u);
+                    fprintf(out, "\tvsplth 0, %u, %u\n", s, be_h);
+                    fprintf(out, "\tmfvsrd %u, 32\n", rd);
+                    if (ins->is_signed) fprintf(out, "\textsh %u, %u\n", rd, rd);
+                    else                fprintf(out, "\trldicl %u, %u, 0, 48\n", rd, rd);
+                } else {
+                    unsigned be_b = 15u - (lane & 15u);
+                    fprintf(out, "\tvspltb 0, %u, %u\n", s, be_b);
+                    fprintf(out, "\tmfvsrd %u, 32\n", rd);
+                    if (ins->is_signed) fprintf(out, "\textsb %u, %u\n", rd, rd);
+                    else                fprintf(out, "\trldicl %u, %u, 0, 56\n", rd, rd);
+                }
+            }
+            return;
+        }
+
+        case MI_VEC_INSERT: {
+            unsigned d = fp_num(ins->ops[0].u.preg);
+            unsigned s = fp_num(ins->ops[1].u.preg);
+            unsigned vd = 32u + d;
+            unsigned vs = 32u + s;
+            unsigned lane = (unsigned)ins->ops[3].u.imm;
+            uint8_t eb = pir_isel_vec_arr_elem_bytes(ins->arr);
+            if (eb == 8u) {
+                unsigned nv = 0u;
+                if (ins->aux_id == 1u) {
+                    nv = fp_num(ins->ops[2].u.preg);
+                } else {
+                    fprintf(out, "\tmtvsrd 0, %u\n", gp_num(ins->ops[2].u.preg));
+                }
+                if ((lane & 1u) == 0u) {
+                    fprintf(out, "\txxpermdi %u, %u, %u, 0\n", vd, vs, nv);
+                } else {
+                    fprintf(out, "\txxpermdi %u, %u, %u, 1\n", vd, nv, vs);
+                }
+            } else if (ins->aux_id == 1u) {
+                unsigned fs = fp_num(ins->ops[2].u.preg);
+                fprintf(out, "\txscvdpspn 32, %u\n", fs);
+                fputs("\tvspltw 0, 0, 0\n", out);
+                switch (lane & 3u) {
+                    case 0u:
+                        fprintf(out, "\txxmrglw 0, %u, 32\n", vs);
+                        fprintf(out, "\txxpermdi %u, %u, 0, 0\n", vd, vs);
+                        break;
+                    case 1u:
+                        fprintf(out, "\txxmrglw 0, 32, %u\n", vs);
+                        fprintf(out, "\txxpermdi %u, %u, 0, 1\n", vd, vs);
+                        break;
+                    case 2u:
+                        fprintf(out, "\txxmrghw 0, %u, 32\n", vs);
+                        fprintf(out, "\txxpermdi %u, 0, %u, 1\n", vd, vs);
+                        break;
+                    default:
+                        fprintf(out, "\txxmrghw 0, 32, %u\n", vs);
+                        fprintf(out, "\txxpermdi %u, 0, %u, 3\n", vd, vs);
+                        break;
+                }
+            } else {
+                unsigned rs = gp_num(ins->ops[2].u.preg);
+                unsigned byte_pos = (lane * (unsigned)eb) & 15u;
+                unsigned nbits = (unsigned)eb * 8u;
+                if (byte_pos < 8u) {
+                    unsigned bit_off = byte_pos * 8u;
+                    unsigned mb = 64u - bit_off - nbits;
+                    fprintf(out, "\txxswapd 0, %u\n", vs);
+                    fputs("\tmfvsrd 0, 0\n", out);
+                    fprintf(out, "\trldimi 0, %u, %u, %u\n", rs, bit_off, mb);
+                    fputs("\tmtvsrd 0, 0\n", out);
+                    fprintf(out, "\txxpermdi %u, %u, 0, 0\n", vd, vs);
+                } else {
+                    unsigned bit_off = (byte_pos - 8u) * 8u;
+                    unsigned mb = 64u - bit_off - nbits;
+                    fprintf(out, "\tmfvsrd 0, %u\n", vs);
+                    fprintf(out, "\trldimi 0, %u, %u, %u\n", rs, bit_off, mb);
+                    fputs("\tmtvsrd 0, 0\n", out);
+                    fprintf(out, "\txxpermdi %u, 0, %u, 1\n", vd, vs);
+                }
+            }
+            return;
+        }
+
+        case MI_VEC_SHUFFLE: {
+            unsigned d = fp_num(ins->ops[0].u.preg);
+            unsigned a = fp_num(ins->ops[1].u.preg);
+            unsigned b = fp_num(ins->ops[2].u.preg);
+            uint64_t lo = (uint64_t)ins->ops[3].u.imm;
+            uint64_t hi = (uint64_t)ins->ops[4].u.imm;
+            uint64_t vm_dw0 = 0u, vm_dw1 = 0u;
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                uint64_t bh = 31u - ((hi >> (k * 8u)) & 31u);
+                uint64_t bl = 31u - ((lo >> (k * 8u)) & 31u);
+                vm_dw0 |= (bh << (k * 8u));
+                vm_dw1 |= (bl << (k * 8u));
+            }
+            emit_li64(out, 0u, (int64_t)vm_dw0);
+            fputs("\tmtvsrd 32, 0\n", out);
+            emit_li64(out, 0u, (int64_t)vm_dw1);
+            fputs("\tmtvsrd 0, 0\n", out);
+            fputs("\txxpermdi 32, 32, 0, 0\n", out);
+            fprintf(out, "\tvperm %u, %u, %u, 0\n", d, b, a);
+            return;
+        }
+
+        case MI_VEC_ADD:
+        case MI_VEC_SUB: {
+            unsigned d = fp_num(ins->ops[0].u.preg);
+            unsigned a = fp_num(ins->ops[1].u.preg);
+            unsigned b = fp_num(ins->ops[2].u.preg);
+            uint8_t eb = pir_isel_vec_arr_elem_bytes(ins->arr);
+            const char *mn = (ins->op == MI_VEC_ADD)
+                ? (eb == 1u ? "vaddubm" : eb == 2u ? "vadduhm" : eb == 4u ? "vadduwm" : "vaddudm")
+                : (eb == 1u ? "vsububm" : eb == 2u ? "vsubuhm" : eb == 4u ? "vsubuwm" : "vsubudm");
+            fprintf(out, "\t%s %u, %u, %u\n", mn, d, a, b);
+            return;
+        }
+
+        case MI_VEC_NEG: {
+            unsigned d = fp_num(ins->ops[0].u.preg);
+            unsigned s = fp_num(ins->ops[1].u.preg);
+            uint8_t eb = pir_isel_vec_arr_elem_bytes(ins->arr);
+            const char *mn = (eb == 1u ? "vsububm" : eb == 2u ? "vsubuhm" : eb == 4u ? "vsubuwm" : "vsubudm");
+            fputs("\tvxor 0, 0, 0\n", out);
+            fprintf(out, "\t%s %u, 0, %u\n", mn, d, s);
+            return;
+        }
+
+        case MI_VEC_MUL: {
+            unsigned d = fp_num(ins->ops[0].u.preg);
+            unsigned a = fp_num(ins->ops[1].u.preg);
+            unsigned b = fp_num(ins->ops[2].u.preg);
+            uint8_t eb = pir_isel_vec_arr_elem_bytes(ins->arr);
+            if (eb == 4u) {
+                fprintf(out, "\tvmuluwm %u, %u, %u\n", d, a, b);
+            } else if (eb == 2u) {
+                fputs("\tvxor 0, 0, 0\n", out);
+                fprintf(out, "\tvmladduhm %u, %u, %u, 0\n", d, a, b);
+            } else if (eb == 1u) {
+                fprintf(out, "\tvmuleub 0, %u, %u\n", a, b);
+                fprintf(out, "\tvmuloub %u, %u, %u\n", d, a, b);
+                fprintf(out, "\tvpkuhum 0, 0, %u\n", d);
+                fprintf(out, "\txxswapd %u, 32\n", 32u + d);
+                fprintf(out, "\tvmrghb %u, 0, %u\n", d, d);
+            } else {
+                unsigned vd = 32u + d;
+                unsigned vb = 32u + b;
+                fprintf(out, "\txxsldwi 32, %u, %u, 1\n", vb, vb);
+                fprintf(out, "\tvmuluwm 0, %u, 0\n", a);
+                fputs("\txxlor 0, 32, 32\n", out);
+                fprintf(out, "\txxsldwi 32, %u, %u, 3\n", vb, vb);
+                fprintf(out, "\tvmuluwm 0, %u, 0\n", a);
+                fputs("\txxsldwi 32, 32, 32, 1\n", out);
+                fprintf(out, "\tvmulouw %u, %u, %u\n", d, a, b);
+                fprintf(out, "\tvadduwm 0, %u, 0\n", d);
+                fprintf(out, "\tvpkudum %u, %u, %u\n", d, d, d);
+                fprintf(out, "\tmfvsrd 0, %u\n", vd);
+                fprintf(out, "\txxlor %u, 0, 0\n", vd);
+                fprintf(out, "\tvadduwm 0, 0, %u\n", d);
+                fprintf(out, "\tmtvsrd %u, 0\n", vd);
+                fprintf(out, "\txxmrghw %u, %u, %u\n", vd, vd, vd);
+                fprintf(out, "\tvmrgew %u, 0, %u\n", d, d);
+            }
+            return;
+        }
+
+        case MI_VEC_AND:
+        case MI_VEC_OR:
+        case MI_VEC_XOR: {
+            const char *mn = (ins->op == MI_VEC_AND) ? "vand" : (ins->op == MI_VEC_OR) ? "vor" : "vxor";
+            fprintf(out, "\t%s %u, %u, %u\n", mn,
+                    fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg), fp_num(ins->ops[2].u.preg));
+            return;
+        }
+
+        case MI_VEC_SHL:
+        case MI_VEC_SHR:
+        case MI_VEC_SAR: {
+            uint8_t eb = pir_isel_vec_arr_elem_bytes(ins->arr);
+            const char *mn = (ins->op == MI_VEC_SHL)
+                ? (eb == 1u ? "vslb" : eb == 2u ? "vslh" : eb == 4u ? "vslw" : "vsld")
+                : (ins->op == MI_VEC_SHR)
+                ? (eb == 1u ? "vsrb" : eb == 2u ? "vsrh" : eb == 4u ? "vsrw" : "vsrd")
+                : (eb == 1u ? "vsrab" : eb == 2u ? "vsrah" : eb == 4u ? "vsraw" : "vsrad");
+            fprintf(out, "\t%s %u, %u, %u\n", mn,
+                    fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg), fp_num(ins->ops[2].u.preg));
+            return;
+        }
+
+        case MI_VEC_CMP: {
+            unsigned d = fp_num(ins->ops[0].u.preg);
+            unsigned a = fp_num(ins->ops[1].u.preg);
+            unsigned b = fp_num(ins->ops[2].u.preg);
+            MCond cc = ins->ops[3].u.cond;
+            uint8_t eb = pir_isel_vec_arr_elem_bytes(ins->arr);
+            const char *eq = (eb == 1u ? "vcmpequb" : eb == 2u ? "vcmpequh" : eb == 4u ? "vcmpequw" : "vcmpequd");
+            const char *gs = (eb == 1u ? "vcmpgtsb" : eb == 2u ? "vcmpgtsh" : eb == 4u ? "vcmpgtsw" : "vcmpgtsd");
+            const char *gu = (eb == 1u ? "vcmpgtub" : eb == 2u ? "vcmpgtuh" : eb == 4u ? "vcmpgtuw" : "vcmpgtud");
+            switch (cc) {
+                case MCOND_EQ: fprintf(out, "\t%s %u, %u, %u\n", eq, d, a, b); break;
+                case MCOND_NE: fprintf(out, "\t%s %u, %u, %u\n\tvnor %u, %u, %u\n", eq, d, a, b, d, d, d); break;
+                case MCOND_GT: fprintf(out, "\t%s %u, %u, %u\n", gs, d, a, b); break;
+                case MCOND_LT: case MCOND_MI: fprintf(out, "\t%s %u, %u, %u\n", gs, d, b, a); break;
+                case MCOND_GE: case MCOND_PL: fprintf(out, "\t%s %u, %u, %u\n\tvnor %u, %u, %u\n", gs, d, b, a, d, d, d); break;
+                case MCOND_LE: fprintf(out, "\t%s %u, %u, %u\n\tvnor %u, %u, %u\n", gs, d, a, b, d, d, d); break;
+                case MCOND_HI: fprintf(out, "\t%s %u, %u, %u\n", gu, d, a, b); break;
+                case MCOND_CC: fprintf(out, "\t%s %u, %u, %u\n", gu, d, b, a); break;
+                case MCOND_CS: fprintf(out, "\t%s %u, %u, %u\n\tvnor %u, %u, %u\n", gu, d, b, a, d, d, d); break;
+                case MCOND_LS: fprintf(out, "\t%s %u, %u, %u\n\tvnor %u, %u, %u\n", gu, d, a, b, d, d, d); break;
+                case MCOND_VS: case MCOND_VC: case MCOND_P: case MCOND_NP:
+                    fprintf(out, "\t%s %u, %u, %u\n", eq, d, a, b); break;
+            }
+            return;
+        }
+
+        case MI_VEC_SELECT: {
+            unsigned vd = 32u + fp_num(ins->ops[0].u.preg);
+            unsigned vm = 32u + fp_num(ins->ops[1].u.preg);
+            unsigned vt = 32u + fp_num(ins->ops[2].u.preg);
+            unsigned vf = 32u + fp_num(ins->ops[3].u.preg);
+            fprintf(out, "\txxsel %u, %u, %u, %u\n", vd, vf, vt, vm);
+            return;
+        }
+
+        case MI_VEC_FADD: case MI_VEC_FSUB: case MI_VEC_FMUL: case MI_VEC_FDIV: {
+            bool dp = (ins->arr == MARR_2D);
+            const char *mn = (ins->op == MI_VEC_FADD) ? (dp ? "xvadddp" : "xvaddsp")
+                           : (ins->op == MI_VEC_FSUB) ? (dp ? "xvsubdp" : "xvsubsp")
+                           : (ins->op == MI_VEC_FMUL) ? (dp ? "xvmuldp" : "xvmulsp")
+                                                      : (dp ? "xvdivdp" : "xvdivsp");
+            fprintf(out, "\t%s %u, %u, %u\n", mn,
+                    32u + fp_num(ins->ops[0].u.preg),
+                    32u + fp_num(ins->ops[1].u.preg),
+                    32u + fp_num(ins->ops[2].u.preg));
+            return;
+        }
+
+        case MI_VEC_FNEG: case MI_VEC_FABS: case MI_VEC_FSQRT: {
+            bool dp = (ins->arr == MARR_2D);
+            const char *mn = (ins->op == MI_VEC_FNEG) ? (dp ? "xvnegdp" : "xvnegsp")
+                           : (ins->op == MI_VEC_FABS) ? (dp ? "xvabsdp" : "xvabssp")
+                                                      : (dp ? "xvsqrtdp" : "xvsqrtsp");
+            fprintf(out, "\t%s %u, %u\n", mn,
+                    32u + fp_num(ins->ops[0].u.preg),
+                    32u + fp_num(ins->ops[1].u.preg));
+            return;
+        }
+
+        case MI_VEC_FCMP: {
+            unsigned vd = 32u + fp_num(ins->ops[0].u.preg);
+            unsigned va = 32u + fp_num(ins->ops[1].u.preg);
+            unsigned vb = 32u + fp_num(ins->ops[2].u.preg);
+            MCond cc = ins->ops[3].u.cond;
+            bool unord = (ins->aux_id != 0u);
+            bool dp = (ins->arr == MARR_2D);
+            const char *eq = dp ? "xvcmpeqdp" : "xvcmpeqsp";
+            const char *gt = dp ? "xvcmpgtdp" : "xvcmpgtsp";
+            const char *ge = dp ? "xvcmpgedp" : "xvcmpgesp";
+            if (!unord) {
+                switch ((unsigned)cc) {
+                    case MCOND_EQ: fprintf(out, "\t%s %u, %u, %u\n", eq, vd, va, vb); break;
+                    case MCOND_GT: fprintf(out, "\t%s %u, %u, %u\n", gt, vd, va, vb); break;
+                    case MCOND_GE: fprintf(out, "\t%s %u, %u, %u\n", ge, vd, va, vb); break;
+                    case MCOND_LT: fprintf(out, "\t%s %u, %u, %u\n", gt, vd, vb, va); break;
+                    case MCOND_LE: fprintf(out, "\t%s %u, %u, %u\n", ge, vd, vb, va); break;
+                    default: /* ONE */
+                        fprintf(out, "\t%s 0, %u, %u\n\t%s %u, %u, %u\n\txxlor %u, %u, 0\n",
+                                gt, va, vb, gt, vd, vb, va, vd, vd);
+                        break;
+                }
+            } else {
+                switch ((unsigned)cc) {
+                    case MCOND_NE: fprintf(out, "\t%s %u, %u, %u\n\txxlnor %u, %u, %u\n", eq, vd, va, vb, vd, vd, vd); break;
+                    case MCOND_LT: fprintf(out, "\t%s %u, %u, %u\n\txxlnor %u, %u, %u\n", ge, vd, va, vb, vd, vd, vd); break;
+                    case MCOND_LE: fprintf(out, "\t%s %u, %u, %u\n\txxlnor %u, %u, %u\n", gt, vd, va, vb, vd, vd, vd); break;
+                    case MCOND_GT: fprintf(out, "\t%s %u, %u, %u\n\txxlnor %u, %u, %u\n", ge, vd, vb, va, vd, vd, vd); break;
+                    case MCOND_GE: fprintf(out, "\t%s %u, %u, %u\n\txxlnor %u, %u, %u\n", gt, vd, vb, va, vd, vd, vd); break;
+                    default: /* UEQ */
+                        fprintf(out, "\t%s 0, %u, %u\n\t%s %u, %u, %u\n\txxlnor %u, %u, 0\n",
+                                gt, va, vb, gt, vd, vb, va, vd, vd);
+                        break;
+                }
+            }
+            return;
+        }
+
+        case MI_VEC_CVT: {
+            unsigned d = fp_num(ins->ops[0].u.preg);
+            unsigned s = fp_num(ins->ops[1].u.preg);
+            unsigned vd = 32u + d;
+            unsigned vs = 32u + s;
+            switch ((PirVecCvtKind)ins->aux_id) {
+                case PIR_VCVT_SEXT_B2H:   fprintf(out, "\tvupklsb %u, %u\n", d, s); break;
+                case PIR_VCVT_SEXT_H2W:   fprintf(out, "\tvupklsh %u, %u\n", d, s); break;
+                case PIR_VCVT_SEXT_W2D:   fprintf(out, "\tvupklsw %u, %u\n", d, s); break;
+                case PIR_VCVT_ZEXT_B2H:   fprintf(out, "\tvxor 0, 0, 0\n\tvmrglb %u, 0, %u\n", d, s); break;
+                case PIR_VCVT_ZEXT_H2W:   fprintf(out, "\tvxor 0, 0, 0\n\tvmrglh %u, 0, %u\n", d, s); break;
+                case PIR_VCVT_ZEXT_W2D:   fprintf(out, "\tvxor 0, 0, 0\n\tvmrglw %u, 0, %u\n", d, s); break;
+                case PIR_VCVT_TRUNC_H2B:  fprintf(out, "\tvpkuhum %u, %u, %u\n", d, s, s); break;
+                case PIR_VCVT_TRUNC_W2H:  fprintf(out, "\tvpkuwum %u, %u, %u\n", d, s, s); break;
+                case PIR_VCVT_TRUNC_D2W:  fprintf(out, "\tvpkudum %u, %u, %u\n", d, s, s); break;
+                case PIR_VCVT_SITOFP_W2S: fprintf(out, "\txvcvsxwsp %u, %u\n", vd, vs); break;
+                case PIR_VCVT_UITOFP_W2S: fprintf(out, "\txvcvuxwsp %u, %u\n", vd, vs); break;
+                case PIR_VCVT_SITOFP_D2D: fprintf(out, "\txvcvsxddp %u, %u\n", vd, vs); break;
+                case PIR_VCVT_UITOFP_D2D: fprintf(out, "\txvcvuxddp %u, %u\n", vd, vs); break;
+                case PIR_VCVT_FPTOSI_S2W: fprintf(out, "\txvcvspsxws %u, %u\n", vd, vs); break;
+                case PIR_VCVT_FPTOUI_S2W: fprintf(out, "\txvcvspuxws %u, %u\n", vd, vs); break;
+                case PIR_VCVT_FPTOSI_D2D: fprintf(out, "\txvcvdpsxds %u, %u\n", vd, vs); break;
+                case PIR_VCVT_FPTOUI_D2D: fprintf(out, "\txvcvdpuxds %u, %u\n", vd, vs); break;
+                case PIR_VCVT_FPEXT_S2D:
+                    fprintf(out, "\txxmrglw 0, %u, %u\n\txvcvspdp %u, 0\n", vs, vs, vd);
+                    break;
+                case PIR_VCVT_FPTRUNC_D2S:
+                    fprintf(out, "\txvcvdpsp 0, %u\n\txxsldwi 32, 0, 0, 2\n\txxmrghw 0, 0, 32\n\txxpermdi %u, 0, 0, 0\n",
+                            vs, vd);
+                    break;
+                case PIR_VCVT_NONE:
+                    break;
+            }
+            return;
+        }
+
+        case MI_VEC_FROM_GP: {
+            unsigned vd = 32u + fp_num(ins->ops[0].u.preg);
+            unsigned rlo = gp_num(ins->ops[1].u.preg);
+            if (ins->op_count >= 3u) {
+                unsigned rhi = gp_num(ins->ops[2].u.preg);
+                fprintf(out, "\tmtvsrd %u, %u\n", vd, rhi);
+                fprintf(out, "\tmtvsrd 0, %u\n", rlo);
+                fprintf(out, "\txxpermdi %u, %u, 0, 0\n", vd, vd);
+            } else {
+                fprintf(out, "\tmtvsrd 0, %u\n", rlo);
+                fprintf(out, "\txxpermdi %u, 0, 0, 0\n", vd);
+            }
+            return;
+        }
+
+        case MI_VEC_TO_GP: {
+            unsigned rd = gp_num(ins->ops[0].u.preg);
+            unsigned vs = 32u + fp_num(ins->ops[1].u.preg);
+            unsigned widx = (unsigned)ins->ops[2].u.imm;
+            if ((widx & 1u) != 0u) {
+                fprintf(out, "\tmfvsrd %u, %u\n", rd, vs);
+            } else {
+                fprintf(out, "\txxswapd 0, %u\n", vs);
+                fprintf(out, "\tmfvsrd %u, 0\n", rd);
+            }
+            return;
+        }
+
+        case MI_VEC_ABI_COPY: {
+            unsigned r = fp_num(ins->ops[0].u.preg);
+            unsigned abi = ins->aux_id & 31u;
+            if (r != abi) {
+                if (ins->aux_width == 0u) fprintf(out, "\tvor %u, %u, %u\n", r, abi, abi);
+                else                      fprintf(out, "\tvor %u, %u, %u\n", abi, r, r);
+            }
+            return;
+        }
+
         default:
             pir_asm_unexpected_op("ppc64", ins->op);
     }
@@ -656,6 +1138,7 @@ static uint32_t ppc64_max_inst_words(const MInst *ins) {
     if (ins->op == MI_PPC_ATOMIC_CAS) return 26u;
     if (ins->op == MI_PPC_ATOMIC_RMW) return 24u;
     if (ins->op == MI_PPC_SWITCH_TBL) return 22u;
+    if (ins->op >= MI_VEC_LD && ins->op <= MI_VEC_ABI_COPY) return 16u;
     if (ins->op == MI_PPC_LI || ins->op == MI_PPC_CALL_IND) return 5u;
     if (ins->op == MI_PPC_SETCC) return 3u;
     if (ins->op == MI_PPC_SYM_ADDR || ins->op == MI_PPC_TLS_ADDR ||
