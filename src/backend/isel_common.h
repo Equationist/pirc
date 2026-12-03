@@ -251,30 +251,114 @@ void pir_a64_emit_mov_imm(MInstVec *out, MOperand dst_def, MOperand dst_defuse,
                           uint64_t val, uint8_t width, uint32_t loc);
 
 /* =========================================================================
- * Shared 32-bit Pre-RA MIR Counted-Loop Strength Reduction (RV32/MIPS32/SPARC32)
+ * Shared Integer Value-Extension & Signed-Load Analysis (64-bit / 32-bit ISel)
+ * ========================================================================= */
+
+enum {
+    PIR_VPROP_ZEXT8       = 1u << 0, /* bits 8..63 known 0 */
+    PIR_VPROP_ZEXT16      = 1u << 1, /* bits 16..63 known 0 */
+    PIR_VPROP_ZEXT32      = 1u << 2, /* bits 32..63 known 0 */
+    PIR_VPROP_SEXT8       = 1u << 3, /* bits 8..63 equal bit 7 */
+    PIR_VPROP_SEXT16      = 1u << 4, /* bits 16..63 equal bit 15 */
+    PIR_VPROP_SEXT32      = 1u << 5, /* bits 32..63 equal bit 31 */
+    PIR_VPROP_U16_BOUNDED = 1u << 6  /* value known in [0, 65535] */
+};
+
+static inline bool pir_vprop_has_zext(uint8_t p, uint8_t w) {
+    if (w == 1u) return (p & PIR_VPROP_ZEXT8)  != 0u;
+    if (w == 2u) return (p & PIR_VPROP_ZEXT16) != 0u;
+    if (w == 4u) return (p & PIR_VPROP_ZEXT32) != 0u;
+    return true;
+}
+
+static inline bool pir_vprop_has_sext(uint8_t p, uint8_t w) {
+    if (w == 1u) return (p & PIR_VPROP_SEXT8)  != 0u;
+    if (w == 2u) return (p & PIR_VPROP_SEXT16) != 0u;
+    if (w == 4u) return (p & PIR_VPROP_SEXT32) != 0u;
+    return true;
+}
+
+/* Compute per-PIR-value integer extension properties (props[fn->values.len]) and
+ * per-PIR-instruction signed-load flags (load_signed_ext[fn->insts.len], optional).
+ * When native_32bit_sext is true (MIPS64/RV64), 32-bit ALU ops produce SEXT32. */
+void pir_isel_analyze_int_props(const PirFunction *fn,
+                                uint8_t *props, uint32_t props_len,
+                                uint8_t *load_signed_ext, uint32_t insts_len,
+                                bool native_32bit_sext);
+
+/* Unified pre-ISel integer analysis bundle:
+ *   - signed-load fusion (load_signed_ext[])
+ *   - counted non-wrapping u8/i8/u16/i16 IV trunc/ext elimination & parallel IV dedup
+ *   - demanded-bits dead subword sext/zext elision
+ *   - fixed-point ZEXT/SEXT/U16_BOUNDED propagation
+ * Callers map val_vreg[v] -> val_vreg[a.val_alias[v]], skip a.inst_fused[iid],
+ * and check pir_vprop_has_{zext,sext}(a.props[a.val_alias[v]], w). */
+typedef struct {
+    uint32_t    nv;
+    uint32_t    ni;
+    PirValueId *val_alias;
+    uint8_t    *inst_fused;
+    uint8_t    *load_signed_ext;
+    uint8_t    *props;
+    uint32_t   *demanded;
+} PirIselIntAnalysis;
+
+void pir_isel_int_analysis_run(const PirFunction *fn, bool native_32bit_sext,
+                               PirIselIntAnalysis *out);
+void pir_isel_int_analysis_free(PirIselIntAnalysis *a);
+
+/* =========================================================================
+ * Shared Pre-RA MIR Counted-Loop Strength Reduction (32-bit & 64-bit)
  * ========================================================================= */
 
 typedef struct {
-    MOpcode op_j;          /* Unconditional jump (MI_RV32_J or MI_T2_B) */
-    MOpcode op_bcc;        /* Reg-reg conditional branch (MI_RV32_BCC or MI_T2_BC) */
+    MOpcode op_j;          /* Unconditional jump (MI_RV32_J, MI_T2_B, MI_PPC_B) */
+    MOpcode op_bcc;        /* Reg-reg conditional branch (MI_RV32_BCC, MI_T2_BC, MI_PPC_BC) */
     MOpcode op_bci;        /* Reg-imm conditional branch (MI_T2_BCI or MI_NOP) */
     MOpcode op_br_z;       /* Branch-if-zero (MI_T2_BR_Z or MI_NOP) */
     MOpcode op_br_nz;      /* Branch-if-nonzero (MI_T2_BR_NZ or MI_NOP) */
-    MOpcode op_switch_tbl; /* Switch jump table (MI_RV32_SWITCH_TBL or MI_T2_SWITCH_TBL) */
-    MOpcode op_li;         /* Load immediate (MI_RV32_LI or MI_T2_LI) */
-    MOpcode op_add;        /* 32-bit reg+reg add (MI_RV32_ADD or MI_T2_ADD) */
-    MOpcode op_addi;       /* 32-bit reg+imm add (MI_RV32_ADDI or MI_T2_ADDI) */
-    MOpcode op_slli;       /* 32-bit shift-left imm (MI_RV32_SLLI or MI_T2_SHLI) */
-    MOpcode op_mul;        /* 32-bit reg*reg mul (MI_RV32_MUL or MI_T2_MUL) */
+    MOpcode op_switch_tbl; /* Switch jump table (MI_RV32_SWITCH_TBL, MI_T2_SWITCH_TBL, MI_PPC_SWITCH_TBL) */
+    MOpcode op_li;         /* Load immediate (MI_RV32_LI, MI_T2_LI, MI_PPC_LI) */
+    MOpcode op_add;        /* Pointer-width reg+reg add */
+    MOpcode op_addi;       /* Pointer-width reg+imm add */
+    MOpcode op_slli;       /* Pointer-width shift-left imm */
+    MOpcode op_mul;        /* Pointer-width reg*reg mul */
     MOpcode op_seqz;       /* Set-if-zero (MI_RV32_SEQZ or MI_NOP) */
     MOpcode op_cmpi_set;   /* Compare-imm-and-set (MI_T2_CMPI_SET or MI_NOP) */
     MPReg   zero_preg;     /* Hardwired zero preg for op_bcc guard (RV32_ZERO/MIPS_ZERO/MREG_NONE) */
-    uint8_t bcc_cond_op;   /* Operand index of MCond in op_bcc (0 for RV32/MIPS32, 2 for SPARC32) */
-    uint8_t bcc_lhs_op;    /* Operand index of LHS vreg in op_bcc (1 for RV32/MIPS32, 0 for SPARC32) */
-    uint8_t bcc_rhs_op;    /* Operand index of RHS vreg in op_bcc (2 for RV32/MIPS32, 1 for SPARC32) */
+    uint8_t bcc_cond_op;   /* Operand index of MCond in op_bcc (0 for RV32/MIPS/PPC, 2 for SPARC/s390x) */
+    uint8_t bcc_lhs_op;    /* Operand index of LHS vreg in op_bcc (1 for RV32/MIPS, 0 for SPARC/s390x) */
+    uint8_t bcc_rhs_op;    /* Operand index of RHS vreg in op_bcc (2 for RV32/MIPS, 1 for SPARC/s390x) */
+    uint8_t ptr_width;     /* Pointer width in bytes (0 => 4u for legacy 32-bit callers, 8u for 64-bit) */
+    MOpcode op_cmp;        /* Optional separate compare op immediately before op_bcc (MI_PPC_CMP or MI_NOP) */
+    MOpcode op_cmpi;       /* Optional separate compare-imm op before op_bcc (MI_PPC_CMPI or MI_NOP) */
 } PirMirLsr32Ops;
 
 void pir_mir_opt_lsr32(MFunc *mf, const PirMirLsr32Ops *ops,
                        const uint8_t *vreg_u16_bounded, uint32_t init_vregs);
+
+/* =========================================================================
+ * Shared Post-RA Local Peephole & Branch-Inversion Pass
+ * ========================================================================= */
+
+typedef bool (*PirPostRaIsPureFn)(const MInst *ins);
+
+typedef struct {
+    MOpcode           op_j;           /* Unconditional jump */
+    MOpcode           op_bcc;         /* Conditional branch (reg-reg or CC-based) */
+    uint8_t           bcc_cond_op;    /* MCond operand index in op_bcc */
+    uint8_t           bcc_tgt_op;     /* MOP_BLOCK operand index in op_bcc */
+    MOpcode           op_bci;         /* Optional reg-imm cond branch (or MI_NOP) */
+    uint8_t           bci_cond_op;    /* MCond operand index in op_bci */
+    uint8_t           bci_tgt_op;     /* MOP_BLOCK operand index in op_bci */
+    MOpcode           op_br_z;        /* Optional branch-if-zero (or MI_NOP) */
+    MOpcode           op_br_nz;       /* Optional branch-if-nonzero (or MI_NOP) */
+    MOpcode           op_mov;         /* GP reg-to-reg move */
+    MOpcode           op_addi;        /* GP reg+imm add (0-imm folding when width == ptr_width) */
+    uint8_t           ptr_width;      /* Pointer width in bytes (4u or 8u) */
+    PirPostRaIsPureFn is_pure;        /* Returns true if ins has no side effects and only defines ops[0] */
+} PirPostRaOps;
+
+void pir_mir_post_ra_opt(MFunc *mf, const PirPostRaOps *ops);
 
 #endif /* PIR_BACKEND_ISEL_COMMON_H */

@@ -55,6 +55,124 @@ static void emit_sp_adj(MInstVec *out, int64_t delta, uint32_t loc) {
     emit_add_off(out, MIPS_SP, MIPS_SP, delta, MIPS_SCRATCH_GP1, loc);
 }
 
+static bool mips64_is_pure_op(const MInst *ins) {
+    switch ((unsigned)ins->op) {
+        case MI_RV32_LI:    case MI_RV32_MV:    case MI_RV32_SYM_ADDR:
+        case MI_RV32_ADD:   case MI_RV32_SUB:   case MI_RV32_ADDI:
+        case MI_RV32_AND:   case MI_RV32_OR:    case MI_RV32_XOR:
+        case MI_RV32_ANDI:  case MI_RV32_ORI:   case MI_RV32_XORI:
+        case MI_RV32_SLL:   case MI_RV32_SRL:   case MI_RV32_SRA:
+        case MI_RV32_SLLI:  case MI_RV32_SRLI:  case MI_RV32_SRAI:
+        case MI_RV32_SLT:   case MI_RV32_SLTU:
+        case MI_RV32_SLTI:  case MI_RV32_SLTIU:
+        case MI_RV32_SEQZ:  case MI_RV32_SNEZ:
+        case MI_T2_EXT:
+        case MI_RV32_FMV_RR: case MI_RV32_FMV_W_X: case MI_RV32_FMV_X_W:
+        case MI_RV32_LOAD_IMM_F64:
+            break;
+        default:
+            return false;
+    }
+    if (ins->op_count > 0u && ins->ops[0].kind == MOP_PREG &&
+        (ins->ops[0].u.preg == MIPS_SP || ins->ops[0].u.preg == MIPS_ZERO)) {
+        return false;
+    }
+    return true;
+}
+
+static const PirPostRaOps MIPS64_POST_RA_OPS = {
+    .op_j        = MI_RV32_J,
+    .op_bcc      = MI_RV32_BCC,
+    .bcc_cond_op = 0u,
+    .bcc_tgt_op  = 3u,
+    .op_bci      = MI_T2_BCI,
+    .bci_cond_op = 2u,
+    .bci_tgt_op  = 3u,
+    .op_br_z     = MI_NOP,
+    .op_br_nz    = MI_NOP,
+    .op_mov      = MI_RV32_MV,
+    .op_addi     = MI_RV32_ADDI,
+    .ptr_width   = 8u,
+    .is_pure     = mips64_is_pure_op
+};
+
+static uint64_t mips64_preg_bit(MPReg p) {
+    if (mips_is_fp_preg(p)) return UINT64_C(1) << (32u + (mips_reg_num(p) & 31u));
+    uint32_t r = mips_reg_num(p) & 31u;
+    return (r == 0u) ? 0u : (UINT64_C(1) << r);
+}
+
+static uint64_t mips64_inst_wr_mask(const MInst *ins) {
+    uint64_t wr = 0u;
+    for (uint32_t k = 0u; k < ins->op_count; ++k) {
+        if (ins->ops[k].kind == MOP_PREG && ins->ops[k].is_def) {
+            wr |= mips64_preg_bit(ins->ops[k].u.preg);
+        }
+    }
+    if (ins->op == MI_RV32_MOV_SP && ins->aux_id != 0u) wr |= (UINT64_C(1) << 29u);
+    if (ins->op == MI_RV32_FCVT_F_WU && ins->aux_width == 8u) wr |= (UINT64_C(1) << 24u);
+    return wr;
+}
+
+static bool mips64_is_hilo_barrier(const MInst *ins) {
+    if (ins->is_call) return true;
+    switch ((unsigned)ins->op) {
+        case MI_RV32_MUL:   case MI_RV32_MULH:  case MI_RV32_MULHU: case MI_T2_MUL_WIDE:
+        case MI_RV32_DIV:   case MI_RV32_DIVU:  case MI_RV32_REM:   case MI_RV32_REMU:
+        case MI_RV32_BCC:   case MI_T2_BCI:     case MI_T2_FBC:
+        case MI_RV32_J:     case MI_RV32_RET:   case MI_RV32_UNIMP:
+        case MI_RV32_CALL:  case MI_RV32_CALL_IND:
+        case MI_RV32_SWITCH_TBL: case MI_RV32_FENCE:
+        case MI_RV32_ATOMIC_RMW: case MI_RV32_ATOMIC_CAS:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void mips64_opt_divrem_hilo(MFunc *mf) {
+    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+        MBlock *blk = &mf->blocks.data[b];
+        /* Compact MI_NOPs left by pir_mir_post_ra_opt so asm delay-slot analysis sees tight blocks. */
+        uint32_t wpos = 0u;
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            if (blk->insts.data[j].op != MI_NOP) blk->insts.data[wpos++] = blk->insts.data[j];
+        }
+        blk->insts.len = wpos;
+
+        /* Reuse already-computed HI/LO for same-width, same-operand DIV+REM / DIVU+REMU pairs. */
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            MInst *ins = &blk->insts.data[j];
+            if ((ins->op != MI_RV32_DIV && ins->op != MI_RV32_DIVU &&
+                 ins->op != MI_RV32_REM && ins->op != MI_RV32_REMU) ||
+                ins->aux_id != 0u || ins->op_count < 3u ||
+                ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_PREG) {
+                continue;
+            }
+            MPReg d0 = ins->ops[0].u.preg;
+            MPReg s1 = ins->ops[1].u.preg;
+            MPReg s2 = ins->ops[2].u.preg;
+            uint64_t src_mask = mips64_preg_bit(s1) | mips64_preg_bit(s2);
+            if ((mips64_preg_bit(d0) & src_mask) != 0u) continue;
+            MOpcode pair_op = (ins->op == MI_RV32_DIV)  ? MI_RV32_REM
+                            : (ins->op == MI_RV32_DIVU) ? MI_RV32_REMU
+                            : (ins->op == MI_RV32_REM)  ? MI_RV32_DIV : MI_RV32_DIVU;
+            for (uint32_t k = j + 1u; k < blk->insts.len; ++k) {
+                MInst *ni = &blk->insts.data[k];
+                if (ni->op == pair_op && ni->aux_id == 0u && ni->width == ins->width &&
+                    ni->op_count >= 3u &&
+                    ni->ops[1].kind == MOP_PREG && ni->ops[1].u.preg == s1 &&
+                    ni->ops[2].kind == MOP_PREG && ni->ops[2].u.preg == s2) {
+                    ni->aux_id = 1u; /* Reuse HI/LO already in accumulator! */
+                    break;
+                }
+                if (mips64_is_hilo_barrier(ni)) break;
+                if ((mips64_inst_wr_mask(ni) & src_mask) != 0u) break;
+            }
+        }
+    }
+}
+
 bool pir_mips64_frame_lower(MFunc *mf, PirDiag *diag) {
     (void)diag;
     if (mf->blocks.len == 0u) return true;
@@ -276,5 +394,8 @@ bool pir_mips64_frame_lower(MFunc *mf, PirDiag *diag) {
         PIR_VEC_FREE(&blk->insts);
         blk->insts = out;
     }
+
+    pir_mir_post_ra_opt(mf, &MIPS64_POST_RA_OPS);
+    mips64_opt_divrem_hilo(mf);
     return true;
 }

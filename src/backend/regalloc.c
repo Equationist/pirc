@@ -340,12 +340,19 @@ static const MPReg MIPS64_FP_REGS[] = {
 #define NUM_MIPS64_FP_REGS ((uint32_t)(sizeof(MIPS64_FP_REGS) / sizeof(MIPS64_FP_REGS[0])))
 
 static const MPReg S390_GP_REGS[] = {
-    /* Caller-saved first: %r2..%r5; callee-saved: %r6..%r9
-     * (%r0,%r1=asm tmps, %r10=GP2, %r11=FP, %r12=GP1, %r13=GP0, %r14=LR, %r15=SP) */
+    /* Caller-saved first: %r2..%r5; callee-saved: %r6..%r10
+     * (%r0,%r1=asm tmps, %r11=FP when needed, %r12=GP1, %r13=GP0, %r14=LR, %r15=SP) */
     S390_R2, S390_R3, S390_R4, S390_R5,
-    S390_R6, S390_GP(7u), S390_GP(8u), S390_GP(9u)
+    S390_R6, S390_GP(7u), S390_GP(8u), S390_GP(9u), S390_R10
 };
 #define NUM_S390_GP_REGS ((uint32_t)(sizeof(S390_GP_REGS) / sizeof(S390_GP_REGS[0])))
+
+static const MPReg S390_GP_REGS_NOFP[] = {
+    /* When !has_alloca_dyn && !is_variadic, %r11 (FP) is also free for GP allocation (10 GP regs). */
+    S390_R2, S390_R3, S390_R4, S390_R5,
+    S390_R6, S390_GP(7u), S390_GP(8u), S390_GP(9u), S390_R10, S390_FP_REG
+};
+#define NUM_S390_GP_REGS_NOFP ((uint32_t)(sizeof(S390_GP_REGS_NOFP) / sizeof(S390_GP_REGS_NOFP[0])))
 
 static const MPReg S390_FP_REGS[] = {
     /* Caller-saved first: %f0..%f7; callee-saved: %f8..%f12 (%f13..%f15 scratches) */
@@ -633,7 +640,20 @@ static const ArchRegDesc DESC_S390X = {
     REG_RANGE(S390_FP(8), S390_FP(15)),
     REG_RANGE(S390_R0, S390_R5) | REG_BIT(S390_LR) | REG_RANGE(S390_FP(0), S390_FP(7)),
     REG_RANGE(0, 15) | REG_RANGE(32, 47),
-    { S390_SCRATCH_GP0, S390_SCRATCH_GP1, S390_SCRATCH_GP2 }, 3u,
+    { S390_SCRATCH_GP0, S390_SCRATCH_GP1, MREG_NONE }, 2u,
+    { S390_SCRATCH_FP0, S390_SCRATCH_FP1, S390_SCRATCH_FP2 },
+    S390_SCRATCH_GP1, S390_SCRATCH_GP0, S390_SCRATCH_GP1, S390_SCRATCH_FP2, S390_SCRATCH_FP1,
+    IMM_LOAD_OP_SEXT32_64, MI_T2_LI, FP_IMM_DIRECT, MI_T2_LOAD_IMM_FP, MI_NOP,
+    4u, 0u, 8u
+};
+
+static const ArchRegDesc DESC_S390X_NOFP = {
+    S390_GP_REGS_NOFP, NUM_S390_GP_REGS_NOFP, S390_FP_REGS, NUM_S390_FP_REGS,
+    REG_RANGE(S390_GP(6), S390_GP(13)),
+    REG_RANGE(S390_FP(8), S390_FP(15)),
+    REG_RANGE(S390_R0, S390_R5) | REG_BIT(S390_LR) | REG_RANGE(S390_FP(0), S390_FP(7)),
+    REG_RANGE(0, 15) | REG_RANGE(32, 47),
+    { S390_SCRATCH_GP0, S390_SCRATCH_GP1, MREG_NONE }, 2u,
     { S390_SCRATCH_FP0, S390_SCRATCH_FP1, S390_SCRATCH_FP2 },
     S390_SCRATCH_GP1, S390_SCRATCH_GP0, S390_SCRATCH_GP1, S390_SCRATCH_FP2, S390_SCRATCH_FP1,
     IMM_LOAD_OP_SEXT32_64, MI_T2_LI, FP_IMM_DIRECT, MI_T2_LOAD_IMM_FP, MI_NOP,
@@ -719,7 +739,8 @@ static const ArchRegDesc DESC_I8051 = {
     2u, 2u, 0u
 };
 
-static const ArchRegDesc *get_arch_reg_desc(const PirTargetSpec *target) {
+static const ArchRegDesc *get_arch_reg_desc(const MFunc *mf) {
+    const PirTargetSpec *target = mf ? mf->target : NULL;
     if (!target) return &DESC_ARM64;
     switch (target->arch) {
         case PIR_ARCH_ARM64:       return &DESC_ARM64;
@@ -737,7 +758,7 @@ static const ArchRegDesc *get_arch_reg_desc(const PirTargetSpec *target) {
         case PIR_ARCH_SPARC64:     return &DESC_SPARC64;
         case PIR_ARCH_MIPS32:      return &DESC_MIPS32;
         case PIR_ARCH_MIPS64:      return &DESC_MIPS64;
-        case PIR_ARCH_S390X:       return &DESC_S390X;
+        case PIR_ARCH_S390X:       return (mf && !mf->has_alloca_dyn && !mf->is_variadic) ? &DESC_S390X_NOFP : &DESC_S390X;
         case PIR_ARCH_THUMB2:      return &DESC_THUMB2;
         case PIR_ARCH_ARM32:       return &DESC_ARM32;
         case PIR_ARCH_THUMB1:      return &DESC_THUMB1;
@@ -1209,7 +1230,7 @@ static void compute_intervals(const MFunc *mf, const uint32_t *blk_weight,
 
             /* Call clobbers: target-specific caller-saved GP & FP registers at [pos, pos+1). */
             if (ins->is_call) {
-                const ArchRegDesc *desc = get_arch_reg_desc(mf->target);
+                const ArchRegDesc *desc = get_arch_reg_desc(mf);
                 iv_add_range(call_iv, pos, pos + 1u);
                 uint64_t cmask = desc->call_clobber_mask;
                 for (uint32_t p = 0u; cmask != 0u; ++p, cmask >>= 1u) {
@@ -1378,7 +1399,7 @@ static uint64_t iv_spill_score(const LiveInterval *iv) {
 static void run_linear_scan_class(MFunc *mf, MRegClass rc, const uint32_t *blk_weight,
                                   LiveInterval *v_ivs,
                                   const LiveInterval *fixed_ivs, const LiveInterval *call_iv) {
-    const ArchRegDesc *desc = get_arch_reg_desc(mf->target);
+    const ArchRegDesc *desc = get_arch_reg_desc(mf);
     const MPReg *pool = NULL;
     uint32_t pool_len = 0u;
     get_reg_pool(mf, desc, rc, &pool, &pool_len);
@@ -1969,9 +1990,12 @@ static void t2_reload_vreg_to(MInstVec *out, const MFunc *mf,
 static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
                                   const uint8_t *remat_ok, const MInst *remat_inst,
                                   const MInst *ins, MInstVec *out, uint32_t *tmp_slot_io) {
-    if (!mf->target || mf->target->arch != PIR_ARCH_THUMB2 || desc->gp_scratch_count != 2u) {
+    if (!mf->target ||
+        (mf->target->arch != PIR_ARCH_THUMB2 && mf->target->arch != PIR_ARCH_S390X) ||
+        desc->gp_scratch_count != 2u) {
         return false;
     }
+    uint8_t ptr_w = (mf->target->ptr_bytes == 8u) ? 8u : 4u;
     MPReg s0 = desc->gp_scratch[0];
     MPReg s1 = desc->gp_scratch[1];
     uint32_t loc = ins->loc_idx;
@@ -1988,17 +2012,27 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
             mf->vregs.data[v_idx].assigned_preg != MREG_NONE) {
             return false;
         }
+        if (is_callee_saved_gp(desc, s0)) mf->used_callee_gp_mask |= (1u << mreg_num(s0));
         if (is_callee_saved_gp(desc, s1)) mf->used_callee_gp_mask |= (1u << mreg_num(s1));
         t2_reload_vreg_to(out, mf, remat_ok, remat_inst, v_base, s0, loc);
         t2_reload_vreg_to(out, mf, remat_ok, remat_inst, v_idx,  s1, loc);
-        MInst add = minst_make_3(MI_T2_ADD, 4u, loc,
-            mop_preg_def(s0), mop_preg_use(s0), mop_preg_use(s1));
         uint32_t sh = (uint32_t)ins->ops[3].u.imm;
-        if (sh > 0u) {
-            add.aux_id    = 1u; /* lsl */
-            add.aux_width = (uint8_t)sh;
+        if (mf->target->arch == PIR_ARCH_S390X) {
+            if (sh > 0u) {
+                PIR_VEC_PUSH(out, minst_make_3(MI_T2_SHLI, ptr_w, loc,
+                    mop_preg_def(s1), mop_preg_use(s1), mop_imm((int64_t)sh)));
+            }
+            PIR_VEC_PUSH(out, minst_make_3(MI_T2_ADD, ptr_w, loc,
+                mop_preg_def(s0), mop_preg_use(s0), mop_preg_use(s1)));
+        } else {
+            MInst add = minst_make_3(MI_T2_ADD, ptr_w, loc,
+                mop_preg_def(s0), mop_preg_use(s0), mop_preg_use(s1));
+            if (sh > 0u) {
+                add.aux_id    = 1u; /* lsl */
+                add.aux_width = (uint8_t)sh;
+            }
+            PIR_VEC_PUSH(out, add);
         }
-        PIR_VEC_PUSH(out, add);
         t2_reload_vreg_to(out, mf, remat_ok, remat_inst, v_src, s1, loc);
         PIR_VEC_PUSH(out, minst_make_3(MI_T2_ST, ins->width, loc,
             mop_preg_use(s1), mop_preg_use(s0), mop_imm(0)));
@@ -2057,32 +2091,33 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
             mf->vregs.data[v_fv].assigned_preg != MREG_NONE) {
             return false;
         }
+        if (is_callee_saved_gp(desc, s0)) mf->used_callee_gp_mask |= (1u << mreg_num(s0));
         if (is_callee_saved_gp(desc, s1)) mf->used_callee_gp_mask |= (1u << mreg_num(s1));
         MPReg dp = mf->vregs.data[v_dst].assigned_preg;
         if (dp != MREG_NONE) {
             t2_reload_vreg_to(out, mf, remat_ok, remat_inst, v_fv,   dp, loc);
             t2_reload_vreg_to(out, mf, remat_ok, remat_inst, v_cond, s0, loc);
             t2_reload_vreg_to(out, mf, remat_ok, remat_inst, v_tv,   s1, loc);
-            PIR_VEC_PUSH(out, minst_make_4(MI_T2_SELECT, 4u, loc,
+            PIR_VEC_PUSH(out, minst_make_4(MI_T2_SELECT, ptr_w, loc,
                 mop_preg_def(dp), mop_preg_use(s0), mop_preg_use(s1), mop_preg_use(dp)));
         } else {
             uint32_t dslot = (uint32_t)mf->vregs.data[v_dst].spill_slot;
             uint8_t dsz    = mf->vregs.data[v_dst].byte_size;
             t2_reload_vreg_to(out, mf, remat_ok, remat_inst, v_cond, s0, loc);
-            PIR_VEC_PUSH(out, minst_make_4(MI_T2_CMPI_SET, 4u, loc,
+            PIR_VEC_PUSH(out, minst_make_4(MI_T2_CMPI_SET, ptr_w, loc,
                 mop_preg_def(s0), mop_preg_use(s0), mop_imm(0), mop_cond(MCOND_NE)));
-            PIR_VEC_PUSH(out, minst_make_2(MI_T2_NEG, 4u, loc, mop_preg_def(s0), mop_preg_use(s0)));
+            PIR_VEC_PUSH(out, minst_make_2(MI_T2_NEG, ptr_w, loc, mop_preg_def(s0), mop_preg_use(s0)));
             t2_reload_vreg_to(out, mf, remat_ok, remat_inst, v_tv, s1, loc);
-            PIR_VEC_PUSH(out, minst_make_3(MI_T2_AND, 4u, loc,
+            PIR_VEC_PUSH(out, minst_make_3(MI_T2_AND, ptr_w, loc,
                 mop_preg_def(s1), mop_preg_use(s1), mop_preg_use(s0)));
             PIR_VEC_PUSH(out, minst_make_2(MI_STORE_SLOT, dsz, loc, mop_preg_use(s1), mop_slot(dslot)));
-            PIR_VEC_PUSH(out, minst_make_3(MI_T2_XORI, 4u, loc,
+            PIR_VEC_PUSH(out, minst_make_3(MI_T2_XORI, ptr_w, loc,
                 mop_preg_def(s0), mop_preg_use(s0), mop_imm(-1)));
             t2_reload_vreg_to(out, mf, remat_ok, remat_inst, v_fv, s1, loc);
-            PIR_VEC_PUSH(out, minst_make_3(MI_T2_AND, 4u, loc,
+            PIR_VEC_PUSH(out, minst_make_3(MI_T2_AND, ptr_w, loc,
                 mop_preg_def(s0), mop_preg_use(s1), mop_preg_use(s0)));
             PIR_VEC_PUSH(out, minst_make_2(MI_LOAD_SLOT, dsz, loc, mop_preg_def(s1), mop_slot(dslot)));
-            PIR_VEC_PUSH(out, minst_make_3(MI_T2_OR, 4u, loc,
+            PIR_VEC_PUSH(out, minst_make_3(MI_T2_OR, ptr_w, loc,
                 mop_preg_def(s0), mop_preg_use(s0), mop_preg_use(s1)));
             PIR_VEC_PUSH(out, minst_make_2(MI_STORE_SLOT, dsz, loc, mop_preg_use(s0), mop_slot(dslot)));
         }
@@ -3011,7 +3046,7 @@ static bool verify_mir_common(const MFunc *mf, bool post_ra, PirDiag *diag) {
                         }
                         break;
                     case MOP_PREG: {
-                        const ArchRegDesc *vdesc = get_arch_reg_desc(mf->target);
+                        const ArchRegDesc *vdesc = get_arch_reg_desc(mf);
                         if (op->u.preg >= 64u || (vdesc->valid_preg_mask & REG_BIT(op->u.preg)) == 0u) {
                             pir_diag_error(diag, 0u, 0u, "MIR verifier: preg %u out of range", (unsigned)op->u.preg);
                             return false;
@@ -3229,7 +3264,7 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
 
     /* Commit assignments & allocate spill slots (color non-overlapping spill intervals on
      * AVR/MSP430 when setjmp is absent so hot stack frames fit in AVR Y+0..63 ldd/std range). */
-    const ArchRegDesc *desc = get_arch_reg_desc(mf->target);
+    const ArchRegDesc *desc = get_arch_reg_desc(mf);
     bool reuse_spill_slots = (ra_arch == PIR_ARCH_AVR || ra_arch == PIR_ARCH_MSP430);
     if (reuse_spill_slots) {
         for (uint32_t b = 0u; b < mf->blocks.len && reuse_spill_slots; ++b) {

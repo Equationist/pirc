@@ -138,6 +138,12 @@ static void enc_li64(Ppc64EncCtx *ctx, uint32_t rd, int64_t v) {
     uint32_t w2 = (uint32_t)((u >> 32u) & 0xFFFFu);
     uint32_t w1 = (uint32_t)((u >> 16u) & 0xFFFFu);
     uint32_t w0 = (uint32_t)(u & 0xFFFFu);
+    if (w3 == 0 && w2 == 0) {
+        emit32(ctx, ppc_d(14u, rd, 0u, 0)); /* li rd, 0 */
+        if (w1 != 0u) emit32(ctx, ppc_d(25u, rd, rd, (int32_t)w1)); /* oris */
+        if (w0 != 0u) emit32(ctx, ppc_d(24u, rd, rd, (int32_t)w0)); /* ori */
+        return;
+    }
     if (w3 == 0 && w2 < 32768u) {
         emit32(ctx, ppc_d(14u, rd, 0u, (int32_t)w2));
     } else if (w3 == -1 && w2 >= 32768u) {
@@ -241,43 +247,76 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_PPC_LD: {
             uint32_t rd = gp_num(ins->ops[0].u.preg);
-            uint32_t rb = gp_num(ins->ops[1].u.preg);
+            uint32_t ra = gp_num(ins->ops[1].u.preg);
+            if (ins->ops[2].kind == MOP_PREG) {
+                uint32_t rb = gp_num(ins->ops[2].u.preg);
+                if (ins->width == 1u) {
+                    emit32(ctx, ppc_x(31u, rd, ra, rb, 87u, 0u)); /* lbzx */
+                    if (ins->is_signed) emit32(ctx, ppc_x(31u, rd, rd, 0u, 954u, 0u)); /* extsb */
+                } else if (ins->width == 2u) {
+                    emit32(ctx, ppc_x(31u, rd, ra, rb, ins->is_signed ? 343u : 279u, 0u)); /* lhax / lhzx */
+                } else if (ins->width == 4u) {
+                    emit32(ctx, ppc_x(31u, rd, ra, rb, ins->is_signed ? 341u : 23u, 0u)); /* lwax / lwzx */
+                } else {
+                    emit32(ctx, ppc_x(31u, rd, ra, rb, 21u, 0u)); /* ldx */
+                }
+                return true;
+            }
             int32_t  d  = (int32_t)ins->ops[2].u.imm;
             if (ins->width == 1u) {
-                emit32(ctx, ppc_d(34u, rd, rb, d)); /* lbz */
+                emit32(ctx, ppc_d(34u, rd, ra, d)); /* lbz */
                 if (ins->is_signed) emit32(ctx, ppc_x(31u, rd, rd, 0u, 954u, 0u)); /* extsb */
             } else if (ins->width == 2u) {
-                emit32(ctx, ppc_d(ins->is_signed ? 42u : 40u, rd, rb, d)); /* lha / lhz */
+                emit32(ctx, ppc_d(ins->is_signed ? 42u : 40u, rd, ra, d)); /* lha / lhz */
             } else if (ins->width == 4u) {
                 if (ins->is_signed && (d & 3) == 0) {
-                    emit32(ctx, ppc_ds(58u, rd, rb, d, 2u)); /* lwa */
+                    emit32(ctx, ppc_ds(58u, rd, ra, d, 2u)); /* lwa */
                 } else {
-                    emit32(ctx, ppc_d(32u, rd, rb, d)); /* lwz */
+                    emit32(ctx, ppc_d(32u, rd, ra, d)); /* lwz */
                     if (ins->is_signed) emit32(ctx, ppc_x(31u, rd, rd, 0u, 986u, 0u)); /* extsw */
                 }
             } else {
-                emit32(ctx, ppc_ds(58u, rd, rb, d, 0u)); /* ld */
+                emit32(ctx, ppc_ds(58u, rd, ra, d, 0u)); /* ld */
             }
             return true;
         }
 
         case MI_PPC_ST: {
             uint32_t rs = gp_num(ins->ops[0].u.preg);
-            uint32_t rb = gp_num(ins->ops[1].u.preg);
+            uint32_t ra = gp_num(ins->ops[1].u.preg);
+            if (ins->ops[2].kind == MOP_PREG) {
+                uint32_t rb = gp_num(ins->ops[2].u.preg);
+                uint32_t xo = (ins->width == 1u) ? 215u /* stbx */
+                            : (ins->width == 2u) ? 407u /* sthx */
+                            : (ins->width == 4u) ? 151u /* stwx */
+                                                 : 149u /* stdx */;
+                emit32(ctx, ppc_x(31u, rs, ra, rb, xo, 0u));
+                return true;
+            }
             int32_t  d  = (int32_t)ins->ops[2].u.imm;
-            if (ins->width == 1u)      emit32(ctx, ppc_d(38u, rs, rb, d)); /* stb */
-            else if (ins->width == 2u) emit32(ctx, ppc_d(44u, rs, rb, d)); /* sth */
-            else if (ins->width == 4u) emit32(ctx, ppc_d(36u, rs, rb, d)); /* stw */
-            else                       emit32(ctx, ppc_ds(62u, rs, rb, d, 0u)); /* std */
+            if (ins->width == 1u)      emit32(ctx, ppc_d(38u, rs, ra, d)); /* stb */
+            else if (ins->width == 2u) emit32(ctx, ppc_d(44u, rs, ra, d)); /* sth */
+            else if (ins->width == 4u) emit32(ctx, ppc_d(36u, rs, ra, d)); /* stw */
+            else                       emit32(ctx, ppc_ds(62u, rs, ra, d, 0u)); /* std */
             return true;
         }
 
         case MI_PPC_FLD:
+            if (ins->ops[2].kind == MOP_PREG) {
+                emit32(ctx, ppc_x(31u, fp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg),
+                                  gp_num(ins->ops[2].u.preg), ins->width == 4u ? 535u : 599u, 0u));
+                return true;
+            }
             emit32(ctx, ppc_d(ins->width == 4u ? 48u : 50u, fp_num(ins->ops[0].u.preg),
                               gp_num(ins->ops[1].u.preg), (int32_t)ins->ops[2].u.imm));
             return true;
 
         case MI_PPC_FST:
+            if (ins->ops[2].kind == MOP_PREG) {
+                emit32(ctx, ppc_x(31u, fp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg),
+                                  gp_num(ins->ops[2].u.preg), ins->width == 4u ? 663u : 727u, 0u));
+                return true;
+            }
             emit32(ctx, ppc_d(ins->width == 4u ? 52u : 54u, fp_num(ins->ops[0].u.preg),
                               gp_num(ins->ops[1].u.preg), (int32_t)ins->ops[2].u.imm));
             return true;
@@ -323,8 +362,14 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_PPC_SRWI: {
             uint32_t sh = (uint32_t)ins->ops[2].u.imm;
             uint32_t ra = gp_num(ins->ops[0].u.preg), rs = gp_num(ins->ops[1].u.preg);
-            if (ins->width == 8u) emit32(ctx, ppc_md(rs, ra, (64u - (sh & 63u)) & 63u, sh & 63u, 0u));
-            else                  emit32(ctx, ppc_m(21u, rs, ra, (32u - (sh & 31u)) & 31u, sh & 31u, 31u));
+            if (ins->aux_id == 1u) {
+                if (ins->width == 8u) emit32(ctx, ppc_md(rs, ra, sh & 63u, 0u, 0u)); /* rldicl ra, rs, sh, 0 */
+                else                  emit32(ctx, ppc_m(21u, rs, ra, sh & 31u, 0u, 31u)); /* rlwinm ra, rs, sh, 0, 31 */
+            } else if (ins->width == 8u) {
+                emit32(ctx, ppc_md(rs, ra, (64u - (sh & 63u)) & 63u, sh & 63u, 0u));
+            } else {
+                emit32(ctx, ppc_m(21u, rs, ra, (32u - (sh & 31u)) & 31u, sh & 31u, 31u));
+            }
             return true;
         }
         case MI_PPC_SRAWI: {
@@ -685,6 +730,22 @@ static bool ppc64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
     uint32_t *blk_redir = NULL;
     bool     *blk_skip  = NULL;
     pir_asm_build_blk_redir(mf, MI_PPC_B, &blk_redir, &blk_skip);
+    for (uint32_t b = 0u; b + 1u < mf->blocks.len; ++b) {
+        if (blk_skip && blk_skip[b]) continue;
+        const MBlock *blk = &mf->blocks.data[b];
+        MOpcode last_op = MI_NOP;
+        for (uint32_t j = blk->insts.len; j > 0u; --j) {
+            if (blk->insts.data[j - 1u].op != MI_NOP) {
+                last_op = blk->insts.data[j - 1u].op;
+                break;
+            }
+        }
+        bool ends_uncond = (last_op == MI_PPC_B || last_op == MI_PPC_RET ||
+                            last_op == MI_PPC_TRAP || last_op == MI_PPC_SWITCH_TBL);
+        if (!ends_uncond && blk_skip && blk_skip[b + 1u]) {
+            blk_skip[b + 1u] = false;
+        }
+    }
     ctx->blk_redir = blk_redir;
 
     pir_obj_sec_align(ctx->obj, ctx->cur_sec, 16u);

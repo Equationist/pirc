@@ -42,12 +42,13 @@ typedef struct {
     bool                 ok;
 
     /* O(N) fusion & value-use metadata */
+    PirIselIntAnalysis ia;
     PirInstId *val_def_inst;
     uint32_t  *val_def_blk;
     uint32_t  *val_uses;
     uint8_t   *inst_fused;
     uint8_t   *is_fusion_root;
-    uint8_t   *load_signed_ext;
+    PirInstId *div_for_rem;
 } Sparc64ISelCtx;
 
 static bool sp64_fits_simm13(int64_t v) {
@@ -196,67 +197,54 @@ static MVReg mat_op(Sparc64ISelCtx *c, const PirOperand *op, uint32_t loc) {
     return new_gp(c);
 }
 
-static bool sp64_is_already_zext_subword(const Sparc64ISelCtx *c, const PirOperand *op, uint8_t w) {
-    if (w != 1u && w != 2u && w != 4u) return false;
-    uint64_t mask = (w == 1u) ? UINT64_C(0xFF)
-                  : (w == 2u) ? UINT64_C(0xFFFF) : UINT64_C(0xFFFFFFFF);
-    if (op->kind == PIR_OPER_IMM_INT) {
-        return pir_isel_eval_imm_u64(op) <= mask;
-    }
-    if (op->kind != PIR_OPER_VAL || !c->val_def_inst) return false;
-    PirInstId diid = c->val_def_inst[op->u.val];
-    if (diid == PIR_INVALID_ID) return false;
-    const PirInst *d = &c->fn->insts.data[diid];
-    switch ((unsigned)d->op) {
-        case PIR_OP_LOAD:
-            return !pir_isel_is_fp_type(d->ty) && sp64_val_width(d->ty) <= w && !c->load_signed_ext[diid];
-        case PIR_OP_ATOMIC_LOAD:
-            return sp64_val_width(d->ty) <= w;
-        case PIR_OP_CMP_EQ:   case PIR_OP_CMP_NE:
-        case PIR_OP_CMP_LT_S: case PIR_OP_CMP_LE_S: case PIR_OP_CMP_GT_S: case PIR_OP_CMP_GE_S:
-        case PIR_OP_CMP_LT_U: case PIR_OP_CMP_LE_U: case PIR_OP_CMP_GT_U: case PIR_OP_CMP_GE_U:
-        case PIR_OP_FCMP_OEQ: case PIR_OP_FCMP_ONE:
-        case PIR_OP_FCMP_OLT: case PIR_OP_FCMP_OLE: case PIR_OP_FCMP_OGT: case PIR_OP_FCMP_OGE:
-        case PIR_OP_FCMP_UEQ: case PIR_OP_FCMP_UNE:
-        case PIR_OP_FCMP_ULT: case PIR_OP_FCMP_ULE: case PIR_OP_FCMP_UGT: case PIR_OP_FCMP_UGE:
-            return true;
-        case PIR_OP_ZEXT:
-            return sp64_val_width(d->operands[0].type) <= w;
-        case PIR_OP_TRUNC:
-            return sp64_val_width(d->ty) <= w;
-        case PIR_OP_AND:
-            if (d->operands[1].kind == PIR_OPER_IMM_INT &&
-                pir_isel_eval_imm_u64(&d->operands[1]) <= mask) {
-                return true;
-            }
-            if (d->operands[0].kind == PIR_OPER_IMM_INT &&
-                pir_isel_eval_imm_u64(&d->operands[0]) <= mask) {
-                return true;
-            }
-            return false;
-        case PIR_OP_CONST:
-            return d->operands[0].kind == PIR_OPER_IMM_INT &&
-                   pir_isel_eval_imm_u64(&d->operands[0]) <= mask;
-        default:
-            return false;
-    }
+static PirValueId sp64_canon_val(const Sparc64ISelCtx *c, PirValueId v) {
+    return (c->ia.val_alias && v < c->ia.nv) ? c->ia.val_alias[v] : v;
 }
 
-static bool sp64_is_already_sext_subword(const Sparc64ISelCtx *c, const PirOperand *op, uint8_t w) {
-    if (w != 1u && w != 2u && w != 4u) return false;
-    if (op->kind != PIR_OPER_VAL || !c->val_def_inst) return false;
-    PirInstId diid = c->val_def_inst[op->u.val];
-    if (diid == PIR_INVALID_ID) return false;
-    const PirInst *d = &c->fn->insts.data[diid];
-    return d->op == PIR_OP_LOAD && !pir_isel_is_fp_type(d->ty) &&
-           c->load_signed_ext[diid] != 0u && sp64_val_width(d->ty) == w;
+static bool sp64_same_int_op(const Sparc64ISelCtx *c, const PirOperand *a, const PirOperand *b) {
+    if (a->kind != b->kind) return false;
+    if (a->kind == PIR_OPER_VAL) {
+        return sp64_canon_val(c, a->u.val) == sp64_canon_val(c, b->u.val);
+    }
+    if (a->kind == PIR_OPER_IMM_INT) {
+        return pir_isel_eval_imm_u64(a) == pir_isel_eval_imm_u64(b);
+    }
+    return false;
+}
+
+static bool sp64_op_has_zext(const Sparc64ISelCtx *c, const PirOperand *op, uint8_t w) {
+    if (w >= 8u) return true;
+    if (op->kind == PIR_OPER_IMM_INT) {
+        uint64_t mask = (w == 1u) ? UINT64_C(0xFF)
+                      : (w == 2u) ? UINT64_C(0xFFFF) : UINT64_C(0xFFFFFFFF);
+        return pir_isel_eval_imm_u64(op) <= mask;
+    }
+    if (op->kind == PIR_OPER_VAL && c->ia.props && op->u.val < c->ia.nv) {
+        PirValueId cv = sp64_canon_val(c, op->u.val);
+        if (pir_vprop_has_zext(c->ia.props[cv], w)) return true;
+    }
+    return false;
+}
+
+static bool sp64_op_has_sext(const Sparc64ISelCtx *c, const PirOperand *op, uint8_t w) {
+    if (w >= 8u) return true;
+    if (op->kind == PIR_OPER_IMM_INT) {
+        int64_t sv = (int64_t)pir_isel_eval_imm_u64(op);
+        if (w == 1u) return sv >= INT8_MIN  && sv <= INT8_MAX;
+        if (w == 2u) return sv >= INT16_MIN && sv <= INT16_MAX;
+        if (w == 4u) return sv >= INT32_MIN && sv <= INT32_MAX;
+        return true;
+    }
+    if (op->kind == PIR_OPER_VAL && c->ia.props && op->u.val < c->ia.nv) {
+        PirValueId cv = sp64_canon_val(c, op->u.val);
+        if (pir_vprop_has_sext(c->ia.props[cv], w)) return true;
+    }
+    return false;
 }
 
 static bool sp64_op_needs_ext(const Sparc64ISelCtx *c, const PirOperand *op, uint8_t w, bool is_signed) {
     if (w >= 8u || op->kind == PIR_OPER_IMM_INT) return false;
-    if (!is_signed && sp64_is_already_zext_subword(c, op, w)) return false;
-    if (is_signed && sp64_is_already_sext_subword(c, op, w)) return false;
-    return true;
+    return is_signed ? !sp64_op_has_sext(c, op, w) : !sp64_op_has_zext(c, op, w);
 }
 
 static MVReg mat_ext(Sparc64ISelCtx *c, const PirOperand *op, uint8_t w, bool is_signed, uint32_t loc) {
@@ -265,10 +253,7 @@ static MVReg mat_ext(Sparc64ISelCtx *c, const PirOperand *op, uint8_t w, bool is
         emit_li(c, r, (uint64_t)sp64_ext_imm64(op, w, is_signed), loc);
         return r;
     }
-    if (w < 8u && !is_signed && sp64_is_already_zext_subword(c, op, w)) {
-        return mat_op(c, op, loc);
-    }
-    if (w < 8u && is_signed && sp64_is_already_sext_subword(c, op, w)) {
+    if (w < 8u && (is_signed ? sp64_op_has_sext(c, op, w) : sp64_op_has_zext(c, op, w))) {
         return mat_op(c, op, loc);
     }
     MVReg v = mat_op(c, op, loc);
@@ -330,7 +315,7 @@ static bool sp64_can_fuse_cmp_select(const Sparc64ISelCtx *c, const PirInst *sel
             distinct++;
             continue;
         }
-        PirValueId v = gp_ops[k]->u.val;
+        PirValueId v = sp64_canon_val(c, gp_ops[k]->u.val);
         bool dup = false;
         for (uint32_t m = 0u; m < nseen; ++m) {
             if (seen[m] == v) { dup = true; break; }
@@ -354,20 +339,27 @@ static void sp64_analyze_fusion(Sparc64ISelCtx *c) {
     c->val_uses        = (uint32_t *)calloc((size_t)nv + 1u, sizeof(uint32_t));
     c->inst_fused      = (uint8_t *)calloc((size_t)ni + 1u, sizeof(uint8_t));
     c->is_fusion_root  = (uint8_t *)calloc((size_t)ni + 1u, sizeof(uint8_t));
-    c->load_signed_ext = (uint8_t *)calloc((size_t)ni + 1u, sizeof(uint8_t));
+    c->div_for_rem     = (PirInstId *)malloc(((size_t)ni + 1u) * sizeof(PirInstId));
     uint32_t *ptr_folded = (uint32_t *)calloc((size_t)ni + 1u, sizeof(uint32_t));
     if (!c->val_def_inst || !c->val_def_blk || !c->val_uses ||
-        !c->inst_fused || !c->is_fusion_root || !c->load_signed_ext || !ptr_folded) abort();
+        !c->inst_fused || !c->is_fusion_root || !c->div_for_rem || !ptr_folded) abort();
 
+    if (c->ia.inst_fused && ni > 0u) {
+        memcpy(c->inst_fused, c->ia.inst_fused, (size_t)ni * sizeof(uint8_t));
+    }
     for (uint32_t v = 0u; v <= nv; ++v) {
         c->val_def_inst[v] = PIR_INVALID_ID;
         c->val_def_blk[v]  = UINT32_MAX;
+    }
+    for (uint32_t i = 0u; i <= ni; ++i) {
+        c->div_for_rem[i] = PIR_INVALID_ID;
     }
 
     for (uint32_t b = 0u; b < nb; ++b) {
         const PirBlock *blk = &fn->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             PirInstId iid = blk->insts.data[j];
+            if (c->inst_fused[iid]) continue;
             const PirInst *inst = &fn->insts.data[iid];
             for (uint32_t r = 0u; r < 2u; ++r) {
                 if (inst->results[r] != PIR_INVALID_ID && inst->results[r] < nv) {
@@ -377,7 +369,7 @@ static void sp64_analyze_fusion(Sparc64ISelCtx *c) {
             }
             for (uint32_t k = 0u; k < inst->operand_count; ++k) {
                 if (inst->operands[k].kind == PIR_OPER_VAL && inst->operands[k].u.val < nv) {
-                    c->val_uses[inst->operands[k].u.val]++;
+                    c->val_uses[sp64_canon_val(c, inst->operands[k].u.val)]++;
                 }
             }
             uint32_t nt = (inst->op == PIR_OP_BR) ? 2u
@@ -386,7 +378,7 @@ static void sp64_analyze_fusion(Sparc64ISelCtx *c) {
                 for (uint32_t a = 0u; a < inst->targets[t].arg_count; ++a) {
                     if (inst->targets[t].args[a].kind == PIR_OPER_VAL &&
                         inst->targets[t].args[a].u.val < nv) {
-                        c->val_uses[inst->targets[t].args[a].u.val]++;
+                        c->val_uses[sp64_canon_val(c, inst->targets[t].args[a].u.val)]++;
                     }
                 }
             }
@@ -394,40 +386,19 @@ static void sp64_analyze_fusion(Sparc64ISelCtx *c) {
                 const PirBranchTarget *bt = &inst->switch_cases[k].target;
                 for (uint32_t a = 0u; a < bt->arg_count; ++a) {
                     if (bt->args[a].kind == PIR_OPER_VAL && bt->args[a].u.val < nv) {
-                        c->val_uses[bt->args[a].u.val]++;
+                        c->val_uses[sp64_canon_val(c, bt->args[a].u.val)]++;
                     }
                 }
             }
         }
     }
 
-    /* Pass 2a: sext(aligned load i8/i16/i32) -> ldsb/ldsh/ldsw */
+    /* Pass 2b: mem address folding, cmp/fcmp+br, cmp+select, same-block div+rem CSE */
     for (uint32_t b = 0u; b < nb; ++b) {
         const PirBlock *blk = &fn->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             PirInstId iid = blk->insts.data[j];
-            const PirInst *inst = &fn->insts.data[iid];
-            if (inst->op == PIR_OP_SEXT && inst->operand_count == 1u &&
-                inst->operands[0].kind == PIR_OPER_VAL) {
-                PirValueId lv = inst->operands[0].u.val;
-                PirInstId liid = c->val_def_inst[lv];
-                if (liid != PIR_INVALID_ID && c->val_uses[lv] == 1u) {
-                    const PirInst *ld = &fn->insts.data[liid];
-                    uint8_t lw = sp64_val_width(ld->ty);
-                    if (ld->op == PIR_OP_LOAD && !pir_isel_is_fp_type(ld->ty) &&
-                        lw < 8u && !sp64_mem_is_unaligned(lw, ld->align)) {
-                        c->load_signed_ext[liid] = 1u;
-                    }
-                }
-            }
-        }
-    }
-
-    /* Pass 2b: mem address folding, cmp/fcmp+br, cmp+select */
-    for (uint32_t b = 0u; b < nb; ++b) {
-        const PirBlock *blk = &fn->blocks.data[b];
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            PirInstId iid = blk->insts.data[j];
+            if (c->inst_fused[iid]) continue;
             const PirInst *inst = &fn->insts.data[iid];
 
             if (inst->op == PIR_OP_LOAD || inst->op == PIR_OP_STORE) {
@@ -436,7 +407,7 @@ static void sp64_analyze_fusion(Sparc64ISelCtx *c) {
                 if (!sp64_mem_is_unaligned(mw, inst->align)) {
                     const PirOperand *pop = (inst->op == PIR_OP_LOAD) ? &inst->operands[0] : &inst->operands[1];
                     if (pop->kind == PIR_OPER_VAL) {
-                        PirValueId pv = pop->u.val;
+                        PirValueId pv = sp64_canon_val(c, pop->u.val);
                         PirInstId piid = c->val_def_inst[pv];
                         if (piid != PIR_INVALID_ID) {
                             const PirInst *pi = &fn->insts.data[piid];
@@ -456,7 +427,7 @@ static void sp64_analyze_fusion(Sparc64ISelCtx *c) {
             }
 
             if (inst->op == PIR_OP_BR && inst->operands[0].kind == PIR_OPER_VAL) {
-                PirValueId cv = inst->operands[0].u.val;
+                PirValueId cv = sp64_canon_val(c, inst->operands[0].u.val);
                 PirInstId ciid = c->val_def_inst[cv];
                 if (ciid != PIR_INVALID_ID && c->val_def_blk[cv] == b &&
                     c->val_uses[cv] == 1u && !c->inst_fused[ciid] && !c->is_fusion_root[ciid]) {
@@ -470,7 +441,7 @@ static void sp64_analyze_fusion(Sparc64ISelCtx *c) {
             }
 
             if (inst->op == PIR_OP_SELECT && inst->operands[0].kind == PIR_OPER_VAL) {
-                PirValueId cv = inst->operands[0].u.val;
+                PirValueId cv = sp64_canon_val(c, inst->operands[0].u.val);
                 PirInstId ciid = c->val_def_inst[cv];
                 if (ciid != PIR_INVALID_ID && c->val_def_blk[cv] == b &&
                     c->val_uses[cv] == 1u && !c->inst_fused[ciid] && !c->is_fusion_root[ciid]) {
@@ -481,11 +452,31 @@ static void sp64_analyze_fusion(Sparc64ISelCtx *c) {
                     }
                 }
             }
+
+            /* Same-block DIV + REM fusion: reuse quotient q (saves 2nd 28-cycle sdivx/udivx). */
+            if (inst->op == PIR_OP_REM_S || inst->op == PIR_OP_REM_U) {
+                PirOpcode want_div = (inst->op == PIR_OP_REM_S) ? PIR_OP_DIV_S : PIR_OP_DIV_U;
+                uint32_t start = (j > 32u) ? (j - 32u) : 0u;
+                for (uint32_t k = j; k > start; --k) {
+                    PirInstId diid = blk->insts.data[k - 1u];
+                    const PirInst *di = &fn->insts.data[diid];
+                    if (di->op == want_div && di->results[0] != PIR_INVALID_ID &&
+                        di->ty.kind == inst->ty.kind &&
+                        di->ty.u.scalar == inst->ty.u.scalar &&
+                        sp64_same_int_op(c, &di->operands[0], &inst->operands[0]) &&
+                        sp64_same_int_op(c, &di->operands[1], &inst->operands[1]) &&
+                        pir_isel_div_rem_flags_compat(inst->op == PIR_OP_REM_S, di->flags, inst->flags)) {
+                        c->div_for_rem[iid] = diid;
+                        break;
+                    }
+                }
+            }
         }
     }
 
     /* Pass 2c: suppress PTR_ADD & ALLOCA_PTR whose every use folded into LOAD/STORE. */
     for (uint32_t iid = 0u; iid < ni; ++iid) {
+        if (c->inst_fused[iid]) continue;
         const PirInst *inst = &fn->insts.data[iid];
         if (inst->op == PIR_OP_PTR_ADD && inst->results[0] != PIR_INVALID_ID &&
             c->val_uses[inst->results[0]] > 0u &&
@@ -493,7 +484,7 @@ static void sp64_analyze_fusion(Sparc64ISelCtx *c) {
             c->inst_fused[iid] = 1u;
             if (inst->operands[0].kind == PIR_OPER_VAL &&
                 inst->operands[1].kind == PIR_OPER_IMM_INT) {
-                PirValueId bv = inst->operands[0].u.val;
+                PirValueId bv = sp64_canon_val(c, inst->operands[0].u.val);
                 PirInstId biid = c->val_def_inst[bv];
                 if (biid != PIR_INVALID_ID && fn->insts.data[biid].op == PIR_OP_ALLOCA_PTR &&
                     c->alloca_slot && c->alloca_slot[bv] != UINT32_MAX) {
@@ -503,6 +494,7 @@ static void sp64_analyze_fusion(Sparc64ISelCtx *c) {
         }
     }
     for (uint32_t iid = 0u; iid < ni; ++iid) {
+        if (c->inst_fused[iid]) continue;
         const PirInst *inst = &fn->insts.data[iid];
         if (inst->op == PIR_OP_ALLOCA_PTR && inst->results[0] != PIR_INVALID_ID &&
             c->val_uses[inst->results[0]] > 0u &&
@@ -515,18 +507,19 @@ static void sp64_analyze_fusion(Sparc64ISelCtx *c) {
 }
 
 static void sp64_free_fusion(Sparc64ISelCtx *c) {
+    pir_isel_int_analysis_free(&c->ia);
     free(c->val_def_inst);
     free(c->val_def_blk);
     free(c->val_uses);
     free(c->inst_fused);
     free(c->is_fusion_root);
-    free(c->load_signed_ext);
-    c->val_def_inst    = NULL;
-    c->val_def_blk     = NULL;
-    c->val_uses        = NULL;
-    c->inst_fused      = NULL;
-    c->is_fusion_root  = NULL;
-    c->load_signed_ext = NULL;
+    free(c->div_for_rem);
+    c->val_def_inst   = NULL;
+    c->val_def_blk    = NULL;
+    c->val_uses       = NULL;
+    c->inst_fused     = NULL;
+    c->is_fusion_root = NULL;
+    c->div_for_rem    = NULL;
 }
 
 static MVReg mat_op_cb(void *ctx, const PirOperand *op, uint32_t loc) {
@@ -755,10 +748,12 @@ static void isel_call(Sparc64ISelCtx *c, const PirInst *inst, uint32_t loc) {
                 }
             } else if (!fp && aw < 8u) {
                 if (p0_slot >= 6u || (pd && (pd->attrs & (PIR_PATTR_SIGNEXT | PIR_PATTR_ZEROEXT)) != 0u)) {
-                    MVReg ev = new_gp(c);
                     bool sext = pd && ((pd->attrs & PIR_PATTR_SIGNEXT) != 0u);
-                    emit_ext(c, ev, v, aw, sext, loc);
-                    v = ev;
+                    if (!(sext ? sp64_op_has_sext(c, op, aw) : sp64_op_has_zext(c, op, aw))) {
+                        MVReg ev = new_gp(c);
+                        emit_ext(c, ev, v, aw, sext, loc);
+                        v = ev;
+                    }
                 }
             }
             arg_vregs[i] = v;
@@ -1060,11 +1055,12 @@ static void isel_inst(Sparc64ISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_LOAD: {
             MVReg dst = c->val_vreg[inst->results[0]];
             bool is_fp = pir_isel_is_fp_type(inst->ty);
-            bool is_s  = (!is_fp && c->load_signed_ext && c->load_signed_ext[iid] != 0u);
+            bool is_s  = (!is_fp && c->ia.load_signed_ext && iid < c->ia.ni &&
+                          c->ia.load_signed_ext[iid] != 0u);
             uint8_t al = (inst->align > 0u && inst->align < 255u) ? (uint8_t)inst->align : w;
             if (!sp64_mem_is_unaligned(w, inst->align) &&
                 inst->operands[0].kind == PIR_OPER_VAL && c->val_def_inst) {
-                PirValueId pv = inst->operands[0].u.val;
+                PirValueId pv = sp64_canon_val(c, inst->operands[0].u.val);
                 PirInstId piid = c->val_def_inst[pv];
                 if (piid != PIR_INVALID_ID) {
                     const PirInst *pi = &c->fn->insts.data[piid];
@@ -1080,7 +1076,7 @@ static void isel_inst(Sparc64ISelCtx *c, PirInstId iid, const PirInst *inst) {
                         pi->operands[1].kind == PIR_OPER_IMM_INT) {
                         int64_t imm = (int64_t)pir_isel_eval_imm_u64(&pi->operands[1]);
                         if (sp64_fits_simm13(imm)) {
-                            PirValueId bv = pi->operands[0].u.val;
+                            PirValueId bv = sp64_canon_val(c, pi->operands[0].u.val);
                             PirInstId biid = c->val_def_inst[bv];
                             if (biid != PIR_INVALID_ID &&
                                 c->fn->insts.data[biid].op == PIR_OP_ALLOCA_PTR &&
@@ -1130,7 +1126,7 @@ static void isel_inst(Sparc64ISelCtx *c, PirInstId iid, const PirInst *inst) {
 
             if (!sp64_mem_is_unaligned(sw, inst->align) &&
                 inst->operands[1].kind == PIR_OPER_VAL && c->val_def_inst) {
-                PirValueId pv = inst->operands[1].u.val;
+                PirValueId pv = sp64_canon_val(c, inst->operands[1].u.val);
                 PirInstId piid = c->val_def_inst[pv];
                 if (piid != PIR_INVALID_ID) {
                     const PirInst *pi = &c->fn->insts.data[piid];
@@ -1144,7 +1140,7 @@ static void isel_inst(Sparc64ISelCtx *c, PirInstId iid, const PirInst *inst) {
                         pi->operands[1].kind == PIR_OPER_IMM_INT) {
                         int64_t imm = (int64_t)pir_isel_eval_imm_u64(&pi->operands[1]);
                         if (sp64_fits_simm13(imm)) {
-                            PirValueId bv = pi->operands[0].u.val;
+                            PirValueId bv = sp64_canon_val(c, pi->operands[0].u.val);
                             PirInstId biid = c->val_def_inst[bv];
                             if (biid != PIR_INVALID_ID &&
                                 c->fn->insts.data[biid].op == PIR_OP_ALLOCA_PTR &&
@@ -1341,6 +1337,22 @@ static void isel_inst(Sparc64ISelCtx *c, PirInstId iid, const PirInst *inst) {
             bool is_s = (inst->op == PIR_OP_DIV_S || inst->op == PIR_OP_REM_S);
             bool is_rem = (inst->op == PIR_OP_REM_S || inst->op == PIR_OP_REM_U);
             MVReg dst = c->val_vreg[inst->results[0]];
+            if (is_rem && c->div_for_rem && c->div_for_rem[iid] != PIR_INVALID_ID) {
+                const PirInst *di = &c->fn->insts.data[c->div_for_rem[iid]];
+                MVReg a = mat_ext(c, &inst->operands[0], w, is_s, loc);
+                MVReg q = c->val_vreg[di->results[0]];
+                MVReg p = new_gp(c);
+                if (inst->operands[1].kind == PIR_OPER_IMM_INT &&
+                    sp64_fits_simm13(sp64_ext_imm64(&inst->operands[1], w, is_s))) {
+                    int64_t imm = sp64_ext_imm64(&inst->operands[1], w, is_s);
+                    emit(c, minst_make_3(MI_T2_MUL, 8u, loc, mop_vreg_def(p), mop_vreg_use(q), mop_imm(imm)));
+                } else {
+                    MVReg b = mat_ext(c, &inst->operands[1], w, is_s, loc);
+                    emit(c, minst_make_3(MI_T2_MUL, 8u, loc, mop_vreg_def(p), mop_vreg_use(q), mop_vreg_use(b)));
+                }
+                emit(c, minst_make_3(MI_T2_SUB, 8u, loc, mop_vreg_def(dst), mop_vreg_use(a), mop_vreg_use(p)));
+                break;
+            }
             MVReg a = mat_ext(c, &inst->operands[0], w, is_s, loc);
             MVReg b = mat_ext(c, &inst->operands[1], w, is_s, loc);
             if (is_s && (inst->flags & (PIR_FLAG_WRAP | PIR_FLAG_UNSAFE)) == 0u) {
@@ -1360,8 +1372,15 @@ static void isel_inst(Sparc64ISelCtx *c, PirInstId iid, const PirInst *inst) {
 
         case PIR_OP_TRUNC: {
             MVReg dst = c->val_vreg[inst->results[0]];
-            MVReg ext_r = mat_ext(c, &inst->operands[0], w, false, loc);
-            emit_copy(c, dst, ext_r, 8u, loc);
+            if ((w == 1u || w == 2u) && c->ia.demanded &&
+                pir_isel_demanded_within_bytes(c->ia.demanded, c->ia.nv,
+                                               sp64_canon_val(c, inst->results[0]), w)) {
+                MVReg src = mat_op(c, &inst->operands[0], loc);
+                emit_copy(c, dst, src, 8u, loc);
+            } else {
+                MVReg ext_r = mat_ext(c, &inst->operands[0], w, false, loc);
+                emit_copy(c, dst, ext_r, 8u, loc);
+            }
             break;
         }
 
@@ -1436,7 +1455,7 @@ static void isel_inst(Sparc64ISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_SELECT: {
             MVReg dst = c->val_vreg[inst->results[0]];
             if (c->is_fusion_root && c->is_fusion_root[iid] && inst->operands[0].kind == PIR_OPER_VAL) {
-                PirInstId ciid = c->val_def_inst[inst->operands[0].u.val];
+                PirInstId ciid = c->val_def_inst[sp64_canon_val(c, inst->operands[0].u.val)];
                 const PirInst *cmp = &c->fn->insts.data[ciid];
                 uint8_t cw = sp64_val_width(cmp->operands[0].type);
                 bool is_s = (cmp->op == PIR_OP_CMP_LT_S || cmp->op == PIR_OP_CMP_LE_S ||
@@ -1677,7 +1696,7 @@ static void isel_inst(Sparc64ISelCtx *c, PirInstId iid, const PirInst *inst) {
             uint32_t f_mb = resolve_edge_target(c, &inst->targets[1], loc);
 
             if (c->is_fusion_root && c->is_fusion_root[iid] && inst->operands[0].kind == PIR_OPER_VAL) {
-                PirInstId ciid = c->val_def_inst[inst->operands[0].u.val];
+                PirInstId ciid = c->val_def_inst[sp64_canon_val(c, inst->operands[0].u.val)];
                 const PirInst *cmp = &c->fn->insts.data[ciid];
                 if (cmp->op >= PIR_OP_CMP_EQ && cmp->op <= PIR_OP_CMP_GE_U) {
                     uint8_t cw = sp64_val_width(cmp->operands[0].type);
@@ -1875,16 +1894,16 @@ static void isel_inst(Sparc64ISelCtx *c, PirInstId iid, const PirInst *inst) {
                 }
             } else if (inst->operand_count > 0u) {
                 PirType rty = c->fn->ret_type;
-                MVReg rv = mat_op(c, &inst->operands[0], loc);
                 if (pir_isel_is_fp_type(rty)) {
+                    MVReg rv = mat_op(c, &inst->operands[0], loc);
                     emit_copy_v2p(c, SPARC_F(0u), rv, sp64_val_width(rty), loc);
                 } else {
                     uint8_t rw = sp64_val_width(rty);
-                    if (rw < 8u &&
-                        (c->fn->attrs & (PIR_FATTR_RET_SIGNEXT | PIR_FATTR_RET_ZEROEXT)) != 0u) {
-                        rv = mat_ext(c, &inst->operands[0], rw,
-                                     (c->fn->attrs & PIR_FATTR_RET_SIGNEXT) != 0u, loc);
-                    }
+                    MVReg rv = (rw < 8u &&
+                                (c->fn->attrs & (PIR_FATTR_RET_SIGNEXT | PIR_FATTR_RET_ZEROEXT)) != 0u)
+                             ? mat_ext(c, &inst->operands[0], rw,
+                                       (c->fn->attrs & PIR_FATTR_RET_SIGNEXT) != 0u, loc)
+                             : mat_op(c, &inst->operands[0], loc);
                     emit_copy_v2p(c, SPARC_I(0u), rv, 8u, loc);
                 }
             }
@@ -1920,6 +1939,29 @@ static void isel_inst(Sparc64ISelCtx *c, PirInstId iid, const PirInst *inst) {
     }
 }
 
+static const PirMirLsr32Ops SPARC64_LSR_OPS = {
+    .op_j          = MI_T2_B,
+    .op_bcc        = MI_T2_BC,
+    .op_bci        = MI_T2_BCI,
+    .op_br_z       = MI_T2_BR_Z,
+    .op_br_nz      = MI_T2_BR_NZ,
+    .op_switch_tbl = MI_T2_SWITCH_TBL,
+    .op_li         = MI_T2_LI,
+    .op_add        = MI_T2_ADD,
+    .op_addi       = MI_T2_ADDI,
+    .op_slli       = MI_T2_SHLI,
+    .op_mul        = MI_T2_MUL,
+    .op_seqz       = MI_NOP,
+    .op_cmpi_set   = MI_T2_CMPI_SET,
+    .zero_preg     = MREG_NONE,
+    .bcc_cond_op   = 2u,
+    .bcc_lhs_op    = 0u,
+    .bcc_rhs_op    = 1u,
+    .ptr_width     = 8u,
+    .op_cmp        = MI_NOP,
+    .op_cmpi       = MI_NOP
+};
+
 static void sparc64_vreg_spec(PirType ty, MRegClass *out_rc, uint8_t *out_bytes) {
     if (pir_isel_is_fp_type(ty)) {
         *out_rc = MREG_CLASS_FP; *out_bytes = sp64_val_width(ty);
@@ -1947,6 +1989,13 @@ bool pir_sparc64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t
     c.val_vreg    = maps.val_vreg;
     c.alloca_slot = maps.alloca_slot;
     c.blk_map     = maps.blk_map;
+
+    pir_isel_int_analysis_run(fn, false, &c.ia);
+    for (uint32_t v = 0u; v < fn->values.len; ++v) {
+        if (c.ia.val_alias && c.ia.val_alias[v] < fn->values.len) {
+            c.val_vreg[v] = c.val_vreg[c.ia.val_alias[v]];
+        }
+    }
     sp64_analyze_fusion(&c);
 
     c.cur_mblk = c.blk_map[0];
@@ -2051,6 +2100,20 @@ bool pir_sparc64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t
             PirInstId iid = blk->insts.data[j];
             isel_inst(&c, iid, &fn->insts.data[iid]);
         }
+    }
+
+    if (c.ok && c.ia.props) {
+        uint32_t init_vregs = mf->vregs.len;
+        uint8_t *vreg_u16 = (uint8_t *)calloc((size_t)init_vregs + 1u, sizeof(uint8_t));
+        if (!vreg_u16) abort();
+        for (uint32_t v = 0u; v < fn->values.len; ++v) {
+            PirValueId cv = sp64_canon_val(&c, v);
+            if ((c.ia.props[cv] & PIR_VPROP_U16_BOUNDED) != 0u && c.val_vreg[v] < init_vregs) {
+                vreg_u16[c.val_vreg[v]] = 1u;
+            }
+        }
+        pir_mir_opt_lsr32(mf, &SPARC64_LSR_OPS, vreg_u16, init_vregs);
+        free(vreg_u16);
     }
 
     sp64_free_fusion(&c);

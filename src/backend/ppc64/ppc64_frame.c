@@ -85,6 +85,72 @@ static void emit_mem_at_off(MInstVec *out, bool is_load, MPReg reg,
     PIR_VEC_PUSH(out, m);
 }
 
+static bool ppc64_post_ra_is_pure(const MInst *ins) {
+    /* Exclude MI_PPC_ANDI (andi. sets CR0), loads/stores, branches, calls, and SP/LR/CR ops. */
+    switch ((unsigned)ins->op) {
+        case MI_PPC_LI:
+        case MI_PPC_MR:
+        case MI_PPC_SYM_ADDR:
+        case MI_PPC_TLS_ADDR:
+        case MI_PPC_ADD:
+        case MI_PPC_ADDI:
+        case MI_PPC_SUB:
+        case MI_PPC_NEG:
+        case MI_PPC_MULLW:
+        case MI_PPC_MULLI:
+        case MI_PPC_MULHW:
+        case MI_PPC_MULHWU:
+        case MI_PPC_DIVW:
+        case MI_PPC_DIVWU:
+        case MI_PPC_AND:
+        case MI_PPC_OR:
+        case MI_PPC_ORI:
+        case MI_PPC_XOR:
+        case MI_PPC_XORI:
+        case MI_PPC_NOR:
+        case MI_PPC_SLW:
+        case MI_PPC_SLWI:
+        case MI_PPC_SRW:
+        case MI_PPC_SRWI:
+        case MI_PPC_SRAW:
+        case MI_PPC_SRAWI:
+        case MI_PPC_EXTSB:
+        case MI_PPC_EXTSH:
+        case MI_PPC_ISEL:
+        case MI_PPC_SETCC:
+        case MI_PPC_FMR:
+        case MI_PPC_LOAD_IMM_FP:
+        case MI_PPC_FADD:
+        case MI_PPC_FSUB:
+        case MI_PPC_FMUL:
+        case MI_PPC_FDIV:
+        case MI_PPC_FNEG:
+        case MI_PPC_FABS:
+        case MI_PPC_FSQRT:
+        case MI_PPC_FRSP:
+        case MI_PPC_FCTIWZ:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static const PirPostRaOps PPC64_POST_RA_OPS = {
+    .op_j        = MI_PPC_B,
+    .op_bcc      = MI_PPC_BC,
+    .bcc_cond_op = 0u,
+    .bcc_tgt_op  = 1u,
+    .op_bci      = MI_NOP,
+    .bci_cond_op = 0u,
+    .bci_tgt_op  = 0u,
+    .op_br_z     = MI_NOP,
+    .op_br_nz    = MI_NOP,
+    .op_mov      = MI_PPC_MR,
+    .op_addi     = MI_PPC_ADDI,
+    .ptr_width   = 8u,
+    .is_pure     = ppc64_post_ra_is_pure
+};
+
 bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
     (void)diag;
     if (mf->blocks.len == 0u) return true;
@@ -396,6 +462,147 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
 
         PIR_VEC_FREE(&blk->insts);
         blk->insts = out;
+    }
+
+    /* Redirect branches past single-jump trampoline blocks (coalesced pcopy edges) so
+     * post-RA branch inversion recognizes true backward loop edges. */
+    {
+        uint32_t nb = mf->blocks.len;
+        uint32_t *redir = nb ? (uint32_t *)malloc((size_t)nb * sizeof(uint32_t)) : NULL;
+        uint32_t *vis   = nb ? (uint32_t *)calloc((size_t)nb, sizeof(uint32_t)) : NULL;
+        if (nb && (!redir || !vis)) abort();
+        for (uint32_t b = 0u; b < nb; ++b) redir[b] = b;
+        for (uint32_t b = 1u; b < nb; ++b) {
+            const MBlock *blk = &mf->blocks.data[b];
+            if (blk->insts.len == 1u && blk->insts.data[0].op == MI_PPC_B &&
+                blk->insts.data[0].op_count >= 1u && blk->insts.data[0].ops[0].kind == MOP_BLOCK) {
+                uint32_t dst = blk->insts.data[0].ops[0].u.block_id;
+                if (dst < nb && dst != b) redir[b] = dst;
+            }
+        }
+        for (uint32_t b = 1u; b < nb; ++b) {
+            uint32_t cur = b;
+            while (redir[cur] != cur) {
+                if (vis[cur] == b) { redir[cur] = cur; break; }
+                if (vis[cur] != 0u) break;
+                vis[cur] = b;
+                cur = redir[cur];
+            }
+        }
+        for (uint32_t b = 1u; b < nb; ++b) {
+            uint32_t cur = redir[b];
+            while (redir[cur] != cur) cur = redir[cur];
+            redir[b] = cur;
+        }
+        for (uint32_t b = 0u; b < nb; ++b) {
+            MBlock *blk = &mf->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                MInst *ins = &blk->insts.data[j];
+                if (ins->op == MI_PPC_B && ins->op_count >= 1u && ins->ops[0].kind == MOP_BLOCK &&
+                    ins->ops[0].u.block_id < nb) {
+                    ins->ops[0].u.block_id = redir[ins->ops[0].u.block_id];
+                } else if (ins->op == MI_PPC_BC && ins->op_count >= 2u && ins->ops[1].kind == MOP_BLOCK &&
+                           ins->ops[1].u.block_id < nb) {
+                    ins->ops[1].u.block_id = redir[ins->ops[1].u.block_id];
+                } else if (ins->op == MI_PPC_SWITCH_TBL && ins->op_count >= 3u &&
+                           ins->ops[2].kind == MOP_BLOCK && ins->ops[2].u.block_id < nb) {
+                    ins->ops[2].u.block_id = redir[ins->ops[2].u.block_id];
+                }
+            }
+        }
+        for (uint32_t jt_i = 0u; jt_i < mf->jtables.len; ++jt_i) {
+            MJTable *jt = &mf->jtables.data[jt_i];
+            if (jt->default_blk < nb) jt->default_blk = redir[jt->default_blk];
+            for (uint32_t k = 0u; k < jt->num_entries; ++k) {
+                if (jt->targets[k] < nb) jt->targets[k] = redir[jt->targets[k]];
+            }
+        }
+        free(vis);
+        free(redir);
+    }
+
+    pir_mir_post_ra_opt(mf, &PPC64_POST_RA_OPS);
+
+    /* Post-RA local indexed load/store fusion: `add t, a, b; ld/st/fld/fst r, 0(t)`
+     * -> indexed X-form (`ops[2]` becomes `MOP_PREG`) when `t` is overwritten or locally dead. */
+    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+        MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            MInst *ins = &blk->insts.data[j];
+            if (ins->op == MI_NOP) continue;
+            if (ins->op == MI_PPC_FMR && ins->op_count >= 2u &&
+                ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_PREG &&
+                ins->ops[0].u.preg == ins->ops[1].u.preg) {
+                ins->op = MI_NOP;
+                continue;
+            }
+            if (ins->op == MI_PPC_ADDI && ins->op_count >= 3u &&
+                ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_PREG &&
+                ins->ops[2].kind == MOP_IMM && ins->ops[2].u.imm == 0) {
+                if (ins->ops[0].u.preg == ins->ops[1].u.preg) {
+                    ins->op = MI_NOP;
+                } else {
+                    ins->op = MI_PPC_MR;
+                    ins->op_count = 2u;
+                }
+                continue;
+            }
+            if (ins->op != MI_PPC_ADD || ins->op_count < 3u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG ||
+                ins->ops[2].kind != MOP_PREG) {
+                continue;
+            }
+            uint32_t nj = j + 1u;
+            while (nj < blk->insts.len && blk->insts.data[nj].op == MI_NOP) nj++;
+            if (nj >= blk->insts.len) continue;
+            MInst *mem = &blk->insts.data[nj];
+            if ((mem->op != MI_PPC_LD && mem->op != MI_PPC_ST &&
+                 mem->op != MI_PPC_FLD && mem->op != MI_PPC_FST) ||
+                mem->op_count < 3u || mem->ops[1].kind != MOP_PREG ||
+                mem->ops[2].kind != MOP_IMM || mem->ops[2].u.imm != 0) {
+                continue;
+            }
+            MPReg t = ins->ops[0].u.preg;
+            MPReg a = ins->ops[1].u.preg;
+            MPReg rb = ins->ops[2].u.preg;
+            if (t == PPC_SP || (a == PPC_R0 && rb == PPC_R0) || mem->ops[1].u.preg != t) {
+                continue;
+            }
+            if (mem->op == MI_PPC_ST && mem->ops[0].kind == MOP_PREG && mem->ops[0].u.preg == t) {
+                continue;
+            }
+            bool ok_fuse = (mem->op == MI_PPC_LD && mem->ops[0].kind == MOP_PREG &&
+                            mem->ops[0].u.preg == t);
+            if (!ok_fuse) {
+                for (uint32_t k = nj + 1u; k < blk->insts.len; ++k) {
+                    const MInst *nx = &blk->insts.data[k];
+                    if (nx->op == MI_NOP) continue;
+                    if (nx->is_call || nx->op == MI_VA_START ||
+                        nx->op == MI_PPC_B || nx->op == MI_PPC_BC ||
+                        nx->op == MI_PPC_RET || nx->op == MI_PPC_TRAP ||
+                        nx->op == MI_PPC_SWITCH_TBL || nx->op == MI_PPC_MOV_SP ||
+                        nx->op == MI_PPC_STWU || nx->op == MI_PPC_ATOMIC_RMW ||
+                        nx->op == MI_PPC_ATOMIC_CAS) {
+                        break;
+                    }
+                    bool reads = false, defs = false;
+                    for (uint8_t oi = 0u; oi < nx->op_count; ++oi) {
+                        if (nx->ops[oi].kind != MOP_PREG || nx->ops[oi].u.preg != t) continue;
+                        if (nx->ops[oi].is_use) reads = true;
+                        if (nx->ops[oi].is_def) defs = true;
+                    }
+                    if (reads) break;
+                    if (defs) { ok_fuse = true; break; }
+                }
+            }
+            if (!ok_fuse) continue;
+            MPReg ra = a;
+            if (ra == PPC_R0) { ra = rb; rb = a; }
+            mem->ops[1] = mop_preg_use(ra);
+            mem->ops[2] = mop_preg_use(rb);
+            ins->op = MI_NOP;
+            j = nj;
+        }
     }
     return true;
 }

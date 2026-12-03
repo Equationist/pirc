@@ -65,6 +65,12 @@ static void emit_li64(FILE *out, unsigned rd, int64_t v) {
     uint32_t w2 = (uint32_t)((u >> 32u) & 0xFFFFu);
     uint32_t w1 = (uint32_t)((u >> 16u) & 0xFFFFu);
     uint32_t w0 = (uint32_t)(u & 0xFFFFu);
+    if (w3 == 0 && w2 == 0) {
+        fprintf(out, "\tli %u, 0\n", rd);
+        if (w1 != 0u) fprintf(out, "\toris %u, %u, %u\n", rd, rd, (unsigned)w1);
+        if (w0 != 0u) fprintf(out, "\tori %u, %u, %u\n", rd, rd, (unsigned)w0);
+        return;
+    }
     if (w3 == 0 && w2 < 32768u) {
         fprintf(out, "\tli %u, %u\n", rd, (unsigned)w2);
     } else if (w3 == -1 && w2 >= 32768u) {
@@ -166,27 +172,49 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
 
         case MI_PPC_LD: {
             unsigned rd = gp_num(ins->ops[0].u.preg);
-            unsigned rb = gp_num(ins->ops[1].u.preg);
+            unsigned ra = gp_num(ins->ops[1].u.preg);
+            if (ins->ops[2].kind == MOP_PREG) {
+                unsigned rb = gp_num(ins->ops[2].u.preg);
+                if (ins->width == 1u) {
+                    fprintf(out, "\tlbzx %u, %u, %u\n", rd, ra, rb);
+                    if (ins->is_signed) fprintf(out, "\textsb %u, %u\n", rd, rd);
+                } else if (ins->width == 2u) {
+                    fprintf(out, "\t%s %u, %u, %u\n", ins->is_signed ? "lhax" : "lhzx", rd, ra, rb);
+                } else if (ins->width == 4u) {
+                    fprintf(out, "\t%s %u, %u, %u\n", ins->is_signed ? "lwax" : "lwzx", rd, ra, rb);
+                } else {
+                    fprintf(out, "\tldx %u, %u, %u\n", rd, ra, rb);
+                }
+                return;
+            }
             int64_t  d  = ins->ops[2].u.imm;
             if (ins->width == 1u) {
-                fprintf(out, "\tlbz %u, %" PRId64 "(%u)\n", rd, d, rb);
+                fprintf(out, "\tlbz %u, %" PRId64 "(%u)\n", rd, d, ra);
                 if (ins->is_signed) fprintf(out, "\textsb %u, %u\n", rd, rd);
             } else if (ins->width == 2u) {
-                fprintf(out, "\t%s %u, %" PRId64 "(%u)\n", ins->is_signed ? "lha" : "lhz", rd, d, rb);
+                fprintf(out, "\t%s %u, %" PRId64 "(%u)\n", ins->is_signed ? "lha" : "lhz", rd, d, ra);
             } else if (ins->width == 4u) {
                 if (ins->is_signed && (d & 3) == 0) {
-                    fprintf(out, "\tlwa %u, %" PRId64 "(%u)\n", rd, d, rb);
+                    fprintf(out, "\tlwa %u, %" PRId64 "(%u)\n", rd, d, ra);
                 } else {
-                    fprintf(out, "\tlwz %u, %" PRId64 "(%u)\n", rd, d, rb);
+                    fprintf(out, "\tlwz %u, %" PRId64 "(%u)\n", rd, d, ra);
                     if (ins->is_signed) fprintf(out, "\textsw %u, %u\n", rd, rd);
                 }
             } else {
-                fprintf(out, "\tld %u, %" PRId64 "(%u)\n", rd, d, rb);
+                fprintf(out, "\tld %u, %" PRId64 "(%u)\n", rd, d, ra);
             }
             return;
         }
 
         case MI_PPC_ST: {
+            if (ins->ops[2].kind == MOP_PREG) {
+                const char *mn = (ins->width == 1u) ? "stbx"
+                               : (ins->width == 2u) ? "sthx"
+                               : (ins->width == 4u) ? "stwx" : "stdx";
+                fprintf(out, "\t%s %u, %u, %u\n", mn,
+                        gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), gp_num(ins->ops[2].u.preg));
+                return;
+            }
             const char *mn = (ins->width == 1u) ? "stb"
                            : (ins->width == 2u) ? "sth"
                            : (ins->width == 4u) ? "stw" : "std";
@@ -196,11 +224,21 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_PPC_FLD:
+            if (ins->ops[2].kind == MOP_PREG) {
+                fprintf(out, "\t%s %u, %u, %u\n", ins->width == 4u ? "lfsx" : "lfdx",
+                        fp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), gp_num(ins->ops[2].u.preg));
+                return;
+            }
             fprintf(out, "\t%s %u, %" PRId64 "(%u)\n", ins->width == 4u ? "lfs" : "lfd",
                     fp_num(ins->ops[0].u.preg), ins->ops[2].u.imm, gp_num(ins->ops[1].u.preg));
             return;
 
         case MI_PPC_FST:
+            if (ins->ops[2].kind == MOP_PREG) {
+                fprintf(out, "\t%s %u, %u, %u\n", ins->width == 4u ? "stfsx" : "stfdx",
+                        fp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), gp_num(ins->ops[2].u.preg));
+                return;
+            }
             fprintf(out, "\t%s %u, %" PRId64 "(%u)\n", ins->width == 4u ? "stfs" : "stfd",
                     fp_num(ins->ops[0].u.preg), ins->ops[2].u.imm, gp_num(ins->ops[1].u.preg));
             return;
@@ -245,6 +283,16 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         case MI_PPC_ADDI: case MI_PPC_ANDI: case MI_PPC_ORI: case MI_PPC_XORI:
         case MI_PPC_SLWI: case MI_PPC_SRWI: case MI_PPC_SRAWI: {
             bool w64 = (ins->width == 8u);
+            if (ins->op == MI_PPC_SRWI && ins->aux_id == 1u) {
+                if (w64) {
+                    fprintf(out, "\trldicl %u, %u, %" PRId64 ", 0\n",
+                            gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), ins->ops[2].u.imm);
+                } else {
+                    fprintf(out, "\trlwinm %u, %u, %" PRId64 ", 0, 31\n",
+                            gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), ins->ops[2].u.imm);
+                }
+                return;
+            }
             const char *mn = (ins->op == MI_PPC_ADDI)  ? "addi"
                            : (ins->op == MI_PPC_ANDI)  ? "andi."
                            : (ins->op == MI_PPC_ORI)   ? "ori"
@@ -638,6 +686,22 @@ static bool ppc64_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
     uint32_t *blk_redir = NULL;
     bool     *blk_skip  = NULL;
     pir_asm_build_blk_redir(mf, MI_PPC_B, &blk_redir, &blk_skip);
+    for (uint32_t b = 0u; b + 1u < mf->blocks.len; ++b) {
+        if (blk_skip && blk_skip[b]) continue;
+        const MBlock *blk = &mf->blocks.data[b];
+        MOpcode last_op = MI_NOP;
+        for (uint32_t j = blk->insts.len; j > 0u; --j) {
+            if (blk->insts.data[j - 1u].op != MI_NOP) {
+                last_op = blk->insts.data[j - 1u].op;
+                break;
+            }
+        }
+        bool ends_uncond = (last_op == MI_PPC_B || last_op == MI_PPC_RET ||
+                            last_op == MI_PPC_TRAP || last_op == MI_PPC_SWITCH_TBL);
+        if (!ends_uncond && blk_skip && blk_skip[b + 1u]) {
+            blk_skip[b + 1u] = false;
+        }
+    }
     ctx->blk_redir = blk_redir;
 
     pir_asm_emit_func_prologue(out, mod, target, mf, 4u, "@", NULL);

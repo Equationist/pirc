@@ -308,20 +308,32 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             return;
 
         case MI_RV32_DIV:
-            fprintf(out, "\t%s $0, %s, %s\n\tmflo %s\n", ins->width == 4u ? "div" : "ddiv",
-                    gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg), gp_name(ins->ops[0].u.preg));
+            if (ins->aux_id == 0u) {
+                fprintf(out, "\t%s $0, %s, %s\n", ins->width == 4u ? "div" : "ddiv",
+                        gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
+            }
+            fprintf(out, "\tmflo %s\n", gp_name(ins->ops[0].u.preg));
             return;
         case MI_RV32_DIVU:
-            fprintf(out, "\t%s $0, %s, %s\n\tmflo %s\n", ins->width == 4u ? "divu" : "ddivu",
-                    gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg), gp_name(ins->ops[0].u.preg));
+            if (ins->aux_id == 0u) {
+                fprintf(out, "\t%s $0, %s, %s\n", ins->width == 4u ? "divu" : "ddivu",
+                        gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
+            }
+            fprintf(out, "\tmflo %s\n", gp_name(ins->ops[0].u.preg));
             return;
         case MI_RV32_REM:
-            fprintf(out, "\t%s $0, %s, %s\n\tmfhi %s\n", ins->width == 4u ? "div" : "ddiv",
-                    gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg), gp_name(ins->ops[0].u.preg));
+            if (ins->aux_id == 0u) {
+                fprintf(out, "\t%s $0, %s, %s\n", ins->width == 4u ? "div" : "ddiv",
+                        gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
+            }
+            fprintf(out, "\tmfhi %s\n", gp_name(ins->ops[0].u.preg));
             return;
         case MI_RV32_REMU:
-            fprintf(out, "\t%s $0, %s, %s\n\tmfhi %s\n", ins->width == 4u ? "divu" : "ddivu",
-                    gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg), gp_name(ins->ops[0].u.preg));
+            if (ins->aux_id == 0u) {
+                fprintf(out, "\t%s $0, %s, %s\n", ins->width == 4u ? "divu" : "ddivu",
+                        gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
+            }
+            fprintf(out, "\tmfhi %s\n", gp_name(ins->ops[0].u.preg));
             return;
 
         case MI_RV32_AND: case MI_RV32_OR: case MI_RV32_XOR:
@@ -347,20 +359,24 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
 
         case MI_RV32_SLLI: case MI_RV32_SRLI: case MI_RV32_SRAI: {
             uint32_t sh = (uint32_t)ins->ops[2].u.imm;
+            bool is_rotr = (ins->op == MI_RV32_SRLI && ins->aux_id == 1u);
             if (ins->width == 4u) {
-                const char *mn = (ins->op == MI_RV32_SLLI) ? "sll"
+                const char *mn = is_rotr ? "rotr"
+                               : (ins->op == MI_RV32_SLLI) ? "sll"
                                : (ins->op == MI_RV32_SRLI) ? "srl" : "sra";
                 fprintf(out, "\t%s %s, %s, %u\n", mn,
                         gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), sh & 31u);
             } else {
                 sh &= 63u;
                 if (sh >= 32u) {
-                    const char *mn = (ins->op == MI_RV32_SLLI) ? "dsll32"
+                    const char *mn = is_rotr ? "drotr32"
+                                   : (ins->op == MI_RV32_SLLI) ? "dsll32"
                                    : (ins->op == MI_RV32_SRLI) ? "dsrl32" : "dsra32";
                     fprintf(out, "\t%s %s, %s, %u\n", mn,
                             gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), sh - 32u);
                 } else {
-                    const char *mn = (ins->op == MI_RV32_SLLI) ? "dsll"
+                    const char *mn = is_rotr ? "drotr"
+                                   : (ins->op == MI_RV32_SLLI) ? "dsll"
                                    : (ins->op == MI_RV32_SRLI) ? "dsrl" : "dsra";
                     fprintf(out, "\t%s %s, %s, %u\n", mn,
                             gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), sh);
@@ -845,6 +861,294 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
     }
 }
 
+static uint64_t mips64_asm_preg_bit(MPReg p) {
+    if (mips_is_fp_preg(p)) return UINT64_C(1) << (32u + (mips_reg_num(p) & 31u));
+    uint32_t r = mips_reg_num(p) & 31u;
+    return (r == 0u) ? 0u : (UINT64_C(1) << r);
+}
+
+static void mips64_asm_rw_masks(const MInst *ins, uint64_t *out_rd, uint64_t *out_wr) {
+    uint64_t rd = 0u, wr = 0u;
+    for (uint32_t k = 0u; k < ins->op_count; ++k) {
+        if (ins->ops[k].kind == MOP_PREG) {
+            uint64_t bit = mips64_asm_preg_bit(ins->ops[k].u.preg);
+            if (ins->ops[k].is_use) rd |= bit;
+            if (ins->ops[k].is_def) wr |= bit;
+        }
+    }
+    if (ins->op == MI_RV32_MOV_SP) {
+        if (ins->aux_id == 0u) rd |= (UINT64_C(1) << 29u);
+        else                   wr |= (UINT64_C(1) << 29u);
+    }
+    if (ins->op == MI_T2_SELECT || ins->op == MI_RV32_BCC || ins->op == MI_T2_BCI ||
+        ins->op == MI_RV32_FEQ || ins->op == MI_RV32_FLT || ins->op == MI_RV32_FLE ||
+        ins->op == MI_RV32_TLS_ADDR ||
+        (ins->op == MI_RV32_LOAD_IMM_F64 && ins->ops[1].u.imm != 0)) {
+        wr |= (UINT64_C(1) << 1u);
+    }
+    if (ins->op == MI_RV32_FCVT_F_W || ins->op == MI_RV32_FCVT_W_F) {
+        wr |= (UINT64_C(1) << (32u + 23u));
+    } else if (ins->op == MI_RV32_FCVT_F_WU) {
+        wr |= (UINT64_C(1) << (32u + 23u)) | (UINT64_C(1) << 1u);
+        if (ins->aux_width == 8u) wr |= (UINT64_C(1) << 24u);
+    } else if (ins->op == MI_RV32_FCVT_WU_F) {
+        wr |= (UINT64_C(1) << (32u + 23u));
+        if (ins->aux_width == 8u) wr |= (UINT64_C(1) << (32u + 22u)) | (UINT64_C(1) << 1u);
+    }
+    *out_rd = rd;
+    *out_wr = wr;
+}
+
+static bool mips64_is_mem_op(const MInst *ins) {
+    return ins->op == MI_RV32_LD || ins->op == MI_RV32_ST ||
+           ins->op == MI_RV32_FLD || ins->op == MI_RV32_FST;
+}
+
+static bool mips64_touches_hilo(const MInst *ins) {
+    switch ((unsigned)ins->op) {
+        case MI_RV32_MUL: case MI_RV32_MULH: case MI_RV32_MULHU: case MI_T2_MUL_WIDE:
+        case MI_RV32_DIV: case MI_RV32_DIVU: case MI_RV32_REM:   case MI_RV32_REMU:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool mips64_li_is_single(int64_t val) {
+    uint64_t u = (uint64_t)val;
+    if (val >= -32768 && val <= 32767) return true;
+    if (u <= 0xFFFFu) return true;
+    if (u <= 0x7FFFFFFFu && (u & 0xFFFFu) == 0u) return true;
+    if ((u >> 31u) == UINT64_C(0x1FFFFFFFF) && (u & 0xFFFFu) == 0u) return true;
+    return false;
+}
+
+static bool mips64_can_fill_delay_slot(const MInst *ins) {
+    switch ((unsigned)ins->op) {
+        case MI_RV32_MV:
+        case MI_RV32_FMV_RR:
+            return ins->op_count >= 2u && ins->ops[0].u.preg != ins->ops[1].u.preg;
+        case MI_RV32_LI:
+            return mips64_li_is_single(ins->ops[1].u.imm);
+        case MI_RV32_LOAD_IMM_F64:
+            return ins->ops[1].u.imm == 0;
+        case MI_RV32_MUL:
+            return ins->width == 4u;
+        case MI_RV32_ADD:   case MI_RV32_SUB:
+        case MI_RV32_AND:   case MI_RV32_OR:    case MI_RV32_XOR:
+        case MI_RV32_SLL:   case MI_RV32_SRL:   case MI_RV32_SRA:
+        case MI_RV32_SLT:   case MI_RV32_SLTU:
+        case MI_RV32_ADDI:  case MI_RV32_ANDI:  case MI_RV32_ORI:   case MI_RV32_XORI:
+        case MI_RV32_SLLI:  case MI_RV32_SRLI:  case MI_RV32_SRAI:
+        case MI_RV32_SLTI:  case MI_RV32_SLTIU:
+        case MI_RV32_SEQZ:  case MI_RV32_SNEZ:
+        case MI_T2_EXT:     case MI_RV32_MOV_SP:
+        case MI_RV32_ST:    case MI_RV32_FST:
+        case MI_RV32_LD:    case MI_RV32_FLD:
+        case MI_RV32_FADD:  case MI_RV32_FSUB:  case MI_RV32_FMUL:  case MI_RV32_FDIV:
+        case MI_RV32_FNEG:  case MI_RV32_FABS:  case MI_RV32_FSQRT:
+        case MI_RV32_FCVT_S_D: case MI_RV32_FCVT_D_S:
+        case MI_RV32_FMV_W_X:  case MI_RV32_FMV_X_W:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void emit_branch_with_ds(Mips64AsmCtx *ctx, const MFunc *mf, const MInst *br,
+                                const MInst *ds) {
+    FILE *out = ctx->base.out;
+    const char *lp = pir_asm_lbl_pfx(ctx->base.target);
+
+    if (br->op == MI_RV32_J) {
+        fprintf(out, "\tj %sBB%u_%u\n", lp, mf->fn_index, redir_blk(ctx, br->ops[0].u.block_id));
+        if (ds) emit_inst(ctx, mf, ds); else fputs("\tnop\n", out);
+        return;
+    }
+    if (br->op == MI_RV32_RET) {
+        fputs("\tjr $ra\n", out);
+        if (ds) emit_inst(ctx, mf, ds); else fputs("\tnop\n", out);
+        return;
+    }
+    if (br->op == MI_T2_BCI && !ctx->need_branch_relax) {
+        const char *rs1 = gp_name(br->ops[0].u.preg);
+        int64_t imm     = br->ops[1].u.imm;
+        MCond mc        = br->ops[2].u.cond;
+        uint32_t dst_b  = redir_blk(ctx, br->ops[3].u.block_id);
+        bool is_u    = (mc == MCOND_CC || mc == MCOND_CS);
+        bool want_ne = (mc == MCOND_LT || mc == MCOND_CC);
+        fprintf(out, "\t%s $1, %s, %" PRId64 "\n", is_u ? "sltiu" : "slti", rs1, imm);
+        fprintf(out, "\t%s $1, $0, %sBB%u_%u\n", want_ne ? "bne" : "beq", lp, mf->fn_index, dst_b);
+        if (ds) emit_inst(ctx, mf, ds); else fputs("\tnop\n", out);
+        return;
+    }
+    if (br->op == MI_RV32_BCC && !ctx->need_branch_relax) {
+        MCond c = br->ops[0].u.cond;
+        const char *rs1 = gp_name(br->ops[1].u.preg);
+        const char *rs2 = gp_name(br->ops[2].u.preg);
+        uint32_t dst_b  = redir_blk(ctx, br->ops[3].u.block_id);
+        if (strcmp(rs2, "$0") == 0 &&
+            (c == MCOND_LT || c == MCOND_GE || c == MCOND_GT || c == MCOND_LE)) {
+            const char *mn = (c == MCOND_LT) ? "bltz" : (c == MCOND_GE) ? "bgez"
+                           : (c == MCOND_GT) ? "bgtz" : "blez";
+            fprintf(out, "\t%s %s, %sBB%u_%u\n", mn, rs1, lp, mf->fn_index, dst_b);
+            if (ds) emit_inst(ctx, mf, ds); else fputs("\tnop\n", out);
+            return;
+        }
+        static const struct { const char *slt; bool swap; bool want_ne; } SLT[16] = {
+            [MCOND_LT] = { "slt",  false, true  }, [MCOND_GE] = { "slt",  false, false },
+            [MCOND_GT] = { "slt",  true,  true  }, [MCOND_LE] = { "slt",  true,  false },
+            [MCOND_CC] = { "sltu", false, true  }, [MCOND_CS] = { "sltu", false, false },
+            [MCOND_HI] = { "sltu", true,  true  }, [MCOND_LS] = { "sltu", true,  false }
+        };
+        unsigned idx = (unsigned)c;
+        if (idx < 16u && SLT[idx].slt) {
+            fprintf(out, "\t%s $1, %s, %s\n", SLT[idx].slt,
+                    SLT[idx].swap ? rs2 : rs1, SLT[idx].swap ? rs1 : rs2);
+            fprintf(out, "\t%s $1, $0, %sBB%u_%u\n",
+                    SLT[idx].want_ne ? "bne" : "beq", lp, mf->fn_index, dst_b);
+        } else {
+            fprintf(out, "\t%s %s, %s, %sBB%u_%u\n",
+                    (c == MCOND_EQ) ? "beq" : "bne", rs1, rs2, lp, mf->fn_index, dst_b);
+        }
+        if (ds) emit_inst(ctx, mf, ds); else fputs("\tnop\n", out);
+        return;
+    }
+    if (ds) emit_inst(ctx, mf, ds);
+    emit_inst(ctx, mf, br);
+}
+
+static bool mips64_is_delay_branch(const Mips64AsmCtx *ctx, const MInst *ins) {
+    if (ins->op == MI_RV32_J || ins->op == MI_RV32_RET) return true;
+    if (!ctx->need_branch_relax && (ins->op == MI_RV32_BCC || ins->op == MI_T2_BCI)) return true;
+    return false;
+}
+
+static bool mips64_is_ctrl_or_barrier(const MInst *ins) {
+    if (ins->is_call) return true;
+    switch ((unsigned)ins->op) {
+        case MI_RV32_J:
+        case MI_RV32_BCC:
+        case MI_T2_BCI:
+        case MI_T2_FBC:
+        case MI_RV32_RET:
+        case MI_RV32_CALL:
+        case MI_RV32_CALL_IND:
+        case MI_RV32_SWITCH_TBL:
+        case MI_RV32_FENCE:
+        case MI_RV32_ATOMIC_RMW:
+        case MI_RV32_ATOMIC_CAS:
+        case MI_RV32_UNIMP:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void mips64_branch_reads(const MInst *br, uint64_t *out_rd, bool *out_uses_at) {
+    *out_rd = 0u;
+    *out_uses_at = false;
+    if (br->op == MI_RV32_RET) {
+        *out_rd = UINT64_C(1) << 31u; /* $ra */
+    } else if (br->op == MI_T2_BCI) {
+        *out_rd = mips64_asm_preg_bit(br->ops[0].u.preg);
+        *out_uses_at = true;
+    } else if (br->op == MI_RV32_BCC) {
+        MCond c = br->ops[0].u.cond;
+        MPReg r1 = br->ops[1].u.preg;
+        MPReg r2 = br->ops[2].u.preg;
+        *out_rd = mips64_asm_preg_bit(r1) | mips64_asm_preg_bit(r2);
+        bool single_br = (c == MCOND_EQ || c == MCOND_NE ||
+                          (r2 == MIPS_ZERO &&
+                           (c == MCOND_LT || c == MCOND_GE || c == MCOND_GT || c == MCOND_LE)));
+        *out_uses_at = !single_br;
+    }
+}
+
+static void mips64_emit_blocks_with_ds(Mips64AsmCtx *ctx, const PirModule *mod, const MFunc *mf,
+                                       const uint32_t *blk_redir, const bool *blk_skip) {
+    FILE *out = ctx->base.out;
+    const PirTargetSpec *target = ctx->base.target;
+    const char *lp = pir_asm_lbl_pfx(target);
+    uint32_t nb = mf->blocks.len;
+    PirDwarfLocState loc_st = { 0u, false };
+
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (b > 0u && blk_skip && blk_skip[b]) continue;
+        const MBlock *blk = &mf->blocks.data[b];
+        if (b > 0u) fprintf(out, "%sBB%u_%u:\n", lp, mf->fn_index, b);
+
+        uint32_t next_live = b + 1u;
+        while (next_live < nb && blk_skip && blk_skip[next_live]) next_live++;
+
+        uint32_t len = blk->insts.len;
+        if (len > 0u) {
+            const MInst *last = &blk->insts.data[len - 1u];
+            if (last->op == MI_RV32_J && last->op_count >= 1u && last->ops[0].kind == MOP_BLOCK) {
+                uint32_t tgt = blk_redir ? blk_redir[last->ops[0].u.block_id] : last->ops[0].u.block_id;
+                if (tgt == next_live) len--;
+            }
+        }
+
+        int32_t *ds_for  = (len > 0u) ? (int32_t *)malloc((size_t)len * sizeof(int32_t)) : NULL;
+        uint8_t *used_ds = (len > 0u) ? (uint8_t *)calloc((size_t)len, sizeof(uint8_t)) : NULL;
+        if (len > 0u && (!ds_for || !used_ds)) abort();
+        for (uint32_t j = 0u; j < len; ++j) ds_for[j] = -1;
+
+        for (uint32_t j = 0u; j < len; ++j) {
+            const MInst *br = &blk->insts.data[j];
+            if (!mips64_is_delay_branch(ctx, br)) continue;
+            uint64_t br_rd = 0u;
+            bool br_at = false;
+            mips64_branch_reads(br, &br_rd, &br_at);
+
+            for (uint32_t dist = 1u; dist <= 2u && j >= dist; ++dist) {
+                uint32_t ci = j - dist;
+                if (used_ds[ci]) continue;
+                const MInst *cand = &blk->insts.data[ci];
+                if (!mips64_can_fill_delay_slot(cand)) continue;
+                uint64_t crd = 0u, cwr = 0u;
+                mips64_asm_rw_masks(cand, &crd, &cwr);
+                if ((cwr & br_rd) != 0u) continue;
+                if (br_at && (((crd | cwr) & (UINT64_C(1) << 1u)) != 0u)) continue;
+
+                if (dist == 2u) {
+                    const MInst *mid = &blk->insts.data[j - 1u];
+                    if (mips64_is_ctrl_or_barrier(mid)) continue;
+                    if (mips64_is_mem_op(cand) && (mips64_is_mem_op(mid) || mid->op == MI_RV32_MOV_SP)) {
+                        continue;
+                    }
+                    if (mips64_touches_hilo(cand) && mips64_touches_hilo(mid)) continue;
+                    uint64_t mrd = 0u, mwr = 0u;
+                    mips64_asm_rw_masks(mid, &mrd, &mwr);
+                    if ((cwr & mrd) != 0u || (crd & mwr) != 0u || (cwr & mwr) != 0u) continue;
+                    if ((mips64_is_mem_op(cand) && ((mwr & (UINT64_C(1) << 29u)) != 0u)) ||
+                        (mips64_is_mem_op(mid)  && ((cwr & (UINT64_C(1) << 29u)) != 0u))) {
+                        continue;
+                    }
+                }
+                ds_for[j] = (int32_t)ci;
+                used_ds[ci] = 1u;
+                break;
+            }
+        }
+
+        for (uint32_t j = 0u; j < len; ++j) {
+            if (used_ds[j]) continue;
+            const MInst *ins = &blk->insts.data[j];
+            pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, ins->loc_idx);
+            if (ds_for[j] >= 0) {
+                emit_branch_with_ds(ctx, mf, ins, &blk->insts.data[(uint32_t)ds_for[j]]);
+            } else {
+                emit_inst(ctx, mf, ins);
+            }
+        }
+
+        free(ds_for);
+        free(used_ds);
+    }
+}
+
 static bool mips64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     Mips64AsmCtx *ctx = (Mips64AsmCtx *)em->ctx;
     FILE *out = ctx->base.out;
@@ -866,7 +1170,7 @@ static bool mips64_emit_function(PirCodeEmitter *em, const PirModule *mod, const
 
     pir_asm_emit_func_prologue(out, mod, target, mf, 2u, "@", pir_asm_mips_needs_sym_quote);
     fputs("\t.set push\n\t.set noreorder\n\t.set nomacro\n\t.set noat\n", out);
-    pir_asm_emit_blocks(out, mod, target, mf, blk_redir, blk_skip, MI_RV32_J, true, emit_inst, ctx);
+    mips64_emit_blocks_with_ds(ctx, mod, mf, blk_redir, blk_skip);
     fputs("\t.set pop\n", out);
     pir_asm_emit_jtables(out, target, mf, blk_redir);
     pir_asm_emit_func_epilogue(out, mod, target, mf, pir_asm_mips_needs_sym_quote);

@@ -53,6 +53,33 @@ static void emit_slot_store(MInstVec *out, MPReg src, MPReg base, int64_t off, u
     }
 }
 
+static bool s390x_is_pure_def(const MInst *ins) {
+    switch ((int)ins->op) {
+        case MI_T2_LI:
+        case MI_T2_MOV:
+        case MI_T2_EXT:
+        case MI_T2_ADD:
+        case MI_T2_ADDI:
+        case MI_T2_SUB:
+        case MI_T2_AND:
+        case MI_T2_ANDI:
+        case MI_T2_OR:
+        case MI_T2_ORI:
+        case MI_T2_XOR:
+        case MI_T2_XORI:
+        case MI_T2_SHL:
+        case MI_T2_SHLI:
+        case MI_T2_LSR:
+        case MI_T2_LSRI:
+        case MI_T2_ASR:
+        case MI_T2_ASRI:
+        case MI_T2_NEG:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool pir_s390x_frame_lower(MFunc *mf, PirDiag *diag) {
     (void)diag;
 
@@ -232,6 +259,47 @@ bool pir_s390x_frame_lower(MFunc *mf, PirDiag *diag) {
         PIR_VEC_FREE(&blk->insts);
         blk->insts = out;
     }
+
+    /* Post-RA local peephole: dead pure-def elimination, self-mov/addi-0, branch inversion,
+     * and indexed-load fusion (ADD d, base, idx; LD d, d, disp -> LD_IDX d, base, idx, disp). */
+    static const PirPostRaOps S390X_POST_RA_OPS = {
+        .op_j        = MI_T2_B,
+        .op_bcc      = MI_T2_BC,
+        .bcc_cond_op = 2u,
+        .bcc_tgt_op  = 3u,
+        .op_bci      = MI_T2_BCI,
+        .bci_cond_op = 2u,
+        .bci_tgt_op  = 3u,
+        .op_br_z     = MI_T2_BR_Z,
+        .op_br_nz    = MI_T2_BR_NZ,
+        .op_mov      = MI_T2_MOV,
+        .op_addi     = MI_T2_ADDI,
+        .ptr_width   = 8u,
+        .is_pure     = s390x_is_pure_def
+    };
+
+    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+        MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t j = 0u; j + 1u < blk->insts.len; ++j) {
+            MInst *a = &blk->insts.data[j];
+            MInst *l = &blk->insts.data[j + 1u];
+            if (a->op == MI_T2_ADD && a->op_count == 3u &&
+                l->op == MI_T2_LD && l->op_count == 3u &&
+                a->ops[0].kind == MOP_PREG && a->ops[1].kind == MOP_PREG && a->ops[2].kind == MOP_PREG &&
+                l->ops[0].kind == MOP_PREG && l->ops[1].kind == MOP_PREG && l->ops[2].kind == MOP_IMM &&
+                a->ops[0].u.preg == l->ops[0].u.preg && a->ops[0].u.preg == l->ops[1].u.preg &&
+                a->ops[1].u.preg != S390_R0 && a->ops[2].u.preg != S390_R0 &&
+                l->ops[2].u.imm >= -524288 && l->ops[2].u.imm <= 524287) {
+                MInst idx_ld = minst_make_4(MI_T2_LD_IDX, l->width, l->loc_idx,
+                    l->ops[0], a->ops[1], a->ops[2], l->ops[2]);
+                idx_ld.is_signed = l->is_signed;
+                a->op = MI_NOP;
+                *l = idx_ld;
+            }
+        }
+    }
+
+    pir_mir_post_ra_opt(mf, &S390X_POST_RA_OPS);
 
     return true;
 }

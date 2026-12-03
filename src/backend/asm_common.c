@@ -559,6 +559,35 @@ void pir_asm_build_blk_redir(const MFunc *mf, MOpcode jmp_op,
         blk_redir[b] = cur;
         if (cur != b) blk_skip[b] = true;
     }
+    /* Guard: never skip a trampoline block b if the immediately preceding live block
+     * can fall through into b (e.g. after post-RA fallthrough jump elision). */
+    for (uint32_t b = 1u; b < nblks; ++b) {
+        if (!blk_skip[b]) continue;
+        /* Find nearest preceding non-skipped block. */
+        int64_t pb = (int64_t)b - 1;
+        while (pb >= 0 && blk_skip[pb]) pb--;
+        if (pb < 0) continue;
+        const MBlock *prev = &mf->blocks.data[pb];
+        MOpcode last_op = MI_NOP;
+        for (uint32_t j = prev->insts.len; j > 0u; --j) {
+            if (prev->insts.data[j - 1u].op != MI_NOP) {
+                last_op = prev->insts.data[j - 1u].op;
+                break;
+            }
+        }
+        bool ends_uncond = (last_op == jmp_op ||
+                            last_op == MI_RV32_RET || last_op == MI_T2_RET ||
+                            last_op == MI_PPC_RET  || last_op == MI_A64_RET ||
+                            last_op == MI_X64_RET  || last_op == MI_AVR_RET ||
+                            last_op == MI_T2_TRAP  || last_op == MI_PPC_TRAP ||
+                            last_op == MI_AVR_TRAP ||
+                            last_op == MI_RV32_SWITCH_TBL ||
+                            last_op == MI_T2_SWITCH_TBL ||
+                            last_op == MI_PPC_SWITCH_TBL);
+        if (!ends_uncond) {
+            blk_skip[b] = false;
+        }
+    }
     *out_redir = blk_redir;
     *out_skip  = blk_skip;
 }

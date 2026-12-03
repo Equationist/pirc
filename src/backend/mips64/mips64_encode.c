@@ -314,19 +314,27 @@ static bool encode_inst(Mips64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             emit32(ctx, m_r(0u, 0u, 0u, rnum(ins->ops[0].u.preg), 0u, 0x10u));
             return true;
         case MI_RV32_DIV:
-            emit32(ctx, m_r(0u, rnum(ins->ops[1].u.preg), rnum(ins->ops[2].u.preg), 0u, 0u, ins->width == 4u ? 0x1Au : 0x1Eu));
+            if (ins->aux_id == 0u) {
+                emit32(ctx, m_r(0u, rnum(ins->ops[1].u.preg), rnum(ins->ops[2].u.preg), 0u, 0u, ins->width == 4u ? 0x1Au : 0x1Eu));
+            }
             emit32(ctx, m_r(0u, 0u, 0u, rnum(ins->ops[0].u.preg), 0u, 0x12u));
             return true;
         case MI_RV32_DIVU:
-            emit32(ctx, m_r(0u, rnum(ins->ops[1].u.preg), rnum(ins->ops[2].u.preg), 0u, 0u, ins->width == 4u ? 0x1Bu : 0x1Fu));
+            if (ins->aux_id == 0u) {
+                emit32(ctx, m_r(0u, rnum(ins->ops[1].u.preg), rnum(ins->ops[2].u.preg), 0u, 0u, ins->width == 4u ? 0x1Bu : 0x1Fu));
+            }
             emit32(ctx, m_r(0u, 0u, 0u, rnum(ins->ops[0].u.preg), 0u, 0x12u));
             return true;
         case MI_RV32_REM:
-            emit32(ctx, m_r(0u, rnum(ins->ops[1].u.preg), rnum(ins->ops[2].u.preg), 0u, 0u, ins->width == 4u ? 0x1Au : 0x1Eu));
+            if (ins->aux_id == 0u) {
+                emit32(ctx, m_r(0u, rnum(ins->ops[1].u.preg), rnum(ins->ops[2].u.preg), 0u, 0u, ins->width == 4u ? 0x1Au : 0x1Eu));
+            }
             emit32(ctx, m_r(0u, 0u, 0u, rnum(ins->ops[0].u.preg), 0u, 0x10u));
             return true;
         case MI_RV32_REMU:
-            emit32(ctx, m_r(0u, rnum(ins->ops[1].u.preg), rnum(ins->ops[2].u.preg), 0u, 0u, ins->width == 4u ? 0x1Bu : 0x1Fu));
+            if (ins->aux_id == 0u) {
+                emit32(ctx, m_r(0u, rnum(ins->ops[1].u.preg), rnum(ins->ops[2].u.preg), 0u, 0u, ins->width == 4u ? 0x1Bu : 0x1Fu));
+            }
             emit32(ctx, m_r(0u, 0u, 0u, rnum(ins->ops[0].u.preg), 0u, 0x10u));
             return true;
 
@@ -346,16 +354,17 @@ static bool encode_inst(Mips64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_RV32_SRAI: {
             uint32_t sh = (uint32_t)ins->ops[2].u.imm;
             uint32_t rd = rnum(ins->ops[0].u.preg), rt = rnum(ins->ops[1].u.preg);
+            uint32_t rs = (ins->op == MI_RV32_SRLI && ins->aux_id == 1u) ? 1u : 0u; /* 1 => rotr/drotr/drotr32 */
             if (ins->width == 4u) {
                 uint32_t fn = (ins->op == MI_RV32_SLLI) ? 0x00u : (ins->op == MI_RV32_SRLI) ? 0x02u : 0x03u;
-                emit32(ctx, m_r(0u, 0u, rt, rd, sh & 31u, fn));
+                emit32(ctx, m_r(0u, rs, rt, rd, sh & 31u, fn));
             } else {
                 sh &= 63u;
                 bool hi = (sh >= 32u);
                 uint32_t fn = (ins->op == MI_RV32_SLLI) ? (hi ? 0x3Cu : 0x38u)
                             : (ins->op == MI_RV32_SRLI) ? (hi ? 0x3Eu : 0x3Au)
                                                         : (hi ? 0x3Fu : 0x3Bu);
-                emit32(ctx, m_r(0u, 0u, rt, rd, sh & 31u, fn));
+                emit32(ctx, m_r(0u, rs, rt, rd, sh & 31u, fn));
             }
             return true;
         }

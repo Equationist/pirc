@@ -468,6 +468,19 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
         }
 
+        case MI_T2_LD_IDX: {
+            uint32_t d   = gp_num(ins->ops[0].u.preg);
+            uint32_t br  = gp_num(ins->ops[1].u.preg);
+            uint32_t xr  = gp_num(ins->ops[2].u.preg);
+            int64_t disp = ins->ops[3].u.imm;
+            uint8_t op2  = (ins->width == 1u) ? (ins->is_signed ? 0x77u /* lgb  */ : 0x94u /* llc  */)
+                         : (ins->width == 2u) ? (ins->is_signed ? 0x15u /* lgh  */ : 0x91u /* llgh */)
+                         : (ins->width == 4u) ? (ins->is_signed ? 0x14u /* lgf  */ : 0x16u /* llgf */)
+                                              : 0x04u /* lg */;
+            enc_rxy_rsy(ctx, 0xE3u, d, xr, br, disp, op2);
+            return true;
+        }
+
         case MI_T2_ST: {
             uint32_t s   = gp_num(ins->ops[0].u.preg);
             int64_t imm  = 0;
@@ -674,8 +687,13 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_T2_SHLI:
         case MI_T2_LSRI:
         case MI_T2_ASRI: {
-            uint8_t op2 = (ins->op == MI_T2_SHLI) ? 0x0Du /* sllg */
-                        : (ins->op == MI_T2_LSRI) ? 0x0Cu /* srlg */ : 0x0Au /* srag */;
+            uint8_t op2;
+            if (ins->op == MI_T2_LSRI && ins->aux_id == 1u) {
+                op2 = (ins->width == 4u) ? 0x1Du /* rll */ : 0x1Cu /* rllg */;
+            } else {
+                op2 = (ins->op == MI_T2_SHLI) ? 0x0Du /* sllg */
+                    : (ins->op == MI_T2_LSRI) ? 0x0Cu /* srlg */ : 0x0Au /* srag */;
+            }
             enc_rxy_rsy(ctx, 0xEBu, gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg),
                         0u, ins->ops[2].u.imm & 63, op2);
             return true;
