@@ -130,7 +130,16 @@ static void arm32_emit_cond_cmp(FILE *out, const MInst *ins, MCond *out_cc) {
             *out_cc = ins->ops[2].u.cond;
             if (ins->aux_id == 1u && ins->op_count == 6u) {
                 if (ins->ops[5].kind == MOP_IMM) {
-                    emit_cmp_imm32(out, ins->ops[4].u.preg, (uint32_t)ins->ops[5].u.imm);
+                    uint32_t hi_imm = (uint32_t)ins->ops[5].u.imm;
+                    if (arm32_is_imm12(hi_imm)) {
+                        fprintf(out, "\tcmp %s, #%u\n", gp_name(ins->ops[4].u.preg), (unsigned)hi_imm);
+                    } else if (hi_imm != 0u && arm32_is_imm12(0u - hi_imm)) {
+                        fprintf(out, "\tcmn %s, #%u\n", gp_name(ins->ops[4].u.preg), (unsigned)(0u - hi_imm));
+                    } else {
+                        MPReg tmp = pick_tmp(ins->ops[4].u.preg, ins->ops[0].u.preg);
+                        emit_li32(out, tmp, hi_imm);
+                        fprintf(out, "\tcmp %s, %s\n", gp_name(ins->ops[4].u.preg), gp_name(tmp));
+                    }
                 } else {
                     fprintf(out, "\tcmp %s, %s\n",
                             gp_name(ins->ops[4].u.preg), gp_name(ins->ops[5].u.preg));
@@ -152,7 +161,16 @@ static void arm32_emit_cond_cmp(FILE *out, const MInst *ins, MCond *out_cc) {
                 }
             } else if (ins->aux_id == 2u && ins->op_count == 6u) {
                 if (ins->ops[1].kind == MOP_IMM) {
-                    emit_cmp_imm32(out, ins->ops[0].u.preg, (uint32_t)ins->ops[1].u.imm);
+                    uint32_t lo_imm = (uint32_t)ins->ops[1].u.imm;
+                    if (arm32_is_imm12(lo_imm)) {
+                        fprintf(out, "\tcmp %s, #%u\n", gp_name(ins->ops[0].u.preg), (unsigned)lo_imm);
+                    } else if (lo_imm != 0u && arm32_is_imm12(0u - lo_imm)) {
+                        fprintf(out, "\tcmn %s, #%u\n", gp_name(ins->ops[0].u.preg), (unsigned)(0u - lo_imm));
+                    } else {
+                        MPReg tmp = pick_tmp(ins->ops[0].u.preg, ins->ops[4].u.preg);
+                        emit_li32(out, tmp, lo_imm);
+                        fprintf(out, "\tcmp %s, %s\n", gp_name(ins->ops[0].u.preg), gp_name(tmp));
+                    }
                 } else {
                     fprintf(out, "\tcmp %s, %s\n",
                             gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg));
@@ -162,7 +180,7 @@ static void arm32_emit_cond_cmp(FILE *out, const MInst *ins, MCond *out_cc) {
                     if (arm32_is_imm12(hi_imm)) {
                         fprintf(out, "\tsbcs r12, %s, #%u\n", gp_name(ins->ops[4].u.preg), (unsigned)hi_imm);
                     } else {
-                        MPReg tmp = pick_tmp(ins->ops[4].u.preg, T2_R12);
+                        MPReg tmp = pick_tmp(ins->ops[4].u.preg, ins->ops[4].u.preg);
                         emit_li32(out, tmp, hi_imm);
                         fprintf(out, "\tsbcs r12, %s, %s\n", gp_name(ins->ops[4].u.preg), gp_name(tmp));
                     }
@@ -259,16 +277,21 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 if (off != 0) emit_add_imm32(out, rd, rd, off);
                 return;
             }
+            /* ARM ELF32 SHT_REL R_ARM_MOVW_ABS_NC / R_ARM_MOVT_ABS take a signed 16-bit
+             * implicit addend in imm16. Split offsets outside [-32768, 32767]. */
+            int64_t inline_off = (off >= -32768 && off <= 32767) ? off : 0;
+            int64_t rem_off    = (off >= -32768 && off <= 32767) ? 0 : off;
             fprintf(out, "\tmovw %s, :lower16:", d);
             pir_asm_emit_sym(out, target, sname, NULL, pir_asm_arm32_needs_sym_quote);
-            if (off > 0) fprintf(out, "+%" PRId64, off);
-            else if (off < 0) fprintf(out, "%" PRId64, off);
+            if (inline_off > 0) fprintf(out, "+%" PRId64, inline_off);
+            else if (inline_off < 0) fprintf(out, "%" PRId64, inline_off);
             fputc('\n', out);
             fprintf(out, "\tmovt %s, :upper16:", d);
             pir_asm_emit_sym(out, target, sname, NULL, pir_asm_arm32_needs_sym_quote);
-            if (off > 0) fprintf(out, "+%" PRId64, off);
-            else if (off < 0) fprintf(out, "%" PRId64, off);
+            if (inline_off > 0) fprintf(out, "+%" PRId64, inline_off);
+            else if (inline_off < 0) fprintf(out, "%" PRId64, inline_off);
             fputc('\n', out);
+            if (rem_off != 0) emit_add_imm32(out, rd, rd, rem_off);
             return;
         }
 
@@ -462,8 +485,9 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             MPReg dlo = ins->ops[0].u.preg, dhi = ins->ops[1].u.preg;
             MPReg lhs = ins->ops[2].u.preg, rhs = ins->ops[3].u.preg;
             if (dlo == dhi) {
-                MPReg tmp = pick_tmp(dlo, lhs);
-                if (tmp == rhs) tmp = T2_R11;
+                MPReg tmp = T2_R12;
+                if (tmp == dhi || tmp == lhs || tmp == rhs) tmp = T2_R11;
+                if (tmp == dhi || tmp == lhs || tmp == rhs) tmp = T2_R10;
                 fprintf(out, "\t%s %s, %s, %s, %s\n",
                         ins->is_signed ? "smull" : "umull",
                         gp_name(tmp), gp_name(dhi), gp_name(lhs), gp_name(rhs));
@@ -1213,9 +1237,18 @@ static bool arm32_is_pure_def_op(MOpcode op) {
     }
 }
 
-/* Compute exact GP/FP def and use bitmasks (plus implicit scratch r12/r11) for scheduling safety. */
+static bool arm32_inst_clobbers_flags(const MInst *ins) {
+    if ((ins->op == MI_T2_ADD || ins->op == MI_T2_SUB) && ins->aux_id == 6u) {
+        return true; /* 64-bit ADDS+ADC / SUBS+SBC modifies APSR NZCV */
+    }
+    return false;
+}
+
+/* Compute exact GP/FP def and use bitmasks (plus implicit scratch r12/r11/r10) for scheduling safety. */
 static bool arm32_sched_inst_masks(const MInst *ins, uint64_t *out_def, uint64_t *out_use,
                                    bool *is_load, bool *is_store, bool *is_barrier) {
+    static const uint64_t SCRATCH_MASK =
+        (UINT64_C(1) << 12u) | (UINT64_C(1) << 11u) | (UINT64_C(1) << 10u);
     *out_def = 0u;
     *out_use = 0u;
     *is_load = false;
@@ -1229,13 +1262,13 @@ static bool arm32_sched_inst_masks(const MInst *ins, uint64_t *out_def, uint64_t
         case MI_T2_LD: case MI_T2_LD_IDX:
             *is_load = true;
             if (ins->op == MI_T2_LD && (ins->ops[2].u.imm < -255 || ins->ops[2].u.imm > 255)) {
-                *out_def |= (UINT64_C(1) << 12u) | (UINT64_C(1) << 11u);
+                *out_def |= SCRATCH_MASK;
             }
             break;
         case MI_T2_ST: case MI_T2_ST_IDX:
             *is_store = true;
             if (ins->op == MI_T2_ST && (ins->ops[2].u.imm < -255 || ins->ops[2].u.imm > 255)) {
-                *out_def |= (UINT64_C(1) << 12u) | (UINT64_C(1) << 11u);
+                *out_def |= SCRATCH_MASK;
             }
             break;
         case MI_T2_VLD:
@@ -1254,13 +1287,17 @@ static bool arm32_sched_inst_masks(const MInst *ins, uint64_t *out_def, uint64_t
         case MI_T2_SHLI: case MI_T2_LSRI: case MI_T2_ASRI:
         case MI_T2_EXT:
         case MI_T2_CMP_SET: case MI_T2_SELECT: case MI_T2_CMP_SELECT:
+            if (ins->op == MI_T2_MUL_WIDE && ins->op_count >= 2u &&
+                ins->ops[0].u.preg == ins->ops[1].u.preg) {
+                *out_def |= SCRATCH_MASK;
+            }
             if (ins->op == MI_T2_CMP_SELECT && ins->ops[2].kind == MOP_IMM &&
                 !arm32_is_imm12((uint32_t)ins->ops[2].u.imm)) {
-                *out_def |= (UINT64_C(1) << 12u) | (UINT64_C(1) << 11u);
+                *out_def |= SCRATCH_MASK;
             }
             break;
         case MI_T2_ADDI: case MI_T2_ANDI: case MI_T2_ORI: case MI_T2_XORI: case MI_T2_CMPI_SET:
-            *out_def |= (UINT64_C(1) << 12u) | (UINT64_C(1) << 11u); /* conservative for non-imm12 */
+            *out_def |= SCRATCH_MASK; /* conservative for non-imm12 */
             break;
         case MI_T2_BITOP:
             if (ins->aux_id == 4u) { *is_barrier = true; return false; }
@@ -1566,21 +1603,56 @@ static bool arm32_try_emit_flag_setting_alu(FILE *out, const MInst *alu, MPReg w
 }
 
 static uint64_t arm32_cond_cmp_clobber_mask(const MInst *ins) {
-    if (ins->op == MI_T2_BC && ins->aux_id == 2u && ins->op_count == 6u) {
-        return UINT64_C(1) << 12u;
+    if (ins->op == MI_T2_BC && ins->op_count == 6u) {
+        uint64_t mask = 0u;
+        if (ins->aux_id == 1u) {
+            if (ins->ops[5].kind == MOP_IMM) {
+                uint32_t imm = (uint32_t)ins->ops[5].u.imm;
+                if (!arm32_is_imm12(imm) && !(imm != 0u && arm32_is_imm12(0u - imm))) {
+                    MPReg tmp = pick_tmp(ins->ops[4].u.preg, ins->ops[0].u.preg);
+                    mask |= UINT64_C(1) << t2_reg_num(tmp);
+                }
+            }
+            if (ins->ops[1].kind == MOP_IMM) {
+                uint32_t imm = (uint32_t)ins->ops[1].u.imm;
+                if (!arm32_is_imm12(imm) && !(imm != 0u && arm32_is_imm12(0u - imm))) {
+                    MPReg tmp = pick_tmp(ins->ops[0].u.preg, ins->ops[4].u.preg);
+                    mask |= UINT64_C(1) << t2_reg_num(tmp);
+                }
+            }
+            return mask;
+        }
+        if (ins->aux_id == 2u) {
+            mask |= UINT64_C(1) << 12u; /* sbcs r12, ... */
+            if (ins->ops[1].kind == MOP_IMM) {
+                uint32_t imm = (uint32_t)ins->ops[1].u.imm;
+                if (!arm32_is_imm12(imm) && !(imm != 0u && arm32_is_imm12(0u - imm))) {
+                    MPReg tmp = pick_tmp(ins->ops[0].u.preg, ins->ops[4].u.preg);
+                    mask |= UINT64_C(1) << t2_reg_num(tmp);
+                }
+            }
+            if (ins->ops[5].kind == MOP_IMM) {
+                uint32_t imm = (uint32_t)ins->ops[5].u.imm;
+                if (!arm32_is_imm12(imm)) {
+                    MPReg tmp = pick_tmp(ins->ops[4].u.preg, ins->ops[4].u.preg);
+                    mask |= UINT64_C(1) << t2_reg_num(tmp);
+                }
+            }
+            return mask;
+        }
     }
     if (ins->op == MI_T2_BCI) {
         uint32_t imm = (uint32_t)ins->ops[1].u.imm;
         if (!arm32_is_imm12(imm) && !(imm != 0u && arm32_is_imm12(0u - imm))) {
             MPReg tmp = pick_tmp(ins->ops[0].u.preg, ins->ops[0].u.preg);
-            return UINT64_C(1) << tmp;
+            return UINT64_C(1) << t2_reg_num(tmp);
         }
     }
     if (ins->op == MI_T2_TST_BR && ins->ops[1].kind == MOP_IMM) {
         uint32_t imm = (uint32_t)ins->ops[1].u.imm;
         if (!arm32_is_imm12(imm)) {
             MPReg tmp = pick_tmp(ins->ops[0].u.preg, ins->ops[0].u.preg);
-            return UINT64_C(1) << tmp;
+            return UINT64_C(1) << t2_reg_num(tmp);
         }
     }
     return 0u;
@@ -1800,15 +1872,22 @@ static bool arm32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
             if (skip[j]) continue;
             const MInst *ins = &insts[j];
 
-            /* 1. Dead pure instruction elimination. */
+            /* 1. Dead pure instruction elimination (skip only if ALL defined regs are dead). */
             if (arm32_is_pure_def_op(ins->op) && ins->op_count >= 1u &&
                 ins->ops[0].kind == MOP_PREG && ins->ops[0].is_def) {
-                MPReg dr = ins->ops[0].u.preg;
                 bool wfp = (ins->width == 8u);
-                if (dr != T2_SP && dr != T2_PC &&
-                    (live_after[j] & arm32_preg_bit(dr, wfp)) == 0u) {
-                    continue;
+                bool all_dead = true;
+                for (uint8_t dk = 0u; dk < ins->op_count; ++dk) {
+                    if (ins->ops[dk].kind == MOP_PREG && ins->ops[dk].is_def) {
+                        MPReg dr = ins->ops[dk].u.preg;
+                        if (dr == T2_SP || dr == T2_PC ||
+                            (live_after[j] & arm32_preg_bit(dr, wfp)) != 0u) {
+                            all_dead = false;
+                            break;
+                        }
+                    }
                 }
+                if (all_dead) continue;
             }
 
             /* 2. Fallthrough elimination for final unconditional branch. */
@@ -1827,9 +1906,9 @@ static bool arm32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
                 const MInst *i3 = &insts[j + 3u];
                 const MInst *i4 = &insts[j + 4u];
                 MPReg r = ins->ops[0].u.preg, s = ins->ops[1].u.preg;
-                if (i1->op == MI_T2_ADDI && i1->ops[0].u.preg == r && i1->ops[1].u.preg == r && i1->ops[2].u.imm == 1 &&
+                if (i1->op == MI_T2_ADDI && i1->aux_id == 0u && i1->ops[0].u.preg == r && i1->ops[1].u.preg == r && i1->ops[2].u.imm == 1 &&
                     i2->op == MI_T2_MOV  && i2->ops[1].u.preg == r && i2->ops[0].u.preg != r &&
-                    i3->op == MI_T2_ADDI && i3->ops[0].u.preg == r && i3->ops[1].u.preg == r && i3->ops[2].u.imm == -1 &&
+                    i3->op == MI_T2_ADDI && i3->aux_id == 0u && i3->ops[0].u.preg == r && i3->ops[1].u.preg == r && i3->ops[2].u.imm == -1 &&
                     i4->op == MI_T2_EXT  && !i4->is_signed && i4->width == 2u &&
                     i4->ops[0].u.preg == r && i4->ops[1].u.preg == r) {
                     pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, ins->loc_idx);
@@ -1995,6 +2074,7 @@ static bool arm32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
              *     non-flag-setting ALU (`mla`/`mul`/`add`/...) to eliminate the 1-cycle
              *     Cortex-A5/ARM926 load-use stall on the preceding load (`sum_i16`/`dot_q15`/`matmul_i16`!). */
             if (j + 2u < ninst && !skip[j + 1u] && !skip[j + 2u] &&
+                !arm32_inst_clobbers_flags(ins) &&
                 (ins->op == MI_T2_MLA || ins->op == MI_T2_MLS || ins->op == MI_T2_MUL ||
                  ins->op == MI_T2_ADD || ins->op == MI_T2_SUB || ins->op == MI_T2_AND ||
                  ins->op == MI_T2_OR  || ins->op == MI_T2_XOR)) {

@@ -67,82 +67,8 @@
 #define X86_64_RELOC_SUBTRACTOR  5u
 #define X86_64_RELOC_TLV         9u
 
-typedef struct {
-    uint8_t *data;
-    size_t   len;
-    size_t   cap;
-} MBuf;
-
-static void mb_reserve(MBuf *b, size_t extra) {
-    size_t need = b->len + extra;
-    if (need <= b->cap) return;
-    size_t nc = b->cap ? b->cap * 2u : 512u;
-    while (nc < need) nc *= 2u;
-    uint8_t *nd = (uint8_t *)realloc(b->data, nc);
-    if (!nd) abort();
-    b->data = nd;
-    b->cap  = nc;
-}
-
-static void mb_append(MBuf *b, const void *src, size_t n) {
-    if (n == 0u) return;
-    mb_reserve(b, n);
-    memcpy(b->data + b->len, src, n);
-    b->len += n;
-}
-
-static void mb_zeros(MBuf *b, size_t n) {
-    if (n == 0u) return;
-    mb_reserve(b, n);
-    memset(b->data + b->len, 0, n);
-    b->len += n;
-}
-
-static void mb_u8(MBuf *b, uint8_t v) { mb_append(b, &v, 1u); }
-
-static void mb_u16(MBuf *b, uint16_t v) {
-    uint8_t p[2] = { (uint8_t)(v & 0xFFu), (uint8_t)((v >> 8u) & 0xFFu) };
-    mb_append(b, p, 2u);
-}
-
-static void mb_u32(MBuf *b, uint32_t v) {
-    uint8_t p[4] = {
-        (uint8_t)(v & 0xFFu), (uint8_t)((v >> 8u) & 0xFFu),
-        (uint8_t)((v >> 16u) & 0xFFu), (uint8_t)((v >> 24u) & 0xFFu)
-    };
-    mb_append(b, p, 4u);
-}
-
-static void mb_u64(MBuf *b, uint64_t v) {
-    mb_u32(b, (uint32_t)(v & 0xFFFFFFFFu));
-    mb_u32(b, (uint32_t)(v >> 32u));
-}
-
-static void mb_fixed16(MBuf *b, const char *s) {
-    char tmp[16];
-    memset(tmp, 0, sizeof(tmp));
-    size_t n = strlen(s);
-    if (n > 16u) n = 16u;
-    memcpy(tmp, s, n);
-    mb_append(b, tmp, 16u);
-}
-
-static void mb_align(MBuf *b, size_t al) {
-    if (al <= 1u) return;
-    size_t rem = b->len & (al - 1u);
-    if (rem != 0u) mb_zeros(b, al - rem);
-}
-
-static void mb_patch_le32(uint8_t *buf, uint64_t off, uint32_t v) {
-    buf[off + 0u] = (uint8_t)(v & 0xFFu);
-    buf[off + 1u] = (uint8_t)((v >> 8u) & 0xFFu);
-    buf[off + 2u] = (uint8_t)((v >> 16u) & 0xFFu);
-    buf[off + 3u] = (uint8_t)((v >> 24u) & 0xFFu);
-}
-
-static void mb_patch_le64(uint8_t *buf, uint64_t off, uint64_t v) {
-    mb_patch_le32(buf, off, (uint32_t)(v & 0xFFFFFFFFu));
-    mb_patch_le32(buf, off + 4u, (uint32_t)(v >> 32u));
+static bool macho_sec_is_zerofill(const PirObjSec *s) {
+    return !s->is_exec && s->is_nobits;
 }
 
 static void macho_sec_info(const PirObjSec *s, char seg[17], char sec[17], uint32_t *flags) {
@@ -167,7 +93,7 @@ static void macho_sec_info(const PirObjSec *s, char seg[17], char sec[17], uint3
         case PIR_SEC_BSS:
             snprintf(seg, 17u, "__DATA");
             snprintf(sec, 17u, "__bss");
-            *flags = MACHO_S_ZEROFILL;
+            *flags = s->is_nobits ? MACHO_S_ZEROFILL : MACHO_S_REGULAR;
             return;
         case PIR_SEC_TDATA:
             snprintf(seg, 17u, "__DATA");
@@ -177,7 +103,7 @@ static void macho_sec_info(const PirObjSec *s, char seg[17], char sec[17], uint3
         case PIR_SEC_TBSS:
             snprintf(seg, 17u, "__DATA");
             snprintf(sec, 17u, "__thread_bss");
-            *flags = MACHO_S_THREAD_LOCAL_ZEROFILL;
+            *flags = s->is_nobits ? MACHO_S_THREAD_LOCAL_ZEROFILL : MACHO_S_THREAD_LOCAL_REGULAR;
             return;
         case PIR_SEC_TLV_VARS:
             snprintf(seg, 17u, "__DATA");
@@ -201,6 +127,17 @@ static void macho_sec_info(const PirObjSec *s, char seg[17], char sec[17], uint3
                 if (slen > 16u) slen = 16u;
                 memcpy(seg, s->name, slen);
                 snprintf(sec, 17u, "%s", comma + 1);
+            } else if (pir_obj_sec_is_prefix(s->name, ".init_array") ||
+                       pir_obj_sec_is_prefix(s->name, ".preinit_array")) {
+                snprintf(seg, 17u, "__DATA");
+                snprintf(sec, 17u, "__mod_init_func");
+                *flags = MACHO_S_MOD_INIT_FUNC_PTRS;
+                return;
+            } else if (pir_obj_sec_is_prefix(s->name, ".fini_array")) {
+                snprintf(seg, 17u, "__DATA");
+                snprintf(sec, 17u, "__mod_term_func");
+                *flags = MACHO_S_MOD_TERM_FUNC_PTRS;
+                return;
             } else {
                 snprintf(seg, 17u, "%s", s->is_exec ? "__TEXT" : "__DATA");
                 snprintf(sec, 17u, "%s", s->name);
@@ -215,24 +152,24 @@ static void macho_sec_info(const PirObjSec *s, char seg[17], char sec[17], uint3
     *flags = MACHO_S_REGULAR;
 }
 
-static uint32_t macho_str_add(MBuf *st, const char *name, bool raw_name) {
-    if (st->len == 0u) mb_u8(st, 0u);
+static uint32_t macho_str_add(PirByteBuf *st, const char *name, bool raw_name) {
+    if (st->len == 0u) pir_bb_u8(st, 0u);
     uint32_t off = (uint32_t)st->len;
-    if (!raw_name) mb_u8(st, '_');
-    mb_append(st, name, strlen(name) + 1u);
+    if (!raw_name) pir_bb_u8(st, '_');
+    pir_bb_append(st, name, strlen(name) + 1u);
     return off;
 }
 
-static void emit_nlist64(MBuf *out, uint32_t n_strx, uint8_t n_type,
+static void emit_nlist64(PirByteBuf *out, uint32_t n_strx, uint8_t n_type,
                          uint8_t n_sect, uint16_t n_desc, uint64_t n_value) {
-    mb_u32(out, n_strx);
-    mb_u8(out, n_type);
-    mb_u8(out, n_sect);
-    mb_u16(out, n_desc);
-    mb_u64(out, n_value);
+    pir_bb_u32_le(out, n_strx);
+    pir_bb_u8(out, n_type);
+    pir_bb_u8(out, n_sect);
+    pir_bb_u16_le(out, n_desc);
+    pir_bb_u64_le(out, n_value);
 }
 
-static void emit_macho_reloc(MBuf *out, uint32_t r_address, uint32_t r_symbolnum,
+static void emit_macho_reloc(PirByteBuf *out, uint32_t r_address, uint32_t r_symbolnum,
                              uint32_t r_pcrel, uint32_t r_length,
                              uint32_t r_extern, uint32_t r_type) {
     uint32_t word1 = (r_symbolnum & 0x00FFFFFFu)
@@ -240,8 +177,8 @@ static void emit_macho_reloc(MBuf *out, uint32_t r_address, uint32_t r_symbolnum
                    | ((r_length & 3u) << 25u)
                    | ((r_extern & 1u) << 27u)
                    | ((r_type & 0xFu) << 28u);
-    mb_u32(out, r_address);
-    mb_u32(out, word1);
+    pir_bb_u32_le(out, r_address);
+    pir_bb_u32_le(out, word1);
 }
 
 bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const char *output_path) {
@@ -250,26 +187,49 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
     if (!is_arm64 && !is_x64) return false;
 
     uint32_t nsec = obj->sec_len;
+    if (nsec > 255u) return false; /* Mach-O nlist_64.n_sect is 1-byte (1..255) */
 
-    /* Copy mutable section data */
-    uint8_t **sec_copies = (uint8_t **)calloc(nsec + 1u, sizeof(uint8_t *));
+    /* Reorder sections so all file-backed sections precede zerofill sections, as required by Mach-O. */
+    uint32_t *sec_order  = (uint32_t *)calloc(nsec + 1u, sizeof(uint32_t));
+    uint32_t *old_to_new = (uint32_t *)calloc(nsec + 1u, sizeof(uint32_t));
     uint64_t *sec_vmaddr = (uint64_t *)calloc(nsec + 1u, sizeof(uint64_t));
     uint32_t *sec_p2al   = (uint32_t *)calloc(nsec + 1u, sizeof(uint32_t));
-    if (!sec_copies || !sec_vmaddr || !sec_p2al) abort();
+    bool     *sec_zf     = (bool *)calloc(nsec + 1u, sizeof(bool));
+    if (!sec_order || !old_to_new || !sec_vmaddr || !sec_p2al || !sec_zf) abort();
+
+    uint32_t out_n = 0u;
+    for (uint32_t oi = 0u; oi < nsec; ++oi) {
+        sec_zf[oi] = macho_sec_is_zerofill(&obj->secs[oi]);
+        if (!sec_zf[oi]) {
+            old_to_new[oi] = out_n;
+            sec_order[out_n++] = oi;
+        }
+    }
+    for (uint32_t oi = 0u; oi < nsec; ++oi) {
+        if (sec_zf[oi]) {
+            old_to_new[oi] = out_n;
+            sec_order[out_n++] = oi;
+        }
+    }
+
+    uint8_t **sec_copies = pir_obj_clone_sections(obj, sec_zf);
 
     uint64_t cur_vm = 0u;
-    for (uint32_t i = 0u; i < nsec; ++i) {
-        const PirObjSec *s = &obj->secs[i];
+    uint64_t max_file_al = 16u;
+    for (uint32_t ni = 0u; ni < nsec; ++ni) {
+        uint32_t oi = sec_order[ni];
+        const PirObjSec *s = &obj->secs[oi];
         uint32_t al = s->align > 0u ? s->align : 1u;
-        sec_p2al[i] = pir_asm_log2_align(al);
-        uint64_t mask = (UINT64_C(1) << sec_p2al[i]) - 1u;
+        uint32_t p2 = pir_asm_log2_align(al);
+        if (p2 > 30u) p2 = 30u;
+        sec_p2al[oi] = p2;
+        uint64_t mask = (UINT64_C(1) << p2) - 1u;
         cur_vm = (cur_vm + mask) & ~mask;
-        sec_vmaddr[i] = cur_vm;
+        sec_vmaddr[oi] = cur_vm;
         cur_vm += s->len;
-        if (!s->is_nobits && s->len > 0u) {
-            sec_copies[i] = (uint8_t *)malloc((size_t)s->len);
-            if (!sec_copies[i]) abort();
-            memcpy(sec_copies[i], s->data, (size_t)s->len);
+        if (!sec_zf[oi]) {
+            uint64_t sec_al = UINT64_C(1) << p2;
+            if (sec_al > max_file_al) max_file_al = sec_al;
         }
     }
     uint64_t vmsize = cur_vm;
@@ -279,9 +239,9 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
      *   2. External defined symbols (GLOBAL, WEAK, HIDDEN)
      *   3. Undefined external symbols
      */
-    MBuf strtab = { 0 };
-    MBuf symtab = { 0 };
-    mb_u8(&strtab, 0u);
+    PirByteBuf strtab = { 0 };
+    PirByteBuf symtab = { 0 };
+    pir_bb_u8(&strtab, 0u);
     uint32_t *sym_map = (uint32_t *)calloc(obj->sym_len + 1u, sizeof(uint32_t));
     if (!sym_map) abort();
 
@@ -292,7 +252,7 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
         const PirObjSym *sy = &obj->syms[i];
         if (!sy->is_defined || sy->bind != PIR_SYM_LOCAL) continue;
         uint32_t sx = macho_str_add(&strtab, sy->name, sy->raw_name);
-        emit_nlist64(&symtab, sx, MACHO_N_SECT, (uint8_t)(sy->sec_idx + 1u), 0u,
+        emit_nlist64(&symtab, sx, MACHO_N_SECT, (uint8_t)(old_to_new[sy->sec_idx] + 1u), 0u,
                      sec_vmaddr[sy->sec_idx] + sy->offset);
         sym_map[i] = cur_sym++;
         n_local++;
@@ -305,7 +265,7 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
         uint16_t ndesc = 0u;
         if (sy->bind == PIR_SYM_HIDDEN) ntype |= MACHO_N_PEXT;
         if (sy->bind == PIR_SYM_WEAK)   ndesc |= MACHO_N_WEAK_DEF;
-        emit_nlist64(&symtab, sx, ntype, (uint8_t)(sy->sec_idx + 1u), ndesc,
+        emit_nlist64(&symtab, sx, ntype, (uint8_t)(old_to_new[sy->sec_idx] + 1u), ndesc,
                      sec_vmaddr[sy->sec_idx] + sy->offset);
         sym_map[i] = cur_sym++;
         n_extdef++;
@@ -319,13 +279,14 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
         sym_map[i] = cur_sym++;
         n_undef++;
     }
-    mb_align(&strtab, 4u);
+    pir_bb_align(&strtab, 4u);
 
     /* Build per-section Mach-O relocation arrays */
-    MBuf *rel_bufs = (MBuf *)calloc(nsec + 1u, sizeof(MBuf));
+    PirByteBuf *rel_bufs = (PirByteBuf *)calloc(nsec + 1u, sizeof(PirByteBuf));
     if (!rel_bufs) abort();
 
-    for (uint32_t si = 0u; si < nsec; ++si) {
+    bool reloc_ok = true;
+    for (uint32_t si = 0u; si < nsec && reloc_ok; ++si) {
         const PirObjSec *s = &obj->secs[si];
         for (uint32_t ri = 0u; ri < s->reloc_len; ++ri) {
             const PirObjReloc *r = &s->relocs[ri];
@@ -333,14 +294,22 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
             uint32_t addr = (uint32_t)r->offset;
 
             if (r->kind == PIR_REL_REL32 && r->sub_sym_idx != UINT32_MAX) {
-                const PirObjSym *a = &obj->syms[r->sym_idx];
-                const PirObjSym *b = &obj->syms[r->sub_sym_idx];
-                if (a->is_defined && b->is_defined && a->sec_idx == b->sec_idx) {
-                    int32_t delta = (int32_t)((int64_t)a->offset + r->addend - (int64_t)b->offset);
-                    mb_patch_le32(sec_copies[si], r->offset, (uint32_t)delta);
+                if (!sec_copies[si] || r->offset + 4u > s->len) {
+                    reloc_ok = false;
+                    break;
+                }
+                if (r->sym_idx == r->sub_sym_idx) {
+                    pir_buf_patch_u32(sec_copies[si] + r->offset, (uint32_t)(int32_t)r->addend, false);
                     continue;
                 }
-                mb_patch_le32(sec_copies[si], r->offset, (uint32_t)(int32_t)r->addend);
+                const PirObjSym *b = &obj->syms[r->sub_sym_idx];
+                if (!b->is_defined) {
+                    reloc_ok = false;
+                    break;
+                }
+                /* Under MH_SUBSECTIONS_VIA_SYMBOLS, distinct symbols form independent atoms even
+                 * within the same section; always emit SUBTRACTOR + UNSIGNED so ld64 can relocate. */
+                pir_buf_patch_u32(sec_copies[si] + r->offset, (uint32_t)(int32_t)r->addend, false);
                 uint32_t sub_type = is_arm64 ? ARM64_RELOC_SUBTRACTOR : X86_64_RELOC_SUBTRACTOR;
                 emit_macho_reloc(&rel_bufs[si], addr, sym_map[r->sub_sym_idx], 0u, 2u, 1u, sub_type);
                 emit_macho_reloc(&rel_bufs[si], addr, msym, 0u, 2u, 1u, 0u);
@@ -350,11 +319,11 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
             if (is_arm64) {
                 switch ((unsigned)r->kind) {
                     case PIR_REL_ABS64:
-                        mb_patch_le64(sec_copies[si], r->offset, (uint64_t)r->addend);
+                        pir_buf_patch_u64(sec_copies[si] + r->offset, (uint64_t)r->addend, false);
                         emit_macho_reloc(&rel_bufs[si], addr, msym, 0u, 3u, 1u, ARM64_RELOC_UNSIGNED);
                         break;
                     case PIR_REL_ABS32:
-                        mb_patch_le32(sec_copies[si], r->offset, (uint32_t)(int32_t)r->addend);
+                        pir_buf_patch_u32(sec_copies[si] + r->offset, (uint32_t)(int32_t)r->addend, false);
                         emit_macho_reloc(&rel_bufs[si], addr, msym, 0u, 2u, 1u, ARM64_RELOC_UNSIGNED);
                         break;
                     case PIR_REL_A64_CALL26:
@@ -390,190 +359,195 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
                         emit_macho_reloc(&rel_bufs[si], addr, msym, 0u, 2u, 1u, ARM64_RELOC_TLVP_LOAD_PAGEOFF12);
                         break;
                     default:
+                        reloc_ok = false;
                         break;
                 }
             } else {
                 /* x86-64 Mach-O */
                 switch ((unsigned)r->kind) {
                     case PIR_REL_ABS64:
-                        mb_patch_le64(sec_copies[si], r->offset, (uint64_t)r->addend);
+                        pir_buf_patch_u64(sec_copies[si] + r->offset, (uint64_t)r->addend, false);
                         emit_macho_reloc(&rel_bufs[si], addr, msym, 0u, 3u, 1u, X86_64_RELOC_UNSIGNED);
                         break;
                     case PIR_REL_ABS32:
-                        mb_patch_le32(sec_copies[si], r->offset, (uint32_t)(int32_t)r->addend);
+                        pir_buf_patch_u32(sec_copies[si] + r->offset, (uint32_t)(int32_t)r->addend, false);
                         emit_macho_reloc(&rel_bufs[si], addr, msym, 0u, 2u, 1u, X86_64_RELOC_UNSIGNED);
                         break;
                     case PIR_REL_X64_PLT32:
-                        mb_patch_le32(sec_copies[si], r->offset, (uint32_t)(int32_t)r->addend);
+                        pir_buf_patch_u32(sec_copies[si] + r->offset, (uint32_t)(int32_t)r->addend, false);
                         emit_macho_reloc(&rel_bufs[si], addr, msym, 1u, 2u, 1u, X86_64_RELOC_BRANCH);
                         break;
                     case PIR_REL_X64_PC32:
-                        mb_patch_le32(sec_copies[si], r->offset, (uint32_t)(int32_t)r->addend);
+                        pir_buf_patch_u32(sec_copies[si] + r->offset, (uint32_t)(int32_t)r->addend, false);
                         emit_macho_reloc(&rel_bufs[si], addr, msym, 1u, 2u, 1u, X86_64_RELOC_SIGNED);
                         break;
                     case PIR_REL_X64_GOTPCREL:
-                        mb_patch_le32(sec_copies[si], r->offset, (uint32_t)(int32_t)r->addend);
+                        pir_buf_patch_u32(sec_copies[si] + r->offset, (uint32_t)(int32_t)r->addend, false);
                         emit_macho_reloc(&rel_bufs[si], addr, msym, 1u, 2u, 1u, X86_64_RELOC_GOT_LOAD);
                         break;
                     case PIR_REL_X64_TLV:
-                        mb_patch_le32(sec_copies[si], r->offset, (uint32_t)(int32_t)r->addend);
+                        pir_buf_patch_u32(sec_copies[si] + r->offset, (uint32_t)(int32_t)r->addend, false);
                         emit_macho_reloc(&rel_bufs[si], addr, msym, 1u, 2u, 1u, X86_64_RELOC_TLV);
                         break;
                     default:
+                        reloc_ok = false;
                         break;
                 }
             }
+            if (!reloc_ok) break;
         }
     }
-
-    /* Compute layout:
-     *   mach_header_64 (32)
-     *   LC_SEGMENT_64 (72 + 80 * nsec)
-     *   LC_BUILD_VERSION (24)
-     *   LC_SYMTAB (24)
-     *   LC_DYSYMTAB (80)
-     *   section data (aligned)
-     *   relocation entries (aligned to 4)
-     *   symtab (aligned to 8)
-     *   strtab
-     */
-    uint32_t seg_cmdsize   = 72u + 80u * nsec;
-    uint32_t build_cmdsize = 24u;
-    uint32_t sym_cmdsize   = 24u;
-    uint32_t dysym_cmdsize = 80u;
-    uint32_t sizeofcmds    = seg_cmdsize + build_cmdsize + sym_cmdsize + dysym_cmdsize;
 
     uint32_t *sec_fileoff = (uint32_t *)calloc(nsec + 1u, sizeof(uint32_t));
     uint32_t *rel_fileoff = (uint32_t *)calloc(nsec + 1u, sizeof(uint32_t));
     if (!sec_fileoff || !rel_fileoff) abort();
 
-    MBuf body = { 0 };
-    uint32_t data_base = 32u + sizeofcmds;
-    /* Align data_base to 16 bytes for clean section alignment */
-    uint32_t header_pad = (16u - (data_base & 15u)) & 15u;
-    mb_zeros(&body, header_pad);
-    uint32_t seg_fileoff = data_base + header_pad;
-
-    for (uint32_t i = 0u; i < nsec; ++i) {
-        const PirObjSec *s = &obj->secs[i];
-        if (!s->is_nobits) {
-            size_t al = (size_t)1u << sec_p2al[i];
-            size_t abs_pos = (size_t)data_base + body.len;
-            size_t rem = abs_pos & (al - 1u);
-            if (rem != 0u) mb_zeros(&body, al - rem);
-            sec_fileoff[i] = (uint32_t)((size_t)data_base + body.len);
-            if (s->len > 0u) mb_append(&body, sec_copies[i], (size_t)s->len);
-        }
-    }
-    uint64_t seg_filesize = (uint64_t)((size_t)data_base + body.len) - (uint64_t)seg_fileoff;
-
-    for (uint32_t i = 0u; i < nsec; ++i) {
-        if (rel_bufs[i].len > 0u) {
-            size_t abs_pos = (size_t)data_base + body.len;
-            size_t rem = abs_pos & 3u;
-            if (rem != 0u) mb_zeros(&body, 4u - rem);
-            rel_fileoff[i] = (uint32_t)((size_t)data_base + body.len);
-            mb_append(&body, rel_bufs[i].data, rel_bufs[i].len);
-        }
-    }
-
-    {
-        size_t abs_pos = (size_t)data_base + body.len;
-        size_t rem = abs_pos & 7u;
-        if (rem != 0u) mb_zeros(&body, 8u - rem);
-    }
-    uint32_t symoff = (uint32_t)((size_t)data_base + body.len);
-    mb_append(&body, symtab.data, symtab.len);
-
-    uint32_t stroff = (uint32_t)((size_t)data_base + body.len);
-    mb_append(&body, strtab.data, strtab.len);
-
-    /* Emit header + load commands */
-    MBuf out = { 0 };
-    mb_u32(&out, MACHO_MAGIC_64);
-    mb_u32(&out, is_arm64 ? MACHO_CPU_TYPE_ARM64 : MACHO_CPU_TYPE_X86_64);
-    mb_u32(&out, is_arm64 ? MACHO_CPU_SUBTYPE_ARM64_ALL : MACHO_CPU_SUBTYPE_X86_64_ALL);
-    mb_u32(&out, MACHO_MH_OBJECT);
-    mb_u32(&out, 4u); /* ncmds */
-    mb_u32(&out, sizeofcmds);
-    mb_u32(&out, MACHO_MH_SUBSECTIONS_VIA_SYM);
-    mb_u32(&out, 0u); /* reserved */
-
-    /* 1. LC_SEGMENT_64 */
-    mb_u32(&out, MACHO_LC_SEGMENT_64);
-    mb_u32(&out, seg_cmdsize);
-    mb_fixed16(&out, ""); /* unnamed segment for MH_OBJECT */
-    mb_u64(&out, 0u);     /* vmaddr */
-    mb_u64(&out, vmsize);
-    mb_u64(&out, (uint64_t)seg_fileoff);
-    mb_u64(&out, seg_filesize);
-    mb_u32(&out, 7u); /* maxprot = rwx */
-    mb_u32(&out, 7u); /* initprot = rwx */
-    mb_u32(&out, nsec);
-    mb_u32(&out, 0u); /* flags */
-
-    for (uint32_t i = 0u; i < nsec; ++i) {
-        const PirObjSec *s = &obj->secs[i];
-        char seg[17], sec[17];
-        uint32_t flags = 0u;
-        macho_sec_info(s, seg, sec, &flags);
-        mb_fixed16(&out, sec);
-        mb_fixed16(&out, seg);
-        mb_u64(&out, sec_vmaddr[i]);
-        mb_u64(&out, s->len);
-        mb_u32(&out, sec_fileoff[i]);
-        mb_u32(&out, sec_p2al[i]);
-        mb_u32(&out, rel_fileoff[i]);
-        mb_u32(&out, (uint32_t)(rel_bufs[i].len / 8u));
-        mb_u32(&out, flags);
-        mb_u32(&out, 0u); /* reserved1 */
-        mb_u32(&out, 0u); /* reserved2 */
-        mb_u32(&out, 0u); /* reserved3 */
-    }
-
-    /* 2. LC_BUILD_VERSION (macOS 14.0 minos, 14.0 sdk) */
-    mb_u32(&out, MACHO_LC_BUILD_VERSION);
-    mb_u32(&out, build_cmdsize);
-    mb_u32(&out, MACHO_PLATFORM_MACOS);
-    mb_u32(&out, 0x000E0000u); /* minos 14.0.0 */
-    mb_u32(&out, 0x000E0000u); /* sdk 14.0.0 */
-    mb_u32(&out, 0u);          /* ntools */
-
-    /* 3. LC_SYMTAB */
-    mb_u32(&out, MACHO_LC_SYMTAB);
-    mb_u32(&out, sym_cmdsize);
-    mb_u32(&out, symoff);
-    mb_u32(&out, n_local + n_extdef + n_undef);
-    mb_u32(&out, stroff);
-    mb_u32(&out, (uint32_t)strtab.len);
-
-    /* 4. LC_DYSYMTAB */
-    mb_u32(&out, MACHO_LC_DYSYMTAB);
-    mb_u32(&out, dysym_cmdsize);
-    mb_u32(&out, 0u);                /* ilocalsym */
-    mb_u32(&out, n_local);           /* nlocalsym */
-    mb_u32(&out, n_local);           /* iextdefsym */
-    mb_u32(&out, n_extdef);          /* nextdefsym */
-    mb_u32(&out, n_local + n_extdef);/* iundefsym */
-    mb_u32(&out, n_undef);           /* nundefsym */
-    mb_zeros(&out, 48u);             /* remaining 12 uint32_t fields = 0 */
-
-    mb_append(&out, body.data, body.len);
-
-    FILE *fp = fopen(output_path, "wb");
+    PirByteBuf body = { 0 };
+    PirByteBuf out  = { 0 };
     bool ok = false;
-    if (fp) {
-        ok = (fwrite(out.data, 1u, out.len, fp) == out.len);
-        if (fclose(fp) != 0) ok = false;
+
+    if (reloc_ok) {
+        /* Compute layout:
+         *   mach_header_64 (32)
+         *   LC_SEGMENT_64 (72 + 80 * nsec)
+         *   LC_BUILD_VERSION (24)
+         *   LC_SYMTAB (24)
+         *   LC_DYSYMTAB (80)
+         *   section data (aligned to max_file_al so sec_fileoff - seg_fileoff == sec_vmaddr)
+         *   relocation entries (aligned to 4)
+         *   symtab (aligned to 8)
+         *   strtab
+         */
+        uint32_t seg_cmdsize   = 72u + 80u * nsec;
+        uint32_t build_cmdsize = 24u;
+        uint32_t sym_cmdsize   = 24u;
+        uint32_t dysym_cmdsize = 80u;
+        uint32_t sizeofcmds    = seg_cmdsize + build_cmdsize + sym_cmdsize + dysym_cmdsize;
+
+        uint32_t data_base = 32u + sizeofcmds;
+        uint64_t seg_fileoff = ((uint64_t)data_base + (max_file_al - 1u)) & ~(max_file_al - 1u);
+        pir_bb_zeros(&body, (size_t)(seg_fileoff - (uint64_t)data_base));
+
+        for (uint32_t ni = 0u; ni < nsec; ++ni) {
+            uint32_t oi = sec_order[ni];
+            const PirObjSec *s = &obj->secs[oi];
+            if (!sec_zf[oi]) {
+                uint64_t target_off = seg_fileoff + sec_vmaddr[oi];
+                uint64_t cur_off = (uint64_t)data_base + (uint64_t)body.len;
+                if (target_off > cur_off) {
+                    pir_bb_zeros(&body, (size_t)(target_off - cur_off));
+                }
+                sec_fileoff[oi] = (uint32_t)target_off;
+                if (s->len > 0u) pir_bb_append(&body, sec_copies[oi], (size_t)s->len);
+            }
+        }
+        uint64_t seg_filesize = ((uint64_t)data_base + (uint64_t)body.len) - seg_fileoff;
+
+        for (uint32_t ni = 0u; ni < nsec; ++ni) {
+            uint32_t oi = sec_order[ni];
+            if (rel_bufs[oi].len > 0u) {
+                size_t abs_pos = (size_t)data_base + body.len;
+                size_t rem = abs_pos & 3u;
+                if (rem != 0u) pir_bb_zeros(&body, 4u - rem);
+                rel_fileoff[oi] = (uint32_t)((size_t)data_base + body.len);
+                pir_bb_append(&body, rel_bufs[oi].data, rel_bufs[oi].len);
+            }
+        }
+
+        {
+            size_t abs_pos = (size_t)data_base + body.len;
+            size_t rem = abs_pos & 7u;
+            if (rem != 0u) pir_bb_zeros(&body, 8u - rem);
+        }
+        uint32_t symoff = (uint32_t)((size_t)data_base + body.len);
+        pir_bb_append(&body, symtab.data, symtab.len);
+
+        uint32_t stroff = (uint32_t)((size_t)data_base + body.len);
+        pir_bb_append(&body, strtab.data, strtab.len);
+
+        /* Emit header + load commands */
+        pir_bb_u32_le(&out, MACHO_MAGIC_64);
+        pir_bb_u32_le(&out, is_arm64 ? MACHO_CPU_TYPE_ARM64 : MACHO_CPU_TYPE_X86_64);
+        pir_bb_u32_le(&out, is_arm64 ? MACHO_CPU_SUBTYPE_ARM64_ALL : MACHO_CPU_SUBTYPE_X86_64_ALL);
+        pir_bb_u32_le(&out, MACHO_MH_OBJECT);
+        pir_bb_u32_le(&out, 4u); /* ncmds */
+        pir_bb_u32_le(&out, sizeofcmds);
+        pir_bb_u32_le(&out, MACHO_MH_SUBSECTIONS_VIA_SYM);
+        pir_bb_u32_le(&out, 0u); /* reserved */
+
+        /* 1. LC_SEGMENT_64 */
+        pir_bb_u32_le(&out, MACHO_LC_SEGMENT_64);
+        pir_bb_u32_le(&out, seg_cmdsize);
+        pir_bb_fixed16(&out, ""); /* unnamed segment for MH_OBJECT */
+        pir_bb_u64_le(&out, 0u);  /* vmaddr */
+        pir_bb_u64_le(&out, vmsize);
+        pir_bb_u64_le(&out, seg_fileoff);
+        pir_bb_u64_le(&out, seg_filesize);
+        pir_bb_u32_le(&out, 7u); /* maxprot = rwx */
+        pir_bb_u32_le(&out, 7u); /* initprot = rwx */
+        pir_bb_u32_le(&out, nsec);
+        pir_bb_u32_le(&out, 0u); /* flags */
+
+        for (uint32_t ni = 0u; ni < nsec; ++ni) {
+            uint32_t oi = sec_order[ni];
+            const PirObjSec *s = &obj->secs[oi];
+            char seg[17], sec[17];
+            uint32_t flags = 0u;
+            macho_sec_info(s, seg, sec, &flags);
+            pir_bb_fixed16(&out, sec);
+            pir_bb_fixed16(&out, seg);
+            pir_bb_u64_le(&out, sec_vmaddr[oi]);
+            pir_bb_u64_le(&out, s->len);
+            pir_bb_u32_le(&out, sec_fileoff[oi]);
+            pir_bb_u32_le(&out, sec_p2al[oi]);
+            pir_bb_u32_le(&out, rel_fileoff[oi]);
+            pir_bb_u32_le(&out, (uint32_t)(rel_bufs[oi].len / 8u));
+            pir_bb_u32_le(&out, flags);
+            pir_bb_u32_le(&out, 0u); /* reserved1 */
+            pir_bb_u32_le(&out, 0u); /* reserved2 */
+            pir_bb_u32_le(&out, 0u); /* reserved3 */
+        }
+
+        /* 2. LC_BUILD_VERSION (macOS 14.0 minos, 14.0 sdk) */
+        pir_bb_u32_le(&out, MACHO_LC_BUILD_VERSION);
+        pir_bb_u32_le(&out, build_cmdsize);
+        pir_bb_u32_le(&out, MACHO_PLATFORM_MACOS);
+        pir_bb_u32_le(&out, 0x000E0000u); /* minos 14.0.0 */
+        pir_bb_u32_le(&out, 0x000E0000u); /* sdk 14.0.0 */
+        pir_bb_u32_le(&out, 0u);          /* ntools */
+
+        /* 3. LC_SYMTAB */
+        pir_bb_u32_le(&out, MACHO_LC_SYMTAB);
+        pir_bb_u32_le(&out, sym_cmdsize);
+        pir_bb_u32_le(&out, symoff);
+        pir_bb_u32_le(&out, n_local + n_extdef + n_undef);
+        pir_bb_u32_le(&out, stroff);
+        pir_bb_u32_le(&out, (uint32_t)strtab.len);
+
+        /* 4. LC_DYSYMTAB */
+        pir_bb_u32_le(&out, MACHO_LC_DYSYMTAB);
+        pir_bb_u32_le(&out, dysym_cmdsize);
+        pir_bb_u32_le(&out, 0u);                 /* ilocalsym */
+        pir_bb_u32_le(&out, n_local);            /* nlocalsym */
+        pir_bb_u32_le(&out, n_local);            /* iextdefsym */
+        pir_bb_u32_le(&out, n_extdef);           /* nextdefsym */
+        pir_bb_u32_le(&out, n_local + n_extdef); /* iundefsym */
+        pir_bb_u32_le(&out, n_undef);            /* nundefsym */
+        pir_bb_zeros(&out, 48u);                 /* remaining 12 uint32_t fields = 0 */
+
+        pir_bb_append(&out, body.data, body.len);
+        ok = pir_obj_write_file(output_path, out.data, out.len);
     }
 
+    pir_obj_free_section_clones(sec_copies, nsec);
     for (uint32_t i = 0u; i < nsec; ++i) {
-        free(sec_copies[i]);
         free(rel_bufs[i].data);
     }
-    free(sec_copies);
+    free(sec_order);
+    free(old_to_new);
     free(sec_vmaddr);
     free(sec_p2al);
+    free(sec_zf);
     free(sym_map);
     free(rel_bufs);
     free(sec_fileoff);

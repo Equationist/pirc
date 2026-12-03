@@ -55,11 +55,17 @@ static bool fold_const_terminators(PirFunction *fn) {
                 uint64_t mv   = cv & mask;
                 PirBranchTarget chosen = term->targets[0];
                 for (uint32_t c = 0u; c < term->switch_case_count; ++c) {
-                    uint64_t kv = term->switch_cases[c].is_negative
-                                  ? (0u - term->switch_cases[c].case_lo)
-                                  : term->switch_cases[c].case_lo;
-                    if ((kv & mask) == mv) {
-                        chosen = term->switch_cases[c].target;
+                    const PirSwitchCase *sc = &term->switch_cases[c];
+                    uint64_t ulo = (sc->is_negative ? (UINT64_C(0) - sc->case_lo) : sc->case_lo) & mask;
+                    bool matched = false;
+                    if (sc->is_range) {
+                        uint64_t uhi = (sc->hi_is_negative ? (UINT64_C(0) - sc->case_hi) : sc->case_hi) & mask;
+                        matched = (ulo <= uhi) ? (mv >= ulo && mv <= uhi) : (mv >= ulo || mv <= uhi);
+                    } else {
+                        matched = (mv == ulo);
+                    }
+                    if (matched) {
+                        chosen = sc->target;
                         break;
                     }
                 }
@@ -305,44 +311,15 @@ static bool thread_empty_jumps(PirModule *mod, PirFunction *fn, const PirCfg *cf
             PirBlock *bp = &fn->blocks.data[p];
             if (bp->insts.len == 0u) continue;
             PirInst *pt = &fn->insts.data[bp->insts.data[bp->insts.len - 1u]];
-            if (pt->op == PIR_OP_JMP) {
-                if (pt->targets[0].target == b && pt->targets[0].arg_count == nparams) {
-                    pt->targets[0] = (nparams == 0u)
-                        ? clone_branch_target(mod, jmp->targets[0])
-                        : subst_branch_target_params(mod, &jmp->targets[0], bb->params.data,
-                                                     nparams, pt->targets[0].args);
-                    changed = true;
-                }
-            } else if (pt->op == PIR_OP_BR) {
-                if (pt->targets[0].target == b && pt->targets[0].arg_count == nparams) {
-                    pt->targets[0] = (nparams == 0u)
-                        ? clone_branch_target(mod, jmp->targets[0])
-                        : subst_branch_target_params(mod, &jmp->targets[0], bb->params.data,
-                                                     nparams, pt->targets[0].args);
-                    changed = true;
-                }
-                if (pt->targets[1].target == b && pt->targets[1].arg_count == nparams) {
-                    pt->targets[1] = (nparams == 0u)
-                        ? clone_branch_target(mod, jmp->targets[0])
-                        : subst_branch_target_params(mod, &jmp->targets[0], bb->params.data,
-                                                     nparams, pt->targets[1].args);
-                    changed = true;
-                }
-            } else if (pt->op == PIR_OP_SWITCH) {
-                if (pt->targets[0].target == b && pt->targets[0].arg_count == nparams) {
-                    pt->targets[0] = (nparams == 0u)
-                        ? clone_branch_target(mod, jmp->targets[0])
-                        : subst_branch_target_params(mod, &jmp->targets[0], bb->params.data,
-                                                     nparams, pt->targets[0].args);
-                    changed = true;
-                }
-                for (uint32_t sc = 0u; sc < pt->switch_case_count; ++sc) {
-                    if (pt->switch_cases[sc].target.target == b &&
-                        pt->switch_cases[sc].target.arg_count == nparams) {
-                        pt->switch_cases[sc].target = (nparams == 0u)
+            if (pt->op == PIR_OP_JMP || pt->op == PIR_OP_BR || pt->op == PIR_OP_SWITCH) {
+                uint32_t nt = pir_inst_target_count(pt);
+                for (uint32_t ti = 0u; ti < nt; ++ti) {
+                    PirBranchTarget *bt = pir_inst_target(pt, ti);
+                    if (bt->target == b && bt->arg_count == nparams) {
+                        *bt = (nparams == 0u)
                             ? clone_branch_target(mod, jmp->targets[0])
                             : subst_branch_target_params(mod, &jmp->targets[0], bb->params.data,
-                                                         nparams, pt->switch_cases[sc].target.args);
+                                                         nparams, bt->args);
                         changed = true;
                     }
                 }
@@ -949,7 +926,10 @@ static bool eliminate_self_tail_calls(PirModule *mod, PirFunction *fn) {
                 ins->op == PIR_OP_VA_START) {
                 return false;
             }
-            if (pir_call_is_returns_twice(mod, ins)) {
+            if (pir_call_is_returns_twice(mod, ins) ||
+                ((ins->op == PIR_OP_CALL || ins->op == PIR_OP_CALL_INDIRECT) &&
+                 ins->sig_id < mod->sigs.len &&
+                 (mod->sigs.data[ins->sig_id].attrs & PIR_FATTR_RETURNS_TWICE) != 0u)) {
                 return false;
             }
             if (ins->op == PIR_OP_TAILCALL || ins->op == PIR_OP_TAILCALL_INDIRECT) {
@@ -1449,6 +1429,22 @@ void pir_opt_edge_split(PirModule *mod, PirFunction *fn) {
     pir_cfg_build(&cfg, fn);
 
     uint32_t orig_n = fn->blocks.len;
+    /* Tally true incoming edge multiplicity across every target slot of every reachable
+     * terminator (without deduplicating parallel edges from the same predecessor block). */
+    uint32_t *in_edges = (uint32_t *)calloc(orig_n, sizeof(uint32_t));
+    if (!in_edges) abort();
+    for (uint32_t a = 0u; a < orig_n; ++a) {
+        if (!cfg.reachable[a]) continue;
+        const PirBlock *ba = &fn->blocks.data[a];
+        if (ba->insts.len == 0u) continue;
+        const PirInst *term = &fn->insts.data[ba->insts.data[ba->insts.len - 1u]];
+        uint32_t nt = pir_inst_target_count(term);
+        for (uint32_t ti = 0u; ti < nt; ++ti) {
+            PirBlockId dst = pir_inst_target_const(term, ti)->target;
+            if (dst < orig_n) in_edges[dst]++;
+        }
+    }
+
     for (uint32_t a = 0u; a < orig_n; ++a) {
         if (!cfg.reachable[a]) continue;
         PirBlock *ba = &fn->blocks.data[a];
@@ -1458,13 +1454,14 @@ void pir_opt_edge_split(PirModule *mod, PirFunction *fn) {
         if (nt > 1u) {
             for (uint32_t ti = 0u; ti < nt; ++ti) {
                 PirBlockId dst = pir_inst_target(&fn->insts.data[term_id], ti)->target;
-                if (dst < orig_n && cfg.preds[dst].len > 1u) {
+                if (dst < orig_n && in_edges[dst] > 1u) {
                     split_one_edge(mod, fn, term_id, ti, dst);
                 }
             }
         }
     }
 
+    free(in_edges);
     pir_cfg_destroy(&cfg);
 }
 

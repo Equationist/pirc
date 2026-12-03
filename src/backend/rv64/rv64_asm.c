@@ -350,8 +350,8 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             switch ((PirMemOrder)ins->aux_id) {
                 case PIR_ORDER_ACQUIRE: fputs("\tfence r, rw\n", out); break;
                 case PIR_ORDER_RELEASE: fputs("\tfence rw, w\n", out); break;
-                case PIR_ORDER_RELAXED: break;
                 case PIR_ORDER_NONE:
+                case PIR_ORDER_RELAXED: break;
                 case PIR_ORDER_ACQ_REL:
                 case PIR_ORDER_SEQ_CST: fputs("\tfence rw, rw\n", out); break;
             }
@@ -502,17 +502,25 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
 
         case MI_RV32_CALL: {
             const char *cname = ins->ops[0].u.sym.name;
-            if ((!pir_asm_rv_needs_sym_quote(cname) && pir_asm_is_bare_ident(cname, true, true))) {
+            if (!pir_asm_rv_needs_sym_quote(cname) && pir_asm_is_bare_ident(cname, true, true)) {
                 fputs("\tcall ", out);
                 pir_asm_emit_sym(out, target, cname, NULL, pir_asm_rv_needs_sym_quote);
                 fputc('\n', out);
             } else {
                 uint32_t seq = ctx->local_lbl_seq++;
                 fprintf(out, "%sC%u_%u:\n", lp, mf->fn_index, seq);
-                fputs("\tauipc ra, %pcrel_hi(", out);
-                pir_asm_emit_sym(out, target, cname, NULL, pir_asm_rv_needs_sym_quote);
-                fputs(")\n", out);
-                fprintf(out, "\tjalr ra, %%pcrel_lo(%sC%u_%u)(ra)\n", lp, mf->fn_index, seq);
+                if (pir_os_is_elf_unix(target->os)) {
+                    fputs("\tauipc ra, %got_pcrel_hi(", out);
+                    pir_asm_emit_sym(out, target, cname, NULL, pir_asm_rv_needs_sym_quote);
+                    fputs(")\n", out);
+                    fprintf(out, "\tld ra, %%pcrel_lo(%sC%u_%u)(ra)\n", lp, mf->fn_index, seq);
+                    fputs("\tjalr ra, 0(ra)\n", out);
+                } else {
+                    fputs("\tauipc ra, %pcrel_hi(", out);
+                    pir_asm_emit_sym(out, target, cname, NULL, pir_asm_rv_needs_sym_quote);
+                    fputs(")\n", out);
+                    fprintf(out, "\tjalr ra, %%pcrel_lo(%sC%u_%u)(ra)\n", lp, mf->fn_index, seq);
+                }
             }
             return;
         }
@@ -522,12 +530,16 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             return;
 
         case MI_RV32_SWITCH_TBL: {
-            const char *idx = gp_name(ins->ops[0].u.preg);
+            MPReg idx_reg   = ins->ops[0].u.preg;
+            const char *idx = gp_name(idx_reg);
             uint32_t jtid   = ins->ops[1].u.jtable_id;
             const MJTable *jt = &mf->jtables.data[jtid];
             uint32_t def_b  = redir_blk(ctx, jt->default_blk);
-            const char *t0  = gp_name(RV32_SCRATCH_GP0);
-            const char *t1  = gp_name(RV32_SCRATCH_GP1);
+            /* Avoid RV32_SCRATCH_GP0 (t4), which regalloc uses to reload a spilled switch index. */
+            MPReg sc0 = (idx_reg == RV32_SCRATCH_GP1) ? RV32_SCRATCH_GP0 : RV32_SCRATCH_GP1;
+            MPReg sc1 = (idx_reg == RV32_SCRATCH_GP2) ? RV32_SCRATCH_GP0 : RV32_SCRATCH_GP2;
+            const char *t0  = gp_name(sc0);
+            const char *t1  = gp_name(sc1);
             fprintf(out, "\tli %s, %u\n", t0, jt->num_entries);
             if (!ctx->need_branch_relax) {
                 fprintf(out, "\tbgeu %s, %s, %sF%u_B%u\n", idx, t0, lp, mf->fn_index, def_b);
@@ -585,28 +597,48 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
     }
 }
 
+static uint32_t rv64_max_inst_words(const MInst *ins) {
+    switch ((unsigned)ins->op) {
+        case MI_NOP:
+            return 0u;
+        case MI_RV32_ATOMIC_RMW:
+        case MI_RV32_ATOMIC_CAS:
+            return 32u;
+        case MI_RV32_SWITCH_TBL:
+            return 12u;
+        case MI_RV32_LI: {
+            int64_t v = ins->ops[1].u.imm;
+            if (v >= -2048 && v <= 2047) return 1u;
+            if (v >= INT32_MIN && v <= INT32_MAX) return 2u;
+            return 8u;
+        }
+        case MI_RV32_SYM_ADDR: {
+            int64_t off = ins->ops[1].u.sym.offset;
+            if (off == 0) return 2u;
+            if (off >= -2048 && off <= 2047) return 3u;
+            return 11u;
+        }
+        case MI_RV32_TLS_ADDR:
+        case MI_RV32_CALL:
+            return 3u;
+        case MI_RV32_BCC:
+            return 2u;
+        default:
+            return 1u;
+    }
+}
+
 static bool rv64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     Rv64AsmCtx *ctx = (Rv64AsmCtx *)em->ctx;
     ctx->mod = mod;
     FILE *out = ctx->base.out;
     const PirTargetSpec *target = ctx->base.target;
 
-    uint32_t total_words = 0u;
+    uint64_t total_words = 0u;
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            const MInst *ins = &blk->insts.data[j];
-            MOpcode op = ins->op;
-            if (op == MI_RV32_ATOMIC_RMW || op == MI_RV32_ATOMIC_CAS) total_words += 32u;
-            else if (op == MI_RV32_SWITCH_TBL) total_words += 12u;
-            else if (op == MI_RV32_LI) {
-                int64_t v = ins->ops[1].u.imm;
-                if (v >= -2048 && v <= 2047) total_words += 1u;
-                else if (v >= INT32_MIN && v <= INT32_MAX) total_words += 2u;
-                else total_words += 6u;
-            } else if (op == MI_RV32_TLS_ADDR || op == MI_RV32_SYM_ADDR) total_words += 3u;
-            else if (op == MI_RV32_CALL) total_words += 2u;
-            else total_words += 1u;
+            total_words += rv64_max_inst_words(&blk->insts.data[j]);
         }
     }
     ctx->need_branch_relax = (total_words > 900u);

@@ -2219,7 +2219,8 @@ static uint32_t t1_max_inst_bytes(const T1EncCtx *ctx, const MFunc *mf, const MI
         case MI_T2_LD_IDX: case MI_T2_ST_IDX:
             return (is_lo(ins->ops[0].u.preg) && is_lo(ins->ops[1].u.preg) && is_lo(ins->ops[2].u.preg))
                    ? 2u : 16u;
-        case MI_T2_PUSH: case MI_T2_POP: return 26u;
+        case MI_T2_PUSH: return 26u;
+        case MI_T2_POP:  return 28u;
         case MI_T2_ADJ_SP: {
             int32_t s32 = (int32_t)ins->ops[0].u.imm;
             if (s32 >= -508 && s32 <= 508 && ((s32 < 0 ? -s32 : s32) & 3) == 0) return 2u;
@@ -2588,9 +2589,9 @@ static bool t1_emit_function_pass(T1EncCtx *ctx, const MFunc *mf,
                 MPReg r = ins->ops[0].u.preg;
                 MPReg s = ins->ops[1].u.preg;
                 if (is_lo(r) && is_lo(s) &&
-                    i1->op == MI_T2_ADDI && i1->ops[0].u.preg == r && i1->ops[1].u.preg == r && i1->ops[2].u.imm == 1 &&
+                    i1->op == MI_T2_ADDI && i1->aux_id == 0u && i1->ops[0].u.preg == r && i1->ops[1].u.preg == r && i1->ops[2].u.imm == 1 &&
                     i2->op == MI_T2_MOV  && i2->ops[1].u.preg == r && i2->ops[0].u.preg != r &&
-                    i3->op == MI_T2_ADDI && i3->ops[0].u.preg == r && i3->ops[1].u.preg == r && i3->ops[2].u.imm == -1 &&
+                    i3->op == MI_T2_ADDI && i3->aux_id == 0u && i3->ops[0].u.preg == r && i3->ops[1].u.preg == r && i3->ops[2].u.imm == -1 &&
                     i4->op == MI_T2_EXT  && !i4->is_signed && i4->width == 2u &&
                     i4->ops[0].u.preg == r && i4->ops[1].u.preg == r) {
                     MPReg s2 = i2->ops[0].u.preg;

@@ -249,6 +249,20 @@ int pir_to_bool_i8(PirFunc *f, PirVal v)
 	}
 	if (pir_type_is_scalar_float(t))
 	{
+		if (t->type_kind == TYPE_BF16)
+		{
+			PirVal fv = pir_coerce_scalar(f, v, type_float);
+			int res = pir_new_reg(f);
+			pir_buf_printf(&f->body_buf, "    %%v%d = fcmp_une.f32 %%v%d, f32:0x00000000\n", res, fv.reg);
+			return res;
+		}
+		if (t->type_kind == TYPE_F128)
+		{
+			int sh = pir_new_reg(f), res = pir_new_reg(f);
+			pir_buf_printf(&f->body_buf, "    %%v%d = shl.i128 %%v%d, 1\n", sh, v.reg);
+			pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ne.i128 %%v%d, 0\n", res, sh);
+			return res;
+		}
 		int res = pir_new_reg(f);
 		pir_buf_printf(&f->body_buf, "    %%v%d = fcmp_une.%s %%v%d, %s\n",
 		               res, pir_scalar_type_str(f->ctx, t), v.reg, pir_zero_scalar_lit(f->ctx, t));
@@ -266,6 +280,99 @@ int pir_to_bool_i8(PirFunc *f, PirVal v)
 	return res;
 }
 
+static int bf16_to_f32_reg(PirFunc *f, int bf_reg)
+{
+	int z = pir_new_reg(f), sh = pir_new_reg(f), r = pir_new_reg(f);
+	pir_buf_printf(&f->body_buf, "    %%v%d = zext.i32 %%v%d\n", z, bf_reg);
+	pir_buf_printf(&f->body_buf, "    %%v%d = shl.i32 %%v%d, 16\n", sh, z);
+	pir_buf_printf(&f->body_buf, "    %%v%d = bitcast.f32 %%v%d\n", r, sh);
+	return r;
+}
+
+static int f32_to_bf16_reg(PirFunc *f, int f32_reg)
+{
+	int bits = pir_new_reg(f), absb = pir_new_reg(f), is_nan = pir_new_reg(f);
+	int top = pir_new_reg(f), lsb = pir_new_reg(f), bias = pir_new_reg(f);
+	int rnd = pir_new_reg(f), rnd_top = pir_new_reg(f), nan_top = pir_new_reg(f);
+	int sel = pir_new_reg(f), res = pir_new_reg(f);
+	pir_buf_printf(&f->body_buf, "    %%v%d = bitcast.i32 %%v%d\n", bits, f32_reg);
+	pir_buf_printf(&f->body_buf, "    %%v%d = and.i32 %%v%d, 2147483647\n", absb, bits);
+	pir_buf_printf(&f->body_buf, "    %%v%d = cmp_gt_u.i32 %%v%d, 2139095040\n", is_nan, absb);
+	pir_buf_printf(&f->body_buf, "    %%v%d = shr.i32 %%v%d, 16\n", top, bits);
+	pir_buf_printf(&f->body_buf, "    %%v%d = and.i32 %%v%d, 1\n", lsb, top);
+	pir_buf_printf(&f->body_buf, "    %%v%d = add.i32 %%v%d, 32767\n", bias, lsb);
+	pir_buf_printf(&f->body_buf, "    %%v%d = add.i32 %%v%d, %%v%d\n", rnd, bits, bias);
+	pir_buf_printf(&f->body_buf, "    %%v%d = shr.i32 %%v%d, 16\n", rnd_top, rnd);
+	pir_buf_printf(&f->body_buf, "    %%v%d = or.i32 %%v%d, 64\n", nan_top, top);
+	pir_buf_printf(&f->body_buf, "    %%v%d = select.i32 %%v%d, %%v%d, %%v%d\n", sel, is_nan, nan_top, rnd_top);
+	pir_buf_printf(&f->body_buf, "    %%v%d = trunc.i16 %%v%d\n", res, sel);
+	return res;
+}
+
+static int f64_to_f128_reg(PirFunc *f, int f64_reg)
+{
+	int x = pir_new_reg(f), sign = pir_new_reg(f), exp_s = pir_new_reg(f), exp = pir_new_reg(f);
+	int frac = pir_new_reg(f), is_z = pir_new_reg(f), is_inf = pir_new_reg(f);
+	int nexp = pir_new_reg(f), qe1 = pir_new_reg(f), qexp = pir_new_reg(f);
+	int s_sh = pir_new_reg(f), e_sh = pir_new_reg(f), f_hi = pir_new_reg(f);
+	int hi1 = pir_new_reg(f), hi = pir_new_reg(f), f_lo = pir_new_reg(f), lo = pir_new_reg(f);
+	int hi128 = pir_new_reg(f), hi_sh = pir_new_reg(f), lo128 = pir_new_reg(f), res = pir_new_reg(f);
+	pir_buf_printf(&f->body_buf, "    %%v%d = bitcast.i64 %%v%d\n", x, f64_reg);
+	pir_buf_printf(&f->body_buf, "    %%v%d = shr.i64 %%v%d, 63\n", sign, x);
+	pir_buf_printf(&f->body_buf, "    %%v%d = shr.i64 %%v%d, 52\n", exp_s, x);
+	pir_buf_printf(&f->body_buf, "    %%v%d = and.i64 %%v%d, 2047\n", exp, exp_s);
+	pir_buf_printf(&f->body_buf, "    %%v%d = and.i64 %%v%d, 4503599627370495\n", frac, x);
+	pir_buf_printf(&f->body_buf, "    %%v%d = cmp_eq.i64 %%v%d, 0\n", is_z, exp);
+	pir_buf_printf(&f->body_buf, "    %%v%d = cmp_eq.i64 %%v%d, 2047\n", is_inf, exp);
+	pir_buf_printf(&f->body_buf, "    %%v%d = add.i64 %%v%d, 15360\n", nexp, exp);
+	pir_buf_printf(&f->body_buf, "    %%v%d = select.i64 %%v%d, 32767, %%v%d\n", qe1, is_inf, nexp);
+	pir_buf_printf(&f->body_buf, "    %%v%d = select.i64 %%v%d, 0, %%v%d\n", qexp, is_z, qe1);
+	pir_buf_printf(&f->body_buf, "    %%v%d = shl.i64 %%v%d, 63\n", s_sh, sign);
+	pir_buf_printf(&f->body_buf, "    %%v%d = shl.i64 %%v%d, 48\n", e_sh, qexp);
+	pir_buf_printf(&f->body_buf, "    %%v%d = shr.i64 %%v%d, 4\n", f_hi, frac);
+	pir_buf_printf(&f->body_buf, "    %%v%d = or.i64 %%v%d, %%v%d\n", hi1, s_sh, e_sh);
+	pir_buf_printf(&f->body_buf, "    %%v%d = or.i64 %%v%d, %%v%d\n", hi, hi1, f_hi);
+	pir_buf_printf(&f->body_buf, "    %%v%d = and.i64 %%v%d, 15\n", f_lo, frac);
+	pir_buf_printf(&f->body_buf, "    %%v%d = shl.i64 %%v%d, 60\n", lo, f_lo);
+	pir_buf_printf(&f->body_buf, "    %%v%d = zext.i128 %%v%d\n", hi128, hi);
+	pir_buf_printf(&f->body_buf, "    %%v%d = shl.i128 %%v%d, 64\n", hi_sh, hi128);
+	pir_buf_printf(&f->body_buf, "    %%v%d = zext.i128 %%v%d\n", lo128, lo);
+	pir_buf_printf(&f->body_buf, "    %%v%d = or.i128 %%v%d, %%v%d\n", res, hi_sh, lo128);
+	return res;
+}
+
+static int f128_to_f64_reg(PirFunc *f, int f128_reg)
+{
+	int hi128 = pir_new_reg(f), hi = pir_new_reg(f), lo = pir_new_reg(f);
+	int sign = pir_new_reg(f), qexp_s = pir_new_reg(f), qexp = pir_new_reg(f);
+	int fhi_m = pir_new_reg(f), fhi_s = pir_new_reg(f), flo_s = pir_new_reg(f), frac = pir_new_reg(f);
+	int is_z = pir_new_reg(f), is_inf = pir_new_reg(f), nexp = pir_new_reg(f);
+	int de1 = pir_new_reg(f), dexp = pir_new_reg(f), dfrac = pir_new_reg(f);
+	int s_sh = pir_new_reg(f), e_sh = pir_new_reg(f), b1 = pir_new_reg(f), bits = pir_new_reg(f), res = pir_new_reg(f);
+	pir_buf_printf(&f->body_buf, "    %%v%d = shr.i128 %%v%d, 64\n", hi128, f128_reg);
+	pir_buf_printf(&f->body_buf, "    %%v%d = trunc.i64 %%v%d\n", hi, hi128);
+	pir_buf_printf(&f->body_buf, "    %%v%d = trunc.i64 %%v%d\n", lo, f128_reg);
+	pir_buf_printf(&f->body_buf, "    %%v%d = shr.i64 %%v%d, 63\n", sign, hi);
+	pir_buf_printf(&f->body_buf, "    %%v%d = shr.i64 %%v%d, 48\n", qexp_s, hi);
+	pir_buf_printf(&f->body_buf, "    %%v%d = and.i64 %%v%d, 32767\n", qexp, qexp_s);
+	pir_buf_printf(&f->body_buf, "    %%v%d = and.i64 %%v%d, 281474976710655\n", fhi_m, hi);
+	pir_buf_printf(&f->body_buf, "    %%v%d = shl.i64 %%v%d, 4\n", fhi_s, fhi_m);
+	pir_buf_printf(&f->body_buf, "    %%v%d = shr.i64 %%v%d, 60\n", flo_s, lo);
+	pir_buf_printf(&f->body_buf, "    %%v%d = or.i64 %%v%d, %%v%d\n", frac, fhi_s, flo_s);
+	pir_buf_printf(&f->body_buf, "    %%v%d = cmp_le_u.i64 %%v%d, 15360\n", is_z, qexp);
+	pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ge_u.i64 %%v%d, 17407\n", is_inf, qexp);
+	pir_buf_printf(&f->body_buf, "    %%v%d = sub.i64 %%v%d, 15360\n", nexp, qexp);
+	pir_buf_printf(&f->body_buf, "    %%v%d = select.i64 %%v%d, 2047, %%v%d\n", de1, is_inf, nexp);
+	pir_buf_printf(&f->body_buf, "    %%v%d = select.i64 %%v%d, 0, %%v%d\n", dexp, is_z, de1);
+	pir_buf_printf(&f->body_buf, "    %%v%d = select.i64 %%v%d, 0, %%v%d\n", dfrac, is_z, frac);
+	pir_buf_printf(&f->body_buf, "    %%v%d = shl.i64 %%v%d, 63\n", s_sh, sign);
+	pir_buf_printf(&f->body_buf, "    %%v%d = shl.i64 %%v%d, 52\n", e_sh, dexp);
+	pir_buf_printf(&f->body_buf, "    %%v%d = or.i64 %%v%d, %%v%d\n", b1, s_sh, e_sh);
+	pir_buf_printf(&f->body_buf, "    %%v%d = or.i64 %%v%d, %%v%d\n", bits, b1, dfrac);
+	pir_buf_printf(&f->body_buf, "    %%v%d = bitcast.f64 %%v%d\n", res, bits);
+	return res;
+}
+
 static int scalar_bits(PirContext *ctx, Type *t)
 {
 	t = pir_lower_type(t);
@@ -276,17 +383,17 @@ static int scalar_bits(PirContext *ctx, Type *t)
 		case TYPE_U8:   return 8;
 		case TYPE_I16:
 		case TYPE_U16:
-		case TYPE_F16:  return 16;
+		case TYPE_F16:
+		case TYPE_BF16: return 16;
 		case TYPE_I32:
 		case TYPE_U32:
-		case TYPE_BF16:
 		case TYPE_F32:  return 32;
 		case TYPE_I64:
 		case TYPE_U64:
-		case TYPE_F64:
-		case TYPE_F128: return 64;
+		case TYPE_F64:  return 64;
 		case TYPE_I128:
-		case TYPE_U128: return 128;
+		case TYPE_U128:
+		case TYPE_F128: return 128;
 		case TYPE_POINTER:
 		case TYPE_FUNC_PTR:
 		case TYPE_ANYFAULT:
@@ -351,6 +458,34 @@ PirVal pir_coerce_scalar(PirFunc *f, PirVal v, Type *dst_type)
 	if (dst_type->type_kind == TYPE_BOOL && src_type->type_kind != TYPE_BOOL)
 	{
 		return (PirVal){ .reg = pir_to_bool_i8(f, v), .type = type_bool, .is_addr = false };
+	}
+
+	if (src_type->type_kind == dst_type->type_kind)
+	{
+		v.type = dst_type;
+		return v;
+	}
+
+	/* Handle soft-represented floats (TYPE_BF16 stored as i16, TYPE_F128 stored as i128) */
+	if (src_type->type_kind == TYPE_BF16)
+	{
+		PirVal f32v = { .reg = bf16_to_f32_reg(f, v.reg), .type = type_float, .is_addr = false };
+		return pir_coerce_scalar(f, f32v, dst_type);
+	}
+	if (dst_type->type_kind == TYPE_BF16)
+	{
+		PirVal f32v = pir_coerce_scalar(f, v, type_float);
+		return (PirVal){ .reg = f32_to_bf16_reg(f, f32v.reg), .type = dst_type, .is_addr = false };
+	}
+	if (src_type->type_kind == TYPE_F128)
+	{
+		PirVal f64v = { .reg = f128_to_f64_reg(f, v.reg), .type = type_double, .is_addr = false };
+		return pir_coerce_scalar(f, f64v, dst_type);
+	}
+	if (dst_type->type_kind == TYPE_F128)
+	{
+		PirVal f64v = pir_coerce_scalar(f, v, type_double);
+		return (PirVal){ .reg = f64_to_f128_reg(f, f64v.reg), .type = dst_type, .is_addr = false };
 	}
 
 	const char *src_s = pir_scalar_type_str(f->ctx, src_type);
@@ -1190,18 +1325,22 @@ static void emit_switch_stmt(PirFunc *f, Ast *stmt)
 				PirVal to_v = pir_val_void();
 				pir_emit_expr(f, exprptr(cs->case_stmt.to_expr), &to_v);
 				int cv_r    = pir_emit_load_scalar(f, cond_slot, cond_type, 0);
-				PirVal lo_v = pir_coerce_scalar(f, case_v, cond_type);
-				PirVal hi_v = pir_coerce_scalar(f, to_v, cond_type);
-				const char *ts = pir_scalar_type_str(f->ctx, cond_type);
-				const char *ge = pir_type_is_scalar_float(cond_type) ? "fcmp_oge"
-				               : (type_is_signed(cond_type) ? "cmp_ge_s" : "cmp_ge_u");
-				const char *le = pir_type_is_scalar_float(cond_type) ? "fcmp_ole"
-				               : (type_is_signed(cond_type) ? "cmp_le_s" : "cmp_le_u");
+				Type *cmp_t = cond_type;
+				if (cmp_t->type_kind == TYPE_BF16) cmp_t = type_float;
+				else if (cmp_t->type_kind == TYPE_F128) cmp_t = type_double;
+				PirVal cv_v = pir_coerce_scalar(f, (PirVal){ .reg = cv_r, .type = cond_type, .is_addr = false }, cmp_t);
+				PirVal lo_v = pir_coerce_scalar(f, case_v, cmp_t);
+				PirVal hi_v = pir_coerce_scalar(f, to_v, cmp_t);
+				const char *ts = pir_scalar_type_str(f->ctx, cmp_t);
+				const char *ge = pir_type_is_scalar_float(cmp_t) ? "fcmp_oge"
+				               : (type_is_signed(cmp_t) ? "cmp_ge_s" : "cmp_ge_u");
+				const char *le = pir_type_is_scalar_float(cmp_t) ? "fcmp_ole"
+				               : (type_is_signed(cmp_t) ? "cmp_le_s" : "cmp_le_u");
 				int r1 = pir_new_reg(f);
 				int r2 = pir_new_reg(f);
 				matched_i8 = pir_new_reg(f);
-				pir_buf_printf(&f->body_buf, "    %%v%d = %s.%s %%v%d, %%v%d\n", r1, ge, ts, cv_r, lo_v.reg);
-				pir_buf_printf(&f->body_buf, "    %%v%d = %s.%s %%v%d, %%v%d\n", r2, le, ts, cv_r, hi_v.reg);
+				pir_buf_printf(&f->body_buf, "    %%v%d = %s.%s %%v%d, %%v%d\n", r1, ge, ts, cv_v.reg, lo_v.reg);
+				pir_buf_printf(&f->body_buf, "    %%v%d = %s.%s %%v%d, %%v%d\n", r2, le, ts, cv_v.reg, hi_v.reg);
 				pir_buf_printf(&f->body_buf, "    %%v%d = and.i8 %%v%d, %%v%d\n", matched_i8, r1, r2);
 			}
 			else if (cond_type->type_kind == TYPE_SLICE)
@@ -1228,17 +1367,21 @@ static void emit_switch_stmt(PirFunc *f, Ast *stmt)
 			else
 			{
 				int cv_r = pir_emit_load_scalar(f, cond_slot, cond_type, 0);
-				PirVal c2 = pir_coerce_scalar(f, case_v, cond_type);
+				Type *cmp_t = cond_type;
+				if (cmp_t->type_kind == TYPE_BF16) cmp_t = type_float;
+				else if (cmp_t->type_kind == TYPE_F128) cmp_t = type_double;
+				PirVal cv_v = pir_coerce_scalar(f, (PirVal){ .reg = cv_r, .type = cond_type, .is_addr = false }, cmp_t);
+				PirVal c2 = pir_coerce_scalar(f, case_v, cmp_t);
 				matched_i8 = pir_new_reg(f);
-				if (pir_type_is_scalar_float(cond_type))
+				if (pir_type_is_scalar_float(cmp_t))
 				{
 					pir_buf_printf(&f->body_buf, "    %%v%d = fcmp_oeq.%s %%v%d, %%v%d\n",
-					               matched_i8, pir_scalar_type_str(f->ctx, cond_type), cv_r, c2.reg);
+					               matched_i8, pir_scalar_type_str(f->ctx, cmp_t), cv_v.reg, c2.reg);
 				}
 				else
 				{
 					pir_buf_printf(&f->body_buf, "    %%v%d = cmp_eq.%s %%v%d, %%v%d\n",
-					               matched_i8, pir_scalar_type_str(f->ctx, cond_type), cv_r, c2.reg);
+					               matched_i8, pir_scalar_type_str(f->ctx, cmp_t), cv_v.reg, c2.reg);
 				}
 			}
 
@@ -1601,20 +1744,6 @@ void pir_emit_stmt_chain(PirFunc *f, AstId current)
  * Function Definition Emission
  * ========================================================================= */
 
-static const char *small_int_attr(Type *t)
-{
-	t = pir_lower_type(t);
-	switch (t->type_kind)
-	{
-		case TYPE_I8:
-		case TYPE_I16: return " signext";
-		case TYPE_BOOL:
-		case TYPE_U8:
-		case TYPE_U16: return " zeroext";
-		default:       return "";
-	}
-}
-
 void pir_emit_function_def(PirContext *ctx, Decl *fn)
 {
 	if (!fn || fn->decl_kind != DECL_FUNC || fn->is_extern || !fn->func_decl.body) return;
@@ -1680,7 +1809,7 @@ void pir_emit_function_def(PirContext *ctx, Decl *fn)
 		}
 		else
 		{
-			pir_buf_printf(&hdr, "%%v%d: %s%s", preg, pir_scalar_type_str(ctx, pt), small_int_attr(pt));
+			pir_buf_printf(&hdr, "%%v%d: %s%s", preg, pir_scalar_type_str(ctx, pt), pir_small_int_ext_attr(pt));
 		}
 		emitted_params++;
 
@@ -1716,7 +1845,7 @@ void pir_emit_function_def(PirContext *ctx, Decl *fn)
 	}
 	else
 	{
-		pir_buf_printf(&hdr, "%s cc \"c\"%s", pir_scalar_type_str(ctx, low_ret), small_int_attr(low_ret));
+		pir_buf_printf(&hdr, "%s cc \"c\"%s", pir_scalar_type_str(ctx, low_ret), pir_small_int_ext_attr(low_ret));
 	}
 	if (fn->func_decl.signature.attrs.noreturn) pir_buf_append(&hdr, " noreturn");
 	if (fn->func_decl.attr_noinline) pir_buf_append(&hdr, " noinline");

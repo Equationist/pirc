@@ -204,8 +204,9 @@ static bool encode_inst(I386EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             int32_t disp = (int32_t)ins->ops[2].u.imm;
             if (ins->width == 1u && val >= 4u) {
                 uint32_t btmp = (bas == 0u) ? 1u : 0u; /* ecx if bas==eax else eax */
+                uint32_t mem_bas = (bas == val) ? btmp : bas;
                 b1(ctx, 0x87u); emit_modrm_reg(ctx, btmp, val);
-                b1(ctx, 0x88u); emit_modrm_bd(ctx, btmp, bas, disp);
+                b1(ctx, 0x88u); emit_modrm_bd(ctx, btmp, mem_bas, disp);
                 b1(ctx, 0x87u); emit_modrm_reg(ctx, btmp, val);
             } else if (ins->width == 1u) {
                 b1(ctx, 0x88u); emit_modrm_bd(ctx, val, bas, disp);

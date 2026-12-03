@@ -203,9 +203,12 @@ static const char *get_raw_c_sym(Obj *var) {
   if (var->asm_name) {
     if (raw[0] == '\x01')
       raw++;
-    /* On Mach-O (aarch64-apple-darwin), pirc prepends '_' automatically;
-     * macOS SDK __DARWIN_ALIAS macros emit __asm("_sym"). Strip 1 leading '_'. */
-    if (opt_pir_target && strstr(opt_pir_target, "darwin") && raw[0] == '_')
+    /* On Mach-O (e.g. aarch64-apple-darwin / arm64-apple-macos), pirc prepends '_'
+     * automatically; macOS SDK __DARWIN_ALIAS macros emit __asm("_sym"). Strip 1 leading '_'. */
+    bool has_us_prefix = pir_tinfo.loaded
+        ? (pir_tinfo.sym_prefix[0] == '_')
+        : (opt_pir_target && (strstr(opt_pir_target, "darwin") || strstr(opt_pir_target, "macos")));
+    if (has_us_prefix && raw[0] == '_')
       raw++;
   }
   return raw;
@@ -357,10 +360,15 @@ static const char *pir_scalar_ty_name(Type *ty) {
 static bool is_darwin_a64_bitint_i32_abi(Type *ty) {
   if (!ty || ty->kind != TY_BITINT)
     return false;
-  if (is_x64_pir_target())
-    return false;
-  if (opt_pir_target && strstr(opt_pir_target, "darwin") == NULL)
-    return false;
+  if (pir_tinfo.loaded) {
+    if (strcmp(pir_tinfo.arch, "aarch64") != 0 || strcmp(pir_tinfo.os, "macos") != 0)
+      return false;
+  } else {
+    if (is_x64_pir_target())
+      return false;
+    if (opt_pir_target && !strstr(opt_pir_target, "darwin") && !strstr(opt_pir_target, "macos"))
+      return false;
+  }
   return ty->bit_cnt < 32 && ty->bit_cnt != 1 && ty->bit_cnt != 8 && ty->bit_cnt != 16;
 }
 
@@ -698,9 +706,25 @@ static const char *register_pir_sig(const char *def_str) {
   return name;
 }
 
+static bool pir_needs_i32_ext_attr(void) {
+  if (pir_tinfo.loaded) {
+    return !strcmp(pir_tinfo.arch, "powerpc64le") ||
+           !strcmp(pir_tinfo.arch, "s390x") ||
+           !strcmp(pir_tinfo.arch, "sparc64");
+  }
+  return opt_pir_target &&
+         (strncmp(opt_pir_target, "powerpc64", 9) == 0 ||
+          strncmp(opt_pir_target, "ppc64", 5) == 0 ||
+          strncmp(opt_pir_target, "s390x", 5) == 0 ||
+          strncmp(opt_pir_target, "sparc64", 7) == 0 ||
+          strncmp(opt_pir_target, "sparcv9", 7) == 0);
+}
+
 /* Format parameter type list + return type for `sig` declaration. */
 static const char *pir_int_ext_attr(Type *ty) {
-  if (!ty || !is_int_class(ty) || ty->size >= 4 || is_darwin_a64_bitint_i32_abi(ty))
+  if (!ty || !is_int_class(ty) || is_darwin_a64_bitint_i32_abi(ty))
+    return "";
+  if (ty->size > 4 || (ty->size == 4 && !pir_needs_i32_ext_attr()))
     return "";
   if (ty->kind == TY_BOOL || ty->is_unsigned)
     return " zeroext";
@@ -1060,16 +1084,24 @@ static PirVal emit_const_float(Type *ty, FPVal *fval) {
 
 static PirVal emit_ptr_add_imm(PirVal base, int64_t off);
 
-static void emit_complex_load(PirVal ptr, Type *cty, PirVal *out_re, PirVal *out_im) {
+static int32_t complex_elem_align(int32_t al, int32_t elem_sz) {
+  int32_t eff = al > 0 ? al : 1;
+  if (eff > elem_sz)
+    eff = elem_sz;
+  return align_floor_pow2(eff);
+}
+
+static void emit_complex_load(PirVal ptr, Type *cty, int32_t al, PirVal *out_re, PirVal *out_im) {
   ensure_open_block();
   bool is_f32 = (cty->kind == TY_CFLOAT);
   const char *ft = is_f32 ? "f32" : "f64";
-  int32_t al = is_f32 ? 4 : 8;
+  int32_t elem_sz = is_f32 ? 4 : 8;
+  int32_t load_al = complex_elem_align(al, elem_sz);
   int r0 = new_tid();
-  sb_printf(&fc->body_sb, "    %%t%d = load.%s %%t%d, align %d\n", r0, ft, ptr.id, al);
-  PirVal p1 = emit_ptr_add_imm(ptr, al);
+  sb_printf(&fc->body_sb, "    %%t%d = load.%s %%t%d, align %d\n", r0, ft, ptr.id, load_al);
+  PirVal p1 = emit_ptr_add_imm(ptr, elem_sz);
   int r1 = new_tid();
-  sb_printf(&fc->body_sb, "    %%t%d = load.%s %%t%d, align %d\n", r1, ft, p1.id, al);
+  sb_printf(&fc->body_sb, "    %%t%d = load.%s %%t%d, align %d\n", r1, ft, p1.id, load_al);
   *out_re = (PirVal){r0, ft};
   *out_im = (PirVal){r1, ft};
 }
@@ -1078,21 +1110,23 @@ static PirVal emit_complex_pack(PirVal re, PirVal im, Type *cty) {
   ensure_open_block();
   bool is_f32 = (cty->kind == TY_CFLOAT);
   const char *ft = is_f32 ? "f32" : "f64";
-  int32_t al = is_f32 ? 4 : 8;
+  int32_t elem_sz = is_f32 ? 4 : 8;
+  int32_t store_al = complex_elem_align(cty->align, elem_sz);
   int slot = emit_entry_alloca(cty->size, cty->align);
   int p0 = new_tid();
   sb_printf(&fc->body_sb, "    %%t%d = ptr_add.%s %%loc_%d, 0\n", p0, pir_ptr_int_ty(), slot);
-  sb_printf(&fc->body_sb, "    store.%s %%t%d, %%t%d, align %d\n", ft, re.id, p0, al);
-  PirVal p1 = emit_ptr_add_imm((PirVal){p0, "ptr"}, al);
-  sb_printf(&fc->body_sb, "    store.%s %%t%d, %%t%d, align %d\n", ft, im.id, p1.id, al);
+  sb_printf(&fc->body_sb, "    store.%s %%t%d, %%t%d, align %d\n", ft, re.id, p0, store_al);
+  PirVal p1 = emit_ptr_add_imm((PirVal){p0, "ptr"}, elem_sz);
+  sb_printf(&fc->body_sb, "    store.%s %%t%d, %%t%d, align %d\n", ft, im.id, p1.id, store_al);
   PirVal res = {p0, "ptr"};
   return res;
 }
 
-static PirVal emit_complex_muldiv(NodeKind kind, PirVal lv, PirVal rv, Type *cty) {
+static PirVal emit_complex_muldiv(NodeKind kind, PirVal lv, int32_t l_al,
+                                  PirVal rv, int32_t r_al, Type *cty) {
   PirVal ar, ai, br, bi;
-  emit_complex_load(lv, cty, &ar, &ai);
-  emit_complex_load(rv, cty, &br, &bi);
+  emit_complex_load(lv, cty, l_al, &ar, &ai);
+  emit_complex_load(rv, cty, r_al, &br, &bi);
   bool is_f32 = (cty->kind == TY_CFLOAT);
   const char *fn_name = (kind == ND_MUL) ? (is_f32 ? "__mulsc3" : "__muldc3")
                                          : (is_f32 ? "__divsc3" : "__divdc3");
@@ -1111,13 +1145,13 @@ static PirVal emit_complex_muldiv(NodeKind kind, PirVal lv, PirVal rv, Type *cty
   return res;
 }
 
-static PirVal emit_to_bool_i8(PirVal v, Type *from_ty) {
+static PirVal emit_to_bool_i8_al(PirVal v, Type *from_ty, int32_t al) {
   if (is_bitint_mem(from_ty))
     error("unsupported wide _BitInt boolean conversion");
   ensure_open_block();
   if (is_complex(from_ty)) {
     PirVal re, im;
-    emit_complex_load(v, from_ty, &re, &im);
+    emit_complex_load(v, from_ty, al, &re, &im);
     const char *ft = (from_ty->kind == TY_CFLOAT) ? "f32" : "f64";
     int c1 = new_tid();
     int c2 = new_tid();
@@ -1186,7 +1220,9 @@ static PirVal emit_bitint_norm(PirVal v, Type *ty) {
   return emit_bitint_norm_sb(&fc->body_sb, ref, v.ty, ty, v.id);
 }
 
-static PirVal emit_cast_val(PirVal v, Type *from_ty, Type *to_ty) {
+static PirVal emit_cast_val(PirVal v, Type *from_ty, Type *to_ty);
+
+static PirVal emit_cast_val_al(PirVal v, Type *from_ty, Type *to_ty, int32_t from_al) {
   ensure_open_block();
   if (to_ty->kind == TY_VOID)
     return pir_void_val();
@@ -1203,7 +1239,7 @@ static PirVal emit_cast_val(PirVal v, Type *from_ty, Type *to_ty) {
       if ((from_ty->kind == TY_CFLOAT) == (to_ty->kind == TY_CFLOAT))
         return v;
       PirVal re, im;
-      emit_complex_load(v, from_ty, &re, &im);
+      emit_complex_load(v, from_ty, from_al, &re, &im);
       re = emit_cast_val(re, src_elem, dst_elem);
       im = emit_cast_val(im, src_elem, dst_elem);
       return emit_complex_pack(re, im, to_ty);
@@ -1215,17 +1251,17 @@ static PirVal emit_cast_val(PirVal v, Type *from_ty, Type *to_ty) {
   }
   if (is_complex(from_ty)) {
     if (to_ty->kind == TY_BOOL)
-      return emit_to_bool_i8(v, from_ty);
+      return emit_to_bool_i8_al(v, from_ty, from_al);
     Type *src_elem = complex_elem_ty(from_ty);
     PirVal re, im;
-    emit_complex_load(v, from_ty, &re, &im);
+    emit_complex_load(v, from_ty, from_al, &re, &im);
     (void)im;
     return emit_cast_val(re, src_elem, to_ty);
   }
   if (is_mem_val_ty(to_ty))
     return v;
   if (to_ty->kind == TY_BOOL)
-    return emit_to_bool_i8(v, from_ty);
+    return emit_to_bool_i8_al(v, from_ty, from_al);
 
   const char *src_t = v.ty;
   const char *dst_t = pir_scalar_ty_name(to_ty);
@@ -1337,6 +1373,10 @@ static PirVal emit_cast_val(PirVal v, Type *from_ty, Type *to_ty) {
 
   /* Narrow _BitInt normalization if destination is sub-storage _BitInt(N) */
   return emit_bitint_norm(cur, to_ty);
+}
+
+static PirVal emit_cast_val(PirVal v, Type *from_ty, Type *to_ty) {
+  return emit_cast_val_al(v, from_ty, to_ty, from_ty->align);
 }
 
 typedef struct {
@@ -1518,6 +1558,43 @@ static int emit_load_le_bytes(PirVal addr, int32_t count, const char *vsuf) {
   return acc;
 }
 
+static int emit_load_be_bytes(PirVal addr, int32_t count, const char *vsuf) {
+  int acc = new_tid();
+  sb_printf(&fc->body_sb, "    %%t%d = const.i64 0\n", acc);
+  for (int32_t i = 0; i < count; i++) {
+    PirVal bp = emit_ptr_add_imm(addr, i);
+    int b = new_tid();
+    int b64 = new_tid();
+    sb_printf(&fc->body_sb, "    %%t%d = load.i8 %%t%d, align 1%s\n", b, bp.id, vsuf);
+    sb_printf(&fc->body_sb, "    %%t%d = zext.i64 %%t%d\n", b64, b);
+    int shift = (count - 1 - i) * 8;
+    int sh = b64;
+    if (shift > 0) {
+      sh = new_tid();
+      sb_printf(&fc->body_sb, "    %%t%d = shl.i64 %%t%d, %d [mask]\n", sh, b64, shift);
+    }
+    int nacc = new_tid();
+    sb_printf(&fc->body_sb, "    %%t%d = or.i64 %%t%d, %%t%d\n", nacc, acc, sh);
+    acc = nacc;
+  }
+  return acc;
+}
+
+static void emit_store_be_bytes(PirVal addr, int val64, int32_t count, const char *vsuf) {
+  for (int32_t i = 0; i < count; i++) {
+    PirVal bp = emit_ptr_add_imm(addr, i);
+    int shift = (count - 1 - i) * 8;
+    int src = val64;
+    if (shift > 0) {
+      src = new_tid();
+      sb_printf(&fc->body_sb, "    %%t%d = shr.i64 %%t%d, %d [mask]\n", src, val64, shift);
+    }
+    int b8 = new_tid();
+    sb_printf(&fc->body_sb, "    %%t%d = trunc.i8 %%t%d\n", b8, src);
+    sb_printf(&fc->body_sb, "    store.i8 %%t%d, %%t%d, align 1%s\n", b8, bp.id, vsuf);
+  }
+}
+
 static PirVal emit_bitfield_result(int val64, Member *mem) {
   int ret64 = val64;
   if (mem->bit_width < 64) {
@@ -1536,7 +1613,12 @@ static PirVal emit_bitfield_result(int val64, Member *mem) {
     return res;
   }
   int tr = new_tid();
-  sb_printf(&fc->body_sb, "    %%t%d = trunc.%s %%t%d\n", tr, dst_t, ret64);
+  if (pir_ty_bits(dst_t) > 64) {
+    bool is_u = mem->ty->is_unsigned || mem->ty->kind == TY_BOOL;
+    sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d\n", tr, is_u ? "zext" : "sext", dst_t, ret64);
+  } else {
+    sb_printf(&fc->body_sb, "    %%t%d = trunc.%s %%t%d\n", tr, dst_t, ret64);
+  }
   PirVal res = {tr, dst_t};
   return res;
 }
@@ -1549,8 +1631,40 @@ static PirVal emit_bitfield_load(PirVal addr, Member *mem, bool is_vol) {
   int32_t byte_skip = mem->bit_offset / 8;
   int32_t eff_off = mem->bit_offset % 8;
   int32_t fp = (eff_off + mem->bit_width + 7) / 8;
-  int32_t lo_bytes = fp > 8 ? 8 : fp;
   addr = emit_ptr_add_imm(addr, byte_skip);
+
+  if (pir_tinfo.is_big_endian) {
+    int32_t trail = fp * 8 - eff_off - mem->bit_width;
+    int acc;
+    if (fp <= 8) {
+      acc = emit_load_be_bytes(addr, fp, vsuf);
+      if (trail > 0) {
+        int s = new_tid();
+        sb_printf(&fc->body_sb, "    %%t%d = shr.i64 %%t%d, %d [mask]\n", s, acc, trail);
+        acc = s;
+      }
+    } else {
+      PirVal lo_addr = emit_ptr_add_imm(addr, 1);
+      int lo64 = emit_load_be_bytes(lo_addr, 8, vsuf);
+      int lo_part = lo64;
+      if (trail > 0) {
+        lo_part = new_tid();
+        sb_printf(&fc->body_sb, "    %%t%d = shr.i64 %%t%d, %d [mask]\n", lo_part, lo64, trail);
+      }
+      int b0 = new_tid();
+      int b0_64 = new_tid();
+      int hi_part = new_tid();
+      int nacc = new_tid();
+      sb_printf(&fc->body_sb, "    %%t%d = load.i8 %%t%d, align 1%s\n", b0, addr.id, vsuf);
+      sb_printf(&fc->body_sb, "    %%t%d = zext.i64 %%t%d\n", b0_64, b0);
+      sb_printf(&fc->body_sb, "    %%t%d = shl.i64 %%t%d, %d [mask]\n", hi_part, b0_64, 64 - trail);
+      sb_printf(&fc->body_sb, "    %%t%d = or.i64 %%t%d, %%t%d\n", nacc, lo_part, hi_part);
+      acc = nacc;
+    }
+    return emit_bitfield_result(acc, mem);
+  }
+
+  int32_t lo_bytes = fp > 8 ? 8 : fp;
   int acc = emit_load_le_bytes(addr, lo_bytes, vsuf);
 
   /* Shift out eff_off, merge 9th byte if bitfield crosses 64-bit boundary */
@@ -1579,11 +1693,14 @@ static PirVal emit_bitfield_store(PirVal val, PirVal addr, Member *mem, bool is_
     error("wide _BitInt(>64) bit-field is not yet supported in PIR backend");
   ensure_open_block();
   const char *vsuf = is_vol ? " [volatile]" : "";
-  /* Widen val to i64 */
+  /* Convert val to i64 */
   int v64 = val.id;
   if (strcmp(val.ty, "i64") != 0) {
     v64 = new_tid();
-    sb_printf(&fc->body_sb, "    %%t%d = zext.i64 %%t%d\n", v64, val.id);
+    if (pir_ty_bits(val.ty) > 64)
+      sb_printf(&fc->body_sb, "    %%t%d = trunc.i64 %%t%d\n", v64, val.id);
+    else
+      sb_printf(&fc->body_sb, "    %%t%d = zext.i64 %%t%d\n", v64, val.id);
   }
   if (mem->ty->kind == TY_BOOL) {
     int nb = new_tid();
@@ -1595,10 +1712,67 @@ static PirVal emit_bitfield_store(PirVal val, PirVal addr, Member *mem, bool is_
   int32_t byte_skip = mem->bit_offset / 8;
   int32_t eff_off = mem->bit_offset % 8;
   int32_t fp = (eff_off + mem->bit_width + 7) / 8;
-  int32_t lo_bytes = fp > 8 ? 8 : fp;
   addr = emit_ptr_add_imm(addr, byte_skip);
 
   uint64_t val_mask = (mem->bit_width >= 64) ? ~UINT64_C(0) : ((UINT64_C(1) << mem->bit_width) - 1);
+
+  if (pir_tinfo.is_big_endian) {
+    int32_t trail = fp * 8 - eff_off - mem->bit_width;
+    if (fp <= 8) {
+      int merged;
+      if (eff_off == 0 && (mem->bit_width % 8) == 0) {
+        merged = new_tid();
+        sb_printf(&fc->body_sb, "    %%t%d = and.i64 %%t%d, 0x%" PRIx64 "\n", merged, v64, val_mask);
+      } else {
+        int old = emit_load_be_bytes(addr, fp, vsuf);
+        uint64_t field_mask = val_mask << trail;
+        uint64_t clear_mask = ~field_mask;
+        int cleared = new_tid();
+        sb_printf(&fc->body_sb, "    %%t%d = and.i64 %%t%d, 0x%" PRIx64 "\n", cleared, old, clear_mask);
+        int masked = new_tid();
+        sb_printf(&fc->body_sb, "    %%t%d = and.i64 %%t%d, 0x%" PRIx64 "\n", masked, v64, val_mask);
+        int shifted = masked;
+        if (trail > 0) {
+          shifted = new_tid();
+          sb_printf(&fc->body_sb, "    %%t%d = shl.i64 %%t%d, %d [mask]\n", shifted, masked, trail);
+        }
+        merged = new_tid();
+        sb_printf(&fc->body_sb, "    %%t%d = or.i64 %%t%d, %%t%d\n", merged, cleared, shifted);
+      }
+      emit_store_be_bytes(addr, merged, fp, vsuf);
+    } else {
+      /* 9-byte BE bitfield: bottom (8 - eff_off) bits of byte 0 + top (64 - trail) bits of bytes 1..8 */
+      int hi_bits = 8 - eff_off;
+      uint32_t hi_mask = (1u << hi_bits) - 1u;
+      int ob0 = new_tid();
+      int cb0 = new_tid();
+      int vhi = new_tid();
+      int vhi8 = new_tid();
+      int mhi8 = new_tid();
+      int nb0 = new_tid();
+      sb_printf(&fc->body_sb, "    %%t%d = load.i8 %%t%d, align 1%s\n", ob0, addr.id, vsuf);
+      sb_printf(&fc->body_sb, "    %%t%d = and.i8 %%t%d, 0x%x\n", cb0, ob0, (~hi_mask) & 0xffu);
+      sb_printf(&fc->body_sb, "    %%t%d = shr.i64 %%t%d, %d [mask]\n", vhi, v64, 64 - trail);
+      sb_printf(&fc->body_sb, "    %%t%d = trunc.i8 %%t%d\n", vhi8, vhi);
+      sb_printf(&fc->body_sb, "    %%t%d = and.i8 %%t%d, 0x%x\n", mhi8, vhi8, hi_mask & 0xffu);
+      sb_printf(&fc->body_sb, "    %%t%d = or.i8 %%t%d, %%t%d\n", nb0, cb0, mhi8);
+      sb_printf(&fc->body_sb, "    store.i8 %%t%d, %%t%d, align 1%s\n", nb0, addr.id, vsuf);
+
+      PirVal lo_addr = emit_ptr_add_imm(addr, 1);
+      int old_lo = emit_load_be_bytes(lo_addr, 8, vsuf);
+      uint64_t keep_mask = (UINT64_C(1) << trail) - 1;
+      int clo = new_tid();
+      int vlo = new_tid();
+      int mlo = new_tid();
+      sb_printf(&fc->body_sb, "    %%t%d = and.i64 %%t%d, 0x%" PRIx64 "\n", clo, old_lo, keep_mask);
+      sb_printf(&fc->body_sb, "    %%t%d = shl.i64 %%t%d, %d [mask]\n", vlo, v64, trail);
+      sb_printf(&fc->body_sb, "    %%t%d = or.i64 %%t%d, %%t%d\n", mlo, clo, vlo);
+      emit_store_be_bytes(lo_addr, mlo, 8, vsuf);
+    }
+    return emit_bitfield_result(v64, mem);
+  }
+
+  int32_t lo_bytes = fp > 8 ? 8 : fp;
   int merged;
   if (eff_off == 0 && (mem->bit_width % 8) == 0) {
     /* Byte-aligned whole-byte bit-field: overwrites all touched bytes without RMW. */
@@ -2245,10 +2419,11 @@ static PirVal gen_expr_with_null_lhs(NodeKind kind, Node *orig_lhs, Type *ty, No
   Type *null_ty = ty;
   PirVal promoted_val = lhs_val;
   if (orig_lhs && is_bitfield(orig_lhs) && ty->kind != TY_BITINT) {
+    int int_bits = (int)(ty_int->size * 8);
     int bw = orig_lhs->m.member->bit_width;
-    if (bw < 32) {
+    if (bw < int_bits) {
       null_ty = ty_int;
-    } else if (bw == 32) {
+    } else if (bw == int_bits) {
       null_ty = ty->is_unsigned ? ty_uint : ty_int;
     }
     if (null_ty != ty && strcmp(lhs_val.ty, pir_scalar_ty_name(null_ty)) != 0)
@@ -2273,25 +2448,98 @@ static PirVal gen_expr_with_null_lhs(NodeKind kind, Node *orig_lhs, Type *ty, No
 
 static PirVal gen_ckd_arith(Node *node) {
   /* Evaluate checked overflow arithmetic using PIR HIR i128 arithmetic:
-   * widen lhs & rhs to i128, perform exact op, truncate to res_ty,
-   * re-extend back to i128, overflow = (reextended != exact). */
+   * - For <= 64-bit operands/result: widen lhs & rhs to i128, perform exact op,
+   *   truncate to res_ty, re-extend back to i128, overflow = (reextended != exact).
+   * - When any operand or result is TY_INT128: use PIR *_ovf_{s,u}.i128 directly. */
   ensure_open_block();
   Type *res_ty = node->m.target->ty->base;
-  if (is_bitint_mem(res_ty) || is_bitint_mem(node->m.lhs->ty) || is_bitint_mem(node->m.rhs->ty))
+  Type *lty = node->m.lhs->ty;
+  Type *rty = node->m.rhs->ty;
+  if (is_bitint_mem(res_ty) || is_bitint_mem(lty) || is_bitint_mem(rty))
     error_tok(node->tok, "wide _BitInt(>64) is not supported in checked arithmetic");
+
+  bool l_is128 = (lty->kind == TY_INT128);
+  bool r_is128 = (rty->kind == TY_INT128);
+  bool res_is128 = (res_ty->kind == TY_INT128);
+  bool lu = lty->is_unsigned || lty->kind == TY_BOOL;
+  bool ru = rty->is_unsigned || rty->kind == TY_BOOL;
+  bool resu = res_ty->is_unsigned || res_ty->kind == TY_BOOL;
+  bool has_i128 = l_is128 || r_is128 || res_is128;
+
+  bool use_ovf_u = false;
+  if (has_i128) {
+    bool can_s128 = (!l_is128 || !lu) && (!r_is128 || !ru);
+    bool can_u128 = lu && ru;
+    if (res_is128) {
+      if (!resu && can_s128)
+        use_ovf_u = false;
+      else if (resu && can_u128)
+        use_ovf_u = true;
+      else
+        error_tok(node->tok, "mixed signed/unsigned __int128 is not supported in checked arithmetic");
+    } else {
+      if (can_s128)
+        use_ovf_u = false;
+      else if (can_u128)
+        use_ovf_u = true;
+      else
+        error_tok(node->tok, "mixed signed/unsigned __int128 is not supported in checked arithmetic");
+    }
+  }
+
   PirVal dst_ptr = gen_expr(node->m.target);
   PirVal lv = gen_expr(node->m.lhs);
   PirVal rv = gen_expr(node->m.rhs);
 
-  int l128 = new_tid();
-  int r128 = new_tid();
-  bool lu = node->m.lhs->ty->is_unsigned || node->m.lhs->ty->kind == TY_BOOL;
-  bool ru = node->m.rhs->ty->is_unsigned || node->m.rhs->ty->kind == TY_BOOL;
-  sb_printf(&fc->body_sb, "    %%t%d = %s.i128 %%t%d\n", l128, lu ? "zext" : "sext", lv.id);
-  sb_printf(&fc->body_sb, "    %%t%d = %s.i128 %%t%d\n", r128, ru ? "zext" : "sext", rv.id);
+  int l128 = lv.id;
+  if (!l_is128) {
+    l128 = new_tid();
+    sb_printf(&fc->body_sb, "    %%t%d = %s.i128 %%t%d\n", l128, lu ? "zext" : "sext", lv.id);
+  }
+  int r128 = rv.id;
+  if (!r_is128) {
+    r128 = new_tid();
+    sb_printf(&fc->body_sb, "    %%t%d = %s.i128 %%t%d\n", r128, ru ? "zext" : "sext", rv.id);
+  }
 
   const char *op = (node->arith_kind == ND_ADD) ? "add"
                  : (node->arith_kind == ND_SUB) ? "sub" : "mul";
+  int32_t dst_al = effective_ptr_target_align(node->m.target, res_ty->align);
+
+  if (has_i128) {
+    int exact = new_tid();
+    int ovf128 = new_tid();
+    sb_printf(&fc->body_sb, "    %%t%d, %%t%d = %s_ovf_%s.i128 %%t%d, %%t%d\n",
+              exact, ovf128, op, use_ovf_u ? "u" : "s", l128, r128);
+    if (res_is128) {
+      emit_store_scalar((PirVal){exact, "i128"}, dst_ptr, res_ty, dst_al);
+      PirVal res = {ovf128, "i8"};
+      return res;
+    }
+    const char *rt = pir_scalar_ty_name(res_ty);
+    int trunc_v = new_tid();
+    sb_printf(&fc->body_sb, "    %%t%d = trunc.%s %%t%d\n", trunc_v, rt, exact);
+    PirVal store_v = emit_bitint_norm((PirVal){trunc_v, rt}, res_ty);
+    emit_store_scalar(store_v, dst_ptr, res_ty, dst_al);
+
+    int back128 = new_tid();
+    sb_printf(&fc->body_sb, "    %%t%d = %s.i128 %%t%d\n",
+              back128, resu ? "zext" : "sext", store_v.id);
+    int ovf_tr = new_tid();
+    sb_printf(&fc->body_sb, "    %%t%d = cmp_ne.i128 %%t%d, %%t%d\n", ovf_tr, back128, exact);
+    int ovf = new_tid();
+    sb_printf(&fc->body_sb, "    %%t%d = or.i8 %%t%d, %%t%d\n", ovf, ovf128, ovf_tr);
+    if (use_ovf_u != resu) {
+      int ovf_sign = new_tid();
+      int ovf2 = new_tid();
+      sb_printf(&fc->body_sb, "    %%t%d = cmp_lt_s.i128 %%t%d, 0\n", ovf_sign, exact);
+      sb_printf(&fc->body_sb, "    %%t%d = or.i8 %%t%d, %%t%d\n", ovf2, ovf, ovf_sign);
+      ovf = ovf2;
+    }
+    PirVal res = {ovf, "i8"};
+    return res;
+  }
+
   int exact = new_tid();
   sb_printf(&fc->body_sb, "    %%t%d = %s.i128 %%t%d, %%t%d [wrap]\n", exact, op, l128, r128);
 
@@ -2299,16 +2547,19 @@ static PirVal gen_ckd_arith(Node *node) {
   int trunc_v = new_tid();
   sb_printf(&fc->body_sb, "    %%t%d = trunc.%s %%t%d\n", trunc_v, rt, exact);
   PirVal store_v = emit_bitint_norm((PirVal){trunc_v, rt}, res_ty);
-  int32_t dst_al = effective_ptr_target_align(node->m.target, res_ty->align);
   emit_store_scalar(store_v, dst_ptr, res_ty, dst_al);
 
   int back128 = new_tid();
   sb_printf(&fc->body_sb, "    %%t%d = %s.i128 %%t%d\n",
-            back128, res_ty->is_unsigned ? "zext" : "sext", store_v.id);
+            back128, resu ? "zext" : "sext", store_v.id);
   int ovf = new_tid();
   sb_printf(&fc->body_sb, "    %%t%d = cmp_ne.i128 %%t%d, %%t%d\n", ovf, back128, exact);
   PirVal res = {ovf, "i8"};
   return res;
+}
+
+static bool is_decayed_va_list_param(Type *ty) {
+  return ty && ty->kind == TY_PTR && ty->base && ty->base->kind == TY_STRUCT;
 }
 
 static bool is_direct_scalar_local(Node *node, LocalInfo **out_li) {
@@ -2539,7 +2790,8 @@ static PirVal gen_expr(Node *node) {
         } else {
           w = (!node->ty->is_unsigned && ((int64_t)last_w < 0)) ? ~UINT64_C(0) : 0;
         }
-        PirVal cp = emit_ptr_add_imm((PirVal){p, "ptr"}, i * 8);
+        int64_t limb_off = pir_tinfo.is_big_endian ? (int64_t)(total_q - 1 - i) * 8 : (int64_t)i * 8;
+        PirVal cp = emit_ptr_add_imm((PirVal){p, "ptr"}, limb_off);
         PirVal cw = emit_const_int("i64", w);
         sb_printf(&fc->body_sb, "    store.i64 %%t%d, %%t%d, align 8\n", cw.id, cp.id);
       }
@@ -2568,7 +2820,7 @@ static PirVal gen_expr(Node *node) {
     PirVal lv = gen_expr(node->m.lhs);
     if (is_complex(node->m.lhs->ty)) {
       PirVal re, im;
-      emit_complex_load(lv, node->m.lhs->ty, &re, &im);
+      emit_complex_load(lv, node->m.lhs->ty, effective_lval_align(node->m.lhs), &re, &im);
       return node->kind == ND_REAL ? re : im;
     }
     if (node->kind == ND_REAL)
@@ -2590,7 +2842,7 @@ static PirVal gen_expr(Node *node) {
     ensure_open_block();
     if (is_complex(node->ty)) {
       PirVal re, im;
-      emit_complex_load(lv, node->ty, &re, &im);
+      emit_complex_load(lv, node->ty, effective_lval_align(node->m.lhs), &re, &im);
       int r0 = new_tid();
       int r1 = new_tid();
       sb_printf(&fc->body_sb, "    %%t%d = fneg.%s %%t%d\n", r0, re.ty, re.id);
@@ -2622,7 +2874,7 @@ static PirVal gen_expr(Node *node) {
     if (is_bitint_mem(node->m.lhs->ty))
       error_tok(node->tok, "wide _BitInt(>64) boolean conversion is not yet supported in PIR backend");
     PirVal lv = gen_expr(node->m.lhs);
-    PirVal b = emit_to_bool_i8(lv, node->m.lhs->ty);
+    PirVal b = emit_to_bool_i8_al(lv, node->m.lhs->ty, effective_lval_align(node->m.lhs));
     int inv = new_tid();
     int r = new_tid();
     const char *it = pir_scalar_ty_name(ty_int);
@@ -2665,7 +2917,7 @@ static PirVal gen_expr(Node *node) {
     PirVal rhs = gen_expr(node->m.rhs);
     if (!is_mem_val_ty(node->m.lhs->ty) && node->m.lhs->ty->kind != TY_ARRAY &&
         strcmp(rhs.ty, pir_scalar_ty_name(node->m.lhs->ty)) != 0)
-      rhs = emit_cast_val(rhs, node->m.rhs->ty, node->m.lhs->ty);
+      rhs = emit_cast_val_al(rhs, node->m.rhs->ty, node->m.lhs->ty, effective_lval_align(node->m.rhs));
     return emit_store_node(node->m.lhs, rhs, addr, node->m.rhs);
   }
 
@@ -2708,7 +2960,7 @@ static PirVal gen_expr(Node *node) {
 
   case ND_CAST: {
     PirVal lv = gen_expr(node->m.lhs);
-    return emit_cast_val(lv, node->m.lhs->ty, node->ty);
+    return emit_cast_val_al(lv, node->m.lhs->ty, node->ty, effective_lval_align(node->m.lhs));
   }
 
   case ND_INIT_SEQ: {
@@ -2751,7 +3003,7 @@ static PirVal gen_expr(Node *node) {
     int b_else = new_bid();
     int b_end = new_bid();
     PirVal cv = gen_expr(node->ctrl.cond);
-    PirVal cb = emit_to_bool_i8(cv, node->ctrl.cond->ty);
+    PirVal cb = emit_to_bool_i8_al(cv, node->ctrl.cond->ty, effective_lval_align(node->ctrl.cond));
     sb_printf(&fc->body_sb, "    br %%t%d, .cond_t_%d, .cond_e_%d\n", cb.id, b_then, b_else);
     fc->terminated = true;
 
@@ -2796,14 +3048,14 @@ static PirVal gen_expr(Node *node) {
     int b_rhs = new_bid();
     int b_end = new_bid();
     PirVal lv = gen_expr(node->m.lhs);
-    PirVal lb = emit_to_bool_i8(lv, node->m.lhs->ty);
+    PirVal lb = emit_to_bool_i8_al(lv, node->m.lhs->ty, effective_lval_align(node->m.lhs));
     sb_printf(&fc->body_sb, "    br %%t%d, .land_r_%d, .land_end_%d(0)\n", lb.id, b_rhs, b_end);
     fc->terminated = true;
 
     sb_printf(&fc->body_sb, "\n.land_r_%d:\n", b_rhs);
     fc->terminated = false;
     PirVal rv = gen_expr(node->m.rhs);
-    PirVal rb = emit_to_bool_i8(rv, node->m.rhs->ty);
+    PirVal rb = emit_to_bool_i8_al(rv, node->m.rhs->ty, effective_lval_align(node->m.rhs));
     if (!fc->terminated) {
       sb_printf(&fc->body_sb, "    jmp .land_end_%d(%%t%d)\n", b_end, rb.id);
       fc->terminated = true;
@@ -2823,14 +3075,14 @@ static PirVal gen_expr(Node *node) {
     int b_rhs = new_bid();
     int b_end = new_bid();
     PirVal lv = gen_expr(node->m.lhs);
-    PirVal lb = emit_to_bool_i8(lv, node->m.lhs->ty);
+    PirVal lb = emit_to_bool_i8_al(lv, node->m.lhs->ty, effective_lval_align(node->m.lhs));
     sb_printf(&fc->body_sb, "    br %%t%d, .lor_end_%d(1), .lor_r_%d\n", lb.id, b_end, b_rhs);
     fc->terminated = true;
 
     sb_printf(&fc->body_sb, "\n.lor_r_%d:\n", b_rhs);
     fc->terminated = false;
     PirVal rv = gen_expr(node->m.rhs);
-    PirVal rb = emit_to_bool_i8(rv, node->m.rhs->ty);
+    PirVal rb = emit_to_bool_i8_al(rv, node->m.rhs->ty, effective_lval_align(node->m.rhs));
     if (!fc->terminated) {
       sb_printf(&fc->body_sb, "    jmp .lor_end_%d(%%t%d)\n", b_end, rb.id);
       fc->terminated = true;
@@ -3035,7 +3287,7 @@ static PirVal gen_expr(Node *node) {
   }
 
   case ND_VA_START: {
-    PirVal ap_ptr = (is_x64_pir_target() && node->m.lhs->ty->kind == TY_PTR)
+    PirVal ap_ptr = is_decayed_va_list_param(node->m.lhs->ty)
                     ? gen_expr(node->m.lhs)
                     : gen_addr(node->m.lhs);
     sb_printf(&fc->body_sb, "    va_start %%t%d\n", ap_ptr.id);
@@ -3043,10 +3295,10 @@ static PirVal gen_expr(Node *node) {
   }
 
   case ND_VA_COPY: {
-    PirVal dst_ptr = (is_x64_pir_target() && node->m.lhs->ty->kind == TY_PTR)
+    PirVal dst_ptr = is_decayed_va_list_param(node->m.lhs->ty)
                      ? gen_expr(node->m.lhs)
                      : gen_addr(node->m.lhs);
-    PirVal src_ptr = (is_x64_pir_target() && node->m.rhs->ty->kind == TY_PTR)
+    PirVal src_ptr = is_decayed_va_list_param(node->m.rhs->ty)
                      ? gen_expr(node->m.rhs)
                      : gen_addr(node->m.rhs);
     sb_printf(&fc->body_sb, "    va_copy %%t%d, %%t%d\n", dst_ptr.id, src_ptr.id);
@@ -3056,7 +3308,7 @@ static PirVal gen_expr(Node *node) {
   case ND_VA_ARG: {
     /* ND_VA_ARG has type `T*` (wrapped by an outer ND_DEREF in parse.c).
      * Allocate a local buffer for T, fill it via va_arg / va_arg_buf, return ptr. */
-    PirVal ap_ptr = (is_x64_pir_target() && node->m.lhs->ty->kind == TY_PTR)
+    PirVal ap_ptr = is_decayed_va_list_param(node->m.lhs->ty)
                     ? gen_expr(node->m.lhs)
                     : gen_addr(node->m.lhs);
     Type *ty = node->ty->base;
@@ -3155,8 +3407,8 @@ static PirVal gen_expr(Node *node) {
     if (node->kind >= ND_EQ && node->kind <= ND_GE) {
       if (is_complex(lty)) {
         PirVal ar, ai, br, bi;
-        emit_complex_load(lv, lty, &ar, &ai);
-        emit_complex_load(rv, rty, &br, &bi);
+        emit_complex_load(lv, lty, effective_lval_align(node->m.lhs), &ar, &ai);
+        emit_complex_load(rv, rty, effective_lval_align(node->m.rhs), &br, &bi);
         int c1 = new_tid();
         int c2 = new_tid();
         int comb = new_tid();
@@ -3218,7 +3470,8 @@ static PirVal gen_expr(Node *node) {
       if (!is_complex(lty)) {
         /* real lv <op> complex rv */
         PirVal br, bi;
-        emit_complex_load(rv, node->ty, &br, &bi);
+        int32_t r_al = effective_lval_align(node->m.rhs);
+        emit_complex_load(rv, node->ty, r_al, &br, &bi);
         if (node->kind == ND_ADD) {
           int r0 = new_tid();
           sb_printf(&fc->body_sb, "    %%t%d = fadd.%s %%t%d, %%t%d\n", r0, br.ty, lv.id, br.id);
@@ -3242,12 +3495,12 @@ static PirVal gen_expr(Node *node) {
         FPVal zero = {0};
         PirVal z0 = emit_const_float(complex_elem_ty(node->ty), &zero);
         PirVal lpack = emit_complex_pack(lv, z0, node->ty);
-        return emit_complex_muldiv(ND_DIV, lpack, rv, node->ty);
+        return emit_complex_muldiv(ND_DIV, lpack, node->ty->align, rv, r_al, node->ty);
       }
       if (!is_complex(rty)) {
         /* complex lv <op> real rv */
         PirVal ar, ai;
-        emit_complex_load(lv, node->ty, &ar, &ai);
+        emit_complex_load(lv, node->ty, effective_lval_align(node->m.lhs), &ar, &ai);
         if (node->kind == ND_ADD || node->kind == ND_SUB) {
           const char *op = (node->kind == ND_ADD) ? "fadd" : "fsub";
           int r0 = new_tid();
@@ -3261,10 +3514,12 @@ static PirVal gen_expr(Node *node) {
         sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d, %%t%d\n", r1, op, ai.ty, ai.id, rv.id);
         return emit_complex_pack((PirVal){r0, ar.ty}, (PirVal){r1, ai.ty}, node->ty);
       }
+      int32_t l_al = effective_lval_align(node->m.lhs);
+      int32_t r_al = effective_lval_align(node->m.rhs);
       if (node->kind == ND_ADD || node->kind == ND_SUB) {
         PirVal ar, ai, br, bi;
-        emit_complex_load(lv, node->ty, &ar, &ai);
-        emit_complex_load(rv, node->ty, &br, &bi);
+        emit_complex_load(lv, node->ty, l_al, &ar, &ai);
+        emit_complex_load(rv, node->ty, r_al, &br, &bi);
         const char *op = (node->kind == ND_ADD) ? "fadd" : "fsub";
         int r0 = new_tid();
         int r1 = new_tid();
@@ -3272,7 +3527,7 @@ static PirVal gen_expr(Node *node) {
         sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d, %%t%d\n", r1, op, ai.ty, ai.id, bi.id);
         return emit_complex_pack((PirVal){r0, ar.ty}, (PirVal){r1, ai.ty}, node->ty);
       }
-      return emit_complex_muldiv(node->kind, lv, rv, node->ty);
+      return emit_complex_muldiv(node->kind, lv, l_al, rv, r_al, node->ty);
     }
 
     /* Floating-point arithmetic */
@@ -3422,7 +3677,7 @@ static void gen_stmt(Node *node) {
   case ND_IF: {
     int c = new_bid();
     PirVal cv = gen_expr(node->ctrl.cond);
-    PirVal cb = emit_to_bool_i8(cv, node->ctrl.cond->ty);
+    PirVal cb = emit_to_bool_i8_al(cv, node->ctrl.cond->ty, effective_lval_align(node->ctrl.cond));
     if (node->ctrl.els) {
       sb_printf(&fc->body_sb, "    br %%t%d, .if_t_%d, .if_e_%d\n", cb.id, c, c);
       fc->terminated = true;
@@ -3453,7 +3708,7 @@ static void gen_stmt(Node *node) {
     emit_label_id("for_cond", c);
     if (node->ctrl.cond) {
       PirVal cv = gen_expr(node->ctrl.cond);
-      PirVal cb = emit_to_bool_i8(cv, node->ctrl.cond->ty);
+      PirVal cb = emit_to_bool_i8_al(cv, node->ctrl.cond->ty, effective_lval_align(node->ctrl.cond));
       /* Branch to .brk when condition is false so .for_body is the fallthrough block! */
       int done = new_tid();
       sb_printf(&fc->body_sb, "    %%t%d = cmp_eq.i8 %%t%d, 0\n", done, cb.id);
@@ -3479,7 +3734,7 @@ static void gen_stmt(Node *node) {
     gen_stmt(node->ctrl.then);
     emit_label_id("cont", c);
     PirVal cv = gen_expr(node->ctrl.cond);
-    PirVal cb = emit_to_bool_i8(cv, node->ctrl.cond->ty);
+    PirVal cb = emit_to_bool_i8_al(cv, node->ctrl.cond->ty, effective_lval_align(node->ctrl.cond));
     sb_printf(&fc->body_sb, "    br %%t%d, .do_body_%d, .brk_%d\n", cb.id, c, c);
     fc->terminated = true;
     emit_label_id("brk", c);
@@ -3661,7 +3916,7 @@ static void gen_stmt(Node *node) {
         rv.ty = "i32";
       }
     } else if (strcmp(rv.ty, fc->ret_pir_ty) != 0) {
-      rv = emit_cast_val(rv, node->m.lhs->ty, rty);
+      rv = emit_cast_val_al(rv, node->m.lhs->ty, rty, effective_lval_align(node->m.lhs));
     }
     gen_defr(node);
     ensure_open_block();

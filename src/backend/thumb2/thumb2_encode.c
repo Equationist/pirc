@@ -622,7 +622,7 @@ static uint64_t t2_inst_max_bytes(const MFunc *mf, const MInst *mi) {
             return (off >= -32768 && off <= 32767) ? 8u : 20u;
         }
         case MI_T2_BC:
-            return (mi->aux_id != 0u) ? 16u : 12u;
+            return (mi->aux_id != 0u) ? 20u : 12u;
         case MI_T2_BR_Z: case MI_T2_BR_NZ: case MI_T2_CALL_IND:
         case MI_T2_FCVT_I2F: case MI_T2_FCVT_F2I: case MI_T2_ATOMIC_LD:
             return 12u;
@@ -647,10 +647,12 @@ static uint64_t t2_inst_max_bytes(const MFunc *mf, const MInst *mi) {
         }
         case MI_T2_ANDI: case MI_T2_ORI: case MI_T2_XORI: {
             uint32_t imm = (uint32_t)mi->ops[2].u.imm;
-            if (t2_is_mod_imm(imm) || t2_is_mod_imm(~imm)) return 4u;
+            if (t2_is_mod_imm(imm)) return 4u;
+            if (mi->op != MI_T2_XORI && t2_is_mod_imm(~imm)) return 4u;
+            if (mi->op == MI_T2_XORI && imm == 0xFFFFFFFFu) return 4u;
             if (mi->op == MI_T2_ANDI && (imm == 0xFFu || imm == 0xFFFFu ||
                 (imm > 0u && imm != 0xFFFFFFFFu && (imm & (imm + 1u)) == 0u))) return 4u;
-            return 12u;
+            return t2_is_mod_imm(~imm) ? 8u : 12u;
         }
         case MI_T2_BCI: {
             uint32_t imm = (uint32_t)mi->ops[1].u.imm;

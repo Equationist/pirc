@@ -244,7 +244,6 @@ static inline void enc_trap(I8051EncCtx *ctx)       { emit_u8(ctx, 0xA5u); }
 
 /* Bit instructions (2 bytes) */
 static inline void enc_clr_bit(I8051EncCtx *ctx, uint8_t bit)   { emit_u8(ctx, 0xC2u); emit_u8(ctx, bit); }
-static inline void enc_setb_bit(I8051EncCtx *ctx, uint8_t bit)  { emit_u8(ctx, 0xD2u); emit_u8(ctx, bit); }
 static inline void enc_cpl_bit(I8051EncCtx *ctx, uint8_t bit)   { emit_u8(ctx, 0xB2u); emit_u8(ctx, bit); }
 static inline void enc_mov_c_bit(I8051EncCtx *ctx, uint8_t bit) { emit_u8(ctx, 0xA2u); emit_u8(ctx, bit); }
 
@@ -2057,6 +2056,7 @@ static bool encode_inst(I8051EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_AVR_ATOMIC_LD: {
             MPReg d = ins->ops[0].u.preg, p = ins->ops[1].u.preg;
+            enc_push_dir(ctx, I8051_SFR_IE);
             enc_clr_bit(ctx, I8051_BIT_EA);
             emit_load_dptr(ctx, p, 0);
             enc_movx_a_dptr(ctx);
@@ -2069,13 +2069,14 @@ static bool encode_inst(I8051EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 enc_mov_reg_a(ctx, d, true);
                 dptr_advance_1(ctx);
             }
-            enc_setb_bit(ctx, I8051_BIT_EA);
+            enc_pop_dir(ctx, I8051_SFR_IE);
             state_kill_reg(ctx, d);
             return true;
         }
 
         case MI_AVR_ATOMIC_ST: {
             MPReg v = ins->ops[0].u.preg, p = ins->ops[1].u.preg;
+            enc_push_dir(ctx, I8051_SFR_IE);
             enc_clr_bit(ctx, I8051_BIT_EA);
             emit_load_dptr(ctx, p, 0);
             enc_mov_a_reg(ctx, v, false);
@@ -2086,7 +2087,7 @@ static bool encode_inst(I8051EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 enc_movx_dptr_a(ctx);
                 dptr_advance_1(ctx);
             }
-            enc_setb_bit(ctx, I8051_BIT_EA);
+            enc_pop_dir(ctx, I8051_SFR_IE);
             return true;
         }
 
@@ -2094,6 +2095,7 @@ static bool encode_inst(I8051EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             MPReg d = ins->ops[0].u.preg, p = ins->ops[1].u.preg, v = ins->ops[2].u.preg;
             PirRmwOp rop = (PirRmwOp)ins->aux_id;
             state_reset_all(ctx);
+            enc_push_dir(ctx, I8051_SFR_IE);
             enc_clr_bit(ctx, I8051_BIT_EA);
             emit_load_dptr(ctx, p, 0);
             enc_movx_a_dptr(ctx);
@@ -2111,7 +2113,7 @@ static bool encode_inst(I8051EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                     enc_alu_a_reg(ctx, alu_op, v, false);
                 }
                 enc_movx_dptr_a(ctx);
-                enc_setb_bit(ctx, I8051_BIT_EA);
+                enc_pop_dir(ctx, I8051_SFR_IE);
                 state_reset_all(ctx);
                 return true;
             }
@@ -2143,7 +2145,7 @@ static bool encode_inst(I8051EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             enc_inc_dptr(ctx);
             enc_mov_a_dir(ctx, I8051_T1);
             enc_movx_dptr_a(ctx);
-            enc_setb_bit(ctx, I8051_BIT_EA);
+            enc_pop_dir(ctx, I8051_SFR_IE);
             state_reset_all(ctx);
             return true;
         }
@@ -2152,6 +2154,7 @@ static bool encode_inst(I8051EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             MPReg d_old = ins->ops[0].u.preg, d_ok = ins->ops[1].u.preg;
             MPReg p = ins->ops[2].u.preg, exp = ins->ops[3].u.preg, des = ins->ops[4].u.preg;
             state_reset_all(ctx);
+            enc_push_dir(ctx, I8051_SFR_IE);
             enc_clr_bit(ctx, I8051_BIT_EA);
             emit_load_dptr(ctx, p, 0);
             enc_movx_a_dptr(ctx);
@@ -2192,7 +2195,7 @@ static bool encode_inst(I8051EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             enc_mov_reg_imm(ctx, d_ok, false, 0u);
             enc_mov_reg_imm(ctx, d_ok, true,  0u);
             patch_rel8_here(ctx, sjmp_d);
-            enc_setb_bit(ctx, I8051_BIT_EA);
+            enc_pop_dir(ctx, I8051_SFR_IE);
             state_reset_all(ctx);
             return true;
         }
@@ -2371,9 +2374,9 @@ static uint32_t i8051_est_inst_bytes(const MFunc *mf, const MInst *ins) {
         case MI_AVR_SHR:
         case MI_AVR_SAR:         return 48u;
         case MI_AVR_ATOMIC_LD:
-        case MI_AVR_ATOMIC_ST:   return 24u;
-        case MI_AVR_ATOMIC_RMW:  return 64u;
-        case MI_AVR_ATOMIC_CAS:  return 76u;
+        case MI_AVR_ATOMIC_ST:   return 28u;
+        case MI_AVR_ATOMIC_RMW:  return 68u;
+        case MI_AVR_ATOMIC_CAS:  return 80u;
         case MI_AVR_SWITCH_TBL: {
             uint32_t jtid = ins->ops[1].u.jtable_id;
             uint32_t nent = (jtid < mf->jtables.len) ? mf->jtables.data[jtid].num_entries : 0u;

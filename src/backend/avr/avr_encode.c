@@ -2003,33 +2003,51 @@ static bool avr_obj_emit_globals(PirCodeEmitter *em, const PirModule *mod,
                                  const PirTargetSpec *target) {
     AvrEncCtx *ctx = (AvrEncCtx *)em->ctx;
     bool has_progmem = false;
+    bool explicit_rw_progmem = false;
     for (uint32_t i = 0u; i < mod->globals.len; ++i) {
         const PirGlobal *g = &mod->globals.data[i];
         if (g->linkage != PIR_LINK_EXTERN && g->addrspace == 1u &&
             (!g->section || g->section[0] == '\0')) {
             has_progmem = true;
-            break;
+        }
+        if (g->linkage != PIR_LINK_EXTERN && g->section &&
+            strcmp(g->section, ".progmem.data") == 0 && g->seg != PIR_GSEG_RODATA) {
+            explicit_rw_progmem = true;
         }
     }
+    bool ok = false;
     if (!has_progmem) {
-        return pir_obj_emit_globals(ctx->obj, mod, target);
+        ok = pir_obj_emit_globals(ctx->obj, mod, target);
+    } else {
+        /* Route AVR addrspace(1) globals into .progmem.data ("a",@progbits) in Flash
+         * so lpm loads match asm_common.c + runtime/avr_mega1280.ld. */
+        PirModule mod_copy = *mod;
+        PirGlobal *gcopy = (PirGlobal *)malloc((size_t)mod->globals.len * sizeof(PirGlobal));
+        if (!gcopy) abort();
+        memcpy(gcopy, mod->globals.data, (size_t)mod->globals.len * sizeof(PirGlobal));
+        for (uint32_t i = 0u; i < mod->globals.len; ++i) {
+            if (gcopy[i].linkage != PIR_LINK_EXTERN && gcopy[i].addrspace == 1u &&
+                (!gcopy[i].section || gcopy[i].section[0] == '\0')) {
+                gcopy[i].section = ".progmem.data";
+                gcopy[i].seg     = PIR_GSEG_RODATA;
+            }
+        }
+        mod_copy.globals.data = gcopy;
+        ok = pir_obj_emit_globals(ctx->obj, &mod_copy, target);
+        free(gcopy);
     }
-    /* Route AVR addrspace(1) globals into .progmem.data ("a",@progbits) in Flash
-     * so lpm loads match asm_common.c + runtime/avr_mega1280.ld. */
-    PirModule mod_copy = *mod;
-    PirGlobal *gcopy = (PirGlobal *)malloc((size_t)mod->globals.len * sizeof(PirGlobal));
-    if (!gcopy) abort();
-    memcpy(gcopy, mod->globals.data, (size_t)mod->globals.len * sizeof(PirGlobal));
-    for (uint32_t i = 0u; i < mod->globals.len; ++i) {
-        if (gcopy[i].linkage != PIR_LINK_EXTERN && gcopy[i].addrspace == 1u &&
-            (!gcopy[i].section || gcopy[i].section[0] == '\0')) {
-            gcopy[i].section = ".progmem.data";
-            gcopy[i].seg     = PIR_GSEG_RODATA;
+    /* obj_buf.c marks custom sections with pointer relocations as is_write=true;
+     * .progmem.data lives in read-only Flash ("a",@progbits), so clear SHF_WRITE. */
+    if (ok && !explicit_rw_progmem) {
+        for (uint32_t i = 0u; i < ctx->obj->sec_len; ++i) {
+            PirObjSec *s = &ctx->obj->secs[i];
+            if (s->kind == PIR_SEC_CUSTOM && s->name &&
+                strcmp(s->name, ".progmem.data") == 0) {
+                s->is_write = false;
+                break;
+            }
         }
     }
-    mod_copy.globals.data = gcopy;
-    bool ok = pir_obj_emit_globals(ctx->obj, &mod_copy, target);
-    free(gcopy);
     return ok;
 }
 

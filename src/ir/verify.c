@@ -3382,6 +3382,7 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
                 if (ik == PIR_GITEM_INT) {
                     if (gi->item_scalar != PIR_SCALAR_VOID) {
                         verify_scalar_global_item(&v, g, gi->item_scalar, gi);
+                        check_lir_type(&v, pir_type_scalar(gi->item_scalar), g->src_line, "global item");
                         item_sz = pir_scalar_bits(gi->item_scalar, ptr_b) / 8u;
                     } else {
                         if (gi->int_hi != 0u || (gi->int_neg ? gi->int_lo > 128u : gi->int_lo > 255u)) {
@@ -3393,6 +3394,7 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
                     }
                 } else if (ik == PIR_GITEM_FLOAT && gi->item_scalar != PIR_SCALAR_VOID) {
                     verify_scalar_global_item(&v, g, gi->item_scalar, gi);
+                    check_lir_type(&v, pir_type_scalar(gi->item_scalar), g->src_line, "global item");
                     item_sz = pir_scalar_bits(gi->item_scalar, ptr_b) / 8u;
                 } else if (ik == PIR_GITEM_BYTES) {
                     item_sz = gi->len;

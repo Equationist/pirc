@@ -18,6 +18,7 @@
 #include "backend/backend.h"
 #include "obj/obj.h"
 
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -953,23 +954,40 @@ static bool encode_inst(XtEncCtx *ctx, const MFunc *mf, const MInst *ins) {
  * Function Layout, Fixup Resolution, and Emitter Vtable
  * ========================================================================= */
 
-static bool xt_invert_cond(MCond cc, MCond *out) {
+static bool xt_is_rel_cond(MCond cc) {
     switch (cc) {
-        case MCOND_EQ: *out = MCOND_NE; return true;
-        case MCOND_NE: *out = MCOND_EQ; return true;
-        case MCOND_LT: *out = MCOND_GE; return true;
-        case MCOND_GE: *out = MCOND_LT; return true;
-        case MCOND_GT: *out = MCOND_LE; return true;
-        case MCOND_LE: *out = MCOND_GT; return true;
-        case MCOND_CC: *out = MCOND_CS; return true;
-        case MCOND_CS: *out = MCOND_CC; return true;
-        case MCOND_HI: *out = MCOND_LS; return true;
-        case MCOND_LS: *out = MCOND_HI; return true;
+        case MCOND_EQ: case MCOND_NE:
+        case MCOND_LT: case MCOND_GE: case MCOND_GT: case MCOND_LE:
+        case MCOND_CC: case MCOND_CS: case MCOND_HI: case MCOND_LS:
+            return true;
         case MCOND_MI: case MCOND_PL: case MCOND_VS: case MCOND_VC:
         case MCOND_P:  case MCOND_NP:
             return false;
     }
     return false;
+}
+
+static void xt_free_buffers(XtEncCtx *ctx) {
+    free(ctx->body.data);
+    free(ctx->lits);
+    free(ctx->lit_refs);
+    free(ctx->fixups);
+    free(ctx->relocs);
+    ctx->body.data   = NULL;
+    ctx->body.len    = 0u;
+    ctx->body.cap    = 0u;
+    ctx->lits        = NULL;
+    ctx->lit_len     = 0u;
+    ctx->lit_cap     = 0u;
+    ctx->lit_refs    = NULL;
+    ctx->lit_ref_len = 0u;
+    ctx->lit_ref_cap = 0u;
+    ctx->fixups      = NULL;
+    ctx->fix_len     = 0u;
+    ctx->fix_cap     = 0u;
+    ctx->relocs      = NULL;
+    ctx->reloc_len   = 0u;
+    ctx->reloc_cap   = 0u;
 }
 
 static uint64_t xt_max_inst_bytes(const MInst *ins) {
@@ -1097,9 +1115,9 @@ static bool xt_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                 const MInst *jmp = &blk->insts.data[j + 1u];
                 uint32_t t_r = redir_blk(ctx, ins->ops[3].u.block_id);
                 uint32_t f_r = redir_blk(ctx, jmp->ops[0].u.block_id);
-                MCond inv_cc;
                 bool want_inv = (t_r == next_b) || (f_r != next_b && f_r <= b && t_r > b);
-                if (want_inv && xt_invert_cond(ins->ops[0].u.cond, &inv_cc)) {
+                if (want_inv && xt_is_rel_cond(ins->ops[0].u.cond)) {
+                    MCond inv_cc = pir_asm_invert_cond(ins->ops[0].u.cond);
                     MInst inv_bcc = *ins;
                     inv_bcc.ops[0] = mop_cond(inv_cc);
                     inv_bcc.ops[3] = mop_block(f_r);
@@ -1135,31 +1153,15 @@ static bool xt_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
         }
     }
 
-    /* Pass 2: emit backward literal pool immediately before 4-byte-aligned function entry. */
-    uint64_t lit_base = 0u;
-    uint64_t fn_start = 0u;
-    uint32_t fn_sym   = 0u;
+    /* Pass 2: validate & patch all l32r/branch fixups in ctx->body BEFORE
+     * mutating ctx->obj so any out-of-range offset fails cleanly without
+     * leaving partial literal pool bytes, relocations, or symbols behind. */
     if (ok) {
-        pir_obj_sec_align(ctx->obj, ctx->cur_sec, 4u);
-        lit_base = cur_sec_pos(ctx);
-        for (uint32_t i = 0u; i < ctx->lit_len; ++i) {
-            const XtLitEntry *le = &ctx->lits[i];
-            if (le->kind == XT_LIT_CONST) {
-                pir_obj_emit_u32_le(ctx->obj, ctx->cur_sec, le->val);
-            } else {
-                uint64_t slot_off = cur_sec_pos(ctx);
-                pir_obj_emit_u32_le(ctx->obj, ctx->cur_sec, 0u);
-                pir_obj_add_reloc(ctx->obj, ctx->cur_sec, slot_off,
-                                  le->sym_idx, PIR_REL_ABS32, le->addend);
-            }
-        }
+        uint64_t sec_pos  = cur_sec_pos(ctx);
+        uint64_t lit_base = (sec_pos + 3u) & ~UINT64_C(3);
+        uint64_t fn_start = lit_base + (uint64_t)ctx->lit_len * 4u;
 
-        /* Function entry is already 4-byte aligned (lit_base % 4 == 0, each literal is 4B). */
-        fn_start = cur_sec_pos(ctx);
-        fn_sym = pir_obj_define_sym(ctx->obj, fn->name, false, ctx->cur_sec,
-                                    fn_start, ctx->body.len, xt_bind(fn->linkage), PIR_SYM_FUNC);
-
-        /* Patch all backward l32r instructions in body. */
+        /* Validate & patch all backward l32r instructions in body. */
         for (uint32_t i = 0u; i < ctx->lit_ref_len && ok; ++i) {
             const XtLitRef *ref = &ctx->lit_refs[i];
             uint64_t lit_off = lit_base + (uint64_t)ref->lit_id * 4u;
@@ -1167,6 +1169,8 @@ static bool xt_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
             uint64_t base    = (pc + 3u) & ~UINT64_C(3);
             int64_t  diff    = (int64_t)lit_off - (int64_t)base;
             if ((diff & 3) != 0 || diff >= 0 || diff < -262144) {
+                fprintf(stderr, "xtensa_encode: l32r offset out of range (%" PRId64 ") in %s\n",
+                        diff, fn->name ? fn->name : "<anon>");
                 ok = false;
                 break;
             }
@@ -1175,7 +1179,7 @@ static bool xt_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
             buf_patch_u24(&ctx->body, ref->body_pos, w);
         }
 
-        /* Patch all intra-function branch fixups (j, b<cc>, b<cc>z). */
+        /* Validate & patch all intra-function branch fixups (j, b<cc>, b<cc>z). */
         for (uint32_t i = 0u; i < ctx->fix_len && ok; ++i) {
             const XtFixup *fx = &ctx->fixups[i];
             if (fx->target_b >= nb) {
@@ -1185,19 +1189,53 @@ static bool xt_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
             int64_t diff = (int64_t)blk_off[fx->target_b] - (int64_t)(fx->body_pos + 4u);
             uint32_t w = buf_read_u24(&ctx->body, fx->body_pos);
             if (fx->kind == XT_FIX_J) {
-                if (diff < -131072 || diff > 131071) { ok = false; break; }
+                if (diff < -131072 || diff > 131071) {
+                    fprintf(stderr, "xtensa_encode: j displacement out of range (%" PRId64 ") in %s\n",
+                            diff, fn->name ? fn->name : "<anon>");
+                    ok = false;
+                    break;
+                }
                 w = (w & 0x3Fu) | (((uint32_t)(int32_t)diff & 0x3FFFFu) << 6u);
             } else if (fx->kind == XT_FIX_BCC) {
-                if (diff < -128 || diff > 127) { ok = false; break; }
+                if (diff < -128 || diff > 127) {
+                    fprintf(stderr, "xtensa_encode: b<cc> displacement out of range (%" PRId64 ") in %s\n",
+                            diff, fn->name ? fn->name : "<anon>");
+                    ok = false;
+                    break;
+                }
                 w = (w & 0x00FFFFu) | (((uint32_t)(int32_t)diff & 0xFFu) << 16u);
             } else { /* XT_FIX_BCCZ */
-                if (diff < -2048 || diff > 2047) { ok = false; break; }
+                if (diff < -2048 || diff > 2047) {
+                    fprintf(stderr, "xtensa_encode: b<cc>z displacement out of range (%" PRId64 ") in %s\n",
+                            diff, fn->name ? fn->name : "<anon>");
+                    ok = false;
+                    break;
+                }
                 w = (w & 0x000FFFu) | (((uint32_t)(int32_t)diff & 0xFFFu) << 12u);
             }
             buf_patch_u24(&ctx->body, fx->body_pos, w);
         }
 
         if (ok) {
+            /* Emit backward literal pool immediately before 4-byte-aligned function entry. */
+            pir_obj_sec_align(ctx->obj, ctx->cur_sec, 4u);
+            for (uint32_t i = 0u; i < ctx->lit_len; ++i) {
+                const XtLitEntry *le = &ctx->lits[i];
+                if (le->kind == XT_LIT_CONST) {
+                    pir_obj_emit_u32_le(ctx->obj, ctx->cur_sec, le->val);
+                } else {
+                    uint64_t slot_off = cur_sec_pos(ctx);
+                    pir_obj_emit_u32_le(ctx->obj, ctx->cur_sec, 0u);
+                    pir_obj_add_reloc(ctx->obj, ctx->cur_sec, slot_off,
+                                      le->sym_idx, PIR_REL_ABS32, le->addend);
+                }
+            }
+
+            /* Function entry is already 4-byte aligned (lit_base % 4 == 0, each literal is 4B). */
+            uint32_t fn_sym = pir_obj_define_sym(ctx->obj, fn->name, false, ctx->cur_sec,
+                                                 fn_start, ctx->body.len, xt_bind(fn->linkage),
+                                                 PIR_SYM_FUNC);
+
             /* Stream finalized machine code bytes and body relocations into section. */
             if (ctx->body.len > 0u) {
                 pir_obj_emit_bytes(ctx->obj, ctx->cur_sec, ctx->body.data, ctx->body.len);
@@ -1248,16 +1286,7 @@ static bool xt_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
     free(blk_skip);
 
     if (!ok) {
-        free(ctx->body.data);
-        free(ctx->lits);
-        free(ctx->lit_refs);
-        free(ctx->fixups);
-        free(ctx->relocs);
-        ctx->body.data = NULL;
-        ctx->lits      = NULL;
-        ctx->lit_refs  = NULL;
-        ctx->fixups    = NULL;
-        ctx->relocs    = NULL;
+        xt_free_buffers(ctx);
     }
     return ok;
 }
@@ -1273,26 +1302,7 @@ static bool xt_obj_emit_footer(PirCodeEmitter *em, const PirModule *mod,
     (void)mod;
     (void)target;
     XtEncCtx *ctx = (XtEncCtx *)em->ctx;
-    free(ctx->body.data);
-    free(ctx->lits);
-    free(ctx->lit_refs);
-    free(ctx->fixups);
-    free(ctx->relocs);
-    ctx->body.data   = NULL;
-    ctx->body.len    = 0u;
-    ctx->body.cap    = 0u;
-    ctx->lits        = NULL;
-    ctx->lit_len     = 0u;
-    ctx->lit_cap     = 0u;
-    ctx->lit_refs    = NULL;
-    ctx->lit_ref_len = 0u;
-    ctx->lit_ref_cap = 0u;
-    ctx->fixups      = NULL;
-    ctx->fix_len     = 0u;
-    ctx->fix_cap     = 0u;
-    ctx->relocs      = NULL;
-    ctx->reloc_len   = 0u;
-    ctx->reloc_cap   = 0u;
+    xt_free_buffers(ctx);
     return true;
 }
 

@@ -1329,18 +1329,26 @@ static bool ppc32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
             fprintf(out, "%sBB%u_%u:\n", lp, mf->fn_index, b);
         }
 
-        /* Build working instruction buffer (inlining trailing single-pred copy trampoline). */
+        /* Build working instruction buffer (inlining any chain of single-pred copy trampolines). */
         uint32_t blen = blk->insts.len;
-        uint32_t extra = 0u;
-        uint32_t inline_tb = nb;
+        uint32_t chain_extra = 0u;
+        uint32_t last_inlined = b;
         if (blen > 0u && blk->insts.data[blen - 1u].op == MI_PPC_B) {
-            uint32_t tb = blk_redir[blk->insts.data[blen - 1u].ops[0].u.block_id];
-            if (tb < nb && tramp_inlined[tb]) {
-                inline_tb = tb;
-                extra = mf->blocks.data[tb].insts.len;
+            uint32_t cur_tb = blk_redir[blk->insts.data[blen - 1u].ops[0].u.block_id];
+            uint32_t hops = 0u;
+            while (cur_tb < nb && tramp_inlined[cur_tb] && hops < nb) {
+                const MBlock *tblk = &mf->blocks.data[cur_tb];
+                chain_extra += tblk->insts.len;
+                last_inlined = cur_tb;
+                ++hops;
+                if (tblk->insts.len == 0u ||
+                    tblk->insts.data[tblk->insts.len - 1u].op != MI_PPC_B) {
+                    break;
+                }
+                cur_tb = blk_redir[tblk->insts.data[tblk->insts.len - 1u].ops[0].u.block_id];
             }
         }
-        uint32_t need = blen + extra + 4u;
+        uint32_t need = blen + chain_extra + 4u;
         if (need > cap) {
             cap = need * 2u;
             buf = (MInst *)realloc(buf, (size_t)cap * sizeof(MInst));
@@ -1349,26 +1357,39 @@ static bool ppc32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
         }
         uint32_t len = 0u;
         for (uint32_t j = 0u; j < blen; ++j) {
-            if (inline_tb < nb && j + 1u == blen) break; /* drop `b tb` */
+            if (last_inlined != b && j + 1u == blen) break; /* drop `b tb` */
             const MInst *ins = &blk->insts.data[j];
             if (ins->op == MI_NOP) continue;
             if (ins->op == MI_PPC_MR && ins->ops[0].u.preg == ins->ops[1].u.preg) continue;
             if (ins->op == MI_PPC_FMR && ins->ops[0].u.preg == ins->ops[1].u.preg) continue;
             buf[len++] = *ins;
         }
-        if (inline_tb < nb) {
-            const MBlock *tb = &mf->blocks.data[inline_tb];
-            for (uint32_t j = 0u; j < tb->insts.len; ++j) {
-                const MInst *ins = &tb->insts.data[j];
-                if (ins->op == MI_NOP) continue;
-                if (ins->op == MI_PPC_MR && ins->ops[0].u.preg == ins->ops[1].u.preg) continue;
-                if (ins->op == MI_PPC_FMR && ins->ops[0].u.preg == ins->ops[1].u.preg) continue;
-                buf[len++] = *ins;
+        if (last_inlined != b) {
+            uint32_t cur_tb = blk_redir[blk->insts.data[blen - 1u].ops[0].u.block_id];
+            uint32_t hops = 0u;
+            while (cur_tb < nb && tramp_inlined[cur_tb] && hops < nb) {
+                const MBlock *tblk = &mf->blocks.data[cur_tb];
+                uint32_t next_tb = nb;
+                if (tblk->insts.len > 0u &&
+                    tblk->insts.data[tblk->insts.len - 1u].op == MI_PPC_B) {
+                    next_tb = blk_redir[tblk->insts.data[tblk->insts.len - 1u].ops[0].u.block_id];
+                }
+                bool more = (next_tb < nb && tramp_inlined[next_tb] && hops + 1u < nb);
+                for (uint32_t j = 0u; j < tblk->insts.len; ++j) {
+                    if (more && j + 1u == tblk->insts.len) break; /* drop intermediate `b next_tb` */
+                    const MInst *ins = &tblk->insts.data[j];
+                    if (ins->op == MI_NOP) continue;
+                    if (ins->op == MI_PPC_MR && ins->ops[0].u.preg == ins->ops[1].u.preg) continue;
+                    if (ins->op == MI_PPC_FMR && ins->ops[0].u.preg == ins->ops[1].u.preg) continue;
+                    buf[len++] = *ins;
+                }
+                ++hops;
+                cur_tb = next_tb;
             }
         }
 
         /* Compute per-instruction live_after backwards and eliminate dead pure instructions. */
-        PpcLiveMask cur_live = (inline_tb < nb) ? live_out[inline_tb] : live_out[b];
+        PpcLiveMask cur_live = live_out[last_inlined];
         if (len > 0u) {
             /* Iteratively strip dead pure instructions (2 passes catch chains like dead li+add). */
             for (int pass = 0; pass < 2; ++pass) {
@@ -1505,7 +1526,7 @@ static bool ppc32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
                 buf[j + 4u].op == MI_PPC_ANDI && buf[j + 4u].ops[2].u.imm == 65535) {
                 unsigned t = gp_num(ins->ops[0].u.preg);
                 unsigned s = gp_num(ins->ops[1].u.preg);
-                if (t != s &&
+                if (t != s && t != 0u &&
                     gp_num(buf[j + 1u].ops[0].u.preg) == t &&
                     gp_num(buf[j + 1u].ops[1].u.preg) == t &&
                     gp_num(buf[j + 2u].ops[0].u.preg) == s &&
@@ -1526,7 +1547,8 @@ static bool ppc32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
             /* 3b) 4-insn post-inc peephole (when leading andi. was already elided):
              *   addi t, s, 1; mr s, t; addi t, t, -1; andi. t, t, 65535 (t != s)
              * ==>
-             *   andi. t, s, 65535; addi s, t, 1 */
+             *   andi. t, s, 65535; addi s, s, 1
+             * (Preserves all 32 bits of s while masking t to 16 bits and setting CR0!) */
             if (j + 3u < len &&
                 ins->op == MI_PPC_ADDI && ins->ops[2].u.imm == 1 &&
                 buf[j + 1u].op == MI_PPC_MR &&
@@ -1534,7 +1556,7 @@ static bool ppc32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
                 buf[j + 3u].op == MI_PPC_ANDI && buf[j + 3u].ops[2].u.imm == 65535) {
                 unsigned t = gp_num(ins->ops[0].u.preg);
                 unsigned s = gp_num(ins->ops[1].u.preg);
-                if (t != s &&
+                if (t != s && s != 0u && t != 0u &&
                     gp_num(buf[j + 1u].ops[0].u.preg) == s &&
                     gp_num(buf[j + 1u].ops[1].u.preg) == t &&
                     gp_num(buf[j + 2u].ops[0].u.preg) == t &&
@@ -1542,7 +1564,7 @@ static bool ppc32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
                     gp_num(buf[j + 3u].ops[0].u.preg) == t &&
                     gp_num(buf[j + 3u].ops[1].u.preg) == t) {
                     fprintf(out, "\tandi. %u, %u, 65535\n", t, s);
-                    fprintf(out, "\taddi %u, %u, 1\n", s, t);
+                    fprintf(out, "\taddi %u, %u, 1\n", s, s);
                     cr0_valid = true;
                     cr0_nonneg = true;
                     cr0_reg = t;
@@ -1651,7 +1673,9 @@ static bool ppc32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
                     lha_m.ops[0].u.preg = buf[j + 1u].ops[0].u.preg;
                     lha_m.is_signed = true;
                     emit_inst_rec(ctx, mf, &lha_m, false);
-                    if (cr0_valid && cr0_reg == d) cr0_valid = false;
+                    if (cr0_valid && (cr0_reg == d || (ins->aux_id == 2u && cr0_reg == base_r))) {
+                        cr0_valid = false;
+                    }
                     j += 1u;
                     continue;
                 }

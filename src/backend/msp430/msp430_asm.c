@@ -778,24 +778,26 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         case MI_AVR_ATOMIC_LD: {
             MPReg d = ins->ops[0].u.preg, p = ins->ops[1].u.preg;
             const char *suf = (ins->width == 1u) ? ".b" : "";
-            fprintf(out, "\tdint\n\tnop\n\tmov%s @%s, %s\n\teint\n", suf, rname(p), rname(d));
+            fprintf(out, "\tpush r2\n\tdint\n\tnop\n\tmov%s @%s, %s\n\tpop r2\n",
+                    suf, rname(p), rname(d));
             return;
         }
 
         case MI_AVR_ATOMIC_ST: {
             MPReg v = ins->ops[0].u.preg, p = ins->ops[1].u.preg;
             const char *suf = (ins->width == 1u) ? ".b" : "";
-            fprintf(out, "\tdint\n\tnop\n\tmov%s %s, 0(%s)\n\teint\n", suf, rname(v), rname(p));
+            fprintf(out, "\tpush r2\n\tdint\n\tnop\n\tmov%s %s, 0(%s)\n\tpop r2\n",
+                    suf, rname(v), rname(p));
             return;
         }
 
         case MI_AVR_ATOMIC_RMW: {
             MPReg d = ins->ops[0].u.preg, p = ins->ops[1].u.preg, v = ins->ops[2].u.preg;
             const char *suf = (ins->width == 1u) ? ".b" : "";
-            fprintf(out, "\tdint\n\tnop\n");
+            fprintf(out, "\tpush r2\n\tdint\n\tnop\n");
             fprintf(out, "\tmov%s @%s, %s\n", suf, rname(p), rname(d));
             if ((PirRmwOp)ins->aux_id == PIR_RMW_XCHG) {
-                fprintf(out, "\tmov%s %s, 0(%s)\n\teint\n", suf, rname(v), rname(p));
+                fprintf(out, "\tmov%s %s, 0(%s)\n\tpop r2\n", suf, rname(v), rname(p));
                 return;
             }
             MPReg nv = pick_tmp(d, p, v);
@@ -846,7 +848,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             if (save_r12) {
                 fprintf(out, "\tpop r12\n");
             }
-            fprintf(out, "\teint\n");
+            fprintf(out, "\tpop r2\n");
             return;
         }
 
@@ -855,7 +857,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             MPReg p = ins->ops[2].u.preg, exp = ins->ops[3].u.preg, des = ins->ops[4].u.preg;
             const char *suf = (ins->width == 1u) ? ".b" : "";
             uint32_t seq = ctx->local_seq++;
-            fprintf(out, "\tdint\n\tnop\n");
+            fprintf(out, "\tpush r2\n\tdint\n\tnop\n");
             fprintf(out, "\tmov%s @%s, %s\n", suf, rname(p), rname(d_old));
             fprintf(out, "\tcmp %s, %s\n", rname(exp), rname(d_old));
             fprintf(out, "\tjne %scas_f_%u\n", lp, seq);
@@ -865,7 +867,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             fprintf(out, "%scas_f_%u:\n", lp, seq);
             fprintf(out, "\tmov #0, %s\n", rname(d_ok));
             fprintf(out, "%scas_d_%u:\n", lp, seq);
-            fprintf(out, "\teint\n");
+            fprintf(out, "\tpop r2\n");
             return;
         }
 
@@ -969,9 +971,9 @@ static uint32_t msp_est_inst_bytes(const MFunc *mf, const MInst *ins) {
         case MI_AVR_XORI:        return 6u;
         case MI_AVR_BR_NZ:
         case MI_AVR_BR_Z:        return 8u;
-        case MI_AVR_BR_CMP:
+        case MI_AVR_BR_CMP:      return 10u;
         case MI_AVR_ATOMIC_LD:
-        case MI_AVR_ATOMIC_ST:   return 10u;
+        case MI_AVR_ATOMIC_ST:   return 14u;
         case MI_AVR_CMP_SET:
         case MI_AVR_SELECT:      return 12u;
         case MI_AVR_SHLI:
@@ -992,9 +994,9 @@ static uint32_t msp_est_inst_bytes(const MFunc *mf, const MInst *ins) {
         case MI_AVR_SAR:         return 20u;
         case MI_AVR_FSHR16I:     return 40u;
         case MI_AVR_ADD_CY:      return 8u;
-        case MI_AVR_MUL:
-        case MI_AVR_ATOMIC_CAS:  return 24u;
-        case MI_AVR_ATOMIC_RMW:  return 32u;
+        case MI_AVR_MUL:         return 24u;
+        case MI_AVR_ATOMIC_CAS:  return 28u;
+        case MI_AVR_ATOMIC_RMW:  return 36u;
         case MI_AVR_MUL_WIDE:    return 112u;
         case MI_AVR_SWITCH_TBL: {
             uint32_t jtid = ins->ops[1].u.jtable_id;

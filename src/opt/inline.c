@@ -159,6 +159,11 @@ static bool is_callee_inlineable(const PirModule *mod, const PirFunction *callee
             }
             if (ins->op == PIR_OP_CALL_INDIRECT) {
                 has_call = true;
+                if (pir_call_is_returns_twice(mod, ins) ||
+                    (ins->sig_id < mod->sigs.len &&
+                     (mod->sigs.data[ins->sig_id].attrs & PIR_FATTR_RETURNS_TWICE) != 0u)) {
+                    return false;
+                }
             }
             if (ins->op == PIR_OP_CALL && ins->operand_count >= 1u &&
                 ins->operands[0].kind == PIR_OPER_SYM) {
@@ -170,7 +175,9 @@ static bool is_callee_inlineable(const PirModule *mod, const PirFunction *callee
                     has_call = true;
                 }
                 /* Never inline returns_twice functions (setjmp / shadow-stack invoke frames / vfork). */
-                if (pir_call_is_returns_twice(mod, ins)) {
+                if (pir_call_is_returns_twice(mod, ins) ||
+                    (ins->sig_id < mod->sigs.len &&
+                     (mod->sigs.data[ins->sig_id].attrs & PIR_FATTR_RETURNS_TWICE) != 0u)) {
                     return false;
                 }
             }
@@ -492,22 +499,18 @@ static void inline_call_site(PirModule *mod, PirFunction *caller,
             ni.switch_cases = NULL;
             ni.switch_case_count = 0u;
 
-            if (ci->op == PIR_OP_JMP) {
-                ni.targets[0] = clone_target(mod, &ci->targets[0], blk_map, callee_nblks, val_map, callee_nvals);
-            } else if (ci->op == PIR_OP_BR) {
-                ni.targets[0] = clone_target(mod, &ci->targets[0], blk_map, callee_nblks, val_map, callee_nvals);
-                ni.targets[1] = clone_target(mod, &ci->targets[1], blk_map, callee_nblks, val_map, callee_nvals);
-            } else if (ci->op == PIR_OP_SWITCH) {
-                ni.targets[0] = clone_target(mod, &ci->targets[0], blk_map, callee_nblks, val_map, callee_nvals);
+            if (ci->op == PIR_OP_SWITCH && ci->switch_case_count > 0u) {
                 ni.switch_case_count = ci->switch_case_count;
-                if (ci->switch_case_count > 0u) {
-                    ni.switch_cases = (PirSwitchCase *)pir_arena_alloc(
-                        &mod->arena, (size_t)ci->switch_case_count * sizeof(PirSwitchCase));
-                    for (uint32_t sc = 0u; sc < ci->switch_case_count; ++sc) {
-                        ni.switch_cases[sc] = ci->switch_cases[sc];
-                        ni.switch_cases[sc].target = clone_target(
-                            mod, &ci->switch_cases[sc].target, blk_map, callee_nblks, val_map, callee_nvals);
-                    }
+                ni.switch_cases = (PirSwitchCase *)pir_arena_alloc(
+                    &mod->arena, (size_t)ci->switch_case_count * sizeof(PirSwitchCase));
+                memcpy(ni.switch_cases, ci->switch_cases,
+                       (size_t)ci->switch_case_count * sizeof(PirSwitchCase));
+            }
+            {
+                uint32_t nt = pir_inst_target_count(ci);
+                for (uint32_t ti = 0u; ti < nt; ++ti) {
+                    *pir_inst_target(&ni, ti) = clone_target(
+                        mod, pir_inst_target_const(ci, ti), blk_map, callee_nblks, val_map, callee_nvals);
                 }
             }
 

@@ -4,6 +4,7 @@
  */
 
 #include "pir_internal.h"
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -220,7 +221,7 @@ void pir_emit_sym(PirBuf *b, const char *sym)
 	}
 }
 
-static uint16_t float_to_f16_bits(float f)
+uint16_t pir_float_to_f16_bits(float f)
 {
 	uint32_t x;
 	memcpy(&x, &f, 4);
@@ -250,14 +251,72 @@ static uint16_t float_to_f16_bits(float f)
 	return (uint16_t)res;
 }
 
+uint16_t pir_float_to_bf16_bits(float f)
+{
+	uint32_t x;
+	memcpy(&x, &f, 4);
+	if ((x & 0x7fffffffu) > 0x7f800000u)
+	{
+		/* Quiet NaN */
+		return (uint16_t)((x >> 16) | 0x0040u);
+	}
+	/* Round to nearest even */
+	uint32_t lsb = (x >> 16) & 1u;
+	return (uint16_t)((x + 0x7fffu + lsb) >> 16);
+}
+
+void pir_double_to_f128_bits(double d, uint64_t *out_lo, uint64_t *out_hi)
+{
+	uint64_t x;
+	memcpy(&x, &d, 8);
+	uint64_t sign = (x >> 63) & 1ULL;
+	uint64_t exp  = (x >> 52) & 0x7ffULL;
+	uint64_t frac = x & 0xfffffffffffffULL;
+
+	if (exp == 0)
+	{
+		if (frac == 0)
+		{
+			*out_hi = sign << 63;
+			*out_lo = 0;
+			return;
+		}
+		/* Normalize subnormal double into normal binary128 */
+		int32_t qexp = 16383 - 1022;
+		while ((frac & (1ULL << 52)) == 0)
+		{
+			frac <<= 1;
+			qexp--;
+		}
+		frac &= 0xfffffffffffffULL;
+		*out_hi = (sign << 63) | ((uint64_t)qexp << 48) | (frac >> 4);
+		*out_lo = (frac & 0xfULL) << 60;
+		return;
+	}
+	if (exp == 0x7ffULL)
+	{
+		*out_hi = (sign << 63) | (0x7fffULL << 48) | (frac >> 4);
+		*out_lo = (frac & 0xfULL) << 60;
+		return;
+	}
+	uint64_t qexp = exp - 1023ULL + 16383ULL;
+	*out_hi = (sign << 63) | (qexp << 48) | (frac >> 4);
+	*out_lo = (frac & 0xfULL) << 60;
+}
+
 void pir_emit_float_bits(PirBuf *b, double val, TypeKind kind)
 {
 	if (kind == TYPE_F16)
 	{
-		uint16_t bits = float_to_f16_bits((float)val);
+		uint16_t bits = pir_float_to_f16_bits((float)val);
 		pir_buf_printf(b, "f16:0x%04x", (unsigned)bits);
 	}
-	else if (kind == TYPE_F32 || kind == TYPE_BF16)
+	else if (kind == TYPE_BF16)
+	{
+		uint16_t bits = pir_float_to_bf16_bits((float)val);
+		pir_buf_printf(b, "%u", (unsigned)bits);
+	}
+	else if (kind == TYPE_F32)
 	{
 		float fv = (float)val;
 		uint32_t bits;
@@ -327,6 +386,7 @@ bool pir_query_target_info(const char *pirc_path, const char *req_triple, PirTar
 {
 	memset(out, 0, sizeof(*out));
 	out->ptr_bytes = 8;
+	out->ptr_align = 8;
 
 	int pipefd[2];
 	if (pipe(pipefd) != 0) return false;
@@ -372,17 +432,23 @@ bool pir_query_target_info(const char *pirc_path, const char *req_triple, PirTar
 	buf[total] = '\0';
 
 	int status = 0;
-	waitpid(pid, &status, 0);
+	while (waitpid(pid, &status, 0) < 0)
+	{
+		if (errno != EINTR) return false;
+	}
 	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
 	{
 		return false;
 	}
 
+	bool saw_ptr_align = false;
 	char *p = buf;
 	while (*p)
 	{
 		char *nl = strchr(p, '\n');
 		if (nl) *nl = '\0';
+		size_t line_len = strlen(p);
+		if (line_len > 0 && p[line_len - 1] == '\r') p[line_len - 1] = '\0';
 		char *eq = strchr(p, '=');
 		if (eq)
 		{
@@ -396,11 +462,13 @@ bool pir_query_target_info(const char *pirc_path, const char *req_triple, PirTar
 			else if (strcmp(k, "obj_format") == 0) snprintf(out->obj_format, sizeof(out->obj_format), "%s", v);
 			else if (strcmp(k, "pal") == 0) snprintf(out->pal, sizeof(out->pal), "%s", v);
 			else if (strcmp(k, "ptr_bytes") == 0) out->ptr_bytes = atoi(v);
+			else if (strcmp(k, "ptr_align") == 0) { out->ptr_align = atoi(v); saw_ptr_align = true; }
 			else if (strcmp(k, "endian") == 0) out->is_big_endian = (strcmp(v, "big") == 0);
 		}
 		if (!nl) break;
 		p = nl + 1;
 	}
+	if (!saw_ptr_align) out->ptr_align = out->ptr_bytes;
 	return out->triple[0] != '\0' && out->arch[0] != '\0' && out->os[0] != '\0';
 }
 

@@ -26,14 +26,14 @@ typedef struct {
 	int ptr_bytes;
 } PirDataImage;
 
-static void img_init(PirDataImage *img, size_t size, int ptr_bytes)
+static void img_init(PirDataImage *img, size_t size, int ptr_bytes, bool big_endian)
 {
 	img->size       = size;
 	img->bytes      = size > 0 ? (uint8_t *)calloc(size, 1) : NULL;
 	img->relocs     = NULL;
 	img->reloc_len  = 0;
 	img->reloc_cap  = 0;
-	img->big_endian = compiler.platform.big_endian;
+	img->big_endian = big_endian;
 	img->ptr_bytes  = ptr_bytes;
 }
 
@@ -402,7 +402,7 @@ static bool eval_const_i64(Expr *e, int64_t *out)
 			if (!eval_const_i64(e->unary_expr.expr, &v)) return false;
 			switch (e->unary_expr.operator)
 			{
-				case UNARYOP_NEG:    *out = -v; return true;
+				case UNARYOP_NEG:    *out = (int64_t)(0ULL - (uint64_t)v); return true;
 				case UNARYOP_PLUS:   *out = v; return true;
 				case UNARYOP_BITNEG: *out = ~v; return true;
 				case UNARYOP_NOT:    *out = v ? 0 : 1; return true;
@@ -414,15 +414,30 @@ static bool eval_const_i64(Expr *e, int64_t *out)
 			int64_t l = 0, r = 0;
 			if (!eval_const_i64(exprptr(e->binary_expr.left), &l) ||
 			    !eval_const_i64(exprptr(e->binary_expr.right), &r)) return false;
+			Type *et = pir_expr_type(e);
+			bool is_u = pir_valid_type(et) && type_is_unsigned(et);
 			switch (e->binary_expr.operator)
 			{
-				case BINARYOP_ADD:     *out = l + r; return true;
-				case BINARYOP_SUB:     *out = l - r; return true;
-				case BINARYOP_MULT:    *out = l * r; return true;
-				case BINARYOP_DIV:     *out = r ? l / r : 0; return true;
-				case BINARYOP_MOD:     *out = r ? l % r : 0; return true;
-				case BINARYOP_SHL:     *out = (int64_t)((uint64_t)l << (r & 63)); return true;
-				case BINARYOP_SHR:     *out = l >> (r & 63); return true;
+				case BINARYOP_ADD:     *out = (int64_t)((uint64_t)l + (uint64_t)r); return true;
+				case BINARYOP_SUB:     *out = (int64_t)((uint64_t)l - (uint64_t)r); return true;
+				case BINARYOP_MULT:    *out = (int64_t)((uint64_t)l * (uint64_t)r); return true;
+				case BINARYOP_DIV:
+					if (r == 0) { *out = 0; return true; }
+					if (is_u) { *out = (int64_t)((uint64_t)l / (uint64_t)r); return true; }
+					if (l == INT64_MIN && r == -1) { *out = INT64_MIN; return true; }
+					*out = l / r;
+					return true;
+				case BINARYOP_MOD:
+					if (r == 0) { *out = 0; return true; }
+					if (is_u) { *out = (int64_t)((uint64_t)l % (uint64_t)r); return true; }
+					if (l == INT64_MIN && r == -1) { *out = 0; return true; }
+					*out = l % r;
+					return true;
+				case BINARYOP_SHL:     *out = (int64_t)((uint64_t)l << ((uint64_t)r & 63u)); return true;
+				case BINARYOP_SHR:
+					if (is_u) { *out = (int64_t)((uint64_t)l >> ((uint64_t)r & 63u)); return true; }
+					*out = l >> ((uint64_t)r & 63u);
+					return true;
 				case BINARYOP_BIT_AND: *out = l & r; return true;
 				case BINARYOP_BIT_OR:  *out = l | r; return true;
 				case BINARYOP_BIT_XOR: *out = l ^ r; return true;
@@ -596,7 +611,7 @@ const char *pir_emit_const_data_blob(PirContext *ctx, Expr *expr, Type *type)
 	size_t align = pir_type_align(type);
 	if (sz == 0) sz = 1;
 	PirDataImage img;
-	img_init(&img, sz, ctx->ptr_bytes);
+	img_init(&img, sz, ctx->ptr_bytes, ctx->is_big_endian);
 	fill_const_expr(ctx, &img, 0, type, expr);
 
 	const char *sym = pir_intern(str_printf("__c3_blob_%d", ctx->next_anon_id++));
@@ -644,7 +659,7 @@ static uint64_t bswap_u64_n(uint64_t v, size_t sz)
 	return v;
 }
 
-static void fill_const_bitstruct(PirDataImage *img, size_t off, ConstInitializer *init)
+static void fill_const_bitstruct(PirContext *ctx, PirDataImage *img, size_t off, ConstInitializer *init)
 {
 	Type *bt = type_flatten(init->type);
 	Decl *d  = bt ? bt->decl : NULL;
@@ -659,7 +674,7 @@ static void fill_const_bitstruct(PirDataImage *img, size_t off, ConstInitializer
 		{
 			int mc  = vec_size(d->strukt.members);
 			int ic  = vec_size(init->init_struct);
-			bool rv = pir_is_bitstruct_big_endian(d);
+			bool rv = pir_is_bitstruct_big_endian(ctx, d);
 			for (int i = 0; i < mc && i < ic; i++)
 			{
 				ConstInitializer *mval = init->init_struct[i];
@@ -669,6 +684,71 @@ static void fill_const_bitstruct(PirDataImage *img, size_t off, ConstInitializer
 				bitstruct_set_bytes(img->bytes + off, sb, eb, rv, const_init_int_val(mval));
 			}
 		}
+		return;
+	}
+
+	size_t csz = pir_type_size(ct);
+	if (csz == 16)
+	{
+		uint64_t lo = 0, hi = 0;
+		if (init->kind == CONST_INIT_STRUCT && d && d->strukt.members)
+		{
+			int mc = vec_size(d->strukt.members);
+			int ic = vec_size(init->init_struct);
+			for (int i = 0; i < mc && i < ic; i++)
+			{
+				ConstInitializer *mval = init->init_struct[i];
+				if (!mval || mval->kind == CONST_INIT_ZERO) continue;
+				int sb = 0, eb = 0;
+				pir_get_bitstruct_member_bits(d->strukt.members[i], &sb, &eb);
+				int bs = eb - sb + 1;
+				if (bs <= 0) bs = 1;
+				uint64_t vlo = const_init_int_val(mval);
+				uint64_t vhi = 0;
+				if (mval->kind == CONST_INIT_VALUE && mval->init_value &&
+				    mval->init_value->expr_kind == EXPR_CONST &&
+				    mval->init_value->const_expr.const_kind == CONST_INTEGER)
+				{
+					vlo = mval->init_value->const_expr.ixx.i.low;
+					vhi = mval->init_value->const_expr.ixx.i.high;
+				}
+				if (bs < 64)
+				{
+					vlo &= ((1ULL << bs) - 1ULL);
+					vhi = 0;
+				}
+				else if (bs < 128)
+				{
+					vhi &= ((1ULL << (bs - 64)) - 1ULL);
+				}
+				if (sb == 0)
+				{
+					lo |= vlo;
+					hi |= vhi;
+				}
+				else if (sb < 64)
+				{
+					lo |= (vlo << sb);
+					hi |= (vlo >> (64 - sb)) | (vhi << sb);
+				}
+				else if (sb < 128)
+				{
+					hi |= (vlo << (sb - 64));
+				}
+			}
+		}
+		else
+		{
+			lo = const_init_int_val(init);
+		}
+		if (pir_is_bitstruct_requires_byteswap(ctx, d))
+		{
+			uint64_t nlo = bswap_u64_n(hi, 8);
+			uint64_t nhi = bswap_u64_n(lo, 8);
+			lo = nlo;
+			hi = nhi;
+		}
+		img_write_i128(img, off, lo, hi);
 		return;
 	}
 
@@ -694,8 +774,7 @@ static void fill_const_bitstruct(PirDataImage *img, size_t off, ConstInitializer
 	{
 		total = const_init_int_val(init);
 	}
-	size_t csz = pir_type_size(ct);
-	if (pir_is_bitstruct_requires_byteswap(d)) total = bswap_u64_n(total, csz);
+	if (pir_is_bitstruct_requires_byteswap(ctx, d)) total = bswap_u64_n(total, csz);
 	img_write_u64_sized(img, off, total, csz);
 }
 
@@ -707,7 +786,7 @@ static void fill_const_init(PirContext *ctx, PirDataImage *img, size_t off, Type
 
 	if (flat && flat->type_kind == TYPE_BITSTRUCT)
 	{
-		fill_const_bitstruct(img, off, init);
+		fill_const_bitstruct(ctx, img, off, init);
 		return;
 	}
 
@@ -737,7 +816,7 @@ static void fill_const_init(PirContext *ctx, PirDataImage *img, size_t off, Type
 		if (max_len > 0)
 		{
 			PirDataImage sub;
-			img_init(&sub, max_len * (esz ? esz : 1), ctx->ptr_bytes);
+			img_init(&sub, max_len * (esz ? esz : 1), ctx->ptr_bytes, ctx->is_big_endian);
 			for (size_t i = 0; i < count; i++)
 			{
 				if (init->kind == CONST_INIT_ARRAY && els[i]->kind == CONST_INIT_ARRAY_VALUE)
@@ -826,6 +905,41 @@ static void fill_const_init(PirContext *ctx, PirDataImage *img, size_t off, Type
 	}
 }
 
+static void img_write_float_val(PirDataImage *img, size_t off, Type *type, double dv)
+{
+	switch (type->type_kind)
+	{
+		case TYPE_F16:
+			img_write_u64_sized(img, off, pir_float_to_f16_bits((float)dv), 2);
+			return;
+		case TYPE_BF16:
+			img_write_u64_sized(img, off, pir_float_to_bf16_bits((float)dv), 2);
+			return;
+		case TYPE_F32:
+		{
+			float fv = (float)dv;
+			uint32_t bits;
+			memcpy(&bits, &fv, 4);
+			img_write_u64_sized(img, off, bits, 4);
+			return;
+		}
+		case TYPE_F128:
+		{
+			uint64_t lo = 0, hi = 0;
+			pir_double_to_f128_bits(dv, &lo, &hi);
+			img_write_i128(img, off, lo, hi);
+			return;
+		}
+		default:
+		{
+			uint64_t bits;
+			memcpy(&bits, &dv, 8);
+			img_write_u64_sized(img, off, bits, 8);
+			return;
+		}
+	}
+}
+
 static void fill_const_expr(PirContext *ctx, PirDataImage *img, size_t off, Type *type, Expr *expr)
 {
 	if (!expr) return;
@@ -846,17 +960,7 @@ static void fill_const_expr(PirContext *ctx, PirDataImage *img, size_t off, Type
 					else if (pir_type_is_scalar_float(type))
 					{
 						double dv = type_is_unsigned(type) ? (double)int_to_u64(ec->ixx) : (double)int_to_i64(ec->ixx);
-						if (type->type_kind == TYPE_F32 || type->type_kind == TYPE_BF16)
-						{
-							float fv = (float)dv;
-							uint32_t bits; memcpy(&bits, &fv, 4);
-							img_write_u64_sized(img, off, bits, 4);
-						}
-						else
-						{
-							uint64_t bits; memcpy(&bits, &dv, 8);
-							img_write_u64_sized(img, off, bits, 8);
-						}
+						img_write_float_val(img, off, type, dv);
 					}
 					else
 					{
@@ -870,31 +974,8 @@ static void fill_const_expr(PirContext *ctx, PirDataImage *img, size_t off, Type
 					img_write_u64_sized(img, off, (uint64_t)ec->enum_val->enum_constant.inner_ordinal, pir_type_size(type));
 					return;
 				case CONST_FLOAT:
-				{
-					double dv = (double)ec->fxx.f;
-					if (type->type_kind == TYPE_F16)
-					{
-						/* Use exact f16 conversion */
-						PirBuf tb; pir_buf_init(&tb);
-						pir_emit_float_bits(&tb, dv, TYPE_F16);
-						unsigned int bits = 0;
-						sscanf(tb.data, "f16:0x%x", &bits);
-						pir_buf_free(&tb);
-						img_write_u64_sized(img, off, bits, 2);
-					}
-					else if (type->type_kind == TYPE_F32 || type->type_kind == TYPE_BF16)
-					{
-						float fv = (float)dv;
-						uint32_t bits; memcpy(&bits, &fv, 4);
-						img_write_u64_sized(img, off, bits, 4);
-					}
-					else
-					{
-						uint64_t bits; memcpy(&bits, &dv, 8);
-						img_write_u64_sized(img, off, bits, 8);
-					}
+					img_write_float_val(img, off, type, (double)ec->fxx.f);
 					return;
-				}
 				case CONST_POINTER:
 					img_write_u64_sized(img, off, ec->ptr, (size_t)ctx->ptr_bytes);
 					return;
@@ -1191,7 +1272,7 @@ void pir_emit_global_def(PirContext *ctx, Decl *var, const char *override_sym, b
 
 	bool has_static_init = var->var.init_expr && pir_can_static_init(var->var.init_expr);
 	PirDataImage img;
-	img_init(&img, sz, ctx->ptr_bytes);
+	img_init(&img, sz, ctx->ptr_bytes, ctx->is_big_endian);
 	if (has_static_init)
 	{
 		fill_const_expr(ctx, &img, 0, vt, var->var.init_expr);
@@ -1250,7 +1331,7 @@ static void emit_enum_assoc_tables(PirContext *ctx, Decl *enum_decl)
 		size_t total = (size_t)vcount * (esz ? esz : 1);
 
 		PirDataImage img;
-		img_init(&img, total, ctx->ptr_bytes);
+		img_init(&img, total, ctx->ptr_bytes, ctx->is_big_endian);
 		for (int vi = 0; vi < vcount; vi++)
 		{
 			Decl *ev = values[vi];
@@ -1293,7 +1374,8 @@ const char *pir_ensure_dyn_resolver(PirContext *ctx, Decl *dyn_fn)
 
 static void emit_runtime_helper_funcs(PirContext *ctx)
 {
-	int P = ctx->ptr_bytes;
+	int P  = ctx->ptr_bytes;
+	int PA = ctx->ptr_align;
 
 	/* @__c3_type_matches(%self_tid: ptr, %target_tid: ptr) -> i8 cc "c" */
 	if (ctx->need_type_matches || vec_size(ctx->needed_dyn_funcs) > 0)
@@ -1320,7 +1402,7 @@ static void emit_runtime_helper_funcs(PirContext *ctx)
 			".ret_false:\n"
 			"    ret 0\n"
 			"}\n\n",
-			ctx->iptr_ty, P, P);
+			ctx->iptr_ty, P, PA);
 	}
 
 	/* @__c3_slice_eq(%a: byval(@__c3_slice), %b: byval(@__c3_slice), %elem_sz: iptr) -> i8 cc "c" */
@@ -1358,15 +1440,16 @@ static void emit_runtime_helper_funcs(PirContext *ctx)
 			"}\n\n",
 			ctx->iptr_ty,
 			ctx->iptr_ty, P, ctx->iptr_ty, P,
-			ctx->iptr_ty, P, ctx->iptr_ty, P,
+			ctx->iptr_ty, PA, ctx->iptr_ty, PA,
 			ctx->iptr_ty, ctx->iptr_ty,
-			P, P, ctx->iptr_ty);
+			PA, PA, ctx->iptr_ty);
 	}
 }
 
 static void emit_dyn_dispatchers(PirContext *ctx)
 {
-	int P = ctx->ptr_bytes;
+	int P  = ctx->ptr_bytes;
+	int PA = ctx->ptr_align;
 	for (int di = 0; di < vec_size(ctx->needed_dyn_funcs); di++)
 	{
 		Decl *dyn_fn = ctx->needed_dyn_funcs[di];
@@ -1429,7 +1512,7 @@ static void emit_dyn_dispatchers(PirContext *ctx)
 			"    %%pp = ptr_add.%s %%cur, %d\n"
 			"    %%parent = load.ptr %%pp, align %d\n"
 			"    jmp .loop(%%parent)\n"
-			".not_found:\n", icount, ctx->iptr_ty, P, P);
+			".not_found:\n", icount, ctx->iptr_ty, P, PA);
 		if (def_method)
 		{
 			pir_buf_append(&ctx->funcs_buf, "    %df = addr ");
@@ -1470,12 +1553,12 @@ static void emit_dyn_dispatchers(PirContext *ctx)
 			}
 			else
 			{
-				pir_buf_printf(&ctx->funcs_buf, "%%p%d: %s", i, pir_scalar_type_str(ctx, pt));
+				pir_buf_printf(&ctx->funcs_buf, "%%p%d: %s%s", i, pir_scalar_type_str(ctx, pt), pir_small_int_ext_attr(pt));
 			}
 		}
 		pir_buf_append(&ctx->funcs_buf, ") -> ");
 		if (ret_agg || ret_void) pir_buf_append(&ctx->funcs_buf, "void cc \"c\" {\n");
-		else pir_buf_printf(&ctx->funcs_buf, "%s cc \"c\" {\n", pir_scalar_type_str(ctx, rtype));
+		else pir_buf_printf(&ctx->funcs_buf, "%s cc \"c\"%s {\n", pir_scalar_type_str(ctx, rtype), pir_small_int_ext_attr(rtype));
 
 		pir_buf_printf(&ctx->funcs_buf,
 			".entry:\n"
@@ -1483,7 +1566,7 @@ static void emit_dyn_dispatchers(PirContext *ctx)
 			"    %%tid_ptr = ptr_add.%s %%self, %d\n"
 			"    %%self_tid = load.ptr %%tid_ptr, align %d\n"
 			"    jmp .chk0\n",
-			P, ctx->iptr_ty, P, P);
+			PA, ctx->iptr_ty, P, PA);
 
 		int chk_idx = 0;
 		for (int pass = 0; pass < 2; pass++)
@@ -1720,10 +1803,11 @@ void pir_emit_module_all(PirContext *ctx, Module **modules, int module_count)
 	ctx->target_triple  = g_pir_bridge.target_triple ? g_pir_bridge.target_triple : pir_default_host_triple();
 	ctx->emit_debug_loc = g_pir_bridge.emit_debug_loc;
 	ctx->interp_mode    = g_pir_bridge.interp_mode;
-	ctx->ptr_bytes      = compiler.platform.width_pointer / 8;
-	if (ctx->ptr_bytes != 4 && ctx->ptr_bytes != 8) ctx->ptr_bytes = 8;
-	ctx->ptr_align = ctx->ptr_bytes;
-	ctx->iptr_ty   = (ctx->ptr_bytes == 4) ? "i32" : "i64";
+	ctx->is_big_endian  = g_pir_bridge.is_big_endian;
+	ctx->ptr_bytes      = g_pir_bridge.ptr_bytes > 0 ? g_pir_bridge.ptr_bytes : (compiler.platform.width_pointer / 8);
+	if (ctx->ptr_bytes != 2 && ctx->ptr_bytes != 4 && ctx->ptr_bytes != 8) ctx->ptr_bytes = 8;
+	ctx->ptr_align      = g_pir_bridge.ptr_align > 0 ? g_pir_bridge.ptr_align : ctx->ptr_bytes;
+	ctx->iptr_ty        = (ctx->ptr_bytes == 2) ? "i16" : (ctx->ptr_bytes == 4) ? "i32" : "i64";
 
 	pir_buf_init(&ctx->files_buf);
 	pir_buf_init(&ctx->types_buf);

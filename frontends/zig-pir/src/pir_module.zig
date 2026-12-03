@@ -157,6 +157,19 @@ pub const UavKey = struct {
     orig_ty: InternPool.Index,
 };
 
+pub const UavExportInfo = struct {
+    name: []const u8,
+    linkage: std.lang.GlobalLinkage,
+    section: ?[]const u8,
+};
+
+pub const UnionOffsets = struct {
+    tag_off: u64,
+    payload_off: u64,
+    tag_size: u64,
+    payload_size: u64,
+};
+
 pub const PirModule = struct {
     gpa: Allocator,
     arena: Allocator,
@@ -174,6 +187,10 @@ pub const PirModule = struct {
     nav_export_name: std.AutoHashMapUnmanaged(InternPool.Nav.Index, []const u8) = .empty,
     nav_export_linkage: std.AutoHashMapUnmanaged(InternPool.Nav.Index, std.lang.GlobalLinkage) = .empty,
     nav_export_section: std.AutoHashMapUnmanaged(InternPool.Nav.Index, []const u8) = .empty,
+
+    // Export map for UAVs (comptime values exported via @export).
+    uav_exports: std.AutoHashMapUnmanaged(InternPool.Index, UavExportInfo) = .empty,
+    extra_uav_exports: std.ArrayList(struct { val_ip: InternPool.Index, info: UavExportInfo }) = .empty,
 
     // Deterministic symbol names for Navs and UAVs.
     nav_sym_names: std.AutoHashMapUnmanaged(InternPool.Nav.Index, []const u8) = .empty,
@@ -240,6 +257,8 @@ pub const PirModule = struct {
         self.nav_export_name.deinit(self.gpa);
         self.nav_export_linkage.deinit(self.gpa);
         self.nav_export_section.deinit(self.gpa);
+        self.uav_exports.deinit(self.gpa);
+        self.extra_uav_exports.deinit(self.gpa);
         self.nav_sym_names.deinit(self.gpa);
         self.uav_sym_names.deinit(self.gpa);
         self.func_queue.deinit(self.gpa);
@@ -303,6 +322,44 @@ pub const PirModule = struct {
             .@"enum" => ty.backingIntType(self.zcu).intInfo(self.zcu).signedness == .signed,
             else => false,
         };
+    }
+
+    pub fn unionOffsets(self: *const PirModule, union_ty: Type) UnionOffsets {
+        const layout = union_ty.unionGetLayout(self.zcu);
+        if (layout.tag_size == 0) {
+            return .{
+                .tag_off = 0,
+                .payload_off = 0,
+                .tag_size = 0,
+                .payload_size = layout.payload_size,
+            };
+        }
+        if (layout.tag_align.compare(.gte, layout.payload_align)) {
+            return .{
+                .tag_off = 0,
+                .payload_off = layout.payload_align.forward(layout.tag_size),
+                .tag_size = layout.tag_size,
+                .payload_size = layout.payload_size,
+            };
+        }
+        return .{
+            .tag_off = layout.tag_align.forward(layout.payload_size),
+            .payload_off = 0,
+            .tag_size = layout.tag_size,
+            .payload_size = layout.payload_size,
+        };
+    }
+
+    pub fn constValToMaskedU128(self: *const PirModule, val: Value, sc: ScalarTy) u128 {
+        var space: Value.BigIntSpace = undefined;
+        const big = val.toBigInt(&space, self.zcu);
+        var bytes: [16]u8 = @splat(0);
+        const byte_len: usize = @intCast(sc.byteSize(self.ptr_bytes));
+        big.writeTwosComplement(bytes[0..byte_len], .little);
+        const raw_u128: u128 = std.mem.readInt(u128, &bytes, .little);
+        const container_bits = sc.bitWidth(self.ptr_bits);
+        const mask: u128 = if (container_bits >= 128) std.math.maxInt(u128) else (@as(u128, 1) << @intCast(container_bits)) - 1;
+        return raw_u128 & mask;
     }
 
     pub fn intBitWidth(self: *const PirModule, ty: Type) u16 {
@@ -456,61 +513,86 @@ pub const PirModule = struct {
         };
     }
 
-    /// Format the PIR parameter & return signature of a Zig function type.
-    /// Returns the `sig @S_N` symbol name for `call_indirect`.
-    pub fn getOrRegisterSig(self: *PirModule, fn_ty: Type) ![]const u8 {
+    fn writeSmallIntExtAttr(self: *const PirModule, out: *Buf, ty: Type, sc: ScalarTy) !void {
+        if (sc != .i8 and sc != .i16) return;
+        if (self.isSignedInt(ty)) {
+            try out.writeAll(" signext");
+        } else {
+            try out.writeAll(" zeroext");
+        }
+    }
+
+    /// Format `(<params>) -> <ret> cc "..." [signext|zeroext]` shared by `getOrRegisterSig`
+    /// and `writeFuncHeader`.
+    fn writeFuncSigBody(self: *PirModule, out: *Buf, fn_ty: Type, named_params: bool) !void {
         const fn_info = self.zcu.typeToFunc(fn_ty).?;
         const is_c = isCCallConv(fn_info.cc);
         const ret_ty = Type.fromInterned(fn_info.return_type);
         const ret_rep = self.classifyType(ret_ty);
 
-        var def = Buf.init(self.gpa);
-        defer def.deinit();
-
-        try def.writeByte('(');
+        try out.writeByte('(');
         var first = true;
         if (ret_rep == .aggregate) {
+            if (named_params) try out.writeAll("%ret_out: ");
             if (is_c) {
                 const tname = try self.getOrRegisterCAbiType(ret_ty);
-                try def.writeAll("retbuf(");
-                try def.writeGlobalSym(tname);
-                try def.writeByte(')');
+                try out.writeAll("retbuf(");
+                try out.writeGlobalSym(tname);
+                try out.writeByte(')');
             } else {
-                try def.writeAll("ptr");
+                try out.writeAll("ptr");
             }
             first = false;
         }
-        for (fn_info.param_types.get(self.ip)) |pty_ip| {
+        for (fn_info.param_types.get(self.ip), 0..) |pty_ip, p_idx| {
             const pty = Type.fromInterned(pty_ip);
             const prep = self.classifyType(pty);
             if (prep == .none) continue;
-            if (!first) try def.writeAll(", ");
+            if (!first) try out.writeAll(", ");
             first = false;
+            if (named_params) try out.print("%p{d}: ", .{p_idx});
             switch (prep) {
                 .none => unreachable,
-                .scalar => |s| try def.writeAll(s.name()),
+                .scalar => |s| {
+                    try out.writeAll(s.name());
+                    if (is_c) try self.writeSmallIntExtAttr(out, pty, s);
+                },
                 .aggregate => {
                     if (is_c) {
                         const tname = try self.getOrRegisterCAbiType(pty);
-                        try def.writeAll("byval(");
-                        try def.writeGlobalSym(tname);
-                        try def.writeByte(')');
+                        try out.writeAll("byval(");
+                        try out.writeGlobalSym(tname);
+                        try out.writeByte(')');
                     } else {
-                        try def.writeAll("ptr");
+                        try out.writeAll("ptr");
                     }
                 },
             }
         }
         if (fn_info.is_var_args) {
-            if (!first) try def.writeAll(", ");
-            try def.writeAll("...");
+            if (!first) try out.writeAll(", ");
+            try out.writeAll("...");
         }
-        try def.writeAll(") -> ");
+        try out.writeAll(") -> ");
         switch (ret_rep) {
-            .none, .aggregate => try def.writeAll("void"),
-            .scalar => |s| try def.writeAll(s.name()),
+            .none, .aggregate => try out.writeAll("void"),
+            .scalar => |s| try out.writeAll(s.name()),
         }
-        try def.writeAll(if (is_c) " cc \"c\"" else " cc \"internal\"");
+        try out.writeAll(if (is_c) " cc \"c\"" else " cc \"internal\"");
+        if (is_c) {
+            if (ret_rep == .scalar) {
+                try self.writeSmallIntExtAttr(out, ret_ty, ret_rep.scalar);
+            }
+        }
+    }
+
+    /// Format the PIR parameter & return signature of a Zig function type.
+    /// Returns the `sig @S_N` symbol name for `call_indirect`.
+    pub fn getOrRegisterSig(self: *PirModule, fn_ty: Type) ![]const u8 {
+        var def = Buf.init(self.gpa);
+        defer def.deinit();
+
+        try self.writeFuncSigBody(&def, fn_ty, false);
 
         const def_str = try self.arena.dupe(u8, def.items());
         if (self.sig_by_def.get(def_str)) |existing| return existing;
@@ -546,8 +628,22 @@ pub const PirModule = struct {
                 try self.enqueueNav(nav_idx);
             },
             .uav => |uav_val| {
-                const sym = try self.enqueueUav(uav_val, 1);
-                _ = sym;
+                const sec_opt: ?[]const u8 = if (exp.opts.section.toSlice(self.ip)) |sec|
+                    try self.arena.dupe(u8, sec)
+                else
+                    null;
+                const info = UavExportInfo{
+                    .name = exp_name,
+                    .linkage = exp.opts.linkage,
+                    .section = sec_opt,
+                };
+                if (!self.uav_exports.contains(uav_val)) {
+                    try self.uav_exports.put(self.gpa, uav_val, info);
+                    try self.uav_sym_names.put(self.gpa, uav_val, exp_name);
+                } else {
+                    try self.extra_uav_exports.append(self.gpa, .{ .val_ip = uav_val, .info = info });
+                }
+                _ = try self.enqueueUav(uav_val, 1);
             },
         }
     }
@@ -928,33 +1024,29 @@ pub const PirModule = struct {
             },
             .un => |un| {
                 const start = db.byte_pos;
-                const layout = ty.unionGetLayout(self.zcu);
-                if (layout.payload_size == 0) {
+                const offs = self.unionOffsets(ty);
+                if (offs.payload_size == 0) {
                     if (un.tag != .none) try self.serializeValue(Value.fromInterned(un.tag), db);
                 } else {
-                    if (layout.tag_size > 0 and layout.tag_align.compare(.gte, layout.payload_align)) {
+                    const tag_first = offs.tag_size > 0 and offs.tag_off == 0;
+                    if (tag_first) {
                         try self.serializeValue(Value.fromInterned(un.tag), db);
+                        const cur = db.byte_pos - start;
+                        if (offs.payload_off > cur) try db.writeZeros(offs.payload_off - cur);
                     }
                     const union_obj = self.zcu.typeToUnion(ty).?;
                     if (un.tag != .none) {
                         const fi = ty.unionTagFieldIndex(Value.fromInterned(un.tag), self.zcu).?;
                         const fty = Type.fromInterned(union_obj.field_types.get(self.ip)[fi]);
-                        if (!fty.hasRuntimeBits(self.zcu)) {
-                            try db.writeZeros(layout.payload_size);
-                        } else {
+                        if (fty.hasRuntimeBits(self.zcu)) {
                             try self.serializeValue(Value.fromInterned(un.val), db);
-                            if (layout.payload_size > fty.abiSize(self.zcu)) {
-                                try db.writeZeros(layout.payload_size - fty.abiSize(self.zcu));
-                            }
                         }
                     } else {
                         try self.serializeValue(Value.fromInterned(un.val), db);
-                        const psize = Value.fromInterned(un.val).typeOf(self.zcu).abiSize(self.zcu);
-                        if (layout.payload_size > psize) {
-                            try db.writeZeros(layout.payload_size - psize);
-                        }
                     }
-                    if (layout.tag_size > 0 and layout.tag_align.compare(.lt, layout.payload_align)) {
+                    if (offs.tag_size > 0 and !tag_first) {
+                        const cur = db.byte_pos - start;
+                        if (offs.tag_off > cur) try db.writeZeros(offs.tag_off - cur);
                         try self.serializeValue(Value.fromInterned(un.tag), db);
                     }
                 }
@@ -1036,6 +1128,27 @@ pub const PirModule = struct {
         }
     }
 
+    fn writeUavDecl(self: *PirModule, sym: []const u8, exp_opt: ?UavExportInfo, align_bytes: u32, db: *DataBuilder) !void {
+        if (exp_opt) |exp_info| {
+            switch (exp_info.linkage) {
+                .weak => try self.globals_buf.writeAll("weak "),
+                else => try self.globals_buf.writeAll("export "),
+            }
+        }
+        try self.globals_buf.writeGlobalSym(sym);
+        try self.globals_buf.writeAll(" = data ");
+        if (exp_opt) |exp_info| {
+            if (exp_info.section) |sec| {
+                try self.globals_buf.writeAll("section ");
+                try self.globals_buf.writeEscapedString(sec);
+                try self.globals_buf.writeByte(' ');
+            }
+        }
+        try self.globals_buf.print("align {d} ", .{align_bytes});
+        try db.finishToBuf(&self.globals_buf);
+        try self.globals_buf.writeByte('\n');
+    }
+
     fn emitUav(self: *PirModule, val_ip: InternPool.Index, min_align: u32) !void {
         const sym = self.uav_sym_names.get(val_ip).?;
         const val = Value.fromInterned(val_ip);
@@ -1052,10 +1165,12 @@ pub const PirModule = struct {
             try db.writeZeros(abi_size - db.byte_pos);
         }
 
-        try self.globals_buf.writeGlobalSym(sym);
-        try self.globals_buf.print(" = data align {d} ", .{align_bytes});
-        try db.finishToBuf(&self.globals_buf);
-        try self.globals_buf.writeByte('\n');
+        try self.writeUavDecl(sym, self.uav_exports.get(val_ip), align_bytes, &db);
+        for (self.extra_uav_exports.items) |extra| {
+            if (extra.val_ip == val_ip) {
+                try self.writeUavDecl(extra.info.name, extra.info, align_bytes, &db);
+            }
+        }
     }
 
     pub fn emitExternDecls(self: *PirModule, out: *Buf) !void {
@@ -1131,63 +1246,12 @@ pub const PirModule = struct {
         is_extern: bool,
     ) !void {
         const fn_info = self.zcu.typeToFunc(fn_ty).?;
-        const is_c = isCCallConv(fn_info.cc);
         const ret_ty = Type.fromInterned(fn_info.return_type);
-        const ret_rep = self.classifyType(ret_ty);
 
         try out.writeAll(linkage_prefix);
         try out.writeAll("func ");
         try out.writeGlobalSym(sym);
-        try out.writeByte('(');
-        var first = true;
-        if (ret_rep == .aggregate) {
-            if (is_c) {
-                const tname = try self.getOrRegisterCAbiType(ret_ty);
-                try out.writeAll("%ret_out: retbuf(");
-                try out.writeGlobalSym(tname);
-                try out.writeByte(')');
-            } else {
-                try out.writeAll("%ret_out: ptr");
-            }
-            first = false;
-        }
-        var p_idx: usize = 0;
-        for (fn_info.param_types.get(self.ip)) |pty_ip| {
-            const pty = Type.fromInterned(pty_ip);
-            const prep = self.classifyType(pty);
-            if (prep == .none) {
-                p_idx += 1;
-                continue;
-            }
-            if (!first) try out.writeAll(", ");
-            first = false;
-            try out.print("%p{d}: ", .{p_idx});
-            switch (prep) {
-                .none => unreachable,
-                .scalar => |s| try out.writeAll(s.name()),
-                .aggregate => {
-                    if (is_c) {
-                        const tname = try self.getOrRegisterCAbiType(pty);
-                        try out.writeAll("byval(");
-                        try out.writeGlobalSym(tname);
-                        try out.writeByte(')');
-                    } else {
-                        try out.writeAll("ptr");
-                    }
-                },
-            }
-            p_idx += 1;
-        }
-        if (fn_info.is_var_args) {
-            if (!first) try out.writeAll(", ");
-            try out.writeAll("...");
-        }
-        try out.writeAll(") -> ");
-        switch (ret_rep) {
-            .none, .aggregate => try out.writeAll("void"),
-            .scalar => |s| try out.writeAll(s.name()),
-        }
-        try out.writeAll(if (is_c) " cc \"c\"" else " cc \"internal\"");
+        try self.writeFuncSigBody(out, fn_ty, true);
         if (!is_extern) {
             if (ret_ty.zigTypeTag(self.zcu) == .noreturn) {
                 try out.writeAll(" noreturn");

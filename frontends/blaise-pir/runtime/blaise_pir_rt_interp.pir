@@ -499,3 +499,12 @@ export func @_AbstractMethodError() -> void cc "c" noreturn {
     call @exit(211)
     unreachable
 }
+
+export func @_BlaiseFMod(%x: f64, %y: f64) -> f64 cc "c" {
+.entry:
+    %q = fdiv.f64 %x, %y
+    %t = trunc.f64 %q
+    %p = fmul.f64 %t, %y
+    %r = fsub.f64 %x, %p
+    ret %r
+}

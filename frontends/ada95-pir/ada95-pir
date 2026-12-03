@@ -111,13 +111,15 @@ PIRC_ARCH=""
 PIRC_OS=""
 PIRC_PAL=""
 PIRC_RT_PAL=""
+PIRC_PTR_BYTES="8"
 while IFS='=' read -r _k _v; do
     case "$_k" in
-        triple) PIRC_TRIPLE="$_v" ;;
-        arch)   PIRC_ARCH="$_v" ;;
-        os)     PIRC_OS="$_v" ;;
-        pal)    PIRC_PAL="$_v" ;;
-        rt_pal) PIRC_RT_PAL="$_v" ;;
+        triple)    PIRC_TRIPLE="$_v" ;;
+        arch)      PIRC_ARCH="$_v" ;;
+        os)        PIRC_OS="$_v" ;;
+        pal)       PIRC_PAL="$_v" ;;
+        rt_pal)    PIRC_RT_PAL="$_v" ;;
+        ptr_bytes) PIRC_PTR_BYTES="$_v" ;;
     esac
 done <<< "$PIRC_TINFO"
 if [ -z "$PIRC_TRIPLE" ]; then
@@ -136,7 +138,7 @@ else
 fi
 
 if [ "$CHECK_ONLY" -eq 1 ] || [ "$DUMP_ASIS" -eq 1 ]; then
-    FLAGS=(--target="$TARGET" "$CHECKS_FLAG" --lib="$WORK" --rtl="$RTL_DIR")
+    FLAGS=(--target="$TARGET" --ptr-bytes="$PIRC_PTR_BYTES" "$CHECKS_FLAG" --lib="$WORK" --rtl="$RTL_DIR")
     [ "$CHECK_ONLY" -eq 1 ] && FLAGS+=(--check-only)
     [ "$DUMP_ASIS" -eq 1 ] && FLAGS+=(--dump-asis)
     "$ADA95C" "${FLAGS[@]}" ${SRCS[@]+"${SRCS[@]}"}
@@ -146,7 +148,7 @@ fi
 SINGLE_MODES=$((EMIT_PIR + EMIT_ASM + DO_INTERP))
 if [ "$SINGLE_MODES" -gt 0 ]; then
     pir_out="$WORK/single.pir"
-    "$ADA95C" --target="$TARGET" "$CHECKS_FLAG" --main --lib="$WORK" --rtl="$RTL_DIR" -o "$pir_out" ${SRCS[@]+"${SRCS[@]}"}
+    "$ADA95C" --target="$TARGET" --ptr-bytes="$PIRC_PTR_BYTES" "$CHECKS_FLAG" --main --lib="$WORK" --rtl="$RTL_DIR" -o "$pir_out" ${SRCS[@]+"${SRCS[@]}"}
     if [ "$EMIT_PIR" -eq 1 ]; then
         if [ -n "$OUTPUT" ]; then cp "$pir_out" "$OUTPUT"; else cat "$pir_out"; fi
         exit 0
@@ -177,7 +179,7 @@ for s in ${SRCS[@]+"${SRCS[@]}"}; do
     pir_out="$WORK/objs/unit_${OBJ_SEQ}.pir"
     obj_out="$WORK/objs/unit_${OBJ_SEQ}.o"
 
-    "$ADA95C" --target="$TARGET" "$CHECKS_FLAG" --no-main --lib="$WORK" --rtl="$RTL_DIR" \
+    "$ADA95C" --target="$TARGET" --ptr-bytes="$PIRC_PTR_BYTES" "$CHECKS_FLAG" --no-main --lib="$WORK" --rtl="$RTL_DIR" \
         --record-obj="$obj_out" -o "$pir_out" "$src_abs"
     "$PIRC" --target="$TARGET" "$OPT" -c "$pir_out" -o "$obj_out"
     SINGLE_OBJ="$obj_out"

@@ -26,6 +26,8 @@ procedure Ada95c is
    package Str_Vecs is new Ada.Containers.Vectors (Positive, Unbounded_String);
 
    Target_Triple : Unbounded_String := To_Unbounded_String ("aarch64-apple-darwin");
+   Ptr_Bytes_Str : Unbounded_String := To_Unbounded_String ("8");
+   Ptr_Bytes     : Positive := 8;
    Enable_Checks : Boolean := True;
    Emit_Main     : Boolean := True;
    Check_Only    : Boolean := False;
@@ -105,6 +107,7 @@ begin
          elsif Arg = "--dump-asis" then
             Dump_Asis := True;
          elsif Match_Opt (Arg, "--target", Target_Triple, Allow_Empty => False)
+           or else Match_Opt (Arg, "--ptr-bytes", Ptr_Bytes_Str, Allow_Empty => False)
            or else Match_Opt (Arg, "--lib", Lib_Dir, Allow_Empty => False)
            or else Match_Opt (Arg, "--rtl", Rtl_Dir)
            or else Match_Opt (Arg, "--record-obj", Record_Obj)
@@ -124,6 +127,18 @@ begin
       end;
       I := I + 1;
    end loop;
+
+   if To_String (Ptr_Bytes_Str) = "4" then
+      Ptr_Bytes := 4;
+   elsif To_String (Ptr_Bytes_Str) = "8" then
+      Ptr_Bytes := 8;
+   elsif To_String (Ptr_Bytes_Str) = "2" then
+      Ptr_Bytes := 2;
+   else
+      Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada95c: unsupported --ptr-bytes: " & To_String (Ptr_Bytes_Str));
+      Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
+      return;
+   end if;
 
    if Sources.Is_Empty then
       Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada95c: no input source files");
@@ -225,7 +240,8 @@ begin
          Sem           => Sem'Unchecked_Access,
          Target_Triple => To_String (Target_Triple),
          Enable_Checks => Enable_Checks,
-         Emit_Main     => Emit_Main);
+         Emit_Main     => Emit_Main,
+         Ptr_Bytes     => Ptr_Bytes);
 
       for U of All_Units loop
          A95_CG_Stmt.Emit_Unit (CG, U);

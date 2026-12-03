@@ -550,6 +550,10 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_X64_SYM_ADDR: {
             uint32_t dst = rnum(ins->ops[0].u.preg);
             const char *name = ins->ops[1].u.sym.name;
+            if (name && strncmp(name, "__pir_lsda_", 11) == 0) {
+                /* Table-driven unwind LSDA requires the assembly emitter path. */
+                return false;
+            }
             bool use_got     = ins->ops[1].u.sym.use_got;
             uint32_t sym_idx = pir_obj_find_or_add_sym(ctx->obj, name, false);
             PirObjFormat fmt = pir_asm_obj_format(target);
@@ -1380,18 +1384,21 @@ static bool x64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
         }
     }
 
-    /* Resolve intra-function branch & jump-table fixups */
+    /* Resolve intra-function branch & jump-table fixups with strict 32-bit range checks */
     for (uint32_t fi = 0u; fi < ctx->fix_len && ok; ++fi) {
         const X64Fixup *fx = &ctx->fixups[fi];
         if (fx->kind == X64_FIX_REL32) {
-            int32_t rel = (int32_t)((int64_t)blk_off[fx->target] - (int64_t)(fx->pos + 4u));
-            pir_obj_patch_u32_le(ctx->obj, ctx->cur_sec, fx->pos, (uint32_t)rel);
+            int64_t rel64 = (int64_t)blk_off[fx->target] - (int64_t)(fx->pos + 4u);
+            if (rel64 < INT32_MIN || rel64 > INT32_MAX) { ok = false; break; }
+            pir_obj_patch_u32_le(ctx->obj, ctx->cur_sec, fx->pos, (uint32_t)(int32_t)rel64);
         } else if (fx->kind == X64_FIX_JT_RIP) {
-            int32_t rel = (int32_t)((int64_t)jt_offs[fx->target] - (int64_t)(fx->pos + 4u));
-            pir_obj_patch_u32_le(ctx->obj, ctx->cur_sec, fx->pos, (uint32_t)rel);
+            int64_t rel64 = (int64_t)jt_offs[fx->target] - (int64_t)(fx->pos + 4u);
+            if (rel64 < INT32_MIN || rel64 > INT32_MAX) { ok = false; break; }
+            pir_obj_patch_u32_le(ctx->obj, ctx->cur_sec, fx->pos, (uint32_t)(int32_t)rel64);
         } else if (fx->kind == X64_FIX_JT_ENTRY) {
-            int32_t delta = (int32_t)((int64_t)blk_off[fx->target] - (int64_t)fx->jt_base);
-            pir_obj_patch_u32_le(ctx->obj, ctx->cur_sec, fx->pos, (uint32_t)delta);
+            int64_t delta64 = (int64_t)blk_off[fx->target] - (int64_t)fx->jt_base;
+            if (delta64 < INT32_MIN || delta64 > INT32_MAX) { ok = false; break; }
+            pir_obj_patch_u32_le(ctx->obj, ctx->cur_sec, fx->pos, (uint32_t)(int32_t)delta64);
         }
     }
 

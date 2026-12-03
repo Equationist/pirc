@@ -92,7 +92,7 @@ int64_t __pir_os_clock_mono_ns(void) {
 
 void __pir_os_sleep_ns(int64_t ns) {
     if (ns <= 0) return;
-    int64_t ms = (ns + 999999LL) / 1000000LL;
+    int64_t ms = (ns / 1000000LL) + ((ns % 1000000LL) != 0 ? 1LL : 0LL);
     while (ms > 0) {
         DWORD slice = (ms > 60000LL) ? 60000u : (DWORD)ms;
         Sleep(slice);
@@ -202,19 +202,40 @@ int32_t __pir_os_temp_open(char *out_path, int64_t out_cap) {
 
 int32_t __pir_os_getcwd(char *out_buf, int64_t out_cap) {
     if (!out_buf || out_cap <= 1) return PIR_ERR_INVAL;
-    DWORD n = GetCurrentDirectoryA((DWORD)out_cap, out_buf);
-    if (n == 0 || (int64_t)n >= out_cap) return PIR_ERR_RANGE;
+    DWORD cap = (out_cap > (int64_t)UINT32_MAX) ? UINT32_MAX : (DWORD)out_cap;
+    DWORD n = GetCurrentDirectoryA(cap, out_buf);
+    if (n == 0 || n >= cap) return PIR_ERR_RANGE;
     return (int32_t)n;
 }
 
 int64_t __pir_os_getenv(const char *name, char *out_buf, int64_t out_cap) {
     if (!name || name[0] == '\0') return PIR_ERR_INVAL;
-    DWORD cap = (out_buf && out_cap > 0) ? (DWORD)out_cap : 0u;
+    DWORD cap = 0u;
+    if (out_buf && out_cap > 0) {
+        cap = (out_cap > (int64_t)UINT32_MAX) ? UINT32_MAX : (DWORD)out_cap;
+    }
     DWORD n = GetEnvironmentVariableA(name, cap ? out_buf : NULL, cap);
     if (n == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND) return PIR_ERR_NOENT;
     if (cap == 0u) return (n > 0u) ? (int64_t)(n - 1u) : 0;
     if (n >= cap) {
-        if (cap > 0u) out_buf[0] = '\0';
+        if (cap == 1u) {
+            out_buf[0] = '\0';
+        } else {
+            char *tmp = (char *)malloc((size_t)n);
+            if (tmp) {
+                DWORD n2 = GetEnvironmentVariableA(name, tmp, n);
+                if (n2 > 0u && n2 < n) {
+                    size_t copy = ((size_t)n2 < (size_t)(cap - 1u)) ? (size_t)n2 : (size_t)(cap - 1u);
+                    if (copy > 0u) memcpy(out_buf, tmp, copy);
+                    out_buf[copy] = '\0';
+                } else {
+                    out_buf[0] = '\0';
+                }
+                free(tmp);
+            } else {
+                out_buf[0] = '\0';
+            }
+        }
         return (int64_t)(n - 1u);
     }
     return (int64_t)n;
@@ -277,7 +298,7 @@ void __pir_os_cond_wait(void *cv, void *mtx) {
 int32_t __pir_os_cond_timedwait_ns(void *cv, void *mtx, int64_t rel_ns) {
     if (!cv || !mtx) return PIR_ERR_INVAL;
     if (rel_ns <= 0) return PIR_ERR_TIMEDOUT;
-    int64_t ms = (rel_ns + 999999LL) / 1000000LL;
+    int64_t ms = (rel_ns / 1000000LL) + ((rel_ns % 1000000LL) != 0 ? 1LL : 0LL);
     DWORD timeout = (ms > 3600000LL) ? 3600000u : (DWORD)ms;
     BOOL ok = SleepConditionVariableCS((CONDITION_VARIABLE *)cv,
                                        &((PirWinMutex *)mtx)->cs, timeout);

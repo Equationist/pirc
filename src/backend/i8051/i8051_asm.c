@@ -1531,7 +1531,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
 
         case MI_AVR_ATOMIC_LD: {
             MPReg d = ins->ops[0].u.preg, p = ins->ops[1].u.preg;
-            fprintf(out, "\tCLR 0xAF\n"); /* CLR EA */
+            fprintf(out, "\tPUSH 0xA8\n\tCLR 0xAF\n"); /* save IE, CLR EA */
             emit_load_dptr(ctx, p, 0);
             fprintf(out, "\tMOVX A, @DPTR\n\tMOV %s, A\n", reg_op(d, false));
             if (ins->width == 1u) {
@@ -1540,21 +1540,21 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 fprintf(out, "\tINC DPTR\n\tMOVX A, @DPTR\n\tMOV %s, A\n", reg_op(d, true));
                 dptr_advance_1(ctx);
             }
-            fprintf(out, "\tSETB 0xAF\n"); /* SETB EA */
+            fprintf(out, "\tPOP 0xA8\n"); /* restore IE */
             state_kill_reg(ctx, d);
             return;
         }
 
         case MI_AVR_ATOMIC_ST: {
             MPReg v = ins->ops[0].u.preg, p = ins->ops[1].u.preg;
-            fprintf(out, "\tCLR 0xAF\n");
+            fprintf(out, "\tPUSH 0xA8\n\tCLR 0xAF\n");
             emit_load_dptr(ctx, p, 0);
             fprintf(out, "\tMOV A, %s\n\tMOVX @DPTR, A\n", reg_op(v, false));
             if (ins->width == 2u) {
                 fprintf(out, "\tINC DPTR\n\tMOV A, %s\n\tMOVX @DPTR, A\n", reg_op(v, true));
                 dptr_advance_1(ctx);
             }
-            fprintf(out, "\tSETB 0xAF\n");
+            fprintf(out, "\tPOP 0xA8\n");
             return;
         }
 
@@ -1562,7 +1562,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             MPReg d = ins->ops[0].u.preg, p = ins->ops[1].u.preg, v = ins->ops[2].u.preg;
             PirRmwOp rop = (PirRmwOp)ins->aux_id;
             state_reset_all(ctx);
-            fprintf(out, "\tCLR 0xAF\n");
+            fprintf(out, "\tPUSH 0xA8\n\tCLR 0xAF\n");
             emit_load_dptr(ctx, p, 0);
             fprintf(out, "\tMOVX A, @DPTR\n\tMOV %s, A\n", reg_op(d, false));
             if (ins->width == 1u) {
@@ -1577,7 +1577,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                                    : (rop == PIR_RMW_OR)  ? "ORL" : "XRL";
                     fprintf(out, "\t%s A, %s\n", mn, reg_op(v, false));
                 }
-                fprintf(out, "\tMOVX @DPTR, A\n\tSETB 0xAF\n");
+                fprintf(out, "\tMOVX @DPTR, A\n\tPOP 0xA8\n");
                 state_reset_all(ctx);
                 return;
             }
@@ -1602,7 +1602,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             emit_load_dptr(ctx, p, 0);
             fprintf(out, "\tMOV A, 0x%02X\n\tMOVX @DPTR, A\n", (unsigned)I8051_T0);
             fprintf(out, "\tINC DPTR\n\tMOV A, 0x%02X\n\tMOVX @DPTR, A\n", (unsigned)I8051_T1);
-            fprintf(out, "\tSETB 0xAF\n");
+            fprintf(out, "\tPOP 0xA8\n");
             state_reset_all(ctx);
             return;
         }
@@ -1612,7 +1612,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             MPReg p = ins->ops[2].u.preg, exp = ins->ops[3].u.preg, des = ins->ops[4].u.preg;
             uint32_t seq = ctx->local_seq++;
             state_reset_all(ctx);
-            fprintf(out, "\tCLR 0xAF\n");
+            fprintf(out, "\tPUSH 0xA8\n\tCLR 0xAF\n");
             emit_load_dptr(ctx, p, 0);
             fprintf(out, "\tMOVX A, @DPTR\n\tMOV %s, A\n", reg_op(d_old, false));
             if (ins->width == 1u) {
@@ -1634,7 +1634,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                     reg_op(d_ok, false), reg_op(d_ok, true), lp, seq);
             fprintf(out, "%scasf_%u:\n", lp, seq);
             fprintf(out, "\tMOV %s, #0\n\tMOV %s, #0\n", reg_op(d_ok, false), reg_op(d_ok, true));
-            fprintf(out, "%scasd_%u:\n\tSETB 0xAF\n", lp, seq);
+            fprintf(out, "%scasd_%u:\n\tPOP 0xA8\n", lp, seq);
             state_reset_all(ctx);
             return;
         }
@@ -1799,9 +1799,9 @@ static uint32_t i8051_est_inst_bytes(const MFunc *mf, const MInst *ins) {
         case MI_AVR_SHR:
         case MI_AVR_SAR:         return 48u;
         case MI_AVR_ATOMIC_LD:
-        case MI_AVR_ATOMIC_ST:   return 24u;
-        case MI_AVR_ATOMIC_RMW:  return 64u;
-        case MI_AVR_ATOMIC_CAS:  return 76u;
+        case MI_AVR_ATOMIC_ST:   return 28u;
+        case MI_AVR_ATOMIC_RMW:  return 68u;
+        case MI_AVR_ATOMIC_CAS:  return 80u;
         case MI_AVR_SWITCH_TBL: {
             uint32_t jtid = ins->ops[1].u.jtable_id;
             uint32_t nent = (jtid < mf->jtables.len) ? mf->jtables.data[jtid].num_entries : 0u;

@@ -714,9 +714,33 @@ static Token *read_string_literal(const char *start, const char *quote, Type *ty
 // equal to or larger than that are encoded in 4 bytes. Each 2 bytes
 // in the 4 byte sequence is called "surrogate", and a 4 byte sequence
 // is called a "surrogate pair".
-static Token *read_utf16_string_literal(const char *start, const char *quote) {
+static void put_u16_target(uint8_t *dst, uint16_t v) {
+  if (pir_tinfo.is_big_endian) {
+    dst[0] = (uint8_t)(v >> 8);
+    dst[1] = (uint8_t)(v & 0xffu);
+  } else {
+    dst[0] = (uint8_t)(v & 0xffu);
+    dst[1] = (uint8_t)(v >> 8);
+  }
+}
+
+static void put_u32_target(uint8_t *dst, uint32_t v) {
+  if (pir_tinfo.is_big_endian) {
+    dst[0] = (uint8_t)(v >> 24);
+    dst[1] = (uint8_t)((v >> 16) & 0xffu);
+    dst[2] = (uint8_t)((v >> 8) & 0xffu);
+    dst[3] = (uint8_t)(v & 0xffu);
+  } else {
+    dst[0] = (uint8_t)(v & 0xffu);
+    dst[1] = (uint8_t)((v >> 8) & 0xffu);
+    dst[2] = (uint8_t)((v >> 16) & 0xffu);
+    dst[3] = (uint8_t)(v >> 24);
+  }
+}
+
+static Token *read_utf16_string_literal(const char *start, const char *quote, Type *ty) {
   const char *end = string_literal_end(quote + 1);
-  uint16_t *buf = calloc(2, end - start);
+  uint8_t *buf = calloc(2, end - start);
   int len = 0;
   bool invalid = false;
 
@@ -740,14 +764,17 @@ static Token *read_utf16_string_literal(const char *start, const char *quote) {
 
     if (c < 0x10000) {
       // Encode a code point in 2 bytes.
-      buf[len++] = c;
+      put_u16_target(buf + (size_t)len * 2, (uint16_t)c);
+      len++;
       continue;
     }
     if (!is_non_ucn_esc && c <= 0x10ffff) {
       // Encode a code point in 4 bytes.
       c -= 0x10000;
-      buf[len++] = 0xd800 + (c >> 10);
-      buf[len++] = 0xdc00 + (c & 0x3ff);
+      put_u16_target(buf + (size_t)len * 2, (uint16_t)(0xd800 + (c >> 10)));
+      len++;
+      put_u16_target(buf + (size_t)len * 2, (uint16_t)(0xdc00 + (c & 0x3ff)));
+      len++;
       continue;
     }
     invalid = true;
@@ -756,11 +783,11 @@ static Token *read_utf16_string_literal(const char *start, const char *quote) {
   if (invalid) {
     free(buf);
     tok->str_invalid = true;
-    tok->ty = array_of(ty_char16_t, 1);
+    tok->ty = array_of(ty, 1);
     tok->str = calloc(2, 1);
     return tok;
   }
-  tok->ty = array_of(ty_char16_t, len + 1);
+  tok->ty = array_of(ty, len + 1);
   tok->str = (char *)buf;
   return tok;
 }
@@ -771,13 +798,15 @@ static Token *read_utf16_string_literal(const char *start, const char *quote) {
 // encoded in 4 bytes.
 static Token *read_utf32_string_literal(const char *start, const char *quote, Type *ty) {
   const char *end = string_literal_end(quote + 1);
-  uint32_t *buf = calloc(4, end - quote);
+  uint8_t *buf = calloc(4, end - quote);
   int len = 0;
   bool invalid = false;
 
   for (const char *p = quote + 1; p < end;) {
     if (*p == '\\') {
-      buf[len++] = read_escape_seq(&p, p + 1, &invalid);
+      uint32_t c = read_escape_seq(&p, p + 1, &invalid);
+      put_u32_target(buf + (size_t)len * 4, c);
+      len++;
     } else {
       const char *q;
       uint32_t c;
@@ -785,7 +814,8 @@ static Token *read_utf32_string_literal(const char *start, const char *quote, Ty
         invalid = true;
         p++;
       } else {
-        buf[len++] = c;
+        put_u32_target(buf + (size_t)len * 4, c);
+        len++;
         p = q;
       }
     }
@@ -1346,7 +1376,7 @@ void tokenize_string_literal(Token *tok, Type *basety) {
     current_file = tok->file;
   Token *tok2;
   if (basety->size == 2)
-    tok2 = read_utf16_string_literal(tok->loc, tok->loc);
+    tok2 = read_utf16_string_literal(tok->loc, tok->loc, basety);
   else
     tok2 = read_utf32_string_literal(tok->loc, tok->loc, basety);
   current_file = saved_file;
@@ -1482,14 +1512,16 @@ Token *tokenize(File *file, SlashDelta *delta, Token **end) {
 
     // UTF-16 string literal
     if (Startswith2(p, 'u', '\"') && (!is_iso_std || opt_std >= STD_C11)) {
-      cur = cur->next = read_utf16_string_literal(p, p + 1);
+      cur = cur->next = read_utf16_string_literal(p, p + 1, ty_char16_t);
       p += cur->len;
       continue;
     }
 
     // Wide string literal
     if (Startswith2(p, 'L', '\"')) {
-      cur = cur->next = read_utf32_string_literal(p, p + 1, ty_wchar_t);
+      cur = cur->next = (ty_wchar_t->size == 2)
+        ? read_utf16_string_literal(p, p + 1, ty_wchar_t)
+        : read_utf32_string_literal(p, p + 1, ty_wchar_t);
       p += cur->len;
       continue;
     }

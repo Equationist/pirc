@@ -1019,6 +1019,7 @@ void init_ty_lp64(void);
 void init_ty_llp64(void);
 void init_ty_ilp32(void);
 void init_ty_ip16(void);
+void init_ty_for_target(void);
 Type *copy_type(Type *ty);
 Type *pointer_to(Type *base);
 Type *ptr_decay(Type *ty);

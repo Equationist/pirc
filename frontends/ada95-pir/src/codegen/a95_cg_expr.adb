@@ -979,90 +979,92 @@ package body A95_CG_Expr is
          return;
       end if;
 
-      -- Skip range check if Sub_Type is unconstrained float without explicit range constraint
-      -- (Machine_Overflows = False per RM A.5.3(12) / G.2.1(11); narrowing f64 -> f32 still checks).
+      -- Skip range check ONLY when Sub_Type is a genuinely unconstrained float subtype
+      -- (no explicit range constraint anywhere in its subtype/derivation chain, checked
+      -- structurally via ASIS; Machine_Overflows = False per RM A.5.3(12) / G.2.1(11);
+      -- narrowing f64 -> f32 and all explicitly constrained subtypes, including Inf/NaN, still check).
       if TI.Is_Float then
          declare
             BT_S : constant String := To_String (TI.Pir_Type);
-            function Is_Full_IEEE_Bounds (SI : Sem_Info_Rec) return Boolean is
-               Lo_F, Hi_F : IEEE_Float_64;
-            begin
-               if Val_Pir /= BT_S then
-                  return False;
-               end if;
-               if SI.Static_Lo.Kind = A95_Univ.SV_Real
-                 and then SI.Static_Hi.Kind = A95_Univ.SV_Real
-               then
-                  Lo_F := A95_Univ.To_F64 (SI.Static_Lo.Real_Val);
-                  Hi_F := A95_Univ.To_F64 (SI.Static_Hi.Real_Val);
-                  if BT_S = "f64" then
-                     return Lo_F <= -1.797693134862315E+308 and then Hi_F >= 1.797693134862315E+308;
-                  elsif BT_S = "f32" then
-                     return Lo_F <= -3.4028234E+38 and then Hi_F >= 3.4028234E+38;
-                  end if;
-               end if;
-               return False;
-            end Is_Full_IEEE_Bounds;
 
-            R : constant Node_Rec := Get_Node (Sub_Type);
-            Has_Constraint : Boolean := Ctx.Dyn_Sub_Lo.Contains (Sub_Type) or else Val_Pir /= BT_S;
-         begin
-            if not Has_Constraint and then Ctx.Sem /= null and then Has_Sem (Sub_Type) then
-               declare
-                  SI : constant Sem_Info_Rec := Get_Sem (Ctx.Sem.all, Sub_Type);
-               begin
-                  Has_Constraint :=
-                    SI.Has_Static_Lo and then SI.Has_Static_Hi
-                    and then not Is_Full_IEEE_Bounds (SI);
-               end;
-            end if;
-            if not Has_Constraint and then R.Elem_Kind = A_Definition
-              and then R.Def_Kind = A_Subtype_Indication
-              and then Node_Valid (R.C2)
-            then
-               Has_Constraint := True;
-            elsif not Has_Constraint and then R.Elem_Kind = A_Declaration
-              and then R.Decl_Kind = A_Subtype_Declaration
-              and then Node_Valid (R.C2) and then Get_Node (R.C2).Def_Kind = A_Subtype_Indication
-              and then Node_Valid (Get_Node (R.C2).C2)
-            then
-               Has_Constraint := True;
-            elsif not Has_Constraint and then R.Elem_Kind = A_Declaration
-              and then R.Decl_Kind = An_Ordinary_Type_Declaration
-              and then Node_Valid (R.C2) and then Get_Node (R.C2).Def_Kind = A_Type_Definition
-            then
-               declare
-                  TDR : constant Node_Rec := Get_Node (R.C2);
-               begin
-                  if TDR.Type_Kind = A_Floating_Point_Definition and then Node_Valid (TDR.C2) then
-                     Has_Constraint := True;
-                  elsif TDR.Type_Kind = A_Derived_Type_Definition and then Node_Valid (TDR.C1) then
-                     if Get_Node (TDR.C1).Def_Kind = A_Subtype_Indication
-                       and then Node_Valid (Get_Node (TDR.C1).C2)
-                     then
-                        Has_Constraint := True;
-                     else
-                        declare
-                           Par_T : constant Node_Id := Resolve_Type_Mark (TDR.C1);
-                        begin
-                           if Node_Valid (Par_T) and then Par_T /= Sub_Type then
-                              if Ctx.Dyn_Sub_Lo.Contains (Par_T) then
-                                 Has_Constraint := True;
-                              elsif Ctx.Sem /= null and then Has_Sem (Par_T) then
-                                 declare
-                                    PSI : constant Sem_Info_Rec := Get_Sem (Ctx.Sem.all, Par_T);
-                                 begin
-                                    Has_Constraint :=
-                                      PSI.Has_Static_Lo and then PSI.Has_Static_Hi
-                                      and then not Is_Full_IEEE_Bounds (PSI);
-                                 end;
-                              end if;
-                           end if;
-                        end;
-                     end if;
+            function Float_Subtype_Has_Explicit_Constraint (T : Node_Id) return Boolean is
+               Cur : Node_Id := T;
+            begin
+               for Hop in 1 .. 32 loop
+                  if not Node_Valid (Cur) then
+                     return False;
                   end if;
-               end;
-            end if;
+                  if Ctx.Dyn_Sub_Lo.Contains (Cur) then
+                     return True;
+                  end if;
+                  declare
+                     R      : constant Node_Rec := Get_Node (Cur);
+                     Next_T : Node_Id := Nil_Node_Id;
+                  begin
+                     if R.Elem_Kind = A_Definition and then R.Def_Kind = A_Subtype_Indication then
+                        if Node_Valid (R.C2) then
+                           return True;
+                        end if;
+                        Next_T := Resolve_Type_Mark (R.C1);
+                     elsif R.Elem_Kind = A_Declaration and then R.Decl_Kind = A_Subtype_Declaration then
+                        if Node_Valid (R.C2) and then Get_Node (R.C2).Def_Kind = A_Subtype_Indication then
+                           if Node_Valid (Get_Node (R.C2).C2) then
+                              return True;
+                           end if;
+                           Next_T := Resolve_Type_Mark (Get_Node (R.C2).C1);
+                        else
+                           return True;
+                        end if;
+                     elsif R.Elem_Kind = A_Declaration and then R.Decl_Kind = An_Ordinary_Type_Declaration then
+                        if Node_Valid (R.C2) and then Get_Node (R.C2).Def_Kind = A_Type_Definition then
+                           declare
+                              TDR : constant Node_Rec := Get_Node (R.C2);
+                           begin
+                              if TDR.Type_Kind = A_Floating_Point_Definition then
+                                 return Node_Valid (TDR.C2);
+                              elsif TDR.Type_Kind = A_Derived_Type_Definition and then Node_Valid (TDR.C1) then
+                                 if Get_Node (TDR.C1).Def_Kind = A_Subtype_Indication
+                                   and then Node_Valid (Get_Node (TDR.C1).C2)
+                                 then
+                                    return True;
+                                 end if;
+                                 Next_T := Resolve_Type_Mark (TDR.C1);
+                              else
+                                 return True;
+                              end if;
+                           end;
+                        else
+                           return True;
+                        end if;
+                     elsif R.Elem_Kind = A_Declaration
+                       and then R.Decl_Kind in A_Private_Type_Declaration | A_Private_Extension_Declaration
+                     then
+                        Next_T := Full_Type_Decl (Cur);
+                     elsif R.Elem_Kind = An_Expression
+                       and then R.Expr_Kind = An_Attribute_Reference
+                       and then R.Attr_Kind = A_Base_Attribute
+                     then
+                        return False;
+                     else
+                        if Ctx.Sem /= null
+                          and then (Cur = Ctx.Sem.Std.Root_Real_Decl or else Cur = Ctx.Sem.Std.Univ_Real_Decl)
+                        then
+                           return False;
+                        end if;
+                        return True;
+                     end if;
+                     if not Node_Valid (Next_T) or else Next_T = Cur then
+                        return True;
+                     end if;
+                     Cur := Next_T;
+                  end;
+               end loop;
+               return True;
+            end Float_Subtype_Has_Explicit_Constraint;
+
+            Has_Constraint : constant Boolean :=
+              (Val_Pir /= BT_S) or else Float_Subtype_Has_Explicit_Constraint (Sub_Type);
+         begin
             if not Has_Constraint then
                return;
             end if;

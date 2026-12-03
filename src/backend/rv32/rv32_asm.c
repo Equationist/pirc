@@ -60,27 +60,21 @@ static uint32_t add_f64_const(Rv32AsmCtx *ctx, uint64_t bits) {
 
 static void emit_bcc(Rv32AsmCtx *ctx, const MFunc *mf, MCond c,
                      const char *rs1, const char *rs2, uint32_t dst_blk) {
-    static const struct { const char *mn; const char *inv; bool swap; } TBL[16] = {
-        [MCOND_EQ] = { "beq",  "bne",  false }, [MCOND_NE] = { "bne",  "beq",  false },
-        [MCOND_LT] = { "blt",  "bge",  false }, [MCOND_GE] = { "bge",  "blt",  false },
-        [MCOND_GT] = { "blt",  "bge",  true  }, [MCOND_LE] = { "bge",  "blt",  true  },
-        [MCOND_CC] = { "bltu", "bgeu", false }, [MCOND_CS] = { "bgeu", "bltu", false },
-        [MCOND_HI] = { "bltu", "bgeu", true  }, [MCOND_LS] = { "bgeu", "bltu", true  }
-    };
     FILE *out = ctx->base.out;
     const char *lp = pir_asm_lbl_pfx(ctx->base.target);
-    unsigned idx = (unsigned)c;
-    const char *mn  = (idx < 16u && TBL[idx].mn) ? TBL[idx].mn  : "bne";
-    const char *inv = (idx < 16u && TBL[idx].mn) ? TBL[idx].inv : "beq";
-    bool swap       = (idx < 16u && TBL[idx].mn) ? TBL[idx].swap : false;
-    const char *a = swap ? rs2 : rs1;
-    const char *b = swap ? rs1 : rs2;
+    bool swap = false;
     if (ctx->need_branch_relax) {
+        const char *inv = pir_asm_rv_bcc_mnem(pir_asm_invert_cond(c), &swap);
+        const char *a = swap ? rs2 : rs1;
+        const char *b = swap ? rs1 : rs2;
         uint32_t seq = ctx->local_seq++;
         fprintf(out, "\t%s %s, %s, %sBRX%u\n", inv, a, b, lp, seq);
         fprintf(out, "\tj %sBB%u_%u\n", lp, mf->fn_index, dst_blk);
         fprintf(out, "%sBRX%u:\n", lp, seq);
     } else {
+        const char *mn = pir_asm_rv_bcc_mnem(c, &swap);
+        const char *a = swap ? rs2 : rs1;
+        const char *b = swap ? rs1 : rs2;
         fprintf(out, "\t%s %s, %s, %sBB%u_%u\n", mn, a, b, lp, mf->fn_index, dst_blk);
     }
 }
@@ -94,15 +88,26 @@ static void emit_mask_subword(FILE *out, const char *dst, const char *src, uint3
 }
 
 static uint32_t rv32_max_inst_words(const MInst *ins) {
-    if (ins->op == MI_RV32_ATOMIC_CAS) return 24u;
-    if (ins->op == MI_RV32_ATOMIC_RMW) return 20u;
-    if (ins->op == MI_RV32_SWITCH_TBL) return 10u;
-    if (ins->op == MI_RV32_LI || ins->op == MI_RV32_SYM_ADDR ||
-        ins->op == MI_RV32_TLS_ADDR || ins->op == MI_RV32_LOAD_IMM_F64 ||
-        ins->op == MI_RV32_CALL || ins->op == MI_RV32_BCC) {
-        return 3u;
+    switch ((unsigned)ins->op) {
+        case MI_NOP:
+            return 0u;
+        case MI_RV32_ATOMIC_CAS:
+            return 24u;
+        case MI_RV32_ATOMIC_RMW:
+            return 20u;
+        case MI_RV32_SWITCH_TBL:
+            return 14u;
+        case MI_RV32_TLS_ADDR:
+        case MI_RV32_CALL:
+            return 3u;
+        case MI_RV32_LI:
+        case MI_RV32_SYM_ADDR:
+        case MI_RV32_LOAD_IMM_F64:
+        case MI_RV32_BCC:
+            return 2u;
+        default:
+            return 1u;
     }
-    return 1u;
 }
 
 static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
@@ -442,15 +447,23 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
 
         case MI_RV32_CALL: {
             const char *cname = ins->ops[0].u.sym.name;
-            if ((!pir_asm_rv_needs_sym_quote(cname) && pir_asm_is_bare_ident(cname, true, true))) {
+            if (!pir_asm_rv_needs_sym_quote(cname) && pir_asm_is_bare_ident(cname, true, true)) {
                 fprintf(out, "\tcall %s\n", cname);
             } else {
                 uint32_t seq = ctx->local_seq++;
                 fprintf(out, "%sC%u_%u:\n", lp, mf->fn_index, seq);
-                fputs("\tauipc ra, %pcrel_hi(", out);
-                rv32_emit_sym(out, target, cname);
-                fputs(")\n", out);
-                fprintf(out, "\tjalr ra, %%pcrel_lo(%sC%u_%u)(ra)\n", lp, mf->fn_index, seq);
+                if (pir_os_is_elf_unix(target->os)) {
+                    fputs("\tauipc ra, %got_pcrel_hi(", out);
+                    rv32_emit_sym(out, target, cname);
+                    fputs(")\n", out);
+                    fprintf(out, "\tlw ra, %%pcrel_lo(%sC%u_%u)(ra)\n", lp, mf->fn_index, seq);
+                    fputs("\tjalr ra, 0(ra)\n", out);
+                } else {
+                    fputs("\tauipc ra, %pcrel_hi(", out);
+                    rv32_emit_sym(out, target, cname);
+                    fputs(")\n", out);
+                    fprintf(out, "\tjalr ra, %%pcrel_lo(%sC%u_%u)(ra)\n", lp, mf->fn_index, seq);
+                }
             }
             return;
         }
@@ -505,7 +518,7 @@ static bool rv32_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
 
     ctx->f64_pool.len = 0u;
 
-    uint32_t total_words = 0u;
+    uint64_t total_words = 0u;
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {

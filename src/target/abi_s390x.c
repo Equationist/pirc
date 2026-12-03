@@ -154,11 +154,20 @@ bool pir_abi_s390x_param(const PirModule *mod, const PirTargetSpec *target,
         out->kind      = PIR_ABI_DIRECT;
         out->reg_count = 1u;
         out->regs[0]   = pd->type;
-        uint32_t slots = (ly.size <= 8u) ? 1u : 2u;
-        uint32_t rem   = (st->gp_used < 5u) ? (5u - st->gp_used) : 0u;
-        uint32_t used  = (slots < rem) ? slots : rem;
-        out->gp_used   = used;
-        st->gp_used   += used;
+        uint32_t vgp = 0u, vfp = 0u;
+        pir_abi_vec_param_regs(target, pd->type.u.vec, &vgp, &vfp);
+        if (vgp > 0u) {
+            uint32_t rem  = (st->gp_used < 5u) ? (5u - st->gp_used) : 0u;
+            uint32_t used = (vgp < rem) ? vgp : rem;
+            out->gp_used  = used;
+            st->gp_used  += used;
+        }
+        if (vfp > 0u) {
+            uint32_t frem  = (st->fp_used < 4u) ? (4u - st->fp_used) : 0u;
+            uint32_t fused = (vfp < frem) ? vfp : frem;
+            out->fp_used   = fused;
+            st->fp_used   += fused;
+        }
         return true;
     }
 

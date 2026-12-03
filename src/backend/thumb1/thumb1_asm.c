@@ -25,10 +25,12 @@ typedef struct {
     bool           *blk_skip;
     const uint32_t *blk_off;
     const uint32_t *blk_size;
+    uint32_t       *actual_blk_est;
     uint32_t        cur_blk;
     uint32_t        local_lbl_seq;
     uint32_t        lit_count;
     uint32_t        lit_est_bytes;
+    uint32_t        cur_emitted_bytes;
     uint32_t        saved_lo_mask;   /* bits 4..6 of callee-saved low regs pushed in prologue */
     uint32_t        cur_live_after;  /* GP r0..r15 liveness mask immediately after current emitted op */
     bool            has_fixed_fp;    /* r7 == sp + local_frame_size across body */
@@ -95,10 +97,12 @@ static uint32_t redir_blk(const T1AsmCtx *ctx, uint32_t b) {
 }
 
 static void note_bytes(T1AsmCtx *ctx, uint32_t n) {
+    ctx->cur_emitted_bytes += n;
     if (ctx->lit_count > 0u) ctx->lit_est_bytes += n;
 }
 
 static void note_lit(T1AsmCtx *ctx) {
+    ctx->cur_emitted_bytes += 2u;
     ctx->lit_count++;
     ctx->lit_est_bytes += 6u;
 }
@@ -185,8 +189,9 @@ static void maybe_flush_ltorg(T1AsmCtx *ctx, bool after_uncond) {
         uint32_t seq = ctx->local_lbl_seq++;
         fprintf(out, "\tb %slt_%u\n\t.p2align 2\n\t.ltorg\n%slt_%u:\n", lp, seq, lp, seq);
     }
-    ctx->lit_count     = 0u;
-    ctx->lit_est_bytes = 0u;
+    ctx->cur_emitted_bytes += ctx->lit_count * 4u + 4u;
+    ctx->lit_count          = 0u;
+    ctx->lit_est_bytes      = 0u;
 }
 
 /* Adjust SP by arbitrary signed 32-bit immediate without clobbering any live reg. */
@@ -664,13 +669,16 @@ static void emit_binop_rr(T1AsmCtx *ctx, const char *mn, bool is_3op, bool commu
     if (save_mask != 0u) emit_pop_mask(ctx, save_mask);
 }
 
-/* Conservative byte distance from current block to target block, including pending .ltorg slack. */
+/* Conservative byte distance from current block to target block, including pending/flushed .ltorg pools. */
 static uint32_t est_branch_dist(const T1AsmCtx *ctx, uint32_t tb) {
     if (!ctx->blk_off || !ctx->blk_size) return 99999u;
     uint32_t cb = ctx->cur_blk;
     uint32_t ltorg_slack = ctx->lit_count * 4u + 16u;
     if (tb > cb) {
         return (ctx->blk_off[tb] - ctx->blk_off[cb]) + ltorg_slack;
+    }
+    if (ctx->actual_blk_est) {
+        return (ctx->cur_emitted_bytes - ctx->actual_blk_est[tb]) + ltorg_slack;
     }
     return ((ctx->blk_off[cb] + ctx->blk_size[cb]) - ctx->blk_off[tb]) + ltorg_slack;
 }
@@ -1634,8 +1642,9 @@ static void emit_inst(T1AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             fprintf(out, "\tbx r12\n");
             fprintf(out, "\t.p2align 2\n");
             fprintf(out, "\t.ltorg\n");
-            ctx->lit_count     = 0u;
-            ctx->lit_est_bytes = 0u;
+            ctx->cur_emitted_bytes += 4u + ctx->lit_count * 4u + jt->num_entries * 4u;
+            ctx->lit_count          = 0u;
+            ctx->lit_est_bytes      = 0u;
             fprintf(out, "%sF%u_JT%u:\n", lp, mf->fn_index, jtid);
             for (uint32_t k = 0u; k < jt->num_entries; ++k) {
                 fprintf(out, "\t.word %sF%u_B%u + 1\n", lp, mf->fn_index, redir_blk(ctx, jt->targets[k]));
@@ -1903,7 +1912,8 @@ static uint32_t t1_max_inst_bytes(const T1AsmCtx *ctx, const MFunc *mf, const MI
         case MI_T2_LD_IDX: case MI_T2_ST_IDX:
             return (is_lo(ins->ops[0].u.preg) && is_lo(ins->ops[1].u.preg) && is_lo(ins->ops[2].u.preg))
                    ? 2u : 16u;
-        case MI_T2_PUSH: case MI_T2_POP: return 26u;
+        case MI_T2_PUSH: return 26u;
+        case MI_T2_POP:  return 28u;
         case MI_T2_ADJ_SP: {
             int32_t s32 = (int32_t)ins->ops[0].u.imm;
             if (s32 >= -508 && s32 <= 508 && ((s32 < 0 ? -s32 : s32) & 3) == 0) return 2u;
@@ -2168,10 +2178,11 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
         blk_skip = (bool *)calloc((size_t)nb, sizeof(bool));
         if (!blk_skip) abort();
     }
-    ctx->blk_redir     = blk_redir;
-    ctx->blk_skip      = blk_skip;
-    ctx->lit_count     = 0u;
-    ctx->lit_est_bytes = 0u;
+    ctx->blk_redir         = blk_redir;
+    ctx->blk_skip          = blk_skip;
+    ctx->lit_count         = 0u;
+    ctx->lit_est_bytes     = 0u;
+    ctx->cur_emitted_bytes = 0u;
 
     uint32_t ret_live = t1_ret_live_mask(mf);
     uint32_t *live_in = t1_compute_live_in(mf, ret_live);
@@ -2179,9 +2190,10 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
     ctx->has_fixed_fp  = t1_check_fixed_fp(mf, &ctx->saved_lo_mask);
 
     /* Compute conservative per-block byte offsets for exact branch range selection. */
-    uint32_t *blk_off  = (uint32_t *)calloc((size_t)nb + 1u, sizeof(uint32_t));
-    uint32_t *blk_size = (uint32_t *)calloc((size_t)nb + 1u, sizeof(uint32_t));
-    if (!blk_off || !blk_size) abort();
+    uint32_t *blk_off        = (uint32_t *)calloc((size_t)nb + 1u, sizeof(uint32_t));
+    uint32_t *blk_size       = (uint32_t *)calloc((size_t)nb + 1u, sizeof(uint32_t));
+    uint32_t *actual_blk_est = (uint32_t *)calloc((size_t)nb + 1u, sizeof(uint32_t));
+    if (!blk_off || !blk_size || !actual_blk_est) abort();
     uint32_t cur_off = 0u;
     for (uint32_t b = 0u; b < nb; ++b) {
         blk_off[b] = cur_off;
@@ -2199,14 +2211,16 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
         cur_off += bsz;
     }
     blk_off[nb] = cur_off;
-    ctx->blk_off  = blk_off;
-    ctx->blk_size = blk_size;
+    ctx->blk_off        = blk_off;
+    ctx->blk_size       = blk_size;
+    ctx->actual_blk_est = actual_blk_est;
 
     pir_asm_emit_func_prologue(out, mod, target, mf, 1u, "%", pir_asm_arm32_needs_sym_quote);
 
     PirDwarfLocState loc_st = { 0u, false };
     for (uint32_t b = 0u; b < nb; ++b) {
         if (b > 0u && blk_skip && blk_skip[b]) continue;
+        actual_blk_est[b] = ctx->cur_emitted_bytes;
         ctx->cur_blk = b;
         inv_flags(ctx);
         ctx->fp_sp_valid    = (b > 0u) && ctx->has_fixed_fp;
@@ -2305,9 +2319,9 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                 MPReg r  = ins->ops[0].u.preg;
                 MPReg s  = ins->ops[1].u.preg;
                 if (is_lo(r) && is_lo(s) &&
-                    i1->op == MI_T2_ADDI && i1->ops[0].u.preg == r && i1->ops[1].u.preg == r && i1->ops[2].u.imm == 1 &&
+                    i1->op == MI_T2_ADDI && i1->aux_id == 0u && i1->ops[0].u.preg == r && i1->ops[1].u.preg == r && i1->ops[2].u.imm == 1 &&
                     i2->op == MI_T2_MOV  && i2->ops[1].u.preg == r && i2->ops[0].u.preg != r &&
-                    i3->op == MI_T2_ADDI && i3->ops[0].u.preg == r && i3->ops[1].u.preg == r && i3->ops[2].u.imm == -1 &&
+                    i3->op == MI_T2_ADDI && i3->aux_id == 0u && i3->ops[0].u.preg == r && i3->ops[1].u.preg == r && i3->ops[2].u.imm == -1 &&
                     i4->op == MI_T2_EXT  && !i4->is_signed && i4->width == 2u &&
                     i4->ops[0].u.preg == r && i4->ops[1].u.preg == r) {
                     MPReg s2 = i2->ops[0].u.preg;
@@ -2844,14 +2858,16 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
 
     pir_asm_emit_func_epilogue(out, mod, target, mf, pir_asm_arm32_needs_sym_quote);
 
-    ctx->blk_redir = NULL;
-    ctx->blk_skip  = NULL;
-    ctx->blk_off   = NULL;
-    ctx->blk_size  = NULL;
+    ctx->blk_redir      = NULL;
+    ctx->blk_skip       = NULL;
+    ctx->blk_off        = NULL;
+    ctx->blk_size       = NULL;
+    ctx->actual_blk_est = NULL;
     free(blk_redir);
     free(blk_skip);
     free(blk_off);
     free(blk_size);
+    free(actual_blk_est);
     free(live_in);
     return true;
 }

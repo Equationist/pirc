@@ -161,18 +161,20 @@ size_t pir_type_size(Type *t)
 	if (t->type_kind == TYPE_VOID) return 0;
 	if (t->type_kind == TYPE_FLEXIBLE_ARRAY) return 0;
 	if (t->type_kind == TYPE_ARRAY && t->array.len == 0) return 0;
+	size_t pb = g_pir_bridge.ptr_bytes > 0 ? (size_t)g_pir_bridge.ptr_bytes
+	                                       : (size_t)(compiler.platform.width_pointer / 8);
 	if (t->type_kind == TYPE_ANY || t->type_kind == TYPE_INTERFACE)
 	{
-		return (size_t)(compiler.platform.width_pointer / 8) * 2;
+		return pb * 2;
 	}
 	if (t->type_kind == TYPE_SLICE)
 	{
-		return (size_t)(compiler.platform.width_pointer / 8) * 2;
+		return pb * 2;
 	}
 	if (t->type_kind == TYPE_POINTER || t->type_kind == TYPE_FUNC_PTR ||
 	    t->type_kind == TYPE_ANYFAULT || t->type_kind == TYPE_TYPEID)
 	{
-		return (size_t)(compiler.platform.width_pointer / 8);
+		return pb;
 	}
 	if (!pir_type_is_resolved(t)) return 0;
 	return (size_t)type_size(t);
@@ -195,7 +197,9 @@ size_t pir_type_align(Type *t)
 	    t->type_kind == TYPE_POINTER || t->type_kind == TYPE_FUNC_PTR ||
 	    t->type_kind == TYPE_ANYFAULT || t->type_kind == TYPE_TYPEID)
 	{
-		return (size_t)(compiler.platform.width_pointer / 8);
+		size_t pa = g_pir_bridge.ptr_align > 0 ? (size_t)g_pir_bridge.ptr_align
+		                                       : (size_t)(compiler.platform.width_pointer / 8);
+		return round_pow2_align(pa ? pa : 1);
 	}
 	if (!pir_type_is_resolved(t)) return 1;
 	size_t a = (size_t)type_abi_alignment(t);
@@ -288,10 +292,10 @@ const char *pir_scalar_type_str(PirContext *ctx, Type *t)
 		case TYPE_I128:
 		case TYPE_U128: return "i128";
 		case TYPE_F16:  return "f16";
-		case TYPE_BF16:
+		case TYPE_BF16: return "i16";
 		case TYPE_F32:  return "f32";
-		case TYPE_F64:
-		case TYPE_F128: return "f64";
+		case TYPE_F64:  return "f64";
+		case TYPE_F128: return "i128";
 		case TYPE_POINTER:
 		case TYPE_FUNC_PTR:
 		case TYPE_ANYFAULT:
@@ -309,8 +313,10 @@ const char *pir_zero_scalar_lit(PirContext *ctx, Type *t)
 	t = pir_lower_type(t);
 	if (pir_type_is_ptr_like(t)) return "null";
 	if (t->type_kind == TYPE_F16) return "f16:0x0000";
-	if (t->type_kind == TYPE_F32 || t->type_kind == TYPE_BF16) return "f32:0x00000000";
-	if (t->type_kind == TYPE_F64 || t->type_kind == TYPE_F128) return "f64:0x0000000000000000";
+	if (t->type_kind == TYPE_BF16) return "0";
+	if (t->type_kind == TYPE_F32) return "f32:0x00000000";
+	if (t->type_kind == TYPE_F64) return "f64:0x0000000000000000";
+	if (t->type_kind == TYPE_F128) return "0";
 	return "0";
 }
 
@@ -543,13 +549,14 @@ Type *pir_method_target_type(Decl *m)
 
 void pir_emit_builtin_types(PirContext *ctx)
 {
-	int P = ctx->ptr_bytes;
+	int P  = ctx->ptr_bytes;
+	int PA = ctx->ptr_align;
 	pir_buf_printf(&ctx->types_buf,
 	               "type @__c3_slice = layout(size %d, align %d) { @0: ptr, @%d: %s }\n",
-	               P * 2, P, P, ctx->iptr_ty);
+	               P * 2, PA, P, ctx->iptr_ty);
 	pir_buf_printf(&ctx->types_buf,
 	               "type @__c3_any = layout(size %d, align %d) { @0: ptr, @%d: ptr }\n",
-	               P * 2, P, P);
+	               P * 2, PA, P);
 	/* c3type_info_t layout matching C3 introspection:
 	 *   0: kind (i8)
 	 *   P: parentof (ptr)
@@ -562,7 +569,7 @@ void pir_emit_builtin_types(PirContext *ctx)
 	 */
 	pir_buf_printf(&ctx->types_buf,
 	               "type @__c3_type_info = layout(size %d, align %d) { @0: i8, @%d: ptr, @%d: ptr, @%d: %s, @%d: ptr, @%d: %s, @%d: ptr, @%d: ptr }\n",
-	               P * 8, P, P, P * 2, P * 3, ctx->iptr_ty, P * 4, P * 5, ctx->iptr_ty, P * 6, P * 7);
+	               P * 8, PA, P, P * 2, P * 3, ctx->iptr_ty, P * 4, P * 5, ctx->iptr_ty, P * 6, P * 7);
 	htable_set(&ctx->emitted_types, (void *)pir_intern("__c3_slice"), (void *)1);
 	htable_set(&ctx->emitted_types, (void *)pir_intern("__c3_any"), (void *)1);
 	htable_set(&ctx->emitted_types, (void *)pir_intern("__c3_type_info"), (void *)1);
@@ -747,7 +754,7 @@ const char *pir_type_ref(PirContext *ctx, Type *t)
  * Signatures & Extern Declarations
  * ========================================================================= */
 
-static const char *small_int_ext_attr(Type *t)
+const char *pir_small_int_ext_attr(Type *t)
 {
 	if (!pir_valid_type(t)) return "";
 	t = pir_lower_type(t);
@@ -791,7 +798,7 @@ static void format_c_sig_body(PirContext *ctx, PirBuf *b, Type *rtype, Type **pt
 		else
 		{
 			const char *sc  = pir_scalar_type_str(ctx, pt);
-			const char *ext = small_int_ext_attr(pt);
+			const char *ext = pir_small_int_ext_attr(pt);
 			if (is_decl_params) pir_buf_printf(b, "%%p%d: %s%s", i, sc, ext);
 			else                pir_buf_printf(b, "%s%s", sc, ext);
 		}
@@ -809,7 +816,7 @@ static void format_c_sig_body(PirContext *ctx, PirBuf *b, Type *rtype, Type **pt
 	}
 	else
 	{
-		pir_buf_printf(b, "%s cc \"c\"%s", pir_scalar_type_str(ctx, rt), small_int_ext_attr(rt));
+		pir_buf_printf(b, "%s cc \"c\"%s", pir_scalar_type_str(ctx, rt), pir_small_int_ext_attr(rt));
 	}
 }
 

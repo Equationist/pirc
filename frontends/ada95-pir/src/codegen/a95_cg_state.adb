@@ -1034,7 +1034,14 @@ package body A95_CG_State is
                   return False;
                when A_Discrete_Subtype_Indication =>
                   if Node_Valid (R.C2) then
-                     return Try_Get_Discrete_Range_Static (Ctx, R.C2, Lo, Hi, Idx_T);
+                     declare
+                        OK : constant Boolean := Try_Get_Discrete_Range_Static (Ctx, R.C2, Lo, Hi, Idx_T);
+                     begin
+                        if not Node_Valid (Idx_T) and then Node_Valid (R.C1) then
+                           Idx_T := Resolve_Type_From_Mark (R.C1);
+                        end if;
+                        return OK;
+                     end;
                   else
                      declare
                         MT : constant Node_Id := Resolve_Type_From_Mark (R.C1);
@@ -1137,7 +1144,8 @@ package body A95_CG_State is
       Sem           : access A95_Sem.Sem_Context;
       Target_Triple : String;
       Enable_Checks : Boolean;
-      Emit_Main     : Boolean)
+      Emit_Main     : Boolean;
+      Ptr_Bytes     : Positive := 8)
    is
    begin
       Pir_Emit.Init (Ctx.E, Target_Triple);
@@ -1145,6 +1153,7 @@ package body A95_CG_State is
       Ctx.Enable_Checks := Enable_Checks;
       Ctx.Emit_Main     := Emit_Main;
       Ctx.Target_Triple := To_Unbounded_String (Target_Triple);
+      Ctx.Ptr_Bytes     := Ptr_Bytes;
       Ctx.Cur_Unit      := Nil_Unit_Id;
 
       Ctx.Types.Clear;
@@ -1171,10 +1180,12 @@ package body A95_CG_State is
       Reset_Subp_State (Ctx);
 
       -- Core Ada 95 runtime structural types
+      -- @AdaTagRec places 4 ptrs + 2 i32s before i64 type_size so i64 is 8-byte aligned
+      -- with zero struct padding on BOTH 32-bit (24B) and 64-bit (40B) targets.
       Pir_Emit.Add_Type_Decl (Ctx.E, "type @AdaExcOcc = { ptr, i32, i32, [256 x i8] }");
       Pir_Emit.Add_Type_Decl
         (Ctx.E,
-         "type @AdaTagRec = { ptr, ptr, ptr, i32, i32, i64, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr }");
+         "type @AdaTagRec = { ptr, ptr, ptr, ptr, i32, i32, i64, ptr, ptr, ptr, ptr, ptr, ptr, ptr }");
       Pir_Emit.Add_Type_Decl (Ctx.E, "type @AdaFatSubp = { ptr, ptr }");
 
       Ensure_Runtime_Externs (Ctx);
@@ -1587,14 +1598,14 @@ package body A95_CG_State is
            ((Def_Node   => Nil_Node_Id,
              Pir_Ty     => To_Unbounded_String ("ptr"),
              Byte_Off   => 0,
-             Byte_Size  => 8,
-             Align      => 8,
+             Byte_Size  => Ctx.Ptr_Bytes,
+             Align      => Ctx.Ptr_Bytes,
              Has_Exp    => False,
              Bit_Off    => 0,
-             Bit_Size   => 64,
+             Bit_Size   => Ctx.Ptr_Bytes * 8,
              In_Variant => False));
-         Cur_Off   := 8;
-         Max_Align := Natural'Max (Max_Align, 8);
+         Cur_Off   := Ctx.Ptr_Bytes;
+         Max_Align := Natural'Max (Max_Align, Ctx.Ptr_Bytes);
       end if;
 
       -- 3. Known discriminants (for root types AND derived record extensions declaring new discriminants)
@@ -1631,9 +1642,9 @@ package body A95_CG_State is
                   DT      : constant Node_Id := Resolve_Type_From_Mark (DSR.C1);
                   DTI     : constant Type_Info := Get_Type_Info (Ctx, DT);
                   DSz     : constant Natural := (if DSR.Trait_Kind = An_Access_Definition_Trait
-                                                 then 8 else Elem_Storage_Size (DTI));
+                                                 then Ctx.Ptr_Bytes else Elem_Storage_Size (DTI));
                   DAln    : constant Natural := (if DSR.Trait_Kind = An_Access_Definition_Trait
-                                                 then 8 else Elem_Storage_Align (DTI));
+                                                 then Ctx.Ptr_Bytes else Elem_Storage_Align (DTI));
                   DPir    : constant String := (if DSR.Trait_Kind = An_Access_Definition_Trait
                                                 then "ptr" else Elem_Storage_Pir_Type (Ctx, DTI));
                   Decl_SI : constant Sem_Info_Rec := Get_Decl_Sem_Info (Ctx, DS);
@@ -2091,17 +2102,25 @@ package body A95_CG_State is
                   First     => Lo,
                   Last      => Hi,
                   Idx_Type  => IdxT);
-               declare
-                  Len : constant Integer_64 := (if Hi >= Lo then Hi - Lo + 1 else 0);
-               begin
-                  if Len = 0 then
-                     Tot_Elems := 0;
-                  elsif Tot_Elems > 0 and then Tot_Elems <= Integer_64 (Natural'Last) / Len then
-                     Tot_Elems := Tot_Elems * Len;
-                  else
-                     All_Static := False;
-                  end if;
-               end;
+               -- Overflow-safe static element count (e.g. Long_Long_Integer'First .. 'Last must fall back to dynamic checked size)
+               if Hi < Lo then
+                  Tot_Elems := 0;
+               elsif (Lo < 0 and then Hi >= 0
+                      and then (Hi > Integer_64 (Natural'Last) or else Lo < -Integer_64 (Natural'Last)))
+                 or else (Hi - Lo >= Integer_64 (Natural'Last))
+               then
+                  All_Static := False;
+               else
+                  declare
+                     Len : constant Integer_64 := Hi - Lo + 1;
+                  begin
+                     if Tot_Elems > 0 and then Tot_Elems <= Integer_64 (Natural'Last) / Len then
+                        Tot_Elems := Tot_Elems * Len;
+                     else
+                        All_Static := False;
+                     end if;
+                  end;
+               end if;
             else
                TI.Dims (D) :=
                  (Is_Static => False,
@@ -4119,10 +4138,10 @@ package body A95_CG_State is
                   & "ptr " & Ext_Sym & ", "
                   & "ptr " & Exp_Sym & ", "
                   & "ptr " & To_String (Parent_Sym) & ", "
+                  & "ptr " & Anc_Sym & ", "
                   & "i32 " & Pir_Emit.Img (Depth) & ", "
                   & "i32 " & Pir_Emit.Img (Num_Prims) & ", "
-                  & "i64 " & Pir_Emit.Img (Natural'Max (8, TI.Byte_Size)) & ", "
-                  & "ptr " & Anc_Sym & ", "
+                  & "i64 " & Pir_Emit.Img (Natural'Max (Ctx.Ptr_Bytes, TI.Byte_Size)) & ", "
                   & "ptr " & VT_Sym & ", "
                   & "ptr " & Stw_Sym & ", "
                   & "ptr " & Str_Sym & ", "
@@ -4440,8 +4459,15 @@ package body A95_CG_State is
       Ext_F ("@__ada_tag_expanded_name", "extern func @__ada_tag_expanded_name(%tag: ptr) -> ptr cc ""c""");
       Ext_F ("@__ada_tag_external_tag",  "extern func @__ada_tag_external_tag(%tag: ptr) -> ptr cc ""c""");
 
-      -- Standard C library helpers
-      Ext_F ("@memset", "extern func @memset(%dst: ptr, %c: i32, %n: i64) -> ptr cc ""c""");
+      -- Standard C library helpers (size_t matches target pointer width)
+      declare
+         Size_T : constant String :=
+           (if Ctx.Ptr_Bytes = 2 then "i16"
+            elsif Ctx.Ptr_Bytes = 4 then "i32"
+            else "i64");
+      begin
+         Ext_F ("@memset", "extern func @memset(%dst: ptr, %c: i32, %n: " & Size_T & ") -> ptr cc ""c""");
+      end;
 
       -- Elementary math & float rounding (runtime/ada95_rt_pir.pir)
       Ext_F ("@__ada_f64_sin",   "extern func @__ada_f64_sin(%x: f64) -> f64 cc ""c""");
@@ -5873,19 +5899,22 @@ package body A95_CG_State is
                        (Ctx.E,
                         FP & " = field_ptr " & To_String (OInfo.Frame_Type) & ", "
                         & F_Ptr & ", " & Pir_Emit.Img (V.Captured_Slot));
-                     Pir_Emit.Emit_Entry_Alloca (Ctx.E, LP & " = load.ptr " & FP & ", align 8");
+                     Pir_Emit.Emit_Entry_Alloca
+                       (Ctx.E, LP & " = load.ptr " & FP & ", align " & Pir_Emit.Img (Ctx.Ptr_Bytes));
                   else
                      Pir_Emit.Emit_Inst
                        (Ctx.E,
                         FP & " = field_ptr " & To_String (OInfo.Frame_Type) & ", "
                         & F_Ptr & ", " & Pir_Emit.Img (V.Captured_Slot));
-                     Pir_Emit.Emit_Inst (Ctx.E, LP & " = load.ptr " & FP & ", align 8");
+                     Pir_Emit.Emit_Inst
+                       (Ctx.E, LP & " = load.ptr " & FP & ", align " & Pir_Emit.Img (Ctx.Ptr_Bytes));
                   end if;
                   if V.Kind = VK_Local_Ptr then
                      declare
                         LP2 : constant String := Pir_Emit.Next_Reg (Ctx.E, "capp2");
                      begin
-                        Pir_Emit.Emit_Inst (Ctx.E, LP2 & " = load.ptr " & LP & ", align 8");
+                        Pir_Emit.Emit_Inst
+                          (Ctx.E, LP2 & " = load.ptr " & LP & ", align " & Pir_Emit.Img (Ctx.Ptr_Bytes));
                         return LP2;
                      end;
                   end if;

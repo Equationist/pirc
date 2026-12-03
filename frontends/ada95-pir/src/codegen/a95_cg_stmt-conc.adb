@@ -78,51 +78,48 @@ package body A95_CG_Stmt.Conc is
    -- LIFO unwind executes @__ada_master_leave FIRST.
    procedure Ensure_Master_Runs_First_On_Unwind (Ctx : in out A95_CG_State.Context) is
       M_Idx : Integer := -1;
-      F_Idx : Integer := -1;
       Top   : Integer;
       MEnt  : Cleanup_Entry;
    begin
-      if Length (Ctx.Cur_Master_Reg) = 0 or else Length (Ctx.Cur_Fin_Reg) = 0
-        or else Ctx.Cleanups.Is_Empty
-      then
+      if Length (Ctx.Cur_Master_Reg) = 0 or else Ctx.Cleanups.Is_Empty then
          return;
       end if;
       for I in reverse 0 .. Natural (Ctx.Cleanups.Length) - 1 loop
-         if M_Idx < 0
-           and then Ctx.Cleanups.Element (I).Kind = CK_Master
+         if Ctx.Cleanups.Element (I).Kind = CK_Master
            and then Ctx.Cleanups.Element (I).Reg = Ctx.Cur_Master_Reg
          then
             M_Idx := I;
-         elsif F_Idx < 0
-           and then Ctx.Cleanups.Element (I).Kind = CK_Fin_List
-           and then Ctx.Cleanups.Element (I).Reg = Ctx.Cur_Fin_Reg
-         then
-            F_Idx := I;
+            exit;
          end if;
       end loop;
-      if M_Idx >= 0 and then F_Idx = M_Idx + 1 then
-         Top := F_Idx;
-         while Top + 1 <= Natural (Ctx.Cleanups.Length) - 1
-           and then Ctx.Cleanups.Element (Top + 1).Kind = CK_Fin_List
-         loop
+      if M_Idx >= 0 then
+         Top := M_Idx;
+         while Top + 1 <= Natural (Ctx.Cleanups.Length) - 1 loop
             declare
-               R : constant String := To_String (Ctx.Cleanups.Element (Top + 1).Reg);
+               Next_E : constant Cleanup_Entry := Ctx.Cleanups.Element (Top + 1);
             begin
-               exit when R'Length >= 7 and then R (R'First .. R'First + 6) = "__elab:";
-               Top := Top + 1;
+               if Next_E.Kind = CK_SS_Mark then
+                  Top := Top + 1;
+               elsif Next_E.Kind = CK_Fin_List then
+                  declare
+                     R : constant String := To_String (Next_E.Reg);
+                  begin
+                     exit when R'Length >= 7 and then R (R'First .. R'First + 6) = "__elab:";
+                     Top := Top + 1;
+                  end;
+               else
+                  exit;
+               end if;
             end;
          end loop;
-         if Top + 1 <= Natural (Ctx.Cleanups.Length) - 1
-           and then Ctx.Cleanups.Element (Top + 1).Kind = CK_SS_Mark
-         then
-            Top := Top + 1;
-         end if;
-         MEnt := Ctx.Cleanups.Element (M_Idx);
-         Ctx.Cleanups.Delete (M_Idx);
-         if Top <= Natural (Ctx.Cleanups.Length) - 1 then
-            Ctx.Cleanups.Insert (Before => Top, New_Item => MEnt);
-         else
-            Ctx.Cleanups.Append (MEnt);
+         if Top > M_Idx then
+            MEnt := Ctx.Cleanups.Element (M_Idx);
+            Ctx.Cleanups.Delete (M_Idx);
+            if Top <= Natural (Ctx.Cleanups.Length) - 1 then
+               Ctx.Cleanups.Insert (Before => Top, New_Item => MEnt);
+            else
+               Ctx.Cleanups.Append (MEnt);
+            end if;
          end if;
       end if;
    end Ensure_Master_Runs_First_On_Unwind;

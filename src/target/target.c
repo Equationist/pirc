@@ -326,6 +326,7 @@ static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out)
     PirOs os = PIR_OS_UNKNOWN;
     const char *env_tok = NULL;
     bool has_eabihf = false;
+    bool has_soft_eabi = false;
 
     if (strcmp(triple, "cortex-m0") == 0) {
         arch = PIR_ARCH_THUMB1;
@@ -393,6 +394,9 @@ static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out)
             if (env_tok && strstr(env_tok, "eabihf") != NULL) {
                 has_eabihf = true;
             }
+            if (env_tok && strcmp(env_tok, "eabi") == 0) {
+                has_soft_eabi = true;
+            }
             /* Reject non-wasm32 baremetal "unknown-unknown" */
             if (arch != PIR_ARCH_CUSTOM && os == PIR_OS_BAREMETAL &&
                 strcmp(segs[os_idx], "unknown") == 0 &&
@@ -428,7 +432,7 @@ static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out)
     } else if (arch == PIR_ARCH_ARM64 && (os == PIR_OS_MACOS || os == PIR_OS_WINDOWS)) {
         out->va_list_size = 8u;
     } else if (arch == PIR_ARCH_ARM32) {
-        out->caps.has_hw_fp = (has_eabihf || pir_os_is_bsd(os));
+        out->caps.has_hw_fp = has_eabihf || (pir_os_is_bsd(os) && !has_soft_eabi);
     } else if (arch == PIR_ARCH_THUMB2) {
         out->caps.has_hw_fp = has_eabihf;
     }
@@ -618,7 +622,7 @@ bool pir_target_apply_caps(PirTargetSpec *spec, const char *profile) {
         return true;
     }
     if (strcmp(profile, "avx2") == 0) {
-        if (spec->caps.max_simd_bits > 0u) {
+        if (spec->arch == PIR_ARCH_X86_64 && spec->caps.max_simd_bits > 0u) {
             spec->caps.max_simd_bits = 256u;
         }
         return true;
@@ -1431,7 +1435,8 @@ void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
     if ((target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_LOONGARCH64 ||
          target->arch == PIR_ARCH_SPARC64 || target->arch == PIR_ARCH_THUMB2 ||
          target->arch == PIR_ARCH_THUMB1 || target->arch == PIR_ARCH_ARM32 ||
-         target->arch == PIR_ARCH_XTENSA) &&
+         target->arch == PIR_ARCH_XTENSA ||
+         (target->arch == PIR_ARCH_ARM64 && target->os == PIR_OS_WINDOWS)) &&
         is_buf && !out->is_empty && out->size > 16u) {
         out->is_indirect = true;
     }
@@ -1538,18 +1543,8 @@ int64_t pir_switch_case_s64(const PirSwitchCase *sc, PirType ty) {
     return (int64_t)uv;
 }
 
-static bool sw_type_equal(PirType a, PirType b) {
-    if (a.kind != b.kind || a.addrspace != b.addrspace) return false;
-    switch (a.kind) {
-        case PIR_TYPE_SCALAR:    return a.u.scalar == b.u.scalar;
-        case PIR_TYPE_VECTOR:    return a.u.vec == b.u.vec;
-        case PIR_TYPE_NAMED_AGG: return a.u.agg_id == b.u.agg_id;
-    }
-    return false;
-}
-
 static bool sw_operand_equal(const PirOperand *a, const PirOperand *b) {
-    if (a->kind != b->kind || !sw_type_equal(a->type, b->type)) return false;
+    if (a->kind != b->kind || !pir_type_eq(a->type, b->type)) return false;
     switch (a->kind) {
         case PIR_OPER_VAL:
             return a->u.val == b->u.val;

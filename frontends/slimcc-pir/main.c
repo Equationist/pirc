@@ -174,6 +174,27 @@ void pir_init_target_info(void) {
       dumpmachine_str = pir_tinfo.canon_triple;
   }
 }
+static bool pir_default_char_is_unsigned(void) {
+  if (pir_tinfo.loaded) {
+    const char *a = pir_tinfo.arch;
+    const char *o = pir_tinfo.os;
+    if (!strcmp(o, "macos") || !strcmp(o, "windows"))
+      return false;
+    return !strcmp(a, "aarch64") ||
+           !strcmp(a, "armv7") ||
+           !strcmp(a, "thumbv7em") ||
+           !strcmp(a, "thumbv6m") ||
+           !strcmp(a, "riscv64") ||
+           !strcmp(a, "riscv32") ||
+           !strcmp(a, "powerpc64le") ||
+           !strcmp(a, "powerpc") ||
+           !strcmp(a, "s390x");
+  }
+  return false;
+}
+
+static int opt_char_signedness; /* 0 = target default, -1 = signed, 1 = unsigned */
+
 static StringArray asm_pp_args;
 static bool opt_emit_pir;
 static const char *opt_MF;
@@ -876,9 +897,14 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
         if (set_true(arg, "defer-ts", &opt_fdefer_ts))
           continue;
 
-        if (set_bool(arg, false, "signed-char", &ty_pchar->is_unsigned) ||
-            set_bool(arg, true, "unsigned-char", &ty_pchar->is_unsigned))
+        if (!strcmp(arg, "signed-char")) {
+          opt_char_signedness = -1;
           continue;
+        }
+        if (!strcmp(arg, "unsigned-char")) {
+          opt_char_signedness = 1;
+          continue;
+        }
 
         if (startswith(arg, &arg, "stack-reuse=")) {
           opt_reuse_stack = !strcmp(arg, "all");
@@ -1048,6 +1074,11 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
   }
 
   pir_init_target_info();
+
+  if (opt_char_signedness != 0)
+    ty_pchar->is_unsigned = (opt_char_signedness > 0);
+  else
+    ty_pchar->is_unsigned = pir_default_char_is_unsigned();
 
   build_incl_paths(opt_B, opt_nostdinc, &isystem, &idirafter);
 

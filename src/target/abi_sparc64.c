@@ -263,9 +263,11 @@ bool pir_abi_sparc64_param(const PirModule *mod, const PirTargetSpec *target,
         out->kind      = PIR_ABI_DIRECT;
         out->reg_count = 1u;
         out->regs[0]   = pd->type;
-        uint32_t slots = (ly.size <= 8u) ? 1u : 2u;
-        out->gp_used   = slots;
-        st->gp_used   += slots;
+        uint32_t vgp = 0u, vfp = 0u;
+        pir_abi_vec_param_regs(target, pd->type.u.vec, &vgp, &vfp);
+        out->gp_used   = vgp;
+        out->fp_used   = vfp;
+        st->gp_used   += vgp + vfp;
         return true;
     }
 

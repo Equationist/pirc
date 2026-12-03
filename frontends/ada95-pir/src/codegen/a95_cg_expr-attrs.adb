@@ -1704,7 +1704,10 @@ package body A95_CG_Expr.Attrs is
                               elsif AK = A_Last_Attribute then
                                  V64 := L64;
                               else
-                                 V64 := To_Unbounded_String (A95_CG_Expr.Arrays.Emit_Dim_Len_I64 (Ctx, To_String (F64), To_String (L64)));
+                                 V64 := To_Unbounded_String
+                                   (A95_CG_Expr.Arrays.Emit_Dim_Len_I64
+                                      (Ctx, To_String (F64), To_String (L64),
+                                       A95_CG_Expr.Arrays.Is_Dim_Unsigned_64 (Ctx, Pfx_T, Dim)));
                               end if;
                               Res.Kind     := EK_Scalar;
                               Res.Ada_Type := (if Node_Valid (Res_T) then Res_T else Int_T);
@@ -1734,7 +1737,10 @@ package body A95_CG_Expr.Attrs is
                   elsif AK = A_Last_Attribute then
                      V64 := L64;
                   else
-                     V64 := To_Unbounded_String (A95_CG_Expr.Arrays.Emit_Dim_Len_I64 (Ctx, To_String (F64), To_String (L64)));
+                     V64 := To_Unbounded_String
+                       (A95_CG_Expr.Arrays.Emit_Dim_Len_I64
+                          (Ctx, To_String (F64), To_String (L64),
+                           A95_CG_Expr.Arrays.Is_Dim_Unsigned_64 (Ctx, Arr.Ada_Type, Dim)));
                   end if;
                   Res.Kind     := EK_Scalar;
                   Res.Ada_Type := (if Node_Valid (Res_T) then Res_T else Int_T);

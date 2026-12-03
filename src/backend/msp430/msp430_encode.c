@@ -279,7 +279,6 @@ static void emit_rlc(MspEncCtx *ctx, MPReg r)  { emit_f1_rr(ctx, MSP_OP_ADDC, fa
 static void emit_pop(MspEncCtx *ctx, MPReg r)  { emit_f1_postinc_r(ctx, MSP_OP_MOV, false, MSP_SP, r); }
 static void emit_clrc(MspEncCtx *ctx)          { emit16(ctx, 0xC312u); } /* bic #1, r2 */
 static void emit_dint(MspEncCtx *ctx)          { emit16(ctx, 0xC232u); } /* bic #8, r2 */
-static void emit_eint(MspEncCtx *ctx)          { emit16(ctx, 0xD232u); } /* bis #8, r2 */
 static void emit_nop(MspEncCtx *ctx)           { emit16(ctx, 0x4303u); } /* mov #0, r3 */
 static void emit_ret(MspEncCtx *ctx)           { emit16(ctx, 0x4130u); } /* mov @r1+, r0 */
 
@@ -1019,32 +1018,35 @@ static void encode_inst(MspEncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_AVR_ATOMIC_LD: {
             MPReg d = ins->ops[0].u.preg, p = ins->ops[1].u.preg;
             bool bw = (ins->width == 1u);
+            emit_f2_r(ctx, MSP_OP2_PUSH, false, MSP_SR);
             emit_dint(ctx);
             emit_nop(ctx);
             emit_f1_mr(ctx, MSP_OP_MOV, bw, p, 0, d);
-            emit_eint(ctx);
+            emit_pop(ctx, MSP_SR);
             return;
         }
 
         case MI_AVR_ATOMIC_ST: {
             MPReg v = ins->ops[0].u.preg, p = ins->ops[1].u.preg;
             bool bw = (ins->width == 1u);
+            emit_f2_r(ctx, MSP_OP2_PUSH, false, MSP_SR);
             emit_dint(ctx);
             emit_nop(ctx);
             emit_f1_rm(ctx, MSP_OP_MOV, bw, v, p, 0);
-            emit_eint(ctx);
+            emit_pop(ctx, MSP_SR);
             return;
         }
 
         case MI_AVR_ATOMIC_RMW: {
             MPReg d = ins->ops[0].u.preg, p = ins->ops[1].u.preg, v = ins->ops[2].u.preg;
             bool bw = (ins->width == 1u);
+            emit_f2_r(ctx, MSP_OP2_PUSH, false, MSP_SR);
             emit_dint(ctx);
             emit_nop(ctx);
             emit_f1_mr(ctx, MSP_OP_MOV, bw, p, 0, d);
             if ((PirRmwOp)ins->aux_id == PIR_RMW_XCHG) {
                 emit_f1_rm(ctx, MSP_OP_MOV, bw, v, p, 0);
-                emit_eint(ctx);
+                emit_pop(ctx, MSP_SR);
                 return;
             }
             MPReg nv = pick_tmp(d, p, v);
@@ -1096,7 +1098,7 @@ static void encode_inst(MspEncCtx *ctx, const MFunc *mf, const MInst *ins) {
             if (save_r12) {
                 emit_pop(ctx, MSP_R12);
             }
-            emit_eint(ctx);
+            emit_pop(ctx, MSP_SR);
             return;
         }
 
@@ -1104,6 +1106,7 @@ static void encode_inst(MspEncCtx *ctx, const MFunc *mf, const MInst *ins) {
             MPReg d_old = ins->ops[0].u.preg, d_ok = ins->ops[1].u.preg;
             MPReg p = ins->ops[2].u.preg, exp = ins->ops[3].u.preg, des = ins->ops[4].u.preg;
             bool bw = (ins->width == 1u);
+            emit_f2_r(ctx, MSP_OP2_PUSH, false, MSP_SR);
             emit_dint(ctx);
             emit_nop(ctx);
             emit_f1_mr(ctx, MSP_OP_MOV, bw, p, 0, d_old);
@@ -1115,7 +1118,7 @@ static void encode_inst(MspEncCtx *ctx, const MFunc *mf, const MInst *ins) {
             patch_local_jcc_here(ctx, j_f, MSP_JNZ);
             emit_clr(ctx, d_ok);
             patch_local_jcc_here(ctx, j_d, MSP_JMP);
-            emit_eint(ctx);
+            emit_pop(ctx, MSP_SR);
             return;
         }
 
@@ -1226,9 +1229,9 @@ static uint32_t msp_est_inst_bytes(const MFunc *mf, const MInst *ins) {
         case MI_AVR_XORI:        return 6u;
         case MI_AVR_BR_NZ:
         case MI_AVR_BR_Z:        return 8u;
-        case MI_AVR_BR_CMP:
+        case MI_AVR_BR_CMP:      return 10u;
         case MI_AVR_ATOMIC_LD:
-        case MI_AVR_ATOMIC_ST:   return 10u;
+        case MI_AVR_ATOMIC_ST:   return 14u;
         case MI_AVR_CMP_SET:
         case MI_AVR_SELECT:      return 12u;
         case MI_AVR_SHLI:
@@ -1249,9 +1252,9 @@ static uint32_t msp_est_inst_bytes(const MFunc *mf, const MInst *ins) {
         case MI_AVR_SAR:         return 20u;
         case MI_AVR_FSHR16I:     return 40u;
         case MI_AVR_ADD_CY:      return 8u;
-        case MI_AVR_MUL:
-        case MI_AVR_ATOMIC_CAS:  return 24u;
-        case MI_AVR_ATOMIC_RMW:  return 32u;
+        case MI_AVR_MUL:         return 24u;
+        case MI_AVR_ATOMIC_CAS:  return 28u;
+        case MI_AVR_ATOMIC_RMW:  return 36u;
         case MI_AVR_MUL_WIDE:    return 112u;
         case MI_AVR_SWITCH_TBL: {
             uint32_t jtid = ins->ops[1].u.jtable_id;

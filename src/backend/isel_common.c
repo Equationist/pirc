@@ -1267,7 +1267,12 @@ void pir_mir_opt_lsr32(MFunc *mf, const PirMirLsr32Ops *ops,
                     for (uint32_t e = 0u; e < pb->count; ++e) {
                         if (pb->entries[e].dst < nv) {
                             def_cnt[pb->entries[e].dst]++;
-                            if (in_lp) def_in_loop[pb->entries[e].dst] = 1u;
+                            /* Also mark preheader MI_PCOPY dsts: header block params that
+                             * pass themselves unchanged on the backedge are only written by
+                             * pre's terminal MI_PCOPY (self-copies in latch are elided), so
+                             * they are NOT available before pre's MI_PCOPY or as parallel
+                             * copy sources inside pre's same MI_PCOPY. */
+                            if (in_lp || b == pre) def_in_loop[pb->entries[e].dst] = 1u;
                         }
                     }
                     continue;

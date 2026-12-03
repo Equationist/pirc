@@ -8,6 +8,7 @@
 #include "analysis/cfg.h"
 #include "analysis/dom.h"
 #include "common/symset.h"
+#include "lower/lower.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -159,10 +160,9 @@ static uint64_t encode_float_bits_tok(double v, float vf, bool has_f32, PirType 
                        ? pir_vec_elem_scalar(ty.u.vec)
                        : (ty.kind == PIR_TYPE_SCALAR ? ty.u.scalar : PIR_SCALAR_F64);
     if (sc == PIR_SCALAR_F16) {
-        float f = has_f32 ? vf : (float)v;
-        uint32_t b32 = 0u;
-        memcpy(&b32, &f, sizeof(b32));
-        return (uint64_t)pir_f32_to_f16_bits(b32);
+        uint64_t b64 = 0u;
+        memcpy(&b64, &v, sizeof(b64));
+        return (uint64_t)pir_f64_to_f16_bits(b64);
     }
     if (sc == PIR_SCALAR_F32) {
         float f = has_f32 ? vf : (float)v;
@@ -1984,14 +1984,18 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
                     expected = pir_type_scalar(PIR_SCALAR_F32);
                 } else if (inst.op == PIR_OP_BITCAST && ops.data[k].kind == PIR_OPER_IMM_FLOAT &&
                            inst.ty.kind == PIR_TYPE_SCALAR) {
-                    if (inst.ty.u.scalar == PIR_SCALAR_I32) {
+                    if (inst.ty.u.scalar == PIR_SCALAR_I16) {
+                        expected = pir_type_scalar(PIR_SCALAR_F16);
+                    } else if (inst.ty.u.scalar == PIR_SCALAR_I32) {
                         expected = pir_type_scalar(PIR_SCALAR_F32);
                     } else if (inst.ty.u.scalar == PIR_SCALAR_I64) {
                         expected = pir_type_scalar(PIR_SCALAR_F64);
                     }
                 } else if (inst.op == PIR_OP_BITCAST && ops.data[k].kind == PIR_OPER_IMM_INT &&
                            inst.ty.kind == PIR_TYPE_SCALAR) {
-                    if (inst.ty.u.scalar == PIR_SCALAR_F32) {
+                    if (inst.ty.u.scalar == PIR_SCALAR_F16) {
+                        expected = pir_type_scalar(PIR_SCALAR_I16);
+                    } else if (inst.ty.u.scalar == PIR_SCALAR_F32) {
                         expected = pir_type_scalar(PIR_SCALAR_I32);
                     } else if (inst.ty.u.scalar == PIR_SCALAR_F64) {
                         expected = pir_type_scalar(PIR_SCALAR_I64);

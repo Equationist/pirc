@@ -45,28 +45,6 @@ static void fsr0_invalidate_reg(Pic18AsmCtx *ctx, MPReg r) {
     if (ctx->fsr0_valid && ctx->fsr0_base == r) ctx->fsr0_valid = false;
 }
 
-static MCond pic18_invert_cond(MCond cc) {
-    switch (cc) {
-        case MCOND_EQ: return MCOND_NE;
-        case MCOND_NE: return MCOND_EQ;
-        case MCOND_LT: return MCOND_GE;
-        case MCOND_GE: return MCOND_LT;
-        case MCOND_LE: return MCOND_GT;
-        case MCOND_GT: return MCOND_LE;
-        case MCOND_CC: return MCOND_CS;
-        case MCOND_CS: return MCOND_CC;
-        case MCOND_LS: return MCOND_HI;
-        case MCOND_HI: return MCOND_LS;
-        case MCOND_MI: return MCOND_PL;
-        case MCOND_PL: return MCOND_MI;
-        case MCOND_VS: return MCOND_VC;
-        case MCOND_VC: return MCOND_VS;
-        case MCOND_P:  return MCOND_NP;
-        case MCOND_NP: return MCOND_P;
-    }
-    return cc;
-}
-
 static bool pic18_needs_sym_quote(const char *name) {
     if (!name || !name[0]) return true;
     static const char *const RESERVED[] = {
@@ -939,7 +917,7 @@ static void emit_inst(FILE *out, Pic18AsmCtx *ctx, const PirTargetSpec *target,
                 char ebuf[64];
                 snprintf(ebuf, sizeof(ebuf), "%scse_%u", lp, e_lbl);
                 fprintf(out, "\tCLRF %s\n\tCLRF %s\n", rlo(d), rhi(d));
-                emit_br_cmp(out, ctx, lp, lhs, &ins->ops[2], pic18_invert_cond(cc), w, ebuf, true, true);
+                emit_br_cmp(out, ctx, lp, lhs, &ins->ops[2], pir_asm_invert_cond(cc), w, ebuf, true, true);
                 fprintf(out, "\tINCF %s, F\n%s:\n", rlo(d), ebuf);
             } else {
                 uint32_t t_lbl = ctx->local_seq++;
@@ -1251,49 +1229,15 @@ static bool pic18_emit_func(PirCodeEmitter *em, const PirModule *mod, const MFun
     fputs(":\n", out);
 
     uint32_t nb = mf->blocks.len;
-    uint32_t *redir = nb ? (uint32_t *)malloc(nb * sizeof(uint32_t)) : NULL;
-    if (nb && !redir) abort();
-    for (uint32_t b = 0u; b < nb; ++b) redir[b] = b;
-    for (uint32_t b = 1u; b < nb; ++b) {
-        const MBlock *blk = &mf->blocks.data[b];
-        int32_t only = -1;
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            if (blk->insts.data[j].op == MI_NOP) continue;
-            if (only >= 0) { only = -2; break; }
-            only = (int32_t)j;
-        }
-        if (only >= 0 && blk->insts.data[only].op == MI_AVR_JMP) {
-            uint32_t dst = blk->insts.data[only].ops[0].u.block_id;
-            if (dst < nb && dst != b) redir[b] = dst;
-        }
-    }
-    /* Break any empty-JMP cycle by pinning one canonical representative per cycle. */
-    uint32_t *vis = nb ? (uint32_t *)calloc(nb, sizeof(uint32_t)) : NULL;
-    if (nb && !vis) abort();
-    for (uint32_t b = 1u; b < nb; ++b) {
-        uint32_t cur = b;
-        while (redir[cur] != cur) {
-            if (vis[cur] == b) {
-                redir[cur] = cur;
-                break;
-            }
-            if (vis[cur] != 0u) break;
-            vis[cur] = b;
-            cur = redir[cur];
-        }
-    }
-    free(vis);
-    for (uint32_t b = 0u; b < nb; ++b) {
-        uint32_t cur = redir[b];
-        while (redir[cur] != cur) cur = redir[cur];
-        redir[b] = cur;
-    }
+    uint32_t *redir    = NULL;
+    bool     *blk_skip = NULL;
+    pir_asm_build_blk_redir(mf, MI_AVR_JMP, &redir, &blk_skip);
     ctx->blk_redir = redir;
 
     /* Estimate upper-bound emitted words to choose safe 1-word Bcc (+/-128w) & BRA (+/-1024w). */
     uint32_t total_words = 0u;
     for (uint32_t b = 0u; b < nb; ++b) {
-        if (b > 0u && redir[b] != b) continue;
+        if (blk_skip[b]) continue;
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             total_words += pic18_est_inst_words(&blk->insts.data[j]);
@@ -1303,13 +1247,13 @@ static bool pic18_emit_func(PirCodeEmitter *em, const PirModule *mod, const MFun
     ctx->use_bra      = (total_words <= 960u);
 
     for (uint32_t b = 0u; b < nb; ++b) {
-        if (b > 0u && redir[b] != b) continue;
+        if (blk_skip[b]) continue;
         if (b > 0u) fprintf(out, "%sF%u_B%u:\n", lp, mf->fn_index, b);
         fsr0_invalidate_all(ctx);
         const MBlock *blk = &mf->blocks.data[b];
         /* Find next emitted block for fallthrough JMP elision & branch inversion. */
         uint32_t next_b = b + 1u;
-        while (next_b < nb && redir[next_b] != next_b) next_b++;
+        while (next_b < nb && blk_skip[next_b]) next_b++;
 
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const MInst *ins = &blk->insts.data[j];
@@ -1322,7 +1266,7 @@ static bool pic18_emit_func(PirCodeEmitter *em, const PirModule *mod, const MFun
                 uint32_t jmp_tgt = redir_blk(ctx, blk->insts.data[j + 1u].ops[0].u.block_id);
                 if (ins->op == MI_AVR_BR_CMP && redir_blk(ctx, ins->ops[3].u.block_id) == next_b) {
                     MInst inv = *ins;
-                    inv.ops[2].u.cond     = pic18_invert_cond(ins->ops[2].u.cond);
+                    inv.ops[2].u.cond     = pir_asm_invert_cond(ins->ops[2].u.cond);
                     inv.ops[3].u.block_id = jmp_tgt;
                     emit_inst(out, ctx, target, mf, &inv, lp);
                     fsr0_invalidate_all(ctx);
@@ -1383,6 +1327,7 @@ static bool pic18_emit_func(PirCodeEmitter *em, const PirModule *mod, const MFun
     }
 
     ctx->blk_redir = NULL;
+    free(blk_skip);
     free(redir);
 
     fputc('\n', out);

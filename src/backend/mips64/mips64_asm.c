@@ -175,9 +175,9 @@ static void emit_mips64_bc1(Mips64AsmCtx *ctx, const MFunc *mf, bool on_true, ui
 static uint32_t mips64_max_inst_words(const MInst *ins) {
     if (ins->op == MI_RV32_ATOMIC_CAS) return 36u;
     if (ins->op == MI_RV32_ATOMIC_RMW) return 30u;
-    if (ins->op == MI_RV32_SWITCH_TBL) return 16u;
+    if (ins->op == MI_RV32_SWITCH_TBL) return 24u;
     if (ins->op == MI_RV32_FCVT_F_WU || ins->op == MI_RV32_FCVT_WU_F) return 18u;
-    if (ins->op == MI_RV32_LI) return 8u;
+    if (ins->op == MI_RV32_LI || ins->op == MI_RV32_LOAD_IMM_F64) return 8u;
     if (ins->op == MI_RV32_BCC || ins->op == MI_T2_BCI || ins->op == MI_T2_FBC ||
         ins->op == MI_RV32_CALL ||
         ins->op == MI_RV32_SYM_ADDR || ins->op == MI_RV32_TLS_ADDR) return 6u;

@@ -560,6 +560,8 @@ static void set_init(Initializer *init, int kind) {
   init->kind = kind;
 }
 
+static uint64_t read_buf(char *buf, int sz);
+
 static void prepare_array_init(Initializer *init, Type *ty) {
   if (init->kind == INIT_LIST)
     return;
@@ -596,14 +598,9 @@ static void prepare_array_init(Initializer *init, Type *ty) {
 
     int32_t len = MIN(init->ty->array_len, tok->ty->array_len);
     int32_t i = 0;
+    int esz = (int)init->ty->base->size;
     for (; i < len; i++) {
-      int64_t val;
-      switch (init->ty->base->size) {
-      case 1:  val = ((uint8_t *)tok->str)[i]; break;
-      case 2:  val = ((uint16_t *)tok->str)[i]; break;
-      case 4:  val = ((uint32_t *)tok->str)[i]; break;
-      default: internal_error();
-      }
+      int64_t val = (int64_t)read_buf(tok->str + (int64_t)i * esz, esz);
       init->list.data[i].kind = INIT_EXPR;
       init->list.data[i].expr = new_num(val, tok);
       init->list.data[i].ty = ty->base;
@@ -3132,39 +3129,116 @@ static Node *lvar_initializer(Token **rest, Token *tok, Obj *var, bool try_promo
   return node;
 }
 
+static void write_target_uint(char *dst, int sz, uint64_t val) {
+  if (pir_tinfo.is_big_endian) {
+    for (int i = 0; i < sz; i++)
+      dst[i] = (char)((val >> ((sz - 1 - i) * 8)) & 0xffu);
+  } else {
+    for (int i = 0; i < sz; i++)
+      dst[i] = (char)((val >> (i * 8)) & 0xffu);
+  }
+}
+
+static void write_target_float(char *dst, float v) {
+  uint32_t bits;
+  memcpy(&bits, &v, sizeof(bits));
+  write_target_uint(dst, 4, bits);
+}
+
+static void write_target_double(char *dst, double v) {
+  uint64_t bits;
+  memcpy(&bits, &v, sizeof(bits));
+  write_target_uint(dst, 8, bits);
+}
+
+static void write_be_bitfield(char *base, int bit_off, int bit_w, uint64_t val) {
+  for (int i = 0; i < bit_w; i++) {
+    int pos = bit_off + i;
+    int byte_idx = pos / 8;
+    int bit_in_byte = 7 - (pos % 8);
+    uint64_t bit = (val >> (bit_w - 1 - i)) & 1u;
+    uint8_t b = (uint8_t)base[byte_idx];
+    if (bit)
+      b |= (uint8_t)(1u << bit_in_byte);
+    else
+      b &= (uint8_t)~(1u << bit_in_byte);
+    base[byte_idx] = (char)b;
+  }
+}
+
+static int64_t read_be_bitfield(const char *base, int bit_off, int bit_w, bool is_unsigned) {
+  uint64_t val = 0;
+  for (int i = 0; i < bit_w; i++) {
+    int pos = bit_off + i;
+    int byte_idx = pos / 8;
+    int bit_in_byte = 7 - (pos % 8);
+    val = (val << 1) | (((uint8_t)base[byte_idx] >> bit_in_byte) & 1u);
+  }
+  if (!is_unsigned && bit_w < 64) {
+    uint64_t sign = UINT64_C(1) << (bit_w - 1);
+    if (val & sign)
+      val |= ~(sign - 1);
+  }
+  return (int64_t)val;
+}
+
+static void write_be_bitint_bitfield(const BitBuf *src, uint8_t *dst, int bit_w, int bit_off) {
+  for (int i = 0; i < bit_w; i++) {
+    int src_bit = bit_w - 1 - i;
+    uint64_t bit = ((&src->as64)[src_bit / 64] >> (src_bit % 64)) & 1u;
+    int pos = bit_off + i;
+    int byte_idx = pos / 8;
+    int bit_in_byte = 7 - (pos % 8);
+    if (bit)
+      dst[byte_idx] |= (uint8_t)(1u << bit_in_byte);
+    else
+      dst[byte_idx] &= (uint8_t)~(1u << bit_in_byte);
+  }
+}
+
+static void read_be_bitint_bitfield(int32_t bits, const uint8_t *src, BitBuf *dst,
+                                    int bit_w, int bit_off, bool is_unsigned) {
+  int32_t dst_cnt = (bits + 63) / 64;
+  for (int32_t i = 0; i < dst_cnt; i++)
+    (&dst->as64)[i] = 0;
+  for (int i = 0; i < bit_w; i++) {
+    int pos = bit_off + i;
+    int byte_idx = pos / 8;
+    int bit_in_byte = 7 - (pos % 8);
+    uint64_t bit = ((uint64_t)src[byte_idx] >> bit_in_byte) & 1u;
+    int dst_bit = bit_w - 1 - i;
+    if (dst_bit < bits && bit)
+      (&dst->as64)[dst_bit / 64] |= (UINT64_C(1) << (dst_bit % 64));
+  }
+  if (bit_w < bits)
+    eval_bitint_sign_ext(bit_w, dst, bits, is_unsigned);
+}
+
 static uint64_t read_buf(char *buf, int sz) {
-  if (sz == 1) {
-    uint8_t v;
-    memcpy(&v, buf, sizeof(v));
-    return v;
+  if (sz != 1 && sz != 2 && sz != 4 && sz != 8)
+    internal_error();
+  uint64_t v = 0;
+  if (pir_tinfo.is_big_endian) {
+    for (int i = 0; i < sz; i++)
+      v = (v << 8) | (uint8_t)buf[i];
+  } else {
+    for (int i = sz - 1; i >= 0; i--)
+      v = (v << 8) | (uint8_t)buf[i];
   }
-  if (sz == 2) {
-    uint16_t v;
-    memcpy(&v, buf, sizeof(v));
-    return v;
-  }
-  if (sz == 4) {
-    uint32_t v;
-    memcpy(&v, buf, sizeof(v));
-    return v;
-  }
-  if (sz == 8) {
-    uint64_t v;
-    memcpy(&v, buf, sizeof(v));
-    return v;
-  }
-  internal_error();
+  return v;
 }
 
 static long_double_t read_double_buf(char *buf, Type *ty) {
   if (ty->kind == TY_FLOAT) {
+    uint32_t bits = (uint32_t)read_buf(buf, 4);
     float v;
-    memcpy(&v, buf, sizeof(v));
+    memcpy(&v, &bits, sizeof(v));
     return v;
   }
-  if (ty->kind == TY_DOUBLE) {
+  if (ty->kind == TY_DOUBLE || (ty->kind == TY_LDOUBLE && ty->size == 8)) {
+    uint64_t bits = read_buf(buf, 8);
     double v;
-    memcpy(&v, buf, sizeof(v));
+    memcpy(&v, &bits, sizeof(v));
     return v;
   }
   if (ty->kind == TY_LDOUBLE) {
@@ -3282,29 +3356,41 @@ static void write_gvar_data(Relocation *rel_head, Relocation **cur, Initializer 
       if (init->ty->kind == TY_INT128) {
         uint64_t lo = (uint64_t)val;
         uint64_t hi = (!init->ty->is_unsigned && val < 0) ? ~UINT64_C(0) : 0;
-        memcpy(buf + offset, &lo, 8);
-        memcpy(buf + offset + 8, &hi, 8);
+        if (pir_tinfo.is_big_endian) {
+          write_target_uint(buf + offset, 8, hi);
+          write_target_uint(buf + offset + 8, 8, lo);
+        } else {
+          write_target_uint(buf + offset, 8, lo);
+          write_target_uint(buf + offset + 8, 8, hi);
+        }
         return;
       }
-      memcpy(buf + offset, &val, init->ty->size);
+      write_target_uint(buf + offset, (int)init->ty->size, (uint64_t)val);
       return;
     }
 
     if (is_flonum(init->ty)) {
       FPVal fval = {0};
       eval_fp(node, &fval);
-      memcpy(buf + offset, &fval, init->ty->size);
+      if (init->ty->kind == TY_FLOAT)
+        write_target_float(buf + offset, fval.f);
+      else if (init->ty->kind == TY_DOUBLE)
+        write_target_double(buf + offset, fval.d);
+      else if (init->ty->size == 8)
+        write_target_double(buf + offset, (double)fval.ld);
+      else
+        memcpy(buf + offset, &fval, init->ty->size);
       return;
     }
 
     if (is_complex(init->ty)) {
       ComplexVal cv = eval_complex(node);
       if (init->ty->kind == TY_CFLOAT) {
-        float parts[2] = {(float)cv.re, (float)cv.im};
-        memcpy(buf + offset, parts, sizeof(parts));
+        write_target_float(buf + offset, (float)cv.re);
+        write_target_float(buf + offset + 4, (float)cv.im);
       } else {
-        double parts[2] = {(double)cv.re, (double)cv.im};
-        memcpy(buf + offset, parts, sizeof(parts));
+        write_target_double(buf + offset, (double)cv.re);
+        write_target_double(buf + offset + 8, (double)cv.im);
       }
       return;
     }
@@ -3312,7 +3398,15 @@ static void write_gvar_data(Relocation *rel_head, Relocation **cur, Initializer 
     if (init->ty->kind == TY_BITINT) {
       BitBuf *val = eval_bitint(node);
       clean_bitint(val, node->ty);
-      memcpy(buf + offset, val, init->ty->size);
+      if (init->ty->size <= 8) {
+        write_target_uint(buf + offset, (int)init->ty->size, (&val->as64)[0]);
+      } else if (pir_tinfo.is_big_endian) {
+        int64_t total_q = init->ty->size / 8;
+        for (int64_t qi = 0; qi < total_q; qi++)
+          write_target_uint(buf + offset + qi * 8, 8, (&val->as64)[total_q - 1 - qi]);
+      } else {
+        memcpy(buf + offset, val, init->ty->size);
+      }
       free(val);
       return;
     }
@@ -3391,18 +3485,25 @@ static void write_gvar_data(Relocation *rel_head, Relocation **cur, Initializer 
 
           if (mem->ty->kind == TY_BITINT) {
             BitBuf *val = eval_bitint(node);
-            eval_bitint_bitfield_save(mem->ty->bit_cnt, val, (uint8_t *)loc, mem->bit_width,
-                                      mem->bit_offset);
+            if (pir_tinfo.is_big_endian)
+              write_be_bitint_bitfield(val, (uint8_t *)loc, mem->bit_width, mem->bit_offset);
+            else
+              eval_bitint_bitfield_save(mem->ty->bit_cnt, val, (uint8_t *)loc, mem->bit_width,
+                                        mem->bit_offset);
             free(val);
             continue;
           }
           uint64_t val = eval(node);
+          if (pir_tinfo.is_big_endian) {
+            write_be_bitfield(loc, mem->bit_offset, mem->bit_width, val);
+            continue;
+          }
           if (mem->is_aligned_bitfield) {
             int sz = next_pow_of_two(mem->bit_offset + mem->bit_width) / 8;
             uint64_t oldval = read_buf(loc, sz);
             uint64_t mask = (mem->bit_width >= 64) ? ~UINT64_C(0) : (((uint64_t)1 << mem->bit_width) - 1);
             uint64_t combined = (oldval & ~(mask << mem->bit_offset)) | ((val & mask) << mem->bit_offset);
-            memcpy(loc, &combined, sz);
+            write_target_uint(loc, sz, combined);
             continue;
           }
           int rem = mem->bit_offset + mem->bit_width;
@@ -4949,6 +5050,8 @@ static int64_t eval2_inner(Node *node, EvalContext *ctx) {
           return eval_sign_extend(ty, read_buf(data, ty->size));
 
         Member *mem = node->m.member;
+        if (pir_tinfo.is_big_endian)
+          return read_be_bitfield(data, mem->bit_offset, mem->bit_width, ty->is_unsigned);
         uint64_t val = 0;
         if (mem->is_aligned_bitfield) {
           val = read_buf(data, next_pow_of_two(mem->bit_offset + mem->bit_width) / 8);
@@ -5361,13 +5464,11 @@ static ComplexVal eval_complex(Node *node) {
   char *data = eval_constexpr_data(node);
   if (data) {
     if (ty->kind == TY_CFLOAT) {
-      float parts[2];
-      memcpy(parts, data, sizeof(parts));
-      return (ComplexVal){parts[0], parts[1]};
+      return (ComplexVal){read_double_buf(data, ty_float),
+                          read_double_buf(data + 4, ty_float)};
     }
-    double parts[2];
-    memcpy(parts, data, sizeof(parts));
-    return (ComplexVal){parts[0], parts[1]};
+    return (ComplexVal){read_double_buf(data, ty_double),
+                        read_double_buf(data + 8, ty_double)};
   }
 
   eval_error(node);
@@ -5692,12 +5793,26 @@ static BitBuf *eval_bitint(Node *node) {
     }
     BitBuf *val = calloc(1, bsz);
     if (is_bitfield(node)) {
-      memcpy(val, data, bitfield_footprint(node->m.member));
-      eval_bitint_bitfield_load(ty->bit_cnt, val, val, node->m.member->bit_width,
-                                node->m.member->bit_offset, ty->is_unsigned);
+      if (pir_tinfo.is_big_endian) {
+        read_be_bitint_bitfield(ty->bit_cnt, (const uint8_t *)data, val,
+                                node->m.member->bit_width, node->m.member->bit_offset,
+                                ty->is_unsigned);
+      } else {
+        memcpy(val, data, bitfield_footprint(node->m.member));
+        eval_bitint_bitfield_load(ty->bit_cnt, val, val, node->m.member->bit_width,
+                                  node->m.member->bit_offset, ty->is_unsigned);
+      }
       return val;
     }
-    memcpy(val, data, ty->size);
+    if (ty->size <= 8) {
+      (&val->as64)[0] = read_buf(data, (int)ty->size);
+    } else if (pir_tinfo.is_big_endian) {
+      int64_t total_q = ty->size / 8;
+      for (int64_t qi = 0; qi < total_q; qi++)
+        (&val->as64)[total_q - 1 - qi] = read_buf(data + qi * 8, 8);
+    } else {
+      memcpy(val, data, ty->size);
+    }
     return val;
   }
 
@@ -7459,8 +7574,8 @@ static Node *gnu_builtin_functions(Token **rest, Token *tok) {
   }
 
   if (equal(tok, "__builtin_bswap16") || equal(tok, "__builtin_bswap32") || equal(tok, "__builtin_bswap64")) {
-    Type *aty = equal(tok, "__builtin_bswap16") ? ty_ushort
-              : equal(tok, "__builtin_bswap32") ? ty_uint : ty_ullong;
+    Type *aty = equal(tok, "__builtin_bswap16") ? enum_ty[ETY_U16]
+              : equal(tok, "__builtin_bswap32") ? enum_ty[ETY_U32] : enum_ty[ETY_U64];
     tok = skip_tk(tok->next, TK_LPAREN);
     Node *arg = new_cast(assign(&tok, tok), aty);
     *rest = skip_tk(tok, TK_RPAREN);

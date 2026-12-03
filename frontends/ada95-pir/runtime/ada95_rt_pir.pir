@@ -63,22 +63,23 @@ extern func @atanh(%x: f64) -> f64 cc "c"
 // Exception_Occurrence: { id: ptr (off 0), msg_len: i32 (off 8), pad: i32, msg: [256 x i8] (off 16) } = 272 bytes
 type @AdaExcOcc = { ptr, i32, i32, [256 x i8] }
 
-// Type_Tag_Rec:
+// Type_Tag_Rec (4 ptrs + 2 i32s precede i64 type_size so i64 is 8-byte aligned
+// with zero struct padding on both 32-bit (24B) and 64-bit (40B) targets):
 //   0: external_tag  (ptr -> C string)
-//   8: expanded_name (ptr -> C string)
-//  16: parent_tag    (ptr -> Type_Tag_Rec or null)
-//  24: depth         (i32)
-//  28: num_prims     (i32)
-//  32: type_size     (i64)
-//  40: ancestors     (ptr -> [depth+1 x ptr])
-//  48: vtable        (ptr -> [num_prims x ptr])
-//  56: stream_write  (ptr)
-//  64: stream_read   (ptr)
-//  72: stream_output (ptr)
-//  80: stream_input  (ptr)
-//  88: deep_adjust   (ptr)
-//  96: deep_finalize (ptr)
-type @AdaTagRec = { ptr, ptr, ptr, i32, i32, i64, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr }
+//   1: expanded_name (ptr -> C string)
+//   2: parent_tag    (ptr -> Type_Tag_Rec or null)
+//   3: ancestors     (ptr -> [depth+1 x ptr])
+//   4: depth         (i32)
+//   5: num_prims     (i32)
+//   6: type_size     (i64)
+//   7: vtable        (ptr -> [num_prims x ptr])
+//   8: stream_write  (ptr)
+//   9: stream_read   (ptr)
+//  10: stream_output (ptr)
+//  11: stream_input  (ptr)
+//  12: deep_adjust   (ptr)
+//  13: deep_finalize (ptr)
+type @AdaTagRec = { ptr, ptr, ptr, ptr, i32, i32, i64, ptr, ptr, ptr, ptr, ptr, ptr, ptr }
 
 sig @AdaTaskBodySig       = (ptr, ptr) -> void cc "c"
 sig @AdaFinalizerSig      = (ptr) -> void cc "c"
@@ -258,7 +259,21 @@ export func @__ada_reraise_occ(%occ: ptr) -> void cc "c" {
     %same = cmp_eq.ptr %occ, %tls
     br %same, .do_raise, .do_copy
 .do_copy:
-    memcpy %tls, %occ, 272, align 8
+    // Copy field-by-field via @AdaExcOcc layout so both 32-bit (268B) and 64-bit (272B) are exact
+    %c_id = load.ptr %occ, align 8
+    %d_idp = field_ptr @AdaExcOcc, %tls, 0
+    store.ptr %c_id, %d_idp, align 8
+    %s_lp = field_ptr @AdaExcOcc, %occ, 1
+    %c_len = load.i32 %s_lp, align 4
+    %d_lp = field_ptr @AdaExcOcc, %tls, 1
+    store.i32 %c_len, %d_lp, align 4
+    %s_pp = field_ptr @AdaExcOcc, %occ, 2
+    %c_pad = load.i32 %s_pp, align 4
+    %d_pp = field_ptr @AdaExcOcc, %tls, 2
+    store.i32 %c_pad, %d_pp, align 4
+    %s_mb = field_ptr @AdaExcOcc, %occ, 3
+    %d_mb = field_ptr @AdaExcOcc, %tls, 3
+    memcpy %d_mb, %s_mb, 256, align 1
     jmp .do_raise
 .do_raise:
     call @__pir_unwind_resume(%tls)
@@ -403,21 +418,21 @@ export func @__ada_tag_is_descendant(%obj_tag: ptr, %target_tag: ptr) -> i8 cc "
     %eq = cmp_eq.ptr %obj_tag, %target_tag
     br %eq, .ret_true, .chk_depth
 .chk_depth:
-    %odp = field_ptr @AdaTagRec, %obj_tag, 3
+    %odp = field_ptr @AdaTagRec, %obj_tag, 4
     %od = load.i32 %odp, align 4
-    %tdp = field_ptr @AdaTagRec, %target_tag, 3
+    %tdp = field_ptr @AdaTagRec, %target_tag, 4
     %td = load.i32 %tdp, align 4
     %too_shallow = cmp_lt_s.i32 %od, %td
     br %too_shallow, .ret_false, .chk_anc
 .chk_anc:
-    %ap_ptr = field_ptr @AdaTagRec, %obj_tag, 6
-    %ancs = load.ptr %ap_ptr, align 8
+    %ap_ptr = field_ptr @AdaTagRec, %obj_tag, 3
+    %ancs = load.ptr %ap_ptr, align 4
     %anull = cmp_eq.ptr %ancs, 0
     br %anull, .ret_false, .load_anc
 .load_anc:
     %idx = sext.i64 %td
     %slot = elem_ptr ptr, %ancs, %idx
-    %anc = load.ptr %slot, align 8
+    %anc = load.ptr %slot, align 4
     %match = cmp_eq.ptr %anc, %target_tag
     ret %match
 .ret_true:
@@ -428,7 +443,7 @@ export func @__ada_tag_is_descendant(%obj_tag: ptr, %target_tag: ptr) -> i8 cc "
 
 export func @__ada_tag_size(%tag: ptr) -> i64 cc "c" {
 .entry:
-    %sp = field_ptr @AdaTagRec, %tag, 5
+    %sp = field_ptr @AdaTagRec, %tag, 6
     %sz = load.i64 %sp, align 8
     ret %sz
 }

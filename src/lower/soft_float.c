@@ -117,6 +117,34 @@ static void rewrite_cabi_ret_fp(PirCabiRetInfo *cr) {
     }
 }
 
+static void rewrite_fp_gitem_to_int(PirGlobalItem *it, bool is_f32_item, PirScalarType new_item_sc) {
+    uint64_t bits = 0u;
+    if (it->kind == PIR_GITEM_FLOAT) {
+        if (is_f32_item) {
+            bits = it->has_f32_bits ? (uint64_t)it->float32_bits : (it->float_bits & UINT32_MAX);
+        } else {
+            bits = it->float_bits;
+        }
+    } else if (it->kind == PIR_GITEM_INT) {
+        if (is_f32_item) {
+            float fv = it->int_neg ? -(float)it->int_lo : (float)it->int_lo;
+            uint32_t fb = 0u;
+            memcpy(&fb, &fv, 4u);
+            bits = (uint64_t)fb;
+        } else {
+            double dv = it->int_neg ? -(double)it->int_lo : (double)it->int_lo;
+            memcpy(&bits, &dv, 8u);
+        }
+    } else {
+        return;
+    }
+    it->kind        = PIR_GITEM_INT;
+    it->item_scalar = new_item_sc;
+    it->int_lo      = bits;
+    it->int_hi      = 0u;
+    it->int_neg     = false;
+}
+
 bool pir_legalize_soft_float(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) {
     if (!target || target->caps.has_hw_fp) {
         return true;
@@ -148,33 +176,25 @@ bool pir_legalize_soft_float(PirModule *mod, const PirTargetSpec *target, PirDia
         }
     }
 
-    /* 2. Rewrite typed f32/f64 globals to integer bit-pattern globals (i32/i64). */
+    /* 2. Rewrite typed f32/f64 globals and untyped braced f32/f64 global items
+     *    to integer bit-pattern globals/items (i32/i64). */
     for (uint32_t gi = 0u; gi < mod->globals.len; ++gi) {
         PirGlobal *g = &mod->globals.data[gi];
-        if (!g->has_type || !is_fp(g->type)) continue;
-        bool g32 = is_f32(g->type);
-        g->type = g32 ? t32 : t64;
-        if (g->linkage == PIR_LINK_EXTERN || g->is_zeroinit || g->item_count == 0u) continue;
-        if (g->items[0].kind == PIR_GITEM_FLOAT) {
-            uint64_t bits = g32 ? (g->items[0].float_bits & UINT32_MAX) : g->items[0].float_bits;
-            g->items[0].kind    = PIR_GITEM_INT;
-            g->items[0].int_lo  = bits;
-            g->items[0].int_hi  = 0u;
-            g->items[0].int_neg = false;
-        } else if (g->items[0].kind == PIR_GITEM_INT) {
-            uint64_t bits = 0u;
-            if (g32) {
-                float fv = g->items[0].int_neg ? -(float)g->items[0].int_lo : (float)g->items[0].int_lo;
-                uint32_t fb = 0u;
-                memcpy(&fb, &fv, 4u);
-                bits = (uint64_t)fb;
-            } else {
-                double dv = g->items[0].int_neg ? -(double)g->items[0].int_lo : (double)g->items[0].int_lo;
-                memcpy(&bits, &dv, 8u);
+        if (g->has_type && is_fp(g->type)) {
+            bool g32 = is_f32(g->type);
+            g->type = g32 ? t32 : t64;
+            if (g->linkage != PIR_LINK_EXTERN && !g->is_zeroinit && g->item_count > 0u) {
+                rewrite_fp_gitem_to_int(&g->items[0], g32, PIR_SCALAR_VOID);
             }
-            g->items[0].int_lo  = bits;
-            g->items[0].int_hi  = 0u;
-            g->items[0].int_neg = false;
+        } else if (!g->has_type && g->is_braced && g->linkage != PIR_LINK_EXTERN) {
+            for (uint32_t k = 0u; k < g->item_count; ++k) {
+                PirGlobalItem *it = &g->items[k];
+                if (it->item_scalar == PIR_SCALAR_F32) {
+                    rewrite_fp_gitem_to_int(it, true, PIR_SCALAR_I32);
+                } else if (it->item_scalar == PIR_SCALAR_F64) {
+                    rewrite_fp_gitem_to_int(it, false, PIR_SCALAR_I64);
+                }
+            }
         }
     }
 
@@ -1049,10 +1069,6 @@ bool pir_legalize_f16(PirModule *mod, const PirTargetSpec *target, PirDiag *diag
                 PirGlobalItem *it = &g->items[0];
                 if (it->kind == PIR_GITEM_FLOAT) {
                     uint16_t hb = (uint16_t)(it->float_bits & 0xFFFFu);
-                    if (it->item_scalar != PIR_SCALAR_F16) {
-                        hb = it->has_f32_bits ? pir_f32_to_f16_bits(it->float32_bits)
-                                              : pir_f64_to_f16_bits(it->float_bits);
-                    }
                     it->kind = PIR_GITEM_INT;
                     it->item_scalar = PIR_SCALAR_VOID;
                     it->int_lo = (uint64_t)hb; it->int_hi = 0u; it->int_neg = false;
@@ -1065,6 +1081,7 @@ bool pir_legalize_f16(PirModule *mod, const PirTargetSpec *target, PirDiag *diag
                         uint64_t db = 0u; memcpy(&db, &dv, 8u);
                         hb = pir_f64_to_f16_bits(db);
                     }
+                    it->item_scalar = PIR_SCALAR_VOID;
                     it->int_lo = (uint64_t)hb;
                     it->int_hi = 0u; it->int_neg = false;
                 }

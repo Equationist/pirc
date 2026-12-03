@@ -222,10 +222,13 @@ bool pir_abi_mips64_param(const PirModule *mod, const PirTargetSpec *target,
         out->kind      = PIR_ABI_DIRECT;
         out->reg_count = 1u;
         out->regs[0]   = pd->type;
-        uint32_t slots = (ly.size <= 8u) ? 1u : 2u;
+        uint32_t vgp = 0u, vfp = 0u;
+        pir_abi_vec_param_regs(target, pd->type.u.vec, &vgp, &vfp);
+        uint32_t slots = vgp + vfp;
         uint32_t rem   = (st->gp_used < 8u) ? (8u - st->gp_used) : 0u;
         uint32_t used  = (slots < rem) ? slots : rem;
-        out->gp_used   = used;
+        if (vfp > 0u) out->fp_used = used;
+        else          out->gp_used = used;
         st->gp_used   += used;
         return true;
     }

@@ -6966,21 +6966,25 @@ package body A95_CG_Expr.Call is
                Handled := True;
                if Is_Func then
                   declare
-                     SV  : constant Expr_Val := Emit_Expr (Ctx, Formal_By_Name (Formals, "source"));
-                     Mem : Unbounded_String;
+                     SV     : constant Expr_Val := Emit_Expr (Ctx, Formal_By_Name (Formals, "source"));
+                     Occ_Sz : constant String := Pir_Emit.Img (Ctx.Ptr_Bytes + 264);
+                     Occ_Al : constant String := Pir_Emit.Img (Ctx.Ptr_Bytes);
+                     Mem    : Unbounded_String;
                   begin
-                     Emit_Call_Or_Invoke (Ctx, "@__ada_alloc", "272", "ptr", Mem, Nounwind => True);
-                     Pir_Emit.Emit_Inst (Ctx.E, "memcpy " & To_String (Mem) & ", " & To_String (SV.Reg) & ", 272, align 8");
-                     Res.Kind := EK_Scalar; Res.Ada_Type := Ret_T; Res.Pir_Type := To_Unbounded_String ("ptr"); Res.Align := 8;
+                     Emit_Call_Or_Invoke (Ctx, "@__ada_alloc", Occ_Sz, "ptr", Mem, Nounwind => True);
+                     Pir_Emit.Emit_Inst (Ctx.E, "memcpy " & To_String (Mem) & ", " & To_String (SV.Reg) & ", " & Occ_Sz & ", align " & Occ_Al);
+                     Res.Kind := EK_Scalar; Res.Ada_Type := Ret_T; Res.Pir_Type := To_Unbounded_String ("ptr"); Res.Align := Ctx.Ptr_Bytes;
                      Res.Reg := Mem;
                      return Res;
                   end;
                else
                   declare
-                     TL : constant Expr_Val := Emit_LValue (Ctx, Formal_By_Name (Formals, "target"));
-                     SV : constant Expr_Val := Emit_Expr (Ctx, Formal_By_Name (Formals, "source"));
+                     TL     : constant Expr_Val := Emit_LValue (Ctx, Formal_By_Name (Formals, "target"));
+                     SV     : constant Expr_Val := Emit_Expr (Ctx, Formal_By_Name (Formals, "source"));
+                     Occ_Sz : constant String := Pir_Emit.Img (Ctx.Ptr_Bytes + 264);
+                     Occ_Al : constant String := Pir_Emit.Img (Ctx.Ptr_Bytes);
                   begin
-                     Pir_Emit.Emit_Inst (Ctx.E, "memcpy " & To_String (TL.Reg) & ", " & To_String (SV.Reg) & ", 272, align 8");
+                     Pir_Emit.Emit_Inst (Ctx.E, "memcpy " & To_String (TL.Reg) & ", " & To_String (SV.Reg) & ", " & Occ_Sz & ", align " & Occ_Al);
                      return Res;
                   end;
                end if;

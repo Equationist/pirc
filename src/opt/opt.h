@@ -8,6 +8,7 @@
 
 #include <stdbool.h>
 
+#include "analysis/alias.h"
 #include "common/diag.h"
 #include "ir/ir.h"
 
@@ -52,12 +53,18 @@ typedef enum {
 } PirStdlibMemKind;
 
 /* Shared optimizer predicates & utilities */
+const char      *pir_mod_resolve_alias_name(const PirModule *mod, const char *name);
+uint32_t         pir_mod_find_global(const PirModule *mod, const PirOperand *sym_op);
 bool             pir_op_is_tls_sym(const PirModule *mod, const PirOperand *op);
 uint32_t         pir_inst_effects(const PirModule *mod, const PirFunction *fn, const PirInst *ins);
 PirStdlibMemKind pir_call_stdlib_mem_kind(const PirModule *mod, const PirInst *ins);
 bool             pir_is_returns_twice_name(const char *name);
 bool       pir_call_is_returns_twice(const PirModule *mod, const PirInst *ins);
 bool       pir_fn_has_returns_twice(const PirModule *mod, const PirFunction *fn);
+PirAliasResult pir_alias_query_mod(const PirModule *mod, const PirFunction *fn,
+                                   PirOperand p1, uint32_t sz1,
+                                   PirOperand p2, uint32_t sz2,
+                                   uint8_t ptr_bytes);
 bool       pir_operand_is_proven_bool_i8(const PirFunction *fn, PirOperand op);
 bool       pir_operand_eq_exact(PirOperand a, PirOperand b);
 bool       pir_op_const_int_op(const PirFunction *fn, PirOperand op, PirOperand *imm_out);
@@ -84,5 +91,24 @@ bool       pir_eval_int_cmp_u64(PirOpcode op, uint64_t a, uint64_t b, uint32_t b
 bool       pir_inst_uses_val(const PirInst *ins, PirValueId v);
 uint32_t  *pir_fn_build_use_counts(const PirFunction *fn);
 PirInstId *pir_build_alloca_roots(const PirFunction *fn, bool *has_any_out);
+
+/* Optional per-instruction callback for pir_fn_find_nonescaping_allocas.
+ * Return true if the callback handled the instruction (skip default escape). */
+typedef bool (*PirAllocaUseFilter)(const PirModule *mod, const PirFunction *fn,
+                                   PirBlockId bid, uint32_t inst_pos, PirInstId iid,
+                                   const PirInst *ins, const PirInstId *root_alloca,
+                                   const uint32_t *use_count, bool *non_esc, void *user);
+
+/* Classify non-escaping allocas in `fn` (aligned with pir_alias_decompose).
+ * Returns heap-allocated bool[fn->insts.len]; optionally returns root_alloca[fn->values.len]. */
+bool *pir_fn_find_nonescaping_allocas(const PirModule *mod, const PirFunction *fn,
+                                      bool allow_store_dest,
+                                      PirAllocaUseFilter filter, void *user,
+                                      PirInstId **root_alloca_out);
+
+const PirBranchTarget *pir_edge_get_unique_target(const PirFunction *fn,
+                                                  PirBlockId from, PirBlockId to);
+PirInstId pir_block_insert_inst_at(PirFunction *fn, PirBlockId bid,
+                                   uint32_t pos, PirInst new_ins);
 
 #endif /* PIR_OPT_OPT_H */

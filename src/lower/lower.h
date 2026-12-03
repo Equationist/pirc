@@ -118,6 +118,32 @@ PirValueId pir_lower_emit_sel(PirModule *mod, PirFunction *fn, PirBlockId b,
                               PirInstIdVec *out, PirType ty, PirOperand cond,
                               PirOperand tv, PirOperand fv, uint32_t ln, uint32_t lc,
                               PirValueId preset_res);
+PirValueId pir_lower_emit_load(PirModule *mod, PirFunction *fn, PirBlockId b,
+                               PirInstIdVec *out, PirType ty, PirValueId ptr_v,
+                               uint32_t align, uint32_t flags,
+                               uint32_t ln, uint32_t lc, PirValueId preset_res);
+void       pir_lower_emit_store(PirModule *mod, PirFunction *fn, PirInstIdVec *out,
+                                PirType ty, PirOperand val, PirValueId ptr_v,
+                                uint32_t align, uint32_t flags,
+                                uint32_t ln, uint32_t lc);
+void       pir_lower_emit_memop(PirModule *mod, PirFunction *fn, PirInstIdVec *out,
+                                PirOpcode op, uint32_t align, PirOperand dst, PirOperand src,
+                                uint64_t len, PirType idx_ty, uint32_t ln, uint32_t lc);
+PirValueId pir_lower_emit_ptr_add_val(PirModule *mod, PirFunction *fn, PirBlockId b,
+                                      PirInstIdVec *out, PirOperand base, PirOperand off,
+                                      PirType idx_ty, uint32_t flags,
+                                      uint32_t ln, uint32_t lc);
+void       pir_lower_emit_jmp(PirModule *mod, PirFunction *fn, PirInstIdVec *out,
+                              PirBlockId dst_blk, const PirOperand *arg,
+                              uint32_t ln, uint32_t lc);
+void       pir_lower_emit_jmp_target(PirFunction *fn, PirInstIdVec *out,
+                                     PirBranchTarget target, uint32_t ln, uint32_t lc);
+void       pir_lower_emit_br(PirModule *mod, PirFunction *fn, PirInstIdVec *out,
+                             PirOperand cond, PirBlockId t_blk, PirBlockId f_blk,
+                             uint32_t ln, uint32_t lc);
+void       pir_lower_emit_br_targets(PirModule *mod, PirFunction *fn, PirInstIdVec *out,
+                                     PirOperand cond, PirBranchTarget t_bt, PirBranchTarget f_bt,
+                                     uint32_t ln, uint32_t lc);
 PirValueId pir_lower_ensure_val(PirModule *mod, PirFunction *fn, PirBlockId b,
                                 PirInstIdVec *out, PirOperand op, PirType ty,
                                 uint32_t ln, uint32_t lc);

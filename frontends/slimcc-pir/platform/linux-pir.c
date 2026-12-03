@@ -48,14 +48,7 @@ void platform_init_cc1(void) {
     define_macro("__NO_INLINE__", "1");
   }
 
-  if (is_ip16_pir_target())
-    init_ty_ip16();
-  else if (is_ilp32_pir_target())
-    init_ty_ilp32();
-  else if (is_llp64_pir_target())
-    init_ty_llp64();
-  else
-    init_ty_lp64();
+  init_ty_for_target();
 }
 
 void platform_stdinc_paths(StringArray *paths) {

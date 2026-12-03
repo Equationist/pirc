@@ -189,7 +189,7 @@ static MVReg mat_op(AvrISelCtx *c, const PirOperand *op, uint32_t loc) {
 static bool avr_is_progmem_ptr(const PirOperand *op) {
     return op->type.kind == PIR_TYPE_SCALAR &&
            op->type.u.scalar == PIR_SCALAR_PTR &&
-           op->type.addrspace != 0u;
+           op->type.addrspace == 1u;
 }
 
 static MCond avr_swap_mcond(MCond cc) {

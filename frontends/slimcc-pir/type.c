@@ -50,257 +50,188 @@ Type *ty_wchar_t;
 Type *enum_ty[8];
 EnumType ety_of_int;
 
-void init_ty_lp64(void) {
-  ty_nullptr->size = 8; ty_nullptr->align = 8;
-  ty_long->size    = 8; ty_long->align    = 8;
-  ty_ulong->size   = 8; ty_ulong->align   = 8;
+typedef struct {
+  const char *model_macro1;
+  const char *model_macro2;
+  int32_t ptr_sz;
+  int32_t int_sz;
+  int32_t long_sz;
+  int32_t wchar_sz;
+  int32_t max_align;
+  bool wchar_unsigned;
+  const char *size_t_str;
+  const char *ptrdiff_t_str;
+  const char *wchar_t_str;
+  const char *int16_str;
+  const char *uint16_str;
+  const char *int32_str;
+  const char *uint32_str;
+  const char *int64_str;
+  const char *uint64_str;
+  const char *intptr_str;
+  const char *uintptr_str;
+  const char *intmax_str;
+  const char *uintmax_str;
+} DataModelSpec;
 
-  define_macro("_LP64", "1");
-  define_macro("__LP64__", "1");
-  define_macro("__SIZEOF_POINTER__", "8");
+static void set_ty_layout(Type *ty, int64_t sz, int32_t max_al) {
+  ty->size = sz;
+  ty->align = (max_al > 0 && sz > max_al) ? max_al : (int32_t)sz;
+}
 
+static void init_data_model(const DataModelSpec *m) {
+  int32_t ma = m->max_align;
+  set_ty_layout(ty_short, 2, ma);
+  set_ty_layout(ty_ushort, 2, ma);
+  set_ty_layout(ty_int, m->int_sz, ma);
+  set_ty_layout(ty_uint, m->int_sz, ma);
+  set_ty_layout(ty_long, m->long_sz, ma);
+  set_ty_layout(ty_ulong, m->long_sz, ma);
+  set_ty_layout(ty_llong, 8, ma);
+  set_ty_layout(ty_ullong, 8, ma);
+  set_ty_layout(ty_nullptr, m->ptr_sz, ma);
+  set_ty_layout(ty_float, 4, ma);
+  set_ty_layout(ty_double, 8, ma);
 #ifdef BOOTSTRAP_NO_LDOUBLE
-  define_macro("__SIZEOF_LONG_DOUBLE__", "8");
+  set_ty_layout(ty_ldouble, 8, ma);
+  ty_cldouble->size = 16;
+  ty_cldouble->align = (ma > 0 && 8 > ma) ? ma : 8;
 #else
-  define_macro("__SIZEOF_LONG_DOUBLE__", "16");
+  set_ty_layout(ty_ldouble, ma > 0 ? 8 : 16, ma);
+  ty_cldouble->size = ma > 0 ? 16 : 32;
+  ty_cldouble->align = (ma > 0) ? ma : 16;
 #endif
+  ty_cfloat->size = 8;
+  ty_cfloat->align = (ma > 0 && 4 > ma) ? ma : 4;
+  ty_cdouble->size = 16;
+  ty_cdouble->align = (ma > 0 && 8 > ma) ? ma : 8;
+
+  if (m->model_macro1)
+    define_macro(m->model_macro1, "1");
+  if (m->model_macro2)
+    define_macro(m->model_macro2, "1");
+
+  define_macro("__SIZEOF_POINTER__", m->ptr_sz == 2 ? "2" : m->ptr_sz == 4 ? "4" : "8");
+  define_macro("__SIZEOF_LONG_DOUBLE__", ty_ldouble->size == 8 ? "8" : "16");
   define_macro("__SIZEOF_DOUBLE__", "8");
   define_macro("__SIZEOF_FLOAT__", "4");
   define_macro("__SIZEOF_LONG_LONG__", "8");
-  define_macro("__SIZEOF_LONG__", "8");
-  define_macro("__SIZEOF_INT__", "4");
+  define_macro("__SIZEOF_LONG__", m->long_sz == 4 ? "4" : "8");
+  define_macro("__SIZEOF_INT__", m->int_sz == 2 ? "2" : "4");
   define_macro("__SIZEOF_SHORT__", "2");
 
   define_macro("__LONG_LONG_MAX__", "0x7fffffffffffffffLL");
-  define_macro("__LONG_MAX__", "0x7fffffffffffffffL");
-  define_macro("__INT_MAX__", "0x7fffffff");
+  define_macro("__LONG_MAX__", m->long_sz == 4 ? "0x7fffffffL" : "0x7fffffffffffffffL");
+  define_macro("__INT_MAX__", m->int_sz == 2 ? "0x7fff" : "0x7fffffff");
   define_macro("__SHRT_MAX__", "0x7fff");
   define_macro("__SCHAR_MAX__", "0x7f");
 
-  define_macro("__SIZEOF_SIZE_T__", "8");
-  define_macro("__SIZEOF_PTRDIFF_T__", "8");
-  define_macro("__SIZEOF_WCHAR_T__", "4");
+  define_macro("__SIZEOF_SIZE_T__", m->ptr_sz == 2 ? "2" : m->ptr_sz == 4 ? "4" : "8");
+  define_macro("__SIZEOF_PTRDIFF_T__", m->ptr_sz == 2 ? "2" : m->ptr_sz == 4 ? "4" : "8");
+  define_macro("__SIZEOF_WCHAR_T__", m->wchar_sz == 2 ? "2" : "4");
 
-  define_macro("__SIZE_TYPE__", "long unsigned int");
-  define_macro("__PTRDIFF_TYPE__", "long int");
-  define_macro("__WCHAR_TYPE__", "int");
+  define_macro("__SIZE_TYPE__", m->size_t_str);
+  define_macro("__PTRDIFF_TYPE__", m->ptrdiff_t_str);
+  define_macro("__WCHAR_TYPE__", m->wchar_t_str);
+  define_macro("__INT16_TYPE__", m->int16_str);
+  define_macro("__UINT16_TYPE__", m->uint16_str);
+  define_macro("__INT32_TYPE__", m->int32_str);
+  define_macro("__UINT32_TYPE__", m->uint32_str);
+  define_macro("__INT64_TYPE__", m->int64_str);
+  define_macro("__UINT64_TYPE__", m->uint64_str);
+  define_macro("__INTPTR_TYPE__", m->intptr_str);
+  define_macro("__UINTPTR_TYPE__", m->uintptr_str);
+  define_macro("__INTMAX_TYPE__", m->intmax_str);
+  define_macro("__UINTMAX_TYPE__", m->uintmax_str);
 
-  define_macro("__INTMAX_TYPE__", "long int");
-  define_macro("__UINTMAX_TYPE__", "long unsigned int");
+  ty_size_t = (m->ptr_sz == 2) ? ty_uint : (m->ptr_sz == m->long_sz) ? ty_ulong : ty_ullong;
+  ty_ptrdiff_t = (m->ptr_sz == 2) ? ty_int : (m->ptr_sz == m->long_sz) ? ty_long : ty_llong;
+  ty_wchar_t = (m->wchar_sz == 2) ? (m->wchar_unsigned ? ty_ushort : ty_int) : ty_int;
 
-  ty_size_t = ty_ulong;
-  ty_ptrdiff_t = ty_long;
-  ty_wchar_t = ty_int;
+  ty_intmax_t = (m->long_sz == 8) ? ty_long : ty_llong;
+  ty_uintmax_t = (m->long_sz == 8) ? ty_ulong : ty_ullong;
 
-  ty_intmax_t = ty_long;
-  ty_uintmax_t = ty_ulong;
-
-  ty_char16_t = ty_ushort;
-  ty_char32_t = ty_uint;
+  ty_char16_t = (m->int_sz == 2) ? ty_uint : ty_ushort;
+  ty_char32_t = (m->int_sz == 2) ? ty_ulong : ty_uint;
 
   enum_ty[ETY_I8] = ty_char;
   enum_ty[ETY_U8] = ty_uchar;
-  enum_ty[ETY_I16] = ty_short;
-  enum_ty[ETY_U16] = ty_ushort;
-  enum_ty[ETY_I32] = ty_int;
-  enum_ty[ETY_U32] = ty_uint;
-  enum_ty[ETY_I64] = ty_long;
-  enum_ty[ETY_U64] = ty_ulong;
+  enum_ty[ETY_I16] = (m->int_sz == 2) ? ty_int : ty_short;
+  enum_ty[ETY_U16] = (m->int_sz == 2) ? ty_uint : ty_ushort;
+  enum_ty[ETY_I32] = (m->int_sz == 2) ? ty_long : ty_int;
+  enum_ty[ETY_U32] = (m->int_sz == 2) ? ty_ulong : ty_uint;
+  enum_ty[ETY_I64] = (m->long_sz == 8) ? ty_long : ty_llong;
+  enum_ty[ETY_U64] = (m->long_sz == 8) ? ty_ulong : ty_ullong;
 
-  ety_of_int = ETY_I32;
+  ety_of_int = (m->int_sz == 2) ? ETY_I16 : ETY_I32;
+}
+
+void init_ty_lp64(void) {
+  static const DataModelSpec spec = {
+    .model_macro1 = "_LP64", .model_macro2 = "__LP64__",
+    .ptr_sz = 8, .int_sz = 4, .long_sz = 8, .wchar_sz = 4,
+    .size_t_str = "long unsigned int", .ptrdiff_t_str = "long int", .wchar_t_str = "int",
+    .int16_str = "short int", .uint16_str = "short unsigned int",
+    .int32_str = "int", .uint32_str = "unsigned int",
+    .int64_str = "long int", .uint64_str = "long unsigned int",
+    .intptr_str = "long int", .uintptr_str = "long unsigned int",
+    .intmax_str = "long int", .uintmax_str = "long unsigned int",
+  };
+  init_data_model(&spec);
 }
 
 void init_ty_llp64(void) {
-  ty_nullptr->size = 8; ty_nullptr->align = 8;
-  ty_long->size    = 4; ty_long->align    = 4;
-  ty_ulong->size   = 4; ty_ulong->align   = 4;
-
-  define_macro("_LLP64", "1");
-  define_macro("__LLP64__", "1");
-  define_macro("__SIZEOF_POINTER__", "8");
-
-#ifdef BOOTSTRAP_NO_LDOUBLE
-  define_macro("__SIZEOF_LONG_DOUBLE__", "8");
-#else
-  define_macro("__SIZEOF_LONG_DOUBLE__", "16");
-#endif
-  define_macro("__SIZEOF_DOUBLE__", "8");
-  define_macro("__SIZEOF_FLOAT__", "4");
-  define_macro("__SIZEOF_LONG_LONG__", "8");
-  define_macro("__SIZEOF_LONG__", "4");
-  define_macro("__SIZEOF_INT__", "4");
-  define_macro("__SIZEOF_SHORT__", "2");
-
-  define_macro("__LONG_LONG_MAX__", "0x7fffffffffffffffLL");
-  define_macro("__LONG_MAX__", "0x7fffffffL");
-  define_macro("__INT_MAX__", "0x7fffffff");
-  define_macro("__SHRT_MAX__", "0x7fff");
-  define_macro("__SCHAR_MAX__", "0x7f");
-
-  define_macro("__SIZEOF_SIZE_T__", "8");
-  define_macro("__SIZEOF_PTRDIFF_T__", "8");
-  define_macro("__SIZEOF_WCHAR_T__", "2");
-
-  define_macro("__SIZE_TYPE__", "long long unsigned int");
-  define_macro("__PTRDIFF_TYPE__", "long long int");
-  define_macro("__WCHAR_TYPE__", "short unsigned int");
-
-  define_macro("__INTMAX_TYPE__", "long long int");
-  define_macro("__UINTMAX_TYPE__", "long long unsigned int");
-
-  ty_size_t = ty_ullong;
-  ty_ptrdiff_t = ty_llong;
-  ty_wchar_t = ty_ushort;
-
-  ty_intmax_t = ty_llong;
-  ty_uintmax_t = ty_ullong;
-
-  ty_char16_t = ty_ushort;
-  ty_char32_t = ty_uint;
-
-  enum_ty[ETY_I8] = ty_char;
-  enum_ty[ETY_U8] = ty_uchar;
-  enum_ty[ETY_I16] = ty_short;
-  enum_ty[ETY_U16] = ty_ushort;
-  enum_ty[ETY_I32] = ty_int;
-  enum_ty[ETY_U32] = ty_uint;
-  enum_ty[ETY_I64] = ty_llong;
-  enum_ty[ETY_U64] = ty_ullong;
-
-  ety_of_int = ETY_I32;
+  static const DataModelSpec spec = {
+    .model_macro1 = "_LLP64", .model_macro2 = "__LLP64__",
+    .ptr_sz = 8, .int_sz = 4, .long_sz = 4, .wchar_sz = 2, .wchar_unsigned = true,
+    .size_t_str = "long long unsigned int", .ptrdiff_t_str = "long long int",
+    .wchar_t_str = "short unsigned int",
+    .int16_str = "short int", .uint16_str = "short unsigned int",
+    .int32_str = "int", .uint32_str = "unsigned int",
+    .int64_str = "long long int", .uint64_str = "long long unsigned int",
+    .intptr_str = "long long int", .uintptr_str = "long long unsigned int",
+    .intmax_str = "long long int", .uintmax_str = "long long unsigned int",
+  };
+  init_data_model(&spec);
 }
 
 void init_ty_ilp32(void) {
-  ty_nullptr->size = 4; ty_nullptr->align = 4;
-  ty_long->size    = 4; ty_long->align    = 4;
-  ty_ulong->size   = 4; ty_ulong->align   = 4;
-
-  define_macro("_ILP32", "1");
-  define_macro("__ILP32__", "1");
-  define_macro("__SIZEOF_POINTER__", "4");
-
-#ifdef BOOTSTRAP_NO_LDOUBLE
-  define_macro("__SIZEOF_LONG_DOUBLE__", "8");
-#else
-  define_macro("__SIZEOF_LONG_DOUBLE__", "16");
-#endif
-  define_macro("__SIZEOF_DOUBLE__", "8");
-  define_macro("__SIZEOF_FLOAT__", "4");
-  define_macro("__SIZEOF_LONG_LONG__", "8");
-  define_macro("__SIZEOF_LONG__", "4");
-  define_macro("__SIZEOF_INT__", "4");
-  define_macro("__SIZEOF_SHORT__", "2");
-
-  define_macro("__LONG_LONG_MAX__", "0x7fffffffffffffffLL");
-  define_macro("__LONG_MAX__", "0x7fffffffL");
-  define_macro("__INT_MAX__", "0x7fffffff");
-  define_macro("__SHRT_MAX__", "0x7fff");
-  define_macro("__SCHAR_MAX__", "0x7f");
-
-  define_macro("__SIZEOF_SIZE_T__", "4");
-  define_macro("__SIZEOF_PTRDIFF_T__", "4");
-  define_macro("__SIZEOF_WCHAR_T__", "4");
-
-  define_macro("__SIZE_TYPE__", "long unsigned int");
-  define_macro("__PTRDIFF_TYPE__", "long int");
-  define_macro("__WCHAR_TYPE__", "int");
-
-  define_macro("__INTMAX_TYPE__", "long long int");
-  define_macro("__UINTMAX_TYPE__", "long long unsigned int");
-
-  ty_size_t = ty_ulong;
-  ty_ptrdiff_t = ty_long;
-  ty_wchar_t = ty_int;
-
-  ty_intmax_t = ty_llong;
-  ty_uintmax_t = ty_ullong;
-
-  ty_char16_t = ty_ushort;
-  ty_char32_t = ty_uint;
-
-  enum_ty[ETY_I8] = ty_char;
-  enum_ty[ETY_U8] = ty_uchar;
-  enum_ty[ETY_I16] = ty_short;
-  enum_ty[ETY_U16] = ty_ushort;
-  enum_ty[ETY_I32] = ty_int;
-  enum_ty[ETY_U32] = ty_uint;
-  enum_ty[ETY_I64] = ty_llong;
-  enum_ty[ETY_U64] = ty_ullong;
-
-  ety_of_int = ETY_I32;
+  static const DataModelSpec spec = {
+    .model_macro1 = "_ILP32", .model_macro2 = "__ILP32__",
+    .ptr_sz = 4, .int_sz = 4, .long_sz = 4, .wchar_sz = 4,
+    .size_t_str = "long unsigned int", .ptrdiff_t_str = "long int", .wchar_t_str = "int",
+    .int16_str = "short int", .uint16_str = "short unsigned int",
+    .int32_str = "int", .uint32_str = "unsigned int",
+    .int64_str = "long long int", .uint64_str = "long long unsigned int",
+    .intptr_str = "long int", .uintptr_str = "long unsigned int",
+    .intmax_str = "long long int", .uintmax_str = "long long unsigned int",
+  };
+  init_data_model(&spec);
 }
 
 void init_ty_ip16(void) {
-  int32_t al2 = is_avr_pir_target() ? 1 : 2;
-  ty_short->size    = 2; ty_short->align    = al2;
-  ty_ushort->size   = 2; ty_ushort->align   = al2;
-  ty_int->size      = 2; ty_int->align      = al2;
-  ty_uint->size     = 2; ty_uint->align     = al2;
-  ty_long->size     = 4; ty_long->align     = al2;
-  ty_ulong->size    = 4; ty_ulong->align    = al2;
-  ty_llong->size    = 8; ty_llong->align    = al2;
-  ty_ullong->size   = 8; ty_ullong->align   = al2;
-  ty_nullptr->size  = 2; ty_nullptr->align  = al2;
-  ty_float->size    = 4; ty_float->align    = al2;
-  ty_double->size   = 8; ty_double->align   = al2;
-  ty_ldouble->size  = 8; ty_ldouble->align  = al2;
-  ty_cfloat->size   = 8; ty_cfloat->align   = al2;
-  ty_cdouble->size  = 16; ty_cdouble->align = al2;
-  ty_cldouble->size = 16; ty_cldouble->align = al2;
+  DataModelSpec spec = {
+    .ptr_sz = 2, .int_sz = 2, .long_sz = 4, .wchar_sz = 2,
+    .max_align = is_avr_pir_target() ? 1 : 2,
+    .size_t_str = "unsigned int", .ptrdiff_t_str = "int", .wchar_t_str = "int",
+    .int16_str = "int", .uint16_str = "unsigned int",
+    .int32_str = "long int", .uint32_str = "long unsigned int",
+    .int64_str = "long long int", .uint64_str = "long long unsigned int",
+    .intptr_str = "int", .uintptr_str = "unsigned int",
+    .intmax_str = "long long int", .uintmax_str = "long long unsigned int",
+  };
+  init_data_model(&spec);
+}
 
-  define_macro("__SIZEOF_POINTER__", "2");
-  define_macro("__SIZEOF_LONG_DOUBLE__", "8");
-  define_macro("__SIZEOF_DOUBLE__", "8");
-  define_macro("__SIZEOF_FLOAT__", "4");
-  define_macro("__SIZEOF_LONG_LONG__", "8");
-  define_macro("__SIZEOF_LONG__", "4");
-  define_macro("__SIZEOF_INT__", "2");
-  define_macro("__SIZEOF_SHORT__", "2");
-
-  define_macro("__LONG_LONG_MAX__", "0x7fffffffffffffffLL");
-  define_macro("__LONG_MAX__", "0x7fffffffL");
-  define_macro("__INT_MAX__", "0x7fff");
-  define_macro("__SHRT_MAX__", "0x7fff");
-  define_macro("__SCHAR_MAX__", "0x7f");
-
-  define_macro("__SIZEOF_SIZE_T__", "2");
-  define_macro("__SIZEOF_PTRDIFF_T__", "2");
-  define_macro("__SIZEOF_WCHAR_T__", "2");
-
-  define_macro("__SIZE_TYPE__", "unsigned int");
-  define_macro("__PTRDIFF_TYPE__", "int");
-  define_macro("__WCHAR_TYPE__", "int");
-  define_macro("__INT16_TYPE__", "int");
-  define_macro("__UINT16_TYPE__", "unsigned int");
-  define_macro("__INT32_TYPE__", "long int");
-  define_macro("__UINT32_TYPE__", "long unsigned int");
-  define_macro("__INT64_TYPE__", "long long int");
-  define_macro("__UINT64_TYPE__", "long long unsigned int");
-  define_macro("__INTPTR_TYPE__", "int");
-  define_macro("__UINTPTR_TYPE__", "unsigned int");
-  define_macro("__INTMAX_TYPE__", "long long int");
-  define_macro("__UINTMAX_TYPE__", "long long unsigned int");
-
-  ty_size_t = ty_uint;
-  ty_ptrdiff_t = ty_int;
-  ty_wchar_t = ty_int;
-
-  ty_intmax_t = ty_llong;
-  ty_uintmax_t = ty_ullong;
-
-  ty_char16_t = ty_uint;
-  ty_char32_t = ty_ulong;
-
-  enum_ty[ETY_I8] = ty_char;
-  enum_ty[ETY_U8] = ty_uchar;
-  enum_ty[ETY_I16] = ty_int;
-  enum_ty[ETY_U16] = ty_uint;
-  enum_ty[ETY_I32] = ty_long;
-  enum_ty[ETY_U32] = ty_ulong;
-  enum_ty[ETY_I64] = ty_llong;
-  enum_ty[ETY_U64] = ty_ullong;
-
-  ety_of_int = ETY_I16;
+void init_ty_for_target(void) {
+  if (is_ip16_pir_target())
+    init_ty_ip16();
+  else if (is_ilp32_pir_target())
+    init_ty_ilp32();
+  else if (is_llp64_pir_target())
+    init_ty_llp64();
+  else
+    init_ty_lp64();
 }
 
 Type *new_type(TypeKind kind, int64_t size, int32_t align) {

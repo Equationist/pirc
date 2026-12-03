@@ -28,17 +28,25 @@ static void sparc32_inst_rw_masks(const MInst *ins, uint64_t *out_rd, uint64_t *
     uint64_t rd = 0u, wr = 0u;
     for (uint32_t k = 0u; k < ins->op_count; ++k) {
         if (ins->ops[k].kind == MOP_PREG) {
-            uint64_t bits = sparc32_preg_bits(ins->ops[k].u.preg, ins->width);
+            uint8_t w = ins->width;
+            if (ins->op == MI_T2_FCVT_F2F && k == 1u && ins->width == 4u) w = 8u;
+            if ((ins->op == MI_T2_VMOV_G2D || ins->op == MI_T2_VMOV_D2G) && ins->ops[k].u.preg >= 32u) {
+                w = 8u;
+            }
+            uint64_t bits = sparc32_preg_bits(ins->ops[k].u.preg, w);
             if (ins->ops[k].is_use) rd |= bits;
             if (ins->ops[k].is_def) wr |= bits;
         }
     }
-    /* %g1..%g4 may be clobbered by macro expansions; mark %g1..%g4 on complex ops. */
+    /* %g1..%g4 (and %f26..%f31 for FCVT) may be clobbered by macro expansions. */
     switch ((unsigned)ins->op) {
         case MI_T2_DIV: case MI_T2_MUL_WIDE: case MI_T2_ADJ_SP:
         case MI_T2_ATOMIC_RMW: case MI_T2_ATOMIC_CAS: case MI_T2_SWITCH_TBL:
-        case MI_T2_LOAD_IMM_FP: case MI_T2_FCVT_I2F: case MI_T2_FCVT_F2I:
+        case MI_T2_LOAD_IMM_FP:
             wr |= (UINT64_C(0xF) << 1u);
+            break;
+        case MI_T2_FCVT_I2F: case MI_T2_FCVT_F2I:
+            wr |= (UINT64_C(0xF) << 1u) | (UINT64_C(0x3F) << 58u);
             break;
         default:
             break;
@@ -80,6 +88,7 @@ static bool sparc32_is_sched_barrier(const MInst *ins) {
         case MI_T2_CMP_SET: case MI_T2_CMPI_SET: case MI_T2_FCMP_SET:
         case MI_T2_SELECT:  case MI_T2_CMP_SELECT: case MI_T2_FSELECT:
         case MI_T2_DIV:     case MI_T2_MUL_WIDE:
+        case MI_T2_FCVT_I2F: case MI_T2_FCVT_F2I:
             return true;
         default:
             return false;

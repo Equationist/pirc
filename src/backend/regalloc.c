@@ -2507,6 +2507,9 @@ static bool minst_clobbers_scratches(const MInst *mi, PirArch arch,
         case MI_RV32_LOAD_IMM_F64: case MI_RV32_SYM_ADDR:
         case MI_T2_LD: case MI_T2_ST: case MI_T2_VLD: case MI_T2_VST:
         case MI_T2_ADDI: case MI_T2_ANDI: case MI_T2_ORI: case MI_T2_XORI:
+        case MI_T2_CMPI_SET: case MI_T2_CMP_SELECT: case MI_T2_MUL_WIDE:
+        case MI_T2_SYM_ADDR: case MI_T2_BC: case MI_T2_BCI: case MI_T2_TST_BR:
+        case MI_T2_ADJ_SP:
         case MI_AVR_LD: case MI_AVR_ST: case MI_AVR_LI: case MI_AVR_SYM_ADDR:
         case MI_AVR_ADDI: case MI_AVR_SUB: case MI_AVR_MUL: case MI_AVR_MUL_WIDE:
         case MI_AVR_ANDI: case MI_AVR_ORI: case MI_AVR_XORI:

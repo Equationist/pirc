@@ -88,7 +88,8 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             const char *d = gp_name(ins->ops[0].u.preg);
             int64_t off = ins->ops[1].u.sym.offset;
             PirSymMeta sm = pir_isel_lookup_sym(ctx->mod, ins->ops[1].u.sym.name);
-            fputs(sm.use_got ? "\tla.global " : "\tla.local ", out);
+            bool use_got = sm.use_got && pir_os_is_elf_unix(target->os);
+            fputs(use_got ? "\tla.global " : "\tla.local ", out);
             fputs(d, out); fputs(", ", out);
             pir_asm_emit_sym(out, target, ins->ops[1].u.sym.name, NULL, la64_needs_sym_quote);
             fputc('\n', out);
@@ -436,7 +437,17 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_RV32_FENCE:
-            fprintf(out, "\tdbar 0\n");
+            switch ((PirMemOrder)ins->aux_id) {
+                case PIR_ORDER_NONE:
+                case PIR_ORDER_RELAXED:
+                    break;
+                case PIR_ORDER_ACQUIRE:
+                case PIR_ORDER_RELEASE:
+                case PIR_ORDER_ACQ_REL:
+                case PIR_ORDER_SEQ_CST:
+                    fprintf(out, "\tdbar 0\n");
+                    break;
+            }
             return;
 
         case MI_RV32_ATOMIC_RMW: {
@@ -629,20 +640,56 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
     }
 }
 
+static uint32_t la64_max_inst_words(const MInst *ins) {
+    switch ((unsigned)ins->op) {
+        case MI_NOP:
+            return 0u;
+        case MI_RV32_ATOMIC_RMW:
+        case MI_RV32_ATOMIC_CAS:
+        case MI_RV32_FCVT_WU_F:
+            return 32u;
+        case MI_RV32_SWITCH_TBL:
+            return 12u;
+        case MI_RV32_FCVT_F_WU:
+            return 10u;
+        case MI_RV32_SYM_ADDR: {
+            int64_t off = ins->ops[1].u.sym.offset;
+            if (off == 0) return 2u;
+            if (off >= -2048 && off <= 2047) return 3u;
+            return 7u;
+        }
+        case MI_RV32_ANDI:
+        case MI_RV32_ORI:
+        case MI_RV32_XORI: {
+            int64_t imm = ins->ops[2].u.imm;
+            return (imm >= 0 && imm <= 4095) ? 1u : 5u;
+        }
+        case MI_RV32_LI:
+            return 4u;
+        case MI_RV32_TLS_ADDR:
+            return 3u;
+        case MI_RV32_FEQ:
+        case MI_RV32_FLT:
+        case MI_RV32_FLE:
+        case MI_RV32_FCVT_F_W:
+        case MI_RV32_FCVT_W_F:
+        case MI_RV32_BCC:
+            return 2u;
+        default:
+            return 1u;
+    }
+}
+
 static bool la64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     La64AsmCtx *ctx = (La64AsmCtx *)em->ctx;
     FILE *out = ctx->base.out;
     const PirTargetSpec *target = ctx->base.target;
 
-    uint32_t total_words = 0u;
+    uint64_t total_words = 0u;
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            MOpcode op = blk->insts.data[j].op;
-            if (op == MI_RV32_ATOMIC_RMW || op == MI_RV32_ATOMIC_CAS) total_words += 32u;
-            else if (op == MI_RV32_FCVT_WU_F) total_words += 28u;
-            else if (op == MI_RV32_LI) total_words += 6u;
-            else total_words += 3u;
+            total_words += la64_max_inst_words(&blk->insts.data[j]);
         }
     }
     ctx->need_branch_relax = (total_words > 20000u);

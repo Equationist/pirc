@@ -6,6 +6,12 @@
 
 package A95_CG_Expr.Arrays is
 
+   type Bool_Array is array (1 .. Max_Array_Dims) of Boolean;
+
+   function Is_Unsigned_64_Idx (Ctx : in out Context; Idx_T : Node_Id) return Boolean;
+   function Is_Dim_Unsigned_64 (Ctx : in out Context; Arr_Type : Node_Id; Dim : Positive) return Boolean;
+   function Arr_Dim_Unsigned_Flags (Ctx : in out Context; Arr_Type : Node_Id) return Bool_Array;
+
    procedure Get_Array_Dim_Bounds
      (Ctx       : in out Context;
       Arr       : Expr_Val;
@@ -13,16 +19,31 @@ package A95_CG_Expr.Arrays is
       First_Reg : out Unbounded_String;
       Last_Reg  : out Unbounded_String);
 
-   function Emit_Dim_Len_I64 (Ctx : in out Context; First_64, Last_64 : String) return String;
+   function Emit_Dim_Len_I64
+     (Ctx            : in out Context;
+      First_64       : String;
+      Last_64        : String;
+      Is_Unsigned_64 : Boolean := False) return String;
+
+   function Emit_Dim_Len_Checked_I64
+     (Ctx            : in out Context;
+      First_64       : String;
+      Last_64        : String;
+      Exc_Tag        : String := "";
+      Is_Unsigned_64 : Boolean := False) return String;
+
+   function Emit_Packed_Byte_Size (Ctx : in out Context; Total_Bits_I64 : String) return String;
 
    procedure Emit_Array_Byte_Size
-     (Ctx       : in out Context;
-      Firsts    : Str_Array;
-      Lasts     : Str_Array;
-      NDims     : Natural;
-      Elem_Sz   : Natural;
-      Tot_Elems : out Unbounded_String;
-      Tot_Bytes : out Unbounded_String);
+     (Ctx            : in out Context;
+      Firsts         : Str_Array;
+      Lasts          : Str_Array;
+      NDims          : Natural;
+      Elem_Sz        : Natural;
+      Tot_Elems      : out Unbounded_String;
+      Tot_Bytes      : out Unbounded_String;
+      Is_Unsigned_64 : Bool_Array := (others => False);
+      Is_Bit_Packed  : Boolean := False);
 
    function Emit_Indexed_Component (Ctx : in out Context; Node : Node_Id; As_LValue : Boolean := False) return Expr_Val;
    function Emit_Slice (Ctx : in out Context; Node : Node_Id) return Expr_Val;

@@ -126,20 +126,33 @@ void
 hare_rt_unensure(struct hare_slice *s, size_t membsz)
 {
 	size_t cap = s->capacity;
+	if (cap <= s->length) {
+		return;
+	}
 	while (cap > s->length) {
 		cap /= 2u;
 	}
+	if (cap > SIZE_MAX / 2u) {
+		return;
+	}
 	cap *= 2u;
-	s->capacity = cap;
+	if (cap >= s->capacity) {
+		return;
+	}
+	if (membsz != 0 && cap > SIZE_MAX / membsz) {
+		return;
+	}
 	size_t bytes = cap * membsz;
 	if (bytes == 0) {
 		free(s->data);
 		s->data = NULL;
+		s->capacity = cap;
 		return;
 	}
 	void *data = realloc(s->data, bytes);
 	if (data) {
 		s->data = data;
+		s->capacity = cap;
 	}
 }
 

@@ -93,22 +93,23 @@ export func @"rt.ensure"(%s: ptr, %membsz: i64) -> i8 cc "c" zeroext {
     %nc = select.i64 %cz, %len, %dbl
     jmp .grow_loop(%nc)
 .do_realloc(%newcap: i64):
-    store.i64 %newcap, %cap_p, align 8
     %bytes = mul.i64 %newcap, %membsz
     %bz = cmp_eq.i64 %bytes, 0
-    br %bz, .free_empty, .call_realloc(%bytes)
-.free_empty:
+    br %bz, .free_empty(%newcap), .call_realloc(%newcap, %bytes)
+.free_empty(%fc: i64):
     %old0 = load.ptr %s, align 8
     call @free(%old0)
     store.ptr null, %s, align 8
+    store.i64 %fc, %cap_p, align 8
     ret 1
-.call_realloc(%nb: i64):
+.call_realloc(%rc: i64, %nb: i64):
     %old = load.ptr %s, align 8
     %nd = call @realloc(%old, %nb)
     %isnull = cmp_eq.ptr %nd, null
-    br %isnull, .ret_fail, .save_ptr(%nd)
-.save_ptr(%p: ptr):
+    br %isnull, .ret_fail, .save_ptr(%rc, %nd)
+.save_ptr(%sc: i64, %p: ptr):
     store.ptr %p, %s, align 8
+    store.i64 %sc, %cap_p, align 8
     ret 1
 .ret_ok:
     ret 1
@@ -122,7 +123,8 @@ export func @"rt.unensure"(%s: ptr, %membsz: i64) -> void cc "c" {
     %cap_p = ptr_add.i64 %s, 16
     %len = load.i64 %len_p, align 8
     %cap0 = load.i64 %cap_p, align 8
-    jmp .shrink_loop(%cap0)
+    %le = cmp_le_u.i64 %cap0, %len
+    br %le, .done, .shrink_loop(%cap0)
 .shrink_loop(%cap: i64):
     %gt = cmp_gt_u.i64 %cap, %len
     br %gt, .halve(%cap), .finish(%cap)
@@ -131,22 +133,26 @@ export func @"rt.unensure"(%s: ptr, %membsz: i64) -> void cc "c" {
     jmp .shrink_loop(%hc)
 .finish(%c2: i64):
     %nc = shl.i64 %c2, 1
-    store.i64 %nc, %cap_p, align 8
-    %bytes = mul.i64 %nc, %membsz
+    %noshrink = cmp_ge_u.i64 %nc, %cap0
+    br %noshrink, .done, .apply(%nc)
+.apply(%ac: i64):
+    %bytes = mul.i64 %ac, %membsz
     %bz = cmp_eq.i64 %bytes, 0
-    br %bz, .free_empty, .do_realloc(%bytes)
-.free_empty:
+    br %bz, .free_empty(%ac), .do_realloc(%ac, %bytes)
+.free_empty(%fc: i64):
     %old0 = load.ptr %s, align 8
     call @free(%old0)
     store.ptr null, %s, align 8
+    store.i64 %fc, %cap_p, align 8
     ret
-.do_realloc(%nb: i64):
+.do_realloc(%rc: i64, %nb: i64):
     %old = load.ptr %s, align 8
     %nd = call @realloc(%old, %nb)
     %nn = cmp_ne.ptr %nd, null
-    br %nn, .save_ptr(%nd), .done
-.save_ptr(%p: ptr):
+    br %nn, .save_ptr(%rc, %nd), .done
+.save_ptr(%sc: i64, %p: ptr):
     store.ptr %p, %s, align 8
+    store.i64 %sc, %cap_p, align 8
     ret
 .done:
     ret

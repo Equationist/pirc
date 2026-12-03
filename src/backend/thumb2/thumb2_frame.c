@@ -92,7 +92,9 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
                     ins->op == MI_T2_SWITCH_TBL || ins->op == MI_T2_MUL_WIDE ||
                     ins->op == MI_VA_START ||
                     (ins->op == MI_T2_SYM_ADDR && ins->op_count >= 2u &&
-                     ins->ops[1].kind == MOP_SYM && ins->ops[1].u.sym.is_tls) ||
+                     ins->ops[1].kind == MOP_SYM &&
+                     (ins->ops[1].u.sym.is_tls ||
+                      ins->ops[1].u.sym.offset < -32768 || ins->ops[1].u.sym.offset > 32767)) ||
                     ins->op == MI_T2_LD || ins->op == MI_T2_ST ||
                     ins->op == MI_T2_VLD || ins->op == MI_T2_VST ||
                     ins->op == MI_LOAD_SLOT || ins->op == MI_STORE_SLOT ||
@@ -100,7 +102,7 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
                     ins->op == MI_FRAME_ADDR ||
                     ins->op == MI_T2_ADDI || ins->op == MI_T2_ANDI ||
                     ins->op == MI_T2_ORI || ins->op == MI_T2_XORI ||
-                    ins->op == MI_T2_CMPI_SET || ins->op == MI_T2_BCI ||
+                    ins->op == MI_T2_CMPI_SET || ins->op == MI_T2_BC || ins->op == MI_T2_BCI ||
                     ins->op == MI_T2_TST_BR || ins->op == MI_T2_CMP_SELECT) {
                     bool has_r11 = false, has_r12 = false;
                     for (uint8_t k = 0u; k < ins->op_count; ++k) {

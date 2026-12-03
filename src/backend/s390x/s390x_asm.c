@@ -923,7 +923,9 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_T2_CALL:
-            fprintf(out, "\tbrasl %%r14, %s\n", ins->ops[0].u.sym.name);
+            fputs("\tbrasl %r14, ", out);
+            pir_asm_emit_sym(out, target, ins->ops[0].u.sym.name, NULL, pir_asm_quote_leading_dot);
+            fputc('\n', out);
             break;
 
         case MI_T2_CALL_IND:
@@ -1099,12 +1101,14 @@ static bool s390x_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
         }
         for (uint32_t i = 0u; i < spool.len; ++i) {
             fprintf(out, "\t.p2align 3\n.Lsy_%u_%u:\n", func_id, i);
+            fputs("\t.quad ", out);
+            pir_asm_emit_sym(out, target, spool.data[i].name, NULL, pir_asm_quote_leading_dot);
             if (spool.data[i].is_tls) {
-                fprintf(out, "\t.quad %s@NTPOFF\n", spool.data[i].name);
+                fputs("@NTPOFF\n", out);
             } else if (spool.data[i].offset != 0) {
-                fprintf(out, "\t.quad %s%+" PRId64 "\n", spool.data[i].name, spool.data[i].offset);
+                fprintf(out, "%+" PRId64 "\n", spool.data[i].offset);
             } else {
-                fprintf(out, "\t.quad %s\n", spool.data[i].name);
+                fputc('\n', out);
             }
         }
         for (uint32_t j = 0u; j < mf->jtables.len; ++j) {

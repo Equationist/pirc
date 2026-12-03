@@ -221,11 +221,6 @@ void pir_asm_emit_linkage(FILE *out, const PirTargetSpec *target,
     }
 }
 
-static bool elf_sec_is_prefix(const char *sec, const char *pfx) {
-    size_t n = strlen(pfx);
-    return strncmp(sec, pfx, n) == 0 && (sec[n] == '\0' || sec[n] == '.');
-}
-
 static void emit_elf_section_directive(FILE *out, const PirModule *mod,
                                        const PirTargetSpec *target,
                                        const char *custom_sec, PirGlobalSeg seg,
@@ -285,7 +280,7 @@ static void emit_elf_section_directive(FILE *out, const PirModule *mod,
             { ".preinit_array", "preinit_array" },
         };
         for (size_t i = 0u; i < sizeof(ARRAY_SECS) / sizeof(ARRAY_SECS[0]); ++i) {
-            if (elf_sec_is_prefix(custom_sec, ARRAY_SECS[i].pfx)) {
+            if (pir_obj_sec_is_prefix(custom_sec, ARRAY_SECS[i].pfx)) {
                 fputs("\t.section ", out);
                 emit_elf_section_name(out, custom_sec);
                 fprintf(out, ",\"aw\",%s%s\n", tp, ARRAY_SECS[i].type);
@@ -617,20 +612,10 @@ static uint64_t compute_global_bytes(const PirModule *mod, const PirTargetSpec *
     return tot > 0u ? tot : 1u;
 }
 
-static bool sym_is_func_in_mod(const PirModule *mod, const char *name) {
-    if (!mod || !name) return false;
-    for (uint32_t i = 0u; i < mod->funcs.len; ++i) {
-        if (mod->funcs.data[i].name && strcmp(mod->funcs.data[i].name, name) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static void emit_reloc_ptr(FILE *out, const PirModule *mod, const PirTargetSpec *target,
                            const PirGlobalItem *gi, PirAsmNeedsQuoteFn arch_needs_quote) {
     if (target->ptr_bytes == 2u) {
-        if (target->arch == PIR_ARCH_AVR && sym_is_func_in_mod(mod, gi->sym_name)) {
+        if (target->arch == PIR_ARCH_AVR && pir_obj_mod_is_func_sym(mod, gi->sym_name)) {
             fputs("\t.short pm(", out);
             pir_asm_emit_sym(out, target, gi->sym_name, NULL, arch_needs_quote);
             fputs(")\n", out);
@@ -1637,7 +1622,10 @@ bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
     }
 
     if (ok) ok = em.emit_globals(&em, mod, target);
-    if (ok) ok = em.emit_module_footer(&em, mod, target);
+    if (em.emit_module_footer) {
+        bool footer_ok = em.emit_module_footer(&em, mod, target);
+        if (ok) ok = footer_ok;
+    }
 
     free(em.ctx);
     return ok;
@@ -1694,7 +1682,10 @@ bool pir_backend_emit_obj(const PirModule *mod, const PirTargetSpec *target,
     }
 
     if (ok) ok = em.emit_globals(&em, mod, target);
-    if (ok) ok = em.emit_module_footer(&em, mod, target);
+    if (em.emit_module_footer) {
+        bool footer_ok = em.emit_module_footer(&em, mod, target);
+        if (ok) ok = footer_ok;
+    }
     if (ok) {
         ok = pir_obj_write(&obj, target, output_path);
         if (!ok) {

@@ -275,6 +275,7 @@ package A95_CG_State is
       Enable_Checks : Boolean := True;
       Emit_Main     : Boolean := True;
       Target_Triple : Unbounded_String;
+      Ptr_Bytes     : Positive := 8;
       Cur_Unit      : Unit_Id := Nil_Unit_Id;
 
       Types         : Type_Maps.Map;
@@ -348,7 +349,8 @@ package A95_CG_State is
       Sem           : access A95_Sem.Sem_Context;
       Target_Triple : String;
       Enable_Checks : Boolean;
-      Emit_Main     : Boolean);
+      Emit_Main     : Boolean;
+      Ptr_Bytes     : Positive := 8);
 
    function Save_Subp_State (Ctx : Context) return Subp_State_Snapshot;
    procedure Reset_Subp_State (Ctx : in out Context);

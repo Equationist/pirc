@@ -24,6 +24,7 @@ typedef struct {
     const uint32_t *blk_redir;
     PirConstPool    pool;
     uint32_t        lbl_seq;
+    bool            need_branch_relax;
 } Sparc64AsmCtx;
 
 static uint32_t redir_blk(const Sparc64AsmCtx *ctx, uint32_t b) {
@@ -143,6 +144,39 @@ static const char *sp64_fp_br(MCond c, uint32_t unord) {
     return ((unsigned)c < 16u && tbl[(unsigned)c]) ? tbl[(unsigned)c] : (unord ? "fbue" : "fbe");
 }
 
+static void emit_bpcc_block(Sparc64AsmCtx *ctx, MCond mc, uint32_t func_id, uint32_t tgt_blk) {
+    FILE *out = ctx->base.out;
+    const char *lp = pir_asm_lbl_pfx(ctx->base.target);
+    if (!ctx->need_branch_relax) {
+        fprintf(out, "\t%s %%xcc, %sBB%u_%u\n\tnop\n",
+                sp64_int_br(mc), lp, func_id, tgt_blk);
+    } else {
+        uint32_t l_skip = ctx->lbl_seq++;
+        fprintf(out, "\t%s %%xcc, .L%u_s%u\n\tnop\n",
+                sp64_int_br(pir_asm_invert_cond(mc)), func_id, l_skip);
+        fprintf(out, "\tba %sBB%u_%u\n\tnop\n", lp, func_id, tgt_blk);
+        fprintf(out, ".L%u_s%u:\n", func_id, l_skip);
+    }
+}
+
+static void emit_fbpfcc_block(Sparc64AsmCtx *ctx, MCond mc, uint32_t unord,
+                              uint32_t func_id, uint32_t tgt_blk) {
+    FILE *out = ctx->base.out;
+    const char *lp = pir_asm_lbl_pfx(ctx->base.target);
+    if (!ctx->need_branch_relax) {
+        fprintf(out, "\t%s %%fcc0, %sBB%u_%u\n\tnop\n",
+                sp64_fp_br(mc, unord), lp, func_id, tgt_blk);
+    } else {
+        uint32_t l_skip = ctx->lbl_seq++;
+        MCond inv_mc = pir_asm_invert_cond(mc);
+        uint32_t inv_unord = (mc == MCOND_VC || mc == MCOND_VS) ? unord : (unord == 0u ? 1u : 0u);
+        fprintf(out, "\t%s %%fcc0, .L%u_s%u\n\tnop\n",
+                sp64_fp_br(inv_mc, inv_unord), func_id, l_skip);
+        fprintf(out, "\tba %sBB%u_%u\n\tnop\n", lp, func_id, tgt_blk);
+        fprintf(out, ".L%u_s%u:\n", func_id, l_skip);
+    }
+}
+
 static void emit_inst_sparc64(void *vctx, const MFunc *mf, const MInst *ins) {
     Sparc64AsmCtx *ctx = (Sparc64AsmCtx *)vctx;
     FILE *out = ctx->base.out;
@@ -168,15 +202,23 @@ static void emit_inst_sparc64(void *vctx, const MFunc *mf, const MInst *ins) {
             const char *sym = ins->ops[1].u.sym.name;
             int64_t off     = ins->ops[1].u.sym.offset;
             if (ins->ops[1].u.sym.is_tls && pir_os_is_elf_unix(target->os)) {
-                fprintf(out, "\tsethi %%tle_hix22(%s), %s\n", sym, dn);
-                fprintf(out, "\txor %s, %%tle_lox10(%s), %s\n", dn, sym, dn);
-                fprintf(out, "\tadd %%g7, %s, %s\n", dn, dn);
+                fputs("\tsethi %tle_hix22(", out);
+                pir_asm_emit_sym(out, target, sym, NULL, pir_asm_quote_leading_dot);
+                fprintf(out, "), %s\n\txor %s, %%tle_lox10(", dn, dn);
+                pir_asm_emit_sym(out, target, sym, NULL, pir_asm_quote_leading_dot);
+                fprintf(out, "), %s\n\tadd %%g7, %s, %s\n", dn, dn, dn);
                 if (off != 0) {
                     if (fits_simm13(off)) fprintf(out, "\tadd %s, %" PRId64 ", %s\n", dn, off, dn);
                     else { emit_li64_reg(out, "%g1", (uint64_t)off); fprintf(out, "\tadd %s, %%g1, %s\n", dn, dn); }
                 }
             } else {
-                emit_sym_addr_reg(out, dn, sym, off);
+                fputs("\tsethi %hi(", out);
+                pir_asm_emit_sym(out, target, sym, NULL, pir_asm_quote_leading_dot);
+                if (off != 0) fprintf(out, "%+lld", (long long)off);
+                fprintf(out, "), %s\n\tor %s, %%lo(", dn, dn);
+                pir_asm_emit_sym(out, target, sym, NULL, pir_asm_quote_leading_dot);
+                if (off != 0) fprintf(out, "%+lld", (long long)off);
+                fprintf(out, "), %s\n", dn);
             }
             break;
         }
@@ -838,8 +880,7 @@ static void emit_inst_sparc64(void *vctx, const MFunc *mf, const MInst *ins) {
             const char *bn = sparc64_reg_name(ins->ops[1].u.preg);
             MCond mc       = ins->ops[2].u.cond;
             fprintf(out, "\tcmp %s, %s\n", an, bn);
-            fprintf(out, "\t%s %%xcc, %sBB%u_%u\n\tnop\n",
-                    sp64_int_br(mc), lp, func_id, redir_blk(ctx, ins->ops[3].u.block_id));
+            emit_bpcc_block(ctx, mc, func_id, redir_blk(ctx, ins->ops[3].u.block_id));
             break;
         }
 
@@ -853,8 +894,7 @@ static void emit_inst_sparc64(void *vctx, const MFunc *mf, const MInst *ins) {
                 emit_li64_reg(out, "%g1", (uint64_t)imm);
                 fprintf(out, "\tcmp %s, %%g1\n", an);
             }
-            fprintf(out, "\t%s %%xcc, %sBB%u_%u\n\tnop\n",
-                    sp64_int_br(mc), lp, func_id, redir_blk(ctx, ins->ops[3].u.block_id));
+            emit_bpcc_block(ctx, mc, func_id, redir_blk(ctx, ins->ops[3].u.block_id));
             break;
         }
 
@@ -864,17 +904,15 @@ static void emit_inst_sparc64(void *vctx, const MFunc *mf, const MInst *ins) {
             MCond mc       = ins->ops[2].u.cond;
             /* SPARCv9: no nop needed after fcmp before fb<cc>; delay-slot nop after fb<cc> kept. */
             fprintf(out, "\t%s %%fcc0, %s, %s\n", ins->width == 8u ? "fcmpd" : "fcmps", an, bn);
-            fprintf(out, "\t%s %%fcc0, %sBB%u_%u\n\tnop\n",
-                    sp64_fp_br(mc, ins->aux_id), lp, func_id, redir_blk(ctx, ins->ops[3].u.block_id));
+            emit_fbpfcc_block(ctx, mc, ins->aux_id, func_id, redir_blk(ctx, ins->ops[3].u.block_id));
             break;
         }
 
         case MI_T2_BR_NZ:
         case MI_T2_BR_Z:
             fprintf(out, "\tcmp %s, 0\n", sparc64_reg_name(ins->ops[0].u.preg));
-            fprintf(out, "\t%s %%xcc, %sBB%u_%u\n\tnop\n",
-                    (ins->op == MI_T2_BR_NZ) ? "bne" : "be",
-                    lp, func_id, redir_blk(ctx, ins->ops[1].u.block_id));
+            emit_bpcc_block(ctx, (ins->op == MI_T2_BR_NZ) ? MCOND_NE : MCOND_EQ,
+                            func_id, redir_blk(ctx, ins->ops[1].u.block_id));
             break;
 
         case MI_T2_SWITCH_TBL: {
@@ -890,7 +928,9 @@ static void emit_inst_sparc64(void *vctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_T2_CALL:
-            fprintf(out, "\tcall %s\n\tnop\n", ins->ops[0].u.sym.name);
+            fputs("\tcall ", out);
+            pir_asm_emit_sym(out, target, ins->ops[0].u.sym.name, NULL, pir_asm_quote_leading_dot);
+            fputs("\n\tnop\n", out);
             break;
 
         case MI_T2_CALL_IND:
@@ -1017,6 +1057,7 @@ static void emit_inst_sparc64(void *vctx, const MFunc *mf, const MInst *ins) {
                 fprintf(out, "\tsub %%g2, %%g4, %%g4\n");
                 fprintf(out, "\tsllx %%g4, 3, %%g4\n");
                 fprintf(out, "\tlduw [%%g1], %%g2\n");
+                fprintf(out, "\tstw %%g2, [%%fp+%d]\n", SPARC64_CONV_OFF + 4);
                 fprintf(out, "\tsrl %%g2, %%g4, %%g3\n");
                 if (mask == 0xFFu) {
                     fprintf(out, "\tand %%g3, 255, %%g3\n");
@@ -1028,8 +1069,6 @@ static void emit_inst_sparc64(void *vctx, const MFunc *mf, const MInst *ins) {
                 fprintf(out, "\tstw %%g3, [%%fp+%d]\n", SPARC64_CONV_OFF);
                 fprintf(out, "\tcmp %%g3, %%g2\n");
                 fprintf(out, "\tbne %%icc, .L%u_s%u\n\tnop\n", func_id, l_fail);
-                fprintf(out, "\tlduw [%%g1], %%g2\n");
-                fprintf(out, "\tstw %%g2, [%%fp+%d]\n", SPARC64_CONV_OFF + 4);
                 if (mask == 0xFFu) {
                     fprintf(out, "\tand %s, 255, %%g3\n", dn);
                     fprintf(out, "\tmov 255, %%g2\n");
@@ -1122,6 +1161,29 @@ static bool sparc64_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     ctx->blk_redir = blk_redir;
     ctx->pool      = (PirConstPool){0};
     ctx->lbl_seq   = 0u;
+
+    /* Conservative word count estimate to decide whether BPcc/FBPfcc (±1 MiB) need relaxation */
+    uint32_t total_words = 0u;
+    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+        const MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            switch ((unsigned)blk->insts.data[j].op) {
+                case MI_T2_ATOMIC_RMW:
+                case MI_T2_ATOMIC_CAS: total_words += 44u; break;
+                case MI_T2_FCVT_F2I:   total_words += 56u; break;
+                case MI_T2_FCVT_I2F:   total_words += 20u; break;
+                case MI_T2_LD:
+                case MI_T2_ST:
+                case MI_T2_VLD:
+                case MI_T2_VST:        total_words += 32u; break;
+                case MI_T2_ADJ_SP:     total_words += 24u; break;
+                case MI_T2_LI:
+                case MI_T2_CMP_SELECT: total_words += 16u; break;
+                default:               total_words += 8u;  break;
+            }
+        }
+    }
+    ctx->need_branch_relax = (total_words > 200000u);
 
     pir_asm_emit_func_prologue(out, mod, target, mf, 2u, "@", pir_asm_quote_leading_dot);
 

@@ -94,7 +94,6 @@
 typedef enum {
     PIC16_FIX_BRA9_BLK = 0, /* 1-word BRA k9 to block_id ([-256, +255] words) */
     PIC16_FIX_LONG_JMP_BLK, /* 2-word MOVLP + GOTO to block_id via .Lfn<idx> */
-    PIC16_FIX_GOTO11_BLK,   /* 1-word GOTO k11 to block_id via .Lfn<idx> */
 } Pic16FixKind;
 
 typedef struct {
@@ -184,28 +183,6 @@ static void add_fixup(Pic16EncCtx *ctx, Pic16FixKind kind, uint64_t pos, uint32_
     fx->kind     = kind;
     fx->pos      = pos;
     fx->target_b = target_b;
-}
-
-static MCond pic16_invert_cond(MCond cc) {
-    switch (cc) {
-        case MCOND_EQ: return MCOND_NE;
-        case MCOND_NE: return MCOND_EQ;
-        case MCOND_LT: return MCOND_GE;
-        case MCOND_GE: return MCOND_LT;
-        case MCOND_LE: return MCOND_GT;
-        case MCOND_GT: return MCOND_LE;
-        case MCOND_CC: return MCOND_CS;
-        case MCOND_CS: return MCOND_CC;
-        case MCOND_LS: return MCOND_HI;
-        case MCOND_HI: return MCOND_LS;
-        case MCOND_MI: return MCOND_PL;
-        case MCOND_PL: return MCOND_MI;
-        case MCOND_VS: return MCOND_VC;
-        case MCOND_VC: return MCOND_VS;
-        case MCOND_P:  return MCOND_NP;
-        case MCOND_NP: return MCOND_P;
-    }
-    return cc;
 }
 
 /* =========================================================================
@@ -1334,7 +1311,7 @@ static void encode_inst(Pic16EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 Pic16BrTarget e_tgt = br_target_inline();
                 emit14(ctx, pic16_clrf(rlo(d)));
                 emit14(ctx, pic16_clrf(rhi(d)));
-                emit_br_cmp(ctx, lhs, &ins->ops[2], pic16_invert_cond(cc), w, &e_tgt, true);
+                emit_br_cmp(ctx, lhs, &ins->ops[2], pir_asm_invert_cond(cc), w, &e_tgt, true);
                 emit14(ctx, pic16_incf(rlo(d), PIC16_F));
                 bind_inline_target(ctx, &e_tgt);
             } else {
@@ -1696,13 +1673,8 @@ static void encode_inst(Pic16EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                     emit_tgt_long_jmp(ctx, &ct);
                 }
             } else {
-                emit14(ctx, pic16_movf(rlo(idx), PIC16_W));
-                emit14(ctx, pic16_brw());
-                for (uint32_t k = 0u; k < jt->num_entries; ++k) {
-                    uint64_t pos = cur_pos(ctx);
-                    emit14(ctx, PIC16_OP_GOTO(0u));
-                    add_fixup(ctx, PIC16_FIX_GOTO11_BLK, pos, redir_blk(ctx, jt->targets[k]));
-                }
+                /* >128 switch entries cannot fit 2-word MOVLP+GOTO pairs in 8-bit BRW offset. */
+                ctx->encode_err = true;
             }
             return;
         }
@@ -1774,7 +1746,7 @@ static uint32_t pic16_est_inst_words(const MFunc *mf, const MInst *ins) {
             uint32_t nent = (jtid < mf->jtables.len) ? mf->jtables.data[jtid].num_entries : 16u;
             return 10u + nent;
         }
-        case MI_AVR_ATOMIC_RMW:  return 44u;
+        case MI_AVR_ATOMIC_RMW:  return 48u;
         case MI_AVR_ATOMIC_CAS:  return 40u;
         default:                 return 16u;
     }
@@ -1801,16 +1773,16 @@ static bool pic16_obj_emit_header(PirCodeEmitter *em, const PirModule *mod,
 }
 
 static bool pic16_emit_blocks_pass(Pic16EncCtx *ctx, const MFunc *mf,
-                                   const uint32_t *redir, uint64_t *actual_blk_off) {
+                                   const bool *blk_skip, uint64_t *actual_blk_off) {
     uint32_t nb = mf->blocks.len;
     for (uint32_t b = 0u; b < nb; ++b) {
-        if (b > 0u && redir[b] != b) continue;
+        if (blk_skip[b]) continue;
         actual_blk_off[b] = cur_pos(ctx);
         fsr0_invalidate_all(ctx);
 
         const MBlock *blk = &mf->blocks.data[b];
         uint32_t next_b = b + 1u;
-        while (next_b < nb && redir[next_b] != next_b) next_b++;
+        while (next_b < nb && blk_skip[next_b]) next_b++;
 
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const MInst *ins = &blk->insts.data[j];
@@ -1824,7 +1796,7 @@ static bool pic16_emit_blocks_pass(Pic16EncCtx *ctx, const MFunc *mf,
                 uint32_t jmp_tgt = redir_blk(ctx, blk->insts.data[j + 1u].ops[0].u.block_id);
                 if (ins->op == MI_AVR_BR_CMP && redir_blk(ctx, ins->ops[3].u.block_id) == next_b) {
                     MInst inv = *ins;
-                    inv.ops[2].u.cond     = pic16_invert_cond(ins->ops[2].u.cond);
+                    inv.ops[2].u.cond     = pir_asm_invert_cond(ins->ops[2].u.cond);
                     inv.ops[3].u.block_id = jmp_tgt;
                     encode_inst(ctx, mf, &inv);
                     fsr0_invalidate_all(ctx);
@@ -1881,48 +1853,16 @@ static bool pic16_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
     }
     ctx->cur_fn_idx = mf->fn_index;
 
-    /* Build empty-JMP block redirection table (matching pic16_asm.c). */
     uint32_t nb = mf->blocks.len;
-    uint32_t *redir = nb ? (uint32_t *)malloc((size_t)nb * sizeof(uint32_t)) : NULL;
-    if (nb && !redir) abort();
-    for (uint32_t b = 0u; b < nb; ++b) redir[b] = b;
-    for (uint32_t b = 1u; b < nb; ++b) {
-        const MBlock *blk = &mf->blocks.data[b];
-        int32_t only = -1;
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            if (blk->insts.data[j].op == MI_NOP) continue;
-            if (only >= 0) { only = -2; break; }
-            only = (int32_t)j;
-        }
-        if (only >= 0 && blk->insts.data[only].op == MI_AVR_JMP) {
-            uint32_t dst = blk->insts.data[only].ops[0].u.block_id;
-            if (dst < nb && dst != b) redir[b] = dst;
-        }
-    }
-    /* Break any empty-JMP cycle by pinning one canonical representative per cycle. */
-    uint32_t *vis = nb ? (uint32_t *)calloc((size_t)nb, sizeof(uint32_t)) : NULL;
-    if (nb && !vis) abort();
-    for (uint32_t b = 1u; b < nb; ++b) {
-        uint32_t cur = b;
-        while (redir[cur] != cur) {
-            if (vis[cur] == b) { redir[cur] = cur; break; }
-            if (vis[cur] != 0u) break;
-            vis[cur] = b;
-            cur = redir[cur];
-        }
-    }
-    free(vis);
-    for (uint32_t b = 0u; b < nb; ++b) {
-        uint32_t cur = redir[b];
-        while (redir[cur] != cur) cur = redir[cur];
-        redir[b] = cur;
-    }
+    uint32_t *redir    = NULL;
+    bool     *blk_skip = NULL;
+    pir_asm_build_blk_redir(mf, MI_AVR_JMP, &redir, &blk_skip);
     ctx->blk_redir = redir;
 
     /* Estimate upper-bound emitted words to choose initial BRA vs MOVLP+GOTO mode. */
     uint32_t total_words = 0u;
     for (uint32_t b = 0u; b < nb; ++b) {
-        if (b > 0u && redir[b] != b) continue;
+        if (blk_skip[b]) continue;
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             total_words += pic16_est_inst_words(mf, &blk->insts.data[j]);
@@ -1950,7 +1890,7 @@ static bool pic16_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
         ctx->use_bra    = (rlvl == 0u);
         memset(actual_blk_off, 0, ((size_t)nb + 1u) * sizeof(uint64_t));
 
-        if (!pic16_emit_blocks_pass(ctx, mf, redir, actual_blk_off)) {
+        if (!pic16_emit_blocks_pass(ctx, mf, blk_skip, actual_blk_off)) {
             ok = false;
             break;
         }
@@ -1985,9 +1925,6 @@ static bool pic16_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
                                           fn_base_sym, R_PIC16_MOVLP, add);
                     pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, fx->pos + 2u,
                                           fn_base_sym, R_PIC16_GOTO11, add);
-                } else if (fx->kind == PIC16_FIX_GOTO11_BLK) {
-                    pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, fx->pos,
-                                          fn_base_sym, R_PIC16_GOTO11, add);
                 }
             }
         }
@@ -2000,6 +1937,7 @@ static bool pic16_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
 
     ctx->blk_redir = NULL;
     free(actual_blk_off);
+    free(blk_skip);
     free(redir);
     return ok;
 }

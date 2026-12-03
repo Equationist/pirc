@@ -128,6 +128,57 @@ static void emit_simd_piece_def(PirModule *mod, PirFunction *fn, PirBlockId b,
     }
 }
 
+static PirType simd_resolve_ptr_type(const PirModule *mod, const PirFunction *fn, PirOperand op) {
+    if (op.kind == PIR_OPER_VAL && op.u.val < fn->values.len) {
+        PirType vt = fn->values.data[op.u.val].type;
+        if (vt.kind == PIR_TYPE_SCALAR && vt.u.scalar == PIR_SCALAR_PTR) return vt;
+    }
+    if (op.type.kind == PIR_TYPE_SCALAR && op.type.u.scalar == PIR_SCALAR_PTR &&
+        op.type.addrspace != 0u) {
+        return op.type;
+    }
+    if (op.kind == PIR_OPER_SYM && !op.u.sym.is_func && op.u.sym.id < mod->globals.len) {
+        uint16_t as = mod->globals.data[op.u.sym.id].addrspace;
+        if (as != 0u) return pir_type_ptr_as(as);
+    }
+    if (op.type.kind == PIR_TYPE_SCALAR && op.type.u.scalar == PIR_SCALAR_PTR) {
+        return op.type;
+    }
+    return pir_type_scalar(PIR_SCALAR_PTR);
+}
+
+static PirValueId simd_ptr_op_to_val(PirModule *mod, PirFunction *fn, PirBlockId blk,
+                                     PirInstIdVec *out, PirOperand op, PirType pty,
+                                     uint32_t ln, uint32_t lc) {
+    pir_op_strip_call_meta(&op);
+    if (op.kind == PIR_OPER_VAL) return op.u.val;
+    if (pty.addrspace == 0u) {
+        return pir_lower_ptr_op_to_val(mod, fn, blk, out, op, ln, lc);
+    }
+    PirOpcode cop = (op.kind == PIR_OPER_SYM) ? PIR_OP_ADDR : PIR_OP_CONST;
+    op.type = pty;
+    return pir_lower_emit_un(mod, fn, blk, out, cop, pty, op, ln, lc, PIR_INVALID_ID);
+}
+
+static PirValueId simd_emit_ptr_add_const(PirModule *mod, PirFunction *fn, PirBlockId b,
+                                          PirInstIdVec *out, PirValueId base, PirType pty,
+                                          uint64_t off, const PirTargetSpec *target,
+                                          uint32_t ln, uint32_t lc) {
+    if (off == 0u) return base;
+    if (pty.addrspace == 0u) {
+        return pir_emit_ptr_add_const(mod, fn, b, out, base, off, target, ln, lc);
+    }
+    PirType idx_ty = pir_type_scalar(pir_ptr_int_scalar(target->ptr_bytes));
+    PirInst pa = pir_make_inst(PIR_OP_PTR_ADD, idx_ty, ln, lc);
+    pa.operand_count = 2u;
+    pa.operands      = pir_alloc_ops(mod, 2u);
+    pa.operands[0]   = pir_op_val(base, pty);
+    pa.operands[1]   = pir_op_imm_i(off, false, idx_ty);
+    pa.results[0]    = pir_fn_new_val(mod, fn, "poff", pty, b, PIR_INVALID_ID, 0u);
+    pir_fn_append_inst(fn, out, pa);
+    return pa.results[0];
+}
+
 static uint32_t aligned_offset_align(uint32_t base_align, uint64_t off, uint32_t max_al) {
     uint32_t al = base_align < max_al ? base_align : max_al;
     while (al > 1u && (off % al) != 0u) al >>= 1u;
@@ -459,8 +510,8 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                                   ? &splits[r0] : NULL;
 
             if (copy.op == PIR_OP_SPLAT) {
-                if (max_bits == 0u) {
-                    /* Scalarized splat: every lane is the scalar operand! */
+                if (rsp->piece_ty.kind != PIR_TYPE_VECTOR) {
+                    /* Scalarized splat: every lane is the scalar operand. */
                     for (uint32_t p = 0u; p < rsp->count; ++p) {
                         emit_simd_piece_def(mod, fn, b, &new_insts, &aliases,
                                             rsp->ids[p], rsp->piece_ty, copy.operands[0], ln, lc);
@@ -478,13 +529,13 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                     ok = false; break;
                 }
                 uint64_t idx = copy.imm_u64;
-                if (max_bits == 0u) {
+                if (vps.piece_ty.kind != PIR_TYPE_VECTOR) {
                     emit_simd_piece_def(mod, fn, b, &new_insts, &aliases,
                                         r0, vps.piece_ty, vps.ops[idx], ln, lc);
                 } else {
-                    uint32_t half_lanes = pir_vec_lanes(vps.piece_ty.u.vec);
-                    uint32_t which = (idx < half_lanes) ? 0u : 1u;
-                    uint64_t sub   = (idx < half_lanes) ? idx : (idx - half_lanes);
+                    uint32_t piece_lanes = pir_vec_lanes(vps.piece_ty.u.vec);
+                    uint32_t which = (uint32_t)(idx / piece_lanes);
+                    uint64_t sub   = idx % piece_lanes;
                     PirInst ex = pir_make_inst(PIR_OP_EXTRACT, vps.piece_ty, ln, lc);
                     ex.imm_u64 = sub;
                     ex.operand_count = 1u; ex.operands = pir_alloc_ops(mod, 1u);
@@ -499,17 +550,17 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                     ok = false; break;
                 }
                 uint64_t idx = copy.imm_u64;
-                if (max_bits == 0u) {
+                if (rsp->piece_ty.kind != PIR_TYPE_VECTOR) {
                     for (uint32_t p = 0u; p < rsp->count; ++p) {
                         PirOperand src_op = (p == idx) ? copy.operands[1] : vps.ops[p];
                         emit_simd_piece_def(mod, fn, b, &new_insts, &aliases,
                                             rsp->ids[p], rsp->piece_ty, src_op, ln, lc);
                     }
                 } else {
-                    uint32_t half_lanes = pir_vec_lanes(vps.piece_ty.u.vec);
-                    uint32_t which = (idx < half_lanes) ? 0u : 1u;
-                    uint64_t sub   = (idx < half_lanes) ? idx : (idx - half_lanes);
-                    for (uint32_t p = 0u; p < 2u; ++p) {
+                    uint32_t piece_lanes = pir_vec_lanes(vps.piece_ty.u.vec);
+                    uint32_t which = (uint32_t)(idx / piece_lanes);
+                    uint64_t sub   = idx % piece_lanes;
+                    for (uint32_t p = 0u; p < rsp->count; ++p) {
                         if (p == which) {
                             PirInst ins = pir_make_inst(PIR_OP_INSERT, rsp->piece_ty, ln, lc);
                             ins.imm_u64 = sub;
@@ -532,7 +583,7 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                     ok = false; break;
                 }
                 uint32_t lanes = pir_vec_lanes(copy.ty.u.vec);
-                if (max_bits == 0u) {
+                if (rsp->piece_ty.kind != PIR_TYPE_VECTOR) {
                     for (uint32_t l = 0u; l < lanes; ++l) {
                         uint8_t idx = copy.shuffle_mask[l];
                         PirOperand src_op = (idx < lanes) ? aps.ops[idx] : bps.ops[idx - lanes];
@@ -540,39 +591,45 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                                             rsp->ids[l], rsp->piece_ty, src_op, ln, lc);
                     }
                 } else {
-                    /* Build each 128-bit output half via extract + insert (handles arbitrary cross-half). */
-                    uint32_t h = lanes / 2u;
+                    /* Build each vector output piece via extract + insert (handles 2 or 4 pieces). */
+                    uint32_t piece_lanes = pir_vec_lanes(rsp->piece_ty.u.vec);
                     PirType elem_ty = pir_type_scalar(pir_vec_elem_scalar(copy.ty.u.vec));
-                    PirOperand sources[4] = { aps.ops[0], aps.ops[1], bps.ops[0], bps.ops[1] };
-                    for (uint32_t half = 0u; half < 2u; ++half) {
+                    PirOperand sources[8];
+                    for (uint32_t p = 0u; p < aps.count && p < 4u; ++p) {
+                        sources[p]             = aps.ops[p];
+                        sources[aps.count + p] = bps.ops[p];
+                    }
+                    for (uint32_t piece = 0u; piece < rsp->count; ++piece) {
                         PirValueId cur_v = PIR_INVALID_ID;
-                        for (uint32_t l = 0u; l < h; ++l) {
-                            uint8_t idx = copy.shuffle_mask[half * h + l];
-                            uint32_t src_half = idx / h;
-                            uint32_t src_lane = idx % h;
+                        for (uint32_t l = 0u; l < piece_lanes; ++l) {
+                            uint8_t idx = copy.shuffle_mask[piece * piece_lanes + l];
+                            uint32_t src_piece = (uint32_t)idx / piece_lanes;
+                            uint32_t src_lane  = (uint32_t)idx % piece_lanes;
                             PirInst ex = pir_make_inst(PIR_OP_EXTRACT, rsp->piece_ty, ln, lc);
                             ex.imm_u64 = src_lane;
                             ex.operand_count = 1u; ex.operands = pir_alloc_ops(mod, 1u);
-                            ex.operands[0] = sources[src_half];
+                            ex.operands[0] = sources[src_piece];
                             ex.results[0]  = pir_fn_new_val(mod, fn, "sh_e", elem_ty, b, PIR_INVALID_ID, 0u);
                             pir_fn_append_inst(fn, &new_insts, ex);
 
                             cur_v = emit_vec_lane_build(mod, fn, b, &new_insts, rsp->piece_ty, elem_ty,
-                                                        cur_v, ex.results[0], l, h, rsp->ids[half], ln, lc);
+                                                        cur_v, ex.results[0], l, piece_lanes,
+                                                        rsp->ids[piece], ln, lc);
                         }
                     }
                 }
             } else if (copy.op == PIR_OP_LOAD) {
                 uint32_t piece_bytes = (uint32_t)(pir_type_bits(rsp->piece_ty, target->ptr_bytes) / 8u);
-                PirValueId base_v = pir_lower_ptr_op_to_val(mod, fn, b, &new_insts, copy.operands[0], ln, lc);
+                PirType pty = simd_resolve_ptr_type(mod, fn, copy.operands[0]);
+                PirValueId base_v = simd_ptr_op_to_val(mod, fn, b, &new_insts, copy.operands[0], pty, ln, lc);
                 for (uint32_t p = 0u; p < rsp->count; ++p) {
                     uint64_t off = (uint64_t)p * piece_bytes;
-                    PirValueId ptr_p = pir_emit_ptr_add_const(mod, fn, b, &new_insts, base_v, off, target, ln, lc);
+                    PirValueId ptr_p = simd_emit_ptr_add_const(mod, fn, b, &new_insts, base_v, pty, off, target, ln, lc);
                     PirInst ld = pir_make_inst(PIR_OP_LOAD, rsp->piece_ty, ln, lc);
                     ld.align = aligned_offset_align(copy.align, off, piece_bytes);
                     ld.flags = copy.flags;
                     ld.operand_count = 1u; ld.operands = pir_alloc_ops(mod, 1u);
-                    ld.operands[0] = pir_op_val(ptr_p, tptr);
+                    ld.operands[0] = pir_op_val(ptr_p, pty);
                     ld.results[0]  = rsp->ids[p];
                     pir_fn_append_inst(fn, &new_insts, ld);
                 }
@@ -583,16 +640,17 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                     ok = false; break;
                 }
                 uint32_t piece_bytes = (uint32_t)(pir_type_bits(vps.piece_ty, target->ptr_bytes) / 8u);
-                PirValueId base_v = pir_lower_ptr_op_to_val(mod, fn, b, &new_insts, copy.operands[1], ln, lc);
+                PirType pty = simd_resolve_ptr_type(mod, fn, copy.operands[1]);
+                PirValueId base_v = simd_ptr_op_to_val(mod, fn, b, &new_insts, copy.operands[1], pty, ln, lc);
                 for (uint32_t p = 0u; p < vps.count; ++p) {
                     uint64_t off = (uint64_t)p * piece_bytes;
-                    PirValueId ptr_p = pir_emit_ptr_add_const(mod, fn, b, &new_insts, base_v, off, target, ln, lc);
+                    PirValueId ptr_p = simd_emit_ptr_add_const(mod, fn, b, &new_insts, base_v, pty, off, target, ln, lc);
                     PirInst st = pir_make_inst(PIR_OP_STORE, vps.piece_ty, ln, lc);
                     st.align = aligned_offset_align(copy.align, off, piece_bytes);
                     st.flags = copy.flags;
                     st.operand_count = 2u; st.operands = pir_alloc_ops(mod, 2u);
                     st.operands[0] = vps.ops[p];
-                    st.operands[1] = pir_op_val(ptr_p, tptr);
+                    st.operands[1] = pir_op_val(ptr_p, pty);
                     pir_fn_append_inst(fn, &new_insts, st);
                 }
             } else if (copy.op == PIR_OP_BITCAST) {
@@ -667,7 +725,7 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                 }
                 for (uint32_t p = 0u; p < rsp->count; ++p) {
                     PirOperand cond_p = cps.ops[p];
-                    if (max_bits == 0u) {
+                    if (rsp->piece_ty.kind != PIR_TYPE_VECTOR) {
                         /* Convert -1/0 integer mask lane to i8 1/0 for scalar select. */
                         PirValueId ne = pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_CMP_NE,
                                                            cps.piece_ty, 0u, cond_p,
@@ -688,7 +746,7 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                 for (uint32_t p = 0u; p < rsp->count; ++p) {
                     PirOperand a_p = aps.ops[p];
                     PirOperand b_p = bps.ops[p];
-                    if (max_bits == 0u) {
+                    if (rsp->piece_ty.kind != PIR_TYPE_VECTOR) {
                         /* Scalar cmp returns i8 (0/1); widen to -1/0 mask lane. */
                         PirValueId cv = pir_lower_emit_bin(mod, fn, b, &new_insts, copy.op,
                                                            aps.piece_ty, 0u, a_p, b_p, ln, lc, PIR_INVALID_ID);
@@ -716,25 +774,32 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                         pir_fn_append_inst(fn, &new_insts, ni);
                     }
                 } else {
-                    /* Cross-width vector cast where one side is split (2x128b) and the other is <=128b. */
+                    /* Cross-width vector cast where source and destination have different piece counts. */
                     PirVecType svt = copy.operands[0].type.u.vec;
                     PirVecType dvt = copy.ty.u.vec;
                     uint32_t lanes = pir_vec_lanes(dvt);
                     PirType sel_ty = pir_type_scalar(pir_vec_elem_scalar(svt));
                     PirType del_ty = pir_type_scalar(pir_vec_elem_scalar(dvt));
-                    uint32_t half_lanes = lanes / 2u;
+                    bool src_scalar = has_ssp && (sps.piece_ty.kind != PIR_TYPE_VECTOR);
+                    bool dst_scalar = (rsp != NULL) && (rsp->piece_ty.kind != PIR_TYPE_VECTOR);
+                    uint32_t src_piece_lanes = (has_ssp && !src_scalar)
+                                               ? pir_vec_lanes(sps.piece_ty.u.vec) : lanes;
+                    uint32_t dst_piece_lanes = (rsp != NULL && !dst_scalar)
+                                               ? pir_vec_lanes(rsp->piece_ty.u.vec) : lanes;
 
-                    PirValueId dst_cur[2] = { PIR_INVALID_ID, PIR_INVALID_ID };
+                    PirValueId dst_cur[4] = {
+                        PIR_INVALID_ID, PIR_INVALID_ID, PIR_INVALID_ID, PIR_INVALID_ID
+                    };
                     for (uint32_t l = 0u; l < lanes; ++l) {
                         PirOperand src_lane_op;
-                        if (has_ssp && max_bits == 0u) {
+                        if (src_scalar) {
                             src_lane_op = sps.ops[l];
                         } else {
                             PirType ex_ty = has_ssp ? sps.piece_ty : copy.operands[0].type;
                             PirInst ex = pir_make_inst(PIR_OP_EXTRACT, ex_ty, ln, lc);
-                            ex.imm_u64 = has_ssp ? (l % half_lanes) : l;
+                            ex.imm_u64 = has_ssp ? (l % src_piece_lanes) : l;
                             ex.operand_count = 1u; ex.operands = pir_alloc_ops(mod, 1u);
-                            ex.operands[0] = has_ssp ? sps.ops[l / half_lanes] : copy.operands[0];
+                            ex.operands[0] = has_ssp ? sps.ops[l / src_piece_lanes] : copy.operands[0];
                             if (ex.operands[0].kind == PIR_OPER_UNDEF) ex.operands[0].has_explicit_type = false;
                             ex.results[0]  = pir_fn_new_val(mod, fn, "vc_e", sel_ty, b, PIR_INVALID_ID, 0u);
                             pir_fn_append_inst(fn, &new_insts, ex);
@@ -745,19 +810,19 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                         cv.flags = copy.flags;
                         cv.operand_count = 1u; cv.operands = pir_alloc_ops(mod, 1u);
                         cv.operands[0] = src_lane_op;
-                        cv.results[0]  = (rsp && max_bits == 0u)
+                        cv.results[0]  = dst_scalar
                                          ? rsp->ids[l]
                                          : pir_fn_new_val(mod, fn, "vc_c", del_ty, b, PIR_INVALID_ID, 0u);
                         pir_fn_append_inst(fn, &new_insts, cv);
 
-                        if (rsp && max_bits == 0u) continue;
-                        uint32_t dh = (rsp == NULL) ? 0u : (l / half_lanes);
-                        uint32_t dl = (rsp == NULL) ? l  : (l % half_lanes);
-                        dst_cur[dh] = emit_vec_lane_build(mod, fn, b, &new_insts,
+                        if (dst_scalar) continue;
+                        uint32_t dp = (rsp == NULL) ? 0u : (l / dst_piece_lanes);
+                        uint32_t dl = (rsp == NULL) ? l  : (l % dst_piece_lanes);
+                        dst_cur[dp] = emit_vec_lane_build(mod, fn, b, &new_insts,
                                                           (rsp == NULL) ? copy.ty : rsp->piece_ty,
-                                                          del_ty, dst_cur[dh], cv.results[0],
-                                                          dl, (rsp == NULL) ? lanes : half_lanes,
-                                                          (rsp == NULL) ? r0 : rsp->ids[dh], ln, lc);
+                                                          del_ty, dst_cur[dp], cv.results[0],
+                                                          dl, dst_piece_lanes,
+                                                          (rsp == NULL) ? r0 : rsp->ids[dp], ln, lc);
                     }
                 }
             } else if (copy.op == PIR_OP_RET && ret_is_ov) {
@@ -972,7 +1037,8 @@ bool pir_legalize_simd(PirModule *mod, const PirTargetSpec *target, PirDiag *dia
         uint32_t lanes = pir_vec_lanes(vt);
         uint32_t esz = pir_scalar_bits(elem, target->ptr_bytes) / 8u;
         uint32_t total_bytes = lanes * esz;
-        if (g->align < total_bytes) g->align = total_bytes;
+        uint32_t nat_align   = pir_type_layout(mod, target, g->type).align;
+        if (g->align < nat_align) g->align = nat_align;
         if (g->linkage == PIR_LINK_EXTERN) {
             g->has_type    = true;
             g->type        = pir_type_scalar(PIR_SCALAR_I8);

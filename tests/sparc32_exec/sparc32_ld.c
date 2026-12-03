@@ -390,12 +390,12 @@ int main(int argc, char **argv) {
                         wr_be32(loc, (ins & 0xFFFFE000u) | (val & 0x00001FFFu));
                         break;
                     }
-                    case 56u: /* R_SPARC_TLS_LE_HIX22 */ {
+                    case 72u: /* R_SPARC_TLS_LE_HIX22 */ {
                         uint32_t ins = rd_be32(loc);
                         wr_be32(loc, (ins & 0xFFC00000u) | (((~val) >> 10u) & 0x003FFFFFu));
                         break;
                     }
-                    case 57u: /* R_SPARC_TLS_LE_LOX10 */ {
+                    case 73u: /* R_SPARC_TLS_LE_LOX10 */ {
                         uint32_t ins = rd_be32(loc);
                         wr_be32(loc, (ins & 0xFFFFE000u) | 0x1C00u | (val & 0x000003FFu));
                         break;

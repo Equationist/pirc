@@ -636,18 +636,12 @@ static void emit_inst(XtAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
     }
 }
 
-static bool xt_invert_cond(MCond cc, MCond *out) {
+static bool xt_is_rel_cond(MCond cc) {
     switch (cc) {
-        case MCOND_EQ: *out = MCOND_NE; return true;
-        case MCOND_NE: *out = MCOND_EQ; return true;
-        case MCOND_LT: *out = MCOND_GE; return true;
-        case MCOND_GE: *out = MCOND_LT; return true;
-        case MCOND_GT: *out = MCOND_LE; return true;
-        case MCOND_LE: *out = MCOND_GT; return true;
-        case MCOND_CC: *out = MCOND_CS; return true;
-        case MCOND_CS: *out = MCOND_CC; return true;
-        case MCOND_HI: *out = MCOND_LS; return true;
-        case MCOND_LS: *out = MCOND_HI; return true;
+        case MCOND_EQ: case MCOND_NE:
+        case MCOND_LT: case MCOND_GE: case MCOND_GT: case MCOND_LE:
+        case MCOND_CC: case MCOND_CS: case MCOND_HI: case MCOND_LS:
+            return true;
         case MCOND_MI: case MCOND_PL: case MCOND_VS: case MCOND_VC:
         case MCOND_P:  case MCOND_NP:
             return false;
@@ -678,8 +672,8 @@ static uint64_t xt_max_inst_bytes(const MFunc *mf, const MInst *ins) {
         case MI_RV32_SNEZ:
             return 12u;
         case MI_RV32_LD:
-        case MI_RV32_ATOMIC_RMW:
             return 15u;
+        case MI_RV32_ATOMIC_RMW:
         case MI_RV32_ATOMIC_CAS:
             return 21u;
         case MI_RV32_SWITCH_TBL: {
@@ -740,9 +734,9 @@ static bool xt_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                 const MInst *jmp = &blk->insts.data[j + 1u];
                 uint32_t t_r = redir_blk(ctx, ins->ops[3].u.block_id);
                 uint32_t f_r = redir_blk(ctx, jmp->ops[0].u.block_id);
-                MCond inv_cc;
                 bool want_inv = (t_r == next_b) || (f_r != next_b && f_r <= b && t_r > b);
-                if (want_inv && xt_invert_cond(ins->ops[0].u.cond, &inv_cc)) {
+                if (want_inv && xt_is_rel_cond(ins->ops[0].u.cond)) {
+                    MCond inv_cc = pir_asm_invert_cond(ins->ops[0].u.cond);
                     MInst inv_bcc = *ins;
                     inv_bcc.ops[0] = mop_cond(inv_cc);
                     inv_bcc.ops[3] = mop_block(f_r);
@@ -818,7 +812,10 @@ static bool xt_emit_footer(PirCodeEmitter *em, const PirModule *mod,
     free(ctx->lits);
     free(ctx->body.data);
     ctx->lits      = NULL;
+    ctx->lit_cap   = 0u;
     ctx->body.data = NULL;
+    ctx->body.len  = 0u;
+    ctx->body.cap  = 0u;
     return ok;
 }
 

@@ -209,28 +209,6 @@ static void add_fixup(Pic18EncCtx *ctx, Pic18FixKind kind, uint64_t pos,
     fx->bcc_base = bcc_base;
 }
 
-static MCond pic18_invert_cond(MCond cc) {
-    switch (cc) {
-        case MCOND_EQ: return MCOND_NE;
-        case MCOND_NE: return MCOND_EQ;
-        case MCOND_LT: return MCOND_GE;
-        case MCOND_GE: return MCOND_LT;
-        case MCOND_LE: return MCOND_GT;
-        case MCOND_GT: return MCOND_LE;
-        case MCOND_CC: return MCOND_CS;
-        case MCOND_CS: return MCOND_CC;
-        case MCOND_LS: return MCOND_HI;
-        case MCOND_HI: return MCOND_LS;
-        case MCOND_MI: return MCOND_PL;
-        case MCOND_PL: return MCOND_MI;
-        case MCOND_VS: return MCOND_VC;
-        case MCOND_VC: return MCOND_VS;
-        case MCOND_P:  return MCOND_NP;
-        case MCOND_NP: return MCOND_P;
-    }
-    return cc;
-}
-
 /* =========================================================================
  * PIC18 DS39631E Table 24-2 16-Bit & 32-Bit Instruction Encoders
  * (All file-register ops use Access Bank a=0, f = addr12 & 0xFF)
@@ -1491,7 +1469,7 @@ static void encode_inst(Pic18EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 Pic18BrTarget e_tgt = br_target_inline();
                 emit16(ctx, pic18_clrf(rlo(d)));
                 emit16(ctx, pic18_clrf(rhi(d)));
-                emit_br_cmp(ctx, lhs, &ins->ops[2], pic18_invert_cond(cc), w, &e_tgt, true, true);
+                emit_br_cmp(ctx, lhs, &ins->ops[2], pir_asm_invert_cond(cc), w, &e_tgt, true, true);
                 emit16(ctx, pic18_incf(rlo(d), PIC_F));
                 bind_inline_target(ctx, &e_tgt);
             } else {
@@ -1909,16 +1887,16 @@ static bool pic18_obj_emit_header(PirCodeEmitter *em, const PirModule *mod,
 }
 
 static bool pic18_emit_blocks_pass(Pic18EncCtx *ctx, const MFunc *mf,
-                                   const uint32_t *redir, uint64_t *actual_blk_off) {
+                                   const bool *blk_skip, uint64_t *actual_blk_off) {
     uint32_t nb = mf->blocks.len;
     for (uint32_t b = 0u; b < nb; ++b) {
-        if (b > 0u && redir[b] != b) continue;
+        if (blk_skip[b]) continue;
         actual_blk_off[b] = cur_pos(ctx);
         fsr0_invalidate_all(ctx);
 
         const MBlock *blk = &mf->blocks.data[b];
         uint32_t next_b = b + 1u;
-        while (next_b < nb && redir[next_b] != next_b) next_b++;
+        while (next_b < nb && blk_skip[next_b]) next_b++;
 
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const MInst *ins = &blk->insts.data[j];
@@ -1932,7 +1910,7 @@ static bool pic18_emit_blocks_pass(Pic18EncCtx *ctx, const MFunc *mf,
                 uint32_t jmp_tgt = redir_blk(ctx, blk->insts.data[j + 1u].ops[0].u.block_id);
                 if (ins->op == MI_AVR_BR_CMP && redir_blk(ctx, ins->ops[3].u.block_id) == next_b) {
                     MInst inv = *ins;
-                    inv.ops[2].u.cond     = pic18_invert_cond(ins->ops[2].u.cond);
+                    inv.ops[2].u.cond     = pir_asm_invert_cond(ins->ops[2].u.cond);
                     inv.ops[3].u.block_id = jmp_tgt;
                     encode_inst(ctx, mf, &inv);
                     fsr0_invalidate_all(ctx);
@@ -1989,41 +1967,10 @@ static bool pic18_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
     }
     ctx->cur_fn_idx = mf->fn_index;
 
-    /* Build empty-JMP block redirection table (matching pic18_asm.c). */
     uint32_t nb = mf->blocks.len;
-    uint32_t *redir = nb ? (uint32_t *)malloc((size_t)nb * sizeof(uint32_t)) : NULL;
-    if (nb && !redir) abort();
-    for (uint32_t b = 0u; b < nb; ++b) redir[b] = b;
-    for (uint32_t b = 1u; b < nb; ++b) {
-        const MBlock *blk = &mf->blocks.data[b];
-        int32_t only = -1;
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            if (blk->insts.data[j].op == MI_NOP) continue;
-            if (only >= 0) { only = -2; break; }
-            only = (int32_t)j;
-        }
-        if (only >= 0 && blk->insts.data[only].op == MI_AVR_JMP) {
-            uint32_t dst = blk->insts.data[only].ops[0].u.block_id;
-            if (dst < nb && dst != b) redir[b] = dst;
-        }
-    }
-    uint32_t *vis = nb ? (uint32_t *)calloc((size_t)nb, sizeof(uint32_t)) : NULL;
-    if (nb && !vis) abort();
-    for (uint32_t b = 1u; b < nb; ++b) {
-        uint32_t cur = b;
-        while (redir[cur] != cur) {
-            if (vis[cur] == b) { redir[cur] = cur; break; }
-            if (vis[cur] != 0u) break;
-            vis[cur] = b;
-            cur = redir[cur];
-        }
-    }
-    free(vis);
-    for (uint32_t b = 0u; b < nb; ++b) {
-        uint32_t cur = redir[b];
-        while (redir[cur] != cur) cur = redir[cur];
-        redir[b] = cur;
-    }
+    uint32_t *redir    = NULL;
+    bool     *blk_skip = NULL;
+    pir_asm_build_blk_redir(mf, MI_AVR_JMP, &redir, &blk_skip);
     ctx->blk_redir = redir;
 
     /* Pre-allocate .rodata jump tables (16-bit entries) before relaxation retries. */
@@ -2055,7 +2002,7 @@ static bool pic18_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
     /* Estimate upper-bound emitted words to choose initial Bcc / BRA mode. */
     uint32_t total_words = 0u;
     for (uint32_t b = 0u; b < nb; ++b) {
-        if (b > 0u && redir[b] != b) continue;
+        if (blk_skip[b]) continue;
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             total_words += pic18_est_inst_words(&blk->insts.data[j]);
@@ -2084,7 +2031,7 @@ static bool pic18_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
         ctx->use_bra      = (rlvl < 2u);
         memset(actual_blk_off, 0, ((size_t)nb + 1u) * sizeof(uint64_t));
 
-        if (!pic18_emit_blocks_pass(ctx, mf, redir, actual_blk_off)) {
+        if (!pic18_emit_blocks_pass(ctx, mf, blk_skip, actual_blk_off)) {
             ok = false;
             break;
         }
@@ -2148,6 +2095,7 @@ static bool pic18_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
     free(actual_blk_off);
     free(jt_syms);
     free(jt_offs);
+    free(blk_skip);
     free(redir);
     return ok;
 }

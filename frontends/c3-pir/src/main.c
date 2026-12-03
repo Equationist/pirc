@@ -308,6 +308,9 @@ int main(int argc, char *argv[])
 	g_pir_bridge.emit_debug_loc = debug_loc;
 	g_pir_bridge.interp_mode    = run_interp;
 	g_pir_bridge.strip_unused   = strip_unused_opt;
+	g_pir_bridge.ptr_bytes      = tinfo.ptr_bytes;
+	g_pir_bridge.ptr_align      = tinfo.ptr_align > 0 ? tinfo.ptr_align : tinfo.ptr_bytes;
+	g_pir_bridge.is_big_endian  = tinfo.is_big_endian;
 	pir_buf_init(&g_pir_bridge.output);
 
 	/* Build synthetic argv for unmodified upstream c3c frontend */

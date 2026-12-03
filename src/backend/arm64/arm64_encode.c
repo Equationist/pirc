@@ -20,6 +20,8 @@ typedef enum {
     A64_FIX_B26 = 0,     /* B target (signed imm26 << 2) */
     A64_FIX_BCOND19,     /* B.cond / CBZ / CBNZ target (signed imm19 << 2 in bits [23:5]) */
     A64_FIX_JT_ENTRY,    /* Jump table 32-bit delta: blk_off - jt_off */
+    A64_FIX_JT_ADRP,     /* Mach-O: ADRP x17, fn_sym + (jt_base - fn_start) */
+    A64_FIX_JT_ADD,      /* Mach-O: ADD  x17, x17, fn_sym + (jt_base - fn_start) */
 } A64FixKind;
 
 typedef struct {
@@ -718,6 +720,10 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_A64_SYM_ADDR: {
             uint32_t rd = gp_num(ins->ops[0].u.preg);
             const char *name = ins->ops[1].u.sym.name;
+            if (name && strncmp(name, "__pir_lsda_", 11) == 0) {
+                /* Table-driven unwind LSDA requires the assembly emitter path. */
+                return false;
+            }
             bool use_got     = ins->ops[1].u.sym.use_got;
             uint32_t sym_idx = pir_obj_find_or_add_sym(ctx->obj, name, false);
             PirObjFormat fmt = pir_asm_obj_format(target);
@@ -1206,14 +1212,21 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             }
             enc_bcond_block(ctx, MCOND_HI, a64_redir(ctx, jt->default_blk));
 
-            /* Load jump table address into x17 via ADRP + ADD (local JT symbol) */
-            uint32_t jt_sym = ctx->jt_syms[jtid];
+            /* Load jump table address into x17 via ADRP + ADD.
+             * On Mach-O, relocate against fn_sym + (jt_base - fn_start) so the jump table
+             * remains inside fn_sym's atom under MH_SUBSECTIONS_VIA_SYMBOLS. */
             uint64_t p0 = a64_pos(ctx);
             emit32(ctx, 0x90000000u | 17u); /* adrp x17, JT */
             uint64_t p1 = a64_pos(ctx);
             emit32(ctx, 0x91000000u | (17u << 5u) | 17u); /* add x17, x17, :lo12:JT */
-            pir_obj_add_reloc(ctx->obj, ctx->cur_sec, p0, jt_sym, PIR_REL_A64_ADR_PREL_PG21, 0);
-            pir_obj_add_reloc(ctx->obj, ctx->cur_sec, p1, jt_sym, PIR_REL_A64_ADD_LO12, 0);
+            if (pir_asm_is_macho(target)) {
+                a64_add_fixup(ctx, A64_FIX_JT_ADRP, p0, jtid, 0u);
+                a64_add_fixup(ctx, A64_FIX_JT_ADD,  p1, jtid, 0u);
+            } else {
+                uint32_t jt_sym = ctx->jt_syms[jtid];
+                pir_obj_add_reloc(ctx->obj, ctx->cur_sec, p0, jt_sym, PIR_REL_A64_ADR_PREL_PG21, 0);
+                pir_obj_add_reloc(ctx->obj, ctx->cur_sec, p1, jt_sym, PIR_REL_A64_ADD_LO12, 0);
+            }
 
             /* ldrsw x16, [x17, idx_reg, lsl #2]: size=2, opc=2, option=3 (LSL), S=1 */
             emit32(ctx, 0xB8A07800u | (idx_reg << 16u) | (17u << 5u) | 16u);
@@ -1256,10 +1269,37 @@ static bool a64_obj_emit_header(PirCodeEmitter *em, const PirModule *mod,
     return true;
 }
 
+static uint64_t a64_estimate_func_insts(const MFunc *mf, const bool *blk_skip) {
+    uint64_t est_insts = 0u;
+    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+        if (blk_skip[b]) continue;
+        const MBlock *blk = &mf->blocks.data[b];
+        est_insts += 1u;
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const MInst *ins = &blk->insts.data[j];
+            switch ((unsigned)ins->op) {
+                case MI_A64_SWITCH_TBL:  est_insts += 16u; break;
+                case MI_A64_ATOMIC_CAS:  est_insts += 10u; break;
+                case MI_A64_ATOMIC_RMW:  est_insts += 6u;  break;
+                case MI_A64_TLS_ADDR:    est_insts += 6u;  break;
+                case MI_A64_SYM_ADDR:    est_insts += 2u;  break;
+                case MI_A64_MOV_SP:
+                    est_insts += (ins->aux_id == 2u || ins->aux_id == 3u) ? 14u : 1u;
+                    break;
+                default:
+                    est_insts += 1u;
+                    break;
+            }
+        }
+    }
+    return est_insts;
+}
+
 static bool a64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     (void)mod;
     A64EncCtx *ctx = (A64EncCtx *)em->ctx;
     const PirFunction *fn = mf->pir_fn;
+    bool is_macho = pir_asm_is_macho(ctx->target);
 
     if (fn->section && fn->section[0] != '\0') {
         ctx->cur_sec = pir_obj_get_custom_section(ctx->obj, fn->section, true, false, false, false);
@@ -1269,6 +1309,7 @@ static bool a64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
 
     pir_obj_sec_align(ctx->obj, ctx->cur_sec, 4u);
     uint64_t fn_start = a64_pos(ctx);
+    uint32_t reloc_start = ctx->obj->secs[ctx->cur_sec].reloc_len;
     uint32_t fn_sym = pir_obj_define_sym(ctx->obj, fn->name, false, ctx->cur_sec, fn_start, 0u,
                                          a64_bind(fn->linkage), PIR_SYM_FUNC);
 
@@ -1279,108 +1320,172 @@ static bool a64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     ctx->blk_redir = blk_redir;
     ctx->fix_len   = 0u;
 
-    /* Pre-create local jump table symbols */
+    /* Pre-create local jump table symbols on ELF/COFF only. On Mach-O, jump tables
+     * stay inside fn_sym's atom (no separate l_pir_jt_* symbol under MH_SUBSECTIONS_VIA_SYMBOLS). */
     ctx->jt_count = mf->jtables.len;
-    ctx->jt_syms  = ctx->jt_count ? (uint32_t *)malloc((size_t)ctx->jt_count * sizeof(uint32_t)) : NULL;
-    if (ctx->jt_count && !ctx->jt_syms) abort();
-    for (uint32_t j = 0u; j < ctx->jt_count; ++j) {
-        char jname[64];
-        snprintf(jname, sizeof(jname), "l_pir_jt_%u_%u", mf->fn_index, j);
-        ctx->jt_syms[j] = pir_obj_find_or_add_sym(ctx->obj, jname, true);
+    ctx->jt_syms  = (!is_macho && ctx->jt_count)
+                        ? (uint32_t *)malloc((size_t)ctx->jt_count * sizeof(uint32_t))
+                        : NULL;
+    if (!is_macho && ctx->jt_count && !ctx->jt_syms) abort();
+    if (!is_macho) {
+        for (uint32_t j = 0u; j < ctx->jt_count; ++j) {
+            char jname[64];
+            snprintf(jname, sizeof(jname), "l_pir_jt_%u_%u", mf->fn_index, j);
+            ctx->jt_syms[j] = pir_obj_find_or_add_sym(ctx->obj, jname, true);
+        }
     }
 
-    uint64_t est_insts = 0u;
-    for (uint32_t b = 0u; b < nblks; ++b) {
-        if (blk_skip[b]) continue;
-        est_insts += mf->blocks.data[b].insts.len * 2u + 2u;
-    }
+    uint64_t *jt_offs = ctx->jt_count ? (uint64_t *)calloc(ctx->jt_count, sizeof(uint64_t)) : NULL;
+    if (ctx->jt_count && !jt_offs) abort();
+
+    uint64_t est_insts = a64_estimate_func_insts(mf, blk_skip);
     ctx->need_branch_relax = (est_insts * 4u > 524288u);
 
     uint64_t *blk_off = nblks ? (uint64_t *)calloc(nblks, sizeof(uint64_t)) : NULL;
     if (nblks && !blk_off) abort();
 
     bool ok = true;
-    for (uint32_t b = 0u; b < nblks && ok; ++b) {
-        if (blk_skip[b]) continue;
-        blk_off[b] = a64_pos(ctx);
-        const MBlock *blk = &mf->blocks.data[b];
-        uint32_t next_live = nblks;
-        for (uint32_t nb = b + 1u; nb < nblks; ++nb) {
-            if (!blk_skip[nb]) { next_live = nb; break; }
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        ctx->obj->secs[ctx->cur_sec].len       = fn_start;
+        ctx->obj->secs[ctx->cur_sec].reloc_len = reloc_start;
+        ctx->fix_len = 0u;
+        ok = true;
+        bool retry = false;
+
+        for (uint32_t b = 0u; b < nblks && ok; ++b) {
+            if (blk_skip[b]) continue;
+            blk_off[b] = a64_pos(ctx);
+            const MBlock *blk = &mf->blocks.data[b];
+            uint32_t next_live = nblks;
+            for (uint32_t nb = b + 1u; nb < nblks; ++nb) {
+                if (!blk_skip[nb]) { next_live = nb; break; }
+            }
+            for (uint32_t j = 0u; j < blk->insts.len && ok; ++j) {
+                const MInst *ins = &blk->insts.data[j];
+                /* Mirror arm64_asm.c branch-pair inversion optimization */
+                if (j + 2u == blk->insts.len &&
+                    (ins->op == MI_A64_BCOND || ins->op == MI_A64_CBZ || ins->op == MI_A64_CBNZ) &&
+                    blk->insts.data[j + 1u].op == MI_A64_B) {
+                    uint32_t tdst = a64_redir(ctx, ins->ops[1].u.block_id);
+                    uint32_t fdst = a64_redir(ctx, blk->insts.data[j + 1u].ops[0].u.block_id);
+                    if (tdst == next_live || (fdst == b && tdst != b)) {
+                        uint32_t inv_target = (tdst == next_live) ? fdst : b;
+                        if (!(tdst == next_live && fdst == next_live)) {
+                            MInst inv = *ins;
+                            if (inv.op == MI_A64_BCOND)     inv.ops[0].u.cond = pir_asm_invert_cond(inv.ops[0].u.cond);
+                            else if (inv.op == MI_A64_CBZ)  inv.op = MI_A64_CBNZ;
+                            else if (inv.op == MI_A64_CBNZ) inv.op = MI_A64_CBZ;
+                            inv.ops[1].u.block_id = inv_target;
+                            ok = a64_encode_inst(ctx, mf, &inv);
+                        }
+                        if (ok && tdst != next_live) {
+                            enc_b_block(ctx, tdst);
+                        }
+                        break;
+                    }
+                }
+                if (ins->op == MI_A64_B && a64_redir(ctx, ins->ops[0].u.block_id) == next_live) {
+                    continue;
+                }
+                ok = a64_encode_inst(ctx, mf, ins);
+            }
         }
-        for (uint32_t j = 0u; j < blk->insts.len && ok; ++j) {
-            const MInst *ins = &blk->insts.data[j];
-            /* Mirror arm64_asm.c branch-pair inversion optimization */
-            if (j + 2u == blk->insts.len &&
-                (ins->op == MI_A64_BCOND || ins->op == MI_A64_CBZ || ins->op == MI_A64_CBNZ) &&
-                blk->insts.data[j + 1u].op == MI_A64_B) {
-                uint32_t tdst = a64_redir(ctx, ins->ops[1].u.block_id);
-                uint32_t fdst = a64_redir(ctx, blk->insts.data[j + 1u].ops[0].u.block_id);
-                if (tdst == next_live || (fdst == b && tdst != b)) {
-                    uint32_t inv_target = (tdst == next_live) ? fdst : b;
-                    if (!(tdst == next_live && fdst == next_live)) {
-                        MInst inv = *ins;
-                        if (inv.op == MI_A64_BCOND)     inv.ops[0].u.cond = pir_asm_invert_cond(inv.ops[0].u.cond);
-                        else if (inv.op == MI_A64_CBZ)  inv.op = MI_A64_CBNZ;
-                        else if (inv.op == MI_A64_CBNZ) inv.op = MI_A64_CBZ;
-                        inv.ops[1].u.block_id = inv_target;
-                        ok = a64_encode_inst(ctx, mf, &inv);
+
+        /* Emit PC-relative switch jump tables right after function in text section */
+        for (uint32_t j = 0u; j < ctx->jt_count && ok; ++j) {
+            const MJTable *jt = &mf->jtables.data[j];
+            pir_obj_sec_align(ctx->obj, ctx->cur_sec, 4u);
+            uint64_t jt_base = a64_pos(ctx);
+            jt_offs[j] = jt_base;
+            if (!is_macho) {
+                char jname[64];
+                snprintf(jname, sizeof(jname), "l_pir_jt_%u_%u", mf->fn_index, j);
+                pir_obj_define_sym(ctx->obj, jname, true, ctx->cur_sec, jt_base,
+                                   (uint64_t)jt->num_entries * 4u, PIR_SYM_LOCAL, PIR_SYM_OBJECT);
+            }
+            for (uint32_t k = 0u; k < jt->num_entries; ++k) {
+                uint32_t dst = a64_redir(ctx, jt->targets[k]);
+                uint64_t ep  = a64_pos(ctx);
+                emit32(ctx, 0u);
+                a64_add_fixup(ctx, A64_FIX_JT_ENTRY, ep, dst, jt_base);
+            }
+        }
+
+        /* Resolve all intra-function branch & jump-table fixups with strict range checks */
+        for (uint32_t fi = 0u; fi < ctx->fix_len && ok; ++fi) {
+            const A64Fixup *fx = &ctx->fixups[fi];
+            if (fx->kind == A64_FIX_JT_ADRP || fx->kind == A64_FIX_JT_ADD) {
+                uint64_t jt_base = jt_offs[fx->target_b];
+                int64_t addend = (int64_t)(jt_base - fn_start);
+                if (addend < -8388608 || addend > 8388607) {
+                    /* Mach-O ARM64_RELOC_ADDEND is signed 24-bit; fall back to ADR+NOP if in +-1 MiB. */
+                    if (fx->kind == A64_FIX_JT_ADRP) {
+                        int64_t rel = (int64_t)jt_base - (int64_t)fx->pos;
+                        if (rel < -1048576 || rel > 1048575) {
+                            ok = false;
+                            break;
+                        }
+                        uint32_t imm21 = (uint32_t)(int32_t)rel & 0x1FFFFFu;
+                        uint32_t immlo = imm21 & 3u;
+                        uint32_t immhi = (imm21 >> 2u) & 0x7FFFFu;
+                        pir_obj_patch_u32_le(ctx->obj, ctx->cur_sec, fx->pos,
+                                             0x10000000u | (immlo << 29u) | (immhi << 5u) | 17u);
+                        pir_obj_patch_u32_le(ctx->obj, ctx->cur_sec, fx->pos + 4u, 0xD503201Fu);
                     }
-                    if (ok && tdst != next_live) {
-                        enc_b_block(ctx, tdst);
-                    }
+                } else {
+                    PirObjRelocKind rk = (fx->kind == A64_FIX_JT_ADRP)
+                        ? PIR_REL_A64_ADR_PREL_PG21
+                        : PIR_REL_A64_ADD_LO12;
+                    pir_obj_add_reloc(ctx->obj, ctx->cur_sec, fx->pos, fn_sym, rk, addend);
+                }
+            } else if (fx->kind == A64_FIX_JT_ENTRY) {
+                uint64_t dst_off = blk_off[fx->target_b];
+                int64_t delta64 = (int64_t)dst_off - (int64_t)fx->jt_base;
+                if (delta64 < INT32_MIN || delta64 > INT32_MAX) {
+                    ok = false;
                     break;
                 }
-            }
-            if (ins->op == MI_A64_B && a64_redir(ctx, ins->ops[0].u.block_id) == next_live) {
-                continue;
-            }
-            ok = a64_encode_inst(ctx, mf, ins);
-        }
-    }
-
-    /* Emit PC-relative switch jump tables right after function in text section */
-    for (uint32_t j = 0u; j < ctx->jt_count && ok; ++j) {
-        const MJTable *jt = &mf->jtables.data[j];
-        pir_obj_sec_align(ctx->obj, ctx->cur_sec, 4u);
-        uint64_t jt_base = a64_pos(ctx);
-        char jname[64];
-        snprintf(jname, sizeof(jname), "l_pir_jt_%u_%u", mf->fn_index, j);
-        pir_obj_define_sym(ctx->obj, jname, true, ctx->cur_sec, jt_base,
-                           (uint64_t)jt->num_entries * 4u, PIR_SYM_LOCAL, PIR_SYM_OBJECT);
-        for (uint32_t k = 0u; k < jt->num_entries; ++k) {
-            uint32_t dst = a64_redir(ctx, jt->targets[k]);
-            uint64_t ep  = a64_pos(ctx);
-            emit32(ctx, 0u);
-            a64_add_fixup(ctx, A64_FIX_JT_ENTRY, ep, dst, jt_base);
-        }
-    }
-
-    /* Resolve all intra-function branch & jump-table fixups */
-    for (uint32_t fi = 0u; fi < ctx->fix_len && ok; ++fi) {
-        const A64Fixup *fx = &ctx->fixups[fi];
-        uint64_t dst_off = blk_off[fx->target_b];
-        if (fx->kind == A64_FIX_JT_ENTRY) {
-            int32_t delta = (int32_t)((int64_t)dst_off - (int64_t)fx->jt_base);
-            pir_obj_patch_u32_le(ctx->obj, ctx->cur_sec, fx->pos, (uint32_t)delta);
-        } else {
-            int64_t byte_delta = (int64_t)dst_off - (int64_t)fx->pos;
-            int64_t inst_delta = byte_delta >> 2;
-            const uint8_t *p = ctx->obj->secs[ctx->cur_sec].data + fx->pos;
-            uint32_t orig = (uint32_t)p[0] | ((uint32_t)p[1] << 8u)
-                          | ((uint32_t)p[2] << 16u) | ((uint32_t)p[3] << 24u);
-            if (fx->kind == A64_FIX_B26) {
-                uint32_t patched = (orig & 0xFC000000u) | ((uint32_t)inst_delta & 0x03FFFFFFu);
-                pir_obj_patch_u32_le(ctx->obj, ctx->cur_sec, fx->pos, patched);
+                pir_obj_patch_u32_le(ctx->obj, ctx->cur_sec, fx->pos, (uint32_t)(int32_t)delta64);
             } else {
-                uint32_t patched = (orig & 0xFF00001Fu) | (((uint32_t)inst_delta & 0x7FFFFu) << 5u);
-                pir_obj_patch_u32_le(ctx->obj, ctx->cur_sec, fx->pos, patched);
+                uint64_t dst_off = blk_off[fx->target_b];
+                int64_t byte_delta = (int64_t)dst_off - (int64_t)fx->pos;
+                if ((byte_delta & 3) != 0) {
+                    ok = false;
+                    break;
+                }
+                int64_t inst_delta = byte_delta / 4;
+                const uint8_t *p = ctx->obj->secs[ctx->cur_sec].data + fx->pos;
+                uint32_t orig = (uint32_t)p[0] | ((uint32_t)p[1] << 8u)
+                              | ((uint32_t)p[2] << 16u) | ((uint32_t)p[3] << 24u);
+                if (fx->kind == A64_FIX_B26) {
+                    if (inst_delta < -33554432 || inst_delta > 33554431) {
+                        ok = false;
+                        break;
+                    }
+                    uint32_t patched = (orig & 0xFC000000u) | ((uint32_t)(int32_t)inst_delta & 0x03FFFFFFu);
+                    pir_obj_patch_u32_le(ctx->obj, ctx->cur_sec, fx->pos, patched);
+                } else {
+                    if (inst_delta < -262144 || inst_delta > 262143) {
+                        if (!ctx->need_branch_relax) {
+                            ctx->need_branch_relax = true;
+                            retry = true;
+                            break;
+                        }
+                        ok = false;
+                        break;
+                    }
+                    uint32_t patched = (orig & 0xFF00001Fu) | (((uint32_t)(int32_t)inst_delta & 0x7FFFFu) << 5u);
+                    pir_obj_patch_u32_le(ctx->obj, ctx->cur_sec, fx->pos, patched);
+                }
             }
         }
+
+        if (!retry) break;
     }
 
     pir_obj_set_sym_size(ctx->obj, fn_sym, a64_pos(ctx) - fn_start);
 
+    free(jt_offs);
     free(blk_off);
     free(ctx->jt_syms);
     ctx->jt_syms   = NULL;

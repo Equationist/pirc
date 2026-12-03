@@ -293,19 +293,39 @@ static void w_alias_or_const(WideCtx *ctx, PirValueId dst, PirOperand src, PirTy
     }
 }
 
-static PirValueId w_ptr_add_half(WideCtx *ctx, PirOperand base_ptr) {
-    if (base_ptr.kind == PIR_OPER_VAL) {
+static PirType w_ptr_type(const WideCtx *ctx, PirOperand base_ptr) {
+    if (base_ptr.kind == PIR_OPER_VAL && base_ptr.u.val < ctx->fn->values.len) {
+        PirType vt = ctx->fn->values.data[base_ptr.u.val].type;
+        if (vt.kind == PIR_TYPE_SCALAR && vt.u.scalar == PIR_SCALAR_PTR) return vt;
+    }
+    if (base_ptr.type.kind == PIR_TYPE_SCALAR && base_ptr.type.u.scalar == PIR_SCALAR_PTR &&
+        base_ptr.type.addrspace != 0u) {
+        return base_ptr.type;
+    }
+    if (base_ptr.kind == PIR_OPER_SYM && !base_ptr.u.sym.is_func &&
+        base_ptr.u.sym.id < ctx->mod->globals.len) {
+        uint16_t as = ctx->mod->globals.data[base_ptr.u.sym.id].addrspace;
+        if (as != 0u) return pir_type_ptr_as(as);
+    }
+    if (base_ptr.type.kind == PIR_TYPE_SCALAR && base_ptr.type.u.scalar == PIR_SCALAR_PTR) {
+        return base_ptr.type;
+    }
+    return ctx->tptr;
+}
+
+static PirValueId w_ptr_add_half(WideCtx *ctx, PirOperand base_ptr, PirType pty) {
+    if (base_ptr.kind == PIR_OPER_VAL && pty.addrspace == 0u) {
         return pir_emit_ptr_add_const(ctx->mod, ctx->fn, ctx->blk, ctx->out,
                                       base_ptr.u.val, ctx->spec->half_bytes,
                                       ctx->target, ctx->ln, ctx->lc);
     }
     PirInst pa = pir_make_inst(PIR_OP_PTR_ADD, ctx->idx_ty, ctx->ln, ctx->lc);
-    pa.flags         = PIR_FLAG_INBOUNDS;
+    pa.flags         = (base_ptr.kind == PIR_OPER_VAL) ? 0u : PIR_FLAG_INBOUNDS;
     pa.operand_count = 2u;
     pa.operands      = pir_alloc_ops(ctx->mod, 2u);
-    pa.operands[0]   = base_ptr;
+    pa.operands[0]   = (base_ptr.kind == PIR_OPER_VAL) ? pir_op_val(base_ptr.u.val, pty) : base_ptr;
     pa.operands[1]   = pir_op_imm_i(ctx->spec->half_bytes, false, ctx->idx_ty);
-    pa.results[0]    = pir_fn_new_val(ctx->mod, ctx->fn, "wp", ctx->tptr,
+    pa.results[0]    = pir_fn_new_val(ctx->mod, ctx->fn, "wp", pty,
                                       ctx->blk, PIR_INVALID_ID, 0u);
     pir_fn_append_inst(ctx->fn, ctx->out, pa);
     return pa.results[0];
@@ -313,8 +333,9 @@ static PirValueId w_ptr_add_half(WideCtx *ctx, PirOperand base_ptr) {
 
 static void emit_pair_load(WideCtx *ctx, PirOperand base_ptr, uint32_t align,
                            uint32_t flags, PirValueId rlo, PirValueId rhi) {
-    bool be = ctx->target->is_big_endian;
-    PirInst l0 = pir_make_inst(PIR_OP_LOAD, ctx->thalf, ctx->ln, ctx->lc);
+    bool be     = ctx->target->is_big_endian;
+    PirType pty = w_ptr_type(ctx, base_ptr);
+    PirInst l0  = pir_make_inst(PIR_OP_LOAD, ctx->thalf, ctx->ln, ctx->lc);
     l0.flags         = flags;
     l0.align         = align;
     l0.operand_count = 1u;
@@ -323,22 +344,23 @@ static void emit_pair_load(WideCtx *ctx, PirOperand base_ptr, uint32_t align,
     l0.results[0]    = be ? rhi : rlo;
     pir_fn_append_inst(ctx->fn, ctx->out, l0);
 
-    PirValueId p1 = w_ptr_add_half(ctx, base_ptr);
+    PirValueId p1 = w_ptr_add_half(ctx, base_ptr, pty);
 
     PirInst l1 = pir_make_inst(PIR_OP_LOAD, ctx->thalf, ctx->ln, ctx->lc);
     l1.flags         = flags;
     l1.align         = align;
     l1.operand_count = 1u;
     l1.operands      = pir_alloc_ops(ctx->mod, 1u);
-    l1.operands[0]   = pir_op_val(p1, ctx->tptr);
+    l1.operands[0]   = pir_op_val(p1, pty);
     l1.results[0]    = be ? rlo : rhi;
     pir_fn_append_inst(ctx->fn, ctx->out, l1);
 }
 
 static void emit_pair_store(WideCtx *ctx, PirOperand base_ptr, PirOperand vlo, PirOperand vhi,
                             uint32_t align, uint32_t flags) {
-    bool be = ctx->target->is_big_endian;
-    PirInst s0 = pir_make_inst(PIR_OP_STORE, ctx->thalf, ctx->ln, ctx->lc);
+    bool be     = ctx->target->is_big_endian;
+    PirType pty = w_ptr_type(ctx, base_ptr);
+    PirInst s0  = pir_make_inst(PIR_OP_STORE, ctx->thalf, ctx->ln, ctx->lc);
     s0.flags         = flags;
     s0.align         = align;
     s0.operand_count = 2u;
@@ -347,7 +369,7 @@ static void emit_pair_store(WideCtx *ctx, PirOperand base_ptr, PirOperand vlo, P
     s0.operands[1]   = base_ptr;
     pir_fn_append_inst(ctx->fn, ctx->out, s0);
 
-    PirValueId p1 = w_ptr_add_half(ctx, base_ptr);
+    PirValueId p1 = w_ptr_add_half(ctx, base_ptr, pty);
 
     PirInst s1 = pir_make_inst(PIR_OP_STORE, ctx->thalf, ctx->ln, ctx->lc);
     s1.flags         = flags;
@@ -355,7 +377,7 @@ static void emit_pair_store(WideCtx *ctx, PirOperand base_ptr, PirOperand vlo, P
     s1.operand_count = 2u;
     s1.operands      = pir_alloc_ops(ctx->mod, 2u);
     s1.operands[0]   = be ? vlo : vhi;
-    s1.operands[1]   = pir_op_val(p1, ctx->tptr);
+    s1.operands[1]   = pir_op_val(p1, pty);
     pir_fn_append_inst(ctx->fn, ctx->out, s1);
 }
 
@@ -1974,7 +1996,7 @@ static bool legalize_wide_func(PirModule *mod, const PirTargetSpec *target,
                 PirOperand xlo, xhi;
                 operand_to_pair(spec, &copy.operands[0], map, &xlo, &xhi);
                 (void)xhi;
-                w_un(&ctx, PIR_OP_INTTOPTR, tptr, w_ensure_val(&ctx, xlo), copy.results[0]);
+                w_un(&ctx, PIR_OP_INTTOPTR, copy.ty, w_ensure_val(&ctx, xlo), copy.results[0]);
                 continue;
             }
             if (copy.op == PIR_OP_TRUNC && copy.operand_count == 1u &&
@@ -2167,18 +2189,45 @@ static bool legalize_wide_func(PirModule *mod, const PirTargetSpec *target,
  * Global Flattening & Module Driver
  * ========================================================================= */
 
+static uint8_t *encode_wide_gitem_bytes(PirModule *mod, const PirTargetSpec *target,
+                                        const WideIntSpec *spec, const PirGlobalItem *it) {
+    uint32_t hb = spec->half_bytes;
+    PirOperand tmp_op = pir_op_imm_i(it->int_lo, it->int_neg, pir_type_scalar(spec->wide_sc));
+    tmp_op.u.imm_int.hi = it->int_hi;
+    uint64_t lo = 0u, hi = 0u;
+    split_wide_imm(spec, &tmp_op, &lo, &hi);
+    uint64_t w0 = target->is_big_endian ? hi : lo;
+    uint64_t w1 = target->is_big_endian ? lo : hi;
+    uint8_t *buf = PIR_ARENA_NEW_ARRAY(&mod->arena, uint8_t, spec->wide_bytes);
+    for (uint32_t k = 0u; k < hb; ++k) {
+        uint32_t sh = target->is_big_endian ? ((hb - 1u - k) * 8u) : (k * 8u);
+        buf[k]      = (uint8_t)((w0 >> sh) & 0xFFu);
+        buf[hb + k] = (uint8_t)((w1 >> sh) & 0xFFu);
+    }
+    return buf;
+}
+
 static void flatten_wide_globals(PirModule *mod, const PirTargetSpec *target,
                                  const WideIntSpec *spec) {
-    uint32_t hb = spec->half_bytes;
     for (uint32_t gi = 0u; gi < mod->globals.len; ++gi) {
         PirGlobal *g = &mod->globals.data[gi];
-        if (!g->has_type || !is_wide(spec, g->type)) continue;
-        if (spec->kind == WIDE_KIND_I32) {
-            if (!is_16bit_mcu(target->arch) && g->align < 4u) g->align = 4u;
-            if (g->align == 0u) g->align = 1u;
-        } else if (g->align < spec->wide_bytes) {
-            g->align = spec->wide_bytes;
+        if (!g->has_type) {
+            if (!g->is_braced || g->linkage == PIR_LINK_EXTERN) continue;
+            for (uint32_t k = 0u; k < g->item_count; ++k) {
+                PirGlobalItem *it = &g->items[k];
+                if (it->kind == PIR_GITEM_INT && it->item_scalar == spec->wide_sc) {
+                    it->bytes       = encode_wide_gitem_bytes(mod, target, spec, it);
+                    it->kind        = PIR_GITEM_BYTES;
+                    it->item_scalar = PIR_SCALAR_VOID;
+                    it->len         = spec->wide_bytes;
+                }
+            }
+            continue;
         }
+        if (!is_wide(spec, g->type)) continue;
+        uint32_t nat_align = pir_type_layout(mod, target, g->type).align;
+        if (g->align < nat_align) g->align = nat_align;
+        if (g->align == 0u) g->align = 1u;
         if (g->linkage == PIR_LINK_EXTERN) {
             g->has_type    = true;
             g->type        = pir_type_scalar(PIR_SCALAR_I8);
@@ -2198,19 +2247,7 @@ static void flatten_wide_globals(PirModule *mod, const PirTargetSpec *target,
             g->items[0].kind = PIR_GITEM_ZERO;
             g->items[0].len  = spec->wide_bytes;
         } else if (g->items[0].kind == PIR_GITEM_INT) {
-            PirOperand tmp_op = pir_op_imm_i(g->items[0].int_lo, g->items[0].int_neg,
-                                             pir_type_scalar(spec->wide_sc));
-            tmp_op.u.imm_int.hi = g->items[0].int_hi;
-            uint64_t lo = 0u, hi = 0u;
-            split_wide_imm(spec, &tmp_op, &lo, &hi);
-            uint64_t w0 = target->is_big_endian ? hi : lo;
-            uint64_t w1 = target->is_big_endian ? lo : hi;
-            uint8_t *buf = PIR_ARENA_NEW_ARRAY(&mod->arena, uint8_t, spec->wide_bytes);
-            for (uint32_t k = 0u; k < hb; ++k) {
-                uint32_t sh = target->is_big_endian ? ((hb - 1u - k) * 8u) : (k * 8u);
-                buf[k]      = (uint8_t)((w0 >> sh) & 0xFFu);
-                buf[hb + k] = (uint8_t)((w1 >> sh) & 0xFFu);
-            }
+            uint8_t *buf = encode_wide_gitem_bytes(mod, target, spec, &g->items[0]);
             g->is_braced      = true;
             g->item_count     = 1u;
             g->items          = PIR_ARENA_NEW_ARRAY(&mod->arena, PirGlobalItem, 1u);

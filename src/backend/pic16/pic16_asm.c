@@ -29,6 +29,8 @@ typedef struct {
     PirAsmBaseCtx   base;
     const uint32_t *blk_redir;
     uint32_t        local_seq;
+    bool            use_bra;
+    bool            asm_err;
     /* Intra-block FSR0 value tracking: FSR0 == fsr0_base + fsr0_disp. */
     bool            fsr0_valid;
     MPReg           fsr0_base;
@@ -41,28 +43,6 @@ static void fsr0_invalidate_all(Pic16AsmCtx *ctx) {
 
 static void fsr0_invalidate_reg(Pic16AsmCtx *ctx, MPReg r) {
     if (ctx->fsr0_valid && ctx->fsr0_base == r) ctx->fsr0_valid = false;
-}
-
-static MCond pic16_invert_cond(MCond cc) {
-    switch (cc) {
-        case MCOND_EQ: return MCOND_NE;
-        case MCOND_NE: return MCOND_EQ;
-        case MCOND_LT: return MCOND_GE;
-        case MCOND_GE: return MCOND_LT;
-        case MCOND_LE: return MCOND_GT;
-        case MCOND_GT: return MCOND_LE;
-        case MCOND_CC: return MCOND_CS;
-        case MCOND_CS: return MCOND_CC;
-        case MCOND_LS: return MCOND_HI;
-        case MCOND_HI: return MCOND_LS;
-        case MCOND_MI: return MCOND_PL;
-        case MCOND_PL: return MCOND_MI;
-        case MCOND_VS: return MCOND_VC;
-        case MCOND_VC: return MCOND_VS;
-        case MCOND_P:  return MCOND_NP;
-        case MCOND_NP: return MCOND_P;
-    }
-    return cc;
 }
 
 static bool pic16_needs_sym_quote(const char *name) {
@@ -311,9 +291,40 @@ static void emit_store(FILE *out, Pic16AsmCtx *ctx, MPReg src, MPReg base, int16
     }
 }
 
+static void emit_tgt_jmp(FILE *out, const char *tgt_label, bool use_bra) {
+    if (use_bra) {
+        fprintf(out, "\tBRA %s\n", tgt_label);
+    } else {
+        fprintf(out, "\tMOVLP hi(%s)\n\tGOTO %s\n", tgt_label, tgt_label);
+    }
+}
+
+/*
+ * Emit a conditional branch on bit `b` of file register `reg`:
+ *   jump_if_set == true  => jump to `tgt_label` when bit (reg, b) == 1
+ *   jump_if_set == false => jump to `tgt_label` when bit (reg, b) == 0
+ *
+ * Because BTFSC/BTFSS only skips a SINGLE 14-bit word:
+ *   - Short (1-word BRA): BTFSC/BTFSS reg, b ; BRA tgt_label
+ *   - Long  (2-word MOVLP+GOTO): inverted BTFSS/BTFSC reg, b ; BRA skp ; MOVLP hi(tgt) ; GOTO tgt ; skp:
+ */
+static void emit_skip_jmp(FILE *out, Pic16AsmCtx *ctx, const char *lp,
+                          const char *reg, uint8_t b, bool jump_if_set,
+                          const char *tgt_label, bool use_bra) {
+    if (use_bra) {
+        fprintf(out, "\t%s %s, %u\n\tBRA %s\n",
+                jump_if_set ? "BTFSC" : "BTFSS", reg, (unsigned)b, tgt_label);
+    } else {
+        uint32_t sk = ctx->local_seq++;
+        fprintf(out, "\t%s %s, %u\n\tBRA %sskp_%u\n\tMOVLP hi(%s)\n\tGOTO %s\n%sskp_%u:\n",
+                jump_if_set ? "BTFSS" : "BTFSC", reg, (unsigned)b,
+                lp, sk, tgt_label, tgt_label, lp, sk);
+    }
+}
+
 static void emit_br_cmp(FILE *out, Pic16AsmCtx *ctx, const char *lp,
                         MPReg lhs, const MOperand *rhs_op, MCond cc, uint8_t w,
-                        const char *tgt_label) {
+                        const char *tgt_label, bool use_bra) {
     bool is_imm = (rhs_op->kind == MOP_IMM);
     uint16_t imm = is_imm ? (uint16_t)rhs_op->u.imm : 0u;
     MPReg rhs = is_imm ? PIC_R0 : rhs_op->u.preg;
@@ -327,7 +338,7 @@ static void emit_br_cmp(FILE *out, Pic16AsmCtx *ctx, const char *lp,
             imm = (uint16_t)(imm + 1u);
             cc = MCOND_GE;
         } else if (cc == MCOND_LE) {
-            if (imm == smax) { fprintf(out, "\tGOTO %s\n", tgt_label); return; }
+            if (imm == smax) { emit_tgt_jmp(out, tgt_label, use_bra); return; }
             imm = (uint16_t)(imm + 1u);
             cc = MCOND_LT;
         } else if (cc == MCOND_HI) {
@@ -335,18 +346,18 @@ static void emit_br_cmp(FILE *out, Pic16AsmCtx *ctx, const char *lp,
             imm = (uint16_t)(imm + 1u);
             cc = MCOND_CS;
         } else if (cc == MCOND_LS) {
-            if (imm == umax) { fprintf(out, "\tGOTO %s\n", tgt_label); return; }
+            if (imm == umax) { emit_tgt_jmp(out, tgt_label, use_bra); return; }
             imm = (uint16_t)(imm + 1u);
             cc = MCOND_CC;
         } else if (cc == MCOND_CC && imm == 0u) {
             return;
         } else if (cc == MCOND_CS && imm == 0u) {
-            fprintf(out, "\tGOTO %s\n", tgt_label);
+            emit_tgt_jmp(out, tgt_label, use_bra);
             return;
         } else if (cc == MCOND_LT && imm == (w == 1u ? 0x80u : 0x8000u)) {
             return;
         } else if (cc == MCOND_GE && imm == (w == 1u ? 0x80u : 0x8000u)) {
-            fprintf(out, "\tGOTO %s\n", tgt_label);
+            emit_tgt_jmp(out, tgt_label, use_bra);
             return;
         }
         if (w == 1u) imm &= 0xFFu;
@@ -360,8 +371,7 @@ static void emit_br_cmp(FILE *out, Pic16AsmCtx *ctx, const char *lp,
     /* Fast sign-bit check for signed compare against 0. */
     if (is_imm && imm == 0u && (cc == MCOND_LT || cc == MCOND_GE)) {
         const char *msb = (w == 1u) ? rlo(lhs) : rhi(lhs);
-        if (cc == MCOND_LT) fprintf(out, "\tBTFSC %s, 7\n\tGOTO %s\n", msb, tgt_label);
-        else                fprintf(out, "\tBTFSS %s, 7\n\tGOTO %s\n", msb, tgt_label);
+        emit_skip_jmp(out, ctx, lp, msb, 7u, cc == MCOND_LT, tgt_label, use_bra);
         return;
     }
 
@@ -369,8 +379,7 @@ static void emit_br_cmp(FILE *out, Pic16AsmCtx *ctx, const char *lp,
     if (is_imm && imm == 0u && (cc == MCOND_EQ || cc == MCOND_NE)) {
         if (w == 1u) fprintf(out, "\tMOVF %s, F\n", rlo(lhs));
         else         fprintf(out, "\tMOVF %s, W\n\tIORWF %s, W\n", rlo(lhs), rhi(lhs));
-        fprintf(out, "\t%s STATUS, 2\n\tGOTO %s\n",
-                (cc == MCOND_EQ) ? "BTFSC" : "BTFSS", tgt_label);
+        emit_skip_jmp(out, ctx, lp, "STATUS", 2u, cc == MCOND_EQ, tgt_label, use_bra);
         return;
     }
 
@@ -379,17 +388,19 @@ static void emit_br_cmp(FILE *out, Pic16AsmCtx *ctx, const char *lp,
         if (w == 1u) {
             if (is_imm) fprintf(out, "\tMOVLW %u\n", (unsigned)(imm & 0xFFu));
             else        fprintf(out, "\tMOVF %s, W\n", rlo(rhs));
-            fprintf(out, "\tXORWF %s, W\n\t%s STATUS, 2\n\tGOTO %s\n",
-                    rlo(lhs), (cc == MCOND_EQ) ? "BTFSC" : "BTFSS", tgt_label);
+            fprintf(out, "\tXORWF %s, W\n", rlo(lhs));
+            emit_skip_jmp(out, ctx, lp, "STATUS", 2u, cc == MCOND_EQ, tgt_label, use_bra);
             return;
         }
         if (cc == MCOND_NE) {
             if (is_imm) fprintf(out, "\tMOVLW %u\n", (unsigned)(imm & 0xFFu));
             else        fprintf(out, "\tMOVF %s, W\n", rlo(rhs));
-            fprintf(out, "\tXORWF %s, W\n\tBTFSS STATUS, 2\n\tGOTO %s\n", rlo(lhs), tgt_label);
+            fprintf(out, "\tXORWF %s, W\n", rlo(lhs));
+            emit_skip_jmp(out, ctx, lp, "STATUS", 2u, false, tgt_label, use_bra);
             if (is_imm) fprintf(out, "\tMOVLW %u\n", (unsigned)((imm >> 8u) & 0xFFu));
             else        fprintf(out, "\tMOVF %s, W\n", rhi(rhs));
-            fprintf(out, "\tXORWF %s, W\n\tBTFSS STATUS, 2\n\tGOTO %s\n", rhi(lhs), tgt_label);
+            fprintf(out, "\tXORWF %s, W\n", rhi(lhs));
+            emit_skip_jmp(out, ctx, lp, "STATUS", 2u, false, tgt_label, use_bra);
         } else {
             uint32_t sk = ctx->local_seq++;
             if (is_imm) fprintf(out, "\tMOVLW %u\n", (unsigned)(imm & 0xFFu));
@@ -397,8 +408,9 @@ static void emit_br_cmp(FILE *out, Pic16AsmCtx *ctx, const char *lp,
             fprintf(out, "\tXORWF %s, W\n\tBTFSS STATUS, 2\n\tBRA %scmp_%u\n", rlo(lhs), lp, sk);
             if (is_imm) fprintf(out, "\tMOVLW %u\n", (unsigned)((imm >> 8u) & 0xFFu));
             else        fprintf(out, "\tMOVF %s, W\n", rhi(rhs));
-            fprintf(out, "\tXORWF %s, W\n\tBTFSC STATUS, 2\n\tGOTO %s\n%scmp_%u:\n",
-                    rhi(lhs), tgt_label, lp, sk);
+            fprintf(out, "\tXORWF %s, W\n", rhi(lhs));
+            emit_skip_jmp(out, ctx, lp, "STATUS", 2u, true, tgt_label, use_bra);
+            fprintf(out, "%scmp_%u:\n", lp, sk);
         }
         return;
     }
@@ -417,8 +429,7 @@ static void emit_br_cmp(FILE *out, Pic16AsmCtx *ctx, const char *lp,
             else        fprintf(out, "\tMOVF %s, W\n", rhi(rhs));
             fprintf(out, "\tSUBWFB %s, W\n", rhi(lhs));
         }
-        fprintf(out, "\t%s STATUS, 0\n\tGOTO %s\n",
-                (cc == MCOND_CC) ? "BTFSS" : "BTFSC", tgt_label);
+        emit_skip_jmp(out, ctx, lp, "STATUS", 0u, cc == MCOND_CS, tgt_label, use_bra);
         return;
     }
 
@@ -444,8 +455,7 @@ static void emit_br_cmp(FILE *out, Pic16AsmCtx *ctx, const char *lp,
         }
         fprintf(out, "\tSUBWFB AT1, W\n");
     }
-    fprintf(out, "\t%s STATUS, 0\n\tGOTO %s\n",
-            (cc == MCOND_LT) ? "BTFSS" : "BTFSC", tgt_label);
+    emit_skip_jmp(out, ctx, lp, "STATUS", 0u, cc == MCOND_GE, tgt_label, use_bra);
 }
 
 static void emit_shli(FILE *out, MPReg d, MPReg s, uint32_t sh, uint8_t w) {
@@ -794,14 +804,14 @@ static void emit_inst(FILE *out, Pic16AsmCtx *ctx, const PirTargetSpec *target,
                 char ebuf[64];
                 snprintf(ebuf, sizeof(ebuf), "%scse_%u", lp, e_lbl);
                 fprintf(out, "\tCLRF %s\n\tCLRF %s\n", rlo(d), rhi(d));
-                emit_br_cmp(out, ctx, lp, lhs, &ins->ops[2], pic16_invert_cond(cc), w, ebuf);
+                emit_br_cmp(out, ctx, lp, lhs, &ins->ops[2], pir_asm_invert_cond(cc), w, ebuf, true);
                 fprintf(out, "\tINCF %s, F\n%s:\n", rlo(d), ebuf);
             } else {
                 uint32_t t_lbl = ctx->local_seq++;
                 uint32_t e_lbl = ctx->local_seq++;
                 char tbuf[64];
                 snprintf(tbuf, sizeof(tbuf), "%scst_%u", lp, t_lbl);
-                emit_br_cmp(out, ctx, lp, lhs, &ins->ops[2], cc, w, tbuf);
+                emit_br_cmp(out, ctx, lp, lhs, &ins->ops[2], cc, w, tbuf, true);
                 fprintf(out, "\tCLRF %s\n\tCLRF %s\n\tBRA %scse_%u\n", rlo(d), rhi(d), lp, e_lbl);
                 fprintf(out, "%s:\n\tMOVLW 1\n\tMOVWF %s\n\tCLRF %s\n%scse_%u:\n",
                         tbuf, rlo(d), rhi(d), lp, e_lbl);
@@ -965,30 +975,36 @@ static void emit_inst(FILE *out, Pic16AsmCtx *ctx, const PirTargetSpec *target,
             return;
         }
 
-        case MI_AVR_JMP:
-            fprintf(out, "\tGOTO %sF%u_B%u\n", lp, fi, redir_blk(ctx, ins->ops[0].u.block_id));
+        case MI_AVR_JMP: {
+            char tbuf[64];
+            snprintf(tbuf, sizeof(tbuf), "%sF%u_B%u", lp, fi, redir_blk(ctx, ins->ops[0].u.block_id));
+            emit_tgt_jmp(out, tbuf, ctx->use_bra);
             return;
+        }
 
         case MI_AVR_BR_NZ:
         case MI_AVR_BR_Z: {
             MPReg r = ins->ops[0].u.preg;
-            uint32_t tb = redir_blk(ctx, ins->ops[1].u.block_id);
+            char tbuf[64];
+            snprintf(tbuf, sizeof(tbuf), "%sF%u_B%u", lp, fi, redir_blk(ctx, ins->ops[1].u.block_id));
             if (w == 1u) fprintf(out, "\tMOVF %s, F\n", rlo(r));
             else         fprintf(out, "\tMOVF %s, W\n\tIORWF %s, W\n", rlo(r), rhi(r));
-            fprintf(out, "\t%s STATUS, 2\n\tGOTO %sF%u_B%u\n",
-                    (ins->op == MI_AVR_BR_NZ) ? "BTFSS" : "BTFSC", lp, fi, tb);
+            emit_skip_jmp(out, ctx, lp, "STATUS", 2u, ins->op == MI_AVR_BR_Z, tbuf, ctx->use_bra);
             return;
         }
 
         case MI_AVR_BR_CMP: {
             char tbuf[64];
             snprintf(tbuf, sizeof(tbuf), "%sF%u_B%u", lp, fi, redir_blk(ctx, ins->ops[3].u.block_id));
-            emit_br_cmp(out, ctx, lp, ins->ops[0].u.preg, &ins->ops[1], ins->ops[2].u.cond, w, tbuf);
+            emit_br_cmp(out, ctx, lp, ins->ops[0].u.preg, &ins->ops[1], ins->ops[2].u.cond, w, tbuf,
+                        ctx->use_bra);
             return;
         }
 
         case MI_AVR_CALL:
-            fputs("\tCALL ", out);
+            fputs("\tMOVLP hi(", out);
+            pir_asm_emit_sym(out, target, ins->ops[0].u.sym.name, NULL, pic16_needs_sym_quote);
+            fputs(")\n\tCALL ", out);
             pir_asm_emit_sym(out, target, ins->ops[0].u.sym.name, NULL, pic16_needs_sym_quote);
             fputc('\n', out);
             return;
@@ -1002,18 +1018,33 @@ static void emit_inst(FILE *out, Pic16AsmCtx *ctx, const PirTargetSpec *target,
         }
 
         case MI_AVR_SWITCH_TBL: {
-            /* Native PIC16F1xxx BRW inline GOTO table (5 TCY dispatch!). */
+            /* Native PIC16F1xxx BRW inline jump table:
+             *   Short mode (use_bra): 1-word BRA entries (index = idxL).
+             *   Long mode  (!use_bra, num_entries <= 128): 2-word MOVLP+GOTO entries
+             *     indexed by LSLF idxL, W (2 * idxL fits in 0..254). */
             MPReg idx = ins->ops[0].u.preg;
             uint32_t jtid = ins->ops[1].u.jtable_id;
             const MJTable *jt = &mf->jtables.data[jtid];
-            uint32_t def_b = redir_blk(ctx, jt->default_blk);
-            fprintf(out, "\tMOVLW %u\n\tSUBWF %s, W\n\tMOVLW %u\n\tSUBWFB %s, W\n\tBTFSC STATUS, 0\n\tGOTO %sF%u_B%u\n",
+            char def_buf[64];
+            snprintf(def_buf, sizeof(def_buf), "%sF%u_B%u", lp, fi, redir_blk(ctx, jt->default_blk));
+            fprintf(out, "\tMOVLW %u\n\tSUBWF %s, W\n\tMOVLW %u\n\tSUBWFB %s, W\n",
                     (unsigned)(jt->num_entries & 0xFFu), rlo(idx),
-                    (unsigned)((jt->num_entries >> 8u) & 0xFFu), rhi(idx),
-                    lp, fi, def_b);
-            fprintf(out, "\tMOVF %s, W\n\tBRW\n", rlo(idx));
-            for (uint32_t k = 0u; k < jt->num_entries; ++k) {
-                fprintf(out, "\tGOTO %sF%u_B%u\n", lp, fi, redir_blk(ctx, jt->targets[k]));
+                    (unsigned)((jt->num_entries >> 8u) & 0xFFu), rhi(idx));
+            emit_skip_jmp(out, ctx, lp, "STATUS", 0u, true, def_buf, ctx->use_bra);
+            if (ctx->use_bra) {
+                fprintf(out, "\tMOVF %s, W\n\tBRW\n", rlo(idx));
+                for (uint32_t k = 0u; k < jt->num_entries; ++k) {
+                    fprintf(out, "\tBRA %sF%u_B%u\n", lp, fi, redir_blk(ctx, jt->targets[k]));
+                }
+            } else if (jt->num_entries <= 128u) {
+                fprintf(out, "\tLSLF %s, W\n\tBRW\n", rlo(idx));
+                for (uint32_t k = 0u; k < jt->num_entries; ++k) {
+                    uint32_t tb = redir_blk(ctx, jt->targets[k]);
+                    fprintf(out, "\tMOVLP hi(%sF%u_B%u)\n\tGOTO %sF%u_B%u\n",
+                            lp, fi, tb, lp, fi, tb);
+                }
+            } else {
+                ctx->asm_err = true;
             }
             return;
         }
@@ -1040,6 +1071,60 @@ static bool pic16_emit_header(PirCodeEmitter *em, const PirModule *mod, const Pi
     return true;
 }
 
+static uint32_t pic16_est_inst_words(const MFunc *mf, const MInst *ins) {
+    switch ((unsigned)ins->op) {
+        case MI_NOP:             return 0u;
+        case MI_AVR_RET:
+        case MI_AVR_TRAP:        return 1u;
+        case MI_AVR_JMP:
+        case MI_AVR_CALL:        return 2u;
+        case MI_AVR_LI:
+        case MI_AVR_MOV:
+        case MI_COPY:
+        case MI_AVR_SYM_ADDR:
+        case MI_AVR_IN_SP:
+        case MI_AVR_OUT_SP:
+        case MI_AVR_PUSH:
+        case MI_AVR_POP:
+        case MI_AVR_ICALL:
+        case MI_AVR_ADJ_SP:
+        case MI_AVR_ZEXT8:       return 4u;
+        case MI_AVR_SEXT8:       return 6u;
+        case MI_AVR_ADD:
+        case MI_AVR_SUB:
+        case MI_AVR_ADDI:
+        case MI_AVR_AND:
+        case MI_AVR_OR:
+        case MI_AVR_XOR:
+        case MI_AVR_ANDI:
+        case MI_AVR_ORI:
+        case MI_AVR_XORI:
+        case MI_AVR_BR_NZ:
+        case MI_AVR_BR_Z:        return 8u;
+        case MI_AVR_LD:
+        case MI_AVR_ST:
+        case MI_AVR_ATOMIC_LD:
+        case MI_AVR_ATOMIC_ST:   return 10u;
+        case MI_AVR_SELECT:      return 14u;
+        case MI_AVR_BR_CMP:      return 18u;
+        case MI_AVR_CMP_SET:
+        case MI_AVR_SHL:
+        case MI_AVR_SHR:
+        case MI_AVR_SAR:         return 24u;
+        case MI_AVR_SHLI:
+        case MI_AVR_SHRI:
+        case MI_AVR_SARI:        return 20u;
+        case MI_AVR_SWITCH_TBL: {
+            uint32_t jtid = ins->ops[1].u.jtable_id;
+            uint32_t nent = (jtid < mf->jtables.len) ? mf->jtables.data[jtid].num_entries : 16u;
+            return 10u + nent;
+        }
+        case MI_AVR_ATOMIC_RMW:  return 48u;
+        case MI_AVR_ATOMIC_CAS:  return 40u;
+        default:                 return 16u;
+    }
+}
+
 static bool pic16_emit_func(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     Pic16AsmCtx *ctx = (Pic16AsmCtx *)em->ctx;
     FILE *out = ctx->base.out;
@@ -1055,52 +1140,30 @@ static bool pic16_emit_func(PirCodeEmitter *em, const PirModule *mod, const MFun
     fputs(":\n", out);
 
     uint32_t nb = mf->blocks.len;
-    uint32_t *redir = nb ? (uint32_t *)malloc(nb * sizeof(uint32_t)) : NULL;
-    if (nb && !redir) abort();
-    for (uint32_t b = 0u; b < nb; ++b) redir[b] = b;
-    for (uint32_t b = 1u; b < nb; ++b) {
-        const MBlock *blk = &mf->blocks.data[b];
-        int32_t only = -1;
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            if (blk->insts.data[j].op == MI_NOP) continue;
-            if (only >= 0) { only = -2; break; }
-            only = (int32_t)j;
-        }
-        if (only >= 0 && blk->insts.data[only].op == MI_AVR_JMP) {
-            uint32_t dst = blk->insts.data[only].ops[0].u.block_id;
-            if (dst < nb && dst != b) redir[b] = dst;
-        }
-    }
-    /* Break any empty-JMP cycle by pinning one canonical representative per cycle. */
-    uint32_t *vis = nb ? (uint32_t *)calloc(nb, sizeof(uint32_t)) : NULL;
-    if (nb && !vis) abort();
-    for (uint32_t b = 1u; b < nb; ++b) {
-        uint32_t cur = b;
-        while (redir[cur] != cur) {
-            if (vis[cur] == b) {
-                redir[cur] = cur;
-                break;
-            }
-            if (vis[cur] != 0u) break;
-            vis[cur] = b;
-            cur = redir[cur];
-        }
-    }
-    free(vis);
-    for (uint32_t b = 0u; b < nb; ++b) {
-        uint32_t cur = redir[b];
-        while (redir[cur] != cur) cur = redir[cur];
-        redir[b] = cur;
-    }
+    uint32_t *redir = NULL;
+    bool     *blk_skip = NULL;
+    pir_asm_build_blk_redir(mf, MI_AVR_JMP, &redir, &blk_skip);
     ctx->blk_redir = redir;
 
+    /* Estimate upper-bound emitted words to choose safe 1-word BRA (+/-255w) vs 2-word MOVLP+GOTO. */
+    uint32_t total_words = 0u;
     for (uint32_t b = 0u; b < nb; ++b) {
-        if (b > 0u && redir[b] != b) continue;
+        if (blk_skip[b]) continue;
+        const MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            total_words += pic16_est_inst_words(mf, &blk->insts.data[j]);
+        }
+    }
+    ctx->use_bra = (total_words <= 220u);
+    ctx->asm_err = false;
+
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (blk_skip[b]) continue;
         if (b > 0u) fprintf(out, "%sF%u_B%u:\n", lp, mf->fn_index, b);
         fsr0_invalidate_all(ctx);
         const MBlock *blk = &mf->blocks.data[b];
         uint32_t next_b = b + 1u;
-        while (next_b < nb && redir[next_b] != next_b) next_b++;
+        while (next_b < nb && blk_skip[next_b]) next_b++;
 
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const MInst *ins = &blk->insts.data[j];
@@ -1113,7 +1176,7 @@ static bool pic16_emit_func(PirCodeEmitter *em, const PirModule *mod, const MFun
                 uint32_t jmp_tgt = redir_blk(ctx, blk->insts.data[j + 1u].ops[0].u.block_id);
                 if (ins->op == MI_AVR_BR_CMP && redir_blk(ctx, ins->ops[3].u.block_id) == next_b) {
                     MInst inv = *ins;
-                    inv.ops[2].u.cond     = pic16_invert_cond(ins->ops[2].u.cond);
+                    inv.ops[2].u.cond     = pir_asm_invert_cond(ins->ops[2].u.cond);
                     inv.ops[3].u.block_id = jmp_tgt;
                     emit_inst(out, ctx, target, mf, &inv, lp);
                     fsr0_invalidate_all(ctx);
@@ -1154,6 +1217,7 @@ static bool pic16_emit_func(PirCodeEmitter *em, const PirModule *mod, const MFun
     }
 
     ctx->blk_redir = NULL;
+    free(blk_skip);
     free(redir);
 
     fputs("\t.size ", out);
@@ -1162,7 +1226,7 @@ static bool pic16_emit_func(PirCodeEmitter *em, const PirModule *mod, const MFun
     pir_asm_emit_sym(out, target, mf->pir_fn->name, NULL, pic16_needs_sym_quote);
     fputc('\n', out);
     fputc('\n', out);
-    return true;
+    return !ctx->asm_err;
 }
 
 static bool pic16_emit_globals(PirCodeEmitter *em, const PirModule *mod, const PirTargetSpec *target) {

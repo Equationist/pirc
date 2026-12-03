@@ -607,7 +607,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
 static uint32_t ppc64_max_inst_words(const MInst *ins) {
     if (ins->op == MI_PPC_ATOMIC_CAS) return 26u;
     if (ins->op == MI_PPC_ATOMIC_RMW) return 24u;
-    if (ins->op == MI_PPC_SWITCH_TBL) return 18u;
+    if (ins->op == MI_PPC_SWITCH_TBL) return 22u;
     if (ins->op == MI_PPC_LI || ins->op == MI_PPC_CALL_IND) return 5u;
     if (ins->op == MI_PPC_SETCC) return 3u;
     if (ins->op == MI_PPC_SYM_ADDR || ins->op == MI_PPC_TLS_ADDR ||

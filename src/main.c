@@ -160,6 +160,80 @@ static void print_usage(void) {
             "  -O0 | -O1 | -O2     Set LIR optimization level (default: -O0)\n");
 }
 
+static const char *resolve_cross_cc(const char *env_var, const char *fallback) {
+    if (env_var) {
+        const char *cc = getenv(env_var);
+        if (cc && cc[0]) return cc;
+    }
+    if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0) {
+        return "/opt/homebrew/opt/llvm/bin/clang";
+    }
+    if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0) {
+        return "/usr/local/opt/llvm/bin/clang";
+    }
+    return fallback;
+}
+
+static void exec_asm_cc(const char *cc, const char *triple,
+                        const char *const *extra, size_t n_extra,
+                        const char *asm_path, const char *obj_path) {
+    char target_flag[128];
+    const char *argv[16];
+    size_t n = 0u;
+    argv[n++] = cc;
+    if (triple) {
+        snprintf(target_flag, sizeof(target_flag), "--target=%s", triple);
+        argv[n++] = target_flag;
+    }
+    for (size_t i = 0u; i < n_extra && n + 6u < sizeof(argv) / sizeof(argv[0]); ++i) {
+        if (extra[i]) argv[n++] = extra[i];
+    }
+    argv[n++] = "-x";
+    argv[n++] = "assembler";
+    argv[n++] = "-c";
+    argv[n++] = asm_path;
+    argv[n++] = "-o";
+    argv[n++] = obj_path;
+    argv[n]   = NULL;
+    execvp(cc, (char *const *)argv);
+}
+
+typedef struct {
+    PirArch     arch;
+    const char *env_var;
+    const char *fixed_triple; /* NULL -> use target->triple */
+    const char *extra[5];
+} CrossAsmDesc;
+
+static const CrossAsmDesc CROSS_ASM_TABLE[] = {
+    { PIR_ARCH_RV32,        "PIRC_RV32_CC",        NULL,
+      { "-march=rv32imafd", "-mabi=ilp32d", NULL, NULL, NULL } },
+    { PIR_ARCH_RV64,        "PIRC_RV64_CC",        NULL,
+      { "-march=rv64imafd", "-mabi=lp64d", NULL, NULL, NULL } },
+    { PIR_ARCH_PPC32,       "PIRC_PPC32_CC",       NULL,
+      { NULL, NULL, NULL, NULL, NULL } },
+    { PIR_ARCH_AVR,         "PIRC_AVR_CC",         "avr",
+      { "-mmcu=atmega1280", NULL, NULL, NULL, NULL } },
+    { PIR_ARCH_MSP430,      "PIRC_MSP430_CC",      "msp430-unknown-elf",
+      { NULL, NULL, NULL, NULL, NULL } },
+    { PIR_ARCH_THUMB1,      "PIRC_THUMB1_CC",      "thumbv6m-none-eabi",
+      { "-mcpu=cortex-m0", "-mthumb", "-mfloat-abi=soft", NULL, NULL } },
+    { PIR_ARCH_I386,        "PIRC_I386_CC",        NULL,
+      { "-march=pentium4", NULL, NULL, NULL, NULL } },
+    { PIR_ARCH_SPARC32,     "PIRC_SPARC32_CC",     NULL,
+      { "-mcpu=v8", NULL, NULL, NULL, NULL } },
+    { PIR_ARCH_SPARC64,     "PIRC_SPARC64_CC",     NULL,
+      { "-mcpu=v9", NULL, NULL, NULL, NULL } },
+    { PIR_ARCH_MIPS32,      "PIRC_MIPS32_CC",      NULL,
+      { "-mcpu=mips32r2", "-mabi=32", "-mno-abicalls", "-fno-pic", NULL } },
+    { PIR_ARCH_MIPS64,      "PIRC_MIPS64_CC",      NULL,
+      { "-mcpu=mips64r2", "-mabi=64", "-mhard-float", "-mno-abicalls", "-fno-pic" } },
+    { PIR_ARCH_S390X,       "PIRC_S390X_CC",       "s390x-unknown-linux-gnu",
+      { "-march=z13", "-fno-pic", NULL, NULL, NULL } },
+    { PIR_ARCH_LOONGARCH64, "PIRC_LOONGARCH64_CC", NULL,
+      { "-mabi=lp64d", "-fno-pic", NULL, NULL, NULL } },
+};
+
 static bool assemble_to_obj(const char *asm_path, const char *obj_path,
                             const PirTargetSpec *target) {
     pid_t pid = fork();
@@ -168,283 +242,102 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
         return false;
     }
     if (pid == 0) {
-        if (target && target->os == PIR_OS_MACOS && target->arch == PIR_ARCH_X86_64) {
-            execlp("cc", "cc", "-arch", "x86_64", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-        } else if (target && target->os == PIR_OS_MACOS && target->arch == PIR_ARCH_ARM64) {
-            execlp("cc", "cc", "-arch", "arm64", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-        } else if (target && target->arch == PIR_ARCH_RV32) {
-            const char *rv_cc = getenv("PIRC_RV32_CC");
-            if (!rv_cc || !rv_cc[0]) {
-                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
-                    rv_cc = "/opt/homebrew/opt/llvm/bin/clang";
-                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
-                    rv_cc = "/usr/local/opt/llvm/bin/clang";
-                else
-                    rv_cc = "clang";
-            }
-            char target_flag[128];
-            snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
-            execlp(rv_cc, rv_cc, target_flag, "-march=rv32imafd", "-mabi=ilp32d",
-                   "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-        } else if (target && target->arch == PIR_ARCH_RV64) {
-            const char *rv_cc = getenv("PIRC_RV64_CC");
-            if (!rv_cc || !rv_cc[0]) {
-                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
-                    rv_cc = "/opt/homebrew/opt/llvm/bin/clang";
-                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
-                    rv_cc = "/usr/local/opt/llvm/bin/clang";
-                else
-                    rv_cc = "clang";
-            }
-            char target_flag[128];
-            snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
-            execlp(rv_cc, rv_cc, target_flag, "-march=rv64imafd", "-mabi=lp64d",
-                   "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-        } else if (target && target->arch == PIR_ARCH_PPC32) {
-            const char *ppc_cc = getenv("PIRC_PPC32_CC");
-            if (!ppc_cc || !ppc_cc[0]) {
-                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
-                    ppc_cc = "/opt/homebrew/opt/llvm/bin/clang";
-                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
-                    ppc_cc = "/usr/local/opt/llvm/bin/clang";
-                else
-                    ppc_cc = "clang";
-            }
-            char target_flag[128];
-            snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
-            execlp(ppc_cc, ppc_cc, target_flag,
-                   "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-        } else if (target && target->arch == PIR_ARCH_PPC64) {
-            const char *ppc_cc = getenv("PIRC_PPC64_CC");
-            if (!ppc_cc || !ppc_cc[0]) {
-                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
-                    ppc_cc = "/opt/homebrew/opt/llvm/bin/clang";
-                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
-                    ppc_cc = "/usr/local/opt/llvm/bin/clang";
-                else
-                    ppc_cc = "clang";
-            }
-            char target_flag[128];
-            snprintf(target_flag, sizeof(target_flag), "--target=%s",
-                     pir_os_is_bsd(target->os)
-                     ? target->triple : "powerpc64le-unknown-linux-gnu");
-            execlp(ppc_cc, ppc_cc, target_flag, "-mcpu=pwr8",
-                   "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-        } else if (target && target->arch == PIR_ARCH_AVR) {
-            const char *avr_cc = getenv("PIRC_AVR_CC");
-            if (!avr_cc || !avr_cc[0]) {
-                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
-                    avr_cc = "/opt/homebrew/opt/llvm/bin/clang";
-                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
-                    avr_cc = "/usr/local/opt/llvm/bin/clang";
-                else
-                    avr_cc = "clang";
-            }
-            execlp(avr_cc, avr_cc, "--target=avr", "-mmcu=atmega1280",
-                   "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-        } else if (target && target->arch == PIR_ARCH_MSP430) {
-            const char *msp_cc = getenv("PIRC_MSP430_CC");
-            if (!msp_cc || !msp_cc[0]) {
-                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
-                    msp_cc = "/opt/homebrew/opt/llvm/bin/clang";
-                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
-                    msp_cc = "/usr/local/opt/llvm/bin/clang";
-                else
-                    msp_cc = "clang";
-            }
-            execlp(msp_cc, msp_cc, "--target=msp430-unknown-elf",
-                   "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-        } else if (target && target->arch == PIR_ARCH_THUMB1) {
-            const char *t1_cc = getenv("PIRC_THUMB1_CC");
-            if (!t1_cc || !t1_cc[0]) {
-                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
-                    t1_cc = "/opt/homebrew/opt/llvm/bin/clang";
-                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
-                    t1_cc = "/usr/local/opt/llvm/bin/clang";
-                else
-                    t1_cc = "clang";
-            }
-            execlp(t1_cc, t1_cc, "--target=thumbv6m-none-eabi", "-mcpu=cortex-m0", "-mthumb",
-                   "-mfloat-abi=soft", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-        } else if (target && target->arch == PIR_ARCH_THUMB2) {
-            const char *t2_cc = getenv("PIRC_THUMB2_CC");
-            if (!t2_cc || !t2_cc[0]) {
-                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
-                    t2_cc = "/opt/homebrew/opt/llvm/bin/clang";
-                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
-                    t2_cc = "/usr/local/opt/llvm/bin/clang";
-                else
-                    t2_cc = "clang";
-            }
-            char target_flag[128];
-            snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
-            if (target->caps.has_hw_fp) {
-                execlp(t2_cc, t2_cc, target_flag, "-mcpu=cortex-m7", "-mfpu=fpv5-d16",
-                       "-mfloat-abi=hard", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-            } else {
-                execlp(t2_cc, t2_cc, target_flag, "-mcpu=cortex-m3", "-mfloat-abi=soft",
-                       "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-            }
-        } else if (target && target->arch == PIR_ARCH_ARM32) {
-            const char *arm_cc = getenv("PIRC_ARM32_CC");
-            if (!arm_cc || !arm_cc[0]) {
-                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
-                    arm_cc = "/opt/homebrew/opt/llvm/bin/clang";
-                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
-                    arm_cc = "/usr/local/opt/llvm/bin/clang";
-                else
-                    arm_cc = "clang";
-            }
-            char target_flag[128];
-            snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
-            if (target->caps.has_hw_fp) {
-                if (pir_os_is_bsd(target->os)) {
-                    execlp(arm_cc, arm_cc, target_flag, "-march=armv7-a", "-mfpu=vfpv3-d16",
-                           "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-                } else {
-                    execlp(arm_cc, arm_cc, target_flag, "-march=armv7-a", "-mfpu=vfpv3-d16",
-                           "-mfloat-abi=hard", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-                }
-            } else {
-                execlp(arm_cc, arm_cc, target_flag, "-march=armv7-a", "-mfloat-abi=soft",
-                       "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-            }
-        } else if (target && target->arch == PIR_ARCH_I386) {
-            const char *i386_cc = getenv("PIRC_I386_CC");
-            if (!i386_cc || !i386_cc[0]) {
-                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
-                    i386_cc = "/opt/homebrew/opt/llvm/bin/clang";
-                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
-                    i386_cc = "/usr/local/opt/llvm/bin/clang";
-                else
-                    i386_cc = "clang";
-            }
-            char target_flag[128];
-            snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
-            execlp(i386_cc, i386_cc, target_flag, "-march=pentium4",
-                   "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-        } else if (target && target->arch == PIR_ARCH_M68K) {
-            const char *m68k_as = getenv("PIRC_M68K_AS");
-            if (m68k_as && m68k_as[0]) {
-                execlp(m68k_as, m68k_as, "-m68040", "-o", obj_path, asm_path, (char *)NULL);
-            } else {
-                const char *m68k_cc = getenv("PIRC_M68K_CC");
-                if (!m68k_cc || !m68k_cc[0]) m68k_cc = "m68k-elf-as";
-                execlp(m68k_cc, m68k_cc, "-m68040", "-o", obj_path, asm_path, (char *)NULL);
-            }
-        } else if (target && (target->arch == PIR_ARCH_SPARC32 || target->arch == PIR_ARCH_SPARC64)) {
-            const char *sp_cc = getenv(target->arch == PIR_ARCH_SPARC64 ? "PIRC_SPARC64_CC" : "PIRC_SPARC32_CC");
-            if (!sp_cc || !sp_cc[0]) {
-                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
-                    sp_cc = "/opt/homebrew/opt/llvm/bin/clang";
-                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
-                    sp_cc = "/usr/local/opt/llvm/bin/clang";
-                else
-                    sp_cc = "clang";
-            }
-            char target_flag[128];
-            snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
-            const char *cpu_flag = (target->arch == PIR_ARCH_SPARC64) ? "-mcpu=v9" : "-mcpu=v8";
-            execlp(sp_cc, sp_cc, target_flag, cpu_flag,
-                   "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-        } else if (target && target->arch == PIR_ARCH_MIPS32) {
-            const char *mips_cc = getenv("PIRC_MIPS32_CC");
-            if (!mips_cc || !mips_cc[0]) {
-                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
-                    mips_cc = "/opt/homebrew/opt/llvm/bin/clang";
-                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
-                    mips_cc = "/usr/local/opt/llvm/bin/clang";
-                else
-                    mips_cc = "clang";
-            }
-            char target_flag[128];
-            snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
-            execlp(mips_cc, mips_cc, target_flag, "-mcpu=mips32r2", "-mabi=32",
-                   "-mno-abicalls", "-fno-pic", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-        } else if (target && target->arch == PIR_ARCH_MIPS64) {
-            const char *mips_cc = getenv("PIRC_MIPS64_CC");
-            if (!mips_cc || !mips_cc[0]) {
-                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
-                    mips_cc = "/opt/homebrew/opt/llvm/bin/clang";
-                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
-                    mips_cc = "/usr/local/opt/llvm/bin/clang";
-                else
-                    mips_cc = "clang";
-            }
-            char target_flag[128];
-            snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
-            execlp(mips_cc, mips_cc, target_flag, "-mcpu=mips64r2", "-mabi=64", "-mhard-float",
-                   "-mno-abicalls", "-fno-pic", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-        } else if (target && target->arch == PIR_ARCH_S390X) {
-            const char *s390_cc = getenv("PIRC_S390X_CC");
-            if (!s390_cc || !s390_cc[0]) {
-                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
-                    s390_cc = "/opt/homebrew/opt/llvm/bin/clang";
-                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
-                    s390_cc = "/usr/local/opt/llvm/bin/clang";
-                else
-                    s390_cc = "clang";
-            }
-            execlp(s390_cc, s390_cc, "--target=s390x-unknown-linux-gnu", "-march=z13",
-                   "-fno-pic", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-        } else if (target && target->arch == PIR_ARCH_LOONGARCH64) {
-            const char *la_cc = getenv("PIRC_LOONGARCH64_CC");
-            if (!la_cc || !la_cc[0]) {
-                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
-                    la_cc = "/opt/homebrew/opt/llvm/bin/clang";
-                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
-                    la_cc = "/usr/local/opt/llvm/bin/clang";
-                else
-                    la_cc = "clang";
-            }
-            char target_flag[128];
-            snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
-            execlp(la_cc, la_cc, target_flag, "-mabi=lp64d", "-fno-pic",
-                   "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-#if defined(__linux__) && defined(__aarch64__)
-        } else if (target && target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_ARM64) {
-            execlp("cc", "cc", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-#elif defined(__linux__) && defined(__x86_64__)
-        } else if (target && target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_X86_64) {
-            execlp("cc", "cc", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-#elif defined(__linux__) && defined(__riscv) && (__riscv_xlen == 64)
-        } else if (target && target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_RV64) {
-            execlp("cc", "cc", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-#elif defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
-        } else if (target && pir_os_is_bsd(target->os)) {
-            execlp("cc", "cc", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-#endif
-        } else if (target && (target->os == PIR_OS_WINDOWS || pir_os_is_bsd(target->os) ||
-                              target->os == PIR_OS_BAREMETAL)) {
-            const char *cross_cc = getenv(target->os == PIR_OS_WINDOWS ? "PIRC_WIN_CC" : "PIRC_BSD_CC");
-            if (!cross_cc || !cross_cc[0]) {
-                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
-                    cross_cc = "/opt/homebrew/opt/llvm/bin/clang";
-                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
-                    cross_cc = "/usr/local/opt/llvm/bin/clang";
-                else
-                    cross_cc = "clang";
-            }
-            char target_flag[128];
-            snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
-            execlp(cross_cc, cross_cc, target_flag,
-                   "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-        } else if (target && target->triple) {
-            const char *cross_cc = "cc";
-#if defined(__APPLE__)
-            if (target->os != PIR_OS_MACOS) {
-                if (access("/opt/homebrew/opt/llvm/bin/clang", X_OK) == 0)
-                    cross_cc = "/opt/homebrew/opt/llvm/bin/clang";
-                else if (access("/usr/local/opt/llvm/bin/clang", X_OK) == 0)
-                    cross_cc = "/usr/local/opt/llvm/bin/clang";
-            }
-#endif
-            char target_flag[128];
-            snprintf(target_flag, sizeof(target_flag), "--target=%s", target->triple);
-            execlp(cross_cc, cross_cc, target_flag, "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
-        } else {
-            execlp("cc", "cc", "-x", "assembler", "-c", asm_path, "-o", obj_path, (char *)NULL);
+        if (target && target->os == PIR_OS_MACOS &&
+            (target->arch == PIR_ARCH_X86_64 || target->arch == PIR_ARCH_ARM64)) {
+            const char *extra[2] = { "-arch",
+                                     (target->arch == PIR_ARCH_X86_64) ? "x86_64" : "arm64" };
+            exec_asm_cc("cc", NULL, extra, 2u, asm_path, obj_path);
+            _exit(127);
         }
+        if (target) {
+            for (size_t i = 0u; i < sizeof(CROSS_ASM_TABLE) / sizeof(CROSS_ASM_TABLE[0]); ++i) {
+                const CrossAsmDesc *d = &CROSS_ASM_TABLE[i];
+                if (d->arch == target->arch) {
+                    const char *cc = resolve_cross_cc(d->env_var, "clang");
+                    exec_asm_cc(cc, d->fixed_triple ? d->fixed_triple : target->triple,
+                                d->extra, 5u, asm_path, obj_path);
+                    _exit(127);
+                }
+            }
+            if (target->arch == PIR_ARCH_PPC64) {
+                const char *cc = resolve_cross_cc("PIRC_PPC64_CC", "clang");
+                const char *tr = pir_os_is_bsd(target->os)
+                                 ? target->triple : "powerpc64le-unknown-linux-gnu";
+                const char *extra[1] = { "-mcpu=pwr8" };
+                exec_asm_cc(cc, tr, extra, 1u, asm_path, obj_path);
+                _exit(127);
+            }
+            if (target->arch == PIR_ARCH_THUMB2) {
+                const char *cc = resolve_cross_cc("PIRC_THUMB2_CC", "clang");
+                const char *extra_hf[3] = { "-mcpu=cortex-m7", "-mfpu=fpv5-d16", "-mfloat-abi=hard" };
+                const char *extra_sf[2] = { "-mcpu=cortex-m3", "-mfloat-abi=soft" };
+                exec_asm_cc(cc, target->triple,
+                            target->caps.has_hw_fp ? extra_hf : extra_sf,
+                            target->caps.has_hw_fp ? 3u : 2u, asm_path, obj_path);
+                _exit(127);
+            }
+            if (target->arch == PIR_ARCH_ARM32) {
+                const char *cc = resolve_cross_cc("PIRC_ARM32_CC", "clang");
+                const char *extra_bsd[2] = { "-march=armv7-a", "-mfpu=vfpv3-d16" };
+                const char *extra_hf[3]  = { "-march=armv7-a", "-mfpu=vfpv3-d16", "-mfloat-abi=hard" };
+                const char *extra_sf[2]  = { "-march=armv7-a", "-mfloat-abi=soft" };
+                if (target->caps.has_hw_fp) {
+                    bool is_bsd = pir_os_is_bsd(target->os);
+                    exec_asm_cc(cc, target->triple,
+                                is_bsd ? extra_bsd : extra_hf, is_bsd ? 2u : 3u,
+                                asm_path, obj_path);
+                } else {
+                    exec_asm_cc(cc, target->triple, extra_sf, 2u, asm_path, obj_path);
+                }
+                _exit(127);
+            }
+            if (target->arch == PIR_ARCH_M68K) {
+                const char *m68k_as = getenv("PIRC_M68K_AS");
+                if (!m68k_as || !m68k_as[0]) m68k_as = getenv("PIRC_M68K_CC");
+                if (!m68k_as || !m68k_as[0]) m68k_as = "m68k-elf-as";
+                execlp(m68k_as, m68k_as, "-m68040", "-o", obj_path, asm_path, (char *)NULL);
+                _exit(127);
+            }
+#if defined(__linux__) && defined(__aarch64__)
+            if (target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_ARM64) {
+                exec_asm_cc("cc", NULL, NULL, 0u, asm_path, obj_path);
+                _exit(127);
+            }
+#elif defined(__linux__) && defined(__x86_64__)
+            if (target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_X86_64) {
+                exec_asm_cc("cc", NULL, NULL, 0u, asm_path, obj_path);
+                _exit(127);
+            }
+#elif defined(__linux__) && defined(__riscv) && (__riscv_xlen == 64)
+            if (target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_RV64) {
+                exec_asm_cc("cc", NULL, NULL, 0u, asm_path, obj_path);
+                _exit(127);
+            }
+#elif defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+            if (pir_os_is_bsd(target->os)) {
+                exec_asm_cc("cc", NULL, NULL, 0u, asm_path, obj_path);
+                _exit(127);
+            }
+#endif
+            if (target->os == PIR_OS_WINDOWS || pir_os_is_bsd(target->os) ||
+                target->os == PIR_OS_BAREMETAL) {
+                const char *cc = resolve_cross_cc(
+                    target->os == PIR_OS_WINDOWS ? "PIRC_WIN_CC" : "PIRC_BSD_CC", "clang");
+                exec_asm_cc(cc, target->triple, NULL, 0u, asm_path, obj_path);
+                _exit(127);
+            }
+            if (target->triple) {
+                const char *cc = "cc";
+#if defined(__APPLE__)
+                if (target->os != PIR_OS_MACOS) {
+                    cc = resolve_cross_cc(NULL, "cc");
+                }
+#endif
+                exec_asm_cc(cc, target->triple, NULL, 0u, asm_path, obj_path);
+                _exit(127);
+            }
+        }
+        exec_asm_cc("cc", NULL, NULL, 0u, asm_path, obj_path);
         _exit(127);
     }
     int status = 0;
@@ -697,11 +590,6 @@ int main(int argc, char **argv) {
                 rc = 1;
                 goto cleanup;
             }
-        }
-        /* ARM64 (NEON) supports up to 128-bit SIMD; x86-64 supports 128-bit (SSE2) or 256-bit (--caps=avx2). */
-        if ((do_emit_asm || do_emit_obj) && tspec.arch != PIR_ARCH_X86_64 &&
-            tspec.caps.max_simd_bits > 128u) {
-            tspec.caps.max_simd_bits = 128u;
         }
         target_ptr = &tspec;
     } else {

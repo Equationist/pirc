@@ -474,12 +474,18 @@ double _StrToDouble(void *s) {
 }
 
 void *_FormatFloatSpec(double v, int32_t spec, int32_t prec) {
-    char fmt[16];
+    char fmt[32];
     char buf[128];
     if (prec >= 0) snprintf(fmt, sizeof(fmt), "%%.%d%c", (int)prec, (char)spec);
     else           snprintf(fmt, sizeof(fmt), "%%%c", (char)spec);
     int len = snprintf(buf, sizeof(buf), fmt, v);
-    return _StringFromBuf(buf, len);
+    if (len < 0) return _StringFromBuf("", 0);
+    if ((size_t)len < sizeof(buf)) return _StringFromBuf(buf, (int64_t)len);
+    char *dyn = (char *)_BlaiseGetMem((int64_t)len + 1);
+    int len2 = snprintf(dyn, (size_t)len + 1, fmt, v);
+    void *res = _StringFromBuf(dyn, (len2 > 0 && len2 <= len) ? (int64_t)len2 : 0);
+    _BlaiseFreeMem(dyn);
+    return res;
 }
 
 int32_t _OrdAt(void *s, int64_t idx) {
@@ -570,16 +576,21 @@ void *_StringFormatN(void *fmt_ptr, void *args_ptr, int32_t count) {
         if (i >= flen) break;
         char spec = fmt[i++];
         char tmp[128];
+        char *dyn_piece = NULL;
         const char *piece = tmp;
         size_t plen = 0;
         int64_t tag = (ai < count && args) ? args[ai * 2] : 0;
         int64_t val = (ai < count && args) ? args[ai * 2 + 1] : 0;
         ++ai;
         if (spec == 'd' || spec == 'D' || spec == 'u' || spec == 'x' || spec == 'X') {
-            if (spec == 'x') plen = (size_t)snprintf(tmp, sizeof(tmp), "%" PRIx64, (uint64_t)val);
-            else if (spec == 'X') plen = (size_t)snprintf(tmp, sizeof(tmp), "%" PRIX64, (uint64_t)val);
-            else if (spec == 'u') plen = (size_t)snprintf(tmp, sizeof(tmp), "%" PRIu64, (uint64_t)val);
-            else plen = (size_t)snprintf(tmp, sizeof(tmp), "%" PRId64, val);
+            int n;
+            if (spec == 'x') n = snprintf(tmp, sizeof(tmp), "%" PRIx64, (uint64_t)val);
+            else if (spec == 'X') n = snprintf(tmp, sizeof(tmp), "%" PRIX64, (uint64_t)val);
+            else if (spec == 'u') n = snprintf(tmp, sizeof(tmp), "%" PRIu64, (uint64_t)val);
+            else n = snprintf(tmp, sizeof(tmp), "%" PRId64, val);
+            if (n < 0) plen = 0;
+            else if ((size_t)n >= sizeof(tmp)) plen = sizeof(tmp) - 1;
+            else plen = (size_t)n;
         } else if (spec == 's' || spec == 'S') {
             void *sp = (void *)(uintptr_t)val;
             if (sp != NULL && tag == 1) {
@@ -592,10 +603,20 @@ void *_StringFormatN(void *fmt_ptr, void *args_ptr, int32_t count) {
         } else if (spec == 'f' || spec == 'F' || spec == 'e' || spec == 'E' || spec == 'g' || spec == 'G') {
             double dv = 0.0;
             memcpy(&dv, &val, sizeof(double));
-            char fspec[16];
+            char fspec[32];
             if (prec >= 0) snprintf(fspec, sizeof(fspec), "%%.%d%c", prec, spec);
             else snprintf(fspec, sizeof(fspec), "%%%c", spec);
-            plen = (size_t)snprintf(tmp, sizeof(tmp), fspec, dv);
+            int n = snprintf(tmp, sizeof(tmp), fspec, dv);
+            if (n < 0) {
+                plen = 0;
+            } else if ((size_t)n < sizeof(tmp)) {
+                plen = (size_t)n;
+            } else {
+                dyn_piece = (char *)_BlaiseGetMem((int64_t)n + 1);
+                int n2 = snprintf(dyn_piece, (size_t)n + 1, fspec, dv);
+                piece = dyn_piece;
+                plen = (n2 > 0 && n2 <= n) ? (size_t)n2 : 0;
+            }
         } else {
             tmp[0] = spec; tmp[1] = '\0'; plen = 1;
         }
@@ -604,6 +625,7 @@ void *_StringFormatN(void *fmt_ptr, void *args_ptr, int32_t count) {
         if (!left && pad > 0) { memset(out + olen, ' ', pad); olen += pad; }
         if (plen > 0) { memcpy(out + olen, piece, plen); olen += plen; }
         if (left && pad > 0) { memset(out + olen, ' ', pad); olen += pad; }
+        if (dyn_piece != NULL) { _BlaiseFreeMem(dyn_piece); }
     }
     void *res = _StringFromBuf(out, (int64_t)olen);
     _BlaiseFreeMem(out);
@@ -1312,19 +1334,19 @@ int64_t _UnwindLastWalk(void) { return 0; }
 /* Jumbo Sets (>64 elements)                                                  */
 /* ------------------------------------------------------------------------- */
 
-int32_t _SetIn(void *s, int32_t ord) {
-    if (s == NULL || ord < 0 || ord >= 256) return 0;
+int32_t _SetIn(void *s, int32_t ord, int32_t nbytes) {
+    if (s == NULL || nbytes <= 0 || ord < 0 || (ord >> 3) >= nbytes) return 0;
     const uint8_t *b = (const uint8_t *)s;
     return (b[ord >> 3] & (1u << (ord & 7))) ? 1 : 0;
 }
 
-void _SetInclude(void *s, int32_t ord) {
-    if (s == NULL || ord < 0 || ord >= 256) return;
+void _SetInclude(void *s, int32_t ord, int32_t nbytes) {
+    if (s == NULL || nbytes <= 0 || ord < 0 || (ord >> 3) >= nbytes) return;
     ((uint8_t *)s)[ord >> 3] |= (uint8_t)(1u << (ord & 7));
 }
 
-void _SetExclude(void *s, int32_t ord) {
-    if (s == NULL || ord < 0 || ord >= 256) return;
+void _SetExclude(void *s, int32_t ord, int32_t nbytes) {
+    if (s == NULL || nbytes <= 0 || ord < 0 || (ord >> 3) >= nbytes) return;
     ((uint8_t *)s)[ord >> 3] &= (uint8_t)~(1u << (ord & 7));
 }
 

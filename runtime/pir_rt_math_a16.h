@@ -441,8 +441,15 @@ uint64_t round(uint64_t x) { return pir_ieee_round64(x); }
 uint64_t sqrt(uint64_t u) {
     if ((u & UINT64_C(0x7FFFFFFFFFFFFFFF)) == 0u) return u;
     if ((u >> 63u) != 0u) return UINT64_C(0x7FF8000000000000);
-    if (((u >> 52u) & 0x7FFu) == 0x7FFu) return u;
-    int exp = (int)((u >> 52u) & 0x7FFu) - 1023;
+    uint64_t bexp = (u >> 52u) & 0x7FFu;
+    if (bexp == 0x7FFu) return u;
+    int subnormal = (bexp == 0u);
+    if (subnormal) {
+        /* Scale subnormal inputs into normal range by 2^54 (exact), then scale result by 2^-27. */
+        u = __muldf3(u, UINT64_C(0x4350000000000000));
+        bexp = (u >> 52u) & 0x7FFu;
+    }
+    int exp = (int)bexp - 1023;
     uint64_t g = ((uint64_t)((exp / 2) + 1023) << 52u) | ((u & UINT64_C(0xFFFFFFFFFFFFF)) >> 1u);
     if (g == 0u) g = UINT64_C(0x3FF0000000000000);
     for (int i = 0; i < 8; ++i) {
@@ -450,6 +457,7 @@ uint64_t sqrt(uint64_t u) {
         uint64_t s = __adddf3(g, q);
         g = __muldf3(UINT64_C(0x3FE0000000000000), s);
     }
+    if (subnormal) g = __muldf3(g, UINT64_C(0x3E40000000000000));
     return g;
 }
 #endif
@@ -522,11 +530,20 @@ double sqrt(double x) {
     uint64_t u = pir_rt_f64_to_u64(x);
     if ((u & UINT64_C(0x7FFFFFFFFFFFFFFF)) == 0u) return x;
     if ((u >> 63u) != 0u) return pir_rt_u64_to_f64(UINT64_C(0x7FF8000000000000));
-    if (((u >> 52u) & 0x7FFu) == 0x7FFu) return x;
-    int exp = (int)((u >> 52u) & 0x7FFu) - 1023;
+    uint64_t bexp = (u >> 52u) & 0x7FFu;
+    if (bexp == 0x7FFu) return x;
+    int subnormal = (bexp == 0u);
+    if (subnormal) {
+        /* Scale subnormal inputs into normal range by 2^54 (exact), then scale result by 2^-27. */
+        x *= pir_rt_u64_to_f64(UINT64_C(0x4350000000000000));
+        u = pir_rt_f64_to_u64(x);
+        bexp = (u >> 52u) & 0x7FFu;
+    }
+    int exp = (int)bexp - 1023;
     uint64_t seed_u = ((uint64_t)((exp / 2) + 1023) << 52u) | ((u & UINT64_C(0xFFFFFFFFFFFFF)) >> 1u);
     double g = pir_rt_u64_to_f64(seed_u ? seed_u : UINT64_C(0x3FF0000000000000));
     for (int i = 0; i < 8; ++i) g = 0.5 * (g + x / g);
+    if (subnormal) g *= pir_rt_u64_to_f64(UINT64_C(0x3E40000000000000));
     return g;
 }
 #endif

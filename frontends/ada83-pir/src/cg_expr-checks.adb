@@ -1362,16 +1362,23 @@ package body Cg_Expr.Checks is
                              and then F2_Raw'Valid and then abs F2_Raw <= F32_Max_Val
                            then IEEE_Float_64 (IEEE_Float_32 (F2_Raw)) else F2_Raw);
                      begin
-                        -- Skip full-IEEE-range checks when width matches (Machine_Overflows = False).
-                        if (Val_Pir_Ty = "f64" and then Scalar_Bits (R) >= 64
-                            and then F1 <= -1.797693134862315E+308
-                            and then F2 >=  1.797693134862315E+308)
-                          or else (Val_Pir_Ty = "f32" and then Scalar_Bits (R) <= 32
-                            and then F1 <= -3.4028234E+38
-                            and then F2 >=  3.4028234E+38)
-                        then
-                           return;
-                        end if;
+                        -- Skip range check ONLY when R is genuinely unconstrained (its SM_RANGE
+                        -- is identical to its base type's SM_RANGE, i.e. no explicit range constraint
+                        -- anywhere in its subtype/derivation chain) and width matches (Machine_Overflows = False).
+                        declare
+                           BT : constant TREE := D (SM_BASE_TYPE, R);
+                           Is_Unconstrained_Float : constant Boolean :=
+                             not Is_Void_Tree (BT)
+                             and then KIND (BT) = DN_FLOAT
+                             and then Rng = D (SM_RANGE, BT);
+                        begin
+                           if Is_Unconstrained_Float
+                             and then ((Val_Pir_Ty = "f64" and then Scalar_Bits (R) >= 64)
+                                       or else (Val_Pir_Ty = "f32" and then Scalar_Bits (R) <= 32))
+                           then
+                              return;
+                           end if;
+                        end;
                         declare
                            L_C : constant String := Emit_Float_Const_Safe (Ctx, F1, Val_Pir_Ty, "fllc", Raise_On_Overflow => False);
                            H_C : constant String := Emit_Float_Const_Safe (Ctx, F2, Val_Pir_Ty, "flhc", Raise_On_Overflow => False);

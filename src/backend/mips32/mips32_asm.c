@@ -765,8 +765,16 @@ static void mips32_asm_rw_masks(const MInst *ins, uint64_t *out_rd, uint64_t *ou
         else                   wr |= (UINT64_C(1) << 29u);
     }
     if (ins->op == MI_T2_SELECT || ins->op == MI_RV32_BCC || ins->op == MI_T2_BCI ||
-        ins->op == MI_RV32_FEQ || ins->op == MI_RV32_FLT || ins->op == MI_RV32_FLE) {
+        ins->op == MI_RV32_FEQ || ins->op == MI_RV32_FLT || ins->op == MI_RV32_FLE ||
+        ins->op == MI_RV32_LOAD_IMM_F64 || ins->op == MI_RV32_TLS_ADDR) {
         wr |= (UINT64_C(1) << 1u);
+    }
+    if (ins->op == MI_RV32_FCVT_F_W || ins->op == MI_RV32_FCVT_W_F) {
+        wr |= (UINT64_C(3) << (32u + 18u)); /* $f18/$f19 scratch pair */
+    } else if (ins->op == MI_RV32_FCVT_F_WU) {
+        wr |= (UINT64_C(3) << (32u + 18u)) | (UINT64_C(1) << 1u);
+    } else if (ins->op == MI_RV32_FCVT_WU_F) {
+        wr |= (UINT64_C(3) << (32u + 18u)) | (UINT64_C(3) << (32u + 16u)) | (UINT64_C(1) << 1u);
     }
     *out_rd = rd;
     *out_wr = wr;
@@ -872,6 +880,29 @@ static bool mips32_is_delay_branch(const Mips32AsmCtx *ctx, const MInst *ins) {
     return false;
 }
 
+/* Any control-flow or synchronization instruction that a dist==2 delay-slot
+ * candidate must NEVER be hoisted across (regardless of need_branch_relax). */
+static bool mips32_is_ctrl_or_barrier(const MInst *ins) {
+    if (ins->is_call) return true;
+    switch ((unsigned)ins->op) {
+        case MI_RV32_J:
+        case MI_RV32_BCC:
+        case MI_T2_BCI:
+        case MI_T2_FBC:
+        case MI_RV32_RET:
+        case MI_RV32_CALL:
+        case MI_RV32_CALL_IND:
+        case MI_RV32_SWITCH_TBL:
+        case MI_RV32_FENCE:
+        case MI_RV32_ATOMIC_RMW:
+        case MI_RV32_ATOMIC_CAS:
+        case MI_RV32_UNIMP:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static void mips32_branch_reads(const MInst *br, uint64_t *out_rd, bool *out_uses_at) {
     *out_rd = 0u;
     *out_uses_at = false;
@@ -944,10 +975,7 @@ static void mips32_emit_blocks_with_ds(Mips32AsmCtx *ctx, const PirModule *mod, 
 
                 if (dist == 2u) {
                     const MInst *mid = &blk->insts.data[j - 1u];
-                    if (mips32_is_delay_branch(ctx, mid) || mid->is_call ||
-                        mid->op == MI_RV32_FENCE || mid->op == MI_RV32_ATOMIC_RMW ||
-                        mid->op == MI_RV32_ATOMIC_CAS || mid->op == MI_RV32_SWITCH_TBL ||
-                        mid->op == MI_RV32_UNIMP) {
+                    if (mips32_is_ctrl_or_barrier(mid)) {
                         continue;
                     }
                     if (mips32_is_mem_op(cand) && (mips32_is_mem_op(mid) || mid->op == MI_RV32_MOV_SP)) {

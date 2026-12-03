@@ -65,28 +65,6 @@ static inline uint32_t m68k_pool_add(PirConstPool *pool, uint8_t width, uint64_t
     return pir_const_pool_add(pool, bits, width);
 }
 
-static MCond m68k_invert_cond(MCond cc) {
-    switch (cc) {
-        case MCOND_EQ: return MCOND_NE;
-        case MCOND_NE: return MCOND_EQ;
-        case MCOND_LT: return MCOND_GE;
-        case MCOND_GE: return MCOND_LT;
-        case MCOND_LE: return MCOND_GT;
-        case MCOND_GT: return MCOND_LE;
-        case MCOND_CC: return MCOND_CS;
-        case MCOND_CS: return MCOND_CC;
-        case MCOND_HI: return MCOND_LS;
-        case MCOND_LS: return MCOND_HI;
-        case MCOND_MI: return MCOND_PL;
-        case MCOND_PL: return MCOND_MI;
-        case MCOND_VS: return MCOND_VC;
-        case MCOND_VC: return MCOND_VS;
-        case MCOND_P:  return MCOND_NP;
-        case MCOND_NP: return MCOND_P;
-    }
-    return MCOND_NE;
-}
-
 static void emit_movem_reglist(FILE *out, uint32_t mask, bool is_fp) {
     bool first = true;
     for (uint32_t r = 0u; r < 8u; ++r) {
@@ -279,13 +257,27 @@ static void emit_inst_m68k(M68kAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_T2_SYM_ADDR: {
             MPReg d = ins->ops[0].u.preg;
             const char *sym = ins->ops[1].u.sym.name;
+            if (sym && pir_sym_is_raw(sym)) sym++;
             int64_t off = ins->ops[1].u.sym.offset;
-            if (off == 0) {
-                fprintf(out, "    move.l #%s, %s\n", sym, m68k_reg_name(d));
+            const char *mv = m68k_is_a_reg(d) ? "movea.l" : "move.l";
+            if (ins->ops[1].u.sym.is_tls && ctx->base.target->os != PIR_OS_BAREMETAL) {
+                fprintf(out, "    movem.l %%d0/%%d1/%%a1, -(%%sp)\n");
+                fprintf(out, "    jsr __m68k_read_tp\n");
+                if (off == 0) {
+                    fprintf(out, "    adda.l #%s@TLSLE, %%a0\n", sym);
+                } else if (off > 0) {
+                    fprintf(out, "    adda.l #%s@TLSLE+%" PRId64 ", %%a0\n", sym, off);
+                } else {
+                    fprintf(out, "    adda.l #%s@TLSLE%" PRId64 ", %%a0\n", sym, off);
+                }
+                fprintf(out, "    movem.l (%%sp)+, %%d0/%%d1/%%a1\n");
+                fprintf(out, "    %s %%a0, %s\n", mv, m68k_reg_name(d));
+            } else if (off == 0) {
+                fprintf(out, "    %s #%s, %s\n", mv, sym, m68k_reg_name(d));
             } else if (off > 0) {
-                fprintf(out, "    move.l #%s+%" PRId64 ", %s\n", sym, off, m68k_reg_name(d));
+                fprintf(out, "    %s #%s+%" PRId64 ", %s\n", mv, sym, off, m68k_reg_name(d));
             } else {
-                fprintf(out, "    move.l #%s%" PRId64 ", %s\n", sym, off, m68k_reg_name(d));
+                fprintf(out, "    %s #%s%" PRId64 ", %s\n", mv, sym, off, m68k_reg_name(d));
             }
             break;
         }
@@ -1137,9 +1129,12 @@ static void emit_inst_m68k(M68kAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             fprintf(out, "    beq %sBB%u_%u\n", lp, func_id, m68k_redir(ctx, ins->ops[1].u.block_id));
             break;
 
-        case MI_T2_CALL:
-            fprintf(out, "    jsr %s\n", ins->ops[0].u.sym.name);
+        case MI_T2_CALL: {
+            const char *csym = ins->ops[0].u.sym.name;
+            if (csym && pir_sym_is_raw(csym)) csym++;
+            fprintf(out, "    jsr %s\n", csym);
             break;
+        }
 
         case MI_T2_CALL_IND:
             fprintf(out, "    movea.l %s, %%a0\n", m68k_reg_name(ins->ops[0].u.preg));
@@ -1417,7 +1412,7 @@ static bool m68k_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
                 inv_br = *cbr;
                 inv_fall_tgt = t_tgt;
                 if (inv_br.op == MI_T2_BC || inv_br.op == MI_T2_BCI) {
-                    inv_br.ops[2] = mop_cond(m68k_invert_cond(inv_br.ops[2].u.cond));
+                    inv_br.ops[2] = mop_cond(pir_asm_invert_cond(inv_br.ops[2].u.cond));
                     inv_br.ops[3] = mop_block(f_tgt);
                 } else if (inv_br.op == MI_T2_BR_Z) {
                     inv_br.op     = MI_T2_BR_NZ;

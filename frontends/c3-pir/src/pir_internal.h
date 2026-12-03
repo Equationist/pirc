@@ -45,6 +45,9 @@ typedef struct {
 	bool emit_debug_loc;
 	bool interp_mode;
 	bool strip_unused;
+	int ptr_bytes;
+	int ptr_align;
+	bool is_big_endian;
 	PirBuf output;
 	bool generated;
 	bool had_error;
@@ -61,6 +64,7 @@ typedef struct {
 	char obj_format[16];
 	char pal[16];
 	int ptr_bytes;
+	int ptr_align;
 	bool is_big_endian;
 } PirTargetInfo;
 
@@ -143,9 +147,10 @@ typedef struct PirContext {
 	const char *target_triple;
 	bool emit_debug_loc;
 	bool interp_mode;
+	bool is_big_endian;
 	int ptr_bytes;
 	int ptr_align;
-	const char *iptr_ty; /* "i64" or "i32" */
+	const char *iptr_ty; /* "i64", "i32", or "i16" */
 
 	PirBuf files_buf;
 	PirBuf types_buf;
@@ -195,6 +200,9 @@ const char *pir_intern(const char *s);
 const char *pir_sanitize_ident(const char *s);
 void pir_emit_sym(PirBuf *b, const char *sym);
 void pir_emit_quoted_bytes(PirBuf *b, const uint8_t *bytes, size_t len);
+uint16_t pir_float_to_f16_bits(float f);
+uint16_t pir_float_to_bf16_bits(float f);
+void pir_double_to_f128_bits(double d, uint64_t *out_lo, uint64_t *out_hi);
 void pir_emit_float_bits(PirBuf *b, double val, TypeKind kind);
 int pir_register_file(PirContext *ctx, FileId file_id);
 void pir_emit_loc(PirFunc *f, SourceLocId loc);
@@ -221,6 +229,7 @@ bool pir_type_is_vec_or_arr(Type *t);
 bool pir_type_is_zst(Type *t);
 
 const char *pir_scalar_type_str(PirContext *ctx, Type *t);
+const char *pir_small_int_ext_attr(Type *t);
 const char *pir_agg_type_name(PirContext *ctx, Type *t);
 const char *pir_type_ref(PirContext *ctx, Type *t);
 const char *pir_zero_scalar_lit(PirContext *ctx, Type *t);
@@ -309,8 +318,8 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out);
 
 /* Bitstruct helpers */
 bool pir_is_bitstruct_array(Type *type, Decl **out_decl);
-bool pir_is_bitstruct_big_endian(Decl *d);
-bool pir_is_bitstruct_requires_byteswap(Decl *d);
+bool pir_is_bitstruct_big_endian(PirContext *ctx, Decl *d);
+bool pir_is_bitstruct_requires_byteswap(PirContext *ctx, Decl *d);
 void pir_get_bitstruct_member_bits(Decl *m, int *out_start, int *out_end);
 int pir_bswap_scalar_reg(PirFunc *f, int val_reg, Type *t);
 

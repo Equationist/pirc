@@ -187,28 +187,6 @@ static uint8_t m68k_cond_code(MCond cc) {
     return M68K_CC_EQ;
 }
 
-static MCond m68k_invert_cond(MCond cc) {
-    switch (cc) {
-        case MCOND_EQ: return MCOND_NE;
-        case MCOND_NE: return MCOND_EQ;
-        case MCOND_LT: return MCOND_GE;
-        case MCOND_GE: return MCOND_LT;
-        case MCOND_LE: return MCOND_GT;
-        case MCOND_GT: return MCOND_LE;
-        case MCOND_CC: return MCOND_CS;
-        case MCOND_CS: return MCOND_CC;
-        case MCOND_HI: return MCOND_LS;
-        case MCOND_LS: return MCOND_HI;
-        case MCOND_MI: return MCOND_PL;
-        case MCOND_PL: return MCOND_MI;
-        case MCOND_VS: return MCOND_VC;
-        case MCOND_VC: return MCOND_VS;
-        case MCOND_P:  return MCOND_NP;
-        case MCOND_NP: return MCOND_P;
-    }
-    return MCOND_NE;
-}
-
 static uint8_t m68k_fbr_pred(uint32_t pir_pred) {
     static const uint8_t PREDS[12] = {
         M68K_FBPRED_EQ,  /* 0: OEQ */
@@ -895,6 +873,9 @@ static bool encode_inst_m68k(M68kEncCtx *ctx, const MFunc *mf, const MInst *ins)
             uint32_t sym_idx = pir_obj_find_or_add_sym(ctx->obj, name, false);
 
             if (is_tls && ctx->target->os != PIR_OS_BAREMETAL) {
+                if (!ctx->obj->syms[sym_idx].is_defined) {
+                    ctx->obj->syms[sym_idx].type = PIR_SYM_TLS;
+                }
                 /* Linux / BSD ELF Local-Exec TLS:
                  *   movem.l %d0/%d1/%a1, -(%sp)
                  *   jsr __m68k_read_tp         (returns TP in %a0)
@@ -2170,6 +2151,13 @@ static bool m68k_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
     uint64_t fn_start = cur_pos(ctx);
     uint32_t fn_sym   = pir_obj_define_sym(ctx->obj, fn->name, false, ctx->cur_sec,
                                            fn_start, 0u, m68k_bind(fn->linkage), PIR_SYM_FUNC);
+    uint32_t jt_base_sym = fn_sym;
+    if (mf->jtables.len > 0u) {
+        char base_name[64];
+        snprintf(base_name, sizeof(base_name), ".Lfn_jt_%u", mf->fn_index);
+        jt_base_sym = pir_obj_define_sym(ctx->obj, base_name, true, ctx->cur_sec,
+                                         fn_start, 0u, PIR_SYM_LOCAL, PIR_SYM_NOTYPE);
+    }
 
     uint32_t  nb      = mf->blocks.len;
     uint64_t *blk_off = (uint64_t *)calloc((size_t)nb + 1u, sizeof(uint64_t));
@@ -2214,7 +2202,7 @@ static bool m68k_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
                 inv_br       = *cbr;
                 inv_fall_tgt = t_tgt;
                 if (inv_br.op == MI_T2_BC || inv_br.op == MI_T2_BCI) {
-                    inv_br.ops[2] = mop_cond(m68k_invert_cond(inv_br.ops[2].u.cond));
+                    inv_br.ops[2] = mop_cond(pir_asm_invert_cond(inv_br.ops[2].u.cond));
                     inv_br.ops[3] = mop_block(f_tgt);
                 } else if (inv_br.op == MI_T2_BR_Z) {
                     inv_br.op     = MI_T2_BR_NZ;
@@ -2280,7 +2268,7 @@ static bool m68k_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
                 uint32_t tb  = m68k_redir(ctx, jt->targets[e]);
                 uint64_t dst = blk_off[tb];
                 pir_obj_add_reloc(ctx->obj, ro_sec, jt_offs[j] + (uint64_t)e * 4u,
-                                  fn_sym, PIR_REL_ABS32, (int64_t)(dst - fn_start));
+                                  jt_base_sym, PIR_REL_ABS32, (int64_t)(dst - fn_start));
             }
         }
     }

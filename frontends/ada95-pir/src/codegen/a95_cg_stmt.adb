@@ -374,7 +374,7 @@ package body A95_CG_Stmt is
                ELoc : constant String := Next_Reg (Ctx.E, "eocc");
             begin
                Emit_Entry_Alloca (Ctx.E, ELoc & " = alloca @AdaExcOcc, align 8");
-               Emit_Inst (Ctx.E, "memcpy " & ELoc & ", " & Exn_Reg & ", 272, align 8");
+               Emit_Inst (Ctx.E, "memcpy " & ELoc & ", " & Exn_Reg & ", " & Img (Ctx.Ptr_Bytes + 264) & ", align " & Img (Ctx.Ptr_Bytes));
 
                -- Bind optional choice parameter: `when E : Exc =>`
                if Node_Valid (HRec.C1) then
@@ -670,8 +670,12 @@ package body A95_CG_Stmt is
       function Scan_Node (N : Node_Id; Depth : Natural) return Boolean is
          R : Node_Rec;
       begin
-         if not Node_Valid (N) or else Depth > 48 then
+         if not Node_Valid (N) then
             return False;
+         end if;
+         if Depth > 48 then
+            -- Conservative on deep ASTs so we never omit @__ada_ss_mark/@__ada_ss_release
+            return True;
          end if;
          R := Get_Node (N);
          case R.Elem_Kind is
@@ -740,6 +744,7 @@ package body A95_CG_Stmt is
                      return True;
                   when An_Attribute_Reference =>
                      if R.Attr_Kind in An_Image_Attribute | A_Wide_Image_Attribute
+                                     | A_Wide_Value_Attribute
                                      | An_External_Tag_Attribute | An_Input_Attribute
                      then
                         return True;
@@ -748,11 +753,29 @@ package body A95_CG_Stmt is
                      if Type_May_Use_SS (R.Sem_Type) then
                         return True;
                      end if;
-                     if Node_Valid (R.C1)
-                       and then Get_Node (R.C1).Expr_Kind = An_Operator_Symbol
-                       and then Get_Node (R.C1).Op_Kind = A_Concatenate_Operator
+                     -- Dispatching tagged function calls may allocate a dynamic return buffer
+                     -- on the secondary stack (Need_Dyn_Retbuf in a95_cg_expr-call.adb).
+                     if Node_Valid (R.Sem_Type)
+                       and then Get_Type_Info (Ctx, R.Sem_Type).Is_Tagged
                      then
                         return True;
+                     end if;
+                     if Node_Valid (R.C1)
+                       and then Get_Node (R.C1).Expr_Kind = An_Operator_Symbol
+                     then
+                        declare
+                           OK : constant Asis.Operator_Kinds := Get_Node (R.C1).Op_Kind;
+                        begin
+                           if OK = A_Concatenate_Operator then
+                              return True;
+                           elsif OK in An_And_Operator | An_Or_Operator | An_Xor_Operator | A_Not_Operator
+                             and then Node_Valid (R.Sem_Type)
+                             and then Get_Type_Info (Ctx, R.Sem_Type).Kind in TK_Constrained_Array | TK_Unconstrained_Array
+                           then
+                              -- Emit_Array_Logical allocates result buffer on SS
+                              return True;
+                           end if;
+                        end;
                      end if;
                      if Node_Valid (R.C1) then
                         declare
@@ -767,9 +790,9 @@ package body A95_CG_Stmt is
                                  U_N : constant String := To_Lower (To_String (Get_Unit (Get_Node (CD).Unit).Full_Name));
                               begin
                                  if DK = A_Function_Instantiation
-                                   or else (U_N'Length >= 11 and then U_N (U_N'First .. U_N'First + 10) = "ada.strings")
-                                   or else (U_N'Length >= 14 and then U_N (U_N'First .. U_N'First + 13) = "ada.exceptions")
+                                   or else (U_N'Length >= 4 and then U_N (U_N'First .. U_N'First + 3) = "ada.")
                                    or else (U_N'Length >= 10 and then U_N (U_N'First .. U_N'First + 9) = "interfaces")
+                                   or else U_N = "text_io"
                                  then
                                     return True;
                                  end if;
@@ -781,6 +804,19 @@ package body A95_CG_Stmt is
                      if Type_May_Use_SS (R.Sem_Type) then
                         return True;
                      end if;
+                     -- Converting between bit-packed and unpacked constrained arrays allocates on SS
+                     if Node_Valid (R.Sem_Type)
+                       and then Get_Type_Info (Ctx, R.Sem_Type).Kind = TK_Constrained_Array
+                     then
+                        if Get_Type_Info (Ctx, R.Sem_Type).Is_Bit_Packed then
+                           return True;
+                        elsif Node_Valid (R.C2)
+                          and then Node_Valid (Get_Node (R.C2).Sem_Type)
+                          and then Get_Type_Info (Ctx, Get_Node (R.C2).Sem_Type).Is_Bit_Packed
+                        then
+                           return True;
+                        end if;
+                     end if;
                   when others =>
                      null;
                end case;
@@ -789,6 +825,13 @@ package body A95_CG_Stmt is
                  or else Scan_Node (R.C3, Depth + 1)
                  or else Scan_List (R.L1, Depth + 1)
                  or else Scan_List (R.L2, Depth + 1);
+            when A_Definition =>
+               return Scan_Node (R.C1, Depth + 1)
+                 or else Scan_Node (R.C2, Depth + 1)
+                 or else Scan_Node (R.C3, Depth + 1)
+                 or else Scan_List (R.L1, Depth + 1)
+                 or else Scan_List (R.L2, Depth + 1)
+                 or else Scan_List (R.L3, Depth + 1);
             when A_Path | An_Exception_Handler | An_Association =>
                return Scan_Node (R.C1, Depth + 1)
                  or else Scan_Node (R.C2, Depth + 1)
@@ -830,11 +873,11 @@ package body A95_CG_Stmt is
                                                  and then Is_Class_Wide (Ctx.Cur_Ret_Type))))
         and then Block_May_Use_SS (Ctx, Decls, Stmts, Handlers);
    begin
-      -- 1. Enter task master if local declarations contain tasks
+      -- 1. Enter task master if local declarations contain tasks (push CK_Master AFTER
+      --    CK_Fin_List and CK_SS_Mark so LIFO unwind always waits for dependent tasks FIRST).
       if Has_Tasks then
          Emit_Call_Or_Invoke (Ctx, "@__ada_master_enter", "", "ptr", My_Master, Nounwind => True);
          Ctx.Cur_Master_Reg := My_Master;
-         Push_Cleanup (Ctx, CK_Master, To_String (My_Master));
       end if;
 
       -- 2. Enter finalization chain for controlled objects & access collections in this scope
@@ -849,6 +892,10 @@ package body A95_CG_Stmt is
       if Use_SS then
          Emit_Call_Or_Invoke (Ctx, "@__ada_ss_mark", "", "ptr", My_SS, Nounwind => True);
          Push_Cleanup (Ctx, CK_SS_Mark, To_String (My_SS));
+      end if;
+
+      if Has_Tasks then
+         Push_Cleanup (Ctx, CK_Master, To_String (My_Master));
       end if;
 
       -- 4. Elaborate declarations (wrapped so an exception during elaboration still unwinds cleanups)
@@ -911,7 +958,7 @@ package body A95_CG_Stmt is
                -- Save DExn into a local @AdaExcOcc before Emit_Unwind_To so Finalize
                -- cannot clobber the TLS exception occurrence buffer (RM 7.6.1(16)).
                Emit_Entry_Alloca (Ctx.E, DLoc & " = alloca @AdaExcOcc, align 8");
-               Emit_Inst (Ctx.E, "memcpy " & DLoc & ", " & DExn & ", 272, align 8");
+               Emit_Inst (Ctx.E, "memcpy " & DLoc & ", " & DExn & ", " & Img (Ctx.Ptr_Bytes + 264) & ", align " & Img (Ctx.Ptr_Bytes));
                if Use_Fin then
                   declare
                      FExn    : constant String := Next_Reg (Ctx.E, "dfexn");
@@ -1033,7 +1080,7 @@ package body A95_CG_Stmt is
                   -- Save UExn into a local @AdaExcOcc before Emit_Unwind_To so a Finalize
                   -- exception cannot clobber the TLS buffer before we test @__ada_exc_abort!
                   Emit_Entry_Alloca (Ctx.E, ULoc & " = alloca @AdaExcOcc, align 8");
-                  Emit_Inst (Ctx.E, "memcpy " & ULoc & ", " & UExn & ", 272, align 8");
+                  Emit_Inst (Ctx.E, "memcpy " & ULoc & ", " & UExn & ", " & Img (Ctx.Ptr_Bytes + 264) & ", align " & Img (Ctx.Ptr_Bytes));
                   if Use_Fin then
                      declare
                         FExn    : constant String := Next_Reg (Ctx.E, "fexn");
@@ -2633,7 +2680,9 @@ package body A95_CG_Stmt is
             A95_CG_Expr.Arrays.Get_Array_Dim_Bounds (Ctx, LHS, 1, F64, L64);
             Firsts (1) := F64;
             Lasts (1)  := L64;
-            A95_CG_Expr.Arrays.Emit_Array_Byte_Size (Ctx, Firsts, Lasts, 1, ESz, Tot_El, Tot_B);
+            A95_CG_Expr.Arrays.Emit_Array_Byte_Size
+              (Ctx, Firsts, Lasts, 1, ESz, Tot_El, Tot_B,
+               Is_Unsigned_64 => A95_CG_Expr.Arrays.Arr_Dim_Unsigned_Flags (Ctx, LHS.Ada_Type));
             Emit_Inst (Ctx.E, ASz & " = max_s.i64 " & To_String (Tot_B) & ", " & Img (EAl));
             Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", ASz & ", " & Img (EAl), "ptr", Tmp_Buf, Nounwind => True);
             Emit_Entry_Alloca (Ctx.E, Idx_Slot & " = alloca i64, align 8");
@@ -2728,7 +2777,9 @@ package body A95_CG_Stmt is
             for D in 1 .. ND loop
                A95_CG_Expr.Arrays.Get_Array_Dim_Bounds (Ctx, LHS, D, Firsts (D), Lasts (D));
             end loop;
-            A95_CG_Expr.Arrays.Emit_Array_Byte_Size (Ctx, Firsts, Lasts, ND, ESz, Tot_El, Tot_B);
+            A95_CG_Expr.Arrays.Emit_Array_Byte_Size
+              (Ctx, Firsts, Lasts, ND, ESz, Tot_El, Tot_B,
+               Is_Unsigned_64 => A95_CG_Expr.Arrays.Arr_Dim_Unsigned_Flags (Ctx, LHS.Ada_Type));
             if Type_Needs_Deep_Copy (Ctx, TI.Elem_Type) then
                Emit_Controlled_Array_Copy
                  (Ctx, To_String (LHS.Reg), To_String (RHS.Reg), To_String (Tot_El),
@@ -3317,7 +3368,7 @@ package body A95_CG_Stmt is
          return;
       end if;
       Emit_Inst (Ctx.E, AP & " = addr @__ada_atc_active");
-      Emit_Inst (Ctx.E, AV & " = load.i32 " & AP & ", align 4");
+      Emit_Inst (Ctx.E, AV & " = atomic_load.i32 " & AP & " [acquire]");
       Emit_Inst (Ctx.E, Act & " = cmp_ne.i32 " & AV & ", 0");
       Emit_Term (Ctx.E, "br " & Act & ", " & Slow & ", " & Cont);
       Emit_Label (Ctx.E, Slow);
@@ -3327,6 +3378,126 @@ package body A95_CG_Stmt is
       end if;
       Emit_Label (Ctx.E, Cont);
    end Emit_Loop_Atc_Check;
+
+   -- True iff a for-loop body contains only simple, straight-line scalar/array statements
+   -- with no nested loops, subprogram calls, controlled assignments, blocks, or goto/tasking
+   -- statements. Used to safely allow canonical 2-block loops without per-iteration ATC polling
+   -- for small statically bounded for-loops.
+   function Loop_Body_Is_Simple_Bounded
+     (Ctx   : in out A95_CG_State.Context;
+      Stmts : List_Slice) return Boolean
+   is
+      function Check_Node (N : Node_Id; Depth : Natural) return Boolean;
+
+      function Check_List (L : List_Slice; Depth : Natural) return Boolean is
+      begin
+         for I in 1 .. List_Length (L) loop
+            if not Check_Node (List_Item (L, I), Depth) then
+               return False;
+            end if;
+         end loop;
+         return True;
+      end Check_List;
+
+      function Is_Inline_Predefined_Op (Call_N : Node_Id) return Boolean is
+         R   : constant Node_Rec := Get_Node (Call_N);
+         C1  : constant Node_Id  := R.C1;
+         Def : Node_Id := R.Sem_Def;
+         Dec : Node_Id := Nil_Node_Id;
+      begin
+         if not Node_Valid (C1) or else Get_Node (C1).Elem_Kind /= An_Expression
+           or else Get_Node (C1).Expr_Kind /= An_Operator_Symbol
+           or else Get_Node (C1).Op_Kind = A_Concatenate_Operator
+         then
+            return False;
+         end if;
+         if not Node_Valid (Def) then
+            Def := Get_Node (C1).Sem_Def;
+         end if;
+         if Node_Valid (Def) then
+            Dec := Decl_Of_Def_Name (Def);
+            if not Node_Valid (Dec) then
+               Dec := Def;
+            end if;
+         elsif Node_Valid (Get_Node (C1).Sem_Decl) then
+            Dec := Get_Node (C1).Sem_Decl;
+         end if;
+         if Node_Valid (Dec) then
+            declare
+               DR : constant Node_Rec := Get_Node (Dec);
+            begin
+               if DR.Is_Implicit_Neq then
+                  return False;
+               end if;
+               return DR.Is_Predefined
+                 or else DR.Decl_Origin = An_Implicit_Predefined_Declaration;
+            end;
+         end if;
+         return True;
+      end Is_Inline_Predefined_Op;
+
+      function Check_Node (N : Node_Id; Depth : Natural) return Boolean is
+         R : Node_Rec;
+      begin
+         if not Node_Valid (N) then
+            return True;
+         end if;
+         if Depth > 32 then
+            return False;
+         end if;
+         R := Get_Node (N);
+         case R.Elem_Kind is
+            when A_Statement =>
+               case R.Stmt_Kind is
+                  when A_Null_Statement | An_Exit_Statement | A_Return_Statement | A_Raise_Statement =>
+                     return Check_Node (R.C1, Depth + 1)
+                       and then Check_Node (R.C2, Depth + 1);
+                  when An_Assignment_Statement =>
+                     if Node_Valid (R.C1) and then Node_Valid (Get_Node (R.C1).Sem_Type)
+                       and then Type_Has_Controlled_Parts (Ctx, Get_Node (R.C1).Sem_Type)
+                     then
+                        return False;
+                     end if;
+                     return Check_Node (R.C1, Depth + 1)
+                       and then Check_Node (R.C2, Depth + 1);
+                  when An_If_Statement | A_Case_Statement =>
+                     return Check_Node (R.C1, Depth + 1)
+                       and then Check_Node (R.C2, Depth + 1)
+                       and then Check_List (R.L1, Depth + 1)
+                       and then Check_List (R.L2, Depth + 1);
+                  when others =>
+                     -- Nested loops, calls, blocks, goto, delay, accept, select, abort, etc.
+                     return False;
+               end case;
+            when An_Expression =>
+               case R.Expr_Kind is
+                  when A_Function_Call =>
+                     if not Is_Inline_Predefined_Op (N) then
+                        return False;
+                     end if;
+                     return Check_List (R.L1, Depth + 1)
+                       and then Check_List (R.L2, Depth + 1);
+                  when An_Allocation_From_Subtype | An_Allocation_From_Qualified_Expression =>
+                     return False;
+                  when others =>
+                     return Check_Node (R.C1, Depth + 1)
+                       and then Check_Node (R.C2, Depth + 1)
+                       and then Check_Node (R.C3, Depth + 1)
+                       and then Check_List (R.L1, Depth + 1)
+                       and then Check_List (R.L2, Depth + 1);
+               end case;
+            when A_Path | An_Association =>
+               return Check_Node (R.C1, Depth + 1)
+                 and then Check_Node (R.C2, Depth + 1)
+                 and then Check_List (R.L1, Depth + 1)
+                 and then Check_List (R.L2, Depth + 1);
+            when others =>
+               return True;
+         end case;
+      end Check_Node;
+   begin
+      return Check_List (Stmts, 0);
+   end Loop_Body_Is_Simple_Bounded;
 
    procedure Emit_Loop_Stmt (Ctx : in out A95_CG_State.Context; Stmt : Node_Id) is
       SRec    : constant Node_Rec := Get_Node (Stmt);
@@ -3352,9 +3523,8 @@ package body A95_CG_Stmt is
          when A_While_Loop_Statement =>
             Emit_Term (Ctx.E, "jmp " & L_Head);
             Emit_Label (Ctx.E, L_Head);
-            if Natural (Ctx.Loops.Length) = 1 then
-               Emit_Loop_Atc_Check (Ctx);
-            end if;
+            -- While loops are potentially unbounded even when nested inside an outer loop.
+            Emit_Loop_Atc_Check (Ctx);
             declare
                CV   : constant Expr_Val := Emit_Expr (Ctx, SRec.C2);
                Cond : constant String := Emit_Int_Convert (Ctx, To_String (CV.Reg), To_String (CV.Pir_Type), "i8", True);
@@ -3621,9 +3791,7 @@ package body A95_CG_Stmt is
                         Emit_Term (Ctx.E, "jmp " & L_Body);
 
                         Emit_Label (Ctx.E, L_Body);
-                        if Natural (Ctx.Loops.Length) = 1 then
-                           Emit_Loop_Atc_Check (Ctx);
-                        end if;
+                        Emit_Loop_Atc_Check (Ctx);
                         Emit_Inst (Ctx.E, Cur_P & " = load.i64 " & Pos_Loc & ", align 8");
                         Rep_V := To_Unbounded_String (Emit_Enum_Pos_To_Rep (Ctx, Cur_P, "i64", LType));
                         if Length (LTI.Pir_Type) > 0 and then To_String (LTI.Pir_Type) /= PTy then
@@ -3656,7 +3824,7 @@ package body A95_CG_Stmt is
                   else
                      declare
                         Hi_Safe_Lt : Boolean := False;
-                        Need_Atc   : Boolean := (Natural (Ctx.Loops.Length) = 1);
+                        Need_Atc   : Boolean := True;
                      begin
                         -- Canonical 2-block cmp_lt_s loop for vectorization when Hi is statically < i32'Last
                         if not Is_Rev and then not Is_Uns and then PTy = "i32"
@@ -3697,7 +3865,9 @@ package body A95_CG_Stmt is
                                        Hi_Safe_Lt := True;
                                        if SV_Lo.Kind = A95_Univ.SV_Int
                                          and then A95_Univ.Fits_I64 (SV_Lo.Int_Val)
+                                         and then A95_Univ.To_I64 (SV_Lo.Int_Val) >= -2_147_483_648
                                          and then A95_Univ.To_I64 (SV_Hi.Int_Val) - A95_Univ.To_I64 (SV_Lo.Int_Val) <= 262_144
+                                         and then Loop_Body_Is_Simple_Bounded (Ctx, SRec.L1)
                                        then
                                           Need_Atc := False;
                                        end if;
@@ -4187,18 +4357,11 @@ package body A95_CG_Stmt is
                   for D in 1 .. ND loop
                      A95_CG_Expr.Arrays.Get_Array_Dim_Bounds (Ctx, RV, D, Firsts (D), Lasts (D));
                   end loop;
-                  A95_CG_Expr.Arrays.Emit_Array_Byte_Size (Ctx, Firsts, Lasts, ND, ESz, Tot_El, Tot_B);
+                  A95_CG_Expr.Arrays.Emit_Array_Byte_Size
+                    (Ctx, Firsts, Lasts, ND, ESz, Tot_El, Tot_B,
+                     Is_Unsigned_64 => A95_CG_Expr.Arrays.Arr_Dim_Unsigned_Flags (Ctx, Ctx.Cur_Ret_Type),
+                     Is_Bit_Packed  => RTI.Is_Bit_Packed);
                   Bytes_R := Tot_B;
-                  if RTI.Is_Bit_Packed then
-                     declare
-                        P7 : constant String := Next_Reg (Ctx.E, "rpk7");
-                        PB : constant String := Next_Reg (Ctx.E, "rpkb");
-                     begin
-                        Emit_Inst (Ctx.E, P7 & " = add.i64 " & To_String (Tot_El) & ", 7");
-                        Emit_Inst (Ctx.E, PB & " = shr.i64 " & P7 & ", 3");
-                        Bytes_R := To_Unbounded_String (PB);
-                     end;
-                  end if;
                   Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc",
                     To_String (Bytes_R) & ", " & Img (EAl), "ptr", Data_P);
                   if Type_Needs_Deep_Copy (Ctx, RTI.Elem_Type) then

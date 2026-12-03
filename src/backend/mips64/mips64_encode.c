@@ -794,6 +794,15 @@ static PirObjSymBind mips64_bind(PirLinkage l) {
     return PIR_SYM_LOCAL;
 }
 
+static uint32_t mips64_max_inst_words(const MInst *ins) {
+    if (ins->op == MI_RV32_ATOMIC_CAS) return 36u;
+    if (ins->op == MI_RV32_ATOMIC_RMW) return 30u;
+    if (ins->op == MI_RV32_SWITCH_TBL) return 24u;
+    if (ins->op == MI_RV32_FCVT_F_WU || ins->op == MI_RV32_FCVT_WU_F) return 18u;
+    if (ins->op == MI_RV32_LI || ins->op == MI_RV32_LOAD_IMM_F64) return 8u;
+    return 6u;
+}
+
 static bool mips64_obj_emit_header(PirCodeEmitter *em, const PirModule *mod, const PirTargetSpec *target) {
     (void)mod; (void)target;
     Mips64EncCtx *ctx = (Mips64EncCtx *)em->ctx;
@@ -818,12 +827,7 @@ static bool mips64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, c
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            MOpcode op = blk->insts.data[j].op;
-            if (op == MI_RV32_ATOMIC_CAS) total_words += 36u;
-            else if (op == MI_RV32_ATOMIC_RMW) total_words += 30u;
-            else if (op == MI_RV32_SWITCH_TBL) total_words += 16u;
-            else if (op == MI_RV32_FCVT_F_WU || op == MI_RV32_FCVT_WU_F) total_words += 18u;
-            else total_words += 6u;
+            total_words += mips64_max_inst_words(&blk->insts.data[j]);
         }
     }
     ctx->need_branch_relax = (total_words > 24000u);
@@ -847,7 +851,9 @@ static bool mips64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, c
                                            fn_start, 0u, mips64_bind(fn->linkage), PIR_SYM_FUNC);
 
     uint64_t *blk_off = (uint64_t *)calloc(mf->blocks.len + 1u, sizeof(uint64_t));
-    if (!blk_off) abort();
+    uint32_t *blk_sym = (uint32_t *)malloc((mf->blocks.len + 1u) * sizeof(uint32_t));
+    if (!blk_off || !blk_sym) abort();
+    for (uint32_t b = 0u; b <= mf->blocks.len; ++b) blk_sym[b] = UINT32_MAX;
 
     bool ok = true;
     for (uint32_t b = 0u; b < mf->blocks.len && ok; ++b) {
@@ -860,7 +866,8 @@ static bool mips64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, c
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len && ok; ++j) {
             const MInst *ins = &blk->insts.data[j];
-            if (ins->op == MI_RV32_J && redir_blk(ctx, ins->ops[0].u.block_id) == next_live) {
+            if (ins->op == MI_RV32_J && j + 1u == blk->insts.len &&
+                redir_blk(ctx, ins->ops[0].u.block_id) == next_live) {
                 continue;
             }
             ok = encode_inst(ctx, mf, ins);
@@ -886,11 +893,23 @@ static bool mips64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, c
         const M64Fixup *fx = &ctx->fixups[fi];
         uint64_t dst = blk_off[fx->target_b];
         if (fx->kind == M64_FIX_BR16) {
-            int32_t offs = (int32_t)(((int64_t)dst - (int64_t)(fx->pos + 4u)) >> 2);
+            int64_t diff_bytes = (int64_t)dst - (int64_t)(fx->pos + 4u);
+            int64_t diff_words = diff_bytes >> 2;
+            if ((diff_bytes & 3) != 0 || diff_words < -32768 || diff_words > 32767) {
+                ok = false;
+                break;
+            }
             uint32_t orig = read32(ctx, fx->pos);
-            patch32(ctx, fx->pos, (orig & 0xFFFF0000u) | ((uint32_t)offs & 0xFFFFu));
+            patch32(ctx, fx->pos, (orig & 0xFFFF0000u) | ((uint32_t)(int32_t)diff_words & 0xFFFFu));
         } else if (fx->kind == M64_FIX_J26) {
-            pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, fx->pos, fn_sym, R_MIPS_26, (int64_t)(dst - fn_start));
+            /* Emit R_MIPS_26 against a local block symbol at dst (avoid preemptible fn_sym). */
+            if (blk_sym[fx->target_b] == UINT32_MAX) {
+                char bn[64];
+                snprintf(bn, sizeof(bn), ".LBB_%u_%u", mf->fn_index, fx->target_b);
+                blk_sym[fx->target_b] = pir_obj_define_sym(ctx->obj, bn, true, ctx->cur_sec,
+                                                           dst, 0u, PIR_SYM_LOCAL, PIR_SYM_NOTYPE);
+            }
+            pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, fx->pos, blk_sym[fx->target_b], R_MIPS_26, 0);
         } else if (fx->kind == M64_FIX_JT_ENTRY) {
             int32_t delta = (int32_t)((int64_t)dst - (int64_t)fx->jt_base);
             patch32(ctx, fx->pos, (uint32_t)delta);
@@ -900,6 +919,7 @@ static bool mips64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, c
     pir_obj_set_sym_size(ctx->obj, fn_sym, cur_pos(ctx) - fn_start);
 
     free(blk_off);
+    free(blk_sym);
     free(ctx->jt_syms);
     ctx->jt_syms   = NULL;
     ctx->jt_count  = 0u;

@@ -1273,6 +1273,10 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
 
                 PirType bptr_ty = base_ptr_tys[bi];
                 PirType vty = pir_type_vec(vec_type_for_scalar_lane(orig.ty.u.scalar, vf));
+                /* Scalar align == 0 means scalar natural alignment (elem_bytes), never 16-byte
+                 * vector alignment; scalar align > elem_bytes also cannot hold across adjacent
+                 * unit-stride elements without runtime peeling, so clamp to elem_bytes. */
+                uint32_t vec_align = (orig.align > 0u && orig.align < elem_bytes) ? orig.align : elem_bytes;
                 for (uint32_t u = 0u; u < unroll; ++u) {
                     PirValueId mem_ptr = base_ptrs[bi];
                     if (u > 0u) {
@@ -1290,7 +1294,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                     if (orig.op == PIR_OP_LOAD) {
                         PirValueId rv = pir_fn_new_val(mod, fn, "vld", vty, vbody_bid, PIR_INVALID_ID, 0u);
                         PirInst ld = pir_make_inst(PIR_OP_LOAD, vty, orig.src_line, orig.loc_idx);
-                        ld.align = orig.align;
+                        ld.align = vec_align;
                         ld.operands = pir_alloc_ops(mod, 1u);
                         ld.operands[0] = pir_op_val(mem_ptr, bptr_ty);
                         ld.operand_count = 1u;
@@ -1309,7 +1313,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                             vsv = get_or_emit_splat(mod, fn, vpre_bid, splats, &nsplats, 32u, sv, vty, sline);
                         }
                         PirInst st = pir_make_inst(PIR_OP_STORE, vty, orig.src_line, orig.loc_idx);
-                        st.align = orig.align;
+                        st.align = vec_align;
                         st.operands = pir_alloc_ops(mod, 2u);
                         st.operands[0] = pir_op_val(vsv, vty);
                         st.operands[1] = pir_op_val(mem_ptr, bptr_ty);

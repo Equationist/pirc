@@ -1340,25 +1340,32 @@ gen_expr_literal_into(struct fn_ctx *fc, const struct expression *expr, const ch
 		return;
 	}
 	case STORAGE_SLICE: {
-		if (lit->slice.len == 0) {
+		if (lit->slice.array == NULL) {
 			emit_store_slice(fc, dst_ptr, "null", "0", "0");
 			return;
 		}
-		/* Materialize backing array into a stack slot or global data */
+		/* Materialize backing array into a stack slot */
 		uint64_t esz = d->slice.members->size;
-		uint64_t cap = lit->slice.cap ? lit->slice.cap : lit->slice.len;
-		char arr_slot[96];
-		new_tmp(fc, arr_slot);
-		pir_buf_printf(&fc->entry_allocs, "    %s = alloca.ptr %" PRIu64 ", align %u\n",
-			arr_slot, cap * esz, (unsigned)hare_type_align(d->slice.members));
-		uint64_t i = 0;
-		for (const struct array_literal *c = lit->slice.array; c; c = c->next, ++i) {
-			char ep[96];
-			emit_ptr_add_const(fc, arr_slot, i * esz, ep);
-			gen_expr_into(fc, c->value, ep);
+		uint64_t n = 0;
+		for (const struct array_literal *c = lit->slice.array; c; c = c->next) {
+			++n;
 		}
 		char data_ptr[96];
-		emit_ptr_add_const(fc, arr_slot, lit->slice.start * esz, data_ptr);
+		if (n > 0 && esz > 0) {
+			char arr_slot[96];
+			new_tmp(fc, arr_slot);
+			pir_buf_printf(&fc->entry_allocs, "    %s = alloca.ptr %" PRIu64 ", align %u\n",
+				arr_slot, n * esz, (unsigned)hare_type_align(d->slice.members));
+			uint64_t i = 0;
+			for (const struct array_literal *c = lit->slice.array; c; c = c->next, ++i) {
+				char ep[96];
+				emit_ptr_add_const(fc, arr_slot, i * esz, ep);
+				gen_expr_into(fc, c->value, ep);
+			}
+			emit_ptr_add_const(fc, arr_slot, lit->slice.start * esz, data_ptr);
+		} else {
+			snprintf(data_ptr, sizeof(data_ptr), "null");
+		}
 		char lbuf[32], cbuf[32];
 		snprintf(lbuf, sizeof(lbuf), "%zu", lit->slice.len);
 		snprintf(cbuf, sizeof(cbuf), "%zu", lit->slice.cap);
@@ -1969,12 +1976,20 @@ gen_expr_append_insert_into(struct fn_ctx *fc, const struct expression *expr, co
 		struct pir_val lv = gen_expr(fc, expr->append.length);
 		if (fc->terminated) return;
 		coerce_int(fc, lv.text, hare_scalar_vkind(lv.type), PK_I64, false, applen);
+		if (valtype->storage == STORAGE_ARRAY && valtype->array.length > 0) {
+			char ok_len[96];
+			new_tmp(fc, ok_len);
+			pir_buf_printf(&fc->body, "    %s = cmp_ge_u.i64 %s, %" PRIu64 "\n",
+				ok_len, applen, valtype->array.length);
+			emit_fixed_check(fc, expr->loc, ABORT_CAP_TOO_SMALL, ok_len);
+		}
 	} else if (!expr->append.is_multi) {
 		snprintf(applen, sizeof(applen), "1");
 	}
 
 	struct pir_val val = PV_VOID;
-	if (!expr->append.is_multi || valtype->storage != STORAGE_ARRAY) {
+	if (expr->append.length == NULL &&
+	    (!expr->append.is_multi || valtype->storage != STORAGE_ARRAY)) {
 		val = gen_expr(fc, expr->append.value);
 		if (fc->terminated) return;
 	}
@@ -2379,6 +2394,9 @@ gen_expr_call(struct fn_ctx *fc, const struct expression *expr)
 					coerce_int(fc, av.text, ak, PK_I32,
 						type_is_signed(NULL, at), promoted);
 					pir_buf_puts(&args_buf, promoted);
+					if (promoted[0] != '%') {
+						pir_buf_puts(&args_buf, ": i32");
+					}
 				} else if (ak == PK_F32) {
 					char promoted[96];
 					new_tmp(fc, promoted);
@@ -2387,7 +2405,7 @@ gen_expr_call(struct fn_ctx *fc, const struct expression *expr)
 					pir_buf_puts(&args_buf, promoted);
 				} else {
 					pir_buf_puts(&args_buf, av.text);
-					if (av.is_imm) {
+					if (av.is_imm && pir_vkind_is_int(ak)) {
 						pir_buf_printf(&args_buf, ": %s", pir_vkind_str(ak));
 					}
 				}
@@ -2858,27 +2876,35 @@ gen_expr_for_into(struct fn_ctx *fc, const struct expression *expr, const char *
 		const struct type *vtype = NULL;
 		if (binding->unpack) {
 			vtype = (hare_canon_type(it->tagged.types[0])->storage == STORAGE_TUPLE)
-			        ? hare_canon_type(it->tagged.types[0])
-			        : hare_canon_type(it->tagged.types[1]);
+			        ? it->tagged.types[0]
+			        : it->tagged.types[1];
 		} else if (binding->object) {
 			vtype = binding->object->type;
 		}
 		char payload_ptr[96];
-		if (vtype && hare_canon_type(vtype)->storage != STORAGE_TAGGED) {
+		if (vtype && tagged_select_subtype(NULL, iv.type, vtype, false) != NULL) {
 			uint64_t off = hare_nested_tagged_offset(iv.type, vtype);
 			emit_ptr_add_const(fc, iv.text, off, payload_ptr);
 		} else {
 			snprintf(payload_ptr, sizeof(payload_ptr), "%s", iv.text);
 		}
 		if (binding->unpack) {
+			if (vtype && !hare_type_is_zst(vtype)) {
+				alloc_slot(fc, vtype, cur_obj_slot);
+				pir_buf_printf(&fc->body, "    memcpy %s, %s, %" PRIu64 ", align 1\n",
+					cur_obj_slot, payload_ptr, hare_canon_type(vtype)->size);
+			}
 			for (const struct binding_unpack *u = binding->unpack; u; u = u->next) {
 				if (!u->object || hare_type_is_zst(u->object->type)) continue;
 				char up[96];
-				emit_ptr_add_const(fc, payload_ptr, u->offset, up);
+				emit_ptr_add_const(fc, cur_obj_slot, u->offset, up);
 				bind_local(fc, u->object, u->object->type, up);
 			}
 		} else if (binding->object && !hare_type_is_zst(binding->object->type)) {
-			bind_local(fc, binding->object, binding->object->type, payload_ptr);
+			alloc_slot(fc, binding->object->type, cur_obj_slot);
+			struct pir_val ev = emit_load(fc, binding->object->type, payload_ptr);
+			emit_store(fc, binding->object->type, cur_obj_slot, ev);
+			bind_local(fc, binding->object, binding->object->type, cur_obj_slot);
 		}
 	} else {
 		/* FOR_ACCUMULATOR */
@@ -3399,6 +3425,17 @@ gen_expr(struct fn_ctx *fc, const struct expression *expr)
 /* ---- Global static data emission ---- */
 
 static void
+emit_data_pad(struct pir_buf *b, uint64_t *cursor, uint64_t target, bool *first)
+{
+	if (target > *cursor) {
+		if (!*first) pir_buf_puts(b, ", ");
+		pir_buf_printf(b, "zeroinit %" PRIu64, target - *cursor);
+		*first = false;
+		*cursor = target;
+	}
+}
+
+static void
 emit_data_items(struct mod_ctx *m, struct pir_buf *b,
                 const struct expression *expr, bool *first)
 {
@@ -3536,7 +3573,7 @@ emit_data_items(struct mod_ctx *m, struct pir_buf *b,
 	}
 	case STORAGE_SLICE: {
 		if (!*first) pir_buf_puts(b, ", ");
-		if (lit->slice.len > 0) {
+		if (lit->slice.array != NULL) {
 			char sname[64];
 			snprintf(sname, sizeof(sname), "__hsl_g_%d", m->data_id++);
 			struct pir_buf sb;
@@ -3568,43 +3605,25 @@ emit_data_items(struct mod_ctx *m, struct pir_buf *b,
 	case STORAGE_STRUCT: {
 		uint64_t cursor = 0;
 		for (const struct struct_literal *f = lit->_struct; f; f = f->next) {
-			if (f->field->offset > cursor) {
-				if (!*first) pir_buf_puts(b, ", ");
-				pir_buf_printf(b, "zeroinit %" PRIu64, f->field->offset - cursor);
-				*first = false;
-				cursor = f->field->offset;
-			}
+			emit_data_pad(b, &cursor, f->field->offset, first);
 			if (f->field->type->size > 0) {
 				emit_data_items(m, b, f->value, first);
 				cursor = f->field->offset + f->field->type->size;
 			}
 		}
-		if (cursor < d->size) {
-			if (!*first) pir_buf_puts(b, ", ");
-			pir_buf_printf(b, "zeroinit %" PRIu64, d->size - cursor);
-			*first = false;
-		}
+		emit_data_pad(b, &cursor, d->size, first);
 		return;
 	}
 	case STORAGE_TUPLE: {
 		uint64_t cursor = 0;
 		for (const struct tuple_literal *tp = lit->tuple; tp; tp = tp->next) {
-			if (tp->field->offset > cursor) {
-				if (!*first) pir_buf_puts(b, ", ");
-				pir_buf_printf(b, "zeroinit %" PRIu64, tp->field->offset - cursor);
-				*first = false;
-				cursor = tp->field->offset;
-			}
+			emit_data_pad(b, &cursor, tp->field->offset, first);
 			if (tp->field->type->size > 0) {
 				emit_data_items(m, b, tp->value, first);
 				cursor = tp->field->offset + tp->field->type->size;
 			}
 		}
-		if (cursor < d->size) {
-			if (!*first) pir_buf_puts(b, ", ");
-			pir_buf_printf(b, "zeroinit %" PRIu64, d->size - cursor);
-			*first = false;
-		}
+		emit_data_pad(b, &cursor, d->size, first);
 		return;
 	}
 	case STORAGE_TAGGED: {
@@ -3612,18 +3631,12 @@ emit_data_items(struct mod_ctx *m, struct pir_buf *b,
 		pir_buf_printf(b, "i32 %" PRIu32, lit->tagged.tag->id);
 		*first = false;
 		uint64_t offs = 4;
-		uint64_t moff = hare_tagged_memb_offset(lit->tagged.tag);
-		if (moff > offs) {
-			pir_buf_printf(b, ", zeroinit %" PRIu64, moff - offs);
-			offs = moff;
-		}
+		emit_data_pad(b, &offs, hare_tagged_memb_offset(lit->tagged.tag), first);
 		if (lit->tagged.tag->size > 0) {
 			emit_data_items(m, b, lit->tagged.value, first);
 			offs += lit->tagged.tag->size;
 		}
-		if (offs < d->size) {
-			pir_buf_printf(b, ", zeroinit %" PRIu64, d->size - offs);
-		}
+		emit_data_pad(b, &offs, d->size, first);
 		return;
 	}
 	case STORAGE_VOID:

@@ -11,6 +11,7 @@
 #include "backend/backend.h"
 #include "obj/obj.h"
 
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,7 +28,6 @@
 typedef enum {
     RV64_FIX_B12 = 0,
     RV64_FIX_J20,
-    RV64_FIX_JT_ENTRY_ABS64,
     RV64_FIX_JT_ENTRY_REL32,
 } Rv64FixKind;
 
@@ -117,30 +117,40 @@ static uint32_t rv_r4(uint32_t rs3, uint32_t fmt, uint32_t rs2, uint32_t rs1,
          | (rm << 12u) | (rd << 7u) | op;
 }
 
+static int64_t asr64(uint64_t u, uint32_t shift) {
+    uint64_t r = u >> shift;
+    if ((u & (UINT64_C(1) << 63u)) != 0u) {
+        r |= (~UINT64_C(0) << (64u - shift));
+    }
+    return (int64_t)r;
+}
+
 static void enc_li64(Rv64EncCtx *ctx, uint32_t rd, int64_t val) {
     if (val >= -2048 && val <= 2047) {
         emit32(ctx, rv_i((int32_t)val, 0u, 0u, rd, 0x13u)); /* addi rd, x0, imm */
         return;
     }
     if (val >= INT32_MIN && val <= INT32_MAX) {
-        int32_t lo = (int32_t)(val & 0xFFFu);
+        int32_t lo = (int32_t)((uint64_t)val & 0xFFFu);
         if (lo >= 2048) lo -= 4096;
-        int64_t hi = val - (int64_t)lo;
-        uint32_t hi20 = (uint32_t)((uint64_t)hi >> 12u) & 0xFFFFFu;
+        uint64_t hi_u = (uint64_t)val - (uint64_t)(int64_t)lo;
+        uint32_t hi20 = (uint32_t)(hi_u >> 12u) & 0xFFFFFu;
         emit32(ctx, rv_u(hi20, rd, 0x37u)); /* lui rd, hi20 */
         if (lo != 0) emit32(ctx, rv_i(lo, rd, 0u, rd, 0x1Bu)); /* addiw rd, rd, lo */
         return;
     }
-    /* General 64-bit constant: split low 12 bits, recurse on upper bits, shift left! */
-    int32_t lo = (int32_t)(val & 0xFFFu);
+    /* General 64-bit constant: split low 12 bits, recurse on upper bits, shift left.
+     * Compute subtraction in unsigned arithmetic to avoid signed overflow UB for
+     * values in [INT64_MAX - 2047, INT64_MAX]. */
+    int32_t lo = (int32_t)((uint64_t)val & 0xFFFu);
     if (lo >= 2048) lo -= 4096;
-    int64_t hi = (val - (int64_t)lo) >> 12;
-    /* Factor out extra trailing zeros from hi to minimize shifts */
+    uint64_t hi_u = (uint64_t)val - (uint64_t)(int64_t)lo;
+    /* Factor out extra trailing zeros from hi_u to minimize shifts */
     uint32_t sh = 12u;
-    while ((hi & 1) == 0 && sh < 63u) {
-        hi >>= 1;
+    while (sh < 63u && ((hi_u >> sh) & 1u) == 0u) {
         sh++;
     }
+    int64_t hi = asr64(hi_u, sh);
     enc_li64(ctx, rd, hi);
     emit32(ctx, rv_i((int32_t)sh, rd, 1u, rd, 0x13u)); /* slli rd, rd, sh */
     if (lo != 0) {
@@ -471,8 +481,8 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             switch ((PirMemOrder)ins->aux_id) {
                 case PIR_ORDER_ACQUIRE: emit32(ctx, 0x0230000Fu); break;
                 case PIR_ORDER_RELEASE: emit32(ctx, 0x0310000Fu); break;
-                case PIR_ORDER_RELAXED: break;
                 case PIR_ORDER_NONE:
+                case PIR_ORDER_RELAXED: break;
                 case PIR_ORDER_ACQ_REL:
                 case PIR_ORDER_SEQ_CST: emit32(ctx, 0x0330000Fu); break;
             }
@@ -632,12 +642,14 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
 
         case MI_RV32_SWITCH_TBL: {
-            uint32_t idx = rnum(ins->ops[0].u.preg);
+            MPReg idx_reg = ins->ops[0].u.preg;
+            uint32_t idx  = rnum(idx_reg);
             uint32_t jtid = ins->ops[1].u.jtable_id;
             const MJTable *jt = &mf->jtables.data[jtid];
             uint32_t def_b = redir_blk(ctx, jt->default_blk);
-            uint32_t t0 = rnum(RV32_SCRATCH_GP0);
-            uint32_t t1 = rnum(RV32_SCRATCH_GP1);
+            /* Avoid RV32_SCRATCH_GP0 (t4), which regalloc uses to reload a spilled switch index. */
+            uint32_t t0 = rnum((idx_reg == RV32_SCRATCH_GP1) ? RV32_SCRATCH_GP0 : RV32_SCRATCH_GP1);
+            uint32_t t1 = rnum((idx_reg == RV32_SCRATCH_GP2) ? RV32_SCRATCH_GP0 : RV32_SCRATCH_GP2);
             enc_li64(ctx, t0, (int64_t)jt->num_entries);
             enc_bcc_block(ctx, idx, t0, MCOND_CS, def_b);
 
@@ -704,6 +716,37 @@ static bool rv64_obj_emit_header(PirCodeEmitter *em, const PirModule *mod, const
     return true;
 }
 
+static uint32_t rv64_max_inst_words(const MInst *ins) {
+    switch ((unsigned)ins->op) {
+        case MI_NOP:
+            return 0u;
+        case MI_RV32_ATOMIC_RMW:
+        case MI_RV32_ATOMIC_CAS:
+            return 32u;
+        case MI_RV32_SWITCH_TBL:
+            return 12u;
+        case MI_RV32_LI: {
+            int64_t v = ins->ops[1].u.imm;
+            if (v >= -2048 && v <= 2047) return 1u;
+            if (v >= INT32_MIN && v <= INT32_MAX) return 2u;
+            return 8u;
+        }
+        case MI_RV32_SYM_ADDR: {
+            int64_t off = ins->ops[1].u.sym.offset;
+            if (off == 0) return 2u;
+            if (off >= -2048 && off <= 2047) return 3u;
+            return 11u;
+        }
+        case MI_RV32_TLS_ADDR:
+        case MI_RV32_CALL:
+            return 3u;
+        case MI_RV32_BCC:
+            return 2u;
+        default:
+            return 1u;
+    }
+}
+
 static bool rv64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     (void)mod;
     Rv64EncCtx *ctx = (Rv64EncCtx *)em->ctx;
@@ -717,15 +760,11 @@ static bool rv64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
     ctx->cur_fn_idx = mf->fn_index;
     ctx->fix_len    = 0u;
 
-    uint32_t total_words = 0u;
+    uint64_t total_words = 0u;
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            MOpcode op = blk->insts.data[j].op;
-            if (op == MI_RV32_ATOMIC_RMW || op == MI_RV32_ATOMIC_CAS) total_words += 32u;
-            else if (op == MI_RV32_SWITCH_TBL) total_words += 12u;
-            else if (op == MI_RV32_LI) total_words += 6u;
-            else total_words += 3u;
+            total_words += rv64_max_inst_words(&blk->insts.data[j]);
         }
     }
     ctx->need_branch_relax = (total_words > 900u);
@@ -737,55 +776,136 @@ static bool rv64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
 
     pir_obj_sec_align(ctx->obj, ctx->cur_sec, 4u);
     uint64_t fn_start = cur_pos(ctx);
-    uint32_t fn_sym   = pir_obj_define_sym(ctx->obj, fn->name, false, ctx->cur_sec,
-                                           fn_start, 0u, rv64_bind(fn->linkage), PIR_SYM_FUNC);
+    uint32_t cur_sec_reloc_snap = ctx->obj->secs[ctx->cur_sec].reloc_len;
+    uint32_t ro_sec_snap = UINT32_MAX;
+    uint64_t ro_len_snap = 0u;
+    uint32_t ro_reloc_snap = 0u;
+    for (uint32_t si = 0u; si < ctx->obj->sec_len; ++si) {
+        if (ctx->obj->secs[si].kind == PIR_SEC_RODATA) {
+            ro_sec_snap   = si;
+            ro_len_snap   = ctx->obj->secs[si].len;
+            ro_reloc_snap = ctx->obj->secs[si].reloc_len;
+            break;
+        }
+    }
+    uint32_t local_seq_snap = ctx->local_seq;
+
+    uint32_t fn_sym = pir_obj_define_sym(ctx->obj, fn->name, false, ctx->cur_sec,
+                                         fn_start, 0u, rv64_bind(fn->linkage), PIR_SYM_FUNC);
+    /* Private non-preemptible local anchor for cross-section .rodata jump-table relocs. */
+    uint32_t fn_anchor_sym = fn_sym;
+    if (mf->jtables.len > 0u) {
+        char anchor_name[64];
+        snprintf(anchor_name, sizeof(anchor_name), ".Lfn_base_%u", mf->fn_index);
+        fn_anchor_sym = pir_obj_define_sym(ctx->obj, anchor_name, true, ctx->cur_sec,
+                                           fn_start, 0u, PIR_SYM_LOCAL, PIR_SYM_NOTYPE);
+    }
 
     uint64_t *blk_off = (uint64_t *)calloc(mf->blocks.len + 1u, sizeof(uint64_t));
     if (!blk_off) abort();
 
     bool ok = true;
-    for (uint32_t b = 0u; b < mf->blocks.len && ok; ++b) {
-        if (blk_skip && blk_skip[b]) continue;
-        blk_off[b] = cur_pos(ctx);
-        uint32_t next_live = UINT32_MAX;
-        for (uint32_t nb = b + 1u; nb < mf->blocks.len; ++nb) {
-            if (!blk_skip || !blk_skip[nb]) { next_live = nb; break; }
-        }
-        const MBlock *blk = &mf->blocks.data[b];
-        for (uint32_t j = 0u; j < blk->insts.len && ok; ++j) {
-            const MInst *ins = &blk->insts.data[j];
-            if (ins->op == MI_RV32_J && redir_blk(ctx, ins->ops[0].u.block_id) == next_live) {
-                continue;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (attempt > 0) {
+            ctx->obj->secs[ctx->cur_sec].len       = fn_start;
+            ctx->obj->secs[ctx->cur_sec].reloc_len = cur_sec_reloc_snap;
+            if (ro_sec_snap != UINT32_MAX) {
+                ctx->obj->secs[ro_sec_snap].len       = ro_len_snap;
+                ctx->obj->secs[ro_sec_snap].reloc_len = ro_reloc_snap;
+            } else {
+                for (uint32_t si = 0u; si < ctx->obj->sec_len; ++si) {
+                    if (ctx->obj->secs[si].kind == PIR_SEC_RODATA) {
+                        ctx->obj->secs[si].len       = 0u;
+                        ctx->obj->secs[si].reloc_len = 0u;
+                        break;
+                    }
+                }
             }
-            ok = encode_inst(ctx, mf, ins);
+            ctx->local_seq         = local_seq_snap;
+            ctx->need_branch_relax = true;
         }
-    }
+        ctx->fix_len = 0u;
+        ok = true;
 
-    /* Resolve intra-function branch fixups and .rodata jump-table relocations */
-    for (uint32_t fi = 0u; fi < ctx->fix_len && ok; ++fi) {
-        const Rv64Fixup *fx = &ctx->fixups[fi];
-        uint64_t dst = blk_off[fx->target_b];
-        if (fx->kind == RV64_FIX_B12) {
-            int32_t delta = (int32_t)((int64_t)dst - (int64_t)fx->pos);
-            const uint8_t *p = ctx->obj->secs[fx->sec_idx].data + fx->pos;
-            uint32_t orig = (uint32_t)p[0] | ((uint32_t)p[1] << 8u)
-                          | ((uint32_t)p[2] << 16u) | ((uint32_t)p[3] << 24u);
-            uint32_t rs2 = (orig >> 20u) & 31u;
-            uint32_t rs1 = (orig >> 15u) & 31u;
-            uint32_t f3  = (orig >> 12u) & 7u;
-            pir_obj_patch_u32_le(ctx->obj, fx->sec_idx, fx->pos, rv_b(delta, rs2, rs1, f3));
-        } else if (fx->kind == RV64_FIX_J20) {
-            int32_t delta = (int32_t)((int64_t)dst - (int64_t)fx->pos);
-            pir_obj_patch_u32_le(ctx->obj, fx->sec_idx, fx->pos, rv_j(delta, 0u));
-        } else if (fx->kind == RV64_FIX_JT_ENTRY_REL32) {
-            /* Emit cross-section REL32: (fn_sym + (dst - fn_start)) - jt_sym */
-            int64_t add = (int64_t)(dst - fn_start);
-            pir_obj_add_reloc_sub(ctx->obj, fx->sec_idx, fx->pos, fn_sym, fx->jt_sym, PIR_REL_REL32, add);
+        for (uint32_t b = 0u; b < mf->blocks.len && ok; ++b) {
+            if (blk_skip && blk_skip[b]) continue;
+            blk_off[b] = cur_pos(ctx);
+            uint32_t next_live = UINT32_MAX;
+            for (uint32_t nb = b + 1u; nb < mf->blocks.len; ++nb) {
+                if (!blk_skip || !blk_skip[nb]) { next_live = nb; break; }
+            }
+            const MBlock *blk = &mf->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len && ok; ++j) {
+                const MInst *ins = &blk->insts.data[j];
+                if (j + 1u == blk->insts.len && ins->op == MI_RV32_J &&
+                    redir_blk(ctx, ins->ops[0].u.block_id) == next_live) {
+                    continue;
+                }
+                ok = encode_inst(ctx, mf, ins);
+            }
         }
+
+        /* Resolve intra-function branch fixups and .rodata jump-table relocations */
+        bool need_retry = false;
+        for (uint32_t fi = 0u; fi < ctx->fix_len && ok; ++fi) {
+            const Rv64Fixup *fx = &ctx->fixups[fi];
+            uint64_t dst = blk_off[fx->target_b];
+            switch (fx->kind) {
+                case RV64_FIX_B12: {
+                    int64_t delta64 = (int64_t)dst - (int64_t)fx->pos;
+                    if ((delta64 & 1) != 0 || delta64 < -4096 || delta64 > 4094) {
+                        if (!ctx->need_branch_relax && attempt == 0) {
+                            need_retry = true;
+                            break;
+                        }
+                        fprintf(stderr,
+                                "error: rv64 branch fixup out of range (%" PRId64 ") in '%s'\n",
+                                delta64, fn->name);
+                        ok = false;
+                        break;
+                    }
+                    const uint8_t *p = ctx->obj->secs[fx->sec_idx].data + fx->pos;
+                    uint32_t orig = (uint32_t)p[0] | ((uint32_t)p[1] << 8u)
+                                  | ((uint32_t)p[2] << 16u) | ((uint32_t)p[3] << 24u);
+                    uint32_t rs2 = (orig >> 20u) & 31u;
+                    uint32_t rs1 = (orig >> 15u) & 31u;
+                    uint32_t f3  = (orig >> 12u) & 7u;
+                    pir_obj_patch_u32_le(ctx->obj, fx->sec_idx, fx->pos,
+                                         rv_b((int32_t)delta64, rs2, rs1, f3));
+                    break;
+                }
+                case RV64_FIX_J20: {
+                    int64_t delta64 = (int64_t)dst - (int64_t)fx->pos;
+                    if ((delta64 & 1) != 0 || delta64 < -1048576 || delta64 > 1048574) {
+                        fprintf(stderr,
+                                "error: rv64 jump fixup out of range (%" PRId64 ") in '%s'\n",
+                                delta64, fn->name);
+                        ok = false;
+                        break;
+                    }
+                    pir_obj_patch_u32_le(ctx->obj, fx->sec_idx, fx->pos,
+                                         rv_j((int32_t)delta64, 0u));
+                    break;
+                }
+                case RV64_FIX_JT_ENTRY_REL32: {
+                    /* Emit cross-section REL32: (fn_anchor_sym + (dst - fn_start)) - jt_sym */
+                    int64_t add = (int64_t)(dst - fn_start);
+                    pir_obj_add_reloc_sub(ctx->obj, fx->sec_idx, fx->pos,
+                                          fn_anchor_sym, fx->jt_sym, PIR_REL_REL32, add);
+                    break;
+                }
+            }
+            if (need_retry) break;
+        }
+        if (!need_retry) break;
     }
 
     pir_obj_set_sym_size(ctx->obj, fn_sym, cur_pos(ctx) - fn_start);
 
+    free(ctx->fixups);
+    ctx->fixups    = NULL;
+    ctx->fix_len   = 0u;
+    ctx->fix_cap   = 0u;
     free(blk_off);
     ctx->blk_redir = NULL;
     free(blk_redir);

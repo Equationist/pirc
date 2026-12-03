@@ -270,7 +270,11 @@ static uint64_t t2_inst_max_bytes(const MFunc *mf, const MInst *mi) {
         }
         case MI_T2_BC:
             return (mi->aux_id != 0u) ? 16u : 8u;
-        case MI_T2_SYM_ADDR:
+        case MI_T2_SYM_ADDR: {
+            if (mi->ops[1].u.sym.is_tls) return 36u;
+            int64_t off = mi->ops[1].u.sym.offset;
+            return (off >= -32768 && off <= 32767) ? 8u : 20u;
+        }
         case MI_T2_BR_Z: case MI_T2_BR_NZ: case MI_T2_CALL_IND:
         case MI_T2_FCVT_I2F: case MI_T2_FCVT_F2I: case MI_T2_ATOMIC_LD:
             return 8u;
@@ -295,10 +299,12 @@ static uint64_t t2_inst_max_bytes(const MFunc *mf, const MInst *mi) {
         }
         case MI_T2_ANDI: case MI_T2_ORI: case MI_T2_XORI: {
             uint32_t imm = (uint32_t)mi->ops[2].u.imm;
-            if (t2_is_mod_imm(imm) || t2_is_mod_imm(~imm)) return 4u;
+            if (t2_is_mod_imm(imm)) return 4u;
+            if (mi->op != MI_T2_XORI && t2_is_mod_imm(~imm)) return 4u;
+            if (mi->op == MI_T2_XORI && imm == 0xFFFFFFFFu) return 4u;
             if (mi->op == MI_T2_ANDI && (imm == 0xFFu || imm == 0xFFFFu ||
                 (imm > 0u && imm != 0xFFFFFFFFu && (imm & (imm + 1u)) == 0u))) return 4u;
-            return 12u;
+            return t2_is_mod_imm(~imm) ? 8u : 12u;
         }
         case MI_T2_BCI: {
             uint32_t imm = (uint32_t)mi->ops[1].u.imm;
@@ -481,16 +487,21 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 if (off != 0) emit_add_imm32(out, rd, rd, off);
                 return;
             }
+            /* ELF32 SHT_REL R_ARM_THM_MOVW_ABS_NC / R_ARM_THM_MOVT_ABS take a signed 16-bit
+             * implicit addend in imm16. Split offsets outside [-32768, 32767]. */
+            int64_t inline_off = (off >= -32768 && off <= 32767) ? off : 0;
+            int64_t rem_off    = (off >= -32768 && off <= 32767) ? 0 : off;
             fprintf(out, "\tmovw %s, :lower16:", d);
             pir_asm_emit_sym(out, target, sname, NULL, pir_asm_arm32_needs_sym_quote);
-            if (off > 0) fprintf(out, "+%" PRId64, off);
-            else if (off < 0) fprintf(out, "%" PRId64, off);
+            if (inline_off > 0) fprintf(out, "+%" PRId64, inline_off);
+            else if (inline_off < 0) fprintf(out, "%" PRId64, inline_off);
             fputc('\n', out);
             fprintf(out, "\tmovt %s, :upper16:", d);
             pir_asm_emit_sym(out, target, sname, NULL, pir_asm_arm32_needs_sym_quote);
-            if (off > 0) fprintf(out, "+%" PRId64, off);
-            else if (off < 0) fprintf(out, "%" PRId64, off);
+            if (inline_off > 0) fprintf(out, "+%" PRId64, inline_off);
+            else if (inline_off < 0) fprintf(out, "%" PRId64, inline_off);
             fputc('\n', out);
+            if (rem_off != 0) emit_add_imm32(out, rd, rd, rem_off);
             return;
         }
 

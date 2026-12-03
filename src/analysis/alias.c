@@ -57,6 +57,7 @@ PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr
     PirPtrInfo info;
     memset(&info, 0, sizeof(info));
     info.kind         = PIR_PTR_UNKNOWN;
+    info.obj_id       = PIR_INVALID_ID;
     info.has_offset   = true;
     info.offset       = 0;
     info.stride       = 0u;
@@ -70,6 +71,8 @@ PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr
                 return info;
             }
             info.kind         = PIR_PTR_GLOBAL;
+            info.obj_id       = (!op.u.sym.is_func && op.u.sym.id != PIR_INVALID_ID)
+                                ? op.u.sym.id : PIR_INVALID_ID;
             info.global_name  = op.u.sym.name;
             info.all_inbounds = all_inbounds;
             int64_t so = (ptr_bytes == 2u)
@@ -130,6 +133,13 @@ PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr
             op = ins->operands[0];
             continue;
         }
+        if (ins->op == PIR_OP_BITCAST && ins->operand_count >= 1u &&
+            ins->ty.kind == PIR_TYPE_SCALAR && ins->ty.u.scalar == PIR_SCALAR_PTR &&
+            ins->operands[0].type.kind == PIR_TYPE_SCALAR &&
+            ins->operands[0].type.u.scalar == PIR_SCALAR_PTR) {
+            op = ins->operands[0];
+            continue;
+        }
         if (ins->op == PIR_OP_PTR_ADD && ins->operand_count >= 2u) {
             if ((ins->flags & PIR_FLAG_INBOUNDS) == 0u) {
                 all_inbounds = false;
@@ -165,18 +175,56 @@ PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr
     return info;
 }
 
-static bool same_base(const PirPtrInfo *a, const PirPtrInfo *b) {
+static uint32_t alias_resolve_global_id(const PirModule *mod, const PirPtrInfo *pi,
+                                        const char **canon_name_out) {
+    const char *canon = pir_mod_resolve_alias_name(mod, pi->global_name);
+    if (canon_name_out) *canon_name_out = canon;
+    if (!mod || !canon) return PIR_INVALID_ID;
+    if (pi->obj_id < mod->globals.len) {
+        const PirGlobal *g = &mod->globals.data[pi->obj_id];
+        if (g->name && strcmp(g->name, canon) == 0) {
+            return pi->obj_id;
+        }
+    }
+    uint32_t fallback = PIR_INVALID_ID;
+    for (uint32_t i = 0u; i < mod->globals.len; ++i) {
+        const PirGlobal *g = &mod->globals.data[i];
+        if (g->name && strcmp(g->name, canon) == 0) {
+            if (g->linkage != PIR_LINK_EXTERN) return i;
+            if (fallback == PIR_INVALID_ID) fallback = i;
+        }
+    }
+    return fallback;
+}
+
+static bool same_base(const PirModule *mod, const PirPtrInfo *a, const PirPtrInfo *b,
+                      uint32_t *ga_out, uint32_t *gb_out) {
+    *ga_out = PIR_INVALID_ID;
+    *gb_out = PIR_INVALID_ID;
     if (a->kind == PIR_PTR_UNKNOWN || a->kind != b->kind) return false;
     if (a->kind == PIR_PTR_GLOBAL) {
+        if (mod) {
+            const char *ca = NULL;
+            const char *cb = NULL;
+            uint32_t ga = alias_resolve_global_id(mod, a, &ca);
+            uint32_t gb = alias_resolve_global_id(mod, b, &cb);
+            *ga_out = ga;
+            *gb_out = gb;
+            if (ga != PIR_INVALID_ID && gb != PIR_INVALID_ID) return ga == gb;
+            return ca && cb && strcmp(ca, cb) == 0;
+        }
+        if (a->obj_id != PIR_INVALID_ID && b->obj_id != PIR_INVALID_ID) {
+            return a->obj_id == b->obj_id;
+        }
         return a->global_name && b->global_name && strcmp(a->global_name, b->global_name) == 0;
     }
     return a->obj_id == b->obj_id;
 }
 
-PirAliasResult pir_alias_query(const PirFunction *fn,
-                               PirOperand p1, uint32_t sz1,
-                               PirOperand p2, uint32_t sz2,
-                               uint8_t ptr_bytes) {
+static PirAliasResult alias_query_impl(const PirModule *mod, const PirFunction *fn,
+                                       PirOperand p1, uint32_t sz1,
+                                       PirOperand p2, uint32_t sz2,
+                                       uint8_t ptr_bytes) {
     /* Exact same SSA value -> MUST alias if equal size. */
     if (p1.kind == PIR_OPER_VAL && p2.kind == PIR_OPER_VAL && p1.u.val == p2.u.val) {
         return (sz1 == sz2) ? PIR_ALIAS_MUST : PIR_ALIAS_MAY;
@@ -184,8 +232,10 @@ PirAliasResult pir_alias_query(const PirFunction *fn,
 
     PirPtrInfo a = pir_alias_decompose(fn, p1, ptr_bytes);
     PirPtrInfo b = pir_alias_decompose(fn, p2, ptr_bytes);
+    uint32_t ga_id = PIR_INVALID_ID;
+    uint32_t gb_id = PIR_INVALID_ID;
 
-    if (same_base(&a, &b)) {
+    if (same_base(mod, &a, &b, &ga_id, &gb_id)) {
         if (a.has_offset && b.has_offset) {
             if (ptr_bytes == 2u && (!a.all_inbounds || !b.all_inbounds)) {
                 uint16_t oa = (uint16_t)a.offset;
@@ -238,7 +288,17 @@ PirAliasResult pir_alias_query(const PirFunction *fn,
         (a.kind == PIR_PTR_GLOBAL && b.kind == PIR_PTR_ALLOCA)) return PIR_ALIAS_NO;
     if ((a.kind == PIR_PTR_ALLOCA && b.kind == PIR_PTR_PARAM) ||
         (a.kind == PIR_PTR_PARAM && b.kind == PIR_PTR_ALLOCA)) return PIR_ALIAS_NO;
-    if (a.kind == PIR_PTR_GLOBAL && b.kind == PIR_PTR_GLOBAL) return PIR_ALIAS_NO;
+    if (a.kind == PIR_PTR_GLOBAL && b.kind == PIR_PTR_GLOBAL) {
+        /* Distinct defined non-extern globals cannot alias; extern globals may alias
+         * via linker aliases across translation units, and without `mod` we must stay conservative. */
+        if (mod && ga_id < mod->globals.len && gb_id < mod->globals.len &&
+            ga_id != gb_id &&
+            mod->globals.data[ga_id].linkage != PIR_LINK_EXTERN &&
+            mod->globals.data[gb_id].linkage != PIR_LINK_EXTERN) {
+            return PIR_ALIAS_NO;
+        }
+        return PIR_ALIAS_MAY;
+    }
 
     /* noalias parameter cannot alias any other base object (alloca, global, other param). */
     if ((a.kind == PIR_PTR_PARAM_NOALIAS && b.kind != PIR_PTR_UNKNOWN) ||
@@ -247,4 +307,18 @@ PirAliasResult pir_alias_query(const PirFunction *fn,
     }
 
     return PIR_ALIAS_MAY;
+}
+
+PirAliasResult pir_alias_query(const PirFunction *fn,
+                               PirOperand p1, uint32_t sz1,
+                               PirOperand p2, uint32_t sz2,
+                               uint8_t ptr_bytes) {
+    return alias_query_impl(NULL, fn, p1, sz1, p2, sz2, ptr_bytes);
+}
+
+PirAliasResult pir_alias_query_mod(const PirModule *mod, const PirFunction *fn,
+                                   PirOperand p1, uint32_t sz1,
+                                   PirOperand p2, uint32_t sz2,
+                                   uint8_t ptr_bytes) {
+    return alias_query_impl(mod, fn, p1, sz1, p2, sz2, ptr_bytes);
 }

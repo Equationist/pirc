@@ -2608,18 +2608,11 @@ package body A95_CG_Stmt.Decls is
                               A95_CG_Expr.Arrays.Get_Array_Dim_Bounds (Ctx, IV, D, Firsts (D), Lasts (D));
                            end loop;
                            Emit_Array_Index_Compat_Check (Ctx, Obj_Type, TI, Firsts, Lasts, Is_Dyn => True);
-                           A95_CG_Expr.Arrays.Emit_Array_Byte_Size (Ctx, Firsts, Lasts, ND, ESz, Tot_El, Tot_B);
+                           A95_CG_Expr.Arrays.Emit_Array_Byte_Size
+                             (Ctx, Firsts, Lasts, ND, ESz, Tot_El, Tot_B,
+                              Is_Unsigned_64 => A95_CG_Expr.Arrays.Arr_Dim_Unsigned_Flags (Ctx, Obj_Type),
+                              Is_Bit_Packed  => TI.Is_Bit_Packed);
                            Bytes_R := Tot_B;
-                           if TI.Is_Bit_Packed then
-                              declare
-                                 P7 : constant String := Next_Reg (Ctx.E, "upk7");
-                                 PB : constant String := Next_Reg (Ctx.E, "upkb");
-                              begin
-                                 Emit_Inst (Ctx.E, P7 & " = add.i64 " & To_String (Tot_El) & ", 7");
-                                 Emit_Inst (Ctx.E, PB & " = shr.i64 " & P7 & ", 3");
-                                 Bytes_R := To_Unbounded_String (PB);
-                              end;
-                           end if;
                            Emit_Call_Or_Invoke (Ctx, "@__ada_alloc", To_String (Bytes_R), "ptr", Buf_Ptr);
                            if Type_Has_Controlled_Parts (Ctx, TI.Elem_Type) then
                               Emit_Dyn_Array_Elem_Init_Loop
@@ -2804,18 +2797,11 @@ package body A95_CG_Stmt.Decls is
                            end loop;
                            Emit_Array_Index_Compat_Check (Ctx, Obj_Type, TI, Firsts, Lasts, Is_Dyn => True);
                            Elab_Array_Comp_Subtype (Ctx, Obj_Type, Is_Global, Export_All, DN);
-                           A95_CG_Expr.Arrays.Emit_Array_Byte_Size (Ctx, Firsts, Lasts, ND, ESz, Tot_El, Tot_B);
+                           A95_CG_Expr.Arrays.Emit_Array_Byte_Size
+                             (Ctx, Firsts, Lasts, ND, ESz, Tot_El, Tot_B,
+                              Is_Unsigned_64 => A95_CG_Expr.Arrays.Arr_Dim_Unsigned_Flags (Ctx, Obj_Type),
+                              Is_Bit_Packed  => TI.Is_Bit_Packed);
                            Bytes_R := Tot_B;
-                           if TI.Is_Bit_Packed then
-                              declare
-                                 P7 : constant String := Next_Reg (Ctx.E, "dpk7");
-                                 PB : constant String := Next_Reg (Ctx.E, "dpkb");
-                              begin
-                                 Emit_Inst (Ctx.E, P7 & " = add.i64 " & To_String (Tot_El) & ", 7");
-                                 Emit_Inst (Ctx.E, PB & " = shr.i64 " & P7 & ", 3");
-                                 Bytes_R := To_Unbounded_String (PB);
-                              end;
-                           end if;
                            Emit_Call_Or_Invoke (Ctx, "@__ada_alloc", To_String (Bytes_R), "ptr", Buf_Ptr);
                            A95_CG_Expr.Arrays.Emit_Store_Arr_Desc
                              (Ctx, To_String (Desc), To_String (Buf_Ptr), Firsts, Lasts, ND);

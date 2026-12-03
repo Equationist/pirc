@@ -668,7 +668,7 @@ static bool ppc64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
             MOpcode op = blk->insts.data[j].op;
             if (op == MI_PPC_ATOMIC_CAS) total_words += 26u;
             else if (op == MI_PPC_ATOMIC_RMW) total_words += 24u;
-            else if (op == MI_PPC_SWITCH_TBL) total_words += 18u;
+            else if (op == MI_PPC_SWITCH_TBL) total_words += 22u;
             else total_words += 5u;
         }
     }
@@ -716,7 +716,8 @@ static bool ppc64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len && ok; ++j) {
             const MInst *ins = &blk->insts.data[j];
-            if (ins->op == MI_PPC_B && redir_blk(ctx, ins->ops[0].u.block_id) == next_live) {
+            if (ins->op == MI_PPC_B && j + 1u == blk->insts.len &&
+                redir_blk(ctx, ins->ops[0].u.block_id) == next_live) {
                 continue;
             }
             ok = encode_inst(ctx, mf, ins);
@@ -742,12 +743,20 @@ static bool ppc64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
         const Ppc64Fixup *fx = &ctx->fixups[fi];
         uint64_t dst = blk_off[fx->target_b];
         if (fx->kind == PPC64_FIX_B24) {
-            int32_t delta = (int32_t)((int64_t)dst - (int64_t)fx->pos);
-            patch32(ctx, fx->pos, ppc_i(delta, false));
+            int64_t delta = (int64_t)dst - (int64_t)fx->pos;
+            if (delta < -33554432 || delta > 33554428 || (delta & 3) != 0) {
+                ok = false;
+                break;
+            }
+            patch32(ctx, fx->pos, ppc_i((int32_t)delta, false));
         } else if (fx->kind == PPC64_FIX_BC14) {
-            int32_t delta = (int32_t)((int64_t)dst - (int64_t)fx->pos);
+            int64_t delta = (int64_t)dst - (int64_t)fx->pos;
+            if (delta < -32768 || delta > 32764 || (delta & 3) != 0) {
+                ok = false;
+                break;
+            }
             uint32_t orig = read32(ctx, fx->pos);
-            patch32(ctx, fx->pos, (orig & 0xFFFF0003u) | ((uint32_t)delta & 0xFFFCu));
+            patch32(ctx, fx->pos, (orig & 0xFFFF0003u) | ((uint32_t)(int32_t)delta & 0xFFFCu));
         } else if (fx->kind == PPC64_FIX_JT_ENTRY) {
             int32_t delta = (int32_t)((int64_t)dst - (int64_t)fx->jt_base);
             patch32(ctx, fx->pos, (uint32_t)delta);

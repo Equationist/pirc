@@ -461,6 +461,9 @@ static bool encode_inst(Sparc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             int64_t  off = ins->ops[1].u.sym.offset;
             uint32_t sym = pir_obj_find_or_add_sym(ctx->obj, ins->ops[1].u.sym.name, false);
             if (ins->ops[1].u.sym.is_tls && pir_os_is_elf_unix(target->os)) {
+                if (!ctx->obj->syms[sym].is_defined) {
+                    ctx->obj->syms[sym].type = PIR_SYM_TLS;
+                }
                 uint64_t p0 = cur_pos(ctx);
                 emit32(ctx, sp_sethi(0u, d));
                 pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, p0, sym, R_SPARC_TLS_LE_HIX22, 0);
@@ -1400,6 +1403,7 @@ static bool encode_inst(Sparc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 emit32(ctx, sp_f3_r(2u, SP_G4, 0x04u /* sub */, SP_G2, SP_G4));
                 emit32(ctx, sp_shift_i(SP_G4, 0x25u, SP_G4, 3u, true));
                 emit32(ctx, sp_f3_i(3u, SP_G2, 0x00u /* lduw */, SP_G1, 0));
+                emit32(ctx, sp_f3_i(3u, SP_G2, 0x04u /* stw */, SP_FP, SPARC64_CONV_OFF + 4));
                 emit32(ctx, sp_shift_r(SP_G3, 0x26u, SP_G2, SP_G4, false)); /* srl %g2, %g4, %g3 */
                 if (is_byte) {
                     emit32(ctx, sp_f3_i(2u, SP_G3, 0x01u, SP_G3, 255));
@@ -1416,8 +1420,6 @@ static bool encode_inst(Sparc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 emit32(ctx, sp_bpcc(SP_ICOND_NE, SP_CC_ICC, 0));
                 emit32(ctx, SP_NOP);
 
-                emit32(ctx, sp_f3_i(3u, SP_G2, 0x00u /* lduw */, SP_G1, 0));
-                emit32(ctx, sp_f3_i(3u, SP_G2, 0x04u /* stw */, SP_FP, SPARC64_CONV_OFF + 4));
                 if (is_byte) {
                     emit32(ctx, sp_f3_i(2u, SP_G3, 0x01u, des_r, 255));
                     emit32(ctx, sp_mov_i(255, SP_G2));
