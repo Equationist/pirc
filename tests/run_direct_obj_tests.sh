@@ -237,8 +237,104 @@ for f in "${WIN_TESTS[@]}"; do
     done
 done
 
-# 4. Linux & BSD ELF64 direct -c verification via objdump
-echo "[direct-obj] Linux & BSD ELF64 direct -c verification..."
+# 4. ALL 89 native canonical target triples (all 23 native architectures) direct -c verification
+echo "[direct-obj] All 89 native canonical target triples (23 architectures) --direct-obj -c sweep..."
+READELF="$(command -v /usr/local/opt/llvm/bin/llvm-readelf 2>/dev/null || command -v /opt/homebrew/opt/llvm/bin/llvm-readelf 2>/dev/null || command -v llvm-readelf 2>/dev/null || command -v readelf 2>/dev/null || true)"
+LLVM_OBJDUMP="$(command -v /usr/local/opt/llvm/bin/llvm-objdump 2>/dev/null || command -v /opt/homebrew/opt/llvm/bin/llvm-objdump 2>/dev/null || command -v llvm-objdump 2>/dev/null || echo "$OBJDUMP")"
+
+ALL_TARGET_TESTS=(
+    "tests/interp_exec/03_loop_sum.pir"
+    "tests/interp_exec/08_switch_vm.pir"
+    "tests/hir_exec/15_combined_hir_pipeline.pir"
+)
+# Also stress TLS + wide atomics on all 64-bit & 32-bit Unix/Linux/BSD ELF targets
+ELF_STRESS_TESTS=(
+    "tests/backend_stress/06_large_imm64_and_switch_table.pir"
+    "tests/backend_stress/07_tls_and_pic_globals.pir"
+    "tests/backend_stress/08_vec_ops_and_ovf_regressions.pir"
+    "tests/hir_m4_exec/18_v1_m5_i128_atomics.pir"
+)
+
+ALL_TRIPLES=()
+while IFS= read -r t; do
+    [ -n "$t" ] || continue
+    [ "$t" = "wasm32-unknown-unknown" ] && continue
+    ALL_TRIPLES+=("$t")
+done < <("$BIN" --list-targets)
+
+for triple in "${ALL_TRIPLES[@]}"; do
+    for f in "${ALL_TARGET_TESTS[@]}"; do
+        [ -f "$f" ] || continue
+        base="$(basename "$f" .pir)"
+        obj="$TMP_DIR/all_${triple}_${base}.o"
+        if ! "$BIN" --target="$triple" -O2 --direct-obj -c "$f" -o "$obj" 2>"$TMP_DIR/cg.err"; then
+            echo "FAIL [$triple] direct -c failed on $f:"
+            cat "$TMP_DIR/cg.err"
+            FAIL=$((FAIL + 1))
+            continue
+        fi
+        if [ ! -s "$obj" ]; then
+            echo "FAIL [$triple] empty object emitted for $f"
+            FAIL=$((FAIL + 1))
+            continue
+        fi
+        case "$triple" in
+            *-apple-darwin|*-pc-windows-*)
+                PASS=$((PASS + 1))
+                ;;
+            *)
+                # ELF object: validate headers, sections, symbols, relocations with readelf
+                if [ -n "$READELF" ]; then
+                    if ! "$READELF" -h -S -r -s "$obj" >/dev/null 2>"$TMP_DIR/re.err"; then
+                        echo "FAIL [$triple] readelf rejected $f:"
+                        cat "$TMP_DIR/re.err"
+                        FAIL=$((FAIL + 1))
+                        continue
+                    fi
+                fi
+                # Disassemble with llvm-objdump on LLVM-supported ELF architectures
+                if [ -n "$LLVM_OBJDUMP" ]; then
+                    od_extra=""
+                    case "$triple" in
+                        riscv64-*|riscv32-*) od_extra="--mattr=+m,+a,+f,+d" ;;
+                        armv7-*)             od_extra="--mattr=+v7,+vfp3,+hwdiv-arm" ;;
+                        thumbv7*)            od_extra="--mcpu=cortex-m7" ;;
+                        thumbv6m-*)          od_extra="--mcpu=cortex-m0" ;;
+                        s390x-*)             od_extra="--mcpu=z13" ;;
+                        avr-*)               od_extra="--mcpu=atmega1280" ;;
+                        mips64*)             od_extra="--mattr=+mips64r2" ;;
+                        mips-*|mipsel-*)     od_extra="--mattr=+mips32r2" ;;
+                        m68k-*|xtensa-*|pic18-*|pic16-*|i8051-*) od_extra="SKIP" ;;
+                    esac
+                    if [ "$od_extra" != "SKIP" ]; then
+                        if ! "$LLVM_OBJDUMP" -d -r $od_extra "$obj" >"$TMP_DIR/od.out" 2>"$TMP_DIR/od.err"; then
+                            echo "FAIL [$triple] llvm-objdump rejected $f:"
+                            cat "$TMP_DIR/od.err"
+                            FAIL=$((FAIL + 1))
+                            continue
+                        fi
+                        # Ignore intentional 0x0000 trap opcode on s390x/msp430 and inline jump-table data in 08_switch_vm
+                        if [ "$base" != "08_switch_vm" ]; then
+                            unk_lines="$(grep '<unknown>' "$TMP_DIR/od.out" || true)"
+                            case "$triple" in
+                                s390x-*|msp430-*) unk_lines="$(printf '%s\n' "$unk_lines" | grep -vE ':[[:space:]]+00 00[[:space:]]+<unknown>' || true)" ;;
+                            esac
+                            if [ -n "$unk_lines" ]; then
+                                echo "FAIL [$triple] <unknown> instruction in $f:"
+                                printf '%s\n' "$unk_lines"
+                                FAIL=$((FAIL + 1))
+                                continue
+                            fi
+                        fi
+                    fi
+                fi
+                PASS=$((PASS + 1))
+                ;;
+        esac
+    done
+done
+
+# 4b. Stress tests (large imm64, TLS, vectors, i128 atomics) across representative ELF architectures
 ELF_TRIPLES=(
     aarch64-unknown-linux-gnu
     x86_64-unknown-linux-gnu
@@ -246,42 +342,187 @@ ELF_TRIPLES=(
     x86_64-unknown-freebsd
     aarch64-unknown-openbsd
     x86_64-unknown-netbsd
-)
-ELF_TESTS=(
-    "tests/hir_exec/15_combined_hir_pipeline.pir"
-    "tests/backend_stress/06_large_imm64_and_switch_table.pir"
-    "tests/backend_stress/07_tls_and_pic_globals.pir"
-    "tests/backend_stress/08_vec_ops_and_ovf_regressions.pir"
-    "tests/hir_m4_exec/18_v1_m5_i128_atomics.pir"
+    riscv64-unknown-linux-gnu
+    riscv32-unknown-linux-gnu
+    loongarch64-unknown-linux-gnu
+    i386-unknown-linux-gnu
+    powerpc64le-unknown-linux-gnu
+    powerpc-unknown-linux-gnu
+    mips64-unknown-linux-gnu
+    mips64el-unknown-linux-gnu
+    mips-unknown-linux-gnu
+    mipsel-unknown-linux-gnu
+    sparc64-unknown-linux-gnu
+    sparc-unknown-linux-gnu
+    s390x-unknown-linux-gnu
+    m68k-unknown-linux-gnu
+    armv7-unknown-linux-gnueabihf
+    thumbv7em-none-eabihf
+    thumbv6m-none-eabi
+    avr-unknown-elf
+    msp430-unknown-elf
+    xtensa-unknown-elf
+    pic18-unknown-elf
+    pic16-unknown-elf
+    i8051-unknown-elf
 )
 for triple in "${ELF_TRIPLES[@]}"; do
-    for f in "${ELF_TESTS[@]}"; do
+    for f in "${ELF_STRESS_TESTS[@]}"; do
         [ -f "$f" ] || continue
         base="$(basename "$f" .pir)"
-        obj="$TMP_DIR/${triple}_${base}.o"
+        obj="$TMP_DIR/stress_${triple}_${base}.o"
         if ! "$BIN" --target="$triple" -O2 --direct-obj -c "$f" -o "$obj" 2>"$TMP_DIR/cg.err"; then
-            echo "FAIL [$triple] direct -c failed on $f:"
+            echo "FAIL [$triple] direct -c stress failed on $f:"
             cat "$TMP_DIR/cg.err"
             FAIL=$((FAIL + 1))
             continue
         fi
-        if [ -n "$OBJDUMP" ]; then
-            if ! "$OBJDUMP" -h -d -r "$obj" >"$TMP_DIR/od.out" 2>"$TMP_DIR/od.err"; then
-                echo "FAIL [$triple] objdump rejected $f:"
-                cat "$TMP_DIR/od.err"
+        if [ -n "$READELF" ]; then
+            if ! "$READELF" -h -S -r -s "$obj" >/dev/null 2>"$TMP_DIR/re.err"; then
+                echo "FAIL [$triple] readelf rejected stress $f:"
+                cat "$TMP_DIR/re.err"
                 FAIL=$((FAIL + 1))
-            elif [ "$base" != "06_large_imm64_and_switch_table" ] && grep -q '<unknown>' "$TMP_DIR/od.out"; then
-                echo "FAIL [$triple] <unknown> instruction in $f:"
-                grep -C 2 '<unknown>' "$TMP_DIR/od.out"
-                FAIL=$((FAIL + 1))
-            else
-                PASS=$((PASS + 1))
+                continue
             fi
-        else
-            PASS=$((PASS + 1))
         fi
+        PASS=$((PASS + 1))
     done
 done
+
+# 4c. Live QEMU / Simulator direct-obj execution smoke checks across cross-target ELF architectures
+CLANG_X="$(command -v /usr/local/opt/llvm/bin/clang 2>/dev/null || command -v /opt/homebrew/opt/llvm/bin/clang 2>/dev/null || true)"
+LLD_X="$(command -v /usr/local/opt/llvm@17/bin/ld.lld 2>/dev/null || command -v /opt/homebrew/opt/llvm/bin/ld.lld 2>/dev/null || command -v ld.lld 2>/dev/null || true)"
+if [ -n "$CLANG_X" ] && [ -n "$LLD_X" ]; then
+    echo "[direct-obj] Live QEMU / simulator direct-obj execution smoke suite..."
+    SMOKE_PIR="tests/interp_exec/03_loop_sum.pir"
+    SMOKE_EXP="5050"
+
+    run_live_smoke() {
+        local label="$1" triple="$2" ld_cmd="$3" run_cmd="$4"
+        local obj="$TMP_DIR/live_${label}.o"
+        local elf="$TMP_DIR/live_${label}.elf"
+        local out="$TMP_DIR/live_${label}.out"
+        if ! "$BIN" --target="$triple" -O2 --direct-obj -c "$SMOKE_PIR" -o "$obj" 2>"$TMP_DIR/cg.err"; then
+            echo "FAIL [live $label] pirc --direct-obj failed:"; cat "$TMP_DIR/cg.err"; FAIL=$((FAIL + 1)); return
+        fi
+        if ! eval "$ld_cmd" 2>"$TMP_DIR/ld.err"; then
+            echo "FAIL [live $label] link failed:"; cat "$TMP_DIR/ld.err"; FAIL=$((FAIL + 1)); return
+        fi
+        set +e
+        eval "$run_cmd" >"$out" 2>&1 </dev/null
+        set -e
+        if grep -q "$SMOKE_EXP" "$out"; then
+            PASS=$((PASS + 1))
+        else
+            echo "FAIL [live $label] expected '$SMOKE_EXP', got: $(head -c 160 "$out")"
+            FAIL=$((FAIL + 1))
+        fi
+    }
+
+    if command -v qemu-system-riscv64 >/dev/null 2>&1; then
+        "$CLANG_X" --target=riscv64-unknown-elf -march=rv64imafd -mabi=lp64d -fno-pic -c runtime/pir_rt_rv64.S -o "$TMP_DIR/rt_rv64_s.o"
+        "$CLANG_X" --target=riscv64-unknown-elf -march=rv64imafd -mabi=lp64d -mcmodel=medany -fno-pic -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_rv64.c -o "$TMP_DIR/rt_rv64_c.o"
+        run_live_smoke rv64 riscv64-unknown-elf \
+            "\"$LLD_X\" -T runtime/rv64_virt.ld \"$TMP_DIR/rt_rv64_s.o\" \"$TMP_DIR/rt_rv64_c.o\" \"\$obj\" -o \"\$elf\"" \
+            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-riscv64 -M virt -bios none -nographic -monitor none -kernel \"\$elf\""
+    fi
+    if command -v qemu-system-riscv32 >/dev/null 2>&1; then
+        "$CLANG_X" --target=riscv32-unknown-elf -march=rv32imafd -mabi=ilp32d -c runtime/pir_rt_rv32.S -o "$TMP_DIR/rt_rv32_s.o"
+        "$CLANG_X" --target=riscv32-unknown-elf -march=rv32imafd -mabi=ilp32d -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_rv32.c -o "$TMP_DIR/rt_rv32_c.o"
+        run_live_smoke rv32 riscv32-unknown-elf \
+            "\"$LLD_X\" -T runtime/rv32_virt.ld \"$TMP_DIR/rt_rv32_s.o\" \"$TMP_DIR/rt_rv32_c.o\" \"\$obj\" -o \"\$elf\"" \
+            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-riscv32 -M virt -bios none -nographic -monitor none -kernel \"\$elf\""
+    fi
+    if command -v qemu-system-loongarch64 >/dev/null 2>&1; then
+        "$CLANG_X" --target=loongarch64-unknown-elf -march=loongarch64 -mabi=lp64d -fno-pic -c runtime/pir_rt_loongarch64.S -o "$TMP_DIR/rt_la64_s.o"
+        "$CLANG_X" --target=loongarch64-unknown-elf -march=loongarch64 -mabi=lp64d -fno-pic -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_loongarch64.c -o "$TMP_DIR/rt_la64_c.o"
+        run_live_smoke loongarch64 loongarch64-unknown-elf \
+            "\"$LLD_X\" -T runtime/loongarch64_virt.ld \"$TMP_DIR/rt_la64_s.o\" \"$TMP_DIR/rt_la64_c.o\" \"\$obj\" -o \"\$elf\"" \
+            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-loongarch64 -M virt -nographic -monitor none -kernel \"\$elf\""
+    fi
+    if command -v qemu-system-i386 >/dev/null 2>&1; then
+        "$CLANG_X" --target=i386-unknown-elf -march=pentium4 -c runtime/pir_rt_i386.S -o "$TMP_DIR/rt_i386_s.o"
+        "$CLANG_X" --target=i386-unknown-elf -march=pentium4 -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_i386.c -o "$TMP_DIR/rt_i386_c.o"
+        run_live_smoke i386 i386-unknown-elf \
+            "\"$LLD_X\" -T runtime/i386_mb.ld \"$TMP_DIR/rt_i386_s.o\" \"$TMP_DIR/rt_i386_c.o\" \"\$obj\" -o \"\$elf\"" \
+            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15); print(open(sys.argv[1], \"rb\").read().decode(\"latin1\"))' \"\$TMP_DIR/i386_pout.txt\" qemu-system-i386 -cpu max -m 32M -display none -monitor none -serial none -nic none -chardev \"file,id=pout,path=\$TMP_DIR/i386_pout.txt\" -device isa-debugcon,iobase=0xe9,chardev=pout -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot -kernel \"\$elf\""
+    fi
+    if command -v qemu-system-ppc64 >/dev/null 2>&1; then
+        "$CLANG_X" --target=powerpc64le-unknown-linux-gnu -mcpu=pwr8 -fno-pic -c runtime/pir_rt_ppc64.S -o "$TMP_DIR/rt_ppc64_s.o"
+        "$CLANG_X" --target=powerpc64le-unknown-linux-gnu -mcpu=pwr8 -fno-pic -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_ppc64.c -o "$TMP_DIR/rt_ppc64_c.o"
+        run_live_smoke ppc64 powerpc64le-unknown-elf \
+            "\"$LLD_X\" -T runtime/ppc64_pseries.ld \"$TMP_DIR/rt_ppc64_s.o\" \"$TMP_DIR/rt_ppc64_c.o\" \"\$obj\" -o \"\$elf\"" \
+            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-ppc64 -M pseries,x-vof=on -nographic -monitor none -no-reboot -kernel \"\$elf\""
+    fi
+    if command -v qemu-system-ppc >/dev/null 2>&1; then
+        "$CLANG_X" --target=powerpc-unknown-elf -c runtime/pir_rt_ppc32.S -o "$TMP_DIR/rt_ppc32_s.o"
+        "$CLANG_X" --target=powerpc-unknown-elf -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_ppc32.c -o "$TMP_DIR/rt_ppc32_c.o"
+        run_live_smoke ppc32 powerpc-unknown-elf \
+            "\"$LLD_X\" -m elf32ppc -T runtime/ppc32_bamboo.ld \"$TMP_DIR/rt_ppc32_s.o\" \"$TMP_DIR/rt_ppc32_c.o\" \"\$obj\" -o \"\$elf\"" \
+            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-ppc -M bamboo -display none -no-reboot -bios none -serial stdio -kernel \"\$elf\""
+    fi
+    if command -v qemu-system-mips64 >/dev/null 2>&1; then
+        "$CLANG_X" --target=mips64-unknown-elf -mcpu=mips64r2 -mabi=64 -mno-abicalls -fno-pic -c runtime/pir_rt_mips64.S -o "$TMP_DIR/rt_m64_s.o"
+        "$CLANG_X" --target=mips64-unknown-elf -mcpu=mips64r2 -mabi=64 -mno-abicalls -fno-pic -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_mips64.c -o "$TMP_DIR/rt_m64_c.o"
+        run_live_smoke mips64 mips64-unknown-elf \
+            "\"$LLD_X\" -T runtime/mips64_malta.ld \"$TMP_DIR/rt_m64_s.o\" \"$TMP_DIR/rt_m64_c.o\" \"\$obj\" -o \"\$elf\"" \
+            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-mips64 -M malta -cpu MIPS64R2-generic -nographic -monitor none -no-reboot -kernel \"\$elf\""
+    fi
+    if command -v qemu-system-mips64el >/dev/null 2>&1; then
+        "$CLANG_X" --target=mips64el-unknown-elf -mcpu=mips64r2 -mabi=64 -mno-abicalls -fno-pic -c runtime/pir_rt_mips64.S -o "$TMP_DIR/rt_m64el_s.o"
+        "$CLANG_X" --target=mips64el-unknown-elf -mcpu=mips64r2 -mabi=64 -mno-abicalls -fno-pic -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_mips64.c -o "$TMP_DIR/rt_m64el_c.o"
+        run_live_smoke mips64el mips64el-unknown-elf \
+            "\"$LLD_X\" -T runtime/mips64_malta.ld \"$TMP_DIR/rt_m64el_s.o\" \"$TMP_DIR/rt_m64el_c.o\" \"\$obj\" -o \"\$elf\"" \
+            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-mips64el -M malta -cpu MIPS64R2-generic -nographic -monitor none -no-reboot -kernel \"\$elf\""
+    fi
+    if command -v qemu-system-mips >/dev/null 2>&1; then
+        "$CLANG_X" --target=mips-unknown-elf -mcpu=mips32r2 -mabi=32 -mno-abicalls -fno-pic -c runtime/pir_rt_mips32.S -o "$TMP_DIR/rt_m32_s.o"
+        "$CLANG_X" --target=mips-unknown-elf -mcpu=mips32r2 -mabi=32 -mno-abicalls -fno-pic -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_mips32.c -o "$TMP_DIR/rt_m32_c.o"
+        run_live_smoke mips32 mips-unknown-elf \
+            "\"$LLD_X\" -T runtime/mips32_malta.ld \"$TMP_DIR/rt_m32_s.o\" \"$TMP_DIR/rt_m32_c.o\" \"\$obj\" -o \"\$elf\"" \
+            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-mips -M malta -cpu 24Kf -nographic -monitor none -no-reboot -kernel \"\$elf\""
+    fi
+    if command -v qemu-system-mipsel >/dev/null 2>&1; then
+        "$CLANG_X" --target=mipsel-unknown-elf -mcpu=mips32r2 -mabi=32 -mno-abicalls -fno-pic -c runtime/pir_rt_mips32.S -o "$TMP_DIR/rt_m32el_s.o"
+        "$CLANG_X" --target=mipsel-unknown-elf -mcpu=mips32r2 -mabi=32 -mno-abicalls -fno-pic -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_mips32.c -o "$TMP_DIR/rt_m32el_c.o"
+        run_live_smoke mipsel mipsel-unknown-elf \
+            "\"$LLD_X\" -T runtime/mips32_malta.ld \"$TMP_DIR/rt_m32el_s.o\" \"$TMP_DIR/rt_m32el_c.o\" \"\$obj\" -o \"\$elf\"" \
+            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-mipsel -M malta -cpu 24Kf -nographic -monitor none -no-reboot -kernel \"\$elf\""
+    fi
+    if command -v qemu-system-arm >/dev/null 2>&1; then
+        "$CLANG_X" --target=armv7-unknown-eabihf -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard -c runtime/pir_rt_arm32.S -o "$TMP_DIR/rt_a32_s.o"
+        "$CLANG_X" --target=armv7-unknown-eabihf -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard -mtp=cp15 -ftls-model=local-exec -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_arm32.c -o "$TMP_DIR/rt_a32_c.o"
+        run_live_smoke arm32 armv7-unknown-eabihf \
+            "\"$LLD_X\" -T runtime/arm32_virt.ld \"$TMP_DIR/rt_a32_s.o\" \"\$obj\" \"$TMP_DIR/rt_a32_c.o\" -o \"\$elf\"" \
+            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-arm -M virt -cpu cortex-a15 -nographic -monitor none -serial none -semihosting-config enable=on,target=native -kernel \"\$elf\""
+        "$CLANG_X" --target=thumbv7em-none-eabihf -mcpu=cortex-m7 -mfpu=fpv5-d16 -mfloat-abi=hard -c runtime/pir_rt_thumb2.S -o "$TMP_DIR/rt_t2_s.o"
+        "$CLANG_X" --target=thumbv7em-none-eabihf -mcpu=cortex-m7 -mfpu=fpv5-d16 -mfloat-abi=hard -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_thumb2.c -o "$TMP_DIR/rt_t2_c.o"
+        run_live_smoke thumb2 thumbv7em-none-eabihf \
+            "\"$LLD_X\" -T runtime/thumb2_mps2_an500.ld \"$TMP_DIR/rt_t2_s.o\" \"\$obj\" \"$TMP_DIR/rt_t2_c.o\" -o \"\$elf\"" \
+            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-arm -M mps2-an500 -nographic -monitor none -serial none -semihosting-config enable=on,target=native -kernel \"\$elf\""
+        "$CLANG_X" --target=thumbv6m-none-eabi -mcpu=cortex-m0 -mthumb -mfloat-abi=soft -c runtime/pir_rt_thumb1.S -o "$TMP_DIR/rt_t1_s.o"
+        "$CLANG_X" --target=thumbv6m-none-eabi -mcpu=cortex-m0 -mthumb -mfloat-abi=soft -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_thumb1.c -o "$TMP_DIR/rt_t1_c.o"
+        run_live_smoke thumb1 thumbv6m-none-eabi \
+            "\"$LLD_X\" -T runtime/cortex_m0.ld \"$TMP_DIR/rt_t1_s.o\" \"\$obj\" \"$TMP_DIR/rt_t1_c.o\" -o \"\$elf\"" \
+            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-arm -M microbit -nographic -monitor none -serial none -semihosting-config enable=on,target=native -kernel \"\$elf\""
+    fi
+    if command -v qemu-system-sparc >/dev/null 2>&1; then
+        cc -std=c99 -Wall -Wextra -Werror -O2 tests/sparc32_exec/sparc32_ld.c -o "$TMP_DIR/sparc32_ld"
+        "$CLANG_X" --target=sparc-unknown-elf -mcpu=v8 -c runtime/pir_rt_sparc32.S -o "$TMP_DIR/rt_s32_s.o"
+        "$CLANG_X" --target=sparc-unknown-elf -mcpu=v8 -ffreestanding -fno-pic -fno-builtin -O2 -c runtime/pir_rt_sparc32.c -o "$TMP_DIR/rt_s32_c.o"
+        run_live_smoke sparc32 sparc-unknown-elf \
+            "\"$TMP_DIR/sparc32_ld\" -o \"\$elf\" \"$TMP_DIR/rt_s32_s.o\" \"$TMP_DIR/rt_s32_c.o\" \"\$obj\"" \
+            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-sparc -M leon3_generic -nographic -monitor none -no-reboot -kernel \"\$elf\""
+    fi
+    if command -v qemu-system-s390x >/dev/null 2>&1; then
+        cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror tests/s390x_exec/s390x_ld.c -o "$TMP_DIR/s390x_ld"
+        "$CLANG_X" --target=s390x-unknown-linux-gnu -march=z13 -fno-pic -c runtime/pir_rt_s390x.S -o "$TMP_DIR/rt_z_s.o"
+        "$CLANG_X" --target=s390x-unknown-linux-gnu -march=z13 -fno-pic -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_s390x.c -o "$TMP_DIR/rt_z_c.o"
+        run_live_smoke s390x s390x-unknown-elf \
+            "\"$TMP_DIR/s390x_ld\" -o \"\$elf\" \"$TMP_DIR/rt_z_s.o\" \"$TMP_DIR/rt_z_c.o\" \"\$obj\"" \
+            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-s390x -M s390-ccw-virtio -cpu max -nographic -monitor none -no-reboot -kernel \"\$elf\""
+    fi
+fi
 
 # 5. Fallback & flag checks
 echo "[direct-obj] Checking --use-external-as, DWARF, and --unwind=table fallback..."

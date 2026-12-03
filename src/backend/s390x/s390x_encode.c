@@ -1,0 +1,1427 @@
+/*
+ * Copyright (c) 2026 Ummon Karpe
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
+ * IBM s390x (SystemZ z13, 64-bit Big-Endian) Direct ELF64 Machine-Code Encoder.
+ *
+ * Targets: s390x-unknown-linux-gnu, s390x-unknown-elf.
+ * Note: %r0 is NEVER used as a base or index register (z/Architecture treats B=0/X=0 as literal 0).
+ */
+
+#include "backend/asm_common.h"
+#include "backend/backend.h"
+#include "backend/isel_common.h"
+#include "obj/obj.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Standard IBM s390x ELF64 relocation types */
+#define R_390_PC32DBL  19u /* 32-bit PC-relative halfword disp (S + A - P) >> 1; A = +2 for inst+2 */
+#define R_390_TLS_LE64 51u /* 64-bit Local-Exec TLS offset (@NTPOFF) */
+
+/* Fixed GP register indices */
+#define Z_R0  0u
+#define Z_R1  1u
+#define Z_R11 11u /* Frame pointer */
+#define Z_R14 14u /* Link register */
+#define Z_R15 15u /* Stack pointer */
+
+typedef struct {
+    uint64_t pos;
+    uint32_t target_b;
+} S390Fixup;
+
+typedef struct {
+    uint64_t bits;
+    uint8_t  width;
+    uint32_t sym_idx;
+} S390ConstLit;
+
+typedef struct {
+    const char *name;
+    int64_t     offset;
+    bool        is_tls;
+    uint32_t    sym_idx;
+} S390SymLit;
+
+typedef struct {
+    PirObj              *obj;
+    const PirTargetSpec *target;
+    uint32_t             cur_sec;
+    uint32_t             cur_fn_idx;
+    const uint32_t      *blk_redir;
+    S390Fixup           *fixups;
+    uint32_t             fix_len;
+    uint32_t             fix_cap;
+    S390ConstLit        *cpool;
+    uint32_t             cpool_len;
+    uint32_t             cpool_cap;
+    S390SymLit          *spool;
+    uint32_t             spool_len;
+    uint32_t             spool_cap;
+} S390EncCtx;
+
+void pir_s390x_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
+
+/* ---- Register & Range Helpers ---- */
+
+static uint32_t gp_num(MPReg p) {
+    return (p < 16u) ? (uint32_t)p : 0u;
+}
+
+static uint32_t fp_num(MPReg p) {
+    return (p >= 32u && p < 48u) ? (uint32_t)(p - 32u) : 0u;
+}
+
+static bool fits_s16(int64_t v) { return v >= -32768 && v <= 32767; }
+static bool fits_s20(int64_t v) { return v >= -524288 && v <= 524287; }
+static bool fits_s32(int64_t v) { return v >= -2147483648LL && v <= 2147483647LL; }
+
+static uint32_t redir_blk(const S390EncCtx *ctx, uint32_t bid) {
+    return ctx->blk_redir ? ctx->blk_redir[bid] : bid;
+}
+
+static uint64_t cur_pos(const S390EncCtx *ctx) {
+    return ctx->obj->secs[ctx->cur_sec].len;
+}
+
+/* ---- Raw Big-Endian Instruction Stream Emitters ---- */
+
+static void emit16(S390EncCtx *ctx, uint16_t v) {
+    pir_obj_emit_u16_be(ctx->obj, ctx->cur_sec, v);
+}
+
+static void emit32(S390EncCtx *ctx, uint32_t v) {
+    pir_obj_emit_u32_be(ctx->obj, ctx->cur_sec, v);
+}
+
+static void emit48(S390EncCtx *ctx, uint16_t hi16, uint32_t lo32) {
+    pir_obj_emit_u16_be(ctx->obj, ctx->cur_sec, hi16);
+    pir_obj_emit_u32_be(ctx->obj, ctx->cur_sec, lo32);
+}
+
+/* ---- z/Architecture Instruction Format Encoders ---- */
+
+/* RR (2B): op8 | r1:4 | r2:4 */
+static void enc_rr(S390EncCtx *ctx, uint8_t op, uint32_t r1, uint32_t r2) {
+    emit16(ctx, (uint16_t)(((uint32_t)op << 8u) | ((r1 & 15u) << 4u) | (r2 & 15u)));
+}
+
+/* RRE (4B): op16 | 0x00 | r1:4 | r2:4 */
+static void enc_rre(S390EncCtx *ctx, uint16_t op16, uint32_t r1, uint32_t r2) {
+    emit32(ctx, ((uint32_t)op16 << 16u) | ((r1 & 15u) << 4u) | (r2 & 15u));
+}
+
+/* RRF (4B): op16 | f3:4 | f4:4 | r1:4 | r2:4 */
+static void enc_rrf(S390EncCtx *ctx, uint16_t op16, uint32_t f3, uint32_t f4,
+                    uint32_t r1, uint32_t r2) {
+    emit32(ctx, ((uint32_t)op16 << 16u) | ((f3 & 15u) << 12u) | ((f4 & 15u) << 8u) |
+                ((r1 & 15u) << 4u) | (r2 & 15u));
+}
+
+/* RI (4B): op1:8 | r1:4 | op2:4 | imm16 */
+static void enc_ri(S390EncCtx *ctx, uint8_t op1, uint32_t r1, uint8_t op2, uint16_t imm16) {
+    emit32(ctx, ((uint32_t)op1 << 24u) | ((r1 & 15u) << 20u) |
+                (((uint32_t)op2 & 15u) << 16u) | (uint32_t)imm16);
+}
+
+/* RIL (6B): op1:8 | r1:4 | op2:4 | imm32 */
+static void enc_ril(S390EncCtx *ctx, uint8_t op1, uint32_t r1, uint8_t op2, uint32_t imm32) {
+    uint16_t hi = (uint16_t)(((uint32_t)op1 << 8u) | ((r1 & 15u) << 4u) | ((uint32_t)op2 & 15u));
+    emit48(ctx, hi, imm32);
+}
+
+/* RX / RS (4B): op8 | r1:4 | x2_or_r3:4 | b2:4 | d2:12 */
+static void enc_rx_rs(S390EncCtx *ctx, uint8_t op, uint32_t r1, uint32_t f2,
+                      uint32_t b2, uint32_t d12) {
+    emit32(ctx, ((uint32_t)op << 24u) | ((r1 & 15u) << 20u) | ((f2 & 15u) << 16u) |
+                ((b2 & 15u) << 12u) | (d12 & 0xFFFu));
+}
+
+/* RXY / RSY / RXE (6B): op1:8 | r1:4 | x2_or_r3:4 | b2:4 | dl12:12 | dh8:8 | op2:8 */
+static void enc_rxy_rsy(S390EncCtx *ctx, uint8_t op1, uint32_t r1, uint32_t f2,
+                        uint32_t b2, int64_t disp20, uint8_t op2) {
+    uint32_t u  = (uint32_t)disp20 & 0xFFFFFu;
+    uint32_t dl = u & 0xFFFu;
+    uint32_t dh = (u >> 12u) & 0xFFu;
+    uint16_t hi = (uint16_t)(((uint32_t)op1 << 8u) | ((r1 & 15u) << 4u) | (f2 & 15u));
+    uint32_t lo = ((b2 & 15u) << 28u) | (dl << 16u) | (dh << 8u) | (uint32_t)op2;
+    emit48(ctx, hi, lo);
+}
+
+/* RIE-d / RIE-g (6B): op1:8 | r1:4 | f3:4 | imm16 | 0x00 | op2:8 */
+static void enc_rie(S390EncCtx *ctx, uint8_t op1, uint32_t r1, uint32_t f3,
+                    uint16_t imm16, uint8_t op2) {
+    uint16_t hi = (uint16_t)(((uint32_t)op1 << 8u) | ((r1 & 15u) << 4u) | (f3 & 15u));
+    uint32_t lo = ((uint32_t)imm16 << 16u) | (uint32_t)op2;
+    emit48(ctx, hi, lo);
+}
+
+/* ---- PC-Relative & Branch Helpers ---- */
+
+static uint64_t enc_brcl_placeholder(S390EncCtx *ctx, uint32_t mask) {
+    uint64_t pos = cur_pos(ctx);
+    enc_ril(ctx, 0xC0u, mask, 0x4u, 0u);
+    return pos;
+}
+
+static void patch_brcl(S390EncCtx *ctx, uint64_t br_pos, uint64_t dst_pos) {
+    int64_t diff = (int64_t)dst_pos - (int64_t)br_pos;
+    int32_t ri32 = (int32_t)(diff / 2);
+    pir_obj_patch_u32_be(ctx->obj, ctx->cur_sec, br_pos + 2u, (uint32_t)ri32);
+}
+
+static void add_fixup(S390EncCtx *ctx, uint64_t pos, uint32_t target_b) {
+    if (ctx->fix_len == ctx->fix_cap) {
+        uint32_t nc = ctx->fix_cap ? ctx->fix_cap * 2u : 32u;
+        S390Fixup *nf = (S390Fixup *)realloc(ctx->fixups, (size_t)nc * sizeof(S390Fixup));
+        if (!nf) abort();
+        ctx->fixups  = nf;
+        ctx->fix_cap = nc;
+    }
+    ctx->fixups[ctx->fix_len].pos      = pos;
+    ctx->fixups[ctx->fix_len].target_b = target_b;
+    ctx->fix_len++;
+}
+
+static void enc_brcl_block(S390EncCtx *ctx, uint32_t mask, uint32_t target_b) {
+    uint64_t pos = enc_brcl_placeholder(ctx, mask);
+    add_fixup(ctx, pos, redir_blk(ctx, target_b));
+}
+
+static void enc_lgrl_sym(S390EncCtx *ctx, uint32_t r1, uint32_t sym_idx) {
+    uint64_t pos = cur_pos(ctx);
+    enc_ril(ctx, 0xC4u, r1, 0x8u, 0u);
+    pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, pos + 2u, sym_idx, R_390_PC32DBL, 2);
+}
+
+static void enc_larl_sym(S390EncCtx *ctx, uint32_t r1, uint32_t sym_idx) {
+    uint64_t pos = cur_pos(ctx);
+    enc_ril(ctx, 0xC0u, r1, 0x0u, 0u);
+    pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, pos + 2u, sym_idx, R_390_PC32DBL, 2);
+}
+
+static void enc_brasl_sym(S390EncCtx *ctx, uint32_t r1, uint32_t sym_idx, int64_t sym_off) {
+    uint64_t pos = cur_pos(ctx);
+    enc_ril(ctx, 0xC0u, r1, 0x5u, 0u);
+    pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, pos + 2u, sym_idx, R_390_PC32DBL, sym_off + 2);
+}
+
+/* ---- Per-Function Constant & Symbol Literal Pools ---- */
+
+static uint32_t cpool_get_sym(S390EncCtx *ctx, uint64_t bits, uint8_t width) {
+    for (uint32_t i = 0u; i < ctx->cpool_len; ++i) {
+        if (ctx->cpool[i].bits == bits && ctx->cpool[i].width == width) {
+            return ctx->cpool[i].sym_idx;
+        }
+    }
+    if (ctx->cpool_len == ctx->cpool_cap) {
+        uint32_t nc = ctx->cpool_cap ? ctx->cpool_cap * 2u : 16u;
+        S390ConstLit *np = (S390ConstLit *)realloc(ctx->cpool, (size_t)nc * sizeof(S390ConstLit));
+        if (!np) abort();
+        ctx->cpool     = np;
+        ctx->cpool_cap = nc;
+    }
+    uint32_t id = ctx->cpool_len++;
+    char lname[64];
+    snprintf(lname, sizeof(lname), ".Lfc_%u_%u", ctx->cur_fn_idx, id);
+    uint32_t sym_idx = pir_obj_find_or_add_sym(ctx->obj, lname, true);
+    ctx->cpool[id].bits    = bits;
+    ctx->cpool[id].width   = width;
+    ctx->cpool[id].sym_idx = sym_idx;
+    return sym_idx;
+}
+
+static uint32_t spool_get_sym(S390EncCtx *ctx, const char *name, int64_t offset, bool is_tls) {
+    for (uint32_t i = 0u; i < ctx->spool_len; ++i) {
+        if (ctx->spool[i].is_tls == is_tls && ctx->spool[i].offset == offset &&
+            strcmp(ctx->spool[i].name, name) == 0) {
+            return ctx->spool[i].sym_idx;
+        }
+    }
+    if (ctx->spool_len == ctx->spool_cap) {
+        uint32_t nc = ctx->spool_cap ? ctx->spool_cap * 2u : 16u;
+        S390SymLit *np = (S390SymLit *)realloc(ctx->spool, (size_t)nc * sizeof(S390SymLit));
+        if (!np) abort();
+        ctx->spool     = np;
+        ctx->spool_cap = nc;
+    }
+    uint32_t id = ctx->spool_len++;
+    char lname[64];
+    snprintf(lname, sizeof(lname), ".Lsy_%u_%u", ctx->cur_fn_idx, id);
+    uint32_t sym_idx = pir_obj_find_or_add_sym(ctx->obj, lname, true);
+    ctx->spool[id].name    = name;
+    ctx->spool[id].offset  = offset;
+    ctx->spool[id].is_tls  = is_tls;
+    ctx->spool[id].sym_idx = sym_idx;
+    return sym_idx;
+}
+
+/* ---- Condition Masks & Immediate Helpers ---- */
+
+static bool s390_cond_is_unsigned(MCond c) {
+    return c == MCOND_CC || c == MCOND_LS || c == MCOND_HI || c == MCOND_CS;
+}
+
+static uint32_t s390_int_mask(MCond c) {
+    /* SystemZ CC masks: EQ=8, LT=4, GT=2, UN/OVF=1 */
+    static const uint8_t M[16] = {
+        [MCOND_EQ] = 8u,  [MCOND_NE] = 7u,  [MCOND_LT] = 4u,  [MCOND_CC] = 4u,
+        [MCOND_LE] = 12u, [MCOND_LS] = 12u, [MCOND_GT] = 2u,  [MCOND_HI] = 2u,
+        [MCOND_GE] = 10u, [MCOND_CS] = 10u
+    };
+    return ((unsigned)c < 16u && M[(unsigned)c]) ? (uint32_t)M[(unsigned)c] : 8u;
+}
+
+static uint32_t s390_fp_mask(MCond c, uint32_t unord) {
+    /* SystemZ BFP compare CC masks: EQ=8, LT=4, GT=2, UN=1 */
+    static const uint8_t M[16] = {
+        [MCOND_EQ] = 8u, [MCOND_NE] = 6u, [MCOND_LT] = 4u,
+        [MCOND_LE] = 12u, [MCOND_GT] = 2u, [MCOND_GE] = 10u
+    };
+    uint32_t m = ((unsigned)c < 16u && M[(unsigned)c]) ? (uint32_t)M[(unsigned)c] : 8u;
+    if (unord != 0u) m |= 1u;
+    return m;
+}
+
+static void enc_li64(S390EncCtx *ctx, uint32_t reg, uint64_t val) {
+    int64_t sv = (int64_t)val;
+    if (fits_s16(sv)) {
+        enc_ri(ctx, 0xA7u, reg, 0x9u, (uint16_t)(int16_t)sv);           /* lghi */
+    } else if (fits_s32(sv)) {
+        enc_ril(ctx, 0xC0u, reg, 0x1u, (uint32_t)(int32_t)sv);          /* lgfi */
+    } else if (val <= 0xFFFFFFFFu) {
+        enc_ril(ctx, 0xC0u, reg, 0xFu, (uint32_t)val);                  /* llilf */
+    } else {
+        enc_ril(ctx, 0xC0u, reg, 0x8u, (uint32_t)(val >> 32u));         /* iihf */
+        enc_ril(ctx, 0xC0u, reg, 0x9u, (uint32_t)(val & 0xFFFFFFFFu));  /* iilf */
+    }
+}
+
+static void enc_add_imm_inplace(S390EncCtx *ctx, uint32_t reg, int64_t imm, uint32_t scratch) {
+    if (fits_s16(imm)) {
+        enc_ri(ctx, 0xA7u, reg, 0xBu, (uint16_t)(int16_t)imm);          /* aghi */
+    } else if (fits_s32(imm)) {
+        enc_ril(ctx, 0xC2u, reg, 0x8u, (uint32_t)(int32_t)imm);         /* agfi */
+    } else {
+        enc_li64(ctx, scratch, (uint64_t)imm);
+        enc_rre(ctx, 0xB908u, reg, scratch);                            /* agr */
+    }
+}
+
+static uint32_t enc_addr_r1(S390EncCtx *ctx, MPReg base, int64_t disp, int64_t *out_disp) {
+    uint32_t br = gp_num(base);
+    if (fits_s20(disp)) {
+        *out_disp = disp;
+        return br;
+    }
+    enc_li64(ctx, Z_R1, (uint64_t)disp);
+    enc_rre(ctx, 0xB908u, Z_R1, br);                                    /* agr %r1, br */
+    *out_disp = 0;
+    return Z_R1;
+}
+
+static void enc_cmpi(S390EncCtx *ctx, uint32_t reg, int64_t imm, bool is_u) {
+    if (!is_u) {
+        if (imm == 0) {
+            enc_rre(ctx, 0xB902u, reg, reg);                            /* ltgr */
+        } else if (fits_s16(imm)) {
+            enc_ri(ctx, 0xA7u, reg, 0xFu, (uint16_t)(int16_t)imm);      /* cghi */
+        } else if (fits_s32(imm)) {
+            enc_ril(ctx, 0xC2u, reg, 0xCu, (uint32_t)(int32_t)imm);     /* cgfi */
+        } else {
+            enc_li64(ctx, Z_R0, (uint64_t)imm);
+            enc_rre(ctx, 0xB920u, reg, Z_R0);                           /* cgr */
+        }
+    } else {
+        uint64_t u = (uint64_t)imm;
+        if (u <= 0xFFFFFFFFULL) {
+            enc_ril(ctx, 0xC2u, reg, 0xEu, (uint32_t)u);                /* clgfi */
+        } else {
+            enc_li64(ctx, Z_R0, u);
+            enc_rre(ctx, 0xB921u, reg, Z_R0);                           /* clgr */
+        }
+    }
+}
+
+/* ---- MIR Instruction Encoder ---- */
+
+static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
+    (void)mf;
+
+    switch ((unsigned)ins->op) {
+        case MI_T2_LI:
+            enc_li64(ctx, gp_num(ins->ops[0].u.preg), (uint64_t)ins->ops[1].u.imm);
+            return true;
+
+        case MI_T2_MOV: {
+            uint32_t d = gp_num(ins->ops[0].u.preg);
+            uint32_t s = gp_num(ins->ops[1].u.preg);
+            if (d != s) enc_rre(ctx, 0xB904u, d, s);                    /* lgr */
+            return true;
+        }
+
+        case MI_T2_SYM_ADDR: {
+            uint32_t d      = gp_num(ins->ops[0].u.preg);
+            const char *sym = ins->ops[1].u.sym.name;
+            int64_t off     = ins->ops[1].u.sym.offset;
+            bool is_tls     = ins->ops[1].u.sym.is_tls && pir_os_is_elf_unix(ctx->target->os);
+            if (is_tls) {
+                uint32_t lsym = spool_get_sym(ctx, sym, 0, true);
+                enc_rre(ctx, 0xB24Fu, Z_R0, 0u);                        /* ear %r0, %a0 */
+                enc_rxy_rsy(ctx, 0xEBu, Z_R0, Z_R0, 0u, 32, 0x0Du);     /* sllg %r0, %r0, 32 */
+                enc_rre(ctx, 0xB24Fu, Z_R0, 1u);                        /* ear %r0, %a1 */
+                enc_lgrl_sym(ctx, d, lsym);                             /* lgrl d, .Lsy */
+                enc_rre(ctx, 0xB908u, d, Z_R0);                         /* agr d, %r0 */
+                if (off != 0) enc_add_imm_inplace(ctx, d, off, Z_R0);
+            } else {
+                uint32_t lsym = spool_get_sym(ctx, sym, off, false);
+                enc_lgrl_sym(ctx, d, lsym);                             /* lgrl d, .Lsy */
+            }
+            return true;
+        }
+
+        case MI_T2_PUSH: {
+            int64_t  fsz       = ins->ops[0].u.imm;
+            uint32_t first_gp  = (ins->op_count >= 3u) ? (uint32_t)ins->ops[1].u.imm : 6u;
+            uint32_t last_gp   = (ins->op_count >= 3u) ? (uint32_t)ins->ops[2].u.imm : 15u;
+            bool     is_var    = (ins->aux_id & 1u) != 0u;
+            bool     use_fp    = (ins->aux_id & 2u) != 0u;
+            bool     has_calls = (ins->aux_id & 4u) != 0u;
+            if (is_var) {
+                enc_rxy_rsy(ctx, 0xEBu, 2u, 15u, Z_R15, 16, 0x24u);     /* stmg %r2, %r15, 16(%r15) */
+                enc_rx_rs(ctx, 0x60u, 0u, 0u, Z_R15, 128u);             /* std %f0, 128(%r15) */
+                enc_rx_rs(ctx, 0x60u, 2u, 0u, Z_R15, 136u);             /* std %f2, 136(%r15) */
+                enc_rx_rs(ctx, 0x60u, 4u, 0u, Z_R15, 144u);             /* std %f4, 144(%r15) */
+                enc_rx_rs(ctx, 0x60u, 6u, 0u, Z_R15, 152u);             /* std %f6, 152(%r15) */
+            } else if (first_gp <= last_gp) {
+                int64_t disp = 48 + ((int64_t)first_gp - 6) * 8;
+                if (first_gp == last_gp) {
+                    enc_rxy_rsy(ctx, 0xE3u, first_gp, 0u, Z_R15, disp, 0x24u); /* stg */
+                } else {
+                    enc_rxy_rsy(ctx, 0xEBu, first_gp, last_gp, Z_R15, disp, 0x24u); /* stmg */
+                }
+            }
+            if (use_fp) {
+                enc_rre(ctx, 0xB904u, Z_R11, Z_R15);                    /* lgr %r11, %r15 */
+            } else if (has_calls && fsz > 0) {
+                enc_rre(ctx, 0xB904u, Z_R0, Z_R15);                     /* lgr %r0, %r15 */
+            }
+            if (fsz > 0) {
+                enc_add_imm_inplace(ctx, Z_R15, -fsz, Z_R1);
+            }
+            if (use_fp) {
+                enc_rxy_rsy(ctx, 0xE3u, Z_R11, 0u, Z_R15, 0, 0x24u);    /* stg %r11, 0(%r15) */
+            } else if (has_calls && fsz > 0) {
+                enc_rxy_rsy(ctx, 0xE3u, Z_R0, 0u, Z_R15, 0, 0x24u);     /* stg %r0, 0(%r15) */
+            }
+            return true;
+        }
+
+        case MI_T2_POP: {
+            int64_t  fsz      = (ins->op_count >= 1u) ? ins->ops[0].u.imm : 0;
+            uint32_t first_gp = (ins->op_count >= 3u) ? (uint32_t)ins->ops[1].u.imm : 6u;
+            uint32_t last_gp  = (ins->op_count >= 3u) ? (uint32_t)ins->ops[2].u.imm : 15u;
+            bool     use_fp   = (ins->op_count >= 3u) ? ((ins->aux_id & 2u) != 0u) : true;
+            uint32_t rf       = (first_gp < 6u) ? 6u : first_gp;
+            if (use_fp) {
+                int64_t disp = 48 + ((int64_t)rf - 6) * 8;
+                enc_rxy_rsy(ctx, 0xEBu, rf, Z_R15, Z_R11, disp, 0x04u); /* lmg */
+            } else if (rf <= last_gp && last_gp == 15u && fsz > 0 &&
+                       fits_s20(fsz + 48 + ((int64_t)rf - 6) * 8)) {
+                int64_t disp = fsz + 48 + ((int64_t)rf - 6) * 8;
+                enc_rxy_rsy(ctx, 0xEBu, rf, Z_R15, Z_R15, disp, 0x04u); /* lmg */
+            } else {
+                if (fsz > 0) {
+                    enc_add_imm_inplace(ctx, Z_R15, fsz, Z_R1);
+                }
+                if (rf <= last_gp) {
+                    uint32_t re  = (last_gp == 15u) ? 14u : last_gp;
+                    int64_t disp = 48 + ((int64_t)rf - 6) * 8;
+                    if (rf == re) {
+                        enc_rxy_rsy(ctx, 0xE3u, rf, 0u, Z_R15, disp, 0x04u); /* lg */
+                    } else if (rf < re) {
+                        enc_rxy_rsy(ctx, 0xEBu, rf, re, Z_R15, disp, 0x04u); /* lmg */
+                    }
+                }
+            }
+            return true;
+        }
+
+        case MI_T2_RET:
+            enc_rr(ctx, 0x07u, 15u, Z_R14);                             /* br %r14 */
+            return true;
+
+        case MI_T2_LD: {
+            uint32_t d   = gp_num(ins->ops[0].u.preg);
+            int64_t imm  = 0;
+            uint32_t br  = enc_addr_r1(ctx, ins->ops[1].u.preg, ins->ops[2].u.imm, &imm);
+            uint8_t op2  = (ins->width == 1u) ? (ins->is_signed ? 0x77u /* lgb  */ : 0x94u /* llc  */)
+                         : (ins->width == 2u) ? (ins->is_signed ? 0x15u /* lgh  */ : 0x91u /* llgh */)
+                         : (ins->width == 4u) ? (ins->is_signed ? 0x14u /* lgf  */ : 0x16u /* llgf */)
+                                              : 0x04u /* lg */;
+            enc_rxy_rsy(ctx, 0xE3u, d, 0u, br, imm, op2);
+            return true;
+        }
+
+        case MI_T2_ST: {
+            uint32_t s   = gp_num(ins->ops[0].u.preg);
+            int64_t imm  = 0;
+            uint32_t br  = enc_addr_r1(ctx, ins->ops[1].u.preg, ins->ops[2].u.imm, &imm);
+            bool rx      = (imm >= 0 && imm <= 4095);
+            if (ins->width == 1u) {
+                if (rx) enc_rx_rs(ctx, 0x42u, s, 0u, br, (uint32_t)imm);         /* stc  */
+                else    enc_rxy_rsy(ctx, 0xE3u, s, 0u, br, imm, 0x72u);          /* stcy */
+            } else if (ins->width == 2u) {
+                if (rx) enc_rx_rs(ctx, 0x40u, s, 0u, br, (uint32_t)imm);         /* sth  */
+                else    enc_rxy_rsy(ctx, 0xE3u, s, 0u, br, imm, 0x70u);          /* sthy */
+            } else if (ins->width == 4u) {
+                if (rx) enc_rx_rs(ctx, 0x50u, s, 0u, br, (uint32_t)imm);         /* st   */
+                else    enc_rxy_rsy(ctx, 0xE3u, s, 0u, br, imm, 0x50u);          /* sty  */
+            } else {
+                enc_rxy_rsy(ctx, 0xE3u, s, 0u, br, imm, 0x24u);                  /* stg  */
+            }
+            return true;
+        }
+
+        case MI_T2_VLD: {
+            uint32_t d   = fp_num(ins->ops[0].u.preg);
+            int64_t imm  = 0;
+            uint32_t br  = enc_addr_r1(ctx, ins->ops[1].u.preg, ins->ops[2].u.imm, &imm);
+            bool rx      = (imm >= 0 && imm <= 4095);
+            if (ins->width == 8u) {
+                if (rx) enc_rx_rs(ctx, 0x68u, d, 0u, br, (uint32_t)imm);         /* ld  */
+                else    enc_rxy_rsy(ctx, 0xEDu, d, 0u, br, imm, 0x65u);          /* ldy */
+            } else {
+                if (rx) enc_rx_rs(ctx, 0x78u, d, 0u, br, (uint32_t)imm);         /* le  */
+                else    enc_rxy_rsy(ctx, 0xEDu, d, 0u, br, imm, 0x64u);          /* ley */
+            }
+            return true;
+        }
+
+        case MI_T2_VST: {
+            uint32_t s   = fp_num(ins->ops[0].u.preg);
+            int64_t imm  = 0;
+            uint32_t br  = enc_addr_r1(ctx, ins->ops[1].u.preg, ins->ops[2].u.imm, &imm);
+            bool rx      = (imm >= 0 && imm <= 4095);
+            if (ins->width == 8u) {
+                if (rx) enc_rx_rs(ctx, 0x60u, s, 0u, br, (uint32_t)imm);         /* std  */
+                else    enc_rxy_rsy(ctx, 0xEDu, s, 0u, br, imm, 0x67u);          /* stdy */
+            } else {
+                if (rx) enc_rx_rs(ctx, 0x70u, s, 0u, br, (uint32_t)imm);         /* ste  */
+                else    enc_rxy_rsy(ctx, 0xEDu, s, 0u, br, imm, 0x66u);          /* stey */
+            }
+            return true;
+        }
+
+        case MI_T2_ADD:
+        case MI_T2_SUB:
+        case MI_T2_AND:
+        case MI_T2_OR:
+        case MI_T2_XOR: {
+            uint32_t d = gp_num(ins->ops[0].u.preg);
+            uint32_t a = gp_num(ins->ops[1].u.preg);
+            uint32_t b = gp_num(ins->ops[2].u.preg);
+            if (d == a) {
+                uint16_t op2 = (ins->op == MI_T2_ADD) ? 0xB908u /* agr */
+                             : (ins->op == MI_T2_SUB) ? 0xB909u /* sgr */
+                             : (ins->op == MI_T2_AND) ? 0xB980u /* ngr */
+                             : (ins->op == MI_T2_OR)  ? 0xB981u /* ogr */ : 0xB982u /* xgr */;
+                enc_rre(ctx, op2, d, b);
+            } else if (d == b && ins->op != MI_T2_SUB) {
+                uint16_t op2 = (ins->op == MI_T2_ADD) ? 0xB908u /* agr */
+                             : (ins->op == MI_T2_AND) ? 0xB980u /* ngr */
+                             : (ins->op == MI_T2_OR)  ? 0xB981u /* ogr */ : 0xB982u /* xgr */;
+                enc_rre(ctx, op2, d, a);
+            } else {
+                uint16_t op3 = (ins->op == MI_T2_ADD) ? 0xB9E8u /* agrk */
+                             : (ins->op == MI_T2_SUB) ? 0xB9E9u /* sgrk */
+                             : (ins->op == MI_T2_AND) ? 0xB9E4u /* ngrk */
+                             : (ins->op == MI_T2_OR)  ? 0xB9E6u /* ogrk */ : 0xB9E7u /* xgrk */;
+                enc_rrf(ctx, op3, b, 0u, d, a);
+            }
+            return true;
+        }
+
+        case MI_T2_NEG:
+            enc_rre(ctx, 0xB903u, gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg)); /* lcgr */
+            return true;
+
+        case MI_T2_ANDI: {
+            uint32_t d = gp_num(ins->ops[0].u.preg);
+            uint32_t a = gp_num(ins->ops[1].u.preg);
+            uint64_t u = (uint64_t)ins->ops[2].u.imm;
+            if (u == 0xFFu) {
+                enc_rre(ctx, 0xB984u, d, a);                            /* llgcr */
+            } else if (u == 0xFFFFu) {
+                enc_rre(ctx, 0xB985u, d, a);                            /* llghr */
+            } else if (u == 0xFFFFFFFFULL) {
+                enc_rre(ctx, 0xB916u, d, a);                            /* llgfr */
+            } else if ((u & ~UINT64_C(0xFFFF)) == ~UINT64_C(0xFFFF)) {
+                if (d != a) enc_rre(ctx, 0xB904u, d, a);                /* lgr */
+                enc_ri(ctx, 0xA5u, d, 0x7u, (uint16_t)(u & 0xFFFFu));   /* nill */
+            } else if ((u & ~UINT64_C(0xFFFFFFFF)) == ~UINT64_C(0xFFFFFFFF)) {
+                if (d != a) enc_rre(ctx, 0xB904u, d, a);                /* lgr */
+                enc_ril(ctx, 0xC0u, d, 0xBu, (uint32_t)(u & 0xFFFFFFFFu)); /* nilf */
+            } else if (u <= 0xFFFFu) {
+                enc_rre(ctx, 0xB985u, d, a);                            /* llghr */
+                enc_ri(ctx, 0xA5u, d, 0x7u, (uint16_t)u);               /* nill */
+            } else if (u <= 0xFFFFFFFFULL) {
+                enc_rre(ctx, 0xB916u, d, a);                            /* llgfr */
+                enc_ril(ctx, 0xC0u, d, 0xBu, (uint32_t)u);              /* nilf */
+            } else {
+                enc_li64(ctx, Z_R0, u);
+                if (d == a) enc_rre(ctx, 0xB980u, d, Z_R0);             /* ngr */
+                else        enc_rrf(ctx, 0xB9E4u, Z_R0, 0u, d, a);      /* ngrk */
+            }
+            return true;
+        }
+
+        case MI_T2_ORI: {
+            uint32_t d = gp_num(ins->ops[0].u.preg);
+            uint32_t a = gp_num(ins->ops[1].u.preg);
+            uint64_t u = (uint64_t)ins->ops[2].u.imm;
+            if (d != a) enc_rre(ctx, 0xB904u, d, a);                    /* lgr */
+            if (u <= 0xFFFFu) {
+                enc_ri(ctx, 0xA5u, d, 0xBu, (uint16_t)u);               /* oill */
+            } else if (u <= 0xFFFFFFFFULL) {
+                enc_ril(ctx, 0xC0u, d, 0xDu, (uint32_t)u);              /* oilf */
+            } else {
+                enc_li64(ctx, Z_R0, u);
+                enc_rre(ctx, 0xB981u, d, Z_R0);                         /* ogr */
+            }
+            return true;
+        }
+
+        case MI_T2_XORI: {
+            uint32_t d = gp_num(ins->ops[0].u.preg);
+            uint32_t a = gp_num(ins->ops[1].u.preg);
+            uint64_t u = (uint64_t)ins->ops[2].u.imm;
+            if (d != a) enc_rre(ctx, 0xB904u, d, a);                    /* lgr */
+            if (u <= 0xFFFFFFFFULL) {
+                enc_ril(ctx, 0xC0u, d, 0x7u, (uint32_t)u);              /* xilf */
+            } else {
+                enc_li64(ctx, Z_R0, u);
+                enc_rre(ctx, 0xB982u, d, Z_R0);                         /* xgr */
+            }
+            return true;
+        }
+
+        case MI_T2_MUL: {
+            if (ins->aux_id == 1u || ins->aux_id == 2u) {
+                /* 64x64 -> 128-bit wide multiply: ops = (lo, hi, a, b). */
+                uint32_t lo = gp_num(ins->ops[0].u.preg);
+                uint32_t hi = gp_num(ins->ops[1].u.preg);
+                uint32_t a  = gp_num(ins->ops[2].u.preg);
+                uint32_t b  = gp_num(ins->ops[3].u.preg);
+                enc_rre(ctx, 0xB904u, Z_R1, a);                         /* lgr %r1, a */
+                enc_rre(ctx, 0xB986u, Z_R0, b);                         /* mlgr %r0, b */
+                if (ins->aux_id == 2u) {
+                    enc_rre(ctx, 0xB902u, a, a);                        /* ltgr a, a */
+                    uint64_t br1 = enc_brcl_placeholder(ctx, 10u);      /* jghe l1 */
+                    enc_rre(ctx, 0xB909u, Z_R0, b);                     /* sgr %r0, b */
+                    patch_brcl(ctx, br1, cur_pos(ctx));
+                    enc_rre(ctx, 0xB902u, b, b);                        /* ltgr b, b */
+                    uint64_t br2 = enc_brcl_placeholder(ctx, 10u);      /* jghe l2 */
+                    enc_rre(ctx, 0xB909u, Z_R0, a);                     /* sgr %r0, a */
+                    patch_brcl(ctx, br2, cur_pos(ctx));
+                }
+                enc_rre(ctx, 0xB904u, hi, Z_R0);                        /* lgr hi, %r0 */
+                enc_rre(ctx, 0xB904u, lo, Z_R1);                        /* lgr lo, %r1 */
+            } else if (ins->ops[2].kind == MOP_IMM) {
+                uint32_t d  = gp_num(ins->ops[0].u.preg);
+                uint32_t a  = gp_num(ins->ops[1].u.preg);
+                int64_t imm = ins->ops[2].u.imm;
+                if (d != a) enc_rre(ctx, 0xB904u, d, a);                /* lgr */
+                if (fits_s16(imm)) {
+                    enc_ri(ctx, 0xA7u, d, 0xDu, (uint16_t)(int16_t)imm); /* mghi */
+                } else if (fits_s32(imm)) {
+                    enc_ril(ctx, 0xC2u, d, 0x0u, (uint32_t)(int32_t)imm); /* msgfi */
+                } else {
+                    enc_li64(ctx, Z_R0, (uint64_t)imm);
+                    enc_rre(ctx, 0xB90Cu, d, Z_R0);                     /* msgr */
+                }
+            } else {
+                uint32_t d = gp_num(ins->ops[0].u.preg);
+                uint32_t a = gp_num(ins->ops[1].u.preg);
+                uint32_t b = gp_num(ins->ops[2].u.preg);
+                if (d == a) {
+                    enc_rre(ctx, 0xB90Cu, d, b);                        /* msgr */
+                } else if (d == b) {
+                    enc_rre(ctx, 0xB90Cu, d, a);                        /* msgr */
+                } else {
+                    enc_rre(ctx, 0xB904u, d, a);                        /* lgr */
+                    enc_rre(ctx, 0xB90Cu, d, b);                        /* msgr */
+                }
+            }
+            return true;
+        }
+
+        case MI_T2_SHL:
+        case MI_T2_LSR:
+        case MI_T2_ASR: {
+            uint8_t op2 = (ins->op == MI_T2_SHL) ? 0x0Du /* sllg */
+                        : (ins->op == MI_T2_LSR) ? 0x0Cu /* srlg */ : 0x0Au /* srag */;
+            enc_rxy_rsy(ctx, 0xEBu, gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg),
+                        gp_num(ins->ops[2].u.preg), 0, op2);
+            return true;
+        }
+
+        case MI_T2_SHLI:
+        case MI_T2_LSRI:
+        case MI_T2_ASRI: {
+            uint8_t op2 = (ins->op == MI_T2_SHLI) ? 0x0Du /* sllg */
+                        : (ins->op == MI_T2_LSRI) ? 0x0Cu /* srlg */ : 0x0Au /* srag */;
+            enc_rxy_rsy(ctx, 0xEBu, gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg),
+                        0u, ins->ops[2].u.imm & 63, op2);
+            return true;
+        }
+
+        case MI_T2_DIV: {
+            uint32_t d = gp_num(ins->ops[0].u.preg);
+            uint32_t a = gp_num(ins->ops[1].u.preg);
+            uint32_t b = gp_num(ins->ops[2].u.preg);
+            if (ins->is_signed) {
+                /* Guard INT64_MIN / -1 (dsgr raises Fixed-Point Divide Exception). */
+                enc_ri(ctx, 0xA7u, b, 0xFu, 0xFFFFu);                   /* cghi b, -1 */
+                uint64_t br_div1 = enc_brcl_placeholder(ctx, 7u);       /* jgne l_div */
+                enc_ril(ctx, 0xC0u, Z_R0, 0x8u, 0x80000000u);           /* iihf %r0, 0x80000000 */
+                enc_ril(ctx, 0xC0u, Z_R0, 0x9u, 0u);                    /* iilf %r0, 0 */
+                enc_rre(ctx, 0xB920u, a, Z_R0);                         /* cgr a, %r0 */
+                uint64_t br_div2 = enc_brcl_placeholder(ctx, 7u);       /* jgne l_div */
+                if (ins->aux_id != 0u) enc_ri(ctx, 0xA7u, d, 0x9u, 0u); /* lghi d, 0 */
+                else if (d != a)       enc_rre(ctx, 0xB904u, d, a);     /* lgr d, a */
+                uint64_t br_done = enc_brcl_placeholder(ctx, 15u);      /* jg l_done */
+                uint64_t l_div   = cur_pos(ctx);
+                patch_brcl(ctx, br_div1, l_div);
+                patch_brcl(ctx, br_div2, l_div);
+                enc_rre(ctx, 0xB904u, Z_R1, a);                         /* lgr %r1, a */
+                enc_rre(ctx, 0xB90Du, Z_R0, b);                         /* dsgr %r0, b */
+                enc_rre(ctx, 0xB904u, d, (ins->aux_id != 0u) ? Z_R0 : Z_R1);
+                patch_brcl(ctx, br_done, cur_pos(ctx));
+            } else {
+                enc_ri(ctx, 0xA7u, Z_R0, 0x9u, 0u);                     /* lghi %r0, 0 */
+                enc_rre(ctx, 0xB904u, Z_R1, a);                         /* lgr %r1, a */
+                enc_rre(ctx, 0xB987u, Z_R0, b);                         /* dlgr %r0, b */
+                enc_rre(ctx, 0xB904u, d, (ins->aux_id != 0u) ? Z_R0 : Z_R1);
+            }
+            return true;
+        }
+
+        case MI_T2_ADDI: {
+            uint32_t d  = gp_num(ins->ops[0].u.preg);
+            uint32_t s  = gp_num(ins->ops[1].u.preg);
+            int64_t imm = ins->ops[2].u.imm;
+            if (imm == 0) {
+                if (d != s) enc_rre(ctx, 0xB904u, d, s);                /* lgr */
+            } else if (d == s && fits_s16(imm)) {
+                enc_ri(ctx, 0xA7u, d, 0xBu, (uint16_t)(int16_t)imm);    /* aghi */
+            } else if (s != 0u && imm >= 0 && imm <= 4095) {
+                enc_rx_rs(ctx, 0x41u, d, 0u, s, (uint32_t)imm);         /* la */
+            } else if (fits_s16(imm)) {
+                enc_rie(ctx, 0xECu, d, s, (uint16_t)(int16_t)imm, 0xD9u); /* aghik */
+            } else if (s != 0u && fits_s20(imm)) {
+                enc_rxy_rsy(ctx, 0xE3u, d, 0u, s, imm, 0x71u);          /* lay */
+            } else if (d == s && fits_s32(imm)) {
+                enc_ril(ctx, 0xC2u, d, 0x8u, (uint32_t)(int32_t)imm);   /* agfi */
+            } else {
+                enc_li64(ctx, Z_R0, (uint64_t)imm);
+                if (d == s) enc_rre(ctx, 0xB908u, d, Z_R0);             /* agr */
+                else        enc_rrf(ctx, 0xB9E8u, Z_R0, 0u, d, s);      /* agrk */
+            }
+            return true;
+        }
+
+        case MI_T2_EXT: {
+            uint32_t d = gp_num(ins->ops[0].u.preg);
+            uint32_t s = gp_num(ins->ops[1].u.preg);
+            if (ins->is_signed) {
+                if (ins->width == 1u)      enc_rre(ctx, 0xB906u, d, s); /* lgbr */
+                else if (ins->width == 2u) enc_rre(ctx, 0xB907u, d, s); /* lghr */
+                else if (ins->width == 4u) enc_rre(ctx, 0xB914u, d, s); /* lgfr */
+                else if (d != s)           enc_rre(ctx, 0xB904u, d, s); /* lgr  */
+            } else {
+                if (ins->width == 1u)      enc_rre(ctx, 0xB984u, d, s); /* llgcr */
+                else if (ins->width == 2u) enc_rre(ctx, 0xB985u, d, s); /* llghr */
+                else if (ins->width == 4u) enc_rre(ctx, 0xB916u, d, s); /* llgfr */
+                else if (d != s)           enc_rre(ctx, 0xB904u, d, s); /* lgr   */
+            }
+            return true;
+        }
+
+        case MI_T2_CMP_SET: {
+            uint32_t d = gp_num(ins->ops[0].u.preg);
+            uint32_t a = gp_num(ins->ops[1].u.preg);
+            uint32_t b = gp_num(ins->ops[2].u.preg);
+            MCond mc   = ins->ops[3].u.cond;
+            enc_rre(ctx, s390_cond_is_unsigned(mc) ? 0xB921u /* clgr */ : 0xB920u /* cgr */, a, b);
+            enc_ri(ctx, 0xA7u, d, 0x9u, 0u);                            /* lghi d, 0 */
+            enc_rie(ctx, 0xECu, d, s390_int_mask(mc), 1u, 0x46u);       /* locghi d, 1, m */
+            return true;
+        }
+
+        case MI_T2_CMPI_SET: {
+            uint32_t d  = gp_num(ins->ops[0].u.preg);
+            uint32_t a  = gp_num(ins->ops[1].u.preg);
+            int64_t imm = ins->ops[2].u.imm;
+            MCond mc    = ins->ops[3].u.cond;
+            enc_cmpi(ctx, a, imm, s390_cond_is_unsigned(mc));
+            enc_ri(ctx, 0xA7u, d, 0x9u, 0u);                            /* lghi d, 0 */
+            enc_rie(ctx, 0xECu, d, s390_int_mask(mc), 1u, 0x46u);       /* locghi d, 1, m */
+            return true;
+        }
+
+        case MI_T2_CMP_SELECT: {
+            MPReg    dr = ins->ops[0].u.preg;
+            uint32_t d  = gp_num(dr);
+            MCond    mc = (MCond)ins->aux_id;
+            uint32_t m;
+            if (ins->aux_id2 != 0u) {
+                enc_rre(ctx, ins->aux_width == 8u ? 0xB319u /* cdbr */ : 0xB309u /* cebr */,
+                        fp_num(ins->ops[1].u.preg), fp_num(ins->ops[2].u.preg));
+                m = s390_fp_mask(mc, ins->is_signed ? 1u : 0u);
+            } else {
+                uint32_t a = gp_num(ins->ops[1].u.preg);
+                if (ins->ops[2].kind == MOP_IMM) {
+                    enc_cmpi(ctx, a, ins->ops[2].u.imm, s390_cond_is_unsigned(mc));
+                } else {
+                    enc_rre(ctx, s390_cond_is_unsigned(mc) ? 0xB921u : 0xB920u,
+                            a, gp_num(ins->ops[2].u.preg));
+                }
+                m = s390_int_mask(mc);
+            }
+            uint32_t inv_m = 15u ^ m;
+            bool tv_imm    = (ins->ops[3].kind == MOP_IMM);
+            bool fv_imm    = (ins->ops[4].kind == MOP_IMM);
+            if (!tv_imm && dr == ins->ops[3].u.preg) {
+                if (fv_imm) {
+                    enc_rie(ctx, 0xECu, d, inv_m, (uint16_t)(int16_t)ins->ops[4].u.imm, 0x46u);
+                } else if (dr != ins->ops[4].u.preg) {
+                    enc_rrf(ctx, 0xB9E2u, inv_m, 0u, d, gp_num(ins->ops[4].u.preg)); /* locgr */
+                }
+            } else if (!fv_imm && dr == ins->ops[4].u.preg) {
+                if (tv_imm) {
+                    enc_rie(ctx, 0xECu, d, m, (uint16_t)(int16_t)ins->ops[3].u.imm, 0x46u);
+                } else {
+                    enc_rrf(ctx, 0xB9E2u, m, 0u, d, gp_num(ins->ops[3].u.preg)); /* locgr */
+                }
+            } else {
+                if (fv_imm) {
+                    enc_ri(ctx, 0xA7u, d, 0x9u, (uint16_t)(int16_t)ins->ops[4].u.imm); /* lghi */
+                } else {
+                    enc_rre(ctx, 0xB904u, d, gp_num(ins->ops[4].u.preg));              /* lgr  */
+                }
+                if (tv_imm) {
+                    enc_rie(ctx, 0xECu, d, m, (uint16_t)(int16_t)ins->ops[3].u.imm, 0x46u);
+                } else {
+                    enc_rrf(ctx, 0xB9E2u, m, 0u, d, gp_num(ins->ops[3].u.preg)); /* locgr */
+                }
+            }
+            return true;
+        }
+
+        case MI_T2_SELECT: {
+            uint32_t d  = gp_num(ins->ops[0].u.preg);
+            uint32_t cn = gp_num(ins->ops[1].u.preg);
+            uint32_t t  = gp_num(ins->ops[2].u.preg);
+            uint32_t f  = gp_num(ins->ops[3].u.preg);
+            enc_ri(ctx, 0xA7u, cn, 0x1u, 255u);                         /* tmll cn, 255 */
+            if (d == t) {
+                if (d != f) enc_rrf(ctx, 0xB9E2u, 8u, 0u, d, f);        /* locgr d, f, 8 */
+            } else if (d == f) {
+                enc_rrf(ctx, 0xB9E2u, 7u, 0u, d, t);                    /* locgr d, t, 7 */
+            } else {
+                enc_rre(ctx, 0xB904u, d, f);                            /* lgr d, f */
+                enc_rrf(ctx, 0xB9E2u, 7u, 0u, d, t);                    /* locgr d, t, 7 */
+            }
+            return true;
+        }
+
+        case MI_T2_FSELECT: {
+            uint32_t d  = fp_num(ins->ops[0].u.preg);
+            uint32_t cn = gp_num(ins->ops[1].u.preg);
+            uint32_t t  = fp_num(ins->ops[2].u.preg);
+            uint32_t f  = fp_num(ins->ops[3].u.preg);
+            enc_ri(ctx, 0xA7u, cn, 0x1u, 255u);                         /* tmll cn, 255 */
+            uint64_t br_f = enc_brcl_placeholder(ctx, 8u);              /* jge l_f */
+            if (d != t) enc_rr(ctx, 0x28u, d, t);                       /* ldr d, t */
+            uint64_t br_e = enc_brcl_placeholder(ctx, 15u);             /* jg l_e */
+            patch_brcl(ctx, br_f, cur_pos(ctx));
+            if (d != f) enc_rr(ctx, 0x28u, d, f);                       /* ldr d, f */
+            patch_brcl(ctx, br_e, cur_pos(ctx));
+            return true;
+        }
+
+        case MI_T2_LOAD_IMM_FP: {
+            uint32_t d    = fp_num(ins->ops[0].u.preg);
+            uint64_t bits = (uint64_t)ins->ops[1].u.imm;
+            uint64_t val  = (ins->width == 4u) ? ((bits & 0xFFFFFFFFu) << 32u) : bits;
+            if (val == 0u) {
+                enc_rre(ctx, 0xB375u, d, 0u);                           /* lzdr d */
+            } else {
+                uint32_t csym = cpool_get_sym(ctx, val, 8u);
+                enc_lgrl_sym(ctx, Z_R0, csym);                          /* lgrl %r0, .Lfc */
+                enc_rre(ctx, 0xB3C1u, d, Z_R0);                         /* ldgr d, %r0 */
+            }
+            return true;
+        }
+
+        case MI_T2_VMOV_F: {
+            uint32_t d = fp_num(ins->ops[0].u.preg);
+            uint32_t s = fp_num(ins->ops[1].u.preg);
+            if (d != s) enc_rr(ctx, 0x28u, d, s);                       /* ldr */
+            return true;
+        }
+
+        case MI_T2_VMOV_S2G: {
+            uint32_t d = gp_num(ins->ops[0].u.preg);
+            uint32_t s = fp_num(ins->ops[1].u.preg);
+            enc_rre(ctx, 0xB3CDu, d, s);                                /* lgdr */
+            if (ins->width == 4u) {
+                enc_rxy_rsy(ctx, 0xEBu, d, d, 0u, 32, 0x0Cu);           /* srlg d, d, 32 */
+            }
+            return true;
+        }
+
+        case MI_T2_VMOV_G2S: {
+            uint32_t d = fp_num(ins->ops[0].u.preg);
+            uint32_t s = gp_num(ins->ops[1].u.preg);
+            if (ins->width == 4u) {
+                enc_rxy_rsy(ctx, 0xEBu, Z_R0, s, 0u, 32, 0x0Du);        /* sllg %r0, s, 32 */
+                enc_rre(ctx, 0xB3C1u, d, Z_R0);                         /* ldgr d, %r0 */
+            } else {
+                enc_rre(ctx, 0xB3C1u, d, s);                            /* ldgr d, s */
+            }
+            return true;
+        }
+
+        case MI_T2_FADD:
+        case MI_T2_FSUB:
+        case MI_T2_FMUL:
+        case MI_T2_FDIV: {
+            bool is_d    = (ins->width == 8u);
+            uint16_t op2 = (ins->op == MI_T2_FADD) ? (is_d ? 0xB31Au : 0xB30Au) /* adbr/aebr  */
+                         : (ins->op == MI_T2_FSUB) ? (is_d ? 0xB31Bu : 0xB30Bu) /* sdbr/sebr  */
+                         : (ins->op == MI_T2_FMUL) ? (is_d ? 0xB31Cu : 0xB317u) /* mdbr/meebr */
+                                                   : (is_d ? 0xB31Du : 0xB30Du);/* ddbr/debr  */
+            uint32_t d = fp_num(ins->ops[0].u.preg);
+            uint32_t a = fp_num(ins->ops[1].u.preg);
+            uint32_t b = fp_num(ins->ops[2].u.preg);
+            if (d == a) {
+                enc_rre(ctx, op2, d, b);
+            } else if (d == b && (ins->op == MI_T2_FADD || ins->op == MI_T2_FMUL)) {
+                enc_rre(ctx, op2, d, a);
+            } else {
+                enc_rr(ctx, 0x28u, d, a);                               /* ldr d, a */
+                enc_rre(ctx, op2, d, b);
+            }
+            return true;
+        }
+
+        case MI_T2_FNEG:
+            enc_rre(ctx, ins->width == 8u ? 0xB313u /* lcdbr */ : 0xB303u /* lcebr */,
+                    fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg));
+            return true;
+
+        case MI_T2_FABS:
+            enc_rre(ctx, ins->width == 8u ? 0xB310u /* lpdbr */ : 0xB300u /* lpebr */,
+                    fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg));
+            return true;
+
+        case MI_T2_FSQRT:
+            enc_rre(ctx, ins->width == 8u ? 0xB315u /* sqdbr */ : 0xB314u /* sqebr */,
+                    fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg));
+            return true;
+
+        case MI_T2_FCVT_F2F:
+            enc_rre(ctx, ins->width == 8u ? 0xB304u /* ldebr */ : 0xB344u /* ledbr */,
+                    fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg));
+            return true;
+
+        case MI_T2_FCVT_I2F: {
+            uint32_t d = fp_num(ins->ops[0].u.preg);
+            uint32_t s = gp_num(ins->ops[1].u.preg);
+            bool is_d  = (ins->width == 8u);
+            if (ins->is_signed) {
+                enc_rre(ctx, is_d ? 0xB3A5u /* cdgbr */ : 0xB3A4u /* cegbr */, d, s);
+            } else {
+                enc_rrf(ctx, is_d ? 0xB3A1u /* cdlgbr */ : 0xB3A0u /* celgbr */, 0u, 0u, d, s);
+            }
+            return true;
+        }
+
+        case MI_T2_FCVT_F2I: {
+            uint32_t d        = gp_num(ins->ops[0].u.preg);
+            uint32_t s        = fp_num(ins->ops[1].u.preg);
+            bool src_d        = (ins->aux_width == 8u);
+            uint8_t dw        = ins->width;
+            PirFptoiMode mode = (PirFptoiMode)ins->aux_id;
+            uint16_t cvt_op   = ins->is_signed
+                              ? (src_d ? 0xB3A9u /* cgdbr  */ : 0xB3A8u /* cgebr  */)
+                              : (src_d ? 0xB3ADu /* clgdbr */ : 0xB3ACu /* clgebr */);
+
+            if (mode == PIR_FPTOI_UNSAFE) {
+                enc_rrf(ctx, cvt_op, 5u, 0u, d, s);
+                return true;
+            }
+
+            uint16_t cmpr_op = src_d ? 0xB319u /* cdbr */ : 0xB309u /* cebr */;
+            uint8_t  cmpm_op = src_d ? 0x19u   /* cdb  */ : 0x09u   /* ceb  */;
+            PirFptoiBounds b = pir_isel_fptoi_bounds(ins->is_signed, dw);
+            uint64_t lo_c    = b.lo_f64_bits;
+            uint64_t hi_c    = b.hi_f64_bits;
+            bool     lo_lt   = b.lo_use_lt;
+            if (!src_d) {
+                double dlo = 0.0, dhi = 0.0;
+                memcpy(&dlo, &b.lo_f64_bits, 8u);
+                memcpy(&dhi, &b.hi_f64_bits, 8u);
+                float flo = (float)dlo, fhi = (float)dhi;
+                uint32_t u32_lo = 0u, u32_hi = 0u;
+                memcpy(&u32_lo, &flo, 4u);
+                memcpy(&u32_hi, &fhi, 4u);
+                lo_c = u32_lo;
+                hi_c = u32_hi;
+                if (ins->is_signed && dw == 4u) lo_lt = true;
+            }
+
+            uint32_t sym_min = cpool_get_sym(ctx, lo_c, src_d ? 8u : 4u);
+            uint32_t sym_max = cpool_get_sym(ctx, hi_c, src_d ? 8u : 4u);
+
+            enc_rre(ctx, cmpr_op, s, s);
+            uint64_t br_nan = enc_brcl_placeholder(ctx, 1u);            /* jgo l_nan */
+            enc_larl_sym(ctx, Z_R1, sym_min);                           /* larl %r1, cmin */
+            enc_rxy_rsy(ctx, 0xEDu, s, 0u, Z_R1, 0, cmpm_op);           /* cdb/ceb s, 0(%r1) */
+            uint64_t br_min = enc_brcl_placeholder(ctx, lo_lt ? 4u : 12u); /* jgl/jgle l_min */
+            enc_larl_sym(ctx, Z_R1, sym_max);                           /* larl %r1, cmax */
+            enc_rxy_rsy(ctx, 0xEDu, s, 0u, Z_R1, 0, cmpm_op);           /* cdb/ceb s, 0(%r1) */
+            uint64_t br_max = enc_brcl_placeholder(ctx, 10u);           /* jghe l_max */
+            enc_rrf(ctx, cvt_op, 5u, 0u, d, s);
+            uint64_t br_done[3];
+            uint32_t n_done = 0u;
+            br_done[n_done++] = enc_brcl_placeholder(ctx, 15u);         /* jg l_done */
+
+            patch_brcl(ctx, br_nan, cur_pos(ctx));
+            if (mode == PIR_FPTOI_TRAP) {
+                emit16(ctx, 0x0000u);
+            } else {
+                enc_ri(ctx, 0xA7u, d, 0x9u, 0u);                        /* lghi d, 0 */
+                br_done[n_done++] = enc_brcl_placeholder(ctx, 15u);
+            }
+
+            patch_brcl(ctx, br_min, cur_pos(ctx));
+            if (mode == PIR_FPTOI_TRAP) {
+                emit16(ctx, 0x0000u);
+            } else {
+                enc_li64(ctx, d, b.sat_min);
+                br_done[n_done++] = enc_brcl_placeholder(ctx, 15u);
+            }
+
+            patch_brcl(ctx, br_max, cur_pos(ctx));
+            if (mode == PIR_FPTOI_TRAP) {
+                emit16(ctx, 0x0000u);
+            } else {
+                enc_li64(ctx, d, b.sat_max);
+            }
+
+            uint64_t done_pos = cur_pos(ctx);
+            for (uint32_t i = 0u; i < n_done; ++i) {
+                patch_brcl(ctx, br_done[i], done_pos);
+            }
+            return true;
+        }
+
+        case MI_T2_FCMP_SET: {
+            uint32_t d = gp_num(ins->ops[0].u.preg);
+            uint32_t a = fp_num(ins->ops[1].u.preg);
+            uint32_t b = fp_num(ins->ops[2].u.preg);
+            MCond mc   = ins->ops[3].u.cond;
+            enc_rre(ctx, ins->width == 8u ? 0xB319u /* cdbr */ : 0xB309u /* cebr */, a, b);
+            enc_ri(ctx, 0xA7u, d, 0x9u, 0u);                            /* lghi d, 0 */
+            enc_rie(ctx, 0xECu, d, s390_fp_mask(mc, ins->aux_id), 1u, 0x46u); /* locghi d, 1, m */
+            return true;
+        }
+
+        case MI_T2_B:
+            enc_brcl_block(ctx, 15u, ins->ops[0].u.block_id);
+            return true;
+
+        case MI_T2_BC: {
+            uint32_t a = gp_num(ins->ops[0].u.preg);
+            uint32_t b = gp_num(ins->ops[1].u.preg);
+            MCond mc   = ins->ops[2].u.cond;
+            enc_rre(ctx, s390_cond_is_unsigned(mc) ? 0xB921u : 0xB920u, a, b);
+            enc_brcl_block(ctx, s390_int_mask(mc), ins->ops[3].u.block_id);
+            return true;
+        }
+
+        case MI_T2_BCI: {
+            uint32_t a  = gp_num(ins->ops[0].u.preg);
+            int64_t imm = ins->ops[1].u.imm;
+            MCond mc    = ins->ops[2].u.cond;
+            enc_cmpi(ctx, a, imm, s390_cond_is_unsigned(mc));
+            enc_brcl_block(ctx, s390_int_mask(mc), ins->ops[3].u.block_id);
+            return true;
+        }
+
+        case MI_T2_FBC: {
+            uint32_t a = fp_num(ins->ops[0].u.preg);
+            uint32_t b = fp_num(ins->ops[1].u.preg);
+            MCond mc   = ins->ops[2].u.cond;
+            enc_rre(ctx, ins->width == 8u ? 0xB319u : 0xB309u, a, b);
+            enc_brcl_block(ctx, s390_fp_mask(mc, ins->aux_id), ins->ops[3].u.block_id);
+            return true;
+        }
+
+        case MI_T2_BR_NZ:
+            enc_ri(ctx, 0xA7u, gp_num(ins->ops[0].u.preg), 0x1u, 255u); /* tmll */
+            enc_brcl_block(ctx, 7u, ins->ops[1].u.block_id);            /* jgne */
+            return true;
+
+        case MI_T2_BR_Z:
+            enc_ri(ctx, 0xA7u, gp_num(ins->ops[0].u.preg), 0x1u, 255u); /* tmll */
+            enc_brcl_block(ctx, 8u, ins->ops[1].u.block_id);            /* jge */
+            return true;
+
+        case MI_T2_SWITCH_TBL: {
+            uint32_t idx  = gp_num(ins->ops[0].u.preg);
+            uint32_t jtid = ins->ops[1].u.jtable_id;
+            char jt_name[64];
+            snprintf(jt_name, sizeof(jt_name), ".Ljt_%u_%u", ctx->cur_fn_idx, jtid);
+            uint32_t jt_sym = pir_obj_find_or_add_sym(ctx->obj, jt_name, true);
+            enc_rxy_rsy(ctx, 0xEBu, Z_R1, idx, 0u, 3, 0x0Du);           /* sllg %r1, idx, 3 */
+            enc_larl_sym(ctx, Z_R0, jt_sym);                            /* larl %r0, .Ljt */
+            enc_rre(ctx, 0xB908u, Z_R1, Z_R0);                          /* agr %r1, %r0 */
+            enc_rxy_rsy(ctx, 0xE3u, Z_R1, 0u, Z_R1, 0, 0x04u);          /* lg %r1, 0(%r1) */
+            enc_rr(ctx, 0x07u, 15u, Z_R1);                              /* br %r1 */
+            return true;
+        }
+
+        case MI_T2_CALL: {
+            uint32_t csym = pir_obj_find_or_add_sym(ctx->obj, ins->ops[0].u.sym.name, false);
+            enc_brasl_sym(ctx, Z_R14, csym, ins->ops[0].u.sym.offset);  /* brasl %r14, sym */
+            return true;
+        }
+
+        case MI_T2_CALL_IND:
+            enc_rr(ctx, 0x0Du, Z_R14, gp_num(ins->ops[0].u.preg));      /* basr %r14, r */
+            return true;
+
+        case MI_T2_DMB:
+            enc_rr(ctx, 0x07u, 14u, 0u);                                /* bcr 14, 0 */
+            return true;
+
+        case MI_T2_ATOMIC_RMW: {
+            uint32_t d  = gp_num(ins->ops[0].u.preg);
+            uint32_t p  = gp_num(ins->ops[1].u.preg);
+            uint32_t v  = gp_num(ins->ops[2].u.preg);
+            uint32_t op = ins->aux_id;
+            enc_rr(ctx, 0x07u, 14u, 0u);                                /* bcr 14, 0 */
+            if (ins->width == 8u) {
+                enc_rxy_rsy(ctx, 0xE3u, Z_R0, 0u, p, 0, 0x04u);         /* lg %r0, 0(p) */
+            } else {
+                enc_rxy_rsy(ctx, 0xE3u, Z_R0, 0u, p, 0, 0x16u);         /* llgf %r0, 0(p) */
+            }
+            uint64_t l_retry = cur_pos(ctx);
+            if (op == 0u)      enc_rrf(ctx, 0xB9E8u, v, 0u, Z_R1, Z_R0); /* agrk */
+            else if (op == 1u) enc_rrf(ctx, 0xB9E9u, v, 0u, Z_R1, Z_R0); /* sgrk */
+            else if (op == 2u) enc_rrf(ctx, 0xB9E4u, v, 0u, Z_R1, Z_R0); /* ngrk */
+            else if (op == 3u) enc_rrf(ctx, 0xB9E6u, v, 0u, Z_R1, Z_R0); /* ogrk */
+            else if (op == 4u) enc_rrf(ctx, 0xB9E7u, v, 0u, Z_R1, Z_R0); /* xgrk */
+            else               enc_rre(ctx, 0xB904u, Z_R1, v);           /* lgr  */
+            if (ins->width == 8u) {
+                enc_rxy_rsy(ctx, 0xEBu, Z_R0, Z_R1, p, 0, 0x30u);       /* csg %r0, %r1, 0(p) */
+            } else {
+                enc_rx_rs(ctx, 0xBAu, Z_R0, Z_R1, p, 0u);               /* cs %r0, %r1, 0(p) */
+            }
+            uint64_t br_retry = enc_brcl_placeholder(ctx, 7u);          /* jgne l_retry */
+            patch_brcl(ctx, br_retry, l_retry);
+            if (ins->width == 8u) enc_rre(ctx, 0xB904u, d, Z_R0);       /* lgr d, %r0 */
+            else                  enc_rre(ctx, 0xB916u, d, Z_R0);       /* llgfr d, %r0 */
+            enc_rr(ctx, 0x07u, 14u, 0u);                                /* bcr 14, 0 */
+            return true;
+        }
+
+        case MI_T2_ATOMIC_CAS: {
+            uint32_t old_r = gp_num(ins->ops[0].u.preg);
+            uint32_t ok_r  = gp_num(ins->ops[1].u.preg);
+            uint32_t p     = gp_num(ins->ops[2].u.preg);
+            uint32_t exp_r = gp_num(ins->ops[3].u.preg);
+            uint32_t des_r = gp_num(ins->ops[4].u.preg);
+            enc_rr(ctx, 0x07u, 14u, 0u);                                /* bcr 14, 0 */
+            enc_rre(ctx, 0xB904u, Z_R0, exp_r);                         /* lgr %r0, exp */
+            enc_rre(ctx, 0xB904u, Z_R1, des_r);                         /* lgr %r1, des */
+            if (ins->width == 8u) {
+                enc_rxy_rsy(ctx, 0xEBu, Z_R0, Z_R1, p, 0, 0x30u);       /* csg %r0, %r1, 0(p) */
+                enc_rre(ctx, 0xB904u, old_r, Z_R0);                     /* lgr old, %r0 */
+            } else {
+                enc_rx_rs(ctx, 0xBAu, Z_R0, Z_R1, p, 0u);               /* cs %r0, %r1, 0(p) */
+                enc_rre(ctx, 0xB916u, old_r, Z_R0);                     /* llgfr old, %r0 */
+            }
+            enc_ri(ctx, 0xA7u, ok_r, 0x9u, 0u);                         /* lghi ok, 0 */
+            enc_rie(ctx, 0xECu, ok_r, 8u, 1u, 0x46u);                   /* locghi ok, 1, 8 */
+            enc_rr(ctx, 0x07u, 14u, 0u);                                /* bcr 14, 0 */
+            return true;
+        }
+
+        case MI_T2_ADJ_SP: {
+            uint32_t d        = gp_num(ins->ops[0].u.preg);
+            uint32_t s        = gp_num(ins->ops[1].u.preg);
+            uint64_t al       = (uint64_t)ins->ops[2].u.imm;
+            if (al < 16u) al  = 16u;
+            uint64_t out_area = (uint64_t)ins->aux_id;
+            enc_li64(ctx, Z_R0, al - 1u);
+            enc_rrf(ctx, 0xB9E8u, Z_R0, 0u, Z_R1, s);                   /* agrk %r1, s, %r0 */
+            enc_li64(ctx, Z_R0, ~(al - 1u));
+            enc_rre(ctx, 0xB980u, Z_R1, Z_R0);                          /* ngr %r1, %r0 */
+            if (al > 16u) {
+                enc_li64(ctx, Z_R0, al);
+                enc_rre(ctx, 0xB908u, Z_R1, Z_R0);                      /* agr %r1, %r0 */
+            }
+            enc_rre(ctx, 0xB909u, Z_R15, Z_R1);                         /* sgr %r15, %r1 */
+            enc_rxy_rsy(ctx, 0xE3u, Z_R11, 0u, Z_R15, 0, 0x24u);        /* stg %r11, 0(%r15) */
+            if (fits_s16((int64_t)out_area)) {
+                enc_rie(ctx, 0xECu, d, Z_R15, (uint16_t)(int16_t)out_area, 0xD9u); /* aghik */
+            } else {
+                enc_li64(ctx, Z_R0, out_area);
+                enc_rrf(ctx, 0xB9E8u, Z_R0, 0u, d, Z_R15);              /* agrk d, %r15, %r0 */
+            }
+            if (al > 16u) {
+                enc_li64(ctx, Z_R0, al - 1u);
+                enc_rre(ctx, 0xB908u, d, Z_R0);                         /* agr d, %r0 */
+                enc_li64(ctx, Z_R0, ~(al - 1u));
+                enc_rre(ctx, 0xB980u, d, Z_R0);                         /* ngr d, %r0 */
+            }
+            return true;
+        }
+
+        case MI_VA_START: {
+            uint32_t ap = gp_num(ins->ops[0].u.preg);
+            int64_t gpr = ins->ops[1].u.imm;
+            int64_t fpr = ins->ops[2].u.imm;
+            int64_t oaa = ins->ops[3].u.imm;
+            enc_ri(ctx, 0xA7u, Z_R0, 0x9u, (uint16_t)(int16_t)gpr);     /* lghi %r0, gpr */
+            enc_rxy_rsy(ctx, 0xE3u, Z_R0, 0u, ap, 0, 0x24u);            /* stg %r0, 0(ap) */
+            enc_ri(ctx, 0xA7u, Z_R0, 0x9u, (uint16_t)(int16_t)fpr);     /* lghi %r0, fpr */
+            enc_rxy_rsy(ctx, 0xE3u, Z_R0, 0u, ap, 8, 0x24u);            /* stg %r0, 8(ap) */
+            if (fits_s20(oaa)) {
+                enc_rxy_rsy(ctx, 0xE3u, Z_R0, 0u, Z_R11, oaa, 0x71u);   /* lay %r0, oaa(%r11) */
+            } else {
+                enc_li64(ctx, Z_R0, (uint64_t)oaa);
+                enc_rre(ctx, 0xB908u, Z_R0, Z_R11);                     /* agr %r0, %r11 */
+            }
+            enc_rxy_rsy(ctx, 0xE3u, Z_R0, 0u, ap, 16, 0x24u);           /* stg %r0, 16(ap) */
+            enc_rxy_rsy(ctx, 0xE3u, Z_R11, 0u, ap, 24, 0x24u);          /* stg %r11, 24(ap) */
+            return true;
+        }
+
+        case MI_T2_TRAP:
+            emit16(ctx, 0x0000u);
+            return true;
+
+        case MI_NOP:
+            return true;
+
+        default:
+            return false;
+    }
+}
+
+/* ---- Emitter Vtable ---- */
+
+static PirObjSymBind s390x_bind(PirLinkage l) {
+    switch (l) {
+        case PIR_LINK_INTERNAL: return PIR_SYM_LOCAL;
+        case PIR_LINK_EXPORT:   return PIR_SYM_GLOBAL;
+        case PIR_LINK_WEAK:     return PIR_SYM_WEAK;
+        case PIR_LINK_HIDDEN:   return PIR_SYM_HIDDEN;
+        case PIR_LINK_EXTERN:   return PIR_SYM_GLOBAL;
+    }
+    return PIR_SYM_LOCAL;
+}
+
+static bool s390x_obj_emit_header(PirCodeEmitter *em, const PirModule *mod,
+                                  const PirTargetSpec *target) {
+    (void)mod;
+    (void)target;
+    S390EncCtx *ctx = (S390EncCtx *)em->ctx;
+    (void)pir_obj_get_section(ctx->obj, PIR_SEC_TEXT, NULL);
+    return true;
+}
+
+static bool s390x_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
+    (void)mod;
+    S390EncCtx *ctx = (S390EncCtx *)em->ctx;
+    const PirFunction *fn = mf->pir_fn;
+
+    if (fn->section && fn->section[0] != '\0') {
+        ctx->cur_sec = pir_obj_get_custom_section(ctx->obj, fn->section, true, false, false, false);
+    } else {
+        ctx->cur_sec = pir_obj_get_section(ctx->obj, PIR_SEC_TEXT, NULL);
+    }
+    ctx->cur_fn_idx = mf->fn_index;
+    ctx->fix_len    = 0u;
+    ctx->cpool_len  = 0u;
+    ctx->spool_len  = 0u;
+
+    uint32_t *blk_redir = NULL;
+    bool     *blk_skip  = NULL;
+    pir_asm_build_blk_redir(mf, MI_T2_B, &blk_redir, &blk_skip);
+    ctx->blk_redir = blk_redir;
+
+    pir_obj_sec_align(ctx->obj, ctx->cur_sec, 8u);
+    uint64_t fn_start = cur_pos(ctx);
+    uint32_t fn_sym   = pir_obj_define_sym(ctx->obj, fn->name, false, ctx->cur_sec,
+                                           fn_start, 0u, s390x_bind(fn->linkage), PIR_SYM_FUNC);
+    uint32_t jt_base_sym = fn_sym;
+    if (mf->jtables.len > 0u) {
+        char base_name[64];
+        snprintf(base_name, sizeof(base_name), ".Lfn_jt_%u", mf->fn_index);
+        jt_base_sym = pir_obj_define_sym(ctx->obj, base_name, true, ctx->cur_sec,
+                                         fn_start, 0u, PIR_SYM_LOCAL, PIR_SYM_NOTYPE);
+    }
+
+    uint64_t *blk_off = (uint64_t *)calloc((size_t)mf->blocks.len + 1u, sizeof(uint64_t));
+    if (!blk_off) abort();
+
+    bool ok = true;
+    for (uint32_t b = 0u; b < mf->blocks.len && ok; ++b) {
+        if (b > 0u && blk_skip && blk_skip[b]) continue;
+        blk_off[b] = cur_pos(ctx);
+        uint32_t next_live = UINT32_MAX;
+        for (uint32_t nb = b + 1u; nb < mf->blocks.len; ++nb) {
+            if (!blk_skip || !blk_skip[nb]) {
+                next_live = nb;
+                break;
+            }
+        }
+        const MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len && ok; ++j) {
+            const MInst *ins = &blk->insts.data[j];
+            if (j + 1u == blk->insts.len && ins->op == MI_T2_B &&
+                redir_blk(ctx, ins->ops[0].u.block_id) == next_live) {
+                continue;
+            }
+            ok = encode_inst(ctx, mf, ins);
+        }
+    }
+
+    /* Resolve intra-function brcl branches (32-bit signed halfword disp: +-4 GiB) */
+    for (uint32_t fi = 0u; fi < ctx->fix_len && ok; ++fi) {
+        const S390Fixup *fx = &ctx->fixups[fi];
+        uint64_t dst = blk_off[fx->target_b];
+        int64_t diff = (int64_t)dst - (int64_t)fx->pos;
+        if ((diff & 1) != 0 || (diff / 2) < -2147483648LL || (diff / 2) > 2147483647LL) {
+            ok = false;
+            break;
+        }
+        patch_brcl(ctx, fx->pos, dst);
+    }
+
+    pir_obj_set_sym_size(ctx->obj, fn_sym, cur_pos(ctx) - fn_start);
+
+    /* Emit per-function .rodata literal pools and switch jump tables */
+    if (ok && (ctx->cpool_len > 0u || ctx->spool_len > 0u || mf->jtables.len > 0u)) {
+        uint32_t ro_sec = pir_obj_get_section(ctx->obj, PIR_SEC_RODATA, NULL);
+
+        for (uint32_t i = 0u; i < ctx->cpool_len; ++i) {
+            const S390ConstLit *cl = &ctx->cpool[i];
+            pir_obj_sec_align(ctx->obj, ro_sec, 8u);
+            uint64_t off = ctx->obj->secs[ro_sec].len;
+            char lname[64];
+            snprintf(lname, sizeof(lname), ".Lfc_%u_%u", mf->fn_index, i);
+            pir_obj_define_sym(ctx->obj, lname, true, ro_sec, off, (uint64_t)cl->width,
+                               PIR_SYM_LOCAL, PIR_SYM_NOTYPE);
+            if (cl->width == 8u) {
+                pir_obj_emit_u64_be(ctx->obj, ro_sec, cl->bits);
+            } else {
+                pir_obj_emit_u32_be(ctx->obj, ro_sec, (uint32_t)(cl->bits & 0xFFFFFFFFu));
+            }
+        }
+
+        for (uint32_t i = 0u; i < ctx->spool_len; ++i) {
+            const S390SymLit *sl = &ctx->spool[i];
+            pir_obj_sec_align(ctx->obj, ro_sec, 8u);
+            uint64_t off = ctx->obj->secs[ro_sec].len;
+            char lname[64];
+            snprintf(lname, sizeof(lname), ".Lsy_%u_%u", mf->fn_index, i);
+            pir_obj_define_sym(ctx->obj, lname, true, ro_sec, off, 8u,
+                               PIR_SYM_LOCAL, PIR_SYM_NOTYPE);
+            uint32_t target_sym = pir_obj_find_or_add_sym(ctx->obj, sl->name, false);
+            pir_obj_emit_u64_be(ctx->obj, ro_sec, 0u);
+            if (sl->is_tls) {
+                if (!ctx->obj->syms[target_sym].is_defined) {
+                    ctx->obj->syms[target_sym].type = PIR_SYM_TLS;
+                }
+                pir_obj_add_elf_reloc(ctx->obj, ro_sec, off, target_sym, R_390_TLS_LE64, 0);
+            } else {
+                pir_obj_add_reloc(ctx->obj, ro_sec, off, target_sym, PIR_REL_ABS64, sl->offset);
+            }
+        }
+
+        for (uint32_t j = 0u; j < mf->jtables.len; ++j) {
+            const MJTable *jt = &mf->jtables.data[j];
+            pir_obj_sec_align(ctx->obj, ro_sec, 8u);
+            uint64_t jt_off = ctx->obj->secs[ro_sec].len;
+            char jt_name[64];
+            snprintf(jt_name, sizeof(jt_name), ".Ljt_%u_%u", mf->fn_index, j);
+            pir_obj_define_sym(ctx->obj, jt_name, true, ro_sec, jt_off,
+                               (uint64_t)jt->num_entries * 8u, PIR_SYM_LOCAL, PIR_SYM_NOTYPE);
+            for (uint32_t e = 0u; e < jt->num_entries; ++e) {
+                uint32_t tgt       = redir_blk(ctx, jt->targets[e]);
+                uint64_t entry_off = ctx->obj->secs[ro_sec].len;
+                pir_obj_emit_u64_be(ctx->obj, ro_sec, 0u);
+                pir_obj_add_reloc(ctx->obj, ro_sec, entry_off, jt_base_sym, PIR_REL_ABS64,
+                                  (int64_t)(blk_off[tgt] - fn_start));
+            }
+        }
+    }
+
+    free(blk_off);
+    ctx->blk_redir = NULL;
+    free(blk_redir);
+    free(blk_skip);
+    return ok;
+}
+
+static bool s390x_obj_emit_globals(PirCodeEmitter *em, const PirModule *mod,
+                                   const PirTargetSpec *target) {
+    S390EncCtx *ctx = (S390EncCtx *)em->ctx;
+    return pir_obj_emit_globals(ctx->obj, mod, target);
+}
+
+static bool s390x_obj_emit_footer(PirCodeEmitter *em, const PirModule *mod,
+                                  const PirTargetSpec *target) {
+    (void)mod;
+    (void)target;
+    S390EncCtx *ctx = (S390EncCtx *)em->ctx;
+    free(ctx->fixups);
+    ctx->fixups    = NULL;
+    ctx->fix_len   = 0u;
+    ctx->fix_cap   = 0u;
+    free(ctx->cpool);
+    ctx->cpool     = NULL;
+    ctx->cpool_len = 0u;
+    ctx->cpool_cap = 0u;
+    free(ctx->spool);
+    ctx->spool     = NULL;
+    ctx->spool_len = 0u;
+    ctx->spool_cap = 0u;
+    return true;
+}
+
+void pir_s390x_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target) {
+    S390EncCtx *ctx = (S390EncCtx *)calloc(1u, sizeof(S390EncCtx));
+    if (!ctx) abort();
+    ctx->obj    = obj;
+    ctx->target = target;
+
+    em->ctx                = ctx;
+    em->emit_module_header = s390x_obj_emit_header;
+    em->emit_function      = s390x_obj_emit_function;
+    em->emit_globals       = s390x_obj_emit_globals;
+    em->emit_module_footer = s390x_obj_emit_footer;
+}

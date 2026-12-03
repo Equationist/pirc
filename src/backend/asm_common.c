@@ -1538,32 +1538,33 @@ typedef struct {
                       const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
     bool (*frame_lower)(MFunc *mf, PirDiag *diag);
     void (*asm_emitter_init)(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+    void (*obj_emitter_init)(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 } PirBackendDesc;
 
 static const PirBackendDesc PIR_BACKENDS[] = {
-    { PIR_ARCH_ARM64,       pir_arm64_isel_func,   pir_arm64_frame_lower,   pir_arm64_asm_emitter_init       },
-    { PIR_ARCH_X86_64,      pir_x64_isel_func,     pir_x64_frame_lower,     pir_x64_asm_emitter_init         },
-    { PIR_ARCH_I386,        pir_i386_isel_func,    pir_i386_frame_lower,    pir_i386_asm_emitter_init        },
-    { PIR_ARCH_RV32,        pir_rv32_isel_func,    pir_rv32_frame_lower,    pir_rv32_asm_emitter_init        },
-    { PIR_ARCH_RV64,        pir_rv64_isel_func,    pir_rv64_frame_lower,    pir_rv64_asm_emitter_init        },
-    { PIR_ARCH_LOONGARCH64, pir_rv64_isel_func,    pir_rv64_frame_lower,    pir_loongarch64_asm_emitter_init },
-    { PIR_ARCH_PPC32,       pir_ppc32_isel_func,   pir_ppc32_frame_lower,   pir_ppc32_asm_emitter_init       },
-    { PIR_ARCH_PPC64,       pir_ppc64_isel_func,   pir_ppc64_frame_lower,   pir_ppc64_asm_emitter_init       },
-    { PIR_ARCH_AVR,         pir_avr_isel_func,     pir_avr_frame_lower,     pir_avr_asm_emitter_init         },
-    { PIR_ARCH_MSP430,      pir_msp430_isel_func,  pir_msp430_frame_lower,  pir_msp430_asm_emitter_init      },
-    { PIR_ARCH_M68K,        pir_m68k_isel_func,    pir_m68k_frame_lower,    pir_m68k_asm_emitter_init        },
-    { PIR_ARCH_SPARC32,     pir_sparc32_isel_func, pir_sparc32_frame_lower, pir_sparc32_asm_emitter_init     },
-    { PIR_ARCH_SPARC64,     pir_sparc64_isel_func, pir_sparc64_frame_lower, pir_sparc64_asm_emitter_init     },
-    { PIR_ARCH_MIPS32,      pir_mips32_isel_func,  pir_mips32_frame_lower,  pir_mips32_asm_emitter_init      },
-    { PIR_ARCH_MIPS64,      pir_mips64_isel_func,  pir_mips64_frame_lower,  pir_mips64_asm_emitter_init      },
-    { PIR_ARCH_S390X,       pir_s390x_isel_func,   pir_s390x_frame_lower,   pir_s390x_asm_emitter_init       },
-    { PIR_ARCH_THUMB2,      pir_thumb2_isel_func,  pir_thumb2_frame_lower,  pir_thumb2_asm_emitter_init      },
-    { PIR_ARCH_THUMB1,      pir_thumb2_isel_func,  pir_thumb2_frame_lower,  pir_thumb1_asm_emitter_init      },
-    { PIR_ARCH_ARM32,       pir_thumb2_isel_func,  pir_thumb2_frame_lower,  pir_arm32_asm_emitter_init       },
-    { PIR_ARCH_XTENSA,      pir_xtensa_isel_func,  pir_xtensa_frame_lower,  pir_xtensa_asm_emitter_init      },
-    { PIR_ARCH_PIC18,       pir_pic_isel_func,     pir_pic_frame_lower,     pir_pic18_asm_emitter_init       },
-    { PIR_ARCH_PIC16,       pir_pic_isel_func,     pir_pic_frame_lower,     pir_pic16_asm_emitter_init       },
-    { PIR_ARCH_I8051,       pir_i8051_isel_func,   pir_i8051_frame_lower,   pir_i8051_asm_emitter_init       },
+    { PIR_ARCH_ARM64,       pir_arm64_isel_func,   pir_arm64_frame_lower,   pir_arm64_asm_emitter_init,       pir_arm64_obj_emitter_init       },
+    { PIR_ARCH_X86_64,      pir_x64_isel_func,     pir_x64_frame_lower,     pir_x64_asm_emitter_init,         pir_x64_obj_emitter_init         },
+    { PIR_ARCH_I386,        pir_i386_isel_func,    pir_i386_frame_lower,    pir_i386_asm_emitter_init,        pir_i386_obj_emitter_init        },
+    { PIR_ARCH_RV32,        pir_rv32_isel_func,    pir_rv32_frame_lower,    pir_rv32_asm_emitter_init,        pir_rv32_obj_emitter_init        },
+    { PIR_ARCH_RV64,        pir_rv64_isel_func,    pir_rv64_frame_lower,    pir_rv64_asm_emitter_init,        pir_rv64_obj_emitter_init        },
+    { PIR_ARCH_LOONGARCH64, pir_rv64_isel_func,    pir_rv64_frame_lower,    pir_loongarch64_asm_emitter_init, pir_loongarch64_obj_emitter_init },
+    { PIR_ARCH_PPC32,       pir_ppc32_isel_func,   pir_ppc32_frame_lower,   pir_ppc32_asm_emitter_init,       pir_ppc32_obj_emitter_init       },
+    { PIR_ARCH_PPC64,       pir_ppc64_isel_func,   pir_ppc64_frame_lower,   pir_ppc64_asm_emitter_init,       pir_ppc64_obj_emitter_init       },
+    { PIR_ARCH_AVR,         pir_avr_isel_func,     pir_avr_frame_lower,     pir_avr_asm_emitter_init,         pir_avr_obj_emitter_init         },
+    { PIR_ARCH_MSP430,      pir_msp430_isel_func,  pir_msp430_frame_lower,  pir_msp430_asm_emitter_init,      pir_msp430_obj_emitter_init      },
+    { PIR_ARCH_M68K,        pir_m68k_isel_func,    pir_m68k_frame_lower,    pir_m68k_asm_emitter_init,        pir_m68k_obj_emitter_init        },
+    { PIR_ARCH_SPARC32,     pir_sparc32_isel_func, pir_sparc32_frame_lower, pir_sparc32_asm_emitter_init,     pir_sparc32_obj_emitter_init     },
+    { PIR_ARCH_SPARC64,     pir_sparc64_isel_func, pir_sparc64_frame_lower, pir_sparc64_asm_emitter_init,     pir_sparc64_obj_emitter_init     },
+    { PIR_ARCH_MIPS32,      pir_mips32_isel_func,  pir_mips32_frame_lower,  pir_mips32_asm_emitter_init,      pir_mips32_obj_emitter_init      },
+    { PIR_ARCH_MIPS64,      pir_mips64_isel_func,  pir_mips64_frame_lower,  pir_mips64_asm_emitter_init,      pir_mips64_obj_emitter_init      },
+    { PIR_ARCH_S390X,       pir_s390x_isel_func,   pir_s390x_frame_lower,   pir_s390x_asm_emitter_init,       pir_s390x_obj_emitter_init       },
+    { PIR_ARCH_THUMB2,      pir_thumb2_isel_func,  pir_thumb2_frame_lower,  pir_thumb2_asm_emitter_init,      pir_thumb2_obj_emitter_init      },
+    { PIR_ARCH_THUMB1,      pir_thumb2_isel_func,  pir_thumb2_frame_lower,  pir_thumb1_asm_emitter_init,      pir_thumb1_obj_emitter_init      },
+    { PIR_ARCH_ARM32,       pir_thumb2_isel_func,  pir_thumb2_frame_lower,  pir_arm32_asm_emitter_init,       pir_arm32_obj_emitter_init       },
+    { PIR_ARCH_XTENSA,      pir_xtensa_isel_func,  pir_xtensa_frame_lower,  pir_xtensa_asm_emitter_init,      pir_xtensa_obj_emitter_init      },
+    { PIR_ARCH_PIC18,       pir_pic_isel_func,     pir_pic_frame_lower,     pir_pic18_asm_emitter_init,       pir_pic18_obj_emitter_init       },
+    { PIR_ARCH_PIC16,       pir_pic_isel_func,     pir_pic_frame_lower,     pir_pic16_asm_emitter_init,       pir_pic16_obj_emitter_init       },
+    { PIR_ARCH_I8051,       pir_i8051_isel_func,   pir_i8051_frame_lower,   pir_i8051_asm_emitter_init,       pir_i8051_obj_emitter_init       },
 };
 
 static const PirBackendDesc *find_backend_desc(PirArch arch) {
@@ -1644,7 +1645,8 @@ bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
 
 bool pir_backend_can_emit_obj_direct(const PirModule *mod, const PirTargetSpec *target) {
     if (!mod || !target) return false;
-    if (target->arch != PIR_ARCH_ARM64 && target->arch != PIR_ARCH_X86_64) return false;
+    const PirBackendDesc *bd = find_backend_desc(target->arch);
+    if (!bd || !bd->obj_emitter_init) return false;
     if (mod->module_asms.len > 0u) return false;
     if (mod->files.len > 0u || mod->dbg_recs.len > 0u) return false;
     if (target->caps.unwind_model == PIR_UNWIND_TABLE) return false;
@@ -1658,7 +1660,7 @@ bool pir_backend_can_emit_obj_direct(const PirModule *mod, const PirTargetSpec *
 bool pir_backend_emit_obj(const PirModule *mod, const PirTargetSpec *target,
                           const char *output_path, PirDiag *diag) {
     const PirBackendDesc *bd = find_backend_desc(target->arch);
-    if (!bd || (target->arch != PIR_ARCH_ARM64 && target->arch != PIR_ARCH_X86_64)) {
+    if (!bd || !bd->obj_emitter_init) {
         pir_diag_error(diag, 0u, 0u,
                        "direct object emission for target '%s' is not supported",
                        target->triple);
@@ -1669,11 +1671,7 @@ bool pir_backend_emit_obj(const PirModule *mod, const PirTargetSpec *target,
     pir_obj_init(&obj, target);
 
     PirCodeEmitter em;
-    if (target->arch == PIR_ARCH_ARM64) {
-        pir_arm64_obj_emitter_init(&em, &obj, target);
-    } else {
-        pir_x64_obj_emitter_init(&em, &obj, target);
-    }
+    bd->obj_emitter_init(&em, &obj, target);
 
     bool ok = em.emit_module_header(&em, mod, target);
 

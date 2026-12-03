@@ -59,110 +59,131 @@ bool pir_rv32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
                         const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
 bool pir_rv32_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_rv32_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_rv32_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
 /* RISC-V 64-bit (RV64IMAFD) backend passes */
 bool pir_rv64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                         const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
 bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_rv64_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_rv64_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
 /* PowerPC 32-bit Big-Endian (SysV SVR4) backend passes */
 bool pir_ppc32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                          const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
 bool pir_ppc32_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_ppc32_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_ppc32_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
 /* PowerPC 64-bit Little-Endian (ELFv2 / POWER8) backend passes */
 bool pir_ppc64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                          const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
 bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_ppc64_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_ppc64_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
 /* AVR 8-bit / 16-bit-pair (ATmega1280) backend passes */
 bool pir_avr_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                        const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
 bool pir_avr_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_avr_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_avr_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
 /* TI MSP430 (16-bit Von Neumann, msp430-unknown-elf) backend passes */
 bool pir_msp430_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                           const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
 bool pir_msp430_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_msp430_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_msp430_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
 /* Motorola 68000 / 68040 (big-endian, FPU %fp0..%fp7) backend passes */
 bool pir_m68k_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                         const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
 bool pir_m68k_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_m68k_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_m68k_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
 /* SPARC 32-bit Big-Endian (SPARCv8, register windows + FPU %f0..%f31) backend passes */
 bool pir_sparc32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                            const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
 bool pir_sparc32_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_sparc32_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_sparc32_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
 /* SPARC 64-bit Big-Endian (SPARCv9, +2047 stack bias, register windows + FPU) backend passes */
 bool pir_sparc64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                            const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
 bool pir_sparc64_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_sparc64_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_sparc64_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
 /* MIPS 32-bit (MIPS32r2 BE/LE, O32 ABI, CP1 FPU) backend passes */
 bool pir_mips32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                           const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
 bool pir_mips32_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_mips32_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_mips32_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
 /* MIPS 64-bit (MIPS64r2 BE/LE, N64 ABI, 64-bit CP1 FPU) backend passes */
 bool pir_mips64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                           const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
 bool pir_mips64_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_mips64_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_mips64_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
 /* IBM s390x (SystemZ z13, 64-bit Big-Endian, ELF ABI) backend passes */
 bool pir_s390x_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                          const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
 bool pir_s390x_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_s390x_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_s390x_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
 /* LoongArch64 (LP64D, 64-bit Little-Endian) backend emitter (shares rv64 isel/frame) */
 void pir_loongarch64_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_loongarch64_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
 /* ARM Thumb-2 (ARMv7E-M, Cortex-M7 FPv5-D16) & ARM32 (ARMv7-A VFPv3-D16) backend passes */
 bool pir_thumb2_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                           const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
 bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_thumb2_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_thumb2_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
 /* ARM Cortex-M0 / M0+ (ARMv6-M Thumb-1, soft-float, 16-bit ISA) emitter */
 void pir_thumb1_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_thumb1_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 void pir_arm32_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_arm32_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
 /* x86 32-bit (i386 / SysV cdecl + SSE2 scalar FP) backend passes */
 bool pir_i386_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                         const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
 bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_i386_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_i386_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
 /* Xtensa (32-bit Little-Endian, Call0 ABI, soft-float) backend passes */
 bool pir_xtensa_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                           const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
 bool pir_xtensa_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_xtensa_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_xtensa_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
 /* Microchip PIC18 & PIC16 Enhanced Mid-Range (16-bit pair, Harvard) backend passes */
 bool pir_pic_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                        const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
 bool pir_pic_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_pic18_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_pic18_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 void pir_pic16_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_pic16_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
 /* Intel 8051 / MCS-51 (16-bit pair ABI over IRAM + XDATA) backend passes */
 bool pir_i8051_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                          const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
 bool pir_i8051_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_i8051_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_i8051_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
 /* Top-level backend drivers: lower every defined function to post-regalloc MFunc
  * and stream through either the text assembly emitter or direct object emitter. */

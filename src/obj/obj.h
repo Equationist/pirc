@@ -49,7 +49,10 @@ typedef enum {
     /* Generic data relocations */
     PIR_REL_ABS64,              /* 64-bit absolute pointer + addend */
     PIR_REL_ABS32,              /* 32-bit absolute pointer + addend */
+    PIR_REL_ABS16,              /* 16-bit absolute pointer + addend */
+    PIR_REL_ABS16_PM,           /* 16-bit program-memory (word) pointer (AVR) */
     PIR_REL_REL32,              /* 32-bit delta (sym + addend - sub_sym, or PC-relative) */
+    PIR_REL_ELF_RAW,            /* Architecture-specific raw ELF r_type in raw_type */
     /* AArch64 relocations */
     PIR_REL_A64_CALL26,         /* BL sym */
     PIR_REL_A64_JUMP26,         /* B sym */
@@ -82,6 +85,7 @@ typedef struct {
     uint32_t        sym_idx;
     uint32_t        sub_sym_idx; /* UINT32_MAX unless PIR_REL_REL32 subtractor */
     PirObjRelocKind kind;
+    uint32_t        raw_type;    /* Raw ELF r_type when kind == PIR_REL_ELF_RAW */
     int64_t         addend;
 } PirObjReloc;
 
@@ -108,12 +112,15 @@ typedef struct {
     uint64_t       size;
     PirObjSymBind  bind;
     PirObjSymType  type;
+    uint8_t        elf_other;   /* Extra ELF st_other bits (e.g. PPC64 local entry) */
     bool           is_defined;
     bool           raw_name;    /* True => do not prepend '_' on Mach-O (e.g. l_pir_tlv_init_*) */
 } PirObjSym;
 
 typedef struct {
     const PirTargetSpec *target;
+    uint32_t             elf_flags;   /* Optional ELF e_flags override (0 = use target default) */
+    bool                 has_elf_flags;
     PirObjSec           *secs;
     uint32_t             sec_len;
     uint32_t             sec_cap;
@@ -141,8 +148,18 @@ void     pir_obj_emit_u8(PirObj *obj, uint32_t sec_idx, uint8_t v);
 void     pir_obj_emit_u16_le(PirObj *obj, uint32_t sec_idx, uint16_t v);
 void     pir_obj_emit_u32_le(PirObj *obj, uint32_t sec_idx, uint32_t v);
 void     pir_obj_emit_u64_le(PirObj *obj, uint32_t sec_idx, uint64_t v);
+void     pir_obj_emit_u16_be(PirObj *obj, uint32_t sec_idx, uint16_t v);
+void     pir_obj_emit_u32_be(PirObj *obj, uint32_t sec_idx, uint32_t v);
+void     pir_obj_emit_u64_be(PirObj *obj, uint32_t sec_idx, uint64_t v);
+void     pir_obj_emit_u16(PirObj *obj, uint32_t sec_idx, uint16_t v);
+void     pir_obj_emit_u32(PirObj *obj, uint32_t sec_idx, uint32_t v);
+void     pir_obj_emit_u64(PirObj *obj, uint32_t sec_idx, uint64_t v);
+void     pir_obj_patch_u16_le(PirObj *obj, uint32_t sec_idx, uint64_t offset, uint16_t v);
+void     pir_obj_patch_u16_be(PirObj *obj, uint32_t sec_idx, uint64_t offset, uint16_t v);
 void     pir_obj_patch_u32_le(PirObj *obj, uint32_t sec_idx, uint64_t offset, uint32_t v);
+void     pir_obj_patch_u32_be(PirObj *obj, uint32_t sec_idx, uint64_t offset, uint32_t v);
 void     pir_obj_patch_u64_le(PirObj *obj, uint32_t sec_idx, uint64_t offset, uint64_t v);
+void     pir_obj_patch_u64_be(PirObj *obj, uint32_t sec_idx, uint64_t offset, uint64_t v);
 
 /* Symbol management */
 uint32_t pir_obj_find_or_add_sym(PirObj *obj, const char *name, bool raw_name);
@@ -150,6 +167,7 @@ uint32_t pir_obj_define_sym(PirObj *obj, const char *name, bool raw_name,
                             uint32_t sec_idx, uint64_t offset, uint64_t size,
                             PirObjSymBind bind, PirObjSymType type);
 void     pir_obj_set_sym_size(PirObj *obj, uint32_t sym_idx, uint64_t size);
+void     pir_obj_set_sym_other(PirObj *obj, uint32_t sym_idx, uint8_t elf_other);
 void     pir_obj_mark_weak_undef(PirObj *obj, const char *name);
 
 /* Relocations */
@@ -158,6 +176,8 @@ void     pir_obj_add_reloc(PirObj *obj, uint32_t sec_idx, uint64_t offset,
 void     pir_obj_add_reloc_sub(PirObj *obj, uint32_t sec_idx, uint64_t offset,
                                uint32_t sym_idx, uint32_t sub_sym_idx,
                                PirObjRelocKind kind, int64_t addend);
+void     pir_obj_add_elf_reloc(PirObj *obj, uint32_t sec_idx, uint64_t offset,
+                               uint32_t sym_idx, uint32_t elf_r_type, int64_t addend);
 
 /* Emit all module globals, TLS variables, weak externs, and symbol aliases */
 bool     pir_obj_emit_globals(PirObj *obj, const PirModule *mod, const PirTargetSpec *target);

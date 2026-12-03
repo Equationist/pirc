@@ -29,43 +29,43 @@ BACKEND_SRCS  := src/backend/mir.c src/backend/regalloc.c src/backend/asm_common
                  src/backend/x64/x64_isel.c src/backend/x64/x64_frame.c \
                  src/backend/x64/x64_asm.c src/backend/x64/x64_encode.c \
                  src/backend/rv32/rv32_isel.c src/backend/rv32/rv32_frame.c \
-                 src/backend/rv32/rv32_asm.c \
+                 src/backend/rv32/rv32_asm.c src/backend/rv32/rv32_encode.c \
                  src/backend/rv64/rv64_isel.c src/backend/rv64/rv64_frame.c \
-                 src/backend/rv64/rv64_asm.c \
+                 src/backend/rv64/rv64_asm.c src/backend/rv64/rv64_encode.c \
                  src/backend/ppc32/ppc32_isel.c src/backend/ppc32/ppc32_frame.c \
-                 src/backend/ppc32/ppc32_asm.c \
+                 src/backend/ppc32/ppc32_asm.c src/backend/ppc32/ppc32_encode.c \
                  src/backend/ppc64/ppc64_isel.c src/backend/ppc64/ppc64_frame.c \
-                 src/backend/ppc64/ppc64_asm.c \
+                 src/backend/ppc64/ppc64_asm.c src/backend/ppc64/ppc64_encode.c \
                  src/backend/avr/avr_isel.c src/backend/avr/avr_frame.c \
-                 src/backend/avr/avr_asm.c \
+                 src/backend/avr/avr_asm.c src/backend/avr/avr_encode.c \
                  src/backend/msp430/msp430_isel.c src/backend/msp430/msp430_frame.c \
-                 src/backend/msp430/msp430_asm.c \
+                 src/backend/msp430/msp430_asm.c src/backend/msp430/msp430_encode.c \
                  src/backend/m68k/m68k_isel.c src/backend/m68k/m68k_frame.c \
-                 src/backend/m68k/m68k_asm.c \
+                 src/backend/m68k/m68k_asm.c src/backend/m68k/m68k_encode.c \
                  src/backend/sparc32/sparc32_isel.c src/backend/sparc32/sparc32_frame.c \
-                 src/backend/sparc32/sparc32_asm.c \
+                 src/backend/sparc32/sparc32_asm.c src/backend/sparc32/sparc32_encode.c \
                  src/backend/sparc64/sparc64_isel.c src/backend/sparc64/sparc64_frame.c \
-                 src/backend/sparc64/sparc64_asm.c \
+                 src/backend/sparc64/sparc64_asm.c src/backend/sparc64/sparc64_encode.c \
                  src/backend/mips32/mips32_isel.c src/backend/mips32/mips32_frame.c \
-                 src/backend/mips32/mips32_asm.c \
+                 src/backend/mips32/mips32_asm.c src/backend/mips32/mips32_encode.c \
                  src/backend/mips64/mips64_isel.c src/backend/mips64/mips64_frame.c \
-                 src/backend/mips64/mips64_asm.c \
+                 src/backend/mips64/mips64_asm.c src/backend/mips64/mips64_encode.c \
                  src/backend/s390x/s390x_isel.c src/backend/s390x/s390x_frame.c \
-                 src/backend/s390x/s390x_asm.c \
-                 src/backend/loongarch64/loongarch64_asm.c \
+                 src/backend/s390x/s390x_asm.c src/backend/s390x/s390x_encode.c \
+                 src/backend/loongarch64/loongarch64_asm.c src/backend/loongarch64/loongarch64_encode.c \
                  src/backend/thumb2/thumb2_isel.c src/backend/thumb2/thumb2_frame.c \
-                 src/backend/thumb2/thumb2_asm.c \
-                 src/backend/thumb1/thumb1_asm.c \
-                 src/backend/arm32/arm32_asm.c \
+                 src/backend/thumb2/thumb2_asm.c src/backend/thumb2/thumb2_encode.c \
+                 src/backend/thumb1/thumb1_asm.c src/backend/thumb1/thumb1_encode.c \
+                 src/backend/arm32/arm32_asm.c src/backend/arm32/arm32_encode.c \
                  src/backend/i386/i386_isel.c src/backend/i386/i386_frame.c \
-                 src/backend/i386/i386_asm.c \
+                 src/backend/i386/i386_asm.c src/backend/i386/i386_encode.c \
                  src/backend/xtensa/xtensa_isel.c src/backend/xtensa/xtensa_frame.c \
-                 src/backend/xtensa/xtensa_asm.c \
+                 src/backend/xtensa/xtensa_asm.c src/backend/xtensa/xtensa_encode.c \
                  src/backend/pic18/pic_isel.c src/backend/pic18/pic_frame.c \
-                 src/backend/pic18/pic18_asm.c \
-                 src/backend/pic16/pic16_asm.c \
+                 src/backend/pic18/pic18_asm.c src/backend/pic18/pic18_encode.c \
+                 src/backend/pic16/pic16_asm.c src/backend/pic16/pic16_encode.c \
                  src/backend/i8051/i8051_isel.c src/backend/i8051/i8051_frame.c \
-                 src/backend/i8051/i8051_asm.c
+                 src/backend/i8051/i8051_asm.c src/backend/i8051/i8051_encode.c
 CORE_SRCS     := $(COMMON_SRCS) $(TARGET_SRCS) $(ANALYSIS_SRCS) $(IR_SRCS) $(LOWER_SRCS) $(OPT_SRCS) $(INTERP_SRCS) $(OBJ_SRCS) $(BACKEND_SRCS)
 HEADERS       := src/common/arena.h src/common/vec.h src/common/diag.h src/common/symset.h \
                  src/target/target.h src/target/abi.h \
