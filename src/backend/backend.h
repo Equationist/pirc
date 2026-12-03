@@ -12,6 +12,7 @@
 #include "backend/mir.h"
 #include "common/diag.h"
 #include "ir/ir.h"
+#include "obj/obj.h"
 
 /* =========================================================================
  * CodeEmitter Vtable (Shared between Phase 1 ASM and M9 Direct Obj Emitters)
@@ -44,12 +45,14 @@ bool pir_arm64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
                          const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
 bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_arm64_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_arm64_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
 /* x86-64 backend passes (M8) */
 bool pir_x64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                        const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
 bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_x64_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_x64_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
 /* RISC-V 32-bit (RV32IMAFD) backend passes */
 bool pir_rv32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
@@ -161,9 +164,12 @@ bool pir_i8051_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
 bool pir_i8051_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_i8051_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
 
-/* Top-level backend driver: lowers every defined function to post-regalloc MFunc
- * and streams through the selected CodeEmitter. */
+/* Top-level backend drivers: lower every defined function to post-regalloc MFunc
+ * and stream through either the text assembly emitter or direct object emitter. */
 bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
                           FILE *out, PirDiag *diag);
+bool pir_backend_can_emit_obj_direct(const PirModule *mod, const PirTargetSpec *target);
+bool pir_backend_emit_obj(const PirModule *mod, const PirTargetSpec *target,
+                          const char *output_path, PirDiag *diag);
 
 #endif /* PIR_BACKEND_BACKEND_H */

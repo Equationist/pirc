@@ -151,6 +151,8 @@ static void print_usage(void) {
             "  --interp            Lower to LIR, verify LIR, and execute @main in sanitizer\n"
             "  -S | --emit-asm     Lower, optimize, and emit target assembly\n"
             "  -c                  Lower, optimize, and emit native object file (.o)\n"
+            "  --direct-obj        Require direct in-process object emission for -c\n"
+            "  --use-external-as   Force external assembler for -c instead of direct emitter\n"
             "  -o <file>           Output file path for -S / --emit-asm / -c\n"
             "  --target=<triple>   Override target triple (also: --target <triple>)\n"
             "  --caps=<profile>    Override backend caps (default|scalar|avx2|minimal)\n"
@@ -487,8 +489,10 @@ int main(int argc, char **argv) {
     bool do_emit_lir    = false;
     bool do_dump_layout = false;
     bool do_interp      = false;
-    bool do_emit_asm    = false;
-    bool do_emit_obj    = false;
+    bool do_emit_asm      = false;
+    bool do_emit_obj      = false;
+    bool force_direct_obj = false;
+    bool use_external_as  = false;
     int  opt_level      = 0;
     PirVerifyMode mode  = PIR_VERIFY_HIR;
     const char *target_override = NULL;
@@ -519,6 +523,10 @@ int main(int argc, char **argv) {
             do_emit_obj = true;
             do_verify   = true;
             want_hir    = true;
+        } else if (strcmp(arg, "--direct-obj") == 0) {
+            force_direct_obj = true;
+        } else if (strcmp(arg, "--use-external-as") == 0) {
+            use_external_as = true;
         } else if (strcmp(arg, "-o") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "pirc: '-o' requires an output file path\n");
@@ -785,29 +793,41 @@ int main(int argc, char **argv) {
                 rc = 1;
                 goto cleanup;
             }
-            char tmp_asm[] = "/tmp/pirc_obj_XXXXXX";
-            int tmp_fd = mkstemp(tmp_asm);
-            if (tmp_fd < 0) {
-                fprintf(stderr, "pirc: cannot create temporary assembly file\n");
+            if (!use_external_as && pir_backend_can_emit_obj_direct(&mod, target_ptr)) {
+                if (!pir_backend_emit_obj(&mod, target_ptr, output_path, &diag)) {
+                    rc = 1;
+                    goto cleanup;
+                }
+            } else if (force_direct_obj) {
+                fprintf(stderr, "pirc: direct object emission not supported for this module/target '%s'\n",
+                        target_ptr->triple);
                 rc = 1;
                 goto cleanup;
-            }
-            FILE *af = fdopen(tmp_fd, "wb");
-            if (!af) {
-                fprintf(stderr, "pirc: cannot open temporary assembly '%s'\n", tmp_asm);
-                close(tmp_fd);
+            } else {
+                char tmp_asm[] = "/tmp/pirc_obj_XXXXXX";
+                int tmp_fd = mkstemp(tmp_asm);
+                if (tmp_fd < 0) {
+                    fprintf(stderr, "pirc: cannot create temporary assembly file\n");
+                    rc = 1;
+                    goto cleanup;
+                }
+                FILE *af = fdopen(tmp_fd, "wb");
+                if (!af) {
+                    fprintf(stderr, "pirc: cannot open temporary assembly '%s'\n", tmp_asm);
+                    close(tmp_fd);
+                    remove(tmp_asm);
+                    rc = 1;
+                    goto cleanup;
+                }
+                bool ok = pir_backend_emit_asm(&mod, target_ptr, af, &diag);
+                if (ferror(af)) ok = false;
+                if (fclose(af) != 0) ok = false;
+                if (!ok || !assemble_to_obj(tmp_asm, output_path, target_ptr)) {
+                    rc = 1;
+                }
                 remove(tmp_asm);
-                rc = 1;
-                goto cleanup;
+                if (rc != 0) goto cleanup;
             }
-            bool ok = pir_backend_emit_asm(&mod, target_ptr, af, &diag);
-            if (ferror(af)) ok = false;
-            if (fclose(af) != 0) ok = false;
-            if (!ok || !assemble_to_obj(tmp_asm, output_path, target_ptr)) {
-                rc = 1;
-            }
-            remove(tmp_asm);
-            if (rc != 0) goto cleanup;
         } else {
             FILE *out = stdout;
             if (output_path) {

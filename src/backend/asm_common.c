@@ -1642,6 +1642,73 @@ bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
     return ok;
 }
 
+bool pir_backend_can_emit_obj_direct(const PirModule *mod, const PirTargetSpec *target) {
+    if (!mod || !target) return false;
+    if (target->arch != PIR_ARCH_ARM64 && target->arch != PIR_ARCH_X86_64) return false;
+    if (mod->module_asms.len > 0u) return false;
+    if (mod->files.len > 0u || mod->dbg_recs.len > 0u) return false;
+    if (target->caps.unwind_model == PIR_UNWIND_TABLE) return false;
+    for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+        const PirFunction *fn = &mod->funcs.data[fi];
+        if (fn->is_defined && fn->naked_asm != NULL) return false;
+    }
+    return true;
+}
+
+bool pir_backend_emit_obj(const PirModule *mod, const PirTargetSpec *target,
+                          const char *output_path, PirDiag *diag) {
+    const PirBackendDesc *bd = find_backend_desc(target->arch);
+    if (!bd || (target->arch != PIR_ARCH_ARM64 && target->arch != PIR_ARCH_X86_64)) {
+        pir_diag_error(diag, 0u, 0u,
+                       "direct object emission for target '%s' is not supported",
+                       target->triple);
+        return false;
+    }
+
+    PirObj obj;
+    pir_obj_init(&obj, target);
+
+    PirCodeEmitter em;
+    if (target->arch == PIR_ARCH_ARM64) {
+        pir_arm64_obj_emitter_init(&em, &obj, target);
+    } else {
+        pir_x64_obj_emitter_init(&em, &obj, target);
+    }
+
+    bool ok = em.emit_module_header(&em, mod, target);
+
+    for (uint32_t fi = 0u; fi < mod->funcs.len && ok; ++fi) {
+        const PirFunction *fn = &mod->funcs.data[fi];
+        if (!fn->is_defined) continue;
+
+        MFunc mf;
+        ok = bd->isel_func(mod, fn, fi, target, &mf, diag);
+#ifdef PIR_VERIFY_ALL
+        if (ok) ok = pir_mir_verify_pre_ra(&mf, diag);
+#endif
+        if (ok) ok = pir_regalloc_run(&mf, diag);
+#ifdef PIR_VERIFY_ALL
+        if (ok) ok = pir_mir_verify_post_ra(&mf, diag);
+#endif
+        if (ok) ok = bd->frame_lower(&mf, diag);
+        if (ok) ok = em.emit_function(&em, mod, &mf);
+        mfunc_destroy(&mf);
+    }
+
+    if (ok) ok = em.emit_globals(&em, mod, target);
+    if (ok) ok = em.emit_module_footer(&em, mod, target);
+    if (ok) {
+        ok = pir_obj_write(&obj, target, output_path);
+        if (!ok) {
+            pir_diag_error(diag, 0u, 0u, "failed to write object file '%s'", output_path);
+        }
+    }
+
+    free(em.ctx);
+    pir_obj_destroy(&obj);
+    return ok;
+}
+
 /* =========================================================================
  * Shared Symbol Matching & Sibling-ISA Assembly Helpers
  * ========================================================================= */

@@ -214,6 +214,12 @@ cc -std=c99 -O2 "$ROOT/tests/sparc32_exec/sparc32_ld.c" -o "$SPARC32_LD"
 cc -std=c99 -O2 "$ROOT/tests/m68k_exec/m68k_as.c" -o "$M68K_AS"
 cc -std=c99 -O2 "$ROOT/tests/xtensa_exec/xtensa_as_ld.c" -o "$XT_ASLD"
 
+# Build Windows PE/COFF live in-memory loaders (x86_64 via Rosetta 2, aarch64 native)
+WIN_X64_RUN="$TMP/win64_coff_run"
+WIN_A64_RUN="$TMP/win64_a64_coff_run"
+cc -arch x86_64 -std=c99 -O2 "$ROOT/tests/windows_exec/win64_coff_run.c" -o "$WIN_X64_RUN" -lm
+cc -arch arm64  -std=c99 -O2 "$ROOT/tests/windows_exec/win64_a64_coff_run.c" -o "$WIN_A64_RUN" -lm
+
 # Build SPARC64 sun4u PROM trampoline
 SPARC64_BOOT=""
 if [ -n "$CLANG" ] && [ -n "$LLD" ]; then
@@ -384,6 +390,14 @@ run_combo() {
         macos_x64)
             cc -arch x86_64 "$main_s" "$fe_s" -o "$elf" 2>>"$TMP/err.txt" || { echo "LINK_FAIL"; return 1; }
             "$elf"; rc=$? ;;
+        win_x64)
+            "$CLANG" --target=x86_64-pc-windows-msvc -c "$main_s" -o "$main_o" 2>>"$TMP/err.txt" &&
+            "$CLANG" --target=x86_64-pc-windows-msvc -c "$fe_s" -o "$fe_o" 2>>"$TMP/err.txt" || { echo "ASM_FAIL"; return 1; }
+            "$WIN_X64_RUN" "$main_o" "$fe_o" >/dev/null 2>>"$TMP/err.txt"; rc=$? ;;
+        win_arm64)
+            "$CLANG" --target=aarch64-pc-windows-msvc -c "$main_s" -o "$main_o" 2>>"$TMP/err.txt" &&
+            "$CLANG" --target=aarch64-pc-windows-msvc -c "$fe_s" -o "$fe_o" 2>>"$TMP/err.txt" || { echo "ASM_FAIL"; return 1; }
+            "$WIN_A64_RUN" "$main_o" "$fe_o" >/dev/null 2>>"$TMP/err.txt"; rc=$? ;;
         rv64)
             build_rt_once rv64 2>>"$TMP/err.txt" || { echo "RT_FAIL"; return 1; }
             "$CLANG" --target=riscv64-unknown-elf -march=rv64imafd -mabi=lp64d -fno-pic -c "$main_s" -o "$main_o" 2>>"$TMP/err.txt" &&
@@ -530,10 +544,16 @@ PY
 TARGETS=(
     "macos_arm64|aarch64-apple-darwin|1"
     "macos_x64|x86_64-apple-darwin|1"
+    "win_arm64|aarch64-pc-windows-msvc|1"
+    "win_x64|x86_64-pc-windows-msvc|1"
     "rv64|riscv64-unknown-linux-gnu|1"
+    "rv64|riscv64-unknown-freebsd|1"
+    "rv64|riscv64-unknown-openbsd|1"
+    "rv64|riscv64-unknown-netbsd|1"
     "rv32|riscv32-unknown-elf|0"
     "i386|i386-unknown-linux-gnu|0"
     "ppc64|powerpc64le-unknown-linux-gnu|1"
+    "ppc64|powerpc64le-unknown-freebsd|1"
     "ppc32|powerpc-unknown-linux-gnu|0"
     "arm32|armv7-unknown-linux-gnueabihf|0"
     "thumb2|thumbv7em-none-eabihf|0"
@@ -543,10 +563,12 @@ TARGETS=(
     "mips32|mips-unknown-linux-gnu|0"
     "mips32el|mipsel-unknown-linux-gnu|0"
     "sparc64|sparc64-unknown-linux-gnu|0"
+    "sparc64|sparc64-unknown-openbsd|0"
     "sparc32|sparc-unknown-linux-gnu|0"
     "s390x|s390x-unknown-linux-gnu|0"
     "loongarch64|loongarch64-unknown-linux-gnu|1"
     "m68k|m68k-unknown-linux-gnu|0"
+    "m68k|m68k-unknown-netbsd|0"
     "xtensa|xtensa-unknown-elf|0"
     "avr|avr-unknown-elf|0"
 )

@@ -22,11 +22,12 @@ LOWER_SRCS    := src/lower/lower.c src/lower/exceptions.c src/lower/varargs.c sr
 OPT_SRCS      := src/opt/opt.c src/opt/inline.c src/opt/simplify_cfg.c src/opt/mem2reg.c src/opt/gvn.c \
                  src/opt/licm.c src/opt/dse.c src/opt/dce.c src/opt/loop_vec.c
 INTERP_SRCS   := src/interp/interp.c src/interp/runtime_shims.c
+OBJ_SRCS      := src/obj/obj_buf.c src/obj/obj_elf.c src/obj/obj_macho.c src/obj/obj_coff.c
 BACKEND_SRCS  := src/backend/mir.c src/backend/regalloc.c src/backend/asm_common.c src/backend/isel_common.c \
                  src/backend/arm64/arm64_isel.c src/backend/arm64/arm64_frame.c \
-                 src/backend/arm64/arm64_asm.c \
+                 src/backend/arm64/arm64_asm.c src/backend/arm64/arm64_encode.c \
                  src/backend/x64/x64_isel.c src/backend/x64/x64_frame.c \
-                 src/backend/x64/x64_asm.c \
+                 src/backend/x64/x64_asm.c src/backend/x64/x64_encode.c \
                  src/backend/rv32/rv32_isel.c src/backend/rv32/rv32_frame.c \
                  src/backend/rv32/rv32_asm.c \
                  src/backend/rv64/rv64_isel.c src/backend/rv64/rv64_frame.c \
@@ -65,12 +66,13 @@ BACKEND_SRCS  := src/backend/mir.c src/backend/regalloc.c src/backend/asm_common
                  src/backend/pic16/pic16_asm.c \
                  src/backend/i8051/i8051_isel.c src/backend/i8051/i8051_frame.c \
                  src/backend/i8051/i8051_asm.c
-CORE_SRCS     := $(COMMON_SRCS) $(TARGET_SRCS) $(ANALYSIS_SRCS) $(IR_SRCS) $(LOWER_SRCS) $(OPT_SRCS) $(INTERP_SRCS) $(BACKEND_SRCS)
+CORE_SRCS     := $(COMMON_SRCS) $(TARGET_SRCS) $(ANALYSIS_SRCS) $(IR_SRCS) $(LOWER_SRCS) $(OPT_SRCS) $(INTERP_SRCS) $(OBJ_SRCS) $(BACKEND_SRCS)
 HEADERS       := src/common/arena.h src/common/vec.h src/common/diag.h src/common/symset.h \
                  src/target/target.h src/target/abi.h \
                  src/analysis/cfg.h src/analysis/dom.h src/analysis/loops.h src/analysis/alias.h \
                  src/ir/ir.h src/ir/lexer.h src/ir/parser.h src/ir/printer.h src/ir/verify.h \
                  src/lower/lower.h src/opt/opt.h src/interp/interp.h \
+                 src/obj/obj.h \
                  src/backend/mir.h src/backend/backend.h src/backend/asm_common.h src/backend/isel_common.h
 
 BUILD_DIR   := build
@@ -81,7 +83,7 @@ TEST_M0_SAN := $(BUILD_DIR)/test_m0_ir_san
 TEST_M1     := $(BUILD_DIR)/test_m1_cfg_dom
 TEST_M1_SAN := $(BUILD_DIR)/test_m1_cfg_dom_san
 
-.PHONY: all clean test test-m0 test-m1 test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-windows test-freebsd test-openbsd test-san test-roundtrip test-verifier-neg bench slimcc-pir bootstrap ada83-pir test-ada83 bench-ada83 ada95-pir test-ada95 zig-pir test-zig blaise-pir test-blaise hare-pir test-hare c3-pir test-c3
+.PHONY: all clean test test-m0 test-m1 test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-windows test-freebsd test-openbsd test-direct-obj test-target-matrix test-frontend-qemu-matrix test-san test-roundtrip test-verifier-neg bench slimcc-pir bootstrap ada83-pir test-ada83 bench-ada83 ada95-pir test-ada95 zig-pir test-zig blaise-pir test-blaise hare-pir test-hare c3-pir test-c3
 
 all: $(BIN)
 
@@ -322,6 +324,9 @@ test-target-matrix: $(BIN)
 
 test-frontend-qemu-matrix: $(BIN)
 	bash tests/run_frontend_qemu_matrix.sh ./$(BIN)
+
+test-direct-obj: $(BIN)
+	bash tests/run_direct_obj_tests.sh ./$(BIN)
 
 # Ada 95 -> ASIS 2.0 -> PIR frontend (ada95c + ada95_bind + pure-Ada 95 runtime)
 ada95-pir: $(BIN)
