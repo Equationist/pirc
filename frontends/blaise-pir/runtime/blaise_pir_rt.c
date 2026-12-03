@@ -19,6 +19,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -30,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -310,7 +312,7 @@ void *_StringCopy(void *s, int64_t from, int64_t count) {
         from = 0;
     }
     if (from >= len || count <= 0) return NULL;
-    if (from + count > len) count = len - from;
+    if (count > len - from) count = len - from;
     return _StringFromBuf((const char *)s + from, count);
 }
 
@@ -322,7 +324,7 @@ void *_StringDelete(void *s, int64_t idx, int64_t count) {
         idx = 0;
     }
     if (count <= 0) return s;
-    if (idx + count > len) count = len - idx;
+    if (count > len - idx) count = len - idx;
     int64_t new_len = len - count;
     void *out = NULL;
     if (new_len > 0) {
@@ -1635,4 +1637,214 @@ int32_t _RandomBytes(void *buf, int64_t count) {
     }
     close(fd);
     return 1;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Directory listing, symlinks, temp files, and subprocesses                 */
+/* ------------------------------------------------------------------------- */
+
+void *_ListDir(void *path);
+void *_ReadLink(void *path);
+void *_GetTempFileName(void);
+void *_ProcessCreate(void);
+void  _ProcessSetExe(void *h, void *exe);
+void  _ProcessAddArg(void *h, void *arg);
+void  _ProcessExecute(void *h);
+int32_t _ProcessRunning(void *h);
+void *_ProcessReadOutput(void *h);
+void  _ProcessWaitOnExit(void *h);
+int32_t _ProcessExitCode(void *h);
+void  _ProcessFree(void *h);
+
+void *_ListDir(void *path) {
+    if (path == NULL) return NULL;
+    DIR *dir = opendir((const char *)path);
+    if (!dir) return NULL;
+    size_t cap = 256;
+    size_t len = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf) { closedir(dir); return NULL; }
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        const char *nm = ent->d_name;
+        if (strcmp(nm, ".") == 0 || strcmp(nm, "..") == 0) continue;
+        size_t nlen = strlen(nm);
+        size_t need = len + nlen + (len > 0 ? 1u : 0u) + 1u;
+        if (need > cap) {
+            while (cap < need) cap *= 2u;
+            char *nb = (char *)realloc(buf, cap);
+            if (!nb) { free(buf); closedir(dir); return NULL; }
+            buf = nb;
+        }
+        if (len > 0) buf[len++] = '\n';
+        memcpy(buf + len, nm, nlen);
+        len += nlen;
+    }
+    closedir(dir);
+    void *res = len > 0 ? _StringFromBuf(buf, (int64_t)len) : NULL;
+    free(buf);
+    return res;
+}
+
+void *_ReadLink(void *path) {
+    if (path == NULL) return NULL;
+    char buf[4096];
+    ssize_t n = readlink((const char *)path, buf, sizeof(buf) - 1);
+    if (n <= 0) return NULL;
+    return _StringFromBuf(buf, (int64_t)n);
+}
+
+void *_GetTempFileName(void) {
+    static unsigned long seq = 0;
+    char buf[128];
+    int n = snprintf(buf, sizeof(buf), "/tmp/blaise_%ld_%lu.tmp",
+                     (long)getpid(), ++seq);
+    if (n <= 0) return NULL;
+    return _StringFromBuf(buf, (int64_t)n);
+}
+
+typedef struct {
+    char  *exe;
+    char **args;
+    size_t argc;
+    size_t cap;
+    pid_t  pid;
+    int    out_fd;
+    int    running;
+    int    exit_code;
+} BlaiseProcess;
+
+void *_ProcessCreate(void) {
+    BlaiseProcess *p = (BlaiseProcess *)calloc(1, sizeof(BlaiseProcess));
+    if (!p) return NULL;
+    p->pid = -1;
+    p->out_fd = -1;
+    p->exit_code = -1;
+    return p;
+}
+
+void _ProcessSetExe(void *h, void *exe) {
+    BlaiseProcess *p = (BlaiseProcess *)h;
+    if (!p) return;
+    free(p->exe);
+    p->exe = NULL;
+    if (exe != NULL) {
+        size_t n = strlen((const char *)exe);
+        p->exe = (char *)malloc(n + 1);
+        if (p->exe) memcpy(p->exe, exe, n + 1);
+    }
+}
+
+void _ProcessAddArg(void *h, void *arg) {
+    BlaiseProcess *p = (BlaiseProcess *)h;
+    if (!p) return;
+    if (p->argc == p->cap) {
+        size_t ncap = p->cap ? p->cap * 2u : 8u;
+        char **na = (char **)realloc(p->args, ncap * sizeof(char *));
+        if (!na) return;
+        p->args = na;
+        p->cap = ncap;
+    }
+    const char *s = arg ? (const char *)arg : "";
+    size_t n = strlen(s);
+    char *cp = (char *)malloc(n + 1);
+    if (!cp) return;
+    memcpy(cp, s, n + 1);
+    p->args[p->argc++] = cp;
+}
+
+void _ProcessExecute(void *h) {
+    BlaiseProcess *p = (BlaiseProcess *)h;
+    if (!p || !p->exe) return;
+    int pfd[2];
+    if (pipe(pfd) != 0) return;
+    char **argv = (char **)malloc((p->argc + 2u) * sizeof(char *));
+    if (!argv) { close(pfd[0]); close(pfd[1]); return; }
+    argv[0] = p->exe;
+    for (size_t i = 0; i < p->argc; ++i) argv[i + 1] = p->args[i];
+    argv[p->argc + 1] = NULL;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[1]);
+        execvp(p->exe, argv);
+        _exit(127);
+    }
+    free(argv);
+    close(pfd[1]);
+    if (pid < 0) {
+        close(pfd[0]);
+        return;
+    }
+    p->pid = pid;
+    p->out_fd = pfd[0];
+    p->running = 1;
+    p->exit_code = -1;
+}
+
+int32_t _ProcessRunning(void *h) {
+    BlaiseProcess *p = (BlaiseProcess *)h;
+    if (!p || !p->running || p->pid <= 0) return 0;
+    int st = 0;
+    pid_t r = waitpid(p->pid, &st, WNOHANG);
+    if (r == p->pid) {
+        p->running = 0;
+        p->exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        return 0;
+    }
+    return 1;
+}
+
+void *_ProcessReadOutput(void *h) {
+    BlaiseProcess *p = (BlaiseProcess *)h;
+    if (!p || p->out_fd < 0) return NULL;
+    size_t cap = 4096;
+    size_t len = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return NULL;
+    for (;;) {
+        if (len + 4096u > cap) {
+            cap *= 2u;
+            char *nb = (char *)realloc(buf, cap);
+            if (!nb) { free(buf); return NULL; }
+            buf = nb;
+        }
+        ssize_t n = read(p->out_fd, buf + len, cap - len);
+        if (n <= 0) break;
+        len += (size_t)n;
+    }
+    close(p->out_fd);
+    p->out_fd = -1;
+    void *res = len > 0 ? _StringFromBuf(buf, (int64_t)len) : NULL;
+    free(buf);
+    return res;
+}
+
+void _ProcessWaitOnExit(void *h) {
+    BlaiseProcess *p = (BlaiseProcess *)h;
+    if (!p || p->pid <= 0) return;
+    if (p->running) {
+        int st = 0;
+        if (waitpid(p->pid, &st, 0) == p->pid) {
+            p->exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        }
+        p->running = 0;
+    }
+}
+
+int32_t _ProcessExitCode(void *h) {
+    BlaiseProcess *p = (BlaiseProcess *)h;
+    return p ? (int32_t)p->exit_code : -1;
+}
+
+void _ProcessFree(void *h) {
+    BlaiseProcess *p = (BlaiseProcess *)h;
+    if (!p) return;
+    if (p->out_fd >= 0) close(p->out_fd);
+    free(p->exe);
+    for (size_t i = 0; i < p->argc; ++i) free(p->args[i]);
+    free(p->args);
+    free(p);
 }

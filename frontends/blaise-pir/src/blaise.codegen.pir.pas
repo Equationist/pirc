@@ -693,10 +693,21 @@ begin
       EmitI(Result + ' = fptosi.' + DT + ' ' + AVal);
     Exit;
   end;
+  { String -> Byte/Int (e.g. PChar[i] := Chr(0)) }
+  if (ASrcTy <> nil) and ASrcTy.IsString() and ((DT = 'i8') or (DT = 'i16') or (DT = 'i32') or (DT = 'i64')) then
+  begin
+    Result := EmitCallVal('_OrdAt', '(%s: ptr, %i: i64) -> i32 cc "c"', 'i32', AVal + ', 0');
+    Exit(CoerceIntWidth(Result, 'i32', DT, IsUnsignedIntType(ADstTy)));
+  end;
   { Ptr <-> Int }
   if (ST = 'ptr') and ((DT = 'i8') or (DT = 'i16') or (DT = 'i32') or (DT = 'i64')) then
   begin
     Result := FW.FreshTmp('pti');
+    if (DT = 'i8') or (DT = 'i16') then
+    begin
+      EmitI(Result + ' = ptrtoint.i64 ' + AVal);
+      Exit(CoerceIntWidth(Result, 'i64', DT, True));
+    end;
     EmitI(Result + ' = ptrtoint.' + DT + ' ' + AVal);
     Exit;
   end;
@@ -1727,7 +1738,9 @@ begin
         SB.Append('...');
       end;
       SB.Append(') -> ');
-      if (MD.ResolvedReturnType = nil) or (MD.ResolvedReturnType.Kind = tyVoid) or RetIsAgg then
+      if (Sym = 'memcpy') or (Sym = 'memset') then
+        RetTy := 'ptr'
+      else if (MD.ResolvedReturnType = nil) or (MD.ResolvedReturnType.Kind = tyVoid) or RetIsAgg then
         RetTy := 'void'
       else
         RetTy := PirScalarType(MD.ResolvedReturnType);
@@ -1983,7 +1996,7 @@ begin
     begin
       if Nested.ResolvedEmitName = '' then
         Nested.ResolvedEmitName := FnSym + '_' + Nested.Name;
-      EmitFunctionDef(Nested, AOwnerClass, AWeak);
+      EmitFunctionDef(Nested, nil, AWeak);
     end;
   end;
 
@@ -2152,6 +2165,8 @@ begin
           CapSlot := AddLocal(CapName, CapTy, True);
           CapSlot.SkipRelease := True;
           EmitI('store.ptr %p_cap_' + IntToStr(I) + ', ' + CapSlot.SlotReg + ', align 8');
+          if SameText(CapName, 'Self') then
+            FCurSelfSlot := '%p_cap_' + IntToStr(I);
         end;
 
       { Bind explicit parameters }
@@ -3321,6 +3336,12 @@ begin
 
   ElemPtr := EmitLValueAddr(AE, BaseTy);
   if IsAggType(AE.ResolvedType) then Exit(ElemPtr);
+  if (AE.StrExpr.ResolvedType <> nil) and
+     ((AE.StrExpr.ResolvedType.Kind = tyPChar) or AE.StrExpr.ResolvedType.IsString()) then
+  begin
+    Result := LoadScalar(ElemPtr, FSymTable.TypeByte);
+    Exit(CoerceScalar(Result, FSymTable.TypeByte, AE.ResolvedType));
+  end;
   Result := LoadScalar(ElemPtr, AE.ResolvedType);
 end;
 
@@ -4117,6 +4138,9 @@ begin
     { Determine return PIR type }
     if RetIsAgg then
       RetPirTy := 'void'
+    else if (ADecl <> nil) and ADecl.IsExternal and
+            ((MethodEmitSym(ADecl) = 'memcpy') or (MethodEmitSym(ADecl) = 'memset')) then
+      RetPirTy := 'ptr'
     else if (ADecl <> nil) and (ADecl.ResolvedReturnType <> nil) and
             (ADecl.ResolvedReturnType.Kind <> tyVoid) then
       RetPirTy := PirScalarType(ADecl.ResolvedReturnType)
@@ -4847,6 +4871,24 @@ begin
   end;
   if IsBuiltinCall(AE, 'Exec') and (A0 <> nil) then
     Exit(CoerceScalar(EmitCallVal('_Exec', '(%c: ptr) -> i32 cc "c"', 'i32', EmitExpr(A0)),
+                      FSymTable.TypeInteger, AE.ResolvedType));
+  if IsBuiltinCall(AE, 'ListDir') and (A0 <> nil) then
+    Exit(EmitCallVal('_ListDir', '(%p: ptr) -> ptr cc "c"', 'ptr', EmitExpr(A0)));
+  if IsBuiltinCall(AE, 'GetTempFileName') then
+    Exit(EmitCallVal('_GetTempFileName', '() -> ptr cc "c"', 'ptr', ''));
+  if IsBuiltinCall(AE, 'ProcessCreate') then
+    Exit(EmitCallVal('_ProcessCreate', '() -> ptr cc "c"', 'ptr', ''));
+  if IsBuiltinCall(AE, 'ProcessRunning') and (A0 <> nil) then
+  begin
+    Tmp := EmitCallVal('_ProcessRunning', '(%h: ptr) -> i32 cc "c"', 'i32', EmitExpr(A0));
+    Result := FW.FreshTmp('pr');
+    EmitI(Result + ' = cmp_ne.i32 ' + Tmp + ', 0');
+    Exit;
+  end;
+  if IsBuiltinCall(AE, 'ProcessReadOutput') and (A0 <> nil) then
+    Exit(EmitCallVal('_ProcessReadOutput', '(%h: ptr) -> ptr cc "c"', 'ptr', EmitExpr(A0)));
+  if IsBuiltinCall(AE, 'ProcessExitCode') and (A0 <> nil) then
+    Exit(CoerceScalar(EmitCallVal('_ProcessExitCode', '(%h: ptr) -> i32 cc "c"', 'i32', EmitExpr(A0)),
                       FSymTable.TypeInteger, AE.ResolvedType));
 
   { Typecasts: string(pchar), PChar(str), Pointer(x), Int32(x), Float64(x), TClass(x), ... }
@@ -5828,11 +5870,17 @@ begin
   end
   else
   begin
-    { Pointer subscript write }
+    { Pointer / PChar subscript write }
     TmpBuf := FW.FreshTmp('pp');
     EmitI(TmpBuf + ' = load.ptr ' + BasePtr + ', align 8');
     BasePtr := TmpBuf;
-    ElemTy := AStmt.ValueExpr.ResolvedType;
+    if (ArrTy <> nil) and (ArrTy.Kind = tyPChar) then
+      ElemTy := FSymTable.TypeByte
+    else if (ArrTy <> nil) and (ArrTy.Kind = tyPointer) and
+            (TPointerTypeDesc(ArrTy).BaseType <> nil) then
+      ElemTy := TPointerTypeDesc(ArrTy).BaseType
+    else
+      ElemTy := AStmt.ValueExpr.ResolvedType;
     ElemSz := PirTypeByteSize(ElemTy);
     AdjIdx := Idx64;
   end;
@@ -5872,12 +5920,17 @@ begin
   begin
     TmpBuf := AllocSlot(PirTypeByteSize(Ty), PirTypeAlign(Ty), 'pw');
     EmitExprInto(AStmt.ValExpr, TmpBuf, Ty);
+    if not ArcExprOwnsRef(AStmt.ValExpr) then EmitRetainAt(TmpBuf, Ty);
+    EmitReleaseAt(P, Ty, False);
     EmitCopyMem(P, TmpBuf, PirTypeByteSize(Ty), PirTypeAlign(Ty));
   end
   else
   begin
     V := CoerceScalar(EmitExpr(AStmt.ValExpr), AStmt.ValExpr.ResolvedType, Ty);
-    StoreScalar(V, P, Ty);
+    if ArcScopeExitReleaseKind(Ty) <> arkNone then
+      EmitStoreManagedScalar(P, V, Ty, ArcExprOwnsRef(AStmt.ValExpr), False, False)
+    else
+      StoreScalar(V, P, Ty);
   end;
 end;
 
@@ -6926,6 +6979,31 @@ begin
     EmitCallVoid('_RemoveDir', '(%p: ptr) -> void cc "c"', EmitExpr(A0));
     Exit;
   end;
+  if IsBuiltinCall(ACall, 'ProcessSetExe') and (A0 <> nil) and (A1 <> nil) then
+  begin
+    EmitCallVoid('_ProcessSetExe', '(%h: ptr, %e: ptr) -> void cc "c"', EmitExpr(A0) + ', ' + EmitExpr(A1));
+    Exit;
+  end;
+  if IsBuiltinCall(ACall, 'ProcessAddArg') and (A0 <> nil) and (A1 <> nil) then
+  begin
+    EmitCallVoid('_ProcessAddArg', '(%h: ptr, %a: ptr) -> void cc "c"', EmitExpr(A0) + ', ' + EmitExpr(A1));
+    Exit;
+  end;
+  if IsBuiltinCall(ACall, 'ProcessExecute') and (A0 <> nil) then
+  begin
+    EmitCallVoid('_ProcessExecute', '(%h: ptr) -> void cc "c"', EmitExpr(A0));
+    Exit;
+  end;
+  if IsBuiltinCall(ACall, 'ProcessWaitOnExit') and (A0 <> nil) then
+  begin
+    EmitCallVoid('_ProcessWaitOnExit', '(%h: ptr) -> void cc "c"', EmitExpr(A0));
+    Exit;
+  end;
+  if IsBuiltinCall(ACall, 'ProcessFree') and (A0 <> nil) then
+  begin
+    EmitCallVoid('_ProcessFree', '(%h: ptr) -> void cc "c"', EmitExpr(A0));
+    Exit;
+  end;
   if IsBuiltinCall(ACall, 'ForceDirectories') and (A0 <> nil) then
   begin
     EmitCallVal('_ForceDirectories', '(%p: ptr) -> i32 cc "c"', 'i32', EmitExpr(A0));
@@ -7020,7 +7098,11 @@ begin
   { Obj.Free() -> release and nil the slot so scope-exit ARC does not double-free }
   if SameText(AStmt.Name, 'Free') and (AStmt.Args.Count = 0) and (not AStmt.IsStaticCall) then
   begin
-    if (AStmt.ObjExpr <> nil) and ArcIsArrayElemSlot(AStmt.ObjExpr) then
+    if (AStmt.ObjExpr <> nil) and
+       (ArcIsArrayElemSlot(AStmt.ObjExpr) or
+        (AStmt.ObjExpr is TIdentExpr) or
+        ((AStmt.ObjExpr is TFieldAccessExpr) and
+         (TFieldAccessExpr(AStmt.ObjExpr).ResolvedMethod = nil))) then
     begin
       SlotAddr := EmitLValueAddr(AStmt.ObjExpr, DummyTy);
       EmitReleaseAt(SlotAddr, FSymTable.FindType('TObject'), True);
@@ -7252,7 +7334,13 @@ begin
     begin
       MD := TMethodDecl(AUnit.ImplBlock.ProcDecls.Items[I]);
       if (MD.Body <> nil) and (not MD.IsExternal) and (MD.TypeParams = nil) then
-        EmitFunctionDef(MD, nil, False);
+        EmitFunctionDef(MD, nil,
+          SameText(AUnit.Name, 'runtime.arc') or
+          SameText(AUnit.Name, 'runtime.str') or
+          SameText(AUnit.Name, 'runtime.mem') or
+          SameText(AUnit.Name, 'runtime.set') or
+          SameText(AUnit.Name, 'runtime.exc') or
+          SameText(AUnit.Name, 'runtime.thread'));
     end;
 
   EmitGenericInstances(AUnit.GenericInstances, AUnit.GenericRecordInstances,
