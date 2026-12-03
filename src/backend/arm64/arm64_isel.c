@@ -3124,8 +3124,8 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                 case_mblks[i] = prepare_branch_edge(c, &inst->switch_cases[i].target, loc);
             }
 
-            /* Decide whether to emit a PC-relative jump table (dense >= 4 cases). */
-            PirSwitchPlan plan = pir_isel_plan_switch(inst, true, 256u, 4u, 0u);
+            /* Unified per-target jump-table plan (non-JT switches are pre-lowered in LIR). */
+            PirSwitchPlan plan = pir_target_plan_switch(c->target, inst);
             bool use_jtable = plan.use_jtable;
             bool jt_signed  = plan.use_signed;
 
@@ -3151,7 +3151,7 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                     mfunc_add_edge(c->mf, c->cur_mblk, case_mblks[i]);
                 }
             } else {
-                /* Linear compare-and-branch chain (mask case values to switch type width) */
+                /* Linear fallback (defensive; pir_lower_non_jt_switches handles sparse switches). */
                 for (uint32_t i = 0u; i < nc; ++i) {
                     uint64_t cv = pir_isel_switch_case_u64(&inst->switch_cases[i], inst->ty);
                     if (cv <= 4095u) {

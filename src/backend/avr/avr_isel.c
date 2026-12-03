@@ -2543,7 +2543,7 @@ static void isel_inst(AvrISelCtx *c, PirInstId iid, const PirInst *inst) {
             }
 
             /* Sign-extend/zero-extend scrutinee to 16-bit for dense jump table check. */
-            PirSwitchPlan plan = pir_isel_plan_switch(inst, false, 128u, 3u, 0u);
+            PirSwitchPlan plan = pir_target_plan_switch(c->target, inst);
             if (plan.use_jtable) {
                 MVReg v16 = val;
                 if (w == 1u) {

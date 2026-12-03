@@ -775,6 +775,8 @@ int main(int argc, char **argv) {
         if (opt_level >= 2) {
             pir_opt_prune_dead_internal_funcs(&mod);
         }
+        /* Lower non-jump-table switches into coalesced ranges / 2-way BST for all targets. */
+        pir_lower_non_jt_switches(&mod, target_ptr);
         /* Always split critical edges before register allocation (even at -O0). */
         for (uint32_t fi = 0u; fi < mod.funcs.len; ++fi) {
             if (mod.funcs.data[fi].is_defined) {

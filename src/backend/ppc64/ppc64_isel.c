@@ -1867,12 +1867,7 @@ static bool lower_inst(P64Isel *is, uint32_t cur_blk, uint32_t inst_idx, const P
                 return true;
             }
 
-            bool any_edge_args = (inst->targets[0].arg_count > 0u);
-            for (uint32_t c = 0u; c < ncases; ++c) {
-                if (inst->switch_cases[c].target.arg_count > 0u) any_edge_args = true;
-            }
-            PirSwitchPlan plan = any_edge_args ? (PirSwitchPlan){0}
-                                               : pir_isel_plan_switch(inst, false, 256u, 2u, 0u);
+            PirSwitchPlan plan = pir_target_plan_switch(is->target, inst);
             if (plan.use_jtable) {
                 uint32_t *cmblks = (uint32_t *)malloc((size_t)ncases * sizeof(uint32_t));
                 if (!cmblks) abort();

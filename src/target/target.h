@@ -30,4 +30,17 @@ uint32_t    pir_i128_align(const PirTargetSpec *target);
 bool        pir_abi_ret_uses_hidden_sret(const PirTargetSpec *target, PirType ret_type);
 uint64_t    pir_abi_align_up(uint64_t v, uint32_t al);
 
+/* Unified switch case decoding & per-target jump-table planning. */
+typedef struct {
+    bool     use_jtable;
+    bool     use_signed; /* true => sign-extend val & s64 keys; false => zero-extend & u64 keys */
+    int64_t  min_val;    /* Base key subtracted from switch value */
+    uint32_t span;       /* Entry count (max - min + 1) */
+} PirSwitchPlan;
+
+uint64_t      pir_switch_case_u64(const PirSwitchCase *sc, PirType ty);
+int64_t       pir_switch_case_s64(const PirSwitchCase *sc, PirType ty);
+bool          pir_branch_target_equal(const PirBranchTarget *a, const PirBranchTarget *b);
+PirSwitchPlan pir_target_plan_switch(const PirTargetSpec *target, const PirInst *inst);
+
 #endif /* PIR_TARGET_TARGET_H */

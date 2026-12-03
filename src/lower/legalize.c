@@ -4,6 +4,7 @@
  */
 
 #include "lower/lower.h"
+#include "target/target.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -187,7 +188,7 @@ static void expand_ovf_or_carry(PirModule *mod, PirFunction *fn, PirBlockId blk,
 }
 
 /* =========================================================================
- * Switch (Point & Inclusive Range) -> Balanced Binary Search Tree Lowering
+ * Switch (Point & Inclusive Range) -> Coalesced Ranges & 2-Way Balanced BST
  * ========================================================================= */
 
 typedef struct {
@@ -211,9 +212,37 @@ static PirBranchTarget clone_branch_target(PirModule *mod, PirBranchTarget bt) {
     return bt;
 }
 
+static PirValueId emit_interval_match(PirModule *mod, PirFunction *fn, PirBlockId blk_id,
+                                      PirInstIdVec *out, PirType ty, PirOperand val,
+                                      const SwitchInterval *r, uint64_t known_lo, uint64_t known_hi,
+                                      uint32_t ln, uint32_t lc) {
+    if (r->lo == r->hi) {
+        return pir_lower_emit_bin(mod, fn, blk_id, out, PIR_OP_CMP_EQ, ty, 0u,
+                                  val, pir_op_imm_i(r->lo, false, ty), ln, lc, PIR_INVALID_ID);
+    }
+    if (r->lo == known_lo) {
+        return pir_lower_emit_bin(mod, fn, blk_id, out, PIR_OP_CMP_LE_U, ty, 0u,
+                                  val, pir_op_imm_i(r->hi, false, ty), ln, lc, PIR_INVALID_ID);
+    }
+    if (r->hi == known_hi) {
+        return pir_lower_emit_bin(mod, fn, blk_id, out, PIR_OP_CMP_GE_U, ty, 0u,
+                                  val, pir_op_imm_i(r->lo, false, ty), ln, lc, PIR_INVALID_ID);
+    }
+    PirValueId diff = pir_lower_emit_bin(mod, fn, blk_id, out, PIR_OP_SUB, ty, PIR_FLAG_WRAP,
+                                         val, pir_op_imm_i(r->lo, false, ty), ln, lc, PIR_INVALID_ID);
+    PirOperand span = pir_op_imm_i(r->hi - r->lo, false, ty);
+    return pir_lower_emit_bin(mod, fn, blk_id, out, PIR_OP_CMP_LE_U, ty, 0u,
+                              pir_op_val(diff, ty), span, ln, lc, PIR_INVALID_ID);
+}
+
+/* Pure 2-way binary split with tracked [known_lo, known_hi] unsigned bounds:
+ *  - Internal nodes (>=4 intervals) emit a single `cmp.lt.u val, pivot; br` (1 cmp + 1 branch).
+ *  - Small leaves (<=3 intervals) emit compact linear point/range checks (with known-bound elision).
+ *  - Any 1-interval leaf covering [known_lo, known_hi] emits an unconditional jmp (0 compares). */
 static void emit_switch_node(PirModule *mod, PirFunction *fn, PirBlockId blk_id,
                              PirInstIdVec *cur_out, PirType ty, PirOperand val,
                              const SwitchInterval *ivs, int lo, int hi,
+                             uint64_t known_lo, uint64_t known_hi,
                              PirBranchTarget def_bt, uint32_t ln, uint32_t lc) {
     PirInstIdVec *out = cur_out ? cur_out : &fn->blocks.data[blk_id].insts;
     if (lo > hi) {
@@ -222,51 +251,76 @@ static void emit_switch_node(PirModule *mod, PirFunction *fn, PirBlockId blk_id,
         pir_fn_append_inst(fn, out, j);
         return;
     }
-    int mid = lo + (hi - lo) / 2;
-    PirOperand lo_op = pir_op_imm_i(ivs[mid].lo, false, ty);
-    PirValueId matched;
-    if (ivs[mid].lo == ivs[mid].hi) {
-        matched = pir_lower_emit_bin(mod, fn, blk_id, out, PIR_OP_CMP_EQ, ty, 0u, val, lo_op, ln, lc, PIR_INVALID_ID);
-    } else {
-        PirValueId diff = pir_lower_emit_bin(mod, fn, blk_id, out, PIR_OP_SUB, ty, PIR_FLAG_WRAP,
-                                             val, lo_op, ln, lc, PIR_INVALID_ID);
-        PirOperand span = pir_op_imm_i(ivs[mid].hi - ivs[mid].lo, false, ty);
-        matched = pir_lower_emit_bin(mod, fn, blk_id, out, PIR_OP_CMP_LE_U, ty, 0u,
-                                     pir_op_val(diff, ty), span, ln, lc, PIR_INVALID_ID);
-    }
+
     if (lo == hi) {
+        const SwitchInterval *r = &ivs[lo];
+        if (r->lo == known_lo && r->hi == known_hi) {
+            PirInst j = pir_make_inst(PIR_OP_JMP, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
+            j.targets[0] = clone_branch_target(mod, r->target);
+            pir_fn_append_inst(fn, out, j);
+            return;
+        }
+        PirValueId matched = emit_interval_match(mod, fn, blk_id, out, ty, val, r,
+                                                 known_lo, known_hi, ln, lc);
         PirInst br = pir_make_inst(PIR_OP_BR, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
         br.operand_count = 1u; br.operands = pir_alloc_ops(mod, 1u);
         br.operands[0] = pir_op_val(matched, pir_type_scalar(PIR_SCALAR_I8));
-        br.targets[0]  = clone_branch_target(mod, ivs[mid].target);
+        br.targets[0]  = clone_branch_target(mod, r->target);
         br.targets[1]  = clone_branch_target(mod, def_bt);
         pir_fn_append_inst(fn, out, br);
         return;
     }
 
-    PirBlockId ne_blk = pir_fn_new_block(mod, fn, "sw", ln);
+    if (hi - lo + 1 <= 3) {
+        const SwitchInterval *r = &ivs[lo];
+        PirBlockId next_blk = pir_fn_new_block(mod, fn, "sw_n", ln);
+        out = cur_out ? cur_out : &fn->blocks.data[blk_id].insts;
+        PirValueId matched;
+        uint64_t next_known_lo = known_lo;
+        if (r->lo == known_lo && r->hi != UINT64_MAX && r->hi + 1u == ivs[lo + 1].lo) {
+            uint64_t pivot = ivs[lo + 1].lo;
+            matched = pir_lower_emit_bin(mod, fn, blk_id, out, PIR_OP_CMP_LT_U, ty, 0u,
+                                         val, pir_op_imm_i(pivot, false, ty), ln, lc, PIR_INVALID_ID);
+            next_known_lo = pivot;
+        } else {
+            matched = emit_interval_match(mod, fn, blk_id, out, ty, val, r,
+                                          known_lo, known_hi, ln, lc);
+            if (r->lo == known_lo && r->hi < known_hi) {
+                next_known_lo = r->hi + 1u;
+            }
+        }
+        PirInst br = pir_make_inst(PIR_OP_BR, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
+        br.operand_count = 1u; br.operands = pir_alloc_ops(mod, 1u);
+        br.operands[0] = pir_op_val(matched, pir_type_scalar(PIR_SCALAR_I8));
+        br.targets[0]  = clone_branch_target(mod, r->target);
+        br.targets[1].target = next_blk;
+        pir_fn_append_inst(fn, out, br);
+
+        emit_switch_node(mod, fn, next_blk, NULL, ty, val, ivs, lo + 1, hi,
+                         next_known_lo, known_hi, def_bt, ln, lc);
+        return;
+    }
+
+    int mid = lo + (hi - lo + 1) / 2; /* guaranteed lo < mid && mid <= hi */
+    uint64_t pivot = ivs[mid].lo;     /* guaranteed pivot > ivs[mid-1].hi >= known_lo */
+    PirBlockId left_blk  = pir_fn_new_block(mod, fn, "sw_l", ln);
+    PirBlockId right_blk = pir_fn_new_block(mod, fn, "sw_r", ln);
     /* Re-fetch out if cur_out == NULL because pir_fn_new_block may realloc fn->blocks.data! */
     out = cur_out ? cur_out : &fn->blocks.data[blk_id].insts;
-    PirInst br_eq = pir_make_inst(PIR_OP_BR, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
-    br_eq.operand_count = 1u; br_eq.operands = pir_alloc_ops(mod, 1u);
-    br_eq.operands[0] = pir_op_val(matched, pir_type_scalar(PIR_SCALAR_I8));
-    br_eq.targets[0]  = clone_branch_target(mod, ivs[mid].target);
-    br_eq.targets[1].target = ne_blk;
-    pir_fn_append_inst(fn, out, br_eq);
 
-    PirBlockId lo_blk = pir_fn_new_block(mod, fn, "sw", ln);
-    PirBlockId hi_blk = pir_fn_new_block(mod, fn, "sw", ln);
-    PirValueId lt = pir_lower_emit_bin(mod, fn, ne_blk, &fn->blocks.data[ne_blk].insts,
-                                       PIR_OP_CMP_LT_U, ty, 0u, val, lo_op, ln, lc, PIR_INVALID_ID);
-    PirInst br_lt = pir_make_inst(PIR_OP_BR, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
-    br_lt.operand_count = 1u; br_lt.operands = pir_alloc_ops(mod, 1u);
-    br_lt.operands[0] = pir_op_val(lt, pir_type_scalar(PIR_SCALAR_I8));
-    br_lt.targets[0].target = lo_blk;
-    br_lt.targets[1].target = hi_blk;
-    pir_fn_append_inst(fn, &fn->blocks.data[ne_blk].insts, br_lt);
+    PirValueId lt = pir_lower_emit_bin(mod, fn, blk_id, out, PIR_OP_CMP_LT_U, ty, 0u,
+                                       val, pir_op_imm_i(pivot, false, ty), ln, lc, PIR_INVALID_ID);
+    PirInst br = pir_make_inst(PIR_OP_BR, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
+    br.operand_count = 1u; br.operands = pir_alloc_ops(mod, 1u);
+    br.operands[0] = pir_op_val(lt, pir_type_scalar(PIR_SCALAR_I8));
+    br.targets[0].target = left_blk;
+    br.targets[1].target = right_blk;
+    pir_fn_append_inst(fn, out, br);
 
-    emit_switch_node(mod, fn, lo_blk, NULL, ty, val, ivs, lo, mid - 1, def_bt, ln, lc);
-    emit_switch_node(mod, fn, hi_blk, NULL, ty, val, ivs, mid + 1, hi, def_bt, ln, lc);
+    emit_switch_node(mod, fn, left_blk,  NULL, ty, val, ivs, lo, mid - 1,
+                     known_lo, pivot - 1u, def_bt, ln, lc);
+    emit_switch_node(mod, fn, right_blk, NULL, ty, val, ivs, mid, hi,
+                     pivot, known_hi, def_bt, ln, lc);
 }
 
 static bool switch_has_range(const PirInst *inst) {
@@ -274,6 +328,122 @@ static bool switch_has_range(const PirInst *inst) {
         if (inst->switch_cases[k].is_range) return true;
     }
     return false;
+}
+
+/* Build sorted, disjoint, coalesced non-default [lo, hi] intervals for a switch. */
+static uint32_t build_switch_intervals(const PirInst *sw, uint64_t mask, SwitchInterval *ivs) {
+    uint32_t nc = sw->switch_case_count;
+    uint32_t niv = 0u;
+    for (uint32_t k = 0u; k < nc; ++k) {
+        const PirSwitchCase *sc = &sw->switch_cases[k];
+        if (pir_branch_target_equal(&sc->target, &sw->targets[0])) continue;
+        uint64_t ulo = (sc->is_negative ? (UINT64_C(0) - sc->case_lo) : sc->case_lo) & mask;
+        uint64_t uhi = sc->is_range
+                       ? ((sc->hi_is_negative ? (UINT64_C(0) - sc->case_hi) : sc->case_hi) & mask)
+                       : ulo;
+        if (ulo <= uhi) {
+            ivs[niv].lo = ulo; ivs[niv].hi = uhi; ivs[niv].target = sc->target; niv++;
+        } else {
+            /* Signed range crossing 0 splits cleanly into [ulo, mask] and [0, uhi]. */
+            ivs[niv].lo = ulo; ivs[niv].hi = mask; ivs[niv].target = sc->target; niv++;
+            ivs[niv].lo = 0u;  ivs[niv].hi = uhi;  ivs[niv].target = sc->target; niv++;
+        }
+    }
+    if (niv <= 1u) return niv;
+    qsort(ivs, niv, sizeof(SwitchInterval), cmp_switch_interval);
+    uint32_t nr = 0u;
+    for (uint32_t k = 0u; k < niv; ++k) {
+        if (nr > 0u) {
+            SwitchInterval *prev = &ivs[nr - 1u];
+            if (ivs[k].lo <= prev->hi) continue;
+            if (prev->hi != UINT64_MAX && ivs[k].lo == prev->hi + 1u &&
+                pir_branch_target_equal(&prev->target, &ivs[k].target)) {
+                prev->hi = ivs[k].hi;
+                continue;
+            }
+        }
+        ivs[nr++] = ivs[k];
+    }
+    return nr;
+}
+
+static void lower_switch_to_bst(PirModule *mod, PirFunction *fn, PirBlockId b,
+                                PirInstIdVec *out, const PirInst *sw,
+                                const PirTargetSpec *target) {
+    uint32_t nc = sw->switch_case_count;
+    unsigned bits = pir_scalar_bits(sw->ty.u.scalar, target->ptr_bytes);
+    uint64_t mask = (bits >= 64u) ? UINT64_MAX : ((UINT64_C(1) << bits) - 1u);
+    SwitchInterval *ivs = nc ? (SwitchInterval *)malloc((size_t)nc * 2u * sizeof(SwitchInterval)) : NULL;
+    if (nc && !ivs) abort();
+    uint32_t niv = build_switch_intervals(sw, mask, ivs);
+    emit_switch_node(mod, fn, b, out, sw->ty, sw->operands[0],
+                     ivs, 0, (int)niv - 1, 0u, mask, sw->targets[0], sw->src_line, sw->loc_idx);
+    free(ivs);
+}
+
+/* If a range switch expands to <=256 point cases and qualifies for a target jump table,
+ * replace its case array with expanded point cases in-place and return true. */
+static bool try_expand_range_switch_for_jtable(PirModule *mod, PirInst *sw,
+                                               const PirTargetSpec *target) {
+    unsigned bits = pir_scalar_bits(sw->ty.u.scalar, target->ptr_bytes);
+    uint64_t mask = (bits >= 64u) ? UINT64_MAX : ((UINT64_C(1) << bits) - 1u);
+    uint64_t total = 0u;
+    for (uint32_t k = 0u; k < sw->switch_case_count; ++k) {
+        const PirSwitchCase *sc = &sw->switch_cases[k];
+        if (!sc->is_range) {
+            total += 1u;
+        } else {
+            uint64_t ulo = (sc->is_negative ? (UINT64_C(0) - sc->case_lo) : sc->case_lo) & mask;
+            uint64_t uhi = (sc->hi_is_negative ? (UINT64_C(0) - sc->case_hi) : sc->case_hi) & mask;
+            uint64_t cnt = (ulo <= uhi)
+                           ? (uhi - ulo + 1u)
+                           : ((mask - ulo + 1u) + (uhi + 1u));
+            total += cnt;
+        }
+        if (total > 256u) return false;
+    }
+    if (total < 4u) return false;
+
+    PirSwitchCase *pts = (PirSwitchCase *)calloc((size_t)total, sizeof(PirSwitchCase));
+    if (!pts) abort();
+    uint32_t np = 0u;
+    for (uint32_t k = 0u; k < sw->switch_case_count; ++k) {
+        const PirSwitchCase *sc = &sw->switch_cases[k];
+        if (!sc->is_range) {
+            pts[np++] = *sc;
+        } else {
+            uint64_t ulo = (sc->is_negative ? (UINT64_C(0) - sc->case_lo) : sc->case_lo) & mask;
+            uint64_t uhi = (sc->hi_is_negative ? (UINT64_C(0) - sc->case_hi) : sc->case_hi) & mask;
+            uint64_t v = ulo;
+            for (;;) {
+                memset(&pts[np], 0, sizeof(PirSwitchCase));
+                pts[np].case_lo = v;
+                pts[np].target  = sc->target;
+                np++;
+                if (v == uhi) break;
+                v = (v + 1u) & mask;
+            }
+        }
+    }
+
+    PirInst probe = *sw;
+    probe.switch_cases      = pts;
+    probe.switch_case_count = np;
+    PirSwitchPlan plan = pir_target_plan_switch(target, &probe);
+    if (!plan.use_jtable) {
+        free(pts);
+        return false;
+    }
+
+    PirSwitchCase *arena_pts = PIR_ARENA_NEW_ARRAY(&mod->arena, PirSwitchCase, np);
+    for (uint32_t i = 0u; i < np; ++i) {
+        arena_pts[i] = pts[i];
+        arena_pts[i].target = clone_branch_target(mod, pts[i].target);
+    }
+    free(pts);
+    sw->switch_cases      = arena_pts;
+    sw->switch_case_count = np;
+    return true;
 }
 
 bool pir_legalize_optional_ops(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) {
@@ -382,30 +552,12 @@ bool pir_legalize_optional_ops(PirModule *mod, const PirTargetSpec *target, PirD
                     expand_bitop(mod, fn, b, &new_insts, &copy);
                 } else if (copy.op == PIR_OP_SWITCH &&
                            (!c->has_switch || is_op_wide || switch_has_range(&copy))) {
-                    uint32_t nc = copy.switch_case_count;
-                    SwitchInterval *ivs = nc ? (SwitchInterval *)malloc((size_t)nc * 2u * sizeof(SwitchInterval)) : NULL;
-                    if (nc && !ivs) abort();
-                    unsigned bits = pir_scalar_bits(copy.ty.u.scalar, target->ptr_bytes);
-                    uint64_t mask = (bits >= 64u) ? UINT64_MAX : ((UINT64_C(1) << bits) - 1u);
-                    uint32_t niv = 0u;
-                    for (uint32_t k = 0u; k < nc; ++k) {
-                        const PirSwitchCase *sc = &copy.switch_cases[k];
-                        uint64_t ulo = (sc->is_negative ? (UINT64_C(0) - sc->case_lo) : sc->case_lo) & mask;
-                        uint64_t uhi = sc->is_range
-                                       ? ((sc->hi_is_negative ? (UINT64_C(0) - sc->case_hi) : sc->case_hi) & mask)
-                                       : ulo;
-                        if (ulo <= uhi) {
-                            ivs[niv].lo = ulo; ivs[niv].hi = uhi; ivs[niv].target = sc->target; niv++;
-                        } else {
-                            /* Signed range crossing 0 splits cleanly into [ulo, mask] and [0, uhi]. */
-                            ivs[niv].lo = ulo; ivs[niv].hi = mask; ivs[niv].target = sc->target; niv++;
-                            ivs[niv].lo = 0u;  ivs[niv].hi = uhi;  ivs[niv].target = sc->target; niv++;
-                        }
+                    if (c->has_switch && !is_op_wide && switch_has_range(&copy) &&
+                        try_expand_range_switch_for_jtable(mod, &fn->insts.data[iid], target)) {
+                        PIR_VEC_PUSH(&new_insts, iid);
+                    } else {
+                        lower_switch_to_bst(mod, fn, b, &new_insts, &copy, target);
                     }
-                    if (niv > 1u) qsort(ivs, niv, sizeof(SwitchInterval), cmp_switch_interval);
-                    emit_switch_node(mod, fn, b, &new_insts, copy.ty, copy.operands[0],
-                                     ivs, 0, (int)niv - 1, copy.targets[0], ln, lc);
-                    free(ivs);
                 } else {
                     PIR_VEC_PUSH(&new_insts, iid);
                 }
@@ -415,6 +567,30 @@ bool pir_legalize_optional_ops(PirModule *mod, const PirTargetSpec *target, PirD
         }
     }
     return true;
+}
+
+void pir_lower_non_jt_switches(PirModule *mod, const PirTargetSpec *target) {
+    if (!mod || !target) return;
+    for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+        PirFunction *fn = &mod->funcs.data[fi];
+        if (!fn->is_defined) continue;
+
+        uint32_t orig_blocks = fn->blocks.len;
+        for (PirBlockId b = 0u; b < orig_blocks; ++b) {
+            uint32_t ninst = fn->blocks.data[b].insts.len;
+            if (ninst == 0u) continue;
+            PirInstId term_id = fn->blocks.data[b].insts.data[ninst - 1u];
+            PirInst copy = fn->insts.data[term_id];
+            if (copy.op != PIR_OP_SWITCH) continue;
+
+            PirSwitchPlan plan = pir_target_plan_switch(target, &copy);
+            if (plan.use_jtable) continue;
+
+            /* Pop the switch terminator and emit coalesced ranges / 2-way BST in its place. */
+            fn->blocks.data[b].insts.len = ninst - 1u;
+            lower_switch_to_bst(mod, fn, b, NULL, &copy, target);
+        }
+    }
 }
 
 /* =========================================================================

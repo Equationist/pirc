@@ -2165,7 +2165,7 @@ static void select_inst(I386ISelCtx *c, uint32_t cur_blk, uint32_t inst_idx, con
                 return;
             }
 
-            PirSwitchPlan plan = pir_isel_plan_switch(inst, false, 256u, 4u, 0u);
+            PirSwitchPlan plan = pir_target_plan_switch(c->target, inst);
             if (plan.use_jtable) {
                 uint32_t *cmblks = (uint32_t *)malloc((size_t)ncases * sizeof(uint32_t));
                 if (!cmblks) abort();

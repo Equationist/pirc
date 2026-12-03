@@ -2263,7 +2263,7 @@ static void isel_inst(I8051ISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_SWITCH: {
             uint8_t w = i8051_val_width(inst->ty);
             /* 8051 JMP @A+DPTR over 3-byte LJMP entries supports up to 85 dense entries (85*3 = 255). */
-            PirSwitchPlan plan = pir_isel_plan_switch(inst, true, 85u, 4u, 2u);
+            PirSwitchPlan plan = pir_target_plan_switch(c->target, inst);
             MVReg val = mat_ext16(c, &inst->operands[0], w, plan.use_jtable && plan.use_signed, loc);
             uint32_t def_mb = pir_isel_resolve_edge_target(
                 c->mf, c->fn, c->blk_map, &c->cur_mblk, c->val_vreg, &inst->targets[0],

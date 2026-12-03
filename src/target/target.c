@@ -1513,3 +1513,273 @@ void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
 
     out->align_gp16 = (is_aapcs64_lin && !out->is_fp && !out->is_indirect && out->nat_align >= 16u);
 }
+
+/* =========================================================================
+ * Unified Switch Case Decoding & Per-Target Jump-Table Planning
+ * ========================================================================= */
+
+uint64_t pir_switch_case_u64(const PirSwitchCase *sc, PirType ty) {
+    uint64_t uv = sc->is_negative ? (UINT64_C(0) - sc->case_lo) : sc->case_lo;
+    if (ty.kind == PIR_TYPE_SCALAR) {
+        if (ty.u.scalar == PIR_SCALAR_I8)  return uv & 0xFFu;
+        if (ty.u.scalar == PIR_SCALAR_I16) return uv & 0xFFFFu;
+        if (ty.u.scalar == PIR_SCALAR_I32) return uv & 0xFFFFFFFFu;
+    }
+    return uv;
+}
+
+int64_t pir_switch_case_s64(const PirSwitchCase *sc, PirType ty) {
+    uint64_t uv = pir_switch_case_u64(sc, ty);
+    if (ty.kind == PIR_TYPE_SCALAR) {
+        if (ty.u.scalar == PIR_SCALAR_I8)  return (int64_t)(int8_t)uv;
+        if (ty.u.scalar == PIR_SCALAR_I16) return (int64_t)(int16_t)uv;
+        if (ty.u.scalar == PIR_SCALAR_I32) return (int64_t)(int32_t)uv;
+    }
+    return (int64_t)uv;
+}
+
+static bool sw_type_equal(PirType a, PirType b) {
+    if (a.kind != b.kind || a.addrspace != b.addrspace) return false;
+    switch (a.kind) {
+        case PIR_TYPE_SCALAR:    return a.u.scalar == b.u.scalar;
+        case PIR_TYPE_VECTOR:    return a.u.vec == b.u.vec;
+        case PIR_TYPE_NAMED_AGG: return a.u.agg_id == b.u.agg_id;
+    }
+    return false;
+}
+
+static bool sw_operand_equal(const PirOperand *a, const PirOperand *b) {
+    if (a->kind != b->kind || !sw_type_equal(a->type, b->type)) return false;
+    switch (a->kind) {
+        case PIR_OPER_VAL:
+            return a->u.val == b->u.val;
+        case PIR_OPER_IMM_INT:
+            return a->u.imm_int.lo == b->u.imm_int.lo &&
+                   a->u.imm_int.hi == b->u.imm_int.hi &&
+                   a->u.imm_int.is_negative == b->u.imm_int.is_negative;
+        case PIR_OPER_IMM_FLOAT:
+            return a->u.imm_float.bits == b->u.imm_float.bits;
+        case PIR_OPER_SYM:
+            return a->u.sym.id == b->u.sym.id &&
+                   a->u.sym.is_func == b->u.sym.is_func &&
+                   a->u.sym.offset == b->u.sym.offset &&
+                   ((a->u.sym.name == b->u.sym.name) ||
+                    (a->u.sym.name && b->u.sym.name && strcmp(a->u.sym.name, b->u.sym.name) == 0));
+        case PIR_OPER_INVOKE_RET:
+            return a->u.invoke_ret.has_index == b->u.invoke_ret.has_index &&
+                   a->u.invoke_ret.index == b->u.invoke_ret.index;
+        case PIR_OPER_INVOKE_EXN:
+        case PIR_OPER_UNDEF:
+            return true;
+    }
+    return false;
+}
+
+bool pir_branch_target_equal(const PirBranchTarget *a, const PirBranchTarget *b) {
+    if (a->target != b->target || a->arg_count != b->arg_count) return false;
+    for (uint32_t i = 0u; i < a->arg_count; ++i) {
+        if (!sw_operand_equal(&a->args[i], &b->args[i])) return false;
+    }
+    return true;
+}
+
+typedef struct {
+    uint64_t               key;
+    const PirBranchTarget *bt;
+} SwKeyTarget;
+
+static int cmp_sw_key_target(const void *a, const void *b) {
+    uint64_t ka = ((const SwKeyTarget *)a)->key;
+    uint64_t kb = ((const SwKeyTarget *)b)->key;
+    return (ka < kb) ? -1 : (ka > kb ? 1 : 0);
+}
+
+static PirSwitchPlan eval_jtable_bounds(const PirInst *inst, bool allow_unsigned,
+                                        uint32_t non_def_nc, uint32_t max_span,
+                                        uint32_t max_density_mul, uint32_t density_add) {
+    PirSwitchPlan plan;
+    memset(&plan, 0, sizeof(plan));
+    if (non_def_nc < 4u || max_span == 0u) return plan;
+
+    uint64_t u_min = 0u, u_max = 0u;
+    int64_t  s_min = 0,  s_max = 0;
+    bool first = true;
+    for (uint32_t i = 0u; i < inst->switch_case_count; ++i) {
+        if (pir_branch_target_equal(&inst->switch_cases[i].target, &inst->targets[0])) continue;
+        uint64_t uv = pir_switch_case_u64(&inst->switch_cases[i], inst->ty);
+        int64_t  sv = pir_switch_case_s64(&inst->switch_cases[i], inst->ty);
+        if (first || uv < u_min) u_min = uv;
+        if (first || uv > u_max) u_max = uv;
+        if (first || sv < s_min) s_min = sv;
+        if (first || sv > s_max) s_max = sv;
+        first = false;
+    }
+    if (first) return plan;
+
+    uint64_t u_diff = u_max - u_min;
+    uint64_t s_diff = (uint64_t)s_max - (uint64_t)s_min;
+    uint64_t max_lim = (uint64_t)non_def_nc * (uint64_t)max_density_mul + (uint64_t)density_add;
+    bool u_ok = allow_unsigned && (u_diff < (uint64_t)max_span) && ((u_diff + 1u) <= max_lim);
+    bool s_ok = (s_diff < (uint64_t)max_span) && ((s_diff + 1u) <= max_lim);
+
+    if (u_ok && (!s_ok || u_diff <= s_diff)) {
+        plan.use_jtable = true;
+        plan.use_signed = false;
+        plan.min_val    = (int64_t)u_min;
+        plan.span       = (uint32_t)(u_diff + 1u);
+    } else if (s_ok) {
+        plan.use_jtable = true;
+        plan.use_signed = true;
+        plan.min_val    = s_min;
+        plan.span       = (uint32_t)(s_diff + 1u);
+    }
+    return plan;
+}
+
+PirSwitchPlan pir_target_plan_switch(const PirTargetSpec *target, const PirInst *inst) {
+    PirSwitchPlan empty;
+    memset(&empty, 0, sizeof(empty));
+    if (!target || !inst || inst->op != PIR_OP_SWITCH || !target->caps.has_switch) return empty;
+
+    uint32_t nc = inst->switch_case_count;
+    if (nc < 4u) return empty;
+
+    /* Reject range cases and collect non-default cases to count coalesced ranges. */
+    bool any_edge_args = (inst->targets[0].arg_count > 0u);
+    SwKeyTarget *kts = (SwKeyTarget *)malloc((size_t)nc * sizeof(SwKeyTarget));
+    if (!kts) abort();
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < nc; ++i) {
+        if (inst->switch_cases[i].is_range) {
+            free(kts);
+            return empty;
+        }
+        if (inst->switch_cases[i].target.arg_count > 0u) any_edge_args = true;
+        if (pir_branch_target_equal(&inst->switch_cases[i].target, &inst->targets[0])) continue;
+        kts[n].key = pir_switch_case_u64(&inst->switch_cases[i], inst->ty);
+        kts[n].bt  = &inst->switch_cases[i].target;
+        n++;
+    }
+    if (n < 4u) {
+        free(kts);
+        return empty;
+    }
+
+    /* Count coalesced contiguous same-target intervals: <=3 intervals always beat a jump table. */
+    qsort(kts, n, sizeof(SwKeyTarget), cmp_sw_key_target);
+    uint32_t nr = 1u;
+    uint64_t prev_key = kts[0].key;
+    const PirBranchTarget *prev_bt = kts[0].bt;
+    for (uint32_t i = 1u; i < n; ++i) {
+        if (kts[i].key == prev_key) continue;
+        if (prev_key != UINT64_MAX && kts[i].key == prev_key + 1u &&
+            pir_branch_target_equal(kts[i].bt, prev_bt)) {
+            prev_key = kts[i].key;
+            continue;
+        }
+        nr++;
+        prev_key = kts[i].key;
+        prev_bt  = kts[i].bt;
+    }
+    free(kts);
+    if (nr < 4u) return empty;
+
+    bool is_i64 = (inst->ty.kind == PIR_TYPE_SCALAR && inst->ty.u.scalar == PIR_SCALAR_I64);
+    bool allow_unsigned = false;
+    bool allow_i64      = false;
+    bool allow_eargs    = true;
+    uint32_t max_span   = 256u;
+    uint32_t mul        = (n >= 6u) ? 10u : 4u;
+    uint32_t add        = 0u;
+    uint32_t large_span = 0u;
+
+    switch (target->arch) {
+        case PIR_ARCH_ARM64:
+        case PIR_ARCH_X86_64:
+            allow_unsigned = true;
+            allow_i64      = true;
+            break;
+        case PIR_ARCH_RV64:
+        case PIR_ARCH_LOONGARCH64:
+            allow_unsigned = false;
+            allow_i64      = true;
+            if (n < 6u) { mul = 6u; add = 8u; }
+            break;
+        case PIR_ARCH_PPC64:
+            allow_unsigned = false;
+            allow_i64      = true;
+            allow_eargs    = false;
+            break;
+        case PIR_ARCH_S390X:
+        case PIR_ARCH_SPARC64:
+        case PIR_ARCH_SPARC32:
+        case PIR_ARCH_M68K:
+            allow_unsigned = true;
+            allow_i64      = false;
+            large_span     = 1025u;
+            break;
+        case PIR_ARCH_I386:
+        case PIR_ARCH_ARM32:
+        case PIR_ARCH_THUMB2:
+        case PIR_ARCH_THUMB1:
+        case PIR_ARCH_XTENSA:
+            allow_unsigned = false;
+            allow_i64      = false;
+            break;
+        case PIR_ARCH_RV32:
+        case PIR_ARCH_PPC32:
+        case PIR_ARCH_MIPS32:
+            allow_unsigned = false;
+            allow_i64      = false;
+            max_span       = 128u;
+            mul            = 128u;
+            break;
+        case PIR_ARCH_MIPS64:
+            allow_unsigned = false;
+            allow_i64      = true;
+            max_span       = 128u;
+            mul            = 128u;
+            break;
+        case PIR_ARCH_AVR:
+            allow_unsigned = false;
+            allow_i64      = false;
+            max_span       = 128u;
+            mul            = 3u;
+            break;
+        case PIR_ARCH_MSP430:
+            allow_unsigned = false;
+            allow_i64      = false;
+            max_span       = 256u;
+            mul            = 4u;
+            add            = 2u;
+            break;
+        case PIR_ARCH_PIC18:
+        case PIR_ARCH_PIC16:
+            allow_unsigned = true;
+            allow_i64      = false;
+            max_span       = 128u;
+            mul            = 4u;
+            add            = 2u;
+            break;
+        case PIR_ARCH_I8051:
+            /* 8051 JMP @A+DPTR over 3-byte LJMP entries supports up to 85 entries (85*3 = 255). */
+            allow_unsigned = true;
+            allow_i64      = false;
+            max_span       = 85u;
+            mul            = 4u;
+            add            = 2u;
+            break;
+        case PIR_ARCH_CUSTOM:
+        case PIR_ARCH_UNKNOWN:
+            return empty;
+    }
+
+    if (is_i64 && !allow_i64) return empty;
+    if (any_edge_args && !allow_eargs) return empty;
+
+    PirSwitchPlan plan = eval_jtable_bounds(inst, allow_unsigned, n, max_span, mul, add);
+    if (!plan.use_jtable && large_span > max_span) {
+        plan = eval_jtable_bounds(inst, allow_unsigned, n, large_span, 2u, 16u);
+    }
+    return plan;
+}

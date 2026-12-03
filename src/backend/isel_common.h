@@ -12,6 +12,7 @@
 
 #include "backend/mir.h"
 #include "ir/ir.h"
+#include "target/target.h"
 
 /* =========================================================================
  * Scalar Type & MIR Emit Convenience Helpers
@@ -186,22 +187,12 @@ typedef struct {
 PirSymMeta pir_isel_lookup_sym(const PirModule *mod, const char *name);
 
 /* =========================================================================
- * Switch Case Decoding & Overflow-Safe Jump-Table Planning
+ * Switch Case Decoding & Jump-Table Construction
+ * (Switch planning policy lives in target/target.h: pir_target_plan_switch)
  * ========================================================================= */
 
 uint64_t pir_isel_switch_case_u64(const PirSwitchCase *sc, PirType ty);
 int64_t  pir_isel_switch_case_s64(const PirSwitchCase *sc, PirType ty);
-
-typedef struct {
-    bool     use_jtable;
-    bool     use_signed; /* true => sign-extend val & s64 keys; false => zero-extend & u64 keys */
-    int64_t  min_val;    /* Base key subtracted from switch value */
-    uint32_t span;       /* Entry count (max - min + 1) */
-} PirSwitchPlan;
-
-PirSwitchPlan pir_isel_plan_switch(const PirInst *inst, bool allow_unsigned,
-                                   uint32_t max_span, uint32_t max_density_mul,
-                                   uint32_t density_add);
 
 /* Allocate, populate, and register an MJTable in mf from pre-resolved case_mblks. */
 uint32_t pir_isel_build_jtable(MFunc *mf, const PirInst *inst, const PirSwitchPlan *plan,

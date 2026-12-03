@@ -2566,7 +2566,7 @@ static void isel_inst(Rv32ISelCtx *c, PirInstId iid, const PirInst *inst) {
             uint32_t def_b = resolve_edge_target(c, &inst->targets[0], loc);
 
             /* Check if dense jump table is profitable (range <= 128 && nc >= 4). */
-            PirSwitchPlan plan = pir_isel_plan_switch(inst, false, 128u, 128u, 0u);
+            PirSwitchPlan plan = pir_target_plan_switch(c->target, inst);
             if (plan.use_jtable) {
                 uint32_t *cmblks = (uint32_t *)malloc((size_t)nc * sizeof(uint32_t));
                 if (!cmblks) abort();

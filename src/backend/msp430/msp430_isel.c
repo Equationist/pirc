@@ -2734,7 +2734,7 @@ static void isel_inst(MspISelCtx *c, PirInstId iid, const PirInst *inst) {
                     &inst->switch_cases[k].target, MI_AVR_JMP, loc, mat_op_cb, c);
             }
 
-            PirSwitchPlan plan = pir_isel_plan_switch(inst, false, 256u, 4u, 2u);
+            PirSwitchPlan plan = pir_target_plan_switch(c->target, inst);
             if (plan.use_jtable) {
                 MVReg val = mat_ext16(c, &inst->operands[0], w, plan.use_signed, loc);
                 uint32_t jtid = pir_isel_build_jtable(c->mf, inst, &plan, def_mb, case_mbs);

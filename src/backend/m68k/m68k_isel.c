@@ -2640,7 +2640,7 @@ static void isel_inst(M68kISelCtx *c, PirInstId iid, const PirInst *inst) {
             uint8_t cw = m68k_val_width(inst->operands[0].type);
             uint32_t def_mb = resolve_edge_target(c, &inst->targets[0], loc);
             uint32_t nc = inst->switch_case_count;
-            PirSwitchPlan plan = pir_isel_plan_switch(inst, true, 1025u, 2u, 16u);
+            PirSwitchPlan plan = pir_target_plan_switch(c->target, inst);
             MVReg val = mat_ext(c, &inst->operands[0], cw, plan.use_jtable ? plan.use_signed : false, loc);
 
             if (plan.use_jtable) {

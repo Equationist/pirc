@@ -1359,7 +1359,7 @@ static void pic_isel_inst(PicISelCtx *c, PirInstId iid) {
 
         case PIR_OP_SWITCH: {
             uint8_t w = pic_val_width(inst->ty);
-            PirSwitchPlan plan = pir_isel_plan_switch(inst, true, 128u, 4u, 2u);
+            PirSwitchPlan plan = pir_target_plan_switch(c->target, inst);
             MVReg val = mat_ext16(c, &inst->operands[0], w, plan.use_jtable && plan.use_signed, loc);
             uint32_t def_mb = pir_isel_resolve_edge_target(
                 c->mf, c->fn, c->blk_map, &c->cur_mblk, c->val_vreg, &inst->targets[0],

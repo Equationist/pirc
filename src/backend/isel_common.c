@@ -609,67 +609,12 @@ PirSymMeta pir_isel_lookup_sym(const PirModule *mod, const char *name) {
  * Switch Case Decoding & Overflow-Safe Jump-Table Planning
  * ========================================================================= */
 
-static uint64_t switch_type_mask(PirType ty) {
-    if (ty.kind == PIR_TYPE_SCALAR) {
-        if (ty.u.scalar == PIR_SCALAR_I8)  return UINT64_C(0xFF);
-        if (ty.u.scalar == PIR_SCALAR_I16) return UINT64_C(0xFFFF);
-        if (ty.u.scalar == PIR_SCALAR_I32) return UINT64_C(0xFFFFFFFF);
-    }
-    return ~UINT64_C(0);
-}
-
 uint64_t pir_isel_switch_case_u64(const PirSwitchCase *sc, PirType ty) {
-    uint64_t raw = sc->is_negative ? (UINT64_C(0) - sc->case_lo) : sc->case_lo;
-    return raw & switch_type_mask(ty);
+    return pir_switch_case_u64(sc, ty);
 }
 
 int64_t pir_isel_switch_case_s64(const PirSwitchCase *sc, PirType ty) {
-    uint64_t uv = pir_isel_switch_case_u64(sc, ty);
-    if (ty.kind == PIR_TYPE_SCALAR) {
-        if (ty.u.scalar == PIR_SCALAR_I8)  return (int64_t)(int8_t)uv;
-        if (ty.u.scalar == PIR_SCALAR_I16) return (int64_t)(int16_t)uv;
-        if (ty.u.scalar == PIR_SCALAR_I32) return (int64_t)(int32_t)uv;
-    }
-    return (int64_t)uv;
-}
-
-PirSwitchPlan pir_isel_plan_switch(const PirInst *inst, bool allow_unsigned,
-                                   uint32_t max_span, uint32_t max_density_mul,
-                                   uint32_t density_add) {
-    PirSwitchPlan plan;
-    memset(&plan, 0, sizeof(plan));
-    uint32_t nc = inst->switch_case_count;
-    if (nc < 4u || max_span == 0u) return plan;
-
-    uint64_t u_min = 0u, u_max = 0u;
-    int64_t  s_min = 0,  s_max = 0;
-    for (uint32_t i = 0u; i < nc; ++i) {
-        uint64_t uv = pir_isel_switch_case_u64(&inst->switch_cases[i], inst->ty);
-        int64_t  sv = pir_isel_switch_case_s64(&inst->switch_cases[i], inst->ty);
-        if (i == 0u || uv < u_min) u_min = uv;
-        if (i == 0u || uv > u_max) u_max = uv;
-        if (i == 0u || sv < s_min) s_min = sv;
-        if (i == 0u || sv > s_max) s_max = sv;
-    }
-
-    uint64_t u_diff = u_max - u_min;
-    uint64_t s_diff = (uint64_t)s_max - (uint64_t)s_min;
-    uint64_t max_lim = (uint64_t)nc * (uint64_t)max_density_mul + (uint64_t)density_add;
-    bool u_ok = allow_unsigned && (u_diff < (uint64_t)max_span) && ((u_diff + 1u) <= max_lim);
-    bool s_ok = (s_diff < (uint64_t)max_span) && ((s_diff + 1u) <= max_lim);
-
-    if (u_ok && (!s_ok || u_diff <= s_diff)) {
-        plan.use_jtable = true;
-        plan.use_signed = false;
-        plan.min_val    = (int64_t)u_min;
-        plan.span       = (uint32_t)(u_diff + 1u);
-    } else if (s_ok) {
-        plan.use_jtable = true;
-        plan.use_signed = true;
-        plan.min_val    = s_min;
-        plan.span       = (uint32_t)(s_diff + 1u);
-    }
-    return plan;
+    return pir_switch_case_s64(sc, ty);
 }
 
 uint32_t pir_isel_build_jtable(MFunc *mf, const PirInst *inst, const PirSwitchPlan *plan,
@@ -678,12 +623,13 @@ uint32_t pir_isel_build_jtable(MFunc *mf, const PirInst *inst, const PirSwitchPl
     if (!targs) abort();
     for (uint32_t i = 0u; i < plan->span; ++i) targs[i] = def_mblk;
     for (uint32_t k = 0u; k < inst->switch_case_count; ++k) {
+        if (case_mblks[k] == def_mblk) continue;
         uint64_t idx;
         if (plan->use_signed) {
-            int64_t sv = pir_isel_switch_case_s64(&inst->switch_cases[k], inst->ty);
+            int64_t sv = pir_switch_case_s64(&inst->switch_cases[k], inst->ty);
             idx = (uint64_t)sv - (uint64_t)plan->min_val;
         } else {
-            uint64_t uv = pir_isel_switch_case_u64(&inst->switch_cases[k], inst->ty);
+            uint64_t uv = pir_switch_case_u64(&inst->switch_cases[k], inst->ty);
             idx = uv - (uint64_t)plan->min_val;
         }
         if (idx < (uint64_t)plan->span) {

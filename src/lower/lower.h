@@ -39,6 +39,7 @@ bool pir_legalize_i64(PirModule *mod, const PirTargetSpec *target, PirDiag *diag
 bool pir_legalize_i32(PirModule *mod, const PirTargetSpec *target, PirDiag *diag);
 bool pir_legalize_simd(PirModule *mod, const PirTargetSpec *target, PirDiag *diag);
 bool pir_legalize_optional_ops(PirModule *mod, const PirTargetSpec *target, PirDiag *diag);
+void pir_lower_non_jt_switches(PirModule *mod, const PirTargetSpec *target);
 
 /* Layout & aggregate property queries (single source of truth across verifier, lowering, ABI) */
 PirTypeLayout pir_type_layout(const PirModule *mod, const PirTargetSpec *target, PirType ty);

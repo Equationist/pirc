@@ -2250,7 +2250,7 @@ static void isel_inst(XtISelCtx *c, PirInstId iid, const PirInst *inst) {
             MVReg val = mat_ext(c, &inst->operands[0], w, true, loc);
             uint32_t nc = inst->switch_case_count;
             uint32_t def_mb = resolve_edge_target(c, &inst->targets[0], loc);
-            PirSwitchPlan plan = pir_isel_plan_switch(inst, false, 256u, 4u, 0u);
+            PirSwitchPlan plan = pir_target_plan_switch(c->target, inst);
 
             if (plan.use_jtable) {
                 uint32_t *cmblks = (uint32_t *)malloc((size_t)nc * sizeof(uint32_t));

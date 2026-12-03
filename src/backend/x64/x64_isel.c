@@ -3773,7 +3773,7 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                 case_mblks[i] = prepare_branch_edge(c, &inst->switch_cases[i].target, loc);
             }
 
-            PirSwitchPlan plan = pir_isel_plan_switch(inst, true, 256u, 4u, 0u);
+            PirSwitchPlan plan = pir_target_plan_switch(c->target, inst);
             bool use_jtable = plan.use_jtable;
             bool jt_signed  = plan.use_signed;
 
