@@ -13,10 +13,13 @@ package body Asis.Expressions is
    -- =========================================================================
 
    function Make_Unowned_List_1 (N : Node_Id) return List_Slice is
-      Orig_Parent : constant Node_Id :=
-        (if Node_Valid (N) then Get_Node (N).Parent else Nil_Node_Id);
-      S : constant List_Slice := Make_List_1 (N, Nil_Node_Id);
+      Orig_Parent : Node_Id := Nil_Node_Id;
+      S           : List_Slice;
    begin
+      if Node_Valid (N) then
+         Orig_Parent := Get_Node (N).Parent;
+      end if;
+      S := Make_List_1 (N, Nil_Node_Id);
       if Node_Valid (N) then
          Set_Parent (N, Orig_Parent);
       end if;
@@ -110,14 +113,7 @@ package body Asis.Expressions is
          if R.Elem_Kind /= A_Declaration then
             return False;
          end if;
-         return R.Decl_Kind in
-             A_Function_Declaration
-           | A_Function_Body_Declaration
-           | A_Function_Body_Stub
-           | A_Function_Renaming_Declaration
-           | A_Function_Instantiation
-           | A_Formal_Function_Declaration
-           | A_Generic_Function_Declaration;
+         return (R.Decl_Kind = A_Function_Declaration or else R.Decl_Kind = A_Function_Body_Declaration or else R.Decl_Kind = A_Function_Body_Stub or else R.Decl_Kind = A_Function_Renaming_Declaration or else R.Decl_Kind = A_Function_Instantiation or else R.Decl_Kind = A_Formal_Function_Declaration or else R.Decl_Kind = A_Generic_Function_Declaration);
       end;
    end Is_Function_Decl;
 
@@ -254,11 +250,7 @@ package body Asis.Expressions is
 
          --  Check if this node is a reference to Target_Def
          if R.Elem_Kind = An_Expression
-           and then R.Expr_Kind in
-               An_Identifier
-             | An_Operator_Symbol
-             | A_Character_Literal
-             | An_Enumeration_Literal
+           and then (R.Expr_Kind = An_Identifier or else R.Expr_Kind = An_Operator_Symbol or else R.Expr_Kind = A_Character_Literal or else R.Expr_Kind = An_Enumeration_Literal)
          then
             if not Is_Attribute_Designator (Cur, R)
               and then not Is_Pragma_Formal_Name (Cur, R)
@@ -266,7 +258,7 @@ package body Asis.Expressions is
                if R.Sem_Def = Target_Def then
                   Found_Any := True;
                   if not Stop_First then
-                     Result.Append (Cur);
+                     Node_Vecs.Append (Result, Cur);
                   end if;
                   return;
                elsif List_Length (R.L1) > 0 then
@@ -274,7 +266,7 @@ package body Asis.Expressions is
                      if List_Item (R.L1, I) = Target_Def then
                         Found_Any := True;
                         if not Stop_First then
-                           Result.Append (Cur);
+                           Node_Vecs.Append (Result, Cur);
                         end if;
                         return;
                      end if;
@@ -332,16 +324,12 @@ package body Asis.Expressions is
 
             when A_Definition =>
                if R.Def_Kind = A_Type_Definition
-                 and then R.Type_Kind in
-                     An_Unconstrained_Array_Definition
-                   | A_Constrained_Array_Definition
+                 and then (R.Type_Kind = An_Unconstrained_Array_Definition or else R.Type_Kind = A_Constrained_Array_Definition)
                then
                   Visit_List (R.L1);
                   Visit_Child (R.C1);
                elsif R.Def_Kind = A_Formal_Type_Definition
-                 and then R.Formal_Type_Kind in
-                     A_Formal_Unconstrained_Array_Definition
-                   | A_Formal_Constrained_Array_Definition
+                 and then (R.Formal_Type_Kind = A_Formal_Unconstrained_Array_Definition or else R.Formal_Type_Kind = A_Formal_Constrained_Array_Definition)
                then
                   Visit_List (R.L1);
                   Visit_Child (R.C1);
@@ -453,7 +441,7 @@ package body Asis.Expressions is
                        and then IR.Decl_Kind = A_Component_Declaration
                      then
                         for J in 1 .. List_Length (IR.L1) loop
-                           Comps.Append (List_Item (IR.L1, J));
+                           Node_Vecs.Append (Comps, List_Item (IR.L1, J));
                         end loop;
                      elsif IR.Elem_Kind = A_Definition
                        and then IR.Def_Kind = A_Variant_Part
@@ -475,7 +463,7 @@ package body Asis.Expressions is
                                             and then Get_Node (C_Node).Decl_Kind = A_Component_Declaration
                                           then
                                              for J in 1 .. List_Length (Get_Node (C_Node).L1) loop
-                                                Comps.Append (List_Item (Get_Node (C_Node).L1, J));
+                                                Node_Vecs.Append (Comps, List_Item (Get_Node (C_Node).L1, J));
                                              end loop;
                                           end if;
                                        end;
@@ -519,9 +507,7 @@ package body Asis.Expressions is
                else
                   return;
                end if;
-            elsif TR.Decl_Kind in A_Private_Type_Declaration
-                                | A_Private_Extension_Declaration
-                                | An_Incomplete_Type_Declaration
+            elsif (TR.Decl_Kind = A_Private_Type_Declaration or else TR.Decl_Kind = A_Private_Extension_Declaration or else TR.Decl_Kind = An_Incomplete_Type_Declaration)
             then
                if Node_Valid (TR.Sem_Decl) and then TR.Sem_Decl /= T_Id then
                   T_Id := TR.Sem_Decl;
@@ -563,7 +549,7 @@ package body Asis.Expressions is
                      begin
                         if Node_Valid (Disc) then
                            for J in 1 .. List_Length (Get_Node (Disc).L1) loop
-                              Comps.Append (List_Item (Get_Node (Disc).L1, J));
+                              Node_Vecs.Append (Comps, List_Item (Get_Node (Disc).L1, J));
                            end loop;
                         end if;
                      end;
@@ -588,12 +574,13 @@ package body Asis.Expressions is
                         --  Parent subtype indication -> subtype mark -> parent type
                         declare
                            Parent_Ind : constant Node_Rec := Get_Node (VR.C1);
-                           Mark_N     : constant Node_Id :=
-                             (if Parent_Ind.Elem_Kind = A_Definition
-                                 and then Parent_Ind.Def_Kind = A_Subtype_Indication
-                              then Rightmost_Selector (Parent_Ind.C1)
-                              else Nil_Node_Id);
+                           Mark_N     : Node_Id := Nil_Node_Id;
                         begin
+                           if Parent_Ind.Elem_Kind = A_Definition
+                             and then Parent_Ind.Def_Kind = A_Subtype_Indication
+                           then
+                              Mark_N := Rightmost_Selector (Parent_Ind.C1);
+                           end if;
                            if Node_Valid (Mark_N) then
                               declare
                                  P_Decl : constant Node_Id :=
@@ -637,7 +624,7 @@ package body Asis.Expressions is
                Comps          => Comps);
          end if;
 
-         if Comps.Is_Empty then
+         if Node_Vecs.Is_Empty (Comps) then
             --  Fallback: wrap each explicit association as normalized
             declare
                Norm_Nodes : Node_Vecs.Vector;
@@ -658,7 +645,7 @@ package body Asis.Expressions is
                      N_Rec.L1                  := ORec.L1;
                      N_Rec.C2                  := ORec.C2;
                      Set_Node (N_Id, N_Rec);
-                     Norm_Nodes.Append (N_Id);
+                     Node_Vecs.Append (Norm_Nodes, N_Id);
                   end;
                end loop;
                Rec.L2 := Make_List (Norm_Nodes, Aggr_Id);
@@ -668,7 +655,7 @@ package body Asis.Expressions is
          end if;
 
          declare
-            Num_C       : constant Natural := Natural (Comps.Length);
+            Num_C       : constant Natural := Natural (Node_Vecs.Length (Comps));
             Matched     : array (1 .. Num_C) of Node_Id := (others => Nil_Node_Id);
             Others_Expr : Node_Id := Nil_Node_Id;
             Pos_Idx     : Natural := 0;
@@ -699,7 +686,7 @@ package body Asis.Expressions is
                               begin
                                  for K in 1 .. Num_C loop
                                     declare
-                                       CD : constant Node_Id := Comps.Element (K);
+                                       CD : constant Node_Id := Node_Vecs.Element (Comps, K);
                                     begin
                                        if (Node_Valid (Ch_R.Sem_Def) and then Ch_R.Sem_Def = CD)
                                          or else
@@ -725,9 +712,11 @@ package body Asis.Expressions is
             begin
                for K in 1 .. Num_C loop
                   declare
-                     Expr_Id : constant Node_Id :=
-                       (if Node_Valid (Matched (K)) then Matched (K) else Others_Expr);
+                     Expr_Id : Node_Id := Others_Expr;
                   begin
+                     if Node_Valid (Matched (K)) then
+                        Expr_Id := Matched (K);
+                     end if;
                      if Node_Valid (Expr_Id) then
                         declare
                            N_Id  : constant Node_Id :=
@@ -739,10 +728,10 @@ package body Asis.Expressions is
                            N_Rec.Is_Normalized       := True;
                            N_Rec.Is_Part_Of_Implicit := True;
                            N_Rec.Is_Defaulted_Assoc  := False;
-                           N_Rec.L1                  := Make_Unowned_List_1 (Comps.Element (K));
+                           N_Rec.L1                  := Make_Unowned_List_1 (Node_Vecs.Element (Comps, K));
                            N_Rec.C2                  := Expr_Id;
                            Set_Node (N_Id, N_Rec);
-                           Norm_Nodes.Append (N_Id);
+                           Node_Vecs.Append (Norm_Nodes, N_Id);
                         end;
                      end if;
                   end;
@@ -792,10 +781,7 @@ package body Asis.Expressions is
          end if;
 
          if TR.Elem_Kind = A_Declaration
-           and then TR.Decl_Kind in
-               A_Type_Declaration
-             | A_Subtype_Declaration
-             | A_Formal_Type_Declaration
+           and then (TR.Decl_Kind in A_Type_Declaration or else TR.Decl_Kind = A_Subtype_Declaration or else TR.Decl_Kind = A_Formal_Type_Declaration)
          then
             return Make_Elem (T_Id);
          end if;
@@ -874,7 +860,7 @@ package body Asis.Expressions is
             Stop_First => False,
             Found_Any  => Found_Any,
             Result     => Result);
-         if Result.Is_Empty then
+         if Node_Vecs.Is_Empty (Result) then
             return Nil_Element_List;
          end if;
          return Vec_To_Elems (Result);

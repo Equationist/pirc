@@ -739,6 +739,62 @@ run_r2_multi_and_driver_case() {
     echo "  PASS r2_multi_and_driver"
 }
 
+run_a83_support_lib_case() {
+    local name="45_a83_support_lib"
+    local sdir="$ROOT/frontends/ada83-pir/src"
+    for cfg in "aarch64-apple-darwin:-O0" "aarch64-apple-darwin:-O2" "x86_64-apple-darwin:-O2"; do
+        local tgt="${cfg%%:*}"
+        local opt="${cfg##*:}"
+        local ldir="$TMP/${name}_lib_${tgt}_${opt#-}"
+        local odir="$TMP/${name}_os_${tgt}_${opt#-}"
+        local bin="$TMP/${name}_${tgt}_${opt#-}"
+        local out="$TMP/${name}_${tgt}_${opt#-}.out"
+        mkdir -p "$ldir" "$odir"
+        if ! "$ADA_CC" --pirc="$PIRC" --target="$tgt" "$opt" -L "$ldir" -c "$sdir/a83_bits.ads" 2>"$TMP/cc.err" ||
+           ! "$ADA_CC" --pirc="$PIRC" --target="$tgt" "$opt" -L "$ldir" -c "$sdir/a83_bits.adb" 2>"$TMP/cc.err" ||
+           ! "$ADA_CC" --pirc="$PIRC" --target="$tgt" "$opt" -L "$ldir" -c "$sdir/a83_strings.ads" 2>"$TMP/cc.err" ||
+           ! "$ADA_CC" --pirc="$PIRC" --target="$tgt" "$opt" -L "$ldir" -c "$sdir/a83_strings.adb" 2>"$TMP/cc.err" ||
+           ! "$ADA_CC" --pirc="$PIRC" --target="$tgt" "$opt" -L "$ldir" -c "$sdir/a83_vectors.ads" 2>"$TMP/cc.err" ||
+           ! "$ADA_CC" --pirc="$PIRC" --target="$tgt" "$opt" -L "$ldir" -c "$sdir/a83_vectors.adb" 2>"$TMP/cc.err" ||
+           ! "$ADA_CC" --pirc="$PIRC" --target="$tgt" "$opt" -L "$ldir" -c "$sdir/a83_hash_maps.ads" 2>"$TMP/cc.err" ||
+           ! "$ADA_CC" --pirc="$PIRC" --target="$tgt" "$opt" -L "$ldir" -c "$sdir/a83_hash_maps.adb" 2>"$TMP/cc.err" ||
+           ! "$ADA_CC" --pirc="$PIRC" --target="$tgt" "$opt" -L "$ldir" -c "$sdir/a83_hash_sets.ads" 2>"$TMP/cc.err" ||
+           ! "$ADA_CC" --pirc="$PIRC" --target="$tgt" "$opt" -L "$ldir" -c "$sdir/a83_hash_sets.adb" 2>"$TMP/cc.err" ||
+           ! "$ADA_CC" --pirc="$PIRC" --target="$tgt" "$opt" -L "$ldir" -c "$sdir/a83_os.ads" 2>"$TMP/cc.err" ||
+           ! "$ADA_CC" --pirc="$PIRC" --target="$tgt" "$opt" -L "$ldir" -c "$sdir/a83_os.adb" 2>"$TMP/cc.err" ||
+           ! "$ADA_CC" --pirc="$PIRC" --target="$tgt" "$opt" -L "$ldir" -c "$TDIR/45_a83_support_lib_test.adb" 2>"$TMP/cc.err" ||
+           ! "$ADA_CC" --pirc="$PIRC" --target="$tgt" "$opt" -L "$ldir" --bind test_a83_support_lib -o "$bin" 2>"$TMP/cc.err"; then
+            echo "FAIL [$name $tgt $opt] compile/bind failed:"
+            cat "$TMP/cc.err"
+            FAIL=$((FAIL + 1))
+            continue
+        fi
+        if [ "$tgt" = "x86_64-apple-darwin" ]; then
+            if ! arch -x86_64 "$bin" "$odir" >"$out" 2>"$TMP/run.err"; then
+                echo "FAIL [$name $tgt $opt] runtime crash:"
+                cat "$out" "$TMP/run.err"
+                FAIL=$((FAIL + 1))
+                continue
+            fi
+        else
+            if ! "$bin" "$odir" >"$out" 2>"$TMP/run.err"; then
+                echo "FAIL [$name $tgt $opt] runtime crash:"
+                cat "$out" "$TMP/run.err"
+                FAIL=$((FAIL + 1))
+                continue
+            fi
+        fi
+        if ! grep -qx "A83_SUPPORT_LIB_OK" "$out"; then
+            echo "FAIL [$name $tgt $opt] unexpected output:"
+            cat "$out"
+            FAIL=$((FAIL + 1))
+        else
+            PASS=$((PASS + 1))
+        fi
+    done
+    echo "  PASS $name"
+}
+
 echo "=== Ada 83 -> DIANA -> PIR Conformance Suite (PIRC=$PIRC, WITH_GNAT=$WITH_GNAT) ==="
 run_case "01_exc"     "$TDIR/01_checked_arith_and_exceptions.ada"
 run_case "02_nested"  "$TDIR/02_nested_subprograms_static_link.ada"
@@ -781,6 +837,7 @@ run_case "39_adv_c14" "$TDIR/39_adv_ch13_14_rep_io.ada"
 run_case "40_r2_pack" "$TDIR/40_r2_packed_bool_and_rep.ada"
 run_case "41_r2_expr" "$TDIR/41_r2_expr_gen_io_rt.ada"
 run_case "42_r2_subu" "$TDIR/42_r2_subunits_tasking.ada"
+run_case "44_sh7bit"  "$TDIR/44_selfhost_7bit_and_lines.ada"
 run_multi_sep_case
 run_c_iface_case
 run_r2_c_abi_case
@@ -789,6 +846,7 @@ run_p5_driver_binder_case
 run_p6_driver_binder_case
 run_adv_multi_sep_case
 run_r2_multi_and_driver_case
+run_a83_support_lib_case
 
 NEG_OK=0
 NEG_FAIL_BEFORE=$FAIL

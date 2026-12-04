@@ -3,6 +3,7 @@
 --
 -- Comprehensive ISO/IEC 15291:1999 ASIS 2.0 Conformance Test Program for ada95-pir.
 
+with Ada.Exceptions;
 with Ada.Text_IO;
 with A95_Diag;
 with A95_Ids;
@@ -224,7 +225,7 @@ procedure Test_Asis is
    begin
       if not Cond then
          Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ASIS CHECK FAILED: " & Msg);
-         raise Program_Error with Msg;
+         Ada.Exceptions.Raise_Exception (Program_Error'Identity, Msg);
       end if;
    end Check;
 
@@ -348,9 +349,9 @@ procedure Test_Asis is
          A95_Diag.Print_All (Diags2);
          Check (False, "Audit_Src Parse_Source had errors");
       end if;
-      Check (Natural (Units2.Length) = 5, "Expected 5 compilation units in Audit_Src");
+      Check (Natural (Asis.Store.Unit_Vecs.Length (Units2)) = 5, "Expected 5 compilation units in Audit_Src");
 
-      A95_Sem.Init_Sem (Sem2, Ctx2_Id, "", "frontends/ada95-pir/rtl", Diags2'Access);
+      A95_Sem.Init_Sem (Sem2, Ctx2_Id, "", "frontends/ada95-pir/rtl", Diags2'Unchecked_Access);
       A95_Sem.Analyze_Units (Sem2, Units2);
       if A95_Diag.Has_Errors (Diags2) then
          A95_Diag.Print_All (Diags2);
@@ -828,9 +829,9 @@ begin
       Units       => Units,
       Diags       => Diags);
    Check (not A95_Diag.Has_Errors (Diags), "Parse_Source had errors");
-   Check (Natural (Units.Length) = 3, "Expected 3 compilation units (spec + body + main)");
+   Check (Natural (Asis.Store.Unit_Vecs.Length (Units)) = 3, "Expected 3 compilation units (spec + body + main)");
 
-   A95_Sem.Init_Sem (Sem, Ctx_Id, "", "frontends/ada95-pir/rtl", Diags'Access);
+   A95_Sem.Init_Sem (Sem, Ctx_Id, "", "frontends/ada95-pir/rtl", Diags'Unchecked_Access);
    A95_Sem.Analyze_Units (Sem, Units);
    if A95_Diag.Has_Errors (Diags) then
       A95_Diag.Print_All (Diags);

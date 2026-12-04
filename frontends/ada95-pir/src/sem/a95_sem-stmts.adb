@@ -55,10 +55,10 @@ package body A95_Sem.Stmts is
    -- a task body (not separated by a nested subprogram/package/protected/entry body).
    function Enclosing_Task_Body (S : Sem_Context) return Node_Id is
    begin
-      for I in reverse 1 .. Natural (S.Scopes.Length) loop
-         case S.Scopes (I).Kind is
+      for I in reverse 1 .. Natural (Scope_Vecs.Length (S.Scopes)) loop
+         case Scope_Vecs.Element (S.Scopes, I).Kind is
             when SK_Task =>
-               return S.Scopes (I).Owner_Node;
+               return Scope_Vecs.Element (S.Scopes, I).Owner_Node;
             when SK_Subprogram | SK_Package_Vis | SK_Package_Priv |
                  SK_Package_Body | SK_Protected | SK_Entry =>
                return Nil_Node_Id;
@@ -70,7 +70,7 @@ package body A95_Sem.Stmts is
    end Enclosing_Task_Body;
 
    procedure Analyze_Stmt_Seq
-     (S                 : in out Sem_Context;
+     (S                 : Sem_Context;
       Stmts             : List_Slice;
       Err_Node          : Node_Id;
       Require_Non_Empty : Boolean := True);
@@ -91,8 +91,8 @@ package body A95_Sem.Stmts is
             declare
                Cands : constant Node_Vecs.Vector := Lookup_Direct (S, Rec.Name);
             begin
-               if not Cands.Is_Empty then
-                  return Cands.First_Element;
+               if not Node_Vecs.Is_Empty (Cands) then
+                  return Node_Vecs.First_Element (Cands);
                end if;
             end;
          elsif Rec.Expr_Kind = A_Selected_Component
@@ -111,17 +111,16 @@ package body A95_Sem.Stmts is
                   declare
                      PR : constant Node_Rec := Get_Node (Pref_Decl);
                   begin
-                     if PR.Decl_Kind in
-                       A_Package_Declaration | A_Package_Body_Declaration |
-                       A_Generic_Package_Declaration
+                     if (PR.Decl_Kind = A_Package_Declaration or else PR.Decl_Kind = A_Package_Body_Declaration or else PR.Decl_Kind = A_Generic_Package_Declaration)
                      then
                         Owner := Pref_Decl;
-                     elsif PR.Decl_Kind in
-                       A_Package_Renaming_Declaration | A_Package_Instantiation |
-                       A_Formal_Package_Declaration |
-                       A_Formal_Package_Declaration_With_Box
+                     elsif (PR.Decl_Kind = A_Package_Renaming_Declaration or else PR.Decl_Kind = A_Package_Instantiation or else PR.Decl_Kind = A_Formal_Package_Declaration or else PR.Decl_Kind = A_Formal_Package_Declaration_With_Box)
                      then
-                        Owner := (if Node_Valid (PR.Sem_Decl) then PR.Sem_Decl else Pref_Decl);
+                        if Node_Valid (PR.Sem_Decl) then
+                           Owner := PR.Sem_Decl;
+                        else
+                           Owner := Pref_Decl;
+                        end if;
                      elsif Node_Valid (PR.Sem_Type) then
                         Owner := Full_Type_Decl (PR.Sem_Type);
                      else
@@ -133,8 +132,8 @@ package body A95_Sem.Stmts is
                      Cands    : constant Node_Vecs.Vector :=
                        Lookup_Selected (S, Owner, Get_Node (Rec.C2).Name, Include_Priv => Inc_Priv);
                   begin
-                     if not Cands.Is_Empty then
-                        return Cands.First_Element;
+                     if not Node_Vecs.Is_Empty (Cands) then
+                        return Node_Vecs.First_Element (Cands);
                      end if;
                   end;
                end if;
@@ -146,11 +145,12 @@ package body A95_Sem.Stmts is
 
    -- Resolve an exception name and unwind renamings to both the base exception
    -- declaration and the base defining identifier (distinguishing E1, E2 : exception)
-   function Resolve_Exception_Name
-     (S         : in out Sem_Context;
+   procedure Resolve_Exception_Name
+     (S         : Sem_Context;
       Name_Node : Node_Id;
       Base_Exc  : out Node_Id;
-      Base_Def  : out Node_Id) return Boolean
+      Base_Def  : out Node_Id;
+      Found     : out Boolean)
    is
       Def      : Node_Id;
       Decl     : Node_Id := Nil_Node_Id;
@@ -159,8 +159,9 @@ package body A95_Sem.Stmts is
    begin
       Base_Exc := Nil_Node_Id;
       Base_Def := Nil_Node_Id;
+      Found    := False;
       if not Node_Valid (Name_Node) then
-         return False;
+         return;
       end if;
 
       -- RM 12.3(11, 18): Inside a generic instantiation, an exception name that
@@ -174,16 +175,17 @@ package body A95_Sem.Stmts is
             declare
                Orig_R   : constant Node_Rec := Get_Node (NR.Sem_Inst_From);
                Orig_Def : constant Node_Id  := Orig_R.Sem_Def;
-               Orig_D   : constant Node_Id  :=
-                 (if Node_Valid (Orig_R.Sem_Decl) then Orig_R.Sem_Decl
-                  elsif Node_Valid (Orig_Def) then Decl_Of_Def_Name (Orig_Def)
-                  else Nil_Node_Id);
+               Orig_D   : Node_Id := Nil_Node_Id;
                In_Tmpl  : Boolean := False;
             begin
+               if Node_Valid (Orig_R.Sem_Decl) then
+                  Orig_D := Orig_R.Sem_Decl;
+               elsif Node_Valid (Orig_Def) then
+                  Orig_D := Decl_Of_Def_Name (Orig_Def);
+               end if;
                if Node_Valid (Orig_D)
                  and then Get_Node (Orig_D).Elem_Kind = A_Declaration
-                 and then Get_Node (Orig_D).Decl_Kind in
-                   An_Exception_Declaration | An_Exception_Renaming_Declaration
+                 and then (Get_Node (Orig_D).Decl_Kind = An_Exception_Declaration or else Get_Node (Orig_D).Decl_Kind = An_Exception_Renaming_Declaration)
                then
                   declare
                      Cur_P : Node_Id := Orig_D;
@@ -203,7 +205,10 @@ package body A95_Sem.Stmts is
                               exit;
                            end if;
                         end;
-                        for Sc of S.Scopes loop
+                        for Sc_Idx in Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
+                           declare
+                              Sc : constant Scope_Rec := Scope_Vecs.Element (S.Scopes, Sc_Idx);
+                           begin
                            if Node_Valid (Sc.Owner_Node) then
                               declare
                                  ORec : constant Node_Rec := Get_Node (Sc.Owner_Node);
@@ -211,10 +216,7 @@ package body A95_Sem.Stmts is
                               begin
                                  if ORec.Is_Part_Of_Instance and then Node_Valid (ORec.Sem_Inst_From) then
                                     Tmpl := ORec.Sem_Inst_From;
-                                 elsif ORec.Decl_Kind in
-                                   A_Package_Instantiation
-                                   | A_Procedure_Instantiation
-                                   | A_Function_Instantiation
+                                 elsif (ORec.Decl_Kind = A_Package_Instantiation or else ORec.Decl_Kind = A_Procedure_Instantiation or else ORec.Decl_Kind = A_Function_Instantiation)
                                    and then Node_Valid (ORec.Sem_Extra)
                                  then
                                     Tmpl := Get_Node (ORec.Sem_Extra).Sem_Inst_From;
@@ -229,6 +231,7 @@ package body A95_Sem.Stmts is
                                  end if;
                               end;
                            end if;
+                           end;
                         end loop;
                         exit when In_Tmpl;
                         Cur_P := Get_Node (Cur_P).Parent;
@@ -236,7 +239,11 @@ package body A95_Sem.Stmts is
                   end;
                   if not In_Tmpl then
                      Decl := Orig_D;
-                     Def  := (if Node_Valid (Orig_Def) then Orig_Def else First_Def_Name (Orig_D));
+                     if Node_Valid (Orig_Def) then
+                        Def := Orig_Def;
+                     else
+                        Def := First_Def_Name (Orig_D);
+                     end if;
                   end if;
                end if;
             end;
@@ -268,11 +275,10 @@ package body A95_Sem.Stmts is
 
       if not Node_Valid (Decl)
         or else Get_Node (Decl).Elem_Kind /= A_Declaration
-        or else Get_Node (Decl).Decl_Kind not in
-          An_Exception_Declaration | An_Exception_Renaming_Declaration
+        or else (Get_Node (Decl).Decl_Kind /= An_Exception_Declaration and then Get_Node (Decl).Decl_Kind /= An_Exception_Renaming_Declaration)
       then
          Sem_Error (S, Name_Node, "expected an exception name (RM 11.2/11.3)");
-         return False;
+         return;
       end if;
 
       -- Decorate the name node with semantic links
@@ -321,14 +327,18 @@ package body A95_Sem.Stmts is
          end;
       end loop;
       Base_Exc := Cur_Decl;
-      Base_Def := (if Node_Valid (Cur_Def) then Cur_Def else Cur_Decl);
-      return True;
+      if Node_Valid (Cur_Def) then
+         Base_Def := Cur_Def;
+      else
+         Base_Def := Cur_Decl;
+      end if;
+      Found := True;
    end Resolve_Exception_Name;
 
    -- Check whether LHS target of an assignment is a writable variable
    -- and not a protected component inside a protected function (RM 5.2, 9.5.1(2))
    procedure Check_Assignment_Target
-     (S      : in out Sem_Context;
+     (S      : Sem_Context;
       Target : Node_Id)
    is
       Cur        : Node_Id := Target;
@@ -415,10 +425,7 @@ package body A95_Sem.Stmts is
                         PK : constant Declaration_Kinds :=
                           Get_Node (Get_Node (CR.C1).Sem_Decl).Decl_Kind;
                      begin
-                        if PK in A_Package_Declaration | A_Package_Body_Declaration |
-                                 A_Package_Renaming_Declaration | A_Package_Instantiation |
-                                 A_Formal_Package_Declaration |
-                                 A_Formal_Package_Declaration_With_Box
+                        if (PK = A_Package_Declaration or else PK = A_Package_Body_Declaration or else PK = A_Package_Renaming_Declaration or else PK = A_Package_Instantiation or else PK = A_Formal_Package_Declaration or else PK = A_Formal_Package_Declaration_With_Box)
                         then
                            Cur := CR.C2;
                            exit;
@@ -432,9 +439,11 @@ package body A95_Sem.Stmts is
                   -- is a view conversion only when both target and operand types are tagged.
                   declare
                      Conv_T : constant Node_Id := CR.Sem_Type;
-                     Op_T   : constant Node_Id :=
-                       (if Node_Valid (CR.C2) then Get_Node (CR.C2).Sem_Type else Nil_Node_Id);
+                     Op_T   : Node_Id := Nil_Node_Id;
                   begin
+                     if Node_Valid (CR.C2) then
+                        Op_T := Get_Node (CR.C2).Sem_Type;
+                     end if;
                      if Node_Valid (Conv_T) and then Node_Valid (Op_T)
                        and then not (Is_Tagged (Conv_T) and then Is_Tagged (Op_T))
                      then
@@ -486,12 +495,12 @@ package body A95_Sem.Stmts is
          begin
             -- RM 9.5.1(2): Inside a protected function, private components of the
             -- protected object are constant views and cannot be modified.
-            if not S.Subp_Stack.Is_Empty
-              and then S.Subp_Stack.Last_Element.Is_Prot_Func
+            if not Subp_Ctx_Vecs.Is_Empty (S.Subp_Stack)
+              and then Subp_Ctx_Vecs.Last_Element (S.Subp_Stack).Is_Prot_Func
               and then DR.Decl_Kind = A_Component_Declaration
             then
                declare
-                  Prot_Node : constant Node_Id := S.Subp_Stack.Last_Element.Parent_Prot;
+                  Prot_Node : constant Node_Id := Subp_Ctx_Vecs.Last_Element (S.Subp_Stack).Parent_Prot;
                   Par       : Node_Id := DR.Parent;
                begin
                   -- Walk up component's parent to see if it belongs to Parent_Prot
@@ -521,11 +530,11 @@ package body A95_Sem.Stmts is
                when A_Choice_Parameter_Specification =>
                   Sem_Error (S, Target, "cannot assign to an exception choice parameter (RM 11.2)");
                when A_Parameter_Specification =>
-                  if DR.Mode_Kind in A_Default_In_Mode | An_In_Mode then
+                  if (DR.Mode_Kind = A_Default_In_Mode or else DR.Mode_Kind = An_In_Mode) then
                      Sem_Error (S, Target, "cannot assign to an 'in' parameter (RM 6.2)");
                   end if;
                when A_Formal_Object_Declaration =>
-                  if DR.Mode_Kind in A_Default_In_Mode | An_In_Mode then
+                  if (DR.Mode_Kind = A_Default_In_Mode or else DR.Mode_Kind = An_In_Mode) then
                      Sem_Error (S, Target, "cannot assign to an 'in' generic formal object (RM 12.4)");
                   end if;
                when An_Object_Renaming_Declaration =>
@@ -546,7 +555,7 @@ package body A95_Sem.Stmts is
    -- =========================================================================
 
    procedure Add_Case_Interval
-     (S         : in out Sem_Context;
+     (S         : Sem_Context;
       Intervals : in out Discrete_Interval_Set;
       Lo, Hi    : Big_Int;
       Choice_N  : Node_Id)
@@ -562,7 +571,7 @@ package body A95_Sem.Stmts is
    end Add_Case_Interval;
 
    procedure Check_Case_Coverage
-     (S         : in out Sem_Context;
+     (S         : Sem_Context;
       Stmt      : Node_Id;
       Intervals : Discrete_Interval_Set;
       Exp_Lo    : Big_Int;
@@ -578,7 +587,7 @@ package body A95_Sem.Stmts is
 
    -- Evaluate a discrete range node into static [Lo .. Hi]
    procedure Eval_Discrete_Range_Bounds
-     (S          : in out Sem_Context;
+     (S          : Sem_Context;
       Rng        : Node_Id;
       Expected_T : Node_Id;
       Lo         : out Big_Int;
@@ -593,7 +602,7 @@ package body A95_Sem.Stmts is
       Is_Static := False;
 
       if RRec.Elem_Kind = A_Definition
-        and then RRec.Def_Kind in A_Discrete_Range | A_Discrete_Subtype_Definition | A_Constraint
+        and then (RRec.Def_Kind = A_Discrete_Range or else RRec.Def_Kind = A_Discrete_Subtype_Definition or else RRec.Def_Kind = A_Constraint)
         and then RRec.Disc_Range_Kind = A_Discrete_Subtype_Indication
       then
          if Node_Valid (Expected_T) and then Node_Valid (RT)
@@ -642,7 +651,7 @@ package body A95_Sem.Stmts is
    -- declarations (`I : Integer range 1 .. 5;`) and `for` loop parameters
    -- (`for K in 1 .. 5 loop`, `for K in Sub range L .. R loop`, `for K in Arr'Range`).
    procedure Extract_Nominal_Static_Bounds
-     (S           : in out Sem_Context;
+     (S           : Sem_Context;
       Sel_Expr    : Node_Id;
       Sel_T       : Node_Id;
       Sub_Static  : out Boolean;
@@ -691,8 +700,7 @@ package body A95_Sem.Stmts is
             end if;
 
             -- Case 2: Variable / constant / component with inline subtype constraint
-            if DR.Decl_Kind in
-                 A_Variable_Declaration | A_Constant_Declaration | A_Component_Declaration
+            if (DR.Decl_Kind = A_Variable_Declaration or else DR.Decl_Kind = A_Constant_Declaration or else DR.Decl_Kind = A_Component_Declaration)
               and then Node_Valid (DR.C1)
               and then Get_Node (DR.C1).Elem_Kind = A_Definition
               and then Get_Node (DR.C1).Def_Kind = A_Subtype_Indication
@@ -719,7 +727,7 @@ package body A95_Sem.Stmts is
    -- Specific Statement Analyzers
    -- =========================================================================
 
-   procedure Analyze_Assignment (S : in out Sem_Context; Stmt : Node_Id) is
+   procedure Analyze_Assignment (S : Sem_Context; Stmt : Node_Id) is
       Rec   : constant Node_Rec := Get_Node (Stmt);
       LHS_T : Node_Id;
       RHS_T : Node_Id;
@@ -745,7 +753,7 @@ package body A95_Sem.Stmts is
       end if;
    end Analyze_Assignment;
 
-   procedure Analyze_If (S : in out Sem_Context; Stmt : Node_Id) is
+   procedure Analyze_If (S : Sem_Context; Stmt : Node_Id) is
       Rec : constant Node_Rec := Get_Node (Stmt);
    begin
       for I in 1 .. List_Length (Rec.L1) loop
@@ -771,7 +779,7 @@ package body A95_Sem.Stmts is
       end loop;
    end Analyze_If;
 
-   procedure Analyze_Case (S : in out Sem_Context; Stmt : Node_Id) is
+   procedure Analyze_Case (S : Sem_Context; Stmt : Node_Id) is
       Rec         : constant Node_Rec := Get_Node (Stmt);
       Sel_T       : Node_Id := Nil_Node_Id;
       Seen_Others : Boolean := False;
@@ -907,9 +915,7 @@ package body A95_Sem.Stmts is
                                     Seen_Others := True;
 
                                  elsif ChR.Elem_Kind = A_Definition
-                                   and then ChR.Def_Kind in
-                                     A_Discrete_Range | A_Discrete_Subtype_Definition |
-                                     A_Constraint
+                                   and then (ChR.Def_Kind = A_Discrete_Range or else ChR.Def_Kind = A_Discrete_Subtype_Definition or else ChR.Def_Kind = A_Constraint)
                                  then
                                     declare
                                        Lo, Hi : Big_Int;
@@ -940,21 +946,18 @@ package body A95_Sem.Stmts is
                                        Handled_As_Subtype : Boolean := False;
                                     begin
                                        if ChR.Elem_Kind = An_Expression
-                                         and then ChR.Expr_Kind in
-                                           An_Identifier | A_Selected_Component
+                                         and then (ChR.Expr_Kind = An_Identifier or else ChR.Expr_Kind = A_Selected_Component)
                                        then
                                           declare
                                              Def : constant Node_Id :=
                                                Resolve_Entity_Def (S, Ch);
-                                             TD  : constant Node_Id :=
-                                               (if Node_Valid (Def)
-                                                then Decl_Of_Def_Name (Def)
-                                                else Nil_Node_Id);
+                                             TD  : Node_Id := Nil_Node_Id;
                                           begin
+                                             if Node_Valid (Def) then
+                                                TD := Decl_Of_Def_Name (Def);
+                                             end if;
                                              if Node_Valid (TD)
-                                               and then Get_Node (TD).Decl_Kind in
-                                                 A_Type_Declaration | A_Subtype_Declaration |
-                                                 A_Formal_Type_Declaration
+                                               and then (Get_Node (TD).Decl_Kind in A_Type_Declaration or else Get_Node (TD).Decl_Kind = A_Subtype_Declaration or else Get_Node (TD).Decl_Kind = A_Formal_Type_Declaration)
                                              then
                                                 Handled_As_Subtype := True;
                                                 declare
@@ -1011,7 +1014,7 @@ package body A95_Sem.Stmts is
                                                   (S, Ch,
                                                    "case choice type does not match selector type (RM 5.4)");
                                              else
-                                                Val := Static_Val_To_Big (SV, Ok_V);
+                                                Static_Val_To_Big (SV, Ok_V, Val);
                                                 if not Ok_V then
                                                    Sem_Error
                                                      (S, Ch,
@@ -1054,9 +1057,9 @@ package body A95_Sem.Stmts is
       end if;
    end Analyze_Case;
 
-   procedure Enter_Stmt_Label (S : in out Sem_Context; Lbl : Node_Id);
+   procedure Enter_Stmt_Label (S : Sem_Context; Lbl : Node_Id);
 
-   procedure Analyze_Loop (S : in out Sem_Context; Stmt : Node_Id) is
+   procedure Analyze_Loop (S : Sem_Context; Stmt : Node_Id) is
       Rec     : constant Node_Rec := Get_Node (Stmt);
       L_Name  : Name_Id := Nil_Name_Id;
    begin
@@ -1116,14 +1119,14 @@ package body A95_Sem.Stmts is
          end;
       end if;
 
-      S.Loop_Stack.Append ((Loop_Node => Stmt, Name_Id => L_Name));
+      Loop_Ctx_Vecs.Append (S.Loop_Stack, (Loop_Node => Stmt, Name_Id => L_Name));
       Analyze_Stmt_Seq (S, Rec.L1, Err_Node => Stmt, Require_Non_Empty => True);
-      S.Loop_Stack.Delete_Last;
+      Loop_Ctx_Vecs.Delete_Last (S.Loop_Stack);
 
       Pop_Scope (S);
    end Analyze_Loop;
 
-   procedure Analyze_Block (S : in out Sem_Context; Stmt : Node_Id) is
+   procedure Analyze_Block (S : Sem_Context; Stmt : Node_Id) is
       Rec : constant Node_Rec := Get_Node (Stmt);
    begin
       if Node_Valid (Rec.C1) then
@@ -1147,26 +1150,27 @@ package body A95_Sem.Stmts is
       Pop_Scope (S);
    end Analyze_Block;
 
-   procedure Analyze_Exit (S : in out Sem_Context; Stmt : Node_Id) is
+   procedure Analyze_Exit (S : Sem_Context; Stmt : Node_Id) is
       Rec : Node_Rec := Get_Node (Stmt);
    begin
-      if S.Loop_Stack.Is_Empty then
+      if Loop_Ctx_Vecs.Is_Empty (S.Loop_Stack) then
          Sem_Error (S, Stmt, "'exit' statement must appear inside a loop (RM 5.7)");
       elsif Node_Valid (Rec.C1) then
          declare
             Def   : constant Node_Id := Resolve_Entity_Def (S, Rec.C1);
-            Decl  : constant Node_Id :=
-              (if Node_Valid (Def) then Get_Node (Def).Sem_Decl else Nil_Node_Id);
+            Decl  : Node_Id := Nil_Node_Id;
             Found : Node_Id := Nil_Node_Id;
          begin
+            if Node_Valid (Def) then
+               Decl := Get_Node (Def).Sem_Decl;
+            end if;
             -- RM 5.7(4): loop_name must lexically resolve to an enclosing loop_statement
             if Node_Valid (Decl)
               and then Get_Node (Decl).Elem_Kind = A_Statement
-              and then Get_Node (Decl).Stmt_Kind in
-                A_Loop_Statement | A_While_Loop_Statement | A_For_Loop_Statement
+              and then (Get_Node (Decl).Stmt_Kind = A_Loop_Statement or else Get_Node (Decl).Stmt_Kind = A_While_Loop_Statement or else Get_Node (Decl).Stmt_Kind = A_For_Loop_Statement)
             then
-               for I in reverse 1 .. Natural (S.Loop_Stack.Length) loop
-                  if S.Loop_Stack (I).Loop_Node = Decl then
+               for I in reverse 1 .. Natural (Loop_Ctx_Vecs.Length (S.Loop_Stack)) loop
+                  if Loop_Ctx_Vecs.Element (S.Loop_Stack, I).Loop_Node = Decl then
                      Found := Decl;
                      exit;
                   end if;
@@ -1188,7 +1192,7 @@ package body A95_Sem.Stmts is
             end if;
          end;
       else
-         Rec.Sem_Decl := S.Loop_Stack.Last_Element.Loop_Node;
+         Rec.Sem_Decl := Loop_Ctx_Vecs.Last_Element (S.Loop_Stack).Loop_Node;
          Set_Node (Stmt, Rec);
       end if;
 
@@ -1197,7 +1201,7 @@ package body A95_Sem.Stmts is
       end if;
    end Analyze_Exit;
 
-   procedure Analyze_Goto (S : in out Sem_Context; Stmt : Node_Id) is
+   procedure Analyze_Goto (S : Sem_Context; Stmt : Node_Id) is
       Rec        : Node_Rec := Get_Node (Stmt);
       Label_Def  : Node_Id;
       Target_St  : Node_Id;
@@ -1221,9 +1225,7 @@ package body A95_Sem.Stmts is
       Target_St := Get_Node (Label_Def).Parent;
       if not Node_Valid (Target_St)
         or else Get_Node (Target_St).Elem_Kind /= A_Statement
-        or else (Get_Node (Target_St).Stmt_Kind in
-                   A_Loop_Statement | A_While_Loop_Statement |
-                   A_For_Loop_Statement | A_Block_Statement
+        or else ((Get_Node (Target_St).Stmt_Kind = A_Loop_Statement or else Get_Node (Target_St).Stmt_Kind = A_While_Loop_Statement or else Get_Node (Target_St).Stmt_Kind = A_For_Loop_Statement or else Get_Node (Target_St).Stmt_Kind = A_Block_Statement)
                  and then Get_Node (Target_St).C1 = Label_Def)
       then
          Sem_Error (S, Rec.C1, "goto target is not a statement label (RM 5.8)");
@@ -1286,10 +1288,10 @@ package body A95_Sem.Stmts is
       Set_Node (Stmt, Rec);
    end Analyze_Goto;
 
-   procedure Analyze_Return (S : in out Sem_Context; Stmt : Node_Id) is
+   procedure Analyze_Return (S : Sem_Context; Stmt : Node_Id) is
       Rec : constant Node_Rec := Get_Node (Stmt);
    begin
-      if S.Subp_Stack.Is_Empty then
+      if Subp_Ctx_Vecs.Is_Empty (S.Subp_Stack) then
          Sem_Error
            (S, Stmt,
             "'return' statement must appear inside a subprogram, entry, or accept body (RM 6.5)");
@@ -1297,11 +1299,11 @@ package body A95_Sem.Stmts is
       end if;
 
       declare
-         Idx : constant Positive := S.Subp_Stack.Last_Index;
-         Ctx : Subp_Ctx := S.Subp_Stack (Idx);
+         Idx : constant Positive := Subp_Ctx_Vecs.Last_Index (S.Subp_Stack);
+         Ctx : Subp_Ctx := Subp_Ctx_Vecs.Element (S.Subp_Stack, Idx);
       begin
          Ctx.Has_Return := True;
-         S.Subp_Stack.Replace_Element (Idx, Ctx);
+         Subp_Ctx_Vecs.Replace_Element (S.Subp_Stack, Idx, Ctx);
 
          if Ctx.Is_Function then
             if not Node_Valid (Rec.C1) then
@@ -1332,7 +1334,7 @@ package body A95_Sem.Stmts is
       end;
    end Analyze_Return;
 
-   procedure Analyze_Accept (S : in out Sem_Context; Stmt : Node_Id) is
+   procedure Analyze_Accept (S : Sem_Context; Stmt : Node_Id) is
       Rec        : Node_Rec := Get_Node (Stmt);
       Task_Node  : Node_Id  := Nil_Node_Id;
       Entry_Decl : Node_Id  := Nil_Node_Id;
@@ -1360,7 +1362,7 @@ package body A95_Sem.Stmts is
                PT := Resolve_Subtype_Mark (S, PR.C1);
                PR.Sem_Type      := PT;
                PR.Sem_Acc_Level := S.Cur_Acc_Level + 1;
-               PR.Is_Constant   := (PR.Mode_Kind in A_Default_In_Mode | An_In_Mode);
+               PR.Is_Constant   := ((PR.Mode_Kind = A_Default_In_Mode or else PR.Mode_Kind = An_In_Mode));
                Set_Node (P, PR);
                for J in 1 .. List_Length (PR.L1) loop
                   declare
@@ -1385,8 +1387,9 @@ package body A95_Sem.Stmts is
             Cands  : constant Node_Vecs.Vector :=
               Lookup_Selected (S, Task_Node, E_Name, Include_Priv => True);
          begin
-            for Cand of Cands loop
+            for Cand_Idx in Node_Vecs.First_Index (Cands) .. Node_Vecs.Last_Index (Cands) loop
                declare
+                  Cand  : constant Node_Id := Node_Vecs.Element (Cands, Cand_Idx);
                   CDecl : constant Node_Id := Decl_Of_Def_Name (Cand);
                begin
                   if Node_Valid (CDecl)
@@ -1422,9 +1425,9 @@ package body A95_Sem.Stmts is
 
                -- RM 9.5.2(15): An accept_statement shall not appear within another
                -- accept_statement that corresponds to the same entry (or entry family).
-               for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+               for I in reverse Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
                   declare
-                     Sc : constant Scope_Rec := S.Scopes.Element (I);
+                     Sc : constant Scope_Rec := Scope_Vecs.Element (S.Scopes, I);
                   begin
                      if Sc.Kind = SK_Accept
                        and then Node_Valid (Sc.Owner_Node)
@@ -1488,7 +1491,7 @@ package body A95_Sem.Stmts is
          Prev_In_Handler : constant Boolean := S.In_Handler;
       begin
          Saved_Loops := S.Loop_Stack;
-         S.Loop_Stack.Clear;
+         Loop_Ctx_Vecs.Clear (S.Loop_Stack);
          Push_Scope (S, SK_Accept, Owner => Stmt, Bump_Acc => True);
 
          for I in 1 .. List_Length (Rec.L1) loop
@@ -1505,8 +1508,7 @@ package body A95_Sem.Stmts is
             end;
          end loop;
 
-         S.Subp_Stack.Append
-           ((Subp_Node      => Stmt,
+         Subp_Ctx_Vecs.Append (S.Subp_Stack, (Subp_Node      => Stmt,
              Is_Function    => False,
              Ret_Type       => Nil_Node_Id,
              Is_Prot_Func   => False,
@@ -1520,14 +1522,14 @@ package body A95_Sem.Stmts is
            (S, Rec.L2, Err_Node => Stmt, Require_Non_Empty => List_Length (Rec.L3) > 0);
          Analyze_Handlers (S, Rec.L3);
 
-         S.Subp_Stack.Delete_Last;
+         Subp_Ctx_Vecs.Delete_Last (S.Subp_Stack);
          Pop_Scope (S);
          S.In_Handler := Prev_In_Handler;
          S.Loop_Stack := Saved_Loops;
       end;
    end Analyze_Accept;
 
-   procedure Analyze_Requeue (S : in out Sem_Context; Stmt : Node_Id) is
+   procedure Analyze_Requeue (S : Sem_Context; Stmt : Node_Id) is
       Rec        : Node_Rec := Get_Node (Stmt);
       Encl_Entry : Node_Id  := Nil_Node_Id;
       Target_N   : Node_Id  := Rec.C1;
@@ -1535,9 +1537,9 @@ package body A95_Sem.Stmts is
       Target_Def : Node_Id  := Nil_Node_Id;
       Target_Ent : Node_Id  := Nil_Node_Id;
    begin
-      if S.Subp_Stack.Is_Empty
-        or else (not S.Subp_Stack.Last_Element.Is_Entry_Body
-                 and then not S.Subp_Stack.Last_Element.Is_Accept_Body)
+      if Subp_Ctx_Vecs.Is_Empty (S.Subp_Stack)
+        or else (not Subp_Ctx_Vecs.Last_Element (S.Subp_Stack).Is_Entry_Body
+                 and then not Subp_Ctx_Vecs.Last_Element (S.Subp_Stack).Is_Accept_Body)
       then
          Sem_Error
            (S, Stmt,
@@ -1546,7 +1548,7 @@ package body A95_Sem.Stmts is
       end if;
 
       declare
-         Subp_N : constant Node_Id := S.Subp_Stack.Last_Element.Subp_Node;
+         Subp_N : constant Node_Id := Subp_Ctx_Vecs.Last_Element (S.Subp_Stack).Subp_Node;
       begin
          if Node_Valid (Subp_N) then
             if Node_Valid (Get_Node (Subp_N).Sem_Decl) then
@@ -1566,7 +1568,7 @@ package body A95_Sem.Stmts is
          TR : constant Node_Rec := Get_Node (Target_N);
       begin
          if TR.Elem_Kind = An_Expression
-           and then TR.Expr_Kind in An_Indexed_Component | A_Function_Call
+           and then (TR.Expr_Kind = An_Indexed_Component or else TR.Expr_Kind = A_Function_Call)
            and then List_Length (TR.L1) = 1
          then
             Idx_Expr := List_Item (TR.L1, 1);
@@ -1605,8 +1607,9 @@ package body A95_Sem.Stmts is
                Cands := Lookup_Direct (S, TR.Name);
             end if;
 
-            for C of Cands loop
+            for C_Idx in Node_Vecs.First_Index (Cands) .. Node_Vecs.Last_Index (Cands) loop
                declare
+                  C  : constant Node_Id := Node_Vecs.Element (Cands, C_Idx);
                   CD : constant Node_Id := Decl_Of_Def_Name (C);
                begin
                   if Node_Valid (CD)
@@ -1643,26 +1646,30 @@ package body A95_Sem.Stmts is
          declare
             Obj_Expr  : constant Node_Id  := Get_Node (Target_N).C1;
             Obj_R     : constant Node_Rec := Get_Node (Obj_Expr);
-            Obj_Decl  : constant Node_Id  :=
-              (if Node_Valid (Obj_R.Sem_Decl) then Obj_R.Sem_Decl
-               elsif Node_Valid (Obj_R.Sem_Def) then Decl_Of_Def_Name (Obj_R.Sem_Def)
-               else Nil_Node_Id);
-            Inner_Sub : constant Node_Id  := S.Subp_Stack.Last_Element.Subp_Node;
+            Obj_Decl  : Node_Id := Nil_Node_Id;
+            Inner_Sub : constant Node_Id  := Subp_Ctx_Vecs.Last_Element (S.Subp_Stack).Subp_Node;
             Is_Inner_Param : Boolean := False;
             Encl_Body_Lvl  : Natural := 0;
             Found_Body     : Boolean := False;
          begin
+            if Node_Valid (Obj_R.Sem_Decl) then
+               Obj_Decl := Obj_R.Sem_Decl;
+            elsif Node_Valid (Obj_R.Sem_Def) then
+               Obj_Decl := Decl_Of_Def_Name (Obj_R.Sem_Def);
+            end if;
             -- Check if Obj_Expr is a formal parameter of the innermost accept/entry body
             if Node_Valid (Obj_Decl) and then Node_Valid (Inner_Sub)
               and then Get_Node (Obj_Decl).Decl_Kind = A_Parameter_Specification
             then
                declare
                   IR   : constant Node_Rec := Get_Node (Inner_Sub);
-                  P_Ls : constant List_Slice :=
-                    (if IR.Elem_Kind = A_Statement and then IR.Stmt_Kind = An_Accept_Statement
-                     then IR.L1
-                     else IR.L2);
+                  P_Ls : List_Slice;
                begin
+                  if IR.Elem_Kind = A_Statement and then IR.Stmt_Kind = An_Accept_Statement then
+                     P_Ls := IR.L1;
+                  else
+                     P_Ls := IR.L2;
+                  end if;
                   for PI in 1 .. List_Length (P_Ls) loop
                      if List_Item (P_Ls, PI) = Obj_Decl then
                         Is_Inner_Param := True;
@@ -1673,11 +1680,11 @@ package body A95_Sem.Stmts is
             end if;
 
             if not Is_Inner_Param and then Node_Valid (Obj_Decl) then
-               for SI in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+               for SI in reverse Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
                   declare
-                     Sc : constant Scope_Rec := S.Scopes.Element (SI);
+                     Sc : constant Scope_Rec := Scope_Vecs.Element (S.Scopes, SI);
                   begin
-                     if Sc.Kind in SK_Task | SK_Protected then
+                     if (Sc.Kind = SK_Task or else Sc.Kind = SK_Protected) then
                         Encl_Body_Lvl := Sc.Acc_Level;
                         Found_Body    := True;
                         exit;
@@ -1751,7 +1758,7 @@ package body A95_Sem.Stmts is
       Set_Node (Stmt, Rec);
    end Analyze_Requeue;
 
-   procedure Analyze_Delay (S : in out Sem_Context; Stmt : Node_Id) is
+   procedure Analyze_Delay (S : Sem_Context; Stmt : Node_Id) is
       Rec : constant Node_Rec := Get_Node (Stmt);
       T   : Node_Id;
    begin
@@ -1773,10 +1780,12 @@ package body A95_Sem.Stmts is
          if Node_Valid (T) then
             declare
                Def_N : constant Node_Id := First_Def_Name (Base_Type_Decl (T));
-               T_Nm  : constant String :=
-                 (if Node_Valid (Def_N) then To_Lower (Name_Text (Get_Node (Def_N).Name)) else "");
+               T_Nm  : Unbounded_String := Null_Unbounded_String;
             begin
-               if T_Nm /= "time"
+               if Node_Valid (Def_N) then
+                  T_Nm := To_Unbounded_String (To_Lower (Name_Text (Get_Node (Def_N).Name)));
+               end if;
+               if To_String (T_Nm) /= "time"
                  and then (Is_Scalar (T) or else Is_Array (T) or else Is_Access (T))
                then
                   Sem_Error
@@ -1788,7 +1797,7 @@ package body A95_Sem.Stmts is
       end if;
    end Analyze_Delay;
 
-   procedure Analyze_Select (S : in out Sem_Context; Stmt : Node_Id) is
+   procedure Analyze_Select (S : Sem_Context; Stmt : Node_Id) is
       Rec           : constant Node_Rec := Get_Node (Stmt);
       Has_Accept    : Boolean := False;
       Has_Delay     : Boolean := False;
@@ -1813,7 +1822,7 @@ package body A95_Sem.Stmts is
                         Fst : constant Node_Id  := First_Real_Stmt (PR.L1);
                         Is_Term_Branch : Boolean := False;
                      begin
-                        if PR.Path_Kind in A_Select_Path | An_Or_Path then
+                        if (PR.Path_Kind = A_Select_Path or else PR.Path_Kind = An_Or_Path) then
                            if Node_Valid (PR.C1) then
                               Resolve_Condition (S, PR.C1);
                            end if;
@@ -1925,8 +1934,7 @@ package body A95_Sem.Stmts is
                                       (S, Fst,
                                        "timed entry call 'select' branch must begin with an entry call statement (RM 9.7.3)");
                                  elsif PR.Path_Kind = An_Or_Path
-                                   and then Get_Node (Fst).Stmt_Kind not in
-                                     A_Delay_Relative_Statement | A_Delay_Until_Statement
+                                   and then (Get_Node (Fst).Stmt_Kind /= A_Delay_Relative_Statement and then Get_Node (Fst).Stmt_Kind /= A_Delay_Until_Statement)
                                  then
                                     Sem_Error
                                       (S, Fst,
@@ -1942,9 +1950,7 @@ package body A95_Sem.Stmts is
                                  end if;
                               when others =>
                                  if PR.Path_Kind = A_Select_Path
-                                   and then Get_Node (Fst).Stmt_Kind not in
-                                     An_Entry_Call_Statement
-                                     | A_Delay_Relative_Statement | A_Delay_Until_Statement
+                                   and then (Get_Node (Fst).Stmt_Kind /= An_Entry_Call_Statement and then Get_Node (Fst).Stmt_Kind /= A_Delay_Relative_Statement and then Get_Node (Fst).Stmt_Kind /= A_Delay_Until_Statement)
                                  then
                                     Sem_Error
                                       (S, Fst,
@@ -1962,7 +1968,7 @@ package body A95_Sem.Stmts is
       end case;
    end Analyze_Select;
 
-   procedure Analyze_Abort (S : in out Sem_Context; Stmt : Node_Id) is
+   procedure Analyze_Abort (S : Sem_Context; Stmt : Node_Id) is
       Rec : constant Node_Rec := Get_Node (Stmt);
    begin
       for I in 1 .. List_Length (Rec.L1) loop
@@ -1980,7 +1986,7 @@ package body A95_Sem.Stmts is
       end loop;
    end Analyze_Abort;
 
-   procedure Analyze_Raise (S : in out Sem_Context; Stmt : Node_Id) is
+   procedure Analyze_Raise (S : Sem_Context; Stmt : Node_Id) is
       Rec      : Node_Rec := Get_Node (Stmt);
       Base_Exc : Node_Id;
    begin
@@ -1993,8 +1999,10 @@ package body A95_Sem.Stmts is
       else
          declare
             Base_Def : Node_Id;
+            Found_E  : Boolean;
          begin
-            if Resolve_Exception_Name (S, Rec.C1, Base_Exc, Base_Def) then
+            Resolve_Exception_Name (S, Rec.C1, Base_Exc, Base_Def, Found_E);
+            if Found_E then
                Rec.Sem_Decl := Base_Exc;
                Set_Node (Stmt, Rec);
             end if;
@@ -2005,11 +2013,11 @@ package body A95_Sem.Stmts is
 
    -- RM 5.1(12): Implicit declarations of statement labels belong to the
    -- innermost enclosing body or accept statement (not block/loop scopes).
-   procedure Enter_Stmt_Label (S : in out Sem_Context; Lbl : Node_Id) is
+   procedure Enter_Stmt_Label (S : Sem_Context; Lbl : Node_Id) is
       Key_Id   : Name_Id;
       Body_Idx : Positive;
    begin
-      if S.Scopes.Is_Empty or else not Node_Valid (Lbl) then
+      if Scope_Vecs.Is_Empty (S.Scopes) or else not Node_Valid (Lbl) then
          return;
       end if;
 
@@ -2023,12 +2031,12 @@ package body A95_Sem.Stmts is
       -- or accept statements).
       -- RM 8.3(18): A label cannot be hidden by an enclosing loop parameter in the
       -- same enclosing block/body.
-      Body_Idx := S.Scopes.Last_Index;
-      for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+      Body_Idx := Scope_Vecs.Last_Index (S.Scopes);
+      for I in reverse Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
          declare
-            Sc : constant Scope_Rec := S.Scopes.Element (I);
+            Sc : constant Scope_Rec := Scope_Vecs.Element (S.Scopes, I);
          begin
-            if Sc.Kind in SK_Subprogram | SK_Package_Body | SK_Task | SK_Entry
+            if (Sc.Kind = SK_Subprogram or else Sc.Kind = SK_Package_Body or else Sc.Kind = SK_Task or else Sc.Kind = SK_Entry)
               or else (Sc.Kind = SK_Block
                        and then Node_Valid (Sc.Owner_Node)
                        and then Get_Node (Sc.Owner_Node).Elem_Kind = A_Statement
@@ -2037,7 +2045,7 @@ package body A95_Sem.Stmts is
                Body_Idx := I;
                exit;
             elsif Sc.Kind = SK_Loop
-              and then Sc.Decls.Contains (Key_Id)
+              and then Name_Nodes_Maps.Contains (Sc.Decls, Key_Id)
             then
                Sem_Error
                  (S, Lbl,
@@ -2050,23 +2058,23 @@ package body A95_Sem.Stmts is
       end loop;
 
       declare
-         Sc  : Scope_Rec := S.Scopes.Element (Body_Idx);
-         Pos : constant Name_Nodes_Maps.Cursor := Sc.Decls.Find (Key_Id);
+         Sc  : Scope_Rec := Scope_Vecs.Element (S.Scopes, Body_Idx);
+         Pos : constant Name_Nodes_Maps.Cursor := Name_Nodes_Maps.Find (Sc.Decls, Key_Id);
       begin
          if not Name_Nodes_Maps.Has_Element (Pos) then
             declare
                Vec : Node_Vecs.Vector;
             begin
-               Vec.Append (Lbl);
-               Sc.Decls.Insert (Key_Id, Vec);
-               S.Scopes.Replace_Element (Body_Idx, Sc);
+               Node_Vecs.Append (Vec, Lbl);
+               Name_Nodes_Maps.Insert (Sc.Decls, Key_Id, Vec);
+               Scope_Vecs.Replace_Element (S.Scopes, Body_Idx, Sc);
             end;
          else
             declare
                Vec : constant Node_Vecs.Vector := Name_Nodes_Maps.Element (Pos);
             begin
-               for Existing of Vec loop
-                  if Existing = Lbl then
+               for Vec_Idx in Node_Vecs.First_Index (Vec) .. Node_Vecs.Last_Index (Vec) loop
+                  if Node_Vecs.Element (Vec, Vec_Idx) = Lbl then
                      return;
                   end if;
                end loop;
@@ -2082,20 +2090,20 @@ package body A95_Sem.Stmts is
 
    -- RM 9.5.1(2): Check that a protected function does not call a protected
    -- procedure or entry of the same protected object.
-   procedure Check_Prot_Func_Call (S : in out Sem_Context; Stmt : Node_Id) is
+   procedure Check_Prot_Func_Call (S : Sem_Context; Stmt : Node_Id) is
       Prot_Node : Node_Id;
       SRec      : Node_Rec;
       Callee    : Node_Id := Nil_Node_Id;
       C1_Node   : Node_Id;
       Same_Obj  : Boolean := False;
    begin
-      if S.Subp_Stack.Is_Empty
-        or else not S.Subp_Stack.Last_Element.Is_Prot_Func
+      if Subp_Ctx_Vecs.Is_Empty (S.Subp_Stack)
+        or else not Subp_Ctx_Vecs.Last_Element (S.Subp_Stack).Is_Prot_Func
       then
          return;
       end if;
 
-      Prot_Node := S.Subp_Stack.Last_Element.Parent_Prot;
+      Prot_Node := Subp_Ctx_Vecs.Last_Element (S.Subp_Stack).Parent_Prot;
       if not Node_Valid (Prot_Node) then
          return;
       end if;
@@ -2114,14 +2122,13 @@ package body A95_Sem.Stmts is
       end if;
 
       -- Unwind body to spec if needed
-      if Get_Node (Callee).Decl_Kind in A_Procedure_Body_Declaration | An_Entry_Body_Declaration
+      if (Get_Node (Callee).Decl_Kind = A_Procedure_Body_Declaration or else Get_Node (Callee).Decl_Kind = An_Entry_Body_Declaration)
         and then Node_Valid (Get_Node (Callee).Sem_Decl)
       then
          Callee := Get_Node (Callee).Sem_Decl;
       end if;
 
-      if Get_Node (Callee).Decl_Kind not in
-        A_Procedure_Declaration | An_Entry_Declaration
+      if (Get_Node (Callee).Decl_Kind /= A_Procedure_Declaration and then Get_Node (Callee).Decl_Kind /= An_Entry_Declaration)
       then
          return;
       end if;
@@ -2192,7 +2199,7 @@ package body A95_Sem.Stmts is
    -- =========================================================================
 
    procedure Analyze_Stmt_Seq
-     (S                 : in out Sem_Context;
+     (S                 : Sem_Context;
       Stmts             : List_Slice;
       Err_Node          : Node_Id;
       Require_Non_Empty : Boolean := True)
@@ -2239,16 +2246,16 @@ package body A95_Sem.Stmts is
       end loop;
    end Analyze_Stmt_Seq;
 
-   procedure Analyze_Stmt_List (S : in out Sem_Context; Stmts : List_Slice) is
+   procedure Analyze_Stmt_List (S : Sem_Context; Stmts : List_Slice) is
       Err_N   : Node_Id := Nil_Node_Id;
       Req_Non : Boolean := False;
    begin
-      if not S.Scopes.Is_Empty then
+      if not Scope_Vecs.Is_Empty (S.Scopes) then
          declare
-            Sc : constant Scope_Rec := S.Scopes.Last_Element;
+            Sc : constant Scope_Rec := Scope_Vecs.Last_Element (S.Scopes);
          begin
             if Node_Valid (Sc.Owner_Node) and then not Get_Node (Sc.Owner_Node).Is_Part_Of_Implicit then
-               if Sc.Kind in SK_Subprogram | SK_Task | SK_Entry then
+               if (Sc.Kind = SK_Subprogram or else Sc.Kind = SK_Task or else Sc.Kind = SK_Entry) then
                   Err_N   := Sc.Owner_Node;
                   Req_Non := True;
                elsif Sc.Kind = SK_Package_Body
@@ -2263,7 +2270,7 @@ package body A95_Sem.Stmts is
       Analyze_Stmt_Seq (S, Stmts, Err_Node => Err_N, Require_Non_Empty => Req_Non);
    end Analyze_Stmt_List;
 
-   procedure Analyze_Stmt (S : in out Sem_Context; Stmt : Node_Id) is
+   procedure Analyze_Stmt (S : Sem_Context; Stmt : Node_Id) is
       Rec : Node_Rec;
    begin
       if not Node_Valid (Stmt) then
@@ -2348,7 +2355,7 @@ package body A95_Sem.Stmts is
       end case;
    end Analyze_Stmt;
 
-   procedure Analyze_Handlers (S : in out Sem_Context; Handlers : List_Slice) is
+   procedure Analyze_Handlers (S : Sem_Context; Handlers : List_Slice) is
       Prev_In_Handler : constant Boolean := S.In_Handler;
       Seen_Others     : Boolean := False;
       Seen_Excs       : Node_Sets.Set;
@@ -2396,16 +2403,18 @@ package body A95_Sem.Stmts is
                                     declare
                                        Base_Exc : Node_Id;
                                        Base_Def : Node_Id;
+                                       Found_E  : Boolean;
                                     begin
-                                       if Resolve_Exception_Name (S, Ch, Base_Exc, Base_Def)
+                                       Resolve_Exception_Name (S, Ch, Base_Exc, Base_Def, Found_E);
+                                       if Found_E
                                          and then Node_Valid (Base_Def)
                                        then
-                                          if Seen_Excs.Contains (Base_Def) then
+                                          if Node_Sets.Contains (Seen_Excs, Base_Def) then
                                              Sem_Error
                                                (S, Ch,
                                                 "duplicate exception choice in handler list (RM 11.2(8))");
                                           else
-                                             Seen_Excs.Include (Base_Def);
+                                             Node_Sets.Include (Seen_Excs, Base_Def);
                                           end if;
                                           -- RM 11.2(8): Exception choice cannot denote an exception
                                           -- declared in a generic formal package.
@@ -2421,9 +2430,7 @@ package body A95_Sem.Stmts is
                                                    CPR : constant Node_Rec := Get_Node (Cur_P);
                                                 begin
                                                    if CPR.Elem_Kind = A_Declaration
-                                                     and then CPR.Decl_Kind in
-                                                       A_Formal_Package_Declaration
-                                                       | A_Formal_Package_Declaration_With_Box
+                                                     and then (CPR.Decl_Kind = A_Formal_Package_Declaration or else CPR.Decl_Kind = A_Formal_Package_Declaration_With_Box)
                                                    then
                                                       Sem_Error
                                                         (S, Ch,
@@ -2438,10 +2445,10 @@ package body A95_Sem.Stmts is
                                                       declare
                                                          In_Scope : Boolean := False;
                                                       begin
-                                                         for SI in S.Scopes.First_Index .. S.Scopes.Last_Index loop
+                                                         for SI in Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
                                                             declare
                                                                Own : constant Node_Id :=
-                                                                 S.Scopes.Constant_Reference (SI).Owner_Node;
+                                                                 Scope_Vecs.Element (S.Scopes, SI).Owner_Node;
                                                             begin
                                                                if Node_Valid (Own)
                                                                  and then (Own = Cur_P

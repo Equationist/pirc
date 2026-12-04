@@ -37,19 +37,32 @@ ADA_RT_SRCS := \
 
 .DELETE_ON_ERROR:
 
-.PHONY: all clean compiler runtime
+.PHONY: all clean compiler runtime selfhost
 
 all: $(BIN) $(BIND_BIN) $(RT_ARM64) $(IO_ARM64) $(CONC_ARM64) $(PIR_ARM64) $(POS_ARM64) $(RT_X64) $(IO_X64) $(CONC_X64) $(PIR_X64) $(POS_X64)
 
 compiler: $(BIN) $(BIND_BIN)
 
-$(BIN) $(BIND_BIN): obj/.bins_ready
-	@test -x $@ || gprbuild -j0 -p -P ada95_pir.gpr -largs $(LINKER_FL)
+HOST_ARCH := $(shell uname -m)
+ifeq ($(HOST_ARCH),arm64)
+POS_HOST  := $(POS_ARM64)
+PIR_HOST  := $(PIR_ARM64)
+else
+POS_HOST  := $(POS_X64)
+PIR_HOST  := $(PIR_X64)
+endif
+STAGE0_OBJS := $(abspath $(POS_HOST)) $(abspath $(PIR_HOST))
 
-obj/.bins_ready: ada95_pir.gpr src/asis/*.ads src/asis/*.adb src/frontend/*.ads src/frontend/*.adb src/sem/*.ads src/sem/*.adb src/codegen/*.ads src/codegen/*.adb src/tools/*.adb
-	gprbuild -j0 -p -P ada95_pir.gpr -largs $(LINKER_FL)
+$(BIN) $(BIND_BIN): obj/.bins_ready
+	@test -x $@ || gprbuild -j0 -p -P ada95_pir.gpr -largs $(STAGE0_OBJS) $(LINKER_FL)
+
+obj/.bins_ready: ada95_pir.gpr src/support/*.ads src/support/*.adb src/asis/*.ads src/asis/*.adb src/frontend/*.ads src/frontend/*.adb src/sem/*.ads src/sem/*.adb src/codegen/*.ads src/codegen/*.adb src/tools/*.adb $(POS_HOST) $(PIR_HOST)
+	gprbuild -j0 -p -P ada95_pir.gpr -largs $(STAGE0_OBJS) $(LINKER_FL)
 	@chmod +x ada95-pir
 	@touch $@
+
+selfhost: all
+	./build_selfhost.sh build/bootstrap --verify-stage2
 
 runtime: $(RT_ARM64) $(IO_ARM64) $(CONC_ARM64) $(PIR_ARM64) $(POS_ARM64) $(RT_X64) $(IO_X64) $(CONC_X64) $(PIR_X64) $(POS_X64)
 

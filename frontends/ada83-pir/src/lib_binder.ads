@@ -13,7 +13,7 @@ package Lib_Binder is
 
    -- Deterministic task-group ID (>= 16#4000_0000#) for a library package name
    -- so both diana2pir and ada83_bind agree on spec/body task activation groups.
-   function Lib_Pkg_Task_Group_Id (Name : String) return Long_Long_Integer;
+   function Lib_Pkg_Task_Group_Id (Name : String) return Long_Integer;
 
    -- True if a package declarative list requires a package body (LRM 7.1(4))
    function Decl_List_Requires_Body (Decl_S : TREE; Is_Private_Part : Boolean := False) return Boolean;

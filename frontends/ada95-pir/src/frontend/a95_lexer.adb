@@ -319,7 +319,7 @@ package body A95_Lexer is
       I    : Positive;
       Last : constant Natural := Content'Last;
    begin
-      Lines.Clear;
+      Asis.Store.Str_Vecs.Clear (Lines);
       if Content'Length = 0 then
          return;
       end if;
@@ -337,8 +337,7 @@ package body A95_Lexer is
                I := I + 1;
             end loop;
 
-            Lines.Append
-              (To_Unbounded_String (Content (Line_Start .. Line_End)));
+            Asis.Store.Str_Vecs.Append (Lines, To_Unbounded_String (Content (Line_Start .. Line_End)));
 
             if I <= Last then
                if Content (I) = ASCII.CR then
@@ -364,10 +363,8 @@ package body A95_Lexer is
       Stream      : out Token_Stream;
       Diags       : in out A95_Diag.Diag_Bag)
    is
-      First     : constant Positive :=
-        (if Content'Length > 0 then Content'First else 1);
-      Last      : constant Natural :=
-        (if Content'Length > 0 then Content'Last else 0);
+      First     : constant Positive := Content'First;
+      Last      : constant Natural := Content'Last;
       Pos       : Positive := First;
       Line      : Positive := 1;
       Col       : Positive := 1;
@@ -412,7 +409,7 @@ package body A95_Lexer is
                      Last_Col   => End_Col),
             Text => Text);
       begin
-         Stream.Tokens.Append (Tok);
+         Token_Vecs.Append (Stream.Tokens, Tok);
          Prev_Kind := Kind;
       end Emit;
 
@@ -574,12 +571,17 @@ package body A95_Lexer is
          Trail_Und  : Boolean;
          Double_Und : Boolean)
       is
-         Span : constant Source_Span :=
+         End_C : Positive := Start_Col;
+         Span  : Source_Span;
+      begin
+         if Col > Start_Col then
+            End_C := Col - 1;
+         end if;
+         Span :=
            (First_Line => Line,
             First_Col  => Start_Col,
             Last_Line  => Line,
-            Last_Col   => (if Col > Start_Col then Col - 1 else Start_Col));
-      begin
+            Last_Col   => End_C);
          if Lead_Und then
             A95_Diag.Error
               (Diags, Source_File, Span,
@@ -735,10 +737,12 @@ package body A95_Lexer is
          declare
             End_Col : constant Positive := Col - 1;
             Raw     : constant String := Content (Start_Pos .. Pos - 1);
+            Lit_K   : Token_Kind := Tok_Int_Lit;
          begin
-            Emit
-              ((if Is_Real then Tok_Real_Lit else Tok_Int_Lit),
-               Start_Col, End_Col, Asis.Store.Intern (Raw));
+            if Is_Real then
+               Lit_K := Tok_Real_Lit;
+            end if;
+            Emit (Lit_K, Start_Col, End_Col, Asis.Store.Intern (Raw));
          end;
       end Lex_Number;
 
@@ -797,10 +801,13 @@ package body A95_Lexer is
                First_Col  => Start_Col,
                Last_Line  => Line,
                Last_Col   => End_Col);
-            Raw     : constant String :=
-              (if Delim = '%' then To_String (Norm)
-               else Content (Start_Pos .. Pos - 1));
+            Raw_U   : Unbounded_String;
          begin
+            if Delim = '%' then
+               Raw_U := Norm;
+            else
+               Raw_U := To_Unbounded_String (Content (Start_Pos .. Pos - 1));
+            end if;
             if not Terminated then
                A95_Diag.Error
                  (Diags, Source_File, Span, "unterminated string literal");
@@ -815,13 +822,13 @@ package body A95_Lexer is
                  (Diags, Source_File, Span,
                   "non-graphic character in string literal");
             end if;
-            Emit (Tok_String_Lit, Start_Col, End_Col, Asis.Store.Intern (Raw));
+            Emit (Tok_String_Lit, Start_Col, End_Col, Asis.Store.Intern (To_String (Raw_U)));
          end;
       end Lex_String_Lit;
 
    begin
       Stream.Source_File := To_Unbounded_String (Source_File);
-      Stream.Tokens.Clear;
+      Token_Vecs.Clear (Stream.Tokens);
       Split_Lines (Content, Stream.Lines);
 
       while not At_EOF loop
@@ -935,9 +942,11 @@ package body A95_Lexer is
             else
                declare
                   S_Col : constant Positive := Col;
-                  C2    : constant Character :=
-                    (if Has_Chars (2) then Peek (1) else ASCII.NUL);
+                  C2    : Character := ASCII.NUL;
                begin
+                  if Has_Chars (2) then
+                     C2 := Peek (1);
+                  end if;
                   case C is
                      when '=' =>
                         if C2 = '>' then
@@ -1059,8 +1068,7 @@ package body A95_Lexer is
       end loop;
 
       -- Always append a final Tok_EOF token
-      Stream.Tokens.Append
-        ((Kind => Tok_EOF,
+      Token_Vecs.Append (Stream.Tokens, (Kind => Tok_EOF,
           Span => (First_Line => Line,
                    First_Col  => Col,
                    Last_Line  => Line,
@@ -1084,8 +1092,8 @@ package body A95_Lexer is
       Size : Ada.Streams.Stream_IO.Count;
    begin
       Stream.Source_File := To_Unbounded_String (Source_File);
-      Stream.Tokens.Clear;
-      Stream.Lines.Clear;
+      Token_Vecs.Clear (Stream.Tokens);
+      Asis.Store.Str_Vecs.Clear (Stream.Lines);
 
       begin
          Open (F, In_File, Source_File);
@@ -1096,8 +1104,7 @@ package body A95_Lexer is
             A95_Diag.Error
               (Diags, Source_File, Nil_Source_Span,
                "cannot open source file '" & Source_File & "'");
-            Stream.Tokens.Append
-              ((Kind => Tok_EOF,
+            Token_Vecs.Append (Stream.Tokens, (Kind => Tok_EOF,
                 Span => Nil_Source_Span,
                 Text => Nil_Name_Id));
             return;

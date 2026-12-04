@@ -17,8 +17,8 @@ while [ -L "$SCRIPT_PATH" ]; do
 done
 SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-ADA95C="$SCRIPT_DIR/bin/ada95c"
-ADA95_BIND="$SCRIPT_DIR/bin/ada95_bind"
+ADA95C="${ADA95C:-$SCRIPT_DIR/bin/ada95c}"
+ADA95_BIND="${ADA95_BIND:-$SCRIPT_DIR/bin/ada95_bind}"
 RTL_DIR="$SCRIPT_DIR/rtl"
 PIRC="${PIRC:-$ROOT/build/pirc}"
 

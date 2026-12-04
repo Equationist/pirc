@@ -6,9 +6,9 @@
 -- universal values, tagged dispatch tables, accessibility levels, and
 -- representation metadata.
 
-with Ada.Containers.Hashed_Maps;
-with Ada.Containers.Hashed_Sets;
-with Ada.Containers.Vectors;
+with A95_Containers.Hashed_Maps;
+with A95_Containers.Hashed_Sets;
+with A95_Containers.Vectors;
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
 with Interfaces; use Interfaces;
 with A95_Ids; use A95_Ids;
@@ -31,8 +31,8 @@ package A95_Sem is
       Last_Bit  : Integer_64 := 0;
    end record;
 
-   package Comp_Clause_Vecs is new Ada.Containers.Vectors (Positive, Comp_Clause_Rec);
-   package I64_Vecs is new Ada.Containers.Vectors (Positive, Integer_64);
+   package Comp_Clause_Vecs is new A95_Containers.Vectors (Positive, Comp_Clause_Rec);
+   package I64_Vecs is new A95_Containers.Vectors (Positive, Integer_64);
 
    -- Extended semantic metadata attached to ASIS nodes via Node_Rec.Sem_Info
    type Sem_Info_Rec is record
@@ -110,7 +110,7 @@ package A95_Sem is
       Inst_Parent_Pkg   : Node_Id := Nil_Node_Id;
    end record;
 
-   package Sem_Info_Vecs is new Ada.Containers.Vectors (Positive, Sem_Info_Rec);
+   package Sem_Info_Vecs is new A95_Containers.Vectors (Positive, Sem_Info_Rec);
 
    -- Predefined Standard & language-defined runtime type handles
    type Std_Env is record
@@ -161,14 +161,14 @@ package A95_Sem is
    end record;
 
    -- Symbol table entry per scope: Name_Id (lowercase) -> list of defining name Node_Ids
-   package Name_Nodes_Maps is new Ada.Containers.Hashed_Maps
+   package Name_Nodes_Maps is new A95_Containers.Hashed_Maps
      (Key_Type        => Name_Id,
       Element_Type    => Node_Vecs.Vector,
       Hash            => A95_Ids.Hash,
       Equivalent_Keys => "=",
       "="             => Node_Vecs."=");
 
-   package Node_Sets is new Ada.Containers.Hashed_Sets
+   package Node_Sets is new A95_Containers.Hashed_Sets
      (Element_Type        => Node_Id,
       Hash                => A95_Ids.Hash,
       Equivalent_Elements => "=");
@@ -199,10 +199,10 @@ package A95_Sem is
       Visible_Only : Boolean    := False;
    end record;
 
-   package Scope_Vecs is new Ada.Containers.Vectors (Positive, Scope_Rec);
+   package Scope_Vecs is new A95_Containers.Vectors (Positive, Scope_Rec);
 
    -- Map from declarative region owner Node_Id (package/record/task/protected/subp) -> its visible & full symbol maps
-   package Owner_Sym_Maps is new Ada.Containers.Hashed_Maps
+   package Owner_Sym_Maps is new A95_Containers.Hashed_Maps
      (Key_Type        => Node_Id,
       Element_Type    => Name_Nodes_Maps.Map,
       Hash            => A95_Ids.Hash,
@@ -215,7 +215,7 @@ package A95_Sem is
       Name_Id   : A95_Ids.Name_Id := Nil_Name_Id;
    end record;
 
-   package Loop_Ctx_Vecs is new Ada.Containers.Vectors (Positive, Loop_Ctx);
+   package Loop_Ctx_Vecs is new A95_Containers.Vectors (Positive, Loop_Ctx);
 
    type Subp_Ctx is record
       Subp_Node       : Node_Id := Nil_Node_Id;
@@ -229,11 +229,11 @@ package A95_Sem is
       Parent_Task     : Node_Id := Nil_Node_Id;
    end record;
 
-   package Subp_Ctx_Vecs is new Ada.Containers.Vectors (Positive, Subp_Ctx);
+   package Subp_Ctx_Vecs is new A95_Containers.Vectors (Positive, Subp_Ctx);
 
-   type Sem_Context is limited record
+   type Sem_Context_Rec is limited record
       Ctx             : Context_Id := Nil_Context_Id;
-      Diags           : access A95_Diag.Diag_Bag := null;
+      Diags           : A95_Diag.Diag_Bag_Access := null;
       Lib_Dir         : Unbounded_String;
       Rtl_Dir         : Unbounded_String;
       Std             : Std_Env;
@@ -264,34 +264,36 @@ package A95_Sem is
       Next_Anon_Id     : Natural := 1;
    end record;
 
+   type Sem_Context is access Sem_Context_Rec;
+
    -- Lifecycle & top-level entry points
    procedure Init_Sem
      (S       : in out Sem_Context;
       Ctx     : Context_Id;
       Lib_Dir : String;
       Rtl_Dir : String;
-      Diags   : access A95_Diag.Diag_Bag);
+      Diags   : A95_Diag.Diag_Bag_Access);
 
-   procedure Analyze_Unit (S : in out Sem_Context; U : Unit_Id);
-   procedure Analyze_Units (S : in out Sem_Context; Units : Unit_Vecs.Vector);
+   procedure Analyze_Unit (S : Sem_Context; U : Unit_Id);
+   procedure Analyze_Units (S : Sem_Context; Units : Unit_Vecs.Vector);
 
    -- Load a referenced library unit (from already-parsed Ctx, Lib_Dir, or Rtl_Dir)
    function Ensure_Library_Unit
-     (S         : in out Sem_Context;
+     (S         : Sem_Context;
       Full_Name : String;
       Want_Body : Boolean := False) return Unit_Id;
 
    -- Sem_Info side-table accessors
    function Has_Sem (N : Node_Id) return Boolean;
    function Get_Sem (S : Sem_Context; N : Node_Id) return Sem_Info_Rec;
-   function Ensure_Sem (S : in out Sem_Context; N : Node_Id) return Sem_Id;
-   procedure Set_Sem (S : in out Sem_Context; Id : Sem_Id; Info : Sem_Info_Rec);
-   procedure Put_Sem (S : in out Sem_Context; N : Node_Id; Info : Sem_Info_Rec);
+   function Ensure_Sem (S : Sem_Context; N : Node_Id) return Sem_Id;
+   procedure Set_Sem (S : Sem_Context; Id : Sem_Id; Info : Sem_Info_Rec);
+   procedure Put_Sem (S : Sem_Context; N : Node_Id; Info : Sem_Info_Rec);
 
    -- Diagnostic helpers bound to S.Cur_File
-   procedure Sem_Error (S : in out Sem_Context; N : Node_Id; Msg : String);
-   procedure Sem_Error (S : in out Sem_Context; Sp : Source_Span; Msg : String);
-   procedure Sem_Warn  (S : in out Sem_Context; N : Node_Id; Msg : String);
+   procedure Sem_Error (S : Sem_Context; N : Node_Id; Msg : String);
+   procedure Sem_Error (S : Sem_Context; Sp : Source_Span; Msg : String);
+   procedure Sem_Warn  (S : Sem_Context; N : Node_Id; Msg : String);
 
    -- Utility: get defining name Node_Id of a single-name declaration
    function First_Def_Name (Decl : Node_Id) return Node_Id;
@@ -321,7 +323,7 @@ package A95_Sem is
       Node : Node_Id := Nil_Node_Id;
    end record;
 
-   package Discrete_Interval_Vecs is new Ada.Containers.Vectors (Positive, Discrete_Interval);
+   package Discrete_Interval_Vecs is new A95_Containers.Vectors (Positive, Discrete_Interval);
 
    type Discrete_Interval_Set is record
       Items : Discrete_Interval_Vecs.Vector;
@@ -347,10 +349,11 @@ package A95_Sem is
       Found    : out Boolean;
       Clause   : out Comp_Clause_Rec);
 
-   function Has_Enum_Rep_Val
+   procedure Has_Enum_Rep_Val
      (S         : Sem_Context;
       Enum_Type : Node_Id;
       Pos       : Natural;
-      Val       : out Integer_64) return Boolean;
+      Val       : out Integer_64;
+      Found     : out Boolean);
 
 end A95_Sem;

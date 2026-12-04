@@ -185,6 +185,87 @@ int32_t __pir_os_path_unlink(const char *path) {
     return DeleteFileA(path) ? PIR_OK : pir_map_winerr(GetLastError());
 }
 
+int32_t __pir_os_path_exists(const char *path) {
+    if (!path || path[0] == '\0') return 0;
+    DWORD attr = GetFileAttributesA(path);
+    if (attr == INVALID_FILE_ATTRIBUTES) return 0;
+    return (attr & FILE_ATTRIBUTE_DIRECTORY) ? 2 : 1;
+}
+
+int32_t __pir_os_mkdir_p(const char *path) {
+    if (!path || path[0] == '\0') return PIR_ERR_INVAL;
+    size_t len = strlen(path);
+    char *buf = (char *)malloc(len + 1u);
+    if (!buf) return PIR_ERR_NOMEM;
+    memcpy(buf, path, len + 1u);
+    for (size_t i = 1u; i < len; ++i) {
+        if (buf[i] == '/' || buf[i] == '\\') {
+            char saved = buf[i];
+            buf[i] = '\0';
+            if (!(i == 2u && buf[1] == ':')) {
+                if (!CreateDirectoryA(buf, NULL)) {
+                    DWORD e = GetLastError();
+                    if (e != ERROR_ALREADY_EXISTS) {
+                        free(buf);
+                        return pir_map_winerr(e);
+                    }
+                }
+            }
+            buf[i] = saved;
+        }
+    }
+    if (!CreateDirectoryA(buf, NULL)) {
+        DWORD e = GetLastError();
+        if (e != ERROR_ALREADY_EXISTS) {
+            free(buf);
+            return pir_map_winerr(e);
+        }
+    }
+    free(buf);
+    return PIR_OK;
+}
+
+int32_t __pir_os_spawn(const char *prog, const char *const *argv) {
+    if (!prog || prog[0] == '\0' || !argv) return PIR_ERR_INVAL;
+    size_t cap = 256u;
+    size_t pos = 0u;
+    char *cmd = (char *)malloc(cap);
+    if (!cmd) return PIR_ERR_NOMEM;
+    for (size_t i = 0u; argv[i] != NULL; ++i) {
+        const char *a = argv[i];
+        size_t alen = strlen(a);
+        size_t need = pos + alen * 2u + 4u;
+        if (need > cap) {
+            while (need > cap) cap *= 2u;
+            char *nc = (char *)realloc(cmd, cap);
+            if (!nc) { free(cmd); return PIR_ERR_NOMEM; }
+            cmd = nc;
+        }
+        if (i > 0u) cmd[pos++] = ' ';
+        cmd[pos++] = '"';
+        for (size_t j = 0u; j < alen; ++j) {
+            if (a[j] == '"') cmd[pos++] = '\\';
+            cmd[pos++] = a[j];
+        }
+        cmd[pos++] = '"';
+    }
+    cmd[pos] = '\0';
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    BOOL ok = CreateProcessA(prog, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    free(cmd);
+    if (!ok) return pir_map_winerr(GetLastError());
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return (int32_t)code;
+}
+
 int32_t __pir_os_temp_open(char *out_path, int64_t out_cap) {
     if (!out_path || out_cap < MAX_PATH) return PIR_ERR_INVAL;
     char dir[MAX_PATH];

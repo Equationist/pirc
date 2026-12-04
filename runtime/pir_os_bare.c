@@ -68,9 +68,12 @@ int64_t __pir_os_fd_size(int32_t fd) { (void)fd; return PIR_ERR_GENERIC; }
 int32_t __pir_os_fd_truncate(int32_t fd, int64_t size) { (void)fd; (void)size; return PIR_ERR_GENERIC; }
 int32_t __pir_os_fd_isatty(int32_t fd) { return (fd == PIR_FD_STDIN || fd == PIR_FD_STDOUT || fd == PIR_FD_STDERR) ? 1 : 0; }
 int32_t __pir_os_path_unlink(const char *path) { (void)path; return PIR_ERR_GENERIC; }
+int32_t __pir_os_path_exists(const char *path) { (void)path; return 0; }
+int32_t __pir_os_mkdir_p(const char *path) { (void)path; return PIR_ERR_GENERIC; }
 int32_t __pir_os_temp_open(char *out_path, int64_t out_cap) { (void)out_path; (void)out_cap; return PIR_ERR_GENERIC; }
 int32_t __pir_os_getcwd(char *out_buf, int64_t out_cap) { (void)out_buf; (void)out_cap; return PIR_ERR_GENERIC; }
 int64_t __pir_os_getenv(const char *name, char *out_buf, int64_t out_cap) { (void)name; (void)out_buf; (void)out_cap; return PIR_ERR_NOENT; }
+int32_t __pir_os_spawn(const char *prog, const char *const *argv) { (void)prog; (void)argv; return PIR_ERR_GENERIC; }
 int32_t __pir_os_atexit(void (*fn)(void)) { (void)fn; return PIR_OK; }
 
 /* ---- Single-Threaded Sync / Thread Stubs ---- */

@@ -30,21 +30,24 @@ procedure Ada95_Bind is
          "[--emit-pir=<path>] [--objs-out=<path>]");
    end Print_Usage;
 
-   function Match_Opt
+   procedure Match_Opt
      (Arg         : String;
       Opt_Name    : String;
       Out_Val     : in out Unbounded_String;
-      Allow_Empty : Boolean := True) return Boolean
+      Matched     : out Boolean;
+      Allow_Empty : Boolean := True)
    is
       Eq_Prefix : constant String := Opt_Name & "=";
       Raw_Val   : Unbounded_String;
       Err_Opt   : Unbounded_String;
    begin
+      Matched := False;
       if Arg = Opt_Name then
          if I + 1 > Ada.Command_Line.Argument_Count then
             Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada95_bind: missing value for " & Opt_Name);
-            Failed := True;
-            return True;
+            Failed  := True;
+            Matched := True;
+            return;
          end if;
          I := I + 1;
          Raw_Val := To_Unbounded_String (Ada.Command_Line.Argument (I));
@@ -55,39 +58,52 @@ procedure Ada95_Bind is
          Raw_Val := To_Unbounded_String (Arg (Arg'First + Eq_Prefix'Length .. Arg'Last));
          Err_Opt := To_Unbounded_String (Eq_Prefix);
       else
-         return False;
+         return;
       end if;
       if not Allow_Empty and then Length (Raw_Val) = 0 then
          Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada95_bind: empty value for " & To_String (Err_Opt));
-         Failed := True;
-         return True;
+         Failed  := True;
+         Matched := True;
+         return;
       end if;
       Out_Val := Raw_Val;
-      return True;
+      Matched := True;
    end Match_Opt;
 begin
    while I <= Ada.Command_Line.Argument_Count loop
       declare
-         Arg : constant String := Ada.Command_Line.Argument (I);
+         Arg     : constant String := Ada.Command_Line.Argument (I);
+         Matched : Boolean := False;
       begin
          if Arg = "-h" or else Arg = "--help" then
             Print_Usage;
             Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Success);
             return;
-         elsif Match_Opt (Arg, "--lib", Lib_Dir, Allow_Empty => False)
-           or else Match_Opt (Arg, "--main", Main_Unit)
-           or else Match_Opt (Arg, "--target", Target_Triple, Allow_Empty => False)
-           or else Match_Opt (Arg, "--emit-pir", Pir_Out)
-           or else Match_Opt (Arg, "--objs-out", Objs_Out)
-         then
-            if Failed then
+         else
+            Match_Opt (Arg, "--lib", Lib_Dir, Matched, Allow_Empty => False);
+            if not Matched then
+               Match_Opt (Arg, "--main", Main_Unit, Matched);
+            end if;
+            if not Matched then
+               Match_Opt (Arg, "--target", Target_Triple, Matched, Allow_Empty => False);
+            end if;
+            if not Matched then
+               Match_Opt (Arg, "--emit-pir", Pir_Out, Matched);
+            end if;
+            if not Matched then
+               Match_Opt (Arg, "--objs-out", Objs_Out, Matched);
+            end if;
+
+            if Matched then
+               if Failed then
+                  Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
+                  return;
+               end if;
+            else
+               Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada95_bind: unknown option: " & Arg);
                Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
                return;
             end if;
-         else
-            Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada95_bind: unknown option: " & Arg);
-            Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
-            return;
          end if;
       end;
       I := I + 1;

@@ -32,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -212,6 +213,59 @@ int32_t __pir_os_path_unlink(const char *path) {
     if (!path || path[0] == '\0') return PIR_ERR_NOENT;
     if (unlink(path) != 0) return pir_map_errno(errno);
     return PIR_OK;
+}
+
+int32_t __pir_os_path_exists(const char *path) {
+    if (!path || path[0] == '\0') return 0;
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    return S_ISDIR(st.st_mode) ? 2 : 1;
+}
+
+int32_t __pir_os_mkdir_p(const char *path) {
+    if (!path || path[0] == '\0') return PIR_ERR_INVAL;
+    size_t len = strlen(path);
+    char *buf = (char *)malloc(len + 1u);
+    if (!buf) return PIR_ERR_NOMEM;
+    memcpy(buf, path, len + 1u);
+    while (len > 1u && buf[len - 1u] == '/') {
+        buf[--len] = '\0';
+    }
+    for (size_t i = 1u; i < len; ++i) {
+        if (buf[i] == '/') {
+            buf[i] = '\0';
+            if (mkdir(buf, 0755) != 0 && errno != EEXIST) {
+                int err = errno;
+                free(buf);
+                return pir_map_errno(err);
+            }
+            buf[i] = '/';
+        }
+    }
+    if (mkdir(buf, 0755) != 0 && errno != EEXIST) {
+        int err = errno;
+        free(buf);
+        return pir_map_errno(err);
+    }
+    free(buf);
+    return PIR_OK;
+}
+
+int32_t __pir_os_spawn(const char *prog, const char *const *argv) {
+    if (!prog || prog[0] == '\0' || !argv) return PIR_ERR_INVAL;
+    pid_t pid = fork();
+    if (pid < 0) return pir_map_errno(errno);
+    if (pid == 0) {
+        execv(prog, (char *const *)argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return pir_map_errno(errno);
+    }
+    if (WIFEXITED(status)) return (int32_t)WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return (int32_t)(128 + WTERMSIG(status));
+    return PIR_ERR_GENERIC;
 }
 
 int32_t __pir_os_temp_open(char *out_path, int64_t out_cap) {

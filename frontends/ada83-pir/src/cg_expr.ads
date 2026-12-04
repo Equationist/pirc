@@ -1,8 +1,8 @@
 -- Copyright (c) 2026 Ummon Karpe
 -- SPDX-License-Identifier: BSD-3-Clause
 
-with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
-with Interfaces; use Interfaces;
+with A83_Strings; use A83_Strings;
+with A83_Bits; use A83_Bits;
 with USERPK; use USERPK;
 with DIANAMAN; use DIANAMAN;
 with Cg_State; use Cg_State;
@@ -31,31 +31,31 @@ package Cg_Expr is
    end record;
 
    -- Evaluate an expression (produces a scalar value, composite pointer, or slice descriptor)
-   function Emit_Expr (Ctx : in out Context; Node : TREE; Target_Type : TREE := (0, 0, 0)) return Expr_Val;
+   function Emit_Expr (Ctx : Context; Node : TREE; Target_Type : TREE := (0, 0, 0)) return Expr_Val;
 
    -- Evaluate an lvalue (returns address pointer or slice descriptor for assignment/out param)
-   function Emit_LValue (Ctx : in out Context; Node : TREE) return Expr_Val;
+   function Emit_LValue (Ctx : Context; Node : TREE) return Expr_Val;
 
    -- Emit scalar cast/widening/narrowing between PIR types (int, float, ptr)
    function Int_Bits_Of_Pir (Pir_Ty : String) return Natural;
 
    -- Emit a verifier-safe integer constant register for Pir_Ty (i8/i16/i32/i64)
    function Emit_Int_Const
-     (Ctx    : in out Context;
+     (Ctx    : Context;
       Val    : Integer_64;
       Pir_Ty : String;
       Prefix : String := "c") return String;
 
    -- Emit a float constant safely without overflowing f32 PIR immediates
    function Emit_Float_Const_Safe
-     (Ctx               : in out Context;
+     (Ctx               : Context;
       FV                : IEEE_Float_64;
       Pir_Ty            : String;
       Reg_Pfx           : String;
       Raise_On_Overflow : Boolean := True) return String;
 
    function Emit_Load_Field_Scalar
-     (Ctx       : in out Context;
+     (Ctx       : Context;
       Rec_Ptr   : String;
       Rec_Pir   : String;
       FE        : Field_Entry;
@@ -66,53 +66,53 @@ package Cg_Expr is
 
    -- Widen any discrete scalar register to canonical signed i64 using its own Ada_Type signedness
    function Emit_Widen_To_I64
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       Val_Reg  : String;
       Pir_Ty   : String;
       Ada_Type : TREE) return String;
 
    function Emit_Int_Convert
-     (Ctx         : in out Context;
+     (Ctx         : Context;
       Val_Reg     : String;
       From_Ty     : String;
       To_Ty       : String;
       Is_Unsigned : Boolean := False) return String;
 
    function Emit_Scalar_Coerce
-     (Ctx         : in out Context;
+     (Ctx         : Context;
       Val_Reg     : String;
       From_Ty     : String;
       To_Ty       : String;
       Is_Unsigned : Boolean := False) return String;
 
    -- Emit runtime checks (Constraint_Error by default, or explicit exception tag)
-   procedure Emit_Check_Fail_If (Ctx : in out Context; Cond_Reg : String; Tag : String := "");
+   procedure Emit_Check_Fail_If (Ctx : Context; Cond_Reg : String; Tag : String := "");
    procedure Emit_Always_Raise
-     (Ctx    : in out Context;
+     (Ctx    : Context;
       Tag    : String := "";
       Prefix : String := "unr");
    procedure Emit_I64_Bounds_Check
-     (Ctx   : in out Context;
+     (Ctx   : Context;
       V64   : String;
       Lo_64 : String;
       Hi_64 : String;
       Tag   : String := "");
    procedure Emit_Float_Bounds_Check
-     (Ctx    : in out Context;
+     (Ctx    : Context;
       Val_R  : String;
       Pir_Ty : String;
       Lo_R   : String;
       Hi_R   : String;
       Tag    : String := "");
-   procedure Emit_Null_Check (Ctx : in out Context; Ptr_Reg : String);
+   procedure Emit_Null_Check (Ctx : Context; Ptr_Reg : String);
    procedure Emit_Discriminant_Check
-     (Ctx        : in out Context;
+     (Ctx        : Context;
       Rec_Ptr    : String;
       Target_Rec : TREE;
       Is_Access  : Boolean := False;
       Tag        : String := "");
    procedure Emit_Subtypes_Match_Check
-     (Ctx         : in out Context;
+     (Ctx         : Context;
       Src_T       : TREE;
       Dst_T       : TREE;
       Depth       : Natural := 0;
@@ -120,7 +120,7 @@ package Cg_Expr is
 
    -- Emit runtime subtype range check on a scalar register against Ada_Type's bounds
    procedure Emit_Range_Check
-     (Ctx        : in out Context;
+     (Ctx        : Context;
       Val_Reg    : String;
       Val_Pir_Ty : String;
       Sub_Type   : TREE;
@@ -128,7 +128,7 @@ package Cg_Expr is
 
    -- Emit initialization of a composite aggregate or expression into Dst_Ptr
    procedure Emit_Init_Composite
-     (Ctx          : in out Context;
+     (Ctx          : Context;
       Dst_Ptr      : String;
       Dst_Type     : TREE;
       Init_Node    : TREE;
@@ -139,7 +139,7 @@ package Cg_Expr is
 
    -- Elaborate subtype/type constraints & pre-evaluate record component non-discriminant constraints (LRM 3.2.1/3.7.2)
    procedure Emit_Type_Elab_Checks
-     (Ctx                 : in out Context;
+     (Ctx                 : Context;
       T                   : TREE;
       Depth               : Natural := 0;
       Save_Allowed        : Boolean := True;
@@ -148,7 +148,7 @@ package Cg_Expr is
 
    -- Unified scalar conversion (float/fixed/discrete, signedness, narrowing & optional range check)
    function Emit_Typed_Scalar_Convert
-     (Ctx         : in out Context;
+     (Ctx         : Context;
       Val_Reg     : String;
       Src_Type    : TREE;
       Src_Pir     : String;
@@ -157,18 +157,18 @@ package Cg_Expr is
       Check_Range : Boolean := False) return String;
 
    -- Compute runtime 'CONSTRAINED i8 value (0 or 1) for an actual record expression
-   function Emit_Actual_Constrained (Ctx : in out Context; Act : TREE) return String;
+   function Emit_Actual_Constrained (Ctx : Context; Act : TREE) return String;
 
    -- Save/load a scalar value into/from a stack/global slot for reuse without re-evaluation
    function Load_Saved_Slot
-     (Ctx     : in out Context;
+     (Ctx     : Context;
       Ptr_Str : String;
       Pir_Ty  : String;
       Align   : Natural;
       Is_Glob : Boolean) return String;
 
    procedure Save_Scalar_Slot
-     (Ctx         : in out Context;
+     (Ctx         : Context;
       Val_Reg     : String;
       Pir_Ty      : String;
       Align       : Natural;
@@ -176,24 +176,26 @@ package Cg_Expr is
       Is_Glob_Out : out Boolean);
 
    -- Load saved scalar subtype bounds (current subprogram, global, or static-link captured enclosing frame)
-   function Try_Load_Saved_Range
-     (Ctx    : in out Context;
+   procedure Try_Load_Saved_Range
+     (Ctx    : Context;
       T      : TREE;
       Pir_Ty : out Unbounded_String;
       Lo_Reg : out Unbounded_String;
-      Hi_Reg : out Unbounded_String) return Boolean;
+      Hi_Reg : out Unbounded_String;
+      Found  : out Boolean);
 
    -- Load a saved constrained-record discriminant value (widened to i64) if available in current or enclosing scope
-   function Try_Load_Saved_Disc_I64
-     (Ctx       : in out Context;
+   procedure Try_Load_Saved_Disc_I64
+     (Ctx       : Context;
       Rec_Type  : TREE;
       Disc_Idx  : Positive;
       Disc_Type : TREE;
-      Out_Reg   : out Unbounded_String) return Boolean;
+      Out_Reg   : out Unbounded_String;
+      Found     : out Boolean);
 
    -- Emit default initialization (discriminants, default record components, null access, tasks) into Dst_Ptr
    procedure Emit_Default_Init
-     (Ctx            : in out Context;
+     (Ctx            : Context;
       Dst_Ptr        : String;
       Dst_Type       : TREE;
       Activate_Tasks : Boolean := False;
@@ -201,13 +203,13 @@ package Cg_Expr is
 
    -- Create an Ada 83 task handle (ptr) for Task_Spec in current master
    function Emit_Create_Task_Handle
-     (Ctx          : in out Context;
+     (Ctx          : Context;
       Task_Spec    : TREE;
       Activate_Now : Boolean := False) return String;
 
    -- Evaluate a Duration expression into signed 64-bit nanoseconds (i64)
    function Emit_Duration_Ns
-     (Ctx     : in out Context;
+     (Ctx     : Context;
       Dur_Exp : TREE) return String;
 
    -- True if Node denotes a pragma SHARED variable (walking SM_RENAMES_OBJ and Var_Info.Is_Shared)
@@ -215,13 +217,13 @@ package Cg_Expr is
 
    -- Compute i32 entry index for EI (and optional family index Fam_Exp), honoring saved dynamic bounds (P3-4.10)
    function Emit_Entry_Index_Reg
-     (Ctx     : in out Context;
+     (Ctx     : Context;
       EI      : Entry_Info;
       Fam_Exp : TREE) return String;
 
    -- Emit composite copy from Src to Dst
    procedure Emit_Copy_Composite
-     (Ctx         : in out Context;
+     (Ctx         : Context;
       Dst_Ptr     : String;
       Src         : Expr_Val;
       Dst_Type    : TREE;
@@ -230,27 +232,27 @@ package Cg_Expr is
 
    -- Canonical bit-packed pragma Pack Boolean array helpers (LSB-first, 1 bit per element)
    function Emit_Bit_Load
-     (Ctx         : in out Context;
+     (Ctx         : Context;
       Base_Ptr    : String;
       Bit_Idx_I64 : String) return String;
 
    procedure Emit_Bit_Store
-     (Ctx         : in out Context;
+     (Ctx         : Context;
       Base_Ptr    : String;
       Bit_Idx_I64 : String;
       Val_I8      : String);
 
    function Emit_Packed_Byte_Size
-     (Ctx            : in out Context;
+     (Ctx            : Context;
       Total_Bits_I64 : String) return String;
 
    procedure Emit_Packed_Tail_Mask
-     (Ctx            : in out Context;
+     (Ctx            : Context;
       Base_Ptr       : String;
       Total_Bits_I64 : String);
 
    procedure Emit_Packed_Bit_Copy
-     (Ctx         : in out Context;
+     (Ctx         : Context;
       Dst_Ptr     : String;
       Dst_Bit_Off : String;
       Src_Ptr     : String;
@@ -259,17 +261,17 @@ package Cg_Expr is
       May_Alias   : Boolean := True);
 
    function Emit_Materialize_Bit_Slice
-     (Ctx : in out Context;
+     (Ctx : Context;
       Src : Expr_Val) return Expr_Val;
 
    -- True if Src_T and Dst_T are distinct derived record base types with differing representation
    function Needs_Record_Rep_Conv
-     (Ctx   : in out Context;
+     (Ctx   : Context;
       Src_T : TREE;
       Dst_T : TREE) return Boolean;
 
    procedure Emit_Record_Rep_Copy_Into
-     (Ctx        : in out Context;
+     (Ctx        : Context;
       Dst_Ptr    : String;
       Dst_T      : TREE;
       Src_Ptr    : String;
@@ -278,7 +280,7 @@ package Cg_Expr is
       Max_Align  : Natural := 8);
 
    function Emit_Alloc_Record_Rep_Copy
-     (Ctx        : in out Context;
+     (Ctx        : Context;
       Dst_T      : TREE;
       Src_Ptr    : String;
       Src_T      : TREE;
@@ -302,7 +304,7 @@ package Cg_Expr is
    -- Resolve a bitfield target (simple/selected bitfield renaming OR selected bitfield record component)
    -- Evaluates prefix LValue ONCE, derefs access prefix, and emits variant check when FE.In_Union.
    procedure Try_Resolve_Bitfield_Target
-     (Ctx          : in out Context;
+     (Ctx          : Context;
       Node         : TREE;
       Found        : out Boolean;
       Rec_Ptr      : out Unbounded_String;
@@ -331,17 +333,17 @@ package Cg_Expr is
    end record;
 
    function Resolve_Scalar_Target
-     (Ctx   : in out Context;
+     (Ctx   : Context;
       Act_N : TREE) return Scalar_Target;
 
    function Emit_Load_Scalar_Target
-     (Ctx     : in out Context;
+     (Ctx     : Context;
       Tgt     : Scalar_Target;
       Dst_T   : TREE := CONST_VOID;
       Dst_Pir : String := "") return String;
 
    procedure Emit_Store_Scalar_Target
-     (Ctx     : in out Context;
+     (Ctx     : Context;
       Tgt     : Scalar_Target;
       Val_Reg : String;
       Val_Pir : String;
@@ -349,25 +351,25 @@ package Cg_Expr is
 
    -- LRM 13.3: Encode/decode custom enumeration SM_REP codes at memory load/store boundaries
    function Emit_Mem_Encode_Scalar
-     (Ctx     : in out Context;
+     (Ctx     : Context;
       Val_Reg : String;
       Val_Pir : String;
       Ada_T   : TREE) return String;
 
    function Emit_Mem_Decode_Scalar
-     (Ctx     : in out Context;
+     (Ctx     : Context;
       Raw_Reg : String;
       Raw_Pir : String;
       Ada_T   : TREE) return String;
 
    function Emit_Bitfield_Load
-     (Ctx       : in out Context;
+     (Ctx       : Context;
       Rec_Ptr   : String;
       FE        : Field_Entry;
       Comp_Type : TREE) return String;
 
    procedure Emit_Bitfield_Store
-     (Ctx          : in out Context;
+     (Ctx          : Context;
       Rec_Ptr      : String;
       FE           : Field_Entry;
       Val_Reg      : String;
@@ -376,7 +378,7 @@ package Cg_Expr is
 
    -- Emit a subprogram call (shared by function calls and procedure calls)
    function Emit_Subp_Call
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       Call_Node : TREE;
       Is_Func  : Boolean) return Expr_Val;
 
@@ -392,11 +394,11 @@ package Cg_Expr is
       Lasts      : Str_Array_4; -- i64 bound registers
    end record;
 
-   function Resolve_Array_View (Ctx : in out Context; V : Expr_Val) return Array_View;
+   function Resolve_Array_View (Ctx : Context; V : Expr_Val) return Array_View;
 
    -- Populate / unpack a @__ada_arr_desc (or @__ada_arr_desc_<ND>) struct with ptr + i64 bounds
    procedure Emit_Store_Arr_Desc
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       Desc_Ptr : String;
       Data_Ptr : String;
       Firsts   : Str_Array_4;
@@ -406,7 +408,7 @@ package Cg_Expr is
       Align    : Natural := 8);
 
    procedure Emit_Unpack_Arr_Desc
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       Desc_Ptr : String;
       Des_T    : TREE;
       Out_Val  : out Expr_Val;
@@ -415,21 +417,21 @@ package Cg_Expr is
 
    -- Check exact i64 First/Last bounds equality across dims 1..NDims (raises Constraint_Error on mismatch)
    procedure Emit_Exact_Bounds_Check
-     (Ctx    : in out Context;
+     (Ctx    : Context;
       F1, L1 : Str_Array_4;
       F2, L2 : Str_Array_4;
       NDims  : Natural);
 
    -- Check that non-null i64 bounds [First_64 .. Last_64] belong to discrete subtype Idx_Type
    procedure Emit_Non_Null_Index_Check
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       First_64 : String;
       Last_64  : String;
       Idx_Type : TREE);
 
    -- Compute array bounds (First_Reg, Last_Reg as i64) for a given array Expr_Val & dimension (1-based)
    procedure Get_Array_Dim_Bounds
-     (Ctx       : in out Context;
+     (Ctx       : Context;
       Arr       : Expr_Val;
       Dim       : Natural;
       First_Reg : out Unbounded_String;
@@ -437,20 +439,20 @@ package Cg_Expr is
 
    -- Emit discrete index subtype bounds (First_R, Last_R as i64) for static or dynamic discrete type
    procedure Emit_Index_Bounds
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       Idx_Type : TREE;
       First_R  : out Unbounded_String;
       Last_R   : out Unbounded_String);
 
    -- Compute 64-bit overflow-free dimension length: (Last >= First ? (Last - First + 1) : 0)
    function Emit_Dim_Len_I64
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       First_64 : String;
       Last_64  : String) return String;
 
    -- Compute exact 64-bit dimension length; raises Exc_Tag (Constraint_Error by default) if >= 2**63
    function Emit_Dim_Len_Checked_I64
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       First_64 : String;
       Last_64  : String;
       Exc_Tag  : String := "") return String;
@@ -459,7 +461,7 @@ package Cg_Expr is
 
    -- Unified Pass-1 array aggregate bounds resolver & choice validator (shared by DN_AGGREGATE and DN_RETURN)
    procedure Emit_Agg_Pass1_Bounds
-     (Ctx         : in out Context;
+     (Ctx         : Context;
       Agg_Node    : TREE;
       Tgt_TI      : Type_Info;
       Base_TI     : Type_Info;
@@ -471,13 +473,13 @@ package Cg_Expr is
       Others_Dims : Bool_Array_4 := (others => False));
 
    procedure Release_Agg_Pass1_Cache
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       Rng_Keys : U32_Vecs.Vector;
       Exp_Keys : U32_Vecs.Vector);
 
    -- Compute super-null-safe, overflow-checked total element count & byte size (raises STORAGE_ERROR on overflow)
    procedure Emit_Array_Byte_Size_I64
-     (Ctx           : in out Context;
+     (Ctx           : Context;
       Firsts        : Str_Array_4;
       Lasts         : Str_Array_4;
       NDims         : Natural;
@@ -488,14 +490,14 @@ package Cg_Expr is
 
    -- Emit Ada 83 LRM 5.2.1(2) array length check across dims 1..NDims (with null-to-null allowance)
    procedure Emit_Array_Length_Check
-     (Ctx   : in out Context;
+     (Ctx   : Context;
       LHS   : Expr_Val;
       RHS   : Expr_Val;
       NDims : Natural);
 
    -- Emit discrete range endpoints (Low, High) in Pir_Ty for a DN_RANGE / DN_DISCRETE_SUBTYPE / DN_RANGE_ATTRIBUTE
    procedure Emit_Discrete_Range
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       Rng_Node : TREE;
       Pir_Ty   : out Unbounded_String;
       Low_Reg  : out Unbounded_String;
@@ -507,10 +509,11 @@ package Cg_Expr is
 
    -- Look up pre-evaluated dynamic subtype bounds in Saved_Type_Ranges (checking both raw T
    -- and Subst_Resolve_Type (Ctx, T) and verifying scope ownership).
-   function Try_Lookup_Saved_Range
-     (Ctx : Context;
-      T   : TREE;
-      SR  : out Saved_Range_Info) return Boolean;
+   procedure Try_Lookup_Saved_Range
+     (Ctx   : Context;
+      T     : TREE;
+      SR    : out Saved_Range_Info;
+      Found : out Boolean);
 
    -- RAII overlay restoring per-object (multi-id, nested, or cross-CU) frozen bounds/discriminants
    type Saved_Rng_Backup is record
@@ -529,18 +532,18 @@ package Cg_Expr is
    end record;
 
    procedure Push_Var_Saved_Overlay
-     (Ctx       : in out Context;
+     (Ctx       : Context;
       Obj_Node  : TREE;
       Obj_Type  : TREE;
       Ov        : out Var_Saved_Overlay);
 
    procedure Pop_Var_Saved_Overlay
-     (Ctx : in out Context;
+     (Ctx : Context;
       Ov  : Var_Saved_Overlay);
 
    -- Persist per-object frozen range/discriminant constraints (local capture + cross-CU export)
    procedure Save_Obj_Per_Var_Constraints
-     (Ctx        : in out Context;
+     (Ctx        : Context;
       Obj_Id     : TREE;
       Obj_Type   : TREE;
       Is_Global  : Boolean;
@@ -548,13 +551,13 @@ package Cg_Expr is
 
    -- Export a library-level named subtype's inherited frozen range/discriminants across CUs
    procedure Export_Inherited_Type_Constraints
-     (Ctx    : in out Context;
+     (Ctx    : Context;
       Dst_Id : TREE;
       Dst_T  : TREE);
 
    -- Bind enclosing record's discriminants around a discriminant-dependent component check
    procedure Bind_Record_Discs_For_Component
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       Rec_Ptr  : String;
       Rec_Type : TREE;
       Scope    : in out Temp_Var_Scope);
@@ -562,13 +565,13 @@ package Cg_Expr is
    function Expr_Has_Unbound_Discr (Ctx : Context; Node : TREE; Depth : Natural := 0) return Boolean;
 
    function Emit_Clamp_Alloc_Size_I64
-     (Ctx       : in out Context;
+     (Ctx       : Context;
       Bytes_Reg : String;
       Min_Align : Natural := 1;
       Prefix    : String := "al") return String;
 
    procedure Emit_Deref_Access_Val
-     (Ctx              : in out Context;
+     (Ctx              : Context;
       Val              : in out Expr_Val;
       Pfx_Node         : TREE;
       Unpack_Uncon_Arr : Boolean := True);
@@ -579,7 +582,7 @@ package Cg_Expr is
       ETI    : Type_Info) return Boolean;
 
    procedure Emit_Default_Init_Array_Loop
-     (Ctx            : in out Context;
+     (Ctx            : Context;
       Base_Ptr       : String;
       Count_I64      : String;
       Elem_T         : TREE;
@@ -587,24 +590,23 @@ package Cg_Expr is
       Activate_Tasks : Boolean := False;
       Max_Align      : Natural := 8);
 
-private
-
+-- Internal shared declarations (flattened for Ada 83)
    -- Internal constants and generic dispatchers shared with Cg_Expr child packages
    F32_Max_Val : constant IEEE_Float_64 := 3.4028234663852886E+38;
    F64_Max_Val : constant IEEE_Float_64 := 1.7976931348623157E+308;
 
    generic
-      with procedure On_Iter (Ctx : in out Context; Idx_I64 : String);
+      with procedure On_Iter (Ctx : Context; Idx_I64 : String);
    procedure Emit_Counted_I64_Loop
-     (Ctx       : in out Context;
+     (Ctx       : Context;
       Count_I64 : String;
       Prefix    : String);
 
    -- Generic variant-part dispatcher (eliminates duplicated loops & dead blocks after `others`)
    generic
-      with procedure On_Variant (Ctx : in out Context; Comp_List : TREE);
+      with procedure On_Variant (Ctx : Context; Comp_List : TREE);
    procedure Emit_Dispatch_Variant_Part
-     (Ctx       : in out Context;
+     (Ctx       : Context;
       VP        : TREE;
       DV64      : String;
       Disc_Type : TREE;

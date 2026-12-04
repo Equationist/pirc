@@ -8,18 +8,18 @@ package A95_Parser.Stmts is
 
    -- Parse a sequence_of_statements up to a block terminator (end, else, elsif, when, or, then, exception, etc.)
    procedure Parse_Statements
-     (P     : in out Parse_State;
+     (P     : Parse_State;
       Stmts : out Asis.Store.Node_Vecs.Vector);
 
    -- Parse a single statement (including optional <<label>> list)
-   function Parse_Statement (P : in out Parse_State) return Node_Id;
+   function Parse_Statement (P : Parse_State) return Node_Id;
 
    -- Parse exception handler list after `exception` keyword
    procedure Parse_Exception_Handlers
-     (P        : in out Parse_State;
+     (P        : Parse_State;
       Handlers : out Asis.Store.Node_Vecs.Vector);
 
    -- Parse Chapter 13 representation clause starting at `for` keyword
-   function Parse_Rep_Clause (P : in out Parse_State) return Node_Id;
+   function Parse_Rep_Clause (P : Parse_State) return Node_Id;
 
 end A95_Parser.Stmts;

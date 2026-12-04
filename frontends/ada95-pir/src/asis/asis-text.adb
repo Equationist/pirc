@@ -417,15 +417,20 @@ package body Asis.Text is
                declare
                   Src_Len : constant Natural :=
                     Get_Unit_Line (U, Positive (L))'Length;
-                  Lo      : constant Character_Position :=
-                    (if L = The_Span.First_Line
-                     then The_Span.First_Column else 1);
-                  Hi      : Character_Position :=
-                    (if L = The_Span.Last_Line
-                     then Character_Position
-                       (Natural'Min (Natural (The_Span.Last_Column), Src_Len))
-                     else Character_Position (Src_Len));
+                  Lo      : Character_Position;
+                  Hi      : Character_Position;
                begin
+                  if L = The_Span.First_Line then
+                     Lo := The_Span.First_Column;
+                  else
+                     Lo := 1;
+                  end if;
+                  if L = The_Span.Last_Line then
+                     Hi := Character_Position
+                       (Natural'Min (Natural (The_Span.Last_Column), Src_Len));
+                  else
+                     Hi := Character_Position (Src_Len);
+                  end if;
                   if Hi < Lo then
                      Hi := 0;
                   end if;

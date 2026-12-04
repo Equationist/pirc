@@ -5,8 +5,8 @@
 
 package A95_Sem.Stmts is
 
-   procedure Analyze_Stmt_List (S : in out Sem_Context; Stmts : List_Slice);
-   procedure Analyze_Stmt (S : in out Sem_Context; Stmt : Node_Id);
-   procedure Analyze_Handlers (S : in out Sem_Context; Handlers : List_Slice);
+   procedure Analyze_Stmt_List (S : Sem_Context; Stmts : List_Slice);
+   procedure Analyze_Stmt (S : Sem_Context; Stmt : Node_Id);
+   procedure Analyze_Handlers (S : Sem_Context; Handlers : List_Slice);
 
 end A95_Sem.Stmts;

@@ -5,11 +5,10 @@
 -- variable/subprogram/task/protected bindings, static links, and unified
 -- scope cleanup (masters, finalization, secondary stack, dynamic stack).
 
-with Ada.Containers.Hashed_Maps;
-with Ada.Containers.Hashed_Sets;
-with Ada.Containers.Indefinite_Hashed_Maps;
-with Ada.Containers.Vectors;
-with Ada.Strings.Hash;
+with A95_Containers.Hashed_Maps;
+with A95_Containers.Hashed_Sets;
+with A95_Containers.String_Maps;
+with A95_Containers.Vectors;
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
 with Interfaces; use Interfaces;
 with A95_Ids; use A95_Ids;
@@ -68,7 +67,7 @@ package A95_CG_State is
       Num_Prims     : Natural := 0;
    end record;
 
-   package Type_Maps is new Ada.Containers.Hashed_Maps
+   package Type_Maps is new A95_Containers.Hashed_Maps
      (Key_Type        => Node_Id,
       Element_Type    => Type_Info,
       Hash            => A95_Ids.Hash,
@@ -90,10 +89,10 @@ package A95_CG_State is
    function Field_Is_Inline_Array (FE : Field_Entry; CTI : Type_Info) return Boolean;
 
    -- Key = (Rec_Type_Node << 32) | Comp_Def_Node
-   function Pair_Hash (K : Unsigned_64) return Ada.Containers.Hash_Type;
+   function Pair_Hash (K : Unsigned_64) return A95_Containers.Hash_Type;
    function Make_Pair_Key (A, B : Node_Id) return Unsigned_64;
 
-   package Field_Maps is new Ada.Containers.Hashed_Maps
+   package Field_Maps is new A95_Containers.Hashed_Maps
      (Key_Type        => Unsigned_64,
       Element_Type    => Field_Entry,
       Hash            => Pair_Hash,
@@ -133,7 +132,7 @@ package A95_CG_State is
       Is_Atomic       : Boolean := False;
    end record;
 
-   package Var_Maps is new Ada.Containers.Hashed_Maps
+   package Var_Maps is new A95_Containers.Hashed_Maps
      (Key_Type        => Node_Id,
       Element_Type    => Var_Info,
       Hash            => A95_Ids.Hash,
@@ -158,7 +157,7 @@ package A95_CG_State is
       Thunk_Sym     : Unbounded_String; -- wrapper taking (%__sl, args...) for 'Access
    end record;
 
-   package Subp_Maps is new Ada.Containers.Hashed_Maps
+   package Subp_Maps is new A95_Containers.Hashed_Maps
      (Key_Type        => Node_Id,
       Element_Type    => Subp_Info,
       Hash            => A95_Ids.Hash,
@@ -178,7 +177,7 @@ package A95_CG_State is
       Body_Fn       : Unbounded_String;
    end record;
 
-   package Entry_CG_Maps is new Ada.Containers.Hashed_Maps
+   package Entry_CG_Maps is new A95_Containers.Hashed_Maps
      (Key_Type        => Node_Id,
       Element_Type    => Entry_CG_Info,
       Hash            => A95_Ids.Hash,
@@ -193,7 +192,7 @@ package A95_CG_State is
       Stack_Bytes : Integer_64 := 0;
    end record;
 
-   package Task_CG_Maps is new Ada.Containers.Hashed_Maps
+   package Task_CG_Maps is new A95_Containers.Hashed_Maps
      (Key_Type        => Node_Id,
       Element_Type    => Task_CG_Info,
       Hash            => A95_Ids.Hash,
@@ -207,7 +206,7 @@ package A95_CG_State is
       Ceiling_Prio : Integer := 0;
    end record;
 
-   package Prot_CG_Maps is new Ada.Containers.Hashed_Maps
+   package Prot_CG_Maps is new A95_Containers.Hashed_Maps
      (Key_Type        => Node_Id,
       Element_Type    => Prot_CG_Info,
       Hash            => A95_Ids.Hash,
@@ -219,14 +218,14 @@ package A95_CG_State is
       Exit_Label    : Unbounded_String;
       Cleanup_Depth : Natural := 0;
    end record;
-   package Loop_Vecs is new Ada.Containers.Vectors (Natural, Loop_Entry);
+   package Loop_Vecs is new A95_Containers.Vectors (Natural, Loop_Entry);
 
    type Cleanup_Kind is (CK_Master, CK_Fin_List, CK_SS_Mark, CK_SP_Mark, CK_Prot_Lock, CK_Prot_Read_Lock);
    type Cleanup_Entry is record
       Kind : Cleanup_Kind := CK_Master;
       Reg  : Unbounded_String;
    end record;
-   package Cleanup_Vecs is new Ada.Containers.Vectors (Natural, Cleanup_Entry);
+   package Cleanup_Vecs is new A95_Containers.Vectors (Natural, Cleanup_Entry);
 
    type Handler_Entry is record
       Handler_Label : Unbounded_String;
@@ -234,7 +233,7 @@ package A95_CG_State is
       In_Handler    : Boolean := False;
       Cleanup_Depth : Natural := 0;
    end record;
-   package Handler_Vecs is new Ada.Containers.Vectors (Natural, Handler_Entry);
+   package Handler_Vecs is new A95_Containers.Vectors (Natural, Handler_Entry);
 
    type Copy_Out_Entry is record
       Ptr_Reg   : Unbounded_String;
@@ -244,34 +243,31 @@ package A95_CG_State is
       Ada_Type  : Node_Id := Nil_Node_Id;
       Byte_Size : Natural := 0;
    end record;
-   package Copy_Out_Vecs is new Ada.Containers.Vectors (Natural, Copy_Out_Entry);
+   package Copy_Out_Vecs is new A95_Containers.Vectors (Natural, Copy_Out_Entry);
 
-   package Node_Str_Maps is new Ada.Containers.Hashed_Maps
+   package Node_Str_Maps is new A95_Containers.Hashed_Maps
      (Key_Type        => Node_Id,
       Element_Type    => Unbounded_String,
       Hash            => A95_Ids.Hash,
       Equivalent_Keys => "=");
 
-   package Node_Int_Maps is new Ada.Containers.Hashed_Maps
+   package Node_Int_Maps is new A95_Containers.Hashed_Maps
      (Key_Type        => Node_Id,
       Element_Type    => Integer,
       Hash            => A95_Ids.Hash,
       Equivalent_Keys => "=");
 
-   package Node_Sets is new Ada.Containers.Hashed_Sets
+   package Node_Sets is new A95_Containers.Hashed_Sets
      (Element_Type        => Node_Id,
       Hash                => A95_Ids.Hash,
       Equivalent_Elements => "=");
 
-   package Str_Str_Maps is new Ada.Containers.Indefinite_Hashed_Maps
-     (Key_Type        => String,
-      Element_Type    => Unbounded_String,
-      Hash            => Ada.Strings.Hash,
-      Equivalent_Keys => "=");
+   package Str_Str_Maps is new A95_Containers.String_Maps
+     (Element_Type    => Unbounded_String);
 
-   type Context is limited record
+   type Context_Rec is limited record
       E             : Pir_Emit.Emitter;
-      Sem           : access A95_Sem.Sem_Context := null;
+      Sem           : A95_Sem.Sem_Context := null;
       Enable_Checks : Boolean := True;
       Emit_Main     : Boolean := True;
       Target_Triple : Unbounded_String;
@@ -322,6 +318,8 @@ package A95_CG_State is
       Copy_Outs      : Copy_Out_Vecs.Vector;
    end record;
 
+   type Context is access Context_Rec;
+
    type Subp_State_Snapshot is record
       Cur_Subp_Node  : Node_Id := Nil_Node_Id;
       Cur_Ret_Type   : Node_Id := Nil_Node_Id;
@@ -346,48 +344,64 @@ package A95_CG_State is
 
    procedure Init_Context
      (Ctx           : in out Context;
-      Sem           : access A95_Sem.Sem_Context;
+      Sem           : A95_Sem.Sem_Context;
       Target_Triple : String;
       Enable_Checks : Boolean;
       Emit_Main     : Boolean;
       Ptr_Bytes     : Positive := 8);
 
    function Save_Subp_State (Ctx : Context) return Subp_State_Snapshot;
-   procedure Reset_Subp_State (Ctx : in out Context);
-   procedure Restore_Subp_State (Ctx : in out Context; Snap : Subp_State_Snapshot);
+   procedure Reset_Subp_State (Ctx : Context);
+   procedure Restore_Subp_State (Ctx : Context; Snap : Subp_State_Snapshot);
 
    -- Type layout & PIR type emission
-   function Get_Type_Info (Ctx : in out Context; T : Node_Id) return Type_Info;
-   function Type_Needs_Deep_Copy (Ctx : in out Context; T : Node_Id) return Boolean;
-   function Get_Arr_Desc_Type (Ctx : in out Context; NDims : Natural) return String;
+   function Get_Type_Info (Ctx : Context; T : Node_Id) return Type_Info;
+   function Type_Needs_Deep_Copy (Ctx : Context; T : Node_Id) return Boolean;
+   function Get_Arr_Desc_Type (Ctx : Context; NDims : Natural) return String;
    function Elem_Storage_Size (TI : Type_Info) return Natural;
    function Elem_Storage_Align (TI : Type_Info) return Natural;
-   function Elem_Storage_Pir_Type (Ctx : in out Context; TI : Type_Info) return String;
+   function Elem_Storage_Pir_Type (Ctx : Context; TI : Type_Info) return String;
 
    -- Shared AST, type, discriminant & storage-pool helpers
    function Strip_At (S : String) return String;
    function Sanitize_Ident (S : String) return String;
    function Sanitize_Unit_Name (S : String) return String;
    function Safe_Align (A : Natural) return Positive;
+   function Sel_Node (Cond : Boolean; T, F : Node_Id) return Node_Id;
+   function Sel_Slice (Cond : Boolean; T, F : List_Slice) return List_Slice;
+   function Safe_C1 (N : Node_Id) return Node_Id;
+   function Safe_C2 (N : Node_Id) return Node_Id;
+   function Safe_Decl_Of_Def (Def : Node_Id) return Node_Id;
+   function Safe_Full_Base (T : Node_Id) return Node_Id;
+   function Opt_Pir_Type (U : Unbounded_String; Fallback : String) return String;
+   procedure Find_Registered_Var
+     (Ctx   : Context;
+      Def   : Node_Id;
+      Decl  : Node_Id;
+      V     : out Var_Info;
+      Found : out Boolean);
    function Resolve_Type_Mark (Mark : Node_Id) return Node_Id;
    function Has_Defaulted_Discriminants (T : Node_Id) return Boolean;
    function Is_Unconstrained_With_Derived (T : Node_Id) return Boolean;
-   function Type_Has_Tasks (Ctx : in out Context; T : Node_Id) return Boolean;
+   function Type_Has_Tasks (Ctx : Context; T : Node_Id) return Boolean;
    function Type_Has_Controlled_Parts
-     (Ctx   : in out Context;
+     (Ctx   : Context;
       T     : Node_Id;
       Depth : Natural := 0) return Boolean;
    function Is_Return_By_Ref_Type
-     (Ctx   : in out Context;
+     (Ctx   : Context;
       T     : Node_Id;
       Depth : Natural := 0) return Boolean;
    function Get_Fixed_Small_UR (Ctx : Context; T : Node_Id) return A95_Univ.Univ_Real;
    function Get_Fixed_Small_F64 (Ctx : Context; T : Node_Id) return IEEE_Float_64;
    function Get_Fixed_Inv_Small_F64 (Ctx : Context; T : Node_Id) return IEEE_Float_64;
-   function Is_Unbounded_String_Type (T : Node_Id; Is_Wide : out Boolean) return Boolean;
+   procedure Is_Unbounded_String_Type
+     (T       : Node_Id;
+      Found   : out Boolean;
+      Is_Wide : out Boolean);
    function Find_Storage_Pool_Expr (Acc_T : Node_Id) return Node_Id;
    function Find_Pool_Subp
-     (Ctx           : in out Context;
+     (Ctx           : Context;
       Pool_T        : Node_Id;
       Subp_Name_Low : String) return Node_Id;
    procedure Collect_Record_Discs
@@ -402,24 +416,24 @@ package A95_CG_State is
    -- Tagged type descriptors & vtables
    function Tag_Stream_Thunk_Sym (Ctx : Context; Spec_T : Node_Id; Kind : String) return String;
    function Tag_Ctrl_Thunk_Sym (Ctx : Context; Spec_T : Node_Id; Kind : String) return String;
-   function Ensure_Tag_Descriptor (Ctx : in out Context; Type_Decl : Node_Id) return String;
-   function Ensure_Latin1_To_Basic_Table (Ctx : in out Context) return String;
+   function Ensure_Tag_Descriptor (Ctx : Context; Type_Decl : Node_Id) return String;
+   function Ensure_Latin1_To_Basic_Table (Ctx : Context) return String;
 
    -- Symbol mangling & externs
    function Mangle_Name (Ctx : Context; Def_Or_Decl : Node_Id; Prefix : String := "ada") return String;
    function Global_Var_Sym (Ctx : Context; Def_Or_Decl : Node_Id) return String;
-   function Get_Exc_Tag (Ctx : in out Context; Exc_Decl : Node_Id) return String;
-   function Constraint_Error_Tag (Ctx : in out Context) return String;
-   function Program_Error_Tag (Ctx : in out Context) return String;
-   function Storage_Error_Tag (Ctx : in out Context) return String;
-   function Tasking_Error_Tag (Ctx : in out Context) return String;
-   function Intern_C_String (Ctx : in out Context; S : String) return String;
+   function Get_Exc_Tag (Ctx : Context; Exc_Decl : Node_Id) return String;
+   function Constraint_Error_Tag (Ctx : Context) return String;
+   function Program_Error_Tag (Ctx : Context) return String;
+   function Storage_Error_Tag (Ctx : Context) return String;
+   function Tasking_Error_Tag (Ctx : Context) return String;
+   function Intern_C_String (Ctx : Context; S : String) return String;
 
-   procedure Ensure_Runtime_Externs (Ctx : in out Context);
-   function Resolve_Or_Register_Subp (Ctx : in out Context; Subp_Decl : Node_Id) return Subp_Info;
-   procedure Ensure_Extern_Subp (Ctx : in out Context; Info : Subp_Info);
+   procedure Ensure_Runtime_Externs (Ctx : Context);
+   function Resolve_Or_Register_Subp (Ctx : Context; Subp_Decl : Node_Id) return Subp_Info;
+   procedure Ensure_Extern_Subp (Ctx : Context; Info : Subp_Info);
    function Build_Param_Sig
-     (Ctx        : in out Context;
+     (Ctx        : Context;
       Decl_Node  : Node_Id;
       Needs_SL   : Boolean;
       Ret_Comp   : Boolean;
@@ -428,53 +442,56 @@ package A95_CG_State is
       Is_C_ABI   : Boolean := False) return String;
 
    -- Calls, exceptions, and static links
-   procedure Emit_Raise_Tag (Ctx : in out Context; Tag_Sym : String; Msg_Ptr : String := "0"; Msg_Len : String := "0");
-   procedure Emit_Raise_Occurrence (Ctx : in out Context; Occ_Reg : String);
+   procedure Emit_Raise_Tag (Ctx : Context; Tag_Sym : String; Msg_Ptr : String := "0"; Msg_Len : String := "0");
+   procedure Emit_Raise_Occurrence (Ctx : Context; Occ_Reg : String);
    procedure Emit_Call_Or_Invoke
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       Func_Sym : String;
       Args_Str : String;
       Ret_Type : String;
       Res_Reg  : out Unbounded_String;
       Nounwind : Boolean := False);
    procedure Emit_Call_Or_Invoke
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       Func_Sym : String;
       Args_Str : String;
       Nounwind : Boolean := False);
    procedure Emit_Indirect_Call_Or_Invoke
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       Sig_Sym  : String;
       Fn_Ptr   : String;
       Args_Str : String;
       Ret_Type : String;
       Res_Reg  : out Unbounded_String);
 
-   function Emit_Static_Link_To (Ctx : in out Context; Target_Subp : Node_Id) return String;
+   function Emit_Static_Link_To (Ctx : Context; Target_Subp : Node_Id) return String;
    procedure Emit_Guarded_Memset_Zero
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       Dst_Ptr  : String;
       Byte_Len : String;
       Align    : Positive := 1);
    procedure Emit_Guarded_Memcpy
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       Dst_Ptr  : String;
       Src_Ptr  : String;
       Byte_Len : String;
       Align    : Positive := 1);
 
-   function Emit_Var_Addr (Ctx : in out Context; V : Var_Info) return String;
-   function Emit_Elem_Ptr (Ctx : in out Context; ETI : Type_Info; Base_Ptr : String; Idx_64 : String) return String;
+   function Emit_Var_Addr (Ctx : Context; V : Var_Info) return String;
+   function Emit_Elem_Ptr (Ctx : Context; ETI : Type_Info; Base_Ptr : String; Idx_64 : String) return String;
    procedure Store_In_Capture_Frame
-     (Ctx       : in out Context;
+     (Ctx       : Context;
       Def_Node  : Node_Id;
       Decl_Node : Node_Id;
       VI        : in out Var_Info);
 
    -- Unified LIFO cleanup stack
    function Cleanup_Depth (Ctx : Context) return Natural;
-   procedure Push_Cleanup (Ctx : in out Context; Kind : Cleanup_Kind; Reg : String);
-   procedure Pop_Cleanup (Ctx : in out Context; Expected : Cleanup_Kind);
-   procedure Emit_Unwind_To (Ctx : in out Context; Target_Depth : Natural);
+   procedure Push_Cleanup (Ctx : Context; Kind : Cleanup_Kind; Reg : String);
+   procedure Pop_Cleanup (Ctx : Context; Expected : Cleanup_Kind);
+   procedure Emit_Unwind_To
+     (Ctx          : Context;
+      Target_Depth : Natural;
+      Skip_SS      : Boolean := False);
 
 end A95_CG_State;

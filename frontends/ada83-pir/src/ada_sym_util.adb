@@ -1,27 +1,27 @@
 -- Copyright (c) 2026 Ummon Karpe
 -- SPDX-License-Identifier: BSD-3-Clause
 
-with Ada.Characters.Handling;
-with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
+with A83_Strings; use A83_Strings;
 
 package body Ada_Sym_Util is
 
-   use Interfaces;
+   use A83_Bits;
 
-   function FNV1a_32 (S : String) return Interfaces.Unsigned_32 is
+   function FNV1a_32 (S : String) return A83_Bits.Unsigned_32 is
       H : Unsigned_32 := 16#811C_9DC5#;
    begin
-      for C of S loop
-         H := (H xor Unsigned_32 (Character'Pos (C))) * 16#0100_0193#;
+      for I in S'Range loop
+         H := U32_Mod (U32_Xor (H, Unsigned_32 (Character'Pos (S (I)))) * 16#0100_0193#);
       end loop;
       return H;
    end FNV1a_32;
 
-   function FNV1a_64 (S : String) return Interfaces.Unsigned_64 is
-      H : Unsigned_64 := 16#CBF2_9CE4_8422_2325#;
+   function FNV1a_64 (S : String) return A83_Bits.Unsigned_64 is
+      H     : Unsigned_64 := U64_From_Halves (16#CBF2_9CE4#, 16#8422_2325#);
+      Prime : constant Unsigned_64 := U64_From_Halves (16#0000_0100#, 16#0000_01B3#);
    begin
-      for C of S loop
-         H := (H xor Unsigned_64 (Character'Pos (C))) * 16#0000_0100_0000_01B3#;
+      for I in S'Range loop
+         H := Bit_Xor (H, To_U64 (Long_Integer (Character'Pos (S (I))))) * Prime;
       end loop;
       return H;
    end FNV1a_64;
@@ -37,7 +37,7 @@ package body Ada_Sym_Util is
          Tmp  : Unsigned_64 := FNV1a_64 (Full);
       begin
          for K in reverse 1 .. 16 loop
-            HStr (K) := Hex (Natural (Tmp and 15) + 1);
+            HStr (K) := Hex (Natural (Tmp.Lo mod 16) + 1);
             Tmp := Shift_Right (Tmp, 4);
          end loop;
          return Full (Full'First .. Full'First + 47) & "_h" & HStr & Suffix;
@@ -48,8 +48,9 @@ package body Ada_Sym_Util is
    -- Uses triple-underscore `___op_*` for all 19 Ada operator symbols (impossible in any legal Ada
    -- identifier per LRM 2.3(3)) so operators never collide with user identifiers like `Op_Plus`!
    function Sanitize_Ada_Ident (S : String) return String is
-      L : constant String := Ada.Characters.Handling.To_Lower (S);
+      L : constant String := A83_Strings.To_Lower (S);
       R : Unbounded_String;
+      C : Character;
    begin
       if L = """+""" then return "___op_plus";
       elsif L = """-""" then return "___op_minus";
@@ -71,8 +72,9 @@ package body Ada_Sym_Util is
       elsif L = """not""" then return "___op_not";
       elsif L = """abs""" then return "___op_abs";
       end if;
-      for C of L loop
-         if C in 'a' .. 'z' | '0' .. '9' | '_' then
+      for I in L'Range loop
+         C := L (I);
+         if (C in 'a' .. 'z' or else C in '0' .. '9' or else C = '_') then
             Append (R, C);
          elsif C = '+' then Append (R, "___op_plus");
          elsif C = '-' then Append (R, "___op_minus");

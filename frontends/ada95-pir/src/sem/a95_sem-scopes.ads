@@ -7,36 +7,36 @@
 package A95_Sem.Scopes is
 
    procedure Push_Scope
-     (S         : in out Sem_Context;
+     (S         : Sem_Context;
       Kind      : Scope_Kind;
       Owner     : Node_Id := Nil_Node_Id;
       Bump_Acc  : Boolean := False);
 
-   procedure Pop_Scope (S : in out Sem_Context);
+   procedure Pop_Scope (S : Sem_Context);
 
    -- Register a defining name in the current scope (checks homograph legality RM 8.3)
    procedure Enter_Decl
-     (S            : in out Sem_Context;
+     (S            : Sem_Context;
       Def_Name     : Node_Id;
       Allow_Over   : Boolean := False;
       Check_Homo   : Boolean := True);
 
    -- Record symbol tables on an owning package/record/task/protected node
    procedure Save_Owner_Syms
-     (S          : in out Sem_Context;
+     (S          : Sem_Context;
       Owner      : Node_Id;
       Is_Private : Boolean := False;
       Is_All     : Boolean := False);
 
    procedure Add_Owner_Sym
-     (S          : in out Sem_Context;
+     (S          : Sem_Context;
       Owner      : Node_Id;
       Def_Name   : Node_Id;
       Is_Private : Boolean := False);
 
    -- Copy owner symbol maps from Src_Owner to Dst_Owner (for renamings / derived records / instances)
    procedure Copy_Owner_Syms
-     (S         : in out Sem_Context;
+     (S         : Sem_Context;
       Src_Owner : Node_Id;
       Dst_Owner : Node_Id;
       Copy_Priv : Boolean := False);
@@ -51,13 +51,13 @@ package A95_Sem.Scopes is
 
    -- Re-open an existing package/record/task/protected scope (e.g. for package body or child unit)
    procedure Open_Owner_Symbols
-     (S            : in out Sem_Context;
+     (S            : Sem_Context;
       Owner        : Node_Id;
       Include_Priv : Boolean := False);
 
    -- Use clauses (RM 8.4)
-   procedure Add_Use_Package (S : in out Sem_Context; Pkg_Decl : Node_Id);
-   procedure Add_Use_Type    (S : in out Sem_Context; Type_Decl : Node_Id);
+   procedure Add_Use_Package (S : Sem_Context; Pkg_Decl : Node_Id);
+   procedure Add_Use_Type    (S : Sem_Context; Type_Decl : Node_Id);
 
    -- Lookup directly visible declarations matching Name (may return overloaded set!)
    function Lookup_Direct

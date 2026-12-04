@@ -4,7 +4,6 @@
 -- ada95c — Ada 95 (ISO/IEC 8652:1995) to PIR v1.0.0 compiler CLI.
 
 with Ada.Command_Line;
-with Ada.Containers.Vectors;
 with Ada.Exceptions;
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
 with Ada.Text_IO;
@@ -23,7 +22,7 @@ with Pir_Emit;
 
 procedure Ada95c is
 
-   package Str_Vecs is new Ada.Containers.Vectors (Positive, Unbounded_String);
+   package Str_Vecs renames Asis.Store.Str_Vecs;
 
    Target_Triple : Unbounded_String := To_Unbounded_String ("aarch64-apple-darwin");
    Ptr_Bytes_Str : Unbounded_String := To_Unbounded_String ("8");
@@ -49,21 +48,24 @@ procedure Ada95c is
          "[-o <path>] <source.ada ...>");
    end Print_Usage;
 
-   function Match_Opt
+   procedure Match_Opt
      (Arg         : String;
       Opt_Name    : String;
       Out_Val     : in out Unbounded_String;
-      Allow_Empty : Boolean := True) return Boolean
+      Matched     : out Boolean;
+      Allow_Empty : Boolean := True)
    is
       Eq_Prefix : constant String := Opt_Name & "=";
       Raw_Val   : Unbounded_String;
       Err_Opt   : Unbounded_String;
    begin
+      Matched := False;
       if Arg = Opt_Name then
          if I + 1 > Ada.Command_Line.Argument_Count then
             Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada95c: missing value for " & Opt_Name);
-            Failed := True;
-            return True;
+            Failed  := True;
+            Matched := True;
+            return;
          end if;
          I := I + 1;
          Raw_Val := To_Unbounded_String (Ada.Command_Line.Argument (I));
@@ -74,21 +76,23 @@ procedure Ada95c is
          Raw_Val := To_Unbounded_String (Arg (Arg'First + Eq_Prefix'Length .. Arg'Last));
          Err_Opt := To_Unbounded_String (Eq_Prefix);
       else
-         return False;
+         return;
       end if;
       if not Allow_Empty and then Length (Raw_Val) = 0 then
          Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada95c: empty value for " & To_String (Err_Opt));
-         Failed := True;
-         return True;
+         Failed  := True;
+         Matched := True;
+         return;
       end if;
       Out_Val := Raw_Val;
-      return True;
+      Matched := True;
    end Match_Opt;
 
 begin
    while I <= Ada.Command_Line.Argument_Count loop
       declare
-         Arg : constant String := Ada.Command_Line.Argument (I);
+         Arg     : constant String := Ada.Command_Line.Argument (I);
+         Matched : Boolean := False;
       begin
          if Arg = "-h" or else Arg = "--help" then
             Print_Usage;
@@ -106,23 +110,36 @@ begin
             Check_Only := True;
          elsif Arg = "--dump-asis" then
             Dump_Asis := True;
-         elsif Match_Opt (Arg, "--target", Target_Triple, Allow_Empty => False)
-           or else Match_Opt (Arg, "--ptr-bytes", Ptr_Bytes_Str, Allow_Empty => False)
-           or else Match_Opt (Arg, "--lib", Lib_Dir, Allow_Empty => False)
-           or else Match_Opt (Arg, "--rtl", Rtl_Dir)
-           or else Match_Opt (Arg, "--record-obj", Record_Obj)
-           or else Match_Opt (Arg, "-o", Output_Path, Allow_Empty => False)
-         then
-            if Failed then
+         else
+            Match_Opt (Arg, "--target", Target_Triple, Matched, Allow_Empty => False);
+            if not Matched then
+               Match_Opt (Arg, "--ptr-bytes", Ptr_Bytes_Str, Matched, Allow_Empty => False);
+            end if;
+            if not Matched then
+               Match_Opt (Arg, "--lib", Lib_Dir, Matched, Allow_Empty => False);
+            end if;
+            if not Matched then
+               Match_Opt (Arg, "--rtl", Rtl_Dir, Matched);
+            end if;
+            if not Matched then
+               Match_Opt (Arg, "--record-obj", Record_Obj, Matched);
+            end if;
+            if not Matched then
+               Match_Opt (Arg, "-o", Output_Path, Matched, Allow_Empty => False);
+            end if;
+
+            if Matched then
+               if Failed then
+                  Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
+                  return;
+               end if;
+            elsif Arg'Length > 0 and then Arg (Arg'First) = '-' then
+               Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada95c: unknown option: " & Arg);
                Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
                return;
+            else
+               Str_Vecs.Append (Sources, To_Unbounded_String (Arg));
             end if;
-         elsif Arg'Length > 0 and then Arg (Arg'First) = '-' then
-            Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada95c: unknown option: " & Arg);
-            Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
-            return;
-         else
-            Sources.Append (To_Unbounded_String (Arg));
          end if;
       end;
       I := I + 1;
@@ -140,7 +157,7 @@ begin
       return;
    end if;
 
-   if Sources.Is_Empty then
+   if Str_Vecs.Is_Empty (Sources) then
       Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada95c: no input source files");
       Print_Usage;
       Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
@@ -154,7 +171,7 @@ begin
       Ctx_Id    : Context_Id;
       Diags     : aliased A95_Diag.Diag_Bag;
       All_Units : Asis.Store.Unit_Vecs.Vector;
-      Sem       : aliased A95_Sem.Sem_Context;
+      Sem       : A95_Sem.Sem_Context;
       CG        : A95_CG_State.Context;
 
       procedure Cleanup_Asis is
@@ -179,8 +196,9 @@ begin
       Asis.Store.Set_Context_Lib_Dir (Ctx_Id, To_String (Lib_Dir));
 
       -- Parse all source files
-      for Src of Sources loop
+      for SI in 1 .. Natural (Str_Vecs.Length (Sources)) loop
          declare
+            Src        : constant Unbounded_String := Str_Vecs.Element (Sources, SI);
             File_Units : Asis.Store.Unit_Vecs.Vector;
          begin
             A95_Parser.Parse_File
@@ -189,8 +207,9 @@ begin
                Origin      => Asis.An_Application_Unit,
                Units       => File_Units,
                Diags       => Diags);
-            for U of File_Units loop
-               All_Units.Append (U);
+            for UI in 1 .. Natural (Asis.Store.Unit_Vecs.Length (File_Units)) loop
+               Asis.Store.Unit_Vecs.Append
+                 (All_Units, Asis.Store.Unit_Vecs.Element (File_Units, UI));
             end loop;
          end;
       end loop;
@@ -223,8 +242,9 @@ begin
       end if;
 
       if Dump_Asis then
-         for U of All_Units loop
-            Asis.Store.Dump_Tree (Asis.Store.Get_Unit (U).Unit_Decl);
+         for UI in 1 .. Natural (Asis.Store.Unit_Vecs.Length (All_Units)) loop
+            Asis.Store.Dump_Tree
+              (Asis.Store.Get_Unit (Asis.Store.Unit_Vecs.Element (All_Units, UI)).Unit_Decl);
          end loop;
       end if;
 
@@ -237,21 +257,24 @@ begin
       -- PIR Code Generation
       A95_CG_State.Init_Context
         (Ctx           => CG,
-         Sem           => Sem'Unchecked_Access,
+         Sem           => Sem,
          Target_Triple => To_String (Target_Triple),
          Enable_Checks => Enable_Checks,
          Emit_Main     => Emit_Main,
          Ptr_Bytes     => Ptr_Bytes);
 
-      for U of All_Units loop
-         A95_CG_Stmt.Emit_Unit (CG, U);
+      for UI in 1 .. Natural (Asis.Store.Unit_Vecs.Length (All_Units)) loop
+         A95_CG_Stmt.Emit_Unit (CG, Asis.Store.Unit_Vecs.Element (All_Units, UI));
       end loop;
 
       Pir_Emit.Write_Module (CG.E, To_String (Output_Path));
 
       if Length (Record_Obj) > 0 then
-         for U of All_Units loop
-            A95_Lib.Record_Unit (U, To_String (Record_Obj), To_String (Lib_Dir));
+         for UI in 1 .. Natural (Asis.Store.Unit_Vecs.Length (All_Units)) loop
+            A95_Lib.Record_Unit
+              (Asis.Store.Unit_Vecs.Element (All_Units, UI),
+               To_String (Record_Obj),
+               To_String (Lib_Dir));
          end loop;
       end if;
 

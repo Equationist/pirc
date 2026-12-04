@@ -102,8 +102,9 @@ package body Asis.Ada_Environments is
       is
          Target_Name : constant String := Asis.Store.To_Lower (To_String (Rec.Full_Name));
       begin
-         for U of Vec loop
+         for I in 1 .. Natural (Asis.Store.Unit_Vecs.Length (Vec)) loop
             declare
+               U    : constant Unit_Id := Asis.Store.Unit_Vecs.Element (Vec, I);
                Cand : constant Asis.Store.Unit_Rec := Asis.Store.Get_Unit (U);
             begin
                if Cand.Exists
@@ -118,8 +119,9 @@ package body Asis.Ada_Environments is
          return False;
       end Has_Unit;
    begin
-      for U of L_Units loop
+      for I in 1 .. Natural (Asis.Store.Unit_Vecs.Length (L_Units)) loop
          declare
+            U   : constant Unit_Id := Asis.Store.Unit_Vecs.Element (L_Units, I);
             Rec : constant Asis.Store.Unit_Rec := Asis.Store.Get_Unit (U);
          begin
             if Rec.Exists and then Rec.Kind /= A_Configuration_Compilation then
@@ -130,8 +132,9 @@ package body Asis.Ada_Environments is
          end;
       end loop;
 
-      for U of R_Units loop
+      for I in 1 .. Natural (Asis.Store.Unit_Vecs.Length (R_Units)) loop
          declare
+            U   : constant Unit_Id := Asis.Store.Unit_Vecs.Element (R_Units, I);
             Rec : constant Asis.Store.Unit_Rec := Asis.Store.Get_Unit (U);
          begin
             if Rec.Exists and then Rec.Kind /= A_Configuration_Compilation then

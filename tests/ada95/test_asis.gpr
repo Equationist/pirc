@@ -5,6 +5,7 @@ project Test_Asis is
 
    for Source_Dirs use
      (".",
+      "../../frontends/ada95-pir/src/support",
       "../../frontends/ada95-pir/src/asis",
       "../../frontends/ada95-pir/src/frontend",
       "../../frontends/ada95-pir/src/sem",
@@ -15,7 +16,7 @@ project Test_Asis is
    for Main use ("test_asis.adb");
 
    package Compiler is
-      for Default_Switches ("Ada") use ("-O1", "-gnat2012", "-g");
+      for Default_Switches ("Ada") use ("-O1", "-gnat95", "-g");
    end Compiler;
 
    package Binder is

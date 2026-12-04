@@ -3,7 +3,7 @@
 --
 -- Structured diagnostics for the Ada 95 frontend (lexer, parser, checker).
 
-with Ada.Containers.Vectors;
+with A95_Containers.Vectors;
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
 with A95_Ids; use A95_Ids;
 
@@ -18,13 +18,15 @@ package A95_Diag is
       Msg      : Unbounded_String;
    end record;
 
-   package Diag_Vecs is new Ada.Containers.Vectors (Positive, Diagnostic);
+   package Diag_Vecs is new A95_Containers.Vectors (Positive, Diagnostic);
 
    type Diag_Bag is record
       Items         : Diag_Vecs.Vector;
       Error_Count   : Natural := 0;
       Warning_Count : Natural := 0;
    end record;
+
+   type Diag_Bag_Access is access all Diag_Bag;
 
    procedure Error
      (Bag  : in out Diag_Bag;

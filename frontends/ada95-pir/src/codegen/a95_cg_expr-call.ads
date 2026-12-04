@@ -10,12 +10,12 @@ with Asis.Store;
 package A95_CG_Expr.Call is
 
    function Emit_Subp_Call
-     (Ctx       : in out Context;
+     (Ctx       : Context;
       Call_Node : Node_Id;
       Is_Func   : Boolean) return Expr_Val;
 
    -- Generate or retrieve a uniform fat-pointer wrapper thunk for P'Access
-   function Ensure_Subp_Thunk (Ctx : in out Context; Subp_Decl : Node_Id) return String;
+   function Ensure_Subp_Thunk (Ctx : Context; Subp_Decl : Node_Id) return String;
 
    -- Peel outer parentheses and A_Type_Conversion nodes from an out / in out actual,
    -- recording each intermediate conversion target type from outermost to innermost.
@@ -25,12 +25,12 @@ package A95_CG_Expr.Call is
       Conv_Types : out Asis.Store.Node_Vecs.Vector);
 
    function Emit_Load_Scalar_From_LValue
-     (Ctx : in out Context;
+     (Ctx : Context;
       LV  : Expr_Val;
       LTI : Type_Info) return String;
 
    procedure Emit_Store_Scalar_To_LValue
-     (Ctx           : in out Context;
+     (Ctx           : Context;
       Dst_Addr      : String;
       Dst_Pir       : String;
       Dst_Aln       : Natural;

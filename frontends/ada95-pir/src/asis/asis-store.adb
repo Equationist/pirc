@@ -4,11 +4,9 @@
 -- Unified arena-allocated AST, semantic model, source text, and compilation
 -- unit store backing ISO/IEC 15291:1999 (ASIS 2.0) and ada95-pir.
 
-with Ada.Characters.Conversions;
 with Ada.Characters.Handling;
-with Ada.Containers.Indefinite_Hashed_Maps;
+with A95_Containers.String_Maps;
 with Ada.Strings.Fixed;
-with Ada.Strings.Hash;
 with Ada.Text_IO;
 with Asis.Errors;
 with Asis.Exceptions;
@@ -20,15 +18,12 @@ package body Asis.Store is
    -- Backing Arenas
    -- =========================================================================
 
-   package Context_Vecs is new Ada.Containers.Vectors (Positive, Context_Rec);
-   package Unit_Rec_Vecs is new Ada.Containers.Vectors (Positive, Unit_Rec);
-   package Node_Rec_Vecs is new Ada.Containers.Vectors (Positive, Node_Rec);
+   package Context_Vecs is new A95_Containers.Vectors (Positive, Context_Rec);
+   package Unit_Rec_Vecs is new A95_Containers.Vectors (Positive, Unit_Rec);
+   package Node_Rec_Vecs is new A95_Containers.Vectors (Positive, Node_Rec);
 
-   package Name_Maps is new Ada.Containers.Indefinite_Hashed_Maps
-     (Key_Type        => String,
-      Element_Type    => Name_Id,
-      Hash            => Ada.Strings.Hash,
-      Equivalent_Keys => "=");
+   package Name_Maps is new A95_Containers.String_Maps
+     (Element_Type    => Name_Id);
 
    Initialized_Flag : Boolean := False;
 
@@ -74,7 +69,7 @@ package body Asis.Store is
       Parameters : String := "";
       Lib_Dir    : String := "") return Context_Id
    is
-      New_Id : constant Context_Id := Context_Id (Natural (Contexts.Length) + 1);
+      New_Id : constant Context_Id := Context_Id (Natural (Context_Vecs.Length (Contexts)) + 1);
       Rec    : Context_Rec;
    begin
       Rec.Id         := New_Id;
@@ -83,7 +78,7 @@ package body Asis.Store is
       Rec.Lib_Dir    := To_Unbounded_String (Lib_Dir);
       Rec.Is_Assoc   := True;
       Rec.Is_Open    := False;
-      Contexts.Append (Rec);
+      Context_Vecs.Append (Contexts, Rec);
       return New_Id;
    end Alloc_Context;
 
@@ -94,19 +89,19 @@ package body Asis.Store is
    is
    begin
       if Ctx.Id = Nil_Context_Id
-        or else Natural (Ctx.Id) > Natural (Contexts.Length)
+        or else Natural (Ctx.Id) > Natural (Context_Vecs.Length (Contexts))
       then
          Ctx.Id := Alloc_Context (Name => Name, Parameters => Parameters);
       else
          declare
             Idx : constant Positive := Positive (Ctx.Id);
-            Rec : Context_Rec := Contexts.Element (Idx);
+            Rec : Context_Rec := Context_Vecs.Element (Contexts, Idx);
          begin
             Rec.Name       := To_Unbounded_String (Name);
             Rec.Parameters := To_Unbounded_String (Parameters);
             Rec.Is_Assoc   := True;
             Rec.Is_Open    := False;
-            Contexts.Replace_Element (Idx, Rec);
+            Context_Vecs.Replace_Element (Contexts, Idx, Rec);
          end;
       end if;
    end Associate_Context;
@@ -116,10 +111,10 @@ package body Asis.Store is
       if Context_Exists (Ctx.Id) then
          declare
             Idx : constant Positive := Positive (Ctx.Id);
-            Rec : Context_Rec := Contexts.Element (Idx);
+            Rec : Context_Rec := Context_Vecs.Element (Contexts, Idx);
          begin
             Rec.Is_Open := True;
-            Contexts.Replace_Element (Idx, Rec);
+            Context_Vecs.Replace_Element (Contexts, Idx, Rec);
          end;
       end if;
    end Open_Context;
@@ -129,10 +124,10 @@ package body Asis.Store is
       if Context_Exists (Ctx.Id) then
          declare
             Idx : constant Positive := Positive (Ctx.Id);
-            Rec : Context_Rec := Contexts.Element (Idx);
+            Rec : Context_Rec := Context_Vecs.Element (Contexts, Idx);
          begin
             Rec.Is_Open := False;
-            Contexts.Replace_Element (Idx, Rec);
+            Context_Vecs.Replace_Element (Contexts, Idx, Rec);
          end;
       end if;
    end Close_Context;
@@ -142,13 +137,13 @@ package body Asis.Store is
       if Context_Exists (Ctx.Id) then
          declare
             Idx : constant Positive := Positive (Ctx.Id);
-            Rec : Context_Rec := Contexts.Element (Idx);
+            Rec : Context_Rec := Context_Vecs.Element (Contexts, Idx);
          begin
             Rec.Is_Assoc   := False;
             Rec.Is_Open    := False;
             Rec.Name       := Null_Unbounded_String;
             Rec.Parameters := Null_Unbounded_String;
-            Contexts.Replace_Element (Idx, Rec);
+            Context_Vecs.Replace_Element (Contexts, Idx, Rec);
          end;
       end if;
       Ctx.Id := Nil_Context_Id;
@@ -162,14 +157,14 @@ package body Asis.Store is
    function Context_Exists (Id : Context_Id) return Boolean is
    begin
       return Id /= Nil_Context_Id
-        and then Natural (Id) <= Natural (Contexts.Length)
-        and then Contexts.Element (Positive (Id)).Is_Assoc;
+        and then Natural (Id) <= Natural (Context_Vecs.Length (Contexts))
+        and then Context_Vecs.Element (Contexts, Positive (Id)).Is_Assoc;
    end Context_Exists;
 
    function Context_Is_Open (Id : Context_Id) return Boolean is
    begin
       return Context_Exists (Id)
-        and then Contexts.Element (Positive (Id)).Is_Open;
+        and then Context_Vecs.Element (Contexts, Positive (Id)).Is_Open;
    end Context_Is_Open;
 
    function Context_Name (Id : Context_Id) return String is
@@ -177,7 +172,7 @@ package body Asis.Store is
       if not Context_Exists (Id) then
          return "";
       end if;
-      return To_String (Contexts.Element (Positive (Id)).Name);
+      return To_String (Context_Vecs.Element (Contexts, Positive (Id)).Name);
    end Context_Name;
 
    function Context_Parameters (Id : Context_Id) return String is
@@ -185,7 +180,7 @@ package body Asis.Store is
       if not Context_Exists (Id) then
          return "";
       end if;
-      return To_String (Contexts.Element (Positive (Id)).Parameters);
+      return To_String (Context_Vecs.Element (Contexts, Positive (Id)).Parameters);
    end Context_Parameters;
 
    function Context_Lib_Dir (Id : Context_Id) return String is
@@ -193,7 +188,7 @@ package body Asis.Store is
       if not Context_Exists (Id) then
          return "";
       end if;
-      return To_String (Contexts.Element (Positive (Id)).Lib_Dir);
+      return To_String (Context_Vecs.Element (Contexts, Positive (Id)).Lib_Dir);
    end Context_Lib_Dir;
 
    procedure Set_Context_Lib_Dir (Id : Context_Id; Dir : String) is
@@ -201,10 +196,10 @@ package body Asis.Store is
       if Context_Exists (Id) then
          declare
             Idx : constant Positive := Positive (Id);
-            Rec : Context_Rec := Contexts.Element (Idx);
+            Rec : Context_Rec := Context_Vecs.Element (Contexts, Idx);
          begin
             Rec.Lib_Dir := To_Unbounded_String (Dir);
-            Contexts.Replace_Element (Idx, Rec);
+            Context_Vecs.Replace_Element (Contexts, Idx, Rec);
          end;
       end if;
    end Set_Context_Lib_Dir;
@@ -214,7 +209,7 @@ package body Asis.Store is
       if not Context_Exists (Id) then
          return Unit_Vecs.Empty_Vector;
       end if;
-      return Contexts.Element (Positive (Id)).Units;
+      return Context_Vecs.Element (Contexts, Positive (Id)).Units;
    end Context_Units;
 
    -- =========================================================================
@@ -222,17 +217,17 @@ package body Asis.Store is
    -- =========================================================================
 
    function Intern (S : String) return Name_Id is
-      Pos : constant Name_Maps.Cursor := Name_Index.Find (S);
+      Pos : constant Name_Maps.Cursor := Name_Maps.Find (Name_Index, S);
    begin
       if Name_Maps.Has_Element (Pos) then
          return Name_Maps.Element (Pos);
       end if;
 
-      Names.Append (To_Unbounded_String (S));
+      Str_Vecs.Append (Names, To_Unbounded_String (S));
       declare
-         New_Id : constant Name_Id := Name_Id (Natural (Names.Length));
+         New_Id : constant Name_Id := Name_Id (Natural (Str_Vecs.Length (Names)));
       begin
-         Name_Index.Insert (S, New_Id);
+         Name_Maps.Insert (Name_Index, S, New_Id);
          return New_Id;
       end;
    end Intern;
@@ -244,10 +239,10 @@ package body Asis.Store is
 
    function Name_Text (Id : Name_Id) return String is
    begin
-      if Id = Nil_Name_Id or else Natural (Id) > Natural (Names.Length) then
+      if Id = Nil_Name_Id or else Natural (Id) > Natural (Str_Vecs.Length (Names)) then
          return "";
       end if;
-      return To_String (Names.Element (Positive (Id)));
+      return To_String (Str_Vecs.Element (Names, Positive (Id)));
    end Name_Text;
 
    function Name_Wide (Id : Name_Id) return Wide_String is
@@ -256,13 +251,27 @@ package body Asis.Store is
    end Name_Wide;
 
    function To_Wide (S : String) return Wide_String is
+      Res : Wide_String (S'Range);
    begin
-      return Ada.Characters.Conversions.To_Wide_String (S);
+      for I in S'Range loop
+         Res (I) := Wide_Character'Val (Character'Pos (S (I)));
+      end loop;
+      return Res;
    end To_Wide;
 
    function From_Wide (W : Wide_String) return String is
+      Res : String (W'Range);
+      P   : Natural;
    begin
-      return Ada.Characters.Conversions.To_String (W, Substitute => '?');
+      for I in W'Range loop
+         P := Wide_Character'Pos (W (I));
+         if P <= 255 then
+            Res (I) := Character'Val (P);
+         else
+            Res (I) := '?';
+         end if;
+      end loop;
+      return Res;
    end From_Wide;
 
    function To_Lower (S : String) return String is
@@ -299,7 +308,7 @@ package body Asis.Store is
       Origin      : Unit_Origins;
       Source_File : String := "") return Unit_Id
    is
-      New_Id : constant Unit_Id := Unit_Id (Natural (Units.Length) + 1);
+      New_Id : constant Unit_Id := Unit_Id (Natural (Unit_Rec_Vecs.Length (Units)) + 1);
       Rec    : Unit_Rec;
    begin
       Rec.Id          := New_Id;
@@ -318,15 +327,15 @@ package body Asis.Store is
          Rec.Time_Of_Update := Ada.Calendar.Clock;
       end if;
 
-      Units.Append (Rec);
+      Unit_Rec_Vecs.Append (Units, Rec);
 
-      if Ctx /= Nil_Context_Id and then Natural (Ctx) <= Natural (Contexts.Length) then
+      if Ctx /= Nil_Context_Id and then Natural (Ctx) <= Natural (Context_Vecs.Length (Contexts)) then
          declare
             Idx  : constant Positive := Positive (Ctx);
-            CRec : Context_Rec := Contexts.Element (Idx);
+            CRec : Context_Rec := Context_Vecs.Element (Contexts, Idx);
          begin
-            CRec.Units.Append (New_Id);
-            Contexts.Replace_Element (Idx, CRec);
+            Unit_Vecs.Append (CRec.Units, New_Id);
+            Context_Vecs.Replace_Element (Contexts, Idx, CRec);
          end;
       end if;
 
@@ -353,7 +362,7 @@ package body Asis.Store is
 
    function Unit_Valid (U : Unit_Id) return Boolean is
    begin
-      return U /= Nil_Unit_Id and then Natural (U) <= Natural (Units.Length);
+      return U /= Nil_Unit_Id and then Natural (U) <= Natural (Unit_Rec_Vecs.Length (Units));
    end Unit_Valid;
 
    function Get_Unit (U : Unit_Id) return Unit_Rec is
@@ -362,13 +371,13 @@ package body Asis.Store is
       if not Unit_Valid (U) then
          return Empty;
       end if;
-      return Units.Element (Positive (U));
+      return Unit_Rec_Vecs.Element (Units, Positive (U));
    end Get_Unit;
 
    procedure Set_Unit (U : Unit_Id; Rec : Unit_Rec) is
    begin
       if Unit_Valid (U) then
-         Units.Replace_Element (Positive (U), Rec);
+         Unit_Rec_Vecs.Replace_Element (Units, Positive (U), Rec);
       end if;
    end Set_Unit;
 
@@ -377,10 +386,10 @@ package body Asis.Store is
       if Unit_Valid (U) then
          declare
             Idx : constant Positive := Positive (U);
-            Rec : Unit_Rec := Units.Element (Idx);
+            Rec : Unit_Rec := Unit_Rec_Vecs.Element (Units, Idx);
          begin
-            Rec.Source_Lines := Lines;
-            Units.Replace_Element (Idx, Rec);
+            Str_Vecs.Copy_Vector (Rec.Source_Lines, Lines);
+            Unit_Rec_Vecs.Replace_Element (Units, Idx, Rec);
          end;
       end if;
    end Set_Unit_Lines;
@@ -393,10 +402,10 @@ package body Asis.Store is
       declare
          Idx : constant Positive := Positive (U);
       begin
-         if Line_No > Natural (Units.Element (Idx).Source_Lines.Length) then
+         if Line_No > Natural (Str_Vecs.Length (Unit_Rec_Vecs.Element (Units, Idx).Source_Lines)) then
             return "";
          end if;
-         return To_String (Units.Element (Idx).Source_Lines.Element (Line_No));
+         return To_String (Str_Vecs.Element (Unit_Rec_Vecs.Element (Units, Idx).Source_Lines, Line_No));
       end;
    end Get_Unit_Line;
 
@@ -405,7 +414,7 @@ package body Asis.Store is
       if not Unit_Valid (U) then
          return 0;
       end if;
-      return Natural (Units.Element (Positive (U)).Source_Lines.Length);
+      return Natural (Str_Vecs.Length (Unit_Rec_Vecs.Element (Units, Positive (U)).Source_Lines));
    end Unit_Line_Count;
 
    function Find_Unit
@@ -420,48 +429,42 @@ package body Asis.Store is
          return Nil_Unit_Id;
       end if;
 
-      for U of U_List loop
-         if Unit_Valid (U) then
-            declare
-               Rec : constant Unit_Rec := Units.Element (Positive (U));
-            begin
-               if To_Lower (To_String (Rec.Full_Name)) = Target then
-                  if Want_Body then
-                     if Rec.Kind in A_Procedure_Body .. A_Protected_Body_Subunit then
-                        return U;
-                     end if;
-                  else
-                     if Rec.Kind in A_Procedure .. A_Generic_Package_Renaming then
-                        return U;
+      for I in 1 .. Natural (Unit_Vecs.Length (U_List)) loop
+         declare
+            U : constant Unit_Id := Unit_Vecs.Element (U_List, I);
+         begin
+            if Unit_Valid (U) then
+               declare
+                  Rec : constant Unit_Rec := Unit_Rec_Vecs.Element (Units, Positive (U));
+               begin
+                  if To_Lower (To_String (Rec.Full_Name)) = Target then
+                     if Want_Body then
+                        if Rec.Kind in A_Procedure_Body .. A_Protected_Body_Subunit then
+                           return U;
+                        end if;
+                     else
+                        if Rec.Kind in A_Procedure .. A_Generic_Package_Renaming then
+                           return U;
+                        end if;
                      end if;
                   end if;
-               end if;
-            end;
-         end if;
+               end;
+            end if;
+         end;
       end loop;
 
       return Nil_Unit_Id;
    end Find_Unit;
-
-   procedure Append_Unique_Unit (Vec : in out Unit_Vecs.Vector; Item : Unit_Id) is
-   begin
-      for Existing of Vec loop
-         if Existing = Item then
-            return;
-         end if;
-      end loop;
-      Vec.Append (Item);
-   end Append_Unique_Unit;
 
    procedure Add_Unit_Supporter (U : Unit_Id; Sup : Unit_Id) is
    begin
       if Unit_Valid (U) and then Sup /= Nil_Unit_Id and then Sup /= U then
          declare
             Idx : constant Positive := Positive (U);
-            Rec : Unit_Rec := Units.Element (Idx);
+            Rec : Unit_Rec := Unit_Rec_Vecs.Element (Units, Idx);
          begin
-            Append_Unique_Unit (Rec.Supporters, Sup);
-            Units.Replace_Element (Idx, Rec);
+            Unit_Vecs.Append_Unique (Rec.Supporters, Sup);
+            Unit_Rec_Vecs.Replace_Element (Units, Idx, Rec);
          end;
       end if;
    end Add_Unit_Supporter;
@@ -471,10 +474,10 @@ package body Asis.Store is
       if Unit_Valid (Parent) and then Child /= Nil_Unit_Id and then Child /= Parent then
          declare
             Idx : constant Positive := Positive (Parent);
-            Rec : Unit_Rec := Units.Element (Idx);
+            Rec : Unit_Rec := Unit_Rec_Vecs.Element (Units, Idx);
          begin
-            Append_Unique_Unit (Rec.Children, Child);
-            Units.Replace_Element (Idx, Rec);
+            Unit_Vecs.Append_Unique (Rec.Children, Child);
+            Unit_Rec_Vecs.Replace_Element (Units, Idx, Rec);
          end;
       end if;
    end Add_Unit_Child;
@@ -484,10 +487,10 @@ package body Asis.Store is
       if Unit_Valid (Parent) and then Sub /= Nil_Unit_Id and then Sub /= Parent then
          declare
             Idx : constant Positive := Positive (Parent);
-            Rec : Unit_Rec := Units.Element (Idx);
+            Rec : Unit_Rec := Unit_Rec_Vecs.Element (Units, Idx);
          begin
-            Append_Unique_Unit (Rec.Subunits, Sub);
-            Units.Replace_Element (Idx, Rec);
+            Unit_Vecs.Append_Unique (Rec.Subunits, Sub);
+            Unit_Rec_Vecs.Replace_Element (Units, Idx, Rec);
          end;
       end if;
    end Add_Unit_Subunit;
@@ -501,25 +504,25 @@ package body Asis.Store is
       Elem_Kind : Element_Kinds;
       Span      : Source_Span := Nil_Source_Span) return Node_Id
    is
-      New_Id : constant Node_Id := Node_Id (Natural (Nodes.Length) + 1);
+      New_Id : constant Node_Id := Node_Id (Natural (Node_Rec_Vecs.Length (Nodes)) + 1);
       Rec    : Node_Rec;
    begin
       Rec.Id        := New_Id;
       Rec.Unit      := Unit;
       Rec.Elem_Kind := Elem_Kind;
       Rec.Span      := Span;
-      Nodes.Append (Rec);
+      Node_Rec_Vecs.Append (Nodes, Rec);
 
       if Unit_Valid (Unit) then
          declare
             Idx  : constant Positive := Positive (Unit);
-            URec : Unit_Rec := Units.Element (Idx);
+            URec : Unit_Rec := Unit_Rec_Vecs.Element (Units, Idx);
          begin
             if URec.First_Node = Nil_Node_Id then
                URec.First_Node := New_Id;
             end if;
             URec.Last_Node := New_Id;
-            Units.Replace_Element (Idx, URec);
+            Unit_Rec_Vecs.Replace_Element (Units, Idx, URec);
          end;
       end if;
 
@@ -528,12 +531,12 @@ package body Asis.Store is
 
    function Node_Valid (N : Node_Id) return Boolean is
    begin
-      return N /= Nil_Node_Id and then Natural (N) <= Natural (Nodes.Length);
+      return N /= Nil_Node_Id and then Natural (N) <= Natural (Node_Rec_Vecs.Length (Nodes));
    end Node_Valid;
 
    function Node_Count return Natural is
    begin
-      return Natural (Nodes.Length);
+      return Natural (Node_Rec_Vecs.Length (Nodes));
    end Node_Count;
 
    function Get_Node (N : Node_Id) return Node_Rec is
@@ -542,13 +545,13 @@ package body Asis.Store is
       if not Node_Valid (N) then
          return Empty;
       end if;
-      return Nodes.Element (Positive (N));
+      return Node_Rec_Vecs.Element (Nodes, Positive (N));
    end Get_Node;
 
    procedure Set_Node (N : Node_Id; Rec : Node_Rec) is
    begin
       if Node_Valid (N) then
-         Nodes.Replace_Element (Positive (N), Rec);
+         Node_Rec_Vecs.Replace_Element (Nodes, Positive (N), Rec);
       end if;
    end Set_Node;
 
@@ -557,10 +560,10 @@ package body Asis.Store is
       if Node_Valid (Child) then
          declare
             Idx : constant Positive := Positive (Child);
-            Rec : Node_Rec := Nodes.Element (Idx);
+            Rec : Node_Rec := Node_Rec_Vecs.Element (Nodes, Idx);
          begin
             Rec.Parent := Parent;
-            Nodes.Replace_Element (Idx, Rec);
+            Node_Rec_Vecs.Replace_Element (Nodes, Idx, Rec);
          end;
       end if;
    end Set_Parent;
@@ -577,18 +580,22 @@ package body Asis.Store is
       Parent : Node_Id := Nil_Node_Id) return List_Slice
    is
       First : Natural;
-      Len   : constant Natural := Natural (Items.Length);
+      Len   : constant Natural := Natural (Node_Vecs.Length (Items));
    begin
       if Len = 0 then
          return Empty_Slice;
       end if;
 
-      First := Natural (List_Arena.Length) + 1;
-      for Item of Items loop
-         List_Arena.Append (Item);
-         if Parent /= Nil_Node_Id then
-            Set_Parent (Item, Parent);
-         end if;
+      First := Natural (Node_Vecs.Length (List_Arena)) + 1;
+      for I in 1 .. Len loop
+         declare
+            Item : constant Node_Id := Node_Vecs.Element (Items, I);
+         begin
+            Node_Vecs.Append (List_Arena, Item);
+            if Parent /= Nil_Node_Id then
+               Set_Parent (Item, Parent);
+            end if;
+         end;
       end loop;
 
       return (First => First, Length => Len);
@@ -598,9 +605,9 @@ package body Asis.Store is
      (N1     : Node_Id;
       Parent : Node_Id := Nil_Node_Id) return List_Slice
    is
-      First : constant Natural := Natural (List_Arena.Length) + 1;
+      First : constant Natural := Natural (Node_Vecs.Length (List_Arena)) + 1;
    begin
-      List_Arena.Append (N1);
+      Node_Vecs.Append (List_Arena, N1);
       if Parent /= Nil_Node_Id then
          Set_Parent (N1, Parent);
       end if;
@@ -611,10 +618,10 @@ package body Asis.Store is
      (N1, N2 : Node_Id;
       Parent : Node_Id := Nil_Node_Id) return List_Slice
    is
-      First : constant Natural := Natural (List_Arena.Length) + 1;
+      First : constant Natural := Natural (Node_Vecs.Length (List_Arena)) + 1;
    begin
-      List_Arena.Append (N1);
-      List_Arena.Append (N2);
+      Node_Vecs.Append (List_Arena, N1);
+      Node_Vecs.Append (List_Arena, N2);
       if Parent /= Nil_Node_Id then
          Set_Parent (N1, Parent);
          Set_Parent (N2, Parent);
@@ -631,20 +638,20 @@ package body Asis.Store is
    begin
       if S.First = 0
         or else Idx > S.Length
-        or else S.First + Idx - 1 > Natural (List_Arena.Length)
+        or else S.First + Idx - 1 > Natural (Node_Vecs.Length (List_Arena))
       then
          return Nil_Node_Id;
       end if;
-      return List_Arena.Element (S.First + Idx - 1);
+      return Node_Vecs.Element (List_Arena, S.First + Idx - 1);
    end List_Item;
 
    procedure Set_List_Item (S : List_Slice; Idx : Positive; Val : Node_Id) is
    begin
       if S.First > 0
         and then Idx <= S.Length
-        and then S.First + Idx - 1 <= Natural (List_Arena.Length)
+        and then S.First + Idx - 1 <= Natural (Node_Vecs.Length (List_Arena))
       then
-         List_Arena.Replace_Element (S.First + Idx - 1, Val);
+         Node_Vecs.Replace_Element (List_Arena, S.First + Idx - 1, Val);
       end if;
    end Set_List_Item;
 
@@ -652,7 +659,7 @@ package body Asis.Store is
       V : Node_Vecs.Vector;
    begin
       for I in 1 .. S.Length loop
-         V.Append (List_Item (S, I));
+         Node_Vecs.Append (V, List_Item (S, I));
       end loop;
       return V;
    end List_To_Vec;
@@ -675,10 +682,12 @@ package body Asis.Store is
          return Nil_Element;
       end if;
       declare
-         U : constant Unit_Id := Nodes.Element (Positive (N)).Unit;
-         C : constant Context_Id :=
-           (if Unit_Valid (U) then Units.Element (Positive (U)).Ctx else Nil_Context_Id);
+         U : constant Unit_Id := Node_Rec_Vecs.Element (Nodes, Positive (N)).Unit;
+         C : Context_Id := Nil_Context_Id;
       begin
+         if Unit_Valid (U) then
+            C := Unit_Rec_Vecs.Element (Units, Positive (U)).Ctx;
+         end if;
          return (Ctx => C, Unit => U, Node => N);
       end;
    end Make_Elem;
@@ -714,7 +723,7 @@ package body Asis.Store is
    end List_To_Elems;
 
    function Vec_To_Elems (V : Node_Vecs.Vector) return Element_List is
-      Len : constant Natural := Natural (V.Length);
+      Len : constant Natural := Natural (Node_Vecs.Length (V));
    begin
       if Len = 0 then
          return Nil_Element_List;
@@ -723,7 +732,7 @@ package body Asis.Store is
          Result : Element_List (1 .. List_Index (Len));
       begin
          for I in 1 .. Len loop
-            Result (List_Index (I)) := Make_Elem (V.Element (I));
+            Result (List_Index (I)) := Make_Elem (Node_Vecs.Element (V, I));
          end loop;
          return Result;
       end;
@@ -809,7 +818,7 @@ package body Asis.Store is
                if Node_Valid (Item)
                  and then Get_Node (Item).Elem_Kind /= A_Pragma
                then
-                  V.Append (Item);
+                  Node_Vecs.Append (V, Item);
                end if;
             end;
          end loop;
@@ -982,7 +991,7 @@ package body Asis.Store is
 
    function Is_Ident_Char (C : Character) return Boolean is
    begin
-      return C in 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_';
+      return (C in 'a' .. 'z' or else C in 'A' .. 'Z' or else C in '0' .. '9' or else C = '_');
    end Is_Ident_Char;
 
    type Call_Formal_Entry is record
@@ -990,7 +999,7 @@ package body Asis.Store is
       Default_Expr : Node_Id := Nil_Node_Id;
    end record;
 
-   package Call_Formal_Vecs is new Ada.Containers.Vectors (Positive, Call_Formal_Entry);
+   package Call_Formal_Vecs is new A95_Containers.Vectors (Positive, Call_Formal_Entry);
 
    function Get_Call_Formal_Profile
      (Call_Rec    : Node_Rec;
@@ -1001,7 +1010,7 @@ package body Asis.Store is
          declare
             DR : constant Node_Rec := Get_Node (Called_Decl);
          begin
-            if DR.Decl_Kind in A_Function_Instantiation | A_Procedure_Instantiation
+            if (DR.Decl_Kind = A_Function_Instantiation or else DR.Decl_Kind = A_Procedure_Instantiation)
               and then Node_Valid (DR.Sem_Extra)
             then
                return Get_Node (DR.Sem_Extra).L2;
@@ -1081,8 +1090,7 @@ package body Asis.Store is
                      PR : constant Node_Rec := Get_Node (P_Node);
                   begin
                      for J in 1 .. List_Length (PR.L1) loop
-                        Formals.Append
-                          ((Def_Name     => List_Item (PR.L1, J),
+                        Call_Formal_Vecs.Append (Formals, (Def_Name     => List_Item (PR.L1, J),
                             Default_Expr => PR.C2));
                      end loop;
                   end;
@@ -1090,7 +1098,7 @@ package body Asis.Store is
             end;
          end loop;
 
-         if Formals.Is_Empty then
+         if Call_Formal_Vecs.Is_Empty (Formals) then
             if List_Length (Rec.L1) = 0 then
                return Nil_Element_List;
             end if;
@@ -1114,7 +1122,7 @@ package body Asis.Store is
                      N_Rec.C1                  := ORec.C1;
                      N_Rec.C2                  := ORec.C2;
                      Set_Node (N_Id, N_Rec);
-                     Norm_Nodes.Append (N_Id);
+                     Node_Vecs.Append (Norm_Nodes, N_Id);
                   end;
                end loop;
                Rec.L2 := Make_List (Norm_Nodes, Call_Id);
@@ -1124,7 +1132,7 @@ package body Asis.Store is
          end if;
 
          declare
-            Num_F   : constant Natural := Natural (Formals.Length);
+            Num_F   : constant Natural := Natural (Call_Formal_Vecs.Length (Formals));
             Matched : array (1 .. Num_F) of Node_Id := (others => Nil_Node_Id);
             Pos_Idx : Natural := 0;
          begin
@@ -1145,7 +1153,7 @@ package body Asis.Store is
                      begin
                         for K in 1 .. Num_F loop
                            declare
-                              FD : constant Node_Id := Formals.Element (K).Def_Name;
+                              FD : constant Node_Id := Call_Formal_Vecs.Element (Formals, K).Def_Name;
                            begin
                               if (Node_Valid (F_Rec.Sem_Def) and then F_Rec.Sem_Def = FD)
                                 or else
@@ -1167,7 +1175,7 @@ package body Asis.Store is
             begin
                for K in 1 .. Num_F loop
                   declare
-                     FE    : constant Call_Formal_Entry := Formals.Element (K);
+                     FE    : constant Call_Formal_Entry := Call_Formal_Vecs.Element (Formals, K);
                      N_Id  : constant Node_Id :=
                        New_Node (Rec.Unit, An_Association, Rec.Span);
                      N_Rec : Node_Rec := Get_Node (N_Id);
@@ -1185,7 +1193,7 @@ package body Asis.Store is
                         N_Rec.Is_Defaulted_Assoc := True;
                      end if;
                      Set_Node (N_Id, N_Rec);
-                     Norm_Nodes.Append (N_Id);
+                     Node_Vecs.Append (Norm_Nodes, N_Id);
                   end;
                end loop;
 
@@ -1201,12 +1209,13 @@ package body Asis.Store is
    -- Deep AST Subtree Clone (Generic Instantiation)
    -- =========================================================================
 
-   function Clone_Subtree
+   procedure Clone_Subtree
      (Root      : Node_Id;
       Dest_Unit : Unit_Id;
       New_Par   : Node_Id;
       Node_Map  : in out Node_Node_Maps.Map;
-      Mark_Inst : Boolean := True) return Node_Id
+      Result    : out Node_Id;
+      Mark_Inst : Boolean := True)
    is
       Cloned_Nodes : Node_Vecs.Vector;
 
@@ -1224,7 +1233,7 @@ package body Asis.Store is
             return Empty_Slice;
          end if;
          for I in 1 .. Slice.Length loop
-            Items.Append (Clone_Node_Rec (List_Item (Slice, I), Par_Id));
+            Node_Vecs.Append (Items, Clone_Node_Rec (List_Item (Slice, I), Par_Id));
          end loop;
          return Make_List (Items, Parent => Par_Id);
       end Clone_Slice;
@@ -1243,8 +1252,8 @@ package body Asis.Store is
             Clone_Id : constant Node_Id  := New_Node (Dest_Unit, Orig.Elem_Kind, Orig.Span);
             Clone    : Node_Rec          := Orig;
          begin
-            Node_Map.Include (Orig_Id, Clone_Id);
-            Cloned_Nodes.Append (Clone_Id);
+            Node_Node_Maps.Include (Node_Map, Orig_Id, Clone_Id);
+            Node_Vecs.Append (Cloned_Nodes, Clone_Id);
 
             Clone.Id     := Clone_Id;
             Clone.Parent := Par_Id;
@@ -1274,7 +1283,7 @@ package body Asis.Store is
       end Clone_Node_Rec;
 
       function Remap (N : Node_Id) return Node_Id is
-         Pos : constant Node_Node_Maps.Cursor := Node_Map.Find (N);
+         Pos : constant Node_Node_Maps.Cursor := Node_Node_Maps.Find (Node_Map, N);
       begin
          if Node_Node_Maps.Has_Element (Pos) then
             return Node_Node_Maps.Element (Pos);
@@ -1282,18 +1291,20 @@ package body Asis.Store is
          return N;
       end Remap;
 
-      Result : Node_Id;
+      Res : Node_Id;
    begin
       if not Node_Valid (Root) then
-         return Nil_Node_Id;
+         Result := Nil_Node_Id;
+         return;
       end if;
 
-      Result := Clone_Node_Rec (Root, New_Par);
+      Res := Clone_Node_Rec (Root, New_Par);
 
       -- Remap internal semantic pointers onto the cloned nodes (leaving
       -- external references and Sem_Inst_From untouched).
-      for CID of Cloned_Nodes loop
+      for I in 1 .. Natural (Node_Vecs.Length (Cloned_Nodes)) loop
          declare
+            CID : constant Node_Id := Node_Vecs.Element (Cloned_Nodes, I);
             Rec : Node_Rec := Get_Node (CID);
          begin
             Rec.Sem_Def       := Remap (Rec.Sem_Def);
@@ -1307,7 +1318,7 @@ package body Asis.Store is
          end;
       end loop;
 
-      return Result;
+      Result := Res;
    end Clone_Subtree;
 
    -- =========================================================================
@@ -1316,12 +1327,12 @@ package body Asis.Store is
 
    procedure Reset_Store is
    begin
-      Contexts.Clear;
-      Units.Clear;
-      Nodes.Clear;
-      List_Arena.Clear;
-      Names.Clear;
-      Name_Index.Clear;
+      Context_Vecs.Clear (Contexts);
+      Unit_Rec_Vecs.Clear (Units);
+      Node_Rec_Vecs.Clear (Nodes);
+      Node_Vecs.Clear (List_Arena);
+      Str_Vecs.Clear (Names);
+      Name_Maps.Clear (Name_Index);
    end Reset_Store;
 
    procedure Dump_Tree (Root : Node_Id; Indent : Natural := 0) is

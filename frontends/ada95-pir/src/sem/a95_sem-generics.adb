@@ -5,7 +5,7 @@
 -- parameter matching (including formal derived/modular/decimal/access types
 -- and Ada 95 formal packages), and ASIS-conformant deep AST instantiation.
 
-with Ada.Containers.Vectors;
+with A95_Containers.Vectors;
 with Asis; use Asis;
 with A95_Parser;
 with A95_Univ; use A95_Univ;
@@ -25,10 +25,7 @@ package body A95_Sem.Generics is
    begin
       for Step in 1 .. 64 loop
          exit when not Node_Valid (Cur);
-         if Get_Node (Cur).Decl_Kind in
-           A_Generic_Package_Renaming_Declaration |
-           A_Generic_Procedure_Renaming_Declaration |
-           A_Generic_Function_Renaming_Declaration
+         if (Get_Node (Cur).Decl_Kind = A_Generic_Package_Renaming_Declaration or else Get_Node (Cur).Decl_Kind = A_Generic_Procedure_Renaming_Declaration or else Get_Node (Cur).Decl_Kind = A_Generic_Function_Renaming_Declaration)
            and then Node_Valid (Get_Node (Cur).Sem_Decl)
            and then Get_Node (Cur).Sem_Decl /= Cur
          then
@@ -111,7 +108,7 @@ package body A95_Sem.Generics is
       begin
          for Step in 1 .. 16 loop
             exit when not Node_Valid (Cur);
-            if S.Active_Gen_Insts.Contains (Cur) then
+            if Node_Sets.Contains (S.Active_Gen_Insts, Cur) then
                return True;
             end if;
             declare
@@ -132,10 +129,10 @@ package body A95_Sem.Generics is
       -- 2. Check enclosing scopes for Gen_Spec itself, its body, or an active instance of it
       --    (skip SK_Standard / SK_Unit_Env so completing pending instantiations right after a
       --    generic body or generic subunit body pops its declarative region is not a false cycle).
-      for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
-         if S.Scopes.Element (I).Kind not in SK_Standard | SK_Unit_Env then
+      for I in reverse Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
+         if (Scope_Vecs.Element (S.Scopes, I).Kind /= SK_Standard and then Scope_Vecs.Element (S.Scopes, I).Kind /= SK_Unit_Env) then
             declare
-               Own : constant Node_Id := S.Scopes.Element (I).Owner_Node;
+               Own : constant Node_Id := Scope_Vecs.Element (S.Scopes, I).Owner_Node;
             begin
                if Node_Valid (Own) then
                   if Matches_Gen (Own) then
@@ -173,7 +170,7 @@ package body A95_Sem.Generics is
       if not Node_Valid (T) then
          return Nil_Node_Id;
       end if;
-      Pos := Actual_Map.Find (T);
+      Pos := Node_Node_Maps.Find (Actual_Map, T);
       if Node_Node_Maps.Has_Element (Pos) then
          return Node_Node_Maps.Element (Pos);
       end if;
@@ -181,7 +178,7 @@ package body A95_Sem.Generics is
          TR : constant Node_Rec := Get_Node (T);
       begin
          if TR.Is_Part_Of_Instance and then Node_Valid (TR.Sem_Inst_From) then
-            Pos := Actual_Map.Find (TR.Sem_Inst_From);
+            Pos := Node_Node_Maps.Find (Actual_Map, TR.Sem_Inst_From);
             if Node_Node_Maps.Has_Element (Pos) then
                return Node_Node_Maps.Element (Pos);
             end if;
@@ -199,7 +196,12 @@ package body A95_Sem.Generics is
 
    -- Normalize parameter mode (A_Default_In_Mode == An_In_Mode)
    function Norm_Param_Mode (M : Mode_Kinds) return Mode_Kinds is
-     (if M = A_Default_In_Mode then An_In_Mode else M);
+   begin
+      if M = A_Default_In_Mode then
+         return An_In_Mode;
+      end if;
+      return M;
+   end Norm_Param_Mode;
 
    type Param_Info is record
       P_Type : Node_Id    := Nil_Node_Id;
@@ -207,7 +209,7 @@ package body A95_Sem.Generics is
       Is_Acc : Boolean    := False;
    end record;
 
-   package Param_Info_Vecs is new Ada.Containers.Vectors (Positive, Param_Info);
+   package Param_Info_Vecs is new A95_Containers.Vectors (Positive, Param_Info);
 
    function Param_Infos_Of_Slice
      (Params     : List_Slice;
@@ -230,7 +232,7 @@ package body A95_Sem.Generics is
                    Mode   => Norm_Param_Mode (PR.Mode_Kind),
                    Is_Acc => (PR.Trait_Kind = An_Access_Definition_Trait));
             for J in 1 .. List_Length (PR.L1) loop
-               Res.Append (PI);
+               Param_Info_Vecs.Append (Res, PI);
             end loop;
          end;
       end loop;
@@ -248,8 +250,8 @@ package body A95_Sem.Generics is
       Formal_Decls : out Node_Vecs.Vector)
    is
    begin
-      Formal_Names.Clear;
-      Formal_Decls.Clear;
+      Node_Vecs.Clear (Formal_Names);
+      Node_Vecs.Clear (Formal_Decls);
       for I in 1 .. List_Length (Formals) loop
          declare
             F : constant Node_Id := List_Item (Formals, I);
@@ -259,8 +261,8 @@ package body A95_Sem.Generics is
                   FR : constant Node_Rec := Get_Node (F);
                begin
                   for J in 1 .. List_Length (FR.L1) loop
-                     Formal_Names.Append (List_Item (FR.L1, J));
-                     Formal_Decls.Append (F);
+                     Node_Vecs.Append (Formal_Names, List_Item (FR.L1, J));
+                     Node_Vecs.Append (Formal_Decls, F);
                   end loop;
                end;
             end if;
@@ -272,16 +274,16 @@ package body A95_Sem.Generics is
      (Dst : in out Node_Node_Maps.Map;
       Src : Node_Node_Maps.Map)
    is
-      Cur : Node_Node_Maps.Cursor := Src.First;
+      Cur : Node_Node_Maps.Cursor := Node_Node_Maps.First (Src);
    begin
       while Node_Node_Maps.Has_Element (Cur) loop
-         Dst.Include (Node_Node_Maps.Key (Cur), Node_Node_Maps.Element (Cur));
+         Node_Node_Maps.Include (Dst, Node_Node_Maps.Key (Cur), Node_Node_Maps.Element (Cur));
          Node_Node_Maps.Next (Cur);
       end loop;
    end Merge_Actual_Map;
 
    procedure Match_Generic_Associations
-     (S             : in out Sem_Context;
+     (S             : Sem_Context;
       Assoc_List    : List_Slice;
       Formal_Names  : Node_Vecs.Vector;
       Formal_Decls  : Node_Vecs.Vector;
@@ -289,11 +291,11 @@ package body A95_Sem.Generics is
       Has_Actual    : in out Boolean_Array;
       In_Formal_Pkg : Boolean)
    is
-      Num_Formals : constant Natural := Natural (Formal_Names.Length);
+      Num_Formals : constant Natural := Natural (Node_Vecs.Length (Formal_Names));
       Pos_Idx     : Natural := 0;
       Seen_Named  : Boolean := False;
       Ctx_Suffix  : constant String :=
-        (if In_Formal_Pkg then " in formal package (RM 12.7)" else " (RM 12.3)");
+        A95_Containers.Sel_Str (In_Formal_Pkg, " in formal package (RM 12.7)", " (RM 12.3)");
    begin
       for I in 1 .. List_Length (Assoc_List) loop
          declare
@@ -321,21 +323,21 @@ package body A95_Sem.Generics is
                   Found  : Boolean := False;
                begin
                   for K in 1 .. Num_Formals loop
-                     if Same_Name (Simple_Name (Formal_Names (K)), Sel_Nm) then
+                     if Same_Name (Simple_Name (Node_Vecs.Element (Formal_Names, K)), Sel_Nm) then
                         if Has_Actual (K) then
                            Sem_Error
                              (S, AN,
                               "duplicate actual for generic formal '"
                               & Name_Text (Sel_Nm) & "'"
-                              & (if In_Formal_Pkg then " (RM 12.7)" else " (RM 12.3)"));
+                              & A95_Containers.Sel_Str (In_Formal_Pkg, " (RM 12.7)", " (RM 12.3)"));
                         else
                            Matched (K)    := AR.C2;
                            Has_Actual (K) := True;
                            declare
                               FPR : Node_Rec := Get_Node (AR.C1);
                            begin
-                              FPR.Sem_Def  := Formal_Names (K);
-                              FPR.Sem_Decl := Formal_Decls (K);
+                              FPR.Sem_Def  := Node_Vecs.Element (Formal_Names, K);
+                              FPR.Sem_Decl := Node_Vecs.Element (Formal_Decls, K);
                               Set_Node (AR.C1, FPR);
                            end;
                         end if;
@@ -358,7 +360,7 @@ package body A95_Sem.Generics is
    -- Replay with/use/use-type context clauses from a template compilation unit
    -- (and its spec/parent units) into the current SK_Unit_Env scope (RM 12.3(11)).
    procedure Replay_Unit_Context_Clauses
-     (S : in out Sem_Context;
+     (S : Sem_Context;
       U : Unit_Id)
    is
       Chain : Unit_Vecs.Vector;
@@ -366,8 +368,8 @@ package body A95_Sem.Generics is
 
       function Unit_In_Chain (Target : Unit_Id) return Boolean is
       begin
-         for Item of Chain loop
-            if Item = Target then
+         for CI in Unit_Vecs.First_Index (Chain) .. Unit_Vecs.Last_Index (Chain) loop
+            if Unit_Vecs.Element (Chain, CI) = Target then
                return True;
             end if;
          end loop;
@@ -444,17 +446,13 @@ package body A95_Sem.Generics is
                                       Allow_String_Op       => True,
                                       Allow_Enclosing_Scope => False);
                               begin
-                                 for C of Cands loop
+                                 for CI in Node_Vecs.First_Index (Cands) .. Node_Vecs.Last_Index (Cands) loop
                                     declare
+                                       C   : constant Node_Id := Node_Vecs.Element (Cands, CI);
                                        Pkg : constant Node_Id := Decl_Of_Def_Name (C);
                                     begin
                                        if Node_Valid (Pkg)
-                                         and then Get_Node (Pkg).Decl_Kind in
-                                           A_Package_Declaration
-                                           | A_Package_Renaming_Declaration
-                                           | A_Package_Instantiation
-                                           | A_Formal_Package_Declaration
-                                           | A_Formal_Package_Declaration_With_Box
+                                         and then (Get_Node (Pkg).Decl_Kind = A_Package_Declaration or else Get_Node (Pkg).Decl_Kind = A_Package_Renaming_Declaration or else Get_Node (Pkg).Decl_Kind = A_Package_Instantiation or else Get_Node (Pkg).Decl_Kind = A_Formal_Package_Declaration or else Get_Node (Pkg).Decl_Kind = A_Formal_Package_Declaration_With_Box)
                                        then
                                           Add_Use_Package (S, Pkg);
                                           exit;
@@ -474,13 +472,13 @@ package body A95_Sem.Generics is
                                       Allow_String_Op       => True,
                                       Allow_Enclosing_Scope => False);
                               begin
-                                 for C of Cands loop
+                                 for CI in Node_Vecs.First_Index (Cands) .. Node_Vecs.Last_Index (Cands) loop
                                     declare
+                                       C : constant Node_Id := Node_Vecs.Element (Cands, CI);
                                        T : constant Node_Id := Decl_Of_Def_Name (C);
                                     begin
                                        if Node_Valid (T)
-                                         and then Get_Node (T).Decl_Kind in
-                                           A_Type_Declaration | A_Subtype_Declaration
+                                         and then (Get_Node (T).Decl_Kind in A_Type_Declaration or else Get_Node (T).Decl_Kind = A_Subtype_Declaration)
                                        then
                                           Add_Use_Type (S, T);
                                           exit;
@@ -506,7 +504,7 @@ package body A95_Sem.Generics is
       -- Collect U and its enclosing parent/spec units outermost-last
       for Step in 1 .. 32 loop
          exit when not Unit_Valid (Cur) or else Cur = S.Std.Std_Unit or else Unit_In_Chain (Cur);
-         Chain.Append (Cur);
+         Unit_Vecs.Append (Chain, Cur);
          declare
             CR : constant Unit_Rec := Get_Unit (Cur);
          begin
@@ -518,9 +516,9 @@ package body A95_Sem.Generics is
          end;
       end loop;
 
-      for Idx in reverse Chain.First_Index .. Chain.Last_Index loop
+      for Idx in reverse Unit_Vecs.First_Index (Chain) .. Unit_Vecs.Last_Index (Chain) loop
          declare
-            CU     : constant Unit_Id  := Chain.Element (Idx);
+            CU     : constant Unit_Id  := Unit_Vecs.Element (Chain, Idx);
             CR     : constant Unit_Rec := Get_Unit (CU);
             Spec_U : constant Unit_Id  := CR.Corresp_Decl;
          begin
@@ -534,7 +532,7 @@ package body A95_Sem.Generics is
 
    -- Replay context clauses of a template node's unit (and original template units
    -- along Sem_Inst_From when instantiating a nested generic from an outer instance).
-   procedure Replay_Template_Units (S : in out Sem_Context; N : Node_Id) is
+   procedure Replay_Template_Units (S : Sem_Context; N : Node_Id) is
       Cur : Node_Id := N;
    begin
       for Step in 1 .. 32 loop
@@ -561,7 +559,7 @@ package body A95_Sem.Generics is
    -- and (if a nested generic or child of a generic parent like I_GP.Child / I2.G3)
    -- the full parent-instance chain's specs and bodies.
    procedure Open_Template_Ancestors
-     (S               : in out Sem_Context;
+     (S               : Sem_Context;
       Gen_Spec        : Node_Id;
       Inst_Parent_Pkg : Node_Id;
       Gen_Body        : Node_Id := Nil_Node_Id;
@@ -575,36 +573,37 @@ package body A95_Sem.Generics is
       Gen_U        : constant Unit_Id := Get_Node (Gen_Spec).Unit;
 
       procedure Collect_Enc_Packages (Start_Node : Node_Id) is
-         Par : Node_Id := (if Node_Valid (Start_Node) then Get_Node (Start_Node).Parent else Nil_Node_Id);
+         Par         : Node_Id := Nil_Node_Id;
          Local_Chain : Node_Vecs.Vector;
       begin
+         if Node_Valid (Start_Node) then
+            Par := Get_Node (Start_Node).Parent;
+         end if;
          while Node_Valid (Par) loop
             declare
                PR : constant Node_Rec := Get_Node (Par);
             begin
                if PR.Elem_Kind = A_Declaration
-                 and then PR.Decl_Kind in
-                   A_Package_Declaration | A_Package_Body_Declaration |
-                   A_Generic_Package_Declaration
+                 and then (PR.Decl_Kind = A_Package_Declaration or else PR.Decl_Kind = A_Package_Body_Declaration or else PR.Decl_Kind = A_Generic_Package_Declaration)
                then
-                  Local_Chain.Append (Par);
+                  Node_Vecs.Append (Local_Chain, Par);
                end if;
                Par := PR.Parent;
             end;
          end loop;
-         for I in reverse Local_Chain.First_Index .. Local_Chain.Last_Index loop
+         for I in reverse Node_Vecs.First_Index (Local_Chain) .. Node_Vecs.Last_Index (Local_Chain) loop
             declare
-               ED  : constant Node_Id := Local_Chain.Element (I);
+               ED  : constant Node_Id := Node_Vecs.Element (Local_Chain, I);
                Dup : Boolean := False;
             begin
-               for Existing of Enc_Chain loop
-                  if Existing = ED then
+               for EI in Node_Vecs.First_Index (Enc_Chain) .. Node_Vecs.Last_Index (Enc_Chain) loop
+                  if Node_Vecs.Element (Enc_Chain, EI) = ED then
                      Dup := True;
                      exit;
                   end if;
                end loop;
                if not Dup then
-                  Enc_Chain.Append (ED);
+                  Node_Vecs.Append (Enc_Chain, ED);
                end if;
             end;
          end loop;
@@ -621,19 +620,19 @@ package body A95_Sem.Generics is
          Cur_Inst : Node_Id := Inst_Parent_Pkg;
       begin
          for Step in 1 .. 64 loop
-            exit when not Node_Valid (Cur_Inst) or else Inst_Visited.Contains (Cur_Inst);
-            Inst_Visited.Include (Cur_Inst);
-            Inst_Chain.Append (Cur_Inst);
+            exit when not Node_Valid (Cur_Inst) or else Node_Sets.Contains (Inst_Visited, Cur_Inst);
+            Node_Sets.Include (Inst_Visited, Cur_Inst);
+            Node_Vecs.Append (Inst_Chain, Cur_Inst);
 
             declare
                IR : constant Node_Rec := Get_Node (Cur_Inst);
             begin
-               Skip_Owners.Include (Cur_Inst);
+               Node_Sets.Include (Skip_Owners, Cur_Inst);
                if Node_Valid (IR.Sem_Decl) then
-                  Skip_Owners.Include (IR.Sem_Decl);
+                  Node_Sets.Include (Skip_Owners, IR.Sem_Decl);
                end if;
                if Node_Valid (IR.Sem_Body) then
-                  Skip_Owners.Include (IR.Sem_Body);
+                  Node_Sets.Include (Skip_Owners, IR.Sem_Body);
                end if;
                if IR.Decl_Kind = A_Package_Instantiation and then Node_Valid (IR.C1) then
                   declare
@@ -641,9 +640,9 @@ package body A95_Sem.Generics is
                        Unwind_Generic_Renaming (Get_Node (IR.C1).Sem_Decl);
                   begin
                      if Node_Valid (Tmpl) then
-                        Skip_Owners.Include (Tmpl);
+                        Node_Sets.Include (Skip_Owners, Tmpl);
                         if Node_Valid (Get_Node (Tmpl).Sem_Body) then
-                           Skip_Owners.Include (Get_Node (Tmpl).Sem_Body);
+                           Node_Sets.Include (Skip_Owners, Get_Node (Tmpl).Sem_Body);
                         end if;
                      end if;
                   end;
@@ -669,18 +668,18 @@ package body A95_Sem.Generics is
                   AD : constant Node_Id := Get_Unit (Cur_U).Unit_Decl;
                begin
                   if Node_Valid (AD) then
-                     Unit_Ancs.Append (AD);
+                     Node_Vecs.Append (Unit_Ancs, AD);
                   end if;
                end;
                exit when Get_Unit (Cur_U).Parent_Unit = Cur_U;
                Cur_U := Get_Unit (Cur_U).Parent_Unit;
             end loop;
          end;
-         for I in reverse 1 .. Natural (Unit_Ancs.Length) loop
+         for I in reverse 1 .. Natural (Node_Vecs.Length (Unit_Ancs)) loop
             declare
-               AD : constant Node_Id := Unit_Ancs.Element (I);
+               AD : constant Node_Id := Node_Vecs.Element (Unit_Ancs, I);
             begin
-               if not Skip_Owners.Contains (AD) then
+               if not Node_Sets.Contains (Skip_Owners, AD) then
                   Open_Owner_Symbols (S, AD, Include_Priv => True);
                end if;
             end;
@@ -692,10 +691,14 @@ package body A95_Sem.Generics is
       if Include_Body and then Node_Valid (Gen_Body) then
          Collect_Enc_Packages (Gen_Body);
       end if;
-      for ED of Enc_Chain loop
-         if not Skip_Owners.Contains (ED) then
-            Open_Owner_Symbols (S, ED, Include_Priv => True);
-         end if;
+      for EI in Node_Vecs.First_Index (Enc_Chain) .. Node_Vecs.Last_Index (Enc_Chain) loop
+         declare
+            ED : constant Node_Id := Node_Vecs.Element (Enc_Chain, EI);
+         begin
+            if not Node_Sets.Contains (Skip_Owners, ED) then
+               Open_Owner_Symbols (S, ED, Include_Priv => True);
+            end if;
+         end;
       end loop;
 
       -- 3. Parent generic instance chain (outermost -> innermost: I1, I2, ...)
@@ -704,13 +707,12 @@ package body A95_Sem.Generics is
            Node_Valid (Get_Node (Gen_Spec).Parent)
            and then Get_Node (Get_Node (Gen_Spec).Parent).Decl_Kind = A_Package_Body_Declaration;
       begin
-         for I in reverse Inst_Chain.First_Index .. Inst_Chain.Last_Index loop
+         for I in reverse Node_Vecs.First_Index (Inst_Chain) .. Node_Vecs.Last_Index (Inst_Chain) loop
             declare
-               PI : constant Node_Id  := Inst_Chain.Element (I);
+               PI : constant Node_Id  := Node_Vecs.Element (Inst_Chain, I);
                PR : constant Node_Rec := Get_Node (PI);
             begin
-               if PR.Decl_Kind in
-                 A_Formal_Package_Declaration | A_Formal_Package_Declaration_With_Box
+               if (PR.Decl_Kind = A_Formal_Package_Declaration or else PR.Decl_Kind = A_Formal_Package_Declaration_With_Box)
                  and then Node_Valid (PR.Sem_Extra)
                then
                   Open_Owner_Symbols (S, PR.Sem_Extra, Include_Priv => True);
@@ -720,25 +722,26 @@ package body A95_Sem.Generics is
                   Open_Owner_Symbols (S, PI, Include_Priv => True);
                end if;
                if Has_Sem (PI) then
-                  for FDef of Get_Sem (S, PI).Formal_Alias_Defs loop
+                  declare
+                     FDefs : constant Node_Vecs.Vector := Get_Sem (S, PI).Formal_Alias_Defs;
+                  begin
+                  for FI in Node_Vecs.First_Index (FDefs) .. Node_Vecs.Last_Index (FDefs) loop
                      declare
-                        AD : constant Node_Id := Decl_Of_Def_Name (FDef);
+                        FDef : constant Node_Id := Node_Vecs.Element (FDefs, FI);
+                        AD   : constant Node_Id := Decl_Of_Def_Name (FDef);
                      begin
                         if Node_Valid (AD) then
                            declare
                               AR      : constant Node_Rec := Get_Node (AD);
                               Allow_O : constant Boolean :=
-                                AR.Decl_Kind in
-                                  A_Procedure_Renaming_Declaration
-                                  | A_Function_Renaming_Declaration
-                                  | A_Function_Declaration
-                                  | A_Procedure_Declaration;
+                                (AR.Decl_Kind = A_Procedure_Renaming_Declaration or else AR.Decl_Kind = A_Function_Renaming_Declaration or else AR.Decl_Kind = A_Function_Declaration or else AR.Decl_Kind = A_Procedure_Declaration);
                            begin
                               Enter_Decl (S, FDef, Allow_Over => Allow_O, Check_Homo => False);
                            end;
                         end if;
                      end;
                   end loop;
+                  end;
                end if;
                if (Include_Body or else Spec_In_Body) and then Node_Valid (PR.Sem_Body) then
                   Open_Owner_Symbols (S, PR.Sem_Body, Include_Priv => True);
@@ -752,7 +755,7 @@ package body A95_Sem.Generics is
    -- formal part (Gen_Spec.L5) inside an instantiation scope, resolving names against
    -- the instance's formal aliases (e.g. `use Formal_Pkg;`).
    procedure Replay_Formal_Use_Clauses
-     (S        : in out Sem_Context;
+     (S        : Sem_Context;
       Gen_Spec : Node_Id)
    is
       L5 : List_Slice;
@@ -779,17 +782,14 @@ package body A95_Sem.Generics is
                            if Node_Valid (Nm) then
                               Cands := Resolve_Name_Candidates
                                 (S, Nm, Allow_String_Op => True, Allow_Enclosing_Scope => False);
-                              for C of Cands loop
+                              for CI in Node_Vecs.First_Index (Cands) .. Node_Vecs.Last_Index (Cands) loop
                                  declare
+                                    C  : constant Node_Id := Node_Vecs.Element (Cands, CI);
                                     CD : constant Node_Id :=
                                       Resolve_Owner (S, Decl_Of_Def_Name (C));
                                  begin
                                     if Node_Valid (CD)
-                                      and then Get_Node (CD).Decl_Kind in
-                                        A_Package_Declaration | A_Package_Instantiation
-                                        | A_Formal_Package_Declaration
-                                        | A_Formal_Package_Declaration_With_Box
-                                        | A_Package_Renaming_Declaration
+                                      and then (Get_Node (CD).Decl_Kind = A_Package_Declaration or else Get_Node (CD).Decl_Kind = A_Package_Instantiation or else Get_Node (CD).Decl_Kind = A_Formal_Package_Declaration or else Get_Node (CD).Decl_Kind = A_Formal_Package_Declaration_With_Box or else Get_Node (CD).Decl_Kind = A_Package_Renaming_Declaration)
                                     then
                                        Pkg := CD;
                                        exit;
@@ -815,16 +815,13 @@ package body A95_Sem.Generics is
                            if Node_Valid (Mark) then
                               Cands := Resolve_Name_Candidates
                                 (S, Mark, Allow_String_Op => True, Allow_Enclosing_Scope => False);
-                              for C of Cands loop
+                              for CI in Node_Vecs.First_Index (Cands) .. Node_Vecs.Last_Index (Cands) loop
                                  declare
+                                    C  : constant Node_Id := Node_Vecs.Element (Cands, CI);
                                     CD : constant Node_Id := Decl_Of_Def_Name (C);
                                  begin
                                     if Node_Valid (CD)
-                                      and then Get_Node (CD).Decl_Kind in
-                                        An_Ordinary_Type_Declaration | A_Subtype_Declaration
-                                        | A_Private_Type_Declaration
-                                        | A_Private_Extension_Declaration
-                                        | A_Formal_Type_Declaration
+                                      and then (Get_Node (CD).Decl_Kind = An_Ordinary_Type_Declaration or else Get_Node (CD).Decl_Kind = A_Subtype_Declaration or else Get_Node (CD).Decl_Kind = A_Private_Type_Declaration or else Get_Node (CD).Decl_Kind = A_Private_Extension_Declaration or else Get_Node (CD).Decl_Kind = A_Formal_Type_Declaration)
                                     then
                                        TD := CD;
                                        exit;
@@ -853,7 +850,7 @@ package body A95_Sem.Generics is
    -- Enter Act_D's primitive operations (and enum literals) into the instantiation scope
    -- for a formal derived type (RM 12.5.1(21)).
    procedure Enter_Actual_Derived_Primitives
-     (S          : in out Sem_Context;
+     (S          : Sem_Context;
       Act_D      : Node_Id;
       Formal_D   : Node_Id := Nil_Node_Id;
       Actual_Map : Node_Node_Maps.Map := Node_Node_Maps.Empty_Map)
@@ -861,18 +858,23 @@ package body A95_Sem.Generics is
       Spec_Act  : constant Node_Id := Specific_Type_Of (Act_D);
       Base_Act  : constant Node_Id := Base_Type_Decl (Spec_Act);
       Full_Act  : constant Node_Id := Full_Type_Decl (Spec_Act);
-      Param_Act : constant Node_Id :=
-        (if Is_Class_Wide (Act_D) then Spec_Act else Act_D);
+      Param_Act : Node_Id := Act_D;
 
       procedure Enter_Prims_Of (T : Node_Id) is
+         Prims : Node_Vecs.Vector;
       begin
          if not Node_Valid (T) or else not Has_Sem (T) then
             return;
          end if;
-         for Op of Get_Sem (S, T).Primitives loop
-            if Node_Valid (Op) and then Node_Valid (First_Def_Name (Op)) then
-               Enter_Decl (S, First_Def_Name (Op), Allow_Over => True, Check_Homo => False);
-            end if;
+         Prims := Get_Sem (S, T).Primitives;
+         for PI in Node_Vecs.First_Index (Prims) .. Node_Vecs.Last_Index (Prims) loop
+            declare
+               Op : constant Node_Id := Node_Vecs.Element (Prims, PI);
+            begin
+               if Node_Valid (Op) and then Node_Valid (First_Def_Name (Op)) then
+                  Enter_Decl (S, First_Def_Name (Op), Allow_Over => True, Check_Homo => False);
+               end if;
+            end;
          end loop;
       end Enter_Prims_Of;
 
@@ -887,7 +889,7 @@ package body A95_Sem.Generics is
               or else Full_Type_Decl (T) = Full_Act;
          end Match;
       begin
-         if ORec.Decl_Kind in A_Function_Declaration | A_Function_Renaming_Declaration then
+         if (ORec.Decl_Kind = A_Function_Declaration or else ORec.Decl_Kind = A_Function_Renaming_Declaration) then
             if Match (ORec.Sem_Type) then
                return True;
             end if;
@@ -910,27 +912,30 @@ package body A95_Sem.Generics is
          if not Node_Valid (Pkg) or else Pkg = S.Std.Std_Pkg then
             return;
          end if;
-         Pos := S.Vis_Syms.Find (Pkg);
+         Pos := Owner_Sym_Maps.Find (S.Vis_Syms, Pkg);
          if Owner_Sym_Maps.Has_Element (Pos) then
             declare
                M   : constant Name_Nodes_Maps.Map := Owner_Sym_Maps.Element (Pos);
-               Cur : Name_Nodes_Maps.Cursor := M.First;
+               Cur : Name_Nodes_Maps.Cursor := Name_Nodes_Maps.First (M);
             begin
                while Name_Nodes_Maps.Has_Element (Cur) loop
-                  for Def of Name_Nodes_Maps.Element (Cur) loop
+                  declare
+                     CVec : constant Node_Vecs.Vector := Name_Nodes_Maps.Element (Cur);
+                  begin
+                  for CI in Node_Vecs.First_Index (CVec) .. Node_Vecs.Last_Index (CVec) loop
                      declare
-                        Op : constant Node_Id := Decl_Of_Def_Name (Def);
+                        Def : constant Node_Id := Node_Vecs.Element (CVec, CI);
+                        Op  : constant Node_Id := Decl_Of_Def_Name (Def);
                      begin
                         if Node_Valid (Op)
-                          and then Get_Node (Op).Decl_Kind in
-                            A_Procedure_Declaration | A_Function_Declaration |
-                            A_Procedure_Renaming_Declaration | A_Function_Renaming_Declaration
+                          and then (Get_Node (Op).Decl_Kind = A_Procedure_Declaration or else Get_Node (Op).Decl_Kind = A_Function_Declaration or else Get_Node (Op).Decl_Kind = A_Procedure_Renaming_Declaration or else Get_Node (Op).Decl_Kind = A_Function_Renaming_Declaration)
                           and then Op_Uses_Type (Op)
                         then
                            Enter_Decl (S, Def, Allow_Over => True, Check_Homo => False);
                         end if;
                      end;
                   end loop;
+                  end;
                   Name_Nodes_Maps.Next (Cur);
                end loop;
             end;
@@ -944,15 +949,17 @@ package body A95_Sem.Generics is
          then
             declare
                DR   : constant Node_Rec := Get_Node (Get_Node (Full_Act).C2);
-               Lits : constant List_Slice :=
-                 (if DR.Def_Kind = A_Type_Definition
-                    and then DR.Type_Kind = An_Enumeration_Type_Definition
-                  then DR.L1
-                  elsif DR.Def_Kind = A_Type_Definition
-                    and then DR.Type_Kind = A_Derived_Type_Definition
-                  then DR.L3
-                  else Empty_Slice);
+               Lits : List_Slice := Empty_Slice;
             begin
+               if DR.Def_Kind = A_Type_Definition
+                 and then DR.Type_Kind = An_Enumeration_Type_Definition
+               then
+                  Lits := DR.L1;
+               elsif DR.Def_Kind = A_Type_Definition
+                 and then DR.Type_Kind = A_Derived_Type_Definition
+               then
+                  Lits := DR.L3;
+               end if;
                for I in 1 .. List_Length (Lits) loop
                   declare
                      LS : constant Node_Id := List_Item (Lits, I);
@@ -969,6 +976,9 @@ package body A95_Sem.Generics is
    begin
       if not Node_Valid (Act_D) then
          return;
+      end if;
+      if Is_Class_Wide (Act_D) then
+         Param_Act := Spec_Act;
       end if;
 
       -- RM 12.5.1(21): For a formal derived type, primitive operations visible
@@ -998,7 +1008,7 @@ package body A95_Sem.Generics is
                            or else Full_Type_Decl (T) = Formal_D)
                then
                   return Param_Act;
-               elsif not Actual_Map.Is_Empty then
+               elsif not Node_Node_Maps.Is_Empty (Actual_Map) then
                   return Subst_Type (T, Actual_Map);
                else
                   return T;
@@ -1010,11 +1020,11 @@ package body A95_Sem.Generics is
                FNm  : constant Name_Id  := Simple_Name (First_Def_Name (Form_Op));
                Slot : constant Integer  := FR.Sem_Tag_Slot;
                F_Fn : constant Boolean  :=
-                 FR.Decl_Kind in A_Function_Declaration | A_Function_Renaming_Declaration;
+                 (FR.Decl_Kind = A_Function_Declaration or else FR.Decl_Kind = A_Function_Renaming_Declaration);
             begin
-               if Slot >= 0 and then Slot + 1 <= Natural (Act_Prims.Length) then
+               if Slot >= 0 and then Slot + 1 <= Natural (Node_Vecs.Length (Act_Prims)) then
                   declare
-                     Cand : constant Node_Id := Act_Prims.Element (Slot + 1);
+                     Cand : constant Node_Id := Node_Vecs.Element (Act_Prims, Slot + 1);
                   begin
                      if Node_Valid (Cand)
                        and then Same_Name (Simple_Name (First_Def_Name (Cand)), FNm)
@@ -1023,14 +1033,17 @@ package body A95_Sem.Generics is
                      end if;
                   end;
                end if;
-               for Cand of Act_Prims loop
+               for CI in Node_Vecs.First_Index (Act_Prims) .. Node_Vecs.Last_Index (Act_Prims) loop
+                  declare
+                     Cand : constant Node_Id := Node_Vecs.Element (Act_Prims, CI);
+                  begin
                   if Node_Valid (Cand)
                     and then Same_Name (Simple_Name (First_Def_Name (Cand)), FNm)
                   then
                      declare
                         CR   : constant Node_Rec := Get_Node (Cand);
                         C_Fn : constant Boolean  :=
-                          CR.Decl_Kind in A_Function_Declaration | A_Function_Renaming_Declaration;
+                          (CR.Decl_Kind = A_Function_Declaration or else CR.Decl_Kind = A_Function_Renaming_Declaration);
                      begin
                         if C_Fn = F_Fn
                           and then List_Length (CR.L2) = List_Length (FR.L2)
@@ -1039,6 +1052,7 @@ package body A95_Sem.Generics is
                         end if;
                      end;
                   end if;
+                  end;
                end loop;
                if Node_Valid (FR.Sem_Extra) then
                   return FR.Sem_Extra;
@@ -1051,21 +1065,29 @@ package body A95_Sem.Generics is
                   Op : constant Node_Id := List_Item (FDef.L4, I);
                begin
                   if Node_Valid (Op) then
-                     Form_Ops.Append (Op);
+                     Node_Vecs.Append (Form_Ops, Op);
                   end if;
                end;
             end loop;
-            if Form_Ops.Is_Empty and then Has_Sem (Formal_D) then
-               for Op of Get_Sem (S, Formal_D).Primitives loop
-                  if Node_Valid (Op) then
-                     Form_Ops.Append (Op);
-                  end if;
-               end loop;
+            if Node_Vecs.Is_Empty (Form_Ops) and then Has_Sem (Formal_D) then
+               declare
+                  FPrims : constant Node_Vecs.Vector := Get_Sem (S, Formal_D).Primitives;
+               begin
+                  for FI in Node_Vecs.First_Index (FPrims) .. Node_Vecs.Last_Index (FPrims) loop
+                     declare
+                        Op : constant Node_Id := Node_Vecs.Element (FPrims, FI);
+                     begin
+                        if Node_Valid (Op) then
+                           Node_Vecs.Append (Form_Ops, Op);
+                        end if;
+                     end;
+                  end loop;
+               end;
             end if;
 
             if Is_Tag_Formal then
                if Node_Valid (Full_Act) and then Has_Sem (Full_Act)
-                 and then not Get_Sem (S, Full_Act).Primitives.Is_Empty
+                 and then not Node_Vecs.Is_Empty (Get_Sem (S, Full_Act).Primitives)
                then
                   Act_Prims := Get_Sem (S, Full_Act).Primitives;
                elsif Node_Valid (Base_Act) and then Has_Sem (Base_Act) then
@@ -1073,23 +1095,28 @@ package body A95_Sem.Generics is
                end if;
             end if;
 
-            if not Form_Ops.Is_Empty then
-               for Form_Op of Form_Ops loop
+            if not Node_Vecs.Is_Empty (Form_Ops) then
+               for FOI in Node_Vecs.First_Index (Form_Ops) .. Node_Vecs.Last_Index (Form_Ops) loop
                   declare
+                     Form_Op   : constant Node_Id  := Node_Vecs.Element (Form_Ops, FOI);
                      FR        : constant Node_Rec := Get_Node (Form_Op);
                      Orig_Def  : constant Node_Id  := First_Def_Name (Form_Op);
                      Is_Fn     : constant Boolean  :=
-                       FR.Decl_Kind in A_Function_Declaration | A_Function_Renaming_Declaration;
-                     Target_Op : constant Node_Id  :=
-                       (if Is_Tag_Formal then Find_Matching_Act_Op (Form_Op)
-                        elsif Node_Valid (FR.Sem_Extra) then FR.Sem_Extra
-                        else FR.Sem_Decl);
+                       (FR.Decl_Kind = A_Function_Declaration or else FR.Decl_Kind = A_Function_Renaming_Declaration);
+                     Target_Op : Node_Id;
                      Al_Op     : constant Node_Id  := New_Node (FR.Unit, A_Declaration, FR.Span);
                      Al_Def    : constant Node_Id  := New_Node (FR.Unit, A_Defining_Name, FR.Span);
                      AR        : Node_Rec := Get_Node (Al_Op);
                      ADR       : Node_Rec := Get_Node (Al_Def);
                      New_Ps    : Node_Vecs.Vector;
                   begin
+                     if Is_Tag_Formal then
+                        Target_Op := Find_Matching_Act_Op (Form_Op);
+                     elsif Node_Valid (FR.Sem_Extra) then
+                        Target_Op := FR.Sem_Extra;
+                     else
+                        Target_Op := FR.Sem_Decl;
+                     end if;
                      if Node_Valid (Orig_Def) and then Node_Valid (Target_Op) then
                         ADR.Def_Name_Kind       := Get_Node (Orig_Def).Def_Name_Kind;
                         ADR.Name                := Get_Node (Orig_Def).Name;
@@ -1097,15 +1124,20 @@ package body A95_Sem.Generics is
                         ADR.Parent              := Al_Op;
                         ADR.Sem_Decl            := Al_Op;
                         ADR.Sem_Extra           := Target_Op;
-                        ADR.Sem_Tag_Slot        :=
-                          (if Is_Tag_Formal then Get_Node (Target_Op).Sem_Tag_Slot else -1);
+                        if Is_Tag_Formal then
+                           ADR.Sem_Tag_Slot := Get_Node (Target_Op).Sem_Tag_Slot;
+                        else
+                           ADR.Sem_Tag_Slot := -1;
+                        end if;
                         ADR.Is_Part_Of_Implicit := True;
                         ADR.Is_Part_Of_Instance := True;
                         ADR.Is_Implicit_Neq     := FR.Is_Implicit_Neq;
 
-                        AR.Decl_Kind            :=
-                          (if Is_Fn then A_Function_Renaming_Declaration
-                           else A_Procedure_Renaming_Declaration);
+                        if Is_Fn then
+                           AR.Decl_Kind := A_Function_Renaming_Declaration;
+                        else
+                           AR.Decl_Kind := A_Procedure_Renaming_Declaration;
+                        end if;
                         AR.Parent               := FR.Parent;
                         AR.L1                   := Make_List_1 (Al_Def, Parent => Al_Op);
                         AR.Sem_Decl             := Target_Op;
@@ -1159,7 +1191,7 @@ package body A95_Sem.Generics is
                                     NNR.Is_Part_Of_Implicit := True;
                                     NNR.Is_Part_Of_Instance := True;
                                     Set_Node (NN, NNR);
-                                    P_Names.Append (NN);
+                                    Node_Vecs.Append (P_Names, NN);
                                  end;
                               end loop;
 
@@ -1174,7 +1206,7 @@ package body A95_Sem.Generics is
                               NPR.Is_Part_Of_Implicit := True;
                               NPR.Is_Part_Of_Instance := True;
                               Set_Node (NP, NPR);
-                              New_Ps.Append (NP);
+                              Node_Vecs.Append (New_Ps, NP);
                            end;
                         end loop;
                         AR.L2 := Make_List (New_Ps, Parent => Al_Op);
@@ -1237,7 +1269,7 @@ package body A95_Sem.Generics is
    -- primitive in the actual type's declaring package), NEVER to a non-primitive "=" declared
    -- in an enclosing scope of the generic (e.g. c74409b).
    procedure Enter_Actual_Primitive_Eq
-     (S      : in out Sem_Context;
+     (S      : Sem_Context;
       Act_D  : Node_Id)
    is
       Base_Act : constant Node_Id := Base_Type_Decl (Act_D);
@@ -1254,8 +1286,7 @@ package body A95_Sem.Generics is
          P2_T : Node_Id := Nil_Node_Id;
          Cnt  : Natural := 0;
       begin
-         if ORec.Decl_Kind not in
-           A_Function_Declaration | A_Function_Renaming_Declaration | A_Function_Instantiation
+         if (ORec.Decl_Kind /= A_Function_Declaration and then ORec.Decl_Kind /= A_Function_Renaming_Declaration and then ORec.Decl_Kind /= A_Function_Instantiation)
          then
             return False;
          end if;
@@ -1287,24 +1318,29 @@ package body A95_Sem.Generics is
       end Matches_Act_Bin_Bool;
 
       procedure Search_Map (M : Name_Nodes_Maps.Map; Key : Name_Id; Target : in out Node_Id) is
-         Pos : constant Name_Nodes_Maps.Cursor := M.Find (Key);
+         Pos : constant Name_Nodes_Maps.Cursor := Name_Nodes_Maps.Find (M, Key);
       begin
          if not Name_Nodes_Maps.Has_Element (Pos) then
             return;
          end if;
-         for Def of Name_Nodes_Maps.Element (Pos) loop
-            declare
-               Op : constant Node_Id := Decl_Of_Def_Name (Def);
-            begin
-               if Node_Valid (Op) and then Matches_Act_Bin_Bool (Op) then
-                  if not Node_Valid (Target)
-                    or else (Get_Node (Target).Is_Predefined and then not Get_Node (Op).Is_Predefined)
-                  then
-                     Target := Op;
+         declare
+            PVec : constant Node_Vecs.Vector := Name_Nodes_Maps.Element (Pos);
+         begin
+            for PI in Node_Vecs.First_Index (PVec) .. Node_Vecs.Last_Index (PVec) loop
+               declare
+                  Def : constant Node_Id := Node_Vecs.Element (PVec, PI);
+                  Op  : constant Node_Id := Decl_Of_Def_Name (Def);
+               begin
+                  if Node_Valid (Op) and then Matches_Act_Bin_Bool (Op) then
+                     if not Node_Valid (Target)
+                       or else (Get_Node (Target).Is_Predefined and then not Get_Node (Op).Is_Predefined)
+                     then
+                        Target := Op;
+                     end if;
                   end if;
-               end if;
-            end;
-         end loop;
+               end;
+            end loop;
+         end;
       end Search_Map;
 
       procedure Search_Pkg (Pkg : Node_Id) is
@@ -1312,20 +1348,20 @@ package body A95_Sem.Generics is
          if not Node_Valid (Pkg) then
             return;
          end if;
-         if S.Vis_Syms.Contains (Pkg) then
-            Search_Map (S.Vis_Syms.Element (Pkg), Eq_Key, Prim_Eq);
-            Search_Map (S.Vis_Syms.Element (Pkg), Neq_Key, Prim_Neq);
+         if Owner_Sym_Maps.Contains (S.Vis_Syms, Pkg) then
+            Search_Map (Owner_Sym_Maps.Element (S.Vis_Syms, Pkg), Eq_Key, Prim_Eq);
+            Search_Map (Owner_Sym_Maps.Element (S.Vis_Syms, Pkg), Neq_Key, Prim_Neq);
          end if;
-         if S.Priv_Syms.Contains (Pkg) and then Can_See_Private_Part (S, Pkg) then
-            Search_Map (S.Priv_Syms.Element (Pkg), Eq_Key, Prim_Eq);
-            Search_Map (S.Priv_Syms.Element (Pkg), Neq_Key, Prim_Neq);
+         if Owner_Sym_Maps.Contains (S.Priv_Syms, Pkg) and then Can_See_Private_Part (S, Pkg) then
+            Search_Map (Owner_Sym_Maps.Element (S.Priv_Syms, Pkg), Eq_Key, Prim_Eq);
+            Search_Map (Owner_Sym_Maps.Element (S.Priv_Syms, Pkg), Neq_Key, Prim_Neq);
          end if;
-         for SI in S.Scopes.First_Index .. S.Scopes.Last_Index loop
+         for SI in Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
             declare
-               Sc : constant Scope_Rec := S.Scopes.Element (SI);
+               Sc : constant Scope_Rec := Scope_Vecs.Element (S.Scopes, SI);
             begin
                if Sc.Owner_Node = Pkg
-                 and then Sc.Kind in SK_Package_Vis | SK_Package_Priv | SK_Generic
+                 and then (Sc.Kind = SK_Package_Vis or else Sc.Kind = SK_Package_Priv or else Sc.Kind = SK_Generic)
                then
                   Search_Map (Sc.Decls, Eq_Key, Prim_Eq);
                   Search_Map (Sc.Decls, Neq_Key, Prim_Neq);
@@ -1367,8 +1403,8 @@ package body A95_Sem.Generics is
             return P;
          end Make_Param;
       begin
-         PList.Append (Make_Param ("Left"));
-         PList.Append (Make_Param ("Right"));
+         Node_Vecs.Append (PList, Make_Param ("Left"));
+         Node_Vecs.Append (PList, Make_Param ("Right"));
 
          ONR.Def_Name_Kind        := A_Defining_Operator_Symbol;
          ONR.Op_Kind              := Op_K;
@@ -1430,7 +1466,7 @@ package body A95_Sem.Generics is
 
    -- Analyze parameter profile of a formal or generic subprogram
    procedure Analyze_Generic_Params
-     (S           : in out Sem_Context;
+     (S           : Sem_Context;
       Params      : List_Slice;
       Is_Function : Boolean)
    is
@@ -1447,7 +1483,7 @@ package body A95_Sem.Generics is
                   if Node_Valid (PR.C1) then
                      PT := Resolve_Subtype_Mark (S, PR.C1);
                   end if;
-                  if Is_Function and then PR.Mode_Kind in An_Out_Mode | An_In_Out_Mode then
+                  if Is_Function and then (PR.Mode_Kind = An_Out_Mode or else PR.Mode_Kind = An_In_Out_Mode) then
                      Sem_Error
                        (S, P,
                         "Ada 95 function parameters must have mode 'in' or be access parameters (RM 6.1)");
@@ -1462,7 +1498,7 @@ package body A95_Sem.Generics is
                      end;
                   end if;
                   PR.Sem_Type    := PT;
-                  PR.Is_Constant := (PR.Mode_Kind in A_Default_In_Mode | An_In_Mode);
+                  PR.Is_Constant := ((PR.Mode_Kind = A_Default_In_Mode or else PR.Mode_Kind = An_In_Mode));
                   Set_Node (P, PR);
                   for J in 1 .. List_Length (PR.L1) loop
                      declare
@@ -1573,13 +1609,17 @@ package body A95_Sem.Generics is
       declare
          function Is_Current_Generic_Instance (G_Decl : Node_Id) return Boolean is
          begin
-            for Sc of S.Scopes loop
-               if Node_Valid (Sc.Owner_Node)
-                 and then (Sc.Owner_Node = G_Decl
-                           or else Get_Node (Sc.Owner_Node).Sem_Decl = G_Decl)
-               then
-                  return True;
-               end if;
+            for SI in Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
+               declare
+                  Sc : constant Scope_Rec := Scope_Vecs.Element (S.Scopes, SI);
+               begin
+                  if Node_Valid (Sc.Owner_Node)
+                    and then (Sc.Owner_Node = G_Decl
+                              or else Get_Node (Sc.Owner_Node).Sem_Decl = G_Decl)
+                  then
+                     return True;
+                  end if;
+               end;
             end loop;
             return False;
          end Is_Current_Generic_Instance;
@@ -1589,17 +1629,14 @@ package body A95_Sem.Generics is
                if not Is_Current_Generic_Instance (Cand_Decl) then
                   return False;
                end if;
-            elsif CR.Decl_Kind not in A_Procedure_Declaration | A_Procedure_Body_Declaration |
-                                   A_Procedure_Body_Stub | A_Procedure_Renaming_Declaration |
-                                   A_Procedure_Instantiation | A_Formal_Procedure_Declaration |
-                                   An_Entry_Declaration
+            elsif (CR.Decl_Kind /= A_Procedure_Declaration and then CR.Decl_Kind /= A_Procedure_Body_Declaration and then CR.Decl_Kind /= A_Procedure_Body_Stub and then CR.Decl_Kind /= A_Procedure_Renaming_Declaration and then CR.Decl_Kind /= A_Procedure_Instantiation and then CR.Decl_Kind /= A_Formal_Procedure_Declaration and then CR.Decl_Kind /= An_Entry_Declaration)
             then
                return False;
             end if;
          else
             if CR.Decl_Kind = An_Enumeration_Literal_Specification then
                -- Parameterless function can match an enumeration literal
-               if not F_Params.Is_Empty then
+               if not Param_Info_Vecs.Is_Empty (F_Params) then
                   return False;
                end if;
                declare
@@ -1611,9 +1648,7 @@ package body A95_Sem.Generics is
                if not Is_Current_Generic_Instance (Cand_Decl) then
                   return False;
                end if;
-            elsif CR.Decl_Kind not in A_Function_Declaration | A_Function_Body_Declaration |
-                                      A_Function_Renaming_Declaration | A_Function_Instantiation |
-                                      A_Formal_Function_Declaration
+            elsif (CR.Decl_Kind /= A_Function_Declaration and then CR.Decl_Kind /= A_Function_Body_Declaration and then CR.Decl_Kind /= A_Function_Renaming_Declaration and then CR.Decl_Kind /= A_Function_Instantiation and then CR.Decl_Kind /= A_Formal_Function_Declaration)
             then
                return False;
             end if;
@@ -1624,34 +1659,39 @@ package body A95_Sem.Generics is
       declare
          Check_Decl : Node_Id := Cand_Decl;
       begin
-         if CR.Decl_Kind in A_Procedure_Instantiation | A_Function_Instantiation
+         if (CR.Decl_Kind = A_Procedure_Instantiation or else CR.Decl_Kind = A_Function_Instantiation)
            and then Node_Valid (CR.Sem_Decl)
          then
             Check_Decl := CR.Sem_Decl;
          end if;
          C_Params := Param_Infos_Of_Slice
            (Get_Node (Check_Decl).L2, Actual_Map, Apply_Sub => False);
-         if Natural (F_Params.Length) /= Natural (C_Params.Length) then
+         if Natural (Param_Info_Vecs.Length (F_Params)) /= Natural (Param_Info_Vecs.Length (C_Params)) then
             return False;
          end if;
-         for I in 1 .. Natural (F_Params.Length) loop
-            if (Check_Mode and then F_Params (I).Mode /= C_Params (I).Mode)
-              or else F_Params (I).Is_Acc /= C_Params (I).Is_Acc
-            then
-               return False;
-            end if;
-            if Node_Valid (F_Params (I).P_Type) and then Node_Valid (C_Params (I).P_Type) then
-               if F_Params (I).Is_Acc then
-                  if not Types_Conform_For_Formal
-                    (Designated_Type (C_Params (I).P_Type),
-                     Designated_Type (F_Params (I).P_Type))
-                  then
-                     return False;
-                  end if;
-               elsif not Types_Conform_For_Formal (C_Params (I).P_Type, F_Params (I).P_Type) then
+         for I in 1 .. Natural (Param_Info_Vecs.Length (F_Params)) loop
+            declare
+               FP_I : constant Param_Info := Param_Info_Vecs.Element (F_Params, I);
+               CP_I : constant Param_Info := Param_Info_Vecs.Element (C_Params, I);
+            begin
+               if (Check_Mode and then FP_I.Mode /= CP_I.Mode)
+                 or else FP_I.Is_Acc /= CP_I.Is_Acc
+               then
                   return False;
                end if;
-            end if;
+               if Node_Valid (FP_I.P_Type) and then Node_Valid (CP_I.P_Type) then
+                  if FP_I.Is_Acc then
+                     if not Types_Conform_For_Formal
+                       (Designated_Type (CP_I.P_Type),
+                        Designated_Type (FP_I.P_Type))
+                     then
+                        return False;
+                     end if;
+                  elsif not Types_Conform_For_Formal (CP_I.P_Type, FP_I.P_Type) then
+                     return False;
+                  end if;
+               end if;
+            end;
          end loop;
 
          if Is_Func then
@@ -1687,8 +1727,9 @@ package body A95_Sem.Generics is
       Win_Cand    := Nil_Node_Id;
       Match_Cnt   := 0;
 
-      for C of Cands loop
+      for CI in Node_Vecs.First_Index (Cands) .. Node_Vecs.Last_Index (Cands) loop
          declare
+            C  : constant Node_Id := Node_Vecs.Element (Cands, CI);
             CD : constant Node_Id := Decl_Of_Def_Name (C);
          begin
             if Node_Valid (CD)
@@ -1730,29 +1771,35 @@ package body A95_Sem.Generics is
 
    -- RM 12.6(4,10): Validate an attribute reference (e.g. T'Succ, T'Image, T'Read)
    -- as a formal subprogram actual or explicit name default.
-   function Attr_Subp_Matches_Formal
-     (S          : in out Sem_Context;
+   procedure Attr_Subp_Matches_Formal
+     (S          : Sem_Context;
       Formal_D   : Node_Id;
       Attr_Node  : Node_Id;
       Actual_Map : Node_Node_Maps.Map;
       Apply_Sub  : Boolean;
-      Out_Pfx_T  : out Node_Id) return Boolean
+      Out_Pfx_T  : out Node_Id;
+      Matches    : out Boolean)
    is
       FR    : constant Node_Rec := Get_Node (Formal_D);
       AR    : constant Node_Rec := Get_Node (Attr_Node);
       Is_Fn : constant Boolean := (FR.Decl_Kind = A_Formal_Function_Declaration);
       F_Ps  : constant Param_Info_Vecs.Vector :=
         Param_Infos_Of_Slice (FR.L2, Actual_Map, Apply_Sub => Apply_Sub);
-      F_Ret : constant Node_Id :=
-        (if Is_Fn then
-           (if Apply_Sub then Subst_Type (FR.Sem_Type, Actual_Map) else FR.Sem_Type)
-         else Nil_Node_Id);
+      F_Ret : Node_Id := Nil_Node_Id;
       Pfx_T : Node_Id := Nil_Node_Id;
       Profs : Profile_Param_Vecs.Vector;
    begin
       Out_Pfx_T := Nil_Node_Id;
+      Matches   := False;
+      if Is_Fn then
+         if Apply_Sub then
+            F_Ret := Subst_Type (FR.Sem_Type, Actual_Map);
+         else
+            F_Ret := FR.Sem_Type;
+         end if;
+      end if;
       if AR.Elem_Kind /= An_Expression or else AR.Expr_Kind /= An_Attribute_Reference then
-         return False;
+         return;
       end if;
 
       if Apply_Sub and then Node_Valid (AR.Sem_Decl) then
@@ -1764,18 +1811,21 @@ package body A95_Sem.Generics is
          end if;
       end if;
       if not Node_Valid (Pfx_T) then
-         return False;
+         return;
       end if;
       Out_Pfx_T := Pfx_T;
 
-      for PI of F_Ps loop
-         Profs.Append
-           ((Param_Type => PI.P_Type,
-             Mode       => PI.Mode,
-             Is_Access  => PI.Is_Acc));
+      for I in Param_Info_Vecs.First_Index (F_Ps) .. Param_Info_Vecs.Last_Index (F_Ps) loop
+         declare
+            PI : constant Param_Info := Param_Info_Vecs.Element (F_Ps, I);
+         begin
+            Profile_Param_Vecs.Append (Profs, (Param_Type => PI.P_Type,
+                Mode       => PI.Mode,
+                Is_Access  => PI.Is_Acc));
+         end;
       end loop;
 
-      return Attr_Profile_Conforms
+      Matches := Attr_Profile_Conforms
         (S        => S,
          Attr_K   => AR.Attr_Kind,
          Pfx_T    => Pfx_T,
@@ -1788,7 +1838,7 @@ package body A95_Sem.Generics is
    -- RM 12.7(5-8, 10): Resolve & validate an actual package for a generic formal
    -- package (used both in generic instantiations and nested formal package specs).
    procedure Resolve_And_Validate_Formal_Pkg_Actual
-     (S          : in out Sem_Context;
+     (S          : Sem_Context;
       FD         : Node_Id;
       FN         : Node_Id;
       Act        : Node_Id;
@@ -1802,15 +1852,13 @@ package body A95_Sem.Generics is
    begin
       Act_Pkg := Nil_Node_Id;
 
-      for C of Cands loop
+      for CI in Node_Vecs.First_Index (Cands) .. Node_Vecs.Last_Index (Cands) loop
          declare
+            C  : constant Node_Id := Node_Vecs.Element (Cands, CI);
             CD : constant Node_Id := Unwind_Package_Renaming (Decl_Of_Def_Name (C));
          begin
             if Node_Valid (CD)
-              and then Get_Node (CD).Decl_Kind in
-                A_Package_Instantiation |
-                A_Formal_Package_Declaration |
-                A_Formal_Package_Declaration_With_Box
+              and then (Get_Node (CD).Decl_Kind = A_Package_Instantiation or else Get_Node (CD).Decl_Kind = A_Formal_Package_Declaration or else Get_Node (CD).Decl_Kind = A_Formal_Package_Declaration_With_Box)
             then
                Act_Pkg := CD;
                declare
@@ -1884,11 +1932,7 @@ package body A95_Sem.Generics is
                               return Nil_Node_Id;
                            end if;
                         elsif CR.Elem_Kind = A_Declaration
-                          and then CR.Decl_Kind in
-                            An_Object_Renaming_Declaration
-                            | A_Procedure_Renaming_Declaration
-                            | A_Function_Renaming_Declaration
-                            | A_Package_Renaming_Declaration
+                          and then (CR.Decl_Kind = An_Object_Renaming_Declaration or else CR.Decl_Kind = A_Procedure_Renaming_Declaration or else CR.Decl_Kind = A_Function_Renaming_Declaration or else CR.Decl_Kind = A_Package_Renaming_Declaration)
                           and then Node_Valid (CR.C2)
                         then
                            Cur := CR.C2;
@@ -1945,7 +1989,7 @@ package body A95_Sem.Generics is
             begin
                Collect_Formal_Params (Get_Node (Want_Gen).L5, GP_Names, GP_Decls);
                declare
-                  Num_GP   : constant Natural := Natural (GP_Names.Length);
+                  Num_GP   : constant Natural := Natural (Node_Vecs.Length (GP_Names));
                   Expl_Act : Node_Id_Array (1 .. Num_GP) := (others => Nil_Node_Id);
                   Has_Expl : Boolean_Array (1 .. Num_GP) := (others => False);
                   Pos_AI   : Natural := 0;
@@ -1964,7 +2008,7 @@ package body A95_Sem.Generics is
                         else
                            for GI in 1 .. Num_GP loop
                               if Same_Name
-                                (Simple_Name (GP_Names (GI)), Simple_Name (FAR.C1))
+                                (Simple_Name (Node_Vecs.Element (GP_Names, GI)), Simple_Name (FAR.C1))
                               then
                                  Expl_Act (GI) := FAR.C2;
                                  Has_Expl (GI) := True;
@@ -1977,41 +2021,47 @@ package body A95_Sem.Generics is
 
                   for GI in 1 .. Num_GP loop
                      declare
-                        GP_N     : constant Node_Id := GP_Names (GI);
-                        FP_F     : constant Node_Id := GP_Decls (GI);
+                        GP_N     : constant Node_Id := Node_Vecs.Element (GP_Names, GI);
+                        FP_F     : constant Node_Id := Node_Vecs.Element (GP_Decls, GI);
                         FP_FK    : constant Declaration_Kinds := Get_Node (FP_F).Decl_Kind;
-                        Act_Key  : constant Node_Id :=
-                          (if AP_Info.Inst_Actuals.Contains (GP_N) then GP_N
-                           elsif AP_Info.Inst_Actuals.Contains (FP_F) then FP_F
-                           else Nil_Node_Id);
-                        FP_Act_N : Node_Id :=
-                          (if Has_Expl (GI) then Expl_Act (GI)
-                           elsif FP_Info.Inst_Actuals.Contains (GP_N)
-                           then FP_Info.Inst_Actuals.Element (GP_N)
-                           elsif FP_Info.Inst_Actuals.Contains (FP_F)
-                           then FP_Info.Inst_Actuals.Element (FP_F)
-                           else Nil_Node_Id);
+                        Act_Key  : Node_Id := Nil_Node_Id;
+                        FP_Act_N : Node_Id := Nil_Node_Id;
                      begin
+                        if Node_Node_Maps.Contains (AP_Info.Inst_Actuals, GP_N) then
+                           Act_Key := GP_N;
+                        elsif Node_Node_Maps.Contains (AP_Info.Inst_Actuals, FP_F) then
+                           Act_Key := FP_F;
+                        end if;
+                        if Has_Expl (GI) then
+                           FP_Act_N := Expl_Act (GI);
+                        elsif Node_Node_Maps.Contains (FP_Info.Inst_Actuals, GP_N) then
+                           FP_Act_N := Node_Node_Maps.Element (FP_Info.Inst_Actuals, GP_N);
+                        elsif Node_Node_Maps.Contains (FP_Info.Inst_Actuals, FP_F) then
+                           FP_Act_N := Node_Node_Maps.Element (FP_Info.Inst_Actuals, FP_F);
+                        end if;
                         if Node_Valid (Act_Key) then
                            if FP_FK = A_Formal_Type_Declaration
                              and then Node_Valid (FP_Act_N)
                            then
                               declare
-                                 Raw_Exp : constant Node_Id :=
-                                   (if Get_Node (FP_Act_N).Elem_Kind = A_Declaration
-                                    then FP_Act_N
-                                    elsif Node_Valid (Get_Node (FP_Act_N).Sem_Type)
-                                    then Get_Node (FP_Act_N).Sem_Type
-                                    elsif Node_Valid (Get_Node (FP_Act_N).Sem_Decl)
-                                    then Get_Node (FP_Act_N).Sem_Decl
-                                    else Resolve_Subtype_Mark (S, FP_Act_N));
-                                 Exp_T   : constant Node_Id :=
-                                   Subst_Type (Raw_Exp, Actual_Map);
+                                 Raw_Exp : Node_Id;
+                                 Exp_T   : Node_Id;
                                  Got_T   : constant Node_Id :=
-                                   AP_Info.Inst_Actuals.Element (Act_Key);
-                                 Exp_Box : constant Node_Id := Box_Formal_Type_Alias (Exp_T);
+                                   Node_Node_Maps.Element (AP_Info.Inst_Actuals, Act_Key);
+                                 Exp_Box : Node_Id;
                                  Got_Box : constant Node_Id := Box_Formal_Type_Alias (Got_T);
                               begin
+                                 if Get_Node (FP_Act_N).Elem_Kind = A_Declaration then
+                                    Raw_Exp := FP_Act_N;
+                                 elsif Node_Valid (Get_Node (FP_Act_N).Sem_Type) then
+                                    Raw_Exp := Get_Node (FP_Act_N).Sem_Type;
+                                 elsif Node_Valid (Get_Node (FP_Act_N).Sem_Decl) then
+                                    Raw_Exp := Get_Node (FP_Act_N).Sem_Decl;
+                                 else
+                                    Raw_Exp := Resolve_Subtype_Mark (S, FP_Act_N);
+                                 end if;
+                                 Exp_T   := Subst_Type (Raw_Exp, Actual_Map);
+                                 Exp_Box := Box_Formal_Type_Alias (Exp_T);
                                  if Node_Valid (Exp_T) and then Node_Valid (Got_T)
                                    and then (((Node_Valid (Exp_Box) or else Node_Valid (Got_Box))
                                               and then Exp_Box /= Got_Box)
@@ -2033,11 +2083,11 @@ package body A95_Sem.Generics is
                                  declare
                                     FP_Act   : Node_Id := FP_Act_N;
                                     Inst_Act : constant Node_Id :=
-                                      AP_Info.Inst_Actuals.Element (Act_Key);
+                                      Node_Node_Maps.Element (AP_Info.Inst_Actuals, Act_Key);
                                     Raw_D    : constant Node_Id := Unwind_Entity_Decl (FP_Act);
                                  begin
-                                    if Node_Valid (Raw_D) and then Actual_Map.Contains (Raw_D) then
-                                       FP_Act := Actual_Map.Element (Raw_D);
+                                    if Node_Valid (Raw_D) and then Node_Node_Maps.Contains (Actual_Map, Raw_D) then
+                                       FP_Act := Node_Node_Maps.Element (Actual_Map, Raw_D);
                                     end if;
                                     if Get_Node (FP_F).Mode_Kind = An_In_Out_Mode then
                                        if not Same_Entity_Or_Inst
@@ -2073,18 +2123,17 @@ package body A95_Sem.Generics is
                                     end if;
                                  end;
                               end if;
-                           elsif FP_FK in
-                             A_Formal_Procedure_Declaration | A_Formal_Function_Declaration
+                           elsif (FP_FK = A_Formal_Procedure_Declaration or else FP_FK = A_Formal_Function_Declaration)
                            then
                               if Node_Valid (FP_Act_N) then
                                  declare
                                     FP_S     : Node_Id := Unwind_Entity_Decl (FP_Act_N);
                                     Inst_S   : constant Node_Id :=
-                                      Unwind_Entity_Decl (AP_Info.Inst_Actuals.Element (Act_Key));
+                                      Unwind_Entity_Decl (Node_Node_Maps.Element (AP_Info.Inst_Actuals, Act_Key));
                                     FP_S_Par : Node_Id := Nil_Node_Id;
                                  begin
-                                    if Node_Valid (FP_S) and then Actual_Map.Contains (FP_S) then
-                                       FP_S := Unwind_Entity_Decl (Actual_Map.Element (FP_S));
+                                    if Node_Valid (FP_S) and then Node_Node_Maps.Contains (Actual_Map, FP_S) then
+                                       FP_S := Unwind_Entity_Decl (Node_Node_Maps.Element (Actual_Map, FP_S));
                                     end if;
                                     -- Skip rejecting if defaulted FP_S is an
                                     -- unsubstituted op of Want_Gen's own formal type.
@@ -2109,17 +2158,16 @@ package body A95_Sem.Generics is
                                     end if;
                                  end;
                               end if;
-                           elsif FP_FK in
-                             A_Formal_Package_Declaration | A_Formal_Package_Declaration_With_Box
+                           elsif (FP_FK = A_Formal_Package_Declaration or else FP_FK = A_Formal_Package_Declaration_With_Box)
                            then
                               if Node_Valid (FP_Act_N) then
                                  declare
                                     FP_P   : Node_Id := Unwind_Entity_Decl (FP_Act_N);
                                     Inst_P : constant Node_Id :=
-                                      Unwind_Entity_Decl (AP_Info.Inst_Actuals.Element (Act_Key));
+                                      Unwind_Entity_Decl (Node_Node_Maps.Element (AP_Info.Inst_Actuals, Act_Key));
                                  begin
-                                    if Node_Valid (FP_P) and then Actual_Map.Contains (FP_P) then
-                                       FP_P := Unwind_Entity_Decl (Actual_Map.Element (FP_P));
+                                    if Node_Valid (FP_P) and then Node_Node_Maps.Contains (Actual_Map, FP_P) then
+                                       FP_P := Unwind_Entity_Decl (Node_Node_Maps.Element (Actual_Map, FP_P));
                                     end if;
                                     if Node_Valid (FP_P) and then Node_Valid (Inst_P)
                                       and then not Same_Entity_Or_Inst (FP_P, Inst_P)
@@ -2139,8 +2187,8 @@ package body A95_Sem.Generics is
          end if;
       end;
 
-      Actual_Map.Include (FD, Act_Pkg);
-      Actual_Map.Include (FN, Act_Pkg);
+      Node_Node_Maps.Include (Actual_Map, FD, Act_Pkg);
+      Node_Node_Maps.Include (Actual_Map, FN, Act_Pkg);
       -- Merge formal package instance actuals so subsequent formals
       -- referencing H.Elem substitute to Act_Elem (RM 12.7(10)).
       if Has_Sem (Act_Pkg) then
@@ -2150,19 +2198,25 @@ package body A95_Sem.Generics is
             -- Also bind FD's own formal aliases directly so multiple formal packages
             -- of the same generic template do not clobber each other's substitutions.
             if Has_Sem (FD) then
-               for FDef of Get_Sem (S, FD).Formal_Alias_Defs loop
+               declare
+                  FDefs : constant Node_Vecs.Vector := Get_Sem (S, FD).Formal_Alias_Defs;
+               begin
+               for FI in Node_Vecs.First_Index (FDefs) .. Node_Vecs.Last_Index (FDefs) loop
                   declare
+                     FDef  : constant Node_Id := Node_Vecs.Element (FDefs, FI);
                      FDecl : constant Node_Id := Decl_Of_Def_Name (FDef);
-                     Orig  : constant Node_Id :=
-                       (if Node_Valid (FDecl) then Get_Node (FDecl).Sem_Inst_From
-                        else Nil_Node_Id);
+                     Orig  : Node_Id := Nil_Node_Id;
                   begin
-                     if Node_Valid (Orig) and then Act_Info.Inst_Actuals.Contains (Orig) then
-                        Actual_Map.Include (FDecl, Act_Info.Inst_Actuals.Element (Orig));
-                        Actual_Map.Include (FDef, Act_Info.Inst_Actuals.Element (Orig));
+                     if Node_Valid (FDecl) then
+                        Orig := Get_Node (FDecl).Sem_Inst_From;
+                     end if;
+                     if Node_Valid (Orig) and then Node_Node_Maps.Contains (Act_Info.Inst_Actuals, Orig) then
+                        Node_Node_Maps.Include (Actual_Map, FDecl, Node_Node_Maps.Element (Act_Info.Inst_Actuals, Orig));
+                        Node_Node_Maps.Include (Actual_Map, FDef, Node_Node_Maps.Element (Act_Info.Inst_Actuals, Orig));
                      end if;
                   end;
                end loop;
+               end;
             end if;
             Merge_Actual_Map (Actual_Map, Act_Info.Inst_Actuals);
          end;
@@ -2172,7 +2226,7 @@ package body A95_Sem.Generics is
    -- Create formal-to-actual alias declarations in the active SK_Generic scope
    -- (shared by Instantiate_Formal_Package_Spec and Analyze_Generic_Instantiation).
    procedure Bind_Formal_Aliases
-     (S                 : in out Sem_Context;
+     (S                 : Sem_Context;
       Owner_Decl        : Node_Id;
       Formal_Names      : Node_Vecs.Vector;
       Formal_Decls      : Node_Vecs.Vector;
@@ -2188,13 +2242,13 @@ package body A95_Sem.Generics is
       Is_Box_FP : constant Boolean :=
         (not Is_Full_Inst) and then ORec.Decl_Kind = A_Formal_Package_Declaration_With_Box;
    begin
-      Formal_Alias_Defs.Clear;
-      Formal_Objs.Clear;
+      Node_Vecs.Clear (Formal_Alias_Defs);
+      Node_Vecs.Clear (Formal_Objs);
 
-      for K in 1 .. Natural (Formal_Names.Length) loop
+      for K in 1 .. Natural (Node_Vecs.Length (Formal_Names)) loop
          declare
-            FD    : constant Node_Id  := Formal_Decls (K);
-            FN    : constant Node_Id  := Formal_Names (K);
+            FD    : constant Node_Id  := Node_Vecs.Element (Formal_Decls, K);
+            FN    : constant Node_Id  := Node_Vecs.Element (Formal_Names, K);
             FR    : constant Node_Rec := Get_Node (FD);
             Act_D : constant Node_Id  := Resolved_Act (K);
             Alias : constant Node_Id  := New_Node (ORec.Unit, A_Declaration, ORec.Span);
@@ -2263,9 +2317,7 @@ package body A95_Sem.Generics is
                         then
                            Enter_Actual_Derived_Primitives (S, Act_D, FD, Actual_Map);
                         elsif Is_Full_Inst
-                          and then Get_Node (FR.C2).Formal_Type_Kind in
-                            A_Formal_Private_Type_Definition
-                            | A_Formal_Tagged_Private_Type_Definition
+                          and then (Get_Node (FR.C2).Formal_Type_Kind = A_Formal_Private_Type_Definition or else Get_Node (FR.C2).Formal_Type_Kind = A_Formal_Tagged_Private_Type_Definition)
                           and then not Is_Limited (FD)
                         then
                            Enter_Actual_Primitive_Eq (S, Act_D);
@@ -2276,13 +2328,13 @@ package body A95_Sem.Generics is
                      Set_Node (ADef, ADR);
                   end if;
                   Enter_Decl (S, ADef, Allow_Over => False, Check_Homo => False);
-                  Formal_Alias_Defs.Append (ADef);
+                  Node_Vecs.Append (Formal_Alias_Defs, ADef);
 
                when A_Formal_Object_Declaration =>
                   declare
                      Exp_T  : constant Node_Id := Subst_Type (FR.Sem_Type, Actual_Map);
                      Is_C   : constant Boolean :=
-                       (FR.Mode_Kind in A_Default_In_Mode | An_In_Mode);
+                       ((FR.Mode_Kind = A_Default_In_Mode or else FR.Mode_Kind = An_In_Mode));
                      Init_N : Node_Id := Act_Expr_N (K);
                   begin
                      if Is_Full_Inst and then Is_C
@@ -2292,15 +2344,16 @@ package body A95_Sem.Generics is
                         -- formals bind to their aliases.
                         declare
                            Def_Map    : Node_Node_Maps.Map;
-                           Cloned_Def : constant Node_Id :=
-                             Clone_Subtree
-                               (Root      => FR.C2,
-                                Dest_Unit => ORec.Unit,
-                                New_Par   => Alias,
-                                Node_Map  => Def_Map,
-                                Mark_Inst => True);
+                           Cloned_Def : Node_Id;
                            Ignored    : Node_Id;
                         begin
+                           Clone_Subtree
+                             (Root      => FR.C2,
+                              Dest_Unit => ORec.Unit,
+                              New_Par   => Alias,
+                              Node_Map  => Def_Map,
+                              Result    => Cloned_Def,
+                              Mark_Inst => True);
                            Reset_Cloned_Semantics (Cloned_Def);
                            Ignored := Resolve_Expr (S, Cloned_Def, Expected_T => Exp_T);
                            pragma Unreferenced (Ignored);
@@ -2308,9 +2361,11 @@ package body A95_Sem.Generics is
                         end;
                      end if;
 
-                     AR.Decl_Kind    :=
-                       (if Is_C then A_Constant_Declaration
-                        else An_Object_Renaming_Declaration);
+                     if Is_C then
+                        AR.Decl_Kind := A_Constant_Declaration;
+                     else
+                        AR.Decl_Kind := An_Object_Renaming_Declaration;
+                     end if;
                      AR.C2           := Init_N;
                      AR.Sem_Type     := Exp_T;
                      AR.Sem_Decl     := Act_D;
@@ -2343,9 +2398,9 @@ package body A95_Sem.Generics is
                      Set_Node (Alias, AR);
                      Set_Node (ADef, ADR);
                      Enter_Decl (S, ADef, Allow_Over => False, Check_Homo => False);
-                     Formal_Alias_Defs.Append (ADef);
+                     Node_Vecs.Append (Formal_Alias_Defs, ADef);
                      if Is_Full_Inst then
-                        Formal_Objs.Append (Alias);
+                        Node_Vecs.Append (Formal_Objs, Alias);
                      end if;
                   end;
 
@@ -2367,11 +2422,13 @@ package body A95_Sem.Generics is
                         for PI in 1 .. List_Length (FR.L2) loop
                            declare
                               OP : constant Node_Id := List_Item (FR.L2, PI);
-                              NP : constant Node_Id :=
-                                Clone_Subtree (OP, ORec.Unit, Alias, P_Map);
-                              PR : Node_Rec := Get_Node (NP);
-                              ST : constant Node_Id := Subst_Type (PR.Sem_Type, Actual_Map);
+                              NP : Node_Id;
+                              PR : Node_Rec;
+                              ST : Node_Id;
                            begin
+                              Clone_Subtree (OP, ORec.Unit, Alias, P_Map, NP);
+                              PR := Get_Node (NP);
+                              ST := Subst_Type (PR.Sem_Type, Actual_Map);
                               PR.Sem_Type := ST;
                               Set_Node (NP, PR);
                               if Node_Valid (PR.C1) and then Node_Valid (ST) then
@@ -2402,7 +2459,7 @@ package body A95_Sem.Generics is
                                     Set_Node (PN, PNR);
                                  end;
                               end loop;
-                              New_Ps.Append (NP);
+                              Node_Vecs.Append (New_Ps, NP);
                            end;
                         end loop;
                         AR.L2 := Make_List (New_Ps, Parent => Alias);
@@ -2417,8 +2474,7 @@ package body A95_Sem.Generics is
                         declare
                            Src_Subp : Node_Id := Act_D;
                         begin
-                           if Get_Node (Act_D).Decl_Kind in
-                             A_Procedure_Instantiation | A_Function_Instantiation
+                           if (Get_Node (Act_D).Decl_Kind = A_Procedure_Instantiation or else Get_Node (Act_D).Decl_Kind = A_Function_Instantiation)
                              and then Node_Valid (Get_Node (Act_D).Sem_Decl)
                            then
                               Src_Subp := Get_Node (Act_D).Sem_Decl;
@@ -2444,7 +2500,7 @@ package body A95_Sem.Generics is
                   Set_Node (Alias, AR);
                   Set_Node (ADef, ADR);
                   Enter_Decl (S, ADef, Allow_Over => True, Check_Homo => False);
-                  Formal_Alias_Defs.Append (ADef);
+                  Node_Vecs.Append (Formal_Alias_Defs, ADef);
                   if Is_Full_Inst and then FR.Decl_Kind = A_Formal_Function_Declaration then
                      declare
                         Neq_Def : Node_Id;
@@ -2452,7 +2508,7 @@ package body A95_Sem.Generics is
                         A95_Sem.Decls.Synthesize_Implicit_Neq
                           (S, Alias, Neq_Def, Allow_Implicit => True);
                         if Node_Valid (Neq_Def) then
-                           Formal_Alias_Defs.Append (Neq_Def);
+                           Node_Vecs.Append (Formal_Alias_Defs, Neq_Def);
                         end if;
                      end;
                   end if;
@@ -2468,15 +2524,19 @@ package body A95_Sem.Generics is
                   if Node_Valid (Act_D)
                     and then FR.Decl_Kind = A_Formal_Package_Declaration_With_Box
                     and then Has_Sem (Act_D)
-                    and then not Get_Sem (S, Act_D).Formal_Alias_Defs.Is_Empty
+                    and then not Node_Vecs.Is_Empty (Get_Sem (S, Act_D).Formal_Alias_Defs)
                   then
                      Copy_Owner_Syms (S, Act_D, Alias, Copy_Priv => True);
-                     for FDef of Get_Sem (S, Act_D).Formal_Alias_Defs loop
-                        Add_Owner_Sym (S, Alias, FDef, Is_Private => False);
-                     end loop;
+                     declare
+                        ADefs : constant Node_Vecs.Vector := Get_Sem (S, Act_D).Formal_Alias_Defs;
+                     begin
+                        for AI in Node_Vecs.First_Index (ADefs) .. Node_Vecs.Last_Index (ADefs) loop
+                           Add_Owner_Sym (S, Alias, Node_Vecs.Element (ADefs, AI), Is_Private => False);
+                        end loop;
+                     end;
                   end if;
                   Enter_Decl (S, ADef, Allow_Over => False, Check_Homo => False);
-                  Formal_Alias_Defs.Append (ADef);
+                  Node_Vecs.Append (Formal_Alias_Defs, ADef);
 
                when others =>
                   null;
@@ -2486,16 +2546,10 @@ package body A95_Sem.Generics is
             -- formal packages so passing them to formal packages with explicit
             -- actuals checks against the box package's own formal aliases.
             if Is_Box_FP and then not Has_Actual (K)
-              and then FR.Decl_Kind in
-                A_Formal_Type_Declaration
-                | A_Formal_Object_Declaration
-                | A_Formal_Procedure_Declaration
-                | A_Formal_Function_Declaration
-                | A_Formal_Package_Declaration
-                | A_Formal_Package_Declaration_With_Box
+              and then (FR.Decl_Kind = A_Formal_Type_Declaration or else FR.Decl_Kind = A_Formal_Object_Declaration or else FR.Decl_Kind = A_Formal_Procedure_Declaration or else FR.Decl_Kind = A_Formal_Function_Declaration or else FR.Decl_Kind = A_Formal_Package_Declaration or else FR.Decl_Kind = A_Formal_Package_Declaration_With_Box)
             then
-               Actual_Map.Include (FD, Alias);
-               Actual_Map.Include (FN, Alias);
+               Node_Node_Maps.Include (Actual_Map, FD, Alias);
+               Node_Node_Maps.Include (Actual_Map, FN, Alias);
             end if;
          end;
       end loop;
@@ -2503,7 +2557,7 @@ package body A95_Sem.Generics is
 
    -- Forward declaration so formal package spec instantiation can validate actuals
    procedure Validate_Formal_Type_Actual
-     (S          : in out Sem_Context;
+     (S          : Sem_Context;
       Formal_D   : Node_Id;
       Act_Node   : Node_Id;
       Act_T      : Node_Id;
@@ -2513,7 +2567,7 @@ package body A95_Sem.Generics is
    -- (or a formal child package `with package H is new Formal_Parent.Child (<>);`)
    -- so H.X inside the enclosing generic sees substituted types (RM 12.7(6-10)).
    procedure Instantiate_Formal_Package_Spec
-     (S            : in out Sem_Context;
+     (S            : Sem_Context;
       Item         : Node_Id;
       Gen_P        : Node_Id;
       Inst_Par_Pkg : Node_Id := Nil_Node_Id)
@@ -2531,7 +2585,7 @@ package body A95_Sem.Generics is
       Collect_Formal_Params (Formals, Formal_Names, Formal_Decls);
 
       declare
-         Num_Formals  : constant Natural := Natural (Formal_Names.Length);
+         Num_Formals  : constant Natural := Natural (Node_Vecs.Length (Formal_Names));
          Matched      : Node_Id_Array (1 .. Num_Formals) := (others => Nil_Node_Id);
          Has_Actual   : Boolean_Array (1 .. Num_Formals) := (others => False);
          Resolved_Act : Node_Id_Array (1 .. Num_Formals) := (others => Nil_Node_Id);
@@ -2548,8 +2602,8 @@ package body A95_Sem.Generics is
 
          for K in 1 .. Num_Formals loop
             declare
-               FD  : constant Node_Id  := Formal_Decls (K);
-               FN  : constant Node_Id  := Formal_Names (K);
+               FD  : constant Node_Id  := Node_Vecs.Element (Formal_Decls, K);
+               FN  : constant Node_Id  := Node_Vecs.Element (Formal_Names, K);
                FR  : constant Node_Rec := Get_Node (FD);
                Act : Node_Id := Matched (K);
             begin
@@ -2563,8 +2617,8 @@ package body A95_Sem.Generics is
                            Validate_Formal_Type_Actual (S, FD, Act, Act_T, Actual_Map);
                            Resolved_Act (K) := Act_T;
                            if Node_Valid (Act_T) then
-                              Actual_Map.Include (FD, Act_T);
-                              Actual_Map.Include (FN, Act_T);
+                              Node_Node_Maps.Include (Actual_Map, FD, Act_T);
+                              Node_Node_Maps.Include (Actual_Map, FN, Act_T);
                            end if;
                         end;
                      elsif Rec.Decl_Kind = A_Formal_Package_Declaration_With_Box then
@@ -2594,9 +2648,11 @@ package body A95_Sem.Generics is
                                    Resolve_Name (S, Act, Expected_T => Exp_T, Require_Var => True);
                                  pragma Unreferenced (Ignored);
                               begin
-                                 Resolved_Act (K) :=
-                                   (if Node_Valid (Get_Node (Act).Sem_Decl)
-                                    then Get_Node (Act).Sem_Decl else Act);
+                                 if Node_Valid (Get_Node (Act).Sem_Decl) then
+                                    Resolved_Act (K) := Get_Node (Act).Sem_Decl;
+                                 else
+                                    Resolved_Act (K) := Act;
+                                 end if;
                               end;
                            else
                               declare
@@ -2607,8 +2663,8 @@ package body A95_Sem.Generics is
                                  Resolved_Act (K) := Act;
                               end;
                            end if;
-                           Actual_Map.Include (FD, Resolved_Act (K));
-                           Actual_Map.Include (FN, Resolved_Act (K));
+                           Node_Node_Maps.Include (Actual_Map, FD, Resolved_Act (K));
+                           Node_Node_Maps.Include (Actual_Map, FN, Resolved_Act (K));
                         elsif Rec.Decl_Kind = A_Formal_Package_Declaration_With_Box then
                            Resolved_Act (K) := FD;
                         end if;
@@ -2621,10 +2677,14 @@ package body A95_Sem.Generics is
                      begin
                         if Has_Actual (K) and then Node_Valid (Act) then
                            Act_Expr_N (K) := Act;
-                           for C of Resolve_Name_Candidates
-                             (S, Act, Allow_String_Op => True, Allow_Enclosing_Scope => False)
-                           loop
+                           declare
+                              Act_Cands : constant Node_Vecs.Vector :=
+                                Resolve_Name_Candidates
+                                  (S, Act, Allow_String_Op => True, Allow_Enclosing_Scope => False);
+                           begin
+                           for CI in Node_Vecs.First_Index (Act_Cands) .. Node_Vecs.Last_Index (Act_Cands) loop
                               declare
+                                 C  : constant Node_Id := Node_Vecs.Element (Act_Cands, CI);
                                  CD : constant Node_Id := Decl_Of_Def_Name (C);
                               begin
                                  if Node_Valid (CD)
@@ -2636,6 +2696,7 @@ package body A95_Sem.Generics is
                                  end if;
                               end;
                            end loop;
+                           end;
                            if Node_Valid (Target_Subp) then
                               declare
                                  AR : Node_Rec := Get_Node (Act);
@@ -2651,8 +2712,13 @@ package body A95_Sem.Generics is
                            Act_Expr_N (K) := FR.C2;
                            Target_Subp    := Get_Node (FR.C2).Sem_Decl;
                         elsif FR.Default_Kind = A_Box_Default then
-                           for C of Lookup_Direct (S, Simple_Name (FN)) loop
+                           declare
+                              Dir_Cands : constant Node_Vecs.Vector :=
+                                Lookup_Direct (S, Simple_Name (FN));
+                           begin
+                           for CI in Node_Vecs.First_Index (Dir_Cands) .. Node_Vecs.Last_Index (Dir_Cands) loop
                               declare
+                                 C  : constant Node_Id := Node_Vecs.Element (Dir_Cands, CI);
                                  CD : constant Node_Id := Decl_Of_Def_Name (C);
                               begin
                                  if Node_Valid (CD)
@@ -2663,13 +2729,14 @@ package body A95_Sem.Generics is
                                  end if;
                               end;
                            end loop;
+                           end;
                         end if;
                         Resolved_Act (K) := Target_Subp;
                         if Node_Valid (Target_Subp)
                           and then Rec.Decl_Kind /= A_Formal_Package_Declaration_With_Box
                         then
-                           Actual_Map.Include (FD, Target_Subp);
-                           Actual_Map.Include (FN, Target_Subp);
+                           Node_Node_Maps.Include (Actual_Map, FD, Target_Subp);
+                           Node_Node_Maps.Include (Actual_Map, FN, Target_Subp);
                         end if;
                      end;
 
@@ -2697,17 +2764,18 @@ package body A95_Sem.Generics is
          -- Clone Gen_P spec only and analyze with bound explicit actuals
          declare
             Node_Map          : Node_Node_Maps.Map;
-            Cloned_Spec       : constant Node_Id :=
-              Clone_Subtree
-                (Root      => Gen_P,
-                 Dest_Unit => Rec.Unit,
-                 New_Par   => Item,
-                 Node_Map  => Node_Map,
-                 Mark_Inst => True);
+            Cloned_Spec       : Node_Id;
             Formal_Alias_Defs : Node_Vecs.Vector;
             Prev_In_Gen       : constant Boolean := S.In_Generic_Decl;
             Prev_Priv         : constant Boolean := S.In_Private_Part;
          begin
+            Clone_Subtree
+              (Root      => Gen_P,
+               Dest_Unit => Rec.Unit,
+               New_Par   => Item,
+               Node_Map  => Node_Map,
+               Result    => Cloned_Spec,
+               Mark_Inst => True);
             Reset_Cloned_Semantics (Cloned_Spec);
             declare
                CSR : Node_Rec := Get_Node (Cloned_Spec);
@@ -2720,7 +2788,7 @@ package body A95_Sem.Generics is
             end;
 
             Push_Scope (S, SK_Unit_Env, Owner => Nil_Node_Id, Bump_Acc => False);
-            S.Active_Gen_Insts.Include (Gen_P);
+            Node_Sets.Include (S.Active_Gen_Insts, Gen_P);
             begin
                Open_Template_Ancestors (S, Gen_P, Inst_Par_Pkg);
                Push_Scope (S, SK_Generic, Owner => Item, Bump_Acc => False);
@@ -2747,19 +2815,19 @@ package body A95_Sem.Generics is
             A95_Sem.Decls.Analyze_Package_Decl (S, Cloned_Spec);
             -- RM 12.7(10): Expose template formals only for formal packages with (<>).
             if Rec.Decl_Kind = A_Formal_Package_Declaration_With_Box then
-               for FDef of Formal_Alias_Defs loop
-                  Add_Owner_Sym (S, Cloned_Spec, FDef, Is_Private => False);
+               for FI in Node_Vecs.First_Index (Formal_Alias_Defs) .. Node_Vecs.Last_Index (Formal_Alias_Defs) loop
+                  Add_Owner_Sym (S, Cloned_Spec, Node_Vecs.Element (Formal_Alias_Defs, FI), Is_Private => False);
                end loop;
             end if;
 
-            S.Active_Gen_Insts.Exclude (Gen_P);
+            Node_Sets.Exclude (S.Active_Gen_Insts, Gen_P);
             Pop_Scope (S);
             Pop_Scope (S);
             S.In_Generic_Decl := Prev_In_Gen;
             S.In_Private_Part := Prev_Priv;
             exception
                when others =>
-                  S.Active_Gen_Insts.Exclude (Gen_P);
+                  Node_Sets.Exclude (S.Active_Gen_Insts, Gen_P);
                   Pop_Scope (S);
                   Pop_Scope (S);
                   S.In_Generic_Decl := Prev_In_Gen;
@@ -2773,23 +2841,24 @@ package body A95_Sem.Generics is
             Copy_Owner_Syms (S, Cloned_Spec, Item, Copy_Priv => False);
             -- Expose public child library units of Gen_P via Formal_Pkg.Child (RM 12.7)
             declare
-               GPos : constant Owner_Sym_Maps.Cursor := S.Vis_Syms.Find (Gen_P);
+               GPos : constant Owner_Sym_Maps.Cursor := Owner_Sym_Maps.Find (S.Vis_Syms, Gen_P);
             begin
                if Owner_Sym_Maps.Has_Element (GPos) then
                   declare
                      GM  : constant Name_Nodes_Maps.Map := Owner_Sym_Maps.Element (GPos);
-                     Cur : Name_Nodes_Maps.Cursor := GM.First;
+                     Cur : Name_Nodes_Maps.Cursor := Name_Nodes_Maps.First (GM);
                   begin
                      while Name_Nodes_Maps.Has_Element (Cur) loop
-                        for Def_N of Name_Nodes_Maps.Element (Cur) loop
+                        declare
+                           CVec : constant Node_Vecs.Vector := Name_Nodes_Maps.Element (Cur);
+                        begin
+                        for CI in Node_Vecs.First_Index (CVec) .. Node_Vecs.Last_Index (CVec) loop
                            declare
-                              CD : constant Node_Id := Decl_Of_Def_Name (Def_N);
+                              Def_N : constant Node_Id := Node_Vecs.Element (CVec, CI);
+                              CD    : constant Node_Id := Decl_Of_Def_Name (Def_N);
                            begin
                               if Node_Valid (CD)
-                                and then Get_Node (CD).Decl_Kind in
-                                  A_Generic_Package_Declaration
-                                  | A_Generic_Procedure_Declaration
-                                  | A_Generic_Function_Declaration
+                                and then (Get_Node (CD).Decl_Kind = A_Generic_Package_Declaration or else Get_Node (CD).Decl_Kind = A_Generic_Procedure_Declaration or else Get_Node (CD).Decl_Kind = A_Generic_Function_Declaration)
                                 and then not Node_Valid (Get_Node (CD).Parent)
                               then
                                  Add_Owner_Sym (S, Item, Def_N, Is_Private => False);
@@ -2797,6 +2866,7 @@ package body A95_Sem.Generics is
                               end if;
                            end;
                         end loop;
+                        end;
                         Name_Nodes_Maps.Next (Cur);
                      end loop;
                   end;
@@ -2817,7 +2887,7 @@ package body A95_Sem.Generics is
 
    -- RM 12.1(7): The only form of subtype_indication allowed within a
    -- generic_formal_part is a subtype_mark (no explicit constraint).
-   procedure Reject_Formal_Constraint (S : in out Sem_Context; SI : Node_Id) is
+   procedure Reject_Formal_Constraint (S : Sem_Context; SI : Node_Id) is
    begin
       if Node_Valid (SI)
         and then Get_Node (SI).Elem_Kind = A_Definition
@@ -2833,7 +2903,7 @@ package body A95_Sem.Generics is
    -- RM 3.7(9), 12.5(2): Analyze known discriminant part on a formal private,
    -- formal tagged private, or formal derived type and register discriminant names.
    procedure Analyze_Formal_Discriminants
-     (S               : in out Sem_Context;
+     (S               : Sem_Context;
       Formal_Type     : Node_Id;
       Disc_Part       : Node_Id;
       Is_Limited_Type : Boolean)
@@ -2909,8 +2979,8 @@ package body A95_Sem.Generics is
                      DR  : Node_Rec := Get_Node (DN);
                      Dup : Boolean := False;
                   begin
-                     for Prev of Seen_Disc loop
-                        if Same_Name (Simple_Name (Prev), Simple_Name (DN)) then
+                     for SI in Node_Vecs.First_Index (Seen_Disc) .. Node_Vecs.Last_Index (Seen_Disc) loop
+                        if Same_Name (Simple_Name (Node_Vecs.Element (Seen_Disc, SI)), Simple_Name (DN)) then
                            Dup := True;
                            exit;
                         end if;
@@ -2921,7 +2991,7 @@ package body A95_Sem.Generics is
                            "duplicate discriminant '" & Name_Text (Simple_Name (DN))
                            & "' in generic formal type (RM 8.3(26))");
                      else
-                        Seen_Disc.Append (DN);
+                        Node_Vecs.Append (Seen_Disc, DN);
                      end if;
                      DR.Sem_Type    := DT;
                      DR.Sem_Decl    := DS;
@@ -2942,7 +3012,7 @@ package body A95_Sem.Generics is
    end Analyze_Formal_Discriminants;
 
    -- Analyze a single generic formal parameter inside SK_Generic
-   procedure Analyze_Formal_Item (S : in out Sem_Context; Item : Node_Id) is
+   procedure Analyze_Formal_Item (S : Sem_Context; Item : Node_Id) is
       Rec : Node_Rec;
    begin
       if not Node_Valid (Item) then
@@ -2952,9 +3022,14 @@ package body A95_Sem.Generics is
 
       if Rec.Elem_Kind = A_Pragma then
          declare
-            PName : constant String :=
-              (if Rec.Name /= Nil_Name_Id then To_Lower (Name_Text (Rec.Name)) else "");
+            PName_U : Unbounded_String := Null_Unbounded_String;
          begin
+            if Rec.Name /= Nil_Name_Id then
+               PName_U := To_Unbounded_String (To_Lower (Name_Text (Rec.Name)));
+            end if;
+            declare
+               PName : constant String := To_String (PName_U);
+            begin
             -- RM 10.1.5(7), 6.3.2(2): Library unit pragmas and pragma Inline are
             -- not allowed inside a generic formal part.
             if PName = "inline" or else PName = "pure"
@@ -2967,6 +3042,7 @@ package body A95_Sem.Generics is
             else
                A95_Sem.Decls.Analyze_Pragma (S, Item);
             end if;
+            end;
          end;
          return;
       elsif Rec.Elem_Kind = A_Clause then
@@ -2991,7 +3067,7 @@ package body A95_Sem.Generics is
                   FT := Resolve_Subtype_Mark (S, Rec.C1);
                end if;
                -- RM 12.4(5): Generic formal object of mode 'in' cannot have a limited type
-               if Rec.Mode_Kind in A_Default_In_Mode | An_In_Mode
+               if (Rec.Mode_Kind = A_Default_In_Mode or else Rec.Mode_Kind = An_In_Mode)
                  and then Node_Valid (FT)
                  and then Is_Limited (FT)
                then
@@ -3018,7 +3094,7 @@ package body A95_Sem.Generics is
                end if;
 
                Rec.Sem_Type    := FT;
-               Rec.Is_Constant := (Rec.Mode_Kind in A_Default_In_Mode | An_In_Mode);
+               Rec.Is_Constant := ((Rec.Mode_Kind = A_Default_In_Mode or else Rec.Mode_Kind = An_In_Mode));
                Set_Node (Item, Rec);
 
                for I in 1 .. List_Length (Rec.L1) loop
@@ -3088,9 +3164,7 @@ package body A95_Sem.Generics is
                            declare
                               Anc_T            : Node_Id := Nil_Node_Id;
                               Has_With_Private : constant Boolean :=
-                                VR.Is_Private or else VR.Trait_Kind in
-                                  A_Private_Trait | A_Limited_Private_Trait |
-                                  An_Abstract_Private_Trait | An_Abstract_Limited_Private_Trait;
+                                VR.Is_Private or else (VR.Trait_Kind = A_Private_Trait or else VR.Trait_Kind = A_Limited_Private_Trait or else VR.Trait_Kind = An_Abstract_Private_Trait or else VR.Trait_Kind = An_Abstract_Limited_Private_Trait);
                            begin
                               Rec.Is_Abstract :=
                                 VR.Is_Abstract or else Trait_Is_Abstract (VR.Trait_Kind);
@@ -3261,11 +3335,8 @@ package body A95_Sem.Generics is
                                           INR : constant Node_Rec := Get_Node (Idx_N);
                                        begin
                                           if INR.Elem_Kind = A_Definition
-                                            and then INR.Def_Kind in
-                                              A_Discrete_Subtype_Definition | A_Discrete_Range
-                                            and then (INR.Disc_Range_Kind in
-                                                        A_Discrete_Simple_Expression_Range |
-                                                        A_Discrete_Range_Attribute_Reference
+                                            and then (INR.Def_Kind = A_Discrete_Subtype_Definition or else INR.Def_Kind = A_Discrete_Range)
+                                            and then ((INR.Disc_Range_Kind = A_Discrete_Simple_Expression_Range or else INR.Disc_Range_Kind = A_Discrete_Range_Attribute_Reference)
                                                       or else (INR.Disc_Range_Kind =
                                                                  A_Discrete_Subtype_Indication
                                                                and then Node_Valid (INR.C2)))
@@ -3319,10 +3390,7 @@ package body A95_Sem.Generics is
                                           DF : constant Node_Id := Full_Type_Decl (VR.Sem_Type);
                                        begin
                                           if Node_Valid (DF)
-                                            and then Get_Node (DF).Decl_Kind in
-                                              An_Incomplete_Type_Declaration
-                                              | A_Private_Type_Declaration
-                                              | A_Private_Extension_Declaration
+                                            and then (Get_Node (DF).Decl_Kind = An_Incomplete_Type_Declaration or else Get_Node (DF).Decl_Kind = A_Private_Type_Declaration or else Get_Node (DF).Decl_Kind = A_Private_Extension_Declaration)
                                             and then not Node_Valid (Get_Node (DF).Sem_Body)
                                           then
                                              Sem_Error
@@ -3338,8 +3406,7 @@ package body A95_Sem.Generics is
                            elsif VR.Access_Type_Kind in Access_To_Subprogram_Definition then
                               declare
                                  Is_F : constant Boolean :=
-                                   VR.Access_Type_Kind in
-                                     An_Access_To_Function | An_Access_To_Protected_Function;
+                                   (VR.Access_Type_Kind = An_Access_To_Function or else VR.Access_Type_Kind = An_Access_To_Protected_Function);
                               begin
                                  Analyze_Generic_Params (S, VR.L1, Is_Function => Is_F);
                                  if Is_F and then Node_Valid (VR.C3) then
@@ -3403,21 +3470,26 @@ package body A95_Sem.Generics is
                      if Get_Node (Rec.C2).Elem_Kind = An_Expression
                        and then Get_Node (Rec.C2).Expr_Kind = An_Attribute_Reference
                      then
-                        if Attr_Subp_Matches_Formal
-                             (S, Item, Rec.C2, Empty_Map, Apply_Sub => False, Out_Pfx_T => Pfx_T)
-                        then
-                           declare
-                              DR : Node_Rec := Get_Node (Rec.C2);
-                           begin
-                              DR.Sem_Decl := Pfx_T;
-                              DR.Sem_Type := Pfx_T;
-                              Set_Node (Rec.C2, DR);
-                           end;
-                        else
-                           Sem_Error
-                             (S, Rec.C2,
-                              "no matching subprogram for formal subprogram default (RM 12.6(10))");
-                        end if;
+                        declare
+                           Attr_Ok : Boolean;
+                        begin
+                           Attr_Subp_Matches_Formal
+                             (S, Item, Rec.C2, Empty_Map, Apply_Sub => False,
+                              Out_Pfx_T => Pfx_T, Matches => Attr_Ok);
+                           if Attr_Ok then
+                              declare
+                                 DR : Node_Rec := Get_Node (Rec.C2);
+                              begin
+                                 DR.Sem_Decl := Pfx_T;
+                                 DR.Sem_Type := Pfx_T;
+                                 Set_Node (Rec.C2, DR);
+                              end;
+                           else
+                              Sem_Error
+                                (S, Rec.C2,
+                                 "no matching subprogram for formal subprogram default (RM 12.6(10))");
+                           end if;
+                        end;
                      else
                         declare
                            Cands     : constant Node_Vecs.Vector :=
@@ -3487,28 +3559,31 @@ package body A95_Sem.Generics is
                if Node_Valid (Rec.C1) and then Get_Node (Rec.C1).Expr_Kind = A_Selected_Component
                  and then Node_Valid (Get_Node (Rec.C1).C1)
                then
-                  for PC of Resolve_Name_Candidates
-                    (S, Get_Node (Rec.C1).C1,
-                     Allow_String_Op => True, Allow_Enclosing_Scope => False)
-                  loop
+                  declare
+                     PCands : constant Node_Vecs.Vector :=
+                       Resolve_Name_Candidates
+                         (S, Get_Node (Rec.C1).C1,
+                          Allow_String_Op => True, Allow_Enclosing_Scope => False);
+                  begin
+                  for PI in Node_Vecs.First_Index (PCands) .. Node_Vecs.Last_Index (PCands) loop
                      declare
+                        PC : constant Node_Id := Node_Vecs.Element (PCands, PI);
                         PD : constant Node_Id := Unwind_Package_Renaming (Decl_Of_Def_Name (PC));
                      begin
                         if Node_Valid (PD)
-                          and then Get_Node (PD).Decl_Kind in
-                            A_Package_Instantiation
-                            | A_Formal_Package_Declaration
-                            | A_Formal_Package_Declaration_With_Box
+                          and then (Get_Node (PD).Decl_Kind = A_Package_Instantiation or else Get_Node (PD).Decl_Kind = A_Formal_Package_Declaration or else Get_Node (PD).Decl_Kind = A_Formal_Package_Declaration_With_Box)
                         then
                            Inst_Par_Pkg := PD;
                            exit;
                         end if;
                      end;
                   end loop;
+                  end;
                end if;
 
-               for C of Cands loop
+               for CI in Node_Vecs.First_Index (Cands) .. Node_Vecs.Last_Index (Cands) loop
                   declare
+                     C  : constant Node_Id := Node_Vecs.Element (Cands, CI);
                      CD : constant Node_Id := Unwind_Generic_Renaming (Decl_Of_Def_Name (C));
                   begin
                      if Node_Valid (CD)
@@ -3578,7 +3653,7 @@ package body A95_Sem.Generics is
 
    -- Validate actual type against formal type declaration (RM 12.5)
    procedure Validate_Formal_Type_Actual
-     (S          : in out Sem_Context;
+     (S          : Sem_Context;
       Formal_D   : Node_Id;
       Act_Node   : Node_Id;
       Act_T      : Node_Id;
@@ -3642,7 +3717,7 @@ package body A95_Sem.Generics is
                      DT := Subst_Type (DT, Actual_Map);
                   end if;
                   for J in 1 .. List_Length (DSR.L1) loop
-                     Res.Append (DT);
+                     Node_Vecs.Append (Res, DT);
                   end loop;
                end;
             end loop;
@@ -3678,8 +3753,7 @@ package body A95_Sem.Generics is
                      end;
                   elsif CR.Decl_Kind = An_Ordinary_Type_Declaration
                     and then Node_Valid (CR.C2)
-                    and then Get_Node (CR.C2).Type_Kind in
-                      A_Derived_Type_Definition | A_Derived_Record_Extension_Definition
+                    and then (Get_Node (CR.C2).Type_Kind = A_Derived_Type_Definition or else Get_Node (CR.C2).Type_Kind = A_Derived_Record_Extension_Definition)
                   then
                      if Node_Valid (Get_Node (CR.C2).C1)
                        and then Get_Node (Get_Node (CR.C2).C1).Def_Kind = A_Subtype_Indication
@@ -3705,8 +3779,7 @@ package body A95_Sem.Generics is
                         exit when not Node_Valid (Par) or else Par = Cur;
                         Cur := Par;
                      end;
-                  elsif CR.Decl_Kind in
-                    A_Private_Type_Declaration | A_Private_Extension_Declaration
+                  elsif (CR.Decl_Kind = A_Private_Type_Declaration or else CR.Decl_Kind = A_Private_Extension_Declaration)
                   then
                      declare
                         Full : constant Node_Id := Full_Type_Decl (Cur);
@@ -3732,16 +3805,16 @@ package body A95_Sem.Generics is
             Sem_Error
               (S, Act_Node,
                "actual for formal type with known discriminant part must be unconstrained (RM 12.5.1(7))");
-         elsif Natural (F_Discs.Length) /= Natural (A_Discs.Length) then
+         elsif Natural (Node_Vecs.Length (F_Discs)) /= Natural (Node_Vecs.Length (A_Discs)) then
             Sem_Error
               (S, Act_Node,
                "actual type discriminant count does not match formal type (RM 12.5.1(7))");
          else
-            for DI in 1 .. Natural (F_Discs.Length) loop
-               if Node_Valid (F_Discs.Element (DI))
-                 and then Node_Valid (A_Discs.Element (DI))
+            for DI in 1 .. Natural (Node_Vecs.Length (F_Discs)) loop
+               if Node_Valid (Node_Vecs.Element (F_Discs, DI))
+                 and then Node_Valid (Node_Vecs.Element (A_Discs, DI))
                  and then not Subtypes_Statically_Match
-                   (S, A_Discs.Element (DI), F_Discs.Element (DI))
+                   (S, Node_Vecs.Element (A_Discs, DI), Node_Vecs.Element (F_Discs, DI))
                then
                   Sem_Error
                     (S, Act_Node,
@@ -4060,7 +4133,7 @@ package body A95_Sem.Generics is
                                     declare
                                        ARR : constant Node_Rec := Get_Node (Act_Rng);
                                     begin
-                                       if ARR.Def_Kind in A_Discrete_Subtype_Definition | A_Discrete_Range
+                                       if (ARR.Def_Kind = A_Discrete_Subtype_Definition or else ARR.Def_Kind = A_Discrete_Range)
                                          and then ARR.Disc_Range_Kind =
                                            A_Discrete_Simple_Expression_Range
                                        then
@@ -4074,7 +4147,7 @@ package body A95_Sem.Generics is
                                                   and then Static_Vals_Equal (Hi_V, Exp_Info.Static_Hi);
                                              end if;
                                           end;
-                                       elsif ARR.Def_Kind in A_Discrete_Subtype_Definition | A_Discrete_Range
+                                       elsif (ARR.Def_Kind = A_Discrete_Subtype_Definition or else ARR.Def_Kind = A_Discrete_Range)
                                          and then ARR.Disc_Range_Kind =
                                            A_Discrete_Subtype_Indication
                                          and then Node_Valid (ARR.C2)
@@ -4147,11 +4220,7 @@ package body A95_Sem.Generics is
                      "access-to-constant actual cannot match formal access-to-variable type (RM 12.5.4(4))");
                end if;
                declare
-                  Exp_Des : constant Node_Id :=
-                    (if Node_Valid (VR.Sem_Type) and then Is_Class_Wide (VR.Sem_Type)
-                     then Make_Class_Wide_Type
-                       (S, Subst_Type (Specific_Type_Of (VR.Sem_Type), Actual_Map))
-                     else Subst_Type (VR.Sem_Type, Actual_Map));
+                  Exp_Des : Node_Id;
                   Act_Des : constant Node_Id := Designated_Type (Act_T);
 
                   function Access_Has_Inline_Desig_Constr (T : Node_Id) return Boolean is
@@ -4191,12 +4260,18 @@ package body A95_Sem.Generics is
                      return False;
                   end Access_Has_Inline_Desig_Constr;
 
-                  F_Des_Constr : constant Boolean :=
-                    Node_Valid (Exp_Des) and then not Is_Unconstrained (Exp_Des);
+                  F_Des_Constr : Boolean;
                   A_Des_Constr : constant Boolean :=
                     Access_Has_Inline_Desig_Constr (Act_T)
                     or else (Node_Valid (Act_Des) and then not Is_Unconstrained (Act_Des));
                begin
+                  if Node_Valid (VR.Sem_Type) and then Is_Class_Wide (VR.Sem_Type) then
+                     Exp_Des := Make_Class_Wide_Type
+                       (S, Subst_Type (Specific_Type_Of (VR.Sem_Type), Actual_Map));
+                  else
+                     Exp_Des := Subst_Type (VR.Sem_Type, Actual_Map);
+                  end if;
+                  F_Des_Constr := Node_Valid (Exp_Des) and then not Is_Unconstrained (Exp_Des);
                   if Node_Valid (Exp_Des) and then Node_Valid (Act_Des) then
                      if Base_Type_Decl (Exp_Des) /= Base_Type_Decl (Act_Des)
                        and then not Types_Match (S, Act_Des, Exp_Des)
@@ -4244,30 +4319,34 @@ package body A95_Sem.Generics is
                                  A_Params : constant Param_Info_Vecs.Vector :=
                                    Param_Infos_Of_Slice (ADR.L1, Actual_Map, Apply_Sub => False);
                                  Profile_OK : Boolean :=
-                                   Natural (F_Params.Length) = Natural (A_Params.Length);
+                                   Natural (Param_Info_Vecs.Length (F_Params)) = Natural (Param_Info_Vecs.Length (A_Params));
                               begin
                                  if Profile_OK then
-                                    for PI in 1 .. Natural (F_Params.Length) loop
-                                       if F_Params (PI).Mode /= A_Params (PI).Mode
-                                         or else F_Params (PI).Is_Acc /= A_Params (PI).Is_Acc
-                                       then
-                                          Profile_OK := False;
-                                          exit;
-                                       end if;
-                                       if Node_Valid (F_Params (PI).P_Type)
-                                         and then Node_Valid (A_Params (PI).P_Type)
-                                         and then not Subtypes_Statically_Match
-                                           (S, A_Params (PI).P_Type, F_Params (PI).P_Type)
-                                       then
-                                          Profile_OK := False;
-                                          exit;
-                                       end if;
+                                    for PI in 1 .. Natural (Param_Info_Vecs.Length (F_Params)) loop
+                                       declare
+                                          FP_I : constant Param_Info := Param_Info_Vecs.Element (F_Params, PI);
+                                          AP_I : constant Param_Info := Param_Info_Vecs.Element (A_Params, PI);
+                                       begin
+                                          if FP_I.Mode /= AP_I.Mode
+                                            or else FP_I.Is_Acc /= AP_I.Is_Acc
+                                          then
+                                             Profile_OK := False;
+                                             exit;
+                                          end if;
+                                          if Node_Valid (FP_I.P_Type)
+                                            and then Node_Valid (AP_I.P_Type)
+                                            and then not Subtypes_Statically_Match
+                                              (S, AP_I.P_Type, FP_I.P_Type)
+                                          then
+                                             Profile_OK := False;
+                                             exit;
+                                          end if;
+                                       end;
                                     end loop;
                                  end if;
 
                                  if Profile_OK
-                                   and then VR.Access_Type_Kind in
-                                     An_Access_To_Function | An_Access_To_Protected_Function
+                                   and then (VR.Access_Type_Kind = An_Access_To_Function or else VR.Access_Type_Kind = An_Access_To_Protected_Function)
                                  then
                                     declare
                                        Exp_Ret : constant Node_Id :=
@@ -4307,7 +4386,7 @@ package body A95_Sem.Generics is
    -- Public Entry Points
    -- =========================================================================
 
-   procedure Analyze_Generic_Decl (S : in out Sem_Context; Decl : Node_Id) is
+   procedure Analyze_Generic_Decl (S : Sem_Context; Decl : Node_Id) is
       Rec         : Node_Rec := Get_Node (Decl);
       Def         : constant Node_Id := First_Def_Name (Decl);
       Prev_In_Gen : constant Boolean := S.In_Generic_Decl;
@@ -4318,7 +4397,7 @@ package body A95_Sem.Generics is
       end if;
 
       -- RM 12.1(4): Generic subprogram designator cannot be an operator symbol
-      if Rec.Decl_Kind in A_Generic_Procedure_Declaration | A_Generic_Function_Declaration
+      if (Rec.Decl_Kind = A_Generic_Procedure_Declaration or else Rec.Decl_Kind = A_Generic_Function_Declaration)
         and then Node_Valid (Def)
         and then Get_Node (Def).Def_Name_Kind = A_Defining_Operator_Symbol
       then
@@ -4359,7 +4438,7 @@ package body A95_Sem.Generics is
                     and then Get_Node (It).Decl_Kind = An_Incomplete_Type_Declaration
                     and then not Node_Valid (Get_Node (It).Sem_Body)
                   then
-                     S.Taft_Incomplete.Include (It, Decl);
+                     Node_Node_Maps.Include (S.Taft_Incomplete, It, Decl);
                   end if;
                end;
             end loop;
@@ -4393,7 +4472,7 @@ package body A95_Sem.Generics is
    -- instantiation (used both eagerly in Analyze_Generic_Instantiation and lazily
    -- in Complete_Pending_Instantiations when the generic body arrives later).
    procedure Clone_And_Analyze_Inst_Body
-     (S               : in out Sem_Context;
+     (S               : Sem_Context;
       Inst_Decl       : Node_Id;
       Gen_Spec        : Node_Id;
       Gen_Body        : Node_Id;
@@ -4427,15 +4506,16 @@ package body A95_Sem.Generics is
       end if;
 
       if not Already_Guarded then
-         S.Active_Gen_Insts.Include (Gen_Spec);
+         Node_Sets.Include (S.Active_Gen_Insts, Gen_Spec);
       end if;
 
       begin
-         Cloned_Body := Clone_Subtree
+         Clone_Subtree
            (Root      => Gen_Body,
             Dest_Unit => Rec.Unit,
             New_Par   => Inst_Decl,
             Node_Map  => Node_Map,
+            Result    => Cloned_Body,
             Mark_Inst => True);
          Reset_Cloned_Semantics (Cloned_Body);
 
@@ -4473,19 +4553,16 @@ package body A95_Sem.Generics is
          Push_Scope (S, SK_Generic, Owner => Inst_Decl, Bump_Acc => False);
 
          -- Re-enter formal aliases, use-type clauses, and derived primitives
-         for FDef of Info.Formal_Alias_Defs loop
+         for FI in Node_Vecs.First_Index (Info.Formal_Alias_Defs) .. Node_Vecs.Last_Index (Info.Formal_Alias_Defs) loop
             declare
-               AD : constant Node_Id := Decl_Of_Def_Name (FDef);
+               FDef : constant Node_Id := Node_Vecs.Element (Info.Formal_Alias_Defs, FI);
+               AD   : constant Node_Id := Decl_Of_Def_Name (FDef);
             begin
                if Node_Valid (AD) then
                   declare
                      AR      : constant Node_Rec := Get_Node (AD);
                      Allow_O : constant Boolean  :=
-                       AR.Decl_Kind in
-                         A_Procedure_Renaming_Declaration
-                         | A_Function_Renaming_Declaration
-                         | A_Function_Declaration
-                         | A_Procedure_Declaration;
+                       (AR.Decl_Kind = A_Procedure_Renaming_Declaration or else AR.Decl_Kind = A_Function_Renaming_Declaration or else AR.Decl_Kind = A_Function_Declaration or else AR.Decl_Kind = A_Procedure_Declaration);
                   begin
                      Enter_Decl (S, FDef, Allow_Over => Allow_O, Check_Homo => False);
                      if AR.Decl_Kind = A_Subtype_Declaration and then Node_Valid (AR.Sem_Type) then
@@ -4498,9 +4575,7 @@ package body A95_Sem.Generics is
                            then
                               Enter_Actual_Derived_Primitives
                                 (S, AR.Sem_Type, AR.Sem_Inst_From, Info.Inst_Actuals);
-                           elsif Get_Node (Get_Node (AR.Sem_Inst_From).C2).Formal_Type_Kind in
-                             A_Formal_Private_Type_Definition
-                             | A_Formal_Tagged_Private_Type_Definition
+                           elsif (Get_Node (Get_Node (AR.Sem_Inst_From).C2).Formal_Type_Kind = A_Formal_Private_Type_Definition or else Get_Node (Get_Node (AR.Sem_Inst_From).C2).Formal_Type_Kind = A_Formal_Tagged_Private_Type_Definition)
                              and then not Is_Limited (AR.Sem_Inst_From)
                            then
                               Enter_Actual_Primitive_Eq (S, AR.Sem_Type);
@@ -4522,19 +4597,23 @@ package body A95_Sem.Generics is
          if Node_Valid (First_Def_Name (Cloned_Spec)) then
             declare
                Spec_Def : constant Node_Id := First_Def_Name (Cloned_Spec);
-               Gen_Def  : constant Node_Id :=
-                 (if Node_Valid (Gen_Spec) then First_Def_Name (Gen_Spec) else Nil_Node_Id);
+               Gen_Def  : Node_Id := Nil_Node_Id;
                Spec_Nm  : constant Name_Id := Simple_Name (Spec_Def);
-               Gen_Nm   : constant Name_Id :=
-                 (if Node_Valid (Gen_Def) then Simple_Name (Gen_Def) else Nil_Name_Id);
+               Gen_Nm   : Name_Id := Nil_Name_Id;
             begin
+               if Node_Valid (Gen_Spec) then
+                  Gen_Def := First_Def_Name (Gen_Spec);
+               end if;
+               if Node_Valid (Gen_Def) then
+                  Gen_Nm := Simple_Name (Gen_Def);
+               end if;
                if Gen_Nm = Nil_Name_Id
                  or else (Spec_Nm /= Nil_Name_Id
                           and then To_Lower (Name_Text (Gen_Nm)) =
                                    To_Lower (Name_Text (Spec_Nm)))
                then
                   Enter_Decl (S, Spec_Def, Allow_Over => True, Check_Homo => False);
-               elsif Rec.Decl_Kind in A_Procedure_Instantiation | A_Function_Instantiation then
+               elsif (Rec.Decl_Kind = A_Procedure_Instantiation or else Rec.Decl_Kind = A_Function_Instantiation) then
                   declare
                      Self_Def : constant Node_Id :=
                        New_Node (Rec.Unit, A_Defining_Name, Rec.Span);
@@ -4562,23 +4641,28 @@ package body A95_Sem.Generics is
             declare
                Gen_U : constant Unit_Id := Get_Node (Gen_Spec).Unit;
                procedure Enter_Child_Syms (Tab : Owner_Sym_Maps.Map) is
-                  Pos : constant Owner_Sym_Maps.Cursor := Tab.Find (Gen_Spec);
+                  Pos : constant Owner_Sym_Maps.Cursor := Owner_Sym_Maps.Find (Tab, Gen_Spec);
                begin
                   if Owner_Sym_Maps.Has_Element (Pos) then
                      declare
                         M   : constant Name_Nodes_Maps.Map := Owner_Sym_Maps.Element (Pos);
-                        Cur : Name_Nodes_Maps.Cursor := M.First;
+                        Cur : Name_Nodes_Maps.Cursor := Name_Nodes_Maps.First (M);
                      begin
                         while Name_Nodes_Maps.Has_Element (Cur) loop
-                           for D_Name of Name_Nodes_Maps.Element (Cur) loop
+                           declare
+                              CVec : constant Node_Vecs.Vector := Name_Nodes_Maps.Element (Cur);
+                           begin
+                           for CI in Node_Vecs.First_Index (CVec) .. Node_Vecs.Last_Index (CVec) loop
                               declare
-                                 DD : constant Node_Id := Decl_Of_Def_Name (D_Name);
+                                 D_Name : constant Node_Id := Node_Vecs.Element (CVec, CI);
+                                 DD     : constant Node_Id := Decl_Of_Def_Name (D_Name);
                               begin
                                  if Node_Valid (DD) and then Get_Node (DD).Unit /= Gen_U then
                                     Enter_Decl (S, D_Name, Allow_Over => True, Check_Homo => False);
                                  end if;
                               end;
                            end loop;
+                           end;
                            Name_Nodes_Maps.Next (Cur);
                         end loop;
                      end;
@@ -4629,18 +4713,18 @@ package body A95_Sem.Generics is
          Pop_Scope (S);
 
          if not Already_Guarded then
-            S.Active_Gen_Insts.Exclude (Gen_Spec);
+            Node_Sets.Exclude (S.Active_Gen_Insts, Gen_Spec);
          end if;
       exception
          when others =>
             if not Already_Guarded then
-               S.Active_Gen_Insts.Exclude (Gen_Spec);
+               Node_Sets.Exclude (S.Active_Gen_Insts, Gen_Spec);
             end if;
             raise;
       end;
    end Clone_And_Analyze_Inst_Body;
 
-   procedure Analyze_Generic_Instantiation (S : in out Sem_Context; Inst_Decl : Node_Id) is
+   procedure Analyze_Generic_Instantiation (S : Sem_Context; Inst_Decl : Node_Id) is
       Rec             : Node_Rec := Get_Node (Inst_Decl);
       Inst_Def        : constant Node_Id := First_Def_Name (Inst_Decl);
       Gen_Spec        : Node_Id := Nil_Node_Id;
@@ -4657,11 +4741,15 @@ package body A95_Sem.Generics is
            and then Get_Node (Rec.C1).Expr_Kind = A_Selected_Component
            and then Node_Valid (Get_Node (Rec.C1).C1)
          then
-            for PC of Resolve_Name_Candidates
-              (S, Get_Node (Rec.C1).C1,
-               Allow_String_Op => True, Allow_Enclosing_Scope => False)
-            loop
+            declare
+               PCands : constant Node_Vecs.Vector :=
+                 Resolve_Name_Candidates
+                   (S, Get_Node (Rec.C1).C1,
+                    Allow_String_Op => True, Allow_Enclosing_Scope => False);
+            begin
+            for PI in Node_Vecs.First_Index (PCands) .. Node_Vecs.Last_Index (PCands) loop
                declare
+                  PC : constant Node_Id := Node_Vecs.Element (PCands, PI);
                   PD : constant Node_Id := Unwind_Package_Renaming (Decl_Of_Def_Name (PC));
                begin
                   if Node_Valid (PD)
@@ -4672,6 +4760,7 @@ package body A95_Sem.Generics is
                   end if;
                end;
             end loop;
+            end;
          end if;
 
          declare
@@ -4679,8 +4768,9 @@ package body A95_Sem.Generics is
               Resolve_Name_Candidates
                 (S, Rec.C1, Allow_String_Op => True, Allow_Enclosing_Scope => False);
          begin
-            for C of Cands loop
+            for CI in Node_Vecs.First_Index (Cands) .. Node_Vecs.Last_Index (Cands) loop
                declare
+                  C  : constant Node_Id := Node_Vecs.Element (Cands, CI);
                   CD : constant Node_Id := Unwind_Generic_Renaming (Decl_Of_Def_Name (C));
                begin
                   if Node_Valid (CD)
@@ -4715,23 +4805,25 @@ package body A95_Sem.Generics is
       if not Node_Valid (Inst_Parent_Pkg) and then Unit_Valid (Get_Node (Gen_Spec).Unit) then
          declare
             Par_U : constant Unit_Id := Get_Unit (Get_Node (Gen_Spec).Unit).Parent_Unit;
-            Par_D : constant Node_Id :=
-              (if Unit_Valid (Par_U) then Get_Unit (Par_U).Unit_Decl else Nil_Node_Id);
+            Par_D : Node_Id := Nil_Node_Id;
          begin
+            if Unit_Valid (Par_U) then
+               Par_D := Get_Unit (Par_U).Unit_Decl;
+            end if;
             if Node_Valid (Par_D) then
-               for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+               for I in reverse Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
                   declare
-                     Own : constant Node_Id := S.Scopes.Element (I).Owner_Node;
+                     Own : constant Node_Id := Scope_Vecs.Element (S.Scopes, I).Owner_Node;
                   begin
                      if Node_Valid (Own)
                        and then Get_Node (Own).Decl_Kind = A_Package_Instantiation
                      then
                         declare
-                           Spec_N : constant Node_Id :=
-                             (if Node_Valid (Get_Node (Own).Sem_Decl)
-                              then Get_Node (Own).Sem_Decl
-                              else Get_Node (Own).Sem_Extra);
+                           Spec_N : Node_Id := Get_Node (Own).Sem_Extra;
                         begin
+                           if Node_Valid (Get_Node (Own).Sem_Decl) then
+                              Spec_N := Get_Node (Own).Sem_Decl;
+                           end if;
                            if Node_Valid (Spec_N)
                              and then Get_Node (Spec_N).Sem_Inst_From = Par_D
                            then
@@ -4752,9 +4844,9 @@ package body A95_Sem.Generics is
                   declare
                      In_Par_Gen : Boolean := False;
                   begin
-                     for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+                     for I in reverse Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
                         declare
-                           Own : constant Node_Id := S.Scopes.Element (I).Owner_Node;
+                           Own : constant Node_Id := Scope_Vecs.Element (S.Scopes, I).Owner_Node;
                         begin
                            if Node_Valid (Own)
                              and then (Own = Par_D or else Get_Node (Own).Sem_Decl = Par_D)
@@ -4800,11 +4892,11 @@ package body A95_Sem.Generics is
          return;
       end if;
 
-      S.Active_Gen_Insts.Include (Gen_Spec);
+      Node_Sets.Include (S.Active_Gen_Insts, Gen_Spec);
       begin
          -- Find generic body (via Generic_Bodies map, Sem_Body, or library unit loader)
       declare
-         Pos : constant Node_Node_Maps.Cursor := S.Generic_Bodies.Find (Gen_Spec);
+         Pos : constant Node_Node_Maps.Cursor := Node_Node_Maps.Find (S.Generic_Bodies, Gen_Spec);
       begin
          if Node_Node_Maps.Has_Element (Pos) then
             Gen_Body := Node_Node_Maps.Element (Pos);
@@ -4826,7 +4918,7 @@ package body A95_Sem.Generics is
                      end if;
                   end;
                elsif Node_Valid (U_Decl)
-                 and then not S.Loading_Units.Contains (U_Decl)
+                 and then not Node_Sets.Contains (S.Loading_Units, U_Decl)
                  and then Get_Node (U_Decl).Decl_Kind = A_Package_Declaration
                then
                   -- Generic nested inside an already-analyzed library package spec:
@@ -4835,7 +4927,7 @@ package body A95_Sem.Generics is
                      Body_U : constant Unit_Id :=
                        Ensure_Library_Unit (S, Full_Nm, Want_Body => True);
                      pragma Unreferenced (Body_U);
-                     Pos2   : constant Node_Node_Maps.Cursor := S.Generic_Bodies.Find (Gen_Spec);
+                     Pos2   : constant Node_Node_Maps.Cursor := Node_Node_Maps.Find (S.Generic_Bodies, Gen_Spec);
                   begin
                      if Node_Node_Maps.Has_Element (Pos2) then
                         Gen_Body := Node_Node_Maps.Element (Pos2);
@@ -4851,8 +4943,8 @@ package body A95_Sem.Generics is
          if Node_Valid (Gen_Body)
            and then Get_Node (Gen_Body).Decl_Kind in A_Body_Stub
          then
-            if S.Subunit_Map.Contains (Gen_Body) then
-               Gen_Body := S.Subunit_Map.Element (Gen_Body);
+            if Node_Node_Maps.Contains (S.Subunit_Map, Gen_Body) then
+               Gen_Body := Node_Node_Maps.Element (S.Subunit_Map, Gen_Body);
             elsif Node_Valid (Get_Node (Gen_Body).Sem_Body) then
                Gen_Body := Get_Node (Gen_Body).Sem_Body;
             else
@@ -4862,7 +4954,7 @@ package body A95_Sem.Generics is
                   -- Do not recursively analyze a subunit while its parent unit is still
                   -- mid-analysis; defer via S.Pending_Insts until the subunit is analyzed.
                   if Unit_Valid (Stub_U)
-                    and then not S.Loading_Units.Contains (Get_Unit (Stub_U).Unit_Decl)
+                    and then not Node_Sets.Contains (S.Loading_Units, Get_Unit (Stub_U).Unit_Decl)
                   then
                      declare
                         Sub_Name : constant String :=
@@ -4872,7 +4964,7 @@ package body A95_Sem.Generics is
                           Ensure_Library_Unit (S, Sub_Name, Want_Body => True);
                      begin
                         if Unit_Valid (Sub_U)
-                          and then not S.Loading_Units.Contains (Get_Unit (Sub_U).Unit_Decl)
+                          and then not Node_Sets.Contains (S.Loading_Units, Get_Unit (Sub_U).Unit_Decl)
                         then
                            Gen_Body := Get_Unit (Sub_U).Unit_Decl;
                         end if;
@@ -4899,7 +4991,7 @@ package body A95_Sem.Generics is
          Collect_Formal_Params (Formals, Formal_Names, Formal_Decls);
 
          declare
-            Num_Formals  : constant Natural := Natural (Formal_Names.Length);
+            Num_Formals  : constant Natural := Natural (Node_Vecs.Length (Formal_Names));
             Matched      : Node_Id_Array (1 .. Num_Formals) := (others => Nil_Node_Id);
             Has_Actual   : Boolean_Array (1 .. Num_Formals) := (others => False);
             Resolved_Act : Node_Id_Array (1 .. Num_Formals) := (others => Nil_Node_Id);
@@ -4919,8 +5011,8 @@ package body A95_Sem.Generics is
             -- Validate each formal parameter (explicit or defaulted) in declaration order
             for K in 1 .. Num_Formals loop
                declare
-                  FD  : constant Node_Id  := Formal_Decls (K);
-                  FN  : constant Node_Id  := Formal_Names (K);
+                  FD  : constant Node_Id  := Node_Vecs.Element (Formal_Decls, K);
+                  FN  : constant Node_Id  := Node_Vecs.Element (Formal_Names, K);
                   FR  : constant Node_Rec := Get_Node (FD);
                   Act : Node_Id := Matched (K);
                begin
@@ -4978,29 +5070,33 @@ package body A95_Sem.Generics is
                                              exit when CR.Elem_Kind /= An_Expression;
                                              if CR.Expr_Kind = A_Selected_Component then
                                                 declare
-                                                   Sel_Decl : constant Node_Id :=
-                                                     (if Node_Valid (CR.Sem_Decl) then CR.Sem_Decl
-                                                      elsif Node_Valid (CR.C2) then
-                                                        (if Node_Valid (Get_Node (CR.C2).Sem_Decl)
-                                                         then Get_Node (CR.C2).Sem_Decl
-                                                         elsif Node_Valid (Get_Node (CR.C2).Sem_Def)
-                                                         then Decl_Of_Def_Name (Get_Node (CR.C2).Sem_Def)
-                                                         else Nil_Node_Id)
-                                                      else Nil_Node_Id);
-                                                   Pref_T : constant Node_Id :=
-                                                     (if Node_Valid (CR.C1)
-                                                      then Get_Node (CR.C1).Sem_Type
-                                                      else Nil_Node_Id);
-                                                   Pref_R : constant Node_Rec :=
-                                                     (if Node_Valid (CR.C1)
-                                                      then Get_Node (CR.C1)
-                                                      else Get_Node (Cur));
-                                                   Pref_D : constant Node_Id :=
-                                                     (if Node_Valid (Pref_R.Sem_Decl) then Pref_R.Sem_Decl
-                                                      elsif Node_Valid (Pref_R.Sem_Def)
-                                                      then Decl_Of_Def_Name (Pref_R.Sem_Def)
-                                                      else Nil_Node_Id);
-                                                   Is_Constrained_Or_Const : constant Boolean :=
+                                                   Sel_Decl : Node_Id := Nil_Node_Id;
+                                                   Pref_T   : Node_Id := Nil_Node_Id;
+                                                   Pref_R   : Node_Rec;
+                                                   Pref_D   : Node_Id := Nil_Node_Id;
+                                                   Is_Constrained_Or_Const : Boolean;
+                                                begin
+                                                   if Node_Valid (CR.Sem_Decl) then
+                                                      Sel_Decl := CR.Sem_Decl;
+                                                   elsif Node_Valid (CR.C2) then
+                                                      if Node_Valid (Get_Node (CR.C2).Sem_Decl) then
+                                                         Sel_Decl := Get_Node (CR.C2).Sem_Decl;
+                                                      elsif Node_Valid (Get_Node (CR.C2).Sem_Def) then
+                                                         Sel_Decl := Decl_Of_Def_Name (Get_Node (CR.C2).Sem_Def);
+                                                      end if;
+                                                   end if;
+                                                   if Node_Valid (CR.C1) then
+                                                      Pref_T := Get_Node (CR.C1).Sem_Type;
+                                                      Pref_R := Get_Node (CR.C1);
+                                                   else
+                                                      Pref_R := Get_Node (Cur);
+                                                   end if;
+                                                   if Node_Valid (Pref_R.Sem_Decl) then
+                                                      Pref_D := Pref_R.Sem_Decl;
+                                                   elsif Node_Valid (Pref_R.Sem_Def) then
+                                                      Pref_D := Decl_Of_Def_Name (Pref_R.Sem_Def);
+                                                   end if;
+                                                   Is_Constrained_Or_Const :=
                                                      Pref_R.Is_Constrained_Obj
                                                      or else Pref_R.Is_Constant
                                                      or else Pref_R.Is_Aliased
@@ -5008,7 +5104,6 @@ package body A95_Sem.Generics is
                                                               and then (Get_Node (Pref_D).Is_Constrained_Obj
                                                                         or else Get_Node (Pref_D).Is_Constant
                                                                         or else Get_Node (Pref_D).Is_Aliased));
-                                                begin
                                                    if Comp_Is_Disc_Dep (Sel_Decl)
                                                      and then Node_Valid (Pref_T)
                                                      and then not Is_Access (Pref_T)
@@ -5020,8 +5115,7 @@ package body A95_Sem.Generics is
                                                    end if;
                                                 end;
                                                 Cur := CR.C1;
-                                             elsif CR.Expr_Kind in
-                                               An_Indexed_Component | A_Slice | A_Type_Conversion
+                                             elsif (CR.Expr_Kind = An_Indexed_Component or else CR.Expr_Kind = A_Slice or else CR.Expr_Kind = A_Type_Conversion)
                                              then
                                                 Cur := CR.C1;
                                              else
@@ -5043,10 +5137,11 @@ package body A95_Sem.Generics is
                                          (S, Act,
                                           "actual for 'in out' formal object cannot depend on a mutable discriminant (RM 12.4(9), 8.5.1(5))");
                                     end if;
-                                    Resolved_Act (K) :=
-                                      (if Node_Valid (Get_Node (Act).Sem_Decl)
-                                       then Get_Node (Act).Sem_Decl
-                                       else Act);
+                                    if Node_Valid (Get_Node (Act).Sem_Decl) then
+                                       Resolved_Act (K) := Get_Node (Act).Sem_Decl;
+                                    else
+                                       Resolved_Act (K) := Act;
+                                    end if;
                                  end;
                               else
                                  if Has_Actual (K) then
@@ -5070,8 +5165,8 @@ package body A95_Sem.Generics is
                                  end if;
                                  Resolved_Act (K) := Act;
                               end if;
-                              Actual_Map.Include (FD, Resolved_Act (K));
-                              Actual_Map.Include (FN, Resolved_Act (K));
+                              Node_Node_Maps.Include (Actual_Map, FD, Resolved_Act (K));
+                              Node_Node_Maps.Include (Actual_Map, FN, Resolved_Act (K));
                            end if;
                         end;
 
@@ -5089,8 +5184,8 @@ package body A95_Sem.Generics is
                               Validate_Formal_Type_Actual (S, FD, Act, Act_T, Actual_Map);
                               Resolved_Act (K) := Act_T;
                               if Node_Valid (Act_T) then
-                                 Actual_Map.Include (FD, Act_T);
-                                 Actual_Map.Include (FN, Act_T);
+                                 Node_Node_Maps.Include (Actual_Map, FD, Act_T);
+                                 Node_Node_Maps.Include (Actual_Map, FN, Act_T);
                               end if;
                            end;
                         end if;
@@ -5108,12 +5203,14 @@ package body A95_Sem.Generics is
                                 and then Get_Node (Act).Expr_Kind = An_Attribute_Reference
                               then
                                  declare
-                                    AR    : Node_Rec := Get_Node (Act);
-                                    Pfx_T : Node_Id := Nil_Node_Id;
+                                    AR      : Node_Rec := Get_Node (Act);
+                                    Pfx_T   : Node_Id := Nil_Node_Id;
+                                    Attr_Ok : Boolean;
                                  begin
-                                    if Attr_Subp_Matches_Formal
-                                         (S, FD, Act, Actual_Map, Apply_Sub => True, Out_Pfx_T => Pfx_T)
-                                    then
+                                    Attr_Subp_Matches_Formal
+                                      (S, FD, Act, Actual_Map, Apply_Sub => True,
+                                       Out_Pfx_T => Pfx_T, Matches => Attr_Ok);
+                                    if Attr_Ok then
                                        Target_Subp := Pfx_T;
                                        Match_Cnt   := 1;
                                        AR.Sem_Decl := Pfx_T;
@@ -5159,18 +5256,16 @@ package body A95_Sem.Generics is
                                                      Allow_String_Op       => True,
                                                      Allow_Enclosing_Scope => False);
                                              begin
-                                                if not PCands.Is_Empty then
+                                                if not Node_Vecs.Is_Empty (PCands) then
                                                    declare
-                                                      PDef  : constant Node_Id := PCands.First_Element;
+                                                      PDef  : constant Node_Id := Node_Vecs.First_Element (PCands);
                                                       PDecl : constant Node_Id := Decl_Of_Def_Name (PDef);
                                                       PR    : Node_Rec := Get_Node (AR.C1);
                                                    begin
                                                       PR.Sem_Def  := PDef;
                                                       PR.Sem_Decl := PDecl;
                                                       if Node_Valid (PDecl) then
-                                                         if Get_Node (PDecl).Decl_Kind in
-                                                           A_Single_Task_Declaration
-                                                           | A_Single_Protected_Declaration
+                                                         if (Get_Node (PDecl).Decl_Kind = A_Single_Task_Declaration or else Get_Node (PDecl).Decl_Kind = A_Single_Protected_Declaration)
                                                          then
                                                             PR.Sem_Type := PDecl;
                                                          else
@@ -5212,11 +5307,13 @@ package body A95_Sem.Generics is
                                 and then Get_Node (FR.C2).Expr_Kind = An_Attribute_Reference
                               then
                                  declare
-                                    Pfx_T : Node_Id := Nil_Node_Id;
+                                    Pfx_T   : Node_Id := Nil_Node_Id;
+                                    Attr_Ok : Boolean;
                                  begin
-                                    if Attr_Subp_Matches_Formal
-                                         (S, FD, FR.C2, Actual_Map, Apply_Sub => True, Out_Pfx_T => Pfx_T)
-                                    then
+                                    Attr_Subp_Matches_Formal
+                                      (S, FD, FR.C2, Actual_Map, Apply_Sub => True,
+                                       Out_Pfx_T => Pfx_T, Matches => Attr_Ok);
+                                    if Attr_Ok then
                                        Target_Subp := Pfx_T;
                                        Match_Cnt   := 1;
                                     end if;
@@ -5246,19 +5343,20 @@ package body A95_Sem.Generics is
                                           ORec : constant Node_Rec := Get_Node (Op_D);
                                        begin
                                           if Node_Valid (ORec.Sem_Type)
-                                            and then Actual_Map.Contains (Base_Type_Decl (ORec.Sem_Type))
+                                            and then Node_Node_Maps.Contains (Actual_Map, Base_Type_Decl (ORec.Sem_Type))
                                           then
                                              return True;
                                           end if;
                                           for PI in 1 .. List_Length (ORec.L2) loop
                                              declare
                                                 PN : constant Node_Id := List_Item (ORec.L2, PI);
-                                                PT : constant Node_Id :=
-                                                  (if Node_Valid (PN) then Get_Node (PN).Sem_Type
-                                                   else Nil_Node_Id);
+                                                PT : Node_Id := Nil_Node_Id;
                                              begin
+                                                if Node_Valid (PN) then
+                                                   PT := Get_Node (PN).Sem_Type;
+                                                end if;
                                                 if Node_Valid (PT)
-                                                  and then Actual_Map.Contains (Base_Type_Decl (PT))
+                                                  and then Node_Node_Maps.Contains (Actual_Map, Base_Type_Decl (PT))
                                                 then
                                                    return True;
                                                 end if;
@@ -5269,8 +5367,8 @@ package body A95_Sem.Generics is
                                     end Op_Belongs_To_Formal_Type;
                                  begin
                                     if Node_Valid (Cached) then
-                                       if Actual_Map.Contains (Cached) then
-                                          Target_Subp := Actual_Map.Element (Cached);
+                                       if Node_Node_Maps.Contains (Actual_Map, Cached) then
+                                          Target_Subp := Node_Node_Maps.Element (Actual_Map, Cached);
                                           Match_Cnt   := 1;
                                        elsif Op_Belongs_To_Formal_Type (Cached) then
                                           Cached_Is_FormT := True;
@@ -5315,11 +5413,15 @@ package body A95_Sem.Generics is
                                              -- Check explicit package primitives first (catches overrides & abstract)
                                              Pkg := Get_Node (BT).Parent;
                                              if Node_Valid (Pkg) then
-                                                for C of Lookup_Selected
-                                                  (S, Pkg, Def_Op_Nm,
-                                                   Include_Priv => Can_See_Private_Part (S, Pkg))
-                                                loop
+                                                declare
+                                                   Sel_Cands : constant Node_Vecs.Vector :=
+                                                     Lookup_Selected
+                                                       (S, Pkg, Def_Op_Nm,
+                                                        Include_Priv => Can_See_Private_Part (S, Pkg));
+                                                begin
+                                                for CI in Node_Vecs.First_Index (Sel_Cands) .. Node_Vecs.Last_Index (Sel_Cands) loop
                                                    declare
+                                                      C  : constant Node_Id := Node_Vecs.Element (Sel_Cands, CI);
                                                       CD : constant Node_Id := Decl_Of_Def_Name (C);
                                                    begin
                                                       if Node_Valid (CD)
@@ -5331,27 +5433,38 @@ package body A95_Sem.Generics is
                                                       end if;
                                                    end;
                                                 end loop;
+                                                end;
                                              end if;
                                              -- Check tagged primitives and inherited derived ops
                                              if Node_Valid (FT) and then Has_Sem (FT) then
-                                                for Prim of Get_Sem (S, FT).Primitives loop
-                                                   if Node_Valid (Prim)
-                                                     and then Same_Name
-                                                       (Simple_Name (First_Def_Name (Prim)), Def_Op_Nm)
-                                                     and then Subp_Matches_Formal (S, FD, Prim, Actual_Map)
-                                                   then
-                                                      Target_Subp := Prim;
-                                                      Match_Cnt   := 1;
-                                                      return;
-                                                   end if;
+                                                declare
+                                                   FPrims : constant Node_Vecs.Vector := Get_Sem (S, FT).Primitives;
+                                                begin
+                                                for PI in Node_Vecs.First_Index (FPrims) .. Node_Vecs.Last_Index (FPrims) loop
+                                                   declare
+                                                      Prim : constant Node_Id := Node_Vecs.Element (FPrims, PI);
+                                                   begin
+                                                      if Node_Valid (Prim)
+                                                        and then Same_Name
+                                                          (Simple_Name (First_Def_Name (Prim)), Def_Op_Nm)
+                                                        and then Subp_Matches_Formal (S, FD, Prim, Actual_Map)
+                                                      then
+                                                         Target_Subp := Prim;
+                                                         Match_Cnt   := 1;
+                                                         return;
+                                                      end if;
+                                                   end;
                                                 end loop;
+                                                end;
                                              end if;
                                              -- Check predefined ops (L5) and derived inherited ops (L4)
                                              for Cand_T in 1 .. 2 loop
                                                 declare
-                                                   CT : constant Node_Id :=
-                                                     (if Cand_T = 1 then BT else FT);
+                                                   CT : Node_Id := FT;
                                                 begin
+                                                   if Cand_T = 1 then
+                                                      CT := BT;
+                                                   end if;
                                                    if Node_Valid (CT) and then Node_Valid (Get_Node (CT).C2) then
                                                       declare
                                                          Ops4 : constant List_Slice :=
@@ -5395,16 +5508,20 @@ package body A95_Sem.Generics is
                                              end loop;
                                           end Search_Ops_Of_Type;
                                        begin
-                                          for PI of F_Params loop
-                                             if Node_Valid (PI.P_Type) then
-                                                Check_Ts.Append (PI.P_Type);
-                                             end if;
+                                          for PIdx in Param_Info_Vecs.First_Index (F_Params) .. Param_Info_Vecs.Last_Index (F_Params) loop
+                                             declare
+                                                PI : constant Param_Info := Param_Info_Vecs.Element (F_Params, PIdx);
+                                             begin
+                                                if Node_Valid (PI.P_Type) then
+                                                   Node_Vecs.Append (Check_Ts, PI.P_Type);
+                                                end if;
+                                             end;
                                           end loop;
                                           if Node_Valid (F_Ret) then
-                                             Check_Ts.Append (F_Ret);
+                                             Node_Vecs.Append (Check_Ts, F_Ret);
                                           end if;
-                                          for CT of Check_Ts loop
-                                             Search_Ops_Of_Type (CT);
+                                          for CTI in Node_Vecs.First_Index (Check_Ts) .. Node_Vecs.Last_Index (Check_Ts) loop
+                                             Search_Ops_Of_Type (Node_Vecs.Element (Check_Ts, CTI));
                                              exit when Node_Valid (Target_Subp);
                                           end loop;
                                        end;
@@ -5466,8 +5583,8 @@ package body A95_Sem.Generics is
 
                            Resolved_Act (K) := Target_Subp;
                            if Node_Valid (Target_Subp) then
-                              Actual_Map.Include (FD, Target_Subp);
-                              Actual_Map.Include (FN, Target_Subp);
+                              Node_Node_Maps.Include (Actual_Map, FD, Target_Subp);
+                              Node_Node_Maps.Include (Actual_Map, FN, Target_Subp);
                            end if;
                         end;
 
@@ -5497,11 +5614,12 @@ package body A95_Sem.Generics is
                Node_Map    : Node_Node_Maps.Map;
                Cloned_Spec : Node_Id;
             begin
-               Cloned_Spec := Clone_Subtree
+               Clone_Subtree
                  (Root      => Gen_Spec,
                   Dest_Unit => Rec.Unit,
                   New_Par   => Inst_Decl,
                   Node_Map  => Node_Map,
+                  Result    => Cloned_Spec,
                   Mark_Inst => True);
 
                Reset_Cloned_Semantics (Cloned_Spec);
@@ -5638,11 +5756,11 @@ package body A95_Sem.Generics is
                      if Node_Valid (Inst_Def) and then not Already_In_Current_Scope (S, Inst_Def) then
                         Enter_Decl (S, Inst_Def, Allow_Over => True, Check_Homo => True);
                      end if;
-                     if not S.Scopes.Is_Empty
-                       and then (S.Scopes.Last_Element.Kind in SK_Package_Vis | SK_Package_Priv
-                                 or else (S.Scopes.Last_Element.Kind = SK_Generic
-                                          and then Node_Valid (S.Scopes.Last_Element.Owner_Node)
-                                          and then Get_Node (S.Scopes.Last_Element.Owner_Node).Decl_Kind =
+                     if not Scope_Vecs.Is_Empty (S.Scopes)
+                       and then ((Scope_Vecs.Last_Element (S.Scopes).Kind = SK_Package_Vis or else Scope_Vecs.Last_Element (S.Scopes).Kind = SK_Package_Priv)
+                                 or else (Scope_Vecs.Last_Element (S.Scopes).Kind = SK_Generic
+                                          and then Node_Valid (Scope_Vecs.Last_Element (S.Scopes).Owner_Node)
+                                          and then Get_Node (Scope_Vecs.Last_Element (S.Scopes).Owner_Node).Decl_Kind =
                                             A_Generic_Package_Declaration))
                      then
                         Register_Primitive_Op (S, Inst_Decl);
@@ -5659,22 +5777,22 @@ package body A95_Sem.Generics is
                   Clone_And_Analyze_Inst_Body
                     (S, Inst_Decl, Gen_Spec, Gen_Body, Already_Guarded => True);
                else
-                  S.Pending_Insts.Append (Inst_Decl);
+                  Node_Vecs.Append (S.Pending_Insts, Inst_Decl);
                end if;
             end;
          end;
       end;
 
-         S.Active_Gen_Insts.Exclude (Gen_Spec);
+         Node_Sets.Exclude (S.Active_Gen_Insts, Gen_Spec);
       exception
          when others =>
-            S.Active_Gen_Insts.Exclude (Gen_Spec);
+            Node_Sets.Exclude (S.Active_Gen_Insts, Gen_Spec);
             raise;
       end;
    end Analyze_Generic_Instantiation;
 
    procedure Complete_Pending_Instantiations
-     (S        : in out Sem_Context;
+     (S        : Sem_Context;
       Gen_Spec : Node_Id;
       Gen_Body : Node_Id)
    is
@@ -5684,9 +5802,9 @@ package body A95_Sem.Generics is
          return;
       end if;
 
-      while Idx <= Natural (S.Pending_Insts.Length) loop
+      while Idx <= Natural (Node_Vecs.Length (S.Pending_Insts)) loop
          declare
-            Inst : constant Node_Id := S.Pending_Insts.Element (Idx);
+            Inst : constant Node_Id := Node_Vecs.Element (S.Pending_Insts, Idx);
          begin
             if Node_Valid (Inst) then
                declare

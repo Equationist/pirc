@@ -184,7 +184,12 @@ run_neg_multi_case() {
 }
 
 echo "=== [1/4] ASIS 2.0 API Conformance Test ==="
-if gprbuild -q -p -P "$TDIR/test_asis.gpr" -largs -B/usr/bin -Wl,-syslibroot,"$SDK_PATH" && \
+HOST_RT_SFX="arm64"
+[ "$(uname -m)" != "arm64" ] && HOST_RT_SFX="x64"
+if gprbuild -q -p -P "$TDIR/test_asis.gpr" -largs \
+     "$ROOT/frontends/ada95-pir/build/pir_os_${HOST_RT_SFX}.o" \
+     "$ROOT/frontends/ada95-pir/build/pir_rt_${HOST_RT_SFX}.o" \
+     -B/usr/bin -Wl,-syslibroot,"$SDK_PATH" && \
    "$ROOT/frontends/ada95-pir/bin/test_asis"; then
     PASS=$((PASS + 1))
 else
@@ -273,6 +278,20 @@ run_case "multi_w2_cw_rbr" \
 
 run_iso_case "strict_iso_w1" "$TDIR/strict_iso_w1.ada"
 run_iso_case "strict_iso_w2" "$TDIR/strict_iso_w2.ada"
+run_iso_case "support_lib_test" \
+    "$ROOT/frontends/ada95-pir/src/support/a95_containers.ads" \
+    "$ROOT/frontends/ada95-pir/src/support/a95_containers.adb" \
+    "$ROOT/frontends/ada95-pir/src/support/a95_containers-vectors.ads" \
+    "$ROOT/frontends/ada95-pir/src/support/a95_containers-vectors.adb" \
+    "$ROOT/frontends/ada95-pir/src/support/a95_containers-hashed_maps.ads" \
+    "$ROOT/frontends/ada95-pir/src/support/a95_containers-hashed_maps.adb" \
+    "$ROOT/frontends/ada95-pir/src/support/a95_containers-hashed_sets.ads" \
+    "$ROOT/frontends/ada95-pir/src/support/a95_containers-hashed_sets.adb" \
+    "$ROOT/frontends/ada95-pir/src/support/a95_containers-string_maps.ads" \
+    "$ROOT/frontends/ada95-pir/src/support/a95_containers-string_maps.adb" \
+    "$ROOT/frontends/ada95-pir/src/support/a95_os.ads" \
+    "$ROOT/frontends/ada95-pir/src/support/a95_os.adb" \
+    "$TDIR/support_lib_test.adb"
 
 echo "=== [4/4] Ada 95 Negative Legality Tests ==="
 for f in "$TDIR"/neg/*.ada; do

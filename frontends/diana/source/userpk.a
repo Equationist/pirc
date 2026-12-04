@@ -4,94 +4,94 @@ package body USERPK is
 -- this is the Verdix/Meridian version
 
    procedure SET(A: out PNAME; TO: PNAME) is
-     TO_LEN: constant NATURAL := CHARACTER'POS(TO.BDY(0));
+     TO_LEN: constant NATURAL := NATURAL(TO.LEN);
    begin
-     A.BDY(0 .. INTEGER(TO_LEN)) := TO.BDY(0 .. INTEGER(TO_LEN));
+     A.LEN := TO.LEN;
+     A.BDY(1 .. TO_LEN) := TO.BDY(1 .. TO_LEN);
    end;
 
    procedure SET(A: out PNAME; TO: STRING) is
    begin
-     A.BDY(0) := CHARACTER'VAL(TO'LENGTH);
-     A.BDY(1 .. TO'LENGTH) := ZSTRING(TO);
+     A.LEN := BYTE(TO'LENGTH);
+     A.BDY(1 .. TO'LENGTH) := TO;
    end;
 
    procedure SET(A: out PNAME; TO: CHARACTER) is
    begin
-     A.BDY(0) := CHARACTER'VAL(1);
+     A.LEN := 1;
      A.BDY(1) := TO;
    end;
 
    function LENGTH(A: PNAME) return NATURAL is
    begin
-     return CHARACTER'POS(A.BDY(0));
+     return NATURAL(A.LEN);
    end;
 
    function TO_STRING(A: PNAME) return STRING is
    begin
-     return STRING(A.BDY(1 .. CHARACTER'POS(A.BDY(0))));
+     return A.BDY(1 .. NATURAL(A.LEN));
    end;
 
    procedure PUT(ITEM: in PNAME) is
    begin
-     TEXT2_IO.PUT(STRING(ITEM.BDY(1 .. CHARACTER'POS(ITEM.BDY(0)))));
+     TEXT2_IO.PUT(ITEM.BDY(1 .. NATURAL(ITEM.LEN)));
    end;
 
    procedure PUT_LINE(ITEM: in PNAME) is
    begin
-     TEXT2_IO.PUT_LINE(STRING(ITEM.BDY(1 .. CHARACTER'POS(ITEM.BDY(0)))));
+     TEXT2_IO.PUT_LINE(ITEM.BDY(1 .. NATURAL(ITEM.LEN)));
    end;
 
    function "&" (LEFT: PNAME    ; RIGHT: PNAME    ) return STRING is
    begin
-     return STANDARD."&"(STRING(LEFT.BDY(1..CHARACTER'POS(LEFT.BDY(0)))),
-			 STRING(RIGHT.BDY(1..CHARACTER'POS(RIGHT.BDY(0)))) );
+     return STANDARD."&"(LEFT.BDY(1 .. NATURAL(LEFT.LEN)),
+			 RIGHT.BDY(1 .. NATURAL(RIGHT.LEN)) );
    end;
 
    function "&" (LEFT: PNAME    ; RIGHT: STRING   ) return STRING is
    begin
-     return STANDARD."&"(STRING(LEFT.BDY(1..CHARACTER'POS(LEFT.BDY(0))))
+     return STANDARD."&"(LEFT.BDY(1 .. NATURAL(LEFT.LEN))
 			 , RIGHT);
    end;
 
    function "&" (LEFT: STRING   ; RIGHT: PNAME    ) return STRING is
    begin
      return STANDARD."&"(LEFT,
-			 STRING(RIGHT.BDY(1..CHARACTER'POS(RIGHT.BDY(0)))));
+			 RIGHT.BDY(1 .. NATURAL(RIGHT.LEN)));
    end;
 
    function "&" (LEFT: PNAME    ; RIGHT: CHARACTER) return STRING is
    begin
-     return STANDARD."&"(STRING(LEFT.BDY(1..CHARACTER'POS(LEFT.BDY(0))))
+     return STANDARD."&"(LEFT.BDY(1 .. NATURAL(LEFT.LEN))
 			 , RIGHT);
    end;
 
    function "&" (LEFT: CHARACTER; RIGHT: PNAME    ) return STRING is
    begin
      return STANDARD."&"(LEFT,
-	 		 STRING(RIGHT.BDY(1..CHARACTER'POS(RIGHT.BDY(0)))));
+	 		 RIGHT.BDY(1 .. NATURAL(RIGHT.LEN)));
    end;
 
    function "="(LEFT, RIGHT: PNAME) return BOOLEAN is
-     LEFT_LEN: constant INTEGER := CHARACTER'POS(LEFT.BDY(0));
-     RIGHT_LEN: constant INTEGER := CHARACTER'POS(RIGHT.BDY(0));
+     LEFT_LEN: constant INTEGER := INTEGER(LEFT.LEN);
+     RIGHT_LEN: constant INTEGER := INTEGER(RIGHT.LEN);
    begin
-     return STANDARD."="(INTEGER(LEFT_LEN), INTEGER(RIGHT_LEN))
-     and then "="(LEFT.BDY(1..INTEGER(LEFT_LEN)),
-	 	  RIGHT.BDY(1..INTEGER(LEFT_LEN)) );
+     return STANDARD."="(LEFT_LEN, RIGHT_LEN)
+     and then LEFT.BDY(1 .. LEFT_LEN) = RIGHT.BDY(1 .. LEFT_LEN);
    end;
 
    function IS_EQUAL(LEFT: STRING; RIGHT: PNAME) return BOOLEAN is
-     RIGHT_LEN: constant INTEGER := CHARACTER'POS(RIGHT.BDY(0));
+     RIGHT_LEN: constant INTEGER := INTEGER(RIGHT.LEN);
    begin
      return LEFT'LENGTH = RIGHT_LEN
-     and then LEFT = STRING(RIGHT.BDY(1 .. LEFT'LENGTH));
+     and then LEFT = RIGHT.BDY(1 .. LEFT'LENGTH);
    end;
 
    function IS_EQUAL(LEFT: PNAME; RIGHT: STRING) return BOOLEAN is
-     LEFT_LEN: constant INTEGER := CHARACTER'POS(LEFT.BDY(0));
+     LEFT_LEN: constant INTEGER := INTEGER(LEFT.LEN);
    begin
      return LEFT_LEN = RIGHT'LENGTH
-     and then STRING(LEFT.BDY(1 .. RIGHT'LENGTH)) = RIGHT;
+     and then LEFT.BDY(1 .. RIGHT'LENGTH) = RIGHT;
    end;
 
    procedure QUIT(MSG: STRING) is

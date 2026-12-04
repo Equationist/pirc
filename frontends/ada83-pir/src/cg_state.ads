@@ -1,21 +1,19 @@
 -- Copyright (c) 2026 Ummon Karpe
 -- SPDX-License-Identifier: BSD-3-Clause
 
-with Ada.Containers.Hashed_Maps;
-with Ada.Containers.Indefinite_Hashed_Maps;
-with Ada.Containers.Hashed_Sets;
-with Ada.Containers.Vectors;
-with Ada.Strings.Hash;
-with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
-with Interfaces; use Interfaces;
+with A83_Hash_Maps;
+with A83_Hash_Sets;
+with A83_Vectors;
+with A83_Strings; use A83_Strings;
+with A83_Bits; use A83_Bits;
 with USERPK; use USERPK;
 with DIANA; use DIANA;
 with Pir_Emit;
 
 package Cg_State is
 
-   function Hash_U32 (K : Unsigned_32) return Ada.Containers.Hash_Type;
-   function Hash_U64 (K : Unsigned_64) return Ada.Containers.Hash_Type;
+   function Hash_U32 (K : Unsigned_32) return Natural;
+   function Hash_U64 (K : Unsigned_64) return Natural;
    function Inst_Tagged_Key (Key : Unsigned_32; Tag : String) return Unsigned_32;
 
    -- Type descriptor cached per DIANA type spec
@@ -50,7 +48,7 @@ package Cg_State is
       Is_Bit_Packed : Boolean := False;
    end record;
 
-   package Type_Maps is new Ada.Containers.Hashed_Maps
+   package Type_Maps is new A83_Hash_Maps
      (Key_Type        => Unsigned_32,
       Element_Type    => Type_Info,
       Hash            => Hash_U32,
@@ -67,7 +65,7 @@ package Cg_State is
       Bit_Size            : Natural := 0;
    end record;
 
-   package Field_Maps is new Ada.Containers.Hashed_Maps
+   package Field_Maps is new A83_Hash_Maps
      (Key_Type        => Unsigned_32,
       Element_Type    => Field_Entry,
       Hash            => Hash_U32,
@@ -123,7 +121,7 @@ package Cg_State is
       Bit_Idx_Reg     : Unbounded_String;
    end record;
 
-   package Var_Maps is new Ada.Containers.Hashed_Maps
+   package Var_Maps is new A83_Hash_Maps
      (Key_Type        => Unsigned_32,
       Element_Type    => Var_Info,
       Hash            => Hash_U32,
@@ -152,14 +150,14 @@ package Cg_State is
       Frame_Display_Sym : Unbounded_String;
    end record;
 
-   package Subp_Maps is new Ada.Containers.Hashed_Maps
+   package Subp_Maps is new A83_Hash_Maps
      (Key_Type        => Unsigned_32,
       Element_Type    => Subp_Info,
       Hash            => Hash_U32,
       Equivalent_Keys => "=");
 
    -- Generic body / decl registration and active substitution map
-   package Tree_Maps is new Ada.Containers.Hashed_Maps
+   package Tree_Maps is new A83_Hash_Maps
      (Key_Type        => Unsigned_32,
       Element_Type    => TREE,
       Hash            => Hash_U32,
@@ -172,7 +170,7 @@ package Cg_State is
       Cleanup_Depth : Natural := 0;
    end record;
 
-   package Loop_Vecs is new Ada.Containers.Vectors (Natural, Loop_Entry);
+   package Loop_Vecs is new A83_Vectors (Natural, Loop_Entry);
 
    -- Unified LIFO scope cleanup stack (masters, secondary-stack marks, dynamic stack saves)
    type Cleanup_Kind is (CK_Master, CK_SS_Mark, CK_SP_Mark);
@@ -182,7 +180,7 @@ package Cg_State is
       Reg  : Unbounded_String;
    end record;
 
-   package Cleanup_Vecs is new Ada.Containers.Vectors (Natural, Cleanup_Entry);
+   package Cleanup_Vecs is new A83_Vectors (Natural, Cleanup_Entry);
 
    -- Exception handler stack
    type Handler_Entry is record
@@ -193,32 +191,32 @@ package Cg_State is
       SP_Mark       : Unbounded_String; -- optional SP mark to restore upon entering handler
    end record;
 
-   package Handler_Vecs is new Ada.Containers.Vectors (Natural, Handler_Entry);
+   package Handler_Vecs is new A83_Vectors (Natural, Handler_Entry);
 
    -- Active secondary-stack marks in the current subprogram
-   package Str_Vecs is new Ada.Containers.Vectors (Natural, Unbounded_String);
+   package Str_Vecs is new A83_Vectors (Natural, Unbounded_String);
 
    -- Captured variable list per subprogram
-   package U32_Vecs is new Ada.Containers.Vectors (Natural, Unsigned_32);
+   package U32_Vecs is new A83_Vectors (Natural, Unsigned_32);
 
-   package U32_Sets is new Ada.Containers.Hashed_Sets
+   package U32_Sets is new A83_Hash_Sets
      (Element_Type        => Unsigned_32,
       Hash                => Hash_U32,
       Equivalent_Elements => "=");
 
-   package U32_Str_Maps is new Ada.Containers.Hashed_Maps
+   package U32_Str_Maps is new A83_Hash_Maps
      (Key_Type        => Unsigned_32,
       Element_Type    => Unbounded_String,
       Hash            => Hash_U32,
       Equivalent_Keys => "=");
 
-   package Str_Str_Maps is new Ada.Containers.Indefinite_Hashed_Maps
-     (Key_Type        => String,
+   package Str_Str_Maps is new A83_Hash_Maps
+     (Key_Type        => Unbounded_String,
       Element_Type    => Unbounded_String,
-      Hash            => Ada.Strings.Hash,
-      Equivalent_Keys => "=");
+      Hash            => A83_Strings.Hash_UString,
+      Equivalent_Keys => A83_Strings.Eq);
 
-   package U64_Str_Maps is new Ada.Containers.Hashed_Maps
+   package U64_Str_Maps is new A83_Hash_Maps
      (Key_Type        => Unsigned_64,
       Element_Type    => Unbounded_String,
       Hash            => Hash_U64,
@@ -231,7 +229,7 @@ package Cg_State is
       Cap_Slot   : Integer := 0;
    end record;
 
-   package Access_Master_Maps is new Ada.Containers.Hashed_Maps
+   package Access_Master_Maps is new A83_Hash_Maps
      (Key_Type        => Unsigned_32,
       Element_Type    => Access_Master_Info,
       Hash            => Hash_U32,
@@ -249,7 +247,7 @@ package Cg_State is
       Flag_Reg  : Unbounded_String := Null_Unbounded_String;
    end record;
 
-   package Copy_Out_Vecs is new Ada.Containers.Vectors (Natural, Copy_Out_Entry);
+   package Copy_Out_Vecs is new A83_Vectors (Natural, Copy_Out_Entry);
 
    -- Task type & entry descriptors (Ada 83 Chapter 9)
    type Entry_Info is record
@@ -285,19 +283,19 @@ package Cg_State is
       Fallback_ISym : Unbounded_String := Null_Unbounded_String;
    end record;
 
-   package Renamed_Entry_Maps is new Ada.Containers.Hashed_Maps
+   package Renamed_Entry_Maps is new A83_Hash_Maps
      (Key_Type        => Unsigned_32,
       Element_Type    => Renamed_Entry_Info,
       Hash            => Hash_U32,
       Equivalent_Keys => "=");
 
-   package I64_Maps is new Ada.Containers.Hashed_Maps
+   package I64_Maps is new A83_Hash_Maps
      (Key_Type        => Unsigned_32,
       Element_Type    => Integer_64,
       Hash            => Hash_U32,
       Equivalent_Keys => "=");
 
-   package Entry_Maps is new Ada.Containers.Hashed_Maps
+   package Entry_Maps is new A83_Hash_Maps
      (Key_Type        => Unsigned_32,
       Element_Type    => Entry_Info,
       Hash            => Hash_U32,
@@ -328,7 +326,7 @@ package Cg_State is
       Storage_Size_Exp : TREE := (0, 0, 0);
    end record;
 
-   package Task_Maps is new Ada.Containers.Hashed_Maps
+   package Task_Maps is new A83_Hash_Maps
      (Key_Type        => Unsigned_32,
       Element_Type    => Task_Info,
       Hash            => Hash_U32,
@@ -342,7 +340,7 @@ package Cg_State is
       Tasks : Task_Maps.Map;
    end record;
 
-   package Gen_Env_Maps is new Ada.Containers.Hashed_Maps
+   package Gen_Env_Maps is new A83_Hash_Maps
      (Key_Type        => Unsigned_64,
       Element_Type    => Gen_Env_Snapshot,
       Hash            => Hash_U64,
@@ -354,7 +352,7 @@ package Cg_State is
       Owner_Subp : Unsigned_32 := 0;
    end record;
 
-   package Gen_Elab_Maps is new Ada.Containers.Hashed_Maps
+   package Gen_Elab_Maps is new A83_Hash_Maps
      (Key_Type        => Unsigned_32,
       Element_Type    => Gen_Elab_Info,
       Hash            => Hash_U32,
@@ -364,7 +362,7 @@ package Cg_State is
       Cap_Slot     : Natural := 0;
       Con_Cap_Slot : Natural := 0;
       Var_Key      : Unsigned_32 := 0;
-      Path_Hash    : Unsigned_64 := 0;
+      Path_Hash    : Unsigned_64 := U64_Zero;
    end record;
 
    type Nested_Gen_Entry is record
@@ -372,9 +370,9 @@ package Cg_State is
       Is_Spec : Boolean := False;
    end record;
 
-   package Nested_Gen_Vecs is new Ada.Containers.Vectors (Natural, Nested_Gen_Entry);
+   package Nested_Gen_Vecs is new A83_Vectors (Natural, Nested_Gen_Entry);
 
-   package U64_Cap_Maps is new Ada.Containers.Hashed_Maps
+   package U64_Cap_Maps is new A83_Hash_Maps
      (Key_Type        => Unsigned_64,
       Element_Type    => Cap_Slot_Pair,
       Hash            => Hash_U64,
@@ -392,7 +390,7 @@ package Cg_State is
       Cap_Slot     : Natural := 0;
    end record;
 
-   package Saved_Range_Maps is new Ada.Containers.Hashed_Maps
+   package Saved_Range_Maps is new A83_Hash_Maps
      (Key_Type        => Unsigned_32,
       Element_Type    => Saved_Range_Info,
       Hash            => Hash_U32,
@@ -413,7 +411,7 @@ package Cg_State is
       Cap_Slot    : Natural := 0;
    end record;
 
-   package Saved_Disc_Maps is new Ada.Containers.Hashed_Maps
+   package Saved_Disc_Maps is new A83_Hash_Maps
      (Key_Type        => Unsigned_32,
       Element_Type    => Saved_Disc_Info,
       Hash            => Hash_U32,
@@ -429,7 +427,7 @@ package Cg_State is
       Cap_Slot   : Natural := 0;
    end record;
 
-   package Saved_Expr_Maps is new Ada.Containers.Hashed_Maps
+   package Saved_Expr_Maps is new A83_Hash_Maps
      (Key_Type        => Unsigned_32,
       Element_Type    => Saved_Expr_Info,
       Hash            => Hash_U32,
@@ -440,9 +438,9 @@ package Cg_State is
       Cleanup_Depth : Natural := 0;
    end record;
 
-   package Accept_Vecs is new Ada.Containers.Vectors (Natural, Accept_Frame);
+   package Accept_Vecs is new A83_Vectors (Natural, Accept_Frame);
 
-   type Context is limited record
+   type Context_Rec is record
       E             : Pir_Emit.Emitter;
       Enable_Checks : Boolean := True;
       Emit_Main     : Boolean := True;
@@ -521,6 +519,8 @@ package Cg_State is
       Label_Cleanup_Depths : I64_Maps.Map;
    end record;
 
+   type Context is access Context_Rec;
+
    procedure Init_Context
      (Ctx           : in out Context;
       Target_Triple : String;
@@ -534,7 +534,7 @@ package Cg_State is
       Prev_Var : Var_Info;
    end record;
 
-   package Temp_Var_Vecs is new Ada.Containers.Vectors (Natural, Saved_Var_Entry);
+   package Temp_Var_Vecs is new A83_Vectors (Natural, Saved_Var_Entry);
    subtype Temp_Var_Scope is Temp_Var_Vecs.Vector;
 
    -- Snapshot of all per-subprogram / per-task emission state on Context
@@ -588,81 +588,87 @@ package Cg_State is
 
    -- Scoped temporary variable/discriminant binding helpers
    procedure Bind_Temp_Var
-     (Ctx   : in out Context;
+     (Ctx   : Context;
       Scope : in out Temp_Var_Scope;
       Key   : Unsigned_32;
       Val   : Var_Info);
    procedure Restore_Temp_Vars
-     (Ctx   : in out Context;
+     (Ctx   : Context;
       Scope : in out Temp_Var_Scope);
 
    -- Save / reset / restore per-subprogram & per-task Context state cleanly
    function Save_Subp_State (Ctx : Context) return Subp_State_Snapshot;
-   procedure Reset_Subp_State (Ctx : in out Context);
-   procedure Restore_Subp_State (Ctx : in out Context; Snap : Subp_State_Snapshot);
+   procedure Reset_Subp_State (Ctx : Context);
+   procedure Restore_Subp_State (Ctx : Context; Snap : Subp_State_Snapshot);
 
    -- Save / restore pre-evaluated constraint/discriminant/expr maps across generic body emission
    function Save_Eval_State (Ctx : Context) return Saved_Eval_Snapshot;
-   procedure Restore_Eval_State (Ctx : in out Context; Snap : Saved_Eval_Snapshot);
+   procedure Restore_Eval_State (Ctx : Context; Snap : Saved_Eval_Snapshot);
 
    -- Restore saved display-global slots for subprograms with separate subunits
-   procedure Emit_Stub_Restores (Ctx : in out Context);
+   procedure Emit_Stub_Restores (Ctx : Context);
 
    -- Emit element pointer for array of ETI (handles array-of-arrays via ptr_add byte stride!)
    function Emit_Elem_Ptr
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       ETI      : Type_Info;
       Base_Ptr : String;
       Idx_64   : String) return String;
 
    -- Resolve and materialize PIR type info for any DIANA type spec
-   function Get_Type_Info (Ctx : in out Context; Raw_Type : TREE) return Type_Info;
+   function Get_Type_Info (Ctx : Context; Raw_Type : TREE) return Type_Info;
+
+   -- Safely read SM_EXP_TYPE of an expression node with generic substitution
+   function Safe_Exp_Type
+     (Ctx             : Context;
+      N               : TREE;
+      Exclude_Name_Op : Boolean := False) return TREE;
 
    -- Check whether a record/private type has discriminants with defaults, or whether a param needs a hidden 'CONSTRAINED i8 arg
    function Record_Has_Default_Discs (Ctx : Context; Raw_T : TREE) return Boolean;
    function Needs_Constrained_Param (Ctx : Context; Raw_T : TREE; Mode : NODE_NAME) return Boolean;
 
    -- Get exception global tag symbol name (e.g. "@__ada_exc_constraint_error")
-   function Get_Exc_Tag (Ctx : in out Context; Exc_Id : TREE) return String;
-   function Constraint_Error_Tag (Ctx : in out Context) return String;
-   function Program_Error_Tag (Ctx : in out Context) return String;
-   function Storage_Error_Tag (Ctx : in out Context) return String;
+   function Get_Exc_Tag (Ctx : Context; Exc_Id : TREE) return String;
+   function Constraint_Error_Tag (Ctx : Context) return String;
+   function Program_Error_Tag (Ctx : Context) return String;
+   function Storage_Error_Tag (Ctx : Context) return String;
 
    -- Register a task specification and its entries / entry param packet types
    procedure Register_Task_Spec
-     (Ctx          : in out Context;
+     (Ctx          : Context;
       Task_Spec    : TREE;
       Parent_Subp  : Unsigned_32;
       Force_Rebind : Boolean := False);
 
    -- Load enclosing task's %__self via static-link chain (for nested subprograms/tasks)
    function Emit_Enclosing_Task_Self_By_Key
-     (Ctx       : in out Context;
+     (Ctx       : Context;
       Target_TK : Unsigned_32) return String;
 
    -- Emit runtime externs are declared
-   procedure Ensure_Runtime_Externs (Ctx : in out Context);
+   procedure Ensure_Runtime_Externs (Ctx : Context);
 
    -- Check whether a subprogram has `pragma INTERFACE/IMPORT (C, ...)` or `pragma EXPORT (C, ...)`
    function Is_C_Interfaced (Subp_Id : TREE) return Boolean;
-   procedure Scan_C_Export_Pragmas (Ctx : in out Context; Decl_List : TREE);
-   function Get_C_Export_Name (Ctx : in out Context; Subp_Id : TREE) return String;
-   function C_Ret_Ext_Attr (Ctx : in out Context; Ret_Type : TREE) return String;
+   procedure Scan_C_Export_Pragmas (Ctx : Context; Decl_List : TREE);
+   function Get_C_Export_Name (Ctx : Context; Subp_Id : TREE) return String;
+   function C_Ret_Ext_Attr (Ctx : Context; Ret_Type : TREE) return String;
 
    -- Compute deterministic mangled PIR symbol name for a subprogram
    function Mangle_Subp_Name
-     (Ctx        : in out Context;
+     (Ctx        : Context;
       Subp_Id    : TREE;
       Spec_Node  : TREE;
       Is_Subunit : Boolean := False) return String;
 
    -- Emit a raise of an exception tag (jumps to local handler if inside one, else resume)
-   procedure Emit_Raise_Tag (Ctx : in out Context; Tag_Sym : String);
-   procedure Emit_Raise_Reg (Ctx : in out Context; Exn_Reg : String);
+   procedure Emit_Raise_Tag (Ctx : Context; Tag_Sym : String);
+   procedure Emit_Raise_Reg (Ctx : Context; Exn_Reg : String);
 
    -- Emit a call (or invoke if inside a handler)
    procedure Emit_Call_Or_Invoke
-     (Ctx       : in out Context;
+     (Ctx       : Context;
       Func_Sym  : String;
       Args_Str  : String;
       Ret_Type  : String;  -- "" for void
@@ -670,11 +676,11 @@ package Cg_State is
       Nounwind  : Boolean := False);
 
    -- Ensure an external subprogram declaration is emitted
-   procedure Ensure_Extern_Subp (Ctx : in out Context; Subp_Id : TREE; Info : Subp_Info);
+   procedure Ensure_Extern_Subp (Ctx : Context; Subp_Id : TREE; Info : Subp_Info);
 
    -- Build PIR parameter signature string for a subprogram
    function Build_Param_Sig
-     (Ctx            : in out Context;
+     (Ctx            : Context;
       Spec_Node      : TREE;
       Needs_SL       : Boolean;
       Ret_Comp       : Boolean;
@@ -686,9 +692,9 @@ package Cg_State is
    function Explicit_Field_Align (FE : Field_Entry; Nat_Align : Natural) return Natural;
 
    -- Helper to get uplevel variable address via static link chain
-   function Emit_Var_Addr (Ctx : in out Context; V : Var_Info) return String;
-   function Emit_Captured_Slot_Ptr (Ctx : in out Context; Owner_Subp : Unsigned_32; Slot : Integer) return String;
-   function Emit_Parent_Frame_Ptr (Ctx : in out Context; Target_Owner : Unsigned_32) return String;
+   function Emit_Var_Addr (Ctx : Context; V : Var_Info) return String;
+   function Emit_Captured_Slot_Ptr (Ctx : Context; Owner_Subp : Unsigned_32; Slot : Integer) return String;
+   function Emit_Parent_Frame_Ptr (Ctx : Context; Target_Owner : Unsigned_32) return String;
 
    -- Unwrap derived/renamed subprogram chains (if a renaming targets an attribute, Attr_Rename is set)
    procedure Unwrap_Subp_Def
@@ -697,15 +703,15 @@ package Cg_State is
       Attr_Rename : out TREE);
 
    -- Look up or lazily register an external subprogram (handling pragma INTERFACE(C, ...))
-   function Resolve_Or_Register_Subp (Ctx : in out Context; Def : TREE) return Subp_Info;
+   function Resolve_Or_Register_Subp (Ctx : Context; Def : TREE) return Subp_Info;
 
    -- Get (and register) PIR descriptor struct type for N-dim returned unconstrained array
-   function Get_Arr_Desc_Type (Ctx : in out Context; NDims : Natural) return String;
+   function Get_Arr_Desc_Type (Ctx : Context; NDims : Natural) return String;
 
    -- Unified scope cleanup stack operations (masters, secondary stack, stacksave)
    function Cleanup_Depth (Ctx : Context) return Natural;
-   procedure Push_Cleanup (Ctx : in out Context; Kind : Cleanup_Kind; Reg : String);
-   procedure Pop_Cleanup (Ctx : in out Context; Expected : Cleanup_Kind);
+   procedure Push_Cleanup (Ctx : Context; Kind : Cleanup_Kind; Reg : String);
+   procedure Pop_Cleanup (Ctx : Context; Expected : Cleanup_Kind);
    function Latest_Cleanup_Reg (Ctx : Context; Kind : Cleanup_Kind) return Unbounded_String;
    function Needs_Unwind_To
      (Ctx           : Context;
@@ -714,7 +720,7 @@ package Cg_State is
       Release_SS    : Boolean := True;
       Restore_SP    : Boolean := True) return Boolean;
    procedure Emit_Unwind_To
-     (Ctx           : in out Context;
+     (Ctx           : Context;
       Target_Depth  : Natural;
       Leave_Masters : Boolean := True;
       Release_SS    : Boolean := True;
@@ -725,7 +731,7 @@ package Cg_State is
    function Elem_Storage_Size (ETI : Type_Info) return Natural;
    function Elem_Storage_Align (ETI : Type_Info) return Natural;
    function Elem_Storage_Pir_Type
-     (Ctx        : in out Context;
+     (Ctx        : Context;
       TI         : Type_Info;
       Exact_Dims : Boolean := False) return String;
 

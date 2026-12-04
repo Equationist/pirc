@@ -3,7 +3,7 @@
 --
 -- Leaf identifier types for the Ada 95 ASIS 2.0 node store and compiler.
 
-with Ada.Containers;
+with A95_Containers;
 with Interfaces;
 
 package A95_Ids is
@@ -36,19 +36,10 @@ package A95_Ids is
 
    Nil_Source_Span : constant Source_Span := (0, 0, 0, 0);
 
-   function Hash (K : Context_Id) return Ada.Containers.Hash_Type is
-     (Ada.Containers.Hash_Type (K));
-
-   function Hash (K : Unit_Id) return Ada.Containers.Hash_Type is
-     (Ada.Containers.Hash_Type (K));
-
-   function Hash (K : Node_Id) return Ada.Containers.Hash_Type is
-     (Ada.Containers.Hash_Type (K));
-
-   function Hash (K : Name_Id) return Ada.Containers.Hash_Type is
-     (Ada.Containers.Hash_Type (K));
-
-   function Hash (K : Sem_Id) return Ada.Containers.Hash_Type is
-     (Ada.Containers.Hash_Type (K));
+   function Hash (K : Context_Id) return A95_Containers.Hash_Type;
+   function Hash (K : Unit_Id) return A95_Containers.Hash_Type;
+   function Hash (K : Node_Id) return A95_Containers.Hash_Type;
+   function Hash (K : Name_Id) return A95_Containers.Hash_Type;
+   function Hash (K : Sem_Id) return A95_Containers.Hash_Type;
 
 end A95_Ids;

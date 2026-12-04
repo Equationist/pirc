@@ -99,8 +99,7 @@ package body A95_Sem.Scopes is
       -- formal declarations (RM 12.6, 8.3(10)), not implicit/inherited operations.
       if Rec.Is_Part_Of_Instance
         and then Node_Valid (Rec.Sem_Inst_From)
-        and then Get_Node (Rec.Sem_Inst_From).Decl_Kind in
-          A_Formal_Procedure_Declaration | A_Formal_Function_Declaration
+        and then (Get_Node (Rec.Sem_Inst_From).Decl_Kind = A_Formal_Procedure_Declaration or else Get_Node (Rec.Sem_Inst_From).Decl_Kind = A_Formal_Function_Declaration)
       then
          return False;
       end if;
@@ -108,16 +107,6 @@ package body A95_Sem.Scopes is
         or else Rec.Is_Part_Of_Inherited
         or else Rec.Decl_Origin /= An_Explicit_Declaration;
    end Is_Implicit_Decl;
-
-   function Contains_Node (V : Node_Vecs.Vector; N : Node_Id) return Boolean is
-   begin
-      for Item of V loop
-         if Item = N then
-            return True;
-         end if;
-      end loop;
-      return False;
-   end Contains_Node;
 
    -- Follow package renamings and generic package instantiations to the symbol-owning decl
    function Resolve_Owner (S : Sem_Context; Owner : Node_Id) return Node_Id is
@@ -136,9 +125,9 @@ package body A95_Sem.Scopes is
                      | A_Generic_Package_Renaming_Declaration =>
                      if Rec.Is_Part_Of_Instance
                        and then not Node_Valid (Rec.C2)
-                       and then (S.Vis_Syms.Contains (Cur)
-                                 or else S.Priv_Syms.Contains (Cur)
-                                 or else S.All_Syms.Contains (Cur))
+                       and then (Owner_Sym_Maps.Contains (S.Vis_Syms, Cur)
+                                 or else Owner_Sym_Maps.Contains (S.Priv_Syms, Cur)
+                                 or else Owner_Sym_Maps.Contains (S.All_Syms, Cur))
                      then
                         exit;
                      elsif Node_Valid (Rec.Sem_Decl) and then Rec.Sem_Decl /= Cur then
@@ -155,9 +144,9 @@ package body A95_Sem.Scopes is
                   when A_Package_Instantiation
                      | A_Formal_Package_Declaration
                      | A_Formal_Package_Declaration_With_Box =>
-                     if S.Vis_Syms.Contains (Cur)
-                       or else S.Priv_Syms.Contains (Cur)
-                       or else S.All_Syms.Contains (Cur)
+                     if Owner_Sym_Maps.Contains (S.Vis_Syms, Cur)
+                       or else Owner_Sym_Maps.Contains (S.Priv_Syms, Cur)
+                       or else Owner_Sym_Maps.Contains (S.All_Syms, Cur)
                      then
                         exit;
                      elsif Node_Valid (Rec.Sem_Extra) and then Rec.Sem_Extra /= Cur then
@@ -215,23 +204,19 @@ package body A95_Sem.Scopes is
             return NK = A_Constant_Declaration;
 
          when A_Package_Declaration | A_Generic_Package_Declaration =>
-            return NK in A_Package_Body_Declaration | A_Package_Body_Stub;
+            return (NK = A_Package_Body_Declaration or else NK = A_Package_Body_Stub);
 
          when A_Task_Type_Declaration | A_Single_Task_Declaration =>
-            return NK in A_Task_Body_Declaration | A_Task_Body_Stub;
+            return (NK = A_Task_Body_Declaration or else NK = A_Task_Body_Stub);
 
          when A_Protected_Type_Declaration | A_Single_Protected_Declaration =>
-            return NK in A_Protected_Body_Declaration | A_Protected_Body_Stub;
+            return (NK = A_Protected_Body_Declaration or else NK = A_Protected_Body_Stub);
 
          when A_Procedure_Declaration | A_Generic_Procedure_Declaration =>
-            return NK in A_Procedure_Body_Declaration
-                       | A_Procedure_Body_Stub
-                       | A_Procedure_Renaming_Declaration;
+            return (NK = A_Procedure_Body_Declaration or else NK = A_Procedure_Body_Stub or else NK = A_Procedure_Renaming_Declaration);
 
          when A_Function_Declaration | A_Generic_Function_Declaration =>
-            return NK in A_Function_Body_Declaration
-                       | A_Function_Body_Stub
-                       | A_Function_Renaming_Declaration;
+            return (NK = A_Function_Body_Declaration or else NK = A_Function_Body_Stub or else NK = A_Function_Renaming_Declaration);
 
          when An_Entry_Declaration =>
             return NK = An_Entry_Body_Declaration;
@@ -270,7 +255,7 @@ package body A95_Sem.Scopes is
       PK := Get_Node (Prev_Decl).Decl_Kind;
       NK := Get_Node (New_Decl).Decl_Kind;
       return (PK = An_Incomplete_Type_Declaration and then NK in A_Type_Declaration)
-        or else (PK in A_Private_Type_Declaration | A_Private_Extension_Declaration
+        or else ((PK = A_Private_Type_Declaration or else PK = A_Private_Extension_Declaration)
                  and then NK in A_Full_Type_Declaration)
         or else (PK = A_Deferred_Constant_Declaration
                  and then NK = A_Constant_Declaration);
@@ -285,13 +270,7 @@ package body A95_Sem.Scopes is
    function Is_Function_Like (Decl : Node_Id) return Boolean is
    begin
       return Node_Valid (Decl)
-        and then Get_Node (Decl).Decl_Kind in
-          A_Function_Declaration
-          | A_Function_Body_Declaration
-          | A_Function_Renaming_Declaration
-          | A_Function_Instantiation
-          | A_Function_Body_Stub
-          | A_Formal_Function_Declaration;
+        and then (Get_Node (Decl).Decl_Kind = A_Function_Declaration or else Get_Node (Decl).Decl_Kind = A_Function_Body_Declaration or else Get_Node (Decl).Decl_Kind = A_Function_Renaming_Declaration or else Get_Node (Decl).Decl_Kind = A_Function_Instantiation or else Get_Node (Decl).Decl_Kind = A_Function_Body_Stub or else Get_Node (Decl).Decl_Kind = A_Formal_Function_Declaration);
    end Is_Function_Like;
 
    -- RM 8.3(8): Two overloadable declarations are homographs if they have
@@ -322,12 +301,13 @@ package body A95_Sem.Scopes is
          end;
       elsif Is_Enum_Lit_Decl (DA) and then Is_Function_Like (DB) then
          declare
-            FB : constant Node_Id :=
-              (if Get_Node (DB).Decl_Kind = A_Function_Instantiation
-                 and then Node_Valid (Get_Node (DB).Sem_Decl)
-               then Get_Node (DB).Sem_Decl
-               else DB);
+            FB : Node_Id := DB;
          begin
+            if Get_Node (DB).Decl_Kind = A_Function_Instantiation
+              and then Node_Valid (Get_Node (DB).Sem_Decl)
+            then
+               FB := Get_Node (DB).Sem_Decl;
+            end if;
             if List_Length (Get_Node (FB).L2) /= 0 then
                return False;
             end if;
@@ -342,12 +322,13 @@ package body A95_Sem.Scopes is
          end;
       elsif Is_Function_Like (DA) and then Is_Enum_Lit_Decl (DB) then
          declare
-            FA : constant Node_Id :=
-              (if Get_Node (DA).Decl_Kind = A_Function_Instantiation
-                 and then Node_Valid (Get_Node (DA).Sem_Decl)
-               then Get_Node (DA).Sem_Decl
-               else DA);
+            FA : Node_Id := DA;
          begin
+            if Get_Node (DA).Decl_Kind = A_Function_Instantiation
+              and then Node_Valid (Get_Node (DA).Sem_Decl)
+            then
+               FA := Get_Node (DA).Sem_Decl;
+            end if;
             if List_Length (Get_Node (FA).L2) /= 0 then
                return False;
             end if;
@@ -374,7 +355,7 @@ package body A95_Sem.Scopes is
       Def_Name : Node_Id;
       Replace_Views : Boolean := True)
    is
-      Pos      : constant Name_Nodes_Maps.Cursor := M.Find (Key);
+      Pos      : constant Name_Nodes_Maps.Cursor := Name_Nodes_Maps.Find (M, Key);
       New_Decl : constant Node_Id := Decl_Of_Def_Name (Def_Name);
    begin
       if Key = Nil_Name_Id or else not Node_Valid (Def_Name) then
@@ -385,8 +366,8 @@ package body A95_Sem.Scopes is
          declare
             Vec : Node_Vecs.Vector;
          begin
-            Vec.Append (Def_Name);
-            M.Insert (Key, Vec);
+            Node_Vecs.Append (Vec, Def_Name);
+            Name_Nodes_Maps.Insert (M, Key, Vec);
          end;
          return;
       end if;
@@ -394,29 +375,25 @@ package body A95_Sem.Scopes is
       declare
          Vec : Node_Vecs.Vector := Name_Nodes_Maps.Element (Pos);
       begin
-         if Contains_Node (Vec, Def_Name) then
+         if Node_Vecs.Contains (Vec, Def_Name) then
             return;
          end if;
 
          if Replace_Views then
-            for I in Vec.First_Index .. Vec.Last_Index loop
+            for I in Node_Vecs.First_Index (Vec) .. Node_Vecs.Last_Index (Vec) loop
                declare
-                  Prev_Def  : constant Node_Id := Vec.Element (I);
+                  Prev_Def  : constant Node_Id := Node_Vecs.Element (Vec, I);
                   Prev_Decl : constant Node_Id := Decl_Of_Def_Name (Prev_Def);
                begin
                   if Is_View_Replacement (Prev_Decl, New_Decl) then
-                     Vec.Replace_Element (I, Def_Name);
-                     M.Replace_Element (Pos, Vec);
+                     Node_Vecs.Replace_Element (Vec, I, Def_Name);
+                     Name_Nodes_Maps.Include (M, Key, Vec);
                      return;
                   elsif Is_Legal_Completion (Prev_Decl, New_Decl) then
                      declare
                         Prev_Over_Subp : constant Boolean :=
                           Node_Valid (Prev_Decl)
-                          and then Get_Node (Prev_Decl).Decl_Kind in
-                            A_Procedure_Declaration | A_Generic_Procedure_Declaration
-                            | A_Function_Declaration | A_Generic_Function_Declaration
-                            | An_Entry_Declaration
-                            | A_Procedure_Body_Stub | A_Function_Body_Stub;
+                          and then (Get_Node (Prev_Decl).Decl_Kind = A_Procedure_Declaration or else Get_Node (Prev_Decl).Decl_Kind = A_Generic_Procedure_Declaration or else Get_Node (Prev_Decl).Decl_Kind = A_Function_Declaration or else Get_Node (Prev_Decl).Decl_Kind = A_Generic_Function_Declaration or else Get_Node (Prev_Decl).Decl_Kind = An_Entry_Declaration or else Get_Node (Prev_Decl).Decl_Kind = A_Procedure_Body_Stub or else Get_Node (Prev_Decl).Decl_Kind = A_Function_Body_Stub);
                      begin
                         -- RM 8.3(10), 8.5.4: For overloadable subprogram/entry specs, only
                         -- suppress New_Decl when Prev_Decl is explicit and New_Decl actually
@@ -437,8 +414,8 @@ package body A95_Sem.Scopes is
             end loop;
          end if;
 
-         Vec.Append (Def_Name);
-         M.Replace_Element (Pos, Vec);
+         Node_Vecs.Append (Vec, Def_Name);
+         Name_Nodes_Maps.Include (M, Key, Vec);
       end;
    end Merge_Sym_Into_Map;
 
@@ -447,20 +424,36 @@ package body A95_Sem.Scopes is
       Src           : Name_Nodes_Maps.Map;
       Replace_Views : Boolean := True)
    is
-      Cur : Name_Nodes_Maps.Cursor := Src.First;
+      Cur : Name_Nodes_Maps.Cursor := Name_Nodes_Maps.First (Src);
    begin
       while Name_Nodes_Maps.Has_Element (Cur) loop
          declare
             Key : constant Name_Id := Name_Nodes_Maps.Key (Cur);
             Vec : constant Node_Vecs.Vector := Name_Nodes_Maps.Element (Cur);
          begin
-            for Def of Vec loop
-               Merge_Sym_Into_Map (Dest, Key, Def, Replace_Views => Replace_Views);
+            for V_Idx in Node_Vecs.First_Index (Vec) .. Node_Vecs.Last_Index (Vec) loop
+               Merge_Sym_Into_Map (Dest, Key, Node_Vecs.Element (Vec, V_Idx), Replace_Views => Replace_Views);
             end loop;
          end;
          Name_Nodes_Maps.Next (Cur);
       end loop;
    end Merge_Map_Into_Map;
+
+   function Deep_Copy_Sym_Map (Src : Name_Nodes_Maps.Map) return Name_Nodes_Maps.Map is
+      Res : Name_Nodes_Maps.Map;
+      Cur : Name_Nodes_Maps.Cursor := Name_Nodes_Maps.First (Src);
+   begin
+      while Name_Nodes_Maps.Has_Element (Cur) loop
+         declare
+            V_Copy : Node_Vecs.Vector;
+         begin
+            Node_Vecs.Copy_Vector (V_Copy, Name_Nodes_Maps.Element (Cur));
+            Name_Nodes_Maps.Insert (Res, Name_Nodes_Maps.Key (Cur), V_Copy);
+         end;
+         Name_Nodes_Maps.Next (Cur);
+      end loop;
+      return Res;
+   end Deep_Copy_Sym_Map;
 
    procedure Merge_Owner_Map
      (Table         : in out Owner_Sym_Maps.Map;
@@ -468,16 +461,21 @@ package body A95_Sem.Scopes is
       Src           : Name_Nodes_Maps.Map;
       Replace_Views : Boolean := True)
    is
-      Pos : constant Owner_Sym_Maps.Cursor := Table.Find (Owner);
+      Pos : constant Owner_Sym_Maps.Cursor := Owner_Sym_Maps.Find (Table, Owner);
    begin
       if not Owner_Sym_Maps.Has_Element (Pos) then
-         Table.Insert (Owner, Src);
+         declare
+            Fresh : Name_Nodes_Maps.Map;
+         begin
+            Merge_Map_Into_Map (Fresh, Src, Replace_Views => Replace_Views);
+            Owner_Sym_Maps.Insert (Table, Owner, Fresh);
+         end;
       else
          declare
             Existing : Name_Nodes_Maps.Map := Owner_Sym_Maps.Element (Pos);
          begin
             Merge_Map_Into_Map (Existing, Src, Replace_Views => Replace_Views);
-            Table.Replace_Element (Pos, Existing);
+            Owner_Sym_Maps.Include (Table, Owner, Existing);
          end;
       end if;
    end Merge_Owner_Map;
@@ -534,12 +532,7 @@ package body A95_Sem.Scopes is
       end if;
       Rec := Get_Node (Op_Decl);
       if Rec.Elem_Kind /= A_Declaration
-        or else Rec.Decl_Kind not in
-          A_Function_Declaration
-          | A_Function_Body_Declaration
-          | A_Function_Renaming_Declaration
-          | A_Function_Instantiation
-          | A_Formal_Function_Declaration
+        or else (Rec.Decl_Kind /= A_Function_Declaration and then Rec.Decl_Kind /= A_Function_Body_Declaration and then Rec.Decl_Kind /= A_Function_Renaming_Declaration and then Rec.Decl_Kind /= A_Function_Instantiation and then Rec.Decl_Kind /= A_Formal_Function_Declaration)
       then
          return False;
       end if;
@@ -591,16 +584,16 @@ package body A95_Sem.Scopes is
       if not Node_Valid (Def_Name) then
          return;
       end if;
-      for I in Result.First_Index .. Result.Last_Index loop
+      for I in Node_Vecs.First_Index (Result) .. Node_Vecs.Last_Index (Result) loop
          declare
-            Prev_Def  : constant Node_Id := Result.Element (I);
+            Prev_Def  : constant Node_Id := Node_Vecs.Element (Result, I);
             Prev_Decl : constant Node_Id := Decl_Of_Def_Name (Prev_Def);
          begin
             if Prev_Def = Def_Name then
                return;
             end if;
             if Replace_Views and then Is_View_Replacement (Prev_Decl, New_Decl) then
-               Result.Replace_Element (I, Def_Name);
+               Node_Vecs.Replace_Element (Result, I, Def_Name);
                return;
             end if;
             if Replace_Views
@@ -611,7 +604,7 @@ package body A95_Sem.Scopes is
             end if;
          end;
       end loop;
-      Result.Append (Def_Name);
+      Node_Vecs.Append (Result, Def_Name);
    end Append_Candidate;
 
    -- =========================================================================
@@ -619,7 +612,7 @@ package body A95_Sem.Scopes is
    -- =========================================================================
 
    procedure Push_Scope
-     (S         : in out Sem_Context;
+     (S         : Sem_Context;
       Kind      : Scope_Kind;
       Owner     : Node_Id := Nil_Node_Id;
       Bump_Acc  : Boolean := False)
@@ -644,9 +637,9 @@ package body A95_Sem.Scopes is
               and then not URec.Is_Private_Unit
               and then not Has_Separate_Spec
             then
-               for I in S.Scopes.First_Index .. S.Scopes.Last_Index loop
+               for I in Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
                   declare
-                     Anc_Sc : Scope_Rec := S.Scopes.Element (I);
+                     Anc_Sc : Scope_Rec := Scope_Vecs.Element (S.Scopes, I);
                   begin
                      if Anc_Sc.Kind = SK_Package_Vis and then Node_Valid (Anc_Sc.Owner_Node) then
                         declare
@@ -655,17 +648,17 @@ package body A95_Sem.Scopes is
                         begin
                            Anc_Sc.Kind         := SK_Package_Priv;
                            Anc_Sc.Visible_Only := False;
-                           Pos := S.Priv_Syms.Find (Real_Anc);
+                           Pos := Owner_Sym_Maps.Find (S.Priv_Syms, Real_Anc);
                            if Owner_Sym_Maps.Has_Element (Pos) then
                               Merge_Map_Into_Map
                                 (Anc_Sc.Decls, Owner_Sym_Maps.Element (Pos), Replace_Views => True);
                            end if;
-                           Pos := S.All_Syms.Find (Real_Anc);
+                           Pos := Owner_Sym_Maps.Find (S.All_Syms, Real_Anc);
                            if Owner_Sym_Maps.Has_Element (Pos) then
                               Merge_Map_Into_Map
                                 (Anc_Sc.Decls, Owner_Sym_Maps.Element (Pos), Replace_Views => True);
                            end if;
-                           S.Scopes.Replace_Element (I, Anc_Sc);
+                           Scope_Vecs.Replace_Element (S.Scopes, I, Anc_Sc);
                         end;
                      end if;
                   end;
@@ -681,16 +674,16 @@ package body A95_Sem.Scopes is
       Sc.Owner_Node   := Owner;
       Sc.Acc_Level    := S.Cur_Acc_Level;
       Sc.Visible_Only := (Kind = SK_Package_Vis);
-      S.Scopes.Append (Sc);
+      Scope_Vecs.Append (S.Scopes, Sc);
    end Push_Scope;
 
-   procedure Pop_Scope (S : in out Sem_Context) is
+   procedure Pop_Scope (S : Sem_Context) is
    begin
-      if not S.Scopes.Is_Empty then
-         S.Scopes.Delete_Last;
+      if not Scope_Vecs.Is_Empty (S.Scopes) then
+         Scope_Vecs.Delete_Last (S.Scopes);
       end if;
-      if not S.Scopes.Is_Empty then
-         S.Cur_Acc_Level := S.Scopes.Last_Element.Acc_Level;
+      if not Scope_Vecs.Is_Empty (S.Scopes) then
+         S.Cur_Acc_Level := Scope_Vecs.Last_Element (S.Scopes).Acc_Level;
       else
          S.Cur_Acc_Level := 0;
       end if;
@@ -748,7 +741,7 @@ package body A95_Sem.Scopes is
    end Is_Overloadable;
 
    procedure Enter_Decl
-     (S            : in out Sem_Context;
+     (S            : Sem_Context;
       Def_Name     : Node_Id;
       Allow_Over   : Boolean := False;
       Check_Homo   : Boolean := True)
@@ -761,7 +754,7 @@ package body A95_Sem.Scopes is
       New_Impl : Boolean;
       pragma Unreferenced (Allow_Over);
    begin
-      if S.Scopes.Is_Empty or else not Node_Valid (Def_Name) then
+      if Scope_Vecs.Is_Empty (S.Scopes) or else not Node_Valid (Def_Name) then
          return;
       end if;
 
@@ -803,49 +796,57 @@ package body A95_Sem.Scopes is
          end;
       end if;
 
-      Last_Idx := S.Scopes.Last_Index;
+      Last_Idx := Scope_Vecs.Last_Index (S.Scopes);
 
       -- RM 8.1(10), 8.3(10): Package visible part and private part belong to the
       -- same declarative region. An implicit declaration (e.g. derived enum literal
       -- or inherited op) in the private part is overridden (not declared) if an
       -- explicit homograph was already declared in the visible part of the same package.
       if New_Over and then New_Impl
-        and then S.Scopes.Element (Last_Idx).Kind = SK_Package_Priv
-        and then Last_Idx > S.Scopes.First_Index
+        and then Scope_Vecs.Element (S.Scopes, Last_Idx).Kind = SK_Package_Priv
+        and then Last_Idx > Scope_Vecs.First_Index (S.Scopes)
       then
          declare
-            Vis_Sc : constant Scope_Rec := S.Scopes.Element (Last_Idx - 1);
+            Vis_Sc : constant Scope_Rec := Scope_Vecs.Element (S.Scopes, Last_Idx - 1);
             VPos   : Name_Nodes_Maps.Cursor;
          begin
             if Vis_Sc.Kind = SK_Package_Vis
-              and then Vis_Sc.Owner_Node = S.Scopes.Element (Last_Idx).Owner_Node
+              and then Vis_Sc.Owner_Node = Scope_Vecs.Element (S.Scopes, Last_Idx).Owner_Node
             then
-               VPos := Vis_Sc.Decls.Find (Key_Id);
+               VPos := Name_Nodes_Maps.Find (Vis_Sc.Decls, Key_Id);
                if Name_Nodes_Maps.Has_Element (VPos) then
-                  for Prev_Def of Name_Nodes_Maps.Element (VPos) loop
-                     if Is_Overloadable (Prev_Def)
-                       and then not Is_Implicit_Decl (Decl_Of_Def_Name (Prev_Def))
-                       and then Are_Homographs (S, Prev_Def, Key)
-                     then
-                        return;
-                     end if;
-                  end loop;
+                  declare
+                     VVec : constant Node_Vecs.Vector := Name_Nodes_Maps.Element (VPos);
+                  begin
+                     for VI in Node_Vecs.First_Index (VVec) .. Node_Vecs.Last_Index (VVec) loop
+                        declare
+                           Prev_Def : constant Node_Id := Node_Vecs.Element (VVec, VI);
+                        begin
+                           if Is_Overloadable (Prev_Def)
+                             and then not Is_Implicit_Decl (Decl_Of_Def_Name (Prev_Def))
+                             and then Are_Homographs (S, Prev_Def, Key)
+                           then
+                              return;
+                           end if;
+                        end;
+                     end loop;
+                  end;
                end if;
             end if;
          end;
       end if;
 
       declare
-         Sc  : Scope_Rec := S.Scopes.Element (Last_Idx);
-         Pos : constant Name_Nodes_Maps.Cursor := Sc.Decls.Find (Key_Id);
+         Sc  : Scope_Rec := Scope_Vecs.Element (S.Scopes, Last_Idx);
+         Pos : constant Name_Nodes_Maps.Cursor := Name_Nodes_Maps.Find (Sc.Decls, Key_Id);
       begin
          if not Name_Nodes_Maps.Has_Element (Pos) then
             declare
                Vec : Node_Vecs.Vector;
             begin
-               Vec.Append (Key);
-               Sc.Decls.Insert (Key_Id, Vec);
-               S.Scopes.Replace_Element (Last_Idx, Sc);
+               Node_Vecs.Append (Vec, Key);
+               Name_Nodes_Maps.Insert (Sc.Decls, Key_Id, Vec);
+               Scope_Vecs.Replace_Element (S.Scopes, Last_Idx, Sc);
             end;
             return;
          end if;
@@ -853,7 +854,7 @@ package body A95_Sem.Scopes is
          declare
             Vec : Node_Vecs.Vector := Name_Nodes_Maps.Element (Pos);
          begin
-            if Contains_Node (Vec, Key) then
+            if Node_Vecs.Contains (Vec, Key) then
                return;
             end if;
 
@@ -863,18 +864,18 @@ package body A95_Sem.Scopes is
                   -- distinct formal types are allowed per RM 12.3(18)), an explicit
                   -- subprogram declaration still overrides an implicit/inherited
                   -- homograph in the same declarative region (RM 8.3(10)).
-                  for I in Vec.First_Index .. Vec.Last_Index loop
+                  for I in Node_Vecs.First_Index (Vec) .. Node_Vecs.Last_Index (Vec) loop
                      declare
-                        Prev_Def  : constant Node_Id := Vec.Element (I);
+                        Prev_Def  : constant Node_Id := Node_Vecs.Element (Vec, I);
                         Prev_Decl : constant Node_Id := Decl_Of_Def_Name (Prev_Def);
                      begin
                         if Is_Overloadable (Prev_Def)
                           and then Is_Implicit_Decl (Prev_Decl)
                           and then Are_Homographs (S, Prev_Def, Key)
                         then
-                           Vec.Replace_Element (I, Key);
-                           Sc.Decls.Replace_Element (Pos, Vec);
-                           S.Scopes.Replace_Element (Last_Idx, Sc);
+                           Node_Vecs.Replace_Element (Vec, I, Key);
+                           Name_Nodes_Maps.Include (Sc.Decls, Key_Id, Vec);
+                           Scope_Vecs.Replace_Element (S.Scopes, Last_Idx, Sc);
                            return;
                         end if;
                      end;
@@ -882,21 +883,25 @@ package body A95_Sem.Scopes is
                else
                   -- Implicit declaration (e.g. derived enum literal) is not declared
                   -- if an explicit homograph already exists in the same scope (RM 8.3(10)).
-                  for Prev_Def of Vec loop
-                     if Is_Overloadable (Prev_Def)
-                       and then not Is_Implicit_Decl (Decl_Of_Def_Name (Prev_Def))
-                       and then Are_Homographs (S, Prev_Def, Key)
-                     then
-                        return;
-                     end if;
+                  for VI in Node_Vecs.First_Index (Vec) .. Node_Vecs.Last_Index (Vec) loop
+                     declare
+                        Prev_Def : constant Node_Id := Node_Vecs.Element (Vec, VI);
+                     begin
+                        if Is_Overloadable (Prev_Def)
+                          and then not Is_Implicit_Decl (Decl_Of_Def_Name (Prev_Def))
+                          and then Are_Homographs (S, Prev_Def, Key)
+                        then
+                           return;
+                        end if;
+                     end;
                   end loop;
                end if;
             end if;
 
             if Check_Homo then
-               for I in Vec.First_Index .. Vec.Last_Index loop
+               for I in Node_Vecs.First_Index (Vec) .. Node_Vecs.Last_Index (Vec) loop
                   declare
-                     Prev_Def  : constant Node_Id := Vec.Element (I);
+                     Prev_Def  : constant Node_Id := Node_Vecs.Element (Vec, I);
                      Prev_Decl : constant Node_Id := Decl_Of_Def_Name (Prev_Def);
                      Prev_Over : constant Boolean := Is_Overloadable (Prev_Def);
                      Prev_Impl : constant Boolean := Is_Implicit_Decl (Prev_Decl);
@@ -904,17 +909,17 @@ package body A95_Sem.Scopes is
                      if not New_Over or else not Prev_Over then
                         -- Non-overloadable conflict check (RM 8.3(26))
                         if Is_View_Replacement (Prev_Decl, New_Decl) then
-                           Vec.Replace_Element (I, Key);
-                           Sc.Decls.Replace_Element (Pos, Vec);
-                           S.Scopes.Replace_Element (Last_Idx, Sc);
+                           Node_Vecs.Replace_Element (Vec, I, Key);
+                           Name_Nodes_Maps.Include (Sc.Decls, Key_Id, Vec);
+                           Scope_Vecs.Replace_Element (S.Scopes, Last_Idx, Sc);
                            return;
                         elsif Is_Legal_Completion (Prev_Decl, New_Decl) then
                            -- Body completing spec or stub: keep spec in scope table
                            return;
                         elsif Prev_Impl and then not New_Impl then
-                           Vec.Replace_Element (I, Key);
-                           Sc.Decls.Replace_Element (Pos, Vec);
-                           S.Scopes.Replace_Element (Last_Idx, Sc);
+                           Node_Vecs.Replace_Element (Vec, I, Key);
+                           Name_Nodes_Maps.Include (Sc.Decls, Key_Id, Vec);
+                           Scope_Vecs.Replace_Element (S.Scopes, Last_Idx, Sc);
                            return;
                         elsif New_Impl and then not Prev_Impl then
                            return;
@@ -934,9 +939,9 @@ package body A95_Sem.Scopes is
                               return;
                            elsif Prev_Impl and then not New_Impl then
                               -- RM 8.3(10): explicit declaration overrides implicit/inherited homograph
-                              Vec.Replace_Element (I, Key);
-                              Sc.Decls.Replace_Element (Pos, Vec);
-                              S.Scopes.Replace_Element (Last_Idx, Sc);
+                              Node_Vecs.Replace_Element (Vec, I, Key);
+                              Name_Nodes_Maps.Include (Sc.Decls, Key_Id, Vec);
+                              Scope_Vecs.Replace_Element (S.Scopes, Last_Idx, Sc);
                               return;
                            elsif New_Impl and then not Prev_Impl then
                               -- Explicit already overrides implicit/inherited
@@ -958,26 +963,26 @@ package body A95_Sem.Scopes is
                end loop;
             end if;
 
-            Vec.Append (Key);
-            Sc.Decls.Replace_Element (Pos, Vec);
-            S.Scopes.Replace_Element (Last_Idx, Sc);
+            Node_Vecs.Append (Vec, Key);
+            Name_Nodes_Maps.Include (Sc.Decls, Key_Id, Vec);
+            Scope_Vecs.Replace_Element (S.Scopes, Last_Idx, Sc);
          end;
       end;
    end Enter_Decl;
 
    procedure Save_Owner_Syms
-     (S          : in out Sem_Context;
+     (S          : Sem_Context;
       Owner      : Node_Id;
       Is_Private : Boolean := False;
       Is_All     : Boolean := False)
    is
       Cur_Decls : Name_Nodes_Maps.Map;
    begin
-      if S.Scopes.Is_Empty or else not Node_Valid (Owner) then
+      if Scope_Vecs.Is_Empty (S.Scopes) or else not Node_Valid (Owner) then
          return;
       end if;
 
-      Cur_Decls := S.Scopes.Last_Element.Decls;
+      Cur_Decls := Scope_Vecs.Last_Element (S.Scopes).Decls;
 
       if Is_All then
          Merge_Owner_Map (S.All_Syms, Owner, Cur_Decls, Replace_Views => True);
@@ -991,7 +996,7 @@ package body A95_Sem.Scopes is
    end Save_Owner_Syms;
 
    procedure Add_Owner_Sym
-     (S          : in out Sem_Context;
+     (S          : Sem_Context;
       Owner      : Node_Id;
       Def_Name   : Node_Id;
       Is_Private : Boolean := False)
@@ -1035,7 +1040,7 @@ package body A95_Sem.Scopes is
    end Add_Owner_Sym;
 
    procedure Copy_Owner_Syms
-     (S         : in out Sem_Context;
+     (S         : Sem_Context;
       Src_Owner : Node_Id;
       Dst_Owner : Node_Id;
       Copy_Priv : Boolean := False)
@@ -1048,19 +1053,19 @@ package body A95_Sem.Scopes is
          return;
       end if;
 
-      Pos := S.Vis_Syms.Find (Src_Owner);
+      Pos := Owner_Sym_Maps.Find (S.Vis_Syms, Src_Owner);
       if Owner_Sym_Maps.Has_Element (Pos) then
-         S.Vis_Syms.Include (Dst_Owner, Owner_Sym_Maps.Element (Pos));
+         Owner_Sym_Maps.Include (S.Vis_Syms, Dst_Owner, Deep_Copy_Sym_Map (Owner_Sym_Maps.Element (Pos)));
       end if;
 
       if Copy_Priv then
-         Pos := S.Priv_Syms.Find (Src_Owner);
+         Pos := Owner_Sym_Maps.Find (S.Priv_Syms, Src_Owner);
          if Owner_Sym_Maps.Has_Element (Pos) then
-            S.Priv_Syms.Include (Dst_Owner, Owner_Sym_Maps.Element (Pos));
+            Owner_Sym_Maps.Include (S.Priv_Syms, Dst_Owner, Deep_Copy_Sym_Map (Owner_Sym_Maps.Element (Pos)));
          end if;
-         Pos := S.All_Syms.Find (Src_Owner);
+         Pos := Owner_Sym_Maps.Find (S.All_Syms, Src_Owner);
          if Owner_Sym_Maps.Has_Element (Pos) then
-            S.All_Syms.Include (Dst_Owner, Owner_Sym_Maps.Element (Pos));
+            Owner_Sym_Maps.Include (S.All_Syms, Dst_Owner, Deep_Copy_Sym_Map (Owner_Sym_Maps.Element (Pos)));
          end if;
       end if;
    end Copy_Owner_Syms;
@@ -1072,8 +1077,8 @@ package body A95_Sem.Scopes is
       Existing : constant Node_Vecs.Vector :=
         Lookup_Current_Scope (S, Def_Simple_Key (Def_Name));
    begin
-      for E of Existing loop
-         if E = Def_Name then
+      for I in Node_Vecs.First_Index (Existing) .. Node_Vecs.Last_Index (Existing) loop
+         if Node_Vecs.Element (Existing, I) = Def_Name then
             return True;
          end if;
       end loop;
@@ -1081,14 +1086,14 @@ package body A95_Sem.Scopes is
    end Already_In_Current_Scope;
 
    procedure Open_Owner_Symbols
-     (S            : in out Sem_Context;
+     (S            : Sem_Context;
       Owner        : Node_Id;
       Include_Priv : Boolean := False)
    is
       Real_Owner : Node_Id;
       Last_Idx   : Positive;
    begin
-      if S.Scopes.Is_Empty or else not Node_Valid (Owner) then
+      if Scope_Vecs.Is_Empty (S.Scopes) or else not Node_Valid (Owner) then
          return;
       end if;
 
@@ -1097,24 +1102,24 @@ package body A95_Sem.Scopes is
          return;
       end if;
 
-      Last_Idx := S.Scopes.Last_Index;
+      Last_Idx := Scope_Vecs.Last_Index (S.Scopes);
 
       declare
-         Sc  : Scope_Rec := S.Scopes.Element (Last_Idx);
+         Sc  : Scope_Rec := Scope_Vecs.Element (S.Scopes, Last_Idx);
          Pos : Owner_Sym_Maps.Cursor;
       begin
-         Pos := S.Vis_Syms.Find (Real_Owner);
+         Pos := Owner_Sym_Maps.Find (S.Vis_Syms, Real_Owner);
          if Owner_Sym_Maps.Has_Element (Pos) then
             Merge_Map_Into_Map (Sc.Decls, Owner_Sym_Maps.Element (Pos), Replace_Views => True);
          end if;
 
          if Include_Priv then
-            Pos := S.Priv_Syms.Find (Real_Owner);
+            Pos := Owner_Sym_Maps.Find (S.Priv_Syms, Real_Owner);
             if Owner_Sym_Maps.Has_Element (Pos) then
                Merge_Map_Into_Map (Sc.Decls, Owner_Sym_Maps.Element (Pos), Replace_Views => True);
             end if;
 
-            Pos := S.All_Syms.Find (Real_Owner);
+            Pos := Owner_Sym_Maps.Find (S.All_Syms, Real_Owner);
             if Owner_Sym_Maps.Has_Element (Pos) then
                Merge_Map_Into_Map (Sc.Decls, Owner_Sym_Maps.Element (Pos), Replace_Views => True);
             end if;
@@ -1122,21 +1127,21 @@ package body A95_Sem.Scopes is
 
          -- If Owner was distinct from Real_Owner (e.g. a package body with All_Syms)
          if Owner /= Real_Owner and then Include_Priv then
-            Pos := S.All_Syms.Find (Owner);
+            Pos := Owner_Sym_Maps.Find (S.All_Syms, Owner);
             if Owner_Sym_Maps.Has_Element (Pos) then
                Merge_Map_Into_Map (Sc.Decls, Owner_Sym_Maps.Element (Pos), Replace_Views => True);
             end if;
          end if;
 
-         S.Scopes.Replace_Element (Last_Idx, Sc);
+         Scope_Vecs.Replace_Element (S.Scopes, Last_Idx, Sc);
       end;
    end Open_Owner_Symbols;
 
-   procedure Add_Use_Package (S : in out Sem_Context; Pkg_Decl : Node_Id) is
+   procedure Add_Use_Package (S : Sem_Context; Pkg_Decl : Node_Id) is
       Real_Pkg : Node_Id;
       Last_Idx : Positive;
    begin
-      if S.Scopes.Is_Empty or else not Node_Valid (Pkg_Decl) then
+      if Scope_Vecs.Is_Empty (S.Scopes) or else not Node_Valid (Pkg_Decl) then
          return;
       end if;
 
@@ -1145,22 +1150,22 @@ package body A95_Sem.Scopes is
          return;
       end if;
 
-      Last_Idx := S.Scopes.Last_Index;
+      Last_Idx := Scope_Vecs.Last_Index (S.Scopes);
       declare
-         Sc : Scope_Rec := S.Scopes.Element (Last_Idx);
+         Sc : Scope_Rec := Scope_Vecs.Element (S.Scopes, Last_Idx);
       begin
-         if not Contains_Node (Sc.Used_Pkgs, Real_Pkg) then
-            Sc.Used_Pkgs.Append (Real_Pkg);
-            S.Scopes.Replace_Element (Last_Idx, Sc);
+         if not Node_Vecs.Contains (Sc.Used_Pkgs, Real_Pkg) then
+            Node_Vecs.Append (Sc.Used_Pkgs, Real_Pkg);
+            Scope_Vecs.Replace_Element (S.Scopes, Last_Idx, Sc);
          end if;
       end;
    end Add_Use_Package;
 
-   procedure Add_Use_Type (S : in out Sem_Context; Type_Decl : Node_Id) is
+   procedure Add_Use_Type (S : Sem_Context; Type_Decl : Node_Id) is
       Base_T   : Node_Id;
       Last_Idx : Positive;
    begin
-      if S.Scopes.Is_Empty or else not Node_Valid (Type_Decl) then
+      if Scope_Vecs.Is_Empty (S.Scopes) or else not Node_Valid (Type_Decl) then
          return;
       end if;
 
@@ -1169,13 +1174,13 @@ package body A95_Sem.Scopes is
          Base_T := Type_Decl;
       end if;
 
-      Last_Idx := S.Scopes.Last_Index;
+      Last_Idx := Scope_Vecs.Last_Index (S.Scopes);
       declare
-         Sc : Scope_Rec := S.Scopes.Element (Last_Idx);
+         Sc : Scope_Rec := Scope_Vecs.Element (S.Scopes, Last_Idx);
       begin
-         if not Contains_Node (Sc.Used_Types, Base_T) then
-            Sc.Used_Types.Append (Base_T);
-            S.Scopes.Replace_Element (Last_Idx, Sc);
+         if not Node_Vecs.Contains (Sc.Used_Types, Base_T) then
+            Node_Vecs.Append (Sc.Used_Types, Base_T);
+            Scope_Vecs.Replace_Element (S.Scopes, Last_Idx, Sc);
          end if;
       end;
    end Add_Use_Type;
@@ -1194,14 +1199,14 @@ package body A95_Sem.Scopes is
       end if;
 
       -- Direct check on active scope stack: inside private part or body of Target
-      for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+      for I in reverse Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
          declare
-            Sc : constant Scope_Rec := S.Scopes.Element (I);
+            Sc : constant Scope_Rec := Scope_Vecs.Element (S.Scopes, I);
          begin
             if (Sc.Owner_Node = Target
                 or else (Node_Valid (Sc.Owner_Node)
                          and then Resolve_Owner (S, Sc.Owner_Node) = Target))
-              and then (Sc.Kind in SK_Package_Priv | SK_Package_Body | SK_Protected | SK_Task
+              and then ((Sc.Kind = SK_Package_Priv or else Sc.Kind = SK_Package_Body or else Sc.Kind = SK_Protected or else Sc.Kind = SK_Task)
                         or else (S.In_Private_Part and then Sc.Kind = SK_Generic))
             then
                return True;
@@ -1244,7 +1249,8 @@ package body A95_Sem.Scopes is
                         TURec : constant Unit_Rec := Get_Unit (TU);
                      begin
                         if TURec.Is_Private_Unit
-                          or else TURec.Kind in A_Library_Unit_Body | A_Subunit
+                          or else TURec.Kind in A_Library_Unit_Body
+                          or else TURec.Kind in A_Subunit
                         then
                            return True;
                         end if;
@@ -1304,9 +1310,9 @@ package body A95_Sem.Scopes is
             -- Body-only public child subprogram: parent private part is visible ONLY
             -- inside the subprogram body scope (not in its parameter/result profile)
             if Cur_URec.Kind in A_Library_Unit_Body and then not Has_Separate_Spec then
-               for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
-                  if S.Scopes.Element (I).Owner_Node = Cur_URec.Unit_Decl
-                    and then S.Scopes.Element (I).Kind = SK_Subprogram
+               for I in reverse Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
+                  if Scope_Vecs.Element (S.Scopes, I).Owner_Node = Cur_URec.Unit_Decl
+                    and then Scope_Vecs.Element (S.Scopes, I).Kind = SK_Subprogram
                   then
                      return True;
                   end if;
@@ -1315,9 +1321,9 @@ package body A95_Sem.Scopes is
 
             -- Public child specification: private part of parent visible only in child's private part
             if S.In_Private_Part then
-               for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
-                  if S.Scopes.Element (I).Owner_Node = Cur_URec.Unit_Decl
-                    and then S.Scopes.Element (I).Kind in SK_Package_Priv | SK_Generic
+               for I in reverse Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
+                  if Scope_Vecs.Element (S.Scopes, I).Owner_Node = Cur_URec.Unit_Decl
+                    and then (Scope_Vecs.Element (S.Scopes, I).Kind = SK_Package_Priv or else Scope_Vecs.Element (S.Scopes, I).Kind = SK_Generic)
                   then
                      return True;
                   end if;
@@ -1338,20 +1344,22 @@ package body A95_Sem.Scopes is
             Target_Tmpl_U := Get_Node (Get_Node (Target).Sem_Inst_From).Unit;
          end if;
 
-         for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+         for I in reverse Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
             declare
-               Sc : constant Scope_Rec := S.Scopes.Element (I);
+               Sc : constant Scope_Rec := Scope_Vecs.Element (S.Scopes, I);
             begin
-               if Sc.Kind in SK_Package_Body | SK_Package_Priv | SK_Subprogram
+               if (Sc.Kind = SK_Package_Body or else Sc.Kind = SK_Package_Priv or else Sc.Kind = SK_Subprogram)
                  and then Node_Valid (Sc.Owner_Node)
                  and then Get_Node (Sc.Owner_Node).Is_Part_Of_Instance
                then
                   declare
                      Inst_U : constant Unit_Id := Get_Node (Sc.Owner_Node).Unit;
                      Tmpl_N : constant Node_Id := Get_Node (Sc.Owner_Node).Sem_Inst_From;
-                     Tmpl_U : constant Unit_Id :=
-                       (if Node_Valid (Tmpl_N) then Get_Node (Tmpl_N).Unit else Nil_Unit_Id);
+                     Tmpl_U : Unit_Id := Nil_Unit_Id;
                   begin
+                     if Node_Valid (Tmpl_N) then
+                        Tmpl_U := Get_Node (Tmpl_N).Unit;
+                     end if;
                      if (Unit_Valid (Target_U) and then Unit_Valid (Inst_U)
                          and then Is_Descendant_Unit (Inst_U, Target_U))
                        or else (Unit_Valid (Target_Tmpl_U) and then Unit_Valid (Tmpl_U)
@@ -1376,7 +1384,7 @@ package body A95_Sem.Scopes is
    is
       Key : Name_Id;
    begin
-      if S.Scopes.Is_Empty or else Name = Nil_Name_Id then
+      if Scope_Vecs.Is_Empty (S.Scopes) or else Name = Nil_Name_Id then
          return Node_Vecs.Empty_Vector;
       end if;
 
@@ -1386,9 +1394,9 @@ package body A95_Sem.Scopes is
       end if;
 
       declare
-         Sc_Ref : constant Scope_Vecs.Constant_Reference_Type :=
-           S.Scopes.Constant_Reference (S.Scopes.Last_Index);
-         Pos    : constant Name_Nodes_Maps.Cursor := Sc_Ref.Decls.Find (Key);
+         Sc_Ref : constant Scope_Rec :=
+           Scope_Vecs.Element (S.Scopes, Scope_Vecs.Last_Index (S.Scopes));
+         Pos    : constant Name_Nodes_Maps.Cursor := Name_Nodes_Maps.Find (Sc_Ref.Decls, Key);
       begin
          if Name_Nodes_Maps.Has_Element (Pos) then
             return Name_Nodes_Maps.Element (Pos);
@@ -1414,18 +1422,22 @@ package body A95_Sem.Scopes is
          Own           : Node_Id;
          Replace_Views : Boolean)
       is
-         OPos : constant Owner_Sym_Maps.Cursor := Table.Find (Own);
+         OPos : constant Owner_Sym_Maps.Cursor := Owner_Sym_Maps.Find (Table, Own);
       begin
          if Owner_Sym_Maps.Has_Element (OPos) then
             declare
-               M_Ref : constant Owner_Sym_Maps.Constant_Reference_Type :=
-                 Table.Constant_Reference (OPos);
-               MPos  : constant Name_Nodes_Maps.Cursor := M_Ref.Find (Key);
+               M_Ref : constant Name_Nodes_Maps.Map :=
+                 Owner_Sym_Maps.Element (OPos);
+               MPos  : constant Name_Nodes_Maps.Cursor := Name_Nodes_Maps.Find (M_Ref, Key);
             begin
                if Name_Nodes_Maps.Has_Element (MPos) then
-                  for Def of Name_Nodes_Maps.Element (MPos) loop
-                     Append_Candidate (Result, Def, Replace_Views => Replace_Views);
-                  end loop;
+                  declare
+                     MVec : constant Node_Vecs.Vector := Name_Nodes_Maps.Element (MPos);
+                  begin
+                     for MI in Node_Vecs.First_Index (MVec) .. Node_Vecs.Last_Index (MVec) loop
+                        Append_Candidate (Result, Node_Vecs.Element (MVec, MI), Replace_Views => Replace_Views);
+                     end loop;
+                  end;
                end if;
             end;
          end if;
@@ -1449,7 +1461,7 @@ package body A95_Sem.Scopes is
          declare
             SR : constant Node_Rec := Get_Node (Sc_Owner);
          begin
-            if SR.Elem_Kind in A_Declaration | A_Statement then
+            if (SR.Elem_Kind = A_Declaration or else SR.Elem_Kind = A_Statement) then
                if Node_Valid (SR.Sem_Decl)
                  and then (SR.Sem_Decl = Real_Owner or else SR.Sem_Decl = Owner)
                then
@@ -1498,9 +1510,9 @@ package body A95_Sem.Scopes is
       Eff_Priv := Include_Priv or else Can_See_Private_Part (S, Real_Owner);
 
       -- 1. Check active scopes matching Real_Owner (expanded names inside current region, RM 4.1.3(13))
-      for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+      for I in reverse Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
          declare
-            Sc : constant Scope_Rec := S.Scopes.Element (I);
+            Sc : constant Scope_Rec := Scope_Vecs.Element (S.Scopes, I);
          begin
             -- RM 10.1.1(12): Library units are declared in the declarative region of Standard,
             -- so `Standard.Lib_Unit` resolves to withed/current library units in SK_Unit_Env.
@@ -1509,14 +1521,18 @@ package body A95_Sem.Scopes is
             if (Same_Enclosing_Region (Sc.Owner_Node) and then Sc.Kind /= SK_Unit_Env)
               or else (Real_Owner = S.Std.Std_Pkg and then Sc.Kind = SK_Unit_Env)
             then
-               if Eff_Priv or else Sc.Kind not in SK_Package_Priv | SK_Package_Body then
+               if Eff_Priv or else (Sc.Kind /= SK_Package_Priv and then Sc.Kind /= SK_Package_Body) then
                   declare
-                     Pos : constant Name_Nodes_Maps.Cursor := Sc.Decls.Find (Key);
+                     Pos : constant Name_Nodes_Maps.Cursor := Name_Nodes_Maps.Find (Sc.Decls, Key);
                   begin
                      if Name_Nodes_Maps.Has_Element (Pos) then
-                        for Def of Name_Nodes_Maps.Element (Pos) loop
-                           Append_Candidate (Result, Def, Replace_Views => Eff_Priv);
-                        end loop;
+                        declare
+                           PVec : constant Node_Vecs.Vector := Name_Nodes_Maps.Element (Pos);
+                        begin
+                           for PI in Node_Vecs.First_Index (PVec) .. Node_Vecs.Last_Index (PVec) loop
+                              Append_Candidate (Result, Node_Vecs.Element (PVec, PI), Replace_Views => Eff_Priv);
+                           end loop;
+                        end;
                      end if;
                   end;
                end if;
@@ -1529,18 +1545,7 @@ package body A95_Sem.Scopes is
          ORec : constant Node_Rec := Get_Node (Real_Owner);
          Is_Encapsulated : constant Boolean :=
            ORec.Elem_Kind = A_Declaration
-           and then ORec.Decl_Kind in
-             A_Package_Declaration
-             | A_Package_Renaming_Declaration
-             | A_Generic_Package_Declaration
-             | A_Package_Instantiation
-             | A_Formal_Package_Declaration
-             | A_Formal_Package_Declaration_With_Box
-             | A_Package_Body_Declaration
-             | A_Task_Type_Declaration
-             | A_Single_Task_Declaration
-             | A_Protected_Type_Declaration
-             | A_Single_Protected_Declaration;
+           and then (ORec.Decl_Kind = A_Package_Declaration or else ORec.Decl_Kind = A_Package_Renaming_Declaration or else ORec.Decl_Kind = A_Generic_Package_Declaration or else ORec.Decl_Kind = A_Package_Instantiation or else ORec.Decl_Kind = A_Formal_Package_Declaration or else ORec.Decl_Kind = A_Formal_Package_Declaration_With_Box or else ORec.Decl_Kind = A_Package_Body_Declaration or else ORec.Decl_Kind = A_Task_Type_Declaration or else ORec.Decl_Kind = A_Single_Task_Declaration or else ORec.Decl_Kind = A_Protected_Type_Declaration or else ORec.Decl_Kind = A_Single_Protected_Declaration);
       begin
          Collect_From_Owner_Map (S.Vis_Syms, Real_Owner, Replace_Views => Eff_Priv);
 
@@ -1564,9 +1569,9 @@ package body A95_Sem.Scopes is
 
          -- For subtypes / private views of records, tasks, or protected types,
          -- also check the base/full type declaration if nothing was found directly.
-         if Result.Is_Empty
+         if Node_Vecs.Is_Empty (Result)
            and then ORec.Elem_Kind = A_Declaration
-           and then ORec.Decl_Kind in A_Subtype_Declaration | A_Type_Declaration
+           and then (ORec.Decl_Kind = A_Subtype_Declaration or else ORec.Decl_Kind in A_Type_Declaration)
          then
             declare
                Base_T : constant Node_Id := A95_Sem.Types.Base_Type_Decl (Real_Owner);
@@ -1578,7 +1583,7 @@ package body A95_Sem.Scopes is
                      Collect_From_Owner_Map (S.All_Syms, Base_T, Replace_Views => Eff_Priv);
                   end if;
                end if;
-               if Result.Is_Empty
+               if Node_Vecs.Is_Empty (Result)
                  and then Node_Valid (Full_T)
                  and then Full_T /= Real_Owner
                  and then Full_T /= Base_T
@@ -1625,10 +1630,12 @@ package body A95_Sem.Scopes is
          end if;
          Decl := Decl_Of_Def_Name (Def);
          if Node_Valid (Decl)
-           and then Get_Node (Decl).Decl_Kind in
-             A_Generic_Procedure_Declaration | A_Generic_Function_Declaration
+           and then (Get_Node (Decl).Decl_Kind = A_Generic_Procedure_Declaration or else Get_Node (Decl).Decl_Kind = A_Generic_Function_Declaration)
          then
-            for SC of S.Subp_Stack loop
+            for SC_Idx in Subp_Ctx_Vecs.First_Index (S.Subp_Stack) .. Subp_Ctx_Vecs.Last_Index (S.Subp_Stack) loop
+               declare
+                  SC : constant Subp_Ctx := Subp_Ctx_Vecs.Element (S.Subp_Stack, SC_Idx);
+               begin
                if Node_Valid (SC.Subp_Node) then
                   if SC.Subp_Node = Decl then
                      return True;
@@ -1654,6 +1661,7 @@ package body A95_Sem.Scopes is
                      end if;
                   end;
                end if;
+               end;
             end loop;
          end if;
          return False;
@@ -1668,9 +1676,9 @@ package body A95_Sem.Scopes is
          Limit_Cnt : Natural) return Boolean
       is
       begin
-         for I in Result.First_Index .. Result.Last_Index loop
+         for I in Node_Vecs.First_Index (Result) .. Node_Vecs.Last_Index (Result) loop
             declare
-               Existing : constant Node_Id := Result.Element (I);
+               Existing : constant Node_Id := Node_Vecs.Element (Result, I);
             begin
                if Existing = Cand then
                   return True;
@@ -1691,8 +1699,7 @@ package body A95_Sem.Scopes is
                         C_Decl  : constant Node_Id := Decl_Of_Def_Name (Cand);
                      begin
                         if Node_Valid (Ex_Decl) and then Node_Valid (C_Decl)
-                          and then Get_Node (C_Decl).Decl_Kind in
-                            A_Generic_Procedure_Declaration | A_Generic_Function_Declaration
+                          and then (Get_Node (C_Decl).Decl_Kind = A_Generic_Procedure_Declaration or else Get_Node (C_Decl).Decl_Kind = A_Generic_Function_Declaration)
                           and then (Get_Node (Ex_Decl).Sem_Inst_From = C_Decl
                                     or else (Node_Valid (Get_Node (Ex_Decl).Sem_Decl)
                                              and then Get_Node (Get_Node (Ex_Decl).Sem_Decl).Sem_Inst_From = C_Decl))
@@ -1708,7 +1715,7 @@ package body A95_Sem.Scopes is
       end Hidden_By_Direct;
 
    begin
-      if S.Scopes.Is_Empty or else Name = Nil_Name_Id then
+      if Scope_Vecs.Is_Empty (S.Scopes) or else Name = Nil_Name_Id then
          return Result;
       end if;
 
@@ -1725,25 +1732,25 @@ package body A95_Sem.Scopes is
       -- ======================================================================
       -- Pass 1: Direct visibility through enclosing scopes (RM 8.3)
       -- ======================================================================
-      for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+      for I in reverse Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
          declare
-            Sc_Ref : constant Scope_Vecs.Constant_Reference_Type :=
-              S.Scopes.Constant_Reference (I);
-            Pos    : constant Name_Nodes_Maps.Cursor := Sc_Ref.Decls.Find (Key);
+            Sc_Ref : constant Scope_Rec :=
+              Scope_Vecs.Element (S.Scopes, I);
+            Pos    : constant Name_Nodes_Maps.Cursor := Name_Nodes_Maps.Find (Sc_Ref.Decls, Key);
          begin
             if Name_Nodes_Maps.Has_Element (Pos) then
                declare
                   Found : constant Node_Vecs.Vector := Name_Nodes_Maps.Element (Pos);
                begin
-                  if not Found.Is_Empty then
+                  if not Node_Vecs.Is_Empty (Found) then
                      declare
-                        First_Over : constant Boolean := Is_Overloadable_In_Ctx (Found.First_Element);
+                        First_Over : constant Boolean := Is_Overloadable_In_Ctx (Node_Vecs.First_Element (Found));
                      begin
                         if not First_Over then
                            if not Has_Direct then
                               -- Innermost directly visible non-overloadable declaration
                               -- hides ALL outer and use-visible declarations (RM 8.3, 8.4(10)).
-                              Result.Append (Found.First_Element);
+                              Node_Vecs.Append (Result, Node_Vecs.First_Element (Found));
                               return Result;
                            else
                               -- Inner overloadable hides outer non-overloadable (RM 8.3(12)),
@@ -1755,9 +1762,12 @@ package body A95_Sem.Scopes is
                         else
                            Has_Direct := True;
                            declare
-                              Prev_Len : constant Natural := Natural (Result.Length);
+                              Prev_Len : constant Natural := Natural (Node_Vecs.Length (Result));
                            begin
-                              for Cand of Found loop
+                              for Cand_Idx in Node_Vecs.First_Index (Found) .. Node_Vecs.Last_Index (Found) loop
+                                 declare
+                                    Cand : constant Node_Id := Node_Vecs.Element (Found, Cand_Idx);
+                                 begin
                                  if Is_Overloadable_In_Ctx (Cand)
                                    and then not Hidden_By_Direct (Cand, Prev_Len)
                                  then
@@ -1769,9 +1779,9 @@ package body A95_Sem.Scopes is
                                                    or else Is_Implicit_Decl (C_Decl));
                                        Handled : Boolean := False;
                                     begin
-                                       for K in Result.First_Index + Prev_Len .. Result.Last_Index loop
+                                       for K in Node_Vecs.First_Index (Result) + Prev_Len .. Node_Vecs.Last_Index (Result) loop
                                           declare
-                                             Ex      : constant Node_Id := Result.Element (K);
+                                             Ex      : constant Node_Id := Node_Vecs.Element (Result, K);
                                              Ex_Decl : constant Node_Id := Decl_Of_Def_Name (Ex);
                                              Ex_Impl : constant Boolean :=
                                                Node_Valid (Ex_Decl)
@@ -1786,7 +1796,7 @@ package body A95_Sem.Scopes is
                                                 -- homograph hides an implicit/predefined/inherited one, and a
                                                 -- derived subprogram hides an inherited enumeration literal.
                                                 if Ex_Impl and then not C_Impl then
-                                                   Result.Replace_Element (K, Cand);
+                                                   Node_Vecs.Replace_Element (Result, K, Cand);
                                                    Handled := True;
                                                    exit;
                                                 elsif not Ex_Impl and then C_Impl then
@@ -1796,11 +1806,11 @@ package body A95_Sem.Scopes is
                                                    if Is_Enum_Lit_Decl (Ex_Decl)
                                                      and then Is_Function_Like (C_Decl)
                                                    then
-                                                      Result.Replace_Element (K, Cand);
+                                                      Node_Vecs.Replace_Element (Result, K, Cand);
                                                    elsif Get_Node (Ex_Decl).Is_Predefined
                                                      and then not Get_Node (C_Decl).Is_Predefined
                                                    then
-                                                      Result.Replace_Element (K, Cand);
+                                                      Node_Vecs.Replace_Element (Result, K, Cand);
                                                    end if;
                                                    Handled := True;
                                                    exit;
@@ -1809,10 +1819,11 @@ package body A95_Sem.Scopes is
                                           end;
                                        end loop;
                                        if not Handled then
-                                          Result.Append (Cand);
+                                          Node_Vecs.Append (Result, Cand);
                                        end if;
                                     end;
                                  end if;
+                                 end;
                               end loop;
                            end;
                         end if;
@@ -1823,7 +1834,7 @@ package body A95_Sem.Scopes is
          end;
       end loop;
 
-      Direct_Count := Natural (Result.Length);
+      Direct_Count := Natural (Node_Vecs.Length (Result));
 
       -- ======================================================================
       -- Pass 2: Use-package clauses (RM 8.4(8-11))
@@ -1833,44 +1844,53 @@ package body A95_Sem.Scopes is
             Use_Cands    : Node_Vecs.Vector;
             Has_Non_Over : Boolean := False;
          begin
-            for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+            for I in reverse Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
                declare
-                  UPkgs : constant Node_Vecs.Vector := S.Scopes.Element (I).Used_Pkgs;
+                  UPkgs : constant Node_Vecs.Vector := Scope_Vecs.Element (S.Scopes, I).Used_Pkgs;
                begin
-                  for Pkg of UPkgs loop
+                  for P_Idx in Node_Vecs.First_Index (UPkgs) .. Node_Vecs.Last_Index (UPkgs) loop
                      declare
+                        Pkg     : constant Node_Id := Node_Vecs.Element (UPkgs, P_Idx);
                         Matches : constant Node_Vecs.Vector :=
                           Lookup_Selected (S, Pkg, Key, Include_Priv => False);
                      begin
-                        for Cand of Matches loop
-                           if not Contains_Node (Use_Cands, Cand) then
-                              Use_Cands.Append (Cand);
-                              if not Is_Overloadable_In_Ctx (Cand) then
-                                 Has_Non_Over := True;
+                        for M_Idx in Node_Vecs.First_Index (Matches) .. Node_Vecs.Last_Index (Matches) loop
+                           declare
+                              Cand : constant Node_Id := Node_Vecs.Element (Matches, M_Idx);
+                           begin
+                              if not Node_Vecs.Contains (Use_Cands, Cand) then
+                                 Node_Vecs.Append (Use_Cands, Cand);
+                                 if not Is_Overloadable_In_Ctx (Cand) then
+                                    Has_Non_Over := True;
+                                 end if;
                               end if;
-                           end if;
+                           end;
                         end loop;
                      end;
                   end loop;
                end;
             end loop;
 
-            if not Use_Cands.Is_Empty then
+            if not Node_Vecs.Is_Empty (Use_Cands) then
                if Has_Non_Over then
                   -- RM 8.4(10-11):
                   -- If any directly visible declaration exists, or if 2+ distinct potentially
                   -- use-visible declarations exist with at least one non-overloadable,
                   -- none of them is made use-visible.
-                  if not Has_Direct and then Natural (Use_Cands.Length) = 1 then
-                     Result.Append (Use_Cands.First_Element);
+                  if not Has_Direct and then Natural (Node_Vecs.Length (Use_Cands)) = 1 then
+                     Node_Vecs.Append (Result, Node_Vecs.First_Element (Use_Cands));
                   end if;
                else
                   -- All potentially use-visible declarations are overloadable:
                   -- include each one not hidden by a directly visible homograph (RM 8.4(10)).
-                  for Cand of Use_Cands loop
-                     if not Hidden_By_Direct (Cand, Direct_Count) then
-                        Result.Append (Cand);
-                     end if;
+                  for U_Idx in Node_Vecs.First_Index (Use_Cands) .. Node_Vecs.Last_Index (Use_Cands) loop
+                     declare
+                        Cand : constant Node_Id := Node_Vecs.Element (Use_Cands, U_Idx);
+                     begin
+                        if not Hidden_By_Direct (Cand, Direct_Count) then
+                           Node_Vecs.Append (Result, Cand);
+                        end if;
+                     end;
                   end loop;
                end if;
             end if;
@@ -1881,11 +1901,14 @@ package body A95_Sem.Scopes is
       -- Pass 3: Use-type clauses for primitive operators (RM 8.4(8-9))
       -- ======================================================================
       if Is_Op_Name then
-         for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+         for I in reverse Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
             declare
-               UTypes : constant Node_Vecs.Vector := S.Scopes.Element (I).Used_Types;
+               UTypes : constant Node_Vecs.Vector := Scope_Vecs.Element (S.Scopes, I).Used_Types;
             begin
-               for Base_T of UTypes loop
+               for UT_Idx in Node_Vecs.First_Index (UTypes) .. Node_Vecs.Last_Index (UTypes) loop
+                  declare
+                     Base_T : constant Node_Id := Node_Vecs.Element (UTypes, UT_Idx);
+                  begin
                   if Node_Valid (Base_T) then
                      declare
                         Decl_Pkg : constant Node_Id := Get_Node (Base_T).Parent;
@@ -1897,17 +1920,22 @@ package body A95_Sem.Scopes is
                               Ops : constant Node_Vecs.Vector :=
                                 Lookup_Selected (S, Decl_Pkg, Key, Include_Priv => See_Priv);
                            begin
-                              for Op_Def of Ops loop
-                                 if Is_Primitive_Op_Of (Decl_Of_Def_Name (Op_Def), Base_T)
-                                   and then not Hidden_By_Direct (Op_Def, Direct_Count)
-                                 then
-                                    Result.Append (Op_Def);
-                                 end if;
+                              for Op_Idx in Node_Vecs.First_Index (Ops) .. Node_Vecs.Last_Index (Ops) loop
+                                 declare
+                                    Op_Def : constant Node_Id := Node_Vecs.Element (Ops, Op_Idx);
+                                 begin
+                                    if Is_Primitive_Op_Of (Decl_Of_Def_Name (Op_Def), Base_T)
+                                      and then not Hidden_By_Direct (Op_Def, Direct_Count)
+                                    then
+                                       Node_Vecs.Append (Result, Op_Def);
+                                    end if;
+                                 end;
                               end loop;
                            end;
                         end if;
                      end;
                   end if;
+                  end;
                end loop;
             end;
          end loop;
@@ -1933,8 +1961,7 @@ package body A95_Sem.Scopes is
          return Empty;
       end if;
 
-      if Rec.Expr_Kind in An_Identifier | An_Operator_Symbol |
-                          A_Character_Literal | An_Enumeration_Literal
+      if (Rec.Expr_Kind = An_Identifier or else Rec.Expr_Kind = An_Operator_Symbol or else Rec.Expr_Kind = A_Character_Literal or else Rec.Expr_Kind = An_Enumeration_Literal)
         or else (Allow_String_Op and then Rec.Expr_Kind = A_String_Literal)
       then
          return Lookup_Direct (S, Rec.Name);
@@ -1951,32 +1978,26 @@ package body A95_Sem.Scopes is
             Owner   : Node_Id := Nil_Node_Id;
             Raw_Pkg : Node_Id := Nil_Node_Id;
          begin
-            for PC of Pref_Cands loop
+            for PC_Idx in Node_Vecs.First_Index (Pref_Cands) .. Node_Vecs.Last_Index (Pref_Cands) loop
                declare
+                  PC : constant Node_Id := Node_Vecs.Element (Pref_Cands, PC_Idx);
                   PD : constant Node_Id := Decl_Of_Def_Name (PC);
                begin
                   if Node_Valid (PD) then
                      declare
                         PR : constant Node_Rec := Get_Node (PD);
                      begin
-                        if PR.Decl_Kind in
-                          A_Package_Declaration | A_Package_Body_Declaration |
-                          A_Generic_Package_Declaration
+                        if (PR.Decl_Kind = A_Package_Declaration or else PR.Decl_Kind = A_Package_Body_Declaration or else PR.Decl_Kind = A_Generic_Package_Declaration)
                         then
                            Owner   := PD;
                            Raw_Pkg := PD;
                            exit;
-                        elsif PR.Decl_Kind in
-                          A_Package_Renaming_Declaration | A_Package_Instantiation |
-                          A_Formal_Package_Declaration |
-                          A_Formal_Package_Declaration_With_Box
+                        elsif (PR.Decl_Kind = A_Package_Renaming_Declaration or else PR.Decl_Kind = A_Package_Instantiation or else PR.Decl_Kind = A_Formal_Package_Declaration or else PR.Decl_Kind = A_Formal_Package_Declaration_With_Box)
                         then
                            Raw_Pkg := PD;
                            Owner   := Resolve_Owner (S, PD);
                            exit;
-                        elsif PR.Decl_Kind in
-                          A_Task_Type_Declaration | A_Single_Task_Declaration |
-                          A_Protected_Type_Declaration | A_Single_Protected_Declaration
+                        elsif (PR.Decl_Kind = A_Task_Type_Declaration or else PR.Decl_Kind = A_Single_Task_Declaration or else PR.Decl_Kind = A_Protected_Type_Declaration or else PR.Decl_Kind = A_Single_Protected_Declaration)
                         then
                            Owner := PD;
                            exit;
@@ -2002,7 +2023,7 @@ package body A95_Sem.Scopes is
                     Lookup_Selected (S, Owner, Sel_Nm, Include_Priv => Inc_Priv);
                begin
                   -- Generic child of a generic parent: I_GP.Child looks up Child in GP
-                  if Found.Is_Empty and then Node_Valid (Raw_Pkg) then
+                  if Node_Vecs.Is_Empty (Found) and then Node_Valid (Raw_Pkg) then
                      declare
                         Unw : Node_Id := Raw_Pkg;
                      begin
@@ -2044,10 +2065,7 @@ package body A95_Sem.Scopes is
                            begin
                               for Step in 1 .. 64 loop
                                  exit when not Node_Valid (Gen_Tmpl);
-                                 if Get_Node (Gen_Tmpl).Decl_Kind in
-                                   A_Generic_Package_Renaming_Declaration |
-                                   A_Generic_Procedure_Renaming_Declaration |
-                                   A_Generic_Function_Renaming_Declaration
+                                 if (Get_Node (Gen_Tmpl).Decl_Kind = A_Generic_Package_Renaming_Declaration or else Get_Node (Gen_Tmpl).Decl_Kind = A_Generic_Procedure_Renaming_Declaration or else Get_Node (Gen_Tmpl).Decl_Kind = A_Generic_Function_Renaming_Declaration)
                                    and then Node_Valid (Get_Node (Gen_Tmpl).Sem_Decl)
                                    and then Get_Node (Gen_Tmpl).Sem_Decl /= Gen_Tmpl
                                  then
@@ -2065,7 +2083,7 @@ package body A95_Sem.Scopes is
                         end if;
                      end;
                   end if;
-                  if not Found.Is_Empty or else not Allow_Enclosing_Scope then
+                  if not Node_Vecs.Is_Empty (Found) or else not Allow_Enclosing_Scope then
                      return Found;
                   end if;
                end;
@@ -2076,26 +2094,27 @@ package body A95_Sem.Scopes is
             if Allow_Enclosing_Scope then
                declare
                   Sel_Key : constant Name_Id := Intern_Lower (Name_Text (Get_Node (Rec.C2).Name));
-                  Pfx_Low : constant Name_Id :=
-                    (if Get_Node (Rec.C1).Expr_Kind = An_Identifier
-                     then Intern_Lower (Name_Text (Get_Node (Rec.C1).Name))
-                     else Nil_Name_Id);
+                  Pfx_Low : Name_Id := Nil_Name_Id;
                begin
+                  if Get_Node (Rec.C1).Expr_Kind = An_Identifier then
+                     Pfx_Low := Intern_Lower (Name_Text (Get_Node (Rec.C1).Name));
+                  end if;
                   if Sel_Key /= Nil_Name_Id then
-                     for PC of Pref_Cands loop
+                     for PC_Idx in Node_Vecs.First_Index (Pref_Cands) .. Node_Vecs.Last_Index (Pref_Cands) loop
                         declare
+                           PC    : constant Node_Id := Node_Vecs.Element (Pref_Cands, PC_Idx);
                            P_Own : constant Node_Id := Get_Node (PC).Parent;
                         begin
-                           for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+                           for I in reverse Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
                               declare
-                                 Sc : constant Scope_Rec := S.Scopes.Element (I);
+                                 Sc : constant Scope_Rec := Scope_Vecs.Element (S.Scopes, I);
                               begin
                                  if Node_Valid (Sc.Owner_Node)
                                    and then (Sc.Owner_Node = P_Own
                                              or else Get_Node (Sc.Owner_Node).Sem_Decl = P_Own)
                                  then
                                     declare
-                                       Pos : constant Name_Nodes_Maps.Cursor := Sc.Decls.Find (Sel_Key);
+                                       Pos : constant Name_Nodes_Maps.Cursor := Name_Nodes_Maps.Find (Sc.Decls, Sel_Key);
                                     begin
                                        if Name_Nodes_Maps.Has_Element (Pos) then
                                           return Name_Nodes_Maps.Element (Pos);
@@ -2109,9 +2128,9 @@ package body A95_Sem.Scopes is
 
                      -- Also match enclosing named block/loop/subprogram directly by name
                      if not Node_Valid (Owner) and then Pfx_Low /= Nil_Name_Id then
-                        for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+                        for I in reverse Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
                            declare
-                              Sc : constant Scope_Rec := S.Scopes.Element (I);
+                              Sc : constant Scope_Rec := Scope_Vecs.Element (S.Scopes, I);
                            begin
                               if Node_Valid (Sc.Owner_Node) then
                                  declare
@@ -2133,7 +2152,7 @@ package body A95_Sem.Scopes is
                                     end if;
                                     if ONm = Pfx_Low then
                                        declare
-                                          Pos : constant Name_Nodes_Maps.Cursor := Sc.Decls.Find (Sel_Key);
+                                          Pos : constant Name_Nodes_Maps.Cursor := Name_Nodes_Maps.Find (Sc.Decls, Sel_Key);
                                        begin
                                           if Name_Nodes_Maps.Has_Element (Pos) then
                                              return Name_Nodes_Maps.Element (Pos);

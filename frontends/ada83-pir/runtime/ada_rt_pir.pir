@@ -68,6 +68,11 @@ export @__ada_exc_time_error       = data align 1 { "CALENDAR.TIME_ERROR", 0 }
 @__ada_tls_slots = tls [8 x i64] = zeroinit, align 8
 @__ada_tls_alloc = tls [512 x i64] = zeroinit, align 8
 
+// Saved argv/argc and exit status for Ada 83 CLI tools
+export @__ada_argc = global i32 = 0, align 4
+export @__ada_argv = global ptr = null, align 8
+export @__ada_exit_status = global i32 = 0, align 4
+
 sig @AdaTaskBodySig = (ptr, ptr) -> void cc "c"
 
 // =========================================================================
@@ -539,4 +544,115 @@ export func @ada_pir_call_task_body(%fn: i64, %env: i64, %self: i64) -> void cc 
     %sp = inttoptr.ptr %self
     call_indirect @AdaTaskBodySig, %fp(%ep, %sp)
     ret
+}
+
+// =========================================================================
+// Command-Line Arguments & Exit Status (for self-hosted Ada 83 tools)
+// =========================================================================
+
+export func @__ada_set_cmd_args(%argc: i32, %argv: ptr) -> void cc "c" {
+.entry:
+    %pa = addr @__ada_argc
+    store.i32 %argc, %pa, align 4
+    %pv = addr @__ada_argv
+    store.ptr %argv, %pv, align 8
+    ret
+}
+
+export func @__ada_cmd_arg_count() -> i32 cc "c" {
+.entry:
+    %pa = addr @__ada_argc
+    %c = load.i32 %pa, align 4
+    %has = cmp_gt_s.i32 %c, 1
+    %sub = sub.i32 %c, 1
+    %res = select.i32 %has, %sub, 0
+    ret %res
+}
+
+export func @__ada_cmd_arg_len(%idx: i32) -> i32 cc "c" {
+.entry:
+    %pa = addr @__ada_argc
+    %c = load.i32 %pa, align 4
+    %neg = cmp_lt_s.i32 %idx, 0
+    %oob = cmp_ge_s.i32 %idx, %c
+    %bad = or.i8 %neg, %oob
+    br %bad, .zero, .ok
+.ok:
+    %pv = addr @__ada_argv
+    %av = load.ptr %pv, align 8
+    %is_null = cmp_eq.ptr %av, 0
+    br %is_null, .zero, .load_str
+.load_str:
+    %i64 = sext.i64 %idx
+    %ep = elem_ptr ptr, %av, %i64
+    %sp = load.ptr %ep, align 8
+    %snull = cmp_eq.ptr %sp, 0
+    br %snull, .zero, .loop(0)
+.loop(%n: i64):
+    %cp = ptr_add.i64 %sp, %n
+    %ch = load.i8 %cp, align 1
+    %end = cmp_eq.i8 %ch, 0
+    br %end, .done(%n), .next(%n)
+.next(%k: i64):
+    %kn = add.i64 %k, 1
+    jmp .loop(%kn)
+.done(%len: i64):
+    %r = trunc.i32 %len
+    ret %r
+.zero:
+    ret 0
+}
+
+export func @__ada_cmd_arg_copy(%idx: i32, %buf: ptr, %max_len: i32) -> i32 cc "c" {
+.entry:
+    %pa = addr @__ada_argc
+    %c = load.i32 %pa, align 4
+    %neg = cmp_lt_s.i32 %idx, 0
+    %oob = cmp_ge_s.i32 %idx, %c
+    %bad = or.i8 %neg, %oob
+    br %bad, .zero, .ok
+.ok:
+    %pv = addr @__ada_argv
+    %av = load.ptr %pv, align 8
+    %is_null = cmp_eq.ptr %av, 0
+    br %is_null, .zero, .load_str
+.load_str:
+    %i64 = sext.i64 %idx
+    %ep = elem_ptr ptr, %av, %i64
+    %sp = load.ptr %ep, align 8
+    %snull = cmp_eq.ptr %sp, 0
+    br %snull, .zero, .copy_loop(0)
+.copy_loop(%n: i64):
+    %n32 = trunc.i32 %n
+    %lim = cmp_ge_s.i32 %n32, %max_len
+    br %lim, .done(%n), .check_ch(%n)
+.check_ch(%j: i64):
+    %cp = ptr_add.i64 %sp, %j
+    %ch = load.i8 %cp, align 1
+    %end = cmp_eq.i8 %ch, 0
+    br %end, .done(%j), .store_ch(%j, %ch)
+.store_ch(%m: i64, %b: i8):
+    %dp = ptr_add.i64 %buf, %m
+    store.i8 %b, %dp, align 1
+    %mn = add.i64 %m, 1
+    jmp .copy_loop(%mn)
+.done(%len: i64):
+    %r = trunc.i32 %len
+    ret %r
+.zero:
+    ret 0
+}
+
+export func @__ada_cmd_set_exit_status(%code: i32) -> void cc "c" {
+.entry:
+    %pe = addr @__ada_exit_status
+    store.i32 %code, %pe, align 4
+    ret
+}
+
+export func @__ada_cmd_get_exit_status() -> i32 cc "c" {
+.entry:
+    %pe = addr @__ada_exit_status
+    %v = load.i32 %pe, align 4
+    ret %v
 }

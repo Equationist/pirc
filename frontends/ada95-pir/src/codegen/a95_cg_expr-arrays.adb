@@ -12,15 +12,13 @@ with A95_Univ;
 with A95_CG_Expr.Composite;
 with Pir_Emit; use Pir_Emit;
 
+with A95_Containers;
+
 package body A95_CG_Expr.Arrays is
 
+   use Asis;
+   subtype Context is A95_CG_State.Context;
    use type A95_Univ.Static_Val_Kind;
-   use all type Asis.Element_Kinds;
-   use all type Asis.Declaration_Kinds;
-   use all type Asis.Definition_Kinds;
-   use all type Asis.Type_Kinds;
-   use all type Asis.Constraint_Kinds;
-   use all type Asis.Expression_Kinds;
 
    -- =========================================================================
    -- Internal Helpers
@@ -60,15 +58,17 @@ package body A95_CG_Expr.Arrays is
          return Integer_64 (Character'Pos (Ch));
       end if;
       if Root_T = Ctx.Sem.Std.Character_Decl or else Root_T = Ctx.Sem.Std.Wide_Char_Decl then
-         declare
-            Rep_V : Integer_64 := 0;
-         begin
-            if Ctx.Sem /= null
-              and then Has_Enum_Rep_Val (Ctx.Sem.all, Elem_T, Character'Pos (Ch), Rep_V)
-            then
-               return Rep_V;
-            end if;
-         end;
+         if Ctx.Sem /= null then
+            declare
+               Rep_V : Integer_64 := 0;
+               Found : Boolean := False;
+            begin
+               Has_Enum_Rep_Val (Ctx.Sem, Elem_T, Character'Pos (Ch), Rep_V, Found);
+               if Found then
+                  return Rep_V;
+               end if;
+            end;
+         end if;
          return Integer_64 (Character'Pos (Ch));
       end if;
       declare
@@ -87,30 +87,38 @@ package body A95_CG_Expr.Arrays is
                   declare
                      Lit_Decl : constant Node_Id := List_Item (Lits, K);
                      Def_N    : constant Node_Id := First_Def_Name (Lit_Decl);
-                     N_Id     : constant Node_Id := (if Node_Valid (Def_N) then Def_N else Lit_Decl);
-                     Lit_Txt  : constant String  := Name_Text (Get_Node (N_Id).Name);
+                     N_Id     : Node_Id := Lit_Decl;
                   begin
-                     if Lit_Txt = Target then
-                        declare
-                           Rep_V : Integer_64 := 0;
-                        begin
-                           if Ctx.Sem /= null
-                             and then Has_Enum_Rep_Val (Ctx.Sem.all, Elem_T, K - 1, Rep_V)
-                           then
-                              return Rep_V;
-                           end if;
-                        end;
-                        if Has_Sem (N_Id) then
-                           declare
-                              SI : constant Sem_Info_Rec := Get_Sem (Ctx.Sem.all, N_Id);
-                           begin
-                              if SI.Has_Enum_Rep then
-                                 return SI.Enum_Rep_Val;
-                              end if;
-                           end;
-                        end if;
-                        return Integer_64 (K - 1);
+                     if Node_Valid (Def_N) then
+                        N_Id := Def_N;
                      end if;
+                     declare
+                        Lit_Txt : constant String := Name_Text (Get_Node (N_Id).Name);
+                     begin
+                        if Lit_Txt = Target then
+                           if Ctx.Sem /= null then
+                              declare
+                                 Rep_V : Integer_64 := 0;
+                                 Found : Boolean := False;
+                              begin
+                                 Has_Enum_Rep_Val (Ctx.Sem, Elem_T, K - 1, Rep_V, Found);
+                                 if Found then
+                                    return Rep_V;
+                                 end if;
+                              end;
+                           end if;
+                           if Has_Sem (N_Id) then
+                              declare
+                                 SI : constant Sem_Info_Rec := Get_Sem (Ctx.Sem, N_Id);
+                              begin
+                                 if SI.Has_Enum_Rep then
+                                    return SI.Enum_Rep_Val;
+                                 end if;
+                              end;
+                           end if;
+                           return Integer_64 (K - 1);
+                        end if;
+                     end;
                   end;
                end loop;
             end;
@@ -120,7 +128,7 @@ package body A95_CG_Expr.Arrays is
    end Lookup_Char_Enum_Pos;
 
    function Emit_Arr_Elem_Ptr
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       Arr_TI   : Type_Info;
       Elem_TI  : Type_Info;
       Base_Ptr : String;
@@ -144,7 +152,7 @@ package body A95_CG_Expr.Arrays is
    -- Evaluate prefix of an array operation, performing implicit dereference
    -- (and descriptor unpack for access-to-unconstrained-array) when needed.
    function Eval_Array_Prefix
-     (Ctx       : in out Context;
+     (Ctx       : Context;
       Pfx_Node  : Node_Id;
       As_LValue : Boolean) return Expr_Val
    is
@@ -181,7 +189,7 @@ package body A95_CG_Expr.Arrays is
    end Eval_Array_Prefix;
 
    procedure Emit_Store_Scalar_To_Ptr
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       Dst_Ptr  : String;
       Val      : Expr_Val;
       Dst_Type : Node_Id;
@@ -208,7 +216,7 @@ package body A95_CG_Expr.Arrays is
    end Emit_Store_Scalar_To_Ptr;
 
    function Emit_Load_Scalar_From_Ptr
-     (Ctx     : in out Context;
+     (Ctx     : Context;
       Src_Ptr : String;
       Elem_TI : Type_Info) return String
    is
@@ -224,7 +232,7 @@ package body A95_CG_Expr.Arrays is
    end Emit_Load_Scalar_From_Ptr;
 
    function Emit_Read_Bit
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       Base_Ptr : String;
       Bit_Idx  : String) return String
    is
@@ -247,7 +255,7 @@ package body A95_CG_Expr.Arrays is
    end Emit_Read_Bit;
 
    procedure Emit_Write_Bit
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       Base_Ptr : String;
       Bit_Idx  : String;
       Bit_I8   : String)
@@ -282,12 +290,9 @@ package body A95_CG_Expr.Arrays is
       R : constant Node_Rec := Get_Node (Ch);
    begin
       if R.Elem_Kind = A_Definition then
-         return R.Def_Kind in A_Discrete_Range
-                            | A_Discrete_Subtype_Definition
-                            | A_Subtype_Indication
-                            | A_Constraint;
+         return (R.Def_Kind = A_Discrete_Range or else R.Def_Kind = A_Discrete_Subtype_Definition or else R.Def_Kind = A_Subtype_Indication or else R.Def_Kind = A_Constraint);
       end if;
-      if R.Elem_Kind = An_Expression and then R.Expr_Kind in An_Identifier | A_Selected_Component then
+      if R.Elem_Kind = An_Expression and then (R.Expr_Kind = An_Identifier or else R.Expr_Kind = A_Selected_Component) then
          declare
             Def_N : Node_Id := R.Sem_Def;
          begin
@@ -299,7 +304,7 @@ package body A95_CG_Expr.Arrays is
                   D : constant Node_Id := Decl_Of_Def_Name (Def_N);
                begin
                   if Node_Valid (D) then
-                     return Get_Node (D).Decl_Kind in Asis.A_Type_Declaration | A_Subtype_Declaration;
+                     return (Get_Node (D).Decl_Kind in Asis.A_Type_Declaration or else Get_Node (D).Decl_Kind = A_Subtype_Declaration);
                   end if;
                end;
             end if;
@@ -309,15 +314,18 @@ package body A95_CG_Expr.Arrays is
    end Is_Choice_Range_Node;
 
    procedure Emit_Choice_Bounds_I64
-     (Ctx    : in out Context;
+     (Ctx    : Context;
       Ch     : Node_Id;
       Idx_T  : Node_Id;
       Lo_I64 : out Unbounded_String;
       Hi_I64 : out Unbounded_String)
    is
-      R        : constant Node_Rec := Get_Node (Ch);
-      Idx_Uns  : constant Boolean  := (if Node_Valid (Idx_T) then Get_Type_Info (Ctx, Idx_T).Is_Unsigned else False);
+      R       : constant Node_Rec := Get_Node (Ch);
+      Idx_Uns : Boolean := False;
    begin
+      if Node_Valid (Idx_T) then
+         Idx_Uns := Get_Type_Info (Ctx, Idx_T).Is_Unsigned;
+      end if;
       if R.Elem_Kind = A_Definition then
          declare
             Pir_T, Lo_R, Hi_R : Unbounded_String;
@@ -373,23 +381,27 @@ package body A95_CG_Expr.Arrays is
 
       -- Single discrete choice expression
       declare
-         V    : constant Expr_Val := Emit_Expr (Ctx, Ch, Idx_T);
-         U    : constant Boolean  :=
-           (if Node_Valid (V.Ada_Type) then Get_Type_Info (Ctx, V.Ada_Type).Is_Unsigned else Idx_Uns);
-         Eff_R : constant String  :=
-           (if Node_Valid (Idx_T) and then Get_Type_Info (Ctx, Idx_T).Has_Enum_Rep
-            then Emit_Enum_Rep_To_Pos (Ctx, To_String (V.Reg), To_String (V.Pir_Type), Idx_T)
-            else To_String (V.Reg));
-         V64  : constant String   := Emit_Widen_To_I64 (Ctx, Eff_R, To_String (V.Pir_Type), U);
+         V       : constant Expr_Val := Emit_Expr (Ctx, Ch, Idx_T);
+         U       : Boolean := Idx_Uns;
+         Eff_R_U : Unbounded_String := V.Reg;
+         V64     : Unbounded_String;
       begin
-         Lo_I64 := To_Unbounded_String (V64);
-         Hi_I64 := To_Unbounded_String (V64);
+         if Node_Valid (V.Ada_Type) then
+            U := Get_Type_Info (Ctx, V.Ada_Type).Is_Unsigned;
+         end if;
+         if Node_Valid (Idx_T) and then Get_Type_Info (Ctx, Idx_T).Has_Enum_Rep then
+            Eff_R_U := To_Unbounded_String
+              (Emit_Enum_Rep_To_Pos (Ctx, To_String (V.Reg), To_String (V.Pir_Type), Idx_T));
+         end if;
+         V64    := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (Eff_R_U), To_String (V.Pir_Type), U));
+         Lo_I64 := V64;
+         Hi_I64 := V64;
       end;
    end Emit_Choice_Bounds_I64;
 
    -- Get lower bound of index subtype for Dim (used for positional aggregates & string literals)
    function Emit_Index_Subtype_First_I64
-     (Ctx   : in out Context;
+     (Ctx   : Context;
       Arr_T : Node_Id;
       Dim   : Positive) return String
    is
@@ -436,7 +448,7 @@ package body A95_CG_Expr.Arrays is
    -- =========================================================================
 
    procedure Get_Array_Dim_Bounds
-     (Ctx       : in out Context;
+     (Ctx       : Context;
       Arr       : Expr_Val;
       Dim       : Positive;
       First_Reg : out Unbounded_String;
@@ -474,13 +486,13 @@ package body A95_CG_Expr.Arrays is
                   for Step in 1 .. 16 loop
                      exit when not Node_Valid (Cur_T);
                      declare
-                        T_Rec : constant Node_Rec := Get_Node (Cur_T);
-                        View  : constant Node_Id  :=
-                          (if T_Rec.Elem_Kind = A_Definition and then T_Rec.Def_Kind = A_Type_Definition
-                           then Cur_T
-                           else T_Rec.C2);
+                        T_Rec  : constant Node_Rec := Get_Node (Cur_T);
+                        View   : Node_Id := T_Rec.C2;
                         Next_T : Node_Id := Nil_Node_Id;
                      begin
+                        if T_Rec.Elem_Kind = A_Definition and then T_Rec.Def_Kind = A_Type_Definition then
+                           View := Cur_T;
+                        end if;
                         if Node_Valid (View) then
                            declare
                               VR  : constant Node_Rec := Get_Node (View);
@@ -523,14 +535,14 @@ package body A95_CG_Expr.Arrays is
                                     Idx_T   : constant Node_Id := TI.Dims (Dim).Idx_Type;
                                     Has_Rep : constant Boolean :=
                                       (Node_Valid (Idx_T) and then Get_Type_Info (Ctx, Idx_T).Has_Enum_Rep);
-                                    Is_U    : constant Boolean :=
-                                      (if Has_Rep then False
-                                       elsif Node_Valid (Idx_T) then Get_Type_Info (Ctx, Idx_T).Is_Unsigned
-                                       else False);
+                                    Is_U    : Boolean := False;
                                  begin
-                                    if Ctx.Dyn_Sub_Lo.Contains (Rng) and then Ctx.Dyn_Sub_Hi.Contains (Rng) then
-                                       First_Reg := Ctx.Dyn_Sub_Lo.Element (Rng);
-                                       Last_Reg  := Ctx.Dyn_Sub_Hi.Element (Rng);
+                                    if not Has_Rep and then Node_Valid (Idx_T) then
+                                       Is_U := Get_Type_Info (Ctx, Idx_T).Is_Unsigned;
+                                    end if;
+                                    if Node_Str_Maps.Contains (Ctx.Dyn_Sub_Lo, Rng) and then Node_Str_Maps.Contains (Ctx.Dyn_Sub_Hi, Rng) then
+                                       First_Reg := Node_Str_Maps.Element (Ctx.Dyn_Sub_Lo, Rng);
+                                       Last_Reg  := Node_Str_Maps.Element (Ctx.Dyn_Sub_Hi, Rng);
                                        return;
                                     end if;
                                     Emit_Discrete_Range (Ctx, Rng, Pir_T, Lo_R, Hi_R);
@@ -623,7 +635,7 @@ package body A95_CG_Expr.Arrays is
    -- 64-bit Modular Index Helpers, Emit_Dim_Len_I64, Emit_Dim_Len_Checked_I64
    -- =========================================================================
 
-   function Is_Unsigned_64_Idx (Ctx : in out Context; Idx_T : Node_Id) return Boolean is
+   function Is_Unsigned_64_Idx (Ctx : Context; Idx_T : Node_Id) return Boolean is
       TI : Type_Info;
    begin
       if not Node_Valid (Idx_T) then
@@ -635,7 +647,7 @@ package body A95_CG_Expr.Arrays is
         and then To_String (TI.Pir_Type) = "i64";
    end Is_Unsigned_64_Idx;
 
-   function Is_Dim_Unsigned_64 (Ctx : in out Context; Arr_Type : Node_Id; Dim : Positive) return Boolean is
+   function Is_Dim_Unsigned_64 (Ctx : Context; Arr_Type : Node_Id; Dim : Positive) return Boolean is
       Idx_T : Node_Id := Nil_Node_Id;
       TI    : Type_Info;
    begin
@@ -650,7 +662,7 @@ package body A95_CG_Expr.Arrays is
       return Is_Unsigned_64_Idx (Ctx, Idx_T);
    end Is_Dim_Unsigned_64;
 
-   function Arr_Dim_Unsigned_Flags (Ctx : in out Context; Arr_Type : Node_Id) return Bool_Array is
+   function Arr_Dim_Unsigned_Flags (Ctx : Context; Arr_Type : Node_Id) return Bool_Array is
       Res : Bool_Array := (others => False);
       TI  : Type_Info;
       ND  : Natural;
@@ -667,12 +679,12 @@ package body A95_CG_Expr.Arrays is
    end Arr_Dim_Unsigned_Flags;
 
    function Emit_Dim_Len_I64
-     (Ctx            : in out Context;
+     (Ctx            : Context;
       First_64       : String;
       Last_64        : String;
       Is_Unsigned_64 : Boolean := False) return String
    is
-      Cmp  : constant String := (if Is_Unsigned_64 then "cmp_ge_u.i64 " else "cmp_ge_s.i64 ");
+      Cmp  : constant String := A95_Containers.Sel_Str (Is_Unsigned_64, "cmp_ge_u.i64 ", "cmp_ge_s.i64 ");
       Ge   : constant String := Next_Reg (Ctx.E, "lge");
       Diff : constant String := Next_Reg (Ctx.E, "ldif");
       Len1 : constant String := Next_Reg (Ctx.E, "llen");
@@ -686,13 +698,13 @@ package body A95_CG_Expr.Arrays is
    end Emit_Dim_Len_I64;
 
    function Emit_Dim_Len_Checked_I64
-     (Ctx            : in out Context;
+     (Ctx            : Context;
       First_64       : String;
       Last_64        : String;
       Exc_Tag        : String := "";
       Is_Unsigned_64 : Boolean := False) return String
    is
-      Cmp  : constant String := (if Is_Unsigned_64 then "cmp_ge_u.i64 " else "cmp_ge_s.i64 ");
+      Cmp  : constant String := A95_Containers.Sel_Str (Is_Unsigned_64, "cmp_ge_u.i64 ", "cmp_ge_s.i64 ");
       Ge   : constant String := Next_Reg (Ctx.E, "dlcg");
       D64  : constant String := Next_Reg (Ctx.E, "dlcd");
       N64  : constant String := Next_Reg (Ctx.E, "dlcn");
@@ -708,7 +720,11 @@ package body A95_CG_Expr.Arrays is
             -- If Last >= First and unsigned (Last - First) >= i64'Last, then (Last - First + 1) >= 2^63 overflows i64.
             Emit_Inst (Ctx.E, Ovf & " = cmp_ge_u.i64 " & D64 & ", 9223372036854775807");
             Emit_Inst (Ctx.E, Bad & " = and.i8 " & Ge & ", " & Ovf);
-            Emit_Check_Fail_If (Ctx, Bad, (if Exc_Tag'Length > 0 then Exc_Tag else Storage_Error_Tag (Ctx)));
+            if Exc_Tag'Length > 0 then
+               Emit_Check_Fail_If (Ctx, Bad, Exc_Tag);
+            else
+               Emit_Check_Fail_If (Ctx, Bad, Storage_Error_Tag (Ctx));
+            end if;
          end;
       end if;
       Emit_Inst (Ctx.E, N64 & " = add.i64 " & D64 & ", 1");
@@ -716,7 +732,7 @@ package body A95_CG_Expr.Arrays is
       return Res;
    end Emit_Dim_Len_Checked_I64;
 
-   function Emit_Packed_Byte_Size (Ctx : in out Context; Total_Bits_I64 : String) return String is
+   function Emit_Packed_Byte_Size (Ctx : Context; Total_Bits_I64 : String) return String is
       P7 : constant String := Next_Reg (Ctx.E, "pkp7");
       Bs : constant String := Next_Reg (Ctx.E, "pkbs");
    begin
@@ -730,7 +746,7 @@ package body A95_CG_Expr.Arrays is
    -- =========================================================================
 
    procedure Emit_Array_Byte_Size
-     (Ctx            : in out Context;
+     (Ctx            : Context;
       Firsts         : Str_Array;
       Lasts          : Str_Array;
       NDims          : Natural;
@@ -780,7 +796,7 @@ package body A95_CG_Expr.Arrays is
          -- Super-null safe: check if ANY dimension is null (Last < First) BEFORE checking dim-length overflow!
          for D in 1 .. ND loop
             declare
-               CmpLt : constant String := (if Is_Unsigned_64 (D) then "cmp_lt_u.i64 " else "cmp_lt_s.i64 ");
+               CmpLt : constant String := A95_Containers.Sel_Str (Is_Unsigned_64 (D), "cmp_lt_u.i64 ", "cmp_lt_s.i64 ");
                IsZ   : constant String := Next_Reg (Ctx.E, "asz");
             begin
                Emit_Inst (Ctx.E, IsZ & " = " & CmpLt & To_String (Lasts (D)) & ", " & To_String (Firsts (D)));
@@ -858,69 +874,88 @@ package body A95_CG_Expr.Arrays is
    -- =========================================================================
 
    function Emit_Indexed_Component
-     (Ctx       : in out Context;
+     (Ctx       : Context;
       Node      : Node_Id;
       As_LValue : Boolean := False) return Expr_Val
    is
       Rec       : constant Node_Rec  := Get_Node (Node);
       Arr_Val   : constant Expr_Val  := Eval_Array_Prefix (Ctx, Rec.C1, As_LValue);
-      Arr_Type  : constant Node_Id   := (if Node_Valid (Arr_Val.Ada_Type) then Arr_Val.Ada_Type else Get_Node (Rec.C1).Sem_Type);
-      Arr_TI    : constant Type_Info := Get_Type_Info (Ctx, Arr_Type);
-      Elem_Type : constant Node_Id   :=
-        (if Node_Valid (Arr_TI.Elem_Type)
-            and then Get_Node (Arr_TI.Elem_Type).Elem_Kind = A_Definition
-            and then Get_Node (Arr_TI.Elem_Type).Def_Kind = A_Subtype_Indication
-            and then Node_Valid (Get_Node (Arr_TI.Elem_Type).C2)
-         then Arr_TI.Elem_Type
-         elsif Node_Valid (Rec.Sem_Type) then Rec.Sem_Type
-         else Array_Component_Type (Arr_Type));
-      Elem_TI   : constant Type_Info := Get_Type_Info (Ctx, Elem_Type);
+      Arr_Type  : Node_Id;
+      Arr_TI    : Type_Info;
+      Elem_Type : Node_Id;
+      Elem_TI   : Type_Info;
       N_Idx     : constant Natural   := List_Length (Rec.L1);
       Lin_Idx   : Unbounded_String;
       Res       : Expr_Val;
    begin
+      if Node_Valid (Arr_Val.Ada_Type) then
+         Arr_Type := Arr_Val.Ada_Type;
+      else
+         Arr_Type := Get_Node (Rec.C1).Sem_Type;
+      end if;
+      Arr_TI := Get_Type_Info (Ctx, Arr_Type);
+      if Node_Valid (Arr_TI.Elem_Type)
+        and then Get_Node (Arr_TI.Elem_Type).Elem_Kind = A_Definition
+        and then Get_Node (Arr_TI.Elem_Type).Def_Kind = A_Subtype_Indication
+        and then Node_Valid (Get_Node (Arr_TI.Elem_Type).C2)
+      then
+         Elem_Type := Arr_TI.Elem_Type;
+      elsif Node_Valid (Rec.Sem_Type) then
+         Elem_Type := Rec.Sem_Type;
+      else
+         Elem_Type := Array_Component_Type (Arr_Type);
+      end if;
+      Elem_TI := Get_Type_Info (Ctx, Elem_Type);
+
       for D in 1 .. N_Idx loop
          declare
-            Lo_D, Hi_D : Unbounded_String;
-            Idx_Node   : constant Node_Id  := List_Item (Rec.L1, D);
-            Idx_Val    : constant Expr_Val := Emit_Expr (Ctx, Idx_Node);
-            Dim_Idx_T  : constant Node_Id  :=
-              (if D <= Arr_TI.NDims and then Node_Valid (Arr_TI.Dims (D).Idx_Type)
-               then Arr_TI.Dims (D).Idx_Type
-               else Array_Index_Type (Arr_Type, D));
-            Idx_Has_Rep : constant Boolean :=
-              (Node_Valid (Dim_Idx_T) and then Get_Type_Info (Ctx, Dim_Idx_T).Has_Enum_Rep);
-            Idx_Reg    : constant String   :=
-              (if Idx_Has_Rep
-               then Emit_Enum_Rep_To_Pos (Ctx, To_String (Idx_Val.Reg), To_String (Idx_Val.Pir_Type), Dim_Idx_T)
-               else To_String (Idx_Val.Reg));
-            Idx_Uns    : constant Boolean  :=
-              (if Idx_Has_Rep then False
-               elsif Node_Valid (Idx_Val.Ada_Type) then Get_Type_Info (Ctx, Idx_Val.Ada_Type).Is_Unsigned
-               else False);
-            Idx_U64    : constant Boolean  := Is_Unsigned_64_Idx (Ctx, Dim_Idx_T);
-            Idx_64     : constant String   :=
-              Emit_Widen_To_I64 (Ctx, Idx_Reg, To_String (Idx_Val.Pir_Type), Idx_Uns);
-            Rel        : constant String   := Next_Reg (Ctx.E, "irel");
+            Lo_D, Hi_D  : Unbounded_String;
+            Idx_Node    : constant Node_Id  := List_Item (Rec.L1, D);
+            Idx_Val     : constant Expr_Val := Emit_Expr (Ctx, Idx_Node);
+            Dim_Idx_T   : Node_Id;
+            Idx_Has_Rep : Boolean;
+            Idx_Reg_U   : Unbounded_String;
+            Idx_Uns     : Boolean := False;
+            Idx_U64     : Boolean;
+            Idx_64_U    : Unbounded_String;
+            Rel         : constant String   := Next_Reg (Ctx.E, "irel");
          begin
+            if D <= Arr_TI.NDims and then Node_Valid (Arr_TI.Dims (D).Idx_Type) then
+               Dim_Idx_T := Arr_TI.Dims (D).Idx_Type;
+            else
+               Dim_Idx_T := Array_Index_Type (Arr_Type, D);
+            end if;
+            Idx_Has_Rep := Node_Valid (Dim_Idx_T) and then Get_Type_Info (Ctx, Dim_Idx_T).Has_Enum_Rep;
+            if Idx_Has_Rep then
+               Idx_Reg_U := To_Unbounded_String
+                 (Emit_Enum_Rep_To_Pos (Ctx, To_String (Idx_Val.Reg), To_String (Idx_Val.Pir_Type), Dim_Idx_T));
+            else
+               Idx_Reg_U := Idx_Val.Reg;
+               if Node_Valid (Idx_Val.Ada_Type) then
+                  Idx_Uns := Get_Type_Info (Ctx, Idx_Val.Ada_Type).Is_Unsigned;
+               end if;
+            end if;
+            Idx_U64  := Is_Unsigned_64_Idx (Ctx, Dim_Idx_T);
+            Idx_64_U := To_Unbounded_String
+              (Emit_Widen_To_I64 (Ctx, To_String (Idx_Reg_U), To_String (Idx_Val.Pir_Type), Idx_Uns));
             Get_Array_Dim_Bounds (Ctx, Arr_Val, D, Lo_D, Hi_D);
 
             if Ctx.Enable_Checks then
                declare
-                  Cmp_Lt : constant String := (if Idx_U64 then "cmp_lt_u.i64 " else "cmp_lt_s.i64 ");
-                  Cmp_Gt : constant String := (if Idx_U64 then "cmp_gt_u.i64 " else "cmp_gt_s.i64 ");
+                  Cmp_Lt : constant String := A95_Containers.Sel_Str (Idx_U64, "cmp_lt_u.i64 ", "cmp_lt_s.i64 ");
+                  Cmp_Gt : constant String := A95_Containers.Sel_Str (Idx_U64, "cmp_gt_u.i64 ", "cmp_gt_s.i64 ");
                   Bad_Lo : constant String := Next_Reg (Ctx.E, "blo");
                   Bad_Hi : constant String := Next_Reg (Ctx.E, "bhi");
                   OOB    : constant String := Next_Reg (Ctx.E, "boob");
                begin
-                  Emit_Inst (Ctx.E, Bad_Lo & " = " & Cmp_Lt & Idx_64 & ", " & To_String (Lo_D));
-                  Emit_Inst (Ctx.E, Bad_Hi & " = " & Cmp_Gt & Idx_64 & ", " & To_String (Hi_D));
+                  Emit_Inst (Ctx.E, Bad_Lo & " = " & Cmp_Lt & To_String (Idx_64_U) & ", " & To_String (Lo_D));
+                  Emit_Inst (Ctx.E, Bad_Hi & " = " & Cmp_Gt & To_String (Idx_64_U) & ", " & To_String (Hi_D));
                   Emit_Inst (Ctx.E, OOB & " = or.i8 " & Bad_Lo & ", " & Bad_Hi);
                   Emit_Check_Fail_If (Ctx, OOB, "array index check");
                end;
             end if;
 
-            Emit_Inst (Ctx.E, Rel & " = sub.i64 " & Idx_64 & ", " & To_String (Lo_D));
+            Emit_Inst (Ctx.E, Rel & " = sub.i64 " & To_String (Idx_64_U) & ", " & To_String (Lo_D));
             if D = 1 then
                Lin_Idx := To_Unbounded_String (Rel);
             else
@@ -996,8 +1031,7 @@ package body A95_CG_Expr.Arrays is
                   if Node_Valid (FT) and then Node_Valid (Get_Node (FT).C2)
                     and then Get_Node (Get_Node (FT).C2).Elem_Kind = A_Definition
                     and then Get_Node (Get_Node (FT).C2).Def_Kind = A_Type_Definition
-                    and then Get_Node (Get_Node (FT).C2).Type_Kind in
-                               A_Constrained_Array_Definition | An_Unconstrained_Array_Definition
+                    and then (Get_Node (Get_Node (FT).C2).Type_Kind = A_Constrained_Array_Definition or else Get_Node (Get_Node (FT).C2).Type_Kind = An_Unconstrained_Array_Definition)
                     and then Node_Valid (Get_Node (Get_Node (FT).C2).C1)
                   then
                      declare
@@ -1034,7 +1068,11 @@ package body A95_CG_Expr.Arrays is
                return Res;
             end;
          else
-            Res.Kind     := (if Elem_TI.Kind = TK_Fat_Subp then EK_Fat_Subp else EK_Addr);
+            if Elem_TI.Kind = TK_Fat_Subp then
+               Res.Kind := EK_Fat_Subp;
+            else
+               Res.Kind := EK_Addr;
+            end if;
             Res.Reg      := To_Unbounded_String (Elem_Ptr);
             Res.Pir_Type := To_Unbounded_String ("ptr");
             Res.Ada_Type := Elem_Type;
@@ -1049,105 +1087,129 @@ package body A95_CG_Expr.Arrays is
    -- Emit_Slice
    -- =========================================================================
 
-   function Emit_Slice (Ctx : in out Context; Node : Node_Id) return Expr_Val is
-      Rec       : constant Node_Rec  := Get_Node (Node);
-      Arr_Val   : constant Expr_Val  := Eval_Array_Prefix (Ctx, Rec.C1, As_LValue => False);
-      Arr_Type  : constant Node_Id   := (if Node_Valid (Arr_Val.Ada_Type) then Arr_Val.Ada_Type else Get_Node (Rec.C1).Sem_Type);
-      Arr_TI    : constant Type_Info := Get_Type_Info (Ctx, Arr_Type);
-      Elem_Type : constant Node_Id   := Array_Component_Type (Arr_Type);
-      Elem_TI   : constant Type_Info := Get_Type_Info (Ctx, Elem_Type);
-      Idx_T     : constant Node_Id   := Array_Index_Type (Arr_Type, 1);
-      Idx_Has_Rep : constant Boolean := (Node_Valid (Idx_T) and then Get_Type_Info (Ctx, Idx_T).Has_Enum_Rep);
-      Idx_Uns   : constant Boolean   := (if Idx_Has_Rep then False elsif Node_Valid (Idx_T) then Get_Type_Info (Ctx, Idx_T).Is_Unsigned else False);
-      Pfx_Lo    : Unbounded_String;
-      Pfx_Hi    : Unbounded_String;
-      Rng_Pir   : Unbounded_String;
-      Sl_Lo_Raw : Unbounded_String;
-      Sl_Hi_Raw : Unbounded_String;
-      Res       : Expr_Val;
+   function Emit_Slice (Ctx : Context; Node : Node_Id) return Expr_Val is
+      Rec         : constant Node_Rec := Get_Node (Node);
+      Arr_Val     : constant Expr_Val := Eval_Array_Prefix (Ctx, Rec.C1, As_LValue => False);
+      Arr_Type    : Node_Id;
+      Arr_TI      : Type_Info;
+      Elem_Type   : Node_Id;
+      Elem_TI     : Type_Info;
+      Idx_T       : Node_Id;
+      Idx_Has_Rep : Boolean;
+      Idx_Uns     : Boolean := False;
+      Pfx_Lo      : Unbounded_String;
+      Pfx_Hi      : Unbounded_String;
+      Rng_Pir     : Unbounded_String;
+      Sl_Lo_Raw   : Unbounded_String;
+      Sl_Hi_Raw   : Unbounded_String;
+      Res         : Expr_Val;
    begin
+      if Node_Valid (Arr_Val.Ada_Type) then
+         Arr_Type := Arr_Val.Ada_Type;
+      else
+         Arr_Type := Get_Node (Rec.C1).Sem_Type;
+      end if;
+      Arr_TI      := Get_Type_Info (Ctx, Arr_Type);
+      Elem_Type   := Array_Component_Type (Arr_Type);
+      Elem_TI     := Get_Type_Info (Ctx, Elem_Type);
+      Idx_T       := Array_Index_Type (Arr_Type, 1);
+      Idx_Has_Rep := Node_Valid (Idx_T) and then Get_Type_Info (Ctx, Idx_T).Has_Enum_Rep;
+      if not Idx_Has_Rep and then Node_Valid (Idx_T) then
+         Idx_Uns := Get_Type_Info (Ctx, Idx_T).Is_Unsigned;
+      end if;
       Get_Array_Dim_Bounds (Ctx, Arr_Val, 1, Pfx_Lo, Pfx_Hi);
       Emit_Discrete_Range (Ctx, Rec.C2, Rng_Pir, Sl_Lo_Raw, Sl_Hi_Raw);
 
       declare
-         Lo_Eff   : constant String :=
-           (if Idx_Has_Rep
-            then Emit_Enum_Rep_To_Pos (Ctx, To_String (Sl_Lo_Raw), To_String (Rng_Pir), Idx_T)
-            else To_String (Sl_Lo_Raw));
-         Hi_Eff   : constant String :=
-           (if Idx_Has_Rep
-            then Emit_Enum_Rep_To_Pos (Ctx, To_String (Sl_Hi_Raw), To_String (Rng_Pir), Idx_T)
-            else To_String (Sl_Hi_Raw));
-         Sl_Lo    : constant String := Emit_Widen_To_I64 (Ctx, Lo_Eff, To_String (Rng_Pir), Idx_Uns);
-         Sl_Hi    : constant String := Emit_Widen_To_I64 (Ctx, Hi_Eff, To_String (Rng_Pir), Idx_Uns);
-         Idx_U64  : constant Boolean := Is_Unsigned_64_Idx (Ctx, Idx_T);
-         Cmp_Le   : constant String := (if Idx_U64 then "cmp_le_u.i64 " else "cmp_le_s.i64 ");
-         Cmp_Lt   : constant String := (if Idx_U64 then "cmp_lt_u.i64 " else "cmp_lt_s.i64 ");
-         Cmp_Gt   : constant String := (if Idx_U64 then "cmp_gt_u.i64 " else "cmp_gt_s.i64 ");
-         Non_Null : constant String := Next_Reg (Ctx.E, "snn");
-         Off_Raw  : constant String := Next_Reg (Ctx.E, "soff");
-         Off      : constant String := Next_Reg (Ctx.E, "soff");
-         Sl_Ptr   : Unbounded_String;
+         Lo_Eff_U : Unbounded_String := Sl_Lo_Raw;
+         Hi_Eff_U : Unbounded_String := Sl_Hi_Raw;
       begin
-         Emit_Inst (Ctx.E, Non_Null & " = " & Cmp_Le & Sl_Lo & ", " & Sl_Hi);
-
-         -- Non-null slice must lie within prefix bounds (RM 4.1.2(7))
-         if Ctx.Enable_Checks then
-            declare
-               Bad_Lo  : constant String := Next_Reg (Ctx.E, "sblo");
-               Bad_Hi  : constant String := Next_Reg (Ctx.E, "sbhi");
-               Bad_Any : constant String := Next_Reg (Ctx.E, "sbad");
-               Fail    : constant String := Next_Reg (Ctx.E, "sfail");
-            begin
-               Emit_Inst (Ctx.E, Bad_Lo & " = " & Cmp_Lt & Sl_Lo & ", " & To_String (Pfx_Lo));
-               Emit_Inst (Ctx.E, Bad_Hi & " = " & Cmp_Gt & Sl_Hi & ", " & To_String (Pfx_Hi));
-               Emit_Inst (Ctx.E, Bad_Any & " = or.i8 " & Bad_Lo & ", " & Bad_Hi);
-               Emit_Inst (Ctx.E, Fail & " = and.i8 " & Non_Null & ", " & Bad_Any);
-               Emit_Check_Fail_If (Ctx, Fail, "slice bounds check");
-            end;
+         if Idx_Has_Rep then
+            Lo_Eff_U := To_Unbounded_String
+              (Emit_Enum_Rep_To_Pos (Ctx, To_String (Sl_Lo_Raw), To_String (Rng_Pir), Idx_T));
+            Hi_Eff_U := To_Unbounded_String
+              (Emit_Enum_Rep_To_Pos (Ctx, To_String (Sl_Hi_Raw), To_String (Rng_Pir), Idx_T));
          end if;
+         declare
+            Sl_Lo    : constant String := Emit_Widen_To_I64 (Ctx, To_String (Lo_Eff_U), To_String (Rng_Pir), Idx_Uns);
+            Sl_Hi    : constant String := Emit_Widen_To_I64 (Ctx, To_String (Hi_Eff_U), To_String (Rng_Pir), Idx_Uns);
+            Idx_U64  : constant Boolean := Is_Unsigned_64_Idx (Ctx, Idx_T);
+            Cmp_Le   : constant String := A95_Containers.Sel_Str (Idx_U64, "cmp_le_u.i64 ", "cmp_le_s.i64 ");
+            Cmp_Lt   : constant String := A95_Containers.Sel_Str (Idx_U64, "cmp_lt_u.i64 ", "cmp_lt_s.i64 ");
+            Cmp_Gt   : constant String := A95_Containers.Sel_Str (Idx_U64, "cmp_gt_u.i64 ", "cmp_gt_s.i64 ");
+            Non_Null : constant String := Next_Reg (Ctx.E, "snn");
+            Off_Raw  : constant String := Next_Reg (Ctx.E, "soff");
+            Off      : constant String := Next_Reg (Ctx.E, "soff");
+            Sl_Ptr   : Unbounded_String;
+         begin
+            Emit_Inst (Ctx.E, Non_Null & " = " & Cmp_Le & Sl_Lo & ", " & Sl_Hi);
 
-         Emit_Inst (Ctx.E, Off_Raw & " = sub.i64 " & Sl_Lo & ", " & To_String (Pfx_Lo));
-         Emit_Inst (Ctx.E, Off & " = select.i64 " & Non_Null & ", " & Off_Raw & ", 0");
+            -- Non-null slice must lie within prefix bounds (RM 4.1.2(7))
+            if Ctx.Enable_Checks then
+               declare
+                  Bad_Lo  : constant String := Next_Reg (Ctx.E, "sblo");
+                  Bad_Hi  : constant String := Next_Reg (Ctx.E, "sbhi");
+                  Bad_Any : constant String := Next_Reg (Ctx.E, "sbad");
+                  Fail    : constant String := Next_Reg (Ctx.E, "sfail");
+               begin
+                  Emit_Inst (Ctx.E, Bad_Lo & " = " & Cmp_Lt & Sl_Lo & ", " & To_String (Pfx_Lo));
+                  Emit_Inst (Ctx.E, Bad_Hi & " = " & Cmp_Gt & Sl_Hi & ", " & To_String (Pfx_Hi));
+                  Emit_Inst (Ctx.E, Bad_Any & " = or.i8 " & Bad_Lo & ", " & Bad_Hi);
+                  Emit_Inst (Ctx.E, Fail & " = and.i8 " & Non_Null & ", " & Bad_Any);
+                  Emit_Check_Fail_If (Ctx, Fail, "slice bounds check");
+               end;
+            end if;
 
-         if Arr_TI.Is_Bit_Packed then
-            -- Bit-packed Boolean array slice: preserve base buffer ptr & track exact bit offset!
-            declare
-               Bit_Off : Unbounded_String := To_Unbounded_String (Off);
-            begin
-               if Arr_Val.Is_Bit_Packed and then Length (Arr_Val.Bit_Idx_Reg) > 0 then
-                  declare
-                     Sum_B : constant String := Next_Reg (Ctx.E, "sbo");
-                  begin
-                     Emit_Inst (Ctx.E, Sum_B & " = add.i64 " & To_String (Arr_Val.Bit_Idx_Reg) & ", " & Off);
-                     Bit_Off := To_Unbounded_String (Sum_B);
-                  end;
-               end if;
-               Res.Kind           := EK_Slice;
-               Res.Reg            := Arr_Val.Reg;
-               Res.Pir_Type       := To_Unbounded_String ("ptr");
-               Res.Ada_Type       := (if Node_Valid (Rec.Sem_Type) then Rec.Sem_Type else Arr_Type);
-               Res.Align          := 1;
-               Res.NDims          := 1;
-               Res.First_Regs (1) := To_Unbounded_String (Sl_Lo);
-               Res.Last_Regs (1)  := To_Unbounded_String (Sl_Hi);
-               Res.Is_Bit_Packed  := True;
-               Res.Bit_Idx_Reg    := Bit_Off;
-               return Res;
-            end;
-         end if;
+            Emit_Inst (Ctx.E, Off_Raw & " = sub.i64 " & Sl_Lo & ", " & To_String (Pfx_Lo));
+            Emit_Inst (Ctx.E, Off & " = select.i64 " & Non_Null & ", " & Off_Raw & ", 0");
 
-         Sl_Ptr := To_Unbounded_String (Emit_Arr_Elem_Ptr (Ctx, Arr_TI, Elem_TI, To_String (Arr_Val.Reg), Off));
+            if Arr_TI.Is_Bit_Packed then
+               -- Bit-packed Boolean array slice: preserve base buffer ptr & track exact bit offset!
+               declare
+                  Bit_Off : Unbounded_String := To_Unbounded_String (Off);
+               begin
+                  if Arr_Val.Is_Bit_Packed and then Length (Arr_Val.Bit_Idx_Reg) > 0 then
+                     declare
+                        Sum_B : constant String := Next_Reg (Ctx.E, "sbo");
+                     begin
+                        Emit_Inst (Ctx.E, Sum_B & " = add.i64 " & To_String (Arr_Val.Bit_Idx_Reg) & ", " & Off);
+                        Bit_Off := To_Unbounded_String (Sum_B);
+                     end;
+                  end if;
+                  Res.Kind           := EK_Slice;
+                  Res.Reg            := Arr_Val.Reg;
+                  Res.Pir_Type       := To_Unbounded_String ("ptr");
+                  if Node_Valid (Rec.Sem_Type) then
+                     Res.Ada_Type := Rec.Sem_Type;
+                  else
+                     Res.Ada_Type := Arr_Type;
+                  end if;
+                  Res.Align          := 1;
+                  Res.NDims          := 1;
+                  Res.First_Regs (1) := To_Unbounded_String (Sl_Lo);
+                  Res.Last_Regs (1)  := To_Unbounded_String (Sl_Hi);
+                  Res.Is_Bit_Packed  := True;
+                  Res.Bit_Idx_Reg    := Bit_Off;
+                  return Res;
+               end;
+            end if;
 
-         Res.Kind           := EK_Slice;
-         Res.Reg            := Sl_Ptr;
-         Res.Pir_Type       := To_Unbounded_String ("ptr");
-         Res.Ada_Type       := (if Node_Valid (Rec.Sem_Type) then Rec.Sem_Type else Arr_Type);
-         Res.Align          := Safe_Align (Elem_TI.Align);
-         Res.NDims          := 1;
-         Res.First_Regs (1) := To_Unbounded_String (Sl_Lo);
-         Res.Last_Regs (1)  := To_Unbounded_String (Sl_Hi);
-         return Res;
+            Sl_Ptr := To_Unbounded_String (Emit_Arr_Elem_Ptr (Ctx, Arr_TI, Elem_TI, To_String (Arr_Val.Reg), Off));
+
+            Res.Kind           := EK_Slice;
+            Res.Reg            := Sl_Ptr;
+            Res.Pir_Type       := To_Unbounded_String ("ptr");
+            if Node_Valid (Rec.Sem_Type) then
+               Res.Ada_Type := Rec.Sem_Type;
+            else
+               Res.Ada_Type := Arr_Type;
+            end if;
+            Res.Align          := Safe_Align (Elem_TI.Align);
+            Res.NDims          := 1;
+            Res.First_Regs (1) := To_Unbounded_String (Sl_Lo);
+            Res.Last_Regs (1)  := To_Unbounded_String (Sl_Hi);
+            return Res;
+         end;
       end;
    end Emit_Slice;
 
@@ -1156,31 +1218,32 @@ package body A95_CG_Expr.Arrays is
    -- =========================================================================
 
    function Emit_String_Literal
-     (Ctx         : in out Context;
+     (Ctx         : Context;
       Node        : Node_Id;
       Target_Type : Node_Id) return Expr_Val
    is
       Rec      : constant Node_Rec := Get_Node (Node);
       Text     : constant String   := Decode_Ada_String_Lit (Name_Text (Rec.Name));
       Len      : constant Natural  := Text'Length;
-      Arr_T    : constant Node_Id  :=
-        (if Node_Valid (Target_Type) then Target_Type
-         elsif Node_Valid (Rec.Sem_Type) then Rec.Sem_Type
-         else Ctx.Sem.Std.String_Decl);
-      Arr_TI   : constant Type_Info := Get_Type_Info (Ctx, Arr_T);
-      Elem_T   : constant Node_Id   :=
-        (if Node_Valid (Arr_TI.Elem_Type)
-            and then Get_Node (Arr_TI.Elem_Type).Elem_Kind = A_Definition
-            and then Get_Node (Arr_TI.Elem_Type).Def_Kind = A_Subtype_Indication
-            and then Node_Valid (Get_Node (Arr_TI.Elem_Type).C2)
-         then Arr_TI.Elem_Type
-         elsif Node_Valid (Arr_T) then Array_Component_Type (Arr_T)
-         else Ctx.Sem.Std.Character_Decl);
-      Elem_TI  : constant Type_Info := Get_Type_Info (Ctx, Elem_T);
-      Elem_Sz  : constant Natural   := Elem_Storage_Size (Elem_TI);
-      Sym_Id   : constant Natural   := Next_Sym_Id (Ctx.E);
-      Sym_Name : constant String    := "@__ada_str_" & Img (Sym_Id);
-      Ptr_Reg  : constant String    := Next_Reg (Ctx.E, "strp");
+      Arr_T    : Node_Id;
+      Arr_TI   : Type_Info;
+      Elem_T   : Node_Id;
+      Elem_TI  : Type_Info;
+      Elem_Sz  : Natural;
+      Sym_Id   : constant Natural  := Next_Sym_Id (Ctx.E);
+      Sym_Name : constant String   := "@__ada_str_" & Img (Sym_Id);
+      Ptr_Reg  : constant String   := Next_Reg (Ctx.E, "strp");
+      First_64_U : Unbounded_String;
+      Last_64  : constant String   := Next_Reg (Ctx.E, "slast");
+      Res      : Expr_Val;
+      Is_Slice_Assign_RHS : constant Boolean :=
+        Node_Valid (Rec.Parent)
+        and then Get_Node (Rec.Parent).Elem_Kind = A_Statement
+        and then Asis."=" (Get_Node (Rec.Parent).Stmt_Kind, Asis.An_Assignment_Statement)
+        and then Get_Node (Rec.Parent).C2 = Node
+        and then Node_Valid (Get_Node (Rec.Parent).C1)
+        and then Get_Node (Get_Node (Rec.Parent).C1).Expr_Kind = A_Slice;
+
       function Compute_Str_First_I64 return String is
       begin
          -- RM 4.2(9) & 4.3.3(24): For a constrained array subtype (including dynamic ones
@@ -1188,7 +1251,7 @@ package body A95_CG_Expr.Arrays is
          -- the lower bound is the subtype's actual First bound, NOT Integer'First!
          if Node_Valid (Arr_T) and then Arr_TI.Kind = TK_Constrained_Array and then Arr_TI.NDims >= 1 then
             declare
-               Dummy : Expr_Val;
+               Dummy  : Expr_Val;
                Lo, Hi : Unbounded_String;
             begin
                Dummy.Ada_Type := Arr_T;
@@ -1201,18 +1264,32 @@ package body A95_CG_Expr.Arrays is
          end if;
          return Emit_Index_Subtype_First_I64 (Ctx, Arr_T, 1);
       end Compute_Str_First_I64;
-
-      First_64 : constant String    := Compute_Str_First_I64;
-      Last_64  : constant String    := Next_Reg (Ctx.E, "slast");
-      Res      : Expr_Val;
-      Is_Slice_Assign_RHS : constant Boolean :=
-        Node_Valid (Rec.Parent)
-        and then Get_Node (Rec.Parent).Elem_Kind = A_Statement
-        and then Asis."=" (Get_Node (Rec.Parent).Stmt_Kind, Asis.An_Assignment_Statement)
-        and then Get_Node (Rec.Parent).C2 = Node
-        and then Node_Valid (Get_Node (Rec.Parent).C1)
-        and then Get_Node (Get_Node (Rec.Parent).C1).Expr_Kind = A_Slice;
    begin
+      if Node_Valid (Target_Type) then
+         Arr_T := Target_Type;
+      elsif Node_Valid (Rec.Sem_Type) then
+         Arr_T := Rec.Sem_Type;
+      else
+         Arr_T := Ctx.Sem.Std.String_Decl;
+      end if;
+      Arr_TI := Get_Type_Info (Ctx, Arr_T);
+      if Node_Valid (Arr_TI.Elem_Type)
+        and then Get_Node (Arr_TI.Elem_Type).Elem_Kind = A_Definition
+        and then Get_Node (Arr_TI.Elem_Type).Def_Kind = A_Subtype_Indication
+        and then Node_Valid (Get_Node (Arr_TI.Elem_Type).C2)
+      then
+         Elem_T := Arr_TI.Elem_Type;
+      elsif Node_Valid (Arr_T) then
+         Elem_T := Array_Component_Type (Arr_T);
+      else
+         Elem_T := Ctx.Sem.Std.Character_Decl;
+      end if;
+      Elem_TI    := Get_Type_Info (Ctx, Elem_T);
+      Elem_Sz    := Elem_Storage_Size (Elem_TI);
+      First_64_U := To_Unbounded_String (Compute_Str_First_I64);
+      declare
+         First_64 : constant String := To_String (First_64_U);
+      begin
       if Elem_Sz <= 1 and then not Elem_TI.Has_Enum_Rep and then
         (not Node_Valid (Elem_T)
          or else Root_Type_Decl (Base_Type_Decl (Elem_T)) = Ctx.Sem.Std.Character_Decl)
@@ -1255,7 +1332,7 @@ package body A95_CG_Expr.Arrays is
                begin
                   if Ctx.Sem /= null and then Has_Sem (Elem_T) then
                      declare
-                        SI : constant Sem_Info_Rec := Get_Sem (Ctx.Sem.all, Elem_T);
+                        SI : constant Sem_Info_Rec := Get_Sem (Ctx.Sem, Elem_T);
                      begin
                         if SI.Has_Static_Lo and then SI.Has_Static_Hi
                           and then SI.Static_Lo.Kind = A95_Univ.SV_Enum
@@ -1278,11 +1355,13 @@ package body A95_CG_Expr.Arrays is
                      begin
                         for I in Text'Range loop
                            declare
-                              Pos : constant Integer_64 :=
-                                (if Is_Std_Char
-                                 then Integer_64 (Character'Pos (Text (I)))
-                                 else Lookup_Char_Enum_Pos (Ctx, Elem_T, Text (I)));
+                              Pos : Integer_64;
                            begin
+                              if Is_Std_Char then
+                                 Pos := Integer_64 (Character'Pos (Text (I)));
+                              else
+                                 Pos := Lookup_Char_Enum_Pos (Ctx, Elem_T, Text (I));
+                              end if;
                               if Pos < Lo_Pos or else Pos > Hi_Pos then
                                  Out_Of_Rng := True;
                                  exit;
@@ -1342,29 +1421,37 @@ package body A95_CG_Expr.Arrays is
                      Emit_Check_Fail_If (Ctx, Bad_Null, Constraint_Error_Tag (Ctx));
                   elsif Is_Enumeration (Idx_T) then
                      declare
-                        Base_Min : constant String :=
-                          (if Idx_TI.Has_Enum_Rep
-                           then Emit_Enum_Pos_To_Rep (Ctx, Emit_Int_Const (Ctx, 0, "i64", "sb0"), "i64", Idx_T)
-                           else Emit_Int_Const (Ctx, 0, "i64", "sb0"));
-                        BM64 : constant String :=
-                          Emit_Widen_To_I64 (Ctx, Base_Min,
-                            (if Idx_TI.Has_Enum_Rep then To_String (Idx_TI.Pir_Type) else "i64"),
-                            Idx_TI.Is_Unsigned);
+                        Base_Min_U : Unbounded_String;
+                        Src_Pir_U  : Unbounded_String := To_Unbounded_String ("i64");
+                        BM64       : Unbounded_String;
                      begin
-                        Emit_Inst (Ctx.E, Bad_Null & " = cmp_le_s.i64 " & First_64 & ", " & BM64);
+                        if Idx_TI.Has_Enum_Rep then
+                           Base_Min_U := To_Unbounded_String
+                             (Emit_Enum_Pos_To_Rep (Ctx, Emit_Int_Const (Ctx, 0, "i64", "sb0"), "i64", Idx_T));
+                           Src_Pir_U  := Idx_TI.Pir_Type;
+                        else
+                           Base_Min_U := To_Unbounded_String (Emit_Int_Const (Ctx, 0, "i64", "sb0"));
+                        end if;
+                        BM64 := To_Unbounded_String
+                          (Emit_Widen_To_I64 (Ctx, To_String (Base_Min_U), To_String (Src_Pir_U), Idx_TI.Is_Unsigned));
+                        Emit_Inst (Ctx.E, Bad_Null & " = cmp_le_s.i64 " & First_64 & ", " & To_String (BM64));
                         Emit_Check_Fail_If (Ctx, Bad_Null, Constraint_Error_Tag (Ctx));
                      end;
                   else
                      declare
                         Bits : constant Natural := Int_Bits_Of_Pir (To_String (Idx_TI.Pir_Type));
-                        MinV : constant Integer_64 :=
-                          (if Bits = 8 then -128
-                           elsif Bits = 16 then -32_768
-                           elsif Bits = 32 then -2_147_483_648
-                           else Integer_64'First);
-                        MinC : constant String := Emit_Int_Const (Ctx, MinV, "i64", "sbm");
+                        MinV : Integer_64 := Integer_64'First;
+                        MinC : Unbounded_String;
                      begin
-                        Emit_Inst (Ctx.E, Bad_Null & " = cmp_le_s.i64 " & First_64 & ", " & MinC);
+                        if Bits = 8 then
+                           MinV := -128;
+                        elsif Bits = 16 then
+                           MinV := -32_768;
+                        elsif Bits = 32 then
+                           MinV := -2_147_483_648;
+                        end if;
+                        MinC := To_Unbounded_String (Emit_Int_Const (Ctx, MinV, "i64", "sbm"));
+                        Emit_Inst (Ctx.E, Bad_Null & " = cmp_le_s.i64 " & First_64 & ", " & To_String (MinC));
                         Emit_Check_Fail_If (Ctx, Bad_Null, Constraint_Error_Tag (Ctx));
                      end;
                   end if;
@@ -1459,6 +1546,7 @@ package body A95_CG_Expr.Arrays is
       Res.First_Regs (1) := To_Unbounded_String (First_64);
       Res.Last_Regs (1)  := To_Unbounded_String (Last_64);
       return Res;
+      end;
    end Emit_String_Literal;
 
    -- =========================================================================
@@ -1466,35 +1554,18 @@ package body A95_CG_Expr.Arrays is
    -- =========================================================================
 
    function Emit_Array_Aggregate
-     (Ctx         : in out Context;
+     (Ctx         : Context;
       Node        : Node_Id;
       Target_Type : Node_Id) return Expr_Val
    is
       Rec      : constant Node_Rec := Get_Node (Node);
-      Eff_Type : constant Node_Id  :=
-        (if Node_Valid (Target_Type)
-            and then (Is_Array (Target_Type)
-                      or else (Get_Node (Target_Type).Elem_Kind = A_Definition
-                               and then Get_Node (Target_Type).Def_Kind = A_Subtype_Indication))
-         then Target_Type
-         elsif Node_Valid (Rec.Sem_Type) then Rec.Sem_Type
-         else Target_Type);
-      Arr_TI   : constant Type_Info := Get_Type_Info (Ctx, Eff_Type);
-      ND       : constant Positive  :=
-        (if Arr_TI.NDims > 0 then Arr_TI.NDims
-         elsif Node_Valid (Eff_Type) and then Array_Dimensions (Eff_Type) > 0 then Array_Dimensions (Eff_Type)
-         else 1);
-      Elem_T   : constant Node_Id   :=
-        (if Node_Valid (Arr_TI.Elem_Type)
-            and then Get_Node (Arr_TI.Elem_Type).Elem_Kind = A_Definition
-            and then Get_Node (Arr_TI.Elem_Type).Def_Kind = A_Subtype_Indication
-            and then Node_Valid (Get_Node (Arr_TI.Elem_Type).C2)
-         then Arr_TI.Elem_Type
-         else Array_Component_Type (Eff_Type));
-      Elem_TI  : constant Type_Info := Get_Type_Info (Ctx, Elem_T);
-      Elem_Sz  : constant Natural   :=
-        (if Arr_TI.Comp_Stride > 0 then Arr_TI.Comp_Stride else Elem_Storage_Size (Elem_TI));
-      Elem_Al  : constant Positive  := Safe_Align (Elem_Storage_Align (Elem_TI));
+      Eff_Type : Node_Id;
+      Arr_TI   : Type_Info;
+      ND       : Positive := 1;
+      Elem_T   : Node_Id;
+      Elem_TI  : Type_Info;
+      Elem_Sz  : Natural := 1;
+      Elem_Al  : Positive := 1;
       Firsts   : Str_Array;
       Lasts    : Str_Array;
       Strides  : Str_Array;
@@ -1537,7 +1608,7 @@ package body A95_CG_Expr.Arrays is
          Assocs : constant List_Slice := AR.L1;
          Idx_T  : constant Node_Id    := Array_Index_Type (Eff_Type, Dim);
       begin
-         if AR.Expr_Kind not in A_Positional_Array_Aggregate | A_Named_Array_Aggregate then
+         if (AR.Expr_Kind /= A_Positional_Array_Aggregate and then AR.Expr_Kind /= A_Named_Array_Aggregate) then
             return;
          end if;
          for I in 1 .. List_Length (Assocs) loop
@@ -1578,7 +1649,7 @@ package body A95_CG_Expr.Arrays is
                   declare
                      VR : constant Node_Rec := Get_Node (As_R.C2);
                   begin
-                     if VR.Expr_Kind in A_Positional_Array_Aggregate | A_Named_Array_Aggregate then
+                     if (VR.Expr_Kind = A_Positional_Array_Aggregate or else VR.Expr_Kind = A_Named_Array_Aggregate) then
                         Pre_Eval_Choices (As_R.C2, Dim + 1);
                      end if;
                   end;
@@ -1593,7 +1664,7 @@ package body A95_CG_Expr.Arrays is
          Has_Ch   : Boolean := False;
          Has_Oth  : Boolean := False;
       begin
-         if AR.Expr_Kind not in A_Positional_Array_Aggregate | A_Named_Array_Aggregate then
+         if (AR.Expr_Kind /= A_Positional_Array_Aggregate and then AR.Expr_Kind /= A_Named_Array_Aggregate) then
             return False;
          end if;
          for I in 1 .. List_Length (Assocs) loop
@@ -1617,7 +1688,7 @@ package body A95_CG_Expr.Arrays is
          Assocs   : constant List_Slice := AR.L1;
          Num_Pos  : Natural := 0;
       begin
-         if AR.Expr_Kind not in A_Positional_Array_Aggregate | A_Named_Array_Aggregate then
+         if (AR.Expr_Kind /= A_Positional_Array_Aggregate and then AR.Expr_Kind /= A_Named_Array_Aggregate) then
             return 0;
          end if;
          for I in 1 .. List_Length (Assocs) loop
@@ -1710,17 +1781,19 @@ package body A95_CG_Expr.Arrays is
 
          if Num_Pos > 0 and then not Has_Ch and then not Has_Oth then
             declare
-               Idx_Base_Arr : constant Node_Id :=
-                 (if not Node_Valid (Target_Type)
-                     and then Node_Valid (Eff_Type)
-                     and then Get_Type_Info (Ctx, Root_Type_Decl (Eff_Type)).Kind = TK_Unconstrained_Array
-                  then Root_Type_Decl (Eff_Type)
-                  else Eff_Type);
-               F64 : constant String := Emit_Index_Subtype_First_I64 (Ctx, Idx_Base_Arr, Dim);
-               L64 : constant String := Next_Reg (Ctx.E, "aghi");
+               Idx_Base_Arr : Node_Id := Eff_Type;
+               F64          : Unbounded_String;
+               L64          : constant String := Next_Reg (Ctx.E, "aghi");
             begin
-               Emit_Inst (Ctx.E, L64 & " = add.i64 " & F64 & ", " & Img (Long_Long_Integer (Num_Pos) - 1));
-               Lo_64 := To_Unbounded_String (F64);
+               if not Node_Valid (Target_Type)
+                 and then Node_Valid (Eff_Type)
+                 and then Get_Type_Info (Ctx, Root_Type_Decl (Eff_Type)).Kind = TK_Unconstrained_Array
+               then
+                  Idx_Base_Arr := Root_Type_Decl (Eff_Type);
+               end if;
+               F64 := To_Unbounded_String (Emit_Index_Subtype_First_I64 (Ctx, Idx_Base_Arr, Dim));
+               Emit_Inst (Ctx.E, L64 & " = add.i64 " & To_String (F64) & ", " & Img (Long_Long_Integer (Num_Pos) - 1));
+               Lo_64 := F64;
                Hi_64 := To_Unbounded_String (L64);
             end;
          elsif Got_Min and then not Has_Oth then
@@ -2008,7 +2081,7 @@ package body A95_CG_Expr.Arrays is
          VR : constant Node_Rec := Get_Node (Val_Node);
       begin
          if Dim < ND then
-            if VR.Expr_Kind in A_Positional_Array_Aggregate | A_Named_Array_Aggregate then
+            if (VR.Expr_Kind = A_Positional_Array_Aggregate or else VR.Expr_Kind = A_Named_Array_Aggregate) then
                -- RM 4.3.3(27): Sub-aggregate bounds must match the inner dimension's bounds!
                if Ctx.Enable_Checks then
                   declare
@@ -2082,11 +2155,13 @@ package body A95_CG_Expr.Arrays is
             begin
                if Arr_TI.Is_Bit_Packed then
                   declare
-                     Bit_I8 : constant String :=
-                       (if To_String (V.Pir_Type) = "i8" then To_String (V.Reg)
-                        else Emit_Int_Convert (Ctx, To_String (V.Reg), To_String (V.Pir_Type), "i8", True));
+                     Bit_I8 : Unbounded_String := V.Reg;
                   begin
-                     Emit_Write_Bit (Ctx, To_String (Base_Ptr), Lin_Off, Bit_I8);
+                     if To_String (V.Pir_Type) /= "i8" then
+                        Bit_I8 := To_Unbounded_String
+                          (Emit_Int_Convert (Ctx, To_String (V.Reg), To_String (V.Pir_Type), "i8", True));
+                     end if;
+                     Emit_Write_Bit (Ctx, To_String (Base_Ptr), Lin_Off, To_String (Bit_I8));
                   end;
                else
                   declare
@@ -2105,6 +2180,42 @@ package body A95_CG_Expr.Arrays is
 
       Res : Expr_Val;
    begin
+      if Node_Valid (Target_Type)
+        and then (Is_Array (Target_Type)
+                  or else (Get_Node (Target_Type).Elem_Kind = A_Definition
+                           and then Get_Node (Target_Type).Def_Kind = A_Subtype_Indication))
+      then
+         Eff_Type := Target_Type;
+      elsif Node_Valid (Rec.Sem_Type) then
+         Eff_Type := Rec.Sem_Type;
+      else
+         Eff_Type := Target_Type;
+      end if;
+      Arr_TI := Get_Type_Info (Ctx, Eff_Type);
+      if Arr_TI.NDims > 0 then
+         ND := Arr_TI.NDims;
+      elsif Node_Valid (Eff_Type) and then Array_Dimensions (Eff_Type) > 0 then
+         ND := Array_Dimensions (Eff_Type);
+      else
+         ND := 1;
+      end if;
+      if Node_Valid (Arr_TI.Elem_Type)
+        and then Get_Node (Arr_TI.Elem_Type).Elem_Kind = A_Definition
+        and then Get_Node (Arr_TI.Elem_Type).Def_Kind = A_Subtype_Indication
+        and then Node_Valid (Get_Node (Arr_TI.Elem_Type).C2)
+      then
+         Elem_T := Arr_TI.Elem_Type;
+      else
+         Elem_T := Array_Component_Type (Eff_Type);
+      end if;
+      Elem_TI := Get_Type_Info (Ctx, Elem_T);
+      if Arr_TI.Comp_Stride > 0 then
+         Elem_Sz := Arr_TI.Comp_Stride;
+      else
+         Elem_Sz := Elem_Storage_Size (Elem_TI);
+      end if;
+      Elem_Al := Safe_Align (Elem_Storage_Align (Elem_TI));
+
       -- Step 0: Pre-evaluate all choices once across all dimensions before any values (RM 4.3.3)
       Pre_Eval_Choices (Node, 1);
 
@@ -2114,10 +2225,12 @@ package body A95_CG_Expr.Arrays is
       begin
          for D in 1 .. ND loop
             declare
-               Pos_Cnt : constant Natural :=
-                 (if Node_Valid (Cur_Agg) then Agg_Positional_Count_No_Others (Cur_Agg) else 0);
+               Pos_Cnt      : Natural := 0;
                Pos_Mismatch : Boolean := False;
             begin
+               if Node_Valid (Cur_Agg) then
+                  Pos_Cnt := Agg_Positional_Count_No_Others (Cur_Agg);
+               end if;
                if Pos_Cnt > 0 and then Arr_TI.Kind = TK_Constrained_Array and then D <= Arr_TI.NDims then
                   if not Node_Valid (Target_Type) then
                      -- RM 4.3.3(10, 24): No applicable index constraint (e.g. operand of =, /=, in):
@@ -2125,11 +2238,11 @@ package body A95_CG_Expr.Arrays is
                      Pos_Mismatch := True;
                   elsif Arr_TI.Dims (D).Is_Static then
                      declare
-                        Tgt_Len : constant Integer_64 :=
-                          (if Arr_TI.Dims (D).Last >= Arr_TI.Dims (D).First
-                           then Arr_TI.Dims (D).Last - Arr_TI.Dims (D).First + 1
-                           else 0);
+                        Tgt_Len : Integer_64 := 0;
                      begin
+                        if Arr_TI.Dims (D).Last >= Arr_TI.Dims (D).First then
+                           Tgt_Len := Arr_TI.Dims (D).Last - Arr_TI.Dims (D).First + 1;
+                        end if;
                         Pos_Mismatch := (Integer_64 (Pos_Cnt) /= Tgt_Len);
                      end;
                   end if;
@@ -2189,7 +2302,7 @@ package body A95_CG_Expr.Arrays is
                declare
                   CAR : constant Node_Rec := Get_Node (Cur_Agg);
                begin
-                  if CAR.Expr_Kind in A_Positional_Array_Aggregate | A_Named_Array_Aggregate
+                  if (CAR.Expr_Kind = A_Positional_Array_Aggregate or else CAR.Expr_Kind = A_Named_Array_Aggregate)
                     and then List_Length (CAR.L1) > 0
                   then
                      Cur_Agg := Get_Node (List_Item (CAR.L1, 1)).C2;
@@ -2206,9 +2319,12 @@ package body A95_CG_Expr.Arrays is
       -- the index subtype of the base array type!
       if Ctx.Enable_Checks and then Node_Valid (Eff_Type) then
          declare
-            Root_A : constant Node_Id := Full_Type_Decl (Root_Type_Decl (Eff_Type));
-            Idx_Src : constant Node_Id := (if Node_Valid (Root_A) then Root_A else Eff_Type);
+            Root_A  : constant Node_Id := Full_Type_Decl (Root_Type_Decl (Eff_Type));
+            Idx_Src : Node_Id := Eff_Type;
          begin
+            if Node_Valid (Root_A) then
+               Idx_Src := Root_A;
+            end if;
             for D in 1 .. ND loop
                declare
                   Idx_T : constant Node_Id := Array_Index_Type (Idx_Src, D);
@@ -2234,7 +2350,7 @@ package body A95_CG_Expr.Arrays is
                               Use_Uns := ITI.Is_Unsigned and then Int_Bits_Of_Pir (To_String (ITI.Pir_Type)) = 64;
                            end if;
                            declare
-                              Sfx    : constant String := (if Use_Uns then "_u.i64 " else "_s.i64 ");
+                              Sfx    : constant String := A95_Containers.Sel_Str (Use_Uns, "_u.i64 ", "_s.i64 ");
                               NonNul : constant String := Next_Reg (Ctx.E, "adnn");
                               LoBad  : constant String := Next_Reg (Ctx.E, "adlb");
                               HiBad  : constant String := Next_Reg (Ctx.E, "adhb");
@@ -2299,10 +2415,13 @@ package body A95_CG_Expr.Arrays is
          end;
       else
          declare
-            Al       : constant Positive := (if Arr_TI.Is_Bit_Packed then 1 else Elem_Al);
-            Alloc_Sz : constant String   := Next_Reg (Ctx.E, "aasz");
+            Al       : Positive := Elem_Al;
+            Alloc_Sz : constant String := Next_Reg (Ctx.E, "aasz");
             SS_Ptr   : Unbounded_String;
          begin
+            if Arr_TI.Is_Bit_Packed then
+               Al := 1;
+            end if;
             Emit_Inst (Ctx.E, Alloc_Sz & " = max_s.i64 " & To_String (Tot_B) & ", 1");
             Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", Alloc_Sz & ", " & Img (Al), "ptr", SS_Ptr);
             Base_Ptr := SS_Ptr;
@@ -2328,7 +2447,11 @@ package body A95_CG_Expr.Arrays is
       Res.Reg        := Base_Ptr;
       Res.Pir_Type   := To_Unbounded_String ("ptr");
       Res.Ada_Type   := Eff_Type;
-      Res.Align      := (if Arr_TI.Is_Bit_Packed then 1 else Elem_Al);
+      if Arr_TI.Is_Bit_Packed then
+         Res.Align := 1;
+      else
+         Res.Align := Elem_Al;
+      end if;
       Res.NDims      := ND;
       Res.First_Regs := Firsts;
       Res.Last_Regs  := Lasts;
@@ -2340,29 +2463,19 @@ package body A95_CG_Expr.Arrays is
    -- =========================================================================
 
    function Emit_Array_Concat
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       Left     : Node_Id;
       Right    : Node_Id;
       Res_Type : Node_Id) return Expr_Val
    is
-      L_Type : constant Node_Id := Get_Node (Left).Sem_Type;
-      R_Type : constant Node_Id := Get_Node (Right).Sem_Type;
-      Eff_T  : constant Node_Id :=
-        (if Node_Valid (Res_Type) and then Is_Array (Res_Type) then Res_Type
-         elsif Node_Valid (L_Type) and then Is_Array (L_Type) then L_Type
-         elsif Node_Valid (R_Type) and then Is_Array (R_Type) then R_Type
-         else Res_Type);
-      Res_TI  : constant Type_Info := Get_Type_Info (Ctx, Eff_T);
-      Elem_T  : constant Node_Id   :=
-        (if Node_Valid (Res_TI.Elem_Type)
-            and then Get_Node (Res_TI.Elem_Type).Elem_Kind = A_Definition
-            and then Get_Node (Res_TI.Elem_Type).Def_Kind = A_Subtype_Indication
-            and then Node_Valid (Get_Node (Res_TI.Elem_Type).C2)
-         then Res_TI.Elem_Type
-         else Array_Component_Type (Eff_T));
-      Elem_TI : constant Type_Info := Get_Type_Info (Ctx, Elem_T);
-      Elem_Sz : constant Natural   := Elem_Storage_Size (Elem_TI);
-      Elem_Al : constant Positive  := Safe_Align (Elem_Storage_Align (Elem_TI));
+      L_Type  : constant Node_Id := Get_Node (Left).Sem_Type;
+      R_Type  : constant Node_Id := Get_Node (Right).Sem_Type;
+      Eff_T   : Node_Id;
+      Res_TI  : Type_Info;
+      Elem_T  : Node_Id;
+      Elem_TI : Type_Info;
+      Elem_Sz : Natural;
+      Elem_Al : Positive;
 
       function Operand_Is_Array (Op_T : Node_Id) return Boolean is
       begin
@@ -2375,23 +2488,15 @@ package body A95_CG_Expr.Arrays is
          return Full_Type_Decl (Base_Type_Decl (Op_T)) = Full_Type_Decl (Base_Type_Decl (Eff_T));
       end Operand_Is_Array;
 
-      -- Determine the unconstrained base array type (for derived constrained subtypes like
-      -- `type T is new Parent (5 .. 7);`, T'Base is unconstrained with Parent's index subtype!).
-      Raw_Base_T : constant Node_Id := Full_Type_Decl (Base_Type_Decl (Eff_T));
-      Root_Arr_T : constant Node_Id := Full_Type_Decl (Root_Type_Decl (Eff_T));
-      Op_Base_T  : constant Node_Id :=
-        (if Node_Valid (Root_Arr_T)
-           and then Get_Type_Info (Ctx, Root_Arr_T).Kind = TK_Unconstrained_Array
-         then Root_Arr_T
-         elsif Node_Valid (Raw_Base_T) then Raw_Base_T
-         else Eff_T);
-
-      L_Is_Arr : constant Boolean := Operand_Is_Array (L_Type);
-      R_Is_Arr : constant Boolean := Operand_Is_Array (R_Type);
-      LV       : constant Expr_Val :=
-        Emit_Expr (Ctx, Left, (if L_Is_Arr then Op_Base_T else Elem_T));
-      RV       : constant Expr_Val :=
-        Emit_Expr (Ctx, Right, (if R_Is_Arr then Op_Base_T else Elem_T));
+      Raw_Base_T : Node_Id;
+      Root_Arr_T : Node_Id;
+      Op_Base_T  : Node_Id;
+      L_Is_Arr   : Boolean;
+      R_Is_Arr   : Boolean;
+      L_Hint     : Node_Id;
+      R_Hint     : Node_Id;
+      LV         : Expr_Val;
+      RV         : Expr_Val;
 
       L_Lo, L_Hi : Unbounded_String;
       R_Lo, R_Hi : Unbounded_String;
@@ -2408,6 +2513,58 @@ package body A95_CG_Expr.Arrays is
       Sum_FL     : constant String := Next_Reg (Ctx.E, "cfl");
       Res        : Expr_Val;
    begin
+      if Node_Valid (Res_Type) and then Is_Array (Res_Type) then
+         Eff_T := Res_Type;
+      elsif Node_Valid (L_Type) and then Is_Array (L_Type) then
+         Eff_T := L_Type;
+      elsif Node_Valid (R_Type) and then Is_Array (R_Type) then
+         Eff_T := R_Type;
+      else
+         Eff_T := Res_Type;
+      end if;
+      Res_TI := Get_Type_Info (Ctx, Eff_T);
+      if Node_Valid (Res_TI.Elem_Type)
+        and then Get_Node (Res_TI.Elem_Type).Elem_Kind = A_Definition
+        and then Get_Node (Res_TI.Elem_Type).Def_Kind = A_Subtype_Indication
+        and then Node_Valid (Get_Node (Res_TI.Elem_Type).C2)
+      then
+         Elem_T := Res_TI.Elem_Type;
+      else
+         Elem_T := Array_Component_Type (Eff_T);
+      end if;
+      Elem_TI := Get_Type_Info (Ctx, Elem_T);
+      Elem_Sz := Elem_Storage_Size (Elem_TI);
+      Elem_Al := Safe_Align (Elem_Storage_Align (Elem_TI));
+
+      -- Determine the unconstrained base array type (for derived constrained subtypes like
+      -- `type T is new Parent (5 .. 7);`, T'Base is unconstrained with Parent's index subtype!).
+      Raw_Base_T := Full_Type_Decl (Base_Type_Decl (Eff_T));
+      Root_Arr_T := Full_Type_Decl (Root_Type_Decl (Eff_T));
+      if Node_Valid (Root_Arr_T)
+        and then Get_Type_Info (Ctx, Root_Arr_T).Kind = TK_Unconstrained_Array
+      then
+         Op_Base_T := Root_Arr_T;
+      elsif Node_Valid (Raw_Base_T) then
+         Op_Base_T := Raw_Base_T;
+      else
+         Op_Base_T := Eff_T;
+      end if;
+
+      L_Is_Arr := Operand_Is_Array (L_Type);
+      R_Is_Arr := Operand_Is_Array (R_Type);
+      if L_Is_Arr then
+         L_Hint := Op_Base_T;
+      else
+         L_Hint := Elem_T;
+      end if;
+      if R_Is_Arr then
+         R_Hint := Op_Base_T;
+      else
+         R_Hint := Elem_T;
+      end if;
+      LV := Emit_Expr (Ctx, Left, L_Hint);
+      RV := Emit_Expr (Ctx, Right, R_Hint);
+
       if L_Is_Arr then
          Get_Array_Dim_Bounds (Ctx, LV, 1, L_Lo, L_Hi);
          L_Len := To_Unbounded_String
@@ -2434,16 +2591,22 @@ package body A95_CG_Expr.Arrays is
               Node_Valid (Op_Base_T)
               and then Get_Type_Info (Ctx, Op_Base_T).Kind = TK_Constrained_Array;
             L_Non_Empty : constant String := Next_Reg (Ctx.E, "clne");
-            Non_Emp_Lo  : constant String :=
-              (if Op_Base_Con
-               then Emit_Index_Subtype_First_I64 (Ctx, Op_Base_T, 1)
-               else To_String (L_Lo));
-            Fallback_Lo : constant String :=
-              (if R_Is_Arr then To_String (R_Lo) else Emit_Index_Subtype_First_I64 (Ctx, Op_Base_T, 1));
+            Non_Emp_Lo  : Unbounded_String;
+            Fallback_Lo : Unbounded_String;
             F_Reg       : constant String := Next_Reg (Ctx.E, "cfst");
          begin
+            if Op_Base_Con then
+               Non_Emp_Lo := To_Unbounded_String (Emit_Index_Subtype_First_I64 (Ctx, Op_Base_T, 1));
+            else
+               Non_Emp_Lo := L_Lo;
+            end if;
+            if R_Is_Arr then
+               Fallback_Lo := R_Lo;
+            else
+               Fallback_Lo := To_Unbounded_String (Emit_Index_Subtype_First_I64 (Ctx, Op_Base_T, 1));
+            end if;
             Emit_Inst (Ctx.E, L_Non_Empty & " = cmp_gt_s.i64 " & To_String (L_Len) & ", 0");
-            Emit_Inst (Ctx.E, F_Reg & " = select.i64 " & L_Non_Empty & ", " & Non_Emp_Lo & ", " & Fallback_Lo);
+            Emit_Inst (Ctx.E, F_Reg & " = select.i64 " & L_Non_Empty & ", " & To_String (Non_Emp_Lo) & ", " & To_String (Fallback_Lo));
             L_Non_Emp := To_Unbounded_String (L_Non_Empty);
             Res_First := To_Unbounded_String (F_Reg);
          end;
@@ -2527,7 +2690,7 @@ package body A95_CG_Expr.Arrays is
                   B1       : constant String := Next_Reg (Ctx.E, "cb1");
                   B2       : constant String := Next_Reg (Ctx.E, "cb2");
                   Fail_C   : constant String := Next_Reg (Ctx.E, "cfl");
-                  Sfx      : constant String := (if Use_Uns then "_u.i64 " else "_s.i64 ");
+                  Sfx      : constant String := A95_Containers.Sel_Str (Use_Uns, "_u.i64 ", "_s.i64 ");
                begin
                   Emit_Inst (Ctx.E, Non_Null & " = cmp_gt_s.i64 " & Tot_Len & ", 0");
                   Emit_Inst (Ctx.E, Lo_Bad   & " = cmp_lt" & Sfx & To_String (Res_First) & ", " & To_String (Idx_Lo));
@@ -2739,24 +2902,15 @@ package body A95_CG_Expr.Arrays is
 
    -- Internal recursive structural equality helper for array Expr_Vals (handles nested arrays!)
    function Emit_Array_Equal_Vals
-     (Ctx : in out Context;
+     (Ctx : Context;
       LV  : Expr_Val;
       RV  : Expr_Val) return String
    is
-      Arr_T    : constant Node_Id   := (if Node_Valid (LV.Ada_Type) then LV.Ada_Type else RV.Ada_Type);
-      Arr_TI   : constant Type_Info := Get_Type_Info (Ctx, Arr_T);
-      ND       : constant Positive  :=
-        (if LV.NDims > 0 then LV.NDims
-         elsif Arr_TI.NDims > 0 then Arr_TI.NDims
-         else 1);
-      Elem_T   : constant Node_Id   :=
-        (if Node_Valid (Arr_TI.Elem_Type)
-            and then Get_Node (Arr_TI.Elem_Type).Elem_Kind = A_Definition
-            and then Get_Node (Arr_TI.Elem_Type).Def_Kind = A_Subtype_Indication
-            and then Node_Valid (Get_Node (Arr_TI.Elem_Type).C2)
-         then Arr_TI.Elem_Type
-         else Array_Component_Type (Arr_T));
-      Elem_TI  : constant Type_Info := Get_Type_Info (Ctx, Elem_T);
+      Arr_T    : Node_Id;
+      Arr_TI   : Type_Info;
+      ND       : Positive := 1;
+      Elem_T   : Node_Id;
+      Elem_TI  : Type_Info;
       Res_Slot : constant String    := Next_Reg (Ctx.E, "aeq_res");
       IV_Slot  : constant String    := Next_Reg (Ctx.E, "aeq_iv");
       Done_Lbl : constant String    := Next_Label (Ctx.E, "aeq_done");
@@ -2768,6 +2922,29 @@ package body A95_CG_Expr.Arrays is
       Tot_E    : Unbounded_String;
       Tot_B    : Unbounded_String;
    begin
+      if Node_Valid (LV.Ada_Type) then
+         Arr_T := LV.Ada_Type;
+      else
+         Arr_T := RV.Ada_Type;
+      end if;
+      Arr_TI := Get_Type_Info (Ctx, Arr_T);
+      if LV.NDims > 0 then
+         ND := LV.NDims;
+      elsif Arr_TI.NDims > 0 then
+         ND := Arr_TI.NDims;
+      else
+         ND := 1;
+      end if;
+      if Node_Valid (Arr_TI.Elem_Type)
+        and then Get_Node (Arr_TI.Elem_Type).Elem_Kind = A_Definition
+        and then Get_Node (Arr_TI.Elem_Type).Def_Kind = A_Subtype_Indication
+        and then Node_Valid (Get_Node (Arr_TI.Elem_Type).C2)
+      then
+         Elem_T := Arr_TI.Elem_Type;
+      else
+         Elem_T := Array_Component_Type (Arr_T);
+      end if;
+      Elem_TI := Get_Type_Info (Ctx, Elem_T);
       Emit_Entry_Alloca (Ctx.E, Res_Slot & " = alloca.ptr 1, align 1");
       Emit_Entry_Alloca (Ctx.E, IV_Slot & " = alloca.ptr 8, align 8");
       Emit_Inst (Ctx.E, "store.i8 1, " & Res_Slot & ", align 1");
@@ -2906,9 +3083,9 @@ package body A95_CG_Expr.Arrays is
                         end if;
                         Elem_Eq := To_Unbounded_String (EqR);
                      end;
-                  elsif Elem_TI.Kind in TK_Record | TK_Class_Wide then
+                  elsif (Elem_TI.Kind = TK_Record or else Elem_TI.Kind = TK_Class_Wide) then
                      Elem_Eq := To_Unbounded_String (A95_CG_Expr.Composite.Emit_Record_Equal (Ctx, P1, P2, Elem_T));
-                  elsif Elem_TI.Kind in TK_Constrained_Array | TK_Unconstrained_Array then
+                  elsif (Elem_TI.Kind = TK_Constrained_Array or else Elem_TI.Kind = TK_Unconstrained_Array) then
                      declare
                         SL, SR : Expr_Val;
                      begin
@@ -2973,7 +3150,7 @@ package body A95_CG_Expr.Arrays is
    end Emit_Array_Equal_Vals;
 
    function Emit_Array_Compare
-     (Ctx   : in out Context;
+     (Ctx   : Context;
       Op    : String;
       Left  : Node_Id;
       Right : Node_Id) return Expr_Val
@@ -3007,10 +3184,10 @@ package body A95_CG_Expr.Arrays is
 
       -- Lexicographical ordering (<, <=, >, >=) on 1D discrete arrays (RM 4.5.2(26))
       declare
-         Arr_T    : constant Node_Id   := (if Node_Valid (LV.Ada_Type) then LV.Ada_Type else RV.Ada_Type);
-         Arr_TI   : constant Type_Info := Get_Type_Info (Ctx, Arr_T);
-         Elem_T   : constant Node_Id   := Array_Component_Type (Arr_T);
-         Elem_TI  : constant Type_Info := Get_Type_Info (Ctx, Elem_T);
+         Arr_T    : Node_Id;
+         Arr_TI   : Type_Info;
+         Elem_T   : Node_Id;
+         Elem_TI  : Type_Info;
          L_Lo, L_Hi : Unbounded_String;
          R_Lo, R_Hi : Unbounded_String;
          Res_Slot : constant String := Next_Reg (Ctx.E, "alx_res");
@@ -3027,106 +3204,131 @@ package body A95_CG_Expr.Arrays is
          Nxt_I    : constant String := Next_Reg (Ctx.E, "alni");
          Out_R    : constant String := Next_Reg (Ctx.E, "alx");
       begin
+         if Node_Valid (LV.Ada_Type) then
+            Arr_T := LV.Ada_Type;
+         else
+            Arr_T := RV.Ada_Type;
+         end if;
+         Arr_TI  := Get_Type_Info (Ctx, Arr_T);
+         Elem_T  := Array_Component_Type (Arr_T);
+         Elem_TI := Get_Type_Info (Ctx, Elem_T);
          Get_Array_Dim_Bounds (Ctx, LV, 1, L_Lo, L_Hi);
          Get_Array_Dim_Bounds (Ctx, RV, 1, R_Lo, R_Hi);
          declare
-            L_Len : constant String :=
+            L_Len     : constant String :=
               Emit_Dim_Len_I64 (Ctx, To_String (L_Lo), To_String (L_Hi), Is_Dim_Unsigned_64 (Ctx, LV.Ada_Type, 1));
-            R_Len : constant String :=
+            R_Len     : constant String :=
               Emit_Dim_Len_I64 (Ctx, To_String (R_Lo), To_String (R_Hi), Is_Dim_Unsigned_64 (Ctx, RV.Ada_Type, 1));
-            Cmp_Op : constant String :=
-              (if Op = "<" or else Op = "<=" then
-                 (if Elem_TI.Is_Unsigned then "cmp_lt_u" else "cmp_lt_s")
-               else
-                 (if Elem_TI.Is_Unsigned then "cmp_gt_u" else "cmp_gt_s"));
-            Len_Op : constant String :=
-              (if Op = "<" then "cmp_lt_s"
-               elsif Op = "<=" then "cmp_le_s"
-               elsif Op = ">" then "cmp_gt_s"
-               else "cmp_ge_s");
-            V1, V2  : Unbounded_String;
-            Elem_Ty : constant String := (if Arr_TI.Is_Bit_Packed then "i8" else To_String (Elem_TI.Pir_Type));
+            Cmp_Op_U  : Unbounded_String;
+            Len_Op_U  : Unbounded_String;
+            Elem_Ty_U : Unbounded_String;
+            V1, V2    : Unbounded_String;
          begin
-            Emit_Entry_Alloca (Ctx.E, Res_Slot & " = alloca.ptr 1, align 1");
-            Emit_Entry_Alloca (Ctx.E, IV_Slot & " = alloca.ptr 8, align 8");
-            Emit_Inst (Ctx.E, Min_Len & " = min_s.i64 " & L_Len & ", " & R_Len);
-            Emit_Inst (Ctx.E, "store.i64 0, " & IV_Slot & ", align 8");
-            Emit_Term (Ctx.E, "jmp " & Hdr_Lbl);
-
-            Emit_Label (Ctx.E, Hdr_Lbl);
-            Emit_Inst (Ctx.E, Cur_I & " = load.i64 " & IV_Slot & ", align 8");
-            Emit_Inst (Ctx.E, Cond & " = cmp_lt_s.i64 " & Cur_I & ", " & Min_Len);
-            Emit_Term (Ctx.E, "br " & Cond & ", " & Bdy_Lbl & ", " & Pfx_Lbl);
-
-            Emit_Label (Ctx.E, Bdy_Lbl);
-            if Arr_TI.Is_Bit_Packed then
-               declare
-                  I1 : Unbounded_String := To_Unbounded_String (Cur_I);
-                  I2 : Unbounded_String := To_Unbounded_String (Cur_I);
-               begin
-                  if LV.Is_Bit_Packed and then Length (LV.Bit_Idx_Reg) > 0 then
-                     declare
-                        T1 : constant String := Next_Reg (Ctx.E, "bi1");
-                     begin
-                        Emit_Inst (Ctx.E, T1 & " = add.i64 " & To_String (LV.Bit_Idx_Reg) & ", " & Cur_I);
-                        I1 := To_Unbounded_String (T1);
-                     end;
-                  end if;
-                  if RV.Is_Bit_Packed and then Length (RV.Bit_Idx_Reg) > 0 then
-                     declare
-                        T2 : constant String := Next_Reg (Ctx.E, "bi2");
-                     begin
-                        Emit_Inst (Ctx.E, T2 & " = add.i64 " & To_String (RV.Bit_Idx_Reg) & ", " & Cur_I);
-                        I2 := To_Unbounded_String (T2);
-                     end;
-                  end if;
-                  V1 := To_Unbounded_String (Emit_Read_Bit (Ctx, To_String (LV.Reg), To_String (I1)));
-                  V2 := To_Unbounded_String (Emit_Read_Bit (Ctx, To_String (RV.Reg), To_String (I2)));
-               end;
+            if Op = "<" or else Op = "<=" then
+               Cmp_Op_U := To_Unbounded_String (A95_Containers.Sel_Str (Elem_TI.Is_Unsigned, "cmp_lt_u", "cmp_lt_s"));
             else
-               declare
-                  P1 : constant String := Emit_Elem_Ptr (Ctx, Elem_TI, To_String (LV.Reg), Cur_I);
-                  P2 : constant String := Emit_Elem_Ptr (Ctx, Elem_TI, To_String (RV.Reg), Cur_I);
-               begin
-                  V1 := To_Unbounded_String (Emit_Load_Scalar_From_Ptr (Ctx, P1, Elem_TI));
-                  V2 := To_Unbounded_String (Emit_Load_Scalar_From_Ptr (Ctx, P2, Elem_TI));
-               end;
+               Cmp_Op_U := To_Unbounded_String (A95_Containers.Sel_Str (Elem_TI.Is_Unsigned, "cmp_gt_u", "cmp_gt_s"));
             end if;
-
+            if Op = "<" then
+               Len_Op_U := To_Unbounded_String ("cmp_lt_s");
+            elsif Op = "<=" then
+               Len_Op_U := To_Unbounded_String ("cmp_le_s");
+            elsif Op = ">" then
+               Len_Op_U := To_Unbounded_String ("cmp_gt_s");
+            else
+               Len_Op_U := To_Unbounded_String ("cmp_ge_s");
+            end if;
+            if Arr_TI.Is_Bit_Packed then
+               Elem_Ty_U := To_Unbounded_String ("i8");
+            else
+               Elem_Ty_U := Elem_TI.Pir_Type;
+            end if;
             declare
-               Eq_E : constant String := Next_Reg (Ctx.E, "aleq");
+               Cmp_Op  : constant String := To_String (Cmp_Op_U);
+               Len_Op  : constant String := To_String (Len_Op_U);
+               Elem_Ty : constant String := To_String (Elem_Ty_U);
             begin
-               Emit_Inst (Ctx.E, Eq_E & " = cmp_eq." & Elem_Ty & " " & To_String (V1) & ", " & To_String (V2));
-               Emit_Term (Ctx.E, "br " & Eq_E & ", " & Nxt_Lbl & ", " & Diff_Lbl);
+               Emit_Entry_Alloca (Ctx.E, Res_Slot & " = alloca.ptr 1, align 1");
+               Emit_Entry_Alloca (Ctx.E, IV_Slot & " = alloca.ptr 8, align 8");
+               Emit_Inst (Ctx.E, Min_Len & " = min_s.i64 " & L_Len & ", " & R_Len);
+               Emit_Inst (Ctx.E, "store.i64 0, " & IV_Slot & ", align 8");
+               Emit_Term (Ctx.E, "jmp " & Hdr_Lbl);
+
+               Emit_Label (Ctx.E, Hdr_Lbl);
+               Emit_Inst (Ctx.E, Cur_I & " = load.i64 " & IV_Slot & ", align 8");
+               Emit_Inst (Ctx.E, Cond & " = cmp_lt_s.i64 " & Cur_I & ", " & Min_Len);
+               Emit_Term (Ctx.E, "br " & Cond & ", " & Bdy_Lbl & ", " & Pfx_Lbl);
+
+               Emit_Label (Ctx.E, Bdy_Lbl);
+               if Arr_TI.Is_Bit_Packed then
+                  declare
+                     I1 : Unbounded_String := To_Unbounded_String (Cur_I);
+                     I2 : Unbounded_String := To_Unbounded_String (Cur_I);
+                  begin
+                     if LV.Is_Bit_Packed and then Length (LV.Bit_Idx_Reg) > 0 then
+                        declare
+                           T1 : constant String := Next_Reg (Ctx.E, "bi1");
+                        begin
+                           Emit_Inst (Ctx.E, T1 & " = add.i64 " & To_String (LV.Bit_Idx_Reg) & ", " & Cur_I);
+                           I1 := To_Unbounded_String (T1);
+                        end;
+                     end if;
+                     if RV.Is_Bit_Packed and then Length (RV.Bit_Idx_Reg) > 0 then
+                        declare
+                           T2 : constant String := Next_Reg (Ctx.E, "bi2");
+                        begin
+                           Emit_Inst (Ctx.E, T2 & " = add.i64 " & To_String (RV.Bit_Idx_Reg) & ", " & Cur_I);
+                           I2 := To_Unbounded_String (T2);
+                        end;
+                     end if;
+                     V1 := To_Unbounded_String (Emit_Read_Bit (Ctx, To_String (LV.Reg), To_String (I1)));
+                     V2 := To_Unbounded_String (Emit_Read_Bit (Ctx, To_String (RV.Reg), To_String (I2)));
+                  end;
+               else
+                  declare
+                     P1 : constant String := Emit_Elem_Ptr (Ctx, Elem_TI, To_String (LV.Reg), Cur_I);
+                     P2 : constant String := Emit_Elem_Ptr (Ctx, Elem_TI, To_String (RV.Reg), Cur_I);
+                  begin
+                     V1 := To_Unbounded_String (Emit_Load_Scalar_From_Ptr (Ctx, P1, Elem_TI));
+                     V2 := To_Unbounded_String (Emit_Load_Scalar_From_Ptr (Ctx, P2, Elem_TI));
+                  end;
+               end if;
+
+               declare
+                  Eq_E : constant String := Next_Reg (Ctx.E, "aleq");
+               begin
+                  Emit_Inst (Ctx.E, Eq_E & " = cmp_eq." & Elem_Ty & " " & To_String (V1) & ", " & To_String (V2));
+                  Emit_Term (Ctx.E, "br " & Eq_E & ", " & Nxt_Lbl & ", " & Diff_Lbl);
+               end;
+
+               Emit_Label (Ctx.E, Diff_Lbl);
+               declare
+                  Ord_R : constant String := Next_Reg (Ctx.E, "alord");
+               begin
+                  Emit_Inst (Ctx.E, Ord_R & " = " & Cmp_Op & "." & Elem_Ty & " " & To_String (V1) & ", " & To_String (V2));
+                  Emit_Inst (Ctx.E, "store.i8 " & Ord_R & ", " & Res_Slot & ", align 1");
+                  Emit_Term (Ctx.E, "jmp " & Done_Lbl);
+               end;
+
+               Emit_Label (Ctx.E, Nxt_Lbl);
+               Emit_Inst (Ctx.E, Nxt_I & " = add.i64 " & Cur_I & ", 1");
+               Emit_Inst (Ctx.E, "store.i64 " & Nxt_I & ", " & IV_Slot & ", align 8");
+               Emit_Term (Ctx.E, "jmp " & Hdr_Lbl);
+
+               Emit_Label (Ctx.E, Pfx_Lbl);
+               declare
+                  Pfx_R : constant String := Next_Reg (Ctx.E, "alpfx");
+               begin
+                  Emit_Inst (Ctx.E, Pfx_R & " = " & Len_Op & ".i64 " & L_Len & ", " & R_Len);
+                  Emit_Inst (Ctx.E, "store.i8 " & Pfx_R & ", " & Res_Slot & ", align 1");
+                  Emit_Term (Ctx.E, "jmp " & Done_Lbl);
+               end;
+
+               Emit_Label (Ctx.E, Done_Lbl);
+               Emit_Inst (Ctx.E, Out_R & " = load.i8 " & Res_Slot & ", align 1");
+               Res.Reg := To_Unbounded_String (Out_R);
+               return Res;
             end;
-
-            Emit_Label (Ctx.E, Diff_Lbl);
-            declare
-               Ord_R : constant String := Next_Reg (Ctx.E, "alord");
-            begin
-               Emit_Inst (Ctx.E, Ord_R & " = " & Cmp_Op & "." & Elem_Ty & " " & To_String (V1) & ", " & To_String (V2));
-               Emit_Inst (Ctx.E, "store.i8 " & Ord_R & ", " & Res_Slot & ", align 1");
-               Emit_Term (Ctx.E, "jmp " & Done_Lbl);
-            end;
-
-            Emit_Label (Ctx.E, Nxt_Lbl);
-            Emit_Inst (Ctx.E, Nxt_I & " = add.i64 " & Cur_I & ", 1");
-            Emit_Inst (Ctx.E, "store.i64 " & Nxt_I & ", " & IV_Slot & ", align 8");
-            Emit_Term (Ctx.E, "jmp " & Hdr_Lbl);
-
-            Emit_Label (Ctx.E, Pfx_Lbl);
-            declare
-               Pfx_R : constant String := Next_Reg (Ctx.E, "alpfx");
-            begin
-               Emit_Inst (Ctx.E, Pfx_R & " = " & Len_Op & ".i64 " & L_Len & ", " & R_Len);
-               Emit_Inst (Ctx.E, "store.i8 " & Pfx_R & ", " & Res_Slot & ", align 1");
-               Emit_Term (Ctx.E, "jmp " & Done_Lbl);
-            end;
-
-            Emit_Label (Ctx.E, Done_Lbl);
-            Emit_Inst (Ctx.E, Out_R & " = load.i8 " & Res_Slot & ", align 1");
-            Res.Reg := To_Unbounded_String (Out_R);
-            return Res;
          end;
       end;
    end Emit_Array_Compare;
@@ -3136,36 +3338,51 @@ package body A95_CG_Expr.Arrays is
    -- =========================================================================
 
    function Emit_Array_Logical
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       Op       : String;
       Left     : Node_Id;
       Right    : Node_Id;
       Res_Type : Node_Id) return Expr_Val
    is
-      Is_Not   : constant Boolean  := (Op = "not" or else not Node_Valid (Right));
-      Op_Left  : constant Node_Id  := (if Node_Valid (Left) then Left else Right);
-      LV       : constant Expr_Val := Emit_Expr (Ctx, Op_Left);
-      RV       : Expr_Val;
-      Eff_T    : constant Node_Id  :=
-        (if Node_Valid (Res_Type) then Res_Type
-         elsif Node_Valid (LV.Ada_Type) then LV.Ada_Type
-         else Nil_Node_Id);
-      Arr_TI   : constant Type_Info := Get_Type_Info (Ctx, Eff_T);
-      Elem_T   : constant Node_Id   := Array_Component_Type (Eff_T);
-      Elem_TI  : constant Type_Info := Get_Type_Info (Ctx, Elem_T);
-      Elem_Sz  : constant Natural   := Elem_Storage_Size (Elem_TI);
-      Elem_Al  : constant Positive  := (if Arr_TI.Is_Bit_Packed then 1 else Safe_Align (Elem_Storage_Align (Elem_TI)));
+      Is_Not     : constant Boolean := (Op = "not" or else not Node_Valid (Right));
+      Op_Left    : Node_Id := Right;
+      LV         : Expr_Val;
+      RV         : Expr_Val;
+      Eff_T      : Node_Id := Nil_Node_Id;
+      Arr_TI     : Type_Info;
+      Elem_T     : Node_Id;
+      Elem_TI    : Type_Info;
+      Elem_Sz    : Natural;
+      Elem_Al    : Positive := 1;
       L_Lo, L_Hi : Unbounded_String;
-      Res_Ptr  : Unbounded_String;
-      IV_Slot  : constant String := Next_Reg (Ctx.E, "alog_iv");
-      Hdr_Lbl  : constant String := Next_Label (Ctx.E, "alog_hdr");
-      Bdy_Lbl  : constant String := Next_Label (Ctx.E, "alog_bdy");
-      End_Lbl  : constant String := Next_Label (Ctx.E, "alog_end");
-      Cur_I    : constant String := Next_Reg (Ctx.E, "ali");
-      Cond     : constant String := Next_Reg (Ctx.E, "alc");
-      Nxt_I    : constant String := Next_Reg (Ctx.E, "alni");
-      Res      : Expr_Val;
+      Res_Ptr    : Unbounded_String;
+      IV_Slot    : constant String := Next_Reg (Ctx.E, "alog_iv");
+      Hdr_Lbl    : constant String := Next_Label (Ctx.E, "alog_hdr");
+      Bdy_Lbl    : constant String := Next_Label (Ctx.E, "alog_bdy");
+      End_Lbl    : constant String := Next_Label (Ctx.E, "alog_end");
+      Cur_I      : constant String := Next_Reg (Ctx.E, "ali");
+      Cond       : constant String := Next_Reg (Ctx.E, "alc");
+      Nxt_I      : constant String := Next_Reg (Ctx.E, "alni");
+      Res        : Expr_Val;
    begin
+      if Node_Valid (Left) then
+         Op_Left := Left;
+      end if;
+      LV := Emit_Expr (Ctx, Op_Left);
+      if Node_Valid (Res_Type) then
+         Eff_T := Res_Type;
+      elsif Node_Valid (LV.Ada_Type) then
+         Eff_T := LV.Ada_Type;
+      end if;
+      Arr_TI  := Get_Type_Info (Ctx, Eff_T);
+      Elem_T  := Array_Component_Type (Eff_T);
+      Elem_TI := Get_Type_Info (Ctx, Elem_T);
+      Elem_Sz := Elem_Storage_Size (Elem_TI);
+      if Arr_TI.Is_Bit_Packed then
+         Elem_Al := 1;
+      else
+         Elem_Al := Safe_Align (Elem_Storage_Align (Elem_TI));
+      end if;
       if not Is_Not then
          RV := Emit_Expr (Ctx, Right);
          Emit_Array_Length_Check (Ctx, LV, RV, 1);
@@ -3246,22 +3463,30 @@ package body A95_CG_Expr.Arrays is
                   Elem_Pir : constant String := To_String (Elem_TI.Pir_Type);
                   P1       : constant String := Emit_Elem_Ptr (Ctx, Elem_TI, To_String (LV.Reg), Cur_I);
                   L1       : constant String := Emit_Load_Scalar_From_Ptr (Ctx, P1, Elem_TI);
-                  N1       : constant String :=
-                    (if Elem_TI.Has_Enum_Rep then Emit_Enum_Rep_To_Pos (Ctx, L1, Elem_Pir, Elem_T) else L1);
+                  N1       : Unbounded_String := To_Unbounded_String (L1);
                begin
-                  B1 := To_Unbounded_String
-                    (if Elem_Pir = "i8" then N1
-                     else Emit_Int_Convert (Ctx, N1, Elem_Pir, "i8", True));
+                  if Elem_TI.Has_Enum_Rep then
+                     N1 := To_Unbounded_String (Emit_Enum_Rep_To_Pos (Ctx, L1, Elem_Pir, Elem_T));
+                  end if;
+                  if Elem_Pir = "i8" then
+                     B1 := N1;
+                  else
+                     B1 := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (N1), Elem_Pir, "i8", True));
+                  end if;
                   if not Is_Not then
                      declare
                         P2 : constant String := Emit_Elem_Ptr (Ctx, Elem_TI, To_String (RV.Reg), Cur_I);
                         L2 : constant String := Emit_Load_Scalar_From_Ptr (Ctx, P2, Elem_TI);
-                        N2 : constant String :=
-                          (if Elem_TI.Has_Enum_Rep then Emit_Enum_Rep_To_Pos (Ctx, L2, Elem_Pir, Elem_T) else L2);
+                        N2 : Unbounded_String := To_Unbounded_String (L2);
                      begin
-                        B2 := To_Unbounded_String
-                          (if Elem_Pir = "i8" then N2
-                           else Emit_Int_Convert (Ctx, N2, Elem_Pir, "i8", True));
+                        if Elem_TI.Has_Enum_Rep then
+                           N2 := To_Unbounded_String (Emit_Enum_Rep_To_Pos (Ctx, L2, Elem_Pir, Elem_T));
+                        end if;
+                        if Elem_Pir = "i8" then
+                           B2 := N2;
+                        else
+                           B2 := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (N2), Elem_Pir, "i8", True));
+                        end if;
                      end;
                   end if;
                end;
@@ -3288,14 +3513,16 @@ package body A95_CG_Expr.Arrays is
                   Out_Rep   : constant String := Emit_Enum_Pos_To_Rep (Ctx, Out_B, "i8", Elem_T);
                   DP        : constant String := Emit_Elem_Ptr (Ctx, Elem_TI, To_String (Res_Ptr), Cur_I);
                   Store_Pir : constant String := Elem_Storage_Pir_Type (Ctx, Elem_TI);
-                  SV        : constant String :=
-                    (if Store_Pir = Elem_Pir then Out_Rep
-                     else Emit_Int_Convert (Ctx, Out_Rep, Elem_Pir, Store_Pir, Elem_TI.Is_Unsigned));
+                  SV        : Unbounded_String := To_Unbounded_String (Out_Rep);
                begin
+                  if Store_Pir /= Elem_Pir then
+                     SV := To_Unbounded_String
+                       (Emit_Int_Convert (Ctx, Out_Rep, Elem_Pir, Store_Pir, Elem_TI.Is_Unsigned));
+                  end if;
                   if Ctx.Enable_Checks then
                      Emit_Range_Check (Ctx, Out_Rep, Elem_Pir, Elem_T);
                   end if;
-                  Emit_Inst (Ctx.E, "store." & Store_Pir & " " & SV & ", " & DP & ", align " & Img (Elem_Al));
+                  Emit_Inst (Ctx.E, "store." & Store_Pir & " " & To_String (SV) & ", " & DP & ", align " & Img (Elem_Al));
                end;
             else
                -- RM 4.5.1(7), 4.5.6(5): Check each result component against the array's component subtype
@@ -3305,11 +3532,12 @@ package body A95_CG_Expr.Arrays is
                declare
                   DP        : constant String := Emit_Elem_Ptr (Ctx, Elem_TI, To_String (Res_Ptr), Cur_I);
                   Store_Pir : constant String := Elem_Storage_Pir_Type (Ctx, Elem_TI);
-                  SV        : constant String :=
-                    (if Store_Pir = "i8" then Out_B
-                     else Emit_Int_Convert (Ctx, Out_B, "i8", Store_Pir, True));
+                  SV        : Unbounded_String := To_Unbounded_String (Out_B);
                begin
-                  Emit_Inst (Ctx.E, "store." & Store_Pir & " " & SV & ", " & DP & ", align " & Img (Elem_Al));
+                  if Store_Pir /= "i8" then
+                     SV := To_Unbounded_String (Emit_Int_Convert (Ctx, Out_B, "i8", Store_Pir, True));
+                  end if;
+                  Emit_Inst (Ctx.E, "store." & Store_Pir & " " & To_String (SV) & ", " & DP & ", align " & Img (Elem_Al));
                end;
             end if;
          end;
@@ -3338,7 +3566,7 @@ package body A95_CG_Expr.Arrays is
    -- =========================================================================
 
    procedure Emit_Array_Length_Check
-     (Ctx   : in out Context;
+     (Ctx   : Context;
       LHS   : Expr_Val;
       RHS   : Expr_Val;
       NDims : Natural)
@@ -3373,7 +3601,7 @@ package body A95_CG_Expr.Arrays is
    -- =========================================================================
 
    procedure Emit_Store_Arr_Desc
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       Desc_Ptr : String;
       Data_Ptr : String;
       Firsts   : Str_Array;
@@ -3400,22 +3628,26 @@ package body A95_CG_Expr.Arrays is
    end Emit_Store_Arr_Desc;
 
    procedure Emit_Unpack_Arr_Desc
-     (Ctx      : in out Context;
+     (Ctx      : Context;
       Desc_Ptr : String;
       Des_T    : Node_Id;
       Out_Val  : out Expr_Val)
    is
-      Des_TI   : constant Type_Info := Get_Type_Info (Ctx, Des_T);
-      ND       : constant Natural   :=
-        (if Des_TI.NDims > 0 then Des_TI.NDims
-         elsif Node_Valid (Des_T) then Array_Dimensions (Des_T)
-         else 1);
-      Desc_Ty  : constant String    := Get_Arr_Desc_Type (Ctx, ND);
-      pragma Unreferenced (Desc_Ty);
-      Data_Ptr : constant String    := Next_Reg (Ctx.E, "udata");
+      Des_TI    : constant Type_Info := Get_Type_Info (Ctx, Des_T);
+      ND        : Natural := 1;
+      Desc_Ty_U : Unbounded_String;
+      Data_Ptr  : constant String    := Next_Reg (Ctx.E, "udata");
+      Empty_Val : Expr_Val;
    begin
+      if Des_TI.NDims > 0 then
+         ND := Des_TI.NDims;
+      elsif Node_Valid (Des_T) then
+         ND := Array_Dimensions (Des_T);
+      end if;
+      Desc_Ty_U := To_Unbounded_String (Get_Arr_Desc_Type (Ctx, ND));
+      pragma Unreferenced (Desc_Ty_U);
       Emit_Inst (Ctx.E, Data_Ptr & " = load.ptr " & Desc_Ptr & ", align 8");
-      Out_Val          := (others => <>);
+      Out_Val          := Empty_Val;
       Out_Val.Kind     := EK_Slice;
       Out_Val.Reg      := To_Unbounded_String (Data_Ptr);
       Out_Val.Pir_Type := To_Unbounded_String ("ptr");

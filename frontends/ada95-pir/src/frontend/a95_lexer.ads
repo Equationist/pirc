@@ -6,7 +6,7 @@
 -- decimal and based numeric literals, string and character literals with
 -- exact tick-vs-character-literal disambiguation, and source line tracking.
 
-with Ada.Containers.Vectors;
+with A95_Containers.Vectors;
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
 with A95_Ids; use A95_Ids;
 with A95_Diag;
@@ -132,7 +132,7 @@ package A95_Lexer is
       Text : Name_Id     := Nil_Name_Id; -- exact source image (for literals/idents)
    end record;
 
-   package Token_Vecs is new Ada.Containers.Vectors (Positive, Token);
+   package Token_Vecs is new A95_Containers.Vectors (Positive, Token);
 
    type Token_Stream is record
       Source_File : Unbounded_String;

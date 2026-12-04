@@ -35,26 +35,40 @@ package body Asis.Iterator is
    No_Slots : constant Slot_Seq := (others => Slot_None);
 
    function S1 (A : Slot_Kind) return Slot_Seq is
-     ((1 => A, others => Slot_None));
+   begin
+      return (1 => A, others => Slot_None);
+   end S1;
 
    function S2 (A, B : Slot_Kind) return Slot_Seq is
-     ((1 => A, 2 => B, others => Slot_None));
+   begin
+      return (1 => A, 2 => B, others => Slot_None);
+   end S2;
 
    function S3 (A, B, C : Slot_Kind) return Slot_Seq is
-     ((1 => A, 2 => B, 3 => C, others => Slot_None));
+   begin
+      return (1 => A, 2 => B, 3 => C, others => Slot_None);
+   end S3;
 
    function S4 (A, B, C, D : Slot_Kind) return Slot_Seq is
-     ((1 => A, 2 => B, 3 => C, 4 => D, others => Slot_None));
+   begin
+      return (1 => A, 2 => B, 3 => C, 4 => D, others => Slot_None);
+   end S4;
 
    function S5 (A, B, C, D, E : Slot_Kind) return Slot_Seq is
-     ((1 => A, 2 => B, 3 => C, 4 => D, 5 => E, others => Slot_None));
+   begin
+      return (1 => A, 2 => B, 3 => C, 4 => D, 5 => E, others => Slot_None);
+   end S5;
 
    function S6 (A, B, C, D, E, F : Slot_Kind) return Slot_Seq is
-     ((1 => A, 2 => B, 3 => C, 4 => D, 5 => E, 6 => F, others => Slot_None));
+   begin
+      return (1 => A, 2 => B, 3 => C, 4 => D, 5 => E, 6 => F, others => Slot_None);
+   end S6;
 
    function S7 (A, B, C, D, E, F, G : Slot_Kind) return Slot_Seq is
-     ((1 => A, 2 => B, 3 => C, 4 => D, 5 => E, 6 => F, 7 => G,
-       others => Slot_None));
+   begin
+      return (1 => A, 2 => B, 3 => C, 4 => D, 5 => E, 6 => F, 7 => G,
+              others => Slot_None);
+   end S7;
 
    --  Defining_Name_Kinds child order
    Def_Name_Slots : constant array (Defining_Name_Kinds) of Slot_Seq :=

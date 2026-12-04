@@ -6,8 +6,8 @@
 -- aggregates (RM 4.3), attributes (Annex K, RM 3.10.2), dispatching calls
 -- (RM 3.9.2), procedure/entry call statements, and static evaluation (RM 4.9).
 
-with Ada.Containers.Hashed_Maps;
-with Ada.Containers.Vectors;
+with A95_Containers.Hashed_Maps;
+with A95_Containers.Vectors;
 with Asis;           use Asis;
 with A95_Sem.Scopes; use A95_Sem.Scopes;
 with A95_Sem.Types;  use A95_Sem.Types;
@@ -55,12 +55,61 @@ package body A95_Sem.Exprs is
       Attr_Kind     : Attribute_Kinds := Not_An_Attribute;
    end record;
 
-   package Interp_Vecs is new Ada.Containers.Vectors (Positive, Interp);
+   package Interp_Vecs is new A95_Containers.Vectors (Positive, Interp);
+
+   function Make_Interp
+     (Kind          : Interp_Kind     := IK_Entity;
+      Def_Node      : Node_Id         := Nil_Node_Id;
+      Decl_Node     : Node_Id         := Nil_Node_Id;
+      Result_Type   : Node_Id         := Nil_Node_Id;
+      Prefix_Def    : Node_Id         := Nil_Node_Id;
+      Prefix_Type   : Node_Id         := Nil_Node_Id;
+      Op_Arg1_Type  : Node_Id         := Nil_Node_Id;
+      Op_Arg2_Type  : Node_Id         := Nil_Node_Id;
+      Is_Paramless  : Boolean         := False;
+      Is_Predefined : Boolean         := False;
+      Is_Univ_Op    : Boolean         := False;
+      Is_Impl_Deref : Boolean         := False;
+      Is_Class_Wide : Boolean         := False;
+      Is_Synth_Op   : Boolean         := False;
+      Attr_Kind     : Attribute_Kinds := Not_An_Attribute) return Interp is
+   begin
+      return
+        (Kind          => Kind,
+         Def_Node      => Def_Node,
+         Decl_Node     => Decl_Node,
+         Result_Type   => Result_Type,
+         Prefix_Def    => Prefix_Def,
+         Prefix_Type   => Prefix_Type,
+         Op_Arg1_Type  => Op_Arg1_Type,
+         Op_Arg2_Type  => Op_Arg2_Type,
+         Is_Paramless  => Is_Paramless,
+         Is_Predefined => Is_Predefined,
+         Is_Univ_Op    => Is_Univ_Op,
+         Is_Impl_Deref => Is_Impl_Deref,
+         Is_Class_Wide => Is_Class_Wide,
+         Is_Synth_Op   => Is_Synth_Op,
+         Attr_Kind     => Attr_Kind);
+   end Make_Interp;
+
+   function Make_SV_None return Static_Val is
+      V : Static_Val;
+   begin
+      V.Kind := SV_None;
+      return V;
+   end Make_SV_None;
+
+   function Make_SV_Null return Static_Val is
+      V : Static_Val;
+   begin
+      V.Kind := SV_Null;
+      return V;
+   end Make_SV_Null;
 
    -- Scoped Pass-1 memoization table keyed by Expr Node_Id.
    -- Enabled strictly during read-only Pass-1 Collect_Interps traversals and
    -- cleared before any AST mutation (Commit_Interp) or scope transition.
-   package Interp_Memo_Maps is new Ada.Containers.Hashed_Maps
+   package Interp_Memo_Maps is new A95_Containers.Hashed_Maps
      (Key_Type        => Node_Id,
       Element_Type    => Interp_Vecs.Vector,
       Hash            => A95_Ids.Hash,
@@ -75,7 +124,7 @@ package body A95_Sem.Exprs is
    begin
       Was_Active := Interp_Memo_Active;
       if not Was_Active then
-         Interp_Memo.Clear;
+         Interp_Memo_Maps.Clear (Interp_Memo);
          Interp_Memo_Active := True;
       end if;
    end Begin_Interp_Memo;
@@ -83,7 +132,7 @@ package body A95_Sem.Exprs is
    procedure End_Interp_Memo (Was_Active : Boolean) is
    begin
       if not Was_Active then
-         Interp_Memo.Clear;
+         Interp_Memo_Maps.Clear (Interp_Memo);
          Interp_Memo_Active := False;
       end if;
    end End_Interp_Memo;
@@ -98,7 +147,7 @@ package body A95_Sem.Exprs is
       Default_Expr : Node_Id    := Nil_Node_Id;
    end record;
 
-   package Formal_Vecs is new Ada.Containers.Vectors (Positive, Formal_Param);
+   package Formal_Vecs is new A95_Containers.Vectors (Positive, Formal_Param);
 
    type Record_Comp is record
       Def_Name   : Node_Id := Nil_Node_Id;
@@ -109,7 +158,7 @@ package body A95_Sem.Exprs is
       Is_Aliased : Boolean := False;
    end record;
 
-   package Comp_Vecs is new Ada.Containers.Vectors (Positive, Record_Comp);
+   package Comp_Vecs is new A95_Containers.Vectors (Positive, Record_Comp);
 
    -- Forward declarations for mutually recursive helpers
    procedure Collect_Interps
@@ -118,7 +167,7 @@ package body A95_Sem.Exprs is
       Out_I : out Interp_Vecs.Vector);
 
    function Commit_Interp
-     (S          : in out Sem_Context;
+     (S          : Sem_Context;
       Expr       : Node_Id;
       Chosen     : Interp;
       Expected_T : Node_Id;
@@ -129,7 +178,7 @@ package body A95_Sem.Exprs is
       Mark : Node_Id) return Node_Id;
 
    function Eval_Static_Inner
-     (S     : in out Sem_Context;
+     (S     : Sem_Context;
       Expr  : Node_Id;
       Depth : Natural) return A95_Univ.Static_Val;
 
@@ -209,7 +258,7 @@ package body A95_Sem.Exprs is
 
    -- Construct anonymous `access Ada.Streams.Root_Stream_Type'Class` for stream attributes
    function Make_Stream_Access_Type
-     (S         : in out Sem_Context;
+     (S         : Sem_Context;
       Host_Unit : Unit_Id;
       Span      : Source_Span) return Node_Id
    is
@@ -228,14 +277,18 @@ package body A95_Sem.Exprs is
    end Make_Stream_Access_Type;
 
    function Is_Root_Int_Type (S : Sem_Context; T : Node_Id) return Boolean is
-     (Is_Universal_Int (S, T)
-      or else (Node_Valid (S.Std.Root_Int_Decl)
-               and then Base_Type_Decl (T) = S.Std.Root_Int_Decl));
+   begin
+      return Is_Universal_Int (S, T)
+        or else (Node_Valid (S.Std.Root_Int_Decl)
+                 and then Base_Type_Decl (T) = S.Std.Root_Int_Decl);
+   end Is_Root_Int_Type;
 
    function Is_Root_Real_Type (S : Sem_Context; T : Node_Id) return Boolean is
-     (Is_Universal_Real (S, T)
-      or else (Node_Valid (S.Std.Root_Real_Decl)
-               and then Base_Type_Decl (T) = S.Std.Root_Real_Decl));
+   begin
+      return Is_Universal_Real (S, T)
+        or else (Node_Valid (S.Std.Root_Real_Decl)
+                 and then Base_Type_Decl (T) = S.Std.Root_Real_Decl);
+   end Is_Root_Real_Type;
 
    -- RM 8.6(29): preference applies to root_integer / root_real (and universal_access),
    -- NOT universal_fixed.
@@ -457,10 +510,7 @@ package body A95_Sem.Exprs is
          R : constant Node_Rec := Get_Node (Decl);
       begin
          return R.Elem_Kind = A_Declaration
-           and then R.Decl_Kind in
-               A_Type_Declaration
-             | A_Subtype_Declaration
-             | A_Formal_Type_Declaration;
+           and then (R.Decl_Kind in A_Type_Declaration or else R.Decl_Kind = A_Subtype_Declaration or else R.Decl_Kind = A_Formal_Type_Declaration);
       end;
    end Is_Type_Decl_Node;
 
@@ -473,13 +523,7 @@ package body A95_Sem.Exprs is
          R : constant Node_Rec := Get_Node (Decl);
       begin
          return R.Elem_Kind = A_Declaration
-           and then R.Decl_Kind in
-               A_Function_Declaration
-             | A_Function_Body_Declaration
-             | A_Function_Body_Stub
-             | A_Function_Renaming_Declaration
-             | A_Function_Instantiation
-             | A_Formal_Function_Declaration;
+           and then (R.Decl_Kind = A_Function_Declaration or else R.Decl_Kind = A_Function_Body_Declaration or else R.Decl_Kind = A_Function_Body_Stub or else R.Decl_Kind = A_Function_Renaming_Declaration or else R.Decl_Kind = A_Function_Instantiation or else R.Decl_Kind = A_Formal_Function_Declaration);
       end;
    end Is_Callable_Function_Decl;
 
@@ -492,13 +536,7 @@ package body A95_Sem.Exprs is
          R : constant Node_Rec := Get_Node (Decl);
       begin
          return R.Elem_Kind = A_Declaration
-           and then R.Decl_Kind in
-               A_Procedure_Declaration
-             | A_Procedure_Body_Declaration
-             | A_Procedure_Body_Stub
-             | A_Procedure_Renaming_Declaration
-             | A_Procedure_Instantiation
-             | A_Formal_Procedure_Declaration;
+           and then (R.Decl_Kind = A_Procedure_Declaration or else R.Decl_Kind = A_Procedure_Body_Declaration or else R.Decl_Kind = A_Procedure_Body_Stub or else R.Decl_Kind = A_Procedure_Renaming_Declaration or else R.Decl_Kind = A_Procedure_Instantiation or else R.Decl_Kind = A_Formal_Procedure_Declaration);
       end;
    end Is_Callable_Procedure_Decl;
 
@@ -522,60 +560,68 @@ package body A95_Sem.Exprs is
       if not Node_Valid (Decl) then
          return False;
       end if;
-      for SC of S.Subp_Stack loop
-         if SC.Subp_Node = Decl then
-            return True;
-         end if;
-         if Node_Valid (SC.Subp_Node) then
-            declare
-               Cur : Node_Id := Get_Node (SC.Subp_Node).Sem_Decl;
-            begin
-               for Hop in 1 .. 4 loop
-                  exit when not Node_Valid (Cur);
-                  if Cur = Decl then
+      for It_1 in 1 .. Natural (Subp_Ctx_Vecs.Length (S.Subp_Stack)) loop
+         declare
+            SC : constant Subp_Ctx := Subp_Ctx_Vecs.Element (S.Subp_Stack, It_1);
+         begin
+            if SC.Subp_Node = Decl then
+               return True;
+            end if;
+            if Node_Valid (SC.Subp_Node) then
+               declare
+                  Cur : Node_Id := Get_Node (SC.Subp_Node).Sem_Decl;
+               begin
+                  for Hop in 1 .. 4 loop
+                     exit when not Node_Valid (Cur);
+                     if Cur = Decl then
+                        return True;
+                     end if;
+                     Cur := Get_Node (Cur).Sem_Decl;
+                  end loop;
+               end;
+               -- Also match inside an instantiation of generic subprogram Decl
+               declare
+                  Inst_F : constant Node_Id := Get_Node (SC.Subp_Node).Sem_Inst_From;
+               begin
+                  if Node_Valid (Inst_F)
+                    and then (Inst_F = Decl or else Get_Node (Inst_F).Sem_Decl = Decl)
+                  then
                      return True;
                   end if;
-                  Cur := Get_Node (Cur).Sem_Decl;
-               end loop;
-            end;
-            -- Also match inside an instantiation of generic subprogram Decl
-            declare
-               Inst_F : constant Node_Id := Get_Node (SC.Subp_Node).Sem_Inst_From;
-            begin
-               if Node_Valid (Inst_F)
-                 and then (Inst_F = Decl or else Get_Node (Inst_F).Sem_Decl = Decl)
-               then
-                  return True;
-               end if;
-            end;
-         end if;
-         if Node_Valid (Get_Node (Decl).Sem_Body) then
-            declare
-               B : constant Node_Id := Get_Node (Decl).Sem_Body;
-            begin
-               if B = SC.Subp_Node
-                 or else (Node_Valid (Get_Node (B).Sem_Body)
-                          and then Get_Node (B).Sem_Body = SC.Subp_Node)
-               then
-                  return True;
-               end if;
-            end;
-         end if;
+               end;
+            end if;
+            if Node_Valid (Get_Node (Decl).Sem_Body) then
+               declare
+                  B : constant Node_Id := Get_Node (Decl).Sem_Body;
+               begin
+                  if B = SC.Subp_Node
+                    or else (Node_Valid (Get_Node (B).Sem_Body)
+                             and then Get_Node (B).Sem_Body = SC.Subp_Node)
+                  then
+                     return True;
+                  end if;
+               end;
+            end if;
+         end;
       end loop;
       return False;
    end Is_Current_Gen_Instance;
 
    function Is_Callable_Function_In_Ctx (S : Sem_Context; Decl : Node_Id) return Boolean is
-     (Is_Callable_Function_Decl (Decl)
-      or else (Node_Valid (Decl)
-               and then Get_Node (Decl).Decl_Kind = A_Generic_Function_Declaration
-               and then Is_Current_Gen_Instance (S, Decl)));
+   begin
+      return Is_Callable_Function_Decl (Decl)
+        or else (Node_Valid (Decl)
+                 and then Get_Node (Decl).Decl_Kind = A_Generic_Function_Declaration
+                 and then Is_Current_Gen_Instance (S, Decl));
+   end Is_Callable_Function_In_Ctx;
 
    function Is_Callable_Procedure_In_Ctx (S : Sem_Context; Decl : Node_Id) return Boolean is
-     (Is_Callable_Procedure_Decl (Decl)
-      or else (Node_Valid (Decl)
-               and then Get_Node (Decl).Decl_Kind = A_Generic_Procedure_Declaration
-               and then Is_Current_Gen_Instance (S, Decl)));
+   begin
+      return Is_Callable_Procedure_Decl (Decl)
+        or else (Node_Valid (Decl)
+                 and then Get_Node (Decl).Decl_Kind = A_Generic_Procedure_Declaration
+                 and then Is_Current_Gen_Instance (S, Decl));
+   end Is_Callable_Procedure_In_Ctx;
 
    function Is_Subprogram_Decl (Decl : Node_Id) return Boolean is
    begin
@@ -591,12 +637,7 @@ package body A95_Sem.Exprs is
          R : constant Node_Rec := Get_Node (Decl);
       begin
          return R.Elem_Kind = A_Declaration
-           and then R.Decl_Kind in
-               A_Package_Declaration
-             | A_Package_Renaming_Declaration
-             | A_Package_Instantiation
-             | A_Formal_Package_Declaration
-             | A_Formal_Package_Declaration_With_Box;
+           and then (R.Decl_Kind = A_Package_Declaration or else R.Decl_Kind = A_Package_Renaming_Declaration or else R.Decl_Kind = A_Package_Instantiation or else R.Decl_Kind = A_Formal_Package_Declaration or else R.Decl_Kind = A_Formal_Package_Declaration_With_Box);
       end;
    end Is_Package_Decl;
 
@@ -609,20 +650,7 @@ package body A95_Sem.Exprs is
          R : constant Node_Rec := Get_Node (Decl);
       begin
          return R.Elem_Kind = A_Declaration
-           and then R.Decl_Kind in
-               A_Variable_Declaration
-             | A_Constant_Declaration
-             | A_Deferred_Constant_Declaration
-             | A_Single_Task_Declaration
-             | A_Single_Protected_Declaration
-             | An_Object_Renaming_Declaration
-             | A_Component_Declaration
-             | A_Discriminant_Specification
-             | A_Parameter_Specification
-             | A_Loop_Parameter_Specification
-             | An_Entry_Index_Specification
-             | A_Formal_Object_Declaration
-             | A_Choice_Parameter_Specification;
+           and then (R.Decl_Kind = A_Variable_Declaration or else R.Decl_Kind = A_Constant_Declaration or else R.Decl_Kind = A_Deferred_Constant_Declaration or else R.Decl_Kind = A_Single_Task_Declaration or else R.Decl_Kind = A_Single_Protected_Declaration or else R.Decl_Kind = An_Object_Renaming_Declaration or else R.Decl_Kind = A_Component_Declaration or else R.Decl_Kind = A_Discriminant_Specification or else R.Decl_Kind = A_Parameter_Specification or else R.Decl_Kind = A_Loop_Parameter_Specification or else R.Decl_Kind = An_Entry_Index_Specification or else R.Decl_Kind = A_Formal_Object_Declaration or else R.Decl_Kind = A_Choice_Parameter_Specification);
       end;
    end Is_Object_Decl;
 
@@ -637,7 +665,7 @@ package body A95_Sem.Exprs is
             if R.Elem_Kind /= A_Declaration then
                exit;
             end if;
-            if R.Decl_Kind in A_Function_Instantiation | A_Procedure_Instantiation then
+            if (R.Decl_Kind = A_Function_Instantiation or else R.Decl_Kind = A_Procedure_Instantiation) then
                if Node_Valid (R.Sem_Decl) and then R.Sem_Decl /= Cur then
                   Cur := R.Sem_Decl;
                elsif Node_Valid (R.Sem_Extra) and then R.Sem_Extra /= Cur then
@@ -766,8 +794,7 @@ package body A95_Sem.Exprs is
                      declare
                         VR : constant Node_Rec := Get_Node (Get_Node (FT).C2);
                      begin
-                        if VR.Access_Type_Kind in
-                            An_Access_To_Function | An_Access_To_Protected_Function
+                        if (VR.Access_Type_Kind = An_Access_To_Function or else VR.Access_Type_Kind = An_Access_To_Protected_Function)
                         then
                            return Mark_To_Type_Direct (S, VR.C3);
                         end if;
@@ -860,9 +887,11 @@ package body A95_Sem.Exprs is
             when An_Enumeration_Literal_Specification =>
                declare
                   P1 : constant Node_Id := R.Parent;
-                  P2 : constant Node_Id :=
-                    (if Node_Valid (P1) then Get_Node (P1).Parent else Nil_Node_Id);
+                  P2 : Node_Id := Nil_Node_Id;
                begin
+                  if Node_Valid (P1) then
+                     P2 := Get_Node (P1).Parent;
+                  end if;
                   if Node_Valid (P2) and then Is_Type_Decl_Node (P2) then
                      return P2;
                   end if;
@@ -948,7 +977,7 @@ package body A95_Sem.Exprs is
       Result  : out Formal_Vecs.Vector)
    is
    begin
-      Result.Clear;
+      Formal_Vecs.Clear (Result);
       for I in 1 .. List_Length (Profile) loop
          declare
             P_Node : constant Node_Id := List_Item (Profile, I);
@@ -967,8 +996,7 @@ package body A95_Sem.Exprs is
                      declare
                         DN : constant Node_Id := List_Item (PR.L1, J);
                      begin
-                        Result.Append
-                          ((Spec_Node    => P_Node,
+                        Formal_Vecs.Append (Result, (Spec_Node    => P_Node,
                             Def_Name     => DN,
                             Name_Lower   => Lower_Name (DN),
                             Param_Type   => P_Type,
@@ -987,10 +1015,14 @@ package body A95_Sem.Exprs is
       Formals : Formal_Vecs.Vector;
    begin
       Flatten_Formals (S, Subp_Params (Decl), Formals);
-      for F of Formals loop
-         if not Node_Valid (F.Default_Expr) then
-            return False;
-         end if;
+      for It_2 in 1 .. Natural (Formal_Vecs.Length (Formals)) loop
+         declare
+            F : constant Formal_Param := Formal_Vecs.Element (Formals, It_2);
+         begin
+            if not Node_Valid (F.Default_Expr) then
+               return False;
+            end if;
+         end;
       end loop;
       return True;
    end All_Params_Defaulted;
@@ -1064,17 +1096,19 @@ package body A95_Sem.Exprs is
       return 0;
    end Enum_Lit_Position;
 
-   function Get_Modulus_If_Modular
+   procedure Get_Modulus_If_Modular
      (S      : Sem_Context;
       T      : Node_Id;
-      Has_M  : out Boolean) return Big_Int
+      Has_M  : out Boolean;
+      Mod_V  : out Big_Int)
    is
       BT : constant Node_Id := Base_Type_Decl (T);
       FT : constant Node_Id := Full_Type_Decl (T);
    begin
       Has_M := False;
+      Mod_V := Zero;
       if not Is_Modular_Integer (T) then
-         return Zero;
+         return;
       end if;
       if Node_Valid (FT) and then Has_Sem (FT) then
          declare
@@ -1082,7 +1116,8 @@ package body A95_Sem.Exprs is
          begin
             if Info.Has_Modulus and then not Is_Zero (Info.Modulus) then
                Has_M := True;
-               return Info.Modulus;
+               Mod_V := Info.Modulus;
+               return;
             end if;
          end;
       end if;
@@ -1092,11 +1127,11 @@ package body A95_Sem.Exprs is
          begin
             if Info.Has_Modulus and then not Is_Zero (Info.Modulus) then
                Has_M := True;
-               return Info.Modulus;
+               Mod_V := Info.Modulus;
+               return;
             end if;
          end;
       end if;
-      return Zero;
    end Get_Modulus_If_Modular;
 
    function Default_Type_Size_Bits (S : Sem_Context; T : Node_Id) return Integer_64 is
@@ -1141,8 +1176,9 @@ package body A95_Sem.Exprs is
       elsif Is_Modular_Integer (T) then
          declare
             Has_M : Boolean := False;
-            M     : constant Big_Int := Get_Modulus_If_Modular (S, T, Has_M);
+            M     : Big_Int := Zero;
          begin
+            Get_Modulus_If_Modular (S, T, Has_M, M);
             if Has_M then
                if not Fits_U64 (M) then
                   return 64;
@@ -1166,11 +1202,13 @@ package body A95_Sem.Exprs is
          end;
       elsif Is_Signed_Integer (T) then
          declare
-            Check_T : constant Node_Id :=
-              (if Node_Valid (RT) then RT
-               elsif Node_Valid (FT) then FT
-               else BT);
+            Check_T : Node_Id := BT;
          begin
+            if Node_Valid (RT) then
+               Check_T := RT;
+            elsif Node_Valid (FT) then
+               Check_T := FT;
+            end if;
             if Node_Valid (Check_T) and then Has_Sem (Check_T) then
                declare
                   CI : constant Sem_Info_Rec := Get_Sem (S, Check_T);
@@ -1231,11 +1269,13 @@ package body A95_Sem.Exprs is
                begin
                   for K in 1 .. Count loop
                      declare
-                        LD    : constant Node_Id := First_Def_Name (List_Item (Lits, K));
-                        Rep_V : Integer_64 := 0;
-                        V     : Integer_64 := Integer_64 (K - 1);
+                        LD      : constant Node_Id := First_Def_Name (List_Item (Lits, K));
+                        Rep_V   : Integer_64 := 0;
+                        Rep_Fnd : Boolean := False;
+                        V       : Integer_64 := Integer_64 (K - 1);
                      begin
-                        if Has_Enum_Rep_Val (S, Enum_FT, K - 1, Rep_V) then
+                        Has_Enum_Rep_Val (S, Enum_FT, K - 1, Rep_V, Rep_Fnd);
+                        if Rep_Fnd then
                            V := Rep_V;
                            Has_Rp := True;
                         elsif Node_Valid (LD) and then Has_Sem (LD)
@@ -1317,24 +1357,36 @@ package body A95_Sem.Exprs is
          declare
             Owner : constant Node_Id := BR.Parent;
          begin
-            for Sc of S.Scopes loop
-               if Sc.Owner_Node = Owner
-                 or else (Node_Valid (Sc.Owner_Node)
-                          and then (Get_Node (Sc.Owner_Node).Sem_Decl = Owner
-                                    or else Get_Node (Sc.Owner_Node).Sem_Body = Owner))
-               then
-                  return True;
-               end if;
-               for UP of Sc.Used_Pkgs loop
-                  if Resolve_Owner (S, UP) = Owner or else UP = Owner then
+            for It_3 in 1 .. Natural (Scope_Vecs.Length (S.Scopes)) loop
+               declare
+                  Sc : constant Scope_Rec := Scope_Vecs.Element (S.Scopes, It_3);
+               begin
+                  if Sc.Owner_Node = Owner
+                    or else (Node_Valid (Sc.Owner_Node)
+                             and then (Get_Node (Sc.Owner_Node).Sem_Decl = Owner
+                                       or else Get_Node (Sc.Owner_Node).Sem_Body = Owner))
+                  then
                      return True;
                   end if;
-               end loop;
-               for UT of Sc.Used_Types loop
-                  if Base_Type_Decl (UT) = BT or else Full_Type_Decl (UT) = Full_Type_Decl (BT) then
-                     return True;
-                  end if;
-               end loop;
+                  for It_4 in 1 .. Natural (Node_Vecs.Length (Sc.Used_Pkgs)) loop
+                     declare
+                        UP : constant Node_Id := Node_Vecs.Element (Sc.Used_Pkgs, It_4);
+                     begin
+                        if Resolve_Owner (S, UP) = Owner or else UP = Owner then
+                           return True;
+                        end if;
+                     end;
+                  end loop;
+                  for It_5 in 1 .. Natural (Node_Vecs.Length (Sc.Used_Types)) loop
+                     declare
+                        UT : constant Node_Id := Node_Vecs.Element (Sc.Used_Types, It_5);
+                     begin
+                        if Base_Type_Decl (UT) = BT or else Full_Type_Decl (UT) = Full_Type_Decl (BT) then
+                           return True;
+                        end if;
+                     end;
+                  end loop;
+               end;
             end loop;
 
             -- RM 10.1.1(12): Ancestor library package declarations are directly visible
@@ -1391,8 +1443,7 @@ package body A95_Sem.Exprs is
          declare
             DN : constant Node_Id := List_Item (IR.L1, J);
          begin
-            Comps.Append
-              ((Def_Name   => DN,
+            Comp_Vecs.Append (Comps, (Def_Name   => DN,
                 Decl_Node  => Item,
                 Name_Lower => Lower_Name (DN),
                 Comp_Type  => CT,
@@ -1479,8 +1530,7 @@ package body A95_Sem.Exprs is
             begin
                if VR.Elem_Kind = A_Definition
                  and then VR.Def_Kind = A_Type_Definition
-                 and then VR.Type_Kind in
-                     A_Derived_Type_Definition | A_Derived_Record_Extension_Definition
+                 and then (VR.Type_Kind = A_Derived_Type_Definition or else VR.Type_Kind = A_Derived_Record_Extension_Definition)
                  and then Node_Valid (VR.C1)
                then
                   declare
@@ -1512,11 +1562,8 @@ package body A95_Sem.Exprs is
       Include_Discs    : Boolean := True;
       Visible_Only     : Boolean := False)
    is
-      FT     : constant Node_Id :=
-        (if Visible_Only then Base_Type_Decl (Type_Decl) else Full_Type_Decl (Type_Decl));
-      Stop_F : constant Node_Id :=
-        (if Node_Valid (Stop_At_Ancestor) then Full_Type_Decl (Stop_At_Ancestor)
-         else Nil_Node_Id);
+      FT     : Node_Id := Full_Type_Decl (Type_Decl);
+      Stop_F : Node_Id := Nil_Node_Id;
 
       function Next_Parent_View (Child_D, Raw_Par : Node_Id) return Node_Id is
          PB : constant Node_Id := Base_Type_Decl (Raw_Par);
@@ -1527,8 +1574,7 @@ package body A95_Sem.Exprs is
          if not Visible_Only then
             return Full_Type_Decl (PB);
          end if;
-         if Get_Node (PB).Decl_Kind in
-           A_Private_Type_Declaration | A_Private_Extension_Declaration
+         if (Get_Node (PB).Decl_Kind = A_Private_Type_Declaration or else Get_Node (PB).Decl_Kind = A_Private_Extension_Declaration)
          then
             if Decl_Can_See_Private_Of (Child_D, PB) then
                return Full_Type_Decl (PB);
@@ -1601,6 +1647,12 @@ package body A95_Sem.Exprs is
          return Parent_Type_Of_Derived (S, D);
       end Declared_Parent_Type;
    begin
+      if Visible_Only then
+         FT := Base_Type_Decl (Type_Decl);
+      end if;
+      if Node_Valid (Stop_At_Ancestor) then
+         Stop_F := Full_Type_Decl (Stop_At_Ancestor);
+      end if;
       if not Node_Valid (FT) or else (Node_Valid (Stop_F) and then Full_Type_Decl (FT) = Stop_F) then
          return;
       end if;
@@ -1636,8 +1688,7 @@ package body A95_Sem.Exprs is
                               declare
                                  DN : constant Node_Id := List_Item (DR.L1, J);
                               begin
-                                 Comps.Append
-                                   ((Def_Name   => DN,
+                                 Comp_Vecs.Append (Comps, (Def_Name   => DN,
                                      Decl_Node  => Disc,
                                      Name_Lower => Lower_Name (DN),
                                      Comp_Type  => DT,
@@ -1688,11 +1739,15 @@ package body A95_Sem.Exprs is
 
                   when A_Derived_Record_Extension_Definition =>
                      declare
-                        Raw_P : constant Node_Id :=
-                          (if Visible_Only then Declared_Parent_Type (FT)
-                           else Parent_Type_Of_Derived (S, FT));
-                        Par_V : constant Node_Id := Next_Parent_View (FT, Raw_P);
+                        Raw_P : Node_Id := Nil_Node_Id;
+                        Par_V : Node_Id := Nil_Node_Id;
                      begin
+                        if Visible_Only then
+                           Raw_P := Declared_Parent_Type (FT);
+                        else
+                           Raw_P := Parent_Type_Of_Derived (S, FT);
+                        end if;
+                        Par_V := Next_Parent_View (FT, Raw_P);
                         if Node_Valid (Par_V) and then Par_V /= FT
                           and then Full_Type_Decl (Par_V) /= FT
                         then
@@ -1710,11 +1765,15 @@ package body A95_Sem.Exprs is
 
                   when A_Derived_Type_Definition =>
                      declare
-                        Raw_P : constant Node_Id :=
-                          (if Visible_Only then Declared_Parent_Type (FT)
-                           else Parent_Type_Of_Derived (S, FT));
-                        Par_V : constant Node_Id := Next_Parent_View (FT, Raw_P);
+                        Raw_P : Node_Id := Nil_Node_Id;
+                        Par_V : Node_Id := Nil_Node_Id;
                      begin
+                        if Visible_Only then
+                           Raw_P := Declared_Parent_Type (FT);
+                        else
+                           Raw_P := Parent_Type_Of_Derived (S, FT);
+                        end if;
+                        Par_V := Next_Parent_View (FT, Raw_P);
                         if Node_Valid (Par_V) and then Par_V /= FT
                           and then Full_Type_Decl (Par_V) /= FT
                         then
@@ -1735,12 +1794,17 @@ package body A95_Sem.Exprs is
                -- RM 12.5.1(20): A formal derived type inherits components and
                -- discriminants from its ancestor type (respecting private-part visibility).
                declare
-                  Raw_P : constant Node_Id :=
-                    (if Visible_Only then Declared_Parent_Type (FT)
-                     elsif Node_Valid (VR.Sem_Type) then VR.Sem_Type
-                     else Parent_Type_Of_Derived (S, FT));
-                  Par_V : constant Node_Id := Next_Parent_View (FT, Raw_P);
+                  Raw_P : Node_Id := Nil_Node_Id;
+                  Par_V : Node_Id := Nil_Node_Id;
                begin
+                  if Visible_Only then
+                     Raw_P := Declared_Parent_Type (FT);
+                  elsif Node_Valid (VR.Sem_Type) then
+                     Raw_P := VR.Sem_Type;
+                  else
+                     Raw_P := Parent_Type_Of_Derived (S, FT);
+                  end if;
+                  Par_V := Next_Parent_View (FT, Raw_P);
                   if Node_Valid (Par_V) and then Par_V /= FT
                     and then Full_Type_Decl (Par_V) /= FT
                   then
@@ -1763,9 +1827,13 @@ package body A95_Sem.Exprs is
       Result    : Node_Vecs.Vector;
       Spec_T    : constant Node_Id := Specific_Type_Of (Type_Id);
       Is_Opaque : constant Boolean := Is_Opaque_Private_In_View (S, Spec_T);
-      FT        : constant Node_Id :=
-        (if Is_Opaque then Base_Type_Decl (Spec_T) else Full_Type_Decl (Spec_T));
+      FT        : Node_Id := Nil_Node_Id;
    begin
+      if Is_Opaque then
+         FT := Base_Type_Decl (Spec_T);
+      else
+         FT := Full_Type_Decl (Spec_T);
+      end if;
       if not Node_Valid (FT) then
          return Result;
       end if;
@@ -1777,7 +1845,7 @@ package body A95_Sem.Exprs is
             Found    : constant Node_Vecs.Vector :=
               Lookup_Selected (S, FT, Selector, Include_Priv => Inc_Priv);
          begin
-            if not Found.Is_Empty then
+            if not Node_Vecs.Is_Empty (Found) then
                return Found;
             end if;
          end;
@@ -1786,19 +1854,22 @@ package body A95_Sem.Exprs is
       -- 2. For records (and derived record extensions / private extensions),
       -- scan ONLY visible components per RM 7.3(10) & AI-00157.
       if Is_Record (Full_Type_Decl (Spec_T))
-        or else Get_Node (FT).Decl_Kind in
-          A_Private_Type_Declaration | A_Private_Extension_Declaration
+        or else (Get_Node (FT).Decl_Kind = A_Private_Type_Declaration or else Get_Node (FT).Decl_Kind = A_Private_Extension_Declaration)
       then
          declare
             Comps : Comp_Vecs.Vector;
          begin
             Collect_Record_Components
               (S, FT, Nil_Node_Id, True, Comps, Visible_Only => True);
-            for C of Comps loop
-               if C.Name_Lower = Selector then
-                  Result.Append (C.Def_Name);
-                  return Result;
-               end if;
+            for It_6 in 1 .. Natural (Comp_Vecs.Length (Comps)) loop
+               declare
+                  C : constant Record_Comp := Comp_Vecs.Element (Comps, It_6);
+               begin
+                  if C.Name_Lower = Selector then
+                     Node_Vecs.Append (Result, C.Def_Name);
+                     return Result;
+                  end if;
+               end;
             end loop;
          end;
       end if;
@@ -1808,11 +1879,7 @@ package body A95_Sem.Exprs is
          TR : constant Node_Rec := Get_Node (FT);
       begin
          if TR.Elem_Kind = A_Declaration
-           and then TR.Decl_Kind in
-               A_Task_Type_Declaration
-             | A_Single_Task_Declaration
-             | A_Protected_Type_Declaration
-             | A_Single_Protected_Declaration
+           and then (TR.Decl_Kind = A_Task_Type_Declaration or else TR.Decl_Kind = A_Single_Task_Declaration or else TR.Decl_Kind = A_Protected_Type_Declaration or else TR.Decl_Kind = A_Single_Protected_Declaration)
            and then Node_Valid (TR.C2)
          then
             declare
@@ -1828,7 +1895,7 @@ package body A95_Sem.Exprs is
                               DN : constant Node_Id := List_Item (Get_Node (Item).L1, J);
                            begin
                               if Lower_Name (DN) = Selector then
-                                 Result.Append (DN);
+                                 Node_Vecs.Append (Result, DN);
                               end if;
                            end;
                         end loop;
@@ -1848,8 +1915,8 @@ package body A95_Sem.Exprs is
 
    function In_Protected_Function (S : Sem_Context) return Boolean is
    begin
-      if not S.Subp_Stack.Is_Empty then
-         return S.Subp_Stack.Last_Element.Is_Prot_Func;
+      if not Subp_Ctx_Vecs.Is_Empty (S.Subp_Stack) then
+         return Subp_Ctx_Vecs.Last_Element (S.Subp_Stack).Is_Prot_Func;
       end if;
       return False;
    end In_Protected_Function;
@@ -1869,19 +1936,16 @@ package body A95_Sem.Exprs is
       if Node_Valid (First_Def_Name (Decl)) then
          D_Name := Lower_Name (First_Def_Name (Decl));
       end if;
-      for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+      for I in reverse Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
          declare
-            Sc : constant Scope_Rec := S.Scopes.Element (I);
+            Sc : constant Scope_Rec := Scope_Vecs.Element (S.Scopes, I);
          begin
-            if Sc.Kind in SK_Record | SK_Task | SK_Protected
+            if (Sc.Kind = SK_Record or else Sc.Kind = SK_Task or else Sc.Kind = SK_Protected)
               and then Node_Valid (Sc.Owner_Node)
             then
                if Sc.Owner_Node = Decl then
                   return Sc.Owner_Node;
-               elsif Get_Node (Decl).Decl_Kind in
-                 An_Incomplete_Type_Declaration
-                 | A_Private_Type_Declaration
-                 | A_Private_Extension_Declaration
+               elsif (Get_Node (Decl).Decl_Kind = An_Incomplete_Type_Declaration or else Get_Node (Decl).Decl_Kind = A_Private_Type_Declaration or else Get_Node (Decl).Decl_Kind = A_Private_Extension_Declaration)
                  and then D_Name /= Nil_Name_Id
                  and then Node_Valid (First_Def_Name (Sc.Owner_Node))
                  and then Lower_Name (First_Def_Name (Sc.Owner_Node)) = D_Name
@@ -1913,11 +1977,13 @@ package body A95_Sem.Exprs is
          case R.Expr_Kind is
             when An_Identifier =>
                declare
-                  Decl : constant Node_Id :=
-                    (if Node_Valid (R.Sem_Decl) then R.Sem_Decl
-                     elsif Node_Valid (R.Sem_Def) then Decl_Of_Def_Name (R.Sem_Def)
-                     else Nil_Node_Id);
+                  Decl : Node_Id := Nil_Node_Id;
                begin
+                  if Node_Valid (R.Sem_Decl) then
+                     Decl := R.Sem_Decl;
+                  elsif Node_Valid (R.Sem_Def) then
+                     Decl := Decl_Of_Def_Name (R.Sem_Def);
+                  end if;
                   if not Node_Valid (Decl) then
                      return False;
                   end if;
@@ -1928,7 +1994,7 @@ package body A95_Sem.Exprs is
                         when A_Variable_Declaration =>
                            return not DR.Is_Constant;
                         when A_Parameter_Specification =>
-                           return DR.Mode_Kind in An_Out_Mode | An_In_Out_Mode;
+                           return (DR.Mode_Kind = An_Out_Mode or else DR.Mode_Kind = An_In_Out_Mode);
                         when A_Formal_Object_Declaration =>
                            return DR.Mode_Kind = An_In_Out_Mode;
                         when An_Object_Renaming_Declaration =>
@@ -1969,11 +2035,13 @@ package body A95_Sem.Exprs is
 
             when A_Selected_Component =>
                declare
-                  Sel_Decl : constant Node_Id :=
-                    (if Node_Valid (R.Sem_Decl) then R.Sem_Decl
-                     elsif Node_Valid (R.Sem_Def) then Decl_Of_Def_Name (R.Sem_Def)
-                     else Nil_Node_Id);
+                  Sel_Decl : Node_Id := Nil_Node_Id;
                begin
+                  if Node_Valid (R.Sem_Decl) then
+                     Sel_Decl := R.Sem_Decl;
+                  elsif Node_Valid (R.Sem_Def) then
+                     Sel_Decl := Decl_Of_Def_Name (R.Sem_Def);
+                  end if;
                   if not Node_Valid (Sel_Decl) then
                      return False;
                   end if;
@@ -1996,7 +2064,7 @@ package body A95_Sem.Exprs is
                      elsif DR.Decl_Kind = A_Variable_Declaration then
                         return not DR.Is_Constant;
                      elsif DR.Decl_Kind = A_Parameter_Specification then
-                        return DR.Mode_Kind in An_Out_Mode | An_In_Out_Mode;
+                        return (DR.Mode_Kind = An_Out_Mode or else DR.Mode_Kind = An_In_Out_Mode);
                      elsif DR.Decl_Kind = An_Object_Renaming_Declaration then
                         return not DR.Is_Constant;
                      end if;
@@ -2053,11 +2121,13 @@ package body A95_Sem.Exprs is
 
             when An_Identifier =>
                declare
-                  Decl : constant Node_Id :=
-                    (if Node_Valid (R.Sem_Decl) then R.Sem_Decl
-                     elsif Node_Valid (R.Sem_Def) then Decl_Of_Def_Name (R.Sem_Def)
-                     else Nil_Node_Id);
+                  Decl : Node_Id := Nil_Node_Id;
                begin
+                  if Node_Valid (R.Sem_Decl) then
+                     Decl := R.Sem_Decl;
+                  elsif Node_Valid (R.Sem_Def) then
+                     Decl := Decl_Of_Def_Name (R.Sem_Def);
+                  end if;
                   if not Node_Valid (Decl) then
                      return False;
                   end if;
@@ -2069,7 +2139,7 @@ package body A95_Sem.Exprs is
                      end if;
                      -- RM 3.10(9): formal parameter or generic formal object of a tagged
                      -- type is implicitly aliased.
-                     if DR.Decl_Kind in A_Parameter_Specification | A_Formal_Object_Declaration
+                     if (DR.Decl_Kind = A_Parameter_Specification or else DR.Decl_Kind = A_Formal_Object_Declaration)
                        and then Is_Tagged (Decl_Type (S, Decl))
                      then
                         return True;
@@ -2099,11 +2169,13 @@ package body A95_Sem.Exprs is
 
             when A_Selected_Component =>
                declare
-                  Decl : constant Node_Id :=
-                    (if Node_Valid (R.Sem_Decl) then R.Sem_Decl
-                     elsif Node_Valid (R.Sem_Def) then Decl_Of_Def_Name (R.Sem_Def)
-                     else Nil_Node_Id);
+                  Decl : Node_Id := Nil_Node_Id;
                begin
+                  if Node_Valid (R.Sem_Decl) then
+                     Decl := R.Sem_Decl;
+                  elsif Node_Valid (R.Sem_Def) then
+                     Decl := Decl_Of_Def_Name (R.Sem_Def);
+                  end if;
                   if not Node_Valid (Decl) then
                      return False;
                   end if;
@@ -2120,7 +2192,7 @@ package body A95_Sem.Exprs is
                            return CDR.Is_Aliased or else CDR.Trait_Kind = An_Aliased_Trait;
                         end;
                      end if;
-                     if DR.Decl_Kind in A_Parameter_Specification | A_Formal_Object_Declaration
+                     if (DR.Decl_Kind = A_Parameter_Specification or else DR.Decl_Kind = A_Formal_Object_Declaration)
                        and then Is_Tagged (Decl_Type (S, Decl))
                      then
                         return True;
@@ -2197,11 +2269,13 @@ package body A95_Sem.Exprs is
 
             when An_Identifier =>
                declare
-                  Decl : constant Node_Id :=
-                    (if Node_Valid (R.Sem_Decl) then R.Sem_Decl
-                     elsif Node_Valid (R.Sem_Def) then Decl_Of_Def_Name (R.Sem_Def)
-                     else Nil_Node_Id);
+                  Decl : Node_Id := Nil_Node_Id;
                begin
+                  if Node_Valid (R.Sem_Decl) then
+                     Decl := R.Sem_Decl;
+                  elsif Node_Valid (R.Sem_Def) then
+                     Decl := Decl_Of_Def_Name (R.Sem_Def);
+                  end if;
                   if Node_Valid (Decl) then
                      return Accessibility_Level (Decl);
                   end if;
@@ -2209,11 +2283,13 @@ package body A95_Sem.Exprs is
 
             when A_Selected_Component =>
                declare
-                  Decl : constant Node_Id :=
-                    (if Node_Valid (R.Sem_Decl) then R.Sem_Decl
-                     elsif Node_Valid (R.Sem_Def) then Decl_Of_Def_Name (R.Sem_Def)
-                     else Nil_Node_Id);
+                  Decl : Node_Id := Nil_Node_Id;
                begin
+                  if Node_Valid (R.Sem_Decl) then
+                     Decl := R.Sem_Decl;
+                  elsif Node_Valid (R.Sem_Def) then
+                     Decl := Decl_Of_Def_Name (R.Sem_Def);
+                  end if;
                   if Node_Valid (Decl)
                     and then Get_Node (Decl).Decl_Kind = A_Component_Declaration
                   then
@@ -2280,31 +2356,32 @@ package body A95_Sem.Exprs is
                return True;
             end if;
          end;
-         for Sc of S.Scopes loop
-            if Node_Valid (Sc.Owner_Node) then
-               declare
-                  ORec : constant Node_Rec := Get_Node (Sc.Owner_Node);
-                  Tmpl : Node_Id := Nil_Node_Id;
-               begin
-                  if ORec.Is_Part_Of_Instance and then Node_Valid (ORec.Sem_Inst_From) then
-                     Tmpl := ORec.Sem_Inst_From;
-                  elsif ORec.Decl_Kind in
-                    A_Package_Instantiation
-                    | A_Procedure_Instantiation
-                    | A_Function_Instantiation
-                    and then Node_Valid (ORec.Sem_Extra)
-                  then
-                     Tmpl := Get_Node (ORec.Sem_Extra).Sem_Inst_From;
-                  end if;
-                  if Node_Valid (Tmpl)
-                    and then (Cur_P = Tmpl
-                              or else Cur_P = Get_Node (Tmpl).Sem_Body
-                              or else Cur_P = Get_Node (Tmpl).Sem_Decl)
-                  then
-                     return True;
-                  end if;
-               end;
-            end if;
+         for It_7 in 1 .. Natural (Scope_Vecs.Length (S.Scopes)) loop
+            declare
+               Sc : constant Scope_Rec := Scope_Vecs.Element (S.Scopes, It_7);
+            begin
+               if Node_Valid (Sc.Owner_Node) then
+                  declare
+                     ORec : constant Node_Rec := Get_Node (Sc.Owner_Node);
+                     Tmpl : Node_Id := Nil_Node_Id;
+                  begin
+                     if ORec.Is_Part_Of_Instance and then Node_Valid (ORec.Sem_Inst_From) then
+                        Tmpl := ORec.Sem_Inst_From;
+                     elsif (ORec.Decl_Kind = A_Package_Instantiation or else ORec.Decl_Kind = A_Procedure_Instantiation or else ORec.Decl_Kind = A_Function_Instantiation)
+                       and then Node_Valid (ORec.Sem_Extra)
+                     then
+                        Tmpl := Get_Node (ORec.Sem_Extra).Sem_Inst_From;
+                     end if;
+                     if Node_Valid (Tmpl)
+                       and then (Cur_P = Tmpl
+                                 or else Cur_P = Get_Node (Tmpl).Sem_Body
+                                 or else Cur_P = Get_Node (Tmpl).Sem_Decl)
+                     then
+                        return True;
+                     end if;
+                  end;
+               end if;
+            end;
          end loop;
          Cur_P := Get_Node (Cur_P).Parent;
       end loop;
@@ -2326,12 +2403,16 @@ package body A95_Sem.Exprs is
          if not Node_Valid (N) then
             return;
          end if;
-         for Existing of Result loop
-            if Existing = N then
-               return;
-            end if;
+         for It_8 in 1 .. Natural (Node_Vecs.Length (Result)) loop
+            declare
+               Existing : constant Node_Id := Node_Vecs.Element (Result, It_8);
+            begin
+               if Existing = N then
+                  return;
+               end if;
+            end;
          end loop;
-         Result.Append (N);
+         Node_Vecs.Append (Result, N);
       end Append_Unique;
 
       function Def_Lower_Name (Decl : Node_Id) return Name_Id is
@@ -2361,7 +2442,7 @@ package body A95_Sem.Exprs is
             SR : constant Node_Rec := Get_Node (Sc_Owner);
             DR : constant Node_Rec := Get_Node (D);
          begin
-            if SR.Elem_Kind in A_Declaration | A_Statement then
+            if (SR.Elem_Kind = A_Declaration or else SR.Elem_Kind = A_Statement) then
                if SR.Sem_Decl = D or else SR.Sem_Body = D then
                   return True;
                end if;
@@ -2395,7 +2476,7 @@ package body A95_Sem.Exprs is
             -- enclosing region's prefix (e.g., "+".X inside overriding "+").
             if SR.Elem_Kind = A_Declaration
               and then DR.Elem_Kind = A_Declaration
-              and then SR.Decl_Kind in A_Procedure_Body_Declaration | A_Function_Body_Declaration
+              and then (SR.Decl_Kind = A_Procedure_Body_Declaration or else SR.Decl_Kind = A_Function_Body_Declaration)
               and then not Node_Valid (SR.Sem_Decl)
               and then (DR.Is_Part_Of_Implicit
                         or else DR.Is_Part_Of_Inherited
@@ -2449,8 +2530,7 @@ package body A95_Sem.Exprs is
          if Get_Node (D).Decl_Kind = A_Constant_Declaration
            and then Get_Node (D).Is_Part_Of_Implicit
            and then Node_Valid (Get_Node (D).Sem_Decl)
-           and then Get_Node (Get_Node (D).Sem_Decl).Decl_Kind in
-               A_Task_Type_Declaration | A_Protected_Type_Declaration
+           and then (Get_Node (Get_Node (D).Sem_Decl).Decl_Kind = A_Task_Type_Declaration or else Get_Node (Get_Node (D).Sem_Decl).Decl_Kind = A_Protected_Type_Declaration)
          then
             D := Get_Node (D).Sem_Decl;
          end if;
@@ -2458,46 +2538,22 @@ package body A95_Sem.Exprs is
          if Is_Package_Decl (D) then
             Append_Unique (Resolve_Owner (S, D));
          elsif Get_Node (D).Elem_Kind = A_Statement
-           and then Get_Node (D).Stmt_Kind in
-               A_Block_Statement
-             | A_Loop_Statement
-             | A_While_Loop_Statement
-             | A_For_Loop_Statement
+           and then (Get_Node (D).Stmt_Kind = A_Block_Statement or else Get_Node (D).Stmt_Kind = A_Loop_Statement or else Get_Node (D).Stmt_Kind = A_While_Loop_Statement or else Get_Node (D).Stmt_Kind = A_For_Loop_Statement)
          then
             -- RM 4.1.3(13): Expanded name selecting an enclosing named block or loop
             -- (e.g. T.BLK.B or C83033A.B1.RED).
-            for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
-               if S.Scopes.Element (I).Owner_Node = D then
+            for I in reverse Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
+               if Scope_Vecs.Element (S.Scopes, I).Owner_Node = D then
                   Append_Unique (D);
                   exit;
                end if;
             end loop;
-         elsif Get_Node (D).Decl_Kind in
-             A_Procedure_Declaration
-           | A_Function_Declaration
-           | A_Procedure_Body_Declaration
-           | A_Function_Body_Declaration
-           | A_Procedure_Body_Stub
-           | A_Function_Body_Stub
-           | A_Package_Body_Stub
-           | A_Generic_Package_Declaration
-           | A_Generic_Procedure_Declaration
-           | A_Generic_Function_Declaration
-           | A_Task_Type_Declaration
-           | A_Single_Task_Declaration
-           | A_Protected_Type_Declaration
-           | A_Single_Protected_Declaration
-           | A_Task_Body_Declaration
-           | A_Protected_Body_Declaration
-           | A_Task_Body_Stub
-           | A_Protected_Body_Stub
-           | An_Entry_Declaration
-           | An_Entry_Body_Declaration
+         elsif (Get_Node (D).Decl_Kind = A_Procedure_Declaration or else Get_Node (D).Decl_Kind = A_Function_Declaration or else Get_Node (D).Decl_Kind = A_Procedure_Body_Declaration or else Get_Node (D).Decl_Kind = A_Function_Body_Declaration or else Get_Node (D).Decl_Kind = A_Procedure_Body_Stub or else Get_Node (D).Decl_Kind = A_Function_Body_Stub or else Get_Node (D).Decl_Kind = A_Package_Body_Stub or else Get_Node (D).Decl_Kind = A_Generic_Package_Declaration or else Get_Node (D).Decl_Kind = A_Generic_Procedure_Declaration or else Get_Node (D).Decl_Kind = A_Generic_Function_Declaration or else Get_Node (D).Decl_Kind = A_Task_Type_Declaration or else Get_Node (D).Decl_Kind = A_Single_Task_Declaration or else Get_Node (D).Decl_Kind = A_Protected_Type_Declaration or else Get_Node (D).Decl_Kind = A_Single_Protected_Declaration or else Get_Node (D).Decl_Kind = A_Task_Body_Declaration or else Get_Node (D).Decl_Kind = A_Protected_Body_Declaration or else Get_Node (D).Decl_Kind = A_Task_Body_Stub or else Get_Node (D).Decl_Kind = A_Protected_Body_Stub or else Get_Node (D).Decl_Kind = An_Entry_Declaration or else Get_Node (D).Decl_Kind = An_Entry_Body_Declaration)
          then
             -- Enclosing declarative region expanded name (RM 4.1.3(9),(13))
-            for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+            for I in reverse Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
                declare
-                  Sc_Own : constant Node_Id := S.Scopes.Element (I).Owner_Node;
+                  Sc_Own : constant Node_Id := Scope_Vecs.Element (S.Scopes, I).Owner_Node;
                begin
                   if Scope_Matches_Decl (Sc_Own, D) then
                      if Get_Node (Sc_Own).Elem_Kind = A_Declaration
@@ -2511,11 +2567,9 @@ package body A95_Sem.Exprs is
                         -- (Owner_Node of SK_Generic holding the generic formals, RM 4.1.3(13)),
                         -- but NOT inside an instantiation where Sc_Own already holds the
                         -- instantiated formal aliases.
-                        if Get_Node (D).Decl_Kind in
-                          A_Generic_Procedure_Declaration | A_Generic_Function_Declaration
+                        if (Get_Node (D).Decl_Kind = A_Generic_Procedure_Declaration or else Get_Node (D).Decl_Kind = A_Generic_Function_Declaration)
                           and then not Get_Node (Sc_Own).Is_Part_Of_Instance
-                          and then Get_Node (Sc_Own).Decl_Kind not in
-                            A_Procedure_Instantiation | A_Function_Instantiation
+                          and then (Get_Node (Sc_Own).Decl_Kind /= A_Procedure_Instantiation and then Get_Node (Sc_Own).Decl_Kind /= A_Function_Instantiation)
                         then
                            Append_Unique (D);
                         end if;
@@ -2553,10 +2607,7 @@ package body A95_Sem.Exprs is
                   begin
                      if Node_Valid (Orig_D)
                        and then Get_Node (Orig_D).Elem_Kind = A_Declaration
-                       and then Get_Node (Orig_D).Decl_Kind in
-                           A_Package_Declaration
-                         | A_Package_Renaming_Declaration
-                         | A_Package_Instantiation
+                       and then (Get_Node (Orig_D).Decl_Kind = A_Package_Declaration or else Get_Node (Orig_D).Decl_Kind = A_Package_Renaming_Declaration or else Get_Node (Orig_D).Decl_Kind = A_Package_Instantiation)
                        and then not Is_Declared_In_Generic_Template (S, Orig_D)
                      then
                         Append_Unique (Resolve_Owner (S, Orig_D));
@@ -2570,27 +2621,27 @@ package body A95_Sem.Exprs is
                     Lookup_Direct
                       (S, LName, Allow_Ops => (R.Expr_Kind = An_Operator_Symbol));
                begin
-                  for Def of Found loop
-                     Match_Decl_As_Scope (Def);
+                  for It_9 in 1 .. Natural (Node_Vecs.Length (Found)) loop
+                     declare
+                        Def : constant Node_Id := Node_Vecs.Element (Found, It_9);
+                     begin
+                        Match_Decl_As_Scope (Def);
+                     end;
                   end loop;
                end;
 
                -- Enclosing named block / loop statement expanded name
                if R.Expr_Kind = An_Identifier then
-                  for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+                  for I in reverse Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
                      declare
-                        Sc_Own : constant Node_Id := S.Scopes.Element (I).Owner_Node;
+                        Sc_Own : constant Node_Id := Scope_Vecs.Element (S.Scopes, I).Owner_Node;
                      begin
                         if Node_Valid (Sc_Own) then
                            declare
                               ORec : constant Node_Rec := Get_Node (Sc_Own);
                            begin
                               if ORec.Elem_Kind = A_Statement
-                                and then ORec.Stmt_Kind in
-                                    A_Block_Statement
-                                  | A_Loop_Statement
-                                  | A_While_Loop_Statement
-                                  | A_For_Loop_Statement
+                                and then (ORec.Stmt_Kind = A_Block_Statement or else ORec.Stmt_Kind = A_Loop_Statement or else ORec.Stmt_Kind = A_While_Loop_Statement or else ORec.Stmt_Kind = A_For_Loop_Statement)
                                 and then Node_Valid (ORec.C1)
                                 and then Lower_Name (ORec.C1) = Lower_Name (Prefix)
                               then
@@ -2608,16 +2659,24 @@ package body A95_Sem.Exprs is
                     Try_Resolve_Scope_Prefixes (S, R.C1);
                begin
                   if Node_Valid (R.C2) then
-                     for Par_Scope of Par_Scopes loop
+                     for It_10 in 1 .. Natural (Node_Vecs.Length (Par_Scopes)) loop
                         declare
-                           Found : constant Node_Vecs.Vector :=
-                             Lookup_Selected
-                               (S, Par_Scope, Lower_Name (R.C2),
-                                Include_Priv => Can_See_Private_Part (S, Par_Scope));
+                           Par_Scope : constant Node_Id := Node_Vecs.Element (Par_Scopes, It_10);
                         begin
-                           for Def of Found loop
-                              Match_Decl_As_Scope (Def);
-                           end loop;
+                           declare
+                              Found : constant Node_Vecs.Vector :=
+                                Lookup_Selected
+                                  (S, Par_Scope, Lower_Name (R.C2),
+                                   Include_Priv => Can_See_Private_Part (S, Par_Scope));
+                           begin
+                              for It_11 in 1 .. Natural (Node_Vecs.Length (Found)) loop
+                                 declare
+                                    Def : constant Node_Id := Node_Vecs.Element (Found, It_11);
+                                 begin
+                                    Match_Decl_As_Scope (Def);
+                                 end;
+                              end loop;
+                           end;
                         end;
                      end loop;
                   end if;
@@ -2637,8 +2696,8 @@ package body A95_Sem.Exprs is
    is
       Scopes : constant Node_Vecs.Vector := Try_Resolve_Scope_Prefixes (S, Prefix);
    begin
-      if not Scopes.Is_Empty then
-         return Scopes.First_Element;
+      if not Node_Vecs.Is_Empty (Scopes) then
+         return Node_Vecs.First_Element (Scopes);
       end if;
       return Nil_Node_Id;
    end Try_Resolve_Scope_Prefix;
@@ -2689,11 +2748,11 @@ package body A95_Sem.Exprs is
                if R.Is_Part_Of_Instance and then Node_Valid (R.Sem_Inst_From) then
                   declare
                      Tmpl : constant Node_Rec := Get_Node (R.Sem_Inst_From);
-                     TT   : constant Node_Id  :=
-                       (if Node_Valid (Tmpl.Sem_Decl) and then Is_Type_Decl_Node (Tmpl.Sem_Decl)
-                        then Tmpl.Sem_Decl
-                        else Nil_Node_Id);
+                     TT   : Node_Id  := Nil_Node_Id;
                   begin
+                     if Node_Valid (Tmpl.Sem_Decl) and then Is_Type_Decl_Node (Tmpl.Sem_Decl) then
+                        TT := Tmpl.Sem_Decl;
+                     end if;
                      if Node_Valid (TT)
                        and then Get_Node (TT).Decl_Kind /= A_Formal_Type_Declaration
                        and then not Get_Node (TT).Is_Part_Of_Instance
@@ -2717,17 +2776,21 @@ package body A95_Sem.Exprs is
                   Found : constant Node_Vecs.Vector :=
                     Lookup_Direct (S, Lower_Name (Mark), Allow_Ops => False);
                begin
-                  for Def of Found loop
+                  for It_12 in 1 .. Natural (Node_Vecs.Length (Found)) loop
                      declare
-                        D : constant Node_Id := Decl_Of_Def_Name (Def);
+                        Def : constant Node_Id := Node_Vecs.Element (Found, It_12);
                      begin
-                        if Is_Type_Decl_Node (D) then
-                           if Commit then
-                              Set_Name_Sem (Mark, Def, D, D);
+                        declare
+                           D : constant Node_Id := Decl_Of_Def_Name (Def);
+                        begin
+                           if Is_Type_Decl_Node (D) then
+                              if Commit then
+                                 Set_Name_Sem (Mark, Def, D, D);
+                              end if;
+                              Res_T := D;
+                              return;
                            end if;
-                           Res_T := D;
-                           return;
-                        end if;
+                        end;
                      end;
                   end loop;
                end;
@@ -2737,33 +2800,41 @@ package body A95_Sem.Exprs is
                declare
                   Owners : constant Node_Vecs.Vector := Try_Resolve_Scope_Prefixes (S, R.C1);
                begin
-                  if Owners.Is_Empty then
+                  if Node_Vecs.Is_Empty (Owners) then
                      Err_Node := R.C1;
                      Err_Kind := SM_Bad_Prefix;
                      return;
                   end if;
                   if Node_Valid (R.C2) then
-                     for Owner of Owners loop
+                     for It_13 in 1 .. Natural (Node_Vecs.Length (Owners)) loop
                         declare
-                           Found : constant Node_Vecs.Vector :=
-                             Lookup_Selected
-                               (S, Owner, Lower_Name (R.C2),
-                                Include_Priv => Can_See_Private_Part (S, Owner));
+                           Owner : constant Node_Id := Node_Vecs.Element (Owners, It_13);
                         begin
-                           for Def of Found loop
-                              declare
-                                 D : constant Node_Id := Decl_Of_Def_Name (Def);
-                              begin
-                                 if Is_Type_Decl_Node (D) then
-                                    if Commit then
-                                       Set_Name_Sem (R.C1, First_Def_Name (Owner), Owner);
-                                       Set_Name_Sem (Mark, Def, D, D);
-                                    end if;
-                                    Res_T := D;
-                                    return;
-                                 end if;
-                              end;
-                           end loop;
+                           declare
+                              Found : constant Node_Vecs.Vector :=
+                                Lookup_Selected
+                                  (S, Owner, Lower_Name (R.C2),
+                                   Include_Priv => Can_See_Private_Part (S, Owner));
+                           begin
+                              for It_14 in 1 .. Natural (Node_Vecs.Length (Found)) loop
+                                 declare
+                                    Def : constant Node_Id := Node_Vecs.Element (Found, It_14);
+                                 begin
+                                    declare
+                                       D : constant Node_Id := Decl_Of_Def_Name (Def);
+                                    begin
+                                       if Is_Type_Decl_Node (D) then
+                                          if Commit then
+                                             Set_Name_Sem (R.C1, First_Def_Name (Owner), Owner);
+                                             Set_Name_Sem (Mark, Def, D, D);
+                                          end if;
+                                          Res_T := D;
+                                          return;
+                                       end if;
+                                    end;
+                                 end;
+                              end loop;
+                           end;
                         end;
                      end loop;
                   end if;
@@ -2887,8 +2958,11 @@ package body A95_Sem.Exprs is
    is
       R : constant Node_Rec := Get_Node (Agg);
    begin
-      -- RM 4.3(3): Expected type for an aggregate shall be nonlimited
-      if not Node_Valid (Expected_T) or else Is_Limited_In_View (S, Expected_T) then
+      -- RM 4.3(3): Expected type for an aggregate shall be nonlimited and non-private
+      if not Node_Valid (Expected_T)
+        or else Is_Limited_In_View (S, Expected_T)
+        or else Is_Opaque_Private_In_View (S, Expected_T)
+      then
          return False;
       end if;
 
@@ -3008,15 +3082,14 @@ package body A95_Sem.Exprs is
               and then (Get_Node (Get_Node (Full).C2).Type_Kind = A_Derived_Type_Definition
                         or else (Get_Node (Get_Node (Full).C2).Type_Kind =
                                    A_Derived_Record_Extension_Definition
-                                 and then AK in
-                                   A_Read_Attribute | A_Write_Attribute | An_Output_Attribute))
+                                 and then (AK = A_Read_Attribute or else AK = A_Write_Attribute or else AK = An_Output_Attribute)))
             then
                -- RM 13.13.2(9/1, 36/1): Untagged derived types inherit stream attributes;
                -- limited tagged extensions inherit/compose 'Read, 'Write (and 'Output via 'Write)
                -- from their parent type when available for the parent and extension components.
                Cur := Base_Type_Decl (Get_Node (Get_Node (Full).C2).Sem_Type);
             elsif Get_Node (Cur).Decl_Kind = A_Private_Extension_Declaration
-              and then AK in A_Read_Attribute | A_Write_Attribute | An_Output_Attribute
+              and then (AK = A_Read_Attribute or else AK = A_Write_Attribute or else AK = An_Output_Attribute)
               and then Node_Valid (Get_Node (Cur).C2)
               and then Node_Valid (Get_Node (Get_Node (Cur).C2).Sem_Type)
             then
@@ -3047,29 +3120,10 @@ package body A95_Sem.Exprs is
             if CR.Elem_Kind = A_Statement then
                return False;
             elsif CR.Elem_Kind = A_Declaration then
-               if CR.Decl_Kind in
-                   A_Parameter_Specification
-                 | A_Discriminant_Specification
-                 | A_Component_Declaration
-                 | A_Formal_Object_Declaration
-                 | A_Procedure_Declaration
-                 | A_Function_Declaration
-                 | A_Generic_Procedure_Declaration
-                 | A_Generic_Function_Declaration
-                 | An_Entry_Declaration
+               if (CR.Decl_Kind = A_Parameter_Specification or else CR.Decl_Kind = A_Discriminant_Specification or else CR.Decl_Kind = A_Component_Declaration or else CR.Decl_Kind = A_Formal_Object_Declaration or else CR.Decl_Kind = A_Procedure_Declaration or else CR.Decl_Kind = A_Function_Declaration or else CR.Decl_Kind = A_Generic_Procedure_Declaration or else CR.Decl_Kind = A_Generic_Function_Declaration or else CR.Decl_Kind = An_Entry_Declaration)
                then
                   return True;
-               elsif CR.Decl_Kind in
-                   A_Variable_Declaration
-                 | A_Constant_Declaration
-                 | An_Integer_Number_Declaration
-                 | A_Real_Number_Declaration
-                 | A_Procedure_Body_Declaration
-                 | A_Function_Body_Declaration
-                 | A_Package_Body_Declaration
-                 | A_Task_Body_Declaration
-                 | A_Protected_Body_Declaration
-                 | An_Entry_Body_Declaration
+               elsif (CR.Decl_Kind = A_Variable_Declaration or else CR.Decl_Kind = A_Constant_Declaration or else CR.Decl_Kind = An_Integer_Number_Declaration or else CR.Decl_Kind = A_Real_Number_Declaration or else CR.Decl_Kind = A_Procedure_Body_Declaration or else CR.Decl_Kind = A_Function_Body_Declaration or else CR.Decl_Kind = A_Package_Body_Declaration or else CR.Decl_Kind = A_Task_Body_Declaration or else CR.Decl_Kind = A_Protected_Body_Declaration or else CR.Decl_Kind = An_Entry_Body_Declaration)
                then
                   return False;
                end if;
@@ -3107,11 +3161,7 @@ package body A95_Sem.Exprs is
       if Cand.Kind = IK_Aggregate
         or else (Cand.Kind = IK_Paren
                  and then Eff_ER.Elem_Kind = An_Expression
-                 and then Eff_ER.Expr_Kind in
-                     A_Record_Aggregate
-                   | A_Positional_Array_Aggregate
-                   | A_Named_Array_Aggregate
-                   | An_Extension_Aggregate)
+                 and then (Eff_ER.Expr_Kind = A_Record_Aggregate or else Eff_ER.Expr_Kind = A_Positional_Array_Aggregate or else Eff_ER.Expr_Kind = A_Named_Array_Aggregate or else Eff_ER.Expr_Kind = An_Extension_Aggregate))
       then
          return Aggregate_Can_Match_Type (S, Eff_Expr, Expected_T);
       end if;
@@ -3119,9 +3169,7 @@ package body A95_Sem.Exprs is
       if Cand.Kind = IK_Allocator
         or else (Cand.Kind = IK_Paren
                  and then Eff_ER.Elem_Kind = An_Expression
-                 and then Eff_ER.Expr_Kind in
-                     An_Allocation_From_Subtype
-                   | An_Allocation_From_Qualified_Expression)
+                 and then (Eff_ER.Expr_Kind = An_Allocation_From_Subtype or else Eff_ER.Expr_Kind = An_Allocation_From_Qualified_Expression))
       then
          if not Is_Access_To_Object (Expected_T) then
             return False;
@@ -3151,7 +3199,7 @@ package body A95_Sem.Exprs is
           or else (Cand.Kind = IK_Paren
                    and then Eff_ER.Elem_Kind = An_Expression
                    and then Eff_ER.Expr_Kind = An_Attribute_Reference))
-        and then Cand.Attr_Kind in An_Access_Attribute | An_Unchecked_Access_Attribute
+        and then (Cand.Attr_Kind = An_Access_Attribute or else Cand.Attr_Kind = An_Unchecked_Access_Attribute)
       then
          return Is_Access (Expected_T);
       end if;
@@ -3253,11 +3301,11 @@ package body A95_Sem.Exprs is
       Anon_Acc   : Boolean := False) return Boolean
    is
       Cands        : Interp_Vecs.Vector;
-      Target_Desig : constant Node_Id :=
-        (if Anon_Acc and then Node_Valid (Expected_T) and then Is_Access (Expected_T)
-         then Designated_Type (Expected_T)
-         else Expected_T);
+      Target_Desig : Node_Id := Expected_T;
    begin
+      if Anon_Acc and then Node_Valid (Expected_T) and then Is_Access (Expected_T) then
+         Target_Desig := Designated_Type (Expected_T);
+      end if;
       if not Node_Valid (Expr) then
          return False;
       end if;
@@ -3275,53 +3323,57 @@ package body A95_Sem.Exprs is
       end if;
 
       Collect_Interps (S, Expr, Cands);
-      for C of Cands loop
-         if Anon_Acc then
-            if Is_Universal_Access (S, C.Result_Type) then
-               return True;
-            elsif Is_Access_To_Object (C.Result_Type) then
-               declare
-                  Desig : constant Node_Id := Designated_Type (C.Result_Type);
-               begin
+      for It_15 in 1 .. Natural (Interp_Vecs.Length (Cands)) loop
+         declare
+            C : constant Interp := Interp_Vecs.Element (Cands, It_15);
+         begin
+            if Anon_Acc then
+               if Is_Universal_Access (S, C.Result_Type) then
+                  return True;
+               elsif Is_Access_To_Object (C.Result_Type) then
+                  declare
+                     Desig : constant Node_Id := Designated_Type (C.Result_Type);
+                  begin
+                     if not Node_Valid (Target_Desig)
+                       or else Types_Match (S, Desig, Target_Desig)
+                       or else (Is_Class_Wide (Target_Desig)
+                                and then Is_Tagged (Desig)
+                                and then Is_Ancestor_Of
+                                  (Specific_Type_Of (Target_Desig), Specific_Type_Of (Desig)))
+                       or else (Any_Class
+                                and then Is_Tagged (Target_Desig)
+                                and then Is_Class_Wide (Desig)
+                                and then Full_Type_Decl (Specific_Type_Of (Desig))
+                                  = Full_Type_Decl (Specific_Type_Of (Target_Desig)))
+                     then
+                        return True;
+                     end if;
+                  end;
+               elsif C.Kind = IK_Attr
+                 and then (C.Attr_Kind = An_Access_Attribute or else C.Attr_Kind = An_Unchecked_Access_Attribute)
+               then
+                  return True;
+               elsif C.Kind = IK_Allocator then
                   if not Node_Valid (Target_Desig)
-                    or else Types_Match (S, Desig, Target_Desig)
+                    or else not Node_Valid (C.Decl_Node)
+                    or else Types_Match (S, C.Decl_Node, Target_Desig)
                     or else (Is_Class_Wide (Target_Desig)
-                             and then Is_Tagged (Desig)
+                             and then Is_Tagged (C.Decl_Node)
                              and then Is_Ancestor_Of
-                               (Specific_Type_Of (Target_Desig), Specific_Type_Of (Desig)))
+                               (Specific_Type_Of (Target_Desig), Specific_Type_Of (C.Decl_Node)))
                     or else (Any_Class
                              and then Is_Tagged (Target_Desig)
-                             and then Is_Class_Wide (Desig)
-                             and then Full_Type_Decl (Specific_Type_Of (Desig))
+                             and then Is_Class_Wide (C.Decl_Node)
+                             and then Full_Type_Decl (Specific_Type_Of (C.Decl_Node))
                                = Full_Type_Decl (Specific_Type_Of (Target_Desig)))
                   then
                      return True;
                   end if;
-               end;
-            elsif C.Kind = IK_Attr
-              and then C.Attr_Kind in An_Access_Attribute | An_Unchecked_Access_Attribute
-            then
-               return True;
-            elsif C.Kind = IK_Allocator then
-               if not Node_Valid (Target_Desig)
-                 or else not Node_Valid (C.Decl_Node)
-                 or else Types_Match (S, C.Decl_Node, Target_Desig)
-                 or else (Is_Class_Wide (Target_Desig)
-                          and then Is_Tagged (C.Decl_Node)
-                          and then Is_Ancestor_Of
-                            (Specific_Type_Of (Target_Desig), Specific_Type_Of (C.Decl_Node)))
-                 or else (Any_Class
-                          and then Is_Tagged (Target_Desig)
-                          and then Is_Class_Wide (C.Decl_Node)
-                          and then Full_Type_Decl (Specific_Type_Of (C.Decl_Node))
-                            = Full_Type_Decl (Specific_Type_Of (Target_Desig)))
-               then
-                  return True;
                end if;
+            elsif Interp_Matches_Expected (S, Expr, C, Expected_T, Any_Class) then
+               return True;
             end if;
-         elsif Interp_Matches_Expected (S, Expr, C, Expected_T, Any_Class) then
-            return True;
-         end if;
+         end;
       end loop;
       return False;
    end Expr_Has_Matching_Interp;
@@ -3332,7 +3384,7 @@ package body A95_Sem.Exprs is
       Formals       : Formal_Vecs.Vector;
       Allow_Class_W : Boolean := False) return Boolean
    is
-      Num_F : constant Natural := Natural (Formals.Length);
+      Num_F : constant Natural := Natural (Formal_Vecs.Length (Formals));
       Num_A : constant Natural := List_Length (Args);
    begin
       if Num_A > Num_F then
@@ -3348,11 +3400,13 @@ package body A95_Sem.Exprs is
             declare
                A_Node : constant Node_Id  := List_Item (Args, I);
                AR     : constant Node_Rec := Get_Node (A_Node);
-               Actual : constant Node_Id  :=
-                 (if AR.Elem_Kind = An_Association then AR.C2 else A_Node);
-               Formal : constant Node_Id  :=
-                 (if AR.Elem_Kind = An_Association then AR.C1 else Nil_Node_Id);
+               Actual : Node_Id := A_Node;
+               Formal : Node_Id := Nil_Node_Id;
             begin
+               if AR.Elem_Kind = An_Association then
+                  Actual := AR.C2;
+                  Formal := AR.C1;
+               end if;
                if not Node_Valid (Formal) then
                   if Seen_Name then
                      return False;
@@ -3369,7 +3423,7 @@ package body A95_Sem.Exprs is
                      Idx   : Natural := 0;
                   begin
                      for K in 1 .. Num_F loop
-                        if Formals.Element (K).Name_Lower = F_Low then
+                        if Formal_Vecs.Element (Formals, K).Name_Lower = F_Low then
                            Idx := K;
                            exit;
                         end if;
@@ -3386,7 +3440,7 @@ package body A95_Sem.Exprs is
          -- Every formal must either be matched or have a default expression
          for K in 1 .. Num_F loop
             declare
-               FE : constant Formal_Param := Formals.Element (K);
+               FE : constant Formal_Param := Formal_Vecs.Element (Formals, K);
             begin
                if not Node_Valid (Matched (K)) then
                   if not Node_Valid (FE.Default_Expr) then
@@ -3483,46 +3537,50 @@ package body A95_Sem.Exprs is
 
       Dedup_Univ : Interp_Vecs.Vector;
    begin
-      if Natural (Cands.Length) <= 1 then
+      if Natural (Interp_Vecs.Length (Cands)) <= 1 then
          return;
       end if;
 
-      for C of Cands loop
-         if C.Is_Predefined and then C.Is_Univ_Op then
-            declare
-               Found_Idx : Natural := 0;
-            begin
-               for I in Dedup_Univ.First_Index .. Dedup_Univ.Last_Index loop
-                  if Same_Root_Op (Dedup_Univ.Element (I), C) then
-                     Found_Idx := I;
-                     exit;
-                  end if;
-               end loop;
-
-               if Found_Idx = 0 then
-                  Dedup_Univ.Append (C);
-               else
-                  declare
-                     Prev : constant Interp := Dedup_Univ.Element (Found_Idx);
-                     C_Is_Univ : constant Boolean :=
-                       Is_Universal (S, C.Result_Type)
-                       or else Is_Universal (S, C.Op_Arg1_Type);
-                     P_Is_Univ : constant Boolean :=
-                       Is_Universal (S, Prev.Result_Type)
-                       or else Is_Universal (S, Prev.Op_Arg1_Type);
-                  begin
-                     if (Want_Root_Decl and then P_Is_Univ and then not C_Is_Univ)
-                       or else (not Want_Root_Decl and then C_Is_Univ and then not P_Is_Univ)
-                     then
-                        Dedup_Univ.Replace_Element (Found_Idx, C);
+      for It_16 in 1 .. Natural (Interp_Vecs.Length (Cands)) loop
+         declare
+            C : constant Interp := Interp_Vecs.Element (Cands, It_16);
+         begin
+            if C.Is_Predefined and then C.Is_Univ_Op then
+               declare
+                  Found_Idx : Natural := 0;
+               begin
+                  for I in Interp_Vecs.First_Index (Dedup_Univ) .. Interp_Vecs.Last_Index (Dedup_Univ) loop
+                     if Same_Root_Op (Interp_Vecs.Element (Dedup_Univ, I), C) then
+                        Found_Idx := I;
+                        exit;
                      end if;
-                  end;
-               end if;
-            end;
-         end if;
+                  end loop;
+
+                  if Found_Idx = 0 then
+                     Interp_Vecs.Append (Dedup_Univ, C);
+                  else
+                     declare
+                        Prev : constant Interp := Interp_Vecs.Element (Dedup_Univ, Found_Idx);
+                        C_Is_Univ : constant Boolean :=
+                          Is_Universal (S, C.Result_Type)
+                          or else Is_Universal (S, C.Op_Arg1_Type);
+                        P_Is_Univ : constant Boolean :=
+                          Is_Universal (S, Prev.Result_Type)
+                          or else Is_Universal (S, Prev.Op_Arg1_Type);
+                     begin
+                        if (Want_Root_Decl and then P_Is_Univ and then not C_Is_Univ)
+                          or else (not Want_Root_Decl and then C_Is_Univ and then not P_Is_Univ)
+                        then
+                           Interp_Vecs.Replace_Element (Dedup_Univ, Found_Idx, C);
+                        end if;
+                     end;
+                  end if;
+               end;
+            end if;
+         end;
       end loop;
 
-      if Natural (Dedup_Univ.Length) = 1 then
+      if Natural (Interp_Vecs.Length (Dedup_Univ)) = 1 then
          Cands := Dedup_Univ;
       end if;
    end Prefer_Root_Numeric;
@@ -3537,30 +3595,38 @@ package body A95_Sem.Exprs is
    is
       Filtered : Interp_Vecs.Vector;
    begin
-      Result.Clear;
+      Interp_Vecs.Clear (Result);
 
       -- Step 1: Filter by Expected_T & deduplicate
-      for C of Raw loop
-         if Interp_Matches_Expected (S, Expr, C, Expected_T, Any_Class) then
-            declare
-               Dup : Boolean := False;
-            begin
-               for Existing of Filtered loop
-                  if Same_Interp (Existing, C) then
-                     Dup := True;
-                     exit;
+      for It_17 in 1 .. Natural (Interp_Vecs.Length (Raw)) loop
+         declare
+            C : constant Interp := Interp_Vecs.Element (Raw, It_17);
+         begin
+            if Interp_Matches_Expected (S, Expr, C, Expected_T, Any_Class) then
+               declare
+                  Dup : Boolean := False;
+               begin
+                  for It_18 in 1 .. Natural (Interp_Vecs.Length (Filtered)) loop
+                     declare
+                        Existing : constant Interp := Interp_Vecs.Element (Filtered, It_18);
+                     begin
+                        if Same_Interp (Existing, C) then
+                           Dup := True;
+                           exit;
+                        end if;
+                     end;
+                  end loop;
+                  if not Dup then
+                     Interp_Vecs.Append (Filtered, C);
                   end if;
-               end loop;
-               if not Dup then
-                  Filtered.Append (C);
-               end if;
-            end;
-         end if;
+               end;
+            end if;
+         end;
       end loop;
 
       -- RM 4.2(3)-(6): Character literal resolves to expected character type
       -- even when its defining character literal is not directly visible.
-      if Filtered.Is_Empty
+      if Interp_Vecs.Is_Empty (Filtered)
         and then Get_Node (Expr).Expr_Kind = A_Character_Literal
         and then Node_Valid (Expected_T)
         and then Is_Enumeration (Expected_T)
@@ -3570,17 +3636,15 @@ package body A95_Sem.Exprs is
               Find_Char_Literal_In_Type (Expected_T, Name_Text (Get_Node (Expr).Name));
          begin
             if Node_Valid (Lit_Def) then
-               Filtered.Append
-                 ((Kind        => IK_Literal,
+               Interp_Vecs.Append (Filtered, Make_Interp (Kind        => IK_Literal,
                    Def_Node    => Lit_Def,
                    Decl_Node   => Decl_Of_Def_Name (Lit_Def),
-                   Result_Type => Base_Type_Decl (Expected_T),
-                   others      => <>));
+                   Result_Type => Base_Type_Decl (Expected_T)));
             end if;
          end;
       end if;
 
-      if Natural (Filtered.Length) <= 1 then
+      if Natural (Interp_Vecs.Length (Filtered)) <= 1 then
          Result := Filtered;
          return;
       end if;
@@ -3604,96 +3668,111 @@ package body A95_Sem.Exprs is
             return False;
          end Arg_Shadow_Match;
       begin
-         for C of Filtered loop
+         for It_19 in 1 .. Natural (Interp_Vecs.Length (Filtered)) loop
             declare
-               Shadowed : Boolean := False;
+               C : constant Interp := Interp_Vecs.Element (Filtered, It_19);
             begin
-               if C.Is_Synth_Op then
-                  for Other of Filtered loop
-                     if not Other.Is_Synth_Op
-                       and then Same_Type_Decl (Other.Result_Type, C.Result_Type)
-                       and then Arg_Shadow_Match (Other.Op_Arg1_Type, C.Op_Arg1_Type)
-                       and then Arg_Shadow_Match (Other.Op_Arg2_Type, C.Op_Arg2_Type)
-                     then
-                        Shadowed := True;
-                        exit;
-                     end if;
-                  end loop;
-               elsif Node_Valid (C.Decl_Node)
-                 and then (Get_Node (C.Decl_Node).Is_Part_Of_Implicit
-                           or else Get_Node (C.Decl_Node).Is_Part_Of_Inherited)
-                 and then not (Get_Node (C.Decl_Node).Is_Part_Of_Instance
-                               and then Node_Valid (Get_Node (C.Decl_Node).Sem_Inst_From)
-                               and then Get_Node (Get_Node (C.Decl_Node).Sem_Inst_From).Decl_Kind in
-                                 A_Formal_Procedure_Declaration | A_Formal_Function_Declaration)
-               then
-                  -- RM 8.3(10): Explicit homograph in same declarative region hides implicit/inherited op
-                  for Other of Filtered loop
-                     if Node_Valid (Other.Decl_Node)
-                       and then Other.Decl_Node /= C.Decl_Node
-                       and then not Other.Is_Synth_Op
-                       and then not Get_Node (Other.Decl_Node).Is_Part_Of_Implicit
-                       and then not Get_Node (Other.Decl_Node).Is_Part_Of_Inherited
-                       and then Get_Node (Other.Decl_Node).Parent = Get_Node (C.Decl_Node).Parent
-                       and then Same_Type_Decl (Other.Result_Type, C.Result_Type)
-                       and then Arg_Shadow_Match (Other.Op_Arg1_Type, C.Op_Arg1_Type)
-                       and then Arg_Shadow_Match (Other.Op_Arg2_Type, C.Op_Arg2_Type)
-                     then
-                        Shadowed := True;
-                        exit;
-                     end if;
-                  end loop;
-               end if;
-               if not Shadowed then
-                  No_Shadow.Append (C);
-               end if;
+               declare
+                  Shadowed : Boolean := False;
+               begin
+                  if C.Is_Synth_Op then
+                     for It_20 in 1 .. Natural (Interp_Vecs.Length (Filtered)) loop
+                        declare
+                           Other : constant Interp := Interp_Vecs.Element (Filtered, It_20);
+                        begin
+                           if not Other.Is_Synth_Op
+                             and then Same_Type_Decl (Other.Result_Type, C.Result_Type)
+                             and then Arg_Shadow_Match (Other.Op_Arg1_Type, C.Op_Arg1_Type)
+                             and then Arg_Shadow_Match (Other.Op_Arg2_Type, C.Op_Arg2_Type)
+                           then
+                              Shadowed := True;
+                              exit;
+                           end if;
+                        end;
+                     end loop;
+                  elsif Node_Valid (C.Decl_Node)
+                    and then (Get_Node (C.Decl_Node).Is_Part_Of_Implicit
+                              or else Get_Node (C.Decl_Node).Is_Part_Of_Inherited)
+                    and then not (Get_Node (C.Decl_Node).Is_Part_Of_Instance
+                                  and then Node_Valid (Get_Node (C.Decl_Node).Sem_Inst_From)
+                                  and then (Get_Node (Get_Node (C.Decl_Node).Sem_Inst_From).Decl_Kind = A_Formal_Procedure_Declaration or else Get_Node (Get_Node (C.Decl_Node).Sem_Inst_From).Decl_Kind = A_Formal_Function_Declaration))
+                  then
+                     -- RM 8.3(10): Explicit homograph in same declarative region hides implicit/inherited op
+                     for It_21 in 1 .. Natural (Interp_Vecs.Length (Filtered)) loop
+                        declare
+                           Other : constant Interp := Interp_Vecs.Element (Filtered, It_21);
+                        begin
+                           if Node_Valid (Other.Decl_Node)
+                             and then Other.Decl_Node /= C.Decl_Node
+                             and then not Other.Is_Synth_Op
+                             and then not Get_Node (Other.Decl_Node).Is_Part_Of_Implicit
+                             and then not Get_Node (Other.Decl_Node).Is_Part_Of_Inherited
+                             and then Get_Node (Other.Decl_Node).Parent = Get_Node (C.Decl_Node).Parent
+                             and then Same_Type_Decl (Other.Result_Type, C.Result_Type)
+                             and then Arg_Shadow_Match (Other.Op_Arg1_Type, C.Op_Arg1_Type)
+                             and then Arg_Shadow_Match (Other.Op_Arg2_Type, C.Op_Arg2_Type)
+                           then
+                              Shadowed := True;
+                              exit;
+                           end if;
+                        end;
+                     end loop;
+                  end if;
+                  if not Shadowed then
+                     Interp_Vecs.Append (No_Shadow, C);
+                  end if;
+               end;
             end;
          end loop;
-         if not No_Shadow.Is_Empty then
+         if not Interp_Vecs.Is_Empty (No_Shadow) then
             Filtered := No_Shadow;
          end if;
       end;
 
       -- Step 2b (RM 4.5.5): Deduplicate multiple predefined universal_fixed * / / candidates
       -- (Standard."*"(Univ_Fixed, Univ_Fixed), Create_Predefined_Ops Fix."*"(Fix, Fix), and synth)
-      if Natural (Filtered.Length) > 1 then
+      if Natural (Interp_Vecs.Length (Filtered)) > 1 then
          declare
             Dedup_Fix  : Interp_Vecs.Vector;
             Has_Fix_Op : Boolean := False;
             Best_Fix_I : Positive := 1;
          begin
-            for C of Filtered loop
-               if C.Kind = IK_Call and then C.Is_Predefined
-                 and then Is_Universal_Fixed (S, C.Result_Type)
-               then
-                  if not Has_Fix_Op then
-                     Has_Fix_Op := True;
-                     Dedup_Fix.Append (C);
-                     Best_Fix_I := Dedup_Fix.Last_Index;
+            for It_22 in 1 .. Natural (Interp_Vecs.Length (Filtered)) loop
+               declare
+                  C : constant Interp := Interp_Vecs.Element (Filtered, It_22);
+               begin
+                  if C.Kind = IK_Call and then C.Is_Predefined
+                    and then Is_Universal_Fixed (S, C.Result_Type)
+                  then
+                     if not Has_Fix_Op then
+                        Has_Fix_Op := True;
+                        Interp_Vecs.Append (Dedup_Fix, C);
+                        Best_Fix_I := Interp_Vecs.Last_Index (Dedup_Fix);
+                     else
+                        declare
+                           Prev   : constant Interp := Interp_Vecs.Element (Dedup_Fix, Best_Fix_I);
+                           Better : constant Boolean :=
+                             (Prev.Is_Synth_Op and then not C.Is_Synth_Op)
+                             or else (not C.Is_Synth_Op and then not Prev.Is_Synth_Op
+                                      and then Is_Universal (S, Prev.Op_Arg1_Type)
+                                      and then Node_Valid (C.Op_Arg1_Type)
+                                      and then not Is_Universal (S, C.Op_Arg1_Type));
+                        begin
+                           if Better then
+                              Interp_Vecs.Replace_Element (Dedup_Fix, Best_Fix_I, C);
+                           end if;
+                        end;
+                     end if;
                   else
-                     declare
-                        Prev   : constant Interp := Dedup_Fix.Element (Best_Fix_I);
-                        Better : constant Boolean :=
-                          (Prev.Is_Synth_Op and then not C.Is_Synth_Op)
-                          or else (not C.Is_Synth_Op and then not Prev.Is_Synth_Op
-                                   and then Is_Universal (S, Prev.Op_Arg1_Type)
-                                   and then Node_Valid (C.Op_Arg1_Type)
-                                   and then not Is_Universal (S, C.Op_Arg1_Type));
-                     begin
-                        if Better then
-                           Dedup_Fix.Replace_Element (Best_Fix_I, C);
-                        end if;
-                     end;
+                     Interp_Vecs.Append (Dedup_Fix, C);
                   end if;
-               else
-                  Dedup_Fix.Append (C);
-               end if;
+               end;
             end loop;
             Filtered := Dedup_Fix;
          end;
       end if;
 
-      if Natural (Filtered.Length) <= 1 then
+      if Natural (Interp_Vecs.Length (Filtered)) <= 1 then
          Result := Filtered;
          return;
       end if;
@@ -3702,41 +3781,53 @@ package body A95_Sem.Exprs is
       declare
          Non_Predef : Interp_Vecs.Vector;
       begin
-         for C of Filtered loop
-            if not C.Is_Predefined then
-               Non_Predef.Append (C);
-            end if;
+         for It_23 in 1 .. Natural (Interp_Vecs.Length (Filtered)) loop
+            declare
+               C : constant Interp := Interp_Vecs.Element (Filtered, It_23);
+            begin
+               if not C.Is_Predefined then
+                  Interp_Vecs.Append (Non_Predef, C);
+               end if;
+            end;
          end loop;
-         if not Non_Predef.Is_Empty and then Natural (Non_Predef.Length) < Natural (Filtered.Length) then
+         if not Interp_Vecs.Is_Empty (Non_Predef) and then Natural (Interp_Vecs.Length (Non_Predef)) < Natural (Interp_Vecs.Length (Filtered)) then
             -- Only drop a predefined candidate if a non-predefined candidate has the same base type
             declare
                Pruned : Interp_Vecs.Vector;
             begin
-               for C of Filtered loop
-                  if not C.Is_Predefined then
-                     Pruned.Append (C);
-                  else
-                     declare
-                        Covered : Boolean := False;
-                     begin
-                        for NP of Non_Predef loop
-                           if Same_Type_Decl (NP.Result_Type, C.Result_Type) then
-                              Covered := True;
-                              exit;
+               for It_24 in 1 .. Natural (Interp_Vecs.Length (Filtered)) loop
+                  declare
+                     C : constant Interp := Interp_Vecs.Element (Filtered, It_24);
+                  begin
+                     if not C.Is_Predefined then
+                        Interp_Vecs.Append (Pruned, C);
+                     else
+                        declare
+                           Covered : Boolean := False;
+                        begin
+                           for It_25 in 1 .. Natural (Interp_Vecs.Length (Non_Predef)) loop
+                              declare
+                                 NP : constant Interp := Interp_Vecs.Element (Non_Predef, It_25);
+                              begin
+                                 if Same_Type_Decl (NP.Result_Type, C.Result_Type) then
+                                    Covered := True;
+                                    exit;
+                                 end if;
+                              end;
+                           end loop;
+                           if not Covered then
+                              Interp_Vecs.Append (Pruned, C);
                            end if;
-                        end loop;
-                        if not Covered then
-                           Pruned.Append (C);
-                        end if;
-                     end;
-                  end if;
+                        end;
+                     end if;
+                  end;
                end loop;
                Filtered := Pruned;
             end;
          end if;
       end;
 
-      if Natural (Filtered.Length) <= 1 then
+      if Natural (Interp_Vecs.Length (Filtered)) <= 1 then
          Result := Filtered;
          return;
       end if;
@@ -3752,20 +3843,24 @@ package body A95_Sem.Exprs is
          declare
             Spec_List : Interp_Vecs.Vector;
          begin
-            for C of Filtered loop
-               if not Is_Universal (S, C.Result_Type)
-                 and then not Is_Root_Pref_Type (S, C.Result_Type)
-               then
-                  Spec_List.Append (C);
-               end if;
+            for It_26 in 1 .. Natural (Interp_Vecs.Length (Filtered)) loop
+               declare
+                  C : constant Interp := Interp_Vecs.Element (Filtered, It_26);
+               begin
+                  if not Is_Universal (S, C.Result_Type)
+                    and then not Is_Root_Pref_Type (S, C.Result_Type)
+                  then
+                     Interp_Vecs.Append (Spec_List, C);
+                  end if;
+               end;
             end loop;
-            if not Spec_List.Is_Empty and then Natural (Spec_List.Length) < Natural (Filtered.Length) then
+            if not Interp_Vecs.Is_Empty (Spec_List) and then Natural (Interp_Vecs.Length (Spec_List)) < Natural (Interp_Vecs.Length (Filtered)) then
                Filtered := Spec_List;
             end if;
          end;
       end if;
 
-      if Natural (Filtered.Length) <= 1 then
+      if Natural (Interp_Vecs.Length (Filtered)) <= 1 then
          Result := Filtered;
          return;
       end if;
@@ -3773,7 +3868,7 @@ package body A95_Sem.Exprs is
       -- Step 5 (RM 8.6(29)): Preference for root_integer / root_real universal operators
       Prefer_Root_Numeric (S, Expected_T, Filtered);
 
-      if Natural (Filtered.Length) <= 1 then
+      if Natural (Interp_Vecs.Length (Filtered)) <= 1 then
          Result := Filtered;
          return;
       end if;
@@ -3785,17 +3880,21 @@ package body A95_Sem.Exprs is
             Has_Wide : Boolean := False;
             Char_C   : Interp;
          begin
-            if Natural (Filtered.Length) = 2 then
-               for C of Filtered loop
-                  if Base_Type_Decl (C.Result_Type) = S.Std.Character_Decl then
-                     Has_Char := True;
-                     Char_C   := C;
-                  elsif Base_Type_Decl (C.Result_Type) = S.Std.Wide_Char_Decl then
-                     Has_Wide := True;
-                  end if;
+            if Natural (Interp_Vecs.Length (Filtered)) = 2 then
+               for It_27 in 1 .. Natural (Interp_Vecs.Length (Filtered)) loop
+                  declare
+                     C : constant Interp := Interp_Vecs.Element (Filtered, It_27);
+                  begin
+                     if Base_Type_Decl (C.Result_Type) = S.Std.Character_Decl then
+                        Has_Char := True;
+                        Char_C   := C;
+                     elsif Base_Type_Decl (C.Result_Type) = S.Std.Wide_Char_Decl then
+                        Has_Wide := True;
+                     end if;
+                  end;
                end loop;
                if Has_Char and then Has_Wide then
-                  Result.Append (Char_C);
+                  Interp_Vecs.Append (Result, Char_C);
                   return;
                end if;
             end if;
@@ -3804,7 +3903,7 @@ package body A95_Sem.Exprs is
 
       -- Step 7 (RM 12.3(18)): In a generic instance, disambiguate function calls that became
       -- homographs after formal type substitution using the generic template's resolution.
-      if Natural (Filtered.Length) > 1
+      if Natural (Interp_Vecs.Length (Filtered)) > 1
         and then Node_Valid (Expr)
         and then Get_Node (Expr).Is_Part_Of_Instance
         and then Node_Valid (Get_Node (Expr).Sem_Inst_From)
@@ -3813,16 +3912,51 @@ package body A95_Sem.Exprs is
             Tmpl_D : constant Node_Id := Get_Node (Get_Node (Expr).Sem_Inst_From).Sem_Decl;
          begin
             if Node_Valid (Tmpl_D) then
-               for C of Filtered loop
-                  if Node_Valid (C.Decl_Node)
-                    and then (Get_Node (C.Decl_Node).Sem_Inst_From = Tmpl_D
-                              or else (Node_Valid (Get_Node (C.Decl_Node).Sem_Decl)
-                                       and then Get_Node (Get_Node (C.Decl_Node).Sem_Decl).Sem_Inst_From = Tmpl_D))
-                  then
-                     Result.Append (C);
-                     return;
-                  end if;
+               for It_28 in 1 .. Natural (Interp_Vecs.Length (Filtered)) loop
+                  declare
+                     C : constant Interp := Interp_Vecs.Element (Filtered, It_28);
+                  begin
+                     if Node_Valid (C.Decl_Node)
+                       and then (Get_Node (C.Decl_Node).Sem_Inst_From = Tmpl_D
+                                 or else (Node_Valid (Get_Node (C.Decl_Node).Sem_Decl)
+                                          and then Get_Node (Get_Node (C.Decl_Node).Sem_Decl).Sem_Inst_From = Tmpl_D))
+                     then
+                        Interp_Vecs.Append (Result, C);
+                        return;
+                     end if;
+                  end;
                end loop;
+            end if;
+         end;
+      end if;
+
+      -- Step 7b (RM 12.3(18) / RM 8.4(10)): Inside a generic instance, a directly
+      -- visible formal subprogram of the instance hides homographs leaked from
+      -- use-clauses at the instantiation site (e.g. formal "=" vs use-visible "=").
+      if Natural (Interp_Vecs.Length (Filtered)) > 1
+        and then Node_Valid (Expr)
+        and then Get_Node (Expr).Is_Part_Of_Instance
+      then
+         declare
+            Formal_Cands : Interp_Vecs.Vector;
+         begin
+            for It_28b in 1 .. Natural (Interp_Vecs.Length (Filtered)) loop
+               declare
+                  C : constant Interp := Interp_Vecs.Element (Filtered, It_28b);
+               begin
+                  if Node_Valid (C.Decl_Node)
+                    and then Get_Node (C.Decl_Node).Is_Part_Of_Instance
+                    and then Node_Valid (Get_Node (C.Decl_Node).Sem_Inst_From)
+                    and then (Get_Node (Get_Node (C.Decl_Node).Sem_Inst_From).Decl_Kind = A_Formal_Function_Declaration
+                              or else Get_Node (Get_Node (C.Decl_Node).Sem_Inst_From).Decl_Kind = A_Formal_Procedure_Declaration)
+                  then
+                     Interp_Vecs.Append (Formal_Cands, C);
+                  end if;
+               end;
+            end loop;
+            if Natural (Interp_Vecs.Length (Formal_Cands)) = 1 then
+               Result := Formal_Cands;
+               return;
             end if;
          end;
       end if;
@@ -3884,21 +4018,20 @@ package body A95_Sem.Exprs is
       Is_Univ   : Boolean := False)
    is
       Cand : constant Interp :=
-        (Kind          => IK_Call,
+        Make_Interp (Kind          => IK_Call,
          Result_Type   => Res_T,
          Op_Arg1_Type  => Arg1_T,
          Op_Arg2_Type  => Arg2_T,
          Is_Predefined => True,
          Is_Univ_Op    => Is_Univ,
-         Is_Synth_Op   => True,
-         others        => <>);
+         Is_Synth_Op   => True);
    begin
       if not Node_Valid (Res_T) then
          return;
       end if;
-      for I in Out_I.First_Index .. Out_I.Last_Index loop
+      for I in Interp_Vecs.First_Index (Out_I) .. Interp_Vecs.Last_Index (Out_I) loop
          declare
-            Existing : Interp := Out_I.Element (I);
+            Existing : Interp := Interp_Vecs.Element (Out_I, I);
          begin
             if Existing.Kind = IK_Call
               and then (Existing.Is_Synth_Op or else Existing.Is_Predefined)
@@ -3908,13 +4041,13 @@ package body A95_Sem.Exprs is
             then
                if Is_Univ and then not Existing.Is_Univ_Op then
                   Existing.Is_Univ_Op := True;
-                  Out_I.Replace_Element (I, Existing);
+                  Interp_Vecs.Replace_Element (Out_I, I, Existing);
                end if;
                return;
             end if;
          end;
       end loop;
-      Out_I.Append (Cand);
+      Interp_Vecs.Append (Out_I, Cand);
    end Add_Synth_Op;
 
    function Common_Predef_Type
@@ -4004,56 +4137,69 @@ package body A95_Sem.Exprs is
          Arg1_T : Node_Id;
          Arg2_T : Node_Id := Nil_Node_Id) return Boolean
       is
-         B1 : constant Node_Id := (if Node_Valid (Arg1_T) then Base_Type_Decl (Arg1_T) else Nil_Node_Id);
-         B2 : constant Node_Id := (if Node_Valid (Arg2_T) then Base_Type_Decl (Arg2_T) else Nil_Node_Id);
-         BR : constant Node_Id := (if Node_Valid (Res_T) then Base_Type_Decl (Res_T) else Nil_Node_Id);
+         B1 : Node_Id := Nil_Node_Id;
+         B2 : Node_Id := Nil_Node_Id;
+         BR : Node_Id := Nil_Node_Id;
       begin
-         if Explicit_Cands.Is_Empty then
+         if Node_Valid (Arg1_T) then
+            B1 := Base_Type_Decl (Arg1_T);
+         end if;
+         if Node_Valid (Arg2_T) then
+            B2 := Base_Type_Decl (Arg2_T);
+         end if;
+         if Node_Valid (Res_T) then
+            BR := Base_Type_Decl (Res_T);
+         end if;
+         if Node_Vecs.Is_Empty (Explicit_Cands) then
             return False;
          end if;
          -- RM 12.3(18), AI-00398: Inside a generic instance, an operator bound
          -- to a predefined operator in the template remains predefined (except
          -- tagged "=" / "/=" re-emergence per RM 12.5(11), 12.5.1(21)).
          if Ignore_Hiding
-           and then not (Op_K in An_Equal_Operator | A_Not_Equal_Operator
+           and then not ((Op_K = An_Equal_Operator or else Op_K = A_Not_Equal_Operator)
                          and then Node_Valid (Arg1_T)
                          and then Is_Tagged (Arg1_T))
          then
             return False;
          end if;
-         for F_Def of Explicit_Cands loop
+         for It_29 in 1 .. Natural (Node_Vecs.Length (Explicit_Cands)) loop
             declare
-               F_Decl : constant Node_Id := Decl_Of_Def_Name (F_Def);
+               F_Def : constant Node_Id := Node_Vecs.Element (Explicit_Cands, It_29);
             begin
-               if Node_Valid (F_Decl) and then not Get_Node (F_Decl).Is_Predefined then
-                  declare
-                     Formals : Formal_Vecs.Vector;
-                     Ret_T   : constant Node_Id := Subp_Return_Type (S, F_Decl);
-                  begin
-                     Flatten_Formals (S, Subp_Params (F_Decl), Formals);
-                     if Natural (Formals.Length) = Num_A
-                       and then Node_Valid (Ret_T)
-                       and then Same_Type_Decl (Ret_T, Res_T)
-                       and then Same_Type_Decl (Formals.Element (1).Param_Type, Arg1_T)
-                       and then (Num_A = 1
-                                 or else Same_Type_Decl (Formals.Element (2).Param_Type, Arg2_T))
-                     then
-                        declare
-                           F_Own : constant Node_Id := Get_Node (F_Decl).Parent;
-                        begin
-                           if Get_Node (F_Decl).Is_Part_Of_Implicit
-                             or else (Get_Node (F_Decl).Decl_Kind = A_Function_Renaming_Declaration
-                                      and then Get_Node (F_Decl).Is_Part_Of_Instance)
-                             or else (Node_Valid (B1) and then Same_Decl_Region (F_Own, Get_Node (B1).Parent))
-                             or else (Node_Valid (B2) and then Same_Decl_Region (F_Own, Get_Node (B2).Parent))
-                             or else (Node_Valid (BR) and then Same_Decl_Region (F_Own, Get_Node (BR).Parent))
-                           then
-                              return True;
-                           end if;
-                        end;
-                     end if;
-                  end;
-               end if;
+               declare
+                  F_Decl : constant Node_Id := Decl_Of_Def_Name (F_Def);
+               begin
+                  if Node_Valid (F_Decl) and then not Get_Node (F_Decl).Is_Predefined then
+                     declare
+                        Formals : Formal_Vecs.Vector;
+                        Ret_T   : constant Node_Id := Subp_Return_Type (S, F_Decl);
+                     begin
+                        Flatten_Formals (S, Subp_Params (F_Decl), Formals);
+                        if Natural (Formal_Vecs.Length (Formals)) = Num_A
+                          and then Node_Valid (Ret_T)
+                          and then Same_Type_Decl (Ret_T, Res_T)
+                          and then Same_Type_Decl (Formal_Vecs.Element (Formals, 1).Param_Type, Arg1_T)
+                          and then (Num_A = 1
+                                    or else Same_Type_Decl (Formal_Vecs.Element (Formals, 2).Param_Type, Arg2_T))
+                        then
+                           declare
+                              F_Own : constant Node_Id := Get_Node (F_Decl).Parent;
+                           begin
+                              if Get_Node (F_Decl).Is_Part_Of_Implicit
+                                or else (Get_Node (F_Decl).Decl_Kind = A_Function_Renaming_Declaration
+                                         and then Get_Node (F_Decl).Is_Part_Of_Instance)
+                                or else (Node_Valid (B1) and then Same_Decl_Region (F_Own, Get_Node (B1).Parent))
+                                or else (Node_Valid (B2) and then Same_Decl_Region (F_Own, Get_Node (B2).Parent))
+                                or else (Node_Valid (BR) and then Same_Decl_Region (F_Own, Get_Node (BR).Parent))
+                              then
+                                 return True;
+                              end if;
+                           end;
+                        end if;
+                     end;
+                  end if;
+               end;
             end;
          end loop;
          return False;
@@ -4083,13 +4229,17 @@ package body A95_Sem.Exprs is
            and then ((Is_Fixed_Point (T1) and then not Is_Universal_Fixed (S, T1))
                      or else (Is_Fixed_Point (T2) and then not Is_Universal_Fixed (S, T2)))
          then
-            for Ex of Out_I loop
-               if Ex.Kind = IK_Call and then Ex.Is_Predefined
-                 and then Is_Universal_Fixed (S, Ex.Result_Type)
-               then
-                  Has_Predef_UFix := True;
-                  exit;
-               end if;
+            for It_30 in 1 .. Natural (Interp_Vecs.Length (Out_I)) loop
+               declare
+                  Ex : constant Interp := Interp_Vecs.Element (Out_I, It_30);
+               begin
+                  if Ex.Kind = IK_Call and then Ex.Is_Predefined
+                    and then Is_Universal_Fixed (S, Ex.Result_Type)
+                  then
+                     Has_Predef_UFix := True;
+                     exit;
+                  end if;
+               end;
             end loop;
             if not Has_Predef_UFix then
                Emit_Synth_Op
@@ -4113,47 +4263,55 @@ package body A95_Sem.Exprs is
                return;
             end if;
             Collect_Interps (S, A1_Node, C1);
-            for I1 of C1 loop
+            for It_31 in 1 .. Natural (Interp_Vecs.Length (C1)) loop
                declare
-                  T : constant Node_Id := I1.Result_Type;
+                  I1 : constant Interp := Interp_Vecs.Element (C1, It_31);
                begin
-                  if Node_Valid (T) and then Predefined_Ops_Visible (S, T) then
-                     case Op_K is
-                        when A_Plus_Operator | A_Unary_Plus_Operator
-                           | A_Minus_Operator | A_Unary_Minus_Operator
-                           | An_Abs_Operator
-                        =>
-                           if (Is_Numeric (T) and then not Is_Universal_Fixed (S, T))
-                             or else Is_Universal_Int (S, T)
-                             or else Is_Universal_Real (S, T)
-                           then
-                              declare
-                                 Op_T : constant Node_Id :=
-                                   (if Is_Universal_Int (S, T) then S.Std.Root_Int_Decl
-                                    elsif Is_Universal_Real (S, T) then S.Std.Root_Real_Decl
-                                    else Base_Type_Decl (T));
-                              begin
-                                 Emit_Synth_Op
-                                   (Res_T   => Op_T,
-                                    Arg1_T  => Op_T,
-                                    Is_Univ => Is_Root_Pref_Type (S, Op_T));
-                              end;
-                           end if;
+                  declare
+                     T : constant Node_Id := I1.Result_Type;
+                  begin
+                     if Node_Valid (T) and then Predefined_Ops_Visible (S, T) then
+                        case Op_K is
+                           when A_Plus_Operator | A_Unary_Plus_Operator
+                              | A_Minus_Operator | A_Unary_Minus_Operator
+                              | An_Abs_Operator
+                           =>
+                              if (Is_Numeric (T) and then not Is_Universal_Fixed (S, T))
+                                or else Is_Universal_Int (S, T)
+                                or else Is_Universal_Real (S, T)
+                              then
+                                 declare
+                                    Op_T : Node_Id := Nil_Node_Id;
+                                 begin
+                                    if Is_Universal_Int (S, T) then
+                                       Op_T := S.Std.Root_Int_Decl;
+                                    elsif Is_Universal_Real (S, T) then
+                                       Op_T := S.Std.Root_Real_Decl;
+                                    else
+                                       Op_T := Base_Type_Decl (T);
+                                    end if;
+                                    Emit_Synth_Op
+                                      (Res_T   => Op_T,
+                                       Arg1_T  => Op_T,
+                                       Is_Univ => Is_Root_Pref_Type (S, Op_T));
+                                 end;
+                              end if;
 
-                        when A_Not_Operator =>
-                           if Is_Boolean_Type (S, T) or else Is_Modular_Integer (T)
-                             or else (Is_Array (T) and then Array_Dimensions (T) = 1
-                                      and then Comp_Full_View_Visible_For_Composite
-                                                 (S, Full_Type_Decl (T), Array_Component_Type (T))
-                                      and then Is_Boolean_Type (S, Array_Component_Type (T)))
-                           then
-                              Emit_Synth_Op (Base_Type_Decl (T), Base_Type_Decl (T));
-                           end if;
+                           when A_Not_Operator =>
+                              if Is_Boolean_Type (S, T) or else Is_Modular_Integer (T)
+                                or else (Is_Array (T) and then Array_Dimensions (T) = 1
+                                         and then Comp_Full_View_Visible_For_Composite
+                                                    (S, Full_Type_Decl (T), Array_Component_Type (T))
+                                         and then Is_Boolean_Type (S, Array_Component_Type (T)))
+                              then
+                                 Emit_Synth_Op (Base_Type_Decl (T), Base_Type_Decl (T));
+                              end if;
 
-                        when others =>
-                           null;
-                     end case;
-                  end if;
+                           when others =>
+                              null;
+                        end case;
+                     end if;
+                  end;
                end;
             end loop;
          end;
@@ -4193,262 +4351,270 @@ package body A95_Sem.Exprs is
             Collect_Interps (S, A1_Node, C1);
             Collect_Interps (S, A2_Node, C2);
 
-            for I1 of C1 loop
-               for I2 of C2 loop
-                  declare
-                     T1 : constant Node_Id := I1.Result_Type;
-                     T2 : constant Node_Id := I2.Result_Type;
-                     CT : constant Node_Id := Common_Predef_Type (S, T1, T2, A1_Node, A2_Node);
-                  begin
-                     case Op_K is
-                        when An_Equal_Operator | A_Not_Equal_Operator =>
-                           if Node_Valid (CT) and then not Is_Limited_In_View (S, CT)
-                             and then Predefined_Ops_Visible (S, CT)
-                             and then (not Is_Universal_Access (S, CT)
-                                       or else Is_Synthetic_Anon_Access (S, T1)
-                                       or else Is_Synthetic_Anon_Access (S, T2))
-                           then
-                              Emit_Synth_Op
-                                (S.Std.Boolean_Decl, CT, CT,
-                                 Is_Univ => Is_Root_Pref_Type (S, CT));
-                           elsif I1.Kind = IK_Aggregate and then Node_Valid (T2)
-                             and then not Is_Limited_In_View (S, T2)
-                             and then Aggregate_Can_Match_Type (S, A1_Node, T2)
-                             and then Predefined_Ops_Visible (S, T2)
-                           then
-                              Emit_Synth_Op (S.Std.Boolean_Decl, T2, T2);
-                           elsif I2.Kind = IK_Aggregate and then Node_Valid (T1)
-                             and then not Is_Limited_In_View (S, T1)
-                             and then Aggregate_Can_Match_Type (S, A2_Node, T1)
-                             and then Predefined_Ops_Visible (S, T1)
-                           then
-                              Emit_Synth_Op (S.Std.Boolean_Decl, T1, T1);
-                           end if;
-
-                        when A_Less_Than_Operator | A_Less_Than_Or_Equal_Operator
-                           | A_Greater_Than_Operator | A_Greater_Than_Or_Equal_Operator
-                        =>
-                           if Node_Valid (CT) and then not Is_Opaque_Private_In_View (S, CT)
-                             and then Predefined_Ops_Visible (S, CT)
-                           then
-                              if Is_Scalar (CT) or else Is_Universal_Int (S, CT)
-                                or else Is_Universal_Real (S, CT)
-                                or else (Is_Array (CT) and then Array_Dimensions (CT) = 1
-                                         and then Comp_Full_View_Visible_For_Composite
-                                                    (S, Full_Type_Decl (CT), Array_Component_Type (CT))
-                                         and then Is_Discrete (Array_Component_Type (CT)))
-                              then
-                                 Emit_Synth_Op
-                                   (S.Std.Boolean_Decl, CT, CT,
-                                    Is_Univ => Is_Root_Pref_Type (S, CT));
-                              end if;
-                           end if;
-
-                        when A_Plus_Operator | A_Minus_Operator =>
-                           if Node_Valid (CT) and then Predefined_Ops_Visible (S, CT) then
-                              if (Is_Numeric (CT) and then not Is_Universal_Fixed (S, CT))
-                                or else Is_Universal_Int (S, CT)
-                                or else Is_Universal_Real (S, CT)
-                              then
-                                 Emit_Synth_Op
-                                   (CT, CT, CT,
-                                    Is_Univ => Is_Root_Pref_Type (S, CT));
-                              end if;
-                           end if;
-
-                        when A_Multiply_Operator =>
-                           if Node_Valid (CT) and then Predefined_Ops_Visible (S, CT) then
-                              if Is_Integer (CT) or else Is_Floating_Point (CT)
-                                or else Is_Universal_Int (S, CT)
-                                or else Is_Root_Real_Type (S, CT)
-                              then
-                                 Emit_Synth_Op
-                                   (CT, CT, CT,
-                                    Is_Univ => Is_Root_Pref_Type (S, CT));
-                              end if;
-                           end if;
-                           -- Mixed root_real/root_integer & fixed-point multiplication (RM 4.5.5(14-19))
-                           if Node_Valid (T1) and then Node_Valid (T2) then
-                              if Is_Root_Int_Type (S, T1) and then Is_Root_Real_Type (S, T2) then
-                                 Emit_Synth_Op
-                                   (S.Std.Root_Real_Decl,
-                                    S.Std.Root_Int_Decl, S.Std.Root_Real_Decl,
-                                    Is_Univ => True);
-                              elsif Is_Root_Real_Type (S, T1) and then Is_Root_Int_Type (S, T2) then
-                                 Emit_Synth_Op
-                                   (S.Std.Root_Real_Decl,
-                                    S.Std.Root_Real_Decl, S.Std.Root_Int_Decl,
-                                    Is_Univ => True);
-                              elsif Is_Fixed_Point (T1)
-                                and then (Base_Type_Decl (T2) = S.Std.Integer_Decl
-                                          or else Is_Universal_Int (S, T2))
-                                and then Predefined_Ops_Visible (S, T1)
-                              then
-                                 Emit_Synth_Op
-                                   (Base_Type_Decl (T1), Base_Type_Decl (T1),
-                                    S.Std.Integer_Decl);
-                              elsif Is_Fixed_Point (T2)
-                                and then (Base_Type_Decl (T1) = S.Std.Integer_Decl
-                                          or else Is_Universal_Int (S, T1))
-                                and then Predefined_Ops_Visible (S, T2)
-                              then
-                                 Emit_Synth_Op
-                                   (Base_Type_Decl (T2), S.Std.Integer_Decl,
-                                    Base_Type_Decl (T2));
-                              else
-                                 Maybe_Emit_Univ_Fixed_Mul_Div (T1, T2);
-                              end if;
-                           end if;
-
-                        when A_Divide_Operator =>
-                           if Node_Valid (CT) and then Predefined_Ops_Visible (S, CT) then
-                              if Is_Integer (CT) or else Is_Floating_Point (CT)
-                                or else Is_Universal_Int (S, CT)
-                                or else Is_Root_Real_Type (S, CT)
-                              then
-                                 Emit_Synth_Op
-                                   (CT, CT, CT,
-                                    Is_Univ => Is_Root_Pref_Type (S, CT));
-                              end if;
-                           end if;
-                           if Node_Valid (T1) and then Node_Valid (T2) then
-                              if Is_Root_Real_Type (S, T1) and then Is_Root_Int_Type (S, T2) then
-                                 Emit_Synth_Op
-                                   (S.Std.Root_Real_Decl,
-                                    S.Std.Root_Real_Decl, S.Std.Root_Int_Decl,
-                                    Is_Univ => True);
-                              elsif Is_Fixed_Point (T1)
-                                and then (Base_Type_Decl (T2) = S.Std.Integer_Decl
-                                          or else Is_Universal_Int (S, T2))
-                                and then Predefined_Ops_Visible (S, T1)
-                              then
-                                 Emit_Synth_Op
-                                   (Base_Type_Decl (T1), Base_Type_Decl (T1),
-                                    S.Std.Integer_Decl);
-                              else
-                                 Maybe_Emit_Univ_Fixed_Mul_Div (T1, T2);
-                              end if;
-                           end if;
-
-                        when A_Mod_Operator | A_Rem_Operator =>
-                           if Node_Valid (CT) and then Predefined_Ops_Visible (S, CT)
-                             and then (Is_Integer (CT) or else Is_Universal_Int (S, CT))
-                           then
-                              Emit_Synth_Op
-                                (CT, CT, CT,
-                                 Is_Univ => Is_Root_Pref_Type (S, CT));
-                           end if;
-
-                        when An_Exponentiate_Operator =>
-                           if Node_Valid (T1) and then Node_Valid (T2)
-                             and then (Base_Type_Decl (T2) = S.Std.Integer_Decl
-                                       or else Is_Universal_Int (S, T2))
-                             and then Predefined_Ops_Visible (S, T1)
-                           then
-                              if Is_Integer (T1) or else Is_Universal_Int (S, T1) then
-                                 Emit_Synth_Op
-                                   (Base_Type_Decl (T1), Base_Type_Decl (T1),
-                                    S.Std.Natural_Decl,
-                                    Is_Univ => Is_Root_Pref_Type (S, T1));
-                              elsif Is_Floating_Point (T1) then
-                                 Emit_Synth_Op
-                                   (Base_Type_Decl (T1), Base_Type_Decl (T1),
-                                    S.Std.Integer_Decl,
-                                    Is_Univ => False);
-                              elsif Is_Root_Real_Type (S, T1) then
-                                 -- RM 4.5.6(10): root_real ** Integer'Base returns root_real
-                                 -- (non-universal, does NOT implicitly convert to fixed-point)
-                                 Emit_Synth_Op
-                                   (S.Std.Root_Real_Decl, S.Std.Root_Real_Decl,
-                                    S.Std.Integer_Decl,
-                                    Is_Univ => True);
-                              end if;
-                           end if;
-
-                        when An_And_Operator | An_Or_Operator | An_Xor_Operator =>
-                           if Node_Valid (CT) and then Predefined_Ops_Visible (S, CT) then
-                              if Is_Boolean_Type (S, CT) or else Is_Modular_Integer (CT)
-                                or else (Is_Array (CT) and then Array_Dimensions (CT) = 1
-                                         and then Comp_Full_View_Visible_For_Composite
-                                                    (S, Full_Type_Decl (CT), Array_Component_Type (CT))
-                                         and then Is_Boolean_Type (S, Array_Component_Type (CT)))
-                              then
-                                 Emit_Synth_Op (CT, CT, CT);
-                              end if;
-                           end if;
-
-                        when A_Concatenate_Operator =>
-                           -- RM 4.5.3(3): A & A, A & C, C & A, C & C for nonlimited 1D array type A
-                           if Node_Valid (T1) and then Is_Array (T1)
-                             and then Array_Dimensions (T1) = 1
-                             and then not Is_Limited_In_View (S, T1)
-                             and then Predefined_Ops_Visible (S, T1)
-                           then
-                              declare
-                                 BT : constant Node_Id := Base_Type_Decl (T1);
-                                 CT_Comp : constant Node_Id := Array_Component_Type (BT);
-                              begin
-                                 if Node_Valid (T2)
-                                   and then (Base_Type_Decl (T2) = BT
-                                             or else (Get_Node (A2_Node).Expr_Kind = A_String_Literal
-                                                      and then Is_String_Type (S, BT)))
+            for It_32 in 1 .. Natural (Interp_Vecs.Length (C1)) loop
+               declare
+                  I1 : constant Interp := Interp_Vecs.Element (C1, It_32);
+               begin
+                  for It_33 in 1 .. Natural (Interp_Vecs.Length (C2)) loop
+                     declare
+                        I2 : constant Interp := Interp_Vecs.Element (C2, It_33);
+                     begin
+                        declare
+                           T1 : constant Node_Id := I1.Result_Type;
+                           T2 : constant Node_Id := I2.Result_Type;
+                           CT : constant Node_Id := Common_Predef_Type (S, T1, T2, A1_Node, A2_Node);
+                        begin
+                           case Op_K is
+                              when An_Equal_Operator | A_Not_Equal_Operator =>
+                                 if Node_Valid (CT) and then not Is_Limited_In_View (S, CT)
+                                   and then Predefined_Ops_Visible (S, CT)
+                                   and then (not Is_Universal_Access (S, CT)
+                                             or else Is_Synthetic_Anon_Access (S, T1)
+                                             or else Is_Synthetic_Anon_Access (S, T2))
                                  then
-                                    Emit_Synth_Op (BT, BT, BT);
-                                 elsif Node_Valid (T2) and then Types_Match (S, T2, CT_Comp) then
-                                    Emit_Synth_Op (BT, BT, CT_Comp);
-                                 elsif I2.Kind = IK_Aggregate
-                                   and then Aggregate_Can_Match_Type (S, A2_Node, BT)
+                                    Emit_Synth_Op
+                                      (S.Std.Boolean_Decl, CT, CT,
+                                       Is_Univ => Is_Root_Pref_Type (S, CT));
+                                 elsif I1.Kind = IK_Aggregate and then Node_Valid (T2)
+                                   and then not Is_Limited_In_View (S, T2)
+                                   and then Aggregate_Can_Match_Type (S, A1_Node, T2)
+                                   and then Predefined_Ops_Visible (S, T2)
                                  then
-                                    Emit_Synth_Op (BT, BT, BT);
+                                    Emit_Synth_Op (S.Std.Boolean_Decl, T2, T2);
+                                 elsif I2.Kind = IK_Aggregate and then Node_Valid (T1)
+                                   and then not Is_Limited_In_View (S, T1)
+                                   and then Aggregate_Can_Match_Type (S, A2_Node, T1)
+                                   and then Predefined_Ops_Visible (S, T1)
+                                 then
+                                    Emit_Synth_Op (S.Std.Boolean_Decl, T1, T1);
                                  end if;
-                              end;
-                           end if;
 
-                           if Node_Valid (T2) and then Is_Array (T2)
-                             and then Array_Dimensions (T2) = 1
-                             and then not Is_Limited_In_View (S, T2)
-                             and then Predefined_Ops_Visible (S, T2)
-                           then
-                              declare
-                                 BT : constant Node_Id := Base_Type_Decl (T2);
-                                 CT_Comp : constant Node_Id := Array_Component_Type (BT);
-                              begin
-                                 if Node_Valid (T1) and then Types_Match (S, T1, CT_Comp) then
-                                    Emit_Synth_Op (BT, CT_Comp, BT);
-                                 elsif Get_Node (A1_Node).Expr_Kind = A_String_Literal
-                                   and then Is_String_Type (S, BT)
+                              when A_Less_Than_Operator | A_Less_Than_Or_Equal_Operator
+                                 | A_Greater_Than_Operator | A_Greater_Than_Or_Equal_Operator
+                              =>
+                                 if Node_Valid (CT) and then not Is_Opaque_Private_In_View (S, CT)
+                                   and then Predefined_Ops_Visible (S, CT)
                                  then
-                                    Emit_Synth_Op (BT, BT, BT);
-                                 elsif I1.Kind = IK_Aggregate
-                                   and then Aggregate_Can_Match_Type (S, A1_Node, BT)
-                                 then
-                                    Emit_Synth_Op (BT, BT, BT);
+                                    if Is_Scalar (CT) or else Is_Universal_Int (S, CT)
+                                      or else Is_Universal_Real (S, CT)
+                                      or else (Is_Array (CT) and then Array_Dimensions (CT) = 1
+                                               and then Comp_Full_View_Visible_For_Composite
+                                                          (S, Full_Type_Decl (CT), Array_Component_Type (CT))
+                                               and then Is_Discrete (Array_Component_Type (CT)))
+                                    then
+                                       Emit_Synth_Op
+                                         (S.Std.Boolean_Decl, CT, CT,
+                                          Is_Univ => Is_Root_Pref_Type (S, CT));
+                                    end if;
                                  end if;
-                              end;
-                           end if;
 
-                           -- Character & Character -> String / Wide_String
-                           if Node_Valid (T1) and then Node_Valid (T2) then
-                              if Base_Type_Decl (T1) = S.Std.Character_Decl
-                                and then Base_Type_Decl (T2) = S.Std.Character_Decl
-                              then
-                                 Emit_Synth_Op
-                                   (S.Std.String_Decl,
-                                    S.Std.Character_Decl, S.Std.Character_Decl);
-                              elsif Base_Type_Decl (T1) = S.Std.Wide_Char_Decl
-                                and then Base_Type_Decl (T2) = S.Std.Wide_Char_Decl
-                              then
-                                 Emit_Synth_Op
-                                   (S.Std.Wide_String_Decl,
-                                    S.Std.Wide_Char_Decl, S.Std.Wide_Char_Decl);
-                              end if;
-                           end if;
+                              when A_Plus_Operator | A_Minus_Operator =>
+                                 if Node_Valid (CT) and then Predefined_Ops_Visible (S, CT) then
+                                    if (Is_Numeric (CT) and then not Is_Universal_Fixed (S, CT))
+                                      or else Is_Universal_Int (S, CT)
+                                      or else Is_Universal_Real (S, CT)
+                                    then
+                                       Emit_Synth_Op
+                                         (CT, CT, CT,
+                                          Is_Univ => Is_Root_Pref_Type (S, CT));
+                                    end if;
+                                 end if;
 
-                        when others =>
-                           null;
-                     end case;
-                  end;
-               end loop;
+                              when A_Multiply_Operator =>
+                                 if Node_Valid (CT) and then Predefined_Ops_Visible (S, CT) then
+                                    if Is_Integer (CT) or else Is_Floating_Point (CT)
+                                      or else Is_Universal_Int (S, CT)
+                                      or else Is_Root_Real_Type (S, CT)
+                                    then
+                                       Emit_Synth_Op
+                                         (CT, CT, CT,
+                                          Is_Univ => Is_Root_Pref_Type (S, CT));
+                                    end if;
+                                 end if;
+                                 -- Mixed root_real/root_integer & fixed-point multiplication (RM 4.5.5(14-19))
+                                 if Node_Valid (T1) and then Node_Valid (T2) then
+                                    if Is_Root_Int_Type (S, T1) and then Is_Root_Real_Type (S, T2) then
+                                       Emit_Synth_Op
+                                         (S.Std.Root_Real_Decl,
+                                          S.Std.Root_Int_Decl, S.Std.Root_Real_Decl,
+                                          Is_Univ => True);
+                                    elsif Is_Root_Real_Type (S, T1) and then Is_Root_Int_Type (S, T2) then
+                                       Emit_Synth_Op
+                                         (S.Std.Root_Real_Decl,
+                                          S.Std.Root_Real_Decl, S.Std.Root_Int_Decl,
+                                          Is_Univ => True);
+                                    elsif Is_Fixed_Point (T1)
+                                      and then (Base_Type_Decl (T2) = S.Std.Integer_Decl
+                                                or else Is_Universal_Int (S, T2))
+                                      and then Predefined_Ops_Visible (S, T1)
+                                    then
+                                       Emit_Synth_Op
+                                         (Base_Type_Decl (T1), Base_Type_Decl (T1),
+                                          S.Std.Integer_Decl);
+                                    elsif Is_Fixed_Point (T2)
+                                      and then (Base_Type_Decl (T1) = S.Std.Integer_Decl
+                                                or else Is_Universal_Int (S, T1))
+                                      and then Predefined_Ops_Visible (S, T2)
+                                    then
+                                       Emit_Synth_Op
+                                         (Base_Type_Decl (T2), S.Std.Integer_Decl,
+                                          Base_Type_Decl (T2));
+                                    else
+                                       Maybe_Emit_Univ_Fixed_Mul_Div (T1, T2);
+                                    end if;
+                                 end if;
+
+                              when A_Divide_Operator =>
+                                 if Node_Valid (CT) and then Predefined_Ops_Visible (S, CT) then
+                                    if Is_Integer (CT) or else Is_Floating_Point (CT)
+                                      or else Is_Universal_Int (S, CT)
+                                      or else Is_Root_Real_Type (S, CT)
+                                    then
+                                       Emit_Synth_Op
+                                         (CT, CT, CT,
+                                          Is_Univ => Is_Root_Pref_Type (S, CT));
+                                    end if;
+                                 end if;
+                                 if Node_Valid (T1) and then Node_Valid (T2) then
+                                    if Is_Root_Real_Type (S, T1) and then Is_Root_Int_Type (S, T2) then
+                                       Emit_Synth_Op
+                                         (S.Std.Root_Real_Decl,
+                                          S.Std.Root_Real_Decl, S.Std.Root_Int_Decl,
+                                          Is_Univ => True);
+                                    elsif Is_Fixed_Point (T1)
+                                      and then (Base_Type_Decl (T2) = S.Std.Integer_Decl
+                                                or else Is_Universal_Int (S, T2))
+                                      and then Predefined_Ops_Visible (S, T1)
+                                    then
+                                       Emit_Synth_Op
+                                         (Base_Type_Decl (T1), Base_Type_Decl (T1),
+                                          S.Std.Integer_Decl);
+                                    else
+                                       Maybe_Emit_Univ_Fixed_Mul_Div (T1, T2);
+                                    end if;
+                                 end if;
+
+                              when A_Mod_Operator | A_Rem_Operator =>
+                                 if Node_Valid (CT) and then Predefined_Ops_Visible (S, CT)
+                                   and then (Is_Integer (CT) or else Is_Universal_Int (S, CT))
+                                 then
+                                    Emit_Synth_Op
+                                      (CT, CT, CT,
+                                       Is_Univ => Is_Root_Pref_Type (S, CT));
+                                 end if;
+
+                              when An_Exponentiate_Operator =>
+                                 if Node_Valid (T1) and then Node_Valid (T2)
+                                   and then (Base_Type_Decl (T2) = S.Std.Integer_Decl
+                                             or else Is_Universal_Int (S, T2))
+                                   and then Predefined_Ops_Visible (S, T1)
+                                 then
+                                    if Is_Integer (T1) or else Is_Universal_Int (S, T1) then
+                                       Emit_Synth_Op
+                                         (Base_Type_Decl (T1), Base_Type_Decl (T1),
+                                          S.Std.Natural_Decl,
+                                          Is_Univ => Is_Root_Pref_Type (S, T1));
+                                    elsif Is_Floating_Point (T1) then
+                                       Emit_Synth_Op
+                                         (Base_Type_Decl (T1), Base_Type_Decl (T1),
+                                          S.Std.Integer_Decl,
+                                          Is_Univ => False);
+                                    elsif Is_Root_Real_Type (S, T1) then
+                                       -- RM 4.5.6(10): root_real ** Integer'Base returns root_real
+                                       -- (non-universal, does NOT implicitly convert to fixed-point)
+                                       Emit_Synth_Op
+                                         (S.Std.Root_Real_Decl, S.Std.Root_Real_Decl,
+                                          S.Std.Integer_Decl,
+                                          Is_Univ => True);
+                                    end if;
+                                 end if;
+
+                              when An_And_Operator | An_Or_Operator | An_Xor_Operator =>
+                                 if Node_Valid (CT) and then Predefined_Ops_Visible (S, CT) then
+                                    if Is_Boolean_Type (S, CT) or else Is_Modular_Integer (CT)
+                                      or else (Is_Array (CT) and then Array_Dimensions (CT) = 1
+                                               and then Comp_Full_View_Visible_For_Composite
+                                                          (S, Full_Type_Decl (CT), Array_Component_Type (CT))
+                                               and then Is_Boolean_Type (S, Array_Component_Type (CT)))
+                                    then
+                                       Emit_Synth_Op (CT, CT, CT);
+                                    end if;
+                                 end if;
+
+                              when A_Concatenate_Operator =>
+                                 -- RM 4.5.3(3): A & A, A & C, C & A, C & C for nonlimited 1D array type A
+                                 if Node_Valid (T1) and then Is_Array (T1)
+                                   and then Array_Dimensions (T1) = 1
+                                   and then not Is_Limited_In_View (S, T1)
+                                   and then Predefined_Ops_Visible (S, T1)
+                                 then
+                                    declare
+                                       BT : constant Node_Id := Base_Type_Decl (T1);
+                                       CT_Comp : constant Node_Id := Array_Component_Type (BT);
+                                    begin
+                                       if Node_Valid (T2)
+                                         and then (Base_Type_Decl (T2) = BT
+                                                   or else (Get_Node (A2_Node).Expr_Kind = A_String_Literal
+                                                            and then Is_String_Type (S, BT)))
+                                       then
+                                          Emit_Synth_Op (BT, BT, BT);
+                                       elsif Node_Valid (T2) and then Types_Match (S, T2, CT_Comp) then
+                                          Emit_Synth_Op (BT, BT, CT_Comp);
+                                       elsif I2.Kind = IK_Aggregate
+                                         and then Aggregate_Can_Match_Type (S, A2_Node, BT)
+                                       then
+                                          Emit_Synth_Op (BT, BT, BT);
+                                       end if;
+                                    end;
+                                 end if;
+
+                                 if Node_Valid (T2) and then Is_Array (T2)
+                                   and then Array_Dimensions (T2) = 1
+                                   and then not Is_Limited_In_View (S, T2)
+                                   and then Predefined_Ops_Visible (S, T2)
+                                 then
+                                    declare
+                                       BT : constant Node_Id := Base_Type_Decl (T2);
+                                       CT_Comp : constant Node_Id := Array_Component_Type (BT);
+                                    begin
+                                       if Node_Valid (T1) and then Types_Match (S, T1, CT_Comp) then
+                                          Emit_Synth_Op (BT, CT_Comp, BT);
+                                       elsif Get_Node (A1_Node).Expr_Kind = A_String_Literal
+                                         and then Is_String_Type (S, BT)
+                                       then
+                                          Emit_Synth_Op (BT, BT, BT);
+                                       elsif I1.Kind = IK_Aggregate
+                                         and then Aggregate_Can_Match_Type (S, A1_Node, BT)
+                                       then
+                                          Emit_Synth_Op (BT, BT, BT);
+                                       end if;
+                                    end;
+                                 end if;
+
+                                 -- Character & Character -> String / Wide_String
+                                 if Node_Valid (T1) and then Node_Valid (T2) then
+                                    if Base_Type_Decl (T1) = S.Std.Character_Decl
+                                      and then Base_Type_Decl (T2) = S.Std.Character_Decl
+                                    then
+                                       Emit_Synth_Op
+                                         (S.Std.String_Decl,
+                                          S.Std.Character_Decl, S.Std.Character_Decl);
+                                    elsif Base_Type_Decl (T1) = S.Std.Wide_Char_Decl
+                                      and then Base_Type_Decl (T2) = S.Std.Wide_Char_Decl
+                                    then
+                                       Emit_Synth_Op
+                                         (S.Std.Wide_String_Decl,
+                                          S.Std.Wide_Char_Decl, S.Std.Wide_Char_Decl);
+                                    end if;
+                                 end if;
+
+                              when others =>
+                                 null;
+                           end case;
+                        end;
+                     end;
+                  end loop;
+               end;
             end loop;
          end;
       end if;
@@ -4504,17 +4670,13 @@ package body A95_Sem.Exprs is
             end if;
             if R.Decl_Kind = A_Formal_Type_Declaration
               and then Node_Valid (R.C2)
-              and then Get_Node (R.C2).Formal_Type_Kind in
-                  A_Formal_Private_Type_Definition
-                | A_Formal_Tagged_Private_Type_Definition
-                | A_Formal_Derived_Type_Definition
+              and then (Get_Node (R.C2).Formal_Type_Kind = A_Formal_Private_Type_Definition or else Get_Node (R.C2).Formal_Type_Kind = A_Formal_Tagged_Private_Type_Definition or else Get_Node (R.C2).Formal_Type_Kind = A_Formal_Derived_Type_Definition)
             then
                return True;
             end if;
             if Node_Valid (R.C1)
               and then Get_Node (R.C1).Elem_Kind = A_Definition
-              and then Get_Node (R.C1).Def_Kind in
-                  A_Known_Discriminant_Part | An_Unknown_Discriminant_Part
+              and then (Get_Node (R.C1).Def_Kind = A_Known_Discriminant_Part or else Get_Node (R.C1).Def_Kind = An_Unknown_Discriminant_Part)
             then
                return True;
             end if;
@@ -4525,20 +4687,21 @@ package body A95_Sem.Exprs is
                   exit when not Node_Valid (Next) or else Next = Cur;
                   Cur := Next;
                end;
-            elsif R.Decl_Kind in A_Private_Type_Declaration | A_Private_Extension_Declaration then
+            elsif (R.Decl_Kind = A_Private_Type_Declaration or else R.Decl_Kind = A_Private_Extension_Declaration) then
                -- RM 3.7.2(3), J.4(2): 'Constrained is defined for any private subtype/object
                return True;
             elsif Node_Valid (R.C2)
               and then Get_Node (R.C2).Elem_Kind = A_Definition
               and then Get_Node (R.C2).Def_Kind = A_Type_Definition
-              and then Get_Node (R.C2).Type_Kind in
-                  A_Derived_Type_Definition | A_Derived_Record_Extension_Definition
+              and then (Get_Node (R.C2).Type_Kind = A_Derived_Type_Definition or else Get_Node (R.C2).Type_Kind = A_Derived_Record_Extension_Definition)
             then
                declare
                   Par_Ind : constant Node_Id := Get_Node (R.C2).C1;
-                  Par_T   : constant Node_Id :=
-                    (if Node_Valid (Par_Ind) then Get_Node (Par_Ind).Sem_Type else Nil_Node_Id);
+                  Par_T   : Node_Id := Nil_Node_Id;
                begin
+                  if Node_Valid (Par_Ind) then
+                     Par_T := Get_Node (Par_Ind).Sem_Type;
+                  end if;
                   exit when not Node_Valid (Par_T) or else Par_T = Cur;
                   Cur := Par_T;
                end;
@@ -4559,7 +4722,7 @@ package body A95_Sem.Exprs is
       AK  : constant Attribute_Kinds := R.Attr_Kind;
       Dim : constant Positive        := Static_Dim_From_Designator (S, R);
    begin
-      Out_I.Clear;
+      Interp_Vecs.Clear (Out_I);
 
       case AK is
          when A_First_Attribute | A_Last_Attribute | A_Range_Attribute =>
@@ -4569,23 +4732,19 @@ package body A95_Sem.Exprs is
             begin
                if Node_Valid (Sub_T) then
                   if Is_Scalar (Sub_T) and then List_Length (R.L1) = 0 then
-                     Out_I.Append
-                       ((Kind        => IK_Attr,
+                     Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr,
                          Decl_Node   => Sub_T,
                          Result_Type => Base_Type_Decl (Sub_T),
-                         Attr_Kind   => AK,
-                         others      => <>));
+                         Attr_Kind   => AK));
                   elsif Is_Array (Sub_T) then
                      declare
                         Idx_T : constant Node_Id := Array_Index_Type (Sub_T, Dim);
                      begin
                         if Node_Valid (Idx_T) then
-                           Out_I.Append
-                             ((Kind        => IK_Attr,
+                           Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr,
                                Decl_Node   => Sub_T,
                                Result_Type => Base_Type_Decl (Idx_T),
-                               Attr_Kind   => AK,
-                               others      => <>));
+                               Attr_Kind   => AK));
                         end if;
                      end;
                   end if;
@@ -4597,30 +4756,32 @@ package body A95_Sem.Exprs is
                P_Interps : Interp_Vecs.Vector;
             begin
                Collect_Interps (S, R.C1, P_Interps);
-               for PI of P_Interps loop
+               for It_34 in 1 .. Natural (Interp_Vecs.Length (P_Interps)) loop
                   declare
-                     AT_Id : Node_Id := PI.Result_Type;
-                     Deref : Boolean := False;
+                     PI : constant Interp := Interp_Vecs.Element (P_Interps, It_34);
                   begin
-                     if Is_Access_To_Object (AT_Id) then
-                        AT_Id := Designated_Type (AT_Id);
-                        Deref := True;
-                     end if;
-                     if Is_Array (AT_Id) and then Dim <= Array_Dimensions (AT_Id) then
-                        declare
-                           Idx_T : constant Node_Id := Array_Index_Type (AT_Id, Dim);
-                        begin
-                           if Node_Valid (Idx_T) then
-                              Out_I.Append
-                                ((Kind          => IK_Attr,
-                                  Prefix_Type   => PI.Result_Type,
-                                  Result_Type   => Base_Type_Decl (Idx_T),
-                                  Is_Impl_Deref => Deref,
-                                  Attr_Kind     => AK,
-                                  others        => <>));
-                           end if;
-                        end;
-                     end if;
+                     declare
+                        AT_Id : Node_Id := PI.Result_Type;
+                        Deref : Boolean := False;
+                     begin
+                        if Is_Access_To_Object (AT_Id) then
+                           AT_Id := Designated_Type (AT_Id);
+                           Deref := True;
+                        end if;
+                        if Is_Array (AT_Id) and then Dim <= Array_Dimensions (AT_Id) then
+                           declare
+                              Idx_T : constant Node_Id := Array_Index_Type (AT_Id, Dim);
+                           begin
+                              if Node_Valid (Idx_T) then
+                                 Interp_Vecs.Append (Out_I, Make_Interp (Kind          => IK_Attr,
+                                     Prefix_Type   => PI.Result_Type,
+                                     Result_Type   => Base_Type_Decl (Idx_T),
+                                     Is_Impl_Deref => Deref,
+                                     Attr_Kind     => AK));
+                              end if;
+                           end;
+                        end if;
+                     end;
                   end;
                end loop;
             end;
@@ -4633,12 +4794,10 @@ package body A95_Sem.Exprs is
                if Node_Valid (Sub_T) and then Is_Array (Sub_T)
                  and then Dim <= Array_Dimensions (Sub_T)
                then
-                  Out_I.Append
-                    ((Kind        => IK_Attr,
+                  Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr,
                       Decl_Node   => Sub_T,
                       Result_Type => S.Std.Univ_Int_Decl,
-                      Attr_Kind   => AK,
-                      others      => <>));
+                      Attr_Kind   => AK));
                end if;
             end;
 
@@ -4646,24 +4805,26 @@ package body A95_Sem.Exprs is
                P_Interps : Interp_Vecs.Vector;
             begin
                Collect_Interps (S, R.C1, P_Interps);
-               for PI of P_Interps loop
+               for It_35 in 1 .. Natural (Interp_Vecs.Length (P_Interps)) loop
                   declare
-                     AT_Id : Node_Id := PI.Result_Type;
-                     Deref : Boolean := False;
+                     PI : constant Interp := Interp_Vecs.Element (P_Interps, It_35);
                   begin
-                     if Is_Access_To_Object (AT_Id) then
-                        AT_Id := Designated_Type (AT_Id);
-                        Deref := True;
-                     end if;
-                     if Is_Array (AT_Id) and then Dim <= Array_Dimensions (AT_Id) then
-                        Out_I.Append
-                          ((Kind          => IK_Attr,
-                            Prefix_Type   => PI.Result_Type,
-                            Result_Type   => S.Std.Univ_Int_Decl,
-                            Is_Impl_Deref => Deref,
-                            Attr_Kind     => AK,
-                            others        => <>));
-                     end if;
+                     declare
+                        AT_Id : Node_Id := PI.Result_Type;
+                        Deref : Boolean := False;
+                     begin
+                        if Is_Access_To_Object (AT_Id) then
+                           AT_Id := Designated_Type (AT_Id);
+                           Deref := True;
+                        end if;
+                        if Is_Array (AT_Id) and then Dim <= Array_Dimensions (AT_Id) then
+                           Interp_Vecs.Append (Out_I, Make_Interp (Kind          => IK_Attr,
+                               Prefix_Type   => PI.Result_Type,
+                               Result_Type   => S.Std.Univ_Int_Decl,
+                               Is_Impl_Deref => Deref,
+                               Attr_Kind     => AK));
+                        end if;
+                     end;
                   end;
                end loop;
             end;
@@ -4682,21 +4843,17 @@ package body A95_Sem.Exprs is
             | A_Model_Mantissa_Attribute | A_Model_Emin_Attribute
             | A_Partition_ID_Attribute
          =>
-            Out_I.Append
-              ((Kind        => IK_Attr,
+            Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr,
                 Result_Type => S.Std.Univ_Int_Decl,
-                Attr_Kind   => AK,
-                others      => <>));
+                Attr_Kind   => AK));
 
          when A_Delta_Attribute | A_Small_Attribute
             | A_Model_Epsilon_Attribute | A_Model_Small_Attribute
             | A_Safe_First_Attribute | A_Safe_Last_Attribute
          =>
-            Out_I.Append
-              ((Kind        => IK_Attr,
+            Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr,
                 Result_Type => S.Std.Univ_Real_Decl,
-                Attr_Kind   => AK,
-                others      => <>));
+                Attr_Kind   => AK));
 
          when A_Constrained_Attribute =>
             -- RM 4.1.4(4), 3.7.2(3): Disambiguate prefix to discriminated/private/formal object
@@ -4704,40 +4861,40 @@ package body A95_Sem.Exprs is
                P_Interps : Interp_Vecs.Vector;
             begin
                Collect_Interps (S, R.C1, P_Interps);
-               for PI of P_Interps loop
+               for It_36 in 1 .. Natural (Interp_Vecs.Length (P_Interps)) loop
                   declare
-                     OT    : Node_Id := PI.Result_Type;
-                     Deref : Boolean := False;
+                     PI : constant Interp := Interp_Vecs.Element (P_Interps, It_36);
                   begin
-                     if Is_Access_To_Object (OT) then
-                        OT    := Designated_Type (OT);
-                        Deref := True;
-                     end if;
-                     if Node_Valid (OT) and then Type_Supports_Constrained (OT) then
-                        Out_I.Append
-                          ((Kind          => IK_Attr,
-                            Prefix_Type   => PI.Result_Type,
-                            Result_Type   => S.Std.Boolean_Decl,
-                            Is_Impl_Deref => Deref,
-                            Attr_Kind     => AK,
-                            others        => <>));
-                     end if;
+                     declare
+                        OT    : Node_Id := PI.Result_Type;
+                        Deref : Boolean := False;
+                     begin
+                        if Is_Access_To_Object (OT) then
+                           OT    := Designated_Type (OT);
+                           Deref := True;
+                        end if;
+                        if Node_Valid (OT) and then Type_Supports_Constrained (OT) then
+                           Interp_Vecs.Append (Out_I, Make_Interp (Kind          => IK_Attr,
+                               Prefix_Type   => PI.Result_Type,
+                               Result_Type   => S.Std.Boolean_Decl,
+                               Is_Impl_Deref => Deref,
+                               Attr_Kind     => AK));
+                        end if;
+                     end;
                   end;
                end loop;
             end;
 
-            if Out_I.Is_Empty then
+            if Interp_Vecs.Is_Empty (Out_I) then
                -- Preserve subtype-mark / fallback handling so Commit_Attr_Ref can report cleanly
                declare
                   Sub_T : constant Node_Id := Try_Lookup_Subtype_Mark (S, R.C1);
                begin
                   if Node_Valid (Sub_T) and then Type_Supports_Constrained (Sub_T) then
-                     Out_I.Append
-                       ((Kind        => IK_Attr,
+                     Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr,
                          Decl_Node   => Sub_T,
                          Result_Type => S.Std.Boolean_Decl,
-                         Attr_Kind   => AK,
-                         others      => <>));
+                         Attr_Kind   => AK));
                   end if;
                end;
             end if;
@@ -4748,58 +4905,44 @@ package body A95_Sem.Exprs is
             | A_Denorm_Attribute | A_Machine_Overflows_Attribute
             | A_Machine_Rounds_Attribute | A_Signed_Zeros_Attribute
          =>
-            Out_I.Append
-              ((Kind        => IK_Attr,
+            Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr,
                 Result_Type => S.Std.Boolean_Decl,
-                Attr_Kind   => AK,
-                others      => <>));
+                Attr_Kind   => AK));
 
          when An_External_Tag_Attribute | A_Version_Attribute | A_Body_Version_Attribute =>
-            Out_I.Append
-              ((Kind        => IK_Attr,
+            Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr,
                 Result_Type => S.Std.String_Decl,
-                Attr_Kind   => AK,
-                others      => <>));
+                Attr_Kind   => AK));
 
          when A_Tag_Attribute =>
-            Out_I.Append
-              ((Kind        => IK_Attr,
+            Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr,
                 Result_Type => S.Std.Ada_Tag,
-                Attr_Kind   => AK,
-                others      => <>));
+                Attr_Kind   => AK));
 
          when An_Address_Attribute =>
-            Out_I.Append
-              ((Kind        => IK_Attr,
+            Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr,
                 Result_Type => S.Std.System_Address,
-                Attr_Kind   => AK,
-                others      => <>));
+                Attr_Kind   => AK));
 
          when An_Identity_Attribute =>
-            Out_I.Append
-              ((Kind        => IK_Attr,
+            Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr,
                 Result_Type => S.Std.Ada_Exc_Id,
-                Attr_Kind   => AK,
-                others      => <>));
+                Attr_Kind   => AK));
 
          when An_Access_Attribute | An_Unchecked_Access_Attribute =>
-            Out_I.Append
-              ((Kind        => IK_Attr,
+            Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr,
                 Result_Type => S.Std.Univ_Access_Decl,
-                Attr_Kind   => AK,
-                others      => <>));
+                Attr_Kind   => AK));
 
          when A_Base_Attribute =>
             declare
                T : constant Node_Id := Try_Lookup_Subtype_Mark (S, R.C1);
             begin
                if Node_Valid (T) and then Is_Scalar (T) then
-                  Out_I.Append
-                    ((Kind        => IK_Attr,
+                  Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr,
                       Decl_Node   => T,
                       Result_Type => Base_Type_Decl (T),
-                      Attr_Kind   => AK,
-                      others      => <>));
+                      Attr_Kind   => AK));
                end if;
             end;
 
@@ -4808,13 +4951,11 @@ package body A95_Sem.Exprs is
                T : constant Node_Id := Try_Lookup_Subtype_Mark (S, R.C1);
             begin
                if Node_Valid (T) and then Is_Tagged (T) then
-                  Out_I.Append
-                    ((Kind          => IK_Attr,
+                  Interp_Vecs.Append (Out_I, Make_Interp (Kind          => IK_Attr,
                       Decl_Node     => T,
                       Result_Type   => T,
                       Is_Class_Wide => True,
-                      Attr_Kind     => AK,
-                      others        => <>));
+                      Attr_Kind     => AK));
                end if;
             end;
 
@@ -4825,25 +4966,29 @@ package body A95_Sem.Exprs is
                BO_T  : Node_Id := Nil_Node_Id;
             begin
                if Unit_Valid (Sys_U) and then Node_Valid (Get_Unit (Sys_U).Unit_Decl) then
-                  for C of Lookup_Selected
-                    (S, Get_Unit (Sys_U).Unit_Decl, Intern_Lower ("bit_order"))
-                  loop
-                     declare
-                        CD : constant Node_Id := Decl_Of_Def_Name (C);
-                     begin
-                        if Is_Type_Decl_Node (CD) then
-                           BO_T := CD;
-                           exit;
-                        end if;
-                     end;
-                  end loop;
+                  declare
+                     Vec_37 : constant Node_Vecs.Vector := Lookup_Selected (S, Get_Unit (Sys_U).Unit_Decl, Intern_Lower ("bit_order"));
+                  begin
+                     for It_37 in 1 .. Natural (Node_Vecs.Length (Vec_37)) loop
+                        declare
+                           C : constant Node_Id := Node_Vecs.Element (Vec_37, It_37);
+                        begin
+                           declare
+                              CD : constant Node_Id := Decl_Of_Def_Name (C);
+                           begin
+                              if Is_Type_Decl_Node (CD) then
+                                 BO_T := CD;
+                                 exit;
+                              end if;
+                           end;
+                        end;
+                     end loop;
+                  end;
                end if;
                if Node_Valid (BO_T) then
-                  Out_I.Append
-                    ((Kind        => IK_Attr,
+                  Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr,
                       Result_Type => BO_T,
-                      Attr_Kind   => AK,
-                      others      => <>));
+                      Attr_Kind   => AK));
                end if;
             end;
 
@@ -4860,27 +5005,31 @@ package body A95_Sem.Exprs is
                      RSP  : Node_Id := Nil_Node_Id;
                   begin
                      if Unit_Valid (SP_U) and then Node_Valid (Get_Unit (SP_U).Unit_Decl) then
-                        for C of Lookup_Selected
-                          (S, Get_Unit (SP_U).Unit_Decl, Intern_Lower ("root_storage_pool"))
-                        loop
-                           declare
-                              CD : constant Node_Id := Decl_Of_Def_Name (C);
-                           begin
-                              if Node_Valid (CD) and then Is_Tagged (CD) then
-                                 RSP := CD;
-                                 exit;
-                              end if;
-                           end;
-                        end loop;
+                        declare
+                           Vec_38 : constant Node_Vecs.Vector := Lookup_Selected (S, Get_Unit (SP_U).Unit_Decl, Intern_Lower ("root_storage_pool"));
+                        begin
+                           for It_38 in 1 .. Natural (Node_Vecs.Length (Vec_38)) loop
+                              declare
+                                 C : constant Node_Id := Node_Vecs.Element (Vec_38, It_38);
+                              begin
+                                 declare
+                                    CD : constant Node_Id := Decl_Of_Def_Name (C);
+                                 begin
+                                    if Node_Valid (CD) and then Is_Tagged (CD) then
+                                       RSP := CD;
+                                       exit;
+                                    end if;
+                                 end;
+                              end;
+                           end loop;
+                        end;
                      end if;
                      if Node_Valid (RSP) then
-                        Out_I.Append
-                          ((Kind          => IK_Attr,
+                        Interp_Vecs.Append (Out_I, Make_Interp (Kind          => IK_Attr,
                             Decl_Node     => T,
                             Result_Type   => RSP,
                             Is_Class_Wide => True,
-                            Attr_Kind     => AK,
-                            others        => <>));
+                            Attr_Kind     => AK));
                      end if;
                   end;
                end if;
@@ -4888,55 +5037,51 @@ package body A95_Sem.Exprs is
 
          when An_Unknown_Attribute =>
             declare
-               Attr_Low : constant String :=
-                 (if Node_Valid (R.C2)
-                  then To_Lower (Name_Text (Get_Node (R.C2).Name))
-                  else "");
+               Attr_Low_U : Unbounded_String;
             begin
-               if Attr_Low = "small"
-                 or else Attr_Low = "epsilon"
-                 or else Attr_Low = "large"
-                 or else Attr_Low = "safe_large"
+               if Node_Valid (R.C2) then
+                  Attr_Low_U := To_Unbounded_String (To_Lower (Name_Text (Get_Node (R.C2).Name)));
+               end if;
+               declare
+                  Attr_Low : constant String := To_String (Attr_Low_U);
+               begin
+                  if Attr_Low = "small"
+                    or else Attr_Low = "epsilon"
+                    or else Attr_Low = "large"
+                    or else Attr_Low = "safe_large"
                  or else Attr_Low = "safe_small"
                then
-                  Out_I.Append
-                    ((Kind        => IK_Attr,
+                  Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr,
                       Result_Type => S.Std.Univ_Real_Decl,
-                      Attr_Kind   => AK,
-                      others      => <>));
+                      Attr_Kind   => AK));
                elsif Attr_Low = "mantissa"
                  or else Attr_Low = "emax"
                  or else Attr_Low = "safe_emax"
                then
-                  Out_I.Append
-                    ((Kind        => IK_Attr,
+                  Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr,
                       Result_Type => S.Std.Univ_Int_Decl,
-                      Attr_Kind   => AK,
-                      others      => <>));
+                      Attr_Kind   => AK));
                elsif Attr_Low = "mod" then
                   declare
                      Sub_T : constant Node_Id := Try_Lookup_Subtype_Mark (S, R.C1);
                   begin
                      if Node_Valid (Sub_T) and then Is_Modular_Integer (Sub_T) then
-                        Out_I.Append
-                          ((Kind        => IK_Attr,
+                        Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr,
                             Decl_Node   => Sub_T,
                             Result_Type => Base_Type_Decl (Sub_T),
-                            Attr_Kind   => AK,
-                            others      => <>));
+                            Attr_Kind   => AK));
                      end if;
                   end;
                end if;
                -- Unrecognized attributes intentionally produce no interpretations (RM 4.1.4)
+               end;
             end;
 
          when others =>
             -- Fallback for implementation-defined / other known ASIS attributes
-            Out_I.Append
-              ((Kind        => IK_Attr,
+            Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr,
                 Result_Type => S.Std.Univ_Int_Decl,
-                Attr_Kind   => AK,
-                others      => <>));
+                Attr_Kind   => AK));
       end case;
    end Collect_Attr_Interps;
 
@@ -4958,83 +5103,67 @@ package body A95_Sem.Exprs is
       case AK is
          when A_Pos_Attribute =>
             if Is_Discrete (Sub_T) and then Num_A = 1 then
-               Out_I.Append
-                 ((Kind        => IK_Attr_Call,
+               Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr_Call,
                    Decl_Node   => Sub_T,
                    Result_Type => S.Std.Univ_Int_Decl,
-                   Attr_Kind   => AK,
-                   others      => <>));
+                   Attr_Kind   => AK));
             end if;
 
          when A_Val_Attribute =>
             if Is_Discrete (Sub_T) and then Num_A = 1 then
-               Out_I.Append
-                 ((Kind        => IK_Attr_Call,
+               Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr_Call,
                    Decl_Node   => Sub_T,
                    Result_Type => Base_Type_Decl (Sub_T),
-                   Attr_Kind   => AK,
-                   others      => <>));
+                   Attr_Kind   => AK));
             end if;
 
          when An_Image_Attribute =>
             if Is_Scalar (Sub_T) and then Num_A = 1 then
-               Out_I.Append
-                 ((Kind        => IK_Attr_Call,
+               Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr_Call,
                    Decl_Node   => Sub_T,
                    Result_Type => S.Std.String_Decl,
-                   Attr_Kind   => AK,
-                   others      => <>));
+                   Attr_Kind   => AK));
             end if;
 
          when A_Wide_Image_Attribute =>
             if Is_Scalar (Sub_T) and then Num_A = 1 then
-               Out_I.Append
-                 ((Kind        => IK_Attr_Call,
+               Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr_Call,
                    Decl_Node   => Sub_T,
                    Result_Type => S.Std.Wide_String_Decl,
-                   Attr_Kind   => AK,
-                   others      => <>));
+                   Attr_Kind   => AK));
             end if;
 
          when A_Value_Attribute | A_Wide_Value_Attribute =>
             if Is_Scalar (Sub_T) and then Num_A = 1 then
-               Out_I.Append
-                 ((Kind        => IK_Attr_Call,
+               Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr_Call,
                    Decl_Node   => Sub_T,
                    Result_Type => Base_Type_Decl (Sub_T),
-                   Attr_Kind   => AK,
-                   others      => <>));
+                   Attr_Kind   => AK));
             end if;
 
          when A_Pred_Attribute | A_Succ_Attribute =>
             if Is_Scalar (Sub_T) and then Num_A = 1 then
-               Out_I.Append
-                 ((Kind        => IK_Attr_Call,
+               Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr_Call,
                    Decl_Node   => Sub_T,
                    Result_Type => Base_Type_Decl (Sub_T),
-                   Attr_Kind   => AK,
-                   others      => <>));
+                   Attr_Kind   => AK));
             end if;
 
          when A_Min_Attribute | A_Max_Attribute =>
             if Is_Scalar (Sub_T) and then Num_A = 2 then
-               Out_I.Append
-                 ((Kind        => IK_Attr_Call,
+               Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr_Call,
                    Decl_Node   => Sub_T,
                    Result_Type => Base_Type_Decl (Sub_T),
-                   Attr_Kind   => AK,
-                   others      => <>));
+                   Attr_Kind   => AK));
             end if;
 
          when A_Modulus_Attribute =>
             -- T'Mod(X) (parser may classify 'Mod as A_Modulus_Attribute or A_Mod_Attribute)
             if Is_Modular_Integer (Sub_T) and then Num_A = 1 then
-               Out_I.Append
-                 ((Kind        => IK_Attr_Call,
+               Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr_Call,
                    Decl_Node   => Sub_T,
                    Result_Type => Base_Type_Decl (Sub_T),
-                   Attr_Kind   => AK,
-                   others      => <>));
+                   Attr_Kind   => AK));
             end if;
 
          when A_Floor_Attribute | A_Ceiling_Attribute
@@ -5043,54 +5172,44 @@ package body A95_Sem.Exprs is
             | A_Machine_Attribute | A_Model_Attribute | A_Fraction_Attribute
          =>
             if Is_Floating_Point (Sub_T) and then Num_A = 1 then
-               Out_I.Append
-                 ((Kind        => IK_Attr_Call,
+               Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr_Call,
                    Decl_Node   => Sub_T,
                    Result_Type => Base_Type_Decl (Sub_T),
-                   Attr_Kind   => AK,
-                   others      => <>));
+                   Attr_Kind   => AK));
             end if;
 
          when A_Remainder_Attribute | An_Adjacent_Attribute | A_Copy_Sign_Attribute
             | A_Compose_Attribute | A_Scaling_Attribute | A_Leading_Part_Attribute
          =>
             if Is_Floating_Point (Sub_T) and then Num_A = 2 then
-               Out_I.Append
-                 ((Kind        => IK_Attr_Call,
+               Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr_Call,
                    Decl_Node   => Sub_T,
                    Result_Type => Base_Type_Decl (Sub_T),
-                   Attr_Kind   => AK,
-                   others      => <>));
+                   Attr_Kind   => AK));
             end if;
 
          when An_Exponent_Attribute =>
             if Is_Floating_Point (Sub_T) and then Num_A = 1 then
-               Out_I.Append
-                 ((Kind        => IK_Attr_Call,
+               Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr_Call,
                    Decl_Node   => Sub_T,
                    Result_Type => S.Std.Univ_Int_Decl,
-                   Attr_Kind   => AK,
-                   others      => <>));
+                   Attr_Kind   => AK));
             end if;
 
          when A_Round_Attribute =>
             if Is_Decimal_Fixed (S, Sub_T) and then Num_A = 1 then
-               Out_I.Append
-                 ((Kind        => IK_Attr_Call,
+               Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr_Call,
                    Decl_Node   => Sub_T,
                    Result_Type => Base_Type_Decl (Sub_T),
-                   Attr_Kind   => AK,
-                   others      => <>));
+                   Attr_Kind   => AK));
             end if;
 
          when An_Input_Attribute =>
             if Num_A = 1 then
-               Out_I.Append
-                 ((Kind        => IK_Attr_Call,
+               Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr_Call,
                    Decl_Node   => Sub_T,
                    Result_Type => Sub_T,
-                   Attr_Kind   => AK,
-                   others      => <>));
+                   Attr_Kind   => AK));
             end if;
 
          when others =>
@@ -5098,12 +5217,10 @@ package body A95_Sem.Exprs is
             if Node_Valid (AR.C2) and then To_Lower (Name_Text (Get_Node (AR.C2).Name)) = "mod"
               and then Is_Modular_Integer (Sub_T) and then Num_A = 1
             then
-               Out_I.Append
-                 ((Kind        => IK_Attr_Call,
+               Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Attr_Call,
                    Decl_Node   => Sub_T,
                    Result_Type => Base_Type_Decl (Sub_T),
-                   Attr_Kind   => A_Modulus_Attribute,
-                   others      => <>));
+                   Attr_Kind   => A_Modulus_Attribute));
             end if;
       end case;
    end Collect_Attr_Call_Interps;
@@ -5135,22 +5252,20 @@ package body A95_Sem.Exprs is
 
          if DR.Decl_Kind = An_Enumeration_Literal_Specification
            or else Is_Object_Decl (Decl)
-           or else DR.Decl_Kind in An_Integer_Number_Declaration | A_Real_Number_Declaration
+           or else (DR.Decl_Kind = An_Integer_Number_Declaration or else DR.Decl_Kind = A_Real_Number_Declaration)
          then
             declare
                T : constant Node_Id := Decl_Type (S, Decl);
             begin
                if Node_Valid (T) then
-                  Out_I.Append
-                    ((Kind          => IK_Entity,
+                  Interp_Vecs.Append (Out_I, Make_Interp (Kind          => IK_Entity,
                       Def_Node      => Def,
                       Decl_Node     => Decl,
                       Result_Type   => T,
                       Prefix_Def    => Prefix_Def,
                       Prefix_Type   => Prefix_Type,
                       Is_Impl_Deref => Impl_Deref,
-                      Is_Class_Wide => Is_Class_Wide (T),
-                      others        => <>));
+                      Is_Class_Wide => Is_Class_Wide (T)));
                end if;
             end;
 
@@ -5160,8 +5275,7 @@ package body A95_Sem.Exprs is
                   Ret_T : constant Node_Id := Subp_Return_Type (S, Decl);
                begin
                   if Node_Valid (Ret_T) then
-                     Out_I.Append
-                       ((Kind          => IK_Entity,
+                     Interp_Vecs.Append (Out_I, Make_Interp (Kind          => IK_Entity,
                          Def_Node      => Def,
                          Decl_Node     => Decl,
                          Result_Type   => Ret_T,
@@ -5170,8 +5284,7 @@ package body A95_Sem.Exprs is
                          Is_Paramless  => True,
                          Is_Predefined => DR.Is_Predefined,
                          Is_Impl_Deref => Impl_Deref,
-                         Is_Class_Wide => Is_Class_Wide (Ret_T),
-                         others        => <>));
+                         Is_Class_Wide => Is_Class_Wide (Ret_T)));
                   end if;
                end;
             end if;
@@ -5181,16 +5294,14 @@ package body A95_Sem.Exprs is
          then
             -- RM 8.6(17): Within a record/task/protected type declaration, the type
             -- name denotes the current instance of the type.
-            Out_I.Append
-              ((Kind          => IK_Entity,
+            Interp_Vecs.Append (Out_I, Make_Interp (Kind          => IK_Entity,
                 Def_Node      => Def,
                 Decl_Node     => Decl,
                 Result_Type   => Decl,
                 Prefix_Def    => Prefix_Def,
                 Prefix_Type   => Prefix_Type,
                 Is_Impl_Deref => Impl_Deref,
-                Is_Class_Wide => False,
-                others        => <>));
+                Is_Class_Wide => False));
          end if;
       end;
    end Add_Decl_Value_Interps;
@@ -5202,7 +5313,7 @@ package body A95_Sem.Exprs is
    is
       PR : constant Node_Rec := Get_Node (Prefix);
    begin
-      Defs.Clear;
+      Node_Vecs.Clear (Defs);
       if PR.Elem_Kind /= An_Expression then
          return;
       end if;
@@ -5226,7 +5337,7 @@ package body A95_Sem.Exprs is
                     and then Get_Node (Orig_D).Decl_Kind /= A_Formal_Function_Declaration
                     and then not Is_Declared_In_Generic_Template (S, Orig_D)
                   then
-                     Defs.Append (Orig_Def);
+                     Node_Vecs.Append (Defs, Orig_Def);
                      return;
                   end if;
                end;
@@ -5235,10 +5346,14 @@ package body A95_Sem.Exprs is
                Found : constant Node_Vecs.Vector :=
                  Lookup_Direct (S, Lower_Name (Prefix), Allow_Ops => False);
             begin
-               for D of Found loop
-                  if Is_Callable_Function_In_Ctx (S, Decl_Of_Def_Name (D)) then
-                     Defs.Append (D);
-                  end if;
+               for It_39 in 1 .. Natural (Node_Vecs.Length (Found)) loop
+                  declare
+                     D : constant Node_Id := Node_Vecs.Element (Found, It_39);
+                  begin
+                     if Is_Callable_Function_In_Ctx (S, Decl_Of_Def_Name (D)) then
+                        Node_Vecs.Append (Defs, D);
+                     end if;
+                  end;
                end loop;
             end;
 
@@ -5247,10 +5362,14 @@ package body A95_Sem.Exprs is
                Found : constant Node_Vecs.Vector :=
                  Lookup_Direct (S, Lower_Name (Prefix), Allow_Ops => True);
             begin
-               for D of Found loop
-                  if Is_Callable_Function_Decl (Decl_Of_Def_Name (D)) then
-                     Defs.Append (D);
-                  end if;
+               for It_40 in 1 .. Natural (Node_Vecs.Length (Found)) loop
+                  declare
+                     D : constant Node_Id := Node_Vecs.Element (Found, It_40);
+                  begin
+                     if Is_Callable_Function_Decl (Decl_Of_Def_Name (D)) then
+                        Node_Vecs.Append (Defs, D);
+                     end if;
+                  end;
                end loop;
 
                -- RM 6.6(6): user-defined "=" returning Boolean implicitly defines "/="
@@ -5259,35 +5378,43 @@ package body A95_Sem.Exprs is
                      Eq_Found : constant Node_Vecs.Vector :=
                        Lookup_Direct (S, Intern_Lower ("""="""), Allow_Ops => True);
                   begin
-                     for D of Eq_Found loop
+                     for It_41 in 1 .. Natural (Node_Vecs.Length (Eq_Found)) loop
                         declare
-                           Decl    : constant Node_Id := Decl_Of_Def_Name (D);
-                           Covered : Boolean := False;
+                           D : constant Node_Id := Node_Vecs.Element (Eq_Found, It_41);
                         begin
-                           if Is_Callable_Function_Decl (Decl)
-                             and then not Get_Node (Decl).Is_Predefined
-                             and then Is_Boolean_Type (S, Subp_Return_Type (S, Decl))
-                           then
-                              for Ex_D of Defs loop
-                                 declare
-                                    Ex_Decl : constant Node_Id := Decl_Of_Def_Name (Ex_D);
-                                 begin
-                                    if Node_Valid (Ex_Decl)
-                                      and then ((Get_Node (Ex_Decl).Is_Implicit_Neq
-                                                 and then Get_Node (Ex_Decl).Sem_Extra = Decl)
-                                                or else (not Get_Node (Ex_Decl).Is_Predefined
-                                                         and then Profiles_Conform
-                                                           (S, Ex_Decl, Decl, Conf_Type)))
-                                    then
-                                       Covered := True;
-                                       exit;
-                                    end if;
-                                 end;
-                              end loop;
-                              if not Covered then
-                                 Defs.Append (D);
+                           declare
+                              Decl    : constant Node_Id := Decl_Of_Def_Name (D);
+                              Covered : Boolean := False;
+                           begin
+                              if Is_Callable_Function_Decl (Decl)
+                                and then not Get_Node (Decl).Is_Predefined
+                                and then Is_Boolean_Type (S, Subp_Return_Type (S, Decl))
+                              then
+                                 for It_42 in 1 .. Natural (Node_Vecs.Length (Defs)) loop
+                                    declare
+                                       Ex_D : constant Node_Id := Node_Vecs.Element (Defs, It_42);
+                                    begin
+                                       declare
+                                          Ex_Decl : constant Node_Id := Decl_Of_Def_Name (Ex_D);
+                                       begin
+                                          if Node_Valid (Ex_Decl)
+                                            and then ((Get_Node (Ex_Decl).Is_Implicit_Neq
+                                                       and then Get_Node (Ex_Decl).Sem_Extra = Decl)
+                                                      or else (not Get_Node (Ex_Decl).Is_Predefined
+                                                               and then Profiles_Conform
+                                                                 (S, Ex_Decl, Decl, Conf_Type)))
+                                          then
+                                             Covered := True;
+                                             exit;
+                                          end if;
+                                       end;
+                                    end;
+                                 end loop;
+                                 if not Covered then
+                                    Node_Vecs.Append (Defs, D);
+                                 end if;
                               end if;
-                           end if;
+                           end;
                         end;
                      end loop;
                   end;
@@ -5299,22 +5426,30 @@ package body A95_Sem.Exprs is
             declare
                Scope_Owners : constant Node_Vecs.Vector := Try_Resolve_Scope_Prefixes (S, PR.C1);
             begin
-               if not Scope_Owners.Is_Empty and then Node_Valid (PR.C2) then
-                  for Scope_Owner of Scope_Owners loop
+               if not Node_Vecs.Is_Empty (Scope_Owners) and then Node_Valid (PR.C2) then
+                  for It_43 in 1 .. Natural (Node_Vecs.Length (Scope_Owners)) loop
                      declare
-                        Found : constant Node_Vecs.Vector :=
-                          Lookup_Selected
-                            (S, Scope_Owner, Lower_Name (PR.C2),
-                             Include_Priv => Can_See_Private_Part (S, Scope_Owner));
+                        Scope_Owner : constant Node_Id := Node_Vecs.Element (Scope_Owners, It_43);
                      begin
-                        for D of Found loop
-                           if Is_Callable_Function_Decl (Decl_Of_Def_Name (D)) then
-                              Defs.Append (D);
-                           end if;
-                        end loop;
+                        declare
+                           Found : constant Node_Vecs.Vector :=
+                             Lookup_Selected
+                               (S, Scope_Owner, Lower_Name (PR.C2),
+                                Include_Priv => Can_See_Private_Part (S, Scope_Owner));
+                        begin
+                           for It_44 in 1 .. Natural (Node_Vecs.Length (Found)) loop
+                              declare
+                                 D : constant Node_Id := Node_Vecs.Element (Found, It_44);
+                              begin
+                                 if Is_Callable_Function_Decl (Decl_Of_Def_Name (D)) then
+                                    Node_Vecs.Append (Defs, D);
+                                 end if;
+                              end;
+                           end loop;
+                        end;
                      end;
                   end loop;
-                  if not Defs.Is_Empty then
+                  if not Node_Vecs.Is_Empty (Defs) then
                      return;
                   end if;
                end if;
@@ -5325,25 +5460,33 @@ package body A95_Sem.Exprs is
                P_Interps : Interp_Vecs.Vector;
             begin
                Collect_Interps (S, PR.C1, P_Interps);
-               for PI of P_Interps loop
+               for It_45 in 1 .. Natural (Interp_Vecs.Length (P_Interps)) loop
                   declare
-                     OT : Node_Id := PI.Result_Type;
+                     PI : constant Interp := Interp_Vecs.Element (P_Interps, It_45);
                   begin
-                     if Is_Access_To_Object (OT) then
-                        OT := Designated_Type (OT);
-                     end if;
-                     if Is_Protected_Type (OT) then
-                        declare
-                           Members : constant Node_Vecs.Vector :=
-                             Lookup_Member_In_Type (S, OT, Lower_Name (PR.C2));
-                        begin
-                           for D of Members loop
-                              if Is_Callable_Function_Decl (Decl_Of_Def_Name (D)) then
-                                 Defs.Append (D);
-                              end if;
-                           end loop;
-                        end;
-                     end if;
+                     declare
+                        OT : Node_Id := PI.Result_Type;
+                     begin
+                        if Is_Access_To_Object (OT) then
+                           OT := Designated_Type (OT);
+                        end if;
+                        if Is_Protected_Type (OT) then
+                           declare
+                              Members : constant Node_Vecs.Vector :=
+                                Lookup_Member_In_Type (S, OT, Lower_Name (PR.C2));
+                           begin
+                              for It_46 in 1 .. Natural (Node_Vecs.Length (Members)) loop
+                                 declare
+                                    D : constant Node_Id := Node_Vecs.Element (Members, It_46);
+                                 begin
+                                    if Is_Callable_Function_Decl (Decl_Of_Def_Name (D)) then
+                                       Node_Vecs.Append (Defs, D);
+                                    end if;
+                                 end;
+                              end loop;
+                           end;
+                        end if;
+                     end;
                   end;
                end loop;
             end;
@@ -5359,7 +5502,7 @@ package body A95_Sem.Exprs is
       Out_I : out Interp_Vecs.Vector)
    is
    begin
-      Out_I.Clear;
+      Interp_Vecs.Clear (Out_I);
       if not Node_Valid (Expr) then
          return;
       end if;
@@ -5373,28 +5516,20 @@ package body A95_Sem.Exprs is
 
          case R.Expr_Kind is
             when An_Integer_Literal =>
-               Out_I.Append
-                 ((Kind        => IK_Literal,
-                   Result_Type => S.Std.Univ_Int_Decl,
-                   others      => <>));
+               Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Literal,
+                   Result_Type => S.Std.Univ_Int_Decl));
 
             when A_Real_Literal =>
-               Out_I.Append
-                 ((Kind        => IK_Literal,
-                   Result_Type => S.Std.Univ_Real_Decl,
-                   others      => <>));
+               Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Literal,
+                   Result_Type => S.Std.Univ_Real_Decl));
 
             when A_Null_Literal =>
-               Out_I.Append
-                 ((Kind        => IK_Literal,
-                   Result_Type => S.Std.Univ_Access_Decl,
-                   others      => <>));
+               Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Literal,
+                   Result_Type => S.Std.Univ_Access_Decl));
 
             when A_String_Literal =>
-               Out_I.Append
-                 ((Kind        => IK_Literal,
-                   Result_Type => S.Std.String_Decl,
-                   others      => <>));
+               Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Literal,
+                   Result_Type => S.Std.String_Decl));
 
             when A_Character_Literal =>
                declare
@@ -5415,12 +5550,16 @@ package body A95_Sem.Exprs is
                      if not Node_Valid (BT) then
                         return;
                      end if;
-                     for Ex of Out_I loop
-                        if Ex.Kind = IK_Literal
-                          and then Same_Type_Decl (Ex.Result_Type, BT)
-                        then
-                           return;
-                        end if;
+                     for It_47 in 1 .. Natural (Interp_Vecs.Length (Out_I)) loop
+                        declare
+                           Ex : constant Interp := Interp_Vecs.Element (Out_I, It_47);
+                        begin
+                           if Ex.Kind = IK_Literal
+                             and then Same_Type_Decl (Ex.Result_Type, BT)
+                           then
+                              return;
+                           end if;
+                        end;
                      end loop;
                      Lit_Def := Find_Char_Literal_In_Type (BT, Exact_Img);
                      if Node_Valid (Lit_Def) then
@@ -5429,78 +5568,94 @@ package body A95_Sem.Exprs is
                         elsif BT = S.Std.Wide_Char_Decl then
                            Has_Wide := True;
                         end if;
-                        Out_I.Append
-                          ((Kind        => IK_Literal,
+                        Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Literal,
                             Def_Node    => Lit_Def,
                             Decl_Node   => Decl_Of_Def_Name (Lit_Def),
-                            Result_Type => BT,
-                            others      => <>));
+                            Result_Type => BT));
                      end if;
                   end Try_Enum_Type;
 
                   procedure Scan_Decl_Map (M : Name_Nodes_Maps.Map) is
-                     Pos : Name_Nodes_Maps.Cursor := M.First;
+                     Pos : Name_Nodes_Maps.Cursor := Name_Nodes_Maps.First (M);
                   begin
                      while Name_Nodes_Maps.Has_Element (Pos) loop
-                        for Def of Name_Nodes_Maps.Element (Pos) loop
-                           declare
-                              D : constant Node_Id := Decl_Of_Def_Name (Def);
-                           begin
-                              if Is_Type_Decl_Node (D) and then Is_Enumeration (D) then
-                                 Try_Enum_Type (D);
-                              end if;
-                           end;
-                        end loop;
+                        declare
+                           Vec_48 : constant Node_Vecs.Vector := Name_Nodes_Maps.Element (Pos);
+                        begin
+                           for It_48 in 1 .. Natural (Node_Vecs.Length (Vec_48)) loop
+                              declare
+                                 Def : constant Node_Id := Node_Vecs.Element (Vec_48, It_48);
+                              begin
+                                 declare
+                                    D : constant Node_Id := Decl_Of_Def_Name (Def);
+                                 begin
+                                    if Is_Type_Decl_Node (D) and then Is_Enumeration (D) then
+                                       Try_Enum_Type (D);
+                                    end if;
+                                 end;
+                              end;
+                           end loop;
+                        end;
                         Name_Nodes_Maps.Next (Pos);
                      end loop;
                   end Scan_Decl_Map;
                begin
-                  for Def of Found loop
-                     if Name_Text (Get_Node (Def).Name) = Exact_Img then
-                        declare
-                           D : constant Node_Id := Decl_Of_Def_Name (Def);
-                           T : constant Node_Id := Decl_Type (S, D);
-                        begin
-                           if Node_Valid (T) then
-                              if Base_Type_Decl (T) = S.Std.Character_Decl then
-                                 Has_Char := True;
-                              elsif Base_Type_Decl (T) = S.Std.Wide_Char_Decl then
-                                 Has_Wide := True;
+                  for It_49 in 1 .. Natural (Node_Vecs.Length (Found)) loop
+                     declare
+                        Def : constant Node_Id := Node_Vecs.Element (Found, It_49);
+                     begin
+                        if Name_Text (Get_Node (Def).Name) = Exact_Img then
+                           declare
+                              D : constant Node_Id := Decl_Of_Def_Name (Def);
+                              T : constant Node_Id := Decl_Type (S, D);
+                           begin
+                              if Node_Valid (T) then
+                                 if Base_Type_Decl (T) = S.Std.Character_Decl then
+                                    Has_Char := True;
+                                 elsif Base_Type_Decl (T) = S.Std.Wide_Char_Decl then
+                                    Has_Wide := True;
+                                 end if;
+                                 Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Literal,
+                                     Def_Node    => Def,
+                                     Decl_Node   => D,
+                                     Result_Type => T));
                               end if;
-                              Out_I.Append
-                                ((Kind        => IK_Literal,
-                                  Def_Node    => Def,
-                                  Decl_Node   => D,
-                                  Result_Type => T,
-                                  others      => <>));
-                           end if;
-                        end;
-                     end if;
+                           end;
+                        end if;
+                     end;
                   end loop;
 
                   -- Also scan visible scopes, used packages, and used types for
                   -- enumeration types declaring a matching defining character literal (RM 3.5.1)
-                  for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+                  for I in reverse Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
                      declare
-                        Sc_Ref : constant Scope_Vecs.Constant_Reference_Type :=
-                          S.Scopes.Constant_Reference (I);
+                        Sc_Ref : constant Scope_Rec :=
+                          Scope_Vecs.Element (S.Scopes, I);
                      begin
                         Scan_Decl_Map (Sc_Ref.Decls);
-                        for UP of Sc_Ref.Used_Pkgs loop
+                        for It_50 in 1 .. Natural (Node_Vecs.Length (Sc_Ref.Used_Pkgs)) loop
                            declare
-                              Real_P : constant Node_Id := Resolve_Owner (S, UP);
-                              OPos   : constant Owner_Sym_Maps.Cursor :=
-                                S.Vis_Syms.Find (Real_P);
+                              UP : constant Node_Id := Node_Vecs.Element (Sc_Ref.Used_Pkgs, It_50);
                            begin
-                              if Owner_Sym_Maps.Has_Element (OPos) then
-                                 Scan_Decl_Map (Owner_Sym_Maps.Element (OPos));
-                              end if;
+                              declare
+                                 Real_P : constant Node_Id := Resolve_Owner (S, UP);
+                                 OPos   : constant Owner_Sym_Maps.Cursor :=
+                                   Owner_Sym_Maps.Find (S.Vis_Syms, Real_P);
+                              begin
+                                 if Owner_Sym_Maps.Has_Element (OPos) then
+                                    Scan_Decl_Map (Owner_Sym_Maps.Element (OPos));
+                                 end if;
+                              end;
                            end;
                         end loop;
-                        for UT of Sc_Ref.Used_Types loop
-                           if Is_Enumeration (UT) then
-                              Try_Enum_Type (UT);
-                           end if;
+                        for It_51 in 1 .. Natural (Node_Vecs.Length (Sc_Ref.Used_Types)) loop
+                           declare
+                              UT : constant Node_Id := Node_Vecs.Element (Sc_Ref.Used_Types, It_51);
+                           begin
+                              if Is_Enumeration (UT) then
+                                 Try_Enum_Type (UT);
+                              end if;
+                           end;
                         end loop;
                      end;
                   end loop;
@@ -5509,21 +5664,20 @@ package body A95_Sem.Exprs is
                      declare
                         CD : constant Node_Id :=
                           Find_Char_Literal_In_Type (S.Std.Character_Decl, Exact_Img);
+                        CD_Decl : Node_Id := Nil_Node_Id;
                      begin
-                        Out_I.Append
-                          ((Kind        => IK_Literal,
+                        if Node_Valid (CD) then
+                           CD_Decl := Decl_Of_Def_Name (CD);
+                        end if;
+                        Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Literal,
                             Def_Node    => CD,
-                            Decl_Node   => (if Node_Valid (CD) then Decl_Of_Def_Name (CD)
-                                            else Nil_Node_Id),
-                            Result_Type => S.Std.Character_Decl,
-                            others      => <>));
+                            Decl_Node   => CD_Decl,
+                            Result_Type => S.Std.Character_Decl));
                      end;
                   end if;
                   if not Has_Wide and then Node_Valid (S.Std.Wide_Char_Decl) then
-                     Out_I.Append
-                       ((Kind        => IK_Literal,
-                         Result_Type => S.Std.Wide_Char_Decl,
-                         others      => <>));
+                     Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Literal,
+                         Result_Type => S.Std.Wide_Char_Decl));
                   end if;
                end;
 
@@ -5540,16 +5694,11 @@ package body A95_Sem.Exprs is
                   begin
                      if Node_Valid (Orig_Def) and then Node_Valid (Orig_D)
                        and then Get_Node (Orig_D).Elem_Kind = A_Declaration
-                       and then Get_Node (Orig_D).Decl_Kind in
-                           A_Variable_Declaration
-                         | A_Constant_Declaration
-                         | A_Deferred_Constant_Declaration
-                         | An_Integer_Number_Declaration
-                         | A_Real_Number_Declaration
+                       and then (Get_Node (Orig_D).Decl_Kind = A_Variable_Declaration or else Get_Node (Orig_D).Decl_Kind = A_Constant_Declaration or else Get_Node (Orig_D).Decl_Kind = A_Deferred_Constant_Declaration or else Get_Node (Orig_D).Decl_Kind = An_Integer_Number_Declaration or else Get_Node (Orig_D).Decl_Kind = A_Real_Number_Declaration)
                        and then not Is_Declared_In_Generic_Template (S, Orig_D)
                      then
                         Add_Decl_Value_Interps (S, Orig_Def, Out_I => Out_I);
-                        if not Out_I.Is_Empty then
+                        if not Interp_Vecs.Is_Empty (Out_I) then
                            return;
                         end if;
                      end if;
@@ -5559,8 +5708,12 @@ package body A95_Sem.Exprs is
                   Found : constant Node_Vecs.Vector :=
                     Lookup_Direct (S, Lower_Name (Expr), Allow_Ops => False);
                begin
-                  for Def of Found loop
-                     Add_Decl_Value_Interps (S, Def, Out_I => Out_I);
+                  for It_52 in 1 .. Natural (Node_Vecs.Length (Found)) loop
+                     declare
+                        Def : constant Node_Id := Node_Vecs.Element (Found, It_52);
+                     begin
+                        Add_Decl_Value_Interps (S, Def, Out_I => Out_I);
+                     end;
                   end loop;
                end;
 
@@ -5572,36 +5725,36 @@ package body A95_Sem.Exprs is
                   P_Interps : Interp_Vecs.Vector;
                begin
                   Collect_Interps (S, R.C1, P_Interps);
-                  for PI of P_Interps loop
-                     if Is_Access_To_Object (PI.Result_Type) then
-                        declare
-                           DT : constant Node_Id := Designated_Type (PI.Result_Type);
-                        begin
-                           if Node_Valid (DT) then
-                              Out_I.Append
-                                ((Kind          => IK_Deref,
-                                  Prefix_Type   => PI.Result_Type,
-                                  Result_Type   => DT,
-                                  Is_Class_Wide => Is_Class_Wide (DT),
-                                  others        => <>));
-                           end if;
-                        end;
-                     elsif Is_Access_To_Subprogram (PI.Result_Type)
-                       and then All_Params_Defaulted (S, PI.Result_Type)
-                     then
-                        declare
-                           Ret_T : constant Node_Id := Subp_Return_Type (S, PI.Result_Type);
-                        begin
-                           if Node_Valid (Ret_T) then
-                              Out_I.Append
-                                ((Kind         => IK_Deref,
-                                  Prefix_Type  => PI.Result_Type,
-                                  Result_Type  => Ret_T,
-                                  Is_Paramless => True,
-                                  others       => <>));
-                           end if;
-                        end;
-                     end if;
+                  for It_53 in 1 .. Natural (Interp_Vecs.Length (P_Interps)) loop
+                     declare
+                        PI : constant Interp := Interp_Vecs.Element (P_Interps, It_53);
+                     begin
+                        if Is_Access_To_Object (PI.Result_Type) then
+                           declare
+                              DT : constant Node_Id := Designated_Type (PI.Result_Type);
+                           begin
+                              if Node_Valid (DT) then
+                                 Interp_Vecs.Append (Out_I, Make_Interp (Kind          => IK_Deref,
+                                     Prefix_Type   => PI.Result_Type,
+                                     Result_Type   => DT,
+                                     Is_Class_Wide => Is_Class_Wide (DT)));
+                              end if;
+                           end;
+                        elsif Is_Access_To_Subprogram (PI.Result_Type)
+                          and then All_Params_Defaulted (S, PI.Result_Type)
+                        then
+                           declare
+                              Ret_T : constant Node_Id := Subp_Return_Type (S, PI.Result_Type);
+                           begin
+                              if Node_Valid (Ret_T) then
+                                 Interp_Vecs.Append (Out_I, Make_Interp (Kind         => IK_Deref,
+                                     Prefix_Type  => PI.Result_Type,
+                                     Result_Type  => Ret_T,
+                                     Is_Paramless => True));
+                              end if;
+                           end;
+                        end if;
+                     end;
                   end loop;
                end;
 
@@ -5610,45 +5763,53 @@ package body A95_Sem.Exprs is
                declare
                   Scope_Owners : constant Node_Vecs.Vector := Try_Resolve_Scope_Prefixes (S, R.C1);
                begin
-                  if not Scope_Owners.Is_Empty and then Node_Valid (R.C2) then
+                  if not Node_Vecs.Is_Empty (Scope_Owners) and then Node_Valid (R.C2) then
                      declare
                         Sel_R   : constant Node_Rec := Get_Node (R.C2);
-                        Sel_Key : constant Name_Id :=
-                          (if Sel_R.Expr_Kind = A_Character_Literal
-                           then Sel_R.Name
-                           else Lower_Name (R.C2));
+                        Sel_Key : Name_Id := Nil_Name_Id;
                      begin
-                        for Scope_Owner of Scope_Owners loop
+                        if Sel_R.Expr_Kind = A_Character_Literal then
+                           Sel_Key := Sel_R.Name;
+                        else
+                           Sel_Key := Lower_Name (R.C2);
+                        end if;
+                        for It_54 in 1 .. Natural (Node_Vecs.Length (Scope_Owners)) loop
                            declare
-                              Found : constant Node_Vecs.Vector :=
-                                Lookup_Selected
-                                  (S, Scope_Owner, Sel_Key,
-                                   Include_Priv => Can_See_Private_Part (S, Scope_Owner));
+                              Scope_Owner : constant Node_Id := Node_Vecs.Element (Scope_Owners, It_54);
                            begin
-                              for Def of Found loop
-                                 if Sel_R.Expr_Kind /= A_Character_Literal
-                                   or else Name_Text (Get_Node (Def).Name) = Name_Text (Sel_R.Name)
-                                 then
-                                    Add_Decl_Value_Interps
-                                      (S, Def, Prefix_Def => Scope_Owner, Out_I => Out_I);
-                                 end if;
-                              end loop;
-                           end;
+                              declare
+                                 Found : constant Node_Vecs.Vector :=
+                                   Lookup_Selected
+                                     (S, Scope_Owner, Sel_Key,
+                                      Include_Priv => Can_See_Private_Part (S, Scope_Owner));
+                              begin
+                                 for It_55 in 1 .. Natural (Node_Vecs.Length (Found)) loop
+                                    declare
+                                       Def : constant Node_Id := Node_Vecs.Element (Found, It_55);
+                                    begin
+                                       if Sel_R.Expr_Kind /= A_Character_Literal
+                                         or else Name_Text (Get_Node (Def).Name) = Name_Text (Sel_R.Name)
+                                       then
+                                          Add_Decl_Value_Interps
+                                            (S, Def, Prefix_Def => Scope_Owner, Out_I => Out_I);
+                                       end if;
+                                    end;
+                                 end loop;
+                              end;
 
-                           -- Standard.'A' character literal
-                           if Out_I.Is_Empty and then Scope_Owner = S.Std.Std_Pkg
-                             and then Sel_R.Expr_Kind = A_Character_Literal
-                           then
-                              if Node_Valid (S.Std.Character_Decl) then
-                                 Out_I.Append
-                                   ((Kind        => IK_Literal,
-                                     Result_Type => S.Std.Character_Decl,
-                                     others      => <>));
+                              -- Standard.'A' character literal
+                              if Interp_Vecs.Is_Empty (Out_I) and then Scope_Owner = S.Std.Std_Pkg
+                                and then Sel_R.Expr_Kind = A_Character_Literal
+                              then
+                                 if Node_Valid (S.Std.Character_Decl) then
+                                    Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Literal,
+                                      Result_Type => S.Std.Character_Decl));
+                                 end if;
                               end if;
-                           end if;
+                           end;
                         end loop;
                      end;
-                     if not Out_I.Is_Empty then
+                     if not Interp_Vecs.Is_Empty (Out_I) then
                         return;
                      end if;
                   end if;
@@ -5659,68 +5820,80 @@ package body A95_Sem.Exprs is
                   P_Interps : Interp_Vecs.Vector;
                begin
                   Collect_Interps (S, R.C1, P_Interps);
-                  for PI of P_Interps loop
+                  for It_56 in 1 .. Natural (Interp_Vecs.Length (P_Interps)) loop
                      declare
-                        OT    : Node_Id := PI.Result_Type;
-                        Deref : Boolean := False;
+                        PI : constant Interp := Interp_Vecs.Element (P_Interps, It_56);
                      begin
-                        if Is_Access_To_Object (OT) then
-                           OT    := Designated_Type (OT);
-                           Deref := True;
-                        end if;
-                        if Node_Valid (OT) and then Node_Valid (R.C2) then
-                           declare
-                              Handled_Inst_Disc : Boolean := False;
-                           begin
-                              -- RM 12.5.1(23), AI-00398: Inside a generic instance, `X.D` where
-                              -- the template selected the k-th formal discriminant denotes the
-                              -- k-th discriminant of the actual/derived type.
+                        declare
+                           OT    : Node_Id := PI.Result_Type;
+                           Deref : Boolean := False;
+                        begin
+                           if Is_Access_To_Object (OT) then
+                              OT    := Designated_Type (OT);
+                              Deref := True;
+                           end if;
+                           if Node_Valid (OT) and then Node_Valid (R.C2) then
                               declare
-                                 Orig_Pos : constant Natural := Template_Discriminant_Position (Expr);
+                                 Handled_Inst_Disc : Boolean := False;
                               begin
-                                 if Orig_Pos > 0 then
+                                 -- RM 12.5.1(23), AI-00398: Inside a generic instance, `X.D` where
+                                 -- the template selected the k-th formal discriminant denotes the
+                                 -- k-th discriminant of the actual/derived type.
+                                 declare
+                                    Orig_Pos : constant Natural := Template_Discriminant_Position (Expr);
+                                 begin
+                                    if Orig_Pos > 0 then
+                                       declare
+                                          All_C : Comp_Vecs.Vector;
+                                          D_Idx : Natural := 0;
+                                       begin
+                                          Collect_Record_Components
+                                            (S, OT, Include_Variants => False,
+                                             Comps => All_C, Include_Discs => True,
+                                             Visible_Only => True);
+                                          for It_57 in 1 .. Natural (Comp_Vecs.Length (All_C)) loop
+                                             declare
+                                                C : constant Record_Comp := Comp_Vecs.Element (All_C, It_57);
+                                             begin
+                                                if C.Is_Discrim then
+                                                   D_Idx := D_Idx + 1;
+                                                   if D_Idx = Orig_Pos then
+                                                      Add_Decl_Value_Interps
+                                                        (S, C.Def_Name,
+                                                         Prefix_Type => PI.Result_Type,
+                                                         Impl_Deref  => Deref,
+                                                         Out_I       => Out_I);
+                                                      Handled_Inst_Disc := True;
+                                                      exit;
+                                                   end if;
+                                                end if;
+                                             end;
+                                          end loop;
+                                       end;
+                                    end if;
+                                 end;
+
+                                 if not Handled_Inst_Disc then
                                     declare
-                                       All_C : Comp_Vecs.Vector;
-                                       D_Idx : Natural := 0;
+                                       Members : constant Node_Vecs.Vector :=
+                                         Lookup_Member_In_Type (S, OT, Lower_Name (R.C2));
                                     begin
-                                       Collect_Record_Components
-                                         (S, OT, Include_Variants => False,
-                                          Comps => All_C, Include_Discs => True,
-                                          Visible_Only => True);
-                                       for C of All_C loop
-                                          if C.Is_Discrim then
-                                             D_Idx := D_Idx + 1;
-                                             if D_Idx = Orig_Pos then
-                                                Add_Decl_Value_Interps
-                                                  (S, C.Def_Name,
-                                                   Prefix_Type => PI.Result_Type,
-                                                   Impl_Deref  => Deref,
-                                                   Out_I       => Out_I);
-                                                Handled_Inst_Disc := True;
-                                                exit;
-                                             end if;
-                                          end if;
+                                       for It_58 in 1 .. Natural (Node_Vecs.Length (Members)) loop
+                                          declare
+                                             Def : constant Node_Id := Node_Vecs.Element (Members, It_58);
+                                          begin
+                                             Add_Decl_Value_Interps
+                                               (S, Def,
+                                                Prefix_Type => PI.Result_Type,
+                                                Impl_Deref  => Deref,
+                                                Out_I       => Out_I);
+                                          end;
                                        end loop;
                                     end;
                                  end if;
                               end;
-
-                              if not Handled_Inst_Disc then
-                                 declare
-                                    Members : constant Node_Vecs.Vector :=
-                                      Lookup_Member_In_Type (S, OT, Lower_Name (R.C2));
-                                 begin
-                                    for Def of Members loop
-                                       Add_Decl_Value_Interps
-                                         (S, Def,
-                                          Prefix_Type => PI.Result_Type,
-                                          Impl_Deref  => Deref,
-                                          Out_I       => Out_I);
-                                    end loop;
-                                 end;
-                              end if;
-                           end;
-                        end if;
+                           end if;
+                        end;
                      end;
                   end loop;
                end;
@@ -5748,14 +5921,12 @@ package body A95_Sem.Exprs is
                            if Node_Valid (Ret_T) then
                               Flatten_Formals (S, Subp_Params (Pfx_T), Formals);
                               if Try_Match_Args_To_Formals (S, R.L1, Formals) then
-                                 Out_I.Append
-                                   ((Kind          => IK_Call,
+                                 Interp_Vecs.Append (Out_I, Make_Interp (Kind          => IK_Call,
                                      Decl_Node     => Pfx_T,
                                      Prefix_Type   => Pfx_T,
                                      Result_Type   => Ret_T,
                                      Is_Impl_Deref => Impl_Deref,
-                                     Is_Class_Wide => Is_Class_Wide (Ret_T),
-                                     others        => <>));
+                                     Is_Class_Wide => Is_Class_Wide (Ret_T)));
                               end if;
                            end if;
                         end;
@@ -5777,7 +5948,7 @@ package body A95_Sem.Exprs is
                   -- Note: T'Class(X) and T'Base(X) are type conversions (10c), not attribute calls!
                   if PR.Elem_Kind = An_Expression
                     and then PR.Expr_Kind = An_Attribute_Reference
-                    and then PR.Attr_Kind not in A_Class_Attribute | A_Base_Attribute
+                    and then (PR.Attr_Kind /= A_Class_Attribute and then PR.Attr_Kind /= A_Base_Attribute)
                   then
                      Collect_Attr_Call_Interps (S, R.C1, R.L1, Out_I);
                      return;
@@ -5819,181 +5990,206 @@ package body A95_Sem.Exprs is
                            end;
                         end if;
                         Collect_Call_Target_Funcs (S, R.C1, Func_Defs);
-                        for F_Def of Func_Defs loop
+                        for It_59 in 1 .. Natural (Node_Vecs.Length (Func_Defs)) loop
                            declare
-                              F_Decl  : constant Node_Id := Decl_Of_Def_Name (F_Def);
-                              Formals : Formal_Vecs.Vector;
+                              F_Def : constant Node_Id := Node_Vecs.Element (Func_Defs, It_59);
                            begin
-                              Flatten_Formals (S, Subp_Params (F_Decl), Formals);
-                              -- RM 4.5.2(7.1, 9.1): Predefined universal_access "=" and "/="
-                              -- are available only when at least one operand has an anonymous
-                              -- access type (never for named access types or 'Access/'Unchecked_Access
-                              -- paired with a named access type).
                               declare
-                                 UA_Allowed : Boolean := True;
+                                 F_Decl  : constant Node_Id := Decl_Of_Def_Name (F_Def);
+                                 Formals : Formal_Vecs.Vector;
                               begin
-                                 if Natural (Formals.Length) = Num_A
-                                   and then Get_Node (F_Decl).Is_Predefined
-                                   and then Num_A = 2
-                                   and then Is_Universal_Access (S, Formals.Element (1).Param_Type)
-                                   and then Is_Universal_Access (S, Formals.Element (2).Param_Type)
-                                 then
-                                    declare
-                                       Has_Anon : Boolean := False;
-                                       A1_I     : Interp_Vecs.Vector;
-                                       A2_I     : Interp_Vecs.Vector;
-                                    begin
-                                       Collect_Interps (S, Get_Node (List_Item (R.L1, 1)).C2, A1_I);
-                                       Collect_Interps (S, Get_Node (List_Item (R.L1, 2)).C2, A2_I);
-                                       for I1 of A1_I loop
-                                          if Is_Synthetic_Anon_Access (S, I1.Result_Type) then
-                                             Has_Anon := True;
-                                             exit;
-                                          end if;
-                                       end loop;
-                                       if not Has_Anon then
-                                          for I2 of A2_I loop
-                                             if Is_Synthetic_Anon_Access (S, I2.Result_Type) then
-                                                Has_Anon := True;
-                                                exit;
-                                             end if;
+                                 Flatten_Formals (S, Subp_Params (F_Decl), Formals);
+                                 -- RM 4.5.2(7.1, 9.1): Predefined universal_access "=" and "/="
+                                 -- are available only when at least one operand has an anonymous
+                                 -- access type (never for named access types or 'Access/'Unchecked_Access
+                                 -- paired with a named access type).
+                                 declare
+                                    UA_Allowed : Boolean := True;
+                                 begin
+                                    if Natural (Formal_Vecs.Length (Formals)) = Num_A
+                                      and then Get_Node (F_Decl).Is_Predefined
+                                      and then Num_A = 2
+                                      and then Is_Universal_Access (S, Formal_Vecs.Element (Formals, 1).Param_Type)
+                                      and then Is_Universal_Access (S, Formal_Vecs.Element (Formals, 2).Param_Type)
+                                    then
+                                       declare
+                                          Has_Anon : Boolean := False;
+                                          A1_I     : Interp_Vecs.Vector;
+                                          A2_I     : Interp_Vecs.Vector;
+                                       begin
+                                          Collect_Interps (S, Get_Node (List_Item (R.L1, 1)).C2, A1_I);
+                                          Collect_Interps (S, Get_Node (List_Item (R.L1, 2)).C2, A2_I);
+                                          for It_60 in 1 .. Natural (Interp_Vecs.Length (A1_I)) loop
+                                             declare
+                                                I1 : constant Interp := Interp_Vecs.Element (A1_I, It_60);
+                                             begin
+                                                if Is_Synthetic_Anon_Access (S, I1.Result_Type) then
+                                                   Has_Anon := True;
+                                                   exit;
+                                                end if;
+                                             end;
                                           end loop;
-                                       end if;
-                                       UA_Allowed := Has_Anon;
-                                    end;
-                                 elsif Natural (Formals.Length) = Num_A
-                                   and then Get_Node (F_Decl).Is_Predefined
-                                   and then Num_A = 2
-                                   and then Is_Universal_Fixed (S, Formals.Element (1).Param_Type)
-                                   and then Is_Universal_Fixed (S, Formals.Element (2).Param_Type)
-                                 then
-                                    -- RM 4.5.5(19-20): universal_fixed "*" / "/" operands cannot be
-                                    -- universal_fixed itself, and must be fixed-point or universal_real.
-                                    declare
-                                       A1_Ok : Boolean := False;
-                                       A2_Ok : Boolean := False;
-                                       A1_I, A2_I : Interp_Vecs.Vector;
-                                    begin
-                                       Collect_Interps (S, Get_Node (List_Item (R.L1, 1)).C2, A1_I);
-                                       Collect_Interps (S, Get_Node (List_Item (R.L1, 2)).C2, A2_I);
-                                       for I1 of A1_I loop
-                                          if (Is_Fixed_Point (I1.Result_Type)
-                                              and then not Is_Universal_Fixed (S, I1.Result_Type))
-                                            or else Is_Universal_Real (S, I1.Result_Type)
-                                          then
-                                             A1_Ok := True;
-                                             exit;
-                                          end if;
-                                       end loop;
-                                       for I2 of A2_I loop
-                                          if (Is_Fixed_Point (I2.Result_Type)
-                                              and then not Is_Universal_Fixed (S, I2.Result_Type))
-                                            or else Is_Universal_Real (S, I2.Result_Type)
-                                          then
-                                             A2_Ok := True;
-                                             exit;
-                                          end if;
-                                       end loop;
-                                       UA_Allowed := A1_Ok and then A2_Ok;
-                                    end;
-                                 end if;
-
-                                 if UA_Allowed
-                                   and then Natural (Formals.Length) = Num_A
-                                   and then Try_Match_Args_To_Formals
-                                     (S, R.L1, Formals, Allow_Class_W => True)
-                                 then
-                                    declare
-                                       Ret_T      : constant Node_Id := Subp_Return_Type (S, F_Decl);
-                                       DR         : constant Node_Rec := Get_Node (F_Decl);
-                                       A1_T       : constant Node_Id :=
-                                         (if Num_A >= 1 then Formals.Element (1).Param_Type
-                                          else Nil_Node_Id);
-                                       A2_T       : constant Node_Id :=
-                                         (if Num_A >= 2 then Formals.Element (2).Param_Type
-                                          else Nil_Node_Id);
-                                       Predef_Hid : Boolean := False;
-                                    begin
-                                       -- RM 8.3(12,15), 3.4(23): A predefined operator created by
-                                       -- Create_Predefined_Ops is hidden by an explicit, inherited,
-                                       -- generic formal, or instantiated homograph in the same
-                                       -- declarative region.
-                                       if DR.Is_Predefined and then Node_Valid (Ret_T)
-                                         and then Num_A in 1 .. 2
-                                         and then not (Tmpl_Bound_Predef
-                                                       and then not (Op_K in An_Equal_Operator | A_Not_Equal_Operator
-                                                                     and then Node_Valid (A1_T)
-                                                                     and then Is_Tagged (A1_T)))
-                                       then
-                                          declare
-                                             B1 : constant Node_Id := Base_Type_Decl (A1_T);
-                                             B2 : constant Node_Id :=
-                                               (if Num_A = 2 then Base_Type_Decl (A2_T) else Nil_Node_Id);
-                                             BR : constant Node_Id := Base_Type_Decl (Ret_T);
-                                          begin
-                                             for H_Def of Func_Defs loop
+                                          if not Has_Anon then
+                                             for It_61 in 1 .. Natural (Interp_Vecs.Length (A2_I)) loop
                                                 declare
-                                                   H_Decl : constant Node_Id := Decl_Of_Def_Name (H_Def);
+                                                   I2 : constant Interp := Interp_Vecs.Element (A2_I, It_61);
                                                 begin
-                                                   if Node_Valid (H_Decl) and then H_Decl /= F_Decl
-                                                     and then not Get_Node (H_Decl).Is_Predefined
-                                                   then
-                                                      declare
-                                                         H_Fs  : Formal_Vecs.Vector;
-                                                         H_Ret : constant Node_Id := Subp_Return_Type (S, H_Decl);
-                                                         H_Own : constant Node_Id := Get_Node (H_Decl).Parent;
-                                                      begin
-                                                         Flatten_Formals (S, Subp_Params (H_Decl), H_Fs);
-                                                         if Natural (H_Fs.Length) = Num_A
-                                                           and then Node_Valid (H_Ret)
-                                                           and then Same_Type_Decl (H_Ret, Ret_T)
-                                                           and then Same_Type_Decl (H_Fs.Element (1).Param_Type, A1_T)
-                                                           and then (Num_A = 1
-                                                                     or else Same_Type_Decl (H_Fs.Element (2).Param_Type, A2_T))
-                                                           and then (Get_Node (H_Decl).Is_Part_Of_Implicit
-                                                                     or else Get_Node (H_Decl).Decl_Kind in
-                                                                         A_Formal_Function_Declaration
-                                                                       | A_Function_Instantiation
-                                                                     or else (Get_Node (H_Decl).Decl_Kind =
-                                                                                A_Function_Renaming_Declaration
-                                                                              and then Get_Node (H_Decl).Is_Part_Of_Instance)
-                                                                     or else (Node_Valid (B1) and then Same_Decl_Region (H_Own, Get_Node (B1).Parent))
-                                                                     or else (Node_Valid (B2) and then Same_Decl_Region (H_Own, Get_Node (B2).Parent))
-                                                                     or else (Node_Valid (BR) and then Same_Decl_Region (H_Own, Get_Node (BR).Parent)))
-                                                         then
-                                                            Predef_Hid := True;
-                                                            exit;
-                                                         end if;
-                                                      end;
+                                                   if Is_Synthetic_Anon_Access (S, I2.Result_Type) then
+                                                      Has_Anon := True;
+                                                      exit;
                                                    end if;
                                                 end;
                                              end loop;
-                                          end;
-                                       end if;
+                                          end if;
+                                          UA_Allowed := Has_Anon;
+                                       end;
+                                    elsif Natural (Formal_Vecs.Length (Formals)) = Num_A
+                                      and then Get_Node (F_Decl).Is_Predefined
+                                      and then Num_A = 2
+                                      and then Is_Universal_Fixed (S, Formal_Vecs.Element (Formals, 1).Param_Type)
+                                      and then Is_Universal_Fixed (S, Formal_Vecs.Element (Formals, 2).Param_Type)
+                                    then
+                                       -- RM 4.5.5(19-20): universal_fixed "*" / "/" operands cannot be
+                                       -- universal_fixed itself, and must be fixed-point or universal_real.
+                                       declare
+                                          A1_Ok : Boolean := False;
+                                          A2_Ok : Boolean := False;
+                                          A1_I, A2_I : Interp_Vecs.Vector;
+                                       begin
+                                          Collect_Interps (S, Get_Node (List_Item (R.L1, 1)).C2, A1_I);
+                                          Collect_Interps (S, Get_Node (List_Item (R.L1, 2)).C2, A2_I);
+                                          for It_62 in 1 .. Natural (Interp_Vecs.Length (A1_I)) loop
+                                             declare
+                                                I1 : constant Interp := Interp_Vecs.Element (A1_I, It_62);
+                                             begin
+                                                if (Is_Fixed_Point (I1.Result_Type)
+                                                    and then not Is_Universal_Fixed (S, I1.Result_Type))
+                                                  or else Is_Universal_Real (S, I1.Result_Type)
+                                                then
+                                                   A1_Ok := True;
+                                                   exit;
+                                                end if;
+                                             end;
+                                          end loop;
+                                          for It_63 in 1 .. Natural (Interp_Vecs.Length (A2_I)) loop
+                                             declare
+                                                I2 : constant Interp := Interp_Vecs.Element (A2_I, It_63);
+                                             begin
+                                                if (Is_Fixed_Point (I2.Result_Type)
+                                                    and then not Is_Universal_Fixed (S, I2.Result_Type))
+                                                  or else Is_Universal_Real (S, I2.Result_Type)
+                                                then
+                                                   A2_Ok := True;
+                                                   exit;
+                                                end if;
+                                             end;
+                                          end loop;
+                                          UA_Allowed := A1_Ok and then A2_Ok;
+                                       end;
+                                    end if;
 
-                                       if Node_Valid (Ret_T) and then not Predef_Hid
-                                         and then not (Tmpl_Bound_Predef
-                                                       and then not DR.Is_Predefined
-                                                       and then not (Op_K in An_Equal_Operator | A_Not_Equal_Operator
-                                                                     and then Node_Valid (A1_T)
-                                                                     and then Is_Tagged (A1_T)))
-                                       then
-                                          Out_I.Append
-                                            ((Kind          => IK_Call,
-                                              Def_Node      => F_Def,
-                                              Decl_Node     => F_Decl,
-                                              Result_Type   => Ret_T,
-                                              Op_Arg1_Type  => A1_T,
-                                              Op_Arg2_Type  => A2_T,
-                                              Is_Predefined => DR.Is_Predefined,
-                                              Is_Univ_Op    =>
-                                                DR.Is_Predefined
-                                                and then (Is_Root_Pref_Type (S, Ret_T)
-                                                          or else Is_Root_Pref_Type (S, A1_T)),
-                                              others        => <>));
-                                       end if;
-                                    end;
-                                 end if;
+                                    if UA_Allowed
+                                      and then Natural (Formal_Vecs.Length (Formals)) = Num_A
+                                      and then Try_Match_Args_To_Formals
+                                        (S, R.L1, Formals, Allow_Class_W => True)
+                                    then
+                                       declare
+                                          Ret_T      : constant Node_Id := Subp_Return_Type (S, F_Decl);
+                                          DR         : constant Node_Rec := Get_Node (F_Decl);
+                                          A1_T       : Node_Id := Nil_Node_Id;
+                                          A2_T       : Node_Id := Nil_Node_Id;
+                                          Predef_Hid : Boolean := False;
+                                       begin
+                                          if Num_A >= 1 then
+                                             A1_T := Formal_Vecs.Element (Formals, 1).Param_Type;
+                                          end if;
+                                          if Num_A >= 2 then
+                                             A2_T := Formal_Vecs.Element (Formals, 2).Param_Type;
+                                          end if;
+                                          -- RM 8.3(12,15), 3.4(23): A predefined operator created by
+                                          -- Create_Predefined_Ops is hidden by an explicit, inherited,
+                                          -- generic formal, or instantiated homograph in the same
+                                          -- declarative region.
+                                          if DR.Is_Predefined and then Node_Valid (Ret_T)
+                                            and then Num_A in 1 .. 2
+                                            and then not (Tmpl_Bound_Predef
+                                                          and then not ((Op_K = An_Equal_Operator or else Op_K = A_Not_Equal_Operator)
+                                                                        and then Node_Valid (A1_T)
+                                                                        and then Is_Tagged (A1_T)))
+                                          then
+                                             declare
+                                                B1 : constant Node_Id := Base_Type_Decl (A1_T);
+                                                B2 : Node_Id := Nil_Node_Id;
+                                                BR : constant Node_Id := Base_Type_Decl (Ret_T);
+                                             begin
+                                                if Num_A = 2 then
+                                                   B2 := Base_Type_Decl (A2_T);
+                                                end if;
+                                                for It_64 in 1 .. Natural (Node_Vecs.Length (Func_Defs)) loop
+                                                   declare
+                                                      H_Def : constant Node_Id := Node_Vecs.Element (Func_Defs, It_64);
+                                                   begin
+                                                      declare
+                                                         H_Decl : constant Node_Id := Decl_Of_Def_Name (H_Def);
+                                                      begin
+                                                         if Node_Valid (H_Decl) and then H_Decl /= F_Decl
+                                                           and then not Get_Node (H_Decl).Is_Predefined
+                                                         then
+                                                            declare
+                                                               H_Fs  : Formal_Vecs.Vector;
+                                                               H_Ret : constant Node_Id := Subp_Return_Type (S, H_Decl);
+                                                               H_Own : constant Node_Id := Get_Node (H_Decl).Parent;
+                                                            begin
+                                                               Flatten_Formals (S, Subp_Params (H_Decl), H_Fs);
+                                                               if Natural (Formal_Vecs.Length (H_Fs)) = Num_A
+                                                                 and then Node_Valid (H_Ret)
+                                                                 and then Same_Type_Decl (H_Ret, Ret_T)
+                                                                 and then Same_Type_Decl (Formal_Vecs.Element (H_Fs, 1).Param_Type, A1_T)
+                                                                 and then (Num_A = 1
+                                                                           or else Same_Type_Decl (Formal_Vecs.Element (H_Fs, 2).Param_Type, A2_T))
+                                                                 and then (Get_Node (H_Decl).Is_Part_Of_Implicit
+                                                                           or else (Get_Node (H_Decl).Decl_Kind = A_Formal_Function_Declaration or else Get_Node (H_Decl).Decl_Kind = A_Function_Instantiation)
+                                                                           or else (Get_Node (H_Decl).Decl_Kind =
+                                                                                      A_Function_Renaming_Declaration
+                                                                                    and then Get_Node (H_Decl).Is_Part_Of_Instance)
+                                                                           or else (Node_Valid (B1) and then Same_Decl_Region (H_Own, Get_Node (B1).Parent))
+                                                                           or else (Node_Valid (B2) and then Same_Decl_Region (H_Own, Get_Node (B2).Parent))
+                                                                           or else (Node_Valid (BR) and then Same_Decl_Region (H_Own, Get_Node (BR).Parent)))
+                                                               then
+                                                                  Predef_Hid := True;
+                                                                  exit;
+                                                               end if;
+                                                            end;
+                                                         end if;
+                                                      end;
+                                                   end;
+                                                end loop;
+                                             end;
+                                          end if;
+
+                                          if Node_Valid (Ret_T) and then not Predef_Hid
+                                            and then not (Tmpl_Bound_Predef
+                                                          and then not DR.Is_Predefined
+                                                          and then not ((Op_K = An_Equal_Operator
+                                                                         or else Op_K = A_Not_Equal_Operator)
+                                                                        and then Node_Valid (A1_T)
+                                                                        and then Is_Tagged (A1_T)))
+                                          then
+                                             Interp_Vecs.Append (Out_I, Make_Interp (Kind          => IK_Call,
+                                                 Def_Node      => F_Def,
+                                                 Decl_Node     => F_Decl,
+                                                 Result_Type   => Ret_T,
+                                                 Op_Arg1_Type  => A1_T,
+                                                 Op_Arg2_Type  => A2_T,
+                                                 Is_Predefined => DR.Is_Predefined,
+                                                 Is_Univ_Op    =>
+                                                   DR.Is_Predefined
+                                                   and then (Is_Root_Pref_Type (S, Ret_T)
+                                                             or else Is_Root_Pref_Type (S, A1_T))));
+                                          end if;
+                                       end;
+                                    end if;
+                                 end;
                               end;
                            end;
                         end loop;
@@ -6032,25 +6228,27 @@ package body A95_Sem.Exprs is
                               -- RM 4.6(6), 4.2(3-4), 4.3(3): Aggregates, string literals, and
                               -- null literals require a single expected type and cannot be
                               -- direct operands of a type conversion.
-                              if Eff_K not in A_String_Literal | A_Null_Literal then
+                              if (Eff_K /= A_String_Literal and then Eff_K /= A_Null_Literal) then
                                  Collect_Interps (S, Arg_N, AC);
-                                 for AI of AC loop
-                                    if AI.Kind /= IK_Aggregate
-                                      and then Node_Valid (AI.Result_Type)
-                                      and then Is_Convertible (S, AI.Result_Type, Target_T)
-                                    then
-                                       Out_I.Append
-                                         ((Kind          => IK_Conversion,
-                                           Decl_Node     => Target_T,
-                                           Result_Type   => Target_T,
-                                           Is_Class_Wide =>
-                                             Is_Class_Wide (Target_T)
-                                             or else (PR.Elem_Kind = An_Expression
-                                                      and then PR.Expr_Kind = An_Attribute_Reference
-                                                      and then PR.Attr_Kind = A_Class_Attribute),
-                                           others        => <>));
-                                       exit;
-                                    end if;
+                                 for It_65 in 1 .. Natural (Interp_Vecs.Length (AC)) loop
+                                    declare
+                                       AI : constant Interp := Interp_Vecs.Element (AC, It_65);
+                                    begin
+                                       if AI.Kind /= IK_Aggregate
+                                         and then Node_Valid (AI.Result_Type)
+                                         and then Is_Convertible (S, AI.Result_Type, Target_T)
+                                       then
+                                          Interp_Vecs.Append (Out_I, Make_Interp (Kind          => IK_Conversion,
+                                              Decl_Node     => Target_T,
+                                              Result_Type   => Target_T,
+                                              Is_Class_Wide =>
+                                                Is_Class_Wide (Target_T)
+                                                or else (PR.Elem_Kind = An_Expression
+                                                         and then PR.Expr_Kind = An_Attribute_Reference
+                                                         and then PR.Attr_Kind = A_Class_Attribute)));
+                                          exit;
+                                       end if;
+                                    end;
                                  end loop;
                               end if;
                            end;
@@ -6064,81 +6262,81 @@ package body A95_Sem.Exprs is
                         P_Interps : Interp_Vecs.Vector;
                      begin
                         Collect_Interps (S, R.C1, P_Interps);
-                        for PI of P_Interps loop
+                        for It_66 in 1 .. Natural (Interp_Vecs.Length (P_Interps)) loop
                            declare
-                              AT_Id : Node_Id := PI.Result_Type;
-                              Deref : Boolean := False;
+                              PI : constant Interp := Interp_Vecs.Element (P_Interps, It_66);
                            begin
-                              if Is_Access_To_Object (AT_Id) then
-                                 AT_Id := Designated_Type (AT_Id);
-                                 Deref := True;
-                              end if;
-
-                              if Is_Array (AT_Id) then
-                                 -- Slice via discrete subtype mark: A(Sub)
-                                 if Num_A = 1 and then Array_Dimensions (AT_Id) = 1 then
-                                    declare
-                                       Arg_N : constant Node_Id :=
-                                         Get_Node (List_Item (R.L1, 1)).C2;
-                                       Sub_T : constant Node_Id :=
-                                         Try_Lookup_Subtype_Mark (S, Arg_N);
-                                    begin
-                                       if Node_Valid (Sub_T) and then Is_Discrete (Sub_T)
-                                         and then Types_Match
-                                           (S, Sub_T, Array_Index_Type (AT_Id, 1))
-                                       then
-                                          Out_I.Append
-                                            ((Kind          => IK_Slice,
-                                              Decl_Node     => Sub_T,
-                                              Prefix_Type   => PI.Result_Type,
-                                              Result_Type   => Base_Type_Decl (AT_Id),
-                                              Is_Impl_Deref => Deref,
-                                              others        => <>));
-                                       end if;
-                                    end;
+                              declare
+                                 AT_Id : Node_Id := PI.Result_Type;
+                                 Deref : Boolean := False;
+                              begin
+                                 if Is_Access_To_Object (AT_Id) then
+                                    AT_Id := Designated_Type (AT_Id);
+                                    Deref := True;
                                  end if;
 
-                                 -- Indexing: A(I1, ..., In)
-                                 if Num_A = Array_Dimensions (AT_Id) then
-                                    declare
-                                       All_Idx_Ok : Boolean := True;
-                                    begin
-                                       for D in 1 .. Num_A loop
-                                          declare
-                                             Arg_N : constant Node_Id :=
-                                               Get_Node (List_Item (R.L1, D)).C2;
-                                             Idx_T : constant Node_Id :=
-                                               Array_Index_Type (AT_Id, D);
-                                          begin
-                                             if not Expr_Has_Matching_Interp (S, Arg_N, Idx_T) then
-                                                All_Idx_Ok := False;
-                                                exit;
-                                             end if;
-                                          end;
-                                       end loop;
+                                 if Is_Array (AT_Id) then
+                                    -- Slice via discrete subtype mark: A(Sub)
+                                    if Num_A = 1 and then Array_Dimensions (AT_Id) = 1 then
+                                       declare
+                                          Arg_N : constant Node_Id :=
+                                            Get_Node (List_Item (R.L1, 1)).C2;
+                                          Sub_T : constant Node_Id :=
+                                            Try_Lookup_Subtype_Mark (S, Arg_N);
+                                       begin
+                                          if Node_Valid (Sub_T) and then Is_Discrete (Sub_T)
+                                            and then Types_Match
+                                              (S, Sub_T, Array_Index_Type (AT_Id, 1))
+                                          then
+                                             Interp_Vecs.Append (Out_I, Make_Interp (Kind          => IK_Slice,
+                                                 Decl_Node     => Sub_T,
+                                                 Prefix_Type   => PI.Result_Type,
+                                                 Result_Type   => Base_Type_Decl (AT_Id),
+                                                 Is_Impl_Deref => Deref));
+                                          end if;
+                                       end;
+                                    end if;
 
-                                       if All_Idx_Ok then
-                                          declare
-                                             Comp_T : constant Node_Id :=
-                                               Array_Component_Type (AT_Id);
-                                          begin
-                                             if Node_Valid (Comp_T) then
-                                                Out_I.Append
-                                                  ((Kind          => IK_Index,
-                                                    Prefix_Type   => PI.Result_Type,
-                                                    Result_Type   => Comp_T,
-                                                    Is_Impl_Deref => Deref,
-                                                    Is_Class_Wide => Is_Class_Wide (Comp_T),
-                                                    others        => <>));
-                                             end if;
-                                          end;
-                                       end if;
-                                    end;
+                                    -- Indexing: A(I1, ..., In)
+                                    if Num_A = Array_Dimensions (AT_Id) then
+                                       declare
+                                          All_Idx_Ok : Boolean := True;
+                                       begin
+                                          for D in 1 .. Num_A loop
+                                             declare
+                                                Arg_N : constant Node_Id :=
+                                                  Get_Node (List_Item (R.L1, D)).C2;
+                                                Idx_T : constant Node_Id :=
+                                                  Array_Index_Type (AT_Id, D);
+                                             begin
+                                                if not Expr_Has_Matching_Interp (S, Arg_N, Idx_T) then
+                                                   All_Idx_Ok := False;
+                                                   exit;
+                                                end if;
+                                             end;
+                                          end loop;
+
+                                          if All_Idx_Ok then
+                                             declare
+                                                Comp_T : constant Node_Id :=
+                                                  Array_Component_Type (AT_Id);
+                                             begin
+                                                if Node_Valid (Comp_T) then
+                                                   Interp_Vecs.Append (Out_I, Make_Interp (Kind          => IK_Index,
+                                                       Prefix_Type   => PI.Result_Type,
+                                                       Result_Type   => Comp_T,
+                                                       Is_Impl_Deref => Deref,
+                                                       Is_Class_Wide => Is_Class_Wide (Comp_T)));
+                                                end if;
+                                             end;
+                                          end if;
+                                       end;
+                                    end if;
                                  end if;
-                              end if;
 
-                              -- Also access-to-function call via implicit dereference!
-                              Try_Add_Access_Func_Call (PI.Result_Type, Impl_Deref => True);
+                                 -- Also access-to-function call via implicit dereference!
+                                 Try_Add_Access_Func_Call (PI.Result_Type, Impl_Deref => True);
+                              end;
                            end;
                         end loop;
                      end;
@@ -6148,8 +6346,12 @@ package body A95_Sem.Exprs is
                         P_Interps : Interp_Vecs.Vector;
                      begin
                         Collect_Interps (S, R.C1, P_Interps);
-                        for PI of P_Interps loop
-                           Try_Add_Access_Func_Call (PI.Result_Type, Impl_Deref => True);
+                        for It_67 in 1 .. Natural (Interp_Vecs.Length (P_Interps)) loop
+                           declare
+                              PI : constant Interp := Interp_Vecs.Element (P_Interps, It_67);
+                           begin
+                              Try_Add_Access_Func_Call (PI.Result_Type, Impl_Deref => True);
+                           end;
                         end loop;
                      end;
                   end if;
@@ -6163,8 +6365,12 @@ package body A95_Sem.Exprs is
                         P_Interps : Interp_Vecs.Vector;
                      begin
                         Collect_Interps (S, PR.C1, P_Interps);
-                        for PI of P_Interps loop
-                           Try_Add_Access_Func_Call (PI.Result_Type, Impl_Deref => False);
+                        for It_68 in 1 .. Natural (Interp_Vecs.Length (P_Interps)) loop
+                           declare
+                              PI : constant Interp := Interp_Vecs.Element (P_Interps, It_68);
+                           begin
+                              Try_Add_Access_Func_Call (PI.Result_Type, Impl_Deref => False);
+                           end;
                         end loop;
                      end;
                   end if;
@@ -6174,30 +6380,32 @@ package body A95_Sem.Exprs is
                      Func_Defs : Node_Vecs.Vector;
                   begin
                      Collect_Call_Target_Funcs (S, R.C1, Func_Defs);
-                     for F_Def of Func_Defs loop
+                     for It_69 in 1 .. Natural (Node_Vecs.Length (Func_Defs)) loop
                         declare
-                           F_Decl  : constant Node_Id := Decl_Of_Def_Name (F_Def);
-                           Formals : Formal_Vecs.Vector;
+                           F_Def : constant Node_Id := Node_Vecs.Element (Func_Defs, It_69);
                         begin
-                           Flatten_Formals (S, Subp_Params (F_Decl), Formals);
-                           if Try_Match_Args_To_Formals
-                                (S, R.L1, Formals, Allow_Class_W => True)
-                           then
-                              declare
-                                 Ret_T : constant Node_Id := Subp_Return_Type (S, F_Decl);
-                              begin
-                                 if Node_Valid (Ret_T) then
-                                    Out_I.Append
-                                      ((Kind          => IK_Call,
-                                        Def_Node      => F_Def,
-                                        Decl_Node     => F_Decl,
-                                        Result_Type   => Ret_T,
-                                        Is_Predefined => Get_Node (F_Decl).Is_Predefined,
-                                        Is_Class_Wide => Is_Class_Wide (Ret_T),
-                                        others        => <>));
-                                 end if;
-                              end;
-                           end if;
+                           declare
+                              F_Decl  : constant Node_Id := Decl_Of_Def_Name (F_Def);
+                              Formals : Formal_Vecs.Vector;
+                           begin
+                              Flatten_Formals (S, Subp_Params (F_Decl), Formals);
+                              if Try_Match_Args_To_Formals
+                                   (S, R.L1, Formals, Allow_Class_W => True)
+                              then
+                                 declare
+                                    Ret_T : constant Node_Id := Subp_Return_Type (S, F_Decl);
+                                 begin
+                                    if Node_Valid (Ret_T) then
+                                       Interp_Vecs.Append (Out_I, Make_Interp (Kind          => IK_Call,
+                                           Def_Node      => F_Def,
+                                           Decl_Node     => F_Decl,
+                                           Result_Type   => Ret_T,
+                                           Is_Predefined => Get_Node (F_Decl).Is_Predefined,
+                                           Is_Class_Wide => Is_Class_Wide (Ret_T)));
+                                    end if;
+                                 end;
+                              end if;
+                           end;
                         end;
                      end loop;
                   end;
@@ -6209,29 +6417,31 @@ package body A95_Sem.Exprs is
                   Num_I     : constant Natural := List_Length (R.L1);
                begin
                   Collect_Interps (S, R.C1, P_Interps);
-                  for PI of P_Interps loop
+                  for It_70 in 1 .. Natural (Interp_Vecs.Length (P_Interps)) loop
                      declare
-                        AT_Id : Node_Id := PI.Result_Type;
-                        Deref : Boolean := False;
+                        PI : constant Interp := Interp_Vecs.Element (P_Interps, It_70);
                      begin
-                        if Is_Access_To_Object (AT_Id) then
-                           AT_Id := Designated_Type (AT_Id);
-                           Deref := True;
-                        end if;
-                        if Is_Array (AT_Id) and then Array_Dimensions (AT_Id) = Num_I then
-                           declare
-                              Comp_T : constant Node_Id := Array_Component_Type (AT_Id);
-                           begin
-                              if Node_Valid (Comp_T) then
-                                 Out_I.Append
-                                   ((Kind          => IK_Index,
-                                     Prefix_Type   => PI.Result_Type,
-                                     Result_Type   => Comp_T,
-                                     Is_Impl_Deref => Deref,
-                                     others        => <>));
-                              end if;
-                           end;
-                        end if;
+                        declare
+                           AT_Id : Node_Id := PI.Result_Type;
+                           Deref : Boolean := False;
+                        begin
+                           if Is_Access_To_Object (AT_Id) then
+                              AT_Id := Designated_Type (AT_Id);
+                              Deref := True;
+                           end if;
+                           if Is_Array (AT_Id) and then Array_Dimensions (AT_Id) = Num_I then
+                              declare
+                                 Comp_T : constant Node_Id := Array_Component_Type (AT_Id);
+                              begin
+                                 if Node_Valid (Comp_T) then
+                                    Interp_Vecs.Append (Out_I, Make_Interp (Kind          => IK_Index,
+                                        Prefix_Type   => PI.Result_Type,
+                                        Result_Type   => Comp_T,
+                                        Is_Impl_Deref => Deref));
+                                 end if;
+                              end;
+                           end if;
+                        end;
                      end;
                   end loop;
                end;
@@ -6241,58 +6451,59 @@ package body A95_Sem.Exprs is
                   P_Interps : Interp_Vecs.Vector;
                begin
                   Collect_Interps (S, R.C1, P_Interps);
-                  for PI of P_Interps loop
+                  for It_71 in 1 .. Natural (Interp_Vecs.Length (P_Interps)) loop
                      declare
-                        AT_Id : Node_Id := PI.Result_Type;
-                        Deref : Boolean := False;
+                        PI : constant Interp := Interp_Vecs.Element (P_Interps, It_71);
                      begin
-                        if Is_Access_To_Object (AT_Id) then
-                           AT_Id := Designated_Type (AT_Id);
-                           Deref := True;
-                        end if;
-                        if Is_Array (AT_Id) and then Array_Dimensions (AT_Id) = 1 then
-                           declare
-                              Idx_T  : constant Node_Id := Array_Index_Type (AT_Id, 1);
-                              Rng_Ok : Boolean := True;
-                           begin
-                              -- RM 4.1.2(5): Slice discrete_range must match the 1D array's index type
-                              if Node_Valid (R.C2) and then Node_Valid (Idx_T) then
-                                 declare
-                                    SR : constant Node_Rec := Get_Node (R.C2);
-                                 begin
-                                    if SR.Elem_Kind = A_Definition
-                                      and then SR.Def_Kind in
-                                        A_Discrete_Range | A_Discrete_Subtype_Definition
-                                    then
-                                       if SR.Disc_Range_Kind = A_Discrete_Simple_Expression_Range
-                                         and then Node_Valid (SR.C1) and then Node_Valid (SR.C2)
+                        declare
+                           AT_Id : Node_Id := PI.Result_Type;
+                           Deref : Boolean := False;
+                        begin
+                           if Is_Access_To_Object (AT_Id) then
+                              AT_Id := Designated_Type (AT_Id);
+                              Deref := True;
+                           end if;
+                           if Is_Array (AT_Id) and then Array_Dimensions (AT_Id) = 1 then
+                              declare
+                                 Idx_T  : constant Node_Id := Array_Index_Type (AT_Id, 1);
+                                 Rng_Ok : Boolean := True;
+                              begin
+                                 -- RM 4.1.2(5): Slice discrete_range must match the 1D array's index type
+                                 if Node_Valid (R.C2) and then Node_Valid (Idx_T) then
+                                    declare
+                                       SR : constant Node_Rec := Get_Node (R.C2);
+                                    begin
+                                       if SR.Elem_Kind = A_Definition
+                                         and then (SR.Def_Kind = A_Discrete_Range or else SR.Def_Kind = A_Discrete_Subtype_Definition)
                                        then
-                                          Rng_Ok := Expr_Has_Matching_Interp (S, SR.C1, Idx_T)
-                                            and then Expr_Has_Matching_Interp (S, SR.C2, Idx_T);
-                                       elsif SR.Disc_Range_Kind = A_Discrete_Subtype_Indication
-                                         and then Node_Valid (SR.C1)
-                                       then
-                                          declare
-                                             ST : constant Node_Id := Try_Lookup_Subtype_Mark (S, SR.C1);
-                                          begin
-                                             if Node_Valid (ST) then
-                                                Rng_Ok := Types_Match (S, ST, Idx_T);
-                                             end if;
-                                          end;
+                                          if SR.Disc_Range_Kind = A_Discrete_Simple_Expression_Range
+                                            and then Node_Valid (SR.C1) and then Node_Valid (SR.C2)
+                                          then
+                                             Rng_Ok := Expr_Has_Matching_Interp (S, SR.C1, Idx_T)
+                                               and then Expr_Has_Matching_Interp (S, SR.C2, Idx_T);
+                                          elsif SR.Disc_Range_Kind = A_Discrete_Subtype_Indication
+                                            and then Node_Valid (SR.C1)
+                                          then
+                                             declare
+                                                ST : constant Node_Id := Try_Lookup_Subtype_Mark (S, SR.C1);
+                                             begin
+                                                if Node_Valid (ST) then
+                                                   Rng_Ok := Types_Match (S, ST, Idx_T);
+                                                end if;
+                                             end;
+                                          end if;
                                        end if;
-                                    end if;
-                                 end;
-                              end if;
-                              if Rng_Ok then
-                                 Out_I.Append
-                                   ((Kind          => IK_Slice,
-                                     Prefix_Type   => PI.Result_Type,
-                                     Result_Type   => Base_Type_Decl (AT_Id),
-                                     Is_Impl_Deref => Deref,
-                                     others        => <>));
-                              end if;
-                           end;
-                        end if;
+                                    end;
+                                 end if;
+                                 if Rng_Ok then
+                                    Interp_Vecs.Append (Out_I, Make_Interp (Kind          => IK_Slice,
+                                        Prefix_Type   => PI.Result_Type,
+                                        Result_Type   => Base_Type_Decl (AT_Id),
+                                        Is_Impl_Deref => Deref));
+                                 end if;
+                              end;
+                           end if;
+                        end;
                      end;
                   end loop;
                end;
@@ -6306,45 +6517,51 @@ package body A95_Sem.Exprs is
                begin
                   Collect_Interps (S, R.C1, C1);
                   Collect_Interps (S, R.C2, C2);
-                  for I1 of C1 loop
-                     if Is_Boolean_Type (S, I1.Result_Type) then
-                        for I2 of C2 loop
-                           if Base_Type_Decl (I1.Result_Type) = Base_Type_Decl (I2.Result_Type) then
-                              Out_I.Append
-                                ((Kind        => IK_Short_Circuit,
-                                  Result_Type => Base_Type_Decl (I1.Result_Type),
-                                  others      => <>));
-                           end if;
-                        end loop;
-                     end if;
+                  for It_72 in 1 .. Natural (Interp_Vecs.Length (C1)) loop
+                     declare
+                        I1 : constant Interp := Interp_Vecs.Element (C1, It_72);
+                     begin
+                        if Is_Boolean_Type (S, I1.Result_Type) then
+                           for It_73 in 1 .. Natural (Interp_Vecs.Length (C2)) loop
+                              declare
+                                 I2 : constant Interp := Interp_Vecs.Element (C2, It_73);
+                              begin
+                                 if Base_Type_Decl (I1.Result_Type) = Base_Type_Decl (I2.Result_Type) then
+                                    Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Short_Circuit,
+                                        Result_Type => Base_Type_Decl (I1.Result_Type)));
+                                 end if;
+                              end;
+                           end loop;
+                        end if;
+                     end;
                   end loop;
-                  if Out_I.Is_Empty and then Node_Valid (S.Std.Boolean_Decl) then
-                     Out_I.Append
-                       ((Kind        => IK_Short_Circuit,
-                         Result_Type => S.Std.Boolean_Decl,
-                         others      => <>));
+                  if Interp_Vecs.Is_Empty (Out_I) and then Node_Valid (S.Std.Boolean_Decl) then
+                     Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Short_Circuit,
+                         Result_Type => S.Std.Boolean_Decl));
                   end if;
                end;
 
             when An_In_Range_Membership_Test | A_Not_In_Range_Membership_Test
                | An_In_Type_Membership_Test | A_Not_In_Type_Membership_Test
             =>
-               Out_I.Append
-                 ((Kind        => IK_Membership,
-                   Result_Type => S.Std.Boolean_Decl,
-                   others      => <>));
+               Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Membership,
+                   Result_Type => S.Std.Boolean_Decl));
 
             when A_Parenthesized_Expression =>
                declare
                   Inner : Interp_Vecs.Vector;
                begin
                   Collect_Interps (S, R.C1, Inner);
-                  for C of Inner loop
+                  for It_74 in 1 .. Natural (Interp_Vecs.Length (Inner)) loop
                      declare
-                        Wrapped : Interp := C;
+                        C : constant Interp := Interp_Vecs.Element (Inner, It_74);
                      begin
-                        Wrapped.Kind := IK_Paren;
-                        Out_I.Append (Wrapped);
+                        declare
+                           Wrapped : Interp := C;
+                        begin
+                           Wrapped.Kind := IK_Paren;
+                           Interp_Vecs.Append (Out_I, Wrapped);
+                        end;
                      end;
                   end loop;
                end;
@@ -6354,12 +6571,10 @@ package body A95_Sem.Exprs is
                   T : constant Node_Id := Try_Lookup_Subtype_Mark (S, R.C1);
                begin
                   if Node_Valid (T) then
-                     Out_I.Append
-                       ((Kind          => IK_Conversion,
+                     Interp_Vecs.Append (Out_I, Make_Interp (Kind          => IK_Conversion,
                          Decl_Node     => T,
                          Result_Type   => T,
-                         Is_Class_Wide => Is_Class_Wide (T),
-                         others        => <>));
+                         Is_Class_Wide => Is_Class_Wide (T)));
                   end if;
                end;
 
@@ -6368,12 +6583,10 @@ package body A95_Sem.Exprs is
                   T : constant Node_Id := Try_Lookup_Subtype_Mark (S, R.C1);
                begin
                   if Node_Valid (T) then
-                     Out_I.Append
-                       ((Kind          => IK_Qualified,
+                     Interp_Vecs.Append (Out_I, Make_Interp (Kind          => IK_Qualified,
                          Decl_Node     => T,
                          Result_Type   => T,
-                         Is_Class_Wide => Is_Class_Wide (T),
-                         others        => <>));
+                         Is_Class_Wide => Is_Class_Wide (T)));
                   end if;
                end;
 
@@ -6394,11 +6607,9 @@ package body A95_Sem.Exprs is
                         end if;
                      end;
                   end if;
-                  Out_I.Append
-                    ((Kind        => IK_Allocator,
+                  Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Allocator,
                       Decl_Node   => Desig_T,
-                      Result_Type => S.Std.Univ_Access_Decl,
-                      others      => <>));
+                      Result_Type => S.Std.Univ_Access_Decl));
                end;
 
             when An_Allocation_From_Qualified_Expression =>
@@ -6408,20 +6619,16 @@ package body A95_Sem.Exprs is
                   if Node_Valid (R.C1) then
                      Desig_T := Try_Lookup_Subtype_Mark (S, Get_Node (R.C1).C1);
                   end if;
-                  Out_I.Append
-                    ((Kind        => IK_Allocator,
+                  Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Allocator,
                       Decl_Node   => Desig_T,
-                      Result_Type => S.Std.Univ_Access_Decl,
-                      others      => <>));
+                      Result_Type => S.Std.Univ_Access_Decl));
                end;
 
             when A_Record_Aggregate | An_Extension_Aggregate
                | A_Positional_Array_Aggregate | A_Named_Array_Aggregate
             =>
-               Out_I.Append
-                 ((Kind        => IK_Aggregate,
-                   Result_Type => Nil_Node_Id,
-                   others      => <>));
+               Interp_Vecs.Append (Out_I, Make_Interp (Kind        => IK_Aggregate,
+                   Result_Type => Nil_Node_Id));
 
             when Not_An_Expression =>
                null;
@@ -6436,17 +6643,17 @@ package body A95_Sem.Exprs is
    is
       Raw : Interp_Vecs.Vector;
    begin
-      Out_I.Clear;
+      Interp_Vecs.Clear (Out_I);
       if not Node_Valid (Expr) then
          return;
       end if;
 
       if Interp_Memo_Active then
          declare
-            Pos : constant Interp_Memo_Maps.Cursor := Interp_Memo.Find (Expr);
+            Pos : constant Interp_Memo_Maps.Cursor := Interp_Memo_Maps.Find (Interp_Memo, Expr);
          begin
             if Interp_Memo_Maps.Has_Element (Pos) then
-               Out_I := Interp_Memo_Maps.Element (Pos);
+               Interp_Vecs.Copy_Vector (Out_I, Interp_Memo_Maps.Element (Pos));
                return;
             end if;
          end;
@@ -6456,34 +6663,47 @@ package body A95_Sem.Exprs is
 
       -- Deduplicate candidate interpretations to prevent exponential blowup
       -- in nested operator/concatenation chains.
-      for C of Raw loop
+      for It_75 in 1 .. Natural (Interp_Vecs.Length (Raw)) loop
          declare
-            Dup : Boolean := False;
+            C : constant Interp := Interp_Vecs.Element (Raw, It_75);
          begin
-            for Ex of Out_I loop
-               if Ex.Kind = C.Kind
-                 and then Ex.Decl_Node = C.Decl_Node
-                 and then Ex.Def_Node = C.Def_Node
-                 and then Same_Type_Decl (Ex.Result_Type, C.Result_Type)
-                 and then Ex.Is_Univ_Op = C.Is_Univ_Op
-                 and then Ex.Is_Synth_Op = C.Is_Synth_Op
-                 and then Ex.Attr_Kind = C.Attr_Kind
-                 and then Same_Type_Decl (Ex.Prefix_Type, C.Prefix_Type)
-                 and then Same_Type_Decl (Ex.Op_Arg1_Type, C.Op_Arg1_Type)
-                 and then Same_Type_Decl (Ex.Op_Arg2_Type, C.Op_Arg2_Type)
-               then
-                  Dup := True;
-                  exit;
+            declare
+               Dup : Boolean := False;
+            begin
+               for It_76 in 1 .. Natural (Interp_Vecs.Length (Out_I)) loop
+                  declare
+                     Ex : constant Interp := Interp_Vecs.Element (Out_I, It_76);
+                  begin
+                     if Ex.Kind = C.Kind
+                       and then Ex.Decl_Node = C.Decl_Node
+                       and then Ex.Def_Node = C.Def_Node
+                       and then Same_Type_Decl (Ex.Result_Type, C.Result_Type)
+                       and then Ex.Is_Univ_Op = C.Is_Univ_Op
+                       and then Ex.Is_Synth_Op = C.Is_Synth_Op
+                       and then Ex.Attr_Kind = C.Attr_Kind
+                       and then Same_Type_Decl (Ex.Prefix_Type, C.Prefix_Type)
+                       and then Same_Type_Decl (Ex.Op_Arg1_Type, C.Op_Arg1_Type)
+                       and then Same_Type_Decl (Ex.Op_Arg2_Type, C.Op_Arg2_Type)
+                     then
+                        Dup := True;
+                        exit;
+                     end if;
+                  end;
+               end loop;
+               if not Dup then
+                  Interp_Vecs.Append (Out_I, C);
                end if;
-            end loop;
-            if not Dup then
-               Out_I.Append (C);
-            end if;
+            end;
          end;
       end loop;
 
       if Interp_Memo_Active then
-         Interp_Memo.Include (Expr, Out_I);
+         declare
+            Saved : Interp_Vecs.Vector;
+         begin
+            Interp_Vecs.Copy_Vector (Saved, Out_I);
+            Interp_Memo_Maps.Include (Interp_Memo, Expr, Saved);
+         end;
       end if;
    end Collect_Interps;
 
@@ -6506,33 +6726,46 @@ package body A95_Sem.Exprs is
          Formals : Formal_Vecs.Vector;
       begin
          Flatten_Formals (S, Subp_Params (D), Formals);
-         for F of Formals loop
+         for It_77 in 1 .. Natural (Formal_Vecs.Length (Formals)) loop
             declare
-               Eff_PT : constant Node_Id :=
-                 (if F.Is_Access and then Node_Valid (F.Param_Type)
-                    and then Is_Access_To_Object (F.Param_Type)
-                  then Designated_Type (F.Param_Type)
-                  else F.Param_Type);
+               F : constant Formal_Param := Formal_Vecs.Element (Formals, It_77);
             begin
-               if Node_Valid (Eff_PT)
-                 and then Is_Tagged (Eff_PT)
-                 and then not Is_Class_Wide (Eff_PT)
-               then
-                  declare
-                     FT : constant Node_Id := Full_Type_Decl (Eff_PT);
-                  begin
-                     if Get_Node (D).Sem_Tag_Slot >= 0 or else Get_Node (D).Is_Predefined then
-                        return FT;
-                     end if;
-                     if Has_Sem (FT) then
-                        for P of Get_Sem (S, FT).Primitives loop
-                           if P = D or else P = Subp_Decl then
-                              return FT;
-                           end if;
-                        end loop;
-                     end if;
-                  end;
-               end if;
+               declare
+                  Eff_PT : Node_Id := F.Param_Type;
+               begin
+                  if F.Is_Access and then Node_Valid (F.Param_Type)
+                    and then Is_Access_To_Object (F.Param_Type)
+                  then
+                     Eff_PT := Designated_Type (F.Param_Type);
+                  end if;
+                  if Node_Valid (Eff_PT)
+                    and then Is_Tagged (Eff_PT)
+                    and then not Is_Class_Wide (Eff_PT)
+                  then
+                     declare
+                        FT : constant Node_Id := Full_Type_Decl (Eff_PT);
+                     begin
+                        if Get_Node (D).Sem_Tag_Slot >= 0 or else Get_Node (D).Is_Predefined then
+                           return FT;
+                        end if;
+                        if Has_Sem (FT) then
+                           declare
+                              Vec_78 : constant Node_Vecs.Vector := Get_Sem (S, FT).Primitives;
+                           begin
+                              for It_78 in 1 .. Natural (Node_Vecs.Length (Vec_78)) loop
+                                 declare
+                                    P : constant Node_Id := Node_Vecs.Element (Vec_78, It_78);
+                                 begin
+                                    if P = D or else P = Subp_Decl then
+                                       return FT;
+                                    end if;
+                                 end;
+                              end loop;
+                           end;
+                        end if;
+                     end;
+                  end if;
+               end;
             end;
          end loop;
       end;
@@ -6553,11 +6786,19 @@ package body A95_Sem.Exprs is
                      return FT;
                   end if;
                   if Has_Sem (FT) then
-                     for P of Get_Sem (S, FT).Primitives loop
-                        if P = D or else P = Subp_Decl then
-                           return FT;
-                        end if;
-                     end loop;
+                     declare
+                        Vec_79 : constant Node_Vecs.Vector := Get_Sem (S, FT).Primitives;
+                     begin
+                        for It_79 in 1 .. Natural (Node_Vecs.Length (Vec_79)) loop
+                           declare
+                              P : constant Node_Id := Node_Vecs.Element (Vec_79, It_79);
+                           begin
+                              if P = D or else P = Subp_Decl then
+                                 return FT;
+                              end if;
+                           end;
+                        end loop;
+                     end;
                   end if;
                end;
             end if;
@@ -6659,7 +6900,7 @@ package body A95_Sem.Exprs is
    end Is_Parent_Controlling_Call_Actual;
 
    procedure Check_Dispatching_Call
-     (S               : in out Sem_Context;
+     (S               : Sem_Context;
       Call_Node       : Node_Id;
       Subp_Decl       : Node_Id;
       Formals         : Formal_Vecs.Vector;
@@ -6689,7 +6930,7 @@ package body A95_Sem.Exprs is
          end if;
          if NR.Expr_Kind = A_Parenthesized_Expression then
             Propagate_Tag_Indeterminate (NR.C1, Is_Dyn, Depth + 1);
-         elsif NR.Expr_Kind in A_Function_Call | An_Identifier | A_Selected_Component then
+         elsif (NR.Expr_Kind = A_Function_Call or else NR.Expr_Kind = An_Identifier or else NR.Expr_Kind = A_Selected_Component) then
             FD := NR.Sem_Decl;
             if not Node_Valid (FD) and then Node_Valid (NR.Sem_Def) then
                FD := Decl_Of_Def_Name (NR.Sem_Def);
@@ -6715,21 +6956,22 @@ package body A95_Sem.Exprs is
       end Propagate_Tag_Indeterminate;
    begin
       if Node_Valid (Ctrl_T) then
-         for K in 1 .. Natural (Formals.Length) loop
+         for K in 1 .. Natural (Formal_Vecs.Length (Formals)) loop
             declare
-               FE     : constant Formal_Param := Formals.Element (K);
-               Eff_PT : constant Node_Id :=
-                 (if FE.Is_Access and then Node_Valid (FE.Param_Type)
-                    and then Is_Access_To_Object (FE.Param_Type)
-                  then Designated_Type (FE.Param_Type)
-                  else FE.Param_Type);
+               FE     : constant Formal_Param := Formal_Vecs.Element (Formals, K);
+               Eff_PT : Node_Id := FE.Param_Type;
             begin
+               if FE.Is_Access and then Node_Valid (FE.Param_Type)
+                 and then Is_Access_To_Object (FE.Param_Type)
+               then
+                  Eff_PT := Designated_Type (FE.Param_Type);
+               end if;
                if Node_Valid (Eff_PT)
                  and then Full_Type_Decl (Specific_Type_Of (Eff_PT)) = Ctrl_T
                  and then not Is_Class_Wide (Eff_PT)
                then
                   declare
-                     Act : constant Node_Id := Matched_Actuals.Element (K);
+                     Act : constant Node_Id := Node_Vecs.Element (Matched_Actuals, K);
                   begin
                      if Node_Valid (Act) then
                         declare
@@ -6738,9 +6980,7 @@ package body A95_Sem.Exprs is
                         begin
                            if Act_R.Expr_Kind = A_Null_Literal then
                               null; -- tag-indeterminate
-                           elsif Act_R.Expr_Kind in
-                             A_Function_Call | An_Identifier | A_Selected_Component
-                             | A_Parenthesized_Expression
+                           elsif (Act_R.Expr_Kind = A_Function_Call or else Act_R.Expr_Kind = An_Identifier or else Act_R.Expr_Kind = A_Selected_Component or else Act_R.Expr_Kind = A_Parenthesized_Expression)
                            then
                               declare
                                  function Is_Tag_Indeterminate
@@ -6760,8 +7000,7 @@ package body A95_Sem.Exprs is
                                        return True;
                                     elsif NR.Expr_Kind = A_Parenthesized_Expression then
                                        return Is_Tag_Indeterminate (NR.C1, Depth + 1);
-                                    elsif NR.Expr_Kind in
-                                      A_Function_Call | An_Identifier | A_Selected_Component
+                                    elsif (NR.Expr_Kind = A_Function_Call or else NR.Expr_Kind = An_Identifier or else NR.Expr_Kind = A_Selected_Component)
                                     then
                                        FD := NR.Sem_Decl;
                                        if not Node_Valid (FD) and then Node_Valid (NR.Sem_Def) then
@@ -6781,11 +7020,11 @@ package body A95_Sem.Exprs is
                                                or else Get_Node (FD).Is_Part_Of_Inherited
                                              then
                                                 Flatten_Formals (S, Subp_Params (FD), F_P);
-                                                for J in 1 .. Natural (F_P.Length) loop
+                                                for J in 1 .. Natural (Formal_Vecs.Length (F_P)) loop
                                                    declare
-                                                      PT : Node_Id := F_P.Element (J).Param_Type;
+                                                      PT : Node_Id := Formal_Vecs.Element (F_P, J).Param_Type;
                                                    begin
-                                                      if F_P.Element (J).Is_Access
+                                                      if Formal_Vecs.Element (F_P, J).Is_Access
                                                         and then Is_Access_To_Object (PT)
                                                       then
                                                          PT := Designated_Type (PT);
@@ -6820,7 +7059,7 @@ package body A95_Sem.Exprs is
                                  end Is_Tag_Indeterminate;
                               begin
                                  if Is_Tag_Indeterminate (Act) then
-                                    Tag_Indet_A.Append (Act);
+                                    Node_Vecs.Append (Tag_Indet_A, Act);
                                  elsif Node_Valid (Act_T) then
                                     if Is_Class_Wide (Act_T)
                                       or else (FE.Is_Access and then Is_Access_To_Object (Act_T)
@@ -6834,8 +7073,7 @@ package body A95_Sem.Exprs is
                               end;
                            elsif FE.Is_Access
                              and then Act_R.Expr_Kind = An_Attribute_Reference
-                             and then Act_R.Attr_Kind in
-                               An_Access_Attribute | An_Unchecked_Access_Attribute
+                             and then (Act_R.Attr_Kind = An_Access_Attribute or else Act_R.Attr_Kind = An_Unchecked_Access_Attribute)
                              and then Node_Valid (Act_R.C1)
                              and then Node_Valid (Get_Node (Act_R.C1).Sem_Type)
                              and then Is_Class_Wide (Get_Node (Act_R.C1).Sem_Type)
@@ -6843,9 +7081,7 @@ package body A95_Sem.Exprs is
                               -- DR 8652/0010, RM 3.9.2(9): X'Access where X is class-wide
                               Has_Dyn := True;
                            elsif FE.Is_Access
-                             and then Act_R.Expr_Kind in
-                               An_Allocation_From_Subtype
-                               | An_Allocation_From_Qualified_Expression
+                             and then (Act_R.Expr_Kind = An_Allocation_From_Subtype or else Act_R.Expr_Kind = An_Allocation_From_Qualified_Expression)
                              and then Node_Valid (Act_R.C1)
                              and then Node_Valid (Get_Node (Act_R.C1).Sem_Type)
                              and then Is_Class_Wide (Get_Node (Act_R.C1).Sem_Type)
@@ -6897,16 +7133,24 @@ package body A95_Sem.Exprs is
          -- Propagate dispatching tag (or reject deferred abstract calls) on
          -- tag-indeterminate controlling actuals unless this call itself is
          -- tag-indeterminate and nested inside an enclosing controlling call.
-         if not Tag_Indet_A.Is_Empty then
+         if not Node_Vecs.Is_Empty (Tag_Indet_A) then
             if Has_Dyn then
-               for Act of Tag_Indet_A loop
-                  Propagate_Tag_Indeterminate (Act, Is_Dyn => True);
+               for It_80 in 1 .. Natural (Node_Vecs.Length (Tag_Indet_A)) loop
+                  declare
+                     Act : constant Node_Id := Node_Vecs.Element (Tag_Indet_A, It_80);
+                  begin
+                     Propagate_Tag_Indeterminate (Act, Is_Dyn => True);
+                  end;
                end loop;
             elsif Has_Stat
               or else not Is_Parent_Controlling_Call_Actual (S, Call_Node, Ctrl_T, Expected_T)
             then
-               for Act of Tag_Indet_A loop
-                  Propagate_Tag_Indeterminate (Act, Is_Dyn => False);
+               for It_81 in 1 .. Natural (Node_Vecs.Length (Tag_Indet_A)) loop
+                  declare
+                     Act : constant Node_Id := Node_Vecs.Element (Tag_Indet_A, It_81);
+                  begin
+                     Propagate_Tag_Indeterminate (Act, Is_Dyn => False);
+                  end;
                end loop;
             end if;
          end if;
@@ -6929,7 +7173,7 @@ package body A95_Sem.Exprs is
    -- Shared argument binding, out/in-out variable checking, and dispatching
    -- verification for function calls, procedure/entry calls, and access calls.
    procedure Bind_And_Check_Call_Args
-     (S           : in out Sem_Context;
+     (S           : Sem_Context;
       Call_Node   : Node_Id;
       Target_Decl : Node_Id;
       Formals     : Formal_Vecs.Vector;
@@ -6938,13 +7182,15 @@ package body A95_Sem.Exprs is
       Expected_T  : Node_Id := Nil_Node_Id)
    is
       CR          : constant Node_Rec := Get_Node (Call_Node);
-      Num_F       : constant Natural := Natural (Formals.Length);
+      Num_F       : constant Natural := Natural (Formal_Vecs.Length (Formals));
       Matched     : array (1 .. Num_F) of Node_Id := (others => Nil_Node_Id);
       Matched_Vec : Node_Vecs.Vector;
       Pos_Idx     : Natural := 0;
-      Ctrl_T      : constant Node_Id :=
-        (if Check_Disp then Find_Controlling_Type (S, Target_Decl) else Nil_Node_Id);
+      Ctrl_T      : Node_Id := Nil_Node_Id;
    begin
+      if Check_Disp then
+         Ctrl_T := Find_Controlling_Type (S, Target_Decl);
+      end if;
       for I in 1 .. List_Length (Arg_List) loop
          declare
             A_Id : constant Node_Id  := List_Item (Arg_List, I);
@@ -6960,12 +7206,12 @@ package body A95_Sem.Exprs is
                   FL : constant Name_Id := Lower_Name (AR.C1);
                begin
                   for K in 1 .. Num_F loop
-                     if Formals.Element (K).Name_Lower = FL then
+                     if Formal_Vecs.Element (Formals, K).Name_Lower = FL then
                         Matched (K) := AR.C2;
                         Set_Name_Sem
-                          (AR.C1, Formals.Element (K).Def_Name,
-                           Formals.Element (K).Spec_Node,
-                           Formals.Element (K).Param_Type);
+                          (AR.C1, Formal_Vecs.Element (Formals, K).Def_Name,
+                           Formal_Vecs.Element (Formals, K).Spec_Node,
+                           Formal_Vecs.Element (Formals, K).Param_Type);
                         exit;
                      end if;
                   end loop;
@@ -6975,33 +7221,36 @@ package body A95_Sem.Exprs is
       end loop;
 
       for K in 1 .. Num_F loop
-         Matched_Vec.Append (Matched (K));
+         Node_Vecs.Append (Matched_Vec, Matched (K));
          if Node_Valid (Matched (K)) then
             declare
-               FE        : constant Formal_Param := Formals.Element (K);
-               Ctrl_PT   : constant Node_Id :=
-                 (if FE.Is_Access and then Node_Valid (FE.Param_Type)
-                    and then Is_Access_To_Object (FE.Param_Type)
-                  then Designated_Type (FE.Param_Type)
-                  else FE.Param_Type);
-               Is_Ctrl_F : constant Boolean :=
+               FE        : constant Formal_Param := Formal_Vecs.Element (Formals, K);
+               Ctrl_PT   : Node_Id := FE.Param_Type;
+               Is_Ctrl_F : Boolean := False;
+               Exp_T     : Node_Id := FE.Param_Type;
+            begin
+               if FE.Is_Access and then Node_Valid (FE.Param_Type)
+                 and then Is_Access_To_Object (FE.Param_Type)
+               then
+                  Ctrl_PT := Designated_Type (FE.Param_Type);
+               end if;
+               Is_Ctrl_F :=
                  Node_Valid (Ctrl_T) and then Node_Valid (Ctrl_PT)
                  and then Full_Type_Decl (Specific_Type_Of (Ctrl_PT)) = Ctrl_T;
-               Exp_T     : constant Node_Id :=
-                 (if FE.Is_Access and then Node_Valid (FE.Param_Type)
-                    and then not Is_Access (FE.Param_Type)
-                  then Make_Anon_Access_Type (S, CR.Unit, CR.Span, FE.Param_Type)
-                  else FE.Param_Type);
-            begin
+               if FE.Is_Access and then Node_Valid (FE.Param_Type)
+                 and then not Is_Access (FE.Param_Type)
+               then
+                  Exp_T := Make_Anon_Access_Type (S, CR.Unit, CR.Span, FE.Param_Type);
+               end if;
                Resolve_Expr (S, Matched (K), Exp_T, Any_Class => Is_Ctrl_F);
                -- RM 6.4.1(5), 4.6(5): actual for out / in out parameter must be a writable variable
-               if FE.Mode in An_Out_Mode | An_In_Out_Mode
+               if (FE.Mode = An_Out_Mode or else FE.Mode = An_In_Out_Mode)
                  and then not Is_Variable_Expr (S, Matched (K), Allow_Top_View_Conv => True)
                then
                   Sem_Error
                     (S, Matched (K),
                      "actual parameter for '"
-                     & (if FE.Mode = An_Out_Mode then "out" else "in out")
+                     & A95_Containers.Sel_Str (FE.Mode = An_Out_Mode, "out", "in out")
                      & "' mode must be a variable");
                end if;
             end;
@@ -7018,7 +7267,7 @@ package body A95_Sem.Exprs is
    -- =========================================================================
 
    function Static_Choice_Matches_Val
-     (S      : in out Sem_Context;
+     (S      : Sem_Context;
       Choice : Node_Id;
       Val    : A95_Univ.Static_Val;
       Disc_T : Node_Id) return Boolean
@@ -7069,9 +7318,7 @@ package body A95_Sem.Exprs is
       Stop_At_Ancestor : Node_Id := Nil_Node_Id) return Boolean
    is
       FT     : constant Node_Id := Full_Type_Decl (Type_Decl);
-      Stop_F : constant Node_Id :=
-        (if Node_Valid (Stop_At_Ancestor) then Full_Type_Decl (Stop_At_Ancestor)
-         else Nil_Node_Id);
+      Stop_F : Node_Id := Nil_Node_Id;
 
       function Rec_Def_Has_Variant (Rec_Def : Node_Id) return Boolean is
       begin
@@ -7096,6 +7343,9 @@ package body A95_Sem.Exprs is
          return False;
       end Rec_Def_Has_Variant;
    begin
+      if Node_Valid (Stop_At_Ancestor) then
+         Stop_F := Full_Type_Decl (Stop_At_Ancestor);
+      end if;
       if not Node_Valid (FT) or else FT = Stop_F then
          return False;
       end if;
@@ -7141,7 +7391,7 @@ package body A95_Sem.Exprs is
    end Record_Type_Has_Variant_Part;
 
    procedure Resolve_Record_Or_Extension_Aggregate
-     (S          : in out Sem_Context;
+     (S          : Sem_Context;
       Agg        : Node_Id;
       Expected_T : Node_Id)
    is
@@ -7227,7 +7477,7 @@ package body A95_Sem.Exprs is
 
       -- Null record aggregate / null extension
       if List_Length (Rec.L1) = 0 then
-         if not Fixed_Comps.Is_Empty then
+         if not Comp_Vecs.Is_Empty (Fixed_Comps) then
             Sem_Error (S, Agg, "null record aggregate used for non-empty record type");
          end if;
          Rec.Sem_Type := Expected_T;
@@ -7241,10 +7491,14 @@ package body A95_Sem.Exprs is
          Num_Discs        : Natural := 0;
          Others_Assoc_Idx : Natural := 0;
       begin
-         for FC of Fixed_Comps loop
-            if FC.Is_Discrim then
-               Num_Discs := Num_Discs + 1;
-            end if;
+         for It_82 in 1 .. Natural (Comp_Vecs.Length (Fixed_Comps)) loop
+            declare
+               FC : constant Record_Comp := Comp_Vecs.Element (Fixed_Comps, It_82);
+            begin
+               if FC.Is_Discrim then
+                  Num_Discs := Num_Discs + 1;
+               end if;
+            end;
          end loop;
 
          -- Locate any 'others' association index
@@ -7268,7 +7522,7 @@ package body A95_Sem.Exprs is
 
          -- Determine active component list (RM 4.3.1(17))
          if not Has_VP then
-            Active_Comps := Fixed_Comps;
+            Comp_Vecs.Copy_Vector (Active_Comps, Fixed_Comps);
          else
             declare
                Disc_Vals  : array (1 .. Natural'Max (1, Num_Discs)) of Static_Val;
@@ -7295,11 +7549,11 @@ package body A95_Sem.Exprs is
                                  declare
                                     D_Low      : constant Name_Id := Lower_Name (IR.C1);
                                     Disc_K     : Natural := 0;
-                                    Gov_Val    : Static_Val := (Kind => SV_None, others => <>);
+                                    Gov_Val    : Static_Val := Make_SV_None;
                                     Gov_Type   : Node_Id := Nil_Node_Id;
                                  begin
                                     for K in 1 .. Num_Discs loop
-                                       if Fixed_Comps.Element (K).Name_Lower = D_Low then
+                                       if Comp_Vecs.Element (Fixed_Comps, K).Name_Lower = D_Low then
                                           Disc_K := K;
                                           exit;
                                        end if;
@@ -7307,7 +7561,7 @@ package body A95_Sem.Exprs is
 
                                     if Disc_K > 0 then
                                        Gov_Val  := Disc_Vals (Disc_K);
-                                       Gov_Type := Fixed_Comps.Element (Disc_K).Comp_Type;
+                                       Gov_Type := Comp_Vecs.Element (Fixed_Comps, Disc_K).Comp_Type;
                                     else
                                        -- RM 4.3.1(17): Governing discriminant may belong to an
                                        -- ancestor type and be constrained by a derived type's
@@ -7323,8 +7577,7 @@ package body A95_Sem.Exprs is
                                              begin
                                                 exit when not Node_Valid (DR.C2)
                                                   or else Get_Node (DR.C2).Def_Kind /= A_Type_Definition
-                                                  or else Get_Node (DR.C2).Type_Kind not in
-                                                    A_Derived_Type_Definition | A_Derived_Record_Extension_Definition;
+                                                  or else (Get_Node (DR.C2).Type_Kind /= A_Derived_Type_Definition and then Get_Node (DR.C2).Type_Kind /= A_Derived_Record_Extension_Definition);
                                                 declare
                                                    SI : constant Node_Id := Get_Node (DR.C2).C1;
                                                 begin
@@ -7345,10 +7598,14 @@ package body A95_Sem.Exprs is
                                                          if Node_Valid (Par) then
                                                             Collect_Record_Components
                                                               (S, Par, Nil_Node_Id, False, P_Comps);
-                                                            for C of P_Comps loop
-                                                               if C.Is_Discrim then
-                                                                  P_Discs.Append (C);
-                                                               end if;
+                                                            for It_83 in 1 .. Natural (Comp_Vecs.Length (P_Comps)) loop
+                                                               declare
+                                                                  C : constant Record_Comp := Comp_Vecs.Element (P_Comps, It_83);
+                                                               begin
+                                                                  if C.Is_Discrim then
+                                                                     Comp_Vecs.Append (P_Discs, C);
+                                                                  end if;
+                                                               end;
                                                             end loop;
                                                          end if;
                                                          for AI in 1 .. List_Length (CL) loop
@@ -7358,22 +7615,26 @@ package body A95_Sem.Exprs is
                                                             begin
                                                                if List_Length (AR.L1) = 0 then
                                                                   Pos_I := Pos_I + 1;
-                                                                  if Pos_I <= Natural (P_Discs.Length)
-                                                                    and then P_Discs.Element (Pos_I).Name_Lower = D_Low
+                                                                  if Pos_I <= Natural (Comp_Vecs.Length (P_Discs))
+                                                                    and then Comp_Vecs.Element (P_Discs, Pos_I).Name_Lower = D_Low
                                                                   then
                                                                      Found_E  := AR.C2;
-                                                                     Gov_Type := P_Discs.Element (Pos_I).Comp_Type;
+                                                                     Gov_Type := Comp_Vecs.Element (P_Discs, Pos_I).Comp_Type;
                                                                      exit;
                                                                   end if;
                                                                else
                                                                   for SJ in 1 .. List_Length (AR.L1) loop
                                                                      if Lower_Name (List_Item (AR.L1, SJ)) = D_Low then
                                                                         Found_E := AR.C2;
-                                                                        for PD of P_Discs loop
-                                                                           if PD.Name_Lower = D_Low then
-                                                                              Gov_Type := PD.Comp_Type;
-                                                                              exit;
-                                                                           end if;
+                                                                        for It_84 in 1 .. Natural (Comp_Vecs.Length (P_Discs)) loop
+                                                                           declare
+                                                                              PD : constant Record_Comp := Comp_Vecs.Element (P_Discs, It_84);
+                                                                           begin
+                                                                              if PD.Name_Lower = D_Low then
+                                                                                 Gov_Type := PD.Comp_Type;
+                                                                                 exit;
+                                                                              end if;
+                                                                           end;
                                                                         end loop;
                                                                         exit;
                                                                      end if;
@@ -7391,10 +7652,10 @@ package body A95_Sem.Exprs is
                                                                   FL : constant Name_Id := Lower_Name (Found_E);
                                                                begin
                                                                   for K in 1 .. Num_Discs loop
-                                                                     if Fixed_Comps.Element (K).Name_Lower = FL then
+                                                                     if Comp_Vecs.Element (Fixed_Comps, K).Name_Lower = FL then
                                                                         Gov_Val := Disc_Vals (K);
                                                                         if not Node_Valid (Gov_Type) then
-                                                                           Gov_Type := Fixed_Comps.Element (K).Comp_Type;
+                                                                           Gov_Type := Comp_Vecs.Element (Fixed_Comps, K).Comp_Type;
                                                                         end if;
                                                                         exit;
                                                                      end if;
@@ -7442,12 +7703,17 @@ package body A95_Sem.Exprs is
                                        end loop;
                                     else
                                        Non_Static_Variant := True;
-                                       Sem_Error
-                                         (S,
-                                          (if Disc_K > 0 and then Node_Valid (Disc_Exprs (Disc_K))
-                                           then Disc_Exprs (Disc_K)
-                                           else Agg),
-                                          "discriminant governing a variant part in record aggregate must be static (RM 4.3.1(17))");
+                                       declare
+                                          Err_N : Node_Id := Agg;
+                                       begin
+                                          if Disc_K > 0 and then Node_Valid (Disc_Exprs (Disc_K)) then
+                                             Err_N := Disc_Exprs (Disc_K);
+                                          end if;
+                                          Sem_Error
+                                            (S,
+                                             Err_N,
+                                             "discriminant governing a variant part in record aggregate must be static (RM 4.3.1(17))");
+                                       end;
                                     end if;
                                  end;
                               end if;
@@ -7462,10 +7728,11 @@ package body A95_Sem.Exprs is
                   Stop_At   : Node_Id)
                is
                   FT     : constant Node_Id := Full_Type_Decl (Type_Decl);
-                  Stop_F : constant Node_Id :=
-                    (if Node_Valid (Stop_At) then Full_Type_Decl (Stop_At)
-                     else Nil_Node_Id);
+                  Stop_F : Node_Id := Nil_Node_Id;
                begin
+                  if Node_Valid (Stop_At) then
+                     Stop_F := Full_Type_Decl (Stop_At);
+                  end if;
                   if not Node_Valid (FT) or else FT = Stop_F then
                      return;
                   end if;
@@ -7525,8 +7792,8 @@ package body A95_Sem.Exprs is
                -- Pre-resolve discriminant expressions so active variants are known
                for D_Idx in 1 .. Num_Discs loop
                   declare
-                     D_Low     : constant Name_Id := Fixed_Comps.Element (D_Idx).Name_Lower;
-                     D_Type    : constant Node_Id := Fixed_Comps.Element (D_Idx).Comp_Type;
+                     D_Low     : constant Name_Id := Comp_Vecs.Element (Fixed_Comps, D_Idx).Name_Lower;
+                     D_Type    : constant Node_Id := Comp_Vecs.Element (Fixed_Comps, D_Idx).Comp_Type;
                      Src_Assoc : Natural := 0;
                      All_Pos_To_D : Boolean := (D_Idx <= Num_Assocs);
                   begin
@@ -7585,7 +7852,7 @@ package body A95_Sem.Exprs is
                end loop;
 
                for K in 1 .. Num_Discs loop
-                  Active_Comps.Append (Fixed_Comps.Element (K));
+                  Comp_Vecs.Append (Active_Comps, Comp_Vecs.Element (Fixed_Comps, K));
                end loop;
                Collect_Active_For_Type (Expected_T, Stop_Anc);
             end;
@@ -7593,7 +7860,7 @@ package body A95_Sem.Exprs is
 
          -- Match aggregate associations against Active_Comps ONLY
          declare
-            Num_Active  : constant Natural := Natural (Active_Comps.Length);
+            Num_Active  : constant Natural := Natural (Comp_Vecs.Length (Active_Comps));
             Covered     : array (1 .. Natural'Max (1, Num_Active)) of Boolean :=
               (others => False);
             Has_Named   : Boolean := False;
@@ -7626,7 +7893,7 @@ package body A95_Sem.Exprs is
                      else
                         Covered (Pos_Idx) := True;
                         if not Assoc_Resolved (I) then
-                           Resolve_Expr (S, AR.C2, Active_Comps.Element (Pos_Idx).Comp_Type);
+                           Resolve_Expr (S, AR.C2, Comp_Vecs.Element (Active_Comps, Pos_Idx).Comp_Type);
                            Assoc_Resolved (I) := True;
                         end if;
                      end if;
@@ -7656,7 +7923,7 @@ package body A95_Sem.Exprs is
                                     Found_K : Natural := 0;
                                  begin
                                     for K in 1 .. Num_Active loop
-                                       if Active_Comps.Element (K).Name_Lower = Ch_Low then
+                                       if Comp_Vecs.Element (Active_Comps, K).Name_Lower = Ch_Low then
                                           Found_K := K;
                                           exit;
                                        end if;
@@ -7667,8 +7934,8 @@ package body A95_Sem.Exprs is
                                        declare
                                           Inact_K : Natural := 0;
                                        begin
-                                          for K in 1 .. Natural (All_Comps.Length) loop
-                                             if All_Comps.Element (K).Name_Lower = Ch_Low then
+                                          for K in 1 .. Natural (Comp_Vecs.Length (All_Comps)) loop
+                                             if Comp_Vecs.Element (All_Comps, K).Name_Lower = Ch_Low then
                                                 Inact_K := K;
                                                 exit;
                                              end if;
@@ -7684,7 +7951,7 @@ package body A95_Sem.Exprs is
                                              end if;
                                              if not Node_Valid (Expected_Comp_T) then
                                                 Expected_Comp_T :=
-                                                  All_Comps.Element (Inact_K).Comp_Type;
+                                                  Comp_Vecs.Element (All_Comps, Inact_K).Comp_Type;
                                              end if;
                                           else
                                              Sem_Error
@@ -7703,15 +7970,15 @@ package body A95_Sem.Exprs is
                                        Covered (Found_K) := True;
                                        Set_Name_Sem
                                          (Ch_Id,
-                                          Active_Comps.Element (Found_K).Def_Name,
-                                          Active_Comps.Element (Found_K).Decl_Node,
-                                          Active_Comps.Element (Found_K).Comp_Type);
+                                          Comp_Vecs.Element (Active_Comps, Found_K).Def_Name,
+                                          Comp_Vecs.Element (Active_Comps, Found_K).Decl_Node,
+                                          Comp_Vecs.Element (Active_Comps, Found_K).Comp_Type);
                                        if not Node_Valid (Expected_Comp_T) then
                                           Expected_Comp_T :=
-                                            Active_Comps.Element (Found_K).Comp_Type;
+                                            Comp_Vecs.Element (Active_Comps, Found_K).Comp_Type;
                                        elsif Base_Type_Decl (Expected_Comp_T) /=
                                              Base_Type_Decl
-                                               (Active_Comps.Element (Found_K).Comp_Type)
+                                               (Comp_Vecs.Element (Active_Comps, Found_K).Comp_Type)
                                        then
                                           Sem_Error
                                             (S, Ch_Id,
@@ -7740,9 +8007,9 @@ package body A95_Sem.Exprs is
                   for K in 1 .. Num_Active loop
                      if not Covered (K) then
                         if not Node_Valid (Others_T) then
-                           Others_T := Active_Comps.Element (K).Comp_Type;
+                           Others_T := Comp_Vecs.Element (Active_Comps, K).Comp_Type;
                         elsif Base_Type_Decl (Others_T) /=
-                              Base_Type_Decl (Active_Comps.Element (K).Comp_Type)
+                              Base_Type_Decl (Comp_Vecs.Element (Active_Comps, K).Comp_Type)
                         then
                            Sem_Error
                              (S, Others_Expr,
@@ -7765,7 +8032,7 @@ package body A95_Sem.Exprs is
                      Sem_Error
                        (S, Agg,
                         "missing value for component '"
-                        & Name_Text (Get_Node (Active_Comps.Element (K).Def_Name).Name)
+                        & Name_Text (Get_Node (Comp_Vecs.Element (Active_Comps, K).Def_Name).Name)
                         & "' in record aggregate");
                   end if;
                end loop;
@@ -7785,7 +8052,7 @@ package body A95_Sem.Exprs is
       Hi          : Big_Int;
    end record;
 
-   package Arr_Choice_Vecs is new Ada.Containers.Vectors (Positive, Arr_Choice_Info);
+   package Arr_Choice_Vecs is new A95_Containers.Vectors (Positive, Arr_Choice_Info);
 
    -- RM 4.3.3(10-15): Determine whether an array aggregate has an applicable index constraint
    function Has_Applicable_Index_Constraint
@@ -7808,8 +8075,7 @@ package body A95_Sem.Exprs is
                PR : constant Node_Rec := Get_Node (Par);
             begin
                if PR.Elem_Kind = An_Association
-                 and then PR.Assoc_Kind in
-                     An_Array_Component_Association | A_Record_Component_Association
+                 and then (PR.Assoc_Kind = An_Array_Component_Association or else PR.Assoc_Kind = A_Record_Component_Association)
                then
                   if PR.Assoc_Kind = A_Record_Component_Association then
                      return True;
@@ -7819,8 +8085,7 @@ package body A95_Sem.Exprs is
                   -- an applicable index constraint from the outer array's component subtype.
                   if Node_Valid (PR.Parent)
                     and then Get_Node (PR.Parent).Elem_Kind = An_Expression
-                    and then Get_Node (PR.Parent).Expr_Kind in
-                      A_Positional_Array_Aggregate | A_Named_Array_Aggregate
+                    and then (Get_Node (PR.Parent).Expr_Kind = A_Positional_Array_Aggregate or else Get_Node (PR.Parent).Expr_Kind = A_Named_Array_Aggregate)
                     and then Node_Valid (Get_Node (PR.Parent).Sem_Type)
                     and then Base_Type_Decl (Get_Node (PR.Parent).Sem_Type) /=
                       Base_Type_Decl (Arr_T)
@@ -7829,10 +8094,7 @@ package body A95_Sem.Exprs is
                   end if;
                   Cur := Par;
                elsif PR.Elem_Kind = An_Expression
-                 and then PR.Expr_Kind in
-                     A_Record_Aggregate
-                   | A_Positional_Array_Aggregate
-                   | A_Named_Array_Aggregate
+                 and then (PR.Expr_Kind = A_Record_Aggregate or else PR.Expr_Kind = A_Positional_Array_Aggregate or else PR.Expr_Kind = A_Named_Array_Aggregate)
                then
                   Cur := Par;
                elsif PR.Elem_Kind = A_Statement
@@ -7841,7 +8103,7 @@ package body A95_Sem.Exprs is
                then
                   return True;
                elsif PR.Elem_Kind = A_Declaration
-                 and then PR.Decl_Kind in A_Variable_Declaration | A_Constant_Declaration
+                 and then (PR.Decl_Kind = A_Variable_Declaration or else PR.Decl_Kind = A_Constant_Declaration)
                  and then PR.C2 = Cur
                then
                   if Node_Valid (PR.C1)
@@ -7872,7 +8134,7 @@ package body A95_Sem.Exprs is
    end Has_Applicable_Index_Constraint;
 
    procedure Resolve_Array_Aggregate_Dim
-     (S     : in out Sem_Context;
+     (S     : Sem_Context;
       Agg   : Node_Id;
       Arr_T : Node_Id;
       Dim   : Positive)
@@ -7964,8 +8226,8 @@ package body A95_Sem.Exprs is
                                  if Sub_Stat and then Info.Has_Static_Lo
                                    and then Info.Has_Static_Hi
                                  then
-                                    CI.Lo := Static_Val_To_Big (Info.Static_Lo, Lo_Ok);
-                                    CI.Hi := Static_Val_To_Big (Info.Static_Hi, Hi_Ok);
+                                    Static_Val_To_Big (Info.Static_Lo, Lo_Ok, CI.Lo);
+                                    Static_Val_To_Big (Info.Static_Hi, Hi_Ok, CI.Hi);
                                     if Lo_Ok and then Hi_Ok then
                                        CI.Is_Static := True;
                                        CI.Is_Empty  := (CI.Hi < CI.Lo);
@@ -7994,10 +8256,10 @@ package body A95_Sem.Exprs is
                                             and then Get_Sem (S, ST).Has_Static_Lo
                                             and then Get_Sem (S, ST).Has_Static_Hi
                                           then
-                                             CI.Lo :=
-                                               Static_Val_To_Big (Get_Sem (S, ST).Static_Lo, Lo_Ok);
-                                             CI.Hi :=
-                                               Static_Val_To_Big (Get_Sem (S, ST).Static_Hi, Hi_Ok);
+                                             Static_Val_To_Big
+                                               (Get_Sem (S, ST).Static_Lo, Lo_Ok, CI.Lo);
+                                             Static_Val_To_Big
+                                               (Get_Sem (S, ST).Static_Hi, Hi_Ok, CI.Hi);
                                              if Lo_Ok and then Hi_Ok then
                                                 CI.Is_Static := True;
                                                 CI.Is_Empty  := (CI.Hi < CI.Lo);
@@ -8010,7 +8272,7 @@ package body A95_Sem.Exprs is
                                     declare
                                        CV : constant Static_Val := Eval_Static (S, Ch_Id);
                                     begin
-                                       CI.Lo := Static_Val_To_Big (CV, Lo_Ok);
+                                       Static_Val_To_Big (CV, Lo_Ok, CI.Lo);
                                        if Lo_Ok then
                                           CI.Hi        := CI.Lo;
                                           CI.Is_Static := True;
@@ -8027,7 +8289,7 @@ package body A95_Sem.Exprs is
                                  Dyn_Choice_Node := Ch_Id;
                               end if;
                            end if;
-                           Choices.Append (CI);
+                           Arr_Choice_Vecs.Append (Choices, CI);
                         end;
                      end if;
                   end;
@@ -8037,10 +8299,7 @@ package body A95_Sem.Exprs is
             -- Resolve component value (or sub-aggregate for multi-dimensional arrays)
             if Dim < NDims then
                if Node_Valid (AR.C2)
-                 and then Get_Node (AR.C2).Expr_Kind in
-                     A_Record_Aggregate
-                   | A_Positional_Array_Aggregate
-                   | A_Named_Array_Aggregate
+                 and then (Get_Node (AR.C2).Expr_Kind = A_Record_Aggregate or else Get_Node (AR.C2).Expr_Kind = A_Positional_Array_Aggregate or else Get_Node (AR.C2).Expr_Kind = A_Named_Array_Aggregate)
                then
                   Resolve_Array_Aggregate_Dim (S, AR.C2, Arr_T, Dim + 1);
                elsif Dim + 1 = NDims
@@ -8052,10 +8311,11 @@ package body A95_Sem.Exprs is
                   declare
                      SR : Node_Rec := Get_Node (AR.C2);
                   begin
-                     SR.Sem_Type :=
-                       (if Base_Type_Decl (Comp_T) = S.Std.Wide_Char_Decl
-                        then S.Std.Wide_String_Decl
-                        else S.Std.String_Decl);
+                     if Base_Type_Decl (Comp_T) = S.Std.Wide_Char_Decl then
+                        SR.Sem_Type := S.Std.Wide_String_Decl;
+                     else
+                        SR.Sem_Type := S.Std.String_Decl;
+                     end if;
                      Set_Node (AR.C2, SR);
                      declare
                         Dummy_SV : constant Static_Val := Eval_Static (S, AR.C2);
@@ -8081,30 +8341,30 @@ package body A95_Sem.Exprs is
       end if;
 
       -- RM 4.3.3(17): non-static or null discrete choice cannot be combined with other choices or 'others'
-      if Has_Dyn_Choice and then (Natural (Choices.Length) > 1 or else Has_Oth) then
+      if Has_Dyn_Choice and then (Natural (Arr_Choice_Vecs.Length (Choices)) > 1 or else Has_Oth) then
          Sem_Error
            (S, Dyn_Choice_Node,
             "non-static or null range choice in array aggregate cannot be combined with other choices or 'others' (RM 4.3.3(17))");
       end if;
 
       -- RM 4.3.3(16-17): check duplicate/overlapping choices and non-contiguous gaps
-      if Has_Nam and then not Choices.Is_Empty then
+      if Has_Nam and then not Arr_Choice_Vecs.Is_Empty (Choices) then
          declare
             Has_Overlap    : Boolean := False;
             Non_Empty_Cnt  : Natural := 0;
             Min_Lo         : Big_Int := Zero;
             Max_Hi         : Big_Int := Zero;
             Total_Covered  : Big_Int := Zero;
-            N_Ch           : constant Natural := Natural (Choices.Length);
+            N_Ch           : constant Natural := Natural (Arr_Choice_Vecs.Length (Choices));
          begin
             for I in 1 .. N_Ch loop
                declare
-                  CI : constant Arr_Choice_Info := Choices.Element (I);
+                  CI : constant Arr_Choice_Info := Arr_Choice_Vecs.Element (Choices, I);
                begin
                   if CI.Is_Static and then not CI.Is_Empty then
                      for J in I + 1 .. N_Ch loop
                         declare
-                           CJ : constant Arr_Choice_Info := Choices.Element (J);
+                           CJ : constant Arr_Choice_Info := Arr_Choice_Vecs.Element (Choices, J);
                         begin
                            if CJ.Is_Static and then not CJ.Is_Empty
                              and then CI.Lo <= CJ.Hi and then CJ.Lo <= CI.Hi
@@ -8159,7 +8419,7 @@ package body A95_Sem.Exprs is
    -- =========================================================================
 
    function Resolve_Access_Attribute
-     (S          : in out Sem_Context;
+     (S          : Sem_Context;
       Expr       : Node_Id;
       Expected_T : Node_Id;
       Any_Class  : Boolean := False) return Node_Id
@@ -8187,7 +8447,7 @@ package body A95_Sem.Exprs is
                   if VR.Access_Type_Kind = A_Pool_Specific_Access_To_Variable then
                      Sem_Error
                        (S, Expr,
-                        "'" & (if Is_Unchk then "Unchecked_Access" else "Access")
+                        "'" & A95_Containers.Sel_Str (Is_Unchk, "Unchecked_Access", "Access")
                         & " cannot yield a pool-specific access type; use 'access all' or 'access constant'");
                   end if;
                end;
@@ -8206,7 +8466,7 @@ package body A95_Sem.Exprs is
             if not Is_Aliased_Object (S, Rec.C1) then
                Sem_Error
                  (S, Rec.C1,
-                  "prefix of '" & (if Is_Unchk then "Unchecked_Access" else "Access")
+                  "prefix of '" & A95_Containers.Sel_Str (Is_Unchk, "Unchecked_Access", "Access")
                   & " must be aliased");
             end if;
 
@@ -8214,7 +8474,7 @@ package body A95_Sem.Exprs is
             if not Is_Access_Constant (Acc_T) and then not Is_Variable_Expr (S, Rec.C1) then
                Sem_Error
                  (S, Rec.C1,
-                  "cannot apply '" & (if Is_Unchk then "Unchecked_Access" else "Access")
+                  "cannot apply '" & A95_Containers.Sel_Str (Is_Unchk, "Unchecked_Access", "Access")
                   & " to a constant for an access-to-variable type");
             end if;
 
@@ -8273,19 +8533,20 @@ package body A95_Sem.Exprs is
                      end Extract_Constraint;
 
                      Pref_R     : constant Node_Rec := Get_Node (Rec.C1);
-                     Pref_D     : constant Node_Id  :=
-                       (if Node_Valid (Pref_R.Sem_Decl) then Pref_R.Sem_Decl
-                        elsif Node_Valid (Pref_R.Sem_Def) then Decl_Of_Def_Name (Pref_R.Sem_Def)
-                        else Nil_Node_Id);
+                     Pref_D     : Node_Id := Nil_Node_Id;
                      Obj_Src_SI : Node_Id := Nil_Node_Id;
                      Des_Src_SI : Node_Id := Nil_Node_Id;
                      Obj_C      : Node_Id := Nil_Node_Id;
                      Desig_C    : Node_Id := Extract_Constraint (Desig);
                   begin
-                     if Pref_R.Expr_Kind in An_Identifier | A_Selected_Component
+                     if Node_Valid (Pref_R.Sem_Decl) then
+                        Pref_D := Pref_R.Sem_Decl;
+                     elsif Node_Valid (Pref_R.Sem_Def) then
+                        Pref_D := Decl_Of_Def_Name (Pref_R.Sem_Def);
+                     end if;
+                     if (Pref_R.Expr_Kind = An_Identifier or else Pref_R.Expr_Kind = A_Selected_Component)
                        and then Node_Valid (Pref_D)
-                       and then Get_Node (Pref_D).Decl_Kind in
-                         A_Variable_Declaration | A_Constant_Declaration | A_Component_Declaration
+                       and then (Get_Node (Pref_D).Decl_Kind = A_Variable_Declaration or else Get_Node (Pref_D).Decl_Kind = A_Constant_Declaration or else Get_Node (Pref_D).Decl_Kind = A_Component_Declaration)
                        and then Node_Valid (Get_Node (Pref_D).C1)
                      then
                         declare
@@ -8447,12 +8708,17 @@ package body A95_Sem.Exprs is
                            end if;
                         else
                            declare
-                              N1    : constant Node_Id :=
-                                (if Node_Valid (Obj_Src_SI) then Obj_Src_SI else PT);
-                              N2    : constant Node_Id :=
-                                (if Node_Valid (Des_Src_SI) then Des_Src_SI else Desig);
-                              Match : Boolean := (N1 = N2);
+                              N1    : Node_Id := PT;
+                              N2    : Node_Id := Desig;
+                              Match : Boolean := False;
                            begin
+                              if Node_Valid (Obj_Src_SI) then
+                                 N1 := Obj_Src_SI;
+                              end if;
+                              if Node_Valid (Des_Src_SI) then
+                                 N2 := Des_Src_SI;
+                              end if;
+                              Match := (N1 = N2);
                               if not Match and then Has_Sem (N1) and then Has_Sem (N2) then
                                  declare
                                     I1 : Sem_Info_Rec := Get_Sem (S, N1);
@@ -8547,11 +8813,11 @@ package body A95_Sem.Exprs is
             begin
                if not Skip_Static_Acc and then Rec.Is_Part_Of_Instance then
                   -- Inside an instance body, accessibility checks are dynamic (RM 12.3(11), 3.10.2(29))
-                  for SI in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+                  for SI in reverse Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
                      declare
-                        Sc : constant Scope_Rec := S.Scopes.Element (SI);
+                        Sc : constant Scope_Rec := Scope_Vecs.Element (S.Scopes, SI);
                      begin
-                        if Sc.Kind in SK_Package_Body | SK_Subprogram | SK_Task | SK_Protected
+                        if (Sc.Kind = SK_Package_Body or else Sc.Kind = SK_Subprogram or else Sc.Kind = SK_Task or else Sc.Kind = SK_Protected)
                           and then Node_Valid (Sc.Owner_Node)
                           and then Get_Node (Sc.Owner_Node).Is_Part_Of_Instance
                         then
@@ -8578,12 +8844,13 @@ package body A95_Sem.Exprs is
                         if NR.Expr_Kind = An_Explicit_Dereference and then Node_Valid (NR.C1) then
                            declare
                               Acc_Ref : constant Node_Rec := Get_Node (NR.C1);
-                              Acc_D   : constant Node_Id :=
-                                (if Node_Valid (Acc_Ref.Sem_Decl) then Acc_Ref.Sem_Decl
-                                 elsif Node_Valid (Acc_Ref.Sem_Def)
-                                 then Decl_Of_Def_Name (Acc_Ref.Sem_Def)
-                                 else Nil_Node_Id);
+                              Acc_D   : Node_Id := Nil_Node_Id;
                            begin
+                              if Node_Valid (Acc_Ref.Sem_Decl) then
+                                 Acc_D := Acc_Ref.Sem_Decl;
+                              elsif Node_Valid (Acc_Ref.Sem_Def) then
+                                 Acc_D := Decl_Of_Def_Name (Acc_Ref.Sem_Def);
+                              end if;
                               if Node_Valid (Acc_D)
                                 and then Get_Node (Acc_D).Decl_Kind = A_Parameter_Specification
                                 and then Get_Node (Acc_D).Trait_Kind = An_Access_Definition_Trait
@@ -8591,7 +8858,7 @@ package body A95_Sem.Exprs is
                                  return True;
                               end if;
                            end;
-                        elsif NR.Expr_Kind in A_Selected_Component | An_Indexed_Component | A_Slice
+                        elsif (NR.Expr_Kind = A_Selected_Component or else NR.Expr_Kind = An_Indexed_Component or else NR.Expr_Kind = A_Slice)
                           and then Node_Valid (NR.C1)
                         then
                            if Is_Access_Param_View (NR.C1, Depth + 1) then
@@ -8600,12 +8867,13 @@ package body A95_Sem.Exprs is
                            -- Implicit dereference of an access parameter (e.g. P.Comp)
                            declare
                               P_Ref : constant Node_Rec := Get_Node (NR.C1);
-                              P_D   : constant Node_Id :=
-                                (if Node_Valid (P_Ref.Sem_Decl) then P_Ref.Sem_Decl
-                                 elsif Node_Valid (P_Ref.Sem_Def)
-                                 then Decl_Of_Def_Name (P_Ref.Sem_Def)
-                                 else Nil_Node_Id);
+                              P_D   : Node_Id := Nil_Node_Id;
                            begin
+                              if Node_Valid (P_Ref.Sem_Decl) then
+                                 P_D := P_Ref.Sem_Decl;
+                              elsif Node_Valid (P_Ref.Sem_Def) then
+                                 P_D := Decl_Of_Def_Name (P_Ref.Sem_Def);
+                              end if;
                               if Node_Valid (P_D)
                                 and then Get_Node (P_D).Decl_Kind = A_Parameter_Specification
                                 and then Get_Node (P_D).Trait_Kind = An_Access_Definition_Trait
@@ -8618,12 +8886,13 @@ package body A95_Sem.Exprs is
                         elsif NR.Expr_Kind = An_Identifier then
                            -- RM 3.10.2(13): Object renaming of a dereference of an access parameter
                            declare
-                              Obj_D : constant Node_Id :=
-                                (if Node_Valid (NR.Sem_Decl) then NR.Sem_Decl
-                                 elsif Node_Valid (NR.Sem_Def)
-                                 then Decl_Of_Def_Name (NR.Sem_Def)
-                                 else Nil_Node_Id);
+                              Obj_D : Node_Id := Nil_Node_Id;
                            begin
+                              if Node_Valid (NR.Sem_Decl) then
+                                 Obj_D := NR.Sem_Decl;
+                              elsif Node_Valid (NR.Sem_Def) then
+                                 Obj_D := Decl_Of_Def_Name (NR.Sem_Def);
+                              end if;
                               if Node_Valid (Obj_D)
                                 and then Get_Node (Obj_D).Decl_Kind = An_Object_Renaming_Declaration
                                 and then Node_Valid (Get_Node (Obj_D).C2)
@@ -8686,8 +8955,7 @@ package body A95_Sem.Exprs is
                         return True;
                      end if;
                   end;
-                  if Get_Node (Cur).Decl_Kind in
-                    A_Procedure_Renaming_Declaration | A_Function_Renaming_Declaration
+                  if (Get_Node (Cur).Decl_Kind = A_Procedure_Renaming_Declaration or else Get_Node (Cur).Decl_Kind = A_Function_Renaming_Declaration)
                     and then Node_Valid (Get_Node (Cur).Sem_Extra)
                     and then Get_Node (Cur).Sem_Extra /= Cur
                   then
@@ -8703,29 +8971,36 @@ package body A95_Sem.Exprs is
                declare
                   ATK : constant Access_Type_Kinds := Get_Node (Get_Node (FT).C2).Access_Type_Kind;
                begin
-                  Want_Fn := ATK in An_Access_To_Function | An_Access_To_Protected_Function;
-                  Want_Prot := ATK in
-                    An_Access_To_Protected_Procedure | An_Access_To_Protected_Function;
+                  Want_Fn := (ATK = An_Access_To_Function or else ATK = An_Access_To_Protected_Function);
+                  Want_Prot := (ATK = An_Access_To_Protected_Procedure or else ATK = An_Access_To_Protected_Function);
                end;
             end if;
 
-            if PR.Expr_Kind in An_Identifier | An_Operator_Symbol then
+            if (PR.Expr_Kind = An_Identifier or else PR.Expr_Kind = An_Operator_Symbol) then
                Cands := Lookup_Direct (S, Lower_Name (Rec.C1), Allow_Ops => True);
             elsif PR.Expr_Kind = A_Selected_Component then
                declare
                   Owners : constant Node_Vecs.Vector := Try_Resolve_Scope_Prefixes (S, PR.C1);
                begin
-                  if not Owners.Is_Empty then
-                     for Owner of Owners loop
+                  if not Node_Vecs.Is_Empty (Owners) then
+                     for It_85 in 1 .. Natural (Node_Vecs.Length (Owners)) loop
                         declare
-                           Sub_Cands : constant Node_Vecs.Vector :=
-                             Lookup_Selected
-                               (S, Owner, Lower_Name (PR.C2),
-                                Include_Priv => Can_See_Private_Part (S, Owner));
+                           Owner : constant Node_Id := Node_Vecs.Element (Owners, It_85);
                         begin
-                           for D of Sub_Cands loop
-                              Cands.Append (D);
-                           end loop;
+                           declare
+                              Sub_Cands : constant Node_Vecs.Vector :=
+                                Lookup_Selected
+                                  (S, Owner, Lower_Name (PR.C2),
+                                   Include_Priv => Can_See_Private_Part (S, Owner));
+                           begin
+                              for It_86 in 1 .. Natural (Node_Vecs.Length (Sub_Cands)) loop
+                                 declare
+                                    D : constant Node_Id := Node_Vecs.Element (Sub_Cands, It_86);
+                                 begin
+                                    Node_Vecs.Append (Cands, D);
+                                 end;
+                              end loop;
+                           end;
                         end;
                      end loop;
                   else
@@ -8745,29 +9020,33 @@ package body A95_Sem.Exprs is
                end;
             end if;
 
-            for Def of Cands loop
+            for It_87 in 1 .. Natural (Node_Vecs.Length (Cands)) loop
                declare
-                  D : constant Node_Id := Decl_Of_Def_Name (Def);
+                  Def : constant Node_Id := Node_Vecs.Element (Cands, It_87);
                begin
-                  if (Want_Fn and then Is_Callable_Function_Decl (D))
-                    or else (not Want_Fn and then Is_Callable_Procedure_Decl (D))
-                  then
-                     if Profiles_Conform (S, D, Acc_T, Conf_Subtype) then
-                        Matched.Append (Def);
+                  declare
+                     D : constant Node_Id := Decl_Of_Def_Name (Def);
+                  begin
+                     if (Want_Fn and then Is_Callable_Function_Decl (D))
+                       or else (not Want_Fn and then Is_Callable_Procedure_Decl (D))
+                     then
+                        if Profiles_Conform (S, D, Acc_T, Conf_Subtype) then
+                           Node_Vecs.Append (Matched, Def);
+                        end if;
                      end if;
-                  end if;
+                  end;
                end;
             end loop;
 
-            if Matched.Is_Empty then
+            if Node_Vecs.Is_Empty (Matched) then
                Sem_Error
                  (S, Rec.C1,
                   "no subprogram matching access-to-subprogram profile for 'Access");
-            elsif Natural (Matched.Length) > 1 then
+            elsif Natural (Node_Vecs.Length (Matched)) > 1 then
                Sem_Error (S, Rec.C1, "ambiguous subprogram prefix for 'Access");
             else
                declare
-                  Win_Def   : constant Node_Id := Matched.First_Element;
+                  Win_Def   : constant Node_Id := Node_Vecs.First_Element (Matched);
                   Win_Decl  : constant Node_Id := Decl_Of_Def_Name (Win_Def);
                   Eff_Subp  : Node_Id := Win_Decl;
                   Hop       : Natural := 0;
@@ -8780,8 +9059,7 @@ package body A95_Sem.Exprs is
 
                   while Node_Valid (Eff_Subp)
                     and then Hop < 16
-                    and then Get_Node (Eff_Subp).Decl_Kind in
-                      A_Procedure_Renaming_Declaration | A_Function_Renaming_Declaration
+                    and then (Get_Node (Eff_Subp).Decl_Kind = A_Procedure_Renaming_Declaration or else Get_Node (Eff_Subp).Decl_Kind = A_Function_Renaming_Declaration)
                     and then Node_Valid (Get_Node (Eff_Subp).Sem_Extra)
                     and then Get_Node (Eff_Subp).Sem_Extra /= Eff_Subp
                   loop
@@ -8870,7 +9148,7 @@ package body A95_Sem.Exprs is
    end Resolve_Access_Attribute;
 
    function Commit_Attr_Ref
-     (S          : in out Sem_Context;
+     (S          : Sem_Context;
       Expr       : Node_Id;
       Chosen     : Interp;
       Expected_T : Node_Id;
@@ -8880,7 +9158,7 @@ package body A95_Sem.Exprs is
       AK  : constant Attribute_Kinds := Rec.Attr_Kind;
       Res : Node_Id := Chosen.Result_Type;
    begin
-      if AK in An_Access_Attribute | An_Unchecked_Access_Attribute then
+      if (AK = An_Access_Attribute or else AK = An_Unchecked_Access_Attribute) then
          return Resolve_Access_Attribute (S, Expr, Expected_T, Any_Class => Any_Class);
       end if;
 
@@ -9011,7 +9289,7 @@ package body A95_Sem.Exprs is
                  and then not Is_Floating_Point (T) and then not Is_Decimal_Fixed (S, T)
                then
                   Sem_Error (S, Expr, "'Digits prefix must be a floating or decimal fixed subtype");
-               elsif AK in A_Delta_Attribute | A_Fore_Attribute | An_Aft_Attribute
+               elsif (AK = A_Delta_Attribute or else AK = A_Fore_Attribute or else AK = An_Aft_Attribute)
                  and then Node_Valid (T) and then not Is_Fixed_Point (T)
                then
                   Sem_Error (S, Expr, "attribute prefix must be a fixed-point subtype");
@@ -9026,7 +9304,7 @@ package body A95_Sem.Exprs is
                  and then not Is_Decimal_Fixed (S, T)
                then
                   Sem_Error (S, Expr, "'Scale prefix must be a decimal fixed-point subtype");
-               elsif AK in A_Machine_Rounds_Attribute | A_Machine_Overflows_Attribute
+               elsif (AK = A_Machine_Rounds_Attribute or else AK = A_Machine_Overflows_Attribute)
                  and then Node_Valid (T) and then not Is_Real (T)
                then
                   -- RM A.5.3(42, 45), A.5.4: Real subtypes only (not integer types)
@@ -9042,12 +9320,7 @@ package body A95_Sem.Exprs is
                   Sem_Error
                     (S, Expr,
                      "'Machine_Radix prefix must be a floating-point or decimal fixed-point subtype (RM A.5.3)");
-               elsif AK in A_Machine_Mantissa_Attribute
-                 | A_Machine_Emax_Attribute | A_Machine_Emin_Attribute
-                 | A_Model_Mantissa_Attribute | A_Model_Emin_Attribute
-                 | A_Model_Epsilon_Attribute | A_Model_Small_Attribute
-                 | A_Safe_First_Attribute | A_Safe_Last_Attribute
-                 | A_Denorm_Attribute | A_Signed_Zeros_Attribute
+               elsif (AK = A_Machine_Mantissa_Attribute or else AK = A_Machine_Emax_Attribute or else AK = A_Machine_Emin_Attribute or else AK = A_Model_Mantissa_Attribute or else AK = A_Model_Emin_Attribute or else AK = A_Model_Epsilon_Attribute or else AK = A_Model_Small_Attribute or else AK = A_Safe_First_Attribute or else AK = A_Safe_Last_Attribute or else AK = A_Denorm_Attribute or else AK = A_Signed_Zeros_Attribute)
                  and then Node_Valid (T)
                  and then not Is_Floating_Point (T)
                then
@@ -9122,9 +9395,11 @@ package body A95_Sem.Exprs is
                Resolve_Subtype_Mark (S, Rec.C1);
             else
                declare
-                  Exp_P : constant Node_Id :=
-                    (if Node_Valid (Chosen.Prefix_Type) then Chosen.Prefix_Type else Nil_Node_Id);
+                  Exp_P : Node_Id := Nil_Node_Id;
                begin
+                  if Node_Valid (Chosen.Prefix_Type) then
+                     Exp_P := Chosen.Prefix_Type;
+                  end if;
                   Resolve_Expr (S, Rec.C1, Exp_P);
                end;
             end if;
@@ -9137,15 +9412,16 @@ package body A95_Sem.Exprs is
             Resolve_Expr (S, Rec.C1, Nil_Node_Id);
             declare
                PR     : constant Node_Rec := Get_Node (Rec.C1);
-               Comp_D : constant Node_Id :=
-                 (if Node_Valid (PR.Sem_Decl) then PR.Sem_Decl
-                  elsif Node_Valid (PR.Sem_Def) then Decl_Of_Def_Name (PR.Sem_Def)
-                  else Nil_Node_Id);
+               Comp_D : Node_Id := Nil_Node_Id;
             begin
+               if Node_Valid (PR.Sem_Decl) then
+                  Comp_D := PR.Sem_Decl;
+               elsif Node_Valid (PR.Sem_Def) then
+                  Comp_D := Decl_Of_Def_Name (PR.Sem_Def);
+               end if;
                if PR.Expr_Kind /= A_Selected_Component
                  or else not Node_Valid (Comp_D)
-                 or else Get_Node (Comp_D).Decl_Kind not in
-                   A_Component_Declaration | A_Discriminant_Specification
+                 or else (Get_Node (Comp_D).Decl_Kind /= A_Component_Declaration and then Get_Node (Comp_D).Decl_Kind /= A_Discriminant_Specification)
                then
                   Sem_Error
                     (S, Expr,
@@ -9166,22 +9442,24 @@ package body A95_Sem.Exprs is
                Found        : Node_Vecs.Vector;
 
                function Entry_Owned_By_Enclosing_Body (E_Decl : Node_Id) return Boolean is
-                  Def_Par  : constant Node_Id := Get_Node (E_Decl).Parent;
-                  Unit_Par : constant Node_Id :=
-                    (if Node_Valid (Def_Par) then Get_Node (Def_Par).Parent else Nil_Node_Id);
-                  Is_Prot_Entry : constant Boolean :=
-                    Node_Valid (Unit_Par)
-                    and then Get_Node (Unit_Par).Decl_Kind in
-                        A_Protected_Type_Declaration | A_Single_Protected_Declaration;
+                  Def_Par       : constant Node_Id := Get_Node (E_Decl).Parent;
+                  Unit_Par      : Node_Id := Nil_Node_Id;
+                  Is_Prot_Entry : Boolean := False;
                begin
+                  if Node_Valid (Def_Par) then
+                     Unit_Par := Get_Node (Def_Par).Parent;
+                  end if;
+                  Is_Prot_Entry :=
+                    Node_Valid (Unit_Par)
+                    and then (Get_Node (Unit_Par).Decl_Kind = A_Protected_Type_Declaration or else Get_Node (Unit_Par).Decl_Kind = A_Single_Protected_Declaration);
                   if not Node_Valid (Unit_Par) then
                      return False;
                   end if;
-                  for I in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+                  for I in reverse Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
                      declare
-                        Sc : constant Scope_Rec := S.Scopes.Element (I);
+                        Sc : constant Scope_Rec := Scope_Vecs.Element (S.Scopes, I);
                      begin
-                        if Sc.Kind in SK_Task | SK_Protected then
+                        if (Sc.Kind = SK_Task or else Sc.Kind = SK_Protected) then
                            return Sc.Owner_Node = Unit_Par
                              and then Node_Valid (Get_Node (Unit_Par).Sem_Body);
                         elsif Sc.Kind = SK_Entry then
@@ -9192,14 +9470,13 @@ package body A95_Sem.Exprs is
                            -- Allowed ONLY if this subprogram is an immediate protected
                            -- operation of Unit_Par; never inside a nested subprogram of a task.
                            if not Is_Prot_Entry
-                             or else I = S.Scopes.First_Index
-                             or else S.Scopes.Element (I - 1).Kind /= SK_Protected
-                             or else S.Scopes.Element (I - 1).Owner_Node /= Unit_Par
+                             or else I = Scope_Vecs.First_Index (S.Scopes)
+                             or else Scope_Vecs.Element (S.Scopes, I - 1).Kind /= SK_Protected
+                             or else Scope_Vecs.Element (S.Scopes, I - 1).Owner_Node /= Unit_Par
                            then
                               return False;
                            end if;
-                        elsif Sc.Kind in SK_Package_Vis | SK_Package_Priv
-                          | SK_Package_Body | SK_Generic
+                        elsif (Sc.Kind = SK_Package_Vis or else Sc.Kind = SK_Package_Priv or else Sc.Kind = SK_Package_Body or else Sc.Kind = SK_Generic)
                         then
                            return False;
                         end if;
@@ -9209,7 +9486,7 @@ package body A95_Sem.Exprs is
                end Entry_Owned_By_Enclosing_Body;
             begin
                if PR.Elem_Kind = An_Expression
-                 and then PR.Expr_Kind in A_Function_Call | An_Indexed_Component
+                 and then (PR.Expr_Kind = A_Function_Call or else PR.Expr_Kind = An_Indexed_Component)
                  and then Node_Valid (PR.C1)
                then
                   Entry_Name_N := PR.C1;
@@ -9223,22 +9500,30 @@ package body A95_Sem.Exprs is
                        Try_Resolve_Scope_Prefixes (S, EN_Rec.C1);
                   begin
                      if Node_Valid (EN_Rec.C2) then
-                        for Owner of Owners loop
+                        for It_88 in 1 .. Natural (Node_Vecs.Length (Owners)) loop
                            declare
-                              Sub_Found : constant Node_Vecs.Vector :=
-                                Lookup_Selected
-                                  (S, Owner, Lower_Name (EN_Rec.C2), Include_Priv => True);
+                              Owner : constant Node_Id := Node_Vecs.Element (Owners, It_88);
                            begin
-                              if not Sub_Found.Is_Empty then
-                                 for D of Sub_Found loop
-                                    if Is_Entry_Decl (Decl_Of_Def_Name (D))
-                                      and then Entry_Owned_By_Enclosing_Body (Decl_Of_Def_Name (D))
-                                    then
-                                       Scope_Owner := Owner;
-                                       Found.Append (D);
-                                    end if;
-                                 end loop;
-                              end if;
+                              declare
+                                 Sub_Found : constant Node_Vecs.Vector :=
+                                   Lookup_Selected
+                                     (S, Owner, Lower_Name (EN_Rec.C2), Include_Priv => True);
+                              begin
+                                 if not Node_Vecs.Is_Empty (Sub_Found) then
+                                    for It_89 in 1 .. Natural (Node_Vecs.Length (Sub_Found)) loop
+                                       declare
+                                          D : constant Node_Id := Node_Vecs.Element (Sub_Found, It_89);
+                                       begin
+                                          if Is_Entry_Decl (Decl_Of_Def_Name (D))
+                                            and then Entry_Owned_By_Enclosing_Body (Decl_Of_Def_Name (D))
+                                          then
+                                             Scope_Owner := Owner;
+                                             Node_Vecs.Append (Found, D);
+                                          end if;
+                                       end;
+                                    end loop;
+                                 end if;
+                              end;
                            end;
                         end loop;
                      end if;
@@ -9247,54 +9532,60 @@ package body A95_Sem.Exprs is
                   Found := Lookup_Direct (S, Lower_Name (Entry_Name_N), Allow_Ops => False);
                end if;
 
-               for D of Found loop
+               for It_90 in 1 .. Natural (Node_Vecs.Length (Found)) loop
                   declare
-                     Decl : constant Node_Id := Decl_Of_Def_Name (D);
+                     D : constant Node_Id := Node_Vecs.Element (Found, It_90);
                   begin
-                     if Is_Entry_Decl (Decl)
-                       and then Entry_Owned_By_Enclosing_Body (Decl)
-                     then
-                        if Node_Valid (Scope_Owner)
-                          and then Get_Node (Entry_Name_N).Expr_Kind = A_Selected_Component
+                     declare
+                        Decl : constant Node_Id := Decl_Of_Def_Name (D);
+                     begin
+                        if Is_Entry_Decl (Decl)
+                          and then Entry_Owned_By_Enclosing_Body (Decl)
                         then
-                           declare
-                              EN_Rec : constant Node_Rec := Get_Node (Entry_Name_N);
-                           begin
-                              Set_Name_Sem (EN_Rec.C1, First_Def_Name (Scope_Owner), Scope_Owner);
-                              Set_Name_Sem (EN_Rec.C2, D, Decl);
-                           end;
-                        end if;
-                        Set_Name_Sem (Entry_Name_N, D, Decl);
+                           if Node_Valid (Scope_Owner)
+                             and then Get_Node (Entry_Name_N).Expr_Kind = A_Selected_Component
+                           then
+                              declare
+                                 EN_Rec : constant Node_Rec := Get_Node (Entry_Name_N);
+                              begin
+                                 Set_Name_Sem (EN_Rec.C1, First_Def_Name (Scope_Owner), Scope_Owner);
+                                 Set_Name_Sem (EN_Rec.C2, D, Decl);
+                              end;
+                           end if;
+                           Set_Name_Sem (Entry_Name_N, D, Decl);
 
-                        if Node_Valid (Get_Node (Decl).C1) and then not Is_Family then
-                           Sem_Error
-                             (S, Expr,
-                              "'Count on an entry family requires an entry family index (RM 9.9(5))");
+                           if Node_Valid (Get_Node (Decl).C1) and then not Is_Family then
+                              Sem_Error
+                                (S, Expr,
+                                 "'Count on an entry family requires an entry family index (RM 9.9(5))");
+                              Found_Entry := True;
+                              exit;
+                           elsif not Node_Valid (Get_Node (Decl).C1) and then Is_Family then
+                              Sem_Error
+                                (S, Expr,
+                                 "entry index is not allowed for a non-family entry in 'Count (RM 9.9(5))");
+                              Found_Entry := True;
+                              exit;
+                           elsif Is_Family and then Node_Valid (Get_Node (Decl).C1)
+                             and then List_Length (PR.L1) >= 1
+                           then
+                              declare
+                                 Fam_Idx_T : constant Node_Id :=
+                                   Get_Node (Get_Node (Decl).C1).Sem_Type;
+                                 Idx_E : Node_Id := Nil_Node_Id;
+                              begin
+                                 if PR.Expr_Kind = A_Function_Call then
+                                    Idx_E := Get_Node (List_Item (PR.L1, 1)).C2;
+                                 else
+                                    Idx_E := List_Item (PR.L1, 1);
+                                 end if;
+                                 Resolve_Expr (S, Idx_E, Fam_Idx_T);
+                              end;
+                           end if;
                            Found_Entry := True;
                            exit;
-                        elsif not Node_Valid (Get_Node (Decl).C1) and then Is_Family then
-                           Sem_Error
-                             (S, Expr,
-                              "entry index is not allowed for a non-family entry in 'Count (RM 9.9(5))");
-                           Found_Entry := True;
-                           exit;
-                        elsif Is_Family and then Node_Valid (Get_Node (Decl).C1)
-                          and then List_Length (PR.L1) >= 1
-                        then
-                           declare
-                              Fam_Idx_T : constant Node_Id :=
-                                Get_Node (Get_Node (Decl).C1).Sem_Type;
-                              Idx_E : constant Node_Id :=
-                                (if PR.Expr_Kind = A_Function_Call
-                                 then Get_Node (List_Item (PR.L1, 1)).C2
-                                 else List_Item (PR.L1, 1));
-                           begin
-                              Resolve_Expr (S, Idx_E, Fam_Idx_T);
-                           end;
                         end if;
-                        Found_Entry := True;
-                        exit;
-                     end if;
+                     end;
                   end;
                end loop;
 
@@ -9322,37 +9613,43 @@ package body A95_Sem.Exprs is
                         Found := Lookup_Selected
                           (S, Owner, Lower_Name (PR.C2),
                            Include_Priv => Can_See_Private_Part (S, Owner));
-                        for D of Found loop
+                        for It_91 in 1 .. Natural (Node_Vecs.Length (Found)) loop
                            declare
-                              Decl : constant Node_Id := Decl_Of_Def_Name (D);
+                              D : constant Node_Id := Node_Vecs.Element (Found, It_91);
                            begin
-                              if Node_Valid (Decl)
-                                and then Get_Node (Decl).Decl_Kind in
-                                    An_Exception_Declaration | An_Exception_Renaming_Declaration
-                              then
-                                 Set_Name_Sem (PR.C1, First_Def_Name (Owner), Owner);
-                                 Set_Name_Sem (Rec.C1, D, Decl);
-                                 Is_Exc := True;
-                                 exit;
-                              end if;
+                              declare
+                                 Decl : constant Node_Id := Decl_Of_Def_Name (D);
+                              begin
+                                 if Node_Valid (Decl)
+                                   and then (Get_Node (Decl).Decl_Kind = An_Exception_Declaration or else Get_Node (Decl).Decl_Kind = An_Exception_Renaming_Declaration)
+                                 then
+                                    Set_Name_Sem (PR.C1, First_Def_Name (Owner), Owner);
+                                    Set_Name_Sem (Rec.C1, D, Decl);
+                                    Is_Exc := True;
+                                    exit;
+                                 end if;
+                              end;
                            end;
                         end loop;
                      end if;
                   end;
                else
                   Found := Lookup_Direct (S, Lower_Name (Rec.C1), Allow_Ops => False);
-                  for D of Found loop
+                  for It_92 in 1 .. Natural (Node_Vecs.Length (Found)) loop
                      declare
-                        Decl : constant Node_Id := Decl_Of_Def_Name (D);
+                        D : constant Node_Id := Node_Vecs.Element (Found, It_92);
                      begin
-                        if Node_Valid (Decl)
-                          and then Get_Node (Decl).Decl_Kind in
-                              An_Exception_Declaration | An_Exception_Renaming_Declaration
-                        then
-                           Set_Name_Sem (Rec.C1, D, Decl);
-                           Is_Exc := True;
-                           exit;
-                        end if;
+                        declare
+                           Decl : constant Node_Id := Decl_Of_Def_Name (D);
+                        begin
+                           if Node_Valid (Decl)
+                             and then (Get_Node (Decl).Decl_Kind = An_Exception_Declaration or else Get_Node (Decl).Decl_Kind = An_Exception_Renaming_Declaration)
+                           then
+                              Set_Name_Sem (Rec.C1, D, Decl);
+                              Is_Exc := True;
+                              exit;
+                           end if;
+                        end;
                      end;
                   end loop;
                end if;
@@ -9371,8 +9668,7 @@ package body A95_Sem.Exprs is
                Sub_T : constant Node_Id := Try_Lookup_Subtype_Mark (S, Rec.C1);
             begin
                if Node_Valid (Sub_T)
-                 and then Get_Node (Sub_T).Decl_Kind in
-                   A_Task_Type_Declaration | A_Protected_Type_Declaration
+                 and then (Get_Node (Sub_T).Decl_Kind = A_Task_Type_Declaration or else Get_Node (Sub_T).Decl_Kind = A_Protected_Type_Declaration)
                then
                   Set_Name_Sem (Rec.C1, First_Def_Name (Sub_T), Sub_T);
                elsif Node_Valid (Sub_T) then
@@ -9387,23 +9683,18 @@ package body A95_Sem.Exprs is
                      Begin_Interp_Memo (Was_Active);
                      Collect_Interps (S, Rec.C1, Cands);
                      End_Interp_Memo (Was_Active);
-                     if not Cands.Is_Empty then
+                     if not Interp_Vecs.Is_Empty (Cands) then
                         Resolve_Expr (S, Rec.C1, Nil_Node_Id);
                         declare
                            PR : constant Node_Rec := Get_Node (Rec.C1);
                         begin
-                           if PR.Expr_Kind in An_Integer_Literal | A_Real_Literal
-                             | A_Character_Literal | A_String_Literal | A_Null_Literal
-                             | An_Attribute_Reference
+                           if (PR.Expr_Kind = An_Integer_Literal or else PR.Expr_Kind = A_Real_Literal or else PR.Expr_Kind = A_Character_Literal or else PR.Expr_Kind = A_String_Literal or else PR.Expr_Kind = A_Null_Literal or else PR.Expr_Kind = An_Attribute_Reference)
                            then
                               Sem_Error
                                 (S, Rec.C1,
                                  "'Address prefix must denote an object, program unit, or label (RM 13.3(11))");
                            elsif Node_Valid (PR.Sem_Decl)
-                             and then Get_Node (PR.Sem_Decl).Decl_Kind in
-                               An_Integer_Number_Declaration
-                               | A_Real_Number_Declaration
-                               | An_Enumeration_Literal_Specification
+                             and then (Get_Node (PR.Sem_Decl).Decl_Kind = An_Integer_Number_Declaration or else Get_Node (PR.Sem_Decl).Decl_Kind = A_Real_Number_Declaration or else Get_Node (PR.Sem_Decl).Decl_Kind = An_Enumeration_Literal_Specification)
                            then
                               Sem_Error
                                 (S, Rec.C1,
@@ -9429,15 +9720,14 @@ package body A95_Sem.Exprs is
                                  end if;
                               end;
                            end if;
-                           if not Found.Is_Empty then
+                           if not Node_Vecs.Is_Empty (Found) then
                               declare
-                                 FDef  : constant Node_Id := Found.First_Element;
+                                 FDef  : constant Node_Id := Node_Vecs.First_Element (Found);
                                  FDecl : constant Node_Id := Decl_Of_Def_Name (FDef);
                               begin
                                  Set_Name_Sem (Rec.C1, FDef, FDecl);
                                  if Node_Valid (FDecl)
-                                   and then Get_Node (FDecl).Decl_Kind in
-                                     An_Exception_Declaration | An_Exception_Renaming_Declaration
+                                   and then (Get_Node (FDecl).Decl_Kind = An_Exception_Declaration or else Get_Node (FDecl).Decl_Kind = An_Exception_Renaming_Declaration)
                                  then
                                     Sem_Error
                                       (S, Rec.C1,
@@ -9453,54 +9743,60 @@ package body A95_Sem.Exprs is
 
          when An_Unknown_Attribute =>
             declare
-               Attr_Img : constant String :=
-                 (if Node_Valid (Rec.C2) then Name_Text (Get_Node (Rec.C2).Name) else "?");
-               Attr_Low : constant String := To_Lower (Attr_Img);
+               Attr_Img_U : Unbounded_String := To_Unbounded_String ("?");
             begin
-               if Attr_Low = "epsilon"
-                 or else Attr_Low = "emax"
-                 or else Attr_Low = "safe_emax"
-               then
-                  -- RM 4.1.4(12) implementation-defined (Ada 83) floating-point attributes
-                  declare
-                     T : constant Node_Id := Resolve_Subtype_Mark (S, Rec.C1);
-                  begin
-                     if Node_Valid (T) and then not Is_Floating_Point (T) then
-                        Sem_Error
-                          (S, Expr,
-                           "'" & Attr_Img & " prefix must be a floating-point subtype");
-                     end if;
-                  end;
-               elsif Attr_Low = "small"
-                 or else Attr_Low = "mantissa"
-                 or else Attr_Low = "large"
-                 or else Attr_Low = "safe_large"
-                 or else Attr_Low = "safe_small"
-               then
-                  -- RM 4.1.4(12) implementation-defined (Ada 83) floating/fixed-point attributes
-                  declare
-                     T : constant Node_Id := Resolve_Subtype_Mark (S, Rec.C1);
-                  begin
-                     if Node_Valid (T)
-                       and then not Is_Floating_Point (T)
-                       and then not Is_Fixed_Point (T)
-                     then
-                        Sem_Error
-                          (S, Expr,
-                           "'" & Attr_Img & " prefix must be a floating-point or fixed-point subtype");
-                     end if;
-                  end;
-               elsif Attr_Low = "mod" then
-                  declare
-                     T : constant Node_Id := Resolve_Subtype_Mark (S, Rec.C1);
-                  begin
-                     if Node_Valid (T) and then not Is_Modular_Integer (T) then
-                        Sem_Error (S, Expr, "'Mod prefix must be a modular subtype");
-                     end if;
-                  end;
-               else
-                  Sem_Error (S, Expr, "unrecognized attribute '" & Attr_Img & "'");
+               if Node_Valid (Rec.C2) then
+                  Attr_Img_U := To_Unbounded_String (Name_Text (Get_Node (Rec.C2).Name));
                end if;
+               declare
+                  Attr_Img : constant String := To_String (Attr_Img_U);
+                  Attr_Low : constant String := To_Lower (Attr_Img);
+               begin
+                  if Attr_Low = "epsilon"
+                    or else Attr_Low = "emax"
+                    or else Attr_Low = "safe_emax"
+                  then
+                     -- RM 4.1.4(12) implementation-defined (Ada 83) floating-point attributes
+                     declare
+                        T : constant Node_Id := Resolve_Subtype_Mark (S, Rec.C1);
+                     begin
+                        if Node_Valid (T) and then not Is_Floating_Point (T) then
+                           Sem_Error
+                             (S, Expr,
+                              "'" & Attr_Img & " prefix must be a floating-point subtype");
+                        end if;
+                     end;
+                  elsif Attr_Low = "small"
+                    or else Attr_Low = "mantissa"
+                    or else Attr_Low = "large"
+                    or else Attr_Low = "safe_large"
+                    or else Attr_Low = "safe_small"
+                  then
+                     -- RM 4.1.4(12) implementation-defined (Ada 83) floating/fixed-point attributes
+                     declare
+                        T : constant Node_Id := Resolve_Subtype_Mark (S, Rec.C1);
+                     begin
+                        if Node_Valid (T)
+                          and then not Is_Floating_Point (T)
+                          and then not Is_Fixed_Point (T)
+                        then
+                           Sem_Error
+                             (S, Expr,
+                              "'" & Attr_Img & " prefix must be a floating-point or fixed-point subtype");
+                        end if;
+                     end;
+                  elsif Attr_Low = "mod" then
+                     declare
+                        T : constant Node_Id := Resolve_Subtype_Mark (S, Rec.C1);
+                     begin
+                        if Node_Valid (T) and then not Is_Modular_Integer (T) then
+                           Sem_Error (S, Expr, "'Mod prefix must be a modular subtype");
+                        end if;
+                     end;
+                  else
+                     Sem_Error (S, Expr, "unrecognized attribute '" & Attr_Img & "'");
+                  end if;
+               end;
             end;
 
          when others =>
@@ -9513,7 +9809,7 @@ package body A95_Sem.Exprs is
    end Commit_Attr_Ref;
 
    function Commit_Attr_Call
-     (S      : in out Sem_Context;
+     (S      : Sem_Context;
       Expr   : Node_Id;
       Chosen : Interp) return Node_Id
    is
@@ -9523,12 +9819,16 @@ package body A95_Sem.Exprs is
       AK        : constant Attribute_Kinds := Chosen.Attr_Kind;
       Sub_T     : constant Node_Id := Resolve_Subtype_Mark (S, Attr_Rec.C1);
       Num_A     : constant Natural := List_Length (Rec.L1);
-      Arg1      : constant Node_Id :=
-        (if Num_A >= 1 then Get_Node (List_Item (Rec.L1, 1)).C2 else Nil_Node_Id);
-      Arg2      : constant Node_Id :=
-        (if Num_A >= 2 then Get_Node (List_Item (Rec.L1, 2)).C2 else Nil_Node_Id);
+      Arg1      : Node_Id := Nil_Node_Id;
+      Arg2      : Node_Id := Nil_Node_Id;
       Res_T     : constant Node_Id := Chosen.Result_Type;
    begin
+      if Num_A >= 1 then
+         Arg1 := Get_Node (List_Item (Rec.L1, 1)).C2;
+      end if;
+      if Num_A >= 2 then
+         Arg2 := Get_Node (List_Item (Rec.L1, 2)).C2;
+      end if;
       case AK is
          when A_Pos_Attribute | An_Image_Attribute | A_Wide_Image_Attribute
             | A_Pred_Attribute | A_Succ_Attribute
@@ -9551,23 +9851,27 @@ package body A95_Sem.Exprs is
                -- RM 3.5.5(6): S'Val / S'Mod argument expected type is any integer type.
                Begin_Interp_Memo (Was_Active);
                Collect_Interps (S, Arg1, Raw_A);
-               for C of Raw_A loop
-                  if Node_Valid (C.Result_Type)
-                    and then (Is_Integer (C.Result_Type)
-                              or else Is_Universal_Int (S, C.Result_Type))
-                  then
-                     Ints_A.Append (C);
-                  end if;
+               for It_93 in 1 .. Natural (Interp_Vecs.Length (Raw_A)) loop
+                  declare
+                     C : constant Interp := Interp_Vecs.Element (Raw_A, It_93);
+                  begin
+                     if Node_Valid (C.Result_Type)
+                       and then (Is_Integer (C.Result_Type)
+                                 or else Is_Universal_Int (S, C.Result_Type))
+                     then
+                        Interp_Vecs.Append (Ints_A, C);
+                     end if;
+                  end;
                end loop;
-               if not Ints_A.Is_Empty then
+               if not Interp_Vecs.Is_Empty (Ints_A) then
                   Filter_And_Prefer_Interps (S, Arg1, Ints_A, Nil_Node_Id, False, Fin_A);
                   End_Interp_Memo (Was_Active);
-                  if Natural (Fin_A.Length) > 1 then
+                  if Natural (Interp_Vecs.Length (Fin_A)) > 1 then
                      Sem_Error (S, Arg1, "ambiguous expression: multiple valid interpretations");
                   end if;
-                  if not Fin_A.Is_Empty then
+                  if not Interp_Vecs.Is_Empty (Fin_A) then
                      T1 := Commit_Interp
-                       (S, Arg1, Fin_A.First_Element, Fin_A.First_Element.Result_Type);
+                       (S, Arg1, Interp_Vecs.First_Element (Fin_A), Interp_Vecs.First_Element (Fin_A).Result_Type);
                   end if;
                else
                   End_Interp_Memo (Was_Active);
@@ -9648,7 +9952,7 @@ package body A95_Sem.Exprs is
    -- =========================================================================
 
    function Commit_Interp
-     (S          : in out Sem_Context;
+     (S          : Sem_Context;
       Expr       : Node_Id;
       Chosen     : Interp;
       Expected_T : Node_Id;
@@ -9727,12 +10031,7 @@ package body A95_Sem.Exprs is
             if Node_Valid (Chosen.Decl_Node)
               and then not In_Non_Freezing_Context (S, Expr)
               and then Get_Node (Chosen.Decl_Node).Elem_Kind = A_Declaration
-              and then Get_Node (Chosen.Decl_Node).Decl_Kind in
-                  A_Variable_Declaration
-                | A_Constant_Declaration
-                | A_Deferred_Constant_Declaration
-                | A_Single_Task_Declaration
-                | A_Single_Protected_Declaration
+              and then (Get_Node (Chosen.Decl_Node).Decl_Kind = A_Variable_Declaration or else Get_Node (Chosen.Decl_Node).Decl_Kind = A_Constant_Declaration or else Get_Node (Chosen.Decl_Node).Decl_Kind = A_Deferred_Constant_Declaration or else Get_Node (Chosen.Decl_Node).Decl_Kind = A_Single_Task_Declaration or else Get_Node (Chosen.Decl_Node).Decl_Kind = A_Single_Protected_Declaration)
             then
                declare
                   Obj_R : Node_Rec := Get_Node (Chosen.Decl_Node);
@@ -9803,9 +10102,7 @@ package body A95_Sem.Exprs is
 
                   -- RM 4.6(6), 4.2(3-4), 4.3(3): Aggregates, string literals, and null
                   -- literals cannot be direct operands of a type conversion.
-                  if Eff_K in A_String_Literal | A_Null_Literal
-                    | A_Record_Aggregate | An_Extension_Aggregate
-                    | A_Positional_Array_Aggregate | A_Named_Array_Aggregate
+                  if (Eff_K = A_String_Literal or else Eff_K = A_Null_Literal or else Eff_K = A_Record_Aggregate or else Eff_K = An_Extension_Aggregate or else Eff_K = A_Positional_Array_Aggregate or else Eff_K = A_Named_Array_Aggregate)
                   then
                      Sem_Error
                        (S, Arg_Expr,
@@ -9813,24 +10110,28 @@ package body A95_Sem.Exprs is
                   else
                      Begin_Interp_Memo (Was_Active);
                      Collect_Interps (S, Arg_Expr, AC);
-                     for AI of AC loop
-                        if AI.Kind /= IK_Aggregate
-                          and then Node_Valid (AI.Result_Type)
-                          and then Is_Convertible (S, AI.Result_Type, Target_T)
-                        then
-                           Conv.Append (AI);
-                        end if;
+                     for It_94 in 1 .. Natural (Interp_Vecs.Length (AC)) loop
+                        declare
+                           AI : constant Interp := Interp_Vecs.Element (AC, It_94);
+                        begin
+                           if AI.Kind /= IK_Aggregate
+                             and then Node_Valid (AI.Result_Type)
+                             and then Is_Convertible (S, AI.Result_Type, Target_T)
+                           then
+                              Interp_Vecs.Append (Conv, AI);
+                           end if;
+                        end;
                      end loop;
 
                      Filter_And_Prefer_Interps
                        (S, Arg_Expr, Conv, Nil_Node_Id, False, Filtered_Conv);
                      End_Interp_Memo (Was_Active);
 
-                     if Natural (Filtered_Conv.Length) = 1 then
-                        Src_T := Commit_Interp (S, Arg_Expr, Filtered_Conv.First_Element, Target_T);
-                     elsif Natural (Filtered_Conv.Length) > 1 then
+                     if Natural (Interp_Vecs.Length (Filtered_Conv)) = 1 then
+                        Src_T := Commit_Interp (S, Arg_Expr, Interp_Vecs.First_Element (Filtered_Conv), Target_T);
+                     elsif Natural (Interp_Vecs.Length (Filtered_Conv)) > 1 then
                         Sem_Error (S, Arg_Expr, "ambiguous operand in type conversion");
-                        Src_T := Commit_Interp (S, Arg_Expr, Filtered_Conv.First_Element, Target_T);
+                        Src_T := Commit_Interp (S, Arg_Expr, Interp_Vecs.First_Element (Filtered_Conv), Target_T);
                      else
                         Src_T := Resolve_Expr (S, Arg_Expr, Nil_Node_Id);
                      end if;
@@ -9853,12 +10154,11 @@ package body A95_Sem.Exprs is
                         In_Inst_Body : Boolean := S.In_Generic_Body;
                      begin
                         if not In_Inst_Body and then Get_Node (Expr).Is_Part_Of_Instance then
-                           for SI in reverse S.Scopes.First_Index .. S.Scopes.Last_Index loop
+                           for SI in reverse Scope_Vecs.First_Index (S.Scopes) .. Scope_Vecs.Last_Index (S.Scopes) loop
                               declare
-                                 Sc : constant Scope_Rec := S.Scopes.Element (SI);
+                                 Sc : constant Scope_Rec := Scope_Vecs.Element (S.Scopes, SI);
                               begin
-                                 if Sc.Kind in SK_Package_Body | SK_Subprogram | SK_Task
-                                   | SK_Protected | SK_Entry
+                                 if (Sc.Kind = SK_Package_Body or else Sc.Kind = SK_Subprogram or else Sc.Kind = SK_Task or else Sc.Kind = SK_Protected or else Sc.Kind = SK_Entry)
                                    and then Node_Valid (Sc.Owner_Node)
                                    and then Get_Node (Sc.Owner_Node).Is_Part_Of_Instance
                                  then
@@ -9952,7 +10252,7 @@ package body A95_Sem.Exprs is
                            Idx_T : constant Node_Id := Array_Index_Type (AT_Id, D);
                         begin
                            Resolve_Expr (S, Idx_E, Idx_T);
-                           Idx_Vec.Append (Idx_E);
+                           Node_Vecs.Append (Idx_Vec, Idx_E);
                         end;
                      end loop;
 
@@ -10031,42 +10331,46 @@ package body A95_Sem.Exprs is
                      end if;
 
                      Collect_Call_Target_Funcs (S, Rec.C1, Op_Defs);
-                     if Op_Defs.Is_Empty and then Node_Valid (S.Std.Std_Pkg) then
+                     if Node_Vecs.Is_Empty (Op_Defs) and then Node_Valid (S.Std.Std_Pkg) then
                         Op_Defs := Lookup_Selected (S, S.Std.Std_Pkg, Lower_Name (Rec.C1));
                      end if;
 
-                     for Def of Op_Defs loop
+                     for It_95 in 1 .. Natural (Node_Vecs.Length (Op_Defs)) loop
                         declare
-                           Decl    : constant Node_Id := Decl_Of_Def_Name (Def);
-                           Formals : Formal_Vecs.Vector;
+                           Def : constant Node_Id := Node_Vecs.Element (Op_Defs, It_95);
                         begin
-                           if Node_Valid (Decl) and then Get_Node (Decl).Is_Predefined then
-                              Flatten_Formals (S, Subp_Params (Decl), Formals);
-                              if Natural (Formals.Length) = Num_A then
-                                 declare
-                                    P1 : constant Node_Id :=
-                                      (if Num_A >= 1
-                                       then Base_Type_Decl (Formals.Element (1).Param_Type)
-                                       else Nil_Node_Id);
-                                    P2 : constant Node_Id :=
-                                      (if Num_A >= 2
-                                       then Base_Type_Decl (Formals.Element (2).Param_Type)
-                                       else Nil_Node_Id);
-                                 begin
-                                    if P1 = Want_A1 and then (Num_A < 2 or else P2 = Want_A2) then
-                                       Best_D := Def;
-                                       exit;
-                                    elsif not Node_Valid (Fallback_D)
-                                      and then ((Is_Universal_Int (S, Chosen.Op_Arg1_Type)
-                                                 and then P1 = S.Std.Integer_Decl)
-                                                or else (Is_Universal_Real (S, Chosen.Op_Arg1_Type)
-                                                         and then P1 = S.Std.Float_Decl))
-                                    then
-                                       Fallback_D := Def;
-                                    end if;
-                                 end;
+                           declare
+                              Decl    : constant Node_Id := Decl_Of_Def_Name (Def);
+                              Formals : Formal_Vecs.Vector;
+                           begin
+                              if Node_Valid (Decl) and then Get_Node (Decl).Is_Predefined then
+                                 Flatten_Formals (S, Subp_Params (Decl), Formals);
+                                 if Natural (Formal_Vecs.Length (Formals)) = Num_A then
+                                    declare
+                                       P1 : Node_Id := Nil_Node_Id;
+                                       P2 : Node_Id := Nil_Node_Id;
+                                    begin
+                                       if Num_A >= 1 then
+                                          P1 := Base_Type_Decl (Formal_Vecs.Element (Formals, 1).Param_Type);
+                                       end if;
+                                       if Num_A >= 2 then
+                                          P2 := Base_Type_Decl (Formal_Vecs.Element (Formals, 2).Param_Type);
+                                       end if;
+                                       if P1 = Want_A1 and then (Num_A < 2 or else P2 = Want_A2) then
+                                          Best_D := Def;
+                                          exit;
+                                       elsif not Node_Valid (Fallback_D)
+                                         and then ((Is_Universal_Int (S, Chosen.Op_Arg1_Type)
+                                                    and then P1 = S.Std.Integer_Decl)
+                                                   or else (Is_Universal_Real (S, Chosen.Op_Arg1_Type)
+                                                            and then P1 = S.Std.Float_Decl))
+                                       then
+                                          Fallback_D := Def;
+                                       end if;
+                                    end;
+                                 end if;
                               end if;
-                           end if;
+                           end;
                         end;
                      end loop;
 
@@ -10204,47 +10508,63 @@ package body A95_Sem.Exprs is
                         begin
                            Begin_Interp_Memo (Was_Active);
                            Collect_Interps (S, Rec.C1, XC);
-                           if Natural (XC.Length) > 1 then
+                           if Natural (Interp_Vecs.Length (XC)) > 1 then
                               Collect_Interps (S, RR.C1, LC);
                               Collect_Interps (S, RR.C2, RC);
-                              for XI of XC loop
+                              for It_96 in 1 .. Natural (Interp_Vecs.Length (XC)) loop
                                  declare
-                                    XT   : constant Node_Id := XI.Result_Type;
-                                    L_Ok : Boolean := False;
-                                    R_Ok : Boolean := False;
-                                    Dup  : Boolean := False;
+                                    XI : constant Interp := Interp_Vecs.Element (XC, It_96);
                                  begin
-                                    if Node_Valid (XT) and then Is_Scalar (XT) then
-                                       for LI of LC loop
-                                          if Interp_Matches_Expected (S, RR.C1, LI, XT, False) then
-                                             L_Ok := True;
-                                             exit;
-                                          end if;
-                                       end loop;
-                                       if L_Ok then
-                                          for RI of RC loop
-                                             if Interp_Matches_Expected (S, RR.C2, RI, XT, False) then
-                                                R_Ok := True;
-                                                exit;
-                                             end if;
+                                    declare
+                                       XT   : constant Node_Id := XI.Result_Type;
+                                       L_Ok : Boolean := False;
+                                       R_Ok : Boolean := False;
+                                       Dup  : Boolean := False;
+                                    begin
+                                       if Node_Valid (XT) and then Is_Scalar (XT) then
+                                          for It_97 in 1 .. Natural (Interp_Vecs.Length (LC)) loop
+                                             declare
+                                                LI : constant Interp := Interp_Vecs.Element (LC, It_97);
+                                             begin
+                                                if Interp_Matches_Expected (S, RR.C1, LI, XT, False) then
+                                                   L_Ok := True;
+                                                   exit;
+                                                end if;
+                                             end;
                                           end loop;
-                                       end if;
-                                       if L_Ok and then R_Ok then
-                                          for CT of Common loop
-                                             if Same_Type_Decl (CT, XT) then
-                                                Dup := True;
-                                                exit;
+                                          if L_Ok then
+                                             for It_98 in 1 .. Natural (Interp_Vecs.Length (RC)) loop
+                                                declare
+                                                   RI : constant Interp := Interp_Vecs.Element (RC, It_98);
+                                                begin
+                                                   if Interp_Matches_Expected (S, RR.C2, RI, XT, False) then
+                                                      R_Ok := True;
+                                                      exit;
+                                                   end if;
+                                                end;
+                                             end loop;
+                                          end if;
+                                          if L_Ok and then R_Ok then
+                                             for It_99 in 1 .. Natural (Node_Vecs.Length (Common)) loop
+                                                declare
+                                                   CT : constant Node_Id := Node_Vecs.Element (Common, It_99);
+                                                begin
+                                                   if Same_Type_Decl (CT, XT) then
+                                                      Dup := True;
+                                                      exit;
+                                                   end if;
+                                                end;
+                                             end loop;
+                                             if not Dup then
+                                                Node_Vecs.Append (Common, Base_Type_Decl (XT));
                                              end if;
-                                          end loop;
-                                          if not Dup then
-                                             Common.Append (Base_Type_Decl (XT));
                                           end if;
                                        end if;
-                                    end if;
+                                    end;
                                  end;
                               end loop;
-                              if Natural (Common.Length) = 1 then
-                                 Hint_T := Common.First_Element;
+                              if Natural (Node_Vecs.Length (Common)) = 1 then
+                                 Hint_T := Node_Vecs.First_Element (Common);
                               end if;
                            end if;
                            End_Interp_Memo (Was_Active);
@@ -10262,35 +10582,47 @@ package body A95_Sem.Exprs is
                         begin
                            Begin_Interp_Memo (Was_Active);
                            Collect_Interps (S, Attr_N, RC);
-                           if Natural (RC.Length) = 1 then
-                              Hint_T := RC.First_Element.Result_Type;
-                           elsif not RC.Is_Empty then
+                           if Natural (Interp_Vecs.Length (RC)) = 1 then
+                              Hint_T := Interp_Vecs.First_Element (RC).Result_Type;
+                           elsif not Interp_Vecs.Is_Empty (RC) then
                               Collect_Interps (S, Rec.C1, XC);
-                              for RI of RC loop
+                              for It_100 in 1 .. Natural (Interp_Vecs.Length (RC)) loop
                                  declare
-                                    RT  : constant Node_Id := RI.Result_Type;
-                                    Dup : Boolean := False;
+                                    RI : constant Interp := Interp_Vecs.Element (RC, It_100);
                                  begin
-                                    if Node_Valid (RT) and then Is_Scalar (RT) then
-                                       for XI of XC loop
-                                          if Interp_Matches_Expected (S, Rec.C1, XI, RT, False) then
-                                             for CT of Common loop
-                                                if Same_Type_Decl (CT, RT) then
-                                                   Dup := True;
+                                    declare
+                                       RT  : constant Node_Id := RI.Result_Type;
+                                       Dup : Boolean := False;
+                                    begin
+                                       if Node_Valid (RT) and then Is_Scalar (RT) then
+                                          for It_101 in 1 .. Natural (Interp_Vecs.Length (XC)) loop
+                                             declare
+                                                XI : constant Interp := Interp_Vecs.Element (XC, It_101);
+                                             begin
+                                                if Interp_Matches_Expected (S, Rec.C1, XI, RT, False) then
+                                                   for It_102 in 1 .. Natural (Node_Vecs.Length (Common)) loop
+                                                      declare
+                                                         CT : constant Node_Id := Node_Vecs.Element (Common, It_102);
+                                                      begin
+                                                         if Same_Type_Decl (CT, RT) then
+                                                            Dup := True;
+                                                            exit;
+                                                         end if;
+                                                      end;
+                                                   end loop;
+                                                   if not Dup then
+                                                      Node_Vecs.Append (Common, Base_Type_Decl (RT));
+                                                   end if;
                                                    exit;
                                                 end if;
-                                             end loop;
-                                             if not Dup then
-                                                Common.Append (Base_Type_Decl (RT));
-                                             end if;
-                                             exit;
-                                          end if;
-                                       end loop;
-                                    end if;
+                                             end;
+                                          end loop;
+                                       end if;
+                                    end;
                                  end;
                               end loop;
-                              if Natural (Common.Length) = 1 then
-                                 Hint_T := Common.First_Element;
+                              if Natural (Node_Vecs.Length (Common)) = 1 then
+                                 Hint_T := Node_Vecs.First_Element (Common);
                               end if;
                            end if;
                            End_Interp_Memo (Was_Active);
@@ -10311,14 +10643,13 @@ package body A95_Sem.Exprs is
                when An_In_Type_Membership_Test | A_Not_In_Type_Membership_Test =>
                   declare
                      Target_T : constant Node_Id := Resolve_Subtype_Mark (S, Rec.C2);
-                     X_T      : constant Node_Id :=
-                       Resolve_Expr
-                         (S, Rec.C1,
-                          (if Node_Valid (Target_T) and then Is_Tagged (Target_T)
-                           then Nil_Node_Id
-                           else Target_T),
-                          Any_Class => True);
+                     Exp_C1   : Node_Id := Target_T;
+                     X_T      : Node_Id := Nil_Node_Id;
                   begin
+                     if Node_Valid (Target_T) and then Is_Tagged (Target_T) then
+                        Exp_C1 := Nil_Node_Id;
+                     end if;
+                     X_T := Resolve_Expr (S, Rec.C1, Exp_C1, Any_Class => True);
                      if Node_Valid (X_T) and then Node_Valid (Target_T) then
                         if Is_Tagged (X_T) and then Is_Tagged (Target_T) then
                            -- RM 4.5.2(2), 3.4.1(9): operand type must cover or be covered by tested type
@@ -10398,9 +10729,11 @@ package body A95_Sem.Exprs is
                         for DI in 1 .. List_Length (DC_List) loop
                            declare
                               Assoc : constant Node_Id := List_Item (DC_List, DI);
-                              Val   : constant Node_Id :=
-                                (if Node_Valid (Assoc) then Get_Node (Assoc).C2 else Nil_Node_Id);
+                              Val   : Node_Id := Nil_Node_Id;
                            begin
+                              if Node_Valid (Assoc) then
+                                 Val := Get_Node (Assoc).C2;
+                              end if;
                               if Node_Valid (Val)
                                 and then Get_Node (Val).Elem_Kind = An_Expression
                                 and then Get_Node (Val).Expr_Kind = An_Attribute_Reference
@@ -10527,11 +10860,11 @@ package body A95_Sem.Exprs is
                In_Inst_Body : Boolean := False;
             begin
                if Get_Node (Expr).Is_Part_Of_Instance then
-                  for Sc_Idx in reverse 1 .. Natural (S.Scopes.Length) loop
+                  for Sc_Idx in reverse 1 .. Natural (Scope_Vecs.Length (S.Scopes)) loop
                      declare
-                        Sc : constant Scope_Rec := S.Scopes.Element (Sc_Idx);
+                        Sc : constant Scope_Rec := Scope_Vecs.Element (S.Scopes, Sc_Idx);
                      begin
-                        if Sc.Kind in SK_Package_Body | SK_Subprogram
+                        if (Sc.Kind = SK_Package_Body or else Sc.Kind = SK_Subprogram)
                           and then Node_Valid (Sc.Owner_Node)
                           and then Get_Node (Sc.Owner_Node).Is_Part_Of_Instance
                         then
@@ -10670,11 +11003,13 @@ package body A95_Sem.Exprs is
                                        Read_Range_Node (LHSR.C2);
                                     else
                                        declare
-                                          LDecl : constant Node_Id :=
-                                            (if Node_Valid (LHSR.Sem_Decl) then LHSR.Sem_Decl
-                                             elsif Node_Valid (LHSR.Sem_Def) then Decl_Of_Def_Name (LHSR.Sem_Def)
-                                             else Nil_Node_Id);
+                                          LDecl : Node_Id := Nil_Node_Id;
                                        begin
+                                          if Node_Valid (LHSR.Sem_Decl) then
+                                             LDecl := LHSR.Sem_Decl;
+                                          elsif Node_Valid (LHSR.Sem_Def) then
+                                             LDecl := Decl_Of_Def_Name (LHSR.Sem_Def);
+                                          end if;
                                           if Node_Valid (LDecl)
                                             and then Node_Valid (Get_Node (LDecl).C1)
                                           then
@@ -10716,9 +11051,11 @@ package body A95_Sem.Exprs is
                                  else
                                     declare
                                        BT : constant Node_Id := Full_Type_Decl (Base_Type_Decl (Expected_T));
-                                       AD : constant Node_Id :=
-                                         (if Node_Valid (BT) then Get_Node (BT).C2 else Nil_Node_Id);
+                                       AD : Node_Id := Nil_Node_Id;
                                     begin
+                                       if Node_Valid (BT) then
+                                          AD := Get_Node (BT).C2;
+                                       end if;
                                        if Node_Valid (AD)
                                          and then Get_Node (AD).Elem_Kind = A_Definition
                                          and then Get_Node (AD).Def_Kind = A_Type_Definition
@@ -10877,9 +11214,12 @@ package body A95_Sem.Exprs is
             end if;
             declare
                CR  : constant Node_Rec := Get_Node (Cur);
-               FR  : constant Node_Rec := (if Node_Valid (FT) then Get_Node (FT) else CR);
+               FR  : Node_Rec := CR;
                Nxt : Node_Id := Nil_Node_Id;
             begin
+               if Node_Valid (FT) then
+                  FR := Get_Node (FT);
+               end if;
                if CR.Elem_Kind = A_Declaration
                  and then CR.Decl_Kind = A_Subtype_Declaration
                  and then Node_Valid (CR.Sem_Type)
@@ -10956,27 +11296,40 @@ package body A95_Sem.Exprs is
       AK      : Attribute_Kinds;
       Is_Base : Boolean := False) return Static_Val
    is
-      None_Val : constant Static_Val := (Kind => SV_None, others => <>);
-      Eff_T    : constant Node_Id :=
-        (if Is_Base and then Node_Valid (Sub_T)
-            and then Node_Valid (Full_Type_Decl (Root_Type_Decl (Sub_T)))
-         then Full_Type_Decl (Root_Type_Decl (Sub_T))
-         else Sub_T);
+      None_Val : constant Static_Val := Make_SV_None;
+      Eff_T    : Node_Id := Sub_T;
       SI       : Sem_Info_Rec;
       Is_F32   : Boolean;
       M        : Natural;
       Emin     : Integer;
       Emax     : Natural;
    begin
+      if Is_Base and then Node_Valid (Sub_T)
+        and then Node_Valid (Full_Type_Decl (Root_Type_Decl (Sub_T)))
+      then
+         Eff_T := Full_Type_Decl (Root_Type_Decl (Sub_T));
+      end if;
       if not Node_Valid (Sub_T) or else Is_Formal_Or_Formal_Derived (Sub_T) then
          return None_Val;
       end if;
 
       SI     := Find_Real_Sem_Info (S, Eff_T);
       Is_F32 := Is_Floating_Point (Eff_T) and then Is_Float_32 (S, Eff_T);
-      M      := (if Is_F32 then 24 else 53);
-      Emin   := (if Is_F32 then -125 else -1021);
-      Emax   := (if Is_F32 then 128 else 1024);
+      if Is_F32 then
+         M := 24;
+      else
+         M := 53;
+      end if;
+      if Is_F32 then
+         Emin := -125;
+      else
+         Emin := -1021;
+      end if;
+      if Is_F32 then
+         Emax := 128;
+      else
+         Emax := 1024;
+      end if;
 
       case AK is
          when A_Machine_Radix_Attribute =>
@@ -11027,7 +11380,11 @@ package body A95_Sem.Exprs is
             if SI.Digits_Val > 0 then
                return Make_SV_Int (Integer_64 (SI.Digits_Val));
             elsif Is_Floating_Point (Eff_T) then
-               return Make_SV_Int (if Is_F32 then 6 else 15);
+               if Is_F32 then
+                  return Make_SV_Int (Integer_64 (6));
+               else
+                  return Make_SV_Int (Integer_64 (15));
+               end if;
             end if;
 
          when A_Delta_Attribute =>
@@ -11076,11 +11433,14 @@ package body A95_Sem.Exprs is
                         declare
                            ALo : constant Univ_Real := abs BI.Static_Lo.Real_Val;
                            AHi : constant Univ_Real := abs BI.Static_Hi.Real_Val;
-                           Mag : constant Univ_Real := (if ALo >= AHi then ALo else AHi);
+                           Mag : Univ_Real := AHi;
                            Ten : constant Univ_Real := From_Big_Int (From_I64 (10));
                            Thr : Univ_Real := Ten;
                            F   : Integer_64 := 2;
                         begin
+                           if ALo >= AHi then
+                              Mag := ALo;
+                           end if;
                            while F < 30 and then Mag >= Thr loop
                               F   := F + 1;
                               Thr := Thr * Ten;
@@ -11120,11 +11480,11 @@ package body A95_Sem.Exprs is
    -- real attributes ('Mantissa, 'Emax, 'Epsilon, 'Small, 'Large, 'Safe_Emax, 'Safe_Large,
    -- 'Safe_Small), consistent with codegen parameters.
    function Eval_Obsolescent_Real_Attr
-     (S        : in out Sem_Context;
+     (S        : Sem_Context;
       Sub_T    : Node_Id;
       Attr_Low : String) return Static_Val
    is
-      None_Val : constant Static_Val := (Kind => SV_None, others => <>);
+      None_Val : constant Static_Val := Make_SV_None;
       BT       : Node_Id;
       FT       : Node_Id;
    begin
@@ -11137,10 +11497,15 @@ package body A95_Sem.Exprs is
       if Is_Floating_Point (Sub_T) then
          declare
             Is_F32 : constant Boolean := Is_Float_32 (S, Sub_T);
-            M      : constant Natural := (if Is_F32 then 24 else 53);
-            Emax   : constant Natural := (if Is_F32 then 128 else 1024);
-            S_Exp  : constant Natural := (if Is_F32 then 126 else 1022);
+            M      : Natural := 53;
+            Emax   : Natural := 1024;
+            S_Exp  : Natural := 1022;
          begin
+            if Is_F32 then
+               M     := 24;
+               Emax  := 128;
+               S_Exp := 126;
+            end if;
             if Attr_Low = "mantissa" then
                return Make_SV_Int (Integer_64 (M));
             elsif Attr_Low = "emax" or else Attr_Low = "safe_emax" then
@@ -11158,22 +11523,34 @@ package body A95_Sem.Exprs is
 
       elsif Is_Fixed_Point (Sub_T) then
          declare
-            Sub_Info     : Sem_Info_Rec :=
-              (if Has_Sem (Sub_T) then Get_Sem (S, Sub_T) else (others => <>));
-            FT_Info      : constant Sem_Info_Rec :=
-              (if Has_Sem (FT) then Get_Sem (S, FT) else (others => <>));
-            Has_Base_Sm  : constant Boolean := FT_Info.Has_Small or else FT_Info.Has_Delta;
-            Base_Small_V : constant Univ_Real :=
-              (if FT_Info.Has_Small then FT_Info.Small_Val
-               elsif FT_Info.Has_Delta then FT_Info.Delta_Val
-               else Real_Zero);
-            Has_Sub_Sm   : constant Boolean :=
-              Sub_Info.Has_Small or else Sub_Info.Has_Delta or else Has_Base_Sm;
-            Sub_Small_V  : constant Univ_Real :=
-              (if Sub_Info.Has_Small then Sub_Info.Small_Val
-               elsif Sub_Info.Has_Delta then Sub_Info.Delta_Val
-               else Base_Small_V);
+            Sub_Info     : Sem_Info_Rec;
+            FT_Info      : Sem_Info_Rec;
+            Has_Base_Sm  : Boolean := False;
+            Base_Small_V : Univ_Real := Real_Zero;
+            Has_Sub_Sm   : Boolean := False;
+            Sub_Small_V  : Univ_Real := Real_Zero;
          begin
+            if Has_Sem (Sub_T) then
+               Sub_Info := Get_Sem (S, Sub_T);
+            end if;
+            if Has_Sem (FT) then
+               FT_Info := Get_Sem (S, FT);
+            end if;
+            Has_Base_Sm := FT_Info.Has_Small or else FT_Info.Has_Delta;
+            if FT_Info.Has_Small then
+               Base_Small_V := FT_Info.Small_Val;
+            elsif FT_Info.Has_Delta then
+               Base_Small_V := FT_Info.Delta_Val;
+            end if;
+            Has_Sub_Sm :=
+              Sub_Info.Has_Small or else Sub_Info.Has_Delta or else Has_Base_Sm;
+            if Sub_Info.Has_Small then
+               Sub_Small_V := Sub_Info.Small_Val;
+            elsif Sub_Info.Has_Delta then
+               Sub_Small_V := Sub_Info.Delta_Val;
+            else
+               Sub_Small_V := Base_Small_V;
+            end if;
             if Attr_Low = "small" and then Has_Sub_Sm then
                return Make_SV_Real (Sub_Small_V);
             elsif Attr_Low = "safe_small" and then Has_Base_Sm then
@@ -11200,11 +11577,11 @@ package body A95_Sem.Exprs is
                   end if;
                end if;
                declare
-                  B_Info : constant Sem_Info_Rec :=
-                    (if Sub_Info.Has_Static_Lo and then Sub_Info.Has_Static_Hi
-                     then Sub_Info
-                     else FT_Info);
+                  B_Info : Sem_Info_Rec := FT_Info;
                begin
+                  if Sub_Info.Has_Static_Lo and then Sub_Info.Has_Static_Hi then
+                     B_Info := Sub_Info;
+                  end if;
                   if B_Info.Has_Static_Lo and then B_Info.Has_Static_Hi
                     and then B_Info.Static_Lo.Kind = SV_Real
                     and then B_Info.Static_Hi.Kind = SV_Real
@@ -11212,11 +11589,13 @@ package body A95_Sem.Exprs is
                      declare
                         Abs_Lo : constant Univ_Real := abs B_Info.Static_Lo.Real_Val;
                         Abs_Hi : constant Univ_Real := abs B_Info.Static_Hi.Real_Val;
-                        Max_B  : constant Univ_Real :=
-                          (if Abs_Lo >= Abs_Hi then Abs_Lo else Abs_Hi);
+                        Max_B  : Univ_Real := Abs_Hi;
                         M      : Natural := 63;
                         Large  : Univ_Real := Real_Zero;
                      begin
+                        if Abs_Lo >= Abs_Hi then
+                           Max_B := Abs_Lo;
+                        end if;
                         for K in 1 .. 63 loop
                            Large := From_Big_Int ((From_I64 (2) ** K) - One) * Sub_Small_V;
                            if Large >= Max_B then
@@ -11242,7 +11621,7 @@ package body A95_Sem.Exprs is
    -- Fetch static [Lo .. Hi] bounds for dimension D of an array subtype or object prefix.
    -- Shared by Eval_Static_Inner ('First/'Last/'Length) and Resolve_Range ('Range).
    procedure Fetch_Array_Dim_Bounds
-     (S        : in out Sem_Context;
+     (S        : Sem_Context;
       Prefix_N : Node_Id;
       Arr_Sub  : Node_Id;
       D        : Positive;
@@ -11252,7 +11631,7 @@ package body A95_Sem.Exprs is
       Has_Hi   : out Boolean;
       Hi_Val   : out Static_Val)
    is
-      None_Val : constant Static_Val := (Kind => SV_None, others => <>);
+      None_Val : constant Static_Val := Make_SV_None;
 
       procedure Read_From_Range_Node (RN : Node_Id) is
       begin
@@ -11283,11 +11662,13 @@ package body A95_Sem.Exprs is
       if not Node_Valid (Arr_T) and then Node_Valid (Prefix_N) then
          declare
             PR   : constant Node_Rec := Get_Node (Prefix_N);
-            Decl : constant Node_Id  :=
-              (if Node_Valid (PR.Sem_Decl) then PR.Sem_Decl
-               elsif Node_Valid (PR.Sem_Def) then Decl_Of_Def_Name (PR.Sem_Def)
-               else Nil_Node_Id);
+            Decl : Node_Id := Nil_Node_Id;
          begin
+            if Node_Valid (PR.Sem_Decl) then
+               Decl := PR.Sem_Decl;
+            elsif Node_Valid (PR.Sem_Def) then
+               Decl := Decl_Of_Def_Name (PR.Sem_Def);
+            end if;
             -- RM 4.1.4(10): Prefix of an access-to-array object must be implicitly
             -- dereferenced at runtime (raising Constraint_Error if null); never fold!
             if Node_Valid (PR.Sem_Type) and then Is_Access_To_Object (PR.Sem_Type) then
@@ -11442,13 +11823,13 @@ package body A95_Sem.Exprs is
    -- Compute the unconstrained base range [Lo_Out .. Hi_Out] of a signed integer type
    -- matching A95_CG_State.Choose_Signed_Scalar / Emit_Unconstrained_Base_Bounds 100%.
    procedure Signed_Int_Base_Bounds
-     (S      : in out Sem_Context;
+     (S      : Sem_Context;
       Sub_T  : Node_Id;
       Lo_Out : out Big_Int;
       Hi_Out : out Big_Int)
    is
       RT      : constant Node_Id := Full_Type_Decl (Root_Type_Decl (Sub_T));
-      Check_T : constant Node_Id := (if Node_Valid (RT) then RT else Full_Type_Decl (Sub_T));
+      Check_T : Node_Id := RT;
       Sz      : Integer_64 := 0;
       Has_B   : Boolean := False;
       R_Lo    : Integer_64 := -2_147_483_648;
@@ -11456,6 +11837,9 @@ package body A95_Sem.Exprs is
       Bits    : Natural := 32;
       Is_Uns  : Boolean := False;
    begin
+      if not Node_Valid (Check_T) then
+         Check_T := Full_Type_Decl (Sub_T);
+      end if;
       if Node_Valid (Check_T) then
          if not Has_Sem (Check_T) or else not Get_Sem (S, Check_T).Has_Static_Lo then
             Compute_Static_Bounds (S, Check_T);
@@ -11571,11 +11955,13 @@ package body A95_Sem.Exprs is
 
             when An_Identifier | A_Selected_Component =>
                declare
-                  Decl : constant Node_Id :=
-                    (if Node_Valid (R.Sem_Decl) then R.Sem_Decl
-                     elsif Node_Valid (R.Sem_Def) then Decl_Of_Def_Name (R.Sem_Def)
-                     else Nil_Node_Id);
+                  Decl : Node_Id := Nil_Node_Id;
                begin
+                  if Node_Valid (R.Sem_Decl) then
+                     Decl := R.Sem_Decl;
+                  elsif Node_Valid (R.Sem_Def) then
+                     Decl := Decl_Of_Def_Name (R.Sem_Def);
+                  end if;
                   if not Node_Valid (Decl) then
                      return False;
                   end if;
@@ -11722,18 +12108,7 @@ package body A95_Sem.Exprs is
                         if not Node_Valid (Sub_T)
                           or else not Is_Static_Subtype_In_View (S, Sub_T)
                           or else (not Is_Mod
-                                   and then PR.Attr_Kind not in
-                                     A_Pos_Attribute | A_Val_Attribute
-                                     | A_Succ_Attribute | A_Pred_Attribute
-                                     | A_Min_Attribute | A_Max_Attribute
-                                     | A_Floor_Attribute | A_Ceiling_Attribute
-                                     | A_Rounding_Attribute | A_Truncation_Attribute
-                                     | An_Unbiased_Rounding_Attribute
-                                     | A_Machine_Attribute | A_Model_Attribute
-                                     | A_Remainder_Attribute | An_Adjacent_Attribute
-                                     | A_Copy_Sign_Attribute | A_Leading_Part_Attribute
-                                     | A_Scaling_Attribute | A_Compose_Attribute
-                                     | An_Exponent_Attribute | A_Fraction_Attribute)
+                                   and then (PR.Attr_Kind /= A_Pos_Attribute and then PR.Attr_Kind /= A_Val_Attribute and then PR.Attr_Kind /= A_Succ_Attribute and then PR.Attr_Kind /= A_Pred_Attribute and then PR.Attr_Kind /= A_Min_Attribute and then PR.Attr_Kind /= A_Max_Attribute and then PR.Attr_Kind /= A_Floor_Attribute and then PR.Attr_Kind /= A_Ceiling_Attribute and then PR.Attr_Kind /= A_Rounding_Attribute and then PR.Attr_Kind /= A_Truncation_Attribute and then PR.Attr_Kind /= An_Unbiased_Rounding_Attribute and then PR.Attr_Kind /= A_Machine_Attribute and then PR.Attr_Kind /= A_Model_Attribute and then PR.Attr_Kind /= A_Remainder_Attribute and then PR.Attr_Kind /= An_Adjacent_Attribute and then PR.Attr_Kind /= A_Copy_Sign_Attribute and then PR.Attr_Kind /= A_Leading_Part_Attribute and then PR.Attr_Kind /= A_Scaling_Attribute and then PR.Attr_Kind /= A_Compose_Attribute and then PR.Attr_Kind /= An_Exponent_Attribute and then PR.Attr_Kind /= A_Fraction_Attribute))
                         then
                            return False;
                         end if;
@@ -11772,11 +12147,11 @@ package body A95_Sem.Exprs is
    end Is_Static_Expr_Form;
 
    function Eval_Static_Inner
-     (S     : in out Sem_Context;
+     (S     : Sem_Context;
       Expr  : Node_Id;
       Depth : Natural) return A95_Univ.Static_Val
    is
-      None_Val : constant Static_Val := (Kind => SV_None, others => <>);
+      None_Val : constant Static_Val := Make_SV_None;
       Val      : Static_Val := None_Val;
    begin
       if not Node_Valid (Expr) or else Depth > 64 then
@@ -11837,15 +12212,17 @@ package body A95_Sem.Exprs is
                end if;
 
             when A_Null_Literal =>
-               Val := (Kind => SV_Null, others => <>);
+               Val := Make_SV_Null;
 
             when An_Identifier | An_Enumeration_Literal | A_Selected_Component =>
                declare
-                  Decl : constant Node_Id :=
-                    (if Node_Valid (R.Sem_Decl) then R.Sem_Decl
-                     elsif Node_Valid (R.Sem_Def) then Decl_Of_Def_Name (R.Sem_Def)
-                     else Nil_Node_Id);
+                  Decl : Node_Id := Nil_Node_Id;
                begin
+                  if Node_Valid (R.Sem_Decl) then
+                     Decl := R.Sem_Decl;
+                  elsif Node_Valid (R.Sem_Def) then
+                     Decl := Decl_Of_Def_Name (R.Sem_Def);
+                  end if;
                   if Node_Valid (Decl) then
                      declare
                         DR : constant Node_Rec := Get_Node (Decl);
@@ -11908,12 +12285,13 @@ package body A95_Sem.Exprs is
                               -- RM 4.9(5), 7.4: A completed deferred constant whose full view
                               -- is visible and has a static subtype and static expression is static.
                               declare
-                                 Full_C : constant Node_Id :=
-                                   (if Node_Valid (R.Sem_Def)
-                                      and then Node_Valid (Get_Node (R.Sem_Def).Sem_Body)
-                                    then Get_Node (R.Sem_Def).Sem_Body
-                                    else DR.Sem_Body);
+                                 Full_C : Node_Id := DR.Sem_Body;
                               begin
+                                 if Node_Valid (R.Sem_Def)
+                                   and then Node_Valid (Get_Node (R.Sem_Def).Sem_Body)
+                                 then
+                                    Full_C := Get_Node (R.Sem_Def).Sem_Body;
+                                 end if;
                                  if Node_Valid (Full_C)
                                    and then not Is_Opaque_Private_In_View (S, DR.Sem_Type)
                                    and then Has_Static_Constant_Subtype (S, Full_C)
@@ -12036,7 +12414,11 @@ package body A95_Sem.Exprs is
                            RV : constant Static_Val := Eval_Static_Inner (S, R.C2, Depth + 1);
                         begin
                            if RV.Kind = SV_Enum then
-                              Val := Make_SV_Enum (if RV.Enum_Pos /= 0 then 1 else 0);
+                              if RV.Enum_Pos /= 0 then
+                                 Val := Make_SV_Enum (1);
+                              else
+                                 Val := Make_SV_Enum (0);
+                              end if;
                            end if;
                         end;
                      end if;
@@ -12049,11 +12431,11 @@ package body A95_Sem.Exprs is
                declare
                   XV     : constant Static_Val := Eval_Static_Inner (S, R.C1, Depth + 1);
                   Is_Not : constant Boolean :=
-                    R.Expr_Kind in A_Not_In_Range_Membership_Test | A_Not_In_Type_Membership_Test;
+                    (R.Expr_Kind = A_Not_In_Range_Membership_Test or else R.Expr_Kind = A_Not_In_Type_Membership_Test);
                   Info   : Sem_Info_Rec;
                   In_R   : Boolean;
                begin
-                  if R.Expr_Kind in An_In_Range_Membership_Test | A_Not_In_Range_Membership_Test then
+                  if (R.Expr_Kind = An_In_Range_Membership_Test or else R.Expr_Kind = A_Not_In_Range_Membership_Test) then
                      Info := Get_Sem (S, R.C2);
                   else
                      declare
@@ -12077,7 +12459,11 @@ package body A95_Sem.Exprs is
                         if Is_Not then
                            In_R := not In_R;
                         end if;
-                        Val := Make_SV_Enum (if In_R then 1 else 0);
+                        if In_R then
+                           Val := Make_SV_Enum (1);
+                        else
+                           Val := Make_SV_Enum (0);
+                        end if;
                      elsif XV.Kind = SV_Real and then Info.Static_Lo.Kind = SV_Real
                        and then Info.Static_Hi.Kind = SV_Real
                      then
@@ -12086,7 +12472,11 @@ package body A95_Sem.Exprs is
                         if Is_Not then
                            In_R := not In_R;
                         end if;
-                        Val := Make_SV_Enum (if In_R then 1 else 0);
+                        if In_R then
+                           Val := Make_SV_Enum (1);
+                        else
+                           Val := Make_SV_Enum (0);
+                        end if;
                      elsif XV.Kind = SV_Enum and then Info.Static_Lo.Kind = SV_Enum
                        and then Info.Static_Hi.Kind = SV_Enum
                      then
@@ -12095,7 +12485,11 @@ package body A95_Sem.Exprs is
                         if Is_Not then
                            In_R := not In_R;
                         end if;
-                        Val := Make_SV_Enum (if In_R then 1 else 0);
+                        if In_R then
+                           Val := Make_SV_Enum (1);
+                        else
+                           Val := Make_SV_Enum (0);
+                        end if;
                      end if;
                   end if;
                end;
@@ -12120,8 +12514,11 @@ package body A95_Sem.Exprs is
                               if Is_Enumeration (Sub_T) then
                                  declare
                                     RT : constant Node_Id := Root_Type_Decl (Sub_T);
-                                    BT : constant Node_Id := (if Node_Valid (RT) then RT else Sub_T);
+                                    BT : Node_Id := Sub_T;
                                  begin
+                                    if Node_Valid (RT) then
+                                       BT := RT;
+                                    end if;
                                     if not Has_Sem (BT) or else not Get_Sem (S, BT).Has_Static_Lo then
                                        Compute_Static_Bounds (S, BT);
                                     end if;
@@ -12138,8 +12535,9 @@ package body A95_Sem.Exprs is
                               elsif Is_Modular_Integer (Sub_T) then
                                  declare
                                     Has_M : Boolean := False;
-                                    M     : constant Big_Int := Get_Modulus_If_Modular (S, Sub_T, Has_M);
+                                    M     : Big_Int := Zero;
                                  begin
+                                    Get_Modulus_If_Modular (S, Sub_T, Has_M, M);
                                     if Has_M and then M > Zero then
                                        if AK = A_First_Attribute then
                                           Val := Make_SV_Int (Zero);
@@ -12162,13 +12560,17 @@ package body A95_Sem.Exprs is
                               elsif Is_Floating_Point (Sub_T) then
                                  declare
                                     RT     : constant Node_Id := Full_Type_Decl (Root_Type_Decl (Sub_T));
-                                    Eff_FT : constant Node_Id := (if Node_Valid (RT) then RT else Sub_T);
-                                    Max_F  : constant IEEE_Float_64 :=
-                                      (if Is_Float_32 (S, Eff_FT)
-                                       then 3.4028234663852886E+38
-                                       else 1.7976931348623157E+308);
-                                    Max_R  : constant Univ_Real := From_F64 (Max_F);
+                                    Eff_FT : Node_Id := Sub_T;
+                                    Max_F  : IEEE_Float_64 := 1.7976931348623157E+308;
+                                    Max_R  : Univ_Real := Real_Zero;
                                  begin
+                                    if Node_Valid (RT) then
+                                       Eff_FT := RT;
+                                    end if;
+                                    if Is_Float_32 (S, Eff_FT) then
+                                       Max_F := 3.4028234663852886E+38;
+                                    end if;
+                                    Max_R := From_F64 (Max_F);
                                     if AK = A_First_Attribute then
                                        Val := Make_SV_Real (-Max_R);
                                     else
@@ -12178,10 +12580,14 @@ package body A95_Sem.Exprs is
                               elsif Is_Fixed_Point (Sub_T) then
                                  declare
                                     RT  : constant Node_Id := Full_Type_Decl (Root_Type_Decl (Sub_T));
-                                    ET  : constant Node_Id := (if Node_Valid (RT) then RT else Sub_T);
-                                    FSI : constant Sem_Info_Rec := Find_Real_Sem_Info (S, ET);
+                                    ET  : Node_Id := Sub_T;
+                                    FSI : Sem_Info_Rec;
                                     Sm  : Univ_Real := Real_Zero;
                                  begin
+                                    if Node_Valid (RT) then
+                                       ET := RT;
+                                    end if;
+                                    FSI := Find_Real_Sem_Info (S, ET);
                                     if Base_Type_Decl (ET) = S.Std.Duration_Decl then
                                        Sm := Make_Real (One, From_I64 (1_000_000_000));
                                     elsif FSI.Has_Small and then FSI.Small_Val > Real_Zero then
@@ -12256,9 +12662,10 @@ package body A95_Sem.Exprs is
                      when A_Modulus_Attribute =>
                         if Node_Valid (Sub_T) then
                            declare
-                              Has_M : Boolean;
-                              M     : constant Big_Int := Get_Modulus_If_Modular (S, Sub_T, Has_M);
+                              Has_M : Boolean := False;
+                              M     : Big_Int := Zero;
                            begin
+                              Get_Modulus_If_Modular (S, Sub_T, Has_M, M);
                               if Has_M then
                                  Val := Make_SV_Int (M);
                               end if;
@@ -12289,12 +12696,13 @@ package body A95_Sem.Exprs is
                         if Node_Valid (Sub_T) then
                            if AK = A_Fore_Attribute then
                               declare
-                                 Fore_T : constant Node_Id :=
-                                   (if Is_Base_Pfx
-                                       and then Node_Valid (Full_Type_Decl (Root_Type_Decl (Sub_T)))
-                                    then Full_Type_Decl (Root_Type_Decl (Sub_T))
-                                    else Sub_T);
+                                 Fore_T : Node_Id := Sub_T;
                               begin
+                                 if Is_Base_Pfx
+                                   and then Node_Valid (Full_Type_Decl (Root_Type_Decl (Sub_T)))
+                                 then
+                                    Fore_T := Full_Type_Decl (Root_Type_Decl (Sub_T));
+                                 end if;
                                  if not Has_Sem (Fore_T)
                                    or else not Get_Sem (S, Fore_T).Has_Static_Lo
                                  then
@@ -12339,7 +12747,11 @@ package body A95_Sem.Exprs is
                                           L2 : constant Integer_64 :=
                                             Int_Img_Len (Info.Static_Hi.Int_Val);
                                        begin
-                                          Val := Make_SV_Int (if L1 >= L2 then L1 else L2);
+                                          if L1 >= L2 then
+                                             Val := Make_SV_Int (L1);
+                                          else
+                                             Val := Make_SV_Int (L2);
+                                          end if;
                                        end;
                                     end if;
                                  elsif Info.Static_Lo.Kind = SV_Enum
@@ -12350,10 +12762,12 @@ package body A95_Sem.Exprs is
                                     else
                                        declare
                                           RT    : constant Node_Id := Root_Type_Decl (Sub_T);
-                                          RTD   : constant Node_Id :=
-                                            (if Node_Valid (RT) then Get_Node (RT).C2 else Nil_Node_Id);
+                                          RTD   : Node_Id := Nil_Node_Id;
                                           Max_W : Integer_64 := 0;
                                        begin
+                                          if Node_Valid (RT) then
+                                             RTD := Get_Node (RT).C2;
+                                          end if;
                                           if RT = S.Std.Character_Decl
                                             or else RT = S.Std.Wide_Char_Decl
                                           then
@@ -12402,11 +12816,11 @@ package body A95_Sem.Exprs is
                                                       declare
                                                          LN  : constant Node_Id :=
                                                            First_Def_Name (List_Item (Lits, I));
-                                                         Len : constant Integer_64 :=
-                                                           (if Node_Valid (LN)
-                                                            then Integer_64 (Name_Text (Get_Node (LN).Name)'Length)
-                                                            else 0);
+                                                         Len : Integer_64 := 0;
                                                       begin
+                                                         if Node_Valid (LN) then
+                                                            Len := Integer_64 (Name_Text (Get_Node (LN).Name)'Length);
+                                                         end if;
                                                          if Len > Max_W then
                                                             Max_W := Len;
                                                          end if;
@@ -12474,19 +12888,10 @@ package body A95_Sem.Exprs is
                      declare
                         AK    : constant Attribute_Kinds := PR.Attr_Kind;
                         Sub_T : constant Node_Id := Try_Lookup_Subtype_Mark (S, PR.C1);
-                        A1    : constant Static_Val :=
-                          (if Num_A >= 1
-                           then Eval_Static_Inner (S, Get_Node (List_Item (R.L1, 1)).C2, Depth + 1)
-                           else None_Val);
-                        A2    : constant Static_Val :=
-                          (if Num_A >= 2
-                           then Eval_Static_Inner (S, Get_Node (List_Item (R.L1, 2)).C2, Depth + 1)
-                           else None_Val);
+                        A1    : Static_Val := None_Val;
+                        A2    : Static_Val := None_Val;
                         Has_M : Boolean := False;
-                        M     : constant Big_Int :=
-                          (if Node_Valid (Sub_T)
-                           then Get_Modulus_If_Modular (S, Sub_T, Has_M)
-                           else Zero);
+                        M     : Big_Int := Zero;
 
                         procedure Report_Static_Base_Range_Err (Msg : String) is
                         begin
@@ -12503,6 +12908,15 @@ package body A95_Sem.Exprs is
                            end if;
                         end Report_Static_Base_Range_Err;
                      begin
+                        if Num_A >= 1 then
+                           A1 := Eval_Static_Inner (S, Get_Node (List_Item (R.L1, 1)).C2, Depth + 1);
+                        end if;
+                        if Num_A >= 2 then
+                           A2 := Eval_Static_Inner (S, Get_Node (List_Item (R.L1, 2)).C2, Depth + 1);
+                        end if;
+                        if Node_Valid (Sub_T) then
+                           Get_Modulus_If_Modular (S, Sub_T, Has_M, M);
+                        end if;
                         if AK = A_Pos_Attribute then
                            if A1.Kind = SV_Enum then
                               Val := Make_SV_Int (From_I64 (A1.Enum_Pos));
@@ -12518,8 +12932,11 @@ package body A95_Sem.Exprs is
                                  declare
                                     Pos : constant Integer_64 := To_I64 (A1.Int_Val);
                                     RT  : constant Node_Id := Root_Type_Decl (Sub_T);
-                                    BT  : constant Node_Id := (if Node_Valid (RT) then RT else Sub_T);
+                                    BT  : Node_Id := Sub_T;
                                  begin
+                                    if Node_Valid (RT) then
+                                       BT := RT;
+                                    end if;
                                     if not Has_Sem (BT) or else not Get_Sem (S, BT).Has_Static_Lo then
                                        Compute_Static_Bounds (S, BT);
                                     end if;
@@ -12562,13 +12979,15 @@ package body A95_Sem.Exprs is
                                  end if;
                               end;
                            end if;
-                        elsif AK in A_Succ_Attribute | A_Pred_Attribute then
+                        elsif (AK = A_Succ_Attribute or else AK = A_Pred_Attribute) then
                            declare
-                              Step_I : constant Integer_64 :=
-                                (if AK = A_Succ_Attribute then 1 else -1);
-                              Step_B : constant Big_Int :=
-                                (if AK = A_Succ_Attribute then One else -One);
+                              Step_I : Integer_64 := -1;
+                              Step_B : Big_Int := -One;
                            begin
+                              if AK = A_Succ_Attribute then
+                                 Step_I := 1;
+                                 Step_B := One;
+                              end if;
                               if A1.Kind = SV_Int then
                                  if Has_M then
                                     Val := Make_SV_Int (Apply_Mod (A1.Int_Val + Step_B, M, True));
@@ -12592,8 +13011,11 @@ package body A95_Sem.Exprs is
                                  declare
                                     NPos : constant Integer_64 := A1.Enum_Pos + Step_I;
                                     RT   : constant Node_Id := Root_Type_Decl (Sub_T);
-                                    BT   : constant Node_Id := (if Node_Valid (RT) then RT else Sub_T);
+                                    BT   : Node_Id := Sub_T;
                                  begin
+                                    if Node_Valid (RT) then
+                                       BT := RT;
+                                    end if;
                                     if not Has_Sem (BT) or else not Get_Sem (S, BT).Has_Static_Lo then
                                        Compute_Static_Bounds (S, BT);
                                     end if;
@@ -12617,22 +13039,34 @@ package body A95_Sem.Exprs is
                                  end;
                               end if;
                            end;
-                        elsif AK in A_Min_Attribute | A_Max_Attribute then
+                        elsif (AK = A_Min_Attribute or else AK = A_Max_Attribute) then
                            declare
                               Want_Min : constant Boolean := (AK = A_Min_Attribute);
                            begin
                               if A1.Kind = SV_Int and then A2.Kind = SV_Int then
-                                 Val := (if (if Want_Min then A1.Int_Val <= A2.Int_Val
-                                             else A1.Int_Val >= A2.Int_Val)
-                                         then A1 else A2);
+                                 if (Want_Min and then A1.Int_Val <= A2.Int_Val)
+                                   or else (not Want_Min and then A1.Int_Val >= A2.Int_Val)
+                                 then
+                                    Val := A1;
+                                 else
+                                    Val := A2;
+                                 end if;
                               elsif A1.Kind = SV_Real and then A2.Kind = SV_Real then
-                                 Val := (if (if Want_Min then A1.Real_Val <= A2.Real_Val
-                                             else A1.Real_Val >= A2.Real_Val)
-                                         then A1 else A2);
+                                 if (Want_Min and then A1.Real_Val <= A2.Real_Val)
+                                   or else (not Want_Min and then A1.Real_Val >= A2.Real_Val)
+                                 then
+                                    Val := A1;
+                                 else
+                                    Val := A2;
+                                 end if;
                               elsif A1.Kind = SV_Enum and then A2.Kind = SV_Enum then
-                                 Val := (if (if Want_Min then A1.Enum_Pos <= A2.Enum_Pos
-                                             else A1.Enum_Pos >= A2.Enum_Pos)
-                                         then A1 else A2);
+                                 if (Want_Min and then A1.Enum_Pos <= A2.Enum_Pos)
+                                   or else (not Want_Min and then A1.Enum_Pos >= A2.Enum_Pos)
+                                 then
+                                    Val := A1;
+                                 else
+                                    Val := A2;
+                                 end if;
                               end if;
                            end;
                         elsif (AK = A_Modulus_Attribute
@@ -12689,9 +13123,9 @@ package body A95_Sem.Exprs is
                         if Is_Predef then
                            declare
                               Has_M : Boolean := False;
-                              M     : constant Big_Int :=
-                                Get_Modulus_If_Modular (S, R.Sem_Type, Has_M);
+                              M     : Big_Int := Zero;
                            begin
+                              Get_Modulus_If_Modular (S, R.Sem_Type, Has_M, M);
                         if Num_A = 1 then
                            declare
                               V1 : constant Static_Val :=
@@ -12715,7 +13149,11 @@ package body A95_Sem.Exprs is
                                     end if;
                                  when A_Not_Operator =>
                                     if V1.Kind = SV_Enum then
-                                       Val := Make_SV_Enum (if V1.Enum_Pos = 0 then 1 else 0);
+                                       if V1.Enum_Pos = 0 then
+                                          Val := Make_SV_Enum (1);
+                                       else
+                                          Val := Make_SV_Enum (0);
+                                       end if;
                                     elsif V1.Kind = SV_Int and then Has_M then
                                        Val := Make_SV_Int ((M - One) - (V1.Int_Val mod M));
                                     end if;
@@ -12907,7 +13345,11 @@ package body A95_Sem.Exprs is
                                           else
                                              BR := B1 xor B2;
                                           end if;
-                                          Val := Make_SV_Enum (if BR then 1 else 0);
+                                          if BR then
+                                             Val := Make_SV_Enum (1);
+                                          else
+                                             Val := Make_SV_Enum (0);
+                                          end if;
                                        end;
                                     elsif V1.Kind = SV_Int and then V2.Kind = SV_Int
                                       and then Fits_U64 (V1.Int_Val) and then Fits_U64 (V2.Int_Val)
@@ -12939,9 +13381,13 @@ package body A95_Sem.Exprs is
                                     begin
                                        if V1.Kind = SV_Int and then V2.Kind = SV_Int then
                                           Known := True;
-                                          Cmp   := (if V1.Int_Val < V2.Int_Val then -1
-                                                    elsif V1.Int_Val > V2.Int_Val then 1
-                                                    else 0);
+                                          if V1.Int_Val < V2.Int_Val then
+                                             Cmp := -1;
+                                          elsif V1.Int_Val > V2.Int_Val then
+                                             Cmp := 1;
+                                          else
+                                             Cmp := 0;
+                                          end if;
                                        elsif V1.Kind = SV_Real and then V2.Kind = SV_Real then
                                           -- RM 4.9(38), 12.3(11): Static real comparisons are exact,
                                           -- except inside a generic instance where comparisons on a
@@ -12962,37 +13408,49 @@ package body A95_Sem.Exprs is
                                           begin
                                              if not Inst_Fix then
                                                 Known := True;
-                                                Cmp   := (if V1.Real_Val < V2.Real_Val then -1
-                                                          elsif V1.Real_Val > V2.Real_Val then 1
-                                                          else 0);
+                                                if V1.Real_Val < V2.Real_Val then
+                                                   Cmp := -1;
+                                                elsif V1.Real_Val > V2.Real_Val then
+                                                   Cmp := 1;
+                                                else
+                                                   Cmp := 0;
+                                                end if;
                                              end if;
                                           end;
                                        elsif V1.Kind = SV_Enum and then V2.Kind = SV_Enum then
                                           Known := True;
-                                          Cmp   := (if V1.Enum_Pos < V2.Enum_Pos then -1
-                                                    elsif V1.Enum_Pos > V2.Enum_Pos then 1
-                                                    else 0);
+                                          if V1.Enum_Pos < V2.Enum_Pos then
+                                             Cmp := -1;
+                                          elsif V1.Enum_Pos > V2.Enum_Pos then
+                                             Cmp := 1;
+                                          else
+                                             Cmp := 0;
+                                          end if;
                                        elsif V1.Kind = SV_String and then V2.Kind = SV_String then
                                           declare
-                                             Op_T : Node_Id :=
-                                               (if Node_Valid (A1_E)
-                                                then Get_Node (A1_E).Sem_Type
-                                                else Nil_Node_Id);
+                                             Op_T : Node_Id := Nil_Node_Id;
                                              S1   : constant String := To_String (V1.Str_Val);
                                              S2   : constant String := To_String (V2.Str_Val);
                                           begin
+                                             if Node_Valid (A1_E) then
+                                                Op_T := Get_Node (A1_E).Sem_Type;
+                                             end if;
                                              if not Node_Valid (Op_T) and then Node_Valid (A2_E) then
                                                 Op_T := Get_Node (A2_E).Sem_Type;
                                              end if;
                                              -- RM 4.5.2(26): Raw-byte ordering is only valid for
                                              -- Standard.Character arrays (not custom char enums or Wide_String).
-                                             if Op_K in An_Equal_Operator | A_Not_Equal_Operator
+                                             if (Op_K = An_Equal_Operator or else Op_K = A_Not_Equal_Operator)
                                                or else Is_Std_Char_Array (Op_T)
                                              then
                                                 Known := True;
-                                                Cmp   := (if S1 < S2 then -1
-                                                          elsif S1 > S2 then 1
-                                                          else 0);
+                                                if S1 < S2 then
+                                                   Cmp := -1;
+                                                elsif S1 > S2 then
+                                                   Cmp := 1;
+                                                else
+                                                   Cmp := 0;
+                                                end if;
                                              end if;
                                           end;
                                        end if;
@@ -13014,7 +13472,11 @@ package body A95_Sem.Exprs is
                                                 Known := False;
                                           end case;
                                           if Known then
-                                             Val := Make_SV_Enum (if Res then 1 else 0);
+                                             if Res then
+                                                Val := Make_SV_Enum (1);
+                                             else
+                                                Val := Make_SV_Enum (0);
+                                             end if;
                                           end if;
                                        end if;
                                     end;
@@ -13084,7 +13546,7 @@ package body A95_Sem.Exprs is
    end Eval_Static_Inner;
 
    function Eval_Static
-     (S    : in out Sem_Context;
+     (S    : Sem_Context;
       Expr : Node_Id) return A95_Univ.Static_Val
    is
    begin
@@ -13092,7 +13554,7 @@ package body A95_Sem.Exprs is
    end Eval_Static;
 
    function Require_Static_Int
-     (S    : in out Sem_Context;
+     (S    : Sem_Context;
       Expr : Node_Id;
       What : String) return A95_Univ.Big_Int
    is
@@ -13110,22 +13572,26 @@ package body A95_Sem.Exprs is
       -- RM 3.5.4(5), 13.3(63): Expected type is any integer type.
       Begin_Interp_Memo (Was_Active);
       Collect_Interps (S, Expr, Raw);
-      for C of Raw loop
-         if Node_Valid (C.Result_Type)
-           and then (Is_Integer (C.Result_Type) or else Is_Universal_Int (S, C.Result_Type))
-         then
-            Ints.Append (C);
-         end if;
+      for It_103 in 1 .. Natural (Interp_Vecs.Length (Raw)) loop
+         declare
+            C : constant Interp := Interp_Vecs.Element (Raw, It_103);
+         begin
+            if Node_Valid (C.Result_Type)
+              and then (Is_Integer (C.Result_Type) or else Is_Universal_Int (S, C.Result_Type))
+            then
+               Interp_Vecs.Append (Ints, C);
+            end if;
+         end;
       end loop;
 
-      if not Ints.Is_Empty then
+      if not Interp_Vecs.Is_Empty (Ints) then
          Filter_And_Prefer_Interps (S, Expr, Ints, Nil_Node_Id, False, Final_I);
          End_Interp_Memo (Was_Active);
-         if Natural (Final_I.Length) > 1 then
+         if Natural (Interp_Vecs.Length (Final_I)) > 1 then
             Sem_Error (S, Expr, "ambiguous expression: multiple valid interpretations");
          end if;
-         if not Final_I.Is_Empty then
-            T := Commit_Interp (S, Expr, Final_I.First_Element, Final_I.First_Element.Result_Type);
+         if not Interp_Vecs.Is_Empty (Final_I) then
+            T := Commit_Interp (S, Expr, Interp_Vecs.First_Element (Final_I), Interp_Vecs.First_Element (Final_I).Result_Type);
          end if;
       else
          End_Interp_Memo (Was_Active);
@@ -13145,7 +13611,7 @@ package body A95_Sem.Exprs is
    end Require_Static_Int;
 
    function Require_Static_Real
-     (S    : in out Sem_Context;
+     (S    : Sem_Context;
       Expr : Node_Id;
       What : String) return A95_Univ.Univ_Real
    is
@@ -13163,22 +13629,26 @@ package body A95_Sem.Exprs is
       -- RM 3.5.7(4), 3.5.9(6): Expected type is any real type.
       Begin_Interp_Memo (Was_Active);
       Collect_Interps (S, Expr, Raw);
-      for C of Raw loop
-         if Node_Valid (C.Result_Type)
-           and then (Is_Real (C.Result_Type) or else Is_Universal_Real (S, C.Result_Type))
-         then
-            Reals.Append (C);
-         end if;
+      for It_104 in 1 .. Natural (Interp_Vecs.Length (Raw)) loop
+         declare
+            C : constant Interp := Interp_Vecs.Element (Raw, It_104);
+         begin
+            if Node_Valid (C.Result_Type)
+              and then (Is_Real (C.Result_Type) or else Is_Universal_Real (S, C.Result_Type))
+            then
+               Interp_Vecs.Append (Reals, C);
+            end if;
+         end;
       end loop;
 
-      if not Reals.Is_Empty then
+      if not Interp_Vecs.Is_Empty (Reals) then
          Filter_And_Prefer_Interps (S, Expr, Reals, Nil_Node_Id, False, Final_I);
          End_Interp_Memo (Was_Active);
-         if Natural (Final_I.Length) > 1 then
+         if Natural (Interp_Vecs.Length (Final_I)) > 1 then
             Sem_Error (S, Expr, "ambiguous expression: multiple valid interpretations");
          end if;
-         if not Final_I.Is_Empty then
-            T := Commit_Interp (S, Expr, Final_I.First_Element, Final_I.First_Element.Result_Type);
+         if not Interp_Vecs.Is_Empty (Final_I) then
+            T := Commit_Interp (S, Expr, Interp_Vecs.First_Element (Final_I), Interp_Vecs.First_Element (Final_I).Result_Type);
          end if;
       else
          End_Interp_Memo (Was_Active);
@@ -13202,7 +13672,7 @@ package body A95_Sem.Exprs is
    -- =========================================================================
 
    function Resolve_Expr
-     (S          : in out Sem_Context;
+     (S          : Sem_Context;
       Expr       : Node_Id;
       Expected_T : Node_Id := Nil_Node_Id;
       Any_Class  : Boolean := False) return Node_Id
@@ -13223,11 +13693,11 @@ package body A95_Sem.Exprs is
       Filter_And_Prefer_Interps (S, Expr, Raw, Expected_T, Any_Class, Filtered);
       End_Interp_Memo (Was_Active);
 
-      if Filtered.Is_Empty then
+      if Interp_Vecs.Is_Empty (Filtered) then
          declare
             R : constant Node_Rec := Get_Node (Expr);
          begin
-            if Raw.Is_Empty then
+            if Interp_Vecs.Is_Empty (Raw) then
                if R.Expr_Kind = An_Identifier and then R.Name /= Nil_Name_Id then
                   Sem_Error (S, Expr, "undeclared identifier '" & Name_Text (R.Name) & "'");
                elsif R.Expr_Kind = A_Selected_Component and then Node_Valid (R.C2) then
@@ -13239,25 +13709,33 @@ package body A95_Sem.Exprs is
                  and then R.Attr_Kind = An_Unknown_Attribute
                then
                   declare
-                     Attr_Img : constant String :=
-                       (if Node_Valid (R.C2) then Name_Text (Get_Node (R.C2).Name) else "?");
+                     Attr_Img_U : Unbounded_String := To_Unbounded_String ("?");
                   begin
-                     Sem_Error (S, Expr, "unrecognized attribute '" & Attr_Img & "'");
+                     if Node_Valid (R.C2) then
+                        Attr_Img_U := To_Unbounded_String (Name_Text (Get_Node (R.C2).Name));
+                     end if;
+                     Sem_Error (S, Expr, "unrecognized attribute '" & To_String (Attr_Img_U) & "'");
                   end;
                elsif R.Expr_Kind = A_Function_Call and then Node_Valid (R.C1) then
                   if Get_Node (R.C1).Expr_Kind = An_Attribute_Reference
                     and then Get_Node (R.C1).Attr_Kind = An_Unknown_Attribute
                   then
                      declare
-                        AR       : constant Node_Rec := Get_Node (R.C1);
-                        Attr_Img : constant String :=
-                          (if Node_Valid (AR.C2) then Name_Text (Get_Node (AR.C2).Name) else "?");
+                        AR         : constant Node_Rec := Get_Node (R.C1);
+                        Attr_Img_U : Unbounded_String := To_Unbounded_String ("?");
                      begin
-                        if To_Lower (Attr_Img) /= "mod" then
-                           Sem_Error (S, Expr, "unrecognized attribute '" & Attr_Img & "'");
-                        else
-                           Sem_Error (S, Expr, "no matching interpretation for call to 'Mod'");
+                        if Node_Valid (AR.C2) then
+                           Attr_Img_U := To_Unbounded_String (Name_Text (Get_Node (AR.C2).Name));
                         end if;
+                        declare
+                           Attr_Img : constant String := To_String (Attr_Img_U);
+                        begin
+                           if To_Lower (Attr_Img) /= "mod" then
+                              Sem_Error (S, Expr, "unrecognized attribute '" & Attr_Img & "'");
+                           else
+                              Sem_Error (S, Expr, "no matching interpretation for call to 'Mod'");
+                           end if;
+                        end;
                      end;
                   else
                      declare
@@ -13283,24 +13761,25 @@ package body A95_Sem.Exprs is
          return Expected_T;
       end if;
 
-      if Natural (Filtered.Length) > 1 then
+      if Natural (Interp_Vecs.Length (Filtered)) > 1 then
          Sem_Error (S, Expr, "ambiguous expression: multiple valid interpretations");
       end if;
 
       declare
-         Commit_T : constant Node_Id :=
-           (if Any_Class
-              and then (Expected_T = S.Std.Root_Int_Decl
-                        or else Expected_T = S.Std.Univ_Int_Decl)
-            then Filtered.First_Element.Result_Type
-            else Expected_T);
+         Commit_T : Node_Id := Expected_T;
       begin
-         return Commit_Interp (S, Expr, Filtered.First_Element, Commit_T, Any_Class => Any_Class);
+         if Any_Class
+           and then (Expected_T = S.Std.Root_Int_Decl
+                     or else Expected_T = S.Std.Univ_Int_Decl)
+         then
+            Commit_T := Interp_Vecs.First_Element (Filtered).Result_Type;
+         end if;
+         return Commit_Interp (S, Expr, Interp_Vecs.First_Element (Filtered), Commit_T, Any_Class => Any_Class);
       end;
    end Resolve_Expr;
 
    procedure Resolve_Expr
-     (S          : in out Sem_Context;
+     (S          : Sem_Context;
       Expr       : Node_Id;
       Expected_T : Node_Id := Nil_Node_Id;
       Any_Class  : Boolean := False)
@@ -13311,7 +13790,7 @@ package body A95_Sem.Exprs is
       null;
    end Resolve_Expr;
 
-   procedure Resolve_Condition (S : in out Sem_Context; Cond : Node_Id) is
+   procedure Resolve_Condition (S : Sem_Context; Cond : Node_Id) is
       Raw        : Interp_Vecs.Vector;
       Bools      : Interp_Vecs.Vector;
       Was_Active : Boolean;
@@ -13322,13 +13801,17 @@ package body A95_Sem.Exprs is
 
       Begin_Interp_Memo (Was_Active);
       Collect_Interps (S, Cond, Raw);
-      for C of Raw loop
-         if Node_Valid (C.Result_Type) and then Is_Boolean_Type (S, C.Result_Type) then
-            Bools.Append (C);
-         end if;
+      for It_105 in 1 .. Natural (Interp_Vecs.Length (Raw)) loop
+         declare
+            C : constant Interp := Interp_Vecs.Element (Raw, It_105);
+         begin
+            if Node_Valid (C.Result_Type) and then Is_Boolean_Type (S, C.Result_Type) then
+               Interp_Vecs.Append (Bools, C);
+            end if;
+         end;
       end loop;
 
-      if Bools.Is_Empty then
+      if Interp_Vecs.Is_Empty (Bools) then
          End_Interp_Memo (Was_Active);
          -- Fallback to Standard.Boolean for clear error reporting
          Resolve_Expr (S, Cond, S.Std.Boolean_Decl);
@@ -13340,13 +13823,13 @@ package body A95_Sem.Exprs is
       begin
          Filter_And_Prefer_Interps (S, Cond, Bools, Nil_Node_Id, False, Final_I);
          End_Interp_Memo (Was_Active);
-         if Natural (Final_I.Length) > 1 then
+         if Natural (Interp_Vecs.Length (Final_I)) > 1 then
             Sem_Error (S, Cond, "ambiguous boolean condition");
          end if;
-         if not Final_I.Is_Empty then
+         if not Interp_Vecs.Is_Empty (Final_I) then
             declare
                Dummy : constant Node_Id :=
-                 Commit_Interp (S, Cond, Final_I.First_Element, Final_I.First_Element.Result_Type);
+                 Commit_Interp (S, Cond, Interp_Vecs.First_Element (Final_I), Interp_Vecs.First_Element (Final_I).Result_Type);
                pragma Unreferenced (Dummy);
             begin
                null;
@@ -13355,7 +13838,7 @@ package body A95_Sem.Exprs is
       end;
    end Resolve_Condition;
 
-   function Resolve_Subtype_Mark (S : in out Sem_Context; Mark : Node_Id) return Node_Id is
+   function Resolve_Subtype_Mark (S : Sem_Context; Mark : Node_Id) return Node_Id is
       Res_T   : Node_Id;
       Err_N   : Node_Id;
       Err_K   : Subtype_Mark_Status;
@@ -13402,7 +13885,7 @@ package body A95_Sem.Exprs is
       return Res_T;
    end Resolve_Subtype_Mark;
 
-   procedure Resolve_Subtype_Mark (S : in out Sem_Context; Mark : Node_Id) is
+   procedure Resolve_Subtype_Mark (S : Sem_Context; Mark : Node_Id) is
       Dummy : constant Node_Id := Resolve_Subtype_Mark (S, Mark);
       pragma Unreferenced (Dummy);
    begin
@@ -13467,7 +13950,7 @@ package body A95_Sem.Exprs is
       return False;
    end Access_Designated_Already_Constrained;
 
-   function Resolve_Subtype_Indication (S : in out Sem_Context; Ind : Node_Id) return Node_Id is
+   function Resolve_Subtype_Indication (S : Sem_Context; Ind : Node_Id) return Node_Id is
    begin
       if not Node_Valid (Ind) then
          return Nil_Node_Id;
@@ -13614,13 +14097,17 @@ package body A95_Sem.Exprs is
                               if not Is_Array (Arr_T) and then Node_Valid (FT) then
                                  Collect_Record_Components
                                    (S, Arr_T, Nil_Node_Id, False, Comps);
-                                 for C of Comps loop
-                                    if C.Is_Discrim then
-                                       Discs.Append (C);
-                                    end if;
+                                 for It_106 in 1 .. Natural (Comp_Vecs.Length (Comps)) loop
+                                    declare
+                                       C : constant Record_Comp := Comp_Vecs.Element (Comps, It_106);
+                                    begin
+                                       if C.Is_Discrim then
+                                          Comp_Vecs.Append (Discs, C);
+                                       end if;
+                                    end;
                                  end loop;
                               end if;
-                              if not Is_Array (Arr_T) and then not Discs.Is_Empty then
+                              if not Is_Array (Arr_T) and then not Comp_Vecs.Is_Empty (Discs) then
                                  -- Syntactic T(E1, E2) on a discriminated record/task/protected/private
                                  -- type (including inherited discriminants) is a discriminant constraint!
                                  if not Is_Acc_Sub and then not Is_Unconstrained (Base_T) then
@@ -13629,7 +14116,7 @@ package body A95_Sem.Exprs is
                                        "cannot apply discriminant constraint to an already constrained subtype (RM 3.7.1(5))");
                                  end if;
                                  declare
-                                    Num_D  : constant Natural := Natural (Discs.Length);
+                                    Num_D  : constant Natural := Natural (Comp_Vecs.Length (Discs));
                                     Num_G  : constant Natural := List_Length (CR.L1);
                                     Assocs : Node_Vecs.Vector;
                                     CRW    : Node_Rec := CR;
@@ -13647,23 +14134,25 @@ package body A95_Sem.Exprs is
                                        declare
                                           DR   : constant Node_Id := List_Item (CR.L1, D);
                                           DRR  : constant Node_Rec := Get_Node (DR);
-                                          Expr : constant Node_Id :=
-                                            (if DRR.Elem_Kind = A_Definition and then Node_Valid (DRR.C1)
-                                             then DRR.C1 else DR);
-                                          ExpT : constant Node_Id :=
-                                            (if D <= Num_D then Discs.Element (D).Comp_Type
-                                             else Nil_Node_Id);
+                                          Expr : Node_Id := DR;
+                                          ExpT : Node_Id := Nil_Node_Id;
                                           DA   : constant Node_Id :=
                                             New_Node (DRR.Unit, An_Association, DRR.Span);
                                           DAR  : Node_Rec := Get_Node (DA);
                                        begin
+                                          if DRR.Elem_Kind = A_Definition and then Node_Valid (DRR.C1) then
+                                             Expr := DRR.C1;
+                                          end if;
+                                          if D <= Num_D then
+                                             ExpT := Comp_Vecs.Element (Discs, D).Comp_Type;
+                                          end if;
                                           Resolve_Expr (S, Expr, ExpT);
                                           DAR.Assoc_Kind := A_Discriminant_Association;
                                           DAR.C2         := Expr;
                                           DAR.Parent     := R.C2;
                                           Set_Node (DA, DAR);
                                           Set_Parent (Expr, DA);
-                                          Assocs.Append (DA);
+                                          Node_Vecs.Append (Assocs, DA);
                                        end;
                                     end loop;
 
@@ -13716,14 +14205,18 @@ package body A95_Sem.Exprs is
                               Rec_T := Designated_Type (Rec_T);
                            end if;
                            Collect_Record_Components (S, Rec_T, Nil_Node_Id, False, Comps);
-                           for C of Comps loop
-                              if C.Is_Discrim then
-                                 Discs.Append (C);
-                              end if;
+                           for It_107 in 1 .. Natural (Comp_Vecs.Length (Comps)) loop
+                              declare
+                                 C : constant Record_Comp := Comp_Vecs.Element (Comps, It_107);
+                              begin
+                                 if C.Is_Discrim then
+                                    Comp_Vecs.Append (Discs, C);
+                                 end if;
+                              end;
                            end loop;
 
                            declare
-                              Num_D     : constant Natural := Natural (Discs.Length);
+                              Num_D     : constant Natural := Natural (Comp_Vecs.Length (Discs));
                               Pos_Idx   : Natural := 0;
                               Seen_Name : Boolean := False;
                               Covered   : array (1 .. Num_D) of Boolean := (others => False);
@@ -13754,7 +14247,7 @@ package body A95_Sem.Exprs is
                                        if Pos_Idx <= Num_D then
                                           Covered (Pos_Idx) := True;
                                           Resolve_Expr
-                                            (S, AR.C2, Discs.Element (Pos_Idx).Comp_Type);
+                                            (S, AR.C2, Comp_Vecs.Element (Discs, Pos_Idx).Comp_Type);
                                        else
                                           Sem_Error
                                             (S, A_Id, "too many discriminant constraints");
@@ -13772,7 +14265,7 @@ package body A95_Sem.Exprs is
                                              begin
                                                 for K in 1 .. Num_D loop
                                                    declare
-                                                      D : constant Record_Comp := Discs.Element (K);
+                                                      D : constant Record_Comp := Comp_Vecs.Element (Discs, K);
                                                    begin
                                                       if D.Name_Lower = S_Low then
                                                          if Covered (K) then
@@ -13811,7 +14304,7 @@ package body A95_Sem.Exprs is
                                                       if Orig_Pos >= 1 and then Orig_Pos <= Num_D then
                                                          declare
                                                             D : constant Record_Comp :=
-                                                              Discs.Element (Orig_Pos);
+                                                              Comp_Vecs.Element (Discs, Orig_Pos);
                                                          begin
                                                             if Covered (Orig_Pos) then
                                                                Sem_Error
@@ -13848,7 +14341,7 @@ package body A95_Sem.Exprs is
                                     Sem_Error
                                       (S, R.C2,
                                        "missing discriminant constraint for '"
-                                       & Name_Text (Get_Node (Discs.Element (K).Def_Name).Name)
+                                       & Name_Text (Get_Node (Comp_Vecs.Element (Discs, K).Def_Name).Name)
                                        & "' (RM 3.7.1(7))");
                                  end if;
                               end loop;
@@ -13869,7 +14362,7 @@ package body A95_Sem.Exprs is
    end Resolve_Subtype_Indication;
 
    function Resolve_Range
-     (S          : in out Sem_Context;
+     (S          : Sem_Context;
       Rng        : Node_Id;
       Expected_T : Node_Id := Nil_Node_Id) return Node_Id
    is
@@ -13912,50 +14405,71 @@ package body A95_Sem.Exprs is
 
                -- RM 3.6(17) / 5.5(9) / 8.6(29): root_integer / root_real ranges
                -- take preference over specific numeric types when both bounds are universal/root.
-               for I1 of C1 loop
-                  for I2 of C2 loop
-                     if Is_Root_Int_Type (S, I1.Result_Type)
-                       and then Is_Root_Int_Type (S, I2.Result_Type)
-                     then
-                        T := S.Std.Integer_Decl;
-                        exit;
-                     elsif Is_Root_Real_Type (S, I1.Result_Type)
-                       and then Is_Root_Real_Type (S, I2.Result_Type)
-                     then
-                        T := S.Std.Univ_Real_Decl;
-                        exit;
-                     end if;
-                  end loop;
-                  exit when Node_Valid (T);
-               end loop;
-
-               -- Otherwise look for a common specific scalar type
-               if not Node_Valid (T) then
-                  for I1 of C1 loop
-                     for I2 of C2 loop
+               for It_108 in 1 .. Natural (Interp_Vecs.Length (C1)) loop
+                  declare
+                     I1 : constant Interp := Interp_Vecs.Element (C1, It_108);
+                  begin
+                     for It_109 in 1 .. Natural (Interp_Vecs.Length (C2)) loop
                         declare
-                           CT : constant Node_Id :=
-                             Common_Predef_Type (S, I1.Result_Type, I2.Result_Type, Lo, Hi);
+                           I2 : constant Interp := Interp_Vecs.Element (C2, It_109);
                         begin
-                           if Node_Valid (CT) and then not Is_Universal (S, CT)
-                             and then not Is_Root_Pref_Type (S, CT)
-                             and then Is_Scalar (CT)
+                           if Is_Root_Int_Type (S, I1.Result_Type)
+                             and then Is_Root_Int_Type (S, I2.Result_Type)
                            then
-                              T := CT;
+                              T := S.Std.Integer_Decl;
+                              exit;
+                           elsif Is_Root_Real_Type (S, I1.Result_Type)
+                             and then Is_Root_Real_Type (S, I2.Result_Type)
+                           then
+                              T := S.Std.Univ_Real_Decl;
                               exit;
                            end if;
                         end;
                      end loop;
                      exit when Node_Valid (T);
+                  end;
+               end loop;
+
+               -- Otherwise look for a common specific scalar type
+               if not Node_Valid (T) then
+                  for It_110 in 1 .. Natural (Interp_Vecs.Length (C1)) loop
+                     declare
+                        I1 : constant Interp := Interp_Vecs.Element (C1, It_110);
+                     begin
+                        for It_111 in 1 .. Natural (Interp_Vecs.Length (C2)) loop
+                           declare
+                              I2 : constant Interp := Interp_Vecs.Element (C2, It_111);
+                           begin
+                              declare
+                                 CT : constant Node_Id :=
+                                   Common_Predef_Type (S, I1.Result_Type, I2.Result_Type, Lo, Hi);
+                              begin
+                                 if Node_Valid (CT) and then not Is_Universal (S, CT)
+                                   and then not Is_Root_Pref_Type (S, CT)
+                                   and then Is_Scalar (CT)
+                                 then
+                                    T := CT;
+                                    exit;
+                                 end if;
+                              end;
+                           end;
+                        end loop;
+                        exit when Node_Valid (T);
+                     end;
                   end loop;
                end if;
             end;
          end if;
 
          declare
-            LT : constant Node_Id := Resolve_Expr (S, Lo, T);
-            HT : constant Node_Id := Resolve_Expr (S, Hi, (if Node_Valid (T) then T else LT));
+            LT     : constant Node_Id := Resolve_Expr (S, Lo, T);
+            Hi_Exp : Node_Id := LT;
+            HT     : Node_Id := Nil_Node_Id;
          begin
+            if Node_Valid (T) then
+               Hi_Exp := T;
+            end if;
+            HT := Resolve_Expr (S, Hi, Hi_Exp);
             if Node_Valid (T) then
                Out_T := T;
             elsif Node_Valid (LT) then
@@ -13993,8 +14507,8 @@ package body A95_Sem.Exprs is
             Dim   : Positive;
             H_Lo  : Boolean := False;
             H_Hi  : Boolean := False;
-            Lo_V  : Static_Val := (Kind => SV_None, others => <>);
-            Hi_V  : Static_Val := (Kind => SV_None, others => <>);
+            Lo_V  : Static_Val := Make_SV_None;
+            Hi_V  : Static_Val := Make_SV_None;
          begin
             if AR.Elem_Kind /= An_Expression
               or else AR.Expr_Kind /= An_Attribute_Reference
@@ -14068,7 +14582,7 @@ package body A95_Sem.Exprs is
                   null;
             end case;
 
-         elsif R.Def_Kind in A_Discrete_Range | A_Discrete_Subtype_Definition then
+         elsif (R.Def_Kind = A_Discrete_Range or else R.Def_Kind = A_Discrete_Subtype_Definition) then
             case R.Disc_Range_Kind is
                when A_Discrete_Simple_Expression_Range =>
                   Resolve_Simple_Lo_Hi (R.C1, R.C2, Expected_T, Res);
@@ -14107,7 +14621,7 @@ package body A95_Sem.Exprs is
    end Resolve_Range;
 
    procedure Resolve_Range
-     (S          : in out Sem_Context;
+     (S          : Sem_Context;
       Rng        : Node_Id;
       Expected_T : Node_Id := Nil_Node_Id)
    is
@@ -14118,7 +14632,7 @@ package body A95_Sem.Exprs is
    end Resolve_Range;
 
    function Resolve_Name
-     (S           : in out Sem_Context;
+     (S           : Sem_Context;
       Name_Node   : Node_Id;
       Expected_T  : Node_Id := Nil_Node_Id;
       Require_Var : Boolean := False;
@@ -14134,22 +14648,30 @@ package body A95_Sem.Exprs is
             R     : constant Node_Rec := Get_Node (Name_Node);
             Found : Node_Vecs.Vector;
          begin
-            if R.Expr_Kind in An_Identifier | An_Operator_Symbol then
+            if (R.Expr_Kind = An_Identifier or else R.Expr_Kind = An_Operator_Symbol) then
                Found := Lookup_Direct (S, Lower_Name (Name_Node), Allow_Ops => True);
             elsif R.Expr_Kind = A_Selected_Component then
                declare
                   Owners : constant Node_Vecs.Vector := Try_Resolve_Scope_Prefixes (S, R.C1);
                begin
-                  for Owner of Owners loop
+                  for It_112 in 1 .. Natural (Node_Vecs.Length (Owners)) loop
                      declare
-                        Sub_Found : constant Node_Vecs.Vector :=
-                          Lookup_Selected
-                            (S, Owner, Lower_Name (R.C2),
-                             Include_Priv => Can_See_Private_Part (S, Owner));
+                        Owner : constant Node_Id := Node_Vecs.Element (Owners, It_112);
                      begin
-                        for D of Sub_Found loop
-                           Found.Append (D);
-                        end loop;
+                        declare
+                           Sub_Found : constant Node_Vecs.Vector :=
+                             Lookup_Selected
+                               (S, Owner, Lower_Name (R.C2),
+                                Include_Priv => Can_See_Private_Part (S, Owner));
+                        begin
+                           for It_113 in 1 .. Natural (Node_Vecs.Length (Sub_Found)) loop
+                              declare
+                                 D : constant Node_Id := Node_Vecs.Element (Sub_Found, It_113);
+                              begin
+                                 Node_Vecs.Append (Found, D);
+                              end;
+                           end loop;
+                        end;
                      end;
                   end loop;
                end;
@@ -14158,24 +14680,28 @@ package body A95_Sem.Exprs is
             declare
                Subps : Node_Vecs.Vector;
             begin
-               for Def of Found loop
+               for It_114 in 1 .. Natural (Node_Vecs.Length (Found)) loop
                   declare
-                     D : constant Node_Id := Decl_Of_Def_Name (Def);
+                     Def : constant Node_Id := Node_Vecs.Element (Found, It_114);
                   begin
-                     if Is_Subprogram_Decl (D) then
-                        if not Node_Valid (Expected_T)
-                          or else not Is_Access_To_Subprogram (Expected_T)
-                          or else Profiles_Conform (S, D, Expected_T, Conf_Subtype)
-                        then
-                           Subps.Append (Def);
+                     declare
+                        D : constant Node_Id := Decl_Of_Def_Name (Def);
+                     begin
+                        if Is_Subprogram_Decl (D) then
+                           if not Node_Valid (Expected_T)
+                             or else not Is_Access_To_Subprogram (Expected_T)
+                             or else Profiles_Conform (S, D, Expected_T, Conf_Subtype)
+                           then
+                              Node_Vecs.Append (Subps, Def);
+                           end if;
                         end if;
-                     end if;
+                     end;
                   end;
                end loop;
 
-               if Natural (Subps.Length) = 1 then
+               if Natural (Node_Vecs.Length (Subps)) = 1 then
                   declare
-                     Def  : constant Node_Id := Subps.First_Element;
+                     Def  : constant Node_Id := Node_Vecs.First_Element (Subps);
                      Decl : constant Node_Id := Decl_Of_Def_Name (Def);
                   begin
                      Set_Name_Sem (Name_Node, Def, Decl);
@@ -14212,33 +14738,45 @@ package body A95_Sem.Exprs is
                      Begin_Interp_Memo (Was_Active);
                      Collect_Interps (S, Name_Node, LHS_Raw);
                      Filter_And_Prefer_Interps (S, Name_Node, LHS_Raw, Nil_Node_Id, False, LHS_Filt);
-                     if Natural (LHS_Filt.Length) > 1 then
+                     if Natural (Interp_Vecs.Length (LHS_Filt)) > 1 then
                         Collect_Interps (S, RHS, RHS_Raw);
-                        for LI of LHS_Filt loop
+                        for It_115 in 1 .. Natural (Interp_Vecs.Length (LHS_Filt)) loop
                            declare
-                              LT  : constant Node_Id := LI.Result_Type;
-                              Dup : Boolean := False;
+                              LI : constant Interp := Interp_Vecs.Element (LHS_Filt, It_115);
                            begin
-                              if Node_Valid (LT) and then not Is_Limited_In_View (S, LT) then
-                                 for RI of RHS_Raw loop
-                                    if Interp_Matches_Expected (S, RHS, RI, LT, False) then
-                                       for MT of Matched_Ts loop
-                                          if Same_Type_Decl (MT, LT) then
-                                             Dup := True;
+                              declare
+                                 LT  : constant Node_Id := LI.Result_Type;
+                                 Dup : Boolean := False;
+                              begin
+                                 if Node_Valid (LT) and then not Is_Limited_In_View (S, LT) then
+                                    for It_116 in 1 .. Natural (Interp_Vecs.Length (RHS_Raw)) loop
+                                       declare
+                                          RI : constant Interp := Interp_Vecs.Element (RHS_Raw, It_116);
+                                       begin
+                                          if Interp_Matches_Expected (S, RHS, RI, LT, False) then
+                                             for It_117 in 1 .. Natural (Node_Vecs.Length (Matched_Ts)) loop
+                                                declare
+                                                   MT : constant Node_Id := Node_Vecs.Element (Matched_Ts, It_117);
+                                                begin
+                                                   if Same_Type_Decl (MT, LT) then
+                                                      Dup := True;
+                                                      exit;
+                                                   end if;
+                                                end;
+                                             end loop;
+                                             if not Dup then
+                                                Node_Vecs.Append (Matched_Ts, LT);
+                                             end if;
                                              exit;
                                           end if;
-                                       end loop;
-                                       if not Dup then
-                                          Matched_Ts.Append (LT);
-                                       end if;
-                                       exit;
-                                    end if;
-                                 end loop;
-                              end if;
+                                       end;
+                                    end loop;
+                                 end if;
+                              end;
                            end;
                         end loop;
-                        if Natural (Matched_Ts.Length) = 1 then
-                           Eff_Exp := Matched_Ts.First_Element;
+                        if Natural (Node_Vecs.Length (Matched_Ts)) = 1 then
+                           Eff_Exp := Node_Vecs.First_Element (Matched_Ts);
                         end if;
                      end if;
                      End_Interp_Memo (Was_Active);
@@ -14261,7 +14799,7 @@ package body A95_Sem.Exprs is
    end Resolve_Name;
 
    procedure Resolve_Name
-     (S              : in out Sem_Context;
+     (S              : Sem_Context;
       Name_Node      : Node_Id;
       Expected_T     : Node_Id := Nil_Node_Id;
       Require_Var    : Boolean := False;
@@ -14278,7 +14816,7 @@ package body A95_Sem.Exprs is
    -- Procedure / Entry / Attribute Procedure Call Statement Resolution
    -- =========================================================================
 
-   procedure Resolve_Call_Stmt (S : in out Sem_Context; Stmt : Node_Id) is
+   procedure Resolve_Call_Stmt (S : Sem_Context; Stmt : Node_Id) is
       SRec   : Node_Rec := Get_Node (Stmt);
       Called : constant Node_Id    := SRec.C1;
       Params : constant List_Slice := SRec.L1;
@@ -14289,7 +14827,7 @@ package body A95_Sem.Exprs is
       is
          NR : constant Node_Rec := Get_Node (Target_Name);
       begin
-         Defs.Clear;
+         Node_Vecs.Clear (Defs);
          if NR.Elem_Kind /= An_Expression then
             return;
          end if;
@@ -14300,13 +14838,17 @@ package body A95_Sem.Exprs is
                   Found : constant Node_Vecs.Vector :=
                     Lookup_Direct (S, Lower_Name (Target_Name), Allow_Ops => False);
                begin
-                  for D of Found loop
+                  for It_118 in 1 .. Natural (Node_Vecs.Length (Found)) loop
                      declare
-                        Decl : constant Node_Id := Decl_Of_Def_Name (D);
+                        D : constant Node_Id := Node_Vecs.Element (Found, It_118);
                      begin
-                        if Is_Callable_Procedure_In_Ctx (S, Decl) or else Is_Entry_Decl (Decl) then
-                           Defs.Append (D);
-                        end if;
+                        declare
+                           Decl : constant Node_Id := Decl_Of_Def_Name (D);
+                        begin
+                           if Is_Callable_Procedure_In_Ctx (S, Decl) or else Is_Entry_Decl (Decl) then
+                              Node_Vecs.Append (Defs, D);
+                           end if;
+                        end;
                      end;
                   end loop;
                end;
@@ -14316,26 +14858,34 @@ package body A95_Sem.Exprs is
                declare
                   Owners : constant Node_Vecs.Vector := Try_Resolve_Scope_Prefixes (S, NR.C1);
                begin
-                  if not Owners.Is_Empty then
-                     for Owner of Owners loop
+                  if not Node_Vecs.Is_Empty (Owners) then
+                     for It_119 in 1 .. Natural (Node_Vecs.Length (Owners)) loop
                         declare
-                           Found : constant Node_Vecs.Vector :=
-                             Lookup_Selected
-                               (S, Owner, Lower_Name (NR.C2),
-                                Include_Priv => Can_See_Private_Part (S, Owner));
+                           Owner : constant Node_Id := Node_Vecs.Element (Owners, It_119);
                         begin
-                           for D of Found loop
-                              declare
-                                 Decl : constant Node_Id := Decl_Of_Def_Name (D);
-                              begin
-                                 if Is_Callable_Procedure_In_Ctx (S, Decl) or else Is_Entry_Decl (Decl) then
-                                    Defs.Append (D);
-                                 end if;
-                              end;
-                           end loop;
+                           declare
+                              Found : constant Node_Vecs.Vector :=
+                                Lookup_Selected
+                                  (S, Owner, Lower_Name (NR.C2),
+                                   Include_Priv => Can_See_Private_Part (S, Owner));
+                           begin
+                              for It_120 in 1 .. Natural (Node_Vecs.Length (Found)) loop
+                                 declare
+                                    D : constant Node_Id := Node_Vecs.Element (Found, It_120);
+                                 begin
+                                    declare
+                                       Decl : constant Node_Id := Decl_Of_Def_Name (D);
+                                    begin
+                                       if Is_Callable_Procedure_In_Ctx (S, Decl) or else Is_Entry_Decl (Decl) then
+                                          Node_Vecs.Append (Defs, D);
+                                       end if;
+                                    end;
+                                 end;
+                              end loop;
+                           end;
                         end;
                      end loop;
-                     if not Defs.Is_Empty then
+                     if not Node_Vecs.Is_Empty (Defs) then
                         return;
                      end if;
                   end if;
@@ -14346,31 +14896,39 @@ package body A95_Sem.Exprs is
                   P_Interps : Interp_Vecs.Vector;
                begin
                   Collect_Interps (S, NR.C1, P_Interps);
-                  for PI of P_Interps loop
+                  for It_121 in 1 .. Natural (Interp_Vecs.Length (P_Interps)) loop
                      declare
-                        OT : Node_Id := PI.Result_Type;
+                        PI : constant Interp := Interp_Vecs.Element (P_Interps, It_121);
                      begin
-                        if Is_Access_To_Object (OT) then
-                           OT := Designated_Type (OT);
-                        end if;
-                        if Is_Task_Type (OT) or else Is_Protected_Type (OT) then
-                           declare
-                              Members : constant Node_Vecs.Vector :=
-                                Lookup_Member_In_Type (S, OT, Lower_Name (NR.C2));
-                           begin
-                              for D of Members loop
-                                 declare
-                                    Decl : constant Node_Id := Decl_Of_Def_Name (D);
-                                 begin
-                                    if Is_Callable_Procedure_Decl (Decl)
-                                      or else Is_Entry_Decl (Decl)
-                                    then
-                                       Defs.Append (D);
-                                    end if;
-                                 end;
-                              end loop;
-                           end;
-                        end if;
+                        declare
+                           OT : Node_Id := PI.Result_Type;
+                        begin
+                           if Is_Access_To_Object (OT) then
+                              OT := Designated_Type (OT);
+                           end if;
+                           if Is_Task_Type (OT) or else Is_Protected_Type (OT) then
+                              declare
+                                 Members : constant Node_Vecs.Vector :=
+                                   Lookup_Member_In_Type (S, OT, Lower_Name (NR.C2));
+                              begin
+                                 for It_122 in 1 .. Natural (Node_Vecs.Length (Members)) loop
+                                    declare
+                                       D : constant Node_Id := Node_Vecs.Element (Members, It_122);
+                                    begin
+                                       declare
+                                          Decl : constant Node_Id := Decl_Of_Def_Name (D);
+                                       begin
+                                          if Is_Callable_Procedure_Decl (Decl)
+                                            or else Is_Entry_Decl (Decl)
+                                          then
+                                             Node_Vecs.Append (Defs, D);
+                                          end if;
+                                       end;
+                                    end;
+                                 end loop;
+                              end;
+                           end if;
+                        end;
                      end;
                   end loop;
                end;
@@ -14395,7 +14953,7 @@ package body A95_Sem.Exprs is
                Sub_T : constant Node_Id := Resolve_Subtype_Mark (S, CR.C1);
                Num_A : constant Natural := List_Length (Params);
             begin
-               if AK not in A_Read_Attribute | A_Write_Attribute | An_Output_Attribute then
+               if (AK /= A_Read_Attribute and then AK /= A_Write_Attribute and then AK /= An_Output_Attribute) then
                   Sem_Error (S, Called, "attribute cannot be called as a procedure");
                   return;
                end if;
@@ -14430,59 +14988,63 @@ package body A95_Sem.Exprs is
          -- Case 2: Entry family call with parameters: T.E(Idx)(A, B);
          -- Parser stripped outer (A, B) into Params, leaving Called = A_Function_Call(T.E, [Idx])
          if CR.Elem_Kind = An_Expression
-           and then CR.Expr_Kind in A_Function_Call | An_Indexed_Component
+           and then (CR.Expr_Kind = A_Function_Call or else CR.Expr_Kind = An_Indexed_Component)
          then
             declare
                Inner_Targets : Node_Vecs.Vector;
             begin
                Collect_Call_Stmt_Targets (CR.C1, Inner_Targets);
-               for Def of Inner_Targets loop
+               for It_123 in 1 .. Natural (Node_Vecs.Length (Inner_Targets)) loop
                   declare
-                     Decl : constant Node_Id := Decl_Of_Def_Name (Def);
+                     Def : constant Node_Id := Node_Vecs.Element (Inner_Targets, It_123);
                   begin
-                     if Is_Entry_Decl (Decl) and then Node_Valid (Get_Node (Decl).C1) then
-                        -- Found entry family! Reclassify Called -> An_Indexed_Component
-                        declare
-                           Fam_Idx_T : constant Node_Id :=
-                             Get_Node (Get_Node (Decl).C1).Sem_Type;
-                           Idx_Expr  : constant Node_Id :=
-                             (if CR.Expr_Kind = A_Function_Call and then List_Length (CR.L1) >= 1
-                              then Get_Node (List_Item (CR.L1, 1)).C2
-                              elsif List_Length (CR.L1) >= 1
-                              then List_Item (CR.L1, 1)
-                              else Nil_Node_Id);
-                           Formals   : Formal_Vecs.Vector;
-                        begin
-                           -- Resolve prefix object if selected component
-                           if Get_Node (CR.C1).Expr_Kind = A_Selected_Component then
-                              Resolve_Expr (S, Get_Node (CR.C1).C1, Nil_Node_Id);
-                           end if;
-                           Set_Name_Sem (CR.C1, Def, Decl);
+                     declare
+                        Decl : constant Node_Id := Decl_Of_Def_Name (Def);
+                     begin
+                        if Is_Entry_Decl (Decl) and then Node_Valid (Get_Node (Decl).C1) then
+                           -- Found entry family! Reclassify Called -> An_Indexed_Component
+                           declare
+                              Fam_Idx_T : constant Node_Id :=
+                                Get_Node (Get_Node (Decl).C1).Sem_Type;
+                              Idx_Expr  : Node_Id := Nil_Node_Id;
+                              Formals   : Formal_Vecs.Vector;
+                           begin
+                              if CR.Expr_Kind = A_Function_Call and then List_Length (CR.L1) >= 1 then
+                                 Idx_Expr := Get_Node (List_Item (CR.L1, 1)).C2;
+                              elsif List_Length (CR.L1) >= 1 then
+                                 Idx_Expr := List_Item (CR.L1, 1);
+                              end if;
+                              -- Resolve prefix object if selected component
+                              if Get_Node (CR.C1).Expr_Kind = A_Selected_Component then
+                                 Resolve_Expr (S, Get_Node (CR.C1).C1, Nil_Node_Id);
+                              end if;
+                              Set_Name_Sem (CR.C1, Def, Decl);
 
-                           if Node_Valid (Idx_Expr) then
-                              Resolve_Expr (S, Idx_Expr, Fam_Idx_T);
-                              declare
-                                 C_Mut : Node_Rec := Get_Node (Called);
-                              begin
-                                 C_Mut.Expr_Kind := An_Indexed_Component;
-                                 C_Mut.L1        := Make_List_1 (Idx_Expr, Parent => Called);
-                                 C_Mut.Sem_Def   := Def;
-                                 C_Mut.Sem_Decl  := Decl;
-                                 Set_Node (Called, C_Mut);
-                              end;
-                           end if;
+                              if Node_Valid (Idx_Expr) then
+                                 Resolve_Expr (S, Idx_Expr, Fam_Idx_T);
+                                 declare
+                                    C_Mut : Node_Rec := Get_Node (Called);
+                                 begin
+                                    C_Mut.Expr_Kind := An_Indexed_Component;
+                                    C_Mut.L1        := Make_List_1 (Idx_Expr, Parent => Called);
+                                    C_Mut.Sem_Def   := Def;
+                                    C_Mut.Sem_Decl  := Decl;
+                                    Set_Node (Called, C_Mut);
+                                 end;
+                              end if;
 
-                           Flatten_Formals (S, Subp_Params (Decl), Formals);
-                           Bind_And_Check_Call_Args
-                             (S, Stmt, Decl, Formals, Params, Check_Disp => False);
+                              Flatten_Formals (S, Subp_Params (Decl), Formals);
+                              Bind_And_Check_Call_Args
+                                (S, Stmt, Decl, Formals, Params, Check_Disp => False);
 
-                           SRec.Stmt_Kind := An_Entry_Call_Statement;
-                           SRec.Sem_Def   := Def;
-                           SRec.Sem_Decl  := Decl;
-                           Set_Node (Stmt, SRec);
-                           return;
-                        end;
-                     end if;
+                              SRec.Stmt_Kind := An_Entry_Call_Statement;
+                              SRec.Sem_Def   := Def;
+                              SRec.Sem_Decl  := Decl;
+                              Set_Node (Stmt, SRec);
+                              return;
+                           end;
+                        end if;
+                     end;
                   end;
                end loop;
             end;
@@ -14498,46 +15060,50 @@ package body A95_Sem.Exprs is
             -- Special subcase: Entry family call with 0 entry params: T.E(Idx);
             -- Parser put [Idx] in Stmt.L1 and T.E in Stmt.C1!
             if List_Length (Params) = 1 then
-               for Def of Targets loop
+               for It_124 in 1 .. Natural (Node_Vecs.Length (Targets)) loop
                   declare
-                     Decl : constant Node_Id := Decl_Of_Def_Name (Def);
+                     Def : constant Node_Id := Node_Vecs.Element (Targets, It_124);
                   begin
-                     if Is_Entry_Decl (Decl) and then Node_Valid (Get_Node (Decl).C1)
-                       and then All_Params_Defaulted (S, Decl)
-                       and then not Node_Valid (Get_Node (List_Item (Params, 1)).C1)
-                     then
-                        declare
-                           Fam_Idx_T : constant Node_Id := Get_Node (Get_Node (Decl).C1).Sem_Type;
-                           Idx_Expr  : constant Node_Id := Get_Node (List_Item (Params, 1)).C2;
-                           Idx_Comp  : constant Node_Id :=
-                             New_Node (SRec.Unit, An_Expression, Get_Node (Stmt).Span);
-                           IC_Rec    : Node_Rec := Get_Node (Idx_Comp);
-                        begin
-                           if CR.Expr_Kind = A_Selected_Component then
-                              Resolve_Expr (S, CR.C1, Nil_Node_Id);
-                           end if;
-                           Set_Name_Sem (Called, Def, Decl);
+                     declare
+                        Decl : constant Node_Id := Decl_Of_Def_Name (Def);
+                     begin
+                        if Is_Entry_Decl (Decl) and then Node_Valid (Get_Node (Decl).C1)
+                          and then All_Params_Defaulted (S, Decl)
+                          and then not Node_Valid (Get_Node (List_Item (Params, 1)).C1)
+                        then
+                           declare
+                              Fam_Idx_T : constant Node_Id := Get_Node (Get_Node (Decl).C1).Sem_Type;
+                              Idx_Expr  : constant Node_Id := Get_Node (List_Item (Params, 1)).C2;
+                              Idx_Comp  : constant Node_Id :=
+                                New_Node (SRec.Unit, An_Expression, Get_Node (Stmt).Span);
+                              IC_Rec    : Node_Rec := Get_Node (Idx_Comp);
+                           begin
+                              if CR.Expr_Kind = A_Selected_Component then
+                                 Resolve_Expr (S, CR.C1, Nil_Node_Id);
+                              end if;
+                              Set_Name_Sem (Called, Def, Decl);
 
-                           Resolve_Expr (S, Idx_Expr, Fam_Idx_T);
+                              Resolve_Expr (S, Idx_Expr, Fam_Idx_T);
 
-                           IC_Rec.Expr_Kind := An_Indexed_Component;
-                           IC_Rec.C1        := Called;
-                           IC_Rec.L1        := Make_List_1 (Idx_Expr, Parent => Idx_Comp);
-                           IC_Rec.Sem_Def   := Def;
-                           IC_Rec.Sem_Decl  := Decl;
-                           Set_Node (Idx_Comp, IC_Rec);
-                           Set_Parent (Called, Idx_Comp);
-                           Set_Parent (Idx_Comp, Stmt);
+                              IC_Rec.Expr_Kind := An_Indexed_Component;
+                              IC_Rec.C1        := Called;
+                              IC_Rec.L1        := Make_List_1 (Idx_Expr, Parent => Idx_Comp);
+                              IC_Rec.Sem_Def   := Def;
+                              IC_Rec.Sem_Decl  := Decl;
+                              Set_Node (Idx_Comp, IC_Rec);
+                              Set_Parent (Called, Idx_Comp);
+                              Set_Parent (Idx_Comp, Stmt);
 
-                           SRec.Stmt_Kind := An_Entry_Call_Statement;
-                           SRec.C1        := Idx_Comp;
-                           SRec.L1        := Empty_Slice;
-                           SRec.Sem_Def   := Def;
-                           SRec.Sem_Decl  := Decl;
-                           Set_Node (Stmt, SRec);
-                           return;
-                        end;
-                     end if;
+                              SRec.Stmt_Kind := An_Entry_Call_Statement;
+                              SRec.C1        := Idx_Comp;
+                              SRec.L1        := Empty_Slice;
+                              SRec.Sem_Def   := Def;
+                              SRec.Sem_Decl  := Decl;
+                              Set_Node (Stmt, SRec);
+                              return;
+                           end;
+                        end if;
+                     end;
                   end;
                end loop;
             end if;
@@ -14547,25 +15113,29 @@ package body A95_Sem.Exprs is
                Was_Active : Boolean;
             begin
                Begin_Interp_Memo (Was_Active);
-               for Def of Targets loop
+               for It_125 in 1 .. Natural (Node_Vecs.Length (Targets)) loop
                   declare
-                     Decl    : constant Node_Id := Decl_Of_Def_Name (Def);
-                     Formals : Formal_Vecs.Vector;
+                     Def : constant Node_Id := Node_Vecs.Element (Targets, It_125);
                   begin
-                     Flatten_Formals (S, Subp_Params (Decl), Formals);
-                     if Try_Match_Args_To_Formals (S, Params, Formals, Allow_Class_W => True) then
-                        Matched.Append (Def);
-                     end if;
+                     declare
+                        Decl    : constant Node_Id := Decl_Of_Def_Name (Def);
+                        Formals : Formal_Vecs.Vector;
+                     begin
+                        Flatten_Formals (S, Subp_Params (Decl), Formals);
+                        if Try_Match_Args_To_Formals (S, Params, Formals, Allow_Class_W => True) then
+                           Node_Vecs.Append (Matched, Def);
+                        end if;
+                     end;
                   end;
                end loop;
                End_Interp_Memo (Was_Active);
             end;
 
-            if not Matched.Is_Empty then
+            if not Node_Vecs.Is_Empty (Matched) then
                -- RM 12.3(18): In a generic instance, calls to subprograms that became
                -- homographs after formal type substitution resolve to the clone of the
                -- subprogram resolved in the generic template (cc3011a, cc3011d).
-               if Natural (Matched.Length) > 1
+               if Natural (Node_Vecs.Length (Matched)) > 1
                  and then SRec.Is_Part_Of_Instance
                  and then Node_Valid (SRec.Sem_Inst_From)
                then
@@ -14574,32 +15144,36 @@ package body A95_Sem.Exprs is
                      Win_M  : Node_Id := Nil_Node_Id;
                   begin
                      if Node_Valid (Tmpl_D) then
-                        for M of Matched loop
+                        for It_126 in 1 .. Natural (Node_Vecs.Length (Matched)) loop
                            declare
-                              MD : constant Node_Id := Decl_Of_Def_Name (M);
+                              M : constant Node_Id := Node_Vecs.Element (Matched, It_126);
                            begin
-                              if Node_Valid (MD)
-                                and then (Get_Node (MD).Sem_Inst_From = Tmpl_D
-                                          or else (Node_Valid (Get_Node (MD).Sem_Decl)
-                                                   and then Get_Node (Get_Node (MD).Sem_Decl).Sem_Inst_From = Tmpl_D))
-                              then
-                                 Win_M := M;
-                                 exit;
-                              end if;
+                              declare
+                                 MD : constant Node_Id := Decl_Of_Def_Name (M);
+                              begin
+                                 if Node_Valid (MD)
+                                   and then (Get_Node (MD).Sem_Inst_From = Tmpl_D
+                                             or else (Node_Valid (Get_Node (MD).Sem_Decl)
+                                                      and then Get_Node (Get_Node (MD).Sem_Decl).Sem_Inst_From = Tmpl_D))
+                                 then
+                                    Win_M := M;
+                                    exit;
+                                 end if;
+                              end;
                            end;
                         end loop;
                         if Node_Valid (Win_M) then
-                           Matched.Clear;
-                           Matched.Append (Win_M);
+                           Node_Vecs.Clear (Matched);
+                           Node_Vecs.Append (Matched, Win_M);
                         end if;
                      end if;
                   end;
                end if;
-               if Natural (Matched.Length) > 1 then
+               if Natural (Node_Vecs.Length (Matched)) > 1 then
                   Sem_Error (S, Stmt, "ambiguous call statement");
                end if;
                declare
-                  Win_Def  : Node_Id := Matched.First_Element;
+                  Win_Def  : Node_Id := Node_Vecs.First_Element (Matched);
                   Win_Decl : Node_Id := Decl_Of_Def_Name (Win_Def);
                   Formals  : Formal_Vecs.Vector;
                   Anc_Mode_Override : Node_Id := Nil_Node_Id;
@@ -14621,20 +15195,24 @@ package body A95_Sem.Exprs is
                               TFs                 : Formal_Vecs.Vector;
                            begin
                               Flatten_Formals (S, Subp_Params (Tmpl_Decl), TFs);
-                              for FE of TFs loop
-                                 if Node_Valid (FE.Param_Type) then
-                                    declare
-                                       BT : constant Node_Id := Base_Type_Decl (FE.Param_Type);
-                                    begin
-                                       if Node_Valid (BT)
-                                         and then Get_Node (BT).Decl_Kind = A_Formal_Type_Declaration
-                                         and then not Is_Tagged (BT)
-                                       then
-                                          Has_Untagged_Formal := True;
-                                          exit;
-                                       end if;
-                                    end;
-                                 end if;
+                              for It_127 in 1 .. Natural (Formal_Vecs.Length (TFs)) loop
+                                 declare
+                                    FE : constant Formal_Param := Formal_Vecs.Element (TFs, It_127);
+                                 begin
+                                    if Node_Valid (FE.Param_Type) then
+                                       declare
+                                          BT : constant Node_Id := Base_Type_Decl (FE.Param_Type);
+                                       begin
+                                          if Node_Valid (BT)
+                                            and then Get_Node (BT).Decl_Kind = A_Formal_Type_Declaration
+                                            and then not Is_Tagged (BT)
+                                          then
+                                             Has_Untagged_Formal := True;
+                                             exit;
+                                          end if;
+                                       end;
+                                    end if;
+                                 end;
                               end loop;
                               if Has_Untagged_Formal then
                                  declare
@@ -14689,12 +15267,12 @@ package body A95_Sem.Exprs is
                         Anc_Fs : Formal_Vecs.Vector;
                      begin
                         Flatten_Formals (S, Subp_Params (Anc_Mode_Override), Anc_Fs);
-                        for FI in 1 .. Natural'Min (Natural (Formals.Length), Natural (Anc_Fs.Length)) loop
+                        for FI in 1 .. Natural'Min (Natural (Formal_Vecs.Length (Formals)), Natural (Formal_Vecs.Length (Anc_Fs))) loop
                            declare
-                              FE : Formal_Param := Formals.Element (FI);
+                              FE : Formal_Param := Formal_Vecs.Element (Formals, FI);
                            begin
-                              FE.Mode := Anc_Fs.Element (FI).Mode;
-                              Formals.Replace_Element (FI, FE);
+                              FE.Mode := Formal_Vecs.Element (Anc_Fs, FI).Mode;
+                              Formal_Vecs.Replace_Element (Formals, FI, FE);
                            end;
                         end loop;
                      end;
@@ -14729,8 +15307,7 @@ package body A95_Sem.Exprs is
                   Is_Proc_Acc : Boolean := False;
                begin
                   if Node_Valid (FT) and then Node_Valid (Get_Node (FT).C2) then
-                     Is_Proc_Acc := Get_Node (Get_Node (FT).C2).Access_Type_Kind in
-                       An_Access_To_Procedure | An_Access_To_Protected_Procedure;
+                     Is_Proc_Acc := (Get_Node (Get_Node (FT).C2).Access_Type_Kind = An_Access_To_Procedure or else Get_Node (Get_Node (FT).C2).Access_Type_Kind = An_Access_To_Protected_Procedure);
                   end if;
                   if Is_Proc_Acc then
                      declare

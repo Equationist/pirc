@@ -7,13 +7,13 @@
 
 package A95_Sem.Generics is
 
-   procedure Analyze_Generic_Decl (S : in out Sem_Context; Decl : Node_Id);
-   procedure Analyze_Generic_Instantiation (S : in out Sem_Context; Inst_Decl : Node_Id);
+   procedure Analyze_Generic_Decl (S : Sem_Context; Decl : Node_Id);
+   procedure Analyze_Generic_Instantiation (S : Sem_Context; Inst_Decl : Node_Id);
 
    -- Complete any generic instantiations whose generic body was not yet analyzed
    -- when the instantiation appeared (RM 12.3 / RM 10.1.3).
    procedure Complete_Pending_Instantiations
-     (S        : in out Sem_Context;
+     (S        : Sem_Context;
       Gen_Spec : Node_Id;
       Gen_Body : Node_Id);
 

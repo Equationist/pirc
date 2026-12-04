@@ -20,9 +20,9 @@ while [ -L "$SCRIPT_PATH" ]; do
 done
 SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-DIANA_BIN="$ROOT/frontends/diana/bin"
-DIANA2PIR="$SCRIPT_DIR/bin/diana2pir"
-ADA83_BIND="$SCRIPT_DIR/bin/ada83_bind"
+DIANA_BIN="${DIANA_BIN:-$ROOT/frontends/diana/bin}"
+DIANA2PIR="${DIANA2PIR:-$SCRIPT_DIR/bin/diana2pir}"
+ADA83_BIND="${ADA83_BIND:-$SCRIPT_DIR/bin/ada83_bind}"
 RTL_IMG="$SCRIPT_DIR/build/rtl_lib"
 PIRC="${PIRC:-$ROOT/build/pirc}"
 
@@ -81,11 +81,17 @@ require_nonempty() {
     fi
 }
 
+is_archive_file() {
+    local f="$1"
+    [ -f "$f" ] && [ "$(head -c 7 "$f" 2>/dev/null)" = "!<arch>" ]
+}
+
 PARSING_OPTS=1
 while [ $# -gt 0 ]; do
     if [ "$PARSING_OPTS" -eq 0 ]; then
         case "$1" in
-            *.o|*.a) EXTRA_LINK+=("$1") ;;
+            *.o) EXTRA_LINK+=("$1") ;;
+            *.a) if is_archive_file "$1"; then EXTRA_LINK+=("$1"); else SRCS+=("$1"); fi ;;
             *) SRCS+=("$1") ;;
         esac
         shift
@@ -115,7 +121,8 @@ while [ $# -gt 0 ]; do
         -l*|-Wl,*) EXTRA_LINK+=("$1") ;;
         -h|--help) usage 0 ;;
         -*) echo "ada83-pir: unknown option '$1'" >&2; usage 1 ;;
-        *.o|*.a) EXTRA_LINK+=("$1") ;;
+        *.o) EXTRA_LINK+=("$1") ;;
+        *.a) if is_archive_file "$1"; then EXTRA_LINK+=("$1"); else SRCS+=("$1"); fi ;;
         *) SRCS+=("$1") ;;
     esac
     shift

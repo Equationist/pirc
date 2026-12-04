@@ -125,7 +125,7 @@ package body A95_Parser.Exprs is
             when An_Identifier | A_Selected_Component =>
                return True;
             when An_Attribute_Reference =>
-               return Rec.Attr_Kind in A_Base_Attribute | A_Class_Attribute;
+               return (Rec.Attr_Kind = A_Base_Attribute or else Rec.Attr_Kind = A_Class_Attribute);
             when others =>
                return False;
          end case;
@@ -152,12 +152,15 @@ package body A95_Parser.Exprs is
       Lo : Node_Id;
       Hi : Node_Id) return Node_Id
    is
-      End_Sp : constant Source_Span :=
-        (if Node_Valid (Hi) then Node_Span (Hi) else Node_Span (Lo));
-      N      : constant Node_Id :=
-        New_Node (P.Unit, A_Definition, Span_From (Node_Span (Lo), End_Sp));
-      Rec    : Node_Rec := Get_Node (N);
+      End_Sp : Source_Span := Node_Span (Lo);
+      N      : Node_Id;
+      Rec    : Node_Rec;
    begin
+      if Node_Valid (Hi) then
+         End_Sp := Node_Span (Hi);
+      end if;
+      N   := New_Node (P.Unit, A_Definition, Span_From (Node_Span (Lo), End_Sp));
+      Rec := Get_Node (N);
       Rec.Def_Kind        := A_Constraint;
       Rec.Constraint_Kind := A_Simple_Expression_Range;
       Rec.C1              := Lo;
@@ -193,8 +196,11 @@ package body A95_Parser.Exprs is
         New_Node (P.Unit, A_Definition, Span_From (Node_Span (Lo), Node_Span (Hi)));
       Rec : Node_Rec := Get_Node (N);
    begin
-      Rec.Def_Kind        :=
-        (if For_Subtype then A_Discrete_Subtype_Definition else A_Discrete_Range);
+      if For_Subtype then
+         Rec.Def_Kind := A_Discrete_Subtype_Definition;
+      else
+         Rec.Def_Kind := A_Discrete_Range;
+      end if;
       Rec.Disc_Range_Kind := A_Discrete_Simple_Expression_Range;
       Rec.C1              := Lo;
       Rec.C2              := Hi;
@@ -212,8 +218,11 @@ package body A95_Parser.Exprs is
       N   : constant Node_Id := New_Node (P.Unit, A_Definition, Node_Span (Attr));
       Rec : Node_Rec := Get_Node (N);
    begin
-      Rec.Def_Kind        :=
-        (if For_Subtype then A_Discrete_Subtype_Definition else A_Discrete_Range);
+      if For_Subtype then
+         Rec.Def_Kind := A_Discrete_Subtype_Definition;
+      else
+         Rec.Def_Kind := A_Discrete_Range;
+      end if;
       Rec.Disc_Range_Kind := A_Discrete_Range_Attribute_Reference;
       Rec.C3              := Attr;
       Set_Node (N, Rec);
@@ -227,14 +236,20 @@ package body A95_Parser.Exprs is
       Constr      : Node_Id;
       For_Subtype : Boolean := False) return Node_Id
    is
-      End_Sp : constant Source_Span :=
-        (if Node_Valid (Constr) then Node_Span (Constr) else Node_Span (Mark));
-      N      : constant Node_Id :=
-        New_Node (P.Unit, A_Definition, Span_From (Node_Span (Mark), End_Sp));
-      Rec    : Node_Rec := Get_Node (N);
+      End_Sp : Source_Span := Node_Span (Mark);
+      N      : Node_Id;
+      Rec    : Node_Rec;
    begin
-      Rec.Def_Kind        :=
-        (if For_Subtype then A_Discrete_Subtype_Definition else A_Discrete_Range);
+      if Node_Valid (Constr) then
+         End_Sp := Node_Span (Constr);
+      end if;
+      N   := New_Node (P.Unit, A_Definition, Span_From (Node_Span (Mark), End_Sp));
+      Rec := Get_Node (N);
+      if For_Subtype then
+         Rec.Def_Kind := A_Discrete_Subtype_Definition;
+      else
+         Rec.Def_Kind := A_Discrete_Range;
+      end if;
       Rec.Disc_Range_Kind := A_Discrete_Subtype_Indication;
       Rec.C1              := Mark;
       Rec.C2              := Constr;
@@ -280,20 +295,20 @@ package body A95_Parser.Exprs is
    end Maybe_Refine_Unary_Prefix_Op;
 
    -- Forward declaration for factored relation continuation
-   function Finish_Relation (P : in out Parse_State; First : Node_Id) return Node_Id;
+   function Finish_Relation (P : Parse_State; First : Node_Id) return Node_Id;
 
    -- =========================================================================
    -- Expression Hierarchy (RM 4.4)
    -- =========================================================================
 
-   function Finish_Expression (P : in out Parse_State; First_Rel : Node_Id) return Node_Id is
+   function Finish_Expression (P : Parse_State; First_Rel : Node_Id) return Node_Id is
       type Logic_Op_Kind is
         (Logic_None, Logic_And, Logic_And_Then, Logic_Or, Logic_Or_Else, Logic_Xor);
 
       Left         : Node_Id := First_Rel;
       Active_Logic : Logic_Op_Kind := Logic_None;
    begin
-      while Cur_Kind (P) in Tok_And | Tok_Or | Tok_Xor loop
+      while (Cur_Kind (P) = Tok_And or else Cur_Kind (P) = Tok_Or or else Cur_Kind (P) = Tok_Xor) loop
          declare
             Op_Sp      : Source_Span := Cur (P).Span;
             Next_Logic : Logic_Op_Kind;
@@ -391,13 +406,13 @@ package body A95_Parser.Exprs is
       return Left;
    end Finish_Expression;
 
-   function Parse_Expression (P : in out Parse_State) return Node_Id is
+   function Parse_Expression (P : Parse_State) return Node_Id is
       First_Rel : constant Node_Id := Parse_Relation (P);
    begin
       return Finish_Expression (P, First_Rel);
    end Parse_Expression;
 
-   function Finish_Relation (P : in out Parse_State; First : Node_Id) return Node_Id is
+   function Finish_Relation (P : Parse_State; First : Node_Id) return Node_Id is
       Left : constant Node_Id := First;
    begin
       case Cur_Kind (P) is
@@ -457,15 +472,19 @@ package body A95_Parser.Exprs is
                      Hi : constant Node_Id := Parse_Simple_Expression (P);
                   begin
                      Target := Make_Simple_Range_Constraint (P, RHS, Hi);
-                     EK :=
-                       (if Is_Not then A_Not_In_Range_Membership_Test
-                        else An_In_Range_Membership_Test);
+                     if Is_Not then
+                        EK := A_Not_In_Range_Membership_Test;
+                     else
+                        EK := An_In_Range_Membership_Test;
+                     end if;
                   end;
                elsif Is_Range_Attr (RHS) then
                   Target := Make_Attr_Range_Constraint (P, RHS);
-                  EK :=
-                    (if Is_Not then A_Not_In_Range_Membership_Test
-                     else An_In_Range_Membership_Test);
+                  if Is_Not then
+                     EK := A_Not_In_Range_Membership_Test;
+                  else
+                     EK := An_In_Range_Membership_Test;
+                  end if;
                else
                   if not Is_Subtype_Mark_Shape (RHS) then
                      Error_Span
@@ -473,9 +492,11 @@ package body A95_Parser.Exprs is
                         "expected range or subtype mark in membership test");
                   end if;
                   Target := RHS;
-                  EK :=
-                    (if Is_Not then A_Not_In_Type_Membership_Test
-                     else An_In_Type_Membership_Test);
+                  if Is_Not then
+                     EK := A_Not_In_Type_Membership_Test;
+                  else
+                     EK := An_In_Type_Membership_Test;
+                  end if;
                end if;
 
                declare
@@ -500,13 +521,13 @@ package body A95_Parser.Exprs is
       end case;
    end Finish_Relation;
 
-   function Parse_Relation (P : in out Parse_State) return Node_Id is
+   function Parse_Relation (P : Parse_State) return Node_Id is
       First : constant Node_Id := Parse_Simple_Expression (P);
    begin
       return Finish_Relation (P, First);
    end Parse_Relation;
 
-   function Parse_Simple_Expression (P : in out Parse_State) return Node_Id is
+   function Parse_Simple_Expression (P : Parse_State) return Node_Id is
       Left : Node_Id;
    begin
       -- Optional leading unary adding operator (+ / -)
@@ -533,7 +554,7 @@ package body A95_Parser.Exprs is
       end if;
 
       -- Binary adding operators (+, -, &)
-      while Cur_Kind (P) in Tok_Plus | Tok_Minus | Tok_Ampersand loop
+      while (Cur_Kind (P) = Tok_Plus or else Cur_Kind (P) = Tok_Minus or else Cur_Kind (P) = Tok_Ampersand) loop
          declare
             K     : constant Token_Kind := Cur_Kind (P);
             Op_Sp : constant Source_Span := Cur (P).Span;
@@ -557,10 +578,10 @@ package body A95_Parser.Exprs is
       return Left;
    end Parse_Simple_Expression;
 
-   function Parse_Term (P : in out Parse_State) return Node_Id is
+   function Parse_Term (P : Parse_State) return Node_Id is
       Left : Node_Id := Parse_Factor (P);
    begin
-      while Cur_Kind (P) in Tok_Star | Tok_Slash | Tok_Mod | Tok_Rem loop
+      while (Cur_Kind (P) = Tok_Star or else Cur_Kind (P) = Tok_Slash or else Cur_Kind (P) = Tok_Mod or else Cur_Kind (P) = Tok_Rem) loop
          declare
             K     : constant Token_Kind := Cur_Kind (P);
             Op_Sp : constant Source_Span := Cur (P).Span;
@@ -586,7 +607,7 @@ package body A95_Parser.Exprs is
       return Left;
    end Parse_Term;
 
-   function Parse_Factor (P : in out Parse_State) return Node_Id is
+   function Parse_Factor (P : Parse_State) return Node_Id is
    begin
       if Cur_Kind (P) = Tok_Abs then
          declare
@@ -646,7 +667,7 @@ package body A95_Parser.Exprs is
    -- Allocator Helper (RM 4.8)
    -- =========================================================================
 
-   function Parse_Allocator (P : in out Parse_State) return Node_Id is
+   function Parse_Allocator (P : Parse_State) return Node_Id is
       Start_Sp : constant Source_Span := Cur (P).Span;
       Mark     : Node_Id;
    begin
@@ -702,7 +723,7 @@ package body A95_Parser.Exprs is
          Sub_Id : Node_Id;
          Alloc  : Node_Id;
       begin
-         if Cur_Kind (P) in Tok_Range | Tok_Digits | Tok_Delta | Tok_LParen then
+         if (Cur_Kind (P) = Tok_Range or else Cur_Kind (P) = Tok_Digits or else Cur_Kind (P) = Tok_Delta or else Cur_Kind (P) = Tok_LParen) then
             Constr := A95_Parser.Decls.Parse_Constraint (P);
             if Node_Valid (Constr) then
                End_Sp := Node_Span (Constr);
@@ -738,7 +759,7 @@ package body A95_Parser.Exprs is
    -- Primary (RM 4.4)
    -- =========================================================================
 
-   function Parse_Primary (P : in out Parse_State) return Node_Id is
+   function Parse_Primary (P : Parse_State) return Node_Id is
       Tok : constant Token := Cur (P);
    begin
       case Tok.Kind is
@@ -772,7 +793,11 @@ package body A95_Parser.Exprs is
                Rec : Node_Rec := Get_Node (N);
             begin
                Rec.Expr_Kind := A_Null_Literal;
-               Rec.Name      := (if Tok.Text /= Nil_Name_Id then Tok.Text else Intern ("null"));
+               if Tok.Text /= Nil_Name_Id then
+                  Rec.Name := Tok.Text;
+               else
+                  Rec.Name := Intern ("null");
+               end if;
                Set_Node (N, Rec);
                Advance (P);
                return N;
@@ -782,7 +807,7 @@ package body A95_Parser.Exprs is
             -- Prefix operator call, attribute, or expanded name on operator symbol:
             -- "+"(A, B), "+"'Access, or "+".X (RM 4.1.3(4))
             if Is_Operator_Literal (Name_Text (Tok.Text))
-              and then Peek_Kind (P) in Tok_LParen | Tok_Tick | Tok_Dot
+              and then (Peek_Kind (P) = Tok_LParen or else Peek_Kind (P) = Tok_Tick or else Peek_Kind (P) = Tok_Dot)
             then
                return Parse_Name (P);
             end if;
@@ -816,7 +841,7 @@ package body A95_Parser.Exprs is
    -- Names (RM 4.1) & Qualified Expressions (RM 4.7)
    -- =========================================================================
 
-   function Parse_Name (P : in out Parse_State) return Node_Id is
+   function Parse_Name (P : Parse_State) return Node_Id is
       Tok    : constant Token := Cur (P);
       Prefix : Node_Id;
 
@@ -972,15 +997,12 @@ package body A95_Parser.Exprs is
                         -- attributes (T'Pos(X), T'Max(A,B), M'Mod(X), etc.) leave (...)
                         -- for the next loop iteration as A_Function_Call.
                         if Cur_Kind (P) = Tok_LParen
-                          and then AK in A_First_Attribute
-                                       | A_Last_Attribute
-                                       | A_Length_Attribute
-                                       | A_Range_Attribute
+                          and then (AK = A_First_Attribute or else AK = A_Last_Attribute or else AK = A_Length_Attribute or else AK = A_Range_Attribute)
                         then
                            Advance (P); -- '('
                            if Cur_Kind (P) /= Tok_RParen then
                               loop
-                                 Args.Append (Parse_Expression (P));
+                                 Node_Vecs.Append (Args, Parse_Expression (P));
                                  exit when not Match (P, Tok_Comma);
                               end loop;
                            end if;
@@ -1000,7 +1022,7 @@ package body A95_Parser.Exprs is
                            Rec.Is_Class_Wide := (AK = A_Class_Attribute);
                            Rec.C1            := Prefix;
                            Rec.C2            := Attr_Id;
-                           if not Args.Is_Empty then
+                           if not Node_Vecs.Is_Empty (Args) then
                               Rec.L1 := Make_List (Args, Parent => Attr_Node);
                            end if;
                            Set_Node (Attr_Node, Rec);
@@ -1058,7 +1080,7 @@ package body A95_Parser.Exprs is
                         Set_Node (Call, Rec);
                      end;
                      Link_Child (Prefix, Call);
-                     Maybe_Refine_Unary_Prefix_Op (Prefix, Natural (Assocs.Length));
+                     Maybe_Refine_Unary_Prefix_Op (Prefix, Natural (Node_Vecs.Length (Assocs)));
                      Prefix := Call;
                   end;
 
@@ -1102,8 +1124,7 @@ package body A95_Parser.Exprs is
                            Assocs     : Node_Vecs.Vector;
                            Call       : Node_Id;
                         begin
-                           Assocs.Append
-                             (Make_Param_Assoc
+                           Node_Vecs.Append (Assocs, Make_Param_Assoc
                                 (P, Nil_Node_Id, First_Expr, Node_Span (First_Expr)));
 
                            if Match (P, Tok_Comma) then
@@ -1111,8 +1132,8 @@ package body A95_Parser.Exprs is
                                  Rest : constant Node_Vecs.Vector :=
                                    Parse_Association_List (P, A_Parameter_Association);
                               begin
-                                 for Item of Rest loop
-                                    Assocs.Append (Item);
+                                 for I in 1 .. Natural (Node_Vecs.Length (Rest)) loop
+                                    Node_Vecs.Append (Assocs, Node_Vecs.Element (Rest, I));
                                  end loop;
                               end;
                            end if;
@@ -1132,7 +1153,7 @@ package body A95_Parser.Exprs is
                               Set_Node (Call, Rec);
                            end;
                            Link_Child (Prefix, Call);
-                           Maybe_Refine_Unary_Prefix_Op (Prefix, Natural (Assocs.Length));
+                           Maybe_Refine_Unary_Prefix_Op (Prefix, Natural (Node_Vecs.Length (Assocs)));
                            Prefix := Call;
                         end;
                      end if;
@@ -1151,7 +1172,7 @@ package body A95_Parser.Exprs is
    -- Subtype Mark (RM 3.2.2)
    -- =========================================================================
 
-   function Parse_Subtype_Mark (P : in out Parse_State) return Node_Id is
+   function Parse_Subtype_Mark (P : Parse_State) return Node_Id is
       Tok  : constant Token := Cur (P);
       Mark : Node_Id;
    begin
@@ -1182,8 +1203,7 @@ package body A95_Parser.Exprs is
       -- Optional 'Base or 'Class attributes (and combinations such as T'Base'Class)
       while Cur_Kind (P) = Tok_Tick
         and then Peek_Kind (P) = Tok_Ident
-        and then Classify_Attribute (Name_Text (Peek (P).Text))
-                   in A_Base_Attribute | A_Class_Attribute
+        and then (Classify_Attribute (Name_Text (Peek (P).Text)) = A_Base_Attribute or else Classify_Attribute (Name_Text (Peek (P).Text)) = A_Class_Attribute)
       loop
          Advance (P); -- '''
          declare
@@ -1215,7 +1235,7 @@ package body A95_Parser.Exprs is
    -- Ranges & Discrete Ranges (RM 3.5, 3.6.1)
    -- =========================================================================
 
-   function Parse_Range (P : in out Parse_State) return Node_Id is
+   function Parse_Range (P : Parse_State) return Node_Id is
       Lo : Node_Id;
    begin
       -- Accept optional leading 'range' keyword if caller did not consume it
@@ -1241,7 +1261,7 @@ package body A95_Parser.Exprs is
    end Parse_Range;
 
    function Parse_Discrete_Range
-     (P           : in out Parse_State;
+     (P           : Parse_State;
       For_Subtype : Boolean := False) return Node_Id
    is
       First : constant Node_Id := Parse_Simple_Expression (P);
@@ -1276,7 +1296,7 @@ package body A95_Parser.Exprs is
    -- Discrete Choice List (RM 3.8.1, 4.3.3, 5.4)
    -- =========================================================================
 
-   function Parse_Single_Discrete_Choice (P : in out Parse_State) return Node_Id is
+   function Parse_Single_Discrete_Choice (P : Parse_State) return Node_Id is
    begin
       if Cur_Kind (P) = Tok_Others then
          declare
@@ -1312,11 +1332,11 @@ package body A95_Parser.Exprs is
       end;
    end Parse_Single_Discrete_Choice;
 
-   function Parse_Discrete_Choice_List (P : in out Parse_State) return Asis.Store.Node_Vecs.Vector is
+   function Parse_Discrete_Choice_List (P : Parse_State) return Asis.Store.Node_Vecs.Vector is
       Result : Node_Vecs.Vector;
    begin
       loop
-         Result.Append (Parse_Single_Discrete_Choice (P));
+         Node_Vecs.Append (Result, Parse_Single_Discrete_Choice (P));
          exit when not Match (P, Tok_Bar);
       end loop;
       return Result;
@@ -1355,7 +1375,7 @@ package body A95_Parser.Exprs is
       Rec : Node_Rec := Get_Node (N);
    begin
       Rec.Assoc_Kind := Assoc_Kind;
-      if not Choices.Is_Empty then
+      if not Node_Vecs.Is_Empty (Choices) then
          Rec.L1 := Make_List (Choices, Parent => N);
       end if;
       Rec.C2 := Val;
@@ -1364,34 +1384,35 @@ package body A95_Parser.Exprs is
       return N;
    end Make_Component_Assoc;
 
-   function Try_Parse_Range_Choice
-     (P             : in out Parse_State;
+   procedure Try_Parse_Range_Choice
+     (P             : Parse_State;
       First_Simple  : Node_Id;
       First_Choice  : out Node_Id;
-      Must_Be_Array : in out Boolean) return Boolean
+      Must_Be_Array : in out Boolean;
+      Matched       : out Boolean)
    is
    begin
       First_Choice := Nil_Node_Id;
+      Matched      := False;
       if Cur_Kind (P) = Tok_Dot_Dot then
          Advance (P);
          First_Choice  := Make_Discrete_Simple_Range (P, First_Simple, Parse_Simple_Expression (P));
          Must_Be_Array := True;
-         return True;
+         Matched       := True;
       elsif Cur_Kind (P) = Tok_Range then
          Advance (P);
          First_Choice  := Make_Discrete_Subtype_Ind (P, First_Simple, Parse_Range (P));
          Must_Be_Array := True;
-         return True;
-      elsif Is_Range_Attr (First_Simple) and then Cur_Kind (P) in Tok_Bar | Tok_Arrow then
+         Matched       := True;
+      elsif Is_Range_Attr (First_Simple) and then (Cur_Kind (P) = Tok_Bar or else Cur_Kind (P) = Tok_Arrow) then
          First_Choice  := Make_Discrete_Attr_Range (P, First_Simple);
          Must_Be_Array := True;
-         return True;
+         Matched       := True;
       end if;
-      return False;
    end Try_Parse_Range_Choice;
 
    procedure Finish_Named_Component_Assoc
-     (P             : in out Parse_State;
+     (P             : Parse_State;
       First_Choice  : Node_Id;
       Start_Sp      : Source_Span;
       Assocs        : in out Node_Vecs.Vector;
@@ -1403,7 +1424,7 @@ package body A95_Parser.Exprs is
       if Choice_Forces_Array (First_Choice) then
          Must_Be_Array := True;
       end if;
-      Choices.Append (First_Choice);
+      Node_Vecs.Append (Choices, First_Choice);
       while Match (P, Tok_Bar) loop
          declare
             Next_C : constant Node_Id := Parse_Single_Discrete_Choice (P);
@@ -1411,7 +1432,7 @@ package body A95_Parser.Exprs is
             if Choice_Forces_Array (Next_C) then
                Must_Be_Array := True;
             end if;
-            Choices.Append (Next_C);
+            Node_Vecs.Append (Choices, Next_C);
          end;
       end loop;
 
@@ -1420,14 +1441,13 @@ package body A95_Parser.Exprs is
          Val : constant Node_Id := Parse_Expression (P);
       begin
          Has_Named := True;
-         Assocs.Append
-           (Make_Component_Assoc
+         Node_Vecs.Append (Assocs, Make_Component_Assoc
               (P, A_Record_Component_Association, Choices, Val, Start_Sp));
       end;
    end Finish_Named_Component_Assoc;
 
    procedure Parse_Next_Component_Assoc
-     (P              : in out Parse_State;
+     (P              : Parse_State;
       Assocs         : in out Node_Vecs.Vector;
       Has_Positional : in out Boolean;
       Has_Named      : in out Boolean;
@@ -1445,10 +1465,9 @@ package body A95_Parser.Exprs is
             Advance (P);
             Expect (P, Tok_Arrow, "expected '=>' after 'others'");
             Val := Parse_Expression (P);
-            Choices.Append (Others_Node);
+            Node_Vecs.Append (Choices, Others_Node);
             Has_Others := True;
-            Assocs.Append
-              (Make_Component_Assoc
+            Node_Vecs.Append (Assocs, Make_Component_Assoc
                  (P, A_Record_Component_Association, Choices, Val, Start_Sp));
             return;
          end;
@@ -1457,8 +1476,10 @@ package body A95_Parser.Exprs is
       declare
          First_Simple : constant Node_Id := Parse_Simple_Expression (P);
          First_Choice : Node_Id;
+         Is_Range     : Boolean;
       begin
-         if Try_Parse_Range_Choice (P, First_Simple, First_Choice, Must_Be_Array) then
+         Try_Parse_Range_Choice (P, First_Simple, First_Choice, Must_Be_Array, Is_Range);
+         if Is_Range then
             Finish_Named_Component_Assoc
               (P, First_Choice, Start_Sp, Assocs, Has_Named, Must_Be_Array);
          else
@@ -1466,14 +1487,13 @@ package body A95_Parser.Exprs is
                First_Expr : constant Node_Id :=
                  Finish_Expression (P, Finish_Relation (P, First_Simple));
             begin
-               if Cur_Kind (P) in Tok_Bar | Tok_Arrow then
+               if (Cur_Kind (P) = Tok_Bar or else Cur_Kind (P) = Tok_Arrow) then
                   Finish_Named_Component_Assoc
                     (P, First_Expr, Start_Sp, Assocs, Has_Named, Must_Be_Array);
                else
                   -- Positional component expression
                   Has_Positional := True;
-                  Assocs.Append
-                    (Make_Component_Assoc
+                  Node_Vecs.Append (Assocs, Make_Component_Assoc
                        (P, A_Record_Component_Association, Choices, First_Expr, Start_Sp));
                end if;
             end;
@@ -1483,21 +1503,25 @@ package body A95_Parser.Exprs is
 
    procedure Set_Assoc_Kinds (Assocs : Node_Vecs.Vector; Kind : Association_Kinds) is
    begin
-      for A of Assocs loop
-         if Node_Valid (A) then
-            declare
-               Rec : Node_Rec := Get_Node (A);
-            begin
-               if Rec.Assoc_Kind /= Kind then
-                  Rec.Assoc_Kind := Kind;
-                  Set_Node (A, Rec);
-               end if;
-            end;
-         end if;
+      for I in 1 .. Natural (Node_Vecs.Length (Assocs)) loop
+         declare
+            A : constant Node_Id := Node_Vecs.Element (Assocs, I);
+         begin
+            if Node_Valid (A) then
+               declare
+                  Rec : Node_Rec := Get_Node (A);
+               begin
+                  if Rec.Assoc_Kind /= Kind then
+                     Rec.Assoc_Kind := Kind;
+                     Set_Node (A, Rec);
+                  end if;
+               end;
+            end if;
+         end;
       end loop;
    end Set_Assoc_Kinds;
 
-   function Parse_Paren_Or_Aggregate (P : in out Parse_State) return Node_Id is
+   function Parse_Paren_Or_Aggregate (P : Parse_State) return Node_Id is
       LParen_Sp      : constant Source_Span := Cur (P).Span;
       Assocs         : Node_Vecs.Vector;
       Has_Positional : Boolean := False;
@@ -1549,8 +1573,10 @@ package body A95_Parser.Exprs is
             Item_Sp      : constant Source_Span := Cur (P).Span;
             First_Simple : constant Node_Id := Parse_Simple_Expression (P);
             First_Choice : Node_Id;
+            Is_Range     : Boolean;
          begin
-            if Try_Parse_Range_Choice (P, First_Simple, First_Choice, Must_Be_Array) then
+            Try_Parse_Range_Choice (P, First_Simple, First_Choice, Must_Be_Array, Is_Range);
+            if Is_Range then
                Finish_Named_Component_Assoc
                  (P, First_Choice, Item_Sp, Assocs, Has_Named, Must_Be_Array);
             else
@@ -1619,7 +1645,7 @@ package body A95_Parser.Exprs is
                   end if;
 
                   -- Named association starting with First_Expr
-                  if Cur_Kind (P) in Tok_Bar | Tok_Arrow then
+                  if (Cur_Kind (P) = Tok_Bar or else Cur_Kind (P) = Tok_Arrow) then
                      Finish_Named_Component_Assoc
                        (P, First_Expr, Item_Sp, Assocs, Has_Named, Must_Be_Array);
                   elsif Cur_Kind (P) = Tok_Comma then
@@ -1628,8 +1654,7 @@ package body A95_Parser.Exprs is
                         Empty_Choices : Node_Vecs.Vector;
                      begin
                         Has_Positional := True;
-                        Assocs.Append
-                          (Make_Component_Assoc
+                        Node_Vecs.Append (Assocs, Make_Component_Assoc
                              (P, A_Record_Component_Association,
                               Empty_Choices, First_Expr, Item_Sp));
                      end;
@@ -1700,7 +1725,7 @@ package body A95_Parser.Exprs is
    -- =========================================================================
 
    function Parse_Association_List
-     (P          : in out Parse_State;
+     (P          : Parse_State;
       Assoc_Kind : Asis.Association_Kinds) return Asis.Store.Node_Vecs.Vector
    is
       Result : Node_Vecs.Vector;
@@ -1717,10 +1742,10 @@ package body A95_Parser.Exprs is
                Val       : Node_Id;
                Assoc     : Node_Id;
             begin
-               if Cur_Kind (P) = Tok_Ident and then Peek_Kind (P) in Tok_Bar | Tok_Arrow then
+               if Cur_Kind (P) = Tok_Ident and then (Peek_Kind (P) = Tok_Bar or else Peek_Kind (P) = Tok_Arrow) then
                   loop
                      if Cur_Kind (P) = Tok_Ident then
-                        Selectors.Append (Make_Ident_Expr (P, Cur (P)));
+                        Node_Vecs.Append (Selectors, Make_Ident_Expr (P, Cur (P)));
                         Advance (P);
                      else
                         Error_Cur (P, "expected discriminant selector name");
@@ -1737,14 +1762,14 @@ package body A95_Parser.Exprs is
                   Rec : Node_Rec := Get_Node (Assoc);
                begin
                   Rec.Assoc_Kind := A_Discriminant_Association;
-                  if not Selectors.Is_Empty then
+                  if not Node_Vecs.Is_Empty (Selectors) then
                      Rec.L1 := Make_List (Selectors, Parent => Assoc);
                   end if;
                   Rec.C2 := Val;
                   Set_Node (Assoc, Rec);
                end;
                Link_Child (Val, Assoc);
-               Result.Append (Assoc);
+               Node_Vecs.Append (Result, Assoc);
             end;
          else
             declare
@@ -1780,7 +1805,7 @@ package body A95_Parser.Exprs is
                end;
                Link_Child (Formal, Assoc);
                Link_Child (Actual, Assoc);
-               Result.Append (Assoc);
+               Node_Vecs.Append (Result, Assoc);
             end;
          end if;
 

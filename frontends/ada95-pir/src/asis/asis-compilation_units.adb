@@ -47,8 +47,9 @@ package body Asis.Compilation_Units is
       All_U  : constant Asis.Store.Unit_Vecs.Vector := Asis.Store.Context_Units (Ctx_Id);
       New_Id : Unit_Id;
    begin
-      for U of All_U loop
+      for I in 1 .. Natural (Asis.Store.Unit_Vecs.Length (All_U)) loop
          declare
+            U   : constant Unit_Id := Asis.Store.Unit_Vecs.Element (All_U, I);
             Rec : constant Asis.Store.Unit_Rec := Asis.Store.Get_Unit (U);
          begin
             if Rec.Kind = Kind
@@ -80,8 +81,9 @@ package body Asis.Compilation_Units is
          return Target;
       end if;
 
-      for U of All_U loop
+      for I in 1 .. Natural (Asis.Store.Unit_Vecs.Length (All_U)) loop
          declare
+            U   : constant Unit_Id := Asis.Store.Unit_Vecs.Element (All_U, I);
             Rec : constant Asis.Store.Unit_Rec := Asis.Store.Get_Unit (U);
          begin
             if Rec.Kind = T_Rec.Kind
@@ -92,7 +94,7 @@ package body Asis.Compilation_Units is
          end;
       end loop;
 
-      if T_Rec.Kind in A_Nonexistent_Declaration | A_Nonexistent_Body then
+      if (T_Rec.Kind = A_Nonexistent_Declaration or else T_Rec.Kind = A_Nonexistent_Body) then
          return Get_Or_Create_Nonexistent (Ctx_Id, To_String (T_Rec.Full_Name), T_Rec.Kind);
       end if;
 
@@ -111,8 +113,8 @@ package body Asis.Compilation_Units is
 
    function Has_Dot (S : String) return Boolean is
    begin
-      for C of S loop
-         if C = '.' then
+      for I in S'Range loop
+         if S (I) = '.' then
             return True;
          end if;
       end loop;
@@ -124,14 +126,14 @@ package body Asis.Compilation_Units is
       Vec    : Asis.Store.Unit_Vecs.Vector) return Asis.Compilation_Unit_List
    is
    begin
-      if Vec.Is_Empty then
+      if Asis.Store.Unit_Vecs.Is_Empty (Vec) then
          return Nil_Compilation_Unit_List;
       end if;
       declare
-         Result : Asis.Compilation_Unit_List (1 .. List_Index (Vec.Length));
+         Result : Asis.Compilation_Unit_List (1 .. List_Index (Asis.Store.Unit_Vecs.Length (Vec)));
       begin
-         for I in 1 .. Natural (Vec.Length) loop
-            Result (List_Index (I)) := Asis.Store.Make_CU (Ctx_Id, Vec.Element (I));
+         for I in 1 .. Natural (Asis.Store.Unit_Vecs.Length (Vec)) loop
+            Result (List_Index (I)) := Asis.Store.Make_CU (Ctx_Id, Asis.Store.Unit_Vecs.Element (Vec, I));
          end loop;
          return Result;
       end;
@@ -142,15 +144,9 @@ package body Asis.Compilation_Units is
       U   : Unit_Id)
    is
    begin
-      if U = Nil_Unit_Id then
-         return;
+      if U /= Nil_Unit_Id then
+         Asis.Store.Unit_Vecs.Append_Unique (Vec, U);
       end if;
-      for Existing of Vec loop
-         if Existing = U then
-            return;
-         end if;
-      end loop;
-      Vec.Append (U);
    end Append_Unique;
 
    function Decl_First_Name (N : Node_Id) return String is
@@ -203,7 +199,7 @@ package body Asis.Compilation_Units is
          return Not_An_Origin;
       end if;
       K := Asis.Store.Get_Unit (U).Kind;
-      if K in Not_A_Unit | An_Unknown_Unit | A_Nonexistent_Declaration | A_Nonexistent_Body then
+      if (K = Not_A_Unit or else K = An_Unknown_Unit or else K = A_Nonexistent_Declaration or else K = A_Nonexistent_Body) then
          return Not_An_Origin;
       end if;
       return Asis.Store.Get_Unit (U).Origin;
@@ -218,9 +214,7 @@ package body Asis.Compilation_Units is
            ("Asis.Compilation_Units.Enclosing_Context", "Nil_Compilation_Unit");
       end if;
 
-      return Result : Asis.Context do
-         Result.Id := Asis.Store.CU_Ctx (Compilation_Unit);
-      end return;
+      return (Id => Asis.Store.CU_Ctx (Compilation_Unit));
    end Enclosing_Context;
 
    function Enclosing_Container
@@ -286,11 +280,19 @@ package body Asis.Compilation_Units is
    begin
       Ensure_Open_Context (The_Context, "Asis.Compilation_Units.Library_Unit_Declarations");
       Ctx_Id := Asis.Store.Get_Context_Id (The_Context);
-      for U of Asis.Store.Context_Units (Ctx_Id) loop
-         if Asis.Store.Get_Unit (U).Kind in A_Procedure .. A_Generic_Package_Renaming then
-            Found.Append (U);
-         end if;
-      end loop;
+      declare
+         All_U : constant Asis.Store.Unit_Vecs.Vector := Asis.Store.Context_Units (Ctx_Id);
+      begin
+         for I in 1 .. Natural (Asis.Store.Unit_Vecs.Length (All_U)) loop
+            declare
+               U : constant Unit_Id := Asis.Store.Unit_Vecs.Element (All_U, I);
+            begin
+               if Asis.Store.Get_Unit (U).Kind in A_Procedure .. A_Generic_Package_Renaming then
+                  Asis.Store.Unit_Vecs.Append (Found, U);
+               end if;
+            end;
+         end loop;
+      end;
       return Vec_To_CU_List (Ctx_Id, Found);
    end Library_Unit_Declarations;
 
@@ -302,11 +304,19 @@ package body Asis.Compilation_Units is
    begin
       Ensure_Open_Context (The_Context, "Asis.Compilation_Units.Compilation_Unit_Bodies");
       Ctx_Id := Asis.Store.Get_Context_Id (The_Context);
-      for U of Asis.Store.Context_Units (Ctx_Id) loop
-         if Asis.Store.Get_Unit (U).Kind in A_Procedure_Body .. A_Protected_Body_Subunit then
-            Found.Append (U);
-         end if;
-      end loop;
+      declare
+         All_U : constant Asis.Store.Unit_Vecs.Vector := Asis.Store.Context_Units (Ctx_Id);
+      begin
+         for I in 1 .. Natural (Asis.Store.Unit_Vecs.Length (All_U)) loop
+            declare
+               U : constant Unit_Id := Asis.Store.Unit_Vecs.Element (All_U, I);
+            begin
+               if Asis.Store.Get_Unit (U).Kind in A_Procedure_Body .. A_Protected_Body_Subunit then
+                  Asis.Store.Unit_Vecs.Append (Found, U);
+               end if;
+            end;
+         end loop;
+      end;
       return Vec_To_CU_List (Ctx_Id, Found);
    end Compilation_Unit_Bodies;
 
@@ -318,15 +328,20 @@ package body Asis.Compilation_Units is
    begin
       Ensure_Open_Context (The_Context, "Asis.Compilation_Units.Compilation_Units");
       Ctx_Id := Asis.Store.Get_Context_Id (The_Context);
-      for U of Asis.Store.Context_Units (Ctx_Id) loop
-         declare
-            K : constant Unit_Kinds := Asis.Store.Get_Unit (U).Kind;
-         begin
-            if K in A_Procedure .. A_Protected_Body_Subunit or else K = An_Unknown_Unit then
-               Found.Append (U);
-            end if;
-         end;
-      end loop;
+      declare
+         All_U : constant Asis.Store.Unit_Vecs.Vector := Asis.Store.Context_Units (Ctx_Id);
+      begin
+         for I in 1 .. Natural (Asis.Store.Unit_Vecs.Length (All_U)) loop
+            declare
+               U : constant Unit_Id := Asis.Store.Unit_Vecs.Element (All_U, I);
+               K : constant Unit_Kinds := Asis.Store.Get_Unit (U).Kind;
+            begin
+               if K in A_Procedure .. A_Protected_Body_Subunit or else K = An_Unknown_Unit then
+                  Asis.Store.Unit_Vecs.Append (Found, U);
+               end if;
+            end;
+         end loop;
+      end;
       return Vec_To_CU_List (Ctx_Id, Found);
    end Compilation_Units;
 
@@ -355,7 +370,7 @@ package body Asis.Compilation_Units is
       Found  : Asis.Store.Unit_Vecs.Vector;
    begin
       Ensure_Open_Context (The_Context, "Asis.Compilation_Units.Corresponding_Children");
-      if K not in A_Package | A_Generic_Package | A_Package_Instance then
+      if (K /= A_Package and then K /= A_Generic_Package and then K /= A_Package_Instance) then
          Raise_Inappropriate_Unit
            ("Asis.Compilation_Units.Corresponding_Children",
             "Expected A_Package, A_Generic_Package, or A_Package_Instance");
@@ -369,8 +384,9 @@ package body Asis.Compilation_Units is
          Prefix     : constant String := Parent_Low & ".";
       begin
          if Asis.Store.CU_Ctx (Library_Unit) = Ctx_Id then
-            for C of P_Rec.Children loop
+            for I in 1 .. Natural (Asis.Store.Unit_Vecs.Length (P_Rec.Children)) loop
                declare
+                  C  : constant Unit_Id := Asis.Store.Unit_Vecs.Element (P_Rec.Children, I);
                   CK : constant Unit_Kinds := Asis.Store.Get_Unit (C).Kind;
                begin
                   if CK in A_Procedure .. A_Package_Body or else CK = An_Unknown_Unit then
@@ -380,37 +396,42 @@ package body Asis.Compilation_Units is
             end loop;
          end if;
 
-         for U of Asis.Store.Context_Units (Ctx_Id) loop
-            declare
-               Cand : constant Asis.Store.Unit_Rec := Asis.Store.Get_Unit (U);
-            begin
-               if Cand.Kind in A_Procedure .. A_Package_Body or else Cand.Kind = An_Unknown_Unit then
-                  declare
-                     C_Low : constant String := Asis.Store.To_Lower (To_String (Cand.Full_Name));
-                  begin
-                     if Parent_Low = "standard" then
-                        if C_Low'Length > 0
-                          and then C_Low /= "standard"
-                          and then not Has_Dot (C_Low)
-                        then
-                           Append_Unique (Found, U);
-                        end if;
-                     elsif C_Low'Length > Prefix'Length
-                       and then C_Low (C_Low'First .. C_Low'First + Prefix'Length - 1) = Prefix
-                     then
-                        declare
-                           Rest : constant String :=
-                             C_Low (C_Low'First + Prefix'Length .. C_Low'Last);
-                        begin
-                           if not Has_Dot (Rest) then
+         declare
+            All_U : constant Asis.Store.Unit_Vecs.Vector := Asis.Store.Context_Units (Ctx_Id);
+         begin
+            for I in 1 .. Natural (Asis.Store.Unit_Vecs.Length (All_U)) loop
+               declare
+                  U    : constant Unit_Id := Asis.Store.Unit_Vecs.Element (All_U, I);
+                  Cand : constant Asis.Store.Unit_Rec := Asis.Store.Get_Unit (U);
+               begin
+                  if Cand.Kind in A_Procedure .. A_Package_Body or else Cand.Kind = An_Unknown_Unit then
+                     declare
+                        C_Low : constant String := Asis.Store.To_Lower (To_String (Cand.Full_Name));
+                     begin
+                        if Parent_Low = "standard" then
+                           if C_Low'Length > 0
+                             and then C_Low /= "standard"
+                             and then not Has_Dot (C_Low)
+                           then
                               Append_Unique (Found, U);
                            end if;
-                        end;
-                     end if;
-                  end;
-               end if;
-            end;
-         end loop;
+                        elsif C_Low'Length > Prefix'Length
+                          and then C_Low (C_Low'First .. C_Low'First + Prefix'Length - 1) = Prefix
+                        then
+                           declare
+                              Rest : constant String :=
+                                C_Low (C_Low'First + Prefix'Length .. C_Low'Last);
+                           begin
+                              if not Has_Dot (Rest) then
+                                 Append_Unique (Found, U);
+                              end if;
+                           end;
+                        end if;
+                     end;
+                  end if;
+               end;
+            end loop;
+         end;
       end;
 
       return Vec_To_CU_List (Ctx_Id, Found);
@@ -519,7 +540,7 @@ package body Asis.Compilation_Units is
       U_Rec  : Asis.Store.Unit_Rec;
    begin
       Ensure_Open_Context (The_Context, "Asis.Compilation_Units.Corresponding_Declaration");
-      if K in Not_A_Unit | A_Configuration_Compilation then
+      if (K = Not_A_Unit or else K = A_Configuration_Compilation) then
          Raise_Inappropriate_Unit
            ("Asis.Compilation_Units.Corresponding_Declaration",
             "Inappropriate Unit_Kind for Corresponding_Declaration");
@@ -579,7 +600,7 @@ package body Asis.Compilation_Units is
       U_Rec  : Asis.Store.Unit_Rec;
    begin
       Ensure_Open_Context (The_Context, "Asis.Compilation_Units.Corresponding_Body");
-      if K in Not_A_Unit | A_Configuration_Compilation then
+      if (K = Not_A_Unit or else K = A_Configuration_Compilation) then
          Raise_Inappropriate_Unit
            ("Asis.Compilation_Units.Corresponding_Body",
             "Inappropriate Unit_Kind for Corresponding_Body");
@@ -587,8 +608,7 @@ package body Asis.Compilation_Units is
 
       Ctx_Id := Asis.Store.Get_Context_Id (The_Context);
 
-      if K not in A_Procedure | A_Function | A_Package
-                | A_Generic_Procedure | A_Generic_Function | A_Generic_Package
+      if (K /= A_Procedure and then K /= A_Function and then K /= A_Package and then K /= A_Generic_Procedure and then K /= A_Generic_Function and then K /= A_Generic_Package)
       then
          return Find_Equal_In_Context (Library_Item, Ctx_Id);
       end if;
@@ -613,9 +633,7 @@ package body Asis.Compilation_Units is
          end if;
 
          if U_Rec.Is_Body_Req
-           or else U_Rec.Kind in
-             A_Procedure | A_Function |
-             A_Generic_Procedure | A_Generic_Function
+           or else (U_Rec.Kind = A_Procedure or else U_Rec.Kind = A_Function or else U_Rec.Kind = A_Generic_Procedure or else U_Rec.Kind = A_Generic_Function)
          then
             return Get_Or_Create_Nonexistent
               (Ctx_Id, To_String (U_Rec.Full_Name), A_Nonexistent_Body);
@@ -666,7 +684,7 @@ package body Asis.Compilation_Units is
          then
             return False;
          end if;
-         if L.Kind in A_Nonexistent_Declaration | A_Nonexistent_Body then
+         if (L.Kind = A_Nonexistent_Declaration or else L.Kind = A_Nonexistent_Body) then
             return True;
          end if;
          return L.Class = R.Class;
@@ -698,7 +716,7 @@ package body Asis.Compilation_Units is
    is
       K : constant Unit_Kinds := Unit_Kind (Compilation_Unit);
    begin
-      if K in Not_A_Unit | A_Configuration_Compilation then
+      if (K = Not_A_Unit or else K = A_Configuration_Compilation) then
          return "";
       end if;
       return Asis.Store.To_Wide
@@ -745,7 +763,7 @@ package body Asis.Compilation_Units is
          U_Rec : constant Asis.Store.Unit_Rec :=
            Asis.Store.Get_Unit (Asis.Store.CU_Id (Compilation_Unit));
       begin
-         if U_Rec.Kind in A_Package | A_Generic_Package then
+         if (U_Rec.Kind = A_Package or else U_Rec.Kind = A_Generic_Package) then
             return U_Rec.Is_Body_Req;
          end if;
          return False;
@@ -888,11 +906,7 @@ package body Asis.Compilation_Units is
                               end;
                            end if;
                         end;
-                     elsif IRec.Decl_Kind in A_Procedure_Body_Declaration
-                                           | A_Function_Body_Declaration
-                                           | A_Package_Body_Declaration
-                                           | A_Task_Body_Declaration
-                                           | A_Protected_Body_Declaration
+                     elsif (IRec.Decl_Kind = A_Procedure_Body_Declaration or else IRec.Decl_Kind = A_Function_Body_Declaration or else IRec.Decl_Kind = A_Package_Body_Declaration or else IRec.Decl_Kind = A_Task_Body_Declaration or else IRec.Decl_Kind = A_Protected_Body_Declaration)
                      then
                         declare
                            Inner_Name : constant String := Decl_First_Name (Item);
@@ -944,39 +958,48 @@ package body Asis.Compilation_Units is
          P_Full_Low : constant String := Asis.Store.To_Lower (P_Full);
       begin
          if Asis.Store.CU_Ctx (Parent_Body) = Ctx_Id then
-            for S of P_Rec.Subunits loop
-               if Asis.Store.Unit_Valid (S) then
-                  Append_Unique (Found, S);
-               end if;
+            for I in 1 .. Natural (Asis.Store.Unit_Vecs.Length (P_Rec.Subunits)) loop
+               declare
+                  S : constant Unit_Id := Asis.Store.Unit_Vecs.Element (P_Rec.Subunits, I);
+               begin
+                  if Asis.Store.Unit_Valid (S) then
+                     Append_Unique (Found, S);
+                  end if;
+               end;
             end loop;
          end if;
 
-         for U of Asis.Store.Context_Units (Ctx_Id) loop
-            declare
-               Cand : constant Asis.Store.Unit_Rec := Asis.Store.Get_Unit (U);
-            begin
-               if Cand.Kind in A_Subunit then
-                  declare
-                     Sep_Par : constant String :=
-                       Asis.Store.To_Lower (To_String (Cand.Separate_Parent));
-                  begin
-                     if Sep_Par = P_Full_Low then
-                        Append_Unique (Found, U);
-                     elsif Sep_Par'Length = 0 then
-                        declare
-                           C_Full : constant String :=
-                             Asis.Store.To_Lower (To_String (Cand.Full_Name));
-                           Dot    : constant Natural := Last_Dot_Pos (C_Full);
-                        begin
-                           if Dot > 0 and then C_Full (C_Full'First .. Dot - 1) = P_Full_Low then
-                              Append_Unique (Found, U);
-                           end if;
-                        end;
-                     end if;
-                  end;
-               end if;
-            end;
-         end loop;
+         declare
+            All_U : constant Asis.Store.Unit_Vecs.Vector := Asis.Store.Context_Units (Ctx_Id);
+         begin
+            for I in 1 .. Natural (Asis.Store.Unit_Vecs.Length (All_U)) loop
+               declare
+                  U    : constant Unit_Id := Asis.Store.Unit_Vecs.Element (All_U, I);
+                  Cand : constant Asis.Store.Unit_Rec := Asis.Store.Get_Unit (U);
+               begin
+                  if Cand.Kind in A_Subunit then
+                     declare
+                        Sep_Par : constant String :=
+                          Asis.Store.To_Lower (To_String (Cand.Separate_Parent));
+                     begin
+                        if Sep_Par = P_Full_Low then
+                           Append_Unique (Found, U);
+                        elsif Sep_Par'Length = 0 then
+                           declare
+                              C_Full : constant String :=
+                                Asis.Store.To_Lower (To_String (Cand.Full_Name));
+                              Dot    : constant Natural := Last_Dot_Pos (C_Full);
+                           begin
+                              if Dot > 0 and then C_Full (C_Full'First .. Dot - 1) = P_Full_Low then
+                                 Append_Unique (Found, U);
+                              end if;
+                           end;
+                        end if;
+                     end;
+                  end if;
+               end;
+            end loop;
+         end;
 
          if P_Rec.Unit_Decl /= Nil_Node_Id then
             Collect_Body_Stubs (P_Rec.Unit_Decl, P_Full);

@@ -34,7 +34,7 @@ package body A95_Parser.Stmts is
    end Is_Statement_Terminator;
 
    procedure Check_Matching_End_Name
-     (P          : in out Parse_State;
+     (P          : Parse_State;
       Stmt_Ident : Node_Id;
       Construct  : String;
       Required   : Boolean)
@@ -143,7 +143,7 @@ package body A95_Parser.Stmts is
          begin
             if Node_Valid (Item) then
                if Get_Node (Item).Elem_Kind = An_Association then
-                  Vec.Append (Item);
+                  Node_Vecs.Append (Vec, Item);
                else
                   declare
                      Assoc : constant Node_Id :=
@@ -155,7 +155,7 @@ package body A95_Parser.Stmts is
                      ARec.C2         := Item;
                      Set_Node (Assoc, ARec);
                      Set_Parent (Item, Assoc);
-                     Vec.Append (Assoc);
+                     Node_Vecs.Append (Vec, Assoc);
                   end;
                end if;
             end if;
@@ -167,10 +167,14 @@ package body A95_Parser.Stmts is
 
    function First_Real_Statement (V : Node_Vecs.Vector) return Node_Id is
    begin
-      for Item of V loop
-         if Node_Valid (Item) and then Get_Node (Item).Elem_Kind = A_Statement then
-            return Item;
-         end if;
+      for I in 1 .. Natural (Node_Vecs.Length (V)) loop
+         declare
+            Item : constant Node_Id := Node_Vecs.Element (V, I);
+         begin
+            if Node_Valid (Item) and then Get_Node (Item).Elem_Kind = A_Statement then
+               return Item;
+            end if;
+         end;
       end loop;
       return Nil_Node_Id;
    end First_Real_Statement;
@@ -195,7 +199,7 @@ package body A95_Parser.Stmts is
    -- Individual Statement Parsers
    -- =========================================================================
 
-   function Parse_Null_Statement (P : in out Parse_State) return Node_Id is
+   function Parse_Null_Statement (P : Parse_State) return Node_Id is
       Start_Sp : constant Source_Span := Cur (P).Span;
       N        : Node_Id;
       Rec      : Node_Rec;
@@ -209,7 +213,7 @@ package body A95_Parser.Stmts is
       return N;
    end Parse_Null_Statement;
 
-   function Parse_If_Statement (P : in out Parse_State) return Node_Id is
+   function Parse_If_Statement (P : Parse_State) return Node_Id is
       Start_Sp : constant Source_Span := Cur (P).Span;
       Paths    : Node_Vecs.Vector;
       Stmt_Id  : Node_Id;
@@ -234,7 +238,7 @@ package body A95_Parser.Stmts is
          PRec.L1        := Make_List (Stmts, Parent => Path_Id);
          Set_Node (Path_Id, PRec);
          Set_Parent (Cond, Path_Id);
-         Paths.Append (Path_Id);
+         Node_Vecs.Append (Paths, Path_Id);
       end;
 
       -- {elsif <cond> then <stmts>}
@@ -258,7 +262,7 @@ package body A95_Parser.Stmts is
             PRec.L1        := Make_List (Stmts, Parent => Path_Id);
             Set_Node (Path_Id, PRec);
             Set_Parent (Cond, Path_Id);
-            Paths.Append (Path_Id);
+            Node_Vecs.Append (Paths, Path_Id);
          end;
       end loop;
 
@@ -278,7 +282,7 @@ package body A95_Parser.Stmts is
             PRec.Path_Kind := An_Else_Path;
             PRec.L1        := Make_List (Stmts, Parent => Path_Id);
             Set_Node (Path_Id, PRec);
-            Paths.Append (Path_Id);
+            Node_Vecs.Append (Paths, Path_Id);
          end;
       end if;
 
@@ -297,7 +301,7 @@ package body A95_Parser.Stmts is
       return Stmt_Id;
    end Parse_If_Statement;
 
-   function Parse_Case_Statement (P : in out Parse_State) return Node_Id is
+   function Parse_Case_Statement (P : Parse_State) return Node_Id is
       Start_Sp   : constant Source_Span := Cur (P).Span;
       Case_Expr  : Node_Id;
       Paths      : Node_Vecs.Vector;
@@ -314,7 +318,7 @@ package body A95_Parser.Stmts is
             Prag : constant Node_Id := Parse_Pragma (P);
          begin
             if Node_Valid (Prag) then
-               Paths.Append (Prag);
+               Node_Vecs.Append (Paths, Prag);
             end if;
          end;
       end loop;
@@ -339,7 +343,7 @@ package body A95_Parser.Stmts is
             PRec.L1        := Make_List (Choices, Parent => Path_Id);
             PRec.L2        := Make_List (Stmts, Parent => Path_Id);
             Set_Node (Path_Id, PRec);
-            Paths.Append (Path_Id);
+            Node_Vecs.Append (Paths, Path_Id);
          end;
       end loop;
 
@@ -365,7 +369,7 @@ package body A95_Parser.Stmts is
    end Parse_Case_Statement;
 
    function Parse_Loop_Statement
-     (P          : in out Parse_State;
+     (P          : Parse_State;
       Stmt_Ident : Node_Id;
       Start_Sp   : Source_Span) return Node_Id
    is
@@ -397,7 +401,11 @@ package body A95_Parser.Stmts is
               New_Node (P.Unit, A_Declaration, Span_From (Spec_Sp, Prev_Span (P)));
             LRec := Get_Node (Spec_Id);
             LRec.Decl_Kind  := A_Loop_Parameter_Specification;
-            LRec.Trait_Kind := (if Is_Rev then A_Reverse_Trait else An_Ordinary_Trait);
+            if Is_Rev then
+               LRec.Trait_Kind := A_Reverse_Trait;
+            else
+               LRec.Trait_Kind := An_Ordinary_Trait;
+            end if;
             LRec.Is_Reverse := Is_Rev;
             LRec.L1         := Make_List_1 (Loop_Var, Parent => Spec_Id);
             LRec.C1         := Sub_Def;
@@ -430,7 +438,7 @@ package body A95_Parser.Stmts is
    end Parse_Loop_Statement;
 
    function Parse_Block_Statement
-     (P          : in out Parse_State;
+     (P          : Parse_State;
       Stmt_Ident : Node_Id;
       Start_Sp   : Source_Span) return Node_Id
    is
@@ -469,7 +477,7 @@ package body A95_Parser.Stmts is
       return Stmt_Id;
    end Parse_Block_Statement;
 
-   function Parse_Exit_Statement (P : in out Parse_State) return Node_Id is
+   function Parse_Exit_Statement (P : Parse_State) return Node_Id is
       Start_Sp  : constant Source_Span := Cur (P).Span;
       Loop_Name : Node_Id := Nil_Node_Id;
       Cond      : Node_Id := Nil_Node_Id;
@@ -498,7 +506,7 @@ package body A95_Parser.Stmts is
       return Stmt_Id;
    end Parse_Exit_Statement;
 
-   function Parse_Goto_Statement (P : in out Parse_State) return Node_Id is
+   function Parse_Goto_Statement (P : Parse_State) return Node_Id is
       Start_Sp   : constant Source_Span := Cur (P).Span;
       Label_Name : Node_Id;
       Stmt_Id    : Node_Id;
@@ -519,7 +527,7 @@ package body A95_Parser.Stmts is
       return Stmt_Id;
    end Parse_Goto_Statement;
 
-   function Parse_Return_Statement (P : in out Parse_State) return Node_Id is
+   function Parse_Return_Statement (P : Parse_State) return Node_Id is
       Start_Sp : constant Source_Span := Cur (P).Span;
       Expr     : Node_Id := Nil_Node_Id;
       Stmt_Id  : Node_Id;
@@ -542,7 +550,7 @@ package body A95_Parser.Stmts is
       return Stmt_Id;
    end Parse_Return_Statement;
 
-   function Parse_Raise_Statement (P : in out Parse_State) return Node_Id is
+   function Parse_Raise_Statement (P : Parse_State) return Node_Id is
       Start_Sp : constant Source_Span := Cur (P).Span;
       Exc_Name : Node_Id := Nil_Node_Id;
       Stmt_Id  : Node_Id;
@@ -565,7 +573,7 @@ package body A95_Parser.Stmts is
       return Stmt_Id;
    end Parse_Raise_Statement;
 
-   function Parse_Delay_Statement (P : in out Parse_State) return Node_Id is
+   function Parse_Delay_Statement (P : Parse_State) return Node_Id is
       Start_Sp : constant Source_Span := Cur (P).Span;
       Is_Until : Boolean;
       Expr     : Node_Id;
@@ -580,8 +588,11 @@ package body A95_Parser.Stmts is
       declare
          SRec : Node_Rec := Get_Node (Stmt_Id);
       begin
-         SRec.Stmt_Kind :=
-           (if Is_Until then A_Delay_Until_Statement else A_Delay_Relative_Statement);
+         if Is_Until then
+            SRec.Stmt_Kind := A_Delay_Until_Statement;
+         else
+            SRec.Stmt_Kind := A_Delay_Relative_Statement;
+         end if;
          SRec.C1 := Expr;
          Set_Node (Stmt_Id, SRec);
       end;
@@ -589,7 +600,7 @@ package body A95_Parser.Stmts is
       return Stmt_Id;
    end Parse_Delay_Statement;
 
-   function Parse_Abort_Statement (P : in out Parse_State) return Node_Id is
+   function Parse_Abort_Statement (P : Parse_State) return Node_Id is
       Start_Sp : constant Source_Span := Cur (P).Span;
       Tasks    : Node_Vecs.Vector;
       Stmt_Id  : Node_Id;
@@ -600,7 +611,7 @@ package body A95_Parser.Stmts is
             Task_Name : constant Node_Id := A95_Parser.Exprs.Parse_Name (P);
          begin
             if Node_Valid (Task_Name) then
-               Tasks.Append (Task_Name);
+               Node_Vecs.Append (Tasks, Task_Name);
             end if;
          end;
          exit when not Match (P, Tok_Comma);
@@ -618,7 +629,7 @@ package body A95_Parser.Stmts is
       return Stmt_Id;
    end Parse_Abort_Statement;
 
-   function Parse_Requeue_Statement (P : in out Parse_State) return Node_Id is
+   function Parse_Requeue_Statement (P : Parse_State) return Node_Id is
       Start_Sp   : constant Source_Span := Cur (P).Span;
       Entry_Name : Node_Id;
       With_Abort : Boolean := False;
@@ -636,8 +647,11 @@ package body A95_Parser.Stmts is
       declare
          SRec : Node_Rec := Get_Node (Stmt_Id);
       begin
-         SRec.Stmt_Kind :=
-           (if With_Abort then A_Requeue_Statement_With_Abort else A_Requeue_Statement);
+         if With_Abort then
+            SRec.Stmt_Kind := A_Requeue_Statement_With_Abort;
+         else
+            SRec.Stmt_Kind := A_Requeue_Statement;
+         end if;
          SRec.Is_With_Abort := With_Abort;
          SRec.C1            := Entry_Name;
          Set_Node (Stmt_Id, SRec);
@@ -646,7 +660,7 @@ package body A95_Parser.Stmts is
       return Stmt_Id;
    end Parse_Requeue_Statement;
 
-   function Parse_Terminate_Statement (P : in out Parse_State) return Node_Id is
+   function Parse_Terminate_Statement (P : Parse_State) return Node_Id is
       Start_Sp : constant Source_Span := Cur (P).Span;
       Stmt_Id  : Node_Id;
    begin
@@ -662,7 +676,7 @@ package body A95_Parser.Stmts is
       return Stmt_Id;
    end Parse_Terminate_Statement;
 
-   function Parse_Accept_Statement (P : in out Parse_State) return Node_Id is
+   function Parse_Accept_Statement (P : Parse_State) return Node_Id is
       Start_Sp      : constant Source_Span := Cur (P).Span;
       Entry_Name    : Node_Id := Nil_Node_Id;
       Entry_Index   : Node_Id := Nil_Node_Id;
@@ -729,7 +743,7 @@ package body A95_Parser.Stmts is
       return Stmt_Id;
    end Parse_Accept_Statement;
 
-   function Parse_Select_Statement (P : in out Parse_State) return Node_Id is
+   function Parse_Select_Statement (P : Parse_State) return Node_Id is
       Start_Sp       : constant Source_Span := Cur (P).Span;
       Paths          : Node_Vecs.Vector;
       First_Guard    : Node_Id := Nil_Node_Id;
@@ -770,7 +784,7 @@ package body A95_Parser.Stmts is
          PRec.L1        := Make_List (First_Stmts, Parent => Path_Id);
          Set_Node (Path_Id, PRec);
          Set_Parent (First_Guard, Path_Id);
-         Paths.Append (Path_Id);
+         Node_Vecs.Append (Paths, Path_Id);
       end;
 
       if Cur_Kind (P) = Tok_Then then
@@ -791,7 +805,7 @@ package body A95_Parser.Stmts is
             PRec.Path_Kind := A_Then_Abort_Path;
             PRec.L1        := Make_List (Abort_Stmts, Parent => Path_Id);
             Set_Node (Path_Id, PRec);
-            Paths.Append (Path_Id);
+            Node_Vecs.Append (Paths, Path_Id);
          end;
       else
          -- {or [when Guard =>] <stmts>}
@@ -818,7 +832,7 @@ package body A95_Parser.Stmts is
                PRec.L1        := Make_List (Or_Stmts, Parent => Path_Id);
                Set_Node (Path_Id, PRec);
                Set_Parent (Guard, Path_Id);
-               Paths.Append (Path_Id);
+               Node_Vecs.Append (Paths, Path_Id);
             end;
          end loop;
 
@@ -839,7 +853,7 @@ package body A95_Parser.Stmts is
                PRec.Path_Kind := An_Else_Path;
                PRec.L1        := Make_List (Else_Stmts, Parent => Path_Id);
                Set_Node (Path_Id, PRec);
-               Paths.Append (Path_Id);
+               Node_Vecs.Append (Paths, Path_Id);
             end;
          end if;
       end if;
@@ -896,7 +910,7 @@ package body A95_Parser.Stmts is
       return Stmt_Id;
    end Parse_Select_Statement;
 
-   function Parse_Assign_Or_Call_Statement (P : in out Parse_State) return Node_Id is
+   function Parse_Assign_Or_Call_Statement (P : Parse_State) return Node_Id is
       Start_Sp  : constant Source_Span := Cur (P).Span;
       Name_Node : Node_Id := A95_Parser.Exprs.Parse_Name (P);
       Stmt_Id   : Node_Id;
@@ -1014,12 +1028,12 @@ package body A95_Parser.Stmts is
    -- =========================================================================
 
    procedure Parse_Statements
-     (P     : in out Parse_State;
+     (P     : Parse_State;
       Stmts : out Asis.Store.Node_Vecs.Vector)
    is
       Real_Count : Natural := 0;
    begin
-      Stmts.Clear;
+      Asis.Store.Node_Vecs.Clear (Stmts);
       while not Is_Statement_Terminator (Cur_Kind (P)) loop
          declare
             Start_Pos : constant Positive := P.Pos;
@@ -1033,7 +1047,7 @@ package body A95_Parser.Stmts is
             end if;
 
             if Node_Valid (Item) then
-               Stmts.Append (Item);
+               Asis.Store.Node_Vecs.Append (Stmts, Item);
             end if;
 
             -- Ensure forward progress on malformed input
@@ -1050,14 +1064,14 @@ package body A95_Parser.Stmts is
       end if;
    end Parse_Statements;
 
-   function Parse_Statement (P : in out Parse_State) return Node_Id is
+   function Parse_Statement (P : Parse_State) return Node_Id is
       First_Label_Sp : Source_Span := Nil_Source_Span;
       Labels         : Node_Vecs.Vector;
       Stmt_Id        : Node_Id     := Nil_Node_Id;
    begin
       -- Optional <<label>> list (multiple labels allowed on any statement)
       while Cur_Kind (P) = Tok_LL loop
-         if Labels.Is_Empty then
+         if Node_Vecs.Is_Empty (Labels) then
             First_Label_Sp := Cur (P).Span;
          end if;
          Advance (P); -- <<
@@ -1065,7 +1079,7 @@ package body A95_Parser.Stmts is
             Lbl : constant Node_Id := Parse_Defining_Identifier (P);
          begin
             if Node_Valid (Lbl) then
-               Labels.Append (Lbl);
+               Node_Vecs.Append (Labels, Lbl);
             end if;
          end;
          Expect (P, Tok_GG, "statement label closing '>>'");
@@ -1082,7 +1096,7 @@ package body A95_Parser.Stmts is
       end loop;
 
       -- Handle pragma if Parse_Statement was invoked directly on a pragma
-      if Labels.Is_Empty and then Cur_Kind (P) = Tok_Pragma then
+      if Node_Vecs.Is_Empty (Labels) and then Cur_Kind (P) = Tok_Pragma then
          return Parse_Pragma (P);
       end if;
 
@@ -1151,7 +1165,7 @@ package body A95_Parser.Stmts is
       end if;
 
       -- Attach any <<label>> defining identifiers to the statement
-      if not Labels.Is_Empty and then Node_Valid (Stmt_Id) then
+      if not Node_Vecs.Is_Empty (Labels) and then Node_Valid (Stmt_Id) then
          declare
             SRec : Node_Rec := Get_Node (Stmt_Id);
          begin
@@ -1165,12 +1179,12 @@ package body A95_Parser.Stmts is
    end Parse_Statement;
 
    procedure Parse_Exception_Handlers
-     (P        : in out Parse_State;
+     (P        : Parse_State;
       Handlers : out Asis.Store.Node_Vecs.Vector)
    is
       Has_Handler : Boolean := False;
    begin
-      Handlers.Clear;
+      Asis.Store.Node_Vecs.Clear (Handlers);
 
       -- Pragmas following `exception` and preceding the first `when` (ASIS 18.17)
       while Cur_Kind (P) = Tok_Pragma loop
@@ -1178,7 +1192,7 @@ package body A95_Parser.Stmts is
             Prag : constant Node_Id := Parse_Pragma (P);
          begin
             if Node_Valid (Prag) then
-               Handlers.Append (Prag);
+               Asis.Store.Node_Vecs.Append (Handlers, Prag);
             end if;
          end;
       end loop;
@@ -1224,14 +1238,14 @@ package body A95_Parser.Stmts is
                      ORec.Def_Kind := An_Others_Choice;
                      Set_Node (Others_Id, ORec);
                      Advance (P);
-                     Choices.Append (Others_Id);
+                     Node_Vecs.Append (Choices, Others_Id);
                   end;
                else
                   declare
                      Exc_Name : constant Node_Id := A95_Parser.Exprs.Parse_Name (P);
                   begin
                      if Node_Valid (Exc_Name) then
-                        Choices.Append (Exc_Name);
+                        Node_Vecs.Append (Choices, Exc_Name);
                      end if;
                   end;
                end if;
@@ -1252,7 +1266,7 @@ package body A95_Parser.Stmts is
                Set_Node (Handler_Id, HRec);
             end;
             Set_Parent (Choice_Param, Handler_Id);
-            Handlers.Append (Handler_Id);
+            Asis.Store.Node_Vecs.Append (Handlers, Handler_Id);
          end;
       end loop;
 
@@ -1262,7 +1276,7 @@ package body A95_Parser.Stmts is
       end if;
    end Parse_Exception_Handlers;
 
-   function Parse_Rep_Clause (P : in out Parse_State) return Node_Id is
+   function Parse_Rep_Clause (P : Parse_State) return Node_Id is
       Start_Sp    : constant Source_Span := Cur (P).Span;
       Target_Name : Node_Id;
       Clause_Id   : Node_Id;
@@ -1286,7 +1300,7 @@ package body A95_Parser.Stmts is
                   Prag : constant Node_Id := Parse_Pragma (P);
                begin
                   if Node_Valid (Prag) then
-                     Comp_Clauses.Append (Prag);
+                     Node_Vecs.Append (Comp_Clauses, Prag);
                   end if;
                end;
             end loop;
@@ -1309,7 +1323,7 @@ package body A95_Parser.Stmts is
                         Prag : constant Node_Id := Parse_Pragma (P);
                      begin
                         if Node_Valid (Prag) then
-                           Comp_Clauses.Append (Prag);
+                           Node_Vecs.Append (Comp_Clauses, Prag);
                         end if;
                      end;
                   else
@@ -1364,7 +1378,7 @@ package body A95_Parser.Stmts is
                         Set_Parent (Comp_Name, Comp_Id);
                         Set_Parent (Pos_Expr, Comp_Id);
                         Set_Parent (Range_Node, Comp_Id);
-                        Comp_Clauses.Append (Comp_Id);
+                        Node_Vecs.Append (Comp_Clauses, Comp_Id);
                      end;
                   end if;
 

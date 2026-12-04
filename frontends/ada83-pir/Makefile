@@ -34,17 +34,31 @@ ADA_RT_SRCS := \
 
 .DELETE_ON_ERROR:
 
-.PHONY: all clean diana2pir rtl runtime
+.PHONY: all clean diana2pir rtl runtime selfhost
 
 all: $(BIN) $(BIND_BIN) $(RTL_IMG)/.ready $(RT_ARM64) $(IO_ARM64) $(TK_ARM64) $(PIR_ARM64) $(POS_ARM64) $(RT_X64) $(IO_X64) $(TK_X64) $(PIR_X64) $(POS_X64)
 
 diana2pir: $(BIN) $(BIND_BIN)
 
-$(BIN) $(BIND_BIN): obj/.bins_ready
-	@test -x $@ || gprbuild -j0 -p -P ada83_pir.gpr -largs $(LINKER_FL)
+STAGE0_SHIM := build/gnat_stage0_shim.o
+HOST_ARCH   := $(shell uname -m)
+ifeq ($(HOST_ARCH),arm64)
+POS_HOST    := $(POS_ARM64)
+PIR_HOST    := $(PIR_ARM64)
+else
+POS_HOST    := $(POS_X64)
+PIR_HOST    := $(PIR_X64)
+endif
+STAGE0_OBJS := $(abspath $(POS_HOST)) $(abspath $(PIR_HOST)) $(abspath $(STAGE0_SHIM))
 
-obj/.bins_ready: ada83_pir.gpr src/*.ads src/*.adb $(DIANA_DIR)/lib/libdiana.a
-	gprbuild -j0 -p -P ada83_pir.gpr -largs $(LINKER_FL)
+$(STAGE0_SHIM): gnat_stage0_shim.c | build
+	$(CC) $(CFLAGS) -c gnat_stage0_shim.c -o $@
+
+$(BIN) $(BIND_BIN): obj/.bins_ready
+	@test -x $@ || gprbuild -j0 -p -P ada83_pir.gpr -largs $(STAGE0_OBJS) $(LINKER_FL)
+
+obj/.bins_ready: ada83_pir.gpr src/*.ads src/*.adb $(DIANA_DIR)/lib/libdiana.a $(POS_HOST) $(PIR_HOST) $(STAGE0_SHIM)
+	gprbuild -j0 -p -P ada83_pir.gpr -largs $(STAGE0_OBJS) $(LINKER_FL)
 	@touch $@
 
 rtl: $(RTL_IMG)/.ready
@@ -123,6 +137,9 @@ endef
 
 $(eval $(call BUILD_RT_ARCH,arm64,arm64,aarch64-apple-darwin,$(RT_ARM64),$(IO_ARM64),$(TK_ARM64)))
 $(eval $(call BUILD_RT_ARCH,x64,x86_64,x86_64-apple-darwin,$(RT_X64),$(IO_X64),$(TK_X64)))
+
+selfhost: all
+	./build_selfhost.sh build/bootstrap --verify-stage2
 
 clean:
 	rm -rf bin obj build

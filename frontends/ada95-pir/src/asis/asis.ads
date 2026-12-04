@@ -1648,7 +1648,7 @@ package Asis is
 
 private
 
-   type Context is limited record
+   type Context is record
       Id : A95_Ids.Context_Id := A95_Ids.Nil_Context_Id;
    end record;
 

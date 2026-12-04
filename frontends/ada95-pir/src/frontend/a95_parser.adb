@@ -12,28 +12,29 @@ package body A95_Parser is
 
    use Asis;
    use Asis.Store;
+   use type A95_Diag.Diag_Bag_Access;
 
    -- =========================================================================
    -- Token Cursor & Diagnostics Helpers
    -- =========================================================================
 
    function Prev_Span (P : Parse_State) return Source_Span is
-      Len : constant Natural := Natural (P.TS.Tokens.Length);
+      Len : constant Natural := Natural (Token_Vecs.Length (P.TS.Tokens));
    begin
       if P.Pos > 1 and then P.Pos - 1 <= Len then
-         return P.TS.Tokens.Element (P.Pos - 1).Span;
+         return Token_Vecs.Element (P.TS.Tokens, P.Pos - 1).Span;
       elsif Len > 0 then
-         return P.TS.Tokens.Element (Len).Span;
+         return Token_Vecs.Element (P.TS.Tokens, Len).Span;
       else
          return Nil_Source_Span;
       end if;
    end Prev_Span;
 
    function Cur (P : Parse_State) return Token is
-      Len : constant Natural := Natural (P.TS.Tokens.Length);
+      Len : constant Natural := Natural (Token_Vecs.Length (P.TS.Tokens));
    begin
       if P.Pos <= Len then
-         return P.TS.Tokens.Element (P.Pos);
+         return Token_Vecs.Element (P.TS.Tokens, P.Pos);
       else
          return (Kind => Tok_EOF, Span => Prev_Span (P), Text => Nil_Name_Id);
       end if;
@@ -45,11 +46,11 @@ package body A95_Parser is
    end Cur_Kind;
 
    function Peek (P : Parse_State; Offset : Natural := 1) return Token is
-      Len : constant Natural := Natural (P.TS.Tokens.Length);
+      Len : constant Natural := Natural (Token_Vecs.Length (P.TS.Tokens));
       Idx : constant Natural := P.Pos + Offset;
    begin
       if Idx >= 1 and then Idx <= Len then
-         return P.TS.Tokens.Element (Idx);
+         return Token_Vecs.Element (P.TS.Tokens, Idx);
       else
          return (Kind => Tok_EOF, Span => Prev_Span (P), Text => Nil_Name_Id);
       end if;
@@ -75,15 +76,15 @@ package body A95_Parser is
       end if;
    end Span_From;
 
-   procedure Advance (P : in out Parse_State) is
-      Len : constant Natural := Natural (P.TS.Tokens.Length);
+   procedure Advance (P : Parse_State) is
+      Len : constant Natural := Natural (Token_Vecs.Length (P.TS.Tokens));
    begin
-      if P.Pos <= Len and then P.TS.Tokens.Element (P.Pos).Kind /= Tok_EOF then
+      if P.Pos <= Len and then Token_Vecs.Element (P.TS.Tokens, P.Pos).Kind /= Tok_EOF then
          P.Pos := P.Pos + 1;
       end if;
    end Advance;
 
-   function Match (P : in out Parse_State; K : Token_Kind) return Boolean is
+   function Match (P : Parse_State; K : Token_Kind) return Boolean is
    begin
       if Cur_Kind (P) = K then
          Advance (P);
@@ -92,19 +93,19 @@ package body A95_Parser is
       return False;
    end Match;
 
-   procedure Error_Span (P : in out Parse_State; Sp : Source_Span; Msg : String) is
+   procedure Error_Span (P : Parse_State; Sp : Source_Span; Msg : String) is
    begin
       if P.Diags /= null then
          A95_Diag.Error (P.Diags.all, To_String (P.TS.Source_File), Sp, Msg);
       end if;
    end Error_Span;
 
-   procedure Error_Cur (P : in out Parse_State; Msg : String) is
+   procedure Error_Cur (P : Parse_State; Msg : String) is
    begin
       Error_Span (P, Cur (P).Span, Msg);
    end Error_Cur;
 
-   procedure Expect (P : in out Parse_State; K : Token_Kind; Context_Msg : String := "") is
+   procedure Expect (P : Parse_State; K : Token_Kind; Context_Msg : String := "") is
    begin
       if Cur_Kind (P) = K then
          Advance (P);
@@ -127,7 +128,7 @@ package body A95_Parser is
       end if;
    end Expect;
 
-   procedure Sync_To_Semicolon (P : in out Parse_State) is
+   procedure Sync_To_Semicolon (P : Parse_State) is
    begin
       while Cur_Kind (P) /= Tok_EOF and then Cur_Kind (P) /= Tok_Semicolon loop
          Advance (P);
@@ -545,14 +546,19 @@ package body A95_Parser is
       Prefix   : Node_Id;
       Selector : Node_Id) return Node_Id
    is
-      Start_Sp : constant Source_Span :=
-        (if Node_Valid (Prefix) then Get_Node (Prefix).Span else Nil_Source_Span);
-      End_Sp   : constant Source_Span :=
-        (if Node_Valid (Selector) then Get_Node (Selector).Span else Nil_Source_Span);
-      SC       : constant Node_Id :=
-        New_Node (P.Unit, An_Expression, Span_From (Start_Sp, End_Sp));
-      SC_Rec   : Node_Rec := Get_Node (SC);
+      Start_Sp : Source_Span := Nil_Source_Span;
+      End_Sp   : Source_Span := Nil_Source_Span;
+      SC       : Node_Id;
+      SC_Rec   : Node_Rec;
    begin
+      if Node_Valid (Prefix) then
+         Start_Sp := Get_Node (Prefix).Span;
+      end if;
+      if Node_Valid (Selector) then
+         End_Sp := Get_Node (Selector).Span;
+      end if;
+      SC     := New_Node (P.Unit, An_Expression, Span_From (Start_Sp, End_Sp));
+      SC_Rec := Get_Node (SC);
       SC_Rec.Expr_Kind := A_Selected_Component;
       if Node_Valid (Selector) then
          SC_Rec.Name := Get_Node (Selector).Name;
@@ -566,7 +572,7 @@ package body A95_Parser is
    end Make_Selected_Component;
 
    function Parse_Dotted_Name
-     (P        : in out Parse_State;
+     (P        : Parse_State;
       Allow_Op : Boolean := False) return Node_Id
    is
       Res : Node_Id;
@@ -608,7 +614,7 @@ package body A95_Parser is
       return Res;
    end Parse_Dotted_Name;
 
-   function Parse_Defining_Identifier (P : in out Parse_State) return Node_Id is
+   function Parse_Defining_Identifier (P : Parse_State) return Node_Id is
       Tok : Token;
       N   : Node_Id;
       Rec : Node_Rec;
@@ -635,7 +641,7 @@ package body A95_Parser is
       return N;
    end Parse_Defining_Identifier;
 
-   function Parse_Defining_Program_Unit_Name (P : in out Parse_State) return Node_Id is
+   function Parse_Defining_Program_Unit_Name (P : Parse_State) return Node_Id is
       Parts : Token_Vecs.Vector;
       Tok   : Token;
    begin
@@ -653,23 +659,23 @@ package body A95_Parser is
          Tok := (Kind => Tok_Ident, Span => Cur (P).Span, Text => Intern ("<error>"));
       end if;
 
-      Parts.Append (Tok);
+      Token_Vecs.Append (Parts, Tok);
 
       while Match (P, Tok_Dot) loop
          if Cur_Kind (P) = Tok_Ident then
-            Parts.Append (Cur (P));
+            Token_Vecs.Append (Parts, Cur (P));
             Advance (P);
          else
             Error_Cur
               (P,
                "expected identifier after '.' in program unit name, found "
                & Token_Kind_Image (Cur_Kind (P)));
-            Parts.Append ((Kind => Tok_Ident, Span => Cur (P).Span, Text => Intern ("<error>")));
+            Token_Vecs.Append (Parts, (Kind => Tok_Ident, Span => Cur (P).Span, Text => Intern ("<error>")));
             exit;
          end if;
       end loop;
 
-      if Natural (Parts.Length) = 1 then
+      if Natural (Token_Vecs.Length (Parts)) = 1 then
          declare
             N   : constant Node_Id := New_Node (P.Unit, A_Defining_Name, Tok.Span);
             Rec : Node_Rec := Get_Node (N);
@@ -683,18 +689,18 @@ package body A95_Parser is
 
       -- Build Defining_Prefix (C1) from Parts (1 .. Last - 1)
       declare
-         Count   : constant Positive := Positive (Parts.Length);
-         Prefix  : Node_Id := Make_Ident_Expr (P, Parts.Element (1));
-         Last_T  : constant Token := Parts.Element (Count);
+         Count   : constant Positive := Positive (Token_Vecs.Length (Parts));
+         Prefix  : Node_Id := Make_Ident_Expr (P, Token_Vecs.Element (Parts, 1));
+         Last_T  : constant Token := Token_Vecs.Element (Parts, Count);
          Def_Sel : constant Node_Id := New_Node (P.Unit, A_Defining_Name, Last_T.Span);
          Sel_Rec : Node_Rec := Get_Node (Def_Sel);
          Exp     : constant Node_Id :=
-           New_Node (P.Unit, A_Defining_Name, Span_From (Parts.Element (1).Span, Last_T.Span));
+           New_Node (P.Unit, A_Defining_Name, Span_From (Token_Vecs.Element (Parts, 1).Span, Last_T.Span));
          Exp_Rec : Node_Rec := Get_Node (Exp);
       begin
          for I in 2 .. Count - 1 loop
             Prefix := Make_Selected_Component
-              (P, Prefix, Make_Ident_Expr (P, Parts.Element (I)));
+              (P, Prefix, Make_Ident_Expr (P, Token_Vecs.Element (Parts, I)));
          end loop;
 
          Sel_Rec.Def_Name_Kind := A_Defining_Identifier;
@@ -712,7 +718,7 @@ package body A95_Parser is
       end;
    end Parse_Defining_Program_Unit_Name;
 
-   function Parse_Defining_Designator (P : in out Parse_State) return Node_Id is
+   function Parse_Defining_Designator (P : Parse_State) return Node_Id is
    begin
       if Cur_Kind (P) = Tok_String_Lit then
          declare
@@ -737,7 +743,7 @@ package body A95_Parser is
       end if;
    end Parse_Defining_Designator;
 
-   function Parse_Pragma_Args (P : in out Parse_State) return Node_Vecs.Vector is
+   function Parse_Pragma_Args (P : Parse_State) return Node_Vecs.Vector is
       Args : Node_Vecs.Vector;
    begin
       Expect (P, Tok_LParen, "in pragma argument list");
@@ -766,7 +772,7 @@ package body A95_Parser is
                Set_Node (Assoc, Assoc_Rec);
                Set_Parent (Formal, Assoc);
                Set_Parent (Actual, Assoc);
-               Args.Append (Assoc);
+               Node_Vecs.Append (Args, Assoc);
             end;
             exit when not Match (P, Tok_Comma);
          end loop;
@@ -775,7 +781,7 @@ package body A95_Parser is
       return Args;
    end Parse_Pragma_Args;
 
-   function Parse_Pragma (P : in out Parse_State) return Node_Id is
+   function Parse_Pragma (P : Parse_State) return Node_Id is
       Start_S : constant Source_Span := Cur (P).Span;
       Id_Tok  : Token;
       Args    : Node_Vecs.Vector;
@@ -806,7 +812,7 @@ package body A95_Parser is
       return N;
    end Parse_Pragma;
 
-   function Parse_Use_Clause (P : in out Parse_State) return Node_Id is
+   function Parse_Use_Clause (P : Parse_State) return Node_Id is
       Start_S : constant Source_Span := Cur (P).Span;
       Is_Type : Boolean := False;
       Names   : Node_Vecs.Vector;
@@ -818,9 +824,9 @@ package body A95_Parser is
 
       loop
          if Is_Type then
-            Names.Append (A95_Parser.Exprs.Parse_Subtype_Mark (P));
+            Node_Vecs.Append (Names, A95_Parser.Exprs.Parse_Subtype_Mark (P));
          else
-            Names.Append (Parse_Dotted_Name (P));
+            Node_Vecs.Append (Names, Parse_Dotted_Name (P));
          end if;
          exit when not Match (P, Tok_Comma);
       end loop;
@@ -829,13 +835,17 @@ package body A95_Parser is
 
       N := New_Node (P.Unit, A_Clause, Span_From (Start_S, Prev_Span (P)));
       Rec := Get_Node (N);
-      Rec.Clause_Kind := (if Is_Type then A_Use_Type_Clause else A_Use_Package_Clause);
+      if Is_Type then
+         Rec.Clause_Kind := A_Use_Type_Clause;
+      else
+         Rec.Clause_Kind := A_Use_Package_Clause;
+      end if;
       Rec.L1          := Make_List (Names, N);
       Set_Node (N, Rec);
       return N;
    end Parse_Use_Clause;
 
-   function Parse_With_Clause (P : in out Parse_State) return Node_Id is
+   function Parse_With_Clause (P : Parse_State) return Node_Id is
       Start_S : constant Source_Span := Cur (P).Span;
       Names   : Node_Vecs.Vector;
       N       : Node_Id;
@@ -844,7 +854,7 @@ package body A95_Parser is
       Expect (P, Tok_With);
 
       loop
-         Names.Append (Parse_Dotted_Name (P));
+         Node_Vecs.Append (Names, Parse_Dotted_Name (P));
          exit when not Match (P, Tok_Comma);
       end loop;
 
@@ -1014,7 +1024,7 @@ package body A95_Parser is
             return True;
          when others =>
             -- If a `with` or `use` follows, leave this pragma for the next unit's context clause
-            if Peek_Kind (P, Off) in Tok_With | Tok_Use then
+            if (Peek_Kind (P, Off) = Tok_With or else Peek_Kind (P, Off) = Tok_Use) then
                return False;
             end if;
             return True;
@@ -1221,8 +1231,7 @@ package body A95_Parser is
          PR : constant Node_Rec := Get_Node (Pkg_Node);
       begin
          if PR.Elem_Kind /= A_Declaration
-           or else PR.Decl_Kind not in
-             A_Package_Declaration | A_Generic_Package_Declaration
+           or else (PR.Decl_Kind /= A_Package_Declaration and then PR.Decl_Kind /= A_Generic_Package_Declaration)
          then
             return False;
          end if;
@@ -1241,9 +1250,9 @@ package body A95_Parser is
       Diags       : in out A95_Diag.Diag_Bag)
    is
       Local_Diags : aliased A95_Diag.Diag_Bag := Diags;
-      P           : Parse_State;
+      P           : constant Parse_State := new Parse_State_Rec;
    begin
-      Units.Clear;
+      Asis.Store.Unit_Vecs.Clear (Units);
 
       P.Ctx        := Ctx;
       P.Unit       := Nil_Unit_Id;
@@ -1277,11 +1286,11 @@ package body A95_Parser is
             P.Panic_Mode := False;
 
             -- 1. Parse context_clause: {with_clause | use_clause | pragma}
-            while Cur_Kind (P) in Tok_With | Tok_Use | Tok_Pragma loop
+            while (Cur_Kind (P) = Tok_With or else Cur_Kind (P) = Tok_Use or else Cur_Kind (P) = Tok_Pragma) loop
                case Cur_Kind (P) is
-                  when Tok_With   => Ctx_Clauses.Append (Parse_With_Clause (P));
-                  when Tok_Use    => Ctx_Clauses.Append (Parse_Use_Clause (P));
-                  when Tok_Pragma => Ctx_Clauses.Append (Parse_Pragma (P));
+                  when Tok_With   => Node_Vecs.Append (Ctx_Clauses, Parse_With_Clause (P));
+                  when Tok_Use    => Node_Vecs.Append (Ctx_Clauses, Parse_Use_Clause (P));
+                  when Tok_Pragma => Node_Vecs.Append (Ctx_Clauses, Parse_Pragma (P));
                   when others     => exit;
                end case;
             end loop;
@@ -1303,14 +1312,14 @@ package body A95_Parser is
                   URec.Last_Node  := Node_Id (Node_Count);
                end if;
                Set_Unit (U, URec);
-               Units.Append (U);
+               Asis.Store.Unit_Vecs.Append (Units, U);
                exit;
             end if;
 
             -- 2. Parse library_item or subunit
             if Cur_Kind (P) = Tok_Separate then
                Is_Subunit := True;
-               Decl_Node := A95_Parser.Decls.Parse_Subunit (P, Sep_Parent);
+               A95_Parser.Decls.Parse_Subunit (P, Sep_Parent, Decl_Node);
             else
                Is_Private := Match (P, Tok_Private);
                Decl_Node := A95_Parser.Decls.Parse_Library_Item (P, Is_Private);
@@ -1319,7 +1328,7 @@ package body A95_Parser is
             -- 3. Parse trailing compilation pragmas
             while Cur_Kind (P) = Tok_Pragma loop
                if Should_Attach_Trailing_Pragma (P) then
-                  Comp_Pragmas.Append (Parse_Pragma (P));
+                  Node_Vecs.Append (Comp_Pragmas, Parse_Pragma (P));
                else
                   exit;
                end if;
@@ -1340,51 +1349,57 @@ package body A95_Parser is
 
             declare
                Unit_Simple_Name : constant String := Dotted_Name_Of (Decl_Node);
-               Full_Str         : constant String :=
-                 (if Is_Subunit and then Length (Sep_Parent) > 0 then
-                    To_String (Sep_Parent) & "." & Unit_Simple_Name
-                  else
-                    Unit_Simple_Name);
+               Full_U           : Unbounded_String;
             begin
-               URec.Full_Name   := To_Unbounded_String (Full_Str);
-               URec.Unique_Name :=
-                 To_Unbounded_String (To_Lower (Full_Str) & ":" & Unit_Kinds'Image (URec.Kind));
+               if Is_Subunit and then Length (Sep_Parent) > 0 then
+                  Full_U := To_Unbounded_String
+                    (To_String (Sep_Parent) & "." & Unit_Simple_Name);
+               else
+                  Full_U := To_Unbounded_String (Unit_Simple_Name);
+               end if;
+               declare
+                  Full_Str : constant String := To_String (Full_U);
+               begin
+                  URec.Full_Name   := Full_U;
+                  URec.Unique_Name :=
+                    To_Unbounded_String (To_Lower (Full_Str) & ":" & Unit_Kinds'Image (URec.Kind));
 
-               -- Classify Unit_Classes per RM 10.1.1 / 10.1.3 / 10.1.4(4)
-               if Is_Subunit then
-                  URec.Class := A_Separate_Body;
-               elsif URec.Kind in A_Library_Unit_Body then
-                  declare
-                     Spec_U : constant Unit_Id :=
-                       Find_Unit (Ctx, Full_Str, Want_Body => False);
-                  begin
-                     if Unit_Valid (Spec_U) and then Spec_U /= U then
-                        if Get_Unit (Spec_U).Is_Private_Unit then
-                           URec.Class := A_Private_Body;
-                           URec.Is_Private_Unit := True;
+                  -- Classify Unit_Classes per RM 10.1.1 / 10.1.3 / 10.1.4(4)
+                  if Is_Subunit then
+                     URec.Class := A_Separate_Body;
+                  elsif URec.Kind in A_Library_Unit_Body then
+                     declare
+                        Spec_U : constant Unit_Id :=
+                          Find_Unit (Ctx, Full_Str, Want_Body => False);
+                     begin
+                        if Unit_Valid (Spec_U) and then Spec_U /= U then
+                           if Get_Unit (Spec_U).Is_Private_Unit then
+                              URec.Class := A_Private_Body;
+                              URec.Is_Private_Unit := True;
+                           else
+                              URec.Class := A_Public_Body;
+                           end if;
+                        elsif URec.Kind in A_Subprogram_Body then
+                           URec.Class := A_Public_Declaration_And_Body;
                         else
                            URec.Class := A_Public_Body;
                         end if;
-                     elsif URec.Kind in A_Subprogram_Body then
-                        URec.Class := A_Public_Declaration_And_Body;
-                     else
-                        URec.Class := A_Public_Body;
-                     end if;
-                  end;
-               elsif URec.Kind = An_Unknown_Unit or else URec.Kind = Not_A_Unit then
-                  URec.Class := Not_A_Class;
-               elsif Is_Private then
-                  URec.Class := A_Private_Declaration;
-               else
-                  URec.Class := A_Public_Declaration;
-               end if;
+                     end;
+                  elsif URec.Kind = An_Unknown_Unit or else URec.Kind = Not_A_Unit then
+                     URec.Class := Not_A_Class;
+                  elsif Is_Private then
+                     URec.Class := A_Private_Declaration;
+                  else
+                     URec.Class := A_Public_Declaration;
+                  end if;
+               end;
             end;
 
             -- Main subprogram eligibility (RM 10.2(29): parameterless library procedure)
             if not Is_Subunit
               and then not Is_Private
               and then Node_Valid (Decl_Node)
-              and then URec.Kind in A_Procedure_Body | A_Procedure | A_Procedure_Instance
+              and then (URec.Kind = A_Procedure_Body or else URec.Kind = A_Procedure or else URec.Kind = A_Procedure_Instance)
               and then List_Length (Get_Node (Decl_Node).L2) = 0
             then
                URec.Can_Be_Main := True;
@@ -1396,15 +1411,14 @@ package body A95_Parser is
             Scan_Pragmas_For_Flags (URec.Context_Clauses, URec);
             Scan_Pragmas_For_Flags (URec.Comp_Pragmas, URec);
             if Node_Valid (Decl_Node)
-              and then Get_Node (Decl_Node).Decl_Kind in
-                A_Package_Declaration | A_Generic_Package_Declaration
+              and then (Get_Node (Decl_Node).Decl_Kind = A_Package_Declaration or else Get_Node (Decl_Node).Decl_Kind = A_Generic_Package_Declaration)
             then
                Scan_Pragmas_For_Flags (Get_Node (Decl_Node).L2, URec);
             end if;
 
             -- RM 7.2(4) & ASIS 10.23: Is_Body_Required is True ONLY for library
             -- package / generic package declarations that require a body.
-            if URec.Kind in A_Package | A_Generic_Package then
+            if (URec.Kind = A_Package or else URec.Kind = A_Generic_Package) then
                URec.Is_Body_Req :=
                  URec.Has_Elab_Body or else Package_Spec_Requires_Body (Decl_Node);
             else
@@ -1417,7 +1431,7 @@ package body A95_Parser is
             end if;
 
             Set_Unit (U, URec);
-            Units.Append (U);
+            Asis.Store.Unit_Vecs.Append (Units, U);
 
             -- Guarantee forward progress on severely malformed input
             if P.Pos = Start_Pos and then Cur_Kind (P) /= Tok_EOF then

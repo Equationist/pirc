@@ -13,7 +13,7 @@ project Ada83_Pir is
    for Main use ("diana2pir.adb", "ada83_bind.adb");
 
    package Compiler is
-      for Default_Switches ("Ada") use ("-O2", "-gnat2012", "-g");
+      for Default_Switches ("Ada") use ("-O2", "-gnat83", "-g");
    end Compiler;
 
    package Binder is

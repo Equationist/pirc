@@ -38,28 +38,29 @@ package body Asis.Ada_Environments.Containers is
       All_U : constant Asis.Store.Unit_Vecs.Vector := Asis.Store.Context_Units (Ctx_Id);
       Found : Asis.Store.Unit_Vecs.Vector;
    begin
-      for U of All_U loop
+      for I in 1 .. Natural (Asis.Store.Unit_Vecs.Length (All_U)) loop
          declare
+            U : constant Unit_Id := Asis.Store.Unit_Vecs.Element (All_U, I);
             K : constant Unit_Kinds := Asis.Store.Get_Unit (U).Kind;
          begin
             if (Include_D and then K in A_Procedure .. A_Generic_Package_Renaming)
               or else (Include_B and then K in A_Procedure_Body .. A_Protected_Body_Subunit)
               or else (Include_U and then K = An_Unknown_Unit)
             then
-               Found.Append (U);
+               Asis.Store.Unit_Vecs.Append (Found, U);
             end if;
          end;
       end loop;
 
-      if Found.Is_Empty then
+      if Asis.Store.Unit_Vecs.Is_Empty (Found) then
          return Nil_Compilation_Unit_List;
       end if;
 
       declare
-         Result : Asis.Compilation_Unit_List (1 .. List_Index (Found.Length));
+         Result : Asis.Compilation_Unit_List (1 .. List_Index (Asis.Store.Unit_Vecs.Length (Found)));
       begin
-         for I in 1 .. Natural (Found.Length) loop
-            Result (List_Index (I)) := Asis.Store.Make_CU (Ctx_Id, Found.Element (I));
+         for I in 1 .. Natural (Asis.Store.Unit_Vecs.Length (Found)) loop
+            Result (List_Index (I)) := Asis.Store.Make_CU (Ctx_Id, Asis.Store.Unit_Vecs.Element (Found, I));
          end loop;
          return Result;
       end;
@@ -86,9 +87,7 @@ package body Asis.Ada_Environments.Containers is
          raise Asis.Exceptions.ASIS_Inappropriate_Container;
       end if;
 
-      return Result : Asis.Context do
-         Result.Id := The_Container.Ctx;
-      end return;
+      return (Id => The_Container.Ctx);
    end Enclosing_Context;
 
    function Library_Unit_Declarations

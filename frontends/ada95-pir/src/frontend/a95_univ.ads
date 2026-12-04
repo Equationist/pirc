@@ -4,7 +4,7 @@
 -- Arbitrary-precision Universal Integer (Big_Int) and Universal Real
 -- (exact rational Univ_Real) arithmetic for Ada 95 RM 4.9 static evaluation.
 
-with Ada.Containers.Vectors;
+with A95_Containers.Vectors;
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
 with Interfaces; use Interfaces;
 
@@ -12,7 +12,7 @@ package A95_Univ is
 
    -- Sign-magnitude arbitrary-precision integer (base 2**30 limbs, little-endian)
    type Limb is new Unsigned_32;
-   package Limb_Vecs is new Ada.Containers.Vectors (Positive, Limb);
+   package Limb_Vecs is new A95_Containers.Vectors (Positive, Limb);
 
    type Big_Int is record
       Neg   : Boolean := False;

@@ -159,8 +159,8 @@
 --     L2 = Handler_Statements
 
 with Ada.Calendar;
-with Ada.Containers.Hashed_Maps;
-with Ada.Containers.Vectors;
+with A95_Containers.Hashed_Maps;
+with A95_Containers.Vectors;
 with Ada.Strings.Unbounded;
 with A95_Ids; use A95_Ids;
 
@@ -266,9 +266,9 @@ package Asis.Store is
    -- Compilation Unit Record & Context Record
    -- =========================================================================
 
-   package Str_Vecs is new Ada.Containers.Vectors (Positive, Unbounded_String);
-   package Node_Vecs is new Ada.Containers.Vectors (Positive, Node_Id);
-   package Unit_Vecs is new Ada.Containers.Vectors (Positive, Unit_Id);
+   package Str_Vecs is new A95_Containers.Vectors (Positive, Unbounded_String);
+   package Node_Vecs is new A95_Containers.Vectors (Positive, Node_Id);
+   package Unit_Vecs is new A95_Containers.Vectors (Positive, Unit_Id);
 
    type Unit_Rec is record
       Id              : Unit_Id         := Nil_Unit_Id;
@@ -448,8 +448,7 @@ package Asis.Store is
 
    procedure Raise_Inappropriate_Element
      (Query  : Wide_String;
-      Detail : Wide_String := ": inappropriate element")
-     with No_Return;
+      Detail : Wide_String := ": inappropriate element");
 
    function Fetch_Node
      (E        : Element;
@@ -482,18 +481,19 @@ package Asis.Store is
    -- Deep AST subtree clone (for generic instantiation!)
    -- Sets Is_Part_Of_Instance := True and Sem_Inst_From := Orig_Node on all cloned nodes,
    -- and records Orig -> Clone mapping in Node_Map.
-   package Node_Node_Maps is new Ada.Containers.Hashed_Maps
+   package Node_Node_Maps is new A95_Containers.Hashed_Maps
      (Key_Type        => Node_Id,
       Element_Type    => Node_Id,
       Hash            => A95_Ids.Hash,
       Equivalent_Keys => "=");
 
-   function Clone_Subtree
+   procedure Clone_Subtree
      (Root      : Node_Id;
       Dest_Unit : Unit_Id;
       New_Par   : Node_Id;
       Node_Map  : in out Node_Node_Maps.Map;
-      Mark_Inst : Boolean := True) return Node_Id;
+      Result    : out Node_Id;
+      Mark_Inst : Boolean := True);
 
    -- Reset entire store (useful for unit tests)
    procedure Reset_Store;

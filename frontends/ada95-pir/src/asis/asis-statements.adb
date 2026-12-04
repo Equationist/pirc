@@ -124,15 +124,7 @@ package body Asis.Statements is
          if R.Elem_Kind /= A_Declaration then
             return False;
          end if;
-         return R.Decl_Kind in
-             A_Procedure_Declaration
-           | A_Procedure_Body_Declaration
-           | A_Procedure_Body_Stub
-           | A_Procedure_Renaming_Declaration
-           | A_Procedure_Instantiation
-           | A_Formal_Procedure_Declaration
-           | An_Entry_Declaration
-           | A_Generic_Procedure_Declaration;
+         return (R.Decl_Kind = A_Procedure_Declaration or else R.Decl_Kind = A_Procedure_Body_Declaration or else R.Decl_Kind = A_Procedure_Body_Stub or else R.Decl_Kind = A_Procedure_Renaming_Declaration or else R.Decl_Kind = A_Procedure_Instantiation or else R.Decl_Kind = A_Formal_Procedure_Declaration or else R.Decl_Kind = An_Entry_Declaration or else R.Decl_Kind = A_Generic_Procedure_Declaration);
       end;
    end Is_Callable_Stmt_Decl;
 
@@ -223,22 +215,7 @@ package body Asis.Statements is
          if R.Elem_Kind /= A_Declaration then
             return False;
          end if;
-         return R.Decl_Kind in
-             A_Procedure_Declaration
-           | A_Procedure_Body_Declaration
-           | A_Procedure_Body_Stub
-           | A_Procedure_Renaming_Declaration
-           | A_Procedure_Instantiation
-           | A_Formal_Procedure_Declaration
-           | A_Generic_Procedure_Declaration
-           | A_Function_Declaration
-           | A_Function_Body_Declaration
-           | A_Function_Body_Stub
-           | A_Function_Renaming_Declaration
-           | A_Function_Instantiation
-           | A_Formal_Function_Declaration
-           | A_Generic_Function_Declaration
-           | An_Entry_Declaration;
+         return (R.Decl_Kind = A_Procedure_Declaration or else R.Decl_Kind = A_Procedure_Body_Declaration or else R.Decl_Kind = A_Procedure_Body_Stub or else R.Decl_Kind = A_Procedure_Renaming_Declaration or else R.Decl_Kind = A_Procedure_Instantiation or else R.Decl_Kind = A_Formal_Procedure_Declaration or else R.Decl_Kind = A_Generic_Procedure_Declaration or else R.Decl_Kind = A_Function_Declaration or else R.Decl_Kind = A_Function_Body_Declaration or else R.Decl_Kind = A_Function_Body_Stub or else R.Decl_Kind = A_Function_Renaming_Declaration or else R.Decl_Kind = A_Function_Instantiation or else R.Decl_Kind = A_Formal_Function_Declaration or else R.Decl_Kind = A_Generic_Function_Declaration or else R.Decl_Kind = An_Entry_Declaration);
       end;
    end Is_Callable_Any_Decl;
 
@@ -668,12 +645,13 @@ package body Asis.Statements is
            and then Rec.Span.First_Line <= Unit_Line_Count (Rec.Unit)
          then
             declare
-               Max_Line : constant Natural :=
-                 (if Rec.Span.Last_Line > 0
-                    and then Rec.Span.Last_Line <= Unit_Line_Count (Rec.Unit)
-                  then Rec.Span.Last_Line
-                  else Unit_Line_Count (Rec.Unit));
+               Max_Line : Natural := Unit_Line_Count (Rec.Unit);
             begin
+               if Rec.Span.Last_Line > 0
+                 and then Rec.Span.Last_Line <= Max_Line
+               then
+                  Max_Line := Rec.Span.Last_Line;
+               end if;
                for Line_No in Rec.Span.First_Line .. Max_Line loop
                   declare
                      Raw   : constant String :=
@@ -817,35 +795,36 @@ package body Asis.Statements is
       --  3. Structural fallback: walk enclosing parents
       declare
          Has_Target  : constant Boolean := Node_Valid (Rec.C1);
-         Target_Node : constant Node_Id :=
-           (if Has_Target then Rightmost_Name_Node (Rec.C1) else Nil_Node_Id);
-         Target_Name : constant String :=
-           (if Node_Valid (Target_Node)
-            then To_Lower (Name_Text (Get_Node (Target_Node).Name))
-            else "");
-         Cur : Node_Id := Rec.Parent;
+         Target_Node : Node_Id := Nil_Node_Id;
+         Cur         : Node_Id := Rec.Parent;
       begin
-         while Node_Valid (Cur) loop
-            declare
-               CR : constant Node_Rec := Get_Node (Cur);
-            begin
-               if CR.Elem_Kind = A_Statement
-                 and then CR.Stmt_Kind in
-                     A_Loop_Statement
-                   | A_While_Loop_Statement
-                   | A_For_Loop_Statement
-               then
-                  if not Has_Target then
-                     return Make_Elem (Cur);
-                  elsif Node_Valid (CR.C1)
-                    and then To_Lower (Name_Text (Get_Node (CR.C1).Name)) = Target_Name
+         if Has_Target then
+            Target_Node := Rightmost_Name_Node (Rec.C1);
+         end if;
+         declare
+            Target_Name : constant String :=
+              To_Lower (Name_Text (Get_Node (Target_Node).Name));
+         begin
+            while Node_Valid (Cur) loop
+               declare
+                  CR : constant Node_Rec := Get_Node (Cur);
+               begin
+                  if CR.Elem_Kind = A_Statement
+                    and then (CR.Stmt_Kind = A_Loop_Statement or else CR.Stmt_Kind = A_While_Loop_Statement or else CR.Stmt_Kind = A_For_Loop_Statement)
                   then
-                     return Make_Elem (Cur);
+                     if not Has_Target then
+                        return Make_Elem (Cur);
+                     elsif Node_Valid (Target_Node)
+                       and then Node_Valid (CR.C1)
+                       and then To_Lower (Name_Text (Get_Node (CR.C1).Name)) = Target_Name
+                     then
+                        return Make_Elem (Cur);
+                     end if;
                   end if;
-               end if;
-               Cur := CR.Parent;
-            end;
-         end loop;
+                  Cur := CR.Parent;
+               end;
+            end loop;
+         end;
       end;
 
       return Nil_Element;
@@ -919,7 +898,7 @@ package body Asis.Statements is
                   SR : constant Node_Rec := Get_Node (Scope);
                begin
                   if (SR.Elem_Kind = A_Statement
-                      and then SR.Stmt_Kind in A_Block_Statement | An_Accept_Statement)
+                      and then (SR.Stmt_Kind = A_Block_Statement or else SR.Stmt_Kind = An_Accept_Statement))
                     or else SR.Elem_Kind = A_Declaration
                   then
                      declare

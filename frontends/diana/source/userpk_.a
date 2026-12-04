@@ -80,21 +80,11 @@ package USERPK is
    procedure QUIT(MSG: STRING);  -- abort with message
 
 private
-  -- begin Verdix/Meridian version
-  type ZSTRING is array (NATURAL range <>) of CHARACTER;
+  -- Pure Ada 83 varying string (byte 0 is LEN: BYTE 0..255 so 7-bit ASCII Character never overflows)
   type PNAME is
     record
-      BDY: ZSTRING(0 .. MAX_STRING);
+      LEN: BYTE;
+      BDY: STRING(1 .. MAX_STRING);
     end record;
-  -- end Verdix/Meridian version
-
-  -- begin VAX version
-  -- varying string -- character 0 is the current length
-  --type PNAME is 
-  --  record
-  --    LEN: BYTE;
-  --    BDY: STRING(1 .. MAX_STRING);
-  --  end record;
-  -- end VAX version
 
 end USERPK;

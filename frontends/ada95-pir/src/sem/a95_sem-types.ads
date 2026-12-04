@@ -6,6 +6,8 @@
 -- controlled types, freezing (RM 13.14), conformance (RM 6.3.1),
 -- and accessibility levels (RM 3.10.2).
 
+with A95_Containers;
+
 package A95_Sem.Types is
 
    -- Unwrap subtypes, private/incomplete views, and generic formal views
@@ -93,7 +95,7 @@ package A95_Sem.Types is
       Acc_Level   : Natural) return Node_Id;
 
    -- Tagged & Class-Wide relationships (RM 3.4.1, 3.9)
-   function Make_Class_Wide_Type (S : in out Sem_Context; Specific_T : Node_Id) return Node_Id;
+   function Make_Class_Wide_Type (S : Sem_Context; Specific_T : Node_Id) return Node_Id;
    function Specific_Type_Of (T : Node_Id) return Node_Id;
    function Is_Ancestor_Of (Ancestor : Node_Id; Descendant : Node_Id) return Boolean;
    function Types_Match (S : Sem_Context; Actual_T : Node_Id; Expected_T : Node_Id) return Boolean;
@@ -106,7 +108,7 @@ package A95_Sem.Types is
       C1, C2   : Node_Id) return Boolean;
 
    function Discriminant_Constraints_Statically_Match_Eval
-     (S        : in out Sem_Context;
+     (S        : Sem_Context;
       Rec_Type : Node_Id;
       C1, C2   : Node_Id) return Boolean;
 
@@ -135,7 +137,7 @@ package A95_Sem.Types is
       Is_Access  : Boolean         := False;
    end record;
 
-   package Profile_Param_Vecs is new Ada.Containers.Vectors
+   package Profile_Param_Vecs is new A95_Containers.Vectors
      (Positive, Profile_Param_Info);
 
    function Attr_Profile_Conforms
@@ -149,36 +151,37 @@ package A95_Sem.Types is
 
    -- Tagged primitive operation registration & inheritance (RM 3.9.2, 3.9.3)
    procedure Inherit_Primitives
-     (S          : in out Sem_Context;
+     (S          : Sem_Context;
       Derived_T  : Node_Id;
       Parent_T   : Node_Id);
 
    procedure Register_Primitive_Op
-     (S              : in out Sem_Context;
+     (S              : Sem_Context;
       Subp_Decl      : Node_Id;
       Overrides_Only : Boolean := False);
 
    procedure Check_Abstract_Completeness
-     (S         : in out Sem_Context;
+     (S         : Sem_Context;
       Type_Decl : Node_Id);
 
    function Op_Visible_Now (S : Sem_Context; Op : Node_Id) return Boolean;
 
    -- Freezing (RM 13.14)
-   procedure Freeze_Type (S : in out Sem_Context; T : Node_Id; Cause : Node_Id);
+   procedure Freeze_Type (S : Sem_Context; T : Node_Id; Cause : Node_Id);
 
    -- Accessibility level (RM 3.10.2)
    function Accessibility_Level (N : Node_Id) return Natural;
 
    -- Create/ensure implicit predefined operators for a newly declared type (RM 4.5)
-   procedure Create_Predefined_Ops (S : in out Sem_Context; Type_Decl : Node_Id);
+   procedure Create_Predefined_Ops (S : Sem_Context; Type_Decl : Node_Id);
 
    -- Static scalar/discrete bounds & fixed-point utilities (RM 3.5.9, 4.9)
-   procedure Compute_Static_Bounds (S : in out Sem_Context; Type_Decl : Node_Id);
+   procedure Compute_Static_Bounds (S : Sem_Context; Type_Decl : Node_Id);
    function Default_Binary_Small (Delta_V : A95_Univ.Univ_Real) return A95_Univ.Univ_Real;
-   function Static_Val_To_Big
-     (SV : A95_Univ.Static_Val;
-      Ok : out Boolean) return A95_Univ.Big_Int;
+   procedure Static_Val_To_Big
+     (SV     : A95_Univ.Static_Val;
+      Ok     : out Boolean;
+      Result : out A95_Univ.Big_Int);
    function Static_Vals_Equal (A, B : A95_Univ.Static_Val) return Boolean;
    function Is_Null_Static_Range (Lo, Hi : A95_Univ.Static_Val) return Boolean;
    procedure Get_Discrete_Type_Bounds
@@ -188,7 +191,7 @@ package A95_Sem.Types is
       Hi     : out A95_Univ.Big_Int;
       Ok     : out Boolean);
    procedure Get_Static_Discrete_Range
-     (S         : in out Sem_Context;
+     (S         : Sem_Context;
       Rng       : Node_Id;
       Lo        : out A95_Univ.Big_Int;
       Hi        : out A95_Univ.Big_Int;

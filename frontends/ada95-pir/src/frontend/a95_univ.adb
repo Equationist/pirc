@@ -4,7 +4,10 @@
 -- Arbitrary-precision Universal Integer (Big_Int) and Universal Real
 -- (exact rational Univ_Real) arithmetic for Ada 95 RM 4.9 static evaluation.
 
+with Ada.Exceptions;
 with Ada.Unchecked_Conversion;
+
+with A95_Containers;
 
 package body A95_Univ is
 
@@ -24,10 +27,18 @@ package body A95_Univ is
    -- Internal Helpers for Big_Int
    -- =========================================================================
 
-   function Eff_Len (A : Big_Int) return Natural is
-      N : Natural := Natural (A.Limbs.Length);
+   function Copy_Big (A : Big_Int) return Big_Int is
+      Res : Big_Int;
    begin
-      while N > 0 and then A.Limbs.Element (N) = 0 loop
+      Res.Neg := A.Neg;
+      Limb_Vecs.Copy_Vector (Res.Limbs, A.Limbs);
+      return Res;
+   end Copy_Big;
+
+   function Eff_Len (A : Big_Int) return Natural is
+      N : Natural := Natural (Limb_Vecs.Length (A.Limbs));
+   begin
+      while N > 0 and then Limb_Vecs.Element (A.Limbs, N) = 0 loop
          N := N - 1;
       end loop;
       return N;
@@ -35,10 +46,10 @@ package body A95_Univ is
 
    procedure Normalize (A : in out Big_Int) is
    begin
-      while not A.Limbs.Is_Empty and then A.Limbs.Last_Element = 0 loop
-         A.Limbs.Delete_Last;
+      while not Limb_Vecs.Is_Empty (A.Limbs) and then Limb_Vecs.Last_Element (A.Limbs) = 0 loop
+         Limb_Vecs.Delete_Last (A.Limbs);
       end loop;
-      if A.Limbs.Is_Empty then
+      if Limb_Vecs.Is_Empty (A.Limbs) then
          A.Neg := False;
       end if;
    end Normalize;
@@ -55,8 +66,8 @@ package body A95_Univ is
 
       for I in reverse 1 .. Na loop
          declare
-            La : constant Limb := A.Limbs.Element (I);
-            Lb : constant Limb := B.Limbs.Element (I);
+            La : constant Limb := Limb_Vecs.Element (A.Limbs, I);
+            Lb : constant Limb := Limb_Vecs.Element (B.Limbs, I);
          begin
             if La < Lb then
                return -1;
@@ -78,21 +89,26 @@ package body A95_Univ is
       if Max_N = 0 then
          return Zero;
       end if;
-      Res.Limbs.Reserve_Capacity (Ada.Containers.Count_Type (Max_N + 1));
+      Limb_Vecs.Reserve_Capacity (Res.Limbs, A95_Containers.Count_Type (Max_N + 1));
       for I in 1 .. Max_N loop
          declare
-            La  : constant Unsigned_64 :=
-              (if I <= Na then Unsigned_64 (A.Limbs.Element (I)) else 0);
-            Lb  : constant Unsigned_64 :=
-              (if I <= Nb then Unsigned_64 (B.Limbs.Element (I)) else 0);
-            Sum : constant Unsigned_64 := La + Lb + Carry;
+            La  : Unsigned_64 := 0;
+            Lb  : Unsigned_64 := 0;
+            Sum : Unsigned_64;
          begin
-            Res.Limbs.Append (Limb (Sum and Limb_Mask));
+            if I <= Na then
+               La := Unsigned_64 (Limb_Vecs.Element (A.Limbs, I));
+            end if;
+            if I <= Nb then
+               Lb := Unsigned_64 (Limb_Vecs.Element (B.Limbs, I));
+            end if;
+            Sum := La + Lb + Carry;
+            Limb_Vecs.Append (Res.Limbs, Limb (Sum and Limb_Mask));
             Carry := Shift_Right (Sum, Base_Bits);
          end;
       end loop;
       if Carry /= 0 then
-         Res.Limbs.Append (Limb (Carry));
+         Limb_Vecs.Append (Res.Limbs, Limb (Carry));
       end if;
       Normalize (Res);
       return Res;
@@ -108,19 +124,22 @@ package body A95_Univ is
       if Na = 0 then
          return Zero;
       end if;
-      Res.Limbs.Reserve_Capacity (Ada.Containers.Count_Type (Na));
+      Limb_Vecs.Reserve_Capacity (Res.Limbs, A95_Containers.Count_Type (Na));
       for I in 1 .. Na loop
          declare
-            La   : constant Unsigned_64 := Unsigned_64 (A.Limbs.Element (I));
-            Lb   : constant Unsigned_64 :=
-              (if I <= Nb then Unsigned_64 (B.Limbs.Element (I)) else 0);
-            Diff : constant Unsigned_64 := La + Base - Lb - Borrow;
+            La   : constant Unsigned_64 := Unsigned_64 (Limb_Vecs.Element (A.Limbs, I));
+            Lb   : Unsigned_64 := 0;
+            Diff : Unsigned_64;
          begin
+            if I <= Nb then
+               Lb := Unsigned_64 (Limb_Vecs.Element (B.Limbs, I));
+            end if;
+            Diff := La + Base - Lb - Borrow;
             if Diff >= Base then
-               Res.Limbs.Append (Limb (Diff - Base));
+               Limb_Vecs.Append (Res.Limbs, Limb (Diff - Base));
                Borrow := 0;
             else
-               Res.Limbs.Append (Limb (Diff));
+               Limb_Vecs.Append (Res.Limbs, Limb (Diff));
                Borrow := 1;
             end if;
          end;
@@ -143,14 +162,14 @@ package body A95_Univ is
       begin
          for I in 1 .. Na loop
             declare
-               La    : constant Unsigned_64 := Unsigned_64 (A.Limbs.Element (I));
+               La    : constant Unsigned_64 := Unsigned_64 (Limb_Vecs.Element (A.Limbs, I));
                Carry : Unsigned_64 := 0;
             begin
                if La /= 0 then
                   for J in 1 .. Nb loop
                      declare
                         Lb : constant Unsigned_64 :=
-                          Unsigned_64 (B.Limbs.Element (J));
+                          Unsigned_64 (Limb_Vecs.Element (B.Limbs, J));
                         P  : constant Unsigned_64 :=
                           La * Lb + Prod_Arr (I + J - 1) + Carry;
                      begin
@@ -163,9 +182,9 @@ package body A95_Univ is
             end;
          end loop;
 
-         Res.Limbs.Reserve_Capacity (Ada.Containers.Count_Type (Na + Nb));
+         Limb_Vecs.Reserve_Capacity (Res.Limbs, A95_Containers.Count_Type (Na + Nb));
          for K in Prod_Arr'Range loop
-            Res.Limbs.Append (Limb (Prod_Arr (K)));
+            Limb_Vecs.Append (Res.Limbs, Limb (Prod_Arr (K)));
          end loop;
       end;
 
@@ -185,7 +204,7 @@ package body A95_Univ is
       Rem_Val : Unsigned_64 := 0;
    begin
       if D = 0 then
-         raise Constraint_Error with "division by zero";
+         Ada.Exceptions.Raise_Exception (Constraint_Error'Identity, "division by zero");
       end if;
       Q := Zero;
       if Na = 0 then
@@ -200,16 +219,16 @@ package body A95_Univ is
             declare
                Cur : constant Unsigned_64 :=
                  Shift_Left (Rem_Val, Base_Bits)
-                 or Unsigned_64 (A.Limbs.Element (I));
+                 or Unsigned_64 (Limb_Vecs.Element (A.Limbs, I));
             begin
                Qv (I)  := Limb (Cur / D64);
                Rem_Val := Cur mod D64;
             end;
          end loop;
 
-         Q.Limbs.Reserve_Capacity (Ada.Containers.Count_Type (Na));
+         Limb_Vecs.Reserve_Capacity (Q.Limbs, A95_Containers.Count_Type (Na));
          for I in 1 .. Na loop
-            Q.Limbs.Append (Qv (I));
+            Limb_Vecs.Append (Q.Limbs, Qv (I));
          end loop;
       end;
 
@@ -227,7 +246,7 @@ package body A95_Univ is
       Cmp : Integer;
    begin
       if Nb = 0 then
-         raise Constraint_Error with "division by zero";
+         Ada.Exceptions.Raise_Exception (Constraint_Error'Identity, "division by zero");
       end if;
 
       Cmp := Cmp_Mag (A, B);
@@ -245,7 +264,7 @@ package body A95_Univ is
          declare
             Rem32 : Unsigned_32;
          begin
-            Div_Mod_Small (A, Unsigned_32 (B.Limbs.Element (1)), Q, Rem32);
+            Div_Mod_Small (A, Unsigned_32 (Limb_Vecs.Element (B.Limbs, 1)), Q, Rem32);
             R := From_U64 (Unsigned_64 (Rem32));
             return;
          end;
@@ -255,7 +274,7 @@ package body A95_Univ is
       declare
          M : constant Natural := Na - Nb;
          S : Natural := 0;
-         V_Top : Unsigned_64 := Unsigned_64 (B.Limbs.Element (Nb));
+         V_Top : Unsigned_64 := Unsigned_64 (Limb_Vecs.Element (B.Limbs, Nb));
 
          U  : array (0 .. Na) of Unsigned_64 := (others => 0);
          V  : array (0 .. Nb - 1) of Unsigned_64 := (others => 0);
@@ -273,7 +292,7 @@ package body A95_Univ is
             for I in 0 .. Nb - 1 loop
                declare
                   Val : constant Unsigned_64 :=
-                    Shift_Left (Unsigned_64 (B.Limbs.Element (I + 1)), S) or Carry;
+                    Shift_Left (Unsigned_64 (Limb_Vecs.Element (B.Limbs, I + 1)), S) or Carry;
                begin
                   V (I) := Val and Limb_Mask;
                   Carry := Shift_Right (Val, Base_Bits);
@@ -288,7 +307,7 @@ package body A95_Univ is
             for I in 0 .. Na - 1 loop
                declare
                   Val : constant Unsigned_64 :=
-                    Shift_Left (Unsigned_64 (A.Limbs.Element (I + 1)), S) or Carry;
+                    Shift_Left (Unsigned_64 (Limb_Vecs.Element (A.Limbs, I + 1)), S) or Carry;
                begin
                   U (I) := Val and Limb_Mask;
                   Carry := Shift_Right (Val, Base_Bits);
@@ -375,18 +394,18 @@ package body A95_Univ is
 
          -- Copy Q
          Q := Zero;
-         Q.Limbs.Reserve_Capacity (Ada.Containers.Count_Type (M + 1));
+         Limb_Vecs.Reserve_Capacity (Q.Limbs, A95_Containers.Count_Type (M + 1));
          for J in 0 .. M loop
-            Q.Limbs.Append (Limb (Qv (J)));
+            Limb_Vecs.Append (Q.Limbs, Limb (Qv (J)));
          end loop;
          Normalize (Q);
 
          -- Unnormalize remainder U (0 .. Nb - 1) >> S into R
          R := Zero;
-         R.Limbs.Reserve_Capacity (Ada.Containers.Count_Type (Nb));
+         Limb_Vecs.Reserve_Capacity (R.Limbs, A95_Containers.Count_Type (Nb));
          if S = 0 then
             for I in 0 .. Nb - 1 loop
-               R.Limbs.Append (Limb (U (I)));
+               Limb_Vecs.Append (R.Limbs, Limb (U (I)));
             end loop;
          else
             declare
@@ -395,12 +414,12 @@ package body A95_Univ is
                for I in 0 .. Nb - 1 loop
                   declare
                      Lo : constant Unsigned_64 := Shift_Right (U (I), S);
-                     Hi : constant Unsigned_64 :=
-                       (if I + 1 < Nb
-                        then Shift_Left (U (I + 1), Inv_S) and Limb_Mask
-                        else 0);
+                     Hi : Unsigned_64 := 0;
                   begin
-                     R.Limbs.Append (Limb (Lo or Hi));
+                     if I + 1 < Nb then
+                        Hi := Shift_Left (U (I + 1), Inv_S) and Limb_Mask;
+                     end if;
+                     Limb_Vecs.Append (R.Limbs, Limb (Lo or Hi));
                   end;
                end loop;
             end;
@@ -420,27 +439,27 @@ package body A95_Univ is
          return Zero;
       end if;
       if Bits = 0 then
-         return A;
+         return Copy_Big (A);
       end if;
 
       Res.Neg := A.Neg;
-      Res.Limbs.Reserve_Capacity (Ada.Containers.Count_Type (Na + Word_Shift + 1));
+      Limb_Vecs.Reserve_Capacity (Res.Limbs, A95_Containers.Count_Type (Na + Word_Shift + 1));
       for I in 1 .. Word_Shift loop
-         Res.Limbs.Append (0);
+         Limb_Vecs.Append (Res.Limbs, 0);
       end loop;
 
       for I in 1 .. Na loop
          declare
             Val : constant Unsigned_64 :=
-              Shift_Left (Unsigned_64 (A.Limbs.Element (I)), Bit_Shift) or Carry;
+              Shift_Left (Unsigned_64 (Limb_Vecs.Element (A.Limbs, I)), Bit_Shift) or Carry;
          begin
-            Res.Limbs.Append (Limb (Val and Limb_Mask));
+            Limb_Vecs.Append (Res.Limbs, Limb (Val and Limb_Mask));
             Carry := Shift_Right (Val, Base_Bits);
          end;
       end loop;
 
       if Carry /= 0 then
-         Res.Limbs.Append (Limb (Carry));
+         Limb_Vecs.Append (Res.Limbs, Limb (Carry));
       end if;
       Normalize (Res);
       return Res;
@@ -454,7 +473,7 @@ package body A95_Univ is
       if Na = 0 then
          return 0;
       end if;
-      Top := Unsigned_32 (A.Limbs.Element (Na));
+      Top := Unsigned_32 (Limb_Vecs.Element (A.Limbs, Na));
       while Top /= 0 loop
          Bits := Bits + 1;
          Top  := Shift_Right (Top, 1);
@@ -483,7 +502,7 @@ package body A95_Univ is
    function One return Big_Int is
       R : Big_Int;
    begin
-      R.Limbs.Append (1);
+      Limb_Vecs.Append (R.Limbs, 1);
       return R;
    end One;
 
@@ -492,7 +511,7 @@ package body A95_Univ is
       Res : Big_Int;
    begin
       while T /= 0 loop
-         Res.Limbs.Append (Limb (T and Limb_Mask));
+         Limb_Vecs.Append (Res.Limbs, Limb (T and Limb_Mask));
          T := Shift_Right (T, Base_Bits);
       end loop;
       return Res;
@@ -526,46 +545,58 @@ package body A95_Univ is
       return A.Neg and then not Is_Zero (A);
    end Is_Neg;
 
-   function Mag_To_U64_If_Fits (A : Big_Int; Val : out Unsigned_64) return Boolean is
-      Na : constant Natural := Eff_Len (A);
+   procedure Mag_To_U64_If_Fits
+     (A    : Big_Int;
+      Val  : out Unsigned_64;
+      Fits : out Boolean)
+   is
+      Na  : constant Natural := Eff_Len (A);
+      Acc : Unsigned_64 := 0;
    begin
-      Val := 0;
+      Val  := 0;
+      Fits := False;
       if Na = 0 then
-         return True;
+         Fits := True;
+         return;
       elsif Na > 3 then
-         return False;
-      elsif Na = 3 and then A.Limbs.Element (3) > 15 then
-         return False;
+         return;
+      elsif Na = 3 and then Limb_Vecs.Element (A.Limbs, 3) > 15 then
+         return;
       end if;
 
       if Na >= 1 then
-         Val := Val or Unsigned_64 (A.Limbs.Element (1));
+         Acc := Acc or Unsigned_64 (Limb_Vecs.Element (A.Limbs, 1));
       end if;
       if Na >= 2 then
-         Val := Val or Shift_Left (Unsigned_64 (A.Limbs.Element (2)), 30);
+         Acc := Acc or Shift_Left (Unsigned_64 (Limb_Vecs.Element (A.Limbs, 2)), 30);
       end if;
       if Na >= 3 then
-         Val := Val or Shift_Left (Unsigned_64 (A.Limbs.Element (3)), 60);
+         Acc := Acc or Shift_Left (Unsigned_64 (Limb_Vecs.Element (A.Limbs, 3)), 60);
       end if;
-      return True;
+      Val  := Acc;
+      Fits := True;
    end Mag_To_U64_If_Fits;
 
    function Fits_U64 (A : Big_Int) return Boolean is
       Dummy : Unsigned_64;
+      Ok    : Boolean;
    begin
       if Is_Neg (A) then
          return False;
       end if;
-      return Mag_To_U64_If_Fits (A, Dummy);
+      Mag_To_U64_If_Fits (A, Dummy, Ok);
+      return Ok;
    end Fits_U64;
 
    function Fits_I64 (A : Big_Int) return Boolean is
       Mag : Unsigned_64;
+      Ok  : Boolean;
    begin
       if Is_Zero (A) then
          return True;
       end if;
-      if not Mag_To_U64_If_Fits (A, Mag) then
+      Mag_To_U64_If_Fits (A, Mag, Ok);
+      if not Ok then
          return False;
       end if;
       if A.Neg then
@@ -577,21 +608,28 @@ package body A95_Univ is
 
    function To_U64 (A : Big_Int) return Unsigned_64 is
       Mag : Unsigned_64;
+      Ok  : Boolean;
    begin
-      if Is_Neg (A) or else not Mag_To_U64_If_Fits (A, Mag) then
-         raise Constraint_Error with "Big_Int out of Unsigned_64 range";
+      if Is_Neg (A) then
+         Ada.Exceptions.Raise_Exception (Constraint_Error'Identity, "Big_Int out of Unsigned_64 range");
+      end if;
+      Mag_To_U64_If_Fits (A, Mag, Ok);
+      if not Ok then
+         Ada.Exceptions.Raise_Exception (Constraint_Error'Identity, "Big_Int out of Unsigned_64 range");
       end if;
       return Mag;
    end To_U64;
 
    function To_I64 (A : Big_Int) return Integer_64 is
       Mag : Unsigned_64;
+      Ok  : Boolean;
    begin
       if Is_Zero (A) then
          return 0;
       end if;
-      if not Mag_To_U64_If_Fits (A, Mag) then
-         raise Constraint_Error with "Big_Int out of Integer_64 range";
+      Mag_To_U64_If_Fits (A, Mag, Ok);
+      if not Ok then
+         Ada.Exceptions.Raise_Exception (Constraint_Error'Identity, "Big_Int out of Integer_64 range");
       end if;
       if A.Neg then
          if Mag = 16#8000_0000_0000_0000# then
@@ -599,13 +637,13 @@ package body A95_Univ is
          elsif Mag < 16#8000_0000_0000_0000# then
             return -Integer_64 (Mag);
          else
-            raise Constraint_Error with "Big_Int out of Integer_64 range";
+            Ada.Exceptions.Raise_Exception (Constraint_Error'Identity, "Big_Int out of Integer_64 range");
          end if;
       else
          if Mag <= 16#7FFF_FFFF_FFFF_FFFF# then
             return Integer_64 (Mag);
          else
-            raise Constraint_Error with "Big_Int out of Integer_64 range";
+            Ada.Exceptions.Raise_Exception (Constraint_Error'Identity, "Big_Int out of Integer_64 range");
          end if;
       end if;
    end To_I64;
@@ -617,7 +655,7 @@ package body A95_Univ is
 
    function Image (A : Big_Int) return String is
       Chunk_Base : constant Unsigned_32 := 1_000_000_000;
-      package U32_Vecs is new Ada.Containers.Vectors (Positive, Unsigned_32);
+      package U32_Vecs is new A95_Containers.Vectors (Positive, Unsigned_32);
       Chunks : U32_Vecs.Vector;
       Cur    : Big_Int := abs A;
       Q      : Big_Int;
@@ -630,7 +668,7 @@ package body A95_Univ is
 
       while not Is_Zero (Cur) loop
          Div_Mod_Small (Cur, Chunk_Base, Q, Rem32);
-         Chunks.Append (Rem32);
+         U32_Vecs.Append (Chunks, Rem32);
          Cur := Q;
       end loop;
 
@@ -638,9 +676,9 @@ package body A95_Univ is
          Append (Out_S, '-');
       end if;
 
-      for I in reverse 1 .. Natural (Chunks.Length) loop
+      for I in reverse 1 .. Natural (U32_Vecs.Length (Chunks)) loop
          declare
-            V   : Unsigned_32 := Chunks.Element (I);
+            V   : Unsigned_32 := U32_Vecs.Element (Chunks, I);
             Buf : String (1 .. 9) := (others => '0');
          begin
             for Pos in reverse 1 .. 9 loop
@@ -648,7 +686,7 @@ package body A95_Univ is
                V := V / 10;
             end loop;
 
-            if I = Natural (Chunks.Length) then
+            if I = Natural (U32_Vecs.Length (Chunks)) then
                declare
                   First_NZ : Positive := 1;
                begin
@@ -713,7 +751,7 @@ package body A95_Univ is
    end ">=";
 
    function "-" (A : Big_Int) return Big_Int is
-      Res : Big_Int := A;
+      Res : Big_Int := Copy_Big (A);
    begin
       Normalize (Res);
       if not Is_Zero (Res) then
@@ -723,7 +761,7 @@ package body A95_Univ is
    end "-";
 
    function "abs" (A : Big_Int) return Big_Int is
-      Res : Big_Int := A;
+      Res : Big_Int := Copy_Big (A);
    begin
       Normalize (Res);
       Res.Neg := False;
@@ -735,11 +773,11 @@ package body A95_Univ is
       Cmp : Integer;
    begin
       if Is_Zero (A) then
-         Res := B;
+         Res := Copy_Big (B);
          Normalize (Res);
          return Res;
       elsif Is_Zero (B) then
-         Res := A;
+         Res := Copy_Big (A);
          Normalize (Res);
          return Res;
       end if;
@@ -784,7 +822,7 @@ package body A95_Univ is
       Q, R : Big_Int;
    begin
       if Is_Zero (B) then
-         raise Constraint_Error with "division by zero";
+         Ada.Exceptions.Raise_Exception (Constraint_Error'Identity, "division by zero");
       end if;
       Div_Mod_Mag (A, B, Q, R);
       Q.Neg := (A.Neg /= B.Neg) and then not Is_Zero (Q);
@@ -795,7 +833,7 @@ package body A95_Univ is
       Q, R : Big_Int;
    begin
       if Is_Zero (B) then
-         raise Constraint_Error with "rem by zero";
+         Ada.Exceptions.Raise_Exception (Constraint_Error'Identity, "rem by zero");
       end if;
       Div_Mod_Mag (A, B, Q, R);
       R.Neg := A.Neg and then not Is_Zero (R);
@@ -806,7 +844,7 @@ package body A95_Univ is
       Q, R : Big_Int;
    begin
       if Is_Zero (B) then
-         raise Constraint_Error with "mod by zero";
+         Ada.Exceptions.Raise_Exception (Constraint_Error'Identity, "mod by zero");
       end if;
       Div_Mod_Mag (A, B, Q, R);
       if Is_Zero (R) then
@@ -827,7 +865,7 @@ package body A95_Univ is
 
    function "**" (A : Big_Int; Exp : Natural) return Big_Int is
       Res      : Big_Int := One;
-      Base_Val : Big_Int := A;
+      Base_Val : Big_Int := Copy_Big (A);
       E        : Natural := Exp;
    begin
       Normalize (Base_Val);
@@ -1122,14 +1160,14 @@ package body A95_Univ is
    end Real_One;
 
    function Make_Real (N, D : Big_Int) return Univ_Real is
-      Num : Big_Int := N;
-      Den : Big_Int := D;
+      Num : Big_Int := Copy_Big (N);
+      Den : Big_Int := Copy_Big (D);
       G   : Big_Int;
    begin
       Normalize (Num);
       Normalize (Den);
       if Is_Zero (Den) then
-         raise Constraint_Error with "rational denominator is zero";
+         Ada.Exceptions.Raise_Exception (Constraint_Error'Identity, "rational denominator is zero");
       end if;
       if Is_Zero (Num) then
          return Real_Zero;
@@ -1147,7 +1185,7 @@ package body A95_Univ is
    end Make_Real;
 
    function From_Big_Int (A : Big_Int) return Univ_Real is
-      N : Big_Int := A;
+      N : Big_Int := Copy_Big (A);
    begin
       Normalize (N);
       return (Num => N, Den => One);
@@ -1168,7 +1206,7 @@ package body A95_Univ is
       Num, Den  : Big_Int;
    begin
       if Exp_Bits = 2047 then
-         raise Constraint_Error with "cannot convert non-finite IEEE_Float_64 to Univ_Real";
+         Ada.Exceptions.Raise_Exception (Constraint_Error'Identity, "cannot convert non-finite IEEE_Float_64 to Univ_Real");
       end if;
 
       if Exp_Bits = 0 then
@@ -1225,7 +1263,7 @@ package body A95_Univ is
       N   := abs R.Num;
       D   := Safe_Den (R);
       if Is_Zero (D) then
-         raise Constraint_Error with "rational denominator is zero";
+         Ada.Exceptions.Raise_Exception (Constraint_Error'Identity, "rational denominator is zero");
       end if;
 
       Bn := Bit_Len (N);
@@ -1419,7 +1457,7 @@ package body A95_Univ is
       if Is_Zero (A) then
          return Real_Zero;
       end if;
-      return (Num => -A.Num, Den => Safe_Den (A));
+      return (Num => -A.Num, Den => Copy_Big (Safe_Den (A)));
    end "-";
 
    function "abs" (A : Univ_Real) return Univ_Real is
@@ -1427,7 +1465,7 @@ package body A95_Univ is
       if Is_Zero (A) then
          return Real_Zero;
       end if;
-      return (Num => abs A.Num, Den => Safe_Den (A));
+      return (Num => abs A.Num, Den => Copy_Big (Safe_Den (A)));
    end "abs";
 
    function "+" (A, B : Univ_Real) return Univ_Real is
@@ -1459,7 +1497,7 @@ package body A95_Univ is
       Db : constant Big_Int := Safe_Den (B);
    begin
       if Is_Zero (B) then
-         raise Constraint_Error with "real division by zero";
+         Ada.Exceptions.Raise_Exception (Constraint_Error'Identity, "real division by zero");
       end if;
       if Is_Zero (A) then
          return Real_Zero;
@@ -1479,10 +1517,10 @@ package body A95_Univ is
          return Make_Real (A.Num ** Natural (Exp), Da ** Natural (Exp));
       else
          if Is_Zero (A) then
-            raise Constraint_Error with "zero raised to negative power";
+            Ada.Exceptions.Raise_Exception (Constraint_Error'Identity, "zero raised to negative power");
          end if;
          if Exp = Integer'First then
-            raise Constraint_Error with "exponent out of range";
+            Ada.Exceptions.Raise_Exception (Constraint_Error'Identity, "exponent out of range");
          end if;
          declare
             Pos_E : constant Natural := Natural (-Exp);

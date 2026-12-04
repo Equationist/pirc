@@ -1,7 +1,7 @@
 -- Copyright (c) 2026 Ummon Karpe
 -- SPDX-License-Identifier: BSD-3-Clause
 
-with Interfaces; use Interfaces;
+with A83_Bits; use A83_Bits;
 with USERPK; use USERPK;
 with DIANA; use DIANA;
 with DIANAMAN; use DIANAMAN;
@@ -76,7 +76,7 @@ package Diana_Util is
    -- Static range extraction for DN_RANGE nodes and discrete subtypes (returns False if dynamic)
    procedure Get_Range_Bounds
      (Range_Node : TREE;
-      Lo, Hi     : out Interfaces.Integer_64;
+      Lo, Hi     : out A83_Bits.Integer_64;
       Valid      : out Boolean);
 
    procedure Get_Discrete_Bounds
@@ -118,5 +118,8 @@ package Diana_Util is
 
    -- Exact arbitrary-precision fixed-point 'Aft (LRM 3.5.10(8)): returns 0 if unavailable.
    function Fixed_Delta_Aft_Exact (Del_T : TREE) return Integer;
+
+   -- Safe discriminant list accessor for record type specs
+   function Rec_Disc_S (BT : TREE) return TREE;
 
 end Diana_Util;

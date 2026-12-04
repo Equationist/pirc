@@ -1,14 +1,14 @@
 -- Copyright (c) 2026 Ummon Karpe
 -- SPDX-License-Identifier: BSD-3-Clause
 
-with Ada.Characters.Handling;
-with Ada.Long_Float_Text_IO;
-with Ada.Strings.Fixed;
-with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
-with Ada.Unchecked_Conversion;
+with Text_IO;
+with A83_Strings; use A83_Strings;
+with Unchecked_Conversion;
 with Ada_Sym_Util;
 
 package body Diana_Util is
+
+   package Long_Float_IO is new Text_IO.Float_IO (Long_Float);
 
    type UDigit_Pair is record
       D1 : SHORT;
@@ -17,14 +17,38 @@ package body Diana_Util is
    pragma Pack (UDigit_Pair);
    for UDigit_Pair'Size use 32;
 
-   function To_UDigit_Pair is new Ada.Unchecked_Conversion (TREE, UDigit_Pair);
-   function To_U16 is new Ada.Unchecked_Conversion (SHORT, Unsigned_16);
-   function To_F64 is new Ada.Unchecked_Conversion (Unsigned_64, IEEE_Float_64);
-   function To_U64 is new Ada.Unchecked_Conversion (IEEE_Float_64, Unsigned_64);
+   function To_UDigit_Pair is new Unchecked_Conversion (TREE, UDigit_Pair);
+
+   U64_Sign_Bit  : constant Unsigned_64 := U64_From_Halves (16#8000_0000#, 0);
+   U64_Pos_Inf   : constant Unsigned_64 := U64_From_Halves (16#7FF0_0000#, 0);
+   U64_Neg_Inf   : constant Unsigned_64 := U64_From_Halves (16#FFF0_0000#, 0);
+   U64_Mant_Mask : constant Unsigned_64 := U64_From_Halves (16#000F_FFFF#, 16#FFFF_FFFF#);
+   U64_Exp_Mask  : constant Unsigned_64 := To_U64 (16#7FF#);
+   U64_10000     : constant Unsigned_64 := To_U64 (10000);
+   U64_Two_52    : constant Unsigned_64 := Shift_Left (U64_One, 52);
+   U64_Two_53    : constant Unsigned_64 := Shift_Left (U64_One, 53);
 
    Max_Big_Limbs : constant Natural := 520;
    Decode_Cap    : constant Natural := 512;
    type Big_Limb_Arr is array (1 .. Max_Big_Limbs) of Natural;
+
+   function Short_To_U16 (S : SHORT) return Unsigned_32 is
+      V : constant Long_Integer := Long_Integer (S);
+   begin
+      if V < 0 then
+         return Unsigned_32 (V + 65536);
+      else
+         return Unsigned_32 (V);
+      end if;
+   end Short_To_U16;
+
+   function Rec_Disc_S (BT : TREE) return TREE is
+   begin
+      if not Is_Void_Tree (BT) and then KIND (BT) = DN_RECORD then
+         return D (SM_DISCRIMINANT_S, BT);
+      end if;
+      return CONST_VOID;
+   end Rec_Disc_S;
 
    -- Unified base-10000 DIANA DN_NUM_VAL limb decoder (replaces 4 duplicated decoders)
    procedure Decode_Num_Val_Limbs
@@ -110,7 +134,11 @@ package body Diana_Util is
                      Dst : constant Natural := Idx2 - Skip_Low;
                   begin
                      if Dst <= Decode_Cap then
-                        Limbs (Dst) := (if D2 >= 0 then D2 else 0);
+                        if D2 >= 0 then
+                           Limbs (Dst) := D2;
+                        else
+                           Limbs (Dst) := 0;
+                        end if;
                         if D2 > 0 and then Dst > Out_High then Out_High := Dst; end if;
                      elsif D2 > 0 then
                         Trunc := True;
@@ -172,9 +200,15 @@ package body Diana_Util is
    begin
       for I in 1 .. AL loop
          declare
-            BV : constant Integer := (if I <= BL then Integer (B (I)) else 0);
-            D  : Integer := Integer (A (I)) - BV - Borrow;
+            BV : Integer;
+            D  : Integer;
          begin
+            if I <= BL then
+               BV := Integer (B (I));
+            else
+               BV := 0;
+            end if;
+            D := Integer (A (I)) - BV - Borrow;
             if D < 0 then
                D := D + 10000;
                Borrow := 1;
@@ -214,8 +248,10 @@ package body Diana_Util is
       Out_Len : out Natural;
       Trunc   : out Boolean)
    is
+      Res_Arr : Big_Limb_Arr := (others => 0);
+      Res_Len : Natural := 1;
    begin
-      Out_Arr := (others => 0);
+      Out_Arr := Res_Arr;
       Out_Len := 1;
       Trunc   := False;
       if (AL = 1 and then A (1) = 0) or else (BL = 1 and then B (1) = 0) then
@@ -227,15 +263,15 @@ package body Diana_Util is
       end if;
       for I in 1 .. AL loop
          declare
-            Carry : Unsigned_64 := 0;
-            AI    : constant Unsigned_64 := Unsigned_64 (A (I));
+            Carry : Long_Integer := 0;
+            AI    : constant Long_Integer := Long_Integer (A (I));
          begin
             for J in 1 .. BL loop
                declare
                   K : constant Natural := I + J - 1;
-                  S : constant Unsigned_64 := Unsigned_64 (Out_Arr (K)) + AI * Unsigned_64 (B (J)) + Carry;
+                  S : constant Long_Integer := Long_Integer (Res_Arr (K)) + AI * Long_Integer (B (J)) + Carry;
                begin
-                  Out_Arr (K) := Natural (S mod 10000);
+                  Res_Arr (K) := Natural (S mod 10000);
                   Carry := S / 10000;
                end;
             end loop;
@@ -245,14 +281,15 @@ package body Diana_Util is
                begin
                   while Carry > 0 and then K <= Max_Big_Limbs loop
                      declare
-                        S : constant Unsigned_64 := Unsigned_64 (Out_Arr (K)) + Carry;
+                        S : constant Long_Integer := Long_Integer (Res_Arr (K)) + Carry;
                      begin
-                        Out_Arr (K) := Natural (S mod 10000);
+                        Res_Arr (K) := Natural (S mod 10000);
                         Carry := S / 10000;
                         K := K + 1;
                      end;
                   end loop;
                   if Carry > 0 then
+                     Out_Arr := Res_Arr;
                      Trunc := True;
                      return;
                   end if;
@@ -260,10 +297,12 @@ package body Diana_Util is
             end if;
          end;
       end loop;
-      Out_Len := AL + BL;
-      while Out_Len > 1 and then Out_Arr (Out_Len) = 0 loop
-         Out_Len := Out_Len - 1;
+      Res_Len := AL + BL;
+      while Res_Len > 1 and then Res_Arr (Res_Len) = 0 loop
+         Res_Len := Res_Len - 1;
       end loop;
+      Out_Arr := Res_Arr;
+      Out_Len := Res_Len;
    end Mul_Big;
 
    -- Exact arbitrary-precision rational (N / D, with sign Neg) rounded half-away-from-zero
@@ -286,7 +325,7 @@ package body Diana_Util is
       D_Sh   : Big_Limb_Arr := D_Init;
       D_ShL  : Natural := D_Len0;
       Shift  : Natural := 0;
-      Q      : Unsigned_64 := 0;
+      Q      : Unsigned_64 := U64_Zero;
       Q_Ovf  : Boolean := False;
    begin
       Val := 0;
@@ -301,7 +340,11 @@ package body Diana_Util is
       -- Shift D left until D_Sh > N_Cur (or Shift hits 64 -> quotient >= 2^64)
       while Cmp_Big (N_Cur, N_Len, D_Sh, D_ShL) >= 0 loop
          if Shift = 64 or else D_ShL >= Max_Big_Limbs - 2 then
-            Val := (if Neg then Min_I else Max_I);
+            if Neg then
+               Val := Min_I;
+            else
+               Val := Max_I;
+            end if;
             Overflowed := True;
             return;
          end if;
@@ -313,58 +356,66 @@ package body Diana_Util is
          Q := Shift_Left (Q, 1);
          if Cmp_Big (N_Cur, N_Len, D_Sh, D_ShL) >= 0 then
             Sub_Big (N_Cur, N_Len, D_Sh, D_ShL);
-            Q := Q or 1;
+            Q := Bit_Or (Q, U64_One);
          end if;
       end loop;
       -- Round: outward (ceiling of magnitude for 'Mantissa/'Large) or half-away-from-zero (2 * Remainder >= D)
       if Round_Outward then
          if not (N_Len = 1 and then N_Cur (1) = 0) then
-            if Q = Unsigned_64'Last then
+            if Q = U64_Last then
                Q_Ovf := True;
             else
-               Q := Q + 1;
+               Q := Q + U64_One;
             end if;
          end if;
       else
          Mul2_Big (N_Cur, N_Len);
          if Cmp_Big (N_Cur, N_Len, D_Init, D_Len0) >= 0 then
-            if Q = Unsigned_64'Last then
+            if Q = U64_Last then
                Q_Ovf := True;
             else
-               Q := Q + 1;
+               Q := Q + U64_One;
             end if;
          end if;
       end if;
       if Q_Ovf then
-         Val := (if Neg then Min_I else Max_I);
+         if Neg then
+            Val := Min_I;
+         else
+            Val := Max_I;
+         end if;
          Overflowed := True;
          return;
       end if;
       if not Neg then
          if Allow_Pos_2_63_Clamp and then Max_I = Integer_64'Last
-           and then Q = Unsigned_64 (Integer_64'Last) + 1
+           and then Q = U64_Sign_Bit
          then
             Val := Max_I;
-         elsif Max_I < 0 or else Q > Unsigned_64 (Max_I) then
+         elsif Max_I < 0 or else Q > To_U64 (Max_I) then
             Val := Max_I;
             Overflowed := True;
          else
-            Val := Integer_64 (Q);
+            Val := To_I64 (Q);
          end if;
       else
          declare
-            Max_Neg : constant Unsigned_64 :=
-              (if Min_I = Integer_64'First then Unsigned_64 (Integer_64'Last) + 1
-               elsif Min_I < 0 then Unsigned_64 (-Min_I)
-               else 0);
+            Max_Neg : Unsigned_64;
          begin
+            if Min_I = Integer_64'First then
+               Max_Neg := U64_Sign_Bit;
+            elsif Min_I < 0 then
+               Max_Neg := To_U64 (-Min_I);
+            else
+               Max_Neg := U64_Zero;
+            end if;
             if Q > Max_Neg then
                Val := Min_I;
                Overflowed := True;
-            elsif Q = Unsigned_64 (Integer_64'Last) + 1 then
+            elsif Q = U64_Sign_Bit then
                Val := Integer_64'First;
             else
-               Val := -Integer_64 (Q);
+               Val := -To_I64 (Q);
             end if;
          end;
       end if;
@@ -384,8 +435,8 @@ package body Diana_Util is
       Exp        : Integer := 0;
       Bits       : Integer;
       Biased_Exp : Integer;
-      Q          : Unsigned_64 := 0;
-      Mant_Bits  : Unsigned_64 := 0;
+      Q          : Unsigned_64 := U64_Zero;
+      Mant_Bits  : Unsigned_64 := U64_Zero;
       C          : Integer;
       Bits64     : Unsigned_64;
    begin
@@ -407,8 +458,12 @@ package body Diana_Util is
          Exp := Exp - 1;
       end if;
       if Exp >= 1024 then
-         Bits64 := (if Neg then 16#FFF0_0000_0000_0000# else 16#7FF0_0000_0000_0000#);
-         return To_F64 (Bits64);
+         if Neg then
+            Bits64 := U64_Neg_Inf;
+         else
+            Bits64 := U64_Pos_Inf;
+         end if;
+         return U64_To_F64 (Bits64);
       elsif Exp < -1075 then
          return 0.0;
       end if;
@@ -423,14 +478,14 @@ package body Diana_Util is
          -- Exp = -1075: value is (N / D) * 0.5 * 2^-1074 with D <= N < 2*D;
          -- exact tie (N = D) rounds to even (0), strictly greater (N > D) rounds up to 1.
          if Cmp_Big (N_Digs, N_Len, D_Digs, D_Len) > 0 then
-            Q := 1;
+            Q := U64_One;
          end if;
       else
          for B in 1 .. Bits loop
             Q := Shift_Left (Q, 1);
             if Cmp_Big (N_Digs, N_Len, D_Digs, D_Len) >= 0 then
                Sub_Big (N_Digs, N_Len, D_Digs, D_Len);
-               Q := Q or 1;
+               Q := Bit_Or (Q, U64_One);
             end if;
             if B < Bits then
                Mul2_Big (N_Digs, N_Len);
@@ -439,40 +494,47 @@ package body Diana_Util is
          -- Round to nearest-even using remainder N / D
          Mul2_Big (N_Digs, N_Len);
          C := Cmp_Big (N_Digs, N_Len, D_Digs, D_Len);
-         if C > 0 or else (C = 0 and then (Q and 1) = 1) then
-            Q := Q + 1;
+         if C > 0 or else (C = 0 and then Bit_And (Q, U64_One) = U64_One) then
+            Q := Q + U64_One;
          end if;
       end if;
       if Biased_Exp > 0 then
-         if Q >= Shift_Left (Unsigned_64 (1), 53) then
+         if Q >= U64_Two_53 then
             Q := Shift_Right (Q, 1);
             Biased_Exp := Biased_Exp + 1;
          end if;
          if Biased_Exp >= 2047 then
-            Bits64 := (if Neg then 16#FFF0_0000_0000_0000# else 16#7FF0_0000_0000_0000#);
-            return To_F64 (Bits64);
+            if Neg then
+               Bits64 := U64_Neg_Inf;
+            else
+               Bits64 := U64_Pos_Inf;
+            end if;
+            return U64_To_F64 (Bits64);
          end if;
-         Mant_Bits := Q and 16#000F_FFFF_FFFF_FFFF#;
+         Mant_Bits := Bit_And (Q, U64_Mant_Mask);
       else
-         if Q >= Shift_Left (Unsigned_64 (1), 52) then
+         if Q >= U64_Two_52 then
             Biased_Exp := 1;
-            Mant_Bits := Q and 16#000F_FFFF_FFFF_FFFF#;
+            Mant_Bits := Bit_And (Q, U64_Mant_Mask);
          else
             Mant_Bits := Q;
          end if;
       end if;
-      Bits64 := (if Neg then 16#8000_0000_0000_0000# else 0)
-        or Shift_Left (Unsigned_64 (Biased_Exp), 52)
-        or Mant_Bits;
-      return To_F64 (Bits64);
+      if Neg then
+         Bits64 := U64_Sign_Bit;
+      else
+         Bits64 := U64_Zero;
+      end if;
+      Bits64 := Bit_Or (Bit_Or (Bits64, Shift_Left (To_U64 (Long_Integer (Biased_Exp)), 52)), Mant_Bits);
+      return U64_To_F64 (Bits64);
    end Eval_Rational_To_F64;
 
    function Tree_Key (T : TREE) return Unsigned_32 is
-      Pg : constant Unsigned_32 := Unsigned_32 (To_U16 (T.TPG));
+      Pg : constant Unsigned_32 := Short_To_U16 (T.TPG);
       Ty : constant Unsigned_32 := Unsigned_32 (T.TTY);
       Ln : constant Unsigned_32 := Unsigned_32 (T.TLN);
    begin
-      return Shift_Left (Pg, 16) or Shift_Left (Ty, 8) or Ln;
+      return U32_Or (U32_Or (U32_Shl (Pg, 16), U32_Shl (Ty, 8)), Ln);
    end Tree_Key;
 
    function Tree_Key_Str (T : TREE) return String is
@@ -498,7 +560,7 @@ package body Diana_Util is
       if KIND (T) = DN_SYMBOL_REP or else KIND (T) = DN_TXTREP then
          return PRINTNAME (T);
       end if;
-      if KIND (T) not in CLASS_DEF_NAME | CLASS_DESIGNATOR | DN_STRING_LITERAL then
+      if KIND (T) not in CLASS_DEF_NAME and then KIND (T) not in CLASS_DESIGNATOR and then KIND (T) /= DN_STRING_LITERAL then
          return "";
       end if;
       declare
@@ -513,7 +575,7 @@ package body Diana_Util is
 
    function Lower_Name (S : String) return String is
    begin
-      return Ada.Characters.Handling.To_Lower (S);
+      return A83_Strings.To_Lower (S);
    end Lower_Name;
 
    function Sanitize_Ident (S : String) return String is
@@ -662,43 +724,43 @@ package body Diana_Util is
       Val        : out Integer_64;
       Overflowed : out Boolean)
    is
-      Acc : Unsigned_64 := 0;
+      Acc : Unsigned_64 := U64_Zero;
       Ovf : Boolean := Trunc;
    begin
       Overflowed := False;
       for I in reverse 1 .. Ndig loop
          declare
-            D_U : constant Unsigned_64 := Unsigned_64 (Digs (I));
+            D_U : constant Unsigned_64 := To_U64 (Long_Integer (Digs (I)));
          begin
-            if Acc > (Unsigned_64'Last - D_U) / 10000 then
+            if Acc > (U64_Last - D_U) / U64_10000 then
                Ovf := True;
-               Acc := Unsigned_64'Last;
+               Acc := U64_Last;
             else
-               Acc := Acc * 10000 + D_U;
+               Acc := Acc * U64_10000 + D_U;
             end if;
          end;
       end loop;
       if Neg then
-         if Ovf or else Acc > 16#8000_0000_0000_0000# then
+         if Ovf or else Acc > U64_Sign_Bit then
             Val := Integer_64'First;
             Overflowed := True;
-         elsif Acc = 16#8000_0000_0000_0000# then
+         elsif Acc = U64_Sign_Bit then
             Val := Integer_64'First;
          else
-            Val := -Integer_64 (Acc);
+            Val := -To_I64 (Acc);
          end if;
       else
-         if Ovf or else Acc >= 16#8000_0000_0000_0000# then
+         if Ovf or else Acc >= U64_Sign_Bit then
             Val := Integer_64'Last;
             Overflowed := True;
          else
-            Val := Integer_64 (Acc);
+            Val := To_I64 (Acc);
          end if;
       end if;
    end Limbs_To_I64_Checked;
 
    procedure Round_F64_To_I64_Checked
-     (V                    : Interfaces.IEEE_Float_64;
+     (V                    : A83_Bits.IEEE_Float_64;
       Val                  : out Integer_64;
       Valid                : out Boolean;
       Min_I                : Integer_64 := Integer_64'First;
@@ -709,6 +771,7 @@ package body Diana_Util is
       Min_F : constant IEEE_Float_64 := IEEE_Float_64 (Min_I);
       Max_F : constant IEEE_Float_64 := IEEE_Float_64 (Max_I);
       Rnd   : IEEE_Float_64;
+      R     : Integer_64 := 0;
    begin
       Val   := 0;
       Valid := True;
@@ -718,12 +781,12 @@ package body Diana_Util is
       end if;
       if Round_Outward then
          if V >= 0.0 then
-            Rnd := IEEE_Float_64'Ceiling (V);
+            Rnd := F64_Ceiling (V);
          else
-            Rnd := IEEE_Float_64'Floor (V);
+            Rnd := F64_Floor (V);
          end if;
       else
-         Rnd := IEEE_Float_64'Rounding (V);
+         Rnd := F64_Rounding (V);
       end if;
       -- IEEE_Float_64(Integer_64'Last) = 2.0**63 = 9223372036854775808.0 which is > Integer_64'Last!
       if Rnd < Min_F then
@@ -742,13 +805,15 @@ package body Diana_Util is
       elsif Rnd <= -9223372036854775808.0 then
          Val := Min_I;
       else
-         Val := Integer_64 (Rnd);
-         if Val < Min_I then
+         R := Integer_64 (Rnd);
+         if R < Min_I then
             Val   := Min_I;
             Valid := False;
-         elsif Val > Max_I then
+         elsif R > Max_I then
             Val   := Max_I;
             Valid := False;
+         else
+            Val := R;
          end if;
       end if;
    end Round_F64_To_I64_Checked;
@@ -823,7 +888,9 @@ package body Diana_Util is
       Ovf : Boolean;
    begin
       Eval_Int64_Checked (Val_Node, V, Ovf);
-      pragma Unreferenced (Ovf);
+      if Ovf then
+         null;
+      end if;
       return V;
    end Eval_Int64;
 
@@ -835,14 +902,19 @@ package body Diana_Util is
       if KIND (Val_Node) = DN_NUM_VAL then
          declare
             N_Digs : Big_Limb_Arr;
-            D_Digs : Big_Limb_Arr := (1 => 1, others => 0);
+            D_Digs : Big_Limb_Arr := (others => 0);
             N_Len  : Natural;
             N_Neg  : Boolean;
             Trunc  : Boolean;
          begin
+            D_Digs (1) := 1;
             Decode_Num_Val_Limbs (Val_Node, N_Digs, N_Len, N_Neg, Trunc);
             if Trunc then
-               return To_F64 (if N_Neg then 16#FFF0_0000_0000_0000# else 16#7FF0_0000_0000_0000#);
+               if N_Neg then
+                  return U64_To_F64 (U64_Neg_Inf);
+               else
+                  return U64_To_F64 (U64_Pos_Inf);
+               end if;
             end if;
             return Eval_Rational_To_F64 (N_Digs, N_Len, D_Digs, 1, N_Neg);
          end;
@@ -864,14 +936,25 @@ package body Diana_Util is
             if N_Tr or else D_Tr then
                -- Base-10000: 90 limbs = 360 decimal digits, strictly exceeding IEEE-754 f64 exponent range
                if N_Tot > D_Tot + 90 then
-                  return To_F64 (if Neg then 16#FFF0_0000_0000_0000# else 16#7FF0_0000_0000_0000#);
+                  if Neg then
+                     return U64_To_F64 (U64_Neg_Inf);
+                  else
+                     return U64_To_F64 (U64_Pos_Inf);
+                  end if;
                elsif D_Tot > N_Tot + 90 then
-                  return To_F64 (if Neg then 16#8000_0000_0000_0000# else 0);
+                  if Neg then
+                     return U64_To_F64 (U64_Sign_Bit);
+                  else
+                     return U64_To_F64 (U64_Zero);
+                  end if;
                else
                   declare
-                     Max_Tot : constant Natural := Natural'Max (N_Tot, D_Tot);
-                     Skip    : constant Natural := (if Max_Tot > 400 then Max_Tot - 400 else 0);
+                     Max_Tot : constant Natural := Max_Nat (N_Tot, D_Tot);
+                     Skip    : Natural := 0;
                   begin
+                     if Max_Tot > 400 then
+                        Skip := Max_Tot - 400;
+                     end if;
                      Decode_Num_Val_Limbs (NNode, N_Digs, N_Len, N_Neg, N_Tr, Skip, N_Tot);
                      Decode_Num_Val_Limbs (DNode, D_Digs, D_Len, D_Neg, D_Tr, Skip, D_Tot);
                   end;
@@ -884,13 +967,13 @@ package body Diana_Util is
    end Eval_Float64;
 
    function Format_Float64 (V : IEEE_Float_64) return String is
-      Bits : constant Unsigned_64 := To_U64 (V);
-      Exp  : constant Unsigned_64 := Shift_Right (Bits, 52) and 16#7FF#;
-      Frac : constant Unsigned_64 := Bits and 16#000F_FFFF_FFFF_FFFF#;
-      Neg  : constant Boolean := (Shift_Right (Bits, 63) and 1) /= 0;
+      Bits : constant Unsigned_64 := F64_To_U64 (V);
+      Exp  : constant Unsigned_64 := Bit_And (Shift_Right (Bits, 52), U64_Exp_Mask);
+      Frac : constant Unsigned_64 := Bit_And (Bits, U64_Mant_Mask);
+      Neg  : constant Boolean := Bit_And (Shift_Right (Bits, 63), U64_One) /= U64_Zero;
    begin
-      if Exp = 16#7FF# then
-         if Frac /= 0 then
+      if Exp = U64_Exp_Mask then
+         if Frac /= U64_Zero then
             return "nan";
          elsif Neg then
             return "-inf";
@@ -900,20 +983,13 @@ package body Diana_Util is
       end if;
       -- Print full 17 significant digits (Aft => 16) for exact IEEE-754 f64 round-trip!
       declare
-         Buf : String (1 .. 32);
+         Buf : String (1 .. 64);
       begin
-         Ada.Long_Float_Text_IO.Put (Buf, Long_Float (V), Aft => 16, Exp => 3);
-         return Ada.Strings.Fixed.Trim (Buf, Ada.Strings.Both);
+         Long_Float_IO.Put (Buf, Long_Float (V), Aft => 16, Exp => 3);
+         return A83_Strings.Trim (Buf);
       exception
          when others =>
-            declare
-               S : constant String := Ada.Strings.Fixed.Trim (IEEE_Float_64'Image (V), Ada.Strings.Both);
-            begin
-               if Ada.Strings.Fixed.Index (S, ".") = 0 and then Ada.Strings.Fixed.Index (S, "E") = 0 then
-                  return S & ".0";
-               end if;
-               return S;
-            end;
+            return "0.0";
       end;
    end Format_Float64;
 
@@ -1102,9 +1178,12 @@ package body Diana_Util is
       Static : out Boolean;
       Lo, Hi : out Integer_64)
    is
+      Res_St : Boolean;
+      Res_Lo : Integer_64;
+      Res_Hi : Integer_64;
    begin
-      Get_Discrete_Bounds (R, Static, Lo, Hi);
-      if (not Static or else Lo > Hi) and then not Is_Void_Tree (B) and then R /= B then
+      Get_Discrete_Bounds (R, Res_St, Res_Lo, Res_Hi);
+      if (not Res_St or else Res_Lo > Res_Hi) and then not Is_Void_Tree (B) and then R /= B then
          if KIND (B) in CLASS_NON_TASK then
             declare
                SN : constant TREE := D (XD_SOURCE_NAME, B);
@@ -1129,24 +1208,27 @@ package body Diana_Util is
             end;
          end if;
       end if;
-      if (not Static or else Lo > Hi) and then not Is_Void_Tree (B) then
+      if (not Res_St or else Res_Lo > Res_Hi) and then not Is_Void_Tree (B) then
          declare
             BSt : Boolean := False;
             BLo, BHi : Integer_64 := 0;
          begin
             Get_Discrete_Bounds (B, BSt, BLo, BHi);
             if BSt then
-               Static := True;
-               Lo := BLo;
-               Hi := BHi;
+               Res_St := True;
+               Res_Lo := BLo;
+               Res_Hi := BHi;
             end if;
          end;
       end if;
+      Static := Res_St;
+      Lo     := Res_Lo;
+      Hi     := Res_Hi;
    end Get_Effective_Integer_Bounds;
 
    function Min_Bits_For_Range (Lo, Hi : Integer_64) return Natural is
-      Min_V : constant Integer_64 := Integer_64'Min (Lo, Hi);
-      Max_V : constant Integer_64 := Integer_64'Max (Lo, Hi);
+      Min_V : constant Integer_64 := Min_I64 (Lo, Hi);
+      Max_V : constant Integer_64 := Max_I64 (Lo, Hi);
    begin
       if (Min_V >= 0 and then Max_V <= 255)
         or else (Min_V >= -128 and then Max_V <= 127)
@@ -1222,12 +1304,24 @@ package body Diana_Util is
                   Cur_E := Resolve_Type_Spec (D (SM_DERIVED, Cur_E));
                end loop;
                declare
-                  Need_B : constant Natural :=
-                    (if Has_Rep then Min_Bits_For_Range (Min_Rep, Max_Rep) else 8);
-                  Sz_B   : constant Natural :=
-                    (if Sz <= 8 then 8 elsif Sz <= 16 then 16 elsif Sz <= 32 then 32 else 64);
+                  Need_B : Natural;
+                  Sz_B   : Natural;
                begin
-                  return Natural'Max (Sz_B, Need_B);
+                  if Has_Rep then
+                     Need_B := Min_Bits_For_Range (Min_Rep, Max_Rep);
+                  else
+                     Need_B := 8;
+                  end if;
+                  if Sz <= 8 then
+                     Sz_B := 8;
+                  elsif Sz <= 16 then
+                     Sz_B := 16;
+                  elsif Sz <= 32 then
+                     Sz_B := 32;
+                  else
+                     Sz_B := 64;
+                  end if;
+                  return Max_Nat (Sz_B, Need_B);
                end;
             end;
          when DN_INTEGER =>
@@ -1244,10 +1338,18 @@ package body Diana_Util is
                end if;
                Get_Effective_Integer_Bounds (R, B, St, Lo, Hi);
                if St then
-                  Min_V := Integer_64'Min (Lo, Hi);
-                  Max_V := Integer_64'Max (Lo, Hi);
+                  Min_V := Min_I64 (Lo, Hi);
+                  Max_V := Max_I64 (Lo, Hi);
                end if;
-               Sz_B := (if Sz <= 8 then 8 elsif Sz <= 16 then 16 elsif Sz <= 32 then 32 else 64);
+               if Sz <= 8 then
+                  Sz_B := 8;
+               elsif Sz <= 16 then
+                  Sz_B := 16;
+               elsif Sz <= 32 then
+                  Sz_B := 32;
+               else
+                  Sz_B := 64;
+               end if;
                if Sz > 0 and then St then
                   Fits_Sz := Min_Bits_For_Range (Min_V, Max_V) <= Sz_B;
                end if;
@@ -1320,22 +1422,22 @@ package body Diana_Util is
    end Pir_Scalar_Type;
 
    function Pow2_Floor (V : IEEE_Float_64) return IEEE_Float_64 is
-      Bits : constant Unsigned_64 := To_U64 (V);
-      Sign : constant Unsigned_64 := Shift_Right (Bits, 63) and 1;
-      Exp  : constant Unsigned_64 := Shift_Right (Bits, 52) and 16#7FF#;
-      Frac : constant Unsigned_64 := Bits and 16#000F_FFFF_FFFF_FFFF#;
+      Bits : constant Unsigned_64 := F64_To_U64 (V);
+      Sign : constant Unsigned_64 := Bit_And (Shift_Right (Bits, 63), U64_One);
+      Exp  : constant Unsigned_64 := Bit_And (Shift_Right (Bits, 52), U64_Exp_Mask);
+      Frac : constant Unsigned_64 := Bit_And (Bits, U64_Mant_Mask);
    begin
-      if Sign /= 0 or else (Exp = 0 and then Frac = 0) or else Exp = 16#7FF# then
+      if Sign /= U64_Zero or else (Exp = U64_Zero and then Frac = U64_Zero) or else Exp = U64_Exp_Mask then
          return 1.0;
       end if;
-      if Exp > 0 then
+      if Exp > U64_Zero then
          -- Normal positive finite f64: drop mantissa bits -> exact floor power of 2 in O(1)
-         return To_F64 (Shift_Left (Exp, 52));
+         return U64_To_F64 (Shift_Left (Exp, 52));
       else
          -- Positive subnormal: keep only the highest set bit in Frac
          for B in reverse 0 .. 51 loop
-            if (Frac and Shift_Left (Unsigned_64 (1), B)) /= 0 then
-               return To_F64 (Shift_Left (Unsigned_64 (1), B));
+            if Bit_And (Frac, Shift_Left (U64_One, B)) /= U64_Zero then
+               return U64_To_F64 (Shift_Left (U64_One, B));
             end if;
          end loop;
          return 1.0;
@@ -1439,12 +1541,16 @@ package body Diana_Util is
       Y : Unsigned_64 := B;
       T : Unsigned_64;
    begin
-      while Y /= 0 loop
+      while Y /= U64_Zero loop
          T := X mod Y;
          X := Y;
          Y := T;
       end loop;
-      return (if X = 0 then 1 else X);
+      if X = U64_Zero then
+         return U64_One;
+      else
+         return X;
+      end if;
    end Gcd_U64;
 
    procedure Fixed_Small_Rational
@@ -1465,10 +1571,10 @@ package body Diana_Util is
          Eval_Int64_Checked (D (XD_DENOM, Sm), D_V, O2);
          if not O1 and then not O2 and then N > 0 and then D_V > 0 then
             declare
-               G : constant Unsigned_64 := Gcd_U64 (Unsigned_64 (N), Unsigned_64 (D_V));
+               G : constant Unsigned_64 := Gcd_U64 (To_U64 (N), To_U64 (D_V));
             begin
-               Num := Integer_64 (Unsigned_64 (N) / G);
-               Den := Integer_64 (Unsigned_64 (D_V) / G);
+               Num := To_I64 (To_U64 (N) / G);
+               Den := To_I64 (To_U64 (D_V) / G);
                Ok  := True;
             end;
          end if;
@@ -1483,19 +1589,27 @@ package body Diana_Util is
       Force_64      : Boolean := False;
       Round_Outward : Boolean := False)
    is
-      BT   : constant TREE := Base_Type_Spec (Fixed_T);
-      Bits : constant Natural :=
-        (if Force_64 then 64
-         else Scalar_Bits (if not Is_Void_Tree (BT) then BT else Fixed_T));
-      Min_I : constant Integer_64 :=
-        (if Bits >= 64 then Integer_64'First
-         else -(Integer_64 (Shift_Left (Unsigned_64 (1), Bits - 1))));
-      Max_I : constant Integer_64 :=
-        (if Bits >= 64 then Integer_64'Last
-         else Integer_64 (Shift_Left (Unsigned_64 (1), Bits - 1) - 1));
+      BT         : constant TREE := Base_Type_Spec (Fixed_T);
+      Bits       : Natural;
+      Min_I      : Integer_64;
+      Max_I      : Integer_64;
       Sm_Node    : constant TREE := Find_Fixed_Small_Node (Fixed_T);
       Used_Exact : Boolean := False;
    begin
+      if Force_64 then
+         Bits := 64;
+      elsif not Is_Void_Tree (BT) then
+         Bits := Scalar_Bits (BT);
+      else
+         Bits := Scalar_Bits (Fixed_T);
+      end if;
+      if Bits >= 64 then
+         Min_I := Integer_64'First;
+         Max_I := Integer_64'Last;
+      else
+         Min_I := -To_I64 (Shift_Left (U64_One, Bits - 1));
+         Max_I := To_I64 (Shift_Left (U64_One, Bits - 1) - U64_One);
+      end if;
       Val := 0;
       Ovf := False;
       if not Is_Void_Tree (Sm_Node) and then KIND (Sm_Node) = DN_REAL_VAL
@@ -1511,7 +1625,8 @@ package body Diana_Util is
          begin
             if KIND (SV) = DN_NUM_VAL then
                Decode_Num_Val_Limbs (SV, VN_D, VN_L, VN_Neg, VN_Tr);
-               VD_D := (1 => 1, others => 0);
+               VD_D := (others => 0);
+               VD_D (1) := 1;
                VD_L := 1;
             else
                Decode_Num_Val_Limbs (D (XD_NUMER, SV), VN_D, VN_L, VN_Neg, VN_Tr);
@@ -1538,9 +1653,12 @@ package body Diana_Util is
          declare
             Sm   : constant IEEE_Float_64 := Fixed_Small (Fixed_T);
             FVal : constant IEEE_Float_64 := Eval_Float64 (SV);
-            Rat  : constant IEEE_Float_64 := (if Sm > 0.0 then FVal / Sm else 0.0);
+            Rat  : IEEE_Float_64 := 0.0;
             Ok   : Boolean;
          begin
+            if Sm > 0.0 then
+               Rat := FVal / Sm;
+            end if;
             Round_F64_To_I64_Checked
               (Rat, Val, Ok,
                Min_I                => Min_I,
@@ -1554,12 +1672,13 @@ package body Diana_Util is
 
    function Fixed_Delta_Aft_Exact (Del_T : TREE) return Integer is
       N_Digs, D_Digs, Tmp : Big_Limb_Arr;
-      Ten_Arr             : constant Big_Limb_Arr := (1 => 10, others => 0);
+      Ten_Arr             : Big_Limb_Arr := (others => 0);
       N_Len, D_Len, T_Len : Natural;
       N_Neg, D_Neg        : Boolean;
       N_Tr, D_Tr, T_Tr    : Boolean;
       N                   : Integer := 1;
    begin
+      Ten_Arr (1) := 10;
       if Is_Void_Tree (Del_T) or else KIND (Del_T) /= DN_REAL_VAL then
          return 0;
       end if;
@@ -1610,7 +1729,7 @@ package body Diana_Util is
 
    procedure Get_Range_Bounds
      (Range_Node : TREE;
-      Lo, Hi     : out Interfaces.Integer_64;
+      Lo, Hi     : out A83_Bits.Integer_64;
       Valid      : out Boolean)
    is
    begin
@@ -1805,6 +1924,9 @@ package body Diana_Util is
       end if;
       if KIND (R) = DN_INTEGER then
          declare
+            St_R : Boolean := False;
+            Lo_R, Hi_R : Integer_64 := 0;
+            BT   : constant TREE := Base_Type_Spec (R);
             function Fits_Unsigned (Node : TREE) return Boolean is
                St     : Boolean := False;
                Lo, Hi : Integer_64 := 0;
@@ -1824,9 +1946,6 @@ package body Diana_Util is
                end if;
                return False;
             end Fits_Unsigned;
-            St_R : Boolean := False;
-            Lo_R, Hi_R : Integer_64 := 0;
-            BT   : constant TREE := Base_Type_Spec (R);
          begin
             -- Check subtype R first (handles `type U8 is range 0..255; for U8'Size use 8;` where
             -- DIANA's anonymous base type is signed -32768..32767), then fall back to base type

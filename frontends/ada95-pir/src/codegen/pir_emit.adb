@@ -10,6 +10,9 @@ package body Pir_Emit is
 
    procedure Init (E : in out Emitter; Target_Triple : String) is
    begin
+      if E = null then
+         E := new Emitter_State;
+      end if;
       E.Target       := To_Unbounded_String (Target_Triple);
       E.Types_Buf    := Null_Unbounded_String;
       E.Sigs_Buf     := Null_Unbounded_String;
@@ -18,12 +21,12 @@ package body Pir_Emit is
       E.Ext_Data_Buf := Null_Unbounded_String;
       E.Externs_Buf  := Null_Unbounded_String;
       E.Funcs_Buf    := Null_Unbounded_String;
-      E.Def_Data_Syms.Clear;
-      E.Ext_Data_Syms.Clear;
-      E.Ext_Func_Syms.Clear;
-      E.Def_Funcs.Clear;
-      E.Type_Set.Clear;
-      E.Sig_Set.Clear;
+      Str_Sets.Clear (E.Def_Data_Syms);
+      Str_Sets.Clear (E.Ext_Data_Syms);
+      Str_Sets.Clear (E.Ext_Func_Syms);
+      Str_Sets.Clear (E.Def_Funcs);
+      Str_Sets.Clear (E.Type_Set);
+      Str_Sets.Clear (E.Sig_Set);
       E.Cur := (Header      => Null_Unbounded_String,
                 Entry_Alloc => Null_Unbounded_String,
                 Entry_Body  => Null_Unbounded_String,
@@ -43,13 +46,13 @@ package body Pir_Emit is
    function Has_Symbol (E : Emitter; Name : String) return Boolean is
       U : constant Unbounded_String := To_Unbounded_String (Name);
    begin
-      return E.Def_Data_Syms.Contains (U)
-        or else E.Ext_Data_Syms.Contains (U)
-        or else E.Ext_Func_Syms.Contains (U)
-        or else E.Def_Funcs.Contains (U);
+      return Str_Sets.Contains (E.Def_Data_Syms, U)
+        or else Str_Sets.Contains (E.Ext_Data_Syms, U)
+        or else Str_Sets.Contains (E.Ext_Func_Syms, U)
+        or else Str_Sets.Contains (E.Def_Funcs, U);
    end Has_Symbol;
 
-   procedure Add_Type_Decl (E : in out Emitter; Decl : String) is
+   procedure Add_Type_Decl (E : Emitter; Decl : String) is
       At_Pos : constant Natural := Ada.Strings.Fixed.Index (Decl, "@");
       Eq_Pos : constant Natural := Ada.Strings.Fixed.Index (Decl, "=");
    begin
@@ -58,27 +61,27 @@ package body Pir_Emit is
             TName : constant Unbounded_String :=
               To_Unbounded_String (Ada.Strings.Fixed.Trim (Decl (At_Pos .. Eq_Pos - 1), Ada.Strings.Both));
          begin
-            if E.Type_Set.Contains (TName) then
+            if Str_Sets.Contains (E.Type_Set, TName) then
                return;
             end if;
-            E.Type_Set.Include (TName);
+            Str_Sets.Include (E.Type_Set, TName);
          end;
       end if;
       Append (E.Types_Buf, Decl & NL);
    end Add_Type_Decl;
 
-   procedure Add_Sig_Decl (E : in out Emitter; Name : String; Decl : String) is
+   procedure Add_Sig_Decl (E : Emitter; Name : String; Decl : String) is
       U : constant Unbounded_String := To_Unbounded_String (Name);
    begin
-      if E.Sig_Set.Contains (U) then
+      if Str_Sets.Contains (E.Sig_Set, U) then
          return;
       end if;
-      E.Sig_Set.Include (U);
+      Str_Sets.Include (E.Sig_Set, U);
       Append (E.Sigs_Buf, Decl & NL);
    end Add_Sig_Decl;
 
    procedure Add_Sym_Decl
-     (E         : in out Emitter;
+     (E         : Emitter;
       Name      : String;
       Decl      : String;
       Is_Global : Boolean)
@@ -86,16 +89,16 @@ package body Pir_Emit is
       U : constant Unbounded_String := To_Unbounded_String (Name);
    begin
       if Is_Extern_Decl (Decl) then
-         if E.Def_Data_Syms.Contains (U) or else E.Ext_Data_Syms.Contains (U) then
+         if Str_Sets.Contains (E.Def_Data_Syms, U) or else Str_Sets.Contains (E.Ext_Data_Syms, U) then
             return;
          end if;
-         E.Ext_Data_Syms.Include (U);
+         Str_Sets.Include (E.Ext_Data_Syms, U);
          Append (E.Ext_Data_Buf, Decl & NL);
       else
-         if E.Def_Data_Syms.Contains (U) then
+         if Str_Sets.Contains (E.Def_Data_Syms, U) then
             return;
          end if;
-         E.Def_Data_Syms.Include (U);
+         Str_Sets.Include (E.Def_Data_Syms, U);
          if Is_Global then
             Append (E.Globals_Buf, Decl & NL);
          else
@@ -104,28 +107,28 @@ package body Pir_Emit is
       end if;
    end Add_Sym_Decl;
 
-   procedure Add_Data_Decl (E : in out Emitter; Name : String; Decl : String) is
+   procedure Add_Data_Decl (E : Emitter; Name : String; Decl : String) is
    begin
       Add_Sym_Decl (E, Name, Decl, Is_Global => False);
    end Add_Data_Decl;
 
-   procedure Add_Global_Decl (E : in out Emitter; Name : String; Decl : String) is
+   procedure Add_Global_Decl (E : Emitter; Name : String; Decl : String) is
    begin
       Add_Sym_Decl (E, Name, Decl, Is_Global => True);
    end Add_Global_Decl;
 
-   procedure Add_Extern_Func (E : in out Emitter; Name : String; Decl : String) is
+   procedure Add_Extern_Func (E : Emitter; Name : String; Decl : String) is
       U : constant Unbounded_String := To_Unbounded_String (Name);
    begin
-      if E.Def_Funcs.Contains (U) or else E.Ext_Func_Syms.Contains (U) then
+      if Str_Sets.Contains (E.Def_Funcs, U) or else Str_Sets.Contains (E.Ext_Func_Syms, U) then
          return;
       end if;
-      E.Ext_Func_Syms.Include (U);
+      Str_Sets.Include (E.Ext_Func_Syms, U);
       Append (E.Externs_Buf, Decl & NL);
    end Add_Extern_Func;
 
    procedure Begin_Func
-     (E           : in out Emitter;
+     (E           : Emitter;
       Saved       : out Func_Buffer;
       Header_Line : String)
    is
@@ -142,19 +145,23 @@ package body Pir_Emit is
    end Begin_Func;
 
    procedure End_Func
-     (E     : in out Emitter;
+     (E     : Emitter;
       Saved : Func_Buffer)
    is
       Hdr    : constant String := To_String (E.Cur.Header);
       At_Pos : constant Natural := Ada.Strings.Fixed.Index (Hdr, "@");
-      LP_Pos : constant Natural := (if At_Pos > 0 then Ada.Strings.Fixed.Index (Hdr, "(", From => At_Pos) else 0);
-      FName  : constant String :=
-        (if At_Pos > 0 and then LP_Pos > At_Pos then Hdr (At_Pos .. LP_Pos - 1) else "");
-      FKey   : constant Unbounded_String := To_Unbounded_String (FName);
+      LP_Pos : Natural := 0;
+      FKey   : Unbounded_String;
    begin
-      if FName'Length = 0 or else not E.Def_Funcs.Contains (FKey) then
-         if FName'Length > 0 then
-            E.Def_Funcs.Include (FKey);
+      if At_Pos > 0 then
+         LP_Pos := Ada.Strings.Fixed.Index (Hdr (At_Pos .. Hdr'Last), "(");
+      end if;
+      if At_Pos > 0 and then LP_Pos > At_Pos then
+         FKey := To_Unbounded_String (Hdr (At_Pos .. LP_Pos - 1));
+      end if;
+      if Length (FKey) = 0 or else not Str_Sets.Contains (E.Def_Funcs, FKey) then
+         if Length (FKey) > 0 then
+            Str_Sets.Include (E.Def_Funcs, FKey);
          end if;
          Append (E.Funcs_Buf, E.Cur.Header & " {" & NL);
          Append (E.Funcs_Buf, ".entry:" & NL);
@@ -181,33 +188,33 @@ package body Pir_Emit is
       return Img (Long_Long_Integer (V));
    end Img;
 
-   function Next_Reg (E : in out Emitter; Prefix : String := "t") return String is
+   function Next_Reg (E : Emitter; Prefix : String := "t") return String is
       N : constant Natural := E.Cur.Reg_Counter;
    begin
       E.Cur.Reg_Counter := N + 1;
       return "%" & Prefix & "_" & Img (N);
    end Next_Reg;
 
-   function Next_Label (E : in out Emitter; Prefix : String := "L") return String is
+   function Next_Label (E : Emitter; Prefix : String := "L") return String is
       N : constant Natural := E.Cur.Lbl_Counter;
    begin
       E.Cur.Lbl_Counter := N + 1;
       return "." & Prefix & Img (N);
    end Next_Label;
 
-   function Next_Sym_Id (E : in out Emitter) return Natural is
+   function Next_Sym_Id (E : Emitter) return Natural is
       N : constant Natural := E.Sym_Counter;
    begin
       E.Sym_Counter := N + 1;
       return N;
    end Next_Sym_Id;
 
-   procedure Emit_Entry_Alloca (E : in out Emitter; Line : String) is
+   procedure Emit_Entry_Alloca (E : Emitter; Line : String) is
    begin
       Append (E.Cur.Entry_Alloc, "    " & Line & NL);
    end Emit_Entry_Alloca;
 
-   procedure Emit_Label (E : in out Emitter; Label : String; Params : String := "") is
+   procedure Emit_Label (E : Emitter; Label : String; Params : String := "") is
    begin
       E.Cur.In_Entry := False;
       E.Cur.Terminated := False;
@@ -218,7 +225,7 @@ package body Pir_Emit is
       end if;
    end Emit_Label;
 
-   procedure Emit_Inst (E : in out Emitter; Line : String) is
+   procedure Emit_Inst (E : Emitter; Line : String) is
    begin
       if E.Cur.Terminated then
          return;
@@ -230,7 +237,7 @@ package body Pir_Emit is
       end if;
    end Emit_Inst;
 
-   procedure Emit_Term (E : in out Emitter; Line : String) is
+   procedure Emit_Term (E : Emitter; Line : String) is
    begin
       Emit_Inst (E, Line);
       E.Cur.Terminated := True;
@@ -245,25 +252,29 @@ package body Pir_Emit is
       Hex : constant String := "0123456789abcdef";
       Res : Unbounded_String;
    begin
-      for C of S loop
-         case C is
-            when '"' => Append (Res, "\""");
-            when '\' => Append (Res, "\\");
-            when ASCII.LF => Append (Res, "\n");
-            when ASCII.CR => Append (Res, "\r");
-            when ASCII.HT => Append (Res, "\t");
-            when ASCII.NUL => Append (Res, "\0");
-            when others =>
-               declare
-                  Code : constant Natural := Character'Pos (C);
-               begin
-                  if Code >= 32 and then Code <= 126 then
-                     Append (Res, C);
-                  else
-                     Append (Res, "\x" & Hex (Code / 16 + 1) & Hex (Code mod 16 + 1));
-                  end if;
-               end;
-         end case;
+      for I in S'Range loop
+         declare
+            C : constant Character := S (I);
+         begin
+            case C is
+               when '"' => Append (Res, "\""");
+               when '\' => Append (Res, "\\");
+               when ASCII.LF => Append (Res, "\n");
+               when ASCII.CR => Append (Res, "\r");
+               when ASCII.HT => Append (Res, "\t");
+               when ASCII.NUL => Append (Res, "\0");
+               when others =>
+                  declare
+                     Code : constant Natural := Character'Pos (C);
+                  begin
+                     if Code >= 32 and then Code <= 126 then
+                        Append (Res, C);
+                     else
+                        Append (Res, "\x" & Hex (Code / 16 + 1) & Hex (Code mod 16 + 1));
+                     end if;
+                  end;
+            end case;
+         end;
       end loop;
       return To_String (Res);
    end Escape_Pir_String;
@@ -285,31 +296,41 @@ package body Pir_Emit is
          end if;
          while Pos <= S'Last loop
             declare
-               LF_Pos : constant Natural := Ada.Strings.Fixed.Index (S, (1 => NL), From => Pos);
-               End_P  : constant Natural := (if LF_Pos > 0 then LF_Pos - 1 else S'Last);
-               Line   : constant String := S (Pos .. End_P);
-               At_Pos : constant Natural := Ada.Strings.Fixed.Index (Line, "@");
-               DL_Pos : constant Natural :=
-                 (if At_Pos > 0 then Ada.Strings.Fixed.Index (Line, End_Delim, From => At_Pos) else 0);
-               Skip   : Boolean := False;
+               LF_Pos : constant Natural := Ada.Strings.Fixed.Index (S (Pos .. S'Last), (1 => NL));
+               End_P  : Natural;
             begin
-               if At_Pos > 0 and then DL_Pos > At_Pos then
-                  declare
-                     EName : constant String :=
-                       Ada.Strings.Fixed.Trim (Line (At_Pos .. DL_Pos - 1), Ada.Strings.Both);
-                  begin
-                     if Skip_Set.Contains (To_Unbounded_String (EName)) then
-                        Skip := True;
-                     end if;
-                  end;
+               if LF_Pos > 0 then
+                  End_P := LF_Pos - 1;
+               else
+                  End_P := S'Last;
                end if;
-               if not Skip and then Line'Length > 0 then
-                  Ada.Text_IO.Put_Line (F, Line);
-               end if;
-               if LF_Pos = 0 then
-                  exit;
-               end if;
-               Pos := LF_Pos + 1;
+               declare
+                  Line   : constant String := S (Pos .. End_P);
+                  At_Pos : constant Natural := Ada.Strings.Fixed.Index (Line, "@");
+                  DL_Pos : Natural := 0;
+                  Skip   : Boolean := False;
+               begin
+                  if At_Pos > 0 then
+                     DL_Pos := Ada.Strings.Fixed.Index (Line (At_Pos .. Line'Last), End_Delim);
+                  end if;
+                  if At_Pos > 0 and then DL_Pos > At_Pos then
+                     declare
+                        EName : constant String :=
+                          Ada.Strings.Fixed.Trim (Line (At_Pos .. DL_Pos - 1), Ada.Strings.Both);
+                     begin
+                        if Str_Sets.Contains (Skip_Set, To_Unbounded_String (EName)) then
+                           Skip := True;
+                        end if;
+                     end;
+                  end if;
+                  if not Skip and then Line'Length > 0 then
+                     Ada.Text_IO.Put_Line (F, Line);
+                  end if;
+                  if LF_Pos = 0 then
+                     exit;
+                  end if;
+                  Pos := LF_Pos + 1;
+               end;
             end;
          end loop;
          Ada.Text_IO.New_Line (F);
@@ -337,7 +358,15 @@ package body Pir_Emit is
          if Length (E.Externs_Buf) > 0 then
             Dump_Filtered_Lines (F, E.Externs_Buf, E.Def_Funcs, "(");
          end if;
-         Ada.Text_IO.Put (F, To_String (E.Funcs_Buf));
+         declare
+            FS : constant String := To_String (E.Funcs_Buf);
+         begin
+            if FS'Length > 0 and then FS (FS'Last) = NL then
+               Ada.Text_IO.Put_Line (F, FS (FS'First .. FS'Last - 1));
+            elsif FS'Length > 0 then
+               Ada.Text_IO.Put_Line (F, FS);
+            end if;
+         end;
       end Dump;
    begin
       if Output_Path'Length = 0 then

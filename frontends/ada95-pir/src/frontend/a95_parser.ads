@@ -31,15 +31,17 @@ package A95_Parser is
       Diags       : in out A95_Diag.Diag_Bag);
 
    -- Parser state shared across A95_Parser child packages
-   type Parse_State is record
+   type Parse_State_Rec is record
       Ctx         : Context_Id := Nil_Context_Id;
       Unit        : Unit_Id    := Nil_Unit_Id;
       Origin      : Asis.Unit_Origins := Asis.An_Application_Unit;
       TS          : Token_Stream;
       Pos         : Positive   := 1;
-      Diags       : access A95_Diag.Diag_Bag := null;
+      Diags       : A95_Diag.Diag_Bag_Access := null;
       Panic_Mode  : Boolean    := False;
    end record;
+
+   type Parse_State is access Parse_State_Rec;
 
    -- Token cursor helpers
    function Cur (P : Parse_State) return Token;
@@ -49,12 +51,12 @@ package A95_Parser is
    function Prev_Span (P : Parse_State) return Source_Span;
    function Span_From (Start_S, End_S : Source_Span) return Source_Span;
 
-   procedure Advance (P : in out Parse_State);
-   function Match (P : in out Parse_State; K : Token_Kind) return Boolean;
-   procedure Expect (P : in out Parse_State; K : Token_Kind; Context_Msg : String := "");
-   procedure Error_Cur (P : in out Parse_State; Msg : String);
-   procedure Error_Span (P : in out Parse_State; Sp : Source_Span; Msg : String);
-   procedure Sync_To_Semicolon (P : in out Parse_State);
+   procedure Advance (P : Parse_State);
+   function Match (P : Parse_State; K : Token_Kind) return Boolean;
+   procedure Expect (P : Parse_State; K : Token_Kind; Context_Msg : String := "");
+   procedure Error_Cur (P : Parse_State; Msg : String);
+   procedure Error_Span (P : Parse_State; Sp : Source_Span; Msg : String);
+   procedure Sync_To_Semicolon (P : Parse_State);
 
    -- Shared identifier / defining name / pragma / operator utilities
    function Classify_Operator (S : String) return Asis.Operator_Kinds;
@@ -62,12 +64,12 @@ package A95_Parser is
    function Classify_Attribute (S : String) return Asis.Attribute_Kinds;
    function Is_Operator_Literal (S : String) return Boolean;
 
-   function Parse_Defining_Identifier (P : in out Parse_State) return Node_Id;
-   function Parse_Defining_Designator (P : in out Parse_State) return Node_Id;
-   function Parse_Defining_Program_Unit_Name (P : in out Parse_State) return Node_Id;
-   function Parse_Pragma (P : in out Parse_State) return Node_Id;
-   function Parse_Use_Clause (P : in out Parse_State) return Node_Id;
-   function Parse_With_Clause (P : in out Parse_State) return Node_Id;
+   function Parse_Defining_Identifier (P : Parse_State) return Node_Id;
+   function Parse_Defining_Designator (P : Parse_State) return Node_Id;
+   function Parse_Defining_Program_Unit_Name (P : Parse_State) return Node_Id;
+   function Parse_Pragma (P : Parse_State) return Node_Id;
+   function Parse_Use_Clause (P : Parse_State) return Node_Id;
+   function Parse_With_Clause (P : Parse_State) return Node_Id;
 
    -- Shared expression / dotted name constructors
    function Make_Ident_Expr
@@ -86,7 +88,7 @@ package A95_Parser is
       Prefix   : Node_Id;
       Selector : Node_Id) return Node_Id;
    function Parse_Dotted_Name
-     (P        : in out Parse_State;
+     (P        : Parse_State;
       Allow_Op : Boolean := False) return Node_Id;
 
    -- Flatten a defining program unit name or selected name to dotted string ("A.B.C")

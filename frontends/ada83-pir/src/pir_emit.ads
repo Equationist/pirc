@@ -1,9 +1,8 @@
 -- Copyright (c) 2026 Ummon Karpe
 -- SPDX-License-Identifier: BSD-3-Clause
 
-with Ada.Containers.Hashed_Sets;
-with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
-with Ada.Strings.Unbounded.Hash;
+with A83_Hash_Sets;
+with A83_Strings; use A83_Strings;
 
 package Pir_Emit is
 
@@ -12,42 +11,42 @@ package Pir_Emit is
    procedure Init (E : in out Emitter; Target_Triple : String);
 
    -- Module-level sections
-   procedure Add_Type_Decl (E : in out Emitter; Decl : String);
-   procedure Add_Data_Decl (E : in out Emitter; Name : String; Decl : String);
-   procedure Add_Global_Decl (E : in out Emitter; Name : String; Decl : String);
-   procedure Add_Extern_Func (E : in out Emitter; Name : String; Decl : String);
+   procedure Add_Type_Decl (E : Emitter; Decl : String);
+   procedure Add_Data_Decl (E : Emitter; Name : String; Decl : String);
+   procedure Add_Global_Decl (E : Emitter; Name : String; Decl : String);
+   procedure Add_Extern_Func (E : Emitter; Name : String; Decl : String);
    function Has_Symbol (E : Emitter; Name : String) return Boolean;
 
    -- Function-level buffering (supports nested function emission via save/restore)
    type Func_Buffer is private;
 
    procedure Begin_Func
-     (E           : in out Emitter;
+     (E           : Emitter;
       Saved       : out Func_Buffer;
       Header_Line : String);
 
    procedure End_Func
-     (E     : in out Emitter;
+     (E     : Emitter;
       Saved : in out Func_Buffer);
 
-   function Next_Reg (E : in out Emitter; Prefix : String := "t") return String;
-   function Next_Label (E : in out Emitter; Prefix : String := "L") return String;
-   function Next_Sym_Id (E : in out Emitter) return Natural;
+   function Next_Reg (E : Emitter; Prefix : String := "t") return String;
+   function Next_Label (E : Emitter; Prefix : String := "L") return String;
+   function Next_Sym_Id (E : Emitter) return Natural;
 
    -- Emit an alloca into the current function's .entry block
-   procedure Emit_Entry_Alloca (E : in out Emitter; Line : String);
+   procedure Emit_Entry_Alloca (E : Emitter; Line : String);
 
    -- Emit into the current basic block
-   procedure Emit_Label (E : in out Emitter; Label : String; Params : String := "");
-   procedure Emit_Inst (E : in out Emitter; Line : String);
-   procedure Emit_Term (E : in out Emitter; Line : String);
-   procedure Emit_Comment (E : in out Emitter; Text : String);
+   procedure Emit_Label (E : Emitter; Label : String; Params : String := "");
+   procedure Emit_Inst (E : Emitter; Line : String);
+   procedure Emit_Term (E : Emitter; Line : String);
+   procedure Emit_Comment (E : Emitter; Text : String);
 
    function Is_Terminated (E : Emitter) return Boolean;
 
    -- String escaping for PIR data literals
    function Escape_Pir_String (S : String) return String;
-   function Img (V : Long_Long_Integer) return String;
+   function Img (V : Long_Integer) return String;
    function Img (V : Integer) return String;
 
    -- Write complete PIR module to stdout or a file
@@ -55,10 +54,10 @@ package Pir_Emit is
 
 private
 
-   package Str_Sets is new Ada.Containers.Hashed_Sets
+   package Str_Sets is new A83_Hash_Sets
      (Element_Type        => Unbounded_String,
-      Hash                => Ada.Strings.Unbounded.Hash,
-      Equivalent_Elements => "=");
+      Hash                => A83_Strings.Hash_UString,
+      Equivalent_Elements => A83_Strings.Eq);
 
    type Func_Buffer is record
       Header       : Unbounded_String;
@@ -71,7 +70,7 @@ private
       Lbl_Counter  : Natural := 0;
    end record;
 
-   type Emitter is limited record
+   type Emitter_State is record
       Target        : Unbounded_String;
       Types_Buf     : Unbounded_String;
       Data_Buf      : Unbounded_String;
@@ -87,5 +86,7 @@ private
       Cur           : Func_Buffer;
       Sym_Counter   : Natural := 0;
    end record;
+
+   type Emitter is access Emitter_State;
 
 end Pir_Emit;

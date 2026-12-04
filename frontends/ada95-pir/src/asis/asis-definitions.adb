@@ -128,16 +128,6 @@ package body Asis.Definitions is
       return False;
    end Decl_Has_Explicit_Rep_Clause;
 
-   function Vector_Contains (V : Node_Vecs.Vector; Target : Node_Id) return Boolean is
-   begin
-      for Item of V loop
-         if Item = Target then
-            return True;
-         end if;
-      end loop;
-      return False;
-   end Vector_Contains;
-
    function Mark_Refers_To_Type
      (Mark_Node : Node_Id;
       Type_Decl : Node_Id) return Boolean
@@ -182,13 +172,7 @@ package body Asis.Definitions is
                   IR : constant Node_Rec := Get_Node (Item);
                begin
                   if IR.Elem_Kind = A_Declaration
-                    and then IR.Decl_Kind in
-                      A_Function_Declaration |
-                      A_Function_Body_Declaration |
-                      A_Function_Body_Stub |
-                      A_Function_Renaming_Declaration |
-                      A_Function_Instantiation |
-                      A_Formal_Function_Declaration
+                    and then (IR.Decl_Kind = A_Function_Declaration or else IR.Decl_Kind = A_Function_Body_Declaration or else IR.Decl_Kind = A_Function_Body_Stub or else IR.Decl_Kind = A_Function_Renaming_Declaration or else IR.Decl_Kind = A_Function_Instantiation or else IR.Decl_Kind = A_Formal_Function_Declaration)
                     and then List_Length (IR.L1) > 0
                     and then Get_Node (List_Item (IR.L1, 1)).Def_Name_Kind =
                       A_Defining_Operator_Symbol
@@ -215,8 +199,8 @@ package body Asis.Definitions is
                               end loop;
                            end if;
                         end if;
-                        if Matches and then not Vector_Contains (Result, Item) then
-                           Result.Append (Item);
+                        if Matches then
+                           Node_Vecs.Append_Unique (Result, Item);
                         end if;
                      end;
                   end if;
@@ -235,8 +219,7 @@ package body Asis.Definitions is
       Rec := Get_Node (N);
       return Rec.Elem_Kind = A_Definition
         and then Rec.Def_Kind = A_Type_Definition
-        and then Rec.Type_Kind in
-          A_Derived_Type_Definition | A_Derived_Record_Extension_Definition;
+        and then (Rec.Type_Kind = A_Derived_Type_Definition or else Rec.Type_Kind = A_Derived_Record_Extension_Definition);
    end Is_Derived_Type_Def;
 
    function Is_Access_Def_Node (Rec : Node_Rec) return Boolean is
@@ -260,7 +243,7 @@ package body Asis.Definitions is
       Rec    : constant Node_Rec := Get_Node (N);
       Result : Node_Vecs.Vector;
    begin
-      if Rec.Def_Kind not in A_Type_Definition | A_Formal_Type_Definition then
+      if (Rec.Def_Kind /= A_Type_Definition and then Rec.Def_Kind /= A_Formal_Type_Definition) then
          Raise_Inappropriate_Element ("Corresponding_Type_Operators");
       end if;
 
@@ -269,8 +252,8 @@ package body Asis.Definitions is
          declare
             Op : constant Node_Id := List_Item (Rec.L5, I);
          begin
-            if Node_Valid (Op) and then not Vector_Contains (Result, Op) then
-               Result.Append (Op);
+            if Node_Valid (Op) then
+               Node_Vecs.Append_Unique (Result, Op);
             end if;
          end;
       end loop;
@@ -338,8 +321,7 @@ package body Asis.Definitions is
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind /= A_Type_Definition
-        or else Rec.Type_Kind not in
-          A_Derived_Type_Definition | A_Derived_Record_Extension_Definition
+        or else (Rec.Type_Kind /= A_Derived_Type_Definition and then Rec.Type_Kind /= A_Derived_Record_Extension_Definition)
       then
          Raise_Inappropriate_Element ("Parent_Subtype_Indication");
       end if;
@@ -383,9 +365,7 @@ package body Asis.Definitions is
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if not ((Rec.Def_Kind = A_Type_Definition
-               and then Rec.Type_Kind in
-                 A_Derived_Type_Definition |
-                 A_Derived_Record_Extension_Definition)
+               and then (Rec.Type_Kind = A_Derived_Type_Definition or else Rec.Type_Kind = A_Derived_Record_Extension_Definition))
               or else Rec.Def_Kind = A_Private_Extension_Definition
               or else (Rec.Def_Kind = A_Formal_Type_Definition
                        and then Rec.Formal_Type_Kind =
@@ -408,9 +388,7 @@ package body Asis.Definitions is
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if not ((Rec.Def_Kind = A_Type_Definition
-               and then Rec.Type_Kind in
-                 A_Derived_Type_Definition |
-                 A_Derived_Record_Extension_Definition)
+               and then (Rec.Type_Kind = A_Derived_Type_Definition or else Rec.Type_Kind = A_Derived_Record_Extension_Definition))
               or else Rec.Def_Kind = A_Private_Extension_Definition
               or else (Rec.Def_Kind = A_Formal_Type_Definition
                        and then Rec.Formal_Type_Kind =
@@ -433,8 +411,7 @@ package body Asis.Definitions is
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind /= A_Type_Definition
-        or else Rec.Type_Kind not in
-          A_Derived_Type_Definition | A_Derived_Record_Extension_Definition
+        or else (Rec.Type_Kind /= A_Derived_Type_Definition and then Rec.Type_Kind /= A_Derived_Record_Extension_Definition)
       then
          Raise_Inappropriate_Element ("Corresponding_Parent_Subtype");
       end if;
@@ -454,8 +431,7 @@ package body Asis.Definitions is
       Cur : Node_Id;
    begin
       if Rec.Def_Kind /= A_Type_Definition
-        or else Rec.Type_Kind not in
-          A_Derived_Type_Definition | A_Derived_Record_Extension_Definition
+        or else (Rec.Type_Kind /= A_Derived_Type_Definition and then Rec.Type_Kind /= A_Derived_Record_Extension_Definition)
       then
          Raise_Inappropriate_Element ("Corresponding_Root_Type");
       end if;
@@ -514,8 +490,7 @@ package body Asis.Definitions is
       Cur : Node_Id;
    begin
       if Rec.Def_Kind /= A_Type_Definition
-        or else Rec.Type_Kind not in
-          A_Derived_Type_Definition | A_Derived_Record_Extension_Definition
+        or else (Rec.Type_Kind /= A_Derived_Type_Definition and then Rec.Type_Kind /= A_Derived_Record_Extension_Definition)
       then
          Raise_Inappropriate_Element ("Corresponding_Type_Structure");
       end if;
@@ -652,9 +627,7 @@ package body Asis.Definitions is
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if (Rec.Def_Kind = A_Type_Definition
-          and then Rec.Type_Kind in
-            An_Ordinary_Fixed_Point_Definition |
-            A_Decimal_Fixed_Point_Definition)
+          and then (Rec.Type_Kind = An_Ordinary_Fixed_Point_Definition or else Rec.Type_Kind = A_Decimal_Fixed_Point_Definition))
         or else (Rec.Def_Kind = A_Constraint
                  and then Rec.Constraint_Kind = A_Delta_Constraint)
       then
@@ -675,8 +648,7 @@ package body Asis.Definitions is
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind = A_Type_Definition then
-         if Rec.Type_Kind in
-           A_Floating_Point_Definition | An_Ordinary_Fixed_Point_Definition
+         if (Rec.Type_Kind = A_Floating_Point_Definition or else Rec.Type_Kind = An_Ordinary_Fixed_Point_Definition)
          then
             return Make_Elem (Rec.C2);
          elsif Rec.Type_Kind = A_Decimal_Fixed_Point_Definition then
@@ -692,7 +664,7 @@ package body Asis.Definitions is
             return Nil_Element;
          end if;
       elsif Rec.Def_Kind = A_Constraint
-        and then Rec.Constraint_Kind in A_Digits_Constraint | A_Delta_Constraint
+        and then (Rec.Constraint_Kind = A_Digits_Constraint or else Rec.Constraint_Kind = A_Delta_Constraint)
       then
          return Make_Elem (Rec.C2);
       end if;
@@ -756,12 +728,9 @@ package body Asis.Definitions is
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if (Rec.Def_Kind = A_Type_Definition
-          and then Rec.Type_Kind in
-            An_Unconstrained_Array_Definition | A_Constrained_Array_Definition)
+          and then (Rec.Type_Kind = An_Unconstrained_Array_Definition or else Rec.Type_Kind = A_Constrained_Array_Definition))
         or else (Rec.Def_Kind = A_Formal_Type_Definition
-                 and then Rec.Formal_Type_Kind in
-                   A_Formal_Unconstrained_Array_Definition |
-                   A_Formal_Constrained_Array_Definition)
+                 and then (Rec.Formal_Type_Kind = A_Formal_Unconstrained_Array_Definition or else Rec.Formal_Type_Kind = A_Formal_Constrained_Array_Definition))
       then
          return Make_Elem (Rec.C1);
       end if;
@@ -781,10 +750,7 @@ package body Asis.Definitions is
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if not Is_Access_Def_Node (Rec)
-        or else Rec.Access_Type_Kind not in
-          A_Pool_Specific_Access_To_Variable |
-          An_Access_To_Variable |
-          An_Access_To_Constant
+        or else (Rec.Access_Type_Kind /= A_Pool_Specific_Access_To_Variable and then Rec.Access_Type_Kind /= An_Access_To_Variable and then Rec.Access_Type_Kind /= An_Access_To_Constant)
       then
          Raise_Inappropriate_Element ("Access_To_Object_Definition");
       end if;
@@ -804,11 +770,7 @@ package body Asis.Definitions is
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if not Is_Access_Def_Node (Rec)
-        or else Rec.Access_Type_Kind not in
-          An_Access_To_Procedure |
-          An_Access_To_Protected_Procedure |
-          An_Access_To_Function |
-          An_Access_To_Protected_Function
+        or else (Rec.Access_Type_Kind /= An_Access_To_Procedure and then Rec.Access_Type_Kind /= An_Access_To_Protected_Procedure and then Rec.Access_Type_Kind /= An_Access_To_Function and then Rec.Access_Type_Kind /= An_Access_To_Protected_Function)
       then
          Raise_Inappropriate_Element ("Access_To_Subprogram_Parameter_Profile");
       end if;
@@ -827,8 +789,7 @@ package body Asis.Definitions is
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if not Is_Access_Def_Node (Rec)
-        or else Rec.Access_Type_Kind not in
-          An_Access_To_Function | An_Access_To_Protected_Function
+        or else (Rec.Access_Type_Kind /= An_Access_To_Function and then Rec.Access_Type_Kind /= An_Access_To_Protected_Function)
       then
          Raise_Inappropriate_Element ("Access_To_Function_Result_Profile");
       end if;
@@ -846,7 +807,7 @@ package body Asis.Definitions is
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind = A_Subtype_Indication
-        or else (Rec.Def_Kind in A_Discrete_Subtype_Definition | A_Discrete_Range
+        or else ((Rec.Def_Kind = A_Discrete_Subtype_Definition or else Rec.Def_Kind = A_Discrete_Range)
                  and then Rec.Disc_Range_Kind = A_Discrete_Subtype_Indication)
       then
          return Make_Elem (Rec.C1);
@@ -876,7 +837,7 @@ package body Asis.Definitions is
       Rec : constant Node_Rec := Get_Node (N);
    begin
       if Rec.Def_Kind = A_Subtype_Indication
-        or else (Rec.Def_Kind in A_Discrete_Subtype_Definition | A_Discrete_Range
+        or else ((Rec.Def_Kind = A_Discrete_Subtype_Definition or else Rec.Def_Kind = A_Discrete_Range)
                  and then Rec.Disc_Range_Kind = A_Discrete_Subtype_Indication)
       then
          return Make_Elem (Rec.C2);
@@ -896,7 +857,7 @@ package body Asis.Definitions is
    begin
       if (Rec.Def_Kind = A_Constraint
           and then Rec.Constraint_Kind = A_Simple_Expression_Range)
-        or else (Rec.Def_Kind in A_Discrete_Subtype_Definition | A_Discrete_Range
+        or else ((Rec.Def_Kind = A_Discrete_Subtype_Definition or else Rec.Def_Kind = A_Discrete_Range)
                  and then Rec.Disc_Range_Kind =
                    A_Discrete_Simple_Expression_Range)
       then
@@ -917,7 +878,7 @@ package body Asis.Definitions is
    begin
       if (Rec.Def_Kind = A_Constraint
           and then Rec.Constraint_Kind = A_Simple_Expression_Range)
-        or else (Rec.Def_Kind in A_Discrete_Subtype_Definition | A_Discrete_Range
+        or else ((Rec.Def_Kind = A_Discrete_Subtype_Definition or else Rec.Def_Kind = A_Discrete_Range)
                  and then Rec.Disc_Range_Kind =
                    A_Discrete_Simple_Expression_Range)
       then
@@ -938,7 +899,7 @@ package body Asis.Definitions is
    begin
       if (Rec.Def_Kind = A_Constraint
           and then Rec.Constraint_Kind = A_Range_Attribute_Reference)
-        or else (Rec.Def_Kind in A_Discrete_Subtype_Definition | A_Discrete_Range
+        or else ((Rec.Def_Kind = A_Discrete_Subtype_Definition or else Rec.Def_Kind = A_Discrete_Range)
                  and then Rec.Disc_Range_Kind =
                    A_Discrete_Range_Attribute_Reference)
       then
@@ -1062,19 +1023,19 @@ package body Asis.Definitions is
                         SR : constant Node_Rec := Get_Node (Sp);
                      begin
                         for J in 1 .. List_Length (SR.L1) loop
-                           Disc_Names.Append (List_Item (SR.L1, J));
+                           Node_Vecs.Append (Disc_Names, List_Item (SR.L1, J));
                         end loop;
                      end;
                   end if;
                end;
             end loop;
 
-            if Disc_Names.Is_Empty then
+            if Node_Vecs.Is_Empty (Disc_Names) then
                return List_To_Elems (Rec.L1);
             end if;
 
             declare
-               Num_Discs : constant Natural := Natural (Disc_Names.Length);
+               Num_Discs : constant Natural := Natural (Node_Vecs.Length (Disc_Names));
                Exprs     : array (1 .. Num_Discs) of Node_Id :=
                  (others => Nil_Node_Id);
                Pos_Idx   : Natural := 0;
@@ -1098,7 +1059,7 @@ package body Asis.Definitions is
                            begin
                               for K in 1 .. Num_Discs loop
                                  if Same_Name
-                                   (Defining_Simple_Name (Disc_Names (K)), Sel_Nm)
+                                   (Defining_Simple_Name (Node_Vecs.Element (Disc_Names, K)), Sel_Nm)
                                  then
                                     Exprs (K) := AR.C2;
                                     exit;
@@ -1112,7 +1073,7 @@ package body Asis.Definitions is
 
                for K in 1 .. Num_Discs loop
                   declare
-                     D_Name   : constant Node_Id := Disc_Names (K);
+                     D_Name   : constant Node_Id := Node_Vecs.Element (Disc_Names, K);
                      Orig_Par : constant Node_Id := Get_Node (D_Name).Parent;
                      Sel_List : constant List_Slice :=
                        Make_List_1 (D_Name, Parent => Nil_Node_Id);
@@ -1131,7 +1092,7 @@ package body Asis.Definitions is
                      AR.Is_Part_Of_Implicit := True;
                      AR.Is_Defaulted_Assoc  := False;
                      Set_Node (Assoc, AR);
-                     Norm_Vec.Append (Assoc);
+                     Node_Vecs.Append (Norm_Vec, Assoc);
                   end;
                end loop;
 
@@ -1208,7 +1169,7 @@ package body Asis.Definitions is
         Fetch_Node (Definition, A_Definition, "Implicit_Components").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
-      if Rec.Def_Kind not in A_Record_Definition | A_Variant then
+      if (Rec.Def_Kind /= A_Record_Definition and then Rec.Def_Kind /= A_Variant) then
          Raise_Inappropriate_Element ("Implicit_Components");
       end if;
       return List_To_Elems (Rec.L3);
@@ -1293,7 +1254,7 @@ package body Asis.Definitions is
         Fetch_Node (Definition, A_Definition, "Visible_Part_Items").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
-      if Rec.Def_Kind not in A_Task_Definition | A_Protected_Definition then
+      if (Rec.Def_Kind /= A_Task_Definition and then Rec.Def_Kind /= A_Protected_Definition) then
          Raise_Inappropriate_Element ("Visible_Part_Items");
       end if;
       return Filter_List_Elems (Rec.L1, Include_Pragmas);
@@ -1311,7 +1272,7 @@ package body Asis.Definitions is
         Fetch_Node (Definition, A_Definition, "Private_Part_Items").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
-      if Rec.Def_Kind not in A_Task_Definition | A_Protected_Definition then
+      if (Rec.Def_Kind /= A_Task_Definition and then Rec.Def_Kind /= A_Protected_Definition) then
          Raise_Inappropriate_Element ("Private_Part_Items");
       end if;
       return Filter_List_Elems (Rec.L2, Include_Pragmas);
@@ -1332,7 +1293,7 @@ package body Asis.Definitions is
       end if;
       Rec := Get_Node (N);
       if Rec.Elem_Kind /= A_Definition
-        or else Rec.Def_Kind not in A_Task_Definition | A_Protected_Definition
+        or else (Rec.Def_Kind /= A_Task_Definition and then Rec.Def_Kind /= A_Protected_Definition)
       then
          return False;
       end if;

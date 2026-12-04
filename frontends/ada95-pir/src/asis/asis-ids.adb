@@ -139,12 +139,16 @@ package body Asis.Ids is
          In_Ctx   : Boolean := URec.Ctx = Ctx;
       begin
          if not In_Ctx then
-            for U of Context_Units (Ctx) loop
-               if U = The_Id.Unit then
-                  In_Ctx := True;
-                  exit;
-               end if;
-            end loop;
+            declare
+               Units : constant Unit_Vecs.Vector := Context_Units (Ctx);
+            begin
+               for I in 1 .. Natural (Unit_Vecs.Length (Units)) loop
+                  if Unit_Vecs.Element (Units, I) = The_Id.Unit then
+                     In_Ctx := True;
+                     exit;
+                  end if;
+               end loop;
+            end;
          end if;
 
          if not In_Ctx then

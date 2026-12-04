@@ -5,7 +5,7 @@
 -- Top-level lifecycle, predefined package Standard (RM Annex A.1), library
 -- unit loader (Ensure_Library_Unit), and compilation unit driver (Analyze_Unit).
 
-with Ada.Directories;
+with A95_OS;
 with A95_Lib;
 with A95_Parser;
 with A95_Sem.Decls;
@@ -15,7 +15,11 @@ with A95_Sem.Scopes;
 with A95_Sem.Types;
 with Asis; use Asis;
 
+with A95_Containers;
+
 package body A95_Sem is
+
+   use type A95_Diag.Diag_Bag_Access;
 
    -- =========================================================================
    -- Sem_Info Side-Table Accessors
@@ -35,14 +39,14 @@ package body A95_Sem is
       declare
          Id : constant Sem_Id := Get_Node (N).Sem_Info;
       begin
-         if Id = Nil_Sem_Id or else Natural (Id) > Natural (S.Sem_Table.Length) then
+         if Id = Nil_Sem_Id or else Natural (Id) > Natural (Sem_Info_Vecs.Length (S.Sem_Table)) then
             return Empty;
          end if;
-         return S.Sem_Table.Element (Positive (Id));
+         return Sem_Info_Vecs.Element (S.Sem_Table, Positive (Id));
       end;
    end Get_Sem;
 
-   function Ensure_Sem (S : in out Sem_Context; N : Node_Id) return Sem_Id is
+   function Ensure_Sem (S : Sem_Context; N : Node_Id) return Sem_Id is
    begin
       if not Node_Valid (N) then
          return Nil_Sem_Id;
@@ -51,7 +55,7 @@ package body A95_Sem is
          Rec : Node_Rec := Get_Node (N);
       begin
          if Rec.Sem_Info /= Nil_Sem_Id
-           and then Natural (Rec.Sem_Info) <= Natural (S.Sem_Table.Length)
+           and then Natural (Rec.Sem_Info) <= Natural (Sem_Info_Vecs.Length (S.Sem_Table))
          then
             return Rec.Sem_Info;
          end if;
@@ -59,8 +63,8 @@ package body A95_Sem is
             Empty  : Sem_Info_Rec;
             New_Id : Sem_Id;
          begin
-            S.Sem_Table.Append (Empty);
-            New_Id := Sem_Id (Natural (S.Sem_Table.Length));
+            Sem_Info_Vecs.Append (S.Sem_Table, Empty);
+            New_Id := Sem_Id (Natural (Sem_Info_Vecs.Length (S.Sem_Table)));
             Rec.Sem_Info := New_Id;
             Set_Node (N, Rec);
             return New_Id;
@@ -68,14 +72,14 @@ package body A95_Sem is
       end;
    end Ensure_Sem;
 
-   procedure Set_Sem (S : in out Sem_Context; Id : Sem_Id; Info : Sem_Info_Rec) is
+   procedure Set_Sem (S : Sem_Context; Id : Sem_Id; Info : Sem_Info_Rec) is
    begin
-      if Id /= Nil_Sem_Id and then Natural (Id) <= Natural (S.Sem_Table.Length) then
-         S.Sem_Table.Replace_Element (Positive (Id), Info);
+      if Id /= Nil_Sem_Id and then Natural (Id) <= Natural (Sem_Info_Vecs.Length (S.Sem_Table)) then
+         Sem_Info_Vecs.Replace_Element (S.Sem_Table, Positive (Id), Info);
       end if;
    end Set_Sem;
 
-   procedure Put_Sem (S : in out Sem_Context; N : Node_Id; Info : Sem_Info_Rec) is
+   procedure Put_Sem (S : Sem_Context; N : Node_Id; Info : Sem_Info_Rec) is
       Id : constant Sem_Id := Ensure_Sem (S, N);
    begin
       Set_Sem (S, Id, Info);
@@ -85,14 +89,14 @@ package body A95_Sem is
    -- Diagnostic Helpers
    -- =========================================================================
 
-   procedure Sem_Error (S : in out Sem_Context; Sp : Source_Span; Msg : String) is
+   procedure Sem_Error (S : Sem_Context; Sp : Source_Span; Msg : String) is
    begin
       if S.Diags /= null then
          A95_Diag.Error (S.Diags.all, To_String (S.Cur_File), Sp, Msg);
       end if;
    end Sem_Error;
 
-   procedure Sem_Error (S : in out Sem_Context; N : Node_Id; Msg : String) is
+   procedure Sem_Error (S : Sem_Context; N : Node_Id; Msg : String) is
       Sp : Source_Span := Nil_Source_Span;
    begin
       if Node_Valid (N) then
@@ -101,7 +105,7 @@ package body A95_Sem is
       Sem_Error (S, Sp, Msg);
    end Sem_Error;
 
-   procedure Sem_Warn (S : in out Sem_Context; N : Node_Id; Msg : String) is
+   procedure Sem_Warn (S : Sem_Context; N : Node_Id; Msg : String) is
       Sp : Source_Span := Nil_Source_Span;
    begin
       if Node_Valid (N) then
@@ -211,18 +215,12 @@ package body A95_Sem is
 
    function Trait_Is_Abstract (TK : Asis.Trait_Kinds) return Boolean is
    begin
-      return TK in An_Abstract_Trait
-                 | An_Abstract_Private_Trait
-                 | An_Abstract_Limited_Trait
-                 | An_Abstract_Limited_Private_Trait;
+      return (TK = An_Abstract_Trait or else TK = An_Abstract_Private_Trait or else TK = An_Abstract_Limited_Trait or else TK = An_Abstract_Limited_Private_Trait);
    end Trait_Is_Abstract;
 
    function Trait_Is_Limited (TK : Asis.Trait_Kinds) return Boolean is
    begin
-      return TK in A_Limited_Trait
-                 | A_Limited_Private_Trait
-                 | An_Abstract_Limited_Trait
-                 | An_Abstract_Limited_Private_Trait;
+      return (TK = A_Limited_Trait or else TK = A_Limited_Private_Trait or else TK = An_Abstract_Limited_Trait or else TK = An_Abstract_Limited_Private_Trait);
    end Trait_Is_Limited;
 
    function Expr_Has_Uncompleted_Deferred_Const
@@ -237,12 +235,14 @@ package body A95_Sem is
       NR := Get_Node (E);
       if NR.Elem_Kind = An_Expression then
          declare
-            DC_Decl : constant Node_Id :=
-              (if Node_Valid (NR.Sem_Decl) then NR.Sem_Decl
-               elsif Node_Valid (NR.Sem_Def) then Decl_Of_Def_Name (NR.Sem_Def)
-               else Nil_Node_Id);
+            DC_Decl : Node_Id := Nil_Node_Id;
             DC_Def  : constant Node_Id := NR.Sem_Def;
          begin
+            if Node_Valid (NR.Sem_Decl) then
+               DC_Decl := NR.Sem_Decl;
+            elsif Node_Valid (NR.Sem_Def) then
+               DC_Decl := Decl_Of_Def_Name (NR.Sem_Def);
+            end if;
             if Node_Valid (DC_Decl)
               and then Get_Node (DC_Decl).Decl_Kind = A_Deferred_Constant_Declaration
             then
@@ -334,9 +334,11 @@ package body A95_Sem is
          end if;
          declare
             P1 : constant Node_Id := List_Item (R.L2, 1);
-            PT : constant Node_Id :=
-              (if Node_Valid (P1) then Get_Node (P1).Sem_Type else Nil_Node_Id);
+            PT : Node_Id := Nil_Node_Id;
          begin
+            if Node_Valid (P1) then
+               PT := Get_Node (P1).Sem_Type;
+            end if;
             return Node_Valid (PT) and then A95_Sem.Types.Is_Tagged (PT);
          end;
       end Is_Tagged_Predef_Eq;
@@ -384,12 +386,10 @@ package body A95_Sem is
             -- Synthesized generic formal subprogram alias retains the formal's convention
             if Rec.Is_Part_Of_Instance
               and then Node_Valid (Rec.Sem_Inst_From)
-              and then Get_Node (Rec.Sem_Inst_From).Decl_Kind in
-                A_Formal_Procedure_Declaration | A_Formal_Function_Declaration
+              and then (Get_Node (Rec.Sem_Inst_From).Decl_Kind = A_Formal_Procedure_Declaration or else Get_Node (Rec.Sem_Inst_From).Decl_Kind = A_Formal_Function_Declaration)
             then
                Cur := Rec.Sem_Inst_From;
-            elsif Rec.Decl_Kind in
-              A_Procedure_Instantiation | A_Function_Instantiation
+            elsif (Rec.Decl_Kind = A_Procedure_Instantiation or else Rec.Decl_Kind = A_Function_Instantiation)
             then
                -- Check the instantiated generic template (and Unchecked_Conversion/Deallocation)
                declare
@@ -422,16 +422,13 @@ package body A95_Sem is
                      exit;
                   end if;
                end;
-            elsif Rec.Decl_Kind in
-              A_Generic_Procedure_Declaration | A_Generic_Function_Declaration
+            elsif (Rec.Decl_Kind = A_Generic_Procedure_Declaration or else Rec.Decl_Kind = A_Generic_Function_Declaration)
             then
                if Is_Unchecked_Intrinsic_Unit (Cur) then
                   return Conv_Intrinsic;
                end if;
                exit;
-            elsif Rec.Decl_Kind in
-              A_Generic_Procedure_Renaming_Declaration
-              | A_Generic_Function_Renaming_Declaration
+            elsif (Rec.Decl_Kind = A_Generic_Procedure_Renaming_Declaration or else Rec.Decl_Kind = A_Generic_Function_Renaming_Declaration)
             then
                if Is_Unchecked_Intrinsic_Unit (Cur) then
                   return Conv_Intrinsic;
@@ -441,8 +438,7 @@ package body A95_Sem is
                else
                   exit;
                end if;
-            elsif Rec.Decl_Kind in
-              A_Procedure_Renaming_Declaration | A_Function_Renaming_Declaration
+            elsif (Rec.Decl_Kind = A_Procedure_Renaming_Declaration or else Rec.Decl_Kind = A_Function_Renaming_Declaration)
             then
                -- Renaming-as-body keeps the spec's convention; renaming-as-declaration
                -- inherits the convention of the renamed view (RM 6.3.1(10)).
@@ -458,7 +454,7 @@ package body A95_Sem is
                else
                   -- Check if this is an in-progress renaming-as-body registered in Subp_Bodies
                   declare
-                     Pos   : Node_Node_Maps.Cursor := S.Subp_Bodies.First;
+                     Pos   : Node_Node_Maps.Cursor := Node_Node_Maps.First (S.Subp_Bodies);
                      Found : Node_Id := Nil_Node_Id;
                   begin
                      while Node_Node_Maps.Has_Element (Pos) loop
@@ -475,9 +471,7 @@ package body A95_Sem is
                      end if;
                   end;
                end if;
-            elsif Rec.Decl_Kind in
-              A_Procedure_Body_Declaration | A_Function_Body_Declaration
-              | A_Procedure_Body_Stub | A_Function_Body_Stub
+            elsif (Rec.Decl_Kind = A_Procedure_Body_Declaration or else Rec.Decl_Kind = A_Function_Body_Declaration or else Rec.Decl_Kind = A_Procedure_Body_Stub or else Rec.Decl_Kind = A_Function_Body_Stub)
             then
                if Node_Valid (Rec.Sem_Decl) and then Rec.Sem_Decl /= Cur then
                   Cur := Rec.Sem_Decl;
@@ -489,8 +483,7 @@ package body A95_Sem is
               and then Rec.Sem_Decl /= Cur
             then
                Cur := Rec.Sem_Decl;
-            elsif Rec.Decl_Kind in
-              A_Procedure_Declaration | A_Function_Declaration
+            elsif (Rec.Decl_Kind = A_Procedure_Declaration or else Rec.Decl_Kind = A_Function_Declaration)
               and then Rec.Is_Part_Of_Instance
               and then Node_Valid (Rec.Sem_Inst_From)
               and then Rec.Sem_Inst_From /= Cur
@@ -523,14 +516,18 @@ package body A95_Sem is
          return;
       end if;
 
-      for Existing of Set.Items loop
-         if not (Hi < Existing.Lo or else Lo > Existing.Hi) then
-            Overlaps := True;
-            return;
-         end if;
+      for I in Discrete_Interval_Vecs.First_Index (Set.Items) .. Discrete_Interval_Vecs.Last_Index (Set.Items) loop
+         declare
+            Existing : constant Discrete_Interval := Discrete_Interval_Vecs.Element (Set.Items, I);
+         begin
+            if not (Hi < Existing.Lo or else Lo > Existing.Hi) then
+               Overlaps := True;
+               return;
+            end if;
+         end;
       end loop;
 
-      Set.Items.Append ((Lo => Lo, Hi => Hi, Node => Node));
+      Discrete_Interval_Vecs.Append (Set.Items, (Lo => Lo, Hi => Hi, Node => Node));
    end Add_Interval;
 
    function Covers_Range
@@ -539,46 +536,51 @@ package body A95_Sem is
       Exp_Hi : A95_Univ.Big_Int) return Boolean
    is
       use type A95_Univ.Big_Int;
-      Sorted : Discrete_Interval_Vecs.Vector := Set.Items;
+      Sorted : Discrete_Interval_Vecs.Vector;
       Cur_Lo : A95_Univ.Big_Int;
       Cur_Hi : A95_Univ.Big_Int;
    begin
       if Exp_Lo > Exp_Hi then
          return True;
       end if;
-      if Sorted.Is_Empty then
+      Discrete_Interval_Vecs.Copy_Vector (Sorted, Set.Items);
+      if Discrete_Interval_Vecs.Is_Empty (Sorted) then
          return False;
       end if;
 
       -- Insertion sort by Lo
-      for I in 2 .. Natural (Sorted.Length) loop
+      for I in 2 .. Natural (Discrete_Interval_Vecs.Length (Sorted)) loop
          declare
-            Key : constant Discrete_Interval := Sorted (I);
+            Key : constant Discrete_Interval := Discrete_Interval_Vecs.Element (Sorted, I);
             J   : Integer := I - 1;
          begin
-            while J >= 1 and then Sorted (J).Lo > Key.Lo loop
-               Sorted.Replace_Element (J + 1, Sorted (J));
+            while J >= 1 and then Discrete_Interval_Vecs.Element (Sorted, J).Lo > Key.Lo loop
+               Discrete_Interval_Vecs.Replace_Element (Sorted, J + 1, Discrete_Interval_Vecs.Element (Sorted, J));
                J := J - 1;
             end loop;
-            Sorted.Replace_Element (J + 1, Key);
+            Discrete_Interval_Vecs.Replace_Element (Sorted, J + 1, Key);
          end;
       end loop;
 
       -- Merge contiguous/overlapping intervals and check coverage of [Exp_Lo .. Exp_Hi]
-      Cur_Lo := Sorted (1).Lo;
-      Cur_Hi := Sorted (1).Hi;
-      for I in 2 .. Natural (Sorted.Length) loop
-         if Sorted (I).Lo <= Cur_Hi + A95_Univ.One then
-            if Sorted (I).Hi > Cur_Hi then
-               Cur_Hi := Sorted (I).Hi;
+      Cur_Lo := Discrete_Interval_Vecs.Element (Sorted, 1).Lo;
+      Cur_Hi := Discrete_Interval_Vecs.Element (Sorted, 1).Hi;
+      for I in 2 .. Natural (Discrete_Interval_Vecs.Length (Sorted)) loop
+         declare
+            Item : constant Discrete_Interval := Discrete_Interval_Vecs.Element (Sorted, I);
+         begin
+            if Item.Lo <= Cur_Hi + A95_Univ.One then
+               if Item.Hi > Cur_Hi then
+                  Cur_Hi := Item.Hi;
+               end if;
+            else
+               if Cur_Lo <= Exp_Lo and then Cur_Hi >= Exp_Hi then
+                  return True;
+               end if;
+               Cur_Lo := Item.Lo;
+               Cur_Hi := Item.Hi;
             end if;
-         else
-            if Cur_Lo <= Exp_Lo and then Cur_Hi >= Exp_Hi then
-               return True;
-            end if;
-            Cur_Lo := Sorted (I).Lo;
-            Cur_Hi := Sorted (I).Hi;
-         end if;
+         end;
       end loop;
 
       return Cur_Lo <= Exp_Lo and then Cur_Hi >= Exp_Hi;
@@ -602,10 +604,7 @@ package body A95_Sem is
       end if;
 
       -- 1. Unwind partial view (incomplete / private / private-extension) to completion
-      if Rec.Decl_Kind in
-        An_Incomplete_Type_Declaration
-        | A_Private_Type_Declaration
-        | A_Private_Extension_Declaration
+      if (Rec.Decl_Kind = An_Incomplete_Type_Declaration or else Rec.Decl_Kind = A_Private_Type_Declaration or else Rec.Decl_Kind = A_Private_Extension_Declaration)
       then
          if Node_Valid (Rec.Sem_Body) and then Rec.Sem_Body /= Cur then
             return Rec.Sem_Body;
@@ -656,8 +655,7 @@ package body A95_Sem is
             DR : constant Node_Rec := Get_Node (Def);
          begin
             if (DR.Def_Kind = A_Type_Definition
-                and then DR.Type_Kind in
-                  A_Derived_Type_Definition | A_Derived_Record_Extension_Definition)
+                and then (DR.Type_Kind = A_Derived_Type_Definition or else DR.Type_Kind = A_Derived_Record_Extension_Definition))
               or else DR.Def_Kind = A_Private_Extension_Definition
               or else (DR.Def_Kind = A_Formal_Type_Definition
                        and then DR.Formal_Type_Kind = A_Formal_Derived_Type_Definition)
@@ -727,19 +725,23 @@ package body A95_Sem is
       end if;
 
       for Step in 1 .. 64 loop
-         exit when not Node_Valid (Cur) or else Visited.Contains (Cur);
-         Visited.Include (Cur);
+         exit when not Node_Valid (Cur) or else Node_Sets.Contains (Visited, Cur);
+         Node_Sets.Include (Visited, Cur);
 
          if Has_Sem (Cur) then
             declare
                Info : constant Sem_Info_Rec := Get_Sem (S, Cur);
             begin
-               for C of Info.Comp_Clauses loop
-                  if C.Comp_Def = Comp_Def then
-                     Found  := True;
-                     Clause := C;
-                     return;
-                  end if;
+               for CI in Comp_Clause_Vecs.First_Index (Info.Comp_Clauses) .. Comp_Clause_Vecs.Last_Index (Info.Comp_Clauses) loop
+                  declare
+                     C : constant Comp_Clause_Rec := Comp_Clause_Vecs.Element (Info.Comp_Clauses, CI);
+                  begin
+                     if C.Comp_Def = Comp_Def then
+                        Found  := True;
+                        Clause := C;
+                        return;
+                     end if;
+                  end;
                end loop;
             end;
          end if;
@@ -763,34 +765,37 @@ package body A95_Sem is
       end if;
    end Find_Comp_Clause;
 
-   function Has_Enum_Rep_Val
+   procedure Has_Enum_Rep_Val
      (S         : Sem_Context;
       Enum_Type : Node_Id;
       Pos       : Natural;
-      Val       : out Integer_64) return Boolean
+      Val       : out Integer_64;
+      Found     : out Boolean)
    is
       Cur       : Node_Id := Enum_Type;
       Base_Enum : Node_Id := Nil_Node_Id;
       Visited   : Node_Sets.Set;
    begin
-      Val := 0;
+      Val   := 0;
+      Found := False;
       if not Node_Valid (Enum_Type) then
-         return False;
+         return;
       end if;
 
       for Step in 1 .. 64 loop
-         exit when not Node_Valid (Cur) or else Visited.Contains (Cur);
-         Visited.Include (Cur);
+         exit when not Node_Valid (Cur) or else Node_Sets.Contains (Visited, Cur);
+         Node_Sets.Include (Visited, Cur);
 
          if Has_Sem (Cur) then
             declare
                Info : constant Sem_Info_Rec := Get_Sem (S, Cur);
             begin
-               if not Info.Enum_Rep_Vals.Is_Empty
-                 and then Pos + 1 <= Natural (Info.Enum_Rep_Vals.Length)
+               if not I64_Vecs.Is_Empty (Info.Enum_Rep_Vals)
+                 and then Pos + 1 <= Natural (I64_Vecs.Length (Info.Enum_Rep_Vals))
                then
-                  Val := Info.Enum_Rep_Vals.Element (Pos + 1);
-                  return True;
+                  Val   := I64_Vecs.Element (Info.Enum_Rep_Vals, Pos + 1);
+                  Found := True;
+                  return;
                end if;
             end;
          end if;
@@ -815,27 +820,29 @@ package body A95_Sem is
       if Node_Valid (Base_Enum) then
          declare
             TDef : constant Node_Id := Get_Node (Base_Enum).C2;
-            Lits : constant List_Slice :=
-              (if Node_Valid (TDef) then Get_Node (TDef).L1 else Empty_Slice);
+            Lits : List_Slice := Empty_Slice;
          begin
+            if Node_Valid (TDef) then
+               Lits := Get_Node (TDef).L1;
+            end if;
             if Pos + 1 <= List_Length (Lits) then
                declare
                   Lit_Spec : constant Node_Id := List_Item (Lits, Pos + 1);
                   Lit_Def  : constant Node_Id := First_Def_Name (Lit_Spec);
                begin
                   if Has_Sem (Lit_Def) and then Get_Sem (S, Lit_Def).Has_Enum_Rep then
-                     Val := Get_Sem (S, Lit_Def).Enum_Rep_Val;
-                     return True;
+                     Val   := Get_Sem (S, Lit_Def).Enum_Rep_Val;
+                     Found := True;
+                     return;
                   elsif Has_Sem (Lit_Spec) and then Get_Sem (S, Lit_Spec).Has_Enum_Rep then
-                     Val := Get_Sem (S, Lit_Spec).Enum_Rep_Val;
-                     return True;
+                     Val   := Get_Sem (S, Lit_Spec).Enum_Rep_Val;
+                     Found := True;
+                     return;
                   end if;
                end;
             end if;
          end;
       end if;
-
-      return False;
    end Has_Enum_Rep_Val;
 
    -- =========================================================================
@@ -870,7 +877,11 @@ package body A95_Sem is
       Rec : Node_Rec := Get_Node (N);
    begin
       Rec.Expr_Kind          := An_Identifier;
-      Rec.Name               := (if Node_Valid (Def) then Get_Node (Def).Name else Nil_Name_Id);
+      if Node_Valid (Def) then
+         Rec.Name := Get_Node (Def).Name;
+      else
+         Rec.Name := Nil_Name_Id;
+      end if;
       Rec.Parent             := Par;
       Rec.Sem_Def            := Def;
       Rec.Sem_Decl           := Type_Decl;
@@ -882,7 +893,7 @@ package body A95_Sem is
    end Make_Std_Type_Ref;
 
    function Make_Std_Int_Lit
-     (S   : in out Sem_Context;
+     (S   : Sem_Context;
       U   : Unit_Id;
       Val : A95_Univ.Big_Int;
       Par : Node_Id) return Node_Id
@@ -907,7 +918,7 @@ package body A95_Sem is
    end Make_Std_Int_Lit;
 
    function Make_Std_Real_Lit
-     (S   : in out Sem_Context;
+     (S   : Sem_Context;
       U   : Unit_Id;
       Img : String;
       Val : A95_Univ.Univ_Real;
@@ -932,8 +943,14 @@ package body A95_Sem is
       return N;
    end Make_Std_Real_Lit;
 
+   function Empty_Sem_Info return Sem_Info_Rec is
+      Info : Sem_Info_Rec;
+   begin
+      return Info;
+   end Empty_Sem_Info;
+
    procedure Finish_Std_Type_Decl
-     (S          : in out Sem_Context;
+     (S          : Sem_Context;
       Std_Pkg    : Node_Id;
       Decl       : Node_Id;
       Def        : Node_Id;
@@ -944,16 +961,18 @@ package body A95_Sem is
       Is_Static  : Boolean := True;
       Size_Bits  : Natural := 0;
       Align_B    : Natural := 0;
-      Extra_Info : Sem_Info_Rec := (others => <>);
+      Extra_Info : Sem_Info_Rec := Empty_Sem_Info;
       Put_Info   : Boolean := True;
       Enter_Name : Boolean := True)
    is
-      BType : constant Node_Id :=
-        (if Node_Valid (Base_Decl) then Base_Decl else Decl);
+      BType : Node_Id := Decl;
       FRec  : Node_Rec := Get_Node (Def);
       DRec  : Node_Rec := Get_Node (Decl);
       Info  : Sem_Info_Rec := Extra_Info;
    begin
+      if Node_Valid (Base_Decl) then
+         BType := Base_Decl;
+      end if;
       FRec.Sem_Type := Decl;
       FRec.Sem_Decl := Decl;
       Set_Node (Def, FRec);
@@ -991,7 +1010,7 @@ package body A95_Sem is
    end Finish_Std_Type_Decl;
 
    function Make_Std_Root_Type
-     (S         : in out Sem_Context;
+     (S         : Sem_Context;
       U         : Unit_Id;
       Std_Pkg   : Node_Id;
       Name_Img  : String;
@@ -1042,7 +1061,7 @@ package body A95_Sem is
    end Make_Std_Root_Type;
 
    function Make_Std_Signed_Int
-     (S         : in out Sem_Context;
+     (S         : Sem_Context;
       U         : Unit_Id;
       Std_Pkg   : Node_Id;
       Name_Img  : String;
@@ -1099,7 +1118,7 @@ package body A95_Sem is
    end Make_Std_Signed_Int;
 
    function Make_Std_Int_Subtype
-     (S         : in out Sem_Context;
+     (S         : Sem_Context;
       U         : Unit_Id;
       Std_Pkg   : Node_Id;
       Name_Img  : String;
@@ -1160,7 +1179,7 @@ package body A95_Sem is
    end Make_Std_Int_Subtype;
 
    function Make_Std_Float
-     (S         : in out Sem_Context;
+     (S         : Sem_Context;
       U         : Unit_Id;
       Std_Pkg   : Node_Id;
       Name_Img  : String;
@@ -1206,7 +1225,7 @@ package body A95_Sem is
    end Make_Std_Float;
 
    function Make_Std_String_Array
-     (S         : in out Sem_Context;
+     (S         : Sem_Context;
       U         : Unit_Id;
       Std_Pkg   : Node_Id;
       Name_Img  : String;
@@ -1295,7 +1314,7 @@ package body A95_Sem is
    end Make_Std_Param;
 
    procedure Add_Std_Op
-     (S         : in out Sem_Context;
+     (S         : Sem_Context;
       U         : Unit_Id;
       Std_Pkg   : Node_Id;
       Std_Decls : in out Node_Vecs.Vector;
@@ -1340,12 +1359,12 @@ package body A95_Sem is
       FRec.Is_Part_Of_Implicit := True;
       Set_Node (FDecl, FRec);
 
-      Std_Decls.Append (FDecl);
+      Node_Vecs.Append (Std_Decls, FDecl);
       Scopes.Enter_Decl (S, DefOp, Check_Homo => False);
    end Add_Std_Op;
 
    procedure Add_Relational_Ops
-     (S         : in out Sem_Context;
+     (S         : Sem_Context;
       U         : Unit_Id;
       Std_Pkg   : Node_Id;
       Std_Decls : in out Node_Vecs.Vector;
@@ -1362,7 +1381,7 @@ package body A95_Sem is
    end Add_Relational_Ops;
 
    procedure Add_Int_Ops
-     (S         : in out Sem_Context;
+     (S         : Sem_Context;
       U         : Unit_Id;
       Std_Pkg   : Node_Id;
       Std_Decls : in out Node_Vecs.Vector;
@@ -1385,7 +1404,7 @@ package body A95_Sem is
    end Add_Int_Ops;
 
    procedure Add_Float_Ops
-     (S         : in out Sem_Context;
+     (S         : Sem_Context;
       U         : Unit_Id;
       Std_Pkg   : Node_Id;
       Std_Decls : in out Node_Vecs.Vector;
@@ -1406,7 +1425,7 @@ package body A95_Sem is
    end Add_Float_Ops;
 
    procedure Add_String_Ops
-     (S         : in out Sem_Context;
+     (S         : Sem_Context;
       U         : Unit_Id;
       Std_Pkg   : Node_Id;
       Std_Decls : in out Node_Vecs.Vector;
@@ -1423,7 +1442,7 @@ package body A95_Sem is
    end Add_String_Ops;
 
    function Make_Std_Exception
-     (S       : in out Sem_Context;
+     (S       : Sem_Context;
       U       : Unit_Id;
       Std_Pkg : Node_Id;
       Img     : String) return Node_Id
@@ -1493,7 +1512,7 @@ package body A95_Sem is
    end Ctrl_Char_Name;
 
    function Build_ASCII_Package
-     (S          : in out Sem_Context;
+     (S          : Sem_Context;
       U          : Unit_Id;
       Std_Pkg    : Node_Id;
       Char_Decl  : Node_Id;
@@ -1515,10 +1534,11 @@ package body A95_Sem is
          IRec  : Node_Rec := Get_Node (Ind);
          ERec  : Node_Rec := Get_Node (InitE);
          Info  : Sem_Info_Rec;
-         Lit_D : constant Node_Id :=
-           (if Code + 1 <= Natural (Char_Defs.Length) then Char_Defs.Element (Code + 1)
-            else Nil_Node_Id);
+         Lit_D : Node_Id := Nil_Node_Id;
       begin
+         if Code + 1 <= Natural (Node_Vecs.Length (Char_Defs)) then
+            Lit_D := Node_Vecs.Element (Char_Defs, Code + 1);
+         end if;
          IRec.Parent              := CDecl;
          IRec.Def_Kind            := A_Subtype_Indication;
          IRec.C1                  := Mark;
@@ -1528,13 +1548,22 @@ package body A95_Sem is
          Set_Node (Ind, IRec);
 
          ERec.Parent              := CDecl;
-         ERec.Expr_Kind           :=
-           (if (Code >= 32 and then Code <= 126) then A_Character_Literal
-            else An_Enumeration_Literal);
-         ERec.Name                :=
-           (if Node_Valid (Lit_D) then Get_Node (Lit_D).Name else Intern (Name_Str));
+         if (Code >= 32 and then Code <= 126) then
+            ERec.Expr_Kind := A_Character_Literal;
+         else
+            ERec.Expr_Kind := An_Enumeration_Literal;
+         end if;
+         if Node_Valid (Lit_D) then
+            ERec.Name := Get_Node (Lit_D).Name;
+         else
+            ERec.Name := Intern (Name_Str);
+         end if;
          ERec.Sem_Def             := Lit_D;
-         ERec.Sem_Decl            := (if Node_Valid (Lit_D) then Decl_Of_Def_Name (Lit_D) else Nil_Node_Id);
+         if Node_Valid (Lit_D) then
+            ERec.Sem_Decl := Decl_Of_Def_Name (Lit_D);
+         else
+            ERec.Sem_Decl := Nil_Node_Id;
+         end if;
          ERec.Sem_Type            := Char_Decl;
          ERec.Is_Static_Expr      := True;
          ERec.Is_Predefined       := True;
@@ -1567,7 +1596,7 @@ package body A95_Sem is
          Put_Sem (S, CDecl, Info);
          Put_Sem (S, CDef, Info);
 
-         Items.Append (CDecl);
+         Node_Vecs.Append (Items, CDecl);
          Scopes.Enter_Decl (S, CDef, Check_Homo => False);
       end Add_ASCII_Const;
 
@@ -1665,7 +1694,7 @@ package body A95_Sem is
       Ctx     : Context_Id;
       Lib_Dir : String;
       Rtl_Dir : String;
-      Diags   : access A95_Diag.Diag_Bag)
+      Diags   : A95_Diag.Diag_Bag_Access)
    is
       Std_U      : Unit_Id;
       First_N    : Node_Id;
@@ -1678,21 +1707,21 @@ package body A95_Sem is
          Initialize;
       end if;
 
-      S.Ctx             := Ctx;
-      if Diags /= null then
-         S.Diags := Diags.all'Unchecked_Access;
-      else
-         S.Diags := null;
+      if S = null then
+         S := new Sem_Context_Rec;
       end if;
+
+      S.Ctx             := Ctx;
+      S.Diags           := Diags;
       S.Lib_Dir         := To_Unbounded_String (Lib_Dir);
       S.Rtl_Dir         := To_Unbounded_String (Rtl_Dir);
-      S.Sem_Table.Clear;
-      S.Scopes.Clear;
-      S.Vis_Syms.Clear;
-      S.Priv_Syms.Clear;
-      S.All_Syms.Clear;
-      S.Analyzed_Units.Clear;
-      S.Loading_Units.Clear;
+      Sem_Info_Vecs.Clear (S.Sem_Table);
+      Scope_Vecs.Clear (S.Scopes);
+      Owner_Sym_Maps.Clear (S.Vis_Syms);
+      Owner_Sym_Maps.Clear (S.Priv_Syms);
+      Owner_Sym_Maps.Clear (S.All_Syms);
+      Node_Sets.Clear (S.Analyzed_Units);
+      Node_Sets.Clear (S.Loading_Units);
       S.Cur_Unit        := Nil_Unit_Id;
       S.Cur_File        := To_Unbounded_String ("<standard>");
       S.Cur_Acc_Level   := 0;
@@ -1700,15 +1729,15 @@ package body A95_Sem is
       S.In_Generic_Body := False;
       S.In_Handler      := False;
       S.In_Private_Part := False;
-      S.Loop_Stack.Clear;
-      S.Subp_Stack.Clear;
-      S.Generic_Bodies.Clear;
-      S.Pkg_Bodies.Clear;
-      S.Subp_Bodies.Clear;
-      S.Subunit_Map.Clear;
-      S.Pending_Insts.Clear;
-      S.Active_Gen_Insts.Clear;
-      S.Taft_Incomplete.Clear;
+      Loop_Ctx_Vecs.Clear (S.Loop_Stack);
+      Subp_Ctx_Vecs.Clear (S.Subp_Stack);
+      Node_Node_Maps.Clear (S.Generic_Bodies);
+      Node_Node_Maps.Clear (S.Pkg_Bodies);
+      Node_Node_Maps.Clear (S.Subp_Bodies);
+      Node_Node_Maps.Clear (S.Subunit_Map);
+      Node_Vecs.Clear (S.Pending_Insts);
+      Node_Sets.Clear (S.Active_Gen_Insts);
+      Node_Node_Maps.Clear (S.Taft_Incomplete);
       S.Next_Anon_Id    := 1;
 
       -- 1. Create Standard compilation unit and package declaration
@@ -1852,7 +1881,7 @@ package body A95_Sem is
             Size_Bits  => 8,
             Align_B    => 1,
             Extra_Info => BInfo);
-         Std_Decls.Append (BDecl);
+         Node_Vecs.Append (Std_Decls, BDecl);
 
          S.Std.Boolean_Decl := BDecl;
          S.Std.False_Lit    := FDef;
@@ -1862,40 +1891,40 @@ package body A95_Sem is
       -- 4. Signed Integer Types & Natural / Positive Subtypes
       S.Std.Short_Short_Int := Make_Std_Signed_Int
         (S, Std_U, Std_Pkg, "Short_Short_Integer", -128, 127, 8, 1);
-      Std_Decls.Append (S.Std.Short_Short_Int);
+      Node_Vecs.Append (Std_Decls, S.Std.Short_Short_Int);
 
       S.Std.Short_Int := Make_Std_Signed_Int
         (S, Std_U, Std_Pkg, "Short_Integer", -32768, 32767, 16, 2);
-      Std_Decls.Append (S.Std.Short_Int);
+      Node_Vecs.Append (Std_Decls, S.Std.Short_Int);
 
       S.Std.Integer_Decl := Make_Std_Signed_Int
         (S, Std_U, Std_Pkg, "Integer", -2147483648, 2147483647, 32, 4);
-      Std_Decls.Append (S.Std.Integer_Decl);
+      Node_Vecs.Append (Std_Decls, S.Std.Integer_Decl);
 
       S.Std.Long_Int := Make_Std_Signed_Int
         (S, Std_U, Std_Pkg, "Long_Integer", Integer_64'First, Integer_64'Last, 64, 8);
-      Std_Decls.Append (S.Std.Long_Int);
+      Node_Vecs.Append (Std_Decls, S.Std.Long_Int);
 
       S.Std.Long_Long_Int := Make_Std_Signed_Int
         (S, Std_U, Std_Pkg, "Long_Long_Integer", Integer_64'First, Integer_64'Last, 64, 8);
-      Std_Decls.Append (S.Std.Long_Long_Int);
+      Node_Vecs.Append (Std_Decls, S.Std.Long_Long_Int);
 
       S.Std.Natural_Decl := Make_Std_Int_Subtype
         (S, Std_U, Std_Pkg, "Natural", S.Std.Integer_Decl, 0, 2147483647, 32, 4);
-      Std_Decls.Append (S.Std.Natural_Decl);
+      Node_Vecs.Append (Std_Decls, S.Std.Natural_Decl);
 
       S.Std.Positive_Decl := Make_Std_Int_Subtype
         (S, Std_U, Std_Pkg, "Positive", S.Std.Integer_Decl, 1, 2147483647, 32, 4);
-      Std_Decls.Append (S.Std.Positive_Decl);
+      Node_Vecs.Append (Std_Decls, S.Std.Positive_Decl);
 
       -- 5. Floating-Point Types (Float digits 6, Long_Float digits 15)
       S.Std.Float_Decl := Make_Std_Float
         (S, Std_U, Std_Pkg, "Float", 6, 3.4028234663852886E+38, 32, 4);
-      Std_Decls.Append (S.Std.Float_Decl);
+      Node_Vecs.Append (Std_Decls, S.Std.Float_Decl);
 
       S.Std.Long_Float_Decl := Make_Std_Float
         (S, Std_U, Std_Pkg, "Long_Float", 15, 1.7976931348623157E+308, 64, 8);
-      Std_Decls.Append (S.Std.Long_Float_Decl);
+      Node_Vecs.Append (Std_Decls, S.Std.Long_Float_Decl);
 
       -- 6. Character (256 ISO 8859-1 Latin-1 enumeration literals)
       declare
@@ -1915,15 +1944,20 @@ package body A95_Sem is
                SRec  : Node_Rec := Get_Node (LSpec);
                NRec  : Node_Rec := Get_Node (LDef);
                LInfo : Sem_Info_Rec;
-               Img   : constant String :=
-                 (if Is_Graphic then "'" & Character'Val (Code) & "'"
-                  else Ctrl_Char_Name (Code));
+               Img_U : Unbounded_String;
             begin
+               if Is_Graphic then
+                  Img_U := To_Unbounded_String ("'" & Character'Val (Code) & "'");
+               else
+                  Img_U := To_Unbounded_String (Ctrl_Char_Name (Code));
+               end if;
                NRec.Parent              := LSpec;
-               NRec.Def_Name_Kind       :=
-                 (if Is_Graphic then A_Defining_Character_Literal
-                  else A_Defining_Enumeration_Literal);
-               NRec.Name                := Intern (Img);
+               if Is_Graphic then
+                  NRec.Def_Name_Kind := A_Defining_Character_Literal;
+               else
+                  NRec.Def_Name_Kind := A_Defining_Enumeration_Literal;
+               end if;
+               NRec.Name                := Intern (To_String (Img_U));
                NRec.Sem_Decl            := LSpec;
                NRec.Sem_Type            := CDecl;
                NRec.Sem_Tag_Slot        := Code;
@@ -1934,7 +1968,7 @@ package body A95_Sem is
                SRec.Parent              := CTDef;
                SRec.Decl_Kind           := An_Enumeration_Literal_Specification;
                SRec.Decl_Origin         := An_Implicit_Predefined_Declaration;
-               SRec.Name                := Intern (Img);
+               SRec.Name                := Intern (To_String (Img_U));
                SRec.L1                  := Make_List_1 (LDef, LSpec);
                SRec.Sem_Type            := CDecl;
                SRec.Sem_Tag_Slot        := Code;
@@ -1950,8 +1984,8 @@ package body A95_Sem is
                Put_Sem (S, LSpec, LInfo);
                Put_Sem (S, LDef, LInfo);
 
-               Lit_Specs.Append (LSpec);
-               Char_Defs.Append (LDef);
+               Node_Vecs.Append (Lit_Specs, LSpec);
+               Node_Vecs.Append (Char_Defs, LDef);
 
                -- Graphic character literals are directly visible in Standard;
                -- control characters are accessed via Standard.ASCII (RM A.1(35)).
@@ -1985,7 +2019,7 @@ package body A95_Sem is
             Size_Bits  => 8,
             Align_B    => 1,
             Extra_Info => CInfo);
-         Std_Decls.Append (CDecl);
+         Node_Vecs.Append (Std_Decls, CDecl);
          S.Std.Character_Decl := CDecl;
       end;
 
@@ -2020,18 +2054,18 @@ package body A95_Sem is
             Size_Bits  => 16,
             Align_B    => 2,
             Extra_Info => WInfo);
-         Std_Decls.Append (WDecl);
+         Node_Vecs.Append (Std_Decls, WDecl);
          S.Std.Wide_Char_Decl := WDecl;
       end;
 
       -- 8. String & Wide_String
       S.Std.String_Decl := Make_Std_String_Array
         (S, Std_U, Std_Pkg, "String", S.Std.Positive_Decl, S.Std.Character_Decl);
-      Std_Decls.Append (S.Std.String_Decl);
+      Node_Vecs.Append (Std_Decls, S.Std.String_Decl);
 
       S.Std.Wide_String_Decl := Make_Std_String_Array
         (S, Std_U, Std_Pkg, "Wide_String", S.Std.Positive_Decl, S.Std.Wide_Char_Decl);
-      Std_Decls.Append (S.Std.Wide_String_Decl);
+      Node_Vecs.Append (Std_Decls, S.Std.Wide_String_Decl);
 
       -- 9. Duration (delta 1.0E-9 range -86400.0 .. 86400.0)
       declare
@@ -2089,27 +2123,27 @@ package body A95_Sem is
             Size_Bits  => 64,
             Align_B    => 8,
             Extra_Info => DInfo);
-         Std_Decls.Append (DDecl);
+         Node_Vecs.Append (Std_Decls, DDecl);
          S.Std.Duration_Decl := DDecl;
       end;
 
       -- 10. Package ASCII (RM J.5)
       S.Std.ASCII_Pkg := Build_ASCII_Package
         (S, Std_U, Std_Pkg, S.Std.Character_Decl, Char_Defs);
-      Std_Decls.Append (S.Std.ASCII_Pkg);
+      Node_Vecs.Append (Std_Decls, S.Std.ASCII_Pkg);
 
       -- 11. Predefined Exceptions (RM A.1(44), J.6)
       S.Std.Constraint_Error := Make_Std_Exception (S, Std_U, Std_Pkg, "Constraint_Error");
-      Std_Decls.Append (S.Std.Constraint_Error);
+      Node_Vecs.Append (Std_Decls, S.Std.Constraint_Error);
 
       S.Std.Program_Error := Make_Std_Exception (S, Std_U, Std_Pkg, "Program_Error");
-      Std_Decls.Append (S.Std.Program_Error);
+      Node_Vecs.Append (Std_Decls, S.Std.Program_Error);
 
       S.Std.Storage_Error := Make_Std_Exception (S, Std_U, Std_Pkg, "Storage_Error");
-      Std_Decls.Append (S.Std.Storage_Error);
+      Node_Vecs.Append (Std_Decls, S.Std.Storage_Error);
 
       S.Std.Tasking_Error := Make_Std_Exception (S, Std_U, Std_Pkg, "Tasking_Error");
-      Std_Decls.Append (S.Std.Tasking_Error);
+      Node_Vecs.Append (Std_Decls, S.Std.Tasking_Error);
 
       -- Numeric_Error : exception renames Constraint_Error; (RM J.6)
       declare
@@ -2140,7 +2174,7 @@ package body A95_Sem is
          Set_Node (NDecl, DRec);
 
          Scopes.Enter_Decl (S, NDef, Check_Homo => False);
-         Std_Decls.Append (NDecl);
+         Node_Vecs.Append (Std_Decls, NDecl);
          S.Std.Numeric_Error := NDecl;
       end;
 
@@ -2223,7 +2257,7 @@ package body A95_Sem is
       -- Make `Standard` itself directly visible (RM 10.1.4(1))
       Scopes.Enter_Decl (S, Std_Def, Check_Homo => False);
 
-      S.Analyzed_Units.Include (Std_Pkg);
+      Node_Sets.Include (S.Analyzed_Units, Std_Pkg);
    end Init_Sem;
 
    -- =========================================================================
@@ -2277,7 +2311,7 @@ package body A95_Sem is
       if Path'Length = 0 then
          return False;
       end if;
-      return Ada.Directories.Exists (Path);
+      return A95_OS.Exists (Path);
    exception
       when others =>
          return False;
@@ -2346,7 +2380,7 @@ package body A95_Sem is
       return "";
    end Find_Unit_Source_File;
 
-   procedure Cache_Well_Known_Std_Handles (S : in out Sem_Context; U : Unit_Id) is
+   procedure Cache_Well_Known_Std_Handles (S : Sem_Context; U : Unit_Id) is
       URec : Unit_Rec;
       Low  : Unbounded_String;
       Pkg  : Node_Id;
@@ -2355,8 +2389,8 @@ package body A95_Sem is
          Found : constant Node_Vecs.Vector :=
            Scopes.Lookup_Selected (S, Pkg, Intern_Lower (Name_Str), Include_Priv => False);
       begin
-         if not Found.Is_Empty then
-            return Decl_Of_Def_Name (Found.First_Element);
+         if not Node_Vecs.Is_Empty (Found) then
+            return Decl_Of_Def_Name (Node_Vecs.First_Element (Found));
          end if;
          return Nil_Node_Id;
       end Lookup_Type_In_Pkg;
@@ -2401,7 +2435,7 @@ package body A95_Sem is
    end Cache_Well_Known_Std_Handles;
 
    function Ensure_Library_Unit
-     (S         : in out Sem_Context;
+     (S         : Sem_Context;
       Full_Name : String;
       Want_Body : Boolean := False) return Unit_Id
    is
@@ -2426,12 +2460,13 @@ package body A95_Sem is
          begin
             if Src_Path'Length > 0 then
                declare
-                  Origin : constant Unit_Origins :=
-                    (if A95_Lib.Is_Predefined_Unit (Low) then A_Predefined_Unit
-                     else An_Application_Unit);
+                  Origin : Unit_Origins := An_Application_Unit;
                   Parsed : Unit_Vecs.Vector;
                   Local_Diags : A95_Diag.Diag_Bag;
                begin
+                  if A95_Lib.Is_Predefined_Unit (Low) then
+                     Origin := A_Predefined_Unit;
+                  end if;
                   if S.Diags /= null then
                      A95_Parser.Parse_File (S.Ctx, Src_Path, Origin, Parsed, S.Diags.all);
                   else
@@ -2439,12 +2474,13 @@ package body A95_Sem is
                   end if;
 
                   U := Find_Unit (S.Ctx, Full_Name, Want_Body => Want_Body);
-                  if not Unit_Valid (U) and then not Parsed.Is_Empty then
-                     for PU of Parsed loop
+                  if not Unit_Valid (U) and then not Unit_Vecs.Is_Empty (Parsed) then
+                     for PI in Unit_Vecs.First_Index (Parsed) .. Unit_Vecs.Last_Index (Parsed) loop
                         declare
+                           PU   : constant Unit_Id  := Unit_Vecs.Element (Parsed, PI);
                            PRec : constant Unit_Rec := Get_Unit (PU);
                            Is_B : constant Boolean :=
-                             PRec.Kind in A_Library_Unit_Body | A_Subunit;
+                             PRec.Kind in A_Library_Unit_Body or else PRec.Kind in A_Subunit;
                         begin
                            if To_Lower (To_String (PRec.Full_Name)) = Low
                              and then Is_B = Want_Body
@@ -2475,12 +2511,13 @@ package body A95_Sem is
                begin
                   if Body_Src'Length > 0 then
                      declare
-                        Origin : constant Unit_Origins :=
-                          (if A95_Lib.Is_Predefined_Unit (Low) then A_Predefined_Unit
-                           else An_Application_Unit);
+                        Origin : Unit_Origins := An_Application_Unit;
                         Parsed : Unit_Vecs.Vector;
                         Local_Diags : A95_Diag.Diag_Bag;
                      begin
+                        if A95_Lib.Is_Predefined_Unit (Low) then
+                           Origin := A_Predefined_Unit;
+                        end if;
                         if S.Diags /= null then
                            A95_Parser.Parse_File (S.Ctx, Body_Src, Origin, Parsed, S.Diags.all);
                         else
@@ -2505,8 +2542,8 @@ package body A95_Sem is
          declare
             Decl : constant Node_Id := Get_Unit (U).Unit_Decl;
          begin
-            if Node_Valid (Decl) and then not S.Analyzed_Units.Contains (Decl) then
-               if S.Loading_Units.Contains (Decl) then
+            if Node_Valid (Decl) and then not Node_Sets.Contains (S.Analyzed_Units, Decl) then
+               if Node_Sets.Contains (S.Loading_Units, Decl) then
                   if not Want_Body then
                      Sem_Error
                        (S, Decl,
@@ -2537,10 +2574,10 @@ package body A95_Sem is
       end if;
       for I in Full_Name'Range loop
          if Full_Name (I) = '.' and then I > Full_Name'First then
-            Res.Append (To_Unbounded_String (Full_Name (Full_Name'First .. I - 1)));
+            Str_Vecs.Append (Res, To_Unbounded_String (Full_Name (Full_Name'First .. I - 1)));
          end if;
       end loop;
-      Res.Append (To_Unbounded_String (Full_Name));
+      Str_Vecs.Append (Res, To_Unbounded_String (Full_Name));
       return Res;
    end Split_Prefix_Chain;
 
@@ -2553,15 +2590,19 @@ package body A95_Sem is
       procedure Walk (N : Node_Id; Depth : Natural) is
          Rec : Node_Rec;
       begin
-         if not Node_Valid (N) or else Depth = 0 or else Depth > Natural (Units_Chain.Length) then
+         if not Node_Valid (N) or else Depth = 0 or else Depth > Natural (Unit_Vecs.Length (Units_Chain)) then
             return;
          end if;
          Rec := Get_Node (N);
          declare
-            U    : constant Unit_Id := Units_Chain.Element (Depth);
-            Decl : constant Node_Id := (if Unit_Valid (U) then Get_Unit (U).Unit_Decl else Nil_Node_Id);
-            Def  : constant Node_Id := First_Def_Name (Decl);
+            U    : constant Unit_Id := Unit_Vecs.Element (Units_Chain, Depth);
+            Decl : Node_Id := Nil_Node_Id;
+            Def  : Node_Id;
          begin
+            if Unit_Valid (U) then
+               Decl := Get_Unit (U).Unit_Decl;
+            end if;
+            Def := First_Def_Name (Decl);
             if Node_Valid (Decl) then
                Rec.Sem_Def  := Def;
                Rec.Sem_Decl := Decl;
@@ -2586,7 +2627,7 @@ package body A95_Sem is
          end;
       end Walk;
    begin
-      Walk (Expr, Natural (Units_Chain.Length));
+      Walk (Expr, Natural (Unit_Vecs.Length (Units_Chain)));
    end Decorate_Dotted_Unit_Expr;
 
    -- Resolve a dotted package/unit name expression in current scopes (for use / elaborate clauses)
@@ -2606,9 +2647,9 @@ package body A95_Sem is
          declare
             Found : constant Node_Vecs.Vector := Scopes.Lookup_Direct (S, Rec.Name, Allow_Ops => False);
          begin
-            if not Found.Is_Empty then
+            if not Node_Vecs.Is_Empty (Found) then
                declare
-                  Def  : constant Node_Id := Found.First_Element;
+                  Def  : constant Node_Id := Node_Vecs.First_Element (Found);
                   Decl : constant Node_Id := Decl_Of_Def_Name (Def);
                begin
                   if Decorate then
@@ -2625,9 +2666,11 @@ package body A95_Sem is
       elsif Rec.Elem_Kind = An_Expression and then Rec.Expr_Kind = A_Selected_Component then
          declare
             Pref_Decl : constant Node_Id := Resolve_Dotted_Unit_Name (S, Rec.C1, Decorate);
-            Sel_Name  : constant Name_Id :=
-              (if Node_Valid (Rec.C2) then Get_Node (Rec.C2).Name else Rec.Name);
+            Sel_Name  : Name_Id := Rec.Name;
          begin
+            if Node_Valid (Rec.C2) then
+               Sel_Name := Get_Node (Rec.C2).Name;
+            end if;
             if not Node_Valid (Pref_Decl) then
                return Nil_Node_Id;
             end if;
@@ -2637,27 +2680,28 @@ package body A95_Sem is
             begin
                -- Also allow resolving private library child units in context clauses
                -- (e.g. `pragma Elaborate (Parent.Private_Child);` per RM 10.2.1(20)).
-               if Found.Is_Empty then
+               if Node_Vecs.Is_Empty (Found) then
                   declare
                      Priv_Found : constant Node_Vecs.Vector :=
                        Scopes.Lookup_Selected (S, Pref_Decl, Sel_Name, Include_Priv => True);
                   begin
-                     for Cand of Priv_Found loop
+                     for PFI in Node_Vecs.First_Index (Priv_Found) .. Node_Vecs.Last_Index (Priv_Found) loop
                         declare
-                           CD : constant Node_Id := Decl_Of_Def_Name (Cand);
+                           Cand : constant Node_Id := Node_Vecs.Element (Priv_Found, PFI);
+                           CD   : constant Node_Id := Decl_Of_Def_Name (Cand);
                         begin
                            if Node_Valid (CD) and then Unit_Valid (Get_Node (CD).Unit)
                              and then Get_Unit (Get_Node (CD).Unit).Unit_Decl = CD
                            then
-                              Found.Append (Cand);
+                              Node_Vecs.Append (Found, Cand);
                            end if;
                         end;
                      end loop;
                   end;
                end if;
-               if not Found.Is_Empty then
+               if not Node_Vecs.Is_Empty (Found) then
                   declare
-                     Def  : constant Node_Id := Found.First_Element;
+                     Def  : constant Node_Id := Node_Vecs.First_Element (Found);
                      Decl : constant Node_Id := Decl_Of_Def_Name (Def);
                   begin
                      if Decorate then
@@ -2688,7 +2732,7 @@ package body A95_Sem is
    -- Check RM 10.1.2(8): a private child unit may only be withed by a private
    -- descendant of its parent or by a body/subunit of a descendant of its parent.
    function Is_Private_With_Allowed
-     (S          : in out Sem_Context;
+     (S          : Sem_Context;
       Client_U   : Unit_Id;
       Private_U  : Unit_Id) return Boolean
    is
@@ -2738,9 +2782,9 @@ package body A95_Sem is
          declare
             Chain : constant Str_Vecs.Vector := Split_Prefix_Chain (To_String (Client_Rec.Full_Name));
          begin
-            for K in Chain.First_Index .. Chain.Last_Index - 1 loop
+            for K in Str_Vecs.First_Index (Chain) .. Str_Vecs.Last_Index (Chain) - 1 loop
                declare
-                  Anc_Str : constant String := To_String (Chain.Element (K));
+                  Anc_Str : constant String := To_String (Str_Vecs.Element (Chain, K));
                begin
                   if Anc_Str'Length > Parent_Prefix'Length then
                      declare
@@ -2783,7 +2827,7 @@ package body A95_Sem is
    end Is_Private_With_Allowed;
 
    procedure Process_Context_Clauses
-     (S          : in out Sem_Context;
+     (S          : Sem_Context;
       Target_U   : Unit_Id;
       Clauses    : List_Slice;
       Is_Replay  : Boolean := False)
@@ -2814,22 +2858,22 @@ package body A95_Sem is
                               begin
                                  if not Is_Replay
                                    and then (To_Lower (W_Full) = "standard"
-                                             or else (not Chain_Names.Is_Empty
-                                                      and then To_Lower (To_String (Chain_Names.First_Element)) = "standard"))
+                                             or else (not Str_Vecs.Is_Empty (Chain_Names)
+                                                      and then To_Lower (To_String (Str_Vecs.First_Element (Chain_Names))) = "standard"))
                                  then
                                     Sem_Error
                                       (S, WN,
                                        "cannot mention Standard in a with clause (RM 10.1.2(4))");
                                     All_Found := False;
                                  else
-                                    for K in Chain_Names.First_Index .. Chain_Names.Last_Index loop
+                                    for K in Str_Vecs.First_Index (Chain_Names) .. Str_Vecs.Last_Index (Chain_Names) loop
                                        declare
-                                          Anc_Str  : constant String := To_String (Chain_Names.Element (K));
+                                          Anc_Str  : constant String := To_String (Str_Vecs.Element (Chain_Names, K));
                                           Anc_U    : constant Unit_Id :=
                                             Ensure_Library_Unit (S, Anc_Str, Want_Body => False);
                                           Anc_Decl : Node_Id := Nil_Node_Id;
                                        begin
-                                          Chain_Units.Append (Anc_U);
+                                          Unit_Vecs.Append (Chain_Units, Anc_U);
                                           if Unit_Valid (Anc_U) then
                                              Anc_Decl := Get_Unit (Anc_U).Unit_Decl;
                                              if not Is_Replay then
@@ -2837,9 +2881,7 @@ package body A95_Sem is
                                                    Anc_Low : constant Unbounded_String :=
                                                      To_Unbounded_String (To_Lower (Anc_Str));
                                                 begin
-                                                   if not Withed_Low.Contains (Anc_Low) then
-                                                      Withed_Low.Append (Anc_Low);
-                                                   end if;
+                                                   Str_Vecs.Append_Unique (Withed_Low, Anc_Low);
                                                 end;
                                                 Add_Unit_Supporter (Target_U, Anc_U);
                                                 if Get_Unit (Anc_U).Is_Private_Unit
@@ -2853,7 +2895,7 @@ package body A95_Sem is
                                              end if;
 
                                              if Node_Valid (Anc_Decl) then
-                                                if K = Chain_Names.First_Index then
+                                                if K = Str_Vecs.First_Index (Chain_Names) then
                                                    -- Root library unit becomes directly visible in unit env
                                                    Scopes.Enter_Decl
                                                      (S,
@@ -2897,16 +2939,11 @@ package body A95_Sem is
                                    Resolve_Dotted_Unit_Name (S, UN, Decorate => not Is_Replay);
                               begin
                                  if Node_Valid (Pkg) then
-                                    if Get_Node (Pkg).Decl_Kind in
-                                      A_Package_Declaration
-                                      | A_Package_Renaming_Declaration
-                                      | A_Package_Instantiation
-                                      | A_Formal_Package_Declaration
-                                      | A_Formal_Package_Declaration_With_Box
+                                    if (Get_Node (Pkg).Decl_Kind = A_Package_Declaration or else Get_Node (Pkg).Decl_Kind = A_Package_Renaming_Declaration or else Get_Node (Pkg).Decl_Kind = A_Package_Instantiation or else Get_Node (Pkg).Decl_Kind = A_Formal_Package_Declaration or else Get_Node (Pkg).Decl_Kind = A_Formal_Package_Declaration_With_Box)
                                     then
                                        -- RM 8.4(7), 10.1.2(6): A use_clause in a context_clause
                                        -- does not make names visible within the same context_clause.
-                                       Pending_Use_Pkgs.Append (Pkg);
+                                       Node_Vecs.Append (Pending_Use_Pkgs, Pkg);
                                     elsif not Is_Replay then
                                        Sem_Error
                                          (S, UN,
@@ -2935,7 +2972,7 @@ package body A95_Sem is
                                     T := A95_Sem.Exprs.Resolve_Subtype_Mark (S, TN);
                                  end if;
                                  if Node_Valid (T) then
-                                    Pending_Use_Types.Append (T);
+                                    Node_Vecs.Append (Pending_Use_Types, T);
                                  elsif not Is_Replay then
                                     Sem_Error
                                       (S, TN,
@@ -2954,11 +2991,16 @@ package body A95_Sem is
                      -- RM 10.1.5(8): Configuration pragmas must appear before the first
                      -- compilation unit of a compilation.
                      declare
-                        PN : constant String :=
-                          (if CRec.Name /= Nil_Name_Id
-                           then To_Lower (Name_Text (CRec.Name))
-                           else "");
-                        Is_Cfg : constant Boolean :=
+                        PN_U   : Unbounded_String := Null_Unbounded_String;
+                        Is_Cfg : Boolean;
+                     begin
+                        if CRec.Name /= Nil_Name_Id then
+                           PN_U := To_Unbounded_String (To_Lower (Name_Text (CRec.Name)));
+                        end if;
+                        declare
+                           PN : constant String := To_String (PN_U);
+                        begin
+                        Is_Cfg :=
                           (PN = "suppress" and then List_Length (CRec.L1) = 1)
                           or else PN = "restrictions"
                           or else PN = "normalize_scalars"
@@ -2966,7 +3008,6 @@ package body A95_Sem is
                           or else PN = "queuing_policy"
                           or else PN = "task_dispatching_policy"
                           or else PN = "reviewable";
-                     begin
                         if Is_Cfg and then Unit_Valid (Target_U) then
                            declare
                               Cur_File : constant Unbounded_String :=
@@ -2988,8 +3029,9 @@ package body A95_Sem is
                               end if;
                            end;
                         end if;
+                        end;
                      end;
-                     if CRec.Pragma_Kind in An_Elaborate_Pragma | An_Elaborate_All_Pragma then
+                     if (CRec.Pragma_Kind = An_Elaborate_Pragma or else CRec.Pragma_Kind = An_Elaborate_All_Pragma) then
                         for J in 1 .. List_Length (CRec.L1) loop
                            declare
                               Assoc : constant Node_Id := List_Item (CRec.L1, J);
@@ -3002,17 +3044,21 @@ package body A95_Sem is
                                       To_Unbounded_String (To_Lower (Arg_Name));
                                     Ref_D     : constant Node_Id :=
                                       Resolve_Dotted_Unit_Name (S, Arg_N, Decorate => True);
-                                    Ref_U     : constant Unit_Id :=
-                                      (if Node_Valid (Ref_D) then Get_Node (Ref_D).Unit else Nil_Unit_Id);
-                                    Canon_Low : constant Unbounded_String :=
-                                      (if Unit_Valid (Ref_U) and then Get_Unit (Ref_U).Unit_Decl = Ref_D then
-                                          To_Unbounded_String (To_Lower (To_String (Get_Unit (Ref_U).Full_Name)))
-                                       else Null_Unbounded_String);
-                                    Is_Withed : constant Boolean :=
-                                      Length (Canon_Low) > 0
-                                      and then (Withed_Low.Contains (Canon_Low)
-                                                or else Withed_Low.Contains (Arg_Low));
+                                    Ref_U     : Unit_Id := Nil_Unit_Id;
+                                    Canon_Low : Unbounded_String := Null_Unbounded_String;
+                                    Is_Withed : Boolean;
                                  begin
+                                    if Node_Valid (Ref_D) then
+                                       Ref_U := Get_Node (Ref_D).Unit;
+                                    end if;
+                                    if Unit_Valid (Ref_U) and then Get_Unit (Ref_U).Unit_Decl = Ref_D then
+                                       Canon_Low :=
+                                         To_Unbounded_String (To_Lower (To_String (Get_Unit (Ref_U).Full_Name)));
+                                    end if;
+                                    Is_Withed :=
+                                      Length (Canon_Low) > 0
+                                      and then (Str_Vecs.Contains (Withed_Low, Canon_Low)
+                                                or else Str_Vecs.Contains (Withed_Low, Arg_Low));
                                     if not Node_Valid (Ref_D) or else not Is_Withed then
                                        Sem_Error
                                          (S, Arg_N,
@@ -3024,13 +3070,9 @@ package body A95_Sem is
                                           TU_Rec : Unit_Rec := Get_Unit (Target_U);
                                        begin
                                           if CRec.Pragma_Kind = An_Elaborate_Pragma then
-                                             if not TU_Rec.Elab_Units.Contains (Canon_Low) then
-                                                TU_Rec.Elab_Units.Append (Canon_Low);
-                                             end if;
+                                             Str_Vecs.Append_Unique (TU_Rec.Elab_Units, Canon_Low);
                                           else
-                                             if not TU_Rec.Elab_All_Units.Contains (Canon_Low) then
-                                                TU_Rec.Elab_All_Units.Append (Canon_Low);
-                                             end if;
+                                             Str_Vecs.Append_Unique (TU_Rec.Elab_All_Units, Canon_Low);
                                           end if;
                                           Set_Unit (Target_U, TU_Rec);
                                        end;
@@ -3047,11 +3089,11 @@ package body A95_Sem is
          end;
       end loop;
 
-      for Pkg of Pending_Use_Pkgs loop
-         Scopes.Add_Use_Package (S, Pkg);
+      for I in Node_Vecs.First_Index (Pending_Use_Pkgs) .. Node_Vecs.Last_Index (Pending_Use_Pkgs) loop
+         Scopes.Add_Use_Package (S, Node_Vecs.Element (Pending_Use_Pkgs, I));
       end loop;
-      for T of Pending_Use_Types loop
-         Scopes.Add_Use_Type (S, T);
+      for I in Node_Vecs.First_Index (Pending_Use_Types) .. Node_Vecs.Last_Index (Pending_Use_Types) loop
+         Scopes.Add_Use_Type (S, Node_Vecs.Element (Pending_Use_Types, I));
       end loop;
    end Process_Context_Clauses;
 
@@ -3134,7 +3176,7 @@ package body A95_Sem is
    -- Analyze_Unit & Analyze_Units
    -- =========================================================================
 
-   procedure Analyze_Unit (S : in out Sem_Context; U : Unit_Id) is
+   procedure Analyze_Unit (S : Sem_Context; U : Unit_Id) is
       URec : Unit_Rec;
       Decl : Node_Id;
    begin
@@ -3151,7 +3193,7 @@ package body A95_Sem is
          return;
       end if;
 
-      if URec.Kind in Not_A_Unit | A_Nonexistent_Declaration | A_Nonexistent_Body | An_Unknown_Unit then
+      if (URec.Kind = Not_A_Unit or else URec.Kind = A_Nonexistent_Declaration or else URec.Kind = A_Nonexistent_Body or else URec.Kind = An_Unknown_Unit) then
          return;
       end if;
 
@@ -3167,10 +3209,7 @@ package body A95_Sem is
          UDef : constant Node_Id  := First_Def_Name (Decl);
       begin
          if DR.Elem_Kind = A_Declaration
-           and then DR.Decl_Kind in
-             A_Procedure_Declaration | A_Function_Declaration |
-             A_Procedure_Body_Declaration | A_Function_Body_Declaration |
-             A_Procedure_Renaming_Declaration | A_Function_Renaming_Declaration
+           and then (DR.Decl_Kind = A_Procedure_Declaration or else DR.Decl_Kind = A_Function_Declaration or else DR.Decl_Kind = A_Procedure_Body_Declaration or else DR.Decl_Kind = A_Function_Body_Declaration or else DR.Decl_Kind = A_Procedure_Renaming_Declaration or else DR.Decl_Kind = A_Function_Renaming_Declaration)
            and then Node_Valid (UDef)
          then
             declare
@@ -3190,19 +3229,19 @@ package body A95_Sem is
          end if;
       end;
 
-      if S.Analyzed_Units.Contains (Decl) then
+      if Node_Sets.Contains (S.Analyzed_Units, Decl) then
          Cache_Well_Known_Std_Handles (S, U);
          return;
       end if;
 
-      if S.Loading_Units.Contains (Decl) then
+      if Node_Sets.Contains (S.Loading_Units, Decl) then
          Sem_Error
            (S, Decl,
             "circular unit dependency involving '" & To_String (URec.Full_Name) & "'");
          return;
       end if;
 
-      S.Loading_Units.Include (Decl);
+      Node_Sets.Include (S.Loading_Units, Decl);
 
       -- Save caller compilation-unit context so recursive Ensure_Library_Unit
       -- calls analyze each unit in a clean, isolated environment.
@@ -3239,14 +3278,14 @@ package body A95_Sem is
             S.Scopes          := Saved_Scopes;
             S.Loop_Stack      := Saved_Loops;
             S.Subp_Stack      := Saved_Subps;
-            S.Loading_Units.Exclude (Decl);
+            Node_Sets.Exclude (S.Loading_Units, Decl);
          end Restore_State;
 
       begin
          -- Reset to just SK_Standard (scope #1)
-         S.Scopes.Clear;
-         if not Saved_Scopes.Is_Empty then
-            S.Scopes.Append (Saved_Scopes.First_Element);
+         Scope_Vecs.Clear (S.Scopes);
+         if not Scope_Vecs.Is_Empty (Saved_Scopes) then
+            Scope_Vecs.Append (S.Scopes, Scope_Vecs.First_Element (Saved_Scopes));
          end if;
          S.Cur_Unit        := U;
          S.Cur_File        := URec.Source_File;
@@ -3256,12 +3295,12 @@ package body A95_Sem is
          S.In_Inst_Body    := False;
          S.In_Handler      := False;
          S.In_Private_Part := False;
-         S.Loop_Stack.Clear;
-         S.Subp_Stack.Clear;
+         Loop_Ctx_Vecs.Clear (S.Loop_Stack);
+         Subp_Ctx_Vecs.Clear (S.Subp_Stack);
 
          -- Push compilation unit environment scope (holds withed root units & context uses)
          Scopes.Push_Scope (S, SK_Unit_Env, Owner => Decl, Bump_Acc => False);
-         Env_Scope_Idx := S.Scopes.Last_Index;
+         Env_Scope_Idx := Scope_Vecs.Last_Index (S.Scopes);
 
          -- 1. If this is a library unit body, ensure its spec is loaded first so we
          --    know whether it is private and can inherit its context clauses (RM 10.1.2(7)).
@@ -3312,8 +3351,8 @@ package body A95_Sem is
 
          -- Check if child unit (contains '.' and is not a subunit)
          if not Is_Subunit then
-            for C of Full_Str loop
-               if C = '.' then
+            for CI in Full_Str'Range loop
+               if Full_Str (CI) = '.' then
                   Has_Dot := True;
                   exit;
                end if;
@@ -3333,28 +3372,28 @@ package body A95_Sem is
                -- First ensure all ancestor units exist so we can compute per-ancestor
                -- private visibility (RM 10.1.1(12): a public child of a private child
                -- sees the private parts of ancestors above the private child).
-               for K in Chain.First_Index .. Chain.Last_Index - 1 loop
+               for K in Str_Vecs.First_Index (Chain) .. Str_Vecs.Last_Index (Chain) - 1 loop
                   declare
-                     Anc_Str : constant String  := To_String (Chain.Element (K));
+                     Anc_Str : constant String  := To_String (Str_Vecs.Element (Chain, K));
                      Anc_U   : constant Unit_Id :=
                        Ensure_Library_Unit (S, Anc_Str, Want_Body => False);
                   begin
-                     Anc_Units.Append (Anc_U);
+                     Unit_Vecs.Append (Anc_Units, Anc_U);
                   end;
                end loop;
 
                -- Ancestors are Chain (1 .. Last - 1)
-               for K in Chain.First_Index .. Chain.Last_Index - 1 loop
+               for K in Str_Vecs.First_Index (Chain) .. Str_Vecs.Last_Index (Chain) - 1 loop
                   declare
-                     Anc_Str       : constant String  := To_String (Chain.Element (K));
-                     Anc_U         : constant Unit_Id := Anc_Units.Element (K);
+                     Anc_Str       : constant String  := To_String (Str_Vecs.Element (Chain, K));
+                     Anc_U         : constant Unit_Id := Unit_Vecs.Element (Anc_Units, K);
                      Anc_Decl      : Node_Id;
                      Anc_Need_Priv : Boolean := Need_Priv;
                   begin
                      if not Anc_Need_Priv then
-                        for M in K + 1 .. Chain.Last_Index - 1 loop
-                           if Unit_Valid (Anc_Units.Element (M))
-                             and then Get_Unit (Anc_Units.Element (M)).Is_Private_Unit
+                        for M in K + 1 .. Str_Vecs.Last_Index (Chain) - 1 loop
+                           if Unit_Valid (Unit_Vecs.Element (Anc_Units, M))
+                             and then Get_Unit (Unit_Vecs.Element (Anc_Units, M)).Is_Private_Unit
                            then
                               Anc_Need_Priv := True;
                               exit;
@@ -3367,38 +3406,45 @@ package body A95_Sem is
 
                         -- Replay ancestor's context clauses into SK_Unit_Env
                         declare
-                           Cur_Depth : constant Natural := Natural (S.Scopes.Length);
+                           Cur_Depth : constant Natural := Natural (Scope_Vecs.Length (S.Scopes));
                            Saved_Top : Scope_Vecs.Vector;
                         begin
                            -- Temporarily move back to SK_Unit_Env so ancestor uses/withs land there
-                           while Natural (S.Scopes.Length) > Env_Scope_Idx loop
-                              Saved_Top.Append (S.Scopes.Last_Element);
-                              S.Scopes.Delete_Last;
+                           while Natural (Scope_Vecs.Length (S.Scopes)) > Env_Scope_Idx loop
+                              Scope_Vecs.Append (Saved_Top, Scope_Vecs.Last_Element (S.Scopes));
+                              Scope_Vecs.Delete_Last (S.Scopes);
                            end loop;
                            Process_Context_Clauses
                              (S, U, Get_Unit (Anc_U).Context_Clauses, Is_Replay => True);
-                           if K = Chain.First_Index and then Node_Valid (Anc_Decl) then
+                           if K = Str_Vecs.First_Index (Chain) and then Node_Valid (Anc_Decl) then
                               Scopes.Enter_Decl
                                 (S, First_Def_Name (Anc_Decl), Allow_Over => True, Check_Homo => False);
                            end if;
-                           while not Saved_Top.Is_Empty loop
-                              S.Scopes.Append (Saved_Top.Last_Element);
-                              Saved_Top.Delete_Last;
+                           while not Scope_Vecs.Is_Empty (Saved_Top) loop
+                              Scope_Vecs.Append (S.Scopes, Scope_Vecs.Last_Element (Saved_Top));
+                              Scope_Vecs.Delete_Last (Saved_Top);
                            end loop;
                            pragma Unreferenced (Cur_Depth);
                         end;
 
                         -- Open ancestor declarative region on scope stack
                         if Node_Valid (Anc_Decl) then
-                           Scopes.Push_Scope
-                             (S,
-                              Kind     => (if Anc_Need_Priv then SK_Package_Priv else SK_Package_Vis),
-                              Owner    => Anc_Decl,
-                              Bump_Acc => False);
+                           declare
+                              Anc_SK : Scope_Kind := SK_Package_Vis;
+                           begin
+                              if Anc_Need_Priv then
+                                 Anc_SK := SK_Package_Priv;
+                              end if;
+                              Scopes.Push_Scope
+                                (S,
+                                 Kind     => Anc_SK,
+                                 Owner    => Anc_Decl,
+                                 Bump_Acc => False);
+                           end;
                            Scopes.Open_Owner_Symbols (S, Anc_Decl, Include_Priv => Anc_Need_Priv);
 
                            -- Immediate parent link & child registration
-                           if K = Chain.Last_Index - 1 then
+                           if K = Str_Vecs.Last_Index (Chain) - 1 then
                               URec := Get_Unit (U);
                               URec.Parent_Unit := Anc_U;
                               Set_Unit (U, URec);
@@ -3451,9 +3497,8 @@ package body A95_Sem is
                      -- RM 10.1.4(3-4): A library subprogram body completes a prior library
                      -- subprogram (or generic subprogram) declaration; if the prior unit was
                      -- an instantiation or body, the new body replaces it as standalone.
-                     if BK in A_Procedure_Body_Declaration | A_Function_Body_Declaration then
-                        if SK in A_Procedure_Declaration | A_Function_Declaration
-                          | A_Generic_Procedure_Declaration | A_Generic_Function_Declaration
+                     if (BK = A_Procedure_Body_Declaration or else BK = A_Function_Body_Declaration) then
+                        if (SK = A_Procedure_Declaration or else SK = A_Function_Declaration or else SK = A_Generic_Procedure_Declaration or else SK = A_Generic_Function_Declaration)
                         then
                            Scopes.Enter_Decl
                              (S,
@@ -3461,9 +3506,9 @@ package body A95_Sem is
                               Allow_Over => True,
                               Check_Homo => False);
                            if (BK = A_Procedure_Body_Declaration
-                               and then SK not in A_Procedure_Declaration | A_Generic_Procedure_Declaration)
+                               and then (SK /= A_Procedure_Declaration and then SK /= A_Generic_Procedure_Declaration))
                              or else (BK = A_Function_Body_Declaration
-                                      and then SK not in A_Function_Declaration | A_Generic_Function_Declaration)
+                                      and then (SK /= A_Function_Declaration and then SK /= A_Generic_Function_Declaration))
                            then
                               Sem_Error
                                 (S, URec.Unit_Decl,
@@ -3527,8 +3572,8 @@ package body A95_Sem is
 
                function Unit_In_Vec (V : Unit_Vecs.Vector; Target : Unit_Id) return Boolean is
                begin
-                  for Item of V loop
-                     if Item = Target then
+                  for VI in Unit_Vecs.First_Index (V) .. Unit_Vecs.Last_Index (V) loop
+                     if Unit_Vecs.Element (V, VI) = Target then
                         return True;
                      end if;
                   end loop;
@@ -3549,7 +3594,7 @@ package body A95_Sem is
                      -- Collect the full ancestor chain up through Separate_Parent / Parent_Unit
                      for Step in 1 .. 64 loop
                         exit when not Unit_Valid (Cur_U) or else Unit_In_Vec (Anc_Units, Cur_U);
-                        Anc_Units.Append (Cur_U);
+                        Unit_Vecs.Append (Anc_Units, Cur_U);
                         declare
                            CR   : constant Unit_Rec := Get_Unit (Cur_U);
                            Next : Unit_Id := Nil_Unit_Id;
@@ -3581,9 +3626,9 @@ package body A95_Sem is
 
                      -- 4a. Replay context clauses of all ancestors into SK_Unit_Env
                      --     in outermost-to-innermost order (RM 10.1.3(10))
-                     for Idx in reverse Anc_Units.First_Index .. Anc_Units.Last_Index loop
+                     for Idx in reverse Unit_Vecs.First_Index (Anc_Units) .. Unit_Vecs.Last_Index (Anc_Units) loop
                         declare
-                           Anc_U    : constant Unit_Id  := Anc_Units.Element (Idx);
+                           Anc_U    : constant Unit_Id  := Unit_Vecs.Element (Anc_Units, Idx);
                            Anc_Rec  : constant Unit_Rec := Get_Unit (Anc_U);
                            Anc_Spec : constant Unit_Id  := Anc_Rec.Corresp_Decl;
                         begin
@@ -3595,14 +3640,15 @@ package body A95_Sem is
                              (S, U, Anc_Rec.Context_Clauses, Is_Replay => True);
 
                            -- Ensure outermost root library unit name is directly visible
-                           if Idx = Anc_Units.Last_Index then
+                           if Idx = Unit_Vecs.Last_Index (Anc_Units) then
                               declare
-                                 Root_D : constant Node_Id :=
-                                   (if Unit_Valid (Anc_Spec)
-                                      and then Node_Valid (Get_Unit (Anc_Spec).Unit_Decl)
-                                    then Get_Unit (Anc_Spec).Unit_Decl
-                                    else Anc_Rec.Unit_Decl);
+                                 Root_D : Node_Id := Anc_Rec.Unit_Decl;
                               begin
+                                 if Unit_Valid (Anc_Spec)
+                                   and then Node_Valid (Get_Unit (Anc_Spec).Unit_Decl)
+                                 then
+                                    Root_D := Get_Unit (Anc_Spec).Unit_Decl;
+                                 end if;
                                  if Node_Valid (Root_D) and then Node_Valid (First_Def_Name (Root_D)) then
                                     Scopes.Enter_Decl
                                       (S,
@@ -3671,9 +3717,9 @@ package body A95_Sem is
                            end loop;
                         end Replay_Decl_Use_Clauses;
                      begin
-                     for Idx in reverse Anc_Units.First_Index .. Anc_Units.Last_Index loop
+                     for Idx in reverse Unit_Vecs.First_Index (Anc_Units) .. Unit_Vecs.Last_Index (Anc_Units) loop
                         declare
-                           Anc_U     : constant Unit_Id  := Anc_Units.Element (Idx);
+                           Anc_U     : constant Unit_Id  := Unit_Vecs.Element (Anc_Units, Idx);
                            Anc_Rec   : constant Unit_Rec := Get_Unit (Anc_U);
                            Anc_Decl  : constant Node_Id  := Anc_Rec.Unit_Decl;
                            Anc_Spec  : constant Unit_Id  := Anc_Rec.Corresp_Decl;
@@ -3699,8 +3745,7 @@ package body A95_Sem is
                               begin
                                  Scopes.Push_Scope (S, SK, Owner => Spec_Decl, Bump_Acc => False);
                                  Scopes.Open_Owner_Symbols (S, Spec_Decl, Include_Priv => True);
-                                 if SR.Decl_Kind in
-                                   A_Package_Declaration | A_Generic_Package_Declaration
+                                 if (SR.Decl_Kind = A_Package_Declaration or else SR.Decl_Kind = A_Generic_Package_Declaration)
                                  then
                                     Replay_Decl_Use_Clauses (SR.L2);
                                     Replay_Decl_Use_Clauses (SR.L3);
@@ -3718,7 +3763,7 @@ package body A95_Sem is
                                  -- RM 10.1.3(10): For the immediate parent body of a subunit,
                                  -- only declarations visible at the body stub are visible in
                                  -- the subunit (not declarations appearing after the stub).
-                                 if Idx = Anc_Units.First_Index and then Node_Valid (Par_Decl) then
+                                 if Idx = Unit_Vecs.First_Index (Anc_Units) and then Node_Valid (Par_Decl) then
                                     declare
                                        Sub_Def : constant Node_Id := First_Def_Name (Decl);
                                     begin
@@ -3726,7 +3771,7 @@ package body A95_Sem is
                                           Stub_N := Find_Matching_Stub
                                             (Par_Decl, URec.Kind, Get_Node (Sub_Def).Name);
                                        end if;
-                                       if Node_Valid (Stub_N) and then S.All_Syms.Contains (Stub_N) then
+                                       if Node_Valid (Stub_N) and then Owner_Sym_Maps.Contains (S.All_Syms, Stub_N) then
                                           Sym_Owner := Stub_N;
                                        end if;
                                     end;
@@ -3735,12 +3780,9 @@ package body A95_Sem is
                                    (S,
                                     BK,
                                     Owner    => Anc_Decl,
-                                    Bump_Acc => (BK in SK_Subprogram | SK_Task));
+                                    Bump_Acc => ((BK = SK_Subprogram or else BK = SK_Task)));
                                  Scopes.Open_Owner_Symbols (S, Sym_Owner, Include_Priv => True);
-                                 if AR.Decl_Kind in
-                                   A_Procedure_Body_Declaration | A_Function_Body_Declaration
-                                   | A_Package_Body_Declaration | A_Task_Body_Declaration
-                                   | A_Protected_Body_Declaration
+                                 if (AR.Decl_Kind = A_Procedure_Body_Declaration or else AR.Decl_Kind = A_Function_Body_Declaration or else AR.Decl_Kind = A_Package_Body_Declaration or else AR.Decl_Kind = A_Task_Body_Declaration or else AR.Decl_Kind = A_Protected_Body_Declaration)
                                  then
                                     Replay_Decl_Use_Clauses (AR.L3, Stop_At => Stub_N);
                                  end if;
@@ -3754,11 +3796,11 @@ package body A95_Sem is
                      if Node_Valid (Par_Decl) then
                         declare
                            Sub_Def : constant Node_Id := First_Def_Name (Decl);
-                           Stub    : constant Node_Id :=
-                             (if Node_Valid (Sub_Def) then
-                                Find_Matching_Stub (Par_Decl, URec.Kind, Get_Node (Sub_Def).Name)
-                              else Nil_Node_Id);
+                           Stub    : Node_Id := Nil_Node_Id;
                         begin
+                           if Node_Valid (Sub_Def) then
+                              Stub := Find_Matching_Stub (Par_Decl, URec.Kind, Get_Node (Sub_Def).Name);
+                           end if;
                            if Node_Valid (Stub) then
                               declare
                                  SRec : Node_Rec := Get_Node (Stub);
@@ -3767,11 +3809,14 @@ package body A95_Sem is
                                  SRec.Sem_Body := Decl;
                                  Set_Node (Stub, SRec);
 
-                                 DRec.Sem_Decl :=
-                                   (if Node_Valid (SRec.Sem_Decl) then SRec.Sem_Decl else Stub);
+                                 if Node_Valid (SRec.Sem_Decl) then
+                                    DRec.Sem_Decl := SRec.Sem_Decl;
+                                 else
+                                    DRec.Sem_Decl := Stub;
+                                 end if;
                                  Set_Node (Decl, DRec);
 
-                                 S.Subunit_Map.Include (Stub, Decl);
+                                 Node_Node_Maps.Include (S.Subunit_Map, Stub, Decl);
 
                                  -- Ensure spec (or stub) is in current scope for body checking
                                  if Node_Valid (SRec.Sem_Decl) then
@@ -3824,41 +3869,39 @@ package body A95_Sem is
            and then not Is_Subunit
            and then not Has_Dot
            and then not (Is_Lib_Body and then Unit_Valid (Spec_U) and then Spec_U /= U)
-           and then not S.Scopes.Is_Empty
+           and then not Scope_Vecs.Is_Empty (S.Scopes)
          then
             declare
-               Std_Decls : constant Name_Nodes_Maps.Map := S.Scopes.First_Element.Decls;
+               Std_Decls : constant Name_Nodes_Maps.Map := Scope_Vecs.First_Element (S.Scopes).Decls;
                Key       : constant Name_Id := Intern_Lower (Full_Str);
-               Pos       : constant Name_Nodes_Maps.Cursor := Std_Decls.Find (Key);
+               Pos       : constant Name_Nodes_Maps.Cursor := Name_Nodes_Maps.Find (Std_Decls, Key);
                New_Over  : constant Boolean :=
-                 Get_Node (Decl).Decl_Kind in
-                   A_Procedure_Declaration | A_Function_Declaration |
-                   A_Procedure_Body_Declaration | A_Function_Body_Declaration |
-                   A_Procedure_Renaming_Declaration | A_Function_Renaming_Declaration |
-                   A_Procedure_Instantiation | A_Function_Instantiation;
-               Check_D   : constant Node_Id :=
-                 (if Get_Node (Decl).Decl_Kind in
-                    A_Procedure_Instantiation | A_Function_Instantiation
-                    and then Node_Valid (Get_Node (Decl).Sem_Decl)
-                  then Get_Node (Decl).Sem_Decl
-                  else Decl);
-               New_Is_Bool_Zero_Func : constant Boolean :=
-                 Get_Node (Check_D).Decl_Kind in
-                   A_Function_Declaration | A_Function_Body_Declaration |
-                   A_Function_Renaming_Declaration
+                 (Get_Node (Decl).Decl_Kind = A_Procedure_Declaration or else Get_Node (Decl).Decl_Kind = A_Function_Declaration or else Get_Node (Decl).Decl_Kind = A_Procedure_Body_Declaration or else Get_Node (Decl).Decl_Kind = A_Function_Body_Declaration or else Get_Node (Decl).Decl_Kind = A_Procedure_Renaming_Declaration or else Get_Node (Decl).Decl_Kind = A_Function_Renaming_Declaration or else Get_Node (Decl).Decl_Kind = A_Procedure_Instantiation or else Get_Node (Decl).Decl_Kind = A_Function_Instantiation);
+               Check_D   : Node_Id := Decl;
+               New_Is_Bool_Zero_Func : Boolean;
+            begin
+               if (Get_Node (Decl).Decl_Kind = A_Procedure_Instantiation or else Get_Node (Decl).Decl_Kind = A_Function_Instantiation)
+                 and then Node_Valid (Get_Node (Decl).Sem_Decl)
+               then
+                  Check_D := Get_Node (Decl).Sem_Decl;
+               end if;
+               New_Is_Bool_Zero_Func :=
+                 (Get_Node (Check_D).Decl_Kind = A_Function_Declaration or else Get_Node (Check_D).Decl_Kind = A_Function_Body_Declaration or else Get_Node (Check_D).Decl_Kind = A_Function_Renaming_Declaration)
                  and then List_Length (Get_Node (Check_D).L2) = 0
                  and then Node_Valid (Get_Node (Check_D).Sem_Type)
                  and then Get_Node (Get_Node (Check_D).Sem_Type).Sem_Base_Type =
                    S.Std.Boolean_Decl;
-            begin
                if Name_Nodes_Maps.Has_Element (Pos) then
-                  for Existing_Def of Name_Nodes_Maps.Element (Pos) loop
+                  declare
+                     PVec : constant Node_Vecs.Vector := Name_Nodes_Maps.Element (Pos);
+                  begin
+                  for PI in Node_Vecs.First_Index (PVec) .. Node_Vecs.Last_Index (PVec) loop
                      declare
+                        Existing_Def  : constant Node_Id := Node_Vecs.Element (PVec, PI);
                         Existing_Decl : constant Node_Id := Decl_Of_Def_Name (Existing_Def);
                         Existing_Over : constant Boolean :=
                           Node_Valid (Existing_Decl)
-                          and then Get_Node (Existing_Decl).Decl_Kind in
-                            An_Enumeration_Literal_Specification | A_Function_Declaration;
+                          and then (Get_Node (Existing_Decl).Decl_Kind = An_Enumeration_Literal_Specification or else Get_Node (Existing_Decl).Decl_Kind = A_Function_Declaration);
                      begin
                         if not New_Over
                           or else not Existing_Over
@@ -3874,6 +3917,7 @@ package body A95_Sem is
                         end if;
                      end;
                   end loop;
+                  end;
                end if;
             end;
          end if;
@@ -3882,9 +3926,7 @@ package body A95_Sem is
          --      subprogram (explicit or inherited) of a type declared in its parent package.
          if not Is_Subunit
            and then not (Is_Lib_Body and then Unit_Valid (Spec_U) and then Spec_U /= U)
-           and then Get_Node (Decl).Decl_Kind in
-             A_Procedure_Declaration | A_Function_Declaration
-             | A_Procedure_Body_Declaration | A_Function_Body_Declaration
+           and then (Get_Node (Decl).Decl_Kind = A_Procedure_Declaration or else Get_Node (Decl).Decl_Kind = A_Function_Declaration or else Get_Node (Decl).Decl_Kind = A_Procedure_Body_Declaration or else Get_Node (Decl).Decl_Kind = A_Function_Body_Declaration)
            and then Unit_Valid (URec.Parent_Unit)
          then
             declare
@@ -3893,17 +3935,20 @@ package body A95_Sem is
             begin
                if Node_Valid (Par_D) and then Node_Valid (Def_N) then
                   declare
-                     Child_Nm : constant Name_Id :=
-                       (if Get_Node (Def_N).Def_Name_Kind = A_Defining_Expanded_Name
-                          and then Node_Valid (Get_Node (Def_N).C2)
-                        then Get_Node (Get_Node (Def_N).C2).Name
-                        else Get_Node (Def_N).Name);
+                     Child_Nm : Name_Id := Get_Node (Def_N).Name;
+                     Prev_Vec : Node_Vecs.Vector;
                   begin
-                     for Prev_Def of Scopes.Lookup_Selected
-                       (S, Par_D, Child_Nm, Include_Priv => URec.Is_Private_Unit)
-                     loop
+                     if Get_Node (Def_N).Def_Name_Kind = A_Defining_Expanded_Name
+                       and then Node_Valid (Get_Node (Def_N).C2)
+                     then
+                        Child_Nm := Get_Node (Get_Node (Def_N).C2).Name;
+                     end if;
+                     Prev_Vec := Scopes.Lookup_Selected
+                       (S, Par_D, Child_Nm, Include_Priv => URec.Is_Private_Unit);
+                     for PI in Node_Vecs.First_Index (Prev_Vec) .. Node_Vecs.Last_Index (Prev_Vec) loop
                         declare
-                           Prev_D : constant Node_Id := Decl_Of_Def_Name (Prev_Def);
+                           Prev_Def : constant Node_Id := Node_Vecs.Element (Prev_Vec, PI);
+                           Prev_D   : constant Node_Id := Decl_Of_Def_Name (Prev_Def);
                         begin
                            if Node_Valid (Prev_D) and then Prev_D /= Decl
                              and then A95_Sem.Types.Profiles_Conform
@@ -3935,12 +3980,9 @@ package body A95_Sem is
                end if;
                if Node_Valid (Gen_Spec)
                  and then Get_Node (Gen_Spec).Elem_Kind = A_Declaration
-                 and then Get_Node (Gen_Spec).Decl_Kind in
-                   A_Generic_Package_Declaration
-                   | A_Generic_Procedure_Declaration
-                   | A_Generic_Function_Declaration
+                 and then (Get_Node (Gen_Spec).Decl_Kind = A_Generic_Package_Declaration or else Get_Node (Gen_Spec).Decl_Kind = A_Generic_Procedure_Declaration or else Get_Node (Gen_Spec).Decl_Kind = A_Generic_Function_Declaration)
                then
-                  S.Generic_Bodies.Include (Gen_Spec, Decl);
+                  Node_Node_Maps.Include (S.Generic_Bodies, Gen_Spec, Decl);
                   declare
                      GSR : Node_Rec := Get_Node (Gen_Spec);
                   begin
@@ -3955,12 +3997,15 @@ package body A95_Sem is
          -- 6. Analyze trailing compilation pragmas
          for I in 1 .. List_Length (URec.Comp_Pragmas) loop
             declare
-               CP : constant Node_Id := List_Item (URec.Comp_Pragmas, I);
-               PN : constant String  :=
-                 (if Node_Valid (CP) and then Get_Node (CP).Name /= Nil_Name_Id
-                  then To_Lower (Name_Text (Get_Node (CP).Name))
-                  else "");
+               CP   : constant Node_Id := List_Item (URec.Comp_Pragmas, I);
+               PN_U : Unbounded_String := Null_Unbounded_String;
             begin
+               if Node_Valid (CP) and then Get_Node (CP).Name /= Nil_Name_Id then
+                  PN_U := To_Unbounded_String (To_Lower (Name_Text (Get_Node (CP).Name)));
+               end if;
+               declare
+                  PN : constant String := To_String (PN_U);
+               begin
                -- RM 10.1.5(8): Configuration pragmas cannot follow a compilation unit
                if (PN = "suppress" and then List_Length (Get_Node (CP).L1) = 1)
                  or else PN = "restrictions"
@@ -3977,6 +4022,7 @@ package body A95_Sem is
                else
                   A95_Sem.Decls.Analyze_Pragma (S, CP);
                end if;
+               end;
             end;
          end loop;
 
@@ -4062,18 +4108,12 @@ package body A95_Sem is
                   BR := Get_Node (BT);
                   if BR.Decl_Kind = A_Formal_Type_Declaration
                     and then Node_Valid (BR.C2)
-                    and then Get_Node (BR.C2).Formal_Type_Kind in
-                      A_Formal_Private_Type_Definition
-                      | A_Formal_Tagged_Private_Type_Definition
-                      | A_Formal_Derived_Type_Definition
+                    and then (Get_Node (BR.C2).Formal_Type_Kind = A_Formal_Private_Type_Definition or else Get_Node (BR.C2).Formal_Type_Kind = A_Formal_Tagged_Private_Type_Definition or else Get_Node (BR.C2).Formal_Type_Kind = A_Formal_Derived_Type_Definition)
                   then
                      return BR.Is_Private
-                       or else Get_Node (BR.C2).Formal_Type_Kind in
-                         A_Formal_Private_Type_Definition
-                         | A_Formal_Tagged_Private_Type_Definition;
+                       or else (Get_Node (BR.C2).Formal_Type_Kind = A_Formal_Private_Type_Definition or else Get_Node (BR.C2).Formal_Type_Kind = A_Formal_Tagged_Private_Type_Definition);
                   end if;
-                  if BR.Decl_Kind in
-                    A_Private_Type_Declaration | A_Private_Extension_Declaration
+                  if (BR.Decl_Kind = A_Private_Type_Declaration or else BR.Decl_Kind = A_Private_Extension_Declaration)
                   then
                      -- Full view is visible only if declared in the same library unit
                      if Node_Valid (Unit_Owner)
@@ -4120,10 +4160,7 @@ package body A95_Sem is
                   if ER.Is_Static_Expr then
                      return;
                   end if;
-                  if ER.Expr_Kind not in
-                    A_Record_Aggregate | An_Extension_Aggregate
-                    | A_Positional_Array_Aggregate | A_Named_Array_Aggregate
-                    | An_Allocation_From_Subtype | An_Allocation_From_Qualified_Expression
+                  if (ER.Expr_Kind /= A_Record_Aggregate and then ER.Expr_Kind /= An_Extension_Aggregate and then ER.Expr_Kind /= A_Positional_Array_Aggregate and then ER.Expr_Kind /= A_Named_Array_Aggregate and then ER.Expr_Kind /= An_Allocation_From_Subtype and then ER.Expr_Kind /= An_Allocation_From_Qualified_Expression)
                     and then A95_Sem.Exprs.Eval_Static (S, E).Kind /= A95_Univ.SV_None
                   then
                      return;
@@ -4168,18 +4205,18 @@ package body A95_Sem is
 
                      when An_Identifier | A_Selected_Component =>
                         declare
-                           D : constant Node_Id :=
-                             (if Node_Valid (ER.Sem_Decl) then ER.Sem_Decl
-                              elsif Node_Valid (ER.Sem_Def) then Decl_Of_Def_Name (ER.Sem_Def)
-                              else Nil_Node_Id);
+                           D : Node_Id := Nil_Node_Id;
                         begin
+                           if Node_Valid (ER.Sem_Decl) then
+                              D := ER.Sem_Decl;
+                           elsif Node_Valid (ER.Sem_Def) then
+                              D := Decl_Of_Def_Name (ER.Sem_Def);
+                           end if;
                            if Node_Valid (D) then
                               declare
                                  DR2 : constant Node_Rec := Get_Node (D);
                               begin
-                                 if DR2.Decl_Kind in
-                                   A_Function_Declaration | A_Function_Body_Declaration
-                                   | A_Function_Renaming_Declaration | A_Formal_Function_Declaration
+                                 if (DR2.Decl_Kind = A_Function_Declaration or else DR2.Decl_Kind = A_Function_Body_Declaration or else DR2.Decl_Kind = A_Function_Renaming_Declaration or else DR2.Decl_Kind = A_Formal_Function_Declaration)
                                  then
                                     if not DR2.Is_Predefined then
                                        Sem_Error
@@ -4187,10 +4224,7 @@ package body A95_Sem is
                                           "non-static function call is not allowed in preelaborated unit (RM 10.2.1(7))");
                                        return;
                                     end if;
-                                 elsif DR2.Decl_Kind in
-                                   A_Variable_Declaration | A_Constant_Declaration
-                                   | A_Deferred_Constant_Declaration | A_Formal_Object_Declaration
-                                   | An_Object_Renaming_Declaration | A_Parameter_Specification
+                                 elsif (DR2.Decl_Kind = A_Variable_Declaration or else DR2.Decl_Kind = A_Constant_Declaration or else DR2.Decl_Kind = A_Deferred_Constant_Declaration or else DR2.Decl_Kind = A_Formal_Object_Declaration or else DR2.Decl_Kind = An_Object_Renaming_Declaration or else DR2.Decl_Kind = A_Parameter_Specification)
                                  then
                                     if not In_Attr_P then
                                        Sem_Error
@@ -4251,8 +4285,7 @@ package body A95_Sem is
                   end if;
                   FT := A95_Sem.Types.Full_Type_Decl (T);
                   if Node_Valid (FT)
-                    and then Get_Node (FT).Decl_Kind in
-                      A_Task_Type_Declaration | A_Single_Task_Declaration
+                    and then (Get_Node (FT).Decl_Kind = A_Task_Type_Declaration or else Get_Node (FT).Decl_Kind = A_Single_Task_Declaration)
                   then
                      Sem_Error
                        (S, Err_N,
@@ -4299,14 +4332,13 @@ package body A95_Sem is
                                  end if;
                               end if;
                               declare
-                                 Rec_Def : constant Node_Id :=
-                                   (if DFR.Type_Kind = A_Derived_Record_Extension_Definition
-                                    then DFR.C2
-                                    elsif DFR.Type_Kind in
-                                      A_Record_Type_Definition | A_Tagged_Record_Type_Definition
-                                    then DFR.C1
-                                    else Nil_Node_Id);
+                                 Rec_Def : Node_Id := Nil_Node_Id;
                               begin
+                                 if DFR.Type_Kind = A_Derived_Record_Extension_Definition then
+                                    Rec_Def := DFR.C2;
+                                 elsif (DFR.Type_Kind = A_Record_Type_Definition or else DFR.Type_Kind = A_Tagged_Record_Type_Definition) then
+                                    Rec_Def := DFR.C1;
+                                 end if;
                                  if Node_Valid (Rec_Def) then
                                     for CI in 1 .. List_Length (Get_Node (Rec_Def).L1) loop
                                        declare
@@ -4576,23 +4608,27 @@ package body A95_Sem is
                DR : constant Node_Rec := Get_Node (Decl);
             begin
                if Unit_Is_Pure then
-                  for Sup_U of URec.Supporters loop
-                     if Unit_Valid (Sup_U)
-                       and then Sup_U /= S.Std.Std_Unit
-                       and then Sup_U /= U
-                       and then Sup_U /= URec.Corresp_Decl
-                     then
-                        if not Get_Unit (Sup_U).Is_Pure
-                          and then To_Lower (To_String (Get_Unit (Sup_U).Full_Name)) /= "system"
+                  for SI in Unit_Vecs.First_Index (URec.Supporters) .. Unit_Vecs.Last_Index (URec.Supporters) loop
+                     declare
+                        Sup_U : constant Unit_Id := Unit_Vecs.Element (URec.Supporters, SI);
+                     begin
+                        if Unit_Valid (Sup_U)
+                          and then Sup_U /= S.Std.Std_Unit
+                          and then Sup_U /= U
+                          and then Sup_U /= URec.Corresp_Decl
                         then
-                           Sem_Error
-                             (S, Decl,
-                              "pure unit '" & Full_Str
-                              & "' cannot depend on non-pure unit '"
-                              & To_String (Get_Unit (Sup_U).Full_Name)
-                              & "' (RM 10.2.1(17))");
+                           if not Get_Unit (Sup_U).Is_Pure
+                             and then To_Lower (To_String (Get_Unit (Sup_U).Full_Name)) /= "system"
+                           then
+                              Sem_Error
+                                (S, Decl,
+                                 "pure unit '" & Full_Str
+                                 & "' cannot depend on non-pure unit '"
+                                 & To_String (Get_Unit (Sup_U).Full_Name)
+                                 & "' (RM 10.2.1(17))");
+                           end if;
                         end if;
-                     end if;
+                     end;
                   end loop;
 
                   case DR.Decl_Kind is
@@ -4615,23 +4651,27 @@ package body A95_Sem is
                   end case;
 
                elsif Unit_Is_Preelab then
-                  for Sup_U of URec.Supporters loop
-                     if Unit_Valid (Sup_U)
-                       and then Sup_U /= S.Std.Std_Unit
-                       and then Sup_U /= U
-                       and then Sup_U /= URec.Corresp_Decl
-                     then
-                        if not (Get_Unit (Sup_U).Is_Pure
-                                or else Get_Unit (Sup_U).Is_Preelaborate)
+                  for SI in Unit_Vecs.First_Index (URec.Supporters) .. Unit_Vecs.Last_Index (URec.Supporters) loop
+                     declare
+                        Sup_U : constant Unit_Id := Unit_Vecs.Element (URec.Supporters, SI);
+                     begin
+                        if Unit_Valid (Sup_U)
+                          and then Sup_U /= S.Std.Std_Unit
+                          and then Sup_U /= U
+                          and then Sup_U /= URec.Corresp_Decl
                         then
-                           Sem_Error
-                             (S, Decl,
-                              "preelaborated unit '" & Full_Str
-                              & "' cannot depend on non-preelaborable unit '"
-                              & To_String (Get_Unit (Sup_U).Full_Name)
-                              & "' (RM 10.2.1(11))");
+                           if not (Get_Unit (Sup_U).Is_Pure
+                                   or else Get_Unit (Sup_U).Is_Preelaborate)
+                           then
+                              Sem_Error
+                                (S, Decl,
+                                 "preelaborated unit '" & Full_Str
+                                 & "' cannot depend on non-preelaborable unit '"
+                                 & To_String (Get_Unit (Sup_U).Full_Name)
+                                 & "' (RM 10.2.1(11))");
+                           end if;
                         end if;
-                     end if;
+                     end;
                   end loop;
                end if;
 
@@ -4660,7 +4700,7 @@ package body A95_Sem is
          end;
 
          -- 7. Record completion and cache well-known runtime handles
-         S.Analyzed_Units.Include (Decl);
+         Node_Sets.Include (S.Analyzed_Units, Decl);
          Cache_Well_Known_Std_Handles (S, U);
 
          Restore_State;
@@ -4668,26 +4708,26 @@ package body A95_Sem is
          -- 8. RM 10.1.3, 12.3: If this unit contained a generic body stub (`is separate;`)
          --    and deferred instantiations are waiting for its subunit, load the subunit now
          --    that this unit is no longer in S.Loading_Units (e.g. ca2009c).
-         if not S.Pending_Insts.Is_Empty then
+         if not Node_Vecs.Is_Empty (S.Pending_Insts) then
             declare
                Idx : Positive := 1;
             begin
-               while Idx <= Natural (S.Pending_Insts.Length) loop
+               while Idx <= Natural (Node_Vecs.Length (S.Pending_Insts)) loop
                   declare
-                     Inst : constant Node_Id := S.Pending_Insts.Element (Idx);
+                     Inst : constant Node_Id := Node_Vecs.Element (S.Pending_Insts, Idx);
                   begin
                      if Node_Valid (Inst) then
                         declare
                            IR       : constant Node_Rec := Get_Node (Inst);
-                           Gen_Spec : constant Node_Id  :=
-                             (if not Node_Valid (IR.Sem_Body) and then Node_Valid (IR.Sem_Decl)
-                              then Get_Node (IR.Sem_Decl).Sem_Inst_From
-                              else Nil_Node_Id);
+                           Gen_Spec : Node_Id := Nil_Node_Id;
                            Gen_Body : Node_Id := Nil_Node_Id;
                         begin
+                           if not Node_Valid (IR.Sem_Body) and then Node_Valid (IR.Sem_Decl) then
+                              Gen_Spec := Get_Node (IR.Sem_Decl).Sem_Inst_From;
+                           end if;
                            if Node_Valid (Gen_Spec) then
-                              if S.Generic_Bodies.Contains (Gen_Spec) then
-                                 Gen_Body := S.Generic_Bodies.Element (Gen_Spec);
+                              if Node_Node_Maps.Contains (S.Generic_Bodies, Gen_Spec) then
+                                 Gen_Body := Node_Node_Maps.Element (S.Generic_Bodies, Gen_Spec);
                               elsif Node_Valid (Get_Node (Gen_Spec).Sem_Body) then
                                  Gen_Body := Get_Node (Gen_Spec).Sem_Body;
                               end if;
@@ -4734,10 +4774,10 @@ package body A95_Sem is
    -- =========================================================================
 
    procedure Check_Elaboration_Cycles
-     (S     : in out Sem_Context;
+     (S     : Sem_Context;
       Units : Unit_Vecs.Vector)
    is
-      package Pos_Vecs is new Ada.Containers.Vectors (Positive, Positive);
+      package Pos_Vecs is new A95_Containers.Vectors (Positive, Positive);
 
       All_Ctx_Units : constant Unit_Vecs.Vector := Context_Units (S.Ctx);
       Lib_Units     : Unit_Vecs.Vector;
@@ -4748,8 +4788,8 @@ package body A95_Sem is
          if not Unit_Valid (Target) then
             return 0;
          end if;
-         for I in Lib_Units.First_Index .. Lib_Units.Last_Index loop
-            if Lib_Units.Element (I) = Target then
+         for I in Unit_Vecs.First_Index (Lib_Units) .. Unit_Vecs.Last_Index (Lib_Units) loop
+            if Unit_Vecs.Element (Lib_Units, I) = Target then
                return I;
             end if;
          end loop;
@@ -4758,9 +4798,9 @@ package body A95_Sem is
 
       function Find_Lib_Idx (Low_Name : String; Want_Body : Boolean) return Natural is
       begin
-         for I in Lib_Units.First_Index .. Lib_Units.Last_Index loop
+         for I in Unit_Vecs.First_Index (Lib_Units) .. Unit_Vecs.Last_Index (Lib_Units) loop
             declare
-               UR   : constant Unit_Rec := Get_Unit (Lib_Units.Element (I));
+               UR   : constant Unit_Rec := Get_Unit (Unit_Vecs.Element (Lib_Units, I));
                Is_B : constant Boolean  := UR.Kind in A_Library_Unit_Body;
             begin
                if Is_B = Want_Body
@@ -4775,8 +4815,8 @@ package body A95_Sem is
 
       function Is_In_Units (U : Unit_Id) return Boolean is
       begin
-         for Item of Units loop
-            if Item = U then
+         for UI in Unit_Vecs.First_Index (Units) .. Unit_Vecs.Last_Index (Units) loop
+            if Unit_Vecs.Element (Units, UI) = U then
                return True;
             end if;
          end loop;
@@ -4785,7 +4825,10 @@ package body A95_Sem is
    begin
       -- 1. Propagate subunit Supporters, Elab_Units, and Elab_All_Units onto
       --    their root library unit body (RM 10.2(9)).
-      for U of All_Ctx_Units loop
+      for UI in Unit_Vecs.First_Index (All_Ctx_Units) .. Unit_Vecs.Last_Index (All_Ctx_Units) loop
+         declare
+            U : constant Unit_Id := Unit_Vecs.Element (All_Ctx_Units, UI);
+         begin
          if Unit_Valid (U) and then Get_Unit (U).Kind in A_Subunit then
             declare
                Sub_Rec : constant Unit_Rec := Get_Unit (U);
@@ -4806,71 +4849,79 @@ package body A95_Sem is
                   declare
                      Root_Rec : Unit_Rec := Get_Unit (Root_U);
                   begin
-                     for E of Sub_Rec.Elab_Units loop
-                        if not Root_Rec.Elab_Units.Contains (E) then
-                           Root_Rec.Elab_Units.Append (E);
-                        end if;
+                     for EI in Str_Vecs.First_Index (Sub_Rec.Elab_Units) .. Str_Vecs.Last_Index (Sub_Rec.Elab_Units) loop
+                        declare
+                           E : constant Unbounded_String := Str_Vecs.Element (Sub_Rec.Elab_Units, EI);
+                        begin
+                           Str_Vecs.Append_Unique (Root_Rec.Elab_Units, E);
+                        end;
                      end loop;
-                     for E of Sub_Rec.Elab_All_Units loop
-                        if not Root_Rec.Elab_All_Units.Contains (E) then
-                           Root_Rec.Elab_All_Units.Append (E);
-                        end if;
+                     for EI in Str_Vecs.First_Index (Sub_Rec.Elab_All_Units) .. Str_Vecs.Last_Index (Sub_Rec.Elab_All_Units) loop
+                        declare
+                           E : constant Unbounded_String := Str_Vecs.Element (Sub_Rec.Elab_All_Units, EI);
+                        begin
+                           Str_Vecs.Append_Unique (Root_Rec.Elab_All_Units, E);
+                        end;
                      end loop;
                      Set_Unit (Root_U, Root_Rec);
 
-                     for Sup of Sub_Rec.Supporters loop
-                        if Unit_Valid (Sup)
-                          and then Get_Unit (Sup).Kind not in A_Subunit
-                          and then Sup /= Root_U
-                          and then Sup /= Root_Rec.Corresp_Decl
-                        then
-                           Add_Unit_Supporter (Root_U, Sup);
-                        end if;
+                     for SI in Unit_Vecs.First_Index (Sub_Rec.Supporters) .. Unit_Vecs.Last_Index (Sub_Rec.Supporters) loop
+                        declare
+                           Sup : constant Unit_Id := Unit_Vecs.Element (Sub_Rec.Supporters, SI);
+                        begin
+                           if Unit_Valid (Sup)
+                             and then Get_Unit (Sup).Kind not in A_Subunit
+                             and then Sup /= Root_U
+                             and then Sup /= Root_Rec.Corresp_Decl
+                           then
+                              Add_Unit_Supporter (Root_U, Sup);
+                           end if;
+                        end;
                      end loop;
                   end;
                end if;
             end;
          end if;
+         end;
       end loop;
 
       -- 2. Collect all non-subunit, non-Standard library units in S.Ctx
-      for U of All_Ctx_Units loop
+      for UI in Unit_Vecs.First_Index (All_Ctx_Units) .. Unit_Vecs.Last_Index (All_Ctx_Units) loop
+         declare
+            U : constant Unit_Id := Unit_Vecs.Element (All_Ctx_Units, UI);
+         begin
          if Unit_Valid (U) and then U /= S.Std.Std_Unit then
             declare
                K : constant Unit_Kinds := Get_Unit (U).Kind;
             begin
-               if K not in Not_A_Unit
-                         | A_Nonexistent_Declaration
-                         | A_Nonexistent_Body
-                         | An_Unknown_Unit
-                         | A_Configuration_Compilation
-                         | A_Subunit
+               if (K /= Not_A_Unit and then K /= A_Nonexistent_Declaration and then K /= A_Nonexistent_Body and then K /= An_Unknown_Unit and then K /= A_Configuration_Compilation and then K not in A_Subunit)
                then
-                  Lib_Units.Append (U);
+                  Unit_Vecs.Append (Lib_Units, U);
                end if;
             end;
          end if;
+         end;
       end loop;
 
-      if Lib_Units.Is_Empty then
+      if Unit_Vecs.Is_Empty (Lib_Units) then
          return;
       end if;
 
       -- 3. Build elaboration dependency graph and detect cycles via 3-color DFS
       declare
-         N     : constant Positive := Natural (Lib_Units.Length);
+         N     : constant Positive := Natural (Unit_Vecs.Length (Lib_Units));
          Adj   : array (1 .. N) of Pos_Vecs.Vector;
          Color : array (1 .. N) of Natural := (others => 0); -- 0=unvisited, 1=visiting, 2=done
          Found_Cycle : Boolean := False;
 
          procedure Add_Edge (From_Idx, To_Idx : Positive) is
          begin
-            for Existing of Adj (From_Idx) loop
-               if Existing = To_Idx then
+            for EI in Pos_Vecs.First_Index (Adj (From_Idx)) .. Pos_Vecs.Last_Index (Adj (From_Idx)) loop
+               if Pos_Vecs.Element (Adj (From_Idx), EI) = To_Idx then
                   return;
                end if;
             end loop;
-            Adj (From_Idx).Append (To_Idx);
+            Pos_Vecs.Append (Adj (From_Idx), To_Idx);
          end Add_Edge;
 
          procedure Add_Elab_All_Edges (From_Idx : Positive; Low_Target : String) is
@@ -4882,17 +4933,17 @@ package body A95_Sem is
             begin
                if Idx >= 1 and then Idx <= N and then not Visited (Idx) then
                   Visited (Idx) := True;
-                  Queue.Append (Idx);
+                  Pos_Vecs.Append (Queue, Idx);
                end if;
             end Enqueue;
          begin
             Enqueue (Find_Lib_Idx (Low_Target, Want_Body => False));
             Enqueue (Find_Lib_Idx (Low_Target, Want_Body => True));
 
-            while Head <= Natural (Queue.Length) loop
+            while Head <= Natural (Pos_Vecs.Length (Queue)) loop
                declare
-                  Cur_Idx : constant Positive := Queue.Element (Head);
-                  Cur_UR  : constant Unit_Rec := Get_Unit (Lib_Units.Element (Cur_Idx));
+                  Cur_Idx : constant Positive := Pos_Vecs.Element (Queue, Head);
+                  Cur_UR  : constant Unit_Rec := Get_Unit (Unit_Vecs.Element (Lib_Units, Cur_Idx));
                begin
                   Add_Edge (From_Idx, Cur_Idx);
                   if Unit_Valid (Cur_UR.Corresp_Decl) then
@@ -4901,8 +4952,8 @@ package body A95_Sem is
                   if Unit_Valid (Cur_UR.Corresp_Body) then
                      Enqueue (Find_Unit_Idx (Cur_UR.Corresp_Body));
                   end if;
-                  for Sup of Cur_UR.Supporters loop
-                     Enqueue (Find_Unit_Idx (Sup));
+                  for SI in Unit_Vecs.First_Index (Cur_UR.Supporters) .. Unit_Vecs.Last_Index (Cur_UR.Supporters) loop
+                     Enqueue (Find_Unit_Idx (Unit_Vecs.Element (Cur_UR.Supporters, SI)));
                   end loop;
                end;
                Head := Head + 1;
@@ -4915,10 +4966,13 @@ package body A95_Sem is
                return;
             end if;
             Color (U_Idx) := 1;
-            for V_Idx of Adj (U_Idx) loop
+            for AI in Pos_Vecs.First_Index (Adj (U_Idx)) .. Pos_Vecs.Last_Index (Adj (U_Idx)) loop
+               declare
+                  V_Idx : constant Positive := Pos_Vecs.Element (Adj (U_Idx), AI);
+               begin
                if Color (V_Idx) = 1 then
                   declare
-                     Err_U  : constant Unit_Id  := Lib_Units.Element (U_Idx);
+                     Err_U  : constant Unit_Id  := Unit_Vecs.Element (Lib_Units, U_Idx);
                      Err_UR : constant Unit_Rec := Get_Unit (Err_U);
                   begin
                      S.Cur_File := Err_UR.Source_File;
@@ -4934,13 +4988,14 @@ package body A95_Sem is
                   DFS (V_Idx);
                   exit when Found_Cycle;
                end if;
+               end;
             end loop;
             Color (U_Idx) := 2;
          end DFS;
       begin
          for I in 1 .. N loop
             declare
-               U  : constant Unit_Id  := Lib_Units.Element (I);
+               U  : constant Unit_Id  := Unit_Vecs.Element (Lib_Units, I);
                UR : constant Unit_Rec := Get_Unit (U);
             begin
                -- Body depends on its corresponding spec
@@ -4958,7 +5013,10 @@ package body A95_Sem is
                end if;
 
                -- Semantic supporters (with clauses & parent units)
-               for Sup of UR.Supporters loop
+               for SI in Unit_Vecs.First_Index (UR.Supporters) .. Unit_Vecs.Last_Index (UR.Supporters) loop
+                  declare
+                     Sup : constant Unit_Id := Unit_Vecs.Element (UR.Supporters, SI);
+                  begin
                   if Unit_Valid (Sup) and then Sup /= U then
                      declare
                         Sup_Idx : constant Natural := Find_Unit_Idx (Sup);
@@ -4980,11 +5038,13 @@ package body A95_Sem is
                         end if;
                      end;
                   end if;
+                  end;
                end loop;
 
                -- pragma Elaborate targets (RM 10.2.1(20))
-               for T_Low of UR.Elab_Units loop
+               for EI in Str_Vecs.First_Index (UR.Elab_Units) .. Str_Vecs.Last_Index (UR.Elab_Units) loop
                   declare
+                     T_Low : constant Unbounded_String := Str_Vecs.Element (UR.Elab_Units, EI);
                      Low_S : constant String  := To_String (T_Low);
                      S_Idx : constant Natural := Find_Lib_Idx (Low_S, Want_Body => False);
                      B_Idx : constant Natural := Find_Lib_Idx (Low_S, Want_Body => True);
@@ -5001,15 +5061,15 @@ package body A95_Sem is
                end loop;
 
                -- pragma Elaborate_All targets (RM 10.2.1(23))
-               for T_Low of UR.Elab_All_Units loop
-                  Add_Elab_All_Edges (I, To_String (T_Low));
+               for EI in Str_Vecs.First_Index (UR.Elab_All_Units) .. Str_Vecs.Last_Index (UR.Elab_All_Units) loop
+                  Add_Elab_All_Edges (I, To_String (Str_Vecs.Element (UR.Elab_All_Units, EI)));
                end loop;
             end;
          end loop;
 
          -- Prefer starting DFS from user-supplied Units so diagnostics attach cleanly
          for I in 1 .. N loop
-            if Color (I) = 0 and then Is_In_Units (Lib_Units.Element (I)) then
+            if Color (I) = 0 and then Is_In_Units (Unit_Vecs.Element (Lib_Units, I)) then
                DFS (I);
                exit when Found_Cycle;
             end if;
@@ -5027,33 +5087,45 @@ package body A95_Sem is
       S.Cur_File := Saved_File;
    end Check_Elaboration_Cycles;
 
-   procedure Analyze_Units (S : in out Sem_Context; Units : Unit_Vecs.Vector) is
+   procedure Analyze_Units (S : Sem_Context; Units : Unit_Vecs.Vector) is
    begin
       -- Pass 1: Specifications, generics, renamings, instantiations, configurations
-      for U of Units loop
-         if Unit_Valid (U) then
-            declare
-               K : constant Unit_Kinds := Get_Unit (U).Kind;
-            begin
-               if K not in A_Library_Unit_Body | A_Subunit then
-                  Analyze_Unit (S, U);
-               end if;
-            end;
-         end if;
+      for UI in Unit_Vecs.First_Index (Units) .. Unit_Vecs.Last_Index (Units) loop
+         declare
+            U : constant Unit_Id := Unit_Vecs.Element (Units, UI);
+         begin
+            if Unit_Valid (U) then
+               declare
+                  K : constant Unit_Kinds := Get_Unit (U).Kind;
+               begin
+                  if K not in A_Library_Unit_Body and then K not in A_Subunit then
+                     Analyze_Unit (S, U);
+                  end if;
+               end;
+            end if;
+         end;
       end loop;
 
       -- Pass 2: Library unit bodies
-      for U of Units loop
-         if Unit_Valid (U) and then Get_Unit (U).Kind in A_Library_Unit_Body then
-            Analyze_Unit (S, U);
-         end if;
+      for UI in Unit_Vecs.First_Index (Units) .. Unit_Vecs.Last_Index (Units) loop
+         declare
+            U : constant Unit_Id := Unit_Vecs.Element (Units, UI);
+         begin
+            if Unit_Valid (U) and then Get_Unit (U).Kind in A_Library_Unit_Body then
+               Analyze_Unit (S, U);
+            end if;
+         end;
       end loop;
 
       -- Pass 3: Subunits
-      for U of Units loop
-         if Unit_Valid (U) and then Get_Unit (U).Kind in A_Subunit then
-            Analyze_Unit (S, U);
-         end if;
+      for UI in Unit_Vecs.First_Index (Units) .. Unit_Vecs.Last_Index (Units) loop
+         declare
+            U : constant Unit_Id := Unit_Vecs.Element (Units, UI);
+         begin
+            if Unit_Valid (U) and then Get_Unit (U).Kind in A_Subunit then
+               Analyze_Unit (S, U);
+            end if;
+         end;
       end loop;
 
       -- Pass 4: Elaboration circularity check (RM 10.2(9, 17))

@@ -117,7 +117,7 @@ package body Asis.Elements is
             if Node_Valid (Item)
               and then Get_Node (Item).Elem_Kind = A_Pragma
             then
-               Vec.Append (Item);
+               Node_Vecs.Append (Vec, Item);
             end if;
          end;
       end loop;
@@ -128,7 +128,7 @@ package body Asis.Elements is
       U   : Unit_Id;
       Vec : Node_Vecs.Vector) return Element_List
    is
-      Len : constant Natural := Natural (Vec.Length);
+      Len : constant Natural := Natural (Node_Vecs.Length (Vec));
    begin
       if Len = 0 then
          return Nil_Element_List;
@@ -138,7 +138,7 @@ package body Asis.Elements is
          Res : Element_List (1 .. List_Index (Len));
       begin
          for I in 1 .. Len loop
-            Res (List_Index (I)) := Make_Elem (Ctx, U, Vec.Element (I));
+            Res (List_Index (I)) := Make_Elem (Ctx, U, Node_Vecs.Element (Vec, I));
          end loop;
          return Res;
       end;
@@ -148,17 +148,7 @@ package body Asis.Elements is
    begin
       case Rec.Elem_Kind is
          when A_Declaration =>
-            return Rec.Decl_Kind in
-              A_Private_Type_Declaration
-              | A_Private_Extension_Declaration
-              | A_Variable_Declaration
-              | A_Constant_Declaration
-              | A_Deferred_Constant_Declaration
-              | A_Discriminant_Specification
-              | A_Loop_Parameter_Specification
-              | A_Procedure_Declaration
-              | A_Function_Declaration
-              | A_Parameter_Specification;
+            return (Rec.Decl_Kind = A_Private_Type_Declaration or else Rec.Decl_Kind = A_Private_Extension_Declaration or else Rec.Decl_Kind = A_Variable_Declaration or else Rec.Decl_Kind = A_Constant_Declaration or else Rec.Decl_Kind = A_Deferred_Constant_Declaration or else Rec.Decl_Kind = A_Discriminant_Specification or else Rec.Decl_Kind = A_Loop_Parameter_Specification or else Rec.Decl_Kind = A_Procedure_Declaration or else Rec.Decl_Kind = A_Function_Declaration or else Rec.Decl_Kind = A_Parameter_Specification);
 
          when A_Definition =>
             case Rec.Def_Kind is
@@ -169,17 +159,10 @@ package body Asis.Elements is
                   return True;
 
                when A_Type_Definition =>
-                  return Rec.Type_Kind in
-                    A_Derived_Type_Definition
-                    | A_Derived_Record_Extension_Definition
-                    | A_Record_Type_Definition
-                    | A_Tagged_Record_Type_Definition;
+                  return (Rec.Type_Kind = A_Derived_Type_Definition or else Rec.Type_Kind = A_Derived_Record_Extension_Definition or else Rec.Type_Kind = A_Record_Type_Definition or else Rec.Type_Kind = A_Tagged_Record_Type_Definition);
 
                when A_Formal_Type_Definition =>
-                  return Rec.Formal_Type_Kind in
-                    A_Formal_Private_Type_Definition
-                    | A_Formal_Tagged_Private_Type_Definition
-                    | A_Formal_Derived_Type_Definition;
+                  return (Rec.Formal_Type_Kind = A_Formal_Private_Type_Definition or else Rec.Formal_Type_Kind = A_Formal_Tagged_Private_Type_Definition or else Rec.Formal_Type_Kind = A_Formal_Derived_Type_Definition);
 
                when others =>
                   return False;
@@ -192,14 +175,7 @@ package body Asis.Elements is
 
    function Is_Zero_Arg_Unit_Pragma (K : Pragma_Kinds) return Boolean is
    begin
-      return K in
-        A_Pure_Pragma
-        | A_Preelaborate_Pragma
-        | An_Elaborate_Body_Pragma
-        | A_Shared_Passive_Pragma
-        | A_Remote_Types_Pragma
-        | A_Remote_Call_Interface_Pragma
-        | An_All_Calls_Remote_Pragma;
+      return (K = A_Pure_Pragma or else K = A_Preelaborate_Pragma or else K = An_Elaborate_Body_Pragma or else K = A_Shared_Passive_Pragma or else K = A_Remote_Types_Pragma or else K = A_Remote_Call_Interface_Pragma or else K = An_All_Calls_Remote_Pragma);
    end Is_Zero_Arg_Unit_Pragma;
 
    function Decl_Has_Name (Decl_Rec : Node_Rec; Target : Node_Id) return Boolean
@@ -219,31 +195,35 @@ package body Asis.Elements is
       Name_Val : Name_Id) return Boolean
    is
       Len : constant Natural := List_Length (Decl_Rec.L1);
-      Key : constant String :=
-        (if Name_Val /= Nil_Name_Id then To_Lower (Name_Text (Name_Val))
-         else "");
    begin
-      if Key'Length = 0 then
+      if Name_Val = Nil_Name_Id then
          return False;
       end if;
-      for I in 1 .. Len loop
-         declare
-            DN : constant Node_Id := List_Item (Decl_Rec.L1, I);
-         begin
-            if Node_Valid (DN) then
-               declare
-                  DRec : constant Node_Rec := Get_Node (DN);
-               begin
-                  if DRec.Name /= Nil_Name_Id
-                    and then To_Lower (Name_Text (DRec.Name)) = Key
-                  then
-                     return True;
-                  end if;
-               end;
-            end if;
-         end;
-      end loop;
-      return False;
+      declare
+         Key : constant String := To_Lower (Name_Text (Name_Val));
+      begin
+         if Key'Length = 0 then
+            return False;
+         end if;
+         for I in 1 .. Len loop
+            declare
+               DN : constant Node_Id := List_Item (Decl_Rec.L1, I);
+            begin
+               if Node_Valid (DN) then
+                  declare
+                     DRec : constant Node_Rec := Get_Node (DN);
+                  begin
+                     if DRec.Name /= Nil_Name_Id
+                       and then To_Lower (Name_Text (DRec.Name)) = Key
+                     then
+                        return True;
+                     end if;
+                  end;
+               end if;
+            end;
+         end loop;
+         return False;
+      end;
    end Decl_Matches_Ident_Name;
 
    function Pragma_Applies_To_Decl
@@ -291,19 +271,6 @@ package body Asis.Elements is
       return False;
    end Pragma_Applies_To_Decl;
 
-   procedure Append_Unique
-     (Vec  : in out Node_Vecs.Vector;
-      Item : Node_Id)
-   is
-   begin
-      for E of Vec loop
-         if E = Item then
-            return;
-         end if;
-      end loop;
-      Vec.Append (Item);
-   end Append_Unique;
-
    -- =========================================================================
    -- 13.1 Unit_Declaration
    -- =========================================================================
@@ -324,11 +291,7 @@ package body Asis.Elements is
             Raise_Inappropriate_CU ("Unit_Declaration: Not_A_Unit");
          end if;
 
-         if URec.Kind in
-           A_Nonexistent_Declaration
-           | A_Nonexistent_Body
-           | A_Configuration_Compilation
-           | An_Unknown_Unit
+         if (URec.Kind = A_Nonexistent_Declaration or else URec.Kind = A_Nonexistent_Body or else URec.Kind = A_Configuration_Compilation or else URec.Kind = An_Unknown_Unit)
          then
             return Nil_Element;
          end if;
@@ -395,10 +358,7 @@ package body Asis.Elements is
             Raise_Inappropriate_CU ("Context_Clause_Elements: Not_A_Unit");
          end if;
 
-         if URec.Kind in
-           A_Nonexistent_Declaration
-           | A_Nonexistent_Body
-           | An_Unknown_Unit
+         if (URec.Kind = A_Nonexistent_Declaration or else URec.Kind = A_Nonexistent_Body or else URec.Kind = An_Unknown_Unit)
          then
             return Nil_Element_List;
          end if;
@@ -434,8 +394,11 @@ package body Asis.Elements is
          Nodes : Node_Vecs.Vector;
          UIds  : Unit_Vecs.Vector;
       begin
-         for U of Units loop
-            if Unit_Valid (U) then
+         for UI in 1 .. Natural (Unit_Vecs.Length (Units)) loop
+            declare
+               U : constant Unit_Id := Unit_Vecs.Element (Units, UI);
+            begin
+               if Unit_Valid (U) then
                declare
                   URec : constant Unit_Rec := Get_Unit (U);
                begin
@@ -448,8 +411,8 @@ package body Asis.Elements is
                            if Node_Valid (Item)
                              and then Get_Node (Item).Elem_Kind = A_Pragma
                            then
-                              Nodes.Append (Item);
-                              UIds.Append (U);
+                              Node_Vecs.Append (Nodes, Item);
+                              Unit_Vecs.Append (UIds, U);
                            end if;
                         end;
                      end loop;
@@ -462,27 +425,28 @@ package body Asis.Elements is
                            if Node_Valid (Item)
                              and then Get_Node (Item).Elem_Kind = A_Pragma
                            then
-                              Nodes.Append (Item);
-                              UIds.Append (U);
+                              Node_Vecs.Append (Nodes, Item);
+                              Unit_Vecs.Append (UIds, U);
                            end if;
                         end;
                      end loop;
                   end if;
                end;
-            end if;
+               end if;
+            end;
          end loop;
 
-         if Nodes.Is_Empty then
+         if Node_Vecs.Is_Empty (Nodes) then
             return Nil_Element_List;
          end if;
 
          declare
-            Len : constant Natural := Natural (Nodes.Length);
+            Len : constant Natural := Natural (Node_Vecs.Length (Nodes));
             Res : Pragma_Element_List (1 .. List_Index (Len));
          begin
             for I in 1 .. Len loop
                Res (List_Index (I)) :=
-                 Make_Elem (Ctx, UIds.Element (I), Nodes.Element (I));
+                 Make_Elem (Ctx, Unit_Vecs.Element (UIds, I), Node_Vecs.Element (Nodes, I));
             end loop;
             return Res;
          end;
@@ -510,10 +474,7 @@ package body Asis.Elements is
             Raise_Inappropriate_CU ("Compilation_Pragmas: Not_A_Unit");
          end if;
 
-         if URec.Kind in
-           A_Nonexistent_Declaration
-           | A_Nonexistent_Body
-           | An_Unknown_Unit
+         if (URec.Kind = A_Nonexistent_Declaration or else URec.Kind = A_Nonexistent_Body or else URec.Kind = An_Unknown_Unit)
          then
             return Nil_Element_List;
          end if;
@@ -678,8 +639,7 @@ package body Asis.Elements is
          Rec : constant Node_Rec := Get_Node (N);
       begin
          if Rec.Elem_Kind /= A_Declaration
-           or else Rec.Decl_Kind not in
-             A_Parameter_Specification | A_Formal_Object_Declaration
+           or else (Rec.Decl_Kind /= A_Parameter_Specification and then Rec.Decl_Kind /= A_Formal_Object_Declaration)
          then
             return Not_A_Mode;
          end if;
@@ -702,8 +662,7 @@ package body Asis.Elements is
          Rec : constant Node_Rec := Get_Node (N);
       begin
          if Rec.Elem_Kind /= A_Declaration
-           or else Rec.Decl_Kind not in
-             A_Formal_Procedure_Declaration | A_Formal_Function_Declaration
+           or else (Rec.Decl_Kind /= A_Formal_Procedure_Declaration and then Rec.Decl_Kind /= A_Formal_Function_Declaration)
          then
             return Not_A_Default;
          end if;
@@ -851,8 +810,7 @@ package body Asis.Elements is
          Rec : constant Node_Rec := Get_Node (N);
       begin
          if Rec.Elem_Kind /= A_Definition
-           or else Rec.Def_Kind not in
-             A_Discrete_Subtype_Definition | A_Discrete_Range
+           or else (Rec.Def_Kind /= A_Discrete_Subtype_Definition and then Rec.Def_Kind /= A_Discrete_Range)
          then
             return Not_A_Discrete_Range;
          end if;
@@ -1249,9 +1207,7 @@ package body Asis.Elements is
 
       declare
          Rec : constant Node_Rec := Get_Node (N);
-         U   : constant Unit_Id :=
-           (if Elem_Unit (Element) /= Nil_Unit_Id
-            then Elem_Unit (Element) else Rec.Unit);
+         U   : Unit_Id := Elem_Unit (Element);
          Ctx : constant Context_Id := Elem_Ctx (Element);
          Vec : Node_Vecs.Vector;
 
@@ -1271,9 +1227,9 @@ package body Asis.Elements is
                              and then List_Length (PRec.L1) = 0
                              and then Is_Zero_Arg_Unit_Pragma (PRec.Pragma_Kind)
                            then
-                              Append_Unique (Vec, Item);
+                              Node_Vecs.Append_Unique (Vec, Item);
                            elsif Pragma_Applies_To_Decl (Item, N, Rec) then
-                              Append_Unique (Vec, Item);
+                              Node_Vecs.Append_Unique (Vec, Item);
                            end if;
                         end if;
                      end;
@@ -1282,7 +1238,10 @@ package body Asis.Elements is
             end loop;
          end Scan_Slice;
       begin
-         if Rec.Elem_Kind not in A_Declaration | A_Statement then
+         if U = Nil_Unit_Id then
+            U := Rec.Unit;
+         end if;
+         if (Rec.Elem_Kind /= A_Declaration and then Rec.Elem_Kind /= A_Statement) then
             Raise_Inappropriate_Element
               ("Corresponding_Pragmas: expected Declaration or Statement", Detail => "");
          end if;
@@ -1314,8 +1273,7 @@ package body Asis.Elements is
          end if;
 
          --  Program-unit pragmas inside a package/generic package spec
-         if Rec.Decl_Kind in
-           A_Package_Declaration | A_Generic_Package_Declaration
+         if (Rec.Decl_Kind = A_Package_Declaration or else Rec.Decl_Kind = A_Generic_Package_Declaration)
          then
             Scan_Slice (Rec.L2, Allow_Zero_Arg => True);
          end if;
@@ -1427,8 +1385,7 @@ package body Asis.Elements is
                     (Buf,
                      To_Wide
                        ("/" & Constraint_Kinds'Image (Rec.Constraint_Kind)));
-               elsif Rec.Def_Kind in
-                 A_Discrete_Subtype_Definition | A_Discrete_Range
+               elsif (Rec.Def_Kind = A_Discrete_Subtype_Definition or else Rec.Def_Kind = A_Discrete_Range)
                then
                   Append
                     (Buf,

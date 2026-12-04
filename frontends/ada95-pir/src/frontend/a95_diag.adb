@@ -27,7 +27,7 @@ package body A95_Diag is
          Severity => Sev,
          Msg      => To_Unbounded_String (Msg));
    begin
-      Bag.Items.Append (D);
+      Diag_Vecs.Append (Bag.Items, D);
       case Sev is
          when Diag_Error =>
             Bag.Error_Count := Bag.Error_Count + 1;
@@ -75,30 +75,39 @@ package body A95_Diag is
 
    procedure Clear (Bag : in out Diag_Bag) is
    begin
-      Bag.Items.Clear;
+      Diag_Vecs.Clear (Bag.Items);
       Bag.Error_Count := 0;
       Bag.Warning_Count := 0;
    end Clear;
 
    procedure Print_All (Bag : Diag_Bag) is
    begin
-      for D of Bag.Items loop
+      for I in 1 .. Natural (Diag_Vecs.Length (Bag.Items)) loop
          declare
+            D        : constant Diagnostic := Diag_Vecs.Element (Bag.Items, I);
             File_Str : constant String := To_String (D.File);
-            File_Out : constant String :=
-              (if File_Str'Length > 0 then File_Str else "<input>");
-            Sev_Str  : constant String :=
-              (case D.Severity is
-                  when Diag_Error   => "error",
-                  when Diag_Warning => "warning",
-                  when Diag_Note    => "note");
+            File_Out : Unbounded_String;
+            Sev_Out  : Unbounded_String;
             Line_Str : constant String := Nat_Image (D.Span.First_Line);
             Col_Str  : constant String := Nat_Image (D.Span.First_Col);
          begin
+            if File_Str'Length > 0 then
+               File_Out := To_Unbounded_String (File_Str);
+            else
+               File_Out := To_Unbounded_String ("<input>");
+            end if;
+            case D.Severity is
+               when Diag_Error =>
+                  Sev_Out := To_Unbounded_String ("error");
+               when Diag_Warning =>
+                  Sev_Out := To_Unbounded_String ("warning");
+               when Diag_Note =>
+                  Sev_Out := To_Unbounded_String ("note");
+            end case;
             Ada.Text_IO.Put_Line
               (Ada.Text_IO.Standard_Error,
-               File_Out & ":" & Line_Str & ":" & Col_Str & ": " &
-               Sev_Str & ": " & To_String (D.Msg));
+               To_String (File_Out) & ":" & Line_Str & ":" & Col_Str & ": " &
+               To_String (Sev_Out) & ": " & To_String (D.Msg));
          end;
       end loop;
    end Print_All;

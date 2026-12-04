@@ -17,9 +17,6 @@ package body Asis.Declarations is
    -- Internal Helpers
    -- =========================================================================
 
-   procedure Raise_Inappropriate_Context (Query_Name : Wide_String)
-     with No_Return;
-
    procedure Raise_Inappropriate_Context (Query_Name : Wide_String) is
    begin
       Asis.Implementation.Set_Status
@@ -89,74 +86,87 @@ package body Asis.Declarations is
       return Make_Elem (N);
    end Node_In_Context;
 
-   function Eval_Simple_Int (Expr : Node_Id; Ok : out Boolean) return Integer is
+   procedure Eval_Simple_Int
+     (Expr : Node_Id;
+      Val  : out Integer;
+      Ok   : out Boolean)
+   is
       Rec : Node_Rec;
    begin
-      Ok := False;
+      Val := 0;
+      Ok  := False;
       if not Node_Valid (Expr) then
-         return 0;
+         return;
       end if;
       Rec := Get_Node (Expr);
       if Rec.Elem_Kind /= An_Expression then
-         return 0;
+         return;
       end if;
       if Rec.Expr_Kind = An_Integer_Literal then
          declare
-            Img : constant String := Name_Text (Rec.Name);
+            Img   : constant String := Name_Text (Rec.Name);
             Clean : String (1 .. Img'Length);
             Last  : Natural := 0;
          begin
-            for C of Img loop
-               if C /= '_' then
+            for I in Img'Range loop
+               if Img (I) /= '_' then
                   Last := Last + 1;
-                  Clean (Last) := C;
+                  Clean (Last) := Img (I);
                end if;
             end loop;
             if Last > 0 then
-               Ok := True;
-               return Integer'Value (Clean (1 .. Last));
+               Val := Integer'Value (Clean (1 .. Last));
+               Ok  := True;
+               return;
             end if;
          exception
             when others =>
-               Ok := False;
-               return 0;
+               Val := 0;
+               Ok  := False;
+               return;
          end;
       elsif Rec.Expr_Kind = A_Parenthesized_Expression then
-         return Eval_Simple_Int (Rec.C1, Ok);
+         Eval_Simple_Int (Rec.C1, Val, Ok);
+         return;
       elsif Rec.Expr_Kind = A_Function_Call
         and then List_Length (Rec.L1) = 1
         and then Node_Valid (Rec.C1)
       then
          declare
-            Op_Rec : constant Node_Rec := Get_Node (Rec.C1);
+            Op_Rec    : constant Node_Rec := Get_Node (Rec.C1);
             Arg_Assoc : constant Node_Id := List_Item (Rec.L1, 1);
-            Val : Integer;
+            Sub_Val   : Integer;
+            Sub_Ok    : Boolean;
          begin
             if Op_Rec.Op_Kind = A_Unary_Minus_Operator
               and then Node_Valid (Arg_Assoc)
             then
-               Val := Eval_Simple_Int (Get_Node (Arg_Assoc).C2, Ok);
-               if Ok then
-                  return -Val;
+               Eval_Simple_Int (Get_Node (Arg_Assoc).C2, Sub_Val, Sub_Ok);
+               if Sub_Ok then
+                  Val := -Sub_Val;
+                  Ok  := True;
+                  return;
                end if;
             elsif Op_Rec.Op_Kind = A_Unary_Plus_Operator
               and then Node_Valid (Arg_Assoc)
             then
-               return Eval_Simple_Int (Get_Node (Arg_Assoc).C2, Ok);
+               Eval_Simple_Int (Get_Node (Arg_Assoc).C2, Val, Ok);
+               return;
             end if;
          end;
       end if;
-      return 0;
    end Eval_Simple_Int;
 
-   function Enum_Literal_Position
+   procedure Enum_Literal_Position
      (Def_Node : Node_Id;
-      Found    : out Boolean) return Integer
+      Pos      : out Integer;
+      Found    : out Boolean)
    is
       Rec       : constant Node_Rec := Get_Node (Def_Node);
       Lit_Spec  : constant Node_Id  := Rec.Parent;
       Enum_Def  : Node_Id;
    begin
+      Pos   := 0;
       Found := False;
       if Node_Valid (Lit_Spec)
         and then Get_Node (Lit_Spec).Decl_Kind =
@@ -172,16 +182,18 @@ package body Asis.Declarations is
             begin
                for I in 1 .. List_Length (Lits) loop
                   if List_Item (Lits, I) = Lit_Spec then
+                     Pos   := I - 1;
                      Found := True;
-                     return I - 1;
+                     return;
                   end if;
                end loop;
             end;
          end if;
       end if;
       if Rec.Sem_Tag_Slot >= 0 then
+         Pos   := Rec.Sem_Tag_Slot;
          Found := True;
-         return Rec.Sem_Tag_Slot;
+         return;
       end if;
       if Rec.Def_Name_Kind = A_Defining_Character_Literal then
          declare
@@ -191,12 +203,12 @@ package body Asis.Declarations is
               and then Img (Img'First) = '''
               and then Img (Img'Last) = '''
             then
+               Pos   := Wide_Character'Pos (Img (Img'First + 1));
                Found := True;
-               return Wide_Character'Pos (Img (Img'First + 1));
+               return;
             end if;
          end;
       end if;
-      return 0;
    end Enum_Literal_Position;
 
    procedure Collect_Rep_Clauses_In_Slice
@@ -243,7 +255,7 @@ package body Asis.Declarations is
                            Match := True;
                         end if;
                         if Match then
-                           Result.Append (Item);
+                           Node_Vecs.Append (Result, Item);
                         end if;
                      end;
                   end if;
@@ -476,8 +488,9 @@ package body Asis.Declarations is
                   return Nil_Element;
             end case;
 
-            for U of Units loop
+            for UI in 1 .. Natural (Unit_Vecs.Length (Units)) loop
                declare
+                  U  : constant Unit_Id := Unit_Vecs.Element (Units, UI);
                   UR : constant Unit_Rec := Get_Unit (U);
                begin
                   if UR.Kind in A_Subunit
@@ -638,8 +651,7 @@ package body Asis.Declarations is
                   Res : Node_Id := Nil_Node_Id;
                begin
                   if PR.Elem_Kind = A_Declaration
-                    and then PR.Decl_Kind in
-                      A_Package_Declaration | A_Generic_Package_Declaration
+                    and then (PR.Decl_Kind = A_Package_Declaration or else PR.Decl_Kind = A_Generic_Package_Declaration)
                   then
                      Res := Search_Slice_For_Decl
                        (PR.L2, Nm,
@@ -678,8 +690,7 @@ package body Asis.Declarations is
                         end;
                      end if;
                   elsif PR.Elem_Kind = A_Declaration
-                    and then PR.Decl_Kind in
-                      A_Package_Body_Declaration | A_Task_Body_Declaration
+                    and then (PR.Decl_Kind = A_Package_Body_Declaration or else PR.Decl_Kind = A_Task_Body_Declaration)
                   then
                      Res := Search_Slice_For_Decl
                        (PR.L2, Nm,
@@ -688,10 +699,7 @@ package body Asis.Declarations is
                         A_Protected_Type_Declaration,
                         Exclude => Decl_Node);
                   elsif PR.Elem_Kind = A_Declaration
-                    and then PR.Decl_Kind in
-                      A_Procedure_Body_Declaration |
-                      A_Function_Body_Declaration |
-                      An_Entry_Body_Declaration
+                    and then (PR.Decl_Kind = A_Procedure_Body_Declaration or else PR.Decl_Kind = A_Function_Body_Declaration or else PR.Decl_Kind = An_Entry_Body_Declaration)
                   then
                      Res := Search_Slice_For_Decl
                        (PR.L3, Nm,
@@ -735,8 +743,7 @@ package body Asis.Declarations is
                   Res : Node_Id := Nil_Node_Id;
                begin
                   if PR.Elem_Kind = A_Declaration
-                    and then PR.Decl_Kind in
-                      A_Package_Declaration | A_Generic_Package_Declaration
+                    and then (PR.Decl_Kind = A_Package_Declaration or else PR.Decl_Kind = A_Generic_Package_Declaration)
                   then
                      Res := Search_Slice_For_Decl
                        (PR.L2, Nm,
@@ -764,9 +771,7 @@ package body Asis.Declarations is
                            Spec_N : constant Node_Id := Elem_Node (Spec_E);
                         begin
                            if Node_Valid (Spec_N)
-                             and then Get_Node (Spec_N).Decl_Kind in
-                               A_Package_Declaration |
-                               A_Generic_Package_Declaration
+                             and then (Get_Node (Spec_N).Decl_Kind = A_Package_Declaration or else Get_Node (Spec_N).Decl_Kind = A_Generic_Package_Declaration)
                            then
                               Res := Search_Slice_For_Decl
                                 (Get_Node (Spec_N).L3, Nm,
@@ -789,10 +794,7 @@ package body Asis.Declarations is
                         An_Incomplete_Type_Declaration,
                         Exclude => Decl_Node);
                   elsif PR.Elem_Kind = A_Declaration
-                    and then PR.Decl_Kind in
-                      A_Procedure_Body_Declaration |
-                      A_Function_Body_Declaration |
-                      An_Entry_Body_Declaration
+                    and then (PR.Decl_Kind = A_Procedure_Body_Declaration or else PR.Decl_Kind = A_Function_Body_Declaration or else PR.Decl_Kind = An_Entry_Body_Declaration)
                   then
                      Res := Search_Slice_For_Decl
                        (PR.L3, Nm,
@@ -860,8 +862,7 @@ package body Asis.Declarations is
                         Spec_N : constant Node_Id := Elem_Node (Spec_E);
                      begin
                         if Node_Valid (Spec_N)
-                          and then Get_Node (Spec_N).Decl_Kind in
-                            A_Package_Declaration | A_Generic_Package_Declaration
+                          and then (Get_Node (Spec_N).Decl_Kind = A_Package_Declaration or else Get_Node (Spec_N).Decl_Kind = A_Generic_Package_Declaration)
                         then
                            R := Search_Slice_For_Decl
                              (Get_Node (Spec_N).L2, Nm, Kind1, Kind2, Exclude => Body_Node);
@@ -987,7 +988,7 @@ package body Asis.Declarations is
                        Natural'Max (1, List_Length (PR.L1));
                   begin
                      for K in 1 .. Cnt loop
-                        Marks.Append (PR.C1);
+                        Node_Vecs.Append (Marks, PR.C1);
                      end loop;
                   end;
                end if;
@@ -1013,11 +1014,11 @@ package body Asis.Declarations is
    begin
       Collect_Param_Marks (SR.L2, SP);
       Collect_Param_Marks (CR.L2, CP);
-      if Natural (SP.Length) /= Natural (CP.Length) then
+      if Natural (Node_Vecs.Length (SP)) /= Natural (Node_Vecs.Length (CP)) then
          return False;
       end if;
-      for I in 1 .. Natural (SP.Length) loop
-         if not Marks_Match (SP.Element (I), CP.Element (I)) then
+      for I in 1 .. Natural (Node_Vecs.Length (SP)) loop
+         if not Marks_Match (Node_Vecs.Element (SP, I), Node_Vecs.Element (CP, I)) then
             return False;
          end if;
       end loop;
@@ -1040,8 +1041,7 @@ package body Asis.Declarations is
       Body_Fallback : Node_Id := Nil_Node_Id;
       Ren_Fallback  : Node_Id := Nil_Node_Id;
       Is_Subp_Spec  : constant Boolean :=
-        Get_Node (Spec_Node).Decl_Kind in
-          A_Procedure_Declaration | A_Function_Declaration;
+        (Get_Node (Spec_Node).Decl_Kind = A_Procedure_Declaration or else Get_Node (Spec_Node).Decl_Kind = A_Function_Declaration);
    begin
       --  Pass 1: exact semantic link (Sem_Decl = Spec_Node)
       for I in 1 .. List_Length (Slice) loop
@@ -1320,11 +1320,11 @@ package body Asis.Declarations is
             if Node_Valid (Rec.Sem_Decl) and then Rec.Sem_Decl /= Decl_Node then
                declare
                   SR        : constant Node_Rec := Get_Node (Rec.Sem_Decl);
-                  Want_Spec : constant Declaration_Kinds :=
-                    (if Rec.Decl_Kind = A_Function_Renaming_Declaration
-                     then A_Function_Declaration
-                     else A_Procedure_Declaration);
+                  Want_Spec : Declaration_Kinds := A_Procedure_Declaration;
                begin
+                  if Rec.Decl_Kind = A_Function_Renaming_Declaration then
+                     Want_Spec := A_Function_Declaration;
+                  end if;
                   if SR.Elem_Kind = A_Declaration
                     and then SR.Decl_Kind = Want_Spec
                     and then (SR.Sem_Body = Decl_Node
@@ -1484,8 +1484,7 @@ package body Asis.Declarations is
               A_Formal_Package_Declaration_With_Box |
               An_Entry_Declaration =>
             if Rec.Is_Part_Of_Inherited
-              and then Rec.Decl_Kind in
-                A_Function_Declaration | A_Procedure_Declaration
+              and then (Rec.Decl_Kind = A_Function_Declaration or else Rec.Decl_Kind = A_Procedure_Declaration)
             then
                declare
                   Orig   : constant Asis.Declaration :=
@@ -1514,10 +1513,7 @@ package body Asis.Declarations is
             --  Deferred generic instantiation body lookup: if Sem_Body was not
             --  available at instantiation time, check whether the template now
             --  has a body in Ctx_Id and clone/cache it on demand.
-            if Rec.Decl_Kind in
-              A_Package_Instantiation |
-              A_Procedure_Instantiation |
-              A_Function_Instantiation
+            if (Rec.Decl_Kind = A_Package_Instantiation or else Rec.Decl_Kind = A_Procedure_Instantiation or else Rec.Decl_Kind = A_Function_Instantiation)
             then
                declare
                   Gen_Decl : Node_Id := Nil_Node_Id;
@@ -1532,10 +1528,7 @@ package body Asis.Declarations is
 
                   for Step in 1 .. 64 loop
                      exit when not Node_Valid (Gen_Decl);
-                     if Get_Node (Gen_Decl).Decl_Kind in
-                       A_Generic_Package_Renaming_Declaration |
-                       A_Generic_Procedure_Renaming_Declaration |
-                       A_Generic_Function_Renaming_Declaration
+                     if (Get_Node (Gen_Decl).Decl_Kind = A_Generic_Package_Renaming_Declaration or else Get_Node (Gen_Decl).Decl_Kind = A_Generic_Procedure_Renaming_Declaration or else Get_Node (Gen_Decl).Decl_Kind = A_Generic_Function_Renaming_Declaration)
                      then
                         declare
                            Next : Node_Id :=
@@ -1587,13 +1580,14 @@ package body Asis.Declarations is
                                    First_Decl_Name (Decl_Node);
                               begin
                                  if Node_Valid (Rec.Sem_Decl) then
-                                    Node_Map.Include (Gen_Decl, Rec.Sem_Decl);
+                                    Node_Node_Maps.Include (Node_Map, Gen_Decl, Rec.Sem_Decl);
                                  end if;
-                                 Cloned_Body := Clone_Subtree
+                                 Clone_Subtree
                                    (Root      => Gen_Body_N,
                                     Dest_Unit => Rec.Unit,
                                     New_Par   => Decl_Node,
                                     Node_Map  => Node_Map,
+                                    Result    => Cloned_Body,
                                     Mark_Inst => True);
                                  if Node_Valid (Cloned_Body) then
                                     declare
@@ -1640,12 +1634,7 @@ package body Asis.Declarations is
             --  Library-unit spec -> look up corresponding body unit
             if Unit_Valid (Rec.Unit)
               and then Get_Unit (Rec.Unit).Unit_Decl = Decl_Node
-              and then Rec.Decl_Kind not in
-                A_Function_Instantiation |
-                A_Package_Instantiation |
-                A_Procedure_Instantiation |
-                A_Formal_Package_Declaration |
-                A_Formal_Package_Declaration_With_Box
+              and then (Rec.Decl_Kind /= A_Function_Instantiation and then Rec.Decl_Kind /= A_Package_Instantiation and then Rec.Decl_Kind /= A_Procedure_Instantiation and then Rec.Decl_Kind /= A_Formal_Package_Declaration and then Rec.Decl_Kind /= A_Formal_Package_Declaration_With_Box)
             then
                declare
                   UR     : constant Unit_Rec := Get_Unit (Rec.Unit);
@@ -1726,8 +1715,7 @@ package body Asis.Declarations is
                      null;
                end case;
                if not Node_Valid (Found)
-                 and then Rec.Decl_Kind in
-                   A_Function_Declaration | A_Procedure_Declaration
+                 and then (Rec.Decl_Kind = A_Function_Declaration or else Rec.Decl_Kind = A_Procedure_Declaration)
                then
                   Found := Find_Import_Pragma_For_Decl (Decl_Node, Ctx_Id);
                end if;
@@ -1775,16 +1763,12 @@ package body Asis.Declarations is
                         if VR.Is_Tagged then
                            return True;
                         end if;
-                        if VR.Def_Kind in
-                          A_Tagged_Private_Type_Definition |
-                          A_Private_Extension_Definition
+                        if (VR.Def_Kind = A_Tagged_Private_Type_Definition or else VR.Def_Kind = A_Private_Extension_Definition)
                         then
                            return True;
                         end if;
                         if VR.Def_Kind = A_Type_Definition
-                          and then VR.Type_Kind in
-                            A_Tagged_Record_Type_Definition |
-                            A_Derived_Record_Extension_Definition
+                          and then (VR.Type_Kind = A_Tagged_Record_Type_Definition or else VR.Type_Kind = A_Derived_Record_Extension_Definition)
                         then
                            return True;
                         end if;
@@ -1869,12 +1853,11 @@ package body Asis.Declarations is
       end if;
       Rec := Get_Node (N);
       if Rec.Elem_Kind /= A_Defining_Name
-        or else Rec.Def_Name_Kind not in
-          A_Defining_Character_Literal | A_Defining_Enumeration_Literal
+        or else (Rec.Def_Name_Kind /= A_Defining_Character_Literal and then Rec.Def_Name_Kind /= A_Defining_Enumeration_Literal)
       then
          Raise_Inappropriate_Element ("Position_Number_Image");
       end if;
-      Pos := Enum_Literal_Position (N, Found);
+      Enum_Literal_Position (N, Pos, Found);
       return Integer'Wide_Image (Pos);
    end Position_Number_Image;
 
@@ -1898,13 +1881,12 @@ package body Asis.Declarations is
       end if;
       Rec := Get_Node (N);
       if Rec.Elem_Kind /= A_Defining_Name
-        or else Rec.Def_Name_Kind not in
-          A_Defining_Character_Literal | A_Defining_Enumeration_Literal
+        or else (Rec.Def_Name_Kind /= A_Defining_Character_Literal and then Rec.Def_Name_Kind /= A_Defining_Enumeration_Literal)
       then
          Raise_Inappropriate_Element ("Representation_Value_Image");
       end if;
 
-      Pos := Enum_Literal_Position (N, Found);
+      Enum_Literal_Position (N, Pos, Found);
 
       --  Check for an explicit enumeration representation clause on the type
       Lit_Spec := Rec.Parent;
@@ -1919,9 +1901,9 @@ package body Asis.Declarations is
                   Clauses : constant Representation_Clause_List :=
                     Corresponding_Representation_Clauses (Make_Elem (Type_Dcl));
                begin
-                  for C of Clauses loop
+                  for CI in Clauses'Range loop
                      declare
-                        CN : constant Node_Id  := Elem_Node (C);
+                        CN : constant Node_Id  := Elem_Node (Clauses (CI));
                         CR : constant Node_Rec := Get_Node (CN);
                      begin
                         if CR.Rep_Clause_Kind =
@@ -1965,9 +1947,9 @@ package body Asis.Declarations is
                               if Node_Valid (Val_Expr) then
                                  declare
                                     Ok  : Boolean;
-                                    Val : constant Integer :=
-                                      Eval_Simple_Int (Val_Expr, Ok);
+                                    Val : Integer;
                                  begin
+                                    Eval_Simple_Int (Val_Expr, Val, Ok);
                                     if Ok then
                                        return Integer'Wide_Image (Val);
                                     end if;
@@ -1985,8 +1967,9 @@ package body Asis.Declarations is
       if Node_Valid (Rec.Sem_Extra) then
          declare
             Ok  : Boolean;
-            Val : constant Integer := Eval_Simple_Int (Rec.Sem_Extra, Ok);
+            Val : Integer;
          begin
+            Eval_Simple_Int (Rec.Sem_Extra, Val, Ok);
             if Ok then
                return Integer'Wide_Image (Val);
             end if;
@@ -2164,8 +2147,7 @@ package body Asis.Declarations is
       end if;
       Par_Rec := Get_Node (Par);
       if Par_Rec.Elem_Kind /= A_Declaration
-        or else Par_Rec.Decl_Kind not in
-          A_Constant_Declaration | A_Deferred_Constant_Declaration
+        or else (Par_Rec.Decl_Kind /= A_Constant_Declaration and then Par_Rec.Decl_Kind /= A_Deferred_Constant_Declaration)
       then
          Raise_Inappropriate_Element ("Corresponding_Constant_Declaration");
       end if;
@@ -2198,8 +2180,7 @@ package body Asis.Declarations is
       if Node_Valid (Pkg) then
          Pkg_Rec := Get_Node (Pkg);
          if Pkg_Rec.Elem_Kind = A_Declaration
-           and then Pkg_Rec.Decl_Kind in
-             A_Package_Declaration | A_Generic_Package_Declaration
+           and then (Pkg_Rec.Decl_Kind = A_Package_Declaration or else Pkg_Rec.Decl_Kind = A_Generic_Package_Declaration)
          then
             if Par_Rec.Decl_Kind = A_Deferred_Constant_Declaration then
                Found := Search_Slice_For_Decl
@@ -2421,7 +2402,7 @@ package body Asis.Declarations is
       Collect_Rep_Clauses_For_Parent (Rec.Parent, N, Res);
 
       --  Inherited representation clauses for derived types without explicit reps
-      if Res.Is_Empty
+      if Node_Vecs.Is_Empty (Res)
         and then Rec.Decl_Kind = An_Ordinary_Type_Declaration
         and then Node_Valid (Rec.C2)
       then
@@ -2429,8 +2410,7 @@ package body Asis.Declarations is
             VR : constant Node_Rec := Get_Node (Rec.C2);
          begin
             if VR.Def_Kind = A_Type_Definition
-              and then VR.Type_Kind in
-                A_Derived_Type_Definition | A_Derived_Record_Extension_Definition
+              and then (VR.Type_Kind = A_Derived_Type_Definition or else VR.Type_Kind = A_Derived_Record_Extension_Definition)
               and then Node_Valid (VR.C1)
             then
                declare
@@ -2703,9 +2683,11 @@ package body Asis.Declarations is
       --  Scan backwards from the end of the declaration for the token before ';'
       declare
          Found_Semi : Boolean := False;
-         Start_Line : constant Positive :=
-           (if Rec.Span.First_Line > 0 then Rec.Span.First_Line else 1);
+         Start_Line : Positive := 1;
       begin
+         if Rec.Span.First_Line > 0 then
+            Start_Line := Rec.Span.First_Line;
+         end if;
          for Line_No in reverse Start_Line .. Rec.Span.Last_Line loop
             declare
                Raw   : constant String := Get_Unit_Line (Rec.Unit, Line_No);
@@ -2721,7 +2703,7 @@ package body Asis.Declarations is
 
                while Idx >= Clean'First loop
                   while Idx >= Clean'First
-                    and then Clean (Idx) in ' ' | ASCII.HT | ASCII.CR
+                    and then (Clean (Idx) = ' ' or else Clean (Idx) = ASCII.HT or else Clean (Idx) = ASCII.CR)
                   loop
                      Idx := Idx - 1;
                   end loop;
@@ -2824,7 +2806,7 @@ package body Asis.Declarations is
         Fetch_Node (Declaration, A_Declaration, "Corresponding_Subprogram_Derivation").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
-      if Rec.Decl_Kind not in A_Function_Declaration | A_Procedure_Declaration
+      if (Rec.Decl_Kind /= A_Function_Declaration and then Rec.Decl_Kind /= A_Procedure_Declaration)
         or else not Rec.Is_Part_Of_Inherited
       then
          Raise_Inappropriate_Element ("Corresponding_Subprogram_Derivation");
@@ -2851,16 +2833,14 @@ package body Asis.Declarations is
          end if;
          TR := Get_Node (Target);
          if TR.Elem_Kind = A_Definition
-           and then TR.Def_Kind in A_Type_Definition | A_Formal_Type_Definition
+           and then (TR.Def_Kind = A_Type_Definition or else TR.Def_Kind = A_Formal_Type_Definition)
          then
             return Target;
          end if;
          if TR.Elem_Kind = A_Declaration
-           and then TR.Decl_Kind in
-             An_Ordinary_Type_Declaration | A_Formal_Type_Declaration
+           and then (TR.Decl_Kind = An_Ordinary_Type_Declaration or else TR.Decl_Kind = A_Formal_Type_Declaration)
            and then Node_Valid (TR.C2)
-           and then Get_Node (TR.C2).Def_Kind in
-             A_Type_Definition | A_Formal_Type_Definition
+           and then (Get_Node (TR.C2).Def_Kind = A_Type_Definition or else Get_Node (TR.C2).Def_Kind = A_Formal_Type_Definition)
          then
             return TR.C2;
          end if;
@@ -2869,7 +2849,7 @@ package body Asis.Declarations is
 
       Res : Node_Id;
    begin
-      if Rec.Decl_Kind not in A_Function_Declaration | A_Procedure_Declaration
+      if (Rec.Decl_Kind /= A_Function_Declaration and then Rec.Decl_Kind /= A_Procedure_Declaration)
         or else not Rec.Is_Part_Of_Implicit
       then
          Raise_Inappropriate_Element ("Corresponding_Type");
@@ -2960,8 +2940,7 @@ package body Asis.Declarations is
         Fetch_Node (Declaration, A_Declaration, "Visible_Part_Declarative_Items").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
-      if Rec.Decl_Kind not in
-        A_Package_Declaration | A_Generic_Package_Declaration
+      if (Rec.Decl_Kind /= A_Package_Declaration and then Rec.Decl_Kind /= A_Generic_Package_Declaration)
       then
          Raise_Inappropriate_Element ("Visible_Part_Declarative_Items");
       end if;
@@ -2983,8 +2962,7 @@ package body Asis.Declarations is
       end if;
       Rec := Get_Node (N);
       if Rec.Elem_Kind /= A_Declaration
-        or else Rec.Decl_Kind not in
-          A_Package_Declaration | A_Generic_Package_Declaration
+        or else (Rec.Decl_Kind /= A_Package_Declaration and then Rec.Decl_Kind /= A_Generic_Package_Declaration)
       then
          return False;
       end if;
@@ -3003,8 +2981,7 @@ package body Asis.Declarations is
         Fetch_Node (Declaration, A_Declaration, "Private_Part_Declarative_Items").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
-      if Rec.Decl_Kind not in
-        A_Package_Declaration | A_Generic_Package_Declaration
+      if (Rec.Decl_Kind /= A_Package_Declaration and then Rec.Decl_Kind /= A_Generic_Package_Declaration)
       then
          Raise_Inappropriate_Element ("Private_Part_Declarative_Items");
       end if;
@@ -3318,10 +3295,7 @@ package body Asis.Declarations is
       begin
          for Step in 1 .. 64 loop
             exit when not Node_Valid (Gen_Decl);
-            if Get_Node (Gen_Decl).Decl_Kind in
-              A_Generic_Package_Renaming_Declaration |
-              A_Generic_Procedure_Renaming_Declaration |
-              A_Generic_Function_Renaming_Declaration
+            if (Get_Node (Gen_Decl).Decl_Kind = A_Generic_Package_Renaming_Declaration or else Get_Node (Gen_Decl).Decl_Kind = A_Generic_Procedure_Renaming_Declaration or else Get_Node (Gen_Decl).Decl_Kind = A_Generic_Function_Renaming_Declaration)
             then
                declare
                   Next : constant Node_Id :=
@@ -3358,20 +3332,20 @@ package body Asis.Declarations is
                         FR : constant Node_Rec := Get_Node (F);
                      begin
                         for J in 1 .. List_Length (FR.L1) loop
-                           Formal_Names.Append (List_Item (FR.L1, J));
-                           Formal_Decls.Append (F);
+                           Node_Vecs.Append (Formal_Names, List_Item (FR.L1, J));
+                           Node_Vecs.Append (Formal_Decls, F);
                         end loop;
                      end;
                   end if;
                end;
             end loop;
 
-            if Formal_Names.Is_Empty then
+            if Node_Vecs.Is_Empty (Formal_Names) then
                return Nil_Element_List;
             end if;
 
             declare
-               Num_Formals : constant Natural := Natural (Formal_Names.Length);
+               Num_Formals : constant Natural := Natural (Node_Vecs.Length (Formal_Names));
                Matched     : array (1 .. Num_Formals) of Node_Id :=
                  (others => Nil_Node_Id);
                Is_Default  : array (1 .. Num_Formals) of Boolean :=
@@ -3397,7 +3371,7 @@ package body Asis.Declarations is
                         begin
                            for K in 1 .. Num_Formals loop
                               if Same_Name
-                                (Defining_Simple_Name (Formal_Names (K)), Sel_Nm)
+                                (Defining_Simple_Name (Node_Vecs.Element (Formal_Names, K)), Sel_Nm)
                               then
                                  Matched (K)    := AR.C2;
                                  Is_Default (K) := False;
@@ -3412,7 +3386,7 @@ package body Asis.Declarations is
                --  Create normalized associations (preserving existing node parents)
                for K in 1 .. Num_Formals loop
                   declare
-                     F_Decl : constant Node_Rec := Get_Node (Formal_Decls (K));
+                     F_Decl : constant Node_Rec := Get_Node (Node_Vecs.Element (Formal_Decls, K));
                      Act_N  : Node_Id := Matched (K);
                      Assoc  : constant Node_Id :=
                        New_Node (Rec.Unit, An_Association, Rec.Span);
@@ -3436,13 +3410,13 @@ package body Asis.Declarations is
 
                      AR.Assoc_Kind          := A_Generic_Association;
                      AR.Parent              := N;
-                     AR.C1                  := Formal_Names (K);
+                     AR.C1                  := Node_Vecs.Element (Formal_Names, K);
                      AR.C2                  := Act_N;
                      AR.Is_Normalized       := True;
                      AR.Is_Part_Of_Implicit := True;
                      AR.Is_Defaulted_Assoc  := Is_Default (K);
                      Set_Node (Assoc, AR);
-                     Norm_Vec.Append (Assoc);
+                     Node_Vecs.Append (Norm_Vec, Assoc);
                   end;
                end loop;
 
@@ -3465,8 +3439,7 @@ package body Asis.Declarations is
         Fetch_Node (Declaration, A_Declaration, "Formal_Subprogram_Default").Id;
       Rec : constant Node_Rec := Get_Node (N);
    begin
-      if Rec.Decl_Kind not in
-        A_Formal_Function_Declaration | A_Formal_Procedure_Declaration
+      if (Rec.Decl_Kind /= A_Formal_Function_Declaration and then Rec.Decl_Kind /= A_Formal_Procedure_Declaration)
         or else Rec.Default_Kind /= A_Name_Default
       then
          Raise_Inappropriate_Element ("Formal_Subprogram_Default");
@@ -3493,11 +3466,7 @@ package body Asis.Declarations is
       if Rec.Elem_Kind = A_Defining_Name then
          Ref_Def := N;
       elsif Rec.Elem_Kind = An_Expression
-        and then Rec.Expr_Kind in
-          An_Identifier |
-          An_Operator_Symbol |
-          A_Character_Literal |
-          An_Enumeration_Literal
+        and then (Rec.Expr_Kind = An_Identifier or else Rec.Expr_Kind = An_Operator_Symbol or else Rec.Expr_Kind = A_Character_Literal or else Rec.Expr_Kind = An_Enumeration_Literal)
       then
          if Node_Valid (Rec.Sem_Def) then
             Ref_Def := Rec.Sem_Def;
@@ -3611,8 +3580,7 @@ package body Asis.Declarations is
                end if;
             end;
          end loop;
-         if Rec.Decl_Kind in
-           A_Function_Declaration | A_Function_Renaming_Declaration
+         if (Rec.Decl_Kind = A_Function_Declaration or else Rec.Decl_Kind = A_Function_Renaming_Declaration)
            and then Subtype_Mark_Is_Controlling (Rec.C1, Rec.Parent)
          then
             return True;

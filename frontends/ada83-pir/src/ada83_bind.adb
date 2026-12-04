@@ -1,14 +1,12 @@
 -- Copyright (c) 2026 Ummon Karpe
 -- SPDX-License-Identifier: BSD-3-Clause
 
--- ada83_bind — Ada 83 Program Library Binder (LRM Chapter 10)
+-- ada83_bind -- Ada 83 Program Library Binder (LRM Chapter 10)
 -- Validates library consistency (LRM 10.3/10.5), selects live .o files,
 -- and emits binder_main.pir with topological elaboration order.
 
-with Ada.Command_Line;
-with Ada.Exceptions;
-with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
-with Ada.Text_IO;
+with A83_OS;
+with A83_Strings; use A83_Strings;
 with Lib_Binder;
 
 procedure Ada83_Bind is
@@ -27,30 +25,31 @@ procedure Ada83_Bind is
 
    procedure Print_Usage is
    begin
-      Ada.Text_IO.Put_Line
-        (Ada.Text_IO.Standard_Error,
-         "Usage: ada83_bind [--lib=<dir>] [--main=<unit>] [--main-obj=<o>] " &
+      A83_OS.Put_Err_Line
+        ("Usage: ada83_bind [--lib=<dir>] [--main=<unit>] [--main-obj=<o>] " &
          "[--target=<triple>] [--emit-pir=<pir>] [--objs-out=<txt>] [--check-only] [--skip-checks]");
    end Print_Usage;
 
-   function Match_Opt
+   procedure Match_Opt
      (Arg         : String;
       Opt_Name    : String;
       Out_Val     : in out Unbounded_String;
-      Allow_Empty : Boolean := True) return Boolean
+      Matched     : out Boolean;
+      Allow_Empty : Boolean := True)
    is
       Eq_Prefix : constant String := Opt_Name & "=";
       Raw_Val   : Unbounded_String;
       Err_Opt   : Unbounded_String;
    begin
       if Arg = Opt_Name then
-         if I + 1 > Ada.Command_Line.Argument_Count then
-            Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada83_bind: missing value for " & Opt_Name);
+         if I + 1 > A83_OS.Argument_Count then
+            A83_OS.Put_Err_Line ("ada83_bind: missing value for " & Opt_Name);
             Failed := True;
-            return True;
+            Matched := True;
+            return;
          end if;
          I := I + 1;
-         Raw_Val := To_Unbounded_String (Ada.Command_Line.Argument (I));
+         Raw_Val := To_Unbounded_String (A83_OS.Argument (I));
          Err_Opt := To_Unbounded_String (Opt_Name);
       elsif Arg'Length >= Eq_Prefix'Length
         and then Arg (Arg'First .. Arg'First + Eq_Prefix'Length - 1) = Eq_Prefix
@@ -58,44 +57,59 @@ procedure Ada83_Bind is
          Raw_Val := To_Unbounded_String (Arg (Arg'First + Eq_Prefix'Length .. Arg'Last));
          Err_Opt := To_Unbounded_String (Eq_Prefix);
       else
-         return False;
+         Matched := False;
+         return;
       end if;
       if not Allow_Empty and then Length (Raw_Val) = 0 then
-         Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada83_bind: empty value for " & To_String (Err_Opt));
+         A83_OS.Put_Err_Line ("ada83_bind: empty value for " & To_String (Err_Opt));
          Failed := True;
-         return True;
+         Matched := True;
+         return;
       end if;
       Out_Val := Raw_Val;
-      return True;
+      Matched := True;
    end Match_Opt;
 begin
-   while I <= Ada.Command_Line.Argument_Count loop
+   while I <= A83_OS.Argument_Count loop
       declare
-         Arg : constant String := Ada.Command_Line.Argument (I);
+         Arg     : constant String := A83_OS.Argument (I);
+         Matched : Boolean := False;
       begin
          if Arg = "-h" or else Arg = "--help" then
             Print_Usage;
-            Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Success);
+            A83_OS.Set_Exit_Status (A83_OS.Success);
             return;
          elsif Arg = "--check-only" then
             Check_Only := True;
          elsif Arg = "--skip-checks" then
             Skip_Checks := True;
-         elsif Match_Opt (Arg, "--lib", Lib_Dir, Allow_Empty => False)
-           or else Match_Opt (Arg, "--main", Main_Unit)
-           or else Match_Opt (Arg, "--main-obj", Main_Obj)
-           or else Match_Opt (Arg, "--target", Target_Triple, Allow_Empty => False)
-           or else Match_Opt (Arg, "--emit-pir", Pir_Out)
-           or else Match_Opt (Arg, "--objs-out", Objs_Out)
-         then
-            if Failed then
-               Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
+         else
+            Match_Opt (Arg, "--lib", Lib_Dir, Matched, Allow_Empty => False);
+            if not Matched then
+               Match_Opt (Arg, "--main", Main_Unit, Matched);
+            end if;
+            if not Matched then
+               Match_Opt (Arg, "--main-obj", Main_Obj, Matched);
+            end if;
+            if not Matched then
+               Match_Opt (Arg, "--target", Target_Triple, Matched, Allow_Empty => False);
+            end if;
+            if not Matched then
+               Match_Opt (Arg, "--emit-pir", Pir_Out, Matched);
+            end if;
+            if not Matched then
+               Match_Opt (Arg, "--objs-out", Objs_Out, Matched);
+            end if;
+            if Matched then
+               if Failed then
+                  A83_OS.Set_Exit_Status (A83_OS.Failure);
+                  return;
+               end if;
+            else
+               A83_OS.Put_Err_Line ("ada83_bind: unknown option: " & Arg);
+               A83_OS.Set_Exit_Status (A83_OS.Failure);
                return;
             end if;
-         else
-            Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "ada83_bind: unknown option: " & Arg);
-            Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
-            return;
          end if;
       end;
       I := I + 1;
@@ -113,12 +127,10 @@ begin
       Main_Obj      => To_String (Main_Obj));
 
    if not OK then
-      Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
+      A83_OS.Set_Exit_Status (A83_OS.Failure);
    end if;
 exception
-   when E : others =>
-      Ada.Text_IO.Put_Line
-        (Ada.Text_IO.Standard_Error,
-         "ada83_bind: internal error: " & Ada.Exceptions.Exception_Information (E));
-      Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
+   when others =>
+      A83_OS.Put_Err_Line ("ada83_bind: internal error (unhandled exception)");
+      A83_OS.Set_Exit_Status (A83_OS.Failure);
 end Ada83_Bind;
